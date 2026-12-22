@@ -4,6 +4,7 @@ package fuzz
 import "core:mem"
 import "mimir:arena"
 import "mimir:diag"
+import "mimir:source"
 import config "../../config"
 
 // Diagnostic code partition for Mimir's native coverage-guided fuzzer (X19100..=X19199).
@@ -117,15 +118,16 @@ Fuzz_Target_Result :: struct {
 
 // Complete owned fuzz run report. Release via `fuzz_report_destroy`.
 Fuzz_Report :: struct {
-	seed:       u64,
-	elapsed_ms: u64,
-	total_runs: u64,
-	total_edges: u32,
-	targets:    [dynamic]Fuzz_Target_Result,
-	findings:   [dynamic]Fuzz_Finding,
-	diags:      diag.Diag_Bag,
-	passed:     bool,
-	allocator:  mem.Allocator,
+	seed:         u64,
+	elapsed_ms:   u64,
+	total_runs:   u64,
+	total_edges:  u32,
+	targets:      [dynamic]Fuzz_Target_Result,
+	findings:     [dynamic]Fuzz_Finding,
+	diags:        diag.Diag_Bag,
+	diag_sources: [dynamic]source.Source_File,
+	passed:       bool,
+	allocator:    mem.Allocator,
 }
 
 // Parameter value schema lowered from TypeScript types, JSDoc annotations, or Mode B descriptors.
@@ -285,9 +287,15 @@ fuzz_report_destroy :: proc(report: ^Fuzz_Report) {
 		for &f in report.findings {
 			fuzz_finding_destroy(&f, alloc)
 		}
+		for sf in report.diag_sources {
+			if len(sf.path) > 0 {
+				delete(sf.path, alloc)
+			}
+		}
 	}
 	delete(report.targets)
 	delete(report.findings)
+	delete(report.diag_sources)
 	diag.bag_destroy(&report.diags)
 	report^ = {}
 }

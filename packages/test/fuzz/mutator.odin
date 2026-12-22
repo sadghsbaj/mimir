@@ -658,6 +658,35 @@ _gen_object :: proc(
 }
 
 @(private = "file", require_results)
+_gen_record_key :: proc(
+	rng: ^Rng,
+	key_schema: ^Fuzz_Schema,
+	dict: ^Fuzz_Dict,
+	depth: int,
+	allocator: mem.Allocator,
+) -> string {
+	if key_schema != nil && !_schema_accepts_string(key_schema) {
+		kv := gen_value(rng, key_schema, dict, depth + 1, allocator)
+		if kv.tag == .String {
+			return kv.str_val
+		}
+		wire_destroy_value(&kv, allocator)
+		fallback, _ := strings.clone("k", allocator)
+		return fallback
+	}
+	if rng_chance(rng, 1, 4) {
+		ks, _ := strings.clone(PROTO_POLLUTION_KEYS[rng_index(rng, len(PROTO_POLLUTION_KEYS))], allocator)
+		return ks
+	}
+	if dict != nil && len(dict.strings) > 0 && rng_chance(rng, 1, 2) {
+		ks, _ := strings.clone(dict.strings[rng_index(rng, len(dict.strings))], allocator)
+		return ks
+	}
+	kv := _gen_string(rng, key_schema, dict, allocator)
+	return kv.str_val
+}
+
+@(private = "file", require_results)
 _gen_record :: proc(
 	rng: ^Rng,
 	schema: ^Fuzz_Schema,
@@ -665,10 +694,14 @@ _gen_record :: proc(
 	depth: int,
 	allocator: mem.Allocator,
 ) -> Wire_Value {
-	if depth >= MAX_GEN_DEPTH {
+	max_n := 4
+	if schema != nil && schema.has_max_len {
+		max_n = min(max_n, max(0, schema.max_len))
+	}
+	if depth >= MAX_GEN_DEPTH || max_n <= 0 {
 		return Wire_Value{tag = .Object}
 	}
-	n := int(rng_int_range(rng, 0, 4))
+	n := int(rng_int_range(rng, 0, i64(max_n)))
 	if n == 0 {
 		return Wire_Value{tag = .Object}
 	}
@@ -676,19 +709,11 @@ _gen_record :: proc(
 	if err != .None {
 		return Wire_Value{tag = .Object}
 	}
+	key_schema := schema.key_schema if schema != nil else nil
 	val_schema := schema.val_schema if schema != nil else nil
 	for i in 0 ..< n {
-		key_str: string
-		if rng_chance(rng, 1, 4) {
-			key_str, _ = strings.clone(PROTO_POLLUTION_KEYS[rng_index(rng, len(PROTO_POLLUTION_KEYS))], allocator)
-		} else if dict != nil && len(dict.strings) > 0 && rng_chance(rng, 1, 2) {
-			key_str, _ = strings.clone(dict.strings[rng_index(rng, len(dict.strings))], allocator)
-		} else {
-			kv := _gen_string(rng, schema.key_schema if schema != nil else nil, dict, allocator)
-			key_str = kv.str_val
-		}
 		props[i] = Wire_Obj_Prop{
-			key = key_str,
+			key = _gen_record_key(rng, key_schema, dict, depth, allocator),
 			val = gen_value(rng, val_schema, dict, depth + 1, allocator),
 		}
 	}
@@ -703,10 +728,14 @@ _gen_map :: proc(
 	depth: int,
 	allocator: mem.Allocator,
 ) -> Wire_Value {
-	if depth >= MAX_GEN_DEPTH {
+	max_n := 4
+	if schema != nil && schema.has_max_len {
+		max_n = min(max_n, max(0, schema.max_len))
+	}
+	if depth >= MAX_GEN_DEPTH || max_n <= 0 {
 		return Wire_Value{tag = .Map}
 	}
-	n := int(rng_int_range(rng, 0, 4))
+	n := int(rng_int_range(rng, 0, i64(max_n)))
 	if n == 0 {
 		return Wire_Value{tag = .Map}
 	}
@@ -775,25 +804,124 @@ _schema_accepts_string :: proc(s: ^Fuzz_Schema) -> bool {
 }
 
 @(private = "file", require_results)
-_schema_is_unconstrained_object :: proc(s: ^Fuzz_Schema) -> bool {
+_schema_accepts_bool_true :: proc(s: ^Fuzz_Schema, depth: int = 0) -> bool {
 	if s == nil {
 		return true
 	}
+	if depth > 8 {
+		return false
+	}
 	#partial switch s.kind {
-	case .Record, .Any, .Unknown:
+	case .Any, .Unknown, .Boolean:
 		return true
-	case .Object:
-		return len(s.fields) == 0
+	case .Literal_Bool:
+		return s.lit_bool
 	case .Optional, .Nullable:
-		return _schema_is_unconstrained_object(s.elem)
+		return _schema_accepts_bool_true(s.elem, depth + 1)
 	case .Union:
 		for v in s.variants {
-			if _schema_is_unconstrained_object(v) {
+			if _schema_accepts_bool_true(v, depth + 1) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// Return true ONLY when `s` accepts an arbitrary object payload such as `{ "polluted": true }`.
+@(private = "package", require_results)
+_schema_accepts_object_payload :: proc(s: ^Fuzz_Schema, depth: int = 0) -> bool {
+	if s == nil {
+		return true
+	}
+	if depth > 8 {
+		return false
+	}
+	#partial switch s.kind {
+	case .Any, .Unknown:
+		return true
+	case .Record:
+		if s.has_max_len && s.max_len == 0 {
+			return false
+		}
+		if s.key_schema != nil && !_schema_accepts_string(s.key_schema) {
+			return false
+		}
+		return _schema_accepts_bool_true(s.val_schema, depth + 1)
+	case .Object:
+		return len(s.fields) == 0
+	case .Optional, .Nullable:
+		return _schema_accepts_object_payload(s.elem, depth + 1)
+	case .Union:
+		for v in s.variants {
+			if _schema_accepts_object_payload(v, depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_schema_is_unconstrained_object :: proc(s: ^Fuzz_Schema, depth: int = 0) -> bool {
+	if s == nil {
+		return true
+	}
+	if depth > 8 {
+		return false
+	}
+	#partial switch s.kind {
+	case .Any, .Unknown:
+		return true
+	case .Record:
+		if s.has_max_len && s.max_len == 0 {
+			return false
+		}
+		if s.key_schema != nil && !_schema_accepts_string(s.key_schema) {
+			return false
+		}
+		return _schema_accepts_object_payload(s.val_schema, depth + 1)
+	case .Object:
+		return len(s.fields) == 0
+	case .Optional, .Nullable:
+		return _schema_is_unconstrained_object(s.elem, depth + 1)
+	case .Union:
+		for v in s.variants {
+			if _schema_is_unconstrained_object(v, depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Find a typed `.Record` whose values do NOT accept arbitrary object payloads (e.g. `Record<string, number>`).
+@(private = "file", require_results)
+_schema_typed_record :: proc(s: ^Fuzz_Schema, depth: int = 0) -> ^Fuzz_Schema {
+	if s == nil || depth > 8 {
+		return nil
+	}
+	#partial switch s.kind {
+	case .Record:
+		if s.has_max_len && s.max_len == 0 {
+			return nil
+		}
+		if s.key_schema != nil && !_schema_accepts_string(s.key_schema) {
+			return nil
+		}
+		if !_schema_accepts_object_payload(s.val_schema, depth + 1) {
+			return s
+		}
+	case .Optional, .Nullable:
+		return _schema_typed_record(s.elem, depth + 1)
+	case .Union:
+		for v in s.variants {
+			if rec := _schema_typed_record(v, depth + 1); rec != nil {
+				return rec
+			}
+		}
+	}
+	return nil
 }
 
 @(private = "file", require_results)
@@ -866,8 +994,9 @@ build_initial_seeds :: proc(
 		}
 	}
 
-	// 2. Schema-respecting prototype pollution probes (P0-13):
-	//    - Unconstrained Record/Any/empty Object: emit { "__proto__": { "polluted": true } }
+	// 2. Schema-respecting prototype pollution probes (P0-13 + Study 3 P0):
+	//    - Unconstrained Any/Unknown/empty Object or Record whose value accepts objects: emit { "__proto__": { "polluted": true } }
+	//    - Primitive-valued Record (e.g. Record<string, string> / Record<string, number>): emit schema-valid { "__proto__": <val_schema> }
 	//    - Fixed typed Object with fields: keep ALL required fields and append "__proto__" as an extra property!
 	for p, pi in params {
 		if _schema_is_unconstrained_object(p) {
@@ -886,6 +1015,22 @@ build_initial_seeds :: proc(
 				} else {
 					delete(inner_props, allocator)
 					delete(outer_props, allocator)
+				}
+				wire_destroy_args(args, allocator)
+			}
+		} else if typed_rec := _schema_typed_record(p); typed_rec != nil {
+			args := gen_args(rng, params, dict, allocator)
+			if len(args) == len(params) {
+				outer_props, oerr := make([]Wire_Obj_Prop, 1, allocator)
+				if oerr == .None {
+					k_out, _ := strings.clone("__proto__", allocator)
+					outer_props[0] = Wire_Obj_Prop{
+						key = k_out,
+						val = gen_value(rng, typed_rec.val_schema, dict, 0, allocator),
+					}
+					wire_destroy_value(&args[pi], allocator)
+					args[pi] = Wire_Value{tag = .Object, props = outer_props}
+					_push_encoded_args(&seeds, args, allocator)
 				}
 				wire_destroy_args(args, allocator)
 			}
@@ -1393,6 +1538,21 @@ _mutate_object :: proc(
 		return
 	}
 
+	max_props := 8
+	if schema != nil && schema.has_max_len {
+		max_props = min(max_props, max(0, schema.max_len))
+	}
+	if max_props == 0 {
+		for &p in v.props {
+			delete(p.key, allocator)
+			wire_destroy_value(&p.val, allocator)
+		}
+		delete(v.props, allocator)
+		v.props = nil
+		return
+	}
+
+	key_schema := schema.key_schema if schema != nil else nil
 	val_schema := schema.val_schema if schema != nil else nil
 	switch rng_index(rng, 3) {
 	case 0:
@@ -1402,19 +1562,12 @@ _mutate_object :: proc(
 			return
 		}
 	case 1:
-		if len(v.props) < 8 {
+		if len(v.props) < max_props {
 			next, err := make([]Wire_Obj_Prop, len(v.props) + 1, allocator)
 			if err == .None {
 				copy(next, v.props)
-				k: string
-				if rng_chance(rng, 1, 3) {
-					k, _ = strings.clone(PROTO_POLLUTION_KEYS[rng_index(rng, len(PROTO_POLLUTION_KEYS))], allocator)
-				} else {
-					kv := _gen_string(rng, nil, dict, allocator)
-					k = kv.str_val
-				}
 				next[len(v.props)] = Wire_Obj_Prop{
-					key = k,
+					key = _gen_record_key(rng, key_schema, dict, depth, allocator),
 					val = gen_value(rng, val_schema, dict, depth + 1, allocator),
 				}
 				delete(v.props, allocator)
@@ -1448,6 +1601,19 @@ _mutate_map :: proc(
 	depth: int,
 	allocator: mem.Allocator,
 ) {
+	max_entries := 8
+	if schema != nil && schema.has_max_len {
+		max_entries = min(max_entries, max(0, schema.max_len))
+	}
+	if max_entries == 0 {
+		for &ent in v.entries {
+			wire_destroy_value(&ent.key, allocator)
+			wire_destroy_value(&ent.val, allocator)
+		}
+		delete(v.entries, allocator)
+		v.entries = nil
+		return
+	}
 	ks := schema.key_schema if schema != nil else nil
 	vs := schema.val_schema if schema != nil else nil
 	switch rng_index(rng, 3) {
@@ -1457,7 +1623,7 @@ _mutate_map :: proc(
 			_mutate_value(rng, &v.entries[i].val, vs, dict, depth + 1, allocator)
 		}
 	case 1:
-		if len(v.entries) < 8 {
+		if len(v.entries) < max_entries {
 			next, err := make([]Wire_Map_Entry, len(v.entries) + 1, allocator)
 			if err == .None {
 				copy(next, v.entries)

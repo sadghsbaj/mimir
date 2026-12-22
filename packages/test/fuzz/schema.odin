@@ -22,7 +22,7 @@ import tsconfig "mimir_check:tsconfig"
 import ct "mimir_check:types"
 import workspace "../../workspace"
 
-MAX_SCHEMA_LOWER_DEPTH :: 6
+MAX_SCHEMA_LOWER_DEPTH :: 12
 
 // Parsed CLI/API target specification before loading.
 Raw_Target :: struct {
@@ -76,6 +76,69 @@ is_workspace_runtime_file :: proc(meta: program.Program_File_Meta) -> bool {
 	return true
 }
 
+// Resolve `raw_path` relative to `base_dir` via `os.get_absolute_path`, falling back to lexical
+// `filepath.clean` against an absolute base directory when the target does not yet exist (ENOENT).
+@(private = "package", require_results)
+_resolve_abs_or_clean_path :: proc(
+	base_dir: string,
+	raw_path: string,
+	allocator: mem.Allocator,
+) -> (
+	string,
+	bool,
+) {
+	if len(raw_path) == 0 {
+		return "", false
+	}
+	if filepath.is_abs(raw_path) {
+		if p, err := os.get_absolute_path(raw_path, allocator); err == nil {
+			return p, true
+		}
+		cl, cl_err := filepath.clean(raw_path, allocator)
+		if cl_err != .None {
+			return "", false
+		}
+		return cl, true
+	}
+
+	eff_base := base_dir if len(base_dir) > 0 else "."
+	abs_base := eff_base
+	owns_abs_base := false
+	defer if owns_abs_base {
+		delete(abs_base, allocator)
+	}
+	if !filepath.is_abs(eff_base) {
+		if ab, err := os.get_absolute_path(eff_base, allocator); err == nil {
+			abs_base = ab
+			owns_abs_base = true
+		} else if cwd, cerr := os.get_working_directory(allocator); cerr == nil {
+			defer delete(cwd, allocator)
+			if j, jerr := os.join_path({cwd, eff_base}, allocator); jerr == .None {
+				defer delete(j, allocator)
+				if cl, cl_err := filepath.clean(j, allocator); cl_err == .None {
+					abs_base = cl
+					owns_abs_base = true
+				}
+			}
+		}
+	}
+
+	joined, jerr := os.join_path({abs_base, raw_path}, allocator)
+	if jerr != .None {
+		return "", false
+	}
+	defer delete(joined, allocator)
+
+	if p, err := os.get_absolute_path(joined, allocator); err == nil {
+		return p, true
+	}
+	cl, cl_err := filepath.clean(joined, allocator)
+	if cl_err != .None {
+		return "", false
+	}
+	return cl, true
+}
+
 // Parse a single target string (`path/file.ts#exportName` -> Mode A, else path/file -> Mode B).
 // Uses last_index_byte('#') so directory paths containing '#' still parse cleanly.
 @(require_results)
@@ -107,24 +170,9 @@ parse_target_arg :: proc(
 		}
 	}
 
-	abs_path: string
-	if filepath.is_abs(raw_path) {
-		p, err := os.get_absolute_path(raw_path, allocator)
-		if err != nil {
-			return {}, false
-		}
-		abs_path = p
-	} else {
-		joined, jerr := os.join_path({base_dir if len(base_dir) > 0 else ".", raw_path}, allocator)
-		if jerr != .None {
-			return {}, false
-		}
-		defer delete(joined, allocator)
-		p, err := os.get_absolute_path(joined, allocator)
-		if err != nil {
-			return {}, false
-		}
-		abs_path = p
+	abs_path, aok := _resolve_abs_or_clean_path(base_dir, raw_path, allocator)
+	if !aok {
+		return {}, false
 	}
 
 	exp_copy := ""
@@ -586,7 +634,7 @@ _build_single_export_spec :: proc(
 			return {}, false
 		}
 		for pi, idx in sig.params {
-			seen_types: [dynamic; 16]ct.Type_Id
+			seen_types: [dynamic; 32]ct.Type_Id
 			lowered, unsupported, cyclic := _lower_ts_type(&spec.arena, chk, pi.type_id, &seen_types, 0)
 			if unsupported || cyclic || lowered == nil {
 				if pi.is_optional {
@@ -700,7 +748,7 @@ _lower_ts_type :: proc(
 	a: ^arena.Arena,
 	chk: ^checker.Checker,
 	tid_in: ct.Type_Id,
-	seen: ^[dynamic; 16]ct.Type_Id,
+	seen: ^[dynamic; 32]ct.Type_Id,
 	depth: int,
 ) -> (
 	schema: ^Fuzz_Schema,
@@ -713,32 +761,15 @@ _lower_ts_type :: proc(
 	if tid_in == ct.TYPE_UNKNOWN {
 		return _new_schema(a, .Unknown), false, false
 	}
-	if depth >= MAX_SCHEMA_LOWER_DEPTH {
-		return nil, false, true
-	}
 
 	h := ct.store_header(&chk.store, tid_in)
 	if h == nil {
 		return _new_schema(a, .Any), false, false
 	}
 
-	// Cycle detection: return distinct `cyclic = true` so callers terminate containers/optional fields
-	// cleanly and reject uninhabited required cycles like `interface A { self: A }` (P0-16)!
-	for prev in seen {
-		if prev == tid_in {
-			return nil, false, true
-		}
-	}
-	pushed := false
-	if len(seen) < cap(seen) {
-		append(seen, tid_in)
-		pushed = true
-	}
-	defer if pushed {
-		_, _ = pop_safe(seen)
-	}
-
-	switch h.kind {
+	// Lower non-recursive leaf types BEFORE depth/cycle guards so leaf fields (e.g. `label: string`)
+	// inside deeply unrolled recursive interfaces never falsely report `cyclic = true`.
+	#partial switch h.kind {
 	case .Intrinsic:
 		if .String in h.flags {
 			return _new_schema(a, .String), false, false
@@ -798,6 +829,35 @@ _lower_ts_type :: proc(
 			return _new_schema(a, .BigInt), false, false
 		}
 		return _new_schema(a, .Any), false, false
+	}
+
+	if depth >= MAX_SCHEMA_LOWER_DEPTH {
+		return nil, false, true
+	}
+
+	// Cycle detection (Study 3 P1 #3): allow a recursive `Type_Id` to unroll up to 2 levels
+	// (`cycle_count < 2` in the active recursion stack) before triggering the `cyclic` terminator
+	// so recursive interfaces like `TreeNode { label: string; children: TreeNode[]; next?: TreeNode }`
+	// generate non-empty 1-2 level trees while uninhabited required cycles (`A { self: A }`) still reject!
+	cycle_count := 0
+	for prev in seen {
+		if prev == tid_in {
+			cycle_count += 1
+		}
+	}
+	if cycle_count >= 2 {
+		return nil, false, true
+	}
+	pushed := false
+	if len(seen) < cap(seen) {
+		append(seen, tid_in)
+		pushed = true
+	}
+	defer if pushed {
+		_, _ = pop_safe(seen)
+	}
+
+	#partial switch h.kind {
 
 	case .Type_Parameter:
 		con := checker.get_type_param_constraint(chk, tid_in)
@@ -2191,10 +2251,44 @@ _build_resolve_map_and_dict :: proc(
 		}
 	}
 
+	seen_json, _ := make(map[string]struct{}, 8, allocator)
+	defer delete(seen_json)
+
 	for fid in direct_imports {
-		if int(fid) < len(prog.files) && prog.files[fid].prog != nil {
-			fuzz_dict_extract_program(&spec.dict, prog.files[fid].prog)
+		if int(fid) >= len(prog.files) {
+			continue
 		}
+		fmeta := prog.files[fid]
+		if fmeta.prog != nil {
+			fuzz_dict_extract_program(&spec.dict, fmeta.prog)
+		} else if strings.has_suffix(fmeta.path, ".json") {
+			seen_json[fmeta.path] = {}
+			if fmeta.sf != nil && len(fmeta.sf.text) > 0 {
+				fuzz_dict_extract_json(&spec.dict, fmeta.sf.text)
+			} else {
+				fuzz_dict_extract_json_file(&spec.dict, fmeta.path, allocator)
+			}
+		}
+	}
+
+	// Also seed static dictionary tokens from any resolved workspace `.json` module (including transitive
+	// imports and tsconfig path aliases like `@lib/meta.json` — Study 3 P1 #1).
+	for edge in edges_dyn {
+		if !strings.has_suffix(edge.target_file, ".json") {
+			continue
+		}
+		if _, dup := seen_json[edge.target_file]; dup {
+			continue
+		}
+		seen_json[edge.target_file] = {}
+		if jfid, found := prog.path_to_file[edge.target_file]; found && int(jfid) < len(prog.files) {
+			jmeta := prog.files[jfid]
+			if jmeta.sf != nil && len(jmeta.sf.text) > 0 {
+				fuzz_dict_extract_json(&spec.dict, jmeta.sf.text)
+				continue
+			}
+		}
+		fuzz_dict_extract_json_file(&spec.dict, edge.target_file, allocator)
 	}
 
 	spec.resolve_edges = edges_dyn[:]

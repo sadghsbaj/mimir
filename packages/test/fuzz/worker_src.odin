@@ -37,6 +37,7 @@ const ErrIsError = typeof Error.isError === "function" ? Error.isError : null;
 const BigIntCtor = BigInt;
 const DateCtor = Date;
 const Uint8ArrayCtor = Uint8Array;
+const JsonStringify = JSON.stringify;
 const PromiseResolve = Promise.resolve.bind(Promise);
 
 const MAGIC0 = 0x4d; // 'M'
@@ -401,6 +402,7 @@ function parseAllowThrows(policyStr) {
 	if (raw === "" || raw === "none") return { mode: "none", names: null };
 	if (raw === "all") return { mode: "all", names: null };
 	if (raw === "custom") return { mode: "custom", names: null };
+	if (raw === "error") return { mode: "error", names: null };
 	const set = new SetCtor();
 	const parts = raw.split(",");
 	for (let i = 0; i < parts.length; i++) {
@@ -424,14 +426,35 @@ function safeIsErrorInstance(err) {
 	}
 }
 
+function safePreviewObject(val) {
+	try {
+		const j = JsonStringify(val);
+		if (typeof j === "string") {
+			return j.length > 120 ? j.slice(0, 117) + "..." : j;
+		}
+	} catch {
+		// circular reference, BigInt, or throwing getter/toJSON -> fall through
+	}
+	return null;
+}
+
 function safeStringify(val) {
 	if (typeof val === "string") return val;
 	try {
 		if (val === null) return "null";
 		if (val === undefined) return "undefined";
 		if (typeof val === "symbol") return FnCall.call(SymToString, val);
-		if (typeof val === "object" && ObjGetPrototypeOf(val) === null) {
-			return "[Object: null prototype]";
+		if (typeof val === "object") {
+			if (ObjGetPrototypeOf(val) === null) {
+				const preview = safePreviewObject(val);
+				return preview !== null ? preview : "[Object: null prototype]";
+			}
+			const s = String(val);
+			if (s === "[object Object]") {
+				const preview = safePreviewObject(val);
+				if (preview !== null) return preview;
+			}
+			return s;
 		}
 		return String(val);
 	} catch {
@@ -457,7 +480,14 @@ function extractErrorInfo(err) {
 		}
 		let message = "";
 		try {
-			message = typeof err.message === "string" ? err.message : safeStringify(err);
+			if (typeof err.message === "string") {
+				message = err.message;
+			} else if (!isErrorInstance && typeof err === "object") {
+				const preview = safePreviewObject(err);
+				message = preview !== null ? preview : safeStringify(err);
+			} else {
+				message = safeStringify(err);
+			}
 		} catch {
 			message = "<throwing message getter>";
 		}
@@ -476,6 +506,7 @@ function extractErrorInfo(err) {
 function isErrorAllowed(info, policy) {
 	if (policy.mode === "all") return true;
 	if (policy.mode === "none") return false;
+	if (policy.mode === "error") return info.isErrorInstance === true;
 	if (policy.mode === "custom") {
 		// Require a genuine Error subclass whose constructor/name is NOT a JS built-in Error type.
 		if (!info.isErrorInstance) return false;

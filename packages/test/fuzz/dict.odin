@@ -3,16 +3,21 @@ package fuzz
 
 import "core:math"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:unicode/utf8"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:regex"
+import "mimir:source"
+import sp "mimir:span"
+import mjson "../../json"
 
 MAX_DICT_STRING_LEN :: 128
 MAX_DICT_STRINGS    :: 512
 MAX_DICT_NUMBERS    :: 256
 MAX_DICT_PUMPS      :: 64
+MAX_DICT_JSON_BYTES :: 1 * mem.Megabyte
 
 // Dictionary of AST-extracted literals, regex tokens, and synthesized ReDoS pumps.
 Fuzz_Dict :: struct {
@@ -536,4 +541,96 @@ _emit_redos_pumps :: proc(d: ^Fuzz_Dict, prefix: []u8, ch: u8) {
 
 	// Ensure utf8 import is meaningfully used if needed for future unicode pumps; keep clean check.
 	_ = utf8.RUNE_SELF
+}
+
+// Extract string and numeric constants from a JSON/JSONC source string into `d` using `packages/json`.
+// Leaf values are extracted before object keys so data constants take priority in initial seeds.
+fuzz_dict_extract_json :: proc(d: ^Fuzz_Dict, json_text: string) {
+	if d == nil || len(json_text) == 0 || len(json_text) > MAX_DICT_JSON_BYTES {
+		return
+	}
+	tmp_arena: arena.Arena
+	if arena.init(&tmp_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 256 * mem.Kilobyte,
+	}) != nil {
+		return
+	}
+	defer arena.destroy(&tmp_arena)
+
+	sf, sferr := source.from_string(sp.SOURCE_ID_FIRST, "<dict.json>", json_text, {})
+	if sferr != nil {
+		return
+	}
+	res := mjson.parse(&tmp_arena, &sf, nil, mjson.JSON_OPTIONS_JSONC)
+	if res.doc == nil || !res.doc.has_root {
+		return
+	}
+	_extract_json_dict_value(d, &res.doc.root, 0)
+}
+
+// Read and extract dictionary tokens from a workspace `.json` file on disk (bounded to 1 MiB).
+fuzz_dict_extract_json_file :: proc(d: ^Fuzz_Dict, file_path: string, allocator: mem.Allocator) {
+	if d == nil || len(file_path) == 0 {
+		return
+	}
+	fi, serr := os.stat(file_path, allocator)
+	if serr != nil {
+		return
+	}
+	fsize := fi.size
+	ftype := fi.type
+	os.file_info_delete(fi, allocator)
+	if ftype != .Regular || fsize <= 0 || fsize > MAX_DICT_JSON_BYTES {
+		return
+	}
+	raw, rerr := os.read_entire_file(file_path, allocator)
+	if rerr != nil {
+		return
+	}
+	defer delete(raw, allocator)
+	fuzz_dict_extract_json(d, string(raw))
+}
+
+@(private = "file")
+_MAX_JSON_DICT_DEPTH :: 32
+
+@(private = "file")
+_extract_json_dict_value :: proc(d: ^Fuzz_Dict, v: ^mjson.Value, depth: int) {
+	if d == nil || v == nil || depth > _MAX_JSON_DICT_DEPTH {
+		return
+	}
+	#partial switch v.kind {
+	case .String:
+		if s, ok := mjson.value_string(v); ok && len(s) >= 1 && len(s) <= MAX_DICT_STRING_LEN {
+			fuzz_dict_add_string(d, s)
+		}
+	case .Int, .Float:
+		if num, ok := mjson.value_number(v); ok {
+			fuzz_dict_add_number(d, num)
+			if math.abs(num) < 1e15 {
+				fuzz_dict_add_number(d, num - 1)
+				fuzz_dict_add_number(d, num + 1)
+			}
+		}
+	case .Array:
+		if elems, ok := mjson.value_array(v); ok {
+			for &el in elems {
+				_extract_json_dict_value(d, &el, depth + 1)
+			}
+		}
+	case .Object:
+		if obj, ok := mjson.value_object(v); ok {
+			// Pass 1: extract member values first so magic constants enter early initial seeds.
+			for &m in obj.members {
+				_extract_json_dict_value(d, &m.value, depth + 1)
+			}
+			// Pass 2: also seed object keys (useful for JSON lookup tables).
+			for &m in obj.members {
+				if len(m.key) >= 1 && len(m.key) <= MAX_DICT_STRING_LEN {
+					fuzz_dict_add_string(d, m.key)
+				}
+			}
+		}
+	}
 }

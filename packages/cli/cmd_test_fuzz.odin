@@ -1,11 +1,9 @@
 #+vet explicit-allocators
 package mimir_cli
 
-import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
-import "core:slice"
 import "core:strconv"
 import "core:strings"
 import test_fuzz "mimir_test:fuzz"
@@ -154,6 +152,10 @@ _cmd_test_fuzz :: proc(
 			if val, matched, ok := _parse_flag_value(args, &i, "--allow-throws"); matched {
 				if !ok {
 					_write_err_line(io_ctx.stderr, "error: '--allow-throws' requires a policy (none|custom|error|all or CSV error names)")
+					return .Usage_Or_Config
+				}
+				if !_validate_cli_fuzz_allow_throws(val) {
+					_write_err_line(io_ctx.stderr, "error: invalid '--allow-throws' value '", val, "' (expected: none|custom|error|all or CSV error class identifiers)")
 					return .Usage_Or_Config
 				}
 				has_allow_throws = true
@@ -354,35 +356,11 @@ _cmd_test_fuzz :: proc(
 		}
 	}
 
-	// In `--regression` mode with no explicit targets, also discover targets from all saved crash
-	// files under `<fuzz_cache_dir>/crashes/` so both Mode A (`file#export`) and Mode B crashes replay!
-	if flag_regression && len(resolved_targets) == 0 {
-		has_corrupt_crash := _collect_regression_crash_targets(
-			fuzz_cache_dir,
-			cfg.project_root,
-			&resolved_targets,
-			io_ctx,
-			allocator,
-		)
-		if has_corrupt_crash {
-			return .Diag_Error
-		}
-		if len(resolved_targets) == 0 {
-			// Also check whether Mode B fuzz files exist; if neither saved crashes nor Mode B files exist,
-			// regression succeeds cleanly with 0 crashes!
-			patterns := cfg.test.fuzz.patterns if len(cfg.test.fuzz.patterns) > 0 else config.DEFAULT_TEST_FUZZ_PATTERNS[:]
-			mode_b, _ := test_fuzz.discover_fuzz_files(cfg.project_root, patterns, allocator)
-			if len(mode_b) == 0 {
-				delete(mode_b)
-				empty_report := test_fuzz.Fuzz_Report{passed = true}
-				fmt_err := test_fuzz.format_fuzz_report_jsonl(io_ctx.stdout, &empty_report) if json_mode else test_fuzz.format_fuzz_report(io_ctx.stdout, &empty_report)
-				return .IO_Error if fmt_err != .None else .Ok
-			}
-			for f in mode_b {
-				_, _ = append(&resolved_targets, f)
-			}
-			delete(mode_b)
-		}
+	// When `--time` / `--time-ms` is passed explicitly without `--runs`, default to time-boxed
+	// unlimited (`runs = 0`) instead of stopping early at `default_runs = 5000` (Study 3 P1 #2).
+	if has_time_ms && !has_runs {
+		cli_runs = 0
+		has_runs = true
 	}
 
 	opts := test_fuzz.Fuzz_Options{
@@ -475,7 +453,65 @@ _parse_fuzz_loader_flag :: proc "contextless" (val: string) -> (config.Test_Fuzz
 	return .Auto, false
 }
 
+@(private = "file", require_results)
+_is_fuzz_js_ident_start :: #force_inline proc "contextless" (c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+@(private = "file", require_results)
+_is_fuzz_js_ident_cont :: #force_inline proc "contextless" (c: u8) -> bool {
+	return _is_fuzz_js_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+// Validate `--allow-throws` fail-fast matching `packages/config/validate.odin:_validate_fuzz_allow_throws`.
+@(private = "file", require_results)
+_validate_cli_fuzz_allow_throws :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i in 0 ..< len(s) {
+		if s[i] == 0 {
+			return false
+		}
+	}
+	if s == "custom" || s == "none" || s == "error" || s == "all" {
+		return true
+	}
+
+	n := len(s)
+	seg_start := 0
+	seg_count := 0
+	for i := 0; i <= n; i += 1 {
+		if i == n || s[i] == ',' {
+			a := seg_start
+			b := i
+			for a < b && (s[a] == ' ' || s[a] == '\t') {
+				a += 1
+			}
+			for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') {
+				b -= 1
+			}
+			if a >= b {
+				return false
+			}
+			if !_is_fuzz_js_ident_start(s[a]) {
+				return false
+			}
+			for k := a + 1; k < b; k += 1 {
+				if !_is_fuzz_js_ident_cont(s[k]) {
+					return false
+				}
+			}
+			seg_count += 1
+			seg_start = i + 1
+		}
+	}
+	return seg_count > 0
+}
+
 // Resolve a CLI fuzz target (`file#exportName`, file path, or directory) relative to `start_dir`.
+// Falls back to lexical `filepath.clean` when the file does not exist so missing files reach
+// `load_target_specs` and emit crisp `DIAG_X_FUZZ_TARGET_NOT_FOUND` (X19100) JSONL (T7 P1-8).
 @(private = "file", require_results)
 _resolve_fuzz_target_arg :: proc(
 	raw: string,
@@ -498,7 +534,29 @@ _resolve_fuzz_target_arg :: proc(
 		export_suffix = raw[hash_idx:]
 	}
 
-	resolved, owned, ok := _resolve_path_from_dir(start_dir, raw_path, allocator)
+	eff_start := start_dir if len(start_dir) > 0 else "."
+	abs_start := eff_start
+	owns_abs_start := false
+	defer if owns_abs_start {
+		delete(abs_start, allocator)
+	}
+	if !filepath.is_abs(eff_start) {
+		if ab, err := os.get_absolute_path(eff_start, allocator); err == nil {
+			abs_start = ab
+			owns_abs_start = true
+		} else if cwd, cerr := os.get_working_directory(allocator); cerr == nil {
+			defer delete(cwd, allocator)
+			if j, jerr := os.join_path({cwd, eff_start}, allocator); jerr == .None {
+				defer delete(j, allocator)
+				if cl, cl_err := filepath.clean(j, allocator); cl_err == .None {
+					abs_start = cl
+					owns_abs_start = true
+				}
+			}
+		}
+	}
+
+	resolved, owned, ok := _resolve_path_from_dir(abs_start, raw_path, allocator)
 	if !ok {
 		return "", false
 	}
@@ -506,9 +564,15 @@ _resolve_fuzz_target_arg :: proc(
 		delete(resolved, allocator)
 	}
 
-	abs_p, aerr := os.get_absolute_path(resolved, allocator)
-	if aerr != nil {
-		return "", false
+	abs_p: string
+	if p, aerr := os.get_absolute_path(resolved, allocator); aerr == nil {
+		abs_p = p
+	} else {
+		cl, cl_err := filepath.clean(resolved, allocator)
+		if cl_err != .None {
+			return "", false
+		}
+		abs_p = cl
 	}
 	if len(export_suffix) == 0 {
 		return abs_p, true
@@ -519,87 +583,6 @@ _resolve_fuzz_target_arg :: proc(
 		return "", false
 	}
 	return joined, true
-}
-
-// Scan `<fuzz_cache_dir>/crashes/<target-key>/*.json` and collect deduplicated `file#export` targets.
-// Returns `true` if any corrupt crash file was encountered (fails closed!).
-@(private = "file", require_results)
-_collect_regression_crash_targets :: proc(
-	fuzz_cache_dir: string,
-	project_root: string,
-	out_targets: ^[dynamic]string,
-	io_ctx: Run_IO,
-	allocator: mem.Allocator,
-) -> bool {
-	crashes_root, jerr := os.join_path({fuzz_cache_dir, "crashes"}, allocator)
-	if jerr != .None {
-		return false
-	}
-	defer delete(crashes_root, allocator)
-
-	if !os.is_directory(crashes_root) {
-		return false
-	}
-
-	subdirs, derr := os.read_all_directory_by_path(crashes_root, allocator)
-	if derr != nil {
-		return false
-	}
-	defer os.file_info_slice_delete(subdirs, allocator)
-
-	seen, serr := make(map[string]struct{}, 16, allocator)
-	if serr != .None {
-		return false
-	}
-	defer delete(seen)
-
-	had_corrupt := false
-	for sd in subdirs {
-		if sd.type != .Directory {
-			continue
-		}
-		files, ferr := os.read_all_directory_by_path(sd.fullpath, allocator)
-		if ferr != nil {
-			continue
-		}
-		for fi in files {
-			if fi.type != .Regular || !strings.has_suffix(fi.name, ".json") {
-				continue
-			}
-			rec, wire, lok := test_fuzz.load_crash_file(fi.fullpath, allocator)
-			if !lok {
-				_write_err_line(io_ctx.stderr, "E[X19107]: corrupt or invalid regression crash file: '", fi.fullpath, "'")
-				had_corrupt = true
-				continue
-			}
-			delete(wire, allocator)
-
-			file_abs := ""
-			if filepath.is_abs(rec.file) {
-				file_abs, _ = strings.clone(rec.file, allocator)
-			} else if joined, jjerr := os.join_path({project_root, rec.file}, allocator); jjerr == .None {
-				file_abs = joined
-			}
-			target_spec := fmt.aprintf("%s#%s", file_abs, rec.export_name, allocator = allocator)
-			delete(file_abs, allocator)
-			test_fuzz.crash_record_destroy(&rec, allocator)
-
-			if _, dup := seen[target_spec]; dup {
-				delete(target_spec, allocator)
-				continue
-			}
-			seen[target_spec] = {}
-			if _, aerr := append(out_targets, target_spec); aerr != .None {
-				delete(target_spec, allocator)
-			}
-		}
-		os.file_info_slice_delete(files, allocator)
-	}
-
-	if len(out_targets^) > 1 {
-		slice.sort(out_targets^[:])
-	}
-	return had_corrupt
 }
 
 @(private = "file", require_results)
@@ -651,7 +634,7 @@ _write_test_fuzz_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"  file#exportName        Fuzz an exported JS/TS function (auto-derived input schema)\n" +
 		"  file | dir             Run *.fuzz.* / *.prop.* property test files (omit for auto-discovery)\n" +
 		"flags:\n" +
-		"  --time, --time-ms <d>  Time budget per target (e.g. 5000, 500ms, 5s, 2m; def 5000ms)\n" +
+		"  --time, --time-ms <d>  Time budget per target (e.g. 5000, 500ms, 5s, 2m; def 5000ms; implies --runs 0 unless --runs is set)\n" +
 		"  --runs <N>             Max executions per target (0 = time-boxed unlimited; def 5000)\n" +
 		"  --seed <u64>           Deterministic PRNG seed (decimal or 0x hex)\n" +
 		"  --timeout-ms <N>       Per-execution hang/ReDoS watchdog timeout in ms (50..60000; def 250)\n" +

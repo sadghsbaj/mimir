@@ -1,7 +1,9 @@
 #+vet explicit-allocators
 package fuzz
 
+import "core:strings"
 import "mimir:diag"
+import "mimir:source"
 import sp "mimir:span"
 
 // Return true iff code lies strictly inside the fuzz diagnostic partition X19100..=X19199.
@@ -66,6 +68,36 @@ oracle_from_name :: proc "contextless" (name: string) -> Fuzz_Oracle_Kind {
 		return .None
 	}
 	return .None
+}
+
+// Register a path-only Source_File on `report` so formatted diagnostics populate `"f":"<file_path>"`.
+@(require_results)
+register_fuzz_diag_source :: proc(report: ^Fuzz_Report, file_path: string) -> sp.Source_Id {
+	if report == nil || len(file_path) == 0 || report.allocator.procedure == nil {
+		return sp.SOURCE_ID_NONE
+	}
+	for sf in report.diag_sources {
+		if sf.path == file_path {
+			return sf.id
+		}
+	}
+	if cap(report.diag_sources) == 0 {
+		srcs, merr := make([dynamic]source.Source_File, 0, 4, report.allocator)
+		if merr != .None {
+			return sp.SOURCE_ID_NONE
+		}
+		report.diag_sources = srcs
+	}
+	cloned, cerr := strings.clone(file_path, report.allocator)
+	if cerr != .None {
+		return sp.SOURCE_ID_NONE
+	}
+	id := sp.Source_Id(len(report.diag_sources))
+	if _, aerr := append(&report.diag_sources, source.Source_File{id = id, path = cloned}); aerr != .None {
+		delete(cloned, report.allocator)
+		return sp.SOURCE_ID_NONE
+	}
+	return id
 }
 
 // Push a structured fuzz diagnostic into `bag` (with cloned owned strings).

@@ -845,7 +845,7 @@ _format_value_js :: proc(b: ^strings.Builder, v: Wire_Value, depth: int) {
 		} else if v.float_val == 0 && (transmute(u64)v.float_val >> 63) == 1 {
 			strings.write_string(b, "-0")
 		} else {
-			strings.write_string(b, strconv.write_float(num_buf[:], v.float_val, 'g', 17, 64))
+			strings.write_string(b, strconv.write_float(num_buf[:], v.float_val, 'g', 17, 64, {}))
 		}
 	case .String:
 		_write_js_quoted_string(b, v.str_val)
@@ -895,7 +895,11 @@ _format_value_js :: proc(b: ^strings.Builder, v: Wire_Value, depth: int) {
 			if i > 0 {
 				strings.write_string(b, ", ")
 			}
-			_write_js_quoted_string(b, p.key)
+			if p.key == "__proto__" {
+				strings.write_string(b, `["__proto__"]`)
+			} else {
+				_write_js_quoted_string(b, p.key)
+			}
 			strings.write_string(b, ": ")
 			_format_value_js(b, p.val, depth + 1)
 		}
@@ -918,7 +922,7 @@ _format_value_js :: proc(b: ^strings.Builder, v: Wire_Value, depth: int) {
 		if math.is_nan(v.float_val) || math.is_inf(v.float_val, 0) {
 			strings.write_string(b, "NaN")
 		} else {
-			strings.write_string(b, strconv.write_float(num_buf[:], v.float_val, 'g', 17, 64))
+			strings.write_string(b, strconv.write_float(num_buf[:], v.float_val, 'g', 17, 64, {}))
 		}
 		strings.write_byte(b, ')')
 	}

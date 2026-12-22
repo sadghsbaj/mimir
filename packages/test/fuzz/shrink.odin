@@ -365,19 +365,12 @@ _shrink_int :: proc(val: i64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value) {
 @(private = "file")
 _shrink_float :: proc(val: f64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value) {
 	target := _clamp_f64(0.0, schema)
-	if math.is_nan(val) || math.is_inf(val, 0) {
-		_, _ = append(out, Wire_Value{tag = .Float64, float_val = target})
-		return
-	}
-	if val == target {
-		return
-	}
 
-	cands: [5]f64
+	cands: [10]f64
 	n := 0
-	add_f64 :: proc(arr: ^[5]f64, count: ^int, cur, cand: f64, s: ^Fuzz_Schema) {
+	add_f64 :: proc(arr: ^[10]f64, count: ^int, cur, cand: f64, s: ^Fuzz_Schema) {
 		cl := _clamp_f64(cand, s)
-		if math.is_nan(cl) || cl == cur || count^ >= len(arr) {
+		if math.is_nan(cl) || math.is_inf(cl, 0) || cl == cur || count^ >= len(arr) {
 			return
 		}
 		for i in 0 ..< count^ {
@@ -389,12 +382,70 @@ _shrink_float :: proc(val: f64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value)
 		count^ += 1
 	}
 
+	if math.is_nan(val) || math.is_inf(val, 0) {
+		add_f64(&cands, &n, val, target, schema)
+		add_f64(&cands, &n, val, 0.0, schema)
+		add_f64(&cands, &n, val, 1.0, schema)
+		add_f64(&cands, &n, val, -1.0, schema)
+		for i in 0 ..< n {
+			_, _ = append(out, Wire_Value{tag = .Float64, float_val = cands[i]})
+		}
+		return
+	}
+	if val == target {
+		return
+	}
+
+	is_int := math.trunc(val) == val
+	dist := math.abs(val - target)
+
+	// 1. Always test canonical integers clamped to [min, max] FIRST before bisecting!
+	//    Guarantees strict progress (never cycles): integers only move to strictly closer
+	//    integers (or flip negative -> positive once), while non-integers try 0, 1, -1, trunc(val).
 	add_f64(&cands, &n, val, target, schema)
-	add_f64(&cands, &n, val, math.trunc(val), schema)
-	add_f64(&cands, &n, val, (val + target) * 0.5, schema)
-	add_f64(&cands, &n, val, (val * 3.0 + target) * 0.25, schema)
+	if !is_int || math.abs(0.0 - target) < dist {
+		add_f64(&cands, &n, val, 0.0, schema)
+	}
+	if !is_int || val < 0 || math.abs(1.0 - target) < dist {
+		add_f64(&cands, &n, val, 1.0, schema)
+	}
+	if !is_int || (val < 0 && math.abs(-1.0 - target) < dist) {
+		add_f64(&cands, &n, val, -1.0, schema)
+	}
+	if !is_int {
+		add_f64(&cands, &n, val, math.trunc(val), schema)
+	}
 	if val < 0 {
 		add_f64(&cands, &n, val, -val, schema)
+	}
+
+	// 2. Integer-preserving bisection toward target when |val - target| > 1.
+	if dist > 1.0 {
+		mid_i := math.trunc((val + target) * 0.5)
+		if math.abs(mid_i - target) < dist {
+			add_f64(&cands, &n, val, mid_i, schema)
+		}
+		q3_i := math.trunc((val * 3.0 + target) * 0.25)
+		if math.abs(q3_i - target) < dist {
+			add_f64(&cands, &n, val, q3_i, schema)
+		}
+		step_i := math.trunc(val) - 1.0 if val > target else math.trunc(val) + 1.0
+		if math.abs(step_i - target) < dist {
+			add_f64(&cands, &n, val, step_i, schema)
+		}
+	}
+
+	// 3. Fractional bisection ONLY for already non-integer floats with bounded precision (> 1e-6),
+	//    so canonical integers like -1 never degrade into -3.53e-74 over 256 steps!
+	if !is_int && dist > 1e-6 {
+		mid := (val + target) * 0.5
+		if math.abs(mid - val) > 1e-6 {
+			add_f64(&cands, &n, val, mid, schema)
+		}
+		q3 := (val * 3.0 + target) * 0.25
+		if math.abs(q3 - val) > 1e-6 {
+			add_f64(&cands, &n, val, q3, schema)
+		}
 	}
 
 	for i in 0 ..< n {

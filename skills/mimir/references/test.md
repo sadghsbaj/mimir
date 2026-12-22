@@ -40,7 +40,7 @@ Native AST mutant schemata (JS/TS/JSX/TSX/Svelte/Astro, zero disk pollution via 
 | Flag | Values / Default | Meaning |
 |---|---|---|
 | `[paths...]` | files / dirs | Optional source targets (cannot combine with `--changed`; use `--` before `-`-prefixed paths). |
-| `--changed` | bool | Scope mutation targets to git-changed workspace source files. |
+| `--changed` | bool | Scope mutation targets to git-changed workspace source files (exits `0` with 0 mutants when no mutable files changed). |
 | `--base <ref>` | git ref | Include committed changes in `<ref>...HEAD` (requires `--changed`; must not start with `-`). |
 | `--budget <N>` | `0..100000` (def `0`) | Maximum mutants to execute (`0` = unlimited). |
 | `--mutators <csv>` | CSV / repeatable (def `all`) | Mutator families: `all`, `arithmetic`, `equality`, `logical`, `conditional`, `boolean`, `block`, `string`, `array`, `object`, `optional_chain`, `method_expr`, `assignment`, `update`, `regex` (prefix `!` to exclude). |
@@ -51,8 +51,8 @@ Native AST mutant schemata (JS/TS/JSX/TSX/Svelte/Astro, zero disk pollution via 
 | `--exclude <glob>` | glob (repeatable) | Override `[test.mutate].exclude` globs. |
 | `--type-check` / `--no-type-check` | bool (def `true`) | Enable/disable TypeScript `Overlay_FS` mutant pre-filter. |
 | `--cache` / `--no-cache` | bool (def `true`) | Enable/disable SQLite incremental mutation cache. |
-| `--dry-run` | bool | Discover mutants and run dry-run coverage only without executing mutations. |
-| `--min-score <0..100>` | float (def disabled) | Opt-in CI gate: exit `1` if Stryker mutation score falls below `<pct>`. |
+| `--dry-run` | bool | Discover mutants and run dry-run coverage only without executing mutations (cannot combine with `--min-score`). |
+| `--min-score <0..100>` | float (def disabled) | Opt-in CI gate: exit `1` if Stryker mutation score falls below `<pct>` (cannot combine with `--dry-run`). |
 | `--config <path>` | file path | Explicit `mimir.toml` path. |
 | `--json` | bool | Emit strict RFC 8259 JSONL (`mutate_mutant`, `mutate_diagnostic`, `mutate_summary`). |
 | `-h`, `--help` | bool | Print usage and exit `0`. |
@@ -63,15 +63,15 @@ Two target modes: **Mode A** (`file#exportName` — auto-lowers TS/JSDoc paramet
 | Flag | Values / Default | Meaning |
 |---|---|---|
 | `[targets...]` | `file#export` \| file \| dir | Targets to fuzz; omit to auto-discover `[test.fuzz].patterns` (`["**/*.fuzz.*", "**/*.prop.*"]`). |
-| `--time`, `--time-ms <d>` | `100..3600000`ms (def `5000`) | Time budget per target; accepts raw ms or `ms`/`s`/`m` suffixes (e.g. `500ms`, `5s`, `2m`). |
-| `--runs <N>` | `0..10000000` (def `5000`) | Max executions per target (`0` = unlimited within `--time`). |
+| `--time`, `--time-ms <d>` | `100..3600000`ms (def `5000`) | Time budget per target; accepts raw ms or `ms`/`s`/`m` suffixes (e.g. `500ms`, `5s`, `2m`). Defaults to time-boxed unlimited (`--runs 0`) when `--runs` is omitted. |
+| `--runs <N>` | `0..10000000` (def `5000`) | Max executions per target (`0` = unlimited within `--time`; defaults to `0` when `--time`/`--time-ms` is passed without `--runs`). |
 | `--seed <u64>` | decimal or `0x` hex | Deterministic PRNG seed. |
 | `--timeout-ms <N>` | `50..60000` (def `250`) | Per-execution hang/ReDoS watchdog timeout in ms. |
-| `--allow-throws <csv>` | policy (def `custom`) | Expected throw policy: `none`, `custom`, `error`, `all`, or comma-separated error class names. |
+| `--allow-throws <csv>` | policy (def `custom`) | Expected throw policy: `none`, `custom` (`Error` subclasses excluding JS built-ins), `error` (any `Error` instance), `all`, or comma-separated error class names. |
 | `--loader <mode>` | `auto\|native\|tsx\|esbuild` | Module loader policy (`auto`/`native` use built-in Node ESM/TS strip-types worker). |
 | `--stub-assets` / `--no-stub-assets` | bool (def `false`) | Stub static asset imports (`.css`, `.svg`, `.png`, etc.) in worker. |
-| `--repro <crash-file>` | JSON path | Deterministically replay a single persisted crash artifact (exits `0` if fixed, `1` if still failing). |
-| `--regression` | bool | Replay all persisted crash files under `.mimir/cache/fuzz/crashes/` (both Mode A & Mode B). |
+| `--repro <crash-file>` | JSON path | Deterministically replay a single persisted crash artifact (exits `0` if fixed, `1` if still failing, `2` if missing, `3` on I/O error). |
+| `--regression` | bool | Replay all persisted crash files under `.mimir/cache/fuzz/crashes/` (both Mode A & Mode B; exits `0` with 0 targets when no saved crashes exist). |
 | `--no-shrink` | bool | Report raw counterexample without delta shrinking. |
 | `--workers <N>` | `0..64` | Worker concurrency hint. |
 | `--tsconfig <path>` | file path | Explicit `tsconfig.json` for TS schema lowering (overrides `[check].tsconfig`). |
@@ -103,7 +103,7 @@ src/math.ts  L:80.0% (8/10)  B:50.0% (2/4)  F:66.7% (2/3)
 ### JSONL (`--json` on `stdout`)
 - **Unit test:** `test_failure`, `test_diagnostic`, `test_summary` (`status`, `runner`, `exit_code`, `timed_out`, `duration_ms`, `passed`, `failed`, `skipped`, `total`, `suites_*`, `report_valid`, optional `scope`).
 - **Coverage (`--coverage`):** `coverage_file` (lowest `line_pct` first: `file`, `lines`, `branches`, `functions`, `uncovered_lines`, `uncovered_functions`, `uncovered_exports`), `coverage_summary` (`provider`, `files_total`, `files_at_100`, `map_joined`, `lines`, `branches`, `functions`).
-- **Mutation (`test mutate`):** `mutate_mutant` (`id`, `hash`, `file`, `line`, `col`, `mutator`, `status`, `original`, `replacement`, `killing_test`, `duration_ms`, `tests`, `static_hit`, `from_cache`), `mutate_diagnostic`, `mutate_summary` (`ok`, `score`, `total`, `killed`, `timeout`, `survived`, `no_coverage`, `compile_error`, `runtime_error`, `ignored`, `pending`, `cache_hits`, `files`, `budget_truncated`, `dry_run_ms`, `duration_ms`).
+- **Mutation (`test mutate`):** `mutate_mutant` (`id`, `hash`, `file`, `line`, `col`, `end_line`, `end_col`, `mutator`, `status`, `original`, `replacement`, `killing_test`, `duration_ms`, `tests`, `static_hit`, `from_cache`), `mutate_diagnostic`, `mutate_summary` (`ok`, `score`, `total`, `killed`, `timeout`, `survived`, `no_coverage`, `compile_error`, `runtime_error`, `ignored`, `pending`, `cache_hits`, `files`, `budget_truncated`, `dry_run_ms`, `duration_ms`).
 - **Fuzz (`test fuzz`):** `fuzz_summary` (`passed`, `seed`, `runs`, `edges`, `elapsed_ms`, `findings`), `fuzz_target`, `fuzz_finding` (`code`, `oracle`, `target`, `file`, `export`, `seed`, `args`, `error_name`, `error_message`, `stack`, `polluted_target`, `polluted_key`, `shrink_steps`, `crash_file`), plus `mimir:diag` records on engine/target errors.
 
 ## 4. Exit Codes & Diagnostic Code Partitions
@@ -111,10 +111,10 @@ src/math.ts  L:80.0% (8/10)  B:50.0% (2/4)  F:66.7% (2/3)
 ### Exit Codes
 | Code | `mimir test` | `mimir test mutate` | `mimir test fuzz` |
 |---|---|---|---|
-| `0` | All tests passed (or `--changed` found 0 affected tests). Coverage never causes non-zero exit. | Mutation run succeeded (surviving mutants are informative; exit `0` unless `--min-score` fails). | Zero crashes/hangs/pollution/errors (or all replayed crashes fixed under `--repro`/`--regression`). |
-| `1` | Test failure, timeout, runner/report error, or invalid `mimir.toml`. | Baseline test suite failed (`X9420`), schemata/worker error (`X9423`/`X9424`), score below `--min-score`, or invalid `mimir.toml`. | Crash, hang/ReDoS, prototype pollution, worker crash, failing `--repro`/`--regression`, or invalid `mimir.toml`. |
-| `2` | Usage/flag error, missing `--config`/path, or runner not found (`X9401`). | Usage/flag error, no targets (`X9421`), runner unavailable (`X9422`), invalid options (`X9425`). | Usage/flag error, target not found (`X19100`), unsupported signature (`X19101`), unsupported Node/loader (`X19102`), invalid target (`X19108`). |
-| `3` | Filesystem/sandbox I/O error or OOM. | Cache/filesystem I/O error (`X9426`) or OOM. | Filesystem I/O or OOM error (`X19109`). |
+| `0` | All tests passed (or `--changed` found 0 affected tests). Coverage never causes non-zero exit. | Mutation run succeeded, or `--changed` found 0 mutable changes (surviving mutants are informative; exit `0` unless `--min-score` fails). | Zero crashes/hangs/pollution/errors (or all replayed crashes fixed / 0 saved crashes under `--repro`/`--regression`). |
+| `1` | Test failure, timeout, runner/report error, or invalid `mimir.toml`. | Baseline test suite failed (`X9420`), schemata/worker error (`X9423`/`X9424`), score below `--min-score`, or invalid `mimir.toml`. | Crash, hang/ReDoS, prototype pollution, worker crash, failing/corrupt `--repro`/`--regression`, or invalid `mimir.toml`. |
+| `2` | Usage/flag error, missing `--config`/path, or runner not found (`X9401`). | Usage/flag error (including `--min-score` with `--dry-run`), no targets (`X9421`), runner unavailable (`X9422`), invalid options (`X9425`). | Usage/flag error (including invalid `--allow-throws`), target or `--repro` file not found (`X19100`), unsupported signature (`X19101`), unsupported Node/loader (`X19102`), invalid target (`X19108`). |
+| `3` | Filesystem/sandbox I/O error or OOM. | Cache/filesystem I/O error (`X9426`) or OOM. | Filesystem I/O (including unreadable `--repro` path) or OOM error (`X19109`). |
 
 ### Diagnostic Partitions (`X9400..X9499` & `X19100..X19199`)
 | Code Range | Domain | Exact Codes |

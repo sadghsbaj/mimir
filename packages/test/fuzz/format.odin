@@ -294,8 +294,14 @@ format_fuzz_report :: proc(w: io.Writer, report: ^Fuzz_Report) -> io.Error {
 	}
 
 	if len(report.diags.items) > 0 {
-		if err := diag.format_bag_compact(w, &report.diags); err != .None {
-			return err
+		if len(report.diag_sources) > 0 {
+			if err := diag.format_bag_compact_multi(w, &report.diags, report.diag_sources[:]); err != .None {
+				return err
+			}
+		} else {
+			if err := diag.format_bag_compact(w, &report.diags); err != .None {
+				return err
+			}
 		}
 	}
 	return .None
@@ -499,8 +505,14 @@ format_fuzz_report_jsonl :: proc(w: io.Writer, report: ^Fuzz_Report) -> io.Error
 	}
 
 	if len(report.diags.items) > 0 {
-		if err := diag.format_bag_jsonl(w, &report.diags); err != .None {
-			return err
+		if len(report.diag_sources) > 0 {
+			if err := diag.format_bag_jsonl_multi(w, &report.diags, report.diag_sources[:]); err != .None {
+				return err
+			}
+		} else {
+			if err := diag.format_bag_jsonl(w, &report.diags); err != .None {
+				return err
+			}
 		}
 	}
 	return .None

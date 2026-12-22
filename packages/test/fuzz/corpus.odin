@@ -688,6 +688,83 @@ persist_crash_finding :: proc(
 	return path
 }
 
+// Categorized failure modes when loading a persisted crash JSON artifact.
+Crash_Load_Error :: enum u8 {
+	None           = 0,
+	Not_Found      = 1,
+	IO_Error       = 2,
+	Invalid_Format = 3,
+}
+
+// Load a persisted JSON crash file with explicit error classification (missing vs I/O vs invalid format).
+@(require_results)
+load_crash_file_ex :: proc(
+	path: string,
+	allocator: mem.Allocator,
+) -> (
+	rec: Crash_Record,
+	wire: []u8,
+	err: Crash_Load_Error,
+) {
+	fi, serr := os.stat(path, allocator)
+	if serr != nil {
+		if serr == .Not_Exist {
+			return {}, nil, .Not_Found
+		}
+		return {}, nil, .IO_Error
+	}
+	fsize := fi.size
+	ftype := fi.type
+	os.file_info_delete(fi, allocator)
+
+	if ftype != .Regular {
+		return {}, nil, .IO_Error
+	}
+	if fsize <= 0 || fsize > MAX_CRASH_FILE_BYTES {
+		return {}, nil, .Invalid_Format
+	}
+
+	raw, rerr := os.read_entire_file(path, allocator)
+	if rerr != nil {
+		if rerr == .Not_Exist {
+			return {}, nil, .Not_Found
+		}
+		return {}, nil, .IO_Error
+	}
+	defer delete(raw, allocator)
+
+	uerr := json.unmarshal(raw, &rec, allocator = allocator)
+	if uerr != nil {
+		if uf, is_uf := uerr.(json.Unknown_Field_Error); is_uf {
+			delete(uf.field, allocator)
+		}
+		crash_record_destroy(&rec, allocator)
+		return {}, nil, .Invalid_Format
+	}
+
+	if rec.version != 1 || len(rec.file) == 0 || len(rec.export_name) == 0 {
+		crash_record_destroy(&rec, allocator)
+		return {}, nil, .Invalid_Format
+	}
+
+	decoded, derr := base64.decode(rec.wire_base64, allocator = allocator)
+	if derr != nil {
+		crash_record_destroy(&rec, allocator)
+		return {}, nil, .Invalid_Format
+	}
+
+	// Validate wire payload upfront so malformed crash files fail cleanly as X19107.
+	checked_args, wire_ok := wire_decode_args(decoded, allocator)
+	if !wire_ok {
+		delete(decoded, allocator)
+		crash_record_destroy(&rec, allocator)
+		return {}, nil, .Invalid_Format
+	}
+	wire_destroy_args(checked_args, allocator)
+
+	return rec, decoded, .None
+}
+
 // Load a persisted JSON crash file, enforcing size limit, schema version == 1, and valid wire decoding.
 @(require_results)
 load_crash_file :: proc(
@@ -698,52 +775,6 @@ load_crash_file :: proc(
 	wire: []u8,
 	ok: bool,
 ) {
-	fi, serr := os.stat(path, allocator)
-	if serr != nil {
-		return {}, nil, false
-	}
-	fsize := fi.size
-	ftype := fi.type
-	os.file_info_delete(fi, allocator)
-
-	if ftype != .Regular || fsize <= 0 || fsize > MAX_CRASH_FILE_BYTES {
-		return {}, nil, false
-	}
-
-	raw, rerr := os.read_entire_file(path, allocator)
-	if rerr != nil {
-		return {}, nil, false
-	}
-	defer delete(raw, allocator)
-
-	uerr := json.unmarshal(raw, &rec, allocator = allocator)
-	if uerr != nil {
-		if uf, is_uf := uerr.(json.Unknown_Field_Error); is_uf {
-			delete(uf.field, allocator)
-		}
-		crash_record_destroy(&rec, allocator)
-		return {}, nil, false
-	}
-
-	if rec.version != 1 || len(rec.file) == 0 || len(rec.export_name) == 0 {
-		crash_record_destroy(&rec, allocator)
-		return {}, nil, false
-	}
-
-	decoded, derr := base64.decode(rec.wire_base64, allocator = allocator)
-	if derr != nil {
-		crash_record_destroy(&rec, allocator)
-		return {}, nil, false
-	}
-
-	// Validate wire payload upfront so malformed crash files fail cleanly as X19107.
-	checked_args, wire_ok := wire_decode_args(decoded, allocator)
-	if !wire_ok {
-		delete(decoded, allocator)
-		crash_record_destroy(&rec, allocator)
-		return {}, nil, false
-	}
-	wire_destroy_args(checked_args, allocator)
-
-	return rec, decoded, true
+	r, w, err := load_crash_file_ex(path, allocator)
+	return r, w, err == .None
 }

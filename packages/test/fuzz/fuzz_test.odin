@@ -157,7 +157,7 @@ test_wire_roundtrip_and_malformed_rejection :: proc(t: ^testing.T) {
 	js_repr := wire_format_args_js(decoded, alloc)
 	defer delete(js_repr, alloc)
 	testing.expect(t, strings.contains(js_repr, `\"world\"`), "JS string escaping expected")
-	testing.expect(t, strings.contains(js_repr, `"__proto__": 1`), "proto key must appear in JS repr")
+	testing.expect(t, strings.contains(js_repr, `["__proto__"]: 1`), "proto key must appear as computed own-property in JS repr")
 	testing.expect(t, strings.contains(js_repr, "9007199254740993n"), "BigInt suffix expected")
 	testing.expect(t, strings.contains(js_repr, "new Uint8Array([1, 127, 255])"), "Uint8Array literal expected")
 
@@ -1825,4 +1825,623 @@ export function checkLimit(n: number): number {
 		}
 	}
 	testing.expect(t, has_esc_diag, "expected X19107 on escaping crash file path")
+}
+
+// =============================================================================
+// H3 Regression Test 1: Typed Record<string, Primitive> Zero False Positives (Mode A & Mode B)
+// =============================================================================
+
+@(test)
+test_h3_record_primitive_zero_false_positives :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Unit checks for `_schema_accepts_object_payload`.
+	s_any := Fuzz_Schema{kind = .Any}
+	s_unk := Fuzz_Schema{kind = .Unknown}
+	s_str := Fuzz_Schema{kind = .String}
+	s_num := Fuzz_Schema{kind = .Number}
+	s_bool := Fuzz_Schema{kind = .Boolean}
+	s_empty_obj := Fuzz_Schema{kind = .Object}
+	s_fixed_fields := [1]Fuzz_Schema_Field{{name = "id", schema = &s_num}}
+	s_fixed_obj := Fuzz_Schema{kind = .Object, fields = s_fixed_fields[:]}
+	s_rec_any := Fuzz_Schema{kind = .Record, key_schema = &s_str, val_schema = &s_any}
+	s_rec_bool := Fuzz_Schema{kind = .Record, key_schema = &s_str, val_schema = &s_bool}
+	s_rec_str := Fuzz_Schema{kind = .Record, key_schema = &s_str, val_schema = &s_str}
+	s_rec_num := Fuzz_Schema{kind = .Record, key_schema = &s_str, val_schema = &s_num}
+	u_vars_ok := [2]^Fuzz_Schema{&s_str, &s_empty_obj}
+	s_union_ok := Fuzz_Schema{kind = .Union, variants = u_vars_ok[:]}
+	u_vars_prim := [2]^Fuzz_Schema{&s_str, &s_num}
+	s_union_prim := Fuzz_Schema{kind = .Union, variants = u_vars_prim[:]}
+
+	testing.expect(t, _schema_accepts_object_payload(nil), "nil schema accepts object payload")
+	testing.expect(t, _schema_accepts_object_payload(&s_any), "any accepts object payload")
+	testing.expect(t, _schema_accepts_object_payload(&s_unk), "unknown accepts object payload")
+	testing.expect(t, _schema_accepts_object_payload(&s_empty_obj), "empty object accepts object payload")
+	testing.expect(t, _schema_accepts_object_payload(&s_rec_any), "Record<string, any> accepts object payload")
+	testing.expect(t, _schema_accepts_object_payload(&s_rec_bool), "Record<string, boolean> accepts {polluted: true}")
+	testing.expect(t, _schema_accepts_object_payload(&s_union_ok), "Union containing empty object accepts object payload")
+
+	testing.expect(t, !_schema_accepts_object_payload(&s_str), "string must NOT accept object payload")
+	testing.expect(t, !_schema_accepts_object_payload(&s_num), "number must NOT accept object payload")
+	testing.expect(t, !_schema_accepts_object_payload(&s_fixed_obj), "fixed-field object must NOT accept unconstrained object payload")
+	testing.expect(t, !_schema_accepts_object_payload(&s_rec_str), "Record<string, string> must NOT accept {polluted: true}")
+	testing.expect(t, !_schema_accepts_object_payload(&s_rec_num), "Record<string, number> must NOT accept {polluted: true}")
+	testing.expect(t, !_schema_accepts_object_payload(&s_union_prim), "string|number union must NOT accept object payload")
+
+	// Live Node v22 E2E: Mode A Record<string, string>, Record<string, number> & Mode B record descriptor.
+	dir := _make_temp_test_dir("h3_rec", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	mode_a_path := _write_file_in_dir(dir, "src/recs.ts", `
+export function upperMap(m: Record<string, string>): number {
+	let total = 0;
+	for (const [, v] of Object.entries(m)) {
+		total += v.toUpperCase().length;
+	}
+	return total;
+}
+
+export function formatScores(m: Record<string, number>): number {
+	let total = 0;
+	for (const [, n] of Object.entries(m)) {
+		total += n.toFixed(2).length;
+	}
+	return total;
+}
+`, alloc)
+	defer delete(mode_a_path, alloc)
+
+	mode_b_path := _write_file_in_dir(dir, "src/recs.fuzz.ts", `
+export const propScoreRecord = {
+	params: [{ kind: "record", key: "string", value: "number" }],
+	run(m: Record<string, number>) {
+		for (const [, n] of Object.entries(m)) {
+			n.toFixed(2);
+		}
+	},
+} as const;
+`, alloc)
+	defer delete(mode_b_path, alloc)
+
+	s1 := fmt.aprintf("%s#upperMap", mode_a_path, allocator = alloc)
+	defer delete(s1, alloc)
+	s2 := fmt.aprintf("%s#formatScores", mode_a_path, allocator = alloc)
+	defer delete(s2, alloc)
+	targets := [3]string{s1, s2, mode_b_path}
+
+	rep, ok := run_fuzz(Fuzz_Options{
+		targets          = targets[:],
+		project_root     = dir,
+		time_ms          = 4000,
+		runs             = 200,
+		has_runs         = true,
+		seed             = 101,
+		has_seed         = true,
+		timeout_ms       = 250,
+		allow_throws     = "none",
+		has_allow_throws = true,
+	}, alloc)
+	defer fuzz_report_destroy(&rep)
+
+	testing.expectf(t, ok && rep.passed && len(rep.findings) == 0, "typed primitive records must have 0 false positives (findings=%d)", len(rep.findings))
+	testing.expect_value(t, len(rep.targets), 3)
+}
+
+// =============================================================================
+// H3 Regression Test 2: --allow-throws error Policy & Plain-Object JSON Preview
+// =============================================================================
+
+@(test)
+test_h3_allow_throws_error_and_plain_object_preview :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("h3_allow_err", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	target_path := _write_file_in_dir(dir, "src/throws.ts", `
+export function throwBuiltinError(n: number): number {
+	if (n === 0) throw new TypeError("builtin type error");
+	throw new Error("standard error");
+}
+
+export function throwPlainCodeObj(n: number): number {
+	void n;
+	throw { code: 400 };
+}
+
+export function throwHugePlainObj(n: number): number {
+	void n;
+	throw { payload: "x".repeat(200) };
+}
+`, alloc)
+	defer delete(target_path, alloc)
+
+	// 1. --allow-throws error MUST allow Error & TypeError instances!
+	s1 := fmt.aprintf("%s#throwBuiltinError", target_path, allocator = alloc)
+	defer delete(s1, alloc)
+	t1 := [1]string{s1}
+	r1, ok1 := run_fuzz(Fuzz_Options{
+		targets          = t1[:],
+		project_root     = dir,
+		time_ms          = 2000,
+		runs             = 64,
+		has_runs         = true,
+		seed             = 7,
+		has_seed         = true,
+		allow_throws     = "error",
+		has_allow_throws = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r1)
+	testing.expect(t, ok1 && r1.passed && len(r1.findings) == 0, "--allow-throws error must allow Error/TypeError instances")
+
+	// 2. --allow-throws error MUST still catch plain object throws and preview JSON (`{"code":400}`)!
+	s2 := fmt.aprintf("%s#throwPlainCodeObj", target_path, allocator = alloc)
+	defer delete(s2, alloc)
+	t2 := [1]string{s2}
+	r2, ok2 := run_fuzz(Fuzz_Options{
+		targets          = t2[:],
+		project_root     = dir,
+		time_ms          = 2000,
+		runs             = 32,
+		has_runs         = true,
+		seed             = 7,
+		has_seed         = true,
+		allow_throws     = "error",
+		has_allow_throws = true,
+		no_shrink        = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r2)
+	testing.expect(t, !ok2 && len(r2.findings) == 1, "--allow-throws error must catch non-Error plain object throws")
+	if len(r2.findings) == 1 {
+		testing.expect_value(t, r2.findings[0].error_message, `{"code":400}`)
+	}
+
+	// 3. Large plain object preview must truncate cleanly to <= 120 chars with "...".
+	s3 := fmt.aprintf("%s#throwHugePlainObj", target_path, allocator = alloc)
+	defer delete(s3, alloc)
+	t3 := [1]string{s3}
+	r3, ok3 := run_fuzz(Fuzz_Options{
+		targets          = t3[:],
+		project_root     = dir,
+		time_ms          = 2000,
+		runs             = 32,
+		has_runs         = true,
+		seed             = 7,
+		has_seed         = true,
+		allow_throws     = "error",
+		has_allow_throws = true,
+		no_shrink        = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r3)
+	testing.expect(t, !ok3 && len(r3.findings) == 1, "huge plain object throw must be caught")
+	if len(r3.findings) == 1 {
+		testing.expect(t, len(r3.findings[0].error_message) <= 120, "plain-object preview must be truncated to <= 120 chars")
+		testing.expect(t, strings.has_suffix(r3.findings[0].error_message, "..."), "truncated preview must end with ...")
+	}
+}
+
+// =============================================================================
+// H3 Regression Test 3: Imported .json Dictionary Seeds Solve meta.prefix + meta.magic
+// =============================================================================
+
+@(test)
+test_h3_imported_json_dict_solves_prefix_and_magic :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("h3_jsondict", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	tc_path := _write_file_in_dir(dir, "tsconfig.json", `{
+	"compilerOptions": {
+		"baseUrl": ".",
+		"resolveJsonModule": true,
+		"paths": {
+			"@lib/*": ["./lib/*"]
+		}
+	}
+}
+`, alloc)
+	defer delete(tc_path, alloc)
+
+	meta_path := _write_file_in_dir(dir, "lib/meta.json", `{
+	"prefix": "HDR:",
+	"magic": "MAGIC",
+	"version": 3
+}
+`, alloc)
+	defer delete(meta_path, alloc)
+
+	target_path := _write_file_in_dir(dir, "src/pkt.ts", `
+import meta from "@lib/meta.json";
+
+export function parsePacket(s: string): number {
+	if (s.startsWith(meta.prefix)) {
+		if (s.slice(meta.prefix.length).startsWith(meta.magic)) {
+			throw new Error("decoded magic packet");
+		}
+		return 1;
+	}
+	return 0;
+}
+`, alloc)
+	defer delete(target_path, alloc)
+
+	// 1. Verify dictionary extraction pulls "HDR:" and "MAGIC" from @lib/meta.json.
+	diags: diag.Diag_Bag
+	_ = diag.bag_init(&diags, diag.Bag_Options{unlimited = true}, alloc)
+	defer diag.bag_destroy(&diags)
+	specs, sok := load_target_specs(Raw_Target{file_path = target_path, export_name = "parsePacket", mode = .Export_Fn}, dir, tc_path, "", &diags, alloc)
+	defer {
+		for &sp in specs {
+			fuzz_target_spec_destroy(&sp)
+		}
+		delete(specs)
+	}
+	testing.expect(t, sok && len(specs) == 1, "parsePacket with @lib/meta.json must lower cleanly")
+	if len(specs) == 1 {
+		has_hdr := false
+		has_magic := false
+		for tok in specs[0].dict.strings {
+			if tok == "HDR:" {
+				has_hdr = true
+			} else if tok == "MAGIC" {
+				has_magic = true
+			}
+		}
+		testing.expect(t, has_hdr, "expected HDR: extracted from @lib/meta.json into fuzz dict")
+		testing.expect(t, has_magic, "expected MAGIC extracted from @lib/meta.json into fuzz dict")
+	}
+
+	// 2. Live fuzzing solves meta.prefix + meta.magic ("HDR:MAGIC") and shrinks cleanly!
+	spec_arg := fmt.aprintf("%s#parsePacket", target_path, allocator = alloc)
+	defer delete(spec_arg, alloc)
+	targets := [1]string{spec_arg}
+	rep, ok := run_fuzz(Fuzz_Options{
+		targets       = targets[:],
+		project_root  = dir,
+		tsconfig_path = tc_path,
+		time_ms       = 4000,
+		runs          = 2000,
+		has_runs      = true,
+		seed          = 2026,
+		has_seed      = true,
+		timeout_ms    = 250,
+	}, alloc)
+	defer fuzz_report_destroy(&rep)
+
+	testing.expect(t, !ok && len(rep.findings) == 1, "fuzzer must solve meta.prefix + meta.magic using imported JSON dict")
+	if len(rep.findings) == 1 {
+		testing.expect_value(t, rep.findings[0].args_js, `("HDR:MAGIC")`)
+	}
+}
+
+// =============================================================================
+// H3 Regression Test 4: Recursive TreeNode Generates Non-Empty children & next
+// =============================================================================
+
+@(test)
+test_h3_recursive_treenode_generates_children_and_next :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("h3_tree", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	target_path := _write_file_in_dir(dir, "src/tree.ts", `
+export interface TreeNode {
+	label: string;
+	children: TreeNode[];
+	next?: TreeNode;
+}
+
+export function safeWalk(node: TreeNode): number {
+	let count = node.label.length;
+	for (const c of node.children) {
+		count += safeWalk(c);
+	}
+	if (node.next !== undefined) {
+		count += safeWalk(node.next);
+	}
+	return count;
+}
+
+export function triggerOnPopulatedTree(node: TreeNode): number {
+	if (node.children.length > 0 && node.next !== undefined) {
+		if (typeof node.children[0].label === "string" && typeof node.next.label === "string") {
+			throw new Error("reached non-empty children AND next");
+		}
+	}
+	return node.label.length;
+}
+`, alloc)
+	defer delete(target_path, alloc)
+
+	// 1. Safe recursive traversal MUST pass with 0 false positives.
+	s_safe := fmt.aprintf("%s#safeWalk", target_path, allocator = alloc)
+	defer delete(s_safe, alloc)
+	t_safe := [1]string{s_safe}
+	r_safe, ok_safe := run_fuzz(Fuzz_Options{
+		targets          = t_safe[:],
+		project_root     = dir,
+		time_ms          = 3000,
+		runs             = 200,
+		has_runs         = true,
+		seed             = 55,
+		has_seed         = true,
+		allow_throws     = "none",
+		has_allow_throws = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r_safe)
+	testing.expect(t, ok_safe && r_safe.passed && len(r_safe.findings) == 0, "recursive TreeNode must have 0 false positives")
+
+	// 2. Target requiring non-empty children[] AND populated next?: TreeNode MUST be triggered!
+	s_deep := fmt.aprintf("%s#triggerOnPopulatedTree", target_path, allocator = alloc)
+	defer delete(s_deep, alloc)
+	t_deep := [1]string{s_deep}
+	r_deep, ok_deep := run_fuzz(Fuzz_Options{
+		targets          = t_deep[:],
+		project_root     = dir,
+		time_ms          = 4000,
+		runs             = 300,
+		has_runs         = true,
+		seed             = 55,
+		has_seed         = true,
+		allow_throws     = "none",
+		has_allow_throws = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r_deep)
+	testing.expect(t, !ok_deep && len(r_deep.findings) == 1, "unrolled TreeNode must generate non-empty children and next")
+}
+
+// =============================================================================
+// H3 Regression Test 5: Float Shrinker (-1 in <= 5 steps), Wire Formatting, Relative cache_dir & Diag `f`
+// =============================================================================
+
+@(private = "file")
+_neg_float_shrink_oracle :: proc(user_data: rawptr, batch_wires: [][]u8) -> (hit_index: int, matched: bool) {
+	alloc := (^mem.Allocator)(user_data)^
+	for w, i in batch_wires {
+		args, ok := wire_decode_args(w, alloc)
+		if !ok {
+			continue
+		}
+		hit := len(args) == 1 && args[0].tag == .Float64 && args[0].float_val < 0.0
+		wire_destroy_args(args, alloc)
+		if hit {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+@(test)
+test_h3_float_shrinker_wire_format_cache_dir_and_diag_file :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Float shrinker: `if (x < 0) throw` shrinks -523.7291 to -1.0 in <= 5 steps (NOT -3.53e-74 in 256 steps)!
+	s_flt := Fuzz_Schema{kind = .Float}
+	f_params := [1]^Fuzz_Schema{&s_flt}
+	init_f, _ := make([]Wire_Value, 1, alloc)
+	init_f[0] = Wire_Value{tag = .Float64, float_val = -523.7291}
+	defer wire_destroy_args(init_f, alloc)
+	fsh := shrink_args_with_oracle(init_f, f_params[:], .Threw_Error, _neg_float_shrink_oracle, &alloc, alloc)
+	defer shrink_result_destroy(&fsh, alloc)
+	testing.expectf(t, fsh.steps <= 5, "expected float shrinker to reach -1 in <= 5 steps, took %d", fsh.steps)
+	testing.expect_value(t, fsh.args[0].float_val, f64(-1.0))
+
+	// 2. Wire formatting: no leading '+' on positive floats/dates, and ["__proto__"] computed key!
+	pos_vals := [2]Wire_Value{
+		{tag = .Float64, float_val = 42.0},
+		{tag = .Date, float_val = 1700000000000.0},
+	}
+	pos_js := wire_format_args_js(pos_vals[:], alloc)
+	defer delete(pos_js, alloc)
+	testing.expect_value(t, pos_js, "(42, new Date(1700000000000))")
+
+	// 3. Relative cache_dir resolves strictly under project_root + JSONL diag `f` field populated!
+	dir := _make_temp_test_dir("h3_cache_diag", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+	target_path := _write_file_in_dir(dir, "src/neg.ts", `
+export function failNeg(x: number): number {
+	if (x < 0) throw new Error("negative");
+	return x;
+}
+`, alloc)
+	defer delete(target_path, alloc)
+
+	spec_arg := fmt.aprintf("%s#failNeg", target_path, allocator = alloc)
+	defer delete(spec_arg, alloc)
+	targets := [1]string{spec_arg}
+
+	rep, ok := run_fuzz(Fuzz_Options{
+		targets          = targets[:],
+		project_root     = dir,
+		cache_dir        = "custom-rel-cache/fuzz",
+		time_ms          = 3000,
+		runs             = 200,
+		has_runs         = true,
+		seed             = 11,
+		has_seed         = true,
+		allow_throws     = "none",
+		has_allow_throws = true,
+	}, alloc)
+	defer fuzz_report_destroy(&rep)
+	testing.expect(t, !ok && len(rep.findings) == 1, "expected failNeg finding")
+	if len(rep.findings) == 1 {
+		expected_prefix, _ := os.join_path({dir, "custom-rel-cache", "fuzz"}, alloc)
+		defer delete(expected_prefix, alloc)
+		testing.expectf(
+			t,
+			strings.has_prefix(rep.findings[0].crash_file, expected_prefix),
+			"relative cache_dir must resolve under project_root (%q), got %q",
+			expected_prefix,
+			rep.findings[0].crash_file,
+		)
+	}
+
+	// Format report as JSONL and assert finding diag X19104 populates `"f":"<target_path>"` (NOT `""`).
+	jb: strings.Builder
+	strings.builder_init_len_cap(&jb, 0, 512, alloc)
+	defer strings.builder_destroy(&jb)
+	testing.expect_value(t, format_fuzz_report_jsonl(strings.to_writer(&jb), &rep), .None)
+	jsonl := strings.to_string(jb)
+	found_diag_with_file := false
+	lines := strings.split_lines(strings.trim_space(jsonl), alloc)
+	defer delete(lines, alloc)
+	for ln in lines {
+		parsed, perr := json.parse(transmute([]u8)ln, allocator = alloc)
+		testing.expect_value(t, perr, json.Error.None)
+		if perr == .None {
+			if obj, is_o := parsed.(json.Object); is_o {
+				if cv, has_c := obj["c"]; has_c {
+					if cs, is_s := cv.(json.String); is_s && string(cs) == "X19104" {
+						if fv, has_f := obj["f"]; has_f {
+							if fs, is_fs := fv.(json.String); is_fs && len(fs) > 0 && strings.has_suffix(string(fs), "neg.ts") {
+								found_diag_with_file = true
+							}
+						}
+					}
+				}
+			}
+			json.destroy_value(parsed, alloc)
+		}
+	}
+	testing.expect(t, found_diag_with_file, "finding diagnostic X19104 must populate non-empty 'f' file path in JSONL")
+
+	// 4. Missing target file reaches load_target_specs and emits X19100 (NOT X19108)!
+	missing_targets := [1]string{"src/missing-file.ts#nope"}
+	mrep, mok := run_fuzz(Fuzz_Options{
+		targets      = missing_targets[:],
+		project_root = dir,
+	}, alloc)
+	defer fuzz_report_destroy(&mrep)
+	testing.expect(t, !mok && !mrep.passed, "missing target file must fail")
+	has_x19100 := false
+	for d in mrep.diags.items {
+		if d.code == DIAG_X_FUZZ_TARGET_NOT_FOUND {
+			has_x19100 = true
+		}
+	}
+	testing.expect(t, has_x19100, "missing target file must emit DIAG_X_FUZZ_TARGET_NOT_FOUND (X19100)")
+}
+
+// =============================================================================
+// H3 Regression Test 6: Auto-Discovered --regression Confinement, Continuation & Loader Validation
+// =============================================================================
+
+@(test)
+test_h3_regression_auto_discover_confinement_and_empty_behavior :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("h3_reg_auto", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	// Put an unrun Mode B file in the workspace; empty --regression MUST NOT list it as runs=0!
+	unused_fuzz := _write_file_in_dir(dir, "src/unused.fuzz.ts", `
+export function fuzzUnused(x: number): number { return x + 1; }
+`, alloc)
+	defer delete(unused_fuzz, alloc)
+
+	// 1. Empty --regression with no crashes dir -> passes cleanly with 0 targets & preserved seed!
+	r_empty, ok_empty := run_fuzz(Fuzz_Options{
+		project_root = dir,
+		regression   = true,
+		seed         = 98765,
+		has_seed     = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r_empty)
+	testing.expect(t, ok_empty && r_empty.passed, "empty --regression must pass cleanly")
+	testing.expect_value(t, len(r_empty.targets), 0)
+	testing.expect_value(t, r_empty.seed, u64(98765))
+
+	// 2. Empty --regression with unsupported --loader tsx MUST fail with X19102!
+	r_loader, ok_loader := run_fuzz(Fuzz_Options{
+		project_root = dir,
+		regression   = true,
+		loader       = .Tsx,
+		has_loader   = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r_loader)
+	testing.expect(t, !ok_loader && !r_loader.passed, "--regression with unsupported loader must fail")
+	has_x19102 := false
+	for d in r_loader.diags.items {
+		if d.code == DIAG_X_FUZZ_NODE_UNSUPPORTED {
+			has_x19102 = true
+		}
+	}
+	testing.expect(t, has_x19102, "expected X19102 for unsupported loader in --regression")
+
+	// 3. Mix of corrupt crash JSON + workspace-escaping crash + valid crashing target!
+	buggy_path := _write_file_in_dir(dir, "src/buggy.ts", `
+export function boom(n: number): number {
+	if (n < 0) throw new Error("boom");
+	return n;
+}
+`, alloc)
+	defer delete(buggy_path, alloc)
+
+	// Seed a real crash for src/buggy.ts#boom into default cache_dir.
+	spec_arg := fmt.aprintf("%s#boom", buggy_path, allocator = alloc)
+	defer delete(spec_arg, alloc)
+	bt := [1]string{spec_arg}
+	r_seed, _ := run_fuzz(Fuzz_Options{
+		targets          = bt[:],
+		project_root     = dir,
+		time_ms          = 3000,
+		runs             = 200,
+		has_runs         = true,
+		seed             = 42,
+		has_seed         = true,
+		allow_throws     = "none",
+		has_allow_throws = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r_seed)
+	testing.expect(t, len(r_seed.findings) == 1, "initial fuzz run must persist valid crash")
+
+	// Add corrupt crash + workspace-escaping crash in sibling crash subdirs.
+	c_corrupt := _write_file_in_dir(dir, ".mimir/cache/fuzz/crashes/00_corrupt/bad.json", "{corrupt", alloc)
+	defer delete(c_corrupt, alloc)
+	c_escape := _write_file_in_dir(dir, ".mimir/cache/fuzz/crashes/01_escape/esc.json", `{
+	"version": 1,
+	"target": "../../outside.ts#fn",
+	"file": "../../outside.ts",
+	"export": "fn",
+	"oracle": "threw_error",
+	"wire_base64": "AAA="
+}`, alloc)
+	defer delete(c_escape, alloc)
+
+	// Run auto-discovered --regression (empty targets)!
+	r_mix, ok_mix := run_fuzz(Fuzz_Options{
+		project_root     = dir,
+		regression       = true,
+		allow_throws     = "none",
+		has_allow_throws = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r_mix)
+
+	testing.expect(t, !ok_mix && !r_mix.passed, "mixed regression with corrupt/escape/valid crash must fail")
+	// MUST continue past corrupt & escape crashes to replay the valid crash!
+	testing.expect_value(t, len(r_mix.targets), 1)
+	testing.expect_value(t, len(r_mix.findings), 1)
+	x19107_cnt := 0
+	for d in r_mix.diags.items {
+		if d.code == DIAG_X_FUZZ_REPRO_FAILED {
+			x19107_cnt += 1
+		}
+	}
+	testing.expect_value(t, x19107_cnt, 2)
 }

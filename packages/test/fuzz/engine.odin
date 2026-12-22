@@ -6,9 +6,12 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:time"
 import "mimir:diag"
+import "mimir:source"
+import sp "mimir:span"
 import config "../../config"
 
 DEFAULT_FUZZ_BATCH_SIZE :: 32
@@ -46,6 +49,11 @@ _resolve_effective_opts :: proc(opts: Fuzz_Options, allocator: mem.Allocator) ->
 		base_cfg.timeout_ms = config.DEFAULT_TEST_FUZZ_TIMEOUT_MS
 	}
 
+	eff_runs := opts.runs if (opts.has_runs || opts.runs > 0) else base_cfg.default_runs
+	if opts.has_time_ms && !opts.has_runs && opts.runs == 0 {
+		eff_runs = 0
+	}
+
 	eff := _Effective_Fuzz_Opts{
 		tsconfig_path = opts.tsconfig_path,
 		lib_dir       = opts.lib_dir,
@@ -53,7 +61,7 @@ _resolve_effective_opts :: proc(opts: Fuzz_Options, allocator: mem.Allocator) ->
 		patterns      = base_cfg.patterns,
 		allow_throws  = opts.allow_throws if (opts.has_allow_throws || len(opts.allow_throws) > 0) else base_cfg.allow_throws,
 		time_ms       = opts.time_ms if (opts.has_time_ms || opts.time_ms > 0) else base_cfg.default_time_ms,
-		runs          = opts.runs if (opts.has_runs || opts.runs > 0) else base_cfg.default_runs,
+		runs          = eff_runs,
 		timeout_ms    = opts.timeout_ms if (opts.has_timeout_ms || opts.timeout_ms > 0) else base_cfg.timeout_ms,
 		seed          = opts.seed if opts.has_seed else default_random_seed(),
 		stub_assets   = opts.stub_assets if opts.has_stub_assets else base_cfg.stub_assets,
@@ -85,22 +93,36 @@ _resolve_effective_opts :: proc(opts: Fuzz_Options, allocator: mem.Allocator) ->
 	}
 
 	if len(opts.cache_dir) > 0 {
-		if abs_c, err := os.get_absolute_path(opts.cache_dir, allocator); err == nil {
-			eff.cache_dir = abs_c
-		} else if filepath.is_abs(opts.cache_dir) {
-			cl_c, cl_err := filepath.clean(opts.cache_dir, allocator)
-			if cl_err != .None {
-				delete(eff.project_root, allocator)
-				return {}, false
+		// Check filepath.is_abs FIRST so relative cache_dir ALWAYS resolves against
+		// eff.project_root instead of the host process CWD (T7 P1-7)!
+		if filepath.is_abs(opts.cache_dir) {
+			if abs_c, err := os.get_absolute_path(opts.cache_dir, allocator); err == nil {
+				eff.cache_dir = abs_c
+			} else {
+				cl_c, cl_err := filepath.clean(opts.cache_dir, allocator)
+				if cl_err != .None {
+					delete(eff.project_root, allocator)
+					return {}, false
+				}
+				eff.cache_dir = cl_c
 			}
-			eff.cache_dir = cl_c
 		} else {
 			joined_c, jerr := os.join_path({eff.project_root, opts.cache_dir}, allocator)
 			if jerr != .None {
 				delete(eff.project_root, allocator)
 				return {}, false
 			}
-			eff.cache_dir = joined_c
+			defer delete(joined_c, allocator)
+			if abs_c, err := os.get_absolute_path(joined_c, allocator); err == nil {
+				eff.cache_dir = abs_c
+			} else {
+				cl_c, cl_err := filepath.clean(joined_c, allocator)
+				if cl_err != .None {
+					delete(eff.project_root, allocator)
+					return {}, false
+				}
+				eff.cache_dir = cl_c
+			}
 		}
 	} else {
 		cdir, jerr := os.join_path({eff.project_root, ".mimir", "cache", "fuzz"}, allocator)
@@ -147,6 +169,7 @@ run_fuzz :: proc(
 	}
 	report.targets, _ = make([dynamic]Fuzz_Target_Result, 0, 8, allocator)
 	report.findings, _ = make([dynamic]Fuzz_Finding, 0, 4, allocator)
+	report.diag_sources, _ = make([dynamic]source.Source_File, 0, 4, allocator)
 
 	eff, eff_ok := _resolve_effective_opts(opts, allocator)
 	if !eff_ok {
@@ -171,6 +194,20 @@ run_fuzz :: proc(
 		return report, false
 	}
 
+	// Fast-path empty `--regression` (no targets + no saved crashes dir) AFTER loader validation
+	// and seed init, without creating `.mimir/` or a temporary worker script on disk!
+	if eff.regression && len(opts.targets) == 0 && len(eff.repro_path) == 0 {
+		crashes_probe, cjerr := os.join_path({eff.cache_dir, "crashes"}, allocator)
+		if cjerr == .None {
+			has_crashes_dir := os.is_directory(crashes_probe)
+			delete(crashes_probe, allocator)
+			if !has_crashes_dir {
+				report.elapsed_ms = u64(time.tick_since(start_tick) / time.Millisecond)
+				return report, true
+			}
+		}
+	}
+
 	ensure_mimir_gitignore(eff.project_root, eff.cache_dir, allocator)
 
 	// Materialize embedded Node/V8 worker script once for the entire run and always clean it up.
@@ -188,6 +225,14 @@ run_fuzz :: proc(
 	// Mode 1: Deterministic single-crash `--repro <crash-file>`.
 	if len(eff.repro_path) > 0 {
 		_run_repro_mode(&report, &eff, worker_script_path, allocator)
+		report.elapsed_ms = u64(time.tick_since(start_tick) / time.Millisecond)
+		return report, report.passed
+	}
+
+	// Mode 2a: `--regression` with empty `opts.targets` discovers & replays all saved crash files
+	// under `<cache_dir>/crashes/` with strict workspace confinement (AFTER loader validation & seed init).
+	if eff.regression && len(opts.targets) == 0 {
+		_run_regression_auto_discover(&report, &eff, worker_script_path, allocator)
 		report.elapsed_ms = u64(time.tick_since(start_tick) / time.Millisecond)
 		return report, report.passed
 	}
@@ -249,17 +294,26 @@ run_fuzz :: proc(
 	}
 
 	for rt in raw_targets {
+		prev_diags := len(report.diags.items)
 		loaded, lok := load_target_specs(rt, eff.project_root, eff.tsconfig_path, eff.lib_dir, &report.diags, allocator)
+		if len(report.diags.items) > prev_diags && len(rt.file_path) > 0 {
+			sid := register_fuzz_diag_source(&report, rt.file_path)
+			for i in prev_diags ..< len(report.diags.items) {
+				if report.diags.items[i].source_id == sp.SOURCE_ID_NONE {
+					report.diags.items[i].source_id = sid
+				}
+			}
+		}
 		if !lok {
-			for &sp in loaded {
-				fuzz_target_spec_destroy(&sp)
+			for &sp_item in loaded {
+				fuzz_target_spec_destroy(&sp_item)
 			}
 			delete(loaded)
 			report.passed = false
 			continue
 		}
-		for sp in loaded {
-			_, _ = append(&all_specs, sp)
+		for sp_item in loaded {
+			_, _ = append(&all_specs, sp_item)
 		}
 		delete(loaded)
 	}
@@ -1075,7 +1129,8 @@ _finalize_finding :: proc(
 	finding.crash_file = persist_crash_finding(eff.cache_dir, target_key, &finding, allocator)
 
 	diag_msg := fmt.aprintf("%s triggered %s on %s", spec.target_id, oracle_name(oracle), finding.args_js, allocator = allocator)
-	push_fuzz_diag(&report.diags, dcode, .Error, diag_msg)
+	sid := register_fuzz_diag_source(report, spec.file_path)
+	push_fuzz_diag(&report.diags, dcode, .Error, diag_msg, source_id = sid)
 	delete(diag_msg, allocator)
 
 	idx := len(report.findings)
@@ -1116,6 +1171,29 @@ _append_target_result :: proc(
 // Deterministic `--repro <crash-file>` & `--regression` Replay
 // =============================================================================
 
+@(private = "file", require_results)
+_resolve_confined_crash_file :: proc(
+	project_root: string,
+	rec_file: string,
+	allocator: mem.Allocator,
+) -> (
+	resolved: string,
+	in_bounds: bool,
+	ok: bool,
+) {
+	if len(rec_file) == 0 {
+		return "", false, false
+	}
+	res, rok := _resolve_abs_or_clean_path(project_root, rec_file, allocator)
+	if !rok {
+		return "", false, false
+	}
+	if !_path_is_within(project_root, res) {
+		return res, false, true
+	}
+	return res, true, true
+}
+
 @(private = "file")
 _run_repro_mode :: proc(
 	report: ^Fuzz_Report,
@@ -1123,11 +1201,23 @@ _run_repro_mode :: proc(
 	worker_script_path: string,
 	allocator: mem.Allocator,
 ) {
-	rec, wire, ok := load_crash_file(eff.repro_path, allocator)
-	if !ok {
-		msg := fmt.aprintf("failed to load or validate fuzz crash file: '%s'", eff.repro_path, allocator = allocator)
-		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg)
-		delete(msg, allocator)
+	repro_sid := register_fuzz_diag_source(report, eff.repro_path)
+	rec, wire, lerr := load_crash_file_ex(eff.repro_path, allocator)
+	if lerr != .None {
+		switch lerr {
+		case .Not_Found:
+			msg := fmt.aprintf("fuzz crash file not found: '%s'", eff.repro_path, allocator = allocator)
+			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_TARGET_NOT_FOUND, .Error, msg, source_id = repro_sid)
+			delete(msg, allocator)
+		case .IO_Error:
+			msg := fmt.aprintf("failed to read fuzz crash file: '%s'", eff.repro_path, allocator = allocator)
+			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, msg, source_id = repro_sid)
+			delete(msg, allocator)
+		case .Invalid_Format, .None:
+			msg := fmt.aprintf("failed to load or validate fuzz crash file: '%s'", eff.repro_path, allocator = allocator)
+			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg, source_id = repro_sid)
+			delete(msg, allocator)
+		}
 		report.passed = false
 		return
 	}
@@ -1137,36 +1227,17 @@ _run_repro_mode :: proc(
 	}
 
 	// Rebase relative rec.file against project_root and enforce strict workspace confinement (P1-8)!
-	resolved_file: string
-	if filepath.is_abs(rec.file) {
-		p, err := os.get_absolute_path(rec.file, allocator)
-		if err != nil {
-			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, "invalid crash record target path")
-			report.passed = false
-			return
-		}
-		resolved_file = p
-	} else {
-		joined, jerr := os.join_path({eff.project_root, rec.file}, allocator)
-		if jerr != .None {
-			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, "invalid crash record target path")
-			report.passed = false
-			return
-		}
-		p, err := os.get_absolute_path(joined, allocator)
-		delete(joined, allocator)
-		if err != nil {
-			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, "invalid crash record target path")
-			report.passed = false
-			return
-		}
-		resolved_file = p
+	resolved_file, in_bounds, res_ok := _resolve_confined_crash_file(eff.project_root, rec.file, allocator)
+	if !res_ok {
+		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, "invalid crash record target path", source_id = repro_sid)
+		report.passed = false
+		return
 	}
 	defer delete(resolved_file, allocator)
 
-	if !_path_is_within(eff.project_root, resolved_file) {
+	if !in_bounds {
 		msg := fmt.aprintf("crash record target '%s' escapes project root '%s'", resolved_file, eff.project_root, allocator = allocator)
-		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg)
+		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg, source_id = repro_sid)
 		delete(msg, allocator)
 		report.passed = false
 		return
@@ -1177,10 +1248,19 @@ _run_repro_mode :: proc(
 		export_name = rec.export_name,
 		mode        = .Export_Fn,
 	}
+	prev_diags := len(report.diags.items)
 	specs, sok := load_target_specs(rt, eff.project_root, eff.tsconfig_path, eff.lib_dir, &report.diags, allocator)
+	if len(report.diags.items) > prev_diags {
+		tsid := register_fuzz_diag_source(report, resolved_file)
+		for i in prev_diags ..< len(report.diags.items) {
+			if report.diags.items[i].source_id == sp.SOURCE_ID_NONE {
+				report.diags.items[i].source_id = tsid
+			}
+		}
+	}
 	defer {
-		for &sp in specs {
-			fuzz_target_spec_destroy(&sp)
+		for &sp_item in specs {
+			fuzz_target_spec_destroy(&sp_item)
 		}
 		delete(specs)
 	}
@@ -1200,6 +1280,276 @@ _run_repro_mode :: proc(
 
 	f_idx, failed := _replay_crash_on_worker(report, &w, eff, &specs[0], &rec, wire, eff.repro_path, allocator)
 	_append_target_result(report, &specs[0], rec.seed, 1, t_start, 0, 0, f_idx, !failed, allocator)
+}
+
+@(private = "file")
+_Regression_Crash_Item :: struct {
+	crash_path: string,
+	rec:        Crash_Record,
+	wire:       []u8,
+}
+
+@(private = "file")
+_Regression_Target_Group :: struct {
+	file_path:   string,
+	export_name: string,
+	items:       [dynamic]_Regression_Crash_Item,
+}
+
+// Auto-discover and replay all saved crash JSON files under `<cache_dir>/crashes/<target-key>/*.json`.
+// Enforces strict workspace confinement on EVERY crash record and fails closed with X19107 on corrupt
+// or escaping records while continuing to replay all remaining valid crashes (T7 P0-1 & P0-4).
+@(private = "file")
+_run_regression_auto_discover :: proc(
+	report: ^Fuzz_Report,
+	eff: ^_Effective_Fuzz_Opts,
+	worker_script_path: string,
+	allocator: mem.Allocator,
+) {
+	crashes_root, jerr := os.join_path({eff.cache_dir, "crashes"}, allocator)
+	if jerr != .None {
+		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, "out of memory building crashes path")
+		report.passed = false
+		return
+	}
+	defer delete(crashes_root, allocator)
+
+	if !os.is_directory(crashes_root) {
+		return
+	}
+
+	subdirs, derr := os.read_all_directory_by_path(crashes_root, allocator)
+	if derr != nil {
+		msg := fmt.aprintf("failed to read regression crashes directory '%s'", crashes_root, allocator = allocator)
+		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, msg)
+		delete(msg, allocator)
+		report.passed = false
+		return
+	}
+	defer os.file_info_slice_delete(subdirs, allocator)
+
+	slice.sort_by(subdirs, proc(a, b: os.File_Info) -> bool {
+		return a.name < b.name
+	})
+
+	groups, gerr := make([dynamic]_Regression_Target_Group, 0, 8, allocator)
+	if gerr != .None {
+		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, "out of memory allocating regression groups")
+		report.passed = false
+		return
+	}
+	defer {
+		for &grp in groups {
+			delete(grp.file_path, allocator)
+			delete(grp.export_name, allocator)
+			for &it in grp.items {
+				delete(it.crash_path, allocator)
+				crash_record_destroy(&it.rec, allocator)
+				delete(it.wire, allocator)
+			}
+			delete(grp.items)
+		}
+		delete(groups)
+	}
+
+	group_map, merr := make(map[string]int, 16, allocator)
+	if merr != .None {
+		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, "out of memory allocating regression map")
+		report.passed = false
+		return
+	}
+	defer {
+		for k in group_map {
+			delete(k, allocator)
+		}
+		delete(group_map)
+	}
+
+	for sd in subdirs {
+		if sd.type != .Directory {
+			continue
+		}
+		files, ferr := os.read_all_directory_by_path(sd.fullpath, allocator)
+		if ferr != nil {
+			msg := fmt.aprintf("failed to read regression crash directory '%s'", sd.fullpath, allocator = allocator)
+			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, msg)
+			delete(msg, allocator)
+			report.passed = false
+			continue
+		}
+		slice.sort_by(files, proc(a, b: os.File_Info) -> bool {
+			return a.name < b.name
+		})
+
+		for fi in files {
+			if fi.type != .Regular || !strings.has_suffix(fi.name, ".json") {
+				continue
+			}
+			rec, wire, lerr := load_crash_file_ex(fi.fullpath, allocator)
+			if lerr != .None {
+				csid := register_fuzz_diag_source(report, fi.fullpath)
+				msg := fmt.aprintf("corrupt or invalid regression crash file: '%s'", fi.fullpath, allocator = allocator)
+				push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg, source_id = csid)
+				delete(msg, allocator)
+				report.passed = false
+				continue
+			}
+
+			resolved_file, in_bounds, res_ok := _resolve_confined_crash_file(eff.project_root, rec.file, allocator)
+			if !res_ok || !in_bounds {
+				csid := register_fuzz_diag_source(report, fi.fullpath)
+				msg: string
+				if res_ok {
+					msg = fmt.aprintf("crash record target '%s' escapes project root '%s'", resolved_file, eff.project_root, allocator = allocator)
+				} else {
+					msg = fmt.aprintf("invalid crash record target path in '%s'", fi.fullpath, allocator = allocator)
+				}
+				push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg, source_id = csid)
+				delete(msg, allocator)
+				if len(resolved_file) > 0 {
+					delete(resolved_file, allocator)
+				}
+				crash_record_destroy(&rec, allocator)
+				delete(wire, allocator)
+				report.passed = false
+				continue
+			}
+
+			gkey := fmt.aprintf("%s\x00%s", resolved_file, rec.export_name, allocator = allocator)
+			gidx, exists := group_map[gkey]
+			if !exists {
+				fp_copy, fperr := strings.clone(resolved_file, allocator)
+				ex_copy, exerr := strings.clone(rec.export_name, allocator)
+				items_dyn, ierr := make([dynamic]_Regression_Crash_Item, 0, 4, allocator)
+				if fperr != .None || exerr != .None || ierr != .None {
+					delete(fp_copy, allocator)
+					delete(ex_copy, allocator)
+					delete(items_dyn)
+					delete(gkey, allocator)
+					delete(resolved_file, allocator)
+					crash_record_destroy(&rec, allocator)
+					delete(wire, allocator)
+					push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, "out of memory grouping regression crashes")
+					report.passed = false
+					continue
+				}
+				new_idx := len(groups)
+				if _, aerr := append(&groups, _Regression_Target_Group{
+					file_path   = fp_copy,
+					export_name = ex_copy,
+					items       = items_dyn,
+				}); aerr != .None {
+					delete(fp_copy, allocator)
+					delete(ex_copy, allocator)
+					delete(items_dyn)
+					delete(gkey, allocator)
+					delete(resolved_file, allocator)
+					crash_record_destroy(&rec, allocator)
+					delete(wire, allocator)
+					push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, "out of memory appending regression group")
+					report.passed = false
+					continue
+				}
+				group_map[gkey] = new_idx
+				gidx = new_idx
+			} else {
+				delete(gkey, allocator)
+			}
+			delete(resolved_file, allocator)
+
+			cp_copy, cperr := strings.clone(fi.fullpath, allocator)
+			if cperr != .None {
+				crash_record_destroy(&rec, allocator)
+				delete(wire, allocator)
+				push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, "out of memory cloning crash path")
+				report.passed = false
+				continue
+			}
+			if _, aerr := append(&groups[gidx].items, _Regression_Crash_Item{
+				crash_path = cp_copy,
+				rec        = rec,
+				wire       = wire,
+			}); aerr != .None {
+				delete(cp_copy, allocator)
+				crash_record_destroy(&rec, allocator)
+				delete(wire, allocator)
+				push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, "out of memory appending regression crash")
+				report.passed = false
+				continue
+			}
+		}
+
+		os.file_info_slice_delete(files, allocator)
+	}
+
+	if len(groups) == 0 {
+		return
+	}
+
+	slice.sort_by(groups[:], proc(a, b: _Regression_Target_Group) -> bool {
+		if a.file_path != b.file_path {
+			return a.file_path < b.file_path
+		}
+		return a.export_name < b.export_name
+	})
+
+	for &grp in groups {
+		t_start := time.tick_now()
+		rt := Raw_Target{
+			file_path   = grp.file_path,
+			export_name = grp.export_name,
+			mode        = .Export_Fn,
+		}
+		prev_diags := len(report.diags.items)
+		specs, sok := load_target_specs(rt, eff.project_root, eff.tsconfig_path, eff.lib_dir, &report.diags, allocator)
+		if len(report.diags.items) > prev_diags {
+			tsid := register_fuzz_diag_source(report, grp.file_path)
+			for i in prev_diags ..< len(report.diags.items) {
+				if report.diags.items[i].source_id == sp.SOURCE_ID_NONE {
+					report.diags.items[i].source_id = tsid
+				}
+			}
+		}
+		if !sok || len(specs) == 0 {
+			for &sp_item in specs {
+				fuzz_target_spec_destroy(&sp_item)
+			}
+			delete(specs)
+			report.passed = false
+			continue
+		}
+
+		w: Worker_Process
+		runs: u64 = 0
+		any_failed := false
+		first_finding_idx := -1
+
+		for &it in grp.items {
+			if !w.alive {
+				if !_spawn_and_init_worker(&w, eff, &specs[0], worker_script_path, &report.diags, allocator) {
+					report.passed = false
+					any_failed = true
+					break
+				}
+			}
+			f_idx, failed := _replay_crash_on_worker(report, &w, eff, &specs[0], &it.rec, it.wire, it.crash_path, allocator)
+			runs += 1
+			if failed {
+				any_failed = true
+				if first_finding_idx < 0 {
+					first_finding_idx = f_idx
+				}
+			}
+		}
+
+		worker_destroy(&w)
+		_append_target_result(report, &specs[0], eff.seed, runs, t_start, 0, 0, first_finding_idx, !any_failed, allocator)
+
+		for &sp_item in specs {
+			fuzz_target_spec_destroy(&sp_item)
+		}
+		delete(specs)
+	}
 }
 
 @(private = "file")
@@ -1236,6 +1586,10 @@ _run_regression_for_target :: proc(
 	}
 	defer os.file_info_slice_delete(infos, allocator)
 
+	slice.sort_by(infos, proc(a, b: os.File_Info) -> bool {
+		return a.name < b.name
+	})
+
 	// Reuse ONE worker per target across all persisted crash files, and aggregate into ONE Fuzz_Target_Result (P1-9).
 	w: Worker_Process
 	defer worker_destroy(&w)
@@ -1248,16 +1602,40 @@ _run_regression_for_target :: proc(
 		if fi.type != .Regular || !strings.has_suffix(fi.name, ".json") {
 			continue
 		}
-		rec, wire, ok := load_crash_file(fi.fullpath, allocator)
-		if !ok {
+		rec, wire, lerr := load_crash_file_ex(fi.fullpath, allocator)
+		if lerr != .None {
 			// NEVER silently skip corrupt crash JSON files in --regression mode (P1-9)!
+			csid := register_fuzz_diag_source(report, fi.fullpath)
 			msg := fmt.aprintf("corrupt or invalid regression crash file: '%s'", fi.fullpath, allocator = allocator)
-			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg)
+			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg, source_id = csid)
 			delete(msg, allocator)
 			report.passed = false
 			any_failed = true
 			continue
 		}
+
+		// Enforce strict workspace confinement on EVERY crash record even in explicit-target --regression!
+		resolved_file, in_bounds, res_ok := _resolve_confined_crash_file(eff.project_root, rec.file, allocator)
+		if !res_ok || !in_bounds {
+			csid := register_fuzz_diag_source(report, fi.fullpath)
+			msg: string
+			if res_ok {
+				msg = fmt.aprintf("crash record target '%s' escapes project root '%s'", resolved_file, eff.project_root, allocator = allocator)
+			} else {
+				msg = fmt.aprintf("invalid crash record target path in '%s'", fi.fullpath, allocator = allocator)
+			}
+			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg, source_id = csid)
+			delete(msg, allocator)
+			if len(resolved_file) > 0 {
+				delete(resolved_file, allocator)
+			}
+			crash_record_destroy(&rec, allocator)
+			delete(wire, allocator)
+			report.passed = false
+			any_failed = true
+			continue
+		}
+		delete(resolved_file, allocator)
 
 		if !w.alive {
 			if !_spawn_and_init_worker(&w, eff, spec, worker_script_path, &report.diags, allocator) {
@@ -1373,7 +1751,8 @@ _replay_crash_on_worker :: proc(
 	_, _ = append(&report.findings, finding)
 
 	msg := fmt.aprintf("repro still fails (%s) for %s on %s", oracle_name(oracle), spec.target_id, finding.args_js, allocator = allocator)
-	push_fuzz_diag(&report.diags, dcode, .Error, msg)
+	sid := register_fuzz_diag_source(report, spec.file_path)
+	push_fuzz_diag(&report.diags, dcode, .Error, msg, source_id = sid)
 	delete(msg, allocator)
 
 	report.passed = false
