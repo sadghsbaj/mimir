@@ -26,9 +26,6 @@ _mkdir_all_concurrent :: proc(dir: string, perm: os.Permissions) -> bool {
 	if os.is_directory(dir) {
 		return true
 	}
-	if os.exists(dir) {
-		return false
-	}
 	attempts := 8
 	for i in 0 ..< len(dir) {
 		if dir[i] == '/' || dir[i] == '\\' {
