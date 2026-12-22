@@ -311,6 +311,7 @@ _parse_istanbul_file_entry :: proc(
 		}
 	}
 
+	fc.stmt_pct = compute_pct(fc.stmts_hit, fc.stmts_total)
 	fc.line_pct = compute_pct(fc.lines_hit, fc.lines_total)
 	fc.branch_pct = compute_pct(fc.branches_hit, fc.branches_total)
 	fc.func_pct = compute_pct(fc.funcs_hit, fc.funcs_total)
