@@ -783,7 +783,7 @@ _callable_expr_metrics :: proc "contextless" (
 	u := complexity.unwrap_expr(e)
 	#partial switch n in u {
 	case ^ast.Arrow_Function_Expr:
-		return complexity.compute_arrow_metrics(n, self_name)
+		return complexity.compute_arrow_metrics(n, self_name, is_method)
 	case ^ast.Function_Node:
 		return complexity.compute_function_metrics(n, self_name, is_method)
 	}
@@ -1135,6 +1135,28 @@ _extract_class_symbol :: proc(
 				signature  = psig,
 			})
 			_register_class_member(ctx, cls_idx, pname, a_idx)
+
+		case ^ast.Static_Block:
+			if m == nil {
+				continue
+			}
+			sbm := complexity.compute_static_block_metrics(m)
+			if sbm.cognitive > 0 || sbm.cyclomatic > 1 || sbm.max_nesting > 0 {
+				cls_sym := &ctx.st.symbols[cls_idx]
+				if cls_sym.cyclomatic_complexity == 0 {
+					cls_sym.cognitive_complexity = sbm.cognitive
+					cls_sym.cyclomatic_complexity = sbm.cyclomatic
+					cls_sym.max_nesting = sbm.max_nesting
+				} else {
+					cls_sym.cognitive_complexity += sbm.cognitive
+					if sbm.cyclomatic > 1 {
+						cls_sym.cyclomatic_complexity += sbm.cyclomatic - 1
+					}
+					if sbm.max_nesting > cls_sym.max_nesting {
+						cls_sym.max_nesting = sbm.max_nesting
+					}
+				}
+			}
 		}
 	}
 
@@ -3664,6 +3686,11 @@ _unwrap_ts_expr :: proc "contextless" (expr: ast.Expr) -> ast.Expr {
 			}
 			cur = e.expression
 		case ^ast.Ts_Type_Assertion:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_Instantiation_Expr:
 			if e == nil {
 				return cur
 			}

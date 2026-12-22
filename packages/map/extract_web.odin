@@ -85,6 +85,27 @@ _Svelte_Tpl_Ctx :: struct {
 }
 
 @(private = "file")
+_merge_top_level_metrics :: proc "contextless" (
+	acc: ^complexity.Function_Metrics,
+	m: complexity.Function_Metrics,
+) {
+	if m.cognitive == 0 && m.cyclomatic <= 1 && m.max_nesting == 0 {
+		return
+	}
+	if acc.cyclomatic == 0 {
+		acc^ = m
+		return
+	}
+	acc.cognitive += m.cognitive
+	if m.cyclomatic > 1 {
+		acc.cyclomatic += m.cyclomatic - 1
+	}
+	if m.max_nesting > acc.max_nesting {
+		acc.max_nesting = m.max_nesting
+	}
+}
+
+@(private = "file")
 _extract_svelte_into :: proc(st: ^_JS_Extract_State, sf: ^source.Source_File, rel_path: string) {
 	sres := svelte.parse(st.scratch, sf, nil, svelte.SVELTE_OPTIONS_LOOSE)
 	if sres.has_errors {
@@ -116,12 +137,17 @@ _extract_svelte_into :: proc(st: ^_JS_Extract_State, sf: ^source.Source_File, re
 		return
 	}
 	doc := sres.doc
+	script_metrics: complexity.Function_Metrics
 
 	// 1. `<script module>` (`region = "mod"`, real ES exports!).
 	if doc.module_script != nil && doc.module_script.parse.program != nil {
 		if doc.module_script.parse.has_errors {
 			st.parse_errors += 1
 		}
+		_merge_top_level_metrics(
+			&script_metrics,
+			complexity.compute_program_top_level_metrics(doc.module_script.parse.program),
+		)
 		_js_extract_program_into(st, sf, doc.module_script.parse.program, "mod", false, false, comp_idx)
 	}
 
@@ -130,14 +156,29 @@ _extract_svelte_into :: proc(st: ^_JS_Extract_State, sf: ^source.Source_File, re
 		if doc.instance_script.parse.has_errors {
 			st.parse_errors += 1
 		}
+		_merge_top_level_metrics(
+			&script_metrics,
+			complexity.compute_program_top_level_metrics(doc.instance_script.parse.program),
+		)
 		_js_extract_program_into(st, sf, doc.instance_script.parse.program, "inst", true, false, comp_idx)
 	}
 
 	for es in doc.extra_scripts {
 		if es != nil && es.parse.program != nil {
+			_merge_top_level_metrics(
+				&script_metrics,
+				complexity.compute_program_top_level_metrics(es.parse.program),
+			)
 			is_inst := es.script_context == .Instance
 			_js_extract_program_into(st, sf, es.parse.program, "inst" if is_inst else "mod", is_inst, false, comp_idx)
 		}
+	}
+
+	if script_metrics.cognitive > 0 || script_metrics.cyclomatic > 1 {
+		st.symbols[comp_idx].cognitive_complexity = script_metrics.cognitive
+		st.symbols[comp_idx].cyclomatic_complexity = script_metrics.cyclomatic
+		st.symbols[comp_idx].max_nesting = script_metrics.max_nesting
+		st.symbols[comp_idx].param_count = script_metrics.param_count
 	}
 
 	// 3. Embedded `<style>` via CSS extractor.

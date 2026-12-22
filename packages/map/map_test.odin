@@ -4025,6 +4025,191 @@ test_schema_v2_auto_rebuild_complexity_hotspots_and_show :: proc(t: ^testing.T) 
 	}
 }
 
+@(test)
+test_complexity_hardening_parity_readonly_and_exact_refs :: proc(t: ^testing.T) {
+	// 1. P1-1, P1-3, P1-7, P2-4: recursion parity, Svelte <script> + class static {} hotspots,
+	// export { fn } + self-recursion exact_refs exclusion, and Ts_Instantiation_Expr unwrapping.
+	{
+		root := _make_temp_project(t, "mimir-map-cx-harden-*")
+		defer {
+			_ = os.remove_all(root)
+			delete(root, context.allocator)
+		}
+
+		_write_project_file(t, root, "src/rec.ts",
+			"declare function format(d: Date): string;\n" +
+			"declare function run(): void;\n" +
+			"export class DateWrap {\n" +
+			"\td = new Date();\n" +
+			"\tformat() { return format(this.d); }\n" +
+			"}\n" +
+			"export class Repo {\n" +
+			"\t#load() { return 1; }\n" +
+			"\tload() { return this.#load(); }\n" +
+			"}\n" +
+			"export class C {\n" +
+			"\trun() {}\n" +
+			"\t#run() { this.run(); run(); this.#run(); }\n" +
+			"}\n" +
+			"export class Tree {\n" +
+			"\twalk = (n: number): number => n > 0 ? this.walk(n - 1) : 0;\n" +
+			"}\n",
+		)
+
+		_write_project_file(t, root, "src/Panel.svelte",
+			"<script lang=\"ts\">\n" +
+			"\tlet mode = 'init';\n" +
+			"\tconst a = true;\n" +
+			"\tconst b = true;\n" +
+			"\tif (a) {\n" +
+			"\t\tif (b) {\n" +
+			"\t\t\tmode = 'ready';\n" +
+			"\t\t}\n" +
+			"\t}\n" +
+			"</script>\n" +
+			"<div>{mode}</div>\n",
+		)
+
+		_write_project_file(t, root, "src/Registry.ts",
+			"export class Registry {\n" +
+			"\tstatic ready = false;\n" +
+			"\tstatic {\n" +
+			"\t\tconst a = true;\n" +
+			"\t\tconst b = true;\n" +
+			"\t\tif (a) {\n" +
+			"\t\t\tif (b) {\n" +
+			"\t\t\t\tRegistry.ready = true;\n" +
+			"\t\t\t}\n" +
+			"\t\t}\n" +
+			"\t}\n" +
+			"}\n",
+		)
+
+		_write_project_file(t, root, "src/refs.ts",
+			"function deferredExport(a: boolean, b: boolean) {\n" +
+			"\tif (a) { if (b) return 1; }\n" +
+			"\treturn 0;\n" +
+			"}\n" +
+			"export { deferredExport };\n" +
+			"export function directExport(a: boolean, b: boolean) {\n" +
+			"\tif (a) { if (b) return 1; }\n" +
+			"\treturn 0;\n" +
+			"}\n" +
+			"export function selfRec(n: number): number {\n" +
+			"\tif (n <= 1) return 1;\n" +
+			"\treturn n * selfRec(n - 1);\n" +
+			"}\n" +
+			"export const instFn = (<T>(a: T, b: boolean) => {\n" +
+			"\tif (a) { if (b) return 1; }\n" +
+			"\treturn 0;\n" +
+			"})<string>;\n",
+		)
+
+		opts := Map_Options{project_root = root}
+
+		// P1-1: Verify exact metrics via `run_show` and `run_hotspots`.
+		{
+			b: strings.Builder
+			strings.builder_init(&b, context.allocator)
+			defer strings.builder_destroy(&b)
+			testing.expect_value(t, run_hotspots(strings.to_writer(&b), opts, Hotspots_Options{
+				path   = "src/rec.ts",
+				sort   = .Cognitive,
+				format = .Compact,
+			}, context.allocator), Map_Error.None)
+			out := strings.to_string(b)
+			testing.expect(t, !strings.contains(out, "DateWrap.format"), "DateWrap.format must have cog=0")
+			testing.expect(t, !strings.contains(out, "Repo.load"), "Repo.load must have cog=0")
+			testing.expect(t, strings.contains(out, "cog=1 cyc=1 nest=0 params=0 refs=0"), "C.#run must have cog=1")
+			testing.expect(t, strings.contains(out, "C.#run (method)"), "C.#run must appear in hotspots")
+			testing.expect(t, strings.contains(out, "cog=2 cyc=2 nest=0 params=1 refs=0"), "Tree.walk must have cog=2 (ternary + this.walk)")
+			testing.expect(t, strings.contains(out, "Tree.walk (method)"), "Tree.walk must appear in hotspots")
+		}
+
+		// P1-3: Svelte <script> top-level logic and class `static {}` block appear in hotspots!
+		{
+			b_sv: strings.Builder
+			strings.builder_init(&b_sv, context.allocator)
+			defer strings.builder_destroy(&b_sv)
+			testing.expect_value(t, run_hotspots(strings.to_writer(&b_sv), opts, Hotspots_Options{
+				path   = "src/Panel.svelte",
+				sort   = .Risk,
+				format = .Compact,
+			}, context.allocator), Map_Error.None)
+			out_sv := strings.to_string(b_sv)
+			testing.expect(t, strings.contains(out_sv, "Panel (component)"), "Svelte <script> top-level complexity must appear in hotspots")
+			testing.expect(t, strings.contains(out_sv, "cog=3 cyc=3 nest=2"), "Svelte <script> top-level metrics must match")
+
+			b_sb: strings.Builder
+			strings.builder_init(&b_sb, context.allocator)
+			defer strings.builder_destroy(&b_sb)
+			testing.expect_value(t, run_hotspots(strings.to_writer(&b_sb), opts, Hotspots_Options{
+				path   = "src/Registry.ts",
+				sort   = .Risk,
+				format = .Compact,
+			}, context.allocator), Map_Error.None)
+			out_sb := strings.to_string(b_sb)
+			testing.expect(t, strings.contains(out_sb, "Registry (class)"), "class static {} complexity must appear in hotspots")
+			testing.expect(t, strings.contains(out_sb, "cog=3 cyc=3 nest=2"), "class static {} metrics must match")
+		}
+
+		// P1-7: `export { deferredExport }` and `selfRec` must BOTH report `refs=0`!
+		{
+			b_refs: strings.Builder
+			strings.builder_init(&b_refs, context.allocator)
+			defer strings.builder_destroy(&b_refs)
+			testing.expect_value(t, run_hotspots(strings.to_writer(&b_refs), opts, Hotspots_Options{
+				path   = "src/refs.ts",
+				sort   = .Risk,
+				format = .Compact,
+			}, context.allocator), Map_Error.None)
+			out_refs := strings.to_string(b_refs)
+			testing.expect(t, strings.contains(out_refs, "risk=3  cog=3 cyc=3 nest=2 params=2 refs=0"), "deferredExport and directExport must both have refs=0, risk=3")
+			testing.expect(t, strings.contains(out_refs, "deferredExport (fn)"), "deferredExport must appear")
+			testing.expect(t, strings.contains(out_refs, "directExport (fn)"), "directExport must appear")
+			testing.expect(t, strings.contains(out_refs, "risk=2  cog=2 cyc=2 nest=1 params=1 refs=0"), "selfRec must have refs=0 (not inflated by self-recursion)")
+			testing.expect(t, strings.contains(out_refs, "selfRec (fn)"), "selfRec must appear")
+			testing.expect(t, strings.contains(out_refs, "instFn (fn)"), "Ts_Instantiation_Expr wrapping arrow must be indexed as fn with complexity")
+		}
+	}
+
+	// 2. P1-4: Legacy v1 SQLite DB in a read-only (`chmod 0555`) cache dir returns `.Schema_Invalid` instead of `.DB_Error`!
+	{
+		root := _make_temp_project(t, "mimir-map-ro-v1-*")
+		cache_dir, _ := _join_path_alloc(root, ".mimir/cache", context.allocator)
+		map_dir, _ := _join_path_alloc(root, ".mimir/cache/map", context.allocator)
+		db_path, _ := _join_path_alloc(map_dir, MAP_DB_FILENAME, context.allocator)
+		defer {
+			_ = os.change_mode(map_dir, os.perm(0o755))
+			_ = os.change_mode(cache_dir, os.perm(0o755))
+			_ = os.remove_all(root)
+			delete(db_path, context.allocator)
+			delete(map_dir, context.allocator)
+			delete(cache_dir, context.allocator)
+			delete(root, context.allocator)
+		}
+
+		_write_project_file(t, root, "src/a.ts", "export function f(a: boolean) { if (a) return 1; return 0; }\n")
+		testing.expect_value(t, os.make_directory_all(map_dir), nil)
+		{
+			v1_db, v1_rc := sqlite.open(db_path, {.Read_Write, .Create, .No_Follow, .Ex_Res_Code}, context.allocator)
+			testing.expect_value(t, v1_rc, sqlite.Result_Code.OK)
+			testing.expect_value(t, sqlite.exec(&v1_db, "PRAGMA user_version = 1; CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);", context.allocator), sqlite.Result_Code.OK)
+			_ = sqlite.close(&v1_db)
+		}
+
+		_ = os.change_mode(map_dir, os.perm(0o555))
+		_ = os.change_mode(cache_dir, os.perm(0o555))
+
+		opts := Map_Options{project_root = root}
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		err := run_hotspots(strings.to_writer(&b), opts, Hotspots_Options{}, context.allocator)
+		testing.expect_value(t, err, Map_Error.Schema_Invalid)
+	}
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {
