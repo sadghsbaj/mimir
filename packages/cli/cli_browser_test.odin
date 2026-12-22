@@ -670,6 +670,8 @@ _cli_sota_http_proc :: proc(th: ^thread.Thread) {
 		if err != nil {
 			break
 		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
 		buf: [1024]u8
 		n, rerr := net.recv_tcp(sock, buf[:])
 		if rerr == nil && n > 0 {
@@ -953,6 +955,8 @@ _cli_telemetry_http_proc :: proc(th: ^thread.Thread) {
 		if err != nil {
 			break
 		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
 		buf: [1024]u8
 		n, rerr := net.recv_tcp(sock, buf[:])
 		if rerr == nil && n > 0 {

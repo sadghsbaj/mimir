@@ -9,6 +9,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 import "mimir:arena"
 import "mimir:source"
 import json "../../json"
@@ -472,21 +473,25 @@ runner_http_proc :: proc(t: ^thread.Thread) {
 		if err != nil {
 			break
 		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
 		buf: [1024]u8
-		n, _ := net.recv_tcp(sock, buf[:])
-		req := string(buf[:max(0, n)])
-		if strings.has_prefix(req, "GET /fail-500") {
-			resp := "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"
-			_, _ = net.send_tcp(sock, transmute([]u8)resp)
-		} else {
-			hdr := fmt.aprintf(
-				"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-				len(RUNNER_TEST_HTML),
-				allocator = context.allocator,
-			)
-			_, _ = net.send_tcp(sock, transmute([]u8)hdr)
-			_, _ = net.send_tcp(sock, transmute([]u8)string(RUNNER_TEST_HTML))
-			delete(hdr, context.allocator)
+		n, rerr := net.recv_tcp(sock, buf[:])
+		if rerr == nil && n > 0 {
+			req := string(buf[:n])
+			if strings.has_prefix(req, "GET /fail-500") {
+				resp := "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"
+				_, _ = net.send_tcp(sock, transmute([]u8)resp)
+			} else {
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(RUNNER_TEST_HTML),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)string(RUNNER_TEST_HTML))
+				delete(hdr, context.allocator)
+			}
 		}
 		net.close(sock)
 	}
@@ -874,6 +879,8 @@ runner_sota_http_proc :: proc(t: ^thread.Thread) {
 		if err != nil {
 			break
 		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
 		buf: [1024]u8
 		n, rerr := net.recv_tcp(sock, buf[:])
 		if rerr == nil && n > 0 {
@@ -1291,6 +1298,8 @@ ignore_test_http_proc :: proc(t: ^thread.Thread) {
 		if err != nil {
 			break
 		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
 		buf: [1024]u8
 		n, rerr := net.recv_tcp(sock, buf[:])
 		if rerr == nil && n > 0 {

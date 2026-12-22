@@ -6987,6 +6987,8 @@ _cli_live_http_server_proc :: proc(t: ^thread.Thread) {
 		if err != nil {
 			break
 		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
 		req_buf: [2048]u8
 		n, rerr := net.recv_tcp(sock, req_buf[:])
 		if rerr == nil && n > 0 {
@@ -7648,6 +7650,8 @@ _cli_redteam_http_server_proc :: proc(t: ^thread.Thread) {
 		if err != nil {
 			break
 		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
 		req_buf: [2048]u8
 		n, rerr := net.recv_tcp(sock, req_buf[:])
 		if rerr == nil && n > 0 {
