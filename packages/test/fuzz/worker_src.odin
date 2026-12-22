@@ -10,10 +10,41 @@ import module from "node:module";
 import inspector from "node:inspector";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
+// =============================================================================
+// Primordials Captured BEFORE Target Code Loads (Immune to Prototype Pollution)
+// =============================================================================
+
+const ReflectOwnKeys = Reflect.ownKeys;
+const ObjGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const ObjDefineProperty = Object.defineProperty;
+const ObjIs = Object.is;
+const ObjHasOwn = Object.hasOwn;
+const ObjGetPrototypeOf = Object.getPrototypeOf;
+const ObjProtoIsPrototypeOf = Object.prototype.isPrototypeOf;
+const FnCall = Function.prototype.call;
+const ArrIsArray = Array.isArray;
+const ArrSlice = Array.prototype.slice;
+const MapCtor = Map;
+const MapGet = Map.prototype.get;
+const MapSet = Map.prototype.set;
+const MapHas = Map.prototype.has;
+const SetCtor = Set;
+const SetAdd = Set.prototype.add;
+const SetHas = Set.prototype.has;
+const SymToString = Symbol.prototype.toString;
+const ErrProto = Error.prototype;
+const ErrIsError = typeof Error.isError === "function" ? Error.isError : null;
+const BigIntCtor = BigInt;
+const DateCtor = Date;
+const Uint8ArrayCtor = Uint8Array;
+const PromiseResolve = Promise.resolve.bind(Promise);
+
 const MAGIC0 = 0x4d; // 'M'
 const MAGIC1 = 0x4d; // 'M'
 const MAGIC2 = 0x46; // 'F'
 const MAGIC3 = 0x5a; // 'Z'
+const MAX_FRAME_BYTES = 32 * 1024 * 1024;
+const MAX_WIRE_ELEMS = 65536;
 
 const MSG_INIT = 1;
 const MSG_RUN_BATCH = 2;
@@ -33,7 +64,7 @@ const REP_FD = 4;
 const textDecoder = new TextDecoder("utf-8");
 const textEncoder = new TextEncoder();
 
-const BUILTIN_ERROR_NAMES = new Set([
+const BUILTIN_ERROR_NAMES = new SetCtor([
 	"Error",
 	"TypeError",
 	"RangeError",
@@ -46,14 +77,30 @@ const BUILTIN_ERROR_NAMES = new Set([
 	"DOMException",
 ]);
 
-const ASSET_EXTS = new Set([
+const ASSET_EXTS = new SetCtor([
 	".css", ".scss", ".sass", ".less", ".styl",
 	".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico",
 	".woff", ".woff2", ".ttf", ".eot", ".otf",
 	".mp3", ".mp4", ".wav", ".ogg", ".webm", ".wasm",
 ]);
 
-const TS_EXTS = new Set([".ts", ".mts", ".cts", ".tsx"]);
+const TS_EXTS = new SetCtor([".ts", ".mts", ".cts"]);
+
+function keyToSafeString(k) {
+	if (typeof k === "string") return k;
+	if (typeof k === "symbol") {
+		try {
+			return FnCall.call(SymToString, k);
+		} catch {
+			return "Symbol(?)";
+		}
+	}
+	try {
+		return "" + k;
+	} catch {
+		return "<unprintable>";
+	}
+}
 
 function readExact(fd, len) {
 	const buf = Buffer.allocUnsafe(len);
@@ -82,7 +129,7 @@ function writeExact(fd, buf) {
 		try {
 			const n = fs.writeSync(fd, buf, off, buf.length - off);
 			if (n <= 0) {
-				break;
+				throw new Error("Short zero write on IPC reply FD");
 			}
 			off += n;
 		} catch (e) {
@@ -102,6 +149,9 @@ function readFrame() {
 	}
 	const type = hdr[4];
 	const payloadLen = hdr.readUInt32LE(8);
+	if (payloadLen > MAX_FRAME_BYTES) {
+		throw new Error("MMFZ frame exceeds 32 MiB limit");
+	}
 	const payload = payloadLen > 0 ? readExact(CMD_FD, payloadLen) : Buffer.alloc(0);
 	if (payloadLen > 0 && !payload) return null;
 	return { type, payload };
@@ -130,66 +180,84 @@ function writeJsonFrame(type, obj) {
 }
 
 // =============================================================================
-// Compact Binary Wire Decoder (Fresh JS Values on Every Call!)
+// Compact Binary Wire Decoder (Strict Bounds Checks + Fresh Values Every Call)
 // =============================================================================
 
 function decodeWireArgs(buf, startOff, endOff) {
-	const dv = new DataView(buf.buffer, buf.byteOffset + startOff, endOff - startOff);
-	const bytes = new Uint8Array(buf.buffer, buf.byteOffset + startOff, endOff - startOff);
+	const totalLen = endOff - startOff;
+	if (totalLen < 2) return [];
+	const dv = new DataView(buf.buffer, buf.byteOffset + startOff, totalLen);
+	const bytes = new Uint8ArrayCtor(buf.buffer, buf.byteOffset + startOff, totalLen);
 	let pos = 0;
+	let budget = MAX_WIRE_ELEMS;
 
 	function readVal(depth) {
-		if (depth > 32 || pos >= bytes.length) return undefined;
+		if (depth > 32 || budget <= 0 || pos >= bytes.length) return undefined;
+		budget--;
 		const tag = bytes[pos++];
 		switch (tag) {
 			case 0: return undefined;
 			case 1: return null;
-			case 2: return bytes[pos++] !== 0;
+			case 2: {
+				if (pos + 1 > bytes.length) return false;
+				return bytes[pos++] !== 0;
+			}
 			case 3: {
+				if (pos + 8 > bytes.length) return 0;
 				const lo = dv.getUint32(pos, true);
 				const hi = dv.getInt32(pos + 4, true);
 				pos += 8;
 				return lo + hi * 4294967296;
 			}
 			case 4: {
+				if (pos + 8 > bytes.length) return 0;
 				const v = dv.getFloat64(pos, true);
 				pos += 8;
 				return v;
 			}
 			case 5: {
+				if (pos + 4 > bytes.length) return "";
 				const n = dv.getUint32(pos, true);
 				pos += 4;
+				if (n > bytes.length - pos) return "";
 				const s = textDecoder.decode(bytes.subarray(pos, pos + n));
 				pos += n;
 				return s;
 			}
 			case 6: {
+				if (pos + 4 > bytes.length) return new Uint8ArrayCtor(0);
 				const n = dv.getUint32(pos, true);
 				pos += 4;
-				const copy = new Uint8Array(n);
+				if (n > bytes.length - pos) return new Uint8ArrayCtor(0);
+				const copy = new Uint8ArrayCtor(n);
 				copy.set(bytes.subarray(pos, pos + n));
 				pos += n;
 				return copy;
 			}
 			case 7: {
+				if (pos + 4 > bytes.length) return [];
 				const n = dv.getUint32(pos, true);
 				pos += 4;
+				if (n > MAX_WIRE_ELEMS || n > bytes.length - pos || n > budget) return [];
 				const arr = new Array(n);
 				for (let i = 0; i < n; i++) arr[i] = readVal(depth + 1);
 				return arr;
 			}
 			case 8: {
+				if (pos + 4 > bytes.length) return {};
 				const n = dv.getUint32(pos, true);
 				pos += 4;
+				if (n > MAX_WIRE_ELEMS || n * 5 > bytes.length - pos || n > budget) return {};
 				const obj = {};
 				for (let i = 0; i < n; i++) {
+					if (pos + 4 > bytes.length) break;
 					const klen = dv.getUint32(pos, true);
 					pos += 4;
+					if (klen > bytes.length - pos) break;
 					const key = textDecoder.decode(bytes.subarray(pos, pos + klen));
 					pos += klen;
 					const val = readVal(depth + 1);
-					// Define own enumerable property cleanly even when key === "__proto__".
-					Object.defineProperty(obj, key, {
+					ObjDefineProperty(obj, key, {
 						value: val,
 						enumerable: true,
 						writable: true,
@@ -199,43 +267,56 @@ function decodeWireArgs(buf, startOff, endOff) {
 				return obj;
 			}
 			case 9: {
+				if (pos + 4 > bytes.length) return new MapCtor();
 				const n = dv.getUint32(pos, true);
 				pos += 4;
-				const m = new Map();
+				if (n > MAX_WIRE_ELEMS || n * 2 > bytes.length - pos || n * 2 > budget) return new MapCtor();
+				const m = new MapCtor();
 				for (let i = 0; i < n; i++) {
 					const k = readVal(depth + 1);
 					const v = readVal(depth + 1);
-					m.set(k, v);
+					FnCall.call(MapSet, m, k, v);
 				}
 				return m;
 			}
 			case 10: {
+				if (pos + 4 > bytes.length) return new SetCtor();
 				const n = dv.getUint32(pos, true);
 				pos += 4;
-				const s = new Set();
-				for (let i = 0; i < n; i++) s.add(readVal(depth + 1));
+				if (n > MAX_WIRE_ELEMS || n > bytes.length - pos || n > budget) return new SetCtor();
+				const s = new SetCtor();
+				for (let i = 0; i < n; i++) {
+					FnCall.call(SetAdd, s, readVal(depth + 1));
+				}
 				return s;
 			}
 			case 11: {
+				if (pos + 8 > bytes.length) return new DateCtor(NaN);
 				const ms = dv.getFloat64(pos, true);
 				pos += 8;
-				return new Date(ms);
+				return new DateCtor(ms);
 			}
 			case 12: {
+				if (pos + 4 > bytes.length) return 0n;
 				const n = dv.getUint32(pos, true);
 				pos += 4;
+				if (n > bytes.length - pos) return 0n;
 				const s = textDecoder.decode(bytes.subarray(pos, pos + n));
 				pos += n;
-				return BigInt(s || "0");
+				try {
+					return BigIntCtor(s || "0");
+				} catch {
+					return 0n;
+				}
 			}
 			default:
 				return undefined;
 		}
 	}
 
-	if (bytes.length < 2) return [];
 	const argCount = dv.getUint16(0, true);
 	pos = 2;
+	if (argCount > 256) return [];
 	const args = new Array(argCount);
 	for (let i = 0; i < argCount; i++) {
 		args[i] = readVal(0);
@@ -244,59 +325,67 @@ function decodeWireArgs(buf, startOff, endOff) {
 }
 
 // =============================================================================
-// Prototype Pollution Oracle (Own Keys + Property Descriptor Snapshot)
+// Prototype Pollution Oracle (100% Primordial-Safe, Zero Iterator Reliance)
 // =============================================================================
 
 const WATCHED_PROTOS = [
 	{ name: "Object.prototype", proto: Object.prototype },
 	{ name: "Array.prototype", proto: Array.prototype },
 	{ name: "Function.prototype", proto: Function.prototype },
+	{ name: "Map.prototype", proto: Map.prototype },
+	{ name: "Set.prototype", proto: Set.prototype },
 ];
 
 function snapshotPrototypes() {
-	return WATCHED_PROTOS.map(({ name, proto }) => {
-		const keys = Reflect.ownKeys(proto);
-		const map = new Map();
-		for (const k of keys) {
-			map.set(k, Object.getOwnPropertyDescriptor(proto, k));
+	const snaps = new Array(WATCHED_PROTOS.length);
+	for (let i = 0; i < WATCHED_PROTOS.length; i++) {
+		const entry = WATCHED_PROTOS[i];
+		const keys = ReflectOwnKeys(entry.proto);
+		const map = new MapCtor();
+		for (let j = 0; j < keys.length; j++) {
+			const k = keys[j];
+			FnCall.call(MapSet, map, k, ObjGetOwnPropertyDescriptor(entry.proto, k));
 		}
-		return { name, proto, keyCount: keys.length, map };
-	});
+		snaps[i] = { name: entry.name, proto: entry.proto, origKeys: keys, keyCount: keys.length, map };
+	}
+	return snaps;
 }
 
 function checkPrototypePollution(snaps) {
 	for (let i = 0; i < snaps.length; i++) {
 		const snap = snaps[i];
-		const curKeys = Reflect.ownKeys(snap.proto);
+		const curKeys = ReflectOwnKeys(snap.proto);
 		if (curKeys.length !== snap.keyCount) {
-			for (const k of curKeys) {
-				if (!snap.map.has(k)) {
-					return { target: snap.name, key: String(k) };
+			for (let j = 0; j < curKeys.length; j++) {
+				const k = curKeys[j];
+				if (!FnCall.call(MapHas, snap.map, k)) {
+					return { target: snap.name, key: keyToSafeString(k) };
 				}
 			}
-			for (const k of snap.map.keys()) {
-				if (!Object.prototype.hasOwnProperty.call(snap.proto, k)) {
-					return { target: snap.name, key: String(k) };
+			for (let j = 0; j < snap.origKeys.length; j++) {
+				const k = snap.origKeys[j];
+				if (!ObjHasOwn(snap.proto, k)) {
+					return { target: snap.name, key: keyToSafeString(k) };
 				}
 			}
 		}
 		for (let j = 0; j < curKeys.length; j++) {
 			const k = curKeys[j];
-			const orig = snap.map.get(k);
+			const orig = FnCall.call(MapGet, snap.map, k);
 			if (!orig) {
-				return { target: snap.name, key: String(k) };
+				return { target: snap.name, key: keyToSafeString(k) };
 			}
-			const cur = Object.getOwnPropertyDescriptor(snap.proto, k);
+			const cur = ObjGetOwnPropertyDescriptor(snap.proto, k);
 			if (
 				!cur ||
-				!Object.is(cur.value, orig.value) ||
+				!ObjIs(cur.value, orig.value) ||
 				cur.get !== orig.get ||
 				cur.set !== orig.set ||
 				cur.writable !== orig.writable ||
 				cur.enumerable !== orig.enumerable ||
 				cur.configurable !== orig.configurable
 			) {
-				return { target: snap.name, key: String(k) };
+				return { target: snap.name, key: keyToSafeString(k) };
 			}
 		}
 	}
@@ -304,7 +393,7 @@ function checkPrototypePollution(snaps) {
 }
 
 // =============================================================================
-// Error Classification (allowThrows Policy)
+// Error Classification (Safe Extraction + Accurate allowThrows Policy)
 // =============================================================================
 
 function parseAllowThrows(policyStr) {
@@ -312,39 +401,103 @@ function parseAllowThrows(policyStr) {
 	if (raw === "" || raw === "none") return { mode: "none", names: null };
 	if (raw === "all") return { mode: "all", names: null };
 	if (raw === "custom") return { mode: "custom", names: null };
-	const set = new Set();
-	for (const part of raw.split(",")) {
-		const trimmed = part.trim();
-		if (trimmed.length > 0) set.add(trimmed);
+	const set = new SetCtor();
+	const parts = raw.split(",");
+	for (let i = 0; i < parts.length; i++) {
+		const trimmed = parts[i].trim();
+		if (trimmed.length > 0) FnCall.call(SetAdd, set, trimmed);
 	}
 	return { mode: "list", names: set };
 }
 
-function extractErrorInfo(err) {
-	if (err instanceof Error || (err && typeof err === "object")) {
-		const ctorName = err.constructor && typeof err.constructor.name === "string" ? err.constructor.name : "";
-		const name = typeof err.name === "string" && err.name.length > 0 ? err.name : (ctorName || "Error");
-		const message = typeof err.message === "string" ? err.message : String(err);
-		const stack = typeof err.stack === "string" ? err.stack : "";
-		return { name, ctorName, message, stack };
+function safeIsErrorInstance(err) {
+	if (err === null || (typeof err !== "object" && typeof err !== "function")) return false;
+	try {
+		if (ErrIsError && ErrIsError(err)) return true;
+	} catch {
+		// fall through
 	}
-	return { name: "ThrownValue", ctorName: "", message: String(err), stack: "" };
+	try {
+		return FnCall.call(ObjProtoIsPrototypeOf, ErrProto, err);
+	} catch {
+		return false;
+	}
+}
+
+function safeStringify(val) {
+	if (typeof val === "string") return val;
+	try {
+		if (val === null) return "null";
+		if (val === undefined) return "undefined";
+		if (typeof val === "symbol") return FnCall.call(SymToString, val);
+		if (typeof val === "object" && ObjGetPrototypeOf(val) === null) {
+			return "[Object: null prototype]";
+		}
+		return String(val);
+	} catch {
+		return "<unprintable thrown value>";
+	}
+}
+
+function extractErrorInfo(err) {
+	const isErrorInstance = safeIsErrorInstance(err);
+	if (err !== null && (typeof err === "object" || typeof err === "function")) {
+		let ctorName = "";
+		try {
+			const c = err.constructor;
+			if (c && typeof c.name === "string") ctorName = c.name;
+		} catch {
+			ctorName = "";
+		}
+		let name = "";
+		try {
+			if (typeof err.name === "string" && err.name.length > 0) name = err.name;
+		} catch {
+			name = "";
+		}
+		let message = "";
+		try {
+			message = typeof err.message === "string" ? err.message : safeStringify(err);
+		} catch {
+			message = "<throwing message getter>";
+		}
+		let stack = "";
+		try {
+			if (typeof err.stack === "string") stack = err.stack;
+		} catch {
+			stack = "";
+		}
+		const effectiveName = name || ctorName || (isErrorInstance ? "Error" : "ThrownObject");
+		return { isErrorInstance, name: effectiveName, ctorName, message, stack };
+	}
+	return { isErrorInstance: false, name: "ThrownValue", ctorName: "", message: safeStringify(err), stack: "" };
 }
 
 function isErrorAllowed(info, policy) {
 	if (policy.mode === "all") return true;
 	if (policy.mode === "none") return false;
 	if (policy.mode === "custom") {
-		if (BUILTIN_ERROR_NAMES.has(info.name)) return false;
-		if (info.ctorName && BUILTIN_ERROR_NAMES.has(info.ctorName)) return false;
-		return info.name !== "ThrownValue" && info.name.length > 0;
+		// Require a genuine Error subclass whose constructor/name is NOT a JS built-in Error type.
+		if (!info.isErrorInstance) return false;
+		const primary = info.ctorName || info.name;
+		if (primary.length === 0) return false;
+		if (FnCall.call(SetHas, BUILTIN_ERROR_NAMES, primary)) return false;
+		// Allow 'class CustomErr extends Error {}' even when 'err.name' was not overridden from "Error".
+		if (info.ctorName.length > 0 && info.ctorName !== "Error") return true;
+		return !FnCall.call(SetHas, BUILTIN_ERROR_NAMES, info.name);
 	}
-	return policy.names.has(info.name) || (info.ctorName.length > 0 && policy.names.has(info.ctorName));
+	if (info.name.length > 0 && FnCall.call(SetHas, policy.names, info.name)) return true;
+	if (info.ctorName.length > 0 && FnCall.call(SetHas, policy.names, info.ctorName)) return true;
+	return false;
 }
 
 // =============================================================================
-// V8 Profiler.takePreciseCoverage + unhitHoles Zero-to-Nonzero Promotion
+// V8 Profiler.takePreciseCoverage + Per-Function Stack-Sweep Hole Promotion
 // =============================================================================
+
+const MAX_TRACKED_SCRIPTS = 256;
+const MAX_HOLES_PER_FUNC = 1024;
+const MAX_URL_HASH_CACHE = 512;
 
 function aflBucket(count) {
 	if (count <= 0) return 0;
@@ -374,110 +527,149 @@ function hashEdge(urlHash, startOffset, endOffset) {
 	return h >>> 0;
 }
 
-// Persistent per-script known branch holes: url -> Map<"start:end", { start, end, edgeId }>
-const knownHolesByUrl = new Map();
-const urlHashCache = new Map();
+// Per-script -> Per-function ("fStart:fEnd") -> sorted list & Map of known zero holes
+const knownHolesByUrl = new MapCtor();
+const urlHashCache = new MapCtor();
 
 function getUrlHash(url) {
-	let h = urlHashCache.get(url);
+	let h = FnCall.call(MapGet, urlHashCache, url);
 	if (h === undefined) {
 		h = fnv1aStr(url);
-		urlHashCache.set(url, h);
+		if (urlHashCache.size < MAX_URL_HASH_CACHE) {
+			FnCall.call(MapSet, urlHashCache, url, h);
+		}
 	}
 	return h;
 }
 
-function collectCoverageEdges(covResult, workspaceUrlPrefix, selfUrl, emitEdges) {
-	const outEdges = []; // flat [edgeId, bucket, edgeId, bucket, ...]
-	if (!covResult || !Array.isArray(covResult.result)) return outEdges;
+function isWorkspaceScriptUrl(url, prefixes, selfUrl) {
+	if (!url || url === selfUrl || url.indexOf("/node_modules/") !== -1) return false;
+	for (let i = 0; i < prefixes.length; i++) {
+		if (url.startsWith(prefixes[i])) return true;
+	}
+	return false;
+}
+
+function collectCoverageEdges(covResult, workspacePrefixes, selfUrl, emitEdges) {
+	const outEdges = [];
+	if (!covResult || !ArrIsArray(covResult.result)) return outEdges;
 
 	const scripts = covResult.result;
 	for (let si = 0; si < scripts.length; si++) {
 		const script = scripts[si];
 		const url = script.url;
-		if (!url || !url.startsWith(workspaceUrlPrefix)) continue;
-		if (url === selfUrl || url.includes("/node_modules/")) continue;
+		if (!isWorkspaceScriptUrl(url, workspacePrefixes, selfUrl)) continue;
 
 		const urlHash = getUrlHash(url);
-		let scriptHoles = knownHolesByUrl.get(url);
-		if (!scriptHoles) {
-			scriptHoles = new Map();
-			knownHolesByUrl.set(url, scriptHoles);
+		let funcsHolesMap = FnCall.call(MapGet, knownHolesByUrl, url);
+		if (!funcsHolesMap) {
+			if (knownHolesByUrl.size >= MAX_TRACKED_SCRIPTS) continue;
+			funcsHolesMap = new MapCtor();
+			FnCall.call(MapSet, knownHolesByUrl, url, funcsHolesMap);
 		}
 
-		const zeroRanges = [];
-		const hitRanges = [];
-		const seenEdgeThisBatch = new Map(); // edgeId -> maxBucket
-
+		const seenEdgeThisBatch = new MapCtor(); // edgeId -> maxBucket
 		const funcs = script.functions;
 		for (let fi = 0; fi < funcs.length; fi++) {
 			const ranges = funcs[fi].ranges;
 			if (!ranges || ranges.length === 0) continue;
 
-			// O(R) stack sweep over V8's pre-sorted nested coverage ranges.
+			const rootRange = ranges[0];
+			const funcKey = rootRange.startOffset + ":" + rootRange.endOffset;
+			let funcHoles = FnCall.call(MapGet, funcsHolesMap, funcKey);
+			if (!funcHoles) {
+				funcHoles = { map: new MapCtor(), list: [], dirty: false };
+				FnCall.call(MapSet, funcsHolesMap, funcKey, funcHoles);
+			}
+
+			// Single-pass O(R) stack sweep over V8's pre-sorted nested coverage ranges:
+			// record zero holes for THIS function and build flat disjoint segments with effective counts.
 			const stack = [];
+			const segStarts = [];
+			const segEnds = [];
+			const segCounts = [];
+			let cursor = rootRange.startOffset;
+
 			for (let ri = 0; ri < ranges.length; ri++) {
 				const r = ranges[ri];
+				// Flush active stack frames ending at or before r.startOffset.
 				while (stack.length > 0 && stack[stack.length - 1].endOffset <= r.startOffset) {
-					stack.pop();
+					const top = stack.pop();
+					if (cursor < top.endOffset) {
+						segStarts.push(cursor);
+						segEnds.push(top.endOffset);
+						segCounts.push(top.count);
+						cursor = top.endOffset;
+					}
 				}
+				// Flush gap between cursor and r.startOffset under current parent.
+				if (stack.length > 0 && cursor < r.startOffset) {
+					segStarts.push(cursor);
+					segEnds.push(r.startOffset);
+					segCounts.push(stack[stack.length - 1].count);
+				}
+				cursor = r.startOffset;
+				stack.push(r);
+
 				const edgeId = hashEdge(urlHash, r.startOffset, r.endOffset);
 				if (r.count === 0) {
-					zeroRanges.push(r);
 					const hk = r.startOffset + ":" + r.endOffset;
-					if (!scriptHoles.has(hk)) {
-						scriptHoles.set(hk, { start: r.startOffset, end: r.endOffset, edgeId });
+					if (!FnCall.call(MapHas, funcHoles.map, hk) && funcHoles.list.length < MAX_HOLES_PER_FUNC) {
+						const entry = { start: r.startOffset, end: r.endOffset, edgeId };
+						FnCall.call(MapSet, funcHoles.map, hk, entry);
+						funcHoles.list.push(entry);
+						funcHoles.dirty = true;
 					}
-				} else {
-					hitRanges.push(r);
-					if (emitEdges) {
-						const b = aflBucket(r.count);
-						const prev = seenEdgeThisBatch.get(edgeId) || 0;
-						if (b > prev) seenEdgeThisBatch.set(edgeId, b);
-					}
+				} else if (emitEdges) {
+					const b = aflBucket(r.count);
+					const prev = FnCall.call(MapGet, seenEdgeThisBatch, edgeId) || 0;
+					if (b > prev) FnCall.call(MapSet, seenEdgeThisBatch, edgeId, b);
 				}
-				stack.push(r);
 			}
-		}
-
-		// Zero-to-nonzero promotion: if a previously seen unhit hole is NOT enclosed by any
-		// current count===0 range AND IS enclosed by an active count>0 range, synthesize a hit!
-		if (emitEdges && scriptHoles.size > 0 && hitRanges.length > 0) {
-			for (const hole of scriptHoles.values()) {
-				let stillZero = false;
-				for (let zi = 0; zi < zeroRanges.length; zi++) {
-					const z = zeroRanges[zi];
-					if (z.startOffset <= hole.start && z.endOffset >= hole.end) {
-						stillZero = true;
-						break;
-					}
+			while (stack.length > 0) {
+				const top = stack.pop();
+				if (cursor < top.endOffset) {
+					segStarts.push(cursor);
+					segEnds.push(top.endOffset);
+					segCounts.push(top.count);
+					cursor = top.endOffset;
 				}
-				if (stillZero) continue;
+			}
 
-				let bestCount = 0;
-				let bestSpan = Infinity;
-				for (let hi = 0; hi < hitRanges.length; hi++) {
-					const hr = hitRanges[hi];
-					if (hr.startOffset <= hole.start && hr.endOffset >= hole.end) {
-						const span = hr.endOffset - hr.startOffset;
-						if (span < bestSpan) {
-							bestSpan = span;
-							bestCount = hr.count;
+			// Single-pass two-pointer check over THIS function's sorted knownHoles vs disjoint segments!
+			// A hole [h.start, h.end) is promoted iff it overlaps ANY segment with count > 0!
+			if (emitEdges && funcHoles.list.length > 0 && segStarts.length > 0) {
+				if (funcHoles.dirty) {
+					funcHoles.list.sort((a, b) => a.start - b.start || b.end - a.end);
+					funcHoles.dirty = false;
+				}
+				const holes = funcHoles.list;
+				let si2 = 0;
+				const segLen = segStarts.length;
+				for (let hi = 0; hi < holes.length; hi++) {
+					const h = holes[hi];
+					while (si2 < segLen && segEnds[si2] <= h.start) {
+						si2++;
+					}
+					let maxCount = 0;
+					for (let k = si2; k < segLen && segStarts[k] < h.end; k++) {
+						if (segCounts[k] > maxCount) {
+							maxCount = segCounts[k];
 						}
 					}
-				}
-				if (bestCount > 0) {
-					const b = aflBucket(bestCount);
-					const prev = seenEdgeThisBatch.get(hole.edgeId) || 0;
-					if (b > prev) seenEdgeThisBatch.set(hole.edgeId, b);
+					if (maxCount > 0) {
+						const b = aflBucket(maxCount);
+						const prev = FnCall.call(MapGet, seenEdgeThisBatch, h.edgeId) || 0;
+						if (b > prev) FnCall.call(MapSet, seenEdgeThisBatch, h.edgeId, b);
+					}
 				}
 			}
 		}
 
 		if (emitEdges) {
-			for (const [edgeId, bucket] of seenEdgeThisBatch.entries()) {
+			seenEdgeThisBatch.forEach((bucket, edgeId) => {
 				outEdges.push(edgeId, bucket);
-			}
+			});
 		}
 	}
 	return outEdges;
@@ -487,7 +679,7 @@ function collectCoverageEdges(covResult, workspaceUrlPrefix, selfUrl, emitEdges)
 // Binary Batch Reply Encoder
 // =============================================================================
 
-function encodeBatchReply(crashed, oracle, executedCount, flatEdges, errInfo, pollution) {
+function encodeBatchReply(crashed, dirtyProto, oracle, executedCount, flatEdges, errInfo, pollution) {
 	const edgeCount = flatEdges.length >>> 1;
 	const encName = crashed && errInfo ? textEncoder.encode(errInfo.name || "") : null;
 	const encMsg = crashed && errInfo ? textEncoder.encode(errInfo.message || "") : null;
@@ -507,7 +699,7 @@ function encodeBatchReply(crashed, oracle, executedCount, flatEdges, errInfo, po
 
 	const out = Buffer.allocUnsafe(size);
 	let off = 0;
-	out[off++] = crashed ? 1 : 0;
+	out[off++] = (crashed ? 1 : 0) | (dirtyProto ? 2 : 0);
 	out[off++] = oracle;
 	out.writeUInt32LE(executedCount >>> 0, off); off += 4;
 	out.writeUInt32LE(edgeCount >>> 0, off); off += 4;
@@ -540,12 +732,30 @@ function encodeBatchReply(crashed, oracle, executedCount, flatEdges, errInfo, po
 // Worker Main Loop
 // =============================================================================
 
-let pendingUnhandled = null;
+let pendingAsyncErr = null;
+let pendingAsyncOracle = ORACLE_ASYNC_REJECTION;
+
 process.on("unhandledRejection", (reason) => {
-	if (pendingUnhandled === null) {
-		pendingUnhandled = reason !== undefined ? reason : new Error("Unhandled Promise rejection");
+	if (pendingAsyncErr === null) {
+		pendingAsyncErr = reason !== undefined ? reason : new Error("Unhandled Promise rejection");
+		pendingAsyncOracle = ORACLE_ASYNC_REJECTION;
 	}
 });
+
+process.on("uncaughtException", (err) => {
+	if (pendingAsyncErr === null) {
+		pendingAsyncErr = err !== undefined ? err : new Error("Uncaught asynchronous exception");
+		pendingAsyncOracle = ORACLE_THREW_ERROR;
+	}
+});
+
+function tryRealpath(p) {
+	try {
+		return fs.realpathSync(p);
+	} catch {
+		return p;
+	}
+}
 
 async function main() {
 	const selfUrl = import.meta.url;
@@ -560,38 +770,109 @@ async function main() {
 	try {
 		cfg = JSON.parse(initFrame.payload.toString("utf8"));
 	} catch (e) {
-		writeJsonFrame(MSG_INIT_ERR, { code: "bad_init_json", message: String(e), stack: "" });
+		writeJsonFrame(MSG_INIT_ERR, { code: "bad_init_json", message: safeStringify(e), stack: "" });
 		process.exit(1);
 	}
 
 	const hasRegisterHooks = typeof module.registerHooks === "function";
 	const hasStripTypes = typeof module.stripTypeScriptTypes === "function";
 
-	// Build O(1) lookup tables from Mimir's workspace-only non-.d.ts resolveMap.
-	const resolveMap = new Map();
-	if (Array.isArray(cfg.resolveEdges)) {
-		for (const edge of cfg.resolveEdges) {
-			resolveMap.set(edge.from + "\0" + edge.spec, edge.target);
+	const targetExt = path.extname(cfg.targetPath || "").toLowerCase();
+	if (targetExt === ".tsx") {
+		writeJsonFrame(MSG_INIT_ERR, {
+			code: "unsupported_tsx",
+			message: "TSX/JSX fuzz targets are not yet supported by the native Node TypeScript loader",
+			stack: "",
+		});
+		process.exit(1);
+	}
+
+	const needsTsSupport = FnCall.call(SetHas, TS_EXTS, targetExt) ||
+		(ArrIsArray(cfg.fileFormats) && cfg.fileFormats.some((ff) => FnCall.call(SetHas, TS_EXTS, path.extname(ff.file).toLowerCase())));
+	if (needsTsSupport && (!hasRegisterHooks || !hasStripTypes)) {
+		writeJsonFrame(MSG_INIT_ERR, {
+			code: "node_unsupported",
+			message: "Node " + process.version + " lacks module.registerHooks / module.stripTypeScriptTypes required for TypeScript fuzzing (Node >= 22.15 recommended)",
+			stack: "",
+		});
+		process.exit(1);
+	}
+
+	// Build O(1) lookup tables indexing BOTH raw and fs.realpathSync paths (macOS /var -> /private/var).
+	const resolveMap = new MapCtor();
+	if (ArrIsArray(cfg.resolveEdges)) {
+		for (let i = 0; i < cfg.resolveEdges.length; i++) {
+			const edge = cfg.resolveEdges[i];
+			const realFrom = tryRealpath(edge.from);
+			const realTarget = tryRealpath(edge.target);
+			FnCall.call(MapSet, resolveMap, edge.from + "\0" + edge.spec, edge.target);
+			if (realFrom !== edge.from) {
+				FnCall.call(MapSet, resolveMap, realFrom + "\0" + edge.spec, realTarget);
+			}
 		}
 	}
-	const fileFormats = new Map();
-	if (Array.isArray(cfg.fileFormats)) {
-		for (const ff of cfg.fileFormats) {
-			fileFormats.set(ff.file, ff.format);
+
+	const fileFormats = new MapCtor();
+	if (ArrIsArray(cfg.fileFormats)) {
+		for (let i = 0; i < cfg.fileFormats.length; i++) {
+			const ff = cfg.fileFormats[i];
+			FnCall.call(MapSet, fileFormats, ff.file, ff.format);
+			const realFile = tryRealpath(ff.file);
+			if (realFile !== ff.file) {
+				FnCall.call(MapSet, fileFormats, realFile, ff.format);
+			}
 		}
 	}
 
 	const inferFormat = (filePath) => {
-		const mapped = fileFormats.get(filePath);
+		const mapped = FnCall.call(MapGet, fileFormats, filePath);
 		if (mapped) return mapped;
+		if (filePath.endsWith(".json")) return "json";
 		if (filePath.endsWith(".cjs") || filePath.endsWith(".cts")) return "commonjs";
 		return "module";
 	};
 
 	const projectRoot = cfg.projectRoot || path.dirname(cfg.targetPath);
 	const resolvedRoot = path.resolve(projectRoot);
-	const rootWithSep = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
-	const workspaceUrlPrefix = pathToFileURL(rootWithSep).href;
+	const realRoot = tryRealpath(resolvedRoot);
+	const makeUrlPrefix = (dir) => {
+		const withSep = dir.endsWith(path.sep) ? dir : dir + path.sep;
+		return pathToFileURL(withSep).href;
+	};
+	const workspacePrefixes = [makeUrlPrefix(resolvedRoot)];
+	const realPrefix = makeUrlPrefix(realRoot);
+	if (realPrefix !== workspacePrefixes[0]) {
+		workspacePrefixes.push(realPrefix);
+	}
+
+	const isInsideWorkspace = (absPath) => {
+		const r = tryRealpath(absPath);
+		const rootCheck = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+		return (r === realRoot || r.startsWith(rootCheck)) && r.indexOf(path.sep + "node_modules" + path.sep) === -1;
+	};
+
+	const tryWorkspaceFallbackResolve = (parentPath, specifier) => {
+		if (!specifier.startsWith("./") && !specifier.startsWith("../")) return null;
+		const base = path.resolve(path.dirname(parentPath), specifier);
+		const candidates = [];
+		if (base.endsWith(".js")) {
+			const stem = base.slice(0, -3);
+			candidates.push(stem + ".ts", stem + ".mts", stem + ".cts");
+		} else if (base.endsWith(".mjs")) {
+			candidates.push(base.slice(0, -4) + ".mts");
+		} else if (base.endsWith(".cjs")) {
+			candidates.push(base.slice(0, -4) + ".cts");
+		} else {
+			candidates.push(base + ".ts", base + ".mts", base + ".cts", base + ".js", base + ".mjs", base + ".json", path.join(base, "index.ts"), path.join(base, "index.js"));
+		}
+		for (let i = 0; i < candidates.length; i++) {
+			const c = candidates[i];
+			if (isInsideWorkspace(c) && fs.existsSync(c) && fs.statSync(c).isFile()) {
+				return c;
+			}
+		}
+		return null;
+	};
 
 	if (hasRegisterHooks) {
 		module.registerHooks({
@@ -599,7 +880,7 @@ async function main() {
 				if (cfg.stubAssets) {
 					const cleanSpec = specifier.split("?")[0].split("#")[0];
 					const ext = path.extname(cleanSpec).toLowerCase();
-					if (ASSET_EXTS.has(ext)) {
+					if (FnCall.call(SetHas, ASSET_EXTS, ext)) {
 						return {
 							shortCircuit: true,
 							url: "mimir-stub:" + encodeURIComponent(specifier),
@@ -609,13 +890,26 @@ async function main() {
 				}
 				if (context && context.parentURL && context.parentURL.startsWith("file://")) {
 					const parentPath = fileURLToPath(context.parentURL);
-					const mapped = resolveMap.get(parentPath + "\0" + specifier);
+					const mapped = FnCall.call(MapGet, resolveMap, parentPath + "\0" + specifier);
 					if (mapped) {
 						return {
 							shortCircuit: true,
 							url: pathToFileURL(mapped).href,
 							format: inferFormat(mapped),
 						};
+					}
+					try {
+						return nextResolve(specifier, context);
+					} catch (resErr) {
+						const fb = tryWorkspaceFallbackResolve(parentPath, specifier);
+						if (fb) {
+							return {
+								shortCircuit: true,
+								url: pathToFileURL(fb).href,
+								format: inferFormat(fb),
+							};
+						}
+						throw resErr;
 					}
 				}
 				return nextResolve(specifier, context);
@@ -631,7 +925,19 @@ async function main() {
 				if (url.startsWith("file://")) {
 					const filePath = fileURLToPath(url);
 					const ext = path.extname(filePath).toLowerCase();
-					if (TS_EXTS.has(ext) && !filePath.includes(path.sep + "node_modules" + path.sep)) {
+					if (ext === ".tsx") {
+						throw new Error("TSX/JSX imports are not yet supported by the native Node TypeScript loader: " + filePath);
+					}
+					if (ext === ".json" && isInsideWorkspace(filePath)) {
+						const raw = fs.readFileSync(filePath, "utf8");
+						if (context && context.importAttributes && context.importAttributes.type === "json") {
+							return { shortCircuit: true, format: "json", source: raw };
+						}
+						// Allow TypeScript-style 'import data from "./x.json"' without requiring import attributes.
+						const validated = JSON.stringify(JSON.parse(raw));
+						return { shortCircuit: true, format: "module", source: "export default " + validated + ";" };
+					}
+					if (FnCall.call(SetHas, TS_EXTS, ext) && filePath.indexOf(path.sep + "node_modules" + path.sep) === -1) {
 						if (!hasStripTypes) {
 							throw new Error("Node runtime lacks module.stripTypeScriptTypes");
 						}
@@ -678,7 +984,7 @@ async function main() {
 			targetFn = exported;
 		} else if (exported && typeof exported === "object" && typeof exported.run === "function") {
 			targetFn = exported.run.bind(exported);
-			if (Array.isArray(exported.params)) {
+			if (ArrIsArray(exported.params)) {
 				dynamicParams = exported.params;
 			}
 		} else {
@@ -690,13 +996,13 @@ async function main() {
 			process.exit(1);
 		}
 
-		// Baseline coverage snapshot: discards module-init counts and seeds knownHoles for top-level functions.
 		const baseline = await post("Profiler.takePreciseCoverage");
-		collectCoverageEdges(baseline, workspaceUrlPrefix, selfUrl, false);
+		collectCoverageEdges(baseline, workspacePrefixes, selfUrl, false);
 	} catch (e) {
 		const info = extractErrorInfo(e);
+		const errCode = info.message.indexOf("TSX/JSX") !== -1 ? "unsupported_tsx" : "import_error";
 		writeJsonFrame(MSG_INIT_ERR, {
-			code: "import_error",
+			code: errCode,
 			message: info.name + ": " + info.message,
 			stack: info.stack,
 		});
@@ -705,6 +1011,7 @@ async function main() {
 
 	const protoSnaps = snapshotPrototypes();
 	const allowPolicy = parseAllowThrows(cfg.allowThrows);
+	const hasRest = Boolean(cfg.hasRest);
 
 	writeJsonFrame(MSG_INIT_OK, {
 		ok: true,
@@ -726,7 +1033,7 @@ async function main() {
 
 		const p = frame.payload;
 		if (p.length < 5) {
-			writeFrame(MSG_BATCH_RESULT, encodeBatchReply(false, ORACLE_NONE, 0, [], null, null));
+			writeFrame(MSG_BATCH_RESULT, encodeBatchReply(false, false, ORACLE_NONE, 0, [], null, null));
 			continue;
 		}
 
@@ -735,10 +1042,12 @@ async function main() {
 		let off = 5;
 
 		let crashed = false;
+		let dirtyProto = false;
 		let oracle = ORACLE_NONE;
 		let executed = 0;
 		let errInfo = null;
 		let pollution = null;
+		let ranAsync = false;
 
 		for (let i = 0; i < count; i++) {
 			if (off + 4 > p.length) break;
@@ -749,77 +1058,143 @@ async function main() {
 			off = itemEnd;
 			if (itemEnd > p.length) break;
 
+			// If an unhandled async error from an earlier tick arrived between items, report it immediately!
+			if (pendingAsyncErr !== null) {
+				const prevErr = pendingAsyncErr;
+				const prevOrc = pendingAsyncOracle;
+				pendingAsyncErr = null;
+				const info = extractErrorInfo(prevErr);
+				if (!isErrorAllowed(info, allowPolicy)) {
+					crashed = true;
+					oracle = prevOrc;
+					errInfo = info;
+					executed = i > 0 ? i - 1 : 0;
+					break;
+				}
+			}
+
 			// Raw wire re-decode on EVERY call so mutated JS objects never leak between executions.
 			const args = decodeWireArgs(p, itemStart, itemEnd);
-			pendingUnhandled = null;
 
+			let callThrewDisallowed = false;
 			try {
-				const ret = targetFn(...args);
+				let ret;
+				if (hasRest && args.length > 0 && ArrIsArray(args[args.length - 1])) {
+					const prefix = FnCall.call(ArrSlice, args, 0, args.length - 1);
+					const tail = args[args.length - 1];
+					ret = targetFn(...prefix, ...tail);
+				} else {
+					ret = targetFn(...args);
+				}
 				if (ret !== null && ret !== undefined && (typeof ret === "object" || typeof ret === "function") && typeof ret.then === "function") {
+					ranAsync = true;
 					try {
 						await ret;
 					} catch (rejErr) {
 						const info = extractErrorInfo(rejErr);
 						if (!isErrorAllowed(info, allowPolicy)) {
+							callThrewDisallowed = true;
 							crashed = true;
 							oracle = ORACLE_ASYNC_REJECTION;
 							errInfo = info;
 							executed = i;
-							break;
 						}
 					}
 				}
 			} catch (syncErr) {
 				const info = extractErrorInfo(syncErr);
 				if (!isErrorAllowed(info, allowPolicy)) {
+					callThrewDisallowed = true;
 					crashed = true;
 					oracle = ORACLE_THREW_ERROR;
 					errInfo = info;
 					executed = i;
+				}
+			}
+
+			// ALWAYS check prototype pollution even if the call threw or rejected!
+			const pol = checkPrototypePollution(protoSnaps);
+			if (pol !== null) {
+				dirtyProto = true;
+				if (!callThrewDisallowed) {
+					crashed = true;
+					oracle = ORACLE_PROTO_POLLUTION;
+					pollution = pol;
+					errInfo = {
+						name: "PrototypePollutionError",
+						message: "Mutated " + pol.target + "." + pol.key,
+						stack: "",
+					};
+					executed = i;
 					break;
 				}
 			}
 
-			if (pendingUnhandled !== null) {
-				const info = extractErrorInfo(pendingUnhandled);
-				pendingUnhandled = null;
+			if (callThrewDisallowed) {
+				break;
+			}
+
+			if (pendingAsyncErr !== null) {
+				const curErr = pendingAsyncErr;
+				const curOrc = pendingAsyncOracle;
+				pendingAsyncErr = null;
+				const info = extractErrorInfo(curErr);
 				if (!isErrorAllowed(info, allowPolicy)) {
 					crashed = true;
-					oracle = ORACLE_ASYNC_REJECTION;
+					oracle = curOrc;
 					errInfo = info;
 					executed = i;
 					break;
 				}
 			}
 
-			const pol = checkPrototypePollution(protoSnaps);
-			if (pol !== null) {
-				crashed = true;
-				oracle = ORACLE_PROTO_POLLUTION;
-				pollution = pol;
-				errInfo = {
-					name: "PrototypePollutionError",
-					message: "Mutated " + pol.target + "." + pol.key,
-					stack: "",
-				};
-				executed = i;
-				break;
-			}
-
 			executed = i + 1;
+		}
+
+		// Flush microtask queue after batch so detached floating Promise rejections surface deterministically!
+		if (!crashed) {
+			await PromiseResolve();
+			if (ranAsync) {
+				await PromiseResolve();
+			}
+			if (pendingAsyncErr !== null) {
+				const lateErr = pendingAsyncErr;
+				const lateOrc = pendingAsyncOracle;
+				pendingAsyncErr = null;
+				const info = extractErrorInfo(lateErr);
+				if (!isErrorAllowed(info, allowPolicy)) {
+					crashed = true;
+					oracle = lateOrc;
+					errInfo = info;
+					executed = executed > 0 ? executed - 1 : 0;
+				}
+			}
 		}
 
 		let flatEdges = [];
 		if (wantCoverage && !crashed) {
 			try {
 				const cov = await post("Profiler.takePreciseCoverage");
-				flatEdges = collectCoverageEdges(cov, workspaceUrlPrefix, selfUrl, true);
+				flatEdges = collectCoverageEdges(cov, workspacePrefixes, selfUrl, true);
 			} catch {
 				flatEdges = [];
 			}
+			// Re-check pending async errors that may have surfaced while awaiting inspector.post.
+			if (pendingAsyncErr !== null) {
+				const lateErr = pendingAsyncErr;
+				const lateOrc = pendingAsyncOracle;
+				pendingAsyncErr = null;
+				const info = extractErrorInfo(lateErr);
+				if (!isErrorAllowed(info, allowPolicy)) {
+					crashed = true;
+					oracle = lateOrc;
+					errInfo = info;
+					executed = executed > 0 ? executed - 1 : 0;
+				}
+			}
 		}
 
-		writeFrame(MSG_BATCH_RESULT, encodeBatchReply(crashed, oracle, executed, flatEdges, errInfo, pollution));
+		writeFrame(MSG_BATCH_RESULT, encodeBatchReply(crashed, dirtyProto, oracle, executed, flatEdges, errInfo, pollution));
 	}
 
 	try {

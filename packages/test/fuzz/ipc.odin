@@ -2,6 +2,7 @@
 package fuzz
 
 import "core:c"
+import "core:crypto"
 import "core:encoding/endian"
 import "core:fmt"
 import "core:mem"
@@ -41,6 +42,7 @@ IPC_Status :: enum u8 {
 // Decoded MSG_BATCH_RESULT reply from the Node/V8 worker.
 Worker_Batch_Reply :: struct {
 	crashed:         bool,
+	dirty_proto:     bool,
 	oracle:          Fuzz_Oracle_Kind,
 	executed_count:  u32,
 	edges:           []Edge_Hit,
@@ -84,6 +86,7 @@ Worker_Process :: struct {
 	rep_read:    posix.FD, // parent reads  <- child FD 4
 	out_read:    posix.FD, // parent drains <- child FD 1
 	err_read:    posix.FD, // parent drains <- child FD 2
+	initialized: bool,
 	alive:       bool,
 	stderr_tail: [dynamic]u8,
 	stdout_tail: [dynamic]u8,
@@ -94,11 +97,13 @@ Worker_Process :: struct {
 _STDIO_TAIL_MAX :: 8192
 
 @(private = "file")
-_set_cloexec :: proc(fd: posix.FD) {
-	if fd >= 0 {
-		_ = posix.fcntl(fd, .SETFD, c.int(posix.FD_CLOEXEC))
-	}
-}
+_DRAIN_MAX_READS_PER_POLL :: 16
+
+@(private = "file")
+_DRAIN_MAX_BYTES_PER_POLL :: 64 * 1024
+
+@(private = "file")
+_sigpipe_installed: u32 = 0
 
 @(private = "file")
 _set_nonblock :: proc(fd: posix.FD) {
@@ -119,48 +124,156 @@ _close_fd :: proc(fd: ^posix.FD) {
 	}
 }
 
-// Ensure SIGPIPE is ignored so writing to a dead worker's pipe returns EPIPE instead of killing host.
+// One-time POSIX sigaction(SIGPIPE, SIG_IGN) in parent process so closed pipe writes return EPIPE.
 @(private = "file")
-_ignore_sigpipe :: proc() {
-	_ = posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
+_ignore_sigpipe_once :: proc() {
+	if sync.atomic_exchange(&_sigpipe_installed, 1) == 0 {
+		act: posix.sigaction_t
+		act.sa_handler = auto_cast posix.SIG_IGN
+		_ = posix.sigaction(.SIGPIPE, &act, nil)
+	}
 }
 
 @(private = "file")
-_worker_file_seq: u64 = 0
+_reset_sigpipe_default_child :: proc() {
+	act: posix.sigaction_t
+	act.sa_handler = auto_cast posix.SIG_DFL
+	_ = posix.sigaction(.SIGPIPE, &act, nil)
+}
 
-// Materialize the embedded Node/V8 worker script to a unique temporary .mjs file.
+@(private = "package")
+_write_all_fd :: proc(fd: posix.FD, data: []u8) -> bool {
+	off := 0
+	for off < len(data) {
+		rem := len(data) - off
+		n := posix.write(fd, raw_data(data[off:]), c.size_t(rem))
+		if n > 0 {
+			off += int(n)
+			continue
+		}
+		if n < 0 && posix.errno() == .EINTR {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+@(private = "package")
+_random_hex_16 :: proc(dst: ^[32]u8) {
+	raw: [16]u8
+	crypto.rand_bytes(raw[:])
+	hex := "0123456789abcdef"
+	for b, i in raw {
+		dst[i * 2] = hex[b >> 4]
+		dst[i * 2 + 1] = hex[b & 0x0F]
+	}
+}
+
+// Ensure `/tmp/mimir-fuzz-<euid>` exists as an owner-only 0700 directory (rejecting symlinks/wrong owner/group-other perms).
+@(private = "file", require_results)
+_ensure_secure_tmp_dir :: proc(allocator: mem.Allocator) -> (dir: string, ok: bool) {
+	euid := posix.geteuid()
+	tmp_dir := fmt.aprintf("/tmp/mimir-fuzz-%d", u64(euid), allocator = allocator)
+	cdir, cerr := strings.clone_to_cstring(tmp_dir, allocator)
+	if cerr != .None {
+		delete(tmp_dir, allocator)
+		return "", false
+	}
+	defer delete(cdir, allocator)
+
+	_ = posix.mkdir(cdir, posix.S_IRWXU)
+
+	st: posix.stat_t
+	if posix.lstat(cdir, &st) != .OK {
+		delete(tmp_dir, allocator)
+		return "", false
+	}
+	forbidden_bits := posix.mode_t{.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}
+	if !posix.S_ISDIR(st.st_mode) || st.st_uid != euid || (st.st_mode & forbidden_bits) != {} {
+		delete(tmp_dir, allocator)
+		return "", false
+	}
+	return tmp_dir, true
+}
+
+// Materialize the embedded Node/V8 worker script via O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC (0600)
+// with cryptographically random filename and secure 0700 `/tmp/mimir-fuzz-<euid>` fallback.
 // Caller MUST remove the file via `remove_temp_worker_file`.
 @(require_results)
 write_temp_worker_file :: proc(
 	cache_dir: string,
 	allocator: mem.Allocator,
 ) -> (path: string, ok: bool) {
-	seq := sync.atomic_add(&_worker_file_seq, 1) + 1
-	pid := u64(posix.getpid())
-	tick := u64(time.tick_now()._nsec) & 0xFFFF_FFFF
-
 	dir := cache_dir
-	if len(dir) == 0 {
-		dir = "/tmp"
-	} else if !os.is_directory(dir) {
-		if mk_err := os.make_directory_all(dir); mk_err != nil && mk_err != .Exist {
-			dir = "/tmp"
+	dir_owned := false
+	defer if dir_owned {
+		delete(dir, allocator)
+	}
+
+	if len(dir) > 0 {
+		if !os.is_directory(dir) {
+			if mk_err := os.make_directory_all(dir); mk_err != nil && mk_err != .Exist {
+				dir = ""
+			}
 		}
 	}
-
-	fname := fmt.aprintf(".mimir-fuzz-worker-%d-%d-%x.mjs", pid, seq, tick, allocator = allocator)
-	defer delete(fname, allocator)
-
-	full, jerr := os.join_path({dir, fname}, allocator)
-	if jerr != .None {
-		return "", false
+	if len(dir) == 0 {
+		sec_dir, sec_ok := _ensure_secure_tmp_dir(allocator)
+		if !sec_ok {
+			return "", false
+		}
+		dir = sec_dir
+		dir_owned = true
 	}
 
-	if werr := os.write_entire_file(full, string(WORKER_JS_SOURCE)); werr != nil {
-		delete(full, allocator)
-		return "", false
+	pid := u64(posix.getpid())
+	data := transmute([]u8)string(WORKER_JS_SOURCE)
+
+	for _ in 0 ..< 8 {
+		rand_hex: [32]u8 = ---
+		_random_hex_16(&rand_hex)
+
+		fname := fmt.aprintf(".mimir-fuzz-worker-%d-%s.mjs", pid, string(rand_hex[:]), allocator = allocator)
+		full, jerr := os.join_path({dir, fname}, allocator)
+		delete(fname, allocator)
+		if jerr != .None {
+			return "", false
+		}
+
+		cpath, cerr := strings.clone_to_cstring(full, allocator)
+		if cerr != .None {
+			delete(full, allocator)
+			return "", false
+		}
+
+		fd := posix.open(
+			cpath,
+			{.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC},
+			{.IRUSR, .IWUSR},
+		)
+		delete(cpath, allocator)
+
+		if fd < 0 {
+			err := posix.errno()
+			delete(full, allocator)
+			if err == .EEXIST {
+				continue
+			}
+			return "", false
+		}
+
+		wrote_ok := _write_all_fd(fd, data)
+		_ = posix.close(fd)
+		if !wrote_ok {
+			_ = os.remove(full)
+			delete(full, allocator)
+			return "", false
+		}
+		return full, true
 	}
-	return full, true
+
+	return "", false
 }
 
 remove_temp_worker_file :: proc(path: string) {
@@ -180,19 +293,22 @@ worker_spawn :: proc(
 	if w == nil || len(worker_script_path) == 0 {
 		return false
 	}
-	_ignore_sigpipe()
+	_ignore_sigpipe_once()
 
-	// Release any retained stdio tail buffers from a previous killed instance before re-init.
-	delete(w.stdout_tail)
-	delete(w.stderr_tail)
+	// Clean up any prior state on `w` if caller is respawning into an existing slot.
+	if w.initialized {
+		worker_kill_and_reap(w)
+	}
 
 	w^ = Worker_Process{
-		pid       = -1,
-		cmd_write = -1,
-		rep_read  = -1,
-		out_read  = -1,
-		err_read  = -1,
-		allocator = allocator,
+		pid         = -1,
+		cmd_write   = -1,
+		rep_read    = -1,
+		out_read    = -1,
+		err_read    = -1,
+		initialized = false,
+		alive       = false,
+		allocator   = allocator,
 	}
 
 	out_tail, oerr := make([dynamic]u8, 0, 256, allocator)
@@ -212,25 +328,20 @@ worker_spawn :: proc(
 	out_pipe: [2]posix.FD = {-1, -1}
 	err_pipe: [2]posix.FD = {-1, -1}
 
-	if posix.pipe(&cmd_pipe) != .OK ||
-		posix.pipe(&rep_pipe) != .OK ||
-		posix.pipe(&out_pipe) != .OK ||
-		posix.pipe(&err_pipe) != .OK {
+	if !_proc_pipe_cloexec(&cmd_pipe) ||
+		!_proc_pipe_cloexec(&rep_pipe) ||
+		!_proc_pipe_cloexec(&out_pipe) ||
+		!_proc_pipe_cloexec(&err_pipe) {
 		_close_fd(&cmd_pipe[0]); _close_fd(&cmd_pipe[1])
 		_close_fd(&rep_pipe[0]); _close_fd(&rep_pipe[1])
 		_close_fd(&out_pipe[0]); _close_fd(&out_pipe[1])
 		_close_fd(&err_pipe[0]); _close_fd(&err_pipe[1])
 		delete(w.stdout_tail)
 		delete(w.stderr_tail)
-		w^ = {}
+		w.stdout_tail = nil
+		w.stderr_tail = nil
 		return false
 	}
-
-	// Mark parent-retained ends FD_CLOEXEC before fork.
-	_set_cloexec(cmd_pipe[1])
-	_set_cloexec(rep_pipe[0])
-	_set_cloexec(out_pipe[0])
-	_set_cloexec(err_pipe[0])
 
 	bin := node_binary if len(node_binary) > 0 else "node"
 	c_bin, bin_err := strings.clone_to_cstring(bin, allocator)
@@ -241,7 +352,8 @@ worker_spawn :: proc(
 		_close_fd(&err_pipe[0]); _close_fd(&err_pipe[1])
 		delete(w.stdout_tail)
 		delete(w.stderr_tail)
-		w^ = {}
+		w.stdout_tail = nil
+		w.stderr_tail = nil
 		return false
 	}
 	defer delete(c_bin, allocator)
@@ -254,7 +366,8 @@ worker_spawn :: proc(
 		_close_fd(&err_pipe[0]); _close_fd(&err_pipe[1])
 		delete(w.stdout_tail)
 		delete(w.stderr_tail)
-		w^ = {}
+		w.stdout_tail = nil
+		w.stderr_tail = nil
 		return false
 	}
 	defer delete(c_script, allocator)
@@ -262,6 +375,7 @@ worker_spawn :: proc(
 	c_flag: cstring = "--disable-warning=ExperimentalWarning"
 	argv := [4]cstring{c_bin, c_flag, c_script, nil}
 
+	parent_pid := posix.getpid()
 	pid := posix.fork()
 	if pid < 0 {
 		_close_fd(&cmd_pipe[0]); _close_fd(&cmd_pipe[1])
@@ -270,14 +384,19 @@ worker_spawn :: proc(
 		_close_fd(&err_pipe[0]); _close_fd(&err_pipe[1])
 		delete(w.stdout_tail)
 		delete(w.stderr_tail)
-		w^ = {}
+		w.stdout_tail = nil
+		w.stderr_tail = nil
 		return false
 	}
 
 	if pid == 0 {
-		// Child process: establish isolated process group + Linux PDEATHSIG.
+		// Child process: isolate process group, set Linux PDEATHSIG, verify parent did not die pre-prctl.
 		_ = posix.setpgid(0, 0)
 		_proc_set_pdeathsig_child()
+		if posix.getppid() != parent_pid {
+			posix._exit(127)
+		}
+		_reset_sigpipe_default_child()
 
 		// Close parent pipe ends.
 		_ = posix.close(cmd_pipe[1])
@@ -285,7 +404,7 @@ worker_spawn :: proc(
 		_ = posix.close(out_pipe[0])
 		_ = posix.close(err_pipe[0])
 
-		// Relocate child ends >= 10 before dup2 to FDs 1, 2, 3, 4 so no collision can occur.
+		// Relocate child ends >= 10 before dup2 to FDs 1, 2, 3, 4 (dup2 clears FD_CLOEXEC on targets).
 		tmp_cmd := posix.FD(posix.fcntl(cmd_pipe[0], .DUPFD, c.int(10)))
 		tmp_rep := posix.FD(posix.fcntl(rep_pipe[1], .DUPFD, c.int(10)))
 		tmp_out := posix.FD(posix.fcntl(out_pipe[1], .DUPFD, c.int(10)))
@@ -303,8 +422,8 @@ worker_spawn :: proc(
 		// Redirect stdin (FD 0) to /dev/null so target code never blocks on terminal input.
 		devnull := posix.open("/dev/null", {})
 		if devnull >= 0 {
-			_ = posix.dup2(devnull, posix.FD(0))
 			if devnull != 0 {
+				_ = posix.dup2(devnull, posix.FD(0))
 				_ = posix.close(devnull)
 			}
 		}
@@ -316,10 +435,8 @@ worker_spawn :: proc(
 			posix._exit(126)
 		}
 
-		_ = posix.close(tmp_out)
-		_ = posix.close(tmp_err)
-		_ = posix.close(tmp_cmd)
-		_ = posix.close(tmp_rep)
+		// Close all temporary and inherited file descriptors >= 5 before execvp.
+		_proc_close_fds_from(posix.FD(5))
 
 		_ = posix.execvp(c_bin, raw_data(argv[:]))
 		posix._exit(127)
@@ -342,13 +459,15 @@ worker_spawn :: proc(
 	w.rep_read = rep_pipe[0]
 	w.out_read = out_pipe[0]
 	w.err_read = err_pipe[0]
+	w.initialized = true
 	w.alive = true
 	return true
 }
 
 // Kill the entire worker process group with SIGKILL and reap cleanly via waitpid (zero zombies).
+// Safe to call on zero-initialized or already-destroyed Worker_Process structs.
 worker_kill_and_reap :: proc(w: ^Worker_Process) {
-	if w == nil {
+	if w == nil || !w.initialized {
 		return
 	}
 	_close_fd(&w.cmd_write)
@@ -357,7 +476,10 @@ worker_kill_and_reap :: proc(w: ^Worker_Process) {
 	_close_fd(&w.err_read)
 
 	if w.pid > 0 {
-		_ = posix.kill(-w.pid, .SIGKILL)
+		// NEVER call kill(-1, SIGKILL)! Only signal process group when pid > 1.
+		if w.pid > 1 {
+			_ = posix.kill(-w.pid, .SIGKILL)
+		}
 		_ = posix.kill(w.pid, .SIGKILL)
 		status: c.int = 0
 		for {
@@ -376,20 +498,25 @@ worker_kill_and_reap :: proc(w: ^Worker_Process) {
 	w.stdout_tail = nil
 	w.stderr_tail = nil
 	w.alive = false
+	w.initialized = false
 }
 
-// Gracefully shut down the worker (sending MSG_SHUTDOWN, brief wait, then PGID SIGKILL fallback) and free buffers.
+// Gracefully shut down the worker (sending MSG_SHUTDOWN, draining stdout/stderr while waiting,
+// killing any surviving grandchildren in the PGID, and freeing all buffers). Safe on zero-value or double-destroy.
 worker_destroy :: proc(w: ^Worker_Process) {
-	if w == nil {
+	if w == nil || !w.initialized {
 		return
 	}
+	pgid := w.pid
 	if w.alive && w.cmd_write >= 0 {
 		_ = worker_send_frame(w, .Shutdown, nil, 150)
 		_close_fd(&w.cmd_write)
-		// Brief non-blocking reap window before SIGKILL fallback.
+
 		deadline := time.tick_add(time.tick_now(), 150 * time.Millisecond)
 		reaped := false
 		for w.pid > 0 {
+			_drain_pipe_nonblock(&w.out_read, &w.stdout_tail)
+			_drain_pipe_nonblock(&w.err_read, &w.stderr_tail)
 			status: c.int = 0
 			r := posix.waitpid(w.pid, &status, {.NOHANG})
 			if r > 0 {
@@ -409,18 +536,25 @@ worker_destroy :: proc(w: ^Worker_Process) {
 		}
 		if !reaped {
 			worker_kill_and_reap(w)
-		} else {
-			_close_fd(&w.rep_read)
-			_close_fd(&w.out_read)
-			_close_fd(&w.err_read)
-			w.alive = false
+			return
 		}
-	} else {
-		worker_kill_and_reap(w)
+		// Always sweep the worker's process group to eliminate any surviving grandchildren.
+		if pgid > 1 {
+			_ = posix.kill(-pgid, .SIGKILL)
+		}
+		_close_fd(&w.rep_read)
+		_close_fd(&w.out_read)
+		_close_fd(&w.err_read)
+		delete(w.stdout_tail)
+		delete(w.stderr_tail)
+		w.stdout_tail = nil
+		w.stderr_tail = nil
+		w.pid = -1
+		w.alive = false
+		w.initialized = false
+		return
 	}
-	delete(w.stdout_tail)
-	delete(w.stderr_tail)
-	w^ = {}
+	worker_kill_and_reap(w)
 }
 
 @(private = "file")
@@ -441,16 +575,22 @@ _append_tail :: proc(dst: ^[dynamic]u8, chunk: []u8) {
 	_, _ = append(dst, ..chunk)
 }
 
+// Bounded non-blocking pipe drain (max 16 reads / 64 KiB per poll cycle) so an infinite
+// stdout/stderr flood can never starve the OS poll() hang watchdog deadline.
 @(private = "file")
 _drain_pipe_nonblock :: proc(fd: ^posix.FD, tail: ^[dynamic]u8) {
 	if fd == nil || fd^ < 0 {
 		return
 	}
 	tmp: [4096]u8 = ---
-	for {
+	reads := 0
+	total_bytes := 0
+	for reads < _DRAIN_MAX_READS_PER_POLL && total_bytes < _DRAIN_MAX_BYTES_PER_POLL {
 		n := posix.read(fd^, raw_data(tmp[:]), len(tmp))
 		if n > 0 {
 			_append_tail(tail, tmp[:int(n)])
+			reads += 1
+			total_bytes += int(n)
 			continue
 		}
 		if n == 0 {
@@ -477,7 +617,7 @@ worker_send_frame :: proc(
 	payload: []u8,
 	timeout_ms: int,
 ) -> IPC_Status {
-	if w == nil || !w.alive || w.cmd_write < 0 {
+	if w == nil || !w.initialized || !w.alive || w.cmd_write < 0 {
 		return .IO_Error
 	}
 	if len(payload) > IPC_MAX_FRAME_BYTES {
@@ -658,7 +798,7 @@ worker_recv_frame :: proc(
 	payload: []u8,
 	status: IPC_Status,
 ) {
-	if w == nil || !w.alive || w.rep_read < 0 {
+	if w == nil || !w.initialized || !w.alive || w.rep_read < 0 {
 		return {}, nil, .IO_Error
 	}
 
@@ -705,16 +845,19 @@ worker_run_batch :: proc(
 	reply: Worker_Batch_Reply,
 	status: IPC_Status,
 ) {
-	if w == nil || !w.alive {
+	if w == nil || !w.initialized || !w.alive {
 		return {}, .IO_Error
 	}
 
 	// Build binary payload: u8 want_coverage + u32 count + [u32 len + bytes]...
-	est_size := 5
+	est_size := u64(5)
 	for item in batch_wires {
-		est_size += 4 + len(item)
+		est_size += 4 + u64(len(item))
+		if est_size > u64(IPC_MAX_FRAME_BYTES) {
+			return {}, .Protocol
+		}
 	}
-	req, rerr := make([dynamic]u8, 0, est_size, allocator)
+	req, rerr := make([dynamic]u8, 0, int(est_size), allocator)
 	if rerr != .None {
 		return {}, .IO_Error
 	}
@@ -777,9 +920,9 @@ _read_str_u32 :: proc(data: []u8, off: ^int, allocator: mem.Allocator) -> (strin
 	return s, true
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _decode_batch_reply :: proc(data: []u8, allocator: mem.Allocator) -> (Worker_Batch_Reply, bool) {
-	// Header: u8 status + u8 oracle + u32 executed_count + u32 edge_count = 10 bytes
+	// Header: u8 status_flags (bit0=crashed, bit1=dirty_proto) + u8 oracle + u32 executed_count + u32 edge_count = 10 bytes
 	if len(data) < 10 {
 		return {}, false
 	}
@@ -789,7 +932,14 @@ _decode_batch_reply :: proc(data: []u8, allocator: mem.Allocator) -> (Worker_Bat
 	exec_cnt := endian.unchecked_get_u32le(data[off:off + 4]); off += 4
 	edge_cnt := endian.unchecked_get_u32le(data[off:off + 4]); off += 4
 
+	crashed := (st_byte & 1) != 0
+	dirty_proto := (st_byte & 2) != 0
+
 	if oracle_byte > u8(Fuzz_Oracle_Kind.Worker_Crash) {
+		return {}, false
+	}
+	// Reject malformed crash replies carrying ORACLE_NONE so downstream diagnostic codes never assert!
+	if crashed && oracle_byte == u8(Fuzz_Oracle_Kind.None) {
 		return {}, false
 	}
 	if u64(edge_cnt) * 5 > u64(len(data) - off) {
@@ -797,7 +947,8 @@ _decode_batch_reply :: proc(data: []u8, allocator: mem.Allocator) -> (Worker_Bat
 	}
 
 	out := Worker_Batch_Reply{
-		crashed        = st_byte != 0,
+		crashed        = crashed,
+		dirty_proto    = dirty_proto || (crashed && Fuzz_Oracle_Kind(oracle_byte) == .Prototype_Pollution),
 		oracle         = Fuzz_Oracle_Kind(oracle_byte),
 		executed_count = exec_cnt,
 	}

@@ -5,6 +5,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:time"
 import "mimir:diag"
@@ -145,6 +146,20 @@ run_fuzz :: proc(
 	defer _destroy_effective_opts(&eff, allocator)
 
 	report.seed = eff.seed
+
+	// Reject unsupported external loader policies explicitly instead of silently ignoring them (P1-9).
+	if eff.loader != .Auto && eff.loader != .Native {
+		push_fuzz_diag(
+			&report.diags,
+			DIAG_X_FUZZ_NODE_UNSUPPORTED,
+			.Error,
+			"external fuzz loaders ('tsx'/'esbuild') are not yet supported; use loader='auto' or 'native'",
+		)
+		report.passed = false
+		report.elapsed_ms = u64(time.tick_since(start_tick) / time.Millisecond)
+		return report, false
+	}
+
 	ensure_mimir_gitignore(eff.project_root, eff.cache_dir, allocator)
 
 	// Materialize embedded Node/V8 worker script once for the entire run and always clean it up.
@@ -187,7 +202,6 @@ run_fuzz :: proc(
 				report.elapsed_ms = u64(time.tick_since(start_tick) / time.Millisecond)
 				return report, false
 			}
-			// If argument is a directory, discover matching fuzz files inside it.
 			if rt.mode == .Property_File && os.is_directory(rt.file_path) {
 				discovered, _ := discover_fuzz_files(rt.file_path, eff.patterns, allocator)
 				delete(rt.file_path, allocator)
@@ -215,7 +229,6 @@ run_fuzz :: proc(
 		return report, false
 	}
 
-	// Lower every raw target into concrete Fuzz_Target_Specs.
 	all_specs, _ := make([dynamic]Fuzz_Target_Spec, 0, len(raw_targets), allocator)
 	defer {
 		for &sp in all_specs {
@@ -256,6 +269,8 @@ run_fuzz :: proc(
 	}
 
 	// Mode 3: Coverage-guided fuzzing loop per target.
+	// Note: workers execute sequentially on the calling thread so Linux PR_SET_PDEATHSIG
+	// stays bound to a long-lived thread (opts.workers is reserved for future multi-process sharding).
 	for &sp, idx in all_specs {
 		target_seed := eff.seed ~ (u64(idx) * 0x9E3779B97F4A7C15)
 		_fuzz_single_target(&report, &eff, &sp, worker_script_path, target_seed, allocator)
@@ -284,13 +299,14 @@ _Worker_Init_Format :: struct {
 
 @(private = "file")
 _Worker_Init_Payload :: struct {
-	project_root:  string               `json:"projectRoot"`,
-	target_path:   string               `json:"targetPath"`,
-	export_name:   string               `json:"exportName"`,
-	allow_throws:  string               `json:"allowThrows"`,
-	stub_assets:   bool                 `json:"stubAssets"`,
-	timeout_ms:    int                  `json:"timeoutMs"`,
-	resolve_edges: []_Worker_Init_Edge  `json:"resolveEdges"`,
+	project_root:  string                `json:"projectRoot"`,
+	target_path:   string                `json:"targetPath"`,
+	export_name:   string                `json:"exportName"`,
+	allow_throws:  string                `json:"allowThrows"`,
+	stub_assets:   bool                  `json:"stubAssets"`,
+	has_rest:      bool                  `json:"hasRest"`,
+	timeout_ms:    int                   `json:"timeoutMs"`,
+	resolve_edges: []_Worker_Init_Edge   `json:"resolveEdges"`,
 	file_formats:  []_Worker_Init_Format `json:"fileFormats"`,
 }
 
@@ -327,6 +343,7 @@ _spawn_and_init_worker :: proc(
 		export_name   = spec.export_name,
 		allow_throws  = allow_str,
 		stub_assets   = eff.stub_assets,
+		has_rest      = spec.has_rest_param,
 		timeout_ms    = eff.timeout_ms,
 		resolve_edges = edges,
 		file_formats  = fmts,
@@ -362,6 +379,7 @@ _spawn_and_init_worker :: proc(
 
 	if mtype == .Init_Err {
 		err_msg := string(reply_raw)
+		err_code := ""
 		parsed, perr := json.parse(reply_raw, allocator = allocator)
 		if perr == .None {
 			defer json.destroy_value(parsed, allocator)
@@ -371,10 +389,21 @@ _spawn_and_init_worker :: proc(
 						err_msg = string(ms)
 					}
 				}
+				if cv, ok := obj["code"]; ok {
+					if cs, is_s := cv.(json.String); is_s {
+						err_code = string(cs)
+					}
+				}
 			}
 		}
 		worker_destroy(w)
-		push_fuzz_diag(diags, DIAG_X_FUZZ_WORKER_ERROR, .Error, err_msg)
+		dcode := DIAG_X_FUZZ_WORKER_ERROR
+		if err_code == "node_unsupported" {
+			dcode = DIAG_X_FUZZ_NODE_UNSUPPORTED
+		} else if err_code == "unsupported_tsx" || err_code == "export_not_callable" {
+			dcode = DIAG_X_FUZZ_UNSUPPORTED_SIG
+		}
+		push_fuzz_diag(diags, dcode, .Error, err_msg)
 		return false
 	}
 
@@ -384,7 +413,6 @@ _spawn_and_init_worker :: proc(
 		return false
 	}
 
-	// Hydrate dynamic Mode B descriptor params if needed.
 	if spec.needs_runtime_schema && len(reply_raw) > 0 {
 		parsed, perr := json.parse(reply_raw, allocator = allocator)
 		if perr == .None {
@@ -404,7 +432,7 @@ _spawn_and_init_worker :: proc(
 }
 
 // =============================================================================
-// Shrinker Live-Worker Context
+// Shrinker Live-Worker Context (Continues Past Different-Oracle Candidates — P1-5)
 // =============================================================================
 
 @(private = "file")
@@ -426,53 +454,63 @@ _live_shrink_eval :: proc(user_data: rawptr, batch_wires: [][]u8) -> (hit_index:
 		return -1, false
 	}
 
-	if !ctx.w.alive {
-		if !_spawn_and_init_worker(ctx.w, ctx.eff, ctx.spec, ctx.worker_script_path, nil, ctx.allocator) {
+	offset := 0
+	for offset < len(batch_wires) {
+		sub := batch_wires[offset:]
+		if !ctx.w.alive {
+			if !_spawn_and_init_worker(ctx.w, ctx.eff, ctx.spec, ctx.worker_script_path, nil, ctx.allocator) {
+				return -1, false
+			}
+		}
+
+		timeout := ctx.eff.timeout_ms
+		if ctx.target_oracle != .Hang_Timeout {
+			timeout = max(ctx.eff.timeout_ms * 2, ctx.eff.timeout_ms + len(sub) * 10)
+		}
+
+		reply, st := worker_run_batch(ctx.w, sub, false, timeout, ctx.allocator)
+
+		if st == .Timeout {
+			worker_kill_and_reap(ctx.w)
+			if ctx.target_oracle == .Hang_Timeout {
+				return offset, true
+			}
+			// A candidate in `sub` hung when we're shrinking a non-hang oracle: skip this slice safely.
 			return -1, false
 		}
-	}
 
-	timeout := ctx.eff.timeout_ms
-	if ctx.target_oracle != .Hang_Timeout {
-		timeout = max(ctx.eff.timeout_ms * 2, ctx.eff.timeout_ms + len(batch_wires) * 10)
-	}
-
-	reply, st := worker_run_batch(ctx.w, batch_wires, false, timeout, ctx.allocator)
-
-	if st == .Timeout {
-		worker_kill_and_reap(ctx.w)
-		if ctx.target_oracle == .Hang_Timeout {
-			return 0, true
+		if st != .Ok {
+			worker_kill_and_reap(ctx.w)
+			if ctx.target_oracle == .Worker_Crash {
+				return offset, true
+			}
+			return -1, false
 		}
-		return -1, false
-	}
 
-	if st != .Ok {
-		worker_kill_and_reap(ctx.w)
-		if ctx.target_oracle == .Worker_Crash {
-			return 0, true
-		}
-		return -1, false
-	}
-
-	if reply.crashed {
-		if reply.oracle == .Prototype_Pollution {
-			// Immediately recycle worker so polluted intrinsics never taint subsequent shrink steps.
+		if reply.dirty_proto {
 			worker_kill_and_reap(ctx.w)
 		}
-		if reply.oracle == ctx.target_oracle {
-			if ctx.has_last_reply {
-				worker_batch_reply_destroy(&ctx.last_reply, ctx.allocator)
+
+		if reply.crashed {
+			local_idx := min(int(reply.executed_count), len(sub) - 1)
+			if reply.oracle == ctx.target_oracle {
+				if ctx.has_last_reply {
+					worker_batch_reply_destroy(&ctx.last_reply, ctx.allocator)
+				}
+				ctx.last_reply = reply
+				ctx.has_last_reply = true
+				return offset + local_idx, true
 			}
-			ctx.last_reply = reply
-			ctx.has_last_reply = true
-			return int(reply.executed_count), true
+			// Candidate crashed with a DIFFERENT oracle: discard it and continue evaluating the rest of the batch!
+			worker_batch_reply_destroy(&reply, ctx.allocator)
+			offset += local_idx + 1
+			continue
 		}
+
 		worker_batch_reply_destroy(&reply, ctx.allocator)
 		return -1, false
 	}
 
-	worker_batch_reply_destroy(&reply, ctx.allocator)
 	return -1, false
 }
 
@@ -493,7 +531,7 @@ _fuzz_single_target :: proc(
 	rng := rng_seed(seed)
 
 	eff_time_ms := spec.time_ms_override if spec.time_ms_override > 0 else eff.time_ms
-	eff_runs := spec.runs_override if spec.runs_override > 0 else eff.runs
+	eff_runs := spec.runs_override if spec.has_runs_override else eff.runs
 	deadline := time.tick_add(t_start, time.Duration(eff_time_ms) * time.Millisecond)
 
 	target_key := target_cache_key(spec.target_id, allocator)
@@ -514,7 +552,6 @@ _fuzz_single_target :: proc(
 	}
 	defer worker_destroy(&w)
 
-	// Load persisted corpus + synthesize deterministic high-signal seed bank (ReDoS pumps, proto keys, dict, boundaries).
 	persisted := load_persisted_corpus(eff.cache_dir, target_key, allocator)
 	defer {
 		for s in persisted {
@@ -543,6 +580,7 @@ _fuzz_single_target :: proc(
 	found_failure := false
 	finding_index := -1
 	seed_cursor := 0
+	cur_batch_size := DEFAULT_FUZZ_BATCH_SIZE
 
 	batch_wires, _ := make([dynamic][]u8, 0, DEFAULT_FUZZ_BATCH_SIZE, allocator)
 	defer delete(batch_wires)
@@ -563,7 +601,7 @@ _fuzz_single_target :: proc(
 		}
 		clear(&owned_batch_wires)
 
-		rem_runs := DEFAULT_FUZZ_BATCH_SIZE
+		rem_runs := cur_batch_size
 		if eff_runs > 0 {
 			rem_runs = min(rem_runs, eff_runs - int(total_runs))
 		}
@@ -571,15 +609,13 @@ _fuzz_single_target :: proc(
 			break
 		}
 
-		// Phase 1: Drain deterministic seed bank in smaller batches (ReDoS pumps & boundaries first).
 		if seed_cursor < len(seed_queue) {
-			take := min(min(rem_runs, 8), len(seed_queue) - seed_cursor)
+			take := min(min(rem_runs, min(8, cur_batch_size)), len(seed_queue) - seed_cursor)
 			for i in 0 ..< take {
 				_, _ = append(&batch_wires, seed_queue[seed_cursor + i])
 			}
 			seed_cursor += take
 		} else {
-			// Phase 2: Coverage-guided Entropic mutation + crossover + fresh generation.
 			for _ in 0 ..< rem_runs {
 				args: []Wire_Value
 				if len(corpus.entries) > 0 && rng_chance(&rng, 9, 10) {
@@ -610,6 +646,7 @@ _fuzz_single_target :: proc(
 				wbuf, _ := make([dynamic]u8, 0, 64, allocator)
 				_ = wire_encode_args(args, &wbuf)
 				wire_destroy_args(args, allocator)
+				shrink(&wbuf)
 				_, _ = append(&owned_batch_wires, wbuf[:])
 				_, _ = append(&batch_wires, wbuf[:])
 			}
@@ -632,10 +669,17 @@ _fuzz_single_target :: proc(
 		// Case A: Hang / ReDoS timeout detected by OS-level poll() watchdog!
 		if st == .Timeout {
 			worker_kill_and_reap(&w)
-			hang_idx := _bisect_hanging_batch(&w, eff, spec, worker_script_path, batch_wires[:], allocator)
+			hang_idx, confirmed := _bisect_and_verify_hanging_batch(&w, eff, spec, worker_script_path, batch_wires[:], allocator)
+			if !confirmed {
+				// Cumulative batch latency without any single input exceeding timeout_ms (P0-11):
+				// halve batch size and keep fuzzing instead of reporting a false-positive hang!
+				total_runs += u64(len(batch_wires))
+				cur_batch_size = max(1, cur_batch_size / 2)
+				continue
+			}
+
 			total_runs += u64(hang_idx + 1)
 			hang_wire := batch_wires[hang_idx]
-
 			empty_reply := Worker_Batch_Reply{
 				crashed       = true,
 				oracle        = .Hang_Timeout,
@@ -661,9 +705,11 @@ _fuzz_single_target :: proc(
 		}
 
 		// Case B: Worker process crashed unexpectedly (OOM, native abort, process.exit).
+		// Bisect to identify the exact crashing input instead of blindly blaming batch_wires[0] (P0-10)!
 		if st != .Ok {
 			worker_kill_and_reap(&w)
-			total_runs += u64(len(batch_wires))
+			crash_idx := _bisect_crashing_batch(&w, eff, spec, worker_script_path, batch_wires[:], allocator)
+			total_runs += u64(crash_idx + 1)
 			crash_reply := Worker_Batch_Reply{
 				crashed       = true,
 				oracle        = .Worker_Crash,
@@ -677,7 +723,7 @@ _fuzz_single_target :: proc(
 				spec,
 				target_key,
 				worker_script_path,
-				batch_wires[0],
+				batch_wires[crash_idx],
 				.Worker_Crash,
 				&crash_reply,
 				seed,
@@ -693,7 +739,7 @@ _fuzz_single_target :: proc(
 			crash_idx := min(int(reply.executed_count), len(batch_wires) - 1)
 			total_runs += u64(crash_idx + 1)
 			crash_wire := batch_wires[crash_idx]
-			if reply.oracle == .Prototype_Pollution {
+			if reply.dirty_proto || reply.oracle == .Prototype_Pollution {
 				worker_kill_and_reap(&w)
 			}
 			finding_index = _finalize_finding(
@@ -716,28 +762,30 @@ _fuzz_single_target :: proc(
 		}
 
 		// Case D: Batch succeeded cleanly — process coverage guidance!
+		// Multi-input batches trigger bisection ONLY on brand-new unseen edge_ids (P1-3),
+		// recording AFL hit-count buckets 2..8 only on isolated single inputs (len == 1).
 		total_runs += u64(len(batch_wires))
-		if corpus_has_novel_coverage(&corpus, reply.edges) {
-			if len(batch_wires) == 1 {
-				_ = corpus_record_coverage(&corpus, reply.edges)
+		if len(batch_wires) == 1 {
+			if corpus_has_novel_coverage(&corpus, reply.edges) {
+				_ = corpus_record_coverage(&corpus, reply.edges, true)
 				if corpus_add_seed(&corpus, batch_wires[0], reply.edges, total_runs) {
 					persist_corpus_seed(eff.cache_dir, target_key, batch_wires[0], allocator)
 				}
-			} else {
-				// Isolate the exact input(s) in the batch that discovered new edges!
-				_isolate_and_record_novel_seeds(
-					&w,
-					&corpus,
-					eff,
-					target_key,
-					batch_wires[:],
-					reply.edges,
-					total_runs,
-					allocator,
-				)
+			} else if len(corpus.entries) == 0 {
+				_ = corpus_add_seed(&corpus, batch_wires[0], reply.edges, total_runs)
 			}
+		} else if corpus_has_unseen_edge_id(&corpus, reply.edges) {
+			_isolate_and_record_novel_seeds(
+				&w,
+				&corpus,
+				eff,
+				target_key,
+				batch_wires[:],
+				reply.edges,
+				total_runs,
+				allocator,
+			)
 		} else if len(corpus.entries) == 0 && len(batch_wires) > 0 {
-			// Seed initial corpus entry so mutation has a starting base even on trivial targets.
 			_ = corpus_add_seed(&corpus, batch_wires[0], reply.edges, total_runs)
 		}
 
@@ -768,9 +816,66 @@ _fuzz_single_target :: proc(
 	)
 }
 
-// Binary-search a timed-out batch in O(log B) using fresh respawned workers to pinpoint the exact hanging input.
+// Binary-search a timed-out batch in O(log B) using fresh respawned workers, then verify
+// the isolated single input ALONE against `eff.timeout_ms` to eliminate cumulative batch false positives (P0-11)!
 @(private = "file", require_results)
-_bisect_hanging_batch :: proc(
+_bisect_and_verify_hanging_batch :: proc(
+	w: ^Worker_Process,
+	eff: ^_Effective_Fuzz_Opts,
+	spec: ^Fuzz_Target_Spec,
+	worker_script_path: string,
+	batch_wires: [][]u8,
+	allocator: mem.Allocator,
+) -> (idx: int, confirmed: bool) {
+	lo := 0
+	hi := len(batch_wires) - 1
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if !w.alive {
+			if !_spawn_and_init_worker(w, eff, spec, worker_script_path, nil, allocator) {
+				return lo, false
+			}
+		}
+		left_slice := batch_wires[lo:mid + 1]
+		timeout := eff.timeout_ms + min(len(left_slice) * 5, 100)
+		reply, st := worker_run_batch(w, left_slice, false, timeout, allocator)
+		if st == .Timeout {
+			worker_kill_and_reap(w)
+			hi = mid
+		} else {
+			dirty := reply.dirty_proto
+			worker_batch_reply_destroy(&reply, allocator)
+			if st != .Ok || dirty {
+				worker_kill_and_reap(w)
+			}
+			lo = mid + 1
+		}
+	}
+
+	// Single-input confirmation on a fresh worker against exact eff.timeout_ms!
+	if w.alive {
+		worker_kill_and_reap(w)
+	}
+	if !_spawn_and_init_worker(w, eff, spec, worker_script_path, nil, allocator) {
+		return lo, false
+	}
+	single := [1][]u8{batch_wires[lo]}
+	reply, st := worker_run_batch(w, single[:], false, eff.timeout_ms, allocator)
+	if st == .Timeout {
+		worker_kill_and_reap(w)
+		return lo, true
+	}
+	dirty := reply.dirty_proto
+	worker_batch_reply_destroy(&reply, allocator)
+	if st != .Ok || dirty {
+		worker_kill_and_reap(w)
+	}
+	return lo, false
+}
+
+// Binary-search a Worker_Crash batch in O(log B) on fresh respawned workers to isolate the crashing input (P0-10).
+@(private = "file", require_results)
+_bisect_crashing_batch :: proc(
 	w: ^Worker_Process,
 	eff: ^_Effective_Fuzz_Opts,
 	spec: ^Fuzz_Target_Spec,
@@ -788,14 +893,14 @@ _bisect_hanging_batch :: proc(
 			}
 		}
 		left_slice := batch_wires[lo:mid + 1]
-		timeout := eff.timeout_ms + min(len(left_slice) * 5, 100)
-		reply, st := worker_run_batch(w, left_slice, false, timeout, allocator)
-		if st == .Timeout {
+		reply, st := worker_run_batch(w, left_slice, false, eff.timeout_ms + 250, allocator)
+		if st != .Ok && st != .Timeout {
 			worker_kill_and_reap(w)
 			hi = mid
 		} else {
+			dirty := reply.dirty_proto
 			worker_batch_reply_destroy(&reply, allocator)
-			if st != .Ok {
+			if st == .Timeout || dirty {
 				worker_kill_and_reap(w)
 			}
 			lo = mid + 1
@@ -804,7 +909,7 @@ _bisect_hanging_batch :: proc(
 	return lo
 }
 
-// Isolate the exact input in a batch that triggered brand-new edge coverage so corpus seeds stay surgical.
+// Isolate the exact input in a batch that triggered brand-new unseen edge_ids so corpus seeds stay surgical.
 @(private = "file")
 _isolate_and_record_novel_seeds :: proc(
 	w: ^Worker_Process,
@@ -816,7 +921,6 @@ _isolate_and_record_novel_seeds :: proc(
 	run_index: u64,
 	allocator: mem.Allocator,
 ) {
-	// Binary search for the first element whose prefix introduces novel coverage.
 	lo := 0
 	hi := len(batch_wires) - 1
 	for lo < hi {
@@ -825,11 +929,21 @@ _isolate_and_record_novel_seeds :: proc(
 			break
 		}
 		reply, st := worker_run_batch(w, batch_wires[lo:mid + 1], true, eff.timeout_ms + 250, allocator)
-		if st != .Ok || reply.crashed {
+		// Immediately reap broken/dirty worker so the next iteration never reads desynced pipe bytes (P0-9)!
+		if st != .Ok {
 			worker_batch_reply_destroy(&reply, allocator)
+			worker_kill_and_reap(w)
 			break
 		}
-		has_new := corpus_has_novel_coverage(corpus, reply.edges)
+		if reply.dirty_proto || reply.crashed {
+			dirty := reply.dirty_proto || reply.oracle == .Prototype_Pollution
+			worker_batch_reply_destroy(&reply, allocator)
+			if dirty {
+				worker_kill_and_reap(w)
+			}
+			break
+		}
+		has_new := corpus_has_unseen_edge_id(corpus, reply.edges)
 		worker_batch_reply_destroy(&reply, allocator)
 		if has_new {
 			hi = mid
@@ -838,20 +952,28 @@ _isolate_and_record_novel_seeds :: proc(
 		}
 	}
 
-	// Measure the isolated single seed's exact edges and record it into corpus + disk cache.
 	if w.alive {
 		single := [1][]u8{batch_wires[lo]}
 		reply, st := worker_run_batch(w, single[:], true, eff.timeout_ms + 150, allocator)
-		if st == .Ok && !reply.crashed {
-			_ = corpus_record_coverage(corpus, reply.edges)
-			if corpus_add_seed(corpus, batch_wires[lo], reply.edges, run_index) {
-				persist_corpus_seed(eff.cache_dir, target_key, batch_wires[lo], allocator)
+		if st != .Ok {
+			worker_batch_reply_destroy(&reply, allocator)
+			worker_kill_and_reap(w)
+		} else {
+			if reply.dirty_proto {
+				worker_kill_and_reap(w)
 			}
+			if !reply.crashed {
+				// Record exact single-input AFL hit buckets (2..8) only on isolated single execution!
+				_ = corpus_record_coverage(corpus, reply.edges, true)
+				if corpus_add_seed(corpus, batch_wires[lo], reply.edges, run_index) {
+					persist_corpus_seed(eff.cache_dir, target_key, batch_wires[lo], allocator)
+				}
+			}
+			worker_batch_reply_destroy(&reply, allocator)
 		}
-		worker_batch_reply_destroy(&reply, allocator)
 	}
-	// Ensure all batch edges are also marked covered in the global bitmap so we don't re-bisect them.
-	_ = corpus_record_coverage(corpus, batch_edges)
+	// Mark remaining batch edge_ids as seen without polluting single-input hit-count buckets (P1-3).
+	_ = corpus_record_coverage(corpus, batch_edges, false)
 }
 
 // Shrink a discovered failing input, persist the crash JSON artifact, and record the finding on `report`.
@@ -875,7 +997,7 @@ _finalize_finding :: proc(
 		wire_destroy_args(orig_args, allocator)
 	}
 
-	orig_js := wire_format_args_js(orig_args, allocator) if dec_ok else strings.clone("(<raw>)", allocator)
+	orig_js := wire_format_args_js_ex(orig_args, spec.has_rest_param, allocator) if dec_ok else strings.clone("(<raw>)", allocator)
 
 	final_wire: []u8
 	final_js: string
@@ -901,7 +1023,7 @@ _finalize_finding :: proc(
 
 	if dec_ok && !eff.no_shrink && oracle != .Worker_Crash {
 		sh := shrink_args_with_oracle(orig_args, spec.params, oracle, _live_shrink_eval, &shrink_ctx, allocator)
-		final_js = wire_format_args_js(sh.args, allocator)
+		final_js = wire_format_args_js_ex(sh.args, spec.has_rest_param, allocator)
 		final_wire = sh.wire
 		shrink_steps = sh.steps
 		wire_destroy_args(sh.args, allocator)
@@ -992,7 +1114,7 @@ _run_repro_mode :: proc(
 ) {
 	rec, wire, ok := load_crash_file(eff.repro_path, allocator)
 	if !ok {
-		msg := fmt.aprintf("failed to load fuzz crash file: '%s'", eff.repro_path, allocator = allocator)
+		msg := fmt.aprintf("failed to load or validate fuzz crash file: '%s'", eff.repro_path, allocator = allocator)
 		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg)
 		delete(msg, allocator)
 		report.passed = false
@@ -1003,8 +1125,44 @@ _run_repro_mode :: proc(
 		delete(wire, allocator)
 	}
 
+	// Rebase relative rec.file against project_root and enforce strict workspace confinement (P1-8)!
+	resolved_file: string
+	if filepath.is_abs(rec.file) {
+		p, err := os.get_absolute_path(rec.file, allocator)
+		if err != nil {
+			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, "invalid crash record target path")
+			report.passed = false
+			return
+		}
+		resolved_file = p
+	} else {
+		joined, jerr := os.join_path({eff.project_root, rec.file}, allocator)
+		if jerr != .None {
+			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, "invalid crash record target path")
+			report.passed = false
+			return
+		}
+		p, err := os.get_absolute_path(joined, allocator)
+		delete(joined, allocator)
+		if err != nil {
+			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, "invalid crash record target path")
+			report.passed = false
+			return
+		}
+		resolved_file = p
+	}
+	defer delete(resolved_file, allocator)
+
+	if !_path_is_within(eff.project_root, resolved_file) {
+		msg := fmt.aprintf("crash record target '%s' escapes project root '%s'", resolved_file, eff.project_root, allocator = allocator)
+		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg)
+		delete(msg, allocator)
+		report.passed = false
+		return
+	}
+
 	rt := Raw_Target{
-		file_path   = rec.file,
+		file_path   = resolved_file,
 		export_name = rec.export_name,
 		mode        = .Export_Fn,
 	}
@@ -1020,7 +1178,17 @@ _run_repro_mode :: proc(
 		return
 	}
 
-	_replay_single_crash(report, eff, &specs[0], &rec, wire, eff.repro_path, worker_script_path, allocator)
+	t_start := time.tick_now()
+	w: Worker_Process
+	if !_spawn_and_init_worker(&w, eff, &specs[0], worker_script_path, &report.diags, allocator) {
+		report.passed = false
+		_append_target_result(report, &specs[0], rec.seed, 0, t_start, 0, 0, -1, false, allocator)
+		return
+	}
+	defer worker_destroy(&w)
+
+	f_idx, failed := _replay_crash_on_worker(report, &w, eff, &specs[0], &rec, wire, eff.repro_path, allocator)
+	_append_target_result(report, &specs[0], rec.seed, 1, t_start, 0, 0, f_idx, !failed, allocator)
 }
 
 @(private = "file")
@@ -1031,6 +1199,7 @@ _run_regression_for_target :: proc(
 	worker_script_path: string,
 	allocator: mem.Allocator,
 ) {
+	t_start := time.tick_now()
 	target_key := target_cache_key(spec.target_id, allocator)
 	defer delete(target_key, allocator)
 
@@ -1041,63 +1210,89 @@ _run_regression_for_target :: proc(
 	defer delete(cdir, allocator)
 
 	if !os.is_directory(cdir) {
-		_append_target_result(report, spec, eff.seed, 0, time.tick_now(), 0, 0, -1, true, allocator)
+		_append_target_result(report, spec, eff.seed, 0, t_start, 0, 0, -1, true, allocator)
 		return
 	}
 
 	infos, rerr := os.read_all_directory_by_path(cdir, allocator)
 	if rerr != nil {
+		msg := fmt.aprintf("failed to read regression crash directory '%s'", cdir, allocator = allocator)
+		push_fuzz_diag(&report.diags, DIAG_X_FUZZ_IO_ERROR, .Error, msg)
+		delete(msg, allocator)
+		report.passed = false
+		_append_target_result(report, spec, eff.seed, 0, t_start, 0, 0, -1, false, allocator)
 		return
 	}
 	defer os.file_info_slice_delete(infos, allocator)
 
-	replayed := 0
+	// Reuse ONE worker per target across all persisted crash files, and aggregate into ONE Fuzz_Target_Result (P1-9).
+	w: Worker_Process
+	defer worker_destroy(&w)
+
+	runs: u64 = 0
+	any_failed := false
+	first_finding_idx := -1
+
 	for fi in infos {
 		if fi.type != .Regular || !strings.has_suffix(fi.name, ".json") {
 			continue
 		}
 		rec, wire, ok := load_crash_file(fi.fullpath, allocator)
 		if !ok {
+			// NEVER silently skip corrupt crash JSON files in --regression mode (P1-9)!
+			msg := fmt.aprintf("corrupt or invalid regression crash file: '%s'", fi.fullpath, allocator = allocator)
+			push_fuzz_diag(&report.diags, DIAG_X_FUZZ_REPRO_FAILED, .Error, msg)
+			delete(msg, allocator)
+			report.passed = false
+			any_failed = true
 			continue
 		}
-		_replay_single_crash(report, eff, spec, &rec, wire, fi.fullpath, worker_script_path, allocator)
+
+		if !w.alive {
+			if !_spawn_and_init_worker(&w, eff, spec, worker_script_path, &report.diags, allocator) {
+				crash_record_destroy(&rec, allocator)
+				delete(wire, allocator)
+				report.passed = false
+				any_failed = true
+				break
+			}
+		}
+
+		f_idx, failed := _replay_crash_on_worker(report, &w, eff, spec, &rec, wire, fi.fullpath, allocator)
+		runs += 1
+		if failed {
+			any_failed = true
+			if first_finding_idx < 0 {
+				first_finding_idx = f_idx
+			}
+		}
 		crash_record_destroy(&rec, allocator)
 		delete(wire, allocator)
-		replayed += 1
 	}
 
-	if replayed == 0 {
-		_append_target_result(report, spec, eff.seed, 0, time.tick_now(), 0, 0, -1, true, allocator)
-	}
+	_append_target_result(report, spec, eff.seed, runs, t_start, 0, 0, first_finding_idx, !any_failed, allocator)
 }
 
-@(private = "file")
-_replay_single_crash :: proc(
+@(private = "file", require_results)
+_replay_crash_on_worker :: proc(
 	report: ^Fuzz_Report,
+	w: ^Worker_Process,
 	eff: ^_Effective_Fuzz_Opts,
 	spec: ^Fuzz_Target_Spec,
 	rec: ^Crash_Record,
 	wire: []u8,
 	crash_path: string,
-	worker_script_path: string,
 	allocator: mem.Allocator,
+) -> (
+	finding_index: int,
+	reproduced: bool,
 ) {
-	t_start := time.tick_now()
-	w: Worker_Process
-	if !_spawn_and_init_worker(&w, eff, spec, worker_script_path, &report.diags, allocator) {
-		report.passed = false
-		_append_target_result(report, spec, rec.seed, 0, t_start, 0, 0, -1, false, allocator)
-		return
-	}
-	defer worker_destroy(&w)
-
 	single := [1][]u8{wire}
-	reply, st := worker_run_batch(&w, single[:], false, eff.timeout_ms, allocator)
+	reply, st := worker_run_batch(w, single[:], false, eff.timeout_ms, allocator)
 	defer worker_batch_reply_destroy(&reply, allocator)
 
 	report.total_runs += 1
 
-	reproduced := false
 	oracle := Fuzz_Oracle_Kind.None
 	err_name := ""
 	err_msg := ""
@@ -1106,35 +1301,38 @@ _replay_single_crash :: proc(
 	pol_key := ""
 
 	if st == .Timeout {
-		worker_kill_and_reap(&w)
+		worker_kill_and_reap(w)
 		reproduced = true
 		oracle = .Hang_Timeout
 		err_name = "TimeoutError"
 		err_msg = "Repro execution exceeded hang timeout"
 	} else if st != .Ok {
-		worker_kill_and_reap(&w)
+		worker_kill_and_reap(w)
 		reproduced = true
 		oracle = .Worker_Crash
 		err_name = "WorkerCrashError"
 		err_msg = "Worker crashed during repro"
-	} else if reply.crashed {
-		reproduced = true
-		oracle = reply.oracle
-		err_name = reply.error_name
-		err_msg = reply.error_message
-		stack = reply.stack
-		pol_target = reply.polluted_target
-		pol_key = reply.polluted_key
+	} else {
+		if reply.dirty_proto {
+			worker_kill_and_reap(w)
+		}
+		if reply.crashed {
+			reproduced = true
+			oracle = reply.oracle
+			err_name = reply.error_name
+			err_msg = reply.error_message
+			stack = reply.stack
+			pol_target = reply.polluted_target
+			pol_key = reply.polluted_key
+		}
 	}
 
 	if !reproduced {
-		// Bug is fixed! Replay exits clean with passed = true.
-		_append_target_result(report, spec, rec.seed, 1, t_start, 0, 0, -1, true, allocator)
-		return
+		return -1, false
 	}
 
 	args, dec_ok := wire_decode_args(wire, allocator)
-	args_js := wire_format_args_js(args, allocator) if dec_ok else strings.clone(rec.args_js, allocator)
+	args_js := wire_format_args_js_ex(args, spec.has_rest_param, allocator) if dec_ok else strings.clone(rec.args_js, allocator)
 	if dec_ok {
 		wire_destroy_args(args, allocator)
 	}
@@ -1168,5 +1366,5 @@ _replay_single_crash :: proc(
 	delete(msg, allocator)
 
 	report.passed = false
-	_append_target_result(report, spec, rec.seed, 1, t_start, 0, 0, f_idx, false, allocator)
+	return f_idx, true
 }

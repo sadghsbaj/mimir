@@ -3,6 +3,7 @@ package fuzz
 
 import "core:io"
 import "core:strconv"
+import "core:unicode/utf8"
 import "mimir:diag"
 
 @(private = "file")
@@ -27,40 +28,62 @@ _write_json_string :: proc(w: io.Writer, s: string) -> io.Error {
 	}
 	hex := "0123456789abcdef"
 	chunk_start := 0
-	for i := 0; i < len(s); i += 1 {
+	for i := 0; i < len(s); {
 		ch := s[i]
-		if ch >= 0x20 && ch != '"' && ch != '\\' {
+		if ch < 0x80 {
+			if ch >= 0x20 && ch != '"' && ch != '\\' {
+				i += 1
+				continue
+			}
+			if i > chunk_start {
+				if err := _write_str(w, s[chunk_start:i]); err != .None {
+					return err
+				}
+			}
+			esc_err: io.Error
+			switch ch {
+			case '"':
+				esc_err = _write_str(w, `\"`)
+			case '\\':
+				esc_err = _write_str(w, `\\`)
+			case '\b':
+				esc_err = _write_str(w, `\b`)
+			case '\f':
+				esc_err = _write_str(w, `\f`)
+			case '\n':
+				esc_err = _write_str(w, `\n`)
+			case '\r':
+				esc_err = _write_str(w, `\r`)
+			case '\t':
+				esc_err = _write_str(w, `\t`)
+			case:
+				esc: [6]u8 = {'\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0x0F]}
+				esc_err = _write_str(w, string(esc[:]))
+			}
+			if esc_err != .None {
+				return esc_err
+			}
+			i += 1
+			chunk_start = i
 			continue
 		}
-		if i > chunk_start {
-			if err := _write_str(w, s[chunk_start:i]); err != .None {
+
+		// Non-ASCII byte: validate UTF-8 sequence; emit \uFFFD on invalid bytes (strict RFC 8259).
+		r, width := utf8.decode_rune_in_string(s[i:])
+		if r == utf8.RUNE_ERROR && width == 1 {
+			if i > chunk_start {
+				if err := _write_str(w, s[chunk_start:i]); err != .None {
+					return err
+				}
+			}
+			if err := _write_str(w, `\uFFFD`); err != .None {
 				return err
 			}
+			i += 1
+			chunk_start = i
+			continue
 		}
-		esc_err: io.Error
-		switch ch {
-		case '"':
-			esc_err = _write_str(w, `\"`)
-		case '\\':
-			esc_err = _write_str(w, `\\`)
-		case '\b':
-			esc_err = _write_str(w, `\b`)
-		case '\f':
-			esc_err = _write_str(w, `\f`)
-		case '\n':
-			esc_err = _write_str(w, `\n`)
-		case '\r':
-			esc_err = _write_str(w, `\r`)
-		case '\t':
-			esc_err = _write_str(w, `\t`)
-		case:
-			esc: [6]u8 = {'\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0x0F]}
-			esc_err = _write_str(w, string(esc[:]))
-		}
-		if esc_err != .None {
-			return esc_err
-		}
-		chunk_start = i + 1
+		i += width
 	}
 	if chunk_start < len(s) {
 		if err := _write_str(w, s[chunk_start:]); err != .None {

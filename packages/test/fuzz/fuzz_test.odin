@@ -1209,3 +1209,620 @@ export function guardNonZero(n: number): number {
 	defer fuzz_report_destroy(&reg2)
 	testing.expect(t, rok2 && reg2.passed && len(reg2.findings) == 0, "--regression must pass after fix")
 }
+
+// =============================================================================
+// Adversarial Regression Test 1: Double worker_destroy Never Closes Host FD 0 (P0-1)
+// =============================================================================
+
+@(test)
+test_reg_double_worker_destroy_safe :: proc(t: ^testing.T) {
+	// Zero-initialized Worker_Process has FD fields == 0; destroying it twice MUST be a no-op
+	// and MUST NOT close host stdin (FD 0)!
+	w: Worker_Process
+	worker_destroy(&w)
+	worker_destroy(&w)
+	worker_kill_and_reap(&w)
+
+	// Verify FD 0 is still open (unless test runner closed it before we ran, test via a pipe FD we own).
+	fds: [2]posix.FD = {-1, -1}
+	testing.expect(t, _proc_pipe_cloexec(&fds), "pipe2/cloexec helper must succeed")
+	defer {
+		_ = posix.close(fds[0])
+		_ = posix.close(fds[1])
+	}
+	flags := posix.fcntl(fds[0], .GETFD)
+	testing.expect(t, flags >= 0 && (flags & posix.FD_CLOEXEC) != 0, "pipe ends must carry FD_CLOEXEC")
+}
+
+// =============================================================================
+// Adversarial Regression Test 2: Invalid UTF-8 JSONL & U+2028/U+2029 JS Escaping (P0-18)
+// =============================================================================
+
+@(test)
+test_reg_invalid_utf8_jsonl_and_js_escaping :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bad_bytes := [9]u8{'a', 0xFF, 0x80, 0xE2, 0x80, 0xA8, 0xE2, 0x80, 0xA9}
+	bad_str := string(bad_bytes[:])
+
+	// 1. JS literal formatter escapes invalid UTF-8 as \xHH and U+2028/U+2029 as \u2028/\u2029.
+	args := [1]Wire_Value{{tag = .String, str_val = bad_str}}
+	js_out := wire_format_args_js(args[:], alloc)
+	defer delete(js_out, alloc)
+	testing.expect(t, strings.contains(js_out, `\xff\x80`), "invalid UTF-8 bytes must be \\xHH-escaped in JS output")
+	testing.expect(t, strings.contains(js_out, `\u2028\u2029`), "U+2028 and U+2029 must be escaped in JS literals")
+
+	// 2. JSONL formatter replaces invalid UTF-8 bytes with \uFFFD and remains strict RFC 8259 JSON.
+	rep := Fuzz_Report{seed = 1, passed = false, allocator = alloc}
+	_ = diag.bag_init(&rep.diags, {}, alloc)
+	rep.targets, _ = make([dynamic]Fuzz_Target_Result, 0, 0, alloc)
+	rep.findings, _ = make([dynamic]Fuzz_Finding, 0, 1, alloc)
+	defer fuzz_report_destroy(&rep)
+
+	_, _ = append(&rep.findings, Fuzz_Finding{
+		target_id     = strings.clone("t#f", alloc) or_else "",
+		file_path     = strings.clone("t.ts", alloc) or_else "",
+		export_name   = strings.clone("f", alloc) or_else "",
+		oracle        = .Threw_Error,
+		diag_code     = DIAG_X_FUZZ_CRASH_FOUND,
+		error_message = strings.clone(bad_str, alloc) or_else "",
+		args_js       = strings.clone(js_out, alloc) or_else "",
+	})
+
+	b: strings.Builder
+	strings.builder_init_len_cap(&b, 0, 256, alloc)
+	defer strings.builder_destroy(&b)
+	testing.expect_value(t, format_fuzz_report_jsonl(strings.to_writer(&b), &rep), .None)
+	jsonl := strings.to_string(b)
+	testing.expect(t, strings.contains(jsonl, `\uFFFD`), "invalid UTF-8 must emit \\uFFFD in JSONL")
+
+	lines := strings.split_lines(strings.trim_space(jsonl), alloc)
+	defer delete(lines, alloc)
+	for line in lines {
+		parsed, perr := json.parse(transmute([]u8)line, allocator = alloc)
+		testing.expect_value(t, perr, json.Error.None)
+		if perr == .None {
+			json.destroy_value(parsed, alloc)
+		}
+	}
+
+	// 3. Protocol guard: crash reply with ORACLE_NONE must be rejected cleanly (P0-6).
+	bad_reply := [10]u8{1, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	_, dec_ok := _decode_batch_reply(bad_reply[:], alloc)
+	testing.expect(t, !dec_ok, "crashed reply with ORACLE_NONE must be rejected as protocol error")
+}
+
+// =============================================================================
+// Adversarial Regression Test 3: Literal Union Preservation, Record value, Cycles & Float Shrink (P0-14/16/17, P1-4)
+// =============================================================================
+
+@(private = "file")
+_float_range_shrink_oracle :: proc(user_data: rawptr, batch_wires: [][]u8) -> (hit_index: int, matched: bool) {
+	alloc := (^mem.Allocator)(user_data)^
+	for w, i in batch_wires {
+		args, ok := wire_decode_args(w, alloc)
+		if !ok {
+			continue
+		}
+		hit := len(args) == 1 && args[0].tag == .Float64 && args[0].float_val >= 12.0
+		wire_destroy_args(args, alloc)
+		if hit {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+@(test)
+test_reg_literal_union_record_value_cycles_and_float_shrink :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rng := rng_seed(7777)
+
+	// 1. Literal union ("alpha" | "beta") MUST NEVER mutate, cross over, or shrink into non-member strings (P0-14)!
+	lit_a := Fuzz_Schema{kind = .Literal_String, lit_str = "alpha"}
+	lit_b := Fuzz_Schema{kind = .Literal_String, lit_str = "beta"}
+	u_vars := [2]^Fuzz_Schema{&lit_a, &lit_b}
+	u_schema := Fuzz_Schema{kind = .Union, variants = u_vars[:]}
+	params := [1]^Fuzz_Schema{&u_schema}
+
+	a := gen_args(&rng, params[:], nil, alloc)
+	defer wire_destroy_args(a, alloc)
+	b := gen_args(&rng, params[:], nil, alloc)
+	defer wire_destroy_args(b, alloc)
+
+	for _ in 0 ..< 64 {
+		m := mutate_args(&rng, a, params[:], nil, alloc)
+		testing.expect(t, m[0].tag == .String && (m[0].str_val == "alpha" || m[0].str_val == "beta"), "mutated literal union left valid set")
+		wire_destroy_args(m, alloc)
+
+		x := crossover_args(&rng, a, b, params[:], alloc)
+		testing.expect(t, x[0].tag == .String && (x[0].str_val == "alpha" || x[0].str_val == "beta"), "crossed literal union left valid set")
+		wire_destroy_args(x, alloc)
+	}
+
+	// Verify shrinker NEVER produces invalid string "alph" or "" for literal union!
+	init_u := [1]Wire_Value{{tag = .String, str_val = strings.clone("alpha", alloc) or_else ""}}
+	defer wire_destroy_value(&init_u[0], alloc)
+	cands, _ := make([dynamic]Wire_Value, 0, 16, alloc)
+	defer {
+		for &c in cands {
+			wire_destroy_value(&c, alloc)
+		}
+		delete(cands)
+	}
+	_collect_value_shrinks(init_u[0], &u_schema, &cands, false, 0, alloc)
+	for c in cands {
+		testing.expect(t, c.tag == .String && (c.str_val == "alpha" || c.str_val == "beta"), "shrinker produced invalid union member")
+	}
+
+	// 2. Float shrinker with positive min bound [10, 20] shrinks 19.75 smoothly toward 12.0 (P1-4)!
+	s_flt := Fuzz_Schema{kind = .Float, has_min = true, min_val = 10.0, has_max = true, max_val = 20.0}
+	f_params := [1]^Fuzz_Schema{&s_flt}
+	init_f, _ := make([]Wire_Value, 1, alloc)
+	init_f[0] = Wire_Value{tag = .Float64, float_val = 19.75}
+	defer wire_destroy_args(init_f, alloc)
+	fsh := shrink_args_with_oracle(init_f, f_params[:], .Threw_Error, _float_range_shrink_oracle, &alloc, alloc)
+	defer shrink_result_destroy(&fsh, alloc)
+	testing.expect(t, fsh.steps > 0 && fsh.args[0].float_val >= 12.0 && fsh.args[0].float_val < 15.0, "bounded float shrinker must make progress toward min")
+
+	// 3. Record `{ kind: "record", value: "number" }` in BOTH AST & JSON schemas (P0-17) + recursive cycles (P0-16)!
+	dir := _make_temp_test_dir("reg_schema", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	ts_file := _write_file_in_dir(dir, "rec.fuzz.ts", `
+export interface Tree {
+	label: string;
+	children: Tree[];
+}
+export interface InfiniteCycle {
+	self: InfiniteCycle;
+}
+export class WithRequiredMethod {
+	x: number = 1;
+	compute(): number { return this.x; }
+}
+export function fuzzTree(t: Tree): number {
+	return t.label.length + t.children.length;
+}
+export function badCycle(a: InfiniteCycle): void { void a; }
+export function badClass(c: WithRequiredMethod): number { return c.compute(); }
+
+export const propRec = {
+	params: [{ kind: "record", value: "number" }],
+	run(r: Record<string, number>) { void r; },
+} as const;
+`, alloc)
+	defer delete(ts_file, alloc)
+
+	diags: diag.Diag_Bag
+	_ = diag.bag_init(&diags, diag.Bag_Options{unlimited = true}, alloc)
+	defer diag.bag_destroy(&diags)
+
+	// Tree { children: Tree[] } must succeed cleanly with bounded recursion.
+	tree_specs, tree_ok := load_target_specs(Raw_Target{file_path = ts_file, export_name = "fuzzTree", mode = .Export_Fn}, dir, "", "", &diags, alloc)
+	defer {
+		for &s in tree_specs {
+			fuzz_target_spec_destroy(&s)
+		}
+		delete(tree_specs)
+	}
+	testing.expect(t, tree_ok && len(tree_specs) == 1, "recursive Tree { children: Tree[] } must lower cleanly")
+
+	// propRec with `as const` and `{ kind: "record", value: "number" }` MUST have kind == .Record & val_schema.kind == .Number!
+	rec_specs, rec_ok := load_target_specs(Raw_Target{file_path = ts_file, export_name = "propRec", mode = .Export_Fn}, dir, "", "", &diags, alloc)
+	defer {
+		for &s in rec_specs {
+			fuzz_target_spec_destroy(&s)
+		}
+		delete(rec_specs)
+	}
+	testing.expect(t, rec_ok && len(rec_specs) == 1 && len(rec_specs[0].params) == 1, "propRec must lower statically through `as const`")
+	if len(rec_specs) == 1 && len(rec_specs[0].params) == 1 {
+		testing.expect_value(t, rec_specs[0].params[0].kind, Fuzz_Schema_Kind.Record)
+		testing.expect(t, rec_specs[0].params[0].val_schema != nil && rec_specs[0].params[0].val_schema.kind == .Number, "record value schema must be .Number")
+	}
+
+	// JSON schema parser must also parse `{ kind: "record", value: "number" }` as .Record -> .Number!
+	json_raw := `[{"kind":"record","value":"number"}]`
+	jp, jerr := json.parse(transmute([]u8)json_raw, allocator = alloc)
+	testing.expect_value(t, jerr, json.Error.None)
+	defer json.destroy_value(jp, alloc)
+	ja: arena.Arena
+	_ = arena.init(&ja, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte})
+	defer arena.destroy(&ja)
+	jsc, jok := parse_json_param_schemas(&ja, jp)
+	testing.expect(t, jok && len(jsc) == 1 && jsc[0].kind == .Record && jsc[0].val_schema != nil && jsc[0].val_schema.kind == .Number, "JSON record value must lower to .Record/.Number")
+
+	// Uninhabited required cycle `InfiniteCycle` MUST be rejected with X19101!
+	d_cyc: diag.Diag_Bag
+	_ = diag.bag_init(&d_cyc, diag.Bag_Options{unlimited = true}, alloc)
+	defer diag.bag_destroy(&d_cyc)
+	cyc_specs, cyc_ok := load_target_specs(Raw_Target{file_path = ts_file, export_name = "badCycle", mode = .Export_Fn}, dir, "", "", &d_cyc, alloc)
+	defer {
+		for &s in cyc_specs {
+			fuzz_target_spec_destroy(&s)
+		}
+		delete(cyc_specs)
+	}
+	testing.expect(t, !cyc_ok && len(d_cyc.items) > 0 && d_cyc.items[0].code == DIAG_X_FUZZ_UNSUPPORTED_SIG, "uninhabited cycle must emit X19101")
+
+	// Class with required method MUST be rejected with X19101!
+	d_cls: diag.Diag_Bag
+	_ = diag.bag_init(&d_cls, diag.Bag_Options{unlimited = true}, alloc)
+	defer diag.bag_destroy(&d_cls)
+	cls_specs, cls_ok := load_target_specs(Raw_Target{file_path = ts_file, export_name = "badClass", mode = .Export_Fn}, dir, "", "", &d_cls, alloc)
+	defer {
+		for &s in cls_specs {
+			fuzz_target_spec_destroy(&s)
+		}
+		delete(cls_specs)
+	}
+	testing.expect(t, !cls_ok && len(d_cls.items) > 0 && d_cls.items[0].code == DIAG_X_FUZZ_UNSUPPORTED_SIG, "class with required method must emit X19101")
+}
+
+// =============================================================================
+// Adversarial Regression Test 4: console.log Flood Cannot Bypass Hang Watchdog (P0-3)
+// =============================================================================
+
+@(test)
+test_reg_e2e_console_log_flood_hang_watchdog :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("reg_flood", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	target_path := _write_file_in_dir(dir, "src/flood.ts", `
+export function floodHang(n: number): void {
+	if (n === 0 || n !== 0) {
+		while (true) {
+			console.log("flooding stdout continuously to try bypassing poll deadline");
+		}
+	}
+}
+`, alloc)
+	defer delete(target_path, alloc)
+
+	spec_arg := fmt.aprintf("%s#floodHang", target_path, allocator = alloc)
+	defer delete(spec_arg, alloc)
+	targets := [1]string{spec_arg}
+
+	start := time.tick_now()
+	rep, ok := run_fuzz(Fuzz_Options{
+		targets        = targets[:],
+		project_root   = dir,
+		time_ms        = 3000,
+		runs           = 100,
+		seed           = 12,
+		has_seed       = true,
+		timeout_ms     = 100,
+		has_timeout_ms = true,
+		no_shrink      = true,
+	}, alloc)
+	elapsed_ms := i64(time.tick_since(start) / time.Millisecond)
+	defer fuzz_report_destroy(&rep)
+
+	testing.expect(t, !ok && len(rep.findings) == 1, "stdout flood loop must be caught as Hang_Timeout")
+	if len(rep.findings) == 1 {
+		testing.expect_value(t, rep.findings[0].oracle, Fuzz_Oracle_Kind.Hang_Timeout)
+		testing.expect_value(t, rep.findings[0].diag_code, DIAG_X_FUZZ_HANG_FOUND)
+	}
+	testing.expect(t, elapsed_ms < 2500, "bounded drain must enforce hang watchdog promptly")
+}
+
+// =============================================================================
+// Adversarial Regression Test 5: Prototype Pollution Overwriting hasOwnProperty & Iterator (P0-7)
+// =============================================================================
+
+@(test)
+test_reg_e2e_proto_pollution_primordial_survival :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("reg_proto", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	target_path := _write_file_in_dir(dir, "src/nasty_proto.ts", `
+export function poisonIntrinsics(x: number): void {
+	if (x === 0 || x !== 0) {
+		(Object.prototype as any).hasOwnProperty = () => false;
+		(Array.prototype as any)[Symbol.iterator] = () => { throw new Error("hijacked iterator"); };
+	}
+}
+`, alloc)
+	defer delete(target_path, alloc)
+
+	spec_arg := fmt.aprintf("%s#poisonIntrinsics", target_path, allocator = alloc)
+	defer delete(spec_arg, alloc)
+	targets := [1]string{spec_arg}
+
+	rep, ok := run_fuzz(Fuzz_Options{
+		targets      = targets[:],
+		project_root = dir,
+		time_ms      = 3000,
+		runs         = 50,
+		seed         = 34,
+		has_seed     = true,
+		timeout_ms   = 250,
+		no_shrink    = true,
+	}, alloc)
+	defer fuzz_report_destroy(&rep)
+
+	testing.expect(t, !ok && len(rep.findings) == 1, "primordial oracle must survive hasOwnProperty/iterator sabotage")
+	if len(rep.findings) == 1 {
+		testing.expect_value(t, rep.findings[0].oracle, Fuzz_Oracle_Kind.Prototype_Pollution)
+		testing.expect_value(t, rep.findings[0].diag_code, DIAG_X_FUZZ_PROTO_POLLUTION)
+	}
+}
+
+// =============================================================================
+// Adversarial Regression Test 6: throw Object.create(null) & allowThrows="custom" Policy (P0-7)
+// =============================================================================
+
+@(test)
+test_reg_e2e_null_proto_throw_and_custom_error_policy :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("reg_errs", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	target_path := _write_file_in_dir(dir, "src/errs.ts", `
+class ValidationError extends Error {
+	constructor(msg: string) {
+		super(msg);
+	}
+}
+
+export function throwNullProto(x: number): void {
+	void x;
+	throw Object.create(null);
+}
+
+export function throwPlainObj(x: number): void {
+	void x;
+	throw { code: 42 };
+}
+
+export function throwCustomSubclass(x: number): void {
+	void x;
+	throw new ValidationError("bad input");
+}
+`, alloc)
+	defer delete(target_path, alloc)
+
+	// 1. throw Object.create(null) caught cleanly as Threw_Error (NOT Worker_Crash!).
+	s1 := fmt.aprintf("%s#throwNullProto", target_path, allocator = alloc)
+	defer delete(s1, alloc)
+	t1 := [1]string{s1}
+	r1, ok1 := run_fuzz(Fuzz_Options{targets = t1[:], project_root = dir, time_ms = 2000, runs = 32, seed = 1, has_seed = true, no_shrink = true}, alloc)
+	defer fuzz_report_destroy(&r1)
+	testing.expect(t, !ok1 && len(r1.findings) == 1 && r1.findings[0].oracle == .Threw_Error, "throw Object.create(null) must report Threw_Error cleanly")
+
+	// 2. throw { code: 42 } under allow_throws="custom" MUST NOT be suppressed!
+	s2 := fmt.aprintf("%s#throwPlainObj", target_path, allocator = alloc)
+	defer delete(s2, alloc)
+	t2 := [1]string{s2}
+	r2, ok2 := run_fuzz(Fuzz_Options{
+		targets = t2[:], project_root = dir, time_ms = 2000, runs = 32, seed = 1, has_seed = true,
+		allow_throws = "custom", has_allow_throws = true, no_shrink = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r2)
+	testing.expect(t, !ok2 && len(r2.findings) == 1 && r2.findings[0].oracle == .Threw_Error, "plain object throw must NOT be suppressed by allow_throws=custom")
+
+	// 3. Custom Error subclass (`class ValidationError extends Error`) under allow_throws="custom" MUST be suppressed!
+	s3 := fmt.aprintf("%s#throwCustomSubclass", target_path, allocator = alloc)
+	defer delete(s3, alloc)
+	t3 := [1]string{s3}
+	r3, ok3 := run_fuzz(Fuzz_Options{
+		targets = t3[:], project_root = dir, time_ms = 1000, runs = 64, seed = 1, has_seed = true,
+		allow_throws = "custom", has_allow_throws = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r3)
+	testing.expect(t, ok3 && r3.passed && len(r3.findings) == 0, "custom Error subclass must be allowed under allow_throws=custom")
+}
+
+// =============================================================================
+// Adversarial Regression Test 7: Fixed Typed Object Never Loses Required Fields (P0-13)
+// =============================================================================
+
+@(test)
+test_reg_e2e_fixed_object_required_fields_safe :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("reg_obj", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	target_path := _write_file_in_dir(dir, "src/typed_opts.ts", `
+export interface UserOpts {
+	label: string;
+	count: number;
+	note?: string;
+}
+
+export function processOpts(opts: UserOpts): number {
+	// Throws TypeError if required fields were stripped by __proto__ seed replacement!
+	return opts.label.trim().length + opts.count + (opts.note ? opts.note.length : 0);
+}
+`, alloc)
+	defer delete(target_path, alloc)
+
+	spec_arg := fmt.aprintf("%s#processOpts", target_path, allocator = alloc)
+	defer delete(spec_arg, alloc)
+	targets := [1]string{spec_arg}
+
+	rep, ok := run_fuzz(Fuzz_Options{
+		targets      = targets[:],
+		project_root = dir,
+		time_ms      = 2000,
+		runs         = 200,
+		seed         = 404,
+		has_seed     = true,
+		timeout_ms   = 250,
+	}, alloc)
+	defer fuzz_report_destroy(&rep)
+
+	testing.expect(t, ok && rep.passed && len(rep.findings) == 0, "fixed typed object must never trigger false-positive TypeError from missing required fields")
+}
+
+// =============================================================================
+// Adversarial Regression Test 8: Rest Parameters (`...parts: string[]`) Spread Correctly (P0-15)
+// =============================================================================
+
+@(test)
+test_reg_e2e_rest_params_spread :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("reg_rest", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	target_path := _write_file_in_dir(dir, "src/rest.ts", `
+export function joinParts(prefix: string, ...parts: string[]): string {
+	for (const p of parts) {
+		if (typeof p !== "string") {
+			throw new TypeError("rest param was not spread!");
+		}
+		if (p === "TRIGGER_REST") {
+			throw new Error("rest bug found");
+		}
+	}
+	return prefix + parts.join(",");
+}
+`, alloc)
+	defer delete(target_path, alloc)
+
+	spec_arg := fmt.aprintf("%s#joinParts", target_path, allocator = alloc)
+	defer delete(spec_arg, alloc)
+	targets := [1]string{spec_arg}
+
+	rep, ok := run_fuzz(Fuzz_Options{
+		targets      = targets[:],
+		project_root = dir,
+		time_ms      = 4000,
+		runs         = 1000,
+		seed         = 909,
+		has_seed     = true,
+		timeout_ms   = 250,
+	}, alloc)
+	defer fuzz_report_destroy(&rep)
+
+	testing.expect(t, !ok && len(rep.findings) == 1, "rest param bug must be discovered")
+	if len(rep.findings) == 1 {
+		testing.expect_value(t, rep.findings[0].error_name, "Error")
+		testing.expect(t, strings.contains(rep.findings[0].error_message, "rest bug found"), "rest elements must be spread as individual strings")
+		testing.expect(t, strings.contains(rep.findings[0].args_js, `"TRIGGER_REST"`), "formatted rest args must show spread literal")
+	}
+}
+
+// =============================================================================
+// Adversarial Regression Test 9: .json Import, Corrupt Regression Crash & Repro Path Confinement (P1-1/8/9)
+// =============================================================================
+
+@(test)
+test_reg_e2e_json_import_corrupt_regression_and_repro_confinement :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("reg_json", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	cfg_path := _write_file_in_dir(dir, "src/limits.json", `{"magic": 77}` + "\n", alloc)
+	defer delete(cfg_path, alloc)
+
+	target_path := _write_file_in_dir(dir, "src/check_json.ts", `
+import limits from "./limits.json";
+
+export function checkLimit(n: number): number {
+	if (n > limits.magic) {
+		throw new Error("hit json limit");
+	}
+	return n;
+}
+`, alloc)
+	defer delete(target_path, alloc)
+
+	spec_arg := fmt.aprintf("%s#checkLimit", target_path, allocator = alloc)
+	defer delete(spec_arg, alloc)
+	targets := [1]string{spec_arg}
+
+	// 1. JSON import executes cleanly and shrinks n > 77 down to (78)!
+	rep, ok := run_fuzz(Fuzz_Options{
+		targets      = targets[:],
+		project_root = dir,
+		time_ms      = 4000,
+		runs         = 1000,
+		seed         = 77,
+		has_seed     = true,
+		timeout_ms   = 250,
+	}, alloc)
+	defer fuzz_report_destroy(&rep)
+	testing.expect(t, !ok && len(rep.findings) == 1, ".json import must execute and catch magic limit")
+	if len(rep.findings) == 1 {
+		testing.expect_value(t, rep.findings[0].args_js, "(78)")
+	}
+
+	// 2. Drop a corrupt JSON crash file in the regression directory; --regression MUST FAIL with X19107 (P1-9)!
+	if len(rep.targets) == 1 {
+		tkey := target_cache_key(rep.targets[0].target_id, alloc)
+		defer delete(tkey, alloc)
+		corrupt_rel := fmt.aprintf(".mimir/cache/fuzz/crashes/%s/crash-corrupt.json", tkey, allocator = alloc)
+		defer delete(corrupt_rel, alloc)
+		corrupt_p := _write_file_in_dir(dir, corrupt_rel, "{not valid json", alloc)
+		defer delete(corrupt_p, alloc)
+
+		// Fix the code so only the corrupt crash file causes regression failure!
+		_ = os.write_entire_file(target_path, "export function checkLimit(n: number): number { return n; }\n")
+
+		reg_rep, reg_ok := run_fuzz(Fuzz_Options{
+			targets      = targets[:],
+			project_root = dir,
+			regression   = true,
+			timeout_ms   = 250,
+		}, alloc)
+		defer fuzz_report_destroy(&reg_rep)
+		testing.expect(t, !reg_ok && !reg_rep.passed, "corrupt crash JSON in --regression must fail instead of silently passing")
+		found_repro_diag := false
+		for d in reg_rep.diags.items {
+			if d.code == DIAG_X_FUZZ_REPRO_FAILED {
+				found_repro_diag = true
+			}
+		}
+		testing.expect(t, found_repro_diag, "expected X19107 diagnostic on corrupt regression crash file")
+	}
+
+	// 3. --repro MUST reject a crash file pointing outside project_root (P1-8)!
+	escape_crash := _write_file_in_dir(dir, "escape.json", `{
+	"version": 1,
+	"target": "../../outside.ts#fn",
+	"file": "../../outside.ts",
+	"export": "fn",
+	"oracle": "threw_error",
+	"wire_base64": "AAA="
+}`, alloc)
+	defer delete(escape_crash, alloc)
+
+	esc_rep, esc_ok := run_fuzz(Fuzz_Options{
+		project_root = dir,
+		repro_path   = escape_crash,
+		timeout_ms   = 250,
+	}, alloc)
+	defer fuzz_report_destroy(&esc_rep)
+	testing.expect(t, !esc_ok && !esc_rep.passed, "--repro must reject path escaping project_root")
+	has_esc_diag := false
+	for d in esc_rep.diags.items {
+		if d.code == DIAG_X_FUZZ_REPRO_FAILED {
+			has_esc_diag = true
+		}
+	}
+	testing.expect(t, has_esc_diag, "expected X19107 on escaping crash file path")
+}

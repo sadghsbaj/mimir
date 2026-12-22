@@ -10,6 +10,11 @@ MAX_GEN_DEPTH      :: 5
 DEFAULT_MAX_STRLEN :: 64
 DEFAULT_MAX_ARRLEN :: 12
 
+SAFE_INT53_MIN_F64 :: -9007199254740991.0
+SAFE_INT53_MAX_F64 :: 9007199254740991.0
+SAFE_INT53_MIN     :: i64(-9007199254740991)
+SAFE_INT53_MAX     :: i64(9007199254740991)
+
 @(rodata)
 BOUNDARY_STRINGS := [18]string{
 	"",
@@ -76,6 +81,20 @@ BOUNDARY_FLOATS := [11]f64{
 }
 
 @(private = "package", require_results)
+_safe_i64_from_f64 :: proc "contextless" (v: f64) -> i64 {
+	if math.is_nan(v) {
+		return 0
+	}
+	if v <= SAFE_INT53_MIN_F64 {
+		return SAFE_INT53_MIN
+	}
+	if v >= SAFE_INT53_MAX_F64 {
+		return SAFE_INT53_MAX
+	}
+	return i64(v)
+}
+
+@(private = "package", require_results)
 _clamp_f64 :: proc "contextless" (v: f64, s: ^Fuzz_Schema) -> f64 {
 	if s == nil {
 		return v
@@ -99,25 +118,25 @@ _clamp_f64 :: proc "contextless" (v: f64, s: ^Fuzz_Schema) -> f64 {
 	return res
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _clamp_int :: proc "contextless" (v: i64, s: ^Fuzz_Schema) -> i64 {
+	res := clamp(v, SAFE_INT53_MIN, SAFE_INT53_MAX)
 	if s == nil {
-		return v
+		return res
 	}
-	res := v
 	if s.has_min {
-		lo := i64(math.ceil(s.min_val))
+		lo := _safe_i64_from_f64(math.ceil(s.min_val))
 		if res < lo {
 			res = lo
 		}
 	}
 	if s.has_max {
-		hi := i64(math.floor(s.max_val))
+		hi := _safe_i64_from_f64(math.floor(s.max_val))
 		if res > hi {
 			res = hi
 		}
 	}
-	return res
+	return clamp(res, SAFE_INT53_MIN, SAFE_INT53_MAX)
 }
 
 @(private = "package", require_results)
@@ -126,7 +145,7 @@ _effective_str_bounds :: proc "contextless" (s: ^Fuzz_Schema) -> (min_l, max_l: 
 	max_l = DEFAULT_MAX_STRLEN
 	if s != nil {
 		if s.has_min_len && s.min_len >= 0 {
-			min_l = s.min_len
+			min_l = min(s.min_len, 4096)
 		}
 		if s.has_max_len && s.max_len >= 0 {
 			max_l = min(s.max_len, 4096)
@@ -144,7 +163,7 @@ _effective_arr_bounds :: proc "contextless" (s: ^Fuzz_Schema) -> (min_l, max_l: 
 	max_l = DEFAULT_MAX_ARRLEN
 	if s != nil {
 		if s.has_min_len && s.min_len >= 0 {
-			min_l = s.min_len
+			min_l = min(s.min_len, 128)
 		}
 		if s.has_max_len && s.max_len >= 0 {
 			max_l = min(s.max_len, 128)
@@ -178,6 +197,136 @@ _fit_string_bounds :: proc(s: string, schema: ^Fuzz_Schema, rng: ^Rng, allocator
 	return string(buf)
 }
 
+// =============================================================================
+// Schema Variant Matching for Union / Optional / Nullable Preservation (P0-14)
+// =============================================================================
+
+@(private = "file", require_results)
+_value_matches_schema :: proc(v: Wire_Value, s: ^Fuzz_Schema, depth: int = 0) -> bool {
+	if s == nil || depth > 8 {
+		return true
+	}
+	switch s.kind {
+	case .Any, .Unknown:
+		return true
+	case .Undefined:
+		return v.tag == .Undefined
+	case .Null:
+		return v.tag == .Null
+	case .Boolean:
+		return v.tag == .Bool
+	case .Literal_Bool:
+		return v.tag == .Bool && v.bool_val == s.lit_bool
+	case .Literal_Number:
+		if v.tag == .Int53 {
+			return f64(v.int_val) == s.lit_num
+		}
+		return v.tag == .Float64 && v.float_val == s.lit_num
+	case .Literal_String:
+		return v.tag == .String && v.str_val == s.lit_str
+	case .Int:
+		return v.tag == .Int53
+	case .Float:
+		return v.tag == .Float64
+	case .Number:
+		return v.tag == .Int53 || v.tag == .Float64
+	case .String:
+		return v.tag == .String
+	case .BigInt:
+		return v.tag == .BigInt
+	case .Bytes:
+		return v.tag == .Bytes
+	case .Date:
+		return v.tag == .Date
+	case .Optional:
+		return v.tag == .Undefined || _value_matches_schema(v, s.elem, depth + 1)
+	case .Nullable:
+		return v.tag == .Null || _value_matches_schema(v, s.elem, depth + 1)
+	case .Union:
+		for m in s.variants {
+			if _value_matches_schema(v, m, depth + 1) {
+				return true
+			}
+		}
+		return false
+	case .Tuple:
+		if v.tag != .Array || len(v.elems) != len(s.variants) {
+			return false
+		}
+		for m, i in s.variants {
+			if !_value_matches_schema(v.elems[i], m, depth + 1) {
+				return false
+			}
+		}
+		return true
+	case .Array:
+		return v.tag == .Array
+	case .Set:
+		return v.tag == .Set
+	case .Map:
+		return v.tag == .Map
+	case .Record:
+		return v.tag == .Object
+	case .Object:
+		if v.tag != .Object {
+			return false
+		}
+		for f in s.fields {
+			if f.optional {
+				continue
+			}
+			found := false
+			for p in v.props {
+				if p.key == f.name {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// Match a concrete Wire_Value to the most specific matching variant in a `.Union` schema.
+@(private = "package", require_results)
+_match_union_variant :: proc(v: Wire_Value, schema: ^Fuzz_Schema) -> ^Fuzz_Schema {
+	if schema == nil || schema.kind != .Union || len(schema.variants) == 0 {
+		return schema
+	}
+	// Pass 1: exact literal / null / undefined / tuple / fixed-object matches first.
+	for m in schema.variants {
+		if m == nil {
+			continue
+		}
+		#partial switch m.kind {
+		case .Literal_String, .Literal_Number, .Literal_Bool, .Undefined, .Null, .Tuple, .Object:
+			if _value_matches_schema(v, m, 0) {
+				return m
+			}
+		}
+	}
+	// Pass 2: general typed variants (excluding Any/Unknown).
+	for m in schema.variants {
+		if m == nil || m.kind == .Any || m.kind == .Unknown {
+			continue
+		}
+		if _value_matches_schema(v, m, 0) {
+			return m
+		}
+	}
+	// Pass 3: Any/Unknown catch-all variant.
+	for m in schema.variants {
+		if m != nil && (m.kind == .Any || m.kind == .Unknown) {
+			return m
+		}
+	}
+	return schema.variants[0]
+}
+
 // Generate a fresh schema-conforming Wire_Value.
 @(require_results)
 gen_value :: proc(
@@ -203,8 +352,8 @@ gen_value :: proc(
 	case .Literal_Bool:
 		return Wire_Value{tag = .Bool, bool_val = schema.lit_bool}
 	case .Literal_Number:
-		iv := i64(schema.lit_num)
-		if f64(iv) == schema.lit_num && math.abs(schema.lit_num) <= 9007199254740991.0 {
+		iv := _safe_i64_from_f64(schema.lit_num)
+		if f64(iv) == schema.lit_num && math.abs(schema.lit_num) <= SAFE_INT53_MAX_F64 {
 			return Wire_Value{tag = .Int53, int_val = iv}
 		}
 		return Wire_Value{tag = .Float64, float_val = schema.lit_num}
@@ -243,7 +392,6 @@ gen_value :: proc(
 			return Wire_Value{tag = .Undefined}
 		}
 		if depth >= MAX_GEN_DEPTH {
-			// Pick the first leaf variant if available to guarantee termination.
 			for v in schema.variants {
 				if v != nil && v.kind != .Array && v.kind != .Object && v.kind != .Record && v.kind != .Map && v.kind != .Set {
 					return gen_value(rng, v, dict, depth + 1, allocator)
@@ -307,13 +455,16 @@ _gen_any :: proc(rng: ^Rng, dict: ^Fuzz_Dict, depth: int, allocator: mem.Allocat
 @(private = "file", require_results)
 _gen_int :: proc(rng: ^Rng, schema: ^Fuzz_Schema, dict: ^Fuzz_Dict) -> Wire_Value {
 	if schema != nil && schema.has_min && schema.has_max {
-		lo := i64(math.ceil(schema.min_val))
-		hi := i64(math.floor(schema.max_val))
+		lo := _safe_i64_from_f64(math.ceil(schema.min_val))
+		hi := _safe_i64_from_f64(math.floor(schema.max_val))
+		if hi < lo {
+			hi = lo
+		}
 		if rng_chance(rng, 1, 5) {
 			return Wire_Value{tag = .Int53, int_val = lo if rng_bool(rng) else hi}
 		}
 		if dict != nil && len(dict.numbers) > 0 && rng_chance(rng, 1, 4) {
-			cand := i64(dict.numbers[rng_index(rng, len(dict.numbers))])
+			cand := _safe_i64_from_f64(dict.numbers[rng_index(rng, len(dict.numbers))])
 			if cand >= lo && cand <= hi {
 				return Wire_Value{tag = .Int53, int_val = cand}
 			}
@@ -322,7 +473,7 @@ _gen_int :: proc(rng: ^Rng, schema: ^Fuzz_Schema, dict: ^Fuzz_Dict) -> Wire_Valu
 	}
 	if dict != nil && len(dict.numbers) > 0 && rng_chance(rng, 1, 3) {
 		dv := dict.numbers[rng_index(rng, len(dict.numbers))]
-		return Wire_Value{tag = .Int53, int_val = _clamp_int(i64(dv), schema)}
+		return Wire_Value{tag = .Int53, int_val = _clamp_int(_safe_i64_from_f64(dv), schema)}
 	}
 	if rng_chance(rng, 1, 3) {
 		iv := BOUNDARY_INTS[rng_index(rng, len(BOUNDARY_INTS))]
@@ -364,7 +515,6 @@ _gen_float :: proc(rng: ^Rng, schema: ^Fuzz_Schema, dict: ^Fuzz_Dict) -> Wire_Va
 
 @(private = "file", require_results)
 _gen_string :: proc(rng: ^Rng, schema: ^Fuzz_Schema, dict: ^Fuzz_Dict, allocator: mem.Allocator) -> Wire_Value {
-	// Prioritize ReDoS pumps and AST dictionary strings frequently.
 	if dict != nil && len(dict.pumps) > 0 && rng_chance(rng, 1, 8) {
 		p := dict.pumps[rng_index(rng, len(dict.pumps))]
 		return Wire_Value{tag = .String, str_val = _fit_string_bounds(p, schema, rng, allocator)}
@@ -389,7 +539,7 @@ _gen_string :: proc(rng: ^Rng, schema: ^Fuzz_Schema, dict: ^Fuzz_Dict, allocator
 		return Wire_Value{tag = .String}
 	}
 	for i in 0 ..< n {
-		buf[i] = u8(0x20 + rng_index(rng, 95)) // printable ASCII
+		buf[i] = u8(0x20 + rng_index(rng, 95))
 	}
 	return Wire_Value{tag = .String, str_val = string(buf)}
 }
@@ -480,7 +630,7 @@ _gen_object :: proc(
 	if schema == nil || len(schema.fields) == 0 {
 		return _gen_record(rng, nil, dict, depth, allocator)
 	}
-	props, err := make([dynamic]Wire_Obj_Prop, 0, len(schema.fields) + 1, allocator)
+	props, err := make([dynamic]Wire_Obj_Prop, 0, len(schema.fields), allocator)
 	if err != .None {
 		return Wire_Value{tag = .Object}
 	}
@@ -498,6 +648,12 @@ _gen_object :: proc(
 			wire_destroy_value(&v, allocator)
 		}
 	}
+	// Avoid both empty-slice leak and len != cap sized-free mismatch (P0-12)!
+	if len(props) == 0 {
+		delete(props)
+		return Wire_Value{tag = .Object}
+	}
+	shrink(&props)
 	return Wire_Value{tag = .Object, props = props[:]}
 }
 
@@ -619,23 +775,47 @@ _schema_accepts_string :: proc(s: ^Fuzz_Schema) -> bool {
 }
 
 @(private = "file", require_results)
-_schema_accepts_record_or_any :: proc(s: ^Fuzz_Schema) -> bool {
+_schema_is_unconstrained_object :: proc(s: ^Fuzz_Schema) -> bool {
 	if s == nil {
 		return true
 	}
 	#partial switch s.kind {
-	case .Record, .Object, .Any, .Unknown:
+	case .Record, .Any, .Unknown:
 		return true
+	case .Object:
+		return len(s.fields) == 0
 	case .Optional, .Nullable:
-		return _schema_accepts_record_or_any(s.elem)
+		return _schema_is_unconstrained_object(s.elem)
 	case .Union:
 		for v in s.variants {
-			if _schema_accepts_record_or_any(v) {
+			if _schema_is_unconstrained_object(v) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+@(private = "file", require_results)
+_schema_fixed_object :: proc(s: ^Fuzz_Schema) -> ^Fuzz_Schema {
+	if s == nil {
+		return nil
+	}
+	#partial switch s.kind {
+	case .Object:
+		if len(s.fields) > 0 {
+			return s
+		}
+	case .Optional, .Nullable:
+		return _schema_fixed_object(s.elem)
+	case .Union:
+		for v in s.variants {
+			if fo := _schema_fixed_object(v); fo != nil {
+				return fo
+			}
+		}
+	}
+	return nil
 }
 
 @(private = "file")
@@ -648,12 +828,14 @@ _push_encoded_args :: proc(out: ^[dynamic][]u8, args: []Wire_Value, allocator: m
 		delete(buf)
 		return
 	}
+	// Exact capacity before slicing so delete(slice, allocator) matches alloc size (P0-12).
+	shrink(&buf)
 	if _, aerr := append(out, buf[:]); aerr != .None {
 		delete(buf)
 	}
 }
 
-// Synthesize high-signal initial seeds: ReDoS pumps, dictionary tokens, prototype-pollution payloads, and boundaries.
+// Synthesize high-signal initial seeds: ReDoS pumps, dictionary tokens, schema-respecting proto probes, and boundaries.
 @(require_results)
 build_initial_seeds :: proc(
 	rng: ^Rng,
@@ -684,10 +866,11 @@ build_initial_seeds :: proc(
 		}
 	}
 
-	// 2. Prototype pollution probes on record/object/any/string parameters!
+	// 2. Schema-respecting prototype pollution probes (P0-13):
+	//    - Unconstrained Record/Any/empty Object: emit { "__proto__": { "polluted": true } }
+	//    - Fixed typed Object with fields: keep ALL required fields and append "__proto__" as an extra property!
 	for p, pi in params {
-		if _schema_accepts_record_or_any(p) {
-			// Build { "__proto__": { "polluted": true } }
+		if _schema_is_unconstrained_object(p) {
 			args := gen_args(rng, params, dict, allocator)
 			if len(args) == len(params) {
 				inner_props, ierr := make([]Wire_Obj_Prop, 1, allocator)
@@ -703,6 +886,32 @@ build_initial_seeds :: proc(
 				} else {
 					delete(inner_props, allocator)
 					delete(outer_props, allocator)
+				}
+				wire_destroy_args(args, allocator)
+			}
+		} else if fixed_obj := _schema_fixed_object(p); fixed_obj != nil {
+			args := gen_args(rng, params, dict, allocator)
+			if len(args) == len(params) {
+				base_obj := _gen_object(rng, fixed_obj, dict, 0, allocator)
+				inner_props, ierr := make([]Wire_Obj_Prop, 1, allocator)
+				ext_props, eerr := make([]Wire_Obj_Prop, len(base_obj.props) + 1, allocator)
+				if ierr == .None && eerr == .None {
+					copy(ext_props[:len(base_obj.props)], base_obj.props)
+					delete(base_obj.props, allocator)
+					k_in, _ := strings.clone("polluted", allocator)
+					k_out, _ := strings.clone("__proto__", allocator)
+					inner_props[0] = Wire_Obj_Prop{key = k_in, val = Wire_Value{tag = .Bool, bool_val = true}}
+					ext_props[len(ext_props) - 1] = Wire_Obj_Prop{
+						key = k_out,
+						val = Wire_Value{tag = .Object, props = inner_props},
+					}
+					wire_destroy_value(&args[pi], allocator)
+					args[pi] = Wire_Value{tag = .Object, props = ext_props}
+					_push_encoded_args(&seeds, args, allocator)
+				} else {
+					wire_destroy_value(&base_obj, allocator)
+					delete(inner_props, allocator)
+					delete(ext_props, allocator)
 				}
 				wire_destroy_args(args, allocator)
 			}
@@ -791,9 +1000,11 @@ _mutate_value :: proc(
 		return
 	}
 
-	// Unwrap Optional/Nullable/Union wrappers.
+	// Strictly enforce immutable literals and dispatch unions through matched variant (P0-14)!
 	if schema != nil {
 		#partial switch schema.kind {
+		case .Literal_String, .Literal_Number, .Literal_Bool, .Undefined, .Null:
+			return
 		case .Optional:
 			if rng_chance(rng, 1, 6) {
 				wire_destroy_value(v, allocator)
@@ -819,13 +1030,17 @@ _mutate_value :: proc(
 			_mutate_value(rng, v, schema.elem, dict, depth + 1, allocator)
 			return
 		case .Union:
-			if len(schema.variants) > 0 && rng_chance(rng, 1, 3) {
+			if len(schema.variants) == 0 {
+				return
+			}
+			if rng_chance(rng, 1, 3) {
 				wire_destroy_value(v, allocator)
 				pick := schema.variants[rng_index(rng, len(schema.variants))]
 				v^ = gen_value(rng, pick, dict, depth + 1, allocator)
 				return
 			}
-		case .Literal_String, .Literal_Number, .Literal_Bool, .Undefined, .Null:
+			matched := _match_union_variant(v^, schema)
+			_mutate_value(rng, v, matched, dict, depth + 1, allocator)
 			return
 		}
 	}
@@ -892,18 +1107,12 @@ _mutate_int :: proc(rng: ^Rng, v: ^Wire_Value, schema: ^Fuzz_Schema, dict: ^Fuzz
 	case 5:
 		if dict != nil && len(dict.numbers) > 0 {
 			dv := dict.numbers[rng_index(rng, len(dict.numbers))]
-			v.int_val = _clamp_int(i64(dv), schema)
+			v.int_val = _clamp_int(_safe_i64_from_f64(dv), schema)
 		} else {
 			v.int_val = _clamp_int(BOUNDARY_INTS[rng_index(rng, len(BOUNDARY_INTS))], schema)
 		}
 	case:
 		v.int_val = _clamp_int(BOUNDARY_INTS[rng_index(rng, len(BOUNDARY_INTS))], schema)
-	}
-	// Keep safely inside JS Int53 range.
-	if v.int_val > 9007199254740991 {
-		v.int_val = 9007199254740991
-	} else if v.int_val < -9007199254740991 {
-		v.int_val = -9007199254740991
 	}
 }
 
@@ -941,7 +1150,7 @@ _mutate_string :: proc(
 	cur := v.str_val
 
 	switch rng_index(rng, 9) {
-	case 0: // Replace with dictionary token or ReDoS pump
+	case 0:
 		if dict != nil && len(dict.pumps) > 0 && rng_chance(rng, 1, 4) {
 			p := dict.pumps[rng_index(rng, len(dict.pumps))]
 			next := _fit_string_bounds(p, schema, rng, allocator)
@@ -956,7 +1165,7 @@ _mutate_string :: proc(
 			v.str_val = next
 			return
 		}
-	case 1: // Insert dictionary token at random offset
+	case 1:
 		if dict != nil && len(dict.strings) > 0 {
 			tok := dict.strings[rng_index(rng, len(dict.strings))]
 			pos := rng_index(rng, len(cur) + 1)
@@ -972,7 +1181,7 @@ _mutate_string :: proc(
 				return
 			}
 		}
-	case 2: // Flip single byte
+	case 2:
 		if len(cur) > 0 {
 			buf, err := make([]u8, len(cur), allocator)
 			if err == .None {
@@ -984,7 +1193,7 @@ _mutate_string :: proc(
 				return
 			}
 		}
-	case 3: // Insert single byte
+	case 3:
 		if len(cur) < max_l {
 			pos := rng_index(rng, len(cur) + 1)
 			buf, err := make([]u8, len(cur) + 1, allocator)
@@ -997,7 +1206,7 @@ _mutate_string :: proc(
 				return
 			}
 		}
-	case 4: // Delete slice
+	case 4:
 		if len(cur) > min_l {
 			del_len := 1 + rng_index(rng, min(4, len(cur) - min_l))
 			pos := rng_index(rng, len(cur) - del_len + 1)
@@ -1010,7 +1219,7 @@ _mutate_string :: proc(
 				return
 			}
 		}
-	case 5: // Repeat / pump existing substring (helps escalate ReDoS dynamically!)
+	case 5:
 		if len(cur) > 0 && len(cur) < max_l {
 			reps := 2 + rng_index(rng, 6)
 			sub_len := min(len(cur), 4)
@@ -1030,7 +1239,7 @@ _mutate_string :: proc(
 				return
 			}
 		}
-	case 6: // Toggle ASCII case of a character
+	case 6:
 		if len(cur) > 0 {
 			buf, err := make([]u8, len(cur), allocator)
 			if err == .None {
@@ -1047,7 +1256,7 @@ _mutate_string :: proc(
 				return
 			}
 		}
-	case 7: // Replace with boundary string
+	case 7:
 		bs := BOUNDARY_STRINGS[rng_index(rng, len(BOUNDARY_STRINGS))]
 		next := _fit_string_bounds(bs, schema, rng, allocator)
 		delete(v.str_val, allocator)
@@ -1066,13 +1275,13 @@ _mutate_bytes :: proc(rng: ^Rng, v: ^Wire_Value, schema: ^Fuzz_Schema, allocator
 	min_l, max_l := _effective_str_bounds(schema)
 	cur := v.bytes_val
 	switch rng_index(rng, 3) {
-	case 0: // Flip byte
+	case 0:
 		if len(cur) > 0 {
 			pos := rng_index(rng, len(cur))
 			cur[pos] ~= u8(1) << u8(rng_index(rng, 8))
 			return
 		}
-	case 1: // Append byte
+	case 1:
 		if len(cur) < max_l {
 			next, err := make([]u8, len(cur) + 1, allocator)
 			if err == .None {
@@ -1083,7 +1292,7 @@ _mutate_bytes :: proc(rng: ^Rng, v: ^Wire_Value, schema: ^Fuzz_Schema, allocator
 				return
 			}
 		}
-	case: // Drop byte
+	case:
 		if len(cur) > min_l && len(cur) > 0 {
 			pos := rng_index(rng, len(cur))
 			next, err := make([]u8, len(cur) - 1, allocator)
@@ -1107,7 +1316,6 @@ _mutate_array :: proc(
 	depth: int,
 	allocator: mem.Allocator,
 ) {
-	// Tuple: only mutate existing slots.
 	if schema != nil && schema.kind == .Tuple {
 		if len(v.elems) > 0 {
 			i := rng_index(rng, len(v.elems))
@@ -1121,13 +1329,13 @@ _mutate_array :: proc(
 	elem_schema := schema.elem if schema != nil else nil
 
 	switch rng_index(rng, 4) {
-	case 0: // Mutate an element
+	case 0:
 		if len(v.elems) > 0 {
 			i := rng_index(rng, len(v.elems))
 			_mutate_value(rng, &v.elems[i], elem_schema, dict, depth + 1, allocator)
 			return
 		}
-	case 1: // Add element
+	case 1:
 		if len(v.elems) < max_l {
 			next, err := make([]Wire_Value, len(v.elems) + 1, allocator)
 			if err == .None {
@@ -1138,7 +1346,7 @@ _mutate_array :: proc(
 				return
 			}
 		}
-	case 2: // Drop element
+	case 2:
 		if len(v.elems) > min_l && len(v.elems) > 0 {
 			pos := rng_index(rng, len(v.elems))
 			wire_destroy_value(&v.elems[pos], allocator)
@@ -1151,7 +1359,7 @@ _mutate_array :: proc(
 				return
 			}
 		}
-	case: // Swap two elements
+	case:
 		if len(v.elems) >= 2 {
 			a := rng_index(rng, len(v.elems))
 			b := rng_index(rng, len(v.elems))
@@ -1185,7 +1393,6 @@ _mutate_object :: proc(
 		return
 	}
 
-	// Record / Any object: mutate value, add key (incl. __proto__), or drop key.
 	val_schema := schema.val_schema if schema != nil else nil
 	switch rng_index(rng, 3) {
 	case 0:
@@ -1278,7 +1485,7 @@ _mutate_map :: proc(
 	}
 }
 
-// 2-parent structural crossover combining arguments / splicing strings & arrays from parents a and b.
+// 2-parent structural crossover combining arguments / splicing general strings (never corrupting literal/enum unions!).
 @(require_results)
 crossover_args :: proc(
 	rng: ^Rng,
@@ -1298,7 +1505,8 @@ crossover_args :: proc(
 	}
 	for i in 0 ..< n {
 		schema := params[i] if i < len(params) else nil
-		if a[i].tag == .String && b[i].tag == .String && len(a[i].str_val) > 0 && len(b[i].str_val) > 0 && rng_bool(rng) {
+		can_splice_str := schema == nil || schema.kind == .String || schema.kind == .Any || schema.kind == .Unknown
+		if can_splice_str && a[i].tag == .String && b[i].tag == .String && len(a[i].str_val) > 0 && len(b[i].str_val) > 0 && rng_bool(rng) {
 			cut_a := rng_index(rng, len(a[i].str_val) + 1)
 			cut_b := rng_index(rng, len(b[i].str_val) + 1)
 			buf, berr := make([dynamic]u8, 0, cut_a + (len(b[i].str_val) - cut_b), allocator)

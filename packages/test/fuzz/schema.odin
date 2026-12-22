@@ -50,6 +50,7 @@ _JSDoc_Param_Hint :: struct {
 _JSDoc_Hints :: struct {
 	has_mimir_fuzz: bool,
 	allow_throws:   string,
+	has_runs:       bool,
 	runs:           int,
 	time_ms:        int,
 	params:         [dynamic]_JSDoc_Param_Hint,
@@ -76,6 +77,7 @@ is_workspace_runtime_file :: proc(meta: program.Program_File_Meta) -> bool {
 }
 
 // Parse a single target string (`path/file.ts#exportName` -> Mode A, else path/file -> Mode B).
+// Uses last_index_byte('#') so directory paths containing '#' still parse cleanly.
 @(require_results)
 parse_target_arg :: proc(
 	raw: string,
@@ -88,17 +90,21 @@ parse_target_arg :: proc(
 	if len(raw) == 0 {
 		return {}, false
 	}
-	hash_idx := strings.index_byte(raw, '#')
+	hash_idx := strings.last_index_byte(raw, '#')
 	raw_path := raw
 	export_name := ""
 	mode := Fuzz_Target_Mode.Property_File
 	if hash_idx >= 0 {
-		raw_path = raw[:hash_idx]
-		export_name = strings.trim_space(raw[hash_idx + 1:])
-		if len(raw_path) == 0 || len(export_name) == 0 {
-			return {}, false
+		// Only treat '#' as export separator if it appears after the last path separator.
+		last_slash := max(strings.last_index_byte(raw, '/'), strings.last_index_byte(raw, '\\'))
+		if hash_idx > last_slash {
+			raw_path = raw[:hash_idx]
+			export_name = strings.trim_space(raw[hash_idx + 1:])
+			if len(raw_path) == 0 || len(export_name) == 0 {
+				return {}, false
+			}
+			mode = .Export_Fn
 		}
-		mode = .Export_Fn
 	}
 
 	abs_path: string
@@ -137,6 +143,14 @@ parse_target_arg :: proc(
 	}, true
 }
 
+@(rodata)
+_DISCOVER_IGNORE_GLOBS := [4]string{
+	"**/node_modules/**",
+	"**/dist/**",
+	"**/.git/**",
+	"**/.mimir/**",
+}
+
 // Discover Mode B property test files matching `patterns` under `project_root`.
 @(require_results)
 discover_fuzz_files :: proc(
@@ -158,7 +172,8 @@ discover_fuzz_files :: proc(
 	wres, werr := workspace.walk_workspace(workspace.Walk_Options{
 		root_dir          = project_root,
 		project_root      = project_root,
-		skip_rel_dirs     = []string{".mimir", "node_modules", ".git"},
+		ignore            = _DISCOVER_IGNORE_GLOBS[:],
+		skip_rel_dirs     = []string{".mimir", "node_modules", ".git", "dist"},
 		respect_gitignore = true,
 	}, allocator)
 	if werr != .None {
@@ -224,7 +239,6 @@ _probe_tsconfig :: proc(
 		return s
 	}
 
-	// Walk up from target_file's directory up to project_root.
 	cur := _path_dirname(target_file)
 
 	for len(cur) > 0 {
@@ -292,6 +306,15 @@ load_target_specs :: proc(
 ) {
 	specs, _ = make([dynamic]Fuzz_Target_Spec, 0, 4, allocator)
 
+	if strings.has_suffix(strings.to_lower(raw_target.file_path, context.temp_allocator), ".tsx") {
+		free_all(context.temp_allocator)
+		msg := fmt.aprintf("TSX target '%s' is not yet supported by the native Node TypeScript loader", raw_target.file_path, allocator = allocator)
+		defer delete(msg, allocator)
+		push_fuzz_diag(diags, DIAG_X_FUZZ_UNSUPPORTED_SIG, .Error, msg)
+		return specs, false
+	}
+	free_all(context.temp_allocator)
+
 	if !os.is_file(raw_target.file_path) {
 		msg := fmt.aprintf("fuzz target file not found: '%s'", raw_target.file_path, allocator = allocator)
 		defer delete(msg, allocator)
@@ -357,6 +380,8 @@ interface Buffer extends Uint8Array {}
 	}
 	load_cfg.options.skip_lib_check = true
 	load_cfg.options.present += {.Skip_Lib_Check}
+	load_cfg.options.resolve_json_module = true
+	load_cfg.options.present += {.Resolve_Json_Module}
 
 	root_arr := [1]string{raw_target.file_path}
 	prog, _ := program.program_load_files(root_arr[:], load_cfg, allocator)
@@ -368,7 +393,6 @@ interface Buffer extends Uint8Array {}
 	}
 	defer program.program_destroy(prog)
 
-	// Locate target File_Id in loaded Program.
 	target_fid := binder.FILE_ID_NONE
 	if fid, found := prog.path_to_file[raw_target.file_path]; found {
 		target_fid = fid
@@ -395,7 +419,7 @@ interface Buffer extends Uint8Array {}
 
 	// Mode A: single explicit `file#exportName`.
 	if raw_target.mode == .Export_Fn {
-		spec, sok := _build_single_export_spec(prog, &chk, target_fid, raw_target.export_name, .Export_Fn, eff_root, diags, allocator)
+		spec, sok := _build_single_export_spec(prog, &chk, target_fid, raw_target.export_name, .Export_Fn, eff_root, true, diags, allocator)
 		if !sok {
 			return specs, false
 		}
@@ -403,7 +427,7 @@ interface Buffer extends Uint8Array {}
 		return specs, true
 	}
 
-	// Mode B: discover all exported `fuzz*` functions, `@mimir-fuzz` exports, and `{ params, run }` descriptors.
+	// Mode B: discover all exported `fuzz*`/`prop*` functions, `@mimir-fuzz` exports, and `{ params, run }` descriptors.
 	target_file := binder.get_file(&prog.pb, target_fid)
 	if target_file == nil || target_file.module_symbol == binder.SYMBOL_ID_NONE {
 		return specs, true
@@ -430,11 +454,15 @@ interface Buffer extends Uint8Array {}
 		has_tag := hints.has_mimir_fuzz
 		delete(hints.params)
 
-		if !is_desc && !has_tag && !strings.has_prefix(exp_name, "fuzz") && !strings.has_prefix(exp_name, "prop") {
+		is_prefix_match := strings.has_prefix(exp_name, "fuzz") || strings.has_prefix(exp_name, "prop")
+		if !is_desc && !has_tag && !is_prefix_match {
 			continue
 		}
 
-		spec, sok := _build_single_export_spec(prog, &chk, target_fid, exp_name, .Property_File, eff_root, diags, allocator)
+		// In Mode B, silently skip non-callable helper constants like `export const fuzzVersion = "1.0"`
+		// unless explicitly tagged with `@mimir-fuzz` (P2-5)!
+		emit_non_callable_err := has_tag || is_desc
+		spec, sok := _build_single_export_spec(prog, &chk, target_fid, exp_name, .Property_File, eff_root, emit_non_callable_err, diags, allocator)
 		if sok {
 			_, _ = append(&specs, spec)
 		}
@@ -456,6 +484,7 @@ _build_single_export_spec :: proc(
 	export_name: string,
 	mode: Fuzz_Target_Mode,
 	project_root: string,
+	emit_non_callable_err: bool,
 	diags: ^diag.Diag_Bag,
 	allocator: mem.Allocator,
 ) -> (
@@ -477,7 +506,6 @@ _build_single_export_spec :: proc(
 		return {}, false
 	}
 
-	// Follow export aliases to the underlying symbol.
 	if resolved_alias, aok := binder.resolve_alias(&prog.pb, sym_id, true); aok && resolved_alias != binder.SYMBOL_ID_NONE {
 		sym_id = resolved_alias
 	}
@@ -513,7 +541,6 @@ _build_single_export_spec :: proc(
 	spec.file_path, _ = arena.alloc_string(&spec.arena, target_meta.path)
 	spec.export_name, _ = arena.alloc_string(&spec.arena, export_name)
 
-	// Compact display target_id relative to project_root when inside project_root.
 	rel_file := target_meta.path
 	if len(project_root) > 0 && strings.has_prefix(target_meta.path, project_root) && len(target_meta.path) > len(project_root) + 1 {
 		if target_meta.path[len(project_root)] == '/' {
@@ -524,12 +551,12 @@ _build_single_export_spec :: proc(
 	spec.target_id, _ = arena.alloc_string(&spec.arena, tid_tmp)
 	delete(tid_tmp, allocator)
 
-	// Extract leading JSDoc hints (@mimir-fuzz / @mimir-param).
 	hints := _extract_jsdoc_hints(prog, target_fid, sym, allocator)
 	defer delete(hints.params)
 	if len(hints.allow_throws) > 0 {
 		spec.allow_throws_override, _ = arena.alloc_string(&spec.arena, hints.allow_throws)
 	}
+	spec.has_runs_override = hints.has_runs
 	spec.runs_override = hints.runs
 	spec.time_ms_override = hints.time_ms
 
@@ -540,17 +567,17 @@ _build_single_export_spec :: proc(
 		if static_ok {
 			spec.params = parsed_params
 		} else {
-			// Dynamic JS params expression: worker will return `dynamicParams` JSON on INIT_OK.
 			spec.needs_runtime_schema = true
 		}
 	} else {
-		// Type-driven parameter lowering via Mimir's TypeScript checker!
 		sym_type := checker.get_type_of_symbol(chk, sym_id)
 		sig := _extract_call_signature(chk, sym_type)
 		if sig == nil {
-			msg := fmt.aprintf("export '%s' in '%s' is not callable", export_name, target_meta.path, allocator = allocator)
-			defer delete(msg, allocator)
-			push_fuzz_diag(diags, DIAG_X_FUZZ_UNSUPPORTED_SIG, .Error, msg)
+			if emit_non_callable_err {
+				msg := fmt.aprintf("export '%s' in '%s' is not callable", export_name, target_meta.path, allocator = allocator)
+				defer delete(msg, allocator)
+				push_fuzz_diag(diags, DIAG_X_FUZZ_UNSUPPORTED_SIG, .Error, msg)
+			}
 			return {}, false
 		}
 
@@ -560,8 +587,8 @@ _build_single_export_spec :: proc(
 		}
 		for pi, idx in sig.params {
 			seen_types: [dynamic; 16]ct.Type_Id
-			lowered, unsupported := _lower_ts_type(&spec.arena, chk, pi.type_id, &seen_types, 0)
-			if unsupported {
+			lowered, unsupported, cyclic := _lower_ts_type(&spec.arena, chk, pi.type_id, &seen_types, 0)
+			if unsupported || cyclic || lowered == nil {
 				if pi.is_optional {
 					s, _ := arena.alloc(&spec.arena, Fuzz_Schema)
 					s.kind = .Undefined
@@ -569,7 +596,7 @@ _build_single_export_spec :: proc(
 				} else {
 					pname := _checker_atom_str(chk, pi.name)
 					msg := fmt.aprintf(
-						"unsupported parameter type for '%s' in '%s#%s' (functions/symbols cannot be synthesized)",
+						"unsupported parameter type for '%s' in '%s#%s' (non-synthesizable callback, symbol, class with methods, or uninhabited cycle)",
 						pname,
 						rel_file,
 						export_name,
@@ -586,13 +613,22 @@ _build_single_export_spec :: proc(
 			}
 			lowered.optional = pi.is_optional
 			lowered.is_rest = pi.is_rest
+			if pi.is_rest && idx == len(sig.params) - 1 {
+				spec.has_rest_param = true
+				if lowered.kind != .Array && lowered.kind != .Tuple {
+					arr := _new_schema(&spec.arena, .Array)
+					arr.elem = lowered
+					arr.name = lowered.name
+					arr.is_rest = true
+					lowered = arr
+				}
+			}
 			_apply_jsdoc_param_hint(&spec.arena, lowered, &hints)
 			params_slice[idx] = lowered
 		}
 		spec.params = params_slice
 	}
 
-	// Build strictly workspace-only non-.d.ts resolveMap + per-file module formats + AST dictionary.
 	_build_resolve_map_and_dict(&spec, prog, target_fid, allocator)
 
 	success = true
@@ -600,7 +636,7 @@ _build_single_export_spec :: proc(
 }
 
 // =============================================================================
-// TypeScript Type -> Fuzz_Schema Lowering
+// TypeScript Type -> Fuzz_Schema Lowering (Cycle-Safe + Strict Unconstructible Rejection)
 // =============================================================================
 
 @(private = "file", require_results)
@@ -627,7 +663,6 @@ _extract_call_signature :: proc(chk: ^checker.Checker, tid: ct.Type_Id) -> ^ct.S
 		checker.ensure_object_members_resolved(chk, tid)
 		obj := ct.store_object(&chk.store, tid)
 		if obj != nil && len(obj.call_sigs) > 0 {
-			// Prefer the signature with the most explicit params if overloaded.
 			best: ^ct.Signature = nil
 			for sid in obj.call_sigs {
 				sig := ct.store_signature(&chk.store, sid)
@@ -670,26 +705,28 @@ _lower_ts_type :: proc(
 ) -> (
 	schema: ^Fuzz_Schema,
 	unsupported: bool,
+	cyclic: bool,
 ) {
 	if tid_in == ct.TYPE_NONE || tid_in == ct.TYPE_ANY || tid_in == ct.TYPE_ERROR {
-		return _new_schema(a, .Any), false
+		return _new_schema(a, .Any), false, false
 	}
 	if tid_in == ct.TYPE_UNKNOWN {
-		return _new_schema(a, .Unknown), false
+		return _new_schema(a, .Unknown), false, false
 	}
 	if depth >= MAX_SCHEMA_LOWER_DEPTH {
-		return _new_schema(a, .Undefined), false
+		return nil, false, true
 	}
 
 	h := ct.store_header(&chk.store, tid_in)
 	if h == nil {
-		return _new_schema(a, .Any), false
+		return _new_schema(a, .Any), false, false
 	}
 
-	// Cycle protection for recursive interfaces / type aliases.
+	// Cycle detection: return distinct `cyclic = true` so callers terminate containers/optional fields
+	// cleanly and reject uninhabited required cycles like `interface A { self: A }` (P0-16)!
 	for prev in seen {
 		if prev == tid_in {
-			return _new_schema(a, .Null), false
+			return nil, false, true
 		}
 	}
 	pushed := false
@@ -704,41 +741,41 @@ _lower_ts_type :: proc(
 	switch h.kind {
 	case .Intrinsic:
 		if .String in h.flags {
-			return _new_schema(a, .String), false
+			return _new_schema(a, .String), false, false
 		}
 		if .Number in h.flags {
-			return _new_schema(a, .Number), false
+			return _new_schema(a, .Number), false, false
 		}
 		if .Boolean in h.flags {
-			return _new_schema(a, .Boolean), false
+			return _new_schema(a, .Boolean), false, false
 		}
 		if .BigInt in h.flags {
-			return _new_schema(a, .BigInt), false
+			return _new_schema(a, .BigInt), false, false
 		}
 		if .Null in h.flags {
-			return _new_schema(a, .Null), false
+			return _new_schema(a, .Null), false, false
 		}
 		if .Undefined in h.flags || .Void in h.flags {
-			return _new_schema(a, .Undefined), false
+			return _new_schema(a, .Undefined), false, false
 		}
 		if .Non_Primitive in h.flags {
 			s := _new_schema(a, .Record)
 			s.key_schema = _new_schema(a, .String)
 			s.val_schema = _new_schema(a, .Any)
-			return s, false
+			return s, false, false
 		}
 		if .ES_Symbol in h.flags {
-			return nil, true
+			return nil, true, false
 		}
-		return _new_schema(a, .Any), false
+		return _new_schema(a, .Any), false, false
 
 	case .Unique_Symbol:
-		return nil, true
+		return nil, true, false
 
 	case .Literal:
 		lit := ct.store_literal(&chk.store, tid_in)
 		if lit == nil {
-			return _new_schema(a, .Any), false
+			return _new_schema(a, .Any), false, false
 		}
 		switch lit.kind {
 		case .String:
@@ -748,32 +785,32 @@ _lower_ts_type :: proc(
 				str_val = lit.raw_text
 			}
 			s.lit_str, _ = arena.alloc_string(a, str_val)
-			return s, false
+			return s, false, false
 		case .Number:
 			s := _new_schema(a, .Literal_Number)
 			s.lit_num = lit.num_val
-			return s, false
+			return s, false, false
 		case .Boolean:
 			s := _new_schema(a, .Literal_Bool)
 			s.lit_bool = lit.bool_val
-			return s, false
+			return s, false, false
 		case .BigInt:
-			return _new_schema(a, .BigInt), false
+			return _new_schema(a, .BigInt), false, false
 		}
-		return _new_schema(a, .Any), false
+		return _new_schema(a, .Any), false, false
 
 	case .Type_Parameter:
 		con := checker.get_type_param_constraint(chk, tid_in)
 		if con != ct.TYPE_NONE && con != tid_in {
 			return _lower_ts_type(a, chk, con, seen, depth + 1)
 		}
-		return _new_schema(a, .Any), false
+		return _new_schema(a, .Any), false, false
 
 	case .Substitution:
 		if sub := ct.store_substitution(&chk.store, tid_in); sub != nil {
 			return _lower_ts_type(a, chk, sub.base_type, seen, depth + 1)
 		}
-		return _new_schema(a, .Any), false
+		return _new_schema(a, .Any), false, false
 
 	case .Mapped:
 		resolved := checker.resolve_mapped_type(chk, tid_in)
@@ -783,56 +820,59 @@ _lower_ts_type :: proc(
 		s := _new_schema(a, .Record)
 		s.key_schema = _new_schema(a, .String)
 		s.val_schema = _new_schema(a, .Any)
-		return s, false
+		return s, false, false
 
 	case .Conditional:
 		resolved := checker.evaluate_conditional_type(chk, tid_in)
 		if resolved != ct.TYPE_NONE && resolved != tid_in {
 			return _lower_ts_type(a, chk, resolved, seen, depth + 1)
 		}
-		return _new_schema(a, .Any), false
+		return _new_schema(a, .Any), false, false
 
 	case .Template_Literal, .String_Mapping, .Index:
-		return _new_schema(a, .String), false
+		return _new_schema(a, .String), false, false
 
 	case .Indexed_Access:
-		return _new_schema(a, .Any), false
+		return _new_schema(a, .Any), false, false
 
 	case .Tuple:
 		tup := ct.store_tuple(&chk.store, tid_in)
 		if tup == nil {
-			return _new_schema(a, .Array), false
+			return _new_schema(a, .Array), false, false
 		}
 		s := _new_schema(a, .Tuple)
 		a_alloc := arena.allocator(a)
 		vars, err := make([]^Fuzz_Schema, len(tup.elem_types), a_alloc)
 		if err == .None {
 			for et, i in tup.elem_types {
-				es, unsup := _lower_ts_type(a, chk, et, seen, depth + 1)
+				es, unsup, cyc := _lower_ts_type(a, chk, et, seen, depth + 1)
 				if unsup {
-					return nil, true
+					return nil, true, false
+				}
+				if cyc {
+					return nil, false, true
 				}
 				vars[i] = es
 			}
 			s.variants = vars
 		}
-		return s, false
+		return s, false, false
 
 	case .Union:
 		u := ct.store_union(&chk.store, tid_in)
 		if u == nil || len(u.types) == 0 {
-			return _new_schema(a, .Any), false
+			return _new_schema(a, .Any), false, false
 		}
-		// Collapse `true | false` into Boolean.
 		if len(u.types) == 2 &&
 			((u.types[0] == ct.TYPE_TRUE && u.types[1] == ct.TYPE_FALSE) ||
 				(u.types[0] == ct.TYPE_FALSE && u.types[1] == ct.TYPE_TRUE)) {
-			return _new_schema(a, .Boolean), false
+			return _new_schema(a, .Boolean), false, false
 		}
 		a_alloc := arena.allocator(a)
 		vars, _ := make([dynamic]^Fuzz_Schema, 0, len(u.types), a_alloc)
 		has_true := false
 		has_false := false
+		saw_cyclic := false
 		for mt in u.types {
 			if mt == ct.TYPE_NEVER || mt == ct.TYPE_SILENT_NEVER {
 				continue
@@ -845,7 +885,11 @@ _lower_ts_type :: proc(
 				has_false = true
 				continue
 			}
-			ms, unsup := _lower_ts_type(a, chk, mt, seen, depth + 1)
+			ms, unsup, cyc := _lower_ts_type(a, chk, mt, seen, depth + 1)
+			if cyc {
+				saw_cyclic = true
+				continue
+			}
 			if !unsup && ms != nil {
 				_, _ = append(&vars, ms)
 			}
@@ -862,27 +906,33 @@ _lower_ts_type :: proc(
 			_, _ = append(&vars, s)
 		}
 		if len(vars) == 0 {
-			return nil, true
+			if saw_cyclic {
+				return nil, false, true
+			}
+			return nil, true, false
 		}
 		if len(vars) == 1 {
-			return vars[0], false
+			return vars[0], false, false
 		}
 		s := _new_schema(a, .Union)
 		s.variants = vars[:]
-		return s, false
+		return s, false, false
 
 	case .Intersection:
 		inter := ct.store_intersection(&chk.store, tid_in)
 		if inter == nil || len(inter.types) == 0 {
-			return _new_schema(a, .Any), false
+			return _new_schema(a, .Any), false, false
 		}
 		a_alloc := arena.allocator(a)
 		merged_fields, _ := make([dynamic]Fuzz_Schema_Field, 0, 8, a_alloc)
 		all_objects := true
 		for mt in inter.types {
-			ms, unsup := _lower_ts_type(a, chk, mt, seen, depth + 1)
+			ms, unsup, cyc := _lower_ts_type(a, chk, mt, seen, depth + 1)
 			if unsup {
-				return nil, true
+				return nil, true, false
+			}
+			if cyc {
+				return nil, false, true
 			}
 			if ms != nil && ms.kind == .Object {
 				for f in ms.fields {
@@ -895,25 +945,32 @@ _lower_ts_type :: proc(
 		if all_objects && len(merged_fields) > 0 {
 			s := _new_schema(a, .Object)
 			s.fields = merged_fields[:]
-			return s, false
+			return s, false, false
 		}
 		return _lower_ts_type(a, chk, inter.types[0], seen, depth + 1)
 
 	case .Object:
 		// 1. Arrays (`T[]`, `Array<T>`, `readonly T[]`).
 		if elem_t, _, is_arr := checker.get_array_element_type(chk, tid_in); is_arr {
-			es, unsup := _lower_ts_type(a, chk, elem_t, seen, depth + 1)
+			es, unsup, cyc := _lower_ts_type(a, chk, elem_t, seen, depth + 1)
 			if unsup {
-				return nil, true
+				return nil, true, false
 			}
 			s := _new_schema(a, .Array)
+			if cyc {
+				// Cycle boundary inside Array<Node>: terminate cleanly with empty `[]`!
+				s.has_max_len = true
+				s.max_len = 0
+				s.elem = _new_schema(a, .Any)
+				return s, false, false
+			}
 			s.elem = es
-			return s, false
+			return s, false, false
 		}
 
 		obj := ct.store_object(&chk.store, tid_in)
 		if obj == nil {
-			return _new_schema(a, .Any), false
+			return _new_schema(a, .Any), false, false
 		}
 
 		// 2. Well-known runtime built-in object types by symbol/object name.
@@ -925,90 +982,146 @@ _lower_ts_type :: proc(
 		}
 		switch type_name {
 		case "Uint8Array", "Buffer", "ArrayBufferView", "Int8Array", "Uint8ClampedArray":
-			return _new_schema(a, .Bytes), false
+			return _new_schema(a, .Bytes), false, false
 		case "Date":
-			return _new_schema(a, .Date), false
+			return _new_schema(a, .Date), false, false
 		case "Map", "ReadonlyMap":
 			s := _new_schema(a, .Map)
 			if len(obj.type_args) >= 2 {
-				ks, _ := _lower_ts_type(a, chk, obj.type_args[0], seen, depth + 1)
-				vs, _ := _lower_ts_type(a, chk, obj.type_args[1], seen, depth + 1)
+				ks, kunsup, kcyc := _lower_ts_type(a, chk, obj.type_args[0], seen, depth + 1)
+				vs, vunsup, vcyc := _lower_ts_type(a, chk, obj.type_args[1], seen, depth + 1)
+				if kunsup || vunsup {
+					return nil, true, false
+				}
+				if kcyc || vcyc {
+					s.has_max_len = true
+					s.max_len = 0
+					s.key_schema = _new_schema(a, .String)
+					s.val_schema = _new_schema(a, .Any)
+					return s, false, false
+				}
 				s.key_schema = ks
 				s.val_schema = vs
 			} else {
 				s.key_schema = _new_schema(a, .String)
 				s.val_schema = _new_schema(a, .Any)
 			}
-			return s, false
+			return s, false, false
 		case "Set", "ReadonlySet":
 			s := _new_schema(a, .Set)
 			if len(obj.type_args) >= 1 {
-				es, _ := _lower_ts_type(a, chk, obj.type_args[0], seen, depth + 1)
+				es, unsup, cyc := _lower_ts_type(a, chk, obj.type_args[0], seen, depth + 1)
+				if unsup {
+					return nil, true, false
+				}
+				if cyc {
+					s.has_max_len = true
+					s.max_len = 0
+					s.elem = _new_schema(a, .Any)
+					return s, false, false
+				}
 				s.elem = es
 			} else {
 				s.elem = _new_schema(a, .Any)
 			}
-			return s, false
+			return s, false, false
 		case "Array", "ReadonlyArray":
 			s := _new_schema(a, .Array)
 			if len(obj.type_args) >= 1 {
-				es, _ := _lower_ts_type(a, chk, obj.type_args[0], seen, depth + 1)
+				es, unsup, cyc := _lower_ts_type(a, chk, obj.type_args[0], seen, depth + 1)
+				if unsup {
+					return nil, true, false
+				}
+				if cyc {
+					s.has_max_len = true
+					s.max_len = 0
+					s.elem = _new_schema(a, .Any)
+					return s, false, false
+				}
 				s.elem = es
 			} else {
 				s.elem = _new_schema(a, .Any)
 			}
-			return s, false
+			return s, false, false
 		case "Function":
-			return nil, true
+			return nil, true, false
 		case "String":
-			return _new_schema(a, .String), false
+			return _new_schema(a, .String), false, false
 		case "Number":
-			return _new_schema(a, .Number), false
+			return _new_schema(a, .Number), false, false
 		case "Boolean":
-			return _new_schema(a, .Boolean), false
+			return _new_schema(a, .Boolean), false, false
 		case "BigInt":
-			return _new_schema(a, .BigInt), false
+			return _new_schema(a, .BigInt), false, false
 		}
 
 		// 3. Structural object / interface / Record<K, V>.
 		checker.ensure_object_members_resolved(chk, tid_in)
 		obj = ct.store_object(&chk.store, tid_in)
 		if obj == nil {
-			return _new_schema(a, .Any), false
+			return _new_schema(a, .Any), false, false
 		}
 
 		// Reject pure callback function types as required fuzz parameters!
 		if (len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0) && len(obj.props) == 0 && len(obj.index_infos) == 0 {
-			return nil, true
+			return nil, true, false
 		}
 
-		// If object has index signatures and no fixed properties -> Record<K, V>.
+		// Record<K, V> / index signature object with no fixed properties.
 		if len(obj.props) == 0 && len(obj.index_infos) > 0 {
 			s := _new_schema(a, .Record)
-			ks, _ := _lower_ts_type(a, chk, obj.index_infos[0].key_type, seen, depth + 1)
-			vs, _ := _lower_ts_type(a, chk, obj.index_infos[0].value_type, seen, depth + 1)
+			ks, kunsup, kcyc := _lower_ts_type(a, chk, obj.index_infos[0].key_type, seen, depth + 1)
+			vs, vunsup, vcyc := _lower_ts_type(a, chk, obj.index_infos[0].value_type, seen, depth + 1)
+			if kunsup || vunsup {
+				return nil, true, false
+			}
+			if kcyc || vcyc {
+				s.has_max_len = true
+				s.max_len = 0
+				s.key_schema = _new_schema(a, .String)
+				s.val_schema = _new_schema(a, .Any)
+				return s, false, false
+			}
 			s.key_schema = ks
 			s.val_schema = vs
-			return s, false
+			return s, false, false
 		}
 
 		// Fixed property object `{ a: string; b?: number }`.
+		// Reject objects/classes requiring unconstructible methods or private members (P0-16)!
 		a_alloc := arena.allocator(a)
 		fields, _ := make([dynamic]Fuzz_Schema_Field, 0, len(obj.props), a_alloc)
 		for prop in obj.props {
-			if .Method in prop.flags || .Private in prop.flags || .Static in prop.flags {
+			if .Static in prop.flags {
 				continue
+			}
+			if .Private in prop.flags {
+				return nil, true, false
+			}
+			if .Method in prop.flags {
+				if .Optional in prop.flags {
+					continue
+				}
+				return nil, true, false
 			}
 			pname := _checker_atom_str(chk, prop.name)
 			if len(pname) == 0 {
 				continue
 			}
-			ps, unsup := _lower_ts_type(a, chk, prop.type_id, seen, depth + 1)
+			ps, unsup, cyc := _lower_ts_type(a, chk, prop.type_id, seen, depth + 1)
 			if unsup {
 				if .Optional in prop.flags {
 					continue
 				}
-				return nil, true
+				return nil, true, false
+			}
+			if cyc {
+				if .Optional in prop.flags {
+					// Omit cyclic optional property cleanly (e.g. `next?: TreeNode`).
+					continue
+				}
+				// Uninhabited required cycle (e.g. `interface A { self: A }`) -> X19101!
+				return nil, true, false
 			}
 			ncopy, _ := arena.alloc_string(a, pname)
 			_, _ = append(&fields, Fuzz_Schema_Field{
@@ -1022,19 +1135,38 @@ _lower_ts_type :: proc(
 			s := _new_schema(a, .Record)
 			s.key_schema = _new_schema(a, .String)
 			s.val_schema = _new_schema(a, .Any)
-			return s, false
+			return s, false, false
 		}
 		s := _new_schema(a, .Object)
 		s.fields = fields[:]
-		return s, false
+		return s, false, false
 	}
 
-	return _new_schema(a, .Any), false
+	return _new_schema(a, .Any), false, false
 }
 
 // =============================================================================
-// JSDoc @mimir-fuzz / @mimir-param Parsing
+// JSDoc @mimir-fuzz / @mimir-param Parsing (Whitespace-Safe + Union Propagation)
 // =============================================================================
+
+@(private = "file", require_results)
+_next_ws_token :: proc "contextless" (rest: ^string) -> (tok: string, ok: bool) {
+	s := rest^
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r') {
+		i += 1
+	}
+	if i >= len(s) {
+		rest^ = ""
+		return "", false
+	}
+	start := i
+	for i < len(s) && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' {
+		i += 1
+	}
+	rest^ = s[i:]
+	return s[start:i], true
+}
 
 @(private = "file")
 _extract_jsdoc_hints :: proc(
@@ -1063,7 +1195,6 @@ _extract_jsdoc_hints :: proc(
 		return out
 	}
 
-	// Walk up to the enclosing Export_Declaration / Variable_Declaration statement to find leading JSDoc comments.
 	node_id := decl_ref.node
 	decl_span := ast.node_span(f.nodes[node_id])
 	for step := 0; step < 3; step += 1 {
@@ -1084,14 +1215,12 @@ _extract_jsdoc_hints :: proc(
 		}
 	}
 
-	// Scan comments immediately preceding decl_span.start (allowing only whitespace/newlines between).
 	src := meta.sf.text
 	for ci := len(meta.prog.comments) - 1; ci >= 0; ci -= 1 {
 		cmt := meta.prog.comments[ci]
 		if cmt.span.end > decl_span.start {
 			continue
 		}
-		// Ensure only whitespace lies between this comment and decl_span.start (or next comment).
 		between := src[cmt.span.end:decl_span.start]
 		only_ws := true
 		for i in 0 ..< len(between) {
@@ -1124,21 +1253,19 @@ _parse_jsdoc_text :: proc(text: string, out: ^_JSDoc_Hints) {
 		trimmed = strings.trim_right(trimmed, " \t\r*")
 		if strings.has_prefix(trimmed, "@mimir-fuzz") {
 			out.has_mimir_fuzz = true
-			args_part := strings.trim_space(trimmed[len("@mimir-fuzz"):])
-			for len(args_part) > 0 {
-				sp_i := strings.index_byte(args_part, ' ')
-				tok := args_part if sp_i < 0 else args_part[:sp_i]
-				args_part = "" if sp_i < 0 else strings.trim_space(args_part[sp_i + 1:])
+			args_part := trimmed[len("@mimir-fuzz"):]
+			for tok, ok := _next_ws_token(&args_part); ok; tok, ok = _next_ws_token(&args_part) {
 				if eq := strings.index_byte(tok, '='); eq > 0 {
 					k := tok[:eq]
 					v := tok[eq + 1:]
 					switch k {
 					case "runs":
-						if n, ok := strconv.parse_int(v, 10); ok && n >= 0 {
+						if n, pok := strconv.parse_int(v, 10); pok && n >= 0 {
+							out.has_runs = true
 							out.runs = n
 						}
 					case "time", "timeMs":
-						if n, ok := strconv.parse_int(v, 10); ok && n > 0 {
+						if n, pok := strconv.parse_int(v, 10); pok && n > 0 {
 							out.time_ms = n
 						}
 					case "allowThrows", "allow_throws":
@@ -1147,18 +1274,13 @@ _parse_jsdoc_text :: proc(text: string, out: ^_JSDoc_Hints) {
 				}
 			}
 		} else if strings.has_prefix(trimmed, "@mimir-param") {
-			args_part := strings.trim_space(trimmed[len("@mimir-param"):])
-			if len(args_part) == 0 {
+			args_part := trimmed[len("@mimir-param"):]
+			pname, has_name := _next_ws_token(&args_part)
+			if !has_name {
 				continue
 			}
-			sp_i := strings.index_byte(args_part, ' ')
-			pname := args_part if sp_i < 0 else args_part[:sp_i]
-			args_part = "" if sp_i < 0 else strings.trim_space(args_part[sp_i + 1:])
 			hint := _JSDoc_Param_Hint{name = pname}
-			for len(args_part) > 0 {
-				si := strings.index_byte(args_part, ' ')
-				tok := args_part if si < 0 else args_part[:si]
-				args_part = "" if si < 0 else strings.trim_space(args_part[si + 1:])
+			for tok, ok := _next_ws_token(&args_part); ok; tok, ok = _next_ws_token(&args_part) {
 				if tok == "int" || tok == "integer" {
 					hint.force_int = true
 					continue
@@ -1168,24 +1290,24 @@ _parse_jsdoc_text :: proc(text: string, out: ^_JSDoc_Hints) {
 					v := tok[eq + 1:]
 					switch k {
 					case "min":
-						if fv, ok := strconv.parse_f64(v); ok {
+						if fv, pok := strconv.parse_f64(v); pok && !math.is_nan(fv) && !math.is_inf(fv, 0) {
 							hint.has_min = true
 							hint.min_val = fv
 						}
 					case "max":
-						if fv, ok := strconv.parse_f64(v); ok {
+						if fv, pok := strconv.parse_f64(v); pok && !math.is_nan(fv) && !math.is_inf(fv, 0) {
 							hint.has_max = true
 							hint.max_val = fv
 						}
 					case "minLen":
-						if iv, ok := strconv.parse_int(v, 10); ok && iv >= 0 {
+						if iv, pok := strconv.parse_int(v, 10); pok && iv >= 0 {
 							hint.has_min_len = true
-							hint.min_len = iv
+							hint.min_len = min(iv, 4096)
 						}
 					case "maxLen":
-						if iv, ok := strconv.parse_int(v, 10); ok && iv >= 0 {
+						if iv, pok := strconv.parse_int(v, 10); pok && iv >= 0 {
 							hint.has_max_len = true
-							hint.max_len = iv
+							hint.max_len = min(iv, 4096)
 						}
 					case "pattern":
 						hint.pattern = v
@@ -1198,6 +1320,49 @@ _parse_jsdoc_text :: proc(text: string, out: ^_JSDoc_Hints) {
 }
 
 @(private = "file")
+_apply_hint_to_schema_rec :: proc(a: ^arena.Arena, schema: ^Fuzz_Schema, h: _JSDoc_Param_Hint, depth: int) {
+	if schema == nil || depth > 4 {
+		return
+	}
+	#partial switch schema.kind {
+	case .Optional, .Nullable:
+		_apply_hint_to_schema_rec(a, schema.elem, h, depth + 1)
+		return
+	case .Union:
+		// Propagate hints (e.g. `x?: number` -> `number | undefined`) into non-nullish inner variants (P1-7)!
+		for v in schema.variants {
+			if v != nil && v.kind != .Undefined && v.kind != .Null {
+				_apply_hint_to_schema_rec(a, v, h, depth + 1)
+			}
+		}
+		return
+	}
+
+	if h.force_int && schema.kind == .Number {
+		schema.kind = .Int
+	}
+	if h.has_min {
+		schema.has_min = true
+		schema.min_val = h.min_val
+	}
+	if h.has_max {
+		schema.has_max = true
+		schema.max_val = h.max_val
+	}
+	if h.has_min_len {
+		schema.has_min_len = true
+		schema.min_len = h.min_len
+	}
+	if h.has_max_len {
+		schema.has_max_len = true
+		schema.max_len = h.max_len
+	}
+	if len(h.pattern) > 0 {
+		schema.pattern, _ = arena.alloc_string(a, h.pattern)
+	}
+}
+
+@(private = "file")
 _apply_jsdoc_param_hint :: proc(a: ^arena.Arena, schema: ^Fuzz_Schema, hints: ^_JSDoc_Hints) {
 	if schema == nil || hints == nil || len(schema.name) == 0 {
 		return
@@ -1206,28 +1371,7 @@ _apply_jsdoc_param_hint :: proc(a: ^arena.Arena, schema: ^Fuzz_Schema, hints: ^_
 		if h.name != schema.name {
 			continue
 		}
-		if h.force_int && schema.kind == .Number {
-			schema.kind = .Int
-		}
-		if h.has_min {
-			schema.has_min = true
-			schema.min_val = h.min_val
-		}
-		if h.has_max {
-			schema.has_max = true
-			schema.max_val = h.max_val
-		}
-		if h.has_min_len {
-			schema.has_min_len = true
-			schema.min_len = h.min_len
-		}
-		if h.has_max_len {
-			schema.has_max_len = true
-			schema.max_len = h.max_len
-		}
-		if len(h.pattern) > 0 {
-			schema.pattern, _ = arena.alloc_string(a, h.pattern)
-		}
+		_apply_hint_to_schema_rec(a, schema, h, 0)
 	}
 }
 
@@ -1276,6 +1420,34 @@ _method_key_name :: proc "contextless" (m: ^ast.Object_Method_Property) -> (stri
 	return "", false
 }
 
+// Unwrap `as const`, `satisfies ...`, and parenthesized expressions around a descriptor literal (P1-7).
+@(private = "file", require_results)
+_unwrap_expr_wrappers :: proc "contextless" (expr_in: ast.Expr) -> ast.Expr {
+	cur := expr_in
+	for step := 0; step < 8; step += 1 {
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_As_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case ^ast.Ts_Satisfies_Expr:
+			if e == nil {
+				return cur
+			}
+			cur = e.expression
+		case:
+			return cur
+		}
+	}
+	return cur
+}
+
 @(private = "file", require_results)
 _find_descriptor_object_expr :: proc(prog: ^program.Program, sym: ^binder.Check_Symbol) -> ^ast.Object_Expr {
 	if prog == nil || sym == nil {
@@ -1292,11 +1464,25 @@ _find_descriptor_object_expr :: proc(prog: ^program.Program, sym: ^binder.Check_
 	if f == nil || int(decl_ref.node) >= len(f.nodes) {
 		return nil
 	}
-	vd, is_vd := f.nodes[decl_ref.node].(^ast.Variable_Declarator)
-	if !is_vd || vd == nil || vd.init == nil {
+
+	init_expr: ast.Expr = nil
+	#partial switch n in f.nodes[decl_ref.node] {
+	case ^ast.Variable_Declarator:
+		if n != nil {
+			init_expr = n.init
+		}
+	case ^ast.Export_Default_Declaration:
+		if n != nil {
+			if ex, is_ex := n.declaration.(ast.Expr); is_ex {
+				init_expr = ex
+			}
+		}
+	}
+	if init_expr == nil {
 		return nil
 	}
-	obj, is_obj := vd.init.(^ast.Object_Expr)
+	unwrapped := _unwrap_expr_wrappers(init_expr)
+	obj, is_obj := unwrapped.(^ast.Object_Expr)
 	if !is_obj || obj == nil {
 		return nil
 	}
@@ -1327,9 +1513,10 @@ _find_descriptor_object_expr :: proc(prog: ^program.Program, sym: ^binder.Check_
 
 @(private = "file", require_results)
 _expr_as_number :: proc "contextless" (e: ast.Expr) -> (f64, bool) {
-	#partial switch v in e {
+	un := _unwrap_expr_wrappers(e)
+	#partial switch v in un {
 	case ^ast.Numeric_Literal:
-		if v != nil {
+		if v != nil && !math.is_nan(v.value) && !math.is_inf(v.value, 0) {
 			return v.value, true
 		}
 	case ^ast.Unary_Expr:
@@ -1366,6 +1553,12 @@ _array_elem_as_expr :: proc "contextless" (elem: ast.Array_Elem) -> (ast.Expr, b
 		return e, true
 	case ^ast.Unary_Expr:
 		return e, true
+	case ^ast.Paren_Expr:
+		return e, true
+	case ^ast.Ts_As_Expr:
+		return e, true
+	case ^ast.Ts_Satisfies_Expr:
+		return e, true
 	}
 	return nil, false
 }
@@ -1381,7 +1574,7 @@ _parse_descriptor_ast_params :: proc(a: ^arena.Arena, obj: ^ast.Object_Expr) -> 
 		if !ok || name != "params" {
 			continue
 		}
-		arr, is_arr := p.value.(^ast.Array_Expr)
+		arr, is_arr := _unwrap_expr_wrappers(p.value).(^ast.Array_Expr)
 		if !is_arr || arr == nil {
 			return nil, false
 		}
@@ -1407,10 +1600,11 @@ _parse_descriptor_ast_params :: proc(a: ^arena.Arena, obj: ^ast.Object_Expr) -> 
 }
 
 @(private = "file", require_results)
-_parse_descriptor_ast_node :: proc(a: ^arena.Arena, expr: ast.Expr, depth: int) -> (^Fuzz_Schema, bool) {
+_parse_descriptor_ast_node :: proc(a: ^arena.Arena, expr_in: ast.Expr, depth: int) -> (^Fuzz_Schema, bool) {
 	if depth > 12 {
 		return _new_schema(a, .Any), true
 	}
+	expr := _unwrap_expr_wrappers(expr_in)
 	if sl, is_s := expr.(^ast.String_Literal); is_s && sl != nil {
 		return _schema_from_kind_name(a, string(sl.value)), true
 	}
@@ -1426,7 +1620,7 @@ _parse_descriptor_ast_node :: proc(a: ^arena.Arena, expr: ast.Expr, depth: int) 
 			continue
 		}
 		if name, ok := _prop_key_name(p); ok && name == "kind" {
-			if sl, is_s := p.value.(^ast.String_Literal); is_s && sl != nil {
+			if sl, is_s := _unwrap_expr_wrappers(p.value).(^ast.String_Literal); is_s && sl != nil {
 				kind_str = string(sl.value)
 			}
 		}
@@ -1436,6 +1630,7 @@ _parse_descriptor_ast_node :: proc(a: ^arena.Arena, expr: ast.Expr, depth: int) 
 	}
 
 	s := _schema_from_kind_name(a, kind_str)
+	is_literal_kind := kind_str == "literal"
 	a_alloc := arena.allocator(a)
 
 	for prop in obj.properties {
@@ -1447,51 +1642,58 @@ _parse_descriptor_ast_node :: proc(a: ^arena.Arena, expr: ast.Expr, depth: int) 
 		if !ok {
 			continue
 		}
+		val_expr := _unwrap_expr_wrappers(p.value)
 		switch name {
 		case "min":
-			if fv, fok := _expr_as_number(p.value); fok {
+			if fv, fok := _expr_as_number(val_expr); fok {
 				s.has_min = true
 				s.min_val = fv
 			}
 		case "max":
-			if fv, fok := _expr_as_number(p.value); fok {
+			if fv, fok := _expr_as_number(val_expr); fok {
 				s.has_max = true
 				s.max_val = fv
 			}
 		case "minLen":
-			if fv, fok := _expr_as_number(p.value); fok && fv >= 0 {
+			if fv, fok := _expr_as_number(val_expr); fok && fv >= 0 {
 				s.has_min_len = true
-				s.min_len = int(fv)
+				s.min_len = int(min(fv, 4096.0))
 			}
 		case "maxLen":
-			if fv, fok := _expr_as_number(p.value); fok && fv >= 0 {
+			if fv, fok := _expr_as_number(val_expr); fok && fv >= 0 {
 				s.has_max_len = true
-				s.max_len = int(fv)
+				s.max_len = int(min(fv, 4096.0))
 			}
 		case "pattern":
-			if sl, is_s := p.value.(^ast.String_Literal); is_s && sl != nil {
+			if sl, is_s := val_expr.(^ast.String_Literal); is_s && sl != nil {
 				s.pattern, _ = arena.alloc_string(a, string(sl.value))
 			}
 		case "value":
-			#partial switch v in p.value {
-			case ^ast.String_Literal:
-				s.kind = .Literal_String
-				s.lit_str, _ = arena.alloc_string(a, string(v.value))
-			case ^ast.Boolean_Literal:
-				s.kind = .Literal_Bool
-				s.lit_bool = v.value
-			case ^ast.Null_Literal:
-				s.kind = .Null
-			case:
-				if fv, fok := _expr_as_number(p.value); fok {
-					s.kind = .Literal_Number
-					s.lit_num = fv
-				} else if sc, sok := _parse_descriptor_ast_node(a, p.value, depth + 1); sok {
-					s.val_schema = sc
+			// CRITICAL (P0-17): ONLY treat "value" as a literal payload when kind === "literal"!
+			// For kind === "record" / "map", ALWAYS parse "value" recursively into s.val_schema!
+			if is_literal_kind {
+				#partial switch v in val_expr {
+				case ^ast.String_Literal:
+					s.kind = .Literal_String
+					s.lit_str, _ = arena.alloc_string(a, string(v.value))
+				case ^ast.Boolean_Literal:
+					s.kind = .Literal_Bool
+					s.lit_bool = v.value
+				case ^ast.Null_Literal:
+					s.kind = .Null
+				case:
+					if fv, fok := _expr_as_number(val_expr); fok {
+						s.kind = .Literal_Number
+						s.lit_num = fv
+					}
 				}
+			} else if sc, sok := _parse_descriptor_ast_node(a, val_expr, depth + 1); sok {
+				s.val_schema = sc
+			} else {
+				return nil, false
 			}
 		case "items", "inner", "of":
-			if arr, is_arr := p.value.(^ast.Array_Expr); is_arr && arr != nil && s.kind == .Tuple {
+			if arr, is_arr := val_expr.(^ast.Array_Expr); is_arr && arr != nil && s.kind == .Tuple {
 				vars, verr := make([]^Fuzz_Schema, len(arr.elements), a_alloc)
 				if verr == .None {
 					for el, i in arr.elements {
@@ -1507,20 +1709,21 @@ _parse_descriptor_ast_node :: proc(a: ^arena.Arena, expr: ast.Expr, depth: int) 
 					}
 					s.variants = vars
 				}
-			} else if sc, sok := _parse_descriptor_ast_node(a, p.value, depth + 1); sok {
+			} else if sc, sok := _parse_descriptor_ast_node(a, val_expr, depth + 1); sok {
 				s.elem = sc
 			}
 		case "key":
-			if sc, sok := _parse_descriptor_ast_node(a, p.value, depth + 1); sok {
+			if sc, sok := _parse_descriptor_ast_node(a, val_expr, depth + 1); sok {
 				s.key_schema = sc
 			}
 		case "values", "variants":
-			if arr, is_arr := p.value.(^ast.Array_Expr); is_arr && arr != nil {
+			if arr, is_arr := val_expr.(^ast.Array_Expr); is_arr && arr != nil {
 				vars, verr := make([]^Fuzz_Schema, len(arr.elements), a_alloc)
 				if verr == .None {
 					for el, i in arr.elements {
 						if ex, eok := _array_elem_as_expr(el); eok {
-							#partial switch ev in ex {
+							un_ex := _unwrap_expr_wrappers(ex)
+							#partial switch ev in un_ex {
 							case ^ast.String_Literal:
 								ls := _new_schema(a, .Literal_String)
 								ls.lit_str, _ = arena.alloc_string(a, string(ev.value))
@@ -1532,13 +1735,13 @@ _parse_descriptor_ast_node :: proc(a: ^arena.Arena, expr: ast.Expr, depth: int) 
 							case ^ast.Null_Literal:
 								vars[i] = _new_schema(a, .Null)
 							case ^ast.Object_Expr:
-								if sc, sok := _parse_descriptor_ast_node(a, ex, depth + 1); sok {
+								if sc, sok := _parse_descriptor_ast_node(a, un_ex, depth + 1); sok {
 									vars[i] = sc
 								} else {
 									return nil, false
 								}
 							case:
-								if fv, fok := _expr_as_number(ex); fok {
+								if fv, fok := _expr_as_number(un_ex); fok {
 									ln := _new_schema(a, .Literal_Number)
 									ln.lit_num = fv
 									vars[i] = ln
@@ -1554,7 +1757,7 @@ _parse_descriptor_ast_node :: proc(a: ^arena.Arena, expr: ast.Expr, depth: int) 
 				}
 			}
 		case "fields":
-			if fobj, is_fo := p.value.(^ast.Object_Expr); is_fo && fobj != nil {
+			if fobj, is_fo := val_expr.(^ast.Object_Expr); is_fo && fobj != nil {
 				flist, _ := make([dynamic]Fuzz_Schema_Field, 0, len(fobj.properties), a_alloc)
 				for fp in fobj.properties {
 					fprop, is_fp := fp.(^ast.Object_Property)
@@ -1656,7 +1859,10 @@ parse_json_param_schemas :: proc(a: ^arena.Arena, val: json.Value) -> ([]^Fuzz_S
 _json_as_f64 :: proc "contextless" (v: json.Value) -> (f64, bool) {
 	#partial switch n in v {
 	case json.Float:
-		return f64(n), true
+		fv := f64(n)
+		if !math.is_nan(fv) && !math.is_inf(fv, 0) {
+			return fv, true
+		}
 	case json.Integer:
 		return f64(n), true
 	}
@@ -1683,7 +1889,9 @@ _parse_json_schema_node :: proc(a: ^arena.Arena, v: json.Value, depth: int) -> (
 	if !is_ks {
 		return nil, false
 	}
-	s := _schema_from_kind_name(a, string(kind_s))
+	kind_str := string(kind_s)
+	s := _schema_from_kind_name(a, kind_str)
+	is_literal_kind := kind_str == "literal"
 	a_alloc := arena.allocator(a)
 
 	if mv, ok := obj["min"]; ok {
@@ -1701,13 +1909,13 @@ _parse_json_schema_node :: proc(a: ^arena.Arena, v: json.Value, depth: int) -> (
 	if mv, ok := obj["minLen"]; ok {
 		if fv, fok := _json_as_f64(mv); fok && fv >= 0 {
 			s.has_min_len = true
-			s.min_len = int(fv)
+			s.min_len = int(min(fv, 4096.0))
 		}
 	}
 	if mv, ok := obj["maxLen"]; ok {
 		if fv, fok := _json_as_f64(mv); fok && fv >= 0 {
 			s.has_max_len = true
-			s.max_len = int(fv)
+			s.max_len = int(min(fv, 4096.0))
 		}
 	}
 	if pv, ok := obj["pattern"]; ok {
@@ -1716,44 +1924,44 @@ _parse_json_schema_node :: proc(a: ^arena.Arena, v: json.Value, depth: int) -> (
 		}
 	}
 	if vv, ok := obj["value"]; ok {
-		#partial switch val in vv {
-		case json.String:
-			s.kind = .Literal_String
-			s.lit_str, _ = arena.alloc_string(a, string(val))
-		case json.Boolean:
-			s.kind = .Literal_Bool
-			s.lit_bool = bool(val)
-		case json.Null:
-			s.kind = .Null
-		case json.Object:
-			if sc, sok := _parse_json_schema_node(a, vv, depth + 1); sok {
-				s.val_schema = sc
-			}
-		case:
-			if fv, fok := _json_as_f64(vv); fok {
-				s.kind = .Literal_Number
-				s.lit_num = fv
-			}
-		}
-	}
-	if iv, ok := obj["items"]; ok {
-		if iarr, is_arr := iv.(json.Array); is_arr && s.kind == .Tuple {
-			vars, _ := make([]^Fuzz_Schema, len(iarr), a_alloc)
-			for el, i in iarr {
-				sc, sok := _parse_json_schema_node(a, el, depth + 1)
-				if !sok {
-					return nil, false
+		// CRITICAL (P0-17): ONLY treat "value" as a literal when kind === "literal"!
+		if is_literal_kind {
+			#partial switch val in vv {
+			case json.String:
+				s.kind = .Literal_String
+				s.lit_str, _ = arena.alloc_string(a, string(val))
+			case json.Boolean:
+				s.kind = .Literal_Bool
+				s.lit_bool = bool(val)
+			case json.Null:
+				s.kind = .Null
+			case:
+				if fv, fok := _json_as_f64(vv); fok {
+					s.kind = .Literal_Number
+					s.lit_num = fv
 				}
-				vars[i] = sc
 			}
-			s.variants = vars
-		} else if sc, sok := _parse_json_schema_node(a, iv, depth + 1); sok {
-			s.elem = sc
+		} else if sc, sok := _parse_json_schema_node(a, vv, depth + 1); sok {
+			s.val_schema = sc
+		} else {
+			return nil, false
 		}
 	}
-	if iv, ok := obj["inner"]; ok {
-		if sc, sok := _parse_json_schema_node(a, iv, depth + 1); sok {
-			s.elem = sc
+	for elem_key in ([3]string{"items", "inner", "of"}) {
+		if iv, ok := obj[elem_key]; ok {
+			if iarr, is_arr := iv.(json.Array); is_arr && s.kind == .Tuple {
+				vars, _ := make([]^Fuzz_Schema, len(iarr), a_alloc)
+				for el, i in iarr {
+					sc, sok := _parse_json_schema_node(a, el, depth + 1)
+					if !sok {
+						return nil, false
+					}
+					vars[i] = sc
+				}
+				s.variants = vars
+			} else if sc, sok := _parse_json_schema_node(a, iv, depth + 1); sok {
+				s.elem = sc
+			}
 		}
 	}
 	if kv, ok := obj["key"]; ok {
@@ -1761,38 +1969,40 @@ _parse_json_schema_node :: proc(a: ^arena.Arena, v: json.Value, depth: int) -> (
 			s.key_schema = sc
 		}
 	}
-	if vv, ok := obj["values"]; ok {
-		if varr, is_arr := vv.(json.Array); is_arr {
-			vars, _ := make([]^Fuzz_Schema, len(varr), a_alloc)
-			for el, i in varr {
-				#partial switch ev in el {
-				case json.String:
-					ls := _new_schema(a, .Literal_String)
-					ls.lit_str, _ = arena.alloc_string(a, string(ev))
-					vars[i] = ls
-				case json.Boolean:
-					lb := _new_schema(a, .Literal_Bool)
-					lb.lit_bool = bool(ev)
-					vars[i] = lb
-				case json.Null:
-					vars[i] = _new_schema(a, .Null)
-				case json.Object:
-					sc, sok := _parse_json_schema_node(a, el, depth + 1)
-					if !sok {
-						return nil, false
-					}
-					vars[i] = sc
-				case:
-					if fv, fok := _json_as_f64(el); fok {
-						ln := _new_schema(a, .Literal_Number)
-						ln.lit_num = fv
-						vars[i] = ln
-					} else {
-						vars[i] = _new_schema(a, .Any)
+	for var_key in ([2]string{"values", "variants"}) {
+		if vv, ok := obj[var_key]; ok {
+			if varr, is_arr := vv.(json.Array); is_arr {
+				vars, _ := make([]^Fuzz_Schema, len(varr), a_alloc)
+				for el, i in varr {
+					#partial switch ev in el {
+					case json.String:
+						ls := _new_schema(a, .Literal_String)
+						ls.lit_str, _ = arena.alloc_string(a, string(ev))
+						vars[i] = ls
+					case json.Boolean:
+						lb := _new_schema(a, .Literal_Bool)
+						lb.lit_bool = bool(ev)
+						vars[i] = lb
+					case json.Null:
+						vars[i] = _new_schema(a, .Null)
+					case json.Object:
+						sc, sok := _parse_json_schema_node(a, el, depth + 1)
+						if !sok {
+							return nil, false
+						}
+						vars[i] = sc
+					case:
+						if fv, fok := _json_as_f64(el); fok {
+							ln := _new_schema(a, .Literal_Number)
+							ln.lit_num = fv
+							vars[i] = ln
+						} else {
+							vars[i] = _new_schema(a, .Any)
+						}
 					}
 				}
+				s.variants = vars
 			}
-			s.variants = vars
 		}
 	}
 	if fv, ok := obj["fields"]; ok {
@@ -1844,6 +2054,12 @@ _collect_import_specifiers :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> as
 		if n != nil && n.export_kind != .Type && n.source != nil {
 			_, _ = append(col.specs, string(n.source.value))
 		}
+	case ^ast.Ts_Import_Equals_Declaration:
+		if n != nil && n.import_kind != .Type {
+			if ext, is_ext := n.module_reference.(^ast.Ts_External_Module_Reference); is_ext && ext != nil && ext.expression != nil {
+				_, _ = append(col.specs, string(ext.expression.value))
+			}
+		}
 	case ^ast.Import_Expr:
 		if n != nil {
 			if sl, is_s := n.source.(^ast.String_Literal); is_s && sl != nil {
@@ -1869,13 +2085,15 @@ _detect_file_module_format :: proc(
 	res: ^resolver.Resolver,
 ) -> string {
 	p := meta.path
+	if strings.has_suffix(p, ".json") {
+		return "json"
+	}
 	if strings.has_suffix(p, ".mjs") || strings.has_suffix(p, ".mts") {
 		return "module"
 	}
 	if strings.has_suffix(p, ".cjs") || strings.has_suffix(p, ".cts") {
 		return "commonjs"
 	}
-	// If AST/binder detected ESM import/export syntax, use "module" (especially critical for .ts without package.json).
 	if f != nil && f.is_external_module {
 		return "module"
 	}
@@ -1918,7 +2136,6 @@ _build_resolve_map_and_dict :: proc(
 		arena.destroy(&res_arena)
 	}
 
-	// Track direct workspace imports of target_fid for AST dictionary extraction.
 	direct_imports, _ := make(map[binder.File_Id]struct{}, 16, allocator)
 	defer delete(direct_imports)
 	direct_imports[target_fid] = {}
@@ -1958,7 +2175,6 @@ _build_resolve_map_and_dict :: proc(
 				continue
 			}
 			to_meta := prog.files[to_fid]
-			// CRITICAL: Strictly workspace runtime files ONLY — NEVER node_modules or .d.ts!
 			if !is_workspace_runtime_file(to_meta) {
 				continue
 			}
@@ -1975,7 +2191,6 @@ _build_resolve_map_and_dict :: proc(
 		}
 	}
 
-	// Extract AST string/number/regex dictionary + ReDoS pumps from target file & direct workspace imports.
 	for fid in direct_imports {
 		if int(fid) < len(prog.files) && prog.files[fid].prog != nil {
 			fuzz_dict_extract_program(&spec.dict, prog.files[fid].prog)
@@ -1985,7 +2200,4 @@ _build_resolve_map_and_dict :: proc(
 	spec.resolve_edges = edges_dyn[:]
 	spec.file_formats = formats_dyn[:]
 	spec.workspace_files = ws_files_dyn[:]
-
-	// Keep math import used for integer ceil/floor checks.
-	_ = math.F64_MAX
 }

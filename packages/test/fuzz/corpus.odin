@@ -10,8 +10,10 @@ import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
-import "core:sync"
 import "core:sys/posix"
+
+MAX_CRASH_FILE_BYTES   :: 4 * 1024 * 1024 // 4 MiB guard on persisted crash JSON
+MAX_CRASHES_PER_TARGET :: 32
 
 // Single (edge_id, bucket) coverage observation returned by the V8 worker.
 Edge_Hit :: struct {
@@ -111,6 +113,20 @@ corpus_destroy :: proc(c: ^Corpus) {
 	c^ = {}
 }
 
+// Return true iff `hits` contains an edge_id never seen before (ignores batch-inflated hit buckets).
+@(require_results)
+corpus_has_unseen_edge_id :: proc(c: ^Corpus, hits: []Edge_Hit) -> bool {
+	if c == nil || len(hits) == 0 {
+		return false
+	}
+	for h in hits {
+		if _, ok := c.edge_stats[h.edge_id]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 // Check whether any (edge_id, bucket) in `hits` is brand-new (without mutating corpus state).
 @(require_results)
 corpus_has_novel_coverage :: proc(c: ^Corpus, hits: []Edge_Hit) -> bool {
@@ -128,21 +144,23 @@ corpus_has_novel_coverage :: proc(c: ^Corpus, hits: []Edge_Hit) -> bool {
 }
 
 // Record coverage observations into the global bitmap; returns true iff new (edge, bucket) coverage was found.
+// When `record_buckets` is false (multi-input batch), only brand-new unseen edge_ids are marked (bucket 1)
+// so batch-inflated hit counts don't pollute single-input AFL bucket tracking.
 @(require_results)
-corpus_record_coverage :: proc(c: ^Corpus, hits: []Edge_Hit) -> bool {
+corpus_record_coverage :: proc(c: ^Corpus, hits: []Edge_Hit, record_buckets: bool = true) -> bool {
 	if c == nil || len(hits) == 0 {
 		return false
 	}
 	novel := false
 	for h in hits {
-		b := min(h.bucket, u8(8))
+		b := min(h.bucket, u8(8)) if record_buckets else u8(1)
 		bit := u16(1) << b
 		st, existed := c.edge_stats[h.edge_id]
 		if !existed {
 			c.total_edges += 1
 			novel = true
 			c.edge_stats[h.edge_id] = Edge_Stats{bucket_mask = bit, seed_hits = 0}
-		} else if (st.bucket_mask & bit) == 0 {
+		} else if record_buckets && (st.bucket_mask & bit) == 0 {
 			novel = true
 			st.bucket_mask |= bit
 			c.edge_stats[h.edge_id] = st
@@ -151,7 +169,7 @@ corpus_record_coverage :: proc(c: ^Corpus, hits: []Edge_Hit) -> bool {
 	return novel
 }
 
-// Add a wire seed and its observed edges to the corpus (deduplicating identical wire payloads).
+// Add a wire seed and its observed edges to the corpus (deduplicating identical wire payloads & duplicate edge_ids).
 // Returns true iff the seed was inserted.
 @(require_results)
 corpus_add_seed :: proc(
@@ -176,18 +194,43 @@ corpus_add_seed :: proc(
 
 	edges_copy: []u32
 	if len(hits) > 0 {
-		ed, eerr := make([]u32, len(hits), c.allocator)
-		if eerr != .None {
+		seen_local, slerr := make(map[u32]struct{}, len(hits), c.allocator)
+		if slerr != .None {
 			delete(wire_copy, c.allocator)
 			return false
 		}
-		for hit, i in hits {
-			ed[i] = hit.edge_id
-			st := c.edge_stats[hit.edge_id]
-			st.seed_hits += 1
+		defer delete(seen_local)
+
+		uniq, uerr := make([dynamic]u32, 0, len(hits), c.allocator)
+		if uerr != .None {
+			delete(wire_copy, c.allocator)
+			return false
+		}
+		for hit in hits {
+			if _, dup_e := seen_local[hit.edge_id]; dup_e {
+				continue
+			}
+			seen_local[hit.edge_id] = {}
+			_, _ = append(&uniq, hit.edge_id)
+
+			b := min(hit.bucket, u8(8))
+			bit := u16(1) << b
+			st, existed := c.edge_stats[hit.edge_id]
+			if !existed {
+				c.total_edges += 1
+				st = Edge_Stats{bucket_mask = bit, seed_hits = 1}
+			} else {
+				st.bucket_mask |= bit
+				st.seed_hits += 1
+			}
 			c.edge_stats[hit.edge_id] = st
 		}
-		edges_copy = ed
+		if len(uniq) > 0 {
+			shrink(&uniq)
+			edges_copy = uniq[:]
+		} else {
+			delete(uniq)
+		}
 	}
 
 	entry := Corpus_Entry{
@@ -225,31 +268,54 @@ corpus_entry_energy :: proc(c: ^Corpus, idx: int) -> f64 {
 	return max(0.05, rarity * exec_decay * size_penalty)
 }
 
-// Pick a corpus entry index using Entropic energy-weighted sampling and bump its exec_count.
+// Pick a corpus entry index using Entropic energy-weighted sampling (computing each entry's energy once).
 @(require_results)
 corpus_pick_entropic :: proc(c: ^Corpus, rng: ^Rng) -> (int, bool) {
 	if c == nil || len(c.entries) == 0 {
 		return -1, false
 	}
-	if len(c.entries) == 1 {
+	n := len(c.entries)
+	if n == 1 {
 		c.entries[0].exec_count += 1
 		return 0, true
 	}
 
-	total := 0.0
-	for i in 0 ..< len(c.entries) {
-		total += corpus_entry_energy(c, i)
-	}
-	target := rng_f64_unit(rng) * total
-	acc := 0.0
-	picked := len(c.entries) - 1
-	for i in 0 ..< len(c.entries) {
-		acc += corpus_entry_energy(c, i)
-		if acc >= target {
-			picked = i
-			break
+	stack_buf: [128]f64 = ---
+	weights := stack_buf[:n] if n <= len(stack_buf) else nil
+	heap_weights: []f64
+	if weights == nil {
+		hw, err := make([]f64, n, c.allocator)
+		if err == .None {
+			heap_weights = hw
+			weights = hw
 		}
 	}
+	defer if len(heap_weights) > 0 {
+		delete(heap_weights, c.allocator)
+	}
+
+	total := 0.0
+	if weights != nil {
+		for i in 0 ..< n {
+			e := corpus_entry_energy(c, i)
+			weights[i] = e
+			total += e
+		}
+		target := rng_f64_unit(rng) * total
+		acc := 0.0
+		picked := n - 1
+		for i in 0 ..< n {
+			acc += weights[i]
+			if acc >= target {
+				picked = i
+				break
+			}
+		}
+		c.entries[picked].exec_count += 1
+		return picked, true
+	}
+
+	picked := rng_index(rng, n)
 	c.entries[picked].exec_count += 1
 	return picked, true
 }
@@ -293,6 +359,22 @@ crash_record_destroy :: proc(rec: ^Crash_Record, allocator: mem.Allocator) {
 	rec^ = {}
 }
 
+@(private = "file", require_results)
+_hash_bytes_safe :: #force_inline proc(b: []u8) -> u64 {
+	if len(b) == 0 {
+		return 0x9E3779B97F4A7C15
+	}
+	return xxhash.XXH3_64(b)
+}
+
+@(private = "file", require_results)
+_hash_str_safe :: #force_inline proc(s: string) -> u64 {
+	if len(s) == 0 {
+		return 0x9E3779B97F4A7C15
+	}
+	return xxhash.XXH3_64(transmute([]u8)s)
+}
+
 // Compute a filesystem-safe deterministic target cache directory slug `<sanitized>-<8hex>`.
 @(require_results)
 target_cache_key :: proc(target_id: string, allocator: mem.Allocator) -> string {
@@ -312,7 +394,7 @@ target_cache_key :: proc(target_id: string, allocator: mem.Allocator) -> string 
 		}
 		written += 1
 	}
-	h := xxhash.XXH3_64(transmute([]u8)target_id)
+	h := _hash_str_safe(target_id)
 	strings.write_byte(&b, '-')
 	hex_buf: [16]u8 = ---
 	hex_str := strconv.write_uint(hex_buf[:], u64(u32(h)), 16)
@@ -323,9 +405,32 @@ target_cache_key :: proc(target_id: string, allocator: mem.Allocator) -> string 
 	return strings.to_string(b)
 }
 
-// Ensure `<project_root>/.mimir/.gitignore` exists when caching under `.mimir/`.
+// Check if `child` is strictly inside or equal to `parent` after stripping trailing slashes.
+@(private = "package", require_results)
+_path_is_within :: proc "contextless" (parent: string, child: string) -> bool {
+	p := parent
+	for len(p) > 1 && (p[len(p) - 1] == '/' || p[len(p) - 1] == '\\') {
+		p = p[:len(p) - 1]
+	}
+	c := child
+	for len(c) > 1 && (c[len(c) - 1] == '/' || c[len(c) - 1] == '\\') {
+		c = c[:len(c) - 1]
+	}
+	if len(p) == 0 || len(c) < len(p) {
+		return false
+	}
+	if c == p {
+		return true
+	}
+	if p == "/" {
+		return len(c) > 0 && c[0] == '/'
+	}
+	return c[:len(p)] == p && (c[len(p)] == '/' || c[len(p)] == '\\')
+}
+
+// Ensure `<project_root>/.mimir/.gitignore` exists ONLY when `cache_dir` is strictly under `<project_root>/.mimir`.
 ensure_mimir_gitignore :: proc(project_root: string, cache_dir: string, allocator: mem.Allocator) {
-	if len(project_root) == 0 || !strings.contains(cache_dir, ".mimir") {
+	if len(project_root) == 0 || len(cache_dir) == 0 {
 		return
 	}
 	mimir_dir, jerr := os.join_path({project_root, ".mimir"}, allocator)
@@ -334,7 +439,13 @@ ensure_mimir_gitignore :: proc(project_root: string, cache_dir: string, allocato
 	}
 	defer delete(mimir_dir, allocator)
 
-	_ = os.make_directory_all(mimir_dir)
+	if !_path_is_within(mimir_dir, cache_dir) {
+		return
+	}
+
+	if !os.is_directory(mimir_dir) {
+		_ = os.make_directory_all(mimir_dir)
+	}
 
 	gi_path, perr := os.join_path({mimir_dir, ".gitignore"}, allocator)
 	if perr != .None {
@@ -348,10 +459,7 @@ ensure_mimir_gitignore :: proc(project_root: string, cache_dir: string, allocato
 	_ = atomic_write_file(gi_path, transmute([]u8)string("cache/\n"), allocator)
 }
 
-@(private = "file")
-_atomic_seq: u64 = 0
-
-// Atomically write `data` to `dest_path` using a sibling temp file + rename.
+// Atomically write `data` to `dest_path` using an O_CREAT|O_EXCL|O_NOFOLLOW (0600) random sibling temp file + rename.
 @(require_results)
 atomic_write_file :: proc(dest_path: string, data: []u8, allocator: mem.Allocator) -> os.Error {
 	parent := _path_dirname(dest_path)
@@ -361,20 +469,50 @@ atomic_write_file :: proc(dest_path: string, data: []u8, allocator: mem.Allocato
 		}
 	}
 
-	seq := sync.atomic_add(&_atomic_seq, 1) + 1
 	pid := u64(posix.getpid())
-	tmp_path := fmt.aprintf("%s.tmp.%d.%d", dest_path, pid, seq, allocator = allocator)
-	defer delete(tmp_path, allocator)
+	for _ in 0 ..< 8 {
+		rand_hex: [32]u8 = ---
+		_random_hex_16(&rand_hex)
 
-	if werr := os.write_entire_file(tmp_path, data); werr != nil {
-		_ = os.remove(tmp_path)
-		return werr
+		tmp_path := fmt.aprintf("%s.tmp.%d.%s", dest_path, pid, string(rand_hex[:16]), allocator = allocator)
+		ctmp, cerr := strings.clone_to_cstring(tmp_path, allocator)
+		if cerr != .None {
+			delete(tmp_path, allocator)
+			return .Out_Of_Memory
+		}
+
+		fd := posix.open(
+			ctmp,
+			{.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC},
+			{.IRUSR, .IWUSR},
+		)
+		delete(ctmp, allocator)
+
+		if fd < 0 {
+			err := posix.errno()
+			delete(tmp_path, allocator)
+			if err == .EEXIST {
+				continue
+			}
+			return .Permission_Denied
+		}
+
+		wrote_ok := _write_all_fd(fd, data)
+		_ = posix.close(fd)
+		if !wrote_ok {
+			_ = os.remove(tmp_path)
+			delete(tmp_path, allocator)
+			return .Broken_Pipe
+		}
+		if rerr := os.rename(tmp_path, dest_path); rerr != nil {
+			_ = os.remove(tmp_path)
+			delete(tmp_path, allocator)
+			return rerr
+		}
+		delete(tmp_path, allocator)
+		return nil
 	}
-	if rerr := os.rename(tmp_path, dest_path); rerr != nil {
-		_ = os.remove(tmp_path)
-		return rerr
-	}
-	return nil
+	return .Exist
 }
 
 // Persist a newly discovered corpus wire payload to `<cache_dir>/corpus/<target-key>/<hash>.bin`.
@@ -445,8 +583,34 @@ load_persisted_corpus :: proc(
 	return out
 }
 
-// Persist a crash finding as a JSON artifact in `<cache_dir>/crashes/<target-key>/crash-<oracle>-<hash>.json`.
-// Returns the persisted file path (allocated on `allocator`), or empty string on failure.
+@(private = "file", require_results)
+_crash_dedup_key_hash :: proc(f: ^Fuzz_Finding) -> u32 {
+	// Extract first non-empty stack frame line for signature-level crash deduplication.
+	top_frame := ""
+	rest := f.stack
+	for len(rest) > 0 {
+		nl := strings.index_byte(rest, '\n')
+		line := strings.trim_space(rest if nl < 0 else rest[:nl])
+		rest = "" if nl < 0 else rest[nl + 1:]
+		if strings.has_prefix(line, "at ") {
+			top_frame = line
+			break
+		}
+	}
+	h := _hash_str_safe(oracle_name(f.oracle))
+	h ~= _hash_str_safe(f.error_name) * 0x9E3779B97F4A7C15
+	if len(top_frame) > 0 {
+		h ~= _hash_str_safe(top_frame) * 0xBF58476D1CE4E5B9
+	} else {
+		h ~= _hash_str_safe(f.polluted_target) * 0xBF58476D1CE4E5B9
+		h ~= _hash_str_safe(f.polluted_key) * 0x94D049BB133111EB
+		h ~= _hash_bytes_safe(f.wire_payload)
+	}
+	return u32(h ~ (h >> 32))
+}
+
+// Persist a crash finding as a JSON artifact in `<cache_dir>/crashes/<target-key>/crash-<oracle>-<sig>.json`,
+// deduplicating by `(oracle, error_name, top_frame)` and enforcing a cap of `MAX_CRASHES_PER_TARGET` files.
 @(require_results)
 persist_crash_finding :: proc(
 	cache_dir: string,
@@ -485,13 +649,36 @@ persist_crash_finding :: proc(
 	}
 	defer delete(encoded, allocator)
 
-	h := xxhash.XXH3_64(f.wire_payload)
-	fname := fmt.aprintf("crash-%s-%08x.json", oracle_name(f.oracle), u32(h), allocator = allocator)
+	cdir, derr := os.join_path({cache_dir, "crashes", target_key}, allocator)
+	if derr != .None {
+		return ""
+	}
+	defer delete(cdir, allocator)
+
+	sig_hash := _crash_dedup_key_hash(f)
+	fname := fmt.aprintf("crash-%s-%08x.json", oracle_name(f.oracle), sig_hash, allocator = allocator)
 	defer delete(fname, allocator)
 
-	path, jerr := os.join_path({cache_dir, "crashes", target_key, fname}, allocator)
+	path, jerr := os.join_path({cdir, fname}, allocator)
 	if jerr != .None {
 		return ""
+	}
+
+	// Cap total distinct crash files per target directory unless overwriting the same signature.
+	if !os.exists(path) && os.is_directory(cdir) {
+		if infos, rerr := os.read_all_directory_by_path(cdir, allocator); rerr == nil {
+			json_cnt := 0
+			for fi in infos {
+				if fi.type == .Regular && strings.has_suffix(fi.name, ".json") {
+					json_cnt += 1
+				}
+			}
+			os.file_info_slice_delete(infos, allocator)
+			if json_cnt >= MAX_CRASHES_PER_TARGET {
+				delete(path, allocator)
+				return ""
+			}
+		}
 	}
 
 	if werr := atomic_write_file(path, encoded, allocator); werr != nil {
@@ -501,7 +688,7 @@ persist_crash_finding :: proc(
 	return path
 }
 
-// Load a persisted JSON crash file and decode its base64 wire payload.
+// Load a persisted JSON crash file, enforcing size limit, schema version == 1, and valid wire decoding.
 @(require_results)
 load_crash_file :: proc(
 	path: string,
@@ -511,6 +698,18 @@ load_crash_file :: proc(
 	wire: []u8,
 	ok: bool,
 ) {
+	fi, serr := os.stat(path, allocator)
+	if serr != nil {
+		return {}, nil, false
+	}
+	fsize := fi.size
+	ftype := fi.type
+	os.file_info_delete(fi, allocator)
+
+	if ftype != .Regular || fsize <= 0 || fsize > MAX_CRASH_FILE_BYTES {
+		return {}, nil, false
+	}
+
 	raw, rerr := os.read_entire_file(path, allocator)
 	if rerr != nil {
 		return {}, nil, false
@@ -526,10 +725,25 @@ load_crash_file :: proc(
 		return {}, nil, false
 	}
 
+	if rec.version != 1 || len(rec.file) == 0 || len(rec.export_name) == 0 {
+		crash_record_destroy(&rec, allocator)
+		return {}, nil, false
+	}
+
 	decoded, derr := base64.decode(rec.wire_base64, allocator = allocator)
 	if derr != nil {
 		crash_record_destroy(&rec, allocator)
 		return {}, nil, false
 	}
+
+	// Validate wire payload upfront so malformed crash files fail cleanly as X19107.
+	checked_args, wire_ok := wire_decode_args(decoded, allocator)
+	if !wire_ok {
+		delete(decoded, allocator)
+		crash_record_destroy(&rec, allocator)
+		return {}, nil, false
+	}
+	wire_destroy_args(checked_args, allocator)
+
 	return rec, decoded, true
 }

@@ -7,8 +7,8 @@ import "core:strings"
 import "core:time"
 
 SHRINK_SPECULATIVE_BATCH :: 16
-SHRINK_MAX_ROUNDS        :: 24
-SHRINK_HANG_MAX_STEPS    :: 12
+SHRINK_MAX_ROUNDS        :: 256
+SHRINK_HANG_MAX_STEPS    :: 16
 SHRINK_HANG_MAX_MS       :: 2500
 
 // Callback evaluating a batch of candidate wire payloads during shrinking.
@@ -23,9 +23,9 @@ Shrink_Batch_Eval_Proc :: #type proc(
 )
 
 Shrink_Result :: struct {
-	args:       []Wire_Value,
-	wire:       []u8,
-	steps:      u32,
+	args:  []Wire_Value,
+	wire:  []u8,
+	steps: u32,
 }
 
 shrink_result_destroy :: proc(r: ^Shrink_Result, allocator: mem.Allocator) {
@@ -40,7 +40,7 @@ shrink_result_destroy :: proc(r: ^Shrink_Result, allocator: mem.Allocator) {
 }
 
 // Speculative batched `ddmin` shrinker minimizing a failing input while verifying that every
-// accepted step reproduces the exact same `Fuzz_Oracle_Kind`.
+// accepted step reproduces the exact same `Fuzz_Oracle_Kind` and preserves schema invariants.
 @(require_results)
 shrink_args_with_oracle :: proc(
 	initial_args: []Wire_Value,
@@ -53,6 +53,7 @@ shrink_args_with_oracle :: proc(
 	best, _ := wire_clone_args(initial_args, allocator)
 	best_wire_dyn, _ := make([dynamic]u8, 0, 64, allocator)
 	_ = wire_encode_args(best, &best_wire_dyn)
+	shrink(&best_wire_dyn)
 	best_wire := best_wire_dyn[:]
 
 	if len(best) == 0 || eval_proc == nil {
@@ -73,7 +74,6 @@ shrink_args_with_oracle :: proc(
 			break
 		}
 
-		// Generate ordered candidate simplifications for every argument (simplest first!).
 		_generate_shrink_candidates(best, params, &candidates, is_hang, allocator)
 		if len(candidates) == 0 {
 			break
@@ -95,6 +95,7 @@ shrink_args_with_oracle :: proc(
 			for j in 0 ..< slice_len {
 				buf, _ := make([dynamic]u8, 0, 64, allocator)
 				_ = wire_encode_args(candidates[cursor + j], &buf)
+				shrink(&buf)
 				wires[j] = buf[:]
 			}
 
@@ -104,7 +105,6 @@ shrink_args_with_oracle :: proc(
 				chosen_cand := candidates[cursor + hit_idx]
 				chosen_wire := wires[hit_idx]
 
-				// Adopt chosen candidate as the new minimal witness.
 				wire_destroy_args(best, allocator)
 				delete(best_wire, allocator)
 				best = chosen_cand
@@ -133,7 +133,6 @@ shrink_args_with_oracle :: proc(
 			cursor = end
 		}
 
-		// Destroy all unaccepted candidates before next round.
 		for c in candidates {
 			if len(c) > 0 {
 				wire_destroy_args(c, allocator)
@@ -193,7 +192,7 @@ _generate_shrink_candidates :: proc(
 	}
 }
 
-@(private = "file")
+@(private = "package")
 _collect_value_shrinks :: proc(
 	v: Wire_Value,
 	schema: ^Fuzz_Schema,
@@ -206,24 +205,77 @@ _collect_value_shrinks :: proc(
 		return
 	}
 
-	// Unwrap optional/nullable schemas and try null/undefined simplification.
+	// Unwrap Optional/Nullable/Union schemas strictly preserving schema invariants (P0-14)!
 	eff_schema := schema
-	if schema != nil {
-		if schema.kind == .Optional {
+	for eff_schema != nil {
+		#partial switch eff_schema.kind {
+		case .Literal_String, .Literal_Number, .Literal_Bool, .Undefined, .Null:
+			return
+		case .Optional:
 			if v.tag != .Undefined {
 				_, _ = append(out, Wire_Value{tag = .Undefined})
 			}
-			eff_schema = schema.elem
-		} else if schema.kind == .Nullable {
+			eff_schema = eff_schema.elem
+			continue
+		case .Nullable:
 			if v.tag != .Null {
 				_, _ = append(out, Wire_Value{tag = .Null})
 			}
-			eff_schema = schema.elem
-		} else if schema.kind == .Any || schema.kind == .Unknown {
+			eff_schema = eff_schema.elem
+			continue
+		case .Union:
+			cur_comp := wire_value_complexity(v)
+			// Offer simpler valid leaf variants from the union first (e.g. undefined, null, false, 0, shorter literal).
+			for m in eff_schema.variants {
+				if m == nil || len(out) >= 44 {
+					continue
+				}
+				#partial switch m.kind {
+				case .Undefined:
+					if v.tag != .Undefined {
+						_, _ = append(out, Wire_Value{tag = .Undefined})
+					}
+				case .Null:
+					if v.tag != .Null {
+						_, _ = append(out, Wire_Value{tag = .Null})
+					}
+				case .Literal_Bool:
+					cand := Wire_Value{tag = .Bool, bool_val = m.lit_bool}
+					if (v.tag != .Bool || v.bool_val != m.lit_bool) && wire_value_complexity(cand) < cur_comp {
+						_, _ = append(out, cand)
+					}
+				case .Literal_Number:
+					cand := Wire_Value{tag = .Int53, int_val = _safe_i64_from_f64(m.lit_num)}
+					if wire_value_complexity(cand) < cur_comp {
+						_, _ = append(out, cand)
+					}
+				case .Literal_String:
+					if v.tag != .String || len(m.lit_str) < len(v.str_val) {
+						cloned, cerr := strings.clone(m.lit_str, allocator)
+						if cerr == .None {
+							cand := Wire_Value{tag = .String, str_val = cloned}
+							if wire_value_complexity(cand) < cur_comp {
+								_, _ = append(out, cand)
+							} else {
+								wire_destroy_value(&cand, allocator)
+							}
+						}
+					}
+				}
+			}
+			// Now narrow to the matching variant so we never violate variant constraints!
+			matched := _match_union_variant(v, eff_schema)
+			if matched == nil || matched == eff_schema {
+				return
+			}
+			eff_schema = matched
+			continue
+		case .Any, .Unknown:
 			if v.tag != .Undefined && v.tag != .Null && v.tag != .Int53 {
 				_, _ = append(out, Wire_Value{tag = .Int53, int_val = 0})
 			}
 		}
+		break
 	}
 
 	switch v.tag {
@@ -271,12 +323,7 @@ _collect_value_shrinks :: proc(
 
 @(private = "file")
 _shrink_int :: proc(val: i64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value) {
-	target := i64(0)
-	if schema != nil && schema.has_min && i64(math.ceil(schema.min_val)) > 0 {
-		target = i64(math.ceil(schema.min_val))
-	} else if schema != nil && schema.has_max && i64(math.floor(schema.max_val)) < 0 {
-		target = i64(math.floor(schema.max_val))
-	}
+	target := _clamp_int(0, schema)
 	if val == target {
 		return
 	}
@@ -284,27 +331,19 @@ _shrink_int :: proc(val: i64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value) {
 	cands: [6]i64
 	n := 0
 	add_unique :: proc(arr: ^[6]i64, count: ^int, cur, cand: i64, s: ^Fuzz_Schema) {
-		if cand == cur || count^ >= len(arr) {
+		clamped := _clamp_int(cand, s)
+		if clamped == cur || count^ >= len(arr) {
 			return
 		}
-		if s != nil {
-			if s.has_min && f64(cand) < s.min_val {
-				return
-			}
-			if s.has_max && f64(cand) > s.max_val {
-				return
-			}
-		}
 		for i in 0 ..< count^ {
-			if arr[i] == cand {
+			if arr[i] == clamped {
 				return
 			}
 		}
-		arr[count^] = cand
+		arr[count^] = clamped
 		count^ += 1
 	}
 
-	// Binary search toward target (0): target, positive mirror, half, 3/4, step-1.
 	add_unique(&cands, &n, val, target, schema)
 	if val < 0 {
 		add_unique(&cands, &n, val, -val, schema)
@@ -325,21 +364,41 @@ _shrink_int :: proc(val: i64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value) {
 
 @(private = "file")
 _shrink_float :: proc(val: f64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value) {
+	target := _clamp_f64(0.0, schema)
 	if math.is_nan(val) || math.is_inf(val, 0) {
-		_, _ = append(out, Wire_Value{tag = .Float64, float_val = _clamp_f64(0.0, schema)})
+		_, _ = append(out, Wire_Value{tag = .Float64, float_val = target})
 		return
 	}
-	if val == 0 {
+	if val == target {
 		return
 	}
-	_, _ = append(out, Wire_Value{tag = .Float64, float_val = _clamp_f64(0.0, schema)})
-	trunc := math.trunc(val)
-	if trunc != val {
-		_, _ = append(out, Wire_Value{tag = .Float64, float_val = _clamp_f64(trunc, schema)})
+
+	cands: [5]f64
+	n := 0
+	add_f64 :: proc(arr: ^[5]f64, count: ^int, cur, cand: f64, s: ^Fuzz_Schema) {
+		cl := _clamp_f64(cand, s)
+		if math.is_nan(cl) || cl == cur || count^ >= len(arr) {
+			return
+		}
+		for i in 0 ..< count^ {
+			if arr[i] == cl {
+				return
+			}
+		}
+		arr[count^] = cl
+		count^ += 1
 	}
-	half := val * 0.5
-	if half != val {
-		_, _ = append(out, Wire_Value{tag = .Float64, float_val = _clamp_f64(half, schema)})
+
+	add_f64(&cands, &n, val, target, schema)
+	add_f64(&cands, &n, val, math.trunc(val), schema)
+	add_f64(&cands, &n, val, (val + target) * 0.5, schema)
+	add_f64(&cands, &n, val, (val * 3.0 + target) * 0.25, schema)
+	if val < 0 {
+		add_f64(&cands, &n, val, -val, schema)
+	}
+
+	for i in 0 ..< n {
+		_, _ = append(out, Wire_Value{tag = .Float64, float_val = cands[i]})
 	}
 }
 
@@ -354,7 +413,6 @@ _shrink_string :: proc(
 	min_l, _ := _effective_str_bounds(schema)
 	n := len(s)
 	if n <= min_l {
-		// Try character simplification toward 'a' when length is already minimal.
 		if !is_hang {
 			for i in 0 ..< min(n, 8) {
 				if s[i] != 'a' && s[i] != '0' {
@@ -375,8 +433,8 @@ _shrink_string :: proc(
 		_, _ = append(out, Wire_Value{tag = .String, str_val = ""})
 	}
 
-	// 2. ddmin chunk removal across granularities 2, 4, 8 (halves, quarters, eighths).
-	max_gran := 4 if is_hang else 8
+	// 2. ddmin chunk removal across granularities 2, 4, 8, 16 (covers 33..64-char ReDoS witnesses too!).
+	max_gran := 16 if (is_hang && n > 24) else 8
 	for gran := 2; gran <= max_gran && gran <= n; gran *= 2 {
 		chunk := n / gran
 		if chunk == 0 {
@@ -401,9 +459,9 @@ _shrink_string :: proc(
 		}
 	}
 
-	// 3. Single-character deletion (prefix, suffix, interior) when string is short.
-	if n <= 32 && n - 1 >= min_l {
-		// Trim first byte, trim last byte.
+	// 3. Single-character deletion (up to 64 chars for hangs so ReDoS pump hits exact threshold!).
+	single_limit := 64 if is_hang else 32
+	if n <= single_limit && n - 1 >= min_l {
 		if b1, e1 := strings.clone(s[1:], allocator); e1 == .None {
 			_, _ = append(out, Wire_Value{tag = .String, str_val = b1})
 		}
@@ -422,7 +480,7 @@ _shrink_string :: proc(
 		}
 	}
 
-	// 4. Character simplification toward 'a' (keeps string length when needed, e.g. regex / prefix).
+	// 4. Character simplification toward 'a'.
 	if !is_hang && n <= 24 {
 		for i := 0; i < n && len(out) < 46; i += 1 {
 			if s[i] != 'a' && s[i] != '0' {
@@ -484,7 +542,6 @@ _shrink_array :: proc(
 	is_tuple := schema != nil && schema.kind == .Tuple
 	min_l, _ := _effective_arr_bounds(schema)
 
-	// 1. Element removal (ddmin halves + single drops) for variable-length Array/Set.
 	if !is_tuple && n > min_l {
 		if min_l == 0 {
 			_, _ = append(out, Wire_Value{tag = v.tag})
@@ -531,7 +588,6 @@ _shrink_array :: proc(
 		}
 	}
 
-	// 2. Recursive element shrinking.
 	for i := 0; i < n && len(out) < 44; i += 1 {
 		es: ^Fuzz_Schema = nil
 		if is_tuple && i < len(schema.variants) {
@@ -576,19 +632,21 @@ _shrink_object :: proc(
 	}
 	is_fixed := schema != nil && schema.kind == .Object && len(schema.fields) > 0
 
-	// 1. Try dropping keys (for Record/Any or optional Object fields).
 	if !is_fixed {
 		_, _ = append(out, Wire_Value{tag = .Object})
 	}
 	for i := 0; i < n && len(out) < 28; i += 1 {
 		can_drop := !is_fixed
 		if is_fixed {
+			// Allow dropping optional declared fields AND any extra non-declared properties (like injected "__proto__").
+			is_required := false
 			for f in schema.fields {
-				if f.name == v.props[i].key && f.optional {
-					can_drop = true
+				if f.name == v.props[i].key {
+					is_required = !f.optional
 					break
 				}
 			}
+			can_drop = !is_required
 		}
 		if !can_drop {
 			continue
@@ -614,7 +672,6 @@ _shrink_object :: proc(
 		_, _ = append(out, Wire_Value{tag = .Object, props = reduced})
 	}
 
-	// 2. Recursively shrink each property's value.
 	for i := 0; i < n && len(out) < 44; i += 1 {
 		fs: ^Fuzz_Schema = nil
 		if is_fixed {

@@ -239,18 +239,22 @@ fuzz_dict_analyze_regex :: proc(
 
 	prefix_buf: [64]u8
 	prefix_len := 0
-	_extract_regex_disjunction(d, &res.pattern.body, 0, prefix_buf[:], &prefix_len)
+	_extract_regex_disjunction(d, &res.pattern.body, 0, 0, prefix_buf[:], &prefix_len)
 }
+
+@(private = "file")
+_MAX_REGEX_WALK_DEPTH :: 32
 
 @(private = "file")
 _extract_regex_disjunction :: proc(
 	d: ^Fuzz_Dict,
 	disj: ^regex.Disjunction,
 	quant_depth: int,
+	depth: int,
 	prefix_buf: []u8,
 	prefix_len: ^int,
 ) {
-	if disj == nil {
+	if disj == nil || depth > _MAX_REGEX_WALK_DEPTH {
 		return
 	}
 	for &alt in disj.body {
@@ -275,7 +279,7 @@ _extract_regex_disjunction :: proc(
 					fuzz_dict_add_string(d, string(lit_run[:lit_n]))
 				}
 				lit_n = 0
-				_extract_regex_term(d, term, quant_depth, prefix_buf[:alt_prefix_len])
+				_extract_regex_term(d, term, quant_depth, depth + 1, prefix_buf[:alt_prefix_len])
 			}
 		}
 		if lit_n >= 2 {
@@ -289,8 +293,12 @@ _extract_regex_term :: proc(
 	d: ^Fuzz_Dict,
 	term: regex.Term,
 	quant_depth: int,
+	depth: int,
 	prefix: []u8,
 ) {
+	if depth > _MAX_REGEX_WALK_DEPTH {
+		return
+	}
 	#partial switch t in term {
 	case ^regex.Quantifier:
 		if t == nil {
@@ -300,41 +308,41 @@ _extract_regex_term :: proc(
 		if is_star_plus {
 			// Case 1: Already inside an outer quantifier -> nested quantifier!
 			if quant_depth > 0 {
-				if ch, ok := _regex_sample_char(t.body); ok {
+				if ch, ok := _regex_sample_char(t.body, 0); ok {
 					_emit_redos_pumps(d, prefix, ch)
 				}
 			}
 			// Case 2: Outer quantifier directly wraps an inner quantifier or overlapping alternation.
-			if _regex_has_inner_backtracking(t.body) {
-				if ch, ok := _regex_sample_char(t.body); ok {
+			if _regex_has_inner_backtracking(t.body, 0) {
+				if ch, ok := _regex_sample_char(t.body, 0); ok {
 					_emit_redos_pumps(d, prefix, ch)
 				}
 			}
 			next_depth := quant_depth + 1
-			_extract_regex_term(d, t.body, next_depth, prefix)
+			_extract_regex_term(d, t.body, next_depth, depth + 1, prefix)
 		} else {
-			_extract_regex_term(d, t.body, quant_depth, prefix)
+			_extract_regex_term(d, t.body, quant_depth, depth + 1, prefix)
 		}
 	case ^regex.Capturing_Group:
 		if t != nil {
 			pbuf: [64]u8
 			plen := min(len(prefix), len(pbuf))
 			copy(pbuf[:plen], prefix[:plen])
-			_extract_regex_disjunction(d, &t.body, quant_depth, pbuf[:], &plen)
+			_extract_regex_disjunction(d, &t.body, quant_depth, depth + 1, pbuf[:], &plen)
 		}
 	case ^regex.Ignore_Group:
 		if t != nil {
 			pbuf: [64]u8
 			plen := min(len(prefix), len(pbuf))
 			copy(pbuf[:plen], prefix[:plen])
-			_extract_regex_disjunction(d, &t.body, quant_depth, pbuf[:], &plen)
+			_extract_regex_disjunction(d, &t.body, quant_depth, depth + 1, pbuf[:], &plen)
 		}
 	case ^regex.Look_Around_Assertion:
 		if t != nil {
 			pbuf: [64]u8
 			plen := min(len(prefix), len(pbuf))
 			copy(pbuf[:plen], prefix[:plen])
-			_extract_regex_disjunction(d, &t.body, quant_depth, pbuf[:], &plen)
+			_extract_regex_disjunction(d, &t.body, quant_depth, depth + 1, pbuf[:], &plen)
 		}
 	case ^regex.Character_Class:
 		if t != nil {
@@ -348,7 +356,10 @@ _extract_regex_term :: proc(
 }
 
 @(private = "file", require_results)
-_regex_has_inner_backtracking :: proc(term: regex.Term) -> bool {
+_regex_has_inner_backtracking :: proc(term: regex.Term, depth: int) -> bool {
+	if depth > _MAX_REGEX_WALK_DEPTH {
+		return false
+	}
 	#partial switch t in term {
 	case ^regex.Quantifier:
 		if t != nil && (t.max == regex.QUANTIFIER_UNBOUNDED || t.max >= 2) {
@@ -356,27 +367,27 @@ _regex_has_inner_backtracking :: proc(term: regex.Term) -> bool {
 		}
 	case ^regex.Capturing_Group:
 		if t != nil {
-			return _disjunction_has_backtracking(&t.body)
+			return _disjunction_has_backtracking(&t.body, depth + 1)
 		}
 	case ^regex.Ignore_Group:
 		if t != nil {
-			return _disjunction_has_backtracking(&t.body)
+			return _disjunction_has_backtracking(&t.body, depth + 1)
 		}
 	}
 	return false
 }
 
 @(private = "file", require_results)
-_disjunction_has_backtracking :: proc(disj: ^regex.Disjunction) -> bool {
-	if disj == nil {
+_disjunction_has_backtracking :: proc(disj: ^regex.Disjunction, depth: int) -> bool {
+	if disj == nil || depth > _MAX_REGEX_WALK_DEPTH {
 		return false
 	}
 	// Overlapping alternation inside a quantifier, e.g. `(a|aa)+`, `(a|ab)+`, `([a-z]|[a-z0-9])+`.
 	if len(disj.body) >= 2 {
-		c0, ok0 := _alt_sample_char(&disj.body[0])
+		c0, ok0 := _alt_sample_char(&disj.body[0], depth + 1)
 		if ok0 {
 			for i in 1 ..< len(disj.body) {
-				if ci, oki := _alt_sample_char(&disj.body[i]); oki && ci == c0 {
+				if ci, oki := _alt_sample_char(&disj.body[i], depth + 1); oki && ci == c0 {
 					return true
 				}
 			}
@@ -385,7 +396,7 @@ _disjunction_has_backtracking :: proc(disj: ^regex.Disjunction) -> bool {
 	// Nested quantifier or repeated adjacent ambiguous quantifiers inside a group.
 	for &alt in disj.body {
 		for term in alt.body {
-			if _regex_has_inner_backtracking(term) {
+			if _regex_has_inner_backtracking(term, depth + 1) {
 				return true
 			}
 		}
@@ -394,12 +405,12 @@ _disjunction_has_backtracking :: proc(disj: ^regex.Disjunction) -> bool {
 }
 
 @(private = "file", require_results)
-_alt_sample_char :: proc(alt: ^regex.Alternative) -> (u8, bool) {
-	if alt == nil {
+_alt_sample_char :: proc(alt: ^regex.Alternative, depth: int) -> (u8, bool) {
+	if alt == nil || depth > _MAX_REGEX_WALK_DEPTH {
 		return 0, false
 	}
 	for term in alt.body {
-		if ch, ok := _regex_sample_char(term); ok {
+		if ch, ok := _regex_sample_char(term, depth + 1); ok {
 			return ch, true
 		}
 	}
@@ -407,7 +418,10 @@ _alt_sample_char :: proc(alt: ^regex.Alternative) -> (u8, bool) {
 }
 
 @(private = "file", require_results)
-_regex_sample_char :: proc(term: regex.Term) -> (u8, bool) {
+_regex_sample_char :: proc(term: regex.Term, depth: int) -> (u8, bool) {
+	if depth > _MAX_REGEX_WALK_DEPTH {
+		return 0, false
+	}
 	#partial switch t in term {
 	case ^regex.Character:
 		if t != nil && t.value >= 0x20 && t.value < 0x7F {
@@ -436,15 +450,15 @@ _regex_sample_char :: proc(term: regex.Term) -> (u8, bool) {
 		return _char_class_sample_char(t)
 	case ^regex.Quantifier:
 		if t != nil {
-			return _regex_sample_char(t.body)
+			return _regex_sample_char(t.body, depth + 1)
 		}
 	case ^regex.Capturing_Group:
 		if t != nil && len(t.body.body) > 0 {
-			return _alt_sample_char(&t.body.body[0])
+			return _alt_sample_char(&t.body.body[0], depth + 1)
 		}
 	case ^regex.Ignore_Group:
 		if t != nil && len(t.body.body) > 0 {
-			return _alt_sample_char(&t.body.body[0])
+			return _alt_sample_char(&t.body.body[0], depth + 1)
 		}
 	}
 	return 0, false

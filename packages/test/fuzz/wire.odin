@@ -6,6 +6,7 @@ import "core:math"
 import "core:mem"
 import "core:strconv"
 import "core:strings"
+import "core:unicode/utf8"
 
 // Hard bounds protecting wire decoding against malformed or adversarial payloads.
 MAX_WIRE_DEPTH :: 32
@@ -529,7 +530,8 @@ _decode_value :: proc(r: ^_Wire_Reader, depth: int, allocator: mem.Allocator) ->
 		return out, true
 	case .Array, .Set:
 		cnt, cok := _read_u32_le(r)
-		if !cok || cnt > MAX_WIRE_ELEMS || int(cnt) > r.budget {
+		rem_bytes := len(r.data) - r.offset
+		if !cok || cnt > MAX_WIRE_ELEMS || int(cnt) > r.budget || int(cnt) > rem_bytes {
 			return {}, false
 		}
 		if cnt > 0 {
@@ -553,7 +555,8 @@ _decode_value :: proc(r: ^_Wire_Reader, depth: int, allocator: mem.Allocator) ->
 		return out, true
 	case .Object:
 		cnt, cok := _read_u32_le(r)
-		if !cok || cnt > MAX_WIRE_ELEMS || int(cnt) > r.budget {
+		rem_bytes := len(r.data) - r.offset
+		if !cok || cnt > MAX_WIRE_ELEMS || int(cnt) > r.budget || u64(cnt) * 5 > u64(rem_bytes) {
 			return {}, false
 		}
 		if cnt > 0 {
@@ -620,7 +623,8 @@ _decode_value :: proc(r: ^_Wire_Reader, depth: int, allocator: mem.Allocator) ->
 		return out, true
 	case .Map:
 		cnt, cok := _read_u32_le(r)
-		if !cok || cnt > MAX_WIRE_ELEMS || int(cnt) > r.budget {
+		rem_bytes := len(r.data) - r.offset
+		if !cok || cnt > MAX_WIRE_ELEMS || u64(cnt) * 2 > u64(r.budget) || u64(cnt) * 2 > u64(rem_bytes) {
 			return {}, false
 		}
 		if cnt > 0 {
@@ -765,30 +769,52 @@ wire_value_complexity :: proc(v: Wire_Value, depth: int = 0) -> u64 {
 _write_js_quoted_string :: proc(b: ^strings.Builder, s: string) {
 	strings.write_byte(b, '"')
 	hex := "0123456789abcdef"
-	for i in 0 ..< len(s) {
+	for i := 0; i < len(s); {
 		ch := s[i]
-		switch ch {
-		case '"':
-			strings.write_string(b, `\"`)
-		case '\\':
-			strings.write_string(b, `\\`)
-		case '\n':
-			strings.write_string(b, `\n`)
-		case '\r':
-			strings.write_string(b, `\r`)
-		case '\t':
-			strings.write_string(b, `\t`)
-		case 0:
-			strings.write_string(b, `\x00`)
-		case:
-			if ch < 0x20 || ch == 0x7F {
-				strings.write_string(b, `\x`)
-				strings.write_byte(b, hex[ch >> 4])
-				strings.write_byte(b, hex[ch & 0x0F])
-			} else {
-				strings.write_byte(b, ch)
+		if ch < 0x80 {
+			switch ch {
+			case '"':
+				strings.write_string(b, `\"`)
+			case '\\':
+				strings.write_string(b, `\\`)
+			case '\n':
+				strings.write_string(b, `\n`)
+			case '\r':
+				strings.write_string(b, `\r`)
+			case '\t':
+				strings.write_string(b, `\t`)
+			case 0:
+				strings.write_string(b, `\x00`)
+			case:
+				if ch < 0x20 || ch == 0x7F {
+					strings.write_string(b, `\x`)
+					strings.write_byte(b, hex[ch >> 4])
+					strings.write_byte(b, hex[ch & 0x0F])
+				} else {
+					strings.write_byte(b, ch)
+				}
 			}
+			i += 1
+			continue
 		}
+
+		r, width := utf8.decode_rune_in_string(s[i:])
+		if r == utf8.RUNE_ERROR && width == 1 {
+			// Escape invalid UTF-8 byte cleanly as \xHH.
+			strings.write_string(b, `\x`)
+			strings.write_byte(b, hex[ch >> 4])
+			strings.write_byte(b, hex[ch & 0x0F])
+			i += 1
+			continue
+		}
+		if r == 0x2028 {
+			strings.write_string(b, `\u2028`)
+		} else if r == 0x2029 {
+			strings.write_string(b, `\u2029`)
+		} else {
+			strings.write_string(b, s[i:i + width])
+		}
+		i += width
 	}
 	strings.write_byte(b, '"')
 }
@@ -889,7 +915,7 @@ _format_value_js :: proc(b: ^strings.Builder, v: Wire_Value, depth: int) {
 		strings.write_string(b, "])")
 	case .Date:
 		strings.write_string(b, "new Date(")
-		if math.is_nan(v.float_val) {
+		if math.is_nan(v.float_val) || math.is_inf(v.float_val, 0) {
 			strings.write_string(b, "NaN")
 		} else {
 			strings.write_string(b, strconv.write_float(num_buf[:], v.float_val, 'g', 17, 64))
@@ -899,17 +925,35 @@ _format_value_js :: proc(b: ^strings.Builder, v: Wire_Value, depth: int) {
 }
 
 // Format a Wire_Value argument list as a compact JS call argument tuple: `(arg0, arg1, ...)`.
+// When `has_rest` is true and the final argument is an Array, spreads its elements directly into the call list.
 @(require_results)
-wire_format_args_js :: proc(args: []Wire_Value, allocator: mem.Allocator) -> string {
+wire_format_args_js_ex :: proc(args: []Wire_Value, has_rest: bool, allocator: mem.Allocator) -> string {
 	b: strings.Builder
 	strings.builder_init_len_cap(&b, 0, 64, allocator)
 	strings.write_byte(&b, '(')
+	wrote := 0
 	for a, i in args {
-		if i > 0 {
+		if has_rest && i == len(args) - 1 && a.tag == .Array {
+			for elem in a.elems {
+				if wrote > 0 {
+					strings.write_string(&b, ", ")
+				}
+				_format_value_js(&b, elem, 0)
+				wrote += 1
+			}
+			continue
+		}
+		if wrote > 0 {
 			strings.write_string(&b, ", ")
 		}
 		_format_value_js(&b, a, 0)
+		wrote += 1
 	}
 	strings.write_byte(&b, ')')
 	return strings.to_string(b)
+}
+
+@(require_results)
+wire_format_args_js :: proc(args: []Wire_Value, allocator: mem.Allocator) -> string {
+	return wire_format_args_js_ex(args, false, allocator)
 }
