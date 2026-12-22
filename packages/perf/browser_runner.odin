@@ -28,63 +28,78 @@ _PERF_INIT_SCRIPT :: `(() => {
 		longtaskCount: 0,
 		longtaskMaxMs: 0,
 		tbtMs: 0,
+		_observers: [],
+		_flush: null,
+	};
+	const handlePaint = (entries) => {
+		for (const e of entries) {
+			if (e.name === "first-contentful-paint" && state.fcp === null) {
+				state.fcp = e.startTime;
+			}
+		}
+	};
+	const handleLcp = (entries) => {
+		if (entries.length > 0) {
+			state.lcp = entries[entries.length - 1].startTime;
+		}
+	};
+	const handleCls = (entries) => {
+		for (const e of entries) {
+			if (e.hadRecentInput) continue;
+			const gap = e.startTime - state._clsLastEntryTime;
+			const span = e.startTime - state._clsSessionStart;
+			if (state._clsSessionVal > 0 && gap < 1000 && span < 5000) {
+				state._clsSessionVal += e.value;
+			} else {
+				state._clsSessionVal = e.value;
+				state._clsSessionStart = e.startTime;
+			}
+			state._clsLastEntryTime = e.startTime;
+			if (state._clsSessionVal > state.cls) {
+				state.cls = state._clsSessionVal;
+			}
+		}
+	};
+	const handleLongtask = (entries) => {
+		for (const e of entries) {
+			state.longtaskCount += 1;
+			if (e.duration > state.longtaskMaxMs) state.longtaskMaxMs = e.duration;
+			if (e.duration > 50) state.tbtMs += (e.duration - 50);
+		}
+	};
+	const register = (type, handler) => {
+		try {
+			const obs = new PerformanceObserver((list) => handler(list.getEntries()));
+			obs.observe({ type, buffered: true });
+			state._observers.push({ obs, handler });
+		} catch {}
+	};
+	register("paint", handlePaint);
+	register("largest-contentful-paint", handleLcp);
+	register("layout-shift", handleCls);
+	register("longtask", handleLongtask);
+	state._flush = () => {
+		for (const item of state._observers) {
+			try {
+				const pending = item.obs.takeRecords();
+				if (pending && pending.length > 0) item.handler(pending);
+			} catch {}
+		}
 	};
 	window.__mimirPerf = state;
-	try {
-		new PerformanceObserver((list) => {
-			for (const e of list.getEntries()) {
-				if (e.name === "first-contentful-paint" && state.fcp === null) {
-					state.fcp = e.startTime;
-				}
-			}
-		}).observe({ type: "paint", buffered: true });
-	} catch {}
-	try {
-		new PerformanceObserver((list) => {
-			const entries = list.getEntries();
-			if (entries.length > 0) {
-				state.lcp = entries[entries.length - 1].startTime;
-			}
-		}).observe({ type: "largest-contentful-paint", buffered: true });
-	} catch {}
-	try {
-		new PerformanceObserver((list) => {
-			for (const e of list.getEntries()) {
-				if (e.hadRecentInput) continue;
-				const gap = e.startTime - state._clsLastEntryTime;
-				const span = e.startTime - state._clsSessionStart;
-				if (state._clsSessionVal > 0 && gap < 1000 && span < 5000) {
-					state._clsSessionVal += e.value;
-				} else {
-					state._clsSessionVal = e.value;
-					state._clsSessionStart = e.startTime;
-				}
-				state._clsLastEntryTime = e.startTime;
-				if (state._clsSessionVal > state.cls) {
-					state.cls = state._clsSessionVal;
-				}
-			}
-		}).observe({ type: "layout-shift", buffered: true });
-	} catch {}
-	try {
-		new PerformanceObserver((list) => {
-			for (const e of list.getEntries()) {
-				state.longtaskCount += 1;
-				if (e.duration > state.longtaskMaxMs) state.longtaskMaxMs = e.duration;
-				if (e.duration > 50) state.tbtMs += (e.duration - 50);
-			}
-		}).observe({ type: "longtask", buffered: true });
-	} catch {}
 })();`
 
 // Expression evaluated after Pass 1 flow completes to read Web Vitals + dev-server markers.
 @(private = "file")
 _PERF_COLLECT_EXPR :: `(() => {
 	const s = window.__mimirPerf || {};
+	if (typeof s._flush === "function") {
+		try { s._flush(); } catch {}
+	}
 	const nav = performance.getEntriesByType("navigation")[0];
-	const ttfb = nav ? Math.max(0, nav.responseStart - nav.requestStart) : null;
-	const dcl = nav ? Math.max(0, nav.domContentLoadedEventEnd - nav.startTime) : null;
-	const load = nav ? Math.max(0, nav.loadEventEnd - nav.startTime) : null;
+	const ttfb = (nav && nav.responseStart > 0) ? Math.max(0, nav.responseStart - nav.requestStart) : null;
+	const dcl = (nav && nav.domContentLoadedEventEnd > 0) ? Math.max(0, nav.domContentLoadedEventEnd - nav.startTime) : null;
+	const load = (nav && nav.loadEventEnd > 0) ? Math.max(0, nav.loadEventEnd - nav.startTime) : null;
 	let fcp = s.fcp;
 	if (fcp === null || fcp === undefined) {
 		const pe = performance.getEntriesByName("first-contentful-paint")[0];
@@ -244,6 +259,29 @@ _exec_flow_steps :: proc(
 		return "", true
 	}
 
+	eff_ignore_console := opts.ignore_console_errors
+	eff_ignore_network := opts.ignore_network_urls
+	merged_console: [dynamic]string
+	merged_network: [dynamic]string
+	defer delete(merged_console)
+	defer delete(merged_network)
+	if len(sc.ignore_console_errors) > 0 {
+		if mc, merr := make([dynamic]string, 0, len(opts.ignore_console_errors) + len(sc.ignore_console_errors), allocator); merr == .None {
+			merged_console = mc
+			for p in opts.ignore_console_errors { _, _ = append(&merged_console, p) }
+			for p in sc.ignore_console_errors { _, _ = append(&merged_console, p) }
+			eff_ignore_console = merged_console[:]
+		}
+	}
+	if len(sc.ignore_network_urls) > 0 {
+		if mn, merr := make([dynamic]string, 0, len(opts.ignore_network_urls) + len(sc.ignore_network_urls), allocator); merr == .None {
+			merged_network = mn
+			for p in opts.ignore_network_urls { _, _ = append(&merged_network, p) }
+			for p in sc.ignore_network_urls { _, _ = append(&merged_network, p) }
+			eff_ignore_network = merged_network[:]
+		}
+	}
+
 	hi := min(end_idx, len(sc.steps))
 	lo := max(0, start_idx)
 	for i := lo; i < hi; i += 1 {
@@ -256,8 +294,8 @@ _exec_flow_steps :: proc(
 			nav_to,
 			exp_to,
 			false,
-			opts.ignore_console_errors,
-			opts.ignore_network_urls,
+			eff_ignore_console,
+			eff_ignore_network,
 			allocator,
 		)
 		ok_step := sr.ok
@@ -394,8 +432,26 @@ _new_perf_session :: proc(
 	)
 }
 
-// Compute the 0-based split index between setup steps (run once) and loop steps (run per leak cycle).
+@(private = "package", require_results)
+_metric_delta :: proc "contextless" (before: f64, after: f64) -> f64 {
+	// Cross-origin navigation can swap renderer processes and reset cumulative counters.
+	if after < before {
+		return max(0.0, after)
+	}
+	return after - before
+}
+
 @(private = "file", require_results)
+_is_passive_step_kind :: proc "contextless" (k: runner.Step_Kind) -> bool {
+	#partial switch k {
+	case .Expect, .Wait, .Snapshot, .Screenshot, .Get_Cookies, .Tabs:
+		return true
+	}
+	return false
+}
+
+// Compute the 0-based split index between setup steps (run once) and loop steps (run per leak cycle).
+@(private = "package", require_results)
 _compute_leak_loop_start :: proc "contextless" (sc: ^runner.Scenario, mode: Browser_Leak_Mode, from_step_1based: int) -> int {
 	if sc == nil || len(sc.steps) == 0 {
 		return 0
@@ -425,6 +481,18 @@ _compute_leak_loop_start :: proc "contextless" (sc: ^runner.Scenario, mode: Brow
 		}
 		// If all steps were setup/goto, loop the full flow.
 		if idx >= len(sc.steps) {
+			return 0
+		}
+		// If all remaining steps are passive/non-mutating (e.g. goto + expect/wait/screenshot),
+		// fall back to looping the full flow so navigation/render leaks are exercised.
+		all_passive := true
+		for j in idx ..< len(sc.steps) {
+			if !_is_passive_step_kind(sc.steps[j].kind) {
+				all_passive = false
+				break
+			}
+		}
+		if all_passive {
 			return 0
 		}
 		return idx
@@ -495,7 +563,16 @@ run_browser_perf :: proc(
 	} else {
 		target_name = strings.clone(opts.url, allocator)
 	}
-	base_url := opts.base_url_override if len(opts.base_url_override) > 0 else (sc.base_url if has_sc else opts.url)
+	base_url := opts.base_url_override
+	if len(base_url) == 0 {
+		if has_sc && len(sc.base_url) > 0 && sc.base_url != "auto" {
+			base_url = sc.base_url
+		} else if len(opts.default_base_url) > 0 {
+			base_url = opts.default_base_url
+		} else {
+			base_url = opts.url
+		}
+	}
 
 	// Launch one shared headless Chrome process; each pass/run uses its own isolated BrowserContext.
 	br, launch_detail, b_err := driver.browser_launch(opts.browser_opts, allocator)
@@ -610,12 +687,12 @@ run_browser_perf :: proc(
 			delete(dh, allocator)
 		}
 
-		lc_delta := max(0.0, after.layout_count - before.layout_count)
-		ld_ms := max(0.0, (after.layout_duration - before.layout_duration) * 1000.0)
-		rc_delta := max(0.0, after.recalc_style_count - before.recalc_style_count)
-		rd_ms := max(0.0, (after.recalc_style_duration - before.recalc_style_duration) * 1000.0)
-		sd_ms := max(0.0, (after.script_duration - before.script_duration) * 1000.0)
-		td_ms := max(0.0, (after.task_duration - before.task_duration) * 1000.0)
+		lc_delta := _metric_delta(before.layout_count, after.layout_count)
+		ld_ms := _metric_delta(before.layout_duration, after.layout_duration) * 1000.0
+		rc_delta := _metric_delta(before.recalc_style_count, after.recalc_style_count)
+		rd_ms := _metric_delta(before.recalc_style_duration, after.recalc_style_duration) * 1000.0
+		sd_ms := _metric_delta(before.script_duration, after.script_duration) * 1000.0
+		td_ms := _metric_delta(before.task_duration, after.task_duration) * 1000.0
 
 		last_metrics = Browser_Metrics_Delta{
 			layout_count             = lc_delta,
@@ -648,9 +725,18 @@ run_browser_perf :: proc(
 	// =========================================================================
 	has_cpu := false
 	cpu_sum: CPU_Profile_Summary
+	has_fatal := false
 	if opts.cpu {
 		sess, serr := _new_perf_session(br, opts, sc_ptr, allocator)
-		if serr == .None {
+		if serr != .None {
+			has_fatal = true
+			_, _ = append(&diags, Perf_Diag{
+				code     = DIAG_X_PERF_BROWSER_ERROR,
+				severity = .Error,
+				target   = strings.clone(target_name, allocator),
+				message  = fmt.aprintf("CPU profiling pass failed to create browser session (%s)", driver.driver_error_code(serr), allocator = allocator),
+			})
+		} else {
 			defer driver.session_close(sess)
 			c1, _ := cdp.call(sess.cdp, sess.session_id, "Profiler.enable", "{}", 5000, allocator)
 			cdp.call_result_destroy(&c1)
@@ -669,23 +755,51 @@ run_browser_perf :: proc(
 				opts,
 				allocator,
 			)
-			delete(step_err, allocator)
 
 			stop_cr, stop_err := cdp.call(sess.cdp, sess.session_id, "Profiler.stop", "{}", 15_000, allocator)
 			defer cdp.call_result_destroy(&stop_cr)
 			c4, _ := cdp.call(sess.cdp, sess.session_id, "Profiler.disable", "{}", 5000, allocator)
 			cdp.call_result_destroy(&c4)
 
-			if step_ok && stop_err == .None && len(stop_cr.raw_frame) > 0 {
-				a: arena.Arena
-				if arena.init(&a, {mode = .Growing_VM, reserve_size = 16 * mem.Megabyte, commit_size = 128 * mem.Kilobyte}) == nil {
-					defer arena.destroy(&a)
-					if res_obj, rok := cdp.parse_result_object(&a, stop_cr.raw_frame); rok {
-						top_n := opts.top_n if opts.top_n > 0 else 5
-						if parsed, pok := parse_cpu_profile_object(res_obj, top_n, "", nil, allocator); pok {
-							has_cpu = true
-							cpu_sum = parsed
+			if !step_ok {
+				has_fatal = true
+				_, _ = append(&diags, Perf_Diag{
+					code     = DIAG_X_PERF_BROWSER_ERROR,
+					severity = .Error,
+					target   = strings.clone(target_name, allocator),
+					message  = fmt.aprintf("CPU profiling pass failed: %s", step_err, allocator = allocator),
+				})
+				delete(step_err, allocator)
+			} else {
+				delete(step_err, allocator)
+				if stop_err != .None || len(stop_cr.raw_frame) == 0 {
+					has_fatal = true
+					_, _ = append(&diags, Perf_Diag{
+						code     = DIAG_X_PERF_BROWSER_ERROR,
+						severity = .Error,
+						target   = strings.clone(target_name, allocator),
+						message  = strings.clone("CPU profiling pass failed: Profiler.stop returned an error", allocator),
+					})
+				} else {
+					a: arena.Arena
+					if arena.init(&a, {mode = .Growing_VM, reserve_size = 16 * mem.Megabyte, commit_size = 128 * mem.Kilobyte}) == nil {
+						defer arena.destroy(&a)
+						if res_obj, rok := cdp.parse_result_object(&a, stop_cr.raw_frame); rok {
+							top_n := opts.top_n if opts.top_n > 0 else 5
+							if parsed, pok := parse_cpu_profile_object(res_obj, top_n, "", nil, allocator); pok {
+								has_cpu = true
+								cpu_sum = parsed
+							}
 						}
+					}
+					if !has_cpu {
+						has_fatal = true
+						_, _ = append(&diags, Perf_Diag{
+							code     = DIAG_X_PERF_BROWSER_ERROR,
+							severity = .Error,
+							target   = strings.clone(target_name, allocator),
+							message  = strings.clone("CPU profiling pass failed: could not parse V8 CPUProfile", allocator),
+						})
 					}
 				}
 			}
@@ -696,7 +810,6 @@ run_browser_perf :: proc(
 	// Pass 3: Optional DOM, EventListener & JS Heap Leak Loop (--leak)
 	// =========================================================================
 	leak_res: Browser_Leak_Result
-	has_fatal := false
 
 	if opts.leak {
 		cycles := opts.leak_cycles if opts.leak_cycles > 0 else 8

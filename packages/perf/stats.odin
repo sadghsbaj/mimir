@@ -182,19 +182,13 @@ ols_regression :: proc "contextless" (ys: []f64) -> OLS_Result {
 
 	t_stat := 0.0
 	if n > 2 {
-		if sse <= 1e-15 {
-			// Exact linear fit: give large finite t-statistic preserving sign of slope.
-			if slope > 0.0 {
-				t_stat = 1e6
-			} else if slope < 0.0 {
-				t_stat = -1e6
-			}
-		} else {
-			s2 := sse / f64(n - 2)
-			se_slope := math.sqrt(s2 / sxx)
-			if se_slope > 1e-15 {
-				t_stat = slope / se_slope
-			}
+		s2 := sse / f64(n - 2) if sse > 0.0 else 0.0
+		se_slope := math.sqrt(s2 / sxx) if s2 > 0.0 else 0.0
+		if se_slope > 1e-15 {
+			t_stat = slope / se_slope
+		} else if math.abs(slope) > 1e-15 {
+			// Exact or near-exact linear fit: give large finite t-statistic preserving sign of slope.
+			t_stat = 1e6 if slope > 0.0 else -1e6
 		}
 	}
 
@@ -328,13 +322,28 @@ mann_whitney_u :: proc(
 		p_value = clamp(p_value, 0.0, 1.0)
 	}
 
+	zero_base_regression := math.abs(base_p50) <= 1e-12 && curr_p50 > 1e-12
 	thresh := max(0.0, _finite_or_zero(threshold_pct))
 	verdict := MWU_Verdict.Noise
 	if p_value < 0.05 {
-		if delta_pct <= -thresh {
-			verdict = .Faster
-		} else if delta_pct >= thresh {
+		if zero_base_regression {
 			verdict = .Slower
+		} else if thresh == 0.0 {
+			if delta_pct < 0.0 {
+				verdict = .Faster
+			} else if delta_pct > 0.0 {
+				verdict = .Slower
+			} else if z_score > 0.0 {
+				verdict = .Faster
+			} else if z_score < 0.0 {
+				verdict = .Slower
+			}
+		} else {
+			if delta_pct <= -thresh {
+				verdict = .Faster
+			} else if delta_pct >= thresh {
+				verdict = .Slower
+			}
 		}
 	}
 

@@ -55,6 +55,13 @@ _is_special_v8_frame :: proc "contextless" (fn_name: string) -> bool {
 }
 
 @(private = "file", require_results)
+_is_profiler_overhead_url :: proc(url: string) -> bool {
+	return url == "node:inspector" ||
+		strings.has_prefix(url, "node:inspector/") ||
+		strings.has_prefix(url, "node:internal/inspector")
+}
+
+@(private = "file", require_results)
 _is_excluded_url :: proc(url: string, exclude_url: string) -> bool {
 	if len(exclude_url) == 0 || len(url) == 0 {
 		return false
@@ -297,6 +304,19 @@ parse_cpu_profile_object :: proc(
 
 	samples_arr, has_samples := json.object_get_array(prof_obj, "samples")
 	deltas_arr, has_deltas := json.object_get_array(prof_obj, "timeDeltas")
+	start_time, has_start := json.object_get_number(prof_obj, "startTime")
+	end_time, has_end := json.object_get_number(prof_obj, "endTime")
+	use_cdp_alignment := has_start && has_end && has_deltas
+
+	last_ts := start_time
+	if use_cdp_alignment && has_samples {
+		n_deltas := min(len(samples_arr), len(deltas_arr))
+		for k in 0 ..< n_deltas {
+			if d, dok := json.value_number(&deltas_arr[k]); dok {
+				last_ts += d
+			}
+		}
+	}
 
 	accums, aerr := make(map[string]_Frame_Accum, 64, allocator)
 	if aerr != .None {
@@ -321,8 +341,24 @@ parse_cpu_profile_object :: proc(
 			if !sok {
 				continue
 			}
+			// Per CDP Profiler.Profile spec: timeDeltas[0] = t[0] - startTime,
+			// timeDeltas[i] = t[i] - t[i-1], so sample i covers timeDeltas[i+1]
+			// (for i < n-1) and max(0, endTime - last_ts) for the last sample.
+			// Fall back to direct indexing when startTime/endTime are absent.
 			dt := 100.0
-			if has_deltas && sidx < len(deltas_arr) {
+			if use_cdp_alignment {
+				if sidx + 1 < len(deltas_arr) {
+					if d, dok := json.value_number(&deltas_arr[sidx + 1]); dok {
+						dt = max(0.0, d)
+					} else {
+						dt = 0.0
+					}
+				} else if sidx == len(samples_arr) - 1 {
+					dt = max(0.0, end_time - last_ts)
+				} else {
+					dt = 0.0
+				}
+			} else if has_deltas && sidx < len(deltas_arr) {
 				if d, dok := json.value_number(&deltas_arr[sidx]); dok {
 					dt = max(0.0, d)
 				}
@@ -335,12 +371,12 @@ parse_cpu_profile_object :: proc(
 			}
 			leaf := &nodes[leaf_idx]
 
-			// Categorize V8 special frames on leaf.
+			// Categorize V8 special frames and node:inspector profiler overhead on leaf.
 			if leaf.function_name == "(garbage collector)" {
 				gc_us += dt
 			} else if leaf.function_name == "(idle)" {
 				idle_us += dt
-			} else if leaf.function_name == "(program)" {
+			} else if leaf.function_name == "(program)" || _is_profiler_overhead_url(leaf.url) {
 				program_us += dt
 			} else if leaf.function_name != "(root)" && !_is_excluded_url(leaf.url, exclude_url) {
 				if existing, has_ex := accums[leaf.frame_key]; has_ex {
@@ -364,7 +400,9 @@ parse_cpu_profile_object :: proc(
 			depth := 0
 			for cur >= 0 && depth < 1024 {
 				node := &nodes[cur]
-				if !_is_special_v8_frame(node.function_name) && !_is_excluded_url(node.url, exclude_url) {
+				if !_is_special_v8_frame(node.function_name) &&
+				   !_is_profiler_overhead_url(node.url) &&
+				   !_is_excluded_url(node.url, exclude_url) {
 					if _, already := seen_in_sample[node.frame_key]; !already {
 						seen_in_sample[node.frame_key] = {}
 						if existing, has_ex := accums[node.frame_key]; has_ex {
@@ -557,7 +595,7 @@ _walk_heap_node :: proc(
 				col_0based = int(cl)
 			}
 		}
-		if !_is_special_v8_frame(fn_name) && !_is_excluded_url(url, exclude_url) {
+		if !_is_special_v8_frame(fn_name) && !_is_profiler_overhead_url(url) && !_is_excluded_url(url, exclude_url) {
 			total_bytes^ += self_size
 			key := _make_frame_key(key_arena, fn_name, url, line_1based)
 			if existing, has_ex := accums[key]; has_ex {

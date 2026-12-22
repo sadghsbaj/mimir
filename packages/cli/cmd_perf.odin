@@ -136,7 +136,7 @@ _cmd_perf_run :: proc(
 	args_json := ""
 	clone_args := false
 	iterations := 0
-	warmup_ms := 250
+	warmup_ms := -1
 	time_ms := 500
 	cpu_ms := 500
 	alloc_ms := 300
@@ -289,7 +289,7 @@ _cmd_perf_run :: proc(
 			msg := _store_err_message(lerr, compare_name, allocator)
 			_emit_perf_error(io_ctx, json_mode, _store_err_code(lerr), msg)
 			delete(msg, allocator)
-			return .Usage_Or_Config
+			return .Usage_Or_Config if (lerr == .Not_Found || lerr == .Invalid_Name) else .IO_Error
 		}
 		base_snap = loaded
 		has_base = true
@@ -330,7 +330,7 @@ _cmd_perf_run :: proc(
 
 	exit_code := Exit_Code.Ok if rep.ok else .Diag_Error
 
-	// Save and/or compare records when requested.
+	// Compare BEFORE saving so failing/regressing/leaking runs NEVER overwrite baselines.
 	if len(save_name) > 0 || has_base {
 		recs := perf.node_report_to_baseline_records(&rep, allocator)
 		defer {
@@ -338,30 +338,6 @@ _cmd_perf_run :: proc(
 				perf.baseline_record_destroy(&r, allocator)
 			}
 			delete(recs, allocator)
-		}
-
-		if len(save_name) > 0 && len(recs) > 0 {
-			sha := _best_effort_git_sha(cfg.project_root, allocator)
-			defer delete(sha, allocator)
-			serr := perf.store_save_baseline(cfg.project_root, cache_rel, save_name, "node", sha, rep.node_version, recs, allocator)
-			if serr != .None {
-				msg := _store_err_message(serr, save_name, allocator)
-				_emit_perf_error(io_ctx, json_mode, _store_err_code(serr), msg)
-				delete(msg, allocator)
-				return .IO_Error
-			}
-			if json_mode {
-				_ = _write_str(io_ctx.stdout, `{"type":"perf_saved","name":`)
-				_ = _write_json_string(io_ctx.stdout, save_name)
-				s := fmt.aprintf(`,"records":%d`, len(recs), allocator = allocator)
-				_ = _write_str(io_ctx.stdout, s)
-				_ = _write_str(io_ctx.stdout, "}\n")
-				delete(s, allocator)
-			} else {
-				s := fmt.aprintf("saved baseline '%s' (%d record(s))\n", save_name, len(recs), allocator = allocator)
-				_ = _write_str(io_ctx.stdout, s)
-				delete(s, allocator)
-			}
 		}
 
 		if has_base {
@@ -396,6 +372,30 @@ _cmd_perf_run :: proc(
 				if fail_on_regression {
 					exit_code = .Diag_Error
 				}
+			}
+		}
+
+		if len(save_name) > 0 && exit_code == .Ok && len(recs) > 0 {
+			sha := _best_effort_git_sha(cfg.project_root, allocator)
+			defer delete(sha, allocator)
+			serr := perf.store_save_baseline(cfg.project_root, cache_rel, save_name, "node", sha, rep.node_version, recs, allocator)
+			if serr != .None {
+				msg := _store_err_message(serr, save_name, allocator)
+				_emit_perf_error(io_ctx, json_mode, _store_err_code(serr), msg)
+				delete(msg, allocator)
+				return .IO_Error
+			}
+			if json_mode {
+				_ = _write_str(io_ctx.stdout, `{"type":"perf_saved","name":`)
+				_ = _write_json_string(io_ctx.stdout, save_name)
+				s := fmt.aprintf(`,"records":%d`, len(recs), allocator = allocator)
+				_ = _write_str(io_ctx.stdout, s)
+				_ = _write_str(io_ctx.stdout, "}\n")
+				delete(s, allocator)
+			} else {
+				s := fmt.aprintf("saved baseline '%s' (%d record(s))\n", save_name, len(recs), allocator = allocator)
+				_ = _write_str(io_ctx.stdout, s)
+				delete(s, allocator)
 			}
 		}
 	}
@@ -561,7 +561,7 @@ _cmd_perf_e2e :: proc(
 	}
 
 	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	cfg, _, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	cfg, has_disk_cfg, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
 	if cfg_code != .Ok {
 		return cfg_code
 	}
@@ -570,8 +570,17 @@ _cmd_perf_e2e :: proc(
 	e2e_cfg := cfg.test.e2e
 	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 
-	if len(scenario_arg) == 0 && !has_url && len(e2e_cfg.start_command) == 0 {
+	if len(scenario_arg) == 0 && !has_url && len(e2e_cfg.start_command) == 0 && (!has_disk_cfg || len(e2e_cfg.url) == 0) {
 		_emit_perf_error(io_ctx, json_mode, "X19201", "error: 'perf e2e' requires a .e2e.toml scenario or '--url <url>'")
+		return .Usage_Or_Config
+	}
+
+	eff_url := cli_url if has_url else e2e_cfg.url
+	eff_url_is_template := eff_url == "auto" || strings.contains(eff_url, "{port}")
+	if eff_url_is_template && len(e2e_cfg.start_command) == 0 {
+		msg := fmt.aprintf("E[X19201] url '%s' requires [test.e2e].start_command in mimir.toml", eff_url, allocator = allocator)
+		_emit_perf_error(io_ctx, json_mode, "X19201", msg)
+		delete(msg, allocator)
 		return .Usage_Or_Config
 	}
 
@@ -606,7 +615,7 @@ _cmd_perf_e2e :: proc(
 			msg := _store_err_message(lerr, compare_name, allocator)
 			_emit_perf_error(io_ctx, json_mode, _store_err_code(lerr), msg)
 			delete(msg, allocator)
-			return .Usage_Or_Config
+			return .Usage_Or_Config if (lerr == .Not_Found || lerr == .Invalid_Name) else .IO_Error
 		}
 		base_snap = loaded
 		has_base = true
@@ -631,7 +640,6 @@ _cmd_perf_e2e :: proc(
 	defer delete(browser_bin, allocator)
 
 	// Optional managed dev server from `[test.e2e]` when `--url` is absent or template.
-	eff_url := cli_url if has_url else e2e_cfg.url
 	cli_url_is_template := has_url && (cli_url == "auto" || strings.contains(cli_url, "{port}"))
 	dev_srv: ^bproc.Dev_Server
 	if len(e2e_cfg.start_command) > 0 && (!has_url || cli_url_is_template) {
@@ -677,11 +685,12 @@ _cmd_perf_e2e :: proc(
 
 	res := perf.run_browser_perf(
 		perf.Browser_Perf_Options{
-			workspace_root = cfg.project_root,
-			cache_dir      = cache_rel,
-			url            = resolved_url if len(resolved_scenario) == 0 else "",
-			scenario_path  = resolved_scenario,
+			workspace_root    = cfg.project_root,
+			cache_dir         = cache_rel,
+			url               = resolved_url if len(resolved_scenario) == 0 else "",
+			scenario_path     = resolved_scenario,
 			base_url_override = resolved_url if (has_url || dev_srv != nil) else "",
+			default_base_url  = resolved_url if len(resolved_url) > 0 else "",
 			browser_opts   = bproc.Chrome_Options{
 				browser_path       = browser_bin,
 				sandbox            = _map_no_sandbox_to_proc_mode(eff_no_sandbox),
@@ -719,31 +728,11 @@ _cmd_perf_e2e :: proc(
 
 	exit_code := Exit_Code.Ok if res.ok else .Diag_Error
 
+	// Compare BEFORE saving so failing/regressing/leaking runs NEVER overwrite baselines.
 	if (len(save_name) > 0 || has_base) && len(res.duration_ms_arr) > 0 {
 		rec := perf.browser_result_to_baseline_record(&res, allocator)
 		defer perf.baseline_record_destroy(&rec, allocator)
 		recs := [1]perf.Baseline_Record{rec}
-
-		if len(save_name) > 0 {
-			sha := _best_effort_git_sha(cfg.project_root, allocator)
-			defer delete(sha, allocator)
-			serr := perf.store_save_baseline(cfg.project_root, cache_rel, save_name, "e2e", sha, "", recs[:], allocator)
-			if serr != .None {
-				msg := _store_err_message(serr, save_name, allocator)
-				_emit_perf_error(io_ctx, json_mode, _store_err_code(serr), msg)
-				delete(msg, allocator)
-				return .IO_Error
-			}
-			if json_mode {
-				_ = _write_str(io_ctx.stdout, `{"type":"perf_saved","name":`)
-				_ = _write_json_string(io_ctx.stdout, save_name)
-				_ = _write_str(io_ctx.stdout, `,"records":1}` + "\n")
-			} else {
-				s := fmt.aprintf("saved baseline '%s' (1 record)\n", save_name, allocator = allocator)
-				_ = _write_str(io_ctx.stdout, s)
-				delete(s, allocator)
-			}
-		}
 
 		if has_base {
 			cmp := perf.compare_against_baseline(&base_snap, recs[:], threshold_pct, allocator)
@@ -777,6 +766,27 @@ _cmd_perf_e2e :: proc(
 				if fail_on_regression {
 					exit_code = .Diag_Error
 				}
+			}
+		}
+
+		if len(save_name) > 0 && exit_code == .Ok {
+			sha := _best_effort_git_sha(cfg.project_root, allocator)
+			defer delete(sha, allocator)
+			serr := perf.store_save_baseline(cfg.project_root, cache_rel, save_name, "e2e", sha, "", recs[:], allocator)
+			if serr != .None {
+				msg := _store_err_message(serr, save_name, allocator)
+				_emit_perf_error(io_ctx, json_mode, _store_err_code(serr), msg)
+				delete(msg, allocator)
+				return .IO_Error
+			}
+			if json_mode {
+				_ = _write_str(io_ctx.stdout, `{"type":"perf_saved","name":`)
+				_ = _write_json_string(io_ctx.stdout, save_name)
+				_ = _write_str(io_ctx.stdout, `,"records":1}` + "\n")
+			} else {
+				s := fmt.aprintf("saved baseline '%s' (1 record)\n", save_name, allocator = allocator)
+				_ = _write_str(io_ctx.stdout, s)
+				delete(s, allocator)
 			}
 		}
 	}

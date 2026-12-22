@@ -223,7 +223,7 @@ Node_Run_Options :: struct {
 	args_json:      string,
 	clone_args:     bool,
 	iterations:     int, // 0 = adaptive (>= 30 samples)
-	warmup_ms:      int, // default 250
+	warmup_ms:      int, // < 0 = unset (use desc.warmupMs or default 250); 0 = skip warmup
 	time_ms:        int, // default 500
 	cpu_ms:         int, // default 500
 	alloc_ms:       int, // default 300
@@ -330,6 +330,7 @@ Browser_Perf_Options :: struct {
 	url:                   string,
 	scenario_path:         string,
 	base_url_override:     string,
+	default_base_url:      string,
 	browser_opts:          bproc.Chrome_Options,
 	viewport:              string,
 	runs:                  int, // default 1

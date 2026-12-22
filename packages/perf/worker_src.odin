@@ -345,7 +345,9 @@ async function handleRunTarget(req) {
 	}
 	const cloneArgs = !!req.clone_args;
 
-	const warmupMs = req.warmup_ms > 0 ? req.warmup_ms : (typeof desc.warmupMs === "number" && desc.warmupMs > 0 ? desc.warmupMs : 250);
+	const warmupMs = (typeof req.warmup_ms === "number" && req.warmup_ms >= 0)
+		? Math.floor(req.warmup_ms)
+		: (typeof desc.warmupMs === "number" && desc.warmupMs >= 0 ? Math.floor(desc.warmupMs) : 250);
 	const timeMs = req.time_ms > 0 ? req.time_ms : 500;
 	const cpuMs = req.cpu_ms > 0 ? req.cpu_ms : 500;
 	const allocMs = req.alloc_ms > 0 ? req.alloc_ms : 300;
@@ -383,18 +385,20 @@ async function handleRunTarget(req) {
 		// =====================================================================
 		// Phase A: Pure Timing (ZERO inspector.Session connected!)
 		// =====================================================================
-		const minWarmupCalls = isAsync ? 5 : 20;
-		const warmupStart = process.hrtime.bigint();
-		const warmupBudgetNs = BigInt(warmupMs) * 1_000_000n;
-		let warmupCalls = 1;
-		while (warmupCalls < minWarmupCalls || (process.hrtime.bigint() - warmupStart) < warmupBudgetNs) {
-			if (isAsync) {
-				globalThis.__mimirBlackhole = await invokeOnce();
-			} else {
-				globalThis.__mimirBlackhole = invokeOnce();
+		if (warmupMs > 0) {
+			const minWarmupCalls = isAsync ? 5 : 20;
+			const warmupStart = process.hrtime.bigint();
+			const warmupBudgetNs = BigInt(warmupMs) * 1_000_000n;
+			let warmupCalls = 1;
+			while (warmupCalls < minWarmupCalls || (process.hrtime.bigint() - warmupStart) < warmupBudgetNs) {
+				if (isAsync) {
+					globalThis.__mimirBlackhole = await invokeOnce();
+				} else {
+					globalThis.__mimirBlackhole = invokeOnce();
+				}
+				warmupCalls++;
+				if (warmupCalls >= 2_000_000) break;
 			}
-			warmupCalls++;
-			if (warmupCalls >= 2_000_000) break;
 		}
 
 		// Adaptive batch calibration: target >= 2ms per batch (clamped 1..1_000_000).
@@ -568,7 +572,8 @@ async function handleRunTarget(req) {
 				if (c >= 2) {
 					const m = process.memoryUsage();
 					leakHeapSeries.push(m.heapUsed);
-					leakExternalSeries.push((m.external || 0) + (m.arrayBuffers || 0));
+					// process.memoryUsage().external already includes arrayBuffers in Node/V8.
+					leakExternalSeries.push(m.external || 0);
 				}
 			}
 		}

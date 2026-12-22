@@ -12,6 +12,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import bproc "mimir_browser:proc"
+import runner "mimir_browser:runner"
 
 // =============================================================================
 // 1. Statistics Unit Tests (`stats.odin`)
@@ -129,6 +130,45 @@ test_mann_whitney_u_verdicts_ties_and_insufficient :: proc(t: ^testing.T) {
 	testing.expect(t, r_tie_shift.p_value < 0.01)
 }
 
+@(test)
+test_stats_edge_cases_ols_zero_se_and_mwu_threshold_zero_and_zero_base :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. OLS regression with se_slope <= 1e-15 and |slope| > 1e-15 must produce +/-1e6, not 0.0.
+	pos_near := [8]f64{0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0 + 1e-15}
+	r_pos := ols_regression(pos_near[:])
+	testing.expect(t, r_pos.slope > 0.5)
+	testing.expect(t, r_pos.t_stat >= 1e5)
+
+	neg_near := [8]f64{7.0 + 1e-15, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0}
+	r_neg := ols_regression(neg_near[:])
+	testing.expect(t, r_neg.slope < -0.5)
+	testing.expect(t, r_neg.t_stat <= -1e5)
+
+	// 2. MWU with threshold == 0.0 and delta_pct == 0.0 on a tail regression MUST be .Slower, NEVER .Faster!
+	base_tail := [10]f64{100, 100, 100, 100, 100, 100, 100, 100, 100, 100}
+	curr_tail_slow := [10]f64{100, 100, 100, 100, 100, 100, 500, 500, 500, 500}
+	r_tail_slow := mann_whitney_u(base_tail[:], curr_tail_slow[:], 0.0, alloc)
+	testing.expect_value(t, r_tail_slow.delta_pct, 0.0)
+	testing.expect(t, r_tail_slow.p_value < 0.05)
+	testing.expect(t, r_tail_slow.z_score < 0.0)
+	testing.expect_value(t, r_tail_slow.verdict, MWU_Verdict.Slower)
+
+	// And the symmetric tail improvement with threshold == 0.0 MUST be .Faster.
+	r_tail_fast := mann_whitney_u(curr_tail_slow[:], base_tail[:], 0.0, alloc)
+	testing.expect_value(t, r_tail_fast.delta_pct, 0.0)
+	testing.expect(t, r_tail_fast.p_value < 0.05)
+	testing.expect(t, r_tail_fast.z_score > 0.0)
+	testing.expect_value(t, r_tail_fast.verdict, MWU_Verdict.Faster)
+
+	// 3. base_p50 == 0 && curr_p50 > 0 MUST be treated as .Slower regardless of threshold_pct.
+	zero_base := [10]f64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	pos_curr := [10]f64{5, 5, 5, 5, 5, 5, 5, 5, 5, 5}
+	r_zero := mann_whitney_u(zero_base[:], pos_curr[:], 500.0, alloc)
+	testing.expect(t, r_zero.p_value < 0.05)
+	testing.expect_value(t, r_zero.verdict, MWU_Verdict.Slower)
+}
+
 // =============================================================================
 // 2. V8 CPU & Sampling Heap Profile + SourceMap Tests (`v8_profile.odin`)
 // =============================================================================
@@ -184,6 +224,48 @@ test_v8_cpu_profile_recursion_dedup_special_frames_and_sourcemap :: proc(t: ^tes
 		testing.expect(t, h.remapped)
 		testing.expect_value(t, h.file, "/app/src/math.ts")
 		testing.expect_value(t, h.line, 15)
+	}
+}
+
+@(test)
+test_v8_cpu_profile_cdp_timedelta_alignment_and_inspector_exclusion :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// CDP spec: timeDeltas[0] = t[0] - startTime (5000us startup latency BEFORE first sample!).
+	// startTime=1000, endTime=10000:
+	//   t[0] = 6000 -> samples[0] (firstFn) covers timeDeltas[1] = 1000us
+	//   t[1] = 7000 -> samples[1] (secondFn) covers timeDeltas[2] = 500us
+	//   t[2] = 7500 -> samples[2] (node:inspector) covers endTime - 7500 = 2500us
+	// Total sample time = 1000 + 500 + 2500 = 4000us.
+	// Startup latency (5000us) MUST NOT be credited to firstFn!
+	// node:inspector MUST be excluded from user hotspots and attributed to program_pct!
+	cpu_json := `{
+		"startTime": 1000,
+		"endTime": 10000,
+		"nodes": [
+			{"id": 1, "callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": [2, 3, 4]},
+			{"id": 2, "callFrame": {"functionName": "firstFn", "url": "file:///app/a.js", "lineNumber": 9, "columnNumber": 0}, "children": []},
+			{"id": 3, "callFrame": {"functionName": "secondFn", "url": "file:///app/a.js", "lineNumber": 19, "columnNumber": 0}, "children": []},
+			{"id": 4, "callFrame": {"functionName": "post", "url": "node:inspector", "lineNumber": 100, "columnNumber": 0}, "children": []}
+		],
+		"samples": [2, 3, 4],
+		"timeDeltas": [5000, 1000, 500]
+	}`
+
+	summary, ok := parse_cpu_profile_json(cpu_json, 5, "", nil, alloc)
+	defer cpu_profile_summary_destroy(&summary)
+	testing.expect(t, ok)
+
+	testing.expect(t, math.abs(summary.total_us - 4000.0) < 1e-6)
+	testing.expect(t, math.abs(summary.program_pct - 62.5) < 1e-6)
+	testing.expect_value(t, len(summary.hotspots), 2)
+	if len(summary.hotspots) == 2 {
+		testing.expect_value(t, summary.hotspots[0].function_name, "firstFn")
+		testing.expect(t, math.abs(summary.hotspots[0].self_us - 1000.0) < 1e-6)
+		testing.expect(t, math.abs(summary.hotspots[0].self_pct - 25.0) < 1e-6)
+		testing.expect_value(t, summary.hotspots[1].function_name, "secondFn")
+		testing.expect(t, math.abs(summary.hotspots[1].self_us - 500.0) < 1e-6)
+		testing.expect(t, math.abs(summary.hotspots[1].self_pct - 12.5) < 1e-6)
 	}
 }
 
@@ -948,4 +1030,263 @@ selector = "#burn"
 
 	// Avoid unused filepath import if trimmed.
 	_ = filepath.base(tmp_dir)
+}
+
+// =============================================================================
+// 6. Hardening Regression Tests (P1-1, P1-3, P1-6, P2-1, P2-3, P2-4)
+// =============================================================================
+
+@(test)
+test_walk_bench_files_symlink_loop_and_node_version_gate :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, terr := os.make_directory_temp("", "mimir-perf-symlink-loop-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	sub_dir, _ := os.join_path({tmp_root, "sub"}, alloc)
+	defer delete(sub_dir, alloc)
+	testing.expect_value(t, os.make_directory(sub_dir), nil)
+
+	bench_file, _ := os.join_path({sub_dir, "ok.bench.ts"}, alloc)
+	defer delete(bench_file, alloc)
+	testing.expect_value(t, os.write_entire_file(bench_file, transmute([]u8)string("export function a() { return 1; }\n")), nil)
+
+	// Create a symlink directory loop pointing back to tmp_root!
+	loop_link, _ := os.join_path({sub_dir, "loop"}, alloc)
+	defer delete(loop_link, alloc)
+	c_target, _ := strings.clone_to_cstring(tmp_root, alloc); defer delete(c_target, alloc)
+	c_link, _ := strings.clone_to_cstring(loop_link, alloc); defer delete(c_link, alloc)
+	testing.expect_value(t, posix.symlink(c_target, c_link), posix.result.OK)
+
+	found, ferr := make([dynamic]string, 0, 8, alloc)
+	testing.expect_value(t, ferr, nil)
+	defer {
+		for f in found {
+			delete(f, alloc)
+		}
+		delete(found)
+	}
+
+	_walk_bench_files(tmp_root, &found, alloc)
+	testing.expect_value(t, len(found), 1)
+	if len(found) == 1 {
+		testing.expect(t, strings.has_suffix(found[0], "ok.bench.ts"))
+	}
+
+	// Node >= 22.15 version gate (required for module.registerHooks).
+	{
+		maj, min_v, ok := _parse_node_major_minor("v22.14.9")
+		testing.expect(t, ok)
+		testing.expect(t, !_is_supported_node_version(maj, min_v))
+	}
+	{
+		maj, min_v, ok := _parse_node_major_minor("v22.15.0")
+		testing.expect(t, ok)
+		testing.expect(t, _is_supported_node_version(maj, min_v))
+	}
+	{
+		maj, min_v, ok := _parse_node_major_minor("v23.0.0")
+		testing.expect(t, ok)
+		testing.expect(t, _is_supported_node_version(maj, min_v))
+	}
+	{
+		maj, min_v, ok := _parse_node_major_minor("v20.18.1")
+		testing.expect(t, ok)
+		testing.expect(t, !_is_supported_node_version(maj, min_v))
+	}
+}
+
+@(test)
+test_compute_leak_loop_start_and_browser_helpers :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. goto + expect (passive only) MUST fall back to 0 in .Auto mode!
+	{
+		steps := [2]runner.Step{{kind = .Goto}, {kind = .Expect}}
+		sc := runner.Scenario{steps = steps[:]}
+		testing.expect_value(t, _compute_leak_loop_start(&sc, .Auto, 0), 0)
+	}
+	// 2. goto + multiple passive steps MUST fall back to 0 in .Auto mode!
+	{
+		steps := [7]runner.Step{
+			{kind = .Goto},
+			{kind = .Wait},
+			{kind = .Screenshot},
+			{kind = .Snapshot},
+			{kind = .Get_Cookies},
+			{kind = .Tabs},
+			{kind = .Expect},
+		}
+		sc := runner.Scenario{steps = steps[:]}
+		testing.expect_value(t, _compute_leak_loop_start(&sc, .Auto, 0), 0)
+	}
+	// 3. goto + click + expect -> loops from index 1 (click + expect).
+	{
+		steps := [3]runner.Step{{kind = .Goto}, {kind = .Click}, {kind = .Expect}}
+		sc := runner.Scenario{steps = steps[:]}
+		testing.expect_value(t, _compute_leak_loop_start(&sc, .Auto, 0), 1)
+		testing.expect_value(t, _compute_leak_loop_start(&sc, .Full, 0), 0)
+		testing.expect_value(t, _compute_leak_loop_start(&sc, .From, 2), 1)
+		testing.expect_value(t, _compute_leak_loop_start(&sc, .From, 0), 0)
+		testing.expect_value(t, _compute_leak_loop_start(&sc, .From, 99), 2)
+	}
+	// 4. viewport + goto + click -> loops from index 2.
+	{
+		steps := [3]runner.Step{{kind = .Viewport}, {kind = .Goto}, {kind = .Click}}
+		sc := runner.Scenario{steps = steps[:]}
+		testing.expect_value(t, _compute_leak_loop_start(&sc, .Auto, 0), 2)
+	}
+
+	// 5. Cross-origin Performance.getMetrics reset delta.
+	testing.expect_value(t, _metric_delta(10.0, 25.0), 15.0)
+	testing.expect_value(t, _metric_delta(25.0, 7.0), 7.0)
+
+	// 6. Browser JSONL emits `null` for absent vitals instead of `0.00`.
+	durs := [1]f64{12.5}
+	bres := Browser_Perf_Result{
+		target          = "audit",
+		url             = "http://127.0.0.1:8080/",
+		ok              = true,
+		runs            = 1,
+		duration_ms_arr = durs[:],
+		stats           = Stats_Summary{count = 1, p50 = 12.5},
+		vitals          = Browser_Vitals{
+			ttfb_ms  = 5.25,
+			has_ttfb = true,
+			has_dcl  = false,
+			has_load = false,
+			fcp_ms   = 18.0,
+			has_fcp  = true,
+			has_lcp  = false,
+		},
+	}
+	jsonl := format_browser_result_jsonl(&bres, alloc)
+	defer delete(jsonl, alloc)
+	testing.expect(t, strings.contains(jsonl, `"ttfb_ms":5.25,"dcl_ms":null,"load_ms":null,"fcp_ms":18.00,"lcp_ms":null`))
+}
+
+@(test)
+test_live_node_external_buffer_leak_no_double_count_and_dedup_and_warmup_zero :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, terr := os.make_directory_temp("", "mimir-perf-ext-leak-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Pre-allocate a fixed-size JS array so V8 JS heapUsed stays flat while
+	// external Buffer backing stores grow by exactly 32 KiB per call.
+	ext_src := `const pool = new Array(50000);
+let idx = 0;
+
+export const extLeak = {
+	warmupMs: 0,
+	iterations: 10,
+	run() {
+		const buf = Buffer.alloc(32768);
+		buf[0] = idx & 0xff;
+		if (idx < pool.length) pool[idx++] = buf;
+		return idx;
+	},
+};
+
+export function cleanFn(): number {
+	let s = 0;
+	for (let i = 0; i < 200; i++) s = (s + i) | 0;
+	return s;
+}
+`
+	ext_path, _ := os.join_path({tmp_dir, "ext.ts"}, alloc)
+	defer delete(ext_path, alloc)
+	testing.expect_value(t, os.write_entire_file(ext_path, transmute([]u8)ext_src), nil)
+
+	ext_target := fmt.aprintf("%s#extLeak", ext_path, allocator = alloc)
+	defer delete(ext_target, alloc)
+	ext_arr := [1]string{ext_target}
+
+	rep := run_node_perf(
+		Node_Run_Options{
+			project_root = tmp_dir,
+			cache_dir    = ".mimir/cache",
+			targets      = ext_arr[:],
+			warmup_ms    = -1, // unset: respect desc.warmupMs = 0
+			time_ms      = 60,
+			no_profile   = true,
+			no_leak      = false,
+			leak_cycles  = 6,
+		},
+		alloc,
+	)
+	defer node_run_report_destroy(&rep)
+	testing.expect(t, rep.ok)
+	testing.expect_value(t, len(rep.results), 1)
+	if len(rep.results) == 1 {
+		r := rep.results[0]
+		testing.expect(t, r.ok)
+		testing.expect(t, r.leak.ran)
+		testing.expect(t, r.leak.ext_leak_suspect)
+		testing.expect(t, r.leak.leak_suspect)
+		testing.expect(t, r.leak.external_ols.slope > 0.0)
+		// Each op allocates 32768 bytes of external Buffer memory.
+		// Verify NO 2x double-count (external + arrayBuffers would be >= 65536 B/op!).
+		testing.expectf(
+			t,
+			r.leak.ext_bytes_per_op > 20000.0 && r.leak.ext_bytes_per_op < 52000.0,
+			"expected ~32768 B/op external growth (no 2x double-count), got %.1f B/op",
+			r.leak.ext_bytes_per_op,
+		)
+
+		txt := format_node_report_text(&rep, alloc)
+		defer delete(txt, alloc)
+		testing.expect(t, strings.contains(txt, "LEAK_SUSPECT"))
+		testing.expect(t, !strings.contains(txt, "+0B/cyc"))
+
+		jsonl := format_node_report_jsonl(&rep, alloc)
+		defer delete(jsonl, alloc)
+		testing.expect(t, strings.contains(jsonl, `"external_suspect":true`))
+		testing.expect(t, strings.contains(jsonl, `"external_slope":`))
+
+		recs := node_report_to_baseline_records(&rep, alloc)
+		defer {
+			for &rec in recs { baseline_record_destroy(&rec, alloc) }
+			delete(recs, alloc)
+		}
+		testing.expect_value(t, len(recs), 1)
+		if len(recs) == 1 {
+			testing.expect(t, recs[0].leak_slope > 20000.0)
+		}
+	}
+
+	// Duplicate targets must be deduplicated so SQLite save succeeds without UNIQUE error.
+	clean_target := fmt.aprintf("%s#cleanFn", ext_path, allocator = alloc)
+	defer delete(clean_target, alloc)
+	dup_arr := [2]string{clean_target, clean_target}
+	rep_dup := run_node_perf(
+		Node_Run_Options{
+			project_root = tmp_dir,
+			cache_dir    = ".mimir/cache",
+			targets      = dup_arr[:],
+			warmup_ms    = 0,
+			iterations   = 5,
+			no_profile   = true,
+			no_leak      = true,
+		},
+		alloc,
+	)
+	defer node_run_report_destroy(&rep_dup)
+	testing.expect(t, rep_dup.ok)
+	testing.expect_value(t, len(rep_dup.results), 1)
+
+	dup_recs := node_report_to_baseline_records(&rep_dup, alloc)
+	defer {
+		for &rec in dup_recs { baseline_record_destroy(&rec, alloc) }
+		delete(dup_recs, alloc)
+	}
+	testing.expect_value(t, store_save_baseline(tmp_dir, ".mimir/cache", "dedup-base", "node", "", rep_dup.node_version, dup_recs, alloc), Store_Error.None)
 }

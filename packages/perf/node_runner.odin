@@ -363,10 +363,10 @@ _worker_spawn :: proc(
 		_ = posix.close(out_pipe[0])
 		_ = posix.close(err_pipe[0])
 
-		tmp_cmd := posix.FD(posix.fcntl(cmd_pipe[0], .DUPFD, c.int(10)))
-		tmp_rep := posix.FD(posix.fcntl(rep_pipe[1], .DUPFD, c.int(10)))
-		tmp_out := posix.FD(posix.fcntl(out_pipe[1], .DUPFD, c.int(10)))
-		tmp_err := posix.FD(posix.fcntl(err_pipe[1], .DUPFD, c.int(10)))
+		tmp_cmd := posix.FD(posix.fcntl(cmd_pipe[0], .DUPFD_CLOEXEC, c.int(10)))
+		tmp_rep := posix.FD(posix.fcntl(rep_pipe[1], .DUPFD_CLOEXEC, c.int(10)))
+		tmp_out := posix.FD(posix.fcntl(out_pipe[1], .DUPFD_CLOEXEC, c.int(10)))
+		tmp_err := posix.FD(posix.fcntl(err_pipe[1], .DUPFD_CLOEXEC, c.int(10)))
 
 		_ = posix.close(cmd_pipe[0])
 		_ = posix.close(rep_pipe[1])
@@ -391,6 +391,11 @@ _worker_spawn :: proc(
 		   posix.dup2(tmp_rep, posix.FD(4)) < 0 {
 			posix._exit(126)
 		}
+
+		_ = posix.close(tmp_out)
+		_ = posix.close(tmp_err)
+		_ = posix.close(tmp_cmd)
+		_ = posix.close(tmp_rep)
 
 		_proc_close_fds_from(posix.FD(5))
 		_ = posix.execvp(c_bin, raw_data(argv[:]))
@@ -759,8 +764,39 @@ _worker_destroy :: proc(w: ^_Worker_Proc) {
 // Node Version Check & Target Resolution (Mode A & Mode B)
 // =============================================================================
 
+@(private = "package", require_results)
+_parse_node_major_minor :: proc(ver: string) -> (major: int, minor: int, ok: bool) {
+	s := strings.trim_space(ver)
+	if strings.has_prefix(s, "v") || strings.has_prefix(s, "V") {
+		s = s[1:]
+	}
+	dot1 := strings.index_byte(s, '.')
+	maj_str := s[:dot1] if dot1 >= 0 else s
+	maj, mok := strconv.parse_int(maj_str, 10)
+	if !mok {
+		return 0, 0, false
+	}
+	min_val := 0
+	if dot1 >= 0 && dot1 + 1 < len(s) {
+		rest := s[dot1 + 1:]
+		dot2 := strings.index_byte(rest, '.')
+		min_str := rest[:dot2] if dot2 >= 0 else rest
+		if mv, mvok := strconv.parse_int(min_str, 10); mvok {
+			min_val = mv
+		} else {
+			return 0, 0, false
+		}
+	}
+	return maj, min_val, true
+}
+
+@(private = "package", require_results)
+_is_supported_node_version :: proc "contextless" (major: int, minor: int) -> bool {
+	return major > 22 || (major == 22 && minor >= 15)
+}
+
 @(private = "file", require_results)
-_check_node_version :: proc(node_binary: string, allocator: mem.Allocator) -> (version: string, major: int, ok: bool) {
+_check_node_version :: proc(node_binary: string, allocator: mem.Allocator) -> (version: string, major: int, minor: int, ok: bool) {
 	bin := node_binary if len(node_binary) > 0 else "node"
 	desc := os.Process_Desc{
 		command = {bin, "--version"},
@@ -769,24 +805,18 @@ _check_node_version :: proc(node_binary: string, allocator: mem.Allocator) -> (v
 	defer delete(stderr, allocator)
 	if err != nil || !state.exited || state.exit_code != 0 {
 		delete(stdout, allocator)
-		return "", 0, false
+		return "", 0, 0, false
 	}
 	ver_trim := strings.trim_space(string(stdout))
 	ver_clone, _ := strings.clone(ver_trim, allocator)
 	delete(stdout, allocator)
 
-	s := ver_clone
-	if strings.has_prefix(s, "v") || strings.has_prefix(s, "V") {
-		s = s[1:]
-	}
-	dot := strings.index_byte(s, '.')
-	maj_str := s[:dot] if dot >= 0 else s
-	maj, mok := strconv.parse_int(maj_str, 10)
-	if !mok {
+	maj, min_v, pok := _parse_node_major_minor(ver_clone)
+	if !pok {
 		delete(ver_clone, allocator)
-		return "", 0, false
+		return "", 0, 0, false
 	}
-	return ver_clone, maj, true
+	return ver_clone, maj, min_v, true
 }
 
 @(private = "file", require_results)
@@ -802,36 +832,54 @@ _is_bench_suite_file :: proc(name: string) -> bool {
 }
 
 @(private = "file")
-_walk_bench_files :: proc(dir: string, out: ^[dynamic]string, allocator: mem.Allocator) {
+_WALK_BENCH_MAX_DEPTH :: 64
+
+@(private = "file")
+_Walk_Dir_Entry :: struct {
+	name: string,
+	type: os.File_Type,
+}
+
+@(private = "package")
+_walk_bench_files :: proc(dir: string, out: ^[dynamic]string, allocator: mem.Allocator, depth: int = 0) {
+	if depth > _WALK_BENCH_MAX_DEPTH {
+		return
+	}
 	entries, err := os.read_all_directory_by_path(dir, allocator)
 	if err != nil {
 		return
 	}
 	defer os.file_info_slice_delete(entries, allocator)
 
-	names, nerr := make([dynamic]string, 0, len(entries), allocator)
-	if nerr != .None {
+	items, ierr := make([dynamic]_Walk_Dir_Entry, 0, len(entries), allocator)
+	if ierr != .None {
 		return
 	}
-	defer delete(names)
+	defer delete(items)
 
 	for fi in entries {
 		if fi.name == "." || fi.name == ".." || fi.name == "node_modules" || fi.name == ".git" || fi.name == ".mimir" || fi.name == "dist" {
 			continue
 		}
-		_, _ = append(&names, fi.name)
+		_, _ = append(&items, _Walk_Dir_Entry{name = fi.name, type = fi.type})
 	}
-	slice.sort(names[:])
+	slice.sort_by(items[:], proc(a, b: _Walk_Dir_Entry) -> bool {
+		return a.name < b.name
+	})
 
-	for name in names {
-		full, jerr := os.join_path({dir, name}, allocator)
+	for item in items {
+		// Never follow symlinks to prevent symlink directory loops.
+		if item.type == .Symlink {
+			continue
+		}
+		full, jerr := os.join_path({dir, item.name}, allocator)
 		if jerr != .None {
 			continue
 		}
-		if os.is_directory(full) {
-			_walk_bench_files(full, out, allocator)
+		if item.type == .Directory {
+			_walk_bench_files(full, out, allocator, depth + 1)
 			delete(full, allocator)
-		} else if _is_bench_suite_file(name) {
+		} else if item.type == .Regular && _is_bench_suite_file(item.name) {
 			_, _ = append(out, full)
 		} else {
 			delete(full, allocator)
@@ -995,7 +1043,7 @@ _run_single_node_target :: proc(
 	cdp.jw_kv_string(&jw, "args_json", opts.args_json)
 	cdp.jw_kv_bool(&jw, "clone_args", opts.clone_args)
 	cdp.jw_kv_int(&jw, "iterations", i64(opts.iterations))
-	cdp.jw_kv_int(&jw, "warmup_ms", i64(opts.warmup_ms if opts.warmup_ms > 0 else 250))
+	cdp.jw_kv_int(&jw, "warmup_ms", i64(opts.warmup_ms))
 	cdp.jw_kv_int(&jw, "time_ms", i64(opts.time_ms if opts.time_ms > 0 else 500))
 	cdp.jw_kv_int(&jw, "cpu_ms", i64(opts.cpu_ms if opts.cpu_ms > 0 else 500))
 	cdp.jw_kv_int(&jw, "alloc_ms", i64(opts.alloc_ms if opts.alloc_ms > 0 else 300))
@@ -1194,12 +1242,12 @@ run_node_perf :: proc(
 		return {}
 	}
 
-	// 1. Check Node.js >= 22 support.
+	// 1. Check Node.js >= 22.15 support (module.registerHooks + native TS stripping).
 	node_bin := opts.node_binary if len(opts.node_binary) > 0 else "node"
-	node_ver, node_maj, node_ok := _check_node_version(node_bin, allocator)
-	if !node_ok || node_maj < 22 {
+	node_ver, node_maj, node_min, node_ok := _check_node_version(node_bin, allocator)
+	if !node_ok || !_is_supported_node_version(node_maj, node_min) {
 		msg := fmt.aprintf(
-			"Node.js >= 22 is required for native TypeScript stripping and inspector profiling (found: %s)",
+			"Node.js >= 22.15 is required for native TypeScript stripping, module.registerHooks, and inspector profiling (found: %s)",
 			node_ver if len(node_ver) > 0 else "not found",
 			allocator = allocator,
 		)
@@ -1256,6 +1304,18 @@ run_node_perf :: proc(
 		delete(resolved)
 	}
 
+	seen_targets, st_err := make(map[string]struct{}, 16, allocator)
+	if st_err != .None {
+		return Node_Run_Report{
+			node_version = node_ver,
+			results      = results[:],
+			diags        = diags[:],
+			ok           = false,
+			allocator    = allocator,
+		}
+	}
+	defer delete(seen_targets)
+
 	cwd := opts.project_root if len(opts.project_root) > 0 else "."
 	timeout_ms := opts.timeout_ms if opts.timeout_ms > 0 else 60_000
 	has_fatal := false
@@ -1311,11 +1371,17 @@ run_node_perf :: proc(
 			}
 
 			disp := _make_display_path(opts.project_root, abs_p, exp_part, allocator)
-			_, _ = append(&resolved, _Resolved_Target{
-				display     = disp,
-				abs_file    = abs_p,
-				export_name = strings.clone(exp_part, allocator),
-			})
+			if _, dup := seen_targets[disp]; dup {
+				delete(disp, allocator)
+				delete(abs_p, allocator)
+			} else {
+				seen_targets[disp] = {}
+				_, _ = append(&resolved, _Resolved_Target{
+					display     = disp,
+					abs_file    = abs_p,
+					export_name = strings.clone(exp_part, allocator),
+				})
+			}
 		} else {
 			// Mode B: file or directory
 			joined := raw
@@ -1385,11 +1451,17 @@ run_node_perf :: proc(
 				delete(derr_msg, allocator)
 				for exp_name in exports {
 					disp := _make_display_path(opts.project_root, fpath, exp_name, allocator)
-					_, _ = append(&resolved, _Resolved_Target{
-						display     = disp,
-						abs_file    = strings.clone(fpath, allocator),
-						export_name = exp_name,
-					})
+					if _, dup := seen_targets[disp]; dup {
+						delete(disp, allocator)
+						delete(exp_name, allocator)
+					} else {
+						seen_targets[disp] = {}
+						_, _ = append(&resolved, _Resolved_Target{
+							display     = disp,
+							abs_file    = strings.clone(fpath, allocator),
+							export_name = exp_name,
+						})
+					}
 				}
 				delete(exports, allocator)
 			}
@@ -1430,18 +1502,44 @@ run_node_perf :: proc(
 				if opts.fail_on_leak {
 					has_fatal = true
 				}
-				_, _ = append(&diags, Perf_Diag{
-					code     = DIAG_X_PERF_LEAK_SUSPECT,
-					severity = sev,
-					target   = strings.clone(r.target, allocator),
-					message  = fmt.aprintf(
+				leak_msg := ""
+				if r.leak.heap_leak_suspect && r.leak.ext_leak_suspect {
+					leak_msg = fmt.aprintf(
+						"memory leak suspect: heap +%.1f KB/cycle (R2=%.2f, t=%.2f, delta=+%.1f KB), external +%.1f KB/cycle (R2=%.2f, t=%.2f, delta=+%.1f KB)",
+						r.leak.heap_ols.slope / 1024.0,
+						r.leak.heap_ols.r2,
+						r.leak.heap_ols.t_stat,
+						r.leak.heap_ols.total_delta / 1024.0,
+						r.leak.external_ols.slope / 1024.0,
+						r.leak.external_ols.r2,
+						r.leak.external_ols.t_stat,
+						r.leak.external_ols.total_delta / 1024.0,
+						allocator = allocator,
+					)
+				} else if r.leak.ext_leak_suspect {
+					leak_msg = fmt.aprintf(
+						"memory leak suspect: external +%.1f KB/cycle (R2=%.2f, t=%.2f, delta=+%.1f KB)",
+						r.leak.external_ols.slope / 1024.0,
+						r.leak.external_ols.r2,
+						r.leak.external_ols.t_stat,
+						r.leak.external_ols.total_delta / 1024.0,
+						allocator = allocator,
+					)
+				} else {
+					leak_msg = fmt.aprintf(
 						"memory leak suspect: heap +%.1f KB/cycle (R2=%.2f, t=%.2f, delta=+%.1f KB)",
 						r.leak.heap_ols.slope / 1024.0,
 						r.leak.heap_ols.r2,
 						r.leak.heap_ols.t_stat,
 						r.leak.heap_ols.total_delta / 1024.0,
 						allocator = allocator,
-					),
+					)
+				}
+				_, _ = append(&diags, Perf_Diag{
+					code     = DIAG_X_PERF_LEAK_SUSPECT,
+					severity = sev,
+					target   = strings.clone(r.target, allocator),
+					message  = leak_msg,
 				})
 			}
 		}
@@ -1479,6 +1577,16 @@ node_report_to_baseline_records :: proc(
 			copy(samples_clone, r.samples_ns)
 		}
 		hot_json := format_hotspots_json_array(r.cpu.hotspots if r.has_cpu else nil, allocator)
+		leak_slope := 0.0
+		if r.leak.ran {
+			if r.leak.ext_leak_suspect && !r.leak.heap_leak_suspect {
+				leak_slope = r.leak.external_ols.slope
+			} else if r.leak.heap_leak_suspect && !r.leak.ext_leak_suspect {
+				leak_slope = r.leak.heap_ols.slope
+			} else {
+				leak_slope = max(r.leak.heap_ols.slope, r.leak.external_ols.slope)
+			}
+		}
 		_, _ = append(&out, Baseline_Record{
 			target             = strings.clone(r.target, allocator),
 			kind               = strings.clone("node", allocator),
@@ -1490,7 +1598,7 @@ node_report_to_baseline_records :: proc(
 			ops_per_sec        = r.stats.ops_per_sec,
 			alloc_bytes_per_op = r.heap.bytes_per_op if r.has_heap else 0.0,
 			gc_pct             = r.cpu.gc_pct if r.has_cpu else 0.0,
-			leak_slope         = r.leak.heap_ols.slope if r.leak.ran else 0.0,
+			leak_slope         = leak_slope,
 			leak_suspect       = r.leak.leak_suspect,
 			samples            = samples_clone,
 			hotspots_json      = hot_json,

@@ -103,6 +103,15 @@ _sb_write_f64 :: proc(sb: ^strings.Builder, v: f64, decimals: int = 3) {
 	}
 }
 
+@(private = "file")
+_sb_write_opt_f64 :: proc(sb: ^strings.Builder, present: bool, v: f64, decimals: int = 2) {
+	if !present {
+		strings.write_string(sb, "null")
+		return
+	}
+	_sb_write_f64(sb, v, decimals)
+}
+
 // Serialize `[]Hotspot_Entry` as a compact RFC 8259 JSON array (used by SQLite store and JSONL output).
 @(require_results)
 format_hotspots_json_array :: proc(hotspots: []Hotspot_Entry, alloc: mem.Allocator) -> string {
@@ -190,8 +199,13 @@ format_node_report_text :: proc(rep: ^Node_Run_Report, alloc: mem.Allocator) -> 
 		}
 		if r.leak.ran {
 			if r.leak.leak_suspect {
-				sl_s := format_bytes(r.leak.heap_ols.slope, alloc); defer delete(sl_s, alloc)
-				fmt.sbprintf(&sb, " | LEAK_SUSPECT (+%s/cyc R2=%.2f t=%.1f)", sl_s, r.leak.heap_ols.r2, r.leak.heap_ols.t_stat)
+				if r.leak.ext_leak_suspect && !r.leak.heap_leak_suspect {
+					sl_s := format_bytes(r.leak.external_ols.slope, alloc); defer delete(sl_s, alloc)
+					fmt.sbprintf(&sb, " | LEAK_SUSPECT (ext +%s/cyc R2=%.2f t=%.1f)", sl_s, r.leak.external_ols.r2, r.leak.external_ols.t_stat)
+				} else {
+					sl_s := format_bytes(r.leak.heap_ols.slope, alloc); defer delete(sl_s, alloc)
+					fmt.sbprintf(&sb, " | LEAK_SUSPECT (+%s/cyc R2=%.2f t=%.1f)", sl_s, r.leak.heap_ols.r2, r.leak.heap_ols.t_stat)
+				}
 			} else {
 				strings.write_string(&sb, " | leak=ok")
 			}
@@ -303,16 +317,26 @@ format_node_report_jsonl :: proc(rep: ^Node_Run_Report, alloc: mem.Allocator) ->
 			strings.write_byte(&sb, '}')
 		}
 		if r.leak.ran {
+			primary_ols := r.leak.external_ols if (r.leak.ext_leak_suspect && !r.leak.heap_leak_suspect) else r.leak.heap_ols
 			strings.write_string(&sb, `,"leak":{`)
-			fmt.sbprintf(&sb, `"cycles":%d,"ops_per_cycle":%d,"suspect":%s,"heap_slope":`,
-				r.leak.cycles, r.leak.ops_per_cycle, "true" if r.leak.leak_suspect else "false")
+			fmt.sbprintf(
+				&sb,
+				`"cycles":%d,"ops_per_cycle":%d,"suspect":%s,"heap_suspect":%s,"external_suspect":%s,"heap_slope":`,
+				r.leak.cycles,
+				r.leak.ops_per_cycle,
+				"true" if r.leak.leak_suspect else "false",
+				"true" if r.leak.heap_leak_suspect else "false",
+				"true" if r.leak.ext_leak_suspect else "false",
+			)
 			_sb_write_f64(&sb, r.leak.heap_ols.slope, 1)
+			strings.write_string(&sb, `,"external_slope":`)
+			_sb_write_f64(&sb, r.leak.external_ols.slope, 1)
 			strings.write_string(&sb, `,"r2":`)
-			_sb_write_f64(&sb, r.leak.heap_ols.r2, 4)
+			_sb_write_f64(&sb, primary_ols.r2, 4)
 			strings.write_string(&sb, `,"t_stat":`)
-			_sb_write_f64(&sb, r.leak.heap_ols.t_stat, 2)
+			_sb_write_f64(&sb, primary_ols.t_stat, 2)
 			strings.write_string(&sb, `,"total_delta":`)
-			_sb_write_f64(&sb, r.leak.heap_ols.total_delta, 1)
+			_sb_write_f64(&sb, primary_ols.total_delta, 1)
 			strings.write_byte(&sb, '}')
 		}
 		strings.write_string(&sb, "}\n")
@@ -435,15 +459,15 @@ format_browser_result_jsonl :: proc(r: ^Browser_Perf_Result, alloc: mem.Allocato
 		strings.write_string(&sb, `,"p50_ms":`)
 		_sb_write_f64(&sb, r.stats.p50, 2)
 		strings.write_string(&sb, `,"vitals":{"ttfb_ms":`)
-		_sb_write_f64(&sb, r.vitals.ttfb_ms, 2)
+		_sb_write_opt_f64(&sb, r.vitals.has_ttfb, r.vitals.ttfb_ms, 2)
 		strings.write_string(&sb, `,"dcl_ms":`)
-		_sb_write_f64(&sb, r.vitals.dcl_ms, 2)
+		_sb_write_opt_f64(&sb, r.vitals.has_dcl, r.vitals.dcl_ms, 2)
 		strings.write_string(&sb, `,"load_ms":`)
-		_sb_write_f64(&sb, r.vitals.load_ms, 2)
+		_sb_write_opt_f64(&sb, r.vitals.has_load, r.vitals.load_ms, 2)
 		strings.write_string(&sb, `,"fcp_ms":`)
-		_sb_write_f64(&sb, r.vitals.fcp_ms, 2)
+		_sb_write_opt_f64(&sb, r.vitals.has_fcp, r.vitals.fcp_ms, 2)
 		strings.write_string(&sb, `,"lcp_ms":`)
-		_sb_write_f64(&sb, r.vitals.lcp_ms, 2)
+		_sb_write_opt_f64(&sb, r.vitals.has_lcp, r.vitals.lcp_ms, 2)
 		strings.write_string(&sb, `,"cls":`)
 		_sb_write_f64(&sb, r.vitals.cls, 4)
 		fmt.sbprintf(&sb, `,"longtask_count":%d,"longtask_max_ms":`, r.vitals.longtask_count)
