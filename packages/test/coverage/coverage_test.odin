@@ -1,6 +1,7 @@
 package test_coverage
 
 import "core:fmt"
+import "core:io"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -2962,4 +2963,580 @@ test_u2_redteam_live_node_v22_p1_1_class_inits_p1_2_curried_arrow_p1_3_optional_
 	testing.expect(t, saw_classes, "live Node v22 captured src/classes.mjs")
 	testing.expect(t, saw_curried, "live Node v22 captured src/curried.mjs")
 	testing.expect(t, saw_optchain, "live Node v22 captured src/optchain.mjs")
+}
+
+// Regression test for Prod-Feedback Bug 2 (Vitest 5.1.2 + Vite 8.4 Rolldown/Oxc):
+// Reproduces exact Vitest 5 / Vite 8 SSR-transformed JS + out-of-band SourceMap v3 (`sourceMapURL: ""`,
+// `map` JSON string, `wrapper_offset: 209`, `__vite_ssr_exportName__` hoisting lines with `AAAA,CAAA`
+// MagicString.prepend anchor, and `//# vitestCache=...` footer), verifying:
+// 1. Exact original TS line numbers for shifted functions (`groupTasksByPriority@L28`, `mapTitles@L47`)
+// 2. Exact `mimir_map` join for `uncovered_exports` (zero false positives on covered `countDone@L18`!)
+// 3. Exact line-1 coverage for `unusedLine1@L1` & `secret@L1` (both `wrapper_offset` column alignment
+//    and `__vite_ssr_exportName__` synthetic-line skipping!)
+// 4. Defensive wrapper detection when `wrapper_offset` is omitted (`0`) in NDJSON.
+@(test)
+test_vitest5_vite8_rolldown_out_of_band_sourcemap_and_wrapper_offset :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-vitest5-v8", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	lib_dir, _ := _join_path_alloc(root, "src/lib", alloc)
+	defer delete(lib_dir, alloc)
+	_ = os.make_directory_all(lib_dir)
+
+	// 1. Original TS file with 17-line type/interface header shifting compiled JS lines by -12!
+	modern_ts := strings.join({
+		"export type Priority = 'low' | 'medium' | 'high';",                               // L1
+		"",                                                                                 // L2
+		"export interface TaskItem {",                                                      // L3
+		"  id: string;",                                                                    // L4
+		"  title: string;",                                                                 // L5
+		"  priority: Priority;",                                                            // L6
+		"  done: boolean;",                                                                 // L7
+		"  tags?: string[];",                                                               // L8
+		"}",                                                                                // L9
+		"",                                                                                 // L10
+		"export interface GroupedTasks {",                                                  // L11
+		"  low: TaskItem[];",                                                               // L12
+		"  medium: TaskItem[];",                                                            // L13
+		"  high: TaskItem[];",                                                              // L14
+		"}",                                                                                // L15
+		"",                                                                                 // L16
+		"// Counts completed tasks",                                                        // L17
+		"export function countDone(tasks: readonly TaskItem[]): number {",                  // L18
+		"  let n = 0;",                                                                     // L19
+		"  for (const t of tasks) {",                                                       // L20
+		"    if (t.done) {",                                                                // L21
+		"      n += 1;",                                                                    // L22
+		"    }",                                                                            // L23
+		"  }",                                                                              // L24
+		"  return n;",                                                                      // L25
+		"}",                                                                                // L26
+		"",                                                                                 // L27
+		"export function groupTasksByPriority(tasks: readonly TaskItem[]): GroupedTasks {", // L28
+		"  const out: GroupedTasks = { low: [], medium: [], high: [] };",                   // L29
+		"  return out;",                                                                    // L30
+		"}",                                                                                // L31
+		"",                                                                                 // L32
+		"export function formatTitle(task: TaskItem): string {",                            // L33
+		"  return task.title;",                                                             // L34
+		"}",                                                                                // L35
+		"",                                                                                 // L36
+		"export function mapTitles(tasks: readonly TaskItem[]): string[] {",                // L37
+		"  return tasks.map((t) => formatTitle(t));",                                       // L38
+		"}",                                                                                // L39
+	}, "\n", alloc)
+	defer delete(modern_ts, alloc)
+	modern_path, _ := _join_path_alloc(lib_dir, "modernTs.ts", alloc)
+	defer delete(modern_path, alloc)
+	testing.expect(t, os.write_entire_file(modern_path, modern_ts) == nil, "write modernTs.ts")
+
+	// 2. Original TS file with uncovered function on LINE 1 + covered function on LINE 2 + uncovered arrow on LINE 3.
+	line1_ts := strings.join({
+		"export function unusedLine1(x: number): number { return x * 2; }", // L1
+		"export function usedLine2(x: number): number { return x + 1; }",   // L2
+		"export const unusedArrow = (x: number) => x * 3;",                 // L3
+	}, "\n", alloc)
+	defer delete(line1_ts, alloc)
+	line1_path, _ := _join_path_alloc(lib_dir, "line1.ts", alloc)
+	defer delete(line1_path, alloc)
+	testing.expect(t, os.write_entire_file(line1_path, line1_ts) == nil, "write line1.ts")
+
+	// 3. No-exports TS file with uncalled arrow directly on LINE 1 (tests `wrapper_offset` column alignment!).
+	noexp_ts := strings.join({
+		"const secret = (x: number) => x + 1;", // L1
+		"globalThis.__probe = secret;",          // L2
+	}, "\n", alloc)
+	defer delete(noexp_ts, alloc)
+	noexp_path, _ := _join_path_alloc(lib_dir, "noexports.ts", alloc)
+	defer delete(noexp_path, alloc)
+	testing.expect(t, os.write_entire_file(noexp_path, noexp_ts) == nil, "write noexports.ts")
+
+	// Build real `mimir_map` SQLite DB to verify `join_uncovered_exports`.
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", alloc)
+	defer delete(cache_dir, alloc)
+	_, sync_err := mimir_map.sync_workspace(mimir_map.Map_Options{
+		project_root = root,
+		cache_dir    = ".mimir/cache",
+	}, alloc)
+	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
+	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	defer delete(db_path, alloc)
+
+	WRAPPER_DEF :: "'use strict';async (__vite_ssr_exports__,__vite_ssr_import_meta__,__vite_ssr_import__,__vite_ssr_dynamic_import__,__vite_ssr_exportAll__,__vite_ssr_exportName__,__filename,__dirname,module,exports,require)=>{{"
+	#assert(len(WRAPPER_DEF) == 209)
+
+	// Compiled modernTs.ts (exactly Vite 8 Rolldown SSR output shape).
+	modern_body := strings.join({
+		`__vite_ssr_exportName__("countDone", () => { try { return countDone } catch {} });`,            // gen L1 (synthetic!)
+		`__vite_ssr_exportName__("groupTasksByPriority", () => { try { return groupTasksByPriority } catch {} });`, // gen L2
+		`__vite_ssr_exportName__("formatTitle", () => { try { return formatTitle } catch {} });`,        // gen L3
+		`__vite_ssr_exportName__("mapTitles", () => { try { return mapTitles } catch {} });`,            // gen L4
+		`// Counts completed tasks`,                                                                      // gen L5
+		`function countDone(tasks) {`,                                                                    // gen L6 -> orig L18
+		`  let n = 0;`,                                                                                   // gen L7 -> orig L19
+		`  for (const t of tasks) {`,                                                                     // gen L8 -> orig L20
+		`    if (t.done) {`,                                                                              // gen L9 -> orig L21
+		`      n += 1;`,                                                                                  // gen L10 -> orig L22
+		`    }`,                                                                                          // gen L11 -> orig L23
+		`  }`,                                                                                            // gen L12 -> orig L24
+		`  return n;`,                                                                                    // gen L13 -> orig L25
+		`}`,                                                                                              // gen L14 -> orig L26
+		`function groupTasksByPriority(tasks) {`,                                                         // gen L15 -> orig L28
+		`  const out = { low: [], medium: [], high: [] };`,                                               // gen L16 -> orig L29
+		`  return out;`,                                                                                  // gen L17 -> orig L30
+		`}`,                                                                                              // gen L18 -> orig L31
+		`function formatTitle(task) {`,                                                                   // gen L19 -> orig L33
+		`  return task.title;`,                                                                           // gen L20 -> orig L34
+		`}`,                                                                                              // gen L21 -> orig L35
+		`function mapTitles(tasks) {`,                                                                    // gen L22 -> orig L37
+		`  return tasks.map((t) => formatTitle(t));`,                                                     // gen L23 -> orig L38
+		`}`,                                                                                              // gen L24 -> orig L39
+		`//# vitestCache=eyJ0ZXN0IjoxfQ==`,                                                               // gen L25
+		`}}`,                                                                                             // gen L26
+	}, "\n", alloc)
+	defer delete(modern_body, alloc)
+	modern_wrapped, _ := strings.concatenate({WRAPPER_DEF, modern_body}, alloc)
+	defer delete(modern_wrapped, alloc)
+
+	// Build exact VLQ sourcemap for modern_body (including Rolldown's `AAAA,CAAA` on gen L1!).
+	sm_mod_b, _ := strings.builder_make(0, 256, alloc)
+	defer strings.builder_destroy(&sm_mod_b)
+	strings.write_string(&sm_mod_b, "AAAA,CAAA;;;;;") // gen L1 -> (0,0), gen L2-L5 unmapped
+	// gen L6 -> orig L18 (idx 17): delta line = +17, orig_col = 7
+	_encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(17, &sm_mod_b); _encode_vlq(7, &sm_mod_b)
+	// gen L7..L14 -> orig L19..L26 (delta line +1 each, orig_col 0)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(1, &sm_mod_b); _encode_vlq(-7, &sm_mod_b)
+	for _ in 8 ..= 14 {
+		strings.write_string(&sm_mod_b, ";AACA")
+	}
+	// gen L15 -> orig L28 (delta +2, orig_col 7)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(2, &sm_mod_b); _encode_vlq(7, &sm_mod_b)
+	// gen L16 -> orig L29 (delta +1, orig_col 0)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(1, &sm_mod_b); _encode_vlq(-7, &sm_mod_b)
+	// gen L17..L18 -> orig L30..L31
+	strings.write_string(&sm_mod_b, ";AACA;AACA")
+	// gen L19 -> orig L33 (delta +2, orig_col 7)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(2, &sm_mod_b); _encode_vlq(7, &sm_mod_b)
+	// gen L20 -> orig L34 (delta +1, orig_col 0)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(1, &sm_mod_b); _encode_vlq(-7, &sm_mod_b)
+	// gen L21 -> orig L35
+	strings.write_string(&sm_mod_b, ";AACA")
+	// gen L22 -> orig L37 (delta +2, orig_col 7)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(2, &sm_mod_b); _encode_vlq(7, &sm_mod_b)
+	// gen L23 -> orig L38 (delta +1, orig_col 0)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(1, &sm_mod_b); _encode_vlq(-7, &sm_mod_b)
+	// gen L24 -> orig L39
+	strings.write_string(&sm_mod_b, ";AACA")
+
+	modern_sm_json := fmt.aprintf(
+		`{{"version":3,"sources":["modernTs.ts"],"names":[],"mappings":%q}}`,
+		strings.to_string(sm_mod_b),
+		allocator = alloc,
+	)
+	defer delete(modern_sm_json, alloc)
+
+	// Compiled line1.ts (gen L1-L3 synthetic __vite_ssr_exportName__ with AAAA,CAAA on gen L1!).
+	line1_body := strings.join({
+		`__vite_ssr_exportName__("unusedLine1", () => { try { return unusedLine1 } catch {} });`,
+		`__vite_ssr_exportName__("usedLine2", () => { try { return usedLine2 } catch {} });`,
+		`__vite_ssr_exportName__("unusedArrow", () => { try { return unusedArrow } catch {} });`,
+		`function unusedLine1(x) { return x * 2; }`,
+		`function usedLine2(x) { return x + 1; }`,
+		`const unusedArrow = (x) => x * 3;`,
+		`}}`,
+	}, "\n", alloc)
+	defer delete(line1_body, alloc)
+	line1_wrapped, _ := strings.concatenate({WRAPPER_DEF, line1_body}, alloc)
+	defer delete(line1_wrapped, alloc)
+	// gen L1: AAAA,CAAA (synthetic!), gen L2-L3: empty, gen L4 -> orig L1 col 7, gen L5 -> orig L2 col 7, gen L6 -> orig L3 col 7
+	line1_sm_json := `{"version":3,"sources":["line1.ts"],"names":[],"mappings":"AAAA,CAAA;;;AAAO;AACA;AACA"}`
+
+	// Compiled noexports.ts (NO export hoisting — line 1 starts directly with `const secret = (x) => x + 1;`!).
+	noexp_body := "const secret = (x) => x + 1;\nglobalThis.__probe = secret;\n}}"
+	noexp_wrapped, _ := strings.concatenate({WRAPPER_DEF, noexp_body}, alloc)
+	defer delete(noexp_wrapped, alloc)
+	// Exact token mappings on gen L1 matching Vite 8 Rolldown output for `noexports.ts`!
+	noexp_sm_json := `{"version":3,"sources":["noexports.ts"],"names":[],"mappings":"AAAA,MAAM,UAAU,MAAc,IAAI;AAClC"}`
+
+	// Compute exact wrapped offsets for uncalled functions.
+	grp_s := strings.index(modern_wrapped, "function groupTasksByPriority")
+	grp_e := strings.index(modern_wrapped, "function formatTitle") - 1
+	map_s := strings.index(modern_wrapped, "function mapTitles")
+	map_e := strings.index(modern_wrapped, "//# vitestCache") - 1
+	u1_s := strings.index(line1_wrapped, "function unusedLine1")
+	u1_e := strings.index(line1_wrapped, "function usedLine2") - 1
+	ua_s := strings.index(line1_wrapped, "(x) => x * 3")
+	ua_e := ua_s + len("(x) => x * 3")
+	sec_s := strings.index(noexp_wrapped, "(x) => x + 1")
+	sec_e := sec_s + len("(x) => x + 1")
+
+	run_dir, _ := _join_path_alloc(root, ".mimir-v5-run", alloc)
+	defer delete(run_dir, alloc)
+	_ = os.make_directory_all(run_dir)
+
+	// Write `sourcemaps-1-0-deadbeef.ndjson`:
+	// - modernTs.ts WITH explicit `wrapper_offset: 209` and `sourceMapURL: ""`
+	// - line1.ts WITH explicit `wrapper_offset: 209` and `sourceMapURL: ""`
+	// - noexports.ts WITHOUT `wrapper_offset` (0) to ALSO verify defensive SSR wrapper detection!
+	ndjson_b, _ := strings.builder_make(0, 4096, alloc)
+	defer strings.builder_destroy(&ndjson_b)
+	w := strings.to_writer(&ndjson_b)
+
+	write_nd_rec :: proc(w: io.Writer, url, file, code, sm_json: string, wrapper_off: int) {
+		_, _ = io.write_string(w, `{"url":`)
+		_ = test_core.write_json_string(w, url)
+		_, _ = io.write_string(w, `,"file":`)
+		_ = test_core.write_json_string(w, file)
+		_, _ = io.write_string(w, `,"code":`)
+		_ = test_core.write_json_string(w, code)
+		_, _ = io.write_string(w, `,"sourceMapURL":"","anchor_shifted":false,"map":`)
+		_ = test_core.write_json_string(w, sm_json)
+		if wrapper_off > 0 {
+			_ = fmt.wprintf(w, `,"wrapper_offset":%d`, wrapper_off)
+		}
+		_, _ = io.write_string(w, "}\n")
+	}
+
+	modern_url, _ := strings.concatenate({"file://", modern_path}, alloc)
+	defer delete(modern_url, alloc)
+	line1_url, _ := strings.concatenate({"file://", line1_path}, alloc)
+	defer delete(line1_url, alloc)
+	noexp_url, _ := strings.concatenate({"file://", noexp_path}, alloc)
+	defer delete(noexp_url, alloc)
+
+	write_nd_rec(w, modern_url, modern_path, modern_wrapped, modern_sm_json, len(WRAPPER_DEF))
+	write_nd_rec(w, line1_url, line1_path, line1_wrapped, line1_sm_json, len(WRAPPER_DEF))
+	write_nd_rec(w, noexp_url, noexp_path, noexp_wrapped, noexp_sm_json, 0)
+
+	nd_path, _ := _join_path_alloc(run_dir, "sourcemaps-1-0-deadbeef.ndjson", alloc)
+	defer delete(nd_path, alloc)
+	testing.expect(t, os.write_entire_file(nd_path, strings.to_string(ndjson_b)) == nil, "write sourcemaps ndjson")
+
+	v8_json := fmt.aprintf(
+		`{{"result":[` +
+		`{{"scriptId":"10","url":%q,"functions":[` +
+		`  {{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`  {{"functionName":"groupTasksByPriority","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}},` +
+		`  {{"functionName":"mapTitles","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}},` +
+		`{{"scriptId":"11","url":%q,"functions":[` +
+		`  {{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`  {{"functionName":"unusedLine1","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}},` +
+		`  {{"functionName":"unusedArrow","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}},` +
+		`{{"scriptId":"12","url":%q,"functions":[` +
+		`  {{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`  {{"functionName":"secret","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		modern_url, len(modern_wrapped), grp_s, grp_e, map_s, map_e,
+		line1_url, len(line1_wrapped), u1_s, u1_e, ua_s, ua_e,
+		noexp_url, len(noexp_wrapped), sec_s, sec_e,
+		allocator = alloc,
+	)
+	defer delete(v8_json, alloc)
+	v8_path, _ := _join_path_alloc(run_dir, "v8-1-0-deadbeef-1.json", alloc)
+	defer delete(v8_path, alloc)
+	testing.expect(t, os.write_entire_file(v8_path, v8_json) == nil, "write v8 snapshot")
+
+	rep, cerr := parse_v8_coverage_dir(run_dir, root, alloc)
+	defer coverage_report_destroy(&rep)
+	testing.expect_value(t, cerr, Coverage_Error.None)
+	testing.expect(t, join_uncovered_exports(&rep, db_path, alloc), "join_uncovered_exports succeeds")
+	testing.expect_value(t, len(rep.files), 3)
+
+	saw_modern := false
+	saw_line1 := false
+	saw_noexp := false
+	for f in rep.files {
+		switch f.rel_path {
+		case "src/lib/modernTs.ts":
+			saw_modern = true
+			// Exact original TS lines: countDone@L18 & formatTitle@L33 covered;
+			// groupTasksByPriority@L28 & mapTitles@L37 (& inner arrow @L38) uncovered!
+			testing.expect_value(t, f.funcs_total, u32(5))
+			testing.expect_value(t, f.funcs_hit, u32(2))
+			testing.expect_value(t, len(f.uncovered_funcs), 3)
+			if len(f.uncovered_funcs) == 3 {
+				testing.expect_value(t, f.uncovered_funcs[0].name, "groupTasksByPriority")
+				testing.expect_value(t, f.uncovered_funcs[0].line, u32(28))
+				testing.expect_value(t, f.uncovered_funcs[1].name, "mapTitles")
+				testing.expect_value(t, f.uncovered_funcs[1].line, u32(37))
+				testing.expect_value(t, f.uncovered_funcs[2].line, u32(38))
+			}
+			testing.expect_value(t, len(f.uncovered_exports), 2)
+			if len(f.uncovered_exports) == 2 {
+				testing.expect_value(t, f.uncovered_exports[0].qualname, "groupTasksByPriority")
+				testing.expect_value(t, f.uncovered_exports[0].start_line, u32(28))
+				testing.expect_value(t, f.uncovered_exports[1].qualname, "mapTitles")
+				testing.expect_value(t, f.uncovered_exports[1].start_line, u32(37))
+			}
+
+		case "src/lib/line1.ts":
+			saw_line1 = true
+			// Line 1 `unusedLine1` MUST remain uncovered despite `__vite_ssr_exportName__` `AAAA,CAAA`!
+			testing.expect_value(t, f.funcs_total, u32(3))
+			testing.expect_value(t, f.funcs_hit, u32(1))
+			testing.expect_value(t, len(f.uncovered_funcs), 2)
+			if len(f.uncovered_funcs) == 2 {
+				testing.expect_value(t, f.uncovered_funcs[0].name, "unusedLine1")
+				testing.expect_value(t, f.uncovered_funcs[0].line, u32(1))
+				testing.expect_value(t, f.uncovered_funcs[1].name, "unusedArrow")
+				testing.expect_value(t, f.uncovered_funcs[1].line, u32(3))
+			}
+			testing.expect_value(t, len(f.uncovered_exports), 2)
+			if len(f.uncovered_exports) == 2 {
+				testing.expect_value(t, f.uncovered_exports[0].qualname, "unusedLine1")
+				testing.expect_value(t, f.uncovered_exports[0].start_line, u32(1))
+				testing.expect_value(t, f.uncovered_exports[1].qualname, "unusedArrow")
+				testing.expect_value(t, f.uncovered_exports[1].start_line, u32(3))
+			}
+
+		case "src/lib/noexports.ts":
+			saw_noexp = true
+			// Line 1 uncalled arrow MUST be uncovered even when `wrapper_offset` was omitted in NDJSON!
+			testing.expect_value(t, f.funcs_total, u32(1))
+			testing.expect_value(t, f.funcs_hit, u32(0))
+			testing.expect_value(t, len(f.uncovered_funcs), 1)
+			if len(f.uncovered_funcs) == 1 {
+				testing.expect_value(t, f.uncovered_funcs[0].name, "secret")
+				testing.expect_value(t, f.uncovered_funcs[0].line, u32(1))
+			}
+		}
+	}
+	testing.expect(t, saw_modern, "saw src/lib/modernTs.ts")
+	testing.expect(t, saw_line1, "saw src/lib/line1.ts")
+	testing.expect(t, saw_noexp, "saw src/lib/noexports.ts")
+}
+
+// Live Node v22 E2E test of generated `setup-cov.mjs` under Vitest 5's exact runtime model:
+// `vm.runInThisContext` with negative `columnOffset: -codeDefinition.length`, NO inline
+// `//# sourceMappingURL=...`, out-of-band `globalThis.__vitest_worker__.evaluatedModules`
+// + `moduleExecutionInfo`, AND post-load `evaluatedModules.idToModuleMap.clear()` (simulating
+// `vi.resetModules()`) to verify parse-time sourcemap capture!
+@(test)
+test_vitest5_setup_cov_live_node_mock_vitest_worker_evaluated_modules :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-v5-live", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	run_dir, _ := _join_path_alloc(root, ".mimir-run", alloc)
+	defer delete(run_dir, alloc)
+
+	wf, gen_ok := generate_mimir_v8_wrapper(Wrapper_Config{
+		project_root = root,
+		run_dir      = run_dir,
+	}, alloc)
+	testing.expect(t, gen_ok, "generate wrapper")
+	defer wrapper_files_destroy(&wf)
+
+	// 10-line TS file where lines 1-5 are pure TS interface stripped during compile!
+	ts_src := strings.join({
+		"export interface Box {",                      // L1
+		"  val: number;",                              // L2
+		"}",                                           // L3
+		"",                                            // L4
+		"// helper",                                   // L5
+		"export function usedFn(b: Box): number {",    // L6
+		"  return b.val + 1;",                         // L7
+		"}",                                           // L8
+		"export function unusedFn(b: Box): number {",  // L9
+		"  return b.val * 2;",                         // L10
+		"}",                                           // L11
+	}, "\n", alloc)
+	defer delete(ts_src, alloc)
+	ts_path, _ := _join_path_alloc(src_dir, "box.ts", alloc)
+	defer delete(ts_path, alloc)
+	testing.expect(t, os.write_entire_file(ts_path, ts_src) == nil, "write src/box.ts")
+
+	// Harness simulates Vitest 5's VitestModuleEvaluator + VitestEvaluatedModules verbatim.
+	ts_path_json_b, _ := strings.builder_make(0, len(ts_path) + 8, alloc)
+	defer strings.builder_destroy(&ts_path_json_b)
+	_ = test_core.write_json_string(strings.to_writer(&ts_path_json_b), ts_path)
+	harness, _ := strings.concatenate({
+		"import vm from 'node:vm';\n" +
+		"import { pathToFileURL } from 'node:url';\n\n" +
+		"const modPath = ", strings.to_string(ts_path_json_b), ";\n" +
+		"const modUrl = pathToFileURL(modPath).href;\n\n" +
+		"const codeDef = \"'use strict';async (__vite_ssr_exports__,__vite_ssr_exportName__)=>{{\";\n" +
+		"const ssrCode = [\n" +
+		"  '__vite_ssr_exportName__(\"usedFn\", () => { try { return usedFn } catch {} });',\n" +
+		"  '__vite_ssr_exportName__(\"unusedFn\", () => { try { return unusedFn } catch {} });',\n" +
+		"  'function usedFn(b) {',\n" +
+		"  '  return b.val + 1;',\n" +
+		"  '}',\n" +
+		"  'function unusedFn(b) {',\n" +
+		"  '  return b.val * 2;',\n" +
+		"  '}',\n" +
+		"].join('\\n');\n\n" +
+		"// gen L1: AAAA,CAAA (synthetic!), gen L2: empty, gen L3..L8 -> orig L6..L11\n" +
+		"const sourceMap = JSON.stringify({\n" +
+		"  version: 3,\n" +
+		"  sources: ['box.ts'],\n" +
+		"  names: [],\n" +
+		"  mappings: 'AAAA,CAAA;;AAKO;AACA;AACA;AACA;AACA;AACA',\n" +
+		"});\n\n" +
+		"const idToModuleMap = new Map();\n" +
+		"idToModuleMap.set(modPath, { id: modPath, file: modPath, url: modUrl, meta: { code: ssrCode, sourceMap } });\n" +
+		"const execInfo = new Map();\n" +
+		"execInfo.set(modPath, { startOffset: codeDef.length });\n\n" +
+		"globalThis.__vitest_worker__ = {\n" +
+		"  evaluatedModules: {\n" +
+		"    idToModuleMap,\n" +
+		"    getModuleById: (id) => idToModuleMap.get(id),\n" +
+		"    getModuleByUrl: (u) => (u === modUrl ? idToModuleMap.get(modPath) : undefined),\n" +
+		"    fileToModulesMap: new Map([[modPath, new Set([idToModuleMap.get(modPath)])]]),\n" +
+		"  },\n" +
+		"  moduleExecutionInfo: execInfo,\n" +
+		"};\n\n" +
+		"const wrapped = codeDef + ssrCode + '\\n}}';\n" +
+		"const fn = vm.runInThisContext(wrapped, {\n" +
+		"  filename: modUrl,\n" +
+		"  lineOffset: 0,\n" +
+		"  columnOffset: -codeDef.length,\n" +
+		"});\n" +
+		"const exportsObj = {};\n" +
+		"await fn(exportsObj, (name, getter) => Object.defineProperty(exportsObj, name, { enumerable: true, get: getter }));\n" +
+		"if (exportsObj.usedFn({ val: 41 }) !== 42) process.exit(2);\n\n" +
+		"// Simulate vi.resetModules() clearing evaluatedModules BEFORE exit flush!\n" +
+		"idToModuleMap.clear();\n",
+	}, alloc)
+	defer delete(harness, alloc)
+
+	harness_path, _ := _join_path_alloc(root, "run_v5_harness.mjs", alloc)
+	defer delete(harness_path, alloc)
+	testing.expect(t, os.write_entire_file(harness_path, harness) == nil, "write harness")
+
+	import_arg := fmt.aprintf("--import=file://%s", wf.setup_path, allocator = alloc)
+	defer delete(import_arg, alloc)
+	argv := [3]string{"node", import_arg, harness_path}
+	pr := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{
+		argv        = argv[:],
+		working_dir = root,
+		timeout_ms  = 5000,
+	}, alloc)
+	if pr.err == .Executable_Not_Found {
+		return
+	}
+	testing.expect_value(t, pr.err, test_core.Proc_Error.None)
+	testing.expect_value(t, pr.exit_code, 0)
+
+	rep, cerr := parse_v8_coverage_dir(run_dir, root, alloc)
+	defer coverage_report_destroy(&rep)
+	testing.expect_value(t, cerr, Coverage_Error.None)
+
+	saw_box := false
+	for f in rep.files {
+		if f.rel_path == "src/box.ts" {
+			saw_box = true
+			testing.expect_value(t, f.stmts_total, u32(2))
+			testing.expect_value(t, f.stmts_hit, u32(1))
+			testing.expect_value(t, f.funcs_total, u32(2))
+			testing.expect_value(t, f.funcs_hit, u32(1))
+			testing.expect_value(t, len(f.uncovered_lines), 1)
+			if len(f.uncovered_lines) == 1 {
+				testing.expect_value(t, f.uncovered_lines[0], Line_Range{start = 10, end = 10})
+			}
+			testing.expect_value(t, len(f.uncovered_funcs), 1)
+			if len(f.uncovered_funcs) == 1 {
+				testing.expect_value(t, f.uncovered_funcs[0].name, "unusedFn")
+				testing.expect_value(t, f.uncovered_funcs[0].line, u32(9))
+			}
+		}
+	}
+	testing.expect(t, saw_box, "live setup-cov.mjs captured src/box.ts out-of-band sourcemap")
+}
+
+// Regression test for Vite root-relative (`/src/lib/util.ts`) & project-root-relative (`src/lib/util.ts`)
+// sourcemap `sources` entries resolving to the real workspace file instead of `src/lib/src/lib/util.ts`.
+@(test)
+test_vitest5_vite8_sourcemap_root_relative_source_fallback :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-rootrel", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	lib_dir, _ := _join_path_alloc(root, "src/lib", alloc)
+	defer delete(lib_dir, alloc)
+	_ = os.make_directory_all(lib_dir)
+
+	orig_ts := "export function inc(x: number): number {\n  return x + 1;\n}\nexport function dec(x: number): number {\n  return x - 1;\n}\n"
+	util_path, _ := _join_path_alloc(lib_dir, "util.ts", alloc)
+	defer delete(util_path, alloc)
+	testing.expect(t, os.write_entire_file(util_path, orig_ts) == nil, "write util.ts")
+
+	gen_js := "function inc(x) {\n  return x + 1;\n}\nfunction dec(x) {\n  return x - 1;\n}\n"
+	dec_s := strings.index(gen_js, "function dec")
+	dec_e := len(gen_js) - 1
+
+	for sm_src in ([?]string{"/src/lib/util.ts", "src/lib/util.ts"}) {
+		sm_json := fmt.aprintf(
+			`{{"version":3,"sources":[%q],"names":[],"mappings":"AAAO;AACA;AACA;AACA;AACA;AACA"}}`,
+			sm_src,
+			allocator = alloc,
+		)
+		defer delete(sm_json, alloc)
+
+		v8_blob := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+			`{{"functionName":"dec","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+			`]}}]}}`,
+			util_path, len(gen_js), dec_s, dec_e,
+			allocator = alloc,
+		)
+		defer delete(v8_blob, alloc)
+
+		trs := [1]V8_Transform_Record{{
+			url      = util_path,
+			file     = util_path,
+			code     = gen_js,
+			map_json = sm_json,
+		}}
+		blobs := [1]string{v8_blob}
+		rep, cerr := parse_v8_coverage(blobs[:], V8_Parse_Options{
+			project_root = root,
+			transforms   = trs[:],
+		}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, cerr, Coverage_Error.None)
+		testing.expect_value(t, len(rep.files), 1)
+		if len(rep.files) == 1 {
+			testing.expect_value(t, rep.files[0].rel_path, "src/lib/util.ts")
+			testing.expect_value(t, rep.files[0].funcs_total, u32(2))
+			testing.expect_value(t, rep.files[0].funcs_hit, u32(1))
+			testing.expect_value(t, len(rep.files[0].uncovered_funcs), 1)
+			if len(rep.files[0].uncovered_funcs) == 1 {
+				testing.expect_value(t, rep.files[0].uncovered_funcs[0].name, "dec")
+				testing.expect_value(t, rep.files[0].uncovered_funcs[0].line, u32(4))
+			}
+		}
+	}
 }

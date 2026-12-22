@@ -241,27 +241,138 @@ function shouldTrackUrl(url) {
 	return true;
 }
 
-function cleanFilePath(url) {
+function cleanPathWithQuery(url) {
 	let p = url;
 	if (p.startsWith('file://localhost/')) {
 		p = p.slice('file://localhost'.length);
 	} else if (p.startsWith('file://')) {
 		p = p.slice('file://'.length);
 	}
-	const q = p.indexOf('?');
-	if (q >= 0) {
-		p = p.slice(0, q);
-	}
 	if (p.startsWith('/@fs/')) {
 		p = p.slice('/@fs'.length);
 	}
+	if (p.length >= 3 && p[0] === '/' && p[2] === ':') {
+		p = p.slice(1);
+	}
 	return p;
+}
+
+function cleanFilePath(url) {
+	const p = cleanPathWithQuery(url);
+	const q = p.indexOf('?');
+	return q >= 0 ? p.slice(0, q) : p;
+}
+
+function extractSourceMapJson(mod, em) {
+	if (!mod) {
+		return '';
+	}
+	try {
+		if (mod.meta && mod.meta.sourceMap) {
+			if (typeof mod.meta.sourceMap === 'string') {
+				return mod.meta.sourceMap;
+			}
+			if (typeof mod.meta.sourceMap === 'object') {
+				return JSON.stringify(mod.meta.sourceMap);
+			}
+		}
+		if (mod.map && mod.map.map && typeof mod.map.map === 'object') {
+			return JSON.stringify(mod.map.map);
+		}
+		if (em && typeof em.getModuleSourceMapById === 'function' && mod.id) {
+			const decoded = em.getModuleSourceMapById(mod.id);
+			if (decoded && decoded.map && typeof decoded.map === 'object') {
+				return JSON.stringify(decoded.map);
+			}
+		}
+	} catch {
+		// Best-effort worker sourcemap extraction.
+	}
+	return '';
+}
+
+function lookupWorkerMeta(workers, url) {
+	const out = { map: '', startOffset: 0 };
+	if (!url || typeof url !== 'string') {
+		return out;
+	}
+	const withQuery = cleanPathWithQuery(url);
+	const clean = cleanFilePath(url);
+	const list = [];
+	if (globalThis.__vitest_worker__) {
+		list.push(globalThis.__vitest_worker__);
+	}
+	if (workers) {
+		for (const w of workers) {
+			if (w && !list.includes(w)) {
+				list.push(w);
+			}
+		}
+	}
+	for (const worker of list) {
+		if (out.startOffset <= 0 && worker.moduleExecutionInfo && typeof worker.moduleExecutionInfo.get === 'function') {
+			const ei =
+				worker.moduleExecutionInfo.get(withQuery) ??
+				worker.moduleExecutionInfo.get(clean) ??
+				worker.moduleExecutionInfo.get(url);
+			if (ei && typeof ei.startOffset === 'number' && ei.startOffset > 0) {
+				out.startOffset = ei.startOffset;
+			}
+		}
+		if (!out.map && worker.evaluatedModules) {
+			const em = worker.evaluatedModules;
+			const candidates = [];
+			const addCand = (m) => {
+				if (m && !candidates.includes(m)) {
+					candidates.push(m);
+				}
+			};
+			if (typeof em.getModuleById === 'function') {
+				addCand(em.getModuleById(withQuery));
+				addCand(em.getModuleById(clean));
+				addCand(em.getModuleById(url));
+			} else if (em.idToModuleMap && typeof em.idToModuleMap.get === 'function') {
+				addCand(em.idToModuleMap.get(withQuery));
+				addCand(em.idToModuleMap.get(clean));
+				addCand(em.idToModuleMap.get(url));
+			}
+			if (typeof em.getModuleByUrl === 'function') {
+				addCand(em.getModuleByUrl(url));
+				addCand(em.getModuleByUrl(withQuery));
+			} else if (em.urlToIdModuleMap && typeof em.urlToIdModuleMap.get === 'function') {
+				addCand(em.urlToIdModuleMap.get(url));
+				addCand(em.urlToIdModuleMap.get(withQuery));
+			}
+			if (em.fileToModulesMap && typeof em.fileToModulesMap.get === 'function') {
+				const set = em.fileToModulesMap.get(clean);
+				if (set) {
+					for (const m of set) {
+						addCand(m);
+					}
+				}
+			}
+			for (const mod of candidates) {
+				const sm = extractSourceMapJson(mod, em);
+				if (sm) {
+					out.map = sm;
+					break;
+				}
+			}
+		}
+		if (out.map && out.startOffset > 0) {
+			break;
+		}
+	}
+	return out;
 }
 
 function flushMimirCoverage() {
 	const state = process[SESSION_KEY];
 	if (!state || !state.session) {
 		return;
+	}
+	if (globalThis.__vitest_worker__ && state.workers) {
+		state.workers.add(globalThis.__vitest_worker__);
 	}
 	try {
 		state.session.post('Profiler.takePreciseCoverage', (err, params) => {
@@ -290,13 +401,32 @@ function flushMimirCoverage() {
 						// Best-effort source capture.
 					}
 					if (scriptSource.length > 0) {
-						newSourceLines.push(JSON.stringify({
+						const smUrl = meta && meta.sourceMapURL ? meta.sourceMapURL : '';
+						let smMap = meta && meta.map ? meta.map : '';
+						let wrapperOffset = meta && meta.wrapperOffset > 0 ? meta.wrapperOffset : 0;
+						if (!smMap || wrapperOffset <= 0) {
+							const fallbackMeta = lookupWorkerMeta(state.workers, entry.url);
+							if (!smMap && fallbackMeta.map) {
+								smMap = fallbackMeta.map;
+							}
+							if (wrapperOffset <= 0 && fallbackMeta.startOffset > 0) {
+								wrapperOffset = fallbackMeta.startOffset;
+							}
+						}
+						const rec = {
 							url: entry.url,
 							file: cleanFilePath(entry.url),
 							code: scriptSource,
-							sourceMapURL: meta && meta.sourceMapURL ? meta.sourceMapURL : '',
+							sourceMapURL: smUrl,
 							anchor_shifted: false,
-						}));
+						};
+						if (smMap) {
+							rec.map = smMap;
+						}
+						if (wrapperOffset > 0 && wrapperOffset < scriptSource.length) {
+							rec.wrapper_offset = wrapperOffset;
+						}
+						newSourceLines.push(JSON.stringify(rec));
 					}
 				}
 			}
@@ -339,6 +469,10 @@ if (!process[SESSION_KEY]) {
 	);
 	const scripts = new Map();
 	const dumpedScripts = new Set();
+	const workers = new Set();
+	if (globalThis.__vitest_worker__) {
+		workers.add(globalThis.__vitest_worker__);
+	}
 
 	const session = new inspector.Session();
 	session.connect();
@@ -347,9 +481,16 @@ if (!process[SESSION_KEY]) {
 		if (!p || !p.scriptId || !shouldTrackUrl(p.url)) {
 			return;
 		}
+		const workerMeta = lookupWorkerMeta(workers, p.url);
+		let wrapperOffset = workerMeta.startOffset;
+		if (wrapperOffset <= 0 && p.startLine === 0 && typeof p.startColumn === 'number' && p.startColumn < 0) {
+			wrapperOffset = -p.startColumn;
+		}
 		scripts.set(p.scriptId, {
 			url: p.url,
 			sourceMapURL: typeof p.sourceMapURL === 'string' ? p.sourceMapURL : '',
+			map: workerMeta.map,
+			wrapperOffset,
 		});
 	});
 	session.post('Debugger.enable');
@@ -363,6 +504,7 @@ if (!process[SESSION_KEY]) {
 		sourcemapsPath,
 		scripts,
 		dumpedScripts,
+		workers,
 		flush: flushMimirCoverage,
 	};
 
@@ -372,6 +514,8 @@ if (!process[SESSION_KEY]) {
 	process.on('exit', () => {
 		flushMimirCoverage();
 	});
+} else if (globalThis.__vitest_worker__ && process[SESSION_KEY].workers) {
+	process[SESSION_KEY].workers.add(globalThis.__vitest_worker__);
 }
 
 // Register per-suite Vitest afterAll flush when running inside Vitest worker globals.
@@ -468,7 +612,7 @@ function normalizeSetupFiles(existing) {
 			? [existing]
 			: [];
 	if (!list.includes(setupFile)) {
-		list.push(setupFile);
+		list.unshift(setupFile);
 	}
 	return list;
 }

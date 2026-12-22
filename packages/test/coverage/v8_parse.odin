@@ -17,6 +17,7 @@ V8_Transform_Record :: struct {
 	map_json:       string, // Optional inline SourceMap v3 JSON string
 	source_map_url: string, // Optional `sourceMapURL` from `Debugger.scriptParsed` (inline `data:` or `.map` path)
 	anchor_shifted: bool,   // Optional backwards-compat flag when `map_json` has prepended `;` for `__mimir_cov_anchor__`
+	wrapper_offset: u32,    // UTF-16 code units prepended on line 1 (e.g., Vitest `'use strict';async (...)=>{{`)
 }
 
 // Options controlling Path B V8 coverage parsing and remapping.
@@ -262,6 +263,10 @@ _append_sourcemaps_ndjson :: proc(
 		code_raw, _ := json.object_get_string(obj, "code")
 		sm_url_raw, _ := json.object_get_string(obj, "sourceMapURL")
 		anchor_shifted, _ := json.object_get_bool(obj, "anchor_shifted")
+		wrapper_offset: u32 = 0
+		if wo, wo_ok := json.object_get_int(obj, "wrapper_offset"); wo_ok && wo > 0 && wo <= i64(max(u32)) {
+			wrapper_offset = u32(wo)
+		}
 
 		map_raw := ""
 		if map_mem, has_m := json.object_get(obj, "map"); has_m {
@@ -289,6 +294,7 @@ _append_sourcemaps_ndjson :: proc(
 			map_json       = map_s,
 			source_map_url = sm_url_s,
 			anchor_shifted = anchor_shifted,
+			wrapper_offset = wrapper_offset,
 		})
 	}
 }
@@ -1222,6 +1228,26 @@ _merge_and_process_script_group :: proc(
 		}
 	}
 
+	// Strip Vite/Vitest line-1 SSR wrapper prefix (`'use strict';async (__vite_ssr_...)=>{{`)
+	// so `code` line 1 col 0 and V8 offsets align 1:1 with SourceMap line 0 col 0 (and raw JS)!
+	wrapper_u16_strip: u32 = 0
+	wrapper_double_brace := false
+	if !any_anchor {
+		if has_tr && tr.rec.wrapper_offset > 0 {
+			wrapper_u16_strip = tr.rec.wrapper_offset
+		} else if sm_ptr != nil && sm_ptr.valid && len(sm_ptr.segments) > 0 {
+			wrapper_u16_strip = _detect_vite_ssr_wrapper_u16_len(code)
+		}
+		if wrapper_u16_strip > 0 {
+			if byte_off, b_ok := _utf16_prefix_to_byte_offset(code, wrapper_u16_strip); b_ok && byte_off > 0 && byte_off < len(code) {
+				wrapper_double_brace = byte_off >= 2 && code[byte_off - 2] == '{' && code[byte_off - 1] == '{'
+				code = code[byte_off:]
+			} else {
+				wrapper_u16_strip = 0
+			}
+		}
+	}
+
 	tbl, tbl_ok := build_utf16_line_table(code, alloc)
 	if !tbl_ok {
 		return
@@ -1291,13 +1317,14 @@ _merge_and_process_script_group :: proc(
 			fn_adj_e: u32 = 0
 			fn_valid := false
 			fn_explicit_user := false
+			eff_strip := snap.base_strip if snap.found_anchor else (snap.base_strip + wrapper_u16_strip)
 
 			for r, ridx in fn.ranges {
-				if r.end <= i64(snap.base_strip) {
+				if r.end <= i64(eff_strip) {
 					continue
 				}
-				adj_s := u32(max(r.start - i64(snap.base_strip), 0))
-				adj_e := min(u32(r.end - i64(snap.base_strip)), tbl.total_u16_len)
+				adj_s := u32(max(r.start - i64(eff_strip), 0))
+				adj_e := min(u32(r.end - i64(eff_strip)), tbl.total_u16_len)
 				if adj_e <= adj_s {
 					continue
 				}
@@ -1317,7 +1344,7 @@ _merge_and_process_script_group :: proc(
 					fn_adj_s = adj_s
 					fn_adj_e = adj_e
 					fn_valid = true
-					fn_explicit_user = r.start >= i64(snap.base_strip)
+					fn_explicit_user = r.start >= i64(eff_strip)
 					if len(fn.name) > 0 || fn.is_block {
 						fk := _Fn_Span_Key{start = fn_adj_s, end = fn_adj_e}
 						fg, ex := fn_groups[fk]
@@ -1345,7 +1372,7 @@ _merge_and_process_script_group :: proc(
 							}
 						}
 					}
-				} else if fn_valid && fn.is_block && r.start >= i64(snap.base_strip) {
+				} else if fn_valid && fn.is_block && r.start >= i64(eff_strip) {
 					fk := _Fn_Span_Key{start = fn_adj_s, end = fn_adj_e}
 					if fg, ex := fn_groups[fk]; ex {
 						_append_unique_branch(&fg.children, _Branch_Span{start = adj_s, end = adj_e})
@@ -1459,6 +1486,10 @@ _merge_and_process_script_group :: proc(
 			return
 		}
 		disk_orig := _strip_url_scheme_and_query(raw_file)
+		inline_ast_src := code
+		if wrapper_u16_strip > 0 {
+			inline_ast_src = _strip_trailing_vite_wrapper_suffix(inline_ast_src, wrapper_double_brace)
+		}
 		sites := _get_or_parse_ast_sites(
 			ast_arena,
 			work_scratch,
@@ -1467,7 +1498,7 @@ _merge_and_process_script_group :: proc(
 			disk_orig,
 			project_root,
 			canon_root,
-			code,
+			inline_ast_src,
 			alloc,
 			prefer_inline = true,
 		)
@@ -1535,6 +1566,13 @@ _merge_and_process_script_group :: proc(
 		l1, c1 := utf16_offset_to_line_col(&tbl, seg_s)
 		l2, c2 := utf16_offset_to_line_col(&tbl, seg_e - 1)
 		for ln := l1; ln <= l2; ln += 1 {
+			if has_sm {
+				lb_s := tbl.line_byte_starts[ln - 1]
+				lb_e := tbl.line_byte_starts[ln] if int(ln) < len(tbl.line_byte_starts) else tbl.total_byte_len
+				if _is_vite_ssr_synthetic_line(code[lb_s:lb_e]) {
+					continue
+				}
+			}
 			col_start := c1 if ln == l1 else u32(0)
 			col_end_incl := c2 if ln == l2 else max(u32)
 			first_col, has_exec := _find_executable_u16_col(code, &tbl, ln, col_start, col_end_incl)
@@ -2411,6 +2449,28 @@ _project_sourcemap_and_attribute_ast :: proc(
 		rel := default_rel
 		if len(raw_src) > 0 {
 			orig_abs = resolve_sourcemap_source_path(sm_arena, sm.source_root, raw_src, map_dir, alloc)
+			if !os.is_file(orig_abs) && len(project_root) > 0 {
+				trimmed_src := raw_src
+				for strings.has_prefix(trimmed_src, "/") || strings.has_prefix(trimmed_src, "./") {
+					if strings.has_prefix(trimmed_src, "/") {
+						trimmed_src = trimmed_src[1:]
+					} else {
+						trimmed_src = trimmed_src[2:]
+					}
+				}
+				if len(trimmed_src) > 0 {
+					root_cand := resolve_sourcemap_source_path(sm_arena, "", trimmed_src, project_root, alloc)
+					if os.is_file(root_cand) {
+						orig_abs = root_cand
+					}
+				}
+				if !os.is_file(orig_abs) && len(default_rel) > 0 && _path_basename(raw_src) == _path_basename(default_rel) {
+					def_cand := resolve_sourcemap_source_path(sm_arena, "", default_rel, project_root, alloc)
+					if os.is_file(def_cand) {
+						orig_abs = def_cand
+					}
+				}
+			}
 			rel = relativize_coverage_path(out_arena, orig_abs, project_root, canon_root)
 		}
 		if len(rel) == 0 || _should_skip_v8_url(rel) || (!include_tests && _is_test_file_path(rel)) {
@@ -2451,6 +2511,11 @@ _project_sourcemap_and_attribute_ast :: proc(
 	gen_line_count := u32(len(tbl.line_u16_starts))
 
 	for gen_line := u32(1); gen_line <= gen_line_count; gen_line += 1 {
+		lb_s := tbl.line_byte_starts[gen_line - 1]
+		lb_e := tbl.line_byte_starts[gen_line] if int(gen_line) < len(tbl.line_byte_starts) else tbl.total_byte_len
+		if _is_vite_ssr_synthetic_line(code[lb_s:lb_e]) {
+			continue
+		}
 		sm_line_idx := int(gen_line + anchor_line_shift) - 1
 		if sm_line_idx < 0 || sm_line_idx >= len(sm.lines) {
 			continue
@@ -2715,6 +2780,98 @@ _finalize_ast_file_acc :: proc(
 	fc.branch_pct = compute_pct(fc.branches_hit, fc.branches_total)
 	fc.func_pct = compute_pct(fc.funcs_hit, fc.funcs_total)
 	return fc
+}
+
+@(private = "file", require_results)
+_utf16_prefix_to_byte_offset :: proc "contextless" (code: string, u16_count: u32) -> (byte_off: int, ok: bool) {
+	if u16_count == 0 {
+		return 0, true
+	}
+	u16_seen: u32 = 0
+	pos := 0
+	for pos < len(code) && u16_seen < u16_count {
+		b := code[pos]
+		if b < 0x80 {
+			u16_seen += 1
+			pos += 1
+			continue
+		}
+		r, sz := utf8.decode_rune_in_string(code[pos:])
+		if sz <= 0 {
+			return 0, false
+		}
+		u16_seen += 2 if r > 0xffff else 1
+		pos += sz
+	}
+	return pos, u16_seen == u16_count
+}
+
+// Defensive fallback for Vite/Vitest SSR wrappers (`'use strict';async (__vite_ssr_...)=>{{`)
+// when a sourcemap is present but `wrapper_offset` was not explicitly serialized.
+@(private = "file", require_results)
+_detect_vite_ssr_wrapper_u16_len :: proc "contextless" (code: string) -> u32 {
+	PREFIX :: "'use strict';async (__vite_ssr_"
+	if len(code) <= len(PREFIX) || code[:len(PREFIX)] != PREFIX {
+		return 0
+	}
+	limit := min(len(code), 512)
+	for i := len(PREFIX); i < limit; i += 1 {
+		if code[i] == '\n' || code[i] == '\r' {
+			return 0
+		}
+		if code[i] == ')' && i + 4 < limit &&
+		   code[i + 1] == '=' && code[i + 2] == '>' && code[i + 3] == '{' && code[i + 4] == '{' {
+			return u32(i + 5)
+		}
+		if code[i] == ')' && i + 3 < limit &&
+		   code[i + 1] == '=' && code[i + 2] == '>' && code[i + 3] == '{' {
+			return u32(i + 4)
+		}
+	}
+	return 0
+}
+
+// Strips Vitest's trailing wrapper closure (`\n}}` or `\n}`) when parsing unwrapped plain JS inline.
+@(private = "file", require_results)
+_strip_trailing_vite_wrapper_suffix :: proc "contextless" (code: string, double_brace: bool) -> string {
+	s := code
+	if double_brace {
+		if len(s) >= 3 && s[len(s) - 3:] == "\n}}" {
+			s = s[:len(s) - 3]
+		} else if len(s) >= 2 && s[len(s) - 2:] == "}}" {
+			s = s[:len(s) - 2]
+		}
+	} else {
+		if len(s) >= 2 && s[len(s) - 2:] == "\n}" {
+			s = s[:len(s) - 2]
+		} else if len(s) >= 1 && s[len(s) - 1] == '}' {
+			s = s[:len(s) - 1]
+		}
+	}
+	return s
+}
+
+// Returns true iff a generated line is pure Vite/Vitest SSR export-hoisting boilerplate
+// (which Rolldown/MagicString.prepend maps onto original line 1 via a synthetic `AAAA,CAAA` anchor).
+@(private = "file", require_results)
+_is_vite_ssr_synthetic_line :: proc(line: string) -> bool {
+	t := strings.trim_space(line)
+	if len(t) == 0 {
+		return false
+	}
+	return strings.has_prefix(t, "__vite_ssr_exportName__(") ||
+		strings.has_prefix(t, "__vite_ssr_exportAll__(") ||
+		strings.has_prefix(t, "Object.defineProperty(__vite_ssr_exports__,")
+}
+
+@(private = "file", require_results)
+_path_basename :: proc "contextless" (p: string) -> string {
+	for i := len(p) - 1; i >= 0; i -= 1 {
+		if p[i] == '/' || p[i] == '\\' {
+			return p[i + 1:]
+		}
+	}
+	return p
 }
 
 @(private = "file", require_results)

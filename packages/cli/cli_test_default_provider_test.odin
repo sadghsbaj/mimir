@@ -5,6 +5,7 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "mimir:arena"
 import test_core "mimir_test:core"
 import config "../config"
 
@@ -518,5 +519,306 @@ coverage_provider = "v8"
 		testing.expect_value(t, re_err, nil)
 		defer delete(raw_env, alloc)
 		testing.expect(t, strings.contains(string(raw_env), `"hasNodeV8Cov":false`))
+	}
+}
+
+// Unit test for Bug 3 (`node --test` TAP v13 parser):
+// Verifies BOTH authoritative trailing summary parsing + nested describe/it YAML failure extraction
+// AND fallback counting when trailing summary lines are absent.
+@(test)
+test_node_tap_parser_nested_describe_it_and_fallback :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tap_arena: arena.Arena
+	testing.expect_value(t, arena.init(&tap_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 256 * mem.Kilobyte,
+	}), nil)
+	defer arena.destroy(&tap_arena)
+
+	// 1. Nested describe/it with pass, skip, todo, failing assertion, and authoritative summary.
+	nested_tap := strings.join({
+		"TAP version 13",
+		"# Subtest: outer suite",
+		"    # Subtest: passes simple",
+		"    ok 1 - passes simple",
+		"      ---",
+		"      duration_ms: 0.5",
+		"      type: 'test'",
+		"      ...",
+		"    # Subtest: skips case",
+		"    ok 2 - skips case # SKIP not ready",
+		"      ---",
+		"      duration_ms: 0.1",
+		"      type: 'test'",
+		"      ...",
+		"    # Subtest: todo case",
+		"    not ok 3 - todo case # TODO",
+		"      ---",
+		"      duration_ms: 0.2",
+		"      type: 'test'",
+		"      ...",
+		"    # Subtest: inner suite",
+		"        # Subtest: fails assertion",
+		"        not ok 1 - fails assertion",
+		"          ---",
+		"          duration_ms: 0.3",
+		"          type: 'test'",
+		"          location: '/repo/src/math.test.mjs:15:5'",
+		"          failureType: 'testCodeFailure'",
+		"          error: |-",
+		"            Expected values to be strictly equal:",
+		"            ",
+		"            4 !== 5",
+		"          code: 'ERR_ASSERTION'",
+		"          name: 'AssertionError'",
+		"          expected: 5",
+		"          actual: 4",
+		"          stack: |-",
+		"            TestContext.<anonymous> (file:///repo/src/math.test.mjs:16:14)",
+		"            Test.runInAsyncScope (node:async_hooks:214:14)",
+		"          ...",
+		"        # Subtest: passes inner",
+		"        ok 2 - passes inner",
+		"          ---",
+		"          duration_ms: 0.1",
+		"          type: 'test'",
+		"          ...",
+		"        1..2",
+		"    not ok 4 - inner suite",
+		"      ---",
+		"      duration_ms: 0.5",
+		"      type: 'suite'",
+		"      failureType: 'subtestsFailed'",
+		"      error: '1 subtest failed'",
+		"      ...",
+		"    1..4",
+		"not ok 1 - outer suite",
+		"  ---",
+		"  duration_ms: 1.5",
+		"  type: 'suite'",
+		"  failureType: 'subtestsFailed'",
+		"  error: '1 subtest failed'",
+		"  ...",
+		"# Subtest: passing suite",
+		"    # Subtest: works",
+		"    ok 1 - works",
+		"      ---",
+		"      type: 'test'",
+		"      ...",
+		"    1..1",
+		"ok 2 - passing suite",
+		"  ---",
+		"  type: 'suite'",
+		"  ...",
+		"1..2",
+		"# tests 6",
+		"# suites 3",
+		"# pass 3",
+		"# fail 1",
+		"# cancelled 0",
+		"# skipped 1",
+		"# todo 1",
+	}, "\n", alloc)
+	defer delete(nested_tap, alloc)
+
+	res := test_core.Test_Run_Result{runner = .Node}
+	_parse_node_tap_report(&tap_arena, nested_tap, "/repo", &res, alloc)
+	testing.expect(t, res.report_valid, "report_valid must be true")
+	testing.expect_value(t, res.passed, 3)
+	testing.expect_value(t, res.failed, 1)
+	testing.expect_value(t, res.skipped, 1)
+	testing.expect_value(t, res.todo, 1)
+	testing.expect_value(t, res.total, 6)
+	testing.expect_value(t, res.suites_total, 3)
+	testing.expect_value(t, res.suites_passed, 1)
+	testing.expect_value(t, res.suites_failed, 2)
+	testing.expect_value(t, len(res.failures), 1)
+	if len(res.failures) == 1 {
+		f := res.failures[0]
+		testing.expect_value(t, f.file, "src/math.test.mjs")
+		testing.expect_value(t, f.line, u32(15))
+		testing.expect_value(t, f.col, u32(5))
+		testing.expect_value(t, f.suite, "outer suite > inner suite")
+		testing.expect_value(t, f.name, "fails assertion")
+		testing.expect_value(t, f.kind, test_core.Failure_Kind.Assertion)
+		testing.expect_value(t, f.expected, "5")
+		testing.expect_value(t, f.got, "4")
+		testing.expect(t, strings.contains(f.message, "4 !== 5"), "failure message captures AssertionError details")
+		testing.expect_value(t, len(f.frames), 1)
+		if len(f.frames) == 1 {
+			testing.expect_value(t, f.frames[0].file, "src/math.test.mjs")
+			testing.expect_value(t, f.frames[0].line, u32(16))
+			testing.expect_value(t, f.frames[0].col, u32(14))
+		}
+	}
+
+	// 2. Fallback mode (TAP without trailing `# tests` / `# pass` summary block).
+	fallback_tap := strings.join({
+		"TAP version 13",
+		"# Subtest: groupA",
+		"    ok 1 - first",
+		"    ok 2 - second # SKIP",
+		"    not ok 3 - third",
+		"      ---",
+		"      error: 'boom'",
+		"      ...",
+		"    1..3",
+		"not ok 1 - groupA",
+		"  ---",
+		"  failureType: 'subtestsFailed'",
+		"  ...",
+		"1..1",
+	}, "\n", alloc)
+	defer delete(fallback_tap, alloc)
+
+	arena.reset(&tap_arena)
+	fb_res := test_core.Test_Run_Result{runner = .Node}
+	_parse_node_tap_report(&tap_arena, fallback_tap, "/repo", &fb_res, alloc)
+	testing.expect(t, fb_res.report_valid)
+	testing.expect_value(t, fb_res.passed, 1)
+	testing.expect_value(t, fb_res.failed, 1)
+	testing.expect_value(t, fb_res.skipped, 1)
+	testing.expect_value(t, fb_res.total, 3)
+	testing.expect_value(t, fb_res.suites_total, 1)
+	testing.expect_value(t, fb_res.suites_passed, 0)
+	testing.expect_value(t, fb_res.suites_failed, 1)
+	testing.expect_value(t, len(fb_res.failures), 1)
+	if len(fb_res.failures) == 1 {
+		testing.expect_value(t, fb_res.failures[0].suite, "groupA")
+		testing.expect_value(t, fb_res.failures[0].name, "third")
+		testing.expect_value(t, fb_res.failures[0].message, "boom")
+	}
+}
+
+// Live Node v22 E2E test for Bug 3:
+// Executes real `mimir test --runner node --coverage --json` (and compact output) on real
+// `node:test` files with nested `describe()` + `it()` (passing, skipped, AND failing cases!)
+// verifying exact `passed`, `failed`, `skipped`, `total`, `suites`, failure diagnostics, and coverage!
+@(test)
+test_cli_test_node_runner_nested_describe_it_e2e :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-node-tap-e2e-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_cov_prov_write_file(t, tmp_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+	_cov_prov_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", ".mimir/**"]
+respect_gitignore = true
+threads = 1
+`, alloc)
+
+	_cov_prov_write_file(t, tmp_dir, {"src", "calc.mjs"}, `export function add(a, b) {
+  return a + b;
+}
+export function mul(a, b) {
+  return a * b;
+}
+export function unusedSub(a, b) {
+  return a - b;
+}
+`, alloc)
+
+	// Case 1: All passing + 1 skipped inside nested `describe()` -> `it()` suites.
+	_cov_prov_write_file(t, tmp_dir, {"src", "pass.test.mjs"}, `import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { add, mul } from './calc.mjs';
+
+describe('calc', () => {
+  it('adds numbers', () => {
+    assert.equal(add(2, 3), 5);
+  });
+  it('skips pending case', { skip: true }, () => {
+    assert.equal(add(1, 1), 999);
+  });
+  describe('multiply', () => {
+    it('multiplies numbers', () => {
+      assert.equal(mul(3, 4), 12);
+    });
+  });
+});
+`, alloc)
+
+	{
+		c := _cov_prov_run_capture({"test", "--runner", "node", "--coverage", "--json", "src/pass.test.mjs"}, tmp_dir, alloc)
+		defer _cov_prov_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "node pass run failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"passed":2`), "expected passed=2, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"failed":0`), "expected failed=0, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"skipped":1`), "expected skipped=1, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"total":3`), "expected total=3, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"suites_passed":2`), "expected suites_passed=2, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"suites_total":2`), "expected suites_total=2, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"type":"coverage_summary"`), "expected coverage_summary, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"name":"unusedSub","line":7`), "expected exact unusedSub@L7, got: %s", c.stdout)
+	}
+
+	// Compact output check on passing nested suites!
+	{
+		c := _cov_prov_run_capture({"test", "--runner", "node", "src/pass.test.mjs"}, tmp_dir, alloc)
+		defer _cov_prov_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "node compact pass run failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(
+			t,
+			strings.contains(c.stdout, "test: pass passed=2 failed=0 skipped=1 total=3 suites=2/2"),
+			"expected exact compact summary, got: %s",
+			c.stdout,
+		)
+	}
+
+	// Case 2: Mixed pass + skip + failing assertion inside nested `describe()` -> `it()`!
+	_cov_prov_write_file(t, tmp_dir, {"src", "mixed.test.mjs"}, `import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { add } from './calc.mjs';
+
+describe('calc mixed', () => {
+  it('passes', () => {
+    assert.equal(add(1, 2), 3);
+  });
+  it('skipped case', { skip: true }, () => {
+    assert.equal(1, 2);
+  });
+  describe('edge cases', () => {
+    it('fails assertion cleanly', () => {
+      assert.equal(add(2, 2), 5);
+    });
+  });
+});
+
+describe('passing sibling suite', () => {
+  it('passes sibling', () => {
+    assert.equal(add(5, 5), 10);
+  });
+});
+`, alloc)
+
+	{
+		c := _cov_prov_run_capture({"test", "--runner", "node", "--coverage", "--json", "src/mixed.test.mjs"}, tmp_dir, alloc)
+		defer _cov_prov_capture_destroy(&c)
+		testing.expectf(t, c.code == .Diag_Error, "expected Diag_Error on failing node test, got %v out=%s err=%s", c.code, c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"type":"test_failure"`), "expected test_failure JSONL record, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"suite":"calc mixed > edge cases"`), "expected nested suite path, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"name":"fails assertion cleanly"`), "expected failing test name, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"kind":"assertion"`), "expected assertion failure kind, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"expected":"5"`), "expected expected=5, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"got":"4"`), "expected got=4, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"status":"fail"`), "expected status=fail, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"passed":2`), "expected passed=2, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"failed":1`), "expected failed=1, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"skipped":1`), "expected skipped=1, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"total":4`), "expected total=4, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"suites_passed":1`), "expected suites_passed=1, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"suites_failed":2`), "expected suites_failed=2, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"suites_total":3`), "expected suites_total=3, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"type":"coverage_summary"`), "expected coverage_summary even on failing test, got: %s", c.stdout)
 	}
 }
