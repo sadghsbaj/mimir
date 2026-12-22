@@ -105,7 +105,7 @@ Two UI chaos stages run on the native Chrome-CDP engine with deterministic Split
 |---|---|---|
 | `[url]` | URL | Target URL (defaults to `[test.e2e].url` / managed `start_command` when omitted). |
 | `--seed <u64\|0x...>` | decimal or `0x` hex | Deterministic PRNG seed (default: random, always printed). |
-| `--steps <N>` | `1..10000` (def `50`) | Maximum exploration steps. |
+| `--steps <N>` | `1..500` (def `40`) | Maximum exploration steps. |
 | `--time <dur>` | `ms\|s\|m` (def `30s`) | Exploration wall-clock budget (e.g. `30s`, `1m`, `5000ms`). |
 | `--profile <csv>` | CSV (alias `--profiles`) | Profiles: `double-click`, `network-race`, `network-503`, `interrupt`, `input-edge`, `all`, `default`. |
 | `--ignore-selector <sel>` | CSS selector (repeatable) | Skip matching elements during exploration. |
@@ -153,12 +153,12 @@ src/math.ts  L:80.0% (8/10)  B:50.0% (2/4)  F:66.7% (2/3)
 ## 4. Exit Codes & Diagnostic Code Partitions
 
 ### Exit Codes
-| Code | `mimir test` | `mimir test mutate` | `mimir test fuzz` |
-|---|---|---|---|
-| `0` | All tests passed (or `--changed` found 0 affected tests). Coverage never causes non-zero exit. | Mutation run succeeded, or `--changed` found 0 mutable changes (surviving mutants are informative; exit `0` unless `--min-score` fails). | Zero crashes/hangs/pollution/errors (or all replayed crashes fixed / 0 saved crashes under `--repro`/`--regression`). |
-| `1` | Test failure, timeout, runner/report error, or invalid `mimir.toml`. | Baseline test suite failed (`X9420`), schemata/worker error (`X9423`/`X9424`), score below `--min-score`, or invalid `mimir.toml`. | Crash, hang/ReDoS, prototype pollution, worker crash, failing/corrupt `--repro`/`--regression`, or invalid `mimir.toml`. |
-| `2` | Usage/flag error, missing `--config`/path, or runner not found (`X9401`). | Usage/flag error (including `--min-score` with `--dry-run`), no targets (`X9421`), runner unavailable (`X9422`), invalid options (`X9425`). | Usage/flag error (including invalid `--allow-throws`), target or `--repro` file not found (`X19100`), unsupported signature (`X19101`), unsupported Node/loader (`X19102`), invalid target (`X19108`). |
-| `3` | Filesystem/sandbox I/O error or OOM. | Cache/filesystem I/O error (`X9426`) or OOM. | Filesystem I/O (including unreadable `--repro` path) or OOM error (`X19109`). |
+| Code | `mimir test` | `mimir test mutate` | `mimir test fuzz` | `mimir test chaos` |
+|---|---|---|---|---|
+| `0` | All tests passed (or `--changed` found 0 affected tests). Coverage never causes non-zero exit. | Mutation run succeeded, or `--changed` found 0 mutable changes (surviving mutants are informative; exit `0` unless `--min-score` fails). | Zero crashes/hangs/pollution/errors (or all replayed crashes fixed / 0 saved crashes under `--repro`/`--regression`). | Zero chaos oracle failures (or replayed repro passed after fix). |
+| `1` | Test failure, timeout, runner/report error, or invalid `mimir.toml`. | Baseline test suite failed (`X9420`), schemata/worker error (`X9423`/`X9424`), score below `--min-score`, or invalid `mimir.toml`. | Crash, hang/ReDoS, prototype pollution, worker crash, failing/corrupt `--repro`/`--regression`, or invalid `mimir.toml`. | One or more chaos oracle failures (`X9480..X9487`), dev-server/runtime failure, or invalid `mimir.toml`. |
+| `2` | Usage/flag error, missing `--config`/path, or runner not found (`X9401`). | Usage/flag error (including `--min-score` with `--dry-run`), no targets (`X9421`), runner unavailable (`X9422`), invalid options (`X9425`). | Usage/flag error (including invalid `--allow-throws`), target or `--repro` file not found (`X19100`), unsupported signature (`X19101`), unsupported Node/loader (`X19102`), invalid target (`X19108`). | Usage/flag error, invalid profile/seed/steps, missing `--replay` repro (`X9488`), missing URL/config, or Chrome not found (`X9451`). |
+| `3` | Filesystem/sandbox I/O error or OOM. | Cache/filesystem I/O error (`X9426`) or OOM. | Filesystem I/O (including unreadable `--repro` path) or OOM error (`X19109`). | Filesystem/artifact I/O error or OOM. |
 
 ### Diagnostic Partitions (`X9400..X9499` & `X19100..X19199`)
 | Code Range | Domain | Exact Codes |

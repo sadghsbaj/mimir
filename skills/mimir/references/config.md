@@ -10,7 +10,7 @@
 
 ## 2. Strict Schema Reference
 
-Run `mimir schema [workspace|check|fmt|lint|map|test|test.mutate|test.fuzz|test.e2e|overrides|boundaries]` anytime to inspect the active binary's exact schema.
+Run `mimir schema [workspace|check|fmt|lint|lint.complexity|map|test|test.mutate|test.fuzz|test.e2e|test.e2e.chaos|overrides|boundaries]` anytime to inspect the active binary's exact schema.
 
 ### `[workspace]` (required)
 
@@ -155,11 +155,11 @@ Optional UI chaos testing defaults for `mimir test e2e --chaos` and `mimir test 
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `profiles` | `string[]` | `["double-click", "network-race", "interrupt", "input-edge"]` | Chaos profiles (`double-click`, `network-race`, `network-503`, `interrupt`, `input-edge`, `all`, `default`). |
-| `steps` | `int[1..10000]` | `50` | Default max steps for autonomous `mimir test chaos`. |
-| `hold_ms` | `int` | `600` | Network-race hold window in milliseconds. |
-| `duplicate_post` | `"error"\|"warn"\|"off"` | `"error"` | Duplicate mutating `POST`/`PUT`/`PATCH` (`X9483`) oracle severity policy. |
-| `duplicate_post_window_ms` | `int` | `1000` | Sliding window in milliseconds for duplicate-POST detection. |
+| `profiles` | `string[]` | `["double-click", "network-race", "interrupt", "input-edge"]` | Non-empty list of chaos profiles (`double-click`, `network-race`, `network-503`, `interrupt`, `input-edge`). |
+| `steps` | `int[1..500]` | `40` | Default max steps for autonomous `mimir test chaos`. |
+| `hold_ms` | `int[50..10000]` | `600` | Network-race hold window in milliseconds. |
+| `duplicate_post` | `"off"\|"warn"\|"error"` | `"error"` | Duplicate mutating `POST`/`PUT`/`PATCH` (`X9483`) oracle severity policy. |
+| `duplicate_post_window_ms` | `int[10..5000]` | `1000` | Sliding window in milliseconds for duplicate-POST detection. |
 | `ignore_selectors` | `string[]` | `[]` | CSS selectors skipped by autonomous chaos exploration. |
 | `ignore_duplicate_post_urls` | `string[]` | `[]` | Substring or `*` glob URL patterns exempt from `X9483` duplicate-POST checks. |
 
@@ -346,7 +346,7 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9102` | `config.io_error` | Failed to stat, read, or write config/template/directory. |
 | `X9103` | `config.too_large` | File exceeds 1 MiB (`1048576` bytes) limit. |
 | `X9104` | `config.unknown_section` | Unknown top-level section (expected `workspace`, `check`, `fmt`, `lint`, `map`, `test`, `overrides`, `boundaries`). |
-| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[map]`, `[test]`, `[test.mutate]`, `[test.fuzz]`, `[test.e2e]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, `[overrides.lint]`, or `[[boundaries]]`. |
+| `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[lint.complexity]`, `[map]`, `[test]`, `[test.mutate]`, `[test.fuzz]`, `[test.e2e]`, `[test.e2e.chaos]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, `[overrides.lint]`, `[overrides.lint.complexity]`, or `[[boundaries]]`. |
 | `X9106` | `config.missing_section` | Required `[workspace]` section missing. |
 | `X9107` | `config.missing_key` | Required key missing in a section, override entry, boundary entry (`from`, or neither `deny` nor `allow`), or `[test]` (`runner = "custom"` requires non-empty `runner_cmd`). |
 | `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array). |

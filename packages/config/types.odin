@@ -149,19 +149,20 @@ DEFAULT_TEST_E2E_PATTERN := [1]string{
 DEFAULT_TEST_E2E_CHAOS_STEPS              :: 40
 MIN_TEST_E2E_CHAOS_STEPS                  :: 1
 MAX_TEST_E2E_CHAOS_STEPS                  :: 500
-DEFAULT_TEST_E2E_CHAOS_HOLD_MS            :: 400
+DEFAULT_TEST_E2E_CHAOS_HOLD_MS            :: 600
 MIN_TEST_E2E_CHAOS_HOLD_MS                :: 50
 MAX_TEST_E2E_CHAOS_HOLD_MS                :: 10000
-DEFAULT_TEST_E2E_CHAOS_DUPLICATE_POST     :: "warn"
-DEFAULT_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS :: 150
+DEFAULT_TEST_E2E_CHAOS_DUPLICATE_POST     :: "error"
+DEFAULT_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS :: 1000
 MIN_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS     :: 10
 MAX_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS     :: 5000
 
 @(rodata)
-DEFAULT_TEST_E2E_CHAOS_PROFILES := [3]string{
+DEFAULT_TEST_E2E_CHAOS_PROFILES := [4]string{
 	"double-click",
 	"network-race",
 	"interrupt",
+	"input-edge",
 }
 
 // Configuration diagnostic codes partitioned in mimir:diag bucket X9100..=X9199.

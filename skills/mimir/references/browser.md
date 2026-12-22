@@ -123,7 +123,7 @@ Locators support strict single-match enforcement (multiple matches fail with `X9
 | `X9459` | Element not enabled | `X9474` | `expect` assertion failed |
 | `X9460` | Element not editable | `X9475` | `console.error` / uncaught `pageerror` |
 | `X9461` | Element obscured by another node | `X9476` | Failed or 4xx/5xx HTTP response |
-| `X9462` | Action / wait / navigation timeout | | |
+| `X9462` | Action / wait / navigation timeout | `X9477` | Dev-server startup / `ready_contains` failure |
 
 ## 7. Copy-Pasteable Examples
 

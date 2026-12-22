@@ -34,7 +34,7 @@ _parse_chaos_duration_ms :: proc(raw: string) -> (int, bool) {
 	return n * 1000, ok && n > 0 && n <= 3600
 }
 
-@(private = "file")
+@(private = "package")
 _emit_chaos_cli_error :: proc(
 	io_ctx: Run_IO,
 	json_mode: bool,
@@ -105,7 +105,7 @@ _map_chaos_duplicate_post_policy :: proc "contextless" (raw: string) -> chaos.Du
 	case "error":
 		return .Error
 	}
-	return .Warn
+	return .Error
 }
 
 @(private = "package", require_results)
@@ -209,6 +209,15 @@ _cmd_test_chaos :: proc(
 	has_no_sandbox := false
 	cli_no_sandbox := config.Test_E2E_No_Sandbox.Auto
 	json_mode := false
+	for a in args {
+		if a == "--" {
+			break
+		}
+		if a == "--json" {
+			json_mode = true
+			break
+		}
+	}
 	end_of_flags := false
 
 	ignore_selectors, is_err := make([dynamic]string, 0, 4, allocator)
@@ -246,12 +255,14 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--seed"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--seed' requires a u64 decimal or 0x... hex seed")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--seed' requires a u64 decimal or 0x... hex seed", allocator)
 					return .Usage_Or_Config
 				}
 				sv, sok := chaos.parse_seed(val)
 				if !sok {
-					_write_err_line(io_ctx.stderr, "error: invalid '--seed' value '", val, "' (expected u64 decimal or 0x... hex)")
+					msg := fmt.aprintf("error: invalid '--seed' value '%s' (expected u64 decimal or 0x... hex)", val, allocator = allocator)
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg, allocator)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				has_seed = true
@@ -260,12 +271,14 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--steps"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--steps' requires a positive integer")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--steps' requires a positive integer", allocator)
 					return .Usage_Or_Config
 				}
 				n, nok := strconv.parse_int(val, 10)
-				if !nok || n <= 0 || n > 10_000 {
-					_write_err_line(io_ctx.stderr, "error: invalid '--steps' value '", val, "' (expected 1..10000)")
+				if !nok || n < config.MIN_TEST_E2E_CHAOS_STEPS || n > config.MAX_TEST_E2E_CHAOS_STEPS {
+					msg := fmt.aprintf("error: invalid '--steps' value '%s' (expected 1..500)", val, allocator = allocator)
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg, allocator)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				cli_steps = n
@@ -274,12 +287,14 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--time"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--time' requires a duration (e.g. 30s, 1m, 5000ms)")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--time' requires a duration (e.g. 30s, 1m, 5000ms)", allocator)
 					return .Usage_Or_Config
 				}
 				ms, mok := _parse_chaos_duration_ms(val)
 				if !mok {
-					_write_err_line(io_ctx.stderr, "error: invalid '--time' value '", val, "' (expected e.g. 30s, 1m, 5000ms)")
+					msg := fmt.aprintf("error: invalid '--time' value '%s' (expected e.g. 30s, 1m, 5000ms)", val, allocator = allocator)
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg, allocator)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				time_budget_ms = ms
@@ -287,12 +302,14 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--profile"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--profile' requires a comma-separated profile list")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--profile' requires a comma-separated profile list", allocator)
 					return .Usage_Or_Config
 				}
 				ps, pok := chaos.parse_profile_csv(val)
 				if !pok {
-					_write_err_line(io_ctx.stderr, "error: invalid '--profile' value '", val, "' (expected: double-click,network-race,network-503,interrupt,input-edge,all)")
+					msg := fmt.aprintf("error: invalid '--profile' value '%s' (expected: double-click,network-race,network-503,interrupt,input-edge,all)", val, allocator = allocator)
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg, allocator)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				cli_profiles = ps
@@ -301,12 +318,14 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--profiles"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--profiles' requires a comma-separated profile list")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--profiles' requires a comma-separated profile list", allocator)
 					return .Usage_Or_Config
 				}
 				ps, pok := chaos.parse_profile_csv(val)
 				if !pok {
-					_write_err_line(io_ctx.stderr, "error: invalid '--profiles' value '", val, "' (expected: double-click,network-race,network-503,interrupt,input-edge,all)")
+					msg := fmt.aprintf("error: invalid '--profiles' value '%s' (expected: double-click,network-race,network-503,interrupt,input-edge,all)", val, allocator = allocator)
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg, allocator)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				cli_profiles = ps
@@ -315,7 +334,7 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--ignore-selector"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--ignore-selector' requires a non-empty CSS selector")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--ignore-selector' requires a non-empty CSS selector", allocator)
 					return .Usage_Or_Config
 				}
 				_, _ = append(&ignore_selectors, val)
@@ -323,7 +342,7 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--replay"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--replay' requires a seed or .e2e.toml repro path")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--replay' requires a seed or .e2e.toml repro path", allocator)
 					return .Usage_Or_Config
 				}
 				has_replay = true
@@ -332,11 +351,13 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--viewport"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--viewport' requires a preset (desktop|laptop|tablet|mobile) or WxH")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--viewport' requires a preset (desktop|laptop|tablet|mobile) or WxH", allocator)
 					return .Usage_Or_Config
 				}
 				if _, _, _, _, vok := driver.parse_viewport_preset(val); !vok {
-					_write_err_line(io_ctx.stderr, "error: invalid '--viewport' value '", val, "' (expected desktop|laptop|tablet|mobile or WxH)")
+					msg := fmt.aprintf("error: invalid '--viewport' value '%s' (expected desktop|laptop|tablet|mobile or WxH)", val, allocator = allocator)
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg, allocator)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				cli_viewport = val
@@ -345,7 +366,7 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--browser"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--browser' requires a non-empty executable path")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--browser' requires a non-empty executable path", allocator)
 					return .Usage_Or_Config
 				}
 				cli_browser = val
@@ -353,12 +374,14 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--no-sandbox"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--no-sandbox' requires one of: auto, always, never")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--no-sandbox' requires one of: auto, always, never", allocator)
 					return .Usage_Or_Config
 				}
 				ns, nok := _parse_no_sandbox_flag(val)
 				if !nok {
-					_write_err_line(io_ctx.stderr, "error: invalid '--no-sandbox' value '", val, "' (expected: auto, always, never)")
+					msg := fmt.aprintf("error: invalid '--no-sandbox' value '%s' (expected: auto, always, never)", val, allocator = allocator)
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg, allocator)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				has_no_sandbox = true
@@ -367,20 +390,24 @@ _cmd_test_chaos :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty file path")
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--config' requires a non-empty file path", allocator)
 					return .Usage_Or_Config
 				}
 				explicit_cfg = val
 				continue
 			}
 			if len(arg) > 0 && arg[0] == '-' {
-				_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'test chaos'; run 'mimir test chaos --help'")
+				msg := fmt.aprintf("error: unknown flag '%s' for 'test chaos'; run 'mimir test chaos --help'", arg, allocator = allocator)
+				_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg, allocator)
+				delete(msg, allocator)
 				return .Usage_Or_Config
 			}
 		}
 
 		if has_url {
-			_write_err_line(io_ctx.stderr, "error: unexpected extra positional argument '", arg, "' (expected at most one target URL)")
+			msg := fmt.aprintf("error: unexpected extra positional argument '%s' (expected at most one target URL)", arg, allocator = allocator)
+			_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg, allocator)
+			delete(msg, allocator)
 			return .Usage_Or_Config
 		}
 		cli_url = arg
@@ -388,7 +415,7 @@ _cmd_test_chaos :: proc(
 	}
 
 	if flag_headed && flag_headless {
-		_write_err_line(io_ctx.stderr, "error: '--headed' and '--headless' cannot be combined")
+		_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--headed' and '--headless' cannot be combined", allocator)
 		return .Usage_Or_Config
 	}
 

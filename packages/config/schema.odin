@@ -596,14 +596,14 @@ TEST_E2E_CHAOS_FIELDS := [7]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_CHAOS_HOLD_MS,
 		max_val   = MAX_TEST_E2E_CHAOS_HOLD_MS,
-		desc      = "hold ms (def 400)",
+		desc      = "hold ms (def 600)",
 	},
 	{
 		name     = "duplicate_post",
 		kind     = .Enum,
 		required = false,
 		allowed  = TEST_E2E_CHAOS_DUP_POST_VALUES[:],
-		desc     = `def "warn"`,
+		desc     = `def "error"`,
 	},
 	{
 		name      = "duplicate_post_window_ms",
@@ -612,7 +612,7 @@ TEST_E2E_CHAOS_FIELDS := [7]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS,
 		max_val   = MAX_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS,
-		desc      = "window ms (def 150)",
+		desc      = "window ms (def 1000)",
 	},
 	{
 		name     = "ignore_selectors",

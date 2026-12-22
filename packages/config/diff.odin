@@ -1178,15 +1178,15 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 	case "test.e2e.chaos":
 		switch key {
 		case "profiles":
-			return `["double-click", "network-race", "interrupt"]`, true
+			return `["double-click", "network-race", "interrupt", "input-edge"]`, true
 		case "steps":
 			return "40", true
 		case "hold_ms":
-			return "400", true
+			return "600", true
 		case "duplicate_post":
-			return `"warn"`, true
+			return `"error"`, true
 		case "duplicate_post_window_ms":
-			return "150", true
+			return "1000", true
 		case "ignore_selectors":
 			return "[]", true
 		case "ignore_duplicate_post_urls":

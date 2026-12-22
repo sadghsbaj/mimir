@@ -130,6 +130,15 @@ _cmd_test_e2e :: proc(
 	cli_replay := ""
 	flag_no_shrink := false
 	json_mode := false
+	for a in args {
+		if a == "--" {
+			break
+		}
+		if a == "--json" {
+			json_mode = true
+			break
+		}
+	}
 	end_of_flags := false
 
 	pos_paths, pp_err := make([dynamic]string, 0, 8, allocator)
@@ -201,7 +210,9 @@ _cmd_test_e2e :: proc(
 				raw_profs := arg[len("--chaos="):]
 				profs, pok := chaos.parse_profile_csv(raw_profs)
 				if !pok {
-					_write_err_line(io_ctx.stderr, "error: invalid '--chaos' profiles '", raw_profs, "' (expected comma-separated: double-click,network-race,network-503,interrupt,input-edge,all)")
+					msg := fmt.aprintf("error: invalid '--chaos' profiles '%s' (expected comma-separated: double-click,network-race,network-503,interrupt,input-edge,all)", raw_profs, allocator = allocator)
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				flag_chaos = true
@@ -211,12 +222,14 @@ _cmd_test_e2e :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--seed"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--seed' requires a u64 decimal or 0x... hex seed")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--seed' requires a u64 decimal or 0x... hex seed")
 					return .Usage_Or_Config
 				}
 				sv, sok := chaos.parse_seed(val)
 				if !sok {
-					_write_err_line(io_ctx.stderr, "error: invalid '--seed' value '", val, "' (expected u64 decimal or 0x... hex)")
+					msg := fmt.aprintf("error: invalid '--seed' value '%s' (expected u64 decimal or 0x... hex)", val, allocator = allocator)
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				has_seed = true
@@ -225,7 +238,7 @@ _cmd_test_e2e :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--replay"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--replay' requires a seed or .e2e.toml repro file path")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--replay' requires a seed or .e2e.toml repro file path")
 					return .Usage_Or_Config
 				}
 				has_replay = true
@@ -234,7 +247,7 @@ _cmd_test_e2e :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--url"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--url' requires a non-empty URL")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--url' requires a non-empty URL")
 					return .Usage_Or_Config
 				}
 				cli_url = val
@@ -243,7 +256,7 @@ _cmd_test_e2e :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--steps"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--steps' requires a non-empty JSON string")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--steps' requires a non-empty JSON string")
 					return .Usage_Or_Config
 				}
 				cli_steps = val
@@ -252,7 +265,7 @@ _cmd_test_e2e :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--browser"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--browser' requires a non-empty executable path")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--browser' requires a non-empty executable path")
 					return .Usage_Or_Config
 				}
 				cli_browser = val
@@ -260,11 +273,13 @@ _cmd_test_e2e :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--viewport"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--viewport' requires a preset (desktop|laptop|tablet|mobile) or WxH")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--viewport' requires a preset (desktop|laptop|tablet|mobile) or WxH")
 					return .Usage_Or_Config
 				}
 				if _, _, _, _, vok := driver.parse_viewport_preset(val); !vok {
-					_write_err_line(io_ctx.stderr, "error: invalid '--viewport' value '", val, "' (expected desktop|laptop|tablet|mobile or WxH)")
+					msg := fmt.aprintf("error: invalid '--viewport' value '%s' (expected desktop|laptop|tablet|mobile or WxH)", val, allocator = allocator)
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				cli_viewport = val
@@ -273,12 +288,14 @@ _cmd_test_e2e :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--timeout-ms"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--timeout-ms' requires a positive integer")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--timeout-ms' requires a positive integer")
 					return .Usage_Or_Config
 				}
 				parsed_ms, parse_ok := strconv.parse_int(val, 10)
 				if !parse_ok || parsed_ms <= 0 || parsed_ms > config.MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS {
-					_write_err_line(io_ctx.stderr, "error: invalid '--timeout-ms' value '", val, "' (expected 1..300000)")
+					msg := fmt.aprintf("error: invalid '--timeout-ms' value '%s' (expected 1..300000)", val, allocator = allocator)
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				has_timeout = true
@@ -287,12 +304,14 @@ _cmd_test_e2e :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--no-sandbox"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--no-sandbox' requires one of: auto, always, never")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--no-sandbox' requires one of: auto, always, never")
 					return .Usage_Or_Config
 				}
 				ns, nok := _parse_no_sandbox_flag(val)
 				if !nok {
-					_write_err_line(io_ctx.stderr, "error: invalid '--no-sandbox' value '", val, "' (expected: auto, always, never)")
+					msg := fmt.aprintf("error: invalid '--no-sandbox' value '%s' (expected: auto, always, never)", val, allocator = allocator)
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				has_no_sandbox = true
@@ -301,34 +320,36 @@ _cmd_test_e2e :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty file path")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--config' requires a non-empty file path")
 					return .Usage_Or_Config
 				}
 				explicit_cfg = val
 				continue
 			}
 			if len(arg) > 0 && arg[0] == '-' {
-				_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'test e2e'; run 'mimir test e2e --help'")
+				msg := fmt.aprintf("error: unknown flag '%s' for 'test e2e'; run 'mimir test e2e --help'", arg, allocator = allocator)
+				_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg)
+				delete(msg, allocator)
 				return .Usage_Or_Config
 			}
 		}
 
 		if _, app_err := append(&pos_paths, arg); app_err != .None {
-			_write_err_line(io_ctx.stderr, "error: out of memory")
+			_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
 			return .IO_Error
 		}
 	}
 
 	if flag_headed && flag_headless {
-		_write_err_line(io_ctx.stderr, "error: '--headed' and '--headless' cannot be combined")
+		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--headed' and '--headless' cannot be combined")
 		return .Usage_Or_Config
 	}
 	if flag_fail_console && flag_no_fail_console {
-		_write_err_line(io_ctx.stderr, "error: '--fail-on-console-error' and '--no-fail-on-console-error' cannot be combined")
+		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--fail-on-console-error' and '--no-fail-on-console-error' cannot be combined")
 		return .Usage_Or_Config
 	}
 	if has_steps && len(pos_paths) > 0 {
-		_write_err_line(io_ctx.stderr, "error: '--steps' cannot be combined with positional scenario files/dirs")
+		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--steps' cannot be combined with positional scenario files/dirs")
 		return .Usage_Or_Config
 	}
 
@@ -416,7 +437,7 @@ _cmd_test_e2e :: proc(
 			)
 			if ds_err != .None {
 				msg := detail if len(detail) > 0 else "error: failed to start E2E dev server for --replay"
-				_emit_e2e_error(io_ctx, json_mode, "X9477", msg)
+				_emit_chaos_cli_error(io_ctx, json_mode, "X9477", msg, allocator)
 				delete(detail, allocator)
 				return .Usage_Or_Config
 			}

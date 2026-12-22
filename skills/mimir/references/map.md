@@ -23,7 +23,7 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 - **Cache layout (under `[workspace].cache_dir`, default `.mimir/cache`):**
   - `<cache_dir>/map/index.v1.sqlite` (default `.mimir/cache/map/index.v1.sqlite`) — WAL-mode SQLite index (`PRAGMA user_version = 2`; auto-rebuilds transparently from v1).
   - `<cache_dir>/map/index.v1.lock` — permanent sentinel advisory lockfile.
-  - `<cache_dir>/.gitignore` — auto-created with `*\n` at the cache root so all subsystem cache artifacts (`map/`, `test/`, `mutate/`, `fuzz/`, `e2e/`, `browser/`) stay untracked while `.mimir/` itself remains version-controlled (**never** add `.mimir/` to root `.gitignore`).
+  - `<cache_dir>/.gitignore` — auto-created with `*\n` at the cache root so all subsystem cache artifacts (`map/`, `test/`, `mutate/`, `fuzz/`, `e2e/`, `browser/`, `perf/`) stay untracked while `.mimir/` itself remains version-controlled (**never** add `.mimir/` to root `.gitignore`).
 - **Sync behavior:**
   - **Zero-write fast path:** When file stats and manifests (`tsconfig.json`, `package.json`, `svelte.config.*`, `astro.config.*`) are unchanged, opens pure `READONLY` with zero disk writes.
   - **Incremental sync:** Parses only changed/added files in parallel, preserves `symbols.id` on body-only edits, re-links affected importers on export changes, and removes deleted files cleanly.
