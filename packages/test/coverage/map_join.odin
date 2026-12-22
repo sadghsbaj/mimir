@@ -129,7 +129,7 @@ join_uncovered_exports :: proc(
 			s_line := u32(s_line_i)
 			e_line := u32(e_line_i) if e_line_i >= s_line_i else s_line
 
-			if !_symbol_is_zero_hit(&fc, short_name, s_line, e_line) {
+			if !_symbol_is_zero_hit(&fc, kind, short_name, s_line, e_line) {
 				continue
 			}
 
@@ -162,22 +162,61 @@ join_uncovered_exports :: proc(
 // Internal Helpers
 // =============================================================================
 
-// P1-10: Exact 0-hit export check:
-// - If ANY executable line inside `[start_line, end_line]` was covered (`fc.covered_lines`),
-//   the symbol WAS executed -> return false (never falsely flags partially covered functions
-//   or classes with covered methods; individual uncovered methods have their own narrower spans!).
-// - Otherwise, return true if an `uncovered_funcs` entry matches exact name or exact `start_line`
-//   (never loose `start_line + 1` matching nested callbacks!), OR at least one uncovered line
-//   lies inside `[start_line, end_line]`, OR the entire file has 0 hits.
+@(private = "file", require_results)
+_uncovered_fn_matches_name :: proc "contextless" (uf_name: string, short_name: string) -> bool {
+	if len(short_name) == 0 || len(uf_name) == 0 {
+		return false
+	}
+	if uf_name == short_name {
+		return true
+	}
+	if len(uf_name) == len(short_name) + 4 &&
+	   (uf_name[:4] == "get " || uf_name[:4] == "set ") &&
+	   uf_name[4:] == short_name {
+		return true
+	}
+	return false
+}
+
+// P1-10 + Path A (`@vitest/coverage-v8`) exact 0-hit export check:
+// - Whole-file 0 hits -> return true.
+// - For non-class callable symbols (`fn`, `method`, `component`), check authoritative 0-hit
+//   function telemetry (`fc.uncovered_funcs`, from Istanbul `fnMap`/`f` or V8 functions) BEFORE
+//   `fc.covered_lines`: `@vitest/coverage-v8` (`v8-to-istanbul`) emits `s=1` on declaration
+//   header lines (covered by V8's enclosing module/class range) even when `f=0` and all body
+//   statements have 0 hits! Guard against nested callbacks by requiring exact symbol name match
+//   (with no covered body lines before `uf.line` if `uf.line > start_line`) or default/anonymous
+//   exact `start_line` match.
+// - Otherwise, if ANY executable line inside `[start_line, end_line]` was covered (`fc.covered_lines`),
+//   return false (never falsely flags partially covered functions or classes with covered methods).
+// - Otherwise, return true if an `uncovered_funcs` entry sits at exact `start_line` OR at least
+//   one uncovered line lies inside `[start_line, end_line]`.
 @(private = "file", require_results)
 _symbol_is_zero_hit :: proc "contextless" (
 	fc: ^File_Coverage,
+	kind: string,
 	short_name: string,
 	start_line: u32,
 	end_line: u32,
 ) -> bool {
 	if fc.lines_total > 0 && fc.lines_hit == 0 {
 		return true
+	}
+
+	if kind != "class" {
+		for uf in fc.uncovered_funcs {
+			if uf.line < start_line || uf.line > end_line {
+				continue
+			}
+			if _uncovered_fn_matches_name(uf.name, short_name) {
+				if uf.line == start_line || !any_line_in_ranges(start_line + 1, uf.line - 1, fc.covered_lines) {
+					return true
+				}
+			}
+			if uf.line == start_line && (len(short_name) == 0 || short_name == "default") {
+				return true
+			}
+		}
 	}
 
 	// If any executable line within this symbol's own span ran, it is NOT 0-hit.
@@ -188,7 +227,7 @@ _symbol_is_zero_hit :: proc "contextless" (
 	// 1. Exact match against a 0-hit function entry (exact name within span OR exact start line).
 	for uf in fc.uncovered_funcs {
 		if uf.line >= start_line && uf.line <= end_line {
-			if uf.line == start_line || (len(short_name) > 0 && uf.name == short_name) {
+			if uf.line == start_line || _uncovered_fn_matches_name(uf.name, short_name) {
 				return true
 			}
 		}

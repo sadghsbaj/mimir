@@ -331,21 +331,22 @@ TEST_COVERAGE_PROVIDER_VALUES := [4]string{"auto", "v8", "istanbul", "mimir-v8"}
 
 @(private = "package")
 @(rodata)
-TEST_MUTATOR_GROUP_VALUES := [14]string{
+TEST_MUTATOR_GROUP_VALUES := [15]string{
 	"all",
 	"arithmetic",
-	"comparison",
+	"equality",
 	"logical",
-	"boolean",
-	"unary",
-	"update",
 	"conditional",
-	"nullish",
+	"boolean",
 	"block",
-	"return",
-	"array",
 	"string",
-	"method",
+	"array",
+	"object",
+	"optional_chain",
+	"method_expr",
+	"assignment",
+	"update",
+	"regex",
 }
 
 @(private = "package")
@@ -380,7 +381,7 @@ TEST_MUTATE_FIELDS := [10]Field_Spec{
 		required  = false,
 		non_empty = true,
 		allowed   = TEST_MUTATOR_GROUP_VALUES[:],
-		desc      = `mutator groups: all|arithmetic|comparison|logical|boolean|unary|update|conditional|nullish|block|return|array|string|method (default ["all"])`,
+		desc      = `mutator groups: all|arithmetic|equality|logical|conditional|boolean|block|string|array|object|optional_chain|method_expr|assignment|update|regex (prefix '!' to exclude; default ["all"])`,
 	},
 	{
 		name      = "budget",

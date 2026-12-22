@@ -2738,22 +2738,132 @@ _validate_mutators_array :: proc(cfg: ^Config, val: ^toml.Value) -> ([]string, b
 		return nil, false
 	}
 
-	MUTATOR_EXPECTED :: `"all"|"arithmetic"|"comparison"|"logical"|"boolean"|"unary"|"update"|"conditional"|"nullish"|"block"|"return"|"array"|"string"|"method"`
+	MUTATOR_EXPECTED :: `"all"|"arithmetic"|"equality"|"logical"|"conditional"|"boolean"|"block"|"string"|"array"|"object"|"optional_chain"|"method_expr"|"assignment"|"update"|"regex"`
+	ALL_MUTATOR_BITS :: u32((1 << 14) - 1)
 	all_ok := true
 	valid_n := 0
+	selected_bits: u32 = 0
+	initialized := false
 	for &elem in val.array {
-		if _, ok := _expect_enum(
+		if elem.kind != .String {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_TYPE_MISMATCH,
+				elem.span,
+				"config.type_mismatch",
+				MUTATOR_EXPECTED,
+				_toml_kind_name(elem.kind),
+				"test.mutate.mutators elements must be mutator group names (optional leading '!' to exclude)",
+			)
+			all_ok = false
+			continue
+		}
+
+		raw := elem.str_val
+		if len(raw) > 0 && raw[0] == '!' {
+			inner := raw[1:]
+			if len(inner) == 0 {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+					elem.span,
+					"config.value_out_of_range",
+					MUTATOR_EXPECTED,
+					raw,
+					"negated mutator must specify a family name after '!' (e.g. '!block')",
+				)
+				all_ok = false
+				continue
+			}
+			if inner == "all" {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+					elem.span,
+					"config.value_out_of_range",
+					MUTATOR_EXPECTED,
+					raw,
+					"'!all' is not allowed; exclude individual mutator families (e.g. '!block')",
+				)
+				all_ok = false
+				continue
+			}
+
+			fam_idx := -1
+			for cand, i in TEST_MUTATOR_GROUP_VALUES[1:] {
+				if inner == cand {
+					fam_idx = i
+					break
+				}
+			}
+			if fam_idx < 0 {
+				d := diag.Diagnostic{
+					span      = elem.span,
+					source_id = CONFIG_SOURCE_ID,
+					code      = DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+					severity  = .Error,
+					tag       = "config.value_out_of_range",
+					expected  = MUTATOR_EXPECTED,
+					found     = raw,
+				}
+				if suggestion, sok := _closest_key(inner, TEST_MUTATOR_GROUP_VALUES[1:]); sok {
+					quoted, _ := arena.alloc_concat(&cfg.arena, `"!`, suggestion, `"`)
+					hint, _ := arena.alloc_concat(&cfg.arena, "Did you mean ", quoted, "?")
+					d.hint = hint
+					diag.diag_set_fix(&d, diag.Fix_Edit{
+						span        = elem.span,
+						replacement = quoted,
+					}, .Suggestion)
+				} else {
+					d.hint = "negated mutator must reference one of the 14 mutator families (e.g. '!block')"
+				}
+				diag.bag_push(&cfg.diags, d)
+				all_ok = false
+				continue
+			}
+
+			if !initialized {
+				selected_bits = ALL_MUTATOR_BITS
+				initialized = true
+			}
+			selected_bits &~= u32(1) << u32(fam_idx)
+			out[valid_n] = raw
+			valid_n += 1
+			continue
+		}
+
+		idx, ok := _expect_enum(
 			cfg,
 			&elem,
 			"test.mutate.mutators",
 			MUTATOR_EXPECTED,
 			TEST_MUTATOR_GROUP_VALUES[:],
-		); !ok {
+		)
+		if !ok {
 			all_ok = false
 			continue
 		}
-		out[valid_n] = elem.str_val
+		if idx == 0 {
+			selected_bits = ALL_MUTATOR_BITS
+		} else {
+			selected_bits |= u32(1) << u32(idx - 1)
+		}
+		initialized = true
+		out[valid_n] = raw
 		valid_n += 1
+	}
+
+	if all_ok && selected_bits == 0 {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"non-empty resolved mutator set",
+			"empty",
+			"test.mutate.mutators excludes all selected mutator families; keep at least one active family",
+		)
+		return nil, false
 	}
 
 	return out[:valid_n], all_ok

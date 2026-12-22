@@ -1198,3 +1198,216 @@ _encode_base64_test :: proc(input: string, alloc: mem.Allocator) -> string {
 	}
 	return string(buf[:w])
 }
+
+// Regression test for Path A (`@vitest/coverage-v8`) `map_join`:
+// Verifies BOTH real `@vitest/coverage-v8` shapes against a real `mimir_map` SQLite DB:
+// 1. Declaration line has `s=1` (V8 enclosing script/class range) while body lines have `s=0` and `fnMap`/`f=0`
+// 2. No statement on declaration line (L41/L63), statements only on body lines (L42-46/L64-65) with `s=0` and `fnMap`/`f=0`
+// Ensures `unusedHelper` and `Calculator.unusedMethod` are surfaced while covered functions,
+// partially covered functions with nested callbacks, covered classes, and `type`/`interface` stay excluded.
+@(test)
+test_path_a_vitest_v8_coverage_final_map_join_uncovered_exports :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-path-a-v8", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	// Build a realistic TypeScript file with `unusedHelper` at L41 and `Calculator.unusedMethod` at L63
+	// plus covered functions, partially covered functions with nested callbacks, and `type`/`interface`.
+	sb, _ := strings.builder_make(0, 2048, alloc)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "export type FormatMode = 'short' | 'long';\n") // L1
+	strings.write_string(&sb, "export interface CalcConfig {\n")              // L2
+	strings.write_string(&sb, "  precision: number;\n")                       // L3
+	strings.write_string(&sb, "}\n")                                          // L4
+	strings.write_string(&sb, "\n")                                           // L5
+	strings.write_string(&sb, "export function coveredFn(a: number): number {\n") // L6
+	strings.write_string(&sb, "  return a + 1;\n")                            // L7
+	strings.write_string(&sb, "}\n")                                          // L8
+	strings.write_string(&sb, "\n")                                           // L9
+	strings.write_string(&sb, "export function oneLineOuter(xs: number[]): number[] { return xs.map(() => 2); }\n") // L10
+	strings.write_string(&sb, "\n")                                           // L11
+	strings.write_string(&sb, "export function partialFn(flag: boolean): number {\n") // L12
+	strings.write_string(&sb, "  if (flag) {\n")                              // L13
+	strings.write_string(&sb, "    return 1;\n")                              // L14
+	strings.write_string(&sb, "  }\n")                                        // L15
+	strings.write_string(&sb, "  const cb = () => 2;\n")                      // L16
+	strings.write_string(&sb, "  return cb();\n")                             // L17
+	strings.write_string(&sb, "}\n")                                          // L18
+	for ln := 19; ln <= 40; ln += 1 {
+		strings.write_string(&sb, "// filler\n")
+	}
+	// L41..46: unusedHelper
+	strings.write_string(&sb, "export function unusedHelper(x: number): number {\n") // L41
+	strings.write_string(&sb, "  const a = x * 2;\n")                                // L42
+	strings.write_string(&sb, "  const b = a + 1;\n")                                // L43
+	strings.write_string(&sb, "  const c = b - 3;\n")                                // L44
+	strings.write_string(&sb, "  return c;\n")                                       // L45
+	strings.write_string(&sb, "}\n")                                                 // L46
+	for ln := 47; ln <= 56; ln += 1 {
+		strings.write_string(&sb, "// filler\n")
+	}
+	// L57..66: export class Calculator with covered `add` (L58..60) and uncovered `unusedMethod` (L63..65)
+	strings.write_string(&sb, "export class Calculator {\n")                         // L57
+	strings.write_string(&sb, "  add(a: number, b: number): number {\n")             // L58
+	strings.write_string(&sb, "    return a + b;\n")                                 // L59
+	strings.write_string(&sb, "  }\n")                                               // L60
+	strings.write_string(&sb, "\n")                                                  // L61
+	strings.write_string(&sb, "  // never invoked\n")                                // L62
+	strings.write_string(&sb, "  unusedMethod(a: number, b: number): number {\n")    // L63
+	strings.write_string(&sb, "    const d = a - b;\n")                              // L64
+	strings.write_string(&sb, "    return d * 2;\n")                                 // L65
+	strings.write_string(&sb, "  }\n")                                               // L66
+	strings.write_string(&sb, "}\n")                                                 // L67
+
+	mod_path, _ := _join_path_alloc(src_dir, "strings.ts", alloc)
+	defer delete(mod_path, alloc)
+	testing.expect(t, os.write_entire_file(mod_path, strings.to_string(sb)) == nil, "write src/strings.ts")
+
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", alloc)
+	defer delete(cache_dir, alloc)
+	_, sync_err := mimir_map.sync_workspace(mimir_map.Map_Options{
+		project_root = root,
+		cache_dir    = ".mimir/cache",
+	}, alloc)
+	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
+
+	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	defer delete(db_path, alloc)
+
+	has_export :: proc(list: []Uncovered_Export, qn: string) -> bool {
+		for e in list {
+			if e.qualname == qn {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Shape A (exact live `@vitest/coverage-v8@3.2.7` output):
+	// Declaration lines L41 & L63 have `s=1` (from V8 module/class range!), body lines L42-46 & L64-66 have `s=0`,
+	// and `fnMap`/`f` explicitly records `unusedHelper@L41 = 0` and `unusedMethod@L63 = 0`!
+	// Also includes covered `oneLineOuter@L10` (`f=1`) with an unexecuted inner anonymous callback (`f=0` at L10),
+	// and `partialFn@L12` (`f=1`) with uncovered inner `cb@L16` (`f=0`).
+	cov_v8_decl_hit := fmt.aprintf(`{{
+		"%s": {{
+			"path": "%s",
+			"statementMap": {{
+				"0": {{"start": {{"line": 6, "column": 0}}, "end": {{"line": 6, "column": 42}}}},
+				"1": {{"start": {{"line": 7, "column": 0}}, "end": {{"line": 7, "column": 15}}}},
+				"2": {{"start": {{"line": 10, "column": 0}}, "end": {{"line": 10, "column": 78}}}},
+				"3": {{"start": {{"line": 12, "column": 0}}, "end": {{"line": 12, "column": 48}}}},
+				"4": {{"start": {{"line": 13, "column": 0}}, "end": {{"line": 13, "column": 14}}}},
+				"5": {{"start": {{"line": 14, "column": 0}}, "end": {{"line": 14, "column": 13}}}},
+				"6": {{"start": {{"line": 16, "column": 0}}, "end": {{"line": 16, "column": 21}}}},
+				"7": {{"start": {{"line": 17, "column": 0}}, "end": {{"line": 17, "column": 14}}}},
+				"8": {{"start": {{"line": 41, "column": 0}}, "end": {{"line": 41, "column": 49}}}},
+				"9": {{"start": {{"line": 42, "column": 0}}, "end": {{"line": 42, "column": 18}}}},
+				"10": {{"start": {{"line": 43, "column": 0}}, "end": {{"line": 43, "column": 18}}}},
+				"11": {{"start": {{"line": 44, "column": 0}}, "end": {{"line": 44, "column": 18}}}},
+				"12": {{"start": {{"line": 45, "column": 0}}, "end": {{"line": 45, "column": 11}}}},
+				"13": {{"start": {{"line": 46, "column": 0}}, "end": {{"line": 46, "column": 1}}}},
+				"14": {{"start": {{"line": 57, "column": 0}}, "end": {{"line": 57, "column": 25}}}},
+				"15": {{"start": {{"line": 58, "column": 0}}, "end": {{"line": 58, "column": 37}}}},
+				"16": {{"start": {{"line": 59, "column": 0}}, "end": {{"line": 59, "column": 17}}}},
+				"17": {{"start": {{"line": 63, "column": 0}}, "end": {{"line": 63, "column": 46}}}},
+				"18": {{"start": {{"line": 64, "column": 0}}, "end": {{"line": 64, "column": 20}}}},
+				"19": {{"start": {{"line": 65, "column": 0}}, "end": {{"line": 65, "column": 17}}}},
+				"20": {{"start": {{"line": 66, "column": 0}}, "end": {{"line": 66, "column": 3}}}}
+			}},
+			"s": {{"0":1,"1":1,"2":1,"3":1,"4":1,"5":1,"6":0,"7":0,"8":1,"9":0,"10":0,"11":0,"12":0,"13":0,"14":1,"15":1,"16":1,"17":1,"18":0,"19":0,"20":0}},
+			"fnMap": {{
+				"0": {{"name": "coveredFn", "decl": {{"start": {{"line": 6, "column": 7}}, "end": {{"line": 8, "column": 1}}}}, "loc": {{"start": {{"line": 6, "column": 7}}, "end": {{"line": 8, "column": 1}}}}, "line": 6}},
+				"1": {{"name": "oneLineOuter", "decl": {{"start": {{"line": 10, "column": 7}}, "end": {{"line": 10, "column": 78}}}}, "loc": {{"start": {{"line": 10, "column": 7}}, "end": {{"line": 10, "column": 78}}}}, "line": 10}},
+				"2": {{"name": "(anonymous)", "decl": {{"start": {{"line": 10, "column": 66}}, "end": {{"line": 10, "column": 74}}}}, "loc": {{"start": {{"line": 10, "column": 66}}, "end": {{"line": 10, "column": 74}}}}, "line": 10}},
+				"3": {{"name": "partialFn", "decl": {{"start": {{"line": 12, "column": 7}}, "end": {{"line": 18, "column": 1}}}}, "loc": {{"start": {{"line": 12, "column": 7}}, "end": {{"line": 18, "column": 1}}}}, "line": 12}},
+				"4": {{"name": "cb", "decl": {{"start": {{"line": 16, "column": 13}}, "end": {{"line": 16, "column": 20}}}}, "loc": {{"start": {{"line": 16, "column": 13}}, "end": {{"line": 16, "column": 20}}}}, "line": 16}},
+				"5": {{"name": "unusedHelper", "decl": {{"start": {{"line": 41, "column": 7}}, "end": {{"line": 46, "column": 1}}}}, "loc": {{"start": {{"line": 41, "column": 7}}, "end": {{"line": 46, "column": 1}}}}, "line": 41}},
+				"6": {{"name": "add", "decl": {{"start": {{"line": 58, "column": 2}}, "end": {{"line": 60, "column": 3}}}}, "loc": {{"start": {{"line": 58, "column": 2}}, "end": {{"line": 60, "column": 3}}}}, "line": 58}},
+				"7": {{"name": "unusedMethod", "decl": {{"start": {{"line": 63, "column": 2}}, "end": {{"line": 66, "column": 3}}}}, "loc": {{"start": {{"line": 63, "column": 2}}, "end": {{"line": 66, "column": 3}}}}, "line": 63}}
+			}},
+			"f": {{"0":1,"1":1,"2":0,"3":1,"4":0,"5":0,"6":1,"7":0}},
+			"branchMap": {{}},
+			"b": {{}}
+		}}
+	}}`, mod_path, mod_path, allocator = alloc)
+	defer delete(cov_v8_decl_hit, alloc)
+
+	{
+		rep, err := parse_istanbul_coverage(cov_v8_decl_hit, root, .Vitest_V8, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect(t, join_uncovered_exports(&rep, db_path, alloc), "map_join ok (decl s=1 shape)")
+		testing.expect(t, rep.map_joined, "map_joined true")
+		testing.expect_value(t, len(rep.files), 1)
+		fc := rep.files[0]
+
+		testing.expect(t, has_export(fc.uncovered_exports, "unusedHelper"), "unusedHelper surfaced despite decl line s=1")
+		testing.expect(t, has_export(fc.uncovered_exports, "Calculator.unusedMethod"), "Calculator.unusedMethod surfaced despite decl line s=1")
+		testing.expect(t, !has_export(fc.uncovered_exports, "coveredFn"), "coveredFn excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "oneLineOuter"), "covered oneLineOuter with inner anon cb excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "partialFn"), "partially covered partialFn excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "Calculator"), "covered Calculator class excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "Calculator.add"), "covered Calculator.add excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "FormatMode"), "type export excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "CalcConfig"), "interface export excluded")
+	}
+
+	// Shape B (no statement emitted on declaration lines L41/L63; statements only on body lines L42-45 & L64-65 with s=0):
+	cov_v8_body_only := fmt.aprintf(`{{
+		"%s": {{
+			"path": "%s",
+			"statementMap": {{
+				"0": {{"start": {{"line": 7, "column": 2}}, "end": {{"line": 7, "column": 15}}}},
+				"1": {{"start": {{"line": 14, "column": 4}}, "end": {{"line": 14, "column": 13}}}},
+				"2": {{"start": {{"line": 16, "column": 2}}, "end": {{"line": 16, "column": 21}}}},
+				"3": {{"start": {{"line": 42, "column": 2}}, "end": {{"line": 42, "column": 18}}}},
+				"4": {{"start": {{"line": 43, "column": 2}}, "end": {{"line": 43, "column": 18}}}},
+				"5": {{"start": {{"line": 44, "column": 2}}, "end": {{"line": 44, "column": 18}}}},
+				"6": {{"start": {{"line": 45, "column": 2}}, "end": {{"line": 45, "column": 11}}}},
+				"7": {{"start": {{"line": 59, "column": 4}}, "end": {{"line": 59, "column": 17}}}},
+				"8": {{"start": {{"line": 64, "column": 4}}, "end": {{"line": 64, "column": 20}}}},
+				"9": {{"start": {{"line": 65, "column": 4}}, "end": {{"line": 65, "column": 17}}}}
+			}},
+			"s": {{"0":1,"1":1,"2":0,"3":0,"4":0,"5":0,"6":0,"7":1,"8":0,"9":0}},
+			"fnMap": {{
+				"0": {{"name": "coveredFn", "decl": {{"start": {{"line": 6, "column": 7}}}}, "loc": {{"start": {{"line": 6, "column": 7}}, "end": {{"line": 8, "column": 1}}}}, "line": 6}},
+				"1": {{"name": "partialFn", "decl": {{"start": {{"line": 12, "column": 7}}}}, "loc": {{"start": {{"line": 12, "column": 7}}, "end": {{"line": 18, "column": 1}}}}, "line": 12}},
+				"2": {{"name": "unusedHelper", "decl": {{"start": {{"line": 41, "column": 7}}}}, "loc": {{"start": {{"line": 41, "column": 7}}, "end": {{"line": 46, "column": 1}}}}, "line": 41}},
+				"3": {{"name": "add", "decl": {{"start": {{"line": 58, "column": 2}}}}, "loc": {{"start": {{"line": 58, "column": 2}}, "end": {{"line": 60, "column": 3}}}}, "line": 58}},
+				"4": {{"name": "unusedMethod", "decl": {{"start": {{"line": 63, "column": 2}}}}, "loc": {{"start": {{"line": 63, "column": 2}}, "end": {{"line": 66, "column": 3}}}}, "line": 63}}
+			}},
+			"f": {{"0":1,"1":1,"2":0,"3":1,"4":0}},
+			"branchMap": {{}},
+			"b": {{}}
+		}}
+	}}`, mod_path, mod_path, allocator = alloc)
+	defer delete(cov_v8_body_only, alloc)
+
+	{
+		rep, err := parse_istanbul_coverage(cov_v8_body_only, root, .Vitest_V8, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect(t, join_uncovered_exports(&rep, db_path, alloc), "map_join ok (body-only shape)")
+		fc := rep.files[0]
+
+		testing.expect(t, has_export(fc.uncovered_exports, "unusedHelper"), "unusedHelper surfaced in body-only shape")
+		testing.expect(t, has_export(fc.uncovered_exports, "Calculator.unusedMethod"), "Calculator.unusedMethod surfaced in body-only shape")
+		testing.expect(t, !has_export(fc.uncovered_exports, "coveredFn"), "coveredFn excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "partialFn"), "partialFn excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "Calculator"), "Calculator excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "Calculator.add"), "Calculator.add excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "FormatMode"), "type excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "CalcConfig"), "interface excluded")
+	}
+}

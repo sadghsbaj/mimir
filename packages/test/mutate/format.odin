@@ -11,150 +11,220 @@ import test_core "mimir_test:core"
 @(private = "file")
 _MAX_COMPACT_SNIPPET :: 48
 
-// Formats `res` either as compact AI-first text (`json == false`) or strict RFC 8259 JSONL (`json == true`).
-format_mutate_result :: proc(w: io.Writer, res: ^Mutate_Result, json: bool = false) {
-	if json {
-		format_mutate_result_jsonl(w, res)
-	} else {
-		format_mutate_result_compact(w, res)
+// Zero-allocation sticky-error io.Writer adapter so `fmt.wprintf` and `io.write_*`
+// consistently surface the first underlying write failure.
+@(private = "file")
+_Err_Writer_State :: struct {
+	inner: io.Writer,
+	err:   io.Error,
+}
+
+@(private = "file")
+_err_writer_proc :: proc(
+	stream_data: rawptr,
+	mode: io.Stream_Mode,
+	p: []byte,
+	offset: i64,
+	whence: io.Seek_From,
+) -> (
+	n: i64,
+	err: io.Error,
+) {
+	_ = offset
+	_ = whence
+	st := (^_Err_Writer_State)(stream_data)
+	#partial switch mode {
+	case .Write:
+		if st.err != .None {
+			return 0, st.err
+		}
+		written, werr := io.write(st.inner, p)
+		if werr != .None {
+			st.err = werr
+		}
+		return i64(written), werr
+	case .Query:
+		return io.query_utility({.Write})
 	}
+	return 0, .Empty
+}
+
+// Formats `res` either as compact AI-first text (`json == false`) or strict RFC 8259 JSONL (`json == true`).
+format_mutate_result :: proc(w: io.Writer, res: ^Mutate_Result, json: bool = false) -> io.Error {
+	if json {
+		return format_mutate_result_jsonl(w, res)
+	}
+	return format_mutate_result_compact(w, res)
 }
 
 // Compact AI-first text report:
-// - 1-line summary header with Stryker score and counts
-// - Concise actionable list of SURVIVED and NO_COVERAGE mutants:
+// - 1-line summary header with Stryker score and counts (includes `runtime_error=<N>` whenever > 0)
+// - Concise actionable list of SURVIVED, NO_COVERAGE, and RUNTIME_ERROR mutants:
 //     SURVIVED file:line:col [mutator] orig -> repl (tests=N)
 //     NO_COVERAGE file:line:col [mutator] orig -> repl (tests=0)
+//     RUNTIME_ERROR file:line:col [mutator] orig -> repl (error=...)
 // - Diagnostics (if any)
-format_mutate_result_compact :: proc(w: io.Writer, res: ^Mutate_Result) {
+format_mutate_result_compact :: proc(w: io.Writer, res: ^Mutate_Result) -> io.Error {
 	if res == nil {
-		return
+		return .None
 	}
+
+	ew_state := _Err_Writer_State{inner = w}
+	ew := io.Writer{procedure = _err_writer_proc, data = &ew_state}
 
 	s := res.summary
 	if s.has_score {
 		_ = fmt.wprintf(
-			w,
-			"mutate: score=%.1f%% killed=%d timeout=%d survived=%d no_coverage=%d compile_error=%d ignored=%d total=%d cache=%d duration=%dms\n",
+			ew,
+			"mutate: score=%.1f%% killed=%d timeout=%d survived=%d no_coverage=%d compile_error=%d",
 			s.score,
 			s.killed,
 			s.timeout,
 			s.survived,
 			s.no_coverage,
 			s.compile_error,
-			s.ignored,
-			s.total,
-			s.cache_hits,
-			s.duration_ms,
 		)
 	} else {
 		_ = fmt.wprintf(
-			w,
-			"mutate: score=n/a killed=%d timeout=%d survived=%d no_coverage=%d compile_error=%d ignored=%d total=%d cache=%d duration=%dms\n",
+			ew,
+			"mutate: score=n/a killed=%d timeout=%d survived=%d no_coverage=%d compile_error=%d",
 			s.killed,
 			s.timeout,
 			s.survived,
 			s.no_coverage,
 			s.compile_error,
-			s.ignored,
-			s.total,
-			s.cache_hits,
-			s.duration_ms,
 		)
 	}
+	if s.runtime_error > 0 {
+		_ = fmt.wprintf(ew, " runtime_error=%d", s.runtime_error)
+	}
+	_ = fmt.wprintf(
+		ew,
+		" ignored=%d total=%d cache=%d duration=%dms\n",
+		s.ignored,
+		s.total,
+		s.cache_hits,
+		s.duration_ms,
+	)
 
 	for m in res.mutants {
-		if m.status != .Survived && m.status != .No_Coverage {
+		if m.status != .Survived && m.status != .No_Coverage && m.status != .Runtime_Error {
 			continue
 		}
-		label := "SURVIVED" if m.status == .Survived else "NO_COVERAGE"
-		_ = fmt.wprintf(w, "%s %s:%d:%d [%s] ", label, m.file_rel, m.line, m.col, m.mutator)
-		_write_compact_snippet(w, m.original, _MAX_COMPACT_SNIPPET)
-		_, _ = io.write_string(w, " -> ")
-		_write_compact_snippet(w, m.replacement, _MAX_COMPACT_SNIPPET)
-		_ = fmt.wprintf(w, " (tests=%d)\n", len(m.covering_tests))
+		label := "SURVIVED"
+		if m.status == .No_Coverage {
+			label = "NO_COVERAGE"
+		} else if m.status == .Runtime_Error {
+			label = "RUNTIME_ERROR"
+		}
+		_ = fmt.wprintf(ew, "%s %s:%d:%d [%s] ", label, m.file_rel, m.line, m.col, m.mutator)
+		_write_compact_snippet(ew, m.original, _MAX_COMPACT_SNIPPET)
+		_, _ = io.write_string(ew, " -> ")
+		_write_compact_snippet(ew, m.replacement, _MAX_COMPACT_SNIPPET)
+		if m.status == .Runtime_Error {
+			err_msg := m.error_message if len(m.error_message) > 0 else m.killing_test
+			_, _ = io.write_string(ew, " (error=")
+			if len(err_msg) > 0 {
+				_write_single_line(ew, err_msg)
+			} else {
+				_, _ = io.write_string(ew, "unknown")
+			}
+			_, _ = io.write_string(ew, ")\n")
+		} else {
+			_ = fmt.wprintf(ew, " (tests=%d)\n", len(m.covering_tests))
+		}
 	}
 
 	for d in res.diagnostics {
-		_ = diag.code_write(w, d.code)
-		_, _ = io.write_string(w, ": ")
-		_write_single_line(w, d.message)
+		_ = diag.code_write(ew, d.code)
+		_, _ = io.write_string(ew, ": ")
+		_write_single_line(ew, d.message)
 		if len(d.file) > 0 {
-			_, _ = io.write_string(w, " [")
-			_, _ = io.write_string(w, d.file)
-			_ = io.write_byte(w, ']')
+			_, _ = io.write_string(ew, " [")
+			_, _ = io.write_string(ew, d.file)
+			_ = io.write_byte(ew, ']')
 		}
 		if len(d.hint) > 0 {
-			_, _ = io.write_string(w, " | hint: ")
-			_write_single_line(w, d.hint)
+			_, _ = io.write_string(ew, " | hint: ")
+			_write_single_line(ew, d.hint)
 		}
-		_ = io.write_byte(w, '\n')
+		_ = io.write_byte(ew, '\n')
 	}
+
+	return ew_state.err
 }
 
 // Strict RFC 8259 JSONL format:
 // - Per-mutant records: `{"type":"mutate_mutant",...}`
 // - Per-diagnostic records (if any): `{"type":"mutate_diagnostic",...}`
 // - Final summary record: `{"type":"mutate_summary",...}`
-format_mutate_result_jsonl :: proc(w: io.Writer, res: ^Mutate_Result) {
+format_mutate_result_jsonl :: proc(w: io.Writer, res: ^Mutate_Result) -> io.Error {
 	if res == nil {
-		return
+		return .None
 	}
 
+	ew_state := _Err_Writer_State{inner = w}
+	ew := io.Writer{procedure = _err_writer_proc, data = &ew_state}
+
 	for m in res.mutants {
-		_, _ = io.write_string(w, `{"type":"mutate_mutant","id":`)
-		_ = fmt.wprintf(w, `%d,"hash":"%016x","file":`, m.id, m.hash)
-		_ = test_core.write_json_string(w, m.file_rel)
+		_, _ = io.write_string(ew, `{"type":"mutate_mutant","id":`)
+		_ = fmt.wprintf(ew, `%d,"hash":"%016x","file":`, m.id, m.hash)
+		_ = test_core.write_json_string(ew, m.file_rel)
 		_ = fmt.wprintf(
-			w,
+			ew,
 			`,"line":%d,"col":%d,"end_line":%d,"end_col":%d,"mutator":`,
 			m.line,
 			m.col,
 			m.end_line,
 			m.end_col,
 		)
-		_ = test_core.write_json_string(w, m.mutator)
-		_, _ = io.write_string(w, `,"status":`)
-		_ = test_core.write_json_string(w, mutant_status_name(m.status))
-		_, _ = io.write_string(w, `,"original":`)
-		_ = test_core.write_json_string(w, m.original)
-		_, _ = io.write_string(w, `,"replacement":`)
-		_ = test_core.write_json_string(w, m.replacement)
-		_, _ = io.write_string(w, `,"killing_test":`)
-		_ = test_core.write_json_string(w, m.killing_test)
+		_ = test_core.write_json_string(ew, m.mutator)
+		_, _ = io.write_string(ew, `,"status":`)
+		_ = test_core.write_json_string(ew, mutant_status_name(m.status))
+		_, _ = io.write_string(ew, `,"original":`)
+		_ = test_core.write_json_string(ew, m.original)
+		_, _ = io.write_string(ew, `,"replacement":`)
+		_ = test_core.write_json_string(ew, m.replacement)
+		_, _ = io.write_string(ew, `,"killing_test":`)
+		_ = test_core.write_json_string(ew, m.killing_test)
+		if len(m.error_message) > 0 || m.status == .Runtime_Error {
+			_, _ = io.write_string(ew, `,"error_message":`)
+			err_msg := m.error_message if len(m.error_message) > 0 else m.killing_test
+			_ = test_core.write_json_string(ew, err_msg)
+		}
 		_ = fmt.wprintf(
-			w,
+			ew,
 			`,"duration_ms":%d,"tests":%d,"static_hit":%s,"from_cache":%s`,
 			m.duration_ms,
 			len(m.covering_tests),
 			"true" if m.is_static_hit else "false",
 			"true" if m.from_cache else "false",
 		)
-		_, _ = io.write_string(w, "}\n")
+		_, _ = io.write_string(ew, "}\n")
 	}
 
 	for d in res.diagnostics {
-		_, _ = io.write_string(w, `{"type":"mutate_diagnostic","code":"`)
-		_ = diag.code_write(w, d.code)
-		_, _ = io.write_string(w, `","message":`)
-		_ = test_core.write_json_string(w, d.message)
-		_, _ = io.write_string(w, `,"hint":`)
-		_ = test_core.write_json_string(w, d.hint)
-		_, _ = io.write_string(w, `,"file":`)
-		_ = test_core.write_json_string(w, d.file)
-		_, _ = io.write_string(w, "}\n")
+		_, _ = io.write_string(ew, `{"type":"mutate_diagnostic","code":"`)
+		_ = diag.code_write(ew, d.code)
+		_, _ = io.write_string(ew, `","message":`)
+		_ = test_core.write_json_string(ew, d.message)
+		_, _ = io.write_string(ew, `,"hint":`)
+		_ = test_core.write_json_string(ew, d.hint)
+		_, _ = io.write_string(ew, `,"file":`)
+		_ = test_core.write_json_string(ew, d.file)
+		_, _ = io.write_string(ew, "}\n")
 	}
 
 	s := res.summary
-	_, _ = io.write_string(w, `{"type":"mutate_summary","ok":`)
-	_, _ = io.write_string(w, "true" if res.ok else "false")
+	_, _ = io.write_string(ew, `{"type":"mutate_summary","ok":`)
+	_, _ = io.write_string(ew, "true" if res.ok else "false")
 	if s.has_score {
-		_ = fmt.wprintf(w, `,"score":%.2f`, s.score)
+		_ = fmt.wprintf(ew, `,"score":%.2f`, s.score)
 	} else {
-		_, _ = io.write_string(w, `,"score":null`)
+		_, _ = io.write_string(ew, `,"score":null`)
 	}
 	_ = fmt.wprintf(
-		w,
+		ew,
 		`,"total":%d,"killed":%d,"timeout":%d,"survived":%d,"no_coverage":%d,"compile_error":%d,"runtime_error":%d,"ignored":%d,"pending":%d,"cache_hits":%d,"files":%d,"budget_truncated":%s,"dry_run_ms":%d,"duration_ms":%d`,
 		s.total,
 		s.killed,
@@ -171,7 +241,9 @@ format_mutate_result_jsonl :: proc(w: io.Writer, res: ^Mutate_Result) {
 		s.dry_run_ms,
 		s.duration_ms,
 	)
-	_, _ = io.write_string(w, "}\n")
+	_, _ = io.write_string(ew, "}\n")
+
+	return ew_state.err
 }
 
 @(private = "file")

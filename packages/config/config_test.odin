@@ -3779,7 +3779,7 @@ setup_files = ["tests/setup.ts", "./tests/env.ts"]
 [test.mutate]
 include = ["src/core/**"]
 exclude = ["src/core/generated/**"]
-mutators = ["all", "arithmetic", "comparison", "logical", "boolean", "unary", "update", "conditional", "nullish", "block", "return", "array", "string", "method"]
+mutators = ["all", "arithmetic", "equality", "logical", "conditional", "boolean", "block", "string", "array", "object", "optional_chain", "method_expr", "assignment", "update", "regex"]
 budget = 100000
 timeout_ms = 600000
 timeout_factor = 20
@@ -3833,7 +3833,7 @@ idle_timeout_s = 86400
 		testing.expect_value(t, cfg.test.coverage_provider, Test_Coverage_Provider.Mimir_V8)
 		testing.expect_value(t, len(cfg.test.setup_files), 2)
 
-		testing.expect_value(t, len(cfg.test.mutate.mutators), 14)
+		testing.expect_value(t, len(cfg.test.mutate.mutators), 15)
 		testing.expect_value(t, cfg.test.mutate.budget, 100000)
 		testing.expect_value(t, cfg.test.mutate.timeout_ms, 600000)
 		testing.expect_value(t, cfg.test.mutate.timeout_factor, 20)
@@ -3923,6 +3923,20 @@ idle_timeout_s = 30
 		defer config_destroy(&cfg)
 		testing.expectf(t, st == .Ok && cfg.valid, "viewport '%s' must be valid", vp)
 	}
+
+	// Valid `[test.mutate].mutators` negation combinations (including leading `!` exclusion).
+	for mut_expr in ([?]string{
+		`["!block"]`,
+		`["all", "!block", "!string"]`,
+		`["arithmetic", "equality", "!equality"]`,
+		`["optional_chain", "method_expr", "assignment", "object", "regex"]`,
+	}) {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[test.mutate]\nmutators = ", mut_expr, "\n"}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(t, st == .Ok && cfg.valid, "mutators %s must be valid", mut_expr)
+	}
 }
 
 @(test)
@@ -3946,6 +3960,7 @@ test_test_negative_validation :: proc(t: ^testing.T) {
 		{"[test]\nrunner = \"vites\"\n", `"vitest"`},
 		{"[test]\ncoverage_provider = \"mimir-v9\"\n", `"mimir-v8"`},
 		{"[test.mutate]\nmutators = [\"arithmetc\"]\n", `"arithmetic"`},
+		{"[test.mutate]\nmutators = [\"!blck\"]\n", `"!block"`},
 		{"[test.fuzz]\nloader = \"tsxx\"\n", `"tsx"`},
 		{"[test.e2e]\nno_sandbox = \"alway\"\n", `"always"`},
 		{"[test.e2e]\nviewport = \"desktp\"\n", `"desktop"`},
@@ -3993,6 +4008,16 @@ test_test_negative_validation :: proc(t: ^testing.T) {
 		"[test]\ntimeout_ms = 3600001\n",
 		"[test]\nrunner_cmd = [\"\"]\n",
 		"[test.mutate]\nmutators = []\n",
+		"[test.mutate]\nmutators = [\"!\"]\n",
+		"[test.mutate]\nmutators = [\"!all\"]\n",
+		"[test.mutate]\nmutators = [\"!unknown_mutator\"]\n",
+		"[test.mutate]\nmutators = [\"comparison\"]\n",
+		"[test.mutate]\nmutators = [\"unary\"]\n",
+		"[test.mutate]\nmutators = [\"nullish\"]\n",
+		"[test.mutate]\nmutators = [\"return\"]\n",
+		"[test.mutate]\nmutators = [\"method\"]\n",
+		"[test.mutate]\nmutators = [\"arithmetic\", \"!arithmetic\"]\n",
+		"[test.mutate]\nmutators = [\"arithmetic\", \"!arithmetic\", \"!equality\"]\n",
 		"[test.mutate]\nbudget = -1\n",
 		"[test.mutate]\nbudget = 100001\n",
 		"[test.mutate]\ntimeout_ms = 499\n",

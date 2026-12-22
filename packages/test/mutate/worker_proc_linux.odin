@@ -11,6 +11,8 @@ import test_core "mimir_test:core"
 
 @(private = "file")
 _g_linux_sigpipe_once: sync.Once
+@(private = "file")
+_g_linux_subreaper_once: sync.Once
 
 @(private = "file")
 _ignore_sigpipe_once :: proc() {
@@ -22,6 +24,43 @@ _ignore_sigpipe_once :: proc() {
 
 @(private = "file")
 _PR_SET_PDEATHSIG :: i32(1)
+@(private = "file")
+_PR_SET_CHILD_SUBREAPER :: i32(36)
+
+@(private = "file")
+_enable_subreaper_once :: proc() {
+	sync.once_do(&_g_linux_subreaper_once, proc() {
+		// Pass all 4 uint args (Odin core:sys/linux prctl wrapper reads args[0..3]).
+		_ = linux.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+	})
+}
+
+// Reaps any reparented grandchildren belonging exclusively to process group `pgid`
+// (never touches children in other process groups or threads!).
+@(private = "file")
+_reap_pgid_children :: proc "contextless" (pgid: i64) {
+	if pgid <= 1 {
+		return
+	}
+	neg_pgid := linux.Pid(-i32(pgid))
+	status: u32
+	for _ in 0 ..< 20 {
+		wpid, werr := linux.wait4(neg_pgid, &status, {.WNOHANG}, nil)
+		if werr == .EINTR {
+			continue
+		}
+		if werr == .ECHILD {
+			return
+		}
+		if wpid > 0 {
+			continue
+		}
+		if werr != .NONE {
+			return
+		}
+		_sleep_ms(5)
+	}
+}
 @(private = "file")
 _STDIN_FD :: linux.Fd(0)
 @(private = "file")
@@ -180,6 +219,7 @@ _warm_worker_start_platform :: proc(
 	}
 
 	_ignore_sigpipe_once()
+	_enable_subreaper_once()
 
 	in_pipe: [2]linux.Fd = ---
 	out_pipe: [2]linux.Fd = ---
@@ -529,7 +569,7 @@ _warm_worker_kill_platform :: proc(w: ^Warm_Worker_Proc, grace_ms: i64) {
 
 	if has_pgid {
 		_ = linux.kill(neg_pgid, .SIGKILL)
-		for _ in 0 ..< 20 {
+		for _ in 0 ..< 40 {
 			if !test_core.pgid_is_alive(w.pgid) {
 				break
 			}
@@ -548,6 +588,9 @@ _warm_worker_kill_platform :: proc(w: ^Warm_Worker_Proc, grace_ms: i64) {
 		}
 		break
 	}
+	if has_pgid {
+		_reap_pgid_children(w.pgid)
+	}
 	w.alive = false
 	w.pid = 0
 	w.pgid = 0
@@ -564,7 +607,7 @@ _warm_worker_close_platform :: proc(w: ^Warm_Worker_Proc) {
 	if w.alive && w.pid > 1 {
 		pid := linux.Pid(w.pid)
 		deadline := time.tick_now()
-		grace := 300 * time.Millisecond
+		grace := 500 * time.Millisecond
 		exited := false
 		for {
 			sig_info: linux.Sig_Info
@@ -586,9 +629,17 @@ _warm_worker_close_platform :: proc(w: ^Warm_Worker_Proc) {
 			_sleep_ms(10)
 		}
 		if exited {
-			// Sweep any lingering grandchildren in `-pgid` BEFORE final reap (while PID is still reserved!).
+			// Sweep & drain any lingering grandchildren in `-pgid` BEFORE final reap (while PID is still reserved!).
 			if w.pgid > 1 {
-				_ = linux.kill(linux.Pid(-i32(w.pgid)), .SIGKILL)
+				neg_pgid := linux.Pid(-i32(w.pgid))
+				_ = linux.kill(neg_pgid, .SIGKILL)
+				for _ in 0 ..< 40 {
+					if !test_core.pgid_is_alive(w.pgid) {
+						break
+					}
+					_ = linux.kill(neg_pgid, .SIGKILL)
+					_sleep_ms(5)
+				}
 			}
 			status: u32
 			for {
@@ -597,6 +648,9 @@ _warm_worker_close_platform :: proc(w: ^Warm_Worker_Proc) {
 					continue
 				}
 				break
+			}
+			if w.pgid > 1 {
+				_reap_pgid_children(w.pgid)
 			}
 			_close_worker_pipes(w)
 			w.alive = false

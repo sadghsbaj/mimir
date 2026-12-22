@@ -119,13 +119,16 @@ mutator_family_from_name :: proc "contextless" (raw: string) -> (Mutator_Family,
 	return .Arithmetic, false
 }
 
-// Resolves a list of mutator names (e.g. `{"all"}` or `{"arithmetic", "equality"}`) into a `Mutator_Set`.
-// Empty input defaults to `ALL_MUTATORS`. Returns `(set, unknown_name, ok)`.
+// Resolves a list of mutator names (e.g. `{"all"}`, `{"arithmetic", "equality"}`, or `{"!block"}`)
+// into a `Mutator_Set`. Empty input defaults to `ALL_MUTATORS`.
+// Tracks explicit initialization so negating all selected families (e.g. `{"arithmetic", "!arithmetic", "!equality"}`)
+// does not resurrect unselected families, and returns `(set={}, bad_name="", ok=false)` if the final set is empty.
 @(require_results)
 resolve_mutator_set :: proc "contextless" (names: []string) -> (set: Mutator_Set, bad_name: string, ok: bool) {
 	if len(names) == 0 {
 		return ALL_MUTATORS, "", true
 	}
+	initialized := false
 	for raw in names {
 		if len(raw) == 0 {
 			continue
@@ -136,12 +139,14 @@ resolve_mutator_set :: proc "contextless" (names: []string) -> (set: Mutator_Set
 		    (raw[1] == 'l' || raw[1] == 'L') &&
 		    (raw[2] == 'l' || raw[2] == 'L')) {
 			set = ALL_MUTATORS
+			initialized = true
 			continue
 		}
 		if len(raw) > 1 && (raw[0] == '!' || raw[0] == '-') {
 			if fam, found := mutator_family_from_name(raw[1:]); found {
-				if set == {} {
+				if !initialized {
 					set = ALL_MUTATORS
+					initialized = true
 				}
 				set -= {fam}
 				continue
@@ -153,6 +158,10 @@ resolve_mutator_set :: proc "contextless" (names: []string) -> (set: Mutator_Set
 			return {}, raw, false
 		}
 		set += {fam}
+		initialized = true
+	}
+	if set == {} {
+		return {}, "", false
 	}
 	return set, "", true
 }
