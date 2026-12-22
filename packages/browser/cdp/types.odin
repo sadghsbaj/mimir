@@ -76,6 +76,8 @@ parse_result_object :: proc(a: ^arena.Arena, raw_frame: string) -> (^json.Object
 Console_Entry :: struct {
 	level:        string,
 	text:         string,
+	source:       string,
+	url:          string,
 	timestamp_ms: f64,
 	seq:          u64,
 }

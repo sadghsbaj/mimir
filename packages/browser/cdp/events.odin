@@ -37,6 +37,8 @@ session_telemetry_destroy :: proc(tel: ^Session_Telemetry) {
 	for i in 0 ..< tel.console_count {
 		delete(tel.console_ring[i].level, a)
 		delete(tel.console_ring[i].text, a)
+		delete(tel.console_ring[i].source, a)
+		delete(tel.console_ring[i].url, a)
 	}
 	for i in 0 ..< tel.exception_count {
 		delete(tel.exception_ring[i].text, a)
@@ -324,9 +326,13 @@ session_console_snapshot :: proc(
 		src := tel.console_ring[(start + i) % CONSOLE_RING_CAP]
 		lvl, _ := strings.clone(src.level, allocator)
 		txt, _ := strings.clone(src.text, allocator)
+		src_s, _ := strings.clone(src.source, allocator)
+		url_s, _ := strings.clone(src.url, allocator)
 		out[i] = Console_Entry{
 			level        = lvl,
 			text         = txt,
+			source       = src_s,
+			url          = url_s,
 			timestamp_ms = src.timestamp_ms,
 			seq          = src.seq,
 		}
@@ -383,9 +389,13 @@ session_telemetry_console_since :: proc(
 		src := tel.console_ring[(start + i) % CONSOLE_RING_CAP]
 		lvl, _ := strings.clone(src.level, allocator)
 		txt, _ := strings.clone(src.text, allocator)
+		src_s, _ := strings.clone(src.source, allocator)
+		url_s, _ := strings.clone(src.url, allocator)
 		out[i] = Console_Entry{
 			level        = lvl,
 			text         = txt,
+			source       = src_s,
+			url          = url_s,
 			timestamp_ms = src.timestamp_ms,
 			seq          = src.seq,
 		}
@@ -397,6 +407,8 @@ console_snapshot_destroy :: proc(entries: []Console_Entry, allocator: mem.Alloca
 	for e in entries {
 		delete(e.level, allocator)
 		delete(e.text, allocator)
+		delete(e.source, allocator)
+		delete(e.url, allocator)
 	}
 	delete(entries, allocator)
 }
@@ -637,7 +649,7 @@ exception_snapshot_destroy :: proc(entries: []Exception_Entry, allocator: mem.Al
 }
 
 @(private = "file")
-push_console :: proc(tel: ^Session_Telemetry, level, text: string, ts: f64) {
+push_console :: proc(tel: ^Session_Telemetry, level, text: string, ts: f64, source_kind: string = "", url: string = "") {
 	sync.mutex_lock(&tel.mu)
 	defer sync.mutex_unlock(&tel.mu)
 
@@ -645,15 +657,27 @@ push_console :: proc(tel: ^Session_Telemetry, level, text: string, ts: f64) {
 	if tel.console_count == CONSOLE_RING_CAP {
 		delete(tel.console_ring[slot].level, tel.allocator)
 		delete(tel.console_ring[slot].text, tel.allocator)
+		delete(tel.console_ring[slot].source, tel.allocator)
+		delete(tel.console_ring[slot].url, tel.allocator)
 	} else {
 		tel.console_count += 1
 	}
 	lvl, _ := strings.clone(level, tel.allocator)
 	txt, _ := strings.clone(text, tel.allocator)
+	src_c := ""
+	if len(source_kind) > 0 {
+		src_c, _ = strings.clone(source_kind, tel.allocator)
+	}
+	url_c := ""
+	if len(url) > 0 {
+		url_c, _ = strings.clone(url, tel.allocator)
+	}
 	tel.console_seq += 1
 	tel.console_ring[slot] = Console_Entry{
 		level        = lvl,
 		text         = txt,
+		source       = src_c,
+		url          = url_c,
 		timestamp_ms = ts,
 		seq          = tel.console_seq,
 	}
@@ -887,8 +911,10 @@ handle_cdp_event :: proc(
 		if entry, ok := json.object_get_object(params, "entry"); ok {
 			lvl, _ := json.object_get_string(entry, "level")
 			txt, _ := json.object_get_string(entry, "text")
+			src_kind, _ := json.object_get_string(entry, "source")
+			entry_url, _ := json.object_get_string(entry, "url")
 			ts, _ := json.object_get_number(entry, "timestamp")
-			push_console(tel, lvl, txt, ts)
+			push_console(tel, lvl, txt, ts, src_kind, entry_url)
 		}
 
 	case "Runtime.exceptionThrown":

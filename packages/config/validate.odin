@@ -137,7 +137,7 @@ TEST_FUZZ_KEYS := [7]string{
 
 @(private = "file")
 @(rodata)
-TEST_E2E_KEYS := [21]string{
+TEST_E2E_KEYS := [23]string{
 	"dir",
 	"pattern",
 	"url",
@@ -156,6 +156,8 @@ TEST_E2E_KEYS := [21]string{
 	"launch_timeout_ms",
 	"fail_on_console_error",
 	"fail_on_network_error",
+	"ignore_console_errors",
+	"ignore_network_urls",
 	"screenshot_on_failure",
 	"max_runs",
 	"idle_timeout_s",
@@ -1443,6 +1445,16 @@ _validate_test_e2e :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				cfg.test.e2e.fail_on_network_error = v
 			}
 
+		case "ignore_console_errors":
+			if pats, ok := _validate_non_empty_string_array(cfg, &entry.value, "test.e2e.ignore_console_errors"); ok {
+				cfg.test.e2e.ignore_console_errors = pats
+			}
+
+		case "ignore_network_urls":
+			if pats, ok := _validate_non_empty_string_array(cfg, &entry.value, "test.e2e.ignore_network_urls"); ok {
+				cfg.test.e2e.ignore_network_urls = pats
+			}
+
 		case "screenshot_on_failure":
 			if v, ok := _expect_bool(cfg, &entry.value, "test.e2e.screenshot_on_failure"); ok {
 				cfg.test.e2e.screenshot_on_failure = v
@@ -1482,7 +1494,7 @@ _validate_test_e2e :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"dir | pattern | url | start_command | ready_path | ready_timeout_ms | reuse_existing_server | browser | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | screenshot_on_failure | max_runs | idle_timeout_s",
+				"dir | pattern | url | start_command | ready_path | ready_timeout_ms | reuse_existing_server | browser | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | ignore_console_errors | ignore_network_urls | screenshot_on_failure | max_runs | idle_timeout_s",
 				entry.key,
 				TEST_E2E_KEYS[:],
 			)

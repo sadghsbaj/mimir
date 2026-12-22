@@ -1206,3 +1206,280 @@ same_site = "LAX"
 	defer delete(m3, context.allocator)
 	testing.expect_value(t, e3, Runner_Error.None)
 }
+
+@(test)
+test_dsl_and_pattern_matching_ignore_console_and_network :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Pattern matcher: substring + `*` wildcard glob (with literal `?` preserved).
+	testing.expect(t, matches_ignore_pattern("http://127.0.0.1:5173/favicon.ico", "/favicon.ico"))
+	testing.expect(t, matches_ignore_pattern("https://analytics.example.com/v2/collect?id=1", "analytics.example.com"))
+	testing.expect(t, matches_ignore_pattern("https://cdn.example.com/a/b/font.woff2", "https://cdn.example.com/*"))
+	testing.expect(t, !matches_ignore_pattern("https://api.example.com/v1/users", "https://cdn.example.com/*"))
+	testing.expect(t, matches_ignore_pattern("ResizeObserver loop completed with undelivered notifications", "ResizeObserver*notifications"))
+	testing.expect(t, matches_ignore_pattern("NOISY_IGNORE: harmless widget warning", "NOISY_IGNORE"))
+	testing.expect(t, !matches_ignore_pattern("TypeError: real crash", "NOISY_IGNORE"))
+	testing.expect(t, !matches_ignore_pattern("anything", ""))
+
+	// TOML + JSON DSL parsing for ignore_console_errors & ignore_network_urls + strict validation.
+	toml_src := `
+name = "ignore-dsl-check"
+fail_on_console_error = true
+fail_on_network_error = true
+ignore_console_errors = ["NOISY_IGNORE", "ResizeObserver*"]
+ignore_network_urls = ["/favicon.ico", "*.analytics.example.com/*"]
+
+[[steps]]
+action = "goto"
+url = "/"
+`
+	sc_t, m_t, e_t := parse_scenario_toml(toml_src, alloc)
+	defer scenario_destroy(&sc_t)
+	defer delete(m_t, alloc)
+	testing.expectf(t, e_t == .None, "TOML parse failed: %s", m_t)
+	testing.expect_value(t, len(sc_t.ignore_console_errors), 2)
+	testing.expect_value(t, sc_t.ignore_console_errors[0], "NOISY_IGNORE")
+	testing.expect_value(t, len(sc_t.ignore_network_urls), 2)
+	testing.expect_value(t, sc_t.ignore_network_urls[0], "/favicon.ico")
+
+	json_src := `{"name":"j-ignore","ignore_console_errors":["NOISY_IGNORE"],"ignore_network_urls":["/favicon.ico"],"steps":[{"action":"goto","url":"/"}]}`
+	sc_j, m_j, e_j := parse_scenario_json(json_src, alloc)
+	defer scenario_destroy(&sc_j)
+	defer delete(m_j, alloc)
+	testing.expectf(t, e_j == .None, "JSON parse failed: %s", m_j)
+	testing.expect_value(t, len(sc_j.ignore_console_errors), 1)
+	testing.expect_value(t, len(sc_j.ignore_network_urls), 1)
+
+	// Strict type & empty-pattern rejection in both TOML and JSON!
+	bad_tomls := [?]string{
+		"ignore_console_errors = \"bad\"\n[[steps]]\naction = \"reload\"\n",
+		"ignore_console_errors = [123]\n[[steps]]\naction = \"reload\"\n",
+		"ignore_console_errors = [\"\"]\n[[steps]]\naction = \"reload\"\n",
+		"ignore_network_urls = [\"\"]\n[[steps]]\naction = \"reload\"\n",
+	}
+	for bt in bad_tomls {
+		sc_b, m_b, e_b := parse_scenario_toml(bt, alloc)
+		scenario_destroy(&sc_b)
+		testing.expect(t, e_b == .Validation_Error)
+		delete(m_b, alloc)
+	}
+	bad_jsons := [?]string{
+		`{"ignore_console_errors":"bad","steps":[{"action":"reload"}]}`,
+		`{"ignore_console_errors":[""],"steps":[{"action":"reload"}]}`,
+		`{"ignore_network_urls":[42],"steps":[{"action":"reload"}]}`,
+	}
+	for bj in bad_jsons {
+		sc_b, m_b, e_b := parse_scenario_json(bj, alloc)
+		scenario_destroy(&sc_b)
+		testing.expect(t, e_b == .Validation_Error)
+		delete(m_b, alloc)
+	}
+}
+
+@(private = "file")
+Ignore_Test_Server :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+ignore_test_http_proc :: proc(t: ^thread.Thread) {
+	srv := (^Ignore_Test_Server)(t.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		buf: [1024]u8
+		n, rerr := net.recv_tcp(sock, buf[:])
+		if rerr == nil && n > 0 {
+			req := string(buf[:n])
+			if strings.has_prefix(req, "GET /favicon.ico") || strings.has_prefix(req, "GET /api/broken") {
+				body := "not found"
+				hdr := fmt.aprintf(
+					"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(body),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)body)
+				delete(hdr, context.allocator)
+			} else {
+				html := `<!doctype html><html><head><meta charset="utf-8"><title>Ignore Test</title></head><body><h1>Ready</h1></body></html>`
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(html),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)html)
+				delete(hdr, context.allocator)
+			}
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_runner_ignore_console_errors_and_network_urls :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		log.info("Skipping live Chrome runner ignore test: no local Chrome/Chromium detected")
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+
+	srv := Ignore_Test_Server{listener = listener, port = ep.port}
+	th := thread.create(ignore_test_http_proc)
+	th.data = &srv
+	thread.start(th)
+	defer {
+		sync.atomic_store_explicit(&srv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(th)
+		thread.destroy(th)
+	}
+
+	tmp, _ := os.temp_directory(alloc)
+	defer delete(tmp, alloc)
+	art_root, _ := filepath.join({tmp, "mimir-runner-ignore-e2e"}, alloc)
+	defer {
+		_ = os.remove_all(art_root)
+		delete(art_root, alloc)
+	}
+	_ = os.remove_all(art_root)
+
+	base_url := fmt.aprintf("http://127.0.0.1:%d", srv.port, allocator = alloc)
+	defer delete(base_url, alloc)
+
+	br, bdet, berr := driver.browser_launch(bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto}, alloc)
+	delete(bdet, alloc)
+	testing.expect(t, berr == .None && br != nil)
+	if berr != .None || br == nil {
+		return
+	}
+	defer driver.browser_close(br)
+
+	// 1. Ignored console error ("NOISY_IGNORE") + ignored 404 ("/favicon.ico") MUST PASS both
+	//    `expect console_clean`, `expect network_ok`, AND post-run `fail_on_console_error`/`fail_on_network_error`!
+	pass_toml := `
+name = "ignored-noise-passes"
+fail_on_console_error = true
+fail_on_network_error = true
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "eval"
+expr = "console.error('NOISY_IGNORE harmless'); fetch('/favicon.ico').then(r => r.status)"
+
+[[steps]]
+action = "expect"
+assert = "console_clean"
+
+[[steps]]
+action = "expect"
+assert = "network_ok"
+`
+	sc_pass, m_pass, e_pass := parse_scenario_toml(pass_toml, alloc)
+	defer scenario_destroy(&sc_pass)
+	defer delete(m_pass, alloc)
+	testing.expect_value(t, e_pass, Runner_Error.None)
+
+	rr_pass, rerr_pass := run_scenario(
+		&sc_pass,
+		Run_Options{
+			artifacts_root_override = art_root,
+			base_url_override       = base_url,
+			existing_browser        = br,
+			fail_on_console_error   = true,
+			fail_on_network_error   = true,
+			ignore_console_errors   = []string{"NOISY_IGNORE"},
+			ignore_network_urls     = []string{"/favicon.ico"},
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr_pass)
+	testing.expectf(t, rerr_pass == .None && rr_pass.passed, "expected ignored noise to pass, got code=%s detail=%s", rr_pass.error_code, rr_pass.error_detail)
+	testing.expect_value(t, len(rr_pass.network_errors), 0)
+
+	// 2. Unignored console error MUST still fail with X9475 even when ignore_console_errors is set!
+	fail_con_toml := `
+name = "unignored-console-fails"
+fail_on_console_error = true
+ignore_console_errors = ["NOISY_IGNORE"]
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "eval"
+expr = "console.error('NOISY_IGNORE ok'); console.error('REAL_FATAL_BUG'); true"
+`
+	sc_fc, m_fc, e_fc := parse_scenario_toml(fail_con_toml, alloc)
+	defer scenario_destroy(&sc_fc)
+	defer delete(m_fc, alloc)
+	testing.expect_value(t, e_fc, Runner_Error.None)
+
+	rr_fc, rerr_fc := run_scenario(
+		&sc_fc,
+		Run_Options{
+			artifacts_root_override = art_root,
+			base_url_override       = base_url,
+			existing_browser        = br,
+			ignore_network_urls     = []string{"/favicon.ico"},
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr_fc)
+	testing.expect(t, rerr_fc == .Step_Failed && !rr_fc.passed)
+	testing.expect_value(t, rr_fc.error_code, DIAG_X_CONSOLE_ERROR)
+	testing.expect(t, strings.contains(rr_fc.error_detail, "REAL_FATAL_BUG"))
+
+	// 3. Unignored 404 (/api/broken) MUST still fail with X9476 even when /favicon.ico is ignored!
+	fail_net_toml := `
+name = "unignored-network-fails"
+fail_on_network_error = true
+ignore_network_urls = ["/favicon.ico"]
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "eval"
+expr = "fetch('/favicon.ico').then(() => fetch('/api/broken')).then(r => r.status)"
+`
+	sc_fn, m_fn, e_fn := parse_scenario_toml(fail_net_toml, alloc)
+	defer scenario_destroy(&sc_fn)
+	defer delete(m_fn, alloc)
+	testing.expect_value(t, e_fn, Runner_Error.None)
+
+	rr_fn, rerr_fn := run_scenario(
+		&sc_fn,
+		Run_Options{
+			artifacts_root_override = art_root,
+			base_url_override       = base_url,
+			existing_browser        = br,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr_fn)
+	testing.expect(t, rerr_fn == .Step_Failed && !rr_fn.passed)
+	testing.expect_value(t, rr_fn.error_code, DIAG_X_NETWORK_ERROR)
+	testing.expect(t, strings.contains(rr_fn.error_detail, "/api/broken"))
+	testing.expect_value(t, len(rr_fn.network_errors), 1)
+}

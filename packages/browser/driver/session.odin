@@ -868,6 +868,8 @@ session_close :: proc(s: ^Session) {
 		delete(ac.session_id, alloc)
 		delete(ac.entry.level, alloc)
 		delete(ac.entry.text, alloc)
+		delete(ac.entry.source, alloc)
+		delete(ac.entry.url, alloc)
 	}
 	delete(s.archived_console_entries)
 	for ae in s.archived_exceptions {
@@ -941,11 +943,15 @@ archive_tab_telemetry :: proc(s: ^Session, tab_session_id: string) {
 		sid_c, _ := strings.clone(tab_session_id, a)
 		lvl_c, _ := strings.clone(ce.level, a)
 		txt_c, _ := strings.clone(ce.text, a)
+		src_c, _ := strings.clone(ce.source, a)
+		url_c, _ := strings.clone(ce.url, a)
 		_, _ = append(&s.archived_console_entries, Archived_Console_Entry{
 			session_id = sid_c,
 			entry      = cdp.Console_Entry{
 				level        = lvl_c,
 				text         = txt_c,
+				source       = src_c,
+				url          = url_c,
 				timestamp_ms = ce.timestamp_ms,
 				seq          = ce.seq,
 			},
@@ -1082,9 +1088,13 @@ collect_session_telemetry_since :: proc(
 		}
 		lvl_c, _ := strings.clone(item.entry.level, allocator)
 		txt_c, _ := strings.clone(item.entry.text, allocator)
+		src_c, _ := strings.clone(item.entry.source, allocator)
+		url_c, _ := strings.clone(item.entry.url, allocator)
 		_, _ = append(&con_dyn, cdp.Console_Entry{
 			level        = lvl_c,
 			text         = txt_c,
+			source       = src_c,
+			url          = url_c,
 			timestamp_ms = item.entry.timestamp_ms,
 			seq          = item.entry.seq,
 		})

@@ -1137,6 +1137,10 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 			return "true", true
 		case "fail_on_network_error":
 			return "false", true
+		case "ignore_console_errors":
+			return "[]", true
+		case "ignore_network_urls":
+			return "[]", true
 		case "screenshot_on_failure":
 			return "true", true
 		case "max_runs":

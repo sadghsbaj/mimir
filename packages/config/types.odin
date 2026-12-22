@@ -412,6 +412,8 @@ Test_E2E_Config :: struct {
 	headless:              bool,
 	fail_on_console_error: bool,
 	fail_on_network_error: bool,
+	ignore_console_errors: []string,
+	ignore_network_urls:   []string,
 	screenshot_on_failure: bool,
 }
 
@@ -484,6 +486,8 @@ default_test_e2e_config :: proc "contextless" () -> Test_E2E_Config {
 		launch_timeout_ms     = DEFAULT_TEST_E2E_LAUNCH_TIMEOUT_MS,
 		fail_on_console_error = true,
 		fail_on_network_error = false,
+		ignore_console_errors = nil,
+		ignore_network_urls   = nil,
 		screenshot_on_failure = true,
 		max_runs              = DEFAULT_TEST_E2E_MAX_RUNS,
 		idle_timeout_s        = DEFAULT_TEST_E2E_IDLE_TIMEOUT_S,

@@ -140,6 +140,8 @@ Unified configuration for test execution, coverage, AST mutation testing (`[test
 | `launch_timeout_ms` | `int[1000..120000]` | `15000` | Browser launch / CDP handshake timeout in milliseconds. |
 | `fail_on_console_error` | `bool` | `true` | Fail E2E run on `console.error` / uncaught page errors. |
 | `fail_on_network_error` | `bool` | `false` | Fail E2E run on failed network responses. |
+| `ignore_console_errors` | `string[]` | `[]` | Non-empty substring or `*` glob patterns ignored when checking console errors / uncaught exceptions. |
+| `ignore_network_urls` | `string[]` | `[]` | Non-empty substring or `*` glob patterns ignored when checking failed / 4xx+ network request URLs (e.g. `["/favicon.ico", "analytics.example.com"]`). |
 | `screenshot_on_failure` | `bool` | `true` | Capture failure screenshot artifact. |
 | `max_runs` | `int[1..500]` | `20` | Maximum retained E2E artifact run directories. |
 | `idle_timeout_s` | `int[30..86400]` | `900` | Persistent browser daemon idle shutdown timeout in seconds. |

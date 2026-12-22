@@ -503,39 +503,39 @@ TEST_FUZZ_FIELDS := [7]Field_Spec{
 }
 
 @(private = "file")
-TEST_E2E_FIELDS := [21]Field_Spec{
+TEST_E2E_FIELDS := [23]Field_Spec{
 	{
 		name      = "dir",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `relative E2E spec dir (default "tests/e2e")`,
+		desc      = `E2E spec dir (def "tests/e2e")`,
 	},
 	{
 		name     = "pattern",
 		kind     = .Glob_Array,
 		required = false,
-		desc     = `E2E spec globs (default ["**/*.e2e.toml", "**/*.e2e.json"])`,
+		desc     = `spec globs (def *.e2e.toml/json)`,
 	},
 	{
 		name      = "url",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `base app URL (default "http://127.0.0.1:5173")`,
+		desc      = `base URL (def "http://127.0.0.1:5173")`,
 	},
 	{
 		name     = "start_command",
 		kind     = .String_Array,
 		required = false,
-		desc     = "argv command to start app server (default [])",
+		desc     = "app server argv (def [])",
 	},
 	{
 		name      = "ready_path",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `server readiness HTTP path (default "/")`,
+		desc      = `readiness path (def "/")`,
 	},
 	{
 		name      = "ready_timeout_ms",
@@ -544,46 +544,46 @@ TEST_E2E_FIELDS := [21]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_READY_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_READY_TIMEOUT_MS,
-		desc      = "server readiness wait ms (default 30000)",
+		desc      = "readiness wait ms (def 30000)",
 	},
 	{
 		name     = "reuse_existing_server",
 		kind     = .Bool,
 		required = false,
-		desc     = "reuse already-running server at url (default true)",
+		desc     = "reuse running server (def true)",
 	},
 	{
 		name     = "browser",
 		kind     = .String,
 		required = false,
-		desc     = `Chrome/Chromium binary path (default "" = auto)`,
+		desc     = `Chrome path (def "" = auto)`,
 	},
 	{
 		name     = "headless",
 		kind     = .Bool,
 		required = false,
-		desc     = "run browser headless (default true)",
+		desc     = "headless mode (def true)",
 	},
 	{
 		name     = "no_sandbox",
 		kind     = .Enum,
 		required = false,
 		allowed  = TEST_E2E_NO_SANDBOX_VALUES[:],
-		desc     = `Chrome sandbox policy (default "auto")`,
+		desc     = `sandbox policy (def "auto")`,
 	},
 	{
 		name      = "viewport",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `preset desktop|laptop|tablet|mobile or WxH (default "1280x720")`,
+		desc      = `desktop|laptop|tablet|mobile|WxH (def "1280x720")`,
 	},
 	{
 		name      = "testid_attr",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `test ID HTML attribute (default "data-testid")`,
+		desc      = `test ID attr (def "data-testid")`,
 	},
 	{
 		name      = "action_timeout_ms",
@@ -592,7 +592,7 @@ TEST_E2E_FIELDS := [21]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_ACTION_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_ACTION_TIMEOUT_MS,
-		desc      = "CDP action timeout ms (default 5000)",
+		desc      = "action timeout ms (def 5000)",
 	},
 	{
 		name      = "expect_timeout_ms",
@@ -601,7 +601,7 @@ TEST_E2E_FIELDS := [21]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_EXPECT_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_EXPECT_TIMEOUT_MS,
-		desc      = "assertion retry timeout ms (default 5000)",
+		desc      = "expect timeout ms (def 5000)",
 	},
 	{
 		name      = "navigation_timeout_ms",
@@ -610,7 +610,7 @@ TEST_E2E_FIELDS := [21]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_NAVIGATION_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS,
-		desc      = "page navigation timeout ms (default 30000)",
+		desc      = "navigation timeout ms (def 30000)",
 	},
 	{
 		name      = "launch_timeout_ms",
@@ -619,25 +619,37 @@ TEST_E2E_FIELDS := [21]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_LAUNCH_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_LAUNCH_TIMEOUT_MS,
-		desc      = "Chrome CDP launch timeout ms (default 15000)",
+		desc      = "Chrome launch timeout ms (def 15000)",
 	},
 	{
 		name     = "fail_on_console_error",
 		kind     = .Bool,
 		required = false,
-		desc     = "fail test on console.error/pageerror (default true)",
+		desc     = "fail on console.error/pageerror (def true)",
 	},
 	{
 		name     = "fail_on_network_error",
 		kind     = .Bool,
 		required = false,
-		desc     = "fail test on failed HTTP responses (default false)",
+		desc     = "fail on 4xx/5xx/failed HTTP (def false)",
+	},
+	{
+		name     = "ignore_console_errors",
+		kind     = .String_Array,
+		required = false,
+		desc     = "ignored console error patterns (def [])",
+	},
+	{
+		name     = "ignore_network_urls",
+		kind     = .String_Array,
+		required = false,
+		desc     = "ignored network error URL patterns (def [])",
 	},
 	{
 		name     = "screenshot_on_failure",
 		kind     = .Bool,
 		required = false,
-		desc     = "capture screenshot on failure (default true)",
+		desc     = "screenshot on failure (def true)",
 	},
 	{
 		name      = "max_runs",
@@ -646,7 +658,7 @@ TEST_E2E_FIELDS := [21]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_MAX_RUNS,
 		max_val   = MAX_TEST_E2E_MAX_RUNS,
-		desc      = "retained E2E artifact run count (default 20)",
+		desc      = "retained E2E runs (def 20)",
 	},
 	{
 		name      = "idle_timeout_s",
@@ -655,7 +667,7 @@ TEST_E2E_FIELDS := [21]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_IDLE_TIMEOUT_S,
 		max_val   = MAX_TEST_E2E_IDLE_TIMEOUT_S,
-		desc      = "daemon browser idle timeout s (default 900)",
+		desc      = "daemon idle timeout s (def 900)",
 	},
 }
 

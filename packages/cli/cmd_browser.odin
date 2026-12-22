@@ -998,6 +998,10 @@ _cmd_browser_run :: proc(
 		sc.timeout_ms = cli_timeout_ms
 	}
 
+	// Merge [test.e2e].ignore_console_errors and ignore_network_urls into scenario before daemon IPC.
+	_merge_scenario_ignore_patterns(&sc.ignore_console_errors, cfg.test.e2e.ignore_console_errors, sc.allocator)
+	_merge_scenario_ignore_patterns(&sc.ignore_network_urls, cfg.test.e2e.ignore_network_urls, sc.allocator)
+
 	payload_json, sok := _serialize_scenario_to_json(&sc, allocator)
 	if !sok {
 		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory serializing scenario", "", allocator)
@@ -1061,6 +1065,7 @@ _cmd_browser_snapshot :: proc(
 	session_name := "default"
 	scope := ""
 	interactive_only := false
+	want_diff := false
 	max_depth := 0
 	max_bytes := 0
 	explicit_cfg := ""
@@ -1077,6 +1082,7 @@ _cmd_browser_snapshot :: proc(
 				"  --session <name>       Named session (default: default)\n" +
 				"  --scope <selector>     Scope snapshot to matching subtree\n" +
 				"  -i, --interactive-only Include only interactive controls\n" +
+				"  --diff                 Show compact line diff against previous snapshot in session\n" +
 				"  --max-depth <N>        Maximum tree depth\n" +
 				"  --max-bytes <N>        Maximum snapshot byte budget (default: 4096)\n" +
 				"  --config <path>        Explicit path to mimir.toml\n" +
@@ -1087,6 +1093,10 @@ _cmd_browser_snapshot :: proc(
 		}
 		if arg == "-i" || arg == "--interactive-only" {
 			interactive_only = true
+			continue
+		}
+		if arg == "--diff" {
+			want_diff = true
 			continue
 		}
 		if arg == "--json" {
@@ -1185,6 +1195,9 @@ _cmd_browser_snapshot :: proc(
 	if interactive_only {
 		cdp.jw_kv_bool(&jw, "interactive_only", true)
 	}
+	if want_diff {
+		cdp.jw_kv_bool(&jw, "diff", true)
+	}
 	if max_depth > 0 {
 		cdp.jw_kv_int(&jw, "max_depth", i64(max_depth))
 	}
@@ -1231,9 +1244,12 @@ _cmd_browser_snapshot :: proc(
 		return .IO_Error
 	}
 	snap, _ := json.object_get_string(res_obj, "snapshot")
+	is_diff, has_diff := json.object_get_bool(res_obj, "diff")
+	changed, has_changed := json.object_get_bool(res_obj, "changed")
+	is_initial, _ := json.object_get_bool(res_obj, "initial")
 	if json_mode {
 		ow: cdp.JSON_Writer
-		if cdp.jw_init(&ow, len(snap) + 128, allocator) != .None {
+		if cdp.jw_init(&ow, len(snap) + 160, allocator) != .None {
 			return .IO_Error
 		}
 		defer cdp.jw_destroy(&ow)
@@ -1241,12 +1257,24 @@ _cmd_browser_snapshot :: proc(
 		cdp.jw_kv_string(&ow, "type", "snapshot")
 		cdp.jw_kv_bool(&ow, "ok", true)
 		cdp.jw_kv_string(&ow, "session", sanitized_sess)
+		if want_diff || has_diff {
+			cdp.jw_kv_bool(&ow, "diff", is_diff)
+			cdp.jw_kv_bool(&ow, "changed", changed if has_changed else true)
+			if is_initial {
+				cdp.jw_kv_bool(&ow, "initial", true)
+			}
+		}
 		cdp.jw_kv_string(&ow, "snapshot", snap)
 		cdp.jw_end_object(&ow)
 		if _write_str(io_ctx.stdout, cdp.jw_string(&ow)) != .None || _write_str(io_ctx.stdout, "\n") != .None {
 			return .IO_Error
 		}
 		return .Ok
+	}
+	if want_diff && is_initial {
+		if _write_str(io_ctx.stdout, "(initial snapshot)\n") != .None {
+			return .IO_Error
+		}
 	}
 	if _write_str(io_ctx.stdout, snap) != .None {
 		return .IO_Error
@@ -1871,6 +1899,7 @@ _Browser_Daemon :: struct {
 	token:                 string,
 	viewport:              string,
 	active_recording_dir:  string,
+	last_snapshot_text:    string,
 	recording_seq:         u64,
 	idle_timeout_ns:       i64,
 	action_timeout_ms:     int,
@@ -2291,6 +2320,7 @@ _browser_daemon_destroy :: proc(d: ^_Browser_Daemon) {
 	delete(d.token, a)
 	delete(d.viewport, a)
 	delete(d.active_recording_dir, a)
+	delete(d.last_snapshot_text, a)
 	free(d, a)
 }
 
@@ -2704,12 +2734,16 @@ _handle_daemon_client :: proc(d: ^_Browser_Daemon, client_fd: posix.FD) {
 			return
 		}
 		opts := driver.Snapshot_Options{}
+		want_diff := false
 		if p_obj, has_p := json.object_get_object(root_obj, "params"); has_p {
 			if sc, ok := json.object_get_string(p_obj, "scope"); ok {
 				opts.scope = sc
 			}
 			if io_b, ok := json.object_get_bool(p_obj, "interactive_only"); ok {
 				opts.interactive_only = io_b
+			}
+			if db, ok := json.object_get_bool(p_obj, "diff"); ok {
+				want_diff = db
 			}
 			if md, ok := json.object_get_int(p_obj, "max_depth"); ok && md > 0 {
 				opts.max_depth = int(md)
@@ -2726,14 +2760,46 @@ _handle_daemon_client :: proc(d: ^_Browser_Daemon, client_fd: posix.FD) {
 		}
 		defer delete(snap, d.allocator)
 
-		cdp.jw_begin_object(&jw)
-		cdp.jw_kv_bool(&jw, "ok", true)
-		cdp.jw_key(&jw, "result")
-		cdp.jw_begin_object(&jw)
-		cdp.jw_kv_string(&jw, "snapshot", snap)
-		cdp.jw_end_object(&jw)
-		cdp.jw_end_object(&jw)
-		_ = daemon.ipc_write_line(client_fd, cdp.jw_string(&jw), 10_000)
+		if want_diff {
+			if len(d.last_snapshot_text) == 0 {
+				_daemon_set_last_snapshot(d, snap)
+				cdp.jw_begin_object(&jw)
+				cdp.jw_kv_bool(&jw, "ok", true)
+				cdp.jw_key(&jw, "result")
+				cdp.jw_begin_object(&jw)
+				cdp.jw_kv_bool(&jw, "diff", false)
+				cdp.jw_kv_bool(&jw, "changed", true)
+				cdp.jw_kv_bool(&jw, "initial", true)
+				cdp.jw_kv_string(&jw, "snapshot", snap)
+				cdp.jw_end_object(&jw)
+				cdp.jw_end_object(&jw)
+				_ = daemon.ipc_write_line(client_fd, cdp.jw_string(&jw), 10_000)
+			} else {
+				diff_text, changed := _compute_compact_line_diff(d.last_snapshot_text, snap, d.allocator)
+				defer delete(diff_text, d.allocator)
+				_daemon_set_last_snapshot(d, snap)
+				cdp.jw_begin_object(&jw)
+				cdp.jw_kv_bool(&jw, "ok", true)
+				cdp.jw_key(&jw, "result")
+				cdp.jw_begin_object(&jw)
+				cdp.jw_kv_bool(&jw, "diff", true)
+				cdp.jw_kv_bool(&jw, "changed", changed)
+				cdp.jw_kv_string(&jw, "snapshot", diff_text)
+				cdp.jw_end_object(&jw)
+				cdp.jw_end_object(&jw)
+				_ = daemon.ipc_write_line(client_fd, cdp.jw_string(&jw), 10_000)
+			}
+		} else {
+			_daemon_set_last_snapshot(d, snap)
+			cdp.jw_begin_object(&jw)
+			cdp.jw_kv_bool(&jw, "ok", true)
+			cdp.jw_key(&jw, "result")
+			cdp.jw_begin_object(&jw)
+			cdp.jw_kv_string(&jw, "snapshot", snap)
+			cdp.jw_end_object(&jw)
+			cdp.jw_end_object(&jw)
+			_ = daemon.ipc_write_line(client_fd, cdp.jw_string(&jw), 10_000)
+		}
 
 	case "screenshot":
 		if !_daemon_check_browser_alive(d) {
@@ -2908,7 +2974,17 @@ _exec_daemon_steps_and_reply :: proc(
 	defer delete(run_err_msg, alloc)
 
 	for &st in sc.steps {
-		sr := _daemon_exec_single_step(d, &st, sc.base_url, def_to, nav_to, exp_to, alloc)
+		sr := _daemon_exec_single_step(
+			d,
+			&st,
+			sc.base_url,
+			def_to,
+			nav_to,
+			exp_to,
+			sc.ignore_console_errors,
+			sc.ignore_network_urls,
+			alloc,
+		)
 		_, _ = append(&step_results, sr)
 		if sr.ok {
 			passed_steps += 1
@@ -2919,49 +2995,118 @@ _exec_daemon_steps_and_reply :: proc(
 		}
 	}
 
-	// P1-4: Enforce `fail_on_console_error` and `fail_on_network_error` across ALL attached + closed tabs!
-	if passed && (sc.fail_on_console_error || sc.fail_on_network_error) && _daemon_check_browser_alive(d) {
+	// Always compute delta JS & network telemetry across ALL tabs (applying ignore filters)
+	// so every `mimir browser run` surfaces inline `js_errors`/`net_errors` immediately!
+	js_err_total := 0
+	net_err_total := 0
+	js_error_tail, _ := make([dynamic]string, 0, 3, alloc)
+	net_error_tail, _ := make([dynamic]string, 0, 3, alloc)
+	defer {
+		for s_it in js_error_tail { delete(s_it, alloc) }
+		delete(js_error_tail)
+		for s_it in net_error_tail { delete(s_it, alloc) }
+		delete(net_error_tail)
+	}
+
+	if _daemon_check_browser_alive(d) {
 		delta_cons, delta_excs, delta_nets := driver.collect_session_telemetry_since(d.session, &tel_baseline, alloc)
 		defer cdp.console_snapshot_destroy(delta_cons, alloc)
 		defer cdp.exception_snapshot_destroy(delta_excs, alloc)
 		defer cdp.network_snapshot_destroy(delta_nets, alloc)
 
-		if sc.fail_on_console_error {
-			delta_err_cnt := 0
-			first_err := ""
-			for ce in delta_cons {
-				if ce.level == "error" {
-					delta_err_cnt += 1
-					if len(first_err) == 0 {
-						first_err = ce.text
-					}
+		delta_con_err_cnt := 0
+		delta_exc_cnt := 0
+		fail_con_err_cnt := 0
+		first_js_err := ""
+		first_fail_con_err := ""
+		for ce in delta_cons {
+			if ce.level != "error" {
+				continue
+			}
+			if runner.is_console_entry_ignored(ce, sc.ignore_console_errors, sc.ignore_network_urls) {
+				continue
+			}
+			fail_con_err_cnt += 1
+			if len(first_fail_con_err) == 0 {
+				first_fail_con_err = ce.text
+			}
+			// Do not double-count Chrome's synthetic `Log.entryAdded(source="network")` 404/500 messages
+			// inside inline `js_errors` (those are surfaced with method+URL+status in `net_errors`!).
+			if ce.source == "network" {
+				continue
+			}
+			delta_con_err_cnt += 1
+			if len(first_js_err) == 0 {
+				first_js_err = ce.text
+			}
+			if len(js_error_tail) < 3 {
+				_, _ = append(&js_error_tail, _compact_error_snippet(ce.text, alloc))
+			}
+		}
+		for ex in delta_excs {
+			if runner.matches_any_ignore_pattern(ex.text, sc.ignore_console_errors) {
+				continue
+			}
+			delta_exc_cnt += 1
+			if len(first_js_err) == 0 {
+				first_js_err = ex.text
+			}
+			if len(first_fail_con_err) == 0 {
+				first_fail_con_err = ex.text
+			}
+			if len(js_error_tail) < 3 {
+				_, _ = append(&js_error_tail, _compact_error_snippet(ex.text, alloc))
+			}
+		}
+		js_err_total = delta_con_err_cnt + delta_exc_cnt
+
+		first_net_url := ""
+		first_net_status := i64(0)
+		for ne in delta_nets {
+			if runner.matches_any_ignore_pattern(ne.url, sc.ignore_network_urls) {
+				continue
+			}
+			net_err_total += 1
+			if len(first_net_url) == 0 {
+				first_net_url = ne.url
+				first_net_status = ne.status
+			}
+			if len(net_error_tail) < 3 {
+				entry_s := ""
+				if ne.status > 0 {
+					entry_s = fmt.aprintf("%s %s status=%d", ne.method, ne.url, ne.status, allocator = alloc)
+				} else if len(ne.error_text) > 0 {
+					entry_s = fmt.aprintf("%s %s err=%s", ne.method, ne.url, ne.error_text, allocator = alloc)
+				} else {
+					entry_s = fmt.aprintf("%s %s failed", ne.method, ne.url, allocator = alloc)
 				}
-			}
-			delta_exc_cnt := len(delta_excs)
-			if delta_exc_cnt > 0 && len(first_err) == 0 {
-				first_err = delta_excs[0].text
-			}
-			if delta_err_cnt > 0 || delta_exc_cnt > 0 {
-				passed = false
-				run_err_code = runner.DIAG_X_CONSOLE_ERROR
-				run_err_msg = fmt.aprintf(
-					"fail_on_console_error: %d console error(s), %d exception(s); first=%q",
-					delta_err_cnt,
-					delta_exc_cnt,
-					first_err,
-					allocator = alloc,
-				)
+				compact_net := _compact_error_snippet(entry_s, alloc)
+				delete(entry_s, alloc)
+				_, _ = append(&net_error_tail, compact_net)
 			}
 		}
 
-		if passed && sc.fail_on_network_error && len(delta_nets) > 0 {
+		// P1-4: Enforce `fail_on_console_error` and `fail_on_network_error` across ALL attached + closed tabs!
+		if passed && sc.fail_on_console_error && (fail_con_err_cnt > 0 || delta_exc_cnt > 0) {
+			passed = false
+			run_err_code = runner.DIAG_X_CONSOLE_ERROR
+			run_err_msg = fmt.aprintf(
+				"fail_on_console_error: %d console error(s), %d exception(s); first=%q",
+				fail_con_err_cnt,
+				delta_exc_cnt,
+				first_fail_con_err,
+				allocator = alloc,
+			)
+		}
+
+		if passed && sc.fail_on_network_error && net_err_total > 0 {
 			passed = false
 			run_err_code = runner.DIAG_X_NETWORK_ERROR
 			run_err_msg = fmt.aprintf(
 				"fail_on_network_error: %d failed/4xx+ request(s); first=%s (status=%d)",
-				len(delta_nets),
-				delta_nets[0].url,
-				delta_nets[0].status,
+				net_err_total,
+				first_net_url,
+				first_net_status,
 				allocator = alloc,
 			)
 		}
@@ -2993,6 +3138,20 @@ _exec_daemon_steps_and_reply :: proc(
 	cdp.jw_kv_int(&jw, "failed_step", i64(failed_step))
 	cdp.jw_kv_float(&jw, "duration_ms", dur_ms)
 	cdp.jw_kv_string(&jw, "url", cur_url)
+	cdp.jw_kv_int(&jw, "js_errors", i64(js_err_total))
+	cdp.jw_kv_int(&jw, "net_errors", i64(net_err_total))
+	if len(js_error_tail) > 0 {
+		cdp.jw_key(&jw, "js_error_tail")
+		cdp.jw_begin_array(&jw)
+		for s_it in js_error_tail { cdp.jw_string_val(&jw, s_it) }
+		cdp.jw_end_array(&jw)
+	}
+	if len(net_error_tail) > 0 {
+		cdp.jw_key(&jw, "net_error_tail")
+		cdp.jw_begin_array(&jw)
+		for s_it in net_error_tail { cdp.jw_string_val(&jw, s_it) }
+		cdp.jw_end_array(&jw)
+	}
 	if !passed && len(run_err_code) > 0 {
 		cdp.jw_kv_string(&jw, "error_code", run_err_code)
 		cdp.jw_kv_string(&jw, "error", run_err_msg)
@@ -3035,6 +3194,8 @@ _daemon_exec_single_step :: proc(
 	action_timeout_ms: int,
 	nav_timeout_ms: int,
 	expect_timeout_ms: int,
+	ignore_console_errors: []string,
+	ignore_network_urls: []string,
 	allocator: mem.Allocator,
 ) -> runner.Step_Result {
 	s := d.session
@@ -3205,7 +3366,7 @@ _daemon_exec_single_step :: proc(
 		derr = driver.clear_storage(s, st.storage_kind)
 	case .Expect:
 		// P0-2: Reuse hardened runner.exec_expect_auto_retry (hard_err + ambiguous .Hidden + negate guards)!
-		ok, code, msg := runner.exec_expect_auto_retry(s, st, timeout, allocator)
+		ok, code, msg := runner.exec_expect_auto_retry(s, st, timeout, allocator, ignore_console_errors, ignore_network_urls)
 		if !ok {
 			derr = .Timeout
 			custom_code = code
@@ -3251,6 +3412,7 @@ _daemon_exec_single_step :: proc(
 		if serr != .None {
 			derr = serr
 		} else {
+			_daemon_set_last_snapshot(d, snap)
 			res.output = snap
 		}
 	case .Screenshot:
@@ -3814,6 +3976,18 @@ _serialize_scenario_to_json :: proc(sc: ^runner.Scenario, allocator: mem.Allocat
 	if sc.timeout_ms > 0 { cdp.jw_kv_int(&jw, "timeout_ms", i64(sc.timeout_ms)) }
 	if sc.fail_on_console_error { cdp.jw_kv_bool(&jw, "fail_on_console_error", true) }
 	if sc.fail_on_network_error { cdp.jw_kv_bool(&jw, "fail_on_network_error", true) }
+	if len(sc.ignore_console_errors) > 0 {
+		cdp.jw_key(&jw, "ignore_console_errors")
+		cdp.jw_begin_array(&jw)
+		for p in sc.ignore_console_errors { cdp.jw_string_val(&jw, p) }
+		cdp.jw_end_array(&jw)
+	}
+	if len(sc.ignore_network_urls) > 0 {
+		cdp.jw_key(&jw, "ignore_network_urls")
+		cdp.jw_begin_array(&jw)
+		for p in sc.ignore_network_urls { cdp.jw_string_val(&jw, p) }
+		cdp.jw_end_array(&jw)
+	}
 
 	cdp.jw_key(&jw, "steps")
 	cdp.jw_begin_array(&jw)
@@ -3936,12 +4110,16 @@ _render_browser_run_response :: proc(
 		return .Diag_Error
 	}
 
+	js_errors, _ := json.object_get_int(res_obj, "js_errors")
+	net_errors, _ := json.object_get_int(res_obj, "net_errors")
+
 	if json_mode {
-		// P1-5: Emit consistent JSONL envelope with `"type":"browser_run"` and `"session"`.
+		// P1-5: Emit consistent JSONL envelope with `"type":"browser_run"`, `"session"`,
+		// and additive `"js_errors"` / `"net_errors"` (+ optional tails when non-empty).
 		rspan := res_member.value.span
 		if int(rspan.start) < int(rspan.end) && int(rspan.end) <= len(resp) {
 			ow: cdp.JSON_Writer
-			if cdp.jw_init(&ow, len(resp) + 96, allocator) != .None {
+			if cdp.jw_init(&ow, len(resp) + 192, allocator) != .None {
 				return .IO_Error
 			}
 			defer cdp.jw_destroy(&ow)
@@ -3949,6 +4127,28 @@ _render_browser_run_response :: proc(
 			cdp.jw_kv_string(&ow, "type", "browser_run")
 			cdp.jw_kv_bool(&ow, "ok", ok_flag)
 			cdp.jw_kv_string(&ow, "session", session_name)
+			cdp.jw_kv_int(&ow, "js_errors", js_errors)
+			cdp.jw_kv_int(&ow, "net_errors", net_errors)
+			if jt, has_jt := json.object_get_array(res_obj, "js_error_tail"); has_jt && len(jt) > 0 {
+				cdp.jw_key(&ow, "js_error_tail")
+				cdp.jw_begin_array(&ow)
+				for &ev in jt {
+					if sv, sok := json.value_string(&ev); sok {
+						cdp.jw_string_val(&ow, sv)
+					}
+				}
+				cdp.jw_end_array(&ow)
+			}
+			if nt, has_nt := json.object_get_array(res_obj, "net_error_tail"); has_nt && len(nt) > 0 {
+				cdp.jw_key(&ow, "net_error_tail")
+				cdp.jw_begin_array(&ow)
+				for &ev in nt {
+					if sv, sok := json.value_string(&ev); sok {
+						cdp.jw_string_val(&ow, sv)
+					}
+				}
+				cdp.jw_end_array(&ow)
+			}
 			cdp.jw_kv_raw(&ow, "result", resp[rspan.start:rspan.end])
 			cdp.jw_end_object(&ow)
 			if _write_str(io_ctx.stdout, cdp.jw_string(&ow)) != .None || _write_str(io_ctx.stdout, "\n") != .None {
@@ -3970,17 +4170,48 @@ _render_browser_run_response :: proc(
 	run_emsg, _ := json.object_get_string(res_obj, "error")
 
 	hdr := fmt.aprintf(
-		"%s steps=%d/%d%s%s\n",
+		"%s steps=%d/%d%s%s js_errors=%d net_errors=%d\n",
 		"PASS" if passed else "FAIL",
 		passed_steps,
 		total_steps,
 		" url=" if len(cur_url) > 0 else "",
 		cur_url,
+		js_errors,
+		net_errors,
 		allocator = allocator,
 	)
 	defer delete(hdr, allocator)
 	if _write_str(io_ctx.stdout, hdr) != .None {
 		return .IO_Error
+	}
+
+	if js_errors > 0 {
+		if jt, has_jt := json.object_get_array(res_obj, "js_error_tail"); has_jt {
+			limit := min(len(jt), 3)
+			for i in 0 ..< limit {
+				if sv, sok := json.value_string(&jt[i]); sok && len(sv) > 0 {
+					if _write_str(io_ctx.stdout, "  js_error: ") != .None ||
+					   _write_str(io_ctx.stdout, sv) != .None ||
+					   _write_str(io_ctx.stdout, "\n") != .None {
+						return .IO_Error
+					}
+				}
+			}
+		}
+	}
+	if net_errors > 0 {
+		if nt, has_nt := json.object_get_array(res_obj, "net_error_tail"); has_nt {
+			limit := min(len(nt), 3)
+			for i in 0 ..< limit {
+				if sv, sok := json.value_string(&nt[i]); sok && len(sv) > 0 {
+					if _write_str(io_ctx.stdout, "  net_error: ") != .None ||
+					   _write_str(io_ctx.stdout, sv) != .None ||
+					   _write_str(io_ctx.stdout, "\n") != .None {
+						return .IO_Error
+					}
+				}
+			}
+		}
 	}
 
 	if steps_arr, has_steps := json.object_get_array(res_obj, "steps"); has_steps {
@@ -4039,6 +4270,238 @@ _render_browser_run_response :: proc(
 	}
 
 	return .Ok if (ok_flag && passed) else .Diag_Error
+}
+
+@(private = "file")
+_daemon_set_last_snapshot :: proc(d: ^_Browser_Daemon, snap: string) {
+	if d == nil {
+		return
+	}
+	delete(d.last_snapshot_text, d.allocator)
+	d.last_snapshot_text = ""
+	if len(snap) > 0 {
+		c, _ := strings.clone(snap, d.allocator)
+		d.last_snapshot_text = c
+	}
+}
+
+@(private = "file")
+_merge_scenario_ignore_patterns :: proc(dst: ^[]string, extra: []string, allocator: mem.Allocator) {
+	if dst == nil || len(extra) == 0 || allocator.procedure == nil {
+		return
+	}
+	merged, merr := make([dynamic]string, 0, len(dst^) + len(extra), allocator)
+	if merr != .None {
+		return
+	}
+	defer delete(merged)
+	for existing in dst^ {
+		_, _ = append(&merged, existing)
+	}
+	added := 0
+	for pat in extra {
+		if len(pat) == 0 {
+			continue
+		}
+		dup := false
+		for cur in merged {
+			if cur == pat {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if cloned, cerr := strings.clone(pat, allocator); cerr == .None {
+			_, _ = append(&merged, cloned)
+			added += 1
+		}
+	}
+	if added == 0 {
+		return
+	}
+	exact, aerr := make([]string, len(merged), allocator)
+	if aerr != .None {
+		// Free newly cloned patterns past original len(dst^).
+		for i in len(dst^) ..< len(merged) {
+			delete(merged[i], allocator)
+		}
+		return
+	}
+	copy(exact, merged[:])
+	delete(dst^, allocator)
+	dst^ = exact
+}
+
+@(private = "file", require_results)
+_compact_error_snippet :: proc(raw: string, allocator: mem.Allocator) -> string {
+	trimmed := strings.trim_space(raw)
+	if len(trimmed) == 0 {
+		c, _ := strings.clone("", allocator)
+		return c
+	}
+	MAX_SNIPPET :: 200
+	b := strings.builder_make(0, min(len(trimmed), MAX_SNIPPET + 4), allocator)
+	defer strings.builder_destroy(&b)
+	prev_ws := false
+	written := 0
+	for i := 0; i < len(trimmed); i += 1 {
+		ch := trimmed[i]
+		if ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ' {
+			if !prev_ws {
+				strings.write_byte(&b, ' ')
+				written += 1
+				prev_ws = true
+			}
+		} else {
+			strings.write_byte(&b, ch)
+			written += 1
+			prev_ws = false
+		}
+		if written >= MAX_SNIPPET {
+			// Avoid cutting in the middle of a UTF-8 continuation sequence.
+			for i + 1 < len(trimmed) && (trimmed[i + 1] & 0xC0) == 0x80 {
+				i += 1
+				strings.write_byte(&b, trimmed[i])
+			}
+			if i + 1 < len(trimmed) {
+				strings.write_string(&b, "...")
+			}
+			break
+		}
+	}
+	out, _ := strings.clone(strings.trim_space(strings.to_string(b)), allocator)
+	return out
+}
+
+// Compute a compact, token-efficient line-level diff showing ONLY `- <removed>` and `+ <added>` lines
+// (or `(no changes)` when identical). Uses common prefix/suffix trimming + exact LCS DP on the changed window.
+@(private = "package", require_results)
+_compute_compact_line_diff :: proc(
+	old_text: string,
+	new_text: string,
+	allocator: mem.Allocator,
+) -> (
+	diff_text: string,
+	changed: bool,
+) {
+	old_t := strings.trim_right(old_text, "\r\n")
+	new_t := strings.trim_right(new_text, "\r\n")
+	if old_t == new_t {
+		c, _ := strings.clone("(no changes)", allocator)
+		return c, false
+	}
+
+	old_lines := strings.split(old_t, "\n", allocator) if len(old_t) > 0 else nil
+	defer delete(old_lines, allocator)
+	new_lines := strings.split(new_t, "\n", allocator) if len(new_t) > 0 else nil
+	defer delete(new_lines, allocator)
+
+	n := len(old_lines)
+	m := len(new_lines)
+
+	prefix := 0
+	for prefix < n && prefix < m && old_lines[prefix] == new_lines[prefix] {
+		prefix += 1
+	}
+
+	suffix := 0
+	for suffix < (n - prefix) && suffix < (m - prefix) &&
+	    old_lines[n - 1 - suffix] == new_lines[m - 1 - suffix] {
+		suffix += 1
+	}
+
+	a := old_lines[prefix : n - suffix]
+	b := new_lines[prefix : m - suffix]
+	la := len(a)
+	lb := len(b)
+
+	sb := strings.builder_make(0, 256, allocator)
+	defer strings.builder_destroy(&sb)
+
+	if la == 0 && lb == 0 {
+		c, _ := strings.clone("(no changes)", allocator)
+		return c, false
+	}
+
+	if la > 0 && lb > 0 && la * lb <= 250_000 {
+		cols := lb + 1
+		dp, dperr := make([]u32, (la + 1) * cols, allocator)
+		if dperr == .None {
+			defer delete(dp, allocator)
+			for i := la - 1; i >= 0; i -= 1 {
+				for j := lb - 1; j >= 0; j -= 1 {
+					if a[i] == b[j] {
+						dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1
+					} else {
+						down := dp[(i + 1) * cols + j]
+						right := dp[i * cols + (j + 1)]
+						dp[i * cols + j] = down if down >= right else right
+					}
+				}
+			}
+			i, j := 0, 0
+			for i < la && j < lb {
+				if a[i] == b[j] {
+					i += 1
+					j += 1
+				} else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+					strings.write_string(&sb, "- ")
+					strings.write_string(&sb, a[i])
+					strings.write_byte(&sb, '\n')
+					i += 1
+				} else {
+					strings.write_string(&sb, "+ ")
+					strings.write_string(&sb, b[j])
+					strings.write_byte(&sb, '\n')
+					j += 1
+				}
+			}
+			for i < la {
+				strings.write_string(&sb, "- ")
+				strings.write_string(&sb, a[i])
+				strings.write_byte(&sb, '\n')
+				i += 1
+			}
+			for j < lb {
+				strings.write_string(&sb, "+ ")
+				strings.write_string(&sb, b[j])
+				strings.write_byte(&sb, '\n')
+				j += 1
+			}
+		} else {
+			for ln in a {
+				strings.write_string(&sb, "- ")
+				strings.write_string(&sb, ln)
+				strings.write_byte(&sb, '\n')
+			}
+			for ln in b {
+				strings.write_string(&sb, "+ ")
+				strings.write_string(&sb, ln)
+				strings.write_byte(&sb, '\n')
+			}
+		}
+	} else {
+		for ln in a {
+			strings.write_string(&sb, "- ")
+			strings.write_string(&sb, ln)
+			strings.write_byte(&sb, '\n')
+		}
+		for ln in b {
+			strings.write_string(&sb, "+ ")
+			strings.write_string(&sb, ln)
+			strings.write_byte(&sb, '\n')
+		}
+	}
+
+	res := strings.trim_right(strings.to_string(sb), "\n")
+	if len(res) == 0 {
+		c, _ := strings.clone("(no changes)", allocator)
+		return c, false
+	}
+	out, _ := strings.clone(res, allocator)
+	return out, true
 }
 
 @(private = "file", require_results)

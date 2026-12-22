@@ -645,6 +645,42 @@ resolve_oopif_parent_offset :: proc(
 	return top_oid, top_bid, acc_left, acc_top, acc_left + top_scroll_x, acc_top + top_scroll_y, true, true
 }
 
+@(private = "file")
+set_actionability_timeout_error :: proc(
+	s: ^Session,
+	err: Driver_Error,
+	locator_str: string,
+	timeout_ms: int,
+	was_unstable: bool,
+	allocator: mem.Allocator,
+) {
+	msg := ""
+	#partial switch err {
+	case .Element_Not_Found:
+		msg = fmt.aprintf("element not found: selector=%q (timeout=%dms)", locator_str, timeout_ms, allocator = allocator)
+	case .Not_Enabled:
+		msg = fmt.aprintf("element %q is disabled (timeout=%dms)", locator_str, timeout_ms, allocator = allocator)
+	case .Not_Visible:
+		msg = fmt.aprintf("element %q is not visible (timeout=%dms)", locator_str, timeout_ms, allocator = allocator)
+	case .Not_Editable:
+		msg = fmt.aprintf("element %q is not editable (timeout=%dms)", locator_str, timeout_ms, allocator = allocator)
+	case .Not_Actionable:
+		if was_unstable {
+			msg = fmt.aprintf("element %q is not stable (timeout=%dms)", locator_str, timeout_ms, allocator = allocator)
+		} else {
+			msg = fmt.aprintf("element %q is not actionable (timeout=%dms)", locator_str, timeout_ms, allocator = allocator)
+		}
+	case .Timeout:
+		if len(s.last_error_detail) == 0 {
+			msg = fmt.aprintf("timed out waiting for element %q (timeout=%dms)", locator_str, timeout_ms, allocator = allocator)
+		}
+	}
+	if len(msg) > 0 {
+		set_session_error(s, msg)
+		delete(msg, allocator)
+	}
+}
+
 // 6-step Auto-Waiting Actionability Engine (supporting main frame, Shadow DOM, same-origin iframes,
 // and Cross-Origin OOPIFs!):
 //   1. attached & strict count == 1
@@ -673,6 +709,7 @@ wait_actionable :: proc(
 	}
 
 	last_err := Driver_Error.Timeout
+	last_was_unstable := false
 	force_center := false
 	a: arena.Arena
 	if arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) != nil {
@@ -688,7 +725,9 @@ wait_actionable :: proc(
 				return {}, rerr
 			}
 			last_err = rerr
+			last_was_unstable = false
 			if time.tick_now()._nsec >= deadline._nsec {
+				set_actionability_timeout_error(s, last_err, locator_str, eff, last_was_unstable, alloc)
 				return {}, last_err
 			}
 			time.sleep(50 * time.Millisecond)
@@ -741,7 +780,9 @@ wait_actionable :: proc(
 			release_step_objects_on(s, resolved.owner_session_id)
 			resolved_target_object_destroy(&resolved)
 			last_err = .Not_Actionable if retryable else .CDP_Failed
+			last_was_unstable = false
 			if time.tick_now()._nsec >= deadline._nsec {
+				set_actionability_timeout_error(s, last_err, locator_str, eff, last_was_unstable, alloc)
 				return {}, last_err
 			}
 			time.sleep(50 * time.Millisecond)
@@ -764,7 +805,9 @@ wait_actionable :: proc(
 			release_step_objects_on(s, resolved.owner_session_id)
 			resolved_target_object_destroy(&resolved)
 			last_err = .Not_Actionable
+			last_was_unstable = false
 			if time.tick_now()._nsec >= deadline._nsec {
+				set_actionability_timeout_error(s, last_err, locator_str, eff, last_was_unstable, alloc)
 				return {}, last_err
 			}
 			time.sleep(50 * time.Millisecond)
@@ -815,7 +858,9 @@ wait_actionable :: proc(
 				release_step_objects_on(s, resolved.owner_session_id)
 				resolved_target_object_destroy(&resolved)
 				last_err = .Not_Visible if fok else .Element_Not_Found
+				last_was_unstable = false
 				if time.tick_now()._nsec >= deadline._nsec {
+					set_actionability_timeout_error(s, last_err, locator_str, eff, last_was_unstable, alloc)
 					return {}, last_err
 				}
 				time.sleep(50 * time.Millisecond)
@@ -842,12 +887,14 @@ wait_actionable :: proc(
 		top_doc_top := (frame_doc_top + local_top) if apply_offset else local_doc_top
 
 		fail_err := Driver_Error.None
+		was_unstable := false
 		if !connected {
 			fail_err = .Element_Not_Found
 		} else if req.need_visible && !visible {
 			fail_err = .Not_Visible
 		} else if req.need_stable && !stable {
 			fail_err = .Not_Actionable
+			was_unstable = true
 		} else if req.need_enabled && !enabled {
 			fail_err = .Not_Enabled
 		} else if req.need_editable && !editable {
@@ -991,7 +1038,9 @@ wait_actionable :: proc(
 		release_step_objects_on(s, resolved.owner_session_id)
 		resolved_target_object_destroy(&resolved)
 		last_err = fail_err
+		last_was_unstable = was_unstable
 		if time.tick_now()._nsec >= deadline._nsec {
+			set_actionability_timeout_error(s, last_err, locator_str, eff, last_was_unstable, alloc)
 			return {}, last_err
 		}
 		time.sleep(50 * time.Millisecond)
@@ -1004,6 +1053,7 @@ wait_for_selector :: proc(
 	state: Selector_Wait_State = .Visible,
 	timeout_ms: int = 0,
 ) -> Driver_Error {
+	clear_session_error(s)
 	eff := effective_timeout(s, timeout_ms)
 	deadline := time.Tick{
 		_nsec = time.tick_now()._nsec + i64(eff) * i64(time.Millisecond),
@@ -1019,6 +1069,7 @@ wait_for_selector :: proc(
 				return cerr
 			}
 			if cerr == .None && count >= 1 {
+				clear_session_error(s)
 				return .None
 			}
 		case .Detached:
@@ -1029,6 +1080,7 @@ wait_for_selector :: proc(
 				return cerr
 			}
 			if cerr == .None && count == 0 {
+				clear_session_error(s)
 				return .None
 			}
 		case .Visible:
@@ -1042,6 +1094,7 @@ wait_for_selector :: proc(
 			release_step_objects_on(s, tgt.owner_session_id)
 			action_target_destroy(&tgt)
 			if terr == .None {
+				clear_session_error(s)
 				return .None
 			}
 			if terr == .Invalid_Locator || terr == .Ambiguous_Locator || terr == .Stale_Ref {
@@ -1061,6 +1114,7 @@ wait_for_selector :: proc(
 				return cerr
 			}
 			if cerr == .None && count == 0 {
+				clear_session_error(s)
 				return .None
 			}
 			tgt, terr := wait_actionable(
@@ -1076,11 +1130,26 @@ wait_for_selector :: proc(
 				return terr
 			}
 			if terr == .Not_Visible || terr == .Element_Not_Found {
+				clear_session_error(s)
 				return .None
 			}
 		}
 
 		if time.tick_now()._nsec >= deadline._nsec {
+			state_name := "visible"
+			switch state {
+			case .Visible:
+				state_name = "visible"
+			case .Attached:
+				state_name = "attached"
+			case .Hidden:
+				state_name = "hidden"
+			case .Detached:
+				state_name = "detached"
+			}
+			msg := fmt.aprintf("timed out waiting for selector %q to be %s (timeout=%dms)", locator_str, state_name, eff, allocator = s.allocator)
+			set_session_error(s, msg)
+			delete(msg, s.allocator)
 			return .Timeout
 		}
 		time.sleep(50 * time.Millisecond)

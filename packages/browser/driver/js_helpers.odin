@@ -103,10 +103,63 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl, findXOriginSplit) {
 		}
 		return 0;
 	}
+	var LABELABLE_ROLES = {
+		textbox: 1,
+		combobox: 1,
+		listbox: 1,
+		spinbutton: 1,
+		searchbox: 1,
+		checkbox: 1,
+		radio: 1,
+		"switch": 1,
+		slider: 1
+	};
 	function isLabelableControl(el) {
+		if (!el || el.nodeType !== 1) return false;
 		var tag = (el.tagName || "").toLowerCase();
-		return tag === "input" || tag === "textarea" || tag === "select" || tag === "button" ||
-			tag === "meter" || tag === "output" || tag === "progress" || Boolean(el.isContentEditable);
+		if (tag === "input") {
+			var itype = (el.getAttribute("type") || "text").toLowerCase();
+			return itype !== "hidden";
+		}
+		if (tag === "textarea" || tag === "select" || tag === "button" ||
+		    tag === "meter" || tag === "output" || tag === "progress") {
+			return true;
+		}
+		var ce = el.getAttribute && el.getAttribute("contenteditable");
+		if (ce != null) {
+			var cel = ce.trim().toLowerCase();
+			if (cel === "" || cel === "true" || cel === "plaintext-only") return true;
+		}
+		var explicitRole = el.getAttribute && el.getAttribute("role");
+		if (explicitRole) {
+			var r0 = explicitRole.trim().toLowerCase().split(/\s+/)[0];
+			if (LABELABLE_ROLES[r0]) return true;
+		}
+		return false;
+	}
+	function ariaLabelledByText(el) {
+		var labelledBy = el.getAttribute && el.getAttribute("aria-labelledby");
+		if (!labelledBy) return "";
+		var root = el.getRootNode ? el.getRootNode() : el.ownerDocument;
+		var doc = el.ownerDocument || document;
+		var ids = labelledBy.trim().split(/\s+/);
+		var parts = [];
+		for (var i = 0; i < ids.length; i++) {
+			if (!ids[i]) continue;
+			var ref = null;
+			if (root && typeof root.getElementById === "function") {
+				ref = root.getElementById(ids[i]);
+			} else if (root && root.querySelector) {
+				try { ref = root.querySelector('[id="' + CSS.escape(ids[i]) + '"]'); } catch (e) {}
+			} else if (doc && typeof doc.getElementById === "function") {
+				ref = doc.getElementById(ids[i]);
+			}
+			if (ref) {
+				var rt = norm(ref.innerText || ref.textContent);
+				if (rt) parts.push(rt);
+			}
+		}
+		return parts.join(" ");
 	}
 	function labelNodeText(lbl) {
 		if (!lbl) return "";
@@ -145,24 +198,14 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl, findXOriginSplit) {
 			}
 		}
 		var parent = el.parentElement && el.parentElement.closest && el.parentElement.closest("label");
-		if (parent) return labelNodeText(parent);
+		if (parent && (!parent.control || parent.control === el)) return labelNodeText(parent);
 		return "";
 	}
 	function accessibleName(el) {
 		var ariaLabel = el.getAttribute && el.getAttribute("aria-label");
 		if (ariaLabel) return norm(ariaLabel);
-		var labelledBy = el.getAttribute && el.getAttribute("aria-labelledby");
-		if (labelledBy) {
-			var root = el.getRootNode ? el.getRootNode() : el.ownerDocument;
-			var doc = el.ownerDocument || document;
-			var ids = labelledBy.trim().split(/\s+/);
-			var parts = [];
-			for (var i = 0; i < ids.length; i++) {
-				var ref = (root && root.getElementById) ? root.getElementById(ids[i]) : doc.getElementById(ids[i]);
-				if (ref) parts.push(norm(ref.innerText || ref.textContent));
-			}
-			if (parts.length > 0) return parts.join(" ");
-		}
+		var alb = ariaLabelledByText(el);
+		if (alb) return alb;
 		var lt = labelTextFor(el);
 		if (lt) return lt;
 		var alt = el.getAttribute && el.getAttribute("alt");
@@ -272,8 +315,24 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl, findXOriginSplit) {
 					var p = el.getAttribute && el.getAttribute("placeholder");
 					ok = p != null && matchName(p, seg.value, seg.exact, !seg.exact);
 				} else if (seg.kind === "label") {
-					var lt = labelTextFor(el);
-					ok = lt.length > 0 && matchName(lt, seg.value, seg.exact, !seg.exact);
+					if (isLabelableControl(el)) {
+						var lt = labelTextFor(el);
+						if (lt.length > 0 && matchName(lt, seg.value, seg.exact, !seg.exact)) {
+							ok = true;
+						}
+						if (!ok) {
+							var al = norm(el.getAttribute && el.getAttribute("aria-label"));
+							if (al.length > 0 && matchName(al, seg.value, seg.exact, !seg.exact)) {
+								ok = true;
+							}
+						}
+						if (!ok) {
+							var alb = ariaLabelledByText(el);
+							if (alb.length > 0 && matchName(alb, seg.value, seg.exact, !seg.exact)) {
+								ok = true;
+							}
+						}
+					}
 				} else if (seg.kind === "text") {
 					var elTxt = norm(el.innerText || el.textContent);
 					if (elTxt.length > 0 && matchName(elTxt, seg.value, seg.exact, !seg.exact)) {

@@ -843,6 +843,9 @@ press :: proc(
 ) -> Driver_Error {
 	chord, ok := parse_key_chord(key_chord)
 	if !ok {
+		msg := fmt.aprintf("invalid key chord: %q", key_chord, allocator = s.allocator)
+		set_session_error(s, msg)
+		delete(msg, s.allocator)
 		return .Invalid_Argument
 	}
 	if len(locator_str) > 0 {

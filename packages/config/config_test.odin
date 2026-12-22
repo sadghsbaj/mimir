@@ -140,6 +140,8 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect_value(t, cfg.test.e2e.launch_timeout_ms, def_test.e2e.launch_timeout_ms)
 	testing.expect_value(t, cfg.test.e2e.fail_on_console_error, def_test.e2e.fail_on_console_error)
 	testing.expect_value(t, cfg.test.e2e.fail_on_network_error, def_test.e2e.fail_on_network_error)
+	testing.expect_value(t, len(cfg.test.e2e.ignore_console_errors), len(def_test.e2e.ignore_console_errors))
+	testing.expect_value(t, len(cfg.test.e2e.ignore_network_urls), len(def_test.e2e.ignore_network_urls))
 	testing.expect_value(t, cfg.test.e2e.screenshot_on_failure, def_test.e2e.screenshot_on_failure)
 	testing.expect_value(t, cfg.test.e2e.max_runs, def_test.e2e.max_runs)
 	testing.expect_value(t, cfg.test.e2e.idle_timeout_s, def_test.e2e.idle_timeout_s)
@@ -3816,6 +3818,8 @@ test_test_defaults_empty_and_partial :: proc(t: ^testing.T) {
 		testing.expect_value(t, def.e2e.launch_timeout_ms, 15000)
 		testing.expect_value(t, def.e2e.fail_on_console_error, true)
 		testing.expect_value(t, def.e2e.fail_on_network_error, false)
+		testing.expect_value(t, len(def.e2e.ignore_console_errors), 0)
+		testing.expect_value(t, len(def.e2e.ignore_network_urls), 0)
 		testing.expect_value(t, def.e2e.screenshot_on_failure, true)
 		testing.expect_value(t, def.e2e.max_runs, 20)
 		testing.expect_value(t, def.e2e.idle_timeout_s, 900)
@@ -3922,6 +3926,8 @@ navigation_timeout_ms = 300000
 launch_timeout_ms = 120000
 fail_on_console_error = false
 fail_on_network_error = true
+ignore_console_errors = ["ResizeObserver*", "NOISY_WARN"]
+ignore_network_urls = ["/favicon.ico", "analytics.example.com"]
 screenshot_on_failure = false
 max_runs = 500
 idle_timeout_s = 86400
@@ -3972,6 +3978,12 @@ idle_timeout_s = 86400
 		testing.expect_value(t, cfg.test.e2e.launch_timeout_ms, 120000)
 		testing.expect_value(t, cfg.test.e2e.fail_on_console_error, false)
 		testing.expect_value(t, cfg.test.e2e.fail_on_network_error, true)
+		testing.expect_value(t, len(cfg.test.e2e.ignore_console_errors), 2)
+		testing.expect_value(t, cfg.test.e2e.ignore_console_errors[0], "ResizeObserver*")
+		testing.expect_value(t, cfg.test.e2e.ignore_console_errors[1], "NOISY_WARN")
+		testing.expect_value(t, len(cfg.test.e2e.ignore_network_urls), 2)
+		testing.expect_value(t, cfg.test.e2e.ignore_network_urls[0], "/favicon.ico")
+		testing.expect_value(t, cfg.test.e2e.ignore_network_urls[1], "analytics.example.com")
 		testing.expect_value(t, cfg.test.e2e.screenshot_on_failure, false)
 		testing.expect_value(t, cfg.test.e2e.max_runs, 500)
 		testing.expect_value(t, cfg.test.e2e.idle_timeout_s, 86400)
@@ -4160,6 +4172,10 @@ test_test_negative_validation :: proc(t: ^testing.T) {
 		"[test.fuzz]\nallow_throws = \"a b\"\n",
 		"[test.fuzz]\nallow_throws = \"123Error\"\n",
 		"[test.e2e]\nstart_command = [\"\"]\n",
+		"[test.e2e]\nignore_console_errors = [\"\"]\n",
+		"[test.e2e]\nignore_network_urls = [\"\"]\n",
+		"[test.e2e]\nignore_console_errors = [\"a\\u0000b\"]\n",
+		"[test.e2e]\nignore_network_urls = [\"/fav\\u0000\"]\n",
 		"[test.e2e]\nurl = \"\"\n",
 		"[test.e2e]\nurl = \"localhost:5173\"\n",
 		"[test.e2e]\nurl = \"ftp://127.0.0.1:5173\"\n",
@@ -4227,6 +4243,10 @@ test_test_negative_validation :: proc(t: ^testing.T) {
 		"[test]\nmutate = \"bad\"\n",
 		"[test]\nfuzz = []\n",
 		"[test]\ne2e = true\n",
+		"[test.e2e]\nignore_console_errors = \"bad\"\n",
+		"[test.e2e]\nignore_console_errors = [123]\n",
+		"[test.e2e]\nignore_network_urls = \"bad\"\n",
+		"[test.e2e]\nignore_network_urls = [false]\n",
 	}) {
 		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", bt}, alloc)
 		defer delete(src, alloc)
@@ -4625,5 +4645,38 @@ start_command = ["pnpm", "preview"]
 		testing.expect_value(t, len(cfg.test.e2e.start_command), 2)
 		config_destroy(&cfg)
 		testing.expect_value(t, cfg.valid, false)
+	}
+
+	// 8. Legacy [test.e2e] without ignore_console_errors / ignore_network_urls upgrades cleanly via sync --merge!
+	{
+		legacy_e2e := VALID_WORKSPACE_ONLY + "\n[test.e2e]\nurl = \"http://127.0.0.1:4321\"\nfail_on_network_error = true\n"
+		d1 := compute_config_diff(legacy_e2e, emb, {}, alloc)
+		defer config_diff_destroy(&d1)
+		saw_ign_con := false
+		saw_ign_net := false
+		for it in d1.items {
+			if it.category == .Missing_Optional && it.section == "test.e2e" && it.key == "ignore_console_errors" {
+				saw_ign_con = true
+				testing.expect_value(t, it.default_val, "[]")
+			}
+			if it.category == .Missing_Optional && it.section == "test.e2e" && it.key == "ignore_network_urls" {
+				saw_ign_net = true
+				testing.expect_value(t, it.default_val, "[]")
+			}
+		}
+		testing.expect(t, saw_ign_con && saw_ign_net)
+
+		m1 := merge_config_with_template("mimir.toml", legacy_e2e, emb, {}, alloc)
+		defer config_merge_result_destroy(&m1)
+		testing.expect_value(t, m1.status, Config_Merge_Status.Ok)
+		testing.expect(t, m1.validated_cfg.valid)
+		testing.expect_value(t, m1.validated_cfg.test.e2e.url, "http://127.0.0.1:4321")
+		testing.expect_value(t, m1.validated_cfg.test.e2e.fail_on_network_error, true)
+		testing.expect(t, strings.contains(m1.merged, "ignore_console_errors = []"))
+		testing.expect(t, strings.contains(m1.merged, "ignore_network_urls = []"))
+
+		d2 := compute_config_diff(m1.merged, emb, {}, alloc)
+		defer config_diff_destroy(&d2)
+		testing.expect(t, !config_diff_has_actionable(&d2))
 	}
 }
