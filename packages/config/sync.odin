@@ -1227,169 +1227,194 @@ _merge_missing_fixed_subtable :: proc(
 			return false
 		}
 	}
-	if len(missing_fields) == 0 {
-		return true
-	}
-
-	for fi in missing_fields {
-		sf := &field.sub_fields[fi]
-		if _, a_err := append(additions, Config_Merge_Addition{
-			section = field.sub_section,
-			key     = sf.name,
-		}); a_err != .None {
-			return false
-		}
-		added_keys^ += 1
-	}
-
-	switch proj_sub.kind {
-	case .Inline:
-		close_pos, has_close := _find_inline_table_insert_offset(project_content, proj_sub)
-		if !has_close {
-			return true
-		}
-		sb: strings.Builder
-		strings.builder_init(&sb, allocator)
-		has_existing := len(proj_sub.entries) > 0
-		for fi, i in missing_fields {
+	if len(missing_fields) > 0 {
+		for fi in missing_fields {
 			sf := &field.sub_fields[fi]
-			if i > 0 || has_existing {
-				strings.write_string(&sb, ", ")
-			} else {
-				strings.write_byte(&sb, ' ')
+			if _, a_err := append(additions, Config_Merge_Addition{
+				section = field.sub_section,
+				key     = sf.name,
+			}); a_err != .None {
+				return false
 			}
-			_append_inline_key_assignment(&sb, tpl_sub, field.sub_section, sf.name)
+			added_keys^ += 1
 		}
-		if !has_existing {
-			strings.write_byte(&sb, ' ')
-		}
-		if _, a_err := append(inserts, _Text_Insert{
-			offset = close_pos,
-			order  = order_seq^,
-			text   = strings.to_string(sb),
-		}); a_err != .None {
-			strings.builder_destroy(&sb)
-			return false
-		}
-		order_seq^ += 1
-		return true
 
-	case .Implicit_Dotted:
-		// When the dotted subtable lives inside an inline parent (e.g. `test = { e2e.url = "..." }`),
-		// we MUST insert single-line `, <sub_name>.<key> = <val>` pairs inside `proj_parent`'s `{ ... }`
-		// rather than emitting top-level lines after `}`.
-		if proj_parent.kind == .Inline {
-			close_pos, has_close := _find_inline_table_insert_offset(project_content, proj_parent)
-			if !has_close {
-				return true
-			}
-			sb: strings.Builder
-			strings.builder_init(&sb, allocator)
-			has_existing := len(proj_parent.entries) > 0
-			for fi, i in missing_fields {
-				sf := &field.sub_fields[fi]
-				if i > 0 || has_existing {
-					strings.write_string(&sb, ", ")
-				} else {
+		switch proj_sub.kind {
+		case .Inline:
+			close_pos, has_close := _find_inline_table_insert_offset(project_content, proj_sub)
+			if has_close {
+				sb: strings.Builder
+				strings.builder_init(&sb, allocator)
+				has_existing := len(proj_sub.entries) > 0
+				for fi, i in missing_fields {
+					sf := &field.sub_fields[fi]
+					if i > 0 || has_existing {
+						strings.write_string(&sb, ", ")
+					} else {
+						strings.write_byte(&sb, ' ')
+					}
+					_append_inline_key_assignment(&sb, tpl_sub, field.sub_section, sf.name)
+				}
+				if !has_existing {
 					strings.write_byte(&sb, ' ')
 				}
-				_write_toml_key(&sb, field.name)
-				strings.write_byte(&sb, '.')
-				_append_inline_key_assignment(&sb, tpl_sub, field.sub_section, sf.name)
+				if _, a_err := append(inserts, _Text_Insert{
+					offset = close_pos,
+					order  = order_seq^,
+					text   = strings.to_string(sb),
+				}); a_err != .None {
+					strings.builder_destroy(&sb)
+					return false
+				}
+				order_seq^ += 1
 			}
-			if _, a_err := append(inserts, _Text_Insert{
-				offset = close_pos,
-				order  = order_seq^,
-				text   = strings.to_string(sb),
-			}); a_err != .None {
+
+		case .Implicit_Dotted:
+			// When the dotted subtable lives inside an inline parent (e.g. `test = { e2e.url = "..." }`),
+			// we MUST insert single-line `, <sub_name>.<key> = <val>` pairs inside `proj_parent`'s `{ ... }`
+			// rather than emitting top-level lines after `}`.
+			if proj_parent.kind == .Inline {
+				close_pos, has_close := _find_inline_table_insert_offset(project_content, proj_parent)
+				if has_close {
+					sb: strings.Builder
+					strings.builder_init(&sb, allocator)
+					has_existing := len(proj_parent.entries) > 0
+					for fi, i in missing_fields {
+						sf := &field.sub_fields[fi]
+						if i > 0 || has_existing {
+							strings.write_string(&sb, ", ")
+						} else {
+							strings.write_byte(&sb, ' ')
+						}
+						_write_toml_key(&sb, field.name)
+						strings.write_byte(&sb, '.')
+						_append_inline_key_assignment(&sb, tpl_sub, field.sub_section, sf.name)
+					}
+					if _, a_err := append(inserts, _Text_Insert{
+						offset = close_pos,
+						order  = order_seq^,
+						text   = strings.to_string(sb),
+					}); a_err != .None {
+						strings.builder_destroy(&sb)
+						return false
+					}
+					order_seq^ += 1
+				}
+			} else {
+				insert_pos := _find_dotted_table_insert_offset(project_content, proj_root, proj_sub)
+				needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl^ && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+
+				sb: strings.Builder
+				strings.builder_init(&sb, allocator)
+				if needs_leading_nl {
+					strings.write_string(&sb, nl)
+				}
+				for fi in missing_fields {
+					sf := &field.sub_fields[fi]
+					if proj_parent.kind == .Implicit_Dotted {
+						strings.write_string(&sb, field.sub_section)
+						strings.write_byte(&sb, '.')
+					} else {
+						strings.write_string(&sb, field.name)
+						strings.write_byte(&sb, '.')
+					}
+					_append_key_assignment_line(&sb, template_content, tpl_sub, field.sub_section, sf.name, nl)
+					strings.write_string(&sb, nl)
+				}
+				if insert_pos == len(project_content) {
+					eof_key_insert_ends_nl^ = true
+				}
+				if _, a_err := append(inserts, _Text_Insert{
+					offset = insert_pos,
+					order  = order_seq^,
+					text   = strings.to_string(sb),
+				}); a_err != .None {
+					strings.builder_destroy(&sb)
+					return false
+				}
+				order_seq^ += 1
+			}
+
+		case .Implicit_Super:
+			sb: strings.Builder
+			strings.builder_init(&sb, allocator)
+			strings.write_byte(&sb, '[')
+			strings.write_string(&sb, field.sub_section)
+			strings.write_byte(&sb, ']')
+			for fi in missing_fields {
+				sf := &field.sub_fields[fi]
+				strings.write_string(&sb, nl)
+				_append_key_assignment_line(&sb, template_content, tpl_sub, field.sub_section, sf.name, nl)
+			}
+			if _, a_err := append(missing_sections, strings.to_string(sb)); a_err != .None {
 				strings.builder_destroy(&sb)
 				return false
 			}
-			order_seq^ += 1
-			return true
-		}
 
-		insert_pos := _find_dotted_table_insert_offset(project_content, proj_root, proj_sub)
-		needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl^ && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+		case .Standard, .Root, .Array_Element:
+			if !sp.is_none(proj_sub.header_span) {
+				insert_pos := _find_existing_section_insert_offset(project_content, proj_root, proj_sub)
+				needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl^ && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
 
-		sb: strings.Builder
-		strings.builder_init(&sb, allocator)
-		if needs_leading_nl {
-			strings.write_string(&sb, nl)
-		}
-		for fi in missing_fields {
-			sf := &field.sub_fields[fi]
-			if proj_parent.kind == .Implicit_Dotted {
-				strings.write_string(&sb, field.sub_section)
-				strings.write_byte(&sb, '.')
-			} else {
-				strings.write_string(&sb, field.name)
-				strings.write_byte(&sb, '.')
+				sb: strings.Builder
+				strings.builder_init(&sb, allocator)
+				if needs_leading_nl {
+					strings.write_string(&sb, nl)
+				}
+				for fi in missing_fields {
+					sf := &field.sub_fields[fi]
+					_append_key_assignment_line(&sb, template_content, tpl_sub, field.sub_section, sf.name, nl)
+					strings.write_string(&sb, nl)
+				}
+				if insert_pos == len(project_content) {
+					eof_key_insert_ends_nl^ = true
+				}
+				if _, a_err := append(inserts, _Text_Insert{
+					offset = insert_pos,
+					order  = order_seq^,
+					text   = strings.to_string(sb),
+				}); a_err != .None {
+					strings.builder_destroy(&sb)
+					return false
+				}
+				order_seq^ += 1
 			}
-			_append_key_assignment_line(&sb, template_content, tpl_sub, field.sub_section, sf.name, nl)
-			strings.write_string(&sb, nl)
 		}
-		if insert_pos == len(project_content) {
-			eof_key_insert_ends_nl^ = true
-		}
-		if _, a_err := append(inserts, _Text_Insert{
-			offset = insert_pos,
-			order  = order_seq^,
-			text   = strings.to_string(sb),
-		}); a_err != .None {
-			strings.builder_destroy(&sb)
-			return false
-		}
-		order_seq^ += 1
-		return true
+	}
 
-	case .Implicit_Super:
-		sb: strings.Builder
-		strings.builder_init(&sb, allocator)
-		strings.write_byte(&sb, '[')
-		strings.write_string(&sb, field.sub_section)
-		strings.write_byte(&sb, ']')
-		for fi in missing_fields {
-			sf := &field.sub_fields[fi]
-			strings.write_string(&sb, nl)
-			_append_key_assignment_line(&sb, template_content, tpl_sub, field.sub_section, sf.name, nl)
+	// Recurse into any deeper fixed-schema nested subtables (e.g. [test.e2e.chaos] under [test.e2e])
+	// whenever the template defines them.
+	if proj_sub.kind != .Inline {
+		for &sf in field.sub_fields {
+			if sf.kind != .Table || len(sf.sub_fields) == 0 {
+				continue
+			}
+			tpl_nested, has_tpl_nested := toml.table_get_table(tpl_sub, sf.name)
+			if !has_tpl_nested || len(tpl_nested.entries) == 0 {
+				continue
+			}
+			if !_merge_missing_fixed_subtable(
+				project_content,
+				template_content,
+				proj_root,
+				tpl_root,
+				proj_sub,
+				&sf,
+				tpl_nested,
+				nl,
+				bom_end,
+				inserts,
+				missing_sections,
+				additions,
+				added_keys,
+				added_sections,
+				order_seq,
+				eof_key_insert_ends_nl,
+				allocator,
+			) {
+				return false
+			}
 		}
-		if _, a_err := append(missing_sections, strings.to_string(sb)); a_err != .None {
-			strings.builder_destroy(&sb)
-			return false
-		}
-		return true
-
-	case .Standard, .Root, .Array_Element:
-		if sp.is_none(proj_sub.header_span) {
-			return true
-		}
-		insert_pos := _find_existing_section_insert_offset(project_content, proj_root, proj_sub)
-		needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl^ && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
-
-		sb: strings.Builder
-		strings.builder_init(&sb, allocator)
-		if needs_leading_nl {
-			strings.write_string(&sb, nl)
-		}
-		for fi in missing_fields {
-			sf := &field.sub_fields[fi]
-			_append_key_assignment_line(&sb, template_content, tpl_sub, field.sub_section, sf.name, nl)
-			strings.write_string(&sb, nl)
-		}
-		if insert_pos == len(project_content) {
-			eof_key_insert_ends_nl^ = true
-		}
-		if _, a_err := append(inserts, _Text_Insert{
-			offset = insert_pos,
-			order  = order_seq^,
-			text   = strings.to_string(sb),
-		}); a_err != .None {
-			strings.builder_destroy(&sb)
-			return false
-		}
-		order_seq^ += 1
-		return true
 	}
 
 	return true

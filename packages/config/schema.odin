@@ -418,6 +418,20 @@ TEST_E2E_NO_SANDBOX_VALUES := [3]string{"auto", "always", "never"}
 @(rodata)
 TEST_E2E_VIEWPORT_PRESETS := [4]string{"desktop", "laptop", "tablet", "mobile"}
 
+@(private = "package")
+@(rodata)
+TEST_E2E_CHAOS_PROFILE_VALUES := [5]string{
+	"double-click",
+	"network-race",
+	"network-503",
+	"interrupt",
+	"input-edge",
+}
+
+@(private = "package")
+@(rodata)
+TEST_E2E_CHAOS_DUP_POST_VALUES := [3]string{"off", "warn", "error"}
+
 @(private = "file")
 TEST_MUTATE_FIELDS := [10]Field_Spec{
 	{
@@ -557,7 +571,65 @@ TEST_FUZZ_FIELDS := [7]Field_Spec{
 }
 
 @(private = "file")
-TEST_E2E_FIELDS := [25]Field_Spec{
+TEST_E2E_CHAOS_FIELDS := [7]Field_Spec{
+	{
+		name      = "profiles",
+		kind      = .String_Array,
+		required  = false,
+		non_empty = true,
+		allowed   = TEST_E2E_CHAOS_PROFILE_VALUES[:],
+		desc      = "double-click|network-race|network-503|interrupt|input-edge",
+	},
+	{
+		name      = "steps",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_E2E_CHAOS_STEPS,
+		max_val   = MAX_TEST_E2E_CHAOS_STEPS,
+		desc      = "steps (def 40)",
+	},
+	{
+		name      = "hold_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_E2E_CHAOS_HOLD_MS,
+		max_val   = MAX_TEST_E2E_CHAOS_HOLD_MS,
+		desc      = "hold ms (def 400)",
+	},
+	{
+		name     = "duplicate_post",
+		kind     = .Enum,
+		required = false,
+		allowed  = TEST_E2E_CHAOS_DUP_POST_VALUES[:],
+		desc     = `def "warn"`,
+	},
+	{
+		name      = "duplicate_post_window_ms",
+		kind      = .Int,
+		required  = false,
+		has_range = true,
+		min_val   = MIN_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS,
+		max_val   = MAX_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS,
+		desc      = "window ms (def 150)",
+	},
+	{
+		name     = "ignore_selectors",
+		kind     = .String_Array,
+		required = false,
+		desc     = "skip CSS sels (def [])",
+	},
+	{
+		name     = "ignore_duplicate_post_urls",
+		kind     = .String_Array,
+		required = false,
+		desc     = "skip dup-POST URLs (def [])",
+	},
+}
+
+@(private = "file")
+TEST_E2E_FIELDS := [26]Field_Spec{
 	{
 		name      = "dir",
 		kind      = .String,
@@ -734,6 +806,14 @@ TEST_E2E_FIELDS := [25]Field_Spec{
 		min_val   = MIN_TEST_E2E_IDLE_TIMEOUT_S,
 		max_val   = MAX_TEST_E2E_IDLE_TIMEOUT_S,
 		desc      = "daemon idle timeout s (def 900)",
+	},
+	{
+		name        = "chaos",
+		kind        = .Table,
+		required    = false,
+		sub_fields  = TEST_E2E_CHAOS_FIELDS[:],
+		sub_section = "test.e2e.chaos",
+		desc        = "UI chaos testing",
 	},
 }
 

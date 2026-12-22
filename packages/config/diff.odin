@@ -1175,6 +1175,23 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 		case "idle_timeout_s":
 			return "900", true
 		}
+	case "test.e2e.chaos":
+		switch key {
+		case "profiles":
+			return `["double-click", "network-race", "interrupt"]`, true
+		case "steps":
+			return "40", true
+		case "hold_ms":
+			return "400", true
+		case "duplicate_post":
+			return `"warn"`, true
+		case "duplicate_post_window_ms":
+			return "150", true
+		case "ignore_selectors":
+			return "[]", true
+		case "ignore_duplicate_post_urls":
+			return "[]", true
+		}
 	}
 	return "", false
 }

@@ -122,6 +122,7 @@ _cmd_test_e2e :: proc(
 	has_no_sandbox := false
 	cli_no_sandbox := config.Test_E2E_No_Sandbox.Auto
 	flag_chaos := false
+	has_cli_chaos_profiles := false
 	chaos_profiles := chaos.DEFAULT_CHAOS_PROFILES
 	has_seed := false
 	cli_seed: u64 = 0
@@ -190,6 +191,7 @@ _cmd_test_e2e :: proc(
 				if i + 1 < len(args) && len(args[i + 1]) > 0 && args[i + 1][0] != '-' {
 					if profs, pok := chaos.parse_profile_csv(args[i + 1]); pok {
 						chaos_profiles = profs
+						has_cli_chaos_profiles = true
 						i += 1
 					}
 				}
@@ -204,6 +206,7 @@ _cmd_test_e2e :: proc(
 				}
 				flag_chaos = true
 				chaos_profiles = profs
+				has_cli_chaos_profiles = true
 				continue
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--seed"); matched {
@@ -330,7 +333,7 @@ _cmd_test_e2e :: proc(
 	}
 
 	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	cfg, _, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	cfg, has_disk_cfg, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
 	if cfg_code != .Ok {
 		return cfg_code
 	}
@@ -431,8 +434,7 @@ _cmd_test_e2e :: proc(
 		}
 
 		replay_base := dev_srv_r.url if dev_srv_r != nil else (cli_url if has_url else "")
-		replay_res, _ := chaos.replay_repro(
-			repro_path,
+		replay_opts := _apply_chaos_config_to_options(
 			chaos.Chaos_Options{
 				seed                  = cli_seed,
 				has_seed              = has_seed,
@@ -454,6 +456,17 @@ _cmd_test_e2e :: proc(
 				ignore_console_errors = e2e_cfg.ignore_console_errors,
 				ignore_network_urls   = e2e_cfg.ignore_network_urls,
 			},
+			e2e_cfg.chaos,
+			has_disk_cfg,
+			has_cli_chaos_profiles,
+			chaos_profiles,
+			false,
+			0,
+			e2e_cfg.chaos.ignore_selectors,
+		)
+		replay_res, _ := chaos.replay_repro(
+			repro_path,
+			replay_opts,
 			start_dir,
 			allocator,
 		)
@@ -805,10 +818,8 @@ _cmd_test_e2e :: proc(
 		cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 
 		if flag_chaos {
-			cr := chaos.run_scenario_chaos(
-				&sc,
+			sc_chaos_opts := _apply_chaos_config_to_options(
 				chaos.Chaos_Options{
-					profiles              = chaos_profiles,
 					seed                  = cli_seed,
 					has_seed              = has_seed,
 					no_shrink             = flag_no_shrink,
@@ -824,8 +835,15 @@ _cmd_test_e2e :: proc(
 					ignore_console_errors = e2e_cfg.ignore_console_errors,
 					ignore_network_urls   = e2e_cfg.ignore_network_urls,
 				},
-				allocator,
+				e2e_cfg.chaos,
+				has_disk_cfg,
+				has_cli_chaos_profiles,
+				chaos_profiles,
+				false,
+				0,
+				e2e_cfg.chaos.ignore_selectors,
 			)
+			cr := chaos.run_scenario_chaos(&sc, sc_chaos_opts, allocator)
 			defer chaos.chaos_result_destroy(&cr)
 
 			if cr.passed && len(cr.error_code) == 0 {

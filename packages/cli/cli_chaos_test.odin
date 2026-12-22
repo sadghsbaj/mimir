@@ -15,6 +15,7 @@ import "mimir:arena"
 import "mimir:source"
 import chaos "mimir_browser:chaos"
 import bproc "mimir_browser:proc"
+import config "../config"
 import json "../json"
 
 @(private = "file")
@@ -320,4 +321,174 @@ test_cli_e2e_chaos_and_explorer_live_and_zero_regression :: proc(t: ^testing.T) 
 		testing.expect(t, _assert_valid_jsonl_lines(t, c_fail.stdout, alloc) >= 2)
 		testing.expect(t, strings.contains(c_fail.stdout, chaos.DIAG_X_CHAOS_EXCEPTION))
 	}
+
+	// 5. End-to-end `[test.e2e.chaos]` config loading & CLI `--chaos=` precedence:
+	//    mimir.toml sets `profiles = ["double-click"]` (no `input-edge`), so `--chaos xss.e2e.toml` passes,
+	//    while explicit `--chaos=input-edge` overrides config and catches X9482!
+	{
+		cfg_dir, cdir_err := os.make_directory_temp("", "mimir-cli-chaos-cfg-live-*", alloc)
+		testing.expect_value(t, cdir_err, nil)
+		defer {
+			_ = os.remove_all(cfg_dir)
+			delete(cfg_dir, alloc)
+		}
+		mimir_toml_path, _ := filepath.join({cfg_dir, "mimir.toml"}, alloc)
+		defer delete(mimir_toml_path, alloc)
+		mimir_toml_src := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[test.e2e.chaos]
+profiles = ["double-click"]
+steps = 4
+hold_ms = 200
+duplicate_post = "warn"
+duplicate_post_window_ms = 120
+`
+		testing.expect_value(t, os.write_entire_file(mimir_toml_path, transmute([]u8)mimir_toml_src), nil)
+
+		c_cfg := _chaos_cli_run({"test", "e2e", "--chaos", xss_sc_path, "--seed", "0x7777", "--json", "--browser", disc.path}, cfg_dir, alloc)
+		defer _chaos_cli_capture_destroy(&c_cfg)
+		testing.expectf(t, c_cfg.code == .Ok, "config profiles=['double-click'] should skip input-edge XSS, got %v stdout=%q stderr=%q", c_cfg.code, c_cfg.stdout, c_cfg.stderr)
+
+		c_cli := _chaos_cli_run({"test", "e2e", "--chaos=input-edge", xss_sc_path, "--seed", "0x7777", "--json", "--browser", disc.path}, cfg_dir, alloc)
+		defer _chaos_cli_capture_destroy(&c_cli)
+		testing.expect_value(t, c_cli.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_cli.stdout, chaos.DIAG_X_CHAOS_XSS))
+	}
+}
+
+@(test)
+test_cli_chaos_config_loading_and_precedence :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-chaos-cfg-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// 1. `mimir help test` documents `chaos` and `e2e` `--chaos`, and `mimir schema test.e2e.chaos` succeeds.
+	{
+		ch := _chaos_cli_run({"help", "test"}, tmp_dir, alloc)
+		defer _chaos_cli_capture_destroy(&ch)
+		testing.expect_value(t, ch.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(ch.stdout, "chaos"))
+		testing.expect(t, strings.contains(ch.stdout, "--chaos"))
+
+		cs := _chaos_cli_run({"schema", "test.e2e.chaos"}, tmp_dir, alloc)
+		defer _chaos_cli_capture_destroy(&cs)
+		testing.expect_value(t, cs.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(cs.stdout, "[test.e2e.chaos]"))
+		testing.expect(t, strings.contains(cs.stdout, "duplicate_post_window_ms"))
+	}
+
+	// 2. Write a valid mimir.toml with custom [test.e2e.chaos] and verify config loading + CLI flag precedence.
+	cfg_path, _ := filepath.join({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+	valid_toml := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[test.e2e]
+url = "http://127.0.0.1:4173"
+
+[test.e2e.chaos]
+profiles = ["double-click", "network-503"]
+steps = 22
+hold_ms = 850
+duplicate_post = "error"
+duplicate_post_window_ms = 320
+ignore_selectors = [".danger", "[data-skip]"]
+ignore_duplicate_post_urls = ["/api/telemetry"]
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)valid_toml), nil)
+
+	out_sb, err_sb: strings.Builder
+	strings.builder_init(&out_sb, alloc)
+	strings.builder_init(&err_sb, alloc)
+	defer strings.builder_destroy(&out_sb)
+	defer strings.builder_destroy(&err_sb)
+	io_ctx := Run_IO{
+		stdout = strings.to_writer(&out_sb),
+		stderr = strings.to_writer(&err_sb),
+		cwd    = tmp_dir,
+	}
+
+	cfg, has_disk_cfg, cfg_code := _load_test_cli_config("", tmp_dir, false, io_ctx, alloc)
+	defer config.config_destroy(&cfg)
+	testing.expect_value(t, cfg_code, Exit_Code.Ok)
+	testing.expect(t, has_disk_cfg)
+	testing.expect(t, cfg.test.e2e.has_chaos)
+
+	// 2a. Config defaults apply when CLI flags are omitted.
+	merged_default := _merge_chaos_ignore_selectors(cfg.test.e2e.chaos.ignore_selectors, nil, alloc)
+	defer delete(merged_default, alloc)
+	opts_from_cfg := _apply_chaos_config_to_options(
+		chaos.Chaos_Options{},
+		cfg.test.e2e.chaos,
+		has_disk_cfg,
+		false,
+		chaos.DEFAULT_CHAOS_PROFILES,
+		false,
+		0,
+		merged_default,
+	)
+	testing.expect_value(t, opts_from_cfg.profiles, chaos.Chaos_Profile_Set{.Double_Click, .Network_503})
+	testing.expect_value(t, opts_from_cfg.max_steps, 22)
+	testing.expect_value(t, opts_from_cfg.network_hold_ms, 850)
+	testing.expect_value(t, opts_from_cfg.duplicate_post_policy, chaos.Duplicate_Post_Policy.Error)
+	testing.expect_value(t, opts_from_cfg.duplicate_post_window_ms, 320)
+	testing.expect_value(t, len(opts_from_cfg.ignore_selectors), 2)
+	testing.expect_value(t, opts_from_cfg.ignore_selectors[0], ".danger")
+	testing.expect_value(t, opts_from_cfg.ignore_selectors[1], "[data-skip]")
+	testing.expect_value(t, len(opts_from_cfg.ignore_duplicate_post_urls), 1)
+	testing.expect_value(t, opts_from_cfg.ignore_duplicate_post_urls[0], "/api/telemetry")
+
+	// 2b. Explicit CLI flags (--profile, --steps, --ignore-selector) override/extend config cleanly.
+	cli_sels := [2]string{".danger", ".cli-extra"}
+	merged_cli := _merge_chaos_ignore_selectors(cfg.test.e2e.chaos.ignore_selectors, cli_sels[:], alloc)
+	defer delete(merged_cli, alloc)
+	opts_override := _apply_chaos_config_to_options(
+		chaos.Chaos_Options{},
+		cfg.test.e2e.chaos,
+		has_disk_cfg,
+		true,
+		chaos.Chaos_Profile_Set{.Input_Edge, .Interrupt},
+		true,
+		77,
+		merged_cli,
+	)
+	testing.expect_value(t, opts_override.profiles, chaos.Chaos_Profile_Set{.Input_Edge, .Interrupt})
+	testing.expect_value(t, opts_override.max_steps, 77)
+	testing.expect_value(t, len(opts_override.ignore_selectors), 3)
+	testing.expect_value(t, opts_override.ignore_selectors[0], ".danger")
+	testing.expect_value(t, opts_override.ignore_selectors[1], "[data-skip]")
+	testing.expect_value(t, opts_override.ignore_selectors[2], ".cli-extra")
+
+	// 3. Invalid [test.e2e.chaos] in mimir.toml fails fast with Diag_Error (exit 1) for both `test chaos` and `test e2e`.
+	bad_toml := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[test.e2e.chaos]
+profiles = ["unknown-profile"]
+steps = 999
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)bad_toml), nil)
+
+	c_bad_chaos := _chaos_cli_run({"test", "chaos", "http://127.0.0.1:4173"}, tmp_dir, alloc)
+	defer _chaos_cli_capture_destroy(&c_bad_chaos)
+	testing.expect_value(t, c_bad_chaos.code, Exit_Code.Diag_Error)
+
+	c_bad_e2e := _chaos_cli_run({"test", "e2e", "--chaos"}, tmp_dir, alloc)
+	defer _chaos_cli_capture_destroy(&c_bad_e2e)
+	testing.expect_value(t, c_bad_e2e.code, Exit_Code.Diag_Error)
 }

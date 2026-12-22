@@ -173,10 +173,11 @@ REGISTERED_COMMANDS := [16]Command_Meta{
 	{
 		id      = .Test,
 		name    = "test",
-		summary = "Run unit tests (--changed, --coverage), E2E scenarios, mutation, and fuzzing",
-		usage   = "mimir test [paths...] [--changed] [--base <ref>] [--coverage] [--coverage-provider <p>] [--filter|-t <pat>] [--bail] [--timeout-ms <N>] [--runner <r>] [--config <path>] [--json]\n       mimir test <e2e|mutate|fuzz> [args] [flags]",
+		summary = "Run unit tests (--changed, --coverage), E2E scenarios, UI chaos, mutation, and fuzzing",
+		usage   = "mimir test [paths...] [--changed] [--base <ref>] [--coverage] [--coverage-provider <p>] [--filter|-t <pat>] [--bail] [--timeout-ms <N>] [--runner <r>] [--config <path>] [--json]\n       mimir test <e2e|chaos|mutate|fuzz> [args] [flags]",
 		details = "subcommands:\n" +
-			"  e2e [files|dirs...] Run declarative .e2e.toml E2E scenarios via native Chrome-CDP\n" +
+			"  e2e [files|dirs...] Run declarative .e2e.toml E2E scenarios via native Chrome-CDP (supports --chaos)\n" +
+			"  chaos [url]         Run coverage-guided autonomous UI chaos exploration (or --replay <seed|file>)\n" +
 			"  mutate [paths...]   Native AST mutation testing (schemata + warm Vitest workers)\n" +
 			"  fuzz [targets...]   Coverage-guided property & fuzz testing (V8 edge feedback + shrinker)\n" +
 			"unit test flags (default = all tests):\n" +
@@ -190,7 +191,7 @@ REGISTERED_COMMANDS := [16]Command_Meta{
 			"  --runner <r>              auto|vitest|node|custom\n" +
 			"  --config <path>           Explicit path to mimir.toml\n" +
 			"  --json                    Output strict RFC 8259 JSONL\n" +
-			"  -h, --help                Show help (also 'mimir test <e2e|mutate|fuzz> --help')\n",
+			"  -h, --help                Show help (also 'mimir test <e2e|chaos|mutate|fuzz> --help')\n",
 	},
 	{
 		id      = .Browser,
@@ -270,7 +271,7 @@ REGISTERED_COMMANDS := [16]Command_Meta{
 		name    = "schema",
 		summary = "Print strict mimir.toml schema [section]",
 		usage   = "mimir schema [section]",
-		details = "sections: workspace, check, fmt, lint, lint.complexity, map, test, test.mutate, test.fuzz, test.e2e, overrides, boundaries (omit for all)\n" +
+		details = "sections: workspace, check, fmt, lint, lint.complexity, map, test, test.mutate, test.fuzz, test.e2e, test.e2e.chaos, overrides, boundaries (omit for all)\n" +
 			"flags:\n" +
 			"  -h, --help  Show help\n",
 	},
