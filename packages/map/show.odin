@@ -1065,29 +1065,54 @@ _write_show_compact :: proc(
 	caveats: Caveats,
 ) {
 	if target.cyclomatic_complexity > 0 {
-		_ = fmt.wprintf(
-			w,
-			"=== %s:%d-%d [%s %s] %s ===  cog=%d cyc=%d nest=%d params=%d\n",
-			target.rel_path, target_sl, target_el, target.visibility, target.kind, target.qualname,
-			target.cognitive_complexity, target.cyclomatic_complexity, target.max_nesting, target.param_count,
-		)
+		if target.visibility == target.kind {
+			_ = fmt.wprintf(
+				w,
+				"=== %s:%d-%d [%s] %s ===  cog=%d cyc=%d nest=%d params=%d\n",
+				target.rel_path, target_sl, target_el, target.kind, target.qualname,
+				target.cognitive_complexity, target.cyclomatic_complexity, target.max_nesting, target.param_count,
+			)
+		} else {
+			_ = fmt.wprintf(
+				w,
+				"=== %s:%d-%d [%s %s] %s ===  cog=%d cyc=%d nest=%d params=%d\n",
+				target.rel_path, target_sl, target_el, target.visibility, target.kind, target.qualname,
+				target.cognitive_complexity, target.cyclomatic_complexity, target.max_nesting, target.param_count,
+			)
+		}
 	} else {
-		_ = fmt.wprintf(
-			w,
-			"=== %s:%d-%d [%s %s] %s ===\n",
-			target.rel_path, target_sl, target_el, target.visibility, target.kind, target.qualname,
-		)
+		if target.visibility == target.kind {
+			_ = fmt.wprintf(
+				w,
+				"=== %s:%d-%d [%s] %s ===\n",
+				target.rel_path, target_sl, target_el, target.kind, target.qualname,
+			)
+		} else {
+			_ = fmt.wprintf(
+				w,
+				"=== %s:%d-%d [%s %s] %s ===\n",
+				target.rel_path, target_sl, target_el, target.visibility, target.kind, target.qualname,
+			)
+		}
 	}
 	_write_numbered_code(w, target_code, target_sl, target_el)
 
 	if len(types) > 0 {
 		_ = fmt.wprintf(w, "--- types (%d) ---\n", len(types))
 		for &ty in types {
-			_ = fmt.wprintf(
-				w,
-				"=== %s:%d-%d [%s %s] %s ===\n",
-				ty.rel_path, ty.start_line, ty.end_line, ty.visibility, ty.kind, ty.qualname,
-			)
+			if ty.visibility == ty.kind {
+				_ = fmt.wprintf(
+					w,
+					"=== %s:%d-%d [%s] %s ===\n",
+					ty.rel_path, ty.start_line, ty.end_line, ty.kind, ty.qualname,
+				)
+			} else {
+				_ = fmt.wprintf(
+					w,
+					"=== %s:%d-%d [%s %s] %s ===\n",
+					ty.rel_path, ty.start_line, ty.end_line, ty.visibility, ty.kind, ty.qualname,
+				)
+			}
 			if ty.is_outline {
 				_, _ = io.write_string(w, ty.code)
 				if len(ty.code) == 0 || ty.code[len(ty.code) - 1] != '\n' {

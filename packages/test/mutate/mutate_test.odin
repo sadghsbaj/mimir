@@ -3408,3 +3408,38 @@ test_f1_mutate_cache_parallel_fresh_and_symlink_confinement :: proc(t: ^testing.
 		testing.expect_value(t, tgts[0].rel_path, "src/ok.ts")
 	}
 }
+
+@(test)
+test_mutate_fail_fast_on_node_runner :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-mutate-node-runner-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(tmp_dir, "src", alloc)
+	defer delete(src_dir, alloc)
+	testing.expect_value(t, os.make_directory_all(src_dir), nil)
+	math_f, _ := _join_path_alloc(src_dir, "math.ts", alloc)
+	defer delete(math_f, alloc)
+	testing.expect_value(t, os.write_entire_file(math_f, "export function add(a: number, b: number): number { return a + b; }\n"), nil)
+
+	opts := default_mutate_options()
+	opts.project_root = tmp_dir
+	opts.has_test_cfg = true
+	opts.test_cfg.runner = .Node
+
+	res := run_mutate(opts, alloc)
+	defer mutate_result_destroy(&res)
+
+	testing.expect(t, !res.ok, "runner = .Node must fail fast")
+	testing.expect_value(t, len(res.mutants), 0)
+	testing.expect_value(t, len(res.diagnostics), 1)
+	if len(res.diagnostics) == 1 {
+		testing.expect_value(t, res.diagnostics[0].code, DIAG_X_MUTATE_RUNNER_UNAVAIL)
+		testing.expect(t, strings.contains(res.diagnostics[0].message, "vitest"), "message must explain vitest requirement")
+		testing.expect(t, strings.contains(res.diagnostics[0].message, "'node'"), "message must name configured 'node' runner")
+	}
+}

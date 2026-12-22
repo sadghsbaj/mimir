@@ -774,7 +774,40 @@ _extract_export_all_edge :: proc(ctx: ^_JS_Prog_Ctx, decl: ^ast.Export_All_Decla
 	}
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
+_svelte_rune_callable_arg :: proc "contextless" (expr: ast.Expr) -> (ast.Expr, bool) {
+	if expr == nil {
+		return nil, false
+	}
+	u := complexity.unwrap_expr(expr)
+	call, is_call := u.(^ast.Call_Expr)
+	if !is_call || call == nil || len(call.arguments) == 0 {
+		return nil, false
+	}
+	callee := complexity.unwrap_expr(call.callee)
+	is_rune_cb := false
+	#partial switch c in callee {
+	case ^ast.Static_Member_Expr:
+		if c != nil {
+			if obj, is_id := complexity.unwrap_expr(c.object).(^ast.Ident_Ref); is_id && obj != nil {
+				if (obj.name == "$derived" && c.property.name == "by") ||
+				   (obj.name == "$effect" && c.property.name == "root") {
+					is_rune_cb = true
+				}
+			}
+		}
+	}
+	if !is_rune_cb {
+		return nil, false
+	}
+	arg0, ok := ast.argument_as_expr(call.arguments[0])
+	if !ok || !_expr_is_callable(arg0) {
+		return nil, false
+	}
+	return arg0, true
+}
+
+@(private = "package", require_results)
 _callable_expr_metrics :: proc "contextless" (
 	e: ast.Expr,
 	self_name: string,
@@ -786,6 +819,9 @@ _callable_expr_metrics :: proc "contextless" (
 		return complexity.compute_arrow_metrics(n, self_name, is_method)
 	case ^ast.Function_Node:
 		return complexity.compute_function_metrics(n, self_name, is_method)
+	}
+	if cb, ok := _svelte_rune_callable_arg(u); ok {
+		return _callable_expr_metrics(cb, self_name, is_method)
 	}
 	return {}
 }
@@ -1084,7 +1120,7 @@ _extract_class_symbol :: proc(
 			pdoc := _extract_leading_doc(ctx, rawptr(m), m.span.start)
 			psig := _extract_signature(ctx.st.scratch, ctx.st.sf, m.span, false)
 			p_is_fn := _expr_is_callable(m.value)
-			pcm := _callable_expr_metrics(m.value, pname, true) if p_is_fn else complexity.Function_Metrics{}
+			pcm := _callable_expr_metrics(m.value, pname, true) if m.value != nil else complexity.Function_Metrics{}
 			p_idx := _emit_symbol(ctx.st, ctx.region, "method" if p_is_fn else "prop", cls_chain, pname, pqual, Extracted_Symbol{
 				name                  = pname,
 				qualname              = pqual,
@@ -1188,9 +1224,11 @@ _extract_var_decl_symbols :: proc(
 		}
 
 		is_callable := _expr_is_callable(d.init)
+		_, has_rune_cb := _svelte_rune_callable_arg(d.init)
 		// Red-Team B4: ALWAYS index top-level decls, exported decls, Svelte props, and callable
-		// arrow/fn-expr variables inside function bodies! Only non-callable block-locals are gated.
-		should_emit := ctx.func_depth == 0 || is_exported || is_callable || is_svelte_prop || ctx.st.include_locals
+		// arrow/fn-expr (or `$derived.by`/`$effect.root`) variables inside function bodies!
+		// Only non-callable block-locals are gated.
+		should_emit := ctx.func_depth == 0 || is_exported || is_callable || has_rune_cb || is_svelte_prop || ctx.st.include_locals
 		if !should_emit {
 			continue
 		}
@@ -1252,7 +1290,7 @@ _emit_var_binding_symbol :: proc(
 		has_exp = true
 	}
 
-	vcm := _callable_expr_metrics(init, name, false) if (is_callable && !is_svelte_prop) else complexity.Function_Metrics{}
+	vcm := _callable_expr_metrics(init, name, false) if (!is_svelte_prop && init != nil) else complexity.Function_Metrics{}
 
 	idx := _emit_symbol(ctx.st, ctx.region, ns_tag, parent_chain, name, qual, Extracted_Symbol{
 		name                  = name,
@@ -1331,6 +1369,9 @@ _extract_callable_init_body :: proc(ctx: ^_JS_Prog_Ctx, sym_idx: u32, name: stri
 		return
 	}
 	unwrapped := _unwrap_ts_expr(init)
+	if cb, is_rune := _svelte_rune_callable_arg(unwrapped); is_rune {
+		unwrapped = _unwrap_ts_expr(cb)
+	}
 	#partial switch e in unwrapped {
 	case ^ast.Arrow_Function_Expr:
 		if e != nil {

@@ -431,7 +431,7 @@ entry_points = ["src/lib/tasks.ts"]
 		testing.expect(t, strings.contains(c.stdout, `"type":"warning","code":"dynamic_import"`))
 		testing.expect(t, strings.contains(c.stdout, `"type":"warning","code":"import_meta_glob"`))
 		testing.expect(t, strings.contains(c.stdout, `"type":"warning","code":"mimir_config_ref"`))
-		testing.expect(t, strings.contains(c.stdout, `"type":"refactor_summary","operation":"move"`))
+		testing.expect(t, strings.contains(c.stdout, `"type":"refactor_summary","command":"move"`))
 	}
 }
 

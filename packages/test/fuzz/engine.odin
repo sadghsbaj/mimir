@@ -337,7 +337,7 @@ run_fuzz :: proc(
 	// Note: workers execute sequentially on the calling thread so Linux PR_SET_PDEATHSIG
 	// stays bound to a long-lived thread (opts.workers is reserved for future multi-process sharding).
 	for &sp, idx in all_specs {
-		target_seed := eff.seed ~ (u64(idx) * 0x9E3779B97F4A7C15)
+		target_seed := eff.seed ~ ((u64(idx) * 0x9E3779B97F4A7C15) & MAX_SAFE_JSON_SEED)
 		_fuzz_single_target(&report, &eff, &sp, worker_script_path, target_seed, allocator)
 	}
 

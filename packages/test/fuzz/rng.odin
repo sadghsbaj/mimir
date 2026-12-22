@@ -38,13 +38,18 @@ rng_seed :: proc "contextless" (seed: u64) -> Rng {
 	return r
 }
 
-// Produce an entropy-mixed default seed when the user did not supply --seed.
+// Maximum integer representable losslessly in IEEE-754 f64 / JS Number.MAX_SAFE_INTEGER (2^53 - 1).
+MAX_SAFE_JSON_SEED :: (u64(1) << 53) - 1
+
+// Produce an entropy-mixed default seed constrained to 53-bit safe JSON integers (1..2^53-1)
+// when the user did not supply --seed, so JSON.parse() in JS/TS agents never corrupts --seed reproduction.
 @(require_results)
 default_random_seed :: proc() -> u64 {
 	now_ns := u64(time.time_to_unix_nano(time.now()))
 	tick := u64(time.tick_now()._nsec)
 	st := now_ns ~ (tick * 0x9E3779B97F4A7C15)
-	return _splitmix64(&st)
+	s := _splitmix64(&st) & MAX_SAFE_JSON_SEED
+	return s if s != 0 else 1
 }
 
 // Next uniform 64-bit unsigned integer.

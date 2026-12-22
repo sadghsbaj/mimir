@@ -2952,3 +2952,41 @@ test_f1_ensure_mimir_gitignore_bounds_race_and_symlink_confinement :: proc(t: ^t
 	ensure_mimir_gitignore(ws, dang_link, alloc)
 	testing.expect(t, !os.exists(dang_target))
 }
+
+@(test)
+test_default_random_seed_safe_json_integer :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	for _ in 0 ..< 512 {
+		s := default_random_seed()
+		testing.expect(t, s >= 1, "auto-generated seed must be non-zero")
+		testing.expectf(t, s <= MAX_SAFE_JSON_SEED, "auto-generated seed %d exceeds JS Number.MAX_SAFE_INTEGER (%d)", s, MAX_SAFE_JSON_SEED)
+		testing.expect_value(t, u64(f64(s)), s)
+	}
+
+	// Verify run_fuzz auto-generates a safe 53-bit seed when has_seed=false,
+	// while still preserving an explicit >53-bit u64 --seed when supplied by the user.
+	dir := _make_temp_test_dir("safe_seed", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	r_auto, ok_auto := run_fuzz(Fuzz_Options{
+		project_root = dir,
+		regression   = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r_auto)
+	testing.expect(t, ok_auto && r_auto.passed)
+	testing.expect(t, r_auto.seed >= 1 && r_auto.seed <= MAX_SAFE_JSON_SEED, "run_fuzz auto seed must fit 53-bit safe JSON integer")
+
+	explicit_u64 := u64(10424455941391517247)
+	r_explicit, ok_explicit := run_fuzz(Fuzz_Options{
+		project_root = dir,
+		regression   = true,
+		seed         = explicit_u64,
+		has_seed     = true,
+	}, alloc)
+	defer fuzz_report_destroy(&r_explicit)
+	testing.expect(t, ok_explicit && r_explicit.passed)
+	testing.expect_value(t, r_explicit.seed, explicit_u64)
+}

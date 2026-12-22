@@ -346,7 +346,7 @@ _write_refactor_move_jsonl :: proc(w: io.Writer, res: ^refactor.Move_Result) -> 
 	}
 
 	// 4. Summary line.
-	_write_str(w, `{"type":"refactor_summary","operation":"move","from":`) or_return
+	_write_str(w, `{"type":"refactor_summary","command":"move","from":`) or_return
 	_write_json_string(w, res.src_rel) or_return
 	_write_str(w, `,"to":`) or_return
 	_write_json_string(w, res.dst_rel) or_return

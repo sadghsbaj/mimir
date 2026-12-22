@@ -8791,3 +8791,114 @@ threads = 1
 		testing.expect_value(t, c_bad.code, Exit_Code.Usage_Or_Config)
 	}
 }
+
+@(test)
+test_cli_coverage_auto_syncs_stale_map_after_edit :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-cov-autosync-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	_write_file(t, tmp_root, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", ".mimir/**"]
+respect_gitignore = true
+threads = 1
+
+[test]
+runner = "node"
+`, alloc)
+
+	_write_file(t, tmp_root, {"src", "math.ts"},
+		"export function add(a: number, b: number): number {\n" +
+		"  return a + b;\n" +
+		"}\n" +
+		"\n" +
+		"export function oldUntested(x: number): number {\n" +
+		"  return x - 1;\n" +
+		"}\n",
+		alloc,
+	)
+
+	_write_file(t, tmp_root, {"src", "math.test.ts"},
+		"import test from 'node:test';\n" +
+		"import assert from 'node:assert/strict';\n" +
+		"import { add } from './math.ts';\n" +
+		"\n" +
+		"test('adds numbers', () => {\n" +
+		"  assert.equal(add(2, 3), 5);\n" +
+		"});\n",
+		alloc,
+	)
+
+	// 1. Build initial map index (`index.v1.sqlite`).
+	{
+		c_map := _run_capture({"map"}, tmp_root, alloc)
+		defer _capture_destroy(&c_map)
+		testing.expectf(t, c_map.code == .Ok, "initial mimir map failed: stderr=%s", c_map.stderr)
+	}
+
+	// 2. Edit `src/math.ts` WITHOUT running `mimir map`: shift existing exports and add a brand-new untested export!
+	_write_file(t, tmp_root, {"src", "math.ts"},
+		"// Leading comment to shift line numbers.\n" +
+		"export function add(a: number, b: number): number {\n" +
+		"  return a + b;\n" +
+		"}\n" +
+		"\n" +
+		"export function oldUntested(x: number): number {\n" +
+		"  return x - 1;\n" +
+		"}\n" +
+		"\n" +
+		"export function neverTestedHelper(x: number): number {\n" +
+		"  return x * 2;\n" +
+		"}\n",
+		alloc,
+	)
+
+	// 3. Run `mimir test --runner node --coverage --json`: MUST auto-sync stale map and report BOTH uncovered exports!
+	{
+		c_cov := _run_capture({"test", "--runner", "node", "--coverage", "--json", "src/math.test.ts"}, tmp_root, alloc)
+		defer _capture_destroy(&c_cov)
+		testing.expectf(t, c_cov.code == .Ok, "mimir test --coverage failed: stdout=%s stderr=%s", c_cov.stdout, c_cov.stderr)
+		testing.expectf(t, strings.contains(c_cov.stdout, `"map_joined":true`), "expected map_joined:true, stdout=%s", c_cov.stdout)
+		testing.expectf(t, strings.contains(c_cov.stdout, `"neverTestedHelper"`), "newly added untested export must appear in uncovered_exports, stdout=%s", c_cov.stdout)
+		testing.expectf(t, strings.contains(c_cov.stdout, `"oldUntested"`), "line-shifted existing untested export must still appear in uncovered_exports, stdout=%s", c_cov.stdout)
+	}
+}
+
+@(test)
+test_cli_mutate_fail_fast_on_node_runner :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-mutate-node-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	_write_file(t, tmp_root, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", ".mimir/**"]
+respect_gitignore = true
+threads = 1
+
+[test]
+runner = "node"
+`, alloc)
+
+	_write_file(t, tmp_root, {"src", "calc.ts"},
+		"export function add(a: number, b: number): number {\n" +
+		"  return a + b;\n" +
+		"}\n",
+		alloc,
+	)
+
+	c := _run_capture({"test", "mutate", "--json"}, tmp_root, alloc)
+	defer _capture_destroy(&c)
+	testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	testing.expectf(t, strings.contains(c.stdout, `"code":"X9422"`), "expected X9422 in JSONL stdout, got:\n%s", c.stdout)
+	testing.expectf(t, strings.contains(c.stdout, "configured runner is 'node'"), "expected actionable message mentioning 'node', got:\n%s", c.stdout)
+}

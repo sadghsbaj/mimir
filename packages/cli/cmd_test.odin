@@ -574,6 +574,7 @@ _cmd_test_unit :: proc(
 	if is_non_vitest {
 		return _run_non_vitest_runner(
 			&cfg,
+			has_disk_cfg,
 			cache_dir,
 			runner_kind,
 			target_rels[:],
@@ -636,9 +637,11 @@ _cmd_test_unit :: proc(
 
 	test_core.format_run_result(io_ctx.stdout, &res, out_fmt)
 
-	// Informative-only coverage parsing + read-only map export join (NEVER alters exit code!).
+	// Informative-only coverage parsing + auto-synced map export join (NEVER alters exit code!).
 	if flag_coverage && has_cov_sb && cov_provider != .None && res.status != .Runner_Error {
 		_emit_informative_coverage(
+			&cfg,
+			has_disk_cfg,
 			cov_provider,
 			cov_sb.run_dir,
 			cfg.project_root,
@@ -881,7 +884,35 @@ _emit_zero_affected_tests :: proc(
 // =============================================================================
 
 @(private = "file")
+_join_coverage_map_exports :: proc(
+	rep: ^test_coverage.Coverage_Report,
+	cfg: ^config.Config,
+	has_disk_cfg: bool,
+	cache_dir: string,
+	allocator: mem.Allocator,
+) {
+	if has_disk_cfg && cfg != nil {
+		// Auto-sync the workspace map incrementally so `uncovered_exports` is never stale
+		// after file edits without a manual `mimir map`. Best-effort: gracefully degrades
+		// if the cache directory is read-only or unavailable.
+		map_opts := mimir_map.Map_Options{
+			project_root = cfg.project_root,
+			cfg          = cfg,
+			threads      = cfg.workspace.threads,
+		}
+		_, _ = mimir_map.sync_workspace(map_opts, allocator)
+	}
+
+	if db_path, j_err := os.join_path({cache_dir, mimir_map.MAP_SUBDIR, mimir_map.MAP_DB_FILENAME}, allocator); j_err == .None {
+		defer delete(db_path, allocator)
+		_ = test_coverage.join_uncovered_exports(rep, db_path, allocator)
+	}
+}
+
+@(private = "file")
 _emit_informative_coverage :: proc(
+	cfg: ^config.Config,
+	has_disk_cfg: bool,
 	provider: test_core.Coverage_Provider_Kind,
 	cov_dir: string,
 	project_root: string,
@@ -915,11 +946,7 @@ _emit_informative_coverage :: proc(
 	}
 	defer test_coverage.coverage_report_destroy(&rep)
 
-	// Best-effort read-only join against `<cache_dir>/map/index.v1.sqlite` (silently degrades if absent).
-	if db_path, j_err := os.join_path({cache_dir, mimir_map.MAP_SUBDIR, mimir_map.MAP_DB_FILENAME}, allocator); j_err == .None {
-		defer delete(db_path, allocator)
-		_ = test_coverage.join_uncovered_exports(&rep, db_path, allocator)
-	}
+	_join_coverage_map_exports(&rep, cfg, has_disk_cfg, cache_dir, allocator)
 
 	cov_fmt := test_coverage.Output_Format.Jsonl if json_mode else test_coverage.Output_Format.Compact
 	test_coverage.format_coverage(io_ctx.stdout, &rep, cov_fmt)
@@ -942,6 +969,7 @@ _cmd_looks_like_vitest :: proc(cmd: []string) -> bool {
 @(private = "file", require_results)
 _run_non_vitest_runner :: proc(
 	cfg: ^config.Config,
+	has_disk_cfg: bool,
 	cache_dir: string,
 	runner_kind: test_core.Runner_Kind,
 	targets: []string,
@@ -1148,7 +1176,7 @@ _run_non_vitest_runner :: proc(
 	test_core.format_run_result(io_ctx.stdout, &res, out_fmt)
 
 	if runner_kind == .Node && enable_node_v8_cov && len(cov_dir) > 0 && res.status != .Runner_Error {
-		_emit_node_v8_coverage(cov_dir, cfg.project_root, cache_dir, json_mode, io_ctx, allocator)
+		_emit_node_v8_coverage(cfg, has_disk_cfg, cov_dir, cfg.project_root, cache_dir, json_mode, io_ctx, allocator)
 	}
 
 	return .Ok if res.status == .Pass else .Diag_Error
@@ -1156,6 +1184,8 @@ _run_non_vitest_runner :: proc(
 
 @(private = "file")
 _emit_node_v8_coverage :: proc(
+	cfg: ^config.Config,
+	has_disk_cfg: bool,
 	cov_dir: string,
 	project_root: string,
 	cache_dir: string,
@@ -1214,10 +1244,7 @@ _emit_node_v8_coverage :: proc(
 	}
 	defer test_coverage.coverage_report_destroy(&rep)
 
-	if db_path, j_err := os.join_path({cache_dir, mimir_map.MAP_SUBDIR, mimir_map.MAP_DB_FILENAME}, allocator); j_err == .None {
-		defer delete(db_path, allocator)
-		_ = test_coverage.join_uncovered_exports(&rep, db_path, allocator)
-	}
+	_join_coverage_map_exports(&rep, cfg, has_disk_cfg, cache_dir, allocator)
 
 	cov_fmt := test_coverage.Output_Format.Jsonl if json_mode else test_coverage.Output_Format.Compact
 	test_coverage.format_coverage(io_ctx.stdout, &rep, cov_fmt)

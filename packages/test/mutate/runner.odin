@@ -645,6 +645,19 @@ run_mutate :: proc(opts: Mutate_Options, alloc: mem.Allocator) -> Mutate_Result 
 	defer delete(abs_root, alloc)
 	norm_root := _strip_trailing_slashes(abs_root)
 
+	// Fail fast on unsupported non-Vitest runners (e.g. `[test] runner = "node"`)
+	// BEFORE discovering targets, generating mutants, or running TypeScript type-checks.
+	if eff.runner_kind == .Node {
+		_append_mutate_diag(
+			&res,
+			DIAG_X_MUTATE_RUNNER_UNAVAIL,
+			"mimir test mutate requires vitest runner; configured runner is 'node'",
+			"set [test] runner = \"vitest\" (or \"auto\" with vitest installed) in mimir.toml",
+			norm_root,
+		)
+		return res
+	}
+
 	// 1. Discover mutable targets.
 	targets, tgt_ok := discover_target_files(
 		norm_root,

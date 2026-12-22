@@ -106,6 +106,49 @@ _merge_top_level_metrics :: proc "contextless" (
 }
 
 @(private = "file")
+_merge_svelte_effect_metrics :: proc "contextless" (
+	acc: ^complexity.Function_Metrics,
+	prog: ^ast.Program,
+) {
+	if prog == nil {
+		return
+	}
+	for stmt in prog.body {
+		es, is_es := stmt.(^ast.Expr_Stmt)
+		if !is_es || es == nil {
+			continue
+		}
+		u := complexity.unwrap_expr(es.expression)
+		call, is_call := u.(^ast.Call_Expr)
+		if !is_call || call == nil || len(call.arguments) == 0 {
+			continue
+		}
+		callee := complexity.unwrap_expr(call.callee)
+		is_effect := false
+		#partial switch c in callee {
+		case ^ast.Ident_Ref:
+			if c != nil && c.name == "$effect" {
+				is_effect = true
+			}
+		case ^ast.Static_Member_Expr:
+			if c != nil {
+				if obj, is_id := complexity.unwrap_expr(c.object).(^ast.Ident_Ref); is_id && obj != nil {
+					if obj.name == "$effect" && (c.property.name == "pre" || c.property.name == "root") {
+						is_effect = true
+					}
+				}
+			}
+		}
+		if !is_effect {
+			continue
+		}
+		if arg0, ok := ast.argument_as_expr(call.arguments[0]); ok {
+			_merge_top_level_metrics(acc, _callable_expr_metrics(arg0, "", false))
+		}
+	}
+}
+
+@(private = "file")
 _extract_svelte_into :: proc(st: ^_JS_Extract_State, sf: ^source.Source_File, rel_path: string) {
 	sres := svelte.parse(st.scratch, sf, nil, svelte.SVELTE_OPTIONS_LOOSE)
 	if sres.has_errors {
@@ -160,6 +203,7 @@ _extract_svelte_into :: proc(st: ^_JS_Extract_State, sf: ^source.Source_File, re
 			&script_metrics,
 			complexity.compute_program_top_level_metrics(doc.instance_script.parse.program),
 		)
+		_merge_svelte_effect_metrics(&script_metrics, doc.instance_script.parse.program)
 		_js_extract_program_into(st, sf, doc.instance_script.parse.program, "inst", true, false, comp_idx)
 	}
 
@@ -170,6 +214,9 @@ _extract_svelte_into :: proc(st: ^_JS_Extract_State, sf: ^source.Source_File, re
 				complexity.compute_program_top_level_metrics(es.parse.program),
 			)
 			is_inst := es.script_context == .Instance
+			if is_inst {
+				_merge_svelte_effect_metrics(&script_metrics, es.parse.program)
+			}
 			_js_extract_program_into(st, sf, es.parse.program, "inst" if is_inst else "mod", is_inst, false, comp_idx)
 		}
 	}

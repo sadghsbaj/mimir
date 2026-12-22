@@ -436,7 +436,11 @@ _write_outline_row :: proc(
 			cur_file^ = owned_cur_file^
 			_ = fmt.wprintf(w, "%s:\n", rp)
 		}
-		_ = fmt.wprintf(w, "  L%d-L%d [%s %s] %s", sl, el, vis, k, qn)
+		if vis == k {
+			_ = fmt.wprintf(w, "  L%d-L%d [%s] %s", sl, el, k, qn)
+		} else {
+			_ = fmt.wprintf(w, "  L%d-L%d [%s %s] %s", sl, el, vis, k, qn)
+		}
 		if len(sig) > 0 {
 			_ = fmt.wprintf(w, " :: %s", sig)
 		}
@@ -786,7 +790,11 @@ run_find :: proc(
 			_ = _write_json_string(w, h.doc)
 			_, _ = io.write_string(w, "}\n")
 		} else {
-			_ = fmt.wprintf(w, "%s:%d [%s %s %s] %s", h.rel_path, h.start_line, h.tier, h.visibility, h.kind, h.qualname)
+			if h.visibility == h.kind {
+				_ = fmt.wprintf(w, "%s:%d [%s %s] %s", h.rel_path, h.start_line, h.tier, h.kind, h.qualname)
+			} else {
+				_ = fmt.wprintf(w, "%s:%d [%s %s %s] %s", h.rel_path, h.start_line, h.tier, h.visibility, h.kind, h.qualname)
+			}
 			if len(h.signature) > 0 {
 				_ = fmt.wprintf(w, " :: %s", h.signature)
 			}

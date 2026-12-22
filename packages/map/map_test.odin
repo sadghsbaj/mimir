@@ -4210,6 +4210,127 @@ test_complexity_hardening_parity_readonly_and_exact_refs :: proc(t: ^testing.T) 
 	}
 }
 
+@(test)
+test_svelte5_derived_by_and_effect_hotspots :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-svelte5-hotspots-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/Urgency.svelte",
+		"<script lang=\"ts\">\n" +
+		"  let items = $state<number[]>([]);\n" +
+		"  let count = $derived(items.length * 2);\n" +
+		"  let urgencyScore = $derived.by(() => {\n" +
+		"    let score = 0;\n" +
+		"    for (const n of items) {\n" +
+		"      if (n > 10) {\n" +
+		"        if (n > 100) {\n" +
+		"          score += 3;\n" +
+		"        } else {\n" +
+		"          score += 2;\n" +
+		"        }\n" +
+		"      }\n" +
+		"    }\n" +
+		"    return score;\n" +
+		"  });\n" +
+		"</script>\n" +
+		"<p>{count}: {urgencyScore}</p>\n",
+	)
+
+	_write_project_file(t, root, "src/Watcher.svelte",
+		"<script lang=\"ts\">\n" +
+		"  let active = $state(false);\n" +
+		"  let level = $state(0);\n" +
+		"  $effect(() => {\n" +
+		"    if (active) {\n" +
+		"      if (level > 5) {\n" +
+		"        console.log('high');\n" +
+		"      }\n" +
+		"    }\n" +
+		"  });\n" +
+		"</script>\n" +
+		"<div>{level}</div>\n",
+	)
+
+	_write_project_file(t, root, "src/store.svelte.ts",
+		"export class TaskStore {\n" +
+		"  items: number[] = [];\n" +
+		"  score = $derived.by(() => {\n" +
+		"    let total = 0;\n" +
+		"    for (const x of this.items) {\n" +
+		"      if (x > 0) {\n" +
+		"        if (x > 50) total += 2;\n" +
+		"      }\n" +
+		"    }\n" +
+		"    return total;\n" +
+		"  });\n" +
+		"}\n",
+	)
+
+	opts := Map_Options{project_root = root, threads = 1}
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	defer strings.builder_destroy(&b)
+	testing.expect_value(t, run_hotspots(strings.to_writer(&b), opts, Hotspots_Options{
+		sort          = .Cognitive,
+		min_cognitive = 1,
+		has_min_cognitive = true,
+	}, context.allocator), Map_Error.None)
+
+	out := strings.to_string(b)
+	testing.expectf(t, strings.contains(out, "urgencyScore (var)"), "expected $derived.by urgencyScore in hotspots, got:\n%s", out)
+	testing.expectf(t, !strings.contains(out, "count (var)"), "simple $derived(expr) without control flow must not appear in hotspots, got:\n%s", out)
+	testing.expectf(t, strings.contains(out, "Watcher (component)"), "expected $effect complexity on Watcher component in hotspots, got:\n%s", out)
+	testing.expectf(t, strings.contains(out, "TaskStore.score (prop)"), "expected class field $derived.by TaskStore.score in hotspots, got:\n%s", out)
+}
+
+@(test)
+test_outline_and_find_reexport_no_duplicate_tag :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-reexport-tag-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/helper.ts", "export function helper(): number { return 1; }\n")
+	_write_project_file(t, root, "src/index.ts",
+		"export { helper } from './helper';\n" +
+		"export * as helpers from './helper';\n",
+	)
+
+	opts := Map_Options{project_root = root, threads = 1}
+
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_outline(strings.to_writer(&b), opts, Outline_Options{
+			target = "src/index.ts",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "[reexport] helper"), "expected single [reexport] tag, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "[reexport] helpers"), "expected single [reexport] tag for ns reexport, got:\n%s", out)
+		testing.expectf(t, !strings.contains(out, "[reexport reexport]"), "must never duplicate [reexport reexport], got:\n%s", out)
+	}
+
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_find(strings.to_writer(&b), opts, Find_Options{
+			query   = "helpers",
+			in_path = "src/index.ts",
+			format  = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "[exact reexport] helpers"), "expected single reexport tag in find, got:\n%s", out)
+		testing.expectf(t, !strings.contains(out, "reexport reexport"), "find must never duplicate reexport tag, got:\n%s", out)
+	}
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {
