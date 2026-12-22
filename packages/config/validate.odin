@@ -148,7 +148,7 @@ TEST_FUZZ_KEYS := [7]string{
 
 @(private = "file")
 @(rodata)
-TEST_E2E_KEYS := [25]string{
+TEST_E2E_KEYS := [26]string{
 	"dir",
 	"pattern",
 	"url",
@@ -174,6 +174,19 @@ TEST_E2E_KEYS := [25]string{
 	"screenshot_on_failure",
 	"max_runs",
 	"idle_timeout_s",
+	"chaos",
+}
+
+@(private = "file")
+@(rodata)
+TEST_E2E_CHAOS_KEYS := [7]string{
+	"profiles",
+	"steps",
+	"hold_ms",
+	"duplicate_post",
+	"duplicate_post_window_ms",
+	"ignore_selectors",
+	"ignore_duplicate_post_urls",
 }
 
 @(private = "file")
@@ -1541,18 +1554,176 @@ _validate_test_e2e :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				cfg.test.e2e.idle_timeout_s = v
 			}
 
+		case "chaos":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [test.e2e.chaos]",
+					_toml_kind_name(entry.value.kind),
+					"[test.e2e.chaos] must be a TOML table",
+				)
+				continue
+			}
+			cfg.test.e2e.has_chaos = true
+			_validate_test_e2e_chaos(cfg, entry.value.table)
+
 		case:
 			_emit_unknown_key(
 				cfg,
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"dir | pattern | url | start_command | ready_path | ready_contains | ready_url_pattern | ready_timeout_ms | reuse_existing_server | browser | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | ignore_console_errors | ignore_network_urls | screenshot_on_failure | max_runs | idle_timeout_s",
+				"dir | pattern | url | start_command | ready_path | ready_contains | ready_url_pattern | ready_timeout_ms | reuse_existing_server | browser | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | ignore_console_errors | ignore_network_urls | screenshot_on_failure | max_runs | idle_timeout_s | chaos",
 				entry.key,
 				TEST_E2E_KEYS[:],
 			)
 		}
 	}
+}
+
+@(private = "file")
+_validate_test_e2e_chaos :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "profiles":
+			if profs, ok := _validate_e2e_chaos_profiles_array(cfg, &entry.value); ok {
+				cfg.test.e2e.chaos.profiles = profs
+			}
+
+		case "steps":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_E2E_CHAOS_STEPS,
+				MAX_TEST_E2E_CHAOS_STEPS,
+				"test.e2e.chaos.steps",
+				"int[1..500]",
+				"1..=500",
+				"test.e2e.chaos.steps must be between 1 and 500",
+			); ok {
+				cfg.test.e2e.chaos.steps = v
+			}
+
+		case "hold_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_E2E_CHAOS_HOLD_MS,
+				MAX_TEST_E2E_CHAOS_HOLD_MS,
+				"test.e2e.chaos.hold_ms",
+				"int[50..10000]",
+				"50..=10000",
+				"test.e2e.chaos.hold_ms must be between 50 and 10000 ms",
+			); ok {
+				cfg.test.e2e.chaos.hold_ms = v
+			}
+
+		case "duplicate_post":
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"test.e2e.chaos.duplicate_post",
+				`"off"|"warn"|"error"`,
+				TEST_E2E_CHAOS_DUP_POST_VALUES[:],
+			); ok {
+				cfg.test.e2e.chaos.duplicate_post = TEST_E2E_CHAOS_DUP_POST_VALUES[idx]
+			}
+
+		case "duplicate_post_window_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS,
+				MAX_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS,
+				"test.e2e.chaos.duplicate_post_window_ms",
+				"int[10..5000]",
+				"10..=5000",
+				"test.e2e.chaos.duplicate_post_window_ms must be between 10 and 5000 ms",
+			); ok {
+				cfg.test.e2e.chaos.duplicate_post_window_ms = v
+			}
+
+		case "ignore_selectors":
+			if sels, ok := _validate_non_empty_string_array(cfg, &entry.value, "test.e2e.chaos.ignore_selectors"); ok {
+				cfg.test.e2e.chaos.ignore_selectors = sels
+			}
+
+		case "ignore_duplicate_post_urls":
+			if urls, ok := _validate_non_empty_string_array(cfg, &entry.value, "test.e2e.chaos.ignore_duplicate_post_urls"); ok {
+				cfg.test.e2e.chaos.ignore_duplicate_post_urls = urls
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"profiles | steps | hold_ms | duplicate_post | duplicate_post_window_ms | ignore_selectors | ignore_duplicate_post_urls",
+				entry.key,
+				TEST_E2E_CHAOS_KEYS[:],
+			)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_validate_e2e_chaos_profiles_array :: proc(cfg: ^Config, val: ^toml.Value) -> ([]string, bool) {
+	if val.kind != .Array {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string[]",
+			_toml_kind_name(val.kind),
+			"test.e2e.chaos.profiles must be a non-empty array of chaos profile names",
+		)
+		return nil, false
+	}
+
+	if len(val.array) == 0 {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"non-empty string[]",
+			"[]",
+			"test.e2e.chaos.profiles must contain at least one chaos profile",
+		)
+		return nil, false
+	}
+
+	out, alloc_err := arena.alloc_slice(&cfg.arena, string, len(val.array))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return nil, false
+	}
+
+	PROFILE_EXPECTED :: `"double-click"|"network-race"|"network-503"|"interrupt"|"input-edge"`
+	all_ok := true
+	valid_n := 0
+	for &elem in val.array {
+		idx, ok := _expect_enum(
+			cfg,
+			&elem,
+			"test.e2e.chaos.profiles",
+			PROFILE_EXPECTED,
+			TEST_E2E_CHAOS_PROFILE_VALUES[:],
+		)
+		if !ok {
+			all_ok = false
+			continue
+		}
+		out[valid_n] = TEST_E2E_CHAOS_PROFILE_VALUES[idx]
+		valid_n += 1
+	}
+
+	return out[:valid_n], all_ok
 }
 
 @(private = "file")

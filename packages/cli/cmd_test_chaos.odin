@@ -59,7 +59,7 @@ _write_test_chaos_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"Run coverage-guided autonomous UI chaos exploration (or --replay a saved repro) via native Chrome-CDP.\n" +
 		"flags:\n" +
 		"  --seed <u64|0x...>           Deterministic PRNG seed (default: random, always reported)\n" +
-		"  --steps <N>                  Maximum exploration steps (default: 50)\n" +
+		"  --steps <N>                  Maximum exploration steps (default: 40)\n" +
 		"  --time <dur>                 Exploration time budget, e.g. 30s, 1m, 5000ms (default: 30s)\n" +
 		"  --profile <csv>              Comma-separated profiles: double-click,network-race,network-503,interrupt,input-edge,all\n" +
 		"  --ignore-selector <sel>      CSS selector to skip during exploration (repeatable)\n" +
@@ -78,6 +78,107 @@ _write_test_chaos_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 }
 
 // =============================================================================
+// Shared `[test.e2e.chaos]` Config -> `chaos.Chaos_Options` Mapping Helpers
+// =============================================================================
+
+@(private = "package", require_results)
+_chaos_profiles_from_config :: proc "contextless" (profiles: []string) -> chaos.Chaos_Profile_Set {
+	out: chaos.Chaos_Profile_Set
+	for raw in profiles {
+		if p, ok := chaos.parse_single_profile(raw); ok {
+			out += {p}
+		}
+	}
+	if card(out) == 0 {
+		return chaos.DEFAULT_CHAOS_PROFILES
+	}
+	return out
+}
+
+@(private = "package", require_results)
+_map_chaos_duplicate_post_policy :: proc "contextless" (raw: string) -> chaos.Duplicate_Post_Policy {
+	switch raw {
+	case "off":
+		return .Off
+	case "warn":
+		return .Warn
+	case "error":
+		return .Error
+	}
+	return .Warn
+}
+
+@(private = "package", require_results)
+_merge_chaos_ignore_selectors :: proc(
+	cfg_sels: []string,
+	cli_sels: []string,
+	allocator: mem.Allocator,
+) -> []string {
+	total := len(cfg_sels) + len(cli_sels)
+	if total == 0 {
+		return nil
+	}
+	out, err := make([dynamic]string, 0, total, allocator)
+	if err != .None {
+		return nil
+	}
+	for s in cfg_sels {
+		_, _ = append(&out, s)
+	}
+	for s in cli_sels {
+		dup := false
+		for existing in out {
+			if existing == s {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			_, _ = append(&out, s)
+		}
+	}
+	return out[:]
+}
+
+@(private = "package", require_results)
+_resolve_chaos_profiles :: proc "contextless" (
+	has_cli_profiles: bool,
+	cli_profiles: chaos.Chaos_Profile_Set,
+	has_disk_cfg: bool,
+	chaos_cfg: config.Test_E2E_Chaos_Config,
+) -> chaos.Chaos_Profile_Set {
+	if has_cli_profiles {
+		return cli_profiles
+	}
+	if has_disk_cfg {
+		return _chaos_profiles_from_config(chaos_cfg.profiles)
+	}
+	return chaos.DEFAULT_CHAOS_PROFILES
+}
+
+@(private = "package", require_results)
+_apply_chaos_config_to_options :: proc "contextless" (
+	base: chaos.Chaos_Options,
+	chaos_cfg: config.Test_E2E_Chaos_Config,
+	has_disk_cfg: bool,
+	has_cli_profiles: bool,
+	cli_profiles: chaos.Chaos_Profile_Set,
+	has_cli_steps: bool,
+	cli_steps: int,
+	effective_ignore_selectors: []string,
+) -> chaos.Chaos_Options {
+	opts := base
+	opts.profiles = _resolve_chaos_profiles(has_cli_profiles, cli_profiles, has_disk_cfg, chaos_cfg)
+	opts.max_steps = cli_steps if has_cli_steps else chaos_cfg.steps
+	opts.network_hold_ms = chaos_cfg.hold_ms
+	opts.duplicate_post_policy = _map_chaos_duplicate_post_policy(chaos_cfg.duplicate_post)
+	opts.duplicate_post_window_ms = chaos_cfg.duplicate_post_window_ms
+	opts.ignore_selectors = effective_ignore_selectors
+	opts.ignore_duplicate_post_urls = chaos_cfg.ignore_duplicate_post_urls
+	return opts
+}
+
+// =============================================================================
 // Command Entry: `mimir test chaos [url] [flags]`
 // =============================================================================
 
@@ -92,9 +193,11 @@ _cmd_test_chaos :: proc(
 	has_url := false
 	has_seed := false
 	cli_seed: u64 = 0
-	max_steps := chaos.DEFAULT_EXPLORER_MAX_STEPS
+	has_cli_steps := false
+	cli_steps := config.DEFAULT_TEST_E2E_CHAOS_STEPS
 	time_budget_ms := chaos.DEFAULT_EXPLORER_TIME_MS
-	profiles := chaos.DEFAULT_CHAOS_PROFILES
+	has_cli_profiles := false
+	cli_profiles := chaos.DEFAULT_CHAOS_PROFILES
 	has_replay := false
 	cli_replay := ""
 	flag_no_shrink := false
@@ -165,7 +268,8 @@ _cmd_test_chaos :: proc(
 					_write_err_line(io_ctx.stderr, "error: invalid '--steps' value '", val, "' (expected 1..10000)")
 					return .Usage_Or_Config
 				}
-				max_steps = n
+				cli_steps = n
+				has_cli_steps = true
 				continue
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--time"); matched {
@@ -191,7 +295,8 @@ _cmd_test_chaos :: proc(
 					_write_err_line(io_ctx.stderr, "error: invalid '--profile' value '", val, "' (expected: double-click,network-race,network-503,interrupt,input-edge,all)")
 					return .Usage_Or_Config
 				}
-				profiles = ps
+				cli_profiles = ps
+				has_cli_profiles = true
 				continue
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--profiles"); matched {
@@ -204,7 +309,8 @@ _cmd_test_chaos :: proc(
 					_write_err_line(io_ctx.stderr, "error: invalid '--profiles' value '", val, "' (expected: double-click,network-race,network-503,interrupt,input-edge,all)")
 					return .Usage_Or_Config
 				}
-				profiles = ps
+				cli_profiles = ps
+				has_cli_profiles = true
 				continue
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--ignore-selector"); matched {
@@ -426,27 +532,36 @@ _cmd_test_chaos :: proc(
 		headed             = eff_headed,
 	}
 
+	merged_ignore_selectors := _merge_chaos_ignore_selectors(e2e_cfg.chaos.ignore_selectors, ignore_selectors[:], allocator)
+	defer delete(merged_ignore_selectors, allocator)
+
 	resolved_url := dev_srv.url if dev_srv != nil else eff_url
-	chaos_opts := chaos.Chaos_Options{
-		profiles              = profiles,
-		seed                  = cli_seed,
-		has_seed              = has_seed,
-		no_shrink             = flag_no_shrink,
-		ignore_selectors      = ignore_selectors[:],
-		ignore_console_errors = e2e_cfg.ignore_console_errors,
-		ignore_network_urls   = e2e_cfg.ignore_network_urls,
-		workspace_root        = cfg.project_root,
-		cache_dir             = cache_rel,
-		base_url_override     = dev_srv.url if dev_srv != nil else (cli_url if has_url else ""),
-		browser_opts          = chrome_opts,
-		default_timeout_ms    = e2e_cfg.action_timeout_ms,
-		navigation_timeout_ms = e2e_cfg.navigation_timeout_ms,
-		expect_timeout_ms     = e2e_cfg.expect_timeout_ms,
-		testid_attr           = e2e_cfg.testid_attr,
-		viewport              = eff_viewport,
-		max_steps             = max_steps,
-		time_budget_ms        = time_budget_ms,
-	}
+	chaos_opts := _apply_chaos_config_to_options(
+		chaos.Chaos_Options{
+			seed                  = cli_seed,
+			has_seed              = has_seed,
+			no_shrink             = flag_no_shrink,
+			ignore_console_errors = e2e_cfg.ignore_console_errors,
+			ignore_network_urls   = e2e_cfg.ignore_network_urls,
+			workspace_root        = cfg.project_root,
+			cache_dir             = cache_rel,
+			base_url_override     = dev_srv.url if dev_srv != nil else (cli_url if has_url else ""),
+			browser_opts          = chrome_opts,
+			default_timeout_ms    = e2e_cfg.action_timeout_ms,
+			navigation_timeout_ms = e2e_cfg.navigation_timeout_ms,
+			expect_timeout_ms     = e2e_cfg.expect_timeout_ms,
+			testid_attr           = e2e_cfg.testid_attr,
+			viewport              = eff_viewport,
+			time_budget_ms        = time_budget_ms,
+		},
+		e2e_cfg.chaos,
+		has_disk_cfg,
+		has_cli_profiles,
+		cli_profiles,
+		has_cli_steps,
+		cli_steps,
+		merged_ignore_selectors,
+	)
 
 	if has_replay {
 		res, _ := chaos.replay_repro(resolved_repro_path, chaos_opts, start_dir, allocator)

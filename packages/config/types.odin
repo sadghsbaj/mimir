@@ -146,6 +146,24 @@ DEFAULT_TEST_E2E_PATTERN := [1]string{
 	"**/*.e2e.toml",
 }
 
+DEFAULT_TEST_E2E_CHAOS_STEPS              :: 40
+MIN_TEST_E2E_CHAOS_STEPS                  :: 1
+MAX_TEST_E2E_CHAOS_STEPS                  :: 500
+DEFAULT_TEST_E2E_CHAOS_HOLD_MS            :: 400
+MIN_TEST_E2E_CHAOS_HOLD_MS                :: 50
+MAX_TEST_E2E_CHAOS_HOLD_MS                :: 10000
+DEFAULT_TEST_E2E_CHAOS_DUPLICATE_POST     :: "warn"
+DEFAULT_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS :: 150
+MIN_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS     :: 10
+MAX_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS     :: 5000
+
+@(rodata)
+DEFAULT_TEST_E2E_CHAOS_PROFILES := [3]string{
+	"double-click",
+	"network-race",
+	"interrupt",
+}
+
 // Configuration diagnostic codes partitioned in mimir:diag bucket X9100..=X9199.
 CONFIG_DIAG_CODE_MIN :: diag.Diag_Code(9100)
 CONFIG_DIAG_CODE_MAX :: diag.Diag_Code(9199)
@@ -437,6 +455,17 @@ Test_Fuzz_Config :: struct {
 	stub_assets:     bool,
 }
 
+// Optional [test.e2e.chaos] UI chaos testing configuration section.
+Test_E2E_Chaos_Config :: struct {
+	profiles:                   []string,
+	steps:                      int,
+	hold_ms:                    int,
+	duplicate_post:             string,
+	duplicate_post_window_ms:   int,
+	ignore_selectors:           []string,
+	ignore_duplicate_post_urls: []string,
+}
+
 // Optional [test.e2e] native Chrome-CDP E2E testing configuration section.
 Test_E2E_Config :: struct {
 	dir:                   string,
@@ -464,6 +493,8 @@ Test_E2E_Config :: struct {
 	ignore_console_errors: []string,
 	ignore_network_urls:   []string,
 	screenshot_on_failure: bool,
+	chaos:                 Test_E2E_Chaos_Config,
+	has_chaos:             bool,
 }
 
 // Optional [test] configuration section (opt-in per project; all fields fall back to canonical defaults).
@@ -513,6 +544,20 @@ default_test_fuzz_config :: proc "contextless" () -> Test_Fuzz_Config {
 	}
 }
 
+// Return canonical zero-allocation defaults for [test.e2e.chaos].
+@(require_results)
+default_test_e2e_chaos_config :: proc "contextless" () -> Test_E2E_Chaos_Config {
+	return Test_E2E_Chaos_Config{
+		profiles                   = DEFAULT_TEST_E2E_CHAOS_PROFILES[:],
+		steps                      = DEFAULT_TEST_E2E_CHAOS_STEPS,
+		hold_ms                    = DEFAULT_TEST_E2E_CHAOS_HOLD_MS,
+		duplicate_post             = DEFAULT_TEST_E2E_CHAOS_DUPLICATE_POST,
+		duplicate_post_window_ms   = DEFAULT_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS,
+		ignore_selectors           = nil,
+		ignore_duplicate_post_urls = nil,
+	}
+}
+
 // Return canonical zero-allocation defaults for [test.e2e].
 @(require_results)
 default_test_e2e_config :: proc "contextless" () -> Test_E2E_Config {
@@ -542,6 +587,8 @@ default_test_e2e_config :: proc "contextless" () -> Test_E2E_Config {
 		screenshot_on_failure = true,
 		max_runs              = DEFAULT_TEST_E2E_MAX_RUNS,
 		idle_timeout_s        = DEFAULT_TEST_E2E_IDLE_TIMEOUT_S,
+		chaos                 = default_test_e2e_chaos_config(),
+		has_chaos             = false,
 	}
 }
 

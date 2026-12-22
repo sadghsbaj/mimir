@@ -5273,7 +5273,7 @@ cognitive_warn = 40
 		testing.expect(t, len(cfg2.diags.items) >= 1 && cfg2.diags.items[0].code == DIAG_X_CFG_VALUE_OUT_OF_RANGE)
 	}
 
-	// 4. Schema output: full write_schema() stays < 7450 bytes, and lint.complexity section renders overridable header.
+	// 4. Schema output: full write_schema() stays < 7900 bytes, and lint.complexity section renders overridable header.
 	{
 		sb_all: strings.Builder
 		strings.builder_init(&sb_all, alloc)
@@ -5281,7 +5281,7 @@ cognitive_warn = 40
 		ok_all, err_all := write_schema(strings.to_writer(&sb_all))
 		testing.expect(t, ok_all && err_all == .None)
 		all_str := strings.to_string(sb_all)
-		testing.expectf(t, len(all_str) < 7450, "expected full schema < 7450 bytes, got %d", len(all_str))
+		testing.expectf(t, len(all_str) < 7900, "expected full schema < 7900 bytes, got %d", len(all_str))
 		testing.expect(t, strings.contains(all_str, "[lint.complexity] (optional, overridable)"))
 
 		sb_sub: strings.Builder
@@ -5317,5 +5317,180 @@ bogus_threshold = 99
 			}
 		}
 		testing.expect(t, found_unk, "diff must report unknown keys under overrides.lint.complexity")
+	}
+}
+
+@(test)
+test_e2e_chaos_config_validation_schema_diff_and_sync :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Defaults when [test.e2e.chaos] is omitted.
+	{
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)string(VALID_WORKSPACE_ONLY), alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, !cfg.test.e2e.has_chaos)
+		testing.expect_value(t, len(cfg.test.e2e.chaos.profiles), 3)
+		testing.expect_value(t, cfg.test.e2e.chaos.profiles[0], "double-click")
+		testing.expect_value(t, cfg.test.e2e.chaos.profiles[1], "network-race")
+		testing.expect_value(t, cfg.test.e2e.chaos.profiles[2], "interrupt")
+		testing.expect_value(t, cfg.test.e2e.chaos.steps, DEFAULT_TEST_E2E_CHAOS_STEPS)
+		testing.expect_value(t, cfg.test.e2e.chaos.hold_ms, DEFAULT_TEST_E2E_CHAOS_HOLD_MS)
+		testing.expect_value(t, cfg.test.e2e.chaos.duplicate_post, DEFAULT_TEST_E2E_CHAOS_DUPLICATE_POST)
+		testing.expect_value(t, cfg.test.e2e.chaos.duplicate_post_window_ms, DEFAULT_TEST_E2E_CHAOS_DUP_POST_WINDOW_MS)
+		testing.expect_value(t, len(cfg.test.e2e.chaos.ignore_selectors), 0)
+		testing.expect_value(t, len(cfg.test.e2e.chaos.ignore_duplicate_post_urls), 0)
+	}
+
+	// 2. Valid [test.e2e.chaos] with all 7 fields parsed cleanly (and zero leaks on config_destroy).
+	{
+		raw := VALID_WORKSPACE_ONLY + `
+[test.e2e]
+url = "http://127.0.0.1:4173"
+
+[test.e2e.chaos]
+profiles = ["double-click", "network-race", "network-503", "interrupt", "input-edge"]
+steps = 120
+hold_ms = 750
+duplicate_post = "error"
+duplicate_post_window_ms = 250
+ignore_selectors = ["[data-danger]", ".skip-chaos"]
+ignore_duplicate_post_urls = ["/api/analytics", "/api/heartbeat"]
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)raw, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, cfg.test.has_e2e)
+		testing.expect(t, cfg.test.e2e.has_chaos)
+		testing.expect_value(t, len(cfg.test.e2e.chaos.profiles), 5)
+		testing.expect_value(t, cfg.test.e2e.chaos.profiles[0], "double-click")
+		testing.expect_value(t, cfg.test.e2e.chaos.profiles[2], "network-503")
+		testing.expect_value(t, cfg.test.e2e.chaos.profiles[4], "input-edge")
+		testing.expect_value(t, cfg.test.e2e.chaos.steps, 120)
+		testing.expect_value(t, cfg.test.e2e.chaos.hold_ms, 750)
+		testing.expect_value(t, cfg.test.e2e.chaos.duplicate_post, "error")
+		testing.expect_value(t, cfg.test.e2e.chaos.duplicate_post_window_ms, 250)
+		testing.expect_value(t, len(cfg.test.e2e.chaos.ignore_selectors), 2)
+		testing.expect_value(t, cfg.test.e2e.chaos.ignore_selectors[0], "[data-danger]")
+		testing.expect_value(t, cfg.test.e2e.chaos.ignore_selectors[1], ".skip-chaos")
+		testing.expect_value(t, len(cfg.test.e2e.chaos.ignore_duplicate_post_urls), 2)
+		testing.expect_value(t, cfg.test.e2e.chaos.ignore_duplicate_post_urls[0], "/api/analytics")
+		testing.expect_value(t, cfg.test.e2e.chaos.ignore_duplicate_post_urls[1], "/api/heartbeat")
+	}
+
+	// 3. Reject invalid profiles (empty array, unknown profile name, non-array),
+	//    out-of-range steps/hold_ms/duplicate_post_window_ms, invalid duplicate_post,
+	//    empty strings in ignore_selectors / ignore_duplicate_post_urls, non-table chaos, and unknown keys.
+	{
+		bad_cases := [?]struct {
+			label: string,
+			body:  string,
+			code:  diag.Diag_Code,
+		}{
+			{"empty_profiles", "[test.e2e.chaos]\nprofiles = []\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"unknown_profile", "[test.e2e.chaos]\nprofiles = [\"double-click\", \"bogus\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"profiles_wrong_type", "[test.e2e.chaos]\nprofiles = \"double-click\"\n", DIAG_X_CFG_TYPE_MISMATCH},
+			{"steps_too_low", "[test.e2e.chaos]\nsteps = 0\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"steps_too_high", "[test.e2e.chaos]\nsteps = 501\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"hold_ms_too_low", "[test.e2e.chaos]\nhold_ms = 49\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"hold_ms_too_high", "[test.e2e.chaos]\nhold_ms = 10001\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"dup_post_invalid", "[test.e2e.chaos]\nduplicate_post = \"strict\"\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"dup_window_too_low", "[test.e2e.chaos]\nduplicate_post_window_ms = 9\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"dup_window_too_high", "[test.e2e.chaos]\nduplicate_post_window_ms = 5001\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"empty_ignore_selector", "[test.e2e.chaos]\nignore_selectors = [\"\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"empty_ignore_dup_url", "[test.e2e.chaos]\nignore_duplicate_post_urls = [\"\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"chaos_not_table", "[test.e2e]\nchaos = true\n", DIAG_X_CFG_TYPE_MISMATCH},
+			{"unknown_key", "[test.e2e.chaos]\nbogus_opt = 1\n", DIAG_X_CFG_UNKNOWN_KEY},
+		}
+		for tc in bad_cases {
+			src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", tc.body}, alloc)
+			defer delete(src, alloc)
+			cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+			defer config_destroy(&cfg)
+			testing.expectf(
+				t,
+				st == .Invalid && !cfg.valid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == tc.code,
+				"%s: expected status=Invalid and code=%v, got st=%v diags=%d",
+				tc.label,
+				tc.code,
+				st,
+				len(cfg.diags.items),
+			)
+		}
+	}
+
+	// 4. Schema output contains [test.e2e.chaos], resolves via find_subtable_spec, and stays < 7900 bytes (< 8000 budget).
+	{
+		chaos_spec, chaos_found := find_subtable_spec("test.e2e.chaos")
+		testing.expect(t, chaos_found && chaos_spec != nil && chaos_spec.sub_section == "test.e2e.chaos")
+
+		sb_all: strings.Builder
+		strings.builder_init(&sb_all, alloc)
+		defer strings.builder_destroy(&sb_all)
+		ok_all, err_all := write_schema(strings.to_writer(&sb_all))
+		testing.expect(t, ok_all && err_all == .None)
+		all_str := strings.to_string(sb_all)
+		testing.expect(t, strings.contains(all_str, "[test.e2e.chaos]"))
+		testing.expectf(t, len(all_str) < 7900, "expected full schema < 7900 bytes, got %d", len(all_str))
+
+		sb_sub: strings.Builder
+		strings.builder_init(&sb_sub, alloc)
+		defer strings.builder_destroy(&sb_sub)
+		ok_sub, err_sub := write_schema(strings.to_writer(&sb_sub), "test.e2e.chaos")
+		testing.expect(t, ok_sub && err_sub == .None)
+		sub_str := strings.to_string(sb_sub)
+		testing.expect(t, strings.contains(sub_str, "[test.e2e.chaos]"))
+		testing.expect(t, strings.contains(sub_str, "profiles: string[]"))
+		testing.expect(t, strings.contains(sub_str, "steps: int[1..500]"))
+		testing.expect(t, strings.contains(sub_str, "hold_ms: int[50..10000]"))
+		testing.expect(t, strings.contains(sub_str, `duplicate_post: "off"|"warn"|"error"`))
+		testing.expect(t, strings.contains(sub_str, "duplicate_post_window_ms: int[10..5000]"))
+		testing.expect(t, strings.contains(sub_str, "ignore_selectors: string[]"))
+		testing.expect(t, strings.contains(sub_str, "ignore_duplicate_post_urls: string[]"))
+	}
+
+	// 5. config_diff & config sync --merge recognize [test.e2e.chaos] with zero unknown keys.
+	{
+		emb := default_mimir_config_template()
+		USER_TOML :: VALID_WORKSPACE_ONLY + `
+[test.e2e]
+url = "http://127.0.0.1:5173"
+
+[test.e2e.chaos]
+profiles = ["double-click", "interrupt"]
+steps = 25
+hold_ms = 300
+duplicate_post = "off"
+duplicate_post_window_ms = 100
+ignore_selectors = [".danger"]
+ignore_duplicate_post_urls = ["/api/ping"]
+`
+		diff := compute_config_diff(USER_TOML, emb, {}, alloc)
+		defer config_diff_destroy(&diff)
+		testing.expect_value(t, diff.unknown_count, 0)
+		testing.expect(t, !diff.has_schema_errors)
+
+		// Unknown key inside [test.e2e.chaos] is still caught by diff.
+		USER_BAD :: USER_TOML + "bogus_chaos_key = 42\n"
+		diff_bad := compute_config_diff(USER_BAD, emb, {}, alloc)
+		defer config_diff_destroy(&diff_bad)
+		found_unk := false
+		for item in diff_bad.items {
+			if item.category == .Unknown_Or_Deprecated && item.section == "test.e2e.chaos" && item.key == "bogus_chaos_key" {
+				found_unk = true
+			}
+		}
+		testing.expect(t, found_unk, "diff must report unknown key under test.e2e.chaos")
+
+		// Merge preserves [test.e2e.chaos] cleanly and passes strict validation.
+		m := merge_config_with_template("mimir.toml", USER_TOML, emb, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect(t, m.status == .Ok || m.status == .No_Changes)
+		testing.expect(t, m.validated_cfg.valid)
+		testing.expect(t, m.validated_cfg.test.e2e.has_chaos)
+		testing.expect_value(t, m.validated_cfg.test.e2e.chaos.steps, 25)
+		testing.expect_value(t, m.validated_cfg.test.e2e.chaos.duplicate_post, "off")
 	}
 }
