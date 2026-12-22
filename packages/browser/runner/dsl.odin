@@ -181,6 +181,8 @@ Scenario :: struct {
 	timeout_ms:            int,
 	fail_on_console_error: bool,
 	fail_on_network_error: bool,
+	ignore_console_errors: []string,
+	ignore_network_urls:   []string,
 	steps:                 []Step,
 	allocator:             mem.Allocator,
 }
@@ -241,6 +243,14 @@ scenario_destroy :: proc(sc: ^Scenario) {
 	delete(sc.viewport, a)
 	delete(sc.color_scheme, a)
 	delete(sc.reduced_motion, a)
+	for p in sc.ignore_console_errors {
+		delete(p, a)
+	}
+	delete(sc.ignore_console_errors, a)
+	for p in sc.ignore_network_urls {
+		delete(p, a)
+	}
+	delete(sc.ignore_network_urls, a)
 	for &st in sc.steps {
 		step_destroy(&st, a)
 	}
@@ -731,6 +741,86 @@ set_str_field :: proc(dst: ^string, val: string, allocator: mem.Allocator) {
 	dst^ = clone_opt(val, allocator)
 }
 
+@(private = "file", require_results)
+parse_non_empty_string_array_toml :: proc(
+	v: toml.Value,
+	field_label: string,
+	dst: ^[]string,
+	allocator: mem.Allocator,
+) -> (string, Runner_Error) {
+	if v.kind != .Array {
+		return fmt.aprintf("E[%s] %s: expected array of strings", DIAG_X_DSL_TYPE_MISMATCH, field_label, allocator = allocator), .Validation_Error
+	}
+	for old in dst^ {
+		delete(old, allocator)
+	}
+	delete(dst^, allocator)
+	dst^ = nil
+	if len(v.array) == 0 {
+		return "", .None
+	}
+	out, merr := make([]string, len(v.array), allocator)
+	if merr != .None {
+		return "", .Alloc_Failed
+	}
+	for elem, i in v.array {
+		if elem.kind != .String {
+			for j in 0 ..< i { delete(out[j], allocator) }
+			delete(out, allocator)
+			return fmt.aprintf("E[%s] %s[%d]: expected string", DIAG_X_DSL_TYPE_MISMATCH, field_label, i, allocator = allocator), .Validation_Error
+		}
+		if len(elem.str_val) == 0 {
+			for j in 0 ..< i { delete(out[j], allocator) }
+			delete(out, allocator)
+			return fmt.aprintf("E[%s] %s[%d]: pattern must be non-empty", DIAG_X_DSL_VALIDATION, field_label, i, allocator = allocator), .Validation_Error
+		}
+		out[i] = clone_opt(elem.str_val, allocator)
+	}
+	dst^ = out
+	return "", .None
+}
+
+@(private = "file", require_results)
+parse_non_empty_string_array_json :: proc(
+	v: ^json.Value,
+	field_label: string,
+	dst: ^[]string,
+	allocator: mem.Allocator,
+) -> (string, Runner_Error) {
+	arr, ok := json.value_array(v)
+	if !ok {
+		return fmt.aprintf("E[%s] %s: expected array of strings", DIAG_X_DSL_TYPE_MISMATCH, field_label, allocator = allocator), .Validation_Error
+	}
+	for old in dst^ {
+		delete(old, allocator)
+	}
+	delete(dst^, allocator)
+	dst^ = nil
+	if len(arr) == 0 {
+		return "", .None
+	}
+	out, merr := make([]string, len(arr), allocator)
+	if merr != .None {
+		return "", .Alloc_Failed
+	}
+	for i in 0 ..< len(arr) {
+		sv, sok := json.value_string(&arr[i])
+		if !sok {
+			for j in 0 ..< i { delete(out[j], allocator) }
+			delete(out, allocator)
+			return fmt.aprintf("E[%s] %s[%d]: expected string", DIAG_X_DSL_TYPE_MISMATCH, field_label, i, allocator = allocator), .Validation_Error
+		}
+		if len(sv) == 0 {
+			for j in 0 ..< i { delete(out[j], allocator) }
+			delete(out, allocator)
+			return fmt.aprintf("E[%s] %s[%d]: pattern must be non-empty", DIAG_X_DSL_VALIDATION, field_label, i, allocator = allocator), .Validation_Error
+		}
+		out[i] = clone_opt(sv, allocator)
+	}
+	dst^ = out
+	return "", .None
+}
+
 // B-P0-12: Strict TOML step parser rejecting ALL unknown keys (X9471) and type mismatches (X9472)!
 @(private = "file")
 parse_step_from_toml :: proc(
@@ -1102,6 +1192,16 @@ parse_scenario_toml :: proc(
 		case "fail_on_network_error":
 			if v.kind != .Bool { scenario_destroy(&sc); return {}, fmt.aprintf("E[%s] scenario.fail_on_network_error: expected bool", DIAG_X_DSL_TYPE_MISMATCH, allocator = allocator), .Validation_Error }
 			sc.fail_on_network_error = v.bool_val
+		case "ignore_console_errors":
+			if emsg, err := parse_non_empty_string_array_toml(v, "scenario.ignore_console_errors", &sc.ignore_console_errors, allocator); err != .None {
+				scenario_destroy(&sc)
+				return {}, emsg, err
+			}
+		case "ignore_network_urls":
+			if emsg, err := parse_non_empty_string_array_toml(v, "scenario.ignore_network_urls", &sc.ignore_network_urls, allocator); err != .None {
+				scenario_destroy(&sc)
+				return {}, emsg, err
+			}
 		case "steps":
 			if v.kind != .Array { scenario_destroy(&sc); return {}, fmt.aprintf("E[%s] scenario.steps: expected array of tables", DIAG_X_DSL_TYPE_MISMATCH, allocator = allocator), .Validation_Error }
 			steps_arr = v.array
@@ -1597,6 +1697,16 @@ parse_scenario_json :: proc(
 				bv, ok := json.value_bool(v)
 				if !ok { scenario_destroy(&sc); return {}, fmt.aprintf("E[%s] scenario.fail_on_network_error: expected bool", DIAG_X_DSL_TYPE_MISMATCH, allocator = allocator), .Validation_Error }
 				sc.fail_on_network_error = bv
+			case "ignore_console_errors":
+				if emsg, err := parse_non_empty_string_array_json(v, "scenario.ignore_console_errors", &sc.ignore_console_errors, allocator); err != .None {
+					scenario_destroy(&sc)
+					return {}, emsg, err
+				}
+			case "ignore_network_urls":
+				if emsg, err := parse_non_empty_string_array_json(v, "scenario.ignore_network_urls", &sc.ignore_network_urls, allocator); err != .None {
+					scenario_destroy(&sc)
+					return {}, emsg, err
+				}
 			case "steps":
 				arr, ok := json.value_array(v)
 				if !ok { scenario_destroy(&sc); return {}, fmt.aprintf("E[%s] scenario.steps: expected array", DIAG_X_DSL_TYPE_MISMATCH, allocator = allocator), .Validation_Error }

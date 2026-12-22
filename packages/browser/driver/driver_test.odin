@@ -1679,3 +1679,188 @@ test_live_chrome_redteam_regressions :: proc(t: ^testing.T) {
 	testing.expect(t, !bproc.is_pid_alive(chrome_pid))
 	testing.expect(t, !bproc.has_live_process_in_pgid(chrome_pgid, alloc))
 }
+
+@(test)
+test_locator_label_quoting_parity :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	cases := [?]struct{
+		raw:   string,
+		val:   string,
+		exact: bool,
+	}{
+		{`label=Task priority`, "Task priority", false},
+		{`label="Task priority"`, "Task priority", false},
+		{`label='Task priority'`, "Task priority", false},
+		{`label==Task priority`, "Task priority", true},
+		{`label=="Task priority"`, "Task priority", true},
+		{`label=='Task priority'`, "Task priority", true},
+		{`label=User's Email`, "User's Email", false},
+	}
+
+	for tc in cases {
+		loc, err := parse_locator(tc.raw, alloc)
+		testing.expectf(t, err == .None, "parse_locator(%q) failed: %v", tc.raw, err)
+		testing.expect_value(t, len(loc.segments), 1)
+		if len(loc.segments) == 1 {
+			testing.expect_value(t, loc.segments[0].kind, Locator_Seg_Kind.Label)
+			testing.expect_value(t, loc.segments[0].value, tc.val)
+			testing.expect_value(t, loc.segments[0].exact, tc.exact)
+		}
+		locator_destroy(&loc)
+	}
+}
+
+@(test)
+test_live_label_aria_and_crisp_x9454_x9459_diagnostics :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		log.info("Skipping live Chrome label/aria & X9454/X9459 test: no Chrome/Chromium found")
+		return
+	}
+
+	br, detail, berr := browser_launch(
+		bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto},
+		alloc,
+	)
+	delete(detail, alloc)
+	testing.expect(t, berr == .None && br != nil)
+	if berr != .None || br == nil {
+		return
+	}
+	defer browser_close(br)
+
+	sess, serr := session_create(
+		br.cdp,
+		Session_Options{viewport_width = 1024, viewport_height = 720, default_timeout_ms = 4000},
+		alloc,
+	)
+	testing.expect_value(t, serr, Driver_Error.None)
+	defer session_close(sess)
+
+	// Serve rich label/aria-label/aria-labelledby + Shadow DOM + disabled/hidden/readonly controls via data URL.
+	page_html := `data:text/html;charset=utf-8,` +
+		`<!doctype html><html><body>` +
+		`<label for="email-in">Email Address</label><input id="email-in" type="text" />` +
+		`<input type="hidden" aria-label="Task priority" value="hidden-decoy" />` +
+		`<div aria-label="Task priority"><select id="prio" aria-label="Task priority"><option value="low">Low</option><option value="high">High</option></select></div>` +
+		`<input id="title-in" type="text" aria-label="Task title" />` +
+		`<span id="lbl-part1">Owner</span><span id="lbl-part2">Name</span>` +
+		`<input id="owner-in" type="text" aria-labelledby="lbl-part1 lbl-part2" />` +
+		`<div id="custom-combo" role="combobox" aria-label="Status Filter" tabindex="0">Open</div>` +
+		`<div id="rich-ed" contenteditable="true" aria-label="Notes Editor"><span>seed</span></div>` +
+		`<label>Wrap Select <select id="wrap-sel"><option value="a">Alpha</option><option value="b">Beta</option></select></label>` +
+		`<button id="dis-btn" type="button" disabled>Save Draft</button>` +
+		`<button id="hid-btn" type="button" style="display:none">Hidden Action</button>` +
+		`<input id="ro-in" type="text" readonly value="locked" />` +
+		`<div id="sh-host"></div>` +
+		`<script>` +
+		`const sr = document.getElementById("sh-host").attachShadow({mode:"open"});` +
+		`sr.innerHTML = '<span id="sh-lbl">Shadow Secret</span><input id="sh-in" type="text" aria-labelledby="sh-lbl" />';` +
+		`</script></body></html>`
+
+	testing.expect_value(t, goto(sess, page_html, .Load), Driver_Error.None)
+
+	// 1. Existing <label for="..."> still works cleanly.
+	testing.expect_value(t, fill(sess, `label=Email Address`, "dev@mimir.io"), Driver_Error.None)
+	es_email, e_em := read_element_state(sess, "#email-in", "", alloc)
+	testing.expect_value(t, e_em, Driver_Error.None)
+	testing.expect_value(t, es_email.value, "dev@mimir.io")
+	element_state_destroy(&es_email)
+
+	// 2. <select aria-label="Task priority"> matches unquoted, quoted, and exact `label==`
+	//    (excluding decoy <input type="hidden"> and wrapper <div aria-label="...">!).
+	testing.expect_value(t, select_option(sess, `label=Task priority`, "high"), Driver_Error.None)
+	es_prio, e_pr := read_element_state(sess, "#prio", "", alloc)
+	testing.expect_value(t, e_pr, Driver_Error.None)
+	testing.expect_value(t, es_prio.value, "high")
+	element_state_destroy(&es_prio)
+
+	testing.expect_value(t, select_option(sess, `label="Task priority"`, "low"), Driver_Error.None)
+	testing.expect_value(t, select_option(sess, `label==Task priority`, "high"), Driver_Error.None)
+	testing.expect_value(t, select_option(sess, `label=priority`, "low"), Driver_Error.None)
+	// Exact mismatch must fail with X9454.
+	testing.expect_value(t, select_option(sess, `label==priority`, "high", 200), Driver_Error.Element_Not_Found)
+
+	// 3. <input aria-label="Task title"> matches `label=Task title`.
+	testing.expect_value(t, fill(sess, `label=Task title`, "Ship P3"), Driver_Error.None)
+	es_title, e_ti := read_element_state(sess, "#title-in", "", alloc)
+	testing.expect_value(t, e_ti, Driver_Error.None)
+	testing.expect_value(t, es_title.value, "Ship P3")
+	element_state_destroy(&es_title)
+
+	// 4. <input aria-labelledby="lbl-part1 lbl-part2"> matches multi-ID resolved label!
+	testing.expect_value(t, fill(sess, `label=Owner Name`, "Alice"), Driver_Error.None)
+	es_owner, e_ow := read_element_state(sess, "#owner-in", "", alloc)
+	testing.expect_value(t, e_ow, Driver_Error.None)
+	testing.expect_value(t, es_owner.value, "Alice")
+	element_state_destroy(&es_owner)
+
+	// 5. Open Shadow DOM <input aria-labelledby="sh-lbl"> resolves IDs inside ShadowRoot!
+	testing.expect_value(t, fill(sess, `label=Shadow Secret`, "sh-ok"), Driver_Error.None)
+	sh_val, e_sh := eval_string(sess, `document.getElementById("sh-host").shadowRoot.getElementById("sh-in").value`, alloc)
+	testing.expect_value(t, e_sh, Driver_Error.None)
+	testing.expect_value(t, sh_val, "sh-ok")
+	delete(sh_val, alloc)
+
+	// 6. ARIA role control ([role="combobox"]) and [contenteditable="true"] (excluding child <span>!) match count == 1.
+	c_combo, e_cb := locator_count(sess, `label=Status Filter`, alloc)
+	testing.expect_value(t, e_cb, Driver_Error.None)
+	testing.expect_value(t, c_combo.count, 1)
+	locator_count_result_destroy(&c_combo)
+
+	c_ed, e_ed := locator_count(sess, `label=Notes Editor`, alloc)
+	testing.expect_value(t, e_ed, Driver_Error.None)
+	testing.expect_value(t, c_ed.count, 1)
+	locator_count_result_destroy(&c_ed)
+
+	// 7. Wrapping <label> still excludes <select> <option> text!
+	c_opt, e_opt := locator_count(sess, `label=Alpha`, alloc)
+	testing.expect_value(t, e_opt, Driver_Error.None)
+	testing.expect_value(t, c_opt.count, 0)
+	locator_count_result_destroy(&c_opt)
+	testing.expect_value(t, select_option(sess, `label=Wrap Select`, "b"), Driver_Error.None)
+
+	// 8. Crisp X9454 (Not Found) diagnostic message with selector and timeout!
+	nf_err := click(sess, `label=Does Not Exist`, 200)
+	testing.expect_value(t, nf_err, Driver_Error.Element_Not_Found)
+	testing.expectf(
+		t,
+		strings.contains(sess.last_error_detail, `element not found: selector="label=Does Not Exist"`) &&
+		strings.contains(sess.last_error_detail, "(timeout=200ms)"),
+		"expected crisp X9454 message, got: %q",
+		sess.last_error_detail,
+	)
+
+	// 9. Crisp X9459 (Disabled) diagnostic message!
+	dis_err := click(sess, "#dis-btn", 200)
+	testing.expect_value(t, dis_err, Driver_Error.Not_Enabled)
+	testing.expectf(
+		t,
+		strings.contains(sess.last_error_detail, `element "#dis-btn" is disabled`) &&
+		strings.contains(sess.last_error_detail, "(timeout=200ms)"),
+		"expected crisp X9459 message, got: %q",
+		sess.last_error_detail,
+	)
+
+	// 10. Crisp X9458 (Not Visible) & X9460 (Not Editable) diagnostic messages!
+	vis_err := click(sess, "#hid-btn", 200)
+	testing.expect_value(t, vis_err, Driver_Error.Not_Visible)
+	testing.expectf(
+		t,
+		strings.contains(sess.last_error_detail, `element "#hid-btn" is not visible`),
+		"expected crisp X9458 message, got: %q",
+		sess.last_error_detail,
+	)
+
+	ed_err := fill(sess, "#ro-in", "nope", 200)
+	testing.expect_value(t, ed_err, Driver_Error.Not_Editable)
+	testing.expectf(
+		t,
+		strings.contains(sess.last_error_detail, `element "#ro-in" is not editable`),
+		"expected crisp X9460 message, got: %q",
+		sess.last_error_detail,
+	)
+}

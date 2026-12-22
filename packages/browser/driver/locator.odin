@@ -1163,6 +1163,11 @@ locator_count :: proc(
 ) -> (Locator_Count_Result, Driver_Error) {
 	loc, perr := parse_locator(raw_locator, allocator)
 	if perr != .None {
+		if perr == .Invalid_Locator {
+			msg := fmt.aprintf("invalid locator syntax: selector=%q", raw_locator, allocator = allocator)
+			set_session_error(s, msg)
+			delete(msg, allocator)
+		}
 		return {}, perr
 	}
 	defer locator_destroy(&loc)
@@ -1214,6 +1219,11 @@ resolve_locator_target :: proc(
 ) -> (Resolved_Target_Object, Driver_Error) {
 	loc, perr := parse_locator(raw_locator, allocator)
 	if perr != .None {
+		if perr == .Invalid_Locator {
+			msg := fmt.aprintf("invalid locator syntax: selector=%q", raw_locator, allocator = allocator)
+			set_session_error(s, msg)
+			delete(msg, allocator)
+		}
 		return {}, perr
 	}
 	defer locator_destroy(&loc)
@@ -1321,6 +1331,11 @@ resolve_locator_target :: proc(
 	// 2. Determine target session (main frame, Cross-Origin Same-Site isolated world, or Cross-Site OOPIF).
 	target_sid, fid, ioid, ctx_id, rem_segs, ferr := resolve_frame_context_for_locator(s, &loc, true, allocator)
 	if ferr != .None {
+		if ferr == .Element_Not_Found {
+			msg := fmt.aprintf("element not found: selector=%q", raw_locator, allocator = allocator)
+			set_session_error(s, msg)
+			delete(msg, allocator)
+		}
 		delete(target_sid, allocator)
 		delete(fid, allocator)
 		delete(ioid, allocator)
@@ -1338,6 +1353,9 @@ resolve_locator_target :: proc(
 		return {}, cnt_err
 	}
 	if cnt_res.count == 0 {
+		msg := fmt.aprintf("element not found: selector=%q", raw_locator, allocator = allocator)
+		set_session_error(s, msg)
+		delete(msg, allocator)
 		release_remote_object(s, s.session_id, ioid)
 		delete(target_sid, allocator)
 		delete(fid, allocator)
@@ -1397,6 +1415,9 @@ resolve_locator_target :: proc(
 	}
 	obj, ook := cdp.parse_result_object(&a, res.raw_frame)
 	if !ook {
+		msg := fmt.aprintf("element not found: selector=%q", raw_locator, allocator = allocator)
+		set_session_error(s, msg)
+		delete(msg, allocator)
 		release_remote_object(s, s.session_id, ioid)
 		delete(target_sid, allocator)
 		delete(fid, allocator)
@@ -1405,6 +1426,9 @@ resolve_locator_target :: proc(
 	}
 	r_obj, rok := json.object_get_object(obj, "result")
 	if !rok {
+		msg := fmt.aprintf("element not found: selector=%q", raw_locator, allocator = allocator)
+		set_session_error(s, msg)
+		delete(msg, allocator)
 		release_remote_object(s, s.session_id, ioid)
 		delete(target_sid, allocator)
 		delete(fid, allocator)
@@ -1413,6 +1437,9 @@ resolve_locator_target :: proc(
 	}
 	oid, has_oid := json.object_get_string(r_obj, "objectId")
 	if !has_oid || len(oid) == 0 {
+		msg := fmt.aprintf("element not found: selector=%q", raw_locator, allocator = allocator)
+		set_session_error(s, msg)
+		delete(msg, allocator)
 		release_remote_object(s, s.session_id, ioid)
 		delete(target_sid, allocator)
 		delete(fid, allocator)
