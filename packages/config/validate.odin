@@ -2439,59 +2439,71 @@ _validate_lint_complexity_override :: proc(cfg: ^Config, tbl: ^toml.Table, dst: 
 @(private = "file")
 _validate_override_complexity_ranges :: proc(cfg: ^Config) {
 	base := cfg.lint.complexity
-	prior_touched := false
+	max_possible_cog_err := base.cognitive_error
+	min_possible_cog_warn := base.cognitive_warn
+	max_possible_nest_err := base.nesting_error
+	min_possible_nest_warn := base.nesting_warn
 	for &rule in cfg.overrides {
 		if !rule.has_lint || !rule.lint.has_complexity {
 			continue
 		}
 		ov := &rule.lint.complexity
-		if !prior_touched {
-			if ov.has_cognitive_warn && !ov.has_cognitive_error && ov.cognitive_warn > base.cognitive_error {
-				_emit_error(
-					cfg,
-					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
-					ov.table_span,
-					"config.value_out_of_range",
-					"cognitive_warn <= base cognitive_error",
-					"cognitive_warn > cognitive_error",
-					"overrides.lint.complexity.cognitive_warn exceeds resolved cognitive_error; also override cognitive_error",
-				)
-			}
-			if !ov.has_cognitive_warn && ov.has_cognitive_error && base.cognitive_warn > ov.cognitive_error {
-				_emit_error(
-					cfg,
-					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
-					ov.table_span,
-					"config.value_out_of_range",
-					"base cognitive_warn <= cognitive_error",
-					"cognitive_warn > cognitive_error",
-					"overrides.lint.complexity.cognitive_error is below resolved cognitive_warn; also override cognitive_warn",
-				)
-			}
-			if ov.has_nesting_warn && !ov.has_nesting_error && ov.nesting_warn > base.nesting_error {
-				_emit_error(
-					cfg,
-					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
-					ov.table_span,
-					"config.value_out_of_range",
-					"nesting_warn <= base nesting_error",
-					"nesting_warn > nesting_error",
-					"overrides.lint.complexity.nesting_warn exceeds resolved nesting_error; also override nesting_error",
-				)
-			}
-			if !ov.has_nesting_warn && ov.has_nesting_error && base.nesting_warn > ov.nesting_error {
-				_emit_error(
-					cfg,
-					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
-					ov.table_span,
-					"config.value_out_of_range",
-					"base nesting_warn <= nesting_error",
-					"nesting_warn > nesting_error",
-					"overrides.lint.complexity.nesting_error is below resolved nesting_warn; also override nesting_warn",
-				)
-			}
+		if ov.has_cognitive_warn && !ov.has_cognitive_error && ov.cognitive_warn > max_possible_cog_err {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+				ov.table_span,
+				"config.value_out_of_range",
+				"cognitive_warn <= base cognitive_error",
+				"cognitive_warn > cognitive_error",
+				"overrides.lint.complexity.cognitive_warn exceeds resolved cognitive_error; also override cognitive_error",
+			)
 		}
-		prior_touched = true
+		if !ov.has_cognitive_warn && ov.has_cognitive_error && min_possible_cog_warn > ov.cognitive_error {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+				ov.table_span,
+				"config.value_out_of_range",
+				"base cognitive_warn <= cognitive_error",
+				"cognitive_warn > cognitive_error",
+				"overrides.lint.complexity.cognitive_error is below resolved cognitive_warn; also override cognitive_warn",
+			)
+		}
+		if ov.has_nesting_warn && !ov.has_nesting_error && ov.nesting_warn > max_possible_nest_err {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+				ov.table_span,
+				"config.value_out_of_range",
+				"nesting_warn <= base nesting_error",
+				"nesting_warn > nesting_error",
+				"overrides.lint.complexity.nesting_warn exceeds resolved nesting_error; also override nesting_error",
+			)
+		}
+		if !ov.has_nesting_warn && ov.has_nesting_error && min_possible_nest_warn > ov.nesting_error {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+				ov.table_span,
+				"config.value_out_of_range",
+				"base nesting_warn <= nesting_error",
+				"nesting_warn > nesting_error",
+				"overrides.lint.complexity.nesting_error is below resolved nesting_warn; also override nesting_warn",
+			)
+		}
+		if ov.has_cognitive_error && ov.cognitive_error > max_possible_cog_err {
+			max_possible_cog_err = ov.cognitive_error
+		}
+		if ov.has_cognitive_warn && ov.cognitive_warn < min_possible_cog_warn {
+			min_possible_cog_warn = ov.cognitive_warn
+		}
+		if ov.has_nesting_error && ov.nesting_error > max_possible_nest_err {
+			max_possible_nest_err = ov.nesting_error
+		}
+		if ov.has_nesting_warn && ov.nesting_warn < min_possible_nest_warn {
+			min_possible_nest_warn = ov.nesting_warn
+		}
 	}
 }
 

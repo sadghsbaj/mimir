@@ -414,10 +414,14 @@ _cmd_test_e2e :: proc(
 				},
 				allocator,
 			)
-			delete(detail, allocator)
-			if ds_err == .None {
-				dev_srv_r = ds
+			if ds_err != .None {
+				msg := detail if len(detail) > 0 else "error: failed to start E2E dev server for --replay"
+				_emit_e2e_error(io_ctx, json_mode, "X9477", msg)
+				delete(detail, allocator)
+				return .Usage_Or_Config
 			}
+			delete(detail, allocator)
+			dev_srv_r = ds
 		}
 		defer if dev_srv_r != nil {
 			bproc.dev_server_stop(dev_srv_r)
@@ -433,7 +437,8 @@ _cmd_test_e2e :: proc(
 			}
 		}
 
-		replay_base := dev_srv_r.url if dev_srv_r != nil else (cli_url if has_url else "")
+		cfg_url_r := "" if (e2e_cfg.url == "auto" || strings.contains(e2e_cfg.url, "{port}")) else e2e_cfg.url
+		replay_base := dev_srv_r.url if dev_srv_r != nil else (cli_url if has_url else cfg_url_r)
 		replay_opts := _apply_chaos_config_to_options(
 			chaos.Chaos_Options{
 				seed                  = cli_seed,

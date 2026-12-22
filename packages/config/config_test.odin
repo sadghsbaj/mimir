@@ -5494,3 +5494,43 @@ ignore_duplicate_post_urls = ["/api/ping"]
 		testing.expect_value(t, m.validated_cfg.test.e2e.chaos.duplicate_post, "off")
 	}
 }
+
+@(test)
+test_lint_complexity_multi_override_disjoint_range_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Regression test: an earlier override touching nesting_warn must NOT disable
+	// base-vs-override validation for a subsequent override setting cognitive_warn > base cognitive_error.
+	src_bad := VALID_WORKSPACE_ONLY + `
+[[overrides]]
+files = ["src/a/**"]
+[overrides.lint.complexity]
+nesting_warn = 3
+
+[[overrides]]
+files = ["src/b/**"]
+[overrides.lint.complexity]
+cognitive_warn = 40
+`
+	cfg_bad, st_bad := parse_and_validate_bytes("mimir.toml", transmute([]u8)src_bad, alloc)
+	defer config_destroy(&cfg_bad)
+	testing.expect_value(t, st_bad, Load_Status.Invalid)
+	testing.expect(t, cfg_bad.diags.error_count >= 1, "expected value_out_of_range on second override cognitive_warn > base cognitive_error")
+
+	// Valid chained override: first override raises cognitive_error to 50, second sets cognitive_warn = 40.
+	src_ok := VALID_WORKSPACE_ONLY + `
+[[overrides]]
+files = ["src/**"]
+[overrides.lint.complexity]
+cognitive_error = 50
+
+[[overrides]]
+files = ["src/b/**"]
+[overrides.lint.complexity]
+cognitive_warn = 40
+`
+	cfg_ok, st_ok := parse_and_validate_bytes("mimir.toml", transmute([]u8)src_ok, alloc)
+	defer config_destroy(&cfg_ok)
+	testing.expect_value(t, st_ok, Load_Status.Ok)
+	testing.expect_value(t, cfg_ok.diags.error_count, u32(0))
+}
