@@ -224,6 +224,8 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 
 		if opts.capture_stdout {
 			child_dup_to_std(out_w, posix.FD(1))
+		} else if opts.merge_stdout_to_stderr && opts.capture_stderr {
+			child_dup_to_std(se_w, posix.FD(1))
 		} else if opts.merge_stdout_to_null {
 			devnull_w := posix.open("/dev/null", {.WRONLY})
 			if devnull_w >= 0 {
