@@ -281,76 +281,165 @@ chaos_fault_destroy :: proc(f: ^Chaos_Fault, allocator: mem.Allocator) {
 
 // Portable recorded step used by explorer, shrinker, and `.e2e.toml` repro exporter.
 Recorded_Step :: struct {
-	action:        string,
-	url:           string,
-	selector:      string,
-	target:        string,
-	value:         string,
-	text:          string,
-	key:           string,
-	preset:        string,
-	method:        string,
-	content_type:  string,
-	body:          string,
-	body_json:     string,
-	fail_reason:   string,
-	expect_assert: string,
-	attr:          string,
-	prop:          string,
-	contains:      string,
-	expr:          string,
-	axis:          string,
-	state:         string,
-	wait_until:    string,
-	width:         int,
-	height:        int,
-	delay_ms:      int,
-	ms:            int,
-	status:        int,
-	times:         int,
-	timeout_ms:    int,
-	count:         int,
-	has_count:     bool,
-	exact:         bool,
-	negate:        bool,
-	passthrough:   bool,
+	action:            string,
+	name:              string,
+	url:               string,
+	selector:          string,
+	target:            string,
+	value:             string,
+	text:              string,
+	key:               string,
+	preset:            string,
+	color_scheme:      string,
+	reduced_motion:    string,
+	expr:              string,
+	out:               string,
+	mode:              string,
+	format:            string,
+	wait_until:        string,
+	state:             string,
+	attr:              string,
+	prop:              string,
+	contains:          string,
+	axis:              string,
+	prompt_text:       string,
+	scope:             string,
+	domain:            string,
+	cookie_path:       string,
+	same_site:         string,
+	storage_kind:      string,
+	filename_contains: string,
+	url_contains:      string,
+	title_contains:    string,
+	method:            string,
+	content_type:      string,
+	body:              string,
+	body_json:         string,
+	body_file:         string,
+	fail_reason:       string,
+	expect_assert:     string,
+	headers:           [][2]string,
+	files:             []string,
+	width:             int,
+	height:            int,
+	timeout_ms:        int,
+	delay_ms:          int,
+	ms:                int,
+	status:            int,
+	times:             int,
+	count:             int,
+	max_depth:         int,
+	max_bytes:         int,
+	quality:           int,
+	min_bytes:         int,
+	tab_index:         int,
+	dx:                f64,
+	dy:                f64,
+	expires:           f64,
+	accept:            bool,
+	has_accept:        bool,
+	has_prompt_text:   bool,
+	interactive_only:  bool,
+	exact:             bool,
+	negate:            bool,
+	has_count:         bool,
+	http_only:         bool,
+	secure:            bool,
+	has_expires:       bool,
+	has_tab_index:     bool,
+	latest:            bool,
+	passthrough:       bool,
 }
 
 recorded_step_clone :: proc(src: Recorded_Step, allocator: mem.Allocator) -> Recorded_Step {
+	cloned_headers: [][2]string
+	if len(src.headers) > 0 {
+		if hs, err := make([][2]string, len(src.headers), allocator); err == .None {
+			for h, i in src.headers {
+				hs[i][0] = clone_str(h[0], allocator)
+				hs[i][1] = clone_str(h[1], allocator)
+			}
+			cloned_headers = hs
+		}
+	}
+	cloned_files: []string
+	if len(src.files) > 0 {
+		if fs, err := make([]string, len(src.files), allocator); err == .None {
+			for f, i in src.files {
+				fs[i] = clone_str(f, allocator)
+			}
+			cloned_files = fs
+		}
+	}
 	return Recorded_Step{
-		action        = clone_str(src.action, allocator),
-		url           = clone_str(src.url, allocator),
-		selector      = clone_str(src.selector, allocator),
-		target        = clone_str(src.target, allocator),
-		value         = clone_str(src.value, allocator),
-		text          = clone_str(src.text, allocator),
-		key           = clone_str(src.key, allocator),
-		preset        = clone_str(src.preset, allocator),
-		method        = clone_str(src.method, allocator),
-		content_type  = clone_str(src.content_type, allocator),
-		body          = clone_str(src.body, allocator),
-		body_json     = clone_str(src.body_json, allocator),
-		fail_reason   = clone_str(src.fail_reason, allocator),
-		expect_assert = clone_str(src.expect_assert, allocator),
-		attr          = clone_str(src.attr, allocator),
-		prop          = clone_str(src.prop, allocator),
-		contains      = clone_str(src.contains, allocator),
-		expr          = clone_str(src.expr, allocator),
-		axis          = clone_str(src.axis, allocator),
-		state         = clone_str(src.state, allocator),
-		wait_until    = clone_str(src.wait_until, allocator),
-		width         = src.width,
-		height        = src.height,
-		delay_ms      = src.delay_ms,
-		ms            = src.ms,
-		status        = src.status,
-		times         = src.times,
-		timeout_ms    = src.timeout_ms,
-		count         = src.count,
-		has_count     = src.has_count,
-		exact         = src.exact,
-		negate        = src.negate,
-		passthrough   = src.passthrough,
+		action            = clone_str(src.action, allocator),
+		name              = clone_str(src.name, allocator),
+		url               = clone_str(src.url, allocator),
+		selector          = clone_str(src.selector, allocator),
+		target            = clone_str(src.target, allocator),
+		value             = clone_str(src.value, allocator),
+		text              = clone_str(src.text, allocator),
+		key               = clone_str(src.key, allocator),
+		preset            = clone_str(src.preset, allocator),
+		color_scheme      = clone_str(src.color_scheme, allocator),
+		reduced_motion    = clone_str(src.reduced_motion, allocator),
+		expr              = clone_str(src.expr, allocator),
+		out               = clone_str(src.out, allocator),
+		mode              = clone_str(src.mode, allocator),
+		format            = clone_str(src.format, allocator),
+		wait_until        = clone_str(src.wait_until, allocator),
+		state             = clone_str(src.state, allocator),
+		attr              = clone_str(src.attr, allocator),
+		prop              = clone_str(src.prop, allocator),
+		contains          = clone_str(src.contains, allocator),
+		axis              = clone_str(src.axis, allocator),
+		prompt_text       = clone_str(src.prompt_text, allocator),
+		scope             = clone_str(src.scope, allocator),
+		domain            = clone_str(src.domain, allocator),
+		cookie_path       = clone_str(src.cookie_path, allocator),
+		same_site         = clone_str(src.same_site, allocator),
+		storage_kind      = clone_str(src.storage_kind, allocator),
+		filename_contains = clone_str(src.filename_contains, allocator),
+		url_contains      = clone_str(src.url_contains, allocator),
+		title_contains    = clone_str(src.title_contains, allocator),
+		method            = clone_str(src.method, allocator),
+		content_type      = clone_str(src.content_type, allocator),
+		body              = clone_str(src.body, allocator),
+		body_json         = clone_str(src.body_json, allocator),
+		body_file         = clone_str(src.body_file, allocator),
+		fail_reason       = clone_str(src.fail_reason, allocator),
+		expect_assert     = clone_str(src.expect_assert, allocator),
+		headers           = cloned_headers,
+		files             = cloned_files,
+		width             = src.width,
+		height            = src.height,
+		timeout_ms        = src.timeout_ms,
+		delay_ms          = src.delay_ms,
+		ms                = src.ms,
+		status            = src.status,
+		times             = src.times,
+		count             = src.count,
+		max_depth         = src.max_depth,
+		max_bytes         = src.max_bytes,
+		quality           = src.quality,
+		min_bytes         = src.min_bytes,
+		tab_index         = src.tab_index,
+		dx                = src.dx,
+		dy                = src.dy,
+		expires           = src.expires,
+		accept            = src.accept,
+		has_accept        = src.has_accept,
+		has_prompt_text   = src.has_prompt_text,
+		interactive_only  = src.interactive_only,
+		exact             = src.exact,
+		negate            = src.negate,
+		has_count         = src.has_count,
+		http_only         = src.http_only,
+		secure            = src.secure,
+		has_expires       = src.has_expires,
+		has_tab_index     = src.has_tab_index,
+		latest            = src.latest,
+		passthrough       = src.passthrough,
 	}
 }
 
@@ -359,6 +448,7 @@ recorded_step_destroy :: proc(st: ^Recorded_Step, allocator: mem.Allocator) {
 		return
 	}
 	delete(st.action, allocator)
+	delete(st.name, allocator)
 	delete(st.url, allocator)
 	delete(st.selector, allocator)
 	delete(st.target, allocator)
@@ -366,19 +456,43 @@ recorded_step_destroy :: proc(st: ^Recorded_Step, allocator: mem.Allocator) {
 	delete(st.text, allocator)
 	delete(st.key, allocator)
 	delete(st.preset, allocator)
+	delete(st.color_scheme, allocator)
+	delete(st.reduced_motion, allocator)
+	delete(st.expr, allocator)
+	delete(st.out, allocator)
+	delete(st.mode, allocator)
+	delete(st.format, allocator)
+	delete(st.wait_until, allocator)
+	delete(st.state, allocator)
+	delete(st.attr, allocator)
+	delete(st.prop, allocator)
+	delete(st.contains, allocator)
+	delete(st.axis, allocator)
+	delete(st.prompt_text, allocator)
+	delete(st.scope, allocator)
+	delete(st.domain, allocator)
+	delete(st.cookie_path, allocator)
+	delete(st.same_site, allocator)
+	delete(st.storage_kind, allocator)
+	delete(st.filename_contains, allocator)
+	delete(st.url_contains, allocator)
+	delete(st.title_contains, allocator)
 	delete(st.method, allocator)
 	delete(st.content_type, allocator)
 	delete(st.body, allocator)
 	delete(st.body_json, allocator)
+	delete(st.body_file, allocator)
 	delete(st.fail_reason, allocator)
 	delete(st.expect_assert, allocator)
-	delete(st.attr, allocator)
-	delete(st.prop, allocator)
-	delete(st.contains, allocator)
-	delete(st.expr, allocator)
-	delete(st.axis, allocator)
-	delete(st.state, allocator)
-	delete(st.wait_until, allocator)
+	for h in st.headers {
+		delete(h[0], allocator)
+		delete(h[1], allocator)
+	}
+	delete(st.headers, allocator)
+	for f in st.files {
+		delete(f, allocator)
+	}
+	delete(st.files, allocator)
 	st^ = {}
 }
 

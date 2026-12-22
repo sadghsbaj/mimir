@@ -134,7 +134,7 @@ JS_IS_WHITE_SCREEN :: `(() => {
 	return '1';
 })()`
 
-// JS snippet that returns `"1"` if body/html is scroll-locked or inert WITHOUT any visible modal/overlay.
+// JS snippet that returns `"1"` if body/html is scroll-locked or inert WITHOUT any visible modal/overlay or app-shell scroller.
 @(private = "file")
 JS_IS_STUCK_SCROLL_LOCK :: `(() => {
 	const html = document.documentElement;
@@ -142,14 +142,15 @@ JS_IS_STUCK_SCROLL_LOCK :: `(() => {
 	if (!html || !body) return '0';
 	const bcs = getComputedStyle(body);
 	const hcs = getComputedStyle(html);
-	const locked =
-		bcs.overflowY === 'hidden' ||
-		hcs.overflowY === 'hidden' ||
-		bcs.position === 'fixed' ||
+	const interactionBlocked =
 		bcs.pointerEvents === 'none' ||
 		body.inert === true ||
 		body.hasAttribute('inert');
-	if (!locked) return '0';
+	const scrollLocked =
+		bcs.overflowY === 'hidden' ||
+		hcs.overflowY === 'hidden' ||
+		bcs.position === 'fixed';
+	if (!interactionBlocked && !scrollLocked) return '0';
 
 	const isVis = (el) => {
 		if (!el) return false;
@@ -163,16 +164,35 @@ JS_IS_STUCK_SCROLL_LOCK :: `(() => {
 		if (isVis(modals[i])) return '0';
 	}
 	const vpArea = Math.max(1, window.innerWidth * window.innerHeight);
-	const all = document.body.querySelectorAll('*');
-	for (let i = 0; i < all.length && i < 500; i++) {
-		const el = all[i];
+	const isOverlayOrAppShell = (el) => {
+		if (!el || el.nodeType !== 1) return false;
 		const cs = getComputedStyle(el);
-		if (cs.position !== 'fixed') continue;
-		if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) continue;
-		const z = parseInt(cs.zIndex || '0', 10);
-		if (!Number.isFinite(z) || z < 10) continue;
+		if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) return false;
 		const r = el.getBoundingClientRect();
-		if (r.width * r.height > vpArea * 0.25) return '0';
+		if (r.width * r.height <= vpArea * 0.25) return false;
+		if (cs.position === 'fixed') {
+			const z = parseInt(cs.zIndex || '0', 10);
+			if (Number.isFinite(z) && z >= 10) return true;
+		}
+		if (!interactionBlocked && (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && el.scrollHeight > el.clientHeight) {
+			return true;
+		}
+		return false;
+	};
+	// Always inspect direct children of <body> and their first-level children before the 500-node cap
+	// so portaled drawers/modals appended at the end of <body> are never missed.
+	const bodyKids = body.children;
+	for (let i = 0; i < bodyKids.length; i++) {
+		const child = bodyKids[i];
+		if (isOverlayOrAppShell(child)) return '0';
+		const grandKids = child.children;
+		for (let j = 0; j < grandKids.length; j++) {
+			if (isOverlayOrAppShell(grandKids[j])) return '0';
+		}
+	}
+	const all = body.querySelectorAll('*');
+	for (let i = 0; i < all.length && i < 500; i++) {
+		if (isOverlayOrAppShell(all[i])) return '0';
 	}
 	return '1';
 })()`
@@ -308,32 +328,6 @@ oracle_check :: proc(
 		}, true
 	}
 
-	for ce in con {
-		if ce.level != "error" {
-			continue
-		}
-		if runner.is_console_entry_ignored(ce, oc.ignore_console_errors, oc.ignore_network_urls) {
-			continue
-		}
-		// Suppress Chrome's mirrored Log.entryAdded(source="network") line for chaos-injected 503s!
-		if net_fault_is_injected_503_console(oc.net_interceptor, ce) {
-			continue
-		}
-		// Suppress Chrome's mirrored Log.entryAdded(source="network") for 4xx responses (only 5xx fails X9481;
-		// app-level console.error still has source != "network").
-		if ce.source == "network" && (strings.contains(ce.text, "status of 4") || strings.contains(ce.text, "net::ERR_BLOCKED_BY_CLIENT")) {
-			continue
-		}
-		det := fmt.aprintf("console.error: %s", ce.text, allocator = allocator)
-		return Oracle_Hit{
-			code      = clone_str(DIAG_X_CHAOS_EXCEPTION, allocator),
-			severity  = clone_str("error", allocator),
-			detail    = det,
-			url       = clone_str(page_url, allocator),
-			allocator = allocator,
-		}, true
-	}
-
 	for ne in net_errs {
 		if ne.status < 500 {
 			continue
@@ -347,6 +341,36 @@ oracle_check :: proc(
 		det := fmt.aprintf("server 5xx: %s %s status=%d", ne.method, ne.url, ne.status, allocator = allocator)
 		return Oracle_Hit{
 			code      = clone_str(DIAG_X_CHAOS_SERVER_5XX, allocator),
+			severity  = clone_str("error", allocator),
+			detail    = det,
+			url       = clone_str(page_url, allocator),
+			allocator = allocator,
+		}, true
+	}
+
+	for ce in con {
+		if ce.level != "error" {
+			continue
+		}
+		if runner.is_console_entry_ignored(ce, oc.ignore_console_errors, oc.ignore_network_urls) {
+			continue
+		}
+		// Suppress Chrome's mirrored Log.entryAdded(source="network") line for chaos-injected 503s!
+		if net_fault_is_injected_503_console(oc.net_interceptor, ce) {
+			continue
+		}
+		// Suppress Chrome's mirrored Log.entryAdded(source="network") for 4xx/5xx responses and blocked requests:
+		// 5xx responses are routed exclusively through X9481 (respecting injected-503 suppression and ignore_network_urls);
+		// app-level console.error still has source != "network".
+		if ce.source == "network" &&
+		   (strings.contains(ce.text, "status of 4") ||
+		    strings.contains(ce.text, "status of 5") ||
+		    strings.contains(ce.text, "net::ERR_BLOCKED_BY_CLIENT")) {
+			continue
+		}
+		det := fmt.aprintf("console.error: %s", ce.text, allocator = allocator)
+		return Oracle_Hit{
+			code      = clone_str(DIAG_X_CHAOS_EXCEPTION, allocator),
 			severity  = clone_str("error", allocator),
 			detail    = det,
 			url       = clone_str(page_url, allocator),
@@ -376,24 +400,26 @@ oracle_check :: proc(
 		}
 	}
 
-	// 4. White-screen collapse (`X9484`) — ONLY if baseline had content + persists after 300ms settle!
-	if oc.baseline.captured && oc.baseline.had_content {
+	// 4. White-screen collapse (`X9484`) — ONLY if baseline had content + no held chaos requests + persists after 300ms settle!
+	if oc.baseline.captured && oc.baseline.had_content && !net_fault_has_held_requests(oc.net_interceptor) {
 		if v1, err1 := driver.eval_string(s, JS_IS_WHITE_SCREEN, allocator, 2000); err1 == .None {
 			blank1 := (v1 == "1")
 			delete(v1, allocator)
 			if blank1 {
 				time.sleep(300 * time.Millisecond)
-				if v2, err2 := driver.eval_string(s, JS_IS_WHITE_SCREEN, allocator, 2000); err2 == .None {
-					blank2 := (v2 == "1")
-					delete(v2, allocator)
-					if blank2 {
-						return Oracle_Hit{
-							code      = clone_str(DIAG_X_CHAOS_WHITE_SCREEN, allocator),
-							severity  = clone_str("error", allocator),
-							detail    = clone_str("white-screen collapse: previously rendered page became empty", allocator),
-							url       = clone_str(page_url, allocator),
-							allocator = allocator,
-						}, true
+				if !net_fault_has_held_requests(oc.net_interceptor) {
+					if v2, err2 := driver.eval_string(s, JS_IS_WHITE_SCREEN, allocator, 2000); err2 == .None {
+						blank2 := (v2 == "1")
+						delete(v2, allocator)
+						if blank2 {
+							return Oracle_Hit{
+								code      = clone_str(DIAG_X_CHAOS_WHITE_SCREEN, allocator),
+								severity  = clone_str("error", allocator),
+								detail    = clone_str("white-screen collapse: previously rendered page became empty", allocator),
+								url       = clone_str(page_url, allocator),
+								allocator = allocator,
+							}, true
+						}
 					}
 				}
 			}

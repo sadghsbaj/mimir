@@ -11,11 +11,15 @@ import json "../../json"
 import cdp "mimir_browser:cdp"
 import driver "mimir_browser:driver"
 
-BUILTIN_EXPLORER_IGNORE_SELECTORS :: [5]string{
+BUILTIN_EXPLORER_IGNORE_SELECTORS :: [9]string{
 	"[data-destructive]",
 	"[data-chaos-ignore]",
-	"a[href*='logout']",
-	"a[href*='signout']",
+	"a[href*='logout' i]",
+	"a[href*='signout' i]",
+	"a[href*='log-out' i]",
+	"a[href*='sign-out' i]",
+	"a[href^='mailto:' i]",
+	"a[href^='tel:' i]",
 	"button[type='reset']",
 }
 
@@ -102,6 +106,7 @@ weighted_pick_index :: proc "contextless" (weights: []f64, r: ^Rng) -> int {
 Explorer_Control_Info :: struct {
 	skip:              bool,
 	portable_selector: string,
+	fallback_selector: string,
 	kind:              string, // "click", "textbox", "checkbox", "select"
 	select_value:      string,
 	can_dblclick:      bool,
@@ -115,17 +120,19 @@ explorer_control_info_destroy :: proc(ci: ^Explorer_Control_Info) {
 	}
 	a := ci.allocator
 	delete(ci.portable_selector, a)
+	delete(ci.fallback_selector, a)
 	delete(ci.kind, a)
 	delete(ci.select_value, a)
 	ci^ = {}
 }
 
 // Single JS inspector on a resolved DOM node:
-// 1. Enforces built-in + user ignore_selectors and same-origin link guard.
-// 2. Synthesizes portable selector in priority: testid > #id > role=R[name="N"] > CSS path.
+// 1. Enforces built-in + user ignore_selectors, destructive/auth heuristics, and same-origin link guard.
+// 2. Synthesizes unique portable selector in priority: testid > #id > role=R[name="N"] > unique CSS path,
+//    plus always computes a unique nth-of-type `fallback_selector`.
 // 3. Classifies control kind and double-click eligibility.
 @(private = "file")
-JS_INSPECT_CONTROL :: `function(ignoreSels, allowedOrigin, testidAttr, axRole, axName) {
+JS_INSPECT_CONTROL :: `function(ignoreSels, allowedOrigin, testidAttr, axRole, axName, roleNameUnique) {
 	const el = this;
 	if (!el || !el.tagName || el.disabled || el.getAttribute('aria-disabled') === 'true') {
 		return { skip: true };
@@ -138,9 +145,13 @@ JS_INSPECT_CONTROL :: `function(ignoreSels, allowedOrigin, testidAttr, axRole, a
 		}
 	}
 	const anchor = el.closest('a[href]');
-	if (anchor && allowedOrigin) {
-		const rawHref = anchor.getAttribute('href') || '';
-		if (rawHref && !rawHref.startsWith('#') && !rawHref.startsWith('javascript:')) {
+	if (anchor) {
+		const rawHref = (anchor.getAttribute('href') || '').trim();
+		const lowerHref = rawHref.toLowerCase();
+		if (lowerHref.startsWith('mailto:') || lowerHref.startsWith('tel:')) {
+			return { skip: true };
+		}
+		if (allowedOrigin && rawHref && !rawHref.startsWith('#') && !lowerHref.startsWith('javascript:')) {
 			try {
 				const u = new URL(anchor.href, window.location.href);
 				if ((u.protocol === 'http:' || u.protocol === 'https:') && u.origin.toLowerCase() !== allowedOrigin.toLowerCase()) {
@@ -153,6 +164,22 @@ JS_INSPECT_CONTROL :: `function(ignoreSels, allowedOrigin, testidAttr, axRole, a
 	const tag = el.tagName.toLowerCase();
 	const typeAttr = (el.getAttribute('type') || '').toLowerCase();
 	const roleAttr = (el.getAttribute('role') || axRole || '').toLowerCase();
+
+	// Case-insensitive destructive/auth action heuristics on buttons & links.
+	const isBtnOrLink = tag === 'button' || tag === 'a' || roleAttr === 'button' || roleAttr === 'link' ||
+		(tag === 'input' && (typeAttr === 'submit' || typeAttr === 'button'));
+	if (isBtnOrLink) {
+		const labelText = [
+			axName || '',
+			el.getAttribute('aria-label') || '',
+			el.getAttribute('title') || '',
+			el.innerText || el.textContent || '',
+			anchor ? (anchor.getAttribute('href') || '') : '',
+		].join(' ');
+		if (/\b(log\s*-?\s*out|sign\s*-?\s*out|delete\s+(my\s+)?account|close\s+account|deactivate\s+account)\b/i.test(labelText)) {
+			return { skip: true };
+		}
+	}
 
 	let kind = 'click';
 	let selectVal = '';
@@ -177,30 +204,19 @@ JS_INSPECT_CONTROL :: `function(ignoreSels, allowedOrigin, testidAttr, axRole, a
 	const canDbl = !isToggle && !el.closest('[data-chaos-no-dblclick]') &&
 		(tag === 'button' || roleAttr === 'button' || (tag === 'input' && (typeAttr === 'submit' || typeAttr === 'button')));
 
-	// Portable selector synthesis: testid > #id > role=R[name="N"] > CSS path
-	let selector = '';
-	const tidAttr = testidAttr || 'data-testid';
-	const tid = el.getAttribute(tidAttr);
-	if (tid && tid.trim().length > 0 && !tid.includes('"') && !tid.includes('\n')) {
-		selector = 'testid=' + tid.trim();
-	} else if (el.id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(el.id)) {
-		try {
-			if (document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
-				selector = '#' + el.id;
-			}
-		} catch (_) {}
-	}
-	if (!selector && axRole && axName && axName.length > 0 && axName.length <= 60 && !axName.includes('"') && !axName.includes('\n')) {
-		selector = 'role=' + axRole + '[name="' + axName + '"]';
-	}
-	if (!selector) {
+	// Always compute a unique CSS nth-of-type fallback path anchored at a unique #id or body.
+	const computeCssPath = (node) => {
 		const parts = [];
-		let cur = el;
-		for (let d = 0; cur && cur.nodeType === 1 && cur !== document.body && d < 6; d++) {
+		let cur = node;
+		for (let d = 0; cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement && d < 32; d++) {
 			const ctag = cur.tagName.toLowerCase();
 			if (cur.id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(cur.id)) {
-				parts.unshift('#' + cur.id);
-				break;
+				try {
+					if (document.querySelectorAll('#' + CSS.escape(cur.id)).length === 1) {
+						parts.unshift('#' + cur.id);
+						return parts.join(' > ');
+					}
+				} catch (_) {}
 			}
 			let nth = 1;
 			let sib = cur.previousElementSibling;
@@ -211,12 +227,85 @@ JS_INSPECT_CONTROL :: `function(ignoreSels, allowedOrigin, testidAttr, axRole, a
 			parts.unshift(ctag + ':nth-of-type(' + nth + ')');
 			cur = cur.parentElement;
 		}
-		selector = parts.join(' > ') || tag;
+		if (cur === document.body) {
+			parts.unshift('body');
+		}
+		return parts.join(' > ') || tag;
+	};
+	const fallbackSelector = computeCssPath(el);
+
+	const normName = (s) => (s || '').replace(/\s+/g, ' ').trim();
+	const getAccName = (n) => {
+		const al = n.getAttribute('aria-label');
+		if (al) return normName(al);
+		const nt = n.tagName.toLowerCase();
+		if (nt === 'input' && (n.type === 'submit' || n.type === 'button' || n.type === 'reset')) {
+			return normName(n.value);
+		}
+		return normName(n.innerText || n.textContent || n.getAttribute('title') || n.getAttribute('placeholder') || '');
+	};
+	const isUniqueRoleName = (role, name) => {
+		const want = normName(name);
+		if (!want) return false;
+		const roleSelMap = {
+			button: 'button,input[type="button"],input[type="submit"],input[type="reset"],[role="button"]',
+			link: 'a[href],[role="link"]',
+			textbox: 'input:not([type]),input[type="text"],input[type="email"],input[type="search"],input[type="url"],input[type="tel"],input[type="password"],textarea,[role="textbox"]',
+			checkbox: 'input[type="checkbox"],[role="checkbox"]',
+			radio: 'input[type="radio"],[role="radio"]',
+			combobox: 'select,[role="combobox"]',
+			switch: '[role="switch"]',
+			tab: '[role="tab"]',
+			menuitem: '[role="menuitem"]',
+		};
+		const q = roleSelMap[role.toLowerCase()] || ('[role="' + CSS.escape(role) + '"]');
+		let matches = 0;
+		try {
+			const nodes = document.querySelectorAll(q);
+			for (let i = 0; i < nodes.length; i++) {
+				if (getAccName(nodes[i]) === want) {
+					matches++;
+					if (matches > 1) return false;
+				}
+			}
+		} catch (_) {
+			return false;
+		}
+		return matches === 1;
+	};
+
+	// Portable selector synthesis: unique testid > unique #id > unique role=R[name="N"] > unique CSS path
+	let selector = '';
+	const tidAttr = testidAttr || 'data-testid';
+	const tid = el.getAttribute(tidAttr);
+	if (tid && tid.trim().length > 0 && !tid.includes('"') && !tid.includes('\\') && !tid.includes('\n') && !tid.includes('\r')) {
+		const trimmedTid = tid.trim();
+		try {
+			if (document.querySelectorAll('[' + tidAttr + '="' + CSS.escape(trimmedTid) + '"]').length === 1) {
+				selector = 'testid=' + trimmedTid;
+			}
+		} catch (_) {}
+	}
+	if (!selector && el.id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(el.id)) {
+		try {
+			if (document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) {
+				selector = '#' + el.id;
+			}
+		} catch (_) {}
+	}
+	if (!selector && roleNameUnique && axRole && axName && axName.length > 0 && axName.length <= 60 &&
+		!axName.includes('"') && !axName.includes('\\') && !axName.includes('\n') && !axName.includes('\r') &&
+		isUniqueRoleName(axRole, axName)) {
+		selector = 'role=' + axRole + '[name="' + axName + '"]';
+	}
+	if (!selector) {
+		selector = fallbackSelector;
 	}
 
 	return {
 		skip: false,
 		selector: selector,
+		fallback_selector: fallbackSelector,
 		kind: kind,
 		select_value: selectVal,
 		can_dblclick: canDbl
@@ -229,6 +318,7 @@ inspect_ref_control :: proc(
 	ref_id: string,
 	ax_role: string,
 	ax_name: string,
+	role_name_unique: bool,
 	ignore_selectors: []string,
 	allowed_origin: string,
 	testid_attr: string,
@@ -283,6 +373,10 @@ inspect_ref_control :: proc(
 	cdp.jw_begin_object(&w)
 	cdp.jw_kv_string(&w, "value", ax_name)
 	cdp.jw_end_object(&w)
+	// arg 5: roleNameUnique
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_bool(&w, "value", role_name_unique)
+	cdp.jw_end_object(&w)
 	cdp.jw_end_array(&w)
 	cdp.jw_kv_bool(&w, "returnByValue", true)
 	cdp.jw_end_object(&w)
@@ -316,12 +410,14 @@ inspect_ref_control :: proc(
 		return Explorer_Control_Info{skip = true, allocator = allocator}, true
 	}
 	sel, _ := json.object_get_string(vobj, "selector")
+	fallback_sel, _ := json.object_get_string(vobj, "fallback_selector")
 	kind, _ := json.object_get_string(vobj, "kind")
 	sval, _ := json.object_get_string(vobj, "select_value")
 	can_dbl, _ := json.object_get_bool(vobj, "can_dblclick")
 	return Explorer_Control_Info{
 		skip              = false,
 		portable_selector = clone_str(sel, allocator),
+		fallback_selector = clone_str(fallback_sel, allocator),
 		kind              = clone_str(kind, allocator),
 		select_value      = clone_str(sval, allocator),
 		can_dblclick      = can_dbl,
@@ -444,7 +540,16 @@ run_explorer_chaos :: proc(
 	}
 
 	allowed_origin := extract_url_origin(start_url)
-	net_mode := Net_Fault_Mode.Race if (.Network_Race in eff.profiles) else Net_Fault_Mode.Same_Origin_Only
+	has_race := .Network_Race in eff.profiles
+	has_503 := .Network_503 in eff.profiles
+	net_mode := Net_Fault_Mode.Same_Origin_Only
+	if has_race && has_503 {
+		net_mode = .Race_And_503
+	} else if has_race {
+		net_mode = .Race
+	} else if has_503 {
+		net_mode = .Fault_503
+	}
 	ic := net_fault_create(net_mode, eff.seed, eff.network_hold_ms, eff.network_503_rate, allowed_origin, eff.ignore_network_urls, allocator)
 
 	oracle_init_session(sess, allocator)
@@ -524,12 +629,27 @@ run_explorer_chaos :: proc(
 	hit_step := -1
 	steps_executed := 1
 	interrupt_counter := 0
+	warnings, _ := make([dynamic]Chaos_Finding, 0, 4, allocator)
 
 	// Check initial load for hard oracle failures.
-	if h, ok := oracle_check(&oc, {}, allocator); ok && h.severity == "error" {
-		found_hit = h
-		has_finding = true
-		hit_step = 0
+	if h, ok := oracle_check(&oc, {}, allocator); ok {
+		if h.severity == "error" {
+			found_hit = h
+			has_finding = true
+			hit_step = 0
+		} else {
+			_, _ = append(&warnings, Chaos_Finding{
+				code       = h.code,
+				severity   = h.severity,
+				profile    = clone_str("explore", allocator),
+				scenario   = clone_str(start_url, allocator),
+				seed       = eff.seed,
+				step_index = 0,
+				url        = h.url,
+				detail     = h.detail,
+				allocator  = allocator,
+			})
+		}
 	}
 
 	for step_num := 1; !has_finding && step_num <= eff.max_steps; step_num += 1 {
@@ -609,6 +729,11 @@ run_explorer_chaos :: proc(
 			delete(defer_url, allocator)
 			// Try reloading once if no interactive controls visible.
 			_ = driver.goto(sess, start_url, .Load, eff.navigation_timeout_ms)
+			_, _ = append(&recorded, Recorded_Step{
+				action = clone_str("goto", allocator),
+				url    = clone_str(start_url, allocator),
+			})
+			steps_executed += 1
 			continue
 		}
 
@@ -667,34 +792,57 @@ run_explorer_chaos :: proc(
 				}
 			}
 
+			// Check whether chosen (role, name) is unique among all discovered interactive refs.
+			rn_count := 0
+			for other in refs {
+				if other.role == chosen.role && other.name == chosen.name {
+					rn_count += 1
+				}
+			}
+			role_name_unique := (rn_count == 1)
+
 			cinfo, ci_ok := inspect_ref_control(
 				sess,
 				chosen.ref_id,
 				chosen.role,
 				chosen.name,
+				role_name_unique,
 				eff.ignore_selectors,
 				allowed_origin,
 				eff.testid_attr,
 				allocator,
 			)
-			if !ci_ok || cinfo.skip || len(cinfo.portable_selector) == 0 {
+			if !ci_ok || cinfo.skip || (len(cinfo.portable_selector) == 0 && len(cinfo.fallback_selector) == 0) {
 				explorer_control_info_destroy(&cinfo)
 				continue
 			}
 
+			has_alt := len(cinfo.fallback_selector) > 0 && cinfo.fallback_selector != cinfo.portable_selector
 			act_err := driver.Driver_Error.None
+			used_sel := ""
 			switch cinfo.kind {
 			case "textbox":
 				val_idx := rng_intn(&rng, len(edge_inputs)) if (.Input_Edge in eff.profiles) else 0
 				val := edge_inputs[val_idx]
 				act_err = driver.fill(sess, cinfo.portable_selector, val, 2000)
+				if act_err == .None {
+					used_sel = cinfo.portable_selector
+				} else if has_alt {
+					act_err = driver.fill(sess, cinfo.fallback_selector, val, 1500)
+					if act_err == .None {
+						used_sel = cinfo.fallback_selector
+					}
+				}
 				if act_err != .None {
 					act_err = driver.fill(sess, chosen.ref_id, val, 1500)
+					if act_err == .None {
+						used_sel = chosen.ref_id
+					}
 				}
 				if act_err == .None {
 					_, _ = append(&recorded, Recorded_Step{
 						action   = clone_str("fill", allocator),
-						selector = clone_str(cinfo.portable_selector, allocator),
+						selector = clone_str(used_sel, allocator),
 						value    = clone_str(val, allocator),
 					})
 					check_ov = true
@@ -704,9 +852,23 @@ run_explorer_chaos :: proc(
 				if len(cinfo.select_value) > 0 {
 					act_err = driver.select_option(sess, cinfo.portable_selector, cinfo.select_value, 2000)
 					if act_err == .None {
+						used_sel = cinfo.portable_selector
+					} else if has_alt {
+						act_err = driver.select_option(sess, cinfo.fallback_selector, cinfo.select_value, 1500)
+						if act_err == .None {
+							used_sel = cinfo.fallback_selector
+						}
+					}
+					if act_err != .None {
+						act_err = driver.select_option(sess, chosen.ref_id, cinfo.select_value, 1500)
+						if act_err == .None {
+							used_sel = chosen.ref_id
+						}
+					}
+					if act_err == .None {
 						_, _ = append(&recorded, Recorded_Step{
 							action   = clone_str("select", allocator),
-							selector = clone_str(cinfo.portable_selector, allocator),
+							selector = clone_str(used_sel, allocator),
 							value    = clone_str(cinfo.select_value, allocator),
 						})
 						acted = true
@@ -714,13 +876,24 @@ run_explorer_chaos :: proc(
 				}
 			case "checkbox":
 				act_err = driver.click(sess, cinfo.portable_selector, 2000)
+				if act_err == .None {
+					used_sel = cinfo.portable_selector
+				} else if has_alt {
+					act_err = driver.click(sess, cinfo.fallback_selector, 1500)
+					if act_err == .None {
+						used_sel = cinfo.fallback_selector
+					}
+				}
 				if act_err != .None {
 					act_err = driver.click(sess, chosen.ref_id, 1500)
+					if act_err == .None {
+						used_sel = chosen.ref_id
+					}
 				}
 				if act_err == .None {
 					_, _ = append(&recorded, Recorded_Step{
 						action   = clone_str("click", allocator),
-						selector = clone_str(cinfo.portable_selector, allocator),
+						selector = clone_str(used_sel, allocator),
 					})
 					acted = true
 				}
@@ -729,26 +902,48 @@ run_explorer_chaos :: proc(
 				if do_dbl {
 					_, _, dup_seq = cdp.session_telemetry_seqs(sess.cdp, sess.session_id)
 					act_err = driver.dblclick(sess, cinfo.portable_selector, 2000)
+					if act_err == .None {
+						used_sel = cinfo.portable_selector
+					} else if has_alt {
+						act_err = driver.dblclick(sess, cinfo.fallback_selector, 1500)
+						if act_err == .None {
+							used_sel = cinfo.fallback_selector
+						}
+					}
 					if act_err != .None {
 						act_err = driver.dblclick(sess, chosen.ref_id, 1500)
+						if act_err == .None {
+							used_sel = chosen.ref_id
+						}
 					}
 					if act_err == .None {
 						_, _ = append(&recorded, Recorded_Step{
 							action   = clone_str("dblclick", allocator),
-							selector = clone_str(cinfo.portable_selector, allocator),
+							selector = clone_str(used_sel, allocator),
 						})
 						check_dup = true
 						acted = true
 					}
 				} else {
 					act_err = driver.click(sess, cinfo.portable_selector, 2000)
+					if act_err == .None {
+						used_sel = cinfo.portable_selector
+					} else if has_alt {
+						act_err = driver.click(sess, cinfo.fallback_selector, 1500)
+						if act_err == .None {
+							used_sel = cinfo.fallback_selector
+						}
+					}
 					if act_err != .None {
 						act_err = driver.click(sess, chosen.ref_id, 1500)
+						if act_err == .None {
+							used_sel = chosen.ref_id
+						}
 					}
 					if act_err == .None {
 						_, _ = append(&recorded, Recorded_Step{
 							action   = clone_str("click", allocator),
-							selector = clone_str(cinfo.portable_selector, allocator),
+							selector = clone_str(used_sel, allocator),
 						})
 						acted = true
 					}
@@ -786,11 +981,25 @@ run_explorer_chaos :: proc(
 				hit_step = step_num
 				break
 			}
-			oracle_hit_destroy(&h)
+			_, _ = append(&warnings, Chaos_Finding{
+				code       = h.code,
+				severity   = h.severity,
+				profile    = clone_str("explore", allocator),
+				scenario   = clone_str(start_url, allocator),
+				seed       = eff.seed,
+				step_index = step_num,
+				url        = h.url,
+				detail     = h.detail,
+				allocator  = allocator,
+			})
 		}
 	}
 
 	states_discovered := len(visited_states)
+	net_faults: []Chaos_Fault
+	if has_finding && ic != nil {
+		net_faults = net_fault_clone_logged_faults(ic, allocator)
+	}
 
 	// Tear down explore session cleanly BEFORE shrinking (so shrinker opens fresh isolated BrowserContexts!).
 	oracle_context_destroy(&oc)
@@ -811,14 +1020,43 @@ run_explorer_chaos :: proc(
 			steps_executed    = steps_executed,
 			states_discovered = states_discovered,
 			duration_ms       = f64(time.tick_since(t0)) / f64(time.Millisecond),
+			warnings          = warnings[:],
 			allocator         = allocator,
 		}
 	}
 
-	// Shrink recorded steps (pins step 0 goto + final step, ddmin middle) & export standard `.e2e.toml`!
-	orig_steps := len(recorded)
+	// Prepend any injected network fault mocks (503 / passthrough delay) so repro & shrinker reproduce network crashes.
+	repro_input, _ := make([dynamic]Recorded_Step, 0, len(net_faults) + len(recorded), allocator)
+	defer recorded_steps_destroy(repro_input[:], allocator)
+	for fl in net_faults {
+		if fl.kind == .Network_Delay && len(fl.url_pattern) > 0 {
+			_, _ = append(&repro_input, Recorded_Step{
+				action      = clone_str("mock", allocator),
+				url         = clone_str(fl.url_pattern, allocator),
+				method      = clone_str(fl.method, allocator),
+				delay_ms    = fl.delay_ms if fl.delay_ms > 0 else eff.network_hold_ms,
+				times       = 1,
+				passthrough = true,
+			})
+		} else if fl.kind == .Network_503 && len(fl.url_pattern) > 0 {
+			_, _ = append(&repro_input, Recorded_Step{
+				action    = clone_str("mock", allocator),
+				url       = clone_str(fl.url_pattern, allocator),
+				method    = clone_str(fl.method, allocator),
+				status    = 503,
+				body_json = clone_str(`{"error":"service_unavailable"}`, allocator),
+				times     = 1,
+			})
+		}
+	}
+	for rs in recorded {
+		_, _ = append(&repro_input, recorded_step_clone(rs, allocator))
+	}
+
+	// Shrink recorded steps (pins step 0 + final step, ddmin middle) & export standard `.e2e.toml`!
+	orig_steps := len(repro_input)
 	want_sig := make_oracle_signature(found_hit.code, found_hit.detail)
-	shrunk := shrink_explorer_steps(br, recorded[:], "", eff.viewport, want_sig, eff, allocator)
+	shrunk := shrink_explorer_steps(br, repro_input[:], "", eff.viewport, want_sig, eff, allocator)
 	defer recorded_steps_destroy(shrunk, allocator)
 
 	repro_toml := format_repro_toml(
@@ -832,6 +1070,8 @@ run_explorer_chaos :: proc(
 		len(shrunk),
 		shrunk,
 		allocator,
+		eff.ignore_console_errors,
+		eff.ignore_network_urls,
 	)
 	defer delete(repro_toml, allocator)
 
@@ -853,6 +1093,7 @@ run_explorer_chaos :: proc(
 		repro_path     = repro_path,
 		shrunk_steps   = len(shrunk),
 		original_steps = orig_steps,
+		faults         = net_faults,
 		allocator      = allocator,
 	}
 
@@ -866,6 +1107,7 @@ run_explorer_chaos :: proc(
 		states_discovered = states_discovered,
 		duration_ms       = f64(time.tick_since(t0)) / f64(time.Millisecond),
 		findings          = findings,
+		warnings          = warnings[:],
 		allocator         = allocator,
 	}
 }

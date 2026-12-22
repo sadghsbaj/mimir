@@ -15,6 +15,7 @@ Net_Fault_Mode :: enum u8 {
 	None = 0,
 	Race,
 	Fault_503,
+	Race_And_503,
 	Same_Origin_Only,
 }
 
@@ -350,6 +351,70 @@ net_fault_fetch_callback :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Even
 		send_continue_request(client, ev.session_id, ev.request_id, ic.allocator)
 		return
 
+	case .Race_And_503:
+		inject := false
+		cb: On_503_Injected_Proc = nil
+		cb_data: rawptr = nil
+		now_ns := time.tick_now()._nsec
+		sync.mutex_lock(&ic.mu)
+		ic.xhr_seen_count += 1
+		if ic.injected_503_count < ic.max_503_injections && len(ic.held) == 0 && rng_float01(&ic.rng) < ic.fail_503_rate {
+			inject = true
+			ic.injected_503_count += 1
+			_, _ = append(&ic.injected_503, Injected_503_Record{
+				network_id = clone_str(ev.network_id, ic.allocator),
+				url        = clone_str(ev.url, ic.allocator),
+			})
+			_, _ = append(&ic.faults_log, Chaos_Fault{
+				kind        = .Network_503,
+				url_pattern = clone_str(ev.url, ic.allocator),
+				method      = clone_str(ev.method, ic.allocator),
+				status      = 503,
+			})
+			cb = ic.on_503_injected
+			cb_data = ic.on_503_user_data
+			sync.mutex_unlock(&ic.mu)
+		} else {
+			hold_incoming, deadline_ns, reordered := reorder_decide_and_update(&ic.held, now_ns, ic.hold_ms)
+			if reordered {
+				ic.reordered_count += 1
+				for &h in ic.held {
+					if !h.logged_fault {
+						h.logged_fault = true
+						_, _ = append(&ic.faults_log, Chaos_Fault{
+							kind        = .Network_Delay,
+							url_pattern = clone_str(h.url, ic.allocator),
+							method      = clone_str(h.method, ic.allocator),
+							delay_ms    = ic.hold_ms,
+						})
+					}
+				}
+			}
+			if hold_incoming {
+				_, _ = append(&ic.held, Held_Request{
+					session_id    = clone_str(ev.session_id, ic.allocator),
+					request_id    = clone_str(ev.request_id, ic.allocator),
+					url           = clone_str(ev.url, ic.allocator),
+					method        = clone_str(ev.method, ic.allocator),
+					release_at_ns = deadline_ns,
+					held_since_ns = now_ns,
+				})
+				sync.mutex_unlock(&ic.mu)
+				return
+			}
+			sync.mutex_unlock(&ic.mu)
+		}
+
+		if inject {
+			send_fulfill_503(client, ev.session_id, ev.request_id, ic.allocator)
+			if cb != nil {
+				cb(cb_data)
+			}
+			return
+		}
+		send_continue_request(client, ev.session_id, ev.request_id, ic.allocator)
+		return
+
 	case .None, .Same_Origin_Only:
 		send_continue_request(client, ev.session_id, ev.request_id, ic.allocator)
 	}
@@ -396,8 +461,8 @@ net_fault_attach :: proc(ic: ^Net_Fault_Interceptor, s: ^driver.Session) {
 	delete(ic.session_id, ic.allocator)
 	ic.session_id = clone_str(s.session_id, ic.allocator)
 
-	// Start single lightweight 10ms release timer thread for `.Race` mode.
-	if ic.mode == .Race && ic.release_thread == nil {
+	// Start single lightweight 10ms release timer thread for `.Race` and `.Race_And_503` modes.
+	if (ic.mode == .Race || ic.mode == .Race_And_503) && ic.release_thread == nil {
 		sync.atomic_store_explicit(&ic.stop_flag, false, .Release)
 		th := thread.create(release_timer_thread_proc)
 		if th != nil {
@@ -410,8 +475,8 @@ net_fault_attach :: proc(ic: ^Net_Fault_Interceptor, s: ^driver.Session) {
 	// Register fallback hook on driver.Session so scenario mocks take precedence and `mock_clear` preserves Fetch!
 	driver.set_fetch_fallback_hook(s, net_fault_fetch_callback, ic)
 
-	// If scenario hasn't enabled Fetch yet, enable it directly now.
-	if s.mock_state == nil || !s.mock_state.fetch_active {
+	// If scenario hasn't enabled Fetch yet on this session, enable it directly now.
+	if s.mock_state == nil || !s.mock_state.fetch_active || s.mock_state.session_id != ic.session_id {
 		ic.direct_fetch_owned = true
 		cdp.set_fetch_handler(s.cdp, net_fault_fetch_callback, ic, s.session_id)
 		res, _ := cdp.call(
@@ -433,7 +498,7 @@ net_fault_detach :: proc(ic: ^Net_Fault_Interceptor, s: ^driver.Session) {
 	// 1. Stop new callbacks and wait for any in-flight Fetch callback to drain BEFORE stopping timer/freeing.
 	if s != nil {
 		driver.set_fetch_fallback_hook(s, nil, nil)
-		if ic.direct_fetch_owned && s.cdp != nil && (s.mock_state == nil || !s.mock_state.fetch_active) {
+		if ic.direct_fetch_owned && s.cdp != nil && (s.mock_state == nil || !s.mock_state.fetch_active || s.mock_state.session_id != ic.session_id) {
 			res, _ := cdp.call(s.cdp, ic.session_id, "Fetch.disable", "{}", 2000, ic.allocator)
 			cdp.call_result_destroy(&res)
 			cdp.set_fetch_handler(s.cdp, nil, nil, ic.session_id)
@@ -492,6 +557,17 @@ net_fault_destroy :: proc(ic: ^Net_Fault_Interceptor) {
 	free(ic, a)
 }
 
+// Check whether the interceptor currently holds any delayed requests (used to avoid false-positive white screens).
+@(require_results)
+net_fault_has_held_requests :: proc(ic: ^Net_Fault_Interceptor) -> bool {
+	if ic == nil {
+		return false
+	}
+	sync.mutex_lock(&ic.mu)
+	defer sync.mutex_unlock(&ic.mu)
+	return len(ic.held) > 0
+}
+
 // Check whether a network entry corresponds to a chaos-injected synthetic 503.
 @(require_results)
 net_fault_is_injected_503_request :: proc(
@@ -506,8 +582,11 @@ net_fault_is_injected_503_request :: proc(
 	sync.mutex_lock(&ic.mu)
 	defer sync.mutex_unlock(&ic.mu)
 	for rec in ic.injected_503 {
-		if len(rec.network_id) > 0 && len(request_id) > 0 && rec.network_id == request_id {
-			return true
+		if len(rec.network_id) > 0 && len(request_id) > 0 {
+			if rec.network_id == request_id {
+				return true
+			}
+			continue
 		}
 		if status == 503 && len(rec.url) > 0 && rec.url == url {
 			return true

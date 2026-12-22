@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import cdp "mimir_browser:cdp"
 import driver "mimir_browser:driver"
@@ -1281,7 +1282,7 @@ run_scenario :: proc(
 
 	step_loop: for &st, st_idx in sc.steps {
 		if hooks != nil {
-			if hooks.suppress_expects && st.kind == .Expect {
+			if sync.atomic_load_explicit(&hooks.suppress_expects, .Acquire) && st.kind == .Expect {
 				passed_steps += 1
 				continue
 			}
