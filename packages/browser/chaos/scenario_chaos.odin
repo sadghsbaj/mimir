@@ -4,6 +4,7 @@ package browser_chaos
 import "core:fmt"
 import "core:mem"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import "mimir:arena"
 import json "../../json"
@@ -129,7 +130,7 @@ is_click_target_eligible :: proc(
 	return bok && bv
 }
 
-@(private = "file")
+@(private)
 merge_patterns :: proc(a_slice, b_slice: []string, allocator: mem.Allocator) -> []string {
 	total := len(a_slice) + len(b_slice)
 	if total == 0 {
@@ -190,78 +191,34 @@ exec_step_direct :: proc(
 	s: ^driver.Session,
 	st: ^runner.Step,
 	base_url: string,
-	timeout_ms: int,
+	action_timeout_ms: int,
+	navigation_timeout_ms: int,
+	expect_timeout_ms: int,
+	ignore_console_errors: []string,
+	ignore_network_urls: []string,
 	allocator: mem.Allocator,
-) -> driver.Driver_Error {
-	eff_to := st.timeout_ms if st.timeout_ms > 0 else timeout_ms
-	#partial switch st.kind {
-	case .Goto:
-		full := runner.resolve_url(base_url, st.url, allocator)
-		defer delete(full, allocator)
-		return driver.goto(s, full, .Load, eff_to)
-	case .Reload:
-		return driver.reload(s, .Load, eff_to)
-	case .Back:
-		return driver.back(s, eff_to)
-	case .Forward:
-		return driver.forward(s, eff_to)
-	case .Viewport:
-		if len(st.preset) > 0 {
-			return driver.set_viewport_preset(s, st.preset)
-		}
-		return driver.set_viewport(s, st.width, st.height)
-	case .Click:
-		return driver.click(s, st.selector, eff_to)
-	case .Dblclick:
-		return driver.dblclick(s, st.selector, eff_to)
-	case .Hover:
-		return driver.hover(s, st.selector, eff_to)
-	case .Fill:
-		val := st.value if len(st.value) > 0 else st.text
-		return driver.fill(s, st.selector, val, eff_to)
-	case .Type:
-		txt := st.text if len(st.text) > 0 else st.value
-		return driver.type_text(s, st.selector, txt, st.delay_ms, eff_to)
-	case .Press:
-		return driver.press(s, st.key, st.selector, eff_to)
-	case .Select:
-		return driver.select_option(s, st.selector, st.value, eff_to)
-	case .Check:
-		return driver.check(s, st.selector, eff_to)
-	case .Uncheck:
-		return driver.uncheck(s, st.selector, eff_to)
-	case .Wait:
-		if st.ms > 0 {
-			time.sleep(time.Duration(st.ms) * time.Millisecond)
-		} else if len(st.selector) > 0 {
-			return driver.wait_for_selector(s, st.selector, .Visible, eff_to)
-		} else if len(st.text) > 0 {
-			return driver.wait_for_text(s, st.text, eff_to)
-		}
-	case .Mock:
-		return driver.mock_add(
-			s,
-			driver.Mock_Rule{
-				url_pattern  = st.url,
-				method       = st.method,
-				content_type = st.content_type,
-				body         = st.body,
-				body_json    = st.body_json,
-				body_file    = st.body_file,
-				fail_reason  = st.fail_reason,
-				headers      = st.headers,
-				status       = st.status if st.status > 0 else 200,
-				delay_ms     = st.delay_ms,
-				times        = st.times,
-				passthrough  = st.passthrough,
-			},
-		)
-	case .Unmock:
-		return driver.mock_clear(s, st.url)
-	case .Expect:
-		return .None
-	}
-	return .None
+) {
+	sr := runner.exec_step(
+		s,
+		st,
+		base_url,
+		"",
+		action_timeout_ms,
+		navigation_timeout_ms,
+		expect_timeout_ms,
+		false,
+		ignore_console_errors,
+		ignore_network_urls,
+		allocator,
+	)
+	delete(sr.action, allocator)
+	delete(sr.name, allocator)
+	delete(sr.error_code, allocator)
+	delete(sr.error_msg, allocator)
+	delete(sr.output, allocator)
+	delete(sr.artifact_path, allocator)
+	delete(sr.failure_screenshot, allocator)
+	delete(sr.failure_snapshot, allocator)
 }
 
 @(private = "file")
@@ -303,6 +260,8 @@ finalize_scenario_finding :: proc(
 			shrunk_count,
 			shrunk,
 			allocator,
+			sc.ignore_console_errors,
+			sc.ignore_network_urls,
 		)
 		defer delete(toml_src, allocator)
 
@@ -352,6 +311,7 @@ DblClick_State :: struct {
 	has_hit:          bool,
 	warning_hit:      Oracle_Hit,
 	has_warning:      bool,
+	warning_step_idx: int,
 	hit_step_idx:     int,
 	steps_executed:   int,
 	allocator:        mem.Allocator,
@@ -419,6 +379,7 @@ dblclick_before_step :: proc(
 			if !st.has_warning {
 				st.warning_hit = h
 				st.has_warning = true
+				st.warning_step_idx = step_idx
 			} else {
 				oracle_hit_destroy(&h)
 			}
@@ -495,6 +456,7 @@ run_profile_double_click :: proc(
 		rng              = rng_init(seed ~ 0x1111_2222_3333_4444),
 		ignore_selectors = opts.ignore_selectors,
 		action_timeout   = opts.default_timeout_ms,
+		warning_step_idx = -1,
 		hit_step_idx     = -1,
 		allocator        = allocator,
 	}
@@ -538,7 +500,7 @@ run_profile_double_click :: proc(
 	runner.run_result_destroy(&rr)
 
 	if state.has_warning {
-		w := finalize_scenario_finding(br, sc, base_url, .Double_Click, seed, state.hit_step_idx, state.warning_hit, nil, state.faults[:], opts, allocator)
+		w := finalize_scenario_finding(br, sc, base_url, .Double_Click, seed, state.warning_step_idx, state.warning_hit, nil, state.faults[:], opts, allocator)
 		_, _ = append(out_warnings, w)
 	}
 	if state.has_hit {
@@ -570,7 +532,7 @@ Net_Profile_State :: struct {
 net_profile_on_503_injected :: proc(user_data: rawptr) {
 	st := (^Net_Profile_State)(user_data)
 	if st != nil && st.hooks != nil {
-		st.hooks.suppress_expects = true
+		sync.atomic_store_explicit(&st.hooks.suppress_expects, true, .Release)
 	}
 }
 
@@ -987,7 +949,7 @@ run_profile_interrupt :: proc(
 		if st.kind == .Expect {
 			continue
 		}
-		_ = exec_step_direct(sess, st, base_url, opts.default_timeout_ms, allocator)
+		exec_step_direct(sess, st, base_url, opts.default_timeout_ms, opts.navigation_timeout_ms, opts.expect_timeout_ms, eff_ignore_con, eff_ignore_net, allocator)
 		total_steps += 1
 		_, _ = append(&recorded, runner_step_to_recorded(st, allocator))
 		if st.kind == .Goto && !oc.baseline.captured {
@@ -1089,7 +1051,7 @@ run_profile_input_edge :: proc(
 				if st.kind == .Expect {
 					continue
 				}
-				_ = exec_step_direct(sess, st, base_url, opts.default_timeout_ms, allocator)
+				exec_step_direct(sess, st, base_url, opts.default_timeout_ms, opts.navigation_timeout_ms, opts.expect_timeout_ms, eff_ignore_con, eff_ignore_net, allocator)
 				total_steps += 1
 				_, _ = append(&recorded, runner_step_to_recorded(st, allocator))
 			}
@@ -1114,14 +1076,15 @@ run_profile_input_edge :: proc(
 					continue
 				}
 				if nxt.kind == .Fill || nxt.kind == .Type {
-					_ = exec_step_direct(sess, nxt, base_url, opts.default_timeout_ms, allocator)
+					exec_step_direct(sess, nxt, base_url, opts.default_timeout_ms, opts.navigation_timeout_ms, opts.expect_timeout_ms, eff_ignore_con, eff_ignore_net, allocator)
 					total_steps += 1
 					_, _ = append(&recorded, runner_step_to_recorded(nxt, allocator))
 					continue
 				}
 				if nxt.kind == .Click || nxt.kind == .Press {
 					// Short timeout so disabled submit buttons (proper validation!) exit cleanly without delay.
-					_ = exec_step_direct(sess, nxt, base_url, min(opts.default_timeout_ms, 1000), allocator)
+					short_to := min(opts.default_timeout_ms, 1000)
+					exec_step_direct(sess, nxt, base_url, short_to, opts.navigation_timeout_ms, opts.expect_timeout_ms, eff_ignore_con, eff_ignore_net, allocator)
 					total_steps += 1
 					_, _ = append(&recorded, runner_step_to_recorded(nxt, allocator))
 				}

@@ -230,41 +230,121 @@ expect_kind_to_str :: proc "contextless" (k: runner.Expect_Kind) -> string {
 
 @(require_results)
 runner_step_to_recorded :: proc(st: ^runner.Step, allocator: mem.Allocator) -> Recorded_Step {
-	return Recorded_Step{
-		action        = clone_str(runner.step_kind_name(st.kind), allocator),
-		url           = clone_str(st.url, allocator),
-		selector      = clone_str(st.selector, allocator),
-		target        = clone_str(st.target, allocator),
-		value         = clone_str(st.value, allocator),
-		text          = clone_str(st.text, allocator),
-		key           = clone_str(st.key, allocator),
-		preset        = clone_str(st.preset, allocator),
-		method        = clone_str(st.method, allocator),
-		content_type  = clone_str(st.content_type, allocator),
-		body          = clone_str(st.body, allocator),
-		body_json     = clone_str(st.body_json, allocator),
-		fail_reason   = clone_str(st.fail_reason, allocator),
-		expect_assert = clone_str(expect_kind_to_str(st.expect_kind), allocator),
-		attr          = clone_str(st.attr, allocator),
-		prop          = clone_str(st.prop, allocator),
-		contains      = clone_str(st.contains, allocator),
-		expr          = clone_str(st.expr, allocator),
-		axis          = clone_str(st.axis, allocator),
-		state         = clone_str(st.state, allocator),
-		wait_until    = clone_str(st.wait_until, allocator),
-		width         = st.width,
-		height        = st.height,
-		delay_ms      = st.delay_ms,
-		ms            = st.ms,
-		status        = st.status,
-		times         = st.times,
-		timeout_ms    = st.timeout_ms,
-		count         = st.count,
-		has_count     = st.has_count,
-		exact         = st.exact,
-		negate        = st.negate,
-		passthrough   = st.passthrough,
+	cloned_headers: [][2]string
+	if len(st.headers) > 0 {
+		if hs, err := make([][2]string, len(st.headers), allocator); err == .None {
+			for h, i in st.headers {
+				hs[i][0] = clone_str(h[0], allocator)
+				hs[i][1] = clone_str(h[1], allocator)
+			}
+			cloned_headers = hs
+		}
 	}
+	cloned_files: []string
+	if len(st.files) > 0 {
+		if fs, err := make([]string, len(st.files), allocator); err == .None {
+			for f, i in st.files {
+				fs[i] = clone_str(f, allocator)
+			}
+			cloned_files = fs
+		}
+	}
+	return Recorded_Step{
+		action            = clone_str(runner.step_kind_name(st.kind), allocator),
+		name              = clone_str(st.name, allocator),
+		url               = clone_str(st.url, allocator),
+		selector          = clone_str(st.selector, allocator),
+		target            = clone_str(st.target, allocator),
+		value             = clone_str(st.value, allocator),
+		text              = clone_str(st.text, allocator),
+		key               = clone_str(st.key, allocator),
+		preset            = clone_str(st.preset, allocator),
+		color_scheme      = clone_str(st.color_scheme, allocator),
+		reduced_motion    = clone_str(st.reduced_motion, allocator),
+		expr              = clone_str(st.expr, allocator),
+		out               = clone_str(st.out, allocator),
+		mode              = clone_str(st.mode, allocator),
+		format            = clone_str(st.format, allocator),
+		wait_until        = clone_str(st.wait_until, allocator),
+		state             = clone_str(st.state, allocator),
+		attr              = clone_str(st.attr, allocator),
+		prop              = clone_str(st.prop, allocator),
+		contains          = clone_str(st.contains, allocator),
+		axis              = clone_str(st.axis, allocator),
+		prompt_text       = clone_str(st.prompt_text, allocator),
+		scope             = clone_str(st.scope, allocator),
+		domain            = clone_str(st.domain, allocator),
+		cookie_path       = clone_str(st.cookie_path, allocator),
+		same_site         = clone_str(st.same_site, allocator),
+		storage_kind      = clone_str(st.storage_kind, allocator),
+		filename_contains = clone_str(st.filename_contains, allocator),
+		url_contains      = clone_str(st.url_contains, allocator),
+		title_contains    = clone_str(st.title_contains, allocator),
+		method            = clone_str(st.method, allocator),
+		content_type      = clone_str(st.content_type, allocator),
+		body              = clone_str(st.body, allocator),
+		body_json         = clone_str(st.body_json, allocator),
+		body_file         = clone_str(st.body_file, allocator),
+		fail_reason       = clone_str(st.fail_reason, allocator),
+		expect_assert     = clone_str(expect_kind_to_str(st.expect_kind), allocator),
+		headers           = cloned_headers,
+		files             = cloned_files,
+		width             = st.width,
+		height            = st.height,
+		timeout_ms        = st.timeout_ms,
+		delay_ms          = st.delay_ms,
+		ms                = st.ms,
+		status            = st.status,
+		times             = st.times,
+		count             = st.count,
+		max_depth         = st.max_depth,
+		max_bytes         = st.max_bytes,
+		quality           = st.quality,
+		min_bytes         = st.min_bytes,
+		tab_index         = st.tab_index,
+		dx                = st.dx,
+		dy                = st.dy,
+		expires           = st.expires,
+		accept            = st.accept,
+		has_accept        = st.has_accept,
+		has_prompt_text   = st.has_prompt_text,
+		interactive_only  = st.interactive_only,
+		exact             = st.exact,
+		negate            = st.negate,
+		has_count         = st.has_count,
+		http_only         = st.http_only,
+		secure            = st.secure,
+		has_expires       = st.has_expires,
+		has_tab_index     = st.has_tab_index,
+		latest            = st.latest,
+		passthrough       = st.passthrough,
+	}
+}
+
+@(private = "file")
+append_unique_str :: proc(dst: ^[dynamic]string, val: string) {
+	if len(val) == 0 {
+		return
+	}
+	for existing in dst^ {
+		if existing == val {
+			return
+		}
+	}
+	_, _ = append(dst, val)
+}
+
+@(private = "file")
+write_toml_string_array :: proc(b: ^strings.Builder, key: string, vals: []string) {
+	strings.write_string(b, key)
+	strings.write_string(b, " = [")
+	for v, i in vals {
+		if i > 0 {
+			strings.write_string(b, ", ")
+		}
+		write_toml_escaped_string(b, v)
+	}
+	strings.write_string(b, "]\n")
 }
 
 // Export a 100% standard valid `.e2e.toml` repro scenario (round-trip parseable by `runner.parse_scenario_toml`).
@@ -280,6 +360,8 @@ format_repro_toml :: proc(
 	shrunk_steps: int,
 	steps: []Recorded_Step,
 	allocator: mem.Allocator,
+	extra_ignore_console_errors: []string = nil,
+	extra_ignore_network_urls: []string = nil,
 ) -> string {
 	b := strings.builder_make(0, 1024, allocator)
 	defer strings.builder_destroy(&b)
@@ -309,6 +391,31 @@ format_repro_toml :: proc(
 		write_toml_escaped_string(&b, viewport)
 		strings.write_byte(&b, '\n')
 	}
+
+	ignore_con, _ := make([dynamic]string, 0, len(extra_ignore_console_errors), allocator)
+	defer delete(ignore_con)
+	for pat in extra_ignore_console_errors {
+		append_unique_str(&ignore_con, pat)
+	}
+	if len(ignore_con) > 0 {
+		write_toml_string_array(&b, "ignore_console_errors", ignore_con[:])
+	}
+
+	// Collect deduplicated ignore_network_urls: any caller-supplied patterns + every synthetic 503 mock URL
+	// so `mimir test e2e`, `--replay`, and shrinking ignore synthetic 503s and test only the actual bug.
+	ignore_net, _ := make([dynamic]string, 0, len(extra_ignore_network_urls) + 4, allocator)
+	defer delete(ignore_net)
+	for pat in extra_ignore_network_urls {
+		append_unique_str(&ignore_net, pat)
+	}
+	for st in steps {
+		if st.action == "mock" && st.status == 503 && len(st.url) > 0 {
+			append_unique_str(&ignore_net, st.url)
+		}
+	}
+	if len(ignore_net) > 0 {
+		write_toml_string_array(&b, "ignore_network_urls", ignore_net[:])
+	}
 	strings.write_byte(&b, '\n')
 
 	for st in steps {
@@ -317,6 +424,11 @@ format_repro_toml :: proc(
 		write_toml_escaped_string(&b, st.action)
 		strings.write_byte(&b, '\n')
 
+		if len(st.name) > 0 {
+			strings.write_string(&b, "name = ")
+			write_toml_escaped_string(&b, st.name)
+			strings.write_byte(&b, '\n')
+		}
 		if len(st.url) > 0 {
 			strings.write_string(&b, "url = ")
 			write_toml_escaped_string(&b, st.url)
@@ -352,6 +464,76 @@ format_repro_toml :: proc(
 			write_toml_escaped_string(&b, st.preset)
 			strings.write_byte(&b, '\n')
 		}
+		if len(st.color_scheme) > 0 {
+			strings.write_string(&b, "color_scheme = ")
+			write_toml_escaped_string(&b, st.color_scheme)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.reduced_motion) > 0 {
+			strings.write_string(&b, "reduced_motion = ")
+			write_toml_escaped_string(&b, st.reduced_motion)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.out) > 0 {
+			strings.write_string(&b, "out = ")
+			write_toml_escaped_string(&b, st.out)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.mode) > 0 {
+			strings.write_string(&b, "mode = ")
+			write_toml_escaped_string(&b, st.mode)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.format) > 0 {
+			strings.write_string(&b, "format = ")
+			write_toml_escaped_string(&b, st.format)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.scope) > 0 {
+			strings.write_string(&b, "scope = ")
+			write_toml_escaped_string(&b, st.scope)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.domain) > 0 {
+			strings.write_string(&b, "domain = ")
+			write_toml_escaped_string(&b, st.domain)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.cookie_path) > 0 {
+			strings.write_string(&b, "path = ")
+			write_toml_escaped_string(&b, st.cookie_path)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.same_site) > 0 {
+			strings.write_string(&b, "same_site = ")
+			write_toml_escaped_string(&b, st.same_site)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.storage_kind) > 0 {
+			strings.write_string(&b, "kind = ")
+			write_toml_escaped_string(&b, st.storage_kind)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.filename_contains) > 0 {
+			strings.write_string(&b, "filename_contains = ")
+			write_toml_escaped_string(&b, st.filename_contains)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.url_contains) > 0 {
+			strings.write_string(&b, "url_contains = ")
+			write_toml_escaped_string(&b, st.url_contains)
+			strings.write_byte(&b, '\n')
+		}
+		if len(st.title_contains) > 0 {
+			strings.write_string(&b, "title_contains = ")
+			write_toml_escaped_string(&b, st.title_contains)
+			strings.write_byte(&b, '\n')
+		}
+		if st.has_prompt_text || len(st.prompt_text) > 0 {
+			strings.write_string(&b, "prompt_text = ")
+			write_toml_escaped_string(&b, st.prompt_text)
+			strings.write_byte(&b, '\n')
+		}
 		if len(st.method) > 0 {
 			strings.write_string(&b, "method = ")
 			write_toml_escaped_string(&b, st.method)
@@ -372,10 +554,30 @@ format_repro_toml :: proc(
 			write_toml_escaped_string(&b, st.body_json)
 			strings.write_byte(&b, '\n')
 		}
+		if len(st.body_file) > 0 {
+			strings.write_string(&b, "body_file = ")
+			write_toml_escaped_string(&b, st.body_file)
+			strings.write_byte(&b, '\n')
+		}
 		if len(st.fail_reason) > 0 {
 			strings.write_string(&b, "fail_reason = ")
 			write_toml_escaped_string(&b, st.fail_reason)
 			strings.write_byte(&b, '\n')
+		}
+		if len(st.headers) > 0 {
+			strings.write_string(&b, "headers = { ")
+			for h, i in st.headers {
+				if i > 0 {
+					strings.write_string(&b, ", ")
+				}
+				write_toml_escaped_string(&b, h[0])
+				strings.write_string(&b, " = ")
+				write_toml_escaped_string(&b, h[1])
+			}
+			strings.write_string(&b, " }\n")
+		}
+		if len(st.files) > 0 {
+			write_toml_string_array(&b, "files", st.files)
 		}
 		if len(st.expect_assert) > 0 {
 			strings.write_string(&b, "assert = ")
@@ -441,11 +643,54 @@ format_repro_toml :: proc(
 		if st.has_count {
 			fmt.sbprintf(&b, "count = %d\n", st.count)
 		}
+		if st.max_depth > 0 {
+			fmt.sbprintf(&b, "max_depth = %d\n", st.max_depth)
+		}
+		if st.max_bytes > 0 {
+			fmt.sbprintf(&b, "max_bytes = %d\n", st.max_bytes)
+		}
+		if st.quality > 0 {
+			fmt.sbprintf(&b, "quality = %d\n", st.quality)
+		}
+		if st.min_bytes > 0 {
+			fmt.sbprintf(&b, "min_bytes = %d\n", st.min_bytes)
+		}
+		if st.has_tab_index {
+			fmt.sbprintf(&b, "index = %d\n", st.tab_index)
+		}
+		if st.dx != 0 {
+			fmt.sbprintf(&b, "dx = %g\n", st.dx)
+		}
+		if st.dy != 0 {
+			fmt.sbprintf(&b, "dy = %g\n", st.dy)
+		}
+		if st.has_expires {
+			fmt.sbprintf(&b, "expires = %g\n", st.expires)
+		}
+		if st.has_accept {
+			if st.accept {
+				strings.write_string(&b, "accept = true\n")
+			} else {
+				strings.write_string(&b, "accept = false\n")
+			}
+		}
+		if st.interactive_only {
+			strings.write_string(&b, "interactive_only = true\n")
+		}
 		if st.exact {
 			strings.write_string(&b, "exact = true\n")
 		}
 		if st.negate {
 			strings.write_string(&b, "negate = true\n")
+		}
+		if st.http_only {
+			strings.write_string(&b, "http_only = true\n")
+		}
+		if st.secure {
+			strings.write_string(&b, "secure = true\n")
+		}
+		if st.latest {
+			strings.write_string(&b, "latest = true\n")
 		}
 		if st.passthrough {
 			strings.write_string(&b, "passthrough = true\n")
@@ -573,7 +818,14 @@ resolve_repro_path :: proc(
 		return "", false
 	}
 
-	// 1. Direct file path lookup (when it ends with .e2e.toml, contains a path separator, or exists on disk).
+	// 1. Direct file path lookup strictly confined to workspace_root (never escaping workspace or process CWD).
+	confine_root := workspace_root
+	if len(confine_root) == 0 {
+		confine_root = cwd
+	}
+	if len(confine_root) == 0 {
+		confine_root = repro_dir_override
+	}
 	cand := trimmed
 	owns_cand := false
 	if !filepath.is_abs(trimmed) && len(cwd) > 0 {
@@ -582,17 +834,26 @@ resolve_repro_path :: proc(
 			owns_cand = true
 		}
 	}
-	if os.is_file(cand) {
-		if owns_cand {
-			return cand, true
+	if confined, cerr := driver.confine_path_to_workspace(confine_root, cand, allocator); cerr == .None {
+		if os.is_file(confined) {
+			if owns_cand {
+				delete(cand, allocator)
+			}
+			return confined, true
 		}
-		return clone_str(cand, allocator), true
+		delete(confined, allocator)
 	}
 	if owns_cand {
 		delete(cand, allocator)
 	}
-	if os.is_file(trimmed) {
-		return clone_str(trimmed, allocator), true
+	// If invoked from a workspace subdirectory with a workspace-relative path, also check strictly under workspace_root.
+	if len(workspace_root) > 0 && len(cwd) > 0 && cwd != workspace_root && !filepath.is_abs(trimmed) {
+		if confined, cerr := driver.confine_path_to_workspace(workspace_root, trimmed, allocator); cerr == .None {
+			if os.is_file(confined) {
+				return confined, true
+			}
+			delete(confined, allocator)
+		}
 	}
 
 	// 2. Seed lookup inside `<cache_dir>/e2e/chaos-repros/*-<hex16>.e2e.toml`.
@@ -771,12 +1032,17 @@ run_scenario_oracle_probe :: proc(
 	check_overflow_always: bool,
 	allocator: mem.Allocator,
 ) -> (hit: Oracle_Hit, has_hit: bool) {
+	eff_ignore_con := merge_patterns(opts.ignore_console_errors, sc.ignore_console_errors, allocator)
+	defer delete(eff_ignore_con, allocator)
+	eff_ignore_net := merge_patterns(opts.ignore_network_urls, sc.ignore_network_urls, allocator)
+	defer delete(eff_ignore_net, allocator)
+
 	state := Probe_Hook_State{
 		oc = Oracle_Context{
 			duplicate_post_policy      = opts.duplicate_post_policy,
 			duplicate_post_window_ms   = opts.duplicate_post_window_ms,
-			ignore_console_errors      = opts.ignore_console_errors,
-			ignore_network_urls        = opts.ignore_network_urls,
+			ignore_console_errors      = eff_ignore_con,
+			ignore_network_urls        = eff_ignore_net,
 			ignore_duplicate_post_urls = opts.ignore_duplicate_post_urls,
 			allocator                  = allocator,
 		},

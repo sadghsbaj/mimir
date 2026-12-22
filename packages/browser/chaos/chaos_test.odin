@@ -5,6 +5,7 @@ import "core:log"
 import "core:mem"
 import "core:net"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -285,6 +286,275 @@ test_ddmin_shrinker_and_repro_toml_roundtrip :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_resolve_repro_path_confinement_and_cwd_isolation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	ws_dir, ws_err := os.make_directory_temp("", "mimir-chaos-ws-*", alloc)
+	testing.expect_value(t, ws_err, nil)
+	defer {
+		_ = os.remove_all(ws_dir)
+		delete(ws_dir, alloc)
+	}
+
+	outside_dir, out_err := os.make_directory_temp("", "mimir-chaos-outside-*", alloc)
+	testing.expect_value(t, out_err, nil)
+	defer {
+		_ = os.remove_all(outside_dir)
+		delete(outside_dir, alloc)
+	}
+
+	// Create inside repros: tests/e2e/inside.e2e.toml & .mimir/cache/e2e/chaos-repros/demo-000000000000cafe.e2e.toml
+	e2e_dir, _ := filepath.join({ws_dir, "tests", "e2e"}, alloc)
+	defer delete(e2e_dir, alloc)
+	testing.expect_value(t, os.make_directory_all(e2e_dir, os.perm(0o755)), nil)
+
+	inside_file, _ := filepath.join({e2e_dir, "inside.e2e.toml"}, alloc)
+	defer delete(inside_file, alloc)
+	sample_toml := "name = \"inside\"\n[[steps]]\naction = \"goto\"\nurl = \"http://127.0.0.1/\"\n"
+	testing.expect_value(t, os.write_entire_file(inside_file, transmute([]u8)sample_toml), nil)
+
+	cache_repros_dir, _ := filepath.join({ws_dir, ".mimir", "cache", "e2e", "chaos-repros"}, alloc)
+	defer delete(cache_repros_dir, alloc)
+	testing.expect_value(t, os.make_directory_all(cache_repros_dir, os.perm(0o755)), nil)
+
+	seed_file, _ := filepath.join({cache_repros_dir, "demo-000000000000cafe.e2e.toml"}, alloc)
+	defer delete(seed_file, alloc)
+	testing.expect_value(t, os.write_entire_file(seed_file, transmute([]u8)sample_toml), nil)
+
+	outside_file, _ := filepath.join({outside_dir, "outside.e2e.toml"}, alloc)
+	defer delete(outside_file, alloc)
+	testing.expect_value(t, os.write_entire_file(outside_file, transmute([]u8)sample_toml), nil)
+
+	// 1. Valid workspace-relative, absolute-inside, and seed lookups MUST succeed.
+	p1, ok1 := resolve_repro_path("tests/e2e/inside.e2e.toml", ws_dir, "", ws_dir, alloc)
+	defer delete(p1, alloc)
+	testing.expect(t, ok1)
+
+	p2, ok2 := resolve_repro_path(inside_file, ws_dir, "", ws_dir, alloc)
+	defer delete(p2, alloc)
+	testing.expect(t, ok2)
+
+	p3, ok3 := resolve_repro_path("0xcafe", ws_dir, "", ws_dir, alloc)
+	defer delete(p3, alloc)
+	testing.expect(t, ok3)
+
+	// 2. Traversal escapes (`../../../../etc/passwd`) and outside absolute paths MUST be rejected!
+	p_esc1, ok_esc1 := resolve_repro_path("../../../../etc/passwd", ws_dir, "", ws_dir, alloc)
+	defer delete(p_esc1, alloc)
+	testing.expect(t, !ok_esc1)
+
+	p_esc2, ok_esc2 := resolve_repro_path(outside_file, ws_dir, "", ws_dir, alloc)
+	defer delete(p_esc2, alloc)
+	testing.expect(t, !ok_esc2)
+
+	p_esc3, ok_esc3 := resolve_repro_path("/tmp/outside.e2e.toml", ws_dir, "", ws_dir, alloc)
+	defer delete(p_esc3, alloc)
+	testing.expect(t, !ok_esc3)
+
+	// 3. Relative escape into sibling temp dir MUST be rejected.
+	rel_esc := fmt.aprintf("../%s/outside.e2e.toml", filepath.base(outside_dir), allocator = alloc)
+	defer delete(rel_esc, alloc)
+	p_esc4, ok_esc4 := resolve_repro_path(rel_esc, ws_dir, "", ws_dir, alloc)
+	defer delete(p_esc4, alloc)
+	testing.expect(t, !ok_esc4)
+
+	// 4. Bare process-CWD fallback MUST NOT match repo files outside `ws_dir`/`cwd`.
+	p_cwd, ok_cwd := resolve_repro_path("Makefile", ws_dir, "", ws_dir, alloc)
+	defer delete(p_cwd, alloc)
+	testing.expect(t, !ok_cwd)
+
+	// 5. `replay_repro` returns `X9488` and `found=false` on rejected traversal path.
+	rep, found := replay_repro(
+		"../../../../etc/passwd",
+		Chaos_Options{workspace_root = ws_dir},
+		ws_dir,
+		alloc,
+	)
+	defer chaos_result_destroy(&rep)
+	testing.expect(t, !found)
+	testing.expect(t, !rep.passed)
+	testing.expect_value(t, rep.error_code, DIAG_X_CHAOS_REPRO_NOT_FOUND)
+}
+
+@(test)
+test_recorded_step_full_dsl_roundtrip_and_503_ignore_header :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	src_toml := `
+name = "full-dsl-roundtrip"
+base_url = "http://127.0.0.1:8080"
+viewport = "1280x720"
+
+[[steps]]
+action = "set_cookie"
+name = "session_id"
+value = "abc123"
+url = "http://127.0.0.1:8080/"
+domain = "127.0.0.1"
+path = "/"
+same_site = "Lax"
+http_only = true
+secure = false
+expires = 1893456000
+
+[[steps]]
+action = "set_storage"
+kind = "local"
+key = "theme"
+value = "dark"
+
+[[steps]]
+action = "remove_storage"
+kind = "session"
+key = "draft"
+
+[[steps]]
+action = "upload"
+selector = "#avatar"
+files = ["fixtures/a.png", "fixtures/b.png"]
+
+[[steps]]
+action = "switch_tab"
+index = 1
+latest = true
+url_contains = "/popup"
+title_contains = "Popup"
+
+[[steps]]
+action = "mock"
+url = "http://127.0.0.1:8080/api/flaky"
+method = "POST"
+status = 503
+body_json = "{\"error\":\"service_unavailable\"}"
+headers = { "X-Trace" = "t1", "X-Env" = "test" }
+times = 1
+
+[[steps]]
+action = "mock"
+url = "http://127.0.0.1:8080/api/flaky"
+status = 503
+times = 1
+
+[[steps]]
+action = "mock"
+url = "http://127.0.0.1:8080/api/file"
+body_file = "fixtures/resp.json"
+
+[[steps]]
+action = "scroll"
+selector = "#list"
+dx = 12.5
+dy = 250
+
+[[steps]]
+action = "dialog"
+accept = false
+prompt_text = "typed-reply"
+
+[[steps]]
+action = "media"
+color_scheme = "dark"
+reduced_motion = "reduce"
+`
+
+	sc1, msg1, err1 := runner.parse_scenario_toml(src_toml, alloc)
+	defer runner.scenario_destroy(&sc1)
+	defer delete(msg1, alloc)
+	testing.expectf(t, err1 == .None, "source TOML parse failed: %s", msg1)
+	testing.expect_value(t, len(sc1.steps), 11)
+
+	recs, _ := make([]Recorded_Step, len(sc1.steps), alloc)
+	for &st, i in sc1.steps {
+		recs[i] = runner_step_to_recorded(&st, alloc)
+	}
+	defer recorded_steps_destroy(recs, alloc)
+
+	cloned_recs, _ := make([]Recorded_Step, len(recs), alloc)
+	for r, i in recs {
+		cloned_recs[i] = recorded_step_clone(r, alloc)
+	}
+	defer recorded_steps_destroy(cloned_recs, alloc)
+
+	exported := format_repro_toml(
+		"roundtrip-full",
+		sc1.base_url,
+		sc1.viewport,
+		0x9999,
+		"network-503",
+		DIAG_X_CHAOS_EXCEPTION,
+		len(cloned_recs),
+		len(cloned_recs),
+		cloned_recs,
+		alloc,
+	)
+	defer delete(exported, alloc)
+
+	// Synthetic 503 mocks MUST emit deduplicated ignore_network_urls in repro header!
+	testing.expect(t, strings.contains(exported, "ignore_network_urls = [\"http://127.0.0.1:8080/api/flaky\"]"))
+
+	sc2, msg2, err2 := runner.parse_scenario_toml(exported, alloc)
+	defer runner.scenario_destroy(&sc2)
+	defer delete(msg2, alloc)
+	testing.expectf(t, err2 == .None, "exported repro TOML failed to round-trip: %s\n%s", msg2, exported)
+	testing.expect_value(t, len(sc2.steps), 11)
+	testing.expect_value(t, len(sc2.ignore_network_urls), 1)
+	if len(sc2.ignore_network_urls) == 1 {
+		testing.expect_value(t, sc2.ignore_network_urls[0], "http://127.0.0.1:8080/api/flaky")
+	}
+
+	// Verify key fields survived round-trip intact!
+	testing.expect_value(t, sc2.steps[0].kind, runner.Step_Kind.Set_Cookie)
+	testing.expect_value(t, sc2.steps[0].name, "session_id")
+	testing.expect_value(t, sc2.steps[0].cookie_path, "/")
+	testing.expect_value(t, sc2.steps[0].same_site, "Lax")
+	testing.expect(t, sc2.steps[0].http_only)
+	testing.expect(t, sc2.steps[0].has_expires)
+
+	testing.expect_value(t, sc2.steps[1].kind, runner.Step_Kind.Set_Storage)
+	testing.expect_value(t, sc2.steps[1].storage_kind, "local")
+	testing.expect_value(t, sc2.steps[1].key, "theme")
+	testing.expect_value(t, sc2.steps[1].value, "dark")
+
+	testing.expect_value(t, sc2.steps[3].kind, runner.Step_Kind.Upload)
+	testing.expect_value(t, len(sc2.steps[3].files), 2)
+	testing.expect_value(t, sc2.steps[3].files[1], "fixtures/b.png")
+
+	testing.expect_value(t, sc2.steps[4].kind, runner.Step_Kind.Switch_Tab)
+	testing.expect(t, sc2.steps[4].has_tab_index)
+	testing.expect_value(t, sc2.steps[4].tab_index, 1)
+	testing.expect(t, sc2.steps[4].latest)
+	testing.expect_value(t, sc2.steps[4].url_contains, "/popup")
+	testing.expect_value(t, sc2.steps[4].title_contains, "Popup")
+
+	testing.expect_value(t, sc2.steps[5].kind, runner.Step_Kind.Mock)
+	testing.expect_value(t, len(sc2.steps[5].headers), 2)
+	testing.expect_value(t, sc2.steps[7].body_file, "fixtures/resp.json")
+
+	testing.expect_value(t, sc2.steps[8].kind, runner.Step_Kind.Scroll)
+	testing.expect_value(t, sc2.steps[8].dx, 12.5)
+	testing.expect_value(t, sc2.steps[8].dy, 250.0)
+
+	testing.expect_value(t, sc2.steps[9].kind, runner.Step_Kind.Dialog)
+	testing.expect(t, sc2.steps[9].has_accept && !sc2.steps[9].accept)
+	testing.expect_value(t, sc2.steps[9].prompt_text, "typed-reply")
+
+	testing.expect_value(t, sc2.steps[10].kind, runner.Step_Kind.Media)
+	testing.expect_value(t, sc2.steps[10].color_scheme, "dark")
+	testing.expect_value(t, sc2.steps[10].reduced_motion, "reduce")
+
+	// Also verify P2-4: `net_fault_is_injected_503_request` does NOT suppress a real server 503 with a distinct request_id!
+	ic := net_fault_create(.Fault_503, 0x123, 200, 1.0, "", nil, alloc)
+	defer net_fault_destroy(ic)
+	_, _ = append(&ic.injected_503, Injected_503_Record{
+		network_id = clone_str("req-synthetic-1", alloc),
+		url        = clone_str("http://127.0.0.1:8080/api/flaky", alloc),
+	})
+	testing.expect(t, net_fault_is_injected_503_request(ic, "req-synthetic-1", "http://127.0.0.1:8080/api/flaky", 503))
+	testing.expect(t, !net_fault_is_injected_503_request(ic, "req-real-server-2", "http://127.0.0.1:8080/api/flaky", 503))
+	testing.expect(t, net_fault_is_injected_503_request(ic, "", "http://127.0.0.1:8080/api/flaky", 503))
+}
+
 // =============================================================================
 // Live Chrome Test Fixture Server (Strict Socket Timeouts!)
 // =============================================================================
@@ -527,6 +797,77 @@ document.getElementById('hidden-crash').addEventListener('click', () => {
 });
 </script></body></html>`
 			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", html, alloc)
+
+		case path == "/bug-500":
+			html := `<!doctype html><html><body>
+<h1>Real 500 Endpoint</h1>
+<button id="fetch-500">Load</button>
+<div id="out">idle</div>
+<script>
+document.getElementById('fetch-500').addEventListener('click', async () => {
+  const r = await fetch('/api/boom500');
+  document.getElementById('out').textContent = String(r.status);
+});
+</script></body></html>`
+			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", html, alloc)
+
+		case path == "/api/boom500":
+			resp = fixture_http_response("500 Internal Server Error", "application/json", `{"error":"boom"}`, alloc)
+
+		case path == "/bug-503":
+			html := `<!doctype html><html><body>
+<h1>Unhandled 503</h1>
+<button id="load-503">Load Data</button>
+<div id="out">idle</div>
+<script>
+document.getElementById('load-503').addEventListener('click', async () => {
+  const r = await fetch('/api/flaky503');
+  if (!r.ok) {
+    setTimeout(() => { throw new Error('unhandled_503_crash'); }, 5);
+    return;
+  }
+  document.getElementById('out').textContent = 'ok';
+});
+</script></body></html>`
+			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", html, alloc)
+
+		case path == "/bug-503-fixed":
+			html := `<!doctype html><html><body>
+<h1>Handled 503</h1>
+<button id="load-503">Load Data</button>
+<div id="out">idle</div>
+<script>
+document.getElementById('load-503').addEventListener('click', async () => {
+  const r = await fetch('/api/flaky503');
+  document.getElementById('out').textContent = r.ok ? 'ok' : 'retry-later';
+});
+</script></body></html>`
+			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", html, alloc)
+
+		case path == "/api/flaky503":
+			resp = fixture_http_response("200 OK", "application/json", `{"ok":true}`, alloc)
+
+		case path == "/bug-ambiguous-and-ignore":
+			html := `<!doctype html><html><body>
+<h1>Ambiguous Buttons</h1>
+<button data-testid="dup-btn" onclick="document.getElementById('st').textContent='first'">Item</button>
+<button data-testid="dup-btn" onclick="setTimeout(() => { throw new Error('second_ambiguous_crash'); }, 5)">Item</button>
+<button onclick="fetch('/api/nuke')">Log Out</button>
+<button onclick="fetch('/api/nuke')">Delete Account</button>
+<a href="mailto:test@example.com" onclick="fetch('/api/nuke')">Mail Us</a>
+<div id="st">ready</div>
+</body></html>`
+			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", html, alloc)
+
+		case path == "/clean-appshell-and-portal":
+			b := strings.builder_make(0, 8192, alloc)
+			strings.write_string(&b, `<!doctype html><html><head><style>html,body{margin:0;height:100vh;overflow-y:hidden;}main{height:100vh;overflow-y:auto;padding:12px;box-sizing:border-box;}.tall{height:2200px;}#portal{display:none;position:fixed;inset:0;z-index:50;background:rgba(0,0,0,0.4);}</style></head><body><main><h1>App Shell</h1><button id="open-portal">Open Portal</button><div class="tall">`)
+			for i in 0 ..< 520 {
+				fmt.sbprintf(&b, "<span>item-%d </span>", i)
+			}
+			strings.write_string(&b, `</div></main><div id="portal"><div style="background:#fff;padding:16px">Drawer</div></div><script>document.getElementById('open-portal').addEventListener('click',()=>{document.getElementById('portal').style.display='block';});</script></body></html>`)
+			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", strings.to_string(b), alloc)
+			strings.builder_destroy(&b)
 
 		case:
 			resp = fixture_http_response("404 Not Found", "text/plain", "not found", alloc)
@@ -1052,6 +1393,285 @@ ms = 100
 			if len(rep.findings) > 0 {
 				testing.expect_value(t, rep.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
 			}
+		}
+	}
+
+	// 9. P1-1: Real HTTP 500 endpoint MUST report X9481 (NOT X9480)!
+	{
+		s500_toml := `
+name = "real-http-500"
+[[steps]]
+action = "goto"
+url = "/bug-500"
+[[steps]]
+action = "click"
+selector = "#fetch-500"
+[[steps]]
+action = "wait"
+ms = 120
+`
+		sc, msg, perr := runner.parse_scenario_toml(s500_toml, alloc)
+		defer runner.scenario_destroy(&sc)
+		defer delete(msg, alloc)
+		testing.expect_value(t, perr, runner.Runner_Error.None)
+
+		cr := run_scenario_chaos(
+			&sc,
+			Chaos_Options{
+				profiles           = {.Double_Click},
+				seed               = 0x7001,
+				has_seed           = true,
+				workspace_root     = tmp_dir,
+				repro_dir_override = tmp_dir,
+				base_url_override  = base_url,
+				existing_browser   = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&cr)
+		testing.expect(t, !cr.passed)
+		testing.expect_value(t, len(cr.findings), 1)
+		if len(cr.findings) == 1 {
+			testing.expectf(t, cr.findings[0].code == DIAG_X_CHAOS_SERVER_5XX, "expected X9481 for real HTTP 500, got %s detail=%q", cr.findings[0].code, cr.findings[0].detail)
+		}
+	}
+
+	// 10. P1-2: `network-503` exports valid repro with `ignore_network_urls`, reproduces X9480 on buggy page, AND passes --replay once fixed!
+	{
+		s503_toml := `
+name = "unhandled-503"
+[[steps]]
+action = "goto"
+url = "/bug-503"
+[[steps]]
+action = "click"
+selector = "#load-503"
+[[steps]]
+action = "wait"
+ms = 150
+`
+		sc, msg, perr := runner.parse_scenario_toml(s503_toml, alloc)
+		defer runner.scenario_destroy(&sc)
+		defer delete(msg, alloc)
+		testing.expect_value(t, perr, runner.Runner_Error.None)
+
+		cr := run_scenario_chaos(
+			&sc,
+			Chaos_Options{
+				profiles           = {.Network_503},
+				seed               = 0x7002,
+				has_seed           = true,
+				network_503_rate   = 1.0,
+				workspace_root     = tmp_dir,
+				repro_dir_override = tmp_dir,
+				base_url_override  = base_url,
+				existing_browser   = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&cr)
+		testing.expect(t, !cr.passed)
+		testing.expect_value(t, len(cr.findings), 1)
+		if len(cr.findings) == 1 {
+			testing.expectf(t, cr.findings[0].code == DIAG_X_CHAOS_EXCEPTION, "expected X9480 on unhandled 503 crash, got %s detail=%q", cr.findings[0].code, cr.findings[0].detail)
+			testing.expect(t, len(cr.findings[0].repro_path) > 0 && os.is_file(cr.findings[0].repro_path))
+
+			raw_repro, rerr := os.read_entire_file(cr.findings[0].repro_path, alloc)
+			testing.expect_value(t, rerr, nil)
+			if rerr == nil {
+				repro_str := string(raw_repro)
+				testing.expect(t, strings.contains(repro_str, "ignore_network_urls = ["))
+				testing.expect(t, strings.contains(repro_str, "status = 503"))
+
+				// Replay against buggy endpoint -> reproduces X9480 (NOT X9481)!
+				rep_bug, found_bug := replay_repro(
+					cr.findings[0].repro_path,
+					Chaos_Options{workspace_root = tmp_dir, repro_dir_override = tmp_dir, existing_browser = br},
+					tmp_dir,
+					alloc,
+				)
+				defer chaos_result_destroy(&rep_bug)
+				testing.expect(t, found_bug)
+				testing.expect(t, !rep_bug.passed)
+				if len(rep_bug.findings) > 0 {
+					testing.expect_value(t, rep_bug.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
+				}
+
+				// Replay same synthetic-503 repro against fixed endpoint -> MUST PASS cleanly!
+				fixed_toml, _ := strings.replace_all(repro_str, "/bug-503", "/bug-503-fixed", alloc)
+				defer delete(fixed_toml, alloc)
+				fixed_path, _ := filepath.join({tmp_dir, "fixed-503-repro.e2e.toml"}, alloc)
+				defer delete(fixed_path, alloc)
+				testing.expect_value(t, os.write_entire_file(fixed_path, transmute([]u8)fixed_toml), nil)
+
+				rep_fix, found_fix := replay_repro(
+					fixed_path,
+					Chaos_Options{workspace_root = tmp_dir, repro_dir_override = tmp_dir, existing_browser = br},
+					tmp_dir,
+					alloc,
+				)
+				defer chaos_result_destroy(&rep_fix)
+				testing.expect(t, found_fix)
+				testing.expectf(t, rep_fix.passed && len(rep_fix.findings) == 0, "expected fixed 503 repro to PASS --replay, got findings=%v", rep_fix.findings)
+				delete(raw_repro, alloc)
+			}
+		}
+	}
+
+	// 11. P1-4 & P2-2: Explorer avoids ambiguous testid/role selectors AND ignores Log Out / Delete Account / mailto!
+	{
+		sync.mutex_lock(&srv.mu)
+		srv.nuke_clicked = false
+		sync.mutex_unlock(&srv.mu)
+
+		amb_url := fmt.aprintf("%s/bug-ambiguous-and-ignore", base_url, allocator = alloc)
+		defer delete(amb_url, alloc)
+
+		er := run_explorer_chaos(
+			amb_url,
+			Chaos_Options{
+				profiles           = {.Double_Click},
+				seed               = 0x7003,
+				has_seed           = true,
+				max_steps          = 16,
+				time_budget_ms     = 12_000,
+				workspace_root     = tmp_dir,
+				repro_dir_override = tmp_dir,
+				existing_browser   = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&er)
+		testing.expect(t, !er.passed)
+		testing.expect_value(t, len(er.findings), 1)
+		sync.mutex_lock(&srv.mu)
+		nuked := srv.nuke_clicked
+		sync.mutex_unlock(&srv.mu)
+		testing.expect(t, !nuked)
+
+		if len(er.findings) == 1 {
+			testing.expect_value(t, er.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
+			raw_repro, rerr := os.read_entire_file(er.findings[0].repro_path, alloc)
+			testing.expect_value(t, rerr, nil)
+			if rerr == nil {
+				rs := string(raw_repro)
+				testing.expect(t, !strings.contains(rs, "testid=dup-btn"))
+				testing.expect(t, !strings.contains(rs, `role=button[name="Item"]`))
+				delete(raw_repro, alloc)
+			}
+			rep, found := replay_repro(
+				er.findings[0].repro_path,
+				Chaos_Options{workspace_root = tmp_dir, repro_dir_override = tmp_dir, existing_browser = br},
+				tmp_dir,
+				alloc,
+			)
+			defer chaos_result_destroy(&rep)
+			testing.expect(t, found)
+			testing.expect(t, !rep.passed)
+			if len(rep.findings) > 0 {
+				testing.expect_value(t, rep.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
+			}
+		}
+	}
+
+	// 12. P1-5: Explorer honors `.Network_503` and reproduces 503-triggered crash!
+	{
+		exp503_url := fmt.aprintf("%s/bug-503", base_url, allocator = alloc)
+		defer delete(exp503_url, alloc)
+
+		er := run_explorer_chaos(
+			exp503_url,
+			Chaos_Options{
+				profiles           = {.Network_503},
+				seed               = 0x7004,
+				has_seed           = true,
+				network_503_rate   = 1.0,
+				max_steps          = 8,
+				time_budget_ms     = 10_000,
+				workspace_root     = tmp_dir,
+				repro_dir_override = tmp_dir,
+				existing_browser   = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&er)
+		testing.expect(t, !er.passed)
+		testing.expect_value(t, len(er.findings), 1)
+		if len(er.findings) == 1 {
+			testing.expect_value(t, er.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
+		}
+	}
+
+	// 13. P1-6: App-shell internal scroll container + portaled fixed drawer beyond 500 DOM nodes -> ZERO false-positive X9485!
+	{
+		shell_toml := `
+name = "clean-appshell-portal"
+[[steps]]
+action = "goto"
+url = "/clean-appshell-and-portal"
+[[steps]]
+action = "click"
+selector = "#open-portal"
+`
+		sc, msg, perr := runner.parse_scenario_toml(shell_toml, alloc)
+		defer runner.scenario_destroy(&sc)
+		defer delete(msg, alloc)
+		testing.expect_value(t, perr, runner.Runner_Error.None)
+
+		cr := run_scenario_chaos(
+			&sc,
+			Chaos_Options{
+				profiles           = {.Interrupt},
+				seed               = 0x7005,
+				has_seed           = true,
+				workspace_root     = tmp_dir,
+				repro_dir_override = tmp_dir,
+				base_url_override  = base_url,
+				existing_browser   = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&cr)
+		testing.expectf(t, cr.passed && len(cr.findings) == 0, "expected 0 false positives on app-shell + portal, got %v", cr.findings)
+	}
+
+	// 14. P2-5: `Duplicate_Post_Policy.Warn` records actual step index (not -1)!
+	{
+		dbl_toml := `
+name = "order-dblclick-warn"
+[[steps]]
+action = "goto"
+url = "/bug-dblclick"
+[[steps]]
+action = "click"
+selector = "#pay-btn"
+`
+		sc, msg, perr := runner.parse_scenario_toml(dbl_toml, alloc)
+		defer runner.scenario_destroy(&sc)
+		defer delete(msg, alloc)
+		testing.expect_value(t, perr, runner.Runner_Error.None)
+
+		cr := run_scenario_chaos(
+			&sc,
+			Chaos_Options{
+				profiles              = {.Double_Click},
+				duplicate_post_policy = .Warn,
+				seed                  = 0x7006,
+				has_seed              = true,
+				workspace_root        = tmp_dir,
+				repro_dir_override    = tmp_dir,
+				base_url_override     = base_url,
+				existing_browser      = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&cr)
+		testing.expect(t, cr.passed)
+		testing.expect_value(t, len(cr.findings), 0)
+		testing.expect_value(t, len(cr.warnings), 1)
+		if len(cr.warnings) == 1 {
+			testing.expect_value(t, cr.warnings[0].code, DIAG_X_CHAOS_DUPLICATE_POST)
+			testing.expect_value(t, cr.warnings[0].step_index, 1)
 		}
 	}
 }
