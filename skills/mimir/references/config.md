@@ -78,9 +78,9 @@ Configuration for `mimir map`. Included explicitly with its canonical defaults i
 | `test_patterns` | `glob[]` | no | `["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]` | Globs marking files with `is_test = 1` for `impact` and overview reporting. |
 | `entry_points` | `glob[]` | no | `[]` | Extra entry-point globs marked with `is_entry = 1` (combined with auto-detected entry files). |
 
-### `[test]` (optional in schema; base defaults in `templates/mimir.toml`; not overridable)
+### `[test]` (optional in schema; explicit defaults in `templates/mimir.toml`; not overridable)
 
-Unified configuration for test execution, coverage, AST mutation testing (`[test.mutate]`), property/fuzz testing (`[test.fuzz]`), and native Chrome-CDP E2E testing (`[test.e2e]`). Every section and field is optional and falls back to canonical zero-allocation defaults (`[test.mutate]`, `[test.fuzz]`, and `[test.e2e]` are opt-in subtables omitted from `templates/mimir.toml`). Setting only a single nested key (e.g. `[test.e2e]\nurl = "http://127.0.0.1:4321"`) is valid with zero boilerplate.
+Unified configuration for test execution, coverage, AST mutation testing (`[test.mutate]`), property/fuzz testing (`[test.fuzz]`), and native Chrome-CDP E2E testing (`[test.e2e]`). All four tables (`[test]`, `[test.mutate]`, `[test.fuzz]`, `[test.e2e]`) are included explicitly with their canonical defaults in `templates/mimir.toml` (so `mimir init`, `mimir config diff`, and `mimir config sync --merge` surface and upgrade every setting cleanly), while remaining completely optional in the strict validator so minimal `mimir.toml` files without them continue to validate cleanly. Every omitted section or field falls back to its canonical zero-allocation default, and setting only a single nested key (e.g. `[test.e2e]\nurl = "http://127.0.0.1:4321"`) is valid with zero boilerplate.
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -88,16 +88,16 @@ Unified configuration for test execution, coverage, AST mutation testing (`[test
 | `runner_cmd` | `string[]` | conditional | `[]` | Non-empty argv command elements for custom runner (required non-empty when `runner = "custom"`). |
 | `test_patterns` | `glob[]` | no | `["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]` | Test file globs. |
 | `timeout_ms` | `int[1000..3600000]` | no | `30000` | Default test execution timeout in milliseconds. |
-| `coverage_provider` | `"auto"\|"v8"\|"istanbul"\|"mimir-v8"` | no | `"auto"` | Coverage collection engine. |
+| `coverage_provider` | `"auto"\|"v8"\|"istanbul"\|"mimir-v8"` | no | `"mimir-v8"` | Coverage collection engine (`"mimir-v8"` and `"auto"` both select Mimir's native zero-dep Odin AST-aware `mimir-v8` engine first; explicit `"v8"` / `"istanbul"` select `@vitest/coverage-v8` / `@vitest/coverage-istanbul` and fall back cleanly to `mimir-v8` with `X9405` if uninstalled). |
 | `setup_files` | `string[]` | no | `[]` | Project-relative setup file paths (no absolute paths, no `..`, no NUL -> `X9114`). |
 
-#### `[test.mutate]` (optional subtable)
+#### `[test.mutate]` (optional in schema; explicit defaults in `templates/mimir.toml`)
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `include` | `glob[]` | `["src/**"]` | Source globs to mutate. |
 | `exclude` | `glob[]` | `["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/*.d.ts", "**/*.config.*"]` | Globs excluded from mutation. |
-| `mutators` | `string[]` (non-empty) | `["all"]` | Mutator groups: `all`, `arithmetic`, `equality`, `logical`, `conditional`, `boolean`, `block`, `string`, `array`, `object`, `optional_chain`, `method_expr`, `assignment`, `update`, `regex`; optional leading `!` excludes a family (e.g. `"!block"`, `"!string"`); bare `"!"`, `"!all"`, unknown names, or sets resolving to empty fail with `X9109` (with typo hint). |
+| `mutators` | `string[]` (non-empty) | `["all"]` | Mutator groups (`all` plus 17 canonical families): `all`, `arithmetic`, `equality`, `logical`, `conditional`, `boolean`, `block`, `string`, `array`, `object`, `optional_chain`, `method_expr`, `assignment`, `update`, `regex`, `arrow`, `unary`, `bitwise`; optional leading `!` excludes a family (e.g. `"!block"`, `"!arrow"`, `"!unary"`, `"!bitwise"`); bare `"!"`, `"!all"`, unknown names, or sets resolving to empty fail with `X9109` (with typo hint). |
 | `budget` | `int[0..100000]` | `0` | Maximum mutants to test (`0` = unlimited). |
 | `timeout_ms` | `int[500..600000]` | `5000` | Base per-mutant timeout in milliseconds. |
 | `timeout_factor` | `int[1..20]` | `3` | Timeout multiplier applied to dry-run duration. |
@@ -106,7 +106,7 @@ Unified configuration for test execution, coverage, AST mutation testing (`[test
 | `cache` | `bool` | `true` | Reuse incremental mutation test cache. |
 | `dry_run_timeout_ms` | `int[5000..600000]` | `60000` | Baseline dry-run timeout in milliseconds. |
 
-#### `[test.fuzz]` (optional subtable)
+#### `[test.fuzz]` (optional in schema; explicit defaults in `templates/mimir.toml`)
 
 | Key | Type | Default | Description |
 |---|---|---|---|
@@ -118,7 +118,7 @@ Unified configuration for test execution, coverage, AST mutation testing (`[test
 | `loader` | `"auto"\|"native"\|"tsx"\|"esbuild"` | `"auto"` | Module loader for TypeScript/JS fuzz targets. |
 | `stub_assets` | `bool` | `false` | Stub CSS and static asset imports during fuzzing. |
 
-#### `[test.e2e]` (optional subtable — native Chrome-CDP)
+#### `[test.e2e]` (optional in schema; explicit defaults in `templates/mimir.toml` — native Chrome-CDP)
 
 | Key | Type | Default | Description |
 |---|---|---|---|
@@ -140,6 +140,8 @@ Unified configuration for test execution, coverage, AST mutation testing (`[test
 | `launch_timeout_ms` | `int[1000..120000]` | `15000` | Browser launch / CDP handshake timeout in milliseconds. |
 | `fail_on_console_error` | `bool` | `true` | Fail E2E run on `console.error` / uncaught page errors. |
 | `fail_on_network_error` | `bool` | `false` | Fail E2E run on failed network responses. |
+| `ignore_console_errors` | `string[]` | `[]` | Non-empty substring or `*` glob patterns ignored when checking console errors / uncaught exceptions. |
+| `ignore_network_urls` | `string[]` | `[]` | Non-empty substring or `*` glob patterns ignored when checking failed / 4xx+ network request URLs (e.g. `["/favicon.ico", "analytics.example.com"]`). |
 | `screenshot_on_failure` | `bool` | `true` | Capture failure screenshot artifact. |
 | `max_runs` | `int[1..500]` | `20` | Maximum retained E2E artifact run directories. |
 | `idle_timeout_s` | `int[30..86400]` | `900` | Persistent browser daemon idle shutdown timeout in seconds. |

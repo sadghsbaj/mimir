@@ -1,6 +1,8 @@
 package mimir_cli
 
+import "core:fmt"
 import "core:mem"
+import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -12,6 +14,7 @@ import "mimir:arena"
 import "mimir:source"
 import daemon "mimir_browser:daemon"
 import bproc "mimir_browser:proc"
+import runner "mimir_browser:runner"
 import json "../json"
 
 @(private = "file")
@@ -584,5 +587,587 @@ test_live_detached_dead_chrome_recovery_and_concurrent_start :: proc(t: ^testing
 			testing.expect(t, perr3 == nil && st3.exited && st3.exit_code == 0)
 			testing.expect(t, strings.contains(string(out3), `"browser_running":true`))
 		}
+	}
+}
+
+@(test)
+test_browser_run_sota_shorthands_and_serialization :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	cases := [?][]string{
+		{"set_cookie", "sid", "v1"},
+		{"set_cookie", "sid", "v1", "http://127.0.0.1:8080/"},
+		{"clear_cookies"},
+		{"get_cookies"},
+		{"set_storage", "local", "k", "v"},
+		{"remove_storage", "session", "k"},
+		{"clear_storage"},
+		{"clear_storage", "local"},
+		{"drag", "#src", "#dst"},
+		{"wait_download"},
+		{"wait_download", "report.csv"},
+		{"wait_popup"},
+		{"switch_tab", "0"},
+		{"switch_tab", "latest"},
+		{"switch_tab", "title=Popup"},
+		{"switch_tab", "url=/dash"},
+		{"close_tab"},
+		{"tabs"},
+	}
+
+	for pos in cases {
+		built, emsg, ok := _build_shorthand_step_json(pos, alloc)
+		testing.expectf(t, ok, "shorthand %v failed: %s", pos, emsg)
+		delete(emsg, alloc)
+		if ok {
+			sc, pmsg, perr := runner.parse_scenario_json(built, alloc)
+			testing.expectf(t, perr == .None, "DSL parse failed for %v (%s): %s", pos, built, pmsg)
+			delete(pmsg, alloc)
+			if perr == .None {
+				reserialized, sok := _serialize_scenario_to_json(&sc, alloc)
+				testing.expect(t, sok)
+				sc2, pmsg2, perr2 := runner.parse_scenario_json(reserialized, alloc)
+				testing.expectf(t, perr2 == .None, "roundtrip parse failed for %v: %s", pos, pmsg2)
+				delete(pmsg2, alloc)
+				runner.scenario_destroy(&sc2)
+				delete(reserialized, alloc)
+				runner.scenario_destroy(&sc)
+			}
+			delete(built, alloc)
+		}
+	}
+
+	// Bad argument counts, negative tab indices, & invalid storage kind MUST fail cleanly!
+	bad_cases := [?][]string{
+		{"drag", "#only-one"},
+		{"set_cookie", "only-name"},
+		{"set_storage", "local", "only-key"},
+		{"remove_storage", "local"},
+		{"switch_tab"},
+		{"switch_tab", "-1"},
+		{"switch_tab", "-42"},
+	}
+	for bad in bad_cases {
+		built, emsg, ok := _build_shorthand_step_json(bad, alloc)
+		testing.expect(t, !ok)
+		delete(built, alloc)
+		delete(emsg, alloc)
+	}
+}
+
+@(private = "file")
+_CLI_SOTA_Srv :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+_cli_sota_http_proc :: proc(th: ^thread.Thread) {
+	srv := (^_CLI_SOTA_Srv)(th.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		buf: [1024]u8
+		n, rerr := net.recv_tcp(sock, buf[:])
+		if rerr == nil && n > 0 {
+			req := string(buf[:n])
+			if strings.has_prefix(req, "GET /dl") {
+				csv := "k,v\nx,42\n"
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"cli-report.csv\"\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(csv),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)csv)
+				delete(hdr, context.allocator)
+			} else if strings.has_prefix(req, "GET /pop") {
+				pop := `<!doctype html><html><head><meta charset="utf-8"><title>CLI Popup</title></head><body><div id="cp">cli-popup-ok</div></body></html>`
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(pop),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)pop)
+				delete(hdr, context.allocator)
+			} else {
+				html := `<!doctype html><html><head><meta charset="utf-8"><title>CLI SOTA</title>
+<style>.row{display:flex;gap:20px;}.b{width:90px;height:44px;border:1px solid #333;}</style></head>
+<body>
+  <div class="row"><div id="cs" class="b" draggable="true">S</div><div id="cd" class="b">D</div><span id="co">idle</span></div>
+  <a id="cdl" download="cli-report.csv" href="/dl">DL</a>
+  <a id="cpop" target="_blank" href="/pop">Pop</a>
+  <script>
+    document.getElementById("cs").addEventListener("dragstart", function(e){ e.dataTransfer.setData("text/plain","cli-dnd"); });
+    document.getElementById("cd").addEventListener("dragover", function(e){ e.preventDefault(); });
+    document.getElementById("cd").addEventListener("drop", function(e){ e.preventDefault(); document.getElementById("co").textContent=e.dataTransfer.getData("text/plain"); });
+  </script>
+</body></html>`
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(html),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)html)
+				delete(hdr, context.allocator)
+			}
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_browser_daemon_sota_shorthands :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+
+	srv := _CLI_SOTA_Srv{listener = listener, port = ep.port}
+	srv_th := thread.create(_cli_sota_http_proc)
+	srv_th.data = &srv
+	thread.start(srv_th)
+	defer {
+		sync.atomic_store_explicit(&srv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(srv_th)
+		thread.destroy(srv_th)
+	}
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-sota-live-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	d, init_detail, init_err := _browser_daemon_init(
+		_Browser_Daemon_Config{
+			workspace_root        = tmp_dir,
+			session_name          = "sota1",
+			viewport              = "1024x720",
+			idle_timeout_s        = 60,
+			action_timeout_ms     = 5000,
+			navigation_timeout_ms = 8000,
+			expect_timeout_ms     = 5000,
+			ready_pipe_fd         = -1,
+			browser_opts          = bproc.Chrome_Options{
+				browser_path = disc.path,
+				sandbox      = .Auto,
+				headed       = false,
+			},
+		},
+		alloc,
+	)
+	delete(init_detail, alloc)
+	testing.expect(t, init_err == .None && d != nil)
+	if init_err != .None || d == nil {
+		return
+	}
+
+	d_th := thread.create(_hb_daemon_thread_proc)
+	d_th.data = d
+	thread.start(d_th)
+	defer {
+		_browser_daemon_request_stop(d)
+		thread.join(d_th)
+		thread.destroy(d_th)
+		_browser_daemon_destroy(d)
+	}
+
+	url := fmt.aprintf("http://127.0.0.1:%d/", srv.port, allocator = alloc)
+	defer delete(url, alloc)
+
+	// 1. goto + set_cookie + get_cookies + clear_cookies
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "goto", url, "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "set_cookie", "tok", "abc", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "get_cookies", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "tok"))
+		testing.expect(t, strings.contains(c.stdout, "abc"))
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "clear_cookies", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+
+	// 2. set_storage + remove_storage + clear_storage + invalid kind rejected with exit 2!
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "set_storage", "local", "k1", "v1", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "remove_storage", "local", "k1", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "clear_storage", "all", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "set_storage", "bogus", "k1", "v1", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+
+	// 3. drag shorthand
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "drag", "#cs", "#cd", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "expect", "text", "#co", "cli-dnd", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+
+	// 4. click download + wait_download shorthand (verify per-session downloads_dir confinement!)
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "click", "#cdl", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "wait_download", "cli-report.csv", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "cli-report.csv"))
+		testing.expect(t, strings.contains(c.stdout, "/downloads/sota1/"))
+	}
+
+	// P2: Negative tab index MUST exit with code 2 (Usage_Or_Config)!
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "switch_tab", "-1", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+
+	// 5. popup + tabs + status (reporting tab_count: 2) + switch_tab + close_tab shorthands!
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "click", "#cpop", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "wait_popup", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "CLI Popup"))
+	}
+	{
+		c := _hb_run_capture({"browser", "status", "--session", "sota1", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"tab_count":2`))
+		testing.expect(t, strings.contains(c.stdout, `"tabs":[`))
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "tabs", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "CLI Popup"))
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "switch_tab", "0", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "switch_tab", "latest", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "close_tab", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+}
+
+@(test)
+test_compact_line_diff_unit :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Identical -> (no changes), changed=false
+	d0, ch0 := _compute_compact_line_diff("a\nb\nc\n", "a\nb\nc", alloc)
+	testing.expect_value(t, d0, "(no changes)")
+	testing.expect(t, !ch0)
+	delete(d0, alloc)
+
+	// Added line in middle
+	d1, ch1 := _compute_compact_line_diff("line1\nline2\nline4", "line1\nline2\nline3\nline4", alloc)
+	testing.expect(t, ch1)
+	testing.expect_value(t, d1, "+ line3")
+	delete(d1, alloc)
+
+	// Replaced line
+	d2, ch2 := _compute_compact_line_diff("hdr\n- button \"Old\" [@e1]\nfoot", "hdr\n- button \"New\" [@e1]\nfoot", alloc)
+	testing.expect(t, ch2)
+	testing.expect_value(t, d2, "- - button \"Old\" [@e1]\n+ - button \"New\" [@e1]")
+	delete(d2, alloc)
+}
+
+@(private = "file")
+_CLI_Telemetry_Srv :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+_cli_telemetry_http_proc :: proc(th: ^thread.Thread) {
+	srv := (^_CLI_Telemetry_Srv)(th.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		buf: [1024]u8
+		n, rerr := net.recv_tcp(sock, buf[:])
+		if rerr == nil && n > 0 {
+			req := string(buf[:n])
+			if strings.has_prefix(req, "GET /api/fail") || strings.has_prefix(req, "GET /favicon.ico") {
+				body := "missing"
+				hdr := fmt.aprintf(
+					"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(body),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)body)
+				delete(hdr, context.allocator)
+			} else {
+				html := `<!doctype html><html><head><meta charset="utf-8"><title>Telemetry & Diff</title></head>` +
+					`<body><h1 id="hd">Tasks</h1>` +
+					`<button id="add-btn" type="button" onclick="const li=document.createElement('li');li.textContent='New Item';document.getElementById('list').appendChild(li);">Add Task</button>` +
+					`<ul id="list"><li>Initial Item</li></ul></body></html>`
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(html),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)html)
+				delete(hdr, context.allocator)
+			}
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_browser_run_inline_telemetry_and_snapshot_diff :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+
+	srv := _CLI_Telemetry_Srv{listener = listener, port = ep.port}
+	srv_th := thread.create(_cli_telemetry_http_proc)
+	srv_th.data = &srv
+	thread.start(srv_th)
+	defer {
+		sync.atomic_store_explicit(&srv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(srv_th)
+		thread.destroy(srv_th)
+	}
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-ux-live-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Write mimir.toml ignoring /favicon.ico so initial page load has net_errors=0!
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+	cfg_body := "[workspace]\ninclude = [\"src/**\"]\nignore = []\nrespect_gitignore = false\nthreads = 1\n\n[test.e2e]\nignore_network_urls = [\"/favicon.ico\"]\nignore_console_errors = [\"IGNORED_NOISE\"]\n"
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_body), nil)
+
+	d, init_detail, init_err := _browser_daemon_init(
+		_Browser_Daemon_Config{
+			workspace_root        = tmp_dir,
+			session_name          = "ux1",
+			viewport              = "1024x720",
+			idle_timeout_s        = 60,
+			action_timeout_ms     = 5000,
+			navigation_timeout_ms = 8000,
+			expect_timeout_ms     = 5000,
+			ready_pipe_fd         = -1,
+			browser_opts          = bproc.Chrome_Options{
+				browser_path = disc.path,
+				sandbox      = .Auto,
+				headed       = false,
+			},
+		},
+		alloc,
+	)
+	delete(init_detail, alloc)
+	testing.expect(t, init_err == .None && d != nil)
+	if init_err != .None || d == nil {
+		return
+	}
+
+	d_th := thread.create(_hb_daemon_thread_proc)
+	d_th.data = d
+	thread.start(d_th)
+	defer {
+		_browser_daemon_request_stop(d)
+		thread.join(d_th)
+		thread.destroy(d_th)
+		_browser_daemon_destroy(d)
+	}
+
+	url := fmt.aprintf("http://127.0.0.1:%d/", srv.port, allocator = alloc)
+	defer delete(url, alloc)
+
+	// 1. Clean `browser run goto` emits `js_errors=0 net_errors=0` in text mode!
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "ux1", "goto", url}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expectf(t, strings.contains(c.stdout, "js_errors=0 net_errors=0"), "expected inline zero telemetry, got: %q", c.stdout)
+	}
+
+	// 2. Triggering an ignored console error + ignored /favicon.ico MUST report js_errors=0 net_errors=0!
+	{
+		c := _hb_run_capture(
+			{"browser", "run", "--session", "ux1", "eval", "console.error('IGNORED_NOISE x'); fetch('/favicon.ico').then(r => r.status)", "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expectf(t, strings.contains(c.stdout, `"js_errors":0,"net_errors":0`), "expected ignored errors to stay 0, got: %q", c.stdout)
+	}
+
+	// 3. Triggering an unignored console error + unignored 404 MUST emit non-zero inline telemetry in BOTH text and JSON!
+	{
+		c := _hb_run_capture(
+			{"browser", "run", "--session", "ux1", "eval", "console.error('SILENT_BOOM_1'); fetch('/api/fail').then(r => r.status)"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expectf(t, strings.contains(c.stdout, "js_errors=1 net_errors=1"), "expected js_errors=1 net_errors=1, got: %q", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, "js_error: SILENT_BOOM_1"), "expected inline js_error line, got: %q", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, "net_error: GET ") && strings.contains(c.stdout, "/api/fail status=404"), "expected inline net_error line, got: %q", c.stdout)
+	}
+
+	// 4. Next clean run MUST be delta-only (`js_errors:0, net_errors:0`) — previous errors do NOT repeat!
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "ux1", "eval", "1 + 1", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"type":"browser_run"`))
+		testing.expect(t, strings.contains(c.stdout, `"js_errors":0,"net_errors":0`))
+	}
+
+	// 5. Non-zero JSONL run emits additive `"js_errors"`, `"net_errors"`, `"js_error_tail"`, `"net_error_tail"`!
+	{
+		c := _hb_run_capture(
+			{"browser", "run", "--session", "ux1", "eval", "console.error('JSON_BOOM_2'); fetch('/api/fail').then(r => r.status)", "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"js_errors":1,"net_errors":1`))
+		testing.expect(t, strings.contains(c.stdout, `"js_error_tail":["JSON_BOOM_2"]`))
+		testing.expect(t, strings.contains(c.stdout, `"net_error_tail":["GET `))
+	}
+
+	// 6. `snapshot --diff` first call on fresh session -> returns full snapshot with `(initial snapshot)` / `diff:false`!
+	{
+		c := _hb_run_capture({"browser", "snapshot", "--session", "ux1", "--diff"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expectf(t, strings.contains(c.stdout, "(initial snapshot)"), "expected initial snapshot note, got: %q", c.stdout)
+		testing.expect(t, strings.contains(c.stdout, "Add Task"))
+		testing.expect(t, strings.contains(c.stdout, "Initial Item"))
+	}
+
+	// 7. Second `snapshot --diff` with NO DOM mutation -> returns `(no changes)` and JSON `"diff":true,"changed":false`!
+	{
+		c := _hb_run_capture({"browser", "snapshot", "--session", "ux1", "--diff"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, strings.trim_space(c.stdout), "(no changes)")
+	}
+	{
+		c := _hb_run_capture({"browser", "snapshot", "--session", "ux1", "--diff", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"diff":true,"changed":false`))
+		testing.expect(t, strings.contains(c.stdout, `"snapshot":"(no changes)"`))
+	}
+
+	// 8. Mutate DOM (`click #add-btn`) -> `snapshot --diff` emits ONLY compact `+ ` diff line with "New Item"
+	//    and does NOT repeat unchanged "Tasks" / "Add Task" lines!
+	{
+		c_clk := _hb_run_capture({"browser", "run", "--session", "ux1", "click", "#add-btn"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c_clk)
+		testing.expect_value(t, c_clk.code, Exit_Code.Ok)
+	}
+	{
+		c := _hb_run_capture({"browser", "snapshot", "--session", "ux1", "--diff", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expectf(t, strings.contains(c.stdout, `"diff":true,"changed":true`), "expected changed diff JSON, got: %q", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, "+ ") && strings.contains(c.stdout, "New Item"), "expected + New Item diff, got: %q", c.stdout)
+		testing.expect(t, !strings.contains(c.stdout, "Add Task"))
+	}
+
+	// 9. Immediately calling `snapshot --diff` again MUST report `(no changes)` (proving baseline updated)!
+	{
+		c := _hb_run_capture({"browser", "snapshot", "--session", "ux1", "--diff"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, strings.trim_space(c.stdout), "(no changes)")
 	}
 }

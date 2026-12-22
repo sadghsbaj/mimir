@@ -3,6 +3,7 @@ package browser_cdp
 
 import "core:fmt"
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -36,6 +37,8 @@ session_telemetry_destroy :: proc(tel: ^Session_Telemetry) {
 	for i in 0 ..< tel.console_count {
 		delete(tel.console_ring[i].level, a)
 		delete(tel.console_ring[i].text, a)
+		delete(tel.console_ring[i].source, a)
+		delete(tel.console_ring[i].url, a)
 	}
 	for i in 0 ..< tel.exception_count {
 		delete(tel.exception_ring[i].text, a)
@@ -323,9 +326,13 @@ session_console_snapshot :: proc(
 		src := tel.console_ring[(start + i) % CONSOLE_RING_CAP]
 		lvl, _ := strings.clone(src.level, allocator)
 		txt, _ := strings.clone(src.text, allocator)
+		src_s, _ := strings.clone(src.source, allocator)
+		url_s, _ := strings.clone(src.url, allocator)
 		out[i] = Console_Entry{
 			level        = lvl,
 			text         = txt,
+			source       = src_s,
+			url          = url_s,
 			timestamp_ms = src.timestamp_ms,
 			seq          = src.seq,
 		}
@@ -382,9 +389,13 @@ session_telemetry_console_since :: proc(
 		src := tel.console_ring[(start + i) % CONSOLE_RING_CAP]
 		lvl, _ := strings.clone(src.level, allocator)
 		txt, _ := strings.clone(src.text, allocator)
+		src_s, _ := strings.clone(src.source, allocator)
+		url_s, _ := strings.clone(src.url, allocator)
 		out[i] = Console_Entry{
 			level        = lvl,
 			text         = txt,
+			source       = src_s,
+			url          = url_s,
 			timestamp_ms = src.timestamp_ms,
 			seq          = src.seq,
 		}
@@ -396,6 +407,8 @@ console_snapshot_destroy :: proc(entries: []Console_Entry, allocator: mem.Alloca
 	for e in entries {
 		delete(e.level, allocator)
 		delete(e.text, allocator)
+		delete(e.source, allocator)
+		delete(e.url, allocator)
 	}
 	delete(entries, allocator)
 }
@@ -636,7 +649,7 @@ exception_snapshot_destroy :: proc(entries: []Exception_Entry, allocator: mem.Al
 }
 
 @(private = "file")
-push_console :: proc(tel: ^Session_Telemetry, level, text: string, ts: f64) {
+push_console :: proc(tel: ^Session_Telemetry, level, text: string, ts: f64, source_kind: string = "", url: string = "") {
 	sync.mutex_lock(&tel.mu)
 	defer sync.mutex_unlock(&tel.mu)
 
@@ -644,15 +657,27 @@ push_console :: proc(tel: ^Session_Telemetry, level, text: string, ts: f64) {
 	if tel.console_count == CONSOLE_RING_CAP {
 		delete(tel.console_ring[slot].level, tel.allocator)
 		delete(tel.console_ring[slot].text, tel.allocator)
+		delete(tel.console_ring[slot].source, tel.allocator)
+		delete(tel.console_ring[slot].url, tel.allocator)
 	} else {
 		tel.console_count += 1
 	}
 	lvl, _ := strings.clone(level, tel.allocator)
 	txt, _ := strings.clone(text, tel.allocator)
+	src_c := ""
+	if len(source_kind) > 0 {
+		src_c, _ = strings.clone(source_kind, tel.allocator)
+	}
+	url_c := ""
+	if len(url) > 0 {
+		url_c, _ = strings.clone(url, tel.allocator)
+	}
 	tel.console_seq += 1
 	tel.console_ring[slot] = Console_Entry{
 		level        = lvl,
 		text         = txt,
+		source       = src_c,
+		url          = url_c,
 		timestamp_ms = ts,
 		seq          = tel.console_seq,
 	}
@@ -886,8 +911,10 @@ handle_cdp_event :: proc(
 		if entry, ok := json.object_get_object(params, "entry"); ok {
 			lvl, _ := json.object_get_string(entry, "level")
 			txt, _ := json.object_get_string(entry, "text")
+			src_kind, _ := json.object_get_string(entry, "source")
+			entry_url, _ := json.object_get_string(entry, "url")
 			ts, _ := json.object_get_number(entry, "timestamp")
-			push_console(tel, lvl, txt, ts)
+			push_console(tel, lvl, txt, ts, src_kind, entry_url)
 		}
 
 	case "Runtime.exceptionThrown":
@@ -1082,7 +1109,738 @@ handle_cdp_event :: proc(
 			tel.frame_navigated_seq += 1
 			sync.mutex_unlock(&tel.mu)
 		}
+		if params != nil && len(session_id) > 0 {
+			if fobj, fok := json.object_get_object(params, "frame"); fok {
+				parent_id, has_parent := json.object_get_string(fobj, "parentId")
+				if !has_parent || len(parent_id) == 0 {
+					furl, uok := json.object_get_string(fobj, "url")
+					if uok && len(furl) > 0 {
+						update_child_frame_url_by_session(c, session_id, furl)
+					}
+				}
+			}
+		}
+
+	case "Browser.downloadWillBegin":
+		if params == nil {
+			return
+		}
+		guid, _ := json.object_get_string(params, "guid")
+		if len(guid) == 0 {
+			return
+		}
+		url, _ := json.object_get_string(params, "url")
+		fname, _ := json.object_get_string(params, "suggestedFilename")
+		fid, _ := json.object_get_string(params, "frameId")
+		handle_download_will_begin(c, session_id, guid, url, fname, fid)
+
+	case "Browser.downloadProgress":
+		if params == nil {
+			return
+		}
+		guid, _ := json.object_get_string(params, "guid")
+		if len(guid) == 0 {
+			return
+		}
+		total_f, _ := json.object_get_number(params, "totalBytes")
+		recv_f, _ := json.object_get_number(params, "receivedBytes")
+		state_s, _ := json.object_get_string(params, "state")
+		st := Download_State.In_Progress
+		if state_s == "completed" {
+			st = .Completed
+		} else if state_s == "canceled" {
+			st = .Canceled
+		}
+		handle_download_progress(c, session_id, guid, i64(total_f), i64(recv_f), st)
+
+	case "Target.targetCreated", "Target.targetInfoChanged":
+		if params == nil {
+			return
+		}
+		if tinfo, ok := json.object_get_object(params, "targetInfo"); ok {
+			tid, _ := json.object_get_string(tinfo, "targetId")
+			ttype, _ := json.object_get_string(tinfo, "type")
+			title, _ := json.object_get_string(tinfo, "title")
+			url, _ := json.object_get_string(tinfo, "url")
+			bcid, _ := json.object_get_string(tinfo, "browserContextId")
+			opener, _ := json.object_get_string(tinfo, "openerId")
+			if len(tid) > 0 {
+				upsert_target_info(c, tid, ttype, title, url, bcid, opener)
+				if ttype == "iframe" {
+					update_child_frame_info(c, tid, url, title)
+				}
+			}
+		}
+
+	case "Target.targetDestroyed":
+		if params == nil {
+			return
+		}
+		if tid, ok := json.object_get_string(params, "targetId"); ok && len(tid) > 0 {
+			remove_target_info(c, tid)
+			remove_child_frame_by_target(c, tid)
+		}
+
+	case "Target.attachedToTarget":
+		if params == nil {
+			return
+		}
+		child_sid, _ := json.object_get_string(params, "sessionId")
+		if len(child_sid) == 0 {
+			return
+		}
+		if tinfo, ok := json.object_get_object(params, "targetInfo"); ok {
+			ttype, _ := json.object_get_string(tinfo, "type")
+			tid, _ := json.object_get_string(tinfo, "targetId")
+			url, _ := json.object_get_string(tinfo, "url")
+			title, _ := json.object_get_string(tinfo, "title")
+			if ttype == "iframe" {
+				register_child_frame(c, session_id, child_sid, tid, url, title)
+				csid_c, _ := strings.clone(child_sid, c.allocator)
+				enqueue_async_event(c, Async_Event{
+					kind        = .Child_Frame_Attach,
+					child_frame = Child_Frame_Attach_Event{
+						child_session_id = csid_c,
+						allocator        = c.allocator,
+					},
+				})
+			}
+		}
+
+	case "Target.detachedFromTarget":
+		if params == nil {
+			return
+		}
+		if detached_sid, ok := json.object_get_string(params, "sessionId"); ok && len(detached_sid) > 0 {
+			remove_child_frame_by_session(c, detached_sid)
+		}
 	}
+}
+
+@(private = "file")
+free_download_slot :: proc(e: ^Download_Entry, allocator: mem.Allocator) {
+	delete(e.guid, allocator)
+	delete(e.url, allocator)
+	delete(e.suggested_filename, allocator)
+	delete(e.frame_id, allocator)
+	delete(e.session_id, allocator)
+	e^ = {}
+}
+
+@(private = "file")
+handle_download_will_begin :: proc(
+	c: ^Client,
+	session_id, guid, url, suggested_filename, frame_id: string,
+) {
+	sync.mutex_lock(&c.downloads_mu)
+	defer sync.mutex_unlock(&c.downloads_mu)
+
+	// Update existing entry if progress arrived before willBegin.
+	for i in 0 ..< c.downloads_count {
+		idx := (c.downloads_head - 1 - i + DOWNLOAD_RING_CAP) % DOWNLOAD_RING_CAP
+		if c.downloads[idx].guid == guid {
+			delete(c.downloads[idx].url, c.allocator)
+			delete(c.downloads[idx].suggested_filename, c.allocator)
+			delete(c.downloads[idx].frame_id, c.allocator)
+			delete(c.downloads[idx].session_id, c.allocator)
+			c.downloads[idx].url, _ = strings.clone(url, c.allocator)
+			c.downloads[idx].suggested_filename, _ = strings.clone(suggested_filename, c.allocator)
+			c.downloads[idx].frame_id, _ = strings.clone(frame_id, c.allocator)
+			c.downloads[idx].session_id, _ = strings.clone(session_id, c.allocator)
+			sync.cond_broadcast(&c.downloads_cond)
+			return
+		}
+	}
+
+	slot := c.downloads_head
+	if c.downloads_count == DOWNLOAD_RING_CAP {
+		free_download_slot(&c.downloads[slot], c.allocator)
+	} else {
+		c.downloads_count += 1
+	}
+	c.downloads_seq += 1
+	guid_c, _ := strings.clone(guid, c.allocator)
+	url_c, _ := strings.clone(url, c.allocator)
+	fname_c, _ := strings.clone(suggested_filename, c.allocator)
+	fid_c, _ := strings.clone(frame_id, c.allocator)
+	sid_c, _ := strings.clone(session_id, c.allocator)
+	c.downloads[slot] = Download_Entry{
+		guid               = guid_c,
+		url                = url_c,
+		suggested_filename = fname_c,
+		frame_id           = fid_c,
+		session_id         = sid_c,
+		state              = .In_Progress,
+		seq                = c.downloads_seq,
+	}
+	c.downloads_head = (slot + 1) % DOWNLOAD_RING_CAP
+	sync.cond_broadcast(&c.downloads_cond)
+}
+
+@(private = "file")
+handle_download_progress :: proc(
+	c: ^Client,
+	session_id, guid: string,
+	total_bytes, received_bytes: i64,
+	state: Download_State,
+) {
+	sync.mutex_lock(&c.downloads_mu)
+	defer sync.mutex_unlock(&c.downloads_mu)
+
+	for i in 0 ..< c.downloads_count {
+		idx := (c.downloads_head - 1 - i + DOWNLOAD_RING_CAP) % DOWNLOAD_RING_CAP
+		if c.downloads[idx].guid == guid {
+			c.downloads[idx].total_bytes = total_bytes
+			c.downloads[idx].received_bytes = received_bytes
+			c.downloads[idx].state = state
+			sync.cond_broadcast(&c.downloads_cond)
+			return
+		}
+	}
+
+	// Progress arrived before downloadWillBegin: create placeholder slot.
+	slot := c.downloads_head
+	if c.downloads_count == DOWNLOAD_RING_CAP {
+		free_download_slot(&c.downloads[slot], c.allocator)
+	} else {
+		c.downloads_count += 1
+	}
+	c.downloads_seq += 1
+	guid_c, _ := strings.clone(guid, c.allocator)
+	sid_c, _ := strings.clone(session_id, c.allocator)
+	c.downloads[slot] = Download_Entry{
+		guid           = guid_c,
+		session_id     = sid_c,
+		total_bytes    = total_bytes,
+		received_bytes = received_bytes,
+		state          = state,
+		seq            = c.downloads_seq,
+	}
+	c.downloads_head = (slot + 1) % DOWNLOAD_RING_CAP
+	sync.cond_broadcast(&c.downloads_cond)
+}
+
+@(require_results)
+downloads_latest_seq :: proc(c: ^Client) -> u64 {
+	if c == nil {
+		return 0
+	}
+	sync.mutex_lock(&c.downloads_mu)
+	defer sync.mutex_unlock(&c.downloads_mu)
+	return c.downloads_seq
+}
+
+@(require_results)
+downloads_snapshot_since :: proc(
+	c: ^Client,
+	since_seq: u64,
+	allocator: mem.Allocator,
+) -> []Download_Entry {
+	if c == nil {
+		return nil
+	}
+	sync.mutex_lock(&c.downloads_mu)
+	defer sync.mutex_unlock(&c.downloads_mu)
+	if c.downloads_count == 0 {
+		return nil
+	}
+	out, merr := make([dynamic]Download_Entry, 0, 4, allocator)
+	if merr != .None {
+		return nil
+	}
+	start := (c.downloads_head - c.downloads_count + DOWNLOAD_RING_CAP) % DOWNLOAD_RING_CAP
+	for i in 0 ..< c.downloads_count {
+		src := c.downloads[(start + i) % DOWNLOAD_RING_CAP]
+		if src.seq <= since_seq {
+			continue
+		}
+		guid_c, _ := strings.clone(src.guid, allocator)
+		url_c, _ := strings.clone(src.url, allocator)
+		fname_c, _ := strings.clone(src.suggested_filename, allocator)
+		fid_c, _ := strings.clone(src.frame_id, allocator)
+		sid_c, _ := strings.clone(src.session_id, allocator)
+		_, _ = append(&out, Download_Entry{
+			guid               = guid_c,
+			url                = url_c,
+			suggested_filename = fname_c,
+			frame_id           = fid_c,
+			session_id         = sid_c,
+			total_bytes        = src.total_bytes,
+			received_bytes     = src.received_bytes,
+			state              = src.state,
+			seq                = src.seq,
+		})
+	}
+	return out[:]
+}
+
+downloads_wait :: proc(c: ^Client, timeout_ms: int) {
+	if c == nil || timeout_ms <= 0 {
+		return
+	}
+	sync.mutex_lock(&c.downloads_mu)
+	_ = sync.cond_wait_with_timeout(&c.downloads_cond, &c.downloads_mu, time.Duration(timeout_ms) * time.Millisecond)
+	sync.mutex_unlock(&c.downloads_mu)
+}
+
+download_entries_destroy :: proc(entries: []Download_Entry, allocator: mem.Allocator) {
+	for e in entries {
+		delete(e.guid, allocator)
+		delete(e.url, allocator)
+		delete(e.suggested_filename, allocator)
+		delete(e.frame_id, allocator)
+		delete(e.session_id, allocator)
+	}
+	delete(entries, allocator)
+}
+
+@(private = "file")
+upsert_target_info :: proc(
+	c: ^Client,
+	target_id, target_type, title, url, browser_context_id, opener_id: string,
+) {
+	sync.mutex_lock(&c.targets_mu)
+	defer sync.mutex_unlock(&c.targets_mu)
+
+	if prev, exists := &c.targets[target_id]; exists {
+		if len(target_type) > 0 {
+			delete(prev.target_type, c.allocator)
+			prev.target_type, _ = strings.clone(target_type, c.allocator)
+		}
+		delete(prev.title, c.allocator)
+		prev.title, _ = strings.clone(title, c.allocator)
+		if len(url) > 0 {
+			delete(prev.url, c.allocator)
+			prev.url, _ = strings.clone(url, c.allocator)
+		}
+		if len(browser_context_id) > 0 {
+			delete(prev.browser_context_id, c.allocator)
+			prev.browser_context_id, _ = strings.clone(browser_context_id, c.allocator)
+		}
+		if len(opener_id) > 0 {
+			delete(prev.opener_id, c.allocator)
+			prev.opener_id, _ = strings.clone(opener_id, c.allocator)
+		}
+		sync.cond_broadcast(&c.targets_cond)
+		return
+	}
+
+	c.targets_seq += 1
+	k_c, kerr := strings.clone(target_id, c.allocator)
+	if kerr != .None {
+		return
+	}
+	tid_c, _ := strings.clone(target_id, c.allocator)
+	tt_c, _ := strings.clone(target_type, c.allocator)
+	ti_c, _ := strings.clone(title, c.allocator)
+	u_c, _ := strings.clone(url, c.allocator)
+	bc_c, _ := strings.clone(browser_context_id, c.allocator)
+	op_c, _ := strings.clone(opener_id, c.allocator)
+	c.targets[k_c] = Target_Info{
+		target_id          = tid_c,
+		target_type        = tt_c,
+		title              = ti_c,
+		url                = u_c,
+		browser_context_id = bc_c,
+		opener_id          = op_c,
+		seq                = c.targets_seq,
+	}
+	sync.cond_broadcast(&c.targets_cond)
+}
+
+@(private = "file")
+remove_target_info :: proc(c: ^Client, target_id: string) {
+	sync.mutex_lock(&c.targets_mu)
+	defer sync.mutex_unlock(&c.targets_mu)
+
+	found_k := ""
+	found := false
+	ti: Target_Info
+	for k, v in c.targets {
+		if k == target_id {
+			found_k = k
+			ti = v
+			found = true
+			break
+		}
+	}
+	if found {
+		delete_key(&c.targets, found_k)
+		delete(found_k, c.allocator)
+		delete(ti.target_id, c.allocator)
+		delete(ti.target_type, c.allocator)
+		delete(ti.title, c.allocator)
+		delete(ti.url, c.allocator)
+		delete(ti.browser_context_id, c.allocator)
+		delete(ti.opener_id, c.allocator)
+		sync.cond_broadcast(&c.targets_cond)
+	}
+}
+
+@(require_results)
+targets_for_context :: proc(
+	c: ^Client,
+	browser_context_id: string,
+	target_type: string,
+	allocator: mem.Allocator,
+) -> []Target_Info {
+	if c == nil {
+		return nil
+	}
+	sync.mutex_lock(&c.targets_mu)
+	defer sync.mutex_unlock(&c.targets_mu)
+
+	out, merr := make([dynamic]Target_Info, 0, 4, allocator)
+	if merr != .None {
+		return nil
+	}
+	for _, ti in c.targets {
+		if len(browser_context_id) > 0 && ti.browser_context_id != browser_context_id {
+			continue
+		}
+		if len(target_type) > 0 && ti.target_type != target_type {
+			continue
+		}
+		tid_c, _ := strings.clone(ti.target_id, allocator)
+		tt_c, _ := strings.clone(ti.target_type, allocator)
+		ttl_c, _ := strings.clone(ti.title, allocator)
+		u_c, _ := strings.clone(ti.url, allocator)
+		bc_c, _ := strings.clone(ti.browser_context_id, allocator)
+		op_c, _ := strings.clone(ti.opener_id, allocator)
+		_, _ = append(&out, Target_Info{
+			target_id          = tid_c,
+			target_type        = tt_c,
+			title              = ttl_c,
+			url                = u_c,
+			browser_context_id = bc_c,
+			opener_id          = op_c,
+			seq                = ti.seq,
+		})
+	}
+	if len(out) > 1 {
+		slice.sort_by(out[:], proc(a, b: Target_Info) -> bool {
+			return a.seq < b.seq
+		})
+	}
+	return out[:]
+}
+
+targets_wait :: proc(c: ^Client, timeout_ms: int) {
+	if c == nil || timeout_ms <= 0 {
+		return
+	}
+	sync.mutex_lock(&c.targets_mu)
+	_ = sync.cond_wait_with_timeout(&c.targets_cond, &c.targets_mu, time.Duration(timeout_ms) * time.Millisecond)
+	sync.mutex_unlock(&c.targets_mu)
+}
+
+target_info_slice_destroy :: proc(entries: []Target_Info, allocator: mem.Allocator) {
+	for ti in entries {
+		delete(ti.target_id, allocator)
+		delete(ti.target_type, allocator)
+		delete(ti.title, allocator)
+		delete(ti.url, allocator)
+		delete(ti.browser_context_id, allocator)
+		delete(ti.opener_id, allocator)
+	}
+	delete(entries, allocator)
+}
+
+@(private = "file")
+register_child_frame :: proc(
+	c: ^Client,
+	parent_session_id, child_session_id, target_id, url, title: string,
+) {
+	sync.mutex_lock(&c.child_frames_mu)
+	defer sync.mutex_unlock(&c.child_frames_mu)
+
+	if prev, exists := &c.child_frames[child_session_id]; exists {
+		delete(prev.parent_session_id, c.allocator)
+		delete(prev.target_id, c.allocator)
+		delete(prev.url, c.allocator)
+		delete(prev.title, c.allocator)
+		prev.parent_session_id, _ = strings.clone(parent_session_id, c.allocator)
+		prev.target_id, _ = strings.clone(target_id, c.allocator)
+		prev.url, _ = strings.clone(url, c.allocator)
+		prev.title, _ = strings.clone(title, c.allocator)
+		return
+	}
+	k_c, kerr := strings.clone(child_session_id, c.allocator)
+	if kerr != .None {
+		return
+	}
+	c.child_frames_seq += 1
+	p_c, _ := strings.clone(parent_session_id, c.allocator)
+	s_c, _ := strings.clone(child_session_id, c.allocator)
+	t_c, _ := strings.clone(target_id, c.allocator)
+	u_c, _ := strings.clone(url, c.allocator)
+	ti_c, _ := strings.clone(title, c.allocator)
+	c.child_frames[k_c] = Child_Frame_Session{
+		parent_session_id = p_c,
+		session_id        = s_c,
+		target_id         = t_c,
+		url               = u_c,
+		title             = ti_c,
+		seq               = c.child_frames_seq,
+	}
+}
+
+@(private = "file")
+update_child_frame_info :: proc(c: ^Client, target_id, url, title: string) {
+	sync.mutex_lock(&c.child_frames_mu)
+	defer sync.mutex_unlock(&c.child_frames_mu)
+	for k in c.child_frames {
+		cf := &c.child_frames[k]
+		if cf.target_id == target_id {
+			if len(url) > 0 {
+				delete(cf.url, c.allocator)
+				cf.url, _ = strings.clone(url, c.allocator)
+			}
+			delete(cf.title, c.allocator)
+			cf.title, _ = strings.clone(title, c.allocator)
+		}
+	}
+}
+
+@(private = "file")
+update_child_frame_url_by_session :: proc(c: ^Client, child_session_id, url: string) {
+	sync.mutex_lock(&c.child_frames_mu)
+	defer sync.mutex_unlock(&c.child_frames_mu)
+	if cf, ok := &c.child_frames[child_session_id]; ok {
+		delete(cf.url, c.allocator)
+		cf.url, _ = strings.clone(url, c.allocator)
+	}
+}
+
+@(private = "file")
+remove_child_frame_by_session :: proc(c: ^Client, child_session_id: string) {
+	sync.mutex_lock(&c.child_frames_mu)
+	found_k := ""
+	found := false
+	cf: Child_Frame_Session
+	for k, v in c.child_frames {
+		if k == child_session_id {
+			found_k = k
+			cf = v
+			found = true
+			break
+		}
+	}
+	if found {
+		delete_key(&c.child_frames, found_k)
+		delete(found_k, c.allocator)
+		delete(cf.parent_session_id, c.allocator)
+		delete(cf.session_id, c.allocator)
+		delete(cf.target_id, c.allocator)
+		delete(cf.url, c.allocator)
+		delete(cf.title, c.allocator)
+	}
+	sync.mutex_unlock(&c.child_frames_mu)
+
+	// P1-1: Reap per-session telemetry bucket for detached OOPIF outside `child_frames_mu`.
+	if found && len(child_session_id) > 0 {
+		session_telemetry_remove(c, child_session_id)
+	}
+}
+
+@(private = "file")
+remove_child_frame_by_target :: proc(c: ^Client, target_id: string) {
+	detached_sids, derr := make([dynamic]string, 0, 2, c.allocator)
+	if derr != .None {
+		return
+	}
+	defer {
+		for sid in detached_sids {
+			delete(sid, c.allocator)
+		}
+		delete(detached_sids)
+	}
+
+	sync.mutex_lock(&c.child_frames_mu)
+	to_remove, err := make([dynamic]string, 0, 2, c.allocator)
+	if err == .None {
+		for k, v in c.child_frames {
+			if v.target_id == target_id {
+				_, _ = append(&to_remove, k)
+			}
+		}
+		for k in to_remove {
+			if cf, ok := c.child_frames[k]; ok {
+				delete_key(&c.child_frames, k)
+				if sid_c, serr := strings.clone(cf.session_id, c.allocator); serr == .None {
+					_, _ = append(&detached_sids, sid_c)
+				}
+				delete(k, c.allocator)
+				delete(cf.parent_session_id, c.allocator)
+				delete(cf.session_id, c.allocator)
+				delete(cf.target_id, c.allocator)
+				delete(cf.url, c.allocator)
+				delete(cf.title, c.allocator)
+			}
+		}
+		delete(to_remove)
+	}
+	sync.mutex_unlock(&c.child_frames_mu)
+
+	// P1-1: Reap per-session telemetry buckets for every detached OOPIF outside `child_frames_mu`.
+	for sid in detached_sids {
+		if len(sid) > 0 {
+			session_telemetry_remove(c, sid)
+		}
+	}
+}
+
+// Look up metadata for a single attached OOPIF child session (used to walk nested OOPIF parent chains).
+@(require_results)
+child_frame_lookup :: proc(
+	c: ^Client,
+	child_session_id: string,
+	allocator: mem.Allocator,
+) -> (Child_Frame_Session, bool) {
+	if c == nil || len(child_session_id) == 0 {
+		return {}, false
+	}
+	sync.mutex_lock(&c.child_frames_mu)
+	defer sync.mutex_unlock(&c.child_frames_mu)
+	cf, ok := c.child_frames[child_session_id]
+	if !ok {
+		return {}, false
+	}
+	p_c, _ := strings.clone(cf.parent_session_id, allocator)
+	s_c, _ := strings.clone(cf.session_id, allocator)
+	t_c, _ := strings.clone(cf.target_id, allocator)
+	u_c, _ := strings.clone(cf.url, allocator)
+	ti_c, _ := strings.clone(cf.title, allocator)
+	return Child_Frame_Session{
+		parent_session_id = p_c,
+		session_id        = s_c,
+		target_id         = t_c,
+		url               = u_c,
+		title             = ti_c,
+		seq               = cf.seq,
+	}, true
+}
+
+child_frame_session_destroy :: proc(cf: ^Child_Frame_Session, allocator: mem.Allocator) {
+	if cf == nil || allocator.procedure == nil {
+		return
+	}
+	delete(cf.parent_session_id, allocator)
+	delete(cf.session_id, allocator)
+	delete(cf.target_id, allocator)
+	delete(cf.url, allocator)
+	delete(cf.title, allocator)
+	cf^ = {}
+}
+
+// Return all attached OOPIF child frame sessions descending from `parent_session_id` (sorted by attach order).
+@(require_results)
+child_frames_for_parent :: proc(
+	c: ^Client,
+	parent_session_id: string,
+	allocator: mem.Allocator,
+) -> []Child_Frame_Session {
+	if c == nil || len(parent_session_id) == 0 {
+		return nil
+	}
+	sync.mutex_lock(&c.child_frames_mu)
+	defer sync.mutex_unlock(&c.child_frames_mu)
+
+	if len(c.child_frames) == 0 {
+		return nil
+	}
+	out, merr := make([dynamic]Child_Frame_Session, 0, 4, allocator)
+	if merr != .None {
+		return nil
+	}
+	frontier, ferr := make([dynamic]string, 0, 4, allocator)
+	if ferr != .None {
+		delete(out)
+		return nil
+	}
+	defer delete(frontier)
+	_, _ = append(&frontier, parent_session_id)
+
+	seen, serr := make(map[string]struct{}, 8, allocator)
+	if serr != .None {
+		delete(out)
+		return nil
+	}
+	defer delete(seen)
+	seen[parent_session_id] = {}
+
+	head := 0
+	for head < len(frontier) {
+		cur_parent := frontier[head]
+		head += 1
+		for _, cf in c.child_frames {
+			if cf.parent_session_id != cur_parent {
+				continue
+			}
+			if _, dup := seen[cf.session_id]; dup {
+				continue
+			}
+			seen[cf.session_id] = {}
+			_, _ = append(&frontier, cf.session_id)
+			p_c, _ := strings.clone(cf.parent_session_id, allocator)
+			s_c, _ := strings.clone(cf.session_id, allocator)
+			t_c, _ := strings.clone(cf.target_id, allocator)
+			u_c, _ := strings.clone(cf.url, allocator)
+			ti_c, _ := strings.clone(cf.title, allocator)
+			_, _ = append(&out, Child_Frame_Session{
+				parent_session_id = p_c,
+				session_id        = s_c,
+				target_id         = t_c,
+				url               = u_c,
+				title             = ti_c,
+				seq               = cf.seq,
+			})
+		}
+	}
+
+	if len(out) > 1 {
+		slice.sort_by(out[:], proc(a, b: Child_Frame_Session) -> bool {
+			return a.seq < b.seq
+		})
+	}
+	return out[:]
+}
+
+@(require_results)
+child_frame_exists :: proc(c: ^Client, parent_session_id, child_session_id: string) -> bool {
+	if c == nil || len(child_session_id) == 0 {
+		return false
+	}
+	frames := child_frames_for_parent(c, parent_session_id, c.allocator)
+	defer child_frame_sessions_destroy(frames, c.allocator)
+	for f in frames {
+		if f.session_id == child_session_id {
+			return true
+		}
+	}
+	return false
+}
+
+child_frames_remove_for_parent :: proc(c: ^Client, parent_session_id: string) {
+	if c == nil || len(parent_session_id) == 0 {
+		return
+	}
+	frames := child_frames_for_parent(c, parent_session_id, c.allocator)
+	defer child_frame_sessions_destroy(frames, c.allocator)
+	for f in frames {
+		remove_child_frame_by_session(c, f.session_id)
+	}
+}
+
+child_frame_sessions_destroy :: proc(entries: []Child_Frame_Session, allocator: mem.Allocator) {
+	for cf in entries {
+		delete(cf.parent_session_id, allocator)
+		delete(cf.session_id, allocator)
+		delete(cf.target_id, allocator)
+		delete(cf.url, allocator)
+		delete(cf.title, allocator)
+	}
+	delete(entries, allocator)
 }
 
 @(private = "file")

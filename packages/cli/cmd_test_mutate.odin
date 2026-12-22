@@ -293,7 +293,7 @@ _cmd_test_mutate :: proc(
 					io_ctx.stderr,
 					"error: unknown mutator family '",
 					bad,
-					"' (valid: all, arithmetic, equality, logical, conditional, boolean, block, string, array, object, optional_chain, method_expr, assignment, update, regex)",
+					"' (valid: all, arithmetic, equality, logical, conditional, boolean, block, string, array, object, optional_chain, method_expr, assignment, update, regex, arrow, unary, bitwise)",
 				)
 			}
 			return .Usage_Or_Config
@@ -544,7 +544,7 @@ _write_test_mutate_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"  --budget <N>           Maximum mutants to execute (0 = unlimited)\n" +
 		"  --mutators <csv>       Mutator families (all, arithmetic, equality, logical, conditional,\n" +
 		"                         boolean, block, string, array, object, optional_chain, method_expr,\n" +
-		"                         assignment, update, regex; prefix '!' to exclude)\n" +
+		"                         assignment, update, regex, arrow, unary, bitwise; prefix '!' to exclude)\n" +
 		"  --workers <N>          Parallel worker processes (0..64; 0 = auto)\n" +
 		"  --timeout-ms <N>       Base per-mutant timeout in ms (500..600000)\n" +
 		"  --timeout-factor <N>   Adaptive timeout multiplier on covering test duration (1..20)\n" +

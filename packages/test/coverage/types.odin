@@ -81,6 +81,7 @@ File_Coverage :: struct {
 	funcs_total:       u32,
 	stmts_hit:         u32,
 	stmts_total:       u32,
+	stmt_pct:          f64,
 	line_pct:          f64,
 	branch_pct:        f64,
 	func_pct:          f64,
@@ -99,6 +100,7 @@ Coverage_Totals :: struct {
 	funcs_total:    u32,
 	stmts_hit:      u32,
 	stmts_total:    u32,
+	stmt_pct:       f64,
 	line_pct:       f64,
 	branch_pct:     f64,
 	func_pct:       f64,
@@ -282,11 +284,12 @@ sort_coverage_files :: proc(files: []File_Coverage) {
 	})
 }
 
-// P1-10: Returns true iff `fc` has 100% lines, 100% branches, AND 100% functions
-// with zero uncovered lines/functions/exports (never hides partial-branch files!).
+// P1-10: Returns true iff `fc` has 100% lines, 100% statements (when tracked), 100% branches,
+// AND 100% functions with zero uncovered lines/functions/exports (never hides partial-branch files!).
 @(require_results)
 file_is_full_100 :: #force_inline proc "contextless" (fc: File_Coverage) -> bool {
 	return fc.lines_hit >= fc.lines_total &&
+		(fc.stmts_total == 0 || fc.stmts_hit >= fc.stmts_total) &&
 		fc.branches_hit >= fc.branches_total &&
 		fc.funcs_hit >= fc.funcs_total &&
 		len(fc.uncovered_lines) == 0 &&
@@ -312,6 +315,7 @@ compute_coverage_totals :: proc "contextless" (files: []File_Coverage) -> Covera
 			t.files_full_100 += 1
 		}
 	}
+	t.stmt_pct = compute_pct(t.stmts_hit, t.stmts_total)
 	t.line_pct = compute_pct(t.lines_hit, t.lines_total)
 	t.branch_pct = compute_pct(t.branches_hit, t.branches_total)
 	t.func_pct = compute_pct(t.funcs_hit, t.funcs_total)

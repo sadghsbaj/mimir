@@ -378,3 +378,93 @@ test_h1_mutate_cli_changed_zero_targets_and_escalation_filter :: proc(t: ^testin
 		testing.expect(t, !saw_deleted, "deleted src/old.ts MUST NOT leak into preserved changed_rels")
 	}
 }
+
+@(test)
+test_u3_mutate_cli_17_families_help_aliases_and_dry_run :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. `--help` lists all 3 new mutator families (`arrow`, `unary`, `bitwise`).
+	{
+		c := _mutate_run_capture({"test", "mutate", "--help"}, ".", alloc)
+		defer _mutate_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "arrow") && strings.contains(c.stdout, "unary") && strings.contains(c.stdout, "bitwise"))
+	}
+
+	// 2. Invalid mutator error message lists all 17 canonical families.
+	{
+		c := _mutate_run_capture({"test", "mutate", "--mutators", "not_a_mutator"}, ".", alloc)
+		defer _mutate_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "arrow, unary, bitwise"))
+	}
+
+	// 3. End-to-end `--dry-run --json` with `--mutators arrow-function,unary-operator,bitwise-operator` aliases!
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-mutate-u3-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_mutate_write_file(
+		t,
+		tmp_dir,
+		{"src", "ops.mjs"},
+		"export const fn = (a, b) => (~a) & (b << 1);\n",
+		alloc,
+	)
+	_mutate_write_file(
+		t,
+		tmp_dir,
+		{"fake-runner.mjs"},
+		`import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const args = process.argv.slice(2);
+let outFile = '';
+let cfgFile = '';
+for (let i = 0; i < args.length; i++) {
+  if (args[i].startsWith('--outputFile=')) outFile = args[i].slice('--outputFile='.length);
+  else if (args[i] === '--config' && i + 1 < args.length) cfgFile = args[++i];
+}
+const runDir = path.dirname(cfgFile);
+const manifest = JSON.parse(fs.readFileSync(path.join(runDir, 'manifest.json'), 'utf8'));
+const covDir = process.env.MIMIR_MUTATE_COV_DIR || path.join(runDir, 'cov');
+const hits = new Set();
+globalThis.__mm = (id) => { hits.add(id); return false; };
+const mod = await import(pathToFileURL(manifest.files[0].schemataPath).href);
+if (mod.fn(0, 3) !== 6) process.exit(1);
+fs.mkdirSync(covDir, { recursive: true });
+fs.writeFileSync(path.join(covDir, 'cov-u3.ndjson'), JSON.stringify({ type: 'test', file: 'src/ops.test.mjs', name: 'ops', duration_ms: 2, ids: Array.from(hits) }) + '\n');
+if (outFile) fs.writeFileSync(outFile, JSON.stringify({ success: true, numTotalTests: 1, numPassedTests: 1, numFailedTests: 0, numPendingTests: 0, numTodoTests: 0, numTotalTestSuites: 1, numPassedTestSuites: 1, numFailedTestSuites: 0, testResults: [] }));
+process.exit(0);
+`,
+		alloc,
+	)
+	_mutate_write_file(
+		t,
+		tmp_dir,
+		{"mimir.toml"},
+		"[workspace]\n" +
+		"include = [\"src/**\"]\n" +
+		"ignore = [\".git/**\", \"node_modules/**\", \".mimir/**\"]\n" +
+		"respect_gitignore = true\n" +
+		"threads = 1\n\n" +
+		"[test]\n" +
+		"runner = \"custom\"\n" +
+		"runner_cmd = [\"node\", \"fake-runner.mjs\"]\n\n" +
+		"[test.mutate]\n" +
+		"type_check = false\n" +
+		"cache = false\n",
+		alloc,
+	)
+
+	c := _mutate_run_capture({"test", "mutate", "--mutators", "arrow-function,unary-operator,bitwise-operator", "--dry-run", "--json"}, tmp_dir, alloc)
+	defer _mutate_capture_destroy(&c)
+	testing.expectf(t, c.code == .Ok, "U3 dry-run failed: code=%v stderr=%q stdout=%q", c.code, c.stderr, c.stdout)
+	testing.expect(t, strings.contains(c.stdout, `"mutator":"arrow"`), "emits arrow mutant")
+	testing.expect(t, strings.contains(c.stdout, `"mutator":"unary"`), "emits unary mutant")
+	testing.expect(t, strings.contains(c.stdout, `"mutator":"bitwise"`), "emits bitwise mutant")
+	testing.expect(t, strings.contains(c.stdout, `"type":"mutate_summary","ok":true`), "summary ok:true")
+}

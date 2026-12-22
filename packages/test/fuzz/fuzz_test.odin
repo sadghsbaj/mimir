@@ -2446,3 +2446,388 @@ export function boom(n: number): number {
 	}
 	testing.expect_value(t, x19107_cnt, 2)
 }
+
+// =============================================================================
+// P2 Regression Test 1: Exact Export Location on Findings & Diagnostics (Mode A, Mode B, Hang, Repro)
+// =============================================================================
+
+@(private = "file")
+_json_val_to_u32 :: proc "contextless" (v: json.Value) -> (u32, bool) {
+	#partial switch n in v {
+	case json.Integer:
+		if n >= 0 {
+			return u32(n), true
+		}
+	case json.Float:
+		if n >= 0 {
+			return u32(n), true
+		}
+	}
+	return 0, false
+}
+
+@(test)
+test_p2_export_location_mode_a_mode_b_compact_and_jsonl :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("p2_loc", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	mode_a_src :=
+		"// line 1\n" +
+		"// line 2\n" +
+		"// line 3\n" +
+		"// line 4\n" +
+		"// line 5\n" +
+		"// line 6\n" +
+		"// line 7\n" +
+		"// line 8\n" +
+		"// line 9\n" +
+		"// line 10\n" +
+		"// line 11\n" +
+		"// line 12\n" +
+		"// line 13\n" +
+		"export function buggyLine14(n: number): number {\n" +
+		"\tif (n < 0) throw new Error(\"neg on line 14\");\n" +
+		"\treturn n;\n" +
+		"}\n" +
+		"// line 18\n" +
+		"export function hangLine19(s: string): boolean {\n" +
+		"\tif (s.length >= 0) {\n" +
+		"\t\tfor (;;) {}\n" +
+		"\t}\n" +
+		"\treturn true;\n" +
+		"}\n"
+
+	mode_a_path := _write_file_in_dir(dir, "src/loc_mode_a.ts", mode_a_src, alloc)
+	defer delete(mode_a_path, alloc)
+
+	// 1. Mode A crash (X19104) declared on line 14 -> exact 14:17-14:28 in compact & JSONL!
+	spec_a := fmt.aprintf("%s#buggyLine14", mode_a_path, allocator = alloc)
+	defer delete(spec_a, alloc)
+	ta := [1]string{spec_a}
+	rep_a, ok_a := run_fuzz(Fuzz_Options{
+		targets          = ta[:],
+		project_root     = dir,
+		time_ms          = 3000,
+		runs             = 200,
+		has_runs         = true,
+		seed             = 17,
+		has_seed         = true,
+		allow_throws     = "none",
+		has_allow_throws = true,
+	}, alloc)
+	defer fuzz_report_destroy(&rep_a)
+
+	testing.expect(t, !ok_a && len(rep_a.findings) == 1, "expected Mode A finding on line 14")
+	if len(rep_a.findings) == 1 {
+		f := &rep_a.findings[0]
+		testing.expect_value(t, f.line, u32(14))
+		testing.expect_value(t, f.col, u32(17))
+		testing.expect(t, sp.is_valid(f.span) && f.span.start > 0 && f.span.end > f.span.start, "expected non-zero byte span on finding")
+		testing.expect_value(t, f.span.end - f.span.start, u32(len("buggyLine14")))
+
+		cb: strings.Builder
+		strings.builder_init_len_cap(&cb, 0, 512, alloc)
+		defer strings.builder_destroy(&cb)
+		testing.expect_value(t, format_fuzz_report(strings.to_writer(&cb), &rep_a), .None)
+		compact := strings.to_string(cb)
+		testing.expectf(t, strings.contains(compact, "loc_mode_a.ts:14:17-14:28 E[X19104]"), "expected exact line:col in compact output, got:\n%s", compact)
+		testing.expect(t, !strings.contains(compact, ":1:1 E[X19104]"), "compact output must not report :1:1")
+		testing.expect(t, !strings.contains(compact, "at=0..0"), "compact output must not report at=0..0")
+
+		jb: strings.Builder
+		strings.builder_init_len_cap(&jb, 0, 1024, alloc)
+		defer strings.builder_destroy(&jb)
+		testing.expect_value(t, format_fuzz_report_jsonl(strings.to_writer(&jb), &rep_a), .None)
+		jsonl := strings.to_string(jb)
+
+		saw_finding_line := false
+		saw_diag_loc := false
+		lines := strings.split_lines(strings.trim_space(jsonl), alloc)
+		defer delete(lines, alloc)
+		for ln in lines {
+			parsed, perr := json.parse(transmute([]u8)ln, allocator = alloc)
+			testing.expect_value(t, perr, json.Error.None)
+			if perr != .None {
+				continue
+			}
+			defer json.destroy_value(parsed, alloc)
+			obj, is_o := parsed.(json.Object)
+			if !is_o {
+				continue
+			}
+			if tv, has_t := obj["type"]; has_t {
+				if ts, is_s := tv.(json.String); is_s && string(ts) == "fuzz_finding" {
+					lv, has_l := obj["line"]
+					testing.expect(t, has_l, "fuzz_finding JSONL must include line")
+					if lnum, lok := _json_val_to_u32(lv); lok {
+						testing.expect_value(t, lnum, u32(14))
+						saw_finding_line = true
+					}
+					if cv, has_col := obj["col"]; has_col {
+						if cnum, cok := _json_val_to_u32(cv); cok {
+							testing.expect_value(t, cnum, u32(17))
+						}
+					}
+				}
+			}
+			if cv, has_c := obj["c"]; has_c {
+				if cs, is_s := cv.(json.String); is_s && string(cs) == "X19104" {
+					at_arr, has_at := obj["at"].(json.Array)
+					loc_arr, has_loc := obj["loc"].(json.Array)
+					testing.expect(t, has_at && len(at_arr) == 2, "expected 2-element at array")
+					testing.expect(t, has_loc && len(loc_arr) == 4, "expected 4-element loc array")
+					if has_at && len(at_arr) == 2 && has_loc && len(loc_arr) == 4 {
+						s0, _ := _json_val_to_u32(at_arr[0])
+						s1, _ := _json_val_to_u32(at_arr[1])
+						l0, _ := _json_val_to_u32(loc_arr[0])
+						c0, _ := _json_val_to_u32(loc_arr[1])
+						l1, _ := _json_val_to_u32(loc_arr[2])
+						c1, _ := _json_val_to_u32(loc_arr[3])
+						testing.expect_value(t, s0, f.span.start)
+						testing.expect_value(t, s1, f.span.end)
+						testing.expect_value(t, l0, u32(14))
+						testing.expect_value(t, c0, u32(17))
+						testing.expect_value(t, l1, u32(14))
+						testing.expect_value(t, c1, u32(28))
+						saw_diag_loc = true
+					}
+				}
+			}
+		}
+		testing.expect(t, saw_finding_line, "expected fuzz_finding line=14 in JSONL")
+		testing.expect(t, saw_diag_loc, "expected X19104 diag loc=[14,17,14,28] in JSONL")
+
+		// 1b. --repro replay MUST also preserve exact line 14 location!
+		rep_repro, ok_repro := run_fuzz(Fuzz_Options{
+			project_root     = dir,
+			repro_path       = f.crash_file,
+			allow_throws     = "none",
+			has_allow_throws = true,
+		}, alloc)
+		defer fuzz_report_destroy(&rep_repro)
+		testing.expect(t, !ok_repro && len(rep_repro.findings) == 1, "expected repro to reproduce line-14 crash")
+		if len(rep_repro.findings) == 1 {
+			testing.expect_value(t, rep_repro.findings[0].line, u32(14))
+			rb: strings.Builder
+			strings.builder_init_len_cap(&rb, 0, 512, alloc)
+			defer strings.builder_destroy(&rb)
+			testing.expect_value(t, format_fuzz_report(strings.to_writer(&rb), &rep_repro), .None)
+			testing.expect(t, strings.contains(strings.to_string(rb), "loc_mode_a.ts:14:17-14:28 E[X19104]"), "repro compact diag must report line 14")
+		}
+	}
+
+	// 2. Mode A hang (X19105) declared on line 19 -> exact 19:17-19:27!
+	spec_h := fmt.aprintf("%s#hangLine19", mode_a_path, allocator = alloc)
+	defer delete(spec_h, alloc)
+	th := [1]string{spec_h}
+	rep_h, ok_h := run_fuzz(Fuzz_Options{
+		targets        = th[:],
+		project_root   = dir,
+		time_ms        = 2000,
+		runs           = 4,
+		has_runs       = true,
+		seed           = 3,
+		has_seed       = true,
+		timeout_ms     = 80,
+		has_timeout_ms = true,
+		no_shrink      = true,
+	}, alloc)
+	defer fuzz_report_destroy(&rep_h)
+	testing.expect(t, !ok_h && len(rep_h.findings) == 1, "expected X19105 hang finding on line 19")
+	if len(rep_h.findings) == 1 {
+		testing.expect_value(t, rep_h.findings[0].diag_code, DIAG_X_FUZZ_HANG_FOUND)
+		testing.expect_value(t, rep_h.findings[0].line, u32(19))
+		hb: strings.Builder
+		strings.builder_init_len_cap(&hb, 0, 512, alloc)
+		defer strings.builder_destroy(&hb)
+		testing.expect_value(t, format_fuzz_report(strings.to_writer(&hb), &rep_h), .None)
+		testing.expectf(t, strings.contains(strings.to_string(hb), "loc_mode_a.ts:19:17-19:27 E[X19105]"), "expected line 19 in hang compact output, got:\n%s", strings.to_string(hb))
+	}
+
+	// 3. Mode B (*.prop.ts): plain exported function on line 11 AND descriptor on line 17!
+	mode_b_src :=
+		"// line 1\n" +
+		"// line 2\n" +
+		"// line 3\n" +
+		"// line 4\n" +
+		"// line 5\n" +
+		"// line 6\n" +
+		"// line 7\n" +
+		"// line 8\n" +
+		"// line 9\n" +
+		"// line 10\n" +
+		"export function fuzzDeepLine11(n: number): number {\n" +
+		"\tif (n < 0) throw new Error(\"mode b fn bug\");\n" +
+		"\treturn n;\n" +
+		"}\n" +
+		"// line 15\n" +
+		"// line 16\n" +
+		"export const propDescriptorLine17 = {\n" +
+		"\tparams: [{ kind: \"int\", min: -5, max: 5 }],\n" +
+		"\trun(n: number) {\n" +
+		"\t\tif (n < 0) throw new Error(\"mode b desc bug\");\n" +
+		"\t},\n" +
+		"} as const;\n"
+
+	mode_b_path := _write_file_in_dir(dir, "src/loc_mode_b.prop.ts", mode_b_src, alloc)
+	defer delete(mode_b_path, alloc)
+	tb := [1]string{mode_b_path}
+	rep_b, ok_b := run_fuzz(Fuzz_Options{
+		targets          = tb[:],
+		project_root     = dir,
+		time_ms          = 4000,
+		runs             = 200,
+		has_runs         = true,
+		seed             = 19,
+		has_seed         = true,
+		allow_throws     = "none",
+		has_allow_throws = true,
+	}, alloc)
+	defer fuzz_report_destroy(&rep_b)
+
+	testing.expect(t, !ok_b && len(rep_b.findings) == 2, "expected 2 Mode B findings (fn line 11 + descriptor line 17)")
+	bb: strings.Builder
+	strings.builder_init_len_cap(&bb, 0, 1024, alloc)
+	defer strings.builder_destroy(&bb)
+	testing.expect_value(t, format_fuzz_report(strings.to_writer(&bb), &rep_b), .None)
+	b_compact := strings.to_string(bb)
+	testing.expectf(t, strings.contains(b_compact, "loc_mode_b.prop.ts:11:17-11:31 E[X19104]"), "expected Mode B plain fn at line 11, got:\n%s", b_compact)
+	testing.expectf(t, strings.contains(b_compact, "loc_mode_b.prop.ts:17:14-17:34 E[X19104]"), "expected Mode B descriptor at line 17, got:\n%s", b_compact)
+}
+
+// =============================================================================
+// P2 Regression Test 2: Clean Prototype Pollution Key Formatting & Exact X19106 Location
+// =============================================================================
+
+@(test)
+test_p2_proto_pollution_key_formatting :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("p2_proto_fmt", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	proto_src :=
+		"// line 1\n" +
+		"// line 2\n" +
+		"// line 3\n" +
+		"// line 4\n" +
+		"// line 5\n" +
+		"// line 6\n" +
+		"// line 7\n" +
+		"// line 8\n" +
+		"// line 9\n" +
+		"// line 10\n" +
+		"// line 11\n" +
+		"export function polluteEmptyKey(x: number): number {\n" +
+		"\t(String.prototype as any).charCodeAt = () => { throw new Error(\"hijacked\"); };\n" +
+		"\t(Object.prototype as any)[\"\"] = 1;\n" +
+		"\treturn x;\n" +
+		"}\n" +
+		"export function polluteSpacedKey(x: number): number {\n" +
+		"\t(Object.prototype as any)[\"a b\"] = 1;\n" +
+		"\treturn x;\n" +
+		"}\n" +
+		"export function polluteIdentKey(x: number): number {\n" +
+		"\t(Object.prototype as any).polluted = 1;\n" +
+		"\treturn x;\n" +
+		"}\n" +
+		"export function polluteDottedKey(x: number): number {\n" +
+		"\t(Object.prototype as any)[\"x.y\"] = 1;\n" +
+		"\treturn x;\n" +
+		"}\n"
+
+	target_path := _write_file_in_dir(dir, "src/proto_keys.ts", proto_src, alloc)
+	defer delete(target_path, alloc)
+
+	Case :: struct {
+		export_name:       string,
+		expected_line:     u32,
+		expected_end_col:  u32,
+		expected_key:      string,
+		expected_prop:     string,
+	}
+	cases := [4]Case{
+		{"polluteEmptyKey",  12, 32, "",         `Object.prototype[""]`},
+		{"polluteSpacedKey", 17, 33, "a b",      `Object.prototype["a b"]`},
+		{"polluteIdentKey",  21, 32, "polluted", `Object.prototype.polluted`},
+		{"polluteDottedKey", 25, 33, "x.y",      `Object.prototype["x.y"]`},
+	}
+
+	for tc in cases {
+		spec_arg := fmt.aprintf("%s#%s", target_path, tc.export_name, allocator = alloc)
+		defer delete(spec_arg, alloc)
+		targets := [1]string{spec_arg}
+		rep, ok := run_fuzz(Fuzz_Options{
+			targets      = targets[:],
+			project_root = dir,
+			time_ms      = 3000,
+			runs         = 16,
+			has_runs     = true,
+			seed         = 5,
+			has_seed     = true,
+			no_shrink    = true,
+		}, alloc)
+		defer fuzz_report_destroy(&rep)
+
+		testing.expectf(t, !ok && len(rep.findings) == 1, "expected X19106 finding for %s", tc.export_name)
+		if len(rep.findings) != 1 {
+			continue
+		}
+		f := &rep.findings[0]
+		testing.expect_value(t, f.oracle, Fuzz_Oracle_Kind.Prototype_Pollution)
+		testing.expect_value(t, f.diag_code, DIAG_X_FUZZ_PROTO_POLLUTION)
+		testing.expect_value(t, f.polluted_target, "Object.prototype")
+		testing.expect_value(t, f.polluted_key, tc.expected_key)
+		testing.expect_value(t, f.line, tc.expected_line)
+
+		expected_msg := fmt.aprintf("Mutated %s", tc.expected_prop, allocator = alloc)
+		defer delete(expected_msg, alloc)
+		testing.expect_value(t, f.error_message, expected_msg)
+
+		// Verify compact output formatting + exact X19106 line:col + zero trailing dot!
+		cb: strings.Builder
+		strings.builder_init_len_cap(&cb, 0, 512, alloc)
+		defer strings.builder_destroy(&cb)
+		testing.expect_value(t, format_fuzz_report(strings.to_writer(&cb), &rep), .None)
+		compact := strings.to_string(cb)
+
+		expected_pol_line := fmt.aprintf("  polluted: %s\n", tc.expected_prop, allocator = alloc)
+		defer delete(expected_pol_line, alloc)
+		testing.expectf(t, strings.contains(compact, expected_pol_line), "expected %q in compact output, got:\n%s", expected_pol_line, compact)
+		testing.expect(t, !strings.contains(compact, "Object.prototype.\n"), "compact output must never have ugly trailing dot")
+
+		expected_diag_loc := fmt.aprintf("proto_keys.ts:%d:17-%d:%d E[X19106]", tc.expected_line, tc.expected_line, tc.expected_end_col, allocator = alloc)
+		defer delete(expected_diag_loc, alloc)
+		testing.expectf(t, strings.contains(compact, expected_diag_loc), "expected %q in compact output, got:\n%s", expected_diag_loc, compact)
+
+		// Verify JSONL output parses strictly and carries formatted error_message + exact loc!
+		jb: strings.Builder
+		strings.builder_init_len_cap(&jb, 0, 1024, alloc)
+		defer strings.builder_destroy(&jb)
+		testing.expect_value(t, format_fuzz_report_jsonl(strings.to_writer(&jb), &rep), .None)
+		jsonl := strings.to_string(jb)
+		lines := strings.split_lines(strings.trim_space(jsonl), alloc)
+		defer delete(lines, alloc)
+		for ln in lines {
+			parsed, perr := json.parse(transmute([]u8)ln, allocator = alloc)
+			testing.expect_value(t, perr, json.Error.None)
+			if perr == .None {
+				if obj, is_o := parsed.(json.Object); is_o {
+					if tv, has_t := obj["type"]; has_t {
+						if ts, is_s := tv.(json.String); is_s && string(ts) == "fuzz_finding" {
+							em, _ := obj["error_message"].(json.String)
+							testing.expect_value(t, string(em), expected_msg)
+						}
+					}
+				}
+				json.destroy_value(parsed, alloc)
+			}
+		}
+	}
+}

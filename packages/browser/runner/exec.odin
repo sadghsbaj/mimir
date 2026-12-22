@@ -23,7 +23,71 @@ Run_Options :: struct {
 	max_runs:                      int,
 	fail_on_console_error:         bool,
 	fail_on_network_error:         bool,
+	ignore_console_errors:         []string,
+	ignore_network_urls:           []string,
 	disable_screenshot_on_failure: bool,
+}
+
+// Match `text` against a single ignore pattern:
+//   - If `pattern` contains `*`, performs linear non-backtracking wildcard match (`*` matches 0+ bytes).
+//   - Otherwise performs substring match (`strings.contains(text, pattern)`).
+@(require_results)
+matches_ignore_pattern :: proc(text: string, pattern: string) -> bool {
+	if len(pattern) == 0 {
+		return false
+	}
+	if strings.index_byte(pattern, '*') < 0 {
+		return strings.contains(text, pattern)
+	}
+	pi, ti := 0, 0
+	star_pi, star_ti := -1, 0
+	for ti < len(text) {
+		if pi < len(pattern) && pattern[pi] == text[ti] {
+			pi += 1
+			ti += 1
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			star_pi = pi
+			star_ti = ti
+			pi += 1
+		} else if star_pi >= 0 {
+			pi = star_pi + 1
+			star_ti += 1
+			ti = star_ti
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi += 1
+	}
+	return pi == len(pattern)
+}
+
+@(require_results)
+matches_any_ignore_pattern :: proc(text: string, patterns: []string) -> bool {
+	for pat in patterns {
+		if matches_ignore_pattern(text, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+@(require_results)
+is_console_entry_ignored :: proc(
+	ce: cdp.Console_Entry,
+	ignore_console_errors: []string,
+	ignore_network_urls: []string,
+) -> bool {
+	if matches_any_ignore_pattern(ce.text, ignore_console_errors) {
+		return true
+	}
+	// Chrome also mirrors failed/4xx+ HTTP requests into `Log.entryAdded` with `source="network"` and `url`.
+	// Suppress those console entries automatically whenever the URL is ignored by `ignore_network_urls`!
+	if ce.source == "network" && len(ce.url) > 0 && matches_any_ignore_pattern(ce.url, ignore_network_urls) {
+		return true
+	}
+	return false
 }
 
 Step_Result :: struct {
@@ -203,6 +267,8 @@ check_expect_once :: proc(
 	s: ^driver.Session,
 	st: ^Step,
 	allocator: mem.Allocator,
+	ignore_console_errors: []string = nil,
+	ignore_network_urls: []string = nil,
 ) -> (passed: bool, hard_err: driver.Driver_Error, detail: string) {
 	switch st.expect_kind {
 	case .None:
@@ -426,17 +492,26 @@ check_expect_once :: proc(
 		return false, .None, fmt.aprintf("expected eval(%s) to be truthy, got %q", st.expr, val, allocator = allocator)
 
 	case .Console_Clean:
-		con := cdp.session_console_snapshot(s.cdp, s.session_id, 0, allocator)
+		con, exs, nets := driver.collect_session_telemetry_since(s, nil, allocator)
 		defer cdp.console_snapshot_destroy(con, allocator)
-		exs := cdp.session_exception_snapshot(s.cdp, s.session_id, 0, allocator)
 		defer cdp.exception_snapshot_destroy(exs, allocator)
-		err_cnt := len(exs)
+		defer cdp.network_snapshot_destroy(nets, allocator)
+		err_cnt := 0
 		first_msg := ""
-		if len(exs) > 0 {
-			first_msg = exs[0].text
+		for ex in exs {
+			if matches_any_ignore_pattern(ex.text, ignore_console_errors) {
+				continue
+			}
+			err_cnt += 1
+			if len(first_msg) == 0 {
+				first_msg = ex.text
+			}
 		}
 		for ce in con {
 			if ce.level == "error" {
+				if is_console_entry_ignored(ce, ignore_console_errors, ignore_network_urls) {
+					continue
+				}
 				err_cnt += 1
 				if len(first_msg) == 0 {
 					first_msg = ce.text
@@ -449,18 +524,21 @@ check_expect_once :: proc(
 		return false, .None, fmt.aprintf("console not clean: %d error(s), first=%q", err_cnt, first_msg, allocator = allocator)
 
 	case .Network_Ok:
-		net_all := cdp.session_network_snapshot(s.cdp, s.session_id, 0, allocator)
-		defer cdp.network_snapshot_destroy(net_all, allocator)
+		con, exs, net_errs := driver.collect_session_telemetry_since(s, nil, allocator)
+		defer cdp.console_snapshot_destroy(con, allocator)
+		defer cdp.exception_snapshot_destroy(exs, allocator)
+		defer cdp.network_snapshot_destroy(net_errs, allocator)
 		bad_cnt := 0
 		first_url := ""
 		first_status: i64 = 0
-		for ne in net_all {
-			if ne.failed || ne.status >= 400 {
-				bad_cnt += 1
-				if len(first_url) == 0 {
-					first_url = ne.url
-					first_status = ne.status
-				}
+		for ne in net_errs {
+			if matches_any_ignore_pattern(ne.url, ignore_network_urls) {
+				continue
+			}
+			bad_cnt += 1
+			if len(first_url) == 0 {
+				first_url = ne.url
+				first_status = ne.status
 			}
 		}
 		if bad_cnt == 0 {
@@ -476,6 +554,8 @@ exec_expect_auto_retry :: proc(
 	st: ^Step,
 	default_timeout_ms: int,
 	allocator: mem.Allocator,
+	ignore_console_errors: []string = nil,
+	ignore_network_urls: []string = nil,
 ) -> (ok: bool, err_code: string, detail: string) {
 	timeout := st.timeout_ms if st.timeout_ms > 0 else default_timeout_ms
 	if timeout <= 0 {
@@ -486,7 +566,7 @@ exec_expect_auto_retry :: proc(
 	}
 	last_detail := ""
 	for {
-		matched, hard_err, msg := check_expect_once(s, st, allocator)
+		matched, hard_err, msg := check_expect_once(s, st, allocator, ignore_console_errors, ignore_network_urls)
 		// B-P0-7: NEVER flip a hard error to `true` on `negate = true`!
 		if hard_err != .None {
 			delete(last_detail, allocator)
@@ -533,6 +613,39 @@ exec_expect_auto_retry :: proc(
 	}
 }
 
+@(require_results)
+format_download_result_json :: proc(dl: ^driver.Download_Result, allocator: mem.Allocator) -> string {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 256, allocator) != .None {
+		return ""
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "guid", dl.guid)
+	cdp.jw_kv_string(&w, "suggested_filename", dl.suggested_filename)
+	cdp.jw_kv_string(&w, "saved_path", dl.saved_path)
+	cdp.jw_kv_int(&w, "size_bytes", dl.size_bytes)
+	cdp.jw_end_object(&w)
+	out, _ := strings.clone(cdp.jw_string(&w), allocator)
+	return out
+}
+
+@(require_results)
+format_tab_info_json :: proc(tab: ^driver.Tab_Info, allocator: mem.Allocator) -> string {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 192, allocator) != .None {
+		return ""
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "target_id", tab.target_id)
+	cdp.jw_kv_string(&w, "url", tab.url)
+	cdp.jw_kv_string(&w, "title", tab.title)
+	cdp.jw_end_object(&w)
+	out, _ := strings.clone(cdp.jw_string(&w), allocator)
+	return out
+}
+
 @(private = "file")
 exec_single_step :: proc(
 	s: ^driver.Session,
@@ -543,6 +656,8 @@ exec_single_step :: proc(
 	navigation_timeout_ms: int,
 	expect_timeout_ms: int,
 	capture_failure_screenshot: bool,
+	ignore_console_errors: []string,
+	ignore_network_urls: []string,
 	allocator: mem.Allocator,
 ) -> Step_Result {
 	// B-P1-7: Clear stale error detail from any previous step before starting!
@@ -601,6 +716,9 @@ exec_single_step :: proc(
 	case .Hover:
 		derr = driver.hover(s, st.selector, timeout)
 
+	case .Drag:
+		derr = driver.drag_and_drop(s, st.selector, st.target, timeout)
+
 	case .Fill:
 		val := st.value if len(st.value) > 0 else st.text
 		derr = driver.fill(s, st.selector, val, timeout)
@@ -644,8 +762,101 @@ exec_single_step :: proc(
 			time.sleep(time.Duration(st.ms) * time.Millisecond)
 		}
 
+	case .Wait_Download:
+		dl, dl_err := driver.wait_download(s, st.filename_contains, i64(st.min_bytes), timeout, allocator)
+		if dl_err != .None {
+			derr = dl_err
+		} else {
+			res.output = format_download_result_json(&dl, allocator)
+			res.artifact_path = clone_opt(dl.saved_path, allocator)
+		}
+		driver.download_result_destroy(&dl)
+
+	case .Wait_Popup:
+		tab, perr := driver.wait_popup(s, timeout, allocator)
+		if perr != .None {
+			derr = perr
+		} else {
+			res.output = format_tab_info_json(&tab, allocator)
+		}
+		driver.tab_info_destroy(&tab, allocator)
+
+	case .Switch_Tab:
+		derr = driver.switch_tab(
+			s,
+			driver.Switch_Tab_Options{
+				index          = st.tab_index,
+				has_index      = st.has_tab_index,
+				url_contains   = st.url_contains,
+				title_contains = st.title_contains,
+				latest         = st.latest,
+			},
+		)
+
+	case .Close_Tab:
+		derr = driver.close_tab(s)
+
+	case .Tabs:
+		tabs_json, terr := driver.list_tabs_json(s, allocator)
+		if terr != .None {
+			derr = terr
+		} else {
+			res.output = tabs_json
+		}
+
+	case .Set_Cookie:
+		cookie_url := ""
+		if len(st.url) > 0 {
+			cookie_url = resolve_url(base_url, st.url, allocator)
+		}
+		defer delete(cookie_url, allocator)
+		derr = driver.set_cookie(
+			s,
+			driver.Cookie_Input{
+				name        = st.name,
+				value       = st.value,
+				url         = cookie_url,
+				domain      = st.domain,
+				path        = st.cookie_path,
+				same_site   = st.same_site,
+				expires     = st.expires,
+				http_only   = st.http_only,
+				secure      = st.secure,
+				has_expires = st.has_expires,
+			},
+		)
+
+	case .Clear_Cookies:
+		derr = driver.clear_cookies(s)
+
+	case .Get_Cookies:
+		urls_arr: [1]string
+		urls_slice: []string
+		owned_u := ""
+		if len(st.url) > 0 {
+			owned_u = resolve_url(base_url, st.url, allocator)
+			urls_arr[0] = owned_u
+			urls_slice = urls_arr[:]
+		}
+		defer delete(owned_u, allocator)
+		cjson, cerr := driver.get_cookies(s, urls_slice, allocator)
+		if cerr != .None {
+			derr = cerr
+		} else {
+			res.output = cjson
+		}
+
+	case .Set_Storage:
+		derr = driver.set_storage(s, st.storage_kind, st.key, st.value)
+
+	case .Remove_Storage:
+		derr = driver.remove_storage(s, st.storage_kind, st.key)
+
+	case .Clear_Storage:
+		derr = driver.clear_storage(s, st.storage_kind)
+
 	case .Expect:
-		ok, code, msg := exec_expect_auto_retry(s, st, timeout, allocator)
+		ok, code, msg := exec_expect_auto_retry(s, st, timeout, allocator, ignore_console_errors, ignore_network_urls)
 		if !ok {
 			derr = .Timeout
 			custom_code = code
@@ -942,6 +1153,17 @@ run_scenario :: proc(
 		return {}, .Alloc_Failed
 	}
 
+	// Merge config-level + scenario-level ignore pattern lists (borrowed views, zero string clones).
+	eff_ignore_console, _ := make([dynamic]string, 0, len(opts.ignore_console_errors) + len(sc.ignore_console_errors), allocator)
+	defer delete(eff_ignore_console)
+	for p in opts.ignore_console_errors { _, _ = append(&eff_ignore_console, p) }
+	for p in sc.ignore_console_errors { _, _ = append(&eff_ignore_console, p) }
+
+	eff_ignore_network, _ := make([dynamic]string, 0, len(opts.ignore_network_urls) + len(sc.ignore_network_urls), allocator)
+	defer delete(eff_ignore_network)
+	for p in opts.ignore_network_urls { _, _ = append(&eff_ignore_network, p) }
+	for p in sc.ignore_network_urls { _, _ = append(&eff_ignore_network, p) }
+
 	passed := true
 	passed_steps := 0
 	failed_step := -1
@@ -956,6 +1178,8 @@ run_scenario :: proc(
 			def_nav_to,
 			def_expect_to,
 			!opts.disable_screenshot_on_failure,
+			eff_ignore_console[:],
+			eff_ignore_network[:],
 			allocator,
 		)
 		_, _ = append(&step_results, sr)
@@ -968,12 +1192,71 @@ run_scenario :: proc(
 		}
 	}
 
-	// Capture full console, exception, and network error telemetry!
-	all_console := cdp.session_console_snapshot(br.cdp, sess.session_id, 0, allocator)
+	// P1-4: Aggregate console, exception, and failed/4xx+ network telemetry across ALL tabs
+	// (including Tab 0, popups, and closed tabs archived before removal), applying ignore filters!
+	all_console, raw_exceptions, raw_net_errs := driver.collect_session_telemetry_since(sess, nil, allocator)
+
+	exceptions: []cdp.Exception_Entry
+	if len(eff_ignore_console) > 0 && len(raw_exceptions) > 0 {
+		filt_exc, _ := make([dynamic]cdp.Exception_Entry, 0, len(raw_exceptions), allocator)
+		defer delete(filt_exc)
+		for ex in raw_exceptions {
+			if matches_any_ignore_pattern(ex.text, eff_ignore_console[:]) {
+				continue
+			}
+			_, _ = append(&filt_exc, cdp.Exception_Entry{
+				text   = clone_opt(ex.text, allocator),
+				url    = clone_opt(ex.url, allocator),
+				line   = ex.line,
+				column = ex.column,
+				seq    = ex.seq,
+			})
+		}
+		cdp.exception_snapshot_destroy(raw_exceptions, allocator)
+		if len(filt_exc) > 0 {
+			exact_exc, _ := make([]cdp.Exception_Entry, len(filt_exc), allocator)
+			copy(exact_exc, filt_exc[:])
+			exceptions = exact_exc
+		}
+	} else {
+		exceptions = raw_exceptions
+	}
+
+	net_errs: []cdp.Network_Entry
+	if len(eff_ignore_network) > 0 && len(raw_net_errs) > 0 {
+		filt_net, _ := make([dynamic]cdp.Network_Entry, 0, len(raw_net_errs), allocator)
+		defer delete(filt_net)
+		for ne in raw_net_errs {
+			if matches_any_ignore_pattern(ne.url, eff_ignore_network[:]) {
+				continue
+			}
+			_, _ = append(&filt_net, cdp.Network_Entry{
+				request_id = clone_opt(ne.request_id, allocator),
+				url        = clone_opt(ne.url, allocator),
+				method     = clone_opt(ne.method, allocator),
+				status     = ne.status,
+				error_text = clone_opt(ne.error_text, allocator),
+				failed     = ne.failed,
+				seq        = ne.seq,
+			})
+		}
+		cdp.network_snapshot_destroy(raw_net_errs, allocator)
+		if len(filt_net) > 0 {
+			exact_net, _ := make([]cdp.Network_Entry, len(filt_net), allocator)
+			copy(exact_net, filt_net[:])
+			net_errs = exact_net
+		}
+	} else {
+		net_errs = raw_net_errs
+	}
+
 	console_err_count := 0
 	first_console_err := ""
 	for ce in all_console {
 		if ce.level == "error" {
+			if is_console_entry_ignored(ce, eff_ignore_console[:], eff_ignore_network[:]) {
+				continue
+			}
 			console_err_count += 1
 			if len(first_console_err) == 0 {
 				first_console_err = ce.text
@@ -989,32 +1272,15 @@ run_scenario :: proc(
 		console_tail[i] = cdp.Console_Entry{
 			level        = clone_opt(src.level, allocator),
 			text         = clone_opt(src.text, allocator),
+			source       = clone_opt(src.source, allocator),
+			url          = clone_opt(src.url, allocator),
 			timestamp_ms = src.timestamp_ms,
 		}
 	}
 
-	exceptions := cdp.session_exception_snapshot(br.cdp, sess.session_id, 0, allocator)
 	if len(exceptions) > 0 && len(first_console_err) == 0 {
 		first_console_err = exceptions[0].text
 	}
-
-	// B-P1-10: Scan FULL network ring (max_items = 0) instead of only the last 64!
-	all_net := cdp.session_network_snapshot(br.cdp, sess.session_id, 0, allocator)
-	net_errs_dyn, _ := make([dynamic]cdp.Network_Entry, 0, 16, allocator)
-	for ne in all_net {
-		if ne.failed || ne.status >= 400 {
-			_, _ = append(&net_errs_dyn, cdp.Network_Entry{
-				request_id    = clone_opt(ne.request_id, allocator),
-				method        = clone_opt(ne.method, allocator),
-				url           = clone_opt(ne.url, allocator),
-				resource_type = clone_opt(ne.resource_type, allocator),
-				error_text    = clone_opt(ne.error_text, allocator),
-				status        = ne.status,
-				failed        = ne.failed,
-			})
-		}
-	}
-	cdp.network_snapshot_destroy(all_net, allocator)
 
 	// B-P0-12: Enforce `fail_on_console_error` and `fail_on_network_error`!
 	run_err_code := ""
@@ -1031,14 +1297,14 @@ run_scenario :: proc(
 			first_console_err,
 			allocator = allocator,
 		)
-	} else if passed && fail_net && len(net_errs_dyn) > 0 {
+	} else if passed && fail_net && len(net_errs) > 0 {
 		passed = false
 		run_err_code = clone_opt(DIAG_X_NETWORK_ERROR, allocator)
 		run_err_detail = fmt.aprintf(
 			"fail_on_network_error: %d failed/4xx+ request(s); first=%s (status=%d)",
-			len(net_errs_dyn),
-			net_errs_dyn[0].url,
-			net_errs_dyn[0].status,
+			len(net_errs),
+			net_errs[0].url,
+			net_errs[0].status,
 			allocator = allocator,
 		)
 	}
@@ -1107,7 +1373,7 @@ run_scenario :: proc(
 		failure_recording  = failure_recording,
 		steps              = step_results[:],
 		console_tail       = console_tail,
-		network_errors     = net_errs_dyn[:],
+		network_errors     = net_errs,
 		exceptions         = exceptions,
 		allocator          = allocator,
 	}, .None if passed else .Step_Failed

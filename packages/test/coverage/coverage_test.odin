@@ -1,6 +1,7 @@
 package test_coverage
 
 import "core:fmt"
+import "core:io"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -1030,8 +1031,11 @@ test_redteam_p0_6_p1_10_class_method_map_join_wal_readonly_and_p1_9_filters :: p
 	testing.expect_value(t, derr, Coverage_Error.None) // Corrupt v8-0-corrupt.json tolerated!
 	testing.expect_value(t, len(rep_dir.files), 1)     // `src/app.test.js` excluded by default!
 	testing.expect_value(t, rep_dir.files[0].rel_path, "src/app.js")
-	// Lines 1 (`//`), 2 (`/*`), and 5 (`};`) skipped -> only lines 3 (`function f() {`) & 4 (`return 1;`) counted!
-	testing.expect_value(t, rep_dir.files[0].lines_total, u32(2))
+	// AST-aware mimir-v8 skips comments (`//`, `/*`), bare closing `};`, AND the non-executable
+	// hoisted `function f() {` declaration header -> ONLY L4 (`return 1;`) is counted (1 stmt, 1 line, 1 func)!
+	testing.expect_value(t, rep_dir.files[0].lines_total, u32(1))
+	testing.expect_value(t, rep_dir.files[0].stmts_total, u32(1))
+	testing.expect_value(t, rep_dir.files[0].funcs_total, u32(1))
 
 	// P1-10: `file_is_full_100` returns false when lines are 100% but branches < 100%.
 	partial_br := File_Coverage{
@@ -1409,5 +1413,2130 @@ test_path_a_vitest_v8_coverage_final_map_join_uncovered_exports :: proc(t: ^test
 		testing.expect(t, !has_export(fc.uncovered_exports, "Calculator.add"), "Calculator.add excluded")
 		testing.expect(t, !has_export(fc.uncovered_exports, "FormatMode"), "type excluded")
 		testing.expect(t, !has_export(fc.uncovered_exports, "CalcConfig"), "interface excluded")
+	}
+}
+
+// =============================================================================
+// U2: Native Odin AST-Aware `mimir-v8` Coverage Engine Tests
+// =============================================================================
+
+@(test)
+test_ast_v8_multi_statement_single_line :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Single-line function with 3 executable statements (`if (x)`, `return 1;`, `return 2;`) and 2 branch arms!
+	code := "function f(x) { if (x) return 1; return 2; }"
+	idx_ret1 := strings.index(code, "return 1;")
+	idx_ret2 := strings.index(code, " return 2;")
+
+	// Snapshot 1: f(true) -> V8 emits ` return 2; ` as 0-count child range.
+	v8_true := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/one.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"f","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		len(code), len(code), idx_ret2, len(code) - 1, allocator = alloc,
+	)
+	defer delete(v8_true, alloc)
+
+	// Snapshot 2: f(false) -> V8 emits `return 1;` as 0-count child range.
+	v8_false := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/one.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"f","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		len(code), len(code), idx_ret1, idx_ret1 + len("return 1;"), allocator = alloc,
+	)
+	defer delete(v8_false, alloc)
+
+	trs := [1]V8_Transform_Record{{url = "/repo/src/one.js", file = "/repo/src/one.js", code = code}}
+
+	// Calling ONLY f(true): line 1 is covered (1/1), but stmts = 2/3 and branches = 1/2 (NOT 100%)!
+	b_true := [1]string{v8_true}
+	rep1, e1 := parse_v8_coverage(b_true[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+	defer coverage_report_destroy(&rep1)
+	testing.expect_value(t, e1, Coverage_Error.None)
+	testing.expect_value(t, len(rep1.files), 1)
+	fc1 := rep1.files[0]
+	testing.expect_value(t, fc1.stmts_total, u32(3))
+	testing.expect_value(t, fc1.stmts_hit, u32(2))
+	testing.expect_value(t, fc1.lines_total, u32(1))
+	testing.expect_value(t, fc1.lines_hit, u32(1))
+	testing.expect_value(t, fc1.branches_total, u32(2))
+	testing.expect_value(t, fc1.branches_hit, u32(1))
+	testing.expect_value(t, fc1.funcs_total, u32(1))
+	testing.expect_value(t, fc1.funcs_hit, u32(1))
+	testing.expect(t, !file_is_full_100(fc1), "partial stmts/branches on single line must NOT be full 100%")
+
+	// Merging f(true) + f(false): stmts = 3/3, branches = 2/2, lines = 1/1, funcs = 1/1 -> full 100%!
+	b_both := [2]string{v8_true, v8_false}
+	rep2, e2 := parse_v8_coverage(b_both[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+	defer coverage_report_destroy(&rep2)
+	testing.expect_value(t, e2, Coverage_Error.None)
+	fc2 := rep2.files[0]
+	testing.expect_value(t, fc2.stmts_hit, u32(3))
+	testing.expect_value(t, fc2.stmts_total, u32(3))
+	testing.expect_value(t, fc2.branches_hit, u32(2))
+	testing.expect_value(t, fc2.branches_total, u32(2))
+	testing.expect_value(t, fc2.lines_hit, u32(1))
+	testing.expect_value(t, fc2.lines_total, u32(1))
+	testing.expect(t, file_is_full_100(fc2), "merged multi-stmt single line reaches full 100%")
+}
+
+@(test)
+test_ast_v8_uncalled_function_all_branch_kinds :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Uncalled function containing all V8-instrumented branch kinds (P0-3: native JS default param
+	// `x = 10` is NOT a phantom branch, while nested expressions inside defaults ARE walked):
+	// - `if (x > 0 && x < 100)` (implicit else): 2 arms (`if`) + 2 arms (`&&`)
+	// - `x ? 1 : 2`: 2 arms (`?:`)
+	// - `switch (x) { case 1: ... case 2: ... default: ... }`: 3 arms (`switch`)
+	// Total = 2 + 2 + 2 + 3 = 9 branch arms, ALL with 0 hits!
+	code := "export function called() { return 1; }\nexport function uncalled(x = 10) {\n  if (x > 0 && x < 100) {\n    return x ? 1 : 2;\n  }\n  switch (x) {\n    case 1: return 10;\n    case 2: return 20;\n    default: return 30;\n  }\n}\n"
+	idx_called := strings.index(code, "function called")
+	idx_uncalled := strings.index(code, "function uncalled")
+
+	v8_json := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/dead_branches.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"called","isBlockCoverage":true,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"uncalled","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		len(code), idx_called, idx_uncalled - 8, idx_uncalled, len(code) - 1, allocator = alloc,
+	)
+	defer delete(v8_json, alloc)
+
+	trs := [1]V8_Transform_Record{{url = "/repo/src/dead_branches.js", file = "/repo/src/dead_branches.js", code = code}}
+	blobs := [1]string{v8_json}
+	rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+	defer coverage_report_destroy(&rep)
+
+	testing.expect_value(t, err, Coverage_Error.None)
+	testing.expect_value(t, len(rep.files), 1)
+	fc := rep.files[0]
+	testing.expect_value(t, fc.funcs_total, u32(2))
+	testing.expect_value(t, fc.funcs_hit, u32(1))
+	testing.expect_value(t, fc.branches_total, u32(9))
+	testing.expect_value(t, fc.branches_hit, u32(0))
+	testing.expect_value(t, len(fc.uncovered_funcs), 1)
+	testing.expect_value(t, fc.uncovered_funcs[0].name, "uncalled")
+	testing.expect_value(t, fc.uncovered_funcs[0].line, u32(2))
+}
+
+@(test)
+test_ast_v8_implicit_if_without_else :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	code := "function check(x) {\n  let y = 0;\n  if (x) { y = 1; }\n  return y;\n}"
+	idx_body := strings.index(code, "{ y = 1; }")
+
+	// 1. Called ONLY with true: V8 elides `{ y = 1; }` because its count (1) == parent count (1).
+	v8_only_true := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/imp.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"check","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}}` +
+		`]}}]}}`,
+		len(code), len(code), allocator = alloc,
+	)
+	defer delete(v8_only_true, alloc)
+
+	// 2. Called ONLY with false: V8 emits `{ y = 1; }` with count 0.
+	v8_only_false := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/imp.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"check","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		len(code), len(code), idx_body, idx_body + len("{ y = 1; }"), allocator = alloc,
+	)
+	defer delete(v8_only_false, alloc)
+
+	// 3. Single snapshot called with BOTH true & false: parent count=2, `{ y = 1; }` count=1.
+	v8_both_single := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/imp.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"check","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":2}},{{"startOffset":%d,"endOffset":%d,"count":1}}]}}` +
+		`]}}]}}`,
+		len(code), len(code), idx_body, idx_body + len("{ y = 1; }"), allocator = alloc,
+	)
+	defer delete(v8_both_single, alloc)
+
+	trs := [1]V8_Transform_Record{{url = "/repo/src/imp.js", file = "/repo/src/imp.js", code = code}}
+
+	// Only true -> 1/2 branches (50%)!
+	{
+		b := [1]string{v8_only_true}
+		rep, err := parse_v8_coverage(b[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect_value(t, rep.files[0].branches_total, u32(2))
+		testing.expect_value(t, rep.files[0].branches_hit, u32(1))
+		testing.expect(t, !file_is_full_100(rep.files[0]), "only-true implicit else must be 1/2")
+	}
+
+	// Only false -> 1/2 branches (50%)!
+	{
+		b := [1]string{v8_only_false}
+		rep, err := parse_v8_coverage(b[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect_value(t, rep.files[0].branches_total, u32(2))
+		testing.expect_value(t, rep.files[0].branches_hit, u32(1))
+		testing.expect_value(t, rep.files[0].stmts_hit, u32(3))
+		testing.expect_value(t, rep.files[0].stmts_total, u32(4))
+	}
+
+	// Both true and false (single snapshot) -> 2/2 branches (100%)!
+	{
+		b := [1]string{v8_both_single}
+		rep, err := parse_v8_coverage(b[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect_value(t, rep.files[0].branches_total, u32(2))
+		testing.expect_value(t, rep.files[0].branches_hit, u32(2))
+		testing.expect(t, file_is_full_100(rep.files[0]), "both arms hit -> 100%")
+	}
+
+	// Both true and false (merged across 2 workers!) -> 2/2 branches (100%)!
+	{
+		b := [2]string{v8_only_true, v8_only_false}
+		rep, err := parse_v8_coverage(b[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect_value(t, rep.files[0].branches_total, u32(2))
+		testing.expect_value(t, rep.files[0].branches_hit, u32(2))
+		testing.expect(t, file_is_full_100(rep.files[0]), "merged 2-worker implicit else -> 100%")
+	}
+}
+
+@(test)
+test_ast_v8_typescript_non_executable_zero_phantom_lines :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-ts-ast", alloc)
+	testing.expect(t, ok, "create temp dir")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	// TypeScript source with multi-line comments, import type, interface, type alias,
+	// ambient declare fn/namespace, overload signature, empty `;`, and ONLY 2 real runtime statements!
+	// L1..4:  multi-line block comment
+	// L5:     import type { Foo } from './foo';
+	// L6..9:  export interface Config { debug: boolean; level: number; }
+	// L10:    export type Mode = 'fast' | 'safe';
+	// L11:    export declare function nativeHook(x: number): void;
+	// L12:    declare namespace Ambient { export const X: number; }
+	// L13:    export function run(cfg: Config): number;
+	// L14:    export function run(cfg: Config): number {
+	// L15:      ;
+	// L16:      const base = cfg.debug ? 10 : 1;
+	// L17:      return base + cfg.level;
+	// L18:    }
+	ts_src := "/*\n * Multi-line header comment\n * zero phantom lines\n */\nimport type { Foo } from './foo';\nexport interface Config {\n  debug: boolean;\n  level: number;\n}\nexport type Mode = 'fast' | 'safe';\nexport declare function nativeHook(x: number): void;\ndeclare namespace Ambient { export const X: number; }\nexport function run(cfg: Config): number;\nexport function run(cfg: Config): number {\n  ;\n  const base = cfg.debug ? 10 : 1;\n  return base + cfg.level;\n}\n"
+	ts_path, _ := _join_path_alloc(src_dir, "engine.ts", alloc)
+	defer delete(ts_path, alloc)
+	testing.expect(t, os.write_entire_file(ts_path, ts_src) == nil, "write engine.ts")
+
+	// Transpiled JS output (4 lines) + exact SourceMap v3 mapping to lines 14, 16, 17, 18!
+	gen_js := "export function run(cfg) {\n  const base = cfg.debug ? 10 : 1;\n  return base + cfg.level;\n}\n"
+	idx_alt := strings.index(gen_js, ": 1")
+	idx_fn := strings.index(gen_js, "function run")
+
+	mb, _ := strings.builder_make(0, 128, alloc)
+	defer strings.builder_destroy(&mb)
+	// Gen line 1 (0-based 0) -> orig line 14 (0-based 13), col 0
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(13, &mb); _encode_vlq(0, &mb); strings.write_byte(&mb, ';')
+	// Gen line 2 (0-based 1) -> orig line 16 (0-based 15), col 0 (delta +2)
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(2, &mb); _encode_vlq(0, &mb); strings.write_byte(&mb, ';')
+	// Gen line 3 (0-based 2) -> orig line 17 (0-based 16), col 0 (delta +1)
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(1, &mb); _encode_vlq(0, &mb); strings.write_byte(&mb, ';')
+	// Gen line 4 (0-based 3) -> orig line 18 (0-based 17), col 0 (delta +1)
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(1, &mb); _encode_vlq(0, &mb)
+
+	map_json := fmt.aprintf(
+		`{{"version":3,"sources":["%s"],"mappings":"%s"}}`,
+		ts_path, strings.to_string(mb), allocator = alloc,
+	)
+	defer delete(map_json, alloc)
+
+	// V8 ran `run({ debug: true, level: 2 })` -> `: 1` branch arm unhit (count 0)!
+	v8_json := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"run","isBlockCoverage":true,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		ts_path, len(gen_js), idx_fn, len(gen_js) - 1, idx_alt, idx_alt + 3, allocator = alloc,
+	)
+	defer delete(v8_json, alloc)
+
+	trs := [1]V8_Transform_Record{{url = ts_path, file = ts_path, code = gen_js, map_json = map_json}}
+	blobs := [1]string{v8_json}
+	rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = root, transforms = trs[:]}, alloc)
+	defer coverage_report_destroy(&rep)
+
+	testing.expect_value(t, err, Coverage_Error.None)
+	testing.expect_value(t, len(rep.files), 1)
+	fc := rep.files[0]
+	testing.expect_value(t, fc.rel_path, "src/engine.ts")
+	// ZERO phantom statements/lines from comments, interface, type, declare, overloads, empty `;`, or `}`!
+	testing.expect_value(t, fc.stmts_total, u32(2))
+	testing.expect_value(t, fc.stmts_hit, u32(2))
+	testing.expect_value(t, fc.lines_total, u32(2))
+	testing.expect_value(t, fc.lines_hit, u32(2))
+	testing.expect_value(t, fc.branches_total, u32(2))
+	testing.expect_value(t, fc.branches_hit, u32(1))
+	testing.expect_value(t, fc.funcs_total, u32(1))
+	testing.expect_value(t, fc.funcs_hit, u32(1))
+	testing.expect_value(t, len(fc.uncovered_lines), 0)
+
+	// Verify Compact and JSONL surface `stmts=` and `"stmts_hit"`/`"stmts_total"`/`"stmts_pct"` cleanly!
+	cb, _ := strings.builder_make(0, 256, alloc)
+	defer strings.builder_destroy(&cb)
+	format_coverage(strings.to_writer(&cb), &rep, .Compact)
+	compact := strings.to_string(cb)
+	testing.expect(t, strings.contains(compact, "coverage (mimir-v8): stmts=2/2 (100.0%) lines=2/2 (100.0%) branches=1/2 (50.0%) funcs=1/1 (100.0%) files=1"), "compact header surfaces stmts")
+
+	jb, _ := strings.builder_make(0, 512, alloc)
+	defer strings.builder_destroy(&jb)
+	format_coverage(strings.to_writer(&jb), &rep, .Jsonl)
+	jsonl := strings.to_string(jb)
+	testing.expect(t, strings.contains(jsonl, `"stmts_hit":2,"stmts_total":2,"stmts_pct":100.00`), "jsonl surfaces additive stmts fields")
+}
+
+@(test)
+test_ast_v8_inline_ignore_directives :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	code := strings.join({
+		"export function active(x) {",
+		"  const marker = \"/* v8 ignore start */\";", // String literal MUST NOT trigger ignore!
+		"  /* istanbul ignore else */",
+		"  if (x) {",
+		"    /* v8 ignore next 2 */",
+		"    const skip1 = 1;",
+		"    const skip2 = 2;",
+		"    /* mimir-cov-ignore-next-line */",
+		"    const skip3 = 3;",
+		"    return marker.length;",
+		"  }",
+		"  /* v8 ignore start */",
+		"  const deadBlockA = 10;",
+		"  if (deadBlockA > 5) return 99;",
+		"  /* v8 ignore stop */",
+		"  /* c8 ignore start */",
+		"  const c8Dead = 20;",
+		"  /* c8 ignore stop */",
+		"  /* mimir-cov-ignore-start */",
+		"  const mimirDead = 30;",
+		"  /* mimir-cov-ignore-end */",
+		"  return 0;",
+		"}",
+		"/* v8 ignore next */",
+		"export function ignoredV8Fn() {",
+		"  if (Math.random() > 0.5) return 1;",
+		"  return 2;",
+		"}",
+		"/* c8 ignore next */",
+		"export function ignoredC8Fn() {",
+		"  return 42;",
+		"}",
+		"/* istanbul ignore next */",
+		"export function ignoredIstanbulFn() {",
+		"  return 99;",
+		"}",
+	}, "\n", alloc)
+	defer delete(code, alloc)
+
+	// Mark `active` executed (except lines 12..22 after `if (x) { ... return ... }`, AND all 3 ignored functions uncalled!).
+	idx_active := strings.index(code, "function active")
+	idx_after_if := strings.index(code, "  /* v8 ignore start */")
+	idx_end_active := strings.index(code, "/* v8 ignore next */")
+	idx_ret0 := strings.index(code, "  return 0;")
+
+	// Note: `return 0;` is NOT ignored, so we'll verify `return 0;` IS reported as the ONLY uncovered statement/line,
+	// while ALL ignored statements, branches, and functions are completely excluded from BOTH hit and total!
+	v8_json := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/ign.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"active","isBlockCoverage":true,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}},` +
+		`{{"functionName":"ignoredV8Fn","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		len(code),
+		idx_active, idx_end_active - 1,
+		idx_after_if, idx_ret0 + len("  return 0;"),
+		idx_end_active, len(code),
+		allocator = alloc,
+	)
+	defer delete(v8_json, alloc)
+
+	trs := [1]V8_Transform_Record{{url = "/repo/src/ign.js", file = "/repo/src/ign.js", code = code}}
+	blobs := [1]string{v8_json}
+	rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+	defer coverage_report_destroy(&rep)
+
+	testing.expect_value(t, err, Coverage_Error.None)
+	testing.expect_value(t, len(rep.files), 1)
+	fc := rep.files[0]
+
+	// Only 1 non-ignored function (`active`) -> 1/1! (All 3 ignored functions excluded!)
+	testing.expect_value(t, fc.funcs_total, u32(1))
+	testing.expect_value(t, fc.funcs_hit, u32(1))
+	testing.expect_value(t, len(fc.uncovered_funcs), 0)
+
+	// Only 1 non-ignored branch arm (`then` of `if (x)`, since implicit `else` has `/* istanbul ignore else */`!) -> 1/1!
+	testing.expect_value(t, fc.branches_total, u32(1))
+	testing.expect_value(t, fc.branches_hit, u32(1))
+
+	// Non-ignored executable statements:
+	// L2: `const marker = ...` (hit)
+	// L4: `if (x)` (hit)
+	// L10: `return marker.length;` (hit)
+	// L22: `return 0;` (missed)
+	testing.expect_value(t, fc.stmts_total, u32(4))
+	testing.expect_value(t, fc.stmts_hit, u32(3))
+	testing.expect_value(t, fc.lines_total, u32(4))
+	testing.expect_value(t, fc.lines_hit, u32(3))
+	testing.expect_value(t, len(fc.uncovered_lines), 1)
+	testing.expect_value(t, fc.uncovered_lines[0], Line_Range{start = 22, end = 22})
+}
+
+@(test)
+test_ast_v8_svelte5_and_astro_multidialect_and_tsx :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-multidialect", alloc)
+	testing.expect(t, ok, "create temp dir")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	// 1. Svelte 5 SFC with `<script module lang="ts">` + `<script lang="ts">` + HTML + `<style>`!
+	// L1:  <script module lang="ts">
+	// L2:    export interface Props { initial: number; }
+	// L3:    export function formatCount(n: number): string {
+	// L4:      return n > 0 ? `+${n}` : `${n}`;
+	// L5:    }
+	// L6:  </script>
+	// L7:  <script lang="ts">
+	// L8:    let count = $state(0);
+	// L9:    export function inc(step = 1) {
+	// L10:     if (step > 0) { count += step; }
+	// L11:   }
+	// L12:   export function unusedReset() {
+	// L13:     count = 0;
+	// L14:   }
+	// L15: </script>
+	// L16: <button>{count}</button>
+	// L17: <style>button { color: red; }</style>
+	svelte_src := strings.join({
+		"<script module lang=\"ts\">",
+		"  export interface Props { initial: number; }",
+		"  export function formatCount(n: number): string {",
+		"    return n > 0 ? `+${n}` : `${n}`;",
+		"  }",
+		"</script>",
+		"<script lang=\"ts\">",
+		"  let count = $state(0);",
+		"  export function inc(step = 1) {",
+		"    if (step > 0) { count += step; }",
+		"  }",
+		"  export function unusedReset() {",
+		"    count = 0;",
+		"  }",
+		"</script>",
+		"<button>{count}</button>",
+		"<style>button { color: red; }</style>",
+	}, "\n", alloc)
+	defer delete(svelte_src, alloc)
+	svelte_path, _ := _join_path_alloc(src_dir, "Counter.svelte", alloc)
+	defer delete(svelte_path, alloc)
+	testing.expect(t, os.write_entire_file(svelte_path, svelte_src) == nil, "write Counter.svelte")
+
+	// Compiled Svelte JS + SourceMap pointing back to Counter.svelte lines 3, 4, 8, 9, 10, 12, 13!
+	svelte_js := strings.join({
+		"export function formatCount(n) {",
+		"  return n > 0 ? `+${n}` : `${n}`;",
+		"}",
+		"let count = 0;",
+		"export function inc(step = 1) {",
+		"  if (step > 0) { count += step; }",
+		"}",
+		"export function unusedReset() {",
+		"  count = 0;",
+		"}",
+	}, "\n", alloc)
+	defer delete(svelte_js, alloc)
+
+	smb, _ := strings.builder_make(0, 128, alloc)
+	defer strings.builder_destroy(&smb)
+	// Gen lines 1..10 -> orig 0-based lines: 2, 3, 4, 7, 8, 9, 10, 11, 12, 13
+	_encode_vlq(0, &smb); _encode_vlq(0, &smb); _encode_vlq(2, &smb); _encode_vlq(0, &smb); strings.write_byte(&smb, ';')
+	_encode_vlq(0, &smb); _encode_vlq(0, &smb); _encode_vlq(1, &smb); _encode_vlq(0, &smb); strings.write_byte(&smb, ';')
+	_encode_vlq(0, &smb); _encode_vlq(0, &smb); _encode_vlq(1, &smb); _encode_vlq(0, &smb); strings.write_byte(&smb, ';')
+	_encode_vlq(0, &smb); _encode_vlq(0, &smb); _encode_vlq(3, &smb); _encode_vlq(0, &smb); strings.write_byte(&smb, ';')
+	_encode_vlq(0, &smb); _encode_vlq(0, &smb); _encode_vlq(1, &smb); _encode_vlq(0, &smb); strings.write_byte(&smb, ';')
+	_encode_vlq(0, &smb); _encode_vlq(0, &smb); _encode_vlq(1, &smb); _encode_vlq(0, &smb); strings.write_byte(&smb, ';')
+	_encode_vlq(0, &smb); _encode_vlq(0, &smb); _encode_vlq(1, &smb); _encode_vlq(0, &smb); strings.write_byte(&smb, ';')
+	_encode_vlq(0, &smb); _encode_vlq(0, &smb); _encode_vlq(1, &smb); _encode_vlq(0, &smb); strings.write_byte(&smb, ';')
+	_encode_vlq(0, &smb); _encode_vlq(0, &smb); _encode_vlq(1, &smb); _encode_vlq(0, &smb); strings.write_byte(&smb, ';')
+	_encode_vlq(0, &smb); _encode_vlq(0, &smb); _encode_vlq(1, &smb); _encode_vlq(0, &smb)
+
+	svelte_map := fmt.aprintf(
+		`{{"version":3,"sources":["%s"],"mappings":"%s"}}`,
+		svelte_path, strings.to_string(smb), allocator = alloc,
+	)
+	defer delete(svelte_map, alloc)
+
+	// V8 ran `formatCount(5)` (ternary alt `: ${n}` unhit) and `inc(2)` (implicit else unhit), never called `unusedReset`!
+	idx_s_alt := strings.index(svelte_js, ": `${n}`")
+	idx_s_reset := strings.index(svelte_js, "function unusedReset")
+	svelte_v8 := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		svelte_path, len(svelte_js),
+		idx_s_alt, idx_s_alt + len(": `${n}`"),
+		idx_s_reset, len(svelte_js),
+		allocator = alloc,
+	)
+	defer delete(svelte_v8, alloc)
+
+	{
+		trs := [1]V8_Transform_Record{{url = svelte_path, file = svelte_path, code = svelte_js, map_json = svelte_map}}
+		blobs := [1]string{svelte_v8}
+		rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = root, transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect_value(t, len(rep.files), 1)
+		fc := rep.files[0]
+		testing.expect_value(t, fc.rel_path, "src/Counter.svelte")
+		// 3 functions: formatCount (hit), inc (hit), unusedReset (uncovered @ L12)!
+		testing.expect_value(t, fc.funcs_total, u32(3))
+		testing.expect_value(t, fc.funcs_hit, u32(2))
+		testing.expect_value(t, len(fc.uncovered_funcs), 1)
+		testing.expect_value(t, fc.uncovered_funcs[0].name, "unusedReset")
+		testing.expect_value(t, fc.uncovered_funcs[0].line, u32(12))
+		// Statements: L4 (`return`), L8 (`let count`), L10 (`if`, `count += step`), L13 (`count = 0`) = 5 stmts (4 hit)!
+		// ZERO phantom lines from `interface Props`, `<script>`, `<button>`, or `<style>`!
+		testing.expect_value(t, fc.stmts_total, u32(5))
+		testing.expect_value(t, fc.stmts_hit, u32(4))
+		testing.expect_value(t, fc.lines_total, u32(4))
+		testing.expect_value(t, fc.lines_hit, u32(3))
+		testing.expect_value(t, len(fc.uncovered_lines), 1)
+		testing.expect_value(t, fc.uncovered_lines[0], Line_Range{start = 13, end = 13})
+		// Branches: ternary (1/2) + implicit `if (step > 0)` (1/2) = 2/4 (P0-3: no phantom default param)!
+		testing.expect_value(t, fc.branches_total, u32(4))
+		testing.expect_value(t, fc.branches_hit, u32(2))
+	}
+
+	// 2. Astro component `.astro` with TypeScript frontmatter + HTML template!
+	// L1:  ---
+	// L2:  export interface Props { title: string; urgent?: boolean; }
+	// L3:  const badge = Astro.props.urgent ? 'URGENT' : 'NORMAL';
+	// L4:  function fmtTitle(t: string): string {
+	// L5:    if (!t) return 'Untitled';
+	// L6:    return t;
+	// L7:  }
+	// L8:  const heading = fmtTitle(Astro.props.title);
+	// L9:  ---
+	// L10: <article><h1>{heading}</h1><span>{badge}</span></article>
+	astro_src := strings.join({
+		"---",
+		"export interface Props { title: string; urgent?: boolean; }",
+		"const badge = Astro.props.urgent ? 'URGENT' : 'NORMAL';",
+		"function fmtTitle(t: string): string {",
+		"  if (!t) return 'Untitled';",
+		"  return t;",
+		"}",
+		"const heading = fmtTitle(Astro.props.title);",
+		"---",
+		"<article><h1>{heading}</h1><span>{badge}</span></article>",
+	}, "\n", alloc)
+	defer delete(astro_src, alloc)
+	astro_path, _ := _join_path_alloc(src_dir, "Card.astro", alloc)
+	defer delete(astro_path, alloc)
+	testing.expect(t, os.write_entire_file(astro_path, astro_src) == nil, "write Card.astro")
+
+	astro_js := strings.join({
+		"const badge = Astro.props.urgent ? 'URGENT' : 'NORMAL';",
+		"function fmtTitle(t) {",
+		"  if (!t) return 'Untitled';",
+		"  return t;",
+		"}",
+		"const heading = fmtTitle(Astro.props.title);",
+	}, "\n", alloc)
+	defer delete(astro_js, alloc)
+
+	amb, _ := strings.builder_make(0, 128, alloc)
+	defer strings.builder_destroy(&amb)
+	// Gen lines 1..6 -> orig 0-based lines: 2, 3, 4, 5, 6, 7
+	_encode_vlq(0, &amb); _encode_vlq(0, &amb); _encode_vlq(2, &amb); _encode_vlq(0, &amb); strings.write_byte(&amb, ';')
+	_encode_vlq(0, &amb); _encode_vlq(0, &amb); _encode_vlq(1, &amb); _encode_vlq(0, &amb); strings.write_byte(&amb, ';')
+	_encode_vlq(0, &amb); _encode_vlq(0, &amb); _encode_vlq(1, &amb); _encode_vlq(0, &amb); strings.write_byte(&amb, ';')
+	_encode_vlq(0, &amb); _encode_vlq(0, &amb); _encode_vlq(1, &amb); _encode_vlq(0, &amb); strings.write_byte(&amb, ';')
+	_encode_vlq(0, &amb); _encode_vlq(0, &amb); _encode_vlq(1, &amb); _encode_vlq(0, &amb); strings.write_byte(&amb, ';')
+	_encode_vlq(0, &amb); _encode_vlq(0, &amb); _encode_vlq(1, &amb); _encode_vlq(0, &amb)
+
+	astro_map := fmt.aprintf(
+		`{{"version":3,"sources":["%s"],"mappings":"%s"}}`,
+		astro_path, strings.to_string(amb), allocator = alloc,
+	)
+	defer delete(astro_map, alloc)
+
+	// V8 ran with `urgent = false` (missed `'URGENT'`) and `title = 'Hi'` (missed `return 'Untitled';`)!
+	idx_a_urg := strings.index(astro_js, "'URGENT'")
+	idx_a_unt := strings.index(astro_js, "return 'Untitled';")
+	astro_v8 := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		astro_path, len(astro_js),
+		idx_a_urg, idx_a_urg + len("'URGENT'"),
+		idx_a_unt, idx_a_unt + len("return 'Untitled';"),
+		allocator = alloc,
+	)
+	defer delete(astro_v8, alloc)
+
+	{
+		trs := [1]V8_Transform_Record{{url = astro_path, file = astro_path, code = astro_js, map_json = astro_map}}
+		blobs := [1]string{astro_v8}
+		rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = root, transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect_value(t, len(rep.files), 1)
+		fc := rep.files[0]
+		testing.expect_value(t, fc.rel_path, "src/Card.astro")
+		// Statements: L3 `badge`, L5 `if (!t)` + `return 'Untitled';`, L6 `return t;`, L8 `heading` = 5 stmts (4 hit)!
+		testing.expect_value(t, fc.stmts_total, u32(5))
+		testing.expect_value(t, fc.stmts_hit, u32(4))
+		// Lines: L3, L5, L6, L8 = 4 lines (all 4 hit because L5 `if (!t)` ran!), ZERO phantom lines from `---`, `interface Props`, or `<article>`!
+		testing.expect_value(t, fc.lines_total, u32(4))
+		testing.expect_value(t, fc.lines_hit, u32(4))
+		// Branches: ternary (1/2) + implicit `if (!t)` (1/2) = 2/4!
+		testing.expect_value(t, fc.branches_total, u32(4))
+		testing.expect_value(t, fc.branches_hit, u32(2))
+		testing.expect_value(t, fc.funcs_total, u32(1))
+		testing.expect_value(t, fc.funcs_hit, u32(1))
+	}
+
+	// 3. Direct AST extraction check for TSX JSX expressions (`?:` and `&&` inside JSX)!
+	tsx_src := "export interface BannerProps { loading: boolean; isAdmin: boolean; }\nexport function Banner({ loading, isAdmin }: BannerProps) {\n  return <div>{loading ? <span /> : <p />}{isAdmin && <b />}</div>;\n}\n"
+	a: arena.Arena
+	_ = arena.init(&a, arena.Arena_Options{mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte})
+	defer arena.destroy(&a)
+	tsx_sites, tsx_ok := extract_ast_cov_sites(&a, tsx_src, "src/Banner.tsx", alloc)
+	testing.expect(t, tsx_ok && tsx_sites.valid, "TSX extracted cleanly")
+	testing.expect_value(t, len(tsx_sites.funcs), 1)
+	testing.expect_value(t, len(tsx_sites.stmts), 1)
+	testing.expect_value(t, len(tsx_sites.branches), 2) // `?:` and `&&` inside JSX!
+
+	// 4. Graceful fallback on syntactically broken JS (never crashes, still reports coverage!).
+	broken_code := "const ok = 1;\nfunction ((( broken\n"
+	broken_v8 := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/broken.js","functions":[{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}}]}}]}}`,
+		len(broken_code), allocator = alloc,
+	)
+	defer delete(broken_v8, alloc)
+	b_trs := [1]V8_Transform_Record{{url = "/repo/src/broken.js", file = "/repo/src/broken.js", code = broken_code}}
+	b_blobs := [1]string{broken_v8}
+	rep_b, err_b := parse_v8_coverage(b_blobs[:], V8_Parse_Options{project_root = "/repo", transforms = b_trs[:]}, alloc)
+	defer coverage_report_destroy(&rep_b)
+	testing.expect_value(t, err_b, Coverage_Error.None)
+	testing.expect_value(t, len(rep_b.files), 1)
+	testing.expect(t, rep_b.files[0].lines_hit > 0, "syntax-error file falls back gracefully")
+}
+
+@(test)
+test_ast_v8_live_node_v22_e2e_multi_branch_and_map_join :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-u2-e2e", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	run_dir, _ := _join_path_alloc(root, ".mimir-run", alloc)
+	defer delete(run_dir, alloc)
+
+	wf, gen_ok := generate_mimir_v8_wrapper(Wrapper_Config{
+		project_root = root,
+		run_dir      = run_dir,
+	}, alloc)
+	testing.expect(t, gen_ok, "generate setup-cov.mjs")
+	defer wrapper_files_destroy(&wf)
+
+	// Multi-branch ES module exercising:
+	// - `classify`: implicit `if` (only true -> 1/2), `&&` (short-circuited -> 1/2), ternary (only alt -> 1/2)
+	// - `oneLine`: multi-stmt single line `if (x) return 1; return 2;` called with true (stmts 2/3, branches 1/2, lines 1/1)
+	// - `ignoredHelper`: excluded by `/* v8 ignore next */` (0 impact on totals or uncovered_funcs!)
+	// - `neverCalledExport`: uncalled export containing `if`, `||`, `?:`, default param (0/7 branches, uncovered_exports!)
+	mod_b, _ := strings.builder_make(0, 512, alloc)
+	defer strings.builder_destroy(&mod_b)
+	strings.write_string(&mod_b, "/* Header multi-line\n * comment block\n */\n")
+	strings.write_string(&mod_b, "export function classify(n, flag) {\n")
+	strings.write_string(&mod_b, "  let tag = 'base';\n")
+	strings.write_string(&mod_b, "  if (n > 0) { tag = 'pos'; }\n")
+	strings.write_string(&mod_b, "  const both = flag && n > 10;\n")
+	strings.write_string(&mod_b, "  return both ? 'big' : tag;\n")
+	strings.write_string(&mod_b, "}\n")
+	strings.write_string(&mod_b, "export function oneLine(x) { if (x) return 1; return 2; }\n")
+	strings.write_string(&mod_b, "/* v8 ignore next */\n")
+	strings.write_string(&mod_b, "export function ignoredHelper() {\n")
+	strings.write_string(&mod_b, "  return 999;\n")
+	strings.write_string(&mod_b, "}\n")
+	strings.write_string(&mod_b, "export function neverCalledExport(x = 1) {\n")
+	strings.write_string(&mod_b, "  if (x) return x || 2;\n")
+	strings.write_string(&mod_b, "  return x ? 3 : 4;\n")
+	strings.write_string(&mod_b, "}\n")
+
+	mod_path, _ := _join_path_alloc(src_dir, "logic.mjs", alloc)
+	defer delete(mod_path, alloc)
+	testing.expect(t, os.write_entire_file(mod_path, strings.to_string(mod_b)) == nil, "write src/logic.mjs")
+
+	entry_path, _ := _join_path_alloc(root, "driver.mjs", alloc)
+	defer delete(entry_path, alloc)
+	entry_src := "import { classify, oneLine } from './src/logic.mjs';\nif (classify(5, false) !== 'pos') process.exit(1);\nif (oneLine(true) !== 1) process.exit(2);\n"
+	testing.expect(t, os.write_entire_file(entry_path, entry_src) == nil, "write driver.mjs")
+
+	// Build real `.mimir/cache/index.v1.sqlite` for `map_join`!
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", alloc)
+	defer delete(cache_dir, alloc)
+	_, sync_err := mimir_map.sync_workspace(mimir_map.Map_Options{
+		project_root = root,
+		cache_dir    = ".mimir/cache",
+	}, alloc)
+	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
+
+	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	defer delete(db_path, alloc)
+
+	import_arg := fmt.aprintf("--import=file://%s", wf.setup_path, allocator = alloc)
+	defer delete(import_arg, alloc)
+	argv := [3]string{"node", import_arg, entry_path}
+	pr := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{
+		argv        = argv[:],
+		working_dir = root,
+		timeout_ms  = 5000,
+	}, alloc)
+	if pr.err == .Executable_Not_Found {
+		return
+	}
+	testing.expect_value(t, pr.err, test_core.Proc_Error.None)
+	testing.expect_value(t, pr.exit_code, 0)
+
+	rep, cerr := parse_v8_coverage_dir(run_dir, root, alloc)
+	defer coverage_report_destroy(&rep)
+	testing.expect_value(t, cerr, Coverage_Error.None)
+	testing.expect(t, join_uncovered_exports(&rep, db_path, alloc), "map_join succeeded on live Node v22 coverage")
+
+	found := false
+	for f in rep.files {
+		if f.rel_path != "src/logic.mjs" {
+			continue
+		}
+		found = true
+		// Functions: classify (hit), oneLine (hit), neverCalledExport (uncovered @ L15). `ignoredHelper` excluded!
+		testing.expect_value(t, f.funcs_total, u32(3))
+		testing.expect_value(t, f.funcs_hit, u32(2))
+		testing.expect_value(t, len(f.uncovered_funcs), 1)
+		if len(f.uncovered_funcs) == 1 {
+			testing.expect_value(t, f.uncovered_funcs[0].name, "neverCalledExport")
+			testing.expect_value(t, f.uncovered_funcs[0].line, u32(15))
+		}
+		// Statements:
+		// classify: L5 `tag`, L6 `if` + `tag = 'pos'`, L7 `both`, L8 `return` = 5/5 hit
+		// oneLine: L10 `if`, `return 1;` (hit), `return 2;` (missed) = 2/3 hit
+		// neverCalledExport: L16 `if`, `return x || 2;`, L17 `return x ? 3 : 4;` = 0/3 hit
+		// Total = 7/11 stmts!
+		testing.expect_value(t, f.stmts_total, u32(11))
+		testing.expect_value(t, f.stmts_hit, u32(7))
+		// Lines: L5, L6, L7, L8, L10 covered (5); L16, L17 uncovered (2) -> 5/7 lines!
+		testing.expect_value(t, f.lines_total, u32(7))
+		testing.expect_value(t, f.lines_hit, u32(5))
+		testing.expect_value(t, len(f.uncovered_lines), 1)
+		if len(f.uncovered_lines) == 1 {
+			testing.expect_value(t, f.uncovered_lines[0], Line_Range{start = 16, end = 17})
+		}
+		// Branches:
+		// classify: implicit if (1/2) + `flag && n > 10` (1/2) + ternary (1/2) = 3/6
+		// oneLine: implicit if (1/2) = 1/2
+		// neverCalledExport: implicit if (0/2) + `x || 2` (0/2) + ternary (0/2) = 0/6 (P0-3: no phantom default param)
+		// Total = 4/14 branches!
+		testing.expect_value(t, f.branches_total, u32(14))
+		testing.expect_value(t, f.branches_hit, u32(4))
+
+		// map_join surfaced `neverCalledExport` (and NOT `classify`, `oneLine`, or `ignoredHelper`)!
+		has_never := false
+		has_classify := false
+		has_ignored := false
+		for ue in f.uncovered_exports {
+			if ue.qualname == "neverCalledExport" {
+				has_never = true
+			}
+			if ue.qualname == "classify" {
+				has_classify = true
+			}
+			if ue.qualname == "ignoredHelper" {
+				has_ignored = true
+			}
+		}
+		testing.expect(t, has_never, "map_join surfaced uncalled export neverCalledExport")
+		testing.expect(t, !has_classify, "map_join did not flag covered export classify")
+		testing.expect(t, !has_ignored, "map_join did not flag v8-ignored export ignoredHelper")
+	}
+	testing.expect(t, found, "live Node v22 captured src/logic.mjs")
+
+	// Validate strict RFC 8259 JSONL output with additive stmts fields.
+	jb, _ := strings.builder_make(0, 1024, alloc)
+	defer strings.builder_destroy(&jb)
+	format_coverage(strings.to_writer(&jb), &rep, .Jsonl)
+
+	pa: arena.Arena
+	_ = arena.init(&pa, arena.Arena_Options{mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte})
+	defer arena.destroy(&pa)
+	rest := strings.to_string(jb)
+	for len(rest) > 0 {
+		nl := strings.index_byte(rest, '\n')
+		line: string
+		if nl < 0 {
+			line = rest
+			rest = ""
+		} else {
+			line = rest[:nl]
+			rest = rest[nl + 1:]
+		}
+		if len(line) == 0 {
+			continue
+		}
+		arena.reset(&pa)
+		res := json.parse_string(&pa, line, nil, json.JSON_OPTIONS_STRICT)
+		testing.expect(t, !res.has_errors && res.doc != nil && res.doc.has_root, "live e2e JSONL must be strict RFC 8259")
+	}
+}
+
+@(test)
+test_ast_v8_inline_branch_ignores_utf16_emojis_and_scale :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Inline branch-arm ignores: `/* istanbul ignore if */`, `/* v8 ignore next */ else`, `a || /* v8 ignore next */ b`!
+	code := strings.join({
+		"export function pick(a, b, c) {",
+		"  /* istanbul ignore if */",
+		"  if (a) {",
+		"    return 1;",
+		"  } else {",
+		"    const v = b || /* v8 ignore next */ c;",
+		"    if (v) {",
+		"      return 2;",
+		"    } /* v8 ignore next */ else {",
+		"      return 3;",
+		"    }",
+		"  }",
+		"}",
+	}, "\n", alloc)
+	defer delete(code, alloc)
+
+	idx_then := strings.index(code, "{\n    return 1;\n  }")
+	idx_else2 := strings.index(code, "else {\n      return 3;\n    }")
+	idx_or_c := strings.index(code, "|| /* v8 ignore next */ c")
+
+	// Execution: `pick(false, true, false)` -> `if (a)` then arm missed (ignored!), `else` hit, `b` hit, `|| c` missed (ignored!), `if (v)` then hit, `else` missed (ignored!) -> 100%!
+	v8_json := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/inline_ign.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"pick","isBlockCoverage":true,"ranges":[` +
+		`{{"startOffset":7,"endOffset":%d,"count":1}},` +
+		`{{"startOffset":%d,"endOffset":%d,"count":0}},` +
+		`{{"startOffset":%d,"endOffset":%d,"count":0}},` +
+		`{{"startOffset":%d,"endOffset":%d,"count":0}}` +
+		`]}}]}}]}}`,
+		len(code),
+		len(code),
+		idx_then, idx_then + len("{\n    return 1;\n  }"),
+		idx_or_c, idx_or_c + len("|| /* v8 ignore next */ c"),
+		idx_else2, idx_else2 + len("else {\n      return 3;\n    }"),
+		allocator = alloc,
+	)
+	defer delete(v8_json, alloc)
+
+	trs := [1]V8_Transform_Record{{url = "/repo/src/inline_ign.js", file = "/repo/src/inline_ign.js", code = code}}
+	blobs := [1]string{v8_json}
+	rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+	defer coverage_report_destroy(&rep)
+
+	testing.expect_value(t, err, Coverage_Error.None)
+	testing.expect_value(t, len(rep.files), 1)
+	fc := rep.files[0]
+	// Active branch arms: `if (a)` else (1/1) + `b || c` left `b` (1/1) + `if (v)` then (1/1) -> 3/3 = 100%!
+	testing.expect_value(t, fc.branches_total, u32(3))
+	testing.expect_value(t, fc.branches_hit, u32(3))
+	testing.expect_value(t, fc.stmts_total, u32(4)) // if(a), const v, if(v), return 2
+	testing.expect_value(t, fc.stmts_hit, u32(4))
+	testing.expect(t, file_is_full_100(fc), "all non-ignored arms and statements covered -> 100%")
+
+	// 2. UTF-16 surrogate-pair emoji byte alignment on AST sites (exact UTF-16 -> UTF-8 byte mapping!).
+	emoji_code := "export function greet(ok) {\n  const s = \"🚀🔥🎉\";\n  if (ok) return s + \"✨\";\n  return \"💔\";\n}\n"
+	etbl, _ := build_utf16_line_table(emoji_code, alloc)
+	defer utf16_line_table_destroy(&etbl)
+	// Line 4 (`  return "💔";\n`) starts at `etbl.line_u16_starts[3]` in UTF-16 coordinates!
+	u16_ret2_s := etbl.line_u16_starts[3]
+	u16_ret2_e := etbl.line_u16_starts[4]
+	u16_fn_s := u32(7) // after `export `
+
+	emoji_v8 := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/emoji.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"greet","isBlockCoverage":true,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		etbl.total_u16_len, u16_fn_s, etbl.total_u16_len - 1, u16_ret2_s, u16_ret2_e, allocator = alloc,
+	)
+	defer delete(emoji_v8, alloc)
+	e_trs := [1]V8_Transform_Record{{url = "/repo/src/emoji.js", file = "/repo/src/emoji.js", code = emoji_code}}
+	e_blobs := [1]string{emoji_v8}
+	rep_e, err_e := parse_v8_coverage(e_blobs[:], V8_Parse_Options{project_root = "/repo", transforms = e_trs[:]}, alloc)
+	defer coverage_report_destroy(&rep_e)
+
+	testing.expect_value(t, err_e, Coverage_Error.None)
+	testing.expect_value(t, len(rep_e.files), 1)
+	fe := rep_e.files[0]
+	testing.expect_value(t, fe.stmts_total, u32(4)) // const s, if(ok), return s+"✨", return "💔"
+	testing.expect_value(t, fe.stmts_hit, u32(3))
+	testing.expect_value(t, fe.branches_total, u32(2))
+	testing.expect_value(t, fe.branches_hit, u32(1))
+	testing.expect_value(t, len(fe.uncovered_lines), 1)
+	testing.expect_value(t, fe.uncovered_lines[0], Line_Range{start = 4, end = 4})
+
+	// 3. Scale test: 200 multi-branch functions (800 stmts, 800 branch arms, 200 funcs) in one pass!
+	scale_b, _ := strings.builder_make(0, 16384, alloc)
+	defer strings.builder_destroy(&scale_b)
+	for i in 0 ..< 200 {
+		fmt.sbprintf(&scale_b, "export function fn%d(x) {{ if (x > 0) return x ? 1 : 2; return 0; }}\n", i)
+	}
+	scale_code := strings.to_string(scale_b)
+	stbl, _ := build_utf16_line_table(scale_code, alloc)
+	defer utf16_line_table_destroy(&stbl)
+
+	v8_sb, _ := strings.builder_make(0, 16384, alloc)
+	defer strings.builder_destroy(&v8_sb)
+	strings.write_string(&v8_sb, `{"result":[{"scriptId":"1","url":"/repo/src/scale.js","functions":[`)
+	fmt.sbprintf(&v8_sb, `{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}}`, stbl.total_u16_len)
+	for i in 0 ..< 200 {
+		ls := stbl.line_u16_starts[i] + 7
+		le := stbl.line_u16_starts[i + 1] - 1
+		cnt := 1 if (i % 2 == 0) else 0
+		fmt.sbprintf(&v8_sb, `,{{"functionName":"fn%d","isBlockCoverage":true,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":%d}}]}}`, i, ls, le, cnt)
+	}
+	strings.write_string(&v8_sb, `]}]}`)
+
+	s_trs := [1]V8_Transform_Record{{url = "/repo/src/scale.js", file = "/repo/src/scale.js", code = scale_code}}
+	s_blobs := [1]string{strings.to_string(v8_sb)}
+	rep_s, err_s := parse_v8_coverage(s_blobs[:], V8_Parse_Options{project_root = "/repo", transforms = s_trs[:]}, alloc)
+	defer coverage_report_destroy(&rep_s)
+	testing.expect_value(t, err_s, Coverage_Error.None)
+	testing.expect_value(t, len(rep_s.files), 1)
+	fs := rep_s.files[0]
+	testing.expect_value(t, fs.funcs_total, u32(200))
+	testing.expect_value(t, fs.funcs_hit, u32(100))
+	testing.expect_value(t, fs.stmts_total, u32(600)) // 3 stmts per fn (if, return1, return0)
+	testing.expect_value(t, fs.stmts_hit, u32(300))
+	testing.expect_value(t, fs.branches_total, u32(800)) // 4 arms per fn (if+implicit_else + ternary 2 arms)
+	// For each called fn (100 of them), parent=1 and then=1 -> implicit else is 0 (1/2) + ternary 2/2 = 3/4 -> 300/800!
+	testing.expect_value(t, fs.branches_hit, u32(300))
+}
+
+// =============================================================================
+// U2 Adversarial Red-Team Regression Suite (P0-1..5, P1-1..5, P2-1..3)
+// =============================================================================
+
+@(test)
+test_u2_redteam_p0_1_p0_2_p0_5_sourcemap_utf8_ts_strip_newlines_and_overlaps :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-rt-p01", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	// P0-1a: Multi-byte UTF-8 German umlauts with coarse line-start sourcemap (ok = true):
+	// `äöüÄÖÜßäöü` is 10 UTF-16 units but 20 UTF-8 bytes! `return 1;` must be HIT and `return 2;` UNCOVERED!
+	{
+		umlaut_src := "export function check(ok) { const s = \"äöüÄÖÜßäöü\"; if (ok) return 1; return 2; }\n"
+		umlaut_path, _ := _join_path_alloc(src_dir, "umlaut.ts", alloc)
+		defer delete(umlaut_path, alloc)
+		_ = os.write_entire_file(umlaut_path, umlaut_src)
+
+		utbl, _ := build_utf16_line_table(umlaut_src, alloc)
+		defer utf16_line_table_destroy(&utbl)
+		// Compute exact UTF-16 offsets of ` return 2;`!
+		b_ret2 := strings.index(umlaut_src, " return 2;")
+		// 10 two-byte umlaut chars precede ` return 2;` -> UTF-16 offset is byte_offset - 10!
+		u16_ret2_s := u32(b_ret2 - 10)
+		u16_ret2_e := u16_ret2_s + u32(len(" return 2;"))
+		u16_fn_e := utbl.total_u16_len - 1 // before '\n'
+
+		sm := fmt.aprintf(`{{"version":3,"sources":["%s"],"mappings":"AAAA"}}`, umlaut_path, allocator = alloc)
+		defer delete(sm, alloc)
+		v8 := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+			`{{"functionName":"check","isBlockCoverage":true,"ranges":[{{"startOffset":7,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+			`]}}]}}`,
+			umlaut_path, utbl.total_u16_len, u16_fn_e, u16_ret2_s, u16_ret2_e, allocator = alloc,
+		)
+		defer delete(v8, alloc)
+		trs := [1]V8_Transform_Record{{url = umlaut_path, file = umlaut_path, code = umlaut_src, map_json = sm}}
+		blobs := [1]string{v8}
+		rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = root, transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect_value(t, len(rep.files), 1)
+		fc := rep.files[0]
+		// Stmts: `const s`, `if (ok)`, `return 1;` (all 3 HIT), `return 2;` (UNCOVERED) -> 3/4!
+		testing.expect_value(t, fc.stmts_total, u32(4))
+		testing.expect_value(t, fc.stmts_hit, u32(3))
+		testing.expect_value(t, fc.branches_total, u32(2))
+		testing.expect_value(t, fc.branches_hit, u32(1))
+	}
+
+	// P0-1b: Stripped TypeScript types on a single line with coarse line-start sourcemap (`pick(5, 10)` -> 1/2 branches!):
+	// Tests BOTH (1) types before branch (`x: number, y: number): number`) AND (2) types before AND after (`as number`).
+	{
+		ts_src := "export function pick(x: number, y: number): number { return x > 0 ? x : y; }\nexport function pickAs(x: number, y: number): number { return (x > 0 ? x : y) as number; }\n"
+		ts_path, _ := _join_path_alloc(src_dir, "pick_ts.ts", alloc)
+		defer delete(ts_path, alloc)
+		_ = os.write_entire_file(ts_path, ts_src)
+
+		gen_js := "export function pick(x, y) { return x > 0 ? x : y; }\nexport function pickAs(x, y) { return (x > 0 ? x : y); }\n"
+		sm := fmt.aprintf(`{{"version":3,"sources":["%s"],"mappings":"AAAA;AACA"}}`, ts_path, allocator = alloc)
+		defer delete(sm, alloc)
+
+		idx_alt1 := strings.index(gen_js, ": y")
+		idx_fn2 := strings.index(gen_js, "function pickAs")
+		idx_alt2 := strings.last_index(gen_js, ": y")
+
+		v8 := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+			`{{"functionName":"pick","isBlockCoverage":true,"ranges":[{{"startOffset":7,"endOffset":52,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}},` +
+			`{{"functionName":"pickAs","isBlockCoverage":true,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+			`]}}]}}`,
+			ts_path, len(gen_js),
+			idx_alt1, idx_alt1 + 3,
+			idx_fn2, len(gen_js) - 1, idx_alt2, idx_alt2 + 3, allocator = alloc,
+		)
+		defer delete(v8, alloc)
+		trs := [1]V8_Transform_Record{{url = ts_path, file = ts_path, code = gen_js, map_json = sm}}
+		blobs := [1]string{v8}
+		rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = root, transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect_value(t, len(rep.files), 1)
+		fc := rep.files[0]
+		// Both `pick` and `pickAs` hit ONLY the consequent arm -> 2/4 (50%) branches (NEVER 4/4)!
+		testing.expect_value(t, fc.branches_total, u32(4))
+		testing.expect_value(t, fc.branches_hit, u32(2))
+		testing.expect_value(t, fc.funcs_total, u32(2))
+		testing.expect_value(t, fc.funcs_hit, u32(2))
+		testing.expect(t, !file_is_full_100(fc), "50% ternary branches on stripped-TS lines must NOT be 100%")
+	}
+
+	// P0-2: Trailing `\n` at end of covered line where V8 starts the next line's `count = 0` range on `\n`!
+	{
+		nl_src := "export function early(x: boolean): number {\n  if (x) { return 1; }\n  return 2;\n}\n"
+		nl_path, _ := _join_path_alloc(src_dir, "early.ts", alloc)
+		defer delete(nl_path, alloc)
+		_ = os.write_entire_file(nl_path, nl_src)
+
+		gen_js := "export function early(x) {\n  if (x) { return 1; }\n  return 2;\n}\n"
+		// Real Node v22 V8 puts the uncovered range starting on `\n` right after `{ return 1; }`!
+		idx_nl := strings.index(gen_js, "\n  return 2;\n")
+		sm := fmt.aprintf(`{{"version":3,"sources":["%s"],"mappings":"AAAA;AACA;AACA;AACA"}}`, nl_path, allocator = alloc)
+		defer delete(sm, alloc)
+		v8 := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+			`{{"functionName":"early","isBlockCoverage":true,"ranges":[{{"startOffset":7,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+			`]}}]}}`,
+			nl_path, len(gen_js), len(gen_js) - 1, idx_nl, idx_nl + len("\n  return 2;\n"), allocator = alloc,
+		)
+		defer delete(v8, alloc)
+		trs := [1]V8_Transform_Record{{url = nl_path, file = nl_path, code = gen_js, map_json = sm}}
+		blobs := [1]string{v8}
+		rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = root, transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		fc := rep.files[0]
+		// L2 (`if (x)` + `return 1;`) MUST stay covered (2/3 stmts, 1/2 lines, 1/2 branches); ONLY L3 uncovered!
+		testing.expect_value(t, fc.stmts_total, u32(3))
+		testing.expect_value(t, fc.stmts_hit, u32(2))
+		testing.expect_value(t, fc.lines_total, u32(2))
+		testing.expect_value(t, fc.lines_hit, u32(1))
+		testing.expect_value(t, fc.branches_total, u32(2))
+		testing.expect_value(t, fc.branches_hit, u32(1))
+		testing.expect_value(t, len(fc.uncovered_lines), 1)
+		testing.expect_value(t, fc.uncovered_lines[0], Line_Range{start = 3, end = 3})
+	}
+
+	// P0-5: `normalize_orig_cov_ranges` selects narrowest active range across non-nested partial overlaps
+	// and tie-breaks equal widths on lowest count!
+	{
+		raw := [4]Orig_Cov_Range{
+			{start = 10, end = 50, count = 1}, // width 40
+			{start = 20, end = 60, count = 1}, // width 40 (partial overlap!)
+			{start = 25, end = 35, count = 0}, // width 10 (hole!)
+			{start = 40, end = 80, count = 0}, // width 40 (equal width with [20, 60) -> lowest count 0 wins on [40, 60)!)
+		}
+		flat, ok_f := normalize_orig_cov_ranges(raw[:], alloc)
+		testing.expect(t, ok_f, "normalize ok")
+		defer delete(flat, alloc)
+		c15, ok15 := lookup_orig_byte_count(flat, 15)
+		c30, ok30 := lookup_orig_byte_count(flat, 30)
+		c45, ok45 := lookup_orig_byte_count(flat, 45)
+		testing.expect(t, ok15 && c15 == 1, "[10,25) covered")
+		testing.expect(t, ok30 && c30 == 0, "[25,35) narrowest hole wins")
+		testing.expect(t, ok45 && c45 == 0, "[40,60) equal-width tie breaks to lowest count 0")
+	}
+
+	// P0-5: Unmapped 1-field segment between two mapped tokens on the same generated line must NOT bleed `orig_end_b`!
+	{
+		gap_src := "const a = 1; const b = 2;\n"
+		gap_path, _ := _join_path_alloc(src_dir, "gap.ts", alloc)
+		defer delete(gap_path, alloc)
+		_ = os.write_entire_file(gap_path, gap_src)
+
+		// Generated line has: col 0 -> orig col 0 (`const a = 1;`), col 12 -> 1-field unmapped, col 13 -> orig col 13 (`const b = 2;`)!
+		// Build mappings: (0,0,0,0), (12), (1,0,0,13)
+		mb, _ := strings.builder_make(0, 64, alloc)
+		defer strings.builder_destroy(&mb)
+		_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(0, &mb)
+		strings.write_byte(&mb, ',')
+		_encode_vlq(12, &mb) // 1-field unmapped at gen_col 12!
+		strings.write_byte(&mb, ',')
+		_encode_vlq(1, &mb); _encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(13, &mb)
+
+		sm := fmt.aprintf(`{{"version":3,"sources":["%s"],"mappings":"%s"}}`, gap_path, strings.to_string(mb), allocator = alloc)
+		defer delete(sm, alloc)
+		// Only `const a = 1;` ran (count=1); `const b = 2;` had count=0!
+		v8 := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":13,"endOffset":25,"count":0}}]}}` +
+			`]}}]}}`,
+			gap_path, len(gap_src), allocator = alloc,
+		)
+		defer delete(v8, alloc)
+		trs := [1]V8_Transform_Record{{url = gap_path, file = gap_path, code = gap_src, map_json = sm}}
+		blobs := [1]string{v8}
+		rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = root, transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		fc := rep.files[0]
+		testing.expect_value(t, fc.stmts_total, u32(2))
+		testing.expect_value(t, fc.stmts_hit, u32(1))
+	}
+}
+
+@(test)
+test_u2_redteam_p0_3_p0_4_p1_4_p1_5_p2_1_p2_2_p2_3_accuracy :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// P0-3: Native JS default params & 0-iteration destructuring defaults produce 0 phantom branches,
+	// while real V8-tracked branches INSIDE default initializers (`a = x || y`) ARE tracked!
+	{
+		code := "export function f(a = 1) { return a; }\nexport function loopZero() { for (const { a = 1 } of []) { return a; } return 0; }\nexport function nestedDef(x, a = x || 2) { return a; }\n"
+		a: arena.Arena
+		_ = arena.init(&a, arena.Arena_Options{mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte})
+		defer arena.destroy(&a)
+		sites, ok := extract_ast_cov_sites(&a, code, "src/def.js", alloc)
+		testing.expect(t, ok && sites.valid, "extract ok")
+		// ONLY `x || 2` inside `nestedDef` produces a branch (1 branch, 2 arms); ZERO phantom Default_Param branches!
+		testing.expect_value(t, len(sites.branches), 1)
+		if len(sites.branches) == 1 {
+			testing.expect_value(t, sites.branches[0].kind, Ast_Branch_Kind.Logical)
+		}
+	}
+
+	// P0-4: `/* istanbul ignore if */` on implicit-else `if (x) { return 1; }` called ONLY with `true`:
+	// `arm[0]` is ignored, and implicit `else` MUST report 0/1 (NOT false 1/1)!
+	// When called with `false`, implicit `else` reports 1/1!
+	{
+		code := "export function guard(x) {\n  /* istanbul ignore if */\n  if (x) { return 1; }\n  return 2;\n}\n"
+		idx_ret2 := strings.index(code, "\n  return 2;\n")
+		idx_body := strings.index(code, "{ return 1; }")
+
+		v8_true := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"/repo/src/p04.js","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+			`{{"functionName":"guard","isBlockCoverage":true,"ranges":[{{"startOffset":7,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+			`]}}]}}`,
+			len(code), len(code) - 1, idx_ret2, idx_ret2 + len("\n  return 2;\n"), allocator = alloc,
+		)
+		defer delete(v8_true, alloc)
+
+		v8_false := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"/repo/src/p04.js","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+			`{{"functionName":"guard","isBlockCoverage":true,"ranges":[{{"startOffset":7,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+			`]}}]}}`,
+			len(code), len(code) - 1, idx_body, idx_body + len("{ return 1; }"), allocator = alloc,
+		)
+		defer delete(v8_false, alloc)
+
+		trs := [1]V8_Transform_Record{{url = "/repo/src/p04.js", file = "/repo/src/p04.js", code = code}}
+
+		bt := [1]string{v8_true}
+		rep_t, et := parse_v8_coverage(bt[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep_t)
+		testing.expect_value(t, et, Coverage_Error.None)
+		testing.expect_value(t, rep_t.files[0].branches_total, u32(1))
+		testing.expect_value(t, rep_t.files[0].branches_hit, u32(0)) // NOT falsely 1/1!
+
+		bf := [1]string{v8_false}
+		rep_f, ef := parse_v8_coverage(bf[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep_f)
+		testing.expect_value(t, ef, Coverage_Error.None)
+		testing.expect_value(t, rep_f.files[0].branches_total, u32(1))
+		testing.expect_value(t, rep_f.files[0].branches_hit, u32(1))
+	}
+
+	// P1-4: `catch`/`finally` ignores, multi-comment `else` chains, `v8/c8 ignore if/else`, trailing punctuation!
+	{
+		code := strings.join({
+			"export function resilient(x) {",
+			"  try {",
+			"    return x;",
+			"  } /* v8 ignore next: unreachable catch */ catch (e) {",
+			"    return -1;",
+			"  } /* v8 ignore next */ finally {",
+			"    console.log('done');",
+			"  }",
+			"}",
+			"export function multiComment(a) {",
+			"  /* v8 ignore if: covered elsewhere */",
+			"  if (a) {",
+			"    return 1;",
+			"  } /* istanbul ignore else: legacy */ // reason",
+			"  else /* note */ {",
+			"    return 2;",
+			"  }",
+			"}",
+			"/* c8 ignore next: helper */",
+			"export function c8Skip() { return 0; }",
+			"/* v8 ignore start: platform */",
+			"export function platSkip() { return 9; }",
+			"/* v8 ignore stop; */",
+		}, "\n", alloc)
+		defer delete(code, alloc)
+
+		a: arena.Arena
+		_ = arena.init(&a, arena.Arena_Options{mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte})
+		defer arena.destroy(&a)
+		sites, ok := extract_ast_cov_sites(&a, code, "src/p14.js", alloc)
+		testing.expect(t, ok && sites.valid, "p14 extract ok")
+		// Functions: ONLY `resilient` and `multiComment` (`c8Skip` and `platSkip` excluded!).
+		testing.expect_value(t, len(sites.funcs), 2)
+		// Stmts: `try`, `return x;` (catch & finally ignored!) + `if (a)` (both arms ignored!) = 3 stmts!
+		testing.expect_value(t, len(sites.stmts), 3)
+		// Branches: 0 (both `if` and `else` of `multiComment` were ignored!).
+		testing.expect_value(t, len(sites.branches), 0)
+	}
+
+	// P1-5: Untransformed `!has_sm` uses `tr.rec.code` directly even if a stale disk file differs!
+	{
+		root, rok := _make_temp_cov_dir("mimir-tcov-p15", alloc)
+		testing.expect(t, rok, "temp dir")
+		if rok {
+			defer {
+				_ = os.remove_all(root)
+				delete(root, alloc)
+			}
+			fp, _ := _join_path_alloc(root, "mod.js", alloc)
+			defer delete(fp, alloc)
+			// Stale disk version has 1 statement; executed `code` has 2 statements!
+			_ = os.write_entire_file(fp, "export const stale = 1;\n")
+
+			live_code := "export const a = 1;\nexport const b = 2;\n"
+			v8 := fmt.aprintf(
+				`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":20,"endOffset":39,"count":0}}]}}]}}]}}`,
+				fp, len(live_code), allocator = alloc,
+			)
+			defer delete(v8, alloc)
+			trs := [1]V8_Transform_Record{{url = fp, file = fp, code = live_code}}
+			blobs := [1]string{v8}
+			rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = root, transforms = trs[:]}, alloc)
+			defer coverage_report_destroy(&rep)
+			testing.expect_value(t, err, Coverage_Error.None)
+			testing.expect_value(t, rep.files[0].stmts_total, u32(2))
+			testing.expect_value(t, rep.files[0].stmts_hit, u32(1))
+		}
+	}
+
+	// P2-2: `if (x) return () => 1;` with `x = true` and uncalled inner arrow -> `then` arm HIT (1/2 branches), arrow UNCOVERED!
+	{
+		code := "export function mk(x) { if (x) return () => 1; return () => 2; }\n"
+		idx_arr1 := strings.index(code, "() => 1")
+		idx_ret2 := strings.index(code, " return () => 2;")
+		v8 := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"/repo/src/p22.js","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+			`{{"functionName":"mk","isBlockCoverage":true,"ranges":[{{"startOffset":7,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}},` +
+			`{{"functionName":"","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+			`]}}]}}`,
+			len(code), len(code) - 1,
+			idx_ret2, len(code) - 2,
+			idx_arr1, idx_arr1 + len("() => 1"), allocator = alloc,
+		)
+		defer delete(v8, alloc)
+		trs := [1]V8_Transform_Record{{url = "/repo/src/p22.js", file = "/repo/src/p22.js", code = code}}
+		blobs := [1]string{v8}
+		rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		fc := rep.files[0]
+		testing.expect_value(t, fc.branches_total, u32(2))
+		testing.expect_value(t, fc.branches_hit, u32(1))
+		testing.expect_value(t, fc.funcs_total, u32(3)) // mk + 2 arrows
+		testing.expect_value(t, fc.funcs_hit, u32(1))   // only mk hit!
+	}
+
+	// P2-3: `\x00` Rollup/Vite virtual IDs and `virtual:` URLs are skipped!
+	{
+		v8 := `{"result":[` +
+			`{"scriptId":"1","url":"\u0000vite/preload-helper.js","functions":[{"functionName":"","isBlockCoverage":true,"ranges":[{"startOffset":0,"endOffset":10,"count":1}]}]},` +
+			`{"scriptId":"2","url":"virtual:pwa-register","functions":[{"functionName":"","isBlockCoverage":true,"ranges":[{"startOffset":0,"endOffset":10,"count":1}]}]}` +
+			`]}`
+		blobs := [1]string{v8}
+		rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = "/repo"}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect_value(t, len(rep.files), 0)
+	}
+
+	// P2-1: 0%-covered file where an exported fn has `/* v8 ignore next */` -> `map_join` MUST NOT flag ignored export!
+	{
+		root, rok := _make_temp_cov_dir("mimir-tcov-p21", alloc)
+		testing.expect(t, rok, "temp root")
+		if rok {
+			defer {
+				_ = os.remove_all(root)
+				delete(root, alloc)
+			}
+			src_dir, _ := _join_path_alloc(root, "src", alloc)
+			defer delete(src_dir, alloc)
+			_ = os.make_directory_all(src_dir)
+
+			src := "/* v8 ignore next */\nexport function ignoredZero() {\n  return 1;\n}\nexport function realZero() {\n  return 2;\n}\n"
+			fp, _ := _join_path_alloc(src_dir, "zero.ts", alloc)
+			defer delete(fp, alloc)
+			_ = os.write_entire_file(fp, src)
+
+			cache_dir, _ := _join_path_alloc(root, ".mimir/cache", alloc)
+			defer delete(cache_dir, alloc)
+			_, sync_err := mimir_map.sync_workspace(mimir_map.Map_Options{
+				project_root = root,
+				cache_dir    = ".mimir/cache",
+			}, alloc)
+			testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
+			db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+			defer delete(db_path, alloc)
+
+			// 0% coverage (neither function called).
+			idx_fn1 := strings.index(src, "function ignoredZero")
+			idx_fn2 := strings.index(src, "function realZero")
+			v8 := fmt.aprintf(
+				`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+				`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+				`{{"functionName":"ignoredZero","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}},` +
+				`{{"functionName":"realZero","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+				`]}}]}}`,
+				fp, len(src), idx_fn1, idx_fn2 - 8, idx_fn2, len(src) - 1, allocator = alloc,
+			)
+			defer delete(v8, alloc)
+			blobs := [1]string{v8}
+			rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = root}, alloc)
+			defer coverage_report_destroy(&rep)
+			testing.expect_value(t, err, Coverage_Error.None)
+			testing.expect(t, join_uncovered_exports(&rep, db_path, alloc), "map_join ok")
+			testing.expect_value(t, len(rep.files), 1)
+			fc := rep.files[0]
+			testing.expect_value(t, fc.lines_hit, u32(0))
+			testing.expect_value(t, len(fc.uncovered_exports), 1)
+			if len(fc.uncovered_exports) == 1 {
+				testing.expect_value(t, fc.uncovered_exports[0].qualname, "realZero")
+			}
+		}
+	}
+}
+
+@(test)
+test_u2_redteam_live_node_v22_p1_1_class_inits_p1_2_curried_arrow_p1_3_optional_chain :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-rt-live", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	run_dir, _ := _join_path_alloc(root, ".mimir-run", alloc)
+	defer delete(run_dir, alloc)
+
+	wf, gen_ok := generate_mimir_v8_wrapper(Wrapper_Config{
+		project_root = root,
+		run_dir      = run_dir,
+	}, alloc)
+	testing.expect(t, gen_ok, "generate wrapper")
+	defer wrapper_files_destroy(&wf)
+
+	// Module 1 (P1-1): Uninstantiated class with BOTH `static {}` / `static z` AND instance `x = 1`,
+	// plus an instantiated class with both!
+	cls_src := strings.join({
+		"export class Uninst {",
+		"  x = 1;",
+		"  static z = 9;",
+		"  static {",
+		"    this.y = 2;",
+		"  }",
+		"  m() { return this.x; }",
+		"}",
+		"export class Inst {",
+		"  x = 1;",
+		"  static z = 9;",
+		"  static {",
+		"    this.y = 2;",
+		"  }",
+		"}",
+	}, "\n", alloc)
+	defer delete(cls_src, alloc)
+	cls_path, _ := _join_path_alloc(src_dir, "classes.mjs", alloc)
+	defer delete(cls_path, alloc)
+	_ = os.write_entire_file(cls_path, cls_src)
+
+	// Module 2 (P1-2): Curried concise arrow called once (`curry(5)` without calling returned fn).
+	cur_src := "export const curry = (x) => (y) => x + y;\n"
+	cur_path, _ := _join_path_alloc(src_dir, "curried.mjs", alloc)
+	defer delete(cur_path, alloc)
+	_ = os.write_entire_file(cur_path, cur_src)
+
+	// Module 3 (P1-3): Real V8 optional chaining branches (`a?.b`, `a?.()`, `a?.[k]`, chained `a?.b?.c`).
+	opt_src := strings.join({
+		"export function optNull(a) { return a?.b; }",
+		"export function optObj(a) { return a?.b; }",
+		"export function optBoth(a) { return a?.b; }",
+		"export function optCall(a) { return a?.(); }",
+		"export function optIdx(a, k) { return a?.[k]; }",
+		"export function optDeepNull(a) { return a?.b?.c; }",
+		"export function optDeepMid(a) { return a?.b?.c; }",
+	}, "\n", alloc)
+	defer delete(opt_src, alloc)
+	opt_path, _ := _join_path_alloc(src_dir, "optchain.mjs", alloc)
+	defer delete(opt_path, alloc)
+	_ = os.write_entire_file(opt_path, opt_src)
+
+	entry_src := strings.join({
+		"import { Uninst, Inst } from './src/classes.mjs';",
+		"import { curry } from './src/curried.mjs';",
+		"import { optNull, optObj, optBoth, optCall, optIdx, optDeepNull, optDeepMid } from './src/optchain.mjs';",
+		"if (Uninst.y !== 2 || Uninst.z !== 9) process.exit(1);",
+		"const inst = new Inst();",
+		"if (inst.x !== 1 || Inst.y !== 2) process.exit(2);",
+		"const fn = curry(5);",
+		"if (typeof fn !== 'function') process.exit(3);",
+		"if (optNull(null) !== undefined) process.exit(4);",
+		"if (optObj({ b: 7 }) !== 7) process.exit(5);",
+		"if (optBoth(null) !== undefined || optBoth({ b: 8 }) !== 8) process.exit(6);",
+		"if (optCall(null) !== undefined) process.exit(7);",
+		"if (optIdx(null, 'k') !== undefined) process.exit(8);",
+		"if (optDeepNull(null) !== undefined) process.exit(9);",
+		"if (optDeepMid({ b: null }) !== undefined) process.exit(10);",
+	}, "\n", alloc)
+	defer delete(entry_src, alloc)
+	entry_path, _ := _join_path_alloc(root, "run_rt.mjs", alloc)
+	defer delete(entry_path, alloc)
+	_ = os.write_entire_file(entry_path, entry_src)
+
+	import_arg := fmt.aprintf("--import=file://%s", wf.setup_path, allocator = alloc)
+	defer delete(import_arg, alloc)
+	argv := [3]string{"node", import_arg, entry_path}
+	pr := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{
+		argv        = argv[:],
+		working_dir = root,
+		timeout_ms  = 5000,
+	}, alloc)
+	if pr.err == .Executable_Not_Found {
+		return
+	}
+	testing.expect_value(t, pr.err, test_core.Proc_Error.None)
+	testing.expect_value(t, pr.exit_code, 0)
+
+	rep, cerr := parse_v8_coverage_dir(run_dir, root, alloc)
+	defer coverage_report_destroy(&rep)
+	testing.expect_value(t, cerr, Coverage_Error.None)
+
+	saw_classes := false
+	saw_curried := false
+	saw_optchain := false
+	for f in rep.files {
+		switch f.rel_path {
+		case "src/classes.mjs":
+			saw_classes = true
+			// Stmts:
+			// Uninst: L2 `x = 1` (UNCOVERED!), L3 `static z = 9` (HIT!), L5 `this.y = 2` (HIT!), L7 `return this.x` (UNCOVERED!)
+			// Inst:   L10 `x = 1` (HIT!), L11 `static z = 9` (HIT!), L13 `this.y = 2` (HIT!)
+			// Total: 5/7 stmts, 5/7 lines (uncovered: L2, L7), 0/1 funcs (`m@L7`)!
+			testing.expect_value(t, f.stmts_total, u32(7))
+			testing.expect_value(t, f.stmts_hit, u32(5))
+			testing.expect_value(t, f.lines_total, u32(7))
+			testing.expect_value(t, f.lines_hit, u32(5))
+			testing.expect_value(t, len(f.uncovered_lines), 2)
+			if len(f.uncovered_lines) == 2 {
+				testing.expect_value(t, f.uncovered_lines[0], Line_Range{start = 2, end = 2})
+				testing.expect_value(t, f.uncovered_lines[1], Line_Range{start = 7, end = 7})
+			}
+
+		case "src/curried.mjs":
+			saw_curried = true
+			// Stmts: `const curry = ...` (HIT), outer concise body `(y) => x + y` (HIT!), inner body `x + y` (UNCOVERED!)
+			// Funcs: `curry` (HIT), inner `(anonymous)` (UNCOVERED!) -> 1/2 funcs, 2/3 stmts!
+			testing.expect_value(t, f.stmts_total, u32(3))
+			testing.expect_value(t, f.stmts_hit, u32(2))
+			testing.expect_value(t, f.funcs_total, u32(2))
+			testing.expect_value(t, f.funcs_hit, u32(1))
+
+		case "src/optchain.mjs":
+			saw_optchain = true
+			// Branches:
+			// optNull(null): 1/2
+			// optObj({b:7}): 1/2
+			// optBoth(null & {b:8}): 2/2
+			// optCall(null): 1/2
+			// optIdx(null,'k'): 1/2
+			// optDeepNull(null): 1/4 (`a?.b` nullish hit, `?.c` unreached 0/2!)
+			// optDeepMid({b:null}): 2/4 (`a?.b` non-nullish hit, `?.c` nullish hit!)
+			// Total = 9 / 18 branches (50.0%)!
+			testing.expect_value(t, f.branches_total, u32(18))
+			testing.expect_value(t, f.branches_hit, u32(9))
+		}
+	}
+	testing.expect(t, saw_classes, "live Node v22 captured src/classes.mjs")
+	testing.expect(t, saw_curried, "live Node v22 captured src/curried.mjs")
+	testing.expect(t, saw_optchain, "live Node v22 captured src/optchain.mjs")
+}
+
+// Regression test for Prod-Feedback Bug 2 (Vitest 5.1.2 + Vite 8.4 Rolldown/Oxc):
+// Reproduces exact Vitest 5 / Vite 8 SSR-transformed JS + out-of-band SourceMap v3 (`sourceMapURL: ""`,
+// `map` JSON string, `wrapper_offset: 209`, `__vite_ssr_exportName__` hoisting lines with `AAAA,CAAA`
+// MagicString.prepend anchor, and `//# vitestCache=...` footer), verifying:
+// 1. Exact original TS line numbers for shifted functions (`groupTasksByPriority@L28`, `mapTitles@L47`)
+// 2. Exact `mimir_map` join for `uncovered_exports` (zero false positives on covered `countDone@L18`!)
+// 3. Exact line-1 coverage for `unusedLine1@L1` & `secret@L1` (both `wrapper_offset` column alignment
+//    and `__vite_ssr_exportName__` synthetic-line skipping!)
+// 4. Defensive wrapper detection when `wrapper_offset` is omitted (`0`) in NDJSON.
+@(test)
+test_vitest5_vite8_rolldown_out_of_band_sourcemap_and_wrapper_offset :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-vitest5-v8", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	lib_dir, _ := _join_path_alloc(root, "src/lib", alloc)
+	defer delete(lib_dir, alloc)
+	_ = os.make_directory_all(lib_dir)
+
+	// 1. Original TS file with 17-line type/interface header shifting compiled JS lines by -12!
+	modern_ts := strings.join({
+		"export type Priority = 'low' | 'medium' | 'high';",                               // L1
+		"",                                                                                 // L2
+		"export interface TaskItem {",                                                      // L3
+		"  id: string;",                                                                    // L4
+		"  title: string;",                                                                 // L5
+		"  priority: Priority;",                                                            // L6
+		"  done: boolean;",                                                                 // L7
+		"  tags?: string[];",                                                               // L8
+		"}",                                                                                // L9
+		"",                                                                                 // L10
+		"export interface GroupedTasks {",                                                  // L11
+		"  low: TaskItem[];",                                                               // L12
+		"  medium: TaskItem[];",                                                            // L13
+		"  high: TaskItem[];",                                                              // L14
+		"}",                                                                                // L15
+		"",                                                                                 // L16
+		"// Counts completed tasks",                                                        // L17
+		"export function countDone(tasks: readonly TaskItem[]): number {",                  // L18
+		"  let n = 0;",                                                                     // L19
+		"  for (const t of tasks) {",                                                       // L20
+		"    if (t.done) {",                                                                // L21
+		"      n += 1;",                                                                    // L22
+		"    }",                                                                            // L23
+		"  }",                                                                              // L24
+		"  return n;",                                                                      // L25
+		"}",                                                                                // L26
+		"",                                                                                 // L27
+		"export function groupTasksByPriority(tasks: readonly TaskItem[]): GroupedTasks {", // L28
+		"  const out: GroupedTasks = { low: [], medium: [], high: [] };",                   // L29
+		"  return out;",                                                                    // L30
+		"}",                                                                                // L31
+		"",                                                                                 // L32
+		"export function formatTitle(task: TaskItem): string {",                            // L33
+		"  return task.title;",                                                             // L34
+		"}",                                                                                // L35
+		"",                                                                                 // L36
+		"export function mapTitles(tasks: readonly TaskItem[]): string[] {",                // L37
+		"  return tasks.map((t) => formatTitle(t));",                                       // L38
+		"}",                                                                                // L39
+	}, "\n", alloc)
+	defer delete(modern_ts, alloc)
+	modern_path, _ := _join_path_alloc(lib_dir, "modernTs.ts", alloc)
+	defer delete(modern_path, alloc)
+	testing.expect(t, os.write_entire_file(modern_path, modern_ts) == nil, "write modernTs.ts")
+
+	// 2. Original TS file with uncovered function on LINE 1 + covered function on LINE 2 + uncovered arrow on LINE 3.
+	line1_ts := strings.join({
+		"export function unusedLine1(x: number): number { return x * 2; }", // L1
+		"export function usedLine2(x: number): number { return x + 1; }",   // L2
+		"export const unusedArrow = (x: number) => x * 3;",                 // L3
+	}, "\n", alloc)
+	defer delete(line1_ts, alloc)
+	line1_path, _ := _join_path_alloc(lib_dir, "line1.ts", alloc)
+	defer delete(line1_path, alloc)
+	testing.expect(t, os.write_entire_file(line1_path, line1_ts) == nil, "write line1.ts")
+
+	// 3. No-exports TS file with uncalled arrow directly on LINE 1 (tests `wrapper_offset` column alignment!).
+	noexp_ts := strings.join({
+		"const secret = (x: number) => x + 1;", // L1
+		"globalThis.__probe = secret;",          // L2
+	}, "\n", alloc)
+	defer delete(noexp_ts, alloc)
+	noexp_path, _ := _join_path_alloc(lib_dir, "noexports.ts", alloc)
+	defer delete(noexp_path, alloc)
+	testing.expect(t, os.write_entire_file(noexp_path, noexp_ts) == nil, "write noexports.ts")
+
+	// Build real `mimir_map` SQLite DB to verify `join_uncovered_exports`.
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", alloc)
+	defer delete(cache_dir, alloc)
+	_, sync_err := mimir_map.sync_workspace(mimir_map.Map_Options{
+		project_root = root,
+		cache_dir    = ".mimir/cache",
+	}, alloc)
+	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
+	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	defer delete(db_path, alloc)
+
+	WRAPPER_DEF :: "'use strict';async (__vite_ssr_exports__,__vite_ssr_import_meta__,__vite_ssr_import__,__vite_ssr_dynamic_import__,__vite_ssr_exportAll__,__vite_ssr_exportName__,__filename,__dirname,module,exports,require)=>{{"
+	#assert(len(WRAPPER_DEF) == 209)
+
+	// Compiled modernTs.ts (exactly Vite 8 Rolldown SSR output shape).
+	modern_body := strings.join({
+		`__vite_ssr_exportName__("countDone", () => { try { return countDone } catch {} });`,            // gen L1 (synthetic!)
+		`__vite_ssr_exportName__("groupTasksByPriority", () => { try { return groupTasksByPriority } catch {} });`, // gen L2
+		`__vite_ssr_exportName__("formatTitle", () => { try { return formatTitle } catch {} });`,        // gen L3
+		`__vite_ssr_exportName__("mapTitles", () => { try { return mapTitles } catch {} });`,            // gen L4
+		`// Counts completed tasks`,                                                                      // gen L5
+		`function countDone(tasks) {`,                                                                    // gen L6 -> orig L18
+		`  let n = 0;`,                                                                                   // gen L7 -> orig L19
+		`  for (const t of tasks) {`,                                                                     // gen L8 -> orig L20
+		`    if (t.done) {`,                                                                              // gen L9 -> orig L21
+		`      n += 1;`,                                                                                  // gen L10 -> orig L22
+		`    }`,                                                                                          // gen L11 -> orig L23
+		`  }`,                                                                                            // gen L12 -> orig L24
+		`  return n;`,                                                                                    // gen L13 -> orig L25
+		`}`,                                                                                              // gen L14 -> orig L26
+		`function groupTasksByPriority(tasks) {`,                                                         // gen L15 -> orig L28
+		`  const out = { low: [], medium: [], high: [] };`,                                               // gen L16 -> orig L29
+		`  return out;`,                                                                                  // gen L17 -> orig L30
+		`}`,                                                                                              // gen L18 -> orig L31
+		`function formatTitle(task) {`,                                                                   // gen L19 -> orig L33
+		`  return task.title;`,                                                                           // gen L20 -> orig L34
+		`}`,                                                                                              // gen L21 -> orig L35
+		`function mapTitles(tasks) {`,                                                                    // gen L22 -> orig L37
+		`  return tasks.map((t) => formatTitle(t));`,                                                     // gen L23 -> orig L38
+		`}`,                                                                                              // gen L24 -> orig L39
+		`//# vitestCache=eyJ0ZXN0IjoxfQ==`,                                                               // gen L25
+		`}}`,                                                                                             // gen L26
+	}, "\n", alloc)
+	defer delete(modern_body, alloc)
+	modern_wrapped, _ := strings.concatenate({WRAPPER_DEF, modern_body}, alloc)
+	defer delete(modern_wrapped, alloc)
+
+	// Build exact VLQ sourcemap for modern_body (including Rolldown's `AAAA,CAAA` on gen L1!).
+	sm_mod_b, _ := strings.builder_make(0, 256, alloc)
+	defer strings.builder_destroy(&sm_mod_b)
+	strings.write_string(&sm_mod_b, "AAAA,CAAA;;;;;") // gen L1 -> (0,0), gen L2-L5 unmapped
+	// gen L6 -> orig L18 (idx 17): delta line = +17, orig_col = 7
+	_encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(17, &sm_mod_b); _encode_vlq(7, &sm_mod_b)
+	// gen L7..L14 -> orig L19..L26 (delta line +1 each, orig_col 0)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(1, &sm_mod_b); _encode_vlq(-7, &sm_mod_b)
+	for _ in 8 ..= 14 {
+		strings.write_string(&sm_mod_b, ";AACA")
+	}
+	// gen L15 -> orig L28 (delta +2, orig_col 7)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(2, &sm_mod_b); _encode_vlq(7, &sm_mod_b)
+	// gen L16 -> orig L29 (delta +1, orig_col 0)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(1, &sm_mod_b); _encode_vlq(-7, &sm_mod_b)
+	// gen L17..L18 -> orig L30..L31
+	strings.write_string(&sm_mod_b, ";AACA;AACA")
+	// gen L19 -> orig L33 (delta +2, orig_col 7)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(2, &sm_mod_b); _encode_vlq(7, &sm_mod_b)
+	// gen L20 -> orig L34 (delta +1, orig_col 0)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(1, &sm_mod_b); _encode_vlq(-7, &sm_mod_b)
+	// gen L21 -> orig L35
+	strings.write_string(&sm_mod_b, ";AACA")
+	// gen L22 -> orig L37 (delta +2, orig_col 7)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(2, &sm_mod_b); _encode_vlq(7, &sm_mod_b)
+	// gen L23 -> orig L38 (delta +1, orig_col 0)
+	strings.write_byte(&sm_mod_b, ';'); _encode_vlq(0, &sm_mod_b); _encode_vlq(0, &sm_mod_b); _encode_vlq(1, &sm_mod_b); _encode_vlq(-7, &sm_mod_b)
+	// gen L24 -> orig L39
+	strings.write_string(&sm_mod_b, ";AACA")
+
+	modern_sm_json := fmt.aprintf(
+		`{{"version":3,"sources":["modernTs.ts"],"names":[],"mappings":%q}}`,
+		strings.to_string(sm_mod_b),
+		allocator = alloc,
+	)
+	defer delete(modern_sm_json, alloc)
+
+	// Compiled line1.ts (gen L1-L3 synthetic __vite_ssr_exportName__ with AAAA,CAAA on gen L1!).
+	line1_body := strings.join({
+		`__vite_ssr_exportName__("unusedLine1", () => { try { return unusedLine1 } catch {} });`,
+		`__vite_ssr_exportName__("usedLine2", () => { try { return usedLine2 } catch {} });`,
+		`__vite_ssr_exportName__("unusedArrow", () => { try { return unusedArrow } catch {} });`,
+		`function unusedLine1(x) { return x * 2; }`,
+		`function usedLine2(x) { return x + 1; }`,
+		`const unusedArrow = (x) => x * 3;`,
+		`}}`,
+	}, "\n", alloc)
+	defer delete(line1_body, alloc)
+	line1_wrapped, _ := strings.concatenate({WRAPPER_DEF, line1_body}, alloc)
+	defer delete(line1_wrapped, alloc)
+	// gen L1: AAAA,CAAA (synthetic!), gen L2-L3: empty, gen L4 -> orig L1 col 7, gen L5 -> orig L2 col 7, gen L6 -> orig L3 col 7
+	line1_sm_json := `{"version":3,"sources":["line1.ts"],"names":[],"mappings":"AAAA,CAAA;;;AAAO;AACA;AACA"}`
+
+	// Compiled noexports.ts (NO export hoisting — line 1 starts directly with `const secret = (x) => x + 1;`!).
+	noexp_body := "const secret = (x) => x + 1;\nglobalThis.__probe = secret;\n}}"
+	noexp_wrapped, _ := strings.concatenate({WRAPPER_DEF, noexp_body}, alloc)
+	defer delete(noexp_wrapped, alloc)
+	// Exact token mappings on gen L1 matching Vite 8 Rolldown output for `noexports.ts`!
+	noexp_sm_json := `{"version":3,"sources":["noexports.ts"],"names":[],"mappings":"AAAA,MAAM,UAAU,MAAc,IAAI;AAClC"}`
+
+	// Compute exact wrapped offsets for uncalled functions.
+	grp_s := strings.index(modern_wrapped, "function groupTasksByPriority")
+	grp_e := strings.index(modern_wrapped, "function formatTitle") - 1
+	map_s := strings.index(modern_wrapped, "function mapTitles")
+	map_e := strings.index(modern_wrapped, "//# vitestCache") - 1
+	u1_s := strings.index(line1_wrapped, "function unusedLine1")
+	u1_e := strings.index(line1_wrapped, "function usedLine2") - 1
+	ua_s := strings.index(line1_wrapped, "(x) => x * 3")
+	ua_e := ua_s + len("(x) => x * 3")
+	sec_s := strings.index(noexp_wrapped, "(x) => x + 1")
+	sec_e := sec_s + len("(x) => x + 1")
+
+	run_dir, _ := _join_path_alloc(root, ".mimir-v5-run", alloc)
+	defer delete(run_dir, alloc)
+	_ = os.make_directory_all(run_dir)
+
+	// Write `sourcemaps-1-0-deadbeef.ndjson`:
+	// - modernTs.ts WITH explicit `wrapper_offset: 209` and `sourceMapURL: ""`
+	// - line1.ts WITH explicit `wrapper_offset: 209` and `sourceMapURL: ""`
+	// - noexports.ts WITHOUT `wrapper_offset` (0) to ALSO verify defensive SSR wrapper detection!
+	ndjson_b, _ := strings.builder_make(0, 4096, alloc)
+	defer strings.builder_destroy(&ndjson_b)
+	w := strings.to_writer(&ndjson_b)
+
+	write_nd_rec :: proc(w: io.Writer, url, file, code, sm_json: string, wrapper_off: int) {
+		_, _ = io.write_string(w, `{"url":`)
+		_ = test_core.write_json_string(w, url)
+		_, _ = io.write_string(w, `,"file":`)
+		_ = test_core.write_json_string(w, file)
+		_, _ = io.write_string(w, `,"code":`)
+		_ = test_core.write_json_string(w, code)
+		_, _ = io.write_string(w, `,"sourceMapURL":"","anchor_shifted":false,"map":`)
+		_ = test_core.write_json_string(w, sm_json)
+		if wrapper_off > 0 {
+			_ = fmt.wprintf(w, `,"wrapper_offset":%d`, wrapper_off)
+		}
+		_, _ = io.write_string(w, "}\n")
+	}
+
+	modern_url, _ := strings.concatenate({"file://", modern_path}, alloc)
+	defer delete(modern_url, alloc)
+	line1_url, _ := strings.concatenate({"file://", line1_path}, alloc)
+	defer delete(line1_url, alloc)
+	noexp_url, _ := strings.concatenate({"file://", noexp_path}, alloc)
+	defer delete(noexp_url, alloc)
+
+	write_nd_rec(w, modern_url, modern_path, modern_wrapped, modern_sm_json, len(WRAPPER_DEF))
+	write_nd_rec(w, line1_url, line1_path, line1_wrapped, line1_sm_json, len(WRAPPER_DEF))
+	write_nd_rec(w, noexp_url, noexp_path, noexp_wrapped, noexp_sm_json, 0)
+
+	nd_path, _ := _join_path_alloc(run_dir, "sourcemaps-1-0-deadbeef.ndjson", alloc)
+	defer delete(nd_path, alloc)
+	testing.expect(t, os.write_entire_file(nd_path, strings.to_string(ndjson_b)) == nil, "write sourcemaps ndjson")
+
+	v8_json := fmt.aprintf(
+		`{{"result":[` +
+		`{{"scriptId":"10","url":%q,"functions":[` +
+		`  {{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`  {{"functionName":"groupTasksByPriority","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}},` +
+		`  {{"functionName":"mapTitles","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}},` +
+		`{{"scriptId":"11","url":%q,"functions":[` +
+		`  {{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`  {{"functionName":"unusedLine1","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}},` +
+		`  {{"functionName":"unusedArrow","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}},` +
+		`{{"scriptId":"12","url":%q,"functions":[` +
+		`  {{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`  {{"functionName":"secret","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		modern_url, len(modern_wrapped), grp_s, grp_e, map_s, map_e,
+		line1_url, len(line1_wrapped), u1_s, u1_e, ua_s, ua_e,
+		noexp_url, len(noexp_wrapped), sec_s, sec_e,
+		allocator = alloc,
+	)
+	defer delete(v8_json, alloc)
+	v8_path, _ := _join_path_alloc(run_dir, "v8-1-0-deadbeef-1.json", alloc)
+	defer delete(v8_path, alloc)
+	testing.expect(t, os.write_entire_file(v8_path, v8_json) == nil, "write v8 snapshot")
+
+	rep, cerr := parse_v8_coverage_dir(run_dir, root, alloc)
+	defer coverage_report_destroy(&rep)
+	testing.expect_value(t, cerr, Coverage_Error.None)
+	testing.expect(t, join_uncovered_exports(&rep, db_path, alloc), "join_uncovered_exports succeeds")
+	testing.expect_value(t, len(rep.files), 3)
+
+	saw_modern := false
+	saw_line1 := false
+	saw_noexp := false
+	for f in rep.files {
+		switch f.rel_path {
+		case "src/lib/modernTs.ts":
+			saw_modern = true
+			// Exact original TS lines: countDone@L18 & formatTitle@L33 covered;
+			// groupTasksByPriority@L28 & mapTitles@L37 (& inner arrow @L38) uncovered!
+			testing.expect_value(t, f.funcs_total, u32(5))
+			testing.expect_value(t, f.funcs_hit, u32(2))
+			testing.expect_value(t, len(f.uncovered_funcs), 3)
+			if len(f.uncovered_funcs) == 3 {
+				testing.expect_value(t, f.uncovered_funcs[0].name, "groupTasksByPriority")
+				testing.expect_value(t, f.uncovered_funcs[0].line, u32(28))
+				testing.expect_value(t, f.uncovered_funcs[1].name, "mapTitles")
+				testing.expect_value(t, f.uncovered_funcs[1].line, u32(37))
+				testing.expect_value(t, f.uncovered_funcs[2].line, u32(38))
+			}
+			testing.expect_value(t, len(f.uncovered_exports), 2)
+			if len(f.uncovered_exports) == 2 {
+				testing.expect_value(t, f.uncovered_exports[0].qualname, "groupTasksByPriority")
+				testing.expect_value(t, f.uncovered_exports[0].start_line, u32(28))
+				testing.expect_value(t, f.uncovered_exports[1].qualname, "mapTitles")
+				testing.expect_value(t, f.uncovered_exports[1].start_line, u32(37))
+			}
+
+		case "src/lib/line1.ts":
+			saw_line1 = true
+			// Line 1 `unusedLine1` MUST remain uncovered despite `__vite_ssr_exportName__` `AAAA,CAAA`!
+			testing.expect_value(t, f.funcs_total, u32(3))
+			testing.expect_value(t, f.funcs_hit, u32(1))
+			testing.expect_value(t, len(f.uncovered_funcs), 2)
+			if len(f.uncovered_funcs) == 2 {
+				testing.expect_value(t, f.uncovered_funcs[0].name, "unusedLine1")
+				testing.expect_value(t, f.uncovered_funcs[0].line, u32(1))
+				testing.expect_value(t, f.uncovered_funcs[1].name, "unusedArrow")
+				testing.expect_value(t, f.uncovered_funcs[1].line, u32(3))
+			}
+			testing.expect_value(t, len(f.uncovered_exports), 2)
+			if len(f.uncovered_exports) == 2 {
+				testing.expect_value(t, f.uncovered_exports[0].qualname, "unusedLine1")
+				testing.expect_value(t, f.uncovered_exports[0].start_line, u32(1))
+				testing.expect_value(t, f.uncovered_exports[1].qualname, "unusedArrow")
+				testing.expect_value(t, f.uncovered_exports[1].start_line, u32(3))
+			}
+
+		case "src/lib/noexports.ts":
+			saw_noexp = true
+			// Line 1 uncalled arrow MUST be uncovered even when `wrapper_offset` was omitted in NDJSON!
+			testing.expect_value(t, f.funcs_total, u32(1))
+			testing.expect_value(t, f.funcs_hit, u32(0))
+			testing.expect_value(t, len(f.uncovered_funcs), 1)
+			if len(f.uncovered_funcs) == 1 {
+				testing.expect_value(t, f.uncovered_funcs[0].name, "secret")
+				testing.expect_value(t, f.uncovered_funcs[0].line, u32(1))
+			}
+		}
+	}
+	testing.expect(t, saw_modern, "saw src/lib/modernTs.ts")
+	testing.expect(t, saw_line1, "saw src/lib/line1.ts")
+	testing.expect(t, saw_noexp, "saw src/lib/noexports.ts")
+}
+
+// Live Node v22 E2E test of generated `setup-cov.mjs` under Vitest 5's exact runtime model:
+// `vm.runInThisContext` with negative `columnOffset: -codeDefinition.length`, NO inline
+// `//# sourceMappingURL=...`, out-of-band `globalThis.__vitest_worker__.evaluatedModules`
+// + `moduleExecutionInfo`, AND post-load `evaluatedModules.idToModuleMap.clear()` (simulating
+// `vi.resetModules()`) to verify parse-time sourcemap capture!
+@(test)
+test_vitest5_setup_cov_live_node_mock_vitest_worker_evaluated_modules :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-v5-live", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	run_dir, _ := _join_path_alloc(root, ".mimir-run", alloc)
+	defer delete(run_dir, alloc)
+
+	wf, gen_ok := generate_mimir_v8_wrapper(Wrapper_Config{
+		project_root = root,
+		run_dir      = run_dir,
+	}, alloc)
+	testing.expect(t, gen_ok, "generate wrapper")
+	defer wrapper_files_destroy(&wf)
+
+	// 10-line TS file where lines 1-5 are pure TS interface stripped during compile!
+	ts_src := strings.join({
+		"export interface Box {",                      // L1
+		"  val: number;",                              // L2
+		"}",                                           // L3
+		"",                                            // L4
+		"// helper",                                   // L5
+		"export function usedFn(b: Box): number {",    // L6
+		"  return b.val + 1;",                         // L7
+		"}",                                           // L8
+		"export function unusedFn(b: Box): number {",  // L9
+		"  return b.val * 2;",                         // L10
+		"}",                                           // L11
+	}, "\n", alloc)
+	defer delete(ts_src, alloc)
+	ts_path, _ := _join_path_alloc(src_dir, "box.ts", alloc)
+	defer delete(ts_path, alloc)
+	testing.expect(t, os.write_entire_file(ts_path, ts_src) == nil, "write src/box.ts")
+
+	// Harness simulates Vitest 5's VitestModuleEvaluator + VitestEvaluatedModules verbatim.
+	ts_path_json_b, _ := strings.builder_make(0, len(ts_path) + 8, alloc)
+	defer strings.builder_destroy(&ts_path_json_b)
+	_ = test_core.write_json_string(strings.to_writer(&ts_path_json_b), ts_path)
+	harness, _ := strings.concatenate({
+		"import vm from 'node:vm';\n" +
+		"import { pathToFileURL } from 'node:url';\n\n" +
+		"const modPath = ", strings.to_string(ts_path_json_b), ";\n" +
+		"const modUrl = pathToFileURL(modPath).href;\n\n" +
+		"const codeDef = \"'use strict';async (__vite_ssr_exports__,__vite_ssr_exportName__)=>{{\";\n" +
+		"const ssrCode = [\n" +
+		"  '__vite_ssr_exportName__(\"usedFn\", () => { try { return usedFn } catch {} });',\n" +
+		"  '__vite_ssr_exportName__(\"unusedFn\", () => { try { return unusedFn } catch {} });',\n" +
+		"  'function usedFn(b) {',\n" +
+		"  '  return b.val + 1;',\n" +
+		"  '}',\n" +
+		"  'function unusedFn(b) {',\n" +
+		"  '  return b.val * 2;',\n" +
+		"  '}',\n" +
+		"].join('\\n');\n\n" +
+		"// gen L1: AAAA,CAAA (synthetic!), gen L2: empty, gen L3..L8 -> orig L6..L11\n" +
+		"const sourceMap = JSON.stringify({\n" +
+		"  version: 3,\n" +
+		"  sources: ['box.ts'],\n" +
+		"  names: [],\n" +
+		"  mappings: 'AAAA,CAAA;;AAKO;AACA;AACA;AACA;AACA;AACA',\n" +
+		"});\n\n" +
+		"const idToModuleMap = new Map();\n" +
+		"idToModuleMap.set(modPath, { id: modPath, file: modPath, url: modUrl, meta: { code: ssrCode, sourceMap } });\n" +
+		"const execInfo = new Map();\n" +
+		"execInfo.set(modPath, { startOffset: codeDef.length });\n\n" +
+		"globalThis.__vitest_worker__ = {\n" +
+		"  evaluatedModules: {\n" +
+		"    idToModuleMap,\n" +
+		"    getModuleById: (id) => idToModuleMap.get(id),\n" +
+		"    getModuleByUrl: (u) => (u === modUrl ? idToModuleMap.get(modPath) : undefined),\n" +
+		"    fileToModulesMap: new Map([[modPath, new Set([idToModuleMap.get(modPath)])]]),\n" +
+		"  },\n" +
+		"  moduleExecutionInfo: execInfo,\n" +
+		"};\n\n" +
+		"const wrapped = codeDef + ssrCode + '\\n}}';\n" +
+		"const fn = vm.runInThisContext(wrapped, {\n" +
+		"  filename: modUrl,\n" +
+		"  lineOffset: 0,\n" +
+		"  columnOffset: -codeDef.length,\n" +
+		"});\n" +
+		"const exportsObj = {};\n" +
+		"await fn(exportsObj, (name, getter) => Object.defineProperty(exportsObj, name, { enumerable: true, get: getter }));\n" +
+		"if (exportsObj.usedFn({ val: 41 }) !== 42) process.exit(2);\n\n" +
+		"// Simulate vi.resetModules() clearing evaluatedModules BEFORE exit flush!\n" +
+		"idToModuleMap.clear();\n",
+	}, alloc)
+	defer delete(harness, alloc)
+
+	harness_path, _ := _join_path_alloc(root, "run_v5_harness.mjs", alloc)
+	defer delete(harness_path, alloc)
+	testing.expect(t, os.write_entire_file(harness_path, harness) == nil, "write harness")
+
+	import_arg := fmt.aprintf("--import=file://%s", wf.setup_path, allocator = alloc)
+	defer delete(import_arg, alloc)
+	argv := [3]string{"node", import_arg, harness_path}
+	pr := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{
+		argv        = argv[:],
+		working_dir = root,
+		timeout_ms  = 5000,
+	}, alloc)
+	if pr.err == .Executable_Not_Found {
+		return
+	}
+	testing.expect_value(t, pr.err, test_core.Proc_Error.None)
+	testing.expect_value(t, pr.exit_code, 0)
+
+	rep, cerr := parse_v8_coverage_dir(run_dir, root, alloc)
+	defer coverage_report_destroy(&rep)
+	testing.expect_value(t, cerr, Coverage_Error.None)
+
+	saw_box := false
+	for f in rep.files {
+		if f.rel_path == "src/box.ts" {
+			saw_box = true
+			testing.expect_value(t, f.stmts_total, u32(2))
+			testing.expect_value(t, f.stmts_hit, u32(1))
+			testing.expect_value(t, f.funcs_total, u32(2))
+			testing.expect_value(t, f.funcs_hit, u32(1))
+			testing.expect_value(t, len(f.uncovered_lines), 1)
+			if len(f.uncovered_lines) == 1 {
+				testing.expect_value(t, f.uncovered_lines[0], Line_Range{start = 10, end = 10})
+			}
+			testing.expect_value(t, len(f.uncovered_funcs), 1)
+			if len(f.uncovered_funcs) == 1 {
+				testing.expect_value(t, f.uncovered_funcs[0].name, "unusedFn")
+				testing.expect_value(t, f.uncovered_funcs[0].line, u32(9))
+			}
+		}
+	}
+	testing.expect(t, saw_box, "live setup-cov.mjs captured src/box.ts out-of-band sourcemap")
+}
+
+// Regression test for Vite root-relative (`/src/lib/util.ts`) & project-root-relative (`src/lib/util.ts`)
+// sourcemap `sources` entries resolving to the real workspace file instead of `src/lib/src/lib/util.ts`.
+@(test)
+test_vitest5_vite8_sourcemap_root_relative_source_fallback :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-rootrel", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	lib_dir, _ := _join_path_alloc(root, "src/lib", alloc)
+	defer delete(lib_dir, alloc)
+	_ = os.make_directory_all(lib_dir)
+
+	orig_ts := "export function inc(x: number): number {\n  return x + 1;\n}\nexport function dec(x: number): number {\n  return x - 1;\n}\n"
+	util_path, _ := _join_path_alloc(lib_dir, "util.ts", alloc)
+	defer delete(util_path, alloc)
+	testing.expect(t, os.write_entire_file(util_path, orig_ts) == nil, "write util.ts")
+
+	gen_js := "function inc(x) {\n  return x + 1;\n}\nfunction dec(x) {\n  return x - 1;\n}\n"
+	dec_s := strings.index(gen_js, "function dec")
+	dec_e := len(gen_js) - 1
+
+	for sm_src in ([?]string{"/src/lib/util.ts", "src/lib/util.ts"}) {
+		sm_json := fmt.aprintf(
+			`{{"version":3,"sources":[%q],"names":[],"mappings":"AAAO;AACA;AACA;AACA;AACA;AACA"}}`,
+			sm_src,
+			allocator = alloc,
+		)
+		defer delete(sm_json, alloc)
+
+		v8_blob := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+			`{{"functionName":"dec","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+			`]}}]}}`,
+			util_path, len(gen_js), dec_s, dec_e,
+			allocator = alloc,
+		)
+		defer delete(v8_blob, alloc)
+
+		trs := [1]V8_Transform_Record{{
+			url      = util_path,
+			file     = util_path,
+			code     = gen_js,
+			map_json = sm_json,
+		}}
+		blobs := [1]string{v8_blob}
+		rep, cerr := parse_v8_coverage(blobs[:], V8_Parse_Options{
+			project_root = root,
+			transforms   = trs[:],
+		}, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, cerr, Coverage_Error.None)
+		testing.expect_value(t, len(rep.files), 1)
+		if len(rep.files) == 1 {
+			testing.expect_value(t, rep.files[0].rel_path, "src/lib/util.ts")
+			testing.expect_value(t, rep.files[0].funcs_total, u32(2))
+			testing.expect_value(t, rep.files[0].funcs_hit, u32(1))
+			testing.expect_value(t, len(rep.files[0].uncovered_funcs), 1)
+			if len(rep.files[0].uncovered_funcs) == 1 {
+				testing.expect_value(t, rep.files[0].uncovered_funcs[0].name, "dec")
+				testing.expect_value(t, rep.files[0].uncovered_funcs[0].line, u32(4))
+			}
+		}
 	}
 }

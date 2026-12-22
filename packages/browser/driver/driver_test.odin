@@ -2,6 +2,7 @@ package browser_driver
 
 import "core:fmt"
 import "core:log"
+import "core:math"
 import "core:net"
 import "core:os"
 import "core:path/filepath"
@@ -94,6 +95,15 @@ test_locator_grammar_and_serialization :: proc(t: ^testing.T) {
 	defer locator_destroy(&l8)
 	testing.expect_value(t, len(l8.segments), 2)
 	testing.expect_value(t, l8.segments[0].value, `a"b`)
+
+	// Frame locator prefix `frame=<url-substr> >> <sel>`.
+	l9, e9 := parse_locator(`frame="/widget" >> role=button[name="Cross Origin Go"]`, context.allocator)
+	testing.expect_value(t, e9, Driver_Error.None)
+	defer locator_destroy(&l9)
+	testing.expect_value(t, len(l9.segments), 2)
+	testing.expect_value(t, l9.segments[0].kind, Locator_Seg_Kind.Frame)
+	testing.expect_value(t, l9.segments[0].value, "/widget")
+	testing.expect_value(t, l9.segments[1].kind, Locator_Seg_Kind.Role)
 
 	// 5. Invalid locators rejected (including empty `role=   `).
 	_, bad1 := parse_locator("", context.allocator)
@@ -832,4 +842,1025 @@ test_live_chrome_e2e_full_matrix :: proc(t: ^testing.T) {
 	browser_close(br)
 	testing.expect(t, !bproc.is_pid_alive(chrome_pid))
 	testing.expect(t, !bproc.has_live_process_in_pgid(chrome_pgid, context.allocator))
+}
+
+// =============================================================================
+// LIVE CHROME SOTA UPGRADE MATRIX TEST:
+//   1. Full Cookies (httpOnly/sameSite/path/expires) & Storage (local/session/invalid kind)
+//   2. Real Drag & Drop (HTML5 DnD AND Pointer-Event Drag)
+//   3. Confined File Downloads (`wait_download` inside `<artifacts_dir>/downloads/`)
+//   4. Multi-Tab / Popups (`wait_popup`, `switch_tab`, `close_tab`, `list_tabs`)
+//   5. True Two-Port Cross-Origin OOPIF `<iframe>` (`iframe#id >> ...`, `frame=... >> ...`, `@eN`)
+// =============================================================================
+
+@(private = "file")
+SOTA_CSV_BODY :: "id,name,score\n1,mimir,100\n2,odin,99\n"
+
+@(private = "file")
+SOTA_POPUP_HTML :: `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Popup Window</title></head>
+<body>
+  <h1 id="pop-title">Popup Ready</h1>
+  <button id="pop-btn" type="button" onclick="document.getElementById('pop-out').textContent='popup-clicked'">Popup Action</button>
+  <span id="pop-out">pop-idle</span>
+</body>
+</html>`
+
+@(private = "file")
+SOTA_XORIGIN_WIDGET_HTML :: `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Cross Origin Widget</title>
+<style>
+  body { margin: 0; padding: 12px; font-family: sans-serif; background: #fef3c7; }
+  button { padding: 8px 14px; margin-right: 8px; }
+  input { padding: 6px; width: 180px; }
+</style>
+</head>
+<body>
+  <button id="xo-btn" type="button" onclick="window.__xoClicks=(window.__xoClicks||0)+1; document.getElementById('xo-status').textContent='xo-clicked-'+window.__xoClicks">Cross Origin Go</button>
+  <input id="xo-input" type="text" placeholder="Cross Origin Input" oninput="document.getElementById('xo-val').textContent=this.value" />
+  <div id="xo-status">xo-idle</div>
+  <div id="xo-val">empty</div>
+</body>
+</html>`
+
+@(private = "file")
+SOTA_OOPIF_HTML :: `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>True OOPIF Widget</title>
+<style>
+  body { margin: 0; padding: 12px; font-family: sans-serif; background: #e0e7ff; }
+  button { padding: 8px 14px; margin-right: 8px; }
+  input { padding: 6px; width: 180px; }
+</style>
+</head>
+<body>
+  <button id="oopif-btn" type="button" onclick="window.__ooClicks=(window.__ooClicks||0)+1; document.getElementById('oopif-status').textContent='oopif-clicked-'+window.__ooClicks">OOPIF Action</button>
+  <input id="oopif-input" type="text" placeholder="OOPIF Input" />
+  <div id="oopif-status">oopif-idle</div>
+</body>
+</html>`
+
+@(private = "file")
+SOTA_MAIN_HTML_TMPL :: `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SOTA Main Page</title>
+<style>
+  body { font-family: sans-serif; padding: 16px; }
+  .row { display: flex; gap: 32px; margin: 12px 0; align-items: center; }
+  .box { width: 110px; height: 50px; display: flex; align-items: center; justify-content: center; border: 2px solid #334; user-select: none; }
+  #dnd-src, #ptr-src { background: #bfdbfe; cursor: grab; }
+  #dnd-dst, #ptr-dst { background: #dcfce7; }
+  #xframe-wrap { position: relative; display: inline-block; margin-top: 12px; }
+  #xframe-cover { display: none; position: absolute; inset: 0; background: rgba(200,0,0,0.4); z-index: 20; }
+  #xframe-cover.on { display: block; }
+</style>
+</head>
+<body>
+  <h1 id="main-title">SOTA Main</h1>
+
+  <div class="row">
+    <div id="dnd-src" class="box" draggable="true">HTML5 Drag</div>
+    <div id="dnd-dst" class="box">HTML5 Drop</div>
+    <span id="dnd-out">dnd-idle</span>
+  </div>
+
+  <div class="row">
+    <div id="ptr-src" class="box">Ptr Drag</div>
+    <div id="ptr-dst" class="box">Ptr Drop</div>
+    <span id="ptr-out">ptr-idle</span>
+  </div>
+
+  <div>
+    <a id="dl-link" download="report.csv" href="/download">Download Report</a>
+    <a id="popup-link" target="_blank" href="/popup">Open Popup Link</a>
+    <button id="popup-btn" type="button" onclick="window.open('/popup?via=js', '_blank')">Open JS Popup</button>
+  </div>
+
+  <div id="xframe-wrap">
+    <iframe id="xframe" src="http://127.0.0.1:__PEER_PORT__/widget" width="420" height="100" style="border:2px solid #92400e;"></iframe>
+    <div id="xframe-cover"></div>
+  </div>
+  <div style="margin-top:8px;">
+    <iframe id="oopif-frame" src="http://localhost:__PEER_PORT__/oopif" width="420" height="100" style="border:2px solid #3730a3;"></iframe>
+  </div>
+
+  <script>
+    // 1. HTML5 Drag & Drop handlers
+    var dndSrc = document.getElementById("dnd-src");
+    var dndDst = document.getElementById("dnd-dst");
+    dndSrc.addEventListener("dragstart", function(e) {
+      e.dataTransfer.setData("text/plain", "payload-42");
+    });
+    dndDst.addEventListener("dragover", function(e) {
+      e.preventDefault();
+    });
+    dndDst.addEventListener("drop", function(e) {
+      e.preventDefault();
+      var payload = e.dataTransfer.getData("text/plain");
+      document.getElementById("dnd-out").textContent = "html5-dropped:" + payload;
+    });
+
+    // 2. Pointer-Event Drag handlers (dnd-kit / SortableJS style)
+    var ptrSrc = document.getElementById("ptr-src");
+    var ptrDst = document.getElementById("ptr-dst");
+    var dragging = false;
+    var moves = 0;
+    ptrSrc.addEventListener("pointerdown", function(e) {
+      dragging = true;
+      moves = 0;
+    });
+    document.addEventListener("pointermove", function(e) {
+      if (dragging && (e.buttons & 1)) {
+        moves += 1;
+      }
+    });
+    document.addEventListener("pointerup", function(e) {
+      if (!dragging) return;
+      dragging = false;
+      var r = ptrDst.getBoundingClientRect();
+      if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom && moves >= 3) {
+        document.getElementById("ptr-out").textContent = "ptr-dropped:" + moves;
+      }
+    });
+  </script>
+</body>
+</html>`
+
+@(private = "file")
+SOTA_Server :: struct {
+	listener:     net.TCP_Socket,
+	port:         int,
+	peer_port:    int,
+	is_peer_only: bool,
+	stop:         bool,
+}
+
+@(private = "file")
+sota_http_proc :: proc(t: ^thread.Thread) {
+	srv := (^SOTA_Server)(t.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		req_buf: [2048]u8
+		n, rerr := net.recv_tcp(sock, req_buf[:])
+		if rerr == nil && n > 0 {
+			req := string(req_buf[:n])
+			if srv.is_peer_only {
+				body := SOTA_OOPIF_HTML if strings.has_prefix(req, "GET /oopif") else SOTA_XORIGIN_WIDGET_HTML
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(body),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)body)
+				delete(hdr, context.allocator)
+			} else if strings.has_prefix(req, "GET /download") {
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Disposition: attachment; filename=\"report.csv\"\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(SOTA_CSV_BODY),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)string(SOTA_CSV_BODY))
+				delete(hdr, context.allocator)
+			} else if strings.has_prefix(req, "GET /popup") {
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(SOTA_POPUP_HTML),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)string(SOTA_POPUP_HTML))
+				delete(hdr, context.allocator)
+			} else {
+				port_s := fmt.aprintf("%d", srv.peer_port, allocator = context.allocator)
+				main_html, _ := strings.replace_all(SOTA_MAIN_HTML_TMPL, "__PEER_PORT__", port_s, context.allocator)
+				delete(port_s, context.allocator)
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(main_html),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)main_html)
+				delete(hdr, context.allocator)
+				delete(main_html, context.allocator)
+			}
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_chrome_sota_cookies_storage_drag_download_tabs_oopif :: proc(t: ^testing.T) {
+	disc, derr := bproc.discover_browser({}, context.allocator)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		log.info("Skipping live Chrome SOTA test: no local Chrome/Chromium detected")
+		return
+	}
+
+	// Start TWO distinct loopback HTTP servers on two different ports (true Cross-Origin!).
+	l2, l2err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, l2err == nil)
+	ep2, ep2err := net.bound_endpoint(l2)
+	testing.expect(t, ep2err == nil)
+
+	l1, l1err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, l1err == nil)
+	ep1, ep1err := net.bound_endpoint(l1)
+	testing.expect(t, ep1err == nil)
+	testing.expect(t, ep1.port != ep2.port)
+
+	srv2 := SOTA_Server{listener = l2, port = ep2.port, is_peer_only = true}
+	th2 := thread.create(sota_http_proc)
+	th2.data = &srv2
+	thread.start(th2)
+	defer {
+		sync.atomic_store_explicit(&srv2.stop, true, .Release)
+		_ = net.shutdown(l2, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv2.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(l2)
+		thread.join(th2)
+		thread.destroy(th2)
+	}
+
+	srv1 := SOTA_Server{listener = l1, port = ep1.port, peer_port = ep2.port}
+	th1 := thread.create(sota_http_proc)
+	th1.data = &srv1
+	thread.start(th1)
+	defer {
+		sync.atomic_store_explicit(&srv1.stop, true, .Release)
+		_ = net.shutdown(l1, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv1.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(l1)
+		thread.join(th1)
+		thread.destroy(th1)
+	}
+
+	tmp_base, _ := os.temp_directory(context.allocator)
+	defer delete(tmp_base, context.allocator)
+	art_dir, _ := filepath.join({tmp_base, "mimir-driver-sota-live"}, context.allocator)
+	defer {
+		_ = os.remove_all(art_dir)
+		delete(art_dir, context.allocator)
+	}
+	_ = os.remove_all(art_dir)
+
+	br, launch_detail, berr := browser_launch(
+		bproc.Chrome_Options{
+			browser_path       = disc.path,
+			sandbox            = .Auto,
+			startup_timeout_ms = 15_000,
+		},
+		context.allocator,
+	)
+	delete(launch_detail, context.allocator)
+	testing.expect_value(t, berr, Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	chrome_pid := br.chrome.child.pid
+	chrome_pgid := br.chrome.child.pgid
+
+	{
+		sess, serr := session_create(
+			br.cdp,
+			Session_Options{
+				viewport_width     = 1100,
+				viewport_height    = 760,
+				default_timeout_ms = 10_000,
+				artifacts_dir      = art_dir,
+			},
+			context.allocator,
+		)
+		testing.expect_value(t, serr, Driver_Error.None)
+		defer session_close(sess)
+
+		main_url := fmt.aprintf("http://127.0.0.1:%d/", srv1.port, allocator = context.allocator)
+		defer delete(main_url, context.allocator)
+		testing.expect_value(t, goto(sess, main_url, .Load), Driver_Error.None)
+
+		// 1. Full Cookies & Storage (including strict invalid kind rejection!)
+		testing.expect_value(
+			t,
+			set_cookie(sess, Cookie_Input{
+				name        = "sid",
+				value       = "secret-token-99",
+				url         = main_url,
+				path        = "/",
+				http_only   = true,
+				same_site   = "Lax",
+				expires     = 1893456000,
+				has_expires = true,
+			}),
+			Driver_Error.None,
+		)
+		testing.expect_value(
+			t,
+			set_cookie(sess, Cookie_Input{name = "bad", value = "1", same_site = "Bogus"}),
+			Driver_Error.Invalid_Argument,
+		)
+
+		cookies_json, cg_err := get_cookies(sess, nil, context.allocator)
+		testing.expect_value(t, cg_err, Driver_Error.None)
+		testing.expect(t, strings.contains(cookies_json, `"name":"sid"`))
+		testing.expect(t, strings.contains(cookies_json, `"value":"secret-token-99"`))
+		testing.expect(t, strings.contains(cookies_json, `"httpOnly":true`))
+		testing.expect(t, strings.contains(cookies_json, `"sameSite":"Lax"`))
+		delete(cookies_json, context.allocator)
+
+		testing.expect_value(t, clear_cookies(sess), Driver_Error.None)
+		cookies_after, ca_err := get_cookies(sess, nil, context.allocator)
+		testing.expect_value(t, ca_err, Driver_Error.None)
+		testing.expect_value(t, cookies_after, "[]")
+		delete(cookies_after, context.allocator)
+
+		testing.expect_value(t, set_storage(sess, "local", "theme", "dark"), Driver_Error.None)
+		testing.expect_value(t, set_storage(sess, "session", "step", "2"), Driver_Error.None)
+		testing.expect_value(t, set_storage(sess, "bogus", "k", "v"), Driver_Error.Invalid_Argument)
+		testing.expect_value(t, remove_storage(sess, "bogus", "k"), Driver_Error.Invalid_Argument)
+		testing.expect_value(t, clear_storage(sess, "bogus"), Driver_Error.Invalid_Argument)
+
+		v_loc, _ := eval_string(sess, `localStorage.getItem("theme")`, context.allocator)
+		testing.expect_value(t, v_loc, "dark")
+		delete(v_loc, context.allocator)
+
+		v_ses, _ := eval_string(sess, `sessionStorage.getItem("step")`, context.allocator)
+		testing.expect_value(t, v_ses, "2")
+		delete(v_ses, context.allocator)
+
+		testing.expect_value(t, remove_storage(sess, "local", "theme"), Driver_Error.None)
+		v_loc2, _ := eval_string(sess, `localStorage.getItem("theme")`, context.allocator)
+		testing.expect_value(t, v_loc2, "")
+		delete(v_loc2, context.allocator)
+
+		testing.expect_value(t, set_storage(sess, "local", "keep", "1"), Driver_Error.None)
+		testing.expect_value(t, clear_storage(sess, "session"), Driver_Error.None)
+		v_ses2, _ := eval_string(sess, `sessionStorage.getItem("step")`, context.allocator)
+		testing.expect_value(t, v_ses2, "")
+		delete(v_ses2, context.allocator)
+		v_keep, _ := eval_string(sess, `localStorage.getItem("keep")`, context.allocator)
+		testing.expect_value(t, v_keep, "1")
+		delete(v_keep, context.allocator)
+
+		testing.expect_value(t, clear_storage(sess, "all"), Driver_Error.None)
+		v_keep2, _ := eval_string(sess, `localStorage.getItem("keep")`, context.allocator)
+		testing.expect_value(t, v_keep2, "")
+		delete(v_keep2, context.allocator)
+
+		// 2. Real Drag & Drop: BOTH HTML5 DnD AND Pointer-Event Drag!
+		testing.expect_value(t, drag_and_drop(sess, "#dnd-src", "#dnd-dst"), Driver_Error.None)
+		dnd_st, dnd_e := read_element_state(sess, "#dnd-out", "", context.allocator)
+		testing.expect_value(t, dnd_e, Driver_Error.None)
+		testing.expect_value(t, dnd_st.text, "html5-dropped:payload-42")
+		element_state_destroy(&dnd_st)
+
+		testing.expect_value(t, drag_and_drop(sess, "#ptr-src", "#ptr-dst"), Driver_Error.None)
+		ptr_st, ptr_e := read_element_state(sess, "#ptr-out", "", context.allocator)
+		testing.expect_value(t, ptr_e, Driver_Error.None)
+		testing.expect(t, strings.has_prefix(ptr_st.text, "ptr-dropped:"))
+		element_state_destroy(&ptr_st)
+
+		// 3. Confined File Download Interception & Verification (`wait_download`)
+		testing.expect_value(t, click(sess, "#dl-link"), Driver_Error.None)
+		dl, dl_err := wait_download(sess, "report.csv", i64(len(SOTA_CSV_BODY)), 8000, context.allocator)
+		defer download_result_destroy(&dl)
+		testing.expect_value(t, dl_err, Driver_Error.None)
+		testing.expect_value(t, dl.suggested_filename, "report.csv")
+		testing.expect_value(t, dl.size_bytes, i64(len(SOTA_CSV_BODY)))
+		testing.expect(t, strings.has_prefix(dl.saved_path, sess.downloads_dir))
+		testing.expect(t, os.is_file(dl.saved_path))
+		dl_bytes, dlr_err := os.read_entire_file(dl.saved_path, context.allocator)
+		testing.expect(t, dlr_err == nil)
+		if dlr_err == nil {
+			testing.expect_value(t, string(dl_bytes), SOTA_CSV_BODY)
+			delete(dl_bytes, context.allocator)
+		}
+
+		// 4. Multi-Tab / Popup Support (`wait_popup`, `list_tabs`, `switch_tab`, `close_tab`)
+		// Closing the last remaining tab MUST fail cleanly with `.Invalid_Argument`.
+		testing.expect_value(t, close_tab(sess), Driver_Error.Invalid_Argument)
+
+		// Open popup via <a target="_blank">
+		testing.expect_value(t, click(sess, "#popup-link"), Driver_Error.None)
+		pop_tab, pop_err := wait_popup(sess, 8000, context.allocator)
+		defer tab_info_destroy(&pop_tab, context.allocator)
+		testing.expect_value(t, pop_err, Driver_Error.None)
+		testing.expect(t, strings.contains(pop_tab.url, "/popup"))
+		testing.expect_value(t, pop_tab.title, "Popup Window")
+
+		// Interact directly inside the popup tab!
+		testing.expect_value(t, click(sess, "#pop-btn"), Driver_Error.None)
+		pop_st, pop_se := read_element_state(sess, "#pop-out", "", context.allocator)
+		testing.expect_value(t, pop_se, Driver_Error.None)
+		testing.expect_value(t, pop_st.text, "popup-clicked")
+		element_state_destroy(&pop_st)
+
+		tabs, active_i, lterr := list_tabs(sess, context.allocator)
+		testing.expect_value(t, lterr, Driver_Error.None)
+		testing.expect_value(t, len(tabs), 2)
+		testing.expect_value(t, active_i, 1)
+		tab_info_slice_destroy(tabs, context.allocator)
+
+		// Switch back to Tab 0 by index, verify main page is active, then switch to popup by title_contains and close it!
+		testing.expect_value(t, switch_tab(sess, Switch_Tab_Options{index = 0, has_index = true}), Driver_Error.None)
+		t0_title, _ := page_title(sess, context.allocator)
+		testing.expect_value(t, t0_title, "SOTA Main Page")
+		delete(t0_title, context.allocator)
+
+		testing.expect_value(t, switch_tab(sess, Switch_Tab_Options{title_contains = "Popup"}), Driver_Error.None)
+		testing.expect_value(t, close_tab(sess), Driver_Error.None)
+		after_close_title, _ := page_title(sess, context.allocator)
+		testing.expect_value(t, after_close_title, "SOTA Main Page")
+		delete(after_close_title, context.allocator)
+
+		// Also verify window.open() popup works cleanly (enabled by --disable-popup-blocking)!
+		testing.expect_value(t, click(sess, "#popup-btn"), Driver_Error.None)
+		pop2, pop2_err := wait_popup(sess, 8000, context.allocator)
+		defer tab_info_destroy(&pop2, context.allocator)
+		testing.expect_value(t, pop2_err, Driver_Error.None)
+		testing.expect(t, strings.contains(pop2.url, "via=js"))
+		testing.expect_value(t, close_tab(sess), Driver_Error.None)
+
+		// 5. Cross-Origin `<iframe>` (BOTH Two-Port Same-Site 127.0.0.1:P2 AND True Cross-Site OOPIF localhost:P2!)
+		// 5a. Two-port cross-origin: `iframe#xframe >> role=button[name="Cross Origin Go"]` & `frame=/widget >> #xo-input`
+		testing.expect_value(
+			t,
+			click(sess, `iframe#xframe >> role=button[name="Cross Origin Go"]`, 8000),
+			Driver_Error.None,
+		)
+		xo_st1, xo_e1 := read_element_state(sess, `iframe#xframe >> #xo-status`, "", context.allocator)
+		testing.expect_value(t, xo_e1, Driver_Error.None)
+		testing.expect_value(t, xo_st1.text, "xo-clicked-1")
+		element_state_destroy(&xo_st1)
+
+		testing.expect_value(t, fill(sess, `frame=/widget >> #xo-input`, "cross-origin-hello", 8000), Driver_Error.None)
+		xo_inp, xo_ie := read_element_state(sess, `frame=/widget >> #xo-input`, "", context.allocator)
+		testing.expect_value(t, xo_ie, Driver_Error.None)
+		testing.expect_value(t, xo_inp.value, "cross-origin-hello")
+		element_state_destroy(&xo_inp)
+
+		// 5b. True Cross-Site OOPIF (`localhost:P2/oopif`): `iframe#oopif-frame >> ...`, `frame=/oopif >> ...`, AND `snapshot` `@eN`!
+		testing.expect_value(
+			t,
+			click(sess, `iframe#oopif-frame >> role=button[name="OOPIF Action"]`, 8000),
+			Driver_Error.None,
+		)
+		oo_st1, oo_e1 := read_element_state(sess, `iframe#oopif-frame >> #oopif-status`, "", context.allocator)
+		testing.expect_value(t, oo_e1, Driver_Error.None)
+		testing.expect_value(t, oo_st1.text, "oopif-clicked-1")
+		element_state_destroy(&oo_st1)
+
+		testing.expect_value(t, fill(sess, `frame=/oopif >> #oopif-input`, "oopif-hello", 8000), Driver_Error.None)
+		oo_inp, oo_ie := read_element_state(sess, `frame=/oopif >> #oopif-input`, "", context.allocator)
+		testing.expect_value(t, oo_ie, Driver_Error.None)
+		testing.expect_value(t, oo_inp.value, "oopif-hello")
+		element_state_destroy(&oo_inp)
+
+		// 5c. Snapshot surfaces BOTH same-site cross-origin AND true OOPIF interactive `@eN` refs,
+		//     and clicking `@eN` works directly on BOTH!
+		snap, snap_err := snapshot(sess, Snapshot_Options{interactive_only = true}, context.allocator)
+		testing.expect_value(t, snap_err, Driver_Error.None)
+		testing.expect(t, strings.contains(snap, `button "Cross Origin Go"`))
+		testing.expect(t, strings.contains(snap, `button "OOPIF Action"`))
+		testing.expect(t, strings.contains(snap, "--- oopif "))
+		delete(snap, context.allocator)
+
+		xo_btn_ref := ""
+		oo_btn_ref := ""
+		for k, v in sess.ref_table {
+			if v.role == "button" && v.name == "Cross Origin Go" {
+				xo_btn_ref = k
+			} else if v.role == "button" && v.name == "OOPIF Action" {
+				oo_btn_ref = k
+			}
+		}
+		testing.expect(t, len(xo_btn_ref) > 0)
+		testing.expect(t, len(oo_btn_ref) > 0)
+		xo_ref_copy, _ := strings.clone(xo_btn_ref, context.allocator)
+		oo_ref_copy, _ := strings.clone(oo_btn_ref, context.allocator)
+		defer delete(xo_ref_copy, context.allocator)
+		defer delete(oo_ref_copy, context.allocator)
+
+		testing.expect_value(t, click(sess, xo_ref_copy, 5000), Driver_Error.None)
+		xo_st2, xo_e2 := read_element_state(sess, `frame=/widget >> #xo-status`, "", context.allocator)
+		testing.expect_value(t, xo_e2, Driver_Error.None)
+		testing.expect_value(t, xo_st2.text, "xo-clicked-2")
+		element_state_destroy(&xo_st2)
+
+		testing.expect_value(t, click(sess, oo_ref_copy, 5000), Driver_Error.None)
+		oo_st2, oo_e2 := read_element_state(sess, `frame=/oopif >> #oopif-status`, "", context.allocator)
+		testing.expect_value(t, oo_e2, Driver_Error.None)
+		testing.expect_value(t, oo_st2.text, "oopif-clicked-2")
+		element_state_destroy(&oo_st2)
+
+		// 5d. Parent overlay covering the cross-origin <iframe> MUST reject click with `.Obscured`!
+		cov_out, cov_err := eval_string(sess, `document.getElementById("xframe-cover").classList.add("on"); "ok"`, context.allocator)
+		testing.expect_value(t, cov_err, Driver_Error.None)
+		delete(cov_out, context.allocator)
+		testing.expect_value(t, click(sess, `iframe#xframe >> role=button[name="Cross Origin Go"]`, 300), Driver_Error.Obscured)
+	}
+
+	// 6. Verify 0 surviving Chrome processes!
+	browser_close(br)
+	testing.expect(t, !bproc.is_pid_alive(chrome_pid))
+	testing.expect(t, !bproc.has_live_process_in_pgid(chrome_pgid, context.allocator))
+}
+
+@(test)
+test_download_guid_and_filename_sanitization_security :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// P0-2: Strict GUID validation (only ASCII alnum, `-`, `_`).
+	testing.expect(t, is_valid_download_guid("a1b2c3d4-5678-90ab-cdef-1234567890ab"))
+	testing.expect(t, is_valid_download_guid("guid_01-ABC"))
+	testing.expect(t, !is_valid_download_guid(""))
+	testing.expect(t, !is_valid_download_guid("../escape"))
+	testing.expect(t, !is_valid_download_guid("a/b"))
+	testing.expect(t, !is_valid_download_guid(`a\b`))
+	testing.expect(t, !is_valid_download_guid(".hidden"))
+	testing.expect(t, !is_valid_download_guid("a.b"))
+	testing.expect(t, !is_valid_download_guid("bad\x00guid"))
+
+	// P0-2: Dotfile & traversal sanitization falls back to safe GUID!
+	fb := "safe-guid-1234"
+	dot1 := sanitize_download_filename(".bashrc", fb, alloc)
+	testing.expect_value(t, dot1, fb)
+	delete(dot1, alloc)
+
+	dot2 := sanitize_download_filename(".env", fb, alloc)
+	testing.expect_value(t, dot2, fb)
+	delete(dot2, alloc)
+
+	dot3 := sanitize_download_filename("..secret", fb, alloc)
+	testing.expect_value(t, dot3, fb)
+	delete(dot3, alloc)
+
+	trav := sanitize_download_filename("../../etc/passwd", fb, alloc)
+	testing.expect_value(t, trav, "passwd")
+	delete(trav, alloc)
+
+	trav2 := sanitize_download_filename("a..b.txt", fb, alloc)
+	testing.expect_value(t, trav2, fb)
+	delete(trav2, alloc)
+
+	ok_name := sanitize_download_filename("report-2026.csv", fb, alloc)
+	testing.expect_value(t, ok_name, "report-2026.csv")
+	delete(ok_name, alloc)
+}
+
+@(test)
+test_live_chrome_redteam_regressions :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	l2, l2err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, l2err == nil)
+	ep2, _ := net.bound_endpoint(l2)
+
+	l1, l1err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, l1err == nil)
+	ep1, _ := net.bound_endpoint(l1)
+
+	srv2 := SOTA_Server{listener = l2, port = ep2.port, is_peer_only = true}
+	th2 := thread.create(sota_http_proc)
+	th2.data = &srv2
+	thread.start(th2)
+	defer {
+		sync.atomic_store_explicit(&srv2.stop, true, .Release)
+		_ = net.shutdown(l2, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv2.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(l2)
+		thread.join(th2)
+		thread.destroy(th2)
+	}
+
+	srv1 := SOTA_Server{listener = l1, port = ep1.port, peer_port = ep2.port}
+	th1 := thread.create(sota_http_proc)
+	th1.data = &srv1
+	thread.start(th1)
+	defer {
+		sync.atomic_store_explicit(&srv1.stop, true, .Release)
+		_ = net.shutdown(l1, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv1.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(l1)
+		thread.join(th1)
+		thread.destroy(th1)
+	}
+
+	tmp_base, _ := os.temp_directory(alloc)
+	defer delete(tmp_base, alloc)
+	art_dir, _ := filepath.join({tmp_base, "mimir-driver-redteam-live"}, alloc)
+	defer {
+		_ = os.remove_all(art_dir)
+		delete(art_dir, alloc)
+	}
+	_ = os.remove_all(art_dir)
+	_ = os.make_directory_all(art_dir, os.perm(0o755))
+
+	br, launch_detail, berr := browser_launch(
+		bproc.Chrome_Options{
+			browser_path       = disc.path,
+			sandbox            = .Auto,
+			startup_timeout_ms = 15_000,
+			extra_args         = []string{"--disable-features=CustomTestFlag"},
+		},
+		alloc,
+	)
+	delete(launch_detail, alloc)
+	testing.expect_value(t, berr, Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	chrome_pid := br.chrome.child.pid
+	chrome_pgid := br.chrome.child.pgid
+
+	{
+		// P0-2: `downloads_dir` escaping `artifacts_dir` MUST fail CLOSED with `.Path_Escape`!
+		esc_sess, esc_err := session_create(
+			br.cdp,
+			Session_Options{
+				artifacts_dir = art_dir,
+				downloads_dir = "../escaped-downloads",
+			},
+			alloc,
+		)
+		testing.expect(t, esc_sess == nil)
+		testing.expect_value(t, esc_err, Driver_Error.Path_Escape)
+
+		sess, serr := session_create(
+			br.cdp,
+			Session_Options{
+				viewport_width     = 1100,
+				viewport_height    = 760,
+				default_timeout_ms = 8000,
+				artifacts_dir      = art_dir,
+			},
+			alloc,
+		)
+		testing.expect_value(t, serr, Driver_Error.None)
+		defer session_close(sess)
+
+		// P1-7: `set_cookie` on about:blank without url/domain -> `.Invalid_Argument`;
+		// `set_storage` on about:blank -> `.Eval_Error` with exception description preserved!
+		testing.expect_value(t, set_cookie(sess, Cookie_Input{name = "x", value = "1"}), Driver_Error.Invalid_Argument)
+		st_err := set_storage(sess, "local", "k", "v")
+		testing.expect_value(t, st_err, Driver_Error.Eval_Error)
+		testing.expect(t, strings.contains(sess.last_error_detail, "SecurityError") || strings.contains(sess.last_error_detail, "Storage"))
+
+		main_url := fmt.aprintf("http://127.0.0.1:%d/", srv1.port, allocator = alloc)
+		defer delete(main_url, alloc)
+		testing.expect_value(t, goto(sess, main_url, .Load), Driver_Error.None)
+
+		// P1-7 & P2: NaN / Inf expires rejected; case-insensitive `same_site = "LAX"` accepted!
+		testing.expect_value(
+			t,
+			set_cookie(sess, Cookie_Input{name = "nan_c", value = "1", url = main_url, expires = math.nan_f64(), has_expires = true}),
+			Driver_Error.Invalid_Argument,
+		)
+		testing.expect_value(
+			t,
+			set_cookie(sess, Cookie_Input{name = "inf_c", value = "1", url = main_url, expires = math.inf_f64(1), has_expires = true}),
+			Driver_Error.Invalid_Argument,
+		)
+		testing.expect_value(
+			t,
+			set_cookie(sess, Cookie_Input{name = "ci_c", value = "ok", url = main_url, same_site = "LAX"}),
+			Driver_Error.None,
+		)
+
+		// P0-1: Multi-tab `record_start` + `mock_add` on Tab 0 -> `wait_popup` (switches to Tab 1) ->
+		// `record_stop` + `mock_clear` while Tab 1 is active MUST unregister on Tab 0 (zero UAF under ASan!).
+		frames_dir, _ := filepath.join({art_dir, "rec-frames"}, alloc)
+		defer delete(frames_dir, alloc)
+		testing.expect_value(t, record_start(sess, frames_dir), Driver_Error.None)
+		testing.expect_value(t, mock_add(sess, Mock_Rule{url_pattern = "/api/mock-tab0", status = 200, body = "ok"}), Driver_Error.None)
+
+		testing.expect_value(t, click(sess, "#popup-link"), Driver_Error.None)
+		pop_tab, pop_err := wait_popup(sess, 8000, alloc)
+		defer tab_info_destroy(&pop_tab, alloc)
+		testing.expect_value(t, pop_err, Driver_Error.None)
+
+		// Trigger stop & clear while Tab 1 is active!
+		rec_res, rec_err := record_stop(sess, "", alloc)
+		testing.expect_value(t, rec_err, Driver_Error.None)
+		recording_result_destroy(&rec_res)
+		testing.expect_value(t, mock_clear(sess, ""), Driver_Error.None)
+
+		// Now bind screencast + mock to Tab 1, then close_tab MUST tear both down before closing Tab 1!
+		frames_dir2, _ := filepath.join({art_dir, "rec-frames-tab1"}, alloc)
+		defer delete(frames_dir2, alloc)
+		testing.expect_value(t, record_start(sess, frames_dir2), Driver_Error.None)
+		testing.expect_value(t, mock_add(sess, Mock_Rule{url_pattern = "/api/mock-tab1", status = 200, body = "ok"}), Driver_Error.None)
+		testing.expect_value(t, close_tab(sess), Driver_Error.None)
+		testing.expect(t, sess.screencast == nil)
+		testing.expect(t, sess.mock_state == nil)
+
+		// P1-9: Popup calls `window.close()` -> `list_tabs` drops dead tab and auto-activates Tab 0!
+		testing.expect_value(t, click(sess, "#popup-btn"), Driver_Error.None)
+		pop_self, ps_err := wait_popup(sess, 8000, alloc)
+		defer tab_info_destroy(&pop_self, alloc)
+		testing.expect_value(t, ps_err, Driver_Error.None)
+		wc_out, _ := eval_string(sess, "window.close(); 'ok'", alloc, 2000)
+		delete(wc_out, alloc)
+
+		// Wait briefly for Target.targetDestroyed to arrive, then verify auto-recovery to Tab 0!
+		recovered := false
+		for _ in 0 ..< 40 {
+			tabs_now, act_idx, lt_err := list_tabs(sess, alloc)
+			if lt_err == .None && len(tabs_now) == 1 && act_idx == 0 {
+				recovered = true
+				tab_info_slice_destroy(tabs_now, alloc)
+				break
+			}
+			tab_info_slice_destroy(tabs_now, alloc)
+			time.sleep(50 * time.Millisecond)
+		}
+		testing.expect(t, recovered)
+		t0_ttl, t0_err := page_title(sess, alloc)
+		testing.expect_value(t, t0_err, Driver_Error.None)
+		testing.expect_value(t, t0_ttl, "SOTA Main Page")
+		delete(t0_ttl, alloc)
+
+		// P2 & P1-5: Ambiguity when `iframe >> ...` matches 2 cross-origin iframes AND `frame=` matches both OOPIF + same-proc!
+		amb_cnt, amb_err := locator_count(sess, `iframe >> role=button`, alloc)
+		locator_count_result_destroy(&amb_cnt)
+		testing.expect_value(t, amb_err, Driver_Error.Ambiguous_Locator)
+
+		shared_frame_loc := fmt.aprintf("frame=:%d/ >> button", srv2.port, allocator = alloc)
+		defer delete(shared_frame_loc, alloc)
+		amb_f_cnt, amb_f_err := locator_count(sess, shared_frame_loc, alloc)
+		locator_count_result_destroy(&amb_f_cnt)
+		testing.expect_value(t, amb_f_err, Driver_Error.Ambiguous_Locator)
+
+		// P0-3: Same-process cross-origin iframe `#xframe` covered by parent overlay MUST return `.Obscured`
+		// even when addressed via `frame=/widget >> #xo-input`!
+		cov_on, _ := eval_string(sess, `document.getElementById("xframe-cover").classList.add("on"); "ok"`, alloc)
+		delete(cov_on, alloc)
+		testing.expect_value(t, click(sess, `frame=/widget >> #xo-input`, 300), Driver_Error.Obscured)
+		cov_off, _ := eval_string(sess, `document.getElementById("xframe-cover").classList.remove("on"); "ok"`, alloc)
+		delete(cov_off, alloc)
+
+		// P2: Hidden parent `<iframe>` (`display:none`) MUST cause `read_element_state` to report `visible == false`!
+		hide_out, _ := eval_string(sess, `document.getElementById("xframe").style.display = "none"; "ok"`, alloc)
+		delete(hide_out, alloc)
+		hid_st, hid_err := read_element_state(sess, `frame=/widget >> #xo-status`, "", alloc)
+		testing.expect_value(t, hid_err, Driver_Error.None)
+		testing.expect(t, !hid_st.visible)
+		element_state_destroy(&hid_st)
+		show_out, _ := eval_string(sess, `document.getElementById("xframe").style.display = ""; "ok"`, alloc)
+		delete(show_out, alloc)
+
+		// P0-4: OOPIF navigation MUST invalidate OOPIF `@eN` ref with `.Stale_Ref` (X9456) even when main page did NOT navigate!
+		snap, sn_err := snapshot(sess, Snapshot_Options{interactive_only = true}, alloc)
+		testing.expect_value(t, sn_err, Driver_Error.None)
+		delete(snap, alloc)
+		oo_ref := ""
+		oo_owner_sid := ""
+		for k, v in sess.ref_table {
+			if v.role == "button" && v.name == "OOPIF Action" {
+				oo_ref, _ = strings.clone(k, alloc)
+				oo_owner_sid, _ = strings.clone(v.owner_session_id, alloc)
+				break
+			}
+		}
+		defer delete(oo_ref, alloc)
+		defer delete(oo_owner_sid, alloc)
+		testing.expect(t, len(oo_ref) > 0 && len(oo_owner_sid) > 0 && oo_owner_sid != sess.session_id)
+
+		before_oo_seq := cdp.session_nav_seq(sess.cdp, oo_owner_sid)
+		nav_js := fmt.aprintf(
+			`document.getElementById("oopif-frame").src = "http://localhost:%d/oopif?v=2"; "ok"`,
+			srv2.port,
+			allocator = alloc,
+		)
+		defer delete(nav_js, alloc)
+		nv_out, _ := eval_string(sess, nav_js, alloc)
+		delete(nv_out, alloc)
+
+		for _ in 0 ..< 60 {
+			if cdp.session_nav_seq(sess.cdp, oo_owner_sid) != before_oo_seq {
+				break
+			}
+			time.sleep(50 * time.Millisecond)
+		}
+		testing.expect(t, cdp.session_nav_seq(sess.cdp, oo_owner_sid) != before_oo_seq)
+		testing.expect_value(t, click(sess, oo_ref, 1000), Driver_Error.Stale_Ref)
+		st_cnt, st_cerr := locator_count(sess, oo_ref, alloc)
+		locator_count_result_destroy(&st_cnt)
+		testing.expect_value(t, st_cerr, Driver_Error.Stale_Ref)
+	}
+
+	browser_close(br)
+	testing.expect(t, !bproc.is_pid_alive(chrome_pid))
+	testing.expect(t, !bproc.has_live_process_in_pgid(chrome_pgid, alloc))
+}
+
+@(test)
+test_locator_label_quoting_parity :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	cases := [?]struct{
+		raw:   string,
+		val:   string,
+		exact: bool,
+	}{
+		{`label=Task priority`, "Task priority", false},
+		{`label="Task priority"`, "Task priority", false},
+		{`label='Task priority'`, "Task priority", false},
+		{`label==Task priority`, "Task priority", true},
+		{`label=="Task priority"`, "Task priority", true},
+		{`label=='Task priority'`, "Task priority", true},
+		{`label=User's Email`, "User's Email", false},
+	}
+
+	for tc in cases {
+		loc, err := parse_locator(tc.raw, alloc)
+		testing.expectf(t, err == .None, "parse_locator(%q) failed: %v", tc.raw, err)
+		testing.expect_value(t, len(loc.segments), 1)
+		if len(loc.segments) == 1 {
+			testing.expect_value(t, loc.segments[0].kind, Locator_Seg_Kind.Label)
+			testing.expect_value(t, loc.segments[0].value, tc.val)
+			testing.expect_value(t, loc.segments[0].exact, tc.exact)
+		}
+		locator_destroy(&loc)
+	}
+}
+
+@(test)
+test_live_label_aria_and_crisp_x9454_x9459_diagnostics :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		log.info("Skipping live Chrome label/aria & X9454/X9459 test: no Chrome/Chromium found")
+		return
+	}
+
+	br, detail, berr := browser_launch(
+		bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto},
+		alloc,
+	)
+	delete(detail, alloc)
+	testing.expect(t, berr == .None && br != nil)
+	if berr != .None || br == nil {
+		return
+	}
+	defer browser_close(br)
+
+	sess, serr := session_create(
+		br.cdp,
+		Session_Options{viewport_width = 1024, viewport_height = 720, default_timeout_ms = 4000},
+		alloc,
+	)
+	testing.expect_value(t, serr, Driver_Error.None)
+	defer session_close(sess)
+
+	// Serve rich label/aria-label/aria-labelledby + Shadow DOM + disabled/hidden/readonly controls via data URL.
+	page_html := `data:text/html;charset=utf-8,` +
+		`<!doctype html><html><body>` +
+		`<label for="email-in">Email Address</label><input id="email-in" type="text" />` +
+		`<input type="hidden" aria-label="Task priority" value="hidden-decoy" />` +
+		`<div aria-label="Task priority"><select id="prio" aria-label="Task priority"><option value="low">Low</option><option value="high">High</option></select></div>` +
+		`<input id="title-in" type="text" aria-label="Task title" />` +
+		`<span id="lbl-part1">Owner</span><span id="lbl-part2">Name</span>` +
+		`<input id="owner-in" type="text" aria-labelledby="lbl-part1 lbl-part2" />` +
+		`<div id="custom-combo" role="combobox" aria-label="Status Filter" tabindex="0">Open</div>` +
+		`<div id="rich-ed" contenteditable="true" aria-label="Notes Editor"><span>seed</span></div>` +
+		`<label>Wrap Select <select id="wrap-sel"><option value="a">Alpha</option><option value="b">Beta</option></select></label>` +
+		`<button id="dis-btn" type="button" disabled>Save Draft</button>` +
+		`<button id="hid-btn" type="button" style="display:none">Hidden Action</button>` +
+		`<input id="ro-in" type="text" readonly value="locked" />` +
+		`<div id="sh-host"></div>` +
+		`<script>` +
+		`const sr = document.getElementById("sh-host").attachShadow({mode:"open"});` +
+		`sr.innerHTML = '<span id="sh-lbl">Shadow Secret</span><input id="sh-in" type="text" aria-labelledby="sh-lbl" />';` +
+		`</script></body></html>`
+
+	testing.expect_value(t, goto(sess, page_html, .Load), Driver_Error.None)
+
+	// 1. Existing <label for="..."> still works cleanly.
+	testing.expect_value(t, fill(sess, `label=Email Address`, "dev@mimir.io"), Driver_Error.None)
+	es_email, e_em := read_element_state(sess, "#email-in", "", alloc)
+	testing.expect_value(t, e_em, Driver_Error.None)
+	testing.expect_value(t, es_email.value, "dev@mimir.io")
+	element_state_destroy(&es_email)
+
+	// 2. <select aria-label="Task priority"> matches unquoted, quoted, and exact `label==`
+	//    (excluding decoy <input type="hidden"> and wrapper <div aria-label="...">!).
+	testing.expect_value(t, select_option(sess, `label=Task priority`, "high"), Driver_Error.None)
+	es_prio, e_pr := read_element_state(sess, "#prio", "", alloc)
+	testing.expect_value(t, e_pr, Driver_Error.None)
+	testing.expect_value(t, es_prio.value, "high")
+	element_state_destroy(&es_prio)
+
+	testing.expect_value(t, select_option(sess, `label="Task priority"`, "low"), Driver_Error.None)
+	testing.expect_value(t, select_option(sess, `label==Task priority`, "high"), Driver_Error.None)
+	testing.expect_value(t, select_option(sess, `label=priority`, "low"), Driver_Error.None)
+	// Exact mismatch must fail with X9454.
+	testing.expect_value(t, select_option(sess, `label==priority`, "high", 200), Driver_Error.Element_Not_Found)
+
+	// 3. <input aria-label="Task title"> matches `label=Task title`.
+	testing.expect_value(t, fill(sess, `label=Task title`, "Ship P3"), Driver_Error.None)
+	es_title, e_ti := read_element_state(sess, "#title-in", "", alloc)
+	testing.expect_value(t, e_ti, Driver_Error.None)
+	testing.expect_value(t, es_title.value, "Ship P3")
+	element_state_destroy(&es_title)
+
+	// 4. <input aria-labelledby="lbl-part1 lbl-part2"> matches multi-ID resolved label!
+	testing.expect_value(t, fill(sess, `label=Owner Name`, "Alice"), Driver_Error.None)
+	es_owner, e_ow := read_element_state(sess, "#owner-in", "", alloc)
+	testing.expect_value(t, e_ow, Driver_Error.None)
+	testing.expect_value(t, es_owner.value, "Alice")
+	element_state_destroy(&es_owner)
+
+	// 5. Open Shadow DOM <input aria-labelledby="sh-lbl"> resolves IDs inside ShadowRoot!
+	testing.expect_value(t, fill(sess, `label=Shadow Secret`, "sh-ok"), Driver_Error.None)
+	sh_val, e_sh := eval_string(sess, `document.getElementById("sh-host").shadowRoot.getElementById("sh-in").value`, alloc)
+	testing.expect_value(t, e_sh, Driver_Error.None)
+	testing.expect_value(t, sh_val, "sh-ok")
+	delete(sh_val, alloc)
+
+	// 6. ARIA role control ([role="combobox"]) and [contenteditable="true"] (excluding child <span>!) match count == 1.
+	c_combo, e_cb := locator_count(sess, `label=Status Filter`, alloc)
+	testing.expect_value(t, e_cb, Driver_Error.None)
+	testing.expect_value(t, c_combo.count, 1)
+	locator_count_result_destroy(&c_combo)
+
+	c_ed, e_ed := locator_count(sess, `label=Notes Editor`, alloc)
+	testing.expect_value(t, e_ed, Driver_Error.None)
+	testing.expect_value(t, c_ed.count, 1)
+	locator_count_result_destroy(&c_ed)
+
+	// 7. Wrapping <label> still excludes <select> <option> text!
+	c_opt, e_opt := locator_count(sess, `label=Alpha`, alloc)
+	testing.expect_value(t, e_opt, Driver_Error.None)
+	testing.expect_value(t, c_opt.count, 0)
+	locator_count_result_destroy(&c_opt)
+	testing.expect_value(t, select_option(sess, `label=Wrap Select`, "b"), Driver_Error.None)
+
+	// 8. Crisp X9454 (Not Found) diagnostic message with selector and timeout!
+	nf_err := click(sess, `label=Does Not Exist`, 200)
+	testing.expect_value(t, nf_err, Driver_Error.Element_Not_Found)
+	testing.expectf(
+		t,
+		strings.contains(sess.last_error_detail, `element not found: selector="label=Does Not Exist"`) &&
+		strings.contains(sess.last_error_detail, "(timeout=200ms)"),
+		"expected crisp X9454 message, got: %q",
+		sess.last_error_detail,
+	)
+
+	// 9. Crisp X9459 (Disabled) diagnostic message!
+	dis_err := click(sess, "#dis-btn", 200)
+	testing.expect_value(t, dis_err, Driver_Error.Not_Enabled)
+	testing.expectf(
+		t,
+		strings.contains(sess.last_error_detail, `element "#dis-btn" is disabled`) &&
+		strings.contains(sess.last_error_detail, "(timeout=200ms)"),
+		"expected crisp X9459 message, got: %q",
+		sess.last_error_detail,
+	)
+
+	// 10. Crisp X9458 (Not Visible) & X9460 (Not Editable) diagnostic messages!
+	vis_err := click(sess, "#hid-btn", 200)
+	testing.expect_value(t, vis_err, Driver_Error.Not_Visible)
+	testing.expectf(
+		t,
+		strings.contains(sess.last_error_detail, `element "#hid-btn" is not visible`),
+		"expected crisp X9458 message, got: %q",
+		sess.last_error_detail,
+	)
+
+	ed_err := fill(sess, "#ro-in", "nope", 200)
+	testing.expect_value(t, ed_err, Driver_Error.Not_Editable)
+	testing.expectf(
+		t,
+		strings.contains(sess.last_error_detail, `element "#ro-in" is not editable`),
+		"expected crisp X9460 message, got: %q",
+		sess.last_error_detail,
+	)
 }

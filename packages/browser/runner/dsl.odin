@@ -2,6 +2,7 @@
 package browser_runner
 
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -41,6 +42,7 @@ Step_Kind :: enum u8 {
 	Click,
 	Dblclick,
 	Hover,
+	Drag,
 	Fill,
 	Type,
 	Press,
@@ -51,6 +53,17 @@ Step_Kind :: enum u8 {
 	Scroll,
 	Dialog,
 	Wait,
+	Wait_Download,
+	Wait_Popup,
+	Switch_Tab,
+	Close_Tab,
+	Tabs,
+	Set_Cookie,
+	Clear_Cookies,
+	Get_Cookies,
+	Set_Storage,
+	Remove_Storage,
+	Clear_Storage,
 	Expect,
 	Mock,
 	Unmock,
@@ -90,55 +103,73 @@ Step :: struct {
 	name:             string,
 	action_raw:       string,
 
-	url:              string,
-	selector:         string,
-	value:            string,
-	text:             string,
-	key:              string,
-	preset:           string,
-	color_scheme:     string,
-	reduced_motion:   string,
-	expr:             string,
-	out:              string,
-	mode:             string,
-	format:           string,
-	wait_until:       string,
-	state:            string,
-	attr:             string,
-	prompt_text:      string,
-	scope:            string,
+	url:               string,
+	selector:          string,
+	target:            string,
+	value:             string,
+	text:              string,
+	key:               string,
+	preset:            string,
+	color_scheme:      string,
+	reduced_motion:    string,
+	expr:              string,
+	out:               string,
+	mode:              string,
+	format:            string,
+	wait_until:        string,
+	state:             string,
+	attr:              string,
+	prompt_text:       string,
+	scope:             string,
+
+	// Cookie, storage, download, and multi-tab fields.
+	domain:            string,
+	cookie_path:       string,
+	same_site:         string,
+	storage_kind:      string,
+	filename_contains: string,
+	url_contains:      string,
+	title_contains:    string,
 
 	// Mock fields.
-	method:           string,
-	content_type:     string,
-	body:             string,
-	body_json:        string,
-	body_file:        string,
-	fail_reason:      string,
-	headers:          [][2]string,
-	files:            []string,
+	method:            string,
+	content_type:      string,
+	body:              string,
+	body_json:         string,
+	body_file:         string,
+	fail_reason:       string,
+	headers:           [][2]string,
+	files:             []string,
 
 	// Numeric / bool fields.
-	width:            int,
-	height:           int,
-	timeout_ms:       int,
-	delay_ms:         int,
-	ms:               int,
-	status:           int,
-	times:            int,
-	count:            int,
-	max_depth:        int,
-	max_bytes:        int,
-	quality:          int,
-	dx:               f64,
-	dy:               f64,
-	accept:           bool,
-	has_accept:       bool,
-	has_prompt_text:  bool,
-	interactive_only: bool,
-	exact:            bool,
-	negate:           bool,
-	has_count:        bool,
+	width:             int,
+	height:            int,
+	timeout_ms:        int,
+	delay_ms:          int,
+	ms:                int,
+	status:            int,
+	times:             int,
+	count:             int,
+	max_depth:         int,
+	max_bytes:         int,
+	quality:           int,
+	min_bytes:         int,
+	tab_index:         int,
+	dx:                f64,
+	dy:                f64,
+	expires:           f64,
+	accept:            bool,
+	has_accept:        bool,
+	has_prompt_text:   bool,
+	interactive_only:  bool,
+	exact:             bool,
+	negate:            bool,
+	has_count:         bool,
+	http_only:         bool,
+	secure:            bool,
+	has_expires:       bool,
+	has_tab_index:     bool,
+	latest:            bool,
 }
 
 Scenario :: struct {
@@ -150,6 +181,8 @@ Scenario :: struct {
 	timeout_ms:            int,
 	fail_on_console_error: bool,
 	fail_on_network_error: bool,
+	ignore_console_errors: []string,
+	ignore_network_urls:   []string,
 	steps:                 []Step,
 	allocator:             mem.Allocator,
 }
@@ -159,6 +192,7 @@ step_destroy :: proc(st: ^Step, allocator: mem.Allocator) {
 	delete(st.action_raw, allocator)
 	delete(st.url, allocator)
 	delete(st.selector, allocator)
+	delete(st.target, allocator)
 	delete(st.value, allocator)
 	delete(st.text, allocator)
 	delete(st.key, allocator)
@@ -174,6 +208,13 @@ step_destroy :: proc(st: ^Step, allocator: mem.Allocator) {
 	delete(st.attr, allocator)
 	delete(st.prompt_text, allocator)
 	delete(st.scope, allocator)
+	delete(st.domain, allocator)
+	delete(st.cookie_path, allocator)
+	delete(st.same_site, allocator)
+	delete(st.storage_kind, allocator)
+	delete(st.filename_contains, allocator)
+	delete(st.url_contains, allocator)
+	delete(st.title_contains, allocator)
 	delete(st.method, allocator)
 	delete(st.content_type, allocator)
 	delete(st.body, allocator)
@@ -202,6 +243,14 @@ scenario_destroy :: proc(sc: ^Scenario) {
 	delete(sc.viewport, a)
 	delete(sc.color_scheme, a)
 	delete(sc.reduced_motion, a)
+	for p in sc.ignore_console_errors {
+		delete(p, a)
+	}
+	delete(sc.ignore_console_errors, a)
+	for p in sc.ignore_network_urls {
+		delete(p, a)
+	}
+	delete(sc.ignore_network_urls, a)
 	for &st in sc.steps {
 		step_destroy(&st, a)
 	}
@@ -230,6 +279,8 @@ step_kind_name :: proc "contextless" (k: Step_Kind) -> string {
 		return "dblclick"
 	case .Hover:
 		return "hover"
+	case .Drag:
+		return "drag"
 	case .Fill:
 		return "fill"
 	case .Type:
@@ -250,6 +301,28 @@ step_kind_name :: proc "contextless" (k: Step_Kind) -> string {
 		return "dialog"
 	case .Wait:
 		return "wait"
+	case .Wait_Download:
+		return "wait_download"
+	case .Wait_Popup:
+		return "wait_popup"
+	case .Switch_Tab:
+		return "switch_tab"
+	case .Close_Tab:
+		return "close_tab"
+	case .Tabs:
+		return "tabs"
+	case .Set_Cookie:
+		return "set_cookie"
+	case .Clear_Cookies:
+		return "clear_cookies"
+	case .Get_Cookies:
+		return "get_cookies"
+	case .Set_Storage:
+		return "set_storage"
+	case .Remove_Storage:
+		return "remove_storage"
+	case .Clear_Storage:
+		return "clear_storage"
 	case .Expect:
 		return "expect"
 	case .Mock:
@@ -291,6 +364,8 @@ parse_step_kind :: proc "contextless" (s: string) -> (Step_Kind, bool) {
 		return .Dblclick, true
 	case "hover":
 		return .Hover, true
+	case "drag":
+		return .Drag, true
 	case "fill":
 		return .Fill, true
 	case "type":
@@ -311,6 +386,28 @@ parse_step_kind :: proc "contextless" (s: string) -> (Step_Kind, bool) {
 		return .Dialog, true
 	case "wait":
 		return .Wait, true
+	case "wait_download":
+		return .Wait_Download, true
+	case "wait_popup":
+		return .Wait_Popup, true
+	case "switch_tab":
+		return .Switch_Tab, true
+	case "close_tab":
+		return .Close_Tab, true
+	case "tabs":
+		return .Tabs, true
+	case "set_cookie":
+		return .Set_Cookie, true
+	case "clear_cookies":
+		return .Clear_Cookies, true
+	case "get_cookies":
+		return .Get_Cookies, true
+	case "set_storage":
+		return .Set_Storage, true
+	case "remove_storage":
+		return .Remove_Storage, true
+	case "clear_storage":
+		return .Clear_Storage, true
 	case "expect":
 		return .Expect, true
 	case "mock":
@@ -444,22 +541,95 @@ is_valid_screenshot_format :: proc "contextless" (s: string) -> bool {
 	return false
 }
 
+@(private = "file")
+is_valid_same_site :: proc(s: string) -> bool {
+	if len(s) == 0 {
+		return true
+	}
+	return strings.equal_fold(s, "Strict") || strings.equal_fold(s, "Lax") || strings.equal_fold(s, "None")
+}
+
+@(private = "file")
+is_valid_storage_kind :: proc "contextless" (s: string, allow_all: bool) -> bool {
+	switch s {
+	case "local", "localStorage", "session", "sessionStorage":
+		return true
+	case "", "all":
+		return allow_all
+	}
+	return false
+}
+
 // B-P1-10: Validate required fields per step & per expect_kind + enum string values cleanly.
 @(private = "file")
 validate_step :: proc(st: ^Step, allocator: mem.Allocator) -> (string, bool) {
-	if st.timeout_ms < 0 || st.delay_ms < 0 || st.ms < 0 {
-		return fmt.aprintf("E[%s] step[%d] (%s): negative timeout/delay", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, allocator = allocator), false
+	if st.timeout_ms < 0 || st.delay_ms < 0 || st.ms < 0 || st.min_bytes < 0 {
+		return fmt.aprintf("E[%s] step[%d] (%s): negative timeout/delay/min_bytes", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, allocator = allocator), false
 	}
 	if !is_valid_wait_until(st.wait_until) {
 		return fmt.aprintf("E[%s] step[%d] (%s): invalid wait_until %q", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, st.wait_until, allocator = allocator), false
 	}
+	if !is_valid_same_site(st.same_site) {
+		return fmt.aprintf("E[%s] step[%d] (%s): invalid same_site %q (expected Strict|Lax|None)", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, st.same_site, allocator = allocator), false
+	}
+	if st.has_expires && (math.is_nan(st.expires) || math.is_inf(st.expires)) {
+		return fmt.aprintf("E[%s] step[%d] (%s): non-finite 'expires' value", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, allocator = allocator), false
+	}
+
+	// Preserve `target` as alias for `selector` on non-drag steps, and `path` as alias for `out` on non-cookie steps.
+	if st.kind != .Drag && len(st.selector) == 0 && len(st.target) > 0 {
+		st.selector = st.target
+		st.target = ""
+	}
+	if st.kind != .Set_Cookie && len(st.out) == 0 && len(st.cookie_path) > 0 {
+		st.out = st.cookie_path
+		st.cookie_path = ""
+	}
+	if st.kind != .Set_Storage && st.kind != .Remove_Storage && st.kind != .Clear_Storage && len(st.storage_kind) > 0 {
+		return fmt.aprintf("E[%s] step[%d] (%s): unexpected 'kind' field %q", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, st.storage_kind, allocator = allocator), false
+	}
+
 	switch st.kind {
 	case .Goto:
 		if len(st.url) == 0 {
 			return fmt.aprintf("E[%s] step[%d] (goto): missing required 'url'", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
 		}
-	case .Reload, .Back, .Forward, .Snapshot, .Record_Start, .Record_Stop, .Unmock, .Scroll, .Media, .Dialog:
+	case .Reload, .Back, .Forward, .Snapshot, .Record_Start, .Record_Stop, .Unmock, .Scroll, .Media, .Dialog,
+	     .Clear_Cookies, .Get_Cookies, .Wait_Download, .Wait_Popup, .Close_Tab, .Tabs:
 		// All fields optional or have sensible defaults.
+	case .Set_Cookie:
+		if len(st.name) == 0 {
+			return fmt.aprintf("E[%s] step[%d] (set_cookie): missing required 'name'", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+		}
+	case .Set_Storage:
+		if !is_valid_storage_kind(st.storage_kind, false) {
+			return fmt.aprintf("E[%s] step[%d] (set_storage): requires kind='local'|'session' (got %q)", DIAG_X_DSL_VALIDATION, st.index, st.storage_kind, allocator = allocator), false
+		}
+		if len(st.key) == 0 {
+			return fmt.aprintf("E[%s] step[%d] (set_storage): missing required 'key'", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+		}
+	case .Remove_Storage:
+		if !is_valid_storage_kind(st.storage_kind, false) {
+			return fmt.aprintf("E[%s] step[%d] (remove_storage): requires kind='local'|'session' (got %q)", DIAG_X_DSL_VALIDATION, st.index, st.storage_kind, allocator = allocator), false
+		}
+		if len(st.key) == 0 {
+			return fmt.aprintf("E[%s] step[%d] (remove_storage): missing required 'key'", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+		}
+	case .Clear_Storage:
+		if !is_valid_storage_kind(st.storage_kind, true) {
+			return fmt.aprintf("E[%s] step[%d] (clear_storage): invalid kind %q (expected local|session|all)", DIAG_X_DSL_VALIDATION, st.index, st.storage_kind, allocator = allocator), false
+		}
+	case .Drag:
+		if len(st.selector) == 0 || len(st.target) == 0 {
+			return fmt.aprintf("E[%s] step[%d] (drag): requires both 'selector' (source) and 'target' (destination)", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+		}
+	case .Switch_Tab:
+		if st.has_tab_index && st.tab_index < 0 {
+			return fmt.aprintf("E[%s] step[%d] (switch_tab): negative 'index' %d", DIAG_X_DSL_VALIDATION, st.index, st.tab_index, allocator = allocator), false
+		}
+		if !st.has_tab_index && !st.latest && len(st.url_contains) == 0 && len(st.title_contains) == 0 {
+			return fmt.aprintf("E[%s] step[%d] (switch_tab): requires 'index', 'url_contains', 'title_contains', or 'latest=true'", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+		}
 	case .Screenshot:
 		if !is_valid_screenshot_mode(st.mode) {
 			return fmt.aprintf("E[%s] step[%d] (screenshot): invalid mode %q", DIAG_X_DSL_VALIDATION, st.index, st.mode, allocator = allocator), false
@@ -571,6 +741,86 @@ set_str_field :: proc(dst: ^string, val: string, allocator: mem.Allocator) {
 	dst^ = clone_opt(val, allocator)
 }
 
+@(private = "file", require_results)
+parse_non_empty_string_array_toml :: proc(
+	v: toml.Value,
+	field_label: string,
+	dst: ^[]string,
+	allocator: mem.Allocator,
+) -> (string, Runner_Error) {
+	if v.kind != .Array {
+		return fmt.aprintf("E[%s] %s: expected array of strings", DIAG_X_DSL_TYPE_MISMATCH, field_label, allocator = allocator), .Validation_Error
+	}
+	for old in dst^ {
+		delete(old, allocator)
+	}
+	delete(dst^, allocator)
+	dst^ = nil
+	if len(v.array) == 0 {
+		return "", .None
+	}
+	out, merr := make([]string, len(v.array), allocator)
+	if merr != .None {
+		return "", .Alloc_Failed
+	}
+	for elem, i in v.array {
+		if elem.kind != .String {
+			for j in 0 ..< i { delete(out[j], allocator) }
+			delete(out, allocator)
+			return fmt.aprintf("E[%s] %s[%d]: expected string", DIAG_X_DSL_TYPE_MISMATCH, field_label, i, allocator = allocator), .Validation_Error
+		}
+		if len(elem.str_val) == 0 {
+			for j in 0 ..< i { delete(out[j], allocator) }
+			delete(out, allocator)
+			return fmt.aprintf("E[%s] %s[%d]: pattern must be non-empty", DIAG_X_DSL_VALIDATION, field_label, i, allocator = allocator), .Validation_Error
+		}
+		out[i] = clone_opt(elem.str_val, allocator)
+	}
+	dst^ = out
+	return "", .None
+}
+
+@(private = "file", require_results)
+parse_non_empty_string_array_json :: proc(
+	v: ^json.Value,
+	field_label: string,
+	dst: ^[]string,
+	allocator: mem.Allocator,
+) -> (string, Runner_Error) {
+	arr, ok := json.value_array(v)
+	if !ok {
+		return fmt.aprintf("E[%s] %s: expected array of strings", DIAG_X_DSL_TYPE_MISMATCH, field_label, allocator = allocator), .Validation_Error
+	}
+	for old in dst^ {
+		delete(old, allocator)
+	}
+	delete(dst^, allocator)
+	dst^ = nil
+	if len(arr) == 0 {
+		return "", .None
+	}
+	out, merr := make([]string, len(arr), allocator)
+	if merr != .None {
+		return "", .Alloc_Failed
+	}
+	for i in 0 ..< len(arr) {
+		sv, sok := json.value_string(&arr[i])
+		if !sok {
+			for j in 0 ..< i { delete(out[j], allocator) }
+			delete(out, allocator)
+			return fmt.aprintf("E[%s] %s[%d]: expected string", DIAG_X_DSL_TYPE_MISMATCH, field_label, i, allocator = allocator), .Validation_Error
+		}
+		if len(sv) == 0 {
+			for j in 0 ..< i { delete(out[j], allocator) }
+			delete(out, allocator)
+			return fmt.aprintf("E[%s] %s[%d]: pattern must be non-empty", DIAG_X_DSL_VALIDATION, field_label, i, allocator = allocator), .Validation_Error
+		}
+		out[i] = clone_opt(sv, allocator)
+	}
+	dst^ = out
+	return "", .None
+}
+
 // B-P0-12: Strict TOML step parser rejecting ALL unknown keys (X9471) and type mismatches (X9472)!
 @(private = "file")
 parse_step_from_toml :: proc(
@@ -579,31 +829,44 @@ parse_step_from_toml :: proc(
 	allocator: mem.Allocator,
 ) -> (Step, string, Runner_Error) {
 	st := Step{index = idx}
-	action := ""
+	explicit_action := ""
+	do_action := ""
+	kind_val := ""
 
 	for ent in tbl.entries {
 		k := ent.key
 		v := ent.value
 		switch k {
-		case "action", "kind", "do":
+		case "action":
 			if v.kind != .String {
 				step_destroy(&st, allocator)
-				return {}, fmt.aprintf("E[%s] step[%d].%s: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error
+				return {}, fmt.aprintf("E[%s] step[%d].action: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error
 			}
-			if len(action) == 0 || k == "action" {
-				action = v.str_val
+			explicit_action = v.str_val
+		case "do":
+			if v.kind != .String {
+				step_destroy(&st, allocator)
+				return {}, fmt.aprintf("E[%s] step[%d].do: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error
 			}
+			do_action = v.str_val
+		case "kind":
+			if v.kind != .String {
+				step_destroy(&st, allocator)
+				return {}, fmt.aprintf("E[%s] step[%d].kind: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error
+			}
+			kind_val = v.str_val
 		case "name":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].name: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			set_str_field(&st.name, v.str_val, allocator)
 		case "url":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].url: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			set_str_field(&st.url, v.str_val, allocator)
-		case "selector", "target":
-			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].%s: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error }
-			if len(st.selector) == 0 || k == "selector" {
-				set_str_field(&st.selector, v.str_val, allocator)
-			}
+		case "selector":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].selector: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.selector, v.str_val, allocator)
+		case "target":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].target: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.target, v.str_val, allocator)
 		case "value":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].value: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			set_str_field(&st.value, v.str_val, allocator)
@@ -625,11 +888,27 @@ parse_step_from_toml :: proc(
 		case "expr":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].expr: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			set_str_field(&st.expr, v.str_val, allocator)
-		case "out", "path":
+		case "out":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].out: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.out, v.str_val, allocator)
+		case "path":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].path: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.cookie_path, v.str_val, allocator)
+		case "domain":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].domain: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.domain, v.str_val, allocator)
+		case "same_site", "sameSite":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].%s: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error }
-			if len(st.out) == 0 || k == "out" {
-				set_str_field(&st.out, v.str_val, allocator)
-			}
+			set_str_field(&st.same_site, v.str_val, allocator)
+		case "filename_contains":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].filename_contains: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.filename_contains, v.str_val, allocator)
+		case "url_contains":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].url_contains: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.url_contains, v.str_val, allocator)
+		case "title_contains":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].title_contains: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.title_contains, v.str_val, allocator)
 		case "mode":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].mode: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			set_str_field(&st.mode, v.str_val, allocator)
@@ -713,6 +992,13 @@ parse_step_from_toml :: proc(
 		case "quality":
 			if v.kind != .Integer { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].quality: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			st.quality = int(v.int_val)
+		case "min_bytes":
+			if v.kind != .Integer { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].min_bytes: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.min_bytes = int(v.int_val)
+		case "index":
+			if v.kind != .Integer { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].index: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.tab_index = int(v.int_val)
+			st.has_tab_index = true
 
 		case "dx":
 			if v.kind == .Float { st.dx = v.float_val } else if v.kind == .Integer { st.dx = f64(v.int_val) } else {
@@ -723,6 +1009,11 @@ parse_step_from_toml :: proc(
 			if v.kind == .Float { st.dy = v.float_val } else if v.kind == .Integer { st.dy = f64(v.int_val) } else {
 				step_destroy(&st, allocator)
 				return {}, fmt.aprintf("E[%s] step[%d].dy: expected number", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error
+			}
+		case "expires":
+			if v.kind == .Float { st.expires = v.float_val; st.has_expires = true } else if v.kind == .Integer { st.expires = f64(v.int_val); st.has_expires = true } else {
+				step_destroy(&st, allocator)
+				return {}, fmt.aprintf("E[%s] step[%d].expires: expected number", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error
 			}
 
 		case "accept":
@@ -738,6 +1029,15 @@ parse_step_from_toml :: proc(
 		case "negate", "not":
 			if v.kind != .Bool { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].%s: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error }
 			st.negate = v.bool_val
+		case "http_only", "httpOnly":
+			if v.kind != .Bool { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].%s: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error }
+			st.http_only = v.bool_val
+		case "secure":
+			if v.kind != .Bool { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].secure: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.secure = v.bool_val
+		case "latest":
+			if v.kind != .Bool { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].latest: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.latest = v.bool_val
 
 		case "files":
 			if v.kind != .Array { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].files: expected array of strings", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
@@ -804,6 +1104,21 @@ parse_step_from_toml :: proc(
 			step_destroy(&st, allocator)
 			return {}, fmt.aprintf("E[%s] step[%d]: unknown key %q", DIAG_X_DSL_UNKNOWN_KEY, idx, k, allocator = allocator), .Validation_Error
 		}
+	}
+
+	action := ""
+	if len(explicit_action) > 0 {
+		action = explicit_action
+		if len(kind_val) > 0 {
+			set_str_field(&st.storage_kind, kind_val, allocator)
+		}
+	} else if len(do_action) > 0 {
+		action = do_action
+		if len(kind_val) > 0 {
+			set_str_field(&st.storage_kind, kind_val, allocator)
+		}
+	} else if len(kind_val) > 0 {
+		action = kind_val
 	}
 
 	if len(action) == 0 {
@@ -877,6 +1192,16 @@ parse_scenario_toml :: proc(
 		case "fail_on_network_error":
 			if v.kind != .Bool { scenario_destroy(&sc); return {}, fmt.aprintf("E[%s] scenario.fail_on_network_error: expected bool", DIAG_X_DSL_TYPE_MISMATCH, allocator = allocator), .Validation_Error }
 			sc.fail_on_network_error = v.bool_val
+		case "ignore_console_errors":
+			if emsg, err := parse_non_empty_string_array_toml(v, "scenario.ignore_console_errors", &sc.ignore_console_errors, allocator); err != .None {
+				scenario_destroy(&sc)
+				return {}, emsg, err
+			}
+		case "ignore_network_urls":
+			if emsg, err := parse_non_empty_string_array_toml(v, "scenario.ignore_network_urls", &sc.ignore_network_urls, allocator); err != .None {
+				scenario_destroy(&sc)
+				return {}, emsg, err
+			}
 		case "steps":
 			if v.kind != .Array { scenario_destroy(&sc); return {}, fmt.aprintf("E[%s] scenario.steps: expected array of tables", DIAG_X_DSL_TYPE_MISMATCH, allocator = allocator), .Validation_Error }
 			steps_arr = v.array
@@ -926,7 +1251,9 @@ parse_step_from_json :: proc(
 	allocator: mem.Allocator,
 ) -> (Step, string, Runner_Error) {
 	st := Step{index = idx}
-	action := ""
+	explicit_action := ""
+	do_action := ""
+	kind_val := ""
 
 	for i in 0 ..< len(obj.members) {
 		m := &obj.members[i]
@@ -934,15 +1261,27 @@ parse_step_from_json :: proc(
 		v := &m.value
 
 		switch k {
-		case "action", "kind", "do":
+		case "action":
 			sv, ok := json.value_string(v)
 			if !ok {
 				step_destroy(&st, allocator)
-				return {}, fmt.aprintf("E[%s] step[%d].%s: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error
+				return {}, fmt.aprintf("E[%s] step[%d].action: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error
 			}
-			if len(action) == 0 || k == "action" {
-				action = sv
+			explicit_action = sv
+		case "do":
+			sv, ok := json.value_string(v)
+			if !ok {
+				step_destroy(&st, allocator)
+				return {}, fmt.aprintf("E[%s] step[%d].do: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error
 			}
+			do_action = sv
+		case "kind":
+			sv, ok := json.value_string(v)
+			if !ok {
+				step_destroy(&st, allocator)
+				return {}, fmt.aprintf("E[%s] step[%d].kind: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error
+			}
+			kind_val = sv
 		case "name":
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].name: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
@@ -951,12 +1290,14 @@ parse_step_from_json :: proc(
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].url: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			set_str_field(&st.url, sv, allocator)
-		case "selector", "target":
+		case "selector":
 			sv, ok := json.value_string(v)
-			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].%s: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error }
-			if len(st.selector) == 0 || k == "selector" {
-				set_str_field(&st.selector, sv, allocator)
-			}
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].selector: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.selector, sv, allocator)
+		case "target":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].target: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.target, sv, allocator)
 		case "value":
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].value: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
@@ -985,12 +1326,34 @@ parse_step_from_json :: proc(
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].expr: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			set_str_field(&st.expr, sv, allocator)
-		case "out", "path":
+		case "out":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].out: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.out, sv, allocator)
+		case "path":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].path: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.cookie_path, sv, allocator)
+		case "domain":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].domain: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.domain, sv, allocator)
+		case "same_site", "sameSite":
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].%s: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error }
-			if len(st.out) == 0 || k == "out" {
-				set_str_field(&st.out, sv, allocator)
-			}
+			set_str_field(&st.same_site, sv, allocator)
+		case "filename_contains":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].filename_contains: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.filename_contains, sv, allocator)
+		case "url_contains":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].url_contains: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.url_contains, sv, allocator)
+		case "title_contains":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].title_contains: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.title_contains, sv, allocator)
 		case "mode":
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].mode: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
@@ -1111,6 +1474,15 @@ parse_step_from_json :: proc(
 			iv, ok := json.value_int(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].quality: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			st.quality = int(iv)
+		case "min_bytes":
+			iv, ok := json.value_int(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].min_bytes: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.min_bytes = int(iv)
+		case "index":
+			iv, ok := json.value_int(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].index: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.tab_index = int(iv)
+			st.has_tab_index = true
 
 		case "dx":
 			nv, ok := json.value_number(v)
@@ -1120,6 +1492,11 @@ parse_step_from_json :: proc(
 			nv, ok := json.value_number(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].dy: expected number", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			st.dy = nv
+		case "expires":
+			nv, ok := json.value_number(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].expires: expected number", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.expires = nv
+			st.has_expires = true
 
 		case "accept":
 			bv, ok := json.value_bool(v)
@@ -1138,6 +1515,18 @@ parse_step_from_json :: proc(
 			bv, ok := json.value_bool(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].%s: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error }
 			st.negate = bv
+		case "http_only", "httpOnly":
+			bv, ok := json.value_bool(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].%s: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error }
+			st.http_only = bv
+		case "secure":
+			bv, ok := json.value_bool(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].secure: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.secure = bv
+		case "latest":
+			bv, ok := json.value_bool(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].latest: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.latest = bv
 
 		case "files":
 			arr, ok := json.value_array(v)
@@ -1206,6 +1595,21 @@ parse_step_from_json :: proc(
 			step_destroy(&st, allocator)
 			return {}, fmt.aprintf("E[%s] step[%d]: unknown key %q", DIAG_X_DSL_UNKNOWN_KEY, idx, k, allocator = allocator), .Validation_Error
 		}
+	}
+
+	action := ""
+	if len(explicit_action) > 0 {
+		action = explicit_action
+		if len(kind_val) > 0 {
+			set_str_field(&st.storage_kind, kind_val, allocator)
+		}
+	} else if len(do_action) > 0 {
+		action = do_action
+		if len(kind_val) > 0 {
+			set_str_field(&st.storage_kind, kind_val, allocator)
+		}
+	} else if len(kind_val) > 0 {
+		action = kind_val
 	}
 
 	if len(action) == 0 {
@@ -1293,6 +1697,16 @@ parse_scenario_json :: proc(
 				bv, ok := json.value_bool(v)
 				if !ok { scenario_destroy(&sc); return {}, fmt.aprintf("E[%s] scenario.fail_on_network_error: expected bool", DIAG_X_DSL_TYPE_MISMATCH, allocator = allocator), .Validation_Error }
 				sc.fail_on_network_error = bv
+			case "ignore_console_errors":
+				if emsg, err := parse_non_empty_string_array_json(v, "scenario.ignore_console_errors", &sc.ignore_console_errors, allocator); err != .None {
+					scenario_destroy(&sc)
+					return {}, emsg, err
+				}
+			case "ignore_network_urls":
+				if emsg, err := parse_non_empty_string_array_json(v, "scenario.ignore_network_urls", &sc.ignore_network_urls, allocator); err != .None {
+					scenario_destroy(&sc)
+					return {}, emsg, err
+				}
 			case "steps":
 				arr, ok := json.value_array(v)
 				if !ok { scenario_destroy(&sc); return {}, fmt.aprintf("E[%s] scenario.steps: expected array", DIAG_X_DSL_TYPE_MISMATCH, allocator = allocator), .Validation_Error }

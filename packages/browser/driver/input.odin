@@ -301,6 +301,7 @@ dispatch_mouse :: proc(
 	click_count: i64 = 0,
 	delta_x: f64 = 0,
 	delta_y: f64 = 0,
+	buttons: i64 = -1,
 ) -> Driver_Error {
 	w: cdp.JSON_Writer
 	if cdp.jw_init(&w, 192, s.allocator) != .None {
@@ -313,6 +314,9 @@ dispatch_mouse :: proc(
 	cdp.jw_kv_float(&w, "y", y)
 	if button != "none" {
 		cdp.jw_kv_string(&w, "button", button)
+	}
+	if buttons >= 0 {
+		cdp.jw_kv_int(&w, "buttons", buttons)
 	}
 	if click_count > 0 {
 		cdp.jw_kv_int(&w, "clickCount", click_count)
@@ -409,8 +413,8 @@ click :: proc(s: ^Session, locator_str: string, timeout_ms: int = 0) -> Driver_E
 		timeout_ms,
 	)
 	defer {
+		release_step_objects_on(s, tgt.owner_session_id)
 		action_target_destroy(&tgt)
-		release_step_objects(s)
 	}
 	if err != .None {
 		return err
@@ -438,8 +442,8 @@ dblclick :: proc(s: ^Session, locator_str: string, timeout_ms: int = 0) -> Drive
 		timeout_ms,
 	)
 	defer {
+		release_step_objects_on(s, tgt.owner_session_id)
 		action_target_destroy(&tgt)
-		release_step_objects(s)
 	}
 	if err != .None {
 		return err
@@ -472,8 +476,8 @@ hover :: proc(s: ^Session, locator_str: string, timeout_ms: int = 0) -> Driver_E
 		timeout_ms,
 	)
 	defer {
+		release_step_objects_on(s, tgt.owner_session_id)
 		action_target_destroy(&tgt)
-		release_step_objects(s)
 	}
 	if err != .None {
 		return err
@@ -481,8 +485,159 @@ hover :: proc(s: ^Session, locator_str: string, timeout_ms: int = 0) -> Driver_E
 	return dispatch_mouse(s, "mouseMoved", tgt.x, tgt.y)
 }
 
+// Smooth real-CDP Drag & Drop (supports both HTML5 DnD dragstart/dragover/drop AND pointer-event
+// drag libraries like dnd-kit / SortableJS via 8 interpolated mouseMoved steps with buttons=1!).
+drag_and_drop :: proc(
+	s: ^Session,
+	src_selector: string,
+	dst_selector: string,
+	timeout_ms: int = 0,
+) -> Driver_Error {
+	if s == nil || len(src_selector) == 0 || len(dst_selector) == 0 {
+		return .Invalid_Argument
+	}
+	clear_session_error(s)
+
+	src_tgt, serr := wait_actionable(
+		s,
+		src_selector,
+		Actionability_Req{
+			need_visible  = true,
+			need_scroll   = true,
+			need_stable   = true,
+			need_hit_test = true,
+		},
+		timeout_ms,
+	)
+	sx, sy := src_tgt.x, src_tgt.y
+	release_step_objects_on(s, src_tgt.owner_session_id)
+	action_target_destroy(&src_tgt)
+	if serr != .None {
+		return serr
+	}
+
+	dst_tgt, derr := wait_actionable(
+		s,
+		dst_selector,
+		Actionability_Req{
+			need_visible  = true,
+			need_scroll   = true,
+			need_stable   = true,
+			need_hit_test = true,
+		},
+		timeout_ms,
+	)
+	dx, dy := dst_tgt.x, dst_tgt.y
+	release_step_objects_on(s, dst_tgt.owner_session_id)
+	action_target_destroy(&dst_tgt)
+	if derr != .None {
+		return derr
+	}
+
+	// Re-read source viewport position without scrolling in case dst scroll shifted the page.
+	src2, s2err := wait_actionable(
+		s,
+		src_selector,
+		Actionability_Req{need_visible = true, need_scroll = false, need_stable = false},
+		500,
+	)
+	if s2err != .None {
+		release_step_objects_on(s, src2.owner_session_id)
+		action_target_destroy(&src2)
+		return s2err
+	}
+	sx, sy = src2.x, src2.y
+	release_step_objects_on(s, src2.owner_session_id)
+	action_target_destroy(&src2)
+
+	vw := f64(s.viewport_width if s.viewport_width > 0 else 1280)
+	vh := f64(s.viewport_height if s.viewport_height > 0 else 720)
+	in_viewport :: proc "contextless" (x, y, w, h: f64) -> bool {
+		return x >= 0 && x <= w && y >= 0 && y <= h
+	}
+	if !in_viewport(sx, sy, vw, vh) {
+		// Try scrolling back to source and re-reading dst without scrolling.
+		src3, s3err := wait_actionable(
+			s,
+			src_selector,
+			Actionability_Req{need_visible = true, need_scroll = true, need_stable = false, need_hit_test = true},
+			500,
+		)
+		if s3err != .None {
+			release_step_objects_on(s, src3.owner_session_id)
+			action_target_destroy(&src3)
+			return s3err
+		}
+		sx, sy = src3.x, src3.y
+		release_step_objects_on(s, src3.owner_session_id)
+		action_target_destroy(&src3)
+
+		dst2, d2err := wait_actionable(
+			s,
+			dst_selector,
+			Actionability_Req{need_visible = true, need_scroll = false, need_stable = false},
+			500,
+		)
+		if d2err != .None {
+			release_step_objects_on(s, dst2.owner_session_id)
+			action_target_destroy(&dst2)
+			return d2err
+		}
+		dx, dy = dst2.x, dst2.y
+		release_step_objects_on(s, dst2.owner_session_id)
+		action_target_destroy(&dst2)
+
+		if !in_viewport(sx, sy, vw, vh) || !in_viewport(dx, dy, vw, vh) {
+			msg := fmt.aprintf(
+				"drag source %q (%.1f, %.1f) and target %q (%.1f, %.1f) cannot both fit in viewport %.0fx%.0f",
+				src_selector,
+				sx,
+				sy,
+				dst_selector,
+				dx,
+				dy,
+				vw,
+				vh,
+				allocator = s.allocator,
+			)
+			set_session_error(s, msg)
+			delete(msg, s.allocator)
+			return .Not_Actionable
+		}
+	}
+
+	if e := dispatch_mouse(s, "mouseMoved", sx, sy, "none", 0, 0, 0, 0); e != .None {
+		return e
+	}
+	mouse_down := false
+	last_x, last_y := sx, sy
+	defer if mouse_down {
+		_ = dispatch_mouse(s, "mouseReleased", last_x, last_y, "left", 1, 0, 0, 0)
+	}
+	if e := dispatch_mouse(s, "mousePressed", sx, sy, "left", 1, 0, 0, 1); e != .None {
+		return e
+	}
+	mouse_down = true
+
+	DRAG_STEPS :: 8
+	for step_i in 1 ..= DRAG_STEPS {
+		frac := f64(step_i) / f64(DRAG_STEPS)
+		ix := sx + (dx - sx) * frac
+		iy := sy + (dy - sy) * frac
+		time.sleep(15 * time.Millisecond)
+		if e := dispatch_mouse(s, "mouseMoved", ix, iy, "left", 0, 0, 0, 1); e != .None {
+			return e
+		}
+		last_x, last_y = ix, iy
+	}
+	time.sleep(15 * time.Millisecond)
+	mouse_down = false
+	return dispatch_mouse(s, "mouseReleased", dx, dy, "left", 1, 0, 0, 0)
+}
+
 @(private = "file")
-focus_and_select :: proc(s: ^Session, object_id: string, select_all: bool) -> Driver_Error {
+focus_and_select :: proc(s: ^Session, owner_session_id: string, object_id: string, select_all: bool) -> Driver_Error {
+	target_sid := owner_session_id if len(owner_session_id) > 0 else s.session_id
 	w: cdp.JSON_Writer
 	if cdp.jw_init(&w, len(JS_FOCUS_AND_SELECT_FN) + 192, s.allocator) != .None {
 		return .Alloc_Failed
@@ -500,7 +655,7 @@ focus_and_select :: proc(s: ^Session, object_id: string, select_all: bool) -> Dr
 	cdp.jw_kv_bool(&w, "returnByValue", true)
 	cdp.jw_end_object(&w)
 
-	res, err := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&w), 5000, s.allocator)
+	res, err := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&w), 5000, s.allocator)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
 		return .CDP_Failed
@@ -509,7 +664,8 @@ focus_and_select :: proc(s: ^Session, object_id: string, select_all: bool) -> Dr
 }
 
 @(private = "file")
-dispatch_change_event :: proc(s: ^Session, object_id: string) {
+dispatch_change_event :: proc(s: ^Session, owner_session_id: string, object_id: string) {
+	target_sid := owner_session_id if len(owner_session_id) > 0 else s.session_id
 	w: cdp.JSON_Writer
 	if cdp.jw_init(&w, len(JS_DISPATCH_CHANGE_FN) + 128, s.allocator) != .None {
 		return
@@ -520,12 +676,13 @@ dispatch_change_event :: proc(s: ^Session, object_id: string) {
 	cdp.jw_kv_string(&w, "functionDeclaration", JS_DISPATCH_CHANGE_FN)
 	cdp.jw_kv_bool(&w, "returnByValue", true)
 	cdp.jw_end_object(&w)
-	res, _ := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&w), 3000, s.allocator)
+	res, _ := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&w), 3000, s.allocator)
 	cdp.call_result_destroy(&res)
 }
 
 @(private = "file")
-set_special_input_value :: proc(s: ^Session, object_id: string, value: string) -> Driver_Error {
+set_special_input_value :: proc(s: ^Session, owner_session_id: string, object_id: string, value: string) -> Driver_Error {
+	target_sid := owner_session_id if len(owner_session_id) > 0 else s.session_id
 	w: cdp.JSON_Writer
 	if cdp.jw_init(&w, len(JS_SET_SPECIAL_VALUE_FN) + len(value) + 128, s.allocator) != .None {
 		return .Alloc_Failed
@@ -543,7 +700,7 @@ set_special_input_value :: proc(s: ^Session, object_id: string, value: string) -
 	cdp.jw_kv_bool(&w, "returnByValue", true)
 	cdp.jw_end_object(&w)
 
-	res, err := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&w), 5000, s.allocator)
+	res, err := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&w), 5000, s.allocator)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
 		return .CDP_Failed
@@ -551,7 +708,7 @@ set_special_input_value :: proc(s: ^Session, object_id: string, value: string) -
 	return .None
 }
 
-// B-P0-10: Controlled-input safe `fill` (React/Svelte/Vue/contenteditable/date/range):
+// B-P0-10: Controlled-input safe `fill` (React/Svelte/Vue/contenteditable/date/range + OOPIFs):
 //   - Special inputs (`date`/`time`/`color`/`range`): native prototype value setter + input + change.
 //   - Text/textarea/contenteditable: focus -> native select-all -> Backspace (if `""`) or
 //     Input.insertText (replaces selection atomically via real browser editing pipeline!) -> change.
@@ -570,18 +727,25 @@ fill :: proc(s: ^Session, locator_str: string, value: string, timeout_ms: int = 
 		timeout_ms,
 	)
 	defer {
+		release_step_objects_on(s, tgt.owner_session_id)
 		action_target_destroy(&tgt)
-		release_step_objects(s)
 	}
 	if err != .None {
 		return err
 	}
 
 	if tgt.special_value_input {
-		return set_special_input_value(s, tgt.object_id, value)
+		return set_special_input_value(s, tgt.owner_session_id, tgt.object_id, value)
 	}
 
-	if ferr := focus_and_select(s, tgt.object_id, true); ferr != .None {
+	// For Cross-Origin OOPIF inputs, first click at top-level coords so Blink transfers keyboard focus to the OOPIF!
+	if tgt.owner_session_id != s.session_id {
+		_ = dispatch_mouse(s, "mouseMoved", tgt.x, tgt.y)
+		_ = dispatch_mouse(s, "mousePressed", tgt.x, tgt.y, "left", 1)
+		_ = dispatch_mouse(s, "mouseReleased", tgt.x, tgt.y, "left", 1)
+	}
+
+	if ferr := focus_and_select(s, tgt.owner_session_id, tgt.object_id, true); ferr != .None {
 		return ferr
 	}
 
@@ -595,14 +759,14 @@ fill :: proc(s: ^Session, locator_str: string, value: string, timeout_ms: int = 
 				return e
 			}
 		}
-		dispatch_change_event(s, tgt.object_id)
+		dispatch_change_event(s, tgt.owner_session_id, tgt.object_id)
 		return .None
 	}
 
 	if ierr := dispatch_insert_text(s, value); ierr != .None {
 		return ierr
 	}
-	dispatch_change_event(s, tgt.object_id)
+	dispatch_change_event(s, tgt.owner_session_id, tgt.object_id)
 	return .None
 }
 
@@ -627,13 +791,18 @@ type_text :: proc(
 		timeout_ms,
 	)
 	defer {
+		release_step_objects_on(s, tgt.owner_session_id)
 		action_target_destroy(&tgt)
-		release_step_objects(s)
 	}
 	if err != .None {
 		return err
 	}
-	if ferr := focus_and_select(s, tgt.object_id, false); ferr != .None {
+	if tgt.owner_session_id != s.session_id {
+		_ = dispatch_mouse(s, "mouseMoved", tgt.x, tgt.y)
+		_ = dispatch_mouse(s, "mousePressed", tgt.x, tgt.y, "left", 1)
+		_ = dispatch_mouse(s, "mouseReleased", tgt.x, tgt.y, "left", 1)
+	}
+	if ferr := focus_and_select(s, tgt.owner_session_id, tgt.object_id, false); ferr != .None {
 		return ferr
 	}
 
@@ -674,6 +843,9 @@ press :: proc(
 ) -> Driver_Error {
 	chord, ok := parse_key_chord(key_chord)
 	if !ok {
+		msg := fmt.aprintf("invalid key chord: %q", key_chord, allocator = s.allocator)
+		set_session_error(s, msg)
+		delete(msg, s.allocator)
 		return .Invalid_Argument
 	}
 	if len(locator_str) > 0 {
@@ -688,13 +860,18 @@ press :: proc(
 			timeout_ms,
 		)
 		defer {
+			release_step_objects_on(s, tgt.owner_session_id)
 			action_target_destroy(&tgt)
-			release_step_objects(s)
 		}
 		if err != .None {
 			return err
 		}
-		if ferr := focus_and_select(s, tgt.object_id, false); ferr != .None {
+		if tgt.owner_session_id != s.session_id {
+			_ = dispatch_mouse(s, "mouseMoved", tgt.x, tgt.y)
+			_ = dispatch_mouse(s, "mousePressed", tgt.x, tgt.y, "left", 1)
+			_ = dispatch_mouse(s, "mouseReleased", tgt.x, tgt.y, "left", 1)
+		}
+		if ferr := focus_and_select(s, tgt.owner_session_id, tgt.object_id, false); ferr != .None {
 			return ferr
 		}
 	}
@@ -777,8 +954,8 @@ select_option :: proc(
 		timeout_ms,
 	)
 	defer {
+		release_step_objects_on(s, tgt.owner_session_id)
 		action_target_destroy(&tgt)
-		release_step_objects(s)
 	}
 	if err != .None {
 		return err
@@ -801,7 +978,8 @@ select_option :: proc(
 	cdp.jw_kv_bool(&w, "returnByValue", true)
 	cdp.jw_end_object(&w)
 
-	res, cerr := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&w), 5000, s.allocator)
+	target_sid := tgt.owner_session_id if len(tgt.owner_session_id) > 0 else s.session_id
+	res, cerr := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&w), 5000, s.allocator)
 	defer cdp.call_result_destroy(&res)
 	if cerr != .None || !res.ok {
 		return .CDP_Failed
@@ -853,8 +1031,8 @@ check :: proc(s: ^Session, locator_str: string, timeout_ms: int = 0) -> Driver_E
 	)
 	already := tgt.checked
 	cx, cy := tgt.x, tgt.y
+	release_step_objects_on(s, tgt.owner_session_id)
 	action_target_destroy(&tgt)
-	release_step_objects(s)
 	if err != .None {
 		return err
 	}
@@ -882,8 +1060,8 @@ uncheck :: proc(s: ^Session, locator_str: string, timeout_ms: int = 0) -> Driver
 	)
 	already := tgt.checked
 	cx, cy := tgt.x, tgt.y
+	release_step_objects_on(s, tgt.owner_session_id)
 	action_target_destroy(&tgt)
-	release_step_objects(s)
 	if err != .None {
 		return err
 	}
@@ -938,7 +1116,7 @@ resolve_realpath_if_exists :: proc(p: string, allocator: mem.Allocator) -> (stri
 	return cloned, cerr == .None
 }
 
-@(private = "file")
+@(private)
 is_symlink_lstat :: proc(p: string, allocator: mem.Allocator) -> bool {
 	pc, err := strings.clone_to_cstring(p, allocator)
 	if err != .None {
@@ -1139,8 +1317,8 @@ upload :: proc(
 		timeout_ms,
 	)
 	defer {
+		release_step_objects_on(s, tgt.owner_session_id)
 		action_target_destroy(&tgt)
-		release_step_objects(s)
 	}
 	if err != .None {
 		return err
@@ -1161,7 +1339,8 @@ upload :: proc(
 	cdp.jw_end_array(&w)
 	cdp.jw_end_object(&w)
 
-	res, cerr := cdp.call(s.cdp, s.session_id, "DOM.setFileInputFiles", cdp.jw_string(&w), 5000, s.allocator)
+	target_sid := tgt.owner_session_id if len(tgt.owner_session_id) > 0 else s.session_id
+	res, cerr := cdp.call(s.cdp, target_sid, "DOM.setFileInputFiles", cdp.jw_string(&w), 5000, s.allocator)
 	defer cdp.call_result_destroy(&res)
 	if cerr != .None || !res.ok {
 		set_session_error(s, res.remote_error_msg)
@@ -1190,8 +1369,8 @@ scroll :: proc(
 			timeout_ms,
 		)
 		defer {
+			release_step_objects_on(s, tgt.owner_session_id)
 			action_target_destroy(&tgt)
-			release_step_objects(s)
 		}
 		if err != .None {
 			return err

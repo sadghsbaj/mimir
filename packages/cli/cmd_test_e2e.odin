@@ -492,6 +492,8 @@ _cmd_test_e2e :: proc(
 				max_runs                      = e2e_cfg.max_runs,
 				fail_on_console_error         = eff_fail_console,
 				fail_on_network_error         = eff_fail_network,
+				ignore_console_errors         = e2e_cfg.ignore_console_errors,
+				ignore_network_urls           = e2e_cfg.ignore_network_urls,
 				disable_screenshot_on_failure = !eff_screenshot_on_failure,
 			},
 			allocator,

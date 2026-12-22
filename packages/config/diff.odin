@@ -1055,7 +1055,7 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 		case "timeout_ms":
 			return "30000", true
 		case "coverage_provider":
-			return `"auto"`, true
+			return `"mimir-v8"`, true
 		case "setup_files":
 			return "[]", true
 		}
@@ -1137,6 +1137,10 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 			return "true", true
 		case "fail_on_network_error":
 			return "false", true
+		case "ignore_console_errors":
+			return "[]", true
+		case "ignore_network_urls":
+			return "[]", true
 		case "screenshot_on_failure":
 			return "true", true
 		case "max_runs":
@@ -1175,12 +1179,109 @@ _get_template_or_schema_section_block :: proc(
 	spec: ^Section_Spec,
 	scratch_alloc: mem.Allocator,
 ) -> string {
-	if tpl_tbl != nil {
+	if tpl_tbl == nil {
+		return _synthesize_schema_section_block(a, spec, scratch_alloc)
+	}
+
+	sb: strings.Builder
+	strings.builder_init(&sb, scratch_alloc)
+	defer strings.builder_destroy(&sb)
+
+	wrote_main := false
+	if tpl_tbl.kind == .Standard {
 		if raw_block, ok := _extract_template_section_block(tpl_src, tpl_root, tpl_tbl); ok {
-			return _clone_str_arena(a, raw_block)
+			strings.write_string(&sb, raw_block)
+			wrote_main = true
 		}
 	}
-	return _synthesize_schema_section_block(a, spec, scratch_alloc)
+
+	if !wrote_main {
+		strings.write_byte(&sb, '[')
+		strings.write_string(&sb, spec.name)
+		strings.write_byte(&sb, ']')
+		for &f in spec.fields {
+			if f.kind == .Table {
+				continue
+			}
+			if entry, found := toml.table_get(tpl_tbl, f.name); found {
+				strings.write_byte(&sb, '\n')
+				_write_toml_key(&sb, f.name)
+				strings.write_string(&sb, " = ")
+				_write_toml_value(&sb, &entry.value)
+				continue
+			}
+			if !f.required && spec.name != "map" && spec.name != "test" {
+				continue
+			}
+			if def, ok := _schema_default_toml(spec.name, f.name); ok {
+				strings.write_byte(&sb, '\n')
+				strings.write_string(&sb, f.name)
+				strings.write_string(&sb, " = ")
+				strings.write_string(&sb, def)
+			}
+		}
+	}
+
+	// Include template fixed-schema subtables (e.g. [test.mutate], [test.fuzz], [test.e2e])
+	// matching `_build_missing_section_block` in sync.odin unless `wrote_main` already copied
+	// an inline or dotted subtable verbatim inside `[section]`.
+	for &f in spec.fields {
+		if f.kind != .Table || len(f.sub_fields) == 0 {
+			continue
+		}
+		tpl_sub, has_sub := toml.table_get_table(tpl_tbl, f.name)
+		if !has_sub || len(tpl_sub.entries) == 0 {
+			continue
+		}
+		if wrote_main && (tpl_sub.kind == .Inline || tpl_sub.kind == .Implicit_Dotted) {
+			continue
+		}
+		strings.write_string(&sb, "\n\n")
+		_append_template_or_schema_subtable_block(&sb, tpl_src, tpl_root, tpl_sub, f.sub_section, f.sub_fields)
+	}
+
+	return _clone_str_arena(a, strings.to_string(sb))
+}
+
+@(private = "file")
+_append_template_or_schema_subtable_block :: proc(
+	sb: ^strings.Builder,
+	tpl_src: string,
+	tpl_root: ^toml.Table,
+	tpl_sub: ^toml.Table,
+	sub_section: string,
+	sub_fields: []Field_Spec,
+) {
+	if tpl_sub != nil {
+		if raw_block, ok := _extract_template_section_block(tpl_src, tpl_root, tpl_sub); ok {
+			strings.write_string(sb, raw_block)
+			return
+		}
+	}
+
+	strings.write_byte(sb, '[')
+	strings.write_string(sb, sub_section)
+	strings.write_byte(sb, ']')
+	for &sf in sub_fields {
+		if sf.kind == .Table {
+			continue
+		}
+		if tpl_sub != nil {
+			if entry, found := toml.table_get(tpl_sub, sf.name); found {
+				strings.write_byte(sb, '\n')
+				_write_toml_key(sb, sf.name)
+				strings.write_string(sb, " = ")
+				_write_toml_value(sb, &entry.value)
+				continue
+			}
+		}
+		if def, ok := _schema_default_toml(sub_section, sf.name); ok {
+			strings.write_byte(sb, '\n')
+			strings.write_string(sb, sf.name)
+			strings.write_string(sb, " = ")
+			strings.write_string(sb, def)
+		}
+	}
 }
 
 @(private = "file", require_results)
@@ -1202,29 +1303,7 @@ _get_template_or_schema_subtable_block :: proc(
 	strings.builder_init(&sb, scratch_alloc)
 	defer strings.builder_destroy(&sb)
 
-	strings.write_byte(&sb, '[')
-	strings.write_string(&sb, sub_section)
-	strings.write_byte(&sb, ']')
-	for &sf in sub_fields {
-		if sf.kind == .Table {
-			continue
-		}
-		if tpl_sub != nil {
-			if entry, found := toml.table_get(tpl_sub, sf.name); found {
-				strings.write_byte(&sb, '\n')
-				_write_toml_key(&sb, sf.name)
-				strings.write_string(&sb, " = ")
-				_write_toml_value(&sb, &entry.value)
-				continue
-			}
-		}
-		if def, ok := _schema_default_toml(sub_section, sf.name); ok {
-			strings.write_byte(&sb, '\n')
-			strings.write_string(&sb, sf.name)
-			strings.write_string(&sb, " = ")
-			strings.write_string(&sb, def)
-		}
-	}
+	_append_template_or_schema_subtable_block(&sb, tpl_src, tpl_root, tpl_sub, sub_section, sub_fields)
 	return _clone_str_arena(a, strings.to_string(sb))
 }
 

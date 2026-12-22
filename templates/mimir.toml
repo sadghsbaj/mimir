@@ -44,5 +44,51 @@ runner = "auto"
 runner_cmd = []
 test_patterns = ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
 timeout_ms = 30000
-coverage_provider = "auto"
+coverage_provider = "mimir-v8"
 setup_files = []
+
+[test.mutate]
+include = ["src/**"]
+exclude = ["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/*.d.ts", "**/*.config.*"]
+mutators = ["all"]
+budget = 0
+timeout_ms = 5000
+timeout_factor = 3
+workers = 0
+type_check = true
+cache = true
+dry_run_timeout_ms = 60000
+
+[test.fuzz]
+patterns = ["**/*.fuzz.*", "**/*.prop.*"]
+default_time_ms = 5000
+default_runs = 5000
+timeout_ms = 250
+allow_throws = "custom"
+loader = "auto"
+stub_assets = false
+
+[test.e2e]
+dir = "tests/e2e"
+pattern = ["**/*.e2e.toml", "**/*.e2e.json"]
+url = "http://127.0.0.1:5173"
+start_command = []
+ready_path = "/"
+ready_timeout_ms = 30000
+reuse_existing_server = true
+browser = ""
+headless = true
+no_sandbox = "auto"
+viewport = "1280x720"
+testid_attr = "data-testid"
+action_timeout_ms = 5000
+expect_timeout_ms = 5000
+navigation_timeout_ms = 30000
+launch_timeout_ms = 15000
+fail_on_console_error = true
+fail_on_network_error = false
+ignore_console_errors = []
+ignore_network_urls = []
+screenshot_on_failure = true
+max_runs = 20
+idle_timeout_s = 900

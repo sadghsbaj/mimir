@@ -407,6 +407,12 @@ type_filter_file_mutants :: proc(
 			continue
 		}
 
+		// P1-1: Patch `.Switch_Case_Body` identically to schemata (`<header> if (true) {} else {<body...>}`)
+		// so `var`-hoisted switch cases (`case 1: var x = 1; break; case 2: x = 2;`) do not trigger false TS2304!
+		use_switch_wrap := m.schemata_kind == .Switch_Case_Body &&
+			m.schemata_aux_offset > m.span.start &&
+			m.schemata_aux_offset < m.span.end
+
 		// P0-4 / P1-4: Wrap `.Expr` / `.Optional_Chain` replacements in `(...)` (with leading `;`
 		// when `m.needs_stmt_semi`) so precedence & keyword separation (`return!flag` -> `return(flag)`,
 		// `a && b ?? c` -> `(a && b) ?? c`) never cause false Compile_Errors!
@@ -414,28 +420,46 @@ type_filter_file_mutants :: proc(
 		add_semi := wrap_expr && m.needs_stmt_semi
 
 		clear(&patch_buf)
-		extra_bytes := (3 if add_semi else 2) if wrap_expr else 0
-		needed := int(m.span.start) + len(m.replacement) + extra_bytes + (len(source_text) - int(m.span.end))
-		if reserve(&patch_buf, needed) != .None {
-			continue
+		patch_end: u32 = 0
+		repl_nl := 0
+		if use_switch_wrap {
+			SWITCH_WRAP_OPEN :: " if (true) {} else {"
+			SWITCH_WRAP_CLOSE :: "}"
+			needed := len(source_text) + len(SWITCH_WRAP_OPEN) + len(SWITCH_WRAP_CLOSE)
+			if reserve(&patch_buf, needed) != .None {
+				continue
+			}
+			_, _ = append(&patch_buf, ..transmute([]u8)source_text[:m.schemata_aux_offset])
+			_, _ = append(&patch_buf, ..transmute([]u8)string(SWITCH_WRAP_OPEN))
+			_, _ = append(&patch_buf, ..transmute([]u8)source_text[m.schemata_aux_offset:m.span.end])
+			_, _ = append(&patch_buf, ..transmute([]u8)string(SWITCH_WRAP_CLOSE))
+			patch_end = u32(len(patch_buf))
+			_, _ = append(&patch_buf, ..transmute([]u8)source_text[m.span.end:])
+			repl_nl = _count_newlines(source_text[m.span.start:m.span.end])
+		} else {
+			extra_bytes := (3 if add_semi else 2) if wrap_expr else 0
+			needed := int(m.span.start) + len(m.replacement) + extra_bytes + (len(source_text) - int(m.span.end))
+			if reserve(&patch_buf, needed) != .None {
+				continue
+			}
+			_, _ = append(&patch_buf, ..transmute([]u8)source_text[:m.span.start])
+			if add_semi {
+				_, _ = append(&patch_buf, ';')
+			}
+			if wrap_expr {
+				_, _ = append(&patch_buf, '(')
+			}
+			_, _ = append(&patch_buf, ..transmute([]u8)m.replacement)
+			if wrap_expr {
+				_, _ = append(&patch_buf, ')')
+			}
+			patch_end = u32(len(patch_buf))
+			_, _ = append(&patch_buf, ..transmute([]u8)source_text[m.span.end:])
+			repl_nl = _count_newlines(m.replacement)
 		}
-		_, _ = append(&patch_buf, ..transmute([]u8)source_text[:m.span.start])
-		if add_semi {
-			_, _ = append(&patch_buf, ';')
-		}
-		if wrap_expr {
-			_, _ = append(&patch_buf, '(')
-		}
-		_, _ = append(&patch_buf, ..transmute([]u8)m.replacement)
-		if wrap_expr {
-			_, _ = append(&patch_buf, ')')
-		}
-		patch_end := u32(len(patch_buf))
-		_, _ = append(&patch_buf, ..transmute([]u8)source_text[m.span.end:])
 
 		// P0-10: Remap shifted line numbers of errors occurring strictly after the mutated span!
 		orig_nl := _count_newlines(source_text[m.span.start:m.span.end])
-		repl_nl := _count_newlines(m.replacement)
 		remap := _Line_Remap{
 			enabled          = orig_nl != repl_nl,
 			patch_end_offset = patch_end,

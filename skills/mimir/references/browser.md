@@ -6,8 +6,8 @@ Dependency-free native Odin Chrome-CDP engine (zero Playwright, zero Puppeteer, 
 
 - **Discovery priority:** `--browser <path>` -> `MIMIR_BROWSER` env -> `[test.e2e].browser` -> `PATH` (`chromium`, `chromium-browser`, `google-chrome`, `google-chrome-stable`) -> OS install paths (Linux `/usr/bin/*`, `/snap/bin/chromium`; macOS `/Applications/Google Chrome.app/...`). Missing binary fails fast with `E[X9451]` and exit `2`.
 - **Sandbox policy (`--no-sandbox` / `[test.e2e].no_sandbox`):** `auto` (default: adds `--no-sandbox` only inside containers or as root), `always` (always pass `--no-sandbox`), `never` (keep Chrome sandbox enabled).
-- **Zero orphan Chrome processes:** Chrome runs in its own PGID with `PR_SET_PDEATHSIG(SIGKILL)` on Linux, isolated `--user-data-dir` (cleaned up on close), and continuous stderr ring-buffer draining.
-- **Workspace confinement:** All screenshot, recording, upload, and `mock` `body_file` paths are symlink-safely confined inside `project_root` / `run_dir` (`X9465` on escape).
+- **Zero orphan Chrome processes & lean footprint:** Chrome runs in its own PGID with `PR_SET_PDEATHSIG(SIGKILL)` on Linux, isolated `--user-data-dir` (cleaned up on close), continuous stderr ring-buffer draining, and lean headless/testing flags (`--no-startup-window`, `--disable-background-networking`, `--disable-component-update`, `--disable-component-extensions-with-background-pages`, `--disable-popup-blocking`, `--disable-features=BackForwardCache,SpareRendererForSitePerProcess,Translate,...`) cutting launch RAM & process count dramatically while keeping full Web APIs, Shadow DOM, OOPIFs, Fetch, and DevTools intact.
+- **Workspace & download confinement:** All screenshot, recording, upload, `mock` `body_file`, and downloaded files are confined inside `project_root` / `run_dir` (`X9465` on escape). Browser downloads are automatically routed via `Browser.setDownloadBehavior(allowAndName)` into `<run_dir>/downloads/` (or `.mimir/cache/e2e/downloads/` for daemon sessions) and never touch host `~/Downloads`.
 - **Daemon IPC security:** Per-session AF_UNIX socket (`0600` in `0700` dir, 103-byte `sun_path` hash fallback), exclusive `flock()`, OS peer UID verification (`SO_PEERCRED` / `getpeereid`), constant-time 128-bit random token auth in `daemon-<session>.json` (`0600`), and idle auto-shutdown (`--idle-timeout`, default `900s`).
 - **Artifacts:** E2E runs write into `.mimir/cache/e2e/runs/<run-id>/` (auto `.gitignore` with `*\n`) and prune oldest runs to `[test.e2e].max_runs` (default `20`).
 
@@ -46,42 +46,48 @@ Maintains a live persistent tab/session (cookies, DOM, SPA state, `@eN` snapshot
 | Command | Flags / Usage | Purpose |
 |---|---|---|
 | `mimir browser start` | `[--session <name>] [--url <url>] [--browser <path>] [--headed\|--headless] [--viewport <v>] [--idle-timeout <s>] [--no-sandbox <m>] [--config <path>] [--json]` | Start detached Chrome daemon (idempotent if already running). |
-| `mimir browser run` | `[--session <name>] [--timeout-ms <N>] (--steps <json> \| --file <path> \| <action> [args...]) [--config <path>] [--json]` | Execute 1-liner shorthand, batch JSON `--steps` (including multi-line JSON), or `.e2e.toml`/`.e2e.json` `--file` on the live session. `--json` emits `{"type":"browser_run","ok":...,"session":"...","result":{...}}`. |
-| `mimir browser snapshot` | `[--session <name>] [--scope <sel>] [-i\|--interactive-only] [--max-depth <N>] [--max-bytes <N>] [--config <path>] [--json]` | Print compact Accessibility tree with `@e1`, `@e2`, ... element refs usable directly as locators. |
+| `mimir browser run` | `[--session <name>] [--timeout-ms <N>] (--steps <json> \| --file <path> \| <action> [args...]) [--config <path>] [--json]` | Execute 1-liner shorthand, batch JSON `--steps` (including multi-line JSON), or `.e2e.toml`/`.e2e.json` `--file` on the live session. Always reports inline delta `js_errors=N net_errors=N` (plus first 1-3 concise error lines when non-zero; `--json` emits `{"type":"browser_run","ok":...,"session":"...","js_errors":N,"net_errors":N,"js_error_tail":[...],"net_error_tail":[...],"result":{...}}`). |
+| `mimir browser snapshot` | `[--session <name>] [--scope <sel>] [-i\|--interactive-only] [--diff] [--max-depth <N>] [--max-bytes <N>] [--config <path>] [--json]` | Print compact Accessibility tree with `@e1`, `@e2`, ... element refs usable directly as locators. Pass `--diff` to emit only `- <removed>` / `+ <added>` lines (or `(no changes)`) against the previous session snapshot (`--json` adds `"diff":true|false,"changed":true|false`). |
 | `mimir browser screenshot` | `[--session <name>] [--out <path>] [--selector <sel>] [--full-page] [--format png\|jpeg] [--quality <1..100>] [--config <path>] [--json]` | Save PNG/JPEG screenshot confined to workspace (default `.mimir/cache/e2e/screenshots/shot-<ms>.png`). |
-| `mimir browser status` | `[--session <name>] [--config <path>] [--json]` | Report running/stopped state (`busy: true` if daemon PID is alive but busy on status timeout), PID, Chrome liveness, request count, current URL. |
+| `mimir browser status` | `[--session <name>] [--config <path>] [--json]` | Report running/stopped state (`busy: true` if daemon PID is alive but busy on status timeout), PID, Chrome liveness, request count, current URL, `tab_count`, and open `tabs`. |
 | `mimir browser stop` | `[--session <name>] [--config <path>] [--json]` | Gracefully shut down daemon and Chrome and wait for clean teardown. |
 
 ### `mimir browser run` Shorthand Actions
-`goto <url>`, `reload`, `back`, `forward`, `viewport <preset|WxH>`, `click <sel>`, `dblclick <sel>`, `hover <sel>`, `fill <sel> <val>`, `type <sel> <text>`, `press <key> [sel]`, `select <sel> <val>`, `check <sel>`, `uncheck <sel>`, `wait <ms|networkidle|sel>`, `eval <expr>`, `snapshot [scope]`, `screenshot [out]`, `expect <kind> [args...]`.
+`goto <url>`, `reload`, `back`, `forward`, `viewport <preset|WxH>`, `click <sel>`, `dblclick <sel>`, `hover <sel>`, `drag <src> <dst>`, `fill <sel> <val>`, `type <sel> <text>`, `press <key> [sel]`, `select <sel> <val>`, `check <sel>`, `uncheck <sel>`, `set_cookie <name> <val> [url]`, `clear_cookies`, `get_cookies`, `set_storage <local|session> <key> <val>`, `remove_storage <local|session> <key>`, `clear_storage [local|session|all]`, `wait <ms|networkidle|sel>`, `wait_download [filename_contains]`, `wait_popup`, `switch_tab <index|latest|url_substr|url=...|title=...>`, `close_tab`, `tabs`, `eval <expr>`, `snapshot [scope]`, `screenshot [out]`, `expect <kind> [args...]`.
 
 ## 4. Locator Grammar
 
-Locators support strict single-match enforcement (multiple matches fail with `X9455` with top-5 candidate disambiguation) and `>>` chaining across descendant, open Shadow DOM, and same-origin `<iframe>` boundaries:
+Locators support strict single-match enforcement (multiple matches fail with `X9455` with top-5 candidate disambiguation) and `>>` chaining across descendant, open Shadow DOM, same-origin `<iframe>`, cross-origin same-site `<iframe>` (e.g. `127.0.0.1:P1 -> 127.0.0.1:P2`), and true cross-site OOPIF `<iframe>` boundaries (`snapshot` surfaces OOPIF `@eN` refs directly too):
 
 | Syntax | Meaning | Example |
 |---|---|---|
-| `@eN` | Ref from last `snapshot` (stale after navigation -> `X9456`) | `@e3` |
+| `@eN` | Ref from last `snapshot` (works for main frame, same-origin iframes, AND cross-origin OOPIFs; stale after navigation -> `X9456`) | `@e3` |
+| `frame=<substr> >> <sel>` | Match attached OOPIF or `<iframe>` by URL substring and resolve `<sel>` inside it | `frame=/widget >> input`, `frame="stripe.com" >> role=button[name="Pay"]` |
 | `role=<r>[attrs]` | ARIA role + optional `name="..."`, `name~="..."`, `exact`, `checked`, `disabled`, `level=N`, `pressed` | `role=button[name="Sign in"]` |
 | `text=<s\|"s">` / `text==<s>` | Substring / exact visible text match | `text=Welcome`, `text=="Exact"` |
-| `label=<s>` / `label==<s>` | Form control by associated `<label>` / `aria-label` | `label=Email` |
+| `label=<s>` / `label==<s>` | Form control (`input` [excl. `hidden`], `select`, `textarea`, `button`, ARIA control roles, `[contenteditable="true"]`) by associated `<label>`, `aria-label`, or `aria-labelledby` (document + open Shadow DOM); optional quotes supported | `label=Email`, `label="Task priority"`, `label==Task title` |
 | `placeholder=<s>` / `placeholder==<s>` | Input by `placeholder` attribute | `placeholder="Search..."` |
 | `testid=<id>` | Element by `[<testid_attr>="<id>"]` (default `data-testid`; configurable via `[test.e2e].testid_attr`) | `testid=submit-btn` |
-| `css=<sel>` or bare `<sel>` | CSS selector (pierces open shadow roots & same-origin `<iframe>` via `>>`) | `#email`, `form.login >> input[type=email]`, `iframe#checkout >> role=button[name="Pay"]` |
+| `css=<sel>` or bare `<sel>` | CSS selector (pierces open shadow roots, same-origin `<iframe>`, and cross-origin OOPIF `<iframe>` via `>>`) | `#email`, `form.login >> input[type=email]`, `iframe#checkout >> role=button[name="Pay"]` |
 | `first` / `last` / `nth=<N>` | Chain narrowing combinators | `role=listitem >> nth=0` |
 
-## 5. All 27 E2E Step Kinds & 18 Expect Assertions
+## 5. All 39 E2E Step Kinds & 18 Expect Assertions
 
 ### Step Actions (`action` / `kind` / `do`)
 | Category | Actions & Key Fields |
 |---|---|
 | Navigation | `goto` (`url`, `wait_until`: `load\|domcontentloaded\|networkidle\|commit`), `reload` (`wait_until`), `back`, `forward` |
 | Emulation | `viewport` (`preset` or `width`+`height`), `media` (`color_scheme`: `dark\|light\|no-preference`, `reduced_motion`: `reduce\|no-preference`) |
-| Pointer & Form | `click` (`selector`), `dblclick` (`selector`), `hover` (`selector`), `fill` (`selector`, `value`), `type` (`selector`, `text`, `delay_ms`), `press` (`key`, optional `selector`), `select` (`selector`, `value`), `check` (`selector`), `uncheck` (`selector`), `upload` (`selector`, `files` or `file`), `scroll` (`dx`, `dy`, optional `selector`) |
+| Pointer & Form | `click` (`selector`), `dblclick` (`selector`), `hover` (`selector`), `drag` (`selector` = source, `target` = destination; dispatches smooth 8-step mouse drag supporting HTML5 DnD & pointer libs), `fill` (`selector`, `value`), `type` (`selector`, `text`, `delay_ms`), `press` (`key`, optional `selector`), `select` (`selector`, `value`), `check` (`selector`), `uncheck` (`selector`), `upload` (`selector`, `files` or `file`), `scroll` (`dx`, `dy`, optional `selector`) |
+| Cookies & Storage | `set_cookie` (`name`, `value`, optional `url`, `domain`, `path`, `http_only`/`httpOnly`, `secure`, `same_site`/`sameSite`: `Strict\|Lax\|None`, `expires`), `clear_cookies`, `get_cookies` (optional `url`; outputs JSON array), `set_storage` (`kind`: `local\|session`, `key`, `value`), `remove_storage` (`kind`: `local\|session`, `key`), `clear_storage` (`kind`: `local\|session\|all`) |
+| Tabs, Popups & Downloads | `wait_download` (optional `filename_contains`, `min_bytes`, `timeout_ms`; confines file to `<run_dir>/downloads/` and outputs JSON metadata), `wait_popup` (optional `timeout_ms`; attaches & switches to new tab in isolated `BrowserContext`), `switch_tab` (`index` \| `url_contains` \| `title_contains` \| `latest`), `close_tab` (refuses closing last tab with `X9464`), `tabs` (outputs JSON array of open tabs) |
 | Dialogs & Waits | `dialog` (`accept` bool, `prompt_text`), `wait` (`ms` \| `selector` + `state`: `visible\|attached\|hidden\|detached` \| `url` + `exact` \| `text` \| `state="networkidle"`) |
 | Assertions | `expect` (`assert`, `selector`, `text`, `value`, `attr`, `count`, `url`, `expr`, `exact`, `negate`/`not`, `timeout_ms`) |
 | Network Mocks | `mock` (`url` pattern, `method`, `status`, `content_type`, `body` \| `body_json` \| `body_file`, `headers`, `delay_ms`, `times`, `fail_reason`), `unmock` (optional `url`). Note: `body_json` is a JSON string in `.e2e.toml` (`body_json = '{"ok":true}'`), while JSON `--steps`/`.e2e.json` accepts either a JSON string or an inline JSON object/array (`"body_json":{"ok":true}`). |
 | Inspection & Media | `eval` (`expr`), `snapshot` (`scope`, `interactive_only`, `max_depth`, `max_bytes`), `screenshot` (`out`, `mode`: `viewport\|full_page\|selector`, `selector`, `format`: `png\|jpeg`, `quality`), `record_start` (`out`, `quality`), `record_stop` (`out`). Note: `screenshot.out` relative paths resolve against `run_dir` in `mimir test e2e` (absolute paths rejected with `X9465`), against `cwd` in `mimir browser screenshot` / shorthand `browser run screenshot`, and against `project_root` in batch `browser run --steps`/`--file` (all confined to `project_root`). |
+
+### Scenario Top-Level Keys (`.e2e.toml` / `.e2e.json`)
+`name`, `base_url`, `viewport`, `color_scheme`, `reduced_motion`, `timeout_ms`, `fail_on_console_error`, `fail_on_network_error`, `ignore_console_errors` (`string[]`, substring or `*` glob patterns merged with `[test.e2e].ignore_console_errors`), `ignore_network_urls` (`string[]`, substring or `*` glob patterns merged with `[test.e2e].ignore_network_urls`), `steps`.
 
 ### All 18 `expect` Assert Kinds
 `visible`, `hidden`, `text`, `text_contains`, `value`, `checked`, `unchecked`, `enabled`, `disabled`, `count`, `attr` (`attribute`), `url`, `url_contains`, `title`, `title_contains`, `eval` (`truthy`), `console_clean`, `network_ok`. (Auto-retries up to `timeout_ms`; supports `negate = true`; hard locator/CDP errors never invert to pass.)
