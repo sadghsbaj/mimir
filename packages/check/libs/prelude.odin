@@ -997,7 +997,9 @@ declare var Node: {
 };
 
 interface DocumentFragment extends Node {
+	querySelector<K extends keyof HTMLElementTagNameMap>(selectors: K): HTMLElementTagNameMap[K] | null;
 	querySelector<E extends Element = Element>(selectors: string): E | null;
+	querySelectorAll<K extends keyof HTMLElementTagNameMap>(selectors: K): NodeListOf<HTMLElementTagNameMap[K]>;
 	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
 }
 declare var DocumentFragment: {
@@ -1059,10 +1061,13 @@ interface Element extends Node {
 	hasAttribute(qualifiedName: string): boolean;
 	toggleAttribute(qualifiedName: string, force?: boolean): boolean;
 	matches(selectors: string): boolean;
+	closest<K extends keyof HTMLElementTagNameMap>(selector: K): HTMLElementTagNameMap[K] | null;
 	closest<E extends Element = Element>(selectors: string): E | null;
 	getBoundingClientRect(): DOMRect;
 	remove(): void;
+	querySelector<K extends keyof HTMLElementTagNameMap>(selectors: K): HTMLElementTagNameMap[K] | null;
 	querySelector<E extends Element = Element>(selectors: string): E | null;
+	querySelectorAll<K extends keyof HTMLElementTagNameMap>(selectors: K): NodeListOf<HTMLElementTagNameMap[K]>;
 	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
 }
 declare var Element: {
@@ -1087,6 +1092,405 @@ declare var HTMLElement: {
 	prototype: HTMLElement;
 	new (): HTMLElement;
 };
+
+interface HTMLAnchorElement extends HTMLElement {
+	download: string;
+	href: string;
+	rel: string;
+	target: string;
+}
+declare var HTMLAnchorElement: { prototype: HTMLAnchorElement; new (): HTMLAnchorElement };
+
+interface HTMLAreaElement extends HTMLElement {
+	alt: string;
+	href: string;
+	target: string;
+}
+declare var HTMLAreaElement: { prototype: HTMLAreaElement; new (): HTMLAreaElement };
+
+interface HTMLMediaElement extends HTMLElement {
+	autoplay: boolean;
+	controls: boolean;
+	currentTime: number;
+	readonly duration: number;
+	loop: boolean;
+	muted: boolean;
+	readonly paused: boolean;
+	src: string;
+	volume: number;
+	load(): void;
+	pause(): void;
+	play(): Promise<void>;
+}
+declare var HTMLMediaElement: { prototype: HTMLMediaElement; new (): HTMLMediaElement };
+
+interface HTMLAudioElement extends HTMLMediaElement {}
+declare var HTMLAudioElement: { prototype: HTMLAudioElement; new (): HTMLAudioElement };
+
+interface HTMLBodyElement extends HTMLElement {}
+declare var HTMLBodyElement: { prototype: HTMLBodyElement; new (): HTMLBodyElement };
+
+interface HTMLBRElement extends HTMLElement {}
+declare var HTMLBRElement: { prototype: HTMLBRElement; new (): HTMLBRElement };
+
+interface HTMLButtonElement extends HTMLElement {
+	disabled: boolean;
+	readonly form: HTMLFormElement | null;
+	name: string;
+	type: string;
+	value: string;
+}
+declare var HTMLButtonElement: { prototype: HTMLButtonElement; new (): HTMLButtonElement };
+
+interface HTMLCanvasElement extends HTMLElement {
+	height: number;
+	width: number;
+	getContext(contextId: string, options?: any): any;
+	toDataURL(type?: string, quality?: any): string;
+}
+declare var HTMLCanvasElement: { prototype: HTMLCanvasElement; new (): HTMLCanvasElement };
+
+interface HTMLDetailsElement extends HTMLElement {
+	open: boolean;
+}
+declare var HTMLDetailsElement: { prototype: HTMLDetailsElement; new (): HTMLDetailsElement };
+
+interface HTMLDialogElement extends HTMLElement {
+	open: boolean;
+	returnValue: string;
+	close(returnValue?: string): void;
+	show(): void;
+	showModal(): void;
+}
+declare var HTMLDialogElement: { prototype: HTMLDialogElement; new (): HTMLDialogElement };
+
+interface HTMLDivElement extends HTMLElement {}
+declare var HTMLDivElement: { prototype: HTMLDivElement; new (): HTMLDivElement };
+
+interface HTMLFieldSetElement extends HTMLElement {
+	disabled: boolean;
+	name: string;
+}
+declare var HTMLFieldSetElement: { prototype: HTMLFieldSetElement; new (): HTMLFieldSetElement };
+
+interface HTMLFormElement extends HTMLElement {
+	action: string;
+	readonly elements: any;
+	method: string;
+	name: string;
+	checkValidity(): boolean;
+	reportValidity(): boolean;
+	reset(): void;
+	submit(): void;
+}
+declare var HTMLFormElement: { prototype: HTMLFormElement; new (): HTMLFormElement };
+
+interface HTMLHeadElement extends HTMLElement {}
+declare var HTMLHeadElement: { prototype: HTMLHeadElement; new (): HTMLHeadElement };
+
+interface HTMLHeadingElement extends HTMLElement {}
+declare var HTMLHeadingElement: { prototype: HTMLHeadingElement; new (): HTMLHeadingElement };
+
+interface HTMLHRElement extends HTMLElement {}
+declare var HTMLHRElement: { prototype: HTMLHRElement; new (): HTMLHRElement };
+
+interface HTMLHtmlElement extends HTMLElement {}
+declare var HTMLHtmlElement: { prototype: HTMLHtmlElement; new (): HTMLHtmlElement };
+
+interface HTMLIFrameElement extends HTMLElement {
+	readonly contentDocument: Document | null;
+	readonly contentWindow: Window | null;
+	height: string;
+	name: string;
+	src: string;
+	srcdoc: string;
+	width: string;
+}
+declare var HTMLIFrameElement: { prototype: HTMLIFrameElement; new (): HTMLIFrameElement };
+
+interface HTMLImageElement extends HTMLElement {
+	alt: string;
+	readonly complete: boolean;
+	height: number;
+	loading: string;
+	readonly naturalHeight: number;
+	readonly naturalWidth: number;
+	src: string;
+	width: number;
+}
+declare var HTMLImageElement: { prototype: HTMLImageElement; new (): HTMLImageElement };
+
+interface HTMLInputElement extends HTMLElement {
+	checked: boolean;
+	disabled: boolean;
+	files: any;
+	max: string;
+	min: string;
+	multiple: boolean;
+	name: string;
+	placeholder: string;
+	readOnly: boolean;
+	required: boolean;
+	step: string;
+	type: string;
+	value: string;
+	valueAsNumber: number;
+	checkValidity(): boolean;
+	reportValidity(): boolean;
+	select(): void;
+	setSelectionRange(start: number | null, end: number | null, direction?: string): void;
+}
+declare var HTMLInputElement: { prototype: HTMLInputElement; new (): HTMLInputElement };
+
+interface HTMLLabelElement extends HTMLElement {
+	readonly control: HTMLElement | null;
+	htmlFor: string;
+}
+declare var HTMLLabelElement: { prototype: HTMLLabelElement; new (): HTMLLabelElement };
+
+interface HTMLLegendElement extends HTMLElement {}
+declare var HTMLLegendElement: { prototype: HTMLLegendElement; new (): HTMLLegendElement };
+
+interface HTMLLIElement extends HTMLElement {
+	value: number;
+}
+declare var HTMLLIElement: { prototype: HTMLLIElement; new (): HTMLLIElement };
+
+interface HTMLLinkElement extends HTMLElement {
+	href: string;
+	rel: string;
+	type: string;
+}
+declare var HTMLLinkElement: { prototype: HTMLLinkElement; new (): HTMLLinkElement };
+
+interface HTMLMetaElement extends HTMLElement {
+	content: string;
+	name: string;
+}
+declare var HTMLMetaElement: { prototype: HTMLMetaElement; new (): HTMLMetaElement };
+
+interface HTMLMeterElement extends HTMLElement {
+	high: number;
+	low: number;
+	max: number;
+	min: number;
+	optimum: number;
+	value: number;
+}
+declare var HTMLMeterElement: { prototype: HTMLMeterElement; new (): HTMLMeterElement };
+
+interface HTMLOListElement extends HTMLElement {
+	reversed: boolean;
+	start: number;
+}
+declare var HTMLOListElement: { prototype: HTMLOListElement; new (): HTMLOListElement };
+
+interface HTMLOptionElement extends HTMLElement {
+	disabled: boolean;
+	readonly index: number;
+	label: string;
+	selected: boolean;
+	text: string;
+	value: string;
+}
+declare var HTMLOptionElement: { prototype: HTMLOptionElement; new (): HTMLOptionElement };
+
+interface HTMLParagraphElement extends HTMLElement {}
+declare var HTMLParagraphElement: { prototype: HTMLParagraphElement; new (): HTMLParagraphElement };
+
+interface HTMLPreElement extends HTMLElement {}
+declare var HTMLPreElement: { prototype: HTMLPreElement; new (): HTMLPreElement };
+
+interface HTMLProgressElement extends HTMLElement {
+	max: number;
+	readonly position: number;
+	value: number;
+}
+declare var HTMLProgressElement: { prototype: HTMLProgressElement; new (): HTMLProgressElement };
+
+interface HTMLQuoteElement extends HTMLElement {
+	cite: string;
+}
+declare var HTMLQuoteElement: { prototype: HTMLQuoteElement; new (): HTMLQuoteElement };
+
+interface HTMLScriptElement extends HTMLElement {
+	async: boolean;
+	defer: boolean;
+	src: string;
+	text: string;
+	type: string;
+}
+declare var HTMLScriptElement: { prototype: HTMLScriptElement; new (): HTMLScriptElement };
+
+interface HTMLSelectElement extends HTMLElement {
+	disabled: boolean;
+	length: number;
+	multiple: boolean;
+	name: string;
+	required: boolean;
+	selectedIndex: number;
+	value: string;
+}
+declare var HTMLSelectElement: { prototype: HTMLSelectElement; new (): HTMLSelectElement };
+
+interface HTMLSlotElement extends HTMLElement {
+	name: string;
+	assignedElements(options?: { flatten?: boolean }): Element[];
+	assignedNodes(options?: { flatten?: boolean }): Node[];
+}
+declare var HTMLSlotElement: { prototype: HTMLSlotElement; new (): HTMLSlotElement };
+
+interface HTMLSpanElement extends HTMLElement {}
+declare var HTMLSpanElement: { prototype: HTMLSpanElement; new (): HTMLSpanElement };
+
+interface HTMLStyleElement extends HTMLElement {
+	disabled: boolean;
+	media: string;
+}
+declare var HTMLStyleElement: { prototype: HTMLStyleElement; new (): HTMLStyleElement };
+
+interface HTMLTableElement extends HTMLElement {}
+declare var HTMLTableElement: { prototype: HTMLTableElement; new (): HTMLTableElement };
+
+interface HTMLTableRowElement extends HTMLElement {
+	readonly rowIndex: number;
+	readonly sectionRowIndex: number;
+}
+declare var HTMLTableRowElement: { prototype: HTMLTableRowElement; new (): HTMLTableRowElement };
+
+interface HTMLTableCellElement extends HTMLElement {
+	readonly cellIndex: number;
+	colSpan: number;
+	rowSpan: number;
+}
+declare var HTMLTableCellElement: { prototype: HTMLTableCellElement; new (): HTMLTableCellElement };
+
+interface HTMLTableSectionElement extends HTMLElement {}
+declare var HTMLTableSectionElement: { prototype: HTMLTableSectionElement; new (): HTMLTableSectionElement };
+
+interface HTMLTemplateElement extends HTMLElement {
+	readonly content: DocumentFragment;
+}
+declare var HTMLTemplateElement: { prototype: HTMLTemplateElement; new (): HTMLTemplateElement };
+
+interface HTMLTextAreaElement extends HTMLElement {
+	cols: number;
+	disabled: boolean;
+	name: string;
+	placeholder: string;
+	readOnly: boolean;
+	required: boolean;
+	rows: number;
+	value: string;
+	select(): void;
+}
+declare var HTMLTextAreaElement: { prototype: HTMLTextAreaElement; new (): HTMLTextAreaElement };
+
+interface HTMLTitleElement extends HTMLElement {
+	text: string;
+}
+declare var HTMLTitleElement: { prototype: HTMLTitleElement; new (): HTMLTitleElement };
+
+interface HTMLUListElement extends HTMLElement {}
+declare var HTMLUListElement: { prototype: HTMLUListElement; new (): HTMLUListElement };
+
+interface HTMLVideoElement extends HTMLMediaElement {
+	height: number;
+	poster: string;
+	readonly videoHeight: number;
+	readonly videoWidth: number;
+	width: number;
+}
+declare var HTMLVideoElement: { prototype: HTMLVideoElement; new (): HTMLVideoElement };
+
+interface HTMLElementTagNameMap {
+	"a": HTMLAnchorElement;
+	"area": HTMLAreaElement;
+	"article": HTMLElement;
+	"aside": HTMLElement;
+	"audio": HTMLAudioElement;
+	"b": HTMLElement;
+	"blockquote": HTMLQuoteElement;
+	"body": HTMLBodyElement;
+	"br": HTMLBRElement;
+	"button": HTMLButtonElement;
+	"canvas": HTMLCanvasElement;
+	"code": HTMLElement;
+	"dd": HTMLElement;
+	"del": HTMLElement;
+	"details": HTMLDetailsElement;
+	"dfn": HTMLElement;
+	"dialog": HTMLDialogElement;
+	"div": HTMLDivElement;
+	"dl": HTMLElement;
+	"dt": HTMLElement;
+	"em": HTMLElement;
+	"fieldset": HTMLFieldSetElement;
+	"figcaption": HTMLElement;
+	"figure": HTMLElement;
+	"footer": HTMLElement;
+	"form": HTMLFormElement;
+	"h1": HTMLHeadingElement;
+	"h2": HTMLHeadingElement;
+	"h3": HTMLHeadingElement;
+	"h4": HTMLHeadingElement;
+	"h5": HTMLHeadingElement;
+	"h6": HTMLHeadingElement;
+	"head": HTMLHeadElement;
+	"header": HTMLElement;
+	"hr": HTMLHRElement;
+	"html": HTMLHtmlElement;
+	"i": HTMLElement;
+	"iframe": HTMLIFrameElement;
+	"img": HTMLImageElement;
+	"input": HTMLInputElement;
+	"ins": HTMLElement;
+	"kbd": HTMLElement;
+	"label": HTMLLabelElement;
+	"legend": HTMLLegendElement;
+	"li": HTMLLIElement;
+	"link": HTMLLinkElement;
+	"main": HTMLElement;
+	"mark": HTMLElement;
+	"meta": HTMLMetaElement;
+	"meter": HTMLMeterElement;
+	"nav": HTMLElement;
+	"ol": HTMLOListElement;
+	"option": HTMLOptionElement;
+	"p": HTMLParagraphElement;
+	"pre": HTMLPreElement;
+	"progress": HTMLProgressElement;
+	"q": HTMLQuoteElement;
+	"s": HTMLElement;
+	"samp": HTMLElement;
+	"script": HTMLScriptElement;
+	"section": HTMLElement;
+	"select": HTMLSelectElement;
+	"slot": HTMLSlotElement;
+	"small": HTMLElement;
+	"span": HTMLSpanElement;
+	"strong": HTMLElement;
+	"style": HTMLStyleElement;
+	"sub": HTMLElement;
+	"summary": HTMLElement;
+	"sup": HTMLElement;
+	"table": HTMLTableElement;
+	"tbody": HTMLTableSectionElement;
+	"td": HTMLTableCellElement;
+	"template": HTMLTemplateElement;
+	"textarea": HTMLTextAreaElement;
+	"tfoot": HTMLTableSectionElement;
+	"th": HTMLTableCellElement;
+	"thead": HTMLTableSectionElement;
+	"time": HTMLElement;
+	"title": HTMLTitleElement;
+	"tr": HTMLTableRowElement;
+	"u": HTMLElement;
+	"ul": HTMLUListElement;
+	"var": HTMLElement;
+	"video": HTMLVideoElement;
+	"wbr": HTMLElement;
+}
 
 interface Storage {
 	readonly length: number;
@@ -1169,10 +1573,13 @@ interface Document extends Node {
 	readonly readyState: "loading" | "interactive" | "complete";
 	readonly visibilityState: "hidden" | "visible";
 	title: string;
+	createElement<K extends keyof HTMLElementTagNameMap>(tagName: K): HTMLElementTagNameMap[K];
 	createElement(tagName: string): HTMLElement;
 	createTextNode(data: string): Node;
 	getElementById(elementId: string): HTMLElement | null;
+	querySelector<K extends keyof HTMLElementTagNameMap>(selectors: K): HTMLElementTagNameMap[K] | null;
 	querySelector<E extends Element = Element>(selectors: string): E | null;
+	querySelectorAll<K extends keyof HTMLElementTagNameMap>(selectors: K): NodeListOf<HTMLElementTagNameMap[K]>;
 	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
 }
 declare var Document: {

@@ -798,9 +798,10 @@ _get_contextual_property_type :: proc(c: ^Checker, ctx: ct.Type_Id, prop: str.At
 	if ct.store_kind(&c.store, ctx) == .Union {
 		u := ct.store_union(&c.store, ctx)
 		if u != nil {
-			found, _ := make([dynamic]ct.Type_Id, 0, len(u.types), c.heap_alloc)
+			u_types := u.types
+			found, _ := make([dynamic]ct.Type_Id, 0, len(u_types), c.heap_alloc)
 			defer delete(found)
-			for m in u.types {
+			for m in u_types {
 				if p, ok := get_property_of_type(c, m, prop); ok {
 					_, _ = append(&found, p.type_id)
 				}
@@ -2019,6 +2020,49 @@ _check_assign_ident_ref :: proc(c: ^Checker, file_id: binder.File_Id, ref: ^ast.
 }
 
 @(private = "file", require_results)
+_is_this_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := expr
+	for {
+		#partial switch n in cur {
+		case ^ast.This_Expr:
+			return n != nil
+		case ^ast.Paren_Expr:
+			if n == nil {
+				return false
+			}
+			cur = n.expression
+		case:
+			return false
+		}
+	}
+}
+
+@(private = "file", require_results)
+_can_assign_readonly_in_constructor :: proc(c: ^Checker, obj_expr: ast.Expr, prop: ct.Prop_Info) -> bool {
+	if c.in_constructor_of_class == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	if !_is_this_expr(obj_expr) {
+		return false
+	}
+	// Getter-only accessors (without a setter) are not writable even in a constructor.
+	if (.Get_Accessor in prop.flags) && (.Set_Accessor not_in prop.flags) {
+		return false
+	}
+	// Inherited readonly properties from a base class cannot be assigned in a subclass constructor (TS2540).
+	if .Inherited in prop.flags {
+		return false
+	}
+	// Verify the property belongs to the exact class whose constructor we are inside.
+	if prop.symbol != binder.SYMBOL_ID_NONE {
+		if ps := binder.get_symbol(c.pb, prop.symbol); ps != nil && ps.parent != binder.SYMBOL_ID_NONE {
+			return binder.get_canonical_symbol(c.pb, ps.parent) == binder.get_canonical_symbol(c.pb, c.in_constructor_of_class)
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
 _check_assign_static_member :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Static_Member_Expr) -> ct.Type_Id {
 	if e == nil {
 		return ct.TYPE_ERROR
@@ -2031,7 +2075,7 @@ _check_assign_static_member :: proc(c: ^Checker, file_id: binder.File_Id, e: ^as
 	prop_atom := intern_str(c, e.property.name)
 	if prop, ok := get_property_of_type(c, effective_obj, prop_atom); ok {
 		_check_member_accessibility(c, file_id, e.property.span, effective_obj, prop, e.property.name)
-		if .Readonly in prop.flags {
+		if (.Readonly in prop.flags) && !_can_assign_readonly_in_constructor(c, e.object, prop) {
 			emit_diag(c, file_id, e.property.span, diag.DIAG_T_READONLY_ASSIGN, "readonly_property_assign", "writable property", e.property.name)
 		}
 		if prop.write_type_id != ct.TYPE_NONE {
@@ -2080,7 +2124,32 @@ _check_assign_private_field :: proc(c: ^Checker, file_id: binder.File_Id, e: ^as
 	if e == nil || e.field == nil {
 		return ct.TYPE_ERROR
 	}
-	return _check_private_field(c, file_id, e, false)
+	obj_t := check_expr(c, file_id, e.object)
+	effective_obj, _ := _unwrap_nullish_for_access(c, file_id, ast.expr_span(e.object), obj_t, false)
+	if effective_obj == ct.TYPE_ANY || effective_obj == ct.TYPE_ERROR {
+		return effective_obj
+	}
+	b, _ := strings.builder_make(0, len(e.field.name) + 1, arena.allocator(&c.arena))
+	strings.write_byte(&b, '#')
+	strings.write_string(&b, e.field.name)
+	priv_name := strings.to_string(b)
+	prop_atom := intern_str(c, priv_name)
+	if prop, ok := get_property_of_type(c, effective_obj, prop_atom); ok {
+		_check_member_accessibility(c, file_id, e.field.span, effective_obj, prop, priv_name)
+		if (.Readonly in prop.flags) && !_can_assign_readonly_in_constructor(c, e.object, prop) {
+			emit_diag(c, file_id, e.field.span, diag.DIAG_T_READONLY_ASSIGN, "readonly_property_assign", "writable property", priv_name)
+		}
+		if prop.write_type_id != ct.TYPE_NONE {
+			return prop.write_type_id
+		}
+		pt := prop.type_id
+		if (.Optional in prop.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+			pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+		}
+		return pt
+	}
+	emit_diag(c, file_id, e.field.span, diag.DIAG_T_PROPERTY_NOT_EXIST, "property_not_exist", type_string(c, effective_obj), priv_name)
+	return ct.TYPE_ERROR
 }
 
 @(private = "file", require_results)
@@ -2198,7 +2267,8 @@ _extract_contextual_call_sig :: proc(c: ^Checker, contextual: ct.Type_Id) -> ct.
 	}
 	if ct.store_kind(&c.store, contextual) == .Union {
 		if u := ct.store_union(&c.store, contextual); u != nil {
-			for m in u.types {
+			u_types := u.types
+			for m in u_types {
 				mbuf: _Sig_Buf
 				defer _sig_buf_destroy(&mbuf)
 				_collect_signatures_buf(c, m, false, &mbuf)
@@ -2228,6 +2298,10 @@ _build_and_check_fn_like :: proc(
 	is_arrow: bool,
 	ctx_sig_id: ct.Sig_Id,
 ) -> ct.Sig_Id {
+	save_ctor := c.in_constructor_of_class
+	c.in_constructor_of_class = binder.SYMBOL_ID_NONE
+	defer c.in_constructor_of_class = save_ctor
+
 	tp_stack: [8]ct.Type_Id = ---
 	tparams, tp_heap := _resolve_type_param_list_buf(c, file_id, tparams_decl, tp_stack[:])
 	defer if tp_heap {
@@ -2607,8 +2681,9 @@ _extract_contextual_this_type :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int =
 		if u == nil || len(u.types) == 0 {
 			return ct.TYPE_NONE
 		}
+		u_types := u.types
 		found: [dynamic; 4]ct.Type_Id
-		for m in u.types {
+		for m in u_types {
 			if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_NULLABLE) != {} {
 				continue
 			}

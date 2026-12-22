@@ -101,6 +101,8 @@ Load_Config :: struct {
 	emit_unresolved_module_diags: bool,              // default true
 	extra_source_extensions:      []string,          // e.g. {".svelte"} discovered by tsconfig walk & resolved as TS modules
 	extra_ambient_sources:        []Memory_File,     // optional extra ambient .d.ts files bound alongside libs before user files
+	extra_ambient_paths:          []string,          // optional disk/VFS paths to project ambient .d.ts files (loaded as .Type_Def)
+	discover_ambient_dts:         bool,              // when true, auto-discover project .d.ts/.d.mts/.d.cts files under base_dir
 	preprocess_file:              Preprocess_File_Proc,
 	preprocess_user_data:         rawptr,
 	preprocessors:                []Preprocess_Hook, // optional ordered multi-host hooks invoked after legacy `preprocess_file`
@@ -289,6 +291,39 @@ program_load_memory :: proc(
 		}
 	}
 
+	// When `discover_ambient_dts` is enabled on an in-memory VFS, include all project `.d.ts`/`.d.mts`/`.d.cts`
+	// files under `base_dir` (excluding `node_modules`) alongside any caller-supplied `extra_ambient_paths`.
+	vfs_ambients: [dynamic]string
+	defer delete(vfs_ambients)
+	if mem_cfg.discover_ambient_dts {
+		norm_base := ""
+		if len(mem_cfg.base_dir) > 0 {
+			norm_base = resolver.normalize_path(&vfs.arena, mem_cfg.base_dir)
+		} else if len(root_paths) > 0 {
+			norm_base = resolver.dirname(resolver.normalize_path(&vfs.arena, root_paths[0]))
+		}
+		if arr, a_err := make([dynamic]string, 0, len(mem_cfg.extra_ambient_paths) + 8, allocator); a_err == .None {
+			vfs_ambients = arr
+			for existing in mem_cfg.extra_ambient_paths {
+				_, _ = append(&vfs_ambients, existing)
+			}
+			discovered_start := len(vfs_ambients)
+			for fpath in vfs.files {
+				if !is_declaration_file_path(fpath) || _is_in_node_modules(fpath) {
+					continue
+				}
+				if len(norm_base) > 0 && norm_base != "." && !_path_is_under_dir(fpath, norm_base) {
+					continue
+				}
+				_, _ = append(&vfs_ambients, fpath)
+			}
+			if len(vfs_ambients) - discovered_start > 1 {
+				slice.sort(vfs_ambients[discovered_start:])
+			}
+			mem_cfg.extra_ambient_paths = vfs_ambients[:]
+		}
+	}
+
 	return _load_files_internal(root_paths, mem_cfg, vfs_lib_reader, vfs_lib_ud, allocator)
 }
 
@@ -439,6 +474,199 @@ program_discover_tsconfig_projects :: proc(
 		ts_load_opts.user_data = &fs_adapter
 	}
 	return tsconfig.collect_project_tsconfigs(a, tsconfig_path, bag, ts_load_opts, allocator)
+}
+
+// Return true if `path` is a TypeScript declaration file (`.d.ts`, `.d.mts`, or `.d.cts`).
+@(require_results)
+is_declaration_file_path :: proc "contextless" (path: string) -> bool {
+	return _ends_with_ascii_ci(path, ".d.ts") ||
+		_ends_with_ascii_ci(path, ".d.mts") ||
+		_ends_with_ascii_ci(path, ".d.cts")
+}
+
+// Discover all project ambient declaration files (`.d.ts`, `.d.mts`, `.d.cts`) included by
+// `tsconfig_path` (expanding solution-style `"files": []` + `"references"` projects).
+// Returned normalized paths are allocated in `a` and sorted deterministically.
+@(require_results)
+program_discover_ambient_dts_from_tsconfig :: proc(
+	a: ^arena.Arena,
+	tsconfig_path: string,
+	fs: resolver.FS_Hooks = {},
+	allocator: mem.Allocator = context.allocator,
+) -> []string {
+	if a == nil || len(tsconfig_path) == 0 {
+		return nil
+	}
+
+	project_configs, _ := program_discover_tsconfig_projects(a, tsconfig_path, fs, nil, allocator)
+	ts_list: []string
+	single_buf: [1]string
+	if len(project_configs) > 0 {
+		ts_list = project_configs
+	} else {
+		single_buf[0] = tsconfig_path
+		ts_list = single_buf[:]
+	}
+
+	ts_load_opts: tsconfig.Load_Options
+	fs_adapter := _Fs_Reader_Adapter{
+		fs = fs,
+		a  = a,
+	}
+	if fs.read_file != nil {
+		ts_load_opts.reader = _fs_hooks_as_file_reader
+		ts_load_opts.user_data = &fs_adapter
+	}
+	using_os_fs := fs.file_exists == nil && fs.read_file == nil
+
+	hits, h_err := make([dynamic]string, 0, 16, allocator)
+	if h_err != .None {
+		return nil
+	}
+	defer delete(hits)
+
+	seen, s_err := make(map[string]struct{}, 32, allocator)
+	if s_err != .None {
+		return nil
+	}
+	defer delete(seen)
+
+	walk_hits, w_err := make([dynamic]string, 0, 32, allocator)
+	if w_err != .None {
+		return nil
+	}
+	defer delete(walk_hits)
+
+	for proj_ts in ts_list {
+		ts_res := tsconfig.load_tsconfig(a, proj_ts, nil, ts_load_opts)
+		config_dir := ts_res.config.config_dir
+
+		if ts_res.config.has_files {
+			for f in ts_res.config.files {
+				full := _resolve_root_path(a, config_dir, f)
+				if !is_declaration_file_path(full) {
+					continue
+				}
+				if _, dup := seen[full]; !dup {
+					seen[full] = {}
+					_, _ = append(&hits, full)
+				}
+			}
+		}
+
+		if !ts_res.has_errors && (!ts_res.config.has_files || ts_res.config.has_include) {
+			if using_os_fs && len(config_dir) > 0 {
+				clear(&walk_hits)
+				_walk_tsconfig_dir(a, &ts_res.config, config_dir, "", nil, &walk_hits, allocator)
+				for full in walk_hits {
+					if !is_declaration_file_path(full) {
+						continue
+					}
+					if _, dup := seen[full]; !dup {
+						seen[full] = {}
+						_, _ = append(&hits, full)
+					}
+				}
+			}
+		}
+	}
+
+	if len(hits) == 0 {
+		return nil
+	}
+	if len(hits) > 1 {
+		slice.sort(hits[:])
+	}
+	out, o_err := arena.alloc_slice(a, string, len(hits))
+	if o_err != nil {
+		return nil
+	}
+	copy(out, hits[:])
+	return out
+}
+
+// Discover all declaration files (`.d.ts`, `.d.mts`, `.d.cts`) under `base_dir` on disk,
+// skipping common non-project directories (`node_modules`, `.git`, `dist`, `build`, etc.).
+// Returned normalized paths are allocated in `a` and sorted deterministically.
+@(require_results)
+program_discover_ambient_dts_in_dir :: proc(
+	a: ^arena.Arena,
+	base_dir: string,
+	allocator: mem.Allocator = context.allocator,
+) -> []string {
+	if a == nil || len(base_dir) == 0 || !os.is_directory(base_dir) {
+		return nil
+	}
+	norm_base := _norm_owned(a, base_dir)
+	hits, h_err := make([dynamic]string, 0, 16, allocator)
+	if h_err != .None {
+		return nil
+	}
+	defer delete(hits)
+
+	_walk_ambient_dts_dir(a, norm_base, &hits, allocator, 0)
+	if len(hits) == 0 {
+		return nil
+	}
+	if len(hits) > 1 {
+		slice.sort(hits[:])
+	}
+	out, o_err := arena.alloc_slice(a, string, len(hits))
+	if o_err != nil {
+		return nil
+	}
+	copy(out, hits[:])
+	return out
+}
+
+@(private = "file")
+_walk_ambient_dts_dir :: proc(
+	a: ^arena.Arena,
+	abs_dir: string,
+	out: ^[dynamic]string,
+	scratch_alloc: mem.Allocator,
+	depth: int,
+) {
+	if depth >= MAX_WALK_DEPTH {
+		return
+	}
+	entries, err := os.read_all_directory_by_path(abs_dir, scratch_alloc)
+	if err != nil {
+		return
+	}
+	defer os.file_info_slice_delete(entries, scratch_alloc)
+
+	for fi in entries {
+		name := fi.name
+		if len(name) == 0 || name == "." || name == ".." {
+			continue
+		}
+		if fi.type == .Directory {
+			if name == ".git" || name == "node_modules" || name == "dist" || name == "build" ||
+				name == ".mimir" || name == ".next" || name == ".nuxt" || name == ".svelte-kit" ||
+				name == ".astro" || name == "coverage" {
+				continue
+			}
+			child_abs := _join_norm_arena(a, abs_dir, name)
+			_walk_ambient_dts_dir(a, child_abs, out, scratch_alloc, depth + 1)
+		} else if fi.type == .Regular || (fi.type == .Symlink && os.is_file(_join_norm_arena(a, abs_dir, name))) {
+			if is_declaration_file_path(name) {
+				child_abs := _join_norm_arena(a, abs_dir, name)
+				_, _ = append(out, child_abs)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_path_is_under_dir :: proc "contextless" (path: string, norm_dir: string) -> bool {
+	if len(norm_dir) == 0 || norm_dir == "/" {
+		return true
+	}
+	if len(path) <= len(norm_dir) {
+		return false
+	}
+	return path[:len(norm_dir)] == norm_dir && path[len(norm_dir)] == '/'
 }
 
 // Release all arenas, binder tables, diagnostics, owned lib cache, and heap structures of `p`.
@@ -931,6 +1159,23 @@ _load_files_internal :: proc(
 				// Promote to Root if seen earlier, avoiding duplicate root_file_ids.
 				pending_files[idx].kind = .Root
 			}
+		}
+	}
+
+	// Enqueue project ambient `.d.ts` files (`extra_ambient_paths` + optional `discover_ambient_dts`)
+	// as `.Type_Def` so scoped checks still resolve `declare global` / `declare module` / triple-slash types
+	// without duplicating explicit roots or polluting `root_file_ids`.
+	for ap in cfg.extra_ambient_paths {
+		if len(ap) == 0 {
+			continue
+		}
+		norm_ap := _resolve_root_path(&p.arena, base_dir, ap)
+		_, _ = _enqueue_user_file(&pending_files, &user_path_to_idx, norm_ap, .Type_Def, _is_in_node_modules(norm_ap), allocator)
+	}
+	if cfg.discover_ambient_dts && using_os_fs && len(base_dir) > 0 {
+		disc_amb := program_discover_ambient_dts_in_dir(&p.arena, base_dir, allocator)
+		for ap in disc_amb {
+			_, _ = _enqueue_user_file(&pending_files, &user_path_to_idx, ap, .Type_Def, _is_in_node_modules(ap), allocator)
 		}
 	}
 

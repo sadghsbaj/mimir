@@ -350,11 +350,25 @@ _run_check_with_config :: proc(
 			return _emit_zero_files_ok(io_ctx.stdout, json_mode)
 		}
 
-		// If tsconfig is configured and exists, apply its Compiler_Options (paths, strict, jsx, etc.).
+		// If tsconfig is configured and exists, apply its Compiler_Options (paths, strict, jsx, etc.)
+		// and discover project ambient `.d.ts` files (`env.d.ts`, `global.d.ts`, etc.) so scoped
+		// checks (`mimir check <file>` / `mimir verify --changed`) resolve global types & ambient modules.
 		ts_arena: arena.Arena
 		ts_arena_inited := false
 		defer if ts_arena_inited {
 			arena.destroy(&ts_arena)
+		}
+
+		ws_ambient_files, wa_err := make([dynamic]string, 0, 8, allocator)
+		if wa_err != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		defer {
+			for p in ws_ambient_files {
+				delete(p, allocator)
+			}
+			delete(ws_ambient_files)
 		}
 
 		loaded_tsconfig_opts := false
@@ -371,17 +385,65 @@ _run_check_with_config :: proc(
 				_write_err_line(io_ctx.stderr, "error: tsconfig not found: '", ts_path, "'")
 				return .Usage_Or_Config
 			}
+			abs_ts_path, abs_err := os.get_absolute_path(ts_path, allocator)
+			if abs_err != nil {
+				_write_err_line(io_ctx.stderr, "error: failed to resolve absolute tsconfig path")
+				return .IO_Error
+			}
+			defer delete(abs_ts_path, allocator)
+
 			if arena.init(&ts_arena, arena.Arena_Options{
 				mode         = .Growing_VM,
 				reserve_size = 256 * mem.Kilobyte,
 			}) == nil {
 				ts_arena_inited = true
-				ts_res := tsconfig.load_tsconfig(&ts_arena, ts_path)
+				// Resolve solution-style referenced projects if present so scoped checks inherit
+				// concrete Compiler_Options AND all project ambient `.d.ts` files.
+				effective_ts_path := abs_ts_path
+				if proj_cfgs, _ := tsconfig.collect_project_tsconfigs(&ts_arena, abs_ts_path, nil, {}, allocator); len(proj_cfgs) > 0 {
+					effective_ts_path = proj_cfgs[0]
+				}
+				ts_res := tsconfig.load_tsconfig(&ts_arena, effective_ts_path)
 				load_cfg.options = ts_res.config.options
 				if len(ts_res.config.config_dir) > 0 {
 					load_cfg.base_dir = ts_res.config.config_dir
 				}
 				loaded_tsconfig_opts = true
+
+				load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
+					&ts_arena,
+					abs_ts_path,
+					{},
+					allocator,
+				)
+			}
+		} else {
+			// Workspace-walk mode: include project `.d.ts`/`.d.mts`/`.d.cts` files as ambient type defs.
+			cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+			skip_dirs := [1]string{cache_rel}
+			wres, werr := workspace.walk_workspace(workspace.Walk_Options{
+				root_dir          = cfg.project_root,
+				include           = cfg.workspace.include,
+				ignore            = cfg.workspace.ignore,
+				skip_rel_dirs     = skip_dirs[:],
+				respect_gitignore = cfg.workspace.respect_gitignore,
+			}, allocator)
+			if werr == .None {
+				defer workspace.walk_result_destroy(&wres)
+				for entry in wres.entries {
+					if entry.kind != .D_TS && !program.is_declaration_file_path(entry.abs_path) {
+						continue
+					}
+					if _, dup := seen[entry.abs_path]; dup {
+						continue
+					}
+					if cloned, c_err := strings.clone(entry.abs_path, allocator); c_err == .None {
+						if _, a_err := append(&ws_ambient_files, cloned); a_err != .None {
+							delete(cloned, allocator)
+						}
+					}
+				}
+				load_cfg.extra_ambient_paths = ws_ambient_files[:]
 			}
 		}
 		if !loaded_tsconfig_opts {
@@ -572,6 +634,16 @@ _run_check_with_config :: proc(
 
 	for d in raw_diags.items {
 		cur := d
+		// In scoped mode (`len(pos_paths) > 0`), suppress diagnostics originating from
+		// auto-discovered ambient `.d.ts` files (loaded as `.Type_Def`) unless explicitly requested.
+		if len(pos_paths) > 0 {
+			if meta_idx, ok := sid_to_meta[cur.source_id]; ok {
+				meta := prog.files[meta_idx]
+				if meta.kind == .Type_Def && meta.is_declaration_file {
+					continue
+				}
+			}
+		}
 		keep := true
 		if cfg.check.svelte {
 			cur, keep = svelte_check.svelte_remap_diag(prog, cur)

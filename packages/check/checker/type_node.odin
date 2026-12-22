@@ -138,8 +138,7 @@ get_type_from_type_node :: proc(
 		if n == nil {
 			return ct.TYPE_ERROR
 		}
-		elem := get_type_from_type_node(c, file_id, n.element_type)
-		return make_array_type(c, elem, false)
+		return _type_from_array_type(c, file_id, n, false)
 
 	case ^ast.Ts_Tuple_Type:
 		return _type_from_tuple_type(c, file_id, n, false)
@@ -318,6 +317,43 @@ _type_from_tuple_elem_raw :: proc(c: ^Checker, file_id: binder.File_Id, el: ast.
 }
 
 @(private = "file", require_results)
+_type_from_array_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	n: ^ast.Ts_Array_Type,
+	is_readonly: bool,
+) -> ct.Type_Id {
+	if n == nil {
+		return ct.TYPE_ERROR
+	}
+	if c.resolving_type_alias_depth > 0 && _type_node_refs_resolving_alias(c, file_id, n.element_type) {
+		_ensure_globals_cached(c)
+		target_sym := c.global_readonly_array_sym if is_readonly else c.global_array_sym
+		target_type := ct.TYPE_NONE
+		if target_sym != binder.SYMBOL_ID_NONE {
+			target_type = get_declared_type_of_symbol(c, target_sym)
+		} else {
+			target_type = _get_or_create_fallback_array_target(c, is_readonly)
+		}
+		arr_id, err := ct.make_deferred_type_reference(&c.store, target_type, 1)
+		if err != nil {
+			return ct.TYPE_ERROR
+		}
+		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+			type_id   = arr_id,
+			file_id   = file_id,
+			node      = n.id,
+			kind      = .Array_Type,
+			readonly  = is_readonly,
+			this_type = c.cur_this_type,
+		})
+		return arr_id
+	}
+	elem := get_type_from_type_node(c, file_id, n.element_type)
+	return make_array_type(c, elem, is_readonly)
+}
+
+@(private = "file", require_results)
 _type_from_tuple_type :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -331,6 +367,21 @@ _type_from_tuple_type :: proc(
 	if count == 0 {
 		t, _ := ct.make_tuple_type(&c.store, nil, nil, nil, is_readonly)
 		return t
+	}
+	if c.resolving_type_alias_depth > 0 && _type_node_refs_resolving_alias(c, file_id, n) {
+		tup_id, err := ct.make_deferred_tuple_shell(&c.store, is_readonly)
+		if err != nil {
+			return ct.TYPE_ERROR
+		}
+		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+			type_id   = tup_id,
+			file_id   = file_id,
+			node      = n.id,
+			kind      = .Tuple_Type,
+			readonly  = is_readonly,
+			this_type = c.cur_this_type,
+		})
+		return tup_id
 	}
 	elem_types, e1 := make([]ct.Type_Id, count, c.heap_alloc)
 	elem_flags, e2 := make([]ct.Tuple_Elem_Flags, count, c.heap_alloc)
@@ -419,6 +470,24 @@ _type_from_type_literal :: proc(
 	}
 	if len(n.members) == 0 {
 		return ct.TYPE_EMPTY_OBJECT
+	}
+
+	if c.resolving_type_alias_depth > 0 {
+		obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Base_Types_Resolved})
+		if err != nil {
+			return ct.TYPE_ERROR
+		}
+		obj := ct.store_object(&c.store, obj_id)
+		obj.decl = binder.Node_Ref{file = file_id, node = n.id}
+		obj.this_type = c.cur_this_type
+		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+			type_id   = obj_id,
+			file_id   = file_id,
+			node      = n.id,
+			kind      = .Type_Literal,
+			this_type = c.cur_this_type,
+		})
+		return obj_id
 	}
 
 	obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
@@ -649,6 +718,23 @@ _type_from_function_type :: proc(
 	if n == nil {
 		return ct.TYPE_ERROR
 	}
+	if c.resolving_type_alias_depth > 0 {
+		obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Base_Types_Resolved})
+		if err != nil {
+			return ct.TYPE_ERROR
+		}
+		obj := ct.store_object(&c.store, obj_id)
+		obj.decl = binder.Node_Ref{file = file_id, node = n.id}
+		obj.this_type = c.cur_this_type
+		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+			type_id   = obj_id,
+			file_id   = file_id,
+			node      = n.id,
+			kind      = .Function_Type,
+			this_type = c.cur_this_type,
+		})
+		return obj_id
+	}
 	sig_id := _build_signature_from_parts(
 		c,
 		file_id,
@@ -678,6 +764,23 @@ _type_from_constructor_type :: proc(
 ) -> ct.Type_Id {
 	if n == nil {
 		return ct.TYPE_ERROR
+	}
+	if c.resolving_type_alias_depth > 0 {
+		obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Base_Types_Resolved})
+		if err != nil {
+			return ct.TYPE_ERROR
+		}
+		obj := ct.store_object(&c.store, obj_id)
+		obj.decl = binder.Node_Ref{file = file_id, node = n.id}
+		obj.this_type = c.cur_this_type
+		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+			type_id   = obj_id,
+			file_id   = file_id,
+			node      = n.id,
+			kind      = .Constructor_Type,
+			this_type = c.cur_this_type,
+		})
+		return obj_id
 	}
 	sig_id := _build_signature_from_parts(
 		c,
@@ -924,6 +1027,21 @@ _type_from_type_reference :: proc(
 			delete(tparams, c.heap_alloc)
 		}
 
+		if c.resolving_type_alias_depth > 0 && ref.type_arguments != nil && _type_args_ref_resolving_alias(c, file_id, ref.type_arguments) {
+			ref_id, r_err := ct.make_deferred_type_reference(&c.store, base_type, len(tparams))
+			if r_err != nil {
+				return ct.TYPE_ERROR
+			}
+			_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+				type_id   = ref_id,
+				file_id   = file_id,
+				node      = ref.id,
+				kind      = .Type_Ref_Args,
+				this_type = c.cur_this_type,
+			})
+			return ref_id
+		}
+
 		args_stack: [8]ct.Type_Id = ---
 		args, args_heap, ok := _resolve_and_check_type_args_buf(c, file_id, ref.span, tparams, ref.type_arguments, args_stack[:])
 		defer if args_heap {
@@ -1083,6 +1201,30 @@ _instantiate_type_alias_ref :: proc(
 		delete(tparams, c.heap_alloc)
 	}
 
+	// Defer generic object/mapped type alias instantiation (e.g. `Record<string, Json>`, `Box<Tree>`)
+	// when its type arguments reference an actively-resolving recursive alias (while still catching
+	// direct cycles through identity aliases like `type Id<T> = T; type A = Id<A>`!).
+	if c.resolving_type_alias_depth > 0 &&
+		int(sym.id) < len(c.resolving_declared) && !c.resolving_declared[sym.id] &&
+		ref.type_arguments != nil && _type_args_ref_resolving_alias(c, file_id, ref.type_arguments) {
+		body_preview := get_declared_type_of_symbol(c, sym.id)
+		bk := ct.store_kind(&c.store, body_preview)
+		if bk == .Mapped || bk == .Object {
+			obj_id, o_err := ct.make_object_type(&c.store, {.Anonymous, .Base_Types_Resolved})
+			if o_err != nil {
+				return ct.TYPE_ERROR
+			}
+			_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+				type_id   = obj_id,
+				file_id   = file_id,
+				node      = ref.id,
+				kind      = .Generic_Alias_Obj,
+				this_type = c.cur_this_type,
+			})
+			return obj_id
+		}
+	}
+
 	args_stack: [8]ct.Type_Id = ---
 	args, args_heap, ok := _resolve_and_check_type_args_buf(c, file_id, ref.span, tparams, ref.type_arguments, args_stack[:])
 	defer if args_heap {
@@ -1101,6 +1243,19 @@ _instantiate_type_alias_ref :: proc(
 	defer c.instantiation_depth -= 1
 
 	body_t := get_declared_type_of_symbol(c, sym.id)
+	// Identity instantiation (`Tree<T>` inside `type Tree<T> = ...`): return `body_t` directly!
+	all_identity := len(args) == len(tparams)
+	if all_identity {
+		for i in 0 ..< len(tparams) {
+			if args[i] != tparams[i] {
+				all_identity = false
+				break
+			}
+		}
+	}
+	if all_identity {
+		return body_t
+	}
 	mapper, _ := ct.make_array_mapper(&c.store, tparams, args)
 	return instantiate_type(c, body_t, mapper)
 }
@@ -1307,8 +1462,7 @@ _type_from_type_operator :: proc(
 		return get_index_type_of(c, target)
 	case .Readonly:
 		if arr, is_arr := n.type_annotation.(^ast.Ts_Array_Type); is_arr && arr != nil {
-			elem := get_type_from_type_node(c, file_id, arr.element_type)
-			return make_array_type(c, elem, true)
+			return _type_from_array_type(c, file_id, arr, true)
 		}
 		if tup, is_tup := n.type_annotation.(^ast.Ts_Tuple_Type); is_tup && tup != nil {
 			return _type_from_tuple_type(c, file_id, tup, true)
@@ -2272,6 +2426,14 @@ _instantiate_object_type :: proc(
 	if type_id == ct.TYPE_EMPTY_OBJECT {
 		return type_id
 	}
+	if !could_contain_type_variables(c, type_id) {
+		return type_id
+	}
+	for entry in c.instantiating_objects {
+		if entry.src == type_id && entry.mapper == mapper_id {
+			return entry.dst
+		}
+	}
 
 	ensure_object_members_resolved(c, type_id)
 	obj = ct.store_object(&c.store, type_id)
@@ -2312,6 +2474,9 @@ _instantiate_object_type :: proc(
 	if err != nil {
 		return type_id
 	}
+
+	_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = new_id})
+	defer _ = pop(&c.instantiating_objects)
 
 	for p in props_snap {
 		np := p
@@ -2496,4 +2661,381 @@ _node_symbol :: #force_inline proc "contextless" (
 		return binder.SYMBOL_ID_NONE
 	}
 	return binder.get_canonical_symbol(c.pb, f.node_symbol[node_id])
+}
+
+// =============================================================================
+// Deferred Recursive Type Alias Resolution
+// =============================================================================
+
+@(private = "file", require_results)
+_type_args_ref_resolving_alias :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	ta: ^ast.Ts_Type_Parameter_Instantiation,
+	depth: int = 0,
+) -> bool {
+	if ta == nil {
+		return false
+	}
+	for p in ta.params {
+		if _type_node_refs_resolving_alias(c, file_id, p, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_tuple_elem_refs_resolving_alias :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	el: ast.Ts_Tuple_Elem,
+	depth: int,
+) -> bool {
+	if v, is_opt := el.(^ast.Ts_Optional_Type); is_opt {
+		return v != nil && _type_node_refs_resolving_alias(c, file_id, v.type_annotation, depth + 1)
+	}
+	if v, is_rest := el.(^ast.Ts_Rest_Type); is_rest {
+		return v != nil && _type_node_refs_resolving_alias(c, file_id, v.type_annotation, depth + 1)
+	}
+	if v, is_named := el.(^ast.Ts_Named_Tuple_Member); is_named {
+		return v != nil && _tuple_elem_refs_resolving_alias(c, file_id, v.element_type, depth + 1)
+	}
+	if ty, ok := ast.ts_tuple_elem_as_type(el); ok {
+		return _type_node_refs_resolving_alias(c, file_id, ty, depth + 1)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_node_refs_resolving_alias :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	tn: ast.Ts_Type,
+	depth: int = 0,
+) -> bool {
+	if tn == nil || depth >= 32 {
+		return false
+	}
+	#partial switch n in tn {
+	case ^ast.Ts_Type_Reference:
+		if n == nil {
+			return false
+		}
+		if sym_id, found := _resolve_type_name(c, file_id, n.id, ast.ts_type_ref_name(n)); found && sym_id != binder.SYMBOL_ID_NONE {
+			if resolved, r_ok := _resolve_alias(c, sym_id); r_ok {
+				sym_id = resolved
+			}
+			sym_id = binder.get_canonical_symbol(c.pb, sym_id)
+			if int(sym_id) < len(c.resolving_declared) && c.resolving_declared[sym_id] {
+				return true
+			}
+		}
+		return _type_args_ref_resolving_alias(c, file_id, n.type_arguments, depth + 1)
+
+	case ^ast.Ts_Parenthesized_Type:
+		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1)
+
+	case ^ast.Ts_Array_Type:
+		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.element_type, depth + 1)
+
+	case ^ast.Ts_Type_Operator:
+		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1)
+
+	case ^ast.Ts_Union_Type:
+		if n == nil {
+			return false
+		}
+		for t in n.types {
+			if _type_node_refs_resolving_alias(c, file_id, t, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^ast.Ts_Intersection_Type:
+		if n == nil {
+			return false
+		}
+		for t in n.types {
+			if _type_node_refs_resolving_alias(c, file_id, t, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^ast.Ts_Tuple_Type:
+		if n == nil {
+			return false
+		}
+		for el in n.element_types {
+			if _tuple_elem_refs_resolving_alias(c, file_id, el, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^ast.Ts_Indexed_Access_Type:
+		if n == nil {
+			return false
+		}
+		return _type_node_refs_resolving_alias(c, file_id, n.object_type, depth + 1) ||
+			_type_node_refs_resolving_alias(c, file_id, n.index_type, depth + 1)
+
+	case ^ast.Ts_Conditional_Type:
+		if n == nil {
+			return false
+		}
+		return _type_node_refs_resolving_alias(c, file_id, n.check_type, depth + 1) ||
+			_type_node_refs_resolving_alias(c, file_id, n.extends_type, depth + 1) ||
+			_type_node_refs_resolving_alias(c, file_id, n.true_type, depth + 1) ||
+			_type_node_refs_resolving_alias(c, file_id, n.false_type, depth + 1)
+
+	case ^ast.Ts_Mapped_Type:
+		if n == nil {
+			return false
+		}
+		if n.type_parameter != nil && _type_node_refs_resolving_alias(c, file_id, n.type_parameter.constraint, depth + 1) {
+			return true
+		}
+		return _type_node_refs_resolving_alias(c, file_id, n.name_type, depth + 1) ||
+			_type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1)
+
+	case ^ast.Jsdoc_Nullable_Type:
+		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1)
+
+	case ^ast.Jsdoc_Non_Nullable_Type:
+		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1)
+	}
+	return false
+}
+
+@(private = "file")
+_populate_deferred_tuple_from_ast :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	tup_id: ct.Type_Id,
+	n: ^ast.Ts_Tuple_Type,
+) {
+	if n == nil || len(n.element_types) == 0 {
+		return
+	}
+	count := len(n.element_types)
+	elem_types, e1 := make([]ct.Type_Id, count, c.heap_alloc)
+	elem_flags, e2 := make([]ct.Tuple_Elem_Flags, count, c.heap_alloc)
+	elem_names, e3 := make([]str.Atom, count, c.heap_alloc)
+	if e1 != nil || e2 != nil || e3 != nil {
+		delete(elem_types, c.heap_alloc)
+		delete(elem_flags, c.heap_alloc)
+		delete(elem_names, c.heap_alloc)
+		return
+	}
+	defer {
+		delete(elem_types, c.heap_alloc)
+		delete(elem_flags, c.heap_alloc)
+		delete(elem_names, c.heap_alloc)
+	}
+
+	has_names := false
+	for raw_el, i in n.element_types {
+		elem_names[i] = str.ATOM_NONE
+		flags := ct.Tuple_Elem_Flags{.Required}
+		et: ct.Type_Id = ct.TYPE_ERROR
+
+		if el, is_opt := raw_el.(^ast.Ts_Optional_Type); is_opt {
+			flags = {.Optional}
+			if el != nil {
+				et = get_type_from_type_node(c, file_id, el.type_annotation)
+			}
+		} else if el, is_rest := raw_el.(^ast.Ts_Rest_Type); is_rest {
+			if el != nil {
+				inner := get_type_from_type_node(c, file_id, el.type_annotation)
+				if arr_el, _, is_arr := get_array_element_type(c, inner); is_arr {
+					flags = {.Rest}
+					et = arr_el
+				} else {
+					flags = {.Variadic}
+					et = inner
+				}
+			}
+		} else if named, is_named := raw_el.(^ast.Ts_Named_Tuple_Member); is_named && named != nil {
+			if named.label != nil {
+				elem_names[i] = intern_str(c, named.label.name)
+				has_names = true
+			}
+			if sub, is_sub_rest := named.element_type.(^ast.Ts_Rest_Type); is_sub_rest {
+				if sub != nil {
+					inner := get_type_from_type_node(c, file_id, sub.type_annotation)
+					if arr_el, _, is_arr := get_array_element_type(c, inner); is_arr {
+						flags = {.Rest}
+						et = arr_el
+					} else {
+						flags = {.Variadic}
+						et = inner
+					}
+				}
+			} else if sub, is_sub_opt := named.element_type.(^ast.Ts_Optional_Type); is_sub_opt {
+				flags = {.Optional}
+				if sub != nil {
+					et = get_type_from_type_node(c, file_id, sub.type_annotation)
+				}
+			} else if sub_ty, sub_ok := ast.ts_tuple_elem_as_type(named.element_type); sub_ok {
+				if named.optional {
+					flags = {.Optional}
+				}
+				et = get_type_from_type_node(c, file_id, sub_ty)
+			}
+		} else if ty, ty_ok := ast.ts_tuple_elem_as_type(raw_el); ty_ok {
+			et = get_type_from_type_node(c, file_id, ty)
+		}
+
+		elem_types[i] = et
+		elem_flags[i] = flags
+	}
+
+	names_arg := elem_names if has_names else nil
+	_ = ct.populate_deferred_tuple_shell(&c.store, tup_id, elem_types, elem_flags, names_arg)
+}
+
+@(private = "package")
+_drain_pending_deferred_types :: proc(c: ^Checker) {
+	for len(c.pending_deferred_types) > 0 {
+		batch, err := make([]Pending_Deferred_Type, len(c.pending_deferred_types), c.heap_alloc)
+		if err != nil {
+			clear(&c.pending_deferred_types)
+			return
+		}
+		copy(batch, c.pending_deferred_types[:])
+		clear(&c.pending_deferred_types)
+
+		for entry in batch {
+			save_this := c.cur_this_type
+			if entry.this_type != ct.TYPE_NONE {
+				c.cur_this_type = entry.this_type
+			}
+			save_diags := c.diags
+			if _should_suppress_diags_for_file(c, entry.file_id) {
+				c.diags = nil
+			}
+
+			switch entry.kind {
+			case .Type_Literal, .Function_Type, .Constructor_Type:
+				ensure_object_members_resolved(c, entry.type_id)
+
+			case .Array_Type:
+				if f := binder.get_file(c.pb, entry.file_id); f != nil && int(entry.node) < len(f.nodes) {
+					if arr_node, ok := f.nodes[entry.node].(^ast.Ts_Array_Type); ok && arr_node != nil {
+						elem := get_type_from_type_node(c, entry.file_id, arr_node.element_type)
+						if obj := ct.store_object(&c.store, entry.type_id); obj != nil && len(obj.type_args) == 1 {
+							obj.type_args[0] = elem
+						}
+					}
+				}
+
+			case .Tuple_Type:
+				if f := binder.get_file(c.pb, entry.file_id); f != nil && int(entry.node) < len(f.nodes) {
+					if tup_node, ok := f.nodes[entry.node].(^ast.Ts_Tuple_Type); ok && tup_node != nil {
+						_populate_deferred_tuple_from_ast(c, entry.file_id, entry.type_id, tup_node)
+					}
+				}
+
+			case .Type_Ref_Args:
+				if f := binder.get_file(c.pb, entry.file_id); f != nil && int(entry.node) < len(f.nodes) {
+					if ref, ok := f.nodes[entry.node].(^ast.Ts_Type_Reference); ok && ref != nil {
+						obj := ct.store_object(&c.store, entry.type_id)
+						if obj != nil && obj.target != ct.TYPE_NONE {
+							target := obj.target
+							base_obj := ct.store_object(&c.store, target)
+							if base_obj != nil && len(base_obj.type_params) > 0 {
+								tp_stack: [8]ct.Type_Id = ---
+								tparams, tp_heap := _stack_or_heap_copy(base_obj.type_params, tp_stack[:], c.heap_alloc)
+								args_stack: [8]ct.Type_Id = ---
+								args, args_heap, ta_ok := _resolve_and_check_type_args_buf(c, entry.file_id, ref.span, tparams, ref.type_arguments, args_stack[:])
+								if ta_ok {
+									if dst_obj := ct.store_object(&c.store, entry.type_id); dst_obj != nil && len(dst_obj.type_args) == len(args) {
+										copy(dst_obj.type_args, args)
+									}
+								}
+								if args_heap {
+									delete(args, c.heap_alloc)
+								}
+								if tp_heap {
+									delete(tparams, c.heap_alloc)
+								}
+							}
+						}
+					}
+				}
+
+			case .Generic_Alias_Obj:
+				if f := binder.get_file(c.pb, entry.file_id); f != nil && int(entry.node) < len(f.nodes) {
+					if ref, ok := f.nodes[entry.node].(^ast.Ts_Type_Reference); ok && ref != nil {
+						resolved := _type_from_type_reference(c, entry.file_id, ref)
+						if ct.store_kind(&c.store, resolved) == .Mapped {
+							resolved = resolve_mapped_type(c, resolved)
+						}
+						if ct.store_kind(&c.store, resolved) == .Object {
+							ensure_object_members_resolved(c, resolved)
+							if src_obj := ct.store_object(&c.store, resolved); src_obj != nil {
+								props_stack: [16]ct.Prop_Info = ---
+								props_snap, props_heap := _stack_or_heap_copy(src_obj.props[:], props_stack[:], c.heap_alloc)
+								calls_stack: [8]ct.Sig_Id = ---
+								calls_snap, calls_heap := _stack_or_heap_copy(src_obj.call_sigs[:], calls_stack[:], c.heap_alloc)
+								ctors_stack: [8]ct.Sig_Id = ---
+								ctors_snap, ctors_heap := _stack_or_heap_copy(src_obj.construct_sigs[:], ctors_stack[:], c.heap_alloc)
+								idx_stack: [4]ct.Index_Info = ---
+								idx_snap, idx_heap := _stack_or_heap_copy(src_obj.index_infos[:], idx_stack[:], c.heap_alloc)
+
+								for p in props_snap {
+									_ = ct.object_add_prop(ct.store_object(&c.store, entry.type_id), p, c.store.alloc)
+								}
+								if len(calls_snap) > 0 {
+									dst := ct.store_object(&c.store, entry.type_id)
+									dst.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
+									for s in calls_snap {
+										_, _ = append(&dst.call_sigs, s)
+									}
+								}
+								if len(ctors_snap) > 0 {
+									dst := ct.store_object(&c.store, entry.type_id)
+									dst.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
+									for s in ctors_snap {
+										_, _ = append(&dst.construct_sigs, s)
+									}
+								}
+								if len(idx_snap) > 0 {
+									dst := ct.store_object(&c.store, entry.type_id)
+									dst.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
+									for ii in idx_snap {
+										_, _ = append(&dst.index_infos, ii)
+									}
+								}
+
+								if props_heap {
+									delete(props_snap, c.heap_alloc)
+								}
+								if calls_heap {
+									delete(calls_snap, c.heap_alloc)
+								}
+								if ctors_heap {
+									delete(ctors_snap, c.heap_alloc)
+								}
+								if idx_heap {
+									delete(idx_snap, c.heap_alloc)
+								}
+							}
+						}
+						if dh := ct.store_header(&c.store, entry.type_id); dh != nil {
+							dh.object_flags += {.Members_Resolved}
+						}
+					}
+				}
+			}
+
+			c.diags = save_diags
+			c.cur_this_type = save_this
+		}
+
+		delete(batch, c.heap_alloc)
+	}
 }
