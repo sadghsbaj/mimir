@@ -30,6 +30,20 @@ format_report_text :: proc(res: ^Run_Result, allocator: mem.Allocator) -> string
 	if len(res.error_code) > 0 || len(res.error_detail) > 0 {
 		fmt.sbprintf(&b, "  error code=%s msg=%q\n", res.error_code, res.error_detail)
 	}
+	if len(res.failure_screenshot) > 0 {
+		fmt.sbprintf(&b, "  failure_screenshot=%s\n", res.failure_screenshot)
+	}
+	if len(res.failure_snapshot) > 0 {
+		strings.write_string(&b, "  failure_snapshot:\n")
+		lines := strings.split(res.failure_snapshot, "\n", allocator)
+		limit := min(len(lines), 30)
+		for i in 0 ..< limit {
+			if len(lines[i]) > 0 {
+				fmt.sbprintf(&b, "    %s\n", lines[i])
+			}
+		}
+		delete(lines, allocator)
+	}
 	if len(res.failure_recording) > 0 {
 		fmt.sbprintf(&b, "  failure_recording=%s\n", res.failure_recording)
 	}
@@ -172,6 +186,12 @@ format_report_jsonl :: proc(res: ^Run_Result, allocator: mem.Allocator) -> strin
 	}
 	if len(res.error_detail) > 0 {
 		cdp.jw_kv_string(&w, "error", res.error_detail)
+	}
+	if len(res.failure_screenshot) > 0 {
+		cdp.jw_kv_string(&w, "failure_screenshot", res.failure_screenshot)
+	}
+	if len(res.failure_snapshot) > 0 {
+		cdp.jw_kv_string(&w, "failure_snapshot", res.failure_snapshot)
 	}
 	if len(res.failure_recording) > 0 {
 		cdp.jw_kv_string(&w, "failure_recording", res.failure_recording)

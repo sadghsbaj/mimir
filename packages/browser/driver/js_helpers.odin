@@ -492,6 +492,10 @@ JS_HIT_NODE_MATCHES_FN :: `function(hitNode) {
 		if (cur === target) return true;
 		if (target.contains && target.contains(cur)) return true;
 		if (cur.tagName === "LABEL" && cur.control === target) return true;
+		if (cur.nodeType === 1 && cur.closest) {
+			var lbl = cur.closest("label");
+			if (lbl && lbl.control === target) return true;
+		}
 		if (cur.parentNode) {
 			cur = cur.parentNode;
 		} else if (cur.host) {
@@ -499,6 +503,78 @@ JS_HIT_NODE_MATCHES_FN :: `function(hitNode) {
 		} else {
 			break;
 		}
+	}
+	return false;
+}`
+
+// Pseudo-element / unresolvable CDP hit-test fallback: walks from the top document down through
+// open shadow roots and same-origin iframes via `elementFromPoint(topX, topY)` (which returns
+// the originating DOM Element rather than ::before/::after pseudo-elements) while STILL strictly
+// rejecting any real occluding element (modal overlays, sticky headers, sibling overlays).
+JS_ELEMENT_FROM_POINT_MATCHES_FN :: `function(topX, topY) {
+	var target = this;
+	if (!target || !target.isConnected) return false;
+	function matchesTarget(hit) {
+		var cur = hit;
+		var guard = 0;
+		while (cur && guard < 128) {
+			guard++;
+			if (cur === target) return true;
+			if (target.contains && target.contains(cur)) return true;
+			if (cur.tagName === "LABEL" && cur.control === target) return true;
+			if (cur.nodeType === 1 && cur.closest) {
+				var lbl = cur.closest("label");
+				if (lbl && lbl.control === target) return true;
+			}
+			if (cur.parentNode) {
+				cur = cur.parentNode;
+			} else if (cur.host) {
+				cur = cur.host;
+			} else {
+				break;
+			}
+		}
+		return false;
+	}
+	var topDoc = null;
+	try { topDoc = window.top && window.top.document; } catch (e) {}
+	var curRoot = topDoc || target.ownerDocument || document;
+	var px = topX;
+	var py = topY;
+	if (!topDoc && target.ownerDocument && target.ownerDocument !== document) {
+		var r = target.getBoundingClientRect();
+		px = r.left + r.width / 2;
+		py = r.top + r.height / 2;
+	}
+	for (var depth = 0; depth < 32; depth++) {
+		if (!curRoot || !curRoot.elementFromPoint) return false;
+		var hit = curRoot.elementFromPoint(px, py);
+		if (!hit) return false;
+		if (matchesTarget(hit)) return true;
+		if (hit.shadowRoot && hit.shadowRoot !== curRoot && hit.shadowRoot.elementFromPoint) {
+			curRoot = hit.shadowRoot;
+			continue;
+		}
+		if (hit.tagName === "IFRAME") {
+			try {
+				if (hit.contentDocument) {
+					var fr = hit.getBoundingClientRect();
+					var fwin = (hit.ownerDocument && hit.ownerDocument.defaultView) || window;
+					var fcs = fwin.getComputedStyle(hit);
+					var bl = parseFloat(fcs.borderLeftWidth) || 0;
+					var bt = parseFloat(fcs.borderTopWidth) || 0;
+					var pl = parseFloat(fcs.paddingLeft) || 0;
+					var pt = parseFloat(fcs.paddingTop) || 0;
+					px -= (fr.left + bl + pl);
+					py -= (fr.top + bt + pt);
+					curRoot = hit.contentDocument;
+					continue;
+				}
+			} catch (e) {
+				return false;
+			}
+		}
+		return false;
 	}
 	return false;
 }`
@@ -559,24 +635,26 @@ JS_SET_SPECIAL_VALUE_FN :: `function(val) {
 }`
 
 // Select a non-disabled option on a <select> element by value or visible label.
+// Returns "ok", "disabled", "not_select", or "not_found".
 JS_SELECT_OPTION_FN :: `function(targetVal) {
 	var el = this;
-	if (!el || (el.tagName || "").toLowerCase() !== "select") return false;
-	var found = false;
+	if (!el || (el.tagName || "").toLowerCase() !== "select") return "not_select";
+	var matchedDisabled = false;
 	for (var i = 0; i < el.options.length; i++) {
 		var opt = el.options[i];
-		if (opt.disabled) continue;
 		if (opt.value === targetVal || opt.text.trim() === targetVal) {
+			var optDisabled = Boolean(opt.disabled || (opt.closest && opt.closest("optgroup[disabled]")));
+			if (optDisabled) {
+				matchedDisabled = true;
+				continue;
+			}
 			el.selectedIndex = i;
-			found = true;
-			break;
+			el.dispatchEvent(new Event("input", { bubbles: true }));
+			el.dispatchEvent(new Event("change", { bubbles: true }));
+			return "ok";
 		}
 	}
-	if (found) {
-		el.dispatchEvent(new Event("input", { bubbles: true }));
-		el.dispatchEvent(new Event("change", { bubbles: true }));
-	}
-	return found;
+	return matchedDisabled ? "disabled" : "not_found";
 }`
 
 // Read element state for expect assertions (text, value, visible, checked, enabled, attr).

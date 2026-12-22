@@ -2,6 +2,7 @@
 package browser_driver
 
 import "core:encoding/base64"
+import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -398,11 +399,18 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 	if len(rule.body_file) > 0 {
 		p, perr := confine_path_to_workspace(s.workspace_root, rule.body_file, s.allocator)
 		if perr != .None {
+			if perr == .Path_Escape {
+				msg := fmt.aprintf("mock body_file %q escapes workspace root", rule.body_file, allocator = s.allocator)
+				set_session_error(s, msg)
+				delete(msg, s.allocator)
+			}
 			return perr
 		}
 		if !os.is_file(p) {
 			delete(p, s.allocator)
-			set_session_error(s, "mock body_file does not exist")
+			msg := fmt.aprintf("mock body_file %q does not exist", rule.body_file, allocator = s.allocator)
+			set_session_error(s, msg)
+			delete(msg, s.allocator)
 			return .IO_Error
 		}
 		confined_file = p

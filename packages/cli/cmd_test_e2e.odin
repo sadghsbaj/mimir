@@ -428,7 +428,7 @@ _cmd_test_e2e :: proc(
 	if b_err != .None {
 		_write_err_line(io_ctx.stderr, "E[", driver.driver_error_code(b_err), "] failed to launch Chrome: ", launch_detail)
 		delete(launch_detail, allocator)
-		return .Usage_Or_Config
+		return .Usage_Or_Config if b_err == .Browser_Not_Found else .Diag_Error
 	}
 	delete(launch_detail, allocator)
 	defer driver.browser_close(br)
@@ -465,7 +465,7 @@ _cmd_test_e2e :: proc(
 						rel_detail,
 					)
 					delete(rel_detail, allocator)
-					return .Diag_Error
+					return .Usage_Or_Config if rel_err == .Browser_Not_Found else .Diag_Error
 				}
 				delete(rel_detail, allocator)
 				br = relaunched

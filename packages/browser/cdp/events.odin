@@ -327,6 +327,66 @@ session_console_snapshot :: proc(
 			level        = lvl,
 			text         = txt,
 			timestamp_ms = src.timestamp_ms,
+			seq          = src.seq,
+		}
+	}
+	return out
+}
+
+// Read monotonic push sequence counters for console, exception, and network rings in O(1).
+@(require_results)
+session_telemetry_seqs :: proc(
+	c: ^Client,
+	session_id: string,
+) -> (
+	console_seq: u64,
+	exception_seq: u64,
+	network_seq: u64,
+) {
+	tel := session_telemetry_acquire(c, session_id, false)
+	if tel == nil {
+		return 0, 0, 0
+	}
+	defer session_telemetry_release(c, tel)
+	sync.mutex_lock(&tel.mu)
+	defer sync.mutex_unlock(&tel.mu)
+	return tel.console_seq, tel.exception_seq, tel.network_seq
+}
+
+// O(1) wrap-safe delta query returning all retained console entries pushed after `since_seq`.
+@(require_results)
+session_telemetry_console_since :: proc(
+	c: ^Client,
+	session_id: string,
+	since_seq: u64,
+	allocator: mem.Allocator,
+) -> []Console_Entry {
+	tel := session_telemetry_acquire(c, session_id, false)
+	if tel == nil {
+		return nil
+	}
+	defer session_telemetry_release(c, tel)
+	sync.mutex_lock(&tel.mu)
+	defer sync.mutex_unlock(&tel.mu)
+	if tel.console_count == 0 || since_seq >= tel.console_seq {
+		return nil
+	}
+	delta := tel.console_seq - since_seq
+	take := int(min(delta, u64(tel.console_count)))
+	out, err := make([]Console_Entry, take, allocator)
+	if err != .None {
+		return nil
+	}
+	start := (tel.console_head - take + CONSOLE_RING_CAP) % CONSOLE_RING_CAP
+	for i in 0 ..< take {
+		src := tel.console_ring[(start + i) % CONSOLE_RING_CAP]
+		lvl, _ := strings.clone(src.level, allocator)
+		txt, _ := strings.clone(src.text, allocator)
+		out[i] = Console_Entry{
+			level        = lvl,
+			text         = txt,
+			timestamp_ms = src.timestamp_ms,
+			seq          = src.seq,
 		}
 	}
 	return out
@@ -378,6 +438,53 @@ session_network_snapshot :: proc(
 			error_text    = et,
 			status        = src.status,
 			failed        = src.failed,
+			seq           = src.seq,
+		}
+	}
+	return out
+}
+
+// O(1) wrap-safe delta query returning all retained network entries pushed after `since_seq`.
+@(require_results)
+session_telemetry_network_since :: proc(
+	c: ^Client,
+	session_id: string,
+	since_seq: u64,
+	allocator: mem.Allocator,
+) -> []Network_Entry {
+	tel := session_telemetry_acquire(c, session_id, false)
+	if tel == nil {
+		return nil
+	}
+	defer session_telemetry_release(c, tel)
+	sync.mutex_lock(&tel.mu)
+	defer sync.mutex_unlock(&tel.mu)
+	if tel.network_count == 0 || since_seq >= tel.network_seq {
+		return nil
+	}
+	delta := tel.network_seq - since_seq
+	take := int(min(delta, u64(tel.network_count)))
+	out, err := make([]Network_Entry, take, allocator)
+	if err != .None {
+		return nil
+	}
+	start := (tel.network_head - take + NETWORK_RING_CAP) % NETWORK_RING_CAP
+	for i in 0 ..< take {
+		src := tel.network_ring[(start + i) % NETWORK_RING_CAP]
+		rid, _ := strings.clone(src.request_id, allocator)
+		mth, _ := strings.clone(src.method, allocator)
+		u, _ := strings.clone(src.url, allocator)
+		rt, _ := strings.clone(src.resource_type, allocator)
+		et, _ := strings.clone(src.error_text, allocator)
+		out[i] = Network_Entry{
+			request_id    = rid,
+			method        = mth,
+			url           = u,
+			resource_type = rt,
+			error_text    = et,
+			status        = src.status,
+			failed        = src.failed,
+			seq           = src.seq,
 		}
 	}
 	return out
@@ -474,6 +581,47 @@ session_exception_snapshot :: proc(
 			url    = u,
 			line   = src.line,
 			column = src.column,
+			seq    = src.seq,
+		}
+	}
+	return out
+}
+
+// O(1) wrap-safe delta query returning all retained exception entries pushed after `since_seq`.
+@(require_results)
+session_telemetry_exceptions_since :: proc(
+	c: ^Client,
+	session_id: string,
+	since_seq: u64,
+	allocator: mem.Allocator,
+) -> []Exception_Entry {
+	tel := session_telemetry_acquire(c, session_id, false)
+	if tel == nil {
+		return nil
+	}
+	defer session_telemetry_release(c, tel)
+	sync.mutex_lock(&tel.mu)
+	defer sync.mutex_unlock(&tel.mu)
+	if tel.exception_count == 0 || since_seq >= tel.exception_seq {
+		return nil
+	}
+	delta := tel.exception_seq - since_seq
+	take := int(min(delta, u64(tel.exception_count)))
+	out, err := make([]Exception_Entry, take, allocator)
+	if err != .None {
+		return nil
+	}
+	start := (tel.exception_head - take + EXCEPTION_RING_CAP) % EXCEPTION_RING_CAP
+	for i in 0 ..< take {
+		src := tel.exception_ring[(start + i) % EXCEPTION_RING_CAP]
+		txt, _ := strings.clone(src.text, allocator)
+		u, _ := strings.clone(src.url, allocator)
+		out[i] = Exception_Entry{
+			text   = txt,
+			url    = u,
+			line   = src.line,
+			column = src.column,
+			seq    = src.seq,
 		}
 	}
 	return out
@@ -501,10 +649,12 @@ push_console :: proc(tel: ^Session_Telemetry, level, text: string, ts: f64) {
 	}
 	lvl, _ := strings.clone(level, tel.allocator)
 	txt, _ := strings.clone(text, tel.allocator)
+	tel.console_seq += 1
 	tel.console_ring[slot] = Console_Entry{
 		level        = lvl,
 		text         = txt,
 		timestamp_ms = ts,
+		seq          = tel.console_seq,
 	}
 	tel.console_head = (slot + 1) % CONSOLE_RING_CAP
 }
@@ -523,11 +673,13 @@ push_exception :: proc(tel: ^Session_Telemetry, text, url: string, line, col: i6
 	}
 	txt, _ := strings.clone(text, tel.allocator)
 	u, _ := strings.clone(url, tel.allocator)
+	tel.exception_seq += 1
 	tel.exception_ring[slot] = Exception_Entry{
 		text   = txt,
 		url    = u,
 		line   = line,
 		column = col,
+		seq    = tel.exception_seq,
 	}
 	tel.exception_head = (slot + 1) % EXCEPTION_RING_CAP
 }
@@ -801,11 +953,13 @@ handle_cdp_event :: proc(
 		mth_c, _ := strings.clone(req_method, tel.allocator)
 		url_c, _ := strings.clone(url, tel.allocator)
 		rt_c, _ := strings.clone(res_type, tel.allocator)
+		tel.network_seq += 1
 		tel.network_ring[slot] = Network_Entry{
 			request_id    = rid_c,
 			method        = mth_c,
 			url           = url_c,
 			resource_type = rt_c,
+			seq           = tel.network_seq,
 		}
 		tel.network_head = (slot + 1) % NETWORK_RING_CAP
 

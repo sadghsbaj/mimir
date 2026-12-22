@@ -23,6 +23,224 @@ import config "../config"
 import json "../json"
 
 // =============================================================================
+// JSONL Error & Config Helpers for `mimir browser`
+// =============================================================================
+
+@(private = "file", require_results)
+_args_has_json_flag :: proc(args: []string) -> bool {
+	for arg in args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--json" {
+			return true
+		}
+	}
+	return false
+}
+
+// Extract an `X94xx` diagnostic code from a formatted `E[X94xx] ...` message when present.
+@(private = "file", require_results)
+_extract_diag_code :: proc(msg: string, fallback: string) -> string {
+	if len(msg) >= 8 && msg[0] == 'E' && msg[1] == '[' && msg[7] == ']' {
+		return msg[2:7]
+	}
+	if idx := strings.index(msg, "E[X"); idx >= 0 && idx + 8 <= len(msg) && msg[idx + 7] == ']' {
+		return msg[idx + 2:idx + 7]
+	}
+	return fallback
+}
+
+// Emit a structured RFC 8259 JSONL error on `stdout` when `--json` is active,
+// or a concise human diagnostic on `stderr` otherwise.
+@(private = "file")
+_emit_browser_error :: proc(
+	io_ctx: Run_IO,
+	json_mode: bool,
+	code: string,
+	msg: string,
+	session_name: string = "",
+	allocator: mem.Allocator = {},
+) {
+	if json_mode && allocator.procedure != nil {
+		jw: cdp.JSON_Writer
+		if cdp.jw_init(&jw, 160 + len(msg), allocator) == .None {
+			defer cdp.jw_destroy(&jw)
+			cdp.jw_begin_object(&jw)
+			cdp.jw_kv_string(&jw, "type", "browser_error")
+			cdp.jw_kv_bool(&jw, "ok", false)
+			if len(code) > 0 {
+				cdp.jw_kv_string(&jw, "code", code)
+			}
+			if len(session_name) > 0 {
+				cdp.jw_kv_string(&jw, "session", session_name)
+			}
+			cdp.jw_kv_string(&jw, "error", msg)
+			cdp.jw_end_object(&jw)
+			if cdp.jw_ok(&jw) {
+				_ = _write_str(io_ctx.stdout, cdp.jw_string(&jw))
+				_ = _write_str(io_ctx.stdout, "\n")
+				return
+			}
+		}
+	}
+	if len(code) > 0 && !strings.has_prefix(msg, "E[") && !strings.has_prefix(msg, "error") {
+		_write_err_line(io_ctx.stderr, "error [", code, "]: ", msg)
+	} else {
+		_write_err_line(io_ctx.stderr, msg)
+	}
+}
+
+@(private = "file", require_results)
+_load_browser_cli_config :: proc(
+	explicit_cfg: string,
+	start_dir: string,
+	json_mode: bool,
+	session_name: string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> (
+	cfg: config.Config,
+	has_disk_cfg: bool,
+	code: Exit_Code,
+) {
+	if json_mode && len(explicit_cfg) > 0 {
+		resolved_cfg, cfg_owned, cfg_res_ok := _resolve_path_from_dir(start_dir, explicit_cfg, allocator)
+		if !cfg_res_ok {
+			_emit_browser_error(io_ctx, true, "IO_ERROR", "failed to resolve config path", session_name, allocator)
+			return {}, false, .IO_Error
+		}
+		defer if cfg_owned {
+			delete(resolved_cfg, allocator)
+		}
+		if !os.exists(resolved_cfg) {
+			msg := fmt.aprintf("config file not found: '%s'", explicit_cfg, allocator = allocator)
+			_emit_browser_error(io_ctx, true, "CONFIG_NOT_FOUND", msg, session_name, allocator)
+			delete(msg, allocator)
+			return {}, false, .Usage_Or_Config
+		}
+	}
+	loaded, has_disk, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	if cfg_code == .IO_Error && json_mode {
+		_emit_browser_error(io_ctx, true, "IO_ERROR", "failed to read configuration file", session_name, allocator)
+	}
+	return loaded, has_disk, cfg_code
+}
+
+// Query live daemon status over IPC to verify whether Chrome is still alive (or daemon is busy).
+@(private = "file", require_results)
+_query_daemon_browser_status :: proc(
+	sock_path: string,
+	token: string,
+	allocator: mem.Allocator,
+) -> (
+	browser_running: bool,
+	busy: bool,
+	status_ok: bool,
+) {
+	resp, derr := daemon.daemon_status(sock_path, token, 5000, allocator)
+	if derr == .Timeout {
+		return true, true, false
+	}
+	if derr != .None {
+		return false, false, false
+	}
+	defer delete(resp, allocator)
+
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}) != nil {
+		return false, false, false
+	}
+	defer arena.destroy(&a)
+
+	sf := source.Source_File{text = resp}
+	pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+	if pr.has_errors || pr.doc == nil || !pr.doc.has_root {
+		return false, false, false
+	}
+	root_obj, rok := json.value_object(&pr.doc.root)
+	if !rok {
+		return false, false, false
+	}
+	if ok_flag, has_ok := json.object_get_bool(root_obj, "ok"); !has_ok || !ok_flag {
+		return false, false, false
+	}
+	res_obj, res_ok := json.object_get_object(root_obj, "result")
+	if !res_ok {
+		return false, false, false
+	}
+	running, _ := json.object_get_bool(res_obj, "browser_running")
+	return running, false, true
+}
+
+// Gracefully shut down a running browser daemon for `sanitized_sess` (escalating to SIGKILL if needed)
+// and clean stale socket/state artifacts. Returns `true` when stopped cleanly.
+@(private = "file", require_results)
+_stop_daemon_for_session :: proc(
+	workspace_root: string,
+	sanitized_sess: string,
+	st: ^daemon.Daemon_State,
+	allocator: mem.Allocator,
+) -> bool {
+	if st == nil {
+		return true
+	}
+	self_pid := i32(os.get_pid())
+	self_pgid := i32(posix.getpgrp())
+
+	resp, derr := daemon.daemon_shutdown(st.sock_path, st.token, 5000, allocator)
+	delete(resp, allocator)
+	if derr != .None {
+		// Fallback: send SIGTERM directly if IPC timed out while process still alive.
+		if st.pid > 1 && st.pid != self_pid {
+			_ = bproc.signal_pid(st.pid, .Term)
+		}
+	}
+
+	// Wait synchronously (up to 3s) for daemon socket & external process to exit cleanly.
+	deadline := time.Tick{_nsec = time.tick_now()._nsec + i64(3000) * i64(time.Millisecond)}
+	for time.tick_now()._nsec < deadline._nsec {
+		sock_gone := !os.exists(st.sock_path)
+		proc_gone := st.pid <= 1 || st.pid == self_pid || !daemon.is_pid_non_zombie(st.pid, allocator)
+		if sock_gone && proc_gone {
+			break
+		}
+		time.sleep(25 * time.Millisecond)
+	}
+
+	// P0-6: Escalate to SIGKILL on -pgid / pid if graceful shutdown + SIGTERM failed to terminate daemon!
+	if st.pid > 1 && st.pid != self_pid && daemon.is_pid_non_zombie(st.pid, allocator) {
+		if st.pgid > 1 && st.pgid != self_pgid {
+			_ = posix.kill(posix.pid_t(-st.pgid), .SIGKILL)
+		}
+		_ = bproc.signal_pid(st.pid, .Kill)
+
+		kill_deadline := time.Tick{_nsec = time.tick_now()._nsec + i64(2000) * i64(time.Millisecond)}
+		for time.tick_now()._nsec < kill_deadline._nsec {
+			if !daemon.is_pid_non_zombie(st.pid, allocator) {
+				break
+			}
+			time.sleep(25 * time.Millisecond)
+		}
+		if daemon.is_pid_non_zombie(st.pid, allocator) {
+			return false
+		}
+	}
+
+	// Clean any lingering stale socket & state file once process is dead.
+	if st.pid <= 1 || st.pid != self_pid {
+		if st_path, stp_err := daemon.resolve_state_path(workspace_root, sanitized_sess, allocator); stp_err == .None {
+			defer delete(st_path, allocator)
+			if exp_sock, _, sp_err := daemon.resolve_socket_path(workspace_root, sanitized_sess, allocator); sp_err == .None {
+				defer delete(exp_sock, allocator)
+				_ = daemon.cleanup_stale_daemon(st_path, exp_sock, allocator)
+			}
+		}
+	}
+	return true
+}
+
+// =============================================================================
 // Command Entry: `mimir browser <start|run|snapshot|screenshot|status|stop>`
 // =============================================================================
 
@@ -32,9 +250,10 @@ _cmd_browser :: proc(
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
+	json_mode := _args_has_json_flag(args)
 	for arg in args {
 		if _str_has_nul(arg) {
-			_write_err_line(io_ctx.stderr, "error: argument must not contain NUL bytes")
+			_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: argument must not contain NUL bytes", "", allocator)
 			return .Usage_Or_Config
 		}
 	}
@@ -70,9 +289,13 @@ _cmd_browser :: proc(
 	}
 
 	if len(sub) > 0 && sub[0] == '-' {
-		_write_err_line(io_ctx.stderr, "error: unknown flag '", sub, "' for 'browser'; run 'mimir help browser'")
+		msg := fmt.aprintf("error: unknown flag '%s' for 'browser'; run 'mimir help browser'", sub, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+		delete(msg, allocator)
 	} else {
-		_write_err_line(io_ctx.stderr, "error: unknown subcommand '", sub, "' for 'browser'; expected start|run|snapshot|screenshot|status|stop")
+		msg := fmt.aprintf("error: unknown subcommand '%s' for 'browser'; expected start|run|snapshot|screenshot|status|stop", sub, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+		delete(msg, allocator)
 	}
 	return .Usage_Or_Config
 }
@@ -99,7 +322,7 @@ _cmd_browser_start :: proc(
 	has_no_sandbox := false
 	cli_no_sandbox := config.Test_E2E_No_Sandbox.Auto
 	explicit_cfg := ""
-	json_mode := false
+	json_mode := _args_has_json_flag(args)
 
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
@@ -137,7 +360,7 @@ _cmd_browser_start :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--session' requires a non-empty name")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--session' requires a non-empty name", "", allocator)
 				return .Usage_Or_Config
 			}
 			session_name = val
@@ -145,7 +368,7 @@ _cmd_browser_start :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--url"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--url' requires a non-empty URL")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--url' requires a non-empty URL", "", allocator)
 				return .Usage_Or_Config
 			}
 			cli_url = val
@@ -153,7 +376,7 @@ _cmd_browser_start :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--browser"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--browser' requires a non-empty path")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--browser' requires a non-empty path", "", allocator)
 				return .Usage_Or_Config
 			}
 			cli_browser = val
@@ -161,11 +384,13 @@ _cmd_browser_start :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--viewport"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--viewport' requires preset or WxH")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--viewport' requires preset or WxH", "", allocator)
 				return .Usage_Or_Config
 			}
 			if _, _, _, _, vok := driver.parse_viewport_preset(val); !vok {
-				_write_err_line(io_ctx.stderr, "error: invalid '--viewport' value '", val, "'")
+				msg := fmt.aprintf("error: invalid '--viewport' value '%s'", val, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
 				return .Usage_Or_Config
 			}
 			cli_viewport = val
@@ -174,12 +399,14 @@ _cmd_browser_start :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--idle-timeout"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--idle-timeout' requires integer seconds (30..86400)")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--idle-timeout' requires integer seconds (30..86400)", "", allocator)
 				return .Usage_Or_Config
 			}
 			v, pok := strconv.parse_int(val, 10)
 			if !pok || v < config.MIN_TEST_E2E_IDLE_TIMEOUT_S || v > config.MAX_TEST_E2E_IDLE_TIMEOUT_S {
-				_write_err_line(io_ctx.stderr, "error: invalid '--idle-timeout' value '", val, "' (expected 30..86400)")
+				msg := fmt.aprintf("error: invalid '--idle-timeout' value '%s' (expected 30..86400)", val, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
 				return .Usage_Or_Config
 			}
 			has_idle = true
@@ -188,12 +415,14 @@ _cmd_browser_start :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--no-sandbox"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--no-sandbox' requires auto|always|never")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--no-sandbox' requires auto|always|never", "", allocator)
 				return .Usage_Or_Config
 			}
 			ns, nok := _parse_no_sandbox_flag(val)
 			if !nok {
-				_write_err_line(io_ctx.stderr, "error: invalid '--no-sandbox' value '", val, "' (expected auto|always|never)")
+				msg := fmt.aprintf("error: invalid '--no-sandbox' value '%s' (expected auto|always|never)", val, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
 				return .Usage_Or_Config
 			}
 			has_no_sandbox = true
@@ -202,23 +431,25 @@ _cmd_browser_start :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty path")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--config' requires a non-empty path", "", allocator)
 				return .Usage_Or_Config
 			}
 			explicit_cfg = val
 			continue
 		}
-		_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'browser start'")
+		msg := fmt.aprintf("error: unexpected argument '%s' for 'browser start'", arg, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+		delete(msg, allocator)
 		return .Usage_Or_Config
 	}
 
 	if flag_headed && flag_headless {
-		_write_err_line(io_ctx.stderr, "error: '--headed' and '--headless' cannot be combined")
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--headed' and '--headless' cannot be combined", "", allocator)
 		return .Usage_Or_Config
 	}
 
 	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	cfg, _, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	cfg, _, cfg_code := _load_browser_cli_config(explicit_cfg, start_dir, json_mode, session_name, io_ctx, allocator)
 	if cfg_code != .Ok {
 		return cfg_code
 	}
@@ -228,15 +459,33 @@ _cmd_browser_start :: proc(
 	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
 	defer delete(sanitized_sess, allocator)
 
-	// Check if a live daemon already owns this session.
-	if live_st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator); live {
-		defer daemon.daemon_state_destroy(&live_st)
-		if len(cli_url) > 0 {
-			if nav_code := _exec_initial_goto_over_ipc(live_st.sock_path, live_st.token, cli_url, e2e_cfg.navigation_timeout_ms, io_ctx, allocator); nav_code != .Ok {
-				return nav_code
+	launch_timeout := e2e_cfg.launch_timeout_ms + 5000
+
+	// Check if a live daemon already owns this session (waiting up to `launch_timeout` if another
+	// concurrent `mimir browser start` holds the flock while Chrome is mid-boot!).
+	if live_st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, launch_timeout); live {
+		browser_running, busy, _ := _query_daemon_browser_status(live_st.sock_path, live_st.token, allocator)
+		if browser_running || busy {
+			defer daemon.daemon_state_destroy(&live_st)
+			if len(cli_url) > 0 {
+				if nav_code := _exec_initial_goto_over_ipc(live_st.sock_path, live_st.token, cli_url, e2e_cfg.navigation_timeout_ms, sanitized_sess, json_mode, io_ctx, allocator); nav_code != .Ok {
+					return nav_code
+				}
 			}
+			return _emit_browser_start_output(io_ctx.stdout, sanitized_sess, live_st.pid, live_st.sock_path, true, json_mode, allocator)
 		}
-		return _emit_browser_start_output(io_ctx.stdout, sanitized_sess, live_st.pid, live_st.sock_path, true, json_mode, allocator)
+
+		// H2-3: Daemon is alive but Chrome died (`browser_running == false`) or IPC failed!
+		// Cleanly recycle the stale daemon so `mimir browser start` recovers in one command.
+		stopped_ok := _stop_daemon_for_session(cfg.project_root, sanitized_sess, &live_st, allocator)
+		dead_pid := live_st.pid
+		daemon.daemon_state_destroy(&live_st)
+		if !stopped_ok {
+			msg := fmt.aprintf("error: failed to recycle stale browser daemon pid=%d (session='%s')", dead_pid, sanitized_sess, allocator = allocator)
+			_emit_browser_error(io_ctx, json_mode, "IO_ERROR", msg, sanitized_sess, allocator)
+			delete(msg, allocator)
+			return .IO_Error
+		}
 	}
 
 	// Pre-discover browser BEFORE spawning daemon so X9451 exits 2 immediately.
@@ -248,18 +497,15 @@ _cmd_browser_start :: proc(
 		allocator,
 	)
 	if derr != .None {
-		if len(disc.error_msg) > 0 {
-			_write_err_line(io_ctx.stderr, disc.error_msg)
-		} else {
-			_write_err_line(io_ctx.stderr, "E[X9451] browser_not_found hint=\"install Chromium/Chrome or set --browser / MIMIR_BROWSER\"")
-		}
+		err_msg := disc.error_msg if len(disc.error_msg) > 0 else `E[X9451] browser_not_found hint="install Chromium/Chrome or set --browser / MIMIR_BROWSER"`
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_BROWSER_NOT_FOUND, err_msg, sanitized_sess, allocator)
 		bproc.discover_result_destroy(&disc)
 		return .Usage_Or_Config
 	}
 	browser_bin, bb_err := strings.clone(disc.path, allocator)
 	bproc.discover_result_destroy(&disc)
 	if bb_err != .None {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer delete(browser_bin, allocator)
@@ -273,16 +519,22 @@ _cmd_browser_start :: proc(
 	idle_str := strconv.write_int(idle_buf[:], i64(eff_idle), 10)
 	launch_buf: [24]u8 = ---
 	launch_str := strconv.write_int(launch_buf[:], i64(e2e_cfg.launch_timeout_ms), 10)
+	action_buf: [24]u8 = ---
+	action_str := strconv.write_int(action_buf[:], i64(e2e_cfg.action_timeout_ms), 10)
+	nav_buf: [24]u8 = ---
+	nav_str := strconv.write_int(nav_buf[:], i64(e2e_cfg.navigation_timeout_ms), 10)
+	expect_buf: [24]u8 = ---
+	expect_str := strconv.write_int(expect_buf[:], i64(e2e_cfg.expect_timeout_ms), 10)
 
-	serve_args, sa_err := make([dynamic]string, 0, 20, allocator)
+	serve_args, sa_err := make([dynamic]string, 0, 28, allocator)
 	if sa_err != .None {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer delete(serve_args)
 
-	// P0-4 & P1-3: Do NOT pass --url to _serve (initial goto runs over IPC after READY!);
-	// forward --launch-timeout and --testid-attr to _serve.
+	// P0-4, P1-3 & T7 P1-10: Do NOT pass --url to _serve (initial goto runs over IPC after READY!);
+	// forward --launch-timeout, --action-timeout, --navigation-timeout, --expect-timeout, and --testid-attr to _serve.
 	_, _ = append(&serve_args,
 		"browser",
 		"_serve",
@@ -292,6 +544,9 @@ _cmd_browser_start :: proc(
 		"--viewport", eff_viewport,
 		"--idle-timeout", idle_str,
 		"--launch-timeout", launch_str,
+		"--action-timeout", action_str,
+		"--navigation-timeout", nav_str,
+		"--expect-timeout", expect_str,
 		"--no-sandbox", _no_sandbox_flag_name(eff_no_sandbox),
 		"--headed" if eff_headed else "--headless",
 	)
@@ -299,45 +554,49 @@ _cmd_browser_start :: proc(
 		_, _ = append(&serve_args, "--testid-attr", e2e_cfg.testid_attr)
 	}
 
-	launch_timeout := e2e_cfg.launch_timeout_ms + 5000
 	_, ready_line, spawn_err := daemon.spawn_detached_self(serve_args[:], launch_timeout, allocator)
 	defer delete(ready_line, allocator)
 	if spawn_err != .None {
-		// P1-3: Concurrent idempotent start race -> re-check live daemon state once!
-		if live_st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator); live {
+		// P1-3 & T7 P2-3: Concurrent idempotent start race -> wait up to `launch_timeout` for the
+		// winning daemon to finish booting Chrome and publish its state file!
+		if live_st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, launch_timeout); live {
 			defer daemon.daemon_state_destroy(&live_st)
 			if len(cli_url) > 0 {
-				if nav_code := _exec_initial_goto_over_ipc(live_st.sock_path, live_st.token, cli_url, e2e_cfg.navigation_timeout_ms, io_ctx, allocator); nav_code != .Ok {
+				if nav_code := _exec_initial_goto_over_ipc(live_st.sock_path, live_st.token, cli_url, e2e_cfg.navigation_timeout_ms, sanitized_sess, json_mode, io_ctx, allocator); nav_code != .Ok {
 					return nav_code
 				}
 			}
 			return _emit_browser_start_output(io_ctx.stdout, sanitized_sess, live_st.pid, live_st.sock_path, true, json_mode, allocator)
 		}
 		if strings.has_prefix(ready_line, "ERR:") && len(ready_line) > 4 {
-			_write_err_line(io_ctx.stderr, "error: failed to start browser daemon (session='", sanitized_sess, "'): ", ready_line[4:])
+			msg := fmt.aprintf("error: failed to start browser daemon (session='%s'): %s", sanitized_sess, ready_line[4:], allocator = allocator)
+			_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_LAUNCH_FAILED, msg, sanitized_sess, allocator)
+			delete(msg, allocator)
 		} else {
-			_write_err_line(io_ctx.stderr, "error: failed to start browser daemon (session='", sanitized_sess, "')")
+			msg := fmt.aprintf("error: failed to start browser daemon (session='%s')", sanitized_sess, allocator = allocator)
+			_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_LAUNCH_FAILED, msg, sanitized_sess, allocator)
+			delete(msg, allocator)
 		}
 		return .Diag_Error
 	}
 
 	st_path, stp_err := daemon.resolve_state_path(cfg.project_root, sanitized_sess, allocator)
 	if stp_err != .None {
-		_write_err_line(io_ctx.stderr, "error: failed to resolve daemon state path")
+		_emit_browser_error(io_ctx, json_mode, "IO_ERROR", "error: failed to resolve daemon state path", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer delete(st_path, allocator)
 
 	st, st_err := daemon.state_read(st_path, allocator)
 	if st_err != .None {
-		_write_err_line(io_ctx.stderr, "error: browser daemon started but state file is unreadable")
+		_emit_browser_error(io_ctx, json_mode, "IO_ERROR", "error: browser daemon started but state file is unreadable", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer daemon.daemon_state_destroy(&st)
 
 	// P0-4: Execute initial --url navigation over IPC AFTER daemon signaled READY and propagate any failure!
 	if len(cli_url) > 0 {
-		if nav_code := _exec_initial_goto_over_ipc(st.sock_path, st.token, cli_url, e2e_cfg.navigation_timeout_ms, io_ctx, allocator); nav_code != .Ok {
+		if nav_code := _exec_initial_goto_over_ipc(st.sock_path, st.token, cli_url, e2e_cfg.navigation_timeout_ms, sanitized_sess, json_mode, io_ctx, allocator); nav_code != .Ok {
 			return nav_code
 		}
 	}
@@ -352,26 +611,31 @@ _exec_initial_goto_over_ipc :: proc(
 	token: string,
 	url: string,
 	nav_timeout_ms: int,
+	session_name: string,
+	json_mode: bool,
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
 	nav_json := _build_goto_step_json(url, allocator)
 	defer delete(nav_json, allocator)
 	if len(nav_json) == 0 {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", session_name, allocator)
 		return .IO_Error
 	}
 
 	eff_to := nav_timeout_ms if nav_timeout_ms > 0 else 30_000
 	resp, rerr := daemon.daemon_send_request(sock_path, token, "run_steps", nav_json, eff_to + 5000, allocator)
 	if rerr != .None {
-		_write_err_line(io_ctx.stderr, "error: failed to navigate to '", url, "' (daemon IPC failed)")
+		msg := fmt.aprintf("error: failed to navigate to '%s' (daemon IPC failed)", url, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", msg, session_name, allocator)
+		delete(msg, allocator)
 		return .IO_Error
 	}
 	defer delete(resp, allocator)
 
 	a: arena.Arena
 	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}) != nil {
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", session_name, allocator)
 		return .IO_Error
 	}
 	defer arena.destroy(&a)
@@ -379,11 +643,16 @@ _exec_initial_goto_over_ipc :: proc(
 	sf := source.Source_File{text = resp}
 	pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
 	if pr.has_errors || pr.doc == nil || !pr.doc.has_root {
-		_write_err_line(io_ctx.stderr, "error: invalid JSON response navigating to '", url, "'")
+		msg := fmt.aprintf("error: invalid JSON response navigating to '%s'", url, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", msg, session_name, allocator)
+		delete(msg, allocator)
 		return .IO_Error
 	}
 	root_obj, rok := json.value_object(&pr.doc.root)
 	if !rok {
+		msg := fmt.aprintf("error: invalid JSON response navigating to '%s'", url, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", msg, session_name, allocator)
+		delete(msg, allocator)
 		return .IO_Error
 	}
 	ok_flag, _ := json.object_get_bool(root_obj, "ok")
@@ -415,13 +684,16 @@ _exec_initial_goto_over_ipc :: proc(
 		err_code, _ = json.object_get_string(root_obj, "code")
 		err_msg, _ = json.object_get_string(root_obj, "error")
 	}
-	if len(err_code) > 0 {
-		_write_err_line(io_ctx.stderr, "error [", err_code, "]: initial navigation to '", url, "' failed: ", err_msg)
-	} else if len(err_msg) > 0 {
-		_write_err_line(io_ctx.stderr, "error: initial navigation to '", url, "' failed: ", err_msg)
-	} else {
-		_write_err_line(io_ctx.stderr, "error: initial navigation to '", url, "' failed")
-	}
+	final_code := err_code if len(err_code) > 0 else driver.DIAG_X_CDP_FAILED
+	detail := fmt.aprintf(
+		"initial navigation to '%s' failed%s%s",
+		url,
+		": " if len(err_msg) > 0 else "",
+		err_msg,
+		allocator = allocator,
+	)
+	_emit_browser_error(io_ctx, json_mode, final_code, detail, session_name, allocator)
+	delete(detail, allocator)
 	return .Diag_Error
 }
 
@@ -484,12 +756,12 @@ _cmd_browser_run :: proc(
 	has_file := false
 	has_timeout := false
 	cli_timeout_ms := 0
-	json_mode := false
+	json_mode := _args_has_json_flag(args)
 	end_of_flags := false
 
 	pos, p_err := make([dynamic]string, 0, 8, allocator)
 	if p_err != .None {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", "", allocator)
 		return .IO_Error
 	}
 	defer delete(pos)
@@ -531,7 +803,7 @@ _cmd_browser_run :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--session' requires a non-empty name")
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--session' requires a non-empty name", "", allocator)
 					return .Usage_Or_Config
 				}
 				session_name = val
@@ -539,7 +811,7 @@ _cmd_browser_run :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--steps"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--steps' requires a non-empty JSON string")
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--steps' requires a non-empty JSON string", "", allocator)
 					return .Usage_Or_Config
 				}
 				steps_json = val
@@ -548,7 +820,7 @@ _cmd_browser_run :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--file"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--file' requires a non-empty scenario path")
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--file' requires a non-empty scenario path", "", allocator)
 					return .Usage_Or_Config
 				}
 				file_path = val
@@ -557,12 +829,14 @@ _cmd_browser_run :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--timeout-ms"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--timeout-ms' requires a positive integer")
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--timeout-ms' requires a positive integer", "", allocator)
 					return .Usage_Or_Config
 				}
 				v, pok := strconv.parse_int(val, 10)
 				if !pok || v <= 0 || v > config.MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS {
-					_write_err_line(io_ctx.stderr, "error: invalid '--timeout-ms' value '", val, "'")
+					msg := fmt.aprintf("error: invalid '--timeout-ms' value '%s'", val, allocator = allocator)
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				has_timeout = true
@@ -571,14 +845,16 @@ _cmd_browser_run :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty path")
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--config' requires a non-empty path", "", allocator)
 					return .Usage_Or_Config
 				}
 				explicit_cfg = val
 				continue
 			}
 			if len(arg) > 0 && arg[0] == '-' {
-				_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'browser run'; run 'mimir browser run --help'")
+				msg := fmt.aprintf("error: unknown flag '%s' for 'browser run'; run 'mimir browser run --help'", arg, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
 				return .Usage_Or_Config
 			}
 		} else if len(pos) > 0 && !end_of_flags {
@@ -589,7 +865,7 @@ _cmd_browser_run :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--session' requires a non-empty name")
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--session' requires a non-empty name", "", allocator)
 					return .Usage_Or_Config
 				}
 				session_name = val
@@ -597,12 +873,14 @@ _cmd_browser_run :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--timeout-ms"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--timeout-ms' requires a positive integer")
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--timeout-ms' requires a positive integer", "", allocator)
 					return .Usage_Or_Config
 				}
 				v, pok := strconv.parse_int(val, 10)
 				if !pok || v <= 0 || v > config.MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS {
-					_write_err_line(io_ctx.stderr, "error: invalid '--timeout-ms' value '", val, "'")
+					msg := fmt.aprintf("error: invalid '--timeout-ms' value '%s'", val, allocator = allocator)
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+					delete(msg, allocator)
 					return .Usage_Or_Config
 				}
 				has_timeout = true
@@ -611,7 +889,7 @@ _cmd_browser_run :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty path")
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--config' requires a non-empty path", "", allocator)
 					return .Usage_Or_Config
 				}
 				explicit_cfg = val
@@ -620,23 +898,23 @@ _cmd_browser_run :: proc(
 		}
 
 		if _, a_err := append(&pos, arg); a_err != .None {
-			_write_err_line(io_ctx.stderr, "error: out of memory")
+			_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", "", allocator)
 			return .IO_Error
 		}
 	}
 
 	mode_count := (1 if has_steps else 0) + (1 if has_file else 0) + (1 if len(pos) > 0 else 0)
 	if mode_count == 0 {
-		_write_err_line(io_ctx.stderr, "error: 'browser run' requires --steps <json>, --file <path>, or a shorthand action (run 'mimir browser run --help')")
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: 'browser run' requires --steps <json>, --file <path>, or a shorthand action (run 'mimir browser run --help')", "", allocator)
 		return .Usage_Or_Config
 	}
 	if mode_count > 1 {
-		_write_err_line(io_ctx.stderr, "error: cannot combine --steps, --file, and positional shorthand action")
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: cannot combine --steps, --file, and positional shorthand action", "", allocator)
 		return .Usage_Or_Config
 	}
 
 	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	cfg, _, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	cfg, _, cfg_code := _load_browser_cli_config(explicit_cfg, start_dir, json_mode, session_name, io_ctx, allocator)
 	if cfg_code != .Ok {
 		return cfg_code
 	}
@@ -649,7 +927,8 @@ _cmd_browser_run :: proc(
 	if has_steps {
 		parsed, msg, perr := runner.parse_scenario_json(steps_json, allocator)
 		if perr != .None {
-			_write_err_line(io_ctx.stderr, msg if len(msg) > 0 else "error: invalid --steps JSON")
+			err_s := msg if len(msg) > 0 else "error: invalid --steps JSON"
+			_emit_browser_error(io_ctx, json_mode, _extract_diag_code(err_s, "VALIDATION_ERROR"), err_s, "", allocator)
 			delete(msg, allocator)
 			return .Usage_Or_Config
 		}
@@ -658,7 +937,9 @@ _cmd_browser_run :: proc(
 	} else if has_file {
 		resolved, owned, rok := _resolve_path_from_dir(start_dir, file_path, allocator)
 		if !rok {
-			_write_err_line(io_ctx.stderr, "error: failed to resolve file path '", file_path, "'")
+			msg := fmt.aprintf("error: failed to resolve file path '%s'", file_path, allocator = allocator)
+			_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_IO_ERROR, msg, "", allocator)
+			delete(msg, allocator)
 			return .IO_Error
 		}
 		defer if owned {
@@ -666,7 +947,8 @@ _cmd_browser_run :: proc(
 		}
 		loaded, msg, lerr := runner.load_scenario_file(resolved, allocator)
 		if lerr != .None {
-			_write_err_line(io_ctx.stderr, msg if len(msg) > 0 else "error: failed to load scenario file")
+			err_s := msg if len(msg) > 0 else "error: failed to load scenario file"
+			_emit_browser_error(io_ctx, json_mode, _extract_diag_code(err_s, "VALIDATION_ERROR"), err_s, "", allocator)
 			delete(msg, allocator)
 			return .Usage_Or_Config
 		}
@@ -675,7 +957,7 @@ _cmd_browser_run :: proc(
 	} else {
 		built, err_msg, bok := _build_shorthand_step_json(pos[:], allocator)
 		if !bok {
-			_write_err_line(io_ctx.stderr, err_msg)
+			_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", err_msg, "", allocator)
 			delete(err_msg, allocator)
 			return .Usage_Or_Config
 		}
@@ -684,7 +966,8 @@ _cmd_browser_run :: proc(
 		// P1-5: Validate shorthand JSON through strict DSL parser locally (exit 2 on invalid args!).
 		parsed, msg, perr := runner.parse_scenario_json(built, allocator)
 		if perr != .None {
-			_write_err_line(io_ctx.stderr, msg if len(msg) > 0 else "error: invalid shorthand arguments")
+			err_s := msg if len(msg) > 0 else "error: invalid shorthand arguments"
+			_emit_browser_error(io_ctx, json_mode, _extract_diag_code(err_s, "VALIDATION_ERROR"), err_s, "", allocator)
 			delete(msg, allocator)
 			return .Usage_Or_Config
 		}
@@ -696,7 +979,7 @@ _cmd_browser_run :: proc(
 			res_out, owns_out, rok := _resolve_path_from_dir(start_dir, sc.steps[0].out, allocator)
 			if !rok {
 				runner.scenario_destroy(&sc)
-				_write_err_line(io_ctx.stderr, "error: failed to resolve screenshot output path")
+				_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_IO_ERROR, "error: failed to resolve screenshot output path", "", allocator)
 				return .IO_Error
 			}
 			if owns_out {
@@ -714,7 +997,7 @@ _cmd_browser_run :: proc(
 
 	payload_json, sok := _serialize_scenario_to_json(&sc, allocator)
 	if !sok {
-		_write_err_line(io_ctx.stderr, "error: out of memory serializing scenario")
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory serializing scenario", "", allocator)
 		return .IO_Error
 	}
 	defer delete(payload_json, allocator)
@@ -724,31 +1007,37 @@ _cmd_browser_run :: proc(
 
 	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
 	if !live {
-		_write_err_line(io_ctx.stderr, "error: browser daemon is not running for session '", sanitized_sess, "'; run 'mimir browser start' first")
+		msg := fmt.aprintf("error: browser daemon is not running for session '%s'; run 'mimir browser start' first", sanitized_sess, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "DAEMON_NOT_RUNNING", msg, sanitized_sess, allocator)
+		delete(msg, allocator)
 		return .Diag_Error
 	}
 	defer daemon.daemon_state_destroy(&st)
 
-	// P0-5: Scale IPC timeout cleanly so step timeouts fire on the daemon (exit 1) rather than IPC disconnect (exit 3).
-	step_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else cfg.test.e2e.action_timeout_ms)
-	nav_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else cfg.test.e2e.navigation_timeout_ms)
+	// P0-5 & T7 P1-10: Scale IPC timeout cleanly so step timeouts fire on the daemon (exit 1)
+	// rather than IPC disconnect (exit 3), taking `max` with canonical defaults when `sc.timeout_ms == 0`!
+	step_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else max(cfg.test.e2e.action_timeout_ms, config.DEFAULT_TEST_E2E_ACTION_TIMEOUT_MS))
+	nav_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else max(cfg.test.e2e.navigation_timeout_ms, config.DEFAULT_TEST_E2E_NAVIGATION_TIMEOUT_MS))
+	exp_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else max(cfg.test.e2e.expect_timeout_ms, config.DEFAULT_TEST_E2E_EXPECT_TIMEOUT_MS))
 	total_step_ms := 0
 	for &st_item in sc.steps {
 		if st_item.timeout_ms > 0 {
 			total_step_ms += st_item.timeout_ms
 		} else if st_item.kind == .Goto || st_item.kind == .Reload || st_item.kind == .Back || st_item.kind == .Forward {
 			total_step_ms += nav_to
+		} else if st_item.kind == .Expect {
+			total_step_ms += exp_to
 		} else if st_item.kind == .Wait && st_item.ms > 0 {
 			total_step_ms += st_item.ms
 		} else {
 			total_step_ms += step_to
 		}
 	}
-	ipc_timeout := min(max(total_step_ms, nav_to) + 10_000, 600_000)
+	ipc_timeout := min(max(total_step_ms, max(nav_to, max(step_to, exp_to))) + 10_000, 600_000)
 
 	resp, derr := daemon.daemon_send_request(st.sock_path, st.token, "run_steps", payload_json, ipc_timeout, allocator)
 	if derr != .None {
-		_write_err_line(io_ctx.stderr, "error: browser daemon IPC failed")
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: browser daemon IPC failed", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer delete(resp, allocator)
@@ -772,7 +1061,7 @@ _cmd_browser_snapshot :: proc(
 	max_depth := 0
 	max_bytes := 0
 	explicit_cfg := ""
-	json_mode := false
+	json_mode := _args_has_json_flag(args)
 
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
@@ -803,7 +1092,7 @@ _cmd_browser_snapshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--session' requires a non-empty name")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--session' requires a non-empty name", "", allocator)
 				return .Usage_Or_Config
 			}
 			session_name = val
@@ -811,7 +1100,7 @@ _cmd_browser_snapshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--scope"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--scope' requires a non-empty selector")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--scope' requires a non-empty selector", "", allocator)
 				return .Usage_Or_Config
 			}
 			scope = val
@@ -819,12 +1108,14 @@ _cmd_browser_snapshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--max-depth"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--max-depth' requires a positive integer")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--max-depth' requires a positive integer", "", allocator)
 				return .Usage_Or_Config
 			}
 			v, pok := strconv.parse_int(val, 10)
 			if !pok || v <= 0 || v > 256 {
-				_write_err_line(io_ctx.stderr, "error: invalid '--max-depth' value '", val, "'")
+				msg := fmt.aprintf("error: invalid '--max-depth' value '%s'", val, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
 				return .Usage_Or_Config
 			}
 			max_depth = v
@@ -832,12 +1123,14 @@ _cmd_browser_snapshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--max-bytes"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--max-bytes' requires a positive integer")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--max-bytes' requires a positive integer", "", allocator)
 				return .Usage_Or_Config
 			}
 			v, pok := strconv.parse_int(val, 10)
 			if !pok || v <= 0 || v > 1024 * 1024 {
-				_write_err_line(io_ctx.stderr, "error: invalid '--max-bytes' value '", val, "'")
+				msg := fmt.aprintf("error: invalid '--max-bytes' value '%s'", val, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
 				return .Usage_Or_Config
 			}
 			max_bytes = v
@@ -845,18 +1138,20 @@ _cmd_browser_snapshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty path")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--config' requires a non-empty path", "", allocator)
 				return .Usage_Or_Config
 			}
 			explicit_cfg = val
 			continue
 		}
-		_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'browser snapshot'")
+		msg := fmt.aprintf("error: unexpected argument '%s' for 'browser snapshot'", arg, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+		delete(msg, allocator)
 		return .Usage_Or_Config
 	}
 
 	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	cfg, _, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	cfg, _, cfg_code := _load_browser_cli_config(explicit_cfg, start_dir, json_mode, session_name, io_ctx, allocator)
 	if cfg_code != .Ok {
 		return cfg_code
 	}
@@ -867,13 +1162,16 @@ _cmd_browser_snapshot :: proc(
 
 	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
 	if !live {
-		_write_err_line(io_ctx.stderr, "error: browser daemon is not running for session '", sanitized_sess, "'; run 'mimir browser start' first")
+		msg := fmt.aprintf("error: browser daemon is not running for session '%s'; run 'mimir browser start' first", sanitized_sess, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "DAEMON_NOT_RUNNING", msg, sanitized_sess, allocator)
+		delete(msg, allocator)
 		return .Diag_Error
 	}
 	defer daemon.daemon_state_destroy(&st)
 
 	jw: cdp.JSON_Writer
 	if cdp.jw_init(&jw, 128, allocator) != .None {
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer cdp.jw_destroy(&jw)
@@ -894,13 +1192,14 @@ _cmd_browser_snapshot :: proc(
 
 	resp, derr := daemon.daemon_send_request(st.sock_path, st.token, "snapshot", cdp.jw_string(&jw), 15_000, allocator)
 	if derr != .None {
-		_write_err_line(io_ctx.stderr, "error: browser daemon IPC failed")
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: browser daemon IPC failed", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer delete(resp, allocator)
 
 	a: arena.Arena
 	if arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte}) != nil {
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer arena.destroy(&a)
@@ -908,22 +1207,24 @@ _cmd_browser_snapshot :: proc(
 	sf := source.Source_File{text = resp}
 	pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
 	if pr.has_errors || pr.doc == nil || !pr.doc.has_root {
-		_write_err_line(io_ctx.stderr, "error: invalid JSON response from browser daemon")
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: invalid JSON response from browser daemon", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	root_obj, rok := json.value_object(&pr.doc.root)
 	if !rok {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: invalid JSON response from browser daemon", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	ok_flag, _ := json.object_get_bool(root_obj, "ok")
 	if !ok_flag {
 		err_code, _ := json.object_get_string(root_obj, "code")
 		err_msg, _ := json.object_get_string(root_obj, "error")
-		_write_err_line(io_ctx.stderr, "error [", err_code, "]: ", err_msg)
+		_emit_browser_error(io_ctx, json_mode, err_code, err_msg, sanitized_sess, allocator)
 		return .Diag_Error
 	}
 	res_obj, res_ok := json.object_get_object(root_obj, "result")
 	if !res_ok {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: missing result from browser daemon", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	snap, _ := json.object_get_string(res_obj, "snapshot")
@@ -972,7 +1273,7 @@ _cmd_browser_screenshot :: proc(
 	img_format := "png"
 	quality := 0
 	explicit_cfg := ""
-	json_mode := false
+	json_mode := _args_has_json_flag(args)
 
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
@@ -1004,7 +1305,7 @@ _cmd_browser_screenshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--session' requires a non-empty name")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--session' requires a non-empty name", "", allocator)
 				return .Usage_Or_Config
 			}
 			session_name = val
@@ -1012,7 +1313,7 @@ _cmd_browser_screenshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--out"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--out' requires a non-empty file path")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--out' requires a non-empty file path", "", allocator)
 				return .Usage_Or_Config
 			}
 			out_path = val
@@ -1020,7 +1321,7 @@ _cmd_browser_screenshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--selector"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--selector' requires a non-empty selector")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--selector' requires a non-empty selector", "", allocator)
 				return .Usage_Or_Config
 			}
 			selector = val
@@ -1028,7 +1329,7 @@ _cmd_browser_screenshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--format"); matched {
 			if !ok || (val != "png" && val != "jpeg" && val != "jpg") {
-				_write_err_line(io_ctx.stderr, "error: '--format' must be png or jpeg")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--format' must be png or jpeg", "", allocator)
 				return .Usage_Or_Config
 			}
 			img_format = val
@@ -1036,12 +1337,14 @@ _cmd_browser_screenshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--quality"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--quality' requires integer 1..100")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--quality' requires integer 1..100", "", allocator)
 				return .Usage_Or_Config
 			}
 			v, pok := strconv.parse_int(val, 10)
 			if !pok || v < 1 || v > 100 {
-				_write_err_line(io_ctx.stderr, "error: invalid '--quality' value '", val, "' (expected 1..100)")
+				msg := fmt.aprintf("error: invalid '--quality' value '%s' (expected 1..100)", val, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
 				return .Usage_Or_Config
 			}
 			quality = v
@@ -1049,23 +1352,25 @@ _cmd_browser_screenshot :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty path")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--config' requires a non-empty path", "", allocator)
 				return .Usage_Or_Config
 			}
 			explicit_cfg = val
 			continue
 		}
-		_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'browser screenshot'")
+		msg := fmt.aprintf("error: unexpected argument '%s' for 'browser screenshot'", arg, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+		delete(msg, allocator)
 		return .Usage_Or_Config
 	}
 
 	if full_page && len(selector) > 0 {
-		_write_err_line(io_ctx.stderr, "error: '--full-page' and '--selector' cannot be combined")
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--full-page' and '--selector' cannot be combined", "", allocator)
 		return .Usage_Or_Config
 	}
 
 	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	cfg, _, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	cfg, _, cfg_code := _load_browser_cli_config(explicit_cfg, start_dir, json_mode, session_name, io_ctx, allocator)
 	if cfg_code != .Ok {
 		return cfg_code
 	}
@@ -1077,7 +1382,7 @@ _cmd_browser_screenshot :: proc(
 	if len(out_path) > 0 {
 		r, o, ok := _resolve_path_from_dir(start_dir, out_path, allocator)
 		if !ok {
-			_write_err_line(io_ctx.stderr, "error: failed to resolve '--out' path")
+			_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_IO_ERROR, "error: failed to resolve '--out' path", "", allocator)
 			return .IO_Error
 		}
 		resolved_out = r
@@ -1092,13 +1397,16 @@ _cmd_browser_screenshot :: proc(
 
 	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
 	if !live {
-		_write_err_line(io_ctx.stderr, "error: browser daemon is not running for session '", sanitized_sess, "'; run 'mimir browser start' first")
+		msg := fmt.aprintf("error: browser daemon is not running for session '%s'; run 'mimir browser start' first", sanitized_sess, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "DAEMON_NOT_RUNNING", msg, sanitized_sess, allocator)
+		delete(msg, allocator)
 		return .Diag_Error
 	}
 	defer daemon.daemon_state_destroy(&st)
 
 	jw: cdp.JSON_Writer
 	if cdp.jw_init(&jw, 256, allocator) != .None {
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer cdp.jw_destroy(&jw)
@@ -1120,13 +1428,14 @@ _cmd_browser_screenshot :: proc(
 
 	resp, derr := daemon.daemon_send_request(st.sock_path, st.token, "screenshot", cdp.jw_string(&jw), 20_000, allocator)
 	if derr != .None {
-		_write_err_line(io_ctx.stderr, "error: browser daemon IPC failed")
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: browser daemon IPC failed", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer delete(resp, allocator)
 
 	a: arena.Arena
 	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}) != nil {
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	defer arena.destroy(&a)
@@ -1134,22 +1443,24 @@ _cmd_browser_screenshot :: proc(
 	sf := source.Source_File{text = resp}
 	pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
 	if pr.has_errors || pr.doc == nil || !pr.doc.has_root {
-		_write_err_line(io_ctx.stderr, "error: invalid JSON response from browser daemon")
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: invalid JSON response from browser daemon", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	root_obj, rok := json.value_object(&pr.doc.root)
 	if !rok {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: invalid JSON response from browser daemon", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	ok_flag, _ := json.object_get_bool(root_obj, "ok")
 	if !ok_flag {
 		err_code, _ := json.object_get_string(root_obj, "code")
 		err_msg, _ := json.object_get_string(root_obj, "error")
-		_write_err_line(io_ctx.stderr, "error [", err_code, "]: ", err_msg)
+		_emit_browser_error(io_ctx, json_mode, err_code, err_msg, sanitized_sess, allocator)
 		return .Diag_Error
 	}
 	res_obj, res_ok := json.object_get_object(root_obj, "result")
 	if !res_ok {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: missing result from browser daemon", sanitized_sess, allocator)
 		return .IO_Error
 	}
 	saved_path, _ := json.object_get_string(res_obj, "path")
@@ -1192,7 +1503,7 @@ _cmd_browser_status :: proc(
 ) -> Exit_Code {
 	session_name := "default"
 	explicit_cfg := ""
-	json_mode := false
+	json_mode := _args_has_json_flag(args)
 
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
@@ -1210,7 +1521,7 @@ _cmd_browser_status :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--session' requires a non-empty name")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--session' requires a non-empty name", "", allocator)
 				return .Usage_Or_Config
 			}
 			session_name = val
@@ -1218,18 +1529,20 @@ _cmd_browser_status :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty path")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--config' requires a non-empty path", "", allocator)
 				return .Usage_Or_Config
 			}
 			explicit_cfg = val
 			continue
 		}
-		_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'browser status'")
+		msg := fmt.aprintf("error: unexpected argument '%s' for 'browser status'", arg, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+		delete(msg, allocator)
 		return .Usage_Or_Config
 	}
 
 	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	cfg, _, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	cfg, _, cfg_code := _load_browser_cli_config(explicit_cfg, start_dir, json_mode, session_name, io_ctx, allocator)
 	if cfg_code != .Ok {
 		return cfg_code
 	}
@@ -1384,7 +1697,7 @@ _cmd_browser_stop :: proc(
 ) -> Exit_Code {
 	session_name := "default"
 	explicit_cfg := ""
-	json_mode := false
+	json_mode := _args_has_json_flag(args)
 
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
@@ -1402,7 +1715,7 @@ _cmd_browser_stop :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--session' requires a non-empty name")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--session' requires a non-empty name", "", allocator)
 				return .Usage_Or_Config
 			}
 			session_name = val
@@ -1410,18 +1723,20 @@ _cmd_browser_stop :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 			if !ok {
-				_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty path")
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--config' requires a non-empty path", "", allocator)
 				return .Usage_Or_Config
 			}
 			explicit_cfg = val
 			continue
 		}
-		_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'browser stop'")
+		msg := fmt.aprintf("error: unexpected argument '%s' for 'browser stop'", arg, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+		delete(msg, allocator)
 		return .Usage_Or_Config
 	}
 
 	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	cfg, _, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	cfg, _, cfg_code := _load_browser_cli_config(explicit_cfg, start_dir, json_mode, session_name, io_ctx, allocator)
 	if cfg_code != .Ok {
 		return cfg_code
 	}
@@ -1455,63 +1770,11 @@ _cmd_browser_stop :: proc(
 	}
 	defer daemon.daemon_state_destroy(&st)
 
-	self_pid := i32(os.get_pid())
-	self_pgid := i32(posix.getpgrp())
-
-	resp, derr := daemon.daemon_shutdown(st.sock_path, st.token, 5000, allocator)
-	delete(resp, allocator)
-	if derr != .None {
-		// Fallback: send SIGTERM directly if IPC timed out while process still alive.
-		if st.pid > 1 && st.pid != self_pid {
-			_ = bproc.signal_pid(st.pid, .Term)
-		}
-	}
-
-	// Wait synchronously (up to 3s) for daemon socket & external process to exit cleanly.
-	deadline := time.Tick{_nsec = time.tick_now()._nsec + i64(3000) * i64(time.Millisecond)}
-	for time.tick_now()._nsec < deadline._nsec {
-		sock_gone := !os.exists(st.sock_path)
-		proc_gone := st.pid <= 1 || st.pid == self_pid || !daemon.is_pid_non_zombie(st.pid, allocator)
-		if sock_gone && proc_gone {
-			break
-		}
-		time.sleep(25 * time.Millisecond)
-	}
-
-	// P0-6: Escalate to SIGKILL on -pgid / pid if graceful shutdown + SIGTERM failed to terminate daemon!
-	if st.pid > 1 && st.pid != self_pid && daemon.is_pid_non_zombie(st.pid, allocator) {
-		if st.pgid > 1 && st.pgid != self_pgid {
-			_ = posix.kill(posix.pid_t(-st.pgid), .SIGKILL)
-		}
-		_ = bproc.signal_pid(st.pid, .Kill)
-
-		kill_deadline := time.Tick{_nsec = time.tick_now()._nsec + i64(2000) * i64(time.Millisecond)}
-		for time.tick_now()._nsec < kill_deadline._nsec {
-			if !daemon.is_pid_non_zombie(st.pid, allocator) {
-				break
-			}
-			time.sleep(25 * time.Millisecond)
-		}
-		if daemon.is_pid_non_zombie(st.pid, allocator) {
-			pid_buf: [24]u8 = ---
-			_write_err_line(
-				io_ctx.stderr,
-				"error: failed to terminate browser daemon pid=",
-				strconv.write_int(pid_buf[:], i64(st.pid), 10),
-				" (session='",
-				sanitized_sess,
-				"')",
-			)
-			return .IO_Error
-		}
-		// Verified dead: cleanly remove stale socket & state file.
-		if st_path, stp_err := daemon.resolve_state_path(cfg.project_root, sanitized_sess, allocator); stp_err == .None {
-			defer delete(st_path, allocator)
-			if exp_sock, _, sp_err := daemon.resolve_socket_path(cfg.project_root, sanitized_sess, allocator); sp_err == .None {
-				defer delete(exp_sock, allocator)
-				_ = daemon.cleanup_stale_daemon(st_path, exp_sock, allocator)
-			}
-		}
+	if !_stop_daemon_for_session(cfg.project_root, sanitized_sess, &st, allocator) {
+		msg := fmt.aprintf("error: failed to terminate browser daemon pid=%d (session='%s')", st.pid, sanitized_sess, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "IO_ERROR", msg, sanitized_sess, allocator)
+		delete(msg, allocator)
+		return .IO_Error
 	}
 
 	if json_mode {
@@ -1562,6 +1825,9 @@ _Browser_Daemon_Config :: struct {
 	viewport:                string,
 	testid_attr:             string,
 	idle_timeout_s:          int,
+	action_timeout_ms:       int,
+	navigation_timeout_ms:   int,
+	expect_timeout_ms:       int,
 	ready_pipe_fd:           i32,
 	install_signal_handlers: bool,
 	browser_opts:            bproc.Chrome_Options,
@@ -1569,31 +1835,34 @@ _Browser_Daemon_Config :: struct {
 
 @(private = "package")
 _Browser_Daemon :: struct {
-	listen_fd:            posix.FD,
-	lock_fd:              posix.FD,
-	wake_r:               posix.FD,
-	wake_w:               posix.FD,
-	workspace_root:       string,
-	session_name:         string,
-	state_path:           string,
-	sock_path:            string,
-	token:                string,
-	viewport:             string,
-	active_recording_dir: string,
-	recording_seq:        u64,
-	idle_timeout_ns:      i64,
-	started_unix_ms:      i64,
-	last_activity_ns:     i64,
-	request_count:        i64,
-	browser:              ^driver.Browser,
-	session:              ^driver.Session,
-	req_arena:            arena.Arena,
-	req_arena_inited:     bool,
-	sig_installed:        bool,
-	old_term:             posix.sigaction_t,
-	old_int:              posix.sigaction_t,
-	stop:                 bool,
-	allocator:            mem.Allocator,
+	listen_fd:             posix.FD,
+	lock_fd:               posix.FD,
+	wake_r:                posix.FD,
+	wake_w:                posix.FD,
+	workspace_root:        string,
+	session_name:          string,
+	state_path:            string,
+	sock_path:             string,
+	token:                 string,
+	viewport:              string,
+	active_recording_dir:  string,
+	recording_seq:         u64,
+	idle_timeout_ns:       i64,
+	action_timeout_ms:     int,
+	navigation_timeout_ms: int,
+	expect_timeout_ms:     int,
+	started_unix_ms:       i64,
+	last_activity_ns:      i64,
+	request_count:         i64,
+	browser:               ^driver.Browser,
+	session:               ^driver.Session,
+	req_arena:             arena.Arena,
+	req_arena_inited:      bool,
+	sig_installed:         bool,
+	old_term:              posix.sigaction_t,
+	old_int:               posix.sigaction_t,
+	stop:                  bool,
+	allocator:             mem.Allocator,
 }
 
 @(private = "file")
@@ -1787,6 +2056,10 @@ _browser_daemon_init :: proc(
 		return nil, interrupted, .Spawn_Failed
 	}
 
+	action_to := cfg.action_timeout_ms if cfg.action_timeout_ms > 0 else config.DEFAULT_TEST_E2E_ACTION_TIMEOUT_MS
+	nav_to := cfg.navigation_timeout_ms if cfg.navigation_timeout_ms > 0 else config.DEFAULT_TEST_E2E_NAVIGATION_TIMEOUT_MS
+	expect_to := cfg.expect_timeout_ms if cfg.expect_timeout_ms > 0 else config.DEFAULT_TEST_E2E_EXPECT_TIMEOUT_MS
+
 	sess, sess_err := driver.session_create(
 		br.cdp,
 		driver.Session_Options{
@@ -1794,7 +2067,7 @@ _browser_daemon_init :: proc(
 			viewport_height     = vh,
 			device_scale_factor = dpr,
 			mobile              = mob,
-			default_timeout_ms  = 10_000,
+			default_timeout_ms  = action_to,
 			workspace_root      = cfg.workspace_root,
 			testid_attr         = cfg.testid_attr,
 		},
@@ -1857,25 +2130,28 @@ _browser_daemon_init :: proc(
 	started_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
 
 	d^ = _Browser_Daemon{
-		listen_fd        = lfd,
-		lock_fd          = lock_fd,
-		wake_r           = wake_fds[0],
-		wake_w           = wake_fds[1],
-		workspace_root   = ws_clone,
-		session_name     = sess_name,
-		state_path       = state_path,
-		sock_path        = sock_path,
-		token            = token,
-		viewport         = vp_clone,
-		idle_timeout_ns  = i64(idle_s) * i64(time.Second),
-		started_unix_ms  = started_ms,
-		last_activity_ns = now_tick,
-		browser          = br,
-		session          = sess,
-		sig_installed    = sig_installed,
-		old_term         = old_term,
-		old_int          = old_int,
-		allocator        = allocator,
+		listen_fd             = lfd,
+		lock_fd               = lock_fd,
+		wake_r                = wake_fds[0],
+		wake_w                = wake_fds[1],
+		workspace_root        = ws_clone,
+		session_name          = sess_name,
+		state_path            = state_path,
+		sock_path             = sock_path,
+		token                 = token,
+		viewport              = vp_clone,
+		idle_timeout_ns       = i64(idle_s) * i64(time.Second),
+		action_timeout_ms     = action_to,
+		navigation_timeout_ms = nav_to,
+		expect_timeout_ms     = expect_to,
+		started_unix_ms       = started_ms,
+		last_activity_ns      = now_tick,
+		browser               = br,
+		session               = sess,
+		sig_installed         = sig_installed,
+		old_term              = old_term,
+		old_int               = old_int,
+		allocator             = allocator,
 	}
 
 	if arena.init(&d.req_arena, {mode = .Growing_VM, reserve_size = 1024 * mem.Kilobyte}) == nil {
@@ -2059,6 +2335,9 @@ _cmd_browser_serve :: proc(
 	testid_attr := config.DEFAULT_TEST_E2E_TESTID_ATTR
 	idle_timeout_s := daemon.DEFAULT_IDLE_TIMEOUT_S
 	launch_timeout_ms := config.DEFAULT_TEST_E2E_LAUNCH_TIMEOUT_MS
+	action_timeout_ms := config.DEFAULT_TEST_E2E_ACTION_TIMEOUT_MS
+	navigation_timeout_ms := config.DEFAULT_TEST_E2E_NAVIGATION_TIMEOUT_MS
+	expect_timeout_ms := config.DEFAULT_TEST_E2E_EXPECT_TIMEOUT_MS
 	headed := false
 	no_sandbox := config.Test_E2E_No_Sandbox.Auto
 
@@ -2111,6 +2390,30 @@ _cmd_browser_serve :: proc(
 			}
 			continue
 		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--action-timeout"); matched {
+			if ok {
+				if v, pok := strconv.parse_int(val, 10); pok && v > 0 {
+					action_timeout_ms = v
+				}
+			}
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--navigation-timeout"); matched {
+			if ok {
+				if v, pok := strconv.parse_int(val, 10); pok && v > 0 {
+					navigation_timeout_ms = v
+				}
+			}
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--expect-timeout"); matched {
+			if ok {
+				if v, pok := strconv.parse_int(val, 10); pok && v > 0 {
+					expect_timeout_ms = v
+				}
+			}
+			continue
+		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--no-sandbox"); matched {
 			if ok {
 				if ns, nok := _parse_no_sandbox_flag(val); nok {
@@ -2136,6 +2439,9 @@ _cmd_browser_serve :: proc(
 			viewport                = viewport,
 			testid_attr             = testid_attr,
 			idle_timeout_s          = idle_timeout_s,
+			action_timeout_ms       = action_timeout_ms,
+			navigation_timeout_ms   = navigation_timeout_ms,
+			expect_timeout_ms       = expect_timeout_ms,
 			ready_pipe_fd           = ready_fd,
 			install_signal_handlers = true,
 			browser_opts            = bproc.Chrome_Options{
@@ -2466,89 +2772,6 @@ _handle_daemon_client :: proc(d: ^_Browser_Daemon, client_fd: posix.FD) {
 	}
 }
 
-// Count newly appended items in `after` that did not exist in `before` (handles ring wrap cleanly).
-@(private = "file", require_results)
-_delta_start_index_console :: proc(before, after: []cdp.Console_Entry) -> int {
-	if len(before) == 0 {
-		return 0
-	}
-	if len(after) > len(before) {
-		return len(before)
-	}
-	// Ring may have wrapped or stayed same length: find longest suffix of `before` matching prefix of `after`.
-	max_overlap := min(len(before), len(after))
-	for k := max_overlap; k > 0; k -= 1 {
-		matched := true
-		b_off := len(before) - k
-		for j in 0 ..< k {
-			if before[b_off + j].timestamp_ms != after[j].timestamp_ms ||
-			   before[b_off + j].level != after[j].level ||
-			   before[b_off + j].text != after[j].text {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return k
-		}
-	}
-	return 0
-}
-
-@(private = "file", require_results)
-_delta_start_index_exceptions :: proc(before, after: []cdp.Exception_Entry) -> int {
-	if len(before) == 0 {
-		return 0
-	}
-	if len(after) > len(before) {
-		return len(before)
-	}
-	max_overlap := min(len(before), len(after))
-	for k := max_overlap; k > 0; k -= 1 {
-		matched := true
-		b_off := len(before) - k
-		for j in 0 ..< k {
-			if before[b_off + j].text != after[j].text ||
-			   before[b_off + j].line != after[j].line ||
-			   before[b_off + j].column != after[j].column {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return k
-		}
-	}
-	return 0
-}
-
-@(private = "file", require_results)
-_delta_start_index_network :: proc(before, after: []cdp.Network_Entry) -> int {
-	if len(before) == 0 {
-		return 0
-	}
-	if len(after) > len(before) {
-		return len(before)
-	}
-	max_overlap := min(len(before), len(after))
-	for k := max_overlap; k > 0; k -= 1 {
-		matched := true
-		b_off := len(before) - k
-		for j in 0 ..< k {
-			if before[b_off + j].request_id != after[j].request_id ||
-			   before[b_off + j].url != after[j].url ||
-			   before[b_off + j].status != after[j].status {
-				matched = false
-				break
-			}
-		}
-		if matched {
-			return k
-		}
-	}
-	return 0
-}
-
 @(private = "file")
 _exec_daemon_steps_and_reply :: proc(
 	d: ^_Browser_Daemon,
@@ -2557,9 +2780,9 @@ _exec_daemon_steps_and_reply :: proc(
 ) {
 	alloc := d.allocator
 	t0 := time.tick_now()
-	def_to := sc.timeout_ms if sc.timeout_ms > 0 else 10_000
-	nav_to := sc.timeout_ms if sc.timeout_ms > 0 else 30_000
-	exp_to := sc.timeout_ms if sc.timeout_ms > 0 else 5000
+	def_to := sc.timeout_ms if sc.timeout_ms > 0 else d.action_timeout_ms
+	nav_to := sc.timeout_ms if sc.timeout_ms > 0 else d.navigation_timeout_ms
+	exp_to := sc.timeout_ms if sc.timeout_ms > 0 else d.expect_timeout_ms
 
 	// P1-1: Apply scenario-level viewport and media emulation overrides when specified!
 	if len(sc.viewport) > 0 {
@@ -2577,23 +2800,9 @@ _exec_daemon_steps_and_reply :: proc(
 		}
 	}
 
-	// P1-1: Snapshot baseline console/exception/network telemetry BEFORE executing steps
-	// so `fail_on_console_error` / `fail_on_network_error` check ONLY delta errors from this run!
-	before_cons: []cdp.Console_Entry
-	before_excs: []cdp.Exception_Entry
-	before_nets: []cdp.Network_Entry
-	if sc.fail_on_console_error {
-		before_cons = cdp.session_console_snapshot(d.browser.cdp, d.session.session_id, 0, alloc)
-		before_excs = cdp.session_exception_snapshot(d.browser.cdp, d.session.session_id, 0, alloc)
-	}
-	if sc.fail_on_network_error {
-		before_nets = cdp.session_network_snapshot(d.browser.cdp, d.session.session_id, 0, alloc)
-	}
-	defer {
-		cdp.console_snapshot_destroy(before_cons, alloc)
-		cdp.exception_snapshot_destroy(before_excs, alloc)
-		cdp.network_snapshot_destroy(before_nets, alloc)
-	}
+	// T7 P1-5: Capture O(1) monotonic ring sequence baselines BEFORE executing steps
+	// so `fail_on_console_error` / `fail_on_network_error` check ONLY wrap-safe delta errors!
+	before_con_seq, before_exc_seq, before_net_seq := cdp.session_telemetry_seqs(d.browser.cdp, d.session.session_id)
 
 	step_results, sr_err := make([dynamic]runner.Step_Result, 0, len(sc.steps), alloc)
 	if sr_err != .None {
@@ -2631,18 +2840,16 @@ _exec_daemon_steps_and_reply :: proc(
 		}
 	}
 
-	// P1-1: Enforce `fail_on_console_error` and `fail_on_network_error` on delta errors!
+	// P1-1 & T7 P1-5: Enforce `fail_on_console_error` and `fail_on_network_error` on wrap-safe monotonic deltas!
 	if passed && sc.fail_on_console_error && _daemon_check_browser_alive(d) {
-		after_cons := cdp.session_console_snapshot(d.browser.cdp, d.session.session_id, 0, alloc)
-		defer cdp.console_snapshot_destroy(after_cons, alloc)
-		after_excs := cdp.session_exception_snapshot(d.browser.cdp, d.session.session_id, 0, alloc)
-		defer cdp.exception_snapshot_destroy(after_excs, alloc)
+		delta_cons := cdp.session_telemetry_console_since(d.browser.cdp, d.session.session_id, before_con_seq, alloc)
+		defer cdp.console_snapshot_destroy(delta_cons, alloc)
+		delta_excs := cdp.session_telemetry_exceptions_since(d.browser.cdp, d.session.session_id, before_exc_seq, alloc)
+		defer cdp.exception_snapshot_destroy(delta_excs, alloc)
 
-		c_start := _delta_start_index_console(before_cons, after_cons)
-		e_start := _delta_start_index_exceptions(before_excs, after_excs)
 		delta_err_cnt := 0
 		first_err := ""
-		for ce in after_cons[c_start:] {
+		for ce in delta_cons {
 			if ce.level == "error" {
 				delta_err_cnt += 1
 				if len(first_err) == 0 {
@@ -2650,9 +2857,9 @@ _exec_daemon_steps_and_reply :: proc(
 				}
 			}
 		}
-		delta_exc_cnt := len(after_excs) - e_start
+		delta_exc_cnt := len(delta_excs)
 		if delta_exc_cnt > 0 && len(first_err) == 0 {
-			first_err = after_excs[e_start].text
+			first_err = delta_excs[0].text
 		}
 		if delta_err_cnt > 0 || delta_exc_cnt > 0 {
 			passed = false
@@ -2668,14 +2875,13 @@ _exec_daemon_steps_and_reply :: proc(
 	}
 
 	if passed && sc.fail_on_network_error && _daemon_check_browser_alive(d) {
-		after_nets := cdp.session_network_snapshot(d.browser.cdp, d.session.session_id, 0, alloc)
-		defer cdp.network_snapshot_destroy(after_nets, alloc)
+		delta_nets := cdp.session_telemetry_network_since(d.browser.cdp, d.session.session_id, before_net_seq, alloc)
+		defer cdp.network_snapshot_destroy(delta_nets, alloc)
 
-		n_start := _delta_start_index_network(before_nets, after_nets)
 		bad_cnt := 0
 		first_url := ""
 		first_status: i64 = 0
-		for ne in after_nets[n_start:] {
+		for ne in delta_nets {
 			if ne.failed || ne.status >= 400 {
 				bad_cnt += 1
 				if len(first_url) == 0 {
@@ -3025,14 +3231,17 @@ _daemon_exec_single_step :: proc(
 // Client Helpers: State Lookup, Shorthand Builder, Scenario JSON Serialization
 // =============================================================================
 
-// P0-10: Acquire non-blocking flock BEFORE ever calling cleanup_stale_daemon!
+// P0-10 & T7 P2-3: Acquire non-blocking flock BEFORE ever calling cleanup_stale_daemon!
 //   - If flock returns `.Already_Running`, the daemon IS alive -> NEVER unlink socket/state or open a throwaway probe connection!
+//   - Poll up to `wait_timeout_ms` for state publication (allowing concurrent `browser start` calls to converge cleanly
+//     while Chrome is mid-boot, yet failing fast if the booting daemon exits and releases the lock).
 //   - Only run stale cleanup when flock succeeds (proving daemon is genuinely dead), releasing immediately after.
-@(private = "file", require_results)
+@(private = "package", require_results)
 _load_live_daemon_state :: proc(
 	workspace_root: string,
 	session_name: string,
 	allocator: mem.Allocator,
+	wait_timeout_ms: int = 200,
 ) -> (
 	st: daemon.Daemon_State,
 	live: bool,
@@ -3062,16 +3271,27 @@ _load_live_daemon_state :: proc(
 
 	lock_fd, lferr := daemon.acquire_lock_file(lock_path, allocator)
 	if lferr == .Already_Running {
-		// Daemon holds the exclusive flock -> it IS live! Read state (brief retry if mid-boot).
-		for attempt in 0 ..< 10 {
+		eff_wait := wait_timeout_ms if wait_timeout_ms > 0 else 200
+		deadline := time.Tick{_nsec = time.tick_now()._nsec + i64(eff_wait) * i64(time.Millisecond)}
+		for {
 			loaded, rerr := daemon.state_read(st_path, allocator)
 			if rerr == .None {
-				return loaded, true
+				// When waiting on a concurrent boot, skip any pre-cleanup stale state belonging to a dead PID.
+				if eff_wait <= 200 || (loaded.pid > 0 && daemon.is_pid_non_zombie(loaded.pid, allocator)) {
+					return loaded, true
+				}
+				daemon.daemon_state_destroy(&loaded)
 			}
-			if rerr != .State_Not_Found || attempt == 9 {
+			if time.tick_now()._nsec >= deadline._nsec {
 				break
 			}
-			time.sleep(20 * time.Millisecond)
+			// Fail fast if the booting daemon exited and released its exclusive flock.
+			if probe_fd, probe_err := daemon.acquire_lock_file(lock_path, allocator); probe_err == .None {
+				defer daemon.release_lock_file(probe_fd)
+				_ = daemon.cleanup_stale_daemon(st_path, expected_sock, allocator)
+				return {}, false
+			}
+			time.sleep(25 * time.Millisecond)
 		}
 		return {}, false
 	}
@@ -3185,7 +3405,7 @@ _build_shorthand_step_json :: proc(
 		cdp.jw_kv_string(&jw, "value", rest[1])
 	case "wait":
 		if len(rest) != 1 {
-			return "", fmt.aprintf("error: usage: mimir browser run wait <ms|selector>", allocator = allocator), false
+			return "", fmt.aprintf("error: usage: mimir browser run wait <ms|networkidle|selector>", allocator = allocator), false
 		}
 		if _is_all_ascii_digits(rest[0]) {
 			ms, mok := strconv.parse_int(rest[0], 10)
@@ -3460,6 +3680,7 @@ _render_browser_run_response :: proc(
 ) -> Exit_Code {
 	a: arena.Arena
 	if arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte}) != nil {
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", session_name, allocator)
 		return .IO_Error
 	}
 	defer arena.destroy(&a)
@@ -3467,11 +3688,12 @@ _render_browser_run_response :: proc(
 	sf := source.Source_File{text = resp}
 	pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
 	if pr.has_errors || pr.doc == nil || !pr.doc.has_root {
-		_write_err_line(io_ctx.stderr, "error: invalid JSON response from browser daemon")
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: invalid JSON response from browser daemon", session_name, allocator)
 		return .IO_Error
 	}
 	root_obj, rok := json.value_object(&pr.doc.root)
 	if !rok {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: invalid JSON response from browser daemon", session_name, allocator)
 		return .IO_Error
 	}
 
@@ -3481,7 +3703,7 @@ _render_browser_run_response :: proc(
 	if !has_res || !has_res_m {
 		err_code, _ := json.object_get_string(root_obj, "code")
 		err_msg, _ := json.object_get_string(root_obj, "error")
-		_write_err_line(io_ctx.stderr, "error [", err_code, "]: ", err_msg)
+		_emit_browser_error(io_ctx, json_mode, err_code, err_msg, session_name, allocator)
 		return .Diag_Error
 	}
 

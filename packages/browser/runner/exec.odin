@@ -41,22 +41,24 @@ Step_Result :: struct {
 }
 
 Run_Result :: struct {
-	scenario_name:     string,
-	run_id:            string,
-	run_dir:           string,
-	passed:            bool,
-	total_steps:       int,
-	passed_steps:      int,
-	failed_step:       int, // -1 if none
-	duration_ms:       f64,
-	error_code:        string,
-	error_detail:      string,
-	failure_recording: string,
-	steps:             []Step_Result,
-	console_tail:      []cdp.Console_Entry,
-	network_errors:    []cdp.Network_Entry,
-	exceptions:        []cdp.Exception_Entry,
-	allocator:         mem.Allocator,
+	scenario_name:      string,
+	run_id:             string,
+	run_dir:            string,
+	passed:             bool,
+	total_steps:        int,
+	passed_steps:       int,
+	failed_step:        int, // -1 if none
+	duration_ms:        f64,
+	error_code:         string,
+	error_detail:       string,
+	failure_screenshot: string,
+	failure_snapshot:   string,
+	failure_recording:  string,
+	steps:              []Step_Result,
+	console_tail:       []cdp.Console_Entry,
+	network_errors:     []cdp.Network_Entry,
+	exceptions:         []cdp.Exception_Entry,
+	allocator:          mem.Allocator,
 }
 
 run_result_destroy :: proc(r: ^Run_Result) {
@@ -69,6 +71,8 @@ run_result_destroy :: proc(r: ^Run_Result) {
 	delete(r.run_dir, a)
 	delete(r.error_code, a)
 	delete(r.error_detail, a)
+	delete(r.failure_screenshot, a)
+	delete(r.failure_snapshot, a)
 	delete(r.failure_recording, a)
 	for st in r.steps {
 		delete(st.action, a)
@@ -222,8 +226,7 @@ check_expect_once :: proc(
 
 	case .Hidden:
 		cnt, cerr := driver.locator_count(s, st.selector, allocator)
-		c := cnt.count
-		driver.locator_count_result_destroy(&cnt)
+		defer driver.locator_count_result_destroy(&cnt)
 		if is_hard_expect_error(cerr) {
 			msg := clone_opt(s.last_error_detail, allocator)
 			if len(msg) == 0 {
@@ -231,11 +234,18 @@ check_expect_once :: proc(
 			}
 			return false, cerr, msg
 		}
-		if cerr == .None && c == 0 {
+		if cerr == .None && cnt.count == 0 {
 			return true, .None, ""
 		}
-		if cerr == .None && c > 1 {
-			return false, .Ambiguous_Locator, fmt.aprintf("ambiguous locator %q matched %d elements", st.selector, c, allocator = allocator)
+		if cerr == .None && cnt.count > 1 {
+			if len(cnt.disambiguation) > 0 {
+				driver.set_session_error(s, cnt.disambiguation)
+				return false, .Ambiguous_Locator, clone_opt(cnt.disambiguation, allocator)
+			}
+			if len(s.last_error_detail) > 0 {
+				return false, .Ambiguous_Locator, clone_opt(s.last_error_detail, allocator)
+			}
+			return false, .Ambiguous_Locator, fmt.aprintf("ambiguous locator %q matched %d elements", st.selector, cnt.count, allocator = allocator)
 		}
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		vis := err == .None && es.connected && es.visible
@@ -694,6 +704,11 @@ exec_single_step :: proc(
 		out_path, perr := resolve_artifact_path(run_dir, st.out, def_name, allocator)
 		if perr != .None {
 			derr = .Path_Escape if perr == .Path_Escape else .IO_Error
+			if perr == .Path_Escape {
+				msg := fmt.aprintf("screenshot path %q escapes workspace root", st.out, allocator = allocator)
+				driver.set_session_error(s, msg)
+				delete(msg, allocator)
+			}
 		} else {
 			mode := driver.Screenshot_Mode.Viewport
 			if st.mode == "full_page" {
@@ -723,6 +738,11 @@ exec_single_step :: proc(
 		frames_dir, perr := resolve_artifact_path(run_dir, st.out, "frames", allocator)
 		if perr != .None {
 			derr = .Path_Escape if perr == .Path_Escape else .IO_Error
+			if perr == .Path_Escape {
+				msg := fmt.aprintf("record_start path %q escapes workspace root", st.out, allocator = allocator)
+				driver.set_session_error(s, msg)
+				delete(msg, allocator)
+			}
 		} else {
 			derr = driver.record_start(s, frames_dir, driver.Screencast_Options{quality = st.quality})
 			if derr == .None {
@@ -738,6 +758,11 @@ exec_single_step :: proc(
 			p, perr := resolve_artifact_path(run_dir, st.out, "recording.mp4", allocator)
 			if perr != .None {
 				derr = .Path_Escape if perr == .Path_Escape else .IO_Error
+				if perr == .Path_Escape {
+					msg := fmt.aprintf("record_stop path %q escapes workspace root", st.out, allocator = allocator)
+					driver.set_session_error(s, msg)
+					delete(msg, allocator)
+				}
 				break
 			}
 			mp4_path = p
@@ -792,7 +817,7 @@ exec_single_step :: proc(
 				f_png_name := fmt.aprintf("failure-step-%02d.png", st.index + 1, allocator = allocator)
 				defer delete(f_png_name, allocator)
 				if f_png, ferr := resolve_artifact_path(run_dir, "", f_png_name, allocator); ferr == .None {
-					if driver.screenshot(s, f_png) == .None {
+					if driver.screenshot(s, f_png, driver.Screenshot_Options{timeout_ms = 2000}) == .None {
 						res.failure_screenshot = f_png
 					} else {
 						delete(f_png, allocator)
@@ -800,7 +825,7 @@ exec_single_step :: proc(
 				}
 			}
 
-			if snap, serr := driver.snapshot(s, driver.Snapshot_Options{max_bytes = 3072}, allocator); serr == .None {
+			if snap, serr := driver.snapshot(s, driver.Snapshot_Options{max_bytes = 3072, timeout_ms = 2000}, allocator); serr == .None {
 				res.failure_snapshot = snap
 				f_snap_name := fmt.aprintf("failure-step-%02d.snapshot.txt", st.index + 1, allocator = allocator)
 				defer delete(f_snap_name, allocator)
@@ -849,7 +874,7 @@ run_scenario :: proc(
 				total_steps   = len(sc.steps),
 				failed_step   = -1,
 				duration_ms   = f64(time.tick_since(t0)) / f64(time.Millisecond),
-				error_code    = clone_opt(DIAG_X_BROWSER_LAUNCH, allocator),
+				error_code    = clone_opt(driver.driver_error_code(berr), allocator),
 				error_detail  = detail,
 				allocator     = allocator,
 			}, .Browser_Failed
@@ -1019,6 +1044,36 @@ run_scenario :: proc(
 	}
 	cdp.console_snapshot_destroy(all_console, allocator)
 
+	// Capture failure PNG + A11y snapshot (bounded 2000ms timeout) when post-step X9475/X9476
+	// failed the scenario and no step-level failure artifacts were captured!
+	failure_screenshot := ""
+	failure_snapshot := ""
+	if !passed && failed_step < 0 && len(run_dir) > 0 {
+		saved_timeout := sess.default_timeout_ms
+		sess.default_timeout_ms = 2000
+		defer sess.default_timeout_ms = saved_timeout
+
+		if !opts.disable_screenshot_on_failure {
+			f_png_name := "failure-console.png" if run_err_code == DIAG_X_CONSOLE_ERROR else "failure-network.png"
+			if f_png, ferr := resolve_artifact_path(run_dir, "", f_png_name, allocator); ferr == .None {
+				if driver.screenshot(sess, f_png, driver.Screenshot_Options{timeout_ms = 2000}) == .None {
+					failure_screenshot = f_png
+				} else {
+					delete(f_png, allocator)
+				}
+			}
+		}
+
+		if snap, snap_err := driver.snapshot(sess, driver.Snapshot_Options{max_bytes = 3072, timeout_ms = 2000}, allocator); snap_err == .None {
+			failure_snapshot = snap
+			f_snap_name := "failure-console.snapshot.txt" if run_err_code == DIAG_X_CONSOLE_ERROR else "failure-network.snapshot.txt"
+			if f_snap_path, ferr := resolve_artifact_path(run_dir, "", f_snap_name, allocator); ferr == .None {
+				_ = os.write_entire_file(f_snap_path, transmute([]u8)snap)
+				delete(f_snap_path, allocator)
+			}
+		}
+	}
+
 	// B-P1-7: If a screencast is still active on failure, finalize it to `failure-recording.mp4`!
 	failure_recording := ""
 	if !passed && sess.screencast != nil && len(run_dir) > 0 {
@@ -1037,21 +1092,23 @@ run_scenario :: proc(
 	}
 
 	return Run_Result{
-		scenario_name     = clone_opt(sc.name, allocator),
-		run_id            = run_id,
-		run_dir           = run_dir,
-		passed            = passed,
-		total_steps       = len(sc.steps),
-		passed_steps      = passed_steps,
-		failed_step       = failed_step,
-		duration_ms       = f64(time.tick_since(t0)) / f64(time.Millisecond),
-		error_code        = run_err_code,
-		error_detail      = run_err_detail,
-		failure_recording = failure_recording,
-		steps             = step_results[:],
-		console_tail      = console_tail,
-		network_errors    = net_errs_dyn[:],
-		exceptions        = exceptions,
-		allocator         = allocator,
+		scenario_name      = clone_opt(sc.name, allocator),
+		run_id             = run_id,
+		run_dir            = run_dir,
+		passed             = passed,
+		total_steps        = len(sc.steps),
+		passed_steps       = passed_steps,
+		failed_step        = failed_step,
+		duration_ms        = f64(time.tick_since(t0)) / f64(time.Millisecond),
+		error_code         = run_err_code,
+		error_detail       = run_err_detail,
+		failure_screenshot = failure_screenshot,
+		failure_snapshot   = failure_snapshot,
+		failure_recording  = failure_recording,
+		steps              = step_results[:],
+		console_tail       = console_tail,
+		network_errors     = net_errs_dyn[:],
+		exceptions         = exceptions,
+		allocator          = allocator,
 	}, .None if passed else .Step_Failed
 }

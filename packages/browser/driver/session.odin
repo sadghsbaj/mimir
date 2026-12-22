@@ -36,6 +36,7 @@ DIAG_X_ALLOC_FAILED      :: "X9467"
 Driver_Error :: enum u8 {
 	None = 0,
 	CDP_Failed,
+	Browser_Not_Found,
 	Launch_Failed,
 	Invalid_Locator,
 	Element_Not_Found,
@@ -61,6 +62,8 @@ driver_error_code :: proc "contextless" (err: Driver_Error) -> string {
 		return ""
 	case .CDP_Failed:
 		return DIAG_X_CDP_FAILED
+	case .Browser_Not_Found:
+		return DIAG_X_BROWSER_NOT_FOUND
 	case .Launch_Failed:
 		return DIAG_X_LAUNCH_FAILED
 	case .Invalid_Locator:
@@ -167,6 +170,9 @@ browser_launch :: proc(
 	if cerr != .None {
 		if len(cdetail) == 0 {
 			cdetail = fmt.aprintf("proc_err=%v", cerr, allocator = allocator)
+		}
+		if cerr == .Browser_Not_Found {
+			return nil, cdetail, .Browser_Not_Found
 		}
 		return nil, cdetail, .Launch_Failed
 	}
