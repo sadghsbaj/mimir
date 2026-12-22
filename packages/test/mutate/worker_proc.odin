@@ -17,14 +17,19 @@ Warm_Read_Status :: enum u8 {
 
 // Persistent PGID-isolated worker subprocess communicating over JSONL stdin/stdout
 // with file-redirected stderr and exact per-request poll timeouts.
+//
+// P0-7: Tracks explicit `stdin_open` / `stdout_open` booleans (and resets closed FDs to -1)
+// so calling `warm_worker_close` on a zero-initialized struct or twice NEVER closes FD 0!
 Warm_Worker_Proc :: struct {
-	pid:       i64,
-	pgid:      i64,
-	stdin_fd:  i32,
-	stdout_fd: i32,
-	alive:     bool,
-	read_buf:  [dynamic]u8,
-	_alloc:    mem.Allocator,
+	pid:         i64,
+	pgid:        i64,
+	stdin_fd:    i32,
+	stdout_fd:   i32,
+	stdin_open:  bool,
+	stdout_open: bool,
+	alive:       bool,
+	read_buf:    [dynamic]u8,
+	_alloc:      mem.Allocator,
 }
 
 Warm_Worker_Options :: struct {
@@ -52,7 +57,7 @@ warm_worker_start :: proc(
 // Writes a single `\n`-terminated line to the worker's stdin pipe.
 @(require_results)
 warm_worker_write_line :: proc(w: ^Warm_Worker_Proc, line: string) -> bool {
-	if w == nil || !w.alive || w.stdin_fd < 0 {
+	if w == nil || !w.alive || !w.stdin_open || w.stdin_fd < 0 {
 		return false
 	}
 	return _warm_worker_write_all_platform(w.stdin_fd, line)
@@ -70,14 +75,15 @@ warm_worker_read_proto_line :: proc(
 	payload: string,
 	status: Warm_Read_Status,
 ) {
-	if w == nil || !w.alive || w.stdout_fd < 0 {
+	if w == nil || !w.alive || !w.stdout_open || w.stdout_fd < 0 {
 		return "", .Error
 	}
 	return _warm_worker_read_proto_platform(w, timeout_ms, alloc)
 }
 
 // Immediately terminates the worker's ENTIRE process group (`SIGTERM` -> grace -> `SIGKILL`)
-// and synchronously reaps the child leader so zero zombies or orphan grandchildren remain.
+// using a race-free `waitid(WNOWAIT)` protocol before synchronously reaping the leader,
+// guaranteeing zero zombies, zero orphan grandchildren, and zero PID-recycling races.
 warm_worker_kill_pgid :: proc(w: ^Warm_Worker_Proc, grace_ms: i64 = 150) {
 	if w == nil {
 		return
@@ -85,7 +91,8 @@ warm_worker_kill_pgid :: proc(w: ^Warm_Worker_Proc, grace_ms: i64 = 150) {
 	_warm_worker_kill_platform(w, grace_ms)
 }
 
-// Closes pipes, waits briefly for graceful exit (or kills PGID), and releases buffer memory.
+// Closes pipes, waits briefly for graceful exit (sweeping `-pgid` before final reap if needed),
+// and releases buffer memory. Safe to call on zero-initialized structs and idempotent on double close.
 warm_worker_close :: proc(w: ^Warm_Worker_Proc) {
 	if w == nil {
 		return
@@ -186,7 +193,8 @@ _resolve_node_executable :: proc(working_dir: string, alloc: mem.Allocator) -> (
 		if !cok {
 			continue
 		}
-		if os.is_file(cand) {
+		// P2-6: Verify regular file + X_OK executable permission on POSIX/Linux!
+		if _is_executable_file_platform(cand, alloc) {
 			return cand, true
 		}
 		delete(cand, alloc)

@@ -44,11 +44,12 @@ file_kind_is_mutable :: proc "contextless" (kind: workspace.File_Kind) -> bool {
 	return false
 }
 
-// Returns true iff `kind` is a TypeScript file eligible for `packages/check` type pre-filtering.
+// Returns true iff `kind` is eligible for `packages/check` type pre-filtering
+// (TypeScript dialects plus `.svelte` `<script lang="ts">` and `.astro` TS frontmatter).
 @(require_results)
 file_kind_is_ts_checkable :: proc "contextless" (kind: workspace.File_Kind) -> bool {
 	#partial switch kind {
-	case .TS, .MTS, .CTS, .TSX:
+	case .TS, .MTS, .CTS, .TSX, .Svelte, .Astro:
 		return true
 	}
 	return false
@@ -81,6 +82,7 @@ discover_target_files :: proc(
 	}
 	defer delete(abs_root, alloc)
 	norm_root := _strip_trailing_slashes(abs_root)
+	raw_root := _strip_trailing_slashes(project_root)
 
 	eff_exclude := exclude_globs if len(exclude_globs) > 0 else cfg.DEFAULT_TEST_MUTATE_EXCLUDE[:]
 	excl_set, excl_ok := workspace.glob_set_init(eff_exclude, alloc)
@@ -99,7 +101,7 @@ discover_target_files :: proc(
 		changed_set = make(map[string]struct{}, max(8, len(changed_files) * 2), alloc)
 		changed_keys = make([dynamic]string, 0, len(changed_files), alloc)
 		for cf in changed_files {
-			norm, nok := _normalize_rel_path_alloc(cf, norm_root, alloc)
+			norm, nok := _normalize_rel_path_alloc(cf, norm_root, alloc, raw_root)
 			if !nok || len(norm) == 0 {
 				if nok {
 					delete(norm, alloc)
@@ -215,7 +217,7 @@ discover_target_files :: proc(
 					workspace.walk_result_destroy(&wres)
 				}
 			} else if os.is_file(resolved) {
-				rel, rel_ok := _normalize_rel_path_alloc(resolved, norm_root, alloc)
+				rel, rel_ok := _normalize_rel_path_alloc(resolved, norm_root, alloc, raw_root)
 				if rel_ok {
 					kind := workspace.classify_path(resolved)
 					// Explicit file target bypasses exclude globs unless non-mutable dialect.
@@ -397,7 +399,7 @@ collect_mutants_for_source :: proc(
 		}
 		for i in 0 ..< sc {
 			prog := scripts[i].parse.program
-			if prog == nil || scripts[i].parse.has_fatal_error {
+			if prog == nil || scripts[i].parse.has_fatal_error || scripts[i].parse.has_errors {
 				continue
 			}
 			_collect_from_program(out_arena, &sf, prog, file_rel_a, file_abs_a, .Svelte, enabled, next_id, out, alloc)
@@ -405,7 +407,7 @@ collect_mutants_for_source :: proc(
 
 	case .Astro:
 		ares := astro.parse(&parse_arena, &sf, &bag, astro.ASTRO_OPTIONS_DEFAULT)
-		if ares.oom_hit || ares.doc == nil {
+		if ares.oom_hit || ares.has_errors || ares.doc == nil {
 			return false
 		}
 		if ares.doc.frontmatter != nil && ares.doc.frontmatter.program != nil {
@@ -416,7 +418,7 @@ collect_mutants_for_source :: proc(
 		pres := parser.parse(&parse_arena, &sf, &bag, parser.Parse_Options{
 			skip_module_record = true,
 		})
-		if pres.has_fatal_error || pres.program == nil {
+		if pres.has_fatal_error || pres.has_errors || pres.program == nil {
 			return false
 		}
 		_collect_from_program(out_arena, &sf, pres.program, file_rel_a, file_abs_a, .Js_Ts, enabled, next_id, out, alloc)
@@ -537,10 +539,9 @@ _visit_enter_node :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Co
 		return .Continue
 
 	case ^ast.Ts_Enum_Declaration:
-		if n.declare || n.is_const {
-			return .Skip_Children
-		}
-		return .Continue
+		// P0-5: Skip ALL TypeScript enum declarations unconditionally (mutating enum initializers
+		// with runtime schemata breaks TS18033/TS1061 constant-expression requirements).
+		return .Skip_Children
 
 	case ^ast.Export_Declaration:
 		if n.export_kind == .Type {
@@ -677,8 +678,23 @@ _collect_binary_expr :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.B
 	}
 
 	needs_semi := _expr_needs_stmt_semi(wctx, n.span)
+	// P0-5: Guard binary operator token merging (`a+-b`->`a- -b`, `a-+b`->`a+ +b`, `a*/*c*/b`->`a/ /*c*/b`, `a*/re/`->`a/ /re/`).
+	pad_left := op_span.start > n.span.start && _is_op_merge_byte(cctx.sf.text[op_span.start - 1])
+	pad_right := op_span.end < n.span.end && _is_op_merge_byte(cctx.sf.text[op_span.end])
 	for i in 0 ..< reps.count {
-		repl, rok := _replace_subspan_arena(cctx.out_arena, cctx.sf.text, n.span, op_span, reps.ops[i])
+		op_buf: [8]u8 = ---
+		op_len := 0
+		if pad_left {
+			op_buf[op_len] = ' '
+			op_len += 1
+		}
+		copy(op_buf[op_len:], reps.ops[i])
+		op_len += len(reps.ops[i])
+		if pad_right {
+			op_buf[op_len] = ' '
+			op_len += 1
+		}
+		repl, rok := _replace_subspan_arena(cctx.out_arena, cctx.sf.text, n.span, op_span, string(op_buf[:op_len]))
 		if !rok {
 			continue
 		}
@@ -704,9 +720,38 @@ _collect_logical_expr :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.
 		return
 	}
 
+	// P0-4: Chained `a ?? b ?? c` replacing outer `??` with `&&` requires parenthesizing
+	// unparenthesized `.Coalesce` sub-expressions (`(a ?? b) && c`) because JS forbids mixing `??` and `&&`.
+	wrap_left := false
+	wrap_right := false
+	if n.op == .Coalesce {
+		if l_log, is_log := n.left.(^ast.Logical_Expr); is_log && l_log.op == .Coalesce {
+			wrap_left = true
+		}
+		if r_log, is_log := n.right.(^ast.Logical_Expr); is_log && r_log.op == .Coalesce {
+			wrap_right = true
+		}
+	}
+
 	needs_semi := _expr_needs_stmt_semi(wctx, n.span)
 	for i in 0 ..< reps.count {
-		repl, rok := _replace_subspan_arena(cctx.out_arena, cctx.sf.text, n.span, op_span, reps.ops[i])
+		repl: string
+		rok: bool
+		if wrap_left || wrap_right {
+			repl, rok = _build_logical_wrapped_repl(
+				cctx.out_arena,
+				cctx.sf.text,
+				n.span,
+				left_span,
+				op_span,
+				right_span,
+				reps.ops[i],
+				wrap_left,
+				wrap_right,
+			)
+		} else {
+			repl, rok = _replace_subspan_arena(cctx.out_arena, cctx.sf.text, n.span, op_span, reps.ops[i])
+		}
 		if !rok {
 			continue
 		}
@@ -733,7 +778,10 @@ _collect_unary_expr :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.Un
 		if !found {
 			return
 		}
-		plus_op := " +" if (n.span.start > 0 && cctx.sf.text[n.span.start - 1] == '+') else "+"
+		// P0-5: Prevent BOTH `a+-b` -> `a++b` AND `-+a` -> `++a` token merging!
+		pad_l := n.span.start > 0 && cctx.sf.text[n.span.start - 1] == '+'
+		pad_r := int(op_span.end) < len(cctx.sf.text) && cctx.sf.text[op_span.end] == '+'
+		plus_op := " + " if (pad_l && pad_r) else (" +" if pad_l else ("+ " if pad_r else "+"))
 		repl, rok := _replace_subspan_arena(cctx.out_arena, cctx.sf.text, n.span, op_span, plus_op)
 		if !rok {
 			return
@@ -913,6 +961,11 @@ _collect_boolean_literal :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^a
 	if !n.value && _is_direct_loop_condition(wctx, rawptr(n)) {
 		return
 	}
+	// P2-4: Avoid duplicate `true -> false` / `false -> true` mutants when `.Conditional`
+	// already mutates the direct test expression of `if`/`ternary`/`while`/`do-while`/`for`.
+	if .Conditional in cctx.enabled && _is_direct_conditional_test(wctx, rawptr(n)) {
+		return
+	}
 	repl := "false" if n.value else "true"
 	needs_semi := _expr_needs_stmt_semi(wctx, n.span)
 	_emit_mutant(cctx, .Boolean, n.span, repl, false, .Expr, 0, false, needs_semi)
@@ -984,6 +1037,10 @@ _collect_block_stmt :: proc(cctx: ^_Collect_Ctx, _: ^ast.Walk_Ctx, n: ^ast.Block
 	if .Block not_in cctx.enabled || len(n.body) == 0 {
 		return
 	}
+	// P2-4: Skip blocks containing ONLY TypeScript type-only declarations (`{ type T = number; }`).
+	if _stmts_are_type_only(n.body) {
+		return
+	}
 	if !_span_is_braced_block(cctx.sf.text, n.span) {
 		return
 	}
@@ -993,6 +1050,10 @@ _collect_block_stmt :: proc(cctx: ^_Collect_Ctx, _: ^ast.Walk_Ctx, n: ^ast.Block
 @(private = "file")
 _collect_function_body :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.Function_Body) {
 	if .Block not_in cctx.enabled || len(n.statements) == 0 {
+		return
+	}
+	// P2-4: Skip function bodies containing ONLY TypeScript type-only declarations.
+	if _stmts_are_type_only(n.statements) {
 		return
 	}
 	if !_span_is_braced_block(cctx.sf.text, n.span) {
@@ -1016,6 +1077,10 @@ _collect_function_body :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast
 @(private = "file")
 _collect_chain_expr :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.Chain_Expr) {
 	if .Optional_Chain not_in cctx.enabled || sp.length(n.span) > MAX_EXPR_MUTANT_BYTES {
+		return
+	}
+	// P0-6: NEVER wrap `delete obj?.prop` in a ternary (would turn `delete` into a no-op even in dry-run!).
+	if _is_inside_delete_operand(wctx, rawptr(n)) {
 		return
 	}
 	needs_semi := _expr_needs_stmt_semi(wctx, n.span)
@@ -1042,7 +1107,9 @@ _collect_chain_expr :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.Ch
 			if e.optional {
 				obj_s := ast.expr_span(e.object)
 				if qdot, ok := _find_operator_between(cctx.sf.text, obj_s.end, e.property.span.start, "?."); ok {
-					if repl, rok := _replace_subspan_arena(cctx.out_arena, cctx.sf.text, n.span, qdot, "."); rok {
+					// P2-2: `1?.toString()` -> `1 .toString()` (avoid `1.toString()` SyntaxError!).
+					dot_repl := " ." if (qdot.start > 0 && cctx.sf.text[qdot.start - 1] >= '0' && cctx.sf.text[qdot.start - 1] <= '9') else "."
+					if repl, rok := _replace_subspan_arena(cctx.out_arena, cctx.sf.text, n.span, qdot, dot_repl); rok {
 						_emit_mutant(cctx, .Optional_Chain, n.span, repl, false, .Optional_Chain, 0, false, needs_semi)
 					}
 				}
@@ -1053,7 +1120,8 @@ _collect_chain_expr :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.Ch
 			if e.optional && e.field != nil {
 				obj_s := ast.expr_span(e.object)
 				if qdot, ok := _find_operator_between(cctx.sf.text, obj_s.end, e.field.span.start, "?."); ok {
-					if repl, rok := _replace_subspan_arena(cctx.out_arena, cctx.sf.text, n.span, qdot, "."); rok {
+					dot_repl := " ." if (qdot.start > 0 && cctx.sf.text[qdot.start - 1] >= '0' && cctx.sf.text[qdot.start - 1] <= '9') else "."
+					if repl, rok := _replace_subspan_arena(cctx.out_arena, cctx.sf.text, n.span, qdot, dot_repl); rok {
 						_emit_mutant(cctx, .Optional_Chain, n.span, repl, false, .Optional_Chain, 0, false, needs_semi)
 					}
 				}
@@ -1101,13 +1169,8 @@ _collect_call_expr :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.Cal
 	// Skip `$inspect(...)` completely (dev-only diagnostic rune); for all other runes still descend
 	// into arguments so `$state(a + b)` / `$derived(x > 0)` / `$effect(() => { ... })` get mutated.
 	if cctx.dialect == .Svelte && is_svelte_rune_call(n) {
-		if id, ok := n.callee.(^ast.Ident_Ref); ok && id.name == "$inspect" {
+		if _is_svelte_inspect_call(n) {
 			return .Skip_Children
-		}
-		if sm, ok := n.callee.(^ast.Static_Member_Expr); ok {
-			if obj_id, ok2 := sm.object.(^ast.Ident_Ref); ok2 && obj_id.name == "$inspect" {
-				return .Skip_Children
-			}
 		}
 		return .Continue
 	}
@@ -1135,8 +1198,8 @@ _collect_call_expr :: proc(cctx: ^_Collect_Ctx, wctx: ^ast.Walk_Ctx, n: ^ast.Cal
 			}
 		}
 	} else if prop_name == "slice" && !mem_expr.optional && !n.optional && !_inside_chain_expr(wctx) {
-		// Safe no-op mutation: `arr.slice(...)` -> `arr` (receiver copy).
-		if sp.length(n.span) <= MAX_EXPR_MUTANT_BYTES {
+		// P0-5: Reject `super.slice(...)` because standalone `(super)` is a SyntaxError!
+		if _, is_super := mem_expr.object.(^ast.Super_Expr); !is_super && sp.length(n.span) <= MAX_EXPR_MUTANT_BYTES {
 			obj_span := ast.expr_span(mem_expr.object)
 			if obj_src, ok := sp.slice(obj_span, cctx.sf.text); ok && len(obj_src) > 0 {
 				if repl, err := arena.alloc_string(cctx.out_arena, obj_src); err == nil {
@@ -1883,8 +1946,208 @@ _resolve_target_path :: proc(norm_root: string, raw: string, alloc: mem.Allocato
 	return cleaned, cerr == nil
 }
 
+@(private = "file", require_results)
+_is_op_merge_byte :: proc "contextless" (b: u8) -> bool {
+	switch b {
+	case '+', '-', '*', '/', '=', '<', '>', '&', '|', '!', '?':
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_build_logical_wrapped_repl :: proc(
+	a: ^arena.Arena,
+	text: string,
+	outer: sp.Span,
+	left_span: sp.Span,
+	op_span: sp.Span,
+	right_span: sp.Span,
+	op_repl: string,
+	wrap_left: bool,
+	wrap_right: bool,
+) -> (
+	string,
+	bool,
+) {
+	if !sp.contains(outer, left_span) || !sp.contains(outer, op_span) || !sp.contains(outer, right_span) {
+		return "", false
+	}
+	if int(outer.end) > len(text) || left_span.end > op_span.start || op_span.end > right_span.start {
+		return "", false
+	}
+	p0 := text[outer.start:left_span.start]
+	pl := text[left_span.start:left_span.end]
+	pm1 := text[left_span.end:op_span.start]
+	pm2 := text[op_span.end:right_span.start]
+	pr := text[right_span.start:right_span.end]
+	p1 := text[right_span.end:outer.end]
+
+	total := len(p0) + len(pl) + len(pm1) + len(op_repl) + len(pm2) + len(pr) + len(p1)
+	if wrap_left {
+		total += 2
+	}
+	if wrap_right {
+		total += 2
+	}
+	buf, err := arena.alloc_slice(a, u8, total)
+	if err != nil {
+		return "", false
+	}
+	off := 0
+	copy(buf[off:], p0)
+	off += len(p0)
+	if wrap_left {
+		buf[off] = '('
+		off += 1
+	}
+	copy(buf[off:], pl)
+	off += len(pl)
+	if wrap_left {
+		buf[off] = ')'
+		off += 1
+	}
+	copy(buf[off:], pm1)
+	off += len(pm1)
+	copy(buf[off:], op_repl)
+	off += len(op_repl)
+	copy(buf[off:], pm2)
+	off += len(pm2)
+	if wrap_right {
+		buf[off] = '('
+		off += 1
+	}
+	copy(buf[off:], pr)
+	off += len(pr)
+	if wrap_right {
+		buf[off] = ')'
+		off += 1
+	}
+	copy(buf[off:], p1)
+	return string(buf), true
+}
+
+@(private = "file", require_results)
+_is_svelte_inspect_call :: proc "contextless" (call: ^ast.Call_Expr) -> bool {
+	if call == nil {
+		return false
+	}
+	return _callee_is_svelte_inspect(call.callee)
+}
+
+@(private = "file", require_results)
+_callee_is_svelte_inspect :: proc "contextless" (callee: ast.Expr) -> bool {
+	#partial switch c in callee {
+	case ^ast.Ident_Ref:
+		return c.name == "$inspect"
+	case ^ast.Static_Member_Expr:
+		if obj_id, ok := c.object.(^ast.Ident_Ref); ok {
+			return obj_id.name == "$inspect"
+		}
+		if inner_call, ok := c.object.(^ast.Call_Expr); ok {
+			return _is_svelte_inspect_call(inner_call)
+		}
+	case ^ast.Paren_Expr:
+		return _callee_is_svelte_inspect(c.expression)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_inside_delete_operand :: proc "contextless" (wctx: ^ast.Walk_Ctx, node_ptr: rawptr) -> bool {
+	child_ptr := node_ptr
+	for lvl := 0; ; lvl += 1 {
+		anc, ok := ast.walk_ctx_ancestor(wctx, lvl)
+		if !ok {
+			return false
+		}
+		#partial switch a in anc {
+		case ^ast.Paren_Expr:
+			child_ptr = rawptr(a)
+			continue
+		case ^ast.Unary_Expr:
+			return a.op == .Delete && ast.expr_rawptr(a.argument) == child_ptr
+		case:
+			return false
+		}
+	}
+}
+
+@(private = "file", require_results)
+_is_direct_conditional_test :: proc "contextless" (wctx: ^ast.Walk_Ctx, node_ptr: rawptr) -> bool {
+	child_ptr := node_ptr
+	for lvl := 0; ; lvl += 1 {
+		anc, ok := ast.walk_ctx_ancestor(wctx, lvl)
+		if !ok {
+			return false
+		}
+		#partial switch a in anc {
+		case ^ast.Paren_Expr:
+			child_ptr = rawptr(a)
+			continue
+		case ^ast.If_Stmt:
+			return ast.expr_rawptr(a.test) == child_ptr
+		case ^ast.Conditional_Expr:
+			return ast.expr_rawptr(a.test) == child_ptr
+		case ^ast.While_Stmt:
+			return ast.expr_rawptr(a.test) == child_ptr
+		case ^ast.Do_While_Stmt:
+			return ast.expr_rawptr(a.test) == child_ptr
+		case ^ast.For_Stmt:
+			return ast.expr_rawptr(a.test) == child_ptr
+		case:
+			return false
+		}
+	}
+}
+
+@(private = "file", require_results)
+_stmts_are_type_only :: proc "contextless" (stmts: []ast.Stmt) -> bool {
+	for s in stmts {
+		#partial switch st in s {
+		case ^ast.Ts_Type_Alias_Declaration,
+		     ^ast.Ts_Interface_Declaration,
+		     ^ast.Empty_Stmt:
+			continue
+		case ^ast.Ts_Module_Declaration:
+			if st.declare {
+				continue
+			}
+			return false
+		case ^ast.Ts_Enum_Declaration:
+			if st.declare {
+				continue
+			}
+			return false
+		case ^ast.Function_Node:
+			if st.kind == .TS_Declare_Function || st.kind == .TS_Empty_Body_Function || (.Declare in st.flags) {
+				continue
+			}
+			return false
+		case ^ast.Class_Node:
+			if .Declare in st.flags {
+				continue
+			}
+			return false
+		case ^ast.Variable_Declaration:
+			if st.declare {
+				continue
+			}
+			return false
+		case:
+			return false
+		}
+	}
+	return true
+}
+
 @(private = "package", require_results)
-_normalize_rel_path_alloc :: proc(raw: string, norm_root: string, alloc: mem.Allocator) -> (string, bool) {
+_normalize_rel_path_alloc :: proc(
+	raw: string,
+	norm_root: string,
+	alloc: mem.Allocator,
+	canon_root: string = "",
+) -> (string, bool) {
 	if len(raw) == 0 {
 		return "", true
 	}
@@ -1910,6 +2173,8 @@ _normalize_rel_path_alloc :: proc(raw: string, norm_root: string, alloc: mem.All
 	s := string(buf[:w])
 	if len(norm_root) > 0 && len(s) > len(norm_root) && s[:len(norm_root)] == norm_root && s[len(norm_root)] == '/' {
 		s = s[len(norm_root) + 1:]
+	} else if len(canon_root) > 0 && len(s) > len(canon_root) && s[:len(canon_root)] == canon_root && s[len(canon_root)] == '/' {
+		s = s[len(canon_root) + 1:]
 	}
 	for len(s) >= 2 && s[0] == '.' && s[1] == '/' {
 		s = s[2:]

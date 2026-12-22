@@ -104,8 +104,8 @@ render_mutate_setup_mjs :: proc(cov_dir: string, alloc: mem.Allocator) -> (strin
 
 // Renders `<run_dir>/vitest.mutate.mjs` using ESM-safe `vitest/package.json` ->
 // `vite/package.json` -> `exports['.']` resolution, probing `vitest.config.*` before
-// `vite.config.*`, injecting our `enforce: 'pre'` schemata loader plugin, and disabling
-// `experimental.fsModuleCache`.
+// `vite.config.*`, injecting our `enforce: 'pre'` schemata loader plugin, forcing `isolate: true`,
+// allowing sandbox paths in `server.fs.allow`, and disabling `experimental.fsModuleCache`.
 @(require_results)
 render_vitest_mutate_mjs :: proc(
 	project_root: string,
@@ -127,7 +127,7 @@ render_vitest_mutate_mjs :: proc(
 	_, _ = io.write_string(w, "import { createRequire } from 'node:module';\n")
 	_, _ = io.write_string(w, "import fs from 'node:fs';\n")
 	_, _ = io.write_string(w, "import path from 'node:path';\n")
-	_, _ = io.write_string(w, "import { pathToFileURL } from 'node:url';\n\n")
+	_, _ = io.write_string(w, "import { fileURLToPath, pathToFileURL } from 'node:url';\n\n")
 
 	_, _ = io.write_string(w, "const projectRoot = ")
 	_ = test_core.write_json_string(w, project_root)
@@ -154,11 +154,12 @@ render_mutate_worker_mjs :: proc(
 	project_root: string,
 	mutate_config_path: string,
 	alloc: mem.Allocator,
+	manifest_path: string = "",
 ) -> (
 	string,
 	bool,
 ) {
-	b, berr := strings.builder_make(0, 5120, alloc)
+	b, berr := strings.builder_make(0, 6144, alloc)
 	if berr != .None {
 		return "", false
 	}
@@ -175,6 +176,8 @@ render_mutate_worker_mjs :: proc(
 	_ = test_core.write_json_string(w, project_root)
 	_, _ = io.write_string(w, ";\nconst mutateConfigPath = ")
 	_ = test_core.write_json_string(w, mutate_config_path)
+	_, _ = io.write_string(w, ";\nconst manifestPath = ")
+	_ = test_core.write_json_string(w, manifest_path)
 	_, _ = io.write_string(w, ";\nconst PROTO_PREFIX = ")
 	_ = test_core.write_json_string(w, WARM_PROTO_PREFIX)
 	_, _ = io.write_string(w, ";\n\n")
@@ -265,7 +268,7 @@ write_mutate_sandbox_files :: proc(
 		return {}, false
 	}
 
-	wrk_src, w_ok := render_mutate_worker_mjs(project_root, sf.config_path, alloc)
+	wrk_src, w_ok := render_mutate_worker_mjs(project_root, sf.config_path, alloc, sf.manifest_path)
 	if !w_ok {
 		return {}, false
 	}
@@ -329,17 +332,29 @@ parse_dry_run_coverage_dir :: proc(
 	cov._owned_strings = make([dynamic]string, 0, 32, alloc)
 
 	norm_root := _strip_trailing_slashes(project_root)
+	canon_raw := ""
+	canon_root := ""
+	if len(project_root) > 0 {
+		if real, rerr := os.get_absolute_path(project_root, alloc); rerr == nil && len(real) > 0 {
+			canon_raw = real
+			canon_root = _strip_trailing_slashes(real)
+		}
+	}
+	defer if len(canon_raw) > 0 {
+		delete(canon_raw, alloc)
+	}
 
 	intern_test_file :: proc(
 		cov: ^Dry_Run_Coverage,
 		raw_file: string,
 		norm_root: string,
+		canon_root: string,
 		alloc: mem.Allocator,
 	) -> string {
 		if len(raw_file) == 0 {
 			return ""
 		}
-		norm, nok := _normalize_rel_path_alloc(raw_file, norm_root, alloc)
+		norm, nok := _normalize_rel_path_alloc(raw_file, norm_root, alloc, canon_root)
 		if !nok || len(norm) == 0 {
 			if nok {
 				delete(norm, alloc)
@@ -358,7 +373,7 @@ parse_dry_run_coverage_dir :: proc(
 	}
 
 	if os.is_file(cov_dir) {
-		_parse_dry_run_ndjson_file(&cov, cov_dir, norm_root, intern_test_file, alloc)
+		_parse_dry_run_ndjson_file(&cov, cov_dir, norm_root, canon_root, intern_test_file, alloc)
 		return cov, true
 	}
 
@@ -382,7 +397,7 @@ parse_dry_run_coverage_dir :: proc(
 			continue
 		}
 		if full, jok := _join_path_alloc(cov_dir, fi.name, alloc); jok {
-			_parse_dry_run_ndjson_file(&cov, full, norm_root, intern_test_file, alloc)
+			_parse_dry_run_ndjson_file(&cov, full, norm_root, canon_root, intern_test_file, alloc)
 			delete(full, alloc)
 		}
 	}
@@ -395,7 +410,8 @@ _parse_dry_run_ndjson_file :: proc(
 	cov: ^Dry_Run_Coverage,
 	path: string,
 	norm_root: string,
-	intern_fn: proc(cov: ^Dry_Run_Coverage, raw_file: string, norm_root: string, alloc: mem.Allocator) -> string,
+	canon_root: string,
+	intern_fn: proc(cov: ^Dry_Run_Coverage, raw_file: string, norm_root: string, canon_root: string, alloc: mem.Allocator) -> string,
 	alloc: mem.Allocator,
 ) {
 	data, rerr := os.read_entire_file(path, alloc)
@@ -447,7 +463,7 @@ _parse_dry_run_ndjson_file :: proc(
 			}
 		} else if rec_type == "test" {
 			raw_file, _ := json.object_get_string(obj, "file")
-			tf := intern_fn(cov, raw_file, norm_root, alloc)
+			tf := intern_fn(cov, raw_file, norm_root, canon_root, alloc)
 			dur: i64 = 0
 			if d_i, ok_i := json.object_get_int(obj, "duration_ms"); ok_i && d_i > 0 {
 				dur = d_i
@@ -514,11 +530,12 @@ apply_dry_run_coverage :: proc(
 		m.is_static_hit = is_static
 
 		tests_src: []string
-		if list, has_list := cov.mutant_test_files[m.id]; has_list && len(list) > 0 {
-			tests_src = list[:]
-		} else if is_static && len(cov.all_test_files) > 0 {
-			// Static module-load mutant executes during import; run all observed test files.
+		// P2-8: If a mutant executes at module load (`is_static`), ALWAYS run all observed test files
+		// even if a subset also recorded per-test hits so module-load-only tests are never skipped!
+		if is_static && len(cov.all_test_files) > 0 {
 			tests_src = cov.all_test_files[:]
+		} else if list, has_list := cov.mutant_test_files[m.id]; has_list && len(list) > 0 {
+			tests_src = list[:]
 		}
 
 		if len(tests_src) == 0 && !is_static {
@@ -994,7 +1011,14 @@ run_mutate :: proc(opts: Mutate_Options, alloc: mem.Allocator) -> Mutate_Result 
 		}
 	}
 
-	env_hash := compute_env_hash(norm_root, spec.display_name, alloc)
+	env_hash := compute_env_hash(
+		norm_root,
+		spec.display_name,
+		alloc,
+		eff.config_path,
+		eff.timeout_ms,
+		eff.timeout_factor,
+	)
 
 	if len(runnable) > 0 {
 		_execute_mutant_pool(
@@ -1049,9 +1073,13 @@ _Pool_Shared :: struct {
 
 @(private = "file")
 _Worker_Arg :: struct {
-	shared:    ^_Pool_Shared,
-	worker_id: int,
+	shared:           ^_Pool_Shared,
+	worker_id:        int,
+	use_thread_alloc: bool,
 }
+
+@(private = "file")
+_MAX_WARM_WORKER_RESPAWNS :: 3
 
 @(private = "file")
 _execute_mutant_pool :: proc(
@@ -1095,14 +1123,14 @@ _execute_mutant_pool :: proc(
 	num_workers = min(num_workers, cfg.MAX_TEST_MUTATE_WORKERS)
 
 	if num_workers <= 1 {
-		arg := _Worker_Arg{shared = &shared, worker_id = 0}
+		arg := _Worker_Arg{shared = &shared, worker_id = 0, use_thread_alloc = false}
 		_worker_thread_loop(&arg)
 		return
 	}
 
 	args, aerr := make([]_Worker_Arg, num_workers, alloc)
 	if aerr != .None {
-		arg := _Worker_Arg{shared = &shared, worker_id = 0}
+		arg := _Worker_Arg{shared = &shared, worker_id = 0, use_thread_alloc = false}
 		_worker_thread_loop(&arg)
 		return
 	}
@@ -1110,7 +1138,7 @@ _execute_mutant_pool :: proc(
 
 	threads, terr := make([]^thread.Thread, num_workers, alloc)
 	if terr != .None {
-		arg := _Worker_Arg{shared = &shared, worker_id = 0}
+		arg := _Worker_Arg{shared = &shared, worker_id = 0, use_thread_alloc = false}
 		_worker_thread_loop(&arg)
 		return
 	}
@@ -1118,7 +1146,7 @@ _execute_mutant_pool :: proc(
 
 	spawned := 0
 	for i in 0 ..< num_workers {
-		args[i] = _Worker_Arg{shared = &shared, worker_id = i}
+		args[i] = _Worker_Arg{shared = &shared, worker_id = i, use_thread_alloc = true}
 		t := thread.create_and_start_with_poly_data(&args[i], _worker_thread_loop)
 		if t != nil {
 			threads[spawned] = t
@@ -1127,7 +1155,7 @@ _execute_mutant_pool :: proc(
 	}
 
 	if spawned == 0 {
-		arg := _Worker_Arg{shared = &shared, worker_id = 0}
+		arg := _Worker_Arg{shared = &shared, worker_id = 0, use_thread_alloc = false}
 		_worker_thread_loop(&arg)
 		return
 	}
@@ -1141,7 +1169,9 @@ _execute_mutant_pool :: proc(
 @(private = "file")
 _worker_thread_loop :: proc(arg: ^_Worker_Arg) {
 	sh := arg.shared
-	alloc := sh.alloc
+	// P1-5: In multi-threaded mode, use each OS thread's thread-safe default allocator rather
+	// than sharing the caller's possibly single-threaded allocator across threads!
+	alloc := context.allocator if arg.use_thread_alloc else sh.alloc
 
 	active_name := fmt.aprintf("active-%d.txt", arg.worker_id, allocator = alloc)
 	defer delete(active_name, alloc)
@@ -1161,6 +1191,7 @@ _worker_thread_loop :: proc(arg: ^_Worker_Arg) {
 
 	warm: Warm_Worker_Proc
 	warm_supported := sh.has_node && sh.eff.runner_kind != .Custom && sh.eff.runner_kind != .Node
+	crash_respawns := 0
 	defer if warm.alive {
 		_ = warm_worker_write_line(&warm, `{"quit":true}` + "\n")
 		warm_worker_close(&warm)
@@ -1211,7 +1242,7 @@ _worker_thread_loop :: proc(arg: ^_Worker_Arg) {
 			sh.mutant_cov_ms[m_idx],
 		)
 
-		// 2. Try executing via persistent warm Vitest worker (respawning automatically after Timeout/crash).
+		// 2. Try executing via persistent warm Vitest worker (respawning on Timeout & up to 3 crash respawns).
 		executed := false
 		if warm_supported {
 			if !warm.alive {
@@ -1221,9 +1252,14 @@ _worker_thread_loop :: proc(arg: ^_Worker_Arg) {
 			}
 			if warm_supported && warm.alive {
 				executed = _run_mutant_on_warm_worker(&warm, sh, m, timeout_ms, alloc)
-				if !executed && !warm.alive && m.status == .Pending {
-					// Worker crashed mid-task without timing out; fall back safely for this mutant.
-					warm_supported = false
+				if executed {
+					crash_respawns = 0
+				} else if !warm.alive && m.status == .Pending {
+					// P2-6: Allow up to `_MAX_WARM_WORKER_RESPAWNS` bounded respawns before falling back.
+					crash_respawns += 1
+					if crash_respawns > _MAX_WARM_WORKER_RESPAWNS {
+						warm_supported = false
+					}
 				}
 			}
 		}
@@ -1233,8 +1269,8 @@ _worker_thread_loop :: proc(arg: ^_Worker_Arg) {
 			_run_mutant_fallback_vitest(sh, m, active_file, timeout_ms, alloc)
 		}
 
-		// 4. Persist final result into incremental SQLite cache.
-		if sh.cache != nil && sh.cache.opened && sh.cache.writable && m.status != .Pending {
+		// 4. P1-3: Persist ONLY deterministic outcomes (NEVER `.Runtime_Error`!).
+		if sh.cache != nil && sh.cache.opened && sh.cache.writable && is_cacheable_status(m.status) {
 			sync.mutex_lock(&sh.cache_mu)
 			_ = mutate_cache_put(
 				sh.cache,
@@ -1652,31 +1688,14 @@ if (!state) {
 		perTestHits: new Map(),
 		perTestMeta: new Map(),
 		covPath: path.join(covDir, 'cov-' + process.pid + '-' + threadId + '-' + nonce + '.ndjson'),
-		flushedStatic: false,
+		flush: null,
 	};
-	process[STATE_KEY] = state;
-}
-
-if (mode === 'dry-run') {
-	globalThis.__mm = function mimirMutateDryRun(id) {
-		if (state.currentTestKey === null) {
-			state.staticHits.add(id);
-		} else {
-			let set = state.perTestHits.get(state.currentTestKey);
-			if (!set) {
-				set = new Set();
-				state.perTestHits.set(state.currentTestKey, set);
-			}
-			set.add(id);
-		}
-		return false;
-	};
-
-	const flushDryRun = () => {
+	// P0-2: Flush staticHits cleanly on every test file by clearing after serializing (no sticky one-shot guard).
+	state.flush = () => {
 		const lines = [];
-		if (state.staticHits.size > 0 && !state.flushedStatic) {
+		if (state.staticHits.size > 0) {
 			lines.push(JSON.stringify({ type: 'static', ids: Array.from(state.staticHits) }));
-			state.flushedStatic = true;
+			state.staticHits.clear();
 		}
 		for (const [key, meta] of state.perTestMeta.entries()) {
 			const hitSet = state.perTestHits.get(key);
@@ -1699,9 +1718,28 @@ if (mode === 'dry-run') {
 			}
 		}
 	};
+	// P1-9: Register process exit hooks ONLY ONCE per worker process (prevents MaxListenersExceededWarning).
+	if (mode === 'dry-run') {
+		process.on('beforeExit', state.flush);
+		process.on('exit', state.flush);
+	}
+	process[STATE_KEY] = state;
+}
 
-	process.on('beforeExit', flushDryRun);
-	process.on('exit', flushDryRun);
+if (mode === 'dry-run') {
+	globalThis.__mm = function mimirMutateDryRun(id) {
+		if (state.currentTestKey === null) {
+			state.staticHits.add(id);
+		} else {
+			let set = state.perTestHits.get(state.currentTestKey);
+			if (!set) {
+				set = new Set();
+				state.perTestHits.set(state.currentTestKey, set);
+			}
+			set.add(id);
+		}
+		return false;
+	};
 
 	try {
 		const vitest = await import('vitest');
@@ -1710,7 +1748,8 @@ if (mode === 'dry-run') {
 				const st = typeof vitest.expect?.getState === 'function' ? vitest.expect.getState() : null;
 				const testFile = (ctx && ctx.task && ctx.task.file && ctx.task.file.filepath) || (st && st.testPath) || '';
 				const testName = (ctx && ctx.task && ctx.task.name) || (st && st.currentTestName) || 'unknown';
-				const key = testFile + '\x00' + testName;
+				// P1-9: Prefer unique ctx.task.id so duplicate test names across describe blocks never collide!
+				const key = (ctx && ctx.task && ctx.task.id) || (testFile + '\x00' + testName);
 				state.currentTestKey = key;
 				state.currentTestStart = performance.now();
 				if (!state.perTestHits.has(key)) {
@@ -1730,7 +1769,7 @@ if (mode === 'dry-run') {
 		}
 		if (typeof vitest.afterAll === 'function') {
 			vitest.afterAll(() => {
-				flushDryRun();
+				if (state.flush) state.flush();
 			});
 		}
 	} catch {
@@ -1801,7 +1840,8 @@ function resolveViteEsmEntry(rootDir) {
 }
 
 const viteEntry = resolveViteEsmEntry(projectRoot);
-const { loadConfigFromFile } = await import(pathToFileURL(viteEntry).href);
+const viteMod = await import(pathToFileURL(viteEntry).href);
+const { loadConfigFromFile, searchForWorkspaceRoot } = viteMod;
 
 const CONFIG_CANDIDATES = [
 	'vitest.config.ts',
@@ -1831,12 +1871,19 @@ function discoverUserConfig(rootDir, explicitPath) {
 	return undefined;
 }
 
+// P1-1: Use fileURLToPath for file:// URLs so %20 / %5Bslug%5D decode faithfully!
 function normalizeLookupPath(p) {
 	let s = p;
-	if (s.startsWith('file://localhost/')) {
-		s = s.slice('file://localhost'.length);
-	} else if (s.startsWith('file://')) {
-		s = s.slice('file://'.length);
+	if (s.startsWith('file://')) {
+		try {
+			s = fileURLToPath(s);
+		} catch {
+			if (s.startsWith('file://localhost/')) {
+				s = s.slice('file://localhost'.length);
+			} else {
+				s = s.slice('file://'.length);
+			}
+		}
 	}
 	if (s.startsWith('/@fs/')) {
 		s = s.slice('/@fs'.length);
@@ -1873,7 +1920,16 @@ const mimirSchemataPlugin = {
 			}
 		}
 		const clean = normalizeLookupPath(qIdx >= 0 ? id.slice(0, qIdx) : id);
-		const entry = schemataByPath.get(clean);
+		let entry = schemataByPath.get(clean);
+		// P1-1: Fallback realpath lookup for symlinked paths!
+		if (!entry) {
+			try {
+				const real = fs.realpathSync(clean).replace(/\\/g, '/');
+				entry = schemataByPath.get(real);
+			} catch {
+				// Not an existing disk file.
+			}
+		}
 		if (!entry) {
 			return null;
 		}
@@ -1893,6 +1949,8 @@ function prependSetupFile(existing) {
 function patchTestConfig(testCfg) {
 	const next = testCfg && typeof testCfg === 'object' ? { ...testCfg } : {};
 	next.setupFiles = prependSetupFile(next.setupFiles);
+	// P0-3: Force isolate=true so mutated module-level constants (staticHits) NEVER leak across mutants!
+	next.isolate = true;
 	if (next.coverage && typeof next.coverage === 'object') {
 		next.coverage = { ...next.coverage, enabled: false };
 		delete next.coverage.thresholds;
@@ -1906,12 +1964,13 @@ function patchTestConfig(testCfg) {
 			if (patched.test && typeof patched.test === 'object') {
 				patched.test = { ...patched.test };
 				patched.test.setupFiles = prependSetupFile(patched.test.setupFiles);
+				patched.test.isolate = true;
 				if (patched.test.coverage && typeof patched.test.coverage === 'object') {
 					patched.test.coverage = { ...patched.test.coverage, enabled: false };
 					delete patched.test.coverage.thresholds;
 				}
 			} else {
-				patched.test = { setupFiles: [setupFile] };
+				patched.test = { setupFiles: [setupFile], isolate: true };
 			}
 			return patched;
 		});
@@ -1944,9 +2003,30 @@ const existingExperimental = baseConfig.experimental && typeof baseConfig.experi
 	: {};
 existingExperimental.fsModuleCache = false;
 
+// P1-1: Ensure sandbox setup/manifest directories are permitted by Vite server.fs.allow
+// (prevents /tmp fallback sandbox from being blocked by server.fs.strict).
+const existingServer = baseConfig.server && typeof baseConfig.server === 'object'
+	? { ...baseConfig.server }
+	: {};
+const existingFs = existingServer.fs && typeof existingServer.fs === 'object'
+	? { ...existingServer.fs }
+	: {};
+const wsRoot = typeof searchForWorkspaceRoot === 'function'
+	? searchForWorkspaceRoot(projectRoot)
+	: projectRoot;
+const allowList = Array.isArray(existingFs.allow) ? [...existingFs.allow] : [wsRoot];
+for (const dir of [projectRoot, path.dirname(setupFile), path.dirname(manifestPath)]) {
+	if (dir && !allowList.includes(dir)) {
+		allowList.push(dir);
+	}
+}
+existingFs.allow = allowList;
+existingServer.fs = existingFs;
+
 export default {
 	...baseConfig,
 	root: baseConfig.root ?? projectRoot,
+	server: existingServer,
 	experimental: existingExperimental,
 	plugins: [mimirSchemataPlugin, ...existingPlugins],
 	test: patchTestConfig(baseConfig.test),
@@ -1954,8 +2034,9 @@ export default {
 `
 
 @(private = "file")
-_MUTATE_WORKER_BODY :: `function emitProto(obj) {
-	process.stdout.write(PROTO_PREFIX + JSON.stringify(obj) + '\n');
+_MUTATE_WORKER_BODY :: `// P0-9: Leading '\n' guarantees PROTO_PREFIX always starts at column 0 even after user process.stdout.write('.')!
+function emitProto(obj) {
+	process.stdout.write('\n' + PROTO_PREFIX + JSON.stringify(obj) + '\n');
 }
 
 function resolvePackageEsmEntry(pkgJsonPath, subpath) {
@@ -2015,6 +2096,40 @@ function findFirstFailedTask(tasks, prefix) {
 	return null;
 }
 
+function findFirstFailedInModule(mod) {
+	if (!mod) return null;
+	if (typeof mod.children === 'object' && mod.children && typeof mod.children.allTests === 'function') {
+		for (const testCase of mod.children.allTests()) {
+			const r = typeof testCase.result === 'function' ? testCase.result() : testCase.result;
+			if (r && r.state === 'failed') {
+				return testCase.fullName || testCase.name || '(test)';
+			}
+		}
+	}
+	if (mod.task) {
+		const nested = findFirstFailedTask(mod.task.tasks, '');
+		if (nested) return nested;
+		if (mod.task.result && mod.task.result.state === 'fail') {
+			return mod.task.name || mod.moduleId || '(suite)';
+		}
+	}
+	const ok = typeof mod.ok === 'function' ? mod.ok() : true;
+	if (!ok) {
+		return mod.moduleId || '(module)';
+	}
+	return null;
+}
+
+let manifestFilePaths = [];
+if (manifestPath) {
+	try {
+		const mf = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+		manifestFilePaths = (mf.files || []).map((e) => e.fileAbs).filter(Boolean);
+	} catch {
+		manifestFilePaths = [];
+	}
+}
+
 let createVitest = null;
 try {
 	const projectReq = createRequire(path.join(projectRoot, 'package.json'));
@@ -2037,10 +2152,12 @@ if (!createVitest) {
 
 let vitest = null;
 try {
+	// P0-3: Force isolate=true on warm worker too so static module state never leaks across mutants.
 	vitest = await createVitest('test', {
 		config: mutateConfigPath,
 		watch: false,
 		run: true,
+		isolate: true,
 		maxWorkers: 1,
 		fileParallelism: false,
 		bail: 1,
@@ -2062,6 +2179,7 @@ if (!hasSpecsApi) {
 
 emitProto({ ready: true, api: 'v3-specs' });
 
+let lastWasStatic = false;
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 for await (const rawLine of rl) {
 	const line = rawLine.trim();
@@ -2079,10 +2197,19 @@ for await (const rawLine of rl) {
 	const startMs = performance.now();
 	const mutantId = Number(task.id) || 0;
 	const testFiles = Array.isArray(task.test_files) ? task.test_files : [];
+	const isStatic = Boolean(task.is_static_hit);
 	writeActiveId(mutantId);
 
 	try {
-		if (task.is_static_hit) {
+		// P0-3: Invalidate Vite module graph & Vitest file caches when entering OR leaving any static-hit mutant!
+		if (isStatic || lastWasStatic) {
+			if (typeof vitest.invalidateFile === 'function') {
+				for (const fp of manifestFilePaths) {
+					try {
+						vitest.invalidateFile(fp);
+					} catch {}
+				}
+			}
 			if (vitest.vite && vitest.vite.moduleGraph && typeof vitest.vite.moduleGraph.invalidateAll === 'function') {
 				vitest.vite.moduleGraph.invalidateAll();
 			}
@@ -2094,39 +2221,86 @@ for await (const rawLine of rl) {
 				}
 			}
 		}
+		lastWasStatic = isStatic;
 
-		if (vitest.state && typeof vitest.state.clearErrors === 'function') {
-			vitest.state.clearErrors();
+		// P0-1: Fully reset Vitest internal run state & bail cancellation flag before each mutant!
+		if (vitest.state) {
+			if (vitest.state.filesMap && typeof vitest.state.filesMap.clear === 'function') {
+				vitest.state.filesMap.clear();
+			}
+			if (vitest.state.idMap && typeof vitest.state.idMap.clear === 'function') {
+				vitest.state.idMap.clear();
+			}
+			if (vitest.state.errorsSet && typeof vitest.state.errorsSet.clear === 'function') {
+				vitest.state.errorsSet.clear();
+			}
+			if (typeof vitest.state.clearErrors === 'function') {
+				vitest.state.clearErrors();
+			}
+		}
+		if ('isCancelling' in vitest) {
+			vitest.isCancelling = false;
 		}
 
 		const specs = await vitest.globTestSpecifications(testFiles);
-		await vitest.runTestSpecifications(specs, true);
+		// P1-2: Never report false 'survived' if globTestSpecifications matched 0 test files!
+		if (!Array.isArray(specs) || specs.length === 0) {
+			emitProto({
+				id: mutantId,
+				status: 'no_coverage',
+				killing_test: '',
+				duration_ms: Math.max(1, Math.round(performance.now() - startMs)),
+			});
+			continue;
+		}
 
-		const files = vitest.state && typeof vitest.state.getFiles === 'function'
-			? vitest.state.getFiles()
-			: [];
-		const unhandled = vitest.state && typeof vitest.state.getUnhandledErrors === 'function'
-			? vitest.state.getUnhandledErrors()
-			: [];
+		// P0-1 / P1-2: Pass allTestsRun = false and inspect the returned result / scoped spec keys.
+		const runRes = await vitest.runTestSpecifications(specs, false);
 
 		let killingTest = '';
 		let failed = false;
-		for (const f of files) {
-			const first = findFirstFailedTask(f.tasks, '');
-			if (first) {
-				killingTest = first;
-				failed = true;
-				break;
+
+		if (runRes && Array.isArray(runRes.testModules)) {
+			for (const mod of runRes.testModules) {
+				const first = findFirstFailedInModule(mod);
+				if (first) {
+					killingTest = first;
+					failed = true;
+					break;
+				}
 			}
-			if (f.result && f.result.state === 'fail') {
-				killingTest = f.name || '(suite)';
+			if (!failed && Array.isArray(runRes.unhandledErrors) && runRes.unhandledErrors.length > 0) {
 				failed = true;
-				break;
+				killingTest = '(unhandled)';
 			}
-		}
-		if (!failed && Array.isArray(unhandled) && unhandled.length > 0) {
-			failed = true;
-			killingTest = '(unhandled)';
+		} else {
+			const specKeys = specs
+				.map((s) => (Array.isArray(s) ? s[1] : (s && s.moduleId) || ''))
+				.filter(Boolean);
+			const files = vitest.state && typeof vitest.state.getFiles === 'function'
+				? (specKeys.length > 0 ? vitest.state.getFiles(specKeys) : vitest.state.getFiles())
+				: [];
+			const unhandled = vitest.state && typeof vitest.state.getUnhandledErrors === 'function'
+				? vitest.state.getUnhandledErrors()
+				: [];
+
+			for (const f of files) {
+				const first = findFirstFailedTask(f.tasks, '');
+				if (first) {
+					killingTest = first;
+					failed = true;
+					break;
+				}
+				if (f.result && f.result.state === 'fail') {
+					killingTest = f.name || '(suite)';
+					failed = true;
+					break;
+				}
+			}
+			if (!failed && Array.isArray(unhandled) && unhandled.length > 0) {
+				failed = true;
+				killingTest = '(unhandled)';
+			}
 		}
 
 		emitProto({

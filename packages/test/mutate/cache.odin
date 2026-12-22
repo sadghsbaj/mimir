@@ -1,6 +1,8 @@
 #+vet explicit-allocators
 package test_mutate
 
+import "base:intrinsics"
+import "core:fmt"
 import "core:hash/xxhash"
 import "core:mem"
 import "core:os"
@@ -8,6 +10,10 @@ import "core:slice"
 import "core:strings"
 import "core:time"
 import sqlite "mimir_sqlite:."
+import test_core "mimir_test:core"
+
+@(private = "file")
+_g_cache_probe_seq: u64 = 0
 
 MUTATE_CACHE_DB_FILENAME  :: "mutate.v1.sqlite"
 MUTATE_CACHE_SCHEMA_VER   :: i64(1)
@@ -100,6 +106,13 @@ mutate_cache_open :: proc(
 		db, rc := sqlite.open(db_path, rw_flags, alloc)
 		if rc == .OK {
 			_ = sqlite.busy_timeout(&db, 5000)
+			// P2-5: Check existing `PRAGMA user_version` BEFORE setting schema version / DDL.
+			existing_ver, ver_rc := _probe_user_version(&db)
+			if ver_rc == .OK && existing_ver != 0 && existing_ver != MUTATE_CACHE_SCHEMA_VER {
+				_ = sqlite.close(&db)
+				delete(db_path, alloc)
+				return c
+			}
 			_ = sqlite.exec(&db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;", alloc)
 			if sqlite.exec(&db, _MUTATE_CACHE_DDL, alloc) == .OK {
 				c.db = db
@@ -275,43 +288,110 @@ mutate_cache_prune :: proc(c: ^Mutate_Cache) -> i64 {
 // Environment Hash & Transitive Forward-Dependency Closure Hash
 // =============================================================================
 
+// Returns true iff `status` is a deterministic mutation outcome safe to persist in SQLite cache.
+// P1-3: NEVER cache transient `.Runtime_Error`, `.Pending`, or `.Ignored` statuses!
+@(require_results)
+is_cacheable_status :: proc "contextless" (status: Mutant_Status) -> bool {
+	#partial switch status {
+	case .Killed, .Survived, .Timeout, .No_Coverage, .Compile_Error:
+		return true
+	}
+	return false
+}
+
 // Computes a deterministic `env_hash` covering mutation schema version, runner identity,
-// and project `package.json` / Vitest/Vite config files.
+// Node executable fingerprint, installed Vitest package version, all 12 Vite/Vitest config
+// variants + explicit config_path, `tsconfig.json`, `package.json`, and timeout parameters.
 @(require_results)
 compute_env_hash :: proc(
 	project_root: string,
 	runner_identity: string,
 	alloc: mem.Allocator,
+	config_path: string = "",
+	timeout_ms: int = 0,
+	timeout_factor: int = 0,
 ) -> u64 {
 	b: strings.Builder
-	strings.builder_init_len_cap(&b, 0, 512, alloc)
+	strings.builder_init_len_cap(&b, 0, 1024, alloc)
 	defer strings.builder_destroy(&b)
 
-	_ = strings.write_string(&b, "mimir-mutate-v1\x00")
-	_ = strings.write_string(&b, runner_identity)
-	_ = strings.write_byte(&b, 0)
+	fmt.sbprintf(&b, "mimir-mutate-v1\x00%s\x00t=%d\x00f=%d\n", runner_identity, timeout_ms, timeout_factor)
+
+	// P1-3: Fingerprint active Node binary (path + size + mtime_ns) without spawning a subprocess.
+	if node_bin, has_node := _resolve_node_executable(project_root, alloc); has_node {
+		_ = strings.write_string(&b, "node=")
+		_ = strings.write_string(&b, node_bin)
+		if fi, st_err := os.stat(node_bin, alloc); st_err == nil {
+			fmt.sbprintf(&b, ":%d:%d", fi.size, fi.modification_time._nsec)
+			os.file_info_delete(fi, alloc)
+		}
+		_ = strings.write_byte(&b, '\n')
+		delete(node_bin, alloc)
+	}
+
+	hash_file_into :: proc(b: ^strings.Builder, label: string, full_path: string, alloc: mem.Allocator) {
+		if data, rerr := os.read_entire_file(full_path, alloc); rerr == nil {
+			h := xxhash.XXH3_64(data)
+			_ = strings.write_string(b, label)
+			_ = strings.write_byte(b, '=')
+			_write_u64_hex(b, h)
+			_ = strings.write_byte(b, '\n')
+			delete(data, alloc)
+		}
+	}
+
+	if len(config_path) > 0 {
+		hash_file_into(&b, "explicit_cfg", config_path, alloc)
+	}
 
 	if len(project_root) > 0 {
-		config_files := [7]string{
+		// All 12 Vite/Vitest config variants + package.json + tsconfig.json.
+		config_files := [14]string{
 			"package.json",
+			"tsconfig.json",
 			"vitest.config.ts",
 			"vitest.config.mts",
+			"vitest.config.cts",
 			"vitest.config.js",
 			"vitest.config.mjs",
+			"vitest.config.cjs",
 			"vite.config.ts",
+			"vite.config.mts",
+			"vite.config.cts",
 			"vite.config.js",
+			"vite.config.mjs",
+			"vite.config.cjs",
 		}
 		for cf in config_files {
 			if full, ok := _join_path_alloc(project_root, cf, alloc); ok {
-				if data, rerr := os.read_entire_file(full, alloc); rerr == nil {
-					h := xxhash.XXH3_64(data)
-					_ = strings.write_string(&b, cf)
-					_ = strings.write_byte(&b, '=')
-					_write_u64_hex(&b, h)
-					_ = strings.write_byte(&b, '\n')
-					delete(data, alloc)
-				}
+				hash_file_into(&b, cf, full, alloc)
 				delete(full, alloc)
+			}
+		}
+
+		// Walk up for installed `node_modules/vitest/package.json`.
+		if cur, cerr := strings.clone(_strip_trailing_slashes(project_root), alloc); cerr == .None {
+			defer delete(cur, alloc)
+			for _ in 0 ..< 16 {
+				if vpkg, vok := _join_path_alloc(cur, "node_modules/vitest/package.json", alloc); vok {
+					if os.is_file(vpkg) {
+						hash_file_into(&b, "vitest_pkg", vpkg, alloc)
+						delete(vpkg, alloc)
+						break
+					}
+					delete(vpkg, alloc)
+				}
+				// Step to parent directory.
+				slash := strings.last_index_byte(cur, '/')
+				if slash <= 0 {
+					break
+				}
+				if parent, perr := strings.clone(cur[:slash], alloc); perr == .None {
+					delete(cur, alloc)
+					cur = parent
+				} else {
+					break
+				}
 			}
 		}
 	}
@@ -391,7 +471,15 @@ compute_test_closure_hash :: proc(
 	for rel in closure_files {
 		_ = strings.write_string(&b, rel)
 		_ = strings.write_byte(&b, '=')
-		if len(project_root) > 0 {
+		// P1-3: If `rel` is already absolute, read it directly without stripping `/` onto `project_root`!
+		if len(rel) > 0 && rel[0] == '/' {
+			if data, rerr := os.read_entire_file(rel, alloc); rerr == nil {
+				_write_u64_hex(&b, xxhash.XXH3_64(data))
+				delete(data, alloc)
+			} else {
+				_ = strings.write_string(&b, "missing")
+			}
+		} else if len(project_root) > 0 {
 			if full, ok := _join_path_alloc(project_root, rel, alloc); ok {
 				if data, rerr := os.read_entire_file(full, alloc); rerr == nil {
 					_write_u64_hex(&b, xxhash.XXH3_64(data))
@@ -575,8 +663,11 @@ _ensure_dir_and_gitignore :: proc(dir: string, alloc: mem.Allocator) -> bool {
 		}
 	}
 
-	// Probe writability with a tiny unique temp file so read-only dirs degrade cleanly everywhere.
-	probe, pok := _join_path_alloc(dir, ".mimir-mutate-probe.tmp", alloc)
+	// P2-5: Use PID + atomic sequence unique probe filename to avoid concurrent process races.
+	seq := intrinsics.atomic_add_explicit(&_g_cache_probe_seq, 1, .Relaxed) + 1
+	probe_name := fmt.aprintf(".mimir-mutate-probe-%d-%d.tmp", test_core.current_pid(), seq, allocator = alloc)
+	defer delete(probe_name, alloc)
+	probe, pok := _join_path_alloc(dir, probe_name, alloc)
 	if !pok {
 		return false
 	}

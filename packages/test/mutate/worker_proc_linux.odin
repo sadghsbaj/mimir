@@ -7,6 +7,7 @@ import "core:strings"
 import "core:sync"
 import "core:sys/linux"
 import "core:time"
+import test_core "mimir_test:core"
 
 @(private = "file")
 _g_linux_sigpipe_once: sync.Once
@@ -45,6 +46,53 @@ _sleep_ms :: proc "contextless" (ms: i32) {
 		return
 	}
 	_, _ = linux.poll(nil, ms)
+}
+
+@(private = "file", require_results)
+_relocate_above_stdio :: proc "contextless" (fd: linux.Fd, err_out: linux.Fd) -> linux.Fd {
+	if fd > _STDERR_FD {
+		return fd
+	}
+	moved, ferr := linux.fcntl(fd, linux.F_DUPFD_CLOEXEC, linux.Fd(3))
+	if ferr != .NONE {
+		_child_err_exit(err_out, ferr)
+	}
+	_ = linux.close(fd)
+	return moved
+}
+
+@(private = "package", require_results)
+_is_executable_file_platform :: proc(path: string, alloc: mem.Allocator) -> bool {
+	if len(path) == 0 {
+		return false
+	}
+	cpath, cerr := strings.clone_to_cstring(path, alloc)
+	if cerr != .None {
+		return false
+	}
+	defer delete(cpath, alloc)
+
+	st: linux.Statx = ---
+	for {
+		err := linux.statx(linux.AT_FDCWD, cpath, {}, {.TYPE, .MODE}, &st)
+		if err == .EINTR {
+			continue
+		}
+		if err != .NONE {
+			return false
+		}
+		break
+	}
+	if (st.mode & linux.S_IFMT) != linux.S_IFREG {
+		return false
+	}
+	for {
+		err := linux.faccessat(linux.AT_FDCWD, cpath, linux.X_OK)
+		if err == .EINTR {
+			continue
+		}
+		return err == .NONE
+	}
 }
 
 @(private = "package", require_results)
@@ -169,13 +217,19 @@ _warm_worker_start_platform :: proc(
 		_ = linux.close(out_pipe[0])
 		_ = linux.close(err_pipe[0])
 
+		// P0-8: Relocate ALL THREE pipe FDs above 2 (with CLOEXEC) BEFORE any dup2 so
+		// dup2(fd, 0/1/2) ALWAYS clears CLOEXEC on stdio and never clobbers another pipe end!
 		err_out := err_pipe[1]
 		if err_out <= _STDERR_FD {
-			if moved, ferr := linux.fcntl(err_out, linux.F_DUPFD_CLOEXEC, linux.Fd(3)); ferr == .NONE {
-				_ = linux.close(err_out)
-				err_out = moved
+			moved, ferr := linux.fcntl(err_out, linux.F_DUPFD_CLOEXEC, linux.Fd(3))
+			if ferr != .NONE {
+				_child_err_exit(err_out, ferr)
 			}
+			_ = linux.close(err_out)
+			err_out = moved
 		}
+		in_fd := _relocate_above_stdio(in_pipe[0], err_out)
+		out_fd := _relocate_above_stdio(out_pipe[1], err_out)
 
 		if pg_err := linux.setpgid(0, 0); pg_err != .NONE {
 			_child_err_exit(err_out, pg_err)
@@ -187,19 +241,15 @@ _warm_worker_start_platform :: proc(
 			linux.exit_group(127)
 		}
 
-		if _, derr := linux.dup2(in_pipe[0], _STDIN_FD); derr != .NONE {
+		if _, derr := linux.dup2(in_fd, _STDIN_FD); derr != .NONE {
 			_child_err_exit(err_out, derr)
 		}
-		if in_pipe[0] > _STDERR_FD {
-			_ = linux.close(in_pipe[0])
-		}
+		_ = linux.close(in_fd)
 
-		if _, derr := linux.dup2(out_pipe[1], _STDOUT_FD); derr != .NONE {
+		if _, derr := linux.dup2(out_fd, _STDOUT_FD); derr != .NONE {
 			_child_err_exit(err_out, derr)
 		}
-		if out_pipe[1] > _STDERR_FD {
-			_ = linux.close(out_pipe[1])
-		}
+		_ = linux.close(out_fd)
 
 		stderr_fd: linux.Fd
 		se_err: linux.Errno
@@ -216,6 +266,26 @@ _warm_worker_start_platform :: proc(
 		}
 		if stderr_fd > _STDERR_FD {
 			_ = linux.close(stderr_fd)
+		}
+
+		// P1-6: Close any inherited FDs >= 3 (except `err_out`) before execve.
+		cr_failed := false
+		if err_out > linux.Fd(3) {
+			if linux.close_range(linux.Fd(3), err_out - 1, {}) == .ENOSYS {
+				cr_failed = true
+			}
+		}
+		if !cr_failed && err_out < linux.Fd(max(i32)) {
+			if linux.close_range(err_out + 1, linux.Fd(max(i32)), {}) == .ENOSYS {
+				cr_failed = true
+			}
+		}
+		if cr_failed {
+			for fd := linux.Fd(3); fd < linux.Fd(1024); fd += 1 {
+				if fd != err_out {
+					_ = linux.close(fd)
+				}
+			}
 		}
 
 		if c_cwd != nil {
@@ -254,7 +324,7 @@ _warm_worker_start_platform :: proc(
 		_ = linux.close(out_pipe[0])
 		status: u32
 		for {
-			_, werr := linux.waitpid(pid, &status, {}, nil)
+			_, werr := linux.wait4(pid, &status, {}, nil)
 			if werr == .EINTR {
 				continue
 			}
@@ -267,20 +337,30 @@ _warm_worker_start_platform :: proc(
 	if rb_err != .None {
 		_ = linux.close(in_pipe[1])
 		_ = linux.close(out_pipe[0])
-		_ = linux.kill(linux.Pid(-i32(pid)), .SIGKILL)
+		if i64(pid) > 1 {
+			_ = linux.kill(linux.Pid(-i32(pid)), .SIGKILL)
+		}
 		status: u32
-		_, _ = linux.waitpid(pid, &status, {}, nil)
+		for {
+			_, werr := linux.wait4(pid, &status, {}, nil)
+			if werr == .EINTR {
+				continue
+			}
+			break
+		}
 		return {}, false
 	}
 
 	return Warm_Worker_Proc{
-		pid       = i64(pid),
-		pgid      = i64(pid),
-		stdin_fd  = i32(in_pipe[1]),
-		stdout_fd = i32(out_pipe[0]),
-		alive     = true,
-		read_buf  = rb,
-		_alloc    = alloc,
+		pid         = i64(pid),
+		pgid        = i64(pid),
+		stdin_fd    = i32(in_pipe[1]),
+		stdout_fd   = i32(out_pipe[0]),
+		stdin_open  = true,
+		stdout_open = true,
+		alive       = true,
+		read_buf    = rb,
+		_alloc      = alloc,
 	}, true
 }
 
@@ -358,6 +438,10 @@ _warm_worker_read_proto_platform :: proc(
 			continue
 		}
 
+		// P1-6: Explicitly fail on NVAL or unexpected revents instead of spinning!
+		if .NVAL in pfd[0].revents {
+			return "", .Error
+		}
 		if .IN in pfd[0].revents || .HUP in pfd[0].revents || .ERR in pfd[0].revents {
 			n, rerr := linux.read(linux.Fd(w.stdout_fd), tmp[:])
 			if rerr == .EINTR {
@@ -377,42 +461,64 @@ _warm_worker_read_proto_platform :: proc(
 			} else if oom {
 				return "", .Error
 			}
+		} else {
+			return "", .Error
 		}
 	}
 }
 
+@(private = "file")
+_close_worker_pipes :: proc(w: ^Warm_Worker_Proc) {
+	if w.stdin_open && w.stdin_fd >= 0 {
+		_ = linux.close(linux.Fd(w.stdin_fd))
+	}
+	w.stdin_open = false
+	w.stdin_fd = -1
+
+	if w.stdout_open && w.stdout_fd >= 0 {
+		_ = linux.close(linux.Fd(w.stdout_fd))
+	}
+	w.stdout_open = false
+	w.stdout_fd = -1
+}
+
 @(private = "package")
 _warm_worker_kill_platform :: proc(w: ^Warm_Worker_Proc, grace_ms: i64) {
-	if w.stdin_fd >= 0 {
-		_ = linux.close(linux.Fd(w.stdin_fd))
-		w.stdin_fd = -1
-	}
-	if w.stdout_fd >= 0 {
-		_ = linux.close(linux.Fd(w.stdout_fd))
-		w.stdout_fd = -1
-	}
-	if !w.alive || w.pid <= 0 {
+	_close_worker_pipes(w)
+	if !w.alive || w.pid <= 1 {
 		w.alive = false
 		return
 	}
 
 	pid := linux.Pid(w.pid)
+	has_pgid := w.pgid > 1
 	neg_pgid := linux.Pid(-i32(w.pgid))
 
-	_ = linux.kill(neg_pgid, .SIGTERM)
+	// P0-7 Race-free PGID kill protocol (mirrors packages/test/core/proc_linux.odin):
+	// 1. Send SIGTERM to -pgid while leader `pid` is STILL unreaped (kernel cannot recycle PID).
+	// 2. Poll leader exit with `waitid(.WEXITED | .WNOHANG | .WNOWAIT)` (keeps PID reserved!).
+	// 3. Escalate to SIGKILL on -pgid & wait for all PGID members to die BEFORE reaping leader.
+	// 4. Synchronously reap leader with blocking `wait4`; NEVER signal `-pgid` afterward!
+	if has_pgid {
+		_ = linux.kill(neg_pgid, .SIGTERM)
+	} else {
+		_ = linux.kill(pid, .SIGTERM)
+	}
+
 	eff_grace := grace_ms if grace_ms > 0 else 150
 	deadline := time.tick_now()
 	grace_dur := time.Duration(eff_grace) * time.Millisecond
 
-	status: u32
-	reaped := false
 	for {
-		wpid, werr := linux.waitpid(pid, &status, {.WNOHANG}, nil)
-		if werr == .EINTR {
+		sig_info: linux.Sig_Info
+		wi_err := linux.waitid(.PID, linux.Id(pid), &sig_info, {.WEXITED, .WNOHANG, .WNOWAIT}, nil)
+		if wi_err == .EINTR {
 			continue
 		}
-		if wpid == pid || werr == .ECHILD {
-			reaped = true
+		if wi_err == .NONE && sig_info.signo == .SIGCHLD {
+			break
+		}
+		if wi_err != .NONE {
 			break
 		}
 		if time.tick_since(deadline) >= grace_dur {
@@ -421,40 +527,57 @@ _warm_worker_kill_platform :: proc(w: ^Warm_Worker_Proc, grace_ms: i64) {
 		_sleep_ms(10)
 	}
 
-	if !reaped {
+	if has_pgid {
 		_ = linux.kill(neg_pgid, .SIGKILL)
-		for {
-			_, werr := linux.waitpid(pid, &status, {}, nil)
-			if werr == .EINTR {
-				continue
+		for _ in 0 ..< 20 {
+			if !test_core.pgid_is_alive(w.pgid) {
+				break
 			}
-			break
+			_ = linux.kill(neg_pgid, .SIGKILL)
+			_sleep_ms(5)
 		}
+	} else {
+		_ = linux.kill(pid, .SIGKILL)
 	}
-	// Sweep any lingering grandchildren in the PGID.
-	_ = linux.kill(neg_pgid, .SIGKILL)
+
+	status: u32
+	for {
+		_, werr := linux.wait4(pid, &status, {}, nil)
+		if werr == .EINTR {
+			continue
+		}
+		break
+	}
 	w.alive = false
+	w.pid = 0
+	w.pgid = 0
 }
 
 @(private = "package")
 _warm_worker_close_platform :: proc(w: ^Warm_Worker_Proc) {
-	if w.stdin_fd >= 0 {
+	if w.stdin_open && w.stdin_fd >= 0 {
 		_ = linux.close(linux.Fd(w.stdin_fd))
-		w.stdin_fd = -1
 	}
-	if w.alive && w.pid > 0 {
+	w.stdin_open = false
+	w.stdin_fd = -1
+
+	if w.alive && w.pid > 1 {
 		pid := linux.Pid(w.pid)
 		deadline := time.tick_now()
 		grace := 300 * time.Millisecond
-		status: u32
-		reaped := false
+		exited := false
 		for {
-			wpid, werr := linux.waitpid(pid, &status, {.WNOHANG}, nil)
-			if werr == .EINTR {
+			sig_info: linux.Sig_Info
+			wi_err := linux.waitid(.PID, linux.Id(pid), &sig_info, {.WEXITED, .WNOHANG, .WNOWAIT}, nil)
+			if wi_err == .EINTR {
 				continue
 			}
-			if wpid == pid || werr == .ECHILD {
-				reaped = true
+			if wi_err == .NONE && sig_info.signo == .SIGCHLD {
+				exited = true
+				break
+			}
+			if wi_err != .NONE {
+				exited = true
 				break
 			}
 			if time.tick_since(deadline) >= grace {
@@ -462,12 +585,23 @@ _warm_worker_close_platform :: proc(w: ^Warm_Worker_Proc) {
 			}
 			_sleep_ms(10)
 		}
-		if reaped {
-			if w.stdout_fd >= 0 {
-				_ = linux.close(linux.Fd(w.stdout_fd))
-				w.stdout_fd = -1
+		if exited {
+			// Sweep any lingering grandchildren in `-pgid` BEFORE final reap (while PID is still reserved!).
+			if w.pgid > 1 {
+				_ = linux.kill(linux.Pid(-i32(w.pgid)), .SIGKILL)
 			}
+			status: u32
+			for {
+				_, werr := linux.wait4(pid, &status, {}, nil)
+				if werr == .EINTR {
+					continue
+				}
+				break
+			}
+			_close_worker_pipes(w)
 			w.alive = false
+			w.pid = 0
+			w.pgid = 0
 			return
 		}
 	}

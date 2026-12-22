@@ -71,10 +71,22 @@ mutator_family_name :: #force_inline proc "contextless" (f: Mutator_Family) -> s
 	return MUTATOR_FAMILY_NAMES[f]
 }
 
-// Parses a single mutator family name (case-insensitive, supports hyphens or underscores).
+// Parses a single mutator family name (ASCII case-insensitive, supports hyphens or underscores).
 @(require_results)
 mutator_family_from_name :: proc "contextless" (raw: string) -> (Mutator_Family, bool) {
-	switch raw {
+	if len(raw) == 0 || len(raw) > 32 {
+		return .Arithmetic, false
+	}
+	buf: [32]u8 = ---
+	for i in 0 ..< len(raw) {
+		ch := raw[i]
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		buf[i] = ch
+	}
+	lower := string(buf[:len(raw)])
+	switch lower {
 	case "arithmetic":
 		return .Arithmetic, true
 	case "equality":
@@ -118,7 +130,11 @@ resolve_mutator_set :: proc "contextless" (names: []string) -> (set: Mutator_Set
 		if len(raw) == 0 {
 			continue
 		}
-		if raw == "all" || raw == "*" {
+		if raw == "*" ||
+		   (len(raw) == 3 &&
+		    (raw[0] == 'a' || raw[0] == 'A') &&
+		    (raw[1] == 'l' || raw[1] == 'L') &&
+		    (raw[2] == 'l' || raw[2] == 'L')) {
 			set = ALL_MUTATORS
 			continue
 		}
@@ -336,8 +352,10 @@ is_svelte_rune_member :: proc "contextless" (root: string, prop: string) -> bool
 		return prop == "raw" || prop == "snapshot" || prop == "eager"
 	case "$derived":
 		return prop == "by"
+	case "$props":
+		return prop == "id"
 	case "$effect":
-		return prop == "pre" || prop == "root" || prop == "tracking"
+		return prop == "pre" || prop == "root" || prop == "tracking" || prop == "pending"
 	case "$inspect":
 		return prop == "trace" || prop == "with"
 	}
@@ -422,6 +440,10 @@ generate_regex_mutations :: proc(
 		alloc: mem.Allocator,
 	) {
 		eff_pat := cand_pattern if len(cand_pattern) > 0 else "(?:)"
+		// P2-1: Never allow leading `*` (e.g. stripping `^` from Annex-B `/^*a/` -> `/*a/` block comment opener!).
+		if len(eff_pat) > 0 && eff_pat[0] == '*' {
+			return
+		}
 		// Never produce an unescaped `/` that terminates the regex literal prematurely.
 		arena.reset(val_arena)
 		if !regex.validate_pattern(val_arena, eff_pat, parsed_flags) {

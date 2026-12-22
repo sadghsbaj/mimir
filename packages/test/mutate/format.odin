@@ -3,6 +3,7 @@ package test_mutate
 
 import "core:fmt"
 import "core:io"
+import "core:unicode/utf8"
 import "mimir:diag"
 import test_core "mimir_test:core"
 
@@ -189,23 +190,46 @@ _write_single_line :: proc(w: io.Writer, s: string) {
 _write_compact_snippet :: proc(w: io.Writer, s: string, max_len: int) {
 	written := 0
 	prev_ws := false
-	for i in 0 ..< len(s) {
-		ch := s[i]
-		is_ws := ch == '\n' || ch == '\r' || ch == '\t' || ch == ' '
-		if is_ws {
-			if prev_ws || written == 0 {
+	i := 0
+	for i < len(s) {
+		b := s[i]
+		if b < 0x80 {
+			is_ws := b == '\n' || b == '\r' || b == '\t' || b == ' '
+			if is_ws {
+				i += 1
+				if prev_ws || written == 0 {
+					continue
+				}
+				if written >= max_len {
+					_, _ = io.write_string(w, "...")
+					return
+				}
+				_ = io.write_byte(w, ' ')
+				written += 1
+				prev_ws = true
 				continue
 			}
-			ch = ' '
-			prev_ws = true
+			prev_ws = false
+			if written >= max_len {
+				_, _ = io.write_string(w, "...")
+				return
+			}
+			_ = io.write_byte(w, b)
+			written += 1
+			i += 1
 		} else {
 			prev_ws = false
+			_, sz := utf8.decode_rune_in_string(s[i:])
+			if sz <= 0 {
+				sz = 1
+			}
+			if written + sz > max_len {
+				_, _ = io.write_string(w, "...")
+				return
+			}
+			_, _ = io.write_string(w, s[i:i + sz])
+			written += sz
+			i += sz
 		}
-		if written >= max_len {
-			_, _ = io.write_string(w, "...")
-			return
-		}
-		_ = io.write_byte(w, ch)
-		written += 1
 	}
 }

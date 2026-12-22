@@ -7,6 +7,13 @@
 package test_mutate
 
 import "core:mem"
+import "core:os"
+
+@(private = "package", require_results)
+_is_executable_file_platform :: proc(path: string, alloc: mem.Allocator) -> bool {
+	_ = alloc
+	return os.is_file(path)
+}
 
 @(private = "package", require_results)
 _warm_worker_start_platform :: proc(

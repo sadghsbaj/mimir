@@ -5,7 +5,9 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "core:unicode/utf8"
 import "mimir:arena"
+import "mimir:ast"
 import sqlite "mimir_sqlite:."
 import test_core "mimir_test:core"
 import json "../../json"
@@ -1269,4 +1271,698 @@ test_target_discovery_and_diagnostics :: proc(t: ^testing.T) {
 	testing.expect(t, len(nr_res.diagnostics) >= 1, "has runner diagnostic")
 	testing.expect_value(t, nr_res.diagnostics[0].code, DIAG_X_MUTATE_RUNNER_UNAVAIL)
 	testing.expect(t, len(nr_res.mutants) >= 2, "mutants were still collected before runner check")
+}
+
+// =============================================================================
+// 11. Red-Team Regression: AST Edge Cases, Token Merging, Delete, Enum, Regex,
+//     Numeric Optional Chain, Case-Insensitive Mutator Names, Duplicate Bool,
+//     Type-Only Block, and Parse-Error Guard (P0-4/5/6, P2-1/2/3/4/8)
+// =============================================================================
+
+@(test)
+test_redteam_ast_and_schemata_edge_cases :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	out_arena: arena.Arena
+	testing.expect(t, arena.init(&out_arena, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}) == nil, "arena init")
+	defer arena.destroy(&out_arena)
+
+	// P0-4, P0-5, P0-6, P2-1, P2-2, P2-4 combined in one realistic TypeScript fixture.
+	src := `
+enum Color {
+	Red = 1,
+	Blue = 2 + 3,
+}
+
+const enum ConstColor {
+	A = 1 + 1,
+}
+
+class Parent {
+	slice(n: number) { return [n]; }
+}
+
+class Child extends Parent {
+	run(a: number, b: number, c: number, obj: any) {
+		const coal = a ?? b ?? c;
+		const m1 = a+-b;
+		const m2 = a-+b;
+		const m3 = a*/*c*/b;
+		const m4 = a*/re/.source.length;
+		const m5 = -+a;
+		const sup = super.slice(1);
+		delete obj?.prop;
+		delete (obj?.nested?.prop);
+		const keepOpt = obj?.prop;
+		const numOpt = 1?.toString();
+		const validRe = /^\d+$/;
+		if (true) {
+			type LocalOnly = number;
+			interface UnusedLocal { k: string }
+		}
+		const ternTrue = true ? a : b;
+		return [coal, m1, m2, m3, m4, m5, sup, keepOpt, numOpt, validRe, ternTrue, Color.Red, ConstColor.A];
+	}
+	typeOnlyMethod() {
+		type OnlyAlias = string;
+		interface OnlyIface { v: number }
+	}
+}
+`
+	mutants := make([dynamic]Mutant, 0, 128, alloc)
+	defer delete(mutants)
+
+	next_id: u32 = 1
+	ok := collect_mutants_for_source(&out_arena, "src/edge.ts", "/tmp/src/edge.ts", src, .TS, ALL_MUTATORS, &next_id, &mutants, alloc)
+	testing.expect(t, ok, "collect edge.ts")
+
+	// P0-4: `a ?? b ?? c` MUST parenthesize `a ?? b` -> `(a ?? b) && c` (NEVER `a ?? b && c`!).
+	testing.expect(t, _has_exact_mutant(mutants[:], "logical", "a ?? b ?? c", "(a ?? b) && c"), "P0-4 chained ?? parenthesized")
+	testing.expect(t, !_has_exact_mutant(mutants[:], "logical", "a ?? b ?? c", "a ?? b && c"), "P0-4 unparenthesized ?? && forbidden")
+
+	// P0-5: Regular TS `enum Color` MUST be skipped unconditionally (0 mutants on `2 + 3` or `1 + 1`).
+	testing.expect(t, !_has_mutant(mutants[:], "arithmetic", "2 + 3", ""), "P0-5 regular TS enum skipped")
+	testing.expect(t, !_has_mutant(mutants[:], "arithmetic", "1 + 1", ""), "P0-5 const TS enum skipped")
+
+	// P0-5: `super.slice(1)` MUST NOT produce `(super)` mutant.
+	for m in mutants {
+		if m.mutator == "method_expr" {
+			testing.expect(t, !strings.contains(m.original, "super.slice"), "P0-5 super.slice(1) must be skipped")
+		}
+	}
+
+	// P0-5: Token-merging checks — no `--`, `++`, or `//` created from `a+-b`, `a-+b`, `a*/*c*/b`, `a*/re/`, `-+a`.
+	for m in mutants {
+		if m.mutator == "arithmetic" {
+			if m.original == "a+-b" {
+				testing.expect(t, !strings.contains(m.replacement, "--"), "P0-5 a+-b must not merge to --")
+			}
+			if m.original == "a-+b" {
+				testing.expect(t, !strings.contains(m.replacement, "++"), "P0-5 a-+b must not merge to ++")
+			}
+			if m.original == "a*/*c*/b" {
+				testing.expect(t, !strings.contains(m.replacement, "//"), "P0-5 a*/*c*/b must not merge to //")
+			}
+			if m.original == "-+a" {
+				testing.expect(t, !strings.contains(m.replacement, "++"), "P0-5 -+a must not merge to ++")
+			}
+		}
+	}
+
+	// P0-6: `delete obj?.prop` & `delete (obj?.nested?.prop)` MUST NOT get optional_chain mutants,
+	// while `const keepOpt = obj?.prop` MUST still be mutated!
+	delete_line_1: u32 = 0
+	delete_line_2: u32 = 0
+	keep_line: u32 = 0
+	{
+		ln: u32 = 1
+		s := src
+		for line in strings.split_lines_iterator(&s) {
+			if strings.contains(line, "delete obj?.prop") {
+				delete_line_1 = ln
+			} else if strings.contains(line, "delete (obj?.nested?.prop)") {
+				delete_line_2 = ln
+			} else if strings.contains(line, "const keepOpt = obj?.prop") {
+				keep_line = ln
+			}
+			ln += 1
+		}
+	}
+	testing.expect(t, delete_line_1 > 0 && delete_line_2 > 0 && keep_line > 0, "found delete/keep lines")
+	found_keep_opt := false
+	for m in mutants {
+		if m.mutator == "optional_chain" {
+			testing.expect(t, m.line != delete_line_1, "P0-6 delete obj?.prop skipped")
+			testing.expect(t, m.line != delete_line_2, "P0-6 delete (obj?.nested?.prop) skipped")
+			if m.line == keep_line {
+				found_keep_opt = true
+			}
+		}
+	}
+	testing.expect(t, found_keep_opt, "non-delete optional chain still collected")
+
+	// P2-1: Annex-B `/^*a/` MUST NOT strip `^` into `/*a/`!
+	{
+		annex_lit := ast.RegExp_Literal{raw = "/^*a/"}
+		re_muts := generate_regex_mutations(&annex_lit, alloc)
+		defer {
+			for r in re_muts {
+				delete(r, alloc)
+			}
+			delete(re_muts)
+		}
+		for r in re_muts {
+			testing.expect(t, !strings.has_prefix(r, "/*"), "P2-1 Annex-B /^*a/ must not turn into /*a/")
+		}
+	}
+
+	// P2-2: `1?.toString()` -> `1 .toString()` (space before dot prevents number literal SyntaxError).
+	testing.expect(t, _has_exact_mutant(mutants[:], "optional_chain", "1?.toString()", "1 .toString()"), "P2-2 1?.toString() -> 1 .toString()")
+
+	// P2-4: Type-only blocks (`if (true) { type LocalOnly... }` and `typeOnlyMethod() { ... }`)
+	// MUST NOT emit `.Block` mutants!
+	for m in mutants {
+		if m.mutator == "block" {
+			testing.expect(t, !strings.contains(m.original, "OnlyAlias"), "P2-4 type-only method block skipped")
+		}
+	}
+
+	// P2-4: `if (true)` and `true ? a : b` MUST NOT emit duplicate `.Boolean` mutants alongside `.Conditional`,
+	// and the type-only `if (true)` body block MUST NOT emit a `.Block` mutant.
+	if_true_line: u32 = 0
+	tern_true_line: u32 = 0
+	{
+		ln: u32 = 1
+		s := src
+		for line in strings.split_lines_iterator(&s) {
+			if strings.contains(line, "if (true)") {
+				if_true_line = ln
+			} else if strings.contains(line, "const ternTrue = true ?") {
+				tern_true_line = ln
+			}
+			ln += 1
+		}
+	}
+	for m in mutants {
+		if m.line == if_true_line {
+			testing.expect(t, m.mutator != "boolean", "P2-4 no duplicate boolean mutant on if (true)")
+			testing.expect(t, m.mutator != "block", "P2-4 type-only if-body block skipped")
+		}
+		if m.line == tern_true_line {
+			testing.expect(t, m.mutator != "boolean", "P2-4 no duplicate boolean mutant on direct ternary test")
+		}
+	}
+
+	// Entire generated schemata MUST re-parse cleanly with 0 errors!
+	schemata, active_cnt, sch_ok := generate_schemata(src, mutants[:], alloc)
+	defer delete(schemata, alloc)
+	testing.expect(t, sch_ok && active_cnt == len(mutants), "edge schemata generated")
+	testing.expect(t, validate_schemata_syntax("src/edge.ts", schemata, .TS, alloc), "P0-4/5/6/P2-1/2 edge schemata parses with 0 errors")
+
+	// P2-3: Case-insensitive `mutator_family_from_name` & `parse_mutator_filter`.
+	f1, ok1 := mutator_family_from_name("Arithmetic")
+	testing.expect(t, ok1 && f1 == .Arithmetic, "P2-3 Arithmetic case-insensitive")
+	f2, ok2 := mutator_family_from_name("OPTIONAL_CHAIN")
+	testing.expect(t, ok2 && f2 == .Optional_Chain, "P2-3 OPTIONAL_CHAIN case-insensitive")
+	f3, ok3 := mutator_family_from_name("Method_Expr")
+	testing.expect(t, ok3 && f3 == .Method_Expr, "P2-3 Method_Expr case-insensitive")
+	names := [2]string{"ALL", "Boolean"}
+	fset, bad, f_ok := resolve_mutator_set(names[:])
+	testing.expect(t, f_ok && bad == "" && fset == ALL_MUTATORS, "P2-3 ALL case-insensitive")
+
+	// P2-8: Source with non-fatal syntax error (`has_errors == true`) MUST skip collection cleanly.
+	broken_src := "export function broken( { return 1 + 2; }\n"
+	broken_muts := make([dynamic]Mutant, 0, 8, alloc)
+	defer delete(broken_muts)
+	bnid: u32 = 1
+	testing.expect(t, !collect_mutants_for_source(&out_arena, "src/broken.ts", "/tmp/src/broken.ts", broken_src, .TS, ALL_MUTATORS, &bnid, &broken_muts, alloc), "P2-8 parse error returns false")
+	testing.expect_value(t, len(broken_muts), 0)
+}
+
+// =============================================================================
+// 12. Red-Team Regression: Svelte 5 `$effect.pending`, `$props.id`, `$inspect(...).with(...)` (P1-7)
+// =============================================================================
+
+@(test)
+test_redteam_svelte5_runes_and_inspect_with :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	out_arena: arena.Arena
+	testing.expect(t, arena.init(&out_arena, {mode = .Growing_VM, reserve_size = 1 * mem.Megabyte}) == nil, "arena init")
+	defer arena.destroy(&out_arena)
+
+	src := `<script lang="ts">
+const uid = $props.id();
+let count = $state(1 + 2);
+const pending = $effect.pending();
+$inspect(count).with((type, value) => {
+	if (type === "update" && value > 0) {
+		return value + 99;
+	}
+	return 0;
+});
+$inspect.trace("debug_trace");
+const out = count * 3;
+</script>
+<p>{uid}:{pending}:{out}</p>
+`
+	mutants := make([dynamic]Mutant, 0, 32, alloc)
+	defer delete(mutants)
+	next_id: u32 = 1
+	testing.expect(t, collect_mutants_for_source(&out_arena, "src/Runes.svelte", "/tmp/src/Runes.svelte", src, .Svelte, ALL_MUTATORS, &next_id, &mutants, alloc), "collect runes.svelte")
+
+	// Regular expressions outside `$inspect` MUST still be collected.
+	testing.expect(t, _has_exact_mutant(mutants[:], "arithmetic", "1 + 2", "1 - 2"), "$state arg mutated")
+	testing.expect(t, _has_exact_mutant(mutants[:], "arithmetic", "count * 3", "count / 3"), "regular arithmetic mutated")
+
+	// Rune heads (`$props.id`, `$effect.pending`, `$inspect`, `$inspect.trace`) AND entire `$inspect(...).with(...)` callback MUST NEVER be mutated!
+	for m in mutants {
+		testing.expect(t, !strings.contains(m.original, "$props"), "P1-7 never mutate $props.id")
+		testing.expect(t, !strings.contains(m.original, "$effect"), "P1-7 never mutate $effect.pending")
+		testing.expect(t, !strings.contains(m.original, "$inspect"), "P1-7 never mutate $inspect")
+		testing.expect(t, !strings.contains(m.original, "debug_trace"), "P1-7 never mutate $inspect.trace arg")
+		testing.expect(t, !strings.contains(m.original, "value + 99"), "P1-7 never mutate inside $inspect().with() callback")
+		testing.expect(t, !strings.contains(m.original, "update"), "P1-7 never mutate string inside $inspect().with() callback")
+	}
+
+	sch, cnt, sch_ok := generate_schemata(src, mutants[:], alloc)
+	defer delete(sch, alloc)
+	testing.expect(t, sch_ok && cnt > 0, "runes schemata ok")
+	testing.expect(t, validate_schemata_syntax("src/Runes.svelte", sch, .Svelte, alloc), "runes schemata valid")
+}
+
+// =============================================================================
+// 13. Red-Team Regression: Type-Filter Multi-Line Shift Remapping, Expr Paren
+//     Wrapping (`return!flag`), and `.svelte` / `.astro` SFC Support (P0-4/10, P1-4/8)
+// =============================================================================
+
+@(test)
+test_redteam_type_filter_multiline_and_sfc :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_dir := _make_temp_test_dir(t, "tf_redteam", alloc)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	tf_ctx: Type_Filter_Context
+	testing.expect(t, type_filter_init(&tf_ctx, tmp_dir, alloc), "type_filter_init")
+	defer type_filter_destroy(&tf_ctx)
+
+	out_arena: arena.Arena
+	testing.expect(t, arena.init(&out_arena, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}) == nil, "arena init")
+	defer arena.destroy(&out_arena)
+
+	// 1. Multi-line mutants ABOVE a pre-existing baseline TS error + `return!flag` keyword spacing!
+	ts_path, _ := _join_path_alloc(tmp_dir, "multiline.ts", alloc)
+	defer delete(ts_path, alloc)
+	ts_src := `export function makeObj(): Record<string, number> {
+	return {
+		a: 1,
+		b: 2,
+		c: 3,
+	};
+}
+export function invert(flag: boolean): boolean {
+	return!flag;
+}
+export function badConcat(a: string, b: string): string {
+	return a + b;
+}
+// Pre-existing baseline error BELOW multi-line object mutant!
+export const preExistingErr: number = "still_broken";
+`
+	testing.expect(t, os.write_entire_file(ts_path, ts_src) == nil, "write multiline.ts")
+
+	ts_muts := make([dynamic]Mutant, 0, 16, alloc)
+	defer delete(ts_muts)
+	nid: u32 = 1
+	testing.expect(t, collect_mutants_for_source(&out_arena, "multiline.ts", ts_path, ts_src, .TS, {.Object, .Logical, .Arithmetic}, &nid, &ts_muts, alloc), "collect multiline.ts")
+
+	filtered := type_filter_file_mutants(&tf_ctx, ts_path, ts_src, .TS, ts_muts[:], alloc)
+	testing.expect_value(t, filtered, 1)
+
+	found_obj := false
+	found_inv := false
+	found_bad := false
+	for m in ts_muts {
+		if m.mutator == "object" {
+			found_obj = true
+			testing.expect_value(t, m.status, Mutant_Status.Pending)
+		} else if m.mutator == "logical" && m.original == "!flag" {
+			found_inv = true
+			testing.expect_value(t, m.status, Mutant_Status.Pending)
+		} else if m.mutator == "arithmetic" && m.original == "a + b" {
+			found_bad = true
+			testing.expect_value(t, m.status, Mutant_Status.Compile_Error)
+		}
+	}
+	testing.expect(t, found_obj && found_inv && found_bad, "verified multi-line object, return!flag, and string arithmetic")
+
+	// 2. P1-8: Svelte `<script lang="ts">` type-filter support!
+	sv_path, _ := _join_path_alloc(tmp_dir, "Comp.svelte", alloc)
+	defer delete(sv_path, alloc)
+	sv_src := `<script lang="ts">
+export function joinStr(a: string, b: string): string {
+	return a + b;
+}
+export function addNum(x: number, y: number): number {
+	return x + y;
+}
+</script>
+<div>{joinStr("a", "b")}:{addNum(1, 2)}</div>
+`
+	testing.expect(t, os.write_entire_file(sv_path, sv_src) == nil, "write Comp.svelte")
+
+	sv_muts := make([dynamic]Mutant, 0, 16, alloc)
+	defer delete(sv_muts)
+	testing.expect(t, collect_mutants_for_source(&out_arena, "Comp.svelte", sv_path, sv_src, .Svelte, {.Arithmetic}, &nid, &sv_muts, alloc), "collect Comp.svelte")
+	testing.expect_value(t, len(sv_muts), 2)
+
+	sv_filtered := type_filter_file_mutants(&tf_ctx, sv_path, sv_src, .Svelte, sv_muts[:], alloc)
+	testing.expect_value(t, sv_filtered, 1)
+	for m in sv_muts {
+		if m.original == "a + b" {
+			testing.expect_value(t, m.status, Mutant_Status.Compile_Error)
+		} else if m.original == "x + y" {
+			testing.expect_value(t, m.status, Mutant_Status.Pending)
+		}
+	}
+
+	// Plain JS `.svelte` (no `lang="ts"`) must safely skip type-filtering (returns 0).
+	sv_js_path, _ := _join_path_alloc(tmp_dir, "Plain.svelte", alloc)
+	defer delete(sv_js_path, alloc)
+	sv_js_src := "<script>\nexport const x = 1 + 2;\n</script>\n<p>{x}</p>\n"
+	testing.expect(t, os.write_entire_file(sv_js_path, sv_js_src) == nil, "write Plain.svelte")
+	sv_js_muts := make([dynamic]Mutant, 0, 4, alloc)
+	defer delete(sv_js_muts)
+	testing.expect(t, collect_mutants_for_source(&out_arena, "Plain.svelte", sv_js_path, sv_js_src, .Svelte, {.Arithmetic}, &nid, &sv_js_muts, alloc), "collect Plain.svelte")
+	testing.expect_value(t, type_filter_file_mutants(&tf_ctx, sv_js_path, sv_js_src, .Svelte, sv_js_muts[:], alloc), 0)
+
+	// 3. P1-8: Astro TypeScript frontmatter type-filter support!
+	as_path, _ := _join_path_alloc(tmp_dir, "Page.astro", alloc)
+	defer delete(as_path, alloc)
+	as_src := `---
+function concat(a: string, b: string): string {
+	return a + b;
+}
+function sum(x: number, y: number): number {
+	return x + y;
+}
+const s = concat("hi", "!");
+const n = sum(1, 2);
+---
+<p>{s}:{n}</p>
+`
+	testing.expect(t, os.write_entire_file(as_path, as_src) == nil, "write Page.astro")
+
+	as_muts := make([dynamic]Mutant, 0, 16, alloc)
+	defer delete(as_muts)
+	testing.expect(t, collect_mutants_for_source(&out_arena, "Page.astro", as_path, as_src, .Astro, {.Arithmetic}, &nid, &as_muts, alloc), "collect Page.astro")
+	testing.expect_value(t, len(as_muts), 2)
+
+	as_filtered := type_filter_file_mutants(&tf_ctx, as_path, as_src, .Astro, as_muts[:], alloc)
+	testing.expect_value(t, as_filtered, 1)
+	for m in as_muts {
+		if m.original == "a + b" {
+			testing.expect_value(t, m.status, Mutant_Status.Compile_Error)
+		} else if m.original == "x + y" {
+			testing.expect_value(t, m.status, Mutant_Status.Pending)
+		}
+	}
+}
+
+// =============================================================================
+// 14. Red-Team Regression: FD 0 Close Safety (P0-7) + Leading-`\n` Framing
+//     After Unterminated `process.stdout.write('.')` (P0-9)
+// =============================================================================
+
+@(test)
+test_redteam_worker_fd0_safety_and_stdout_framing :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// P0-7: Closing a zero-initialized `Warm_Worker_Proc{}` MUST NOT close FD 0!
+	zero_w: Warm_Worker_Proc
+	warm_worker_close(&zero_w)
+	warm_worker_close(&zero_w)
+	testing.expect(t, !zero_w.stdin_open && !zero_w.stdout_open && !zero_w.alive, "zero-init close safe")
+
+	node_bin, has_node := _resolve_node_executable("", alloc)
+	if !has_node {
+		return
+	}
+	defer delete(node_bin, alloc)
+
+	tmp_dir := _make_temp_test_dir(t, "framing", alloc)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// P0-9: Worker writes unterminated progress dots `process.stdout.write('.')`
+	// immediately before emitting the protocol line with leading `\n`.
+	drv_path, _ := _join_path_alloc(tmp_dir, "noisy-worker.mjs", alloc)
+	defer delete(drv_path, alloc)
+	err_path, _ := _join_path_alloc(tmp_dir, "noisy.stderr.log", alloc)
+	defer delete(err_path, alloc)
+
+	sb, _ := strings.builder_make(0, 512, alloc)
+	defer strings.builder_destroy(&sb)
+	sw := strings.to_writer(&sb)
+	_, _ = strings.write_string(&sb, "import readline from 'node:readline';\nconst PROTO = ")
+	_ = test_core.write_json_string(sw, WARM_PROTO_PREFIX)
+	_, _ = strings.write_string(&sb, `;
+function emitProto(obj) { process.stdout.write('\n' + PROTO + JSON.stringify(obj) + '\n'); }
+process.stdout.write('...startup-dots-no-newline...');
+emitProto({ ready: true });
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const raw of rl) {
+	const t = JSON.parse(raw.trim());
+	if (t.quit) break;
+	process.stdout.write('.');
+	emitProto({ id: t.id, status: 'killed', killing_test: 'dot_test', duration_ms: 3 });
+}
+process.exit(0);
+`)
+	testing.expect(t, os.write_entire_file(drv_path, strings.to_string(sb)) == nil, "write noisy worker")
+
+	argv := [2]string{node_bin, drv_path}
+	w, w_ok := warm_worker_start(Warm_Worker_Options{
+		argv        = argv[:],
+		working_dir = tmp_dir,
+		stderr_path = err_path,
+	}, alloc)
+	testing.expect(t, w_ok && w.alive && w.stdin_open && w.stdout_open, "noisy worker started")
+
+	ready, rst := warm_worker_read_proto_line(&w, 5000, alloc)
+	testing.expect_value(t, rst, Warm_Read_Status.Ok)
+	testing.expect(t, _parse_worker_ready_flag(ready), "P0-9 ready parsed cleanly after unterminated stdout write")
+	delete(ready, alloc)
+
+	testing.expect(t, warm_worker_write_line(&w, `{"id":7}` + "\n"), "write task")
+	rep, st := warm_worker_read_proto_line(&w, 5000, alloc)
+	testing.expect_value(t, st, Warm_Read_Status.Ok)
+	mst, kt, _, ok_rep := _parse_worker_mutant_reply(rep, alloc)
+	delete(rep, alloc)
+	testing.expect(t, ok_rep && mst == .Killed && kt == "dot_test", "P0-9 reply parsed cleanly after '.' write")
+	delete(kt, alloc)
+
+	_ = warm_worker_write_line(&w, `{"quit":true}` + "\n")
+	// P0-7: Double close must be completely idempotent and leave host FD 0 intact!
+	warm_worker_close(&w)
+	warm_worker_close(&w)
+	testing.expect(t, !w.stdin_open && !w.stdout_open && !w.alive, "P0-7 double close idempotent")
+
+	// Prove host stdin FD 0 wasn't corrupted by spawning a second worker successfully.
+	w2, w2_ok := warm_worker_start(Warm_Worker_Options{
+		argv        = argv[:],
+		working_dir = tmp_dir,
+		stderr_path = err_path,
+	}, alloc)
+	testing.expect(t, w2_ok && w2.alive, "second worker spawns cleanly after double close")
+	r2, r2_st := warm_worker_read_proto_line(&w2, 5000, alloc)
+	testing.expect_value(t, r2_st, Warm_Read_Status.Ok)
+	delete(r2, alloc)
+	_ = warm_worker_write_line(&w2, `{"quit":true}` + "\n")
+	warm_worker_close(&w2)
+}
+
+// =============================================================================
+// 15. Red-Team Regression: Cache Policy, Env Hash Inputs, Absolute Paths,
+//     UTF-8 Safe Snippets, and Static+Per-Test Coverage Union (P1-3, P2-7/8)
+// =============================================================================
+
+@(test)
+test_redteam_cache_policy_utf8_and_static_union :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// P1-3: `.Runtime_Error` (plus `.Pending` / `.Ignored`) MUST NEVER be cacheable!
+	testing.expect(t, !is_cacheable_status(.Runtime_Error), "P1-3 Runtime_Error must NOT be cached")
+	testing.expect(t, !is_cacheable_status(.Pending), "Pending not cached")
+	testing.expect(t, !is_cacheable_status(.Ignored), "Ignored not cached")
+	testing.expect(t, is_cacheable_status(.Killed), "Killed cacheable")
+	testing.expect(t, is_cacheable_status(.Survived), "Survived cacheable")
+	testing.expect(t, is_cacheable_status(.Timeout), "Timeout cacheable")
+	testing.expect(t, is_cacheable_status(.No_Coverage), "No_Coverage cacheable")
+	testing.expect(t, is_cacheable_status(.Compile_Error), "Compile_Error cacheable")
+
+	tmp_dir := _make_temp_test_dir(t, "cache_redteam", alloc)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// P1-3: `compute_env_hash` changes with timeout_ms, timeout_factor, vitest.config.mts, and explicit config_path.
+	h_base := compute_env_hash(tmp_dir, "vitest", alloc, config_path = "", timeout_ms = 5000, timeout_factor = 3)
+	h_tm := compute_env_hash(tmp_dir, "vitest", alloc, config_path = "", timeout_ms = 9000, timeout_factor = 3)
+	h_tf := compute_env_hash(tmp_dir, "vitest", alloc, config_path = "", timeout_ms = 5000, timeout_factor = 6)
+	testing.expect(t, h_base != h_tm, "P1-3 env hash reflects timeout_ms")
+	testing.expect(t, h_base != h_tf, "P1-3 env hash reflects timeout_factor")
+
+	vc_mts, _ := _join_path_alloc(tmp_dir, "vitest.config.mts", alloc)
+	defer delete(vc_mts, alloc)
+	testing.expect(t, os.write_entire_file(vc_mts, "export default {};\n") == nil, "write vitest.config.mts")
+	h_with_cfg := compute_env_hash(tmp_dir, "vitest", alloc, config_path = "", timeout_ms = 5000, timeout_factor = 3)
+	testing.expect(t, h_with_cfg != h_base, "P1-3 env hash covers vitest.config.mts")
+
+	// P1-3: `compute_test_closure_hash` handles already-absolute paths without corrupting them.
+	ext_test, _ := _join_path_alloc(tmp_dir, "abs.test.ts", alloc)
+	defer delete(ext_test, alloc)
+	testing.expect(t, os.write_entire_file(ext_test, "export const v = 1;\n") == nil, "write abs.test.ts")
+	abs_arr := [1]string{ext_test}
+	cls1 := compute_test_closure_hash(tmp_dir, "", "sut.ts", abs_arr[:], alloc)
+	testing.expect(t, os.write_entire_file(ext_test, "export const v = 2;\n") == nil, "edit abs.test.ts")
+	cls2 := compute_test_closure_hash(tmp_dir, "", "sut.ts", abs_arr[:], alloc)
+	testing.expect(t, cls1 != cls2, "P1-3 absolute covering test path hashed directly")
+
+	// P2-7: UTF-8 multi-byte snippet truncation MUST produce valid UTF-8 (zero mid-codepoint splits!).
+	mb_str := `"äöü🚀🔥日本語テスト_extremely_long_utf8_snippet_that_exceeds_48_bytes_easily"`
+	res: Mutate_Result
+	testing.expect(t, _mutate_result_init_arena(&res, alloc), "init res arena")
+	defer mutate_result_destroy(&res)
+	utf8_muts := [1]Mutant{
+		{id = 1, file_rel = "src/i18n.ts", line = 1, col = 1, mutator = "string", original = mb_str, replacement = `""`, status = .Survived},
+	}
+	res.mutants = utf8_muts[:]
+	res.ok = true
+	res.summary = compute_mutate_summary(res.mutants, 1, false, 10, 0)
+	fb, _ := strings.builder_make(0, 256, alloc)
+	defer strings.builder_destroy(&fb)
+	format_mutate_result(strings.to_writer(&fb), &res, false)
+	formatted := strings.to_string(fb)
+	testing.expect(t, utf8.valid_string(formatted), "P2-7 compact snippet truncation must remain valid UTF-8")
+	testing.expect(t, strings.contains(formatted, "..."), "P2-7 long UTF-8 snippet truncated with ellipsis")
+
+	// P2-8: Mutant present in BOTH `staticHits` AND only 1 of 2 per-test files MUST run ALL test files!
+	cov_file, _ := _join_path_alloc(tmp_dir, "union.ndjson", alloc)
+	defer delete(cov_file, alloc)
+	nd := `{"type":"static","ids":[1]}
+{"type":"test","file":"a.test.ts","name":"t1","duration_ms":10,"ids":[1]}
+{"type":"test","file":"b.test.ts","name":"t2","duration_ms":20,"ids":[2]}
+`
+	testing.expect(t, os.write_entire_file(cov_file, nd) == nil, "write union ndjson")
+	dcov, dc_ok := parse_dry_run_coverage_dir(cov_file, tmp_dir, alloc)
+	defer dry_run_coverage_destroy(&dcov)
+	testing.expect(t, dc_ok, "parse union ndjson")
+
+	union_muts := [2]Mutant{
+		{id = 1, file_rel = "src/m.ts", line = 1, col = 1, mutator = "arithmetic", original = "1+2", replacement = "1-2", status = .Pending},
+		{id = 2, file_rel = "src/m.ts", line = 2, col = 1, mutator = "arithmetic", original = "3+4", replacement = "3-4", status = .Pending},
+	}
+	cms := apply_dry_run_coverage(res._arena, union_muts[:], &dcov, alloc)
+	defer delete(cms, alloc)
+	testing.expect(t, union_muts[0].is_static_hit, "id=1 static hit")
+	testing.expect_value(t, len(union_muts[0].covering_tests), 2)
+	testing.expect_value(t, cms[0], i64(30))
+	testing.expect_value(t, len(union_muts[1].covering_tests), 1)
+}
+
+// =============================================================================
+// 16. Red-Team Regression: Generated `.mjs` Script Contracts + Live Node v22
+//     Multi-File `staticHits` Flush & Single Exit-Listener Check (P0-1/2/3/9, P1-1/2/9)
+// =============================================================================
+
+@(test)
+test_redteam_generated_mjs_contracts_and_live_setup :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_dir := _make_temp_test_dir(t, "mjs_contracts", alloc)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	sf, sf_ok := write_mutate_sandbox_files(tmp_dir, tmp_dir, "", nil, alloc)
+	testing.expect(t, sf_ok, "write_mutate_sandbox_files")
+	defer mutate_sandbox_files_destroy(&sf)
+
+	setup_bytes, e1 := os.read_entire_file(sf.setup_path, alloc)
+	cfg_bytes, e2 := os.read_entire_file(sf.config_path, alloc)
+	wrk_bytes, e3 := os.read_entire_file(sf.worker_path, alloc)
+	testing.expect(t, e1 == nil && e2 == nil && e3 == nil, "read generated .mjs files")
+	defer {
+		delete(setup_bytes, alloc)
+		delete(cfg_bytes, alloc)
+		delete(wrk_bytes, alloc)
+	}
+
+	setup_s := string(setup_bytes)
+	cfg_s := string(cfg_bytes)
+	wrk_s := string(wrk_bytes)
+
+	// P0-2 & P1-9 in mutate-setup.mjs
+	testing.expect(t, !strings.contains(setup_s, "flushedStatic"), "P0-2 no permanent flushedStatic flag")
+	testing.expect(t, strings.contains(setup_s, "state.staticHits.clear()"), "P0-2 clears staticHits on flush")
+	testing.expect(t, strings.contains(setup_s, "ctx.task.id"), "P1-9 prefers unique ctx.task.id")
+
+	// P0-3 & P1-1 in vitest.mutate.mjs
+	testing.expect(t, strings.contains(cfg_s, "fileURLToPath"), "P1-1 uses fileURLToPath")
+	testing.expect(t, strings.contains(cfg_s, "fs.realpathSync"), "P1-1 realpathSync fallback")
+	testing.expect(t, strings.contains(cfg_s, "next.isolate = true"), "P0-3 forces isolate=true")
+	testing.expect(t, strings.contains(cfg_s, "searchForWorkspaceRoot"), "P1-1 seeds server.fs.allow")
+	testing.expect(t, strings.contains(cfg_s, "fsModuleCache = false"), "disables fsModuleCache")
+
+	// P0-1, P0-3, P0-9, P1-2 in mutate-worker.mjs
+	testing.expect(t, strings.contains(wrk_s, "filesMap.clear()"), "P0-1 clears filesMap")
+	testing.expect(t, strings.contains(wrk_s, "idMap.clear()"), "P0-1 clears idMap")
+	testing.expect(t, strings.contains(wrk_s, "errorsSet.clear()"), "P0-1 clears errorsSet")
+	testing.expect(t, strings.contains(wrk_s, "isCancelling = false"), "P0-1 resets isCancelling")
+	testing.expect(t, strings.contains(wrk_s, "runTestSpecifications(specs, false)"), "P0-1/P1-2 allTestsRun=false")
+	testing.expect(t, strings.contains(wrk_s, "status: 'no_coverage'"), "P1-2 empty specs emits no_coverage")
+	testing.expect(t, strings.contains(wrk_s, "isolate: true"), "P0-3 warm worker forces isolate=true")
+	testing.expect(t, strings.contains(wrk_s, "invalidateFile"), "P0-3 invalidates manifest files on static hit transitions")
+	testing.expect(t, strings.contains(wrk_s, `'\n' + PROTO_PREFIX`), "P0-9 leading newline on emitProto")
+
+	node_bin, has_node := _resolve_node_executable("", alloc)
+	if !has_node {
+		return
+	}
+	defer delete(node_bin, alloc)
+
+	// Verify all 3 generated `.mjs` files pass `node --check`!
+	for sc in ([3]string{sf.setup_path, sf.config_path, sf.worker_path}) {
+		argv := [3]string{node_bin, "--check", sc}
+		pr := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{argv = argv[:], timeout_ms = 5000}, alloc)
+		testing.expect(t, pr.err == .None && pr.exit_code == 0, "node --check passes on generated .mjs")
+	}
+
+	// Live Node v22 test of `mutate-setup.mjs` in dry-run mode:
+	// - Verifies P0-2: staticHits recorded BEFORE file 1 flush AND BEFORE file 2 flush are BOTH serialized!
+	// - Verifies P1-9: importing setup twice (with query busting) does NOT register duplicate `exit` listeners!
+	probe_path, _ := _join_path_alloc(tmp_dir, "setup-probe.mjs", alloc)
+	defer delete(probe_path, alloc)
+	pb, _ := strings.builder_make(0, 1024, alloc)
+	defer strings.builder_destroy(&pb)
+	pw := strings.to_writer(&pb)
+	_, _ = strings.write_string(&pb, `import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+process.env.MIMIR_MUTATE_MODE = 'dry-run';
+const setupUrl = pathToFileURL(`)
+	_ = test_core.write_json_string(pw, sf.setup_path)
+	_, _ = strings.write_string(&pb, `).href;
+const beforeExitCount = process.listenerCount('exit');
+await import(setupUrl + '?run=1');
+const afterFirstCount = process.listenerCount('exit');
+await import(setupUrl + '?run=2');
+const afterSecondCount = process.listenerCount('exit');
+assert.equal(afterFirstCount, beforeExitCount + 1, 'exit listener added once');
+assert.equal(afterSecondCount, afterFirstCount, 'P1-9 second import must NOT add duplicate exit listener');
+const st = process[Symbol.for('mimir.mutate.runtime')];
+// File 1 module-load static hit #101 -> flush
+globalThis.__mm(101);
+st.flush();
+// File 2 module-load static hit #202 -> flush (P0-2: MUST NOT be dropped!)
+globalThis.__mm(202);
+st.flush();
+`)
+	testing.expect(t, os.write_entire_file(probe_path, strings.to_string(pb)) == nil, "write setup-probe.mjs")
+
+	p_argv := [2]string{node_bin, probe_path}
+	p_pr := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{argv = p_argv[:], timeout_ms = 5000}, alloc)
+	testing.expect(t, p_pr.err == .None && p_pr.exit_code == 0, "live setup-probe.mjs passed")
+
+	// Parse `sf.cov_dir` and confirm BOTH static hits 101 AND 202 were persisted!
+	cov, cok := parse_dry_run_coverage_dir(sf.cov_dir, tmp_dir, alloc)
+	defer dry_run_coverage_destroy(&cov)
+	testing.expect(t, cok, "parsed live setup cov_dir")
+	_, has_101 := cov.static_hits[101]
+	_, has_202 := cov.static_hits[202]
+	testing.expect(t, has_101 && has_202, "P0-2 BOTH file 1 (101) and file 2 (202) staticHits captured!")
 }
