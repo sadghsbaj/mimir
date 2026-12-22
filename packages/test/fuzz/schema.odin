@@ -207,6 +207,7 @@ discover_fuzz_files :: proc(
 	project_root: string,
 	patterns: []string,
 	allocator: mem.Allocator,
+	cache_dir: string = "",
 ) -> (
 	files: [dynamic]string,
 	ok: bool,
@@ -219,11 +220,13 @@ discover_fuzz_files :: proc(
 		return out, true
 	}
 
+	skip_buf := [5]string{".mimir", "node_modules", ".git", "dist", cache_dir}
+	skip_dirs := skip_buf[:5] if len(cache_dir) > 0 else skip_buf[:4]
 	wres, werr := workspace.walk_workspace(workspace.Walk_Options{
 		root_dir          = project_root,
 		project_root      = project_root,
 		ignore            = _DISCOVER_IGNORE_GLOBS[:],
-		skip_rel_dirs     = []string{".mimir", "node_modules", ".git", "dist"},
+		skip_rel_dirs     = skip_dirs,
 		respect_gitignore = true,
 	}, allocator)
 	if werr != .None {

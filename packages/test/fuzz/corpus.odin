@@ -8,6 +8,7 @@ import "core:hash/xxhash"
 import "core:math"
 import "core:mem"
 import "core:os"
+import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
@@ -428,22 +429,242 @@ _path_is_within :: proc "contextless" (parent: string, child: string) -> bool {
 	return c[:len(p)] == p && (c[len(p)] == '/' || c[len(p)] == '\\')
 }
 
+@(private = "file", require_results)
+_corpus_mkdir_all_concurrent :: proc(dir: string) -> bool {
+	if len(dir) == 0 {
+		return false
+	}
+	if os.is_directory(dir) {
+		return true
+	}
+	if os.exists(dir) {
+		return false
+	}
+	attempts := 8
+	for i in 0 ..< len(dir) {
+		if dir[i] == '/' || dir[i] == '\\' {
+			attempts += 1
+		}
+	}
+	for _ in 0 ..< attempts {
+		err := os.make_directory_all(dir)
+		if err == nil || os.is_directory(dir) {
+			return true
+		}
+		if err != .Exist {
+			return false
+		}
+		if os.exists(dir) && !os.is_directory(dir) {
+			return false
+		}
+	}
+	return os.is_directory(dir)
+}
+
+@(private = "file", require_results)
+_corpus_resolve_realpath :: proc(p: string, allocator: mem.Allocator) -> (string, bool) {
+	pc, err := strings.clone_to_cstring(p, allocator)
+	if err != .None {
+		return "", false
+	}
+	defer delete(pc, allocator)
+	buf: [4096]u8
+	res := posix.realpath(pc, &buf[0])
+	if res == nil {
+		return "", false
+	}
+	cloned, cerr := strings.clone(string(res), allocator)
+	return cloned, cerr == .None
+}
+
+@(private = "file", require_results)
+_corpus_is_symlink_lstat :: proc(p: string, allocator: mem.Allocator) -> bool {
+	pc, err := strings.clone_to_cstring(p, allocator)
+	if err != .None {
+		return false
+	}
+	defer delete(pc, allocator)
+	st: posix.stat_t
+	if posix.lstat(pc, &st) != .OK {
+		return false
+	}
+	return posix.S_ISLNK(st.st_mode)
+}
+
+@(private = "file", require_results)
+_corpus_is_strictly_within :: proc "contextless" (cand, root: string) -> bool {
+	if len(root) == 0 || len(cand) <= len(root) {
+		return false
+	}
+	if root == "/" {
+		return cand[0] == '/' && len(cand) > 1
+	}
+	return cand[:len(root)] == root && cand[len(root)] == '/'
+}
+
+@(private = "file", require_results)
+_corpus_is_within_or_eq :: proc "contextless" (cand, root: string) -> bool {
+	return cand == root || _corpus_is_strictly_within(cand, root)
+}
+
+@(private = "file", require_results)
+_corpus_lexical_abs_clean :: proc(p: string, allocator: mem.Allocator) -> (string, bool) {
+	if filepath.is_abs(p) {
+		cl, err := filepath.clean(p, allocator)
+		return cl, err == .None
+	}
+	cwd, cerr := os.get_working_directory(allocator)
+	if cerr != nil {
+		return "", false
+	}
+	defer delete(cwd, allocator)
+	joined, jerr := filepath.join({cwd, p}, allocator)
+	if jerr != .None {
+		return "", false
+	}
+	defer delete(joined, allocator)
+	cl, cl_err := filepath.clean(joined, allocator)
+	return cl, cl_err == .None
+}
+
+@(private = "file", require_results)
+_corpus_confine_strict_child :: proc(
+	project_root: string,
+	candidate: string,
+	allocator: mem.Allocator,
+) -> (string, bool) {
+	if len(project_root) == 0 || len(candidate) == 0 {
+		return "", false
+	}
+	lex_root, lr_ok := _corpus_lexical_abs_clean(project_root, allocator)
+	if !lr_ok {
+		return "", false
+	}
+	defer delete(lex_root, allocator)
+
+	canon_root := lex_root
+	owns_canon := false
+	if rp, ok := _corpus_resolve_realpath(lex_root, allocator); ok {
+		canon_root = rp
+		owns_canon = true
+	}
+	defer if owns_canon {
+		delete(canon_root, allocator)
+	}
+
+	joined := candidate
+	owns_joined := false
+	if !filepath.is_abs(candidate) {
+		j, jerr := filepath.join({canon_root, candidate}, allocator)
+		if jerr != .None {
+			return "", false
+		}
+		joined = j
+		owns_joined = true
+	}
+	defer if owns_joined {
+		delete(joined, allocator)
+	}
+
+	lex_cand, lc_ok := _corpus_lexical_abs_clean(joined, allocator)
+	if !lc_ok {
+		return "", false
+	}
+
+	if !_corpus_is_strictly_within(lex_cand, canon_root) {
+		if _corpus_is_strictly_within(lex_cand, lex_root) {
+			suffix := lex_cand[len(lex_root):]
+			rewritten, rw_err := strings.concatenate({canon_root, suffix}, allocator)
+			delete(lex_cand, allocator)
+			if rw_err != .None {
+				return "", false
+			}
+			lex_cand = rewritten
+		} else {
+			delete(lex_cand, allocator)
+			return "", false
+		}
+	}
+
+	if _corpus_is_symlink_lstat(lex_cand, allocator) {
+		rp, ok := _corpus_resolve_realpath(lex_cand, allocator)
+		delete(lex_cand, allocator)
+		if !ok {
+			return "", false
+		}
+		if !_corpus_is_strictly_within(rp, canon_root) {
+			delete(rp, allocator)
+			return "", false
+		}
+		return rp, true
+	}
+
+	if rp, ok := _corpus_resolve_realpath(lex_cand, allocator); ok {
+		delete(lex_cand, allocator)
+		if !_corpus_is_strictly_within(rp, canon_root) {
+			delete(rp, allocator)
+			return "", false
+		}
+		return rp, true
+	}
+
+	probe := lex_cand
+	for len(probe) > len(canon_root) {
+		parent := filepath.dir(probe)
+		if parent == probe || len(parent) == 0 || !_corpus_is_strictly_within(parent, canon_root) {
+			break
+		}
+		if _corpus_is_symlink_lstat(parent, allocator) {
+			rp, ok := _corpus_resolve_realpath(parent, allocator)
+			if !ok {
+				delete(lex_cand, allocator)
+				return "", false
+			}
+			within := _corpus_is_within_or_eq(rp, canon_root)
+			delete(rp, allocator)
+			if !within {
+				delete(lex_cand, allocator)
+				return "", false
+			}
+			break
+		}
+		if rp, ok := _corpus_resolve_realpath(parent, allocator); ok {
+			if owns_canon && !_corpus_is_within_or_eq(rp, canon_root) {
+				delete(rp, allocator)
+				delete(lex_cand, allocator)
+				return "", false
+			}
+			delete(rp, allocator)
+			break
+		}
+		probe = parent
+	}
+
+	return lex_cand, true
+}
+
 // Ensure root `<cache_dir>/.gitignore` exists with exact `"*\n"` whenever `fuzz_cache_dir`
-// is strictly inside `project_root` (NEVER writes to `<project_root>/.gitignore` or `.mimir/.gitignore`).
+// is strictly inside canonical `project_root` (NEVER writes to `<project_root>/.gitignore`,
+// `.mimir/.gitignore`, or any symlink target escaping `project_root`).
 ensure_mimir_gitignore :: proc(project_root: string, cache_dir: string, allocator: mem.Allocator) {
 	if len(project_root) == 0 || len(cache_dir) == 0 {
 		return
 	}
 
-	root_cache := cache_dir
-	// When `cache_dir` is `<base_cache>/fuzz`, place `.gitignore` in `<base_cache>` if strictly within `project_root`.
 	trimmed := strings.trim_right(cache_dir, "/\\")
-	parent := _path_dirname(trimmed)
-	base := trimmed[len(parent):]
-	base = strings.trim_left(base, "/\\")
-	if base == "fuzz" && len(parent) > 0 && _path_is_within(project_root, parent) &&
-	   strings.trim_right(parent, "/\\") != strings.trim_right(project_root, "/\\") {
-		root_cache = parent
+	if len(trimmed) == 0 {
+		return
+	}
+
+	root_cache := trimmed
+	// When `cache_dir` is `<base_cache>/fuzz`, place `.gitignore` in `<base_cache>` if strictly within `project_root`.
+	if sep := strings.last_index_any(trimmed, "/\\"); sep >= 0 {
+		parent := trimmed[:sep]
+		base := trimmed[sep + 1:]
+		if base == "fuzz" && len(parent) > 0 && _path_is_within(project_root, parent) &&
+		   strings.trim_right(parent, "/\\") != strings.trim_right(project_root, "/\\") {
+			root_cache = parent
+		}
 	}
 
 	if !_path_is_within(project_root, root_cache) ||
@@ -451,11 +672,17 @@ ensure_mimir_gitignore :: proc(project_root: string, cache_dir: string, allocato
 		return
 	}
 
-	if !os.is_directory(root_cache) {
-		_ = os.make_directory_all(root_cache)
+	confined_root, ok := _corpus_confine_strict_child(project_root, root_cache, allocator)
+	if !ok {
+		return
+	}
+	defer delete(confined_root, allocator)
+
+	if !_corpus_mkdir_all_concurrent(confined_root) {
+		return
 	}
 
-	gi_path, perr := os.join_path({root_cache, ".gitignore"}, allocator)
+	gi_path, perr := os.join_path({confined_root, ".gitignore"}, allocator)
 	if perr != .None {
 		return
 	}
@@ -472,8 +699,8 @@ ensure_mimir_gitignore :: proc(project_root: string, cache_dir: string, allocato
 atomic_write_file :: proc(dest_path: string, data: []u8, allocator: mem.Allocator) -> os.Error {
 	parent := _path_dirname(dest_path)
 	if len(parent) > 0 && parent != "." && !os.is_directory(parent) {
-		if mk_err := os.make_directory_all(parent); mk_err != nil && mk_err != .Exist {
-			return mk_err
+		if !_corpus_mkdir_all_concurrent(parent) {
+			return .Permission_Denied
 		}
 	}
 

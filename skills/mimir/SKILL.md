@@ -23,7 +23,7 @@ description: >-
 
 - **100% explicit, fail-fast, zero silent runtime defaults:** `mimir.toml` is strictly required for `validate`, `check`, `fmt`, `lint` (except `lint --list-rules`), `verify`, `map`, and `refactor`. Every required key in an enabled section must be specified; unknown sections or keys fail immediately.
 - **Modular opt-in sections:** `[workspace]` is always required. `[check]` (for `mimir check`), `[fmt]` (for `mimir fmt`), `[lint]` (for `mimir lint`), `[map]` (optional overrides for `mimir map`, which works out-of-the-box with `[workspace]` alone), and `[test]` (`[test.mutate]`, `[test.fuzz]`, `[test.e2e]` — optional; `mimir test` and `mimir browser` fall back to canonical defaults when `mimir.toml` is absent) are optional.
-- **`.mimir/` is version-controlled:** Holds project assets and native Odin lint plugins (`.mimir/plugins/*.odin`, which must be explicitly listed in `[lint].plugins`; `mimir init` creates `.mimir/` with no `.gitignore` inside). **NEVER** add `.mimir/` to `.gitignore`. (`mimir map` auto-creates `.mimir/cache/.gitignore` with `*\n` to keep only the SQLite cache untracked.)
+- **`.mimir/` is version-controlled:** Holds project assets and native Odin lint plugins (`.mimir/plugins/*.odin`, which must be explicitly listed in `[lint].plugins`; `mimir init` creates `.mimir/` with no `.gitignore` inside). **NEVER** add `.mimir/` to `.gitignore`. All generated caches (`map/`, `test/`, `mutate/`, `fuzz/`, `e2e/`, `browser/`) live under `[workspace].cache_dir` (default `.mimir/cache`), where Mimir auto-creates `<cache_dir>/.gitignore` with `*\n` to keep generated artifacts untracked.
 - **AI-first deterministic output:**
   - Default `stdout`: ultra-compact single-line diagnostics, symbol/graph listings, or `ok: ...` summary.
   - Optional `--json`: strict RFC 8259 minified JSONL on `stdout` (`mimir check --json`, `mimir lint --json`, and clean `mimir fmt --check --json` emit empty `stdout` on 0 diagnostics; `mimir validate --json` emits `{"ok":true,"config":"..."}` on valid config).
@@ -146,7 +146,7 @@ mimir test --changed --base main        # Run only tests impacted by git diff + 
 mimir test --coverage --json            # Run tests + informative coverage + uncovered exports (JSONL)
 mimir test mutate --changed --budget 50 # AST mutation testing on git-changed source files (informative exit 0)
 mimir test fuzz src/parse.ts#parse --time 5s --json  # Coverage-guided fuzzing with automatic shrinking
-mimir test fuzz --regression            # Replay all persisted crash artifacts under .mimir/cache/fuzz/crashes/
+mimir test fuzz --regression            # Replay all persisted crash artifacts under <cache_dir>/fuzz/crashes/ (default .mimir/cache/fuzz/crashes/)
 mimir test e2e --url http://127.0.0.1:5173 tests/e2e/login.e2e.toml
 mimir browser start --url http://127.0.0.1:5173
 mimir browser snapshot -i               # Compact A11y tree with @eN refs

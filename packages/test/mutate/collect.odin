@@ -56,7 +56,7 @@ file_kind_is_ts_checkable :: proc "contextless" (kind: workspace.File_Kind) -> b
 }
 
 // Discovers all mutable source files in `project_root` honoring `target_files`,
-// `changed_only` + `changed_files`, `include`, `exclude`, and `.gitignore`.
+// `changed_only` + `changed_files`, `include`, `exclude`, `cache_dir`, and `.gitignore`.
 // Returned slices and strings are allocated on `alloc`; free via `destroy_target_files`.
 @(require_results)
 discover_target_files :: proc(
@@ -67,6 +67,7 @@ discover_target_files :: proc(
 	changed_only: bool,
 	changed_files: []string,
 	alloc: mem.Allocator,
+	cache_dir: string = "",
 ) -> (
 	targets: [dynamic]Target_File,
 	ok: bool,
@@ -177,7 +178,8 @@ discover_target_files :: proc(
 		}
 	}
 
-	skip_dirs := [3]string{"node_modules", ".git", ".mimir"}
+	skip_dirs_buf := [4]string{"node_modules", ".git", ".mimir", cache_dir}
+	skip_dirs := skip_dirs_buf[:4] if len(cache_dir) > 0 else skip_dirs_buf[:3]
 
 	if len(target_files) > 0 {
 		for raw in target_files {
@@ -195,7 +197,7 @@ discover_target_files :: proc(
 					root_dir          = resolved,
 					project_root      = norm_root,
 					ignore            = eff_exclude,
-					skip_rel_dirs     = skip_dirs[:],
+					skip_rel_dirs     = skip_dirs,
 					respect_gitignore = true,
 				}, alloc)
 				if werr == .None {
@@ -245,7 +247,7 @@ discover_target_files :: proc(
 			project_root      = norm_root,
 			include           = eff_include,
 			ignore            = eff_exclude,
-			skip_rel_dirs     = skip_dirs[:],
+			skip_rel_dirs     = skip_dirs,
 			respect_gitignore = true,
 		}, alloc)
 		if werr != .None {

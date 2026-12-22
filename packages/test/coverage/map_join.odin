@@ -10,8 +10,8 @@ import sqlite "mimir_sqlite:."
 @(private = "file")
 _MAP_SCHEMA_VERSION :: i64(1)
 
-// Joins `rep.files` with `.mimir/cache/index.v1.sqlite` (strictly read-only, never
-// mutating or creating the DB) to attach `Uncovered_Export` entries for exported
+// Joins `rep.files` with `<cache_dir>/map/index.v1.sqlite` (default `.mimir/cache/map/index.v1.sqlite`;
+// strictly read-only, never mutating or creating the DB) to attach `Uncovered_Export` entries for exported
 // runtime symbols (`fn`, `method`, `class`, `component`, plus methods of exported classes)
 // that have 0 hits.
 //

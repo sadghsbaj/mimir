@@ -643,7 +643,7 @@ _write_test_fuzz_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"  --stub-assets          Stub static asset imports (.css/.svg/.png) in worker\n" +
 		"  --no-stub-assets       Disable static asset stubbing\n" +
 		"  --repro <crash-file>   Deterministically replay a single persisted crash JSON artifact\n" +
-		"  --regression           Replay all saved crash files under .mimir/cache/fuzz/crashes/\n" +
+		"  --regression           Replay all saved crash files under <cache_dir>/fuzz/crashes/ (default .mimir/cache/fuzz/crashes/)\n" +
 		"  --no-shrink            Report raw counterexample without delta shrinking\n" +
 		"  --workers <N>          Worker concurrency hint (0..64)\n" +
 		"  --tsconfig <path>      Explicit tsconfig.json path for TS schema lowering\n" +

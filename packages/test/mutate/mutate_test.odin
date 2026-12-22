@@ -5,7 +5,10 @@ import "core:io"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sync"
+import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:unicode/utf8"
 import "mimir:arena"
 import "mimir:ast"
@@ -3281,4 +3284,127 @@ export function guards(x: any, k: number) {
 	}
 	testing.expect(t, !sw1_c1_hit, "P2-3 case 1: break followed only by empty cases skipped")
 	testing.expect(t, sw2_c1_hit, "P2-3 case 1: break followed by non-empty case 3 kept")
+}
+
+@(private = "file")
+_Mutate_Cache_Race_Arg :: struct {
+	ws_root:   string,
+	cache_dir: string,
+	barrier:   ^sync.Barrier,
+	alloc:     mem.Allocator,
+	opened:    bool,
+	writable:  bool,
+}
+
+@(private = "file")
+_mutate_cache_race_worker :: proc(t: ^thread.Thread) {
+	arg := (^_Mutate_Cache_Race_Arg)(t.data)
+	defer free_all(context.temp_allocator)
+	sync.barrier_wait(arg.barrier)
+	c := mutate_cache_open(arg.cache_dir, arg.ws_root, arg.alloc)
+	arg.opened = c.opened
+	arg.writable = c.writable
+	mutate_cache_close(&c)
+}
+
+@(private = "file")
+_mutate_make_symlink :: proc(target: string, link_path: string, alloc: mem.Allocator) -> bool {
+	tc, e1 := strings.clone_to_cstring(target, alloc)
+	if e1 != .None {
+		return false
+	}
+	defer delete(tc, alloc)
+	lc, e2 := strings.clone_to_cstring(link_path, alloc)
+	if e2 != .None {
+		return false
+	}
+	defer delete(lc, alloc)
+	return posix.symlink(tc, lc) == .OK
+}
+
+@(test)
+test_f1_mutate_cache_parallel_fresh_and_symlink_confinement :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	ws := _make_temp_test_dir(t, "f1_mut_ws", alloc)
+	defer {
+		_ = os.remove_all(ws)
+		delete(ws, alloc)
+	}
+	outside := _make_temp_test_dir(t, "f1_mut_out", alloc)
+	defer {
+		_ = os.remove_all(outside)
+		delete(outside, alloc)
+	}
+
+	// 1. 8 threads opening fresh `<ws>/.mimir/cache` simultaneously without race errors!
+	cache_dir, _ := _join_path_alloc(ws, ".mimir/cache", alloc)
+	defer delete(cache_dir, alloc)
+
+	THREADS :: 8
+	barrier: sync.Barrier
+	sync.barrier_init(&barrier, THREADS)
+	args: [THREADS]_Mutate_Cache_Race_Arg
+	threads: [THREADS]^thread.Thread
+	for i in 0 ..< THREADS {
+		args[i] = _Mutate_Cache_Race_Arg{
+			ws_root   = ws,
+			cache_dir = cache_dir,
+			barrier   = &barrier,
+			alloc     = alloc,
+		}
+		threads[i] = thread.create(_mutate_cache_race_worker)
+		threads[i].data = &args[i]
+		thread.start(threads[i])
+	}
+	for i in 0 ..< THREADS {
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+		testing.expectf(t, args[i].opened && args[i].writable, "worker %d mutate_cache_open failed", i)
+	}
+
+	gi_path, _ := _join_path_alloc(cache_dir, ".gitignore", alloc)
+	defer delete(gi_path, alloc)
+	gi_bytes, rerr := os.read_entire_file(gi_path, alloc)
+	testing.expect_value(t, rerr, nil)
+	if rerr == nil {
+		defer delete(gi_bytes, alloc)
+		testing.expect_value(t, string(gi_bytes), "*\n")
+	}
+
+	// 2. Symlinked cache_dir escaping workspace fails closed (unopened, zero outside writes)!
+	esc_link, _ := _join_path_alloc(ws, ".esc-cache", alloc)
+	defer delete(esc_link, alloc)
+	testing.expect(t, _mutate_make_symlink(outside, esc_link, alloc))
+
+	c_esc := mutate_cache_open(esc_link, ws, alloc)
+	defer mutate_cache_close(&c_esc)
+	testing.expect(t, !c_esc.opened && !c_esc.writable, "symlink escape must fail closed")
+
+	outside_gi, _ := _join_path_alloc(outside, ".gitignore", alloc)
+	defer delete(outside_gi, alloc)
+	testing.expect(t, !os.exists(outside_gi), "symlink escape must NEVER write outside/.gitignore")
+
+	// 3. `discover_target_files` with custom `cache_dir` prunes files inside it.
+	src_dir, _ := _join_path_alloc(ws, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+	good_f, _ := _join_path_alloc(src_dir, "ok.ts", alloc)
+	defer delete(good_f, alloc)
+	_ = os.write_entire_file(good_f, "export const x = 1;\n")
+
+	custom_c, _ := _join_path_alloc(ws, ".custom-cache/src", alloc)
+	defer delete(custom_c, alloc)
+	_ = os.make_directory_all(custom_c)
+	bad_f, _ := _join_path_alloc(custom_c, "skip.ts", alloc)
+	defer delete(bad_f, alloc)
+	_ = os.write_entire_file(bad_f, "export const y = 2;\n")
+
+	tgts, tok := discover_target_files(ws, nil, []string{"**/*.ts"}, []string{"**/*.test.*"}, false, nil, alloc, ".custom-cache")
+	defer destroy_target_files(&tgts, alloc)
+	testing.expect(t, tok)
+	testing.expect_value(t, len(tgts), 1)
+	if len(tgts) == 1 {
+		testing.expect_value(t, tgts[0].rel_path, "src/ok.ts")
+	}
 }

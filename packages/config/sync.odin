@@ -40,6 +40,8 @@ Config_Merge_Result :: struct {
 	additions:      []Config_Merge_Addition,
 	added_keys:     int,
 	added_sections: int,
+	removed_keys:   int,
+	migrated_keys:  int,
 	validated_cfg:  Config,
 	allocator:      mem.Allocator,
 }
@@ -175,19 +177,24 @@ merge_config_with_template :: proc(
 	order_seq := 0
 	eof_key_insert_ends_nl := false
 
-	// 0. Detect deprecated `[map].cache_dir` and migrate its value into `[workspace].cache_dir`
-	//    so `mimir config sync --merge` upgrades pre-unification configs cleanly without losing custom paths.
+	// 0. Detect deprecated `[map].cache_dir` (string value only) and migrate its value + inline comment
+	//    into `[workspace].cache_dir` so `mimir config sync --merge` upgrades pre-unification configs cleanly.
 	migrated_cache_dir_val: ^toml.Value = nil
+	migrated_cache_dir_comment := ""
 	has_migrated_cache_dir := false
 	map_cache_del_start := -1
 	map_cache_del_end := -1
 	if proj_map_tbl, has_proj_map := toml.table_get_table(proj_root, "map"); has_proj_map {
-		if old_cd, has_old_cd := toml.table_get(proj_map_tbl, "cache_dir"); has_old_cd {
+		if old_cd, has_old_cd := toml.table_get(proj_map_tbl, "cache_dir"); has_old_cd && old_cd.value.kind == .String {
 			if del_s, del_e, del_ok := _find_entry_delete_span(project_content, proj_map_tbl, old_cd, bom_end); del_ok {
 				has_migrated_cache_dir = true
 				migrated_cache_dir_val = &old_cd.value
+				if proj_map_tbl.kind != .Inline && !sp.is_none(old_cd.span) {
+					migrated_cache_dir_comment = _extract_trailing_inline_comment(project_content, int(old_cd.span.end))
+				}
 				map_cache_del_start = del_s
 				map_cache_del_end = del_e
+				res.removed_keys += 1
 				if _, a_err := append(&inserts, _Text_Insert{
 					offset     = del_s,
 					delete_end = del_e,
@@ -216,6 +223,7 @@ merge_config_with_template :: proc(
 			}
 
 			ws_override_cd := migrated_cache_dir_val if (spec.name == "workspace" && has_migrated_cache_dir) else nil
+			ws_override_comment := migrated_cache_dir_comment if ws_override_cd != nil else ""
 			sec_block, blk_ok := _build_missing_section_block(
 				template_content,
 				tpl_root,
@@ -225,10 +233,14 @@ merge_config_with_template :: proc(
 				!opts.required_only,
 				allocator,
 				ws_override_cd,
+				ws_override_comment,
 			)
 			if !blk_ok {
 				res.status = .OOM
 				return res
+			}
+			if ws_override_cd != nil {
+				res.migrated_keys += 1
 			}
 			if _, a_err := append(&missing_sections, sec_block); a_err != .None {
 				delete(sec_block, allocator)
@@ -280,6 +292,8 @@ merge_config_with_template :: proc(
 				if is_migrating_cd {
 					strings.write_string(&sb, "cache_dir = ")
 					_write_toml_value(&sb, migrated_cache_dir_val)
+					strings.write_string(&sb, migrated_cache_dir_comment)
+					res.migrated_keys += 1
 				} else {
 					_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
 				}
@@ -338,6 +352,8 @@ merge_config_with_template :: proc(
 				if is_migrating_cd {
 					strings.write_string(&sb, "cache_dir = ")
 					_write_toml_value(&sb, migrated_cache_dir_val)
+					strings.write_string(&sb, migrated_cache_dir_comment)
+					res.migrated_keys += 1
 				} else {
 					_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
 				}
@@ -402,6 +418,7 @@ merge_config_with_template :: proc(
 					if is_migrating_cd {
 						strings.write_string(&sb, "cache_dir = ")
 						_write_toml_value(&sb, migrated_cache_dir_val)
+						res.migrated_keys += 1
 					} else {
 						_append_inline_key_assignment(&sb, tpl_tbl, spec.name, field.name)
 					}
@@ -519,6 +536,8 @@ merge_config_with_template :: proc(
 				if is_migrating_cd {
 					strings.write_string(&sb, "cache_dir = ")
 					_write_toml_value(&sb, migrated_cache_dir_val)
+					strings.write_string(&sb, migrated_cache_dir_comment)
+					res.migrated_keys += 1
 				} else {
 					_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
 				}
@@ -1663,6 +1682,24 @@ _append_rule_entry_line :: proc(
 }
 
 @(private = "file", require_results)
+_extract_trailing_inline_comment :: proc "contextless" (src: string, val_end: int) -> string {
+	if val_end < 0 || val_end >= len(src) {
+		return ""
+	}
+	le := val_end
+	for le < len(src) && src[le] != '\n' && src[le] != '\r' {
+		le += 1
+	}
+	tail := src[val_end:le]
+	for i in 0 ..< len(tail) {
+		if tail[i] == '#' {
+			return tail
+		}
+	}
+	return ""
+}
+
+@(private = "file", require_results)
 _build_missing_section_block :: proc(
 	tpl_src: string,
 	tpl_root: ^toml.Table,
@@ -1672,6 +1709,7 @@ _build_missing_section_block :: proc(
 	include_optional_subtables: bool,
 	allocator: mem.Allocator,
 	override_cache_dir: ^toml.Value = nil,
+	override_cache_dir_comment: string = "",
 ) -> (
 	string,
 	bool,
@@ -1703,6 +1741,7 @@ _build_missing_section_block :: proc(
 				strings.write_string(&sb, nl)
 				strings.write_string(&sb, "cache_dir = ")
 				_write_toml_value(&sb, override_cache_dir)
+				strings.write_string(&sb, override_cache_dir_comment)
 				continue
 			}
 			if tpl_tbl != nil {

@@ -2473,8 +2473,8 @@ _validate_cache_dir :: proc "contextless" (
 			if seg == ".." {
 				return 0, false, false, "cache_dir must not contain '..' traversal segment"
 			}
-			if seg_count == 0 && _eq_ascii_ci(seg, ".git") {
-				return 0, false, false, "cache_dir must not point into '.git'"
+			if _eq_ascii_ci(seg, ".git") {
+				return 0, false, false, "cache_dir must not contain '.git' segment"
 			}
 			if seg_count > 0 {
 				out_len += 1
@@ -3154,10 +3154,27 @@ _expect_e2e_url :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
 					valid = false
 				} else {
 					host_part := auth[:len(auth) - len(PORT_PLACEHOLDER)]
-					for i in 0 ..< len(host_part) {
-						if host_part[i] == '{' || host_part[i] == '}' {
+					if len(host_part) == 0 {
+						valid = false
+					} else if host_part[0] == '[' {
+						if len(host_part) <= 2 || host_part[len(host_part) - 1] != ']' {
 							valid = false
-							break
+						} else {
+							for i in 1 ..< len(host_part) - 1 {
+								c := host_part[i]
+								if c == '[' || c == ']' || c == '{' || c == '}' {
+									valid = false
+									break
+								}
+							}
+						}
+					} else {
+						for i in 0 ..< len(host_part) {
+							c := host_part[i]
+							if c == ':' || c == '[' || c == ']' || c == '{' || c == '}' {
+								valid = false
+								break
+							}
 						}
 					}
 				}
@@ -3264,7 +3281,7 @@ _expect_e2e_ready_url_pattern :: proc(cfg: ^Config, val: ^toml.Value) -> (string
 		)
 		return "", false
 	}
-	if !regex.validate_pattern(&cfg.arena, s, {}) {
+	if !regex.validate_pattern(&cfg.arena, s, {.Unicode}) {
 		_emit_error(
 			cfg,
 			DIAG_X_CFG_VALUE_OUT_OF_RANGE,

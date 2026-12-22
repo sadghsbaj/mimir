@@ -696,7 +696,7 @@ _run_config_sync_merge :: proc(
 			if config.write_config_unified_diff(io_ctx.stdout, "mimir.toml", loaded.proj_content, mres.merged, allocator) != .None {
 				return .IO_Error
 			}
-			if _write_sync_merge_compact(io_ctx.stdout, "dry-run: would add ", loaded.cfg_path, &mres) != .None {
+			if _write_sync_merge_compact(io_ctx.stdout, true, loaded.cfg_path, &mres) != .None {
 				return .IO_Error
 			}
 			return .Ok
@@ -714,7 +714,7 @@ _run_config_sync_merge :: proc(
 			}
 			return .Ok
 		}
-		if _write_sync_merge_compact(io_ctx.stdout, "merged: added ", loaded.cfg_path, &mres) != .None {
+		if _write_sync_merge_compact(io_ctx.stdout, false, loaded.cfg_path, &mres) != .None {
 			return .IO_Error
 		}
 		return .Ok
@@ -1331,18 +1331,59 @@ _write_sync_simple_json :: proc(
 @(private = "file", require_results)
 _write_sync_merge_compact :: proc(
 	w: io.Writer,
-	prefix: string,
+	dry_run: bool,
 	cfg_path: string,
 	mres: ^config.Config_Merge_Result,
 ) -> io.Error {
-	_write_str(w, prefix) or_return
-	_write_int_str(w, mres.added_keys) or_return
-	_write_str(w, " key(s) and ") or_return
-	_write_int_str(w, mres.added_sections) or_return
-	_write_str(w, " section(s) to ") or_return
-	_write_str(w, cfg_path) or_return
-	_write_str(w, "\n") or_return
+	has_adds := mres.added_keys > 0 || mres.added_sections > 0
+	extra_removed := max(0, mres.removed_keys - mres.migrated_keys)
 
+	if has_adds {
+		_write_str(w, "dry-run: would add " if dry_run else "merged: added ") or_return
+		_write_int_str(w, mres.added_keys) or_return
+		_write_str(w, " key(s) and ") or_return
+		_write_int_str(w, mres.added_sections) or_return
+		_write_str(w, " section(s)") or_return
+		if mres.migrated_keys > 0 {
+			_write_str(w, ", migrate " if dry_run else ", migrated ") or_return
+			_write_int_str(w, mres.migrated_keys) or_return
+			_write_str(w, " key(s)") or_return
+		}
+		if extra_removed > 0 {
+			_write_str(w, ", remove " if dry_run else ", removed ") or_return
+			_write_int_str(w, extra_removed) or_return
+			_write_str(w, " deprecated key(s)") or_return
+		}
+		_write_str(w, " to ") or_return
+		_write_str(w, cfg_path) or_return
+		_write_str(w, "\n") or_return
+	} else if mres.migrated_keys > 0 {
+		_write_str(w, "dry-run: would migrate " if dry_run else "merged: migrated ") or_return
+		_write_int_str(w, mres.migrated_keys) or_return
+		_write_str(w, " key(s)") or_return
+		if extra_removed > 0 {
+			_write_str(w, ", remove " if dry_run else ", removed ") or_return
+			_write_int_str(w, extra_removed) or_return
+			_write_str(w, " deprecated key(s)") or_return
+		}
+		_write_str(w, " in ") or_return
+		_write_str(w, cfg_path) or_return
+		_write_str(w, "\n") or_return
+	} else if mres.removed_keys > 0 {
+		_write_str(w, "dry-run: would remove " if dry_run else "merged: removed ") or_return
+		_write_int_str(w, mres.removed_keys) or_return
+		_write_str(w, " deprecated key(s) from ") or_return
+		_write_str(w, cfg_path) or_return
+		_write_str(w, "\n") or_return
+	} else {
+		_write_str(w, "dry-run: would update " if dry_run else "merged: updated ") or_return
+		_write_str(w, cfg_path) or_return
+		_write_str(w, "\n") or_return
+	}
+
+	if mres.removed_keys > 0 {
+		_write_str(w, "  - map.cache_dir\n") or_return
+	}
 	for a in mres.additions {
 		_write_str(w, "  + ") or_return
 		if a.is_section {
@@ -1379,6 +1420,10 @@ _write_sync_merge_json :: proc(
 	_write_int_str(w, mres.added_keys) or_return
 	_write_str(w, `,"added_sections":`) or_return
 	_write_int_str(w, mres.added_sections) or_return
+	_write_str(w, `,"removed_keys":`) or_return
+	_write_int_str(w, mres.removed_keys) or_return
+	_write_str(w, `,"migrated_keys":`) or_return
+	_write_int_str(w, mres.migrated_keys) or_return
 	_write_str(w, `,"config":`) or_return
 	_write_json_string(w, cfg_path) or_return
 	_write_str(w, `,"added":[`) or_return

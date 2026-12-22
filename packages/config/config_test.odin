@@ -4967,3 +4967,171 @@ reuse_existing_server = true
 			"expected X9109 for invalid ready_url_pattern %s", br)
 	}
 }
+
+@(test)
+test_f1_config_validation_and_migration_hardening :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	emb := default_mimir_config_template()
+
+	// 1. RT-1 #4: `_validate_cache_dir` rejects `.git` (case-insensitive) at ANY path segment with X9114!
+	bad_git_caches := [?]string{
+		".git",
+		".GIT",
+		"sub/.git",
+		"sub/.Git/cache",
+		".mimir/.git",
+		"a/b/.gIt",
+	}
+	for bc in bad_git_caches {
+		src, _ := strings.concatenate({
+			"[workspace]\ninclude = [\"src/**\"]\nignore = []\ncache_dir = \"",
+			bc,
+			"\"\nrespect_gitignore = true\nthreads = 0\n",
+		}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(
+			t,
+			st == .Invalid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == DIAG_X_CFG_INVALID_PATH,
+			"expected X9114 for cache_dir=%q",
+			bc,
+		)
+	}
+
+	// 2. P2 #7: `_expect_e2e_url` rejects double-port & malformed IPv6 host strings while keeping valid IPv6!
+	bad_double_port := [?]string{
+		"http://127.0.0.1:8080:{port}",
+		"https://localhost:443:{port}/app",
+		"http://[::1]:8080:{port}",
+		"http://[]:{port}",
+		"http://[::1]extra:{port}",
+		"http://user:pass@127.0.0.1:{port}",
+	}
+	for bu in bad_double_port {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[test.e2e]\nurl = \"", bu, "\"\n"}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(
+			t,
+			st == .Invalid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			"expected X9109 for malformed :{port} url %q",
+			bu,
+		)
+	}
+	{
+		ok_v6 := VALID_WORKSPACE_ONLY + "\n[test.e2e]\nurl = \"http://[::1]:{port}/app\"\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)ok_v6, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+	}
+
+	// 3. RT-2 P1-3: `ready_url_pattern` validates in strict `{.Unicode}` mode (matching url_regex.odin),
+	//    rejecting Annex-B-only escapes like `\a` and unescaped lone `{`!
+	unicode_invalid_patterns := [?]string{
+		`'\a'`,
+		`'foo{bar'`,
+		`'foo]bar'`,
+		`'http://127\.0\.0\.1:\e'`,
+	}
+	for pat in unicode_invalid_patterns {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[test.e2e]\nready_url_pattern = ", pat, "\n"}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(
+			t,
+			st == .Invalid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			"expected strict Unicode regex rejection for %s",
+			pat,
+		)
+	}
+
+	// 4. RT-1 #3: `[map.cache_dir]` table header & non-string `[map].cache_dir` MUST NOT be deleted/corrupted!
+	{
+		bad_tbl := VALID_WORKSPACE_ONLY + "\n[map]\ninclude_locals = false\n\n[map.cache_dir]\nfoo = \"bar\"\n"
+		m := merge_config_with_template("mimir.toml", bad_tbl, emb, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect_value(t, m.status, Config_Merge_Status.Validation_Failed)
+		testing.expect_value(t, m.removed_keys, 0)
+		testing.expect_value(t, m.migrated_keys, 0)
+		testing.expect(t, strings.contains(m.merged, "[map.cache_dir]"), "must not delete [map.cache_dir] table header")
+	}
+	{
+		bad_int := VALID_WORKSPACE_ONLY + "\n[map]\ncache_dir = 123\n"
+		m := merge_config_with_template("mimir.toml", bad_int, emb, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect_value(t, m.status, Config_Merge_Status.Validation_Failed)
+		testing.expect_value(t, m.removed_keys, 0)
+		testing.expect_value(t, m.migrated_keys, 0)
+	}
+
+	// 5. RT-1 P2 #6 + QA #9: Inline comment preserved on `[map].cache_dir` migration & accurate counts!
+	{
+		legacy_comment := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[map]
+cache_dir = ".legacy-cache" # keep this comment
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`
+		m := merge_config_with_template("mimir.toml", legacy_comment, emb, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect_value(t, m.status, Config_Merge_Status.Ok)
+		testing.expect(t, m.validated_cfg.valid)
+		testing.expect_value(t, m.validated_cfg.workspace.cache_dir, ".legacy-cache")
+		testing.expect_value(t, m.migrated_keys, 1)
+		testing.expect_value(t, m.removed_keys, 1)
+		testing.expect(t, strings.contains(m.merged, `cache_dir = ".legacy-cache" # keep this comment`), "inline comment must be preserved on migration")
+	}
+
+	// 6. QA #9: When `[workspace]` already has `cache_dir` and `[map]` has deprecated `cache_dir`:
+	//    `added_keys == 0`, `added_sections == 0`, `migrated_keys == 0`, `removed_keys == 1`!
+	{
+		dup_cd := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".ws-wins"
+respect_gitignore = true
+threads = 0
+
+[map]
+cache_dir = ".old-map"
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`
+		// Use a template without optional extra sections so ONLY deprecated `[map].cache_dir` removal happens.
+		min_tpl := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".mimir/cache"
+respect_gitignore = true
+threads = 0
+
+[map]
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`
+		m := merge_config_with_template("mimir.toml", dup_cd, min_tpl, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect_value(t, m.status, Config_Merge_Status.Ok)
+		testing.expect(t, m.validated_cfg.valid)
+		testing.expect_value(t, m.added_keys, 0)
+		testing.expect_value(t, m.added_sections, 0)
+		testing.expect_value(t, m.migrated_keys, 0)
+		testing.expect_value(t, m.removed_keys, 1)
+		testing.expect_value(t, m.validated_cfg.workspace.cache_dir, ".ws-wins")
+	}
+}

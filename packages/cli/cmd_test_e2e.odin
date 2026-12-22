@@ -62,6 +62,35 @@ _no_sandbox_flag_name :: proc "contextless" (m: config.Test_E2E_No_Sandbox) -> s
 	return "auto"
 }
 
+@(private = "file", require_results)
+_extract_e2e_diag_code :: proc(msg: string, fallback: string) -> string {
+	if len(msg) >= 8 && msg[0] == 'E' && msg[1] == '[' && msg[7] == ']' {
+		return msg[2:7]
+	}
+	if idx := strings.index(msg, "E[X"); idx >= 0 && idx + 8 <= len(msg) && msg[idx + 7] == ']' {
+		return msg[idx + 2:idx + 7]
+	}
+	return fallback
+}
+
+@(private = "file")
+_emit_e2e_error :: proc(
+	io_ctx: Run_IO,
+	json_mode: bool,
+	code: string,
+	msg: string,
+) {
+	if json_mode {
+		_ = _write_str(io_ctx.stdout, `{"type":"e2e_error","ok":false,"code":`)
+		_ = _write_json_string(io_ctx.stdout, code)
+		_ = _write_str(io_ctx.stdout, `,"error":`)
+		_ = _write_json_string(io_ctx.stdout, msg)
+		_ = _write_str(io_ctx.stdout, "}\n")
+		return
+	}
+	_write_err_line(io_ctx.stderr, msg)
+}
+
 // =============================================================================
 // Command Entry: `mimir test e2e [files/dirs...] [flags]`
 // =============================================================================
@@ -269,23 +298,23 @@ _cmd_test_e2e :: proc(
 		sc, msg, perr := runner.parse_scenario_json(cli_steps, allocator)
 		if perr != .None {
 			if len(msg) > 0 {
-				_write_err_line(io_ctx.stderr, msg)
+				_emit_e2e_error(io_ctx, json_mode, _extract_e2e_diag_code(msg, runner.DIAG_X_DSL_PARSE), msg)
 				delete(msg, allocator)
 			} else {
-				_write_err_line(io_ctx.stderr, "error: invalid '--steps' JSON")
+				_emit_e2e_error(io_ctx, json_mode, runner.DIAG_X_DSL_PARSE, "error: invalid '--steps' JSON")
 			}
 			return .Usage_Or_Config
 		}
 		delete(msg, allocator)
 		if _, a_err := append(&scenarios, sc); a_err != .None {
 			runner.scenario_destroy(&sc)
-			_write_err_line(io_ctx.stderr, "error: out of memory")
+			_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
 			return .IO_Error
 		}
 	} else {
 		scenario_files, sf_err := make([dynamic]string, 0, 16, allocator)
 		if sf_err != .None {
-			_write_err_line(io_ctx.stderr, "error: out of memory")
+			_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
 			return .IO_Error
 		}
 		defer {
@@ -296,17 +325,17 @@ _cmd_test_e2e :: proc(
 		}
 
 		if len(pos_paths) > 0 {
-			if code := _collect_e2e_explicit_paths(pos_paths[:], start_dir, &scenario_files, io_ctx, allocator); code != .Ok {
+			if code := _collect_e2e_explicit_paths(pos_paths[:], start_dir, &scenario_files, json_mode, io_ctx, allocator); code != .Ok {
 				return code
 			}
 		} else {
-			if code := _discover_e2e_dir_scenarios(cfg.project_root, e2e_cfg.dir, e2e_cfg.pattern, &scenario_files, io_ctx, allocator); code != .Ok {
+			if code := _discover_e2e_dir_scenarios(cfg.project_root, e2e_cfg.dir, e2e_cfg.pattern, &scenario_files, json_mode, io_ctx, allocator); code != .Ok {
 				return code
 			}
 		}
 
 		if len(scenario_files) == 0 {
-			_write_err_line(io_ctx.stderr, "error: no E2E scenario files (*.e2e.toml) found")
+			_emit_e2e_error(io_ctx, json_mode, runner.DIAG_X_DSL_VALIDATION, "error: no E2E scenario files (*.e2e.toml) found")
 			return .Usage_Or_Config
 		}
 
@@ -314,10 +343,14 @@ _cmd_test_e2e :: proc(
 			sc, msg, lerr := runner.load_scenario_file(path, allocator)
 			if lerr != .None {
 				if len(msg) > 0 {
-					_write_err_line(io_ctx.stderr, path, ": ", msg)
+					full_msg := fmt.aprintf("%s: %s", path, msg, allocator = allocator)
+					_emit_e2e_error(io_ctx, json_mode, _extract_e2e_diag_code(msg, runner.DIAG_X_DSL_PARSE), full_msg)
+					delete(full_msg, allocator)
 					delete(msg, allocator)
 				} else {
-					_write_err_line(io_ctx.stderr, "error: failed to load scenario '", path, "'")
+					full_msg := fmt.aprintf("error: failed to load scenario '%s'", path, allocator = allocator)
+					_emit_e2e_error(io_ctx, json_mode, runner.DIAG_X_DSL_PARSE, full_msg)
+					delete(full_msg, allocator)
 				}
 				return .Usage_Or_Config
 			}
@@ -327,7 +360,7 @@ _cmd_test_e2e :: proc(
 			}
 			if _, a_err := append(&scenarios, sc); a_err != .None {
 				runner.scenario_destroy(&sc)
-				_write_err_line(io_ctx.stderr, "error: out of memory")
+				_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
 				return .IO_Error
 			}
 		}
@@ -350,7 +383,7 @@ _cmd_test_e2e :: proc(
 		}
 		if flag_video {
 			if !_wrap_scenario_with_video(&sc) {
-				_write_err_line(io_ctx.stderr, "error: out of memory")
+				_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
 				return .IO_Error
 			}
 		}
@@ -365,26 +398,27 @@ _cmd_test_e2e :: proc(
 		allocator,
 	)
 	if derr != .None {
-		if len(disc.error_msg) > 0 {
-			_write_err_line(io_ctx.stderr, disc.error_msg)
-		} else {
-			_write_err_line(io_ctx.stderr, "E[X9451] browser_not_found hint=\"install Chromium/Chrome or set --browser / MIMIR_BROWSER\"")
-		}
+		err_msg := disc.error_msg if len(disc.error_msg) > 0 else "E[X9451] browser_not_found hint=\"install Chromium/Chrome or set --browser / MIMIR_BROWSER\""
+		_emit_e2e_error(io_ctx, json_mode, bproc.DIAG_X_BROWSER_NOT_FOUND, err_msg)
 		bproc.discover_result_destroy(&disc)
 		return .Usage_Or_Config
 	}
 	browser_bin, bb_err := strings.clone(disc.path, allocator)
 	bproc.discover_result_destroy(&disc)
 	if bb_err != .None {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
+		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
 		return .IO_Error
 	}
 	defer delete(browser_bin, allocator)
 
-	// 3. Managed dev-server lifecycle (when configured and not overridden to a different external URL).
+	// 3. Managed dev-server lifecycle:
+	//    - Concrete `--url <url>` (neither `"auto"` nor containing `"{port}"`) ALWAYS targets that
+	//      external URL directly without spawning `start_command`.
+	//    - Template `--url auto` / `--url http://127.0.0.1:{port}` or omitted `--url` spawns `start_command`.
 	eff_url := cli_url if has_url else e2e_cfg.url
+	cli_url_is_template := has_url && (cli_url == "auto" || strings.contains(cli_url, "{port}"))
 	dev_srv: ^bproc.Dev_Server
-	if len(e2e_cfg.start_command) > 0 && (!has_url || cli_url == e2e_cfg.url) {
+	if len(e2e_cfg.start_command) > 0 && (!has_url || cli_url_is_template) {
 		ds, detail, ds_err := bproc.dev_server_start(
 			bproc.Dev_Server_Options{
 				url                = eff_url,
@@ -399,11 +433,23 @@ _cmd_test_e2e :: proc(
 			allocator,
 		)
 		if ds_err != .None {
-			_write_err_line(io_ctx.stderr, "error: dev server failed to start for '", eff_url, "'")
-			if len(detail) > 0 {
-				_write_err_line(io_ctx.stderr, detail)
-				delete(detail, allocator)
+			if json_mode {
+				err_msg := fmt.aprintf(
+					"dev server failed to start for '%s'%s%s",
+					eff_url,
+					": " if len(detail) > 0 else "",
+					detail,
+					allocator = allocator,
+				)
+				_emit_e2e_error(io_ctx, true, "X9477", err_msg)
+				delete(err_msg, allocator)
+			} else {
+				_write_err_line(io_ctx.stderr, "error: dev server failed to start for '", eff_url, "'")
+				if len(detail) > 0 {
+					_write_err_line(io_ctx.stderr, detail)
+				}
 			}
+			delete(detail, allocator)
 			return .Usage_Or_Config
 		}
 		delete(detail, allocator)
@@ -413,22 +459,70 @@ _cmd_test_e2e :: proc(
 		bproc.dev_server_stop(dev_srv)
 	}
 
+	// Fail fast BEFORE launching Chrome on any unresolved `"auto"` / `"{port}"` template URL.
 	resolved_base_url := dev_srv.url if dev_srv != nil else eff_url
-	if dev_srv == nil && !has_url && (resolved_base_url == "auto" || strings.contains(resolved_base_url, "{port}")) {
-		needs_default_url := false
+	base_is_unresolved := resolved_base_url == "auto" || strings.contains(resolved_base_url, "{port}")
+	if dev_srv == nil {
+		if has_url && base_is_unresolved {
+			msg := fmt.aprintf(
+				"error: '--url %s' requires [test.e2e].start_command to allocate/detect a live server URL",
+				resolved_base_url,
+				allocator = allocator,
+			)
+			_emit_e2e_error(io_ctx, json_mode, runner.DIAG_X_DSL_VALIDATION, msg)
+			delete(msg, allocator)
+			return .Usage_Or_Config
+		}
 		for sc in scenarios {
-			if len(sc.base_url) == 0 || sc.base_url == "auto" || strings.contains(sc.base_url, "{port}") {
-				needs_default_url = true
-				break
+			sc_has_port := strings.contains(sc.base_url, "{port}")
+			sc_is_auto := sc.base_url == "auto"
+			sc_needs_base := len(sc.base_url) == 0 || sc_is_auto
+			if sc_has_port {
+				msg := fmt.aprintf(
+					"error: scenario '%s' base_url='%s' requires [test.e2e].start_command to resolve '{port}'",
+					sc.name,
+					sc.base_url,
+					allocator = allocator,
+				)
+				_emit_e2e_error(io_ctx, json_mode, runner.DIAG_X_DSL_VALIDATION, msg)
+				delete(msg, allocator)
+				return .Usage_Or_Config
+			}
+			if (base_is_unresolved && sc_needs_base) || (sc_is_auto && len(resolved_base_url) == 0) {
+				unresolved := resolved_base_url if len(resolved_base_url) > 0 else sc.base_url
+				msg := fmt.aprintf(
+					"error: [test.e2e].url='%s' requires [test.e2e].start_command or explicit '--url <url>'",
+					unresolved,
+					allocator = allocator,
+				)
+				_emit_e2e_error(io_ctx, json_mode, runner.DIAG_X_DSL_VALIDATION, msg)
+				delete(msg, allocator)
+				return .Usage_Or_Config
 			}
 		}
-		if needs_default_url {
-			_write_err_line(
-				io_ctx.stderr,
-				"error: [test.e2e].url='",
-				resolved_base_url,
-				"' requires [test.e2e].start_command or explicit '--url <url>'",
+	}
+
+	// Fail closed when reusing a static external URL whose body fails `ready_contains`.
+	if dev_srv == nil && !has_url && e2e_cfg.reuse_existing_server && len(e2e_cfg.ready_contains) > 0 &&
+	   len(eff_url) > 0 && !base_is_unresolved {
+		_, probe_status, body_mismatch := bproc.probe_dev_server_ready(
+			eff_url,
+			e2e_cfg.ready_path,
+			2000,
+			allocator,
+			e2e_cfg.ready_contains,
+		)
+		if probe_status >= 200 && probe_status <= 399 && body_mismatch {
+			msg := fmt.aprintf(
+				"error: existing server at '%s%s' returned HTTP %d but body did not contain ready_contains=%q; refusing to reuse wrong server",
+				eff_url,
+				e2e_cfg.ready_path,
+				probe_status,
+				e2e_cfg.ready_contains,
+				allocator = allocator,
 			)
+			_emit_e2e_error(io_ctx, json_mode, "X9477", msg)
+			delete(msg, allocator)
 			return .Usage_Or_Config
 		}
 	}
@@ -448,7 +542,10 @@ _cmd_test_e2e :: proc(
 
 	br, launch_detail, b_err := driver.browser_launch(chrome_opts, allocator)
 	if b_err != .None {
-		_write_err_line(io_ctx.stderr, "E[", driver.driver_error_code(b_err), "] failed to launch Chrome: ", launch_detail)
+		code_s := driver.driver_error_code(b_err)
+		msg := fmt.aprintf("E[%s] failed to launch Chrome: %s", code_s, launch_detail, allocator = allocator)
+		_emit_e2e_error(io_ctx, json_mode, code_s, msg)
+		delete(msg, allocator)
 		delete(launch_detail, allocator)
 		return .Usage_Or_Config if b_err == .Browser_Not_Found else .Diag_Error
 	}
@@ -479,13 +576,10 @@ _cmd_test_e2e :: proc(
 				br = nil
 				relaunched, rel_detail, rel_err := driver.browser_launch(chrome_opts, allocator)
 				if rel_err != .None {
-					_write_err_line(
-						io_ctx.stderr,
-						"E[",
-						driver.driver_error_code(rel_err),
-						"] shared Chrome exited and relaunch failed: ",
-						rel_detail,
-					)
+					code_s := driver.driver_error_code(rel_err)
+					msg := fmt.aprintf("E[%s] shared Chrome exited and relaunch failed: %s", code_s, rel_detail, allocator = allocator)
+					_emit_e2e_error(io_ctx, json_mode, code_s, msg)
+					delete(msg, allocator)
 					delete(rel_detail, allocator)
 					return .Usage_Or_Config if rel_err == .Browser_Not_Found else .Diag_Error
 				}
@@ -495,18 +589,18 @@ _cmd_test_e2e :: proc(
 		}
 
 		// P0-8 & P0-11: Preserve scenario-level base_url and timeout_ms over mimir.toml defaults,
-		// while CLI --url / --timeout-ms always take top precedence, and wire dynamic dev_srv.url!
+		// while CLI --url / --timeout-ms always take top precedence, and never overwrite dev_srv.url!
 		sc_base_url := resolved_base_url
 		sc_base_url_owned := false
 		if has_url {
-			sc_base_url = cli_url
+			sc_base_url = dev_srv.url if dev_srv != nil else cli_url
 		} else if len(sc.base_url) > 0 && sc.base_url != "auto" {
 			if dev_srv != nil && dev_srv.port > 0 && strings.contains(sc.base_url, "{port}") {
 				port_s := fmt.aprintf("%d", dev_srv.port, allocator = allocator)
-				expanded, _ := strings.replace_all(sc.base_url, "{port}", port_s, allocator)
+				expanded, was_alloc := strings.replace_all(sc.base_url, "{port}", port_s, allocator)
 				delete(port_s, allocator)
 				sc_base_url = expanded
-				sc_base_url_owned = true
+				sc_base_url_owned = was_alloc
 			} else {
 				sc_base_url = sc.base_url
 			}
@@ -545,6 +639,32 @@ _cmd_test_e2e :: proc(
 			passed_count += 1
 		} else {
 			failed_count += 1
+		}
+
+		// Never emit a silent empty `FAIL scenario="" steps=0/0` summary when `run_scenario` failed pre-execution.
+		if rerr != .None && len(rr.scenario_name) == 0 && len(rr.steps) == 0 {
+			sc_label := sc.name if len(sc.name) > 0 else "unnamed"
+			err_code := runner.DIAG_X_DSL_VALIDATION
+			#partial switch rerr {
+			case .Path_Escape:
+				err_code = driver.DIAG_X_PATH_ESCAPE
+			case .IO_Error:
+				err_code = driver.DIAG_X_IO_ERROR
+			case .Alloc_Failed:
+				err_code = driver.DIAG_X_ALLOC_FAILED
+			case .Browser_Failed:
+				err_code = runner.DIAG_X_BROWSER_LAUNCH
+			}
+			msg := fmt.aprintf(
+				"error: E[%s] scenario '%s' failed before execution (%v)",
+				err_code,
+				sc_label,
+				rerr,
+				allocator = allocator,
+			)
+			_emit_e2e_error(io_ctx, json_mode, err_code, msg)
+			delete(msg, allocator)
+			continue
 		}
 
 		report := runner.format_report_jsonl(&rr, allocator) if json_mode else runner.format_report_text(&rr, allocator)
@@ -629,12 +749,13 @@ _collect_e2e_explicit_paths :: proc(
 	raw_paths: []string,
 	start_dir: string,
 	out_files: ^[dynamic]string,
+	json_mode: bool,
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
 	seen, s_err := make(map[string]struct{}, 16, allocator)
 	if s_err != .None {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
+		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
 		return .IO_Error
 	}
 	defer delete(seen)
@@ -642,14 +763,18 @@ _collect_e2e_explicit_paths :: proc(
 	for raw in raw_paths {
 		resolved, owned, ok := _resolve_path_from_dir(start_dir, raw, allocator)
 		if !ok {
-			_write_err_line(io_ctx.stderr, "error: failed to resolve path '", raw, "'")
+			msg := fmt.aprintf("error: failed to resolve path '%s'", raw, allocator = allocator)
+			_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_IO_ERROR, msg)
+			delete(msg, allocator)
 			return .IO_Error
 		}
 		defer if owned {
 			delete(resolved, allocator)
 		}
 		if !os.exists(resolved) {
-			_write_err_line(io_ctx.stderr, "error: E2E path not found: '", raw, "'")
+			msg := fmt.aprintf("error: E2E path not found: '%s'", raw, allocator = allocator)
+			_emit_e2e_error(io_ctx, json_mode, runner.DIAG_X_DSL_PARSE, msg)
+			delete(msg, allocator)
 			return .Usage_Or_Config
 		}
 		canon := resolved
@@ -666,20 +791,22 @@ _collect_e2e_explicit_paths :: proc(
 		}
 		if os.is_directory(canon) {
 			if !_walk_e2e_dir(canon, canon, nil, &seen, out_files, allocator) {
-				_write_err_line(io_ctx.stderr, "error: failed to scan E2E directory '", raw, "'")
+				msg := fmt.aprintf("error: failed to scan E2E directory '%s'", raw, allocator = allocator)
+				_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_IO_ERROR, msg)
+				delete(msg, allocator)
 				return .IO_Error
 			}
 		} else {
 			if _, dup := seen[canon]; !dup {
 				cloned, cerr := strings.clone(canon, allocator)
 				if cerr != .None {
-					_write_err_line(io_ctx.stderr, "error: out of memory")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
 					return .IO_Error
 				}
 				seen[cloned] = {}
 				if _, a_err := append(out_files, cloned); a_err != .None {
 					delete(cloned, allocator)
-					_write_err_line(io_ctx.stderr, "error: out of memory")
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
 					return .IO_Error
 				}
 			}
@@ -698,12 +825,15 @@ _discover_e2e_dir_scenarios :: proc(
 	rel_dir: string,
 	patterns: []string,
 	out_files: ^[dynamic]string,
+	json_mode: bool,
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
 	dir_path, owned, ok := _resolve_path_from_dir(project_root, rel_dir, allocator)
 	if !ok {
-		_write_err_line(io_ctx.stderr, "error: failed to resolve E2E directory '", rel_dir, "'")
+		msg := fmt.aprintf("error: failed to resolve E2E directory '%s'", rel_dir, allocator = allocator)
+		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_IO_ERROR, msg)
+		delete(msg, allocator)
 		return .IO_Error
 	}
 	defer if owned {
@@ -711,26 +841,30 @@ _discover_e2e_dir_scenarios :: proc(
 	}
 
 	if !os.is_directory(dir_path) {
-		_write_err_line(io_ctx.stderr, "error: E2E scenario directory not found: '", rel_dir, "' (pass scenario paths or '--steps <json>')")
+		msg := fmt.aprintf("error: E2E scenario directory not found: '%s' (pass scenario paths or '--steps <json>')", rel_dir, allocator = allocator)
+		_emit_e2e_error(io_ctx, json_mode, runner.DIAG_X_DSL_VALIDATION, msg)
+		delete(msg, allocator)
 		return .Usage_Or_Config
 	}
 
 	glob_set, g_ok := workspace.glob_set_init(patterns, allocator)
 	if !g_ok {
-		_write_err_line(io_ctx.stderr, "error: invalid [test.e2e].pattern glob")
+		_emit_e2e_error(io_ctx, json_mode, runner.DIAG_X_DSL_VALIDATION, "error: invalid [test.e2e].pattern glob")
 		return .Usage_Or_Config
 	}
 	defer workspace.glob_set_destroy(&glob_set)
 
 	seen, s_err := make(map[string]struct{}, 16, allocator)
 	if s_err != .None {
-		_write_err_line(io_ctx.stderr, "error: out of memory")
+		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
 		return .IO_Error
 	}
 	defer delete(seen)
 
 	if !_walk_e2e_dir(dir_path, dir_path, &glob_set, &seen, out_files, allocator) {
-		_write_err_line(io_ctx.stderr, "error: failed to scan E2E directory '", rel_dir, "'")
+		msg := fmt.aprintf("error: failed to scan E2E directory '%s'", rel_dir, allocator = allocator)
+		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_IO_ERROR, msg)
+		delete(msg, allocator)
 		return .IO_Error
 	}
 	if len(out_files^) > 1 {
