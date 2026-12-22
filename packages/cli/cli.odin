@@ -27,7 +27,7 @@ Run_IO :: struct {
 	has_stdin_data: bool,
 }
 
-// Registered top-level CLI commands (add future build, test commands here).
+// Registered top-level CLI commands (add future build commands here).
 Command_Id :: enum u8 {
 	Check,
 	Fmt,
@@ -35,6 +35,8 @@ Command_Id :: enum u8 {
 	Verify,
 	Map,
 	Refactor,
+	Test,
+	Browser,
 	Config,
 	Validate,
 	Init,
@@ -55,7 +57,7 @@ Command_Meta :: struct {
 
 // Single source of truth for registered CLI commands (read-only, zero mutable globals).
 @(rodata)
-REGISTERED_COMMANDS := [13]Command_Meta{
+REGISTERED_COMMANDS := [15]Command_Meta{
 	{
 		id      = .Check,
 		name    = "check",
@@ -165,6 +167,44 @@ REGISTERED_COMMANDS := [13]Command_Meta{
 			"  --threads <N>       Worker threads (0..256; 0 = auto)\n" +
 			"  --json              Output strict RFC 8259 JSONL\n" +
 			"  -h, --help          Show help (also 'mimir refactor <subcommand> --help')\n",
+	},
+	{
+		id      = .Test,
+		name    = "test",
+		summary = "Run unit tests (--changed, --coverage), E2E scenarios, mutation, and fuzzing",
+		usage   = "mimir test [paths...] [--changed] [--base <ref>] [--coverage] [--coverage-provider <p>] [--filter|-t <pat>] [--bail] [--timeout-ms <N>] [--runner <r>] [--config <path>] [--json]\n       mimir test <e2e|mutate|fuzz> [args] [flags]",
+		details = "subcommands:\n" +
+			"  e2e [files|dirs...] Run declarative TOML/JSON E2E scenarios via native Chrome-CDP\n" +
+			"  mutate [paths...]   AST mutation testing (Track T4)\n" +
+			"  fuzz [paths...]     Property & fuzz testing (Track T5)\n" +
+			"unit test flags (default = all tests):\n" +
+			"  --changed                 Scope via git changes + mimir map blast radius (auto-escalates on config edits)\n" +
+			"  --base <ref>              Include commits in <ref>...HEAD (requires --changed)\n" +
+			"  --coverage                Informative-only coverage + uncovered exports (never fails passing tests)\n" +
+			"  --coverage-provider <p>   auto|v8|istanbul|mimir-v8\n" +
+			"  --filter, -t <pattern>    Test name filter forwarded to runner\n" +
+			"  --bail                    Stop after first test failure\n" +
+			"  --timeout-ms <N>          Test execution timeout in ms\n" +
+			"  --runner <r>              auto|vitest|node|custom\n" +
+			"  --config <path>           Explicit path to mimir.toml\n" +
+			"  --json                    Output strict RFC 8259 JSONL\n" +
+			"  -h, --help                Show help (also 'mimir test e2e --help')\n",
+	},
+	{
+		id      = .Browser,
+		name    = "browser",
+		summary = "Control a persistent interactive Chrome-CDP daemon session for AI agents",
+		usage   = "mimir browser <start|run|snapshot|screenshot|status|stop> [args] [flags]",
+		details = "subcommands:\n" +
+			"  start [--session <name>] [--url <url>] [--browser <path>] [--headed|--headless] [--viewport <v>] [--idle-timeout <s>] [--no-sandbox <m>] [--json]\n" +
+			"  run [--session <name>] (--steps <json> | --file <path> | <action> [args...]) [--json]\n" +
+			"  snapshot [--session <name>] [--scope <sel>] [-i|--interactive-only] [--max-depth <N>] [--max-bytes <N>] [--json]\n" +
+			"  screenshot [--session <name>] [--out <path>] [--selector <sel>] [--full-page] [--format png|jpeg] [--quality <1..100>] [--json]\n" +
+			"  status [--session <name>] [--json]\n" +
+			"  stop [--session <name>] [--json]\n" +
+			"flags:\n" +
+			"  --config <path>     Explicit path to mimir.toml\n" +
+			"  -h, --help          Show help (also 'mimir browser <subcommand> --help')\n",
 	},
 	{
 		id      = .Config,
@@ -388,6 +428,10 @@ _dispatch_command :: proc(
 		return _cmd_map(args, io_ctx, allocator)
 	case .Refactor:
 		return _cmd_refactor(args, io_ctx, allocator)
+	case .Test:
+		return _cmd_test(args, io_ctx, allocator)
+	case .Browser:
+		return _cmd_browser(args, io_ctx, allocator)
 	case .Config:
 		return _cmd_config(args, io_ctx, allocator)
 	case .Validate:
