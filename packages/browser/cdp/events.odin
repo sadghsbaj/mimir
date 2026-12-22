@@ -509,14 +509,17 @@ session_network_snapshot :: proc(
 		rt, _ := strings.clone(src.resource_type, allocator)
 		et, _ := strings.clone(src.error_text, allocator)
 		out[i] = Network_Entry{
-			request_id    = rid,
-			method        = mth,
-			url           = u,
-			resource_type = rt,
-			error_text    = et,
-			status        = src.status,
-			failed        = src.failed,
-			seq           = src.seq,
+			request_id     = rid,
+			method         = mth,
+			url            = u,
+			resource_type  = rt,
+			error_text     = et,
+			status         = src.status,
+			failed         = src.failed,
+			seq            = src.seq,
+			post_data_hash = src.post_data_hash,
+			post_data_len  = src.post_data_len,
+			timestamp_ms   = src.timestamp_ms,
 		}
 	}
 	return out
@@ -555,14 +558,17 @@ session_telemetry_network_since :: proc(
 		rt, _ := strings.clone(src.resource_type, allocator)
 		et, _ := strings.clone(src.error_text, allocator)
 		out[i] = Network_Entry{
-			request_id    = rid,
-			method        = mth,
-			url           = u,
-			resource_type = rt,
-			error_text    = et,
-			status        = src.status,
-			failed        = src.failed,
-			seq           = src.seq,
+			request_id     = rid,
+			method         = mth,
+			url            = u,
+			resource_type  = rt,
+			error_text     = et,
+			status         = src.status,
+			failed         = src.failed,
+			seq            = src.seq,
+			post_data_hash = src.post_data_hash,
+			post_data_len  = src.post_data_len,
+			timestamp_ms   = src.timestamp_ms,
 		}
 	}
 	return out
@@ -577,6 +583,17 @@ network_snapshot_destroy :: proc(entries: []Network_Entry, allocator: mem.Alloca
 		delete(e.error_text, allocator)
 	}
 	delete(entries, allocator)
+}
+
+// Export all network entries recorded after `since_seq` (including 2xx POST/PUT/PATCH for chaos duplicate-post checks).
+@(require_results)
+session_network_all_since :: proc(
+	c: ^Client,
+	session_id: string,
+	since_seq: u64,
+	allocator: mem.Allocator,
+) -> []Network_Entry {
+	return session_telemetry_network_since(c, session_id, since_seq, allocator)
 }
 
 @(require_results)
@@ -775,6 +792,16 @@ push_exception :: proc(tel: ^Session_Telemetry, text, url: string, line, col: i6
 }
 
 @(private = "file")
+fnv1a_64 :: proc "contextless" (s: string) -> u64 {
+	h: u64 = 14695981039346656037
+	for i in 0 ..< len(s) {
+		h ~= u64(s[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+@(private = "file")
 is_long_lived_stream :: proc "contextless" (resource_type: string) -> bool {
 	return resource_type == "EventSource" || resource_type == "WebSocket"
 }
@@ -792,6 +819,7 @@ handle_cdp_event :: proc(
 			return
 		}
 		req_id, _ := json.object_get_string(params, "requestId")
+		net_id, _ := json.object_get_string(params, "networkId")
 		res_type, _ := json.object_get_string(params, "resourceType")
 		status_code, _ := json.object_get_int(params, "responseStatusCode")
 		url := ""
@@ -804,6 +832,10 @@ handle_cdp_event :: proc(
 		}
 		sid_c, _ := strings.clone(session_id, c.allocator)
 		rid_c, _ := strings.clone(req_id, c.allocator)
+		nid_c := ""
+		if len(net_id) > 0 {
+			nid_c, _ = strings.clone(net_id, c.allocator)
+		}
 		url_c, _ := strings.clone(url, c.allocator)
 		mth_c, _ := strings.clone(req_method, c.allocator)
 		rt_c, _ := strings.clone(res_type, c.allocator)
@@ -812,6 +844,7 @@ handle_cdp_event :: proc(
 			fetch = Fetch_Paused_Event{
 				session_id           = sid_c,
 				request_id           = rid_c,
+				network_id           = nid_c,
 				url                  = url_c,
 				method               = mth_c,
 				resource_type        = rt_c,
@@ -1013,10 +1046,27 @@ handle_cdp_event :: proc(
 		frame_id, _ := json.object_get_string(params, "frameId")
 		url := ""
 		req_method := "GET"
+		post_hash: u64 = 0
+		post_len := 0
+		ts_ms: f64 = 0
+		chaos_on := sync.atomic_load_explicit(&c.chaos_telemetry, .Relaxed)
 		if req_obj, ok := json.object_get_object(params, "request"); ok {
 			url, _ = json.object_get_string(req_obj, "url")
 			if m, mok := json.object_get_string(req_obj, "method"); mok {
 				req_method = m
+			}
+			if chaos_on && (req_method == "POST" || req_method == "PUT" || req_method == "PATCH") {
+				if pd, pok := json.object_get_string(req_obj, "postData"); pok {
+					post_hash = fnv1a_64(pd)
+					post_len = len(pd)
+				}
+			}
+		}
+		if chaos_on {
+			if ts_sec, has_ts := json.object_get_number(params, "timestamp"); has_ts {
+				ts_ms = ts_sec * 1000.0
+			} else {
+				ts_ms = f64(time.tick_now()._nsec) / f64(time.Millisecond)
 			}
 		}
 		// Check OOPIF ownership BEFORE acquiring `tel.mu` (strict lock hierarchy: child_frames_mu never nested inside tel.mu).
@@ -1052,11 +1102,14 @@ handle_cdp_event :: proc(
 		rt_c, _ := strings.clone(res_type, tel.allocator)
 		tel.network_seq += 1
 		tel.network_ring[slot] = Network_Entry{
-			request_id    = rid_c,
-			method        = mth_c,
-			url           = url_c,
-			resource_type = rt_c,
-			seq           = tel.network_seq,
+			request_id     = rid_c,
+			method         = mth_c,
+			url            = url_c,
+			resource_type  = rt_c,
+			seq            = tel.network_seq,
+			post_data_hash = post_hash,
+			post_data_len  = post_len,
+			timestamp_ms   = ts_ms,
 		}
 		tel.network_head = (slot + 1) % NETWORK_RING_CAP
 

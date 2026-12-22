@@ -115,6 +115,8 @@ _cmd_test :: proc(
 		switch args[0] {
 		case "e2e":
 			return _cmd_test_e2e(args[1:], io_ctx, allocator)
+		case "chaos":
+			return _cmd_test_chaos(args[1:], io_ctx, allocator)
 		case "mutate":
 			return _cmd_test_mutate(args[1:], io_ctx, allocator)
 		case "fuzz":

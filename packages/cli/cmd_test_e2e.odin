@@ -9,6 +9,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import chaos "mimir_browser:chaos"
 import driver "mimir_browser:driver"
 import bproc "mimir_browser:proc"
 import runner "mimir_browser:runner"
@@ -120,6 +121,13 @@ _cmd_test_e2e :: proc(
 	flag_no_screenshot := false
 	has_no_sandbox := false
 	cli_no_sandbox := config.Test_E2E_No_Sandbox.Auto
+	flag_chaos := false
+	chaos_profiles := chaos.DEFAULT_CHAOS_PROFILES
+	has_seed := false
+	cli_seed: u64 = 0
+	has_replay := false
+	cli_replay := ""
+	flag_no_shrink := false
 	json_mode := false
 	end_of_flags := false
 
@@ -170,6 +178,55 @@ _cmd_test_e2e :: proc(
 			}
 			if arg == "--json" {
 				json_mode = true
+				continue
+			}
+			if arg == "--no-shrink" {
+				flag_no_shrink = true
+				continue
+			}
+			if arg == "--chaos" {
+				flag_chaos = true
+				// Only consume next arg as profile list if it's a valid profile CSV (never eat a positional .e2e.toml path!).
+				if i + 1 < len(args) && len(args[i + 1]) > 0 && args[i + 1][0] != '-' {
+					if profs, pok := chaos.parse_profile_csv(args[i + 1]); pok {
+						chaos_profiles = profs
+						i += 1
+					}
+				}
+				continue
+			}
+			if strings.has_prefix(arg, "--chaos=") {
+				raw_profs := arg[len("--chaos="):]
+				profs, pok := chaos.parse_profile_csv(raw_profs)
+				if !pok {
+					_write_err_line(io_ctx.stderr, "error: invalid '--chaos' profiles '", raw_profs, "' (expected comma-separated: double-click,network-race,network-503,interrupt,input-edge,all)")
+					return .Usage_Or_Config
+				}
+				flag_chaos = true
+				chaos_profiles = profs
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--seed"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--seed' requires a u64 decimal or 0x... hex seed")
+					return .Usage_Or_Config
+				}
+				sv, sok := chaos.parse_seed(val)
+				if !sok {
+					_write_err_line(io_ctx.stderr, "error: invalid '--seed' value '", val, "' (expected u64 decimal or 0x... hex)")
+					return .Usage_Or_Config
+				}
+				has_seed = true
+				cli_seed = sv
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--replay"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--replay' requires a seed or .e2e.toml repro file path")
+					return .Usage_Or_Config
+				}
+				has_replay = true
+				cli_replay = val
 				continue
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--url"); matched {
@@ -280,6 +337,139 @@ _cmd_test_e2e :: proc(
 	defer config.config_destroy(&cfg)
 
 	e2e_cfg := cfg.test.e2e
+
+	// Fail-fast validation for `--replay <seed|file>` BEFORE discovering scenarios or launching dev server / Chrome.
+	if has_replay {
+		cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+		repro_path, rfound := chaos.resolve_repro_path(cli_replay, cfg.project_root, cache_rel, start_dir, allocator)
+		if !rfound {
+			msg := fmt.aprintf("E[%s] chaos repro not found for %q", chaos.DIAG_X_CHAOS_REPRO_NOT_FOUND, cli_replay, allocator = allocator)
+			if json_mode {
+				err_line := chaos.format_chaos_error_jsonl(chaos.DIAG_X_CHAOS_REPRO_NOT_FOUND, msg, allocator)
+				_ = _write_str(io_ctx.stdout, err_line)
+				delete(err_line, allocator)
+			} else {
+				_write_err_line(io_ctx.stderr, msg)
+			}
+			delete(msg, allocator)
+			return .Usage_Or_Config
+		}
+		defer delete(repro_path, allocator)
+
+		check_sc, check_msg, check_err := runner.load_scenario_file(repro_path, allocator)
+		if check_err != .None {
+			msg := fmt.aprintf("E[%s] invalid chaos repro %q: %s", chaos.DIAG_X_CHAOS_REPRO_NOT_FOUND, repro_path, check_msg, allocator = allocator)
+			delete(check_msg, allocator)
+			if json_mode {
+				err_line := chaos.format_chaos_error_jsonl(chaos.DIAG_X_CHAOS_REPRO_NOT_FOUND, msg, allocator)
+				_ = _write_str(io_ctx.stdout, err_line)
+				delete(err_line, allocator)
+			} else {
+				_write_err_line(io_ctx.stderr, msg)
+			}
+			delete(msg, allocator)
+			return .Usage_Or_Config
+		}
+		delete(check_msg, allocator)
+		runner.scenario_destroy(&check_sc)
+
+		// Pre-discover browser before launching dev server.
+		disc_r, derr_r := bproc.discover_browser(
+			bproc.Discover_Options{cli_browser = cli_browser, config_browser = e2e_cfg.browser},
+			allocator,
+		)
+		if derr_r != .None {
+			err_msg := disc_r.error_msg if len(disc_r.error_msg) > 0 else "E[X9451] browser_not_found hint=\"install Chromium/Chrome or set --browser / MIMIR_BROWSER\""
+			if json_mode {
+				err_line := chaos.format_chaos_error_jsonl(bproc.DIAG_X_BROWSER_NOT_FOUND, err_msg, allocator)
+				_ = _write_str(io_ctx.stdout, err_line)
+				delete(err_line, allocator)
+			} else {
+				_write_err_line(io_ctx.stderr, err_msg)
+			}
+			bproc.discover_result_destroy(&disc_r)
+			return .Usage_Or_Config
+		}
+		browser_bin_r, _ := strings.clone(disc_r.path, allocator)
+		bproc.discover_result_destroy(&disc_r)
+		defer delete(browser_bin_r, allocator)
+
+		eff_url_r := cli_url if has_url else e2e_cfg.url
+		cli_url_tpl_r := has_url && (cli_url == "auto" || strings.contains(cli_url, "{port}"))
+		dev_srv_r: ^bproc.Dev_Server
+		if len(e2e_cfg.start_command) > 0 && (!has_url || cli_url_tpl_r) {
+			ds, detail, ds_err := bproc.dev_server_start(
+				bproc.Dev_Server_Options{
+					url                = eff_url_r,
+					ready_path         = e2e_cfg.ready_path,
+					ready_contains     = e2e_cfg.ready_contains,
+					ready_url_pattern  = e2e_cfg.ready_url_pattern,
+					start_command      = e2e_cfg.start_command,
+					cwd                = cfg.project_root,
+					startup_timeout_ms = e2e_cfg.ready_timeout_ms,
+					reuse_existing     = e2e_cfg.reuse_existing_server,
+				},
+				allocator,
+			)
+			delete(detail, allocator)
+			if ds_err == .None {
+				dev_srv_r = ds
+			}
+		}
+		defer if dev_srv_r != nil {
+			bproc.dev_server_stop(dev_srv_r)
+		}
+
+		eff_headed_r := flag_headed if (flag_headed || flag_headless) else !e2e_cfg.headless
+		eff_no_sandbox_r := cli_no_sandbox if has_no_sandbox else e2e_cfg.no_sandbox
+		eff_vp_r := cli_viewport if has_viewport else e2e_cfg.viewport
+		vw_r, vh_r := 1280, 720
+		if len(eff_vp_r) > 0 {
+			if pw, ph, _, _, pok := driver.parse_viewport_preset(eff_vp_r); pok {
+				vw_r, vh_r = pw, ph
+			}
+		}
+
+		replay_base := dev_srv_r.url if dev_srv_r != nil else (cli_url if has_url else "")
+		replay_res, _ := chaos.replay_repro(
+			repro_path,
+			chaos.Chaos_Options{
+				seed                  = cli_seed,
+				has_seed              = has_seed,
+				workspace_root        = cfg.project_root,
+				cache_dir             = cache_rel,
+				base_url_override     = replay_base,
+				browser_opts          = bproc.Chrome_Options{
+					browser_path       = browser_bin_r,
+					sandbox            = _map_no_sandbox_to_proc_mode(eff_no_sandbox_r),
+					startup_timeout_ms = e2e_cfg.launch_timeout_ms,
+					viewport_width     = vw_r,
+					viewport_height    = vh_r,
+					headed             = eff_headed_r,
+				},
+				default_timeout_ms    = cli_timeout_ms if has_timeout else e2e_cfg.action_timeout_ms,
+				navigation_timeout_ms = cli_timeout_ms if has_timeout else e2e_cfg.navigation_timeout_ms,
+				expect_timeout_ms     = cli_timeout_ms if has_timeout else e2e_cfg.expect_timeout_ms,
+				testid_attr           = e2e_cfg.testid_attr,
+				ignore_console_errors = e2e_cfg.ignore_console_errors,
+				ignore_network_urls   = e2e_cfg.ignore_network_urls,
+			},
+			start_dir,
+			allocator,
+		)
+		defer chaos.chaos_result_destroy(&replay_res)
+
+		rep := chaos.format_chaos_report_jsonl(&replay_res, allocator) if json_mode else chaos.format_chaos_report_text(&replay_res, allocator)
+		werr := _write_str(io_ctx.stdout, rep)
+		delete(rep, allocator)
+		if werr != .None {
+			return .IO_Error
+		}
+		if len(replay_res.error_code) > 0 {
+			return .Usage_Or_Config if replay_res.error_code == chaos.DIAG_X_CHAOS_REPRO_NOT_FOUND else .Diag_Error
+		}
+		return .Ok if replay_res.passed else .Diag_Error
+	}
 
 	// 1. Load and validate all scenarios BEFORE launching dev server or Chrome (fail-fast).
 	scenarios, sc_err := make([dynamic]runner.Scenario, 0, 8, allocator)
@@ -613,6 +803,46 @@ _cmd_test_e2e :: proc(
 		sc_nav_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else e2e_cfg.navigation_timeout_ms)
 
 		cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+
+		if flag_chaos {
+			cr := chaos.run_scenario_chaos(
+				&sc,
+				chaos.Chaos_Options{
+					profiles              = chaos_profiles,
+					seed                  = cli_seed,
+					has_seed              = has_seed,
+					no_shrink             = flag_no_shrink,
+					workspace_root        = cfg.project_root,
+					cache_dir             = cache_rel,
+					base_url_override     = sc_base_url,
+					existing_browser      = br,
+					default_timeout_ms    = sc_action_to,
+					navigation_timeout_ms = sc_nav_to,
+					expect_timeout_ms     = sc_expect_to,
+					testid_attr           = e2e_cfg.testid_attr,
+					viewport              = sc.viewport,
+					ignore_console_errors = e2e_cfg.ignore_console_errors,
+					ignore_network_urls   = e2e_cfg.ignore_network_urls,
+				},
+				allocator,
+			)
+			defer chaos.chaos_result_destroy(&cr)
+
+			if cr.passed && len(cr.error_code) == 0 {
+				passed_count += 1
+			} else {
+				failed_count += 1
+			}
+
+			crep := chaos.format_chaos_report_jsonl(&cr, allocator) if json_mode else chaos.format_chaos_report_text(&cr, allocator)
+			werr := _write_str(io_ctx.stdout, crep)
+			delete(crep, allocator)
+			if werr != .None {
+				return .IO_Error
+			}
+			continue
+		}
+
 		rr, rerr := runner.run_scenario(
 			&sc,
 			runner.Run_Options{
@@ -731,6 +961,10 @@ _write_test_e2e_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"  --no-fail-on-console-error   Do not fail scenario on console.error or uncaught pageerror\n" +
 		"  --fail-on-network-error      Fail scenario on failed or 4xx/5xx HTTP responses\n" +
 		"  --no-screenshot-on-failure   Disable failure screenshot artifact capture\n" +
+		"  --chaos [profiles]           Run UI chaos profiles (double-click,network-race,network-503,interrupt,input-edge,all)\n" +
+		"  --seed <u64|0x...>           Deterministic PRNG seed for --chaos\n" +
+		"  --replay <seed|file>         Replay a saved .e2e.toml chaos repro\n" +
+		"  --no-shrink                  Skip ddmin shrinking on chaos failure\n" +
 		"  --no-sandbox <mode>          Chrome sandbox policy: auto|always|never\n" +
 		"  --config <path>              Explicit path to mimir.toml\n" +
 		"  --json                       Output strict RFC 8259 JSONL\n" +

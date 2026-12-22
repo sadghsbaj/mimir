@@ -10,6 +10,44 @@ import cdp "mimir_browser:cdp"
 import driver "mimir_browser:driver"
 import bproc "mimir_browser:proc"
 
+Step_Hook_Action :: enum u8 {
+	Continue = 0, // Proceed to execute the step normally
+	Skip,         // Skip executing this step (counted as ok)
+	Abort,        // Abort remaining steps early
+}
+
+Session_Ready_Proc :: #type proc(
+	s: ^driver.Session,
+	sc: ^Scenario,
+	user_data: rawptr,
+)
+
+Step_Before_Proc :: #type proc(
+	s: ^driver.Session,
+	sc: ^Scenario,
+	st: ^Step,
+	step_idx: int,
+	user_data: rawptr,
+) -> Step_Hook_Action
+
+Step_After_Proc :: #type proc(
+	s: ^driver.Session,
+	sc: ^Scenario,
+	st: ^Step,
+	step_idx: int,
+	res: ^Step_Result,
+	user_data: rawptr,
+) -> bool // return false to abort remaining steps
+
+Step_Hooks :: struct {
+	on_session_ready:    Session_Ready_Proc,
+	on_session_teardown: Session_Ready_Proc,
+	before_step:         Step_Before_Proc,
+	after_step:          Step_After_Proc,
+	suppress_expects:    bool,
+	user_data:           rawptr,
+}
+
 Run_Options :: struct {
 	workspace_root:                string,
 	cache_dir:                     string,
@@ -27,6 +65,7 @@ Run_Options :: struct {
 	ignore_console_errors:         []string,
 	ignore_network_urls:           []string,
 	disable_screenshot_on_failure: bool,
+	step_hooks:                    ^Step_Hooks,
 }
 
 // Match `text` against a single ignore pattern:
@@ -939,6 +978,7 @@ exec_single_step :: proc(
 				status       = st.status if st.status > 0 else 200,
 				delay_ms     = st.delay_ms,
 				times        = st.times,
+				passthrough  = st.passthrough,
 			},
 		)
 
@@ -1208,6 +1248,14 @@ run_scenario :: proc(
 	}
 	defer driver.session_close(sess)
 
+	hooks := opts.step_hooks
+	if hooks != nil && hooks.on_session_ready != nil {
+		hooks.on_session_ready(sess, sc, hooks.user_data)
+	}
+	defer if hooks != nil && hooks.on_session_teardown != nil {
+		hooks.on_session_teardown(sess, sc, hooks.user_data)
+	}
+
 	base_url := opts.base_url_override if len(opts.base_url_override) > 0 else sc.base_url
 	step_results, sr_err := make([dynamic]Step_Result, 0, len(sc.steps), allocator)
 	if sr_err != .None {
@@ -1231,7 +1279,24 @@ run_scenario :: proc(
 	passed_steps := 0
 	failed_step := -1
 
-	for &st in sc.steps {
+	step_loop: for &st, st_idx in sc.steps {
+		if hooks != nil {
+			if hooks.suppress_expects && st.kind == .Expect {
+				passed_steps += 1
+				continue
+			}
+			if hooks.before_step != nil {
+				act := hooks.before_step(sess, sc, &st, st_idx, hooks.user_data)
+				switch act {
+				case .Continue:
+				case .Skip:
+					passed_steps += 1
+					continue
+				case .Abort:
+					break step_loop
+				}
+			}
+		}
 		sr := exec_single_step(
 			sess,
 			&st,
@@ -1246,6 +1311,15 @@ run_scenario :: proc(
 			allocator,
 		)
 		_, _ = append(&step_results, sr)
+		if hooks != nil && hooks.after_step != nil {
+			if !hooks.after_step(sess, sc, &st, st_idx, &step_results[len(step_results) - 1], hooks.user_data) {
+				if !sr.ok {
+					passed = false
+					failed_step = st.index
+				}
+				break
+			}
+		}
 		if sr.ok {
 			passed_steps += 1
 		} else {

@@ -74,6 +74,14 @@ Client :: struct {
 	reader_thread:       ^thread.Thread,
 	async_thread:        ^thread.Thread,
 	closed:              bool,
+	chaos_telemetry:     bool, // Atomic flag (default false): enables POST/PUT/PATCH FNV-1a body hashing & timestamps.
+}
+
+set_chaos_telemetry :: proc(c: ^Client, enabled: bool) {
+	if c == nil {
+		return
+	}
+	sync.atomic_store_explicit(&c.chaos_telemetry, enabled, .Relaxed)
 }
 
 // Register/unregister a Fetch handler for `session_id` (empty `session_id` sets default fallback).
