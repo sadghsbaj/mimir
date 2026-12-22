@@ -79,7 +79,7 @@ Under `--dry-run`, prints `dry-run move: <src> -> <dst>`, summary, exact unified
 {"type":"move","from":"src/lib/tasks.ts","to":"src/domain/tasks/core.ts","dry_run":false}
 {"type":"edit","path":"src/app.ts","line":1,"old":"./lib/tasks","new":"./domain/tasks/core"}
 {"type":"warning","code":"dynamic_import","path":"src/loader.ts","line":4,"message":"dynamic import(expr) cannot be statically rewritten; verify manually"}
-{"type":"refactor_summary","operation":"move","from":"src/lib/tasks.ts","to":"src/domain/tasks/core.ts","dry_run":false,"verified":true,"files_modified":3,"edits":4,"warnings":1}
+{"type":"refactor_summary","command":"move","from":"src/lib/tasks.ts","to":"src/domain/tasks/core.ts","dry_run":false,"verified":true,"files_modified":3,"edits":4,"warnings":1}
 ```
 
 ### Exit Codes
