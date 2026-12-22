@@ -1,6 +1,6 @@
 # Mimir Testing Platform Reference (`mimir test`)
 
-Unified, AI-agent-first testing engine: unit test execution (Vitest / `node --test` / custom), git + `mimir map` `--changed` blast-radius scoping, informative dual-path `--coverage` with uncovered-export joins, native Chrome-CDP E2E (`mimir test e2e`), AST mutation testing (`mimir test mutate`), and coverage-guided property/fuzz testing (`mimir test fuzz`).
+Unified, AI-agent-first testing engine: unit test execution (Vitest / `node --test` / custom), git + `mimir map` `--changed` blast-radius scoping, informative dual-path `--coverage` with uncovered-export joins, native Chrome-CDP E2E (`mimir test e2e`), UI chaos testing (`mimir test e2e --chaos` & `mimir test chaos`), AST mutation testing (`mimir test mutate`), and coverage-guided property/fuzz testing (`mimir test fuzz`).
 
 ## 1. Core Contracts
 
@@ -92,8 +92,38 @@ export const propBounded = { params: [{ kind: "int", min: 0, max: 100 }, { kind:
   run(n: number, s: string) { if (n < 0 || n > 100 || s.length > 32) throw new Error("out of bounds"); } };
 ```
 
-### Declarative E2E Testing: `mimir test e2e`
-See [browser.md](./browser.md) for all `mimir test e2e` and `mimir browser` flags (`inspect`, `audit`, dynamic dev-server ports), 39 step kinds, 20 `expect` assertions (incl. `style` & `no_overflow`), `.e2e.toml` scenarios, and locator grammar.
+### Declarative E2E & UI Chaos Testing (`mimir test e2e --chaos`, `mimir test chaos`)
+See [browser.md](./browser.md) for base `mimir test e2e` and `mimir browser` flags (`inspect`, `audit`, dynamic dev-server ports), 39 step kinds, 20 `expect` assertions, `.e2e.toml` scenarios, and locator grammar.
+
+Two UI chaos stages run on the native Chrome-CDP engine with deterministic SplitMix64 seeding, ddmin trace shrinking, and automatic standard `.e2e.toml` repro export under `<cache_dir>/e2e/chaos-repros/<name>-<seed>.e2e.toml`:
+
+- **Stufe A — Scenario Chaos (`mimir test e2e --chaos [profiles] [files/dirs...]`):** Replays existing `.e2e.toml` scenarios while injecting fault profiles: `double-click`, `network-race`, `network-503`, `interrupt`, `input-edge` (or `all` / `default`; built-in default = `double-click,network-race,interrupt,input-edge`).
+  - Flags: `--chaos [profiles]` / `--chaos=<csv>`, `--seed <u64|0x...>`, `--replay <seed|file>`, `--no-shrink` (plus all standard `mimir test e2e` flags).
+- **Stufe B — Autonomous Explorer Chaos (`mimir test chaos [url] [flags]`):** Coverage-guided autonomous UI explorer that discovers interactive controls and injects chaos faults without pre-written scenarios.
+
+| `mimir test chaos` Flag | Values / Default | Meaning |
+|---|---|---|
+| `[url]` | URL | Target URL (defaults to `[test.e2e].url` / managed `start_command` when omitted). |
+| `--seed <u64\|0x...>` | decimal or `0x` hex | Deterministic PRNG seed (default: random, always printed). |
+| `--steps <N>` | `1..10000` (def `50`) | Maximum exploration steps. |
+| `--time <dur>` | `ms\|s\|m` (def `30s`) | Exploration wall-clock budget (e.g. `30s`, `1m`, `5000ms`). |
+| `--profile <csv>` | CSV (alias `--profiles`) | Profiles: `double-click`, `network-race`, `network-503`, `interrupt`, `input-edge`, `all`, `default`. |
+| `--ignore-selector <sel>` | CSS selector (repeatable) | Skip matching elements during exploration. |
+| `--replay <seed\|file>` | seed or `.e2e.toml` path | Deterministically replay a saved chaos repro from `<cache_dir>/e2e/chaos-repros/` or explicit path. |
+| `--no-shrink` | bool | Report raw failing trace without ddmin shrinking. |
+| `--viewport <v>` / `--browser <p>` / `--headed\|--headless` / `--no-sandbox <m>` / `--config <p>` / `--json` | same as `mimir test e2e` | Browser & output options (JSONL emits `chaos_finding`, `chaos_error`, `chaos_summary`). |
+
+- **UI Chaos Oracles (`X9480..=X9488`):**
+  - `X9480` uncaught JS exception or `console.error`
+  - `X9481` unexpected HTTP 5xx response (excludes chaos-injected 503s)
+  - `X9482` XSS canary triggered (`window.__mimirXss === true`)
+  - `X9483` duplicate mutating `POST`/`PUT`/`PATCH` (same method/URL/body hash within window, distinct `request_id`; policy `error|warn|off`)
+  - `X9484` white-screen collapse (differential: baseline had content + persists after 300ms settle)
+  - `X9485` stuck scroll-lock / inert `body` without visible modal/overlay (differential + 250ms settle)
+  - `X9486` differential horizontal overflow (`x`-axis)
+  - `X9487` scenario `expect` assertion race failure
+  - `X9488` chaos repro not found or invalid `.e2e.toml`
+- **Optional `[test.e2e.chaos]` config block** (omitted from default `mimir.toml`): `profiles`, `steps`, `hold_ms`, `duplicate_post`, `duplicate_post_window_ms`, `ignore_selectors`, `ignore_duplicate_post_urls` (see [config.md](./config.md)).
 
 ## 3. Output Formats
 
@@ -118,6 +148,7 @@ src/math.ts  L:80.0% (8/10)  B:50.0% (2/4)  F:66.7% (2/3)
 - **Coverage (`--coverage`):** `coverage_file` (lowest `line_pct` first: `file`, `lines`, `branches`, `functions`, `uncovered_lines`, `uncovered_functions`, `uncovered_exports`), `coverage_summary` (`provider`, `files_total`, `files_at_100`, `map_joined`, `lines`, `branches`, `functions`).
 - **Mutation (`test mutate`):** `mutate_mutant` (`id`, `hash`, `file`, `line`, `col`, `end_line`, `end_col`, `mutator`, `status`, `original`, `replacement`, `killing_test`, `duration_ms`, `tests`, `static_hit`, `from_cache`), `mutate_diagnostic`, `mutate_summary` (`ok`, `score`, `total`, `killed`, `timeout`, `survived`, `no_coverage`, `compile_error`, `runtime_error`, `ignored`, `pending`, `cache_hits`, `files`, `budget_truncated`, `dry_run_ms`, `duration_ms`).
 - **Fuzz (`test fuzz`):** `fuzz_summary` (`passed`, `seed`, `runs`, `edges`, `elapsed_ms`, `findings`), `fuzz_target`, `fuzz_finding` (`code`, `oracle`, `target`, `file`, `export`, `line`, `col`, `seed`, `args`, `error_name`, `error_message`, `stack`, `polluted_target`, `polluted_key`, `shrink_steps`, `crash_file`), plus `mimir:diag` records with exact export `at`/`loc` spans on findings and engine/target errors.
+- **UI Chaos (`test e2e --chaos` / `test chaos`):** `chaos_finding` (`code`, `severity`, `profile`, `scenario`, `seed`, `step_index`, `url`, `detail`, `repro_path`, `shrunk_steps`, `original_steps`), `chaos_error`, `chaos_summary` (`mode`, `target`, `seed`, `passed`, `profiles_run`, `steps_executed`, `states_discovered`, `findings_count`, `warnings_count`, `duration_ms`).
 
 ## 4. Exit Codes & Diagnostic Code Partitions
 
@@ -134,7 +165,7 @@ src/math.ts  L:80.0% (8/10)  B:50.0% (2/4)  F:66.7% (2/3)
 |---|---|---|
 | `X9400..X9419` | `test_core` / `test_coverage` | `X9401` runner not found; `X9402` runner spawn/execution failure or missing report; `X9403` wall-clock timeout (PGID killed); `X9404` malformed JSON report; `X9405` non-fatal coverage warning/fallback. |
 | `X9420..X9449` | `test_mutate` | `X9420` baseline dry-run failed; `X9421` no mutable targets matched; `X9422` runner unavailable; `X9423` schemata parse/write error; `X9424` worker/sandbox error; `X9425` invalid mutate options/mutator; `X9426` cache error. |
-| `X9450..X9499` | `browser` / `e2e` | Native Chrome-CDP launch, locator, actionability, DSL, expect, console, network errors (see [browser.md](./browser.md)). |
+| `X9450..X9499` | `browser` / `e2e` / `chaos` | `X9450..X9479` native Chrome-CDP launch, locator, actionability, DSL, expect, console, network errors (see [browser.md](./browser.md)); `X9480..X9488` UI chaos oracles & repro lookup. |
 | `X19100..X19199` | `test_fuzz` | `X19100` target not found; `X19101` unsupported signature/export; `X19102` unsupported Node version or external loader; `X19103` worker error; `X19104` crash found; `X19105` hang/ReDoS timeout found; `X19106` prototype pollution found; `X19107` repro failed/corrupt crash file; `X19108` invalid target specifier; `X19109` I/O or OOM error. |
 
 ## 5. Minimal Recipes & Config Example
@@ -148,6 +179,9 @@ mimir test mutate --changed --min-score 80      # Mutation testing on changed fi
 mimir test fuzz src/parse.ts#parse --time 5s    # Fuzz exported function for 5 seconds
 mimir test fuzz --repro .mimir/cache/fuzz/crashes/<key>/crash-*.json  # Replay single crash artifact
 mimir test fuzz --regression                    # Replay all saved crash files
+mimir test e2e --chaos tests/e2e/checkout.e2e.toml --seed 0x1234  # Stufe A scenario chaos
+mimir test chaos http://127.0.0.1:5173 --steps 50 --time 30s      # Stufe B autonomous UI explorer
+mimir test chaos --replay 0x1234                                  # Replay shrunk .e2e.toml chaos repro
 ```
 
 ```toml

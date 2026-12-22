@@ -18,7 +18,7 @@ Run `mimir schema [workspace|check|fmt|lint|map|test|test.mutate|test.fuzz|test.
 |---|---|---|---|
 | `include` | `glob[]` | yes | Glob patterns of workspace files to include (`[]` = all non-ignored files). |
 | `ignore` | `glob[]` | yes | Glob patterns of paths/directories to exclude (`[]` allowed). |
-| `cache_dir` | `string` | no | Shared project-relative cache directory (default `".mimir/cache"`) with uniform subdirs (`map/`, `test/`, `mutate/`, `fuzz/`, `e2e/`, `browser/`) and root `.gitignore` (`*\n`). Must stay inside `project_root` (no absolute path, no `..`, no `.git` -> `X9114`). |
+| `cache_dir` | `string` | no | Shared project-relative cache directory (default `".mimir/cache"`) with uniform subdirs (`map/`, `test/`, `mutate/`, `fuzz/`, `e2e/`, `browser/`, `perf/`) and root `.gitignore` (`*\n`). Must stay inside `project_root` (no absolute path, no `..`, no `.git` -> `X9114`). |
 | `respect_gitignore` | `bool` | yes | Honor `.gitignore` hierarchy during workspace discovery. |
 | `threads` | `int[0..256]` | yes | Worker threads (`0 = auto`, max `256`). |
 
@@ -54,7 +54,7 @@ Required only when running `mimir fmt`.
 
 ### `[lint]` (optional, opt-in; overridable)
 
-Required only when running `mimir lint` (except `--list-rules`). Strict-by-default with zero presets: all 97 built-in rules are active unless overridden under `[lint.rules]`.
+Required only when running `mimir lint` (except `--list-rules`). Strict-by-default with zero presets: all 99 built-in rules are active unless overridden under `[lint.rules]`.
 
 | Key | Type | Required | Overridable | Description |
 |---|---|---|---|---|
@@ -65,7 +65,8 @@ Required only when running `mimir lint` (except `--list-rules`). Strict-by-defau
 | `ignore_words` | `string[]` | yes | no | Non-empty words excluded from typo checking (`[]` allowed). |
 | `plugins` | `string[]` | yes | no | Explicit project-relative `.odin` custom lint plugin paths (`[]` allowed; no absolute paths, no `..`, must end in `.odin`). |
 | `warnings_as_errors` | `bool` | yes | yes | Promote lint warnings to hard errors (exit `1`). |
-| `rules` | `table<string, "off"\|"warn"\|"error">` | **no** | yes | Optional `[lint.rules]` per-rule or domain-glob severity overrides (e.g. `"no-explicit-any" = "off"`, `"perf/*" = "error"`). |
+| `rules` | `table<string, "off"\|"warn"\|"error">` | **no** | yes | Optional `[lint.rules]` per-rule or domain-glob severity overrides (e.g. `"no-explicit-any" = "off"`, `"perf/*" = "error"`, `"complexity/*" = "warn"`). |
+| `complexity` | `table` | **no** | yes | Optional `[lint.complexity]` (omitted from default `mimir.toml`; overridable via `[overrides.lint.complexity]`). Keys: `cognitive_warn` (`int[1..1000]`, def `15`), `cognitive_error` (`int[1..1000]`, def `25`), `nesting_warn` (`int[1..100]`, def `4`), `nesting_error` (`int[1..100]`, def `6`). |
 
 ### `[map]` (optional in schema; included explicitly in default `templates/mimir.toml`; not overridable)
 
@@ -148,6 +149,20 @@ Unified configuration for test execution, coverage, AST mutation testing (`[test
 | `max_runs` | `int[1..500]` | `20` | Maximum retained E2E artifact run directories. |
 | `idle_timeout_s` | `int[30..86400]` | `900` | Persistent browser daemon idle shutdown timeout in seconds. |
 
+#### `[test.e2e.chaos]` (optional; omitted from default `mimir.toml`)
+
+Optional UI chaos testing defaults for `mimir test e2e --chaos` and `mimir test chaos` (omitted from default `mimir.toml`). Note: `mimir perf` requires **no** `[perf]` config section (it stores baselines under `[workspace].cache_dir` and reuses `[test.e2e]` for `mimir perf e2e`).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `profiles` | `string[]` | `["double-click", "network-race", "interrupt", "input-edge"]` | Chaos profiles (`double-click`, `network-race`, `network-503`, `interrupt`, `input-edge`, `all`, `default`). |
+| `steps` | `int[1..10000]` | `50` | Default max steps for autonomous `mimir test chaos`. |
+| `hold_ms` | `int` | `600` | Network-race hold window in milliseconds. |
+| `duplicate_post` | `"error"\|"warn"\|"off"` | `"error"` | Duplicate mutating `POST`/`PUT`/`PATCH` (`X9483`) oracle severity policy. |
+| `duplicate_post_window_ms` | `int` | `1000` | Sliding window in milliseconds for duplicate-POST detection. |
+| `ignore_selectors` | `string[]` | `[]` | CSS selectors skipped by autonomous chaos exploration. |
+| `ignore_duplicate_post_urls` | `string[]` | `[]` | Substring or `*` glob URL patterns exempt from `X9483` duplicate-POST checks. |
+
 ### `[[overrides]]` (optional array of tables)
 
 Evaluated in declaration order against `/`-normalized project-root-relative paths; later matching rules win per overridden field.
@@ -157,7 +172,7 @@ Evaluated in declaration order against `/`-normalized project-root-relative path
 | `files` | `glob[]` | yes (non-empty) | File globs this override applies to. |
 | `[overrides.check]` | table | no | Any subset of `svelte`, `astro`, `jsx`, `skip_lib_check`, `warnings_as_errors`. Setting `tsconfig` or `lib_dir` here fails with `X9111`. |
 | `[overrides.fmt]` | table | no | Any subset of `line_width`, `indent_style`, `indent_width`, `quotes`, `semicolons`, `trailing_commas`, `html_whitespace`, `import_order`, `css_order` (set `""` to disable sorting on matching files). |
-| `[overrides.lint]` | table | no | Any subset of `type_aware`, `typos`, `warnings_as_errors`, and `[overrides.lint.rules]`. Setting project-wide keys `unused`, `plugins`, `entry_points`, or `ignore_words` here fails with `X9111`. |
+| `[overrides.lint]` | table | no | Any subset of `type_aware`, `typos`, `warnings_as_errors`, `[overrides.lint.rules]`, and `[overrides.lint.complexity]` (`cognitive_warn`, `cognitive_error`, `nesting_warn`, `nesting_error`). Setting project-wide keys `unused`, `plugins`, `entry_points`, or `ignore_words` here fails with `X9111`. |
 
 ### `[[boundaries]]` (optional array of tables; not overridable)
 

@@ -997,7 +997,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 10 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 11 written, 0 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
 		)
 
@@ -1021,6 +1021,8 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(test_md_path, alloc)
 		browser_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "browser.md"}, alloc)
 		defer delete(browser_md_path, alloc)
+		perf_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "perf.md"}, alloc)
+		defer delete(perf_md_path, alloc)
 		manifest_path, _ := os.join_path({proj, ".agents", "skills", "mimir", ".mimir-skill-manifest"}, alloc)
 		defer delete(manifest_path, alloc)
 
@@ -1074,13 +1076,18 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(browser_bytes, alloc)
 		testing.expect_value(t, string(browser_bytes), EMBEDDED_SKILL_FILES[9].content)
 
+		perf_bytes, r4h := os.read_entire_file(perf_md_path, alloc)
+		testing.expect_value(t, r4h, nil)
+		defer delete(perf_bytes, alloc)
+		testing.expect_value(t, string(perf_bytes), EMBEDDED_SKILL_FILES[10].content)
+
 		mf_bytes, r5 := os.read_entire_file(manifest_path, alloc)
 		testing.expect_value(t, r5, nil)
 		defer delete(mf_bytes, alloc)
 		testing.expect_value(
 			t,
 			string(mf_bytes),
-			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\n",
+			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/perf.md\n",
 		)
 
 		// Verify embedded `odin-modern` skill files and manifest were provisioned identically.
@@ -1127,7 +1134,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 0 written, 10 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 0 written, 11 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 	}
@@ -1144,7 +1151,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		t,
 		proj,
 		{".agents", "skills", "mimir", ".mimir-skill-manifest"},
-		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
+		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/perf.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
 		alloc,
 	)
 
@@ -1156,7 +1163,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 0 written, 10 unchanged, 1 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 0 written, 11 unchanged, 1 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 
@@ -1190,11 +1197,11 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			string(mf_bytes),
-			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\n",
+			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/perf.md\n",
 		)
 	}
 
-	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 9 unchanged, 0 removed).
+	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 10 unchanged, 0 removed).
 	_write_file(t, proj, {".agents", "skills", "mimir", "SKILL.md"}, "# outdated old skill\n", alloc)
 	{
 		c := _run_capture({"skill", "sync"}, proj, alloc)
@@ -1203,7 +1210,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 1 written, 9 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 1 written, 10 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 
@@ -1224,7 +1231,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (10 files: 10 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .claude/skills/mimir (11 files: 11 written, 0 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .claude/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
 		)
 
@@ -1263,7 +1270,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (10 files: 0 written, 10 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .claude/skills/mimir (11 files: 0 written, 11 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .claude/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 	}
@@ -1344,7 +1351,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 10 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 11 written, 0 unchanged, 0 removed)\n" +
 				"ok: kept existing user Odin skill -> .agents/skills/odin\n",
 		)
 
@@ -1374,7 +1381,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 10 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 11 written, 0 unchanged, 0 removed)\n" +
 				"ok: kept existing user Odin skill -> .agents/skills/odin-modern\n",
 		)
 
@@ -1402,7 +1409,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (10 files: 10 written, 0 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 11 written, 0 unchanged, 0 removed)\n",
 		)
 
 		m_path, _ := os.join_path({proj_no_odin, ".agents", "skills", "mimir", "SKILL.md"}, alloc)

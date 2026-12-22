@@ -15,7 +15,7 @@ mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] 
   - `--no-typos`: disable `typos/no-misspelling` for this run (overrides `lint.typos`).
   - `--no-unused`: disable project-wide `unused/*` (Knip) analysis for this run (overrides `lint.unused`).
   - `--no-arch`: disable project-wide `arch/*` cycle and boundary guardrails for this run.
-  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 97 built-in rules to `stdout` and exit `0`.
+  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 99 built-in rules to `stdout` and exit `0`.
   - `--config <path>`: explicit `mimir.toml` path (skips upward discovery).
   - `--threads <N>`: override `workspace.threads` (`0..=256`, `0 = auto`).
   - `--json`: emit strict RFC 8259 minified JSONL diagnostics on `stdout` (identical schema to `mimir check --json`; empty `stdout` on 0 diagnostics).
@@ -30,9 +30,12 @@ mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] 
 
 ## 2. Strict-by-Default Philosophy (Zero Presets)
 
-- **All 97 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
+- **All 99 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
 - Adjust or disable rules explicitly under `[lint.rules]` or per-glob under `[[overrides]]` `[overrides.lint.rules]` using `"off"`, `"warn"`, or `"error"`.
-- **Supported rule keys:** exact rule name (`"no-explicit-any"`), `"*"`, domain globs (`"security/*"`, `"ts/*"`, `"html/*"`, `"css/*"`, `"svelte/*"`, `"astro/*"`, `"perf/*"`, `"unused/*"`, `"arch/*"`, `"typos/*"`, `"lint/*"`, `"plugin/*"`), or `"plugin/<name>"`. Unknown keys fail with `lint/unknown-rule` and a closest-match suggestion (Levenshtein distance `<= 2`).
+- **Supported rule keys:** exact rule name (`"no-explicit-any"`), `"*"`, domain globs (`"security/*"`, `"ts/*"`, `"html/*"`, `"css/*"`, `"svelte/*"`, `"astro/*"`, `"perf/*"`, `"complexity/*"`, `"unused/*"`, `"arch/*"`, `"typos/*"`, `"lint/*"`, `"plugin/*"`), or `"plugin/<name>"`. Unknown keys fail with `lint/unknown-rule` and a closest-match suggestion (Levenshtein distance `<= 2`).
+- **Optional Complexity Thresholds (`[lint.complexity]` / `[overrides.lint.complexity]`):** Omitted from default `mimir.toml`. Tunes `cognitive_warn` (`1..1000`, def `15`), `cognitive_error` (`1..1000`, def `25`), `nesting_warn` (`1..100`, def `4`), and `nesting_error` (`1..100`, def `6`).
+  - **2-tier severity contract:** When a complexity rule has **no** explicit override in `[lint.rules]`, crossing `*_error` auto-escalates to `error` while `>= *_warn` emits `warn`. When explicitly overridden in `[lint.rules]` (or `[overrides.lint.rules]`), `"off"` disables it, `"warn"` pins it to `warn` at `>= *_warn` (never auto-escalates), and `"error"` promotes `>= *_warn` directly to `error`.
+- **AI Anti-Laziness Rule (`complexity/*`):** Always resolve `complexity/max-cognitive` and `complexity/max-nesting` **first** by refactoring (early returns / guard clauses, flattening nested branches, extracting cohesive helpers). Only add `// mimir-lint-disable-next-line complexity/max-cognitive -- <reason>` for genuine state machines, parsers, or protocol dispatchers where splitting harms readability — and ALWAYS state an explicit `-- <reason>`. Never blindly silence complexity rules.
 
 ```toml
 [lint]
@@ -61,7 +64,7 @@ typos = false
 
 | Formats | Active Rules & Subsystems |
 |---|---|
-| **JS / TS / JSX / TSX** (`.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`) | 46 built-in JS/TS rules (correctness, security, suspicious, perf) + 8 type-aware `ts/*` rules + `unused/*` (Knip) + `arch/*` (cycles/boundaries) + `typos/no-misspelling` + plugins. |
+| **JS / TS / JSX / TSX** (`.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`) | 48 built-in JS/TS rules (correctness, security, suspicious, perf, complexity) + 8 type-aware `ts/*` rules + `unused/*` (Knip) + `arch/*` (cycles/boundaries) + `typos/no-misspelling` + plugins. |
 | **Svelte 5 & Astro** (`.svelte`, `.svelte.ts`/`.svelte.js`, `.astro`) | Embedded `<script>` / frontmatter JS/TS + type-aware `ts/*` + embedded `<style>` CSS + Web/Svelte/Astro rules + `unused/*` + `arch/*` + `typos/no-misspelling` + plugins. |
 | **HTML5 & CSS** (`.html`, `.htm`, `.css`) | Web HTML/CSS rules + markup `security/*` rules (`no-unsafe-href`, `no-target-blank`) + CSS `@import` in `unused/*` & `arch/*` + `typos/no-misspelling` + plugins. |
 | **JSON / JSONC / TOML / YAML / XML / Markdown** (`.json`, `.jsonc`, `.toml`, `.yaml`, `.yml`, `.xml`, `.md`, `.markdown`) | Syntax & duplicate-key validation + `typos/no-misspelling` + `security/no-hardcoded-secret` + plugins (no style bloat). |
@@ -73,7 +76,7 @@ typos = false
 - **Typos (`typos/no-misspelling`):** Case-preserving misspelling checks on identifiers, string literals, comments, and markup text. Whitelist project/domain terms in `[lint].ignore_words`.
 - **Plugins (`plugin/*`):** Native compiled Odin shared libraries under `.mimir/plugins/*.odin`; see [Native Odin Plugins Reference](./plugins.md).
 
-## 4. Complete Built-In Rule Catalog (97 Rules)
+## 4. Complete Built-In Rule Catalog (99 Rules)
 
 ### JS/TS Correctness (`X10001..X10018`)
 
@@ -142,6 +145,13 @@ typos = false
 | `X13003` | `perf/no-regex-in-loop` | `warn` | `none` | Disallow constructing `new RegExp()` inside loops. |
 | `X13004` | `perf/no-delete` | `warn` | `suggestion` | Disallow `delete` operator on object properties (deoptimizes hidden classes). |
 | `X13005` | `perf/no-sync-fs-in-async` | `warn` | `none` | Disallow synchronous `fs.*Sync` calls inside `async` functions. |
+
+### Complexity (`X13501..X13502`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X13501` | `complexity/max-cognitive` | `warn` / `error` | `none` | Enforce maximum cognitive complexity per function (default warn `>= 15`, auto-escalate error `>= 25`). |
+| `X13502` | `complexity/max-nesting` | `warn` / `error` | `none` | Enforce maximum control-flow nesting depth per function (default warn `>= 4`, auto-escalate error `>= 6`). |
 
 ### Web — HTML5, CSS, Svelte 5, Astro (`X14001..X14608`)
 
@@ -234,7 +244,7 @@ void initLegacy();
 <!-- mimir-lint-disable-file html/require-img-alt -- generated email template -->
 ```
 
-- **Allowed patterns:** exact rule name (`no-undef`), `*`, domain globs (`security/*`, `ts/*`, `html/*`, `css/*`, `svelte/*`, `astro/*`, `perf/*`, `unused/*`, `arch/*`, `typos/*`, `lint/*`, `plugin/*`), or `plugin/<name>`.
+- **Allowed patterns:** exact rule name (`no-undef`), `*`, domain globs (`security/*`, `ts/*`, `html/*`, `css/*`, `svelte/*`, `astro/*`, `perf/*`, `complexity/*`, `unused/*`, `arch/*`, `typos/*`, `lint/*`, `plugin/*`), or `plugin/<name>`.
 - **Scope boundary:** Suppressions apply **only** to lint diagnostics (`X10001..X18999`). They **never** suppress lexer (`L*`), parser (`P*`), semantic (`S*`), typechecker (`T*`), framework host (`H*`), formatter (`F*`), markup (`M*`), or CSS (`C*`) diagnostics.
 - **Self-checking directives:**
   - Unrecognized rule names emit `X12998` (`lint/unknown-suppression`) with a `.Suggestion` fix when a valid rule name is within edit distance `<= 2`.

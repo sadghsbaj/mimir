@@ -15,7 +15,7 @@ Embedded_Skill_File :: struct {
 
 // Single source of truth for Mimir's embedded agent skill files.
 @(rodata)
-EMBEDDED_SKILL_FILES := [10]Embedded_Skill_File{
+EMBEDDED_SKILL_FILES := [11]Embedded_Skill_File{
 	{
 		rel_path = "SKILL.md",
 		content  = #load("../../skills/mimir/SKILL.md", string),
@@ -55,6 +55,10 @@ EMBEDDED_SKILL_FILES := [10]Embedded_Skill_File{
 	{
 		rel_path = "references/browser.md",
 		content  = #load("../../skills/mimir/references/browser.md", string),
+	},
+	{
+		rel_path = "references/perf.md",
+		content  = #load("../../skills/mimir/references/perf.md", string),
 	},
 }
 

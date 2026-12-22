@@ -13,6 +13,7 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 | Trace multi-hop callers or callees (including nested local helpers) | `mimir map callers verifyToken --direction in --depth 3` | Manual recursive `grep` |
 | Compute refactor blast radius, affected entry points, and affected tests | `mimir map impact src/core.ts` | Guessing which tests/entries break |
 | Read a symbol's exact implementation with referenced types, callee signatures, and callers | `mimir map show src/auth.ts#verifyToken --with-types --budget 600` | Reading multiple entire files just to inspect one function |
+| Rank the highest-risk / most complex functions and methods to refactor | `mimir map hotspots --sort risk --limit 20` | Manually scanning files for complex hotspots |
 | Run ad-hoc architectural, graph, or FTS5 analytics | `mimir map sql "SELECT ..."` | Writing throwaway scripts |
 
 ## 2. Auto-Sync-On-Read & Cache Contract
@@ -20,7 +21,7 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 - **Config requirement:** Discovers `mimir.toml` (or `--config <path>`). Works out-of-the-box with `[workspace]` alone; optional `[map]` customizes defaults.
 - **Always indexes full `project_root`:** Invoking from a nested `cwd` or passing a `[path]` filter always syncs the full workspace index first, then scopes the query to that path.
 - **Cache layout (under `[workspace].cache_dir`, default `.mimir/cache`):**
-  - `<cache_dir>/map/index.v1.sqlite` (default `.mimir/cache/map/index.v1.sqlite`) — WAL-mode SQLite index (`PRAGMA user_version = 1`).
+  - `<cache_dir>/map/index.v1.sqlite` (default `.mimir/cache/map/index.v1.sqlite`) — WAL-mode SQLite index (`PRAGMA user_version = 2`; auto-rebuilds transparently from v1).
   - `<cache_dir>/map/index.v1.lock` — permanent sentinel advisory lockfile.
   - `<cache_dir>/.gitignore` — auto-created with `*\n` at the cache root so all subsystem cache artifacts (`map/`, `test/`, `mutate/`, `fuzz/`, `e2e/`, `browser/`) stay untracked while `.mimir/` itself remains version-controlled (**never** add `.mimir/` to root `.gitignore`).
 - **Sync behavior:**
@@ -53,7 +54,8 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 | `mimir map refs <target>` | `--kind <ref_kind>`, `--exact-only`, `--all`, `--in <path>`, `--limit <N>` (`1..10000`, def `100`) | Incoming references to `<target>`, clearly separated into `exact:` and `heuristic:`. `--kind` and `--in` filter in SQL before `LIMIT`. `--exact-only` hides heuristic matches; `--all` includes both (cannot combine `--exact-only` + `--all`). |
 | `mimir map callers <target>` | `--direction in\|out` (def `in`), `--depth <N>` (`1..10`, def `2`), `--include-heuristic`, `--limit <N>` (`1..10000`, def `100`) | Cycle-safe BFS call/reference graph (`in` = callers of `<target>`, `out` = callees of `<target>`). Exact-only by default. |
 | `mimir map impact <file\|symbol>` | `--depth <N>` (`1..32`, def `10`), `--runtime-only`, `--limit <N>` (`1..10000`, def `200`) | Reverse dependency BFS listing direct dependents, transitive dependents, affected entry points, and affected tests. `--runtime-only` excludes `import type` (`is_type_only = 1`) edges. |
-| `mimir map show <target>` | `--with-types`, `--with-callers`, `--budget <tokens>` (`1..1000000`) | Extract exact line-numbered source block for `<target>`. `--with-types` appends exact definitions of referenced types/interfaces/enums/classes (degrading large classes to member outlines) and direct callee signatures; `--with-callers` appends direct exact callers. `--budget` enforces deterministic priority (1: target, 2: types, 3: callees, 4: callers; `est_tokens = (bytes + 3) / 4`) with explicit `truncated` marker when items are omitted or target is truncated at a line boundary. |
+| `mimir map show <target>` | `--with-types`, `--with-callers`, `--budget <tokens>` (`1..1000000`) | Extract exact line-numbered source block for `<target>` (callable target headers include `cog=.. cyc=.. nest=.. params=..`; JSONL `target` includes `"cognitive"`, `"cyclomatic"`, `"max_nesting"`, `"params"`). `--with-types` appends exact definitions of referenced types/interfaces/enums/classes (degrading large classes to member outlines) and direct callee signatures; `--with-callers` appends direct exact callers. `--budget` enforces deterministic priority (1: target, 2: types, 3: callees, 4: callers; `est_tokens = (bytes + 3) / 4`) with explicit `truncated` marker when items are omitted or target is truncated at a line boundary. |
+| `mimir map hotspots [path]` | `--sort risk\|cognitive\|cyclomatic\|nesting\|lines` (def `risk`), `--min-cognitive <N>`, `--lang <lang>`, `--include-tests`, `--limit <N>` (`1..10000`, def `20`) | Rank callable functions/methods by risk (`cognitive * (1 + exact_in_refs)`) or individual complexity/size metrics. Test files are excluded by default (`--include-tests` opts them in). `--min-cognitive` defaults to `1` for `risk`/`cognitive` and `0` otherwise. JSONL emits `{"type":"hotspot","file":...,"qualname":...,"kind":...,"start_line":...,"end_line":...,"lines":...,"cognitive":...,"cyclomatic":...,"max_nesting":...,"params":...,"exact_refs":...,"risk":...}`. |
 | `mimir map sql "<SELECT ...>"` | `--format compact\|tsv\|json` (def `compact`), `--limit <N>` (`1..10000`, def `200`), `--timeout-ms <N>` (`1..60000`, def `3000`) | Execute a single read-only SQL/FTS5 query in a hardened SQLite sandbox (`--json` is equivalent to `--format json`). |
 | `mimir map status` | shared flags | Non-mutating health/staleness report: text shows `state` (`missing`/`clean`/`stale`), generation, counts, `delta=+added/~mod/-del`, DB size, caveats; `--json` emits `exists`, `schema_ok`, `stale`, `config_changed`, `manifests_changed`, `generation`, `files`, `symbols`, `edges`, `refs`, `added`, `modified`, `deleted`, `db_size_bytes` (plus `caveats`). |
 | `mimir map rebuild` | shared flags (except `--no-sync`) | Atomic full cold rebuild of `<cache_dir>/map/index.v1.sqlite` (replaces DB atomically under exclusive lock). |
@@ -85,7 +87,7 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 - **`heuristic`**: Unresolved member-call or bare-name references matched by `target_name` (e.g. dynamic receiver `obj.foo()` without full type inference). Always visually and structurally separated from `exact`.
 
 ### Truncation Indicator
-When `outline`, `find`, `refs`, `callers`, `impact`, or `sql` caps results at `--limit <N>` (or default limit) and more matching rows exist, an explicit trailing indicator is emitted:
+When `outline`, `find`, `refs`, `callers`, `impact`, `hotspots`, or `sql` caps results at `--limit <N>` (or default limit) and more matching rows exist, an explicit trailing indicator is emitted:
 - Compact: `truncated: limit=<N> (...)`
 - JSONL (`--json`): `{"type":"truncated","limit":<N>}`
 
@@ -108,9 +110,9 @@ Every `overview`, `refs`, `callers`, `impact`, `show`, `status`, and `rebuild` o
 
 ## 5. SQLite Schema & Sandboxed `mimir map sql`
 
-### Schema (`PRAGMA user_version = 1`)
+### Schema (`PRAGMA user_version = 2`)
 - **`files`**: `id`, `rel_path` (UNIQUE), `dir_path`, `language`, `size_bytes`, `mtime_ns`, `ctime_ns`, `dev`, `ino`, `content_hash`, `export_hash`, `line_count`, `parse_errors`, `has_dynamic_import`, `is_entry`, `is_test`, `skipped_reason`.
-- **`symbols`**: `id`, `file_id` (FK -> `files.id`), `symbol_key`, `name`, `qualname`, `kind`, `visibility` (`local`|`internal`|`exported`|`default`|`reexport`), `ns` (`value`|`type`|`any`), `export_name` (NULL if not ES-exported), `parent_id`, `canonical_symbol_id` (canonical target for re-exports), `start_line`, `start_col`, `end_line`, `end_col`, `byte_start`, `byte_end`, `signature`, `doc`, `search_tokens`, `is_async`, `is_default`.
+- **`symbols`**: `id`, `file_id` (FK -> `files.id`), `symbol_key`, `name`, `qualname`, `kind`, `visibility` (`local`|`internal`|`exported`|`default`|`reexport`), `ns` (`value`|`type`|`any`), `export_name` (NULL if not ES-exported), `parent_id`, `canonical_symbol_id` (canonical target for re-exports), `start_line`, `start_col`, `end_line`, `end_col`, `byte_start`, `byte_end`, `signature`, `doc`, `search_tokens`, `is_async`, `is_default`, `cognitive_complexity`, `cyclomatic_complexity`, `max_nesting`, `param_count` (indexed by `idx_symbols_cognitive` on `(cognitive_complexity DESC, cyclomatic_complexity DESC) WHERE cyclomatic_complexity > 0`).
 - **`edges`**: `id`, `src_file_id` (FK), `dst_file_id` (FK, NULL if external/unresolved), `kind` (`import`|`import_type`|`side_effect`|`dynamic_import`|`require`|`reexport_named`|`reexport_all`|`reexport_ns`|`css_import`|`script_src`|`link_href`|`md_link`|`tsconfig_extends`|`glob_import`), `specifier`, `imported_name`, `exported_name`, `target_kind` (`workspace_file`|`external_pkg`|`node_builtin`|`virtual`|`asset`|`unresolved`|`dynamic`), `is_type_only`, `line`, `col`.
 - **`refs`**: `id`, `src_file_id` (FK), `src_symbol_id` (FK, NULL at module top-level), `dst_symbol_id` (FK, NULL if unresolved/heuristic), `edge_id` (FK), `target_name`, `target_ns` (`value`|`type`|`any`), `kind`, `confidence` (`exact`|`heuristic`), `line`, `col`.
 - **`fts_symbols`**: External-content FTS5 virtual table (`content='symbols'`, `content_rowid='id'`, `tokenize='unicode61 tokenchars ''_$'''`) indexing `search_tokens` (camelCase/PascalCase/snake_case split lowercase tokens).

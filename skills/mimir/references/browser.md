@@ -39,8 +39,11 @@ mimir test e2e [files/dirs...] [flags]
 | `--fail-on-network-error` | bool | Fail scenario on failed or 4xx/5xx HTTP responses. |
 | `--no-screenshot-on-failure` | bool | Disable automatic `failure-step-NN.png` artifact on failure. |
 | `--no-sandbox <m>` | `auto\|always\|never` | Chrome sandbox policy. |
+| `--chaos [profiles]` / `--seed` / `--replay` / `--no-shrink` | UI chaos | Run Stufe A scenario chaos fault injection (`double-click`, `network-race`, `network-503`, `interrupt`, `input-edge`, `all`), replay shrunk `.e2e.toml` repros, or explore autonomously via `mimir test chaos` (see [test.md](./test.md)). |
 | `--config <path>` | file path | Explicit `mimir.toml` path. |
 | `--json` | bool | Emit strict RFC 8259 JSONL (`step`, `summary`, and `e2e_summary` for multi-scenario runs). |
+
+- **Browser performance & leak profiling:** Run `mimir perf e2e [scenario.e2e.toml] [--url <url>] [--runs <N>] [--cpu] [--leak]` on the same Chrome-CDP engine and `.e2e.toml` scenarios (see [perf.md](./perf.md)).
 
 ## 3. Interactive Browser Daemon: `mimir browser`
 
@@ -88,7 +91,7 @@ Locators support strict single-match enforcement (multiple matches fail with `X9
 | Tabs, Popups & Downloads | `wait_download` (optional `filename_contains`, `min_bytes`, `timeout_ms`; confines file to `<run_dir>/downloads/` and outputs JSON metadata), `wait_popup` (optional `timeout_ms`; attaches & switches to new tab in isolated `BrowserContext`), `switch_tab` (`index` \| `url_contains` \| `title_contains` \| `latest`), `close_tab` (refuses closing last tab with `X9464`), `tabs` (outputs JSON array of open tabs) |
 | Dialogs & Waits | `dialog` (`accept` bool, `prompt_text`), `wait` (`ms` \| `selector` + `state`: `visible\|attached\|hidden\|detached` \| `url` + `exact` \| `text` \| `state="networkidle"`) |
 | Assertions | `expect` (`assert`, `selector`, `text`, `value`, `contains`, `prop`, `axis`, `attr`, `count`, `url`, `expr`, `exact`, `negate`/`not`, `timeout_ms`) |
-| Network Mocks | `mock` (`url` pattern, `method`, `status`, `content_type`, `body` \| `body_json` \| `body_file`, `headers`, `delay_ms`, `times`, `fail_reason`), `unmock` (optional `url`). Note: `body_json` is a JSON string in `.e2e.toml` (`body_json = '{"ok":true}'`), while inline JSON `--steps` accepts either a JSON string or an inline JSON object/array (`"body_json":{"ok":true}`). |
+| Network Mocks | `mock` (`url` pattern, `method`, `status`, `content_type`, `body` \| `body_json` \| `body_file`, `headers`, `delay_ms`, `times`, `fail_reason`, `passthrough` bool — forwards matched request to real backend with optional `delay_ms` instead of stubbing), `unmock` (optional `url`). Note: `body_json` is a JSON string in `.e2e.toml` (`body_json = '{"ok":true}'`), while inline JSON `--steps` accepts either a JSON string or an inline JSON object/array (`"body_json":{"ok":true}`). |
 | Inspection & Media | `eval` (`expr`), `snapshot` (`scope`, `interactive_only`, `max_depth`, `max_bytes`), `screenshot` (`out`, `mode`: `viewport\|full_page\|selector`, `selector`, `format`: `png\|jpeg`, `quality`), `record_start` (`out`, `quality`), `record_stop` (`out`). Note: `screenshot.out` relative paths resolve against `run_dir` in `mimir test e2e` (absolute paths rejected with `X9465`), against `cwd` in `mimir browser screenshot` / shorthand `browser run screenshot`, and against `project_root` in batch `browser run --steps`/`--file` (all confined to `project_root`). |
 
 ### Scenario Top-Level Keys (`.e2e.toml` / inline JSON `--steps`)
