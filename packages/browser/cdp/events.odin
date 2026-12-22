@@ -15,14 +15,21 @@ session_telemetry_create :: proc(allocator: mem.Allocator) -> ^Session_Telemetry
 	if err != .None {
 		return nil
 	}
-	inflight, merr := make(map[string]int, 32, allocator)
+	inflight, merr := make(map[string]Inflight_Request, 32, allocator)
 	if merr != .None {
+		free(tel, allocator)
+		return nil
+	}
+	sheets, serr := make(map[string]Style_Sheet_Meta, 16, allocator)
+	if serr != .None {
+		delete(inflight)
 		free(tel, allocator)
 		return nil
 	}
 	tel.allocator = allocator
 	tel.ref_count = 1 // Initial reference held by `Client.sessions` map.
 	tel.inflight_requests = inflight
+	tel.style_sheets = sheets
 	tel.last_network_ns = time.tick_now()._nsec
 	tel.dialog_policy = .Auto_Dismiss
 	return tel
@@ -56,14 +63,71 @@ session_telemetry_destroy :: proc(tel: ^Session_Telemetry) {
 		delete(tel.dialog_ring[i].message, a)
 		delete(tel.dialog_ring[i].default_prompt, a)
 	}
-	for k in tel.inflight_requests {
+	for k, v in tel.inflight_requests {
 		delete(k, a)
+		delete(v.frame_id, a)
 	}
 	delete(tel.inflight_requests)
+	for k, &v in tel.style_sheets {
+		delete(k, a)
+		style_sheet_meta_destroy(&v, a)
+	}
+	delete(tel.style_sheets)
+	delete(tel.main_frame_id, a)
 	if len(tel.next_dialog_prompt) > 0 {
 		delete(tel.next_dialog_prompt, a)
 	}
 	free(tel, a)
+}
+
+@(private = "file")
+clear_session_style_sheets :: proc(tel: ^Session_Telemetry) {
+	for k, &v in tel.style_sheets {
+		delete(k, tel.allocator)
+		style_sheet_meta_destroy(&v, tel.allocator)
+	}
+	clear(&tel.style_sheets)
+}
+
+// Thread-safe lookup of a stylesheet header tracked for `session_id` via `CSS.styleSheetAdded`.
+// Caller owns returned strings and MUST call `style_sheet_meta_destroy(&meta, allocator)`.
+@(require_results)
+session_stylesheet_lookup :: proc(
+	c: ^Client,
+	session_id: string,
+	style_sheet_id: string,
+	allocator: mem.Allocator,
+) -> (Style_Sheet_Meta, bool) {
+	if c == nil || len(style_sheet_id) == 0 {
+		return {}, false
+	}
+	tel := session_telemetry_acquire(c, session_id, false)
+	if tel == nil {
+		return {}, false
+	}
+	defer session_telemetry_release(c, tel)
+
+	sync.mutex_lock(&tel.mu)
+	defer sync.mutex_unlock(&tel.mu)
+
+	src, ok := tel.style_sheets[style_sheet_id]
+	if !ok {
+		return {}, false
+	}
+	id_c, _ := strings.clone(src.style_sheet_id, allocator)
+	url_c, _ := strings.clone(src.source_url, allocator)
+	org_c, _ := strings.clone(src.origin, allocator)
+	ttl_c, _ := strings.clone(src.title, allocator)
+	return Style_Sheet_Meta{
+		style_sheet_id = id_c,
+		source_url     = url_c,
+		origin         = org_c,
+		title          = ttl_c,
+		start_line     = src.start_line,
+		start_column   = src.start_column,
+		is_inline      = src.is_inline,
+		has_source_url = src.has_source_url,
+	}, true
 }
 
 // Acquire a refcounted handle to `Session_Telemetry` (returns nil if session was already removed).
@@ -246,8 +310,9 @@ session_reset_navigation_state :: proc(c: ^Client, session_id: string) {
 	tel.dom_content_loaded = false
 	tel.lifecycle_network_idle = false
 	// A-P1-11: Reset stale inflight map & refresh activity timestamp on new navigation.
-	for k in tel.inflight_requests {
+	for k, v in tel.inflight_requests {
 		delete(k, tel.allocator)
+		delete(v.frame_id, tel.allocator)
 	}
 	clear(&tel.inflight_requests)
 	tel.inflight_count = 0
@@ -943,13 +1008,9 @@ handle_cdp_event :: proc(
 		if params == nil {
 			return
 		}
-		tel := session_telemetry_acquire(c, session_id)
-		if tel == nil {
-			return
-		}
-		defer session_telemetry_release(c, tel)
 		req_id, _ := json.object_get_string(params, "requestId")
 		res_type, _ := json.object_get_string(params, "type")
+		frame_id, _ := json.object_get_string(params, "frameId")
 		url := ""
 		req_method := "GET"
 		if req_obj, ok := json.object_get_object(params, "request"); ok {
@@ -958,6 +1019,15 @@ handle_cdp_event :: proc(
 				req_method = m
 			}
 		}
+		// Check OOPIF ownership BEFORE acquiring `tel.mu` (strict lock hierarchy: child_frames_mu never nested inside tel.mu).
+		is_known_oopif := len(frame_id) > 0 && has_child_frame_target(c, session_id, frame_id)
+
+		tel := session_telemetry_acquire(c, session_id)
+		if tel == nil {
+			return
+		}
+		defer session_telemetry_release(c, tel)
+
 		sync.mutex_lock(&tel.mu)
 		defer sync.mutex_unlock(&tel.mu)
 
@@ -965,7 +1035,7 @@ handle_cdp_event :: proc(
 		if tel.network_count == NETWORK_RING_CAP {
 			// Evict any stale inflight_requests pointer referencing the overwritten slot.
 			old_rid := tel.network_ring[slot].request_id
-			if mapped_slot, has_old := tel.inflight_requests[old_rid]; has_old && mapped_slot == slot {
+			if mapped, has_old := tel.inflight_requests[old_rid]; has_old && mapped.slot == slot {
 				remove_inflight(tel, old_rid)
 			}
 			delete(tel.network_ring[slot].request_id, tel.allocator)
@@ -990,13 +1060,28 @@ handle_cdp_event :: proc(
 		}
 		tel.network_head = (slot + 1) % NETWORK_RING_CAP
 
-		// A-P1-11: Exclude EventSource & WebSocket from inflight tracking; update slot on redirects.
-		if !is_long_lived_stream(res_type) {
-			if _, already := tel.inflight_requests[req_id]; already {
-				tel.inflight_requests[req_id] = slot
+		// A-P1-11 + QA #6: Exclude EventSource, WebSocket, and already-attached OOPIF child frame requests
+		// from parent-target inflight tracking (OOPIFs never emit loadingFinished on the parent target!).
+		if !is_long_lived_stream(res_type) && !is_known_oopif {
+			is_doc := res_type == "Document"
+			if prev, already := &tel.inflight_requests[req_id]; already {
+				prev.slot = slot
+				prev.is_document = is_doc
+				if len(frame_id) > 0 && prev.frame_id != frame_id {
+					delete(prev.frame_id, tel.allocator)
+					prev.frame_id, _ = strings.clone(frame_id, tel.allocator)
+				}
 			} else {
 				if key_c, kerr := strings.clone(req_id, tel.allocator); kerr == .None {
-					tel.inflight_requests[key_c] = slot
+					fid_c := ""
+					if len(frame_id) > 0 {
+						fid_c, _ = strings.clone(frame_id, tel.allocator)
+					}
+					tel.inflight_requests[key_c] = Inflight_Request{
+						slot        = slot,
+						frame_id    = fid_c,
+						is_document = is_doc,
+					}
 					tel.inflight_count += 1
 				}
 			}
@@ -1019,12 +1104,12 @@ handle_cdp_event :: proc(
 		}
 		sync.mutex_lock(&tel.mu)
 		defer sync.mutex_unlock(&tel.mu)
-		if slot, ok := tel.inflight_requests[req_id]; ok && slot >= 0 && slot < NETWORK_RING_CAP {
-			if tel.network_ring[slot].request_id == req_id {
-				tel.network_ring[slot].status = status
+		if info, ok := tel.inflight_requests[req_id]; ok && info.slot >= 0 && info.slot < NETWORK_RING_CAP {
+			if tel.network_ring[info.slot].request_id == req_id {
+				tel.network_ring[info.slot].status = status
 			}
 		} else {
-			// Also update recent non-inflight entry (e.g. EventSource/WebSocket).
+			// Also update recent non-inflight entry (e.g. EventSource/WebSocket/evicted OOPIF).
 			for i := 0; i < tel.network_count; i += 1 {
 				idx := (tel.network_head - 1 - i + NETWORK_RING_CAP) % NETWORK_RING_CAP
 				if tel.network_ring[idx].request_id == req_id {
@@ -1063,11 +1148,11 @@ handle_cdp_event :: proc(
 		err_txt, _ := json.object_get_string(params, "errorText")
 		sync.mutex_lock(&tel.mu)
 		defer sync.mutex_unlock(&tel.mu)
-		if slot, ok := tel.inflight_requests[req_id]; ok && slot >= 0 && slot < NETWORK_RING_CAP {
-			if tel.network_ring[slot].request_id == req_id {
-				tel.network_ring[slot].failed = true
-				delete(tel.network_ring[slot].error_text, tel.allocator)
-				tel.network_ring[slot].error_text, _ = strings.clone(err_txt, tel.allocator)
+		if info, ok := tel.inflight_requests[req_id]; ok && info.slot >= 0 && info.slot < NETWORK_RING_CAP {
+			if tel.network_ring[info.slot].request_id == req_id {
+				tel.network_ring[info.slot].failed = true
+				delete(tel.network_ring[info.slot].error_text, tel.allocator)
+				tel.network_ring[info.slot].error_text, _ = strings.clone(err_txt, tel.allocator)
 			}
 		}
 		remove_inflight(tel, req_id)
@@ -1078,6 +1163,10 @@ handle_cdp_event :: proc(
 			defer session_telemetry_release(c, tel)
 			sync.mutex_lock(&tel.mu)
 			tel.load_event_fired = true
+			// Clear any completed browser-side Document navigation requests (status > 0) whose
+			// cross-process swap suppressed a renderer-side Network.loadingFinished, while preserving
+			// all active XHR/Fetch/subresource requests!
+			evict_completed_document_inflight(tel)
 			sync.mutex_unlock(&tel.mu)
 		}
 
@@ -1094,31 +1183,167 @@ handle_cdp_event :: proc(
 			return
 		}
 		if name, ok := json.object_get_string(params, "name"); ok && name == "networkIdle" {
+			fid, _ := json.object_get_string(params, "frameId")
 			if tel := session_telemetry_acquire(c, session_id); tel != nil {
 				defer session_telemetry_release(c, tel)
 				sync.mutex_lock(&tel.mu)
-				tel.lifecycle_network_idle = true
+				// Ignore initial about:blank subframe networkIdle events so main-frame waits don't fire early.
+				if len(tel.main_frame_id) == 0 || len(fid) == 0 || fid == tel.main_frame_id {
+					tel.lifecycle_network_idle = true
+				}
 				sync.mutex_unlock(&tel.mu)
 			}
 		}
 
+	case "Page.frameDetached":
+		if params == nil {
+			return
+		}
+		if fid, ok := json.object_get_string(params, "frameId"); ok && len(fid) > 0 {
+			evict_inflight_for_frame(c, session_id, fid)
+		}
+
 	case "Page.frameNavigated":
+		is_main_frame := true
+		furl := ""
+		fid := ""
+		if params != nil {
+			if fobj, fok := json.object_get_object(params, "frame"); fok {
+				parent_id, has_parent := json.object_get_string(fobj, "parentId")
+				is_main_frame = !has_parent || len(parent_id) == 0
+				fid, _ = json.object_get_string(fobj, "id")
+				if is_main_frame {
+					furl, _ = json.object_get_string(fobj, "url")
+				}
+			}
+		}
 		if tel := session_telemetry_acquire(c, session_id); tel != nil {
 			defer session_telemetry_release(c, tel)
 			sync.mutex_lock(&tel.mu)
 			tel.frame_navigated_seq += 1
+			if is_main_frame {
+				if len(fid) > 0 && tel.main_frame_id != fid {
+					delete(tel.main_frame_id, tel.allocator)
+					tel.main_frame_id, _ = strings.clone(fid, tel.allocator)
+				}
+				tel.lifecycle_network_idle = false
+				clear_session_style_sheets(tel)
+			}
 			sync.mutex_unlock(&tel.mu)
 		}
-		if params != nil && len(session_id) > 0 {
-			if fobj, fok := json.object_get_object(params, "frame"); fok {
-				parent_id, has_parent := json.object_get_string(fobj, "parentId")
-				if !has_parent || len(parent_id) == 0 {
-					furl, uok := json.object_get_string(fobj, "url")
-					if uok && len(furl) > 0 {
-						update_child_frame_url_by_session(c, session_id, furl)
+		if is_main_frame && len(session_id) > 0 && len(furl) > 0 {
+			update_child_frame_url_by_session(c, session_id, furl)
+		}
+
+	case "CSS.styleSheetAdded":
+		if params == nil {
+			return
+		}
+		header, hok := json.object_get_object(params, "header")
+		if !hok {
+			return
+		}
+		ss_id, has_id := json.object_get_string(header, "styleSheetId")
+		if !has_id || len(ss_id) == 0 {
+			return
+		}
+		source_url, _ := json.object_get_string(header, "sourceURL")
+		origin, _ := json.object_get_string(header, "origin")
+		title, _ := json.object_get_string(header, "title")
+		start_line_f, _ := json.object_get_number(header, "startLine")
+		start_col_f, _ := json.object_get_number(header, "startColumn")
+		is_inline, _ := json.object_get_bool(header, "isInline")
+		has_source_url, _ := json.object_get_bool(header, "hasSourceURL")
+
+		tel := session_telemetry_acquire(c, session_id)
+		if tel == nil {
+			return
+		}
+		defer session_telemetry_release(c, tel)
+
+		sync.mutex_lock(&tel.mu)
+		defer sync.mutex_unlock(&tel.mu)
+
+		if prev, exists := &tel.style_sheets[ss_id]; exists {
+			delete(prev.source_url, tel.allocator)
+			delete(prev.origin, tel.allocator)
+			delete(prev.title, tel.allocator)
+			prev.source_url, _ = strings.clone(source_url, tel.allocator)
+			prev.origin, _ = strings.clone(origin, tel.allocator)
+			prev.title, _ = strings.clone(title, tel.allocator)
+			prev.start_line = i64(start_line_f)
+			prev.start_column = i64(start_col_f)
+			prev.is_inline = is_inline
+			prev.has_source_url = has_source_url
+		} else {
+			if len(tel.style_sheets) >= STYLESHEET_MAP_CAP {
+				evict_k := ""
+				evict_found := false
+				for k in tel.style_sheets {
+					evict_k = k
+					evict_found = true
+					break
+				}
+				if evict_found {
+					if old, ok := tel.style_sheets[evict_k]; ok {
+						old_mut := old
+						delete_key(&tel.style_sheets, evict_k)
+						delete(evict_k, tel.allocator)
+						style_sheet_meta_destroy(&old_mut, tel.allocator)
 					}
 				}
 			}
+			k_c, kerr := strings.clone(ss_id, tel.allocator)
+			if kerr == .None {
+				id_c, _ := strings.clone(ss_id, tel.allocator)
+				url_c, _ := strings.clone(source_url, tel.allocator)
+				org_c, _ := strings.clone(origin, tel.allocator)
+				ttl_c, _ := strings.clone(title, tel.allocator)
+				tel.style_sheets[k_c] = Style_Sheet_Meta{
+					style_sheet_id = id_c,
+					source_url     = url_c,
+					origin         = org_c,
+					title          = ttl_c,
+					start_line     = i64(start_line_f),
+					start_column   = i64(start_col_f),
+					is_inline      = is_inline,
+					has_source_url = has_source_url,
+				}
+			}
+		}
+
+	case "CSS.styleSheetRemoved":
+		if params == nil {
+			return
+		}
+		ss_id, has_id := json.object_get_string(params, "styleSheetId")
+		if !has_id || len(ss_id) == 0 {
+			return
+		}
+		tel := session_telemetry_acquire(c, session_id, false)
+		if tel == nil {
+			return
+		}
+		defer session_telemetry_release(c, tel)
+
+		sync.mutex_lock(&tel.mu)
+		defer sync.mutex_unlock(&tel.mu)
+
+		found_k := ""
+		found := false
+		old_meta: Style_Sheet_Meta
+		for k, v in tel.style_sheets {
+			if k == ss_id {
+				found_k = k
+				old_meta = v
+				found = true
+				break
+			}
+		}
+		if found {
+			delete_key(&tel.style_sheets, found_k)
+			delete(found_k, tel.allocator)
+			style_sheet_meta_destroy(&old_meta, tel.allocator)
 		}
 
 	case "Browser.downloadWillBegin":
@@ -1196,6 +1421,9 @@ handle_cdp_event :: proc(
 			title, _ := json.object_get_string(tinfo, "title")
 			if ttype == "iframe" {
 				register_child_frame(c, session_id, child_sid, tid, url, title)
+				if len(tid) > 0 {
+					evict_inflight_for_frame(c, session_id, tid)
+				}
 				csid_c, _ := strings.clone(child_sid, c.allocator)
 				enqueue_async_event(c, Async_Event{
 					kind        = .Child_Frame_Attach,
@@ -1844,12 +2072,108 @@ child_frame_sessions_destroy :: proc(entries: []Child_Frame_Session, allocator: 
 }
 
 @(private = "file")
+has_child_frame_target :: proc(c: ^Client, parent_session_id, target_id: string) -> bool {
+	if c == nil || len(target_id) == 0 {
+		return false
+	}
+	sync.mutex_lock(&c.child_frames_mu)
+	defer sync.mutex_unlock(&c.child_frames_mu)
+	for _, cf in c.child_frames {
+		if cf.target_id == target_id && (len(parent_session_id) == 0 || cf.parent_session_id == parent_session_id) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+evict_inflight_for_frame :: proc(c: ^Client, session_id, frame_id: string) {
+	if c == nil || len(frame_id) == 0 {
+		return
+	}
+	tel := session_telemetry_acquire(c, session_id, false)
+	if tel == nil {
+		return
+	}
+	defer session_telemetry_release(c, tel)
+
+	sync.mutex_lock(&tel.mu)
+	defer sync.mutex_unlock(&tel.mu)
+
+	if len(tel.inflight_requests) == 0 {
+		return
+	}
+	to_remove, err := make([dynamic]string, 0, 4, tel.allocator)
+	if err != .None {
+		return
+	}
+	defer delete(to_remove)
+	for k, v in tel.inflight_requests {
+		if v.frame_id == frame_id {
+			_, _ = append(&to_remove, k)
+		}
+	}
+	if len(to_remove) == 0 {
+		return
+	}
+	for k in to_remove {
+		if v, ok := tel.inflight_requests[k]; ok {
+			delete_key(&tel.inflight_requests, k)
+			delete(k, tel.allocator)
+			delete(v.frame_id, tel.allocator)
+			if tel.inflight_count > 0 {
+				tel.inflight_count -= 1
+			}
+		}
+	}
+	tel.last_network_ns = time.tick_now()._nsec
+}
+
+@(private = "file")
+evict_completed_document_inflight :: proc(tel: ^Session_Telemetry) {
+	if tel == nil || len(tel.inflight_requests) == 0 {
+		return
+	}
+	to_remove, err := make([dynamic]string, 0, 4, tel.allocator)
+	if err != .None {
+		return
+	}
+	defer delete(to_remove)
+	for k, v in tel.inflight_requests {
+		if !v.is_document {
+			continue
+		}
+		if v.slot >= 0 && v.slot < NETWORK_RING_CAP &&
+		   tel.network_ring[v.slot].request_id == k &&
+		   tel.network_ring[v.slot].status > 0 {
+			_, _ = append(&to_remove, k)
+		}
+	}
+	if len(to_remove) == 0 {
+		return
+	}
+	for k in to_remove {
+		if v, ok := tel.inflight_requests[k]; ok {
+			delete_key(&tel.inflight_requests, k)
+			delete(k, tel.allocator)
+			delete(v.frame_id, tel.allocator)
+			if tel.inflight_count > 0 {
+				tel.inflight_count -= 1
+			}
+		}
+	}
+	tel.last_network_ns = time.tick_now()._nsec
+}
+
+@(private = "file")
 remove_inflight :: proc(tel: ^Session_Telemetry, req_id: string) {
 	found_k := ""
 	found := false
-	for k in tel.inflight_requests {
+	found_v: Inflight_Request
+	for k, v in tel.inflight_requests {
 		if k == req_id {
 			found_k = k
+			found_v = v
 			found = true
 			break
 		}
@@ -1857,6 +2181,7 @@ remove_inflight :: proc(tel: ^Session_Telemetry, req_id: string) {
 	if found {
 		delete_key(&tel.inflight_requests, found_k)
 		delete(found_k, tel.allocator)
+		delete(found_v.frame_id, tel.allocator)
 		if tel.inflight_count > 0 {
 			tel.inflight_count -= 1
 		}

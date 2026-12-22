@@ -1053,9 +1053,11 @@ _collect_project_files :: proc(
 		_, _ = append(&ignores, pat)
 	}
 
+	default_skip_dirs := [1]string{".mimir/cache"}
 	walk_res, walk_err := workspace.walk_workspace(workspace.Walk_Options{
 		root_dir          = root_dir,
 		ignore            = ignores[:],
+		skip_rel_dirs     = default_skip_dirs[:],
 		respect_gitignore = opts.respect_gitignore,
 	}, scratch_alloc)
 	if walk_err != .None {

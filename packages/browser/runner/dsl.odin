@@ -94,6 +94,8 @@ Expect_Kind :: enum u8 {
 	Eval_Truthy,
 	Console_Clean,
 	Network_Ok,
+	Style,
+	No_Overflow,
 }
 
 Step :: struct {
@@ -119,6 +121,9 @@ Step :: struct {
 	wait_until:        string,
 	state:             string,
 	attr:              string,
+	prop:              string,
+	contains:          string,
+	axis:              string,
 	prompt_text:       string,
 	scope:             string,
 
@@ -206,6 +211,9 @@ step_destroy :: proc(st: ^Step, allocator: mem.Allocator) {
 	delete(st.wait_until, allocator)
 	delete(st.state, allocator)
 	delete(st.attr, allocator)
+	delete(st.prop, allocator)
+	delete(st.contains, allocator)
+	delete(st.axis, allocator)
 	delete(st.prompt_text, allocator)
 	delete(st.scope, allocator)
 	delete(st.domain, allocator)
@@ -467,6 +475,10 @@ parse_expect_kind :: proc "contextless" (s: string) -> (Expect_Kind, bool) {
 		return .Console_Clean, true
 	case "network_ok":
 		return .Network_Ok, true
+	case "style":
+		return .Style, true
+	case "no_overflow":
+		return .No_Overflow, true
 	}
 	return .None, false
 }
@@ -486,6 +498,10 @@ infer_expect_kind :: proc(st: ^Step) {
 	}
 	if len(st.attr) > 0 {
 		st.expect_kind = .Attr
+		return
+	}
+	if len(st.prop) > 0 {
+		st.expect_kind = .Style
 		return
 	}
 	if len(st.url) > 0 {
@@ -713,6 +729,14 @@ validate_step :: proc(st: ^Step, allocator: mem.Allocator) -> (string, bool) {
 			}
 		case .Console_Clean, .Network_Ok:
 			// No selector required.
+		case .Style:
+			if len(st.selector) == 0 || len(st.prop) == 0 || (len(st.value) == 0 && len(st.contains) == 0) {
+				return fmt.aprintf("E[%s] step[%d] (expect): style assertion requires 'selector', 'prop', and 'value' or 'contains'", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+			}
+		case .No_Overflow:
+			if len(st.axis) > 0 && st.axis != "x" && st.axis != "y" && st.axis != "both" {
+				return fmt.aprintf("E[%s] step[%d] (expect): invalid no_overflow axis %q (expected x|y|both)", DIAG_X_DSL_VALIDATION, st.index, st.axis, allocator = allocator), false
+			}
 		}
 	case .Mock:
 		if len(st.url) == 0 {
@@ -924,6 +948,15 @@ parse_step_from_toml :: proc(
 		case "attr", "attribute":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].%s: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error }
 			set_str_field(&st.attr, v.str_val, allocator)
+		case "prop":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].prop: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.prop, v.str_val, allocator)
+		case "contains":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].contains: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.contains, v.str_val, allocator)
+		case "axis":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].axis: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.axis, v.str_val, allocator)
 		case "prompt_text":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].prompt_text: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			set_str_field(&st.prompt_text, v.str_val, allocator)
@@ -1374,6 +1407,18 @@ parse_step_from_json :: proc(
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].%s: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, k, allocator = allocator), .Validation_Error }
 			set_str_field(&st.attr, sv, allocator)
+		case "prop":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].prop: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.prop, sv, allocator)
+		case "contains":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].contains: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.contains, sv, allocator)
+		case "axis":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].axis: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.axis, sv, allocator)
 		case "prompt_text":
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].prompt_text: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
@@ -1758,11 +1803,38 @@ parse_scenario_json :: proc(
 	return sc, "", .None
 }
 
+@(private = "file", require_results)
+_has_suffix_ascii_ci :: proc "contextless" (s: string, suffix: string) -> bool {
+	if len(s) < len(suffix) {
+		return false
+	}
+	tail := s[len(s) - len(suffix):]
+	for i in 0 ..< len(suffix) {
+		a := tail[i]
+		b := suffix[i]
+		if a >= 'A' && a <= 'Z' { a += 'a' - 'A' }
+		if b >= 'A' && b <= 'Z' { b += 'a' - 'A' }
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
 @(require_results)
 load_scenario_file :: proc(
 	path: string,
 	allocator: mem.Allocator,
 ) -> (Scenario, string, Runner_Error) {
+	if _has_suffix_ascii_ci(path, ".e2e.json") || _has_suffix_ascii_ci(path, ".json") {
+		msg := fmt.aprintf(
+			"E[%s] E2E scenario files must use '.e2e.toml' ('.e2e.json' files are no longer supported; inline JSON remains available via '--steps')",
+			DIAG_X_DSL_PARSE,
+			allocator = allocator,
+		)
+		return {}, msg, .Parse_Error
+	}
+
 	data, err := os.read_entire_file(path, allocator)
 	if err != nil {
 		msg := fmt.aprintf("E[%s] failed to read scenario file %q", DIAG_X_DSL_PARSE, path, allocator = allocator)
@@ -1770,8 +1842,5 @@ load_scenario_file :: proc(
 	}
 	defer delete(data, allocator)
 
-	if strings.has_suffix(path, ".json") {
-		return parse_scenario_json(string(data), allocator)
-	}
 	return parse_scenario_toml(string(data), allocator)
 }

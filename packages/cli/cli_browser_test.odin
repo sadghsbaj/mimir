@@ -1175,3 +1175,812 @@ test_live_browser_run_inline_telemetry_and_snapshot_diff :: proc(t: ^testing.T) 
 		testing.expect_value(t, strings.trim_space(c.stdout), "(no changes)")
 	}
 }
+
+@(test)
+test_cli_e2e_toml_only_and_custom_cache_dir_browser_daemon :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-e2e-cache-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	e2e_dir, _ := os.join_path({tmp_dir, "tests", "e2e"}, alloc)
+	defer delete(e2e_dir, alloc)
+	testing.expect_value(t, os.make_directory_all(e2e_dir), nil)
+
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+	cfg_body := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".custom-cache"
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+dir = "tests/e2e"
+url = "http://127.0.0.1:5173"
+ignore_network_urls = ["/favicon.ico"]
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_body), nil)
+
+	// Plant a legacy `.e2e.json` file in `tests/e2e/`.
+	json_sc_path, _ := os.join_path({e2e_dir, "legacy.e2e.json"}, alloc)
+	defer delete(json_sc_path, alloc)
+	testing.expect_value(t, os.write_entire_file(json_sc_path, transmute([]u8)string(`[{"action":"goto","url":"/"}]`)), nil)
+
+	// 1. Directory discovery MUST ignore `.e2e.json` -> exit 2 with "*.e2e.toml" message!
+	{
+		c := _hb_run_capture({"test", "e2e"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "*.e2e.toml"))
+		testing.expect(t, !strings.contains(c.stderr, "*.e2e.json"))
+	}
+
+	// 2. Explicit `.e2e.json` file to `mimir test e2e` MUST fail cleanly with X9470 and exact hint!
+	{
+		c := _hb_run_capture({"test", "e2e", "tests/e2e/legacy.e2e.json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "X9470"))
+		testing.expect(t, strings.contains(c.stderr, "E2E scenario files must use '.e2e.toml'"))
+		testing.expect(t, strings.contains(c.stderr, "--steps"))
+	}
+
+	// 3. Explicit `.e2e.json` file to `mimir browser run --file` MUST fail cleanly with X9470!
+	{
+		c := _hb_run_capture({"browser", "run", "--file", "tests/e2e/legacy.e2e.json", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stdout, `"code":"X9470"`))
+		testing.expect(t, strings.contains(c.stdout, "E2E scenario files must use '.e2e.toml'"))
+	}
+
+	// 4. Live Chrome check: custom `[workspace].cache_dir = ".custom-cache"` moves BOTH `mimir test e2e`
+	//    artifacts (`<cache_dir>/e2e/runs/...`) AND `mimir browser` daemon state/socket/screenshots (`<cache_dir>/browser/...`),
+	//    and creates `<cache_dir>/.gitignore` = "*\n" without creating `.mimir/`!
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+
+	srv := _CLI_Telemetry_Srv{listener = listener, port = ep.port}
+	srv_th := thread.create(_cli_telemetry_http_proc)
+	srv_th.data = &srv
+	thread.start(srv_th)
+	defer {
+		sync.atomic_store_explicit(&srv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(srv_th)
+		thread.destroy(srv_th)
+	}
+
+	base_url := fmt.aprintf("http://127.0.0.1:%d", srv.port, allocator = alloc)
+	defer delete(base_url, alloc)
+
+	// 4a. Inline `--steps '[...]'` JSON STILL works cleanly and writes artifacts into `.custom-cache/e2e/runs/`!
+	{
+		c := _hb_run_capture(
+			{"test", "e2e", "--url", base_url, "--steps", `[{"action":"goto","url":"/"},{"action":"expect","selector":"#hd","text":"Tasks"}]`, "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "inline --steps failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, "/.custom-cache/e2e/runs/"))
+	}
+
+	// 4b. `.e2e.toml` file runs cleanly and places runs in `.custom-cache/e2e/runs/`!
+	toml_sc_path, _ := os.join_path({e2e_dir, "smoke.e2e.toml"}, alloc)
+	defer delete(toml_sc_path, alloc)
+	testing.expect_value(
+		t,
+		os.write_entire_file(toml_sc_path, transmute([]u8)string("name = \"smoke\"\n\n[[steps]]\naction = \"goto\"\nurl = \"/\"\n")),
+		nil,
+	)
+	{
+		c := _hb_run_capture({"test", "e2e", "--url", base_url, "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "discovered .e2e.toml failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, `"passed":true`))
+		testing.expect(t, strings.contains(c.stdout, "/.custom-cache/e2e/runs/"))
+	}
+
+	// 4c. Browser daemon with `cache_dir = ".custom-cache"` creates socket/state/screenshots under `.custom-cache/browser/`!
+	d, init_detail, init_err := _browser_daemon_init(
+		_Browser_Daemon_Config{
+			workspace_root        = tmp_dir,
+			cache_dir             = ".custom-cache",
+			session_name          = "cc1",
+			viewport              = "1024x720",
+			idle_timeout_s        = 60,
+			action_timeout_ms     = 5000,
+			navigation_timeout_ms = 8000,
+			expect_timeout_ms     = 5000,
+			ready_pipe_fd         = -1,
+			browser_opts          = bproc.Chrome_Options{
+				browser_path = disc.path,
+				sandbox      = .Auto,
+				headed       = false,
+			},
+		},
+		alloc,
+	)
+	delete(init_detail, alloc)
+	testing.expect(t, init_err == .None && d != nil)
+	if init_err != .None || d == nil {
+		return
+	}
+
+	d_th := thread.create(_hb_daemon_thread_proc)
+	d_th.data = d
+	thread.start(d_th)
+	defer {
+		_browser_daemon_request_stop(d)
+		thread.join(d_th)
+		thread.destroy(d_th)
+		_browser_daemon_destroy(d)
+	}
+
+	testing.expect(t, strings.contains(d.state_path, "/.custom-cache/browser/daemon-cc1.json"))
+
+	// CLI `browser status` & `browser screenshot` find the daemon via `[workspace].cache_dir = ".custom-cache"`!
+	{
+		c := _hb_run_capture({"browser", "status", "--session", "cc1", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, `"running":true`))
+	}
+	{
+		c := _hb_run_capture({"browser", "screenshot", "--session", "cc1", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "screenshot failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, "/.custom-cache/browser/screenshots/"))
+	}
+
+	// Verify `<cache_dir>/.gitignore` == "*\n" AND NO `.mimir` directory was created!
+	gi_path, _ := os.join_path({tmp_dir, ".custom-cache", ".gitignore"}, alloc)
+	defer delete(gi_path, alloc)
+	gi_data, gi_err := os.read_entire_file(gi_path, alloc)
+	testing.expect_value(t, gi_err, nil)
+	defer delete(gi_data, alloc)
+	testing.expect_value(t, string(gi_data), "*\n")
+
+	mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+	defer delete(mimir_dir, alloc)
+	testing.expect(t, !os.exists(mimir_dir), "custom [workspace].cache_dir must never create .mimir/")
+}
+
+@(test)
+test_browser_inspect_and_audit_help_validation_and_live_cli :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-inspect-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// 1. Help & flag validation (exit 0 / exit 2 with strict JSONL errors).
+	{
+		c := _hb_run_capture({"browser", "--help"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "inspect "))
+		testing.expect(t, strings.contains(c.stdout, "audit "))
+	}
+	{
+		c := _hb_run_capture({"browser", "inspect", "--help"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "--matched"))
+		testing.expect(t, strings.contains(c.stdout, "--vars"))
+	}
+	{
+		c := _hb_run_capture({"browser", "audit", "--help"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "--checks"))
+	}
+	{
+		c := _hb_run_capture({"browser", "inspect", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		_hb_expect_browser_error_jsonl(t, c.stdout, "USAGE_ERROR", "<selector>", alloc)
+	}
+	{
+		c := _hb_run_capture({"browser", "audit", "--checks", "bogus", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		_hb_expect_browser_error_jsonl(t, c.stdout, "USAGE_ERROR", "bogus", alloc)
+	}
+	{
+		c := _hb_run_capture({"browser", "inspect", "#x", "--session", "absent", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_hb_expect_browser_error_jsonl(t, c.stdout, "DAEMON_NOT_RUNNING", "not running", alloc)
+	}
+	{
+		c := _hb_run_capture({"browser", "audit", "--session", "absent", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_hb_expect_browser_error_jsonl(t, c.stdout, "DAEMON_NOT_RUNNING", "not running", alloc)
+	}
+
+	// 2. Live Chrome daemon + CLI tests for `browser inspect`, `browser audit`, and `browser run expect style/no_overflow`.
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	CLI_Inspect_HTTP :: struct {
+		listener: net.TCP_Socket,
+		port:     int,
+		stop:     bool,
+	}
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+	hsrv := CLI_Inspect_HTTP{listener = listener, port = ep.port}
+	hth := thread.create(proc(th: ^thread.Thread) {
+		s := (^CLI_Inspect_HTTP)(th.data)
+		for !sync.atomic_load_explicit(&s.stop, .Acquire) {
+			sock, _, err := net.accept_tcp(s.listener)
+			if err != nil {
+				break
+			}
+			_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+			_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
+			buf: [1024]u8
+			n, rerr := net.recv_tcp(sock, buf[:])
+			if rerr == nil && n > 0 {
+				body := `<!doctype html><html><head><meta charset="utf-8"><style>
+					:root { --cli-brand: #2563eb; }
+					body { margin: 0; background: #fff; color: #111; font-family: sans-serif; }
+					.box { display: flex; gap: 10px; color: gray; }
+					#hero { color: rgb(17, 24, 39); padding: 6px 12px; }
+					#muted { color: #aaaaaa; font-size: 14px; }
+					#zero { width: 0; height: 0; padding: 0; border: 0; overflow: hidden; }
+				</style></head><body>
+					<div id="hero" class="box">CLI Hero</div>
+					<p id="muted">Muted low contrast</p>
+					<button id="zero" type="button"></button>
+				</body></html>`
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(body),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)body)
+				delete(hdr, context.allocator)
+			}
+			net.close(sock)
+		}
+	})
+	hth.data = &hsrv
+	thread.start(hth)
+	defer {
+		sync.atomic_store_explicit(&hsrv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = hsrv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(hth)
+		thread.destroy(hth)
+	}
+
+	d, init_detail, init_err := _browser_daemon_init(
+		_Browser_Daemon_Config{
+			workspace_root        = tmp_dir,
+			session_name          = "inspcli",
+			viewport              = "1280x720",
+			idle_timeout_s        = 60,
+			action_timeout_ms     = 5000,
+			navigation_timeout_ms = 10_000,
+			expect_timeout_ms     = 3000,
+			ready_pipe_fd         = -1,
+			browser_opts          = bproc.Chrome_Options{
+				browser_path = disc.path,
+				sandbox      = .Auto,
+				headed       = false,
+			},
+		},
+		alloc,
+	)
+	delete(init_detail, alloc)
+	testing.expect(t, init_err == .None && d != nil)
+	if init_err != .None || d == nil {
+		return
+	}
+	d_th := thread.create(_hb_daemon_thread_proc)
+	d_th.data = d
+	thread.start(d_th)
+	defer {
+		_browser_daemon_request_stop(d)
+		thread.join(d_th)
+		thread.destroy(d_th)
+		_browser_daemon_destroy(d)
+	}
+
+	url := fmt.aprintf("http://127.0.0.1:%d/", hsrv.port, allocator = alloc)
+	defer delete(url, alloc)
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "inspcli", "goto", url}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+
+	// 2a. `mimir browser inspect #hero --matched --vars --props display,gap,--cli-brand` (text)
+	{
+		c := _hb_run_capture(
+			{"browser", "inspect", "#hero", "--matched", "--vars", "--props", "display,gap,--cli-brand", "--session", "inspcli"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "target: <div#hero.box>"))
+		testing.expect(t, strings.contains(c.stdout, "display: flex"))
+		testing.expect(t, strings.contains(c.stdout, "--cli-brand: #2563eb"))
+		testing.expect(t, strings.contains(c.stdout, "[overridden: color]"))
+	}
+
+	// 2b. `mimir browser inspect #hero --matched --vars --json` (strict RFC 8259 JSONL!)
+	{
+		c := _hb_run_capture(
+			{"browser", "inspect", "#hero", "--matched", "--vars", "--session", "inspcli", "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		a: arena.Arena
+		testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil)
+		defer arena.destroy(&a)
+		trimmed := strings.trim_space(c.stdout)
+		sf := source.Source_File{text = trimmed}
+		pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+		testing.expect(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root)
+		testing.expect(t, strings.contains(trimmed, `"type":"browser_inspect"`))
+		testing.expect(t, strings.contains(trimmed, `"--cli-brand":"#2563eb"`))
+	}
+
+	// 2c. `mimir browser audit --checks contrast,zero_size` (text & --json!)
+	{
+		c := _hb_run_capture(
+			{"browser", "audit", "--checks", "contrast,zero_size", "--session", "inspcli"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "[contrast] p#muted:"))
+		testing.expect(t, strings.contains(c.stdout, "[zero_size] button#zero:"))
+	}
+	{
+		c := _hb_run_capture(
+			{"browser", "audit", "--checks", "contrast", "--session", "inspcli", "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		a: arena.Arena
+		testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil)
+		defer arena.destroy(&a)
+		trimmed := strings.trim_space(c.stdout)
+		sf := source.Source_File{text = trimmed}
+		pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+		testing.expect(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root)
+		testing.expect(t, strings.contains(trimmed, `"type":"browser_audit"`))
+		testing.expect(t, strings.contains(trimmed, `"p#muted"`))
+	}
+
+	// 2d. `mimir browser run expect style` & `mimir browser run expect no_overflow`!
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "inspcli", "expect", "style", "#hero", "display", "flex"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "PASS"))
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "inspcli", "expect", "no_overflow"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "PASS"))
+	}
+}
+
+@(test)
+test_cli_e2e_dynamic_dev_server_ports_auto_detect_and_ready_contains :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-e2e-dynport-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	e2e_dir, _ := os.join_path({tmp_dir, "tests", "e2e"}, alloc)
+	defer delete(e2e_dir, alloc)
+	testing.expect_value(t, os.make_directory_all(e2e_dir), nil)
+
+	sc_path, _ := os.join_path({e2e_dir, "dyn.e2e.toml"}, alloc)
+	defer delete(sc_path, alloc)
+	sc_toml := `name = "dyn-port-check"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#app"
+prop = "display"
+value = "flex"
+
+[[steps]]
+action = "expect"
+assert = "no_overflow"
+`
+	testing.expect_value(t, os.write_entire_file(sc_path, transmute([]u8)sc_toml), nil)
+
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+
+	// 1. Fail-fast when `url = "auto"` has empty `start_command` and no `--url`!
+	{
+		cfg_no_cmd := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+dir = "tests/e2e"
+url = "auto"
+start_command = []
+`
+		testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_no_cmd), nil)
+		c := _hb_run_capture({"test", "e2e"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		// Could return Usage_Or_Config for missing Chrome OR missing start_command; if Chrome is present, check message!
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+	py, has_py := bproc.find_in_path("python3", alloc)
+	if !has_py {
+		return
+	}
+	defer delete(py, alloc)
+
+	// Write a tiny loopback Python server supporting `--port <N>` (incl. `0` with ANSI Vite-like stdout banner!).
+	srv_script_path, _ := os.join_path({tmp_dir, "devsrv.py"}, alloc)
+	defer delete(srv_script_path, alloc)
+	srv_script := `import sys, os, http.server, socketserver
+port = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+body = b'<!doctype html><html><head><title>MIMIR_DYN_APP</title><style>body{margin:0}#app{display:flex;gap:8px}</style></head><body><main id="app">OK</main></body></html>'
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+srv = socketserver.ThreadingTCPServer(("127.0.0.1", port), H)
+actual = srv.server_address[1]
+print(f"\x1b[32m➜\x1b[0m  \x1b[1mLocal:\x1b[0m   \x1b[36mhttp://127.0.0.1:\x1b[1m{actual}\x1b[0m\x1b[36m/\x1b[0m", flush=True)
+srv.serve_forever()
+`
+	testing.expect_value(t, os.write_entire_file(srv_script_path, transmute([]u8)srv_script), nil)
+
+	// 2. Ephemeral `{port}` mode (even with default `url = "http://127.0.0.1:5173"` untouched!) + `ready_contains`!
+	{
+		cfg_port := fmt.aprintf(`[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+dir = "tests/e2e"
+url = "http://127.0.0.1:5173"
+start_command = ["python3", "-u", "%s", "{{port}}"]
+ready_contains = "MIMIR_DYN_APP"
+ignore_network_urls = ["/favicon.ico"]
+`, srv_script_path, allocator = alloc)
+		defer delete(cfg_port, alloc)
+		testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_port), nil)
+
+		c := _hb_run_capture({"test", "e2e", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "ephemeral port E2E failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, `"passed":true`))
+	}
+
+	// 3. `url = "auto"` mode with `--port 0` stdout ANSI URL auto-detection!
+	{
+		cfg_auto := fmt.aprintf(`[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+dir = "tests/e2e"
+url = "auto"
+start_command = ["python3", "-u", "%s", "0"]
+ready_contains = "MIMIR_DYN_APP"
+ignore_network_urls = ["/favicon.ico"]
+`, srv_script_path, allocator = alloc)
+		defer delete(cfg_auto, alloc)
+		testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_auto), nil)
+
+		c := _hb_run_capture({"test", "e2e", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "url='auto' E2E failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, `"passed":true`))
+	}
+
+	// 4. `reuse_existing_server = true` with non-matching `ready_contains` MUST fail closed!
+	{
+		l_for, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+		testing.expect(t, lerr == nil)
+		ep_for, _ := net.bound_endpoint(l_for)
+		foreign_srv := _CLI_Telemetry_Srv{listener = l_for, port = ep_for.port}
+		fth := thread.create(_cli_telemetry_http_proc)
+		fth.data = &foreign_srv
+		thread.start(fth)
+		defer {
+			sync.atomic_store_explicit(&foreign_srv.stop, true, .Release)
+			_ = net.shutdown(l_for, .Both)
+			if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = foreign_srv.port}); werr == nil {
+				net.close(ws)
+			}
+			net.close(l_for)
+			thread.join(fth)
+			thread.destroy(fth)
+		}
+
+		cfg_reuse := fmt.aprintf(`[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+dir = "tests/e2e"
+url = "http://127.0.0.1:%d"
+start_command = ["python3", "-u", "%s", "0"]
+reuse_existing_server = true
+ready_contains = "WRONG_APP_SHOULD_NOT_MATCH"
+`, foreign_srv.port, srv_script_path, allocator = alloc)
+		defer delete(cfg_reuse, alloc)
+		testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_reuse), nil)
+
+		c := _hb_run_capture({"test", "e2e"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "ready_contains"))
+	}
+}
+
+@(test)
+test_cli_browser_inspect_audit_custom_cache_dir_and_max_issues :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-custom-cache-insp-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// 1. CLI help & validation checks (work even without Chrome!).
+	{
+		c_run_h := _hb_run_capture({"browser", "run", "--help"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c_run_h)
+		testing.expect_value(t, c_run_h.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_run_h.stdout, "|style|no_overflow"))
+
+		c_aud_h := _hb_run_capture({"browser", "audit", "--help"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c_aud_h)
+		testing.expect_value(t, c_aud_h.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_aud_h.stdout, "--max-issues"))
+
+		c_bad0 := _hb_run_capture({"browser", "audit", "--max-issues", "0", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c_bad0)
+		testing.expect_value(t, c_bad0.code, Exit_Code.Usage_Or_Config)
+		_hb_expect_browser_error_jsonl(t, c_bad0.stdout, "USAGE_ERROR", "1..500", alloc)
+
+		c_bad501 := _hb_run_capture({"browser", "audit", "--max-issues", "501", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c_bad501)
+		testing.expect_value(t, c_bad501.code, Exit_Code.Usage_Or_Config)
+		_hb_expect_browser_error_jsonl(t, c_bad501.stdout, "USAGE_ERROR", "1..500", alloc)
+	}
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	// Write mimir.toml with custom `[workspace].cache_dir = ".custom-cache"`!
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+	cfg_toml := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = false
+threads = 1
+cache_dir = ".custom-cache"
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_toml), nil)
+
+	Custom_Cache_HTTP :: struct {
+		listener: net.TCP_Socket,
+		port:     int,
+		stop:     bool,
+	}
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+	hsrv := Custom_Cache_HTTP{listener = listener, port = ep.port}
+	hth := thread.create(proc(th: ^thread.Thread) {
+		s := (^Custom_Cache_HTTP)(th.data)
+		for !sync.atomic_load_explicit(&s.stop, .Acquire) {
+			sock, _, err := net.accept_tcp(s.listener)
+			if err != nil {
+				break
+			}
+			_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+			_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
+			buf: [1024]u8
+			n, rerr := net.recv_tcp(sock, buf[:])
+			if rerr == nil && n > 0 {
+				body := `<!doctype html><html><head><meta charset="utf-8"><style>
+					body { margin: 0; background: #fff; color: #111; font-family: sans-serif; }
+					#hero { display: flex; gap: 8px; }
+					#m1 { color: #bbbbbb; font-size: 14px; }
+					#m2 { color: #cccccc; font-size: 14px; }
+					#z1 { width: 0; height: 0; padding: 0; border: 0; overflow: hidden; }
+				</style></head><body>
+					<div id="hero">Custom Cache Hero</div>
+					<p id="m1">Low contrast one</p>
+					<p id="m2">Low contrast two</p>
+					<button id="z1" type="button"></button>
+				</body></html>`
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(body),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)body)
+				delete(hdr, context.allocator)
+			}
+			net.close(sock)
+		}
+	})
+	hth.data = &hsrv
+	thread.start(hth)
+	defer {
+		sync.atomic_store_explicit(&hsrv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = hsrv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(hth)
+		thread.destroy(hth)
+	}
+
+	d, init_detail, init_err := _browser_daemon_init(
+		_Browser_Daemon_Config{
+			workspace_root        = tmp_dir,
+			cache_dir             = ".custom-cache",
+			session_name          = "ccache",
+			viewport              = "1280x720",
+			idle_timeout_s        = 60,
+			action_timeout_ms     = 5000,
+			navigation_timeout_ms = 10_000,
+			expect_timeout_ms     = 3000,
+			ready_pipe_fd         = -1,
+			browser_opts          = bproc.Chrome_Options{
+				browser_path = disc.path,
+				sandbox      = .Auto,
+				headed       = false,
+			},
+		},
+		alloc,
+	)
+	delete(init_detail, alloc)
+	testing.expect(t, init_err == .None && d != nil)
+	if init_err != .None || d == nil {
+		return
+	}
+	d_th := thread.create(_hb_daemon_thread_proc)
+	d_th.data = d
+	thread.start(d_th)
+	defer {
+		_browser_daemon_request_stop(d)
+		thread.join(d_th)
+		thread.destroy(d_th)
+		_browser_daemon_destroy(d)
+	}
+
+	url := fmt.aprintf("http://127.0.0.1:%d/", hsrv.port, allocator = alloc)
+	defer delete(url, alloc)
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "ccache", "goto", url}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+
+	// 2. `mimir browser inspect` resolves daemon under `.custom-cache` seamlessly!
+	{
+		c := _hb_run_capture({"browser", "inspect", "#hero", "--session", "ccache"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "browser inspect with custom cache_dir failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, "target: <div#hero>"))
+		testing.expect(t, strings.contains(c.stdout, "display: flex"))
+	}
+
+	// 3. `mimir browser audit --max-issues 1` resolves daemon under `.custom-cache` AND honors `--max-issues 1`!
+	{
+		c := _hb_run_capture({"browser", "audit", "--max-issues", "1", "--session", "ccache", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "browser audit with custom cache_dir failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+
+		a: arena.Arena
+		testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil)
+		defer arena.destroy(&a)
+		trimmed := strings.trim_space(c.stdout)
+		sf := source.Source_File{text = trimmed}
+		pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+		testing.expect(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root)
+		root_obj, rok := json.value_object(&pr.doc.root)
+		testing.expect(t, rok)
+		res_obj, res_ok := json.object_get_object(root_obj, "result")
+		testing.expect(t, res_ok)
+		tot, _ := json.object_get_int(res_obj, "total_issues")
+		trunc, _ := json.object_get_bool(res_obj, "truncated")
+		iss_arr, iok := json.object_get_array(res_obj, "issues")
+		testing.expect(t, iok)
+		testing.expect(t, tot >= 3)
+		testing.expect(t, trunc)
+		testing.expect_value(t, len(iss_arr), 1)
+	}
+
+	// 4. `.mimir` directory MUST NOT be created when `cache_dir = ".custom-cache"`!
+	mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+	defer delete(mimir_dir, alloc)
+	testing.expect(t, !os.exists(mimir_dir))
+}

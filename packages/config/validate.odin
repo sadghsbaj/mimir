@@ -5,6 +5,7 @@ import "core:mem"
 import "core:strconv"
 import "mimir:arena"
 import "mimir:diag"
+import "mimir:regex"
 import "mimir:source"
 import sp "mimir:span"
 import toml "../toml"
@@ -24,7 +25,7 @@ TOP_LEVEL_KEYS := [8]string{"workspace", "check", "fmt", "lint", "map", "test", 
 
 @(private = "file")
 @(rodata)
-WORKSPACE_KEYS := [4]string{"include", "ignore", "respect_gitignore", "threads"}
+WORKSPACE_KEYS := [5]string{"include", "ignore", "cache_dir", "respect_gitignore", "threads"}
 
 @(private = "file")
 @(rodata)
@@ -86,8 +87,7 @@ LINT_OVERRIDE_KEYS := [4]string{
 
 @(private = "file")
 @(rodata)
-MAP_KEYS := [5]string{
-	"cache_dir",
+MAP_KEYS := [4]string{
 	"include_locals",
 	"max_file_size",
 	"test_patterns",
@@ -137,12 +137,14 @@ TEST_FUZZ_KEYS := [7]string{
 
 @(private = "file")
 @(rodata)
-TEST_E2E_KEYS := [23]string{
+TEST_E2E_KEYS := [25]string{
 	"dir",
 	"pattern",
 	"url",
 	"start_command",
 	"ready_path",
+	"ready_contains",
+	"ready_url_pattern",
 	"ready_timeout_ms",
 	"reuse_existing_server",
 	"browser",
@@ -196,6 +198,7 @@ parse_and_validate_bytes :: proc(
 ) {
 	cfg: Config
 	cfg.allocator = allocator
+	cfg.workspace.cache_dir = DEFAULT_WORKSPACE_CACHE_DIR
 	cfg.map_cfg = default_map_config()
 	cfg.test = default_test_config()
 
@@ -465,6 +468,11 @@ _validate_workspace :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				cfg.workspace.ignore = globs
 			}
 
+		case "cache_dir":
+			if dir, ok := _expect_cache_dir(cfg, &entry.value); ok {
+				cfg.workspace.cache_dir = dir
+			}
+
 		case "respect_gitignore":
 			seen_respect_gitignore = true
 			if entry.value.kind != .Bool {
@@ -517,7 +525,7 @@ _validate_workspace :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"include | ignore | respect_gitignore | threads",
+				"include | ignore | cache_dir | respect_gitignore | threads",
 				entry.key,
 				WORKSPACE_KEYS[:],
 			)
@@ -917,9 +925,15 @@ _validate_map :: proc(cfg: ^Config, tbl: ^toml.Table) {
 	for &entry in tbl.entries {
 		switch entry.key {
 		case "cache_dir":
-			if dir, ok := _expect_cache_dir(cfg, &entry.value); ok {
-				cfg.map_cfg.cache_dir = dir
-			}
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"include_locals | max_file_size | test_patterns | entry_points",
+				entry.key,
+				"cache_dir moved from [map] to [workspace]; move it under [workspace] or run 'mimir config sync --merge'",
+			)
 
 		case "include_locals":
 			if v, ok := _expect_bool(cfg, &entry.value, "map.include_locals"); ok {
@@ -956,7 +970,7 @@ _validate_map :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"cache_dir | include_locals | max_file_size | test_patterns | entry_points",
+				"include_locals | max_file_size | test_patterns | entry_points",
 				entry.key,
 				MAP_KEYS[:],
 			)
@@ -1329,6 +1343,16 @@ _validate_test_e2e :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				cfg.test.e2e.ready_path = rp
 			}
 
+		case "ready_contains":
+			if rc, ok := _expect_e2e_ready_contains(cfg, &entry.value); ok {
+				cfg.test.e2e.ready_contains = rc
+			}
+
+		case "ready_url_pattern":
+			if rup, ok := _expect_e2e_ready_url_pattern(cfg, &entry.value); ok {
+				cfg.test.e2e.ready_url_pattern = rup
+			}
+
 		case "ready_timeout_ms":
 			if v, ok := _expect_int_range(
 				cfg,
@@ -1494,7 +1518,7 @@ _validate_test_e2e :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"dir | pattern | url | start_command | ready_path | ready_timeout_ms | reuse_existing_server | browser | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | ignore_console_errors | ignore_network_urls | screenshot_on_failure | max_runs | idle_timeout_s",
+				"dir | pattern | url | start_command | ready_path | ready_contains | ready_url_pattern | ready_timeout_ms | reuse_existing_server | browser | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | ignore_console_errors | ignore_network_urls | screenshot_on_failure | max_runs | idle_timeout_s",
 				entry.key,
 				TEST_E2E_KEYS[:],
 			)
@@ -2413,8 +2437,14 @@ _validate_cache_dir :: proc "contextless" (
 	if n == 0 {
 		return 0, false, false, "cache_dir must not be empty"
 	}
-	if _has_nul_byte(raw) {
-		return 0, false, false, "NUL byte in cache_dir"
+	for i in 0 ..< n {
+		c := raw[i]
+		if c == 0 {
+			return 0, false, false, "NUL byte in cache_dir"
+		}
+		if c < 0x20 || c == 0x7F {
+			return 0, false, false, "control character in cache_dir"
+		}
 	}
 	if raw[0] == '/' || raw[0] == '\\' {
 		return 0, false, false, "cache_dir must be relative, not absolute"
@@ -2443,8 +2473,8 @@ _validate_cache_dir :: proc "contextless" (
 			if seg == ".." {
 				return 0, false, false, "cache_dir must not contain '..' traversal segment"
 			}
-			if seg_count == 0 && _eq_ascii_ci(seg, ".git") {
-				return 0, false, false, "cache_dir must not point into '.git'"
+			if _eq_ascii_ci(seg, ".git") {
+				return 0, false, false, "cache_dir must not contain '.git' segment"
 			}
 			if seg_count > 0 {
 				out_len += 1
@@ -2486,7 +2516,7 @@ _expect_cache_dir :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
 			"config.type_mismatch",
 			"string (relative directory path)",
 			_toml_kind_name(val.kind),
-			"map.cache_dir must be a relative directory path inside project root",
+			"workspace.cache_dir must be a relative directory path inside project root",
 		)
 		return "", false
 	}
@@ -3059,14 +3089,18 @@ _expect_e2e_url :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
 			DIAG_X_CFG_TYPE_MISMATCH,
 			val.span,
 			"config.type_mismatch",
-			"http(s):// URL string",
+			`http(s):// URL string or "auto"`,
 			_toml_kind_name(val.kind),
-			"test.e2e.url must be an http:// or https:// URL",
+			`test.e2e.url must be "auto" or an http:// / https:// URL (optionally with :{port})`,
 		)
 		return "", false
 	}
 
 	s := val.str_val
+	if s == "auto" {
+		return s, true
+	}
+
 	host_start := 0
 	if len(s) >= 7 && s[:7] == "http://" {
 		host_start = 7
@@ -3077,7 +3111,7 @@ _expect_e2e_url :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
 	valid := host_start > 0 && host_start < len(s)
 	if valid {
 		first := s[host_start]
-		if first == '/' || first == ':' || first == '?' || first == '#' {
+		if first == '/' || first == ':' || first == '?' || first == '#' || first == '{' || first == '}' {
 			valid = false
 		}
 	}
@@ -3090,6 +3124,63 @@ _expect_e2e_url :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
 			}
 		}
 	}
+	if valid {
+		has_brace := false
+		for i in 0 ..< len(s) {
+			if s[i] == '{' || s[i] == '}' {
+				has_brace = true
+				break
+			}
+		}
+		if has_brace {
+			auth_end := len(s)
+			for i in host_start ..< len(s) {
+				c := s[i]
+				if c == '/' || c == '?' || c == '#' {
+					auth_end = i
+					break
+				}
+			}
+			for i in auth_end ..< len(s) {
+				if s[i] == '{' || s[i] == '}' {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				PORT_PLACEHOLDER :: ":{port}"
+				auth := s[host_start:auth_end]
+				if len(auth) <= len(PORT_PLACEHOLDER) || auth[len(auth) - len(PORT_PLACEHOLDER):] != PORT_PLACEHOLDER {
+					valid = false
+				} else {
+					host_part := auth[:len(auth) - len(PORT_PLACEHOLDER)]
+					if len(host_part) == 0 {
+						valid = false
+					} else if host_part[0] == '[' {
+						if len(host_part) <= 2 || host_part[len(host_part) - 1] != ']' {
+							valid = false
+						} else {
+							for i in 1 ..< len(host_part) - 1 {
+								c := host_part[i]
+								if c == '[' || c == ']' || c == '{' || c == '}' {
+									valid = false
+									break
+								}
+							}
+						}
+					} else {
+						for i in 0 ..< len(host_part) {
+							c := host_part[i]
+							if c == ':' || c == '[' || c == ']' || c == '{' || c == '}' {
+								valid = false
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 
 	if !valid {
 		_emit_error(
@@ -3097,9 +3188,108 @@ _expect_e2e_url :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
 			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
 			val.span,
 			"config.value_out_of_range",
-			"http:// or https:// URL",
+			`"auto" or http(s):// URL (optionally with :{port})`,
 			s,
-			`test.e2e.url must be a valid http:// or https:// URL (e.g. "http://127.0.0.1:5173")`,
+			`test.e2e.url must be "auto" or a valid http:// or https:// URL (e.g. "http://127.0.0.1:5173", "http://127.0.0.1:{port}")`,
+		)
+		return "", false
+	}
+	return s, true
+}
+
+@(private = "file", require_results)
+_expect_e2e_ready_contains :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string (substring in ready_path body, max 4096 bytes)",
+			_toml_kind_name(val.kind),
+			"test.e2e.ready_contains must be a string",
+		)
+		return "", false
+	}
+	s := val.str_val
+	if _has_nul_byte(s) {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"non-NUL string (<= 4096 bytes)",
+			s,
+			"test.e2e.ready_contains must not contain NUL bytes",
+		)
+		return "", false
+	}
+	if len(s) > MAX_TEST_E2E_READY_PATTERN_BYTES {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"<= 4096 bytes",
+			"string too long",
+			"test.e2e.ready_contains must be at most 4096 bytes",
+		)
+		return "", false
+	}
+	return s, true
+}
+
+@(private = "file", require_results)
+_expect_e2e_ready_url_pattern :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			`string (regex pattern or "" to disable)`,
+			_toml_kind_name(val.kind),
+			"test.e2e.ready_url_pattern must be a regex pattern string",
+		)
+		return "", false
+	}
+	s := val.str_val
+	if len(s) == 0 {
+		return "", true
+	}
+	if _has_nul_byte(s) {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"valid regex pattern without NUL bytes",
+			s,
+			"test.e2e.ready_url_pattern must not contain NUL bytes",
+		)
+		return "", false
+	}
+	if len(s) > MAX_TEST_E2E_READY_PATTERN_BYTES {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"<= 4096 bytes",
+			"pattern too long",
+			"test.e2e.ready_url_pattern must be at most 4096 bytes",
+		)
+		return "", false
+	}
+	if !regex.validate_pattern(&cfg.arena, s, {.Unicode}) {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"valid regex pattern",
+			s,
+			"test.e2e.ready_url_pattern must be a valid regular expression",
 		)
 		return "", false
 	}

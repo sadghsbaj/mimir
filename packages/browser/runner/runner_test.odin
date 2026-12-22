@@ -1492,3 +1492,532 @@ expr = "fetch('/favicon.ico').then(() => fetch('/api/broken')).then(r => r.statu
 	testing.expect(t, strings.contains(rr_fn.error_detail, "/api/broken"))
 	testing.expect_value(t, len(rr_fn.network_errors), 1)
 }
+
+@(test)
+test_load_scenario_file_toml_only_and_custom_cache_dir :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp, _ := os.temp_directory(alloc)
+	defer delete(tmp, alloc)
+	root := fmt.aprintf("%s/mimir-runner-toml-cache-%d", tmp, os.get_pid(), allocator = alloc)
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+	_ = os.remove_all(root)
+	testing.expect_value(t, os.make_directory_all(root), nil)
+
+	// 1. `.e2e.toml` file loads cleanly via `load_scenario_file`.
+	toml_path, _ := filepath.join({root, "smoke.e2e.toml"}, alloc)
+	defer delete(toml_path, alloc)
+	_ = os.write_entire_file(toml_path, transmute([]u8)string("name = \"smoke\"\n\n[[steps]]\naction = \"goto\"\nurl = \"/\"\n"))
+
+	sc_ok, msg_ok, err_ok := load_scenario_file(toml_path, alloc)
+	defer scenario_destroy(&sc_ok)
+	defer delete(msg_ok, alloc)
+	testing.expect_value(t, err_ok, Runner_Error.None)
+	testing.expect_value(t, sc_ok.name, "smoke")
+	testing.expect_value(t, len(sc_ok.steps), 1)
+
+	// 2. `.e2e.json` and `.json` scenario files are rejected with X9470 and exact migration hint!
+	for bad_name in ([?]string{"legacy.e2e.json", "legacy.json", "LEGACY.E2E.JSON"}) {
+		json_path, _ := filepath.join({root, bad_name}, alloc)
+		defer delete(json_path, alloc)
+		_ = os.write_entire_file(json_path, transmute([]u8)string(`[{"action":"goto","url":"/"}]`))
+
+		sc_bad, msg_bad, err_bad := load_scenario_file(json_path, alloc)
+		scenario_destroy(&sc_bad)
+		defer delete(msg_bad, alloc)
+		testing.expect_value(t, err_bad, Runner_Error.Parse_Error)
+		testing.expect(t, strings.contains(msg_bad, DIAG_X_DSL_PARSE))
+		testing.expect(
+			t,
+			strings.contains(
+				msg_bad,
+				"E2E scenario files must use '.e2e.toml' ('.e2e.json' files are no longer supported; inline JSON remains available via '--steps')",
+			),
+		)
+	}
+
+	// 3. Inline JSON steps remain 100% supported via `parse_scenario_json`.
+	sc_inline, msg_inline, err_inline := parse_scenario_json(`[{"action":"goto","url":"/"}]`, alloc)
+	defer scenario_destroy(&sc_inline)
+	defer delete(msg_inline, alloc)
+	testing.expect_value(t, err_inline, Runner_Error.None)
+	testing.expect_value(t, len(sc_inline.steps), 1)
+
+	// 4. `create_run_dir` honors custom `cache_dir = ".custom-cache"`, creates `<cache_dir>/.gitignore` ("*\n")
+	//    and `<cache_dir>/e2e/runs/<run_id>`, and does NOT create `.mimir`!
+	rid, rdir, cerr := create_run_dir(root, "", 5, alloc, ".custom-cache")
+	defer delete(rid, alloc)
+	defer delete(rdir, alloc)
+	testing.expect_value(t, cerr, Runner_Error.None)
+	testing.expect(t, strings.contains(rdir, "/.custom-cache/e2e/runs/"))
+	testing.expect(t, os.is_directory(rdir))
+
+	gi_path, _ := filepath.join({root, ".custom-cache", ".gitignore"}, alloc)
+	defer delete(gi_path, alloc)
+	gi_data, gi_err := os.read_entire_file(gi_path, alloc)
+	testing.expect_value(t, gi_err, nil)
+	defer delete(gi_data, alloc)
+	testing.expect_value(t, string(gi_data), "*\n")
+
+	mimir_dir, _ := filepath.join({root, ".mimir"}, alloc)
+	defer delete(mimir_dir, alloc)
+	testing.expect(t, !os.exists(mimir_dir), "custom cache_dir must not create .mimir/")
+}
+
+@(test)
+test_dsl_expect_style_and_no_overflow_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	valid_toml := `
+name = "style-and-overflow-dsl"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#card"
+prop = "display"
+value = "flex"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#card"
+prop = "font-family"
+contains = "sans-serif"
+
+[[steps]]
+action = "expect"
+assert = "no_overflow"
+
+[[steps]]
+action = "expect"
+assert = "no_overflow"
+selector = "#panel"
+axis = "both"
+`
+	sc, msg, err := parse_scenario_toml(valid_toml, alloc)
+	defer scenario_destroy(&sc)
+	defer delete(msg, alloc)
+	testing.expect_value(t, err, Runner_Error.None)
+	testing.expect_value(t, len(sc.steps), 4)
+	testing.expect_value(t, sc.steps[0].expect_kind, Expect_Kind.Style)
+	testing.expect_value(t, sc.steps[0].prop, "display")
+	testing.expect_value(t, sc.steps[0].value, "flex")
+	testing.expect_value(t, sc.steps[1].expect_kind, Expect_Kind.Style)
+	testing.expect_value(t, sc.steps[1].contains, "sans-serif")
+	testing.expect_value(t, sc.steps[2].expect_kind, Expect_Kind.No_Overflow)
+	testing.expect_value(t, sc.steps[3].expect_kind, Expect_Kind.No_Overflow)
+	testing.expect_value(t, sc.steps[3].axis, "both")
+
+	// JSON form works identically.
+	json_src := `[
+		{"action":"expect","assert":"style","selector":"#a","prop":"--brand","value":"#2563eb"},
+		{"action":"expect","assert":"no_overflow","selector":"#box","axis":"y"}
+	]`
+	sc_j, msg_j, err_j := parse_scenario_json(json_src, alloc)
+	defer scenario_destroy(&sc_j)
+	defer delete(msg_j, alloc)
+	testing.expect_value(t, err_j, Runner_Error.None)
+	testing.expect_value(t, sc_j.steps[0].expect_kind, Expect_Kind.Style)
+	testing.expect_value(t, sc_j.steps[1].expect_kind, Expect_Kind.No_Overflow)
+	testing.expect_value(t, sc_j.steps[1].axis, "y")
+
+	// Missing required fields for style rejected with X9473.
+	_, bm1, be1 := parse_scenario_json(`[{"action":"expect","assert":"style","selector":"#a","value":"flex"}]`, alloc)
+	defer delete(bm1, alloc)
+	testing.expect_value(t, be1, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(bm1, DIAG_X_DSL_VALIDATION))
+
+	_, bm2, be2 := parse_scenario_json(`[{"action":"expect","assert":"style","selector":"#a","prop":"display"}]`, alloc)
+	defer delete(bm2, alloc)
+	testing.expect_value(t, be2, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(bm2, DIAG_X_DSL_VALIDATION))
+
+	// Invalid axis for no_overflow rejected with X9473!
+	_, bm3, be3 := parse_scenario_json(`[{"action":"expect","assert":"no_overflow","axis":"diagonal"}]`, alloc)
+	defer delete(bm3, alloc)
+	testing.expect_value(t, be3, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(bm3, DIAG_X_DSL_VALIDATION))
+}
+
+@(private = "file")
+Style_Overflow_HTTP :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+style_overflow_http_proc :: proc(t: ^thread.Thread) {
+	srv := (^Style_Overflow_HTTP)(t.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
+		buf: [1024]u8
+		n, rerr := net.recv_tcp(sock, buf[:])
+		if rerr == nil && n > 0 {
+			req := string(buf[:n])
+			body := `<!doctype html><html><head><meta charset="utf-8"><style>
+				:root { --accent: #2563eb; }
+				body { margin: 0; font-family: system-ui, sans-serif; }
+				#card { display: flex; gap: 12px; color: rgb(17, 24, 39); }
+				#ok-box { width: 200px; height: 80px; overflow: hidden; }
+				#ov-box { width: 100px; height: 50px; overflow: hidden; }
+			</style></head><body>
+				<div id="card">Card</div>
+				<div id="ok-box">Fits cleanly</div>
+				<div id="ov-box"><div style="width:260px;height:140px;">Too large</div></div>
+				<button id="toggle-wide" type="button" onclick="document.getElementById('wide-child').style.width='2000px'">Widen</button>
+				<div id="wide-child" style="width:100px;height:10px;"></div>
+			</body></html>`
+			if strings.has_prefix(req, "GET /wide") {
+				body = `<!doctype html><html><body style="margin:0;"><div style="width:2000px;height:20px;">Wide</div></body></html>`
+			}
+			hdr := fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+				len(body),
+				allocator = context.allocator,
+			)
+			_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+			_, _ = net.send_tcp(sock, transmute([]u8)body)
+			delete(hdr, context.allocator)
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_e2e_expect_style_and_no_overflow :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+	srv := Style_Overflow_HTTP{listener = listener, port = ep.port}
+	th := thread.create(style_overflow_http_proc)
+	th.data = &srv
+	thread.start(th)
+	defer {
+		sync.atomic_store_explicit(&srv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(th)
+		thread.destroy(th)
+	}
+
+	br, detail, berr := driver.browser_launch(
+		bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto, startup_timeout_ms = 15_000},
+		alloc,
+	)
+	delete(detail, alloc)
+	testing.expect_value(t, berr, driver.Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	defer driver.browser_close(br)
+
+	tmp_dir, _ := os.make_directory_temp("", "mimir-runner-style-*", alloc)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	base_url := fmt.aprintf("http://127.0.0.1:%d", srv.port, allocator = alloc)
+	defer delete(base_url, alloc)
+
+	// 1. Passing style (exact, contains, --* custom prop) + no_overflow (document x, element both)!
+	pass_toml := `
+name = "style-overflow-pass"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#card"
+prop = "display"
+value = "flex"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#card"
+prop = "font-family"
+contains = "sans-serif"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#card"
+prop = "--accent"
+value = "#2563eb"
+
+[[steps]]
+action = "expect"
+assert = "no_overflow"
+
+[[steps]]
+action = "expect"
+assert = "no_overflow"
+selector = "#ok-box"
+axis = "both"
+`
+	sc1, m1, e1 := parse_scenario_toml(pass_toml, alloc)
+	defer scenario_destroy(&sc1)
+	defer delete(m1, alloc)
+	testing.expect_value(t, e1, Runner_Error.None)
+
+	rr1, rerr1 := run_scenario(
+		&sc1,
+		Run_Options{
+			artifacts_root_override       = tmp_dir,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr1)
+	testing.expectf(t, rerr1 == .None && rr1.passed, "expected pass, got code=%s detail=%s", rr1.error_code, rr1.error_detail)
+
+	// 2. Crisp X9474 failure on style mismatch (expected vs actual)!
+	fail_style_toml := `
+name = "style-fail"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#card"
+prop = "display"
+value = "grid"
+timeout_ms = 200
+`
+	sc2, m2, e2 := parse_scenario_toml(fail_style_toml, alloc)
+	defer scenario_destroy(&sc2)
+	defer delete(m2, alloc)
+	testing.expect_value(t, e2, Runner_Error.None)
+
+	rr2, rerr2 := run_scenario(
+		&sc2,
+		Run_Options{
+			artifacts_root_override       = tmp_dir,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr2)
+	testing.expect(t, rerr2 == .Step_Failed && !rr2.passed)
+	testing.expect_value(t, rr2.failed_step, 1)
+	testing.expect_value(t, rr2.steps[1].error_code, DIAG_X_EXPECT_FAILED)
+	testing.expect(t, strings.contains(rr2.steps[1].error_msg, `display="grid"`))
+	testing.expect(t, strings.contains(rr2.steps[1].error_msg, `got "flex"`))
+
+	// 3. Crisp X9474 failure on element no_overflow (axis=y) and document no_overflow (axis=x)!
+	fail_ov_el_toml := `
+name = "overflow-element-fail"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "no_overflow"
+selector = "#ov-box"
+axis = "y"
+timeout_ms = 200
+`
+	sc3, m3, e3 := parse_scenario_toml(fail_ov_el_toml, alloc)
+	defer scenario_destroy(&sc3)
+	defer delete(m3, alloc)
+	testing.expect_value(t, e3, Runner_Error.None)
+
+	rr3, rerr3 := run_scenario(
+		&sc3,
+		Run_Options{
+			artifacts_root_override       = tmp_dir,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr3)
+	testing.expect(t, rerr3 == .Step_Failed && !rr3.passed)
+	testing.expect_value(t, rr3.failed_step, 1)
+	testing.expect_value(t, rr3.steps[1].error_code, DIAG_X_EXPECT_FAILED)
+	testing.expect(t, strings.contains(rr3.steps[1].error_msg, "scrollHeight="))
+
+	fail_ov_doc_toml := `
+name = "overflow-doc-fail"
+
+[[steps]]
+action = "goto"
+url = "/wide"
+
+[[steps]]
+action = "expect"
+assert = "no_overflow"
+timeout_ms = 200
+`
+	sc4, m4, e4 := parse_scenario_toml(fail_ov_doc_toml, alloc)
+	defer scenario_destroy(&sc4)
+	defer delete(m4, alloc)
+	testing.expect_value(t, e4, Runner_Error.None)
+
+	rr4, rerr4 := run_scenario(
+		&sc4,
+		Run_Options{
+			artifacts_root_override       = tmp_dir,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr4)
+	testing.expect(t, rerr4 == .Step_Failed && !rr4.passed)
+	testing.expect_value(t, rr4.failed_step, 1)
+	testing.expect_value(t, rr4.steps[1].error_code, DIAG_X_EXPECT_FAILED)
+	testing.expect(t, strings.contains(rr4.steps[1].error_msg, "scrollWidth="))
+
+	// 4. RT-3 P0-1: `expect style` & `expect no_overflow` with `negate = true` MUST FAIL with X9474
+	//    on a missing selector (never flip missing-element to PASS!), while existing-element negation
+	//    and `expect visible` with `negate = true` on missing selector still PASS!
+	neg_missing_style_toml := `
+name = "negate-missing-style"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#missing"
+prop = "display"
+value = "flex"
+negate = true
+timeout_ms = 200
+`
+	sc5, m5, e5 := parse_scenario_toml(neg_missing_style_toml, alloc)
+	defer scenario_destroy(&sc5)
+	defer delete(m5, alloc)
+	testing.expect_value(t, e5, Runner_Error.None)
+
+	rr5, rerr5 := run_scenario(
+		&sc5,
+		Run_Options{
+			artifacts_root_override       = tmp_dir,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr5)
+	testing.expect(t, rerr5 == .Step_Failed && !rr5.passed)
+	testing.expect_value(t, rr5.failed_step, 1)
+	testing.expect_value(t, rr5.steps[1].error_code, DIAG_X_EXPECT_FAILED)
+	testing.expect(t, strings.contains(rr5.steps[1].error_msg, "not found"))
+
+	neg_missing_ov_toml := `
+name = "negate-missing-no-overflow"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "no_overflow"
+selector = "#missing"
+negate = true
+timeout_ms = 200
+`
+	sc6, m6, e6 := parse_scenario_toml(neg_missing_ov_toml, alloc)
+	defer scenario_destroy(&sc6)
+	defer delete(m6, alloc)
+	testing.expect_value(t, e6, Runner_Error.None)
+
+	rr6, rerr6 := run_scenario(
+		&sc6,
+		Run_Options{
+			artifacts_root_override       = tmp_dir,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr6)
+	testing.expect(t, rerr6 == .Step_Failed && !rr6.passed)
+	testing.expect_value(t, rr6.failed_step, 1)
+	testing.expect_value(t, rr6.steps[1].error_code, DIAG_X_EXPECT_FAILED)
+	testing.expect(t, strings.contains(rr6.steps[1].error_msg, "not found"))
+
+	// Present element with different style + negate=true PASSES; missing element + visible + negate=true PASSES!
+	neg_valid_toml := `
+name = "negate-valid-cases"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#card"
+prop = "display"
+value = "grid"
+negate = true
+timeout_ms = 500
+
+[[steps]]
+action = "expect"
+assert = "visible"
+selector = "#missing"
+negate = true
+timeout_ms = 500
+`
+	sc7, m7, e7 := parse_scenario_toml(neg_valid_toml, alloc)
+	defer scenario_destroy(&sc7)
+	defer delete(m7, alloc)
+	testing.expect_value(t, e7, Runner_Error.None)
+
+	rr7, rerr7 := run_scenario(
+		&sc7,
+		Run_Options{
+			artifacts_root_override       = tmp_dir,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr7)
+	testing.expectf(t, rerr7 == .None && rr7.passed, "expected valid negated expects to pass, got code=%s detail=%s", rr7.error_code, rr7.error_detail)
+}

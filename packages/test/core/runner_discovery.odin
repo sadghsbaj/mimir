@@ -2,11 +2,15 @@
 package test_core
 
 import "base:intrinsics"
+import "core:c"
+import "core:crypto"
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
+import "core:sys/posix"
 import "mimir:arena"
 import json "../../json"
 
@@ -262,13 +266,27 @@ create_run_sandbox :: proc(
 	base_dir := ""
 	used_fallback := false
 
-	if len(effective_cache) > 0 && _ensure_cache_dir_gitignore(effective_cache, alloc) {
-		cand, cok := _join_path_alloc(effective_cache, "test", alloc)
-		if cok {
-			if _ensure_writable_dir(cand, alloc) {
-				base_dir = cand
-			} else {
-				delete(cand, alloc)
+	if len(effective_cache) > 0 {
+		// Fail closed if `effective_cache` escapes `project_root` via symlink or contains an escaping/dangling symlink.
+		if len(project_root) > 0 {
+			if !_rd_is_confined_in_root(project_root, effective_cache, alloc) {
+				return {}, false
+			}
+		} else if _rd_has_escaping_or_dangling_symlink(effective_cache, alloc) {
+			return {}, false
+		}
+		if _ensure_cache_dir_gitignore(effective_cache, alloc) {
+			cand, cok := _join_path_alloc(effective_cache, "test", alloc)
+			if cok {
+				if !_rd_is_confined_in_root(effective_cache, cand, alloc) {
+					delete(cand, alloc)
+					return {}, false
+				}
+				if _ensure_writable_dir(cand, alloc) {
+					base_dir = cand
+				} else {
+					delete(cand, alloc)
+				}
 			}
 		}
 	}
@@ -292,11 +310,9 @@ create_run_sandbox :: proc(
 		if !cok {
 			return {}, false
 		}
-		if !os.is_directory(cand) {
-			if mk_err := os.make_directory_all(cand, os.perm(0o700)); mk_err != nil && !os.is_directory(cand) {
-				delete(cand, alloc)
-				return {}, false
-			}
+		if !_rd_mkdir_all_concurrent(cand, os.perm(0o700)) {
+			delete(cand, alloc)
+			return {}, false
 		}
 		_ = os.chmod(cand, os.perm(0o700))
 		if !_dir_is_writable(cand, alloc) {
@@ -321,7 +337,7 @@ create_run_sandbox :: proc(
 		return {}, false
 	}
 
-	if mk_err := os.make_directory_all(run_dir); mk_err != nil && !os.is_directory(run_dir) {
+	if !_rd_mkdir_all_concurrent(run_dir) {
 		delete(run_dir, alloc)
 		delete(base_dir, alloc)
 		return {}, false
@@ -457,11 +473,236 @@ _parse_sandbox_dir_pid :: proc(name: string) -> (pid: i64, ok: bool) {
 }
 
 @(private = "file", require_results)
-_ensure_writable_dir :: proc(dir: string, alloc: mem.Allocator) -> bool {
-	if !os.is_directory(dir) {
-		if err := os.make_directory_all(dir); err != nil && !os.is_directory(dir) {
+_rd_mkdir_all_concurrent :: proc(dir: string, perm: os.Permissions = os.Permissions_Default_Directory) -> bool {
+	if len(dir) == 0 {
+		return false
+	}
+	if os.is_directory(dir) {
+		return true
+	}
+	attempts := 8
+	for i in 0 ..< len(dir) {
+		if dir[i] == '/' || dir[i] == '\\' {
+			attempts += 1
+		}
+	}
+	for _ in 0 ..< attempts {
+		err := os.make_directory_all(dir, perm)
+		if err == nil || os.is_directory(dir) {
+			return true
+		}
+		if err != .Exist {
 			return false
 		}
+		if os.exists(dir) && !os.is_directory(dir) {
+			return false
+		}
+	}
+	return os.is_directory(dir)
+}
+
+@(private = "file", require_results)
+_rd_resolve_realpath :: proc(p: string, alloc: mem.Allocator) -> (string, bool) {
+	pc, err := strings.clone_to_cstring(p, alloc)
+	if err != .None {
+		return "", false
+	}
+	defer delete(pc, alloc)
+	buf: [4096]u8
+	res := posix.realpath(pc, &buf[0])
+	if res == nil {
+		return "", false
+	}
+	cloned, cerr := strings.clone(string(res), alloc)
+	return cloned, cerr == .None
+}
+
+@(private = "file", require_results)
+_rd_is_symlink_lstat :: proc(p: string, alloc: mem.Allocator) -> bool {
+	pc, err := strings.clone_to_cstring(p, alloc)
+	if err != .None {
+		return false
+	}
+	defer delete(pc, alloc)
+	st: posix.stat_t
+	if posix.lstat(pc, &st) != .OK {
+		return false
+	}
+	return posix.S_ISLNK(st.st_mode)
+}
+
+@(private = "file", require_results)
+_rd_is_strictly_within :: proc "contextless" (cand, root: string) -> bool {
+	if len(root) == 0 || len(cand) <= len(root) {
+		return false
+	}
+	if root == "/" {
+		return cand[0] == '/' && len(cand) > 1
+	}
+	return cand[:len(root)] == root && cand[len(root)] == '/'
+}
+
+@(private = "file", require_results)
+_rd_is_within_or_eq :: proc "contextless" (cand, root: string) -> bool {
+	return cand == root || _rd_is_strictly_within(cand, root)
+}
+
+@(private = "file", require_results)
+_rd_lexical_abs_clean :: proc(p: string, alloc: mem.Allocator) -> (string, bool) {
+	if filepath.is_abs(p) {
+		cl, err := filepath.clean(p, alloc)
+		return cl, err == .None
+	}
+	cwd, cerr := os.get_working_directory(alloc)
+	if cerr != nil {
+		return "", false
+	}
+	defer delete(cwd, alloc)
+	joined, jerr := filepath.join({cwd, p}, alloc)
+	if jerr != .None {
+		return "", false
+	}
+	defer delete(joined, alloc)
+	cl, cl_err := filepath.clean(joined, alloc)
+	return cl, cl_err == .None
+}
+
+@(private = "file", require_results)
+_rd_is_confined_in_root :: proc(root: string, candidate: string, alloc: mem.Allocator) -> bool {
+	if len(root) == 0 || len(candidate) == 0 {
+		return false
+	}
+	lex_root, lr_ok := _rd_lexical_abs_clean(root, alloc)
+	if !lr_ok {
+		return false
+	}
+	defer delete(lex_root, alloc)
+
+	canon_root := lex_root
+	owns_canon := false
+	if rp, ok := _rd_resolve_realpath(lex_root, alloc); ok {
+		canon_root = rp
+		owns_canon = true
+	}
+	defer if owns_canon {
+		delete(canon_root, alloc)
+	}
+
+	joined := candidate
+	owns_joined := false
+	if !filepath.is_abs(candidate) {
+		j, jerr := filepath.join({canon_root, candidate}, alloc)
+		if jerr != .None {
+			return false
+		}
+		joined = j
+		owns_joined = true
+	}
+	defer if owns_joined {
+		delete(joined, alloc)
+	}
+
+	lex_cand, lc_ok := _rd_lexical_abs_clean(joined, alloc)
+	if !lc_ok {
+		return false
+	}
+	defer delete(lex_cand, alloc)
+
+	if !_rd_is_strictly_within(lex_cand, canon_root) {
+		if _rd_is_strictly_within(lex_cand, lex_root) {
+			suffix := lex_cand[len(lex_root):]
+			rewritten, rw_err := strings.concatenate({canon_root, suffix}, alloc)
+			if rw_err != .None {
+				return false
+			}
+			delete(lex_cand, alloc)
+			lex_cand = rewritten
+		} else {
+			return false
+		}
+	}
+
+	if _rd_is_symlink_lstat(lex_cand, alloc) {
+		rp, ok := _rd_resolve_realpath(lex_cand, alloc)
+		if !ok {
+			return false
+		}
+		defer delete(rp, alloc)
+		return _rd_is_strictly_within(rp, canon_root)
+	}
+
+	if rp, ok := _rd_resolve_realpath(lex_cand, alloc); ok {
+		defer delete(rp, alloc)
+		return _rd_is_strictly_within(rp, canon_root)
+	}
+
+	probe := lex_cand
+	for len(probe) > len(canon_root) {
+		parent := filepath.dir(probe)
+		if parent == probe || len(parent) == 0 || !_rd_is_strictly_within(parent, canon_root) {
+			break
+		}
+		if _rd_is_symlink_lstat(parent, alloc) {
+			rp, ok := _rd_resolve_realpath(parent, alloc)
+			if !ok {
+				return false
+			}
+			within := _rd_is_within_or_eq(rp, canon_root)
+			delete(rp, alloc)
+			return within
+		}
+		if rp, ok := _rd_resolve_realpath(parent, alloc); ok {
+			within := !owns_canon || _rd_is_within_or_eq(rp, canon_root)
+			delete(rp, alloc)
+			return within
+		}
+		probe = parent
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_rd_has_escaping_or_dangling_symlink :: proc(path: string, alloc: mem.Allocator) -> bool {
+	if len(path) == 0 {
+		return true
+	}
+	cur, ok := _rd_lexical_abs_clean(path, alloc)
+	if !ok {
+		return true
+	}
+	defer delete(cur, alloc)
+
+	probe := cur
+	for len(probe) > 1 {
+		if _rd_is_symlink_lstat(probe, alloc) {
+			rp, rok := _rd_resolve_realpath(probe, alloc)
+			if !rok {
+				return true
+			}
+			defer delete(rp, alloc)
+			parent := filepath.dir(probe)
+			prp, pok := _rd_resolve_realpath(parent, alloc)
+			if !pok {
+				return true
+			}
+			defer delete(prp, alloc)
+			if !_rd_is_within_or_eq(rp, prp) {
+				return true
+			}
+		}
+		parent := filepath.dir(probe)
+		if parent == probe || len(parent) == 0 {
+			break
+		}
+		probe = parent
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ensure_writable_dir :: proc(dir: string, alloc: mem.Allocator) -> bool {
+	if !_rd_mkdir_all_concurrent(dir) {
+		return false
 	}
 	return _dir_is_writable(dir, alloc)
 }
@@ -477,14 +718,77 @@ _ensure_cache_dir_gitignore :: proc(cache_dir: string, alloc: mem.Allocator) -> 
 	}
 	defer delete(gi_path, alloc)
 
-	if !os.exists(gi_path) {
-		if werr := os.write_entire_file(gi_path, "*\n"); werr != nil {
-			if !os.exists(gi_path) {
-				return false
-			}
-		}
+	if os.exists(gi_path) {
+		return true
 	}
-	return true
+
+	payload := transmute([]u8)string("*\n")
+	pid := os.get_pid()
+	for _ in 0 ..< 8 {
+		rnd: [8]u8
+		crypto.rand_bytes(rnd[:])
+		tag := u64(rnd[0]) | (u64(rnd[1]) << 8) | (u64(rnd[2]) << 16) | (u64(rnd[3]) << 24) |
+			(u64(rnd[4]) << 32) | (u64(rnd[5]) << 40) | (u64(rnd[6]) << 48) | (u64(rnd[7]) << 56)
+
+		tmp_path := fmt.aprintf("%s.tmp.%d.%016x", gi_path, pid, tag, allocator = alloc)
+		tmp_c, tcerr := strings.clone_to_cstring(tmp_path, alloc)
+		if tcerr != .None {
+			delete(tmp_path, alloc)
+			return false
+		}
+
+		fd := posix.open(
+			tmp_c,
+			{.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC},
+			{.IRUSR, .IWUSR, .IRGRP, .IROTH},
+		)
+		if fd < 0 {
+			eno := posix.errno()
+			delete(tmp_c, alloc)
+			delete(tmp_path, alloc)
+			if eno == .EEXIST {
+				continue
+			}
+			return os.exists(gi_path)
+		}
+
+		off := 0
+		write_ok := true
+		for off < len(payload) {
+			rem := len(payload) - off
+			n := posix.write(fd, &payload[off], c.size_t(rem))
+			if n < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				write_ok = false
+				break
+			}
+			if n == 0 {
+				write_ok = false
+				break
+			}
+			off += int(n)
+		}
+		close_ok := posix.close(fd) == .OK
+		if !write_ok || !close_ok {
+			_ = posix.unlink(tmp_c)
+			delete(tmp_c, alloc)
+			delete(tmp_path, alloc)
+			return os.exists(gi_path)
+		}
+
+		if rerr := os.rename(tmp_path, gi_path); rerr != nil {
+			_ = posix.unlink(tmp_c)
+			delete(tmp_c, alloc)
+			delete(tmp_path, alloc)
+			return os.exists(gi_path)
+		}
+		delete(tmp_c, alloc)
+		delete(tmp_path, alloc)
+		return true
+	}
+	return os.exists(gi_path)
 }
 
 @(private = "file", require_results)

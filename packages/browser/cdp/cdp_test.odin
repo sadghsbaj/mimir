@@ -624,3 +624,286 @@ test_session_telemetry_monotonic_seq_and_ring_wraparound :: proc(t: ^testing.T) 
 	testing.expect_value(t, delta_n[6].status, i64(500))
 	testing.expect_value(t, delta_n[11].seq, u64(NETWORK_RING_CAP + 10))
 }
+
+@(test)
+test_stylesheet_registry_add_remove_nav_clear_and_cap :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	c := Client{
+		allocator        = alloc,
+		sessions         = make(map[string]^Session_Telemetry, 4, alloc),
+		removed_sessions = make(map[string]struct{}, 4, alloc),
+	}
+	defer {
+		for k, tel in c.sessions {
+			delete(k, alloc)
+			session_telemetry_destroy(tel)
+		}
+		delete(c.sessions)
+		for k in c.removed_sessions {
+			delete(k, alloc)
+		}
+		delete(c.removed_sessions)
+	}
+
+	a: arena.Arena
+	testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil)
+	defer arena.destroy(&a)
+
+	emit_event :: proc(c: ^Client, sid, method, params_json: string, a: ^arena.Arena) {
+		arena.reset(a)
+		sf := source.Source_File{text = params_json}
+		pr := json.parse(a, &sf, nil, CDP_JSON_PARSE_OPTIONS)
+		if !pr.has_errors && pr.doc != nil && pr.doc.has_root {
+			if obj, ok := json.value_object(&pr.doc.root); ok {
+				handle_cdp_event(c, sid, method, obj)
+			}
+		}
+	}
+
+	main_sid := "main-sess"
+	oopif_sid := "oopif-sess"
+	session_telemetry_register(&c, main_sid)
+	session_telemetry_register(&c, oopif_sid)
+
+	// 1. Add external + inline stylesheets on main session & separate sheet on OOPIF session.
+	emit_event(
+		&c,
+		main_sid,
+		"CSS.styleSheetAdded",
+		`{"header":{"styleSheetId":"ss-1","sourceURL":"http://127.0.0.1:5173/assets/styles.css","origin":"regular","title":"Main","startLine":0,"startColumn":0,"isInline":false}}`,
+		&a,
+	)
+	emit_event(
+		&c,
+		main_sid,
+		"CSS.styleSheetAdded",
+		`{"header":{"styleSheetId":"ss-inline","sourceURL":"","origin":"regular","title":"","startLine":6,"startColumn":7,"isInline":true}}`,
+		&a,
+	)
+	emit_event(
+		&c,
+		oopif_sid,
+		"CSS.styleSheetAdded",
+		`{"header":{"styleSheetId":"ss-oopif","sourceURL":"http://localhost:9000/widget.css","origin":"regular","title":"","startLine":0,"startColumn":0,"isInline":false}}`,
+		&a,
+	)
+
+	m1, ok1 := session_stylesheet_lookup(&c, main_sid, "ss-1", alloc)
+	defer style_sheet_meta_destroy(&m1, alloc)
+	testing.expect(t, ok1)
+	testing.expect_value(t, m1.source_url, "http://127.0.0.1:5173/assets/styles.css")
+	testing.expect_value(t, m1.origin, "regular")
+	testing.expect_value(t, m1.title, "Main")
+	testing.expect(t, !m1.is_inline)
+
+	m2, ok2 := session_stylesheet_lookup(&c, main_sid, "ss-inline", alloc)
+	defer style_sheet_meta_destroy(&m2, alloc)
+	testing.expect(t, ok2)
+	testing.expect(t, m2.is_inline)
+	testing.expect_value(t, m2.start_line, i64(6))
+	testing.expect_value(t, m2.start_column, i64(7))
+
+	// Session isolation: OOPIF sheet is NOT visible on main session and vice versa.
+	_, cross_ok := session_stylesheet_lookup(&c, main_sid, "ss-oopif", alloc)
+	testing.expect(t, !cross_ok)
+	m_oo, ok_oo := session_stylesheet_lookup(&c, oopif_sid, "ss-oopif", alloc)
+	defer style_sheet_meta_destroy(&m_oo, alloc)
+	testing.expect(t, ok_oo)
+	testing.expect_value(t, m_oo.source_url, "http://localhost:9000/widget.css")
+
+	// 2. CSS.styleSheetRemoved removes only that stylesheet.
+	emit_event(&c, main_sid, "CSS.styleSheetRemoved", `{"styleSheetId":"ss-1"}`, &a)
+	_, after_rem := session_stylesheet_lookup(&c, main_sid, "ss-1", alloc)
+	testing.expect(t, !after_rem)
+	m2_still, ok2_still := session_stylesheet_lookup(&c, main_sid, "ss-inline", alloc)
+	style_sheet_meta_destroy(&m2_still, alloc)
+	testing.expect(t, ok2_still)
+
+	// 3. Subframe Page.frameNavigated (has non-empty parentId) MUST NOT clear main frame's stylesheets!
+	emit_event(
+		&c,
+		main_sid,
+		"Page.frameNavigated",
+		`{"frame":{"id":"sub-1","parentId":"root-1","url":"http://127.0.0.1/iframe"}}`,
+		&a,
+	)
+	m2_sub, ok2_sub := session_stylesheet_lookup(&c, main_sid, "ss-inline", alloc)
+	style_sheet_meta_destroy(&m2_sub, alloc)
+	testing.expect(t, ok2_sub)
+
+	// 4. Main-frame Page.frameNavigated (no parentId) clears main session stylesheets (not OOPIF's!).
+	emit_event(
+		&c,
+		main_sid,
+		"Page.frameNavigated",
+		`{"frame":{"id":"root-1","url":"http://127.0.0.1/next"}}`,
+		&a,
+	)
+	_, after_nav := session_stylesheet_lookup(&c, main_sid, "ss-inline", alloc)
+	testing.expect(t, !after_nav)
+	m_oo_still, ok_oo_still := session_stylesheet_lookup(&c, oopif_sid, "ss-oopif", alloc)
+	style_sheet_meta_destroy(&m_oo_still, alloc)
+	testing.expect(t, ok_oo_still)
+
+	// 5. Bounded cap (STYLESHEET_MAP_CAP = 512): inserting 600 stylesheets stays strictly <= 512 without leaks.
+	for i in 0 ..< STYLESHEET_MAP_CAP + 88 {
+		p := fmt.aprintf(
+			`{{"header":{{"styleSheetId":"cap-%d","sourceURL":"http://127.0.0.1/s%d.css","origin":"regular","title":"","startLine":0,"startColumn":0,"isInline":false}}}}`,
+			i,
+			i,
+			allocator = alloc,
+		)
+		emit_event(&c, main_sid, "CSS.styleSheetAdded", p, &a)
+		delete(p, alloc)
+	}
+	tel := c.sessions[main_sid]
+	testing.expect(t, tel != nil && len(tel.style_sheets) <= STYLESHEET_MAP_CAP)
+	last_id := fmt.aprintf("cap-%d", STYLESHEET_MAP_CAP + 87, allocator = alloc)
+	defer delete(last_id, alloc)
+	m_last, ok_last := session_stylesheet_lookup(&c, main_sid, last_id, alloc)
+	style_sheet_meta_destroy(&m_last, alloc)
+	testing.expect(t, ok_last)
+
+	// 6. RT-3 P1-7: Inline `<style>` with `hasSourceURL: true` preserves `has_source_url` for Vite/Svelte resolution.
+	emit_event(
+		&c,
+		main_sid,
+		"CSS.styleSheetAdded",
+		`{"header":{"styleSheetId":"ss-vite","sourceURL":"http://localhost:5173/src/TaskForm.svelte?svelte&type=style&lang.css","origin":"regular","title":"","startLine":0,"startColumn":0,"isInline":true,"hasSourceURL":true}}`,
+		&a,
+	)
+	m_vite, ok_vite := session_stylesheet_lookup(&c, main_sid, "ss-vite", alloc)
+	defer style_sheet_meta_destroy(&m_vite, alloc)
+	testing.expect(t, ok_vite)
+	testing.expect(t, m_vite.is_inline)
+	testing.expect(t, m_vite.has_source_url)
+	testing.expect(t, strings.contains(m_vite.source_url, "TaskForm.svelte"))
+}
+
+@(test)
+test_oopif_inflight_eviction_and_subframe_lifecycle_isolation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	c := Client{
+		allocator        = alloc,
+		sessions         = make(map[string]^Session_Telemetry, 4, alloc),
+		removed_sessions = make(map[string]struct{}, 4, alloc),
+		child_frames     = make(map[string]Child_Frame_Session, 4, alloc),
+	}
+	defer {
+		for k, tel in c.sessions {
+			delete(k, alloc)
+			session_telemetry_destroy(tel)
+		}
+		delete(c.sessions)
+		for k in c.removed_sessions {
+			delete(k, alloc)
+		}
+		delete(c.removed_sessions)
+		for k, cf in c.child_frames {
+			delete(k, alloc)
+			delete(cf.parent_session_id, alloc)
+			delete(cf.session_id, alloc)
+			delete(cf.target_id, alloc)
+			delete(cf.url, alloc)
+			delete(cf.title, alloc)
+		}
+		delete(c.child_frames)
+	}
+
+	a: arena.Arena
+	testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil)
+	defer arena.destroy(&a)
+
+	emit_event :: proc(c: ^Client, sid, method, params_json: string, a: ^arena.Arena) {
+		arena.reset(a)
+		sf := source.Source_File{text = params_json}
+		pr := json.parse(a, &sf, nil, CDP_JSON_PARSE_OPTIONS)
+		if !pr.has_errors && pr.doc != nil && pr.doc.has_root {
+			if obj, ok := json.value_object(&pr.doc.root); ok {
+				handle_cdp_event(c, sid, method, obj)
+			}
+		}
+	}
+
+	sid := "main-1"
+	session_telemetry_register(&c, sid)
+
+	// Record main frame ID via Page.frameNavigated.
+	emit_event(&c, sid, "Page.frameNavigated", `{"frame":{"id":"MAIN-F","url":"http://127.0.0.1/"}}`, &a)
+
+	// 1. Subframe `Page.lifecycleEvent` `networkIdle` MUST NOT mark main session idle prematurely!
+	emit_event(&c, sid, "Page.lifecycleEvent", `{"frameId":"SUB-OOPIF","name":"networkIdle"}`, &a)
+	_, _, _, life1 := session_nav_state(&c, sid)
+	testing.expect(t, !life1)
+
+	// 2. Cross-site OOPIF Document request enters inflight, then Target.attachedToTarget evicts it!
+	emit_event(
+		&c,
+		sid,
+		"Network.requestWillBeSent",
+		`{"requestId":"oopif-doc-1","type":"Document","frameId":"SUB-OOPIF","request":{"url":"http://localhost/oopif","method":"GET"}}`,
+		&a,
+	)
+	// Also start a real main-frame XHR that MUST remain inflight!
+	emit_event(
+		&c,
+		sid,
+		"Network.requestWillBeSent",
+		`{"requestId":"main-xhr-1","type":"Fetch","frameId":"MAIN-F","request":{"url":"http://127.0.0.1/api","method":"GET"}}`,
+		&a,
+	)
+	testing.expect_value(t, c.sessions[sid].inflight_count, i64(2))
+
+	emit_event(
+		&c,
+		sid,
+		"Target.attachedToTarget",
+		`{"sessionId":"child-sid-1","targetInfo":{"targetId":"SUB-OOPIF","type":"iframe","url":"http://localhost/oopif","title":""}}`,
+		&a,
+	)
+	// OOPIF doc evicted, main XHR preserved!
+	testing.expect_value(t, c.sessions[sid].inflight_count, i64(1))
+	testing.expect(t, !session_is_network_idle(&c, sid, 0))
+
+	// 3. Re-navigating the already-attached OOPIF MUST NOT strand another inflight entry on parent session!
+	emit_event(
+		&c,
+		sid,
+		"Network.requestWillBeSent",
+		`{"requestId":"oopif-doc-2","type":"Document","frameId":"SUB-OOPIF","request":{"url":"http://localhost/oopif?v=2","method":"GET"}}`,
+		&a,
+	)
+	testing.expect_value(t, c.sessions[sid].inflight_count, i64(1))
+
+	// 4. Page.loadEventFired preserves active Fetch while clearing completed Document requests.
+	emit_event(
+		&c,
+		sid,
+		"Network.requestWillBeSent",
+		`{"requestId":"main-doc-1","type":"Document","frameId":"MAIN-F","request":{"url":"http://127.0.0.1/","method":"GET"}}`,
+		&a,
+	)
+	emit_event(&c, sid, "Network.responseReceived", `{"requestId":"main-doc-1","response":{"status":200}}`, &a)
+	testing.expect_value(t, c.sessions[sid].inflight_count, i64(2))
+	emit_event(&c, sid, "Page.loadEventFired", `{"timestamp":10}`, &a)
+	testing.expect_value(t, c.sessions[sid].inflight_count, i64(1))
+
+	// 5. Completing the main-frame Fetch brings inflight_count to 0 -> network idle!
+	emit_event(&c, sid, "Network.loadingFinished", `{"requestId":"main-xhr-1"}`, &a)
+	testing.expect_value(t, c.sessions[sid].inflight_count, i64(0))
+	testing.expect(t, session_is_network_idle(&c, sid, 0))
+
+	// 6. Main-frame Page.lifecycleEvent networkIdle DOES set lifecycle_network_idle!
+	emit_event(&c, sid, "Page.lifecycleEvent", `{"frameId":"MAIN-F","name":"networkIdle"}`, &a)
+	_, _, _, life2 := session_nav_state(&c, sid)
+	testing.expect(t, life2)
+
+	// Drain queued Child_Frame_Attach async event cleanly (no async_thread in this unit test).
+	for i in 0 ..< c.async_count {
+		idx := (c.async_head + i) % ASYNC_QUEUE_CAP
+		async_event_destroy(&c.async_ring[idx])
+	}
+	c.async_count = 0
+}

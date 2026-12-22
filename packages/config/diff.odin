@@ -971,6 +971,8 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 			return `["src/**"]`, true
 		case "ignore":
 			return `[".git/**", "node_modules/**", "dist/**", "build/**"]`, true
+		case "cache_dir":
+			return `".mimir/cache"`, true
 		case "respect_gitignore":
 			return "true", true
 		case "threads":
@@ -1033,8 +1035,6 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 		}
 	case "map":
 		switch key {
-		case "cache_dir":
-			return `".mimir/cache"`, true
 		case "include_locals":
 			return "false", true
 		case "max_file_size":
@@ -1104,17 +1104,21 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 		case "dir":
 			return `"tests/e2e"`, true
 		case "pattern":
-			return `["**/*.e2e.toml", "**/*.e2e.json"]`, true
+			return `["**/*.e2e.toml"]`, true
 		case "url":
 			return `"http://127.0.0.1:5173"`, true
 		case "start_command":
 			return "[]", true
 		case "ready_path":
 			return `"/"`, true
+		case "ready_contains":
+			return `""`, true
+		case "ready_url_pattern":
+			return `""`, true
 		case "ready_timeout_ms":
 			return "30000", true
 		case "reuse_existing_server":
-			return "true", true
+			return "false", true
 		case "browser":
 			return `""`, true
 		case "headless":

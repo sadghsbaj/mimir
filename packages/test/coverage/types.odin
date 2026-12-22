@@ -62,7 +62,7 @@ Uncovered_Function :: struct {
 	end_line: u32,
 }
 
-// 0-hit exported symbol joined from `.mimir/cache/index.v1.sqlite`.
+// 0-hit exported symbol joined from `<cache_dir>/map/index.v1.sqlite` (default `.mimir/cache/map/index.v1.sqlite`).
 Uncovered_Export :: struct {
 	qualname:   string,
 	kind:       string,

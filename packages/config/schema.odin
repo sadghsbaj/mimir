@@ -42,7 +42,7 @@ Section_Spec :: struct {
 
 @(private = "file")
 @(rodata)
-WORKSPACE_FIELDS := [4]Field_Spec{
+WORKSPACE_FIELDS := [5]Field_Spec{
 	{
 		name     = "include",
 		kind     = .Glob_Array,
@@ -54,6 +54,12 @@ WORKSPACE_FIELDS := [4]Field_Spec{
 		kind     = .Glob_Array,
 		required = true,
 		desc     = "glob patterns of paths to exclude",
+	},
+	{
+		name     = "cache_dir",
+		kind     = .String,
+		required = false,
+		desc     = `cache dir (def ".mimir/cache")`,
 	},
 	{
 		name     = "respect_gitignore",
@@ -285,13 +291,7 @@ LINT_FIELDS := [8]Field_Spec{
 
 @(private = "file")
 @(rodata)
-MAP_FIELDS := [5]Field_Spec{
-	{
-		name     = "cache_dir",
-		kind     = .String,
-		required = false,
-		desc     = `relative cache dir (default ".mimir/cache")`,
-	},
+MAP_FIELDS := [4]Field_Spec{
 	{
 		name     = "include_locals",
 		kind     = .Bool,
@@ -503,7 +503,7 @@ TEST_FUZZ_FIELDS := [7]Field_Spec{
 }
 
 @(private = "file")
-TEST_E2E_FIELDS := [23]Field_Spec{
+TEST_E2E_FIELDS := [25]Field_Spec{
 	{
 		name      = "dir",
 		kind      = .String,
@@ -515,27 +515,39 @@ TEST_E2E_FIELDS := [23]Field_Spec{
 		name     = "pattern",
 		kind     = .Glob_Array,
 		required = false,
-		desc     = `spec globs (def *.e2e.toml/json)`,
+		desc     = `spec globs (def *.e2e.toml)`,
 	},
 	{
 		name      = "url",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `base URL (def "http://127.0.0.1:5173")`,
+		desc      = `URL|"auto"|...:{port} (def "http://127.0.0.1:5173")`,
 	},
 	{
 		name     = "start_command",
 		kind     = .String_Array,
 		required = false,
-		desc     = "app server argv (def [])",
+		desc     = "server argv (def [])",
 	},
 	{
 		name      = "ready_path",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `readiness path (def "/")`,
+		desc      = `ready path (def "/")`,
+	},
+	{
+		name     = "ready_contains",
+		kind     = .String,
+		required = false,
+		desc     = `ready body substr (def "")`,
+	},
+	{
+		name     = "ready_url_pattern",
+		kind     = .String,
+		required = false,
+		desc     = `server URL regex (def "")`,
 	},
 	{
 		name      = "ready_timeout_ms",
@@ -544,39 +556,39 @@ TEST_E2E_FIELDS := [23]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_READY_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_READY_TIMEOUT_MS,
-		desc      = "readiness wait ms (def 30000)",
+		desc      = "ready wait ms (def 30000)",
 	},
 	{
 		name     = "reuse_existing_server",
 		kind     = .Bool,
 		required = false,
-		desc     = "reuse running server (def true)",
+		desc     = "reuse server (def false)",
 	},
 	{
 		name     = "browser",
 		kind     = .String,
 		required = false,
-		desc     = `Chrome path (def "" = auto)`,
+		desc     = `Chrome path (def ""=auto)`,
 	},
 	{
 		name     = "headless",
 		kind     = .Bool,
 		required = false,
-		desc     = "headless mode (def true)",
+		desc     = "headless (def true)",
 	},
 	{
 		name     = "no_sandbox",
 		kind     = .Enum,
 		required = false,
 		allowed  = TEST_E2E_NO_SANDBOX_VALUES[:],
-		desc     = `sandbox policy (def "auto")`,
+		desc     = `sandbox (def "auto")`,
 	},
 	{
 		name      = "viewport",
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `desktop|laptop|tablet|mobile|WxH (def "1280x720")`,
+		desc      = `preset|WxH (def "1280x720")`,
 	},
 	{
 		name      = "testid_attr",
@@ -592,7 +604,7 @@ TEST_E2E_FIELDS := [23]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_ACTION_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_ACTION_TIMEOUT_MS,
-		desc      = "action timeout ms (def 5000)",
+		desc      = "action ms (def 5000)",
 	},
 	{
 		name      = "expect_timeout_ms",
@@ -601,7 +613,7 @@ TEST_E2E_FIELDS := [23]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_EXPECT_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_EXPECT_TIMEOUT_MS,
-		desc      = "expect timeout ms (def 5000)",
+		desc      = "expect ms (def 5000)",
 	},
 	{
 		name      = "navigation_timeout_ms",
@@ -610,7 +622,7 @@ TEST_E2E_FIELDS := [23]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_NAVIGATION_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS,
-		desc      = "navigation timeout ms (def 30000)",
+		desc      = "nav ms (def 30000)",
 	},
 	{
 		name      = "launch_timeout_ms",
@@ -619,31 +631,31 @@ TEST_E2E_FIELDS := [23]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_LAUNCH_TIMEOUT_MS,
 		max_val   = MAX_TEST_E2E_LAUNCH_TIMEOUT_MS,
-		desc      = "Chrome launch timeout ms (def 15000)",
+		desc      = "launch ms (def 15000)",
 	},
 	{
 		name     = "fail_on_console_error",
 		kind     = .Bool,
 		required = false,
-		desc     = "fail on console.error/pageerror (def true)",
+		desc     = "fail console.error (def true)",
 	},
 	{
 		name     = "fail_on_network_error",
 		kind     = .Bool,
 		required = false,
-		desc     = "fail on 4xx/5xx/failed HTTP (def false)",
+		desc     = "fail 4xx/5xx HTTP (def false)",
 	},
 	{
 		name     = "ignore_console_errors",
 		kind     = .String_Array,
 		required = false,
-		desc     = "ignored console error patterns (def [])",
+		desc     = "ignored console pats (def [])",
 	},
 	{
 		name     = "ignore_network_urls",
 		kind     = .String_Array,
 		required = false,
-		desc     = "ignored network error URL patterns (def [])",
+		desc     = "ignored network pats (def [])",
 	},
 	{
 		name     = "screenshot_on_failure",

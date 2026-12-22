@@ -6,6 +6,7 @@ import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:strconv"
+import "core:strings"
 import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
@@ -375,6 +376,26 @@ _run_lint_with_config :: proc(
 	}
 
 	// 6. Execute unified parallel lint workspace pipeline.
+	// Always prune [workspace].cache_dir (even when `respect_gitignore = false`) by appending
+	// an escaped `<cache_rel>/**` glob to the ignore list forwarded to `unused` / `arch`.
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+	cache_glob, cache_glob_ok := _lint_cache_dir_ignore_glob(cache_rel, allocator)
+	defer if cache_glob_ok {
+		delete(cache_glob, allocator)
+	}
+	eff_ignore_buf, ei_err := make([dynamic]string, 0, len(cfg.workspace.ignore) + 1, allocator)
+	if ei_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(eff_ignore_buf)
+	for pat in cfg.workspace.ignore {
+		_, _ = append(&eff_ignore_buf, pat)
+	}
+	if cache_glob_ok && len(cache_glob) > 0 {
+		_, _ = append(&eff_ignore_buf, cache_glob)
+	}
+
 	ws_res := mimir_lint.lint_workspace(
 		mimir_lint.Workspace_Lint_Options{
 			targets            = targets[:],
@@ -382,7 +403,7 @@ _run_lint_with_config :: proc(
 			tsconfig_path      = ts_path,
 			lib_dir            = lib_dir,
 			entry_points       = cfg.lint.entry_points,
-			ignore             = cfg.workspace.ignore,
+			ignore             = eff_ignore_buf[:],
 			boundaries         = cfg.boundaries,
 			base_rules         = base_rules,
 			parts              = ws_parts,
@@ -688,10 +709,13 @@ _collect_lint_targets :: proc(
 			}
 
 			if os.is_directory(resolved) {
+				cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+				skip_dirs := [1]string{cache_rel}
 				wres, werr := workspace.walk_workspace(workspace.Walk_Options{
 					root_dir          = resolved,
 					project_root      = cfg.project_root,
 					ignore            = cfg.workspace.ignore,
+					skip_rel_dirs     = skip_dirs[:],
 					respect_gitignore = cfg.workspace.respect_gitignore,
 				}, allocator)
 				if werr != .None {
@@ -773,10 +797,13 @@ _collect_lint_targets :: proc(
 	}
 
 	// Full workspace walk using [workspace] config.
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+	skip_dirs := [1]string{cache_rel}
 	wres, werr := workspace.walk_workspace(workspace.Walk_Options{
 		root_dir          = cfg.project_root,
 		include           = cfg.workspace.include,
 		ignore            = cfg.workspace.ignore,
+		skip_rel_dirs     = skip_dirs[:],
 		respect_gitignore = cfg.workspace.respect_gitignore,
 	}, allocator)
 	if werr != .None {
@@ -868,6 +895,33 @@ _lint_alloc_norm_slashes_arena :: proc(a: ^arena.Arena, raw: string) -> (string,
 		buf[i] = '/' if raw[i] == '\\' else raw[i]
 	}
 	return string(buf), true
+}
+
+@(private = "file", require_results)
+_lint_cache_dir_ignore_glob :: proc(cache_rel: string, allocator: mem.Allocator) -> (string, bool) {
+	trimmed := strings.trim(cache_rel, "/\\")
+	for strings.has_prefix(trimmed, "./") {
+		trimmed = trimmed[2:]
+	}
+	if len(trimmed) == 0 || trimmed == "." {
+		return "", false
+	}
+	sb: strings.Builder
+	if _, err := strings.builder_init_len_cap(&sb, 0, len(trimmed) + 8, allocator); err != .None {
+		return "", false
+	}
+	for i in 0 ..< len(trimmed) {
+		ch := '/' if trimmed[i] == '\\' else trimmed[i]
+		switch ch {
+		case '*', '?', '[', ']', '{', '}', '\\':
+			strings.write_byte(&sb, '\\')
+			strings.write_byte(&sb, ch)
+		case:
+			strings.write_byte(&sb, ch)
+		}
+	}
+	strings.write_string(&sb, "/**")
+	return strings.to_string(sb), true
 }
 
 @(private = "file", require_results)

@@ -87,7 +87,7 @@ child_close_fds_above_2 :: proc "contextless" (keep_fd: linux.Fd) {
 	if keep_fd > 3 {
 		err1 := linux.close_range(linux.Fd(3), keep_fd - 1, {})
 		err2 := linux.close_range(keep_fd + 1, linux.Fd(max(i32)), {})
-		if err1 == .NONE || err2 == .NONE {
+		if err1 == .NONE && err2 == .NONE {
 			return
 		}
 	} else if keep_fd == 3 {
@@ -244,18 +244,20 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 		devnull_r, dn_err := linux.open("/dev/null", {})
 		if dn_err == .NONE {
 			child_dup_to_std(devnull_r, linux.Fd(0))
-			if devnull_r > 2 {
+			if devnull_r != 0 {
 				_ = linux.close(devnull_r)
 			}
 		}
 
 		if opts.capture_stdout {
 			child_dup_to_std(out_w, linux.Fd(1))
+		} else if opts.merge_stdout_to_stderr && opts.capture_stderr {
+			child_dup_to_std(se_w, linux.Fd(1))
 		} else if opts.merge_stdout_to_null {
 			devnull_w, dnw_err := linux.open("/dev/null", {.WRONLY})
 			if dnw_err == .NONE {
 				child_dup_to_std(devnull_w, linux.Fd(1))
-				if devnull_w > 2 {
+				if devnull_w != 1 {
 					_ = linux.close(devnull_w)
 				}
 			}

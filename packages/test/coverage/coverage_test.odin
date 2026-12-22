@@ -518,7 +518,7 @@ test_map_join_real_sqlite_uncovered_exports_and_formatters :: proc(t: ^testing.T
 	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
 	testing.expect(t, sync_res.total_files >= 1, "mimir_map indexed src/auth.ts")
 
-	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	db_path, _ := _join_path_alloc(cache_dir, "map/index.v1.sqlite", alloc)
 	defer delete(db_path, alloc)
 	testing.expect(t, os.is_file(db_path), "index.v1.sqlite exists")
 
@@ -908,7 +908,7 @@ test_redteam_p0_6_p1_10_class_method_map_join_wal_readonly_and_p1_9_filters :: p
 	}, alloc)
 	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
 
-	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	db_path, _ := _join_path_alloc(cache_dir, "map/index.v1.sqlite", alloc)
 	defer delete(db_path, alloc)
 
 	// Istanbul coverage: L5 (login) & L19 (partialFn) covered; L8 (revokeAll), L14 (DeadService.ping), L20-21 (partialFn else/cb) uncovered!
@@ -975,6 +975,10 @@ test_redteam_p0_6_p1_10_class_method_map_join_wal_readonly_and_p1_9_filters :: p
 			_ = os.remove(wal_p)
 			_ = os.remove(shm_p)
 
+			map_dir, _ := _join_path_alloc(cache_dir, mimir_map.MAP_SUBDIR, alloc)
+			defer delete(map_dir, alloc)
+			_ = os.chmod(map_dir, os.perm(0o555))
+			defer _ = os.chmod(map_dir, os.perm(0o755))
 			_ = os.chmod(cache_dir, os.perm(0o555))
 			defer _ = os.chmod(cache_dir, os.perm(0o755))
 
@@ -984,7 +988,9 @@ test_redteam_p0_6_p1_10_class_method_map_join_wal_readonly_and_p1_9_filters :: p
 
 			// Now plant a non-empty -wal file and re-lock to 0555 -> MUST refuse `?immutable=1` (return false)!
 			_ = os.chmod(cache_dir, os.perm(0o755))
+			_ = os.chmod(map_dir, os.perm(0o755))
 			_ = os.write_entire_file(wal_p, "non-empty-wal-frame-bytes")
+			_ = os.chmod(map_dir, os.perm(0o555))
 			_ = os.chmod(cache_dir, os.perm(0o555))
 
 			rep_wal, _ := parse_istanbul_coverage(cov_json, root, .Vitest_V8, alloc)
@@ -992,6 +998,7 @@ test_redteam_p0_6_p1_10_class_method_map_join_wal_readonly_and_p1_9_filters :: p
 			testing.expect(t, !join_uncovered_exports(&rep_wal, db_path, alloc), "0555 dir WITH non-empty -wal must refuse immutable fallback")
 
 			_ = os.chmod(cache_dir, os.perm(0o755))
+			_ = os.chmod(map_dir, os.perm(0o755))
 			_ = os.remove(wal_p)
 		}
 	}
@@ -1286,7 +1293,7 @@ test_path_a_vitest_v8_coverage_final_map_join_uncovered_exports :: proc(t: ^test
 	}, alloc)
 	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
 
-	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	db_path, _ := _join_path_alloc(cache_dir, "map/index.v1.sqlite", alloc)
 	defer delete(db_path, alloc)
 
 	has_export :: proc(list: []Uncovered_Export, qn: string) -> bool {
@@ -2133,7 +2140,7 @@ test_ast_v8_live_node_v22_e2e_multi_branch_and_map_join :: proc(t: ^testing.T) {
 	}, alloc)
 	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
 
-	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	db_path, _ := _join_path_alloc(cache_dir, "map/index.v1.sqlite", alloc)
 	defer delete(db_path, alloc)
 
 	import_arg := fmt.aprintf("--import=file://%s", wf.setup_path, allocator = alloc)
@@ -2769,7 +2776,7 @@ test_u2_redteam_p0_3_p0_4_p1_4_p1_5_p2_1_p2_2_p2_3_accuracy :: proc(t: ^testing.
 				cache_dir    = ".mimir/cache",
 			}, alloc)
 			testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
-			db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+			db_path, _ := _join_path_alloc(cache_dir, "map/index.v1.sqlite", alloc)
 			defer delete(db_path, alloc)
 
 			// 0% coverage (neither function called).
@@ -3067,7 +3074,7 @@ test_vitest5_vite8_rolldown_out_of_band_sourcemap_and_wrapper_offset :: proc(t: 
 		cache_dir    = ".mimir/cache",
 	}, alloc)
 	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
-	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	db_path, _ := _join_path_alloc(cache_dir, "map/index.v1.sqlite", alloc)
 	defer delete(db_path, alloc)
 
 	WRAPPER_DEF :: "'use strict';async (__vite_ssr_exports__,__vite_ssr_import_meta__,__vite_ssr_import__,__vite_ssr_dynamic_import__,__vite_ssr_exportAll__,__vite_ssr_exportName__,__filename,__dirname,module,exports,require)=>{{"

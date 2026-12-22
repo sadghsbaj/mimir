@@ -1,6 +1,7 @@
 [workspace]
 include = ["src/**"]
 ignore = [".git/**", "node_modules/**", "dist/**", "build/**"]
+cache_dir = ".mimir/cache"
 respect_gitignore = true
 threads = 0
 
@@ -33,7 +34,6 @@ plugins = []
 warnings_as_errors = false
 
 [map]
-cache_dir = ".mimir/cache"
 include_locals = false
 max_file_size = 4194304
 test_patterns = ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
@@ -70,12 +70,14 @@ stub_assets = false
 
 [test.e2e]
 dir = "tests/e2e"
-pattern = ["**/*.e2e.toml", "**/*.e2e.json"]
+pattern = ["**/*.e2e.toml"]
 url = "http://127.0.0.1:5173"
 start_command = []
 ready_path = "/"
+ready_contains = ""
+ready_url_pattern = ""
 ready_timeout_ms = 30000
-reuse_existing_server = true
+reuse_existing_server = false
 browser = ""
 headless = true
 no_sandbox = "auto"

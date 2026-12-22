@@ -8,6 +8,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -301,13 +302,23 @@ test_schema_command :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
 	}
 
+	// Single section: workspace
+	{
+		c := _run_capture({"schema", "workspace"}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "[workspace]"))
+		testing.expect(t, strings.contains(c.stdout, "cache_dir"))
+		testing.expect(t, !strings.contains(c.stdout, "[map]"))
+	}
+
 	// Single section: map
 	{
 		c := _run_capture({"schema", "map"}, ".", alloc)
 		defer _capture_destroy(&c)
 		testing.expect_value(t, c.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c.stdout, "[map]"))
-		testing.expect(t, strings.contains(c.stdout, "cache_dir"))
+		testing.expect(t, !strings.contains(c.stdout, "cache_dir"))
 		testing.expect(t, strings.contains(c.stdout, "include_locals"))
 		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
 	}
@@ -3315,7 +3326,7 @@ export function runMathTest(): number {
 }
 `, alloc)
 
-	db_path, _ := os.join_path({proj, ".mimir", "cache", "index.v1.sqlite"}, alloc)
+	db_path, _ := os.join_path({proj, ".mimir", "cache", "map", "index.v1.sqlite"}, alloc)
 	defer delete(db_path, alloc)
 
 	// 1. Per-subcommand help (`mimir help map`, `mimir map --help`, `mimir map <subcmd> --help`).
@@ -3628,18 +3639,18 @@ export function runMathTest(): number {
 		}
 	}
 
-	// 14. Explicit `[map]` section in `mimir.toml` is respected (custom `cache_dir` + `include_locals`).
+	// 14. Explicit `[workspace].cache_dir` + `[map]` section in `mimir.toml` is respected (custom `cache_dir` + `include_locals`).
 	{
 		proj_cfg, _ := os.join_path({tmp_root, "custom_map_cfg"}, alloc)
 		defer delete(proj_cfg, alloc)
 		_write_file(t, proj_cfg, {"mimir.toml"}, `[workspace]
 include = ["src/**"]
 ignore = [".git/**"]
+cache_dir = ".mimir/custom-cache"
 respect_gitignore = true
 threads = 1
 
 [map]
-cache_dir = ".mimir/custom-cache"
 include_locals = true
 max_file_size = 1048576
 test_patterns = ["**/*.spec.ts"]
@@ -3656,9 +3667,13 @@ entry_points = ["src/entry.ts"]
 		testing.expectf(t, c.code == .Ok, "custom [map] config failed: stderr=%s", c.stderr)
 		testing.expect(t, strings.contains(c.stdout, "innerVal"), "include_locals = true from [map] must be honored")
 
-		custom_db, _ := os.join_path({proj_cfg, ".mimir", "custom-cache", "index.v1.sqlite"}, alloc)
+		custom_db, _ := os.join_path({proj_cfg, ".mimir", "custom-cache", "map", "index.v1.sqlite"}, alloc)
 		defer delete(custom_db, alloc)
-		testing.expect(t, os.is_file(custom_db), "custom [map].cache_dir must be honored")
+		testing.expect(t, os.is_file(custom_db), "custom [workspace].cache_dir must place map DB under <cache_dir>/map/")
+
+		custom_gi, _ := os.join_path({proj_cfg, ".mimir", "custom-cache", ".gitignore"}, alloc)
+		defer delete(custom_gi, alloc)
+		testing.expect(t, os.is_file(custom_gi), "custom [workspace].cache_dir must create <cache_dir>/.gitignore")
 	}
 }
 
@@ -3758,7 +3773,7 @@ export const runD = makeC({ n: 1 });
 		testing.expectf(t, c.code == .Ok, "initial map failed: stderr=%s", c.stderr)
 	}
 
-	db_path, _ := os.join_path({proj, ".mimir", "cache", "index.v1.sqlite"}, alloc)
+	db_path, _ := os.join_path({proj, ".mimir", "cache", "map", "index.v1.sqlite"}, alloc)
 	defer delete(db_path, alloc)
 	cache_dir, _ := os.join_path({proj, ".mimir", "cache"}, alloc)
 	defer delete(cache_dir, alloc)
@@ -4527,12 +4542,12 @@ test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
 		testing.expectf(t, c_val.code == .Ok, "mimir validate failed after --merge --required-only: out=%s err=%s", c_val.stdout, c_val.stderr)
 	}
 
-	// 3e. Full `--merge` now adds `[map]` and `[test]` before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
+	// 3e. Full `--merge` now adds `workspace.cache_dir` plus `[map]` and `[test]` before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
 	{
 		c_full := _run_capture({"config", "sync", "--merge", "--template", tpl_v2_path}, proj, alloc)
 		defer _capture_destroy(&c_full)
 		testing.expect_value(t, c_full.code, Exit_Code.Ok)
-		testing.expect(t, strings.contains(c_full.stdout, "0 key(s) and 2 section(s)"))
+		testing.expect(t, strings.contains(c_full.stdout, "1 key(s) and 2 section(s)"))
 
 		after_full, r_err := os.read_entire_file(cfg_file, alloc)
 		testing.expect_value(t, r_err, nil)
@@ -5282,7 +5297,6 @@ plugins = []
 warnings_as_errors = false
 
 [map]
-cache_dir = ".mimir/cache"
 include_locals = false
 max_file_size = 4194304
 test_patterns = ["**/*.test.*"]
@@ -6058,10 +6072,14 @@ test_verify_readonly_map_cache_escalation :: proc(t: ^testing.T) {
 		defer _capture_destroy(&c_build)
 		testing.expect_value(t, c_build.code, Exit_Code.Ok)
 	}
-	db_path, _ := os.join_path({cache_dir, "index.v1.sqlite"}, alloc)
+	map_dir, _ := os.join_path({cache_dir, "map"}, alloc)
+	defer delete(map_dir, alloc)
+	defer _ = os.change_mode(map_dir, os.perm(0o755))
+	db_path, _ := os.join_path({map_dir, "index.v1.sqlite"}, alloc)
 	defer delete(db_path, alloc)
 	defer _ = os.change_mode(db_path, os.perm(0o644))
 	_ = os.change_mode(db_path, os.perm(0o444))
+	_ = os.change_mode(map_dir, os.perm(0o555))
 	testing.expect_value(t, os.change_mode(cache_dir, os.perm(0o555)), nil)
 
 	// Edit a source file AFTER locking down the pre-populated cache so the DB is stale & read-only!
@@ -8048,5 +8066,656 @@ test_live_detached_browser_start_status_run_stop_binary :: proc(t: ^testing.T) {
 		defer delete(err_b, alloc)
 		testing.expect(t, perr == nil && st.exited && st.exit_code == 0)
 		testing.expect(t, strings.contains(string(out), `"running":false`))
+	}
+}
+
+@(test)
+test_cli_unified_custom_cache_dir_and_config_migration :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-cache-mig-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// 1. Legacy `mimir.toml` with `[map].cache_dir = ".custom-cache"` -> `validate` emits X9105 with migration hint,
+	//    `config diff` reports missing `[workspace].cache_dir` + unknown `[map].cache_dir`,
+	//    and `config sync --merge` upgrades cleanly preserving `.custom-cache` under `[workspace]`!
+	_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 1
+
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+import_order = ""
+css_order = ""
+
+[map]
+cache_dir = ".custom-cache"
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`, alloc)
+	_write_file(t, tmp_dir, {"src", "math.mjs"}, "export function add(a, b) {\n\treturn a + b;\n}\nexport function unusedExport(x) {\n\treturn x * 2;\n}\n", alloc)
+	_write_file(t, tmp_dir, {"src", "math.test.mjs"}, `import test from "node:test";
+import assert from "node:assert/strict";
+import { add } from "./math.mjs";
+test("adds numbers", () => {
+	assert.equal(add(2, 3), 5);
+});
+`, alloc)
+	_write_file(t, tmp_dir, {"src", "math.fuzz.mjs"}, `export function fuzzAdd(x) {
+	if (typeof x === "number" && x > 10) {
+		throw new Error("boom");
+	}
+}
+`, alloc)
+
+	{
+		c_val := _run_capture({"validate"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_val)
+		testing.expect_value(t, c_val.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_val.stdout, "X9105"))
+		testing.expect(t, strings.contains(c_val.stdout, "cache_dir moved from [map] to [workspace]"))
+	}
+
+	{
+		c_diff := _run_capture({"config", "diff", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_diff)
+		testing.expect_value(t, c_diff.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_diff.stdout, `"section":"workspace","key":"cache_dir"`))
+		testing.expect(t, strings.contains(c_diff.stdout, `"section":"map","key":"cache_dir"`))
+	}
+
+	{
+		c_sync := _run_capture({"config", "sync", "--merge"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_sync)
+		testing.expectf(t, c_sync.code == .Ok, "config sync --merge failed: stdout=%s stderr=%s", c_sync.stdout, c_sync.stderr)
+	}
+
+	{
+		c_val2 := _run_capture({"validate"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_val2)
+		testing.expectf(t, c_val2.code == .Ok, "post-migration validate failed: stdout=%s stderr=%s", c_val2.stdout, c_val2.stderr)
+	}
+
+	// 2. Verify `mimir map` honors migrated `[workspace].cache_dir = ".custom-cache"` -> `.custom-cache/map/index.v1.sqlite` + `.custom-cache/.gitignore`!
+	{
+		c_map := _run_capture({"map"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_map)
+		testing.expectf(t, c_map.code == .Ok, "mimir map failed: stderr=%s", c_map.stderr)
+
+		map_db, _ := os.join_path({tmp_dir, ".custom-cache", "map", "index.v1.sqlite"}, alloc)
+		defer delete(map_db, alloc)
+		testing.expect(t, os.is_file(map_db), "map DB must live under .custom-cache/map/index.v1.sqlite")
+
+		gi_path, _ := os.join_path({tmp_dir, ".custom-cache", ".gitignore"}, alloc)
+		defer delete(gi_path, alloc)
+		gi_data, gi_err := os.read_entire_file(gi_path, alloc)
+		testing.expect_value(t, gi_err, nil)
+		defer delete(gi_data, alloc)
+		testing.expect_value(t, string(gi_data), "*\n")
+
+		mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect(t, !os.exists(mimir_dir), "custom cache_dir must not create .mimir/")
+	}
+
+	// 3. Verify `mimir test --runner node --coverage --json` uses `.custom-cache/test/` AND joins `.custom-cache/map/index.v1.sqlite`!
+	{
+		c_test := _run_capture({"test", "--runner", "node", "--coverage", "--json", "src/math.test.mjs"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_test)
+		testing.expectf(t, c_test.code == .Ok, "mimir test --coverage failed: stdout=%s stderr=%s", c_test.stdout, c_test.stderr)
+		testing.expect(t, strings.contains(c_test.stdout, `"map_joined":true`), "coverage must join .custom-cache/map/index.v1.sqlite")
+		testing.expect(t, strings.contains(c_test.stdout, "unusedExport"), "uncovered export must be surfaced via custom cache_dir map join")
+
+		test_cache_dir, _ := os.join_path({tmp_dir, ".custom-cache", "test"}, alloc)
+		defer delete(test_cache_dir, alloc)
+		testing.expect(t, os.is_directory(test_cache_dir), "test sandbox parent must live under .custom-cache/test")
+
+		mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect(t, !os.exists(mimir_dir), "test with custom cache_dir must not create .mimir/")
+	}
+
+	// 4. Verify `mimir test mutate` stores its incremental cache DB under `.custom-cache/mutate/mutate.v1.sqlite`!
+	{
+		_write_file(t, tmp_dir, {"fake-vitest.mjs"}, `import fs from "node:fs";
+import { add } from "./src/math.mjs";
+const args = process.argv.slice(2);
+let outFile = "";
+for (let i = 0; i < args.length; i++) {
+  if (args[i].startsWith("--outputFile=")) outFile = args[i].slice("--outputFile=".length);
+  else if (args[i] === "--outputFile" && i + 1 < args.length) outFile = args[++i];
+}
+const failed = add(2, 3) !== 5;
+const report = {
+  success: !failed,
+  numTotalTests: 1,
+  numPassedTests: failed ? 0 : 1,
+  numFailedTests: failed ? 1 : 0,
+  testResults: [{
+    name: process.cwd() + "/src/math.test.mjs",
+    status: failed ? "failed" : "passed",
+    assertionResults: [{ fullName: "adds numbers", title: "adds numbers", status: failed ? "failed" : "passed", duration: 1 }],
+  }],
+};
+if (outFile) fs.writeFileSync(outFile, JSON.stringify(report));
+process.exit(failed ? 1 : 0);
+`, alloc)
+		_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+cache_dir = ".custom-cache"
+respect_gitignore = true
+threads = 1
+
+[test]
+runner = "custom"
+runner_cmd = ["node", "fake-vitest.mjs"]
+
+[test.mutate]
+include = ["src/math.mjs"]
+exclude = ["**/*.test.*", "**/*.fuzz.*"]
+mutators = ["arithmetic"]
+type_check = false
+cache = true
+`, alloc)
+		c_mut := _run_capture({"test", "mutate", "src/math.mjs", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_mut)
+		testing.expectf(t, c_mut.code == .Ok, "mimir test mutate failed: stdout=%s stderr=%s", c_mut.stdout, c_mut.stderr)
+
+		mut_db, _ := os.join_path({tmp_dir, ".custom-cache", "mutate", "mutate.v1.sqlite"}, alloc)
+		defer delete(mut_db, alloc)
+		testing.expect(t, os.is_file(mut_db), "mutate cache DB must live under .custom-cache/mutate/mutate.v1.sqlite")
+
+		mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect(t, !os.exists(mimir_dir), "mutate with custom cache_dir must not create .mimir/")
+	}
+
+	// 5. Verify `mimir test fuzz` honors `[workspace].cache_dir = ".custom-cache"` -> `.custom-cache/fuzz/crashes/...`!
+	{
+		c_fuzz := _run_capture({"test", "fuzz", "src/math.fuzz.mjs#fuzzAdd", "--runs", "200", "--time-ms", "1500", "--seed", "7"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_fuzz)
+		testing.expect_value(t, c_fuzz.code, Exit_Code.Diag_Error)
+
+		fuzz_crashes, _ := os.join_path({tmp_dir, ".custom-cache", "fuzz", "crashes"}, alloc)
+		defer delete(fuzz_crashes, alloc)
+		testing.expect(t, os.is_directory(fuzz_crashes), "fuzz crashes must live under .custom-cache/fuzz/crashes")
+
+		mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect(t, !os.exists(mimir_dir), "fuzz with custom cache_dir must not create .mimir/")
+	}
+}
+
+@(private = "file")
+_cli_make_symlink :: proc(target: string, link_path: string, alloc: mem.Allocator) -> bool {
+	tc, e1 := strings.clone_to_cstring(target, alloc)
+	if e1 != .None {
+		return false
+	}
+	defer delete(tc, alloc)
+	lc, e2 := strings.clone_to_cstring(link_path, alloc)
+	if e2 != .None {
+		return false
+	}
+	defer delete(lc, alloc)
+	return posix.symlink(tc, lc) == .OK
+}
+
+@(test)
+test_f1_cli_config_sync_migration_counts_and_custom_cache_pruning :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. QA #9 + RT-1 P2 #6: `config sync --merge` compact & JSON output when removing duplicate `[map].cache_dir`
+	//    NEVER prints misleading "added 0 key(s) and 0 section(s)", and preserves inline comments on migration!
+	{
+		tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-f1-sync-*", alloc)
+		testing.expect_value(t, tmp_err, nil)
+		defer {
+			_ = os.remove_all(tmp_dir)
+			delete(tmp_dir, alloc)
+		}
+
+		min_tpl := `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+cache_dir = ".mimir/cache"
+respect_gitignore = true
+threads = 1
+
+[map]
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`
+		_write_file(t, tmp_dir, {"tpl.toml"}, min_tpl, alloc)
+		tpl_path, _ := os.join_path({tmp_dir, "tpl.toml"}, alloc)
+		defer delete(tpl_path, alloc)
+
+		// 1a. Duplicate `[map].cache_dir` while `[workspace].cache_dir` already exists -> removed_keys=1, added_keys=0!
+		_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+cache_dir = ".ws-custom"
+respect_gitignore = true
+threads = 1
+
+[map]
+cache_dir = ".old-map"
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`, alloc)
+
+		c_dry := _run_capture({"config", "sync", "--merge", "--dry-run", "--template", tpl_path}, tmp_dir, alloc)
+		defer _capture_destroy(&c_dry)
+		testing.expect_value(t, c_dry.code, Exit_Code.Ok)
+		testing.expect(t, !strings.contains(c_dry.stdout, "added 0 key(s) and 0 section(s)"), "must never print misleading 0 added summary")
+		testing.expect(t, strings.contains(c_dry.stdout, "would remove 1 deprecated key(s)"), "dry-run must report deprecated key removal")
+		testing.expect(t, strings.contains(c_dry.stdout, "  - map.cache_dir"))
+
+		c_dry_j := _run_capture({"config", "sync", "--merge", "--dry-run", "--json", "--template", tpl_path}, tmp_dir, alloc)
+		defer _capture_destroy(&c_dry_j)
+		testing.expect_value(t, c_dry_j.code, Exit_Code.Ok)
+		_expect_valid_jsonl(t, c_dry_j.stdout, 1)
+		testing.expect(t, strings.contains(c_dry_j.stdout, `"removed_keys":1`))
+		testing.expect(t, strings.contains(c_dry_j.stdout, `"migrated_keys":0`))
+
+		c_apply := _run_capture({"config", "sync", "--merge", "--template", tpl_path}, tmp_dir, alloc)
+		defer _capture_destroy(&c_apply)
+		testing.expect_value(t, c_apply.code, Exit_Code.Ok)
+		testing.expect(t, !strings.contains(c_apply.stdout, "added 0 key(s) and 0 section(s)"))
+		testing.expect(t, strings.contains(c_apply.stdout, "removed 1 deprecated key(s)"))
+
+		// 1b. Migration with trailing inline comment preserves comment & reports `migrated_keys:1`.
+		_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 1
+
+[map]
+cache_dir = ".legacy" # keep me
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`, alloc)
+
+		c_mig_j := _run_capture({"config", "sync", "--merge", "--json", "--template", tpl_path}, tmp_dir, alloc)
+		defer _capture_destroy(&c_mig_j)
+		testing.expect_value(t, c_mig_j.code, Exit_Code.Ok)
+		_expect_valid_jsonl(t, c_mig_j.stdout, 1)
+		testing.expect(t, strings.contains(c_mig_j.stdout, `"migrated_keys":1`))
+		testing.expect(t, strings.contains(c_mig_j.stdout, `"removed_keys":1`))
+
+		cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+		defer delete(cfg_path, alloc)
+		migrated_bytes, rerr := os.read_entire_file(cfg_path, alloc)
+		testing.expect_value(t, rerr, nil)
+		defer delete(migrated_bytes, alloc)
+		testing.expect(t, strings.contains(string(migrated_bytes), `cache_dir = ".legacy" # keep me`))
+	}
+
+	// 2. RT-1 #5: Custom `[workspace].cache_dir = ".custom-cache"` MUST be pruned by `check`, `fmt`,
+	//    and `lint` (including Knip `unused`) even when `respect_gitignore = false` and `.custom-cache`
+	//    is NOT listed in `[workspace].ignore`!
+	{
+		tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-f1-prune-*", alloc)
+		testing.expect_value(t, tmp_err, nil)
+		defer {
+			_ = os.remove_all(tmp_dir)
+			delete(tmp_dir, alloc)
+		}
+
+		_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["**/*.ts"]
+ignore = [".git/**", "node_modules/**"]
+cache_dir = ".custom-cache"
+respect_gitignore = false
+threads = 1
+
+[check]
+tsconfig = ""
+lib_dir = ""
+svelte = false
+astro = false
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+import_order = ""
+css_order = ""
+
+[lint]
+type_aware = false
+typos = false
+unused = true
+entry_points = ["src/index.ts"]
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+`, alloc)
+
+		_write_file(t, tmp_dir, {"package.json"}, "{\n  \"name\": \"prune-test\",\n  \"main\": \"src/index.ts\"\n}\n", alloc)
+		_write_file(t, tmp_dir, {"src", "index.ts"}, "export const ok: number = 1;\nconsole.log(ok);\n", alloc)
+		{
+			c_prep := _run_capture({"fmt", "package.json", "mimir.toml"}, tmp_dir, alloc)
+			defer _capture_destroy(&c_prep)
+			testing.expect_value(t, c_prep.code, Exit_Code.Ok)
+		}
+		// Deliberately broken TS + bad formatting + `debugger` lint error + unused export inside `.custom-cache/`!
+		_write_file(t, tmp_dir, {".custom-cache", "bad.ts"}, "const   x : number   =   \"not-a-number\";debugger;export const leakedUnused = x;\n", alloc)
+
+		c_chk := _run_capture({"check"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_chk)
+		testing.expectf(t, c_chk.code == .Ok, "mimir check walked custom cache_dir: stdout=%q stderr=%q", c_chk.stdout, c_chk.stderr)
+
+		c_chk_dir := _run_capture({"check", "."}, tmp_dir, alloc)
+		defer _capture_destroy(&c_chk_dir)
+		testing.expectf(t, c_chk_dir.code == .Ok, "mimir check . walked custom cache_dir: stdout=%q stderr=%q", c_chk_dir.stdout, c_chk_dir.stderr)
+
+		c_fmt := _run_capture({"fmt", "--check"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_fmt)
+		testing.expectf(t, c_fmt.code == .Ok, "mimir fmt --check walked custom cache_dir: stdout=%q stderr=%q", c_fmt.stdout, c_fmt.stderr)
+
+		c_fmt_dir := _run_capture({"fmt", "--check", "."}, tmp_dir, alloc)
+		defer _capture_destroy(&c_fmt_dir)
+		testing.expectf(t, c_fmt_dir.code == .Ok, "mimir fmt --check . walked custom cache_dir: stdout=%q stderr=%q", c_fmt_dir.stdout, c_fmt_dir.stderr)
+
+		c_lint := _run_capture({"lint"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_lint)
+		testing.expectf(t, c_lint.code == .Ok, "mimir lint (with unused=true) walked custom cache_dir: stdout=%q stderr=%q", c_lint.stdout, c_lint.stderr)
+
+		c_lint_dir := _run_capture({"lint", "."}, tmp_dir, alloc)
+		defer _capture_destroy(&c_lint_dir)
+		testing.expectf(t, c_lint_dir.code == .Ok, "mimir lint . walked custom cache_dir: stdout=%q stderr=%q", c_lint_dir.stdout, c_lint_dir.stderr)
+	}
+}
+
+@(test)
+test_f1_cli_test_e2e_json_errors_dev_server_wiring_and_symlink_guard :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-f1-e2e-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 1
+`, alloc)
+
+	// 1. QA #8: `--json` error envelopes on stdout for X9470 parse errors, missing scenarios, and X9451 browser not found
+	//    (while keeping non-JSON stderr untouched!).
+	{
+		c_bad_steps_j := _run_capture({"test", "e2e", "--steps", "{not-json", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_bad_steps_j)
+		testing.expect_value(t, c_bad_steps_j.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_jsonl(t, c_bad_steps_j.stdout, 1)
+		testing.expect(t, strings.contains(c_bad_steps_j.stdout, `"type":"e2e_error"`))
+		testing.expect(t, strings.contains(c_bad_steps_j.stdout, `"ok":false`))
+		testing.expect(t, strings.contains(c_bad_steps_j.stdout, `"code":"X9470"`))
+
+		c_bad_steps_txt := _run_capture({"test", "e2e", "--steps", "{not-json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_bad_steps_txt)
+		testing.expect_value(t, c_bad_steps_txt.code, Exit_Code.Usage_Or_Config)
+		testing.expect_value(t, c_bad_steps_txt.stdout, "")
+		testing.expect(t, len(c_bad_steps_txt.stderr) > 0)
+
+		_write_file(t, tmp_dir, {"tests", "e2e", "broken.e2e.toml"}, "[[steps]]\naction = [invalid\n", alloc)
+		c_bad_toml_j := _run_capture({"test", "e2e", "tests/e2e/broken.e2e.toml", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_bad_toml_j)
+		testing.expect_value(t, c_bad_toml_j.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_jsonl(t, c_bad_toml_j.stdout, 1)
+		testing.expect(t, strings.contains(c_bad_toml_j.stdout, `"type":"e2e_error"`))
+		testing.expect(t, strings.contains(c_bad_toml_j.stdout, `"code":"X9470"`))
+
+		c_missing_j := _run_capture({"test", "e2e", "tests/e2e/does-not-exist.e2e.toml", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_missing_j)
+		testing.expect_value(t, c_missing_j.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_jsonl(t, c_missing_j.stdout, 1)
+		testing.expect(t, strings.contains(c_missing_j.stdout, `"type":"e2e_error"`))
+
+		c_nobrowser_j := _run_capture(
+			{"test", "e2e", "--browser", "/nonexistent-mimir-chrome-bin", "--steps", `[{"action":"goto","url":"about:blank"}]`, "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c_nobrowser_j)
+		testing.expect_value(t, c_nobrowser_j.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_jsonl(t, c_nobrowser_j.stdout, 1)
+		testing.expect(t, strings.contains(c_nobrowser_j.stdout, `"type":"e2e_error"`))
+		testing.expect(t, strings.contains(c_nobrowser_j.stdout, `"code":"X9451"`))
+	}
+
+	// Below tests require Chrome discovery so execution reaches Step 3 (dev-server wiring / pre-Chrome checks).
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	// Start a lightweight loopback HTTP server returning `<h1>Mimir F1 OK</h1>`.
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	if lerr != nil {
+		return
+	}
+	ep, eperr := net.bound_endpoint(listener)
+	testing.expect(t, eperr == nil)
+
+	http_srv := _CLI_RedTeam_HTTP_Server{listener = listener, port = ep.port}
+	srv_th := thread.create(_cli_redteam_http_server_proc)
+	srv_th.data = &http_srv
+	thread.start(srv_th)
+	defer {
+		sync.atomic_store_explicit(&http_srv.stop, true, .Release)
+		_ = net.shutdown(http_srv.listener, .Both)
+		if wake_s, werr := net.dial_tcp_from_endpoint(
+			net.Endpoint{address = net.IP4_Loopback, port = http_srv.port},
+		); werr == nil {
+			net.close(wake_s)
+		}
+		net.close(http_srv.listener)
+		thread.join(srv_th)
+		thread.destroy(srv_th)
+	}
+
+	// 2. RT-2 P0-3: Fail-fast BEFORE launching Chrome on unresolved `--url auto`, `--url http://127.0.0.1:{port}`,
+	//    and scenario `base_url = "http://127.0.0.1:{port}"` when no `start_command` is configured!
+	{
+		c_auto := _run_capture(
+			{"test", "e2e", "--url", "auto", "--steps", `[{"action":"goto","url":"/"}]`, "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c_auto)
+		testing.expect_value(t, c_auto.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_jsonl(t, c_auto.stdout, 1)
+		testing.expect(t, strings.contains(c_auto.stdout, `"type":"e2e_error"`))
+
+		c_port := _run_capture(
+			{"test", "e2e", "--url", "http://127.0.0.1:{port}", "--steps", `[{"action":"goto","url":"/"}]`, "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c_port)
+		testing.expect_value(t, c_port.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_jsonl(t, c_port.stdout, 1)
+		testing.expect(t, strings.contains(c_port.stdout, `"type":"e2e_error"`))
+
+		_write_file(t, tmp_dir, {"tests", "e2e", "port_sc.e2e.toml"}, "name = \"port-sc\"\nbase_url = \"http://127.0.0.1:{port}\"\n\n[[steps]]\naction = \"goto\"\nurl = \"/\"\n", alloc)
+		c_sc_port := _run_capture({"test", "e2e", "tests/e2e/port_sc.e2e.toml", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_sc_port)
+		testing.expect_value(t, c_sc_port.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_jsonl(t, c_sc_port.stdout, 1)
+		testing.expect(t, strings.contains(c_sc_port.stdout, `"type":"e2e_error"`))
+		testing.expect(t, strings.contains(c_sc_port.stdout, `{port}`))
+	}
+
+	// 3. RT-2 P1-5: Static URL with `reuse_existing_server = true` and `ready_contains` mismatch FAILS CLOSED!
+	{
+		cfg_mismatch := fmt.aprintf(
+			"[workspace]\ninclude = [\"src/**\"]\nignore = [\".git/**\"]\nrespect_gitignore = true\nthreads = 1\n\n" +
+			"[test.e2e]\nurl = \"http://127.0.0.1:%d\"\nreuse_existing_server = true\nready_contains = \"THIS_MARKER_IS_NOT_IN_BODY\"\n",
+			ep.port,
+			allocator = alloc,
+		)
+		defer delete(cfg_mismatch, alloc)
+		_write_file(t, tmp_dir, {"mimir.toml"}, cfg_mismatch, alloc)
+
+		c_mm := _run_capture({"test", "e2e", "--steps", `[{"action":"goto","url":"/"}]`, "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_mm)
+		testing.expect_value(t, c_mm.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_jsonl(t, c_mm.stdout, 1)
+		testing.expect(t, strings.contains(c_mm.stdout, `"type":"e2e_error"`))
+		testing.expect(t, strings.contains(c_mm.stdout, `"code":"X9477"`))
+	}
+
+	// 4. QA #8: Failing `start_command` emits JSONL `e2e_error` on stdout!
+	//    AND concrete `--url http://127.0.0.1:<live_port>` bypasses `start_command` completely and PASSES!
+	{
+		_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 1
+
+[test.e2e]
+url = "http://127.0.0.1:{port}"
+start_command = ["node", "-e", "console.error('boom-start'); process.exit(1)"]
+ready_timeout_ms = 3000
+`, alloc)
+
+		c_fail_ds := _run_capture({"test", "e2e", "--steps", `[{"action":"goto","url":"/"}]`, "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_fail_ds)
+		testing.expect_value(t, c_fail_ds.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_jsonl(t, c_fail_ds.stdout, 1)
+		testing.expect(t, strings.contains(c_fail_ds.stdout, `"type":"e2e_error"`))
+		testing.expect(t, strings.contains(c_fail_ds.stdout, `"code":"X9477"`))
+
+		// Concrete `--url` MUST NOT spawn the broken `start_command` — hits live HTTP server directly and PASSES!
+		ext_url := fmt.aprintf("http://127.0.0.1:%d", ep.port, allocator = alloc)
+		defer delete(ext_url, alloc)
+		c_ext := _run_capture(
+			{"test", "e2e", "--url", ext_url, "--steps", `[{"action":"goto","url":"/"},{"action":"expect","assert":"visible","selector":"#b1"}]`, "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c_ext)
+		testing.expectf(t, c_ext.code == .Ok, "concrete --url must skip start_command and pass: stdout=%q stderr=%q", c_ext.stdout, c_ext.stderr)
+		testing.expect(t, strings.contains(c_ext.stdout, `"passed":true`))
+	}
+
+	// 5. RT-2 P0-3: Template `--url http://127.0.0.1:{port}` spawns `start_command` AND uses `dev_srv.url` (NOT raw `{port}`)!
+	{
+		_write_file(t, tmp_dir, {"dyn-srv.mjs"}, `import http from "node:http";
+const port = Number(process.argv[2] || process.env.MIMIR_E2E_PORT);
+const srv = http.createServer((req, res) => {
+  res.writeHead(200, { "content-type": "text/html" });
+  res.end("<!doctype html><html><body><h1 id='dyn'>PORT-" + port + "</h1></body></html>");
+});
+srv.listen(port, "127.0.0.1");
+`, alloc)
+		_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 1
+
+[test.e2e]
+url = "http://127.0.0.1:1"
+start_command = ["node", "dyn-srv.mjs", "{port}"]
+ready_timeout_ms = 5000
+`, alloc)
+
+		c_dyn := _run_capture(
+			{"test", "e2e", "--url", "http://127.0.0.1:{port}", "--steps", `[{"action":"goto","url":"/"},{"action":"expect","assert":"visible","selector":"#dyn"}]`, "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c_dyn)
+		testing.expectf(t, c_dyn.code == .Ok, "template --url {port} must spawn start_command and use resolved dev_srv.url: stdout=%q stderr=%q", c_dyn.stdout, c_dyn.stderr)
+		testing.expect(t, strings.contains(c_dyn.stdout, `"passed":true`))
+	}
+
+	// 6. QA #2 + RT-1 #4: Symlinked `cache_dir` escaping workspace triggers `create_run_dir` -> `.Path_Escape`,
+	//    and `cmd_test_e2e` MUST emit clear `X9465` diagnostics (NEVER silent `FAIL scenario="" steps=0/0`!).
+	{
+		outside, oerr := os.make_directory_temp("", "mimir-cli-f1-out-*", alloc)
+		testing.expect_value(t, oerr, nil)
+		defer {
+			_ = os.remove_all(outside)
+			delete(outside, alloc)
+		}
+
+		esc_link, _ := os.join_path({tmp_dir, ".esc-cache"}, alloc)
+		defer delete(esc_link, alloc)
+		testing.expect(t, _cli_make_symlink(outside, esc_link, alloc))
+
+		_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".esc-cache"
+respect_gitignore = true
+threads = 1
+`, alloc)
+
+		ext_url := fmt.aprintf("http://127.0.0.1:%d", ep.port, allocator = alloc)
+		defer delete(ext_url, alloc)
+
+		c_esc_j := _run_capture(
+			{"test", "e2e", "--url", ext_url, "--steps", `[{"action":"goto","url":"/"}]`, "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c_esc_j)
+		testing.expect_value(t, c_esc_j.code, Exit_Code.Diag_Error)
+		_expect_valid_jsonl(t, c_esc_j.stdout, 1)
+		testing.expect(t, strings.contains(c_esc_j.stdout, `"type":"e2e_error"`))
+		testing.expect(t, strings.contains(c_esc_j.stdout, `"code":"X9465"`))
+
+		c_esc_txt := _run_capture(
+			{"test", "e2e", "--url", ext_url, "--steps", `[{"action":"goto","url":"/"}]`},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c_esc_txt)
+		testing.expect_value(t, c_esc_txt.code, Exit_Code.Diag_Error)
+		testing.expect(t, !strings.contains(c_esc_txt.stdout, `scenario="" steps=0/0`), "must never print silent empty failure summary")
+		testing.expect(t, strings.contains(c_esc_txt.stderr, "X9465"), "stderr must clearly report X9465 pre-execution failure")
+
+		outside_gi, _ := os.join_path({outside, ".gitignore"}, alloc)
+		defer delete(outside_gi, alloc)
+		testing.expect(t, !os.exists(outside_gi), "symlink escape must NEVER write outside/.gitignore")
 	}
 }

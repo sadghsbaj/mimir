@@ -289,10 +289,13 @@ _run_check_with_config :: proc(
 			}
 
 			if os.is_directory(resolved) {
+				cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+				skip_dirs := [1]string{cache_rel}
 				wres, werr := workspace.walk_workspace(workspace.Walk_Options{
 					root_dir          = resolved,
 					project_root      = cfg.project_root,
 					ignore            = cfg.workspace.ignore,
+					skip_rel_dirs     = skip_dirs[:],
 					respect_gitignore = cfg.workspace.respect_gitignore,
 				}, allocator)
 				if werr != .None {
@@ -467,10 +470,13 @@ _run_check_with_config :: proc(
 		}
 	} else {
 		// Workspace-walk mode (`check.tsconfig == ""`).
+		cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+		skip_dirs := [1]string{cache_rel}
 		wres, werr := workspace.walk_workspace(workspace.Walk_Options{
 			root_dir          = cfg.project_root,
 			include           = cfg.workspace.include,
 			ignore            = cfg.workspace.ignore,
+			skip_rel_dirs     = skip_dirs[:],
 			respect_gitignore = cfg.workspace.respect_gitignore,
 		}, allocator)
 		if werr != .None {

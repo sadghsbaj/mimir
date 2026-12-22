@@ -296,8 +296,8 @@ _cmd_test_fuzz :: proc(
 		}
 	}
 
-	// Resolve fuzz cache directory (`<project_root>/<cfg.map_cfg.cache_dir>/fuzz`).
-	cache_rel := cfg.map_cfg.cache_dir if len(cfg.map_cfg.cache_dir) > 0 else config.DEFAULT_MAP_CACHE_DIR
+	// Resolve fuzz cache directory (`<project_root>/<cfg.workspace.cache_dir>/fuzz`).
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 	base_cache, bc_owned, bc_ok := _resolve_path_from_dir(cfg.project_root, cache_rel, allocator)
 	if !bc_ok {
 		_write_err_line(io_ctx.stderr, "error: failed to resolve cache directory")
@@ -643,7 +643,7 @@ _write_test_fuzz_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"  --stub-assets          Stub static asset imports (.css/.svg/.png) in worker\n" +
 		"  --no-stub-assets       Disable static asset stubbing\n" +
 		"  --repro <crash-file>   Deterministically replay a single persisted crash JSON artifact\n" +
-		"  --regression           Replay all saved crash files under .mimir/cache/fuzz/crashes/\n" +
+		"  --regression           Replay all saved crash files under <cache_dir>/fuzz/crashes/ (default .mimir/cache/fuzz/crashes/)\n" +
 		"  --no-shrink            Report raw counterexample without delta shrinking\n" +
 		"  --workers <N>          Worker concurrency hint (0..64)\n" +
 		"  --tsconfig <path>      Explicit tsconfig.json path for TS schema lowering\n" +

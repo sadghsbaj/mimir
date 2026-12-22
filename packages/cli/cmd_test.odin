@@ -57,6 +57,7 @@ _load_test_cli_config :: proc(
 		}
 		fallback := config.Config{
 			project_root = start_dir,
+			workspace    = config.Workspace_Config{cache_dir = config.DEFAULT_WORKSPACE_CACHE_DIR},
 			map_cfg      = config.default_map_config(),
 			test         = config.default_test_config(),
 			valid        = true,
@@ -495,8 +496,8 @@ _cmd_test_unit :: proc(
 		}
 	}
 
-	// Resolve cache directory (`<project_root>/<cfg.map_cfg.cache_dir>`).
-	cache_rel := cfg.map_cfg.cache_dir if len(cfg.map_cfg.cache_dir) > 0 else config.DEFAULT_MAP_CACHE_DIR
+	// Resolve cache directory (`<project_root>/<cfg.workspace.cache_dir>`).
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 	cache_dir, cd_owned, cd_ok := _resolve_path_from_dir(cfg.project_root, cache_rel, allocator)
 	if !cd_ok {
 		_write_err_line(io_ctx.stderr, "error: failed to resolve cache directory")
@@ -912,8 +913,8 @@ _emit_informative_coverage :: proc(
 	}
 	defer test_coverage.coverage_report_destroy(&rep)
 
-	// Best-effort read-only join against `.mimir/cache/index.v1.sqlite` (silently degrades if absent).
-	if db_path, j_err := os.join_path({cache_dir, mimir_map.MAP_DB_FILENAME}, allocator); j_err == .None {
+	// Best-effort read-only join against `<cache_dir>/map/index.v1.sqlite` (silently degrades if absent).
+	if db_path, j_err := os.join_path({cache_dir, mimir_map.MAP_SUBDIR, mimir_map.MAP_DB_FILENAME}, allocator); j_err == .None {
 		defer delete(db_path, allocator)
 		_ = test_coverage.join_uncovered_exports(&rep, db_path, allocator)
 	}
@@ -1211,7 +1212,7 @@ _emit_node_v8_coverage :: proc(
 	}
 	defer test_coverage.coverage_report_destroy(&rep)
 
-	if db_path, j_err := os.join_path({cache_dir, mimir_map.MAP_DB_FILENAME}, allocator); j_err == .None {
+	if db_path, j_err := os.join_path({cache_dir, mimir_map.MAP_SUBDIR, mimir_map.MAP_DB_FILENAME}, allocator); j_err == .None {
 		defer delete(db_path, allocator)
 		_ = test_coverage.join_uncovered_exports(&rep, db_path, allocator)
 	}

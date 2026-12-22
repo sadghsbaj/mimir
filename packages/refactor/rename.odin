@@ -68,12 +68,13 @@ run_rename :: proc(
 	}
 	defer delete(abs_root, alloc)
 
-	cache_dir_abs, db_path, lock_path, db_ok := _rename_resolve_map_paths(abs_root, opts, alloc)
+	cache_dir_abs, map_dir_abs, db_path, lock_path, db_ok := _rename_resolve_map_paths(abs_root, opts, alloc)
 	if !db_ok {
 		res.error_detail = _rename_arena_clone(&res.arena_mem, "failed to resolve map index database path")
 		return res, .Invalid_Options
 	}
 	defer delete(cache_dir_abs, alloc)
+	defer delete(map_dir_abs, alloc)
 	defer delete(db_path, alloc)
 	defer delete(lock_path, alloc)
 
@@ -93,9 +94,9 @@ run_rename :: proc(
 		res.error_detail = _rename_arena_clone(&res.arena_mem, "workspace map index is read-only/immutable and cannot be synced; refusing stale rename")
 		return res, .Index_Error
 	}
-	// Explicitly verify cache directory itself AND lockfile are writable (catches `chmod 0555 .mimir/cache`
-	// even when pre-existing 0644 DB/lock files already exist inside it!).
-	if !_rename_cache_dir_is_writable(cache_dir_abs, alloc) {
+	// Explicitly verify cache directory, map subdir, AND lockfile are writable (catches `chmod 0555 .mimir/cache`
+	// or `chmod 0555 .mimir/cache/map` even when pre-existing 0644 DB/lock files already exist inside it!).
+	if !_rename_cache_dir_is_writable(cache_dir_abs, alloc) || !_rename_cache_dir_is_writable(map_dir_abs, alloc) {
 		res.error_detail = _rename_arena_clone(&res.arena_mem, "workspace map cache directory is read-only; refusing rename against potentially stale index")
 		return res, .Index_Error
 	}
@@ -1106,37 +1107,43 @@ _rename_resolve_map_paths :: proc(
 	abs_root: string,
 	opts: Rename_Options,
 	alloc: mem.Allocator,
-) -> (cache_dir_abs: string, db_path: string, lock_path: string, ok: bool) {
-	def_map := config.default_map_config()
+) -> (cache_dir_abs: string, map_dir_abs: string, db_path: string, lock_path: string, ok: bool) {
 	raw_cache := opts.cache_dir
-	if len(raw_cache) == 0 && opts.cfg != nil && len(opts.cfg.map_cfg.cache_dir) > 0 {
-		raw_cache = opts.cfg.map_cfg.cache_dir
+	if len(raw_cache) == 0 && opts.cfg != nil && len(opts.cfg.workspace.cache_dir) > 0 {
+		raw_cache = opts.cfg.workspace.cache_dir
 	}
 	if len(raw_cache) == 0 {
-		raw_cache = def_map.cache_dir
+		raw_cache = config.DEFAULT_WORKSPACE_CACHE_DIR
 	}
 	norm_cache, nc_ok := _rename_norm_rel_path(raw_cache, alloc)
 	if !nc_ok || len(norm_cache) == 0 {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	defer delete(norm_cache, alloc)
 
 	cdir_joined, cdir_err := os.join_path({abs_root, norm_cache}, alloc)
 	if cdir_err != nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
-	db_joined, db_err := os.join_path({cdir_joined, mimir_map.MAP_DB_FILENAME}, alloc)
-	if db_err != nil {
+	mdir_joined, mdir_err := os.join_path({cdir_joined, mimir_map.MAP_SUBDIR}, alloc)
+	if mdir_err != nil {
 		delete(cdir_joined, alloc)
-		return "", "", "", false
+		return "", "", "", "", false
 	}
-	lk_joined, lk_err := os.join_path({cdir_joined, mimir_map.MAP_LOCK_FILENAME}, alloc)
+	db_joined, db_err := os.join_path({mdir_joined, mimir_map.MAP_DB_FILENAME}, alloc)
+	if db_err != nil {
+		delete(mdir_joined, alloc)
+		delete(cdir_joined, alloc)
+		return "", "", "", "", false
+	}
+	lk_joined, lk_err := os.join_path({mdir_joined, mimir_map.MAP_LOCK_FILENAME}, alloc)
 	if lk_err != nil {
+		delete(mdir_joined, alloc)
 		delete(cdir_joined, alloc)
 		delete(db_joined, alloc)
-		return "", "", "", false
+		return "", "", "", "", false
 	}
-	return cdir_joined, db_joined, lk_joined, true
+	return cdir_joined, mdir_joined, db_joined, lk_joined, true
 }
 
 @(private = "file", require_results)

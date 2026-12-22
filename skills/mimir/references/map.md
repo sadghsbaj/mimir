@@ -19,10 +19,10 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 
 - **Config requirement:** Discovers `mimir.toml` (or `--config <path>`). Works out-of-the-box with `[workspace]` alone; optional `[map]` customizes defaults.
 - **Always indexes full `project_root`:** Invoking from a nested `cwd` or passing a `[path]` filter always syncs the full workspace index first, then scopes the query to that path.
-- **Cache layout:**
-  - `<cache_dir>/index.v1.sqlite` (default `.mimir/cache/index.v1.sqlite`) — WAL-mode SQLite index (`PRAGMA user_version = 1`).
-  - `<cache_dir>/index.v1.lock` — permanent sentinel advisory lockfile.
-  - `<cache_dir>/.gitignore` — auto-created with `*\n` so cache artifacts stay untracked while `.mimir/` itself remains version-controlled (**never** add `.mimir/` to root `.gitignore`).
+- **Cache layout (under `[workspace].cache_dir`, default `.mimir/cache`):**
+  - `<cache_dir>/map/index.v1.sqlite` (default `.mimir/cache/map/index.v1.sqlite`) — WAL-mode SQLite index (`PRAGMA user_version = 1`).
+  - `<cache_dir>/map/index.v1.lock` — permanent sentinel advisory lockfile.
+  - `<cache_dir>/.gitignore` — auto-created with `*\n` at the cache root so all subsystem cache artifacts (`map/`, `test/`, `mutate/`, `fuzz/`, `e2e/`, `browser/`) stay untracked while `.mimir/` itself remains version-controlled (**never** add `.mimir/` to root `.gitignore`).
 - **Sync behavior:**
   - **Zero-write fast path:** When file stats and manifests (`tsconfig.json`, `package.json`, `svelte.config.*`, `astro.config.*`) are unchanged, opens pure `READONLY` with zero disk writes.
   - **Incremental sync:** Parses only changed/added files in parallel, preserves `symbols.id` on body-only edits, re-links affected importers on export changes, and removes deleted files cleanly.
@@ -56,7 +56,7 @@ Auto-synced, SQLite-backed structural symbol, call, reference, and dependency ma
 | `mimir map show <target>` | `--with-types`, `--with-callers`, `--budget <tokens>` (`1..1000000`) | Extract exact line-numbered source block for `<target>`. `--with-types` appends exact definitions of referenced types/interfaces/enums/classes (degrading large classes to member outlines) and direct callee signatures; `--with-callers` appends direct exact callers. `--budget` enforces deterministic priority (1: target, 2: types, 3: callees, 4: callers; `est_tokens = (bytes + 3) / 4`) with explicit `truncated` marker when items are omitted or target is truncated at a line boundary. |
 | `mimir map sql "<SELECT ...>"` | `--format compact\|tsv\|json` (def `compact`), `--limit <N>` (`1..10000`, def `200`), `--timeout-ms <N>` (`1..60000`, def `3000`) | Execute a single read-only SQL/FTS5 query in a hardened SQLite sandbox (`--json` is equivalent to `--format json`). |
 | `mimir map status` | shared flags | Non-mutating health/staleness report: text shows `state` (`missing`/`clean`/`stale`), generation, counts, `delta=+added/~mod/-del`, DB size, caveats; `--json` emits `exists`, `schema_ok`, `stale`, `config_changed`, `manifests_changed`, `generation`, `files`, `symbols`, `edges`, `refs`, `added`, `modified`, `deleted`, `db_size_bytes` (plus `caveats`). |
-| `mimir map rebuild` | shared flags (except `--no-sync`) | Atomic full cold rebuild of `<cache_dir>/index.v1.sqlite` (replaces DB atomically under exclusive lock). |
+| `mimir map rebuild` | shared flags (except `--no-sync`) | Atomic full cold rebuild of `<cache_dir>/map/index.v1.sqlite` (replaces DB atomically under exclusive lock). |
 
 ### Exit Codes
 | Code | Meaning |

@@ -250,34 +250,22 @@ resolve_socket_path :: proc(
 	workspace_root: string,
 	session_name: string,
 	allocator: mem.Allocator,
+	cache_dir: string = "",
 ) -> (sock_path: string, used_fallback: bool, err: Daemon_Error) {
 	sess := sanitize_session_name(session_name, allocator)
 	defer delete(sess, allocator)
 
-	raw_ws := workspace_root
-	owns_raw := false
-	if len(raw_ws) == 0 {
-		cwd, cerr := os.get_working_directory(allocator)
-		if cerr != nil {
-			return "", false, .IO_Error
-		}
-		raw_ws = cwd
-		owns_raw = true
+	cache_root, browser_dir, rerr := resolve_browser_cache_dirs(workspace_root, cache_dir, allocator)
+	if rerr != .None {
+		return "", false, rerr
 	}
-	defer if owns_raw {
-		delete(raw_ws, allocator)
-	}
-
-	ws, clean_err := filepath.clean(raw_ws, allocator)
-	if clean_err != .None {
-		return "", false, .Alloc_Failed
-	}
-	defer delete(ws, allocator)
+	delete(cache_root, allocator)
+	defer delete(browser_dir, allocator)
 
 	sock_name := fmt.aprintf("daemon-%s.sock", sess, allocator = allocator)
 	defer delete(sock_name, allocator)
 
-	primary, jerr := filepath.join({ws, ".mimir", "cache", "e2e", sock_name}, allocator)
+	primary, jerr := filepath.join({browser_dir, sock_name}, allocator)
 	if jerr != .None {
 		return "", false, .Alloc_Failed
 	}
@@ -287,7 +275,7 @@ resolve_socket_path :: proc(
 	delete(primary, allocator)
 
 	// Runtime hash fallback when primary path exceeds 103-byte sun_path ceiling.
-	hash_in, herr := strings.concatenate({ws, "\x00", sess}, allocator)
+	hash_in, herr := strings.concatenate({browser_dir, "\x00", sess}, allocator)
 	if herr != .None {
 		return "", true, .Alloc_Failed
 	}

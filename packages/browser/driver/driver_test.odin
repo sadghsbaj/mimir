@@ -1868,3 +1868,227 @@ test_live_label_aria_and_crisp_x9454_x9459_diagnostics :: proc(t: ^testing.T) {
 		sess.last_error_detail,
 	)
 }
+
+@(private = "file")
+OOPIF_NetIdle_HTTP :: struct {
+	listener:   net.TCP_Socket,
+	port:       int,
+	oopif_port: int,
+	stop:       bool,
+}
+
+@(private = "file")
+oopif_netidle_http_proc :: proc(t: ^thread.Thread) {
+	srv := (^OOPIF_NetIdle_HTTP)(t.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
+		buf: [1024]u8
+		n, rerr := net.recv_tcp(sock, buf[:])
+		if rerr == nil && n > 0 {
+			req := string(buf[:n])
+			body := ""
+			owns := false
+			ctype := "text/html; charset=utf-8"
+			if strings.has_prefix(req, "GET /oopif") {
+				body = `<!doctype html><html><body><div id="oo-body">OOPIF Ready</div></body></html>`
+			} else if strings.has_prefix(req, "GET /slow-api") {
+				time.sleep(250 * time.Millisecond)
+				body = `{"done":true}`
+				ctype = "application/json"
+			} else if strings.has_prefix(req, "GET /with-slow-fetch") {
+				body = fmt.aprintf(
+					`<!doctype html><html><body><div id="main">Main</div><iframe id="f" src="http://localhost:%d/oopif"></iframe><script>window.__slowDone=false; fetch('/slow-api').then(function(){{ window.__slowDone=true; }});</script></body></html>`,
+					srv.oopif_port,
+					allocator = context.allocator,
+				)
+				owns = true
+			} else if strings.has_prefix(req, "GET /popup-oopif") {
+				body = fmt.aprintf(
+					`<!doctype html><html><body><iframe id="pf" src="http://localhost:%d/oopif"></iframe></body></html>`,
+					srv.oopif_port,
+					allocator = context.allocator,
+				)
+				owns = true
+			} else {
+				body = fmt.aprintf(
+					`<!doctype html><html><body><div id="main">Host</div><iframe id="f" src="http://localhost:%d/oopif"></iframe><a id="open-pop" href="/popup-oopif" target="_blank">Popup</a></body></html>`,
+					srv.oopif_port,
+					allocator = context.allocator,
+				)
+				owns = true
+			}
+			hdr := fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+				ctype,
+				len(body),
+				allocator = context.allocator,
+			)
+			_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+			_, _ = net.send_tcp(sock, transmute([]u8)body)
+			delete(hdr, context.allocator)
+			if owns {
+				delete(body, context.allocator)
+			}
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_chrome_oopif_networkidle_and_session_hardening :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	sock2, lerr2 := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr2 == nil)
+	ep2, _ := net.bound_endpoint(sock2)
+	srv2 := OOPIF_NetIdle_HTTP{listener = sock2, port = ep2.port}
+	th2 := thread.create(oopif_netidle_http_proc)
+	th2.data = &srv2
+	thread.start(th2)
+	defer {
+		sync.atomic_store_explicit(&srv2.stop, true, .Release)
+		_ = net.shutdown(sock2, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv2.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(sock2)
+		thread.join(th2)
+		thread.destroy(th2)
+	}
+
+	sock1, lerr1 := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr1 == nil)
+	ep1, _ := net.bound_endpoint(sock1)
+	srv1 := OOPIF_NetIdle_HTTP{listener = sock1, port = ep1.port, oopif_port = ep2.port}
+	th1 := thread.create(oopif_netidle_http_proc)
+	th1.data = &srv1
+	thread.start(th1)
+	defer {
+		sync.atomic_store_explicit(&srv1.stop, true, .Release)
+		_ = net.shutdown(sock1, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv1.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(sock1)
+		thread.join(th1)
+		thread.destroy(th1)
+	}
+
+	br, detail, berr := browser_launch(
+		bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto, startup_timeout_ms = 15_000},
+		alloc,
+	)
+	delete(detail, alloc)
+	testing.expect_value(t, berr, Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	defer browser_close(br)
+
+	// 1. RT-3 P2-14: `session_create` confines `opts.cache_dir` to `workspace_root` (rejecting traversal/escape!).
+	tmp_ws, tmp_err := os.make_directory_temp("", "mimir-sess-cache-confine-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_ws)
+		delete(tmp_ws, alloc)
+	}
+	{
+		bad_s1, bad_e1 := session_create(br.cdp, Session_Options{workspace_root = tmp_ws, cache_dir = "../../outside"}, alloc)
+		testing.expect_value(t, bad_e1, Driver_Error.Path_Escape)
+		testing.expect(t, bad_s1 == nil)
+
+		bad_s2, bad_e2 := session_create(br.cdp, Session_Options{workspace_root = tmp_ws, cache_dir = "/etc"}, alloc)
+		testing.expect_value(t, bad_e2, Driver_Error.Path_Escape)
+		testing.expect(t, bad_s2 == nil)
+	}
+
+	sess, serr := session_create(br.cdp, Session_Options{workspace_root = tmp_ws, cache_dir = ".custom-cache"}, alloc)
+	testing.expect_value(t, serr, Driver_Error.None)
+	if serr != .None {
+		return
+	}
+	defer session_close(sess)
+	testing.expect(t, strings.contains(sess.downloads_dir, "/.custom-cache/e2e/downloads"))
+
+	// 2. QA #6: `goto(..., .Load)` + `wait_for_network_idle` on page with cross-site OOPIF `<iframe>` MUST NOT hang!
+	base_url := fmt.aprintf("http://127.0.0.1:%d/", srv1.port, allocator = alloc)
+	defer delete(base_url, alloc)
+	testing.expect_value(t, goto(sess, base_url, .Load, 10_000), Driver_Error.None)
+	testing.expect_value(t, wait_for_network_idle(sess, 300, 4000), Driver_Error.None)
+
+	// 3. Re-navigating the OOPIF followed by `wait_for_network_idle` MUST also pass cleanly!
+	{
+		renav_js := fmt.aprintf(`document.getElementById("f").src = "http://localhost:%d/oopif?v=2"; "ok"`, srv2.port, allocator = alloc)
+		defer delete(renav_js, alloc)
+		out_s, eerr := eval_string(sess, renav_js, alloc)
+		delete(out_s, alloc)
+		testing.expect_value(t, eerr, Driver_Error.None)
+		testing.expect_value(t, wait_for_network_idle(sess, 300, 4000), Driver_Error.None)
+	}
+
+	// 4. `goto(..., .Network_Idle)` on page with BOTH cross-site OOPIF AND slow 250ms `fetch('/slow-api')`
+	//    MUST wait for `/slow-api` to finish (zero regression!) AND return `.None` without hanging!
+	{
+		slow_url := fmt.aprintf("http://127.0.0.1:%d/with-slow-fetch", srv1.port, allocator = alloc)
+		defer delete(slow_url, alloc)
+		testing.expect_value(t, goto(sess, slow_url, .Network_Idle, 5000), Driver_Error.None)
+		done_s, derr2 := eval_string(sess, "String(window.__slowDone)", alloc)
+		defer delete(done_s, alloc)
+		testing.expect_value(t, derr2, Driver_Error.None)
+		testing.expect_value(t, done_s, "true")
+	}
+
+	// 5. RT-3 P2-14: `ensure_child_dom_enabled` caches child session ID AND `close_tab` prunes BOTH
+	//    `enabled_css_sessions` and `enabled_child_dom_sessions` for the closed tab + its OOPIF children!
+	{
+		testing.expect_value(t, goto(sess, base_url, .Load, 10_000), Driver_Error.None)
+		testing.expect_value(t, click(sess, "#open-pop", 5000), Driver_Error.None)
+		pop_tab, pop_err := wait_popup(sess, 5000, alloc)
+		defer tab_info_destroy(&pop_tab, alloc)
+		testing.expect_value(t, pop_err, Driver_Error.None)
+		pop_sid, _ := strings.clone(sess.session_id, alloc)
+		defer delete(pop_sid, alloc)
+
+		// Inspect OOPIF element inside popup tab so BOTH `enabled_css_sessions` and `enabled_child_dom_sessions` populate!
+		pop_insp_ok := false
+		for _ in 0 ..< 40 {
+			ir, ierr := inspect_element(sess, `iframe#pf >> #oo-body`, Inspect_Options{matched = true}, alloc)
+			if ierr == .None {
+				inspect_result_destroy(&ir)
+				pop_insp_ok = true
+				break
+			}
+			inspect_result_destroy(&ir)
+			time.sleep(50 * time.Millisecond)
+		}
+		testing.expect(t, pop_insp_ok)
+		testing.expect_value(t, ensure_css_enabled(sess, pop_sid), Driver_Error.None)
+		testing.expect(t, len(sess.enabled_child_dom_sessions) >= 1, "ensure_child_dom_enabled must record enabled child session ID")
+		testing.expect(t, len(sess.enabled_css_sessions) >= 2)
+
+		children := cdp.child_frames_for_parent(sess.cdp, pop_sid, alloc)
+		defer cdp.child_frame_sessions_destroy(children, alloc)
+		testing.expect(t, len(children) >= 1)
+		child_sid := children[0].session_id
+
+		// Close popup tab -> both popup session AND its OOPIF child session MUST be pruned from caches!
+		testing.expect_value(t, close_tab(sess), Driver_Error.None)
+		_, still_css_tab := sess.enabled_css_sessions[pop_sid]
+		_, still_css_child := sess.enabled_css_sessions[child_sid]
+		_, still_dom_child := sess.enabled_child_dom_sessions[child_sid]
+		testing.expect(t, !still_css_tab, "closed tab session must be pruned from enabled_css_sessions")
+		testing.expect(t, !still_css_child, "closed tab OOPIF child must be pruned from enabled_css_sessions")
+		testing.expect(t, !still_dom_child, "closed tab OOPIF child must be pruned from enabled_child_dom_sessions")
+	}
+}

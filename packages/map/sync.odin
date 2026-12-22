@@ -23,6 +23,7 @@ _Effective_Opts :: struct {
 	project_root:      string,
 	cache_dir_rel:     string,
 	cache_dir_abs:     string,
+	map_dir_abs:       string,
 	db_path:           string,
 	lock_path:         string,
 	include:           []string,
@@ -79,6 +80,9 @@ _effective_opts_destroy :: proc(eo: ^_Effective_Opts, alloc: mem.Allocator) {
 	if len(eo.cache_dir_abs) > 0 {
 		delete(eo.cache_dir_abs, alloc)
 	}
+	if len(eo.map_dir_abs) > 0 {
+		delete(eo.map_dir_abs, alloc)
+	}
 	if len(eo.db_path) > 0 {
 		delete(eo.db_path, alloc)
 	}
@@ -123,10 +127,11 @@ _resolve_effective_opts :: proc(opts: Map_Options, alloc: mem.Allocator) -> (_Ef
 
 	def_map := config.default_map_config()
 	cfg_map := def_map
+	ws_cache_dir := config.DEFAULT_WORKSPACE_CACHE_DIR
 	if opts.cfg != nil {
 		cfg_map = opts.cfg.map_cfg
-		if len(cfg_map.cache_dir) == 0 {
-			cfg_map.cache_dir = def_map.cache_dir
+		if len(opts.cfg.workspace.cache_dir) > 0 {
+			ws_cache_dir = opts.cfg.workspace.cache_dir
 		}
 		if cfg_map.max_file_size <= 0 {
 			cfg_map.max_file_size = def_map.max_file_size
@@ -136,7 +141,7 @@ _resolve_effective_opts :: proc(opts: Map_Options, alloc: mem.Allocator) -> (_Ef
 		}
 	}
 
-	raw_cache := opts.cache_dir if len(opts.cache_dir) > 0 else cfg_map.cache_dir
+	raw_cache := opts.cache_dir if len(opts.cache_dir) > 0 else ws_cache_dir
 	norm_cache, nc_ok := _normalize_rel_path(raw_cache, alloc)
 	if !nc_ok || len(norm_cache) == 0 {
 		_effective_opts_destroy(&eo, alloc)
@@ -152,14 +157,21 @@ _resolve_effective_opts :: proc(opts: Map_Options, alloc: mem.Allocator) -> (_Ef
 	}
 	eo.cache_dir_abs = cache_abs
 
-	db_p, db_ok := _join_path_alloc(eo.cache_dir_abs, MAP_DB_FILENAME, alloc)
+	map_abs, ma_ok := _join_path_alloc(eo.cache_dir_abs, MAP_SUBDIR, alloc)
+	if !ma_ok {
+		_effective_opts_destroy(&eo, alloc)
+		return {}, .OOM
+	}
+	eo.map_dir_abs = map_abs
+
+	db_p, db_ok := _join_path_alloc(eo.map_dir_abs, MAP_DB_FILENAME, alloc)
 	if !db_ok {
 		_effective_opts_destroy(&eo, alloc)
 		return {}, .OOM
 	}
 	eo.db_path = db_p
 
-	lk_p, lk_ok := _join_path_alloc(eo.cache_dir_abs, MAP_LOCK_FILENAME, alloc)
+	lk_p, lk_ok := _join_path_alloc(eo.map_dir_abs, MAP_LOCK_FILENAME, alloc)
 	if !lk_ok {
 		_effective_opts_destroy(&eo, alloc)
 		return {}, .OOM
@@ -512,8 +524,8 @@ _open_synced_session :: proc(
 	}
 	defer workspace.walk_result_destroy(&walk_res)
 
-	// Ensure `<cache_dir>` + `<cache_dir>/.gitignore` ("*\n") if writable; otherwise try readonly immutable fallback (B3).
-	cache_writable := ensure_cache_dir_and_gitignore(eo.cache_dir_abs, alloc)
+	// Ensure `<cache_dir>` + `<cache_dir>/.gitignore` ("*\n") AND `<cache_dir>/map` if writable; otherwise try readonly immutable fallback (B3).
+	cache_writable := ensure_map_cache_dirs(eo.cache_dir_abs, eo.map_dir_abs, alloc)
 	if !cache_writable {
 		if force_rebuild {
 			return {}, .Lock_Error
@@ -1110,7 +1122,7 @@ _atomic_cold_build :: proc(
 	// 2. Build into temp DB in DELETE journal mode so rename is clean and atomic!
 	tmp_name := fmt.aprintf("index.v1.tmp.%d.sqlite", _current_pid(), allocator = alloc)
 	defer delete(tmp_name, alloc)
-	tmp_path, tp_ok := _join_path_alloc(eo.cache_dir_abs, tmp_name, alloc)
+	tmp_path, tp_ok := _join_path_alloc(eo.map_dir_abs, tmp_name, alloc)
 	if !tp_ok {
 		return {}, .OOM
 	}

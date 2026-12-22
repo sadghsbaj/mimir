@@ -33,6 +33,7 @@ daemon_signal_handler :: proc "c" (sig: posix.Signal) {
 
 Server_Config :: struct {
 	workspace_root:   string,
+	cache_dir:        string,
 	session_name:     string,
 	state_path:       string,
 	sock_path:        string,
@@ -50,6 +51,7 @@ Server :: struct {
 	wake_r:           posix.FD,
 	wake_w:           posix.FD,
 	workspace_root:   string,
+	cache_dir:        string,
 	session_name:     string,
 	state_path:       string,
 	sock_path:        string,
@@ -155,11 +157,19 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 
 	sess_name := sanitize_session_name(cfg.session_name, allocator)
 
+	if len(cfg.sock_path) == 0 || len(cfg.state_path) == 0 {
+		if croot, bdir, rerr := resolve_browser_cache_dirs(cfg.workspace_root, cfg.cache_dir, allocator); rerr == .None {
+			ensure_cache_root_gitignore(croot, allocator)
+			delete(croot, allocator)
+			delete(bdir, allocator)
+		}
+	}
+
 	sock_path := ""
 	if len(cfg.sock_path) > 0 {
 		sock_path, _ = strings.clone(cfg.sock_path, allocator)
 	} else {
-		sp, _, serr := resolve_socket_path(cfg.workspace_root, sess_name, allocator)
+		sp, _, serr := resolve_socket_path(cfg.workspace_root, sess_name, allocator, cfg.cache_dir)
 		if serr != .None {
 			delete(sess_name, allocator)
 			return nil, serr
@@ -171,7 +181,7 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 	if len(cfg.state_path) > 0 {
 		state_path, _ = strings.clone(cfg.state_path, allocator)
 	} else {
-		stp, sterr := resolve_state_path(cfg.workspace_root, sess_name, allocator)
+		stp, sterr := resolve_state_path(cfg.workspace_root, sess_name, allocator, cfg.cache_dir)
 		if sterr != .None {
 			delete(sock_path, allocator)
 			delete(sess_name, allocator)
@@ -283,6 +293,10 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 	if len(cfg.workspace_root) > 0 {
 		ws_root, _ = strings.clone(cfg.workspace_root, allocator)
 	}
+	cache_dir := ""
+	if len(cfg.cache_dir) > 0 {
+		cache_dir, _ = strings.clone(cfg.cache_dir, allocator)
+	}
 
 	now_tick := time.tick_now()._nsec
 	started_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
@@ -293,6 +307,7 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 		wake_r           = pipes[0],
 		wake_w           = pipes[1],
 		workspace_root   = ws_root,
+		cache_dir        = cache_dir,
 		session_name     = sess_name,
 		state_path       = state_path,
 		sock_path        = sock_path,
@@ -373,6 +388,7 @@ server_destroy :: proc(srv: ^Server) {
 	a := srv.allocator
 	destroy_chrome_options(&srv.browser_opts, a)
 	delete(srv.workspace_root, a)
+	delete(srv.cache_dir, a)
 	delete(srv.session_name, a)
 	delete(srv.state_path, a)
 	delete(srv.sock_path, a)
@@ -395,7 +411,10 @@ ensure_browser_session :: proc(srv: ^Server) -> (string, bool) {
 	if srv.session == nil {
 		sess, serr := driver.session_create(
 			srv.browser.cdp,
-			driver.Session_Options{workspace_root = srv.workspace_root},
+			driver.Session_Options{
+				workspace_root = srv.workspace_root,
+				cache_dir      = srv.cache_dir,
+			},
 			srv.allocator,
 		)
 		if serr != .None {
@@ -549,6 +568,7 @@ handle_client_connection :: proc(srv: ^Server, client_fd: posix.FD) {
 			&sc,
 			runner.Run_Options{
 				workspace_root   = srv.workspace_root,
+				cache_dir        = srv.cache_dir,
 				existing_browser = srv.browser,
 			},
 			srv.allocator,
@@ -590,6 +610,114 @@ handle_client_connection :: proc(srv: ^Server, client_fd: posix.FD) {
 		cdp.jw_end_object(&w)
 		cdp.jw_end_object(&w)
 		_ = ipc_write_line(client_fd, cdp.jw_string(&w), 5000)
+
+	case "inspect":
+		if err_msg, ok := ensure_browser_session(srv); !ok {
+			write_error_response(client_fd, "BROWSER_ERROR", err_msg, srv.allocator)
+			delete(err_msg, srv.allocator)
+			return
+		}
+		selector := ""
+		opts := driver.Inspect_Options{}
+		out_fmt := "text"
+		if p_obj, has_p := json.object_get_object(root_obj, "params"); has_p {
+			selector, _ = json.object_get_string(p_obj, "selector")
+			opts.props, _ = json.object_get_string(p_obj, "props")
+			opts.matched, _ = json.object_get_bool(p_obj, "matched")
+			opts.vars, _ = json.object_get_bool(p_obj, "vars")
+			opts.include_ua, _ = json.object_get_bool(p_obj, "include_ua")
+			if to_i, has_to := json.object_get_int(p_obj, "timeout_ms"); has_to && to_i > 0 {
+				opts.timeout_ms = int(to_i)
+			}
+			if fm, has_fm := json.object_get_string(p_obj, "format"); has_fm && len(fm) > 0 {
+				out_fmt = fm
+			}
+		}
+		if len(strings.trim_space(selector)) == 0 {
+			write_error_response(client_fd, "INVALID_PARAMS", "missing 'selector'", srv.allocator)
+			return
+		}
+		if out_fmt != "text" && out_fmt != "json" {
+			write_error_response(client_fd, "INVALID_PARAMS", "invalid 'format' (expected text|json)", srv.allocator)
+			return
+		}
+		ir, ierr := driver.inspect_element(srv.session, selector, opts, srv.allocator)
+		if ierr != .None {
+			detail := srv.session.last_error_detail if len(srv.session.last_error_detail) > 0 else "inspect failed"
+			write_error_response(client_fd, driver.driver_error_code(ierr), detail, srv.allocator)
+			return
+		}
+		defer driver.inspect_result_destroy(&ir)
+
+		cdp.jw_begin_object(&w)
+		cdp.jw_kv_bool(&w, "ok", true)
+		cdp.jw_key(&w, "result")
+		cdp.jw_begin_object(&w)
+		cdp.jw_kv_string(&w, "format", out_fmt)
+		if out_fmt == "json" {
+			js := driver.format_inspect_json(&ir, srv.allocator)
+			defer delete(js, srv.allocator)
+			cdp.jw_kv_raw(&w, "data", js)
+		} else {
+			txt := driver.format_inspect_text(&ir, srv.allocator)
+			defer delete(txt, srv.allocator)
+			cdp.jw_kv_string(&w, "text", txt)
+		}
+		cdp.jw_end_object(&w)
+		cdp.jw_end_object(&w)
+		_ = ipc_write_line(client_fd, cdp.jw_string(&w), 10_000)
+
+	case "audit":
+		if err_msg, ok := ensure_browser_session(srv); !ok {
+			write_error_response(client_fd, "BROWSER_ERROR", err_msg, srv.allocator)
+			delete(err_msg, srv.allocator)
+			return
+		}
+		opts := driver.Audit_Options{}
+		out_fmt := "text"
+		if p_obj, has_p := json.object_get_object(root_obj, "params"); has_p {
+			opts.selector, _ = json.object_get_string(p_obj, "selector")
+			opts.checks, _ = json.object_get_string(p_obj, "checks")
+			if mi, has_mi := json.object_get_int(p_obj, "max_issues"); has_mi && mi > 0 {
+				opts.max_issues = int(mi)
+			}
+			if to_i, has_to := json.object_get_int(p_obj, "timeout_ms"); has_to && to_i > 0 {
+				opts.timeout_ms = int(to_i)
+			}
+			if fm, has_fm := json.object_get_string(p_obj, "format"); has_fm && len(fm) > 0 {
+				out_fmt = fm
+			}
+		}
+		if out_fmt != "text" && out_fmt != "json" {
+			write_error_response(client_fd, "INVALID_PARAMS", "invalid 'format' (expected text|json)", srv.allocator)
+			return
+		}
+		ar, aerr := driver.audit_layout(srv.session, opts, srv.allocator)
+		if aerr != .None {
+			detail := srv.session.last_error_detail if len(srv.session.last_error_detail) > 0 else "audit failed"
+			write_error_response(client_fd, driver.driver_error_code(aerr), detail, srv.allocator)
+			return
+		}
+		defer driver.audit_result_destroy(&ar)
+
+		cdp.jw_begin_object(&w)
+		cdp.jw_kv_bool(&w, "ok", true)
+		cdp.jw_key(&w, "result")
+		cdp.jw_begin_object(&w)
+		cdp.jw_kv_string(&w, "format", out_fmt)
+		cdp.jw_kv_int(&w, "total_issues", i64(ar.total_issues))
+		if out_fmt == "json" {
+			js := driver.format_audit_json(&ar, srv.allocator)
+			defer delete(js, srv.allocator)
+			cdp.jw_kv_raw(&w, "data", js)
+		} else {
+			txt := driver.format_audit_text(&ar, srv.allocator)
+			defer delete(txt, srv.allocator)
+			cdp.jw_kv_string(&w, "text", txt)
+		}
+		cdp.jw_end_object(&w)
+		cdp.jw_end_object(&w)
+		_ = ipc_write_line(client_fd, cdp.jw_string(&w), 10_000)
 
 	case:
 		write_error_response(client_fd, "UNKNOWN_CMD", cmd, srv.allocator)

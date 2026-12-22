@@ -9,6 +9,7 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import "mimir:arena"
 import "mimir:diag"
@@ -971,10 +972,17 @@ export const propClamp = {
 	testing.expect(t, len(crash_path) > 0 && os.is_file(crash_path), "crash artifact JSON must exist")
 	testing.expect_value(t, rep.findings[0].args_js, "(51)")
 
-	// Verify .mimir/.gitignore was auto-created!
-	gi_path, _ := os.join_path({dir, ".mimir", ".gitignore"}, alloc)
+	// Verify root `<cache_dir>/.gitignore` was auto-created with `"*\n"` (and `.mimir/.gitignore` was NOT created!).
+	gi_path, _ := os.join_path({dir, ".mimir", "cache", ".gitignore"}, alloc)
 	defer delete(gi_path, alloc)
-	testing.expect(t, os.is_file(gi_path), ".mimir/.gitignore must be auto-created")
+	testing.expect(t, os.is_file(gi_path), ".mimir/cache/.gitignore must be auto-created")
+	if gi_data, gi_err := os.read_entire_file(gi_path, alloc); gi_err == nil {
+		testing.expect_value(t, string(gi_data), "*\n")
+		delete(gi_data, alloc)
+	}
+	mimir_gi, _ := os.join_path({dir, ".mimir", ".gitignore"}, alloc)
+	defer delete(mimir_gi, alloc)
+	testing.expect(t, !os.exists(mimir_gi), ".mimir/.gitignore must NOT be created")
 
 	// 2. --repro on buggy code MUST fail fast (<500ms)!
 	repro_fail, rf_ok := run_fuzz(Fuzz_Options{
@@ -2830,4 +2838,117 @@ test_p2_proto_pollution_key_formatting :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+@(private = "file")
+_Fuzz_GI_Race_Arg :: struct {
+	ws_root:   string,
+	cache_dir: string,
+	barrier:   ^sync.Barrier,
+	alloc:     mem.Allocator,
+}
+
+@(private = "file")
+_fuzz_gi_race_worker :: proc(t: ^thread.Thread) {
+	arg := (^_Fuzz_GI_Race_Arg)(t.data)
+	defer free_all(context.temp_allocator)
+	sync.barrier_wait(arg.barrier)
+	ensure_mimir_gitignore(arg.ws_root, arg.cache_dir, arg.alloc)
+}
+
+@(private = "file")
+_fuzz_make_symlink :: proc(target: string, link_path: string, alloc: mem.Allocator) -> bool {
+	tc, e1 := strings.clone_to_cstring(target, alloc)
+	if e1 != .None {
+		return false
+	}
+	defer delete(tc, alloc)
+	lc, e2 := strings.clone_to_cstring(link_path, alloc)
+	if e2 != .None {
+		return false
+	}
+	defer delete(lc, alloc)
+	return posix.symlink(tc, lc) == .OK
+}
+
+@(test)
+test_f1_ensure_mimir_gitignore_bounds_race_and_symlink_confinement :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	ws := _make_temp_test_dir("f1_gi_ws", alloc)
+	defer {
+		_ = os.remove_all(ws)
+		delete(ws, alloc)
+	}
+	outside := _make_temp_test_dir("f1_gi_out", alloc)
+	defer {
+		_ = os.remove_all(outside)
+		delete(outside, alloc)
+	}
+
+	// 1. RT-1 #2: Edge-case inputs ("/", "///", "\\", "fuzz") MUST NEVER panic with slice OOB!
+	ensure_mimir_gitignore(ws, "/", alloc)
+	ensure_mimir_gitignore(ws, "///", alloc)
+	ensure_mimir_gitignore(ws, "\\", alloc)
+	ensure_mimir_gitignore(ws, "fuzz", alloc)
+
+	ws_gi, _ := os.join_path({ws, ".gitignore"}, alloc)
+	defer delete(ws_gi, alloc)
+	testing.expect(t, !os.exists(ws_gi), "must never write <project_root>/.gitignore")
+
+	// 2. Fresh-cache parallel contention across 8 threads creates `<ws>/.mimir/cache/.gitignore` cleanly.
+	fuzz_cache, _ := os.join_path({ws, ".mimir", "cache", "fuzz"}, alloc)
+	defer delete(fuzz_cache, alloc)
+
+	THREADS :: 8
+	barrier: sync.Barrier
+	sync.barrier_init(&barrier, THREADS)
+	args: [THREADS]_Fuzz_GI_Race_Arg
+	threads: [THREADS]^thread.Thread
+	for i in 0 ..< THREADS {
+		args[i] = _Fuzz_GI_Race_Arg{
+			ws_root   = ws,
+			cache_dir = fuzz_cache,
+			barrier   = &barrier,
+			alloc     = alloc,
+		}
+		threads[i] = thread.create(_fuzz_gi_race_worker)
+		threads[i].data = &args[i]
+		thread.start(threads[i])
+	}
+	for i in 0 ..< THREADS {
+		thread.join(threads[i])
+		thread.destroy(threads[i])
+	}
+
+	cache_gi, _ := os.join_path({ws, ".mimir", "cache", ".gitignore"}, alloc)
+	defer delete(cache_gi, alloc)
+	gi_bytes, rerr := os.read_entire_file(cache_gi, alloc)
+	testing.expect_value(t, rerr, nil)
+	if rerr == nil {
+		defer delete(gi_bytes, alloc)
+		testing.expect_value(t, string(gi_bytes), "*\n")
+	}
+
+	// 3. Symlinked cache_dir escaping `ws` (direct & `<link>/fuzz` & dangling) MUST NOT write outside!
+	esc_link, _ := os.join_path({ws, ".esc-cache"}, alloc)
+	defer delete(esc_link, alloc)
+	testing.expect(t, _fuzz_make_symlink(outside, esc_link, alloc))
+	esc_fuzz, _ := os.join_path({esc_link, "fuzz"}, alloc)
+	defer delete(esc_fuzz, alloc)
+
+	ensure_mimir_gitignore(ws, esc_link, alloc)
+	ensure_mimir_gitignore(ws, esc_fuzz, alloc)
+
+	outside_gi, _ := os.join_path({outside, ".gitignore"}, alloc)
+	defer delete(outside_gi, alloc)
+	testing.expect(t, !os.exists(outside_gi), "symlink escape must NEVER write outside/.gitignore")
+
+	dang_target, _ := os.join_path({outside, "never-created"}, alloc)
+	defer delete(dang_target, alloc)
+	dang_link, _ := os.join_path({ws, ".dang-cache"}, alloc)
+	defer delete(dang_link, alloc)
+	testing.expect(t, _fuzz_make_symlink(dang_target, dang_link, alloc))
+	ensure_mimir_gitignore(ws, dang_link, alloc)
+	testing.expect(t, !os.exists(dang_target))
 }

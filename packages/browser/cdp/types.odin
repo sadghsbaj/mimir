@@ -13,6 +13,7 @@ NETWORK_RING_CAP :: 512
 DIALOG_RING_CAP :: 64
 DOWNLOAD_RING_CAP :: 64
 ASYNC_QUEUE_CAP :: 256
+STYLESHEET_MAP_CAP :: 512
 
 // Concept Red-Team B7: Chrome CDP payloads can contain JS lone UTF-16 surrogates
 // and deep DOM/AX trees -> parse with allow_lone_surrogates = true and max_depth = 512.
@@ -114,6 +115,34 @@ Dialog_Policy :: enum u8 {
 	Auto_Accept  = 1,
 }
 
+Style_Sheet_Meta :: struct {
+	style_sheet_id: string,
+	source_url:     string,
+	origin:         string,
+	title:          string,
+	start_line:     i64,
+	start_column:   i64,
+	is_inline:      bool,
+	has_source_url: bool,
+}
+
+style_sheet_meta_destroy :: proc(m: ^Style_Sheet_Meta, allocator: mem.Allocator) {
+	if m == nil || allocator.procedure == nil {
+		return
+	}
+	delete(m.style_sheet_id, allocator)
+	delete(m.source_url, allocator)
+	delete(m.origin, allocator)
+	delete(m.title, allocator)
+	m^ = {}
+}
+
+Inflight_Request :: struct {
+	slot:        int,
+	frame_id:    string,
+	is_document: bool,
+}
+
 Session_Telemetry :: struct {
 	mu:                     sync.Mutex,
 	allocator:              mem.Allocator,
@@ -139,10 +168,13 @@ Session_Telemetry :: struct {
 	dialog_head:            int,
 	dialog_count:           int,
 
-	inflight_requests:      map[string]int, // requestId -> ring slot
+	inflight_requests:      map[string]Inflight_Request, // requestId -> ring slot + frame metadata
 	inflight_count:         i64,
 	last_network_ns:        i64,
 
+	style_sheets:           map[string]Style_Sheet_Meta, // styleSheetId -> header metadata (bounded at STYLESHEET_MAP_CAP)
+
+	main_frame_id:          string,
 	frame_navigated_seq:    u64,
 	load_event_fired:       bool,
 	dom_content_loaded:     bool,

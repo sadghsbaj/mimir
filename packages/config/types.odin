@@ -18,6 +18,9 @@ CONFIG_SOURCE_ID :: sp.Source_Id(1)
 MAX_CONFIG_FILE_BYTES :: 1024 * 1024 // 1 MiB DoS guard
 MAX_THREADS           :: 256
 
+// Workspace unified cache directory default (strictly relative inside project_root).
+DEFAULT_WORKSPACE_CACHE_DIR :: ".mimir/cache"
+
 // Formatter numeric bounds.
 FMT_LINE_WIDTH_MIN   :: 40
 FMT_LINE_WIDTH_MAX   :: 200
@@ -25,7 +28,6 @@ FMT_INDENT_WIDTH_MIN :: 1
 FMT_INDENT_WIDTH_MAX :: 8
 
 // Map index configuration defaults and numeric bounds.
-DEFAULT_MAP_CACHE_DIR     :: ".mimir/cache"
 DEFAULT_MAP_MAX_FILE_SIZE :: i64(4 * 1024 * 1024) // 4 MiB
 MIN_MAP_MAX_FILE_SIZE     :: i64(1024)
 MAX_MAP_MAX_FILE_SIZE     :: i64(64 * 1024 * 1024) // 64 MiB
@@ -127,11 +129,11 @@ MAX_TEST_E2E_MAX_RUNS                  :: 500
 DEFAULT_TEST_E2E_IDLE_TIMEOUT_S        :: 900
 MIN_TEST_E2E_IDLE_TIMEOUT_S            :: 30
 MAX_TEST_E2E_IDLE_TIMEOUT_S            :: 86400
+MAX_TEST_E2E_READY_PATTERN_BYTES       :: 4096
 
 @(rodata)
-DEFAULT_TEST_E2E_PATTERN := [2]string{
+DEFAULT_TEST_E2E_PATTERN := [1]string{
 	"**/*.e2e.toml",
-	"**/*.e2e.json",
 }
 
 // Configuration diagnostic codes partitioned in mimir:diag bucket X9100..=X9199.
@@ -180,6 +182,7 @@ DIAG_X_FMT_CSS_ORDER_OUTDATED :: diag.Diag_Code(9201)
 Workspace_Config :: struct {
 	include:           []string,
 	ignore:            []string,
+	cache_dir:         string, // optional, default ".mimir/cache", strictly relative inside project_root
 	threads:           int,
 	respect_gitignore: bool,
 }
@@ -315,7 +318,6 @@ Lint_Override :: struct {
 
 // Optional [map] configuration section (opt-in per project; falls back to canonical defaults when omitted).
 Map_Config :: struct {
-	cache_dir:      string,   // default ".mimir/cache", strictly relative inside project_root
 	include_locals: bool,     // default false (controls non-callable block-local vars; callable/enclosing symbols always indexed)
 	max_file_size:  i64,      // default 4 MiB, range [1024..67108864]
 	test_patterns:  []string, // default ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
@@ -326,7 +328,6 @@ Map_Config :: struct {
 @(require_results)
 default_map_config :: proc "contextless" () -> Map_Config {
 	return Map_Config{
-		cache_dir      = DEFAULT_MAP_CACHE_DIR,
 		include_locals = false,
 		max_file_size  = DEFAULT_MAP_MAX_FILE_SIZE,
 		test_patterns  = DEFAULT_MAP_TEST_PATTERNS[:],
@@ -397,6 +398,8 @@ Test_E2E_Config :: struct {
 	url:                   string,
 	start_command:         []string,
 	ready_path:            string,
+	ready_contains:        string,
+	ready_url_pattern:     string,
 	browser:               string,
 	viewport:              string,
 	testid_attr:           string,
@@ -473,8 +476,10 @@ default_test_e2e_config :: proc "contextless" () -> Test_E2E_Config {
 		url                   = DEFAULT_TEST_E2E_URL,
 		start_command         = nil,
 		ready_path            = DEFAULT_TEST_E2E_READY_PATH,
+		ready_contains        = "",
+		ready_url_pattern     = "",
 		ready_timeout_ms      = DEFAULT_TEST_E2E_READY_TIMEOUT_MS,
-		reuse_existing_server = true,
+		reuse_existing_server = false,
 		browser               = "",
 		headless              = true,
 		no_sandbox            = .Auto,
