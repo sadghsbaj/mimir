@@ -295,12 +295,47 @@ _cmd_perf_run :: proc(
 		has_base = true
 	}
 
+	resolved_targets, rt_err := make([dynamic]string, 0, len(targets), allocator)
+	if rt_err != .None {
+		_emit_perf_error(io_ctx, json_mode, "X19208", "error: out of memory")
+		return .IO_Error
+	}
+	defer {
+		for rt in resolved_targets {
+			delete(rt, allocator)
+		}
+		delete(resolved_targets)
+	}
+	for raw in targets {
+		hash_idx := strings.index_byte(raw, '#')
+		file_part := raw[:hash_idx] if hash_idx >= 0 else raw
+		suffix := raw[hash_idx:] if hash_idx >= 0 else ""
+		if len(file_part) > 0 && !os.is_absolute_path(file_part) {
+			joined, jerr := os.join_path({start_dir, file_part}, allocator)
+			if jerr == .None {
+				if len(suffix) > 0 {
+					combined, cerr := strings.concatenate({joined, suffix}, allocator)
+					delete(joined, allocator)
+					if cerr == .None {
+						_, _ = append(&resolved_targets, combined)
+						continue
+					}
+				} else {
+					_, _ = append(&resolved_targets, joined)
+					continue
+				}
+			}
+		}
+		cloned, _ := strings.clone(raw, allocator)
+		_, _ = append(&resolved_targets, cloned)
+	}
+
 	rep := perf.run_node_perf(
 		perf.Node_Run_Options{
 			project_root = cfg.project_root,
 			cache_dir    = cache_rel,
 			node_binary  = node_bin,
-			targets      = targets[:],
+			targets      = resolved_targets[:],
 			filter       = filter,
 			args_json    = args_json,
 			clone_args   = clone_args,
@@ -328,7 +363,31 @@ _cmd_perf_run :: proc(
 		return .IO_Error
 	}
 
-	exit_code := Exit_Code.Ok if rep.ok else .Diag_Error
+	exit_code := Exit_Code.Ok
+	if !rep.ok {
+		exit_code = .Diag_Error
+		has_diag_err := false
+		has_usage_err := false
+		has_io_err := false
+		for d in rep.diags {
+			if d.severity != .Error {
+				continue
+			}
+			switch d.code {
+			case perf.DIAG_X_PERF_TARGET_NOT_FOUND, perf.DIAG_X_PERF_INVALID_TARGET, perf.DIAG_X_PERF_NODE_UNSUPPORTED:
+				has_usage_err = true
+			case perf.DIAG_X_PERF_STORE_ERROR:
+				has_io_err = true
+			case:
+				has_diag_err = true
+			}
+		}
+		if has_io_err && !has_diag_err {
+			exit_code = .IO_Error
+		} else if has_usage_err && !has_diag_err {
+			exit_code = .Usage_Or_Config
+		}
+	}
 
 	// Compare BEFORE saving so failing/regressing/leaking runs NEVER overwrite baselines.
 	if len(save_name) > 0 || has_base {
@@ -726,7 +785,17 @@ _cmd_perf_e2e :: proc(
 		return .IO_Error
 	}
 
-	exit_code := Exit_Code.Ok if res.ok else .Diag_Error
+	exit_code := Exit_Code.Ok
+	if !res.ok {
+		if res.error_code == perf.DIAG_X_PERF_TARGET_NOT_FOUND ||
+		   res.error_code == perf.DIAG_X_PERF_INVALID_TARGET {
+			exit_code = .Usage_Or_Config
+		} else if res.error_code == perf.DIAG_X_PERF_STORE_ERROR {
+			exit_code = .IO_Error
+		} else {
+			exit_code = .Diag_Error
+		}
+	}
 
 	// Compare BEFORE saving so failing/regressing/leaking runs NEVER overwrite baselines.
 	if (len(save_name) > 0 || has_base) && len(res.duration_ms_arr) > 0 {
@@ -919,17 +988,7 @@ _cmd_perf_delete :: proc(
 
 @(private = "file", require_results)
 _write_perf_help :: proc(io_ctx: Run_IO) -> Exit_Code {
-	err := _write_str(
-		io_ctx.stdout,
-		"usage: mimir perf <run|e2e|list|delete> [args...] [flags]\n" +
-		"AI-first performance, hotspot, and memory/DOM leak profiling suite.\n" +
-		"subcommands:\n" +
-		"  run [targets...]   Profile Node JS/TS targets (file.ts#export or *.bench.ts/*.perf.ts) [default]\n" +
-		"  e2e [scenario]     Profile Chrome Web Vitals, layout/style metrics, JS CPU, and DOM/heap leaks\n" +
-		"  list               List saved SQLite performance baselines\n" +
-		"  delete <name>      Delete a saved SQLite performance baseline\n" +
-		"Run 'mimir perf <subcommand> --help' for subcommand flags.\n",
-	)
+	_, err := write_command_help(io_ctx.stdout, "perf")
 	return .IO_Error if err != .None else .Ok
 }
 

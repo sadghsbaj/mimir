@@ -458,8 +458,7 @@ _cmd_test_e2e :: proc(
 			}
 		}
 
-		cfg_url_r := "" if (e2e_cfg.url == "auto" || strings.contains(e2e_cfg.url, "{port}")) else e2e_cfg.url
-		replay_base := dev_srv_r.url if dev_srv_r != nil else (cli_url if has_url else cfg_url_r)
+		replay_base := dev_srv_r.url if dev_srv_r != nil else (cli_url if has_url else "")
 		replay_opts := _apply_chaos_config_to_options(
 			chaos.Chaos_Options{
 				seed                  = cli_seed,

@@ -415,7 +415,7 @@ test_cli_perf_save_gated_on_compare_and_failures :: proc(t: ^testing.T) {
 			alloc,
 		)
 		defer _perf_cli_cap_destroy(&c)
-		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
 		testing.expect(t, !strings.contains(c.stdout, `"type":"perf_saved"`))
 	}
 	{

@@ -841,8 +841,11 @@ _Walk_Dir_Entry :: struct {
 }
 
 @(private = "package")
-_walk_bench_files :: proc(dir: string, out: ^[dynamic]string, allocator: mem.Allocator, depth: int = 0) {
+_walk_bench_files :: proc(dir: string, out: ^[dynamic]string, allocator: mem.Allocator, depth: int = 0, skip_abs: string = "") {
 	if depth > _WALK_BENCH_MAX_DEPTH {
+		return
+	}
+	if len(skip_abs) > 0 && dir == skip_abs {
 		return
 	}
 	entries, err := os.read_all_directory_by_path(dir, allocator)
@@ -877,7 +880,9 @@ _walk_bench_files :: proc(dir: string, out: ^[dynamic]string, allocator: mem.All
 			continue
 		}
 		if item.type == .Directory {
-			_walk_bench_files(full, out, allocator, depth + 1)
+			if len(skip_abs) == 0 || full != skip_abs {
+				_walk_bench_files(full, out, allocator, depth + 1, skip_abs)
+			}
 			delete(full, allocator)
 		} else if item.type == .Regular && _is_bench_suite_file(item.name) {
 			_, _ = append(out, full)
@@ -1422,7 +1427,19 @@ run_node_perf :: proc(
 			}
 
 			if os.is_directory(abs_p) {
-				_walk_bench_files(abs_p, &files, allocator)
+				skip_cache_abs := ""
+				if len(opts.project_root) > 0 && len(opts.cache_dir) > 0 {
+					if cj, cj_err := os.join_path({opts.project_root, opts.cache_dir}, allocator); cj_err == .None {
+						if ca, ca_err := os.get_absolute_path(cj, allocator); ca_err == nil {
+							skip_cache_abs = ca
+						}
+						delete(cj, allocator)
+					}
+				}
+				defer if len(skip_cache_abs) > 0 {
+					delete(skip_cache_abs, allocator)
+				}
+				_walk_bench_files(abs_p, &files, allocator, 0, skip_cache_abs)
 			} else {
 				_, _ = append(&files, strings.clone(abs_p, allocator))
 			}
