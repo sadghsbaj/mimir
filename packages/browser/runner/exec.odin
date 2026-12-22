@@ -426,10 +426,10 @@ check_expect_once :: proc(
 		return false, .None, fmt.aprintf("expected eval(%s) to be truthy, got %q", st.expr, val, allocator = allocator)
 
 	case .Console_Clean:
-		con := cdp.session_console_snapshot(s.cdp, s.session_id, 0, allocator)
+		con, exs, nets := driver.collect_session_telemetry_since(s, nil, allocator)
 		defer cdp.console_snapshot_destroy(con, allocator)
-		exs := cdp.session_exception_snapshot(s.cdp, s.session_id, 0, allocator)
 		defer cdp.exception_snapshot_destroy(exs, allocator)
+		defer cdp.network_snapshot_destroy(nets, allocator)
 		err_cnt := len(exs)
 		first_msg := ""
 		if len(exs) > 0 {
@@ -449,19 +449,16 @@ check_expect_once :: proc(
 		return false, .None, fmt.aprintf("console not clean: %d error(s), first=%q", err_cnt, first_msg, allocator = allocator)
 
 	case .Network_Ok:
-		net_all := cdp.session_network_snapshot(s.cdp, s.session_id, 0, allocator)
-		defer cdp.network_snapshot_destroy(net_all, allocator)
-		bad_cnt := 0
+		con, exs, net_errs := driver.collect_session_telemetry_since(s, nil, allocator)
+		defer cdp.console_snapshot_destroy(con, allocator)
+		defer cdp.exception_snapshot_destroy(exs, allocator)
+		defer cdp.network_snapshot_destroy(net_errs, allocator)
+		bad_cnt := len(net_errs)
 		first_url := ""
 		first_status: i64 = 0
-		for ne in net_all {
-			if ne.failed || ne.status >= 400 {
-				bad_cnt += 1
-				if len(first_url) == 0 {
-					first_url = ne.url
-					first_status = ne.status
-				}
-			}
+		if bad_cnt > 0 {
+			first_url = net_errs[0].url
+			first_status = net_errs[0].status
 		}
 		if bad_cnt == 0 {
 			return true, .None, ""
@@ -533,6 +530,39 @@ exec_expect_auto_retry :: proc(
 	}
 }
 
+@(require_results)
+format_download_result_json :: proc(dl: ^driver.Download_Result, allocator: mem.Allocator) -> string {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 256, allocator) != .None {
+		return ""
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "guid", dl.guid)
+	cdp.jw_kv_string(&w, "suggested_filename", dl.suggested_filename)
+	cdp.jw_kv_string(&w, "saved_path", dl.saved_path)
+	cdp.jw_kv_int(&w, "size_bytes", dl.size_bytes)
+	cdp.jw_end_object(&w)
+	out, _ := strings.clone(cdp.jw_string(&w), allocator)
+	return out
+}
+
+@(require_results)
+format_tab_info_json :: proc(tab: ^driver.Tab_Info, allocator: mem.Allocator) -> string {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 192, allocator) != .None {
+		return ""
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "target_id", tab.target_id)
+	cdp.jw_kv_string(&w, "url", tab.url)
+	cdp.jw_kv_string(&w, "title", tab.title)
+	cdp.jw_end_object(&w)
+	out, _ := strings.clone(cdp.jw_string(&w), allocator)
+	return out
+}
+
 @(private = "file")
 exec_single_step :: proc(
 	s: ^driver.Session,
@@ -601,6 +631,9 @@ exec_single_step :: proc(
 	case .Hover:
 		derr = driver.hover(s, st.selector, timeout)
 
+	case .Drag:
+		derr = driver.drag_and_drop(s, st.selector, st.target, timeout)
+
 	case .Fill:
 		val := st.value if len(st.value) > 0 else st.text
 		derr = driver.fill(s, st.selector, val, timeout)
@@ -643,6 +676,99 @@ exec_single_step :: proc(
 		} else if st.ms > 0 {
 			time.sleep(time.Duration(st.ms) * time.Millisecond)
 		}
+
+	case .Wait_Download:
+		dl, dl_err := driver.wait_download(s, st.filename_contains, i64(st.min_bytes), timeout, allocator)
+		if dl_err != .None {
+			derr = dl_err
+		} else {
+			res.output = format_download_result_json(&dl, allocator)
+			res.artifact_path = clone_opt(dl.saved_path, allocator)
+		}
+		driver.download_result_destroy(&dl)
+
+	case .Wait_Popup:
+		tab, perr := driver.wait_popup(s, timeout, allocator)
+		if perr != .None {
+			derr = perr
+		} else {
+			res.output = format_tab_info_json(&tab, allocator)
+		}
+		driver.tab_info_destroy(&tab, allocator)
+
+	case .Switch_Tab:
+		derr = driver.switch_tab(
+			s,
+			driver.Switch_Tab_Options{
+				index          = st.tab_index,
+				has_index      = st.has_tab_index,
+				url_contains   = st.url_contains,
+				title_contains = st.title_contains,
+				latest         = st.latest,
+			},
+		)
+
+	case .Close_Tab:
+		derr = driver.close_tab(s)
+
+	case .Tabs:
+		tabs_json, terr := driver.list_tabs_json(s, allocator)
+		if terr != .None {
+			derr = terr
+		} else {
+			res.output = tabs_json
+		}
+
+	case .Set_Cookie:
+		cookie_url := ""
+		if len(st.url) > 0 {
+			cookie_url = resolve_url(base_url, st.url, allocator)
+		}
+		defer delete(cookie_url, allocator)
+		derr = driver.set_cookie(
+			s,
+			driver.Cookie_Input{
+				name        = st.name,
+				value       = st.value,
+				url         = cookie_url,
+				domain      = st.domain,
+				path        = st.cookie_path,
+				same_site   = st.same_site,
+				expires     = st.expires,
+				http_only   = st.http_only,
+				secure      = st.secure,
+				has_expires = st.has_expires,
+			},
+		)
+
+	case .Clear_Cookies:
+		derr = driver.clear_cookies(s)
+
+	case .Get_Cookies:
+		urls_arr: [1]string
+		urls_slice: []string
+		owned_u := ""
+		if len(st.url) > 0 {
+			owned_u = resolve_url(base_url, st.url, allocator)
+			urls_arr[0] = owned_u
+			urls_slice = urls_arr[:]
+		}
+		defer delete(owned_u, allocator)
+		cjson, cerr := driver.get_cookies(s, urls_slice, allocator)
+		if cerr != .None {
+			derr = cerr
+		} else {
+			res.output = cjson
+		}
+
+	case .Set_Storage:
+		derr = driver.set_storage(s, st.storage_kind, st.key, st.value)
+
+	case .Remove_Storage:
+		derr = driver.remove_storage(s, st.storage_kind, st.key)
+
+	case .Clear_Storage:
+		derr = driver.clear_storage(s, st.storage_kind)
 
 	case .Expect:
 		ok, code, msg := exec_expect_auto_retry(s, st, timeout, allocator)
@@ -968,8 +1094,9 @@ run_scenario :: proc(
 		}
 	}
 
-	// Capture full console, exception, and network error telemetry!
-	all_console := cdp.session_console_snapshot(br.cdp, sess.session_id, 0, allocator)
+	// P1-4: Aggregate console, exception, and failed/4xx+ network telemetry across ALL tabs
+	// (including Tab 0, popups, and closed tabs archived before removal)!
+	all_console, exceptions, net_errs := driver.collect_session_telemetry_since(sess, nil, allocator)
 	console_err_count := 0
 	first_console_err := ""
 	for ce in all_console {
@@ -993,28 +1120,9 @@ run_scenario :: proc(
 		}
 	}
 
-	exceptions := cdp.session_exception_snapshot(br.cdp, sess.session_id, 0, allocator)
 	if len(exceptions) > 0 && len(first_console_err) == 0 {
 		first_console_err = exceptions[0].text
 	}
-
-	// B-P1-10: Scan FULL network ring (max_items = 0) instead of only the last 64!
-	all_net := cdp.session_network_snapshot(br.cdp, sess.session_id, 0, allocator)
-	net_errs_dyn, _ := make([dynamic]cdp.Network_Entry, 0, 16, allocator)
-	for ne in all_net {
-		if ne.failed || ne.status >= 400 {
-			_, _ = append(&net_errs_dyn, cdp.Network_Entry{
-				request_id    = clone_opt(ne.request_id, allocator),
-				method        = clone_opt(ne.method, allocator),
-				url           = clone_opt(ne.url, allocator),
-				resource_type = clone_opt(ne.resource_type, allocator),
-				error_text    = clone_opt(ne.error_text, allocator),
-				status        = ne.status,
-				failed        = ne.failed,
-			})
-		}
-	}
-	cdp.network_snapshot_destroy(all_net, allocator)
 
 	// B-P0-12: Enforce `fail_on_console_error` and `fail_on_network_error`!
 	run_err_code := ""
@@ -1031,14 +1139,14 @@ run_scenario :: proc(
 			first_console_err,
 			allocator = allocator,
 		)
-	} else if passed && fail_net && len(net_errs_dyn) > 0 {
+	} else if passed && fail_net && len(net_errs) > 0 {
 		passed = false
 		run_err_code = clone_opt(DIAG_X_NETWORK_ERROR, allocator)
 		run_err_detail = fmt.aprintf(
 			"fail_on_network_error: %d failed/4xx+ request(s); first=%s (status=%d)",
-			len(net_errs_dyn),
-			net_errs_dyn[0].url,
-			net_errs_dyn[0].status,
+			len(net_errs),
+			net_errs[0].url,
+			net_errs[0].status,
 			allocator = allocator,
 		)
 	}
@@ -1107,7 +1215,7 @@ run_scenario :: proc(
 		failure_recording  = failure_recording,
 		steps              = step_results[:],
 		console_tail       = console_tail,
-		network_errors     = net_errs_dyn[:],
+		network_errors     = net_errs,
 		exceptions         = exceptions,
 		allocator          = allocator,
 	}, .None if passed else .Step_Failed

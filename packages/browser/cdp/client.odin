@@ -34,6 +34,25 @@ Client :: struct {
 	sessions:            map[string]^Session_Telemetry,
 	removed_sessions:    map[string]struct{},
 
+	// Bounded per-client download tracking (Browser.downloadWillBegin / downloadProgress).
+	downloads_mu:        sync.Mutex,
+	downloads_cond:      sync.Cond,
+	downloads:           [DOWNLOAD_RING_CAP]Download_Entry,
+	downloads_head:      int,
+	downloads_count:     int,
+	downloads_seq:       u64,
+
+	// Discovered target tracking (Target.targetCreated / InfoChanged / Destroyed) for multi-tab/popup isolation.
+	targets_mu:          sync.Mutex,
+	targets_cond:        sync.Cond,
+	targets:             map[string]Target_Info,
+	targets_seq:         u64,
+
+	// Auto-attached OOPIF iframe child sessions (Target.attachedToTarget / detachedFromTarget).
+	child_frames_mu:     sync.Mutex,
+	child_frames:        map[string]Child_Frame_Session,
+	child_frames_seq:    u64,
+
 	// Per-session handlers + in-flight callback barrier (fixes multi-session clobbering & destroy UAF!).
 	handler_mu:          sync.Mutex,
 	handler_done_cond:   sync.Cond,
@@ -205,12 +224,39 @@ connect :: proc(
 		return nil, .Alloc_Failed
 	}
 
+	targets, tg_err := make(map[string]Target_Info, 16, allocator)
+	if tg_err != .None {
+		delete(sh)
+		delete(fh)
+		delete(removed)
+		delete(sessions)
+		delete(pending)
+		free(c, allocator)
+		bws.destroy(ws_client)
+		return nil, .Alloc_Failed
+	}
+
+	child_frames, cf_err := make(map[string]Child_Frame_Session, 8, allocator)
+	if cf_err != .None {
+		delete(targets)
+		delete(sh)
+		delete(fh)
+		delete(removed)
+		delete(sessions)
+		delete(pending)
+		free(c, allocator)
+		bws.destroy(ws_client)
+		return nil, .Alloc_Failed
+	}
+
 	c.ws = ws_client
 	c.allocator = allocator
 	c.next_id = 1
 	c.pending = pending
 	c.sessions = sessions
 	c.removed_sessions = removed
+	c.targets = targets
+	c.child_frames = child_frames
 	c.fetch_handlers = fh
 	c.screencast_handlers = sh
 
@@ -410,6 +456,21 @@ async_dispatch_loop :: proc(t: ^thread.Thread) {
 					ev.dialog.session_id,
 					"Page.handleJavaScriptDialog",
 					jw_string(&w),
+				)
+			}
+
+		case .Child_Frame_Attach:
+			csid := ev.child_frame.child_session_id
+			if len(csid) > 0 {
+				_ = send_fire_and_forget(c, csid, "Page.enable", "{}")
+				_ = send_fire_and_forget(c, csid, "DOM.enable", "{}")
+				_ = send_fire_and_forget(c, csid, "Runtime.enable", "{}")
+				_ = send_fire_and_forget(c, csid, "Accessibility.enable", "{}")
+				_ = send_fire_and_forget(
+					c,
+					csid,
+					"Target.setAutoAttach",
+					`{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}`,
 				)
 			}
 		}
@@ -735,6 +796,44 @@ destroy :: proc(c: ^Client) {
 	}
 	delete(c.removed_sessions)
 	sync.mutex_unlock(&c.sessions_mu)
+
+	sync.mutex_lock(&c.downloads_mu)
+	sync.cond_broadcast(&c.downloads_cond)
+	for i in 0 ..< c.downloads_count {
+		delete(c.downloads[i].guid, c.allocator)
+		delete(c.downloads[i].url, c.allocator)
+		delete(c.downloads[i].suggested_filename, c.allocator)
+		delete(c.downloads[i].frame_id, c.allocator)
+		delete(c.downloads[i].session_id, c.allocator)
+	}
+	c.downloads_count = 0
+	sync.mutex_unlock(&c.downloads_mu)
+
+	sync.mutex_lock(&c.targets_mu)
+	sync.cond_broadcast(&c.targets_cond)
+	for k, ti in c.targets {
+		delete(k, c.allocator)
+		delete(ti.target_id, c.allocator)
+		delete(ti.target_type, c.allocator)
+		delete(ti.title, c.allocator)
+		delete(ti.url, c.allocator)
+		delete(ti.browser_context_id, c.allocator)
+		delete(ti.opener_id, c.allocator)
+	}
+	delete(c.targets)
+	sync.mutex_unlock(&c.targets_mu)
+
+	sync.mutex_lock(&c.child_frames_mu)
+	for k, cf in c.child_frames {
+		delete(k, c.allocator)
+		delete(cf.parent_session_id, c.allocator)
+		delete(cf.session_id, c.allocator)
+		delete(cf.target_id, c.allocator)
+		delete(cf.url, c.allocator)
+		delete(cf.title, c.allocator)
+	}
+	delete(c.child_frames)
+	sync.mutex_unlock(&c.child_frames_mu)
 
 	if c.ws != nil {
 		bws.destroy(c.ws)

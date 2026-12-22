@@ -420,6 +420,12 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 		delete(confined_file, s.allocator)
 	}
 
+	if s.mock_state != nil && s.mock_state.session_id != s.session_id {
+		// Rebind mock state cleanly when active tab changed after prior tab's mocks were cleared,
+		// or tear down old tab's Fetch handler before enabling on the new active tab.
+		mock_state_destroy(s)
+	}
+
 	if s.mock_state == nil {
 		st, err := new(Mock_State, s.allocator)
 		if err != .None {
@@ -450,6 +456,7 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 	}
 
 	need_enable := false
+	mock_sid := s.mock_state.session_id
 	sync.mutex_lock(&s.mock_state.mu)
 	_, app_err := append(&s.mock_state.rules, cloned)
 	if app_err != .None {
@@ -465,10 +472,10 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 	sync.mutex_unlock(&s.mock_state.mu)
 
 	if need_enable {
-		cdp.set_fetch_handler(s.cdp, fetch_paused_callback, s.mock_state, s.session_id)
+		cdp.set_fetch_handler(s.cdp, fetch_paused_callback, s.mock_state, mock_sid)
 		res, cerr := cdp.call(
 			s.cdp,
-			s.session_id,
+			mock_sid,
 			"Fetch.enable",
 			`{"patterns":[{"urlPattern":"*"}]}`,
 			5000,
@@ -477,7 +484,7 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 		defer cdp.call_result_destroy(&res)
 		if cerr != .None || !res.ok {
 			// B-P1-5: Rollback handler, fetch_active, and newly appended rule on Fetch.enable failure!
-			cdp.set_fetch_handler(s.cdp, nil, nil, s.session_id)
+			cdp.set_fetch_handler(s.cdp, nil, nil, mock_sid)
 			sync.mutex_lock(&s.mock_state.mu)
 			s.mock_state.fetch_active = false
 			if added_idx < len(s.mock_state.rules) {
@@ -496,35 +503,37 @@ mock_clear :: proc(s: ^Session, url_pattern: string = "") -> Driver_Error {
 	if s == nil || s.mock_state == nil {
 		return .None
 	}
+	st := s.mock_state
+	sid := st.session_id
 	need_disable := false
-	sync.mutex_lock(&s.mock_state.mu)
+	sync.mutex_lock(&st.mu)
 	if len(url_pattern) == 0 {
-		for &r in s.mock_state.rules {
-			destroy_mock_rule(&r, s.mock_state.allocator)
+		for &r in st.rules {
+			destroy_mock_rule(&r, st.allocator)
 		}
-		clear(&s.mock_state.rules)
+		clear(&st.rules)
 	} else {
 		i := 0
-		for i < len(s.mock_state.rules) {
-			if s.mock_state.rules[i].url_pattern == url_pattern {
-				destroy_mock_rule(&s.mock_state.rules[i], s.mock_state.allocator)
-				ordered_remove(&s.mock_state.rules, i)
+		for i < len(st.rules) {
+			if st.rules[i].url_pattern == url_pattern {
+				destroy_mock_rule(&st.rules[i], st.allocator)
+				ordered_remove(&st.rules, i)
 			} else {
 				i += 1
 			}
 		}
 	}
-	if len(s.mock_state.rules) == 0 && s.mock_state.fetch_active {
-		s.mock_state.fetch_active = false
+	if len(st.rules) == 0 && st.fetch_active {
+		st.fetch_active = false
 		need_disable = true
 	}
-	sync.mutex_unlock(&s.mock_state.mu)
+	sync.mutex_unlock(&st.mu)
 
 	if need_disable {
-		res, _ := cdp.call(s.cdp, s.session_id, "Fetch.disable", "{}", 3000, s.allocator)
+		res, _ := cdp.call(s.cdp, sid, "Fetch.disable", "{}", 3000, s.allocator)
 		cdp.call_result_destroy(&res)
-		// Blocks until any in-flight fetch callback completes!
-		cdp.set_fetch_handler(s.cdp, nil, nil, s.session_id)
+		// Blocks until any in-flight fetch callback completes on the original mock session!
+		cdp.set_fetch_handler(s.cdp, nil, nil, sid)
 	}
 	return .None
 }
@@ -551,11 +560,13 @@ mock_state_destroy :: proc(s: ^Session) {
 		return
 	}
 	st := s.mock_state
+	sid := st.session_id
 	sync.atomic_store_explicit(&st.stopping, true, .Release)
 
-	// Unregister per-session handler & wait for in-flight callbacks BEFORE freeing st!
+	// P0-1: Always unregister using `st.session_id` (NOT `s.session_id`, which may have switched tabs!)
+	// and wait for in-flight callbacks BEFORE freeing `st`!
 	_ = mock_clear(s, "")
-	cdp.set_fetch_handler(s.cdp, nil, nil, s.session_id)
+	cdp.set_fetch_handler(s.cdp, nil, nil, sid)
 
 	// Join all delayed-mock worker threads before freeing st.
 	for th in st.delay_threads {

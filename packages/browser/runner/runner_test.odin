@@ -160,6 +160,144 @@ out = "done.png"
 	u3 := resolve_url("http://127.0.0.1:5173", "login", context.allocator)
 	defer delete(u3, context.allocator)
 	testing.expect_value(t, u3, "http://127.0.0.1:5173/login")
+
+	// SOTA DSL actions: cookies, storage, drag, wait_download, multi-tab/popup (TOML & JSON).
+	sota_toml := `
+name = "sota-dsl-check"
+
+[[steps]]
+action = "set_cookie"
+name = "sid"
+value = "tok123"
+url = "http://127.0.0.1:5173/"
+path = "/admin"
+http_only = true
+secure = false
+same_site = "Lax"
+expires = 1893456000
+
+[[steps]]
+action = "get_cookies"
+
+[[steps]]
+action = "clear_cookies"
+
+[[steps]]
+action = "set_storage"
+kind = "local"
+key = "theme"
+value = "dark"
+
+[[steps]]
+action = "remove_storage"
+kind = "session"
+key = "draft"
+
+[[steps]]
+action = "clear_storage"
+kind = "all"
+
+[[steps]]
+action = "drag"
+selector = "#card-1"
+target = "#col-done"
+
+[[steps]]
+action = "wait_download"
+filename_contains = ".csv"
+min_bytes = 10
+timeout_ms = 5000
+
+[[steps]]
+action = "wait_popup"
+timeout_ms = 4000
+
+[[steps]]
+action = "switch_tab"
+index = 0
+
+[[steps]]
+action = "switch_tab"
+url_contains = "/popup"
+title_contains = "Popup"
+
+[[steps]]
+action = "switch_tab"
+latest = true
+
+[[steps]]
+action = "tabs"
+
+[[steps]]
+action = "close_tab"
+`
+	sc_sota, msg_sota, err_sota := parse_scenario_toml(sota_toml, context.allocator)
+	defer scenario_destroy(&sc_sota)
+	defer delete(msg_sota, context.allocator)
+	testing.expect_value(t, err_sota, Runner_Error.None)
+	testing.expect_value(t, len(sc_sota.steps), 14)
+	testing.expect_value(t, sc_sota.steps[0].kind, Step_Kind.Set_Cookie)
+	testing.expect_value(t, sc_sota.steps[0].cookie_path, "/admin")
+	testing.expect(t, sc_sota.steps[0].http_only)
+	testing.expect_value(t, sc_sota.steps[0].same_site, "Lax")
+	testing.expect(t, sc_sota.steps[0].has_expires)
+	testing.expect_value(t, sc_sota.steps[3].kind, Step_Kind.Set_Storage)
+	testing.expect_value(t, sc_sota.steps[3].storage_kind, "local")
+	testing.expect_value(t, sc_sota.steps[4].kind, Step_Kind.Remove_Storage)
+	testing.expect_value(t, sc_sota.steps[5].kind, Step_Kind.Clear_Storage)
+	testing.expect_value(t, sc_sota.steps[6].kind, Step_Kind.Drag)
+	testing.expect_value(t, sc_sota.steps[6].selector, "#card-1")
+	testing.expect_value(t, sc_sota.steps[6].target, "#col-done")
+	testing.expect_value(t, sc_sota.steps[7].kind, Step_Kind.Wait_Download)
+	testing.expect_value(t, sc_sota.steps[7].filename_contains, ".csv")
+	testing.expect_value(t, sc_sota.steps[7].min_bytes, 10)
+	testing.expect_value(t, sc_sota.steps[8].kind, Step_Kind.Wait_Popup)
+	testing.expect_value(t, sc_sota.steps[9].kind, Step_Kind.Switch_Tab)
+	testing.expect(t, sc_sota.steps[9].has_tab_index && sc_sota.steps[9].tab_index == 0)
+	testing.expect(t, sc_sota.steps[11].latest)
+	testing.expect_value(t, sc_sota.steps[12].kind, Step_Kind.Tabs)
+	testing.expect_value(t, sc_sota.steps[13].kind, Step_Kind.Close_Tab)
+
+	// JSON camelCase cookie aliases (`httpOnly`, `sameSite`) + key-order independence (`kind` before `action`).
+	sota_json := `[
+		{"action":"set_cookie","name":"c1","value":"v1","httpOnly":true,"sameSite":"Strict","path":"/"},
+		{"kind":"session","action":"set_storage","key":"k1","value":"v1"},
+		{"action":"drag","target":"#dst","selector":"#src"}
+	]`
+	sc_sj, msg_sj, err_sj := parse_scenario_json(sota_json, context.allocator)
+	defer scenario_destroy(&sc_sj)
+	defer delete(msg_sj, context.allocator)
+	testing.expect_value(t, err_sj, Runner_Error.None)
+	testing.expect(t, sc_sj.steps[0].http_only)
+	testing.expect_value(t, sc_sj.steps[0].same_site, "Strict")
+	testing.expect_value(t, sc_sj.steps[1].storage_kind, "session")
+	testing.expect_value(t, sc_sj.steps[2].selector, "#src")
+	testing.expect_value(t, sc_sj.steps[2].target, "#dst")
+
+	// Strict DSL validation rejects invalid storage kind, missing drag target, invalid same_site, empty switch_tab, negative index.
+	_, bad_st_msg, bad_st_err := parse_scenario_json(`[{"action":"set_storage","kind":"bogus","key":"k","value":"v"}]`, context.allocator)
+	defer delete(bad_st_msg, context.allocator)
+	testing.expect_value(t, bad_st_err, Runner_Error.Validation_Error)
+
+	_, bad_cs_msg, bad_cs_err := parse_scenario_json(`[{"action":"clear_storage","kind":"bogus"}]`, context.allocator)
+	defer delete(bad_cs_msg, context.allocator)
+	testing.expect_value(t, bad_cs_err, Runner_Error.Validation_Error)
+
+	_, bad_dr_msg, bad_dr_err := parse_scenario_json(`[{"action":"drag","selector":"#src"}]`, context.allocator)
+	defer delete(bad_dr_msg, context.allocator)
+	testing.expect_value(t, bad_dr_err, Runner_Error.Validation_Error)
+
+	_, bad_ck_msg, bad_ck_err := parse_scenario_json(`[{"action":"set_cookie","name":"x","value":"y","same_site":"Invalid"}]`, context.allocator)
+	defer delete(bad_ck_msg, context.allocator)
+	testing.expect_value(t, bad_ck_err, Runner_Error.Validation_Error)
+
+	_, bad_sw_msg, bad_sw_err := parse_scenario_json(`[{"action":"switch_tab"}]`, context.allocator)
+	defer delete(bad_sw_msg, context.allocator)
+	testing.expect_value(t, bad_sw_err, Runner_Error.Validation_Error)
+
+	_, bad_sw2_msg, bad_sw2_err := parse_scenario_json(`[{"action":"switch_tab","index":-1}]`, context.allocator)
+	defer delete(bad_sw2_msg, context.allocator)
+	testing.expect_value(t, bad_sw2_err, Runner_Error.Validation_Error)
 }
 
 @(test)
@@ -670,4 +808,401 @@ text = "fetched-500"
 		pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
 		testing.expect(t, !pr.has_errors)
 	}
+}
+
+@(private = "file")
+RUNNER_SOTA_OOPIF_HTML :: `<!doctype html>
+<html><head><meta charset="utf-8"><title>Runner OOPIF</title></head>
+<body style="margin:0;padding:8px;">
+  <button id="r-xo-btn" type="button" onclick="document.getElementById('r-xo-out').textContent='runner-xo-ok'">Cross Origin Go</button>
+  <input id="r-xo-in" type="text" />
+  <span id="r-xo-out">idle</span>
+</body></html>`
+
+@(private = "file")
+RUNNER_SOTA_POPUP_HTML :: `<!doctype html>
+<html><head><meta charset="utf-8"><title>Runner Popup</title></head>
+<body><div id="r-pop-msg">popup-loaded</div></body></html>`
+
+@(private = "file")
+RUNNER_SOTA_CSV :: "col1,col2\na,1\nb,2\n"
+
+@(private = "file")
+RUNNER_SOTA_MAIN_TMPL :: `<!doctype html>
+<html><head><meta charset="utf-8"><title>Runner SOTA</title>
+<style>
+  .row { display: flex; gap: 24px; margin: 10px 0; }
+  .box { width: 100px; height: 48px; border: 2px solid #333; display: flex; align-items: center; justify-content: center; user-select: none; }
+</style></head>
+<body>
+  <div class="row">
+    <div id="r-drag-src" class="box" draggable="true">Drag Me</div>
+    <div id="r-drag-dst" class="box">Drop Here</div>
+    <span id="r-drag-out">idle</span>
+  </div>
+  <a id="r-dl" download="report.csv" href="/download">Download CSV</a>
+  <a id="r-pop" target="_blank" href="/popup">Open Popup</a>
+  <div style="margin-top:8px;">
+    <iframe id="xframe" src="http://localhost:__PEER_PORT__/widget" width="380" height="100"></iframe>
+  </div>
+  <script>
+    document.getElementById("r-drag-src").addEventListener("dragstart", function(e) {
+      e.dataTransfer.setData("text/plain", "ok-runner");
+    });
+    document.getElementById("r-drag-dst").addEventListener("dragover", function(e) { e.preventDefault(); });
+    document.getElementById("r-drag-dst").addEventListener("drop", function(e) {
+      e.preventDefault();
+      document.getElementById("r-drag-out").textContent = "dropped:" + e.dataTransfer.getData("text/plain");
+    });
+  </script>
+</body></html>`
+
+@(private = "file")
+Runner_SOTA_Server :: struct {
+	listener:     net.TCP_Socket,
+	port:         int,
+	peer_port:    int,
+	is_peer_only: bool,
+	stop:         bool,
+}
+
+@(private = "file")
+runner_sota_http_proc :: proc(t: ^thread.Thread) {
+	srv := (^Runner_SOTA_Server)(t.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		buf: [1024]u8
+		n, rerr := net.recv_tcp(sock, buf[:])
+		if rerr == nil && n > 0 {
+			req := string(buf[:n])
+			if srv.is_peer_only {
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(RUNNER_SOTA_OOPIF_HTML),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)string(RUNNER_SOTA_OOPIF_HTML))
+				delete(hdr, context.allocator)
+			} else if strings.has_prefix(req, "GET /download") {
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"report.csv\"\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(RUNNER_SOTA_CSV),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)string(RUNNER_SOTA_CSV))
+				delete(hdr, context.allocator)
+			} else if strings.has_prefix(req, "GET /popup") {
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(RUNNER_SOTA_POPUP_HTML),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)string(RUNNER_SOTA_POPUP_HTML))
+				delete(hdr, context.allocator)
+			} else {
+				ps := fmt.aprintf("%d", srv.peer_port, allocator = context.allocator)
+				body, _ := strings.replace_all(RUNNER_SOTA_MAIN_TMPL, "__PEER_PORT__", ps, context.allocator)
+				delete(ps, context.allocator)
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(body),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)body)
+				delete(hdr, context.allocator)
+				delete(body, context.allocator)
+			}
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_runner_sota_e2e_features :: proc(t: ^testing.T) {
+	disc, derr := bproc.discover_browser({}, context.allocator)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		log.info("Skipping live Chrome SOTA runner test: no local Chrome/Chromium detected")
+		return
+	}
+
+	l2, l2err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, l2err == nil)
+	ep2, _ := net.bound_endpoint(l2)
+
+	l1, l1err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, l1err == nil)
+	ep1, _ := net.bound_endpoint(l1)
+
+	srv2 := Runner_SOTA_Server{listener = l2, port = ep2.port, is_peer_only = true}
+	th2 := thread.create(runner_sota_http_proc)
+	th2.data = &srv2
+	thread.start(th2)
+	defer {
+		sync.atomic_store_explicit(&srv2.stop, true, .Release)
+		_ = net.shutdown(l2, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv2.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(l2)
+		thread.join(th2)
+		thread.destroy(th2)
+	}
+
+	srv1 := Runner_SOTA_Server{listener = l1, port = ep1.port, peer_port = ep2.port}
+	th1 := thread.create(runner_sota_http_proc)
+	th1.data = &srv1
+	thread.start(th1)
+	defer {
+		sync.atomic_store_explicit(&srv1.stop, true, .Release)
+		_ = net.shutdown(l1, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv1.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(l1)
+		thread.join(th1)
+		thread.destroy(th1)
+	}
+
+	tmp, _ := os.temp_directory(context.allocator)
+	defer delete(tmp, context.allocator)
+	art_root, _ := filepath.join({tmp, "mimir-runner-sota-e2e"}, context.allocator)
+	defer {
+		_ = os.remove_all(art_root)
+		delete(art_root, context.allocator)
+	}
+	_ = os.remove_all(art_root)
+
+	base_url := fmt.aprintf("http://127.0.0.1:%d", srv1.port, allocator = context.allocator)
+	defer delete(base_url, context.allocator)
+
+	scenario_toml := `
+name = "runner-sota-all-6"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "set_cookie"
+name = "auth"
+value = "v9"
+http_only = true
+same_site = "Lax"
+path = "/"
+
+[[steps]]
+action = "get_cookies"
+
+[[steps]]
+action = "clear_cookies"
+
+[[steps]]
+action = "set_storage"
+kind = "local"
+key = "mode"
+value = "pro"
+
+[[steps]]
+action = "expect"
+assert = "eval"
+expr = "localStorage.getItem('mode') === 'pro'"
+
+[[steps]]
+action = "remove_storage"
+kind = "local"
+key = "mode"
+
+[[steps]]
+action = "expect"
+assert = "eval"
+expr = "localStorage.getItem('mode') === null"
+
+[[steps]]
+action = "drag"
+selector = "#r-drag-src"
+target = "#r-drag-dst"
+
+[[steps]]
+action = "expect"
+selector = "#r-drag-out"
+assert = "text"
+text = "dropped:ok-runner"
+
+[[steps]]
+action = "click"
+selector = "#r-dl"
+
+[[steps]]
+action = "wait_download"
+filename_contains = "report.csv"
+min_bytes = 10
+
+[[steps]]
+action = "click"
+selector = "#r-pop"
+
+[[steps]]
+action = "wait_popup"
+
+[[steps]]
+action = "expect"
+selector = "#r-pop-msg"
+assert = "text"
+text = "popup-loaded"
+
+[[steps]]
+action = "tabs"
+
+[[steps]]
+action = "switch_tab"
+index = 0
+
+[[steps]]
+action = "switch_tab"
+latest = true
+
+[[steps]]
+action = "close_tab"
+
+[[steps]]
+action = "click"
+selector = 'iframe#xframe >> role=button[name="Cross Origin Go"]'
+
+[[steps]]
+action = "expect"
+selector = "frame=/widget >> #r-xo-out"
+assert = "text"
+text = "runner-xo-ok"
+
+[[steps]]
+action = "fill"
+selector = "frame=/widget >> #r-xo-in"
+value = "dsl-oopif"
+
+[[steps]]
+action = "expect"
+selector = "frame=/widget >> #r-xo-in"
+assert = "value"
+value = "dsl-oopif"
+`
+	sc, smsg, perr := parse_scenario_toml(scenario_toml, context.allocator)
+	defer scenario_destroy(&sc)
+	defer delete(smsg, context.allocator)
+	testing.expectf(t, perr == .None, "parse_scenario_toml failed: %s", smsg)
+
+	rr, rerr := run_scenario(
+		&sc,
+		Run_Options{
+			artifacts_root_override = art_root,
+			base_url_override       = base_url,
+			browser_opts            = bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto},
+		},
+		context.allocator,
+	)
+	defer run_result_destroy(&rr)
+	testing.expectf(t, rerr == .None && rr.passed, "runner SOTA scenario failed at step %d: code=%s detail=%s", rr.failed_step, rr.error_code, rr.error_detail)
+	testing.expect_value(t, rr.passed_steps, 23)
+	if len(rr.steps) >= 16 {
+		// Step 2: get_cookies returned JSON containing our cookie.
+		testing.expect(t, strings.contains(rr.steps[2].output, `"name":"auth"`))
+		testing.expect(t, strings.contains(rr.steps[2].output, `"httpOnly":true`))
+		// Step 11: wait_download confined inside <run_dir>/downloads/ and returned JSON preview.
+		testing.expect(t, strings.contains(rr.steps[11].output, `"suggested_filename":"report.csv"`))
+		testing.expect(t, strings.has_prefix(rr.steps[11].artifact_path, rr.run_dir))
+		testing.expect(t, os.is_file(rr.steps[11].artifact_path))
+		// Step 15: tabs returned JSON array with 2 tabs including the popup URL.
+		testing.expect(t, strings.contains(rr.steps[15].output, `/popup"`))
+		testing.expect(t, strings.contains(rr.steps[15].output, `"index":1`))
+	}
+
+	// P1-4: Verify `fail_on_console_error` aggregates console errors from Tab 0 AND closed popups!
+	multitab_err_toml := `
+name = "runner-multitab-telemetry"
+fail_on_console_error = true
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "click"
+selector = "#r-pop"
+
+[[steps]]
+action = "wait_popup"
+
+[[steps]]
+action = "eval"
+expr = "console.error('boom-in-popup'); true"
+
+[[steps]]
+action = "close_tab"
+`
+	sc_err, sm_err, pe_err := parse_scenario_toml(multitab_err_toml, context.allocator)
+	defer scenario_destroy(&sc_err)
+	defer delete(sm_err, context.allocator)
+	testing.expect(t, pe_err == .None)
+
+	rr_err, r_err2 := run_scenario(
+		&sc_err,
+		Run_Options{
+			artifacts_root_override = art_root,
+			base_url_override       = base_url,
+			browser_opts            = bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto},
+		},
+		context.allocator,
+	)
+	defer run_result_destroy(&rr_err)
+	testing.expect(t, r_err2 == .Step_Failed && !rr_err.passed)
+	testing.expect_value(t, rr_err.error_code, DIAG_X_CONSOLE_ERROR)
+	testing.expect(t, strings.contains(rr_err.error_detail, "boom-in-popup"))
+}
+
+@(test)
+test_dsl_cookie_nan_and_same_site_case_insensitive :: proc(t: ^testing.T) {
+	// P1-7: Reject non-finite TOML floats (`nan`, `inf`) on `expires`.
+	bad_nan := `
+[[steps]]
+action = "set_cookie"
+name = "a"
+value = "1"
+expires = nan
+`
+	sc1, m1, e1 := parse_scenario_toml(bad_nan, context.allocator)
+	scenario_destroy(&sc1)
+	testing.expect(t, e1 == .Validation_Error)
+	delete(m1, context.allocator)
+
+	bad_inf := `
+[[steps]]
+action = "set_cookie"
+name = "a"
+value = "1"
+expires = inf
+`
+	sc2, m2, e2 := parse_scenario_toml(bad_inf, context.allocator)
+	scenario_destroy(&sc2)
+	testing.expect(t, e2 == .Validation_Error)
+	delete(m2, context.allocator)
+
+	// P2: Case-insensitive `same_site` accepted (`LAX`, `sTrIcT`, `NONE`).
+	ok_ci := `
+[[steps]]
+action = "set_cookie"
+name = "a"
+value = "1"
+same_site = "LAX"
+`
+	sc3, m3, e3 := parse_scenario_toml(ok_ci, context.allocator)
+	defer scenario_destroy(&sc3)
+	defer delete(m3, context.allocator)
+	testing.expect_value(t, e3, Runner_Error.None)
 }

@@ -6,10 +6,12 @@ package browser_driver
 
 // Query all matching elements for a parsed locator chain, piercing nested open Shadow DOM
 // and same-origin iframes.
-// Invoked as: (<JS_LOCATOR_RESOLVE_FN>)(<locator_json>, <return_element_bool>)
+// Invoked as: (<JS_LOCATOR_RESOLVE_FN>)(<locator_json>, <return_element_bool>, <find_xorigin_split_bool>)
 // When return_element == false: returns { count, candidates: [...], invalid_css?: string }.
 // When return_element == true: returns the single matched DOM Element (or null if count != 1).
-JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
+// When find_xorigin_split == true: stops at the first cross-origin <iframe> prefix and returns
+// either { xorigin: true, split_index, src } (returnEl == false) or the <iframe> Element (returnEl == true).
+JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl, findXOriginSplit) {
 	function norm(s) {
 		return String(s == null ? "" : s).replace(/\s+/g, " ").trim();
 	}
@@ -251,7 +253,20 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 				var el = pool[i];
 				if (seen.has(el)) continue;
 				var ok = false;
-				if (seg.kind === "testid") {
+				if (seg.kind === "frame") {
+					if ((el.tagName || "").toUpperCase() === "IFRAME") {
+						var fsrc = (el.getAttribute && el.getAttribute("src")) || el.src || "";
+						var fhref = "";
+						try {
+							if (el.contentDocument && el.contentDocument.location) {
+								fhref = el.contentDocument.location.href || "";
+							}
+						} catch (e) {}
+						if ((fsrc && fsrc.indexOf(seg.value) >= 0) || (fhref && fhref.indexOf(seg.value) >= 0)) {
+							ok = true;
+						}
+					}
+				} else if (seg.kind === "testid") {
 					ok = el.getAttribute && el.getAttribute(tidAttr) === seg.value;
 				} else if (seg.kind === "placeholder") {
 					var p = el.getAttribute && el.getAttribute("placeholder");
@@ -308,6 +323,45 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 	for (var s = 0; s < spec.segments.length; s++) {
 		current = querySegment(current, spec.segments[s]);
 		if (cssError || current.length === 0) break;
+		if (findXOriginSplit && s < spec.segments.length - 1) {
+			if (current.length === 1 && (current[0].tagName || "").toUpperCase() === "IFRAME") {
+				var hasSameOriginDoc = false;
+				try {
+					hasSameOriginDoc = Boolean(current[0].contentDocument && current[0].contentDocument.documentElement);
+				} catch (e) {}
+				if (!hasSameOriginDoc) {
+					if (returnEl) return current[0];
+					return {
+						xorigin: true,
+						split_index: s + 1,
+						src: current[0].src || (current[0].getAttribute && current[0].getAttribute("src")) || ""
+					};
+				}
+			} else if (current.length > 1) {
+				var xoriginCount = 0;
+				for (var xi = 0; xi < current.length; xi++) {
+					if ((current[xi].tagName || "").toUpperCase() === "IFRAME") {
+						var xSame = false;
+						try {
+							xSame = Boolean(current[xi].contentDocument && current[xi].contentDocument.documentElement);
+						} catch (e) {}
+						if (!xSame) xoriginCount++;
+					}
+				}
+				if (xoriginCount >= 2) {
+					if (returnEl) return null;
+					return {
+						xorigin: true,
+						ambiguous: true,
+						count: xoriginCount,
+						split_index: s + 1
+					};
+				}
+			}
+		}
+	}
+	if (findXOriginSplit) {
+		return returnEl ? null : { xorigin: false };
 	}
 	if (returnEl) {
 		return (!cssError && current.length === 1) ? current[0] : null;
@@ -361,6 +415,7 @@ JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable, forceCenterScr
 	if (!isVisibleNow(el)) {
 		return { connected: true, visible: false };
 	}
+	var needsParentOffset = false;
 	function getTopViewportRect(node) {
 		var r = node.getBoundingClientRect();
 		var left = r.left;
@@ -370,8 +425,8 @@ JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable, forceCenterScr
 		while (win && win !== window.top && guard < 32) {
 			guard++;
 			var fe = null;
-			try { fe = win.frameElement; } catch (e) { break; }
-			if (!fe) break;
+			try { fe = win.frameElement; } catch (e) { needsParentOffset = true; break; }
+			if (!fe) { needsParentOffset = true; break; }
 			var fr = fe.getBoundingClientRect();
 			var fcs = fe.ownerDocument.defaultView.getComputedStyle(fe);
 			var bl = parseFloat(fcs.borderLeftWidth) || 0;
@@ -384,10 +439,20 @@ JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable, forceCenterScr
 		}
 		return { left: left, top: top, right: left + r.width, bottom: top + r.height, width: r.width, height: r.height };
 	}
+	function getSafeTopWin(fallbackWin) {
+		try {
+			var tw = window.top;
+			if (tw && typeof tw.innerWidth === "number") {
+				return tw;
+			}
+		} catch (e) {}
+		return fallbackWin || window;
+	}
 	if (needScroll) {
 		var r0 = getTopViewportRect(el);
-		var vw = window.top.innerWidth || window.innerWidth;
-		var vh = window.top.innerHeight || window.innerHeight;
+		var scrollWin = getSafeTopWin(elWin);
+		var vw = scrollWin.innerWidth || window.innerWidth;
+		var vh = scrollWin.innerHeight || window.innerHeight;
 		var tall = r0.height > vh || r0.width > vw;
 		var hasOverlap = r0.bottom > 0 && r0.top < vh && r0.right > 0 && r0.left < vw;
 		var fullyInView = r0.top >= 0 && r0.left >= 0 && r0.bottom <= vh && r0.right <= vw;
@@ -444,7 +509,7 @@ JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable, forceCenterScr
 		inputType === "month" || inputType === "week" || inputType === "color" || inputType === "range"
 	);
 	// Clamp click/hit point to visible intersection with viewport (handles tall elements cleanly).
-	var topWin = window.top || elWin;
+	var topWin = getSafeTopWin(elWin);
 	var vw2 = topWin.innerWidth || window.innerWidth;
 	var vh2 = topWin.innerHeight || window.innerHeight;
 	var visL = Math.max(0, r1.left);
@@ -462,6 +527,7 @@ JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable, forceCenterScr
 		enabled: !disabled,
 		editable: editable,
 		special_value_input: specialValueInput,
+		needs_parent_offset: needsParentOffset,
 		x: cx,
 		y: cy,
 		doc_x: cx + sx,
@@ -655,6 +721,93 @@ JS_SELECT_OPTION_FN :: `function(targetVal) {
 		}
 	}
 	return matchedDisabled ? "disabled" : "not_found";
+}`
+
+// Compute a parent <iframe> element's content-box offset in top-viewport and top-document coordinates,
+// optionally scrolling the parent window/container so `(frame_left + localX, frame_top + localY)` is
+// inside the viewport (handles offscreen iframes, partially-visible tall iframes, and forceCenter retries!).
+JS_GET_IFRAME_CONTENT_OFFSET_FN :: `function(needScroll, localX, localY, forceCenter) {
+	var el = this;
+	if (!el || !el.isConnected) return { connected: false };
+	var doc = el.ownerDocument || document;
+	var win = doc.defaultView || window;
+	var cur = el;
+	var guard = 0;
+	while (cur && cur.nodeType === 1 && guard < 128) {
+		guard++;
+		var st = win.getComputedStyle(cur);
+		if (!st || st.display === "none" || st.visibility === "hidden" ||
+		    st.visibility === "collapse" || parseFloat(st.opacity) === 0) {
+			return { connected: true, visible: false };
+		}
+		cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+	}
+	function getRect(node) {
+		var r = node.getBoundingClientRect();
+		var cs = (node.ownerDocument && node.ownerDocument.defaultView || window).getComputedStyle(node);
+		var left = r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+		var top = r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+		var w = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+		var g = 0;
+		while (w && w !== window.top && g < 32) {
+			g++;
+			var fe = null;
+			try { fe = w.frameElement; } catch (e) { break; }
+			if (!fe) break;
+			var fr = fe.getBoundingClientRect();
+			var fcs = fe.ownerDocument.defaultView.getComputedStyle(fe);
+			left += fr.left + (parseFloat(fcs.borderLeftWidth) || 0) + (parseFloat(fcs.paddingLeft) || 0);
+			top += fr.top + (parseFloat(fcs.borderTopWidth) || 0) + (parseFloat(fcs.paddingTop) || 0);
+			w = fe.ownerDocument.defaultView;
+		}
+		return { left: left, top: top, width: r.width, height: r.height };
+	}
+	var r0 = getRect(el);
+	if (r0.width <= 0 || r0.height <= 0) {
+		return { connected: true, visible: false };
+	}
+	var topWin = win;
+	try {
+		if (window.top && typeof window.top.innerWidth === "number") topWin = window.top;
+	} catch (e) {}
+	if (needScroll) {
+		var vw = topWin.innerWidth || window.innerWidth;
+		var vh = topWin.innerHeight || window.innerHeight;
+		var hasPt = (typeof localX === "number" && typeof localY === "number" && isFinite(localX) && isFinite(localY));
+		var ptX = hasPt ? (r0.left + localX) : (r0.left + r0.width / 2);
+		var ptY = hasPt ? (r0.top + localY) : (r0.top + r0.height / 2);
+		var ptInView = ptX >= 0 && ptX <= vw && ptY >= 0 && ptY <= vh;
+		if (forceCenter || !ptInView) {
+			if (hasPt && topWin.scrollBy) {
+				topWin.scrollBy({
+					left: ptX - vw / 2,
+					top: ptY - vh / 2,
+					behavior: "instant"
+				});
+			} else if (el.scrollIntoView) {
+				el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+			}
+			r0 = getRect(el);
+			var ptX2 = hasPt ? (r0.left + localX) : (r0.left + r0.width / 2);
+			var ptY2 = hasPt ? (r0.top + localY) : (r0.top + r0.height / 2);
+			if (!(ptX2 >= 0 && ptX2 <= vw && ptY2 >= 0 && ptY2 <= vh) && el.scrollIntoView) {
+				el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+				r0 = getRect(el);
+			}
+		}
+	}
+	var sx = topWin.scrollX || 0;
+	var sy = topWin.scrollY || 0;
+	return {
+		connected: true,
+		visible: true,
+		left: r0.left,
+		top: r0.top,
+		doc_left: r0.left + sx,
+		doc_top: r0.top + sy,
+		width: r0.width,
+		height: r0.height
+	};
 }`
 
 // Read element state for expect assertions (text, value, visible, checked, enabled, attr).

@@ -16,6 +16,7 @@ Locator_Seg_Kind :: enum u8 {
 	Label,
 	Placeholder,
 	Test_Id,
+	Frame,
 	Nth,
 	First,
 	Last,
@@ -422,6 +423,14 @@ parse_single_segment :: proc(part: string, allocator: mem.Allocator) -> (Locator
 		}
 		return Locator_Segment{kind = .Test_Id, value = v}, true
 	}
+	if strings.has_prefix(part, "frame=") {
+		v, ok := unquote_string(part[6:], allocator)
+		if !ok || len(v) == 0 {
+			delete(v, allocator)
+			return {}, false
+		}
+		return Locator_Segment{kind = .Frame, value = v}, true
+	}
 	if strings.has_prefix(part, "css=") {
 		v, ok := unquote_string(part[4:], allocator)
 		if !ok || len(v) == 0 {
@@ -500,13 +509,18 @@ parse_locator :: proc(raw: string, allocator: mem.Allocator) -> (Locator, Driver
 
 // Serialize parsed locator segments as pure JSON data (zero JS injection).
 locator_to_json :: proc(loc: ^Locator, w: ^cdp.JSON_Writer, testid_attr: string = "") {
+	locator_segments_to_json(loc.segments, w, testid_attr)
+}
+
+@(private)
+locator_segments_to_json :: proc(segments: []Locator_Segment, w: ^cdp.JSON_Writer, testid_attr: string = "") {
 	cdp.jw_begin_object(w)
 	if len(testid_attr) > 0 {
 		cdp.jw_kv_string(w, "testid_attr", testid_attr)
 	}
 	cdp.jw_key(w, "segments")
 	cdp.jw_begin_array(w)
-	for seg in loc.segments {
+	for seg in segments {
 		cdp.jw_begin_object(w)
 		switch seg.kind {
 		case .CSS:
@@ -552,6 +566,9 @@ locator_to_json :: proc(loc: ^Locator, w: ^cdp.JSON_Writer, testid_attr: string 
 		case .Test_Id:
 			cdp.jw_kv_string(w, "kind", "testid")
 			cdp.jw_kv_string(w, "value", seg.value)
+		case .Frame:
+			cdp.jw_kv_string(w, "kind", "frame")
+			cdp.jw_kv_string(w, "value", seg.value)
 		case .Nth:
 			cdp.jw_kv_string(w, "kind", "nth")
 			cdp.jw_kv_int(w, "nth", i64(seg.nth))
@@ -564,6 +581,28 @@ locator_to_json :: proc(loc: ^Locator, w: ^cdp.JSON_Writer, testid_attr: string 
 	}
 	cdp.jw_end_array(w)
 	cdp.jw_end_object(w)
+}
+
+Resolved_Target_Object :: struct {
+	object_id:        string,
+	backend_node_id:  i64,
+	owner_session_id: string,
+	frame_id:         string,
+	iframe_object_id: string,
+	context_id:       i64, // Non-zero when resolved via Page.createIsolatedWorld (same-process cross-origin frame)
+	allocator:        mem.Allocator,
+}
+
+resolved_target_object_destroy :: proc(r: ^Resolved_Target_Object) {
+	if r == nil || r.allocator.procedure == nil {
+		return
+	}
+	a := r.allocator
+	delete(r.object_id, a)
+	delete(r.owner_session_id, a)
+	delete(r.frame_id, a)
+	delete(r.iframe_object_id, a)
+	r^ = {}
 }
 
 Locator_Count_Result :: struct {
@@ -582,7 +621,7 @@ locator_count_result_destroy :: proc(r: ^Locator_Count_Result) {
 
 // Verify a resolved RemoteObject is still connected to the live DOM.
 @(private = "file")
-is_object_connected :: proc(s: ^Session, object_id: string, allocator: mem.Allocator) -> bool {
+is_object_connected :: proc(s: ^Session, target_session_id: string, object_id: string, allocator: mem.Allocator) -> bool {
 	cw: cdp.JSON_Writer
 	if cdp.jw_init(&cw, 160, allocator) != .None {
 		return false
@@ -594,7 +633,7 @@ is_object_connected :: proc(s: ^Session, object_id: string, allocator: mem.Alloc
 	cdp.jw_kv_bool(&cw, "returnByValue", true)
 	cdp.jw_end_object(&cw)
 
-	res, err := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 3000, allocator)
+	res, err := cdp.call(s.cdp, target_session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 3000, allocator)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
 		return false
@@ -613,58 +652,435 @@ is_object_connected :: proc(s: ^Session, object_id: string, allocator: mem.Alloc
 	return false
 }
 
-// Count matches for a locator and return compact top-5 disambiguation string if count > 1.
-@(require_results)
-locator_count :: proc(
+// Describe an <iframe> RemoteObject in `parent_session_id` to retrieve its `frameId` (which matches
+// an OOPIF child target's `targetId` in Chromium CDP).
+@(private = "file")
+describe_iframe_frame_id :: proc(
 	s: ^Session,
+	parent_session_id: string,
+	iframe_object_id: string,
+	allocator: mem.Allocator,
+) -> string {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 128, allocator) != .None {
+		return ""
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "objectId", iframe_object_id)
+	cdp.jw_end_object(&w)
+
+	res, err := cdp.call(s.cdp, parent_session_id, "DOM.describeNode", cdp.jw_string(&w), 3000, allocator)
+	defer cdp.call_result_destroy(&res)
+	if err != .None || !res.ok {
+		return ""
+	}
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
+		return ""
+	}
+	defer arena.destroy(&a)
+	if obj, ok := cdp.parse_result_object(&a, res.raw_frame); ok {
+		if node, nok := json.object_get_object(obj, "node"); nok {
+			if fid, fok := json.object_get_string(node, "frameId"); fok && len(fid) > 0 {
+				c, _ := strings.clone(fid, allocator)
+				return c
+			}
+		}
+	}
+	return ""
+}
+
+// Create/reuse an isolated JS execution world inside a same-process child frame (e.g., cross-origin
+// same-site iframe like 127.0.0.1:P1 -> 127.0.0.1:P2 where Chrome does not spawn a separate OOPIF target).
+@(private = "file")
+create_frame_isolated_world :: proc(
+	s: ^Session,
+	frame_id: string,
+	allocator: mem.Allocator,
+) -> (i64, bool) {
+	if s == nil || len(frame_id) == 0 {
+		return 0, false
+	}
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 128, allocator) != .None {
+		return 0, false
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "frameId", frame_id)
+	cdp.jw_kv_string(&w, "worldName", "mimir-frame")
+	cdp.jw_end_object(&w)
+
+	res, err := cdp.call(s.cdp, s.session_id, "Page.createIsolatedWorld", cdp.jw_string(&w), 3000, allocator)
+	defer cdp.call_result_destroy(&res)
+	if err != .None || !res.ok {
+		return 0, false
+	}
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
+		return 0, false
+	}
+	defer arena.destroy(&a)
+	if obj, ok := cdp.parse_result_object(&a, res.raw_frame); ok {
+		if ctx_id, has_c := json.object_get_int(obj, "executionContextId"); has_c && ctx_id > 0 {
+			return ctx_id, true
+		}
+	}
+	return 0, false
+}
+
+@(private = "file")
+Frame_Tree_Entry :: struct {
+	id:  string,
+	url: string,
+}
+
+@(private = "file")
+collect_child_frame_entries :: proc(
+	frame_tree_obj: ^json.Object,
+	is_root: bool,
+	out: ^[dynamic]Frame_Tree_Entry,
+	allocator: mem.Allocator,
+) {
+	if frame_tree_obj == nil {
+		return
+	}
+	if !is_root {
+		if fobj, ok := json.object_get_object(frame_tree_obj, "frame"); ok {
+			fid, fok := json.object_get_string(fobj, "id")
+			furl, _ := json.object_get_string(fobj, "url")
+			if fok && len(fid) > 0 {
+				fid_c, _ := strings.clone(fid, allocator)
+				furl_c, _ := strings.clone(furl, allocator)
+				_, _ = append(out, Frame_Tree_Entry{id = fid_c, url = furl_c})
+			}
+		}
+	}
+	if children, cok := json.object_get_array(frame_tree_obj, "childFrames"); cok {
+		for i in 0 ..< len(children) {
+			if child_obj, ook := json.value_object(&children[i]); ook {
+				collect_child_frame_entries(child_obj, false, out, allocator)
+			}
+		}
+	}
+}
+
+@(private = "file")
+release_remote_object :: proc(s: ^Session, target_session_id: string, object_id: string) {
+	if s == nil || s.cdp == nil || len(object_id) == 0 {
+		return
+	}
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 96 + len(object_id), s.allocator) != .None {
+		return
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "objectId", object_id)
+	cdp.jw_end_object(&w)
+	_ = cdp.send_fire_and_forget(s.cdp, target_session_id, "Runtime.releaseObject", cdp.jw_string(&w))
+}
+
+@(private = "file")
+find_child_frame_in_tree_by_url :: proc(
+	s: ^Session,
+	url_substr: string,
+	oopif_frames: []cdp.Child_Frame_Session,
+	allocator: mem.Allocator,
+) -> (frame_id: string, matched_oopif_idx: int, same_proc_count: int) {
+	ft_res, ft_err := cdp.call(s.cdp, s.session_id, "Page.getFrameTree", "{}", 3000, allocator)
+	defer cdp.call_result_destroy(&ft_res)
+	if ft_err != .None || !ft_res.ok {
+		return "", -1, 0
+	}
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) != nil {
+		return "", -1, 0
+	}
+	defer arena.destroy(&a)
+	ft_obj, ok := cdp.parse_result_object(&a, ft_res.raw_frame)
+	if !ok {
+		return "", -1, 0
+	}
+	tree, tok := json.object_get_object(ft_obj, "frameTree")
+	if !tok {
+		return "", -1, 0
+	}
+	entries, merr := make([dynamic]Frame_Tree_Entry, 0, 4, allocator)
+	if merr != .None {
+		return "", -1, 0
+	}
+	defer {
+		for e in entries {
+			delete(e.id, allocator)
+			delete(e.url, allocator)
+		}
+		delete(entries)
+	}
+	collect_child_frame_entries(tree, true, &entries, allocator)
+	matched_id := ""
+	oopif_idx := -1
+	cnt := 0
+	for e in entries {
+		if !strings.contains(e.url, url_substr) {
+			continue
+		}
+		// Deduplicate entries that correspond to an attached OOPIF target.
+		is_oopif := false
+		for cf, ci in oopif_frames {
+			if cf.target_id == e.id {
+				is_oopif = true
+				oopif_idx = ci
+				break
+			}
+		}
+		if is_oopif {
+			continue
+		}
+		matched_id = e.id
+		cnt += 1
+	}
+	if cnt == 1 {
+		c, _ := strings.clone(matched_id, allocator)
+		return c, oopif_idx, 1
+	}
+	return "", oopif_idx, cnt
+}
+
+// Resolve whether a locator chain crosses into a Cross-Origin iframe — handling BOTH:
+//   (a) True Cross-Site OOPIFs (`Target.attachedToTarget`, separate child CDP session), AND
+//   (b) Cross-Origin Same-Site iframes (e.g. `127.0.0.1:P1` -> `127.0.0.1:P2`, same renderer
+//       process with isolated world `executionContextId` via `Page.createIsolatedWorld`)!
+@(private = "file")
+resolve_frame_context_for_locator :: proc(
+	s: ^Session,
+	loc: ^Locator,
+	need_iframe_object: bool,
+	allocator: mem.Allocator,
+) -> (
+	target_session_id: string,
+	frame_id: string,
+	iframe_object_id: string,
+	context_id: i64,
+	rem_segments: []Locator_Segment,
+	err: Driver_Error,
+) {
+	child_frames := cdp.child_frames_for_parent(s.cdp, s.session_id, allocator)
+	defer cdp.child_frame_sessions_destroy(child_frames, allocator)
+
+	// 1. Direct `frame=<url-substr> >> <rest>` combining OOPIF + same-process Page.getFrameTree
+	//    matches BEFORE checking ambiguity (`total > 1` -> `.Ambiguous_Locator` / X9455)! (P1-5)
+	if len(loc.segments) >= 2 && loc.segments[0].kind == .Frame {
+		needle := loc.segments[0].value
+		oopif_idx := -1
+		oopif_count := 0
+		for cf, i in child_frames {
+			if strings.contains(cf.url, needle) {
+				oopif_idx = i
+				oopif_count += 1
+			}
+		}
+
+		tree_fid, tree_oopif_idx, tree_cnt := find_child_frame_in_tree_by_url(s, needle, child_frames, allocator)
+		defer delete(tree_fid, allocator)
+
+		if oopif_count == 0 && tree_oopif_idx >= 0 {
+			oopif_idx = tree_oopif_idx
+			oopif_count = 1
+		}
+
+		total_matches := oopif_count + tree_cnt
+		if total_matches > 1 {
+			msg := fmt.aprintf("ambiguous frame locator %q matched %d iframes", needle, total_matches, allocator = allocator)
+			set_session_error(s, msg)
+			delete(msg, allocator)
+			return "", "", "", 0, nil, .Ambiguous_Locator
+		}
+		if oopif_count == 1 && oopif_idx >= 0 {
+			cf := child_frames[oopif_idx]
+			ensure_child_dom_enabled(s, cf.session_id)
+			sid_c, _ := strings.clone(cf.session_id, allocator)
+			fid_c, _ := strings.clone(cf.target_id, allocator)
+			return sid_c, fid_c, "", 0, loc.segments[1:], .None
+		}
+		if tree_cnt == 1 && len(tree_fid) > 0 {
+			if ctx_id, ok := create_frame_isolated_world(s, tree_fid, allocator); ok {
+				sid_c, _ := strings.clone(s.session_id, allocator)
+				fid_c, _ := strings.clone(tree_fid, allocator)
+				return sid_c, fid_c, "", ctx_id, loc.segments[1:], .None
+			}
+		}
+	}
+
+	// 2. Chain crossing ANY cross-origin <iframe> (e.g. `iframe#xframe >> role=button[name="Go"]`,
+	//    or `frame=/widget >> input` when targetInfo.url hasn't caught up yet).
+	if len(loc.segments) >= 2 {
+		sw: cdp.JSON_Writer
+		if cdp.jw_init(&sw, 256, allocator) != .None {
+			return "", "", "", 0, nil, .Alloc_Failed
+		}
+		defer cdp.jw_destroy(&sw)
+		locator_segments_to_json(loc.segments, &sw, s.testid_attr)
+
+		probe_expr := fmt.aprintf("(%s)(%s, false, true)", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), allocator = allocator)
+		defer delete(probe_expr, allocator)
+
+		pw: cdp.JSON_Writer
+		if cdp.jw_init(&pw, len(probe_expr) + 96, allocator) != .None {
+			return "", "", "", 0, nil, .Alloc_Failed
+		}
+		defer cdp.jw_destroy(&pw)
+		cdp.jw_begin_object(&pw)
+		cdp.jw_kv_string(&pw, "expression", probe_expr)
+		cdp.jw_kv_bool(&pw, "returnByValue", true)
+		cdp.jw_end_object(&pw)
+
+		pres, perr := cdp.call(s.cdp, s.session_id, "Runtime.evaluate", cdp.jw_string(&pw), 5000, allocator)
+		defer cdp.call_result_destroy(&pres)
+		if perr == .None && pres.ok {
+			a: arena.Arena
+			if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) == nil {
+				defer arena.destroy(&a)
+				if obj, ok := cdp.parse_result_object(&a, pres.raw_frame); ok {
+					if ro, rok := json.object_get_object(obj, "result"); rok {
+						if vo, vok := json.object_get_object(ro, "value"); vok {
+							is_xo, _ := json.object_get_bool(vo, "xorigin")
+							is_ambig, _ := json.object_get_bool(vo, "ambiguous")
+							ambig_cnt, _ := json.object_get_int(vo, "count")
+							split_i, _ := json.object_get_int(vo, "split_index")
+							src_s, _ := json.object_get_string(vo, "src")
+							// P2: Preserve `.Ambiguous_Locator` (X9455) when `iframe >> ...` matches 2+ cross-origin iframes!
+							if is_xo && is_ambig {
+								msg := fmt.aprintf("ambiguous iframe locator matched %d cross-origin iframes", ambig_cnt, allocator = allocator)
+								set_session_error(s, msg)
+								delete(msg, allocator)
+								return "", "", "", 0, nil, .Ambiguous_Locator
+							}
+							if is_xo && int(split_i) > 0 && int(split_i) < len(loc.segments) {
+								// Resolve the <iframe> element RemoteObject to inspect its CDP frameId.
+								el_expr := fmt.aprintf("(%s)(%s, true, true)", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), allocator = allocator)
+								defer delete(el_expr, allocator)
+								ew: cdp.JSON_Writer
+								if cdp.jw_init(&ew, len(el_expr) + 128, allocator) == .None {
+									defer cdp.jw_destroy(&ew)
+									cdp.jw_begin_object(&ew)
+									cdp.jw_kv_string(&ew, "expression", el_expr)
+									cdp.jw_kv_string(&ew, "objectGroup", STEP_OBJECT_GROUP)
+									cdp.jw_kv_bool(&ew, "returnByValue", false)
+									cdp.jw_end_object(&ew)
+
+									eres, eerr := cdp.call(s.cdp, s.session_id, "Runtime.evaluate", cdp.jw_string(&ew), 5000, allocator)
+									defer cdp.call_result_destroy(&eres)
+									if eerr == .None && eres.ok {
+										arena.reset(&a)
+										if eo, eok := cdp.parse_result_object(&a, eres.raw_frame); eok {
+											if er, erok := json.object_get_object(eo, "result"); erok {
+												if ioid, has_ioid := json.object_get_string(er, "objectId"); has_ioid && len(ioid) > 0 {
+													fid := describe_iframe_frame_id(s, s.session_id, ioid, allocator)
+													defer delete(fid, allocator)
+
+													// 2a. Try matching attached Cross-Site OOPIF child session first.
+													matched_cf_idx := -1
+													if len(fid) > 0 {
+														for cf, i in child_frames {
+															if cf.target_id == fid {
+																matched_cf_idx = i
+																break
+															}
+														}
+													}
+													if matched_cf_idx < 0 && len(src_s) > 0 {
+														for cf, i in child_frames {
+															if len(cf.url) > 0 && (cf.url == src_s || strings.contains(cf.url, src_s)) {
+																matched_cf_idx = i
+																break
+															}
+														}
+													}
+													if matched_cf_idx >= 0 {
+														cf := child_frames[matched_cf_idx]
+														ensure_child_dom_enabled(s, cf.session_id)
+														sid_c, _ := strings.clone(cf.session_id, allocator)
+														fid_c, _ := strings.clone(cf.target_id, allocator)
+														ioid_c := ""
+														if need_iframe_object {
+															ioid_c, _ = strings.clone(ioid, allocator)
+														} else {
+															// P1-8: Release `ioid` immediately when not returned to caller!
+															release_remote_object(s, s.session_id, ioid)
+														}
+														return sid_c, fid_c, ioid_c, 0, loc.segments[int(split_i):], .None
+													}
+
+													// 2b. Fallback: same-process cross-origin frame via Page.createIsolatedWorld!
+													if len(fid) > 0 {
+														if ctx_id, ctx_ok := create_frame_isolated_world(s, fid, allocator); ctx_ok {
+															sid_c, _ := strings.clone(s.session_id, allocator)
+															fid_c, _ := strings.clone(fid, allocator)
+															ioid_c := ""
+															if need_iframe_object {
+																ioid_c, _ = strings.clone(ioid, allocator)
+															} else {
+																release_remote_object(s, s.session_id, ioid)
+															}
+															return sid_c, fid_c, ioid_c, ctx_id, loc.segments[int(split_i):], .None
+														}
+													}
+													// P1-8: Release `ioid` on error path too!
+													release_remote_object(s, s.session_id, ioid)
+												}
+											}
+										}
+									}
+								}
+								return "", "", "", 0, nil, .Element_Not_Found
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	sid_c, _ := strings.clone(s.session_id, allocator)
+	return sid_c, "", "", 0, loc.segments, .None
+}
+
+// Count matches for a locator on a specific session + optional executionContextId + segment slice.
+@(private = "file", require_results)
+locator_count_on_session :: proc(
+	s: ^Session,
+	target_session_id: string,
+	context_id: i64,
 	raw_locator: string,
+	segments: []Locator_Segment,
 	allocator: mem.Allocator,
 ) -> (Locator_Count_Result, Driver_Error) {
-	loc, perr := parse_locator(raw_locator, allocator)
-	if perr != .None {
-		return {}, perr
-	}
-	defer locator_destroy(&loc)
-
-	// B-P1-3: For `@eN`, verify navigation sequence and live DOM attachment!
-	if loc.is_ref {
-		if s.snapshot_gen == 0 || cdp.session_nav_seq(s.cdp, s.session_id) != s.snapshot_nav_seq {
-			return {}, .Stale_Ref
-		}
-		ref, ok := s.ref_table[loc.ref_id]
-		if !ok || ref.backend_node_id == 0 {
-			return {}, .Stale_Ref
-		}
-		oid, _, rerr := resolve_locator_object(s, raw_locator, allocator)
-		if rerr != .None {
-			return {}, rerr
-		}
-		delete(oid, allocator)
-		release_step_objects(s)
-		return Locator_Count_Result{count = 1, allocator = allocator}, .None
-	}
-
 	sw: cdp.JSON_Writer
 	if cdp.jw_init(&sw, 256, allocator) != .None {
 		return {}, .Alloc_Failed
 	}
 	defer cdp.jw_destroy(&sw)
-	locator_to_json(&loc, &sw, s.testid_attr)
+	locator_segments_to_json(segments, &sw, s.testid_attr)
 
 	expr := fmt.aprintf("(%s)(%s, false)", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), allocator = allocator)
 	defer delete(expr, allocator)
 
 	pw: cdp.JSON_Writer
-	if cdp.jw_init(&pw, len(expr) + 96, allocator) != .None {
+	if cdp.jw_init(&pw, len(expr) + 128, allocator) != .None {
 		return {}, .Alloc_Failed
 	}
 	defer cdp.jw_destroy(&pw)
 	cdp.jw_begin_object(&pw)
 	cdp.jw_kv_string(&pw, "expression", expr)
+	if context_id > 0 {
+		cdp.jw_kv_int(&pw, "contextId", context_id)
+	}
 	cdp.jw_kv_bool(&pw, "returnByValue", true)
 	cdp.jw_end_object(&pw)
 
-	res, err := cdp.call(s.cdp, s.session_id, "Runtime.evaluate", cdp.jw_string(&pw), 5000, allocator)
+	res, err := cdp.call(s.cdp, target_session_id, "Runtime.evaluate", cdp.jw_string(&pw), 5000, allocator)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
 		return {}, .CDP_Failed
@@ -737,23 +1153,74 @@ locator_count :: proc(
 	}, .None
 }
 
-// Resolve a locator to a RemoteObject `objectId` allocated inside `objectGroup: "mimir-step"`.
-// Enforces strict count == 1 (returning .Ambiguous_Locator with top-5 disambiguation if > 1).
+// Count matches for a locator (supporting main frame, Shadow DOM, same-origin iframes, AND cross-origin OOPIFs)
+// and return compact top-5 disambiguation string if count > 1.
 @(require_results)
-resolve_locator_object :: proc(
+locator_count :: proc(
 	s: ^Session,
 	raw_locator: string,
 	allocator: mem.Allocator,
-) -> (object_id: string, backend_node_id: i64, err: Driver_Error) {
+) -> (Locator_Count_Result, Driver_Error) {
 	loc, perr := parse_locator(raw_locator, allocator)
 	if perr != .None {
-		return "", 0, perr
+		return {}, perr
+	}
+	defer locator_destroy(&loc)
+
+	// B-P1-3 & P0-4: For `@eN`, verify both main-frame and owning-OOPIF navigation sequences + live DOM attachment!
+	if loc.is_ref {
+		if s.snapshot_gen == 0 || cdp.session_nav_seq(s.cdp, s.session_id) != s.snapshot_nav_seq {
+			return {}, .Stale_Ref
+		}
+		ref, ok := s.ref_table[loc.ref_id]
+		if !ok || ref.backend_node_id == 0 {
+			return {}, .Stale_Ref
+		}
+		target_sid := ref.owner_session_id if len(ref.owner_session_id) > 0 else s.session_id
+		if cdp.session_nav_seq(s.cdp, target_sid) != ref.owner_nav_seq {
+			return {}, .Stale_Ref
+		}
+		rt, rerr := resolve_locator_target(s, raw_locator, allocator)
+		if rerr != .None {
+			return {}, rerr
+		}
+		release_step_objects_on(s, rt.owner_session_id)
+		resolved_target_object_destroy(&rt)
+		return Locator_Count_Result{count = 1, allocator = allocator}, .None
+	}
+
+	target_sid, fid, ioid, ctx_id, rem_segs, ferr := resolve_frame_context_for_locator(s, &loc, false, allocator)
+	defer {
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+	}
+	if ferr != .None {
+		if ferr == .Element_Not_Found {
+			return Locator_Count_Result{count = 0, allocator = allocator}, .None
+		}
+		return {}, ferr
+	}
+	return locator_count_on_session(s, target_sid, ctx_id, raw_locator, rem_segs, allocator)
+}
+
+// Resolve a locator to a `Resolved_Target_Object` (including its owning CDP session for OOPIFs).
+// Enforces strict count == 1 (returning .Ambiguous_Locator with top-5 disambiguation if > 1).
+@(require_results)
+resolve_locator_target :: proc(
+	s: ^Session,
+	raw_locator: string,
+	allocator: mem.Allocator,
+) -> (Resolved_Target_Object, Driver_Error) {
+	loc, perr := parse_locator(raw_locator, allocator)
+	if perr != .None {
+		return {}, perr
 	}
 	defer locator_destroy(&loc)
 
 	a: arena.Arena
 	if arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) != nil {
-		return "", 0, .Alloc_Failed
+		return {}, .Alloc_Failed
 	}
 	defer arena.destroy(&a)
 
@@ -768,7 +1235,7 @@ resolve_locator_object :: proc(
 			)
 			set_session_error(s, msg)
 			delete(msg, allocator)
-			return "", 0, .Stale_Ref
+			return {}, .Stale_Ref
 		}
 		ref, ok := s.ref_table[loc.ref_id]
 		if !ok || ref.backend_node_id == 0 {
@@ -780,11 +1247,33 @@ resolve_locator_object :: proc(
 			)
 			set_session_error(s, msg)
 			delete(msg, allocator)
-			return "", 0, .Stale_Ref
+			return {}, .Stale_Ref
 		}
+
+		target_sid := ref.owner_session_id if len(ref.owner_session_id) > 0 else s.session_id
+		if target_sid != s.session_id && !cdp.child_frame_exists(s.cdp, s.session_id, target_sid) {
+			msg := fmt.aprintf("stale ref %s: cross-origin iframe detached", loc.ref_id, allocator = allocator)
+			set_session_error(s, msg)
+			delete(msg, allocator)
+			return {}, .Stale_Ref
+		}
+		// P0-4: Enforce per-owner navigation sequence so OOPIF navigation invalidates `@eN` immediately!
+		if cdp.session_nav_seq(s.cdp, target_sid) != ref.owner_nav_seq {
+			msg := fmt.aprintf(
+				"stale ref %s: owning frame navigated since snapshot gen=%d",
+				loc.ref_id,
+				s.snapshot_gen,
+				allocator = allocator,
+			)
+			set_session_error(s, msg)
+			delete(msg, allocator)
+			return {}, .Stale_Ref
+		}
+		ensure_child_dom_enabled(s, target_sid)
+
 		rw: cdp.JSON_Writer
 		if cdp.jw_init(&rw, 128, allocator) != .None {
-			return "", 0, .Alloc_Failed
+			return {}, .Alloc_Failed
 		}
 		defer cdp.jw_destroy(&rw)
 		cdp.jw_begin_object(&rw)
@@ -792,88 +1281,170 @@ resolve_locator_object :: proc(
 		cdp.jw_kv_string(&rw, "objectGroup", STEP_OBJECT_GROUP)
 		cdp.jw_end_object(&rw)
 
-		res, cerr := cdp.call(s.cdp, s.session_id, "DOM.resolveNode", cdp.jw_string(&rw), 5000, allocator)
+		res, cerr := cdp.call(s.cdp, target_sid, "DOM.resolveNode", cdp.jw_string(&rw), 5000, allocator)
 		defer cdp.call_result_destroy(&res)
 		if cerr != .None || !res.ok {
 			set_session_error(s, res.remote_error_msg)
-			return "", 0, .Stale_Ref
+			return {}, .Stale_Ref
 		}
 		obj, ook := cdp.parse_result_object(&a, res.raw_frame)
 		if !ook {
-			return "", 0, .Stale_Ref
+			return {}, .Stale_Ref
 		}
 		ro, rook := json.object_get_object(obj, "object")
 		if !rook {
-			return "", 0, .Stale_Ref
+			return {}, .Stale_Ref
 		}
 		oid, has_oid := json.object_get_string(ro, "objectId")
 		if !has_oid || len(oid) == 0 {
-			return "", 0, .Stale_Ref
+			return {}, .Stale_Ref
 		}
-		if !is_object_connected(s, oid, allocator) {
-			release_step_objects(s)
+		if !is_object_connected(s, target_sid, oid, allocator) {
+			release_step_objects_on(s, target_sid)
 			msg := fmt.aprintf("stale ref %s: element detached from DOM", loc.ref_id, allocator = allocator)
 			set_session_error(s, msg)
 			delete(msg, allocator)
-			return "", 0, .Stale_Ref
+			return {}, .Stale_Ref
 		}
-		cloned, _ := strings.clone(oid, allocator)
-		return cloned, ref.backend_node_id, .None
+		oid_c, _ := strings.clone(oid, allocator)
+		sid_c, _ := strings.clone(target_sid, allocator)
+		fid_c, _ := strings.clone(ref.frame_id, allocator)
+		return Resolved_Target_Object{
+			object_id        = oid_c,
+			backend_node_id  = ref.backend_node_id,
+			owner_session_id = sid_c,
+			frame_id         = fid_c,
+			allocator        = allocator,
+		}, .None
 	}
 
-	// 2. Semantic / CSS chain: strict count == 1 check first so ambiguity returns top-5 candidates.
-	cnt_res, cnt_err := locator_count(s, raw_locator, allocator)
+	// 2. Determine target session (main frame, Cross-Origin Same-Site isolated world, or Cross-Site OOPIF).
+	target_sid, fid, ioid, ctx_id, rem_segs, ferr := resolve_frame_context_for_locator(s, &loc, true, allocator)
+	if ferr != .None {
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+		return {}, ferr
+	}
+
+	// 3. Strict count == 1 check on `target_sid` so ambiguity returns top-5 candidates.
+	cnt_res, cnt_err := locator_count_on_session(s, target_sid, ctx_id, raw_locator, rem_segs, allocator)
 	defer locator_count_result_destroy(&cnt_res)
 	if cnt_err != .None {
-		return "", 0, cnt_err
+		release_remote_object(s, s.session_id, ioid)
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+		return {}, cnt_err
 	}
 	if cnt_res.count == 0 {
-		return "", 0, .Element_Not_Found
+		release_remote_object(s, s.session_id, ioid)
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+		return {}, .Element_Not_Found
 	}
 	if cnt_res.count > 1 {
 		set_session_error(s, cnt_res.disambiguation)
-		return "", 0, .Ambiguous_Locator
+		release_remote_object(s, s.session_id, ioid)
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+		return {}, .Ambiguous_Locator
 	}
 
 	sw: cdp.JSON_Writer
 	if cdp.jw_init(&sw, 256, allocator) != .None {
-		return "", 0, .Alloc_Failed
+		release_remote_object(s, s.session_id, ioid)
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+		return {}, .Alloc_Failed
 	}
 	defer cdp.jw_destroy(&sw)
-	locator_to_json(&loc, &sw, s.testid_attr)
+	locator_segments_to_json(rem_segs, &sw, s.testid_attr)
 
 	expr := fmt.aprintf("(%s)(%s, true)", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), allocator = allocator)
 	defer delete(expr, allocator)
 
 	pw: cdp.JSON_Writer
-	if cdp.jw_init(&pw, len(expr) + 128, allocator) != .None {
-		return "", 0, .Alloc_Failed
+	if cdp.jw_init(&pw, len(expr) + 160, allocator) != .None {
+		release_remote_object(s, s.session_id, ioid)
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+		return {}, .Alloc_Failed
 	}
 	defer cdp.jw_destroy(&pw)
 	cdp.jw_begin_object(&pw)
 	cdp.jw_kv_string(&pw, "expression", expr)
+	if ctx_id > 0 {
+		cdp.jw_kv_int(&pw, "contextId", ctx_id)
+	}
 	cdp.jw_kv_string(&pw, "objectGroup", STEP_OBJECT_GROUP)
 	cdp.jw_kv_bool(&pw, "returnByValue", false)
 	cdp.jw_end_object(&pw)
 
-	res, cerr := cdp.call(s.cdp, s.session_id, "Runtime.evaluate", cdp.jw_string(&pw), 5000, allocator)
+	res, cerr := cdp.call(s.cdp, target_sid, "Runtime.evaluate", cdp.jw_string(&pw), 5000, allocator)
 	defer cdp.call_result_destroy(&res)
 	if cerr != .None || !res.ok {
 		set_session_error(s, res.remote_error_msg)
-		return "", 0, .CDP_Failed
+		release_remote_object(s, s.session_id, ioid)
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+		return {}, .CDP_Failed
 	}
 	obj, ook := cdp.parse_result_object(&a, res.raw_frame)
 	if !ook {
-		return "", 0, .Element_Not_Found
+		release_remote_object(s, s.session_id, ioid)
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+		return {}, .Element_Not_Found
 	}
 	r_obj, rok := json.object_get_object(obj, "result")
 	if !rok {
-		return "", 0, .Element_Not_Found
+		release_remote_object(s, s.session_id, ioid)
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+		return {}, .Element_Not_Found
 	}
 	oid, has_oid := json.object_get_string(r_obj, "objectId")
 	if !has_oid || len(oid) == 0 {
-		return "", 0, .Element_Not_Found
+		release_remote_object(s, s.session_id, ioid)
+		delete(target_sid, allocator)
+		delete(fid, allocator)
+		delete(ioid, allocator)
+		return {}, .Element_Not_Found
 	}
-	cloned, _ := strings.clone(oid, allocator)
-	return cloned, 0, .None
+	oid_c, _ := strings.clone(oid, allocator)
+	return Resolved_Target_Object{
+		object_id        = oid_c,
+		backend_node_id  = 0,
+		owner_session_id = target_sid,
+		frame_id         = fid,
+		iframe_object_id = ioid,
+		context_id       = ctx_id,
+		allocator        = allocator,
+	}, .None
+}
+
+// Backwards-compatible wrapper returning `(object_id, backend_node_id, err)`.
+@(require_results)
+resolve_locator_object :: proc(
+	s: ^Session,
+	raw_locator: string,
+	allocator: mem.Allocator,
+) -> (object_id: string, backend_node_id: i64, err: Driver_Error) {
+	rt, rerr := resolve_locator_target(s, raw_locator, allocator)
+	if rerr != .None {
+		return "", 0, rerr
+	}
+	oid := rt.object_id
+	bid := rt.backend_node_id
+	rt.object_id = ""
+	resolved_target_object_destroy(&rt)
+	return oid, bid, .None
 }
