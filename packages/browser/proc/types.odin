@@ -36,14 +36,15 @@ Process_Signal :: enum u8 {
 }
 
 Spawn_Options :: struct {
-	argv:                 []string,
-	cwd:                  string,
-	env:                  []string, // Optional KEY=VALUE overrides appended to current environ.
-	merge_stdout_to_null: bool,
-	capture_stderr:       bool,
-	capture_stdout:       bool,
-	new_process_group:    bool,
-	pdeathsig_kill:       bool,
+	argv:                   []string,
+	cwd:                    string,
+	env:                    []string, // Optional KEY=VALUE overrides appended to current environ.
+	merge_stdout_to_null:   bool,
+	merge_stdout_to_stderr: bool,
+	capture_stderr:         bool,
+	capture_stdout:         bool,
+	new_process_group:      bool,
+	pdeathsig_kill:         bool,
 }
 
 Child_Process :: struct {
@@ -180,6 +181,8 @@ Chrome_Process :: struct {
 Dev_Server_Options :: struct {
 	url:                string,
 	ready_path:         string,
+	ready_contains:     string,
+	ready_url_pattern:  string,
 	start_command:      []string,
 	cwd:                string,
 	env:                []string,
@@ -192,6 +195,7 @@ Dev_Server :: struct {
 	child:        Child_Process,
 	url:          string,
 	ready_url:    string,
+	port:         int,
 	stderr_ring:  ^Stderr_Ring,
 	drain_thread: ^thread.Thread,
 	stop_drain:   bool,
