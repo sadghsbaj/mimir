@@ -13,7 +13,8 @@ INDEX_NONE :: max(u32)
 // SQLite index schema version stored in `PRAGMA user_version` and `meta`.
 SCHEMA_VERSION :: 1
 
-// Fixed filenames inside `<cache_dir>`.
+// Subdirectory and fixed filenames inside `<cache_dir>/map/`.
+MAP_SUBDIR        :: "map"
 MAP_DB_FILENAME   :: "index.v1.sqlite"
 MAP_LOCK_FILENAME :: "index.v1.lock"
 

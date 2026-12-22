@@ -296,8 +296,8 @@ _cmd_test_fuzz :: proc(
 		}
 	}
 
-	// Resolve fuzz cache directory (`<project_root>/<cfg.map_cfg.cache_dir>/fuzz`).
-	cache_rel := cfg.map_cfg.cache_dir if len(cfg.map_cfg.cache_dir) > 0 else config.DEFAULT_MAP_CACHE_DIR
+	// Resolve fuzz cache directory (`<project_root>/<cfg.workspace.cache_dir>/fuzz`).
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 	base_cache, bc_owned, bc_ok := _resolve_path_from_dir(cfg.project_root, cache_rel, allocator)
 	if !bc_ok {
 		_write_err_line(io_ctx.stderr, "error: failed to resolve cache directory")

@@ -301,13 +301,23 @@ test_schema_command :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
 	}
 
+	// Single section: workspace
+	{
+		c := _run_capture({"schema", "workspace"}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "[workspace]"))
+		testing.expect(t, strings.contains(c.stdout, "cache_dir"))
+		testing.expect(t, !strings.contains(c.stdout, "[map]"))
+	}
+
 	// Single section: map
 	{
 		c := _run_capture({"schema", "map"}, ".", alloc)
 		defer _capture_destroy(&c)
 		testing.expect_value(t, c.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c.stdout, "[map]"))
-		testing.expect(t, strings.contains(c.stdout, "cache_dir"))
+		testing.expect(t, !strings.contains(c.stdout, "cache_dir"))
 		testing.expect(t, strings.contains(c.stdout, "include_locals"))
 		testing.expect(t, !strings.contains(c.stdout, "[workspace]"))
 	}
@@ -3315,7 +3325,7 @@ export function runMathTest(): number {
 }
 `, alloc)
 
-	db_path, _ := os.join_path({proj, ".mimir", "cache", "index.v1.sqlite"}, alloc)
+	db_path, _ := os.join_path({proj, ".mimir", "cache", "map", "index.v1.sqlite"}, alloc)
 	defer delete(db_path, alloc)
 
 	// 1. Per-subcommand help (`mimir help map`, `mimir map --help`, `mimir map <subcmd> --help`).
@@ -3628,18 +3638,18 @@ export function runMathTest(): number {
 		}
 	}
 
-	// 14. Explicit `[map]` section in `mimir.toml` is respected (custom `cache_dir` + `include_locals`).
+	// 14. Explicit `[workspace].cache_dir` + `[map]` section in `mimir.toml` is respected (custom `cache_dir` + `include_locals`).
 	{
 		proj_cfg, _ := os.join_path({tmp_root, "custom_map_cfg"}, alloc)
 		defer delete(proj_cfg, alloc)
 		_write_file(t, proj_cfg, {"mimir.toml"}, `[workspace]
 include = ["src/**"]
 ignore = [".git/**"]
+cache_dir = ".mimir/custom-cache"
 respect_gitignore = true
 threads = 1
 
 [map]
-cache_dir = ".mimir/custom-cache"
 include_locals = true
 max_file_size = 1048576
 test_patterns = ["**/*.spec.ts"]
@@ -3656,9 +3666,13 @@ entry_points = ["src/entry.ts"]
 		testing.expectf(t, c.code == .Ok, "custom [map] config failed: stderr=%s", c.stderr)
 		testing.expect(t, strings.contains(c.stdout, "innerVal"), "include_locals = true from [map] must be honored")
 
-		custom_db, _ := os.join_path({proj_cfg, ".mimir", "custom-cache", "index.v1.sqlite"}, alloc)
+		custom_db, _ := os.join_path({proj_cfg, ".mimir", "custom-cache", "map", "index.v1.sqlite"}, alloc)
 		defer delete(custom_db, alloc)
-		testing.expect(t, os.is_file(custom_db), "custom [map].cache_dir must be honored")
+		testing.expect(t, os.is_file(custom_db), "custom [workspace].cache_dir must place map DB under <cache_dir>/map/")
+
+		custom_gi, _ := os.join_path({proj_cfg, ".mimir", "custom-cache", ".gitignore"}, alloc)
+		defer delete(custom_gi, alloc)
+		testing.expect(t, os.is_file(custom_gi), "custom [workspace].cache_dir must create <cache_dir>/.gitignore")
 	}
 }
 
@@ -3758,7 +3772,7 @@ export const runD = makeC({ n: 1 });
 		testing.expectf(t, c.code == .Ok, "initial map failed: stderr=%s", c.stderr)
 	}
 
-	db_path, _ := os.join_path({proj, ".mimir", "cache", "index.v1.sqlite"}, alloc)
+	db_path, _ := os.join_path({proj, ".mimir", "cache", "map", "index.v1.sqlite"}, alloc)
 	defer delete(db_path, alloc)
 	cache_dir, _ := os.join_path({proj, ".mimir", "cache"}, alloc)
 	defer delete(cache_dir, alloc)
@@ -4527,12 +4541,12 @@ test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
 		testing.expectf(t, c_val.code == .Ok, "mimir validate failed after --merge --required-only: out=%s err=%s", c_val.stdout, c_val.stderr)
 	}
 
-	// 3e. Full `--merge` now adds `[map]` and `[test]` before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
+	// 3e. Full `--merge` now adds `workspace.cache_dir` plus `[map]` and `[test]` before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
 	{
 		c_full := _run_capture({"config", "sync", "--merge", "--template", tpl_v2_path}, proj, alloc)
 		defer _capture_destroy(&c_full)
 		testing.expect_value(t, c_full.code, Exit_Code.Ok)
-		testing.expect(t, strings.contains(c_full.stdout, "0 key(s) and 2 section(s)"))
+		testing.expect(t, strings.contains(c_full.stdout, "1 key(s) and 2 section(s)"))
 
 		after_full, r_err := os.read_entire_file(cfg_file, alloc)
 		testing.expect_value(t, r_err, nil)
@@ -5282,7 +5296,6 @@ plugins = []
 warnings_as_errors = false
 
 [map]
-cache_dir = ".mimir/cache"
 include_locals = false
 max_file_size = 4194304
 test_patterns = ["**/*.test.*"]
@@ -6058,10 +6071,14 @@ test_verify_readonly_map_cache_escalation :: proc(t: ^testing.T) {
 		defer _capture_destroy(&c_build)
 		testing.expect_value(t, c_build.code, Exit_Code.Ok)
 	}
-	db_path, _ := os.join_path({cache_dir, "index.v1.sqlite"}, alloc)
+	map_dir, _ := os.join_path({cache_dir, "map"}, alloc)
+	defer delete(map_dir, alloc)
+	defer _ = os.change_mode(map_dir, os.perm(0o755))
+	db_path, _ := os.join_path({map_dir, "index.v1.sqlite"}, alloc)
 	defer delete(db_path, alloc)
 	defer _ = os.change_mode(db_path, os.perm(0o644))
 	_ = os.change_mode(db_path, os.perm(0o444))
+	_ = os.change_mode(map_dir, os.perm(0o555))
 	testing.expect_value(t, os.change_mode(cache_dir, os.perm(0o555)), nil)
 
 	// Edit a source file AFTER locking down the pre-populated cache so the DB is stale & read-only!
@@ -8048,5 +8065,196 @@ test_live_detached_browser_start_status_run_stop_binary :: proc(t: ^testing.T) {
 		defer delete(err_b, alloc)
 		testing.expect(t, perr == nil && st.exited && st.exit_code == 0)
 		testing.expect(t, strings.contains(string(out), `"running":false`))
+	}
+}
+
+@(test)
+test_cli_unified_custom_cache_dir_and_config_migration :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-cache-mig-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// 1. Legacy `mimir.toml` with `[map].cache_dir = ".custom-cache"` -> `validate` emits X9105 with migration hint,
+	//    `config diff` reports missing `[workspace].cache_dir` + unknown `[map].cache_dir`,
+	//    and `config sync --merge` upgrades cleanly preserving `.custom-cache` under `[workspace]`!
+	_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 1
+
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+import_order = ""
+css_order = ""
+
+[map]
+cache_dir = ".custom-cache"
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`, alloc)
+	_write_file(t, tmp_dir, {"src", "math.mjs"}, "export function add(a, b) {\n\treturn a + b;\n}\nexport function unusedExport(x) {\n\treturn x * 2;\n}\n", alloc)
+	_write_file(t, tmp_dir, {"src", "math.test.mjs"}, `import test from "node:test";
+import assert from "node:assert/strict";
+import { add } from "./math.mjs";
+test("adds numbers", () => {
+	assert.equal(add(2, 3), 5);
+});
+`, alloc)
+	_write_file(t, tmp_dir, {"src", "math.fuzz.mjs"}, `export function fuzzAdd(x) {
+	if (typeof x === "number" && x > 10) {
+		throw new Error("boom");
+	}
+}
+`, alloc)
+
+	{
+		c_val := _run_capture({"validate"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_val)
+		testing.expect_value(t, c_val.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_val.stdout, "X9105"))
+		testing.expect(t, strings.contains(c_val.stdout, "cache_dir moved from [map] to [workspace]"))
+	}
+
+	{
+		c_diff := _run_capture({"config", "diff", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_diff)
+		testing.expect_value(t, c_diff.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_diff.stdout, `"section":"workspace","key":"cache_dir"`))
+		testing.expect(t, strings.contains(c_diff.stdout, `"section":"map","key":"cache_dir"`))
+	}
+
+	{
+		c_sync := _run_capture({"config", "sync", "--merge"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_sync)
+		testing.expectf(t, c_sync.code == .Ok, "config sync --merge failed: stdout=%s stderr=%s", c_sync.stdout, c_sync.stderr)
+	}
+
+	{
+		c_val2 := _run_capture({"validate"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_val2)
+		testing.expectf(t, c_val2.code == .Ok, "post-migration validate failed: stdout=%s stderr=%s", c_val2.stdout, c_val2.stderr)
+	}
+
+	// 2. Verify `mimir map` honors migrated `[workspace].cache_dir = ".custom-cache"` -> `.custom-cache/map/index.v1.sqlite` + `.custom-cache/.gitignore`!
+	{
+		c_map := _run_capture({"map"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_map)
+		testing.expectf(t, c_map.code == .Ok, "mimir map failed: stderr=%s", c_map.stderr)
+
+		map_db, _ := os.join_path({tmp_dir, ".custom-cache", "map", "index.v1.sqlite"}, alloc)
+		defer delete(map_db, alloc)
+		testing.expect(t, os.is_file(map_db), "map DB must live under .custom-cache/map/index.v1.sqlite")
+
+		gi_path, _ := os.join_path({tmp_dir, ".custom-cache", ".gitignore"}, alloc)
+		defer delete(gi_path, alloc)
+		gi_data, gi_err := os.read_entire_file(gi_path, alloc)
+		testing.expect_value(t, gi_err, nil)
+		defer delete(gi_data, alloc)
+		testing.expect_value(t, string(gi_data), "*\n")
+
+		mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect(t, !os.exists(mimir_dir), "custom cache_dir must not create .mimir/")
+	}
+
+	// 3. Verify `mimir test --runner node --coverage --json` uses `.custom-cache/test/` AND joins `.custom-cache/map/index.v1.sqlite`!
+	{
+		c_test := _run_capture({"test", "--runner", "node", "--coverage", "--json", "src/math.test.mjs"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_test)
+		testing.expectf(t, c_test.code == .Ok, "mimir test --coverage failed: stdout=%s stderr=%s", c_test.stdout, c_test.stderr)
+		testing.expect(t, strings.contains(c_test.stdout, `"map_joined":true`), "coverage must join .custom-cache/map/index.v1.sqlite")
+		testing.expect(t, strings.contains(c_test.stdout, "unusedExport"), "uncovered export must be surfaced via custom cache_dir map join")
+
+		test_cache_dir, _ := os.join_path({tmp_dir, ".custom-cache", "test"}, alloc)
+		defer delete(test_cache_dir, alloc)
+		testing.expect(t, os.is_directory(test_cache_dir), "test sandbox parent must live under .custom-cache/test")
+
+		mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect(t, !os.exists(mimir_dir), "test with custom cache_dir must not create .mimir/")
+	}
+
+	// 4. Verify `mimir test mutate` stores its incremental cache DB under `.custom-cache/mutate/mutate.v1.sqlite`!
+	{
+		_write_file(t, tmp_dir, {"fake-vitest.mjs"}, `import fs from "node:fs";
+import { add } from "./src/math.mjs";
+const args = process.argv.slice(2);
+let outFile = "";
+for (let i = 0; i < args.length; i++) {
+  if (args[i].startsWith("--outputFile=")) outFile = args[i].slice("--outputFile=".length);
+  else if (args[i] === "--outputFile" && i + 1 < args.length) outFile = args[++i];
+}
+const failed = add(2, 3) !== 5;
+const report = {
+  success: !failed,
+  numTotalTests: 1,
+  numPassedTests: failed ? 0 : 1,
+  numFailedTests: failed ? 1 : 0,
+  testResults: [{
+    name: process.cwd() + "/src/math.test.mjs",
+    status: failed ? "failed" : "passed",
+    assertionResults: [{ fullName: "adds numbers", title: "adds numbers", status: failed ? "failed" : "passed", duration: 1 }],
+  }],
+};
+if (outFile) fs.writeFileSync(outFile, JSON.stringify(report));
+process.exit(failed ? 1 : 0);
+`, alloc)
+		_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+cache_dir = ".custom-cache"
+respect_gitignore = true
+threads = 1
+
+[test]
+runner = "custom"
+runner_cmd = ["node", "fake-vitest.mjs"]
+
+[test.mutate]
+include = ["src/math.mjs"]
+exclude = ["**/*.test.*", "**/*.fuzz.*"]
+mutators = ["arithmetic"]
+type_check = false
+cache = true
+`, alloc)
+		c_mut := _run_capture({"test", "mutate", "src/math.mjs", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_mut)
+		testing.expectf(t, c_mut.code == .Ok, "mimir test mutate failed: stdout=%s stderr=%s", c_mut.stdout, c_mut.stderr)
+
+		mut_db, _ := os.join_path({tmp_dir, ".custom-cache", "mutate", "mutate.v1.sqlite"}, alloc)
+		defer delete(mut_db, alloc)
+		testing.expect(t, os.is_file(mut_db), "mutate cache DB must live under .custom-cache/mutate/mutate.v1.sqlite")
+
+		mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect(t, !os.exists(mimir_dir), "mutate with custom cache_dir must not create .mimir/")
+	}
+
+	// 5. Verify `mimir test fuzz` honors `[workspace].cache_dir = ".custom-cache"` -> `.custom-cache/fuzz/crashes/...`!
+	{
+		c_fuzz := _run_capture({"test", "fuzz", "src/math.fuzz.mjs#fuzzAdd", "--runs", "200", "--time-ms", "1500", "--seed", "7"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_fuzz)
+		testing.expect_value(t, c_fuzz.code, Exit_Code.Diag_Error)
+
+		fuzz_crashes, _ := os.join_path({tmp_dir, ".custom-cache", "fuzz", "crashes"}, alloc)
+		defer delete(fuzz_crashes, alloc)
+		testing.expect(t, os.is_directory(fuzz_crashes), "fuzz crashes must live under .custom-cache/fuzz/crashes")
+
+		mimir_dir, _ := os.join_path({tmp_dir, ".mimir"}, alloc)
+		defer delete(mimir_dir, alloc)
+		testing.expect(t, !os.exists(mimir_dir), "fuzz with custom cache_dir must not create .mimir/")
 	}
 }

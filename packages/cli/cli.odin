@@ -174,7 +174,7 @@ REGISTERED_COMMANDS := [15]Command_Meta{
 		summary = "Run unit tests (--changed, --coverage), E2E scenarios, mutation, and fuzzing",
 		usage   = "mimir test [paths...] [--changed] [--base <ref>] [--coverage] [--coverage-provider <p>] [--filter|-t <pat>] [--bail] [--timeout-ms <N>] [--runner <r>] [--config <path>] [--json]\n       mimir test <e2e|mutate|fuzz> [args] [flags]",
 		details = "subcommands:\n" +
-			"  e2e [files|dirs...] Run declarative TOML/JSON E2E scenarios via native Chrome-CDP\n" +
+			"  e2e [files|dirs...] Run declarative .e2e.toml E2E scenarios via native Chrome-CDP\n" +
 			"  mutate [paths...]   Native AST mutation testing (schemata + warm Vitest workers)\n" +
 			"  fuzz [targets...]   Coverage-guided property & fuzz testing (V8 edge feedback + shrinker)\n" +
 			"unit test flags (default = all tests):\n" +

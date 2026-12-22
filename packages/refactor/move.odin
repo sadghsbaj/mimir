@@ -832,11 +832,11 @@ _query_map_for_move :: proc(
 	err: Refactor_Error,
 	detail: string,
 ) {
-	cache_rel := config.DEFAULT_MAP_CACHE_DIR
-	if cfg != nil && len(cfg.map_cfg.cache_dir) > 0 {
-		cache_rel = cfg.map_cfg.cache_dir
+	cache_rel := config.DEFAULT_WORKSPACE_CACHE_DIR
+	if cfg != nil && len(cfg.workspace.cache_dir) > 0 {
+		cache_rel = cfg.workspace.cache_dir
 	}
-	db_path, j_err := os.join_path({canon_root, cache_rel, mimir_map.MAP_DB_FILENAME}, alloc)
+	db_path, j_err := os.join_path({canon_root, cache_rel, mimir_map.MAP_SUBDIR, mimir_map.MAP_DB_FILENAME}, alloc)
 	if j_err != .None {
 		return {}, .OOM, ""
 	}
@@ -1131,9 +1131,9 @@ _walk_workspace_for_move :: proc(
 	err: Refactor_Error,
 	detail: string,
 ) {
-	cache_rel := config.DEFAULT_MAP_CACHE_DIR
-	if cfg != nil && len(cfg.map_cfg.cache_dir) > 0 {
-		cache_rel = cfg.map_cfg.cache_dir
+	cache_rel := config.DEFAULT_WORKSPACE_CACHE_DIR
+	if cfg != nil && len(cfg.workspace.cache_dir) > 0 {
+		cache_rel = cfg.workspace.cache_dir
 	}
 	skip_dirs := [1]string{cache_rel}
 

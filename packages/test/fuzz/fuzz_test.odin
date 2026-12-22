@@ -971,10 +971,17 @@ export const propClamp = {
 	testing.expect(t, len(crash_path) > 0 && os.is_file(crash_path), "crash artifact JSON must exist")
 	testing.expect_value(t, rep.findings[0].args_js, "(51)")
 
-	// Verify .mimir/.gitignore was auto-created!
-	gi_path, _ := os.join_path({dir, ".mimir", ".gitignore"}, alloc)
+	// Verify root `<cache_dir>/.gitignore` was auto-created with `"*\n"` (and `.mimir/.gitignore` was NOT created!).
+	gi_path, _ := os.join_path({dir, ".mimir", "cache", ".gitignore"}, alloc)
 	defer delete(gi_path, alloc)
-	testing.expect(t, os.is_file(gi_path), ".mimir/.gitignore must be auto-created")
+	testing.expect(t, os.is_file(gi_path), ".mimir/cache/.gitignore must be auto-created")
+	if gi_data, gi_err := os.read_entire_file(gi_path, alloc); gi_err == nil {
+		testing.expect_value(t, string(gi_data), "*\n")
+		delete(gi_data, alloc)
+	}
+	mimir_gi, _ := os.join_path({dir, ".mimir", ".gitignore"}, alloc)
+	defer delete(mimir_gi, alloc)
+	testing.expect(t, !os.exists(mimir_gi), ".mimir/.gitignore must NOT be created")
 
 	// 2. --repro on buggy code MUST fail fast (<500ms)!
 	repro_fail, rf_ok := run_fuzz(Fuzz_Options{

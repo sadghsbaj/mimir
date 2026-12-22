@@ -306,7 +306,7 @@ _cmd_test_e2e :: proc(
 		}
 
 		if len(scenario_files) == 0 {
-			_write_err_line(io_ctx.stderr, "error: no E2E scenario files (*.e2e.toml / *.e2e.json) found")
+			_write_err_line(io_ctx.stderr, "error: no E2E scenario files (*.e2e.toml) found")
 			return .Usage_Or_Config
 		}
 
@@ -479,10 +479,12 @@ _cmd_test_e2e :: proc(
 		sc_expect_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else e2e_cfg.expect_timeout_ms)
 		sc_nav_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else e2e_cfg.navigation_timeout_ms)
 
+		cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 		rr, rerr := runner.run_scenario(
 			&sc,
 			runner.Run_Options{
 				workspace_root                = cfg.project_root,
+				cache_dir                     = cache_rel,
 				base_url_override             = sc_base_url,
 				existing_browser              = br,
 				default_timeout_ms            = sc_action_to,
@@ -556,7 +558,7 @@ _write_test_e2e_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 	err := _write_str(
 		io_ctx.stdout,
 		"usage: mimir test e2e [files/dirs...] [flags]\n" +
-		"Run declarative TOML/JSON E2E scenarios via native Chrome-CDP.\n" +
+		"Run declarative .e2e.toml E2E scenarios (or inline --steps JSON) via native Chrome-CDP.\n" +
 		"flags:\n" +
 		"  --url <url>                  Override base URL\n" +
 		"  --steps <json>               Run inline JSON step array or scenario object\n" +
@@ -580,7 +582,7 @@ _write_test_e2e_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 
 @(private = "file", require_results)
 _is_e2e_scenario_filename :: proc(name: string) -> bool {
-	return strings.has_suffix(name, ".e2e.toml") || strings.has_suffix(name, ".e2e.json")
+	return strings.has_suffix(name, ".e2e.toml")
 }
 
 @(private = "file", require_results)

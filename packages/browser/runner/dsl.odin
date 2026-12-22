@@ -1758,11 +1758,38 @@ parse_scenario_json :: proc(
 	return sc, "", .None
 }
 
+@(private = "file", require_results)
+_has_suffix_ascii_ci :: proc "contextless" (s: string, suffix: string) -> bool {
+	if len(s) < len(suffix) {
+		return false
+	}
+	tail := s[len(s) - len(suffix):]
+	for i in 0 ..< len(suffix) {
+		a := tail[i]
+		b := suffix[i]
+		if a >= 'A' && a <= 'Z' { a += 'a' - 'A' }
+		if b >= 'A' && b <= 'Z' { b += 'a' - 'A' }
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
 @(require_results)
 load_scenario_file :: proc(
 	path: string,
 	allocator: mem.Allocator,
 ) -> (Scenario, string, Runner_Error) {
+	if _has_suffix_ascii_ci(path, ".e2e.json") || _has_suffix_ascii_ci(path, ".json") {
+		msg := fmt.aprintf(
+			"E[%s] E2E scenario files must use '.e2e.toml' ('.e2e.json' files are no longer supported; inline JSON remains available via '--steps')",
+			DIAG_X_DSL_PARSE,
+			allocator = allocator,
+		)
+		return {}, msg, .Parse_Error
+	}
+
 	data, err := os.read_entire_file(path, allocator)
 	if err != nil {
 		msg := fmt.aprintf("E[%s] failed to read scenario file %q", DIAG_X_DSL_PARSE, path, allocator = allocator)
@@ -1770,8 +1797,5 @@ load_scenario_file :: proc(
 	}
 	defer delete(data, allocator)
 
-	if strings.has_suffix(path, ".json") {
-		return parse_scenario_json(string(data), allocator)
-	}
 	return parse_scenario_toml(string(data), allocator)
 }

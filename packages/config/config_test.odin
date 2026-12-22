@@ -67,7 +67,7 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.has_fmt, "template must include [fmt]")
 	testing.expect(t, cfg.has_lint, "template must include [lint]")
 	testing.expect(t, cfg.has_map, "template must include explicit [map] defaults")
-	testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
+	testing.expect_value(t, cfg.workspace.cache_dir, DEFAULT_WORKSPACE_CACHE_DIR)
 	testing.expect_value(t, cfg.map_cfg.include_locals, false)
 	testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
 	testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
@@ -127,7 +127,10 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect_value(t, cfg.test.e2e.url, def_test.e2e.url)
 	testing.expect_value(t, len(cfg.test.e2e.start_command), len(def_test.e2e.start_command))
 	testing.expect_value(t, cfg.test.e2e.ready_path, def_test.e2e.ready_path)
+	testing.expect_value(t, cfg.test.e2e.ready_contains, def_test.e2e.ready_contains)
+	testing.expect_value(t, cfg.test.e2e.ready_url_pattern, def_test.e2e.ready_url_pattern)
 	testing.expect_value(t, cfg.test.e2e.ready_timeout_ms, def_test.e2e.ready_timeout_ms)
+	testing.expect_value(t, cfg.test.e2e.reuse_existing_server, false)
 	testing.expect_value(t, cfg.test.e2e.reuse_existing_server, def_test.e2e.reuse_existing_server)
 	testing.expect_value(t, cfg.test.e2e.browser, def_test.e2e.browser)
 	testing.expect_value(t, cfg.test.e2e.headless, def_test.e2e.headless)
@@ -214,7 +217,7 @@ test_valid_workspace_only_opt_in :: proc(t: ^testing.T) {
 	testing.expect(t, !cfg.has_fmt, "[fmt] must be optional opt-in")
 	testing.expect(t, !cfg.has_lint, "[lint] must be optional opt-in")
 	testing.expect(t, !cfg.has_map, "[map] must be optional opt-in")
-	testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
+	testing.expect_value(t, cfg.workspace.cache_dir, DEFAULT_WORKSPACE_CACHE_DIR)
 	testing.expect_value(t, cfg.map_cfg.include_locals, false)
 	testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
 	testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
@@ -1005,7 +1008,7 @@ test_write_schema :: proc(t: ^testing.T) {
 	map_text := strings.to_string(sb_map)
 	testing.expect(t, strings.contains(map_text, "[map] (optional) - Codebase symbol and dependency map index"))
 	testing.expect(t, !strings.contains(map_text, "overridable"))
-	testing.expect(t, strings.contains(map_text, "cache_dir: string (optional)"))
+	testing.expect(t, !strings.contains(map_text, "cache_dir"))
 	testing.expect(t, strings.contains(map_text, "include_locals: bool (optional)"))
 	testing.expect(t, strings.contains(map_text, "max_file_size: int[1024..67108864] (optional)"))
 	testing.expect(t, strings.contains(map_text, "test_patterns: glob[] (optional)"))
@@ -2420,7 +2423,6 @@ test_map_defaults_empty_and_partial :: proc(t: ^testing.T) {
 		defer context.allocator = prev_alloc
 
 		def := default_map_config()
-		testing.expect_value(t, def.cache_dir, ".mimir/cache")
 		testing.expect_value(t, def.include_locals, false)
 		testing.expect_value(t, def.max_file_size, i64(4 * 1024 * 1024))
 		testing.expect_value(t, len(def.test_patterns), 3)
@@ -2437,7 +2439,7 @@ test_map_defaults_empty_and_partial :: proc(t: ^testing.T) {
 		testing.expect_value(t, st, Load_Status.Ok)
 		testing.expect(t, cfg.valid)
 		testing.expect(t, !cfg.has_map)
-		testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
+		testing.expect_value(t, cfg.workspace.cache_dir, DEFAULT_WORKSPACE_CACHE_DIR)
 		testing.expect_value(t, cfg.map_cfg.include_locals, false)
 		testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
 		testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
@@ -2455,7 +2457,7 @@ test_map_defaults_empty_and_partial :: proc(t: ^testing.T) {
 		testing.expect_value(t, st, Load_Status.Ok)
 		testing.expect(t, cfg.valid)
 		testing.expect(t, cfg.has_map)
-		testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
+		testing.expect_value(t, cfg.workspace.cache_dir, DEFAULT_WORKSPACE_CACHE_DIR)
 		testing.expect_value(t, cfg.map_cfg.include_locals, false)
 		testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
 		testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
@@ -2473,7 +2475,7 @@ max_file_size = 1048576
 		testing.expect_value(t, st, Load_Status.Ok)
 		testing.expect(t, cfg.valid)
 		testing.expect(t, cfg.has_map)
-		testing.expect_value(t, cfg.map_cfg.cache_dir, DEFAULT_MAP_CACHE_DIR)
+		testing.expect_value(t, cfg.workspace.cache_dir, DEFAULT_WORKSPACE_CACHE_DIR)
 		testing.expect_value(t, cfg.map_cfg.include_locals, false)
 		testing.expect_value(t, cfg.map_cfg.max_file_size, i64(1048576))
 		testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
@@ -2499,11 +2501,16 @@ test_patterns = []
 test_map_full_config_normalization_and_bounds :: proc(t: ^testing.T) {
 	alloc := context.allocator
 
-	// 1. Full [map] with all 5 keys, min boundary max_file_size = 1024, and cache_dir normalization.
+	// 1. Full [workspace].cache_dir + [map] with all 4 keys, min boundary max_file_size = 1024, and cache_dir normalization.
 	{
-		src := VALID_WORKSPACE_ONLY + `
-[map]
+		src := `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
 cache_dir = "./.mimir/map-cache/"
+respect_gitignore = true
+threads = 0
+
+[map]
 include_locals = true
 max_file_size = 1024
 test_patterns = ["tests/**", "**/*.unit.ts"]
@@ -2514,7 +2521,7 @@ entry_points = ["src/main.ts", "src/routes/**/+page.svelte"]
 		testing.expect_value(t, st, Load_Status.Ok)
 		testing.expect(t, cfg.valid)
 		testing.expect(t, cfg.has_map)
-		testing.expect_value(t, cfg.map_cfg.cache_dir, ".mimir/map-cache")
+		testing.expect_value(t, cfg.workspace.cache_dir, ".mimir/map-cache")
 		testing.expect_value(t, cfg.map_cfg.include_locals, true)
 		testing.expect_value(t, cfg.map_cfg.max_file_size, MIN_MAP_MAX_FILE_SIZE)
 		testing.expect_value(t, len(cfg.map_cfg.test_patterns), 2)
@@ -2529,32 +2536,40 @@ entry_points = ["src/main.ts", "src/routes/**/+page.svelte"]
 		}
 	}
 
-	// 2. Max boundary max_file_size = 64 MiB and nested/backslash/redundant-slash cache_dir normalization.
+	// 2. Max boundary max_file_size = 64 MiB and nested/backslash/redundant-slash [workspace].cache_dir normalization.
 	{
-		src := VALID_WORKSPACE_ONLY + `
-[map]
+		src := `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
 cache_dir = '././.cache//sub/./idx\\v1///'
+respect_gitignore = true
+threads = 0
+
+[map]
 max_file_size = 67108864
 `
 		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
 		defer config_destroy(&cfg)
 		testing.expect_value(t, st, Load_Status.Ok)
 		testing.expect(t, cfg.valid)
-		testing.expect_value(t, cfg.map_cfg.cache_dir, ".cache/sub/idx/v1")
+		testing.expect_value(t, cfg.workspace.cache_dir, ".cache/sub/idx/v1")
 		testing.expect_value(t, cfg.map_cfg.max_file_size, MAX_MAP_MAX_FILE_SIZE)
 	}
 
 	// 3. Valid names containing ".git" as prefix (not ".git" itself) or ".." inside segment are allowed.
 	{
-		src := VALID_WORKSPACE_ONLY + `
-[map]
+		src := `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
 cache_dir = ".github/foo..bar/cache"
+respect_gitignore = true
+threads = 0
 `
 		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
 		defer config_destroy(&cfg)
 		testing.expect_value(t, st, Load_Status.Ok)
 		testing.expect(t, cfg.valid)
-		testing.expect_value(t, cfg.map_cfg.cache_dir, ".github/foo..bar/cache")
+		testing.expect_value(t, cfg.workspace.cache_dir, ".github/foo..bar/cache")
 	}
 }
 
@@ -2574,23 +2589,32 @@ test_map_negative_validation :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 2. Unknown section typo [mpa] (X9104) and unknown keys inside [map] (X9105, with Levenshtein fix).
+	// 2. Unknown section typo [mpa] (X9104), moved [map].cache_dir (X9105 with migration hint), and unknown keys inside [map]/[workspace].
 	{
-		src := VALID_WORKSPACE_ONLY + `
+		src := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cach_dir = ".mimir/cache"
+respect_gitignore = true
+threads = 0
+
 [mpa]
 include_locals = true
 
 [map]
-cach_dir = ".mimir/cache"
+cache_dir = ".mimir/cache"
+includ_locals = true
 completely_unknown_opt = 1
 `
 		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
 		defer config_destroy(&cfg)
 		testing.expect_value(t, st, Load_Status.Invalid)
-		testing.expect_value(t, cfg.diags.error_count, u32(3))
+		testing.expect_value(t, cfg.diags.error_count, u32(5))
 
 		saw_mpa := false
-		saw_cach_dir := false
+		saw_ws_cach_dir := false
+		saw_map_cache_dir := false
+		saw_includ_locals := false
 		saw_unknown := false
 		for &d in cfg.diags.items {
 			switch d.found {
@@ -2600,10 +2624,23 @@ completely_unknown_opt = 1
 				testing.expect_value(t, diag.diag_fix_count(&d), 1)
 				testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "map")
 			case "cach_dir":
-				saw_cach_dir = true
+				saw_ws_cach_dir = true
 				testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
 				testing.expect_value(t, diag.diag_fix_count(&d), 1)
 				testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "cache_dir")
+			case "cache_dir":
+				saw_map_cache_dir = true
+				testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
+				testing.expect_value(
+					t,
+					d.hint,
+					"cache_dir moved from [map] to [workspace]; move it under [workspace] or run 'mimir config sync --merge'",
+				)
+			case "includ_locals":
+				saw_includ_locals = true
+				testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
+				testing.expect_value(t, diag.diag_fix_count(&d), 1)
+				testing.expect_value(t, diag.diag_fix_edits(&d)[0].replacement, "include_locals")
 			case "completely_unknown_opt":
 				saw_unknown = true
 				testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
@@ -2611,15 +2648,22 @@ completely_unknown_opt = 1
 			}
 		}
 		testing.expect(t, saw_mpa)
-		testing.expect(t, saw_cach_dir)
+		testing.expect(t, saw_ws_cach_dir)
+		testing.expect(t, saw_map_cache_dir)
+		testing.expect(t, saw_includ_locals)
 		testing.expect(t, saw_unknown)
 	}
 
-	// 3. Wrong types on all 5 [map] keys -> 5 DIAG_X_CFG_TYPE_MISMATCH (X9108).
+	// 3. Wrong types on [workspace].cache_dir and all 4 [map] keys -> 5 DIAG_X_CFG_TYPE_MISMATCH (X9108).
 	{
-		src := VALID_WORKSPACE_ONLY + `
-[map]
+		src := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
 cache_dir = 123
+respect_gitignore = true
+threads = 0
+
+[map]
 include_locals = "yes"
 max_file_size = "4096"
 test_patterns = "**/*.test.*"
@@ -2693,6 +2737,9 @@ entry_points = ["{a,b", "[z-a]"]
 		"a/b/..",
 		`a\..\b`,
 		"a\x00b",
+		"a\nb",
+		"a\x01b",
+		"a\x7fb",
 	}
 	for bad in forbidden_dirs {
 		_, _, ok, _ := _validate_cache_dir(bad)
@@ -2710,9 +2757,16 @@ entry_points = ["{a,b", "[z-a]"]
 		`"./.git/cache"`,
 		`"a/../b"`,
 		`'C:\cache'`,
+		`"a\nb"`,
+		`"a\u0000b"`,
+		`"a\u001fb"`,
 	}
 	for lit in toml_forbidden_dirs {
-		src, err := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[map]\ncache_dir = ", lit, "\n"}, alloc)
+		src, err := strings.concatenate({
+			"[workspace]\ninclude = [\"src/**\"]\nignore = [\".git/**\"]\ncache_dir = ",
+			lit,
+			"\nrespect_gitignore = true\nthreads = 0\n",
+		}, alloc)
 		testing.expect_value(t, err, mem.Allocator_Error.None)
 		defer delete(src, alloc)
 
@@ -2908,8 +2962,8 @@ foo = "bar"
 
 	// Missing_Required: workspace.threads, fmt.css_order (2)
 	testing.expect_value(t, d.missing_required_count, 2)
-	// Missing_Optional: [check], [map], [test] (3)
-	testing.expect_value(t, d.missing_optional_count, 3)
+	// Missing_Optional: workspace.cache_dir, [check], [map], [test] (4)
+	testing.expect_value(t, d.missing_optional_count, 4)
 	// Unknown_Or_Deprecated: fmt.old_removed_opt, lint.rules.bogus/nonexistent-rule, [legacy_section] (3)
 	testing.expect_value(t, d.unknown_count, 3)
 	// Customized: workspace.include, fmt.line_width, fmt.quotes, lint.rules.no-explicit-any, overrides[0] (5)
@@ -3090,7 +3144,7 @@ test_config_merge_preserves_comments_values_and_overrides :: proc(t: ^testing.T)
 		defer config_merge_result_destroy(&mres)
 
 		testing.expect_value(t, mres.status, Config_Merge_Status.Ok)
-		testing.expect_value(t, mres.added_keys, 3)
+		testing.expect_value(t, mres.added_keys, 4)
 		testing.expect_value(t, mres.added_sections, 3)
 		testing.expect(t, mres.validated_cfg.valid)
 		testing.expect(t, mres.validated_cfg.has_check)
@@ -3323,15 +3377,15 @@ threads = 0
 
 	// 7. Non-standard inline template preserves custom template values (M7).
 	{
-		inline_tpl := `workspace = { include = ["app/**"], ignore = ["tmp/**"], respect_gitignore = false, threads = 4 }
-map = { cache_dir = ".mimir/custom-cache", include_locals = true }
+		inline_tpl := `workspace = { include = ["app/**"], ignore = ["tmp/**"], cache_dir = ".mimir/custom-cache", respect_gitignore = false, threads = 4 }
+map = { include_locals = true }
 `
 		mres := merge_config_with_template("mimir.toml", VALID_WORKSPACE_ONLY, inline_tpl, {}, alloc)
 		defer config_merge_result_destroy(&mres)
 		testing.expect_value(t, mres.status, Config_Merge_Status.Ok)
 		testing.expect(t, mres.validated_cfg.valid)
 		testing.expect(t, mres.validated_cfg.has_map)
-		testing.expect_value(t, mres.validated_cfg.map_cfg.cache_dir, ".mimir/custom-cache")
+		testing.expect_value(t, mres.validated_cfg.workspace.cache_dir, ".mimir/custom-cache")
 		testing.expect_value(t, mres.validated_cfg.map_cfg.include_locals, true)
 	}
 }
@@ -3801,12 +3855,15 @@ test_test_defaults_empty_and_partial :: proc(t: ^testing.T) {
 		testing.expect_value(t, def.fuzz.stub_assets, false)
 
 		testing.expect_value(t, def.e2e.dir, "tests/e2e")
-		testing.expect_value(t, len(def.e2e.pattern), 2)
+		testing.expect_value(t, len(def.e2e.pattern), 1)
+		testing.expect_value(t, def.e2e.pattern[0], "**/*.e2e.toml")
 		testing.expect_value(t, def.e2e.url, "http://127.0.0.1:5173")
 		testing.expect_value(t, len(def.e2e.start_command), 0)
 		testing.expect_value(t, def.e2e.ready_path, "/")
+		testing.expect_value(t, def.e2e.ready_contains, "")
+		testing.expect_value(t, def.e2e.ready_url_pattern, "")
 		testing.expect_value(t, def.e2e.ready_timeout_ms, 30000)
-		testing.expect_value(t, def.e2e.reuse_existing_server, true)
+		testing.expect_value(t, def.e2e.reuse_existing_server, false)
 		testing.expect_value(t, def.e2e.browser, "")
 		testing.expect_value(t, def.e2e.headless, true)
 		testing.expect_value(t, def.e2e.no_sandbox, Test_E2E_No_Sandbox.Auto)
@@ -4641,7 +4698,7 @@ start_command = ["pnpm", "preview"]
 		testing.expect_value(t, len(cfg.test.mutate.mutators), 1)
 		testing.expect_value(t, cfg.test.mutate.mutators[0], "all")
 		testing.expect_value(t, len(cfg.test.fuzz.patterns), 2)
-		testing.expect_value(t, len(cfg.test.e2e.pattern), 2)
+		testing.expect_value(t, len(cfg.test.e2e.pattern), 1)
 		testing.expect_value(t, len(cfg.test.e2e.start_command), 2)
 		config_destroy(&cfg)
 		testing.expect_value(t, cfg.valid, false)
@@ -4678,5 +4735,235 @@ start_command = ["pnpm", "preview"]
 		d2 := compute_config_diff(m1.merged, emb, {}, alloc)
 		defer config_diff_destroy(&d2)
 		testing.expect(t, !config_diff_has_actionable(&d2))
+	}
+}
+
+@(test)
+test_workspace_cache_dir_migration_diff_and_sync :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	emb := default_mimir_config_template()
+
+	// 0. Schema output lists cache_dir under [workspace] and NOT under [map].
+	{
+		sb_ws: strings.Builder
+		strings.builder_init(&sb_ws, alloc)
+		defer strings.builder_destroy(&sb_ws)
+		ok_ws, err_ws := write_schema(strings.to_writer(&sb_ws), "workspace")
+		testing.expect(t, ok_ws && err_ws == .None)
+		testing.expect(t, strings.contains(strings.to_string(sb_ws), "cache_dir: string (optional)"))
+	}
+
+	// 1. Legacy standard mimir.toml with [map].cache_dir = ".custom-cache":
+	//    - parse_and_validate_bytes emits X9105 with migration hint.
+	//    - compute_config_diff reports Missing_Optional workspace.cache_dir & Unknown_Or_Deprecated map.cache_dir.
+	//    - merge_config_with_template migrates value to [workspace].cache_dir, removes [map].cache_dir,
+	//      passes strict validation, and is 100% idempotent!
+	{
+		legacy := `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 0
+
+[map]
+cache_dir = ".custom-cache"
+include_locals = true
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)legacy, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.error_count, u32(1))
+		if len(cfg.diags.items) == 1 {
+			testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_UNKNOWN_KEY)
+			testing.expect_value(t, cfg.diags.items[0].found, "cache_dir")
+			testing.expect_value(
+				t,
+				cfg.diags.items[0].hint,
+				"cache_dir moved from [map] to [workspace]; move it under [workspace] or run 'mimir config sync --merge'",
+			)
+		}
+
+		d1 := compute_config_diff(legacy, emb, {}, alloc)
+		defer config_diff_destroy(&d1)
+		saw_missing_ws_cd := false
+		saw_unknown_map_cd := false
+		for it in d1.items {
+			if it.category == .Missing_Optional && it.section == "workspace" && it.key == "cache_dir" {
+				saw_missing_ws_cd = true
+				testing.expect_value(t, it.default_val, `".mimir/cache"`)
+			}
+			if it.category == .Unknown_Or_Deprecated && it.section == "map" && it.key == "cache_dir" {
+				saw_unknown_map_cd = true
+				testing.expect_value(t, it.current_val, `".custom-cache"`)
+			}
+		}
+		testing.expect(t, saw_missing_ws_cd, "diff must report [workspace].cache_dir as missing_optional")
+		testing.expect(t, saw_unknown_map_cd, "diff must report [map].cache_dir as unknown_or_deprecated")
+
+		m1 := merge_config_with_template("mimir.toml", legacy, emb, {}, alloc)
+		defer config_merge_result_destroy(&m1)
+		testing.expect_value(t, m1.status, Config_Merge_Status.Ok)
+		testing.expect(t, m1.validated_cfg.valid)
+		testing.expect_value(t, m1.validated_cfg.workspace.cache_dir, ".custom-cache")
+		testing.expect_value(t, m1.validated_cfg.map_cfg.include_locals, true)
+
+		d2 := compute_config_diff(m1.merged, emb, {}, alloc)
+		defer config_diff_destroy(&d2)
+		testing.expect(t, !config_diff_has_actionable(&d2))
+
+		m2 := merge_config_with_template("mimir.toml", m1.merged, emb, {}, alloc)
+		defer config_merge_result_destroy(&m2)
+		testing.expect_value(t, m2.status, Config_Merge_Status.No_Changes)
+	}
+
+	// 2. Migration across inline, inline-only, dotted, EOF-no-newline, and already-present [workspace].cache_dir forms!
+	cases := [?]struct{ label, src, want_cd: string }{
+		{
+			"inline_map_multi",
+			"map = { cache_dir = \".inline-cache\", include_locals = true }\n\n" + VALID_WORKSPACE_ONLY,
+			".inline-cache",
+		},
+		{
+			"inline_map_only_key",
+			"map = { cache_dir = \".inline-only\" }\n\n" + VALID_WORKSPACE_ONLY,
+			".inline-only",
+		},
+		{
+			"dotted_map",
+			"map.cache_dir = \".dotted-cache\"\n\n" + VALID_WORKSPACE_ONLY,
+			".dotted-cache",
+		},
+		{
+			"eof_no_newline",
+			VALID_WORKSPACE_ONLY + "\n[map]\ncache_dir = \".eof-cache\"",
+			".eof-cache",
+		},
+		{
+			"ws_already_has_cache_dir",
+			"[workspace]\ninclude = [\"src/**\"]\nignore = [\".git/**\"]\ncache_dir = \".ws-wins\"\nrespect_gitignore = true\nthreads = 0\n\n[map]\ncache_dir = \".old-map\"\n",
+			".ws-wins",
+		},
+	}
+	for tc in cases {
+		m1 := merge_config_with_template("mimir.toml", tc.src, emb, {}, alloc)
+		defer config_merge_result_destroy(&m1)
+		testing.expectf(t, m1.status == .Ok && m1.validated_cfg.valid, "%s: expected .Ok & valid, got %v", tc.label, m1.status)
+		testing.expect_value(t, m1.validated_cfg.workspace.cache_dir, tc.want_cd)
+
+		d_after := compute_config_diff(m1.merged, emb, {}, alloc)
+		defer config_diff_destroy(&d_after)
+		testing.expectf(t, !config_diff_has_actionable(&d_after), "%s: expected 0 actionable diffs after migration", tc.label)
+
+		m2 := merge_config_with_template("mimir.toml", m1.merged, emb, {}, alloc)
+		defer config_merge_result_destroy(&m2)
+		testing.expectf(t, m2.status == .No_Changes, "%s: second merge must be No_Changes, got %v", tc.label, m2.status)
+	}
+}
+
+@(test)
+test_e2e_dynamic_port_and_readiness_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Valid dynamic URLs ("auto", "http://127.0.0.1:{port}", "http://localhost:{port}", IPv6 + path),
+	//    ready_contains, ready_url_pattern, and reuse_existing_server = false default.
+	valid_urls := [?]string{
+		"auto",
+		"http://127.0.0.1:{port}",
+		"http://localhost:{port}",
+		"https://localhost:{port}/app?mode=e2e",
+		"http://[::1]:{port}",
+	}
+	for u in valid_urls {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[test.e2e]\nurl = \"", u, "\"\n"}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(t, st == .Ok && cfg.valid, "expected url %q to be valid", u)
+		testing.expect_value(t, cfg.test.e2e.url, u)
+		testing.expect_value(t, cfg.test.e2e.reuse_existing_server, false)
+	}
+
+	// 2. Valid ready_contains + ready_url_pattern regexes (including empty disabled values and 4096-byte boundary).
+	{
+		src := VALID_WORKSPACE_ONLY + `
+[test.e2e]
+url = "http://127.0.0.1:{port}"
+ready_contains = "<div id=\"app\">"
+ready_url_pattern = 'Local:\s+(https?://(?:127\.0\.0\.1|localhost):\d+)'
+reuse_existing_server = true
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect_value(t, cfg.test.e2e.ready_contains, `<div id="app">`)
+		testing.expect_value(t, cfg.test.e2e.ready_url_pattern, `Local:\s+(https?://(?:127\.0\.0\.1|localhost):\d+)`)
+		testing.expect_value(t, cfg.test.e2e.reuse_existing_server, true)
+	}
+
+	// 3. Invalid {port} URL templates -> X9109.
+	bad_urls := [?]string{
+		"http://127.0.0.1:{bad}",
+		"http://{port}",
+		"http://:{port}",
+		"http://127.0.0.1:{port}:80",
+		"http://127.0.0.1:5173/{port}",
+		"http://127.0.0.1:{port",
+		"auto/extra",
+	}
+	for bu in bad_urls {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[test.e2e]\nurl = \"", bu, "\"\n"}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(t, st == .Invalid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			"expected X9109 for bad url %q", bu)
+	}
+
+	// 4. Invalid ready_contains (NUL, >4096 bytes -> X9109; wrong type -> X9108).
+	{
+		long_4097 := strings.repeat("a", 4097, alloc)
+		defer delete(long_4097, alloc)
+		src_long, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[test.e2e]\nready_contains = \"", long_4097, "\"\n"}, alloc)
+		defer delete(src_long, alloc)
+		cfg_long, st_long := parse_and_validate_bytes("mimir.toml", transmute([]u8)src_long, alloc)
+		defer config_destroy(&cfg_long)
+		testing.expect_value(t, st_long, Load_Status.Invalid)
+		testing.expect_value(t, cfg_long.diags.items[0].code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+
+		src_nul := VALID_WORKSPACE_ONLY + "\n[test.e2e]\nready_contains = \"ok\\u0000bad\"\n"
+		cfg_nul, st_nul := parse_and_validate_bytes("mimir.toml", transmute([]u8)src_nul, alloc)
+		defer config_destroy(&cfg_nul)
+		testing.expect_value(t, st_nul, Load_Status.Invalid)
+		testing.expect_value(t, cfg_nul.diags.items[0].code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+
+		src_ty := VALID_WORKSPACE_ONLY + "\n[test.e2e]\nready_contains = 42\nready_url_pattern = true\n"
+		cfg_ty, st_ty := parse_and_validate_bytes("mimir.toml", transmute([]u8)src_ty, alloc)
+		defer config_destroy(&cfg_ty)
+		testing.expect_value(t, st_ty, Load_Status.Invalid)
+		testing.expect_value(t, cfg_ty.diags.error_count, u32(2))
+		for d in cfg_ty.diags.items {
+			testing.expect_value(t, d.code, DIAG_X_CFG_TYPE_MISMATCH)
+		}
+	}
+
+	// 5. Invalid ready_url_pattern regexes (validated via mimir:regex) -> X9109.
+	bad_regexes := [?]string{
+		`'[unclosed'`,
+		`'(unclosed'`,
+		`'*invalid'`,
+		`'[z-a]'`,
+		`"a\u0000b"`,
+	}
+	for br in bad_regexes {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[test.e2e]\nready_url_pattern = ", br, "\n"}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(t, st == .Invalid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			"expected X9109 for invalid ready_url_pattern %s", br)
 	}
 }

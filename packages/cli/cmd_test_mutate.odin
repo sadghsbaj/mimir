@@ -414,7 +414,7 @@ _cmd_test_mutate :: proc(
 		}
 	}
 
-	cache_rel := cfg.map_cfg.cache_dir if len(cfg.map_cfg.cache_dir) > 0 else config.DEFAULT_MAP_CACHE_DIR
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 	cache_dir, cd_owned, cd_ok := _resolve_path_from_dir(cfg.project_root, cache_rel, allocator)
 	if !cd_ok {
 		_write_err_line(io_ctx.stderr, "error: failed to resolve cache directory")

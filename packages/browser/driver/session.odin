@@ -202,6 +202,7 @@ Session_Options :: struct {
 	mobile:              bool,
 	default_timeout_ms:  int,
 	workspace_root:      string,
+	cache_dir:           string,
 	artifacts_dir:       string,
 	downloads_dir:       string,
 	color_scheme:        string,
@@ -628,17 +629,29 @@ session_create :: proc(
 			}
 		}
 	} else if len(ws_root) > 0 {
-		if e2e_root, ejerr := filepath.join({ws_root, ".mimir", "cache", "e2e"}, allocator); ejerr == .None {
-			ensure_artifacts_gitignore(e2e_root, allocator)
-			delete(e2e_root, allocator)
-		}
-		if joined, jerr := filepath.join({ws_root, ".mimir", "cache", "e2e", "downloads"}, allocator); jerr == .None {
-			if abs_d, aerr := os.get_absolute_path(joined, allocator); aerr == nil {
-				delete(joined, allocator)
-				downloads_dir = abs_d
-			} else {
-				downloads_dir = joined
+		cache_root := ""
+		if len(opts.cache_dir) > 0 {
+			if filepath.is_abs(opts.cache_dir) {
+				cache_root, _ = filepath.clean(opts.cache_dir, allocator)
+			} else if joined_c, cjerr := filepath.join({ws_root, opts.cache_dir}, allocator); cjerr == .None {
+				cache_root = joined_c
 			}
+		} else {
+			if joined_c, cjerr := filepath.join({ws_root, ".mimir", "cache"}, allocator); cjerr == .None {
+				cache_root = joined_c
+			}
+		}
+		if len(cache_root) > 0 {
+			ensure_artifacts_gitignore(cache_root, allocator)
+			if joined, jerr := filepath.join({cache_root, "e2e", "downloads"}, allocator); jerr == .None {
+				if abs_d, aerr := os.get_absolute_path(joined, allocator); aerr == nil {
+					delete(joined, allocator)
+					downloads_dir = abs_d
+				} else {
+					downloads_dir = joined
+				}
+			}
+			delete(cache_root, allocator)
 		}
 	}
 

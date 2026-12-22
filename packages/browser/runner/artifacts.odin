@@ -20,10 +20,12 @@ create_run_dir :: proc(
 	artifacts_root_override: string,
 	max_runs: int,
 	allocator: mem.Allocator,
+	cache_dir: string = "",
 ) -> (run_id: string, run_dir: string, err: Runner_Error) {
 	e2e_root := ""
 	if len(artifacts_root_override) > 0 {
 		e2e_root, _ = strings.clone(artifacts_root_override, allocator)
+		driver.ensure_artifacts_gitignore(e2e_root, allocator)
 	} else {
 		base := workspace_root
 		owns_base := false
@@ -38,15 +40,40 @@ create_run_dir :: proc(
 		defer if owns_base {
 			delete(base, allocator)
 		}
-		joined, jerr := filepath.join({base, ".mimir", "cache", "e2e"}, allocator)
+
+		cache_root := ""
+		if len(cache_dir) > 0 {
+			if filepath.is_abs(cache_dir) {
+				cleaned, cl_err := filepath.clean(cache_dir, allocator)
+				if cl_err != .None {
+					return "", "", .Alloc_Failed
+				}
+				cache_root = cleaned
+			} else {
+				joined_c, cj_err := filepath.join({base, cache_dir}, allocator)
+				if cj_err != .None {
+					return "", "", .Alloc_Failed
+				}
+				cache_root = joined_c
+			}
+		} else {
+			joined_c, cj_err := filepath.join({base, ".mimir", "cache"}, allocator)
+			if cj_err != .None {
+				return "", "", .Alloc_Failed
+			}
+			cache_root = joined_c
+		}
+		defer delete(cache_root, allocator)
+
+		driver.ensure_artifacts_gitignore(cache_root, allocator)
+
+		joined, jerr := filepath.join({cache_root, "e2e"}, allocator)
 		if jerr != .None {
 			return "", "", .Alloc_Failed
 		}
 		e2e_root = joined
 	}
 	defer delete(e2e_root, allocator)
-
-	driver.ensure_artifacts_gitignore(e2e_root, allocator)
 
 	runs_root, rjerr := filepath.join({e2e_root, "runs"}, allocator)
 	if rjerr != .None {

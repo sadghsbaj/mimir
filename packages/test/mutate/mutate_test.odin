@@ -663,14 +663,23 @@ test_sqlite_cache_roundtrip_invalidation_lru_and_readonly :: proc(t: ^testing.T)
 	c := mutate_cache_open(cache_dir, tmp_dir, alloc, max_entries = 5)
 	testing.expect(t, c.opened && c.writable, "cache opened writable")
 
-	// Verify `.mimir/.gitignore` was auto-created with exact `"*\n"`.
-	gi_path, gi_ok := _join_path_alloc(tmp_dir, ".mimir/.gitignore", alloc)
+	// Verify `<cache_dir>/.gitignore` was auto-created with exact `"*\n"`,
+	// `<cache_dir>/mutate/mutate.v1.sqlite` exists, and `.mimir/.gitignore` was NOT created!
+	gi_path, gi_ok := _join_path_alloc(cache_dir, ".gitignore", alloc)
 	testing.expect(t, gi_ok, "join gitignore")
 	defer delete(gi_path, alloc)
 	gi_data, gi_err := os.read_entire_file(gi_path, alloc)
-	testing.expect(t, gi_err == nil, ".mimir/.gitignore exists")
+	testing.expect(t, gi_err == nil, "<cache_dir>/.gitignore exists")
 	defer delete(gi_data, alloc)
 	testing.expect_value(t, string(gi_data), "*\n")
+
+	mimir_gi, _ := _join_path_alloc(tmp_dir, ".mimir/.gitignore", alloc)
+	defer delete(mimir_gi, alloc)
+	testing.expect(t, !os.exists(mimir_gi), ".mimir/.gitignore must NOT be created")
+
+	mut_db_path, _ := _join_path_alloc(cache_dir, "mutate/mutate.v1.sqlite", alloc)
+	defer delete(mut_db_path, alloc)
+	testing.expect(t, os.is_file(mut_db_path), "mutate.v1.sqlite must live under <cache_dir>/mutate/")
 
 	// Roundtrip put/get.
 	env_h := u64(0x1111_2222_3333_4444)
@@ -724,8 +733,11 @@ test_sqlite_cache_roundtrip_invalidation_lru_and_readonly :: proc(t: ^testing.T)
 	h_fallback := compute_test_closure_hash(tmp_dir, cache_dir, "src/math.ts", cov_tests[:], alloc)
 	testing.expect(t, h_fallback != 0, "fallback closure hash non-zero")
 
-	// Build minimal `index.v1.sqlite` with edge chain: math.test.ts -> math.ts -> helper.ts.
-	idx_path, _ := _join_path_alloc(cache_dir, "index.v1.sqlite", alloc)
+	// Build minimal `<cache_dir>/map/index.v1.sqlite` with edge chain: math.test.ts -> math.ts -> helper.ts.
+	map_dir, _ := _join_path_alloc(cache_dir, "map", alloc)
+	defer delete(map_dir, alloc)
+	testing.expect(t, os.make_directory_all(map_dir) == nil, "mkdir map cache dir")
+	idx_path, _ := _join_path_alloc(map_dir, "index.v1.sqlite", alloc)
 	defer delete(idx_path, alloc)
 	idx_db, idx_rc := sqlite.open(idx_path, {.Read_Write, .Create, .No_Follow, .Ex_Res_Code}, alloc)
 	testing.expect_value(t, idx_rc, sqlite.Result_Code.OK)
@@ -768,6 +780,10 @@ test_sqlite_cache_roundtrip_invalidation_lru_and_readonly :: proc(t: ^testing.T)
 	testing.expect(t, mutate_cache_put(&c_pre, 77, env_h, cls_h, .Timeout, "", 500, 1), "pre-put")
 	mutate_cache_close(&c_pre)
 
+	ro_mut_dir, _ := _join_path_alloc(ro_dir, "mutate", alloc)
+	defer delete(ro_mut_dir, alloc)
+	_ = os.chmod(ro_mut_dir, os.perm(0o555))
+	defer _ = os.chmod(ro_mut_dir, os.perm(0o755))
 	_ = os.chmod(ro_dir, os.perm(0o555))
 	defer _ = os.chmod(ro_dir, os.perm(0o755))
 

@@ -207,3 +207,27 @@ ensure_cache_dir_and_gitignore :: proc(cache_dir: string, alloc: mem.Allocator) 
 	}
 	return _dir_is_writable(cache_dir, alloc)
 }
+
+// Ensures root `<cache_dir>` + `<cache_dir>/.gitignore` ("*\n") AND `<cache_dir>/map` exist and are writable.
+@(require_results)
+ensure_map_cache_dirs :: proc(cache_dir: string, map_dir: string, alloc: mem.Allocator) -> bool {
+	if !ensure_cache_dir_and_gitignore(cache_dir, alloc) {
+		return false
+	}
+	if len(map_dir) == 0 {
+		return false
+	}
+	if !os.is_directory(map_dir) {
+		created := false
+		for _ in 0 ..< 8 {
+			if err := os.make_directory_all(map_dir); err == nil || os.is_directory(map_dir) {
+				created = true
+				break
+			}
+		}
+		if !created {
+			return false
+		}
+	}
+	return _dir_is_writable(map_dir, alloc)
+}

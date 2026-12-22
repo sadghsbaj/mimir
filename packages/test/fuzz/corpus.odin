@@ -428,26 +428,34 @@ _path_is_within :: proc "contextless" (parent: string, child: string) -> bool {
 	return c[:len(p)] == p && (c[len(p)] == '/' || c[len(p)] == '\\')
 }
 
-// Ensure `<project_root>/.mimir/.gitignore` exists ONLY when `cache_dir` is strictly under `<project_root>/.mimir`.
+// Ensure root `<cache_dir>/.gitignore` exists with exact `"*\n"` whenever `fuzz_cache_dir`
+// is strictly inside `project_root` (NEVER writes to `<project_root>/.gitignore` or `.mimir/.gitignore`).
 ensure_mimir_gitignore :: proc(project_root: string, cache_dir: string, allocator: mem.Allocator) {
 	if len(project_root) == 0 || len(cache_dir) == 0 {
 		return
 	}
-	mimir_dir, jerr := os.join_path({project_root, ".mimir"}, allocator)
-	if jerr != .None {
+
+	root_cache := cache_dir
+	// When `cache_dir` is `<base_cache>/fuzz`, place `.gitignore` in `<base_cache>` if strictly within `project_root`.
+	trimmed := strings.trim_right(cache_dir, "/\\")
+	parent := _path_dirname(trimmed)
+	base := trimmed[len(parent):]
+	base = strings.trim_left(base, "/\\")
+	if base == "fuzz" && len(parent) > 0 && _path_is_within(project_root, parent) &&
+	   strings.trim_right(parent, "/\\") != strings.trim_right(project_root, "/\\") {
+		root_cache = parent
+	}
+
+	if !_path_is_within(project_root, root_cache) ||
+	   strings.trim_right(root_cache, "/\\") == strings.trim_right(project_root, "/\\") {
 		return
 	}
-	defer delete(mimir_dir, allocator)
 
-	if !_path_is_within(mimir_dir, cache_dir) {
-		return
+	if !os.is_directory(root_cache) {
+		_ = os.make_directory_all(root_cache)
 	}
 
-	if !os.is_directory(mimir_dir) {
-		_ = os.make_directory_all(mimir_dir)
-	}
-
-	gi_path, perr := os.join_path({mimir_dir, ".gitignore"}, allocator)
+	gi_path, perr := os.join_path({root_cache, ".gitignore"}, allocator)
 	if perr != .None {
 		return
 	}
@@ -456,7 +464,7 @@ ensure_mimir_gitignore :: proc(project_root: string, cache_dir: string, allocato
 	if os.exists(gi_path) {
 		return
 	}
-	_ = atomic_write_file(gi_path, transmute([]u8)string("cache/\n"), allocator)
+	_ = atomic_write_file(gi_path, transmute([]u8)string("*\n"), allocator)
 }
 
 // Atomically write `data` to `dest_path` using an O_CREAT|O_EXCL|O_NOFOLLOW (0600) random sibling temp file + rename.

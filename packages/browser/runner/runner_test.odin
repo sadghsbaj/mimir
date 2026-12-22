@@ -1492,3 +1492,76 @@ expr = "fetch('/favicon.ico').then(() => fetch('/api/broken')).then(r => r.statu
 	testing.expect(t, strings.contains(rr_fn.error_detail, "/api/broken"))
 	testing.expect_value(t, len(rr_fn.network_errors), 1)
 }
+
+@(test)
+test_load_scenario_file_toml_only_and_custom_cache_dir :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp, _ := os.temp_directory(alloc)
+	defer delete(tmp, alloc)
+	root := fmt.aprintf("%s/mimir-runner-toml-cache-%d", tmp, os.get_pid(), allocator = alloc)
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+	_ = os.remove_all(root)
+	testing.expect_value(t, os.make_directory_all(root), nil)
+
+	// 1. `.e2e.toml` file loads cleanly via `load_scenario_file`.
+	toml_path, _ := filepath.join({root, "smoke.e2e.toml"}, alloc)
+	defer delete(toml_path, alloc)
+	_ = os.write_entire_file(toml_path, transmute([]u8)string("name = \"smoke\"\n\n[[steps]]\naction = \"goto\"\nurl = \"/\"\n"))
+
+	sc_ok, msg_ok, err_ok := load_scenario_file(toml_path, alloc)
+	defer scenario_destroy(&sc_ok)
+	defer delete(msg_ok, alloc)
+	testing.expect_value(t, err_ok, Runner_Error.None)
+	testing.expect_value(t, sc_ok.name, "smoke")
+	testing.expect_value(t, len(sc_ok.steps), 1)
+
+	// 2. `.e2e.json` and `.json` scenario files are rejected with X9470 and exact migration hint!
+	for bad_name in ([?]string{"legacy.e2e.json", "legacy.json", "LEGACY.E2E.JSON"}) {
+		json_path, _ := filepath.join({root, bad_name}, alloc)
+		defer delete(json_path, alloc)
+		_ = os.write_entire_file(json_path, transmute([]u8)string(`[{"action":"goto","url":"/"}]`))
+
+		sc_bad, msg_bad, err_bad := load_scenario_file(json_path, alloc)
+		scenario_destroy(&sc_bad)
+		defer delete(msg_bad, alloc)
+		testing.expect_value(t, err_bad, Runner_Error.Parse_Error)
+		testing.expect(t, strings.contains(msg_bad, DIAG_X_DSL_PARSE))
+		testing.expect(
+			t,
+			strings.contains(
+				msg_bad,
+				"E2E scenario files must use '.e2e.toml' ('.e2e.json' files are no longer supported; inline JSON remains available via '--steps')",
+			),
+		)
+	}
+
+	// 3. Inline JSON steps remain 100% supported via `parse_scenario_json`.
+	sc_inline, msg_inline, err_inline := parse_scenario_json(`[{"action":"goto","url":"/"}]`, alloc)
+	defer scenario_destroy(&sc_inline)
+	defer delete(msg_inline, alloc)
+	testing.expect_value(t, err_inline, Runner_Error.None)
+	testing.expect_value(t, len(sc_inline.steps), 1)
+
+	// 4. `create_run_dir` honors custom `cache_dir = ".custom-cache"`, creates `<cache_dir>/.gitignore` ("*\n")
+	//    and `<cache_dir>/e2e/runs/<run_id>`, and does NOT create `.mimir`!
+	rid, rdir, cerr := create_run_dir(root, "", 5, alloc, ".custom-cache")
+	defer delete(rid, alloc)
+	defer delete(rdir, alloc)
+	testing.expect_value(t, cerr, Runner_Error.None)
+	testing.expect(t, strings.contains(rdir, "/.custom-cache/e2e/runs/"))
+	testing.expect(t, os.is_directory(rdir))
+
+	gi_path, _ := filepath.join({root, ".custom-cache", ".gitignore"}, alloc)
+	defer delete(gi_path, alloc)
+	gi_data, gi_err := os.read_entire_file(gi_path, alloc)
+	testing.expect_value(t, gi_err, nil)
+	defer delete(gi_data, alloc)
+	testing.expect_value(t, string(gi_data), "*\n")
+
+	mimir_dir, _ := filepath.join({root, ".mimir"}, alloc)
+	defer delete(mimir_dir, alloc)
+	testing.expect(t, !os.exists(mimir_dir), "custom cache_dir must not create .mimir/")
+}

@@ -181,6 +181,7 @@ _stop_daemon_for_session :: proc(
 	sanitized_sess: string,
 	st: ^daemon.Daemon_State,
 	allocator: mem.Allocator,
+	cache_dir: string = "",
 ) -> bool {
 	if st == nil {
 		return true
@@ -229,9 +230,9 @@ _stop_daemon_for_session :: proc(
 
 	// Clean any lingering stale socket & state file once process is dead.
 	if st.pid <= 1 || st.pid != self_pid {
-		if st_path, stp_err := daemon.resolve_state_path(workspace_root, sanitized_sess, allocator); stp_err == .None {
+		if st_path, stp_err := daemon.resolve_state_path(workspace_root, sanitized_sess, allocator, cache_dir); stp_err == .None {
 			defer delete(st_path, allocator)
-			if exp_sock, _, sp_err := daemon.resolve_socket_path(workspace_root, sanitized_sess, allocator); sp_err == .None {
+			if exp_sock, _, sp_err := daemon.resolve_socket_path(workspace_root, sanitized_sess, allocator, cache_dir); sp_err == .None {
 				defer delete(exp_sock, allocator)
 				_ = daemon.cleanup_stale_daemon(st_path, exp_sock, allocator)
 			}
@@ -456,6 +457,7 @@ _cmd_browser_start :: proc(
 	defer config.config_destroy(&cfg)
 
 	e2e_cfg := cfg.test.e2e
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
 	defer delete(sanitized_sess, allocator)
 
@@ -463,7 +465,7 @@ _cmd_browser_start :: proc(
 
 	// Check if a live daemon already owns this session (waiting up to `launch_timeout` if another
 	// concurrent `mimir browser start` holds the flock while Chrome is mid-boot!).
-	if live_st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, launch_timeout); live {
+	if live_st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, launch_timeout, cache_rel); live {
 		browser_running, busy, _ := _query_daemon_browser_status(live_st.sock_path, live_st.token, allocator)
 		if browser_running || busy {
 			defer daemon.daemon_state_destroy(&live_st)
@@ -477,7 +479,7 @@ _cmd_browser_start :: proc(
 
 		// H2-3: Daemon is alive but Chrome died (`browser_running == false`) or IPC failed!
 		// Cleanly recycle the stale daemon so `mimir browser start` recovers in one command.
-		stopped_ok := _stop_daemon_for_session(cfg.project_root, sanitized_sess, &live_st, allocator)
+		stopped_ok := _stop_daemon_for_session(cfg.project_root, sanitized_sess, &live_st, allocator, cache_rel)
 		dead_pid := live_st.pid
 		daemon.daemon_state_destroy(&live_st)
 		if !stopped_ok {
@@ -539,6 +541,7 @@ _cmd_browser_start :: proc(
 		"browser",
 		"_serve",
 		"--workspace", cfg.project_root,
+		"--cache-dir", cache_rel,
 		"--session", sanitized_sess,
 		"--browser", browser_bin,
 		"--viewport", eff_viewport,
@@ -559,7 +562,7 @@ _cmd_browser_start :: proc(
 	if spawn_err != .None {
 		// P1-3 & T7 P2-3: Concurrent idempotent start race -> wait up to `launch_timeout` for the
 		// winning daemon to finish booting Chrome and publish its state file!
-		if live_st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, launch_timeout); live {
+		if live_st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, launch_timeout, cache_rel); live {
 			defer daemon.daemon_state_destroy(&live_st)
 			if len(cli_url) > 0 {
 				if nav_code := _exec_initial_goto_over_ipc(live_st.sock_path, live_st.token, cli_url, e2e_cfg.navigation_timeout_ms, sanitized_sess, json_mode, io_ctx, allocator); nav_code != .Ok {
@@ -580,7 +583,7 @@ _cmd_browser_start :: proc(
 		return .Diag_Error
 	}
 
-	st_path, stp_err := daemon.resolve_state_path(cfg.project_root, sanitized_sess, allocator)
+	st_path, stp_err := daemon.resolve_state_path(cfg.project_root, sanitized_sess, allocator, cache_rel)
 	if stp_err != .None {
 		_emit_browser_error(io_ctx, json_mode, "IO_ERROR", "error: failed to resolve daemon state path", sanitized_sess, allocator)
 		return .IO_Error
@@ -792,7 +795,7 @@ _cmd_browser_run :: proc(
 					"flags:\n" +
 					"  --session <name>   Named session (default: default)\n" +
 					"  --steps <json>     Inline JSON step array or scenario object\n" +
-					"  --file <path>      Run steps from a .e2e.toml or .e2e.json file\n" +
+					"  --file <path>      Run steps from a .e2e.toml file\n" +
 					"  --timeout-ms <N>   IPC / step timeout override in ms\n" +
 					"  --config <path>    Explicit path to mimir.toml\n" +
 					"  --json             Output strict RFC 8259 JSONL\n" +
@@ -1012,7 +1015,8 @@ _cmd_browser_run :: proc(
 	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
 	defer delete(sanitized_sess, allocator)
 
-	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, cache_dir = cache_rel)
 	if !live {
 		msg := fmt.aprintf("error: browser daemon is not running for session '%s'; run 'mimir browser start' first", sanitized_sess, allocator = allocator)
 		_emit_browser_error(io_ctx, json_mode, "DAEMON_NOT_RUNNING", msg, sanitized_sess, allocator)
@@ -1173,7 +1177,8 @@ _cmd_browser_snapshot :: proc(
 	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
 	defer delete(sanitized_sess, allocator)
 
-	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, cache_dir = cache_rel)
 	if !live {
 		msg := fmt.aprintf("error: browser daemon is not running for session '%s'; run 'mimir browser start' first", sanitized_sess, allocator = allocator)
 		_emit_browser_error(io_ctx, json_mode, "DAEMON_NOT_RUNNING", msg, sanitized_sess, allocator)
@@ -1315,7 +1320,7 @@ _cmd_browser_screenshot :: proc(
 				"Capture a PNG or JPEG screenshot from the live browser session.\n" +
 				"flags:\n" +
 				"  --session <name>     Named session (default: default)\n" +
-				"  --out <path>         Workspace-confined output path (default: .mimir/cache/e2e/screenshots/...)\n" +
+				"  --out <path>         Workspace-confined output path (default: <cache_dir>/browser/screenshots/...)\n" +
 				"  --selector <sel>     Capture clipped bounding box of matching element\n" +
 				"  --full-page          Capture full scrollable document beyond viewport\n" +
 				"  --format <png|jpeg>  Image format (default: png)\n" +
@@ -1426,7 +1431,8 @@ _cmd_browser_screenshot :: proc(
 	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
 	defer delete(sanitized_sess, allocator)
 
-	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, cache_dir = cache_rel)
 	if !live {
 		msg := fmt.aprintf("error: browser daemon is not running for session '%s'; run 'mimir browser start' first", sanitized_sess, allocator = allocator)
 		_emit_browser_error(io_ctx, json_mode, "DAEMON_NOT_RUNNING", msg, sanitized_sess, allocator)
@@ -1582,7 +1588,8 @@ _cmd_browser_status :: proc(
 	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
 	defer delete(sanitized_sess, allocator)
 
-	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, cache_dir = cache_rel)
 	if !live {
 		if json_mode {
 			jw: cdp.JSON_Writer
@@ -1798,7 +1805,8 @@ _cmd_browser_stop :: proc(
 	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
 	defer delete(sanitized_sess, allocator)
 
-	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, cache_dir = cache_rel)
 	if !live {
 		if json_mode {
 			jw: cdp.JSON_Writer
@@ -1823,7 +1831,7 @@ _cmd_browser_stop :: proc(
 	}
 	defer daemon.daemon_state_destroy(&st)
 
-	if !_stop_daemon_for_session(cfg.project_root, sanitized_sess, &st, allocator) {
+	if !_stop_daemon_for_session(cfg.project_root, sanitized_sess, &st, allocator, cache_rel) {
 		msg := fmt.aprintf("error: failed to terminate browser daemon pid=%d (session='%s')", st.pid, sanitized_sess, allocator = allocator)
 		_emit_browser_error(io_ctx, json_mode, "IO_ERROR", msg, sanitized_sess, allocator)
 		delete(msg, allocator)
@@ -1873,6 +1881,7 @@ _cli_browser_sig_handler :: proc "c" (sig: posix.Signal) {
 @(private = "package")
 _Browser_Daemon_Config :: struct {
 	workspace_root:          string,
+	cache_dir:               string,
 	session_name:            string,
 	initial_url:             string,
 	viewport:                string,
@@ -1893,6 +1902,7 @@ _Browser_Daemon :: struct {
 	wake_r:                posix.FD,
 	wake_w:                posix.FD,
 	workspace_root:        string,
+	cache_dir:             string,
 	session_name:          string,
 	state_path:            string,
 	sock_path:             string,
@@ -1967,13 +1977,22 @@ _browser_daemon_init :: proc(
 	daemon.ignore_sigpipe()
 
 	sess_name := daemon.sanitize_session_name(cfg.session_name, allocator)
-	sock_path, _, serr := daemon.resolve_socket_path(cfg.workspace_root, sess_name, allocator)
+	cache_root, browser_dir, bc_err := daemon.resolve_browser_cache_dirs(cfg.workspace_root, cfg.cache_dir, allocator)
+	if bc_err != .None {
+		delete(sess_name, allocator)
+		return nil, "", bc_err
+	}
+	defer delete(cache_root, allocator)
+	defer delete(browser_dir, allocator)
+	daemon.ensure_cache_root_gitignore(cache_root, allocator)
+
+	sock_path, _, serr := daemon.resolve_socket_path(cfg.workspace_root, sess_name, allocator, cfg.cache_dir)
 	if serr != .None {
 		delete(sess_name, allocator)
 		return nil, "", serr
 	}
 
-	state_path, sterr := daemon.resolve_state_path(cfg.workspace_root, sess_name, allocator)
+	state_path, sterr := daemon.resolve_state_path(cfg.workspace_root, sess_name, allocator, cfg.cache_dir)
 	if sterr != .None {
 		delete(sock_path, allocator)
 		delete(sess_name, allocator)
@@ -2114,14 +2133,10 @@ _browser_daemon_init :: proc(
 	nav_to := cfg.navigation_timeout_ms if cfg.navigation_timeout_ms > 0 else config.DEFAULT_TEST_E2E_NAVIGATION_TIMEOUT_MS
 	expect_to := cfg.expect_timeout_ms if cfg.expect_timeout_ms > 0 else config.DEFAULT_TEST_E2E_EXPECT_TIMEOUT_MS
 
-	// P1-2: Isolate daemon downloads per sanitized session name inside `<ws>/.mimir/cache/e2e/downloads/<session>`!
+	// P1-2: Isolate daemon downloads per sanitized session name inside `<cache_dir>/browser/downloads/<session>`!
 	session_downloads_dir := ""
-	if len(cfg.workspace_root) > 0 {
-		if e2e_root, ejerr := filepath.join({cfg.workspace_root, ".mimir", "cache", "e2e"}, allocator); ejerr == .None {
-			driver.ensure_artifacts_gitignore(e2e_root, allocator)
-			delete(e2e_root, allocator)
-		}
-		if dl_dir, djerr := filepath.join({cfg.workspace_root, ".mimir", "cache", "e2e", "downloads", sess_name}, allocator); djerr == .None {
+	if len(browser_dir) > 0 {
+		if dl_dir, djerr := filepath.join({browser_dir, "downloads", sess_name}, allocator); djerr == .None {
 			session_downloads_dir = dl_dir
 		}
 	}
@@ -2136,6 +2151,7 @@ _browser_daemon_init :: proc(
 			mobile              = mob,
 			default_timeout_ms  = action_to,
 			workspace_root      = cfg.workspace_root,
+			cache_dir           = cfg.cache_dir,
 			downloads_dir       = session_downloads_dir,
 			testid_attr         = cfg.testid_attr,
 		},
@@ -2193,6 +2209,7 @@ _browser_daemon_init :: proc(
 
 	idle_s := cfg.idle_timeout_s if cfg.idle_timeout_s > 0 else daemon.DEFAULT_IDLE_TIMEOUT_S
 	ws_clone, _ := strings.clone(cfg.workspace_root, allocator)
+	cd_clone, _ := strings.clone(cfg.cache_dir, allocator)
 	vp_clone, _ := strings.clone(cfg.viewport, allocator)
 	now_tick := time.tick_now()._nsec
 	started_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
@@ -2203,6 +2220,7 @@ _browser_daemon_init :: proc(
 		wake_r                = wake_fds[0],
 		wake_w                = wake_fds[1],
 		workspace_root        = ws_clone,
+		cache_dir             = cd_clone,
 		session_name          = sess_name,
 		state_path            = state_path,
 		sock_path             = sock_path,
@@ -2314,6 +2332,7 @@ _browser_daemon_destroy :: proc(d: ^_Browser_Daemon) {
 	}
 	a := d.allocator
 	delete(d.workspace_root, a)
+	delete(d.cache_dir, a)
 	delete(d.session_name, a)
 	delete(d.state_path, a)
 	delete(d.sock_path, a)
@@ -2398,6 +2417,7 @@ _cmd_browser_serve :: proc(
 	allocator: mem.Allocator,
 ) -> Exit_Code {
 	ws_root := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
+	cache_dir := config.DEFAULT_WORKSPACE_CACHE_DIR
 	session_name := "default"
 	browser_bin := ""
 	viewport := config.DEFAULT_TEST_E2E_VIEWPORT
@@ -2422,6 +2442,10 @@ _cmd_browser_serve :: proc(
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--workspace"); matched {
 			if ok { ws_root = val }
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--cache-dir"); matched {
+			if ok { cache_dir = val }
 			continue
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
@@ -2504,6 +2528,7 @@ _cmd_browser_serve :: proc(
 	d, init_detail, derr := _browser_daemon_init(
 		_Browser_Daemon_Config{
 			workspace_root          = ws_root,
+			cache_dir               = cache_dir,
 			session_name            = session_name,
 			viewport                = viewport,
 			testid_attr             = testid_attr,
@@ -2838,15 +2863,18 @@ _handle_daemon_client :: proc(d: ^_Browser_Daemon, client_fd: posix.FD) {
 			now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
 			fname := fmt.aprintf("shot-%d.%s", now_ms, ext, allocator = d.allocator)
 			defer delete(fname, d.allocator)
-			joined, jerr := filepath.join({d.workspace_root, ".mimir", "cache", "e2e", "screenshots", fname}, d.allocator)
-			if jerr != .None {
+			croot, bdir, berr := daemon.resolve_browser_cache_dirs(d.workspace_root, d.cache_dir, d.allocator)
+			if berr != .None {
 				_daemon_write_err(client_fd, driver.DIAG_X_ALLOC_FAILED, "out of memory", d.allocator)
 				return
 			}
-			e2e_root, ejerr := filepath.join({d.workspace_root, ".mimir", "cache", "e2e"}, d.allocator)
-			if ejerr == .None {
-				driver.ensure_artifacts_gitignore(e2e_root, d.allocator)
-				delete(e2e_root, d.allocator)
+			daemon.ensure_cache_root_gitignore(croot, d.allocator)
+			delete(croot, d.allocator)
+			joined, jerr := filepath.join({bdir, "screenshots", fname}, d.allocator)
+			delete(bdir, d.allocator)
+			if jerr != .None {
+				_daemon_write_err(client_fd, driver.DIAG_X_ALLOC_FAILED, "out of memory", d.allocator)
+				return
 			}
 			final_out = joined
 		}
@@ -3421,16 +3449,17 @@ _daemon_exec_single_step :: proc(
 		if len(st.out) > 0 {
 			out_path, _ = strings.clone(st.out, allocator)
 		} else {
-			if e2e_root, ejerr := filepath.join({d.workspace_root, ".mimir", "cache", "e2e"}, allocator); ejerr == .None {
-				driver.ensure_artifacts_gitignore(e2e_root, allocator)
-				delete(e2e_root, allocator)
+			if croot, bdir, berr := daemon.resolve_browser_cache_dirs(d.workspace_root, d.cache_dir, allocator); berr == .None {
+				daemon.ensure_cache_root_gitignore(croot, allocator)
+				delete(croot, allocator)
+				ext := "jpg" if fmt_k == .JPEG else "png"
+				now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
+				fname := fmt.aprintf("step-%02d-%d.%s", st.index + 1, now_ms, ext, allocator = allocator)
+				defer delete(fname, allocator)
+				joined, _ := filepath.join({bdir, "screenshots", fname}, allocator)
+				delete(bdir, allocator)
+				out_path = joined
 			}
-			ext := "jpg" if fmt_k == .JPEG else "png"
-			now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
-			fname := fmt.aprintf("step-%02d-%d.%s", st.index + 1, now_ms, ext, allocator = allocator)
-			defer delete(fname, allocator)
-			joined, _ := filepath.join({d.workspace_root, ".mimir", "cache", "e2e", "screenshots", fname}, allocator)
-			out_path = joined
 		}
 		mode := driver.Screenshot_Mode.Viewport
 		if st.mode == "full_page" {
@@ -3459,16 +3488,17 @@ _daemon_exec_single_step :: proc(
 		if len(st.out) > 0 {
 			out_dir, _ = strings.clone(st.out, allocator)
 		} else {
-			if e2e_root, ejerr := filepath.join({d.workspace_root, ".mimir", "cache", "e2e"}, allocator); ejerr == .None {
-				driver.ensure_artifacts_gitignore(e2e_root, allocator)
-				delete(e2e_root, allocator)
+			if croot, bdir, berr := daemon.resolve_browser_cache_dirs(d.workspace_root, d.cache_dir, allocator); berr == .None {
+				daemon.ensure_cache_root_gitignore(croot, allocator)
+				delete(croot, allocator)
+				d.recording_seq += 1
+				now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
+				run_name := fmt.aprintf("run-%d-%d", now_ms, d.recording_seq, allocator = allocator)
+				defer delete(run_name, allocator)
+				run_rec_dir, _ = filepath.join({bdir, "recordings", run_name}, allocator)
+				delete(bdir, allocator)
+				out_dir, _ = filepath.join({run_rec_dir, "frames"}, allocator)
 			}
-			d.recording_seq += 1
-			now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
-			run_name := fmt.aprintf("run-%d-%d", now_ms, d.recording_seq, allocator = allocator)
-			defer delete(run_name, allocator)
-			run_rec_dir, _ = filepath.join({d.workspace_root, ".mimir", "cache", "e2e", "recordings", run_name}, allocator)
-			out_dir, _ = filepath.join({run_rec_dir, "frames"}, allocator)
 		}
 		derr = driver.record_start(s, out_dir, driver.Screencast_Options{quality = st.quality})
 		if derr == .None {
@@ -3490,15 +3520,16 @@ _daemon_exec_single_step :: proc(
 			joined, _ := filepath.join({d.active_recording_dir, "recording.mp4"}, allocator)
 			mp4_path = joined
 		} else {
-			if e2e_root, ejerr := filepath.join({d.workspace_root, ".mimir", "cache", "e2e"}, allocator); ejerr == .None {
-				driver.ensure_artifacts_gitignore(e2e_root, allocator)
-				delete(e2e_root, allocator)
+			if croot, bdir, berr := daemon.resolve_browser_cache_dirs(d.workspace_root, d.cache_dir, allocator); berr == .None {
+				daemon.ensure_cache_root_gitignore(croot, allocator)
+				delete(croot, allocator)
+				now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
+				fname := fmt.aprintf("recording-%d.mp4", now_ms, allocator = allocator)
+				defer delete(fname, allocator)
+				joined, _ := filepath.join({bdir, "recordings", fname}, allocator)
+				delete(bdir, allocator)
+				mp4_path = joined
 			}
-			now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
-			fname := fmt.aprintf("recording-%d.mp4", now_ms, allocator = allocator)
-			defer delete(fname, allocator)
-			joined, _ := filepath.join({d.workspace_root, ".mimir", "cache", "e2e", "recordings", fname}, allocator)
-			mp4_path = joined
 		}
 		defer delete(mp4_path, allocator)
 		rec, rerr := driver.record_stop(s, mp4_path, allocator)
@@ -3552,17 +3583,18 @@ _load_live_daemon_state :: proc(
 	session_name: string,
 	allocator: mem.Allocator,
 	wait_timeout_ms: int = 200,
+	cache_dir: string = "",
 ) -> (
 	st: daemon.Daemon_State,
 	live: bool,
 ) {
-	st_path, stp_err := daemon.resolve_state_path(workspace_root, session_name, allocator)
+	st_path, stp_err := daemon.resolve_state_path(workspace_root, session_name, allocator, cache_dir)
 	if stp_err != .None {
 		return {}, false
 	}
 	defer delete(st_path, allocator)
 
-	expected_sock, _, sp_err := daemon.resolve_socket_path(workspace_root, session_name, allocator)
+	expected_sock, _, sp_err := daemon.resolve_socket_path(workspace_root, session_name, allocator, cache_dir)
 	if sp_err != .None {
 		return {}, false
 	}
@@ -3574,7 +3606,7 @@ _load_live_daemon_state :: proc(
 	}
 	defer delete(lock_path, allocator)
 
-	// Avoid creating `.mimir/cache/e2e` on read-only status checks when no daemon artifacts exist yet.
+	// Avoid creating `<cache_dir>/browser` on read-only status checks when no daemon artifacts exist yet.
 	if !os.exists(st_path) && !os.exists(expected_sock) && !os.exists(lock_path) {
 		return {}, false
 	}

@@ -175,6 +175,33 @@ merge_config_with_template :: proc(
 	order_seq := 0
 	eof_key_insert_ends_nl := false
 
+	// 0. Detect deprecated `[map].cache_dir` and migrate its value into `[workspace].cache_dir`
+	//    so `mimir config sync --merge` upgrades pre-unification configs cleanly without losing custom paths.
+	migrated_cache_dir_val: ^toml.Value = nil
+	has_migrated_cache_dir := false
+	map_cache_del_start := -1
+	map_cache_del_end := -1
+	if proj_map_tbl, has_proj_map := toml.table_get_table(proj_root, "map"); has_proj_map {
+		if old_cd, has_old_cd := toml.table_get(proj_map_tbl, "cache_dir"); has_old_cd {
+			if del_s, del_e, del_ok := _find_entry_delete_span(project_content, proj_map_tbl, old_cd, bom_end); del_ok {
+				has_migrated_cache_dir = true
+				migrated_cache_dir_val = &old_cd.value
+				map_cache_del_start = del_s
+				map_cache_del_end = del_e
+				if _, a_err := append(&inserts, _Text_Insert{
+					offset     = del_s,
+					delete_end = del_e,
+					order      = order_seq,
+					text       = "",
+				}); a_err != .None {
+					res.status = .OOM
+					return res
+				}
+				order_seq += 1
+			}
+		}
+	}
+
 	// 1. Inspect every registered schema section in canonical order.
 	for i in 0 ..< len(REGISTERED_SECTIONS) {
 		spec := &REGISTERED_SECTIONS[i]
@@ -188,6 +215,7 @@ merge_config_with_template :: proc(
 				continue
 			}
 
+			ws_override_cd := migrated_cache_dir_val if (spec.name == "workspace" && has_migrated_cache_dir) else nil
 			sec_block, blk_ok := _build_missing_section_block(
 				template_content,
 				tpl_root,
@@ -196,6 +224,7 @@ merge_config_with_template :: proc(
 				nl,
 				!opts.required_only,
 				allocator,
+				ws_override_cd,
 			)
 			if !blk_ok {
 				res.status = .OOM
@@ -237,8 +266,9 @@ merge_config_with_template :: proc(
 				if toml.table_has_key(proj_tbl, field.name) {
 					continue
 				}
+				is_migrating_cd := spec.name == "workspace" && field.name == "cache_dir" && has_migrated_cache_dir
 				in_tpl := has_tpl && toml.table_has_key(tpl_tbl, field.name)
-				if !field.required && (opts.required_only || !in_tpl) {
+				if !field.required && !is_migrating_cd && (opts.required_only || !in_tpl) {
 					continue
 				}
 				if added_here == 0 {
@@ -247,7 +277,12 @@ merge_config_with_template :: proc(
 					strings.write_byte(&sb, ']')
 				}
 				strings.write_string(&sb, nl)
-				_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
+				if is_migrating_cd {
+					strings.write_string(&sb, "cache_dir = ")
+					_write_toml_value(&sb, migrated_cache_dir_val)
+				} else {
+					_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
+				}
 				if _, a_err := append(&additions, Config_Merge_Addition{
 					section = spec.name,
 					key     = field.name,
@@ -275,6 +310,10 @@ merge_config_with_template :: proc(
 			// inserted after the last dotted entry of this table strictly before the first `[header]`.
 			insert_pos := _find_dotted_table_insert_offset(project_content, proj_root, proj_tbl)
 			needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+			if spec.name == "map" && has_migrated_cache_dir && insert_pos == map_cache_del_end &&
+				map_cache_del_start > bom_end && project_content[map_cache_del_start - 1] == '\n' {
+				needs_leading_nl = false
+			}
 
 			sb: strings.Builder
 			strings.builder_init(&sb, allocator)
@@ -286,8 +325,9 @@ merge_config_with_template :: proc(
 				if toml.table_has_key(proj_tbl, field.name) {
 					continue
 				}
+				is_migrating_cd := spec.name == "workspace" && field.name == "cache_dir" && has_migrated_cache_dir
 				in_tpl := has_tpl && toml.table_has_key(tpl_tbl, field.name)
-				if !field.required && (opts.required_only || !in_tpl) {
+				if !field.required && !is_migrating_cd && (opts.required_only || !in_tpl) {
 					continue
 				}
 				if added_here == 0 && needs_leading_nl {
@@ -295,7 +335,12 @@ merge_config_with_template :: proc(
 				}
 				strings.write_string(&sb, spec.name)
 				strings.write_byte(&sb, '.')
-				_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
+				if is_migrating_cd {
+					strings.write_string(&sb, "cache_dir = ")
+					_write_toml_value(&sb, migrated_cache_dir_val)
+				} else {
+					_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
+				}
 				strings.write_string(&sb, nl)
 				if _, a_err := append(&additions, Config_Merge_Addition{
 					section = spec.name,
@@ -334,7 +379,8 @@ merge_config_with_template :: proc(
 				sb: strings.Builder
 				strings.builder_init(&sb, allocator)
 				added_here := 0
-				has_existing := len(proj_tbl.entries) > 0
+				existing_count := len(proj_tbl.entries) - (1 if (spec.name == "map" && has_migrated_cache_dir) else 0)
+				has_existing := existing_count > 0
 
 				for &field in spec.fields {
 					if field.kind == .Table {
@@ -343,8 +389,9 @@ merge_config_with_template :: proc(
 					if toml.table_has_key(proj_tbl, field.name) {
 						continue
 					}
+					is_migrating_cd := spec.name == "workspace" && field.name == "cache_dir" && has_migrated_cache_dir
 					in_tpl := has_tpl && toml.table_has_key(tpl_tbl, field.name)
-					if !field.required && (opts.required_only || !in_tpl) {
+					if !field.required && !is_migrating_cd && (opts.required_only || !in_tpl) {
 						continue
 					}
 					if added_here > 0 || has_existing {
@@ -352,7 +399,12 @@ merge_config_with_template :: proc(
 					} else {
 						strings.write_byte(&sb, ' ')
 					}
-					_append_inline_key_assignment(&sb, tpl_tbl, spec.name, field.name)
+					if is_migrating_cd {
+						strings.write_string(&sb, "cache_dir = ")
+						_write_toml_value(&sb, migrated_cache_dir_val)
+					} else {
+						_append_inline_key_assignment(&sb, tpl_tbl, spec.name, field.name)
+					}
 					if _, a_err := append(&additions, Config_Merge_Addition{
 						section = spec.name,
 						key     = field.name,
@@ -439,6 +491,10 @@ merge_config_with_template :: proc(
 			}
 			insert_pos := _find_existing_section_insert_offset(project_content, proj_root, proj_tbl)
 			needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+			if spec.name == "map" && has_migrated_cache_dir && insert_pos == map_cache_del_end &&
+				map_cache_del_start > bom_end && project_content[map_cache_del_start - 1] == '\n' {
+				needs_leading_nl = false
+			}
 
 			sb: strings.Builder
 			strings.builder_init(&sb, allocator)
@@ -451,15 +507,21 @@ merge_config_with_template :: proc(
 				if toml.table_has_key(proj_tbl, field.name) {
 					continue
 				}
+				is_migrating_cd := spec.name == "workspace" && field.name == "cache_dir" && has_migrated_cache_dir
 				in_tpl := has_tpl && toml.table_has_key(tpl_tbl, field.name)
-				if !field.required && (opts.required_only || !in_tpl) {
+				if !field.required && !is_migrating_cd && (opts.required_only || !in_tpl) {
 					continue
 				}
 
 				if added_here == 0 && needs_leading_nl {
 					strings.write_string(&sb, nl)
 				}
-				_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
+				if is_migrating_cd {
+					strings.write_string(&sb, "cache_dir = ")
+					_write_toml_value(&sb, migrated_cache_dir_val)
+				} else {
+					_append_key_assignment_line(&sb, template_content, tpl_tbl, spec.name, field.name, nl)
+				}
 				strings.write_string(&sb, nl)
 
 				if _, a_err := append(&additions, Config_Merge_Addition{
@@ -651,7 +713,11 @@ merge_config_with_template :: proc(
 			strings.write_string(&out_sb, project_content[cursor:off])
 		}
 		strings.write_string(&out_sb, ins.text)
-		cursor = off
+		if ins.delete_end > off {
+			cursor = clamp(ins.delete_end, off, len(project_content))
+		} else {
+			cursor = off
+		}
 	}
 	if cursor < len(project_content) {
 		strings.write_string(&out_sb, project_content[cursor:])
@@ -1490,9 +1556,89 @@ _merge_missing_lint_rules :: proc(
 
 @(private = "file")
 _Text_Insert :: struct {
-	offset: int,
-	order:  int,
-	text:   string,
+	offset:     int,
+	delete_end: int, // when > offset, replaces project_content[offset:delete_end] with text
+	order:      int,
+	text:       string,
+}
+
+@(private = "file", require_results)
+_find_entry_delete_span :: proc(
+	src: string,
+	tbl: ^toml.Table,
+	entry: ^toml.Entry,
+	bom_end: int,
+) -> (
+	del_start: int,
+	del_end: int,
+	ok: bool,
+) {
+	if tbl == nil || entry == nil || sp.is_none(entry.span) {
+		return 0, 0, false
+	}
+	start := int(entry.span.start)
+	end := int(entry.span.end)
+	if start < bom_end || end < start || end > len(src) {
+		return 0, 0, false
+	}
+
+	if tbl.kind == .Inline {
+		if sp.is_none(tbl.span) {
+			return 0, 0, false
+		}
+		tbl_start := int(tbl.span.start)
+		tbl_end := int(tbl.span.end)
+		if tbl_start < 0 || tbl_end <= tbl_start + 1 || tbl_end > len(src) {
+			return 0, 0, false
+		}
+		entry_idx := -1
+		for &e, idx in tbl.entries {
+			if e.key == entry.key {
+				entry_idx = idx
+				break
+			}
+		}
+		if entry_idx < 0 {
+			return 0, 0, false
+		}
+		if len(tbl.entries) == 1 {
+			close_pos, has_close := _find_inline_table_insert_offset(src, tbl)
+			if !has_close {
+				return tbl_start + 1, tbl_end - 1, true
+			}
+			return tbl_start + 1, close_pos, true
+		}
+		if entry_idx + 1 < len(tbl.entries) {
+			p := end
+			for p < tbl_end && (src[p] == ' ' || src[p] == '\t') {
+				p += 1
+			}
+			if p < tbl_end && src[p] == ',' {
+				p += 1
+				for p < tbl_end && (src[p] == ' ' || src[p] == '\t') {
+					p += 1
+				}
+			}
+			return start, p, true
+		}
+		p := start
+		for p > tbl_start + 1 && (src[p - 1] == ' ' || src[p - 1] == '\t') {
+			p -= 1
+		}
+		if p > tbl_start + 1 && src[p - 1] == ',' {
+			p -= 1
+		}
+		return p, end, true
+	}
+
+	// Standard or dotted assignment on its own line: remove entire line from line start through line ending
+	// (handles dotted prefixes like `map.cache_dir = ...` where entry.span begins at leaf `cache_dir`).
+	ls := start
+	for ls > bom_end && src[ls - 1] != '\n' {
+		ls -= 1
+	}
+	le := _line_full_end(src, end)
+	return ls, le, true
 }
 
 @(private = "file")
@@ -1525,6 +1671,7 @@ _build_missing_section_block :: proc(
 	nl: string,
 	include_optional_subtables: bool,
 	allocator: mem.Allocator,
+	override_cache_dir: ^toml.Value = nil,
 ) -> (
 	string,
 	bool,
@@ -1535,7 +1682,7 @@ _build_missing_section_block :: proc(
 	}
 
 	wrote_main := false
-	if tpl_tbl != nil && tpl_tbl.kind == .Standard {
+	if override_cache_dir == nil && tpl_tbl != nil && tpl_tbl.kind == .Standard {
 		if raw_blk, ok := _extract_template_section_block(tpl_src, tpl_root, tpl_tbl); ok {
 			_write_normalized_newlines(&sb, raw_blk, nl)
 			wrote_main = true
@@ -1550,6 +1697,12 @@ _build_missing_section_block :: proc(
 		strings.write_byte(&sb, ']')
 		for &f in spec.fields {
 			if f.kind == .Table {
+				continue
+			}
+			if spec.name == "workspace" && f.name == "cache_dir" && override_cache_dir != nil {
+				strings.write_string(&sb, nl)
+				strings.write_string(&sb, "cache_dir = ")
+				_write_toml_value(&sb, override_cache_dir)
 				continue
 			}
 			if tpl_tbl != nil {

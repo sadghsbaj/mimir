@@ -63,7 +63,7 @@ _remove_project_file :: proc(t: ^testing.T, root: string, rel: string) {
 
 @(private = "file")
 _open_test_db_ro :: proc(t: ^testing.T, root: string) -> sqlite.DB {
-	db_p, ok := _join_path_alloc(root, ".mimir/cache/index.v1.sqlite", context.allocator)
+	db_p, ok := _join_path_alloc(root, ".mimir/cache/map/index.v1.sqlite", context.allocator)
 	testing.expect(t, ok)
 	defer delete(db_p, context.allocator)
 	db, rc := sqlite.open(db_p, sqlite.Open_Flags{.Read_Only, .No_Follow, .Ex_Res_Code}, context.allocator)
@@ -253,7 +253,7 @@ export function newBonus(): number {
 	testing.expect_value(t, res6.caveats.unresolved_edges, i64(1))
 
 	{
-		db_p, _ := _join_path_alloc(root, ".mimir/cache/index.v1.sqlite", context.allocator)
+		db_p, _ := _join_path_alloc(root, ".mimir/cache/map/index.v1.sqlite", context.allocator)
 		defer delete(db_p, context.allocator)
 		db, rc := sqlite.open(db_p, sqlite.Open_Flags{.Read_Write, .No_Follow, .Ex_Res_Code}, context.allocator)
 		testing.expect_value(t, rc, sqlite.Result_Code.OK)
@@ -800,7 +800,7 @@ export function main(): string {
 		err := run_status(strings.to_writer(&b), opts, Status_Options{format = .Json}, context.allocator)
 		testing.expect_value(t, err, Map_Error.None)
 		_assert_valid_jsonl(t, strings.to_string(b))
-		db_p, _ := _join_path_alloc(root, ".mimir/cache/index.v1.sqlite", context.allocator)
+		db_p, _ := _join_path_alloc(root, ".mimir/cache/map/index.v1.sqlite", context.allocator)
 		defer delete(db_p, context.allocator)
 		testing.expect(t, !os.exists(db_p), "status must be non-mutating")
 	}
@@ -1585,9 +1585,9 @@ test_no_sync_strict_non_mutating :: proc(t: ^testing.T) {
 
 	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", context.allocator)
 	defer delete(cache_dir, context.allocator)
-	db_path, _ := _join_path_alloc(root, ".mimir/cache/index.v1.sqlite", context.allocator)
+	db_path, _ := _join_path_alloc(root, ".mimir/cache/map/index.v1.sqlite", context.allocator)
 	defer delete(db_path, context.allocator)
-	lock_path, _ := _join_path_alloc(root, ".mimir/cache/index.v1.lock", context.allocator)
+	lock_path, _ := _join_path_alloc(root, ".mimir/cache/map/index.v1.lock", context.allocator)
 	defer delete(lock_path, context.allocator)
 
 	// 1. When DB is missing: `no_sync = true` MUST return `.Index_Missing` and NEVER create cache dir/DB/lockfile!
@@ -2296,7 +2296,7 @@ export const fixed = helper();
 
 	// 6. Legacy DB fallback: deleting cached `caveat_unresolved_edges` from `meta` falls back cleanly!
 	{
-		db_p, _ := _join_path_alloc(root, ".mimir/cache/index.v1.sqlite", context.allocator)
+		db_p, _ := _join_path_alloc(root, ".mimir/cache/map/index.v1.sqlite", context.allocator)
 		defer delete(db_p, context.allocator)
 		rw_db, rwc := sqlite.open(db_p, sqlite.Open_Flags{.Read_Write, .No_Follow, .Ex_Res_Code}, context.allocator)
 		testing.expect_value(t, rwc, sqlite.Result_Code.OK)
@@ -3801,8 +3801,11 @@ test_show_redteam_utf8_crlf_callers_barrels_outline_and_symlink_nosync :: proc(t
 test_readonly_0555_zero_byte_wal_immutable_and_caveat :: proc(t: ^testing.T) {
 	root := _make_temp_project(t, "mimir-map-0555-wal-*")
 	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", context.allocator)
+	map_dir, _ := _join_path_alloc(root, ".mimir/cache/map", context.allocator)
 	defer {
+		_ = os.change_mode(map_dir, os.perm(0o755))
 		_ = os.change_mode(cache_dir, os.perm(0o755))
+		delete(map_dir, context.allocator)
 		delete(cache_dir, context.allocator)
 		_ = os.remove_all(root)
 		delete(root, context.allocator)
@@ -3810,21 +3813,22 @@ test_readonly_0555_zero_byte_wal_immutable_and_caveat :: proc(t: ^testing.T) {
 
 	_write_project_file(t, root, "src/app.ts", "export function greet(name: string) {\n\treturn `hi ${name}`;\n}\n")
 
-	// 1. Initial writable sync populates `.mimir/cache/index.v1.sqlite`.
+	// 1. Initial writable sync populates `.mimir/cache/map/index.v1.sqlite`.
 	opts := Map_Options{project_root = root}
 	s1, e1 := sync_workspace(opts, context.allocator)
 	testing.expect_value(t, e1, Map_Error.None)
 	testing.expect(t, !s1.readonly_immutable)
 	testing.expect(t, !s1.caveats.readonly_immutable)
 
-	// 2. Remove `-shm` (if any), ensure a 0-byte `-wal` exists, and make ONLY cache_dir `0555`
+	// 2. Remove `-shm` (if any), ensure a 0-byte `-wal` exists, and make map_dir + cache_dir `0555`
 	//    (keeping `index.v1.sqlite` and `index.v1.lock` at `0644`).
-	wal_path, _ := _join_path_alloc(cache_dir, "index.v1.sqlite-wal", context.allocator)
+	wal_path, _ := _join_path_alloc(map_dir, "index.v1.sqlite-wal", context.allocator)
 	defer delete(wal_path, context.allocator)
-	shm_path, _ := _join_path_alloc(cache_dir, "index.v1.sqlite-shm", context.allocator)
+	shm_path, _ := _join_path_alloc(map_dir, "index.v1.sqlite-shm", context.allocator)
 	defer delete(shm_path, context.allocator)
 	_ = os.remove(shm_path)
 	testing.expect_value(t, os.write_entire_file(wal_path, ""), nil)
+	testing.expect_value(t, os.change_mode(map_dir, os.perm(0o555)), nil)
 	testing.expect_value(t, os.change_mode(cache_dir, os.perm(0o555)), nil)
 
 	// 3. Auto-sync (`no_sync = false`) falls back cleanly via `immutable=1` with `caveats.readonly_immutable == true`!

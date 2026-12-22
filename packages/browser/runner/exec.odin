@@ -12,6 +12,7 @@ import bproc "mimir_browser:proc"
 
 Run_Options :: struct {
 	workspace_root:                string,
+	cache_dir:                     string,
 	artifacts_root_override:       string,
 	base_url_override:             string,
 	browser_opts:                  bproc.Chrome_Options,
@@ -1066,6 +1067,7 @@ run_scenario :: proc(
 		opts.artifacts_root_override,
 		opts.max_runs,
 		allocator,
+		opts.cache_dir,
 	)
 	if aerr != .None {
 		return {}, aerr
@@ -1122,6 +1124,7 @@ run_scenario :: proc(
 			mobile              = mob,
 			default_timeout_ms  = def_action_to,
 			workspace_root      = opts.workspace_root,
+			cache_dir           = opts.cache_dir,
 			artifacts_dir       = run_dir,
 			color_scheme        = sc.color_scheme,
 			reduced_motion      = sc.reduced_motion,

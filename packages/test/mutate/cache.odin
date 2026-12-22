@@ -38,12 +38,15 @@ CREATE TABLE IF NOT EXISTS mutant_cache (
 CREATE INDEX IF NOT EXISTS idx_mutant_cache_updated ON mutant_cache(updated_at ASC);
 `
 
-// Cached mutation execution outcome retrieved from `.mimir/cache/mutate.v1.sqlite`.
+// Cached mutation execution outcome retrieved from `<cache_dir>/mutate/mutate.v1.sqlite`.
 Cache_Entry :: struct {
 	status:       Mutant_Status,
 	killing_test: string,
 	duration_ms:  i64,
 }
+
+MUTATE_CACHE_SUBDIR :: "mutate"
+MAP_CACHE_SUBDIR    :: "map"
 
 // Incremental SQLite mutation cache handle. Degrades gracefully to read-only or disabled
 // when the cache directory is unwritable so read-only CI/containers never fail.
@@ -56,9 +59,9 @@ Mutate_Cache :: struct {
 	_alloc:      mem.Allocator,
 }
 
-// Opens (or initializes) `<cache_dir>/mutate.v1.sqlite`.
-// - Ensures `.mimir/.gitignore` and `<cache_dir>/.gitignore` contain `"*\n"`.
-// - Degrades gracefully to read-only or disabled if `<cache_dir>` is read-only.
+// Opens (or initializes) `<cache_dir>/mutate/mutate.v1.sqlite`.
+// - Ensures root `<cache_dir>/.gitignore` contains `"*\n"`.
+// - Degrades gracefully to read-only or disabled if `<cache_dir>` or `<cache_dir>/mutate` is read-only.
 @(require_results)
 mutate_cache_open :: proc(
 	cache_dir: string,
@@ -86,17 +89,17 @@ mutate_cache_open :: proc(
 		return c
 	}
 
-	// Best-effort ensure `<project_root>/.mimir/.gitignore` = "*\n" when using `.mimir/...`.
-	if len(project_root) > 0 {
-		if mimir_dir, ok := _join_path_alloc(project_root, ".mimir", alloc); ok {
-			_ = _ensure_dir_and_gitignore(mimir_dir, alloc)
-			delete(mimir_dir, alloc)
-		}
+	root_writable := _ensure_dir_and_gitignore(eff_dir, alloc)
+
+	mutate_dir, md_ok := _join_path_alloc(eff_dir, MUTATE_CACHE_SUBDIR, alloc)
+	if !md_ok {
+		return c
 	}
+	defer delete(mutate_dir, alloc)
 
-	dir_writable := _ensure_dir_and_gitignore(eff_dir, alloc)
+	dir_writable := root_writable && _ensure_dir_writable(mutate_dir, alloc)
 
-	db_path, dp_ok := _join_path_alloc(eff_dir, MUTATE_CACHE_DB_FILENAME, alloc)
+	db_path, dp_ok := _join_path_alloc(mutate_dir, MUTATE_CACHE_DB_FILENAME, alloc)
 	if !dp_ok {
 		return c
 	}
@@ -537,8 +540,8 @@ _expand_forward_deps_from_map_db :: proc(
 		return false
 	}
 
-	// Probe canonical `index.v1.sqlite` first, then legacy `index.sqlite`.
-	candidates := [2]string{"index.v1.sqlite", "index.sqlite"}
+	// Probe canonical `<cache_dir>/map/index.v1.sqlite` first, then legacy `<cache_dir>/map/index.sqlite`.
+	candidates := [2]string{"map/index.v1.sqlite", "map/index.sqlite"}
 	db: sqlite.DB
 	opened := false
 	for name in candidates {
@@ -659,6 +662,20 @@ _ensure_dir_and_gitignore :: proc(dir: string, alloc: mem.Allocator) -> bool {
 
 	if !os.exists(gi_path) {
 		if werr := os.write_entire_file(gi_path, "*\n"); werr != nil && !os.exists(gi_path) {
+			return false
+		}
+	}
+
+	return _ensure_dir_writable(dir, alloc)
+}
+
+@(private = "file", require_results)
+_ensure_dir_writable :: proc(dir: string, alloc: mem.Allocator) -> bool {
+	if len(dir) == 0 {
+		return false
+	}
+	if !os.is_directory(dir) {
+		if err := os.make_directory_all(dir); err != nil && !os.is_directory(dir) {
 			return false
 		}
 	}

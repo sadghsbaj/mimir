@@ -41,21 +41,20 @@ daemon_state_destroy :: proc(st: ^Daemon_State) {
 	st^ = {}
 }
 
+// Resolve the unified root cache directory and `<cache_dir>/browser` subdirectory.
+// Defaults `cache_dir` to `.mimir/cache` inside `workspace_root` (or cwd if empty).
 @(require_results)
-resolve_state_path :: proc(
+resolve_browser_cache_dirs :: proc(
 	workspace_root: string,
-	session_name: string,
+	cache_dir: string,
 	allocator: mem.Allocator,
-) -> (string, Daemon_Error) {
-	sess := sanitize_session_name(session_name, allocator)
-	defer delete(sess, allocator)
-
+) -> (cache_root: string, browser_dir: string, err: Daemon_Error) {
 	raw_ws := workspace_root
 	owns_raw := false
 	if len(raw_ws) == 0 {
 		cwd, cerr := os.get_working_directory(allocator)
 		if cerr != nil {
-			return "", .IO_Error
+			return "", "", .IO_Error
 		}
 		raw_ws = cwd
 		owns_raw = true
@@ -66,14 +65,87 @@ resolve_state_path :: proc(
 
 	ws, clean_err := filepath.clean(raw_ws, allocator)
 	if clean_err != .None {
-		return "", .Alloc_Failed
+		return "", "", .Alloc_Failed
 	}
 	defer delete(ws, allocator)
+
+	croot := ""
+	if len(cache_dir) > 0 {
+		if filepath.is_abs(cache_dir) {
+			cl, cerr := filepath.clean(cache_dir, allocator)
+			if cerr != .None {
+				return "", "", .Alloc_Failed
+			}
+			croot = cl
+		} else {
+			joined, jerr := filepath.join({ws, cache_dir}, allocator)
+			if jerr != .None {
+				return "", "", .Alloc_Failed
+			}
+			cl, cerr := filepath.clean(joined, allocator)
+			delete(joined, allocator)
+			if cerr != .None {
+				return "", "", .Alloc_Failed
+			}
+			croot = cl
+		}
+	} else {
+		joined, jerr := filepath.join({ws, ".mimir", "cache"}, allocator)
+		if jerr != .None {
+			return "", "", .Alloc_Failed
+		}
+		croot = joined
+	}
+
+	bdir, bjerr := filepath.join({croot, "browser"}, allocator)
+	if bjerr != .None {
+		delete(croot, allocator)
+		return "", "", .Alloc_Failed
+	}
+	return croot, bdir, .None
+}
+
+// Ensure root `<cache_root>` exists and `<cache_root>/.gitignore` contains exact `"*\n"`.
+ensure_cache_root_gitignore :: proc(cache_root: string, allocator: mem.Allocator) {
+	if len(cache_root) == 0 {
+		return
+	}
+	if !os.is_directory(cache_root) {
+		if mk_err := os.make_directory_all(cache_root, os.perm(0o755)); mk_err != nil && !os.is_directory(cache_root) {
+			return
+		}
+	}
+	gi_path, err := filepath.join({cache_root, ".gitignore"}, allocator)
+	if err != .None {
+		return
+	}
+	defer delete(gi_path, allocator)
+	if !os.exists(gi_path) {
+		_ = os.write_entire_file(gi_path, transmute([]u8)string("*\n"))
+	}
+}
+
+@(require_results)
+resolve_state_path :: proc(
+	workspace_root: string,
+	session_name: string,
+	allocator: mem.Allocator,
+	cache_dir: string = "",
+) -> (string, Daemon_Error) {
+	sess := sanitize_session_name(session_name, allocator)
+	defer delete(sess, allocator)
+
+	cache_root, browser_dir, rerr := resolve_browser_cache_dirs(workspace_root, cache_dir, allocator)
+	if rerr != .None {
+		return "", rerr
+	}
+	delete(cache_root, allocator)
+	defer delete(browser_dir, allocator)
 
 	fname := fmt.aprintf("daemon-%s.json", sess, allocator = allocator)
 	defer delete(fname, allocator)
 
-	full, jerr := filepath.join({ws, ".mimir", "cache", "e2e", fname}, allocator)
+	full, jerr := filepath.join({browser_dir, fname}, allocator)
 	if jerr != .None {
 		return "", .Alloc_Failed
 	}

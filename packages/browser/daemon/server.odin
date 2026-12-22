@@ -33,6 +33,7 @@ daemon_signal_handler :: proc "c" (sig: posix.Signal) {
 
 Server_Config :: struct {
 	workspace_root:   string,
+	cache_dir:        string,
 	session_name:     string,
 	state_path:       string,
 	sock_path:        string,
@@ -155,11 +156,19 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 
 	sess_name := sanitize_session_name(cfg.session_name, allocator)
 
+	if len(cfg.sock_path) == 0 || len(cfg.state_path) == 0 {
+		if croot, bdir, rerr := resolve_browser_cache_dirs(cfg.workspace_root, cfg.cache_dir, allocator); rerr == .None {
+			ensure_cache_root_gitignore(croot, allocator)
+			delete(croot, allocator)
+			delete(bdir, allocator)
+		}
+	}
+
 	sock_path := ""
 	if len(cfg.sock_path) > 0 {
 		sock_path, _ = strings.clone(cfg.sock_path, allocator)
 	} else {
-		sp, _, serr := resolve_socket_path(cfg.workspace_root, sess_name, allocator)
+		sp, _, serr := resolve_socket_path(cfg.workspace_root, sess_name, allocator, cfg.cache_dir)
 		if serr != .None {
 			delete(sess_name, allocator)
 			return nil, serr
@@ -171,7 +180,7 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 	if len(cfg.state_path) > 0 {
 		state_path, _ = strings.clone(cfg.state_path, allocator)
 	} else {
-		stp, sterr := resolve_state_path(cfg.workspace_root, sess_name, allocator)
+		stp, sterr := resolve_state_path(cfg.workspace_root, sess_name, allocator, cfg.cache_dir)
 		if sterr != .None {
 			delete(sock_path, allocator)
 			delete(sess_name, allocator)

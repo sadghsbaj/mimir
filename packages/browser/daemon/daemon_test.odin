@@ -12,13 +12,25 @@ import bproc "mimir_browser:proc"
 
 @(test)
 test_sun_path_103_byte_threshold_and_fallback :: proc(t: ^testing.T) {
-	// Short workspace path uses primary `.mimir/cache/e2e/daemon-<session>.sock` (<= 103B).
+	// Short workspace path uses primary `.mimir/cache/browser/daemon-<session>.sock` (<= 103B).
 	p1, fb1, err1 := resolve_socket_path("/tmp/m", "default", context.allocator)
 	testing.expect_value(t, err1, Daemon_Error.None)
 	defer delete(p1, context.allocator)
 	testing.expect(t, !fb1)
 	testing.expect(t, len(p1) <= SUN_PATH_MAX_LEN)
-	testing.expect(t, strings.has_suffix(p1, "/.mimir/cache/e2e/daemon-default.sock"))
+	testing.expect(t, strings.has_suffix(p1, "/.mimir/cache/browser/daemon-default.sock"))
+
+	// Custom workspace cache_dir moves socket & state paths cleanly under `<cache_dir>/browser/`.
+	pc, fbc, errc := resolve_socket_path("/tmp/m", "default", context.allocator, ".custom-cache")
+	testing.expect_value(t, errc, Daemon_Error.None)
+	defer delete(pc, context.allocator)
+	testing.expect(t, !fbc)
+	testing.expect(t, strings.has_suffix(pc, "/.custom-cache/browser/daemon-default.sock"))
+
+	sc, sc_err := resolve_state_path("/tmp/m", "default", context.allocator, ".custom-cache")
+	testing.expect_value(t, sc_err, Daemon_Error.None)
+	defer delete(sc, context.allocator)
+	testing.expect(t, strings.has_suffix(sc, "/.custom-cache/browser/daemon-default.json"))
 
 	// Deep workspace path (>103 bytes) transparently falls back to hashed runtime socket <= 103B inside owner-only dir!
 	deep := "/tmp/very/deeply/nested/workspace/directory/structure/that/exceeds/one/hundred/and/three/bytes/easily"
@@ -110,7 +122,7 @@ test_state_persistence_and_stale_pid_cleanup :: proc(t: ^testing.T) {
 	defer delete(state_path, context.allocator)
 
 	// Create a REAL AF_UNIX socket file (then close fd so it becomes stale/unlistening).
-	sock_dir, _ := filepath.join({root, ".mimir", "cache", "e2e"}, context.allocator)
+	sock_dir, _ := filepath.join({root, ".mimir", "cache", "browser"}, context.allocator)
 	defer delete(sock_dir, context.allocator)
 	stale_sock, _ := filepath.join({sock_dir, "stale.sock"}, context.allocator)
 	defer delete(stale_sock, context.allocator)
