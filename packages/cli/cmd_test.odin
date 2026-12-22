@@ -1010,6 +1010,9 @@ _run_non_vitest_runner :: proc(
 	for a in spec.argv {
 		_, _ = append(&argv, a)
 	}
+	if runner_kind == .Node {
+		_, _ = append(&argv, "--test-reporter=tap")
+	}
 	if runner_kind == .Node && len(filter_pattern) > 0 {
 		_, _ = append(&argv, "--test-name-pattern", filter_pattern)
 	}
@@ -1109,8 +1112,28 @@ _run_non_vitest_runner :: proc(
 		return .Usage_Or_Config if proc_res.err == .Executable_Not_Found else .Diag_Error
 	}
 
+	tap_arena: arena.Arena
+	has_tap_arena := false
+	defer if has_tap_arena {
+		arena.destroy(&tap_arena)
+	}
+
+	if runner_kind == .Node {
+		if raw_tap, tap_ok := _read_bounded_clean_file(sb.stdout_log, _MAX_NODE_TAP_BYTES, allocator); tap_ok {
+			defer delete(raw_tap, allocator)
+			if len(raw_tap) > 0 && arena.init(&tap_arena, arena.Arena_Options{
+				mode         = .Growing_VM,
+				reserve_size = 512 * mem.Kilobyte,
+				commit_size  = 32 * mem.Kilobyte,
+			}) == nil {
+				has_tap_arena = true
+				_parse_node_tap_report(&tap_arena, raw_tap, cfg.project_root, &res, allocator)
+			}
+		}
+	}
+
 	if proc_res.exit_code == 0 {
-		res.status = .Pass
+		res.status = .Fail if res.failed > 0 else .Pass
 		res.report_valid = true
 	} else {
 		res.status = .Fail
@@ -1195,6 +1218,778 @@ _emit_node_v8_coverage :: proc(
 
 	cov_fmt := test_coverage.Output_Format.Jsonl if json_mode else test_coverage.Output_Format.Compact
 	test_coverage.format_coverage(io_ctx.stdout, &rep, cov_fmt)
+}
+
+@(private = "file")
+_MAX_NODE_TAP_BYTES :: 8 * mem.Megabyte
+
+// Bounded full-file read from start with ANSI stripping for structured `node --test` TAP parsing.
+@(private = "file", require_results)
+_read_bounded_clean_file :: proc(path: string, max_bytes: int, allocator: mem.Allocator) -> (string, bool) {
+	if len(path) == 0 || max_bytes <= 0 || !os.is_file(path) {
+		return "", false
+	}
+	f, oerr := os.open(path)
+	if oerr != nil || f == nil {
+		return "", false
+	}
+	defer _ = os.close(f)
+
+	sz, serr := os.file_size(f)
+	if serr != nil || sz <= 0 {
+		return "", true
+	}
+	to_read := int(min(sz, i64(max_bytes)))
+	buf, berr := make([]u8, to_read, allocator)
+	if berr != .None {
+		return "", false
+	}
+	defer delete(buf, allocator)
+
+	total := 0
+	for total < to_read {
+		n, rerr := os.read(f, buf[total:])
+		if n > 0 {
+			total += n
+		}
+		if rerr != nil || n == 0 {
+			break
+		}
+	}
+	if total == 0 {
+		return "", true
+	}
+	cleaned, ok := test_core.strip_ansi(string(buf[:total]), allocator)
+	if !ok {
+		return "", false
+	}
+	return cleaned, true
+}
+
+@(private = "file")
+_Tap_Subtest_Frame :: struct {
+	indent:       int,
+	name:         string,
+	has_children: bool,
+}
+
+@(private = "file")
+_Tap_Yaml_Info :: struct {
+	type_str:     string,
+	file:         string,
+	line:         u32,
+	col:          u32,
+	failure_type: string,
+	error_msg:    string,
+	code:         string,
+	err_name:     string,
+	expected:     string,
+	actual:       string,
+	frames:       []test_core.Stack_Frame,
+}
+
+// Parses Node.js `node --test` TAP v13 output (supporting both flat `test(...)` and nested
+// `describe(...)`/`it(...)` suites, `# SKIP`/`# TODO` directives, YAML failure diagnostics,
+// stack frames, and authoritative top-level `# tests`/`# suites`/`# pass`/`# fail`/`# cancelled`/
+// `# skipped`/`# todo` summary counters). All owned failure strings/slices are allocated in `a`.
+@(private = "package")
+_parse_node_tap_report :: proc(
+	a: ^arena.Arena,
+	tap_text: string,
+	project_root: string,
+	res: ^test_core.Test_Run_Result,
+	alloc: mem.Allocator,
+) {
+	if a == nil || res == nil || len(tap_text) == 0 {
+		return
+	}
+
+	lines, l_err := make([dynamic]string, 0, 128, alloc)
+	if l_err != .None {
+		return
+	}
+	defer delete(lines)
+
+	rest := tap_text
+	for len(rest) > 0 {
+		nl := strings.index_byte(rest, '\n')
+		ln: string
+		if nl < 0 {
+			ln = rest
+			rest = ""
+		} else {
+			ln = rest[:nl]
+			rest = rest[nl + 1:]
+		}
+		if len(ln) > 0 && ln[len(ln) - 1] == '\r' {
+			ln = ln[:len(ln) - 1]
+		}
+		_, _ = append(&lines, ln)
+	}
+
+	stack, st_err := make([dynamic]_Tap_Subtest_Frame, 0, 16, alloc)
+	if st_err != .None {
+		return
+	}
+	defer delete(stack)
+
+	failures, f_err := make([dynamic]test_core.Test_Failure, 0, 8, alloc)
+	if f_err != .None {
+		return
+	}
+	defer delete(failures)
+
+	saw_tap := false
+	has_summary := false
+	sum_tests := 0
+	sum_suites := 0
+	sum_pass := 0
+	sum_fail := 0
+	sum_cancelled := 0
+	sum_skipped := 0
+	sum_todo := 0
+
+	fb_passed := 0
+	fb_failed := 0
+	fb_skipped := 0
+	fb_todo := 0
+	fb_total := 0
+
+	parsed_suites_total := 0
+	parsed_suites_passed := 0
+	parsed_suites_failed := 0
+
+	i := 0
+	for i < len(lines) {
+		raw_line := lines[i]
+		indent := _tap_leading_spaces(raw_line)
+		trimmed := strings.trim_right_space(raw_line[indent:])
+		i += 1
+		if len(trimmed) == 0 {
+			continue
+		}
+
+		if strings.has_prefix(trimmed, "TAP version ") {
+			saw_tap = true
+			continue
+		}
+
+		// Authoritative top-level Node TAP summary block (`# tests N`, `# suites N`, ...).
+		if indent == 0 && strings.has_prefix(trimmed, "# ") {
+			if n, ok := _tap_parse_summary_counter(trimmed, "# tests "); ok {
+				sum_tests = n
+				has_summary = true
+				saw_tap = true
+				continue
+			}
+			if n, ok := _tap_parse_summary_counter(trimmed, "# suites "); ok {
+				sum_suites = n
+				has_summary = true
+				saw_tap = true
+				continue
+			}
+			if n, ok := _tap_parse_summary_counter(trimmed, "# pass "); ok {
+				sum_pass = n
+				has_summary = true
+				saw_tap = true
+				continue
+			}
+			if n, ok := _tap_parse_summary_counter(trimmed, "# fail "); ok {
+				sum_fail = n
+				has_summary = true
+				saw_tap = true
+				continue
+			}
+			if n, ok := _tap_parse_summary_counter(trimmed, "# cancelled "); ok {
+				sum_cancelled = n
+				has_summary = true
+				saw_tap = true
+				continue
+			}
+			if n, ok := _tap_parse_summary_counter(trimmed, "# skipped "); ok {
+				sum_skipped = n
+				has_summary = true
+				saw_tap = true
+				continue
+			}
+			if n, ok := _tap_parse_summary_counter(trimmed, "# todo "); ok {
+				sum_todo = n
+				has_summary = true
+				saw_tap = true
+				continue
+			}
+		}
+
+		// Subtest header (`# Subtest: <name>` at any nesting level).
+		if strings.has_prefix(trimmed, "# Subtest:") {
+			saw_tap = true
+			sub_name := strings.trim_space(trimmed[len("# Subtest:"):])
+			for len(stack) > 0 && stack[len(stack) - 1].indent >= indent {
+				pop(&stack)
+			}
+			if len(stack) > 0 {
+				stack[len(stack) - 1].has_children = true
+			}
+			_, _ = append(&stack, _Tap_Subtest_Frame{
+				indent       = indent,
+				name         = sub_name,
+				has_children = false,
+			})
+			continue
+		}
+
+		// Test point (`ok N - desc [# SKIP|# TODO]` or `not ok N - desc [# SKIP|# TODO]`).
+		is_ok, desc, is_skip, is_todo, is_tp := _tap_parse_test_point(trimmed)
+		if !is_tp {
+			continue
+		}
+		saw_tap = true
+
+		// Consume optional indented YAML diagnostic block (`---` ... `...`) right after this test point.
+		yaml_info: _Tap_Yaml_Info
+		if i < len(lines) {
+			next_indent := _tap_leading_spaces(lines[i])
+			next_trim := strings.trim_right_space(lines[i][next_indent:])
+			if next_indent > indent && next_trim == "---" {
+				yaml_info, i = _tap_parse_yaml_block(a, lines[:], i, next_indent, project_root, alloc)
+			}
+		}
+
+		// Pop matching/deeper subtest frames to determine whether this node had nested subtests
+		// and recover its enclosing suite path.
+		had_children := false
+		for len(stack) > 0 && stack[len(stack) - 1].indent >= indent {
+			popped := pop(&stack)
+			if popped.indent == indent {
+				if popped.has_children {
+					had_children = true
+				}
+				if len(desc) == 0 && len(popped.name) > 0 {
+					desc = popped.name
+				}
+			}
+		}
+		if len(stack) > 0 {
+			stack[len(stack) - 1].has_children = true
+		}
+
+		is_suite := yaml_info.type_str == "suite" || (len(yaml_info.type_str) == 0 && had_children)
+		if is_suite {
+			parsed_suites_total += 1
+			if is_ok || is_skip || is_todo {
+				parsed_suites_passed += 1
+			} else {
+				parsed_suites_failed += 1
+				// Only record suite-level failure when it's NOT merely rolling up child `subtestsFailed`.
+				if yaml_info.failure_type != "subtestsFailed" {
+					f := _tap_build_test_failure(a, stack[:], desc, &yaml_info, true, alloc)
+					_, _ = append(&failures, f)
+				}
+			}
+			continue
+		}
+
+		// Leaf test point.
+		fb_total += 1
+		if is_skip {
+			fb_skipped += 1
+		} else if is_todo {
+			fb_todo += 1
+		} else if is_ok {
+			fb_passed += 1
+		} else {
+			fb_failed += 1
+			if yaml_info.failure_type != "subtestsFailed" {
+				f := _tap_build_test_failure(a, stack[:], desc, &yaml_info, false, alloc)
+				_, _ = append(&failures, f)
+			}
+		}
+	}
+
+	if !saw_tap {
+		return
+	}
+
+	res.report_valid = true
+	if has_summary {
+		res.passed = sum_pass
+		res.failed = sum_fail + sum_cancelled
+		res.skipped = sum_skipped
+		res.todo = sum_todo
+		res.total = sum_tests
+		if res.total == 0 && (res.passed + res.failed + res.skipped + res.todo) > 0 {
+			res.total = res.passed + res.failed + res.skipped + res.todo
+		}
+		if sum_suites > 0 {
+			res.suites_total = sum_suites
+			sf := min(parsed_suites_failed, sum_suites)
+			if res.failed > 0 && sf == 0 && parsed_suites_passed < sum_suites {
+				sf = sum_suites - parsed_suites_passed
+			}
+			res.suites_failed = sf
+			res.suites_passed = max(0, sum_suites - sf)
+		} else if parsed_suites_total > 0 {
+			res.suites_total = parsed_suites_total
+			res.suites_failed = parsed_suites_failed
+			res.suites_passed = parsed_suites_passed
+		}
+	} else {
+		res.passed = fb_passed
+		res.failed = fb_failed
+		res.skipped = fb_skipped
+		res.todo = fb_todo
+		res.total = fb_total
+		res.suites_total = parsed_suites_total
+		res.suites_passed = parsed_suites_passed
+		res.suites_failed = parsed_suites_failed
+	}
+
+	if len(failures) > 0 {
+		if cloned, cerr := arena.alloc_slice_clone(a, failures[:]); cerr == nil {
+			res.failures = cloned
+		}
+	}
+}
+
+@(private = "file", require_results)
+_tap_leading_spaces :: proc "contextless" (s: string) -> int {
+	n := 0
+	for n < len(s) && s[n] == ' ' {
+		n += 1
+	}
+	return n
+}
+
+@(private = "file", require_results)
+_tap_parse_summary_counter :: proc(line: string, prefix: string) -> (val: int, ok: bool) {
+	if !strings.has_prefix(line, prefix) {
+		return 0, false
+	}
+	num_s := strings.trim_space(line[len(prefix):])
+	if len(num_s) == 0 {
+		return 0, false
+	}
+	v, vok := strconv.parse_int(num_s, 10)
+	if !vok || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+@(private = "file", require_results)
+_tap_parse_test_point :: proc(
+	trimmed: string,
+) -> (
+	is_ok: bool,
+	desc: string,
+	is_skip: bool,
+	is_todo: bool,
+	matched: bool,
+) {
+	rest := ""
+	if strings.has_prefix(trimmed, "ok ") {
+		is_ok = true
+		rest = trimmed[len("ok "):]
+	} else if strings.has_prefix(trimmed, "not ok ") {
+		is_ok = false
+		rest = trimmed[len("not ok "):]
+	} else {
+		return false, "", false, false, false
+	}
+
+	// Optional numeric test ID right after `ok ` / `not ok `.
+	p := 0
+	for p < len(rest) && rest[p] == ' ' {
+		p += 1
+	}
+	num_start := p
+	for p < len(rest) && rest[p] >= '0' && rest[p] <= '9' {
+		p += 1
+	}
+	if p == num_start {
+		// Standard TAP test point may omit number (`ok - desc`), require delimiter.
+		if p < len(rest) && rest[p] != '-' && rest[p] != '#' {
+			return false, "", false, false, false
+		}
+	} else {
+		if p < len(rest) && rest[p] != ' ' && rest[p] != '#' {
+			return false, "", false, false, false
+		}
+	}
+
+	body := strings.trim_space(rest[p:])
+	if strings.has_prefix(body, "- ") {
+		body = strings.trim_space(body[2:])
+	} else if body == "-" {
+		body = ""
+	}
+
+	// Scan for TAP directive (`# SKIP` / `# TODO`, case-insensitive).
+	// Search from the right for `#` preceded by whitespace (or at index 0) whose token is SKIP/TODO.
+	dir_idx := -1
+	for j := len(body) - 1; j >= 0; j -= 1 {
+		if body[j] != '#' {
+			continue
+		}
+		if j > 0 && body[j - 1] != ' ' && body[j - 1] != '\t' {
+			continue
+		}
+		after := strings.trim_space(body[j + 1:])
+		if _tap_has_directive_word(after, "SKIP") {
+			is_skip = true
+			dir_idx = j
+			break
+		}
+		if _tap_has_directive_word(after, "TODO") {
+			is_todo = true
+			dir_idx = j
+			break
+		}
+	}
+	if dir_idx >= 0 {
+		body = strings.trim_space(body[:dir_idx])
+	}
+	return is_ok, body, is_skip, is_todo, true
+}
+
+@(private = "file", require_results)
+_tap_has_directive_word :: proc "contextless" (s: string, word: string) -> bool {
+	if len(s) < len(word) {
+		return false
+	}
+	for k in 0 ..< len(word) {
+		ch := s[k]
+		if ch >= 'a' && ch <= 'z' {
+			ch -= 32
+		}
+		if ch != word[k] {
+			return false
+		}
+	}
+	if len(s) == len(word) {
+		return true
+	}
+	nxt := s[len(word)]
+	return nxt == ' ' || nxt == '\t' || nxt == ':' || nxt == '-'
+}
+
+@(private = "file", require_results)
+_tap_unquote_yaml :: proc(raw: string) -> string {
+	s := strings.trim_space(raw)
+	if len(s) >= 2 && ((s[0] == '\'' && s[len(s) - 1] == '\'') || (s[0] == '"' && s[len(s) - 1] == '"')) {
+		return s[1 : len(s) - 1]
+	}
+	return s
+}
+
+@(private = "file", require_results)
+_tap_parse_yaml_block :: proc(
+	a: ^arena.Arena,
+	lines: []string,
+	start_idx: int,
+	yaml_indent: int,
+	project_root: string,
+	alloc: mem.Allocator,
+) -> (
+	info: _Tap_Yaml_Info,
+	next_idx: int,
+) {
+	i := start_idx + 1 // skip `---`
+	frames_dyn, _ := make([dynamic]test_core.Stack_Frame, 0, test_core.MAX_STACK_FRAMES, alloc)
+	defer delete(frames_dyn)
+
+	for i < len(lines) {
+		raw := lines[i]
+		ind := _tap_leading_spaces(raw)
+		trim := strings.trim_right_space(raw[ind:])
+		if len(trim) == 0 {
+			i += 1
+			continue
+		}
+		if ind < yaml_indent {
+			break
+		}
+		if ind == yaml_indent && trim == "..." {
+			i += 1
+			break
+		}
+		if ind > yaml_indent {
+			i += 1
+			continue
+		}
+
+		// Top-level YAML key inside this diagnostic block (`key: value`).
+		colon := strings.index_byte(trim, ':')
+		if colon <= 0 {
+			i += 1
+			continue
+		}
+		key := strings.trim_space(trim[:colon])
+		val_raw := strings.trim_space(trim[colon + 1:])
+		i += 1
+
+		// Block scalar (`|-`, `|`, `>-`, `>`) or nested mapping/sequence (empty `val_raw`).
+		is_block := val_raw == "|-" || val_raw == "|" || val_raw == ">-" || val_raw == ">"
+		if is_block || len(val_raw) == 0 {
+			blk_b, _ := strings.builder_make(0, 256, alloc)
+			defer strings.builder_destroy(&blk_b)
+			first_part := true
+			for i < len(lines) {
+				sub_raw := lines[i]
+				sub_ind := _tap_leading_spaces(sub_raw)
+				sub_trim := strings.trim_right_space(sub_raw[sub_ind:])
+				if len(sub_trim) == 0 {
+					i += 1
+					continue
+				}
+				if sub_ind <= yaml_indent {
+					break
+				}
+				i += 1
+				if key == "stack" {
+					if len(frames_dyn) < test_core.MAX_STACK_FRAMES {
+						if fr, ok := _tap_parse_stack_frame(a, sub_trim, project_root); ok {
+							_, _ = append(&frames_dyn, fr)
+						}
+					}
+					continue
+				}
+				if !first_part {
+					strings.write_byte(&blk_b, ' ')
+				}
+				strings.write_string(&blk_b, sub_trim)
+				first_part = false
+			}
+			blk_str := strings.trim_space(strings.to_string(blk_b))
+			switch key {
+			case "error":
+				info.error_msg = _tap_alloc_capped(a, blk_str, test_core.MAX_MESSAGE_BYTES)
+			case "expected":
+				info.expected = _tap_alloc_capped(a, blk_str, test_core.MAX_DIFF_VALUE_BYTES)
+			case "actual":
+				info.actual = _tap_alloc_capped(a, blk_str, test_core.MAX_DIFF_VALUE_BYTES)
+			}
+			continue
+		}
+
+		val := _tap_unquote_yaml(val_raw)
+		switch key {
+		case "type":
+			info.type_str = val
+		case "failureType":
+			info.failure_type = val
+		case "code":
+			info.code = val
+		case "name":
+			info.err_name = val
+		case "location":
+			f, ln, col := _tap_parse_file_line_col(a, val, project_root)
+			info.file = f
+			info.line = ln
+			info.col = col
+		case "error":
+			info.error_msg = _tap_alloc_capped(a, val, test_core.MAX_MESSAGE_BYTES)
+		case "expected":
+			info.expected = _tap_alloc_capped(a, val, test_core.MAX_DIFF_VALUE_BYTES)
+		case "actual":
+			info.actual = _tap_alloc_capped(a, val, test_core.MAX_DIFF_VALUE_BYTES)
+		}
+	}
+
+	if len(frames_dyn) > 0 {
+		if cloned, cerr := arena.alloc_slice_clone(a, frames_dyn[:]); cerr == nil {
+			info.frames = cloned
+		}
+	}
+	return info, i
+}
+
+@(private = "file", require_results)
+_tap_build_test_failure :: proc(
+	a: ^arena.Arena,
+	suite_stack: []_Tap_Subtest_Frame,
+	test_name: string,
+	yaml: ^_Tap_Yaml_Info,
+	is_suite: bool,
+	alloc: mem.Allocator,
+) -> test_core.Test_Failure {
+	suite_s := ""
+	if len(suite_stack) > 0 {
+		sb, _ := strings.builder_make(0, 64, alloc)
+		defer strings.builder_destroy(&sb)
+		for fr, idx in suite_stack {
+			if idx > 0 {
+				strings.write_string(&sb, " > ")
+			}
+			strings.write_string(&sb, fr.name)
+		}
+		suite_s, _ = arena.alloc_string(a, strings.to_string(sb))
+	}
+
+	name_s, _ := arena.alloc_string(a, test_name if len(test_name) > 0 else "(anonymous)")
+
+	file := yaml.file
+	line := yaml.line
+	col := yaml.col
+	if len(file) == 0 && len(yaml.frames) > 0 {
+		file = yaml.frames[0].file
+		line = yaml.frames[0].line
+		col = yaml.frames[0].col
+	}
+
+	kind := test_core.Failure_Kind.Assertion
+	if yaml.code == "ERR_ASSERTION" || yaml.err_name == "AssertionError" ||
+	   len(yaml.expected) > 0 || len(yaml.actual) > 0 {
+		kind = .Assertion
+	} else if strings.contains(yaml.failure_type, "timeout") {
+		kind = .Timeout
+	} else if is_suite || yaml.failure_type == "hookFailed" {
+		kind = .Suite_Error
+	} else {
+		kind = .Unhandled_Error
+	}
+
+	msg := yaml.error_msg
+	if len(msg) == 0 {
+		fallback_msg := yaml.err_name if len(yaml.err_name) > 0 else (yaml.code if len(yaml.code) > 0 else "test failed")
+		msg, _ = arena.alloc_string(a, fallback_msg)
+	}
+
+	return test_core.Test_Failure{
+		file     = file,
+		line     = line,
+		col      = col,
+		suite    = suite_s,
+		name     = name_s,
+		kind     = kind,
+		message  = msg,
+		expected = yaml.expected,
+		got      = yaml.actual,
+		frames   = yaml.frames,
+	}
+}
+
+@(private = "file", require_results)
+_tap_alloc_capped :: proc(a: ^arena.Arena, s: string, max_bytes: int) -> string {
+	if len(s) == 0 {
+		return ""
+	}
+	trimmed := s
+	if len(trimmed) > max_bytes {
+		cut := max_bytes
+		for cut > 0 && (trimmed[cut] & 0xc0) == 0x80 {
+			cut -= 1
+		}
+		trimmed = trimmed[:cut]
+	}
+	out, _ := arena.alloc_string(a, trimmed)
+	return out
+}
+
+@(private = "file", require_results)
+_tap_parse_stack_frame :: proc(
+	a: ^arena.Arena,
+	line: string,
+	project_root: string,
+) -> (
+	frame: test_core.Stack_Frame,
+	ok: bool,
+) {
+	s := strings.trim_space(line)
+	if strings.has_prefix(s, "at ") {
+		s = strings.trim_space(s[3:])
+	}
+	if len(s) == 0 {
+		return {}, false
+	}
+
+	func_name := ""
+	loc_part := s
+	if open := strings.last_index_byte(s, '('); open >= 0 && strings.has_suffix(s, ")") {
+		func_name = strings.trim_space(s[:open])
+		loc_part = strings.trim_space(s[open + 1 : len(s) - 1])
+	}
+
+	if strings.has_prefix(loc_part, "node:") || strings.has_prefix(loc_part, "internal/") ||
+	   strings.contains(loc_part, "/node_modules/") || strings.contains(loc_part, "\\node_modules\\") ||
+	   loc_part == "<anonymous>" {
+		return {}, false
+	}
+
+	file, ln, col := _tap_parse_file_line_col(a, loc_part, project_root)
+	if len(file) == 0 || ln == 0 {
+		return {}, false
+	}
+	fn_a := ""
+	if len(func_name) > 0 {
+		fn_a, _ = arena.alloc_string(a, func_name)
+	}
+	return test_core.Stack_Frame{
+		file = file,
+		line = ln,
+		col  = col,
+		func = fn_a,
+	}, true
+}
+
+@(private = "file", require_results)
+_tap_parse_file_line_col :: proc(
+	a: ^arena.Arena,
+	raw_loc: string,
+	project_root: string,
+) -> (
+	file: string,
+	line: u32,
+	col: u32,
+) {
+	s := strings.trim_space(raw_loc)
+	if len(s) == 0 {
+		return "", 0, 0
+	}
+
+	// Parse trailing `:line:col` (or `:line`) safely from the right (Windows-drive safe).
+	c2 := strings.last_index_byte(s, ':')
+	if c2 > 1 {
+		if v2, ok2 := strconv.parse_int(s[c2 + 1:], 10); ok2 && v2 > 0 {
+			prefix := s[:c2]
+			c1 := strings.last_index_byte(prefix, ':')
+			if c1 > 1 {
+				if v1, ok1 := strconv.parse_int(prefix[c1 + 1:], 10); ok1 && v1 > 0 {
+					line = u32(v1)
+					col = u32(v2)
+					s = prefix[:c1]
+				} else {
+					line = u32(v2)
+					s = prefix
+				}
+			} else {
+				line = u32(v2)
+				s = prefix
+			}
+		}
+	}
+
+	if strings.has_prefix(s, "file://localhost/") {
+		s = s[len("file://localhost"):]
+	} else if strings.has_prefix(s, "file://") {
+		s = s[len("file://"):]
+	}
+	if len(s) >= 3 && s[0] == '/' && s[2] == ':' {
+		s = s[1:]
+	}
+
+	// Relativize against `project_root` when inside the workspace.
+	if len(project_root) > 0 {
+		root := project_root
+		for len(root) > 1 && (root[len(root) - 1] == '/' || root[len(root) - 1] == '\\') {
+			root = root[:len(root) - 1]
+		}
+		if len(s) > len(root) && strings.has_prefix(s, root) && (s[len(root)] == '/' || s[len(root)] == '\\') {
+			s = s[len(root) + 1:]
+		}
+	}
+	file, _ = arena.alloc_string(a, s)
+	return file, line, col
 }
 
 // Bounded tail read with UTF-8 lead-byte safety and ANSI stripping (never reads runaway logs into RAM).
