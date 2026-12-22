@@ -147,6 +147,98 @@ daemon_shutdown :: proc(
 	return daemon_send_request(sock_path, token, "shutdown", "", timeout_ms, allocator)
 }
 
+Inspect_Request :: struct {
+	selector:   string,
+	props:      string,
+	matched:    bool,
+	vars:       bool,
+	include_ua: bool,
+	timeout_ms: int,
+	format:     string, // "text" (default) | "json"
+}
+
+Audit_Request :: struct {
+	selector:   string,
+	checks:     string,
+	max_issues: int,
+	timeout_ms: int,
+	format:     string, // "text" (default) | "json"
+}
+
+@(require_results)
+daemon_inspect :: proc(
+	sock_path: string,
+	token: string,
+	req: Inspect_Request,
+	timeout_ms: int,
+	allocator: mem.Allocator,
+) -> (string, Daemon_Error) {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 192 + len(req.selector) + len(req.props), allocator) != .None {
+		return "", .Alloc_Failed
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "selector", req.selector)
+	if len(req.props) > 0 {
+		cdp.jw_kv_string(&w, "props", req.props)
+	}
+	if req.matched {
+		cdp.jw_kv_bool(&w, "matched", true)
+	}
+	if req.vars {
+		cdp.jw_kv_bool(&w, "vars", true)
+	}
+	if req.include_ua {
+		cdp.jw_kv_bool(&w, "include_ua", true)
+	}
+	if req.timeout_ms > 0 {
+		cdp.jw_kv_int(&w, "timeout_ms", i64(req.timeout_ms))
+	}
+	fmt_s := req.format if len(req.format) > 0 else "text"
+	cdp.jw_kv_string(&w, "format", fmt_s)
+	cdp.jw_end_object(&w)
+	if !cdp.jw_ok(&w) {
+		return "", .Alloc_Failed
+	}
+	return daemon_send_request(sock_path, token, "inspect", cdp.jw_string(&w), timeout_ms, allocator)
+}
+
+@(require_results)
+daemon_audit :: proc(
+	sock_path: string,
+	token: string,
+	req: Audit_Request,
+	timeout_ms: int,
+	allocator: mem.Allocator,
+) -> (string, Daemon_Error) {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 192 + len(req.selector) + len(req.checks), allocator) != .None {
+		return "", .Alloc_Failed
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	if len(req.selector) > 0 {
+		cdp.jw_kv_string(&w, "selector", req.selector)
+	}
+	if len(req.checks) > 0 {
+		cdp.jw_kv_string(&w, "checks", req.checks)
+	}
+	if req.max_issues > 0 {
+		cdp.jw_kv_int(&w, "max_issues", i64(req.max_issues))
+	}
+	if req.timeout_ms > 0 {
+		cdp.jw_kv_int(&w, "timeout_ms", i64(req.timeout_ms))
+	}
+	fmt_s := req.format if len(req.format) > 0 else "text"
+	cdp.jw_kv_string(&w, "format", fmt_s)
+	cdp.jw_end_object(&w)
+	if !cdp.jw_ok(&w) {
+		return "", .Alloc_Failed
+	}
+	return daemon_send_request(sock_path, token, "audit", cdp.jw_string(&w), timeout_ms, allocator)
+}
+
 // Spawn the current executable detached via `os.get_executable_path()` + double-fork + `setsid()` +
 // startup ready pipe (so parent shells NEVER hang AND detached daemons NEVER leak zombies!).
 // A-P0-15 + A-P1-4:

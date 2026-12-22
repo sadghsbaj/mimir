@@ -254,6 +254,7 @@ Session :: struct {
 	downloads_dir:              string,
 	consumed_download_guids:    map[string]struct{},
 	enabled_child_dom_sessions: map[string]struct{},
+	enabled_css_sessions:       map[string]struct{},
 	archived_console_entries:   [dynamic]Archived_Console_Entry,
 	archived_exceptions:        [dynamic]Archived_Exception_Entry,
 	archived_network_errors:    [dynamic]Archived_Network_Entry,
@@ -713,6 +714,31 @@ session_create :: proc(
 		return nil, .Alloc_Failed
 	}
 
+	enabled_css_sids, ec_err := make(map[string]struct{}, 8, allocator)
+	if ec_err != .None {
+		delete(enabled_dom_sids)
+		for k in consumed_guids {
+			delete(k, allocator)
+		}
+		delete(consumed_guids)
+		delete(downloads_dir, allocator)
+		for &tab in tabs {
+			tab_info_destroy(&tab, allocator)
+		}
+		delete(tabs)
+		delete(ref_tbl)
+		delete(ws_root, allocator)
+		delete(art_dir, allocator)
+		delete(testid_attr, allocator)
+		free(s, allocator)
+		close_target_raw(cdp_client, target_id, allocator)
+		dispose_browser_context_raw(cdp_client, browser_ctx_id, allocator)
+		delete(session_id, allocator)
+		delete(target_id, allocator)
+		delete(browser_ctx_id, allocator)
+		return nil, .Alloc_Failed
+	}
+
 	s^ = Session{
 		cdp                        = cdp_client,
 		browser_context_id         = browser_ctx_id,
@@ -728,6 +754,7 @@ session_create :: proc(
 		downloads_dir              = downloads_dir,
 		consumed_download_guids    = consumed_guids,
 		enabled_child_dom_sessions = enabled_dom_sids,
+		enabled_css_sessions       = enabled_css_sids,
 		testid_attr                = testid_attr,
 		ref_table                  = ref_tbl,
 		tabs                       = tabs,
@@ -877,6 +904,10 @@ session_close :: proc(s: ^Session) {
 		delete(k, alloc)
 	}
 	delete(s.enabled_child_dom_sessions)
+	for k in s.enabled_css_sessions {
+		delete(k, alloc)
+	}
+	delete(s.enabled_css_sessions)
 	for ac in s.archived_console_entries {
 		delete(ac.session_id, alloc)
 		delete(ac.entry.level, alloc)

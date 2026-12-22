@@ -1363,3 +1363,247 @@ ignore_network_urls = ["/favicon.ico"]
 	defer delete(mimir_dir, alloc)
 	testing.expect(t, !os.exists(mimir_dir), "custom [workspace].cache_dir must never create .mimir/")
 }
+
+@(test)
+test_browser_inspect_and_audit_help_validation_and_live_cli :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-inspect-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// 1. Help & flag validation (exit 0 / exit 2 with strict JSONL errors).
+	{
+		c := _hb_run_capture({"browser", "--help"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "inspect "))
+		testing.expect(t, strings.contains(c.stdout, "audit "))
+	}
+	{
+		c := _hb_run_capture({"browser", "inspect", "--help"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "--matched"))
+		testing.expect(t, strings.contains(c.stdout, "--vars"))
+	}
+	{
+		c := _hb_run_capture({"browser", "audit", "--help"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "--checks"))
+	}
+	{
+		c := _hb_run_capture({"browser", "inspect", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		_hb_expect_browser_error_jsonl(t, c.stdout, "USAGE_ERROR", "<selector>", alloc)
+	}
+	{
+		c := _hb_run_capture({"browser", "audit", "--checks", "bogus", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		_hb_expect_browser_error_jsonl(t, c.stdout, "USAGE_ERROR", "bogus", alloc)
+	}
+	{
+		c := _hb_run_capture({"browser", "inspect", "#x", "--session", "absent", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_hb_expect_browser_error_jsonl(t, c.stdout, "DAEMON_NOT_RUNNING", "not running", alloc)
+	}
+	{
+		c := _hb_run_capture({"browser", "audit", "--session", "absent", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		_hb_expect_browser_error_jsonl(t, c.stdout, "DAEMON_NOT_RUNNING", "not running", alloc)
+	}
+
+	// 2. Live Chrome daemon + CLI tests for `browser inspect`, `browser audit`, and `browser run expect style/no_overflow`.
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	CLI_Inspect_HTTP :: struct {
+		listener: net.TCP_Socket,
+		port:     int,
+		stop:     bool,
+	}
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+	hsrv := CLI_Inspect_HTTP{listener = listener, port = ep.port}
+	hth := thread.create(proc(th: ^thread.Thread) {
+		s := (^CLI_Inspect_HTTP)(th.data)
+		for !sync.atomic_load_explicit(&s.stop, .Acquire) {
+			sock, _, err := net.accept_tcp(s.listener)
+			if err != nil {
+				break
+			}
+			_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+			_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
+			buf: [1024]u8
+			n, rerr := net.recv_tcp(sock, buf[:])
+			if rerr == nil && n > 0 {
+				body := `<!doctype html><html><head><meta charset="utf-8"><style>
+					:root { --cli-brand: #2563eb; }
+					body { margin: 0; background: #fff; color: #111; font-family: sans-serif; }
+					.box { display: flex; gap: 10px; color: gray; }
+					#hero { color: rgb(17, 24, 39); padding: 6px 12px; }
+					#muted { color: #aaaaaa; font-size: 14px; }
+					#zero { width: 0; height: 0; padding: 0; border: 0; overflow: hidden; }
+				</style></head><body>
+					<div id="hero" class="box">CLI Hero</div>
+					<p id="muted">Muted low contrast</p>
+					<button id="zero" type="button"></button>
+				</body></html>`
+				hdr := fmt.aprintf(
+					"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+					len(body),
+					allocator = context.allocator,
+				)
+				_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+				_, _ = net.send_tcp(sock, transmute([]u8)body)
+				delete(hdr, context.allocator)
+			}
+			net.close(sock)
+		}
+	})
+	hth.data = &hsrv
+	thread.start(hth)
+	defer {
+		sync.atomic_store_explicit(&hsrv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = hsrv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(hth)
+		thread.destroy(hth)
+	}
+
+	d, init_detail, init_err := _browser_daemon_init(
+		_Browser_Daemon_Config{
+			workspace_root        = tmp_dir,
+			session_name          = "inspcli",
+			viewport              = "1280x720",
+			idle_timeout_s        = 60,
+			action_timeout_ms     = 5000,
+			navigation_timeout_ms = 10_000,
+			expect_timeout_ms     = 3000,
+			ready_pipe_fd         = -1,
+			browser_opts          = bproc.Chrome_Options{
+				browser_path = disc.path,
+				sandbox      = .Auto,
+				headed       = false,
+			},
+		},
+		alloc,
+	)
+	delete(init_detail, alloc)
+	testing.expect(t, init_err == .None && d != nil)
+	if init_err != .None || d == nil {
+		return
+	}
+	d_th := thread.create(_hb_daemon_thread_proc)
+	d_th.data = d
+	thread.start(d_th)
+	defer {
+		_browser_daemon_request_stop(d)
+		thread.join(d_th)
+		thread.destroy(d_th)
+		_browser_daemon_destroy(d)
+	}
+
+	url := fmt.aprintf("http://127.0.0.1:%d/", hsrv.port, allocator = alloc)
+	defer delete(url, alloc)
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "inspcli", "goto", url}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+	}
+
+	// 2a. `mimir browser inspect #hero --matched --vars --props display,gap,--cli-brand` (text)
+	{
+		c := _hb_run_capture(
+			{"browser", "inspect", "#hero", "--matched", "--vars", "--props", "display,gap,--cli-brand", "--session", "inspcli"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "target: <div#hero.box>"))
+		testing.expect(t, strings.contains(c.stdout, "display: flex"))
+		testing.expect(t, strings.contains(c.stdout, "--cli-brand: #2563eb"))
+		testing.expect(t, strings.contains(c.stdout, "[overridden: color]"))
+	}
+
+	// 2b. `mimir browser inspect #hero --matched --vars --json` (strict RFC 8259 JSONL!)
+	{
+		c := _hb_run_capture(
+			{"browser", "inspect", "#hero", "--matched", "--vars", "--session", "inspcli", "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		a: arena.Arena
+		testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil)
+		defer arena.destroy(&a)
+		trimmed := strings.trim_space(c.stdout)
+		sf := source.Source_File{text = trimmed}
+		pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+		testing.expect(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root)
+		testing.expect(t, strings.contains(trimmed, `"type":"browser_inspect"`))
+		testing.expect(t, strings.contains(trimmed, `"--cli-brand":"#2563eb"`))
+	}
+
+	// 2c. `mimir browser audit --checks contrast,zero_size` (text & --json!)
+	{
+		c := _hb_run_capture(
+			{"browser", "audit", "--checks", "contrast,zero_size", "--session", "inspcli"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "[contrast] p#muted:"))
+		testing.expect(t, strings.contains(c.stdout, "[zero_size] button#zero:"))
+	}
+	{
+		c := _hb_run_capture(
+			{"browser", "audit", "--checks", "contrast", "--session", "inspcli", "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		a: arena.Arena
+		testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil)
+		defer arena.destroy(&a)
+		trimmed := strings.trim_space(c.stdout)
+		sf := source.Source_File{text = trimmed}
+		pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+		testing.expect(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root)
+		testing.expect(t, strings.contains(trimmed, `"type":"browser_audit"`))
+		testing.expect(t, strings.contains(trimmed, `"p#muted"`))
+	}
+
+	// 2d. `mimir browser run expect style` & `mimir browser run expect no_overflow`!
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "inspcli", "expect", "style", "#hero", "display", "flex"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "PASS"))
+	}
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "inspcli", "expect", "no_overflow"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "PASS"))
+	}
+}

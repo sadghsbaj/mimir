@@ -280,6 +280,10 @@ _cmd_browser :: proc(
 		return _cmd_browser_snapshot(rest, io_ctx, allocator)
 	case "screenshot":
 		return _cmd_browser_screenshot(rest, io_ctx, allocator)
+	case "inspect":
+		return _cmd_browser_inspect(rest, io_ctx, allocator)
+	case "audit":
+		return _cmd_browser_audit(rest, io_ctx, allocator)
 	case "status":
 		return _cmd_browser_status(rest, io_ctx, allocator)
 	case "stop":
@@ -294,7 +298,7 @@ _cmd_browser :: proc(
 		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
 		delete(msg, allocator)
 	} else {
-		msg := fmt.aprintf("error: unknown subcommand '%s' for 'browser'; expected start|run|snapshot|screenshot|status|stop", sub, allocator = allocator)
+		msg := fmt.aprintf("error: unknown subcommand '%s' for 'browser'; expected start|run|snapshot|screenshot|inspect|audit|status|stop", sub, allocator = allocator)
 		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
 		delete(msg, allocator)
 	}
@@ -1524,6 +1528,460 @@ _cmd_browser_screenshot :: proc(
 	   _write_str(io_ctx.stdout, saved_path) != .None ||
 	   _write_str(io_ctx.stdout, "\n") != .None {
 		return .IO_Error
+	}
+	return .Ok
+}
+
+// =============================================================================
+// Subcommand: `mimir browser inspect <selector>`
+// =============================================================================
+
+@(private = "file", require_results)
+_cmd_browser_inspect :: proc(
+	args: []string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	session_name := "default"
+	selector := ""
+	props := ""
+	want_matched := false
+	want_vars := false
+	include_ua := false
+	timeout_ms := 0
+	explicit_cfg := ""
+	json_mode := _args_has_json_flag(args)
+	end_of_flags := false
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if !end_of_flags {
+			if arg == "--" {
+				end_of_flags = true
+				continue
+			}
+			if arg == "-h" || arg == "--help" {
+				err := _write_str(
+					io_ctx.stdout,
+					"usage: mimir browser inspect <selector> [flags]\n" +
+					"Inspect computed CSS styles, box model, overflow, matched cascade rules, and CSS variables.\n" +
+					"flags:\n" +
+					"  --props <preset|csv>   default|layout|box|type|colors|all or comma-separated CSS props (supports --*)\n" +
+					"  --matched              Include matched CSS rules with source locations & cascade overrides\n" +
+					"  --vars                 Include resolved CSS custom properties (--*)\n" +
+					"  --include-ua           Include user-agent stylesheet rules in --matched output\n" +
+					"  --session <name>       Named session (default: default)\n" +
+					"  --timeout-ms <N>       CDP / IPC timeout override in ms\n" +
+					"  --config <path>        Explicit path to mimir.toml\n" +
+					"  --json                 Output strict RFC 8259 JSONL\n" +
+					"  -h, --help             Show help\n",
+				)
+				return .IO_Error if err != .None else .Ok
+			}
+			if arg == "--matched" {
+				want_matched = true
+				continue
+			}
+			if arg == "--vars" {
+				want_vars = true
+				continue
+			}
+			if arg == "--include-ua" {
+				include_ua = true
+				continue
+			}
+			if arg == "--json" {
+				json_mode = true
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--props"); matched {
+				if !ok {
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--props' requires a preset or CSV property list", "", allocator)
+					return .Usage_Or_Config
+				}
+				props = val
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
+				if !ok {
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--session' requires a non-empty name", "", allocator)
+					return .Usage_Or_Config
+				}
+				session_name = val
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--timeout-ms"); matched {
+				if !ok {
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--timeout-ms' requires a positive integer", "", allocator)
+					return .Usage_Or_Config
+				}
+				v, pok := strconv.parse_int(val, 10)
+				if !pok || v <= 0 || v > config.MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS {
+					msg := fmt.aprintf("error: invalid '--timeout-ms' value '%s'", val, allocator = allocator)
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+					delete(msg, allocator)
+					return .Usage_Or_Config
+				}
+				timeout_ms = v
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
+				if !ok {
+					_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--config' requires a non-empty path", "", allocator)
+					return .Usage_Or_Config
+				}
+				explicit_cfg = val
+				continue
+			}
+			if len(arg) > 0 && arg[0] == '-' {
+				msg := fmt.aprintf("error: unexpected argument '%s' for 'browser inspect'", arg, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
+				return .Usage_Or_Config
+			}
+		}
+
+		if len(selector) > 0 {
+			msg := fmt.aprintf("error: unexpected extra positional argument '%s' for 'browser inspect'", arg, allocator = allocator)
+			_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+			delete(msg, allocator)
+			return .Usage_Or_Config
+		}
+		selector = arg
+	}
+
+	if len(strings.trim_space(selector)) == 0 {
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: 'browser inspect' requires a <selector> argument", "", allocator)
+		return .Usage_Or_Config
+	}
+
+	if len(props) > 0 {
+		plist, _, pok := driver.parse_inspect_props_spec(props, allocator)
+		for p in plist { delete(p, allocator) }
+		delete(plist, allocator)
+		if !pok {
+			msg := fmt.aprintf("error: invalid '--props' value '%s'", props, allocator = allocator)
+			_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+			delete(msg, allocator)
+			return .Usage_Or_Config
+		}
+	}
+
+	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
+	cfg, _, cfg_code := _load_browser_cli_config(explicit_cfg, start_dir, json_mode, session_name, io_ctx, allocator)
+	if cfg_code != .Ok {
+		return cfg_code
+	}
+	defer config.config_destroy(&cfg)
+
+	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
+	defer delete(sanitized_sess, allocator)
+
+	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
+	if !live {
+		msg := fmt.aprintf("error: browser daemon is not running for session '%s'; run 'mimir browser start' first", sanitized_sess, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "DAEMON_NOT_RUNNING", msg, sanitized_sess, allocator)
+		delete(msg, allocator)
+		return .Diag_Error
+	}
+	defer daemon.daemon_state_destroy(&st)
+
+	ipc_timeout := (timeout_ms + 5000) if timeout_ms > 0 else 15_000
+	resp, derr := daemon.daemon_inspect(
+		st.sock_path,
+		st.token,
+		daemon.Inspect_Request{
+			selector   = selector,
+			props      = props,
+			matched    = want_matched,
+			vars       = want_vars,
+			include_ua = include_ua,
+			timeout_ms = timeout_ms,
+			format     = "json" if json_mode else "text",
+		},
+		ipc_timeout,
+		allocator,
+	)
+	if derr != .None {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: browser daemon IPC failed", sanitized_sess, allocator)
+		return .IO_Error
+	}
+	defer delete(resp, allocator)
+
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte}) != nil {
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", sanitized_sess, allocator)
+		return .IO_Error
+	}
+	defer arena.destroy(&a)
+
+	sf := source.Source_File{text = resp}
+	pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+	if pr.has_errors || pr.doc == nil || !pr.doc.has_root {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: invalid JSON response from browser daemon", sanitized_sess, allocator)
+		return .IO_Error
+	}
+	root_obj, rok := json.value_object(&pr.doc.root)
+	if !rok {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: invalid JSON response from browser daemon", sanitized_sess, allocator)
+		return .IO_Error
+	}
+	ok_flag, _ := json.object_get_bool(root_obj, "ok")
+	if !ok_flag {
+		err_code, _ := json.object_get_string(root_obj, "code")
+		err_msg, _ := json.object_get_string(root_obj, "error")
+		_emit_browser_error(io_ctx, json_mode, err_code, err_msg, sanitized_sess, allocator)
+		return .Diag_Error
+	}
+	res_obj, res_ok := json.object_get_object(root_obj, "result")
+	if !res_ok {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: missing result from browser daemon", sanitized_sess, allocator)
+		return .IO_Error
+	}
+
+	if json_mode {
+		data_raw := "{}"
+		if dm, has_d := json.object_get(res_obj, "data"); has_d {
+			sp := dm.value.span
+			if int(sp.start) < int(sp.end) && int(sp.end) <= len(resp) {
+				data_raw = resp[sp.start:sp.end]
+			}
+		}
+		ow: cdp.JSON_Writer
+		if cdp.jw_init(&ow, len(data_raw) + 128, allocator) != .None {
+			return .IO_Error
+		}
+		defer cdp.jw_destroy(&ow)
+		cdp.jw_begin_object(&ow)
+		cdp.jw_kv_string(&ow, "type", "browser_inspect")
+		cdp.jw_kv_bool(&ow, "ok", true)
+		cdp.jw_kv_string(&ow, "session", sanitized_sess)
+		cdp.jw_kv_raw(&ow, "result", data_raw)
+		cdp.jw_end_object(&ow)
+		if _write_str(io_ctx.stdout, cdp.jw_string(&ow)) != .None || _write_str(io_ctx.stdout, "\n") != .None {
+			return .IO_Error
+		}
+		return .Ok
+	}
+
+	txt, _ := json.object_get_string(res_obj, "text")
+	if _write_str(io_ctx.stdout, txt) != .None {
+		return .IO_Error
+	}
+	if len(txt) > 0 && txt[len(txt) - 1] != '\n' {
+		if _write_str(io_ctx.stdout, "\n") != .None {
+			return .IO_Error
+		}
+	}
+	return .Ok
+}
+
+// =============================================================================
+// Subcommand: `mimir browser audit`
+// =============================================================================
+
+@(private = "file", require_results)
+_cmd_browser_audit :: proc(
+	args: []string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	session_name := "default"
+	selector := ""
+	checks := ""
+	timeout_ms := 0
+	explicit_cfg := ""
+	json_mode := _args_has_json_flag(args)
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "-h" || arg == "--help" {
+			err := _write_str(
+				io_ctx.stdout,
+				"usage: mimir browser audit [flags]\n" +
+				"Run a fast single-pass layout & contrast audit (overflow, zero_size, contrast, offscreen).\n" +
+				"flags:\n" +
+				"  --selector <sel>   Scope audit to subtree matched by locator\n" +
+				"  --checks <csv>     Subset of checks: overflow,zero_size,contrast,offscreen (default: all)\n" +
+				"  --session <name>   Named session (default: default)\n" +
+				"  --timeout-ms <N>   CDP / IPC timeout override in ms\n" +
+				"  --config <path>    Explicit path to mimir.toml\n" +
+				"  --json             Output strict RFC 8259 JSONL\n" +
+				"  -h, --help         Show help\n",
+			)
+			return .IO_Error if err != .None else .Ok
+		}
+		if arg == "--json" {
+			json_mode = true
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--selector"); matched {
+			if !ok {
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--selector' requires a non-empty locator", "", allocator)
+				return .Usage_Or_Config
+			}
+			selector = val
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--checks"); matched {
+			if !ok {
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--checks' requires a non-empty CSV list", "", allocator)
+				return .Usage_Or_Config
+			}
+			checks = val
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
+			if !ok {
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--session' requires a non-empty name", "", allocator)
+				return .Usage_Or_Config
+			}
+			session_name = val
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--timeout-ms"); matched {
+			if !ok {
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--timeout-ms' requires a positive integer", "", allocator)
+				return .Usage_Or_Config
+			}
+			v, pok := strconv.parse_int(val, 10)
+			if !pok || v <= 0 || v > config.MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS {
+				msg := fmt.aprintf("error: invalid '--timeout-ms' value '%s'", val, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
+				return .Usage_Or_Config
+			}
+			timeout_ms = v
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
+			if !ok {
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--config' requires a non-empty path", "", allocator)
+				return .Usage_Or_Config
+			}
+			explicit_cfg = val
+			continue
+		}
+		msg := fmt.aprintf("error: unexpected argument '%s' for 'browser audit'", arg, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+		delete(msg, allocator)
+		return .Usage_Or_Config
+	}
+
+	if len(checks) > 0 {
+		_, _, _, _, bad_tok, cok := driver.parse_audit_checks_csv(checks)
+		if !cok {
+			msg := fmt.aprintf("error: invalid '--checks' entry '%s' (expected overflow,zero_size,contrast,offscreen)", bad_tok, allocator = allocator)
+			_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+			delete(msg, allocator)
+			return .Usage_Or_Config
+		}
+	}
+
+	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
+	cfg, _, cfg_code := _load_browser_cli_config(explicit_cfg, start_dir, json_mode, session_name, io_ctx, allocator)
+	if cfg_code != .Ok {
+		return cfg_code
+	}
+	defer config.config_destroy(&cfg)
+
+	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
+	defer delete(sanitized_sess, allocator)
+
+	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
+	if !live {
+		msg := fmt.aprintf("error: browser daemon is not running for session '%s'; run 'mimir browser start' first", sanitized_sess, allocator = allocator)
+		_emit_browser_error(io_ctx, json_mode, "DAEMON_NOT_RUNNING", msg, sanitized_sess, allocator)
+		delete(msg, allocator)
+		return .Diag_Error
+	}
+	defer daemon.daemon_state_destroy(&st)
+
+	ipc_timeout := (timeout_ms + 5000) if timeout_ms > 0 else 15_000
+	resp, derr := daemon.daemon_audit(
+		st.sock_path,
+		st.token,
+		daemon.Audit_Request{
+			selector   = selector,
+			checks     = checks,
+			timeout_ms = timeout_ms,
+			format     = "json" if json_mode else "text",
+		},
+		ipc_timeout,
+		allocator,
+	)
+	if derr != .None {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: browser daemon IPC failed", sanitized_sess, allocator)
+		return .IO_Error
+	}
+	defer delete(resp, allocator)
+
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte}) != nil {
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", sanitized_sess, allocator)
+		return .IO_Error
+	}
+	defer arena.destroy(&a)
+
+	sf := source.Source_File{text = resp}
+	pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+	if pr.has_errors || pr.doc == nil || !pr.doc.has_root {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: invalid JSON response from browser daemon", sanitized_sess, allocator)
+		return .IO_Error
+	}
+	root_obj, rok := json.value_object(&pr.doc.root)
+	if !rok {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: invalid JSON response from browser daemon", sanitized_sess, allocator)
+		return .IO_Error
+	}
+	ok_flag, _ := json.object_get_bool(root_obj, "ok")
+	if !ok_flag {
+		err_code, _ := json.object_get_string(root_obj, "code")
+		err_msg, _ := json.object_get_string(root_obj, "error")
+		_emit_browser_error(io_ctx, json_mode, err_code, err_msg, sanitized_sess, allocator)
+		return .Diag_Error
+	}
+	res_obj, res_ok := json.object_get_object(root_obj, "result")
+	if !res_ok {
+		_emit_browser_error(io_ctx, json_mode, "IPC_ERROR", "error: missing result from browser daemon", sanitized_sess, allocator)
+		return .IO_Error
+	}
+
+	if json_mode {
+		total_i, _ := json.object_get_int(res_obj, "total_issues")
+		data_raw := "{}"
+		if dm, has_d := json.object_get(res_obj, "data"); has_d {
+			sp := dm.value.span
+			if int(sp.start) < int(sp.end) && int(sp.end) <= len(resp) {
+				data_raw = resp[sp.start:sp.end]
+			}
+		}
+		ow: cdp.JSON_Writer
+		if cdp.jw_init(&ow, len(data_raw) + 128, allocator) != .None {
+			return .IO_Error
+		}
+		defer cdp.jw_destroy(&ow)
+		cdp.jw_begin_object(&ow)
+		cdp.jw_kv_string(&ow, "type", "browser_audit")
+		cdp.jw_kv_bool(&ow, "ok", true)
+		cdp.jw_kv_string(&ow, "session", sanitized_sess)
+		cdp.jw_kv_int(&ow, "total_issues", total_i)
+		cdp.jw_kv_raw(&ow, "result", data_raw)
+		cdp.jw_end_object(&ow)
+		if _write_str(io_ctx.stdout, cdp.jw_string(&ow)) != .None || _write_str(io_ctx.stdout, "\n") != .None {
+			return .IO_Error
+		}
+		return .Ok
+	}
+
+	txt, _ := json.object_get_string(res_obj, "text")
+	if _write_str(io_ctx.stdout, txt) != .None {
+		return .IO_Error
+	}
+	if len(txt) > 0 && txt[len(txt) - 1] != '\n' {
+		if _write_str(io_ctx.stdout, "\n") != .None {
+			return .IO_Error
+		}
 	}
 	return .Ok
 }
@@ -2911,6 +3369,112 @@ _handle_daemon_client :: proc(d: ^_Browser_Daemon, client_fd: posix.FD) {
 		cdp.jw_end_object(&jw)
 		_ = daemon.ipc_write_line(client_fd, cdp.jw_string(&jw), 10_000)
 
+	case "inspect":
+		if !_daemon_check_browser_alive(d) {
+			_daemon_write_err(client_fd, driver.DIAG_X_CDP_FAILED, "Chrome exited unexpectedly; restart with 'mimir browser start'", d.allocator)
+			return
+		}
+		selector := ""
+		opts := driver.Inspect_Options{}
+		out_fmt := "text"
+		if p_obj, has_p := json.object_get_object(root_obj, "params"); has_p {
+			selector, _ = json.object_get_string(p_obj, "selector")
+			opts.props, _ = json.object_get_string(p_obj, "props")
+			opts.matched, _ = json.object_get_bool(p_obj, "matched")
+			opts.vars, _ = json.object_get_bool(p_obj, "vars")
+			opts.include_ua, _ = json.object_get_bool(p_obj, "include_ua")
+			if to_i, has_to := json.object_get_int(p_obj, "timeout_ms"); has_to && to_i > 0 {
+				opts.timeout_ms = int(to_i)
+			}
+			if fm, has_fm := json.object_get_string(p_obj, "format"); has_fm && len(fm) > 0 {
+				out_fmt = fm
+			}
+		}
+		if len(strings.trim_space(selector)) == 0 {
+			_daemon_write_err(client_fd, "INVALID_PARAMS", "missing 'selector'", d.allocator)
+			return
+		}
+		if out_fmt != "text" && out_fmt != "json" {
+			_daemon_write_err(client_fd, "INVALID_PARAMS", "invalid 'format' (expected text|json)", d.allocator)
+			return
+		}
+		ir, ierr := driver.inspect_element(d.session, selector, opts, d.allocator)
+		if ierr != .None {
+			detail := d.session.last_error_detail if len(d.session.last_error_detail) > 0 else "inspect failed"
+			_daemon_write_err(client_fd, driver.driver_error_code(ierr), detail, d.allocator)
+			return
+		}
+		defer driver.inspect_result_destroy(&ir)
+
+		cdp.jw_begin_object(&jw)
+		cdp.jw_kv_bool(&jw, "ok", true)
+		cdp.jw_key(&jw, "result")
+		cdp.jw_begin_object(&jw)
+		cdp.jw_kv_string(&jw, "format", out_fmt)
+		if out_fmt == "json" {
+			js := driver.format_inspect_json(&ir, d.allocator)
+			defer delete(js, d.allocator)
+			cdp.jw_kv_raw(&jw, "data", js)
+		} else {
+			txt := driver.format_inspect_text(&ir, d.allocator)
+			defer delete(txt, d.allocator)
+			cdp.jw_kv_string(&jw, "text", txt)
+		}
+		cdp.jw_end_object(&jw)
+		cdp.jw_end_object(&jw)
+		_ = daemon.ipc_write_line(client_fd, cdp.jw_string(&jw), 10_000)
+
+	case "audit":
+		if !_daemon_check_browser_alive(d) {
+			_daemon_write_err(client_fd, driver.DIAG_X_CDP_FAILED, "Chrome exited unexpectedly; restart with 'mimir browser start'", d.allocator)
+			return
+		}
+		opts := driver.Audit_Options{}
+		out_fmt := "text"
+		if p_obj, has_p := json.object_get_object(root_obj, "params"); has_p {
+			opts.selector, _ = json.object_get_string(p_obj, "selector")
+			opts.checks, _ = json.object_get_string(p_obj, "checks")
+			if mi, has_mi := json.object_get_int(p_obj, "max_issues"); has_mi && mi > 0 {
+				opts.max_issues = int(mi)
+			}
+			if to_i, has_to := json.object_get_int(p_obj, "timeout_ms"); has_to && to_i > 0 {
+				opts.timeout_ms = int(to_i)
+			}
+			if fm, has_fm := json.object_get_string(p_obj, "format"); has_fm && len(fm) > 0 {
+				out_fmt = fm
+			}
+		}
+		if out_fmt != "text" && out_fmt != "json" {
+			_daemon_write_err(client_fd, "INVALID_PARAMS", "invalid 'format' (expected text|json)", d.allocator)
+			return
+		}
+		ar, aerr := driver.audit_layout(d.session, opts, d.allocator)
+		if aerr != .None {
+			detail := d.session.last_error_detail if len(d.session.last_error_detail) > 0 else "audit failed"
+			_daemon_write_err(client_fd, driver.driver_error_code(aerr), detail, d.allocator)
+			return
+		}
+		defer driver.audit_result_destroy(&ar)
+
+		cdp.jw_begin_object(&jw)
+		cdp.jw_kv_bool(&jw, "ok", true)
+		cdp.jw_key(&jw, "result")
+		cdp.jw_begin_object(&jw)
+		cdp.jw_kv_string(&jw, "format", out_fmt)
+		cdp.jw_kv_int(&jw, "total_issues", i64(ar.total_issues))
+		if out_fmt == "json" {
+			js := driver.format_audit_json(&ar, d.allocator)
+			defer delete(js, d.allocator)
+			cdp.jw_kv_raw(&jw, "data", js)
+		} else {
+			txt := driver.format_audit_text(&ar, d.allocator)
+			defer delete(txt, d.allocator)
+			cdp.jw_kv_string(&jw, "text", txt)
+		}
+		cdp.jw_end_object(&jw)
+		cdp.jw_end_object(&jw)
+		_ = daemon.ipc_write_line(client_fd, cdp.jw_string(&jw), 10_000)
+
 	case "run_steps":
 		if !_daemon_check_browser_alive(d) {
 			_daemon_write_err(client_fd, driver.DIAG_X_CDP_FAILED, "Chrome exited unexpectedly; restart with 'mimir browser start'", d.allocator)
@@ -3926,6 +4490,26 @@ _build_shorthand_step_json :: proc(
 			if len(eargs) != 0 {
 				return "", fmt.aprintf("error: usage: mimir browser run expect %s", kind, allocator = allocator), false
 			}
+		case "style":
+			if len(eargs) != 3 {
+				return "", fmt.aprintf("error: usage: mimir browser run expect style <selector> <prop> <value>", allocator = allocator), false
+			}
+			cdp.jw_kv_string(&jw, "selector", eargs[0])
+			cdp.jw_kv_string(&jw, "prop", eargs[1])
+			cdp.jw_kv_string(&jw, "value", eargs[2])
+		case "no_overflow":
+			if len(eargs) == 1 {
+				if eargs[0] == "x" || eargs[0] == "y" || eargs[0] == "both" {
+					cdp.jw_kv_string(&jw, "axis", eargs[0])
+				} else {
+					cdp.jw_kv_string(&jw, "selector", eargs[0])
+				}
+			} else if len(eargs) == 2 {
+				cdp.jw_kv_string(&jw, "selector", eargs[0])
+				cdp.jw_kv_string(&jw, "axis", eargs[1])
+			} else if len(eargs) > 2 {
+				return "", fmt.aprintf("error: usage: mimir browser run expect no_overflow [selector] [x|y|both]", allocator = allocator), false
+			}
 		case:
 			return "", fmt.aprintf("error: unknown expect kind %q", kind, allocator = allocator), false
 		}
@@ -3986,6 +4570,10 @@ _expect_kind_to_str :: proc "contextless" (k: runner.Expect_Kind) -> string {
 		return "console_clean"
 	case .Network_Ok:
 		return "network_ok"
+	case .Style:
+		return "style"
+	case .No_Overflow:
+		return "no_overflow"
 	}
 	return ""
 }
@@ -4051,6 +4639,9 @@ _serialize_scenario_to_json :: proc(sc: ^runner.Scenario, allocator: mem.Allocat
 		if len(st.wait_until) > 0 { cdp.jw_kv_string(&jw, "wait_until", st.wait_until) }
 		if len(st.state) > 0 { cdp.jw_kv_string(&jw, "state", st.state) }
 		if len(st.attr) > 0 { cdp.jw_kv_string(&jw, "attr", st.attr) }
+		if len(st.prop) > 0 { cdp.jw_kv_string(&jw, "prop", st.prop) }
+		if len(st.contains) > 0 { cdp.jw_kv_string(&jw, "contains", st.contains) }
+		if len(st.axis) > 0 { cdp.jw_kv_string(&jw, "axis", st.axis) }
 		if st.has_prompt_text { cdp.jw_kv_string(&jw, "prompt_text", st.prompt_text) }
 		if len(st.scope) > 0 { cdp.jw_kv_string(&jw, "scope", st.scope) }
 		if len(st.method) > 0 { cdp.jw_kv_string(&jw, "method", st.method) }

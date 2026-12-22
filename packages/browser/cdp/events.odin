@@ -20,9 +20,16 @@ session_telemetry_create :: proc(allocator: mem.Allocator) -> ^Session_Telemetry
 		free(tel, allocator)
 		return nil
 	}
+	sheets, serr := make(map[string]Style_Sheet_Meta, 16, allocator)
+	if serr != .None {
+		delete(inflight)
+		free(tel, allocator)
+		return nil
+	}
 	tel.allocator = allocator
 	tel.ref_count = 1 // Initial reference held by `Client.sessions` map.
 	tel.inflight_requests = inflight
+	tel.style_sheets = sheets
 	tel.last_network_ns = time.tick_now()._nsec
 	tel.dialog_policy = .Auto_Dismiss
 	return tel
@@ -60,10 +67,64 @@ session_telemetry_destroy :: proc(tel: ^Session_Telemetry) {
 		delete(k, a)
 	}
 	delete(tel.inflight_requests)
+	for k, &v in tel.style_sheets {
+		delete(k, a)
+		style_sheet_meta_destroy(&v, a)
+	}
+	delete(tel.style_sheets)
 	if len(tel.next_dialog_prompt) > 0 {
 		delete(tel.next_dialog_prompt, a)
 	}
 	free(tel, a)
+}
+
+@(private = "file")
+clear_session_style_sheets :: proc(tel: ^Session_Telemetry) {
+	for k, &v in tel.style_sheets {
+		delete(k, tel.allocator)
+		style_sheet_meta_destroy(&v, tel.allocator)
+	}
+	clear(&tel.style_sheets)
+}
+
+// Thread-safe lookup of a stylesheet header tracked for `session_id` via `CSS.styleSheetAdded`.
+// Caller owns returned strings and MUST call `style_sheet_meta_destroy(&meta, allocator)`.
+@(require_results)
+session_stylesheet_lookup :: proc(
+	c: ^Client,
+	session_id: string,
+	style_sheet_id: string,
+	allocator: mem.Allocator,
+) -> (Style_Sheet_Meta, bool) {
+	if c == nil || len(style_sheet_id) == 0 {
+		return {}, false
+	}
+	tel := session_telemetry_acquire(c, session_id, false)
+	if tel == nil {
+		return {}, false
+	}
+	defer session_telemetry_release(c, tel)
+
+	sync.mutex_lock(&tel.mu)
+	defer sync.mutex_unlock(&tel.mu)
+
+	src, ok := tel.style_sheets[style_sheet_id]
+	if !ok {
+		return {}, false
+	}
+	id_c, _ := strings.clone(src.style_sheet_id, allocator)
+	url_c, _ := strings.clone(src.source_url, allocator)
+	org_c, _ := strings.clone(src.origin, allocator)
+	ttl_c, _ := strings.clone(src.title, allocator)
+	return Style_Sheet_Meta{
+		style_sheet_id = id_c,
+		source_url     = url_c,
+		origin         = org_c,
+		title          = ttl_c,
+		start_line     = src.start_line,
+		start_column   = src.start_column,
+		is_inline      = src.is_inline,
+	}, true
 }
 
 // Acquire a refcounted handle to `Session_Telemetry` (returns nil if session was already removed).
@@ -1103,22 +1164,136 @@ handle_cdp_event :: proc(
 		}
 
 	case "Page.frameNavigated":
+		is_main_frame := true
+		furl := ""
+		if params != nil {
+			if fobj, fok := json.object_get_object(params, "frame"); fok {
+				parent_id, has_parent := json.object_get_string(fobj, "parentId")
+				is_main_frame = !has_parent || len(parent_id) == 0
+				if is_main_frame {
+					furl, _ = json.object_get_string(fobj, "url")
+				}
+			}
+		}
 		if tel := session_telemetry_acquire(c, session_id); tel != nil {
 			defer session_telemetry_release(c, tel)
 			sync.mutex_lock(&tel.mu)
 			tel.frame_navigated_seq += 1
+			if is_main_frame {
+				clear_session_style_sheets(tel)
+			}
 			sync.mutex_unlock(&tel.mu)
 		}
-		if params != nil && len(session_id) > 0 {
-			if fobj, fok := json.object_get_object(params, "frame"); fok {
-				parent_id, has_parent := json.object_get_string(fobj, "parentId")
-				if !has_parent || len(parent_id) == 0 {
-					furl, uok := json.object_get_string(fobj, "url")
-					if uok && len(furl) > 0 {
-						update_child_frame_url_by_session(c, session_id, furl)
+		if is_main_frame && len(session_id) > 0 && len(furl) > 0 {
+			update_child_frame_url_by_session(c, session_id, furl)
+		}
+
+	case "CSS.styleSheetAdded":
+		if params == nil {
+			return
+		}
+		header, hok := json.object_get_object(params, "header")
+		if !hok {
+			return
+		}
+		ss_id, has_id := json.object_get_string(header, "styleSheetId")
+		if !has_id || len(ss_id) == 0 {
+			return
+		}
+		source_url, _ := json.object_get_string(header, "sourceURL")
+		origin, _ := json.object_get_string(header, "origin")
+		title, _ := json.object_get_string(header, "title")
+		start_line_f, _ := json.object_get_number(header, "startLine")
+		start_col_f, _ := json.object_get_number(header, "startColumn")
+		is_inline, _ := json.object_get_bool(header, "isInline")
+
+		tel := session_telemetry_acquire(c, session_id)
+		if tel == nil {
+			return
+		}
+		defer session_telemetry_release(c, tel)
+
+		sync.mutex_lock(&tel.mu)
+		defer sync.mutex_unlock(&tel.mu)
+
+		if prev, exists := &tel.style_sheets[ss_id]; exists {
+			delete(prev.source_url, tel.allocator)
+			delete(prev.origin, tel.allocator)
+			delete(prev.title, tel.allocator)
+			prev.source_url, _ = strings.clone(source_url, tel.allocator)
+			prev.origin, _ = strings.clone(origin, tel.allocator)
+			prev.title, _ = strings.clone(title, tel.allocator)
+			prev.start_line = i64(start_line_f)
+			prev.start_column = i64(start_col_f)
+			prev.is_inline = is_inline
+		} else {
+			if len(tel.style_sheets) >= STYLESHEET_MAP_CAP {
+				evict_k := ""
+				evict_found := false
+				for k in tel.style_sheets {
+					evict_k = k
+					evict_found = true
+					break
+				}
+				if evict_found {
+					if old, ok := tel.style_sheets[evict_k]; ok {
+						old_mut := old
+						delete_key(&tel.style_sheets, evict_k)
+						delete(evict_k, tel.allocator)
+						style_sheet_meta_destroy(&old_mut, tel.allocator)
 					}
 				}
 			}
+			k_c, kerr := strings.clone(ss_id, tel.allocator)
+			if kerr == .None {
+				id_c, _ := strings.clone(ss_id, tel.allocator)
+				url_c, _ := strings.clone(source_url, tel.allocator)
+				org_c, _ := strings.clone(origin, tel.allocator)
+				ttl_c, _ := strings.clone(title, tel.allocator)
+				tel.style_sheets[k_c] = Style_Sheet_Meta{
+					style_sheet_id = id_c,
+					source_url     = url_c,
+					origin         = org_c,
+					title          = ttl_c,
+					start_line     = i64(start_line_f),
+					start_column   = i64(start_col_f),
+					is_inline      = is_inline,
+				}
+			}
+		}
+
+	case "CSS.styleSheetRemoved":
+		if params == nil {
+			return
+		}
+		ss_id, has_id := json.object_get_string(params, "styleSheetId")
+		if !has_id || len(ss_id) == 0 {
+			return
+		}
+		tel := session_telemetry_acquire(c, session_id, false)
+		if tel == nil {
+			return
+		}
+		defer session_telemetry_release(c, tel)
+
+		sync.mutex_lock(&tel.mu)
+		defer sync.mutex_unlock(&tel.mu)
+
+		found_k := ""
+		found := false
+		old_meta: Style_Sheet_Meta
+		for k, v in tel.style_sheets {
+			if k == ss_id {
+				found_k = k
+				old_meta = v
+				found = true
+				break
+			}
+		}
+		if found {
+			delete_key(&tel.style_sheets, found_k)
+			delete(found_k, tel.allocator)
+			style_sheet_meta_destroy(&old_meta, tel.allocator)
 		}
 
 	case "Browser.downloadWillBegin":
