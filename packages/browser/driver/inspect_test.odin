@@ -1251,3 +1251,132 @@ test_live_chrome_audit_color4_mobile_a11y_cascade_and_hardening :: proc(t: ^test
 		testing.expect(t, strings.contains(txt, "DOM walk truncated at node cap"))
 	}
 }
+
+@(test)
+test_parse_inspect_props_combined_presets_and_dedup :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Combined presets `layout,box` expand both presets and deduplicate overlap (`box-sizing`, `width`, `height`).
+	{
+		props, is_all, ok := parse_inspect_props_spec("layout,box", alloc)
+		defer {
+			for p in props { delete(p, alloc) }
+			delete(props, alloc)
+		}
+		testing.expect(t, ok && !is_all)
+		expected_len := len(INSPECT_PROPS_LAYOUT) + len(INSPECT_PROPS_BOX) - 3 // box-sizing, width, height overlap
+		testing.expect_value(t, len(props), expected_len)
+		has_display := false
+		has_margin_top := false
+		width_count := 0
+		for p in props {
+			if p == "display" { has_display = true }
+			if p == "margin-top" { has_margin_top = true }
+			if p == "width" { width_count += 1 }
+			testing.expect(t, p != "layout" && p != "box")
+		}
+		testing.expect(t, has_display && has_margin_top && width_count == 1)
+	}
+
+	// 2. Preset + literal properties (`layout,z-index,--accent`) deduplicates `z-index` and appends `--accent`.
+	{
+		props, is_all, ok := parse_inspect_props_spec("layout, z-index, --accent, --accent", alloc)
+		defer {
+			for p in props { delete(p, alloc) }
+			delete(props, alloc)
+		}
+		testing.expect(t, ok && !is_all)
+		testing.expect_value(t, len(props), len(INSPECT_PROPS_LAYOUT) + 1)
+		testing.expect_value(t, props[len(props) - 1], "--accent")
+	}
+
+	// 3. `layout,all` resolves to `is_all = true`; invalid empty/whitespace token still fails!
+	{
+		props, is_all, ok := parse_inspect_props_spec("layout,all", alloc)
+		testing.expect(t, ok && is_all && props == nil)
+
+		_, _, ok_bad1 := parse_inspect_props_spec("layout, ", alloc)
+		testing.expect(t, !ok_bad1)
+		_, _, ok_bad2 := parse_inspect_props_spec("all, bad prop", alloc)
+		testing.expect(t, !ok_bad2)
+	}
+}
+
+@(test)
+test_live_chrome_audit_skips_disabled_controls_for_contrast_wcag_1_4_3 :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	br, detail, berr := browser_launch(
+		bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto, startup_timeout_ms = 15_000},
+		alloc,
+	)
+	delete(detail, alloc)
+	testing.expect_value(t, berr, Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	defer browser_close(br)
+
+	sess, serr := session_create(
+		br.cdp,
+		Session_Options{viewport_width = 1024, viewport_height = 720, default_timeout_ms = 8000},
+		alloc,
+	)
+	testing.expect_value(t, serr, Driver_Error.None)
+	defer session_close(sess)
+
+	page := `data:text/html;charset=utf-8,` +
+		`<!doctype html><html><body style="margin:0;background:rgb(255,255,255);color:rgb(17,17,17);font-family:sans-serif;">` +
+		`<button id="dis-native" disabled style="background:rgb(24,24,27);color:rgb(255,255,255);opacity:0.4;padding:8px 16px;">Disabled Submit</button>` +
+		`<button id="dis-nested" disabled style="background:rgb(24,24,27);color:rgb(255,255,255);opacity:0.4;padding:8px 16px;"><span id="dis-span">Nested Label</span></button>` +
+		`<button id="dis-aria" aria-disabled="true" style="background:rgb(24,24,27);color:rgb(255,255,255);opacity:0.4;padding:8px 16px;">Aria Disabled</button>` +
+		`<fieldset disabled><button id="dis-fs-btn" style="background:rgb(24,24,27);color:rgb(255,255,255);opacity:0.4;padding:8px 16px;">Fieldset Disabled</button></fieldset>` +
+		`<button id="active-low" style="background:rgb(255,255,255);color:rgb(170,170,170);padding:8px 16px;">Active Low Contrast</button>` +
+		`<button id="dis-zero" disabled style="width:0;height:0;padding:0;border:0;overflow:hidden;"></button>` +
+		`</body></html>`
+
+	testing.expect_value(t, goto(sess, page, .Load, 10_000), Driver_Error.None)
+
+	// 1. Contrast audit MUST skip all 4 disabled controls (WCAG 2.1 SC 1.4.3) and STILL catch active low-contrast button!
+	{
+		ar, aerr := audit_layout(sess, Audit_Options{checks = "contrast"}, alloc)
+		defer audit_result_destroy(&ar)
+		testing.expect_value(t, aerr, Driver_Error.None)
+		testing.expect_value(t, len(ar.issues), 1)
+		if len(ar.issues) == 1 {
+			testing.expect_value(t, ar.issues[0].selector, "button#active-low")
+		}
+	}
+
+	// 2. Non-contrast layout checks (zero_size) MUST still inspect disabled controls!
+	{
+		ar, aerr := audit_layout(sess, Audit_Options{checks = "zero_size"}, alloc)
+		defer audit_result_destroy(&ar)
+		testing.expect_value(t, aerr, Driver_Error.None)
+		testing.expect_value(t, len(ar.issues), 1)
+		if len(ar.issues) == 1 {
+			testing.expect_value(t, ar.issues[0].selector, "button#dis-zero")
+		}
+	}
+
+	// 3. Live `inspect_element` with combined presets `layout,box,--brand` returns real CSS properties (never literal `layout` or `box`)!
+	{
+		ir, ierr := inspect_element(sess, "#active-low", Inspect_Options{props = "layout,box"}, alloc)
+		defer inspect_result_destroy(&ir)
+		testing.expect_value(t, ierr, Driver_Error.None)
+		saw_display := false
+		saw_padding_top := false
+		for p in ir.computed {
+			if p.name == "display" { saw_display = true }
+			if p.name == "padding-top" && p.value == "8px" { saw_padding_top = true }
+			testing.expect(t, p.name != "layout" && p.name != "box")
+		}
+		testing.expect(t, saw_display && saw_padding_top)
+	}
+}

@@ -279,38 +279,57 @@ INSPECT_PROPS_COLORS := [?]string{
 	"opacity",
 }
 
+@(private = "file", require_results)
+preset_props_for_token :: proc(tok: string) -> ([]string, bool) {
+	if strings.equal_fold(tok, "default") {
+		return INSPECT_PROPS_DEFAULT[:], true
+	}
+	if strings.equal_fold(tok, "layout") {
+		return INSPECT_PROPS_LAYOUT[:], true
+	}
+	if strings.equal_fold(tok, "box") {
+		return INSPECT_PROPS_BOX[:], true
+	}
+	if strings.equal_fold(tok, "type") {
+		return INSPECT_PROPS_TYPE[:], true
+	}
+	if strings.equal_fold(tok, "colors") {
+		return INSPECT_PROPS_COLORS[:], true
+	}
+	return nil, false
+}
+
 @(require_results)
 parse_inspect_props_spec :: proc(
 	spec: string,
 	allocator: mem.Allocator,
 ) -> (props: []string, is_all: bool, ok: bool) {
 	trimmed := strings.trim_space(spec)
-	if len(trimmed) == 0 || trimmed == "default" {
+	if len(trimmed) == 0 || strings.equal_fold(trimmed, "default") {
 		return clone_str_slice(INSPECT_PROPS_DEFAULT[:], allocator)
 	}
-	if trimmed == "layout" {
-		return clone_str_slice(INSPECT_PROPS_LAYOUT[:], allocator)
-	}
-	if trimmed == "box" {
-		return clone_str_slice(INSPECT_PROPS_BOX[:], allocator)
-	}
-	if trimmed == "type" {
-		return clone_str_slice(INSPECT_PROPS_TYPE[:], allocator)
-	}
-	if trimmed == "colors" {
-		return clone_str_slice(INSPECT_PROPS_COLORS[:], allocator)
-	}
-	if trimmed == "all" {
+	if strings.equal_fold(trimmed, "all") {
 		return nil, true, true
+	}
+	if preset, is_preset := preset_props_for_token(trimmed); is_preset {
+		return clone_str_slice(preset, allocator)
 	}
 
 	parts := strings.split(trimmed, ",", allocator)
 	defer delete(parts, allocator)
 
-	out, merr := make([dynamic]string, 0, len(parts), allocator)
+	out, merr := make([dynamic]string, 0, len(parts) * 4, allocator)
 	if merr != .None {
 		return nil, false, false
 	}
+	seen, serr := make(map[string]struct{}, len(parts) * 4, allocator)
+	if serr != .None {
+		delete(out)
+		return nil, false, false
+	}
+	defer delete(seen)
+
+	want_all := false
 	for raw_p in parts {
 		p := strings.trim_space(raw_p)
 		if len(p) == 0 {
@@ -326,13 +345,48 @@ parse_inspect_props_spec :: proc(
 				return nil, false, false
 			}
 		}
+		if strings.equal_fold(p, "all") {
+			want_all = true
+			continue
+		}
+		if preset, is_preset := preset_props_for_token(p); is_preset {
+			if want_all {
+				continue
+			}
+			for pp in preset {
+				if _, dup := seen[pp]; dup {
+					continue
+				}
+				pc, cerr := strings.clone(pp, allocator)
+				if cerr != .None {
+					for s in out { delete(s, allocator) }
+					delete(out)
+					return nil, false, false
+				}
+				seen[pc] = {}
+				_, _ = append(&out, pc)
+			}
+			continue
+		}
+		if want_all {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
 		pc, cerr := strings.clone(p, allocator)
 		if cerr != .None {
 			for s in out { delete(s, allocator) }
 			delete(out)
 			return nil, false, false
 		}
+		seen[pc] = {}
 		_, _ = append(&out, pc)
+	}
+	if want_all {
+		for s in out { delete(s, allocator) }
+		delete(out)
+		return nil, true, true
 	}
 	if len(out) == 0 {
 		delete(out)
@@ -1268,6 +1322,27 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
     return hidden;
   };
 
+  // WCAG 2.1 SC 1.4.3 explicitly exempts inactive/disabled UI components (:disabled,
+  // aria-disabled="true", and descendants inside <fieldset disabled> or disabled buttons).
+  var disabledCache = new WeakMap();
+  var isDisabledOrAncestor = function(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var cached = disabledCache.get(el);
+    if (cached !== undefined) return cached;
+    var dis = false;
+    if (el.getAttribute && el.getAttribute("aria-disabled") === "true") {
+      dis = true;
+    } else {
+      try { dis = el.matches(":disabled"); } catch (_) {}
+    }
+    if (!dis) {
+      var p = nextParent(el);
+      if (p) dis = isDisabledOrAncestor(p);
+    }
+    disabledCache.set(el, dis);
+    return dis;
+  };
+
   var compactSelector = function(el) {
     if (!el || !el.tagName) return "";
     var tag = el.tagName.toLowerCase();
@@ -1648,8 +1723,9 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
       }
     }
 
-    // 5. WCAG 2.1 contrast on visible leaf text-bearing elements (Shadow DOM + exact ancestor opacity!).
-    if (wantContrast && r.width > 0 && r.height > 0) {
+    // 5. WCAG 2.1 contrast on visible leaf text-bearing elements (Shadow DOM + exact ancestor opacity;
+    //    skips inactive/disabled UI components per WCAG 2.1 SC 1.4.3).
+    if (wantContrast && r.width > 0 && r.height > 0 && !isDisabledOrAncestor(el)) {
       var sample = "";
       for (var ni = 0; ni < el.childNodes.length; ni++) {
         var cn = el.childNodes[ni];
