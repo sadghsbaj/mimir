@@ -37,6 +37,7 @@ Command_Id :: enum u8 {
 	Refactor,
 	Test,
 	Browser,
+	Perf,
 	Config,
 	Validate,
 	Init,
@@ -57,7 +58,7 @@ Command_Meta :: struct {
 
 // Single source of truth for registered CLI commands (read-only, zero mutable globals).
 @(rodata)
-REGISTERED_COMMANDS := [15]Command_Meta{
+REGISTERED_COMMANDS := [16]Command_Meta{
 	{
 		id      = .Check,
 		name    = "check",
@@ -209,6 +210,26 @@ REGISTERED_COMMANDS := [15]Command_Meta{
 			"  -h, --help          Show help (also 'mimir browser <subcommand> --help')\n",
 	},
 	{
+		id      = .Perf,
+		name    = "perf",
+		summary = "Profile JS/TS CPU, allocations, leaks, Web Vitals, and SQLite baselines",
+		usage   = "mimir perf [run] [targets...] [--save <name>] [--compare <name>] [--fail-on-regression] [--fail-on-leak] [--json]\n       mimir perf e2e [scenario.e2e.toml] [--url <url>] [--runs <N>] [--cpu] [--leak] [--save <name>] [--compare <name>] [--json]\n       mimir perf <list|delete> [name] [--json]",
+		details = "subcommands:\n" +
+			"  run [targets...]    Profile Node JS/TS targets (file.ts#export or *.bench.ts/*.perf.ts) [default]\n" +
+			"  e2e [scenario]      Profile browser Web Vitals, layout/style metrics, JS CPU (--cpu), and DOM/heap leaks (--leak)\n" +
+			"  list                List saved SQLite performance baselines\n" +
+			"  delete <name>       Delete a saved SQLite performance baseline\n" +
+			"shared flags:\n" +
+			"  --save <name>          Persist baseline + raw samples in <cache_dir>/perf/perf.v1.sqlite\n" +
+			"  --compare <name>       Compare against baseline via tie-corrected Mann-Whitney U\n" +
+			"  --threshold <pct>      Min delta % for FASTER/SLOWER verdict (default: 5.0)\n" +
+			"  --fail-on-regression   Exit 1 on statistically significant regression (X19206)\n" +
+			"  --fail-on-leak         Exit 1 on detected heap/DOM/listener leak suspect (X19205)\n" +
+			"  --config <path>        Explicit path to mimir.toml\n" +
+			"  --json                 Output strict RFC 8259 JSONL\n" +
+			"  -h, --help             Show help (also 'mimir perf <subcommand> --help')\n",
+	},
+	{
 		id      = .Config,
 		name    = "config",
 		summary = "Inspect, diff, and safely sync mimir.toml with canonical template",
@@ -338,7 +359,7 @@ _is_streaming_command :: proc "contextless" (args: []string) -> bool {
 	if len(args) == 0 {
 		return false
 	}
-	return args[0] == "test" || args[0] == "browser"
+	return args[0] == "test" || args[0] == "browser" || args[0] == "perf"
 }
 
 // Run the Mimir CLI against OS process stdout/stderr and current working directory.
@@ -434,6 +455,8 @@ _dispatch_command :: proc(
 		return _cmd_test(args, io_ctx, allocator)
 	case .Browser:
 		return _cmd_browser(args, io_ctx, allocator)
+	case .Perf:
+		return _cmd_perf(args, io_ctx, allocator)
 	case .Config:
 		return _cmd_config(args, io_ctx, allocator)
 	case .Validate:

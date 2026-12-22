@@ -1441,3 +1441,34 @@ run_scenario :: proc(
 		allocator          = allocator,
 	}, .None if passed else .Step_Failed
 }
+
+// Execute a single parsed E2E step against an active browser session.
+// Thin public wrapper over `exec_single_step` for downstream profiling and tooling packages.
+@(require_results)
+exec_step :: proc(
+	s: ^driver.Session,
+	st: ^Step,
+	base_url: string,
+	run_dir: string,
+	action_timeout_ms: int,
+	navigation_timeout_ms: int,
+	expect_timeout_ms: int,
+	capture_failure_screenshot: bool,
+	ignore_console_errors: []string,
+	ignore_network_urls: []string,
+	allocator: mem.Allocator,
+) -> Step_Result {
+	return exec_single_step(
+		s,
+		st,
+		base_url,
+		run_dir,
+		action_timeout_ms,
+		navigation_timeout_ms,
+		expect_timeout_ms,
+		capture_failure_screenshot,
+		ignore_console_errors,
+		ignore_network_urls,
+		allocator,
+	)
+}
