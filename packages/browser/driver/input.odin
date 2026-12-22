@@ -1041,13 +1041,27 @@ confine_path_to_workspace :: proc(
 		return rp, .None
 	}
 
-	// Target doesn't exist yet: walk up to deepest existing ancestor and verify its realpath
-	// does NOT escape `canon_root` via an intermediate symlink directory!
+	// Target doesn't exist yet: walk up to deepest existing ancestor and verify neither a
+	// dangling intermediate symlink nor an existing ancestor realpath escapes `canon_root`!
 	probe := lex_cand
 	for len(probe) > 1 {
 		parent := filepath.dir(probe)
 		if parent == probe || len(parent) == 0 {
 			break
+		}
+		if is_symlink_lstat(parent, allocator) {
+			if rp, ok := resolve_realpath_if_exists(parent, allocator); ok {
+				within := is_path_within_root(rp, canon_root)
+				delete(rp, allocator)
+				if !within {
+					delete(lex_cand, allocator)
+					return "", .Path_Escape
+				}
+				break
+			}
+			// Dangling intermediate symlink -> fail closed!
+			delete(lex_cand, allocator)
+			return "", .Path_Escape
 		}
 		if rp, ok := resolve_realpath_if_exists(parent, allocator); ok {
 			// Ensure parent realpath is strictly inside canon_root (or if root itself doesn't exist, matches lexical).

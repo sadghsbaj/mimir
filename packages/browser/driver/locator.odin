@@ -499,8 +499,11 @@ parse_locator :: proc(raw: string, allocator: mem.Allocator) -> (Locator, Driver
 }
 
 // Serialize parsed locator segments as pure JSON data (zero JS injection).
-locator_to_json :: proc(loc: ^Locator, w: ^cdp.JSON_Writer) {
+locator_to_json :: proc(loc: ^Locator, w: ^cdp.JSON_Writer, testid_attr: string = "") {
 	cdp.jw_begin_object(w)
+	if len(testid_attr) > 0 {
+		cdp.jw_kv_string(w, "testid_attr", testid_attr)
+	}
 	cdp.jw_key(w, "segments")
 	cdp.jw_begin_array(w)
 	for seg in loc.segments {
@@ -646,7 +649,7 @@ locator_count :: proc(
 		return {}, .Alloc_Failed
 	}
 	defer cdp.jw_destroy(&sw)
-	locator_to_json(&loc, &sw)
+	locator_to_json(&loc, &sw, s.testid_attr)
 
 	expr := fmt.aprintf("(%s)(%s, false)", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), allocator = allocator)
 	defer delete(expr, allocator)
@@ -837,7 +840,7 @@ resolve_locator_object :: proc(
 		return "", 0, .Alloc_Failed
 	}
 	defer cdp.jw_destroy(&sw)
-	locator_to_json(&loc, &sw)
+	locator_to_json(&loc, &sw, s.testid_attr)
 
 	expr := fmt.aprintf("(%s)(%s, true)", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), allocator = allocator)
 	defer delete(expr, allocator)

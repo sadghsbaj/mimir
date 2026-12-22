@@ -11,15 +11,19 @@ import driver "mimir_browser:driver"
 import bproc "mimir_browser:proc"
 
 Run_Options :: struct {
-	workspace_root:          string,
-	artifacts_root_override: string,
-	base_url_override:       string,
-	browser_opts:            bproc.Chrome_Options,
-	existing_browser:        ^driver.Browser,
-	default_timeout_ms:      int,
-	max_runs:                int,
-	fail_on_console_error:   bool,
-	fail_on_network_error:   bool,
+	workspace_root:                string,
+	artifacts_root_override:       string,
+	base_url_override:             string,
+	browser_opts:                  bproc.Chrome_Options,
+	existing_browser:              ^driver.Browser,
+	default_timeout_ms:            int,
+	navigation_timeout_ms:         int,
+	expect_timeout_ms:             int,
+	testid_attr:                   string,
+	max_runs:                      int,
+	fail_on_console_error:         bool,
+	fail_on_network_error:         bool,
+	disable_screenshot_on_failure: bool,
 }
 
 Step_Result :: struct {
@@ -191,7 +195,6 @@ is_hard_expect_error :: proc "contextless" (err: driver.Driver_Error) -> bool {
 	return false
 }
 
-@(private = "file")
 check_expect_once :: proc(
 	s: ^driver.Session,
 	st: ^Step,
@@ -458,7 +461,6 @@ check_expect_once :: proc(
 	return false, .None, ""
 }
 
-@(private = "file")
 exec_expect_auto_retry :: proc(
 	s: ^driver.Session,
 	st: ^Step,
@@ -494,7 +496,19 @@ exec_expect_auto_retry :: proc(
 		delete(last_detail, allocator)
 		last_detail = msg
 		if len(last_detail) == 0 && st.negate {
-			last_detail = fmt.aprintf("negated assertion remained true for %q", st.selector, allocator = allocator)
+			target_desc := st.selector
+			if len(target_desc) == 0 {
+				if len(st.url) > 0 {
+					target_desc = st.url
+				} else if len(st.expr) > 0 {
+					target_desc = st.expr
+				} else if len(st.text) > 0 {
+					target_desc = st.text
+				} else {
+					target_desc = st.action_raw
+				}
+			}
+			last_detail = fmt.aprintf("negated assertion remained true for %q", target_desc, allocator = allocator)
 		}
 		if time.tick_now()._nsec >= deadline._nsec {
 			code := DIAG_X_EXPECT_FAILED
@@ -515,7 +529,10 @@ exec_single_step :: proc(
 	st: ^Step,
 	base_url: string,
 	run_dir: string,
-	default_timeout_ms: int,
+	action_timeout_ms: int,
+	navigation_timeout_ms: int,
+	expect_timeout_ms: int,
+	capture_failure_screenshot: bool,
 	allocator: mem.Allocator,
 ) -> Step_Result {
 	// B-P1-7: Clear stale error detail from any previous step before starting!
@@ -527,7 +544,14 @@ exec_single_step :: proc(
 		action = clone_opt(step_kind_name(st.kind), allocator),
 		name   = clone_opt(st.name, allocator),
 	}
-	timeout := st.timeout_ms if st.timeout_ms > 0 else default_timeout_ms
+	default_for_kind := action_timeout_ms
+	#partial switch st.kind {
+	case .Goto, .Reload, .Back, .Forward:
+		default_for_kind = navigation_timeout_ms
+	case .Expect:
+		default_for_kind = expect_timeout_ms
+	}
+	timeout := st.timeout_ms if st.timeout_ms > 0 else default_for_kind
 
 	derr := driver.Driver_Error.None
 	custom_code := ""
@@ -764,13 +788,15 @@ exec_single_step :: proc(
 			s.default_timeout_ms = 2000
 			defer s.default_timeout_ms = saved_timeout
 
-			f_png_name := fmt.aprintf("failure-step-%02d.png", st.index + 1, allocator = allocator)
-			defer delete(f_png_name, allocator)
-			if f_png, ferr := resolve_artifact_path(run_dir, "", f_png_name, allocator); ferr == .None {
-				if driver.screenshot(s, f_png) == .None {
-					res.failure_screenshot = f_png
-				} else {
-					delete(f_png, allocator)
+			if capture_failure_screenshot {
+				f_png_name := fmt.aprintf("failure-step-%02d.png", st.index + 1, allocator = allocator)
+				defer delete(f_png_name, allocator)
+				if f_png, ferr := resolve_artifact_path(run_dir, "", f_png_name, allocator); ferr == .None {
+					if driver.screenshot(s, f_png) == .None {
+						res.failure_screenshot = f_png
+					} else {
+						delete(f_png, allocator)
+					}
 				}
 			}
 
@@ -836,7 +862,9 @@ run_scenario :: proc(
 		driver.browser_close(br)
 	}
 
-	def_to := opts.default_timeout_ms if opts.default_timeout_ms > 0 else (sc.timeout_ms if sc.timeout_ms > 0 else 10_000)
+	def_action_to := opts.default_timeout_ms if opts.default_timeout_ms > 0 else (sc.timeout_ms if sc.timeout_ms > 0 else 10_000)
+	def_nav_to := opts.navigation_timeout_ms if opts.navigation_timeout_ms > 0 else def_action_to
+	def_expect_to := opts.expect_timeout_ms if opts.expect_timeout_ms > 0 else def_action_to
 	vw, vh := 1280, 720
 	dpr := 1.0
 	mob := false
@@ -856,11 +884,12 @@ run_scenario :: proc(
 			viewport_height     = vh,
 			device_scale_factor = dpr,
 			mobile              = mob,
-			default_timeout_ms  = def_to,
+			default_timeout_ms  = def_action_to,
 			workspace_root      = opts.workspace_root,
 			artifacts_dir       = run_dir,
 			color_scheme        = sc.color_scheme,
 			reduced_motion      = sc.reduced_motion,
+			testid_attr         = opts.testid_attr,
 		},
 		allocator,
 	)
@@ -893,7 +922,17 @@ run_scenario :: proc(
 	failed_step := -1
 
 	for &st in sc.steps {
-		sr := exec_single_step(sess, &st, base_url, run_dir, def_to, allocator)
+		sr := exec_single_step(
+			sess,
+			&st,
+			base_url,
+			run_dir,
+			def_action_to,
+			def_nav_to,
+			def_expect_to,
+			!opts.disable_screenshot_on_failure,
+			allocator,
+		)
 		_, _ = append(&step_results, sr)
 		if sr.ok {
 			passed_steps += 1

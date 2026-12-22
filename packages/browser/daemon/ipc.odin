@@ -70,7 +70,6 @@ ignore_sigpipe :: proc() {
 	_ = posix.sigignore(.SIGPIPE)
 }
 
-@(private)
 set_socket_nosigpipe :: proc(fd: posix.FD) {
 	when ODIN_OS == .Darwin {
 		if fd >= 0 {
@@ -83,7 +82,6 @@ set_socket_nosigpipe :: proc(fd: posix.FD) {
 	}
 }
 
-@(private)
 create_cloexec_pipe :: proc(nonblock: bool = false) -> (fds: [2]posix.FD, ok: bool) {
 	fds = {-1, -1}
 	when ODIN_OS == .Linux {
@@ -135,7 +133,11 @@ verify_token_constant_time :: proc(expected, provided: string) -> bool {
 	return crypto.compare_constant_time(transmute([]u8)expected, transmute([]u8)provided) == 1
 }
 
-// A-P1-5: Sanitize session name and cap strictly at <= 64 bytes (hashing overflow deterministically).
+// A-P1-5 + P1-8: Sanitize session name and cap strictly at <= 64 bytes:
+//   - Any character outside [a-zA-Z0-9_-] is replaced with '_' AND appends a deterministic
+//     `-%08x` hash suffix of the trimmed original input so e.g. `a/b`, `a.b`, and `a_b` never collide!
+//   - Idempotent: calling `sanitize_session_name` on its own output produces the identical string.
+//   - Names > 64 bytes are deterministically capped to 64 bytes with a 64-bit XXH3 hash suffix.
 @(require_results)
 sanitize_session_name :: proc(raw: string, allocator: mem.Allocator) -> string {
 	s := strings.trim_space(raw)
@@ -145,12 +147,14 @@ sanitize_session_name :: proc(raw: string, allocator: mem.Allocator) -> string {
 	}
 	b := strings.builder_make(0, min(len(s), MAX_SESSION_NAME_LEN), allocator)
 	defer strings.builder_destroy(&b)
+	had_replacement := false
 	for i in 0 ..< len(s) {
 		ch := s[i]
 		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
 			strings.write_byte(&b, ch)
 		} else {
 			strings.write_byte(&b, '_')
+			had_replacement = true
 		}
 	}
 	res := strings.to_string(b)
@@ -161,6 +165,13 @@ sanitize_session_name :: proc(raw: string, allocator: mem.Allocator) -> string {
 	if len(res) > MAX_SESSION_NAME_LEN {
 		digest := xxhash.XXH3_64(transmute([]u8)s)
 		return fmt.aprintf("%s-%016x", res[:47], digest, allocator = allocator)
+	}
+	if had_replacement {
+		digest := xxhash.XXH3_64(transmute([]u8)s)
+		h32 := u32(digest ~ (digest >> 32))
+		prefix_max :: MAX_SESSION_NAME_LEN - 9 // "-%08x" = 9 bytes
+		prefix := res[:min(len(res), prefix_max)]
+		return fmt.aprintf("%s-%08x", prefix, h32, allocator = allocator)
 	}
 	c, _ := strings.clone(res, allocator)
 	return c

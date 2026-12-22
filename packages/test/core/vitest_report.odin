@@ -150,7 +150,8 @@ build_vitest_args :: proc(
 		prov_flag := fmt.aprintf("--coverage.provider=%s", prov, allocator = alloc)
 		if !push_clone(&args, "--coverage.enabled=true", alloc) ||
 		   !push_clone(&args, "--coverage.reporter=json", alloc) ||
-		   !push_clone(&args, "--coverage.clean=true", alloc) {
+		   !push_clone(&args, "--coverage.clean=true", alloc) ||
+		   !push_clone(&args, "--coverage.reportOnFailure=true", alloc) {
 			delete(prov_flag, alloc)
 			return nil, false
 		}
@@ -166,7 +167,8 @@ build_vitest_args :: proc(
 			}
 		}
 		// Informative-only coverage: zero thresholds so coverage never fails exit code.
-		if !push_clone(&args, "--coverage.thresholds.lines=0", alloc) ||
+		if !push_clone(&args, "--coverage.thresholds.100=false", alloc) ||
+		   !push_clone(&args, "--coverage.thresholds.lines=0", alloc) ||
 		   !push_clone(&args, "--coverage.thresholds.functions=0", alloc) ||
 		   !push_clone(&args, "--coverage.thresholds.branches=0", alloc) ||
 		   !push_clone(&args, "--coverage.thresholds.statements=0", alloc) {

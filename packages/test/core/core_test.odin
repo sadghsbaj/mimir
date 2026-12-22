@@ -925,4 +925,20 @@ exit 1
 	tail := _read_clean_tail(&ta, big_path, 64, alloc)
 	testing.expect(t, len(tail) <= 64, "tail bounded to max_bytes")
 	testing.expect(t, strings.has_suffix(tail, "TAIL_MARKER_99"), "tail contains end of file")
+
+	// P0-7: Compact formatter must NEVER emit stray JSONL `,"stderr_tail":` / `,"stdout_tail":` fragments!
+	cb, _ := strings.builder_make(0, 512, alloc)
+	defer strings.builder_destroy(&cb)
+	compact_res := Test_Run_Result{
+		status      = .Runner_Error,
+		runner      = .Vitest,
+		stderr_tail = "boom on stderr",
+		stdout_tail = "info on stdout",
+	}
+	format_run_result_compact(strings.to_writer(&cb), &compact_res)
+	compact_out := strings.to_string(cb)
+	testing.expect(t, !strings.contains(compact_out, `,"stderr_tail":`), "compact output must not contain JSONL stderr_tail fragment")
+	testing.expect(t, !strings.contains(compact_out, `,"stdout_tail":`), "compact output must not contain JSONL stdout_tail fragment")
+	testing.expect(t, strings.contains(compact_out, "stderr: boom on stderr\n"), "compact output must contain clean stderr line")
+	testing.expect(t, strings.contains(compact_out, "stdout: info on stdout\n"), "compact output must contain clean stdout line")
 }

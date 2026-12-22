@@ -45,6 +45,30 @@ test_sun_path_103_byte_threshold_and_fallback :: proc(t: ^testing.T) {
 	defer delete(s_capped, context.allocator)
 	testing.expect_value(t, len(s_capped), MAX_SESSION_NAME_LEN)
 
+	// P1-8: Replaced characters get a deterministic hash suffix so `a/b`, `a.b`, and `a_b` never collide,
+	// while remaining idempotent and <= MAX_SESSION_NAME_LEN!
+	s_slash := sanitize_session_name("a/b", context.allocator)
+	defer delete(s_slash, context.allocator)
+	s_dot := sanitize_session_name("a.b", context.allocator)
+	defer delete(s_dot, context.allocator)
+	s_under := sanitize_session_name("a_b", context.allocator)
+	defer delete(s_under, context.allocator)
+	s_slash_idem := sanitize_session_name(s_slash, context.allocator)
+	defer delete(s_slash_idem, context.allocator)
+	testing.expect(t, s_slash != s_dot, "a/b and a.b must not collide")
+	testing.expect(t, s_slash != s_under, "a/b and a_b must not collide")
+	testing.expect(t, s_dot != s_under, "a.b and a_b must not collide")
+	testing.expect_value(t, s_slash_idem, s_slash)
+	testing.expect(t, len(s_slash) <= MAX_SESSION_NAME_LEN)
+
+	// P0-1: Multi-line params JSON is compacted cleanly before IPC write; unescaped newline inside JSON string rejected.
+	compacted, c_owned, c_ok := _compact_json_newlines("{\n  \"a\": 1,\r\n  \"b\": \"hello\\nworld\"\n}", context.allocator)
+	defer if c_owned { delete(compacted, context.allocator) }
+	testing.expect(t, c_ok)
+	testing.expect(t, strings.index_any(compacted, "\r\n") < 0)
+	_, bad_owned, bad_ok := _compact_json_newlines("{\"a\":\"raw\nnewline\"}", context.allocator)
+	testing.expect(t, !bad_ok && !bad_owned)
+
 	// A-P0-13: Embedded NUL byte rejected (blocks Linux abstract-socket namespace bypass!).
 	_, _, nul_ok := build_sockaddr_un("\x00abstract-socket")
 	testing.expect(t, !nul_ok)

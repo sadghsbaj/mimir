@@ -61,6 +61,18 @@ _load_test_cli_config :: proc(
 			test         = config.default_test_config(),
 			valid        = true,
 		}
+		if abs_root, abs_err := os.get_absolute_path(start_dir, allocator); abs_err == nil && len(abs_root) > 0 {
+			defer delete(abs_root, allocator)
+			if arena.init(&fallback.arena, arena.Arena_Options{
+				mode         = .Growing_VM,
+				reserve_size = 16 * mem.Kilobyte,
+				commit_size  = 4 * mem.Kilobyte,
+			}) == nil {
+				if cloned_root, cerr := arena.alloc_string(&fallback.arena, abs_root); cerr == nil {
+					fallback.project_root = cloned_root
+				}
+			}
+		}
 		return fallback, false, .Ok
 	case .IO_Error:
 		_write_err_line(io_ctx.stderr, "error: failed to read configuration file")
@@ -110,56 +122,6 @@ _cmd_test :: proc(
 	}
 
 	return _cmd_test_unit(args, io_ctx, allocator)
-}
-
-// Clean routing placeholder for Track T4 (`cmd_test_mutate.odin` 1-line swap).
-@(private = "file", require_results)
-_cmd_test_mutate :: proc(
-	args: []string,
-	io_ctx: Run_IO,
-	allocator: mem.Allocator,
-) -> Exit_Code {
-	_ = allocator
-	for arg in args {
-		if arg == "-h" || arg == "--help" {
-			err := _write_str(
-				io_ctx.stdout,
-				"usage: mimir test mutate [paths...] [--changed] [--base <ref>] [--budget <N>] [--mutators <csv>] [--workers <N>] [--no-type-check] [--no-cache] [--config <path>] [--json]\n" +
-				"AST mutation testing (Track T4 engine pending merge into this binary).\n",
-			)
-			return .IO_Error if err != .None else .Ok
-		}
-	}
-	_write_err_line(
-		io_ctx.stderr,
-		"error: 'mimir test mutate' engine is not wired in this build yet (Track T4 pending merge); run 'mimir help test'",
-	)
-	return .Usage_Or_Config
-}
-
-// Clean routing placeholder for Track T5 (`cmd_test_fuzz.odin` 1-line swap).
-@(private = "file", require_results)
-_cmd_test_fuzz :: proc(
-	args: []string,
-	io_ctx: Run_IO,
-	allocator: mem.Allocator,
-) -> Exit_Code {
-	_ = allocator
-	for arg in args {
-		if arg == "-h" || arg == "--help" {
-			err := _write_str(
-				io_ctx.stdout,
-				"usage: mimir test fuzz [paths...] [--changed] [--base <ref>] [--seed <N>] [--runs <N>] [--time-ms <N>] [--timeout-ms <N>] [--allow-throws <policy>] [--config <path>] [--json]\n" +
-				"Property & fuzz testing (Track T5 engine pending merge into this binary).\n",
-			)
-			return .IO_Error if err != .None else .Ok
-		}
-	}
-	_write_err_line(
-		io_ctx.stderr,
-		"error: 'mimir test fuzz' engine is not wired in this build yet (Track T5 pending merge); run 'mimir help test'",
-	)
-	return .Usage_Or_Config
 }
 
 // =============================================================================
@@ -372,9 +334,7 @@ _cmd_test_unit :: proc(
 	if cfg_code != .Ok {
 		return cfg_code
 	}
-	defer if has_disk_cfg {
-		config.config_destroy(&cfg)
-	}
+	defer config.config_destroy(&cfg)
 
 	eff_runner := cli_runner if has_runner else cfg.test.runner
 	if eff_runner == .Custom && len(cfg.test.runner_cmd) == 0 {
@@ -541,7 +501,18 @@ _cmd_test_unit :: proc(
 		case .Mimir_V8:
 			pref_core = .Mimir_V8
 		}
-		cov_provider = test_core.select_coverage_provider(cfg.project_root, pref_core, allocator)
+		if (pref_core == .Vitest_V8 || pref_core == .Vitest_Istanbul) &&
+		   !test_core.is_coverage_provider_installed(cfg.project_root, pref_core, allocator) {
+			_write_err_line(
+				io_ctx.stderr,
+				"warning: X9405: requested coverage provider '",
+				test_core.coverage_provider_name(pref_core),
+				"' is not installed in node_modules; falling back to mimir-v8",
+			)
+			cov_provider = .Mimir_V8
+		} else {
+			cov_provider = test_core.select_coverage_provider(cfg.project_root, pref_core, allocator)
+		}
 
 		sb, sb_ok := test_core.create_run_sandbox(cache_dir, cfg.project_root, allocator)
 		if sb_ok {
@@ -666,10 +637,11 @@ _resolve_test_changed_scope :: proc(
 	git_res, git_code := _collect_git_changed_files(
 		cfg,
 		_Git_Changed_Options{
-			has_base                 = has_base,
-			base_ref                 = base_ref,
-			escalate_on_test_configs = true,
-			skip_workspace_include   = true,
+			has_base                       = has_base,
+			base_ref                       = base_ref,
+			escalate_on_test_configs       = true,
+			skip_workspace_include         = true,
+			preserve_changed_on_escalation = true,
 		},
 		scope_arena,
 		out_changed_rels,
@@ -983,6 +955,18 @@ _run_non_vitest_runner :: proc(
 	}
 	defer delete(argv)
 
+	owned_targets, ot_err := make([dynamic]string, 0, len(targets), allocator)
+	if ot_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer {
+		for s in owned_targets {
+			delete(s, allocator)
+		}
+		delete(owned_targets)
+	}
+
 	for a in spec.argv {
 		_, _ = append(&argv, a)
 	}
@@ -990,7 +974,17 @@ _run_non_vitest_runner :: proc(
 		_, _ = append(&argv, "--test-name-pattern", filter_pattern)
 	}
 	for t in targets {
-		_, _ = append(&argv, t)
+		if len(t) > 0 && t[0] == '-' {
+			prefixed, p_err := strings.concatenate({"./", t}, allocator)
+			if p_err != .None {
+				_write_err_line(io_ctx.stderr, "error: out of memory")
+				return .IO_Error
+			}
+			_, _ = append(&owned_targets, prefixed)
+			_, _ = append(&argv, prefixed)
+		} else {
+			_, _ = append(&argv, t)
+		}
 	}
 
 	extra_env, ee_err := make([dynamic]test_core.Env_Var, 0, 4, allocator)
@@ -1020,10 +1014,14 @@ _run_non_vitest_runner :: proc(
 		allocator,
 	)
 
-	stdout_bytes, _ := os.read_entire_file(sb.stdout_log, allocator)
-	defer delete(stdout_bytes, allocator)
-	stderr_bytes, _ := os.read_entire_file(sb.stderr_log, allocator)
-	defer delete(stderr_bytes, allocator)
+	stdout_tail := ""
+	stderr_tail := ""
+	if proc_res.timed_out || proc_res.err != .None || proc_res.exit_code != 0 {
+		stdout_tail = _read_bounded_clean_tail(sb.stdout_log, test_core.MAX_STDIO_TAIL_BYTES, allocator)
+		stderr_tail = _read_bounded_clean_tail(sb.stderr_log, test_core.MAX_STDIO_TAIL_BYTES, allocator)
+	}
+	defer delete(stdout_tail, allocator)
+	defer delete(stderr_tail, allocator)
 
 	res := test_core.Test_Run_Result{
 		runner      = runner_kind,
@@ -1040,8 +1038,8 @@ _run_non_vitest_runner :: proc(
 	diags_buf: [1]test_core.Test_Diagnostic
 	if proc_res.timed_out {
 		res.status = .Timeout
-		res.stderr_tail = _tail_str(string(stderr_bytes), test_core.MAX_STDIO_TAIL_BYTES)
-		res.stdout_tail = _tail_str(string(stdout_bytes), test_core.MAX_STDIO_TAIL_BYTES)
+		res.stderr_tail = stderr_tail
+		res.stdout_tail = stdout_tail
 		timeout_msg := fmt.aprintf("test run exceeded timeout of %dms", timeout_ms, allocator = allocator)
 		defer delete(timeout_msg, allocator)
 		diags_buf[0] = test_core.Test_Diagnostic{
@@ -1057,7 +1055,8 @@ _run_non_vitest_runner :: proc(
 
 	if proc_res.err != .None {
 		res.status = .Runner_Error
-		res.stderr_tail = _tail_str(string(stderr_bytes), test_core.MAX_STDIO_TAIL_BYTES)
+		res.stderr_tail = stderr_tail
+		res.stdout_tail = stdout_tail
 		diags_buf[0] = test_core.Test_Diagnostic{
 			code    = test_core.DIAG_X_TEST_RUNNER_FAILED,
 			message = "failed to spawn test runner process",
@@ -1075,8 +1074,8 @@ _run_non_vitest_runner :: proc(
 		res.report_valid = true
 	} else {
 		res.status = .Fail
-		res.stderr_tail = _tail_str(string(stderr_bytes), test_core.MAX_STDIO_TAIL_BYTES)
-		res.stdout_tail = _tail_str(string(stdout_bytes), test_core.MAX_STDIO_TAIL_BYTES)
+		res.stderr_tail = stderr_tail
+		res.stdout_tail = stdout_tail
 	}
 
 	out_fmt := test_core.Output_Format.Jsonl if json_mode else test_core.Output_Format.Compact
@@ -1158,13 +1157,71 @@ _emit_node_v8_coverage :: proc(
 	test_coverage.format_coverage(io_ctx.stdout, &rep, cov_fmt)
 }
 
+// Bounded tail read with UTF-8 lead-byte safety and ANSI stripping (never reads runaway logs into RAM).
 @(private = "file", require_results)
-_tail_str :: proc(s: string, max_bytes: int) -> string {
-	trimmed := strings.trim_space(s)
-	if len(trimmed) <= max_bytes {
-		return trimmed
+_read_bounded_clean_tail :: proc(path: string, max_bytes: int, allocator: mem.Allocator) -> string {
+	if len(path) == 0 || max_bytes <= 0 || !os.is_file(path) {
+		return ""
 	}
-	return trimmed[len(trimmed) - max_bytes:]
+	f, oerr := os.open(path)
+	if oerr != nil || f == nil {
+		return ""
+	}
+	defer _ = os.close(f)
+
+	sz, serr := os.file_size(f)
+	if serr != nil || sz <= 0 {
+		return ""
+	}
+	to_read := int(min(sz, i64(max_bytes)))
+	start_off := sz - i64(to_read)
+	if start_off > 0 {
+		if _, seek_err := os.seek(f, start_off, .Start); seek_err != nil {
+			return ""
+		}
+	}
+
+	buf, berr := make([]u8, to_read, allocator)
+	if berr != .None {
+		return ""
+	}
+	defer delete(buf, allocator)
+
+	total := 0
+	for total < to_read {
+		n, rerr := os.read(f, buf[total:])
+		if n > 0 {
+			total += n
+		}
+		if rerr != nil || n == 0 {
+			break
+		}
+	}
+	if total == 0 {
+		return ""
+	}
+
+	s := string(buf[:total])
+	cut := 0
+	if start_off > 0 {
+		for cut < len(s) && (s[cut] & 0xc0) == 0x80 {
+			cut += 1
+		}
+	}
+	cleaned, ok := test_core.strip_ansi(s[cut:], allocator)
+	if !ok {
+		return ""
+	}
+	trimmed := strings.trim_space(cleaned)
+	if len(trimmed) == len(cleaned) {
+		return cleaned
+	}
+	out, cerr := strings.clone(trimmed, allocator)
+	delete(cleaned, allocator)
+	if cerr != .None {
+		return ""
+	}
+	return out
 }
 
 @(private = "file", require_results)

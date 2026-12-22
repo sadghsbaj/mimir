@@ -12,6 +12,50 @@ import cdp "mimir_browser:cdp"
 
 READY_PIPE_MAX_BYTES :: 256
 
+// Strip unquoted `\r`/`\n` whitespace from raw JSON so newline-delimited IPC frames
+// can never be split across lines (returns false if an unescaped newline appears inside a string).
+@(private = "package", require_results)
+_compact_json_newlines :: proc(raw: string, allocator: mem.Allocator) -> (out: string, owned: bool, ok: bool) {
+	if strings.index_any(raw, "\r\n") < 0 {
+		return raw, false, true
+	}
+	b, berr := strings.builder_make(0, len(raw), allocator)
+	if berr != .None {
+		return "", false, false
+	}
+	in_str := false
+	escaped := false
+	for i in 0 ..< len(raw) {
+		ch := raw[i]
+		if in_str {
+			if ch == '\n' || ch == '\r' {
+				strings.builder_destroy(&b)
+				return "", false, false
+			}
+			strings.write_byte(&b, ch)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				in_str = false
+			}
+			continue
+		}
+		if ch == '"' {
+			in_str = true
+			strings.write_byte(&b, ch)
+			continue
+		}
+		if ch == '\n' || ch == '\r' {
+			strings.write_byte(&b, ' ')
+			continue
+		}
+		strings.write_byte(&b, ch)
+	}
+	return strings.to_string(b), true, true
+}
+
 // Send a JSON command over the daemon's AF_UNIX socket authenticated with the 128-bit token.
 @(require_results)
 daemon_send_request :: proc(
@@ -23,6 +67,21 @@ daemon_send_request :: proc(
 	allocator: mem.Allocator,
 ) -> (string, Daemon_Error) {
 	ignore_sigpipe()
+
+	safe_params := params_json
+	owns_safe_params := false
+	if len(params_json) > 0 {
+		sp, owned, pok := _compact_json_newlines(params_json, allocator)
+		if !pok {
+			return "", .Protocol_Error
+		}
+		safe_params = sp
+		owns_safe_params = owned
+	}
+	defer if owns_safe_params {
+		delete(safe_params, allocator)
+	}
+
 	fd, cerr := unix_connect(sock_path)
 	if cerr != .None {
 		return "", cerr
@@ -30,7 +89,7 @@ daemon_send_request :: proc(
 	defer _ = posix.close(fd)
 
 	w: cdp.JSON_Writer
-	if cdp.jw_init(&w, 128 + len(cmd) + len(params_json), allocator) != .None {
+	if cdp.jw_init(&w, 128 + len(cmd) + len(safe_params), allocator) != .None {
 		return "", .Alloc_Failed
 	}
 	defer cdp.jw_destroy(&w)
@@ -38,16 +97,21 @@ daemon_send_request :: proc(
 	cdp.jw_begin_object(&w)
 	cdp.jw_kv_string(&w, "token", token)
 	cdp.jw_kv_string(&w, "cmd", cmd)
-	if len(params_json) > 0 {
-		cdp.jw_kv_raw(&w, "params", params_json)
+	if len(safe_params) > 0 {
+		cdp.jw_kv_raw(&w, "params", safe_params)
 	}
 	cdp.jw_end_object(&w)
 	if !cdp.jw_ok(&w) {
 		return "", .Alloc_Failed
 	}
 
+	frame := cdp.jw_string(&w)
+	if strings.index_any(frame, "\r\n") >= 0 {
+		return "", .Protocol_Error
+	}
+
 	eff := timeout_ms if timeout_ms > 0 else 10_000
-	if werr := ipc_write_line(fd, cdp.jw_string(&w), eff); werr != .None {
+	if werr := ipc_write_line(fd, frame, eff); werr != .None {
 		return "", werr
 	}
 	return ipc_read_line(fd, eff, allocator)
@@ -311,12 +375,12 @@ spawn_detached_self :: proc(
 		for b in tmp[:int(n)] {
 			if b == '\n' {
 				line := strings.trim_right(string(buf[:]), "\r")
-				if line != "READY" {
-					delete(buf)
-					return 0, "", .Spawn_Failed
-				}
+				is_ready := line == "READY"
 				res, _ := strings.clone(line, allocator)
 				delete(buf)
+				if !is_ready {
+					return 0, res, .Spawn_Failed
+				}
 				return 0, res, .None
 			}
 			if len(buf) >= READY_PIPE_MAX_BYTES {

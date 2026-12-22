@@ -158,6 +158,59 @@ detect_installed_coverage_provider :: proc(
 	return .None
 }
 
+// Checks whether a specific Vitest coverage provider package (`@vitest/coverage-v8` or
+// `@vitest/coverage-istanbul`) is installed in `node_modules` walking upward from `project_root`.
+// Returns true for `.Mimir_V8` (zero external dependencies) and false for `.None`.
+@(require_results)
+is_coverage_provider_installed :: proc(
+	project_root: string,
+	provider: Coverage_Provider_Kind,
+	alloc: mem.Allocator,
+) -> bool {
+	if provider == .Mimir_V8 {
+		return true
+	}
+	pkg_rel := ""
+	switch provider {
+	case .Vitest_V8:
+		pkg_rel = "node_modules/@vitest/coverage-v8/package.json"
+	case .Vitest_Istanbul:
+		pkg_rel = "node_modules/@vitest/coverage-istanbul/package.json"
+	case .None, .Mimir_V8:
+		return false
+	}
+	if len(project_root) == 0 {
+		return false
+	}
+	cur, cerr := os.clean_path(project_root, alloc)
+	if cerr != nil {
+		return false
+	}
+	defer delete(cur, alloc)
+
+	for _ in 0 ..< _MAX_ANCESTOR_WALK {
+		cand, jok := _join_path_alloc(cur, pkg_rel, alloc)
+		if jok {
+			exists := os.is_file(cand)
+			delete(cand, alloc)
+			if exists {
+				return true
+			}
+		}
+		parent := _parent_dir(cur)
+		if len(parent) == 0 || parent == cur {
+			break
+		}
+		next, nerr := strings.clone(parent, alloc)
+		if nerr != .None {
+			break
+		}
+		delete(cur, alloc)
+		cur = next
+	}
+	return false
+}
+
 // Selects the effective coverage provider: explicit `preferred`, else installed Vitest
 // provider (Path A), else zero-dep `Mimir_V8` (Path B).
 @(require_results)

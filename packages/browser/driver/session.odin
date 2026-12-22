@@ -129,6 +129,7 @@ Session_Options :: struct {
 	artifacts_dir:       string,
 	color_scheme:        string,
 	reduced_motion:      string,
+	testid_attr:         string,
 }
 
 Browser :: struct {
@@ -147,6 +148,7 @@ Session :: struct {
 	default_timeout_ms: int,
 	workspace_root:     string,
 	artifacts_dir:      string,
+	testid_attr:        string,
 	snapshot_gen:       u64,
 	snapshot_nav_seq:   u64,
 	ref_table:          map[string]Snapshot_Ref,
@@ -419,6 +421,10 @@ session_create :: proc(
 	if len(opts.artifacts_dir) > 0 {
 		art_dir, _ = strings.clone(opts.artifacts_dir, allocator)
 	}
+	testid_attr := ""
+	if len(opts.testid_attr) > 0 {
+		testid_attr, _ = strings.clone(opts.testid_attr, allocator)
+	}
 
 	vw := opts.viewport_width if opts.viewport_width > 0 else 1280
 	vh := opts.viewport_height if opts.viewport_height > 0 else 720
@@ -435,6 +441,7 @@ session_create :: proc(
 		default_timeout_ms = def_to,
 		workspace_root     = ws_root,
 		artifacts_dir      = art_dir,
+		testid_attr        = testid_attr,
 		ref_table          = ref_tbl,
 		allocator          = allocator,
 	}
@@ -535,6 +542,7 @@ session_close :: proc(s: ^Session) {
 	delete(s.session_id, alloc)
 	delete(s.workspace_root, alloc)
 	delete(s.artifacts_dir, alloc)
+	delete(s.testid_attr, alloc)
 	delete(s.last_error_detail, alloc)
 	free(s, alloc)
 }

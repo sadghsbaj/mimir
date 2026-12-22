@@ -228,7 +228,7 @@ state_read :: proc(path: string, allocator: mem.Allocator) -> (Daemon_State, Dae
 	}, .None
 }
 
-@(private = "file")
+@(require_results)
 is_pid_non_zombie :: proc(pid: i32, allocator: mem.Allocator) -> bool {
 	if !bproc.is_pid_alive(pid) {
 		return false

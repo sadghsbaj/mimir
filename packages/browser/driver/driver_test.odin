@@ -298,6 +298,20 @@ test_mock_matcher_error_codes_and_symlink_confinement :: proc(t: ^testing.T) {
 		_, sym_leaf_err := confine_path_to_workspace(ws_root, "escape-link", context.allocator)
 		testing.expect_value(t, sym_leaf_err, Driver_Error.Path_Escape)
 	}
+
+	// P1-8: Dangling intermediate symlink directory pointing outside workspace MUST fail closed!
+	dangling_target, _ := filepath.join({outside_dir, "nonexistent-sub"}, context.allocator)
+	dangling_link, _ := filepath.join({ws_root, "dangling-dir"}, context.allocator)
+	defer delete(dangling_target, context.allocator)
+	defer delete(dangling_link, context.allocator)
+	dt_c, _ := strings.clone_to_cstring(dangling_target, context.allocator)
+	dl_c, _ := strings.clone_to_cstring(dangling_link, context.allocator)
+	defer delete(dt_c, context.allocator)
+	defer delete(dl_c, context.allocator)
+	if posix.symlink(dt_c, dl_c) == .OK {
+		_, dang_err := confine_path_to_workspace(ws_root, "dangling-dir/nested/shot.png", context.allocator)
+		testing.expect_value(t, dang_err, Driver_Error.Path_Escape)
+	}
 }
 
 @(test)

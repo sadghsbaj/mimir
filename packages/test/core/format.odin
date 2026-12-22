@@ -94,14 +94,6 @@ format_run_result_compact :: proc(w: io.Writer, res: ^Test_Run_Result) {
 		return
 	}
 
-	if len(res.stderr_tail) > 0 {
-		_, _ = io.write_string(w, `,"stderr_tail":`)
-		_ = write_json_string(w, res.stderr_tail)
-	}
-	if len(res.stdout_tail) > 0 && (res.status == .Runner_Error || res.status == .Timeout || (res.status == .Fail && len(res.failures) == 0)) {
-		_, _ = io.write_string(w, `,"stdout_tail":`)
-		_ = write_json_string(w, res.stdout_tail)
-	}
 	if res.has_scope {
 		_ = fmt.wprintf(
 			w,
@@ -188,11 +180,17 @@ format_run_result_compact :: proc(w: io.Writer, res: ^Test_Run_Result) {
 		_ = io.write_byte(w, '\n')
 	}
 
-	// P2: Surface stderr_tail on Timeout as well as Runner_Error (and unexplained Fail).
+	// P2: Surface stderr_tail / stdout_tail on Timeout as well as Runner_Error (and unexplained Fail).
 	if (res.status == .Runner_Error || res.status == .Timeout || (res.status == .Fail && len(res.failures) == 0)) &&
 	   len(res.stderr_tail) > 0 {
 		_, _ = io.write_string(w, "stderr: ")
 		_write_single_line(w, res.stderr_tail)
+		_ = io.write_byte(w, '\n')
+	}
+	if (res.status == .Runner_Error || res.status == .Timeout || (res.status == .Fail && len(res.failures) == 0)) &&
+	   len(res.stdout_tail) > 0 {
+		_, _ = io.write_string(w, "stdout: ")
+		_write_single_line(w, res.stdout_tail)
 		_ = io.write_byte(w, '\n')
 	}
 

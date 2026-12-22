@@ -199,6 +199,7 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 			(el.closest && el.closest("fieldset[disabled]")));
 	}
 	var cssError = "";
+	var tidAttr = (spec && spec.testid_attr) ? spec.testid_attr : "data-testid";
 	function querySegment(roots, seg) {
 		if (seg.kind === "first") return roots.length > 0 ? [roots[0]] : [];
 		if (seg.kind === "last") return roots.length > 0 ? [roots[roots.length - 1]] : [];
@@ -251,7 +252,7 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 				if (seen.has(el)) continue;
 				var ok = false;
 				if (seg.kind === "testid") {
-					ok = el.getAttribute && el.getAttribute("data-testid") === seg.value;
+					ok = el.getAttribute && el.getAttribute(tidAttr) === seg.value;
 				} else if (seg.kind === "placeholder") {
 					var p = el.getAttribute && el.getAttribute("placeholder");
 					ok = p != null && matchName(p, seg.value, seg.exact, !seg.exact);

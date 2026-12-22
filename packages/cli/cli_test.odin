@@ -18,6 +18,7 @@ import "mimir:source"
 import sp "mimir:span"
 import bproc "mimir_browser:proc"
 import runner "mimir_browser:runner"
+import test_core "mimir_test:core"
 import config "../config"
 import json "../json"
 
@@ -6701,11 +6702,38 @@ test_test_and_browser_help_and_flag_validation :: proc(t: ^testing.T) {
 		_capture_destroy(&c)
 	}
 
-	// 3. Mutate & fuzz routing placeholders return Usage_Or_Config with crisp notice.
-	for sub in ([?]string{"mutate", "fuzz"}) {
-		c := _run_capture({"test", sub}, ".", alloc)
-		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
-		testing.expect(t, strings.contains(c.stderr, sub))
+	// 3. Mutate & fuzz flag validation rejects invalid flags & conflicting combinations with exit 2.
+	bad_mutate_fuzz_cases := [?][]string{
+		{"test", "mutate", "--base", "main"},
+		{"test", "mutate", "--changed", "--base", "-inject"},
+		{"test", "mutate", "--changed", "src/a.ts"},
+		{"test", "mutate", "--budget", "-1"},
+		{"test", "mutate", "--workers", "999"},
+		{"test", "mutate", "--timeout-ms", "10"},
+		{"test", "mutate", "--timeout-factor", "0"},
+		{"test", "mutate", "--mutators", "not_a_mutator"},
+		{"test", "mutate", "--type-check", "--no-type-check"},
+		{"test", "mutate", "--cache", "--no-cache"},
+		{"test", "mutate", "--min-score", "101"},
+		{"test", "mutate", "--min-score", "abc"},
+		{"test", "mutate", "--unknown-flag"},
+		{"test", "fuzz", "--time", "0"},
+		{"test", "fuzz", "--time", "10ms"},
+		{"test", "fuzz", "--time", "bogus"},
+		{"test", "fuzz", "--runs", "-1"},
+		{"test", "fuzz", "--seed", "not-u64"},
+		{"test", "fuzz", "--timeout-ms", "10"},
+		{"test", "fuzz", "--loader", "bogus"},
+		{"test", "fuzz", "--stub-assets", "--no-stub-assets"},
+		{"test", "fuzz", "--repro", "c.json", "--regression"},
+		{"test", "fuzz", "--repro", "c.json", "src/a.ts#fn"},
+		{"test", "fuzz", "--tsconfig", "/nonexistent/tsconfig.json"},
+		{"test", "fuzz", "--unknown-flag"},
+	}
+	for bc in bad_mutate_fuzz_cases {
+		c := _run_capture(bc, ".", alloc)
+		testing.expectf(t, c.code == .Usage_Or_Config, "%v expected exit 2, got %v (stderr=%q)", bc, c.code, c.stderr)
+		testing.expectf(t, len(c.stderr) > 0, "%v expected error on stderr", bc)
 		_capture_destroy(&c)
 	}
 
@@ -7148,7 +7176,7 @@ test_live_browser_daemon_cli_workflow_and_teardown :: proc(t: ^testing.T) {
 
 	// 2. Launch the real CLI daemon server on main thread (so Linux PR_SET_PDEATHSIG stays valid)
 	//    and run its IPC accept loop on a worker thread.
-	d, init_err := _browser_daemon_init(
+	d, init_detail, init_err := _browser_daemon_init(
 		_Browser_Daemon_Config{
 			workspace_root = tmp_dir,
 			session_name   = "live-s1",
@@ -7163,6 +7191,7 @@ test_live_browser_daemon_cli_workflow_and_teardown :: proc(t: ^testing.T) {
 		},
 		alloc,
 	)
+	delete(init_detail, alloc)
 	testing.expect(t, init_err == .None && d != nil, "browser daemon init must succeed")
 	if init_err != .None || d == nil {
 		return
@@ -7267,5 +7296,753 @@ test_live_browser_daemon_cli_workflow_and_teardown :: proc(t: ^testing.T) {
 		defer _capture_destroy(&c)
 		testing.expect_value(t, c.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c.stdout, "stopped"))
+	}
+}
+
+// =============================================================================
+// Track T7: `mimir test mutate`, `mimir test fuzz`, and Red-Team P0/P1 Tests
+// =============================================================================
+
+@(test)
+test_mutate_cli_dry_run_live_and_min_score :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-mutate-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Write a tiny real JS module with two arithmetic expressions:
+	//   - `a + b` (covered & killed by test)
+	//   - `a - b` in `diff(a, b)` where the test only asserts `typeof diff(3, 1) === 'number'` -> SURVIVES!
+	_write_file(
+		t,
+		tmp_dir,
+		{"src", "calc.mjs"},
+		"export function add(a, b) { return a + b; }\nexport function diff(a, b) { return a - b; }\n",
+		alloc,
+	)
+
+	// Zero-dependency Node shim mimicking Vitest JSON reporter + dry-run coverage against real Mimir schemata!
+	_write_file(
+		t,
+		tmp_dir,
+		{"fake-vitest.mjs"},
+		`import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const args = process.argv.slice(2);
+let outFile = '';
+let cfgFile = '';
+for (let i = 0; i < args.length; i++) {
+  if (args[i].startsWith('--outputFile=')) outFile = args[i].slice('--outputFile='.length);
+  else if (args[i] === '--config' && i + 1 < args.length) cfgFile = args[++i];
+}
+
+const runDir = path.dirname(cfgFile);
+const manifest = JSON.parse(fs.readFileSync(path.join(runDir, 'manifest.json'), 'utf8'));
+const entry = manifest.files[0];
+const mode = process.env.MIMIR_MUTATE_MODE || 'run';
+const covDir = process.env.MIMIR_MUTATE_COV_DIR || path.join(runDir, 'cov');
+const activeId = Number(process.env.MIMIR_ACTIVE_MUTANT || '0');
+
+const hits = new Set();
+globalThis.__mm = (id) => {
+  if (mode === 'dry-run') {
+    hits.add(id);
+    return false;
+  }
+  return id === activeId;
+};
+
+const mod = await import(pathToFileURL(entry.schemataPath).href + '?r=' + Math.random());
+let failed = false;
+let failMsg = '';
+try {
+  if (mod.add(2, 3) !== 5) {
+    failed = true;
+    failMsg = 'expected add(2, 3) to equal 5';
+  }
+  if (typeof mod.diff(4, 2) !== 'number') {
+    failed = true;
+    failMsg = 'expected diff to return a number';
+  }
+} catch (err) {
+  failed = true;
+  failMsg = String(err && err.message || err);
+}
+
+if (mode === 'dry-run') {
+  fs.mkdirSync(covDir, { recursive: true });
+  const rec = {
+    type: 'test',
+    file: path.join(process.cwd(), 'src', 'calc.test.mjs'),
+    name: 'calc',
+    duration_ms: 5,
+    ids: Array.from(hits),
+  };
+  fs.writeFileSync(path.join(covDir, 'cov-fake.ndjson'), JSON.stringify(rec) + '\n');
+}
+
+const report = {
+  success: !failed,
+  numTotalTests: 1,
+  numPassedTests: failed ? 0 : 1,
+  numFailedTests: failed ? 1 : 0,
+  numPendingTests: 0,
+  numTodoTests: 0,
+  numTotalTestSuites: 1,
+  numPassedTestSuites: failed ? 0 : 1,
+  numFailedTestSuites: failed ? 1 : 0,
+  testResults: [{
+    name: path.join(process.cwd(), 'src', 'calc.test.mjs'),
+    status: failed ? 'failed' : 'passed',
+    assertionResults: [{
+      ancestorTitles: ['calc'],
+      title: 'adds and diffs',
+      status: failed ? 'failed' : 'passed',
+      failureMessages: failed ? [failMsg] : [],
+    }],
+  }],
+};
+if (outFile) fs.writeFileSync(outFile, JSON.stringify(report));
+process.exit(failed ? 1 : 0);
+`,
+		alloc,
+	)
+
+	// 1. Without a configured runner -> X9422 runner unavailable -> exit 2.
+	{
+		c := _run_capture({"test", "mutate", "--no-type-check", "--no-cache", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stdout, `"code":"X9422"`), "missing runner must emit X9422 JSONL")
+	}
+
+	// Write mimir.toml pointing [test].runner_cmd to our zero-dep Node Vitest shim.
+	_write_file(
+		t,
+		tmp_dir,
+		{"mimir.toml"},
+		"[workspace]\n" +
+		"include = [\"src/**\"]\n" +
+		"ignore = [\".git/**\", \"node_modules/**\", \".mimir/**\"]\n" +
+		"respect_gitignore = true\n" +
+		"threads = 1\n" +
+		"\n" +
+		"[test]\n" +
+		"runner = \"custom\"\n" +
+		"runner_cmd = [\"node\", \"fake-vitest.mjs\"]\n" +
+		"\n" +
+		"[test.mutate]\n" +
+		"include = [\"src/**\"]\n" +
+		"mutators = [\"arithmetic\"]\n" +
+		"type_check = false\n" +
+		"cache = false\n",
+		alloc,
+	)
+
+	// 2. `--dry-run --json` discovers mutants & runs dry-run coverage without executing mutations -> exit 0!
+	{
+		c := _run_capture({"test", "mutate", "--dry-run", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "dry-run failed: code=%v stderr=%q stdout=%q", c.code, c.stderr, c.stdout)
+		testing.expect(t, strings.contains(c.stdout, `"type":"mutate_summary"`))
+		testing.expect(t, strings.contains(c.stdout, `"ok":true`))
+		testing.expect(t, strings.contains(c.stdout, `"pending":2`), "arithmetic mutants must remain pending after --dry-run")
+	}
+
+	// 3. Live mutation run (JSONL): 1 killed (`a + b` -> `a - b`), 1 survived (`a - b` -> `a + b`), score 50.0%!
+	//    Informative default -> exits 0 even with a surviving mutant!
+	{
+		c := _run_capture({"test", "mutate", "--mutators", "arithmetic", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "live mutate expected informative exit 0, got %v (stderr=%q stdout=%q)", c.code, c.stderr, c.stdout)
+		testing.expect(t, strings.contains(c.stdout, `"killed":1`), "expected 1 killed mutant")
+		testing.expect(t, strings.contains(c.stdout, `"survived":1`), "expected 1 survived mutant")
+		testing.expect(t, strings.contains(c.stdout, `"score":50.00`), "expected 50.00% Stryker score")
+
+		// Validate every JSONL line is strict RFC 8259 JSON.
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}), nil)
+		defer arena.destroy(&a)
+		lines := strings.split(strings.trim_space(c.stdout), "\n", alloc)
+		defer delete(lines, alloc)
+		for ln in lines {
+			arena.reset(&a)
+			sf := source.Source_File{text = ln}
+			pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+			testing.expectf(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root, "invalid mutate JSONL: %q", ln)
+		}
+	}
+
+	// 4. Compact output prints score & SURVIVED line cleanly, exits 0.
+	{
+		c := _run_capture({"test", "mutate", "--mutators", "arithmetic"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "mutate: score=50.0%"))
+		testing.expect(t, strings.contains(c.stdout, "SURVIVED src/calc.mjs"))
+	}
+
+	// 5. Optional `--min-score` CI gating: 80 fails with exit 1; 40 passes with exit 0!
+	{
+		c_fail := _run_capture({"test", "mutate", "--mutators", "arithmetic", "--min-score", "80"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_fail)
+		testing.expect_value(t, c_fail.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_fail.stderr, "--min-score"))
+
+		c_pass := _run_capture({"test", "mutate", "--mutators", "arithmetic", "--min-score", "40"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_pass)
+		testing.expect_value(t, c_pass.code, Exit_Code.Ok)
+	}
+}
+
+@(test)
+test_fuzz_cli_live_discovery_shrink_repro_and_regression :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Duration parser unit checks.
+	{
+		d1, ok1 := _parse_fuzz_duration_ms("500ms")
+		testing.expect(t, ok1 && d1 == 500)
+		d2, ok2 := _parse_fuzz_duration_ms("5s")
+		testing.expect(t, ok2 && d2 == 5000)
+		d3, ok3 := _parse_fuzz_duration_ms("2m")
+		testing.expect(t, ok3 && d3 == 120_000)
+		d4, ok4 := _parse_fuzz_duration_ms("2500")
+		testing.expect(t, ok4 && d4 == 2500)
+		_, ok_bad := _parse_fuzz_duration_ms("0s")
+		testing.expect(t, !ok_bad)
+	}
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-fuzz-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Deliberate bug: throws on any negative number (trivial for fuzzer to find & shrink deterministically!).
+	_write_file(
+		t,
+		tmp_dir,
+		{"src", "buggy.ts"},
+		"export function checkNonNeg(x: number): number {\n" +
+		"  if (x < 0) {\n" +
+		"    throw new Error('negative input not allowed');\n" +
+		"  }\n" +
+		"  return x + 1;\n" +
+		"}\n",
+		alloc,
+	)
+
+	// 1. Live fuzzing via Node v22 discovers bug, shrinks it, persists crash JSON, exits 1!
+	crash_file := ""
+	defer delete(crash_file, alloc)
+	{
+		c := _run_capture(
+			{"test", "fuzz", "src/buggy.ts#checkNonNeg", "--runs", "200", "--seed", "42", "--allow-throws", "none", "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Diag_Error, "expected exit 1 on fuzz bug, got %v (stderr=%q stdout=%q)", c.code, c.stderr, c.stdout)
+		testing.expect(t, strings.contains(c.stdout, `"type":"fuzz_summary"`))
+		testing.expect(t, strings.contains(c.stdout, `"type":"fuzz_finding"`))
+
+		// Parse strict JSONL and extract persisted crash_file!
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}), nil)
+		defer arena.destroy(&a)
+		lines := strings.split(strings.trim_space(c.stdout), "\n", alloc)
+		defer delete(lines, alloc)
+		for ln in lines {
+			arena.reset(&a)
+			sf := source.Source_File{text = ln}
+			pr := json.parse(&a, &sf, nil, json.JSON_OPTIONS_STRICT)
+			testing.expectf(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root, "invalid fuzz JSONL: %q", ln)
+			if obj, ok := json.value_object(&pr.doc.root); ok {
+				if typ, tok := json.object_get_string(obj, "type"); tok && typ == "fuzz_finding" {
+					if cf, has_cf := json.object_get_string(obj, "crash_file"); has_cf && len(cf) > 0 {
+						crash_file, _ = strings.clone(cf, alloc)
+					}
+				}
+			}
+		}
+		testing.expect(t, len(crash_file) > 0 && os.is_file(crash_file), "fuzz must persist crash_file on disk")
+	}
+
+	// 2. `--repro <crash-file>` reproduces the bug -> exits 1!
+	{
+		c := _run_capture({"test", "fuzz", "--repro", crash_file, "--allow-throws", "none", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Diag_Error, "repro before fix expected exit 1, got %v (stdout=%q)", c.code, c.stdout)
+		testing.expect(t, strings.contains(c.stdout, `"passed":false`))
+	}
+
+	// 3. `--regression` (no positional args -> scans .mimir/cache/fuzz/crashes/) -> exits 1!
+	{
+		c := _run_capture({"test", "fuzz", "--regression", "--allow-throws", "none", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Diag_Error, "regression before fix expected exit 1, got %v (stdout=%q)", c.code, c.stdout)
+	}
+
+	// 4. Fix the bug -> `--repro` AND `--regression` now both pass with exit 0!
+	_write_file(
+		t,
+		tmp_dir,
+		{"src", "buggy.ts"},
+		"export function checkNonNeg(x: number): number {\n" +
+		"  return Math.abs(x) + 1;\n" +
+		"}\n",
+		alloc,
+	)
+	{
+		c_repro := _run_capture({"test", "fuzz", "--repro", crash_file, "--allow-throws", "none", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_repro)
+		testing.expectf(t, c_repro.code == .Ok, "repro after fix expected exit 0, got %v (stderr=%q stdout=%q)", c_repro.code, c_repro.stderr, c_repro.stdout)
+		testing.expect(t, strings.contains(c_repro.stdout, `"passed":true`))
+
+		c_reg := _run_capture({"test", "fuzz", "--regression", "--allow-throws", "none"}, tmp_dir, alloc)
+		defer _capture_destroy(&c_reg)
+		testing.expectf(t, c_reg.code == .Ok, "regression after fix expected exit 0, got %v (stderr=%q stdout=%q)", c_reg.code, c_reg.stderr, c_reg.stdout)
+		testing.expect(t, strings.contains(c_reg.stdout, "fuzz PASS"))
+	}
+}
+
+@(private = "file")
+_CLI_REDTEAM_HTML :: `<!doctype html>
+<html>
+<head><title>RedTeam Fixture</title></head>
+<body>
+  <button id="b1" data-cy="custom-btn" type="button">First</button>
+  <button id="b2" type="button">Second</button>
+  <p id="out">initial</p>
+  <script>
+    document.getElementById('b1').addEventListener('click', () => {
+      document.getElementById('out').textContent = 'clicked-cy';
+    });
+    if (location.search.includes('console_err=1')) {
+      console.error('deliberate-console-boom');
+    }
+  </script>
+</body>
+</html>`
+
+@(private = "file")
+_CLI_RedTeam_HTTP_Server :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+_cli_redteam_http_server_proc :: proc(t: ^thread.Thread) {
+	srv := (^_CLI_RedTeam_HTTP_Server)(t.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		req_buf: [2048]u8
+		n, rerr := net.recv_tcp(sock, req_buf[:])
+		if rerr == nil && n > 0 {
+			body := _CLI_REDTEAM_HTML
+			hdr := fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+				len(body),
+				allocator = context.allocator,
+			)
+			_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+			_, _ = net.send_tcp(sock, transmute([]u8)body)
+			delete(hdr, context.allocator)
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_redteam_t6_p0_and_p1_regressions :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. P0-7: test_core compact formatter never leaks stray JSONL fragments.
+	{
+		sb: strings.Builder
+		strings.builder_init(&sb, alloc)
+		defer strings.builder_destroy(&sb)
+		res := test_core.Test_Run_Result{
+			status      = .Runner_Error,
+			stderr_tail = "fatal error",
+			stdout_tail = "partial out",
+		}
+		test_core.format_run_result_compact(strings.to_writer(&sb), &res)
+		out := strings.to_string(sb)
+		testing.expect(t, !strings.contains(out, `,"stderr_tail":`))
+		testing.expect(t, !strings.contains(out, `,"stdout_tail":`))
+		testing.expect(t, strings.contains(out, "stderr: fatal error\n"))
+		testing.expect(t, strings.contains(out, "stdout: partial out\n"))
+	}
+
+	// 2. P1-2: `_wrap_scenario_with_video` skips double-wrapping if `.Record_Start` already present.
+	{
+		sc, msg, perr := runner.parse_scenario_json(`[{"action":"record_start"},{"action":"reload"},{"action":"record_stop"}]`, alloc)
+		delete(msg, alloc)
+		testing.expect_value(t, perr, runner.Runner_Error.None)
+		defer runner.scenario_destroy(&sc)
+		testing.expect(t, _wrap_scenario_with_video(&sc))
+		testing.expect_value(t, len(sc.steps), 3)
+	}
+
+	// Live Chrome regressions (P0-1, P0-2, P0-5, P0-8, P0-10, P0-11, P1-1, P1-5, P1-7).
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	if lerr != nil {
+		return
+	}
+	ep, eperr := net.bound_endpoint(listener)
+	testing.expect(t, eperr == nil)
+
+	http_srv := _CLI_RedTeam_HTTP_Server{listener = listener, port = ep.port}
+	srv_th := thread.create(_cli_redteam_http_server_proc)
+	srv_th.data = &http_srv
+	thread.start(srv_th)
+	defer {
+		sync.atomic_store_explicit(&http_srv.stop, true, .Release)
+		_ = net.shutdown(http_srv.listener, .Both)
+		if wake_s, werr := net.dial_tcp_from_endpoint(
+			net.Endpoint{address = net.IP4_Loopback, port = http_srv.port},
+		); werr == nil {
+			net.close(wake_s)
+		}
+		net.close(http_srv.listener)
+		thread.join(srv_th)
+		thread.destroy(srv_th)
+	}
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-rt6-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// Write mimir.toml with a BOGUS default url ("http://127.0.0.1:1") and custom testid_attr = "data-cy"!
+	// Scenario `.e2e.toml` sets its OWN valid `base_url` + `timeout_ms` — proving P0-8 & P0-11!
+	_write_file(
+		t,
+		tmp_dir,
+		{"mimir.toml"},
+		"[workspace]\n" +
+		"include = [\"src/**\"]\n" +
+		"ignore = [\".git/**\", \"node_modules/**\", \".mimir/**\"]\n" +
+		"respect_gitignore = true\n" +
+		"threads = 1\n" +
+		"\n" +
+		"[test.e2e]\n" +
+		"url = \"http://127.0.0.1:1\"\n" +
+		"testid_attr = \"data-cy\"\n" +
+		"navigation_timeout_ms = 15000\n" +
+		"expect_timeout_ms = 2000\n" +
+		"action_timeout_ms = 2000\n" +
+		"fail_on_console_error = true\n",
+		alloc,
+	)
+
+	toml_sc := fmt.aprintf(
+		"name = \"scenario-precedence\"\n" +
+		"base_url = \"http://127.0.0.1:%d\"\n" +
+		"timeout_ms = 4000\n" +
+		"\n" +
+		"[[steps]]\n" +
+		"action = \"goto\"\n" +
+		"url = \"/?console_err=1\"\n" +
+		"\n" +
+		"[[steps]]\n" +
+		"action = \"click\"\n" +
+		"selector = \"testid=custom-btn\"\n" +
+		"\n" +
+		"[[steps]]\n" +
+		"action = \"expect\"\n" +
+		"assert = \"text\"\n" +
+		"selector = \"#out\"\n" +
+		"text = \"clicked-cy\"\n",
+		ep.port,
+		allocator = alloc,
+	)
+	defer delete(toml_sc, alloc)
+	_write_file(t, tmp_dir, {"tests", "e2e", "custom.e2e.toml"}, toml_sc, alloc)
+
+	// 3a. Without `--no-fail-on-console-error`: console.error fails with X9475 (exit 1),
+	//     yet `base_url` AND `testid=custom-btn` (`data-cy`) succeeded on steps 0..2!
+	{
+		c := _run_capture({"test", "e2e", "tests/e2e/custom.e2e.toml", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, `"passed_steps":3`), "scenario base_url + data-cy testid_attr must pass all 3 steps")
+		testing.expect(t, strings.contains(c.stdout, `"X9475"`), "console error must trigger X9475")
+	}
+
+	// 3b. With `--no-fail-on-console-error`: same scenario passes cleanly (exit 0)!
+	{
+		c := _run_capture({"test", "e2e", "tests/e2e/custom.e2e.toml", "--no-fail-on-console-error", "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "--no-fail-on-console-error expected exit 0, got %v (stderr=%q stdout=%q)", c.code, c.stderr, c.stdout)
+		testing.expect(t, strings.contains(c.stdout, `"passed":true`))
+	}
+
+	// 4. Live daemon regressions: multi-line --steps JSON (P0-1), ambiguous expect negate/hidden (P0-2),
+	//    --timeout-ms firing cleanly on daemon (P0-5), delta fail_on_console_error (P1-1), browser_run JSONL (P1-5)!
+	d, init_detail, init_err := _browser_daemon_init(
+		_Browser_Daemon_Config{
+			workspace_root = tmp_dir,
+			session_name   = "rt6",
+			viewport       = "1280x720",
+			testid_attr    = "data-cy",
+			idle_timeout_s = 60,
+			ready_pipe_fd  = -1,
+			browser_opts   = bproc.Chrome_Options{
+				browser_path = disc.path,
+				sandbox      = .Auto,
+				headed       = false,
+			},
+		},
+		alloc,
+	)
+	delete(init_detail, alloc)
+	testing.expect(t, init_err == .None && d != nil)
+	if init_err != .None || d == nil {
+		return
+	}
+
+	d_th := thread.create(_cli_daemon_thread_proc)
+	d_th.data = d
+	thread.start(d_th)
+	defer {
+		_browser_daemon_request_stop(d)
+		thread.join(d_th)
+		thread.destroy(d_th)
+		_browser_daemon_destroy(d)
+	}
+
+	// 4a. P0-1 + P1-5: Multi-line `--steps` JSON works cleanly over newline-delimited IPC and emits `"type":"browser_run"` + `"session":"rt6"`!
+	multiline_steps := fmt.aprintf(
+		"[\n  {{\n    \"action\": \"goto\",\n    \"url\": \"http://127.0.0.1:%d/\"\n  }},\n  {{\n    \"action\": \"click\",\n    \"selector\": \"testid=custom-btn\"\n  }}\n]",
+		ep.port,
+		allocator = alloc,
+	)
+	defer delete(multiline_steps, alloc)
+	{
+		c := _run_capture({"browser", "run", "--session", "rt6", "--steps", multiline_steps, "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "multiline --steps failed: code=%v stderr=%q stdout=%q", c.code, c.stderr, c.stdout)
+		testing.expect(t, strings.contains(c.stdout, `"type":"browser_run"`))
+		testing.expect(t, strings.contains(c.stdout, `"session":"rt6"`))
+		testing.expect(t, strings.contains(c.stdout, `"passed":true`))
+	}
+
+	// 4b. P0-2: `expect` with `negate: true` AND `hidden` on ambiguous locator (`button` matching 2 elements!)
+	//     MUST FAIL cleanly with X9455 (NEVER false-pass!).
+	{
+		c_neg := _run_capture(
+			{"browser", "run", "--session", "rt6", "--steps", `[{"action":"expect","assert":"visible","selector":"button","negate":true,"timeout_ms":200}]`, "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c_neg)
+		testing.expect_value(t, c_neg.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_neg.stdout, `"X9455"`), "negated expect on ambiguous locator must fail with X9455")
+
+		c_hid := _run_capture(
+			{"browser", "run", "--session", "rt6", "--steps", `[{"action":"expect","assert":"hidden","selector":"button","timeout_ms":200}]`, "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c_hid)
+		testing.expect_value(t, c_hid.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c_hid.stdout, `"X9455"`), "hidden expect on ambiguous locator must fail with X9455")
+	}
+
+	// 4c. P0-5: `--timeout-ms 150` fires cleanly on the daemon (exit 1, NOT IPC disconnect exit 3!).
+	{
+		c := _run_capture(
+			{"browser", "run", "--session", "rt6", "expect", "visible", "#does-not-exist", "--timeout-ms", "150", "--json"},
+			tmp_dir,
+			alloc,
+		)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, `"type":"browser_run"`))
+		testing.expect(t, strings.contains(c.stdout, `"passed":false`))
+	}
+
+	// 4d. P1-1: Scenario-level `fail_on_console_error: true` in `browser run --steps` fails with X9475 on delta console.error!
+	console_steps := fmt.aprintf(
+		`{{"fail_on_console_error":true,"steps":[{{"action":"goto","url":"http://127.0.0.1:%d/?console_err=1"}}]}}`,
+		ep.port,
+		allocator = alloc,
+	)
+	defer delete(console_steps, alloc)
+	{
+		c := _run_capture({"browser", "run", "--session", "rt6", "--steps", console_steps, "--json"}, tmp_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expect(t, strings.contains(c.stdout, `"X9475"`), "daemon fail_on_console_error must trigger X9475")
+	}
+}
+
+@(test)
+test_live_detached_browser_start_status_run_stop_binary :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Exercise the REAL detached `mimir browser start` (`spawn_detached_self`) -> `status` -> `run` -> `stop`
+	// lifecycle when `./bin/mimir` is built (skips cleanly if `make build` hasn't produced bin/mimir yet).
+	bin_path := ""
+	if os.is_file("bin/mimir") {
+		if abs_b, aerr := os.get_absolute_path("bin/mimir", alloc); aerr == nil {
+			bin_path = abs_b
+		}
+	} else if os.is_file("../../bin/mimir") {
+		if abs_b, aerr := os.get_absolute_path("../../bin/mimir", alloc); aerr == nil {
+			bin_path = abs_b
+		}
+	}
+	if len(bin_path) == 0 {
+		return
+	}
+	defer delete(bin_path, alloc)
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	if lerr != nil {
+		return
+	}
+	ep, eperr := net.bound_endpoint(listener)
+	testing.expect(t, eperr == nil)
+
+	http_srv := _CLI_RedTeam_HTTP_Server{listener = listener, port = ep.port}
+	srv_th := thread.create(_cli_redteam_http_server_proc)
+	srv_th.data = &http_srv
+	thread.start(srv_th)
+	defer {
+		sync.atomic_store_explicit(&http_srv.stop, true, .Release)
+		_ = net.shutdown(http_srv.listener, .Both)
+		if wake_s, werr := net.dial_tcp_from_endpoint(
+			net.Endpoint{address = net.IP4_Loopback, port = http_srv.port},
+		); werr == nil {
+			net.close(wake_s)
+		}
+		net.close(http_srv.listener)
+		thread.join(srv_th)
+		thread.destroy(srv_th)
+	}
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-detached-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	page_url := fmt.aprintf("http://127.0.0.1:%d/", ep.port, allocator = alloc)
+	defer delete(page_url, alloc)
+
+	// 1. Detached `mimir browser start --session det1 --url <page_url> --json` (exercises spawn_detached_self + P0-4 IPC goto!).
+	{
+		st, out, err_b, perr := os.process_exec(os.Process_Desc{
+			working_dir = tmp_dir,
+			command     = []string{bin_path, "browser", "start", "--session", "det1", "--url", page_url, "--json"},
+		}, alloc)
+		defer delete(out, alloc)
+		defer delete(err_b, alloc)
+		testing.expectf(t, perr == nil && st.exited && st.exit_code == 0, "detached browser start failed: code=%d stderr=%q stdout=%q", st.exit_code, string(err_b), string(out))
+		testing.expect(t, strings.contains(string(out), `"type":"browser_start"`))
+		testing.expect(t, strings.contains(string(out), `"already_running":false`))
+	}
+
+	// Ensure stop always cleans up even if an intermediate assertion fails.
+	defer {
+		_, so, se, _ := os.process_exec(os.Process_Desc{
+			working_dir = tmp_dir,
+			command     = []string{bin_path, "browser", "stop", "--session", "det1"},
+		}, alloc)
+		delete(so, alloc)
+		delete(se, alloc)
+	}
+
+	// 2. `status` reports running + chrome up + initial URL loaded!
+	{
+		st, out, err_b, perr := os.process_exec(os.Process_Desc{
+			working_dir = tmp_dir,
+			command     = []string{bin_path, "browser", "status", "--session", "det1", "--json"},
+		}, alloc)
+		defer delete(out, alloc)
+		defer delete(err_b, alloc)
+		testing.expectf(t, perr == nil && st.exited && st.exit_code == 0, "status failed: stderr=%q", string(err_b))
+		testing.expect(t, strings.contains(string(out), `"running":true`))
+		testing.expect(t, strings.contains(string(out), `"browser_running":true`))
+		testing.expect(t, strings.contains(string(out), page_url))
+	}
+
+	// 3. `run` executes shorthand click + expect cleanly against detached daemon!
+	{
+		st, out, err_b, perr := os.process_exec(os.Process_Desc{
+			working_dir = tmp_dir,
+			command     = []string{bin_path, "browser", "run", "--session", "det1", "click", "#b1", "--json"},
+		}, alloc)
+		defer delete(out, alloc)
+		defer delete(err_b, alloc)
+		testing.expectf(t, perr == nil && st.exited && st.exit_code == 0, "run click failed: stderr=%q stdout=%q", string(err_b), string(out))
+		testing.expect(t, strings.contains(string(out), `"type":"browser_run"`))
+		testing.expect(t, strings.contains(string(out), `"passed":true`))
+	}
+	{
+		st, out, err_b, perr := os.process_exec(os.Process_Desc{
+			working_dir = tmp_dir,
+			command     = []string{bin_path, "browser", "run", "--session", "det1", "expect", "text", "#out", "clicked-cy", "--json"},
+		}, alloc)
+		defer delete(out, alloc)
+		defer delete(err_b, alloc)
+		testing.expectf(t, perr == nil && st.exited && st.exit_code == 0, "run expect failed: stderr=%q stdout=%q", string(err_b), string(out))
+	}
+
+	// 4. `stop` cleanly shuts down detached daemon + Chrome and removes socket/state!
+	{
+		st, out, err_b, perr := os.process_exec(os.Process_Desc{
+			working_dir = tmp_dir,
+			command     = []string{bin_path, "browser", "stop", "--session", "det1", "--json"},
+		}, alloc)
+		defer delete(out, alloc)
+		defer delete(err_b, alloc)
+		testing.expectf(t, perr == nil && st.exited && st.exit_code == 0, "stop failed: stderr=%q", string(err_b))
+		testing.expect(t, strings.contains(string(out), `"stopped":true`))
+		testing.expect(t, strings.contains(string(out), `"was_running":true`))
+	}
+
+	// 5. `status` confirms stopped!
+	{
+		st, out, err_b, perr := os.process_exec(os.Process_Desc{
+			working_dir = tmp_dir,
+			command     = []string{bin_path, "browser", "status", "--session", "det1", "--json"},
+		}, alloc)
+		defer delete(out, alloc)
+		defer delete(err_b, alloc)
+		testing.expect(t, perr == nil && st.exited && st.exit_code == 0)
+		testing.expect(t, strings.contains(string(out), `"running":false`))
 	}
 }

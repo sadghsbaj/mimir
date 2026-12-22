@@ -175,8 +175,8 @@ REGISTERED_COMMANDS := [15]Command_Meta{
 		usage   = "mimir test [paths...] [--changed] [--base <ref>] [--coverage] [--coverage-provider <p>] [--filter|-t <pat>] [--bail] [--timeout-ms <N>] [--runner <r>] [--config <path>] [--json]\n       mimir test <e2e|mutate|fuzz> [args] [flags]",
 		details = "subcommands:\n" +
 			"  e2e [files|dirs...] Run declarative TOML/JSON E2E scenarios via native Chrome-CDP\n" +
-			"  mutate [paths...]   AST mutation testing (Track T4)\n" +
-			"  fuzz [paths...]     Property & fuzz testing (Track T5)\n" +
+			"  mutate [paths...]   Native AST mutation testing (schemata + warm Vitest workers)\n" +
+			"  fuzz [targets...]   Coverage-guided property & fuzz testing (V8 edge feedback + shrinker)\n" +
 			"unit test flags (default = all tests):\n" +
 			"  --changed                 Scope via git changes + mimir map blast radius (auto-escalates on config edits)\n" +
 			"  --base <ref>              Include commits in <ref>...HEAD (requires --changed)\n" +
@@ -188,7 +188,7 @@ REGISTERED_COMMANDS := [15]Command_Meta{
 			"  --runner <r>              auto|vitest|node|custom\n" +
 			"  --config <path>           Explicit path to mimir.toml\n" +
 			"  --json                    Output strict RFC 8259 JSONL\n" +
-			"  -h, --help                Show help (also 'mimir test e2e --help')\n",
+			"  -h, --help                Show help (also 'mimir test <e2e|mutate|fuzz> --help')\n",
 	},
 	{
 		id      = .Browser,
@@ -197,7 +197,7 @@ REGISTERED_COMMANDS := [15]Command_Meta{
 		usage   = "mimir browser <start|run|snapshot|screenshot|status|stop> [args] [flags]",
 		details = "subcommands:\n" +
 			"  start [--session <name>] [--url <url>] [--browser <path>] [--headed|--headless] [--viewport <v>] [--idle-timeout <s>] [--no-sandbox <m>] [--json]\n" +
-			"  run [--session <name>] (--steps <json> | --file <path> | <action> [args...]) [--json]\n" +
+			"  run [--session <name>] [--timeout-ms <N>] (--steps <json> | --file <path> | <action> [args...]) [--json]\n" +
 			"  snapshot [--session <name>] [--scope <sel>] [-i|--interactive-only] [--max-depth <N>] [--max-bytes <N>] [--json]\n" +
 			"  screenshot [--session <name>] [--out <path>] [--selector <sel>] [--full-page] [--format png|jpeg] [--quality <1..100>] [--json]\n" +
 			"  status [--session <name>] [--json]\n" +

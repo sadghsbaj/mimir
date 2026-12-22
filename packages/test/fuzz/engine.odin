@@ -85,12 +85,23 @@ _resolve_effective_opts :: proc(opts: Fuzz_Options, allocator: mem.Allocator) ->
 	}
 
 	if len(opts.cache_dir) > 0 {
-		abs_c, err := os.get_absolute_path(opts.cache_dir, allocator)
-		if err != nil {
-			delete(eff.project_root, allocator)
-			return {}, false
+		if abs_c, err := os.get_absolute_path(opts.cache_dir, allocator); err == nil {
+			eff.cache_dir = abs_c
+		} else if filepath.is_abs(opts.cache_dir) {
+			cl_c, cl_err := filepath.clean(opts.cache_dir, allocator)
+			if cl_err != .None {
+				delete(eff.project_root, allocator)
+				return {}, false
+			}
+			eff.cache_dir = cl_c
+		} else {
+			joined_c, jerr := os.join_path({eff.project_root, opts.cache_dir}, allocator)
+			if jerr != .None {
+				delete(eff.project_root, allocator)
+				return {}, false
+			}
+			eff.cache_dir = joined_c
 		}
-		eff.cache_dir = abs_c
 	} else {
 		cdir, jerr := os.join_path({eff.project_root, ".mimir", "cache", "fuzz"}, allocator)
 		if jerr != .None {

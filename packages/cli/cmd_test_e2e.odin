@@ -4,9 +4,11 @@ package mimir_cli
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:path/filepath"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import driver "mimir_browser:driver"
 import bproc "mimir_browser:proc"
 import runner "mimir_browser:runner"
@@ -84,6 +86,7 @@ _cmd_test_e2e :: proc(
 	has_timeout := false
 	cli_timeout_ms := 0
 	flag_fail_console := false
+	flag_no_fail_console := false
 	flag_fail_network := false
 	flag_no_screenshot := false
 	has_no_sandbox := false
@@ -122,6 +125,10 @@ _cmd_test_e2e :: proc(
 			}
 			if arg == "--fail-on-console-error" {
 				flag_fail_console = true
+				continue
+			}
+			if arg == "--no-fail-on-console-error" {
+				flag_no_fail_console = true
 				continue
 			}
 			if arg == "--fail-on-network-error" {
@@ -227,19 +234,21 @@ _cmd_test_e2e :: proc(
 		_write_err_line(io_ctx.stderr, "error: '--headed' and '--headless' cannot be combined")
 		return .Usage_Or_Config
 	}
+	if flag_fail_console && flag_no_fail_console {
+		_write_err_line(io_ctx.stderr, "error: '--fail-on-console-error' and '--no-fail-on-console-error' cannot be combined")
+		return .Usage_Or_Config
+	}
 	if has_steps && len(pos_paths) > 0 {
 		_write_err_line(io_ctx.stderr, "error: '--steps' cannot be combined with positional scenario files/dirs")
 		return .Usage_Or_Config
 	}
 
 	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	cfg, has_disk_cfg, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	cfg, _, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
 	if cfg_code != .Ok {
 		return cfg_code
 	}
-	defer if has_disk_cfg {
-		config.config_destroy(&cfg)
-	}
+	defer config.config_destroy(&cfg)
 
 	e2e_cfg := cfg.test.e2e
 
@@ -425,39 +434,69 @@ _cmd_test_e2e :: proc(
 	defer driver.browser_close(br)
 
 	// 5. Execute scenarios sequentially against shared Chrome (each in its own isolated BrowserContext).
-	eff_timeout := cli_timeout_ms if has_timeout else e2e_cfg.action_timeout_ms
-	eff_fail_console := flag_fail_console || e2e_cfg.fail_on_console_error
+	eff_fail_console := false if flag_no_fail_console else (flag_fail_console || e2e_cfg.fail_on_console_error)
 	eff_fail_network := flag_fail_network || e2e_cfg.fail_on_network_error
 	eff_screenshot_on_failure := !flag_no_screenshot && e2e_cfg.screenshot_on_failure
 
 	passed_count := 0
 	failed_count := 0
 
-	for &sc in scenarios {
+	for &sc, sc_idx in scenarios {
+		if flag_no_fail_console {
+			sc.fail_on_console_error = false
+		}
+
+		// P0-9: In shared-Chrome mode, check liveness before each scenario i > 0 and relaunch once if dead!
+		if sc_idx > 0 {
+			chrome_dead := br == nil ||
+				br.cdp == nil ||
+				sync.atomic_load_explicit(&br.cdp.closed, .Acquire) ||
+				(br.chrome != nil && bproc.try_wait(&br.chrome.child))
+			if chrome_dead {
+				driver.browser_close(br)
+				br = nil
+				relaunched, rel_detail, rel_err := driver.browser_launch(chrome_opts, allocator)
+				if rel_err != .None {
+					_write_err_line(
+						io_ctx.stderr,
+						"E[",
+						driver.driver_error_code(rel_err),
+						"] shared Chrome exited and relaunch failed: ",
+						rel_detail,
+					)
+					delete(rel_detail, allocator)
+					return .Diag_Error
+				}
+				delete(rel_detail, allocator)
+				br = relaunched
+			}
+		}
+
+		// P0-8 & P0-11: Preserve scenario-level base_url and timeout_ms over mimir.toml defaults,
+		// while CLI --url / --timeout-ms always take top precedence, and wire navigation/expect/testid_attr!
+		sc_base_url := cli_url if has_url else (sc.base_url if len(sc.base_url) > 0 else e2e_cfg.url)
+		sc_action_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else e2e_cfg.action_timeout_ms)
+		sc_expect_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else e2e_cfg.expect_timeout_ms)
+		sc_nav_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else e2e_cfg.navigation_timeout_ms)
+
 		rr, rerr := runner.run_scenario(
 			&sc,
 			runner.Run_Options{
-				workspace_root        = cfg.project_root,
-				base_url_override     = eff_url,
-				existing_browser      = br,
-				default_timeout_ms    = eff_timeout,
-				max_runs              = e2e_cfg.max_runs,
-				fail_on_console_error = eff_fail_console,
-				fail_on_network_error = eff_fail_network,
+				workspace_root                = cfg.project_root,
+				base_url_override             = sc_base_url,
+				existing_browser              = br,
+				default_timeout_ms            = sc_action_to,
+				navigation_timeout_ms         = sc_nav_to,
+				expect_timeout_ms             = sc_expect_to,
+				testid_attr                   = e2e_cfg.testid_attr,
+				max_runs                      = e2e_cfg.max_runs,
+				fail_on_console_error         = eff_fail_console,
+				fail_on_network_error         = eff_fail_network,
+				disable_screenshot_on_failure = !eff_screenshot_on_failure,
 			},
 			allocator,
 		)
 		defer runner.run_result_destroy(&rr)
-
-		if !eff_screenshot_on_failure {
-			for &st in rr.steps {
-				if len(st.failure_screenshot) > 0 {
-					_ = os.remove(st.failure_screenshot)
-					delete(st.failure_screenshot, rr.allocator)
-					st.failure_screenshot = ""
-				}
-			}
-		}
 
 		if rerr == .None && rr.passed {
 			passed_count += 1
@@ -526,6 +565,7 @@ _write_test_e2e_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"  --video                      Record screencast (MP4 via ffmpeg or JPEG frames)\n" +
 		"  --timeout-ms <N>             Default step/action timeout in ms\n" +
 		"  --fail-on-console-error      Fail scenario on console.error or uncaught pageerror\n" +
+		"  --no-fail-on-console-error   Do not fail scenario on console.error or uncaught pageerror\n" +
 		"  --fail-on-network-error      Fail scenario on failed or 4xx/5xx HTTP responses\n" +
 		"  --no-screenshot-on-failure   Disable failure screenshot artifact capture\n" +
 		"  --no-sandbox <mode>          Chrome sandbox policy: auto|always|never\n" +
@@ -569,14 +609,26 @@ _collect_e2e_explicit_paths :: proc(
 			_write_err_line(io_ctx.stderr, "error: E2E path not found: '", raw, "'")
 			return .Usage_Or_Config
 		}
-		if os.is_directory(resolved) {
-			if !_walk_e2e_dir(resolved, resolved, nil, &seen, out_files, allocator) {
+		canon := resolved
+		owns_canon := false
+		if abs_p, aerr := os.get_absolute_path(resolved, allocator); aerr == nil && len(abs_p) > 0 {
+			canon = abs_p
+			owns_canon = true
+		} else if cl_p, cerr := filepath.clean(resolved, allocator); cerr == .None && len(cl_p) > 0 {
+			canon = cl_p
+			owns_canon = true
+		}
+		defer if owns_canon {
+			delete(canon, allocator)
+		}
+		if os.is_directory(canon) {
+			if !_walk_e2e_dir(canon, canon, nil, &seen, out_files, allocator) {
 				_write_err_line(io_ctx.stderr, "error: failed to scan E2E directory '", raw, "'")
 				return .IO_Error
 			}
 		} else {
-			if _, dup := seen[resolved]; !dup {
-				cloned, cerr := strings.clone(resolved, allocator)
+			if _, dup := seen[canon]; !dup {
+				cloned, cerr := strings.clone(canon, allocator)
 				if cerr != .None {
 					_write_err_line(io_ctx.stderr, "error: out of memory")
 					return .IO_Error
@@ -716,10 +768,16 @@ _walk_e2e_dir :: proc(
 	return true
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _wrap_scenario_with_video :: proc(sc: ^runner.Scenario) -> bool {
 	if sc == nil || sc.allocator.procedure == nil {
 		return false
+	}
+	// P1-2: Do not double-wrap scenarios that already contain an explicit record_start step!
+	for st in sc.steps {
+		if st.kind == .Record_Start {
+			return true
+		}
 	}
 	a := sc.allocator
 	new_steps, err := make([]runner.Step, len(sc.steps) + 2, a)

@@ -30,8 +30,9 @@ mimir test e2e [files/dirs...] [flags]
 | `--headed` / `--headless` | bool (def headless) | Visible window vs `--headless=new` (mutually exclusive). |
 | `--viewport <v>` | `desktop\|laptop\|tablet\|mobile\|WxH` | Viewport preset (`1440x900`, `1280x800`, `768x1024`, `390x844`) or `WxH` (def `1280x720`). |
 | `--video` | bool | Record screencast (MP4 via `ffmpeg` if available, else JPEG frames + `ffconcat`). |
-| `--timeout-ms <N>` | `1..300000` | Default step/action timeout override. |
+| `--timeout-ms <N>` | `1..300000` | Default step/action/expect/navigation timeout override (CLI > scenario `timeout_ms` > config). |
 | `--fail-on-console-error` | bool | Fail scenario on any `console.error` or uncaught `pageerror` (default `true` in config). |
+| `--no-fail-on-console-error` | bool | Disable failing scenario on `console.error` or uncaught `pageerror` (overrides config/scenario). |
 | `--fail-on-network-error` | bool | Fail scenario on failed or 4xx/5xx HTTP responses. |
 | `--no-screenshot-on-failure` | bool | Disable automatic `failure-step-NN.png` artifact on failure. |
 | `--no-sandbox <m>` | `auto\|always\|never` | Chrome sandbox policy. |
@@ -45,10 +46,10 @@ Maintains a live persistent tab/session (cookies, DOM, SPA state, `@eN` snapshot
 | Command | Flags / Usage | Purpose |
 |---|---|---|
 | `mimir browser start` | `[--session <name>] [--url <url>] [--browser <path>] [--headed\|--headless] [--viewport <v>] [--idle-timeout <s>] [--no-sandbox <m>] [--config <path>] [--json]` | Start detached Chrome daemon (idempotent if already running). |
-| `mimir browser run` | `[--session <name>] (--steps <json> \| --file <path> \| <action> [args...]) [--timeout-ms <N>] [--config <path>] [--json]` | Execute 1-liner shorthand, batch JSON `--steps`, or `.e2e.toml`/`.e2e.json` `--file` on the live session. |
+| `mimir browser run` | `[--session <name>] [--timeout-ms <N>] (--steps <json> \| --file <path> \| <action> [args...]) [--config <path>] [--json]` | Execute 1-liner shorthand, batch JSON `--steps` (including multi-line JSON), or `.e2e.toml`/`.e2e.json` `--file` on the live session. `--json` emits `{"type":"browser_run","ok":...,"session":"...","result":{...}}`. |
 | `mimir browser snapshot` | `[--session <name>] [--scope <sel>] [-i\|--interactive-only] [--max-depth <N>] [--max-bytes <N>] [--config <path>] [--json]` | Print compact Accessibility tree with `@e1`, `@e2`, ... element refs usable directly as locators. |
 | `mimir browser screenshot` | `[--session <name>] [--out <path>] [--selector <sel>] [--full-page] [--format png\|jpeg] [--quality <1..100>] [--config <path>] [--json]` | Save PNG/JPEG screenshot confined to workspace (default `.mimir/cache/e2e/screenshots/shot-<ms>.png`). |
-| `mimir browser status` | `[--session <name>] [--config <path>] [--json]` | Report running/stopped state, PID, Chrome status, request count, current URL. |
+| `mimir browser status` | `[--session <name>] [--config <path>] [--json]` | Report running/stopped state (`busy: true` if daemon PID is alive but busy on status timeout), PID, Chrome liveness, request count, current URL. |
 | `mimir browser stop` | `[--session <name>] [--config <path>] [--json]` | Gracefully shut down daemon and Chrome and wait for clean teardown. |
 
 ### `mimir browser run` Shorthand Actions
@@ -65,7 +66,7 @@ Locators support strict single-match enforcement (multiple matches fail with `X9
 | `text=<s\|"s">` / `text==<s>` | Substring / exact visible text match | `text=Welcome`, `text=="Exact"` |
 | `label=<s>` / `label==<s>` | Form control by associated `<label>` / `aria-label` | `label=Email` |
 | `placeholder=<s>` / `placeholder==<s>` | Input by `placeholder` attribute | `placeholder="Search..."` |
-| `testid=<id>` | Element by `[data-testid="<id>"]` | `testid=submit-btn` |
+| `testid=<id>` | Element by `[<testid_attr>="<id>"]` (default `data-testid`; configurable via `[test.e2e].testid_attr`) | `testid=submit-btn` |
 | `css=<sel>` or bare `<sel>` | CSS selector | `#email`, `form.login >> input[type=email]` |
 | `first` / `last` / `nth=<N>` | Chain narrowing combinators | `role=listitem >> nth=0` |
 
@@ -101,13 +102,17 @@ Locators support strict single-match enforcement (multiple matches fail with `X9
 | `X9452` | Chrome process launch failure | `X9464` | Invalid driver argument |
 | `X9453` | Invalid locator syntax | `X9465` | Path escapes workspace/run_dir |
 | `X9454` | Element not found | `X9466` | Artifact/file I/O error |
-| `X9455` | Ambiguous locator (>1 match) | `X9470` | DSL TOML/JSON syntax error |
-| `X9456` | Stale `@eN` snapshot ref | `X9471` | Unknown DSL key |
-| `X9457` | Element not actionable | `X9472` | DSL field type mismatch |
-| `X9458` | Element not visible | `X9473` | DSL step validation error |
-| `X9459` | Element not enabled | `X9474` | `expect` assertion failed |
-| `X9460` | Element not editable | `X9475` | `console.error` / uncaught `pageerror` |
-| `X9461` | Element obscured by another node | `X9476` | Failed or 4xx/5xx HTTP response |
+| `X9455` | Ambiguous locator (>1 match) | `X9467` | Memory allocation failure |
+| `X9456` | Stale `@eN` snapshot ref | `X9470` | DSL TOML/JSON syntax error |
+| `X9457` | Element not actionable | `X9471` | Unknown DSL key |
+| `X9458` | Element not visible | `X9472` | DSL field type mismatch |
+| `X9459` | Element not enabled | `X9473` | DSL step validation error |
+| `X9460` | Element not editable | `X9474` | `expect` assertion failed |
+| `X9461` | Element obscured by another node | `X9475` | `console.error` / uncaught `pageerror` |
+| `X9462` | Action / wait / navigation timeout | `X9476` | Failed or 4xx/5xx HTTP response |
+| `X9463` | JS `eval` exception | | |
+| `X9464` | Invalid driver argument | | |
+| `X9465` | Path escapes workspace/run_dir | | |
 
 ## 7. Copy-Pasteable Examples
 
