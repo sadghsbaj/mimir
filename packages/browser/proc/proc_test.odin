@@ -8,6 +8,7 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 import bws "mimir_browser:ws"
 
 @(test)
@@ -406,16 +407,21 @@ test_extract_dev_server_url_custom_pattern_and_ssrf :: proc(t: ^testing.T) {
 
 @(test)
 test_reserve_ephemeral_loopback_port_and_merge_stdout :: proc(t: ^testing.T) {
-	port, err := reserve_ephemeral_loopback_port()
-	testing.expect_value(t, err, Proc_Error.None)
-	testing.expect(t, port > 0 && port <= 65535)
-
 	// Verify the reserved port was closed and can be bound immediately.
-	sock, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = port})
-	testing.expect(t, lerr == nil)
-	if lerr == nil {
-		net.close(sock)
+	// Retry briefly in case a parallel test grabs the same kernel ephemeral port in the tiny TOCTOU window.
+	bound_ok := false
+	for _ in 0 ..< 4 {
+		port, err := reserve_ephemeral_loopback_port()
+		testing.expect_value(t, err, Proc_Error.None)
+		testing.expect(t, port > 0 && port <= 65535)
+		sock, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = port})
+		if lerr == nil {
+			net.close(sock)
+			bound_ok = true
+			break
+		}
 	}
+	testing.expect(t, bound_ok)
 
 	// Verify `merge_stdout_to_stderr` combines both stdout and stderr into `child.stderr_fd`.
 	py, py_found := find_in_path("python3", context.allocator)
@@ -731,6 +737,8 @@ test_dev_server_safe_reuse_ready_contains :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(detail_bad, "HTTP 200"))
 	testing.expect(t, strings.contains(detail_bad, "ready_contains"))
 	testing.expect(t, strings.contains(detail_bad, "refusing to test wrong app"))
+	testing.expect(t, strings.contains(detail_bad, "(use '{port}' or url='auto' for isolated E2E ports)"))
+	testing.expect(t, !strings.contains(detail_bad, "%!"))
 }
 
 @(test)
@@ -875,4 +883,440 @@ test_stale_profile_sweep :: proc(t: ^testing.T) {
 	sweep_stale_profiles(root, context.allocator)
 	testing.expect(t, !os.exists(dead_dir))
 	testing.expect(t, os.exists(live_dir))
+}
+
+@(test)
+test_url_regex_hardening_dos_charclass_iterative_zero_quant :: proc(t: ^testing.T) {
+	// 1. P0-1: Nested empty quantifier compile-time DoS completes cleanly in < 5ms (< 50ms under ASan).
+	compile_limit := 50 * time.Millisecond when (.Address in ODIN_SANITIZER_FLAGS) else 5 * time.Millisecond
+	{
+		start := time.tick_now()
+		re, ok := url_regex_compile("((((((?:){256}){256}){256}){256}){256}){256}", context.allocator)
+		elapsed := time.tick_since(start)
+		if ok {
+			url_regex_destroy(&re)
+		}
+		testing.expectf(
+			t,
+			elapsed < compile_limit,
+			"nested empty quantifier compile took %v (expected < %v)",
+			elapsed,
+			compile_limit,
+		)
+	}
+	{
+		start := time.tick_now()
+		re, ok := url_regex_compile("(?:(?:(?:(?:(?:){256}){256}){256}){256}){256}", context.allocator)
+		elapsed := time.tick_since(start)
+		if ok {
+			url_regex_destroy(&re)
+		}
+		testing.expectf(
+			t,
+			elapsed < compile_limit,
+			"non-capturing nested empty quantifier compile took %v (expected < %v)",
+			elapsed,
+			compile_limit,
+		)
+	}
+	{
+		// Pattern exceeding compile-step / instruction budget must reject cleanly in < 5ms (< 50ms under ASan).
+		start := time.tick_now()
+		re, ok := url_regex_compile("((a?){256}){256}", context.allocator)
+		elapsed := time.tick_since(start)
+		if ok {
+			url_regex_destroy(&re)
+		}
+		testing.expect(t, !ok)
+		testing.expectf(
+			t,
+			elapsed < compile_limit,
+			"over-budget regex compile took %v (expected < %v)",
+			elapsed,
+			compile_limit,
+		)
+	}
+
+	// 2. P1-4: Case-insensitive character class ranges spanning ASCII uppercase + punctuation (`[A-_]`, `[A-z]`).
+	{
+		re, ok := url_regex_compile(`^(?i:[A-_]+)$`, context.allocator)
+		testing.expect(t, ok)
+		defer url_regex_destroy(&re)
+		sc, sc_ok := pike_scratch_init(&re, context.allocator)
+		testing.expect(t, sc_ok)
+		defer pike_scratch_destroy(&sc)
+
+		_, m_upper := url_regex_match_line(&re, &sc, "AZ")
+		_, m_lower := url_regex_match_line(&re, &sc, "az")
+		_, m_punct := url_regex_match_line(&re, &sc, "_[]^")
+		_, m_mixed := url_regex_match_line(&re, &sc, "aZ_[]")
+		_, m_backtick := url_regex_match_line(&re, &sc, "`")
+		_, m_digit := url_regex_match_line(&re, &sc, "0")
+		testing.expect(t, m_upper)
+		testing.expect(t, m_lower)
+		testing.expect(t, m_punct)
+		testing.expect(t, m_mixed)
+		testing.expect(t, !m_backtick)
+		testing.expect(t, !m_digit)
+	}
+	{
+		re, ok := url_regex_compile(`^(?i:[A-z]+)$`, context.allocator)
+		testing.expect(t, ok)
+		defer url_regex_destroy(&re)
+		sc, sc_ok := pike_scratch_init(&re, context.allocator)
+		testing.expect(t, sc_ok)
+		defer pike_scratch_destroy(&sc)
+
+		_, m_ok := url_regex_match_line(&re, &sc, "AaZz_[]")
+		_, m_bad := url_regex_match_line(&re, &sc, "0@")
+		testing.expect(t, m_ok)
+		testing.expect(t, !m_bad)
+	}
+	{
+		re, ok := url_regex_compile(`^(?i:[^A-_]+)$`, context.allocator)
+		testing.expect(t, ok)
+		defer url_regex_destroy(&re)
+		sc, sc_ok := pike_scratch_init(&re, context.allocator)
+		testing.expect(t, sc_ok)
+		defer pike_scratch_destroy(&sc)
+
+		_, m_excluded_lower := url_regex_match_line(&re, &sc, "a")
+		_, m_excluded_under := url_regex_match_line(&re, &sc, "_")
+		_, m_allowed := url_regex_match_line(&re, &sc, "012`")
+		testing.expect(t, !m_excluded_lower)
+		testing.expect(t, !m_excluded_under)
+		testing.expect(t, m_allowed)
+	}
+	{
+		// Case-sensitive `[A-_]` must NOT match lowercase letters.
+		re, ok := url_regex_compile(`^[A-_]+$`, context.allocator)
+		testing.expect(t, ok)
+		defer url_regex_destroy(&re)
+		sc, sc_ok := pike_scratch_init(&re, context.allocator)
+		testing.expect(t, sc_ok)
+		defer pike_scratch_destroy(&sc)
+
+		_, m_upper := url_regex_match_line(&re, &sc, "A_")
+		_, m_lower := url_regex_match_line(&re, &sc, "a")
+		testing.expect(t, m_upper)
+		testing.expect(t, !m_lower)
+	}
+
+	// 3. P2-5: Deep Split/Save chain executes iteratively without stack overflow.
+	{
+		// 7 * 256 = 1792 chained Split instructions (~3595 total insts) in one epsilon-closure wave.
+		pattern := "a{0,256}a{0,256}a{0,256}a{0,256}a{0,256}a{0,256}a{0,256}(b)"
+		re, ok := url_regex_compile(pattern, context.allocator)
+		testing.expect(t, ok)
+		defer url_regex_destroy(&re)
+		sc, sc_ok := pike_scratch_init(&re, context.allocator)
+		testing.expect(t, sc_ok)
+		defer pike_scratch_destroy(&sc)
+
+		got, matched := url_regex_match_line(&re, &sc, "xxb")
+		testing.expect(t, matched)
+		testing.expect_value(t, got, "b")
+	}
+
+	// 4. P2-6: `{0}` skipped body advances `next_group` so `(bar)` is numbered group 2 (not group 1).
+	{
+		re, ok := url_regex_compile(`prefix(foo){0}(bar)`, context.allocator)
+		testing.expect(t, ok)
+		defer url_regex_destroy(&re)
+		sc, sc_ok := pike_scratch_init(&re, context.allocator)
+		testing.expect(t, sc_ok)
+		defer pike_scratch_destroy(&sc)
+
+		// Group 1 `(foo)` was skipped, `(bar)` is group 2 -> must return full match `"prefixbar"`, NOT `"bar"`.
+		got, matched := url_regex_match_line(&re, &sc, "prefixbar")
+		testing.expect(t, matched)
+		testing.expect_value(t, got, "prefixbar")
+	}
+	{
+		re, ok := url_regex_compile(`X(?:(a)(b)){0}(c)`, context.allocator)
+		testing.expect(t, ok)
+		defer url_regex_destroy(&re)
+		sc, sc_ok := pike_scratch_init(&re, context.allocator)
+		testing.expect(t, sc_ok)
+		defer pike_scratch_destroy(&sc)
+
+		got, matched := url_regex_match_line(&re, &sc, "Xc")
+		testing.expect(t, matched)
+		testing.expect_value(t, got, "Xc")
+	}
+	{
+		re, ok := url_regex_compile(`X((foo){0}(bar))`, context.allocator)
+		testing.expect(t, ok)
+		defer url_regex_destroy(&re)
+		sc, sc_ok := pike_scratch_init(&re, context.allocator)
+		testing.expect(t, sc_ok)
+		defer pike_scratch_destroy(&sc)
+
+		// Outer `(...)` IS group 1 -> must capture `"bar"`.
+		got, matched := url_regex_match_line(&re, &sc, "Xbar")
+		testing.expect(t, matched)
+		testing.expect_value(t, got, "bar")
+	}
+}
+
+@(test)
+test_extract_dev_server_url_osc_case_brackets_and_multi_match :: proc(t: ^testing.T) {
+	// 1. ANSI OSC 8 clickable links terminated with BEL (\x07) and ST (\x1b\\).
+	u_bel, p_bel, ok_bel := extract_dev_server_url(
+		"  Local: \x1b]8;;http://127.0.0.1:5173/\x07http://127.0.0.1:5173/\x1b]8;;\x07\n",
+		"",
+		context.allocator,
+	)
+	defer delete(u_bel, context.allocator)
+	testing.expect(t, ok_bel)
+	testing.expect_value(t, u_bel, "http://127.0.0.1:5173")
+	testing.expect_value(t, p_bel, 5173)
+
+	u_st, p_st, ok_st := extract_dev_server_url(
+		"  Local: \x1b]8;;http://localhost:5174/\x1b\\http://localhost:5174/\x1b]8;;\x1b\\\n",
+		"",
+		context.allocator,
+	)
+	defer delete(u_st, context.allocator)
+	testing.expect(t, ok_st)
+	testing.expect_value(t, u_st, "http://localhost:5174")
+	testing.expect_value(t, p_st, 5174)
+
+	// Unterminated OSC on line 1 must not swallow URL on line 2.
+	u_unterm, p_unterm, ok_unterm := extract_dev_server_url(
+		"\x1b]0;broken title\nLocal: http://127.0.0.1:5175/\n",
+		"",
+		context.allocator,
+	)
+	defer delete(u_unterm, context.allocator)
+	testing.expect(t, ok_unterm)
+	testing.expect_value(t, u_unterm, "http://127.0.0.1:5175")
+	testing.expect_value(t, p_unterm, 5175)
+
+	// 2. Case-insensitive scheme canonicalization (`HTTP://`, `HtTpS://`).
+	u_ci1, p_ci1, ok_ci1 := extract_dev_server_url("Server: HTTP://LOCALHOST:5176/\n", "", context.allocator)
+	defer delete(u_ci1, context.allocator)
+	testing.expect(t, ok_ci1)
+	testing.expect_value(t, u_ci1, "http://localhost:5176")
+	testing.expect_value(t, p_ci1, 5176)
+
+	u_ci2, p_ci2, ok_ci2 := extract_dev_server_url("Server: HtTpS://127.0.0.1:8443/\n", "", context.allocator)
+	defer delete(u_ci2, context.allocator)
+	testing.expect(t, ok_ci2)
+	testing.expect_value(t, u_ci2, "https://127.0.0.1:8443")
+	testing.expect_value(t, p_ci2, 8443)
+
+	// 3. Bracket-adjacent URLs `[http://127.0.0.1:5173][ready]` and `[http://[::1]:5178][ready]`.
+	u_br1, p_br1, ok_br1 := extract_dev_server_url("[http://127.0.0.1:5173][ready]\n", "", context.allocator)
+	defer delete(u_br1, context.allocator)
+	testing.expect(t, ok_br1)
+	testing.expect_value(t, u_br1, "http://127.0.0.1:5173")
+	testing.expect_value(t, p_br1, 5173)
+
+	u_br2, p_br2, ok_br2 := extract_dev_server_url("[http://[::1]:5178][ready]\n", "", context.allocator)
+	defer delete(u_br2, context.allocator)
+	testing.expect(t, ok_br2)
+	testing.expect_value(t, u_br2, "http://[::1]:5178")
+	testing.expect_value(t, p_br2, 5178)
+
+	u_br3, p_br3, ok_br3 := extract_dev_server_url("[HTTP://127.0.0.1:5179][ok]\n", "", context.allocator)
+	defer delete(u_br3, context.allocator)
+	testing.expect(t, ok_br3)
+	testing.expect_value(t, u_br3, "http://127.0.0.1:5179")
+	testing.expect_value(t, p_br3, 5179)
+
+	// 4. Custom pattern advances past SSRF-rejected first match on the same line.
+	same_line := "Network: http://192.168.1.5:5173 | Local: http://127.0.0.1:5173\n"
+	u_adv1, p_adv1, ok_adv1 := extract_dev_server_url(same_line, `https?://\S+`, context.allocator)
+	defer delete(u_adv1, context.allocator)
+	testing.expect(t, ok_adv1)
+	testing.expect_value(t, u_adv1, "http://127.0.0.1:5173")
+	testing.expect_value(t, p_adv1, 5173)
+
+	u_adv2, p_adv2, ok_adv2 := extract_dev_server_url(
+		same_line,
+		`(?:Network|Local):\s+(https?://\S+)`,
+		context.allocator,
+	)
+	defer delete(u_adv2, context.allocator)
+	testing.expect(t, ok_adv2)
+	testing.expect_value(t, u_adv2, "http://127.0.0.1:5173")
+	testing.expect_value(t, p_adv2, 5173)
+
+	// Anchored `^` custom pattern must NOT falsely match mid-line after advancing past a rejected match.
+	_, _, ok_anchor_adv := extract_dev_server_url(
+		"Network: http://192.168.1.5:5173 | Network: http://127.0.0.1:5173\n",
+		`^Network:\s+(https?://\S+)`,
+		context.allocator,
+	)
+	testing.expect(t, !ok_anchor_adv)
+}
+
+@(test)
+test_dev_server_https_fail_fast :: proc(t: ^testing.T) {
+	expected_detail :: "HTTPS readiness probe is not supported for local E2E dev servers; use http://"
+
+	// 1. Static https:// URL fails fast without spawning or hanging 30s.
+	{
+		start := time.tick_now()
+		ds, detail, err := dev_server_start(
+			Dev_Server_Options{
+				url                = "https://127.0.0.1:8443",
+				startup_timeout_ms = 30_000,
+			},
+			context.allocator,
+		)
+		elapsed := time.tick_since(start)
+		defer delete(detail, context.allocator)
+		testing.expect(t, ds == nil)
+		testing.expect_value(t, err, Proc_Error.Invalid_Args)
+		testing.expect_value(t, detail, expected_detail)
+		testing.expect(t, elapsed < 500 * time.Millisecond)
+	}
+
+	// 2. Case-insensitive HTTPS:// static URL also fails fast.
+	{
+		ds, detail, err := dev_server_start(
+			Dev_Server_Options{
+				url                = "HTTPS://localhost:8443",
+				startup_timeout_ms = 30_000,
+			},
+			context.allocator,
+		)
+		defer delete(detail, context.allocator)
+		testing.expect(t, ds == nil)
+		testing.expect_value(t, err, Proc_Error.Invalid_Args)
+		testing.expect_value(t, detail, expected_detail)
+	}
+
+	py, py_found := find_in_path("python3", context.allocator)
+	testing.expect(t, py_found)
+	defer delete(py, context.allocator)
+
+	// 3. `{port}` template with https:// fails fast without spawning.
+	{
+		start := time.tick_now()
+		ds, detail, err := dev_server_start(
+			Dev_Server_Options{
+				url                = "https://127.0.0.1:{port}",
+				start_command      = {py, "-c", "import time; time.sleep(30)"},
+				startup_timeout_ms = 30_000,
+			},
+			context.allocator,
+		)
+		elapsed := time.tick_since(start)
+		defer delete(detail, context.allocator)
+		testing.expect(t, ds == nil)
+		testing.expect_value(t, err, Proc_Error.Invalid_Args)
+		testing.expect_value(t, detail, expected_detail)
+		testing.expect(t, elapsed < 500 * time.Millisecond)
+	}
+
+	// 4. Auto-detect server printing `https://127.0.0.1:8443/` fails fast cleanly instead of spinning 30s.
+	{
+		start := time.tick_now()
+		ds, detail, err := dev_server_start(
+			Dev_Server_Options{
+				url                = "auto",
+				start_command      = {py, "-u", "-c", "import time; print('Local: https://127.0.0.1:8443/', flush=True); time.sleep(30)"},
+				startup_timeout_ms = 30_000,
+				poll_interval_ms   = 50,
+			},
+			context.allocator,
+		)
+		elapsed := time.tick_since(start)
+		defer delete(detail, context.allocator)
+		testing.expect(t, ds == nil)
+		testing.expect_value(t, err, Proc_Error.Invalid_Args)
+		testing.expect_value(t, detail, expected_detail)
+		testing.expectf(t, elapsed < 3 * time.Second, "https auto-detect fail-fast took %v", elapsed)
+	}
+}
+
+@(test)
+test_dev_server_auto_detect_noisy_logs_and_no_newline :: proc(t: ^testing.T) {
+	py, py_found := find_in_path("python3", context.allocator)
+	testing.expect(t, py_found)
+	defer delete(py, context.allocator)
+
+	// 1. P0-2: Server prints `Local: http://127.0.0.1:<port>/\n` followed IMMEDIATELY by 64 KiB of junk logs.
+	//    Must NEVER evict the URL from the 16 KiB Stderr_Ring and must detect + probe cleanly!
+	noisy_script := `import sys, http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"NOISY_OK"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+bound_p = srv.server_address[1]
+junk = ("JUNK_LOG_LINE_" + ("x" * 112) + "\n") * 520
+sys.stdout.write(f"Local: http://127.0.0.1:{bound_p}/\n" + junk)
+sys.stdout.flush()
+srv.serve_forever()
+`
+	ds1, d1, e1 := dev_server_start(
+		Dev_Server_Options{
+			url                = "auto",
+			ready_path         = "/",
+			ready_contains     = "NOISY_OK",
+			start_command      = {py, "-u", "-c", noisy_script},
+			startup_timeout_ms = 5000,
+			poll_interval_ms   = 25,
+		},
+		context.allocator,
+	)
+	defer delete(d1, context.allocator)
+	testing.expectf(t, e1 == .None && ds1 != nil, "noisy-log auto-detect failed: err=%v detail=%q", e1, d1)
+	if ds1 != nil {
+		pid1 := ds1.child.pid
+		testing.expect(t, ds1.port > 0 && ds1.port <= 65535)
+		dev_server_stop(ds1)
+		testing.expect(t, !is_pid_alive(pid1))
+	}
+
+	// 2. Server flushes URL without trailing newline (and splits port across two writes with a short gap)
+	//    -> must wait for >= 250ms read-idle window and detect the complete untruncated port!
+	split_no_nl_script := `import sys, time, http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"IDLE_OK"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+p_str = str(srv.server_address[1])
+mid = max(1, len(p_str) // 2)
+sys.stdout.write("Local: http://127.0.0.1:" + p_str[:mid])
+sys.stdout.flush()
+time.sleep(0.06)
+sys.stdout.write(p_str[mid:])
+sys.stdout.flush()
+srv.serve_forever()
+`
+	ds2, d2, e2 := dev_server_start(
+		Dev_Server_Options{
+			url                = "auto",
+			ready_path         = "/",
+			ready_contains     = "IDLE_OK",
+			start_command      = {py, "-u", "-c", split_no_nl_script},
+			startup_timeout_ms = 5000,
+			poll_interval_ms   = 25,
+		},
+		context.allocator,
+	)
+	defer delete(d2, context.allocator)
+	testing.expectf(t, e2 == .None && ds2 != nil, "no-newline split-port auto-detect failed: err=%v detail=%q", e2, d2)
+	if ds2 != nil {
+		pid2 := ds2.child.pid
+		testing.expect(t, ds2.port > 0 && ds2.port <= 65535)
+		dev_server_stop(ds2)
+		testing.expect(t, !is_pid_alive(pid2))
+	}
 }

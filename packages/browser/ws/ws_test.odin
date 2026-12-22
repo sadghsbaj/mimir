@@ -498,3 +498,127 @@ test_ws_timeout_and_close_handshake :: proc(t: ^testing.T) {
 		testing.expect(t, srv.got_close_echo)
 	}
 }
+
+@(private = "file")
+Mock_HTTP_Server :: struct {
+	listener:            net.TCP_Socket,
+	port:                int,
+	mode:                enum {
+		Chunked_Empty,
+		Chunked_Multi,
+	},
+	saw_accept_identity: bool,
+}
+
+@(private = "file")
+mock_http_server_proc :: proc(t: ^thread.Thread) {
+	srv := (^Mock_HTTP_Server)(t.data)
+	client_sock, _, accept_err := net.accept_tcp(srv.listener)
+	if accept_err != nil {
+		return
+	}
+	defer net.close(client_sock)
+
+	req_buf: [4096]u8
+	req_len := 0
+	for req_len < len(req_buf) {
+		n, err := net.recv_tcp(client_sock, req_buf[req_len:])
+		if err != nil || n <= 0 {
+			return
+		}
+		req_len += n
+		if find_crlfcrlf(req_buf[:req_len]) >= 0 {
+			break
+		}
+	}
+
+	req_str := string(req_buf[:req_len])
+	if ascii_contains_fold(req_str, "accept-encoding: identity") {
+		srv.saw_accept_identity = true
+	}
+
+	switch srv.mode {
+	case .Chunked_Empty:
+		resp := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"
+		_ = send_all_tcp(client_sock, transmute([]u8)resp)
+
+	case .Chunked_Multi:
+		part1 := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n"
+		part2 := "6\r\n world\r\n"
+		part3 := "1\r\n!\r\n0\r\nX-Trailer: ok\r\n\r\n"
+		_ = send_all_tcp(client_sock, transmute([]u8)part1)
+		time.sleep(5 * time.Millisecond)
+		_ = send_all_tcp(client_sock, transmute([]u8)part2)
+		time.sleep(5 * time.Millisecond)
+		_ = send_all_tcp(client_sock, transmute([]u8)part3)
+	}
+}
+
+@(private = "file")
+start_mock_http_server :: proc(srv: ^Mock_HTTP_Server) -> (^thread.Thread, bool) {
+	sock, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if err != nil {
+		return nil, false
+	}
+	ep, ep_err := net.bound_endpoint(sock)
+	if ep_err != nil {
+		net.close(sock)
+		return nil, false
+	}
+	srv.listener = sock
+	srv.port = ep.port
+	th := thread.create(mock_http_server_proc)
+	th.data = srv
+	thread.start(th)
+	return th, true
+}
+
+@(test)
+test_http_get_chunked_empty_and_multi_no_leak :: proc(t: ^testing.T) {
+	// 1. Empty chunked response (`0\r\n\r\n`) must leak 0 bytes and send `Accept-Encoding: identity`.
+	{
+		srv := Mock_HTTP_Server{mode = .Chunked_Empty}
+		th, ok := start_mock_http_server(&srv)
+		testing.expect(t, ok)
+		defer {
+			thread.join(th)
+			thread.destroy(th)
+			net.close(srv.listener)
+		}
+
+		url := fmt.aprintf("http://127.0.0.1:%d/empty", srv.port, allocator = context.allocator)
+		defer delete(url, context.allocator)
+
+		resp, err := http_get(url, 3000, context.allocator)
+		testing.expect_value(t, err, WS_Error.None)
+		defer http_response_destroy(&resp)
+		testing.expect_value(t, resp.status_code, 200)
+		testing.expect_value(t, len(resp.body), 0)
+		testing.expect(t, resp.body == nil)
+		thread.join(th)
+		testing.expect(t, srv.saw_accept_identity)
+	}
+
+	// 2. Multi-chunk response with chunk extensions + trailers must return exact-sized body and free cleanly.
+	{
+		srv := Mock_HTTP_Server{mode = .Chunked_Multi}
+		th, ok := start_mock_http_server(&srv)
+		testing.expect(t, ok)
+		defer {
+			thread.join(th)
+			thread.destroy(th)
+			net.close(srv.listener)
+		}
+
+		url := fmt.aprintf("http://127.0.0.1:%d/chunks", srv.port, allocator = context.allocator)
+		defer delete(url, context.allocator)
+
+		resp, err := http_get(url, 3000, context.allocator)
+		testing.expect_value(t, err, WS_Error.None)
+		defer http_response_destroy(&resp)
+		testing.expect_value(t, resp.status_code, 200)
+		testing.expect_value(t, string(resp.body), "hello world!")
+		thread.join(th)
+		testing.expect(t, srv.saw_accept_identity)
+	}
+}
