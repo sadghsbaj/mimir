@@ -1085,9 +1085,12 @@ handle_cdp_event :: proc(
 		}
 		if params != nil && len(session_id) > 0 {
 			if fobj, fok := json.object_get_object(params, "frame"); fok {
-				furl, uok := json.object_get_string(fobj, "url")
-				if uok && len(furl) > 0 {
-					update_child_frame_url_by_session(c, session_id, furl)
+				parent_id, has_parent := json.object_get_string(fobj, "parentId")
+				if !has_parent || len(parent_id) == 0 {
+					furl, uok := json.object_get_string(fobj, "url")
+					if uok && len(furl) > 0 {
+						update_child_frame_url_by_session(c, session_id, furl)
+					}
 				}
 			}
 		}
@@ -1586,7 +1589,6 @@ update_child_frame_url_by_session :: proc(c: ^Client, child_session_id, url: str
 @(private = "file")
 remove_child_frame_by_session :: proc(c: ^Client, child_session_id: string) {
 	sync.mutex_lock(&c.child_frames_mu)
-	defer sync.mutex_unlock(&c.child_frames_mu)
 	found_k := ""
 	found := false
 	cf: Child_Frame_Session
@@ -1607,33 +1609,102 @@ remove_child_frame_by_session :: proc(c: ^Client, child_session_id: string) {
 		delete(cf.url, c.allocator)
 		delete(cf.title, c.allocator)
 	}
+	sync.mutex_unlock(&c.child_frames_mu)
+
+	// P1-1: Reap per-session telemetry bucket for detached OOPIF outside `child_frames_mu`.
+	if found && len(child_session_id) > 0 {
+		session_telemetry_remove(c, child_session_id)
+	}
 }
 
 @(private = "file")
 remove_child_frame_by_target :: proc(c: ^Client, target_id: string) {
-	sync.mutex_lock(&c.child_frames_mu)
-	defer sync.mutex_unlock(&c.child_frames_mu)
-	to_remove, err := make([dynamic]string, 0, 2, c.allocator)
-	if err != .None {
+	detached_sids, derr := make([dynamic]string, 0, 2, c.allocator)
+	if derr != .None {
 		return
 	}
-	defer delete(to_remove)
-	for k, v in c.child_frames {
-		if v.target_id == target_id {
-			_, _ = append(&to_remove, k)
+	defer {
+		for sid in detached_sids {
+			delete(sid, c.allocator)
+		}
+		delete(detached_sids)
+	}
+
+	sync.mutex_lock(&c.child_frames_mu)
+	to_remove, err := make([dynamic]string, 0, 2, c.allocator)
+	if err == .None {
+		for k, v in c.child_frames {
+			if v.target_id == target_id {
+				_, _ = append(&to_remove, k)
+			}
+		}
+		for k in to_remove {
+			if cf, ok := c.child_frames[k]; ok {
+				delete_key(&c.child_frames, k)
+				if sid_c, serr := strings.clone(cf.session_id, c.allocator); serr == .None {
+					_, _ = append(&detached_sids, sid_c)
+				}
+				delete(k, c.allocator)
+				delete(cf.parent_session_id, c.allocator)
+				delete(cf.session_id, c.allocator)
+				delete(cf.target_id, c.allocator)
+				delete(cf.url, c.allocator)
+				delete(cf.title, c.allocator)
+			}
+		}
+		delete(to_remove)
+	}
+	sync.mutex_unlock(&c.child_frames_mu)
+
+	// P1-1: Reap per-session telemetry buckets for every detached OOPIF outside `child_frames_mu`.
+	for sid in detached_sids {
+		if len(sid) > 0 {
+			session_telemetry_remove(c, sid)
 		}
 	}
-	for k in to_remove {
-		if cf, ok := c.child_frames[k]; ok {
-			delete_key(&c.child_frames, k)
-			delete(k, c.allocator)
-			delete(cf.parent_session_id, c.allocator)
-			delete(cf.session_id, c.allocator)
-			delete(cf.target_id, c.allocator)
-			delete(cf.url, c.allocator)
-			delete(cf.title, c.allocator)
-		}
+}
+
+// Look up metadata for a single attached OOPIF child session (used to walk nested OOPIF parent chains).
+@(require_results)
+child_frame_lookup :: proc(
+	c: ^Client,
+	child_session_id: string,
+	allocator: mem.Allocator,
+) -> (Child_Frame_Session, bool) {
+	if c == nil || len(child_session_id) == 0 {
+		return {}, false
 	}
+	sync.mutex_lock(&c.child_frames_mu)
+	defer sync.mutex_unlock(&c.child_frames_mu)
+	cf, ok := c.child_frames[child_session_id]
+	if !ok {
+		return {}, false
+	}
+	p_c, _ := strings.clone(cf.parent_session_id, allocator)
+	s_c, _ := strings.clone(cf.session_id, allocator)
+	t_c, _ := strings.clone(cf.target_id, allocator)
+	u_c, _ := strings.clone(cf.url, allocator)
+	ti_c, _ := strings.clone(cf.title, allocator)
+	return Child_Frame_Session{
+		parent_session_id = p_c,
+		session_id        = s_c,
+		target_id         = t_c,
+		url               = u_c,
+		title             = ti_c,
+		seq               = cf.seq,
+	}, true
+}
+
+child_frame_session_destroy :: proc(cf: ^Child_Frame_Session, allocator: mem.Allocator) {
+	if cf == nil || allocator.procedure == nil {
+		return
+	}
+	delete(cf.parent_session_id, allocator)
+	delete(cf.session_id, allocator)
+	delete(cf.target_id, allocator)
+	delete(cf.url, allocator)
+	delete(cf.title, allocator)
+	cf^ = {}
 }
 
 // Return all attached OOPIF child frame sessions descending from `parent_session_id` (sorted by attach order).

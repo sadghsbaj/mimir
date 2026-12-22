@@ -535,23 +535,89 @@ drag_and_drop :: proc(
 	}
 
 	// Re-read source viewport position without scrolling in case dst scroll shifted the page.
-	if src2, s2err := wait_actionable(
+	src2, s2err := wait_actionable(
 		s,
 		src_selector,
 		Actionability_Req{need_visible = true, need_scroll = false, need_stable = false},
 		500,
-	); s2err == .None {
-		sx, sy = src2.x, src2.y
+	)
+	if s2err != .None {
 		release_step_objects_on(s, src2.owner_session_id)
 		action_target_destroy(&src2)
+		return s2err
+	}
+	sx, sy = src2.x, src2.y
+	release_step_objects_on(s, src2.owner_session_id)
+	action_target_destroy(&src2)
+
+	vw := f64(s.viewport_width if s.viewport_width > 0 else 1280)
+	vh := f64(s.viewport_height if s.viewport_height > 0 else 720)
+	in_viewport :: proc "contextless" (x, y, w, h: f64) -> bool {
+		return x >= 0 && x <= w && y >= 0 && y <= h
+	}
+	if !in_viewport(sx, sy, vw, vh) {
+		// Try scrolling back to source and re-reading dst without scrolling.
+		src3, s3err := wait_actionable(
+			s,
+			src_selector,
+			Actionability_Req{need_visible = true, need_scroll = true, need_stable = false, need_hit_test = true},
+			500,
+		)
+		if s3err != .None {
+			release_step_objects_on(s, src3.owner_session_id)
+			action_target_destroy(&src3)
+			return s3err
+		}
+		sx, sy = src3.x, src3.y
+		release_step_objects_on(s, src3.owner_session_id)
+		action_target_destroy(&src3)
+
+		dst2, d2err := wait_actionable(
+			s,
+			dst_selector,
+			Actionability_Req{need_visible = true, need_scroll = false, need_stable = false},
+			500,
+		)
+		if d2err != .None {
+			release_step_objects_on(s, dst2.owner_session_id)
+			action_target_destroy(&dst2)
+			return d2err
+		}
+		dx, dy = dst2.x, dst2.y
+		release_step_objects_on(s, dst2.owner_session_id)
+		action_target_destroy(&dst2)
+
+		if !in_viewport(sx, sy, vw, vh) || !in_viewport(dx, dy, vw, vh) {
+			msg := fmt.aprintf(
+				"drag source %q (%.1f, %.1f) and target %q (%.1f, %.1f) cannot both fit in viewport %.0fx%.0f",
+				src_selector,
+				sx,
+				sy,
+				dst_selector,
+				dx,
+				dy,
+				vw,
+				vh,
+				allocator = s.allocator,
+			)
+			set_session_error(s, msg)
+			delete(msg, s.allocator)
+			return .Not_Actionable
+		}
 	}
 
 	if e := dispatch_mouse(s, "mouseMoved", sx, sy, "none", 0, 0, 0, 0); e != .None {
 		return e
 	}
+	mouse_down := false
+	last_x, last_y := sx, sy
+	defer if mouse_down {
+		_ = dispatch_mouse(s, "mouseReleased", last_x, last_y, "left", 1, 0, 0, 0)
+	}
 	if e := dispatch_mouse(s, "mousePressed", sx, sy, "left", 1, 0, 0, 1); e != .None {
 		return e
 	}
+	mouse_down = true
 
 	DRAG_STEPS :: 8
 	for step_i in 1 ..= DRAG_STEPS {
@@ -562,8 +628,10 @@ drag_and_drop :: proc(
 		if e := dispatch_mouse(s, "mouseMoved", ix, iy, "left", 0, 0, 0, 1); e != .None {
 			return e
 		}
+		last_x, last_y = ix, iy
 	}
 	time.sleep(15 * time.Millisecond)
+	mouse_down = false
 	return dispatch_mouse(s, "mouseReleased", dx, dy, "left", 1, 0, 0, 0)
 }
 
@@ -1045,7 +1113,7 @@ resolve_realpath_if_exists :: proc(p: string, allocator: mem.Allocator) -> (stri
 	return cloned, cerr == .None
 }
 
-@(private = "file")
+@(private)
 is_symlink_lstat :: proc(p: string, allocator: mem.Allocator) -> bool {
 	pc, err := strings.clone_to_cstring(p, allocator)
 	if err != .None {

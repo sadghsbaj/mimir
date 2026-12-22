@@ -338,6 +338,38 @@ chrome_launch :: proc(
 	if !opts.headed {
 		_, _ = append(&argv, "--headless=new", "--no-startup-window")
 	}
+	// Merge any user `--disable-features=...` in `opts.extra_args` with our built-in lean flags
+	// so Chrome's last-flag-wins parsing never discards our low-RAM feature disables.
+	DEFAULT_DISABLE_FEATURES :: "BackForwardCache,SpareRendererForSitePerProcess,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,AcceptCHFrame"
+	disable_features_prefix :: "--disable-features="
+	merged_features := ""
+	has_extra_disable_features := false
+	for extra in opts.extra_args {
+		if strings.has_prefix(extra, disable_features_prefix) {
+			has_extra_disable_features = true
+			break
+		}
+	}
+	if has_extra_disable_features {
+		fb := strings.builder_make(0, len(disable_features_prefix) + len(DEFAULT_DISABLE_FEATURES) + 64, allocator)
+		strings.write_string(&fb, disable_features_prefix)
+		strings.write_string(&fb, DEFAULT_DISABLE_FEATURES)
+		for extra in opts.extra_args {
+			if strings.has_prefix(extra, disable_features_prefix) {
+				val := strings.trim_space(extra[len(disable_features_prefix):])
+				if len(val) > 0 {
+					strings.write_byte(&fb, ',')
+					strings.write_string(&fb, val)
+				}
+			}
+		}
+		merged_features, _ = strings.clone(strings.to_string(fb), allocator)
+		strings.builder_destroy(&fb)
+	}
+	defer if len(merged_features) > 0 {
+		delete(merged_features, allocator)
+	}
+
 	_, _ = append(&argv,
 		"--remote-debugging-port=0",
 		"--remote-debugging-address=127.0.0.1",
@@ -364,7 +396,7 @@ chrome_launch :: proc(
 		"--disable-breakpad",
 		"--password-store=basic",
 		"--use-mock-keychain",
-		"--disable-features=BackForwardCache,SpareRendererForSitePerProcess,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,AcceptCHFrame",
+		merged_features if len(merged_features) > 0 else disable_features_prefix + DEFAULT_DISABLE_FEATURES,
 	)
 
 	win_size_arg := ""
@@ -385,6 +417,9 @@ chrome_launch :: proc(
 		_, _ = append(&argv, "--no-sandbox")
 	}
 	for extra in opts.extra_args {
+		if strings.has_prefix(extra, disable_features_prefix) {
+			continue
+		}
 		_, _ = append(&argv, extra)
 	}
 	if opts.headed {

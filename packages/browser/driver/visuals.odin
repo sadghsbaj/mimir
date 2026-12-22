@@ -489,18 +489,20 @@ record_stop :: proc(
 		delete(safe_mp4, out_alloc)
 	}
 
-	res_stop, _ := cdp.call(s.cdp, s.session_id, "Page.stopScreencast", "{}", 5000, s.allocator)
-	cdp.call_result_destroy(&res_stop)
-
 	st := s.screencast
 	s.screencast = nil
+	sid := st.session_id
+
+	// P0-1: Always stop & unregister on `st.session_id` (NOT `s.session_id`, which may have switched tabs!)
+	res_stop, _ := cdp.call(s.cdp, sid, "Page.stopScreencast", "{}", 5000, s.allocator)
+	cdp.call_result_destroy(&res_stop)
 
 	// B-P0-1: Mark inactive AND unregister per-session handler which waits for ALL in-flight
 	// screencast callbacks to finish writing JPEG files BEFORE touching `st.frames` or spawning `ffmpeg`!
 	sync.mutex_lock(&st.mu)
 	st.active = false
 	sync.mutex_unlock(&st.mu)
-	cdp.set_screencast_handler(s.cdp, nil, nil, s.session_id)
+	cdp.set_screencast_handler(s.cdp, nil, nil, sid)
 
 	frame_count := len(st.frames)
 	ffconcat_path := ""

@@ -1122,4 +1122,87 @@ value = "dsl-oopif"
 		testing.expect(t, strings.contains(rr.steps[15].output, `/popup"`))
 		testing.expect(t, strings.contains(rr.steps[15].output, `"index":1`))
 	}
+
+	// P1-4: Verify `fail_on_console_error` aggregates console errors from Tab 0 AND closed popups!
+	multitab_err_toml := `
+name = "runner-multitab-telemetry"
+fail_on_console_error = true
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "click"
+selector = "#r-pop"
+
+[[steps]]
+action = "wait_popup"
+
+[[steps]]
+action = "eval"
+expr = "console.error('boom-in-popup'); true"
+
+[[steps]]
+action = "close_tab"
+`
+	sc_err, sm_err, pe_err := parse_scenario_toml(multitab_err_toml, context.allocator)
+	defer scenario_destroy(&sc_err)
+	defer delete(sm_err, context.allocator)
+	testing.expect(t, pe_err == .None)
+
+	rr_err, r_err2 := run_scenario(
+		&sc_err,
+		Run_Options{
+			artifacts_root_override = art_root,
+			base_url_override       = base_url,
+			browser_opts            = bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto},
+		},
+		context.allocator,
+	)
+	defer run_result_destroy(&rr_err)
+	testing.expect(t, r_err2 == .Step_Failed && !rr_err.passed)
+	testing.expect_value(t, rr_err.error_code, DIAG_X_CONSOLE_ERROR)
+	testing.expect(t, strings.contains(rr_err.error_detail, "boom-in-popup"))
+}
+
+@(test)
+test_dsl_cookie_nan_and_same_site_case_insensitive :: proc(t: ^testing.T) {
+	// P1-7: Reject non-finite TOML floats (`nan`, `inf`) on `expires`.
+	bad_nan := `
+[[steps]]
+action = "set_cookie"
+name = "a"
+value = "1"
+expires = nan
+`
+	sc1, m1, e1 := parse_scenario_toml(bad_nan, context.allocator)
+	scenario_destroy(&sc1)
+	testing.expect(t, e1 == .Validation_Error)
+	delete(m1, context.allocator)
+
+	bad_inf := `
+[[steps]]
+action = "set_cookie"
+name = "a"
+value = "1"
+expires = inf
+`
+	sc2, m2, e2 := parse_scenario_toml(bad_inf, context.allocator)
+	scenario_destroy(&sc2)
+	testing.expect(t, e2 == .Validation_Error)
+	delete(m2, context.allocator)
+
+	// P2: Case-insensitive `same_site` accepted (`LAX`, `sTrIcT`, `NONE`).
+	ok_ci := `
+[[steps]]
+action = "set_cookie"
+name = "a"
+value = "1"
+same_site = "LAX"
+`
+	sc3, m3, e3 := parse_scenario_toml(ok_ci, context.allocator)
+	defer scenario_destroy(&sc3)
+	defer delete(m3, context.allocator)
+	testing.expect_value(t, e3, Runner_Error.None)
 }

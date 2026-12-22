@@ -2,6 +2,7 @@ package browser_driver
 
 import "core:fmt"
 import "core:log"
+import "core:math"
 import "core:net"
 import "core:os"
 import "core:path/filepath"
@@ -1380,4 +1381,301 @@ test_live_chrome_sota_cookies_storage_drag_download_tabs_oopif :: proc(t: ^testi
 	browser_close(br)
 	testing.expect(t, !bproc.is_pid_alive(chrome_pid))
 	testing.expect(t, !bproc.has_live_process_in_pgid(chrome_pgid, context.allocator))
+}
+
+@(test)
+test_download_guid_and_filename_sanitization_security :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// P0-2: Strict GUID validation (only ASCII alnum, `-`, `_`).
+	testing.expect(t, is_valid_download_guid("a1b2c3d4-5678-90ab-cdef-1234567890ab"))
+	testing.expect(t, is_valid_download_guid("guid_01-ABC"))
+	testing.expect(t, !is_valid_download_guid(""))
+	testing.expect(t, !is_valid_download_guid("../escape"))
+	testing.expect(t, !is_valid_download_guid("a/b"))
+	testing.expect(t, !is_valid_download_guid(`a\b`))
+	testing.expect(t, !is_valid_download_guid(".hidden"))
+	testing.expect(t, !is_valid_download_guid("a.b"))
+	testing.expect(t, !is_valid_download_guid("bad\x00guid"))
+
+	// P0-2: Dotfile & traversal sanitization falls back to safe GUID!
+	fb := "safe-guid-1234"
+	dot1 := sanitize_download_filename(".bashrc", fb, alloc)
+	testing.expect_value(t, dot1, fb)
+	delete(dot1, alloc)
+
+	dot2 := sanitize_download_filename(".env", fb, alloc)
+	testing.expect_value(t, dot2, fb)
+	delete(dot2, alloc)
+
+	dot3 := sanitize_download_filename("..secret", fb, alloc)
+	testing.expect_value(t, dot3, fb)
+	delete(dot3, alloc)
+
+	trav := sanitize_download_filename("../../etc/passwd", fb, alloc)
+	testing.expect_value(t, trav, "passwd")
+	delete(trav, alloc)
+
+	trav2 := sanitize_download_filename("a..b.txt", fb, alloc)
+	testing.expect_value(t, trav2, fb)
+	delete(trav2, alloc)
+
+	ok_name := sanitize_download_filename("report-2026.csv", fb, alloc)
+	testing.expect_value(t, ok_name, "report-2026.csv")
+	delete(ok_name, alloc)
+}
+
+@(test)
+test_live_chrome_redteam_regressions :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	l2, l2err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, l2err == nil)
+	ep2, _ := net.bound_endpoint(l2)
+
+	l1, l1err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, l1err == nil)
+	ep1, _ := net.bound_endpoint(l1)
+
+	srv2 := SOTA_Server{listener = l2, port = ep2.port, is_peer_only = true}
+	th2 := thread.create(sota_http_proc)
+	th2.data = &srv2
+	thread.start(th2)
+	defer {
+		sync.atomic_store_explicit(&srv2.stop, true, .Release)
+		_ = net.shutdown(l2, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv2.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(l2)
+		thread.join(th2)
+		thread.destroy(th2)
+	}
+
+	srv1 := SOTA_Server{listener = l1, port = ep1.port, peer_port = ep2.port}
+	th1 := thread.create(sota_http_proc)
+	th1.data = &srv1
+	thread.start(th1)
+	defer {
+		sync.atomic_store_explicit(&srv1.stop, true, .Release)
+		_ = net.shutdown(l1, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv1.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(l1)
+		thread.join(th1)
+		thread.destroy(th1)
+	}
+
+	tmp_base, _ := os.temp_directory(alloc)
+	defer delete(tmp_base, alloc)
+	art_dir, _ := filepath.join({tmp_base, "mimir-driver-redteam-live"}, alloc)
+	defer {
+		_ = os.remove_all(art_dir)
+		delete(art_dir, alloc)
+	}
+	_ = os.remove_all(art_dir)
+	_ = os.make_directory_all(art_dir, os.perm(0o755))
+
+	br, launch_detail, berr := browser_launch(
+		bproc.Chrome_Options{
+			browser_path       = disc.path,
+			sandbox            = .Auto,
+			startup_timeout_ms = 15_000,
+			extra_args         = []string{"--disable-features=CustomTestFlag"},
+		},
+		alloc,
+	)
+	delete(launch_detail, alloc)
+	testing.expect_value(t, berr, Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	chrome_pid := br.chrome.child.pid
+	chrome_pgid := br.chrome.child.pgid
+
+	{
+		// P0-2: `downloads_dir` escaping `artifacts_dir` MUST fail CLOSED with `.Path_Escape`!
+		esc_sess, esc_err := session_create(
+			br.cdp,
+			Session_Options{
+				artifacts_dir = art_dir,
+				downloads_dir = "../escaped-downloads",
+			},
+			alloc,
+		)
+		testing.expect(t, esc_sess == nil)
+		testing.expect_value(t, esc_err, Driver_Error.Path_Escape)
+
+		sess, serr := session_create(
+			br.cdp,
+			Session_Options{
+				viewport_width     = 1100,
+				viewport_height    = 760,
+				default_timeout_ms = 8000,
+				artifacts_dir      = art_dir,
+			},
+			alloc,
+		)
+		testing.expect_value(t, serr, Driver_Error.None)
+		defer session_close(sess)
+
+		// P1-7: `set_cookie` on about:blank without url/domain -> `.Invalid_Argument`;
+		// `set_storage` on about:blank -> `.Eval_Error` with exception description preserved!
+		testing.expect_value(t, set_cookie(sess, Cookie_Input{name = "x", value = "1"}), Driver_Error.Invalid_Argument)
+		st_err := set_storage(sess, "local", "k", "v")
+		testing.expect_value(t, st_err, Driver_Error.Eval_Error)
+		testing.expect(t, strings.contains(sess.last_error_detail, "SecurityError") || strings.contains(sess.last_error_detail, "Storage"))
+
+		main_url := fmt.aprintf("http://127.0.0.1:%d/", srv1.port, allocator = alloc)
+		defer delete(main_url, alloc)
+		testing.expect_value(t, goto(sess, main_url, .Load), Driver_Error.None)
+
+		// P1-7 & P2: NaN / Inf expires rejected; case-insensitive `same_site = "LAX"` accepted!
+		testing.expect_value(
+			t,
+			set_cookie(sess, Cookie_Input{name = "nan_c", value = "1", url = main_url, expires = math.nan_f64(), has_expires = true}),
+			Driver_Error.Invalid_Argument,
+		)
+		testing.expect_value(
+			t,
+			set_cookie(sess, Cookie_Input{name = "inf_c", value = "1", url = main_url, expires = math.inf_f64(1), has_expires = true}),
+			Driver_Error.Invalid_Argument,
+		)
+		testing.expect_value(
+			t,
+			set_cookie(sess, Cookie_Input{name = "ci_c", value = "ok", url = main_url, same_site = "LAX"}),
+			Driver_Error.None,
+		)
+
+		// P0-1: Multi-tab `record_start` + `mock_add` on Tab 0 -> `wait_popup` (switches to Tab 1) ->
+		// `record_stop` + `mock_clear` while Tab 1 is active MUST unregister on Tab 0 (zero UAF under ASan!).
+		frames_dir, _ := filepath.join({art_dir, "rec-frames"}, alloc)
+		defer delete(frames_dir, alloc)
+		testing.expect_value(t, record_start(sess, frames_dir), Driver_Error.None)
+		testing.expect_value(t, mock_add(sess, Mock_Rule{url_pattern = "/api/mock-tab0", status = 200, body = "ok"}), Driver_Error.None)
+
+		testing.expect_value(t, click(sess, "#popup-link"), Driver_Error.None)
+		pop_tab, pop_err := wait_popup(sess, 8000, alloc)
+		defer tab_info_destroy(&pop_tab, alloc)
+		testing.expect_value(t, pop_err, Driver_Error.None)
+
+		// Trigger stop & clear while Tab 1 is active!
+		rec_res, rec_err := record_stop(sess, "", alloc)
+		testing.expect_value(t, rec_err, Driver_Error.None)
+		recording_result_destroy(&rec_res)
+		testing.expect_value(t, mock_clear(sess, ""), Driver_Error.None)
+
+		// Now bind screencast + mock to Tab 1, then close_tab MUST tear both down before closing Tab 1!
+		frames_dir2, _ := filepath.join({art_dir, "rec-frames-tab1"}, alloc)
+		defer delete(frames_dir2, alloc)
+		testing.expect_value(t, record_start(sess, frames_dir2), Driver_Error.None)
+		testing.expect_value(t, mock_add(sess, Mock_Rule{url_pattern = "/api/mock-tab1", status = 200, body = "ok"}), Driver_Error.None)
+		testing.expect_value(t, close_tab(sess), Driver_Error.None)
+		testing.expect(t, sess.screencast == nil)
+		testing.expect(t, sess.mock_state == nil)
+
+		// P1-9: Popup calls `window.close()` -> `list_tabs` drops dead tab and auto-activates Tab 0!
+		testing.expect_value(t, click(sess, "#popup-btn"), Driver_Error.None)
+		pop_self, ps_err := wait_popup(sess, 8000, alloc)
+		defer tab_info_destroy(&pop_self, alloc)
+		testing.expect_value(t, ps_err, Driver_Error.None)
+		wc_out, _ := eval_string(sess, "window.close(); 'ok'", alloc, 2000)
+		delete(wc_out, alloc)
+
+		// Wait briefly for Target.targetDestroyed to arrive, then verify auto-recovery to Tab 0!
+		recovered := false
+		for _ in 0 ..< 40 {
+			tabs_now, act_idx, lt_err := list_tabs(sess, alloc)
+			if lt_err == .None && len(tabs_now) == 1 && act_idx == 0 {
+				recovered = true
+				tab_info_slice_destroy(tabs_now, alloc)
+				break
+			}
+			tab_info_slice_destroy(tabs_now, alloc)
+			time.sleep(50 * time.Millisecond)
+		}
+		testing.expect(t, recovered)
+		t0_ttl, t0_err := page_title(sess, alloc)
+		testing.expect_value(t, t0_err, Driver_Error.None)
+		testing.expect_value(t, t0_ttl, "SOTA Main Page")
+		delete(t0_ttl, alloc)
+
+		// P2 & P1-5: Ambiguity when `iframe >> ...` matches 2 cross-origin iframes AND `frame=` matches both OOPIF + same-proc!
+		amb_cnt, amb_err := locator_count(sess, `iframe >> role=button`, alloc)
+		locator_count_result_destroy(&amb_cnt)
+		testing.expect_value(t, amb_err, Driver_Error.Ambiguous_Locator)
+
+		shared_frame_loc := fmt.aprintf("frame=:%d/ >> button", srv2.port, allocator = alloc)
+		defer delete(shared_frame_loc, alloc)
+		amb_f_cnt, amb_f_err := locator_count(sess, shared_frame_loc, alloc)
+		locator_count_result_destroy(&amb_f_cnt)
+		testing.expect_value(t, amb_f_err, Driver_Error.Ambiguous_Locator)
+
+		// P0-3: Same-process cross-origin iframe `#xframe` covered by parent overlay MUST return `.Obscured`
+		// even when addressed via `frame=/widget >> #xo-input`!
+		cov_on, _ := eval_string(sess, `document.getElementById("xframe-cover").classList.add("on"); "ok"`, alloc)
+		delete(cov_on, alloc)
+		testing.expect_value(t, click(sess, `frame=/widget >> #xo-input`, 300), Driver_Error.Obscured)
+		cov_off, _ := eval_string(sess, `document.getElementById("xframe-cover").classList.remove("on"); "ok"`, alloc)
+		delete(cov_off, alloc)
+
+		// P2: Hidden parent `<iframe>` (`display:none`) MUST cause `read_element_state` to report `visible == false`!
+		hide_out, _ := eval_string(sess, `document.getElementById("xframe").style.display = "none"; "ok"`, alloc)
+		delete(hide_out, alloc)
+		hid_st, hid_err := read_element_state(sess, `frame=/widget >> #xo-status`, "", alloc)
+		testing.expect_value(t, hid_err, Driver_Error.None)
+		testing.expect(t, !hid_st.visible)
+		element_state_destroy(&hid_st)
+		show_out, _ := eval_string(sess, `document.getElementById("xframe").style.display = ""; "ok"`, alloc)
+		delete(show_out, alloc)
+
+		// P0-4: OOPIF navigation MUST invalidate OOPIF `@eN` ref with `.Stale_Ref` (X9456) even when main page did NOT navigate!
+		snap, sn_err := snapshot(sess, Snapshot_Options{interactive_only = true}, alloc)
+		testing.expect_value(t, sn_err, Driver_Error.None)
+		delete(snap, alloc)
+		oo_ref := ""
+		oo_owner_sid := ""
+		for k, v in sess.ref_table {
+			if v.role == "button" && v.name == "OOPIF Action" {
+				oo_ref, _ = strings.clone(k, alloc)
+				oo_owner_sid, _ = strings.clone(v.owner_session_id, alloc)
+				break
+			}
+		}
+		defer delete(oo_ref, alloc)
+		defer delete(oo_owner_sid, alloc)
+		testing.expect(t, len(oo_ref) > 0 && len(oo_owner_sid) > 0 && oo_owner_sid != sess.session_id)
+
+		before_oo_seq := cdp.session_nav_seq(sess.cdp, oo_owner_sid)
+		nav_js := fmt.aprintf(
+			`document.getElementById("oopif-frame").src = "http://localhost:%d/oopif?v=2"; "ok"`,
+			srv2.port,
+			allocator = alloc,
+		)
+		defer delete(nav_js, alloc)
+		nv_out, _ := eval_string(sess, nav_js, alloc)
+		delete(nv_out, alloc)
+
+		for _ in 0 ..< 60 {
+			if cdp.session_nav_seq(sess.cdp, oo_owner_sid) != before_oo_seq {
+				break
+			}
+			time.sleep(50 * time.Millisecond)
+		}
+		testing.expect(t, cdp.session_nav_seq(sess.cdp, oo_owner_sid) != before_oo_seq)
+		testing.expect_value(t, click(sess, oo_ref, 1000), Driver_Error.Stale_Ref)
+		st_cnt, st_cerr := locator_count(sess, oo_ref, alloc)
+		locator_count_result_destroy(&st_cnt)
+		testing.expect_value(t, st_cerr, Driver_Error.Stale_Ref)
+	}
+
+	browser_close(br)
+	testing.expect(t, !bproc.is_pid_alive(chrome_pid))
+	testing.expect(t, !bproc.has_live_process_in_pgid(chrome_pgid, alloc))
 }

@@ -552,7 +552,10 @@ snapshot :: proc(
 		arena.reset(&a)
 		if ax_obj, ok := cdp.parse_result_object(&a, ax_res.raw_frame); ok {
 			if nodes_arr, nok := json.object_get_array(ax_obj, "nodes"); nok {
-				ax_nodes := parse_ax_nodes_from_json(nodes_arr, fid, &a)
+				// Leave `frame_id` empty for main frame (`fi == 0`) so `len(ref.frame_id) > 0`
+				// unambiguously identifies child iframe elements (for DOM.getFrameOwner).
+				ax_fid := fid if fi > 0 else ""
+				ax_nodes := parse_ax_nodes_from_json(nodes_arr, ax_fid, &a)
 				sub_opts := opts
 				sub_opts.max_bytes = max_bytes - strings.builder_len(out_b)
 				part_txt, part_refs, matched := prune_and_format_ax_nodes(ax_nodes, sub_opts, alloc, ref_counter)
@@ -580,6 +583,7 @@ snapshot :: proc(
 						name             = name_c,
 						frame_id         = fid_c,
 						owner_session_id = osid_c,
+						owner_nav_seq    = s.snapshot_nav_seq,
 					}
 				}
 				snapshot_refs_destroy(part_refs, alloc)
@@ -597,8 +601,9 @@ snapshot :: proc(
 		if strings.builder_len(out_b) >= max_bytes {
 			break
 		}
-		_ = cdp.send_fire_and_forget(s.cdp, cf.session_id, "DOM.enable", "{}")
+		ensure_child_dom_enabled(s, cf.session_id)
 		_ = cdp.send_fire_and_forget(s.cdp, cf.session_id, "Accessibility.enable", "{}")
+		cf_nav_seq := cdp.session_nav_seq(s.cdp, cf.session_id)
 
 		ax_res, ax_err := cdp.call(
 			s.cdp,
@@ -644,6 +649,7 @@ snapshot :: proc(
 						name             = name_c,
 						frame_id         = fid_c,
 						owner_session_id = osid_c,
+						owner_nav_seq    = cf_nav_seq,
 					}
 				}
 				snapshot_refs_destroy(part_refs, alloc)

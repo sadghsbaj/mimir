@@ -207,7 +207,9 @@ verify_hit_test :: proc(
 	viewport_x, viewport_y: f64,
 	doc_x, doc_y: f64,
 	allocator: mem.Allocator,
+	allow_js_fallback: bool = true,
 ) -> (hit_ok: bool, retryable: bool) {
+	ensure_child_dom_enabled(s, target_session_id)
 	ix := i64(math.round(doc_x))
 	iy := i64(math.round(doc_y))
 	if ix < 0 {
@@ -278,7 +280,7 @@ verify_hit_test :: proc(
 	res_node, rerr := cdp.call(s.cdp, target_session_id, "DOM.resolveNode", cdp.jw_string(&rw), 3000, allocator)
 	defer cdp.call_result_destroy(&res_node)
 	if rerr != .None || !res_node.ok {
-		if verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
+		if allow_js_fallback && verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
 			return true, false
 		}
 		return false, is_transient_nav_race(res_node.remote_error_msg)
@@ -291,14 +293,14 @@ verify_hit_test :: proc(
 	}
 	obj_wrap, ow_ok := json.object_get_object(rn_obj, "object")
 	if !ow_ok {
-		if verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
+		if allow_js_fallback && verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
 			return true, false
 		}
 		return false, true
 	}
 	hit_oid, has_hit_oid := json.object_get_string(obj_wrap, "objectId")
 	if !has_hit_oid || len(hit_oid) == 0 {
-		if verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
+		if allow_js_fallback && verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
 			return true, false
 		}
 		return false, true
@@ -339,7 +341,8 @@ verify_hit_test :: proc(
 		if t_bid > 0 && t_bid == hit_backend_id {
 			return true, false
 		}
-		if describe_backend_node_is_pseudo(s, target_session_id, hit_backend_id, allocator) &&
+		if allow_js_fallback &&
+		   describe_backend_node_is_pseudo(s, target_session_id, hit_backend_id, allocator) &&
 		   verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
 			return true, false
 		}
@@ -359,19 +362,22 @@ verify_hit_test :: proc(
 	if matched {
 		return true, false
 	}
-	if describe_backend_node_is_pseudo(s, target_session_id, hit_backend_id, allocator) {
+	if allow_js_fallback && describe_backend_node_is_pseudo(s, target_session_id, hit_backend_id, allocator) {
 		return verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator), false
 	}
 	return false, false
 }
 
-// Resolve a parent <iframe> element's content-box offset (viewport & document) for an OOPIF `frame_id`.
+// Compute a single <iframe> hop's content-box offset inside `parent_session_id`.
 @(private = "file")
-resolve_oopif_parent_offset :: proc(
+resolve_single_iframe_hop_offset :: proc(
 	s: ^Session,
+	parent_session_id: string,
 	frame_id: string,
 	existing_iframe_oid: string,
 	need_scroll: bool,
+	local_cx, local_cy: f64,
+	force_center: bool,
 	allocator: mem.Allocator,
 ) -> (
 	iframe_oid: string,
@@ -380,6 +386,7 @@ resolve_oopif_parent_offset :: proc(
 	visible: bool,
 	ok: bool,
 ) {
+	ensure_child_dom_enabled(s, parent_session_id)
 	a: arena.Arena
 	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
 		return "", 0, 0, 0, 0, 0, false, false
@@ -390,7 +397,7 @@ resolve_oopif_parent_offset :: proc(
 	bid := i64(0)
 	if len(existing_iframe_oid) > 0 {
 		oid, _ = strings.clone(existing_iframe_oid, allocator)
-		bid = describe_object_backend_id(s, s.session_id, oid, allocator)
+		bid = describe_object_backend_id(s, parent_session_id, oid, allocator)
 	} else if len(frame_id) > 0 {
 		fw: cdp.JSON_Writer
 		if cdp.jw_init(&fw, 96, allocator) != .None {
@@ -399,7 +406,7 @@ resolve_oopif_parent_offset :: proc(
 		cdp.jw_begin_object(&fw)
 		cdp.jw_kv_string(&fw, "frameId", frame_id)
 		cdp.jw_end_object(&fw)
-		fres, ferr := cdp.call(s.cdp, s.session_id, "DOM.getFrameOwner", cdp.jw_string(&fw), 3000, allocator)
+		fres, ferr := cdp.call(s.cdp, parent_session_id, "DOM.getFrameOwner", cdp.jw_string(&fw), 3000, allocator)
 		cdp.jw_destroy(&fw)
 		defer cdp.call_result_destroy(&fres)
 		if ferr != .None || !fres.ok {
@@ -419,7 +426,7 @@ resolve_oopif_parent_offset :: proc(
 		cdp.jw_kv_int(&rw, "backendNodeId", bid)
 		cdp.jw_kv_string(&rw, "objectGroup", STEP_OBJECT_GROUP)
 		cdp.jw_end_object(&rw)
-		rres, rerr := cdp.call(s.cdp, s.session_id, "DOM.resolveNode", cdp.jw_string(&rw), 3000, allocator)
+		rres, rerr := cdp.call(s.cdp, parent_session_id, "DOM.resolveNode", cdp.jw_string(&rw), 3000, allocator)
 		cdp.jw_destroy(&rw)
 		defer cdp.call_result_destroy(&rres)
 		if rerr != .None || !rres.ok {
@@ -440,7 +447,7 @@ resolve_oopif_parent_offset :: proc(
 	}
 
 	cw: cdp.JSON_Writer
-	if cdp.jw_init(&cw, len(JS_GET_IFRAME_CONTENT_OFFSET_FN) + 160, allocator) != .None {
+	if cdp.jw_init(&cw, len(JS_GET_IFRAME_CONTENT_OFFSET_FN) + 256, allocator) != .None {
 		delete(oid, allocator)
 		return "", 0, 0, 0, 0, 0, false, false
 	}
@@ -453,11 +460,20 @@ resolve_oopif_parent_offset :: proc(
 	cdp.jw_begin_object(&cw)
 	cdp.jw_kv_bool(&cw, "value", need_scroll)
 	cdp.jw_end_object(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_float(&cw, "value", local_cx)
+	cdp.jw_end_object(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_float(&cw, "value", local_cy)
+	cdp.jw_end_object(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_bool(&cw, "value", force_center)
+	cdp.jw_end_object(&cw)
 	cdp.jw_end_array(&cw)
 	cdp.jw_kv_bool(&cw, "returnByValue", true)
 	cdp.jw_end_object(&cw)
 
-	cres, cerr := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 3000, allocator)
+	cres, cerr := cdp.call(s.cdp, parent_session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 3000, allocator)
 	defer cdp.call_result_destroy(&cres)
 	if cerr != .None || !cres.ok {
 		delete(oid, allocator)
@@ -491,6 +507,142 @@ resolve_oopif_parent_offset :: proc(
 	dl, _ := json.object_get_number(vo, "doc_left")
 	dt, _ := json.object_get_number(vo, "doc_top")
 	return oid, bid, l, t, dl, dt, vis, true
+}
+
+@(private = "file")
+OOPIF_Hop :: struct {
+	parent_sid:   string,
+	frame_id:     string,
+	existing_oid: string,
+}
+
+// P0-3 & P1-5: Walk the `parent_session_id` chain from `owner_session_id` up to `s.session_id`
+// (supporting single-level cross-origin frames AND nested OOPIFs `main -> OOPIF A -> OOPIF B`!),
+// scrolling any parent whose `(frame_left + cur_x, frame_top + cur_y)` is off-viewport (or when
+// `force_center` is set), and returning accumulated top-viewport & top-document offsets + top <iframe> handle!
+@(private = "file")
+resolve_oopif_parent_offset :: proc(
+	s: ^Session,
+	owner_session_id: string,
+	frame_id: string,
+	existing_iframe_oid: string,
+	need_scroll: bool,
+	local_cx, local_cy: f64,
+	force_center: bool,
+	allocator: mem.Allocator,
+) -> (
+	iframe_oid: string,
+	iframe_bid: i64,
+	left, top, doc_left, doc_top: f64,
+	visible: bool,
+	ok: bool,
+) {
+	hops, herr := make([dynamic]OOPIF_Hop, 0, 4, allocator)
+	if herr != .None {
+		return "", 0, 0, 0, 0, 0, false, false
+	}
+	defer {
+		for h in hops {
+			delete(h.parent_sid, allocator)
+			delete(h.frame_id, allocator)
+			delete(h.existing_oid, allocator)
+		}
+		delete(hops)
+	}
+
+	if owner_session_id == s.session_id || len(owner_session_id) == 0 {
+		// Same-process cross-origin frame: single hop directly in `s.session_id`.
+		ps_c, _ := strings.clone(s.session_id, allocator)
+		fid_c, _ := strings.clone(frame_id, allocator)
+		eoid_c, _ := strings.clone(existing_iframe_oid, allocator)
+		_, _ = append(&hops, OOPIF_Hop{parent_sid = ps_c, frame_id = fid_c, existing_oid = eoid_c})
+	} else {
+		// Walk child OOPIF chain upward to `s.session_id` (handles arbitrarily nested OOPIFs!).
+		cur_sid, _ := strings.clone(owner_session_id, allocator)
+		defer delete(cur_sid, allocator)
+		for depth := 0; depth < 16 && cur_sid != s.session_id; depth += 1 {
+			cf, found := cdp.child_frame_lookup(s.cdp, cur_sid, allocator)
+			if !found {
+				// Fallback to single hop in `s.session_id` with `frame_id`.
+				if len(hops) == 0 && (len(frame_id) > 0 || len(existing_iframe_oid) > 0) {
+					ps_c, _ := strings.clone(s.session_id, allocator)
+					fid_c, _ := strings.clone(frame_id, allocator)
+					eoid_c, _ := strings.clone(existing_iframe_oid, allocator)
+					_, _ = append(&hops, OOPIF_Hop{parent_sid = ps_c, frame_id = fid_c, existing_oid = eoid_c})
+				}
+				break
+			}
+			hop_eoid := ""
+			if cf.parent_session_id == s.session_id && len(existing_iframe_oid) > 0 {
+				hop_eoid, _ = strings.clone(existing_iframe_oid, allocator)
+			}
+			ps_c, _ := strings.clone(cf.parent_session_id, allocator)
+			fid_c, _ := strings.clone(cf.target_id, allocator)
+			_, _ = append(&hops, OOPIF_Hop{parent_sid = ps_c, frame_id = fid_c, existing_oid = hop_eoid})
+
+			next_sid, _ := strings.clone(cf.parent_session_id, allocator)
+			cdp.child_frame_session_destroy(&cf, allocator)
+			delete(cur_sid, allocator)
+			cur_sid = next_sid
+		}
+	}
+
+	if len(hops) == 0 {
+		return "", 0, 0, 0, 0, 0, false, false
+	}
+
+	acc_left: f64 = 0
+	acc_top: f64 = 0
+	cur_x := local_cx
+	cur_y := local_cy
+	top_scroll_x: f64 = 0
+	top_scroll_y: f64 = 0
+	top_oid := ""
+	top_bid := i64(0)
+
+	for h, idx in hops {
+		h_oid, h_bid, h_l, h_t, h_dl, h_dt, h_vis, h_ok := resolve_single_iframe_hop_offset(
+			s,
+			h.parent_sid,
+			h.frame_id,
+			h.existing_oid,
+			need_scroll,
+			cur_x,
+			cur_y,
+			force_center,
+			allocator,
+		)
+		if !h_ok {
+			delete(h_oid, allocator)
+			delete(top_oid, allocator)
+			return "", 0, 0, 0, 0, 0, false, false
+		}
+		if !h_vis {
+			delete(h_oid, allocator)
+			delete(top_oid, allocator)
+			return "", 0, 0, 0, 0, 0, false, true
+		}
+
+		acc_left += h_l
+		acc_top += h_t
+		cur_x += h_l
+		cur_y += h_t
+
+		if idx == len(hops) - 1 {
+			delete(top_oid, allocator)
+			top_oid = h_oid
+			top_bid = h_bid
+			top_scroll_x = h_dl - h_l
+			top_scroll_y = h_dt - h_t
+		} else {
+			if h.parent_sid != s.session_id {
+				release_step_objects_on(s, h.parent_sid)
+			}
+			delete(h_oid, allocator)
+		}
+	}
+
+	return top_oid, top_bid, acc_left, acc_top, acc_left + top_scroll_x, acc_top + top_scroll_y, true, true
 }
 
 // 6-step Auto-Waiting Actionability Engine (supporting main frame, Shadow DOM, same-origin iframes,
@@ -545,42 +697,11 @@ wait_actionable :: proc(
 
 		is_oopif := resolved.owner_session_id != s.session_id
 		is_cross_origin_subframe := is_oopif || resolved.context_id > 0
-		iframe_oid := ""
-		iframe_bid := i64(0)
-		frame_left, frame_top, frame_doc_left, frame_doc_top: f64
-		has_parent_offset := false
-		if is_cross_origin_subframe {
-			ioid, ibid, fl, ft, fdl, fdt, fvis, fok := resolve_oopif_parent_offset(
-				s,
-				resolved.frame_id,
-				resolved.iframe_object_id,
-				req.need_scroll,
-				alloc,
-			)
-			if !fok || (req.need_visible && !fvis) {
-				delete(ioid, alloc)
-				release_step_objects_on(s, resolved.owner_session_id)
-				resolved_target_object_destroy(&resolved)
-				last_err = .Not_Visible if fok else .Element_Not_Found
-				if time.tick_now()._nsec >= deadline._nsec {
-					return {}, last_err
-				}
-				time.sleep(50 * time.Millisecond)
-				continue
-			}
-			iframe_oid = ioid
-			iframe_bid = ibid
-			frame_left = fl
-			frame_top = ft
-			frame_doc_left = fdl
-			frame_doc_top = fdt
-			has_parent_offset = true
-		}
 
-		// Steps 2..5: visibility + scrollIntoView + 2-rAF stability + enabled/editable on `resolved.owner_session_id`.
+		// P0-3: Run `JS_CHECK_ACTIONABLE_FN` FIRST so any inner-iframe scrolling settles before
+		// computing/scrolling the parent <iframe> offset for `(local_cx, local_cy)`!
 		cw: cdp.JSON_Writer
 		if cdp.jw_init(&cw, len(JS_CHECK_ACTIONABLE_FN) + 256, alloc) != .None {
-			delete(iframe_oid, alloc)
 			release_step_objects_on(s, resolved.owner_session_id)
 			resolved_target_object_destroy(&resolved)
 			return {}, .Alloc_Failed
@@ -617,7 +738,6 @@ wait_actionable :: proc(
 		if cerr != .None || !res.ok {
 			retryable := is_transient_nav_race(res.remote_error_msg)
 			cdp.call_result_destroy(&res)
-			delete(iframe_oid, alloc)
 			release_step_objects_on(s, resolved.owner_session_id)
 			resolved_target_object_destroy(&resolved)
 			last_err = .Not_Actionable if retryable else .CDP_Failed
@@ -641,7 +761,6 @@ wait_actionable :: proc(
 
 		if val_obj == nil {
 			cdp.call_result_destroy(&res)
-			delete(iframe_oid, alloc)
 			release_step_objects_on(s, resolved.owner_session_id)
 			resolved_target_object_destroy(&resolved)
 			last_err = .Not_Actionable
@@ -672,18 +791,27 @@ wait_actionable :: proc(
 		checked, _ := json.object_get_bool(val_obj, "checked")
 		cdp.call_result_destroy(&res)
 
-		// Handles `@eN` refs inside same-process cross-origin frames where `needs_parent_offset == true`!
-		if needs_parent_offset && !has_parent_offset && len(resolved.frame_id) > 0 {
+		// P0-3: Now resolve (and scroll if needed) the parent <iframe> chain using post-scroll
+		// child coordinates `(local_cx, local_cy)` and `force_center`!
+		iframe_oid := ""
+		iframe_bid := i64(0)
+		frame_left, frame_top, frame_doc_left, frame_doc_top: f64
+		has_parent_offset := false
+		need_parent_chain := is_cross_origin_subframe || (needs_parent_offset && len(resolved.frame_id) > 0)
+		if need_parent_chain && connected && (!req.need_visible || visible) {
 			ioid, ibid, fl, ft, fdl, fdt, fvis, fok := resolve_oopif_parent_offset(
 				s,
+				resolved.owner_session_id,
 				resolved.frame_id,
 				resolved.iframe_object_id,
 				req.need_scroll,
+				local_cx,
+				local_cy,
+				force_center,
 				alloc,
 			)
 			if !fok || (req.need_visible && !fvis) {
 				delete(ioid, alloc)
-				delete(iframe_oid, alloc)
 				release_step_objects_on(s, resolved.owner_session_id)
 				resolved_target_object_destroy(&resolved)
 				last_err = .Not_Visible if fok else .Element_Not_Found
@@ -728,35 +856,75 @@ wait_actionable :: proc(
 
 		if fail_err == .None && req.need_hit_test {
 			hit_ok := false
-			if is_oopif {
-				// 1. Verify parent page doesn't obscure the <iframe> at (top_doc_x, top_doc_y), AND
-				// 2. Verify nothing inside the OOPIF obscures the element at (local_doc_x, local_doc_y)!
-				parent_ok, _ := verify_hit_test(
-					s,
-					s.session_id,
-					iframe_oid,
-					iframe_bid,
-					0,
-					top_cx,
-					top_cy,
-					top_doc_x,
-					top_doc_y,
-					alloc,
-				)
-				if parent_ok {
-					child_ok, _ := verify_hit_test(
+			if apply_offset {
+				// P0-3: ALWAYS run 2-stage hit-test for BOTH true OOPIFs AND same-process cross-origin frames!
+				// Stage 1: Verify parent page does NOT obscure the <iframe> at `(top_cx, top_cy)` / `(top_doc_x, top_doc_y)`.
+				parent_ok := false
+				if is_oopif {
+					parent_ok, _ = verify_hit_test(
 						s,
-						resolved.owner_session_id,
-						resolved.object_id,
-						resolved.backend_node_id,
+						s.session_id,
+						iframe_oid,
+						iframe_bid,
 						0,
-						local_cx,
-						local_cy,
-						local_doc_x,
-						local_doc_y,
+						top_cx,
+						top_cy,
+						top_doc_x,
+						top_doc_y,
 						alloc,
 					)
-					hit_ok = child_ok
+				} else {
+					// Same-process cross-origin frame: check top-document elementFromPoint against `iframe_oid`
+					// first (catches ALL parent overlays, modals, sticky headers); only fall back to
+					// strict CDP `DOM.getNodeForLocation` (allow_js_fallback=false) for closed-shadow iframes!
+					parent_ok = verify_hit_test_js_element_from_point(s, s.session_id, iframe_oid, top_cx, top_cy, alloc)
+					if !parent_ok {
+						parent_ok, _ = verify_hit_test(
+							s,
+							resolved.owner_session_id,
+							resolved.object_id,
+							resolved.backend_node_id,
+							resolved.context_id,
+							local_cx,
+							local_cy,
+							top_doc_x,
+							top_doc_y,
+							alloc,
+							allow_js_fallback = false,
+						)
+					}
+				}
+				// Stage 2: ONLY if Stage 1 passed, verify child element is unobstructed (passing iframe-local coords for JS fallback!).
+				if parent_ok {
+					if is_oopif {
+						child_ok, _ := verify_hit_test(
+							s,
+							resolved.owner_session_id,
+							resolved.object_id,
+							resolved.backend_node_id,
+							0,
+							local_cx,
+							local_cy,
+							local_doc_x,
+							local_doc_y,
+							alloc,
+						)
+						hit_ok = child_ok
+					} else {
+						child_ok, _ := verify_hit_test(
+							s,
+							resolved.owner_session_id,
+							resolved.object_id,
+							resolved.backend_node_id,
+							resolved.context_id,
+							local_cx,
+							local_cy,
+							top_doc_x,
+							top_doc_y,
+							alloc,
+						)
+						hit_ok = child_ok
+					}
 				}
 			} else {
 				hit_ok, _ = verify_hit_test(
@@ -1009,6 +1177,25 @@ read_element_state :: proc(
 	txt_s, _ := json.object_get_string(v_obj, "text")
 	val_s, _ := json.object_get_string(v_obj, "value")
 	att_s, _ := json.object_get_string(v_obj, "attr")
+
+	// P2: Verify parent <iframe> visibility when reading element state inside cross-origin iframes!
+	if visible && (resolved.owner_session_id != s.session_id || resolved.context_id > 0 || len(resolved.frame_id) > 0) {
+		poid, _, _, _, _, _, fvis, fok := resolve_oopif_parent_offset(
+			s,
+			resolved.owner_session_id,
+			resolved.frame_id,
+			resolved.iframe_object_id,
+			false,
+			0,
+			0,
+			false,
+			alloc,
+		)
+		delete(poid, alloc)
+		if !fok || !fvis {
+			visible = false
+		}
+	}
 
 	txt_c, _ := strings.clone(txt_s, alloc)
 	val_c, _ := strings.clone(val_s, alloc)

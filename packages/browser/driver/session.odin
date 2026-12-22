@@ -2,6 +2,7 @@
 package browser_driver
 
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
@@ -123,6 +124,7 @@ Snapshot_Ref :: struct {
 	name:             string,
 	frame_id:         string,
 	owner_session_id: string,
+	owner_nav_seq:    u64,
 }
 
 Cookie_Input :: struct {
@@ -213,30 +215,57 @@ Browser :: struct {
 	allocator: mem.Allocator,
 }
 
+Archived_Console_Entry :: struct {
+	session_id: string,
+	entry:      cdp.Console_Entry,
+}
+
+Archived_Exception_Entry :: struct {
+	session_id: string,
+	entry:      cdp.Exception_Entry,
+}
+
+Archived_Network_Entry :: struct {
+	session_id: string,
+	entry:      cdp.Network_Entry,
+}
+
+Tab_Telemetry_Baseline :: struct {
+	tab_seqs:           map[string][3]u64,
+	archived_con_start: int,
+	archived_exc_start: int,
+	archived_net_start: int,
+	allocator:          mem.Allocator,
+}
+
 Session :: struct {
-	cdp:                   ^cdp.Client,
-	browser_context_id:    string,
-	target_id:             string,
-	session_id:            string,
-	viewport_width:        int,
-	viewport_height:       int,
-	device_scale_factor:   f64,
-	mobile:                bool,
-	default_timeout_ms:    int,
-	workspace_root:        string,
-	artifacts_dir:         string,
-	downloads_dir:         string,
-	consumed_download_seq: u64,
-	testid_attr:           string,
-	snapshot_gen:          u64,
-	snapshot_nav_seq:      u64,
-	ref_table:             map[string]Snapshot_Ref,
-	tabs:                  [dynamic]Tab_Info,
-	active_tab_idx:        int,
-	mock_state:            ^Mock_State,
-	screencast:            ^Screencast_State,
-	last_error_detail:     string,
-	allocator:             mem.Allocator,
+	cdp:                        ^cdp.Client,
+	browser_context_id:         string,
+	target_id:                  string,
+	session_id:                 string,
+	viewport_width:             int,
+	viewport_height:            int,
+	device_scale_factor:        f64,
+	mobile:                     bool,
+	default_timeout_ms:         int,
+	workspace_root:             string,
+	artifacts_dir:              string,
+	downloads_dir:              string,
+	consumed_download_guids:    map[string]struct{},
+	enabled_child_dom_sessions: map[string]struct{},
+	archived_console_entries:   [dynamic]Archived_Console_Entry,
+	archived_exceptions:        [dynamic]Archived_Exception_Entry,
+	archived_network_errors:    [dynamic]Archived_Network_Entry,
+	testid_attr:                string,
+	snapshot_gen:               u64,
+	snapshot_nav_seq:           u64,
+	ref_table:                  map[string]Snapshot_Ref,
+	tabs:                       [dynamic]Tab_Info,
+	active_tab_idx:             int,
+	mock_state:                 ^Mock_State,
+	screencast:                 ^Screencast_State,
+	last_error_detail:          string,
+	allocator:                  mem.Allocator,
 }
 
 @(require_results)
@@ -544,15 +573,49 @@ session_create :: proc(
 	})
 
 	// Configure confined downloads directory (never leaks into host ~/Downloads!).
+	// P0-2: Fail CLOSED when `opts.downloads_dir` escapes `artifacts_dir` / `workspace_root`!
 	downloads_dir := ""
 	if len(opts.downloads_dir) > 0 {
-		if abs_d, cerr := confine_path_to_workspace(
-			opts.artifacts_dir if len(opts.artifacts_dir) > 0 else opts.workspace_root,
-			opts.downloads_dir,
-			allocator,
-		); cerr == .None {
+		if len(opts.artifacts_dir) > 0 || len(opts.workspace_root) > 0 {
+			confine_root := opts.artifacts_dir if len(opts.artifacts_dir) > 0 else opts.workspace_root
+			abs_d, cerr := confine_path_to_workspace(confine_root, opts.downloads_dir, allocator)
+			if cerr != .None {
+				for &tab in tabs {
+					tab_info_destroy(&tab, allocator)
+				}
+				delete(tabs)
+				delete(ref_tbl)
+				delete(ws_root, allocator)
+				delete(art_dir, allocator)
+				delete(testid_attr, allocator)
+				free(s, allocator)
+				close_target_raw(cdp_client, target_id, allocator)
+				dispose_browser_context_raw(cdp_client, browser_ctx_id, allocator)
+				delete(session_id, allocator)
+				delete(target_id, allocator)
+				delete(browser_ctx_id, allocator)
+				return nil, cerr
+			}
 			downloads_dir = abs_d
-		} else if abs_d2, aerr := os.get_absolute_path(opts.downloads_dir, allocator); aerr == nil {
+		} else {
+			abs_d2, aerr := os.get_absolute_path(opts.downloads_dir, allocator)
+			if aerr != nil {
+				for &tab in tabs {
+					tab_info_destroy(&tab, allocator)
+				}
+				delete(tabs)
+				delete(ref_tbl)
+				delete(ws_root, allocator)
+				delete(art_dir, allocator)
+				delete(testid_attr, allocator)
+				free(s, allocator)
+				close_target_raw(cdp_client, target_id, allocator)
+				dispose_browser_context_raw(cdp_client, browser_ctx_id, allocator)
+				delete(session_id, allocator)
+				delete(target_id, allocator)
+				delete(browser_ctx_id, allocator)
+				return nil, .IO_Error
+			}
 			downloads_dir = abs_d2
 		}
 	} else if len(art_dir) > 0 {
@@ -579,25 +642,84 @@ session_create :: proc(
 		}
 	}
 
+	// P1-2: Track consumed download GUIDs in a set (seeded with pre-existing GUIDs) so out-of-order
+	// completion of concurrent downloads never drops earlier downloads!
+	consumed_guids, cg_err := make(map[string]struct{}, 16, allocator)
+	if cg_err != .None {
+		delete(downloads_dir, allocator)
+		for &tab in tabs {
+			tab_info_destroy(&tab, allocator)
+		}
+		delete(tabs)
+		delete(ref_tbl)
+		delete(ws_root, allocator)
+		delete(art_dir, allocator)
+		delete(testid_attr, allocator)
+		free(s, allocator)
+		close_target_raw(cdp_client, target_id, allocator)
+		dispose_browser_context_raw(cdp_client, browser_ctx_id, allocator)
+		delete(session_id, allocator)
+		delete(target_id, allocator)
+		delete(browser_ctx_id, allocator)
+		return nil, .Alloc_Failed
+	}
+	if existing_dls := cdp.downloads_snapshot_since(cdp_client, 0, allocator); len(existing_dls) > 0 {
+		for e in existing_dls {
+			if len(e.guid) > 0 {
+				if _, dup := consumed_guids[e.guid]; !dup {
+					if gk, kerr := strings.clone(e.guid, allocator); kerr == .None {
+						consumed_guids[gk] = {}
+					}
+				}
+			}
+		}
+		cdp.download_entries_destroy(existing_dls, allocator)
+	}
+
+	enabled_dom_sids, ed_err := make(map[string]struct{}, 8, allocator)
+	if ed_err != .None {
+		for k in consumed_guids {
+			delete(k, allocator)
+		}
+		delete(consumed_guids)
+		delete(downloads_dir, allocator)
+		for &tab in tabs {
+			tab_info_destroy(&tab, allocator)
+		}
+		delete(tabs)
+		delete(ref_tbl)
+		delete(ws_root, allocator)
+		delete(art_dir, allocator)
+		delete(testid_attr, allocator)
+		free(s, allocator)
+		close_target_raw(cdp_client, target_id, allocator)
+		dispose_browser_context_raw(cdp_client, browser_ctx_id, allocator)
+		delete(session_id, allocator)
+		delete(target_id, allocator)
+		delete(browser_ctx_id, allocator)
+		return nil, .Alloc_Failed
+	}
+
 	s^ = Session{
-		cdp                   = cdp_client,
-		browser_context_id    = browser_ctx_id,
-		target_id             = target_id,
-		session_id            = session_id,
-		viewport_width        = vw,
-		viewport_height       = vh,
-		device_scale_factor   = dpr,
-		mobile                = opts.mobile,
-		default_timeout_ms    = def_to,
-		workspace_root        = ws_root,
-		artifacts_dir         = art_dir,
-		downloads_dir         = downloads_dir,
-		consumed_download_seq = cdp.downloads_latest_seq(cdp_client),
-		testid_attr           = testid_attr,
-		ref_table             = ref_tbl,
-		tabs                  = tabs,
-		active_tab_idx        = 0,
-		allocator             = allocator,
+		cdp                        = cdp_client,
+		browser_context_id         = browser_ctx_id,
+		target_id                  = target_id,
+		session_id                 = session_id,
+		viewport_width             = vw,
+		viewport_height            = vh,
+		device_scale_factor        = dpr,
+		mobile                     = opts.mobile,
+		default_timeout_ms         = def_to,
+		workspace_root             = ws_root,
+		artifacts_dir              = art_dir,
+		downloads_dir              = downloads_dir,
+		consumed_download_guids    = consumed_guids,
+		enabled_child_dom_sessions = enabled_dom_sids,
+		testid_attr                = testid_attr,
+		ref_table                  = ref_tbl,
+		tabs                       = tabs,
+		active_tab_idx             = 0,
+		allocator                  = allocator,
 	}
 
 	// Confine all downloads for this BrowserContext inside `s.downloads_dir`.
@@ -734,6 +856,35 @@ session_close :: proc(s: ^Session) {
 	delete(s.ref_table)
 
 	alloc := s.allocator
+	for k in s.consumed_download_guids {
+		delete(k, alloc)
+	}
+	delete(s.consumed_download_guids)
+	for k in s.enabled_child_dom_sessions {
+		delete(k, alloc)
+	}
+	delete(s.enabled_child_dom_sessions)
+	for ac in s.archived_console_entries {
+		delete(ac.session_id, alloc)
+		delete(ac.entry.level, alloc)
+		delete(ac.entry.text, alloc)
+	}
+	delete(s.archived_console_entries)
+	for ae in s.archived_exceptions {
+		delete(ae.session_id, alloc)
+		delete(ae.entry.text, alloc)
+		delete(ae.entry.url, alloc)
+	}
+	delete(s.archived_exceptions)
+	for an in s.archived_network_errors {
+		delete(an.session_id, alloc)
+		delete(an.entry.request_id, alloc)
+		delete(an.entry.method, alloc)
+		delete(an.entry.url, alloc)
+		delete(an.entry.resource_type, alloc)
+		delete(an.entry.error_text, alloc)
+	}
+	delete(s.archived_network_errors)
 	for &tab in s.tabs {
 		tab_info_destroy(&tab, alloc)
 	}
@@ -747,6 +898,320 @@ session_close :: proc(s: ^Session) {
 	delete(s.testid_attr, alloc)
 	delete(s.last_error_detail, alloc)
 	free(s, alloc)
+}
+
+// P1-6: Ensure synchronous idempotent `DOM.enable` has completed on an attached OOPIF child session
+// before issuing the first `DOM.*` RPC (prevents race with async `Child_Frame_Attach`).
+@(private)
+ensure_child_dom_enabled :: proc(s: ^Session, target_session_id: string) {
+	if s == nil || s.cdp == nil || len(target_session_id) == 0 || target_session_id == s.session_id {
+		return
+	}
+	if _, already := s.enabled_child_dom_sessions[target_session_id]; already {
+		return
+	}
+	res, err := cdp.call(s.cdp, target_session_id, "DOM.enable", "{}", 3000, s.allocator)
+	cdp.call_result_destroy(&res)
+	if err == .None && res.ok {
+		if k, kerr := strings.clone(target_session_id, s.allocator); kerr == .None {
+			s.enabled_child_dom_sessions[k] = {}
+		}
+	}
+}
+
+// P1-4: Archive telemetry from a closing tab before `cdp.session_telemetry_remove` destroys its bucket.
+@(private = "file")
+archive_tab_telemetry :: proc(s: ^Session, tab_session_id: string) {
+	if s == nil || s.cdp == nil || len(tab_session_id) == 0 {
+		return
+	}
+	a := s.allocator
+	if len(s.archived_console_entries) == 0 && cap(s.archived_console_entries) == 0 {
+		s.archived_console_entries, _ = make([dynamic]Archived_Console_Entry, 0, 16, a)
+	}
+	if len(s.archived_exceptions) == 0 && cap(s.archived_exceptions) == 0 {
+		s.archived_exceptions, _ = make([dynamic]Archived_Exception_Entry, 0, 8, a)
+	}
+	if len(s.archived_network_errors) == 0 && cap(s.archived_network_errors) == 0 {
+		s.archived_network_errors, _ = make([dynamic]Archived_Network_Entry, 0, 8, a)
+	}
+
+	cons := cdp.session_console_snapshot(s.cdp, tab_session_id, 0, a)
+	for ce in cons {
+		sid_c, _ := strings.clone(tab_session_id, a)
+		lvl_c, _ := strings.clone(ce.level, a)
+		txt_c, _ := strings.clone(ce.text, a)
+		_, _ = append(&s.archived_console_entries, Archived_Console_Entry{
+			session_id = sid_c,
+			entry      = cdp.Console_Entry{
+				level        = lvl_c,
+				text         = txt_c,
+				timestamp_ms = ce.timestamp_ms,
+				seq          = ce.seq,
+			},
+		})
+	}
+	cdp.console_snapshot_destroy(cons, a)
+
+	excs := cdp.session_exception_snapshot(s.cdp, tab_session_id, 0, a)
+	for ex in excs {
+		sid_c, _ := strings.clone(tab_session_id, a)
+		txt_c, _ := strings.clone(ex.text, a)
+		u_c, _ := strings.clone(ex.url, a)
+		_, _ = append(&s.archived_exceptions, Archived_Exception_Entry{
+			session_id = sid_c,
+			entry      = cdp.Exception_Entry{
+				text   = txt_c,
+				url    = u_c,
+				line   = ex.line,
+				column = ex.column,
+				seq    = ex.seq,
+			},
+		})
+	}
+	cdp.exception_snapshot_destroy(excs, a)
+
+	nets := cdp.session_network_snapshot(s.cdp, tab_session_id, 0, a)
+	for ne in nets {
+		if ne.failed || ne.status >= 400 {
+			sid_c, _ := strings.clone(tab_session_id, a)
+			rid_c, _ := strings.clone(ne.request_id, a)
+			mth_c, _ := strings.clone(ne.method, a)
+			u_c, _ := strings.clone(ne.url, a)
+			rt_c, _ := strings.clone(ne.resource_type, a)
+			et_c, _ := strings.clone(ne.error_text, a)
+			_, _ = append(&s.archived_network_errors, Archived_Network_Entry{
+				session_id = sid_c,
+				entry      = cdp.Network_Entry{
+					request_id    = rid_c,
+					method        = mth_c,
+					url           = u_c,
+					resource_type = rt_c,
+					error_text    = et_c,
+					status        = ne.status,
+					failed        = ne.failed,
+					seq           = ne.seq,
+				},
+			})
+		}
+	}
+	cdp.network_snapshot_destroy(nets, a)
+}
+
+// P1-4: Capture per-tab telemetry sequence baselines across all currently attached tabs.
+@(require_results)
+capture_telemetry_baseline :: proc(s: ^Session, allocator: mem.Allocator) -> Tab_Telemetry_Baseline {
+	if s == nil || s.cdp == nil {
+		return Tab_Telemetry_Baseline{allocator = allocator}
+	}
+	m, merr := make(map[string][3]u64, max(4, len(s.tabs) + 1), allocator)
+	if merr != .None {
+		return Tab_Telemetry_Baseline{allocator = allocator}
+	}
+	record_tab :: proc(c: ^cdp.Client, m: ^map[string][3]u64, sid: string, alloc: mem.Allocator) {
+		if len(sid) == 0 {
+			return
+		}
+		if _, dup := m^[sid]; dup {
+			return
+		}
+		c_seq, e_seq, n_seq := cdp.session_telemetry_seqs(c, sid)
+		if k, kerr := strings.clone(sid, alloc); kerr == .None {
+			m^[k] = {c_seq, e_seq, n_seq}
+		}
+	}
+	record_tab(s.cdp, &m, s.session_id, allocator)
+	for tab in s.tabs {
+		if tab.attached && len(tab.session_id) > 0 {
+			record_tab(s.cdp, &m, tab.session_id, allocator)
+		}
+	}
+	return Tab_Telemetry_Baseline{
+		tab_seqs           = m,
+		archived_con_start = len(s.archived_console_entries),
+		archived_exc_start = len(s.archived_exceptions),
+		archived_net_start = len(s.archived_network_errors),
+		allocator          = allocator,
+	}
+}
+
+telemetry_baseline_destroy :: proc(b: ^Tab_Telemetry_Baseline) {
+	if b == nil || b.allocator.procedure == nil {
+		return
+	}
+	for k in b.tab_seqs {
+		delete(k, b.allocator)
+	}
+	delete(b.tab_seqs)
+	b^ = {}
+}
+
+// P1-4: Aggregate console, exception, and failed/4xx+ network telemetry across ALL attached tabs
+// AND archived closed tabs (respecting optional per-tab sequence baselines; newly attached tabs default to 0).
+@(require_results)
+collect_session_telemetry_since :: proc(
+	s: ^Session,
+	baseline: ^Tab_Telemetry_Baseline,
+	allocator: mem.Allocator,
+) -> (
+	console_entries: []cdp.Console_Entry,
+	exceptions: []cdp.Exception_Entry,
+	network_errors: []cdp.Network_Entry,
+) {
+	if s == nil || s.cdp == nil {
+		return nil, nil, nil
+	}
+	con_dyn, _ := make([dynamic]cdp.Console_Entry, 0, 16, allocator)
+	exc_dyn, _ := make([dynamic]cdp.Exception_Entry, 0, 8, allocator)
+	net_dyn, _ := make([dynamic]cdp.Network_Entry, 0, 8, allocator)
+
+	// 1. Collect archived entries from tabs closed since baseline.
+	con_start := baseline.archived_con_start if baseline != nil else 0
+	if con_start < 0 { con_start = 0 }
+	if con_start > len(s.archived_console_entries) { con_start = len(s.archived_console_entries) }
+	for i in con_start ..< len(s.archived_console_entries) {
+		item := s.archived_console_entries[i]
+		base_seq := u64(0)
+		if baseline != nil {
+			if seqs, ok := baseline.tab_seqs[item.session_id]; ok {
+				base_seq = seqs[0]
+			}
+		}
+		if item.entry.seq <= base_seq {
+			continue
+		}
+		lvl_c, _ := strings.clone(item.entry.level, allocator)
+		txt_c, _ := strings.clone(item.entry.text, allocator)
+		_, _ = append(&con_dyn, cdp.Console_Entry{
+			level        = lvl_c,
+			text         = txt_c,
+			timestamp_ms = item.entry.timestamp_ms,
+			seq          = item.entry.seq,
+		})
+	}
+
+	exc_start := baseline.archived_exc_start if baseline != nil else 0
+	if exc_start < 0 { exc_start = 0 }
+	if exc_start > len(s.archived_exceptions) { exc_start = len(s.archived_exceptions) }
+	for i in exc_start ..< len(s.archived_exceptions) {
+		item := s.archived_exceptions[i]
+		base_seq := u64(0)
+		if baseline != nil {
+			if seqs, ok := baseline.tab_seqs[item.session_id]; ok {
+				base_seq = seqs[1]
+			}
+		}
+		if item.entry.seq <= base_seq {
+			continue
+		}
+		txt_c, _ := strings.clone(item.entry.text, allocator)
+		u_c, _ := strings.clone(item.entry.url, allocator)
+		_, _ = append(&exc_dyn, cdp.Exception_Entry{
+			text   = txt_c,
+			url    = u_c,
+			line   = item.entry.line,
+			column = item.entry.column,
+			seq    = item.entry.seq,
+		})
+	}
+
+	net_start := baseline.archived_net_start if baseline != nil else 0
+	if net_start < 0 { net_start = 0 }
+	if net_start > len(s.archived_network_errors) { net_start = len(s.archived_network_errors) }
+	for i in net_start ..< len(s.archived_network_errors) {
+		item := s.archived_network_errors[i]
+		base_seq := u64(0)
+		if baseline != nil {
+			if seqs, ok := baseline.tab_seqs[item.session_id]; ok {
+				base_seq = seqs[2]
+			}
+		}
+		if item.entry.seq <= base_seq {
+			continue
+		}
+		rid_c, _ := strings.clone(item.entry.request_id, allocator)
+		mth_c, _ := strings.clone(item.entry.method, allocator)
+		u_c, _ := strings.clone(item.entry.url, allocator)
+		rt_c, _ := strings.clone(item.entry.resource_type, allocator)
+		et_c, _ := strings.clone(item.entry.error_text, allocator)
+		_, _ = append(&net_dyn, cdp.Network_Entry{
+			request_id    = rid_c,
+			method        = mth_c,
+			url           = u_c,
+			resource_type = rt_c,
+			error_text    = et_c,
+			status        = item.entry.status,
+			failed        = item.entry.failed,
+			seq           = item.entry.seq,
+		})
+	}
+
+	// 2. Collect from ALL currently attached tabs (deduplicated, always including `s.session_id`).
+	seen, _ := make(map[string]struct{}, max(4, len(s.tabs) + 1), allocator)
+	defer delete(seen)
+
+	collect_one :: proc(
+		c: ^cdp.Client,
+		sid: string,
+		baseline: ^Tab_Telemetry_Baseline,
+		con_dyn: ^[dynamic]cdp.Console_Entry,
+		exc_dyn: ^[dynamic]cdp.Exception_Entry,
+		net_dyn: ^[dynamic]cdp.Network_Entry,
+		allocator: mem.Allocator,
+	) {
+		c0, e0, n0: u64 = 0, 0, 0
+		if baseline != nil {
+			if seqs, ok := baseline.tab_seqs[sid]; ok {
+				c0 = seqs[0]
+				e0 = seqs[1]
+				n0 = seqs[2]
+			}
+		}
+		cons := cdp.session_telemetry_console_since(c, sid, c0, allocator)
+		for ce in cons {
+			_, _ = append(con_dyn, ce)
+		}
+		delete(cons, allocator)
+
+		excs := cdp.session_telemetry_exceptions_since(c, sid, e0, allocator)
+		for ex in excs {
+			_, _ = append(exc_dyn, ex)
+		}
+		delete(excs, allocator)
+
+		nets := cdp.session_telemetry_network_since(c, sid, n0, allocator)
+		for ne in nets {
+			if ne.failed || ne.status >= 400 {
+				_, _ = append(net_dyn, ne)
+			} else {
+				delete(ne.request_id, allocator)
+				delete(ne.method, allocator)
+				delete(ne.url, allocator)
+				delete(ne.resource_type, allocator)
+				delete(ne.error_text, allocator)
+			}
+		}
+		delete(nets, allocator)
+	}
+
+	for tab in s.tabs {
+		if !tab.attached || len(tab.session_id) == 0 {
+			continue
+		}
+		if _, dup := seen[tab.session_id]; dup {
+			continue
+		}
+		seen[tab.session_id] = {}
+		collect_one(s.cdp, tab.session_id, baseline, &con_dyn, &exc_dyn, &net_dyn, allocator)
+	}
+	if len(s.session_id) > 0 {
+		if _, dup := seen[s.session_id]; !dup {
+			seen[s.session_id] = {}
+			collect_one(s.cdp, s.session_id, baseline, &con_dyn, &exc_dyn, &net_dyn, allocator)
+		}
+	}
+
+	return con_dyn[:], exc_dyn[:], net_dyn[:]
 }
 
 // Release all RemoteObjects in the per-step objectGroup so Chrome's renderer heap never leaks.
@@ -897,15 +1362,17 @@ set_media :: proc(s: ^Session, color_scheme: string, reduced_motion: string) -> 
 }
 
 @(private = "file", require_results)
-normalize_same_site :: proc "contextless" (raw: string) -> (string, bool) {
-	switch raw {
-	case "":
+normalize_same_site :: proc(raw: string) -> (string, bool) {
+	if len(raw) == 0 {
 		return "", true
-	case "Strict", "strict":
+	}
+	if strings.equal_fold(raw, "Strict") {
 		return "Strict", true
-	case "Lax", "lax":
+	}
+	if strings.equal_fold(raw, "Lax") {
 		return "Lax", true
-	case "None", "none":
+	}
+	if strings.equal_fold(raw, "None") {
 		return "None", true
 	}
 	return "", false
@@ -932,6 +1399,10 @@ set_cookie_opts :: proc(s: ^Session, input: Cookie_Input) -> Driver_Error {
 		delete(msg, s.allocator)
 		return .Invalid_Argument
 	}
+	if input.has_expires && (math.is_nan(input.expires) || math.is_inf(input.expires)) {
+		set_session_error(s, "cookie expires must be a finite number")
+		return .Invalid_Argument
+	}
 
 	eff_url := input.url
 	owns_url := false
@@ -947,6 +1418,10 @@ set_cookie_opts :: proc(s: ^Session, input: Cookie_Input) -> Driver_Error {
 	}
 	defer if owns_url {
 		delete(eff_url, s.allocator)
+	}
+	if len(eff_url) == 0 && len(input.domain) == 0 {
+		set_session_error(s, "set_cookie requires url or domain when current page is not http(s)")
+		return .Invalid_Argument
 	}
 
 	w: cdp.JSON_Writer
@@ -1135,6 +1610,9 @@ set_storage :: proc(s: ^Session, kind, key, value: string) -> Driver_Error {
 	cdp.jw_string_val(&kw, key)
 	cdp.jw_string_val(&kw, value)
 	cdp.jw_end_array(&kw)
+	if !cdp.jw_ok(&kw) {
+		return .Alloc_Failed
+	}
 
 	expr := fmt.aprintf(
 		"(function(a){{ window.%s.setItem(a[0], a[1]); return true; }})(%s)",
@@ -1169,6 +1647,9 @@ remove_storage :: proc(s: ^Session, kind, key: string) -> Driver_Error {
 	cdp.jw_begin_array(&kw)
 	cdp.jw_string_val(&kw, key)
 	cdp.jw_end_array(&kw)
+	if !cdp.jw_ok(&kw) {
+		return .Alloc_Failed
+	}
 
 	expr := fmt.aprintf(
 		"(function(a){{ window.%s.removeItem(a[0]); return true; }})(%s)",
@@ -1211,7 +1692,24 @@ clear_storage :: proc(s: ^Session, kind: string = "all") -> Driver_Error {
 // Confined Download Interception & Verification (`wait_download`)
 // =============================================================================
 
-@(private = "file", require_results)
+// P0-2: Strict GUID validation (ASCII alnum / `-` / `_` only; rejects `/`, `\`, `.`, NUL).
+@(require_results)
+is_valid_download_guid :: proc "contextless" (guid: string) -> bool {
+	if len(guid) == 0 || len(guid) > 128 {
+		return false
+	}
+	for i in 0 ..< len(guid) {
+		ch := guid[i]
+		is_alnum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !is_alnum && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// P0-2: Sanitize suggested filename, rejecting dotfiles (leading `.`) and path traversal (`..`).
+@(require_results)
 sanitize_download_filename :: proc(suggested, fallback_guid: string, allocator: mem.Allocator) -> string {
 	base := filepath.base(suggested)
 	b := strings.builder_make(0, len(base), allocator)
@@ -1225,12 +1723,79 @@ sanitize_download_filename :: proc(suggested, fallback_guid: string, allocator: 
 		}
 	}
 	clean := strings.trim_space(strings.to_string(b))
-	if len(clean) == 0 || clean == "." || clean == ".." || strings.contains(clean, "..") {
+	if len(clean) == 0 || clean[0] == '.' || strings.contains(clean, "..") {
 		c, _ := strings.clone(fallback_guid, allocator)
 		return c
 	}
 	c, _ := strings.clone(clean, allocator)
 	return c
+}
+
+@(private = "file")
+mark_download_guid_consumed :: proc(s: ^Session, guid: string) {
+	if s == nil || len(guid) == 0 {
+		return
+	}
+	if _, exists := s.consumed_download_guids[guid]; exists {
+		return
+	}
+	if k, err := strings.clone(guid, s.allocator); err == .None {
+		s.consumed_download_guids[k] = {}
+	}
+}
+
+@(private = "file")
+is_download_entry_for_session :: proc(s: ^Session, e: cdp.Download_Entry, allocator: mem.Allocator) -> bool {
+	if s == nil {
+		return false
+	}
+	if len(e.session_id) > 0 {
+		if e.session_id == s.session_id {
+			return true
+		}
+		for tab in s.tabs {
+			if tab.attached && tab.session_id == e.session_id {
+				return true
+			}
+		}
+		for tab in s.tabs {
+			if tab.attached && len(tab.session_id) > 0 && cdp.child_frame_exists(s.cdp, tab.session_id, e.session_id) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(e.frame_id) > 0 {
+		if e.frame_id == s.target_id {
+			return true
+		}
+		for tab in s.tabs {
+			if tab.target_id == e.frame_id {
+				return true
+			}
+		}
+		ctx_targets := cdp.targets_for_context(s.cdp, s.browser_context_id, "", allocator)
+		defer cdp.target_info_slice_destroy(ctx_targets, allocator)
+		for ti in ctx_targets {
+			if ti.target_id == e.frame_id {
+				return true
+			}
+		}
+		all_targets := cdp.targets_for_context(s.cdp, "", "", allocator)
+		defer cdp.target_info_slice_destroy(all_targets, allocator)
+		for ti in all_targets {
+			if ti.target_id == e.frame_id && len(ti.browser_context_id) > 0 && ti.browser_context_id != s.browser_context_id {
+				return false
+			}
+		}
+		ft_res, ft_err := cdp.call(s.cdp, s.session_id, "Page.getFrameTree", "{}", 1500, allocator)
+		defer cdp.call_result_destroy(&ft_res)
+		if ft_err == .None && ft_res.ok && strings.contains(ft_res.raw_frame, e.frame_id) {
+			return true
+		}
+		return false
+	}
+	return true
 }
 
 // Wait for the next confined file download in `s.downloads_dir` to complete, move/expose it
@@ -1261,31 +1826,54 @@ wait_download :: proc(
 	defer delete(last_mismatch, out_alloc)
 
 	for {
-		entries := cdp.downloads_snapshot_since(s.cdp, s.consumed_download_seq, out_alloc)
+		entries := cdp.downloads_snapshot_since(s.cdp, 0, out_alloc)
 		found_in_progress := false
 		for e in entries {
-			if e.state == .In_Progress {
-				found_in_progress = true
+			if _, consumed := s.consumed_download_guids[e.guid]; consumed {
 				continue
 			}
-			if e.state == .Canceled {
-				if e.session_id == s.session_id || len(e.session_id) == 0 {
-					s.consumed_download_seq = e.seq
+			if e.state == .In_Progress {
+				if is_download_entry_for_session(s, e, out_alloc) {
+					found_in_progress = true
 				}
 				continue
 			}
-			// Completed download: verify the GUID file landed in THIS session's confined downloads_dir!
-			guid_path, jerr := filepath.join({s.downloads_dir, e.guid}, out_alloc)
-			if jerr != .None {
+			if e.state == .Canceled {
+				if is_download_entry_for_session(s, e, out_alloc) {
+					mark_download_guid_consumed(s, e.guid)
+					matches_name := len(filename_contains) == 0 || strings.contains(e.suggested_filename, filename_contains)
+					if matches_name {
+						set_session_error(s, "download canceled")
+						cdp.download_entries_destroy(entries, out_alloc)
+						return {}, .IO_Error
+					}
+				}
 				continue
+			}
+
+			// P0-2: Validate GUID strictly before touching the filesystem!
+			if !is_valid_download_guid(e.guid) {
+				mark_download_guid_consumed(s, e.guid)
+				set_session_error(s, "download rejected: invalid download guid")
+				cdp.download_entries_destroy(entries, out_alloc)
+				return {}, .Path_Escape
+			}
+
+			// Completed download: verify the GUID file landed in THIS session's confined downloads_dir!
+			guid_path, gerr := confine_path_to_workspace(s.downloads_dir, e.guid, out_alloc)
+			if gerr != .None {
+				mark_download_guid_consumed(s, e.guid)
+				set_session_error(s, "download guid path escapes downloads_dir")
+				cdp.download_entries_destroy(entries, out_alloc)
+				return {}, .Path_Escape
 			}
 			if !os.is_file(guid_path) {
 				delete(guid_path, out_alloc)
 				continue
 			}
 
-			// Consume this download monotonically so repeated wait_download calls see subsequent files.
-			s.consumed_download_seq = e.seq
+			// P1-2: Consume by GUID (never a scalar sequence) so out-of-order completions never drop earlier downloads.
+			mark_download_guid_consumed(s, e.guid)
 
 			if len(filename_contains) > 0 && !strings.contains(e.suggested_filename, filename_contains) {
 				delete(last_mismatch, out_alloc)
@@ -1320,25 +1908,28 @@ wait_download :: proc(
 				return {}, .Invalid_Argument
 			}
 
-			// Rename `<downloads_dir>/<guid>` to confined `<downloads_dir>/<safe_filename>` (collision-safe).
+			// P0-2: Confine renamed destination inside `s.downloads_dir` & treat symlinks as collisions!
 			safe_name := sanitize_download_filename(e.suggested_filename, e.guid, out_alloc)
 			defer delete(safe_name, out_alloc)
 
-			final_path, fjerr := filepath.join({s.downloads_dir, safe_name}, out_alloc)
-			if fjerr != .None {
+			final_path, fcerr := confine_path_to_workspace(s.downloads_dir, safe_name, out_alloc)
+			if fcerr != .None {
 				delete(guid_path, out_alloc)
+				set_session_error(s, "download destination path escapes downloads_dir")
 				cdp.download_entries_destroy(entries, out_alloc)
-				return {}, .Alloc_Failed
+				return {}, .Path_Escape
 			}
-			if os.exists(final_path) {
+			if os.exists(final_path) || is_symlink_lstat(final_path, out_alloc) {
 				delete(final_path, out_alloc)
 				prefixed := fmt.aprintf("%s-%s", e.guid, safe_name, allocator = out_alloc)
-				fp2, fjerr2 := filepath.join({s.downloads_dir, prefixed}, out_alloc)
+				fp2, fcerr2 := confine_path_to_workspace(s.downloads_dir, prefixed, out_alloc)
 				delete(prefixed, out_alloc)
-				if fjerr2 != .None {
+				if fcerr2 != .None || is_symlink_lstat(fp2, out_alloc) {
+					delete(fp2, out_alloc)
 					delete(guid_path, out_alloc)
+					set_session_error(s, "download destination path escapes downloads_dir")
 					cdp.download_entries_destroy(entries, out_alloc)
-					return {}, .Alloc_Failed
+					return {}, .Path_Escape
 				}
 				final_path = fp2
 			}
@@ -1400,7 +1991,9 @@ sync_tabs_from_cdp :: proc(s: ^Session) {
 		return
 	}
 
-	// Remove tabs that were closed externally, except never drop the currently active target if still attached.
+	// Remove tabs that were closed externally — INCLUDING the active tab if it closed itself
+	// (e.g., `window.close()`), cleaning up handlers/telemetry and auto-activating a surviving tab! (P1-9)
+	active_was_removed := false
 	i := 0
 	for i < len(s.tabs) {
 		exists := false
@@ -1418,10 +2011,22 @@ sync_tabs_from_cdp :: proc(s: ^Session) {
 				break
 			}
 		}
-		if !exists && s.tabs[i].target_id != s.target_id {
+		if !exists {
+			if s.tabs[i].target_id == s.target_id {
+				active_was_removed = true
+			}
 			if s.tabs[i].attached && len(s.tabs[i].session_id) > 0 {
-				cdp.child_frames_remove_for_parent(s.cdp, s.tabs[i].session_id)
-				cdp.session_telemetry_remove(s.cdp, s.tabs[i].session_id)
+				closing_sid := s.tabs[i].session_id
+				if s.screencast != nil && s.screencast.session_id == closing_sid {
+					rec, _ := record_stop(s, "")
+					recording_result_destroy(&rec)
+				}
+				if s.mock_state != nil && s.mock_state.session_id == closing_sid {
+					mock_state_destroy(s)
+				}
+				archive_tab_telemetry(s, closing_sid)
+				cdp.child_frames_remove_for_parent(s.cdp, closing_sid)
+				cdp.session_telemetry_remove(s.cdp, closing_sid)
 			}
 			tab_info_destroy(&s.tabs[i], s.allocator)
 			ordered_remove(&s.tabs, i)
@@ -1450,6 +2055,12 @@ sync_tabs_from_cdp :: proc(s: ^Session) {
 				attached  = false,
 			})
 		}
+	}
+
+	// P1-9: Auto-activate a surviving tab if the active tab closed itself (e.g., `window.close()`).
+	if active_was_removed && len(s.tabs) > 0 {
+		_ = attach_and_activate_tab(s, len(s.tabs) - 1)
+		return
 	}
 
 	// Keep active_tab_idx aligned with s.target_id.
@@ -1731,6 +2342,18 @@ close_tab :: proc(s: ^Session) -> Driver_Error {
 	}
 
 	closing := s.tabs[cur_idx]
+	// P0-1: Tear down any screencast / mock bound to this closing tab BEFORE closing its target!
+	if closing.attached && len(closing.session_id) > 0 {
+		if s.screencast != nil && s.screencast.session_id == closing.session_id {
+			rec, _ := record_stop(s, "")
+			recording_result_destroy(&rec)
+		}
+		if s.mock_state != nil && s.mock_state.session_id == closing.session_id {
+			mock_state_destroy(s)
+		}
+		// P1-4: Preserve console/exception/network errors from closing tab before removing its bucket!
+		archive_tab_telemetry(s, closing.session_id)
+	}
 	close_target_raw(s.cdp, closing.target_id, s.allocator)
 	if closing.attached && len(closing.session_id) > 0 {
 		cdp.child_frames_remove_for_parent(s.cdp, closing.session_id)
@@ -2201,6 +2824,11 @@ eval_string_on :: proc(
 	}
 	if exc, has_exc := json.object_get_object(obj, "exceptionDetails"); has_exc {
 		msg, _ := json.object_get_string(exc, "text")
+		if eobj, eok := json.object_get_object(exc, "exception"); eok {
+			if desc, dok := json.object_get_string(eobj, "description"); dok && len(desc) > 0 {
+				msg = desc
+			}
+		}
 		set_session_error(s, msg)
 		return "", .Eval_Error
 	}

@@ -323,18 +323,40 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl, findXOriginSplit) {
 	for (var s = 0; s < spec.segments.length; s++) {
 		current = querySegment(current, spec.segments[s]);
 		if (cssError || current.length === 0) break;
-		if (findXOriginSplit && s < spec.segments.length - 1 && current.length === 1 && (current[0].tagName || "").toUpperCase() === "IFRAME") {
-			var hasSameOriginDoc = false;
-			try {
-				hasSameOriginDoc = Boolean(current[0].contentDocument && current[0].contentDocument.documentElement);
-			} catch (e) {}
-			if (!hasSameOriginDoc) {
-				if (returnEl) return current[0];
-				return {
-					xorigin: true,
-					split_index: s + 1,
-					src: current[0].src || (current[0].getAttribute && current[0].getAttribute("src")) || ""
-				};
+		if (findXOriginSplit && s < spec.segments.length - 1) {
+			if (current.length === 1 && (current[0].tagName || "").toUpperCase() === "IFRAME") {
+				var hasSameOriginDoc = false;
+				try {
+					hasSameOriginDoc = Boolean(current[0].contentDocument && current[0].contentDocument.documentElement);
+				} catch (e) {}
+				if (!hasSameOriginDoc) {
+					if (returnEl) return current[0];
+					return {
+						xorigin: true,
+						split_index: s + 1,
+						src: current[0].src || (current[0].getAttribute && current[0].getAttribute("src")) || ""
+					};
+				}
+			} else if (current.length > 1) {
+				var xoriginCount = 0;
+				for (var xi = 0; xi < current.length; xi++) {
+					if ((current[xi].tagName || "").toUpperCase() === "IFRAME") {
+						var xSame = false;
+						try {
+							xSame = Boolean(current[xi].contentDocument && current[xi].contentDocument.documentElement);
+						} catch (e) {}
+						if (!xSame) xoriginCount++;
+					}
+				}
+				if (xoriginCount >= 2) {
+					if (returnEl) return null;
+					return {
+						xorigin: true,
+						ambiguous: true,
+						count: xoriginCount,
+						split_index: s + 1
+					};
+				}
 			}
 		}
 	}
@@ -702,8 +724,9 @@ JS_SELECT_OPTION_FN :: `function(targetVal) {
 }`
 
 // Compute a parent <iframe> element's content-box offset in top-viewport and top-document coordinates,
-// optionally scrolling the <iframe> into view first (for Cross-Origin OOPIF coordinate mapping).
-JS_GET_IFRAME_CONTENT_OFFSET_FN :: `function(needScroll) {
+// optionally scrolling the parent window/container so `(frame_left + localX, frame_top + localY)` is
+// inside the viewport (handles offscreen iframes, partially-visible tall iframes, and forceCenter retries!).
+JS_GET_IFRAME_CONTENT_OFFSET_FN :: `function(needScroll, localX, localY, forceCenter) {
 	var el = this;
 	if (!el || !el.isConnected) return { connected: false };
 	var doc = el.ownerDocument || document;
@@ -750,10 +773,27 @@ JS_GET_IFRAME_CONTENT_OFFSET_FN :: `function(needScroll) {
 	if (needScroll) {
 		var vw = topWin.innerWidth || window.innerWidth;
 		var vh = topWin.innerHeight || window.innerHeight;
-		var overlap = (r0.top + r0.height) > 0 && r0.top < vh && (r0.left + r0.width) > 0 && r0.left < vw;
-		if (!overlap && el.scrollIntoView) {
-			el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+		var hasPt = (typeof localX === "number" && typeof localY === "number" && isFinite(localX) && isFinite(localY));
+		var ptX = hasPt ? (r0.left + localX) : (r0.left + r0.width / 2);
+		var ptY = hasPt ? (r0.top + localY) : (r0.top + r0.height / 2);
+		var ptInView = ptX >= 0 && ptX <= vw && ptY >= 0 && ptY <= vh;
+		if (forceCenter || !ptInView) {
+			if (hasPt && topWin.scrollBy) {
+				topWin.scrollBy({
+					left: ptX - vw / 2,
+					top: ptY - vh / 2,
+					behavior: "instant"
+				});
+			} else if (el.scrollIntoView) {
+				el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+			}
 			r0 = getRect(el);
+			var ptX2 = hasPt ? (r0.left + localX) : (r0.left + r0.width / 2);
+			var ptY2 = hasPt ? (r0.top + localY) : (r0.top + r0.height / 2);
+			if (!(ptX2 >= 0 && ptX2 <= vw && ptY2 >= 0 && ptY2 <= vh) && el.scrollIntoView) {
+				el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+				r0 = getRect(el);
+			}
 		}
 	}
 	var sx = topWin.scrollX || 0;

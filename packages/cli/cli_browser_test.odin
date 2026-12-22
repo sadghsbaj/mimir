@@ -637,13 +637,15 @@ test_browser_run_sota_shorthands_and_serialization :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Bad argument counts & invalid storage kind MUST fail cleanly!
+	// Bad argument counts, negative tab indices, & invalid storage kind MUST fail cleanly!
 	bad_cases := [?][]string{
 		{"drag", "#only-one"},
 		{"set_cookie", "only-name"},
 		{"set_storage", "local", "only-key"},
 		{"remove_storage", "local"},
 		{"switch_tab"},
+		{"switch_tab", "-1"},
+		{"switch_tab", "-42"},
 	}
 	for bad in bad_cases {
 		built, emsg, ok := _build_shorthand_step_json(bad, alloc)
@@ -850,7 +852,7 @@ test_live_browser_daemon_sota_shorthands :: proc(t: ^testing.T) {
 		testing.expect_value(t, c.code, Exit_Code.Ok)
 	}
 
-	// 4. click download + wait_download shorthand
+	// 4. click download + wait_download shorthand (verify per-session downloads_dir confinement!)
 	{
 		c := _hb_run_capture({"browser", "run", "--session", "sota1", "click", "#cdl", "--json"}, tmp_dir, alloc)
 		defer _hb_capture_destroy(&c)
@@ -861,6 +863,14 @@ test_live_browser_daemon_sota_shorthands :: proc(t: ^testing.T) {
 		defer _hb_capture_destroy(&c)
 		testing.expect_value(t, c.code, Exit_Code.Ok)
 		testing.expect(t, strings.contains(c.stdout, "cli-report.csv"))
+		testing.expect(t, strings.contains(c.stdout, "/downloads/sota1/"))
+	}
+
+	// P2: Negative tab index MUST exit with code 2 (Usage_Or_Config)!
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "switch_tab", "-1", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
 	}
 
 	// 5. popup + tabs + status (reporting tab_count: 2) + switch_tab + close_tab shorthands!

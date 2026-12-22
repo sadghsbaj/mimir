@@ -786,7 +786,7 @@ _cmd_browser_run :: proc(
 					"  fill <sel> <value> | type <sel> <text> | press <key> [sel] | select <sel> <val>\n" +
 					"  set_cookie <name> <val> [url] | clear_cookies | get_cookies\n" +
 					"  set_storage <local|session> <key> <val> | remove_storage <local|session> <key> | clear_storage [local|session|all]\n" +
-					"  wait <ms|networkidle|sel> | wait_download [substr] | wait_popup | switch_tab <idx|latest> | close_tab | tabs\n" +
+					"  wait <ms|networkidle|sel> | wait_download [substr] | wait_popup | switch_tab <idx|latest|url_substr|url=...|title=...> | close_tab | tabs\n" +
 					"  eval <expr> | snapshot [scope] | screenshot [out]\n" +
 					"  expect <visible|hidden|text|text_contains|value|checked|unchecked|enabled|disabled|count|attr|url|url_contains|title|title_contains|eval|console_clean|network_ok> ...\n" +
 					"flags:\n" +
@@ -2085,6 +2085,19 @@ _browser_daemon_init :: proc(
 	nav_to := cfg.navigation_timeout_ms if cfg.navigation_timeout_ms > 0 else config.DEFAULT_TEST_E2E_NAVIGATION_TIMEOUT_MS
 	expect_to := cfg.expect_timeout_ms if cfg.expect_timeout_ms > 0 else config.DEFAULT_TEST_E2E_EXPECT_TIMEOUT_MS
 
+	// P1-2: Isolate daemon downloads per sanitized session name inside `<ws>/.mimir/cache/e2e/downloads/<session>`!
+	session_downloads_dir := ""
+	if len(cfg.workspace_root) > 0 {
+		if e2e_root, ejerr := filepath.join({cfg.workspace_root, ".mimir", "cache", "e2e"}, allocator); ejerr == .None {
+			driver.ensure_artifacts_gitignore(e2e_root, allocator)
+			delete(e2e_root, allocator)
+		}
+		if dl_dir, djerr := filepath.join({cfg.workspace_root, ".mimir", "cache", "e2e", "downloads", sess_name}, allocator); djerr == .None {
+			session_downloads_dir = dl_dir
+		}
+	}
+	defer delete(session_downloads_dir, allocator)
+
 	sess, sess_err := driver.session_create(
 		br.cdp,
 		driver.Session_Options{
@@ -2094,6 +2107,7 @@ _browser_daemon_init :: proc(
 			mobile              = mob,
 			default_timeout_ms  = action_to,
 			workspace_root      = cfg.workspace_root,
+			downloads_dir       = session_downloads_dir,
 			testid_attr         = cfg.testid_attr,
 		},
 		allocator,
@@ -2609,21 +2623,44 @@ _handle_daemon_client :: proc(d: ^_Browser_Daemon, client_fd: posix.FD) {
 		_ = daemon.ipc_write_line(client_fd, cdp.jw_string(&jw), 3000)
 
 	case "status":
-		// P0-3: Verify Chrome/CDP liveness accurately and reap dead Chrome cleanly!
+		// P0-3 & P2: Verify Chrome/CDP liveness and reuse `list_tabs` metadata (avoiding duplicate location.href RPCs!).
 		browser_alive := _daemon_check_browser_alive(d)
 		cur_url := ""
 		tabs_json := ""
 		tab_count := 0
 		if browser_alive {
-			if u, uerr := driver.eval_string(d.session, "location.href", d.allocator, 2000); uerr == .None {
-				cur_url = u
-			} else {
-				browser_alive = _daemon_check_browser_alive(d)
+			tabs, active_idx, terr := driver.list_tabs(d.session, d.allocator)
+			if terr == .None {
+				tab_count = len(tabs)
+				if active_idx >= 0 && active_idx < len(tabs) {
+					cur_url, _ = strings.clone(tabs[active_idx].url, d.allocator)
+				}
+				tw: cdp.JSON_Writer
+				if cdp.jw_init(&tw, 256, d.allocator) == .None {
+					cdp.jw_begin_array(&tw)
+					for tab, i in tabs {
+						cdp.jw_begin_object(&tw)
+						cdp.jw_kv_int(&tw, "index", i64(i))
+						cdp.jw_kv_bool(&tw, "active", i == active_idx)
+						cdp.jw_kv_string(&tw, "target_id", tab.target_id)
+						cdp.jw_kv_string(&tw, "url", tab.url)
+						cdp.jw_kv_string(&tw, "title", tab.title)
+						cdp.jw_end_object(&tw)
+					}
+					cdp.jw_end_array(&tw)
+					if cdp.jw_ok(&tw) {
+						tabs_json, _ = strings.clone(cdp.jw_string(&tw), d.allocator)
+					}
+					cdp.jw_destroy(&tw)
+				}
+				driver.tab_info_slice_destroy(tabs, d.allocator)
 			}
-			if browser_alive {
-				if tj, terr := driver.list_tabs_json(d.session, d.allocator); terr == .None {
-					tabs_json = tj
-					tab_count = len(d.session.tabs)
+			browser_alive = _daemon_check_browser_alive(d)
+			if browser_alive && len(cur_url) == 0 {
+				if u, uerr := driver.eval_string(d.session, "location.href", d.allocator, 2000); uerr == .None {
+					cur_url = u
+				} else {
+					browser_alive = _daemon_check_browser_alive(d)
 				}
 			}
 		}
@@ -2840,9 +2877,11 @@ _exec_daemon_steps_and_reply :: proc(
 		}
 	}
 
-	// T7 P1-5: Capture O(1) monotonic ring sequence baselines BEFORE executing steps
-	// so `fail_on_console_error` / `fail_on_network_error` check ONLY wrap-safe delta errors!
-	before_con_seq, before_exc_seq, before_net_seq := cdp.session_telemetry_seqs(d.browser.cdp, d.session.session_id)
+	// P1-4 & T7 P1-5: Capture per-tab monotonic ring sequence baselines BEFORE executing steps
+	// so `fail_on_console_error` / `fail_on_network_error` aggregate delta errors across ALL tabs
+	// (including Tab 0, popups opened mid-run, and tabs closed mid-run)!
+	tel_baseline := driver.capture_telemetry_baseline(d.session, alloc)
+	defer driver.telemetry_baseline_destroy(&tel_baseline)
 
 	step_results, sr_err := make([dynamic]runner.Step_Result, 0, len(sc.steps), alloc)
 	if sr_err != .None {
@@ -2880,64 +2919,49 @@ _exec_daemon_steps_and_reply :: proc(
 		}
 	}
 
-	// P1-1 & T7 P1-5: Enforce `fail_on_console_error` and `fail_on_network_error` on wrap-safe monotonic deltas!
-	if passed && sc.fail_on_console_error && _daemon_check_browser_alive(d) {
-		delta_cons := cdp.session_telemetry_console_since(d.browser.cdp, d.session.session_id, before_con_seq, alloc)
+	// P1-4: Enforce `fail_on_console_error` and `fail_on_network_error` across ALL attached + closed tabs!
+	if passed && (sc.fail_on_console_error || sc.fail_on_network_error) && _daemon_check_browser_alive(d) {
+		delta_cons, delta_excs, delta_nets := driver.collect_session_telemetry_since(d.session, &tel_baseline, alloc)
 		defer cdp.console_snapshot_destroy(delta_cons, alloc)
-		delta_excs := cdp.session_telemetry_exceptions_since(d.browser.cdp, d.session.session_id, before_exc_seq, alloc)
 		defer cdp.exception_snapshot_destroy(delta_excs, alloc)
-
-		delta_err_cnt := 0
-		first_err := ""
-		for ce in delta_cons {
-			if ce.level == "error" {
-				delta_err_cnt += 1
-				if len(first_err) == 0 {
-					first_err = ce.text
-				}
-			}
-		}
-		delta_exc_cnt := len(delta_excs)
-		if delta_exc_cnt > 0 && len(first_err) == 0 {
-			first_err = delta_excs[0].text
-		}
-		if delta_err_cnt > 0 || delta_exc_cnt > 0 {
-			passed = false
-			run_err_code = runner.DIAG_X_CONSOLE_ERROR
-			run_err_msg = fmt.aprintf(
-				"fail_on_console_error: %d console error(s), %d exception(s); first=%q",
-				delta_err_cnt,
-				delta_exc_cnt,
-				first_err,
-				allocator = alloc,
-			)
-		}
-	}
-
-	if passed && sc.fail_on_network_error && _daemon_check_browser_alive(d) {
-		delta_nets := cdp.session_telemetry_network_since(d.browser.cdp, d.session.session_id, before_net_seq, alloc)
 		defer cdp.network_snapshot_destroy(delta_nets, alloc)
 
-		bad_cnt := 0
-		first_url := ""
-		first_status: i64 = 0
-		for ne in delta_nets {
-			if ne.failed || ne.status >= 400 {
-				bad_cnt += 1
-				if len(first_url) == 0 {
-					first_url = ne.url
-					first_status = ne.status
+		if sc.fail_on_console_error {
+			delta_err_cnt := 0
+			first_err := ""
+			for ce in delta_cons {
+				if ce.level == "error" {
+					delta_err_cnt += 1
+					if len(first_err) == 0 {
+						first_err = ce.text
+					}
 				}
 			}
+			delta_exc_cnt := len(delta_excs)
+			if delta_exc_cnt > 0 && len(first_err) == 0 {
+				first_err = delta_excs[0].text
+			}
+			if delta_err_cnt > 0 || delta_exc_cnt > 0 {
+				passed = false
+				run_err_code = runner.DIAG_X_CONSOLE_ERROR
+				run_err_msg = fmt.aprintf(
+					"fail_on_console_error: %d console error(s), %d exception(s); first=%q",
+					delta_err_cnt,
+					delta_exc_cnt,
+					first_err,
+					allocator = alloc,
+				)
+			}
 		}
-		if bad_cnt > 0 {
+
+		if passed && sc.fail_on_network_error && len(delta_nets) > 0 {
 			passed = false
 			run_err_code = runner.DIAG_X_NETWORK_ERROR
 			run_err_msg = fmt.aprintf(
 				"fail_on_network_error: %d failed/4xx+ request(s); first=%s (status=%d)",
-				bad_cnt,
-				first_url,
-				first_status,
+				len(delta_nets),
+				delta_nets[0].url,
+				delta_nets[0].status,
 				allocator = alloc,
 			)
 		}
@@ -3549,10 +3573,12 @@ _build_shorthand_step_json :: proc(
 		}
 	case "switch_tab":
 		if len(rest) != 1 {
-			return "", fmt.aprintf("error: usage: mimir browser run switch_tab <index|latest|url_substr>", allocator = allocator), false
+			return "", fmt.aprintf("error: usage: mimir browser run switch_tab <index|latest|url_substr|url=...|title=...>", allocator = allocator), false
 		}
 		if rest[0] == "latest" {
 			cdp.jw_kv_bool(&jw, "latest", true)
+		} else if len(rest[0]) >= 2 && rest[0][0] == '-' && _is_all_ascii_digits(rest[0][1:]) {
+			return "", fmt.aprintf("error: invalid tab index %q (must be >= 0)", rest[0], allocator = allocator), false
 		} else if _is_all_ascii_digits(rest[0]) {
 			idx, iok := strconv.parse_int(rest[0], 10)
 			if !iok || idx < 0 {

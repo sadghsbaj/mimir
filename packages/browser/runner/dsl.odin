@@ -2,6 +2,7 @@
 package browser_runner
 
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -531,12 +532,11 @@ is_valid_screenshot_format :: proc "contextless" (s: string) -> bool {
 }
 
 @(private = "file")
-is_valid_same_site :: proc "contextless" (s: string) -> bool {
-	switch s {
-	case "", "Strict", "Lax", "None", "strict", "lax", "none":
+is_valid_same_site :: proc(s: string) -> bool {
+	if len(s) == 0 {
 		return true
 	}
-	return false
+	return strings.equal_fold(s, "Strict") || strings.equal_fold(s, "Lax") || strings.equal_fold(s, "None")
 }
 
 @(private = "file")
@@ -561,6 +561,9 @@ validate_step :: proc(st: ^Step, allocator: mem.Allocator) -> (string, bool) {
 	}
 	if !is_valid_same_site(st.same_site) {
 		return fmt.aprintf("E[%s] step[%d] (%s): invalid same_site %q (expected Strict|Lax|None)", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, st.same_site, allocator = allocator), false
+	}
+	if st.has_expires && (math.is_nan(st.expires) || math.is_inf(st.expires)) {
+		return fmt.aprintf("E[%s] step[%d] (%s): non-finite 'expires' value", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, allocator = allocator), false
 	}
 
 	// Preserve `target` as alias for `selector` on non-drag steps, and `path` as alias for `out` on non-cookie steps.
