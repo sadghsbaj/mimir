@@ -31,7 +31,7 @@ Unified, AI-agent-first testing engine: unit test execution (Vitest / `node --te
 ### Dual-Path `--coverage` Contract
 1. **Default Path (`mimir-v8`, zero-dep native Odin AST-aware engine):** Used automatically when `--coverage-provider` / `[test].coverage_provider` is omitted, `mimir-v8`, or `auto`. Generates ephemeral `<cache>/test/run-*/vitest.cov.mjs` + `setup-cov.mjs` capturing V8 `Profiler.takePreciseCoverage` + `Debugger.getScriptSource` post-transform source maps, then remaps UTF-16 offsets back to original JS/TS/JSX/TSX/Svelte/Astro lines, branches, and functions natively in Odin.
 2. **Opt-In Vitest Plugin Path (`v8` / `istanbul`):** Selected explicitly via `--coverage-provider v8|istanbul` (or `[test].coverage_provider = "v8"|"istanbul"`). Runs Vitest with `--coverage.enabled=true --coverage.reporter=json --coverage.clean=true --coverage.reportOnFailure=true --coverage.thresholds.100=false --coverage.thresholds.*=0` and parses `coverage-final.json` (warns `X9405` and falls back to `mimir-v8` when the plugin is not installed).
-3. **Read-only Map Export Join:** Both paths open `<cache_dir>/index.v1.sqlite` strictly read-only (silently degrading if absent/stale) to attach `uncovered_export` entries (`qualname@L<line>`) for 0-hit exported value symbols and class methods.
+3. **Read-only Map Export Join:** Both paths open `<cache_dir>/map/index.v1.sqlite` strictly read-only (silently degrading if absent/stale) to attach `uncovered_export` entries (`qualname@L<line>`) for 0-hit exported value symbols and class methods.
 4. **Output sorting:** Files sorted lowest `line_pct` first; files at 100% across lines, branches, and functions are folded into `(+N files at 100%)` in compact mode.
 
 ### AST Mutation Testing: `mimir test mutate [paths...] [flags]`
@@ -93,7 +93,7 @@ export const propBounded = { params: [{ kind: "int", min: 0, max: 100 }, { kind:
 ```
 
 ### Declarative E2E Testing: `mimir test e2e`
-See [browser.md](./browser.md) for all `mimir test e2e` and `mimir browser` flags, 27 step kinds, 18 `expect` assertions, and locator grammar.
+See [browser.md](./browser.md) for all `mimir test e2e` and `mimir browser` flags (`inspect`, `audit`, dynamic dev-server ports), 39 step kinds, 20 `expect` assertions (incl. `style` & `no_overflow`), `.e2e.toml` scenarios, and locator grammar.
 
 ## 3. Output Formats
 

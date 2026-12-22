@@ -389,6 +389,8 @@ _cmd_test_e2e :: proc(
 			bproc.Dev_Server_Options{
 				url                = eff_url,
 				ready_path         = e2e_cfg.ready_path,
+				ready_contains     = e2e_cfg.ready_contains,
+				ready_url_pattern  = e2e_cfg.ready_url_pattern,
 				start_command      = e2e_cfg.start_command,
 				cwd                = cfg.project_root,
 				startup_timeout_ms = e2e_cfg.ready_timeout_ms,
@@ -409,6 +411,26 @@ _cmd_test_e2e :: proc(
 	}
 	defer if dev_srv != nil {
 		bproc.dev_server_stop(dev_srv)
+	}
+
+	resolved_base_url := dev_srv.url if dev_srv != nil else eff_url
+	if dev_srv == nil && !has_url && (resolved_base_url == "auto" || strings.contains(resolved_base_url, "{port}")) {
+		needs_default_url := false
+		for sc in scenarios {
+			if len(sc.base_url) == 0 || sc.base_url == "auto" || strings.contains(sc.base_url, "{port}") {
+				needs_default_url = true
+				break
+			}
+		}
+		if needs_default_url {
+			_write_err_line(
+				io_ctx.stderr,
+				"error: [test.e2e].url='",
+				resolved_base_url,
+				"' requires [test.e2e].start_command or explicit '--url <url>'",
+			)
+			return .Usage_Or_Config
+		}
 	}
 
 	// 4. Launch ONE shared Chrome process on the supervising main thread (each scenario runs in an isolated BrowserContext).
@@ -473,8 +495,25 @@ _cmd_test_e2e :: proc(
 		}
 
 		// P0-8 & P0-11: Preserve scenario-level base_url and timeout_ms over mimir.toml defaults,
-		// while CLI --url / --timeout-ms always take top precedence, and wire navigation/expect/testid_attr!
-		sc_base_url := cli_url if has_url else (sc.base_url if len(sc.base_url) > 0 else e2e_cfg.url)
+		// while CLI --url / --timeout-ms always take top precedence, and wire dynamic dev_srv.url!
+		sc_base_url := resolved_base_url
+		sc_base_url_owned := false
+		if has_url {
+			sc_base_url = cli_url
+		} else if len(sc.base_url) > 0 && sc.base_url != "auto" {
+			if dev_srv != nil && dev_srv.port > 0 && strings.contains(sc.base_url, "{port}") {
+				port_s := fmt.aprintf("%d", dev_srv.port, allocator = allocator)
+				expanded, _ := strings.replace_all(sc.base_url, "{port}", port_s, allocator)
+				delete(port_s, allocator)
+				sc_base_url = expanded
+				sc_base_url_owned = true
+			} else {
+				sc_base_url = sc.base_url
+			}
+		}
+		defer if sc_base_url_owned {
+			delete(sc_base_url, allocator)
+		}
 		sc_action_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else e2e_cfg.action_timeout_ms)
 		sc_expect_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else e2e_cfg.expect_timeout_ms)
 		sc_nav_to := cli_timeout_ms if has_timeout else (sc.timeout_ms if sc.timeout_ms > 0 else e2e_cfg.navigation_timeout_ms)

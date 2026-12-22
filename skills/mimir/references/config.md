@@ -18,6 +18,7 @@ Run `mimir schema [workspace|check|fmt|lint|map|test|test.mutate|test.fuzz|test.
 |---|---|---|---|
 | `include` | `glob[]` | yes | Glob patterns of workspace files to include (`[]` = all non-ignored files). |
 | `ignore` | `glob[]` | yes | Glob patterns of paths/directories to exclude (`[]` allowed). |
+| `cache_dir` | `string` | no | Shared project-relative cache directory (default `".mimir/cache"`) with uniform subdirs (`map/`, `test/`, `mutate/`, `fuzz/`, `e2e/`, `browser/`) and root `.gitignore` (`*\n`). Must stay inside `project_root` (no absolute path, no `..`, no `.git` -> `X9114`). |
 | `respect_gitignore` | `bool` | yes | Honor `.gitignore` hierarchy during workspace discovery. |
 | `threads` | `int[0..256]` | yes | Worker threads (`0 = auto`, max `256`). |
 
@@ -72,7 +73,6 @@ Configuration for `mimir map`. Included explicitly with its canonical defaults i
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `cache_dir` | `string` | no | `".mimir/cache"` | Project-relative cache directory for `index.v1.sqlite`, `index.v1.lock`, and auto-generated `.gitignore` (`*\n`). Must stay inside `project_root` (no absolute path, no `..`). |
 | `include_locals` | `bool` | no | `false` | Index non-callable block-local variables (`const`/`let`/`var`). Callable/enclosing local helpers are always indexed for accurate `callers` chains. |
 | `max_file_size` | `int[1024..67108864]` | no | `4194304` (4 MiB) | Maximum file size in bytes to index (larger files are skipped and counted in `caveats.skipped_large`). |
 | `test_patterns` | `glob[]` | no | `["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]` | Globs marking files with `is_test = 1` for `impact` and overview reporting. |
@@ -123,12 +123,14 @@ Unified configuration for test execution, coverage, AST mutation testing (`[test
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `dir` | `string` | `"tests/e2e"` | Project-relative E2E spec directory (no absolute path, no `..`, no NUL -> `X9114`). |
-| `pattern` | `glob[]` | `["**/*.e2e.toml", "**/*.e2e.json"]` | E2E spec file globs. |
-| `url` | `string` | `"http://127.0.0.1:5173"` | Base `http://` or `https://` application URL. |
-| `start_command` | `string[]` | `[]` | Argv command array to spawn the app server (non-empty elements). |
+| `pattern` | `glob[]` | `["**/*.e2e.toml"]` | E2E spec file globs (disk scenarios are `.e2e.toml`-only; inline JSON remains supported via `--steps`). |
+| `url` | `string` | `"http://127.0.0.1:5173"` | Base `http://`/`https://` URL, `"auto"` (stdout/stderr URL auto-detection), or template with `{port}` (e.g. `"http://127.0.0.1:{port}"`). |
+| `start_command` | `string[]` | `[]` | Argv command array to spawn the app server (non-empty elements; `{port}` tokens reserve a free loopback port and set `MIMIR_E2E_PORT`). |
 | `ready_path` | `string` | `"/"` | Server readiness check path (must start with `/`). |
+| `ready_contains` | `string` | `""` | Optional substring required in HTTP response body of `ready_path` (guards `reuse_existing_server` against foreign apps on the same port). |
+| `ready_url_pattern` | `string` | `""` | Optional regex (validated via `mimir:regex`) to extract a dynamic loopback base URL from dev-server stdout/stderr (capture group 1 or full match). |
 | `ready_timeout_ms` | `int[500..300000]` | `30000` | Server readiness timeout in milliseconds. |
-| `reuse_existing_server` | `bool` | `true` | Reuse an already listening server at `url`. |
+| `reuse_existing_server` | `bool` | `false` | Reuse an already listening static-URL server (never reused when `{port}` or `url = "auto"` is active; fails closed if `ready_contains` does not match). |
 | `browser` | `string` | `""` | Chrome/Chromium binary path (`""` = auto-detect). |
 | `headless` | `bool` | `true` | Launch browser in headless mode. |
 | `no_sandbox` | `"auto"\|"always"\|"never"` | `"auto"` | Chromium `--no-sandbox` policy. |
@@ -338,7 +340,7 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9111` | `config.invalid_override` / `config.invalid_boundary` | Non-table override/boundary entry, empty `overrides.files` or `boundaries.{from,deny,allow}`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`, `map`, `test`, `boundaries`). |
 | `X9112` | `config.template_not_found` / `config.template_error` | Missing or invalid template path during `mimir init`. |
 | `X9113` | `config.already_exists` | `./mimir.toml` already exists without `--force`. |
-| `X9114` | `config.invalid_path` | Invalid project-relative path in `[lint].plugins` (must end in `.odin`), `[map].cache_dir`, `[test].setup_files`, `[test.e2e].dir`, `[test.e2e].browser` (NUL), or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order`. |
+| `X9114` | `config.invalid_path` | Invalid project-relative path in `[workspace].cache_dir`, `[lint].plugins` (must end in `.odin`), `[test].setup_files`, `[test.e2e].dir`, `[test.e2e].browser` (NUL), or `[fmt]` / `[overrides.fmt]` `import_order`/`css_order`. |
 | `X9201` | `fmt.css_order_outdated` | Non-fatal `stderr` notice emitted by `mimir fmt` and `mimir validate` when configured `css_order` omits standard CSS properties (run `mimir fmt order diff` or `mimir fmt order sync`). |
 
 **Typo suggestions (`X9104` / `X9105`):** Unknown section or key names within case-insensitive Levenshtein distance `<= 2` of a valid key emit `hint="Did you mean \"<key>\"?"` plus a suggestion `Fix_Edit` (`fix?=start..end:"<key>"` in compact mode; `"fix":{"k":"sug","e":[[start,end,"<key>"]]}` in `--json`).

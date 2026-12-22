@@ -1607,3 +1607,187 @@ test_browser_inspect_and_audit_help_validation_and_live_cli :: proc(t: ^testing.
 		testing.expect(t, strings.contains(c.stdout, "PASS"))
 	}
 }
+
+@(test)
+test_cli_e2e_dynamic_dev_server_ports_auto_detect_and_ready_contains :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-e2e-dynport-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	e2e_dir, _ := os.join_path({tmp_dir, "tests", "e2e"}, alloc)
+	defer delete(e2e_dir, alloc)
+	testing.expect_value(t, os.make_directory_all(e2e_dir), nil)
+
+	sc_path, _ := os.join_path({e2e_dir, "dyn.e2e.toml"}, alloc)
+	defer delete(sc_path, alloc)
+	sc_toml := `name = "dyn-port-check"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#app"
+prop = "display"
+value = "flex"
+
+[[steps]]
+action = "expect"
+assert = "no_overflow"
+`
+	testing.expect_value(t, os.write_entire_file(sc_path, transmute([]u8)sc_toml), nil)
+
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+
+	// 1. Fail-fast when `url = "auto"` has empty `start_command` and no `--url`!
+	{
+		cfg_no_cmd := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+dir = "tests/e2e"
+url = "auto"
+start_command = []
+`
+		testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_no_cmd), nil)
+		c := _hb_run_capture({"test", "e2e"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		// Could return Usage_Or_Config for missing Chrome OR missing start_command; if Chrome is present, check message!
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+	}
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+	py, has_py := bproc.find_in_path("python3", alloc)
+	if !has_py {
+		return
+	}
+	defer delete(py, alloc)
+
+	// Write a tiny loopback Python server supporting `--port <N>` (incl. `0` with ANSI Vite-like stdout banner!).
+	srv_script_path, _ := os.join_path({tmp_dir, "devsrv.py"}, alloc)
+	defer delete(srv_script_path, alloc)
+	srv_script := `import sys, os, http.server, socketserver
+port = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+body = b'<!doctype html><html><head><title>MIMIR_DYN_APP</title><style>body{margin:0}#app{display:flex;gap:8px}</style></head><body><main id="app">OK</main></body></html>'
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+srv = socketserver.ThreadingTCPServer(("127.0.0.1", port), H)
+actual = srv.server_address[1]
+print(f"\x1b[32m➜\x1b[0m  \x1b[1mLocal:\x1b[0m   \x1b[36mhttp://127.0.0.1:\x1b[1m{actual}\x1b[0m\x1b[36m/\x1b[0m", flush=True)
+srv.serve_forever()
+`
+	testing.expect_value(t, os.write_entire_file(srv_script_path, transmute([]u8)srv_script), nil)
+
+	// 2. Ephemeral `{port}` mode (even with default `url = "http://127.0.0.1:5173"` untouched!) + `ready_contains`!
+	{
+		cfg_port := fmt.aprintf(`[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+dir = "tests/e2e"
+url = "http://127.0.0.1:5173"
+start_command = ["python3", "-u", "%s", "{{port}}"]
+ready_contains = "MIMIR_DYN_APP"
+ignore_network_urls = ["/favicon.ico"]
+`, srv_script_path, allocator = alloc)
+		defer delete(cfg_port, alloc)
+		testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_port), nil)
+
+		c := _hb_run_capture({"test", "e2e", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "ephemeral port E2E failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, `"passed":true`))
+	}
+
+	// 3. `url = "auto"` mode with `--port 0` stdout ANSI URL auto-detection!
+	{
+		cfg_auto := fmt.aprintf(`[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+dir = "tests/e2e"
+url = "auto"
+start_command = ["python3", "-u", "%s", "0"]
+ready_contains = "MIMIR_DYN_APP"
+ignore_network_urls = ["/favicon.ico"]
+`, srv_script_path, allocator = alloc)
+		defer delete(cfg_auto, alloc)
+		testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_auto), nil)
+
+		c := _hb_run_capture({"test", "e2e", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "url='auto' E2E failed: stdout=%s stderr=%s", c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, `"passed":true`))
+	}
+
+	// 4. `reuse_existing_server = true` with non-matching `ready_contains` MUST fail closed!
+	{
+		l_for, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+		testing.expect(t, lerr == nil)
+		ep_for, _ := net.bound_endpoint(l_for)
+		foreign_srv := _CLI_Telemetry_Srv{listener = l_for, port = ep_for.port}
+		fth := thread.create(_cli_telemetry_http_proc)
+		fth.data = &foreign_srv
+		thread.start(fth)
+		defer {
+			sync.atomic_store_explicit(&foreign_srv.stop, true, .Release)
+			_ = net.shutdown(l_for, .Both)
+			if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = foreign_srv.port}); werr == nil {
+				net.close(ws)
+			}
+			net.close(l_for)
+			thread.join(fth)
+			thread.destroy(fth)
+		}
+
+		cfg_reuse := fmt.aprintf(`[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = false
+threads = 1
+
+[test.e2e]
+dir = "tests/e2e"
+url = "http://127.0.0.1:%d"
+start_command = ["python3", "-u", "%s", "0"]
+reuse_existing_server = true
+ready_contains = "WRONG_APP_SHOULD_NOT_MATCH"
+`, foreign_srv.port, srv_script_path, allocator = alloc)
+		defer delete(cfg_reuse, alloc)
+		testing.expect_value(t, os.write_entire_file(cfg_path, transmute([]u8)cfg_reuse), nil)
+
+		c := _hb_run_capture({"test", "e2e"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expect(t, strings.contains(c.stderr, "ready_contains"))
+	}
+}

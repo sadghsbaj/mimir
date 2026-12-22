@@ -129,7 +129,7 @@ mimir map callers parseConfig --depth 3      # Cycle-safe incoming call chain (u
 mimir map impact src/core.ts --runtime-only  # Blast radius: direct/transitive dependents, entries, tests
 mimir map sql "SELECT rel_path, line_count FROM files ORDER BY line_count DESC LIMIT 10"
 mimir map status                             # Non-mutating index health & staleness check
-mimir map rebuild                            # Force atomic cold rebuild of .mimir/cache/index.v1.sqlite
+mimir map rebuild                            # Force atomic cold rebuild of <cache_dir>/map/index.v1.sqlite
 ```
 
 ### Refactoring Files Safely (`mimir refactor`)
@@ -150,8 +150,10 @@ mimir test fuzz --regression            # Replay all persisted crash artifacts u
 mimir test e2e --url http://127.0.0.1:5173 tests/e2e/login.e2e.toml
 mimir browser start --url http://127.0.0.1:5173
 mimir browser snapshot -i               # Compact A11y tree with @eN refs
+mimir browser inspect "@e1" --matched --vars  # CDP CSS box/layout/cascade/vars inspection
+mimir browser audit                     # Fast layout audit (overflow, 0x0, WCAG contrast, offscreen)
 mimir browser run click "@e1"           # Interactive step on persistent session
-mimir browser screenshot --out .mimir/cache/e2e/page.png
+mimir browser screenshot --out .mimir/cache/browser/page.png
 mimir browser stop                      # Clean daemon & Chrome teardown
 ```
 
@@ -182,5 +184,5 @@ mimir skill sync --dir .claude/skills # Syncs into custom skills directory
 - [Formatter Reference](./references/fmt.md): `mimir fmt` modes/flags (`--write`, `--check`, `--diff`, `--stdin`), all 19 dialects, recursive embedded formatting, HTML whitespace modes, `mimir-fmt-ignore`, syntax-error safety, `F6001..F6006` diagnostics.
 - [Linter Reference](./references/lint.md): `mimir lint` flags/exit codes, strict-by-default zero-preset model, format coverage matrix, all 97 built-in rules (`X10001..X17502`, `X12998..X12999`), Knip/arch/typos/type-aware contracts, and inline suppression syntax.
 - [Testing Platform Reference](./references/test.md): `mimir test` unit runner, `--changed` blast-radius scoping & escalation, dual-path informative `--coverage` (`v8`/`istanbul`/`mimir-v8` + map export joins), `mimir test mutate`, `mimir test fuzz`, exit codes, and `X9401..X9405` / `X9420..X9426` / `X19100..X19109` diagnostics.
-- [Browser & E2E Reference](./references/browser.md): `mimir test e2e` & `mimir browser` native Chrome-CDP engine, daemon security, locator grammar, all 27 step kinds, all 18 `expect` assertions, `@eN` snapshots, screenshots/video, and `X9450..X9479` diagnostics.
+- [Browser & E2E Reference](./references/browser.md): `mimir test e2e` & `mimir browser` native Chrome-CDP engine (`inspect`, `audit`, `snapshot --diff`, dynamic dev-server ports), daemon security, locator grammar, all 39 step kinds, all 20 `expect` assertions (incl. `style` & `no_overflow`), `.e2e.toml` scenarios, screenshots/video, and `X9450..X9479` diagnostics.
 - [Native Odin Plugins Reference](./references/plugins.md): `.mimir/plugins/*.odin` registration & confinement (`X17101..X17106`), automatic shared-library build cache, exact C-ABI v1 structs/constants, concurrency rules, runnable example plugin, and `*_test.odin` unit-testing contract.

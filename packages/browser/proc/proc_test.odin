@@ -811,6 +811,39 @@ srv.serve_forever()
 	testing.expect_value(t, e6, Proc_Error.Dev_Server_Not_Ready)
 	testing.expect(t, strings.contains(d6, "ready_contains"))
 	testing.expect(t, strings.contains(d6, "HTTP 200"))
+
+	// 7. `{port}` in `start_command` while `url` still has the template default `"http://127.0.0.1:5173"`
+	//    MUST automatically resolve to `http://127.0.0.1:<ephemeral_port>` (not probe port 5173!).
+	port_script := "import sys, os, http.server, socketserver\n" +
+		"p = int(sys.argv[1])\n" +
+		"class H(http.server.BaseHTTPRequestHandler):\n" +
+		"  def do_GET(self):\n" +
+		"    b = ('EPHEM:' + os.environ.get('MIMIR_E2E_PORT', '')).encode()\n" +
+		"    self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n" +
+		"  def log_message(self, *a): pass\n" +
+		"socketserver.TCPServer.allow_reuse_address = True\n" +
+		"socketserver.TCPServer(('127.0.0.1', p), H).serve_forever()\n"
+	ds_def, d7, e7 := dev_server_start(
+		Dev_Server_Options{
+			url                = "http://127.0.0.1:5173",
+			ready_contains     = "EPHEM:",
+			start_command      = {py, "-u", "-c", port_script, "{port}"},
+			startup_timeout_ms = 5000,
+			poll_interval_ms   = 50,
+			reuse_existing     = true, // Must STILL be ignored because `{port}` guarantees isolation!
+		},
+		context.allocator,
+	)
+	defer delete(d7, context.allocator)
+	testing.expectf(t, e7 == .None && ds_def != nil, "expected ephemeral port override of default url, got err=%v detail=%q", e7, d7)
+	if ds_def != nil {
+		testing.expect(t, !ds_def.reused && ds_def.started)
+		testing.expect(t, ds_def.port > 0 && ds_def.port != 5173)
+		expected_u := fmt.aprintf("http://127.0.0.1:%d", ds_def.port, allocator = context.allocator)
+		defer delete(expected_u, context.allocator)
+		testing.expect_value(t, ds_def.url, expected_u)
+		dev_server_stop(ds_def)
+	}
 }
 
 @(test)

@@ -575,8 +575,9 @@ dev_server_start :: proc(
 		port_str := fmt.aprintf("%d", port, allocator = allocator)
 		defer delete(port_str, allocator)
 
-		if len(trimmed_url) == 0 || trimmed_url == "auto" {
-			resolved_url = fmt.aprintf("http://127.0.0.1:%d", port, allocator = allocator)
+		if len(trimmed_url) == 0 || trimmed_url == "auto" || !strings.contains(trimmed_url, "{port}") {
+			scheme := "https" if strings.has_prefix(trimmed_url, "https://") else "http"
+			resolved_url = fmt.aprintf("%s://127.0.0.1:%d", scheme, port, allocator = allocator)
 		} else {
 			u, uerr := replace_port_placeholder_alloc(trimmed_url, port_str, allocator)
 			if uerr != .None {

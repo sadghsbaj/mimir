@@ -7,9 +7,9 @@ Dependency-free native Odin Chrome-CDP engine (zero Playwright, zero Puppeteer, 
 - **Discovery priority:** `--browser <path>` -> `MIMIR_BROWSER` env -> `[test.e2e].browser` -> `PATH` (`chromium`, `chromium-browser`, `google-chrome`, `google-chrome-stable`) -> OS install paths (Linux `/usr/bin/*`, `/snap/bin/chromium`; macOS `/Applications/Google Chrome.app/...`). Missing binary fails fast with `E[X9451]` and exit `2`.
 - **Sandbox policy (`--no-sandbox` / `[test.e2e].no_sandbox`):** `auto` (default: adds `--no-sandbox` only inside containers or as root), `always` (always pass `--no-sandbox`), `never` (keep Chrome sandbox enabled).
 - **Zero orphan Chrome processes & lean footprint:** Chrome runs in its own PGID with `PR_SET_PDEATHSIG(SIGKILL)` on Linux, isolated `--user-data-dir` (cleaned up on close), continuous stderr ring-buffer draining, and lean headless/testing flags (`--no-startup-window`, `--disable-background-networking`, `--disable-component-update`, `--disable-component-extensions-with-background-pages`, `--disable-popup-blocking`, `--disable-features=BackForwardCache,SpareRendererForSitePerProcess,Translate,...`) cutting launch RAM & process count dramatically while keeping full Web APIs, Shadow DOM, OOPIFs, Fetch, and DevTools intact.
-- **Workspace & download confinement:** All screenshot, recording, upload, `mock` `body_file`, and downloaded files are confined inside `project_root` / `run_dir` (`X9465` on escape). Browser downloads are automatically routed via `Browser.setDownloadBehavior(allowAndName)` into `<run_dir>/downloads/` (or `.mimir/cache/e2e/downloads/` for daemon sessions) and never touch host `~/Downloads`.
-- **Daemon IPC security:** Per-session AF_UNIX socket (`0600` in `0700` dir, 103-byte `sun_path` hash fallback), exclusive `flock()`, OS peer UID verification (`SO_PEERCRED` / `getpeereid`), constant-time 128-bit random token auth in `daemon-<session>.json` (`0600`), and idle auto-shutdown (`--idle-timeout`, default `900s`).
-- **Artifacts:** E2E runs write into `.mimir/cache/e2e/runs/<run-id>/` (auto `.gitignore` with `*\n`) and prune oldest runs to `[test.e2e].max_runs` (default `20`).
+- **Workspace & download confinement:** All screenshot, recording, upload, `mock` `body_file`, and downloaded files are confined inside `project_root` / `run_dir` (`X9465` on escape). Browser downloads are automatically routed via `Browser.setDownloadBehavior(allowAndName)` into `<run_dir>/downloads/` (or `<cache_dir>/browser/downloads/` for daemon sessions) and never touch host `~/Downloads`.
+- **Daemon IPC security:** Per-session AF_UNIX socket (`0600` in `0700` dir, 103-byte `sun_path` hash fallback), exclusive `flock()`, OS peer UID verification (`SO_PEERCRED` / `getpeereid`), constant-time 128-bit random token auth in `<cache_dir>/browser/daemon-<session>.json` (`0600`), and idle auto-shutdown (`--idle-timeout`, default `900s`).
+- **Artifacts:** E2E runs write into `<cache_dir>/e2e/runs/<run-id>/` (under `[workspace].cache_dir`, default `.mimir/cache`, with central `<cache_dir>/.gitignore` = `*\n`) and prune oldest runs to `[test.e2e].max_runs` (default `20`).
 
 ## 2. Declarative E2E Runner: `mimir test e2e`
 
@@ -17,8 +17,11 @@ Dependency-free native Odin Chrome-CDP engine (zero Playwright, zero Puppeteer, 
 mimir test e2e [files/dirs...] [flags]
 ```
 
-- **Scenario resolution:** `--steps <json>` (inline array or object) | explicit `[files/dirs...]` (`*.e2e.toml` / `*.e2e.json`) | auto-discover `[test.e2e].dir` (default `tests/e2e`) matching `[test.e2e].pattern`.
-- **Dev server lifecycle:** If `[test.e2e].start_command` is set (and `--url` does not override to a different URL), checks `reuse_existing_server` (HTTP 200..399 at `url + ready_path`), starts directly via `execve` (no shell), polls readiness, and stops `-PGID` on exit.
+- **Scenario resolution:** `--steps <json>` (inline JSON array or object) | explicit `[files/dirs...]` (`*.e2e.toml` only; `.e2e.json` files are rejected with `X9470`) | auto-discover `[test.e2e].dir` (default `tests/e2e`) matching `[test.e2e].pattern` (default `["**/*.e2e.toml"]`).
+- **Dynamic Dev-Server Lifecycle:** If `[test.e2e].start_command` is set (and `--url` does not override to a different URL), supports three safe modes (always direct `execve`, no shell, `-PGID` teardown on exit):
+  1. **Ephemeral `{port}` mode:** Include `"{port}"` in `start_command` (e.g. `["pnpm", "exec", "vite", "--host", "127.0.0.1", "--port", "{port}", "--strictPort"]`) or `url` -> Mimir reserves a free loopback port, expands `{port}`, injects `MIMIR_E2E_PORT=<port>`, and **never** reuses an existing server.
+  2. **Stdout/Stderr Auto-Detect mode (`url = "auto"` or `ready_url_pattern`):** Captures combined stdout+stderr, strips ANSI codes, extracts the loopback URL (`http://127.0.0.1:<port>`, `localhost`, `[::1]`) printed by `--port 0` servers (e.g. Vite/Astro) with loopback-only SSRF validation, and probes readiness.
+  3. **Static URL mode:** Defaults to `reuse_existing_server = false` (isolated fresh start). When opting into `reuse_existing_server = true`, configure `ready_contains = "<app-marker>"` so Mimir fails closed if a foreign app occupies the port.
 - **Isolation:** Shares one Chrome process across all scenarios in a run; each scenario runs in its own isolated `BrowserContext` (fresh cookies/storage).
 
 ### `mimir test e2e` Flags
@@ -46,9 +49,11 @@ Maintains a live persistent tab/session (cookies, DOM, SPA state, `@eN` snapshot
 | Command | Flags / Usage | Purpose |
 |---|---|---|
 | `mimir browser start` | `[--session <name>] [--url <url>] [--browser <path>] [--headed\|--headless] [--viewport <v>] [--idle-timeout <s>] [--no-sandbox <m>] [--config <path>] [--json]` | Start detached Chrome daemon (idempotent if already running). |
-| `mimir browser run` | `[--session <name>] [--timeout-ms <N>] (--steps <json> \| --file <path> \| <action> [args...]) [--config <path>] [--json]` | Execute 1-liner shorthand, batch JSON `--steps` (including multi-line JSON), or `.e2e.toml`/`.e2e.json` `--file` on the live session. Always reports inline delta `js_errors=N net_errors=N` (plus first 1-3 concise error lines when non-zero; `--json` emits `{"type":"browser_run","ok":...,"session":"...","js_errors":N,"net_errors":N,"js_error_tail":[...],"net_error_tail":[...],"result":{...}}`). |
+| `mimir browser run` | `[--session <name>] [--timeout-ms <N>] (--steps <json> \| --file <path> \| <action> [args...]) [--config <path>] [--json]` | Execute 1-liner shorthand, batch JSON `--steps` (including multi-line JSON), or `.e2e.toml` `--file` on the live session. Always reports inline delta `js_errors=N net_errors=N` (plus first 1-3 concise error lines when non-zero; `--json` emits `{"type":"browser_run","ok":...,"session":"...","js_errors":N,"net_errors":N,"js_error_tail":[...],"net_error_tail":[...],"result":{...}}`). |
 | `mimir browser snapshot` | `[--session <name>] [--scope <sel>] [-i\|--interactive-only] [--diff] [--max-depth <N>] [--max-bytes <N>] [--config <path>] [--json]` | Print compact Accessibility tree with `@e1`, `@e2`, ... element refs usable directly as locators. Pass `--diff` to emit only `- <removed>` / `+ <added>` lines (or `(no changes)`) against the previous session snapshot (`--json` adds `"diff":true|false,"changed":true|false`). |
-| `mimir browser screenshot` | `[--session <name>] [--out <path>] [--selector <sel>] [--full-page] [--format png\|jpeg] [--quality <1..100>] [--config <path>] [--json]` | Save PNG/JPEG screenshot confined to workspace (default `.mimir/cache/e2e/screenshots/shot-<ms>.png`). |
+| `mimir browser inspect` | `<selector> [--props <preset\|csv>] [--matched] [--vars] [--include-ua] [--session <name>] [--timeout-ms <N>] [--config <path>] [--json]` | First-class CDP `CSS` + `DOM` layout & cascade inspector (works on `@eN`, roles, CSS, `display:none`/0×0 nodes, Shadow DOM `>>`, and OOPIFs). Compact presets: `default`, `layout`, `box`, `type`, `colors`, `all`, or custom CSV (incl. `--*` custom props). `--matched` shows winning & `[overridden: ...]` rules with `file:line`; `--vars` resolves all element/inherited/referenced `--*` custom properties. |
+| `mimir browser audit` | `[--selector <sel>] [--checks <csv>] [--session <name>] [--timeout-ms <N>] [--config <path>] [--json]` | Fast single-pass layout sanity audit across `overflow`, `zero_size`, `contrast` (WCAG 2.1 with RGBA compositing, skipping `background-image` gradients/images), and `offscreen` interactive controls (capped at 50 issues; compact text or strict JSONL). |
+| `mimir browser screenshot` | `[--session <name>] [--out <path>] [--selector <sel>] [--full-page] [--format png\|jpeg] [--quality <1..100>] [--config <path>] [--json]` | Save PNG/JPEG screenshot confined to workspace (default `<cache_dir>/browser/screenshots/shot-<ms>.png`). |
 | `mimir browser status` | `[--session <name>] [--config <path>] [--json]` | Report running/stopped state (`busy: true` if daemon PID is alive but busy on status timeout), PID, Chrome liveness, request count, current URL, `tab_count`, and open `tabs`. |
 | `mimir browser stop` | `[--session <name>] [--config <path>] [--json]` | Gracefully shut down daemon and Chrome and wait for clean teardown. |
 
@@ -71,7 +76,7 @@ Locators support strict single-match enforcement (multiple matches fail with `X9
 | `css=<sel>` or bare `<sel>` | CSS selector (pierces open shadow roots, same-origin `<iframe>`, and cross-origin OOPIF `<iframe>` via `>>`) | `#email`, `form.login >> input[type=email]`, `iframe#checkout >> role=button[name="Pay"]` |
 | `first` / `last` / `nth=<N>` | Chain narrowing combinators | `role=listitem >> nth=0` |
 
-## 5. All 39 E2E Step Kinds & 18 Expect Assertions
+## 5. All 39 E2E Step Kinds & 20 Expect Assertions
 
 ### Step Actions (`action` / `kind` / `do`)
 | Category | Actions & Key Fields |
@@ -82,15 +87,15 @@ Locators support strict single-match enforcement (multiple matches fail with `X9
 | Cookies & Storage | `set_cookie` (`name`, `value`, optional `url`, `domain`, `path`, `http_only`/`httpOnly`, `secure`, `same_site`/`sameSite`: `Strict\|Lax\|None`, `expires`), `clear_cookies`, `get_cookies` (optional `url`; outputs JSON array), `set_storage` (`kind`: `local\|session`, `key`, `value`), `remove_storage` (`kind`: `local\|session`, `key`), `clear_storage` (`kind`: `local\|session\|all`) |
 | Tabs, Popups & Downloads | `wait_download` (optional `filename_contains`, `min_bytes`, `timeout_ms`; confines file to `<run_dir>/downloads/` and outputs JSON metadata), `wait_popup` (optional `timeout_ms`; attaches & switches to new tab in isolated `BrowserContext`), `switch_tab` (`index` \| `url_contains` \| `title_contains` \| `latest`), `close_tab` (refuses closing last tab with `X9464`), `tabs` (outputs JSON array of open tabs) |
 | Dialogs & Waits | `dialog` (`accept` bool, `prompt_text`), `wait` (`ms` \| `selector` + `state`: `visible\|attached\|hidden\|detached` \| `url` + `exact` \| `text` \| `state="networkidle"`) |
-| Assertions | `expect` (`assert`, `selector`, `text`, `value`, `attr`, `count`, `url`, `expr`, `exact`, `negate`/`not`, `timeout_ms`) |
-| Network Mocks | `mock` (`url` pattern, `method`, `status`, `content_type`, `body` \| `body_json` \| `body_file`, `headers`, `delay_ms`, `times`, `fail_reason`), `unmock` (optional `url`). Note: `body_json` is a JSON string in `.e2e.toml` (`body_json = '{"ok":true}'`), while JSON `--steps`/`.e2e.json` accepts either a JSON string or an inline JSON object/array (`"body_json":{"ok":true}`). |
+| Assertions | `expect` (`assert`, `selector`, `text`, `value`, `contains`, `prop`, `axis`, `attr`, `count`, `url`, `expr`, `exact`, `negate`/`not`, `timeout_ms`) |
+| Network Mocks | `mock` (`url` pattern, `method`, `status`, `content_type`, `body` \| `body_json` \| `body_file`, `headers`, `delay_ms`, `times`, `fail_reason`), `unmock` (optional `url`). Note: `body_json` is a JSON string in `.e2e.toml` (`body_json = '{"ok":true}'`), while inline JSON `--steps` accepts either a JSON string or an inline JSON object/array (`"body_json":{"ok":true}`). |
 | Inspection & Media | `eval` (`expr`), `snapshot` (`scope`, `interactive_only`, `max_depth`, `max_bytes`), `screenshot` (`out`, `mode`: `viewport\|full_page\|selector`, `selector`, `format`: `png\|jpeg`, `quality`), `record_start` (`out`, `quality`), `record_stop` (`out`). Note: `screenshot.out` relative paths resolve against `run_dir` in `mimir test e2e` (absolute paths rejected with `X9465`), against `cwd` in `mimir browser screenshot` / shorthand `browser run screenshot`, and against `project_root` in batch `browser run --steps`/`--file` (all confined to `project_root`). |
 
-### Scenario Top-Level Keys (`.e2e.toml` / `.e2e.json`)
+### Scenario Top-Level Keys (`.e2e.toml` / inline JSON `--steps`)
 `name`, `base_url`, `viewport`, `color_scheme`, `reduced_motion`, `timeout_ms`, `fail_on_console_error`, `fail_on_network_error`, `ignore_console_errors` (`string[]`, substring or `*` glob patterns merged with `[test.e2e].ignore_console_errors`), `ignore_network_urls` (`string[]`, substring or `*` glob patterns merged with `[test.e2e].ignore_network_urls`), `steps`.
 
-### All 18 `expect` Assert Kinds
-`visible`, `hidden`, `text`, `text_contains`, `value`, `checked`, `unchecked`, `enabled`, `disabled`, `count`, `attr` (`attribute`), `url`, `url_contains`, `title`, `title_contains`, `eval` (`truthy`), `console_clean`, `network_ok`. (Auto-retries up to `timeout_ms`; supports `negate = true`; hard locator/CDP errors never invert to pass.)
+### All 20 `expect` Assert Kinds
+`visible`, `hidden`, `text`, `text_contains`, `value`, `checked`, `unchecked`, `enabled`, `disabled`, `count`, `attr` (`attribute`), `url`, `url_contains`, `title`, `title_contains`, `eval` (`truthy`), `console_clean`, `network_ok`, `style` (`selector`, `prop`, `value` exact or `contains` substring; supports standard computed styles & `--*` custom props), `no_overflow` (optional `selector` defaulting to document viewport, optional `axis`: `"x"` default \| `"y"` \| `"both"`). (Auto-retries up to `timeout_ms`; supports `negate = true`; hard locator/CDP errors never invert to pass.)
 
 ## 6. Exit Codes & Error Codes (`X9450..X9479`)
 
@@ -154,9 +159,13 @@ mimir test e2e --url http://127.0.0.1:5173 --json \
 # Persistent interactive agent workflow
 mimir browser start --url http://127.0.0.1:5173
 mimir browser snapshot -i
+mimir browser inspect "@e2" --matched --vars
+mimir browser audit --checks overflow,zero_size,contrast
 mimir browser run fill "#email" "alice@example.com"
 mimir browser run click "@e2"
 mimir browser run expect text_contains "#status" "Signed in"
-mimir browser screenshot --out .mimir/cache/e2e/after-login.png
+mimir browser run expect style "#status" display flex
+mimir browser run expect no_overflow
+mimir browser screenshot --out .mimir/cache/browser/after-login.png
 mimir browser stop
 ```
