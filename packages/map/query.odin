@@ -2353,7 +2353,7 @@ run_hotspots :: proc(
 					s.cyclomatic_complexity,
 					s.max_nesting,
 					s.param_count,
-					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS exact_refs
+					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact' AND r.kind != 'export_ref' AND (r.src_symbol_id IS NULL OR r.src_symbol_id != s.id)) AS exact_refs
 				FROM symbols s
 				JOIN files f ON f.id = s.file_id
 				WHERE s.cyclomatic_complexity > 0
@@ -2381,7 +2381,7 @@ run_hotspots :: proc(
 					s.cyclomatic_complexity,
 					s.max_nesting,
 					s.param_count,
-					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS exact_refs
+					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact' AND r.kind != 'export_ref' AND (r.src_symbol_id IS NULL OR r.src_symbol_id != s.id)) AS exact_refs
 				FROM (
 					SELECT s.id, s.file_id, s.qualname, s.kind, s.start_line, s.end_line,
 					       s.cognitive_complexity, s.cyclomatic_complexity, s.max_nesting, s.param_count
@@ -2415,7 +2415,7 @@ run_hotspots :: proc(
 					s.cyclomatic_complexity,
 					s.max_nesting,
 					s.param_count,
-					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS exact_refs
+					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact' AND r.kind != 'export_ref' AND (r.src_symbol_id IS NULL OR r.src_symbol_id != s.id)) AS exact_refs
 				FROM (
 					SELECT s.id, s.file_id, s.qualname, s.kind, s.start_line, s.end_line,
 					       s.cognitive_complexity, s.cyclomatic_complexity, s.max_nesting, s.param_count
@@ -2449,7 +2449,7 @@ run_hotspots :: proc(
 					s.cyclomatic_complexity,
 					s.max_nesting,
 					s.param_count,
-					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS exact_refs
+					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact' AND r.kind != 'export_ref' AND (r.src_symbol_id IS NULL OR r.src_symbol_id != s.id)) AS exact_refs
 				FROM (
 					SELECT s.id, s.file_id, s.qualname, s.kind, s.start_line, s.end_line,
 					       s.cognitive_complexity, s.cyclomatic_complexity, s.max_nesting, s.param_count
@@ -2483,7 +2483,7 @@ run_hotspots :: proc(
 					s.cyclomatic_complexity,
 					s.max_nesting,
 					s.param_count,
-					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS exact_refs
+					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact' AND r.kind != 'export_ref' AND (r.src_symbol_id IS NULL OR r.src_symbol_id != s.id)) AS exact_refs
 				FROM (
 					SELECT s.id, s.file_id, s.qualname, s.kind, s.start_line, s.end_line,
 					       s.cognitive_complexity, s.cyclomatic_complexity, s.max_nesting, s.param_count

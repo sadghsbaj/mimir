@@ -69,6 +69,7 @@ compute_function_metrics :: proc "contextless" (
 compute_arrow_metrics :: proc "contextless" (
 	arrow: ^ast.Arrow_Function_Expr,
 	self_name: string = "",
+	is_method: bool = false,
 ) -> Function_Metrics {
 	if arrow == nil {
 		return {}
@@ -76,6 +77,7 @@ compute_arrow_metrics :: proc "contextless" (
 	w := _Walker{
 		metrics          = Function_Metrics{cyclomatic = 1, param_count = _count_params(arrow.params)},
 		self_name        = self_name,
+		is_method        = is_method,
 		count_cyclomatic = true,
 	}
 	_walk_params(&w, arrow.params, 0)
@@ -104,11 +106,11 @@ compute_static_block_metrics :: proc "contextless" (sb: ^ast.Static_Block) -> Fu
 	return w.metrics
 }
 
-// Compute complexity metrics for top-level statements of a Program.
-// Stops at ALL callables so sibling top-level functions/callbacks never sum together.
+// Compute complexity metrics for top-level statements of a statement slice.
+// Stops at ALL callables so sibling functions/callbacks never sum together.
 @(require_results)
-compute_program_top_level_metrics :: proc "contextless" (prog: ^ast.Program) -> Function_Metrics {
-	if prog == nil || len(prog.body) == 0 {
+compute_stmts_top_level_metrics :: proc "contextless" (stmts: []ast.Stmt) -> Function_Metrics {
+	if len(stmts) == 0 {
 		return {}
 	}
 	w := _Walker{
@@ -116,8 +118,33 @@ compute_program_top_level_metrics :: proc "contextless" (prog: ^ast.Program) -> 
 		count_cyclomatic      = true,
 		stop_at_all_callables = true,
 	}
-	_walk_stmts(&w, prog.body, 0)
+	_walk_stmts(&w, stmts, 0)
 	return w.metrics
+}
+
+// Compute complexity metrics for a single expression without descending into callables.
+@(require_results)
+compute_expr_top_level_metrics :: proc "contextless" (expr: ast.Expr) -> Function_Metrics {
+	if expr == nil {
+		return {}
+	}
+	w := _Walker{
+		metrics               = Function_Metrics{cyclomatic = 1},
+		count_cyclomatic      = true,
+		stop_at_all_callables = true,
+	}
+	_walk_expr(&w, expr, 0)
+	return w.metrics
+}
+
+// Compute complexity metrics for top-level statements of a Program.
+// Stops at ALL callables so sibling top-level functions/callbacks never sum together.
+@(require_results)
+compute_program_top_level_metrics :: proc "contextless" (prog: ^ast.Program) -> Function_Metrics {
+	if prog == nil || len(prog.body) == 0 {
+		return {}
+	}
+	return compute_stmts_top_level_metrics(prog.body)
 }
 
 // Unwrap parentheses and TypeScript type-assertion wrappers around an expression.
@@ -292,22 +319,18 @@ _is_recursive_call :: proc "contextless" (callee: ast.Expr, self_name: string, i
 	u := _unwrap_callee(callee)
 	#partial switch c in u {
 	case ^ast.Ident_Ref:
-		if c != nil && self_name[0] != '#' && c.name == self_name {
+		if !is_method && c != nil && self_name[0] != '#' && c.name == self_name {
 			return true
 		}
 	case ^ast.Static_Member_Expr:
-		if is_method && c != nil && _is_this_expr(c.object) {
+		if is_method && c != nil && self_name[0] != '#' && _is_this_expr(c.object) {
 			if c.property.name == self_name {
 				return true
 			}
 		}
 	case ^ast.Private_Field_Expr:
-		if is_method && c != nil && c.field != nil && _is_this_expr(c.object) {
-			expected := self_name
-			if len(expected) > 0 && expected[0] == '#' {
-				expected = expected[1:]
-			}
-			if c.field.name == expected {
+		if is_method && c != nil && c.field != nil && self_name[0] == '#' && _is_this_expr(c.object) {
+			if c.field.name == self_name[1:] {
 				return true
 			}
 		}
@@ -1181,22 +1204,22 @@ _walk_expr_logical :: proc "contextless" (
 
 	case ^ast.Ts_As_Expr:
 		if e != nil {
-			_walk_expr(w, e.expression, depth + 1)
+			_walk_expr_logical(w, e.expression, last_op, depth + 1)
 		}
 
 	case ^ast.Ts_Satisfies_Expr:
 		if e != nil {
-			_walk_expr(w, e.expression, depth + 1)
+			_walk_expr_logical(w, e.expression, last_op, depth + 1)
 		}
 
 	case ^ast.Ts_Type_Assertion:
 		if e != nil {
-			_walk_expr(w, e.expression, depth + 1)
+			_walk_expr_logical(w, e.expression, last_op, depth + 1)
 		}
 
 	case ^ast.Ts_Non_Null_Expr:
 		if e != nil {
-			_walk_expr(w, e.expression, depth + 1)
+			_walk_expr_logical(w, e.expression, last_op, depth + 1)
 		}
 
 	case ^ast.Ts_Instantiation_Expr:

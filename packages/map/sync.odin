@@ -532,7 +532,15 @@ _open_synced_session :: proc(
 		}
 		db, rc, _ := _open_readonly_with_fallback(eo.db_path, false, alloc)
 		if rc != .OK {
+			if sqlite.primary_result_code(rc) == .NOTADB || sqlite.primary_result_code(rc) == .CORRUPT {
+				return {}, .Schema_Invalid
+			}
 			return {}, .DB_Error
+		}
+		uv, uv_ok := _read_user_version(&db)
+		if !uv_ok || uv != SCHEMA_VERSION {
+			_ = sqlite.close(&db)
+			return {}, .Schema_Invalid
 		}
 		sess.db = db
 		sess.sync_res = Sync_Result{
@@ -555,6 +563,11 @@ _open_synced_session :: proc(
 		if !force_rebuild {
 			db, rc, _ := _open_readonly_with_fallback(eo.db_path, false, alloc)
 			if rc == .OK {
+				uv, uv_ok := _read_user_version(&db)
+				if !uv_ok || uv != SCHEMA_VERSION {
+					_ = sqlite.close(&db)
+					return {}, .Schema_Invalid
+				}
 				sess.db = db
 				sess.sync_res = Sync_Result{
 					total_files        = _query_count(&sess.db, "SELECT COUNT(*) FROM files;"),

@@ -23,12 +23,13 @@ _run_lint :: proc(
 	desc: source.Source_Descriptor,
 	opts: JS_Lint_Options = {},
 	scratch: ^arena.Arena = nil,
+	path: string = "test.ts",
 ) -> diag.Diag_Bag {
 	bag: diag.Diag_Bag
 	err := diag.bag_init(&bag, {unlimited = true}, context.allocator)
 	testing.expect_value(t, err, nil)
 
-	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "test.ts", src, desc)
+	sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, path, src, desc)
 	testing.expect_value(t, sf_err, nil)
 
 	lint_source(src, desc, &sf, opts, &bag, scratch, context.allocator)
@@ -2535,7 +2536,7 @@ test_complexity_rules_two_tier_bdd_and_react :: proc(t: ^testing.T) {
 		bag := _run_lint(t, src, source.descriptor_js(), {
 			rules      = &cfg,
 			complexity = {cognitive_warn = 5, cognitive_error = 10, nesting_warn = 3, nesting_error = 5},
-		})
+		}, nil, "suite.test.js")
 		defer diag.bag_destroy(&bag)
 		testing.expect_value(t, len(bag.items), 0)
 	}
@@ -2571,5 +2572,149 @@ test_complexity_rules_two_tier_bdd_and_react :: proc(t: ^testing.T) {
 		})
 		defer diag.bag_destroy(&bag2)
 		testing.expect_value(t, len(bag2.items), 2)
+	}
+}
+
+@(test)
+test_complexity_hardening_recursion_bdd_overrides_and_targets :: proc(t: ^testing.T) {
+	// 1. P1-1: Recursion FP/FN fixes & `#private` method parity.
+	{
+		cfg := _only_rule_cfg(.Complexity_Max_Cognitive)
+
+		bag1 := _run_lint(t, "class DateWrap { format() { return format(this.d); } }\n", source.descriptor_ts(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 1, cognitive_error = 2, nesting_warn = 10, nesting_error = 20},
+		})
+		defer diag.bag_destroy(&bag1)
+		testing.expect_value(t, len(bag1.items), 0)
+
+		bag2 := _run_lint(t, "class Repo { load() { return this.#load(); } }\n", source.descriptor_ts(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 1, cognitive_error = 2, nesting_warn = 10, nesting_error = 20},
+		})
+		defer diag.bag_destroy(&bag2)
+		testing.expect_value(t, len(bag2.items), 0)
+
+		bag3 := _run_lint(t, "class C { #run() { this.run(); run(); this.#run(); } }\n", source.descriptor_ts(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 1, cognitive_error = 2, nesting_warn = 10, nesting_error = 20},
+		})
+		defer diag.bag_destroy(&bag3)
+		testing.expect_value(t, len(bag3.items), 1)
+		if len(bag3.items) == 1 {
+			testing.expect_value(t, bag3.items[0].found, "1")
+		}
+
+		bag4 := _run_lint(t, "class Tree { walk = (n: number) => n > 0 ? this.walk(n - 1) : 0; }\n", source.descriptor_ts(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 2, cognitive_error = 4, nesting_warn = 10, nesting_error = 20},
+		})
+		defer diag.bag_destroy(&bag4)
+		testing.expect_value(t, len(bag4.items), 1)
+		if len(bag4.items) == 1 {
+			testing.expect_value(t, bag4.items[0].found, "2")
+		}
+	}
+
+	// 2. P1-2: Vitest 2+ BDD modifiers (skipIf/runIf/shuffle/for/each`...`) are FP-free in test files,
+	// bloated direct suite setup IS caught, and non-test production `context(...)` IS caught!
+	{
+		cfg := _only_rule_cfg(.Complexity_Max_Cognitive)
+		cfg.severities[.Complexity_Max_Nesting] = .Warning
+
+		vitest_src := `
+			describe.skipIf(isCI)("suite", () => {
+				describe.runIf(ok).shuffle("inner", () => {
+					describe.for([1, 2])("rows", () => {
+						describe.each` + "`a\n1`" + `("tbl", () => {
+							it("a", () => { if (x) { if (y) { return 1; } } });
+							it("b", () => { if (p) { if (q) { return 2; } } });
+						});
+					});
+				});
+			});
+		`
+		bag_test := _run_lint(t, vitest_src, source.descriptor_ts(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 5, cognitive_error = 10, nesting_warn = 3, nesting_error = 5},
+		}, nil, "src/app.test.ts")
+		defer diag.bag_destroy(&bag_test)
+		testing.expect_value(t, len(bag_test.items), 0)
+
+		bloated_suite := `
+			describe("bloated", () => {
+				if (a) {
+					if (b) {
+						if (c) {
+							it("x", () => {});
+						}
+					}
+				}
+			});
+		`
+		bag_bloated := _run_lint(t, bloated_suite, source.descriptor_ts(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 5, cognitive_error = 10, nesting_warn = 3, nesting_error = 5},
+		}, nil, "__tests__/setup.ts")
+		defer diag.bag_destroy(&bag_bloated)
+		testing.expect_value(t, _count_code(&bag_bloated, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE), 1)
+		testing.expect_value(t, _count_code(&bag_bloated, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING), 1)
+
+		prod_src := `
+			context("req", () => {
+				if (a) {
+					if (b) {
+						if (c) {
+							return 1;
+						}
+					}
+				}
+				return 0;
+			});
+		`
+		bag_prod := _run_lint(t, prod_src, source.descriptor_ts(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 5, cognitive_error = 10, nesting_warn = 3, nesting_error = 5},
+		}, nil, "src/server.ts")
+		defer diag.bag_destroy(&bag_prod)
+		testing.expect_value(t, _count_code(&bag_prod, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE), 1)
+		testing.expect_value(t, _count_code(&bag_prod, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING), 1)
+	}
+
+	// 3. P2-1 & P2-2: Assignment/for-of left targets, member assignment `is_method`, and clean explicit override `expected`.
+	{
+		cfg := _only_rule_cfg(.Complexity_Max_Cognitive)
+		cfg.severities[.Complexity_Max_Nesting] = .Warning
+		lint_core.apply_rule_overrides(&cfg, {
+			{pattern = "complexity/max-cognitive", severity = .Warning},
+			{pattern = "complexity/max-nesting", severity = .Error},
+		})
+
+		bag_mem := _run_lint(t, "obj.run = function(n: number) { return n > 0 ? this.run(n - 1) : 0; };\n", source.descriptor_ts(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 2, cognitive_error = 10, nesting_warn = 10, nesting_error = 20},
+		})
+		defer diag.bag_destroy(&bag_mem)
+		testing.expect_value(t, len(bag_mem.items), 1)
+		if len(bag_mem.items) == 1 {
+			testing.expect_value(t, bag_mem.items[0].expected, "cognitive complexity < 2")
+			testing.expect_value(t, bag_mem.items[0].found, "2")
+		}
+
+		bag_targets := _run_lint(t, `
+			obj[(() => { if (a) { if (b) return 1; } return 0; })()] = 1;
+			for (arr[(() => { if (c) { if (d) return 1; } return 0; })()] of xs) {}
+		`, source.descriptor_ts(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 3, cognitive_error = 10, nesting_warn = 2, nesting_error = 5},
+		})
+		defer diag.bag_destroy(&bag_targets)
+		testing.expect_value(t, _count_code(&bag_targets, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE), 2)
+		testing.expect_value(t, _count_code(&bag_targets, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING), 2)
+		for d in bag_targets.items {
+			if d.code == lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING {
+				testing.expect_value(t, d.expected, "nesting depth < 2")
+			}
+		}
 	}
 }

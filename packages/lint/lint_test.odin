@@ -2450,3 +2450,137 @@ cognitive_warn = 2
 		testing.expect(t, saw_as_cog && saw_as_nst, "Astro frontmatter top-level statements must emit complexity diagnostics")
 	}
 }
+
+@(test)
+test_complexity_hardening_suppressions_and_bdd_production :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	opts := default_file_lint_options()
+	opts.parts = {.Rules}
+	opts.complexity = {cognitive_warn = 3, cognitive_error = 10, nesting_warn = 2, nesting_error = 5}
+
+	// 1. P1-6: `// mimir-lint-disable-next-line` above decorated method must suppress cleanly without X12999!
+	{
+		src :=
+			"declare function memoize(): MethodDecorator;\n" +
+			"export class Service {\n" +
+			"  // mimir-lint-disable-next-line complexity/max-cognitive, complexity/max-nesting -- memoized handler\n" +
+			"  @memoize()\n" +
+			"  handle(a: boolean, b: boolean): number {\n" +
+			"    if (a) {\n" +
+			"      if (b) { return 1; }\n" +
+			"    }\n" +
+			"    return 0;\n" +
+			"  }\n" +
+			"}\n"
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag)
+		_ = lint_file_source(src, "src/decorated.ts", .TS, opts, nil, &bag, nil, alloc)
+		for d in bag.items {
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE, "decorated method X13501 must be suppressed")
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING, "decorated method X13502 must be suppressed")
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION, "decorated method suppression must not emit X12999")
+		}
+	}
+
+	// 2. P1-6: `// mimir-lint-disable-next-line` above multiline `export async function\n  foo()` must suppress without X12999!
+	{
+		src :=
+			"// mimir-lint-disable-next-line complexity/max-cognitive, complexity/max-nesting -- async pipeline\n" +
+			"export async function\n" +
+			"  foo(a: boolean, b: boolean): Promise<number> {\n" +
+			"  if (a) {\n" +
+			"    if (b) { return 1; }\n" +
+			"  }\n" +
+			"  return 0;\n" +
+			"}\n"
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag)
+		_ = lint_file_source(src, "src/multiline.ts", .TS, opts, nil, &bag, nil, alloc)
+		for d in bag.items {
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE, "multiline header X13501 must be suppressed")
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING, "multiline header X13502 must be suppressed")
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION, "multiline header suppression must not emit X12999")
+		}
+	}
+
+	// 3. P1-6: Expression-only top-level complexity after `import` statements anchors on the complex statement, NOT `import`!
+	{
+		src_unsup :=
+			"import { a, b, c } from './flags';\n" +
+			"type Mode = number;\n" +
+			"export const mode: Mode = a ? (b ? (c ? 1 : 2) : 3) : 4;\n"
+		bag_u: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_u, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag_u)
+		_ = lint_file_source(src_unsup, "src/expr_top.ts", .TS, opts, nil, &bag_u, nil, alloc)
+		saw_cog := false
+		for d in bag_u.items {
+			if d.code == lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE {
+				saw_cog = true
+			}
+		}
+		testing.expect(t, saw_cog, "expression-only top-level ternary chain must trigger X13501")
+
+		src_sup :=
+			"import { a, b, c } from './flags';\n" +
+			"type Mode = number;\n" +
+			"// mimir-lint-disable-next-line complexity/max-cognitive -- dispatch expression\n" +
+			"export const mode: Mode = a ? (b ? (c ? 1 : 2) : 3) : 4;\n"
+		bag_s: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_s, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag_s)
+		_ = lint_file_source(src_sup, "src/expr_top.ts", .TS, opts, nil, &bag_s, nil, alloc)
+		for d in bag_s.items {
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE, "top-level expr X13501 must be suppressed")
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION, "top-level expr suppression must not emit X12999")
+		}
+	}
+
+	// 4. P1-2: End-to-end BDD `describe.skipIf(...)` in test file (0 FP) vs `context(...)` in `src/server.ts` (caught!).
+	{
+		bdd_opts := opts
+		bdd_opts.complexity = {cognitive_warn = 5, cognitive_error = 10, nesting_warn = 3, nesting_error = 5}
+
+		test_src :=
+			"declare const describe: any;\n" +
+			"declare const it: any;\n" +
+			"declare const isCI: boolean;\n" +
+			"describe.skipIf(isCI)('suite', () => {\n" +
+			"  it('a', () => { const x = 1; if (x > 0) { if (x < 2) { return 1; } } return 0; });\n" +
+			"  it('b', () => { const y = 1; if (y > 0) { if (y < 2) { return 2; } } return 0; });\n" +
+			"});\n"
+		bag_t: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_t, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag_t)
+		_ = lint_file_source(test_src, "src/server.test.ts", .TS, bdd_opts, nil, &bag_t, nil, alloc)
+		for d in bag_t.items {
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE, "describe.skipIf in test file must not emit X13501")
+			testing.expect(t, d.code != lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING, "describe.skipIf in test file must not emit X13502")
+		}
+
+		prod_src :=
+			"declare function context(name: string, fn: (a: boolean, b: boolean, c: boolean) => number): void;\n" +
+			"context('req', (a, b, c) => {\n" +
+			"  if (a) { if (b) { if (c) { return 1; } } }\n" +
+			"  return 0;\n" +
+			"});\n"
+		bag_p: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag_p, {}, alloc), mem.Allocator_Error.None)
+		defer diag.bag_destroy(&bag_p)
+		_ = lint_file_source(prod_src, "src/server.ts", .TS, bdd_opts, nil, &bag_p, nil, alloc)
+		saw_p_cog := false
+		saw_p_nst := false
+		for d in bag_p.items {
+			if d.code == lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE {
+				saw_p_cog = true
+			}
+			if d.code == lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING {
+				saw_p_nst = true
+			}
+		}
+		testing.expect(t, saw_p_cog && saw_p_nst, "non-test src/server.ts context() callback must emit X13501 and X13502")
+	}
+}

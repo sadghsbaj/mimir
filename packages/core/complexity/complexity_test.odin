@@ -518,3 +518,89 @@ test_deep_nesting_stack_safety :: proc(t: ^testing.T) {
 	testing.expect(t, m_deep.cognitive > 0)
 	testing.expect_value(t, m_deep.max_nesting, u32(MAX_WALK_DEPTH))
 }
+
+@(test)
+test_recursion_method_and_private_method_fp_fn :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+
+	// 1. Method calling bare free function with same name must NOT count as recursion.
+	prog1 := _parse_program(t, &a, `
+		class DateWrap {
+			format() { return format(this.d); }
+		}
+	`)
+	cls1 := prog1.body[0].(^ast.Class_Node)
+	m1 := cls1.body.body[0].(^ast.Method_Definition)
+	met1 := compute_function_metrics(m1.value, "format", true)
+	testing.expect_value(t, met1.cognitive, u32(0))
+	testing.expect_value(t, met1.cyclomatic, u32(1))
+
+	// 2. Public method calling private `#load()` must NOT count as recursion.
+	arena.reset(&a)
+	prog2 := _parse_program(t, &a, `
+		class Repo {
+			load() { return this.#load(); }
+		}
+	`)
+	cls2 := prog2.body[0].(^ast.Class_Node)
+	m2 := cls2.body.body[0].(^ast.Method_Definition)
+	met2 := compute_function_metrics(m2.value, "load", true)
+	testing.expect_value(t, met2.cognitive, u32(0))
+
+	// 3. Private `#run()` calling `this.run()`, bare `run()`, and `this.#run()`: ONLY `this.#run()` counts (+1).
+	arena.reset(&a)
+	prog3 := _parse_program(t, &a, `
+		class C {
+			#run() { this.run(); run(); this.#run(); }
+		}
+	`)
+	cls3 := prog3.body[0].(^ast.Class_Node)
+	m3 := cls3.body.body[0].(^ast.Method_Definition)
+	met3 := compute_function_metrics(m3.value, "#run", true)
+	testing.expect_value(t, met3.cognitive, u32(1))
+
+	// 4. Class field arrow method calling `this.walk(...)` requires `is_method = true`.
+	arena.reset(&a)
+	prog4 := _parse_program(t, &a, `
+		class Tree {
+			walk = (n: number) => n > 0 ? this.walk(n - 1) : 0;
+			#privWalk = (n: number) => n > 0 ? this.#privWalk(n - 1) : 0;
+		}
+	`)
+	cls4 := prog4.body[0].(^ast.Class_Node)
+	p4a := cls4.body.body[0].(^ast.Property_Definition)
+	arr4a := p4a.value.(^ast.Arrow_Function_Expr)
+	met4a_method := compute_arrow_metrics(arr4a, "walk", true)
+	met4a_non_method := compute_arrow_metrics(arr4a, "walk", false)
+	testing.expect_value(t, met4a_method.cognitive, u32(2))     // +1 ternary + 1 this.walk
+	testing.expect_value(t, met4a_non_method.cognitive, u32(1)) // +1 ternary only
+
+	p4b := cls4.body.body[1].(^ast.Property_Definition)
+	arr4b := p4b.value.(^ast.Arrow_Function_Expr)
+	met4b := compute_arrow_metrics(arr4b, "#privWalk", true)
+	testing.expect_value(t, met4b.cognitive, u32(2)) // +1 ternary + 1 this.#privWalk
+}
+
+@(test)
+test_logical_chain_preserves_op_across_ts_assertions :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+
+	// `as`, `!`, `satisfies`, and `<T>` assertions inside logical chains preserve `last_op`.
+	prog := _parse_program(t, &a, `
+		function f1(a: any, b: any, c: any) { return a && (b && c) as boolean; }
+		function f2(a: any, b: any, c: any) { return a && (b && c)!; }
+		function f3(a: any, b: any, c: any) { return a && (b && c) satisfies boolean; }
+		function f4(a: any, b: any, c: any) { return (<boolean>(a && b)) && c; }
+		function f5(a: any, b: any, c: any) { return a && (b || c) as boolean; }
+	`, "test.ts")
+
+	testing.expect_value(t, compute_function_metrics(prog.body[0].(^ast.Function_Node)).cognitive, u32(1))
+	testing.expect_value(t, compute_function_metrics(prog.body[1].(^ast.Function_Node)).cognitive, u32(1))
+	testing.expect_value(t, compute_function_metrics(prog.body[2].(^ast.Function_Node)).cognitive, u32(1))
+	testing.expect_value(t, compute_function_metrics(prog.body[3].(^ast.Function_Node)).cognitive, u32(1))
+	testing.expect_value(t, compute_function_metrics(prog.body[4].(^ast.Function_Node)).cognitive, u32(2))
+}
