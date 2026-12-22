@@ -2092,3 +2092,30 @@ test_live_chrome_oopif_networkidle_and_session_hardening :: proc(t: ^testing.T) 
 		testing.expect(t, !still_dom_child, "closed tab OOPIF child must be pruned from enabled_child_dom_sessions")
 	}
 }
+
+
+@(test)
+test_mock_passthrough_and_fetch_fallback_hook_unit :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	rule := Mock_Rule{
+		url_pattern = "*/api/items",
+		method      = "GET",
+		delay_ms    = 250,
+		times       = 1,
+		passthrough = true,
+	}
+	testing.expect(t, mock_match_rule(&rule, "http://127.0.0.1:8080/api/items", "GET"))
+	testing.expect(t, !mock_match_rule(&rule, "http://127.0.0.1:8080/api/items", "POST"))
+
+	// Verify set_fetch_fallback_hook stores and clears safely without nil deref.
+	s := Session{allocator = alloc}
+	dummy_cb :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Event, user_data: rawptr) {}
+	marker := 42
+	set_fetch_fallback_hook(&s, dummy_cb, &marker)
+	testing.expect(t, s.fetch_fallback_hook != nil)
+	testing.expect_value(t, s.fetch_fallback_data, rawptr(&marker))
+	set_fetch_fallback_hook(&s, nil, nil)
+	testing.expect(t, s.fetch_fallback_hook == nil)
+	testing.expect(t, s.fetch_fallback_data == nil)
+}

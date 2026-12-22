@@ -175,6 +175,7 @@ Step :: struct {
 	has_expires:       bool,
 	has_tab_index:     bool,
 	latest:            bool,
+	passthrough:       bool,
 }
 
 Scenario :: struct {
@@ -1071,6 +1072,9 @@ parse_step_from_toml :: proc(
 		case "latest":
 			if v.kind != .Bool { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].latest: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			st.latest = v.bool_val
+		case "passthrough":
+			if v.kind != .Bool { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].passthrough: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.passthrough = v.bool_val
 
 		case "files":
 			if v.kind != .Array { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].files: expected array of strings", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
@@ -1572,6 +1576,10 @@ parse_step_from_json :: proc(
 			bv, ok := json.value_bool(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].latest: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			st.latest = bv
+		case "passthrough":
+			bv, ok := json.value_bool(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].passthrough: expected bool", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.passthrough = bv
 
 		case "files":
 			arr, ok := json.value_array(v)

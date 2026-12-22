@@ -1,0 +1,480 @@
+#+vet explicit-allocators
+package mimir_cli
+
+import "core:fmt"
+import "core:mem"
+import "core:strconv"
+import "core:strings"
+import chaos "mimir_browser:chaos"
+import driver "mimir_browser:driver"
+import bproc "mimir_browser:proc"
+import runner "mimir_browser:runner"
+import config "../config"
+
+// Parse a human duration flag (e.g. "30s", "500ms", "2m", or bare integer seconds) into milliseconds.
+@(private = "file", require_results)
+_parse_chaos_duration_ms :: proc(raw: string) -> (int, bool) {
+	s := strings.trim_space(raw)
+	if len(s) == 0 {
+		return 0, false
+	}
+	if strings.has_suffix(s, "ms") {
+		n, ok := strconv.parse_int(s[:len(s) - 2], 10)
+		return n, ok && n > 0 && n <= 3_600_000
+	}
+	if strings.has_suffix(s, "s") {
+		n, ok := strconv.parse_int(s[:len(s) - 1], 10)
+		return n * 1000, ok && n > 0 && n <= 3600
+	}
+	if strings.has_suffix(s, "m") {
+		n, ok := strconv.parse_int(s[:len(s) - 1], 10)
+		return n * 60_000, ok && n > 0 && n <= 60
+	}
+	n, ok := strconv.parse_int(s, 10)
+	return n * 1000, ok && n > 0 && n <= 3600
+}
+
+@(private = "file")
+_emit_chaos_cli_error :: proc(
+	io_ctx: Run_IO,
+	json_mode: bool,
+	code: string,
+	msg: string,
+	allocator: mem.Allocator,
+) {
+	if json_mode {
+		line := chaos.format_chaos_error_jsonl(code, msg, allocator)
+		_ = _write_str(io_ctx.stdout, line)
+		delete(line, allocator)
+		return
+	}
+	_write_err_line(io_ctx.stderr, msg)
+}
+
+@(private = "file", require_results)
+_write_test_chaos_help :: proc(io_ctx: Run_IO) -> Exit_Code {
+	err := _write_str(
+		io_ctx.stdout,
+		"usage: mimir test chaos [url] [flags]\n" +
+		"Run coverage-guided autonomous UI chaos exploration (or --replay a saved repro) via native Chrome-CDP.\n" +
+		"flags:\n" +
+		"  --seed <u64|0x...>           Deterministic PRNG seed (default: random, always reported)\n" +
+		"  --steps <N>                  Maximum exploration steps (default: 50)\n" +
+		"  --time <dur>                 Exploration time budget, e.g. 30s, 1m, 5000ms (default: 30s)\n" +
+		"  --profile <csv>              Comma-separated profiles: double-click,network-race,network-503,interrupt,input-edge,all\n" +
+		"  --ignore-selector <sel>      CSS selector to skip during exploration (repeatable)\n" +
+		"  --replay <seed|file>         Replay a saved .e2e.toml chaos repro\n" +
+		"  --no-shrink                  Skip ddmin shrinking on finding\n" +
+		"  --viewport <preset|WxH>      desktop|laptop|tablet|mobile or WxH (default: 1280x720)\n" +
+		"  --browser <path>             Explicit Chrome/Chromium binary path\n" +
+		"  --headed                     Run Chrome with visible window\n" +
+		"  --headless                   Run Chrome headless (default)\n" +
+		"  --no-sandbox <mode>          Chrome sandbox policy: auto|always|never\n" +
+		"  --config <path>              Explicit path to mimir.toml\n" +
+		"  --json                       Output strict RFC 8259 JSONL\n" +
+		"  -h, --help                   Show help\n",
+	)
+	return .IO_Error if err != .None else .Ok
+}
+
+// =============================================================================
+// Command Entry: `mimir test chaos [url] [flags]`
+// =============================================================================
+
+@(private = "package", require_results)
+_cmd_test_chaos :: proc(
+	args: []string,
+	io_ctx: Run_IO,
+	allocator: mem.Allocator,
+) -> Exit_Code {
+	explicit_cfg := ""
+	cli_url := ""
+	has_url := false
+	has_seed := false
+	cli_seed: u64 = 0
+	max_steps := chaos.DEFAULT_EXPLORER_MAX_STEPS
+	time_budget_ms := chaos.DEFAULT_EXPLORER_TIME_MS
+	profiles := chaos.DEFAULT_CHAOS_PROFILES
+	has_replay := false
+	cli_replay := ""
+	flag_no_shrink := false
+	cli_viewport := ""
+	has_viewport := false
+	cli_browser := ""
+	flag_headed := false
+	flag_headless := false
+	has_no_sandbox := false
+	cli_no_sandbox := config.Test_E2E_No_Sandbox.Auto
+	json_mode := false
+	end_of_flags := false
+
+	ignore_selectors, is_err := make([dynamic]string, 0, 4, allocator)
+	if is_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(ignore_selectors)
+
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if !end_of_flags {
+			if arg == "--" {
+				end_of_flags = true
+				continue
+			}
+			if arg == "-h" || arg == "--help" {
+				return _write_test_chaos_help(io_ctx)
+			}
+			if arg == "--headed" {
+				flag_headed = true
+				continue
+			}
+			if arg == "--headless" {
+				flag_headless = true
+				continue
+			}
+			if arg == "--no-shrink" {
+				flag_no_shrink = true
+				continue
+			}
+			if arg == "--json" {
+				json_mode = true
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--seed"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--seed' requires a u64 decimal or 0x... hex seed")
+					return .Usage_Or_Config
+				}
+				sv, sok := chaos.parse_seed(val)
+				if !sok {
+					_write_err_line(io_ctx.stderr, "error: invalid '--seed' value '", val, "' (expected u64 decimal or 0x... hex)")
+					return .Usage_Or_Config
+				}
+				has_seed = true
+				cli_seed = sv
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--steps"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--steps' requires a positive integer")
+					return .Usage_Or_Config
+				}
+				n, nok := strconv.parse_int(val, 10)
+				if !nok || n <= 0 || n > 10_000 {
+					_write_err_line(io_ctx.stderr, "error: invalid '--steps' value '", val, "' (expected 1..10000)")
+					return .Usage_Or_Config
+				}
+				max_steps = n
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--time"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--time' requires a duration (e.g. 30s, 1m, 5000ms)")
+					return .Usage_Or_Config
+				}
+				ms, mok := _parse_chaos_duration_ms(val)
+				if !mok {
+					_write_err_line(io_ctx.stderr, "error: invalid '--time' value '", val, "' (expected e.g. 30s, 1m, 5000ms)")
+					return .Usage_Or_Config
+				}
+				time_budget_ms = ms
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--profile"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--profile' requires a comma-separated profile list")
+					return .Usage_Or_Config
+				}
+				ps, pok := chaos.parse_profile_csv(val)
+				if !pok {
+					_write_err_line(io_ctx.stderr, "error: invalid '--profile' value '", val, "' (expected: double-click,network-race,network-503,interrupt,input-edge,all)")
+					return .Usage_Or_Config
+				}
+				profiles = ps
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--profiles"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--profiles' requires a comma-separated profile list")
+					return .Usage_Or_Config
+				}
+				ps, pok := chaos.parse_profile_csv(val)
+				if !pok {
+					_write_err_line(io_ctx.stderr, "error: invalid '--profiles' value '", val, "' (expected: double-click,network-race,network-503,interrupt,input-edge,all)")
+					return .Usage_Or_Config
+				}
+				profiles = ps
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--ignore-selector"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--ignore-selector' requires a non-empty CSS selector")
+					return .Usage_Or_Config
+				}
+				_, _ = append(&ignore_selectors, val)
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--replay"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--replay' requires a seed or .e2e.toml repro path")
+					return .Usage_Or_Config
+				}
+				has_replay = true
+				cli_replay = val
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--viewport"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--viewport' requires a preset (desktop|laptop|tablet|mobile) or WxH")
+					return .Usage_Or_Config
+				}
+				if _, _, _, _, vok := driver.parse_viewport_preset(val); !vok {
+					_write_err_line(io_ctx.stderr, "error: invalid '--viewport' value '", val, "' (expected desktop|laptop|tablet|mobile or WxH)")
+					return .Usage_Or_Config
+				}
+				cli_viewport = val
+				has_viewport = true
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--browser"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--browser' requires a non-empty executable path")
+					return .Usage_Or_Config
+				}
+				cli_browser = val
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--no-sandbox"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--no-sandbox' requires one of: auto, always, never")
+					return .Usage_Or_Config
+				}
+				ns, nok := _parse_no_sandbox_flag(val)
+				if !nok {
+					_write_err_line(io_ctx.stderr, "error: invalid '--no-sandbox' value '", val, "' (expected: auto, always, never)")
+					return .Usage_Or_Config
+				}
+				has_no_sandbox = true
+				cli_no_sandbox = ns
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
+				if !ok {
+					_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty file path")
+					return .Usage_Or_Config
+				}
+				explicit_cfg = val
+				continue
+			}
+			if len(arg) > 0 && arg[0] == '-' {
+				_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'test chaos'; run 'mimir test chaos --help'")
+				return .Usage_Or_Config
+			}
+		}
+
+		if has_url {
+			_write_err_line(io_ctx.stderr, "error: unexpected extra positional argument '", arg, "' (expected at most one target URL)")
+			return .Usage_Or_Config
+		}
+		cli_url = arg
+		has_url = true
+	}
+
+	if flag_headed && flag_headless {
+		_write_err_line(io_ctx.stderr, "error: '--headed' and '--headless' cannot be combined")
+		return .Usage_Or_Config
+	}
+
+	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
+	cfg, has_disk_cfg, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	if cfg_code != .Ok {
+		return cfg_code
+	}
+	defer config.config_destroy(&cfg)
+
+	e2e_cfg := cfg.test.e2e
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+
+	// Fail-fast validation for `--replay` before launching dev server or Chrome!
+	resolved_repro_path := ""
+	if has_replay {
+		rp, rfound := chaos.resolve_repro_path(cli_replay, cfg.project_root, cache_rel, start_dir, allocator)
+		if !rfound {
+			msg := fmt.aprintf("E[%s] chaos repro not found for %q", chaos.DIAG_X_CHAOS_REPRO_NOT_FOUND, cli_replay, allocator = allocator)
+			_emit_chaos_cli_error(io_ctx, json_mode, chaos.DIAG_X_CHAOS_REPRO_NOT_FOUND, msg, allocator)
+			delete(msg, allocator)
+			return .Usage_Or_Config
+		}
+		check_sc, check_msg, check_err := runner.load_scenario_file(rp, allocator)
+		if check_err != .None {
+			msg := fmt.aprintf("E[%s] invalid chaos repro %q: %s", chaos.DIAG_X_CHAOS_REPRO_NOT_FOUND, rp, check_msg, allocator = allocator)
+			delete(check_msg, allocator)
+			delete(rp, allocator)
+			_emit_chaos_cli_error(io_ctx, json_mode, chaos.DIAG_X_CHAOS_REPRO_NOT_FOUND, msg, allocator)
+			delete(msg, allocator)
+			return .Usage_Or_Config
+		}
+		delete(check_msg, allocator)
+		runner.scenario_destroy(&check_sc)
+		resolved_repro_path = rp
+	}
+	defer if len(resolved_repro_path) > 0 {
+		delete(resolved_repro_path, allocator)
+	}
+
+	// Pre-validate URL availability (when not replaying) before launching Chrome or dev server.
+	eff_url := cli_url if has_url else (e2e_cfg.url if has_disk_cfg else "")
+	cli_url_is_template := has_url && (cli_url == "auto" || strings.contains(cli_url, "{port}"))
+	if !has_replay {
+		if len(eff_url) == 0 {
+			_emit_chaos_cli_error(
+				io_ctx,
+				json_mode,
+				runner.DIAG_X_DSL_VALIDATION,
+				"error: 'mimir test chaos' requires a target URL or [test.e2e].url in mimir.toml",
+				allocator,
+			)
+			return .Usage_Or_Config
+		}
+		if (eff_url == "auto" || strings.contains(eff_url, "{port}")) && len(e2e_cfg.start_command) == 0 {
+			msg := fmt.aprintf(
+				"error: URL %q requires [test.e2e].start_command or an explicit concrete URL",
+				eff_url,
+				allocator = allocator,
+			)
+			_emit_chaos_cli_error(io_ctx, json_mode, runner.DIAG_X_DSL_VALIDATION, msg, allocator)
+			delete(msg, allocator)
+			return .Usage_Or_Config
+		}
+	}
+
+	// Pre-discover Chrome/Chromium BEFORE starting dev server so X9451 exits 2 immediately.
+	disc, derr := bproc.discover_browser(
+		bproc.Discover_Options{
+			cli_browser    = cli_browser,
+			config_browser = e2e_cfg.browser,
+		},
+		allocator,
+	)
+	if derr != .None {
+		err_msg := disc.error_msg if len(disc.error_msg) > 0 else "E[X9451] browser_not_found hint=\"install Chromium/Chrome or set --browser / MIMIR_BROWSER\""
+		_emit_chaos_cli_error(io_ctx, json_mode, bproc.DIAG_X_BROWSER_NOT_FOUND, err_msg, allocator)
+		bproc.discover_result_destroy(&disc)
+		return .Usage_Or_Config
+	}
+	browser_bin, bb_err := strings.clone(disc.path, allocator)
+	bproc.discover_result_destroy(&disc)
+	if bb_err != .None {
+		_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", allocator)
+		return .IO_Error
+	}
+	defer delete(browser_bin, allocator)
+
+	// Managed dev-server lifecycle when [url] is omitted (or template) and [test.e2e].start_command is configured.
+	dev_srv: ^bproc.Dev_Server
+	if len(e2e_cfg.start_command) > 0 && (!has_url || cli_url_is_template) {
+		ds, detail, ds_err := bproc.dev_server_start(
+			bproc.Dev_Server_Options{
+				url                = eff_url,
+				ready_path         = e2e_cfg.ready_path,
+				ready_contains     = e2e_cfg.ready_contains,
+				ready_url_pattern  = e2e_cfg.ready_url_pattern,
+				start_command      = e2e_cfg.start_command,
+				cwd                = cfg.project_root,
+				startup_timeout_ms = e2e_cfg.ready_timeout_ms,
+				reuse_existing     = e2e_cfg.reuse_existing_server,
+			},
+			allocator,
+		)
+		if ds_err != .None {
+			msg := fmt.aprintf(
+				"dev server failed to start for '%s'%s%s",
+				eff_url,
+				": " if len(detail) > 0 else "",
+				detail,
+				allocator = allocator,
+			)
+			_emit_chaos_cli_error(io_ctx, json_mode, "X9477", msg, allocator)
+			delete(msg, allocator)
+			delete(detail, allocator)
+			return .Usage_Or_Config
+		}
+		delete(detail, allocator)
+		dev_srv = ds
+	}
+	defer if dev_srv != nil {
+		bproc.dev_server_stop(dev_srv)
+	}
+
+	eff_viewport := cli_viewport if has_viewport else e2e_cfg.viewport
+	vw, vh := 1280, 720
+	if len(eff_viewport) > 0 {
+		if pw, ph, _, _, pok := driver.parse_viewport_preset(eff_viewport); pok {
+			vw, vh = pw, ph
+		}
+	}
+	eff_headed := flag_headed if (flag_headed || flag_headless) else !e2e_cfg.headless
+	eff_no_sandbox := cli_no_sandbox if has_no_sandbox else e2e_cfg.no_sandbox
+
+	chrome_opts := bproc.Chrome_Options{
+		browser_path       = browser_bin,
+		sandbox            = _map_no_sandbox_to_proc_mode(eff_no_sandbox),
+		startup_timeout_ms = e2e_cfg.launch_timeout_ms,
+		viewport_width     = vw,
+		viewport_height    = vh,
+		headed             = eff_headed,
+	}
+
+	resolved_url := dev_srv.url if dev_srv != nil else eff_url
+	chaos_opts := chaos.Chaos_Options{
+		profiles              = profiles,
+		seed                  = cli_seed,
+		has_seed              = has_seed,
+		no_shrink             = flag_no_shrink,
+		ignore_selectors      = ignore_selectors[:],
+		ignore_console_errors = e2e_cfg.ignore_console_errors,
+		ignore_network_urls   = e2e_cfg.ignore_network_urls,
+		workspace_root        = cfg.project_root,
+		cache_dir             = cache_rel,
+		base_url_override     = dev_srv.url if dev_srv != nil else (cli_url if has_url else ""),
+		browser_opts          = chrome_opts,
+		default_timeout_ms    = e2e_cfg.action_timeout_ms,
+		navigation_timeout_ms = e2e_cfg.navigation_timeout_ms,
+		expect_timeout_ms     = e2e_cfg.expect_timeout_ms,
+		testid_attr           = e2e_cfg.testid_attr,
+		viewport              = eff_viewport,
+		max_steps             = max_steps,
+		time_budget_ms        = time_budget_ms,
+	}
+
+	if has_replay {
+		res, _ := chaos.replay_repro(resolved_repro_path, chaos_opts, start_dir, allocator)
+		defer chaos.chaos_result_destroy(&res)
+
+		rep := chaos.format_chaos_report_jsonl(&res, allocator) if json_mode else chaos.format_chaos_report_text(&res, allocator)
+		werr := _write_str(io_ctx.stdout, rep)
+		delete(rep, allocator)
+		if werr != .None {
+			return .IO_Error
+		}
+		if len(res.error_code) > 0 {
+			return .Usage_Or_Config if res.error_code == chaos.DIAG_X_CHAOS_REPRO_NOT_FOUND else .Diag_Error
+		}
+		return .Ok if res.passed else .Diag_Error
+	}
+
+	res := chaos.run_explorer_chaos(resolved_url, chaos_opts, allocator)
+	defer chaos.chaos_result_destroy(&res)
+
+	rep := chaos.format_chaos_report_jsonl(&res, allocator) if json_mode else chaos.format_chaos_report_text(&res, allocator)
+	werr := _write_str(io_ctx.stdout, rep)
+	delete(rep, allocator)
+	if werr != .None {
+		return .IO_Error
+	}
+	if len(res.error_code) > 0 {
+		return .Usage_Or_Config if res.error_code == bproc.DIAG_X_BROWSER_NOT_FOUND else .Diag_Error
+	}
+	return .Ok if res.passed else .Diag_Error
+}

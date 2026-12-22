@@ -2021,3 +2021,50 @@ timeout_ms = 500
 	defer run_result_destroy(&rr7)
 	testing.expectf(t, rerr7 == .None && rr7.passed, "expected valid negated expects to pass, got code=%s detail=%s", rr7.error_code, rr7.error_detail)
 }
+
+
+@(test)
+test_dsl_mock_passthrough_and_step_hooks_default :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	toml_src := `
+name = "passthrough-race"
+
+[[steps]]
+action = "mock"
+url = "*/api/search?q=first"
+method = "GET"
+delay_ms = 400
+times = 1
+passthrough = true
+
+[[steps]]
+action = "goto"
+url = "http://127.0.0.1:3000/"
+`
+	sc, msg, err := parse_scenario_toml(toml_src, alloc)
+	defer scenario_destroy(&sc)
+	defer delete(msg, alloc)
+	testing.expect_value(t, err, Runner_Error.None)
+	testing.expect_value(t, len(sc.steps), 2)
+	testing.expect(t, sc.steps[0].passthrough)
+	testing.expect_value(t, sc.steps[0].delay_ms, 400)
+	testing.expect_value(t, sc.steps[0].times, 1)
+
+	json_src := `[{"action":"mock","url":"*/api/x","delay_ms":200,"passthrough":true}]`
+	sc2, msg2, err2 := parse_scenario_json(json_src, alloc)
+	defer scenario_destroy(&sc2)
+	defer delete(msg2, alloc)
+	testing.expect_value(t, err2, Runner_Error.None)
+	testing.expect(t, sc2.steps[0].passthrough)
+
+	// Invalid type for passthrough rejected with X9472!
+	_, bmsg, berr := parse_scenario_toml("[[steps]]\naction = \"mock\"\nurl = \"*/a\"\npassthrough = \"yes\"\n", alloc)
+	defer delete(bmsg, alloc)
+	testing.expect_value(t, berr, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(bmsg, DIAG_X_DSL_TYPE_MISMATCH))
+
+	// Zero-overhead default: Run_Options.step_hooks defaults to nil.
+	def_opts: Run_Options
+	testing.expect(t, def_opts.step_hooks == nil)
+}

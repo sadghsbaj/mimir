@@ -8,6 +8,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import "mimir:arena"
 import json "../../json"
@@ -239,6 +240,8 @@ Tab_Telemetry_Baseline :: struct {
 	allocator:          mem.Allocator,
 }
 
+Fetch_Fallback_Hook :: cdp.Fetch_Handler
+
 Session :: struct {
 	cdp:                        ^cdp.Client,
 	browser_context_id:         string,
@@ -265,6 +268,9 @@ Session :: struct {
 	tabs:                       [dynamic]Tab_Info,
 	active_tab_idx:             int,
 	mock_state:                 ^Mock_State,
+	fetch_fallback_mu:          sync.Mutex,
+	fetch_fallback_hook:        Fetch_Fallback_Hook,
+	fetch_fallback_data:        rawptr,
 	screencast:                 ^Screencast_State,
 	last_error_detail:          string,
 	allocator:                  mem.Allocator,

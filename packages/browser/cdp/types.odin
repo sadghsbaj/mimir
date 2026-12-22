@@ -92,14 +92,17 @@ Exception_Entry :: struct {
 }
 
 Network_Entry :: struct {
-	request_id:    string,
-	method:        string,
-	url:           string,
-	resource_type: string,
-	error_text:    string,
-	status:        i64,
-	failed:        bool,
-	seq:           u64,
+	request_id:     string,
+	method:         string,
+	url:            string,
+	resource_type:  string,
+	error_text:     string,
+	status:         i64,
+	failed:         bool,
+	seq:            u64,
+	post_data_hash: u64,
+	post_data_len:  int,
+	timestamp_ms:   f64,
 }
 
 Dialog_Entry :: struct {
@@ -190,6 +193,7 @@ Session_Telemetry :: struct {
 Fetch_Paused_Event :: struct {
 	session_id:           string,
 	request_id:           string,
+	network_id:           string,
 	url:                  string,
 	method:               string,
 	resource_type:        string,
@@ -298,6 +302,7 @@ async_event_destroy :: proc(ev: ^Async_Event) {
 		if a.procedure != nil {
 			delete(ev.fetch.session_id, a)
 			delete(ev.fetch.request_id, a)
+			delete(ev.fetch.network_id, a)
 			delete(ev.fetch.url, a)
 			delete(ev.fetch.method, a)
 			delete(ev.fetch.resource_type, a)

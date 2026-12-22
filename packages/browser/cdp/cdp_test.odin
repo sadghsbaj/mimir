@@ -907,3 +907,121 @@ test_oopif_inflight_eviction_and_subframe_lifecycle_isolation :: proc(t: ^testin
 	}
 	c.async_count = 0
 }
+
+
+@(test)
+test_chaos_telemetry_fnv1a_and_fetch_network_id :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	c := Client{
+		allocator        = alloc,
+		sessions         = make(map[string]^Session_Telemetry, 4, alloc),
+		removed_sessions = make(map[string]struct{}, 4, alloc),
+		child_frames     = make(map[string]Child_Frame_Session, 4, alloc),
+	}
+	defer {
+		for i in 0 ..< c.async_count {
+			idx := (c.async_head + i) % ASYNC_QUEUE_CAP
+			async_event_destroy(&c.async_ring[idx])
+		}
+		for k, tel in c.sessions {
+			delete(k, alloc)
+			session_telemetry_destroy(tel)
+		}
+		delete(c.sessions)
+		for k in c.removed_sessions {
+			delete(k, alloc)
+		}
+		delete(c.removed_sessions)
+		delete(c.child_frames)
+	}
+
+	a: arena.Arena
+	testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil)
+	defer arena.destroy(&a)
+
+	emit_event :: proc(c: ^Client, sid, method, params_json: string, a: ^arena.Arena) {
+		arena.reset(a)
+		sf := source.Source_File{text = params_json}
+		pr := json.parse(a, &sf, nil, CDP_JSON_PARSE_OPTIONS)
+		if !pr.has_errors && pr.doc != nil && pr.doc.has_root {
+			if obj, ok := json.value_object(&pr.doc.root); ok {
+				handle_cdp_event(c, sid, method, obj)
+			}
+		}
+	}
+
+	sid := "chaos-sid"
+	session_telemetry_register(&c, sid)
+
+	// 1. Fetch.requestPaused parses params.networkId cleanly!
+	emit_event(
+		&c,
+		sid,
+		"Fetch.requestPaused",
+		`{"requestId":"fetch-1","networkId":"net-42","resourceType":"Fetch","request":{"url":"http://127.0.0.1/api/order","method":"POST"}}`,
+		&a,
+	)
+	testing.expect_value(t, c.async_count, 1)
+	testing.expect_value(t, c.async_ring[c.async_head].fetch.network_id, "net-42")
+
+	// 2. With chaos_telemetry == false (default): zero post_data_hash / post_data_len / timestamp_ms!
+	emit_event(
+		&c,
+		sid,
+		"Network.requestWillBeSent",
+		`{"requestId":"r-off","type":"Fetch","timestamp":12.5,"request":{"url":"http://127.0.0.1/api/order","method":"POST","postData":"{\"item\":1}"}}`,
+		&a,
+	)
+	e_off := session_network_all_since(&c, sid, 0, alloc)
+	defer network_snapshot_destroy(e_off, alloc)
+	testing.expect_value(t, len(e_off), 1)
+	testing.expect_value(t, e_off[0].post_data_hash, u64(0))
+	testing.expect_value(t, e_off[0].post_data_len, 0)
+	testing.expect_value(t, e_off[0].timestamp_ms, f64(0))
+
+	// 3. With chaos_telemetry == true: hashes POST/PUT/PATCH body with FNV-1a and records timestamp_ms; GET stays 0!
+	_, _, seq0 := session_telemetry_seqs(&c, sid)
+	set_chaos_telemetry(&c, true)
+	emit_event(
+		&c,
+		sid,
+		"Network.requestWillBeSent",
+		`{"requestId":"r-get","type":"Fetch","timestamp":13.0,"request":{"url":"http://127.0.0.1/api/items","method":"GET","postData":"ignored"}}`,
+		&a,
+	)
+	emit_event(
+		&c,
+		sid,
+		"Network.requestWillBeSent",
+		`{"requestId":"r-post-1","type":"Fetch","timestamp":13.100,"request":{"url":"http://127.0.0.1/api/order","method":"POST","postData":"{\"item\":1}"}}`,
+		&a,
+	)
+	emit_event(&c, sid, "Network.responseReceived", `{"requestId":"r-post-1","response":{"status":200}}`, &a)
+	emit_event(
+		&c,
+		sid,
+		"Network.requestWillBeSent",
+		`{"requestId":"r-post-2","type":"Fetch","timestamp":13.145,"request":{"url":"http://127.0.0.1/api/order","method":"POST","postData":"{\"item\":1}"}}`,
+		&a,
+	)
+	emit_event(
+		&c,
+		sid,
+		"Network.requestWillBeSent",
+		`{"requestId":"r-post-3","type":"Fetch","timestamp":13.160,"request":{"url":"http://127.0.0.1/api/order","method":"POST","postData":"{\"item\":2}"}}`,
+		&a,
+	)
+
+	e_on := session_network_all_since(&c, sid, seq0, alloc)
+	defer network_snapshot_destroy(e_on, alloc)
+	testing.expect_value(t, len(e_on), 4)
+	testing.expect_value(t, e_on[0].post_data_hash, u64(0))
+	testing.expect_value(t, e_on[0].post_data_len, 0)
+	testing.expect(t, e_on[1].post_data_hash != 0)
+	testing.expect_value(t, e_on[1].status, i64(200))
+	testing.expect_value(t, e_on[1].post_data_hash, e_on[2].post_data_hash)
+	testing.expect_value(t, e_on[1].post_data_len, e_on[2].post_data_len)
+	testing.expect(t, e_on[1].post_data_hash != e_on[3].post_data_hash)
+	testing.expect(t, e_on[2].timestamp_ms > e_on[1].timestamp_ms)
+}
