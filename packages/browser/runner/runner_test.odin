@@ -1903,4 +1903,121 @@ timeout_ms = 200
 	testing.expect_value(t, rr4.failed_step, 1)
 	testing.expect_value(t, rr4.steps[1].error_code, DIAG_X_EXPECT_FAILED)
 	testing.expect(t, strings.contains(rr4.steps[1].error_msg, "scrollWidth="))
+
+	// 4. RT-3 P0-1: `expect style` & `expect no_overflow` with `negate = true` MUST FAIL with X9474
+	//    on a missing selector (never flip missing-element to PASS!), while existing-element negation
+	//    and `expect visible` with `negate = true` on missing selector still PASS!
+	neg_missing_style_toml := `
+name = "negate-missing-style"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#missing"
+prop = "display"
+value = "flex"
+negate = true
+timeout_ms = 200
+`
+	sc5, m5, e5 := parse_scenario_toml(neg_missing_style_toml, alloc)
+	defer scenario_destroy(&sc5)
+	defer delete(m5, alloc)
+	testing.expect_value(t, e5, Runner_Error.None)
+
+	rr5, rerr5 := run_scenario(
+		&sc5,
+		Run_Options{
+			artifacts_root_override       = tmp_dir,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr5)
+	testing.expect(t, rerr5 == .Step_Failed && !rr5.passed)
+	testing.expect_value(t, rr5.failed_step, 1)
+	testing.expect_value(t, rr5.steps[1].error_code, DIAG_X_EXPECT_FAILED)
+	testing.expect(t, strings.contains(rr5.steps[1].error_msg, "not found"))
+
+	neg_missing_ov_toml := `
+name = "negate-missing-no-overflow"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "no_overflow"
+selector = "#missing"
+negate = true
+timeout_ms = 200
+`
+	sc6, m6, e6 := parse_scenario_toml(neg_missing_ov_toml, alloc)
+	defer scenario_destroy(&sc6)
+	defer delete(m6, alloc)
+	testing.expect_value(t, e6, Runner_Error.None)
+
+	rr6, rerr6 := run_scenario(
+		&sc6,
+		Run_Options{
+			artifacts_root_override       = tmp_dir,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr6)
+	testing.expect(t, rerr6 == .Step_Failed && !rr6.passed)
+	testing.expect_value(t, rr6.failed_step, 1)
+	testing.expect_value(t, rr6.steps[1].error_code, DIAG_X_EXPECT_FAILED)
+	testing.expect(t, strings.contains(rr6.steps[1].error_msg, "not found"))
+
+	// Present element with different style + negate=true PASSES; missing element + visible + negate=true PASSES!
+	neg_valid_toml := `
+name = "negate-valid-cases"
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "expect"
+assert = "style"
+selector = "#card"
+prop = "display"
+value = "grid"
+negate = true
+timeout_ms = 500
+
+[[steps]]
+action = "expect"
+assert = "visible"
+selector = "#missing"
+negate = true
+timeout_ms = 500
+`
+	sc7, m7, e7 := parse_scenario_toml(neg_valid_toml, alloc)
+	defer scenario_destroy(&sc7)
+	defer delete(m7, alloc)
+	testing.expect_value(t, e7, Runner_Error.None)
+
+	rr7, rerr7 := run_scenario(
+		&sc7,
+		Run_Options{
+			artifacts_root_override       = tmp_dir,
+			base_url_override             = base_url,
+			existing_browser              = br,
+			disable_screenshot_on_failure = true,
+		},
+		alloc,
+	)
+	defer run_result_destroy(&rr7)
+	testing.expectf(t, rerr7 == .None && rr7.passed, "expected valid negated expects to pass, got code=%s detail=%s", rr7.error_code, rr7.error_detail)
 }

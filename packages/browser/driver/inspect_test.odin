@@ -800,3 +800,454 @@ test_live_chrome_inspect_audit_style_and_overflow :: proc(t: ^testing.T) {
 		testing.expect(t, ok_no)
 	}
 }
+
+@(test)
+test_cascade_shorthand_longhands_level4_and_important_strip :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. strip_trailing_important eliminates duplicate `!important` cleanly.
+	{
+		v1, imp1 := strip_trailing_important("700 !important")
+		testing.expect_value(t, v1, "700")
+		testing.expect(t, imp1)
+
+		v2, imp2 := strip_trailing_important("rgb(1, 2, 3) ! IMPORTANT !important")
+		testing.expect_value(t, v2, "rgb(1, 2, 3)")
+		testing.expect(t, imp2)
+
+		v3, imp3 := strip_trailing_important("700")
+		testing.expect_value(t, v3, "700")
+		testing.expect(t, !imp3)
+	}
+
+	// 2. Shorthand vs longhand: partial override keeps shorthand active; full override marks shorthand overridden;
+	//    later shorthand overrides earlier longhand; exact Cascade Level 4 tier order!
+	{
+		// Partial override: .base `padding: 4px` + #hero `padding-top: 12px` -> both active!
+		d0 := [?]Matched_Decl{{name = "padding", value = "4px"}}
+		d1 := [?]Matched_Decl{{name = "padding-top", value = "12px"}}
+		rules_partial := [?]Matched_Rule{
+			{selector = ".base", origin = "regular", declarations = d0[:]},
+			{selector = "#hero", origin = "regular", declarations = d1[:]},
+		}
+		compute_cascade_overrides(rules_partial[:], alloc)
+		testing.expect(t, !rules_partial[0].declarations[0].overridden, "shorthand with 3 winning longhands must remain active")
+		testing.expect(t, !rules_partial[1].declarations[0].overridden)
+
+		// Full override by all 4 longhands -> shorthand becomes overridden!
+		f0 := [?]Matched_Decl{{name = "padding", value = "4px"}}
+		f1 := [?]Matched_Decl{
+			{name = "padding-top", value = "1px"},
+			{name = "padding-right", value = "2px"},
+			{name = "padding-bottom", value = "3px"},
+			{name = "padding-left", value = "4px"},
+		}
+		rules_full := [?]Matched_Rule{
+			{selector = ".base", origin = "regular", declarations = f0[:]},
+			{selector = "#hero", origin = "regular", declarations = f1[:]},
+		}
+		compute_cascade_overrides(rules_full[:], alloc)
+		testing.expect(t, rules_full[0].declarations[0].overridden, "shorthand with 0 winning longhands must be overridden")
+
+		// Earlier longhand overridden by later shorthand (with explicit CDP longhands slice)!
+		lh := [?]string{"margin-top", "margin-right", "margin-bottom", "margin-left"}
+		m0 := [?]Matched_Decl{{name = "margin-top", value = "8px"}}
+		m1 := [?]Matched_Decl{{name = "margin", value = "0", longhands = lh[:]}}
+		rules_lh := [?]Matched_Rule{
+			{selector = ".a", origin = "regular", declarations = m0[:]},
+			{selector = ".b", origin = "regular", declarations = m1[:]},
+		}
+		compute_cascade_overrides(rules_lh[:], alloc)
+		testing.expect(t, rules_lh[0].declarations[0].overridden)
+		testing.expect(t, !rules_lh[1].declarations[0].overridden)
+
+		// Exact Cascade Level 4 tier order: ua_imp > inline_imp > author_imp > inline > author > ua!
+		ua_d := [?]Matched_Decl{
+			{name = "color", value = "black"},
+			{name = "display", value = "block", important = true},
+		}
+		au_d := [?]Matched_Decl{
+			{name = "color", value = "blue"},
+			{name = "display", value = "flex", important = true},
+			{name = "gap", value = "4px", important = true},
+		}
+		in_d := [?]Matched_Decl{
+			{name = "color", value = "green"},
+			{name = "display", value = "grid", important = true},
+			{name = "gap", value = "8px", important = true},
+		}
+		rules_l4 := [?]Matched_Rule{
+			{selector = "div", origin = "user-agent", declarations = ua_d[:]},
+			{selector = ".au", origin = "regular", declarations = au_d[:]},
+			{selector = "inline", origin = "inline", is_inline = true, declarations = in_d[:]},
+		}
+		compute_cascade_overrides(rules_l4[:], alloc)
+		// color: inline(3) > author(2) > ua(1)
+		testing.expect(t, rules_l4[0].declarations[0].overridden)
+		testing.expect(t, rules_l4[1].declarations[0].overridden)
+		testing.expect(t, !rules_l4[2].declarations[0].overridden)
+		// display: ua_imp(6) > inline_imp(5) > author_imp(4)
+		testing.expect(t, !rules_l4[0].declarations[1].overridden)
+		testing.expect(t, rules_l4[1].declarations[1].overridden)
+		testing.expect(t, rules_l4[2].declarations[1].overridden)
+		// gap: inline_imp(5) > author_imp(4)
+		testing.expect(t, rules_l4[1].declarations[2].overridden)
+		testing.expect(t, !rules_l4[2].declarations[2].overridden)
+	}
+}
+
+@(private = "file")
+Hardening_HTTP_Server :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+hardening_http_server_proc :: proc(t: ^thread.Thread) {
+	srv := (^Hardening_HTTP_Server)(t.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
+		req_buf: [2048]u8
+		n, rerr := net.recv_tcp(sock, req_buf[:])
+		if rerr == nil && n > 0 {
+			req := string(req_buf[:n])
+			body := ""
+			if strings.has_prefix(req, "GET /color4") {
+				body = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { margin: 0; font-family: sans-serif; background: #ffffff; color: #111111; }
+    #dark-oklch { background-color: oklch(0.18 0.02 260); color: #ffffff; padding: 12px; }
+    #low-oklch-wrap { background-color: oklch(0.98 0.01 260); padding: 12px; }
+    #low-oklch-text { color: oklch(0.86 0.01 260); font-size: 14px; }
+    #mix-low { background-color: #ffffff; color: color-mix(in oklch, white 82%, black); font-size: 14px; }
+    #p3-dark { background-color: color(display-p3 0.05 0.06 0.12); color: #ffffff; padding: 12px; }
+    #dim-parent { opacity: 0.35; }
+    #dim-text { color: #000000; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div id="dark-oklch"><p id="dark-oklch-p">Readable white on dark oklch</p></div>
+  <div id="low-oklch-wrap"><p id="low-oklch-text">Low contrast oklch text</p></div>
+  <p id="mix-low">Low contrast color-mix none hue</p>
+  <div id="p3-dark"><p id="p3-text">Readable white on dark display-p3</p></div>
+  <div id="dim-parent"><p id="dim-text">Dimmed by ancestor opacity</p></div>
+  <div id="sh-dark" style="background-color: oklch(0.18 0.02 260); padding: 12px;"></div>
+  <script>
+    var host = document.getElementById("sh-dark");
+    var sr = host.attachShadow({ mode: "open" });
+    sr.innerHTML = '<p id="sh-good" style="color:#ffffff;font-size:14px;">White over dark shadow host</p><p id="sh-bad" style="color:#1e293b;font-size:14px;">Dark over dark shadow host</p>';
+  </script>
+</body>
+</html>`
+			} else if strings.has_prefix(req, "GET /mobile-table") {
+				body = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    body { margin: 0; padding: 8px; background: #fff; color: #111; font-family: sans-serif; }
+    #wide-table { width: 650px; border-collapse: collapse; }
+    #wide-table td { border: 1px solid #ccc; padding: 4px; }
+  </style>
+</head>
+<body>
+  <table id="wide-table"><tr><td>Cell 1</td><td>Cell 2</td></tr></table>
+</body>
+</html>`
+			} else if strings.has_prefix(req, "GET /a11y-clean") {
+				body = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { margin: 0; padding: 16px; background: #fff; color: #111; font-family: sans-serif; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+    .sr-only-modern { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+    .cv-hidden { content-visibility: hidden; }
+    #real-zero-btn { width: 0; height: 0; padding: 0; border: 0; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <button id="sr-classic" class="sr-only" type="button">Skip to content</button>
+  <button id="sr-modern" class="sr-only-modern" type="button">Modern SR</button>
+  <details id="closed-det">
+    <summary>Expand details</summary>
+    <button id="inside-closed-det" type="button" style="width:0;height:0;padding:0;border:0;">Hidden inside details</button>
+  </details>
+  <div class="cv-hidden"><button id="cv-btn" type="button" style="width:0;height:0;padding:0;border:0;">CV hidden</button></div>
+  <div inert><button id="inert-btn" type="button" style="width:0;height:0;padding:0;border:0;">Inert hidden</button></div>
+  <a id="contents-link" href="#top" style="display:contents;"><span>Visible contents link</span></a>
+  <label style="display:inline-block;padding:8px 12px;cursor:pointer;">
+    <input id="custom-cb" type="checkbox" style="position:absolute;width:0;height:0;margin:0;padding:0;border:0;">
+    <span>Accept terms</span>
+  </label>
+  <button id="real-zero-btn" type="button"></button>
+</body>
+</html>`
+			} else if strings.has_prefix(req, "GET /vite-css") {
+				body = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+.task-btn { padding: 4px 8px; font-weight: 700 !important; color: gray; }
+#task-submit { padding: 12px 16px; color: rgb(17, 24, 39); }
+/*# sourceURL=http://localhost:5173/src/TaskForm.svelte?svelte&type=style&lang.css */
+  </style>
+</head>
+<body>
+  <button id="task-submit" class="task-btn" type="button">Submit</button>
+</body>
+</html>`
+			} else if strings.has_prefix(req, "GET /fixed-svg") {
+				body = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { margin: 0; background: #fff; color: #111; }
+    .clip-no-tf { width: 300px; height: 40px; overflow-x: hidden; }
+    .clip-with-tf { width: 300px; height: 40px; overflow-x: hidden; transform: translateZ(0); }
+    #fixed-escape { position: fixed; left: 0; top: 0; width: 2000px; height: 20px; }
+    #fixed-trapped { position: fixed; left: 0; top: 0; width: 2000px; height: 20px; }
+  </style>
+</head>
+<body>
+  <div class="clip-no-tf"><div id="fixed-escape">Escapes overflow hidden</div></div>
+  <div class="clip-with-tf"><div id="fixed-trapped">Clipped by transform container</div></div>
+  <svg class="icon-wide primary" width="1600" height="20"><rect width="1600" height="20" fill="#111"/></svg>
+</body>
+</html>`
+			} else {
+				body = `<!doctype html><html><body><div id="cap-host"></div><script>
+					var h = document.getElementById("cap-host");
+					var frag = document.createDocumentFragment();
+					for (var i = 0; i < 5200; i++) { frag.appendChild(document.createElement("span")); }
+					h.appendChild(frag);
+				</script></body></html>`
+			}
+			hdr := fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+				len(body),
+				allocator = context.allocator,
+			)
+			_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+			_, _ = net.send_tcp(sock, transmute([]u8)body)
+			delete(hdr, context.allocator)
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_chrome_audit_color4_mobile_a11y_cascade_and_hardening :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, _ := net.bound_endpoint(listener)
+	srv := Hardening_HTTP_Server{listener = listener, port = ep.port}
+	th := thread.create(hardening_http_server_proc)
+	th.data = &srv
+	thread.start(th)
+	defer {
+		sync.atomic_store_explicit(&srv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(th)
+		thread.destroy(th)
+	}
+
+	br, detail, berr := browser_launch(
+		bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto, startup_timeout_ms = 15_000},
+		alloc,
+	)
+	delete(detail, alloc)
+	testing.expect_value(t, berr, Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	defer browser_close(br)
+
+	sess, serr := session_create(br.cdp, Session_Options{viewport_width = 1280, viewport_height = 720}, alloc)
+	testing.expect_value(t, serr, Driver_Error.None)
+	if serr != .None {
+		return
+	}
+	defer session_close(sess)
+
+	// 1. Bug 3 & 8: CSS Color 4 (oklch dark-mode 0 FP, low-contrast oklch caught, color-mix none hue caught,
+	//    display-p3 canvas fallback, ancestor opacity compositing, Shadow DOM host background)!
+	{
+		u := fmt.aprintf("http://127.0.0.1:%d/color4", srv.port, allocator = alloc)
+		defer delete(u, alloc)
+		testing.expect_value(t, goto(sess, u, .Load, 10_000), Driver_Error.None)
+
+		ar, aerr := audit_layout(sess, Audit_Options{checks = "contrast"}, alloc)
+		defer audit_result_destroy(&ar)
+		testing.expect_value(t, aerr, Driver_Error.None)
+
+		saw_dark_oklch_fp := false
+		saw_low_oklch := false
+		saw_mix_low := false
+		saw_p3_fp := false
+		saw_dim := false
+		for iss in ar.issues {
+			if iss.selector == "p#dark-oklch-p" { saw_dark_oklch_fp = true }
+			if iss.selector == "p#low-oklch-text" { saw_low_oklch = true }
+			if iss.selector == "p#mix-low" { saw_mix_low = true }
+			if iss.selector == "p#p3-text" { saw_p3_fp = true }
+			if iss.selector == "p#dim-text" { saw_dim = true }
+		}
+		testing.expect(t, !saw_dark_oklch_fp, "white on dark oklch(0.18 0.02 260) must have 0 false positives")
+		testing.expect(t, saw_low_oklch, "low-contrast oklch(0.86 0.01 260) on oklch(0.98 0.01 260) must be caught")
+		testing.expect(t, saw_mix_low, "low-contrast color-mix(in oklch, ...) with none hue must be caught")
+		testing.expect(t, !saw_p3_fp, "white on dark color(display-p3 ...) must have 0 false positives")
+		testing.expect(t, saw_dim, "black text dimmed by ancestor opacity:0.35 must be caught")
+
+		// Scoped Shadow DOM contrast audit crosses shadowRoot.host to read dark oklch host background!
+		sh_good, shg_err := audit_layout(sess, Audit_Options{selector = "#sh-dark >> #sh-good", checks = "contrast"}, alloc)
+		defer audit_result_destroy(&sh_good)
+		testing.expect_value(t, shg_err, Driver_Error.None)
+		testing.expect_value(t, sh_good.total_issues, 0)
+
+		sh_bad, shb_err := audit_layout(sess, Audit_Options{selector = "#sh-dark >> #sh-bad", checks = "contrast"}, alloc)
+		defer audit_result_destroy(&sh_bad)
+		testing.expect_value(t, shb_err, Driver_Error.None)
+		testing.expect(t, sh_bad.total_issues >= 1)
+	}
+
+	// 2. Bug 4: `viewport mobile` (390x844, mobile=true) with 650px table reports viewport_w == 390 AND flags table!
+	{
+		testing.expect_value(t, set_viewport_preset(sess, "mobile"), Driver_Error.None)
+		u := fmt.aprintf("http://127.0.0.1:%d/mobile-table", srv.port, allocator = alloc)
+		defer delete(u, alloc)
+		testing.expect_value(t, goto(sess, u, .Load, 10_000), Driver_Error.None)
+
+		ar, aerr := audit_layout(sess, Audit_Options{checks = "overflow"}, alloc)
+		defer audit_result_destroy(&ar)
+		testing.expect_value(t, aerr, Driver_Error.None)
+		testing.expect_value(t, ar.viewport_w, f64(390))
+		testing.expect_value(t, ar.viewport_h, f64(844))
+		saw_tbl := false
+		for iss in ar.issues {
+			if iss.check == "overflow" && iss.selector == "table#wide-table" {
+				saw_tbl = true
+			}
+		}
+		testing.expect(t, saw_tbl, "650px table under mobile 390px viewport must be flagged as [overflow]")
+		testing.expect_value(t, set_viewport(sess, 1280, 720), Driver_Error.None)
+	}
+
+	// 3. Bug 5: .sr-only, .sr-only-modern, closed <details>, content-visibility:hidden, inert,
+	//    display:contents link, and label-wrapped custom checkbox -> 0 FP, while static 0x0 #real-zero-btn STILL caught!
+	{
+		u := fmt.aprintf("http://127.0.0.1:%d/a11y-clean", srv.port, allocator = alloc)
+		defer delete(u, alloc)
+		testing.expect_value(t, goto(sess, u, .Load, 10_000), Driver_Error.None)
+
+		ar, aerr := audit_layout(sess, Audit_Options{}, alloc)
+		defer audit_result_destroy(&ar)
+		testing.expect_value(t, aerr, Driver_Error.None)
+		testing.expect_value(t, ar.total_issues, 1)
+		testing.expect_value(t, len(ar.issues), 1)
+		if len(ar.issues) == 1 {
+			testing.expect_value(t, ar.issues[0].check, "zero_size")
+			testing.expect_value(t, ar.issues[0].selector, "button#real-zero-btn")
+		}
+	}
+
+	// 4. Bug 6: Live Chrome CSS inspect — single `!important`, shorthand override, Vite `<style>` `hasSourceURL`!
+	{
+		u := fmt.aprintf("http://127.0.0.1:%d/vite-css", srv.port, allocator = alloc)
+		defer delete(u, alloc)
+		testing.expect_value(t, goto(sess, u, .Load, 10_000), Driver_Error.None)
+
+		ir, ierr := inspect_element(sess, "#task-submit", Inspect_Options{matched = true}, alloc)
+		defer inspect_result_destroy(&ir)
+		testing.expect_value(t, ierr, Driver_Error.None)
+
+		txt := format_inspect_text(&ir, alloc)
+		defer delete(txt, alloc)
+		testing.expect(t, strings.contains(txt, "font-weight: 700 !important"))
+		testing.expect(t, !strings.contains(txt, "!important !important"))
+
+		saw_vite_src := false
+		saw_padding_overridden := false
+		for rule in ir.matched_rules {
+			if rule.selector == ".task-btn" {
+				if strings.has_prefix(rule.source, "TaskForm.svelte:") {
+					saw_vite_src = true
+				}
+				for d in rule.declarations {
+					if d.name == "font-weight" {
+						testing.expect_value(t, d.value, "700")
+						testing.expect(t, d.important)
+					}
+					if d.name == "padding" && d.overridden {
+						saw_padding_overridden = true
+					}
+				}
+			}
+		}
+		testing.expect(t, saw_vite_src, "Vite/Svelte <style> with sourceURL must resolve to TaskForm.svelte:N")
+		testing.expect(t, saw_padding_overridden, "overridden padding shorthand in .task-btn must be marked overridden")
+	}
+
+	// 5. Bug 8: position:fixed vs overflow:hidden/transform + <svg class> compactSelector!
+	{
+		u := fmt.aprintf("http://127.0.0.1:%d/fixed-svg", srv.port, allocator = alloc)
+		defer delete(u, alloc)
+		testing.expect_value(t, goto(sess, u, .Load, 10_000), Driver_Error.None)
+
+		ar, aerr := audit_layout(sess, Audit_Options{checks = "overflow"}, alloc)
+		defer audit_result_destroy(&ar)
+		testing.expect_value(t, aerr, Driver_Error.None)
+
+		saw_fixed_escape := false
+		saw_fixed_trapped := false
+		saw_svg_cls := false
+		for iss in ar.issues {
+			if iss.selector == "div#fixed-escape" { saw_fixed_escape = true }
+			if iss.selector == "div#fixed-trapped" { saw_fixed_trapped = true }
+			if iss.selector == "svg.icon-wide.primary" { saw_svg_cls = true }
+		}
+		testing.expect(t, saw_fixed_escape, "position:fixed inside plain overflow:hidden is NOT clipped and must flag overflow")
+		testing.expect(t, !saw_fixed_trapped, "position:fixed inside transform + overflow:hidden IS clipped and must not flag")
+		testing.expect(t, saw_svg_cls, "SVG compactSelector must read class attribute via getAttribute('class')")
+	}
+
+	// 6. Bug 8: Iterative stack walk respects MAX_AUDIT_NODES = 5000 and sets `truncated = true`!
+	{
+		u := fmt.aprintf("http://127.0.0.1:%d/cap", srv.port, allocator = alloc)
+		defer delete(u, alloc)
+		testing.expect_value(t, goto(sess, u, .Load, 10_000), Driver_Error.None)
+
+		ar, aerr := audit_layout(sess, Audit_Options{}, alloc)
+		defer audit_result_destroy(&ar)
+		testing.expect_value(t, aerr, Driver_Error.None)
+		testing.expect(t, ar.truncated, "5200-node DOM must set truncated=true at MAX_AUDIT_NODES=5000")
+		txt := format_audit_text(&ar, alloc)
+		defer delete(txt, alloc)
+		testing.expect(t, strings.contains(txt, "DOM walk truncated at node cap"))
+	}
+}

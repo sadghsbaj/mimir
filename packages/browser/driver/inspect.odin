@@ -34,6 +34,7 @@ Style_Prop :: struct {
 Matched_Decl :: struct {
 	name:       string,
 	value:      string,
+	longhands:  []string,
 	important:  bool,
 	overridden: bool,
 }
@@ -99,6 +100,10 @@ inspect_result_destroy :: proc(r: ^Inspect_Result) {
 		for d in mr.declarations {
 			delete(d.name, a)
 			delete(d.value, a)
+			for lh in d.longhands {
+				delete(lh, a)
+			}
+			delete(d.longhands, a)
 		}
 		delete(mr.declarations, a)
 	}
@@ -472,19 +477,133 @@ write_compact_num :: proc(b: ^strings.Builder, v: f64) {
 	fmt.sbprintf(b, "%.1f", rounded)
 }
 
-// Compute accurate CSS cascade `overridden` flags across `rules` ordered in ASCENDING cascade order
-// (lowest specificity first -> highest specificity -> `inlineStyle` last).
-// Rules:
-//   - `!important` always beats non-important across all rules.
-//   - Later `!important` beats earlier `!important`.
-//   - Later normal beats earlier normal (while earlier `!important` beats later normal).
+@(rodata)
+SHORTHAND_PADDING := [?]string{"padding-top", "padding-right", "padding-bottom", "padding-left"}
+@(rodata)
+SHORTHAND_MARGIN := [?]string{"margin-top", "margin-right", "margin-bottom", "margin-left"}
+@(rodata)
+SHORTHAND_INSET := [?]string{"top", "right", "bottom", "left"}
+@(rodata)
+SHORTHAND_GAP := [?]string{"row-gap", "column-gap"}
+@(rodata)
+SHORTHAND_OVERFLOW := [?]string{"overflow-x", "overflow-y"}
+@(rodata)
+SHORTHAND_BORDER_RADIUS := [?]string{"border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"}
+@(rodata)
+SHORTHAND_BORDER_WIDTH := [?]string{"border-top-width", "border-right-width", "border-bottom-width", "border-left-width"}
+@(rodata)
+SHORTHAND_BORDER_STYLE := [?]string{"border-top-style", "border-right-style", "border-bottom-style", "border-left-style"}
+@(rodata)
+SHORTHAND_BORDER_COLOR := [?]string{"border-top-color", "border-right-color", "border-bottom-color", "border-left-color"}
+@(rodata)
+SHORTHAND_BORDER_TOP := [?]string{"border-top-width", "border-top-style", "border-top-color"}
+@(rodata)
+SHORTHAND_BORDER_RIGHT := [?]string{"border-right-width", "border-right-style", "border-right-color"}
+@(rodata)
+SHORTHAND_BORDER_BOTTOM := [?]string{"border-bottom-width", "border-bottom-style", "border-bottom-color"}
+@(rodata)
+SHORTHAND_BORDER_LEFT := [?]string{"border-left-width", "border-left-style", "border-left-color"}
+@(rodata)
+SHORTHAND_BORDER := [?]string{
+	"border-top-width", "border-top-style", "border-top-color",
+	"border-right-width", "border-right-style", "border-right-color",
+	"border-bottom-width", "border-bottom-style", "border-bottom-color",
+	"border-left-width", "border-left-style", "border-left-color",
+}
+@(rodata)
+SHORTHAND_BACKGROUND := [?]string{
+	"background-image", "background-position-x", "background-position-y",
+	"background-size", "background-repeat", "background-attachment",
+	"background-origin", "background-clip", "background-color",
+}
+@(rodata)
+SHORTHAND_FONT := [?]string{
+	"font-style", "font-variant-caps", "font-variant-ligatures",
+	"font-variant-numeric", "font-variant-east-asian", "font-weight",
+	"font-stretch", "font-size", "line-height", "font-family",
+}
+@(rodata)
+SHORTHAND_FLEX := [?]string{"flex-grow", "flex-shrink", "flex-basis"}
+@(rodata)
+SHORTHAND_FLEX_FLOW := [?]string{"flex-direction", "flex-wrap"}
+@(rodata)
+SHORTHAND_OUTLINE := [?]string{"outline-color", "outline-style", "outline-width"}
+@(rodata)
+SHORTHAND_TEXT_DECORATION := [?]string{"text-decoration-line", "text-decoration-thickness", "text-decoration-style", "text-decoration-color"}
+@(rodata)
+SHORTHAND_PLACE_ITEMS := [?]string{"align-items", "justify-items"}
+@(rodata)
+SHORTHAND_PLACE_CONTENT := [?]string{"align-content", "justify-content"}
+@(rodata)
+SHORTHAND_PLACE_SELF := [?]string{"align-self", "justify-self"}
+@(rodata)
+SHORTHAND_PADDING_INLINE := [?]string{"padding-inline-start", "padding-inline-end"}
+@(rodata)
+SHORTHAND_PADDING_BLOCK := [?]string{"padding-block-start", "padding-block-end"}
+@(rodata)
+SHORTHAND_MARGIN_INLINE := [?]string{"margin-inline-start", "margin-inline-end"}
+@(rodata)
+SHORTHAND_MARGIN_BLOCK := [?]string{"margin-block-start", "margin-block-end"}
+
+@(private = "file", require_results)
+fallback_shorthand_longhands :: proc "contextless" (name_lower: string) -> []string {
+	switch name_lower {
+	case "padding":         return SHORTHAND_PADDING[:]
+	case "margin":          return SHORTHAND_MARGIN[:]
+	case "inset":           return SHORTHAND_INSET[:]
+	case "gap":             return SHORTHAND_GAP[:]
+	case "overflow":        return SHORTHAND_OVERFLOW[:]
+	case "border-radius":   return SHORTHAND_BORDER_RADIUS[:]
+	case "border-width":    return SHORTHAND_BORDER_WIDTH[:]
+	case "border-style":    return SHORTHAND_BORDER_STYLE[:]
+	case "border-color":    return SHORTHAND_BORDER_COLOR[:]
+	case "border-top":      return SHORTHAND_BORDER_TOP[:]
+	case "border-right":    return SHORTHAND_BORDER_RIGHT[:]
+	case "border-bottom":   return SHORTHAND_BORDER_BOTTOM[:]
+	case "border-left":     return SHORTHAND_BORDER_LEFT[:]
+	case "border":          return SHORTHAND_BORDER[:]
+	case "background":      return SHORTHAND_BACKGROUND[:]
+	case "font":            return SHORTHAND_FONT[:]
+	case "flex":            return SHORTHAND_FLEX[:]
+	case "flex-flow":       return SHORTHAND_FLEX_FLOW[:]
+	case "outline":         return SHORTHAND_OUTLINE[:]
+	case "text-decoration": return SHORTHAND_TEXT_DECORATION[:]
+	case "place-items":     return SHORTHAND_PLACE_ITEMS[:]
+	case "place-content":   return SHORTHAND_PLACE_CONTENT[:]
+	case "place-self":      return SHORTHAND_PLACE_SELF[:]
+	case "padding-inline":  return SHORTHAND_PADDING_INLINE[:]
+	case "padding-block":   return SHORTHAND_PADDING_BLOCK[:]
+	case "margin-inline":   return SHORTHAND_MARGIN_INLINE[:]
+	case "margin-block":    return SHORTHAND_MARGIN_BLOCK[:]
+	}
+	return nil
+}
+
+// CSS Cascade Level 4 priority tier:
+//   ua_imp (6) > inline_imp (5) > author_imp (4) > inline (3) > author (2) > ua (1)
+@(private = "file", require_results)
+cascade_priority_tier :: proc "contextless" (origin: string, is_inline: bool, important: bool) -> int {
+	if is_inline || origin == "inline" {
+		return 5 if important else 3
+	}
+	if origin == "user-agent" {
+		return 6 if important else 1
+	}
+	return 4 if important else 2
+}
+
+// Compute accurate CSS Cascade Level 4 `overridden` flags across `rules` ordered in ASCENDING
+// cascade order (lowest specificity first -> highest specificity -> `inlineStyle` last).
+// Expands shorthands to their longhands (`d.longhands` from CDP or fallback table), computes
+// winners per expanded longhand via `ua_imp > inline_imp > author_imp > inline > author > ua`,
+// and marks a shorthand `overridden = true` iff zero of its longhands won!
 compute_cascade_overrides :: proc(rules: []Matched_Rule, allocator: mem.Allocator) {
 	Winner :: struct {
-		rule_idx:  int,
-		decl_idx:  int,
-		important: bool,
+		rule_idx: int,
+		decl_idx: int,
+		tier:     int,
 	}
-	winners, merr := make(map[string]Winner, 32, allocator)
+	winners, merr := make(map[string]Winner, 48, allocator)
 	if merr != .None {
 		return
 	}
@@ -507,7 +626,82 @@ compute_cascade_overrides :: proc(rules: []Matched_Rule, allocator: mem.Allocato
 		return name, false
 	}
 
-	// Pass 1: find winning (rule_idx, decl_idx) per property.
+	record_winner :: proc(
+		winners: ^map[string]Winner,
+		prop_name: string,
+		r_idx, d_idx, tier: int,
+		alloc: mem.Allocator,
+	) {
+		key, owned := normalize_key(prop_name, alloc)
+		defer if owned { delete(key, alloc) }
+
+		if prev, exists := winners^[key]; exists {
+			if tier >= prev.tier {
+				winners^[key] = Winner{
+					rule_idx = r_idx,
+					decl_idx = d_idx,
+					tier     = tier,
+				}
+			}
+		} else {
+			if kc, cerr := strings.clone(key, alloc); cerr == .None {
+				winners^[kc] = Winner{
+					rule_idx = r_idx,
+					decl_idx = d_idx,
+					tier     = tier,
+				}
+			}
+		}
+	}
+
+	is_prop_winner :: proc(
+		winners: ^map[string]Winner,
+		prop_name: string,
+		r_idx, d_idx: int,
+		alloc: mem.Allocator,
+	) -> bool {
+		key, owned := normalize_key(prop_name, alloc)
+		defer if owned { delete(key, alloc) }
+		if w, exists := winners^[key]; exists {
+			return w.rule_idx == r_idx && w.decl_idx == d_idx
+		}
+		return true
+	}
+
+	// Pass 1: find winning (rule_idx, decl_idx, tier) per expanded longhand property.
+	for r_idx in 0 ..< len(rules) {
+		rule := rules[r_idx]
+		decls := rule.declarations
+		for d_idx in 0 ..< len(decls) {
+			d := decls[d_idx]
+			if len(d.name) == 0 {
+				continue
+			}
+			tier := cascade_priority_tier(rule.origin, rule.is_inline, d.important)
+			if len(d.longhands) > 0 {
+				for lh in d.longhands {
+					if len(lh) > 0 {
+						record_winner(&winners, lh, r_idx, d_idx, tier, allocator)
+					}
+				}
+			} else {
+				norm, owned := normalize_key(d.name, allocator)
+				fb := fallback_shorthand_longhands(norm)
+				if len(fb) > 0 {
+					for lh in fb {
+						record_winner(&winners, lh, r_idx, d_idx, tier, allocator)
+					}
+				} else {
+					record_winner(&winners, norm, r_idx, d_idx, tier, allocator)
+				}
+				if owned {
+					delete(norm, allocator)
+				}
+			}
+		}
+	}
+
+	// Pass 2: assign `overridden` flag to every declaration (shorthand overridden iff 0 longhands won).
 	for r_idx in 0 ..< len(rules) {
 		decls := rules[r_idx].declarations
 		for d_idx in 0 ..< len(decls) {
@@ -515,43 +709,32 @@ compute_cascade_overrides :: proc(rules: []Matched_Rule, allocator: mem.Allocato
 			if len(d.name) == 0 {
 				continue
 			}
-			key, owned := normalize_key(d.name, allocator)
-			defer if owned { delete(key, allocator) }
-
-			if prev, exists := winners[key]; exists {
-				if d.important || !prev.important {
-					winners[key] = Winner{
-						rule_idx  = r_idx,
-						decl_idx  = d_idx,
-						important = d.important,
+			any_won := false
+			if len(d.longhands) > 0 {
+				for lh in d.longhands {
+					if len(lh) > 0 && is_prop_winner(&winners, lh, r_idx, d_idx, allocator) {
+						any_won = true
+						break
 					}
 				}
 			} else {
-				if kc, cerr := strings.clone(key, allocator); cerr == .None {
-					winners[kc] = Winner{
-						rule_idx  = r_idx,
-						decl_idx  = d_idx,
-						important = d.important,
+				norm, owned := normalize_key(d.name, allocator)
+				fb := fallback_shorthand_longhands(norm)
+				if len(fb) > 0 {
+					for lh in fb {
+						if is_prop_winner(&winners, lh, r_idx, d_idx, allocator) {
+							any_won = true
+							break
+						}
 					}
+				} else {
+					any_won = is_prop_winner(&winners, norm, r_idx, d_idx, allocator)
+				}
+				if owned {
+					delete(norm, allocator)
 				}
 			}
-		}
-	}
-
-	// Pass 2: assign `overridden` flag to every declaration.
-	for r_idx in 0 ..< len(rules) {
-		decls := rules[r_idx].declarations
-		for d_idx in 0 ..< len(decls) {
-			if len(decls[d_idx].name) == 0 {
-				continue
-			}
-			key, owned := normalize_key(decls[d_idx].name, allocator)
-			defer if owned { delete(key, allocator) }
-			if w, exists := winners[key]; exists {
-				decls[d_idx].overridden = !(w.rule_idx == r_idx && w.decl_idx == d_idx)
-			} else {
-				decls[d_idx].overridden = false
-			}
+			decls[d_idx].overridden = !any_won
 		}
 	}
 }
@@ -808,7 +991,7 @@ extract_css_var_refs :: proc(val: string, out_set: ^map[string]struct{}, allocat
 // Lazily enable `CSS` domain (and `DOM` for OOPIF child sessions) ONCE per `session_id`.
 // Guarantees zero overhead for sessions never using CSS inspection AND ensures Chrome emits
 // all pre-existing `CSS.styleSheetAdded` events before `CSS.getMatchedStylesForNode` executes.
-ensure_css_enabled :: proc(s: ^Session, target_session_id: string = "") -> Driver_Error {
+ensure_css_enabled :: proc(s: ^Session, target_session_id: string = "", timeout_ms: int = 0) -> Driver_Error {
 	if s == nil || s.cdp == nil {
 		return .Invalid_Argument
 	}
@@ -826,7 +1009,8 @@ ensure_css_enabled :: proc(s: ^Session, target_session_id: string = "") -> Drive
 		ensure_child_dom_enabled(s, sid)
 	}
 
-	res, err := cdp.call(s.cdp, sid, "CSS.enable", "{}", 5000, s.allocator)
+	eff_to := timeout_ms if timeout_ms > 0 else 5000
+	res, err := cdp.call(s.cdp, sid, "CSS.enable", "{}", eff_to, s.allocator)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
 		set_session_error(s, res.remote_error_msg)
@@ -844,14 +1028,23 @@ ensure_css_enabled :: proc(s: ^Session, target_session_id: string = "") -> Drive
 // =============================================================================
 
 @(private = "file")
-JS_INSPECT_ELEMENT_FN :: `function(props, allFlag) {
+JS_INSPECT_ELEMENT_FN :: `function(props, allFlag, cfgVw, cfgVh) {
   var el = this;
   var doc = el.ownerDocument || document;
   var win = (doc && doc.defaultView) || window;
   var cs = win.getComputedStyle(el);
   var r = el.getBoundingClientRect();
-  var vw = win.innerWidth || (doc.documentElement ? doc.documentElement.clientWidth : 0) || 0;
-  var vh = win.innerHeight || (doc.documentElement ? doc.documentElement.clientHeight : 0) || 0;
+  var docEl = doc && doc.documentElement;
+  var docW = (docEl && docEl.clientWidth) || 0;
+  var winW = win.innerWidth || 0;
+  var vw = (docW > 0 && winW > 0) ? Math.min(docW, winW) : (docW || winW);
+  var docH = (docEl && docEl.clientHeight) || 0;
+  var winH = win.innerHeight || 0;
+  var vh = (docH > 0 && winH > 0) ? Math.min(docH, winH) : (docH || winH);
+  var isTopWin = false;
+  try { isTopWin = (win === win.top); } catch (_) {}
+  if (isTopWin && cfgVw > 0 && (vw <= 0 || cfgVw < vw)) vw = cfgVw;
+  if (isTopWin && cfgVh > 0 && (vh <= 0 || cfgVh < vh)) vh = cfgVh;
   var cls = "";
   if (typeof el.className === "string") {
     cls = el.className.trim().replace(/\s+/g, " ");
@@ -931,6 +1124,7 @@ JS_RESOLVE_VARS_FN :: `function(names) {
 JS_READ_STYLE_PROP_FN :: `function(prop) {
   var doc = this.ownerDocument || document;
   var win = (doc && doc.defaultView) || window;
+  if (!win || !win.getComputedStyle) return "";
   return (win.getComputedStyle(this).getPropertyValue(prop) || "").trim();
 }`
 
@@ -949,9 +1143,30 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
   var root = (this && this.nodeType === 1) ? this : (document.documentElement || document.body);
   var doc = (root && root.ownerDocument) || document;
   var win = (doc && doc.defaultView) || window;
-  var docEl = doc.documentElement;
-  var vw = win.innerWidth || (docEl ? docEl.clientWidth : 0) || 0;
-  var vh = win.innerHeight || (docEl ? docEl.clientHeight : 0) || 0;
+  var docEl = doc && doc.documentElement;
+  var docW = (docEl && docEl.clientWidth) || 0;
+  var winW = (win && win.innerWidth) || 0;
+  var vw = (docW > 0 && winW > 0) ? Math.min(docW, winW) : (docW || winW);
+  var docH = (docEl && docEl.clientHeight) || 0;
+  var winH = (win && win.innerHeight) || 0;
+  var vh = (docH > 0 && winH > 0) ? Math.min(docH, winH) : (docH || winH);
+  var isTopWin = false;
+  try { isTopWin = (win === win.top); } catch (_) {}
+  if (isTopWin && opts && opts.viewport_w > 0 && (vw <= 0 || opts.viewport_w < vw)) vw = opts.viewport_w;
+  if (isTopWin && opts && opts.viewport_h > 0 && (vh <= 0 || opts.viewport_h < vh)) vh = opts.viewport_h;
+
+  if (!root) {
+    return {
+      url: (win && win.location && win.location.href) || "",
+      vw: vw,
+      vh: vh,
+      total_issues: 0,
+      truncated: false,
+      issues: []
+    };
+  }
+
+  var MAX_AUDIT_NODES = 5000;
   var maxIssues = (opts && opts.max_issues > 0) ? opts.max_issues : 50;
   var wantOverflow = !opts || !!opts.overflow;
   var wantZeroSize = !opts || !!opts.zero_size;
@@ -971,6 +1186,13 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
   var SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, META: 1, LINK: 1, HEAD: 1, TEMPLATE: 1, BR: 1, TITLE: 1 };
   var INTERACTIVE_SEL = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="combobox"]';
 
+  var nextParent = function(n) {
+    if (!n) return null;
+    if (n.parentElement) return n.parentElement;
+    var rn = n.getRootNode && n.getRootNode();
+    return (rn && rn.host) ? rn.host : null;
+  };
+
   var csCache = new WeakMap();
   var getCS = function(el) {
     var c = csCache.get(el);
@@ -981,17 +1203,66 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
     return c;
   };
 
+  var isClipSrOnly = function(cs) {
+    var clip = cs.clip;
+    if (clip === "rect(0px, 0px, 0px, 0px)" || clip === "rect(0px 0px 0px 0px)") return true;
+    var cp = cs.clipPath;
+    if (cp === "inset(50%)" || cp === "inset(100%)") return true;
+    return false;
+  };
+
+  var isBoxSrOnly = function(cs, r) {
+    return (
+      (cs.position === "absolute" || cs.position === "fixed") &&
+      r.width <= 1 && r.height <= 1 &&
+      (cs.overflowX === "hidden" || cs.overflowX === "clip") &&
+      (cs.overflowY === "hidden" || cs.overflowY === "clip")
+    );
+  };
+
+  var isHiddenFast = function(el, cs) {
+    if (el.inert || (el.hasAttribute && (el.hasAttribute("inert") || el.hasAttribute("hidden")))) return true;
+    if (el.getAttribute && el.getAttribute("aria-hidden") === "true") return true;
+    if (
+      cs.display === "none" ||
+      cs.visibility === "hidden" ||
+      cs.visibility === "collapse" ||
+      cs.contentVisibility === "hidden" ||
+      parseFloat(cs.opacity) === 0
+    ) {
+      return true;
+    }
+    if (isClipSrOnly(cs)) return true;
+    return false;
+  };
+
+  var firstDirectSummary = function(det) {
+    var kids = det.children;
+    if (!kids) return null;
+    for (var k = 0; k < kids.length; k++) {
+      if (kids[k].tagName === "SUMMARY") return kids[k];
+    }
+    return null;
+  };
+
   var hiddenCache = new WeakMap();
-  var isHiddenOrAncestorHidden = function(el) {
+  var isVisuallyHiddenOrAncestor = function(el) {
     if (!el || el.nodeType !== 1) return false;
     var cached = hiddenCache.get(el);
     if (cached !== undefined) return cached;
     var cs = getCS(el);
-    var hidden = false;
-    if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse" || parseFloat(cs.opacity) === 0 || el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") {
-      hidden = true;
-    } else if (el.parentElement) {
-      hidden = isHiddenOrAncestorHidden(el.parentElement);
+    var hidden = isHiddenFast(el, cs);
+    if (!hidden && (cs.position === "absolute" || cs.position === "fixed")) {
+      if (isBoxSrOnly(cs, el.getBoundingClientRect())) hidden = true;
+    }
+    if (!hidden) {
+      var p = nextParent(el);
+      if (p) {
+        if (p.tagName === "DETAILS" && !p.open && el.parentElement === p) {
+          if (el !== firstDirectSummary(p)) hidden = true;
+        }
+        if (!hidden) hidden = isVisuallyHiddenOrAncestor(p);
+      }
     }
     hiddenCache.set(el, hidden);
     return hidden;
@@ -1003,61 +1274,213 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
     if (el.id) return tag + "#" + el.id;
     var tid = el.getAttribute && el.getAttribute("data-testid");
     if (tid) return tag + '[data-testid="' + tid + '"]';
+    var rawCls = typeof el.className === "string"
+      ? el.className
+      : (el.getAttribute ? (el.getAttribute("class") || "") : "");
     var cls = "";
-    if (typeof el.className === "string") {
-      var parts = el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2);
+    if (rawCls) {
+      var parts = rawCls.trim().split(/\s+/).filter(Boolean).slice(0, 2);
       if (parts.length > 0) cls = "." + parts.join(".");
     }
     if (cls) return tag + cls;
-    if (el.parentElement && el.parentElement.id) {
-      return el.parentElement.tagName.toLowerCase() + "#" + el.parentElement.id + " > " + tag;
+    var pe = nextParent(el);
+    if (pe && pe.id) {
+      return pe.tagName.toLowerCase() + "#" + pe.id + " > " + tag;
     }
     return tag;
   };
 
+  var isFixedContainingBlock = function(pcs) {
+    return (
+      (pcs.transform && pcs.transform !== "none") ||
+      (pcs.filter && pcs.filter !== "none") ||
+      (pcs.perspective && pcs.perspective !== "none")
+    );
+  };
+
   var hasClippedAncestorX = function(el) {
-    var p = el.parentElement;
+    var isFixed = (getCS(el).position === "fixed");
+    var inCB = !isFixed;
+    var p = nextParent(el);
     while (p && p !== docEl && p !== doc.body) {
       var pcs = getCS(p);
-      var ox = pcs.overflowX;
-      if (ox === "auto" || ox === "scroll" || ox === "hidden" || ox === "clip") {
-        var pr = p.getBoundingClientRect();
-        if (pr.left >= -1 && pr.right <= vw + 1) return true;
+      if (!inCB && isFixedContainingBlock(pcs)) inCB = true;
+      if (inCB) {
+        var ox = pcs.overflowX;
+        if (ox === "auto" || ox === "scroll" || ox === "hidden" || ox === "clip") {
+          var pr = p.getBoundingClientRect();
+          if (pr.left >= -1 && pr.right <= vw + 1) return true;
+        }
       }
-      p = p.parentElement;
+      p = nextParent(p);
     }
     return false;
   };
 
   var hasScrollAncestorX = function(el) {
-    var p = el.parentElement;
+    var isFixed = (getCS(el).position === "fixed");
+    var inCB = !isFixed;
+    var p = nextParent(el);
     while (p && p !== docEl && p !== doc.body) {
-      var ox = getCS(p).overflowX;
-      if (ox === "auto" || ox === "scroll") return true;
-      p = p.parentElement;
+      var pcs = getCS(p);
+      if (!inCB && isFixedContainingBlock(pcs)) inCB = true;
+      if (inCB) {
+        var ox = pcs.overflowX;
+        if (ox === "auto" || ox === "scroll") return true;
+      }
+      p = nextParent(p);
     }
     return false;
   };
 
-  var parseRGBA = function(str) {
+  var hasNonZeroDescendant = function(node) {
+    var q = [node];
+    var steps = 0;
+    while (q.length > 0 && steps < 200) {
+      var cur = q.pop();
+      var kids = cur.children;
+      if (kids) {
+        for (var ki = 0; ki < kids.length; ki++) {
+          steps += 1;
+          var kr = kids[ki].getBoundingClientRect();
+          if (kr.width > 0 && kr.height > 0) return true;
+          q.push(kids[ki]);
+        }
+      }
+      if (cur === node && doc.createRange && cur.childNodes) {
+        for (var ti = 0; ti < cur.childNodes.length; ti++) {
+          var tn = cur.childNodes[ti];
+          if (tn.nodeType === 3 && (tn.nodeValue || "").trim().length > 0) {
+            try {
+              var rg = doc.createRange();
+              rg.selectNodeContents(tn);
+              var tr = rg.getBoundingClientRect();
+              if (tr.width > 0 && tr.height > 0) return true;
+            } catch (_) {}
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  // Full CSS Color 4 parser: rgb/rgba, color(srgb ...), oklch, oklab (+ none/angles/%/sci),
+  // with cached 1x1 offscreen canvas two-sentinel fallback for any other valid Color 4 format!
+  var NUM_RE = "(?:none|[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[-+]?\\d+)?%?)";
+  var ANG_RE = "(?:none|[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[-+]?\\d+)?(?:deg|rad|grad|turn)?)";
+  var RGB_RE = new RegExp("^rgba?\\(\\s*(" + NUM_RE + ")\\s*[,\\s]\\s*(" + NUM_RE + ")\\s*[,\\s]\\s*(" + NUM_RE + ")(?:\\s*[,/]\\s*(" + NUM_RE + "))?\\s*\\)$", "i");
+  var SRGB_RE = new RegExp("^color\\(\\s*srgb\\s+(" + NUM_RE + ")\\s+(" + NUM_RE + ")\\s+(" + NUM_RE + ")(?:\\s*\\/\\s*(" + NUM_RE + "))?\\s*\\)$", "i");
+  var OKLAB_RE = new RegExp("^oklab\\(\\s*(" + NUM_RE + ")\\s+(" + NUM_RE + ")\\s+(" + NUM_RE + ")(?:\\s*\\/\\s*(" + NUM_RE + "))?\\s*\\)$", "i");
+  var OKLCH_RE = new RegExp("^oklch\\(\\s*(" + NUM_RE + ")\\s+(" + NUM_RE + ")\\s+(" + ANG_RE + ")(?:\\s*\\/\\s*(" + NUM_RE + "))?\\s*\\)$", "i");
+
+  var parseChan = function(tok, pctScale) {
+    if (!tok || tok.toLowerCase() === "none") return 0;
+    var v = parseFloat(tok);
+    if (!isFinite(v)) return 0;
+    return tok.endsWith("%") ? (v / 100) * pctScale : v;
+  };
+
+  var parseAlpha = function(tok) {
+    if (tok === undefined || tok === null) return 1;
+    if (tok.toLowerCase() === "none") return 0;
+    var v = parseFloat(tok);
+    if (!isFinite(v)) return 1;
+    var a = tok.endsWith("%") ? v / 100 : v;
+    return Math.max(0, Math.min(1, a));
+  };
+
+  var parseAngleDeg = function(tok) {
+    if (!tok) return 0;
+    var low = tok.toLowerCase();
+    if (low === "none") return 0;
+    var v = parseFloat(low);
+    if (!isFinite(v)) return 0;
+    if (low.endsWith("rad")) return (v * 180) / Math.PI;
+    if (low.endsWith("grad")) return v * 0.9;
+    if (low.endsWith("turn")) return v * 360;
+    return v;
+  };
+
+  var linToSrgb255 = function(c) {
+    var cl = Math.max(0, Math.min(1, c));
+    var s = cl <= 0.0031308 ? 12.92 * cl : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
+    return Math.max(0, Math.min(255, s * 255));
+  };
+
+  var oklabToRGBA = function(L, a, b, alpha) {
+    var l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+    var m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+    var s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+    var l = l_ * l_ * l_;
+    var m = m_ * m_ * m_;
+    var s = s_ * s_ * s_;
+    var lr =  4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    var lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    var lb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    return { r: linToSrgb255(lr), g: linToSrgb255(lg), b: linToSrgb255(lb), a: alpha };
+  };
+
+  var colorCtx = null;
+  var colorCache = Object.create(null);
+  var parseViaCanvas = function(str) {
+    try {
+      if (!colorCtx) {
+        var cv = doc.createElement("canvas");
+        cv.width = 1;
+        cv.height = 1;
+        colorCtx = cv.getContext("2d", { willReadFrequently: true });
+      }
+      if (!colorCtx) return null;
+      colorCtx.fillStyle = "#010203";
+      colorCtx.fillStyle = str;
+      if (colorCtx.fillStyle === "#010203") {
+        colorCtx.fillStyle = "#040506";
+        colorCtx.fillStyle = str;
+        if (colorCtx.fillStyle === "#040506") return null;
+      }
+      colorCtx.clearRect(0, 0, 1, 1);
+      colorCtx.fillRect(0, 0, 1, 1);
+      var px = colorCtx.getImageData(0, 0, 1, 1).data;
+      return { r: px[0], g: px[1], b: px[2], a: px[3] / 255 };
+    } catch (_) {
+      return null;
+    }
+  };
+
+  var parseRGBA = function(raw) {
+    if (!raw) return { r: 0, g: 0, b: 0, a: 0 };
+    var str = raw.trim();
     if (!str || str === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
-    var m = str.match(/rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)/i);
+    if (str in colorCache) return colorCache[str];
+
+    var out = null;
+    var m = str.match(RGB_RE);
     if (m) {
-      var a = 1;
-      if (m[4] !== undefined) {
-        a = m[4].endsWith("%") ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
-      }
-      return { r: parseFloat(m[1]), g: parseFloat(m[2]), b: parseFloat(m[3]), a: isFinite(a) ? Math.max(0, Math.min(1, a)) : 1 };
+      out = {
+        r: Math.max(0, Math.min(255, parseChan(m[1], 255))),
+        g: Math.max(0, Math.min(255, parseChan(m[2], 255))),
+        b: Math.max(0, Math.min(255, parseChan(m[3], 255))),
+        a: parseAlpha(m[4])
+      };
+    } else if ((m = str.match(SRGB_RE))) {
+      out = {
+        r: Math.max(0, Math.min(255, parseChan(m[1], 1) * 255)),
+        g: Math.max(0, Math.min(255, parseChan(m[2], 1) * 255)),
+        b: Math.max(0, Math.min(255, parseChan(m[3], 1) * 255)),
+        a: parseAlpha(m[4])
+      };
+    } else if ((m = str.match(OKLAB_RE))) {
+      out = oklabToRGBA(parseChan(m[1], 1), parseChan(m[2], 0.4), parseChan(m[3], 0.4), parseAlpha(m[4]));
+    } else if ((m = str.match(OKLCH_RE))) {
+      var L = parseChan(m[1], 1);
+      var C = Math.max(0, parseChan(m[2], 0.4));
+      var hRad = (parseAngleDeg(m[3]) * Math.PI) / 180;
+      out = oklabToRGBA(L, C * Math.cos(hRad), C * Math.sin(hRad), parseAlpha(m[4]));
+    } else {
+      out = parseViaCanvas(str);
     }
-    var ms = str.match(/color\(\s*srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+%?))?\s*\)/i);
-    if (ms) {
-      var a2 = 1;
-      if (ms[4] !== undefined) {
-        a2 = ms[4].endsWith("%") ? parseFloat(ms[4]) / 100 : parseFloat(ms[4]);
-      }
-      return { r: parseFloat(ms[1]) * 255, g: parseFloat(ms[2]) * 255, b: parseFloat(ms[3]) * 255, a: isFinite(a2) ? Math.max(0, Math.min(1, a2)) : 1 };
-    }
-    return null;
+    colorCache[str] = out;
+    return out;
   };
 
   var blendOver = function(fg, bg) {
@@ -1088,47 +1511,85 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
 
   // 1. Document-level horizontal overflow (when unscoped).
   if (wantOverflow && !scoped && docEl) {
-    if (docEl.scrollWidth > docEl.clientWidth + 1) {
-      var diff = docEl.scrollWidth - docEl.clientWidth;
+    var refDocW = (vw > 0 && docEl.clientWidth > vw) ? vw : docEl.clientWidth;
+    if (docEl.scrollWidth > refDocW + 1) {
+      var diff = docEl.scrollWidth - refDocW;
       pushIssue({
         check: "overflow",
         severity: "error",
         selector: "html",
-        detail: "document horizontal overflow: scrollWidth=" + docEl.scrollWidth + " > clientWidth=" + docEl.clientWidth + " (+" + diff + "px)"
+        detail: "document horizontal overflow: scrollWidth=" + docEl.scrollWidth + " > clientWidth=" + refDocW + " (+" + diff + "px)"
       });
     }
   }
 
-  // Collect elements under root in a single pass.
-  var allEls = [];
-  if (scoped && root) allEls.push(root);
-  var descendants = root ? root.querySelectorAll("*") : [];
-  for (var di = 0; di < descendants.length; di++) {
-    allEls.push(descendants[di]);
+  // Iterative top-down stack walk capped at MAX_AUDIT_NODES, pruning SKIP_TAGS,
+  // non-root SVGElements, hidden/sr-only subtrees, and closed <details> before layout reads!
+  var stack = [];
+  if (scoped) {
+    if (!isVisuallyHiddenOrAncestor(root)) {
+      stack.push(root);
+    }
+  } else {
+    var rootKids = root.children;
+    for (var rk = rootKids.length - 1; rk >= 0; rk--) {
+      stack.push(rootKids[rk]);
+    }
   }
 
   var reportedProtruding = new WeakSet();
+  var visitedCount = 0;
+  var nodesTruncated = false;
 
-  for (var i = 0; i < allEls.length; i++) {
-    var el = allEls[i];
-    if (!el || SKIP_TAGS[el.tagName]) continue;
-    if (el instanceof SVGElement && el.tagName.toLowerCase() !== "svg") continue;
-    if (isHiddenOrAncestorHidden(el)) continue;
+  while (stack.length > 0) {
+    var el = stack.pop();
+    if (!el || el.nodeType !== 1) continue;
+    if (SKIP_TAGS[el.tagName]) continue;
+    var isSvgEl = (typeof SVGElement !== "undefined") && (el instanceof SVGElement);
+    var tagLow = el.tagName.toLowerCase();
+    if (isSvgEl && tagLow !== "svg") continue;
+
+    if (visitedCount >= MAX_AUDIT_NODES) {
+      nodesTruncated = true;
+      break;
+    }
+    visitedCount += 1;
 
     var cs = getCS(el);
+    if (isHiddenFast(el, cs)) continue;
+
     var r = el.getBoundingClientRect();
+    if (isBoxSrOnly(cs, r)) continue;
+
     var isInteractive = false;
     try { isInteractive = el.matches(INTERACTIVE_SEL); } catch (_) {}
 
     // 2. Zero-size interactive controls.
     if (wantZeroSize && isInteractive) {
       if (r.width === 0 || r.height === 0) {
-        pushIssue({
-          check: "zero_size",
-          severity: "error",
-          selector: compactSelector(el),
-          detail: "visible interactive control has zero size (" + Math.round(r.width) + "x" + Math.round(r.height) + ")"
-        });
+        var skipZero = false;
+        if (cs.display === "contents" && hasNonZeroDescendant(el)) {
+          skipZero = true;
+        } else if (tagLow === "input" && cs.position === "absolute") {
+          var itype = (el.type || "").toLowerCase();
+          if ((itype === "checkbox" || itype === "radio" || itype === "file") && el.labels && el.labels.length > 0) {
+            for (var li = 0; li < el.labels.length; li++) {
+              var lr = el.labels[li].getBoundingClientRect();
+              if (lr.width > 0 && lr.height > 0) {
+                skipZero = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!skipZero) {
+          pushIssue({
+            check: "zero_size",
+            severity: "error",
+            selector: compactSelector(el),
+            detail: "visible interactive control has zero size (" + Math.round(r.width) + "x" + Math.round(r.height) + ")"
+          });
+        }
       }
     }
 
@@ -1147,7 +1608,8 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
     // 4. Element horizontal overflow & viewport protrusion.
     if (wantOverflow && el !== docEl && el !== doc.body) {
       if (r.width > 0 && r.height > 0 && (r.right > vw + 1 || r.left < -1)) {
-        var parentProtruded = el.parentElement && reportedProtruding.has(el.parentElement);
+        var pe = nextParent(el);
+        var parentProtruded = pe && reportedProtruding.has(pe);
         if (!hasClippedAncestorX(el)) {
           reportedProtruding.add(el);
           if (!parentProtruded) {
@@ -1161,7 +1623,6 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
           }
         }
       }
-      var tagLow = el.tagName.toLowerCase();
       if (tagLow !== "input" && tagLow !== "textarea" && tagLow !== "select" && tagLow !== "svg" && el.clientWidth > 0) {
         var ox = cs.overflowX;
         if ((ox === "visible" || ox === "hidden") && cs.textOverflow !== "ellipsis" && el.scrollWidth > el.clientWidth + 2) {
@@ -1187,7 +1648,7 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
       }
     }
 
-    // 5. WCAG 2.1 contrast on visible leaf text-bearing elements.
+    // 5. WCAG 2.1 contrast on visible leaf text-bearing elements (Shadow DOM + exact ancestor opacity!).
     if (wantContrast && r.width > 0 && r.height > 0) {
       var sample = "";
       for (var ni = 0; ni < el.childNodes.length; ni++) {
@@ -1204,38 +1665,43 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
         if (fs >= 1 && cs.webkitTextFillColor !== "rgba(0, 0, 0, 0)") {
           var fg = parseRGBA(cs.color);
           if (fg) {
-            // Walk up ancestors until an opaque background, skipping if any layer has background-image!
-            var layers = [];
+            var fgBuf = { r: fg.r, g: fg.g, b: fg.b, a: fg.a };
+            var bgBuf = { r: 0, g: 0, b: 0, a: 0 };
             var hasBgImg = false;
             var cur = el;
-            var reachedOpaque = false;
             while (cur && cur.nodeType === 1) {
               var ccs = getCS(cur);
-              if (ccs.backgroundImage && ccs.backgroundImage !== "none") {
-                hasBgImg = true;
-                break;
-              }
-              var bgc = parseRGBA(ccs.backgroundColor);
-              if (bgc && bgc.a > 0) {
-                layers.push(bgc);
-                if (bgc.a >= 0.999) {
-                  reachedOpaque = true;
+              if (bgBuf.a < 0.999) {
+                if (ccs.backgroundImage && ccs.backgroundImage !== "none") {
+                  hasBgImg = true;
                   break;
                 }
+                var rawBg = ccs.backgroundColor;
+                if (rawBg && rawBg !== "transparent" && rawBg !== "rgba(0, 0, 0, 0)") {
+                  var bgc = parseRGBA(rawBg);
+                  if (!bgc) {
+                    // Fail-safe: never treat an unparsed non-transparent background as transparent!
+                    hasBgImg = true;
+                    break;
+                  }
+                  if (bgc.a > 0) {
+                    fgBuf = blendOver(fgBuf, bgc);
+                    bgBuf = blendOver(bgBuf, bgc);
+                  }
+                }
               }
-              cur = cur.parentElement;
+              var curOp = parseFloat(ccs.opacity);
+              if (isFinite(curOp) && curOp < 1) {
+                curOp = Math.max(0, curOp);
+                fgBuf = { r: fgBuf.r, g: fgBuf.g, b: fgBuf.b, a: fgBuf.a * curOp };
+                bgBuf = { r: bgBuf.r, g: bgBuf.g, b: bgBuf.b, a: bgBuf.a * curOp };
+              }
+              cur = nextParent(cur);
             }
             if (!hasBgImg) {
-              var effBg = reachedOpaque ? layers[layers.length - 1] : { r: 255, g: 255, b: 255, a: 1 };
-              var startIdx = reachedOpaque ? layers.length - 2 : layers.length - 1;
-              for (var li = startIdx; li >= 0; li--) {
-                effBg = blendOver(layers[li], effBg);
-              }
-              var elOp = parseFloat(cs.opacity);
-              var effFg = { r: fg.r, g: fg.g, b: fg.b, a: fg.a * (isFinite(elOp) ? elOp : 1) };
-              if (effFg.a < 1) {
-                effFg = blendOver(effFg, effBg);
-              }
+              var canvasWhite = { r: 255, g: 255, b: 255, a: 1 };
+              var effBg = blendOver(bgBuf, canvasWhite);
+              var effFg = blendOver(fgBuf, canvasWhite);
               var l1 = lum(effFg);
               var l2 = lum(effBg);
               var ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
@@ -1266,14 +1732,27 @@ JS_AUDIT_LAYOUT_FN :: `function(opts) {
         }
       }
     }
+
+    // Push children in reverse document order; prune closed <details> non-<summary> children and <svg> internals.
+    if (el.tagName === "DETAILS" && !el.open) {
+      var sum = firstDirectSummary(el);
+      if (sum) stack.push(sum);
+    } else if (!isSvgEl) {
+      var kids = el.children;
+      if (kids) {
+        for (var ki = kids.length - 1; ki >= 0; ki--) {
+          stack.push(kids[ki]);
+        }
+      }
+    }
   }
 
   return {
-    url: (win.location && win.location.href) || "",
+    url: (win && win.location && win.location.href) || "",
     vw: vw,
     vh: vh,
     total_issues: totalIssues,
-    truncated: totalIssues > issues.length,
+    truncated: (totalIssues > issues.length) || nodesTruncated,
     issues: issues
   };
 }`
@@ -1328,7 +1807,8 @@ try_fetch_cdp_box_model :: proc(
 	cdp.jw_kv_string(&bw, "objectId", object_id)
 	cdp.jw_end_object(&bw)
 
-	res, err := cdp.call(s.cdp, target_sid, "DOM.getBoxModel", cdp.jw_string(&bw), min(timeout_ms, 3000), allocator)
+	eff_box_to := timeout_ms if timeout_ms > 0 else 3000
+	res, err := cdp.call(s.cdp, target_sid, "DOM.getBoxModel", cdp.jw_string(&bw), eff_box_to, allocator)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
 		return false
@@ -1382,6 +1862,29 @@ try_fetch_cdp_box_model :: proc(
 		b_x0 - m_x0,
 	}
 	return true
+}
+
+// Strip one or more trailing `!important` annotations (case-insensitive) from a CDP CSSProperty value.
+@(private, require_results)
+strip_trailing_important :: proc(raw: string) -> (cleaned: string, had_important: bool) {
+	s := strings.trim_space(raw)
+	if len(s) < len("!important") {
+		return s, false
+	}
+	had := false
+	for {
+		trimmed := strings.trim_right_space(s)
+		if len(trimmed) < 9 || !strings.equal_fold(trimmed[len(trimmed) - 9:], "important") {
+			break
+		}
+		before_imp := strings.trim_right_space(trimmed[:len(trimmed) - 9])
+		if len(before_imp) == 0 || before_imp[len(before_imp) - 1] != '!' {
+			break
+		}
+		s = strings.trim_right_space(before_imp[:len(before_imp) - 1])
+		had = true
+	}
+	return s, had
 }
 
 @(private = "file")
@@ -1455,12 +1958,38 @@ extract_decls_from_css_style :: proc(
 			continue
 		}
 
+		// QA #5: Strip any trailing `!important` Chrome leaves in `CSSProperty.value` so text never emits `!important !important`!
+		clean_val, val_had_imp := strip_trailing_important(val)
 		important, _ := json.object_get_bool(po, "important")
+		important = important || val_had_imp
+
+		// RT-3 P1-6: Capture expanded `longhandProperties` from CDP shorthands for exact cascade overrides!
+		longhands_slice: []string
+		if lh_arr, has_lh := json.object_get_array(po, "longhandProperties"); has_lh && len(lh_arr) > 0 {
+			lh_dyn, lh_err := make([dynamic]string, 0, len(lh_arr), allocator)
+			if lh_err == .None {
+				for li in 0 ..< len(lh_arr) {
+					if lho, lok := json.value_object(&lh_arr[li]); lok {
+						if lhn, has_lhn := json.object_get_string(lho, "name"); has_lhn && len(lhn) > 0 {
+							lhnc, _ := strings.clone(lhn, allocator)
+							_, _ = append(&lh_dyn, lhnc)
+						}
+					}
+				}
+				if len(lh_dyn) > 0 {
+					longhands_slice = lh_dyn[:]
+				} else {
+					delete(lh_dyn)
+				}
+			}
+		}
+
 		nc, _ := strings.clone(name, allocator)
-		vc, _ := strings.clone(strings.trim_space(val), allocator)
+		vc, _ := strings.clone(clean_val, allocator)
 		_, _ = append(&out, Matched_Decl{
 			name      = nc,
 			value     = vc,
+			longhands = longhands_slice,
 			important = important,
 		})
 	}
@@ -1523,7 +2052,8 @@ format_rule_source_location :: proc(
 	if len(style_sheet_id) > 0 {
 		if meta, found := cdp.session_stylesheet_lookup(s.cdp, target_sid, style_sheet_id, allocator); found {
 			defer cdp.style_sheet_meta_destroy(&meta, allocator)
-			if meta.is_inline || len(meta.source_url) == 0 {
+			// RT-3 P1-7: Respect Vite/Svelte inline `<style>` tags annotated with `/*# sourceURL=... */` (`hasSourceURL: true`)!
+			if (meta.is_inline && !meta.has_source_url) || len(meta.source_url) == 0 {
 				line := meta.start_line + rule_start_line + 1
 				if has_range || meta.start_line > 0 {
 					return fmt.aprintf("<style>:%d", line, allocator = allocator)
@@ -1612,11 +2142,17 @@ inspect_element :: proc(
 	cdp.jw_begin_object(&cw)
 	cdp.jw_kv_bool(&cw, "value", is_all_props)
 	cdp.jw_end_object(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_int(&cw, "value", i64(s.viewport_width))
+	cdp.jw_end_object(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_int(&cw, "value", i64(s.viewport_height))
+	cdp.jw_end_object(&cw)
 	cdp.jw_end_array(&cw)
 	cdp.jw_kv_bool(&cw, "returnByValue", true)
 	cdp.jw_end_object(&cw)
 
-	js_res, js_err := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&cw), min(call_timeout, 5000), alloc)
+	js_res, js_err := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&cw), call_timeout, alloc)
 	defer cdp.call_result_destroy(&js_res)
 	if js_err != .None || !js_res.ok {
 		set_session_error(s, js_res.remote_error_msg)
@@ -1715,14 +2251,14 @@ inspect_element :: proc(
 
 	// 3. Matched CSS rules & custom properties (lazy CSS.enable ONLY when requested!).
 	if opts.matched || opts.vars {
-		if css_err := ensure_css_enabled(s, target_sid); css_err != .None {
+		if css_err := ensure_css_enabled(s, target_sid, call_timeout); css_err != .None {
 			inspect_result_destroy(&out)
 			return {}, css_err
 		}
 
 		// Prime DOM document handle (depth: 0, pierce: true) so DOM.requestNode always succeeds
 		// across navigations, Shadow DOM roots, and OOPIF child sessions.
-		doc_res, _ := cdp.call(s.cdp, target_sid, "DOM.getDocument", `{"depth":0,"pierce":true}`, min(call_timeout, 3000), alloc)
+		doc_res, _ := cdp.call(s.cdp, target_sid, "DOM.getDocument", `{"depth":0,"pierce":true}`, call_timeout, alloc)
 		cdp.call_result_destroy(&doc_res)
 
 		// Request DOM nodeId from RemoteObject objectId.
@@ -1734,7 +2270,7 @@ inspect_element :: proc(
 		cdp.jw_begin_object(&rnw)
 		cdp.jw_kv_string(&rnw, "objectId", resolved.object_id)
 		cdp.jw_end_object(&rnw)
-		rn_res, rn_err := cdp.call(s.cdp, target_sid, "DOM.requestNode", cdp.jw_string(&rnw), min(call_timeout, 5000), alloc)
+		rn_res, rn_err := cdp.call(s.cdp, target_sid, "DOM.requestNode", cdp.jw_string(&rnw), call_timeout, alloc)
 		cdp.jw_destroy(&rnw)
 		defer cdp.call_result_destroy(&rn_res)
 
@@ -1755,7 +2291,7 @@ inspect_element :: proc(
 			cdp.jw_begin_object(&msw)
 			cdp.jw_kv_int(&msw, "nodeId", node_id)
 			cdp.jw_end_object(&msw)
-			ms_res, ms_err := cdp.call(s.cdp, target_sid, "CSS.getMatchedStylesForNode", cdp.jw_string(&msw), min(call_timeout, 5000), alloc)
+			ms_res, ms_err := cdp.call(s.cdp, target_sid, "CSS.getMatchedStylesForNode", cdp.jw_string(&msw), call_timeout, alloc)
 			cdp.jw_destroy(&msw)
 			defer cdp.call_result_destroy(&ms_res)
 
@@ -1891,6 +2427,10 @@ inspect_element :: proc(
 										for d in mr.declarations {
 											delete(d.name, alloc)
 											delete(d.value, alloc)
+											for lh in d.longhands {
+												delete(lh, alloc)
+											}
+											delete(d.longhands, alloc)
 										}
 										delete(mr.declarations, alloc)
 									}
@@ -1903,6 +2443,10 @@ inspect_element :: proc(
 										for d in mr.declarations {
 											delete(d.name, alloc)
 											delete(d.value, alloc)
+											for lh in d.longhands {
+												delete(lh, alloc)
+											}
+											delete(d.longhands, alloc)
 										}
 										delete(mr.declarations, alloc)
 									}
@@ -1964,7 +2508,7 @@ inspect_element :: proc(
 									cdp.jw_kv_bool(&vw, "returnByValue", true)
 									cdp.jw_end_object(&vw)
 
-									vres, verr := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&vw), min(call_timeout, 5000), alloc)
+									vres, verr := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&vw), call_timeout, alloc)
 									defer cdp.call_result_destroy(&vres)
 									if verr == .None && vres.ok {
 										arena.reset(&a)
@@ -2041,6 +2585,8 @@ audit_layout :: proc(
 	cdp.jw_kv_bool(&ow, "offscreen", want_offscreen)
 	cdp.jw_kv_bool(&ow, "scoped", len(strings.trim_space(opts.selector)) > 0)
 	cdp.jw_kv_int(&ow, "max_issues", i64(max_issues))
+	cdp.jw_kv_int(&ow, "viewport_w", i64(s.viewport_width))
+	cdp.jw_kv_int(&ow, "viewport_h", i64(s.viewport_height))
 	cdp.jw_end_object(&ow)
 
 	raw_frame := ""
@@ -2075,7 +2621,7 @@ audit_layout :: proc(
 		cdp.jw_kv_bool(&cw, "returnByValue", true)
 		cdp.jw_end_object(&cw)
 
-		res, err := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&cw), min(call_timeout, 10_000), alloc)
+		res, err := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&cw), call_timeout, alloc)
 		cdp_res = res
 		if err != .None || !cdp_res.ok {
 			set_session_error(s, cdp_res.remote_error_msg)
@@ -2096,7 +2642,7 @@ audit_layout :: proc(
 		cdp.jw_kv_bool(&ew, "returnByValue", true)
 		cdp.jw_end_object(&ew)
 
-		res, err := cdp.call(s.cdp, s.session_id, "Runtime.evaluate", cdp.jw_string(&ew), min(call_timeout, 10_000), alloc)
+		res, err := cdp.call(s.cdp, s.session_id, "Runtime.evaluate", cdp.jw_string(&ew), call_timeout, alloc)
 		cdp_res = res
 		if err != .None || !cdp_res.ok {
 			set_session_error(s, cdp_res.remote_error_msg)
@@ -2205,8 +2751,9 @@ read_computed_style_prop :: proc(
 	if s == nil || s.cdp == nil || len(strings.trim_space(selector)) == 0 || len(strings.trim_space(prop)) == 0 {
 		return "", .Invalid_Argument
 	}
+	clear_session_error(s)
 	alloc := allocator if allocator.procedure != nil else s.allocator
-	call_timeout := timeout_ms if timeout_ms > 0 else 5000
+	call_timeout := timeout_ms if timeout_ms > 0 else effective_timeout(s, 0)
 
 	resolved, rerr := resolve_locator_target(s, selector, alloc)
 	if rerr != .None {
@@ -2235,7 +2782,7 @@ read_computed_style_prop :: proc(
 	cdp.jw_kv_bool(&cw, "returnByValue", true)
 	cdp.jw_end_object(&cw)
 
-	res, cerr := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&cw), min(call_timeout, 5000), alloc)
+	res, cerr := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&cw), call_timeout, alloc)
 	defer cdp.call_result_destroy(&res)
 	if cerr != .None || !res.ok {
 		set_session_error(s, res.remote_error_msg)
@@ -2277,20 +2824,22 @@ check_no_overflow :: proc(
 	if s == nil || s.cdp == nil {
 		return false, "", .Invalid_Argument
 	}
+	clear_session_error(s)
 	eff_axis := axis if len(axis) > 0 else "x"
 	if eff_axis != "x" && eff_axis != "y" && eff_axis != "both" {
 		return false, "", .Invalid_Argument
 	}
 	alloc := allocator if allocator.procedure != nil else s.allocator
-	call_timeout := timeout_ms if timeout_ms > 0 else 5000
+	call_timeout := timeout_ms if timeout_ms > 0 else effective_timeout(s, 0)
 
 	cdp_res: cdp.Call_Result
 	defer cdp.call_result_destroy(&cdp_res)
 	raw_frame := ""
 	target_label := "document"
+	is_doc_check := len(strings.trim_space(selector)) == 0
 
-	if len(strings.trim_space(selector)) == 0 {
-		expr := `({sw: document.documentElement.scrollWidth||0, cw: document.documentElement.clientWidth||0, sh: document.documentElement.scrollHeight||0, ch: document.documentElement.clientHeight||0})`
+	if is_doc_check {
+		expr := `(function(){var d=document.documentElement;if(!d)return {sw:0,cw:0,sh:0,ch:0};return {sw:d.scrollWidth||0,cw:d.clientWidth||0,sh:d.scrollHeight||0,ch:d.clientHeight||0};})()`
 		ew: cdp.JSON_Writer
 		if cdp.jw_init(&ew, len(expr) + 64, alloc) != .None {
 			return false, "", .Alloc_Failed
@@ -2301,7 +2850,7 @@ check_no_overflow :: proc(
 		cdp.jw_kv_bool(&ew, "returnByValue", true)
 		cdp.jw_end_object(&ew)
 
-		res, cerr := cdp.call(s.cdp, s.session_id, "Runtime.evaluate", cdp.jw_string(&ew), min(call_timeout, 5000), alloc)
+		res, cerr := cdp.call(s.cdp, s.session_id, "Runtime.evaluate", cdp.jw_string(&ew), call_timeout, alloc)
 		cdp_res = res
 		if cerr != .None || !cdp_res.ok {
 			set_session_error(s, cdp_res.remote_error_msg)
@@ -2331,7 +2880,7 @@ check_no_overflow :: proc(
 		cdp.jw_kv_bool(&cw, "returnByValue", true)
 		cdp.jw_end_object(&cw)
 
-		res, cerr := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&cw), min(call_timeout, 5000), alloc)
+		res, cerr := cdp.call(s.cdp, target_sid, "Runtime.callFunctionOn", cdp.jw_string(&cw), call_timeout, alloc)
 		cdp_res = res
 		if cerr != .None || !cdp_res.ok {
 			set_session_error(s, cdp_res.remote_error_msg)
@@ -2364,6 +2913,9 @@ check_no_overflow :: proc(
 	sh_f, _ := json.object_get_number(vo, "sh")
 	ch_f, _ := json.object_get_number(vo, "ch")
 	sw, cw_i, sh, ch_i := i64(math.round(sw_f)), i64(math.round(cw_f)), i64(math.round(sh_f)), i64(math.round(ch_f))
+	if is_doc_check && s.mobile && s.viewport_width > 0 && cw_i > i64(s.viewport_width) {
+		cw_i = i64(s.viewport_width)
+	}
 
 	over_x := (eff_axis == "x" || eff_axis == "both") && (sw > cw_i + 1)
 	over_y := (eff_axis == "y" || eff_axis == "both") && (sh > ch_i + 1)
@@ -2746,10 +3298,15 @@ format_audit_text :: proc(res: ^Audit_Result, allocator: mem.Allocator) -> strin
 	strings.write_string(&b, "audit: ")
 	if res.total_issues == 0 {
 		strings.write_string(&b, "0 issues")
+		if res.truncated {
+			strings.write_string(&b, " (truncated)")
+		}
 	} else {
 		fmt.sbprintf(&b, "%d issue(s)", res.total_issues)
-		if res.truncated {
+		if res.truncated && res.total_issues > len(res.issues) {
 			fmt.sbprintf(&b, " (showing %d)", len(res.issues))
+		} else if res.truncated {
+			strings.write_string(&b, " (truncated)")
 		}
 	}
 	strings.write_string(&b, " viewport=")
@@ -2768,7 +3325,11 @@ format_audit_text :: proc(res: ^Audit_Result, allocator: mem.Allocator) -> strin
 		fmt.sbprintf(&b, "  [%s] %s: %s\n", iss.check, iss.selector, iss.detail)
 	}
 	if res.truncated {
-		fmt.sbprintf(&b, "  ... (%d more issues truncated)\n", res.total_issues - len(res.issues))
+		if res.total_issues > len(res.issues) {
+			fmt.sbprintf(&b, "  ... (%d more issues truncated)\n", res.total_issues - len(res.issues))
+		} else {
+			strings.write_string(&b, "  ... (DOM walk truncated at node cap)\n")
+		}
 	}
 
 	out, _ := strings.clone(strings.to_string(b), allocator)

@@ -51,6 +51,7 @@ Server :: struct {
 	wake_r:           posix.FD,
 	wake_w:           posix.FD,
 	workspace_root:   string,
+	cache_dir:        string,
 	session_name:     string,
 	state_path:       string,
 	sock_path:        string,
@@ -292,6 +293,10 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 	if len(cfg.workspace_root) > 0 {
 		ws_root, _ = strings.clone(cfg.workspace_root, allocator)
 	}
+	cache_dir := ""
+	if len(cfg.cache_dir) > 0 {
+		cache_dir, _ = strings.clone(cfg.cache_dir, allocator)
+	}
 
 	now_tick := time.tick_now()._nsec
 	started_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
@@ -302,6 +307,7 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 		wake_r           = pipes[0],
 		wake_w           = pipes[1],
 		workspace_root   = ws_root,
+		cache_dir        = cache_dir,
 		session_name     = sess_name,
 		state_path       = state_path,
 		sock_path        = sock_path,
@@ -382,6 +388,7 @@ server_destroy :: proc(srv: ^Server) {
 	a := srv.allocator
 	destroy_chrome_options(&srv.browser_opts, a)
 	delete(srv.workspace_root, a)
+	delete(srv.cache_dir, a)
 	delete(srv.session_name, a)
 	delete(srv.state_path, a)
 	delete(srv.sock_path, a)
@@ -404,7 +411,10 @@ ensure_browser_session :: proc(srv: ^Server) -> (string, bool) {
 	if srv.session == nil {
 		sess, serr := driver.session_create(
 			srv.browser.cdp,
-			driver.Session_Options{workspace_root = srv.workspace_root},
+			driver.Session_Options{
+				workspace_root = srv.workspace_root,
+				cache_dir      = srv.cache_dir,
+			},
 			srv.allocator,
 		)
 		if serr != .None {
@@ -558,6 +568,7 @@ handle_client_connection :: proc(srv: ^Server, client_fd: posix.FD) {
 			&sc,
 			runner.Run_Options{
 				workspace_root   = srv.workspace_root,
+				cache_dir        = srv.cache_dir,
 				existing_browser = srv.browser,
 			},
 			srv.allocator,

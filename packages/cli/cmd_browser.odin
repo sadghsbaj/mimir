@@ -795,7 +795,7 @@ _cmd_browser_run :: proc(
 					"  set_storage <local|session> <key> <val> | remove_storage <local|session> <key> | clear_storage [local|session|all]\n" +
 					"  wait <ms|networkidle|sel> | wait_download [substr] | wait_popup | switch_tab <idx|latest|url_substr|url=...|title=...> | close_tab | tabs\n" +
 					"  eval <expr> | snapshot [scope] | screenshot [out]\n" +
-					"  expect <visible|hidden|text|text_contains|value|checked|unchecked|enabled|disabled|count|attr|url|url_contains|title|title_contains|eval|console_clean|network_ok> ...\n" +
+					"  expect <visible|hidden|text|text_contains|value|checked|unchecked|enabled|disabled|count|attr|url|url_contains|title|title_contains|eval|console_clean|network_ok|style|no_overflow> ...\n" +
 					"flags:\n" +
 					"  --session <name>   Named session (default: default)\n" +
 					"  --steps <json>     Inline JSON step array or scenario object\n" +
@@ -1677,7 +1677,8 @@ _cmd_browser_inspect :: proc(
 	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
 	defer delete(sanitized_sess, allocator)
 
-	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, cache_dir = cache_rel)
 	if !live {
 		msg := fmt.aprintf("error: browser daemon is not running for session '%s'; run 'mimir browser start' first", sanitized_sess, allocator = allocator)
 		_emit_browser_error(io_ctx, json_mode, "DAEMON_NOT_RUNNING", msg, sanitized_sess, allocator)
@@ -1789,6 +1790,7 @@ _cmd_browser_audit :: proc(
 	session_name := "default"
 	selector := ""
 	checks := ""
+	max_issues := 0
 	timeout_ms := 0
 	explicit_cfg := ""
 	json_mode := _args_has_json_flag(args)
@@ -1803,6 +1805,7 @@ _cmd_browser_audit :: proc(
 				"flags:\n" +
 				"  --selector <sel>   Scope audit to subtree matched by locator\n" +
 				"  --checks <csv>     Subset of checks: overflow,zero_size,contrast,offscreen (default: all)\n" +
+				"  --max-issues <N>   Max reported issues (1..500, default: 50)\n" +
 				"  --session <name>   Named session (default: default)\n" +
 				"  --timeout-ms <N>   CDP / IPC timeout override in ms\n" +
 				"  --config <path>    Explicit path to mimir.toml\n" +
@@ -1829,6 +1832,21 @@ _cmd_browser_audit :: proc(
 				return .Usage_Or_Config
 			}
 			checks = val
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--max-issues"); matched {
+			if !ok {
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--max-issues' requires an integer in 1..500", "", allocator)
+				return .Usage_Or_Config
+			}
+			v, pok := strconv.parse_int(val, 10)
+			if !pok || v < 1 || v > 500 {
+				msg := fmt.aprintf("error: invalid '--max-issues' value '%s' (expected 1..500)", val, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
+				return .Usage_Or_Config
+			}
+			max_issues = v
 			continue
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--session"); matched {
@@ -1888,7 +1906,8 @@ _cmd_browser_audit :: proc(
 	sanitized_sess := daemon.sanitize_session_name(session_name, allocator)
 	defer delete(sanitized_sess, allocator)
 
-	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator)
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+	st, live := _load_live_daemon_state(cfg.project_root, sanitized_sess, allocator, cache_dir = cache_rel)
 	if !live {
 		msg := fmt.aprintf("error: browser daemon is not running for session '%s'; run 'mimir browser start' first", sanitized_sess, allocator = allocator)
 		_emit_browser_error(io_ctx, json_mode, "DAEMON_NOT_RUNNING", msg, sanitized_sess, allocator)
@@ -1904,6 +1923,7 @@ _cmd_browser_audit :: proc(
 		daemon.Audit_Request{
 			selector   = selector,
 			checks     = checks,
+			max_issues = max_issues,
 			timeout_ms = timeout_ms,
 			format     = "json" if json_mode else "text",
 		},
