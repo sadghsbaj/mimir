@@ -20,18 +20,23 @@ Actionability_Req :: struct {
 }
 
 Action_Target :: struct {
-	object_id:       string,
-	backend_node_id: i64,
-	x:               f64,
-	y:               f64,
-	left:            f64,
-	top:             f64,
-	width:           f64,
-	height:          f64,
-	checked:         bool,
-	enabled:         bool,
-	editable:        bool,
-	allocator:       mem.Allocator,
+	object_id:           string,
+	backend_node_id:     i64,
+	x:                   f64, // Viewport X (for Input.dispatchMouseEvent)
+	y:                   f64, // Viewport Y (for Input.dispatchMouseEvent)
+	doc_x:               f64, // Document X (for DOM.getNodeForLocation)
+	doc_y:               f64, // Document Y (for DOM.getNodeForLocation)
+	left:                f64, // Viewport left
+	top:                 f64, // Viewport top
+	doc_left:            f64, // Document left (for Page.captureScreenshot clip)
+	doc_top:             f64, // Document top (for Page.captureScreenshot clip)
+	width:               f64,
+	height:              f64,
+	checked:             bool,
+	enabled:             bool,
+	editable:            bool,
+	special_value_input: bool,
+	allocator:           mem.Allocator,
 }
 
 action_target_destroy :: proc(t: ^Action_Target) {
@@ -52,17 +57,50 @@ is_transient_nav_race :: proc(msg: string) -> bool {
 		strings.contains(msg, "Cannot find object")
 }
 
-// Verify hit-test at (x, y) using DOM.getNodeForLocation({x, y, includeUserAgentShadowDOM: true})
-// so both open and closed Shadow DOM (Concept Red-Team B7) pierce cleanly.
+// Resolve an element's `backendNodeId` via `DOM.describeNode({objectId})`.
+@(private = "file")
+describe_object_backend_id :: proc(s: ^Session, object_id: string, allocator: mem.Allocator) -> i64 {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 128, allocator) != .None {
+		return 0
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "objectId", object_id)
+	cdp.jw_end_object(&w)
+
+	res, err := cdp.call(s.cdp, s.session_id, "DOM.describeNode", cdp.jw_string(&w), 3000, allocator)
+	defer cdp.call_result_destroy(&res)
+	if err != .None || !res.ok {
+		return 0
+	}
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
+		return 0
+	}
+	defer arena.destroy(&a)
+	if obj, ok := cdp.parse_result_object(&a, res.raw_frame); ok {
+		if node, nok := json.object_get_object(obj, "node"); nok {
+			bid, _ := json.object_get_int(node, "backendNodeId")
+			return bid
+		}
+	}
+	return 0
+}
+
+// B-P0-2: Verify hit-test at top-document coordinates `(doc_x, doc_y)` using
+// `DOM.getNodeForLocation({x, y, includeUserAgentShadowDOM: true})`.
+// Handles scrolled pages, open/closed Shadow DOM (Concept B7), wrapping <label>, and same-origin iframes!
 @(private = "file")
 verify_hit_test :: proc(
 	s: ^Session,
 	target_object_id: string,
-	cx, cy: f64,
+	target_backend_id: i64,
+	doc_x, doc_y: f64,
 	allocator: mem.Allocator,
 ) -> (hit_ok: bool, retryable: bool) {
-	ix := i64(math.round(cx))
-	iy := i64(math.round(cy))
+	ix := i64(math.round(doc_x))
+	iy := i64(math.round(doc_y))
 	if ix < 0 {
 		ix = 0
 	}
@@ -107,6 +145,11 @@ verify_hit_test :: proc(
 	hit_backend_id, has_bid := json.object_get_int(loc_obj, "backendNodeId")
 	if !has_bid || hit_backend_id == 0 {
 		return false, true
+	}
+
+	// Fast-path exact backendNodeId match (works seamlessly across shadow roots & iframes!).
+	if target_backend_id > 0 && hit_backend_id == target_backend_id {
+		return true, false
 	}
 
 	// Resolve hit backendNodeId in STEP_OBJECT_GROUP (cleaned up by release_step_objects).
@@ -168,6 +211,15 @@ verify_hit_test :: proc(
 	)
 	defer cdp.call_result_destroy(&cmp_res)
 	if cerr != .None || !cmp_res.ok {
+		// Cross-world fallback (e.g. same-origin iframe target vs hit node resolved in child frame context):
+		// Compare backendNodeId directly via DOM.describeNode!
+		t_bid := target_backend_id
+		if t_bid == 0 {
+			t_bid = describe_object_backend_id(s, target_object_id, allocator)
+		}
+		if t_bid > 0 && t_bid == hit_backend_id {
+			return true, false
+		}
 		return false, is_transient_nav_race(cmp_res.remote_error_msg)
 	}
 
@@ -186,11 +238,11 @@ verify_hit_test :: proc(
 
 // 6-step Auto-Waiting Actionability Engine:
 //   1. attached & strict count == 1
-//   2. visible
-//   3. scrollIntoView
+//   2. visible (including ancestor opacity/collapse)
+//   3. scrollIntoView (with sticky-header recenter on prior .Obscured!)
 //   4. stable (2 consecutive rAF frames, 50ms fallback if hidden - Concept B6)
 //   5. enabled / editable
-//   6. hit-test via DOM.getNodeForLocation(includeUserAgentShadowDOM: true) (Concept B7)
+//   6. hit-test via DOM.getNodeForLocation(doc_x, doc_y, includeUserAgentShadowDOM: true) (Concept B7)
 // Caller MUST call `release_step_objects(s)` after finishing with the returned `Action_Target.object_id`.
 @(require_results)
 wait_actionable :: proc(
@@ -203,6 +255,7 @@ wait_actionable :: proc(
 	if s == nil {
 		return {}, .Invalid_Argument
 	}
+	clear_session_error(s)
 	alloc := allocator if allocator.procedure != nil else s.allocator
 	eff := effective_timeout(s, timeout_ms)
 	deadline := time.Tick{
@@ -210,6 +263,7 @@ wait_actionable :: proc(
 	}
 
 	last_err := Driver_Error.Timeout
+	force_center := false
 	a: arena.Arena
 	if arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) != nil {
 		return {}, .Alloc_Failed
@@ -249,6 +303,9 @@ wait_actionable :: proc(
 		cdp.jw_begin_object(&cw)
 		cdp.jw_kv_bool(&cw, "value", req.need_stable)
 		cdp.jw_end_object(&cw)
+		cdp.jw_begin_object(&cw)
+		cdp.jw_kv_bool(&cw, "value", force_center)
+		cdp.jw_end_object(&cw)
 		cdp.jw_end_array(&cw)
 		cdp.jw_kv_bool(&cw, "awaitPromise", true)
 		cdp.jw_kv_bool(&cw, "returnByValue", true)
@@ -279,12 +336,10 @@ wait_actionable :: proc(
 
 		arena.reset(&a)
 		obj, ok := cdp.parse_result_object(&a, res.raw_frame)
-		r_obj: ^json.Object
 		val_obj: ^json.Object
 		if ok {
 			if ro, rok := json.object_get_object(obj, "result"); rok {
-				r_obj = ro
-				if vo, vok := json.object_get_object(r_obj, "value"); vok {
+				if vo, vok := json.object_get_object(ro, "value"); vok {
 					val_obj = vo
 				}
 			}
@@ -307,10 +362,15 @@ wait_actionable :: proc(
 		stable, _ := json.object_get_bool(val_obj, "stable")
 		enabled, _ := json.object_get_bool(val_obj, "enabled")
 		editable, _ := json.object_get_bool(val_obj, "editable")
+		special_val, _ := json.object_get_bool(val_obj, "special_value_input")
 		cx, _ := json.object_get_number(val_obj, "x")
 		cy, _ := json.object_get_number(val_obj, "y")
+		doc_x, _ := json.object_get_number(val_obj, "doc_x")
+		doc_y, _ := json.object_get_number(val_obj, "doc_y")
 		left, _ := json.object_get_number(val_obj, "left")
 		top, _ := json.object_get_number(val_obj, "top")
+		doc_left, _ := json.object_get_number(val_obj, "doc_left")
+		doc_top, _ := json.object_get_number(val_obj, "doc_top")
 		width, _ := json.object_get_number(val_obj, "width")
 		height, _ := json.object_get_number(val_obj, "height")
 		checked, _ := json.object_get_bool(val_obj, "checked")
@@ -330,14 +390,17 @@ wait_actionable :: proc(
 		}
 
 		if fail_err == .None && req.need_hit_test {
-			hit_ok, _ := verify_hit_test(s, oid, cx, cy, alloc)
+			hit_ok, _ := verify_hit_test(s, oid, bid, doc_x, doc_y, alloc)
 			if !hit_ok {
 				fail_err = .Obscured
+				force_center = true // Recenter on next retry to clear sticky/fixed headers!
 				msg := fmt.aprintf(
-					"element %q obscured at (%.1f, %.1f)",
+					"element %q obscured at viewport(%.1f, %.1f) doc(%.1f, %.1f)",
 					locator_str,
 					cx,
 					cy,
+					doc_x,
+					doc_y,
 					allocator = alloc,
 				)
 				set_session_error(s, msg)
@@ -347,18 +410,23 @@ wait_actionable :: proc(
 
 		if fail_err == .None {
 			return Action_Target{
-				object_id       = oid,
-				backend_node_id = bid,
-				x               = cx,
-				y               = cy,
-				left            = left,
-				top             = top,
-				width           = width,
-				height          = height,
-				checked         = checked,
-				enabled         = enabled,
-				editable        = editable,
-				allocator       = alloc,
+				object_id           = oid,
+				backend_node_id     = bid,
+				x                   = cx,
+				y                   = cy,
+				doc_x               = doc_x,
+				doc_y               = doc_y,
+				left                = left,
+				top                 = top,
+				doc_left            = doc_left,
+				doc_top             = doc_top,
+				width               = width,
+				height              = height,
+				checked             = checked,
+				enabled             = enabled,
+				editable            = editable,
+				special_value_input = special_val,
+				allocator           = alloc,
 			}, .None
 		}
 
@@ -389,8 +457,8 @@ wait_for_selector :: proc(
 			cnt, cerr := locator_count(s, locator_str, s.allocator)
 			count := cnt.count
 			locator_count_result_destroy(&cnt)
-			if cerr == .Invalid_Locator {
-				return .Invalid_Locator
+			if cerr == .Invalid_Locator || cerr == .Stale_Ref {
+				return cerr
 			}
 			if cerr == .None && count >= 1 {
 				return .None
@@ -399,8 +467,8 @@ wait_for_selector :: proc(
 			cnt, cerr := locator_count(s, locator_str, s.allocator)
 			count := cnt.count
 			locator_count_result_destroy(&cnt)
-			if cerr == .Invalid_Locator {
-				return .Invalid_Locator
+			if cerr == .Invalid_Locator || cerr == .Stale_Ref {
+				return cerr
 			}
 			if cerr == .None && count == 0 {
 				return .None
@@ -424,9 +492,15 @@ wait_for_selector :: proc(
 		case .Hidden:
 			cnt, cerr := locator_count(s, locator_str, s.allocator)
 			count := cnt.count
+			disambig := cnt.disambiguation
+			if cerr == .None && count > 1 {
+				set_session_error(s, disambig)
+				locator_count_result_destroy(&cnt)
+				return .Ambiguous_Locator
+			}
 			locator_count_result_destroy(&cnt)
-			if cerr == .Invalid_Locator {
-				return .Invalid_Locator
+			if cerr == .Invalid_Locator || cerr == .Stale_Ref {
+				return cerr
 			}
 			if cerr == .None && count == 0 {
 				return .None
@@ -440,6 +514,9 @@ wait_for_selector :: proc(
 			)
 			action_target_destroy(&tgt)
 			release_step_objects(s)
+			if terr == .Ambiguous_Locator || terr == .Invalid_Locator || terr == .Stale_Ref {
+				return terr
+			}
 			if terr == .Not_Visible || terr == .Element_Not_Found {
 				return .None
 			}

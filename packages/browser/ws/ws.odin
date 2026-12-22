@@ -13,6 +13,15 @@ import "core:sync"
 import "core:sys/posix"
 import "core:time"
 
+when ODIN_OS == .Linux {
+	foreign import ws_libc "system:c"
+	@(private = "file")
+	foreign ws_libc {
+		@(link_name = "pipe2")
+		_linux_pipe2 :: proc(fds: ^[2]posix.FD, flags: i32) -> i32 ---
+	}
+}
+
 WS_GUID :: "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME_MESSAGE_BYTES :: 64 * 1024 * 1024 // 64 MiB
 
@@ -72,6 +81,27 @@ header_contains_token :: proc(val: string, token: string) -> bool {
 	return false
 }
 
+@(private = "file")
+create_wake_pipe :: proc() -> (r_fd: posix.FD, w_fd: posix.FD, ok: bool) {
+	when ODIN_OS == .Linux {
+		pipes: [2]posix.FD = {-1, -1}
+		if _linux_pipe2(&pipes, i32(posix.O_CLOEXEC) | i32(posix.O_NONBLOCK)) != 0 {
+			return -1, -1, false
+		}
+		return pipes[0], pipes[1], true
+	} else {
+		pipes: [2]posix.FD = {-1, -1}
+		if posix.pipe(&pipes) != .OK {
+			return -1, -1, false
+		}
+		set_fd_cloexec(pipes[0])
+		set_fd_cloexec(pipes[1])
+		set_fd_nonblock(pipes[0])
+		set_fd_nonblock(pipes[1])
+		return pipes[0], pipes[1], true
+	}
+}
+
 @(require_results)
 connect :: proc(
 	raw_url: string,
@@ -96,27 +126,23 @@ connect :: proc(
 		return nil, dial_err
 	}
 
-	pipes: [2]posix.FD = {-1, -1}
-	if posix.pipe(&pipes) != .OK {
+	wake_r, wake_w, pipe_ok := create_wake_pipe()
+	if !pipe_ok {
 		net.close(sock)
 		return nil, .IO_Error
 	}
-	set_fd_cloexec(pipes[0])
-	set_fd_cloexec(pipes[1])
-	set_fd_nonblock(pipes[0])
-	set_fd_nonblock(pipes[1])
 
 	client, alloc_err := new(Client, allocator)
 	if alloc_err != .None {
-		_ = posix.close(pipes[0])
-		_ = posix.close(pipes[1])
+		_ = posix.close(wake_r)
+		_ = posix.close(wake_w)
 		net.close(sock)
 		return nil, .Alloc_Failed
 	}
 	client.sock = sock
 	client.allocator = allocator
-	client.wake_r = pipes[0]
-	client.wake_w = pipes[1]
+	client.wake_r = wake_r
+	client.wake_w = wake_w
 	client.connected = true
 
 	rx_buf, rx_err := make([dynamic]u8, 8192, allocator)
@@ -151,8 +177,10 @@ connect :: proc(
 	)
 	defer delete(host_hdr, allocator)
 
+	req_prefix := "/" if parsed.prepend_bar else ""
 	req := fmt.aprintf(
-		"GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+		"GET %s%s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
+		req_prefix,
 		parsed.path,
 		host_hdr,
 		sec_key,
@@ -185,7 +213,7 @@ connect :: proc(
 			destroy(client)
 			return nil, poll_err if poll_err != .None else .Timeout
 		}
-		n, recv_err := net.recv_tcp(client.sock, client.rx_buf[client.rx_len:])
+		n, recv_err := recv_tcp_retry_eintr(client.sock, client.rx_buf[client.rx_len:])
 		if recv_err != nil || n <= 0 {
 			destroy(client)
 			return nil, .Handshake_Failed
@@ -197,7 +225,8 @@ connect :: proc(
 	header_text := string(client.rx_buf[:header_end - 4])
 	lines := strings.split(header_text, "\r\n", allocator)
 	defer delete(lines, allocator)
-	if len(lines) == 0 || !strings.has_prefix(lines[0], "HTTP/1.1 101") {
+	if len(lines) == 0 ||
+	   !(lines[0] == "HTTP/1.1 101" || strings.has_prefix(lines[0], "HTTP/1.1 101 ")) {
 		destroy(client)
 		return nil, .Handshake_Failed
 	}
@@ -226,6 +255,10 @@ connect :: proc(
 		return nil, .Handshake_Failed
 	}
 
+	// Clear handshake socket timeouts so steady-state WS reads/writes rely cleanly on poll + deadlines.
+	_ = net.set_option(client.sock, .Receive_Timeout, time.Duration(0))
+	_ = net.set_option(client.sock, .Send_Timeout, time.Duration(0))
+
 	// Preserve any trailing WebSocket frame bytes that arrived in the same packet as 101!
 	client.rx_pos = header_end
 	return client, .None
@@ -247,12 +280,15 @@ close :: proc(c: ^Client) {
 		return
 	}
 	already_closed := sync.atomic_exchange_explicit(&c.closed, true, .Acq_Rel)
-	if !already_closed && c.connected {
-		_ = send_close(c, 1000)
-	}
+	// Signal wake pipe FIRST so any blocked recv() exits immediately in sub-ms.
 	if c.wake_w >= 0 {
 		b: [1]u8 = {'w'}
 		_ = posix.write(c.wake_w, &b[0], 1)
+	}
+	if !already_closed && c.connected {
+		// Short bounded send timeout so a stalled peer can never hang teardown.
+		_ = net.set_option(c.sock, .Send_Timeout, 150 * time.Millisecond)
+		_ = send_close(c, 1000)
 	}
 	if c.connected {
 		_ = net.shutdown(c.sock, .Both)
@@ -294,6 +330,10 @@ send_frame :: proc(c: ^Client, opcode: Opcode, payload: []u8, fin: bool = true) 
 			return .None
 		}
 		c.close_sent = true
+	} else {
+		if c.close_sent || sync.atomic_load_explicit(&c.closed, .Acquire) {
+			return .Closed
+		}
 	}
 
 	header: [14]u8
@@ -342,14 +382,14 @@ send_frame :: proc(c: ^Client, opcode: Opcode, payload: []u8, fin: bool = true) 
 }
 
 send_text :: proc(c: ^Client, text: string) -> WS_Error {
-	if sync.atomic_load_explicit(&c.closed, .Acquire) {
+	if c == nil || sync.atomic_load_explicit(&c.closed, .Acquire) {
 		return .Closed
 	}
 	return send_frame(c, .Text, transmute([]u8)text, true)
 }
 
 send_binary :: proc(c: ^Client, data: []u8) -> WS_Error {
-	if sync.atomic_load_explicit(&c.closed, .Acquire) {
+	if c == nil || sync.atomic_load_explicit(&c.closed, .Acquire) {
 		return .Closed
 	}
 	return send_frame(c, .Binary, data, true)
@@ -381,6 +421,7 @@ read_exact :: proc(
 	dst: []u8,
 	deadline: time.Tick,
 	has_deadline: bool,
+	mid_frame: bool,
 ) -> WS_Error {
 	copied := 0
 	for copied < len(dst) {
@@ -406,13 +447,24 @@ read_exact :: proc(
 			return .Interrupted if !sync.atomic_load_explicit(&c.closed, .Acquire) else .Closed
 		}
 		if poll_err != .None || !ready {
-			return poll_err if poll_err != .None else .Timeout
+			err := poll_err if poll_err != .None else .Timeout
+			// Mid-frame timeout breaks stream alignment; mark client closed to prevent framing corruption.
+			if err == .Timeout && (mid_frame || copied > 0) {
+				sync.atomic_store_explicit(&c.closed, true, .Release)
+			}
+			return err
 		}
 
 		c.rx_pos = 0
 		c.rx_len = 0
-		n, recv_err := net.recv_tcp(c.sock, c.rx_buf[:])
+		n, recv_err := recv_tcp_retry_eintr(c.sock, c.rx_buf[:])
 		if recv_err != nil {
+			if recv_err == .Timeout {
+				if mid_frame || copied > 0 {
+					sync.atomic_store_explicit(&c.closed, true, .Release)
+				}
+				return .Timeout
+			}
 			return .Closed if sync.atomic_load_explicit(&c.closed, .Acquire) else .IO_Error
 		}
 		if n <= 0 {
@@ -432,7 +484,7 @@ recv :: proc(
 	out: ^[dynamic]u8,
 	timeout_ms: int = -1,
 ) -> (Opcode, WS_Error) {
-	if c == nil || !c.connected {
+	if c == nil || !c.connected || sync.atomic_load_explicit(&c.closed, .Acquire) {
 		return .Continuation, .Closed
 	}
 	clear(out)
@@ -448,7 +500,7 @@ recv :: proc(
 
 	for {
 		hdr: [2]u8
-		if err := read_exact(c, hdr[:], deadline, has_deadline); err != .None {
+		if err := read_exact(c, hdr[:], deadline, has_deadline, in_fragment); err != .None {
 			return .Continuation, err
 		}
 
@@ -459,24 +511,26 @@ recv :: proc(
 		len7 := u64(hdr[1] & 0x7F)
 
 		if rsv != 0 || masked {
+			sync.atomic_store_explicit(&c.closed, true, .Release)
 			return .Continuation, .Protocol_Error
 		}
 
 		payload_len := len7
 		if len7 == 126 {
 			ext: [2]u8
-			if err := read_exact(c, ext[:], deadline, has_deadline); err != .None {
+			if err := read_exact(c, ext[:], deadline, has_deadline, true); err != .None {
 				return .Continuation, err
 			}
 			v, _ := endian.get_u16(ext[:], .Big)
 			payload_len = u64(v)
 		} else if len7 == 127 {
 			ext: [8]u8
-			if err := read_exact(c, ext[:], deadline, has_deadline); err != .None {
+			if err := read_exact(c, ext[:], deadline, has_deadline, true); err != .None {
 				return .Continuation, err
 			}
 			v, _ := endian.get_u64(ext[:], .Big)
 			if (v & (u64(1) << 63)) != 0 {
+				sync.atomic_store_explicit(&c.closed, true, .Release)
 				return .Continuation, .Protocol_Error
 			}
 			payload_len = v
@@ -485,11 +539,12 @@ recv :: proc(
 		is_control := (op_raw & 0x08) != 0
 		if is_control {
 			if !fin || payload_len > 125 {
+				sync.atomic_store_explicit(&c.closed, true, .Release)
 				return .Continuation, .Protocol_Error
 			}
 			ctrl: [125]u8
 			if payload_len > 0 {
-				if err := read_exact(c, ctrl[:int(payload_len)], deadline, has_deadline); err != .None {
+				if err := read_exact(c, ctrl[:int(payload_len)], deadline, has_deadline, true); err != .None {
 					return .Continuation, err
 				}
 			}
@@ -501,12 +556,18 @@ recv :: proc(
 			case .Pong:
 				continue
 			case .Close:
+				if payload_len == 1 {
+					sync.atomic_store_explicit(&c.closed, true, .Release)
+					return .Close, .Protocol_Error
+				}
 				_ = send_close(c, 1000)
 				sync.atomic_store_explicit(&c.closed, true, .Release)
 				return .Close, .Closed
 			case .Continuation, .Text, .Binary:
+				sync.atomic_store_explicit(&c.closed, true, .Release)
 				return .Continuation, .Protocol_Error
 			}
+			sync.atomic_store_explicit(&c.closed, true, .Release)
 			return .Continuation, .Protocol_Error
 		}
 
@@ -514,16 +575,19 @@ recv :: proc(
 		op := Opcode(op_raw)
 		if !in_fragment {
 			if op != .Text && op != .Binary {
+				sync.atomic_store_explicit(&c.closed, true, .Release)
 				return .Continuation, .Protocol_Error
 			}
 			msg_opcode = op
 		} else {
 			if op != .Continuation {
+				sync.atomic_store_explicit(&c.closed, true, .Release)
 				return .Continuation, .Protocol_Error
 			}
 		}
 
-		if u64(len(out)) + payload_len > u64(MAX_FRAME_MESSAGE_BYTES) {
+		if payload_len > u64(MAX_FRAME_MESSAGE_BYTES - len(out)) {
+			sync.atomic_store_explicit(&c.closed, true, .Release)
 			return .Continuation, .Payload_Too_Large
 		}
 
@@ -533,7 +597,7 @@ recv :: proc(
 			return .Continuation, .Alloc_Failed
 		}
 		if payload_len > 0 {
-			if err := read_exact(c, out[old_len:new_len], deadline, has_deadline); err != .None {
+			if err := read_exact(c, out[old_len:new_len], deadline, has_deadline, true); err != .None {
 				return .Continuation, err
 			}
 		}

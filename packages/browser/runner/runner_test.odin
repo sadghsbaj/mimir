@@ -12,6 +12,8 @@ import "core:thread"
 import "mimir:arena"
 import "mimir:source"
 import json "../../json"
+import cdp "mimir_browser:cdp"
+import driver "mimir_browser:driver"
 import bproc "mimir_browser:proc"
 
 @(test)
@@ -21,6 +23,8 @@ name = "checkout-flow"
 base_url = "http://127.0.0.1:5173"
 viewport = "laptop"
 timeout_ms = 8000
+fail_on_console_error = true
+fail_on_network_error = true
 
 [[steps]]
 action = "goto"
@@ -47,6 +51,21 @@ action = "expect"
 selector = 'testid=status'
 assert = "text_contains"
 text = "confirmed"
+not = false
+
+[[steps]]
+action = "expect"
+selector = '#badge'
+attribute = "data-state"
+value = "ready"
+
+[[steps]]
+action = "expect"
+assert = "console_clean"
+
+[[steps]]
+action = "expect"
+assert = "network_ok"
 
 [[steps]]
 action = "screenshot"
@@ -58,34 +77,89 @@ out = "done.png"
 	testing.expect_value(t, err, Runner_Error.None)
 	testing.expect_value(t, sc.name, "checkout-flow")
 	testing.expect_value(t, sc.viewport, "laptop")
-	testing.expect_value(t, len(sc.steps), 6)
+	testing.expect(t, sc.fail_on_console_error)
+	testing.expect(t, sc.fail_on_network_error)
+	testing.expect_value(t, len(sc.steps), 9)
 	testing.expect_value(t, sc.steps[0].kind, Step_Kind.Goto)
 	testing.expect_value(t, sc.steps[1].kind, Step_Kind.Mock)
 	testing.expect_value(t, sc.steps[4].expect_kind, Expect_Kind.Text_Contains)
+	testing.expect_value(t, sc.steps[5].expect_kind, Expect_Kind.Attr)
+	testing.expect_value(t, sc.steps[5].attr, "data-state")
+	testing.expect_value(t, sc.steps[6].expect_kind, Expect_Kind.Console_Clean)
+	testing.expect_value(t, sc.steps[7].expect_kind, Expect_Kind.Network_Ok)
 
-	// Inline --steps JSON array form.
+	// Inline --steps JSON array form including JSON object & array `body_json` + `not` alias!
 	json_inline := `[
 		{"action":"goto","url":"http://127.0.0.1:3000/"},
+		{"action":"mock","url":"*/api/items","body_json":{"items":[1,2]}},
 		{"action":"press","key":"Control+a"},
 		{"action":"upload","selector":"#file","files":["a.txt"]},
+		{"action":"expect","selector":"#banner","assert":"visible","not":true},
 		{"action":"eval","expr":"1+1"}
 	]`
 	sc2, msg2, err2 := parse_scenario_json(json_inline, context.allocator)
 	defer scenario_destroy(&sc2)
 	defer delete(msg2, context.allocator)
 	testing.expect_value(t, err2, Runner_Error.None)
-	testing.expect_value(t, len(sc2.steps), 4)
-	testing.expect_value(t, sc2.steps[2].kind, Step_Kind.Upload)
-	testing.expect_value(t, len(sc2.steps[2].files), 1)
+	testing.expect_value(t, len(sc2.steps), 6)
+	testing.expect_value(t, sc2.steps[1].body_json, `{"items":[1,2]}`)
+	testing.expect_value(t, sc2.steps[3].kind, Step_Kind.Upload)
+	testing.expect_value(t, len(sc2.steps[3].files), 1)
+	testing.expect(t, sc2.steps[4].negate)
 
-	// Invalid action and missing required fields rejected cleanly.
+	// Invalid action and missing required fields rejected cleanly with X9473.
 	_, bad_msg1, bad_err1 := parse_scenario_json(`[{"action":"teleport"}]`, context.allocator)
 	defer delete(bad_msg1, context.allocator)
 	testing.expect_value(t, bad_err1, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(bad_msg1, DIAG_X_DSL_VALIDATION))
 
 	_, bad_msg2, bad_err2 := parse_scenario_json(`[{"action":"click"}]`, context.allocator)
 	defer delete(bad_msg2, context.allocator)
 	testing.expect_value(t, bad_err2, Runner_Error.Validation_Error)
+
+	// B-P0-12: Unknown keys rejected with X9471 (both TOML and JSON)!
+	_, unk_msg1, unk_err1 := parse_scenario_json(`[{"action":"click","selector":"#a","timeout":5000}]`, context.allocator)
+	defer delete(unk_msg1, context.allocator)
+	testing.expect_value(t, unk_err1, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(unk_msg1, DIAG_X_DSL_UNKNOWN_KEY))
+
+	_, unk_msg2, unk_err2 := parse_scenario_toml("unknown_root = true\n[[steps]]\naction = \"reload\"\n", context.allocator)
+	defer delete(unk_msg2, context.allocator)
+	testing.expect_value(t, unk_err2, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(unk_msg2, DIAG_X_DSL_UNKNOWN_KEY))
+
+	// B-P0-12: Wrong field types rejected with X9472!
+	_, typ_msg1, typ_err1 := parse_scenario_json(`[{"action":"fill","selector":"#a","value":123}]`, context.allocator)
+	defer delete(typ_msg1, context.allocator)
+	testing.expect_value(t, typ_err1, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(typ_msg1, DIAG_X_DSL_TYPE_MISMATCH))
+
+	_, typ_msg2, typ_err2 := parse_scenario_toml("[[steps]]\naction = \"mock\"\nurl = \"*/a\"\nheaders = { X-Num = 42 }\n", context.allocator)
+	defer delete(typ_msg2, context.allocator)
+	testing.expect_value(t, typ_err2, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(typ_msg2, DIAG_X_DSL_TYPE_MISMATCH))
+
+	// B-P1-10: Invalid wait.state & missing expect required fields rejected with X9473!
+	_, ws_msg, ws_err := parse_scenario_json(`[{"action":"wait","selector":"#a","state":"bogus"}]`, context.allocator)
+	defer delete(ws_msg, context.allocator)
+	testing.expect_value(t, ws_err, Runner_Error.Validation_Error)
+
+	_, exp_msg, exp_err := parse_scenario_json(`[{"action":"expect","assert":"visible"}]`, context.allocator)
+	defer delete(exp_msg, context.allocator)
+	testing.expect_value(t, exp_err, Runner_Error.Validation_Error)
+
+	// B-P1-10: RFC 3986 origin/path resolution in resolve_url!
+	u1 := resolve_url("http://127.0.0.1:5173/app/page", "/login", context.allocator)
+	defer delete(u1, context.allocator)
+	testing.expect_value(t, u1, "http://127.0.0.1:5173/login")
+
+	u2 := resolve_url("http://127.0.0.1:5173/app/page", "sub", context.allocator)
+	defer delete(u2, context.allocator)
+	testing.expect_value(t, u2, "http://127.0.0.1:5173/app/sub")
+
+	u3 := resolve_url("http://127.0.0.1:5173", "login", context.allocator)
+	defer delete(u3, context.allocator)
+	testing.expect_value(t, u3, "http://127.0.0.1:5173/login")
 }
 
 @(test)
@@ -116,7 +190,6 @@ test_artifact_path_confinement_and_pruning :: proc(t: ^testing.T) {
 
 	pruned := prune_old_runs(runs_root, 20, context.allocator)
 	testing.expect_value(t, pruned, 5)
-	// Oldest (0001..0005) gone; newest (0025) retained.
 	old1, _ := filepath.join({runs_root, "20260101-0001"}, context.allocator)
 	defer delete(old1, context.allocator)
 	new25, _ := filepath.join({runs_root, "20260101-0025"}, context.allocator)
@@ -136,11 +209,17 @@ test_artifact_path_confinement_and_pruning :: proc(t: ^testing.T) {
 	_, esc2 := resolve_artifact_path(new25, "/tmp/abs.png", "def.png", context.allocator)
 	testing.expect_value(t, esc2, Runner_Error.Path_Escape)
 
-	// create_run_dir creates .gitignore with "*\n".
-	rid, rdir, cerr := create_run_dir("", root, 20, context.allocator)
+	// B-P0-8: Even with `max_runs = 1` AND a future-sorted sibling dir, create_run_dir NEVER prunes the active run dir!
+	future_dir, _ := filepath.join({runs_root, "9999999999999-future"}, context.allocator)
+	defer delete(future_dir, context.allocator)
+	_ = os.make_directory_all(future_dir, os.perm(0o755))
+
+	rid, rdir, cerr := create_run_dir("", root, 1, context.allocator)
 	testing.expect_value(t, cerr, Runner_Error.None)
 	defer delete(rid, context.allocator)
 	defer delete(rdir, context.allocator)
+	testing.expect(t, os.is_directory(rdir))
+
 	gi_path, _ := filepath.join({root, ".gitignore"}, context.allocator)
 	defer delete(gi_path, context.allocator)
 	gi_bytes, gerr := os.read_entire_file(gi_path, context.allocator)
@@ -152,17 +231,20 @@ test_artifact_path_confinement_and_pruning :: proc(t: ^testing.T) {
 @(test)
 test_reporters_strict_rfc8259_jsonl :: proc(t: ^testing.T) {
 	steps := [?]Step_Result{
-		{index = 0, action = "goto", ok = true, duration_ms = 12.5},
+		{index = 0, action = "eval", ok = true, duration_ms = 12.5, output = "42"},
 		{
 			index              = 1,
 			action             = "expect",
 			ok                 = false,
 			duration_ms        = 105.2,
-			error_code         = "Timeout",
+			error_code         = DIAG_X_EXPECT_FAILED,
 			error_msg          = "expected \"hello\"\nnot found",
 			failure_screenshot = "/tmp/fail.png",
 			failure_snapshot   = "document \"Demo\"\n  button \"Go\" @e1\n",
 		},
+	}
+	exs := [?]cdp.Exception_Entry{
+		{text = "ReferenceError: boom", url = "http://127.0.0.1/app.js", line = 12, column = 7},
 	}
 	rr := Run_Result{
 		scenario_name = "demo \"quoted\"",
@@ -174,15 +256,19 @@ test_reporters_strict_rfc8259_jsonl :: proc(t: ^testing.T) {
 		failed_step   = 1,
 		duration_ms   = 117.7,
 		steps         = steps[:],
+		exceptions    = exs[:],
 	}
 
 	txt := format_report_text(&rr, context.allocator)
 	defer delete(txt, context.allocator)
 	testing.expect(t, strings.contains(txt, "FAIL scenario="))
+	testing.expect(t, strings.contains(txt, "output=42"))
+	testing.expect(t, strings.contains(txt, "code=X9474"))
 	testing.expect(t, strings.contains(txt, "failure_screenshot=/tmp/fail.png"))
 
 	jsonl := format_report_jsonl(&rr, context.allocator)
 	defer delete(jsonl, context.allocator)
+	testing.expect(t, strings.contains(jsonl, `"column":7`))
 
 	lines := strings.split(strings.trim_space(jsonl), "\n", context.allocator)
 	defer delete(lines, context.allocator)
@@ -202,7 +288,7 @@ test_reporters_strict_rfc8259_jsonl :: proc(t: ^testing.T) {
 }
 
 // =============================================================================
-// LIVE CHROME RUNNER E2E TEST (pass scenario + failure auto-artifacts)
+// LIVE CHROME RUNNER E2E TEST (pass, failure artifacts, negate/Hidden, console/network errors)
 // =============================================================================
 
 @(private = "file")
@@ -213,14 +299,21 @@ RUNNER_TEST_HTML :: `<!doctype html>
   <h1>Runner Test</h1>
   <input id="name" placeholder="Your name" />
   <button id="go" onclick="submitName()">Greet</button>
+  <button id="netfail" onclick="triggerNetFail()">Fail 500</button>
   <div id="out" data-testid="out">ready</div>
   <script>
+    window.__readyFlag = false;
+    setTimeout(function() { window.__readyFlag = true; }, 120);
     function submitName() {
       var v = document.getElementById("name").value;
       console.error("intentional-console-marker");
       setTimeout(function() {
         document.getElementById("out").textContent = "Hello, " + v + "!";
       }, 100);
+    }
+    async function triggerNetFail() {
+      await fetch("/fail-500");
+      document.getElementById("out").textContent = "fetched-500";
     }
   </script>
 </body>
@@ -242,15 +335,21 @@ runner_http_proc :: proc(t: ^thread.Thread) {
 			break
 		}
 		buf: [1024]u8
-		_, _ = net.recv_tcp(sock, buf[:])
-		hdr := fmt.aprintf(
-			"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-			len(RUNNER_TEST_HTML),
-			allocator = context.allocator,
-		)
-		_, _ = net.send_tcp(sock, transmute([]u8)hdr)
-		_, _ = net.send_tcp(sock, transmute([]u8)string(RUNNER_TEST_HTML))
-		delete(hdr, context.allocator)
+		n, _ := net.recv_tcp(sock, buf[:])
+		req := string(buf[:max(0, n)])
+		if strings.has_prefix(req, "GET /fail-500") {
+			resp := "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom"
+			_, _ = net.send_tcp(sock, transmute([]u8)resp)
+		} else {
+			hdr := fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+				len(RUNNER_TEST_HTML),
+				allocator = context.allocator,
+			)
+			_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+			_, _ = net.send_tcp(sock, transmute([]u8)string(RUNNER_TEST_HTML))
+			delete(hdr, context.allocator)
+		}
 		net.close(sock)
 	}
 }
@@ -298,13 +397,31 @@ test_live_runner_scenario_pass_and_failure_artifacts :: proc(t: ^testing.T) {
 	base_url := fmt.aprintf("http://127.0.0.1:%d", srv.port, allocator = context.allocator)
 	defer delete(base_url, context.allocator)
 
-	// 1. Passing TOML scenario with auto-retrying expect + screenshot + snapshot + eval.
+	// Share one Chrome browser across all sub-scenarios (isolated BrowserContext per scenario!).
+	br, launch_detail, berr := driver.browser_launch(
+		bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto},
+		context.allocator,
+	)
+	delete(launch_detail, context.allocator)
+	testing.expect_value(t, berr, driver.Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	defer driver.browser_close(br)
+
+	// 1. Passing TOML scenario with Eval_Truthy polling (proves zero leak B-P0-5!) + screenshot + snapshot.
 	pass_toml := `
 name = "runner-live-pass"
 
 [[steps]]
 action = "goto"
 url = "/"
+
+[[steps]]
+action = "expect"
+assert = "truthy"
+expr = "window.__readyFlag === true"
+timeout_ms = 2000
 
 [[steps]]
 action = "fill"
@@ -340,17 +457,117 @@ out = "final.png"
 		Run_Options{
 			artifacts_root_override = art_root,
 			base_url_override       = base_url,
-			browser_opts            = bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto},
+			existing_browser        = br,
 		},
 		context.allocator,
 	)
 	defer run_result_destroy(&res_pass)
 	testing.expect_value(t, rerr, Runner_Error.None)
 	testing.expect(t, res_pass.passed)
-	testing.expect_value(t, res_pass.passed_steps, 6)
-	testing.expect(t, os.is_file(res_pass.steps[5].artifact_path))
+	testing.expect_value(t, res_pass.passed_steps, 7)
+	testing.expect(t, os.is_file(res_pass.steps[6].artifact_path))
 
-	// 2. Failing scenario automatically emits failure screenshot + A11y snapshot + console tail!
+	// 2. B-P0-7: `negate = true` on invalid/ambiguous locator MUST NOT flip to true!
+	neg_amb_json := `[
+		{"action":"goto","url":"/"},
+		{"action":"expect","selector":"role=button","assert":"visible","negate":true,"timeout_ms":500}
+	]`
+	sc_neg, msg_neg, err_neg := parse_scenario_json(neg_amb_json, context.allocator)
+	defer scenario_destroy(&sc_neg)
+	defer delete(msg_neg, context.allocator)
+	testing.expect_value(t, err_neg, Runner_Error.None)
+	res_neg, rerr_neg := run_scenario(
+		&sc_neg,
+		Run_Options{artifacts_root_override = art_root, base_url_override = base_url, existing_browser = br},
+		context.allocator,
+	)
+	defer run_result_destroy(&res_neg)
+	testing.expect_value(t, rerr_neg, Runner_Error.Step_Failed)
+	testing.expect(t, !res_neg.passed)
+	testing.expect_value(t, res_neg.steps[1].error_code, driver.DIAG_X_AMBIGUOUS_LOCATOR)
+
+	// 3. B-P0-7: `assert = "hidden"` on ambiguous locator MUST fail with X9455 (NEVER pass as hidden)!
+	hid_amb_json := `[
+		{"action":"goto","url":"/"},
+		{"action":"expect","selector":"role=button","assert":"hidden","timeout_ms":500}
+	]`
+	sc_hid, msg_hid, err_hid := parse_scenario_json(hid_amb_json, context.allocator)
+	defer scenario_destroy(&sc_hid)
+	defer delete(msg_hid, context.allocator)
+	testing.expect_value(t, err_hid, Runner_Error.None)
+	res_hid, rerr_hid := run_scenario(
+		&sc_hid,
+		Run_Options{artifacts_root_override = art_root, base_url_override = base_url, existing_browser = br},
+		context.allocator,
+	)
+	defer run_result_destroy(&res_hid)
+	testing.expect_value(t, rerr_hid, Runner_Error.Step_Failed)
+	testing.expect(t, !res_hid.passed)
+	testing.expect_value(t, res_hid.steps[1].error_code, driver.DIAG_X_AMBIGUOUS_LOCATOR)
+
+	// 4. B-P0-12: `fail_on_console_error` fails an otherwise-passing scenario with X9475!
+	con_toml := `
+name = "console-fail-gate"
+fail_on_console_error = true
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Greet"]'
+
+[[steps]]
+action = "wait"
+text = "Hello,"
+`
+	sc_con, msg_con, err_con := parse_scenario_toml(con_toml, context.allocator)
+	defer scenario_destroy(&sc_con)
+	defer delete(msg_con, context.allocator)
+	testing.expect_value(t, err_con, Runner_Error.None)
+	res_con, rerr_con := run_scenario(
+		&sc_con,
+		Run_Options{artifacts_root_override = art_root, base_url_override = base_url, existing_browser = br},
+		context.allocator,
+	)
+	defer run_result_destroy(&res_con)
+	testing.expect_value(t, rerr_con, Runner_Error.Step_Failed)
+	testing.expect(t, !res_con.passed)
+	testing.expect_value(t, res_con.error_code, DIAG_X_CONSOLE_ERROR)
+
+	// 5. B-P0-12: `fail_on_network_error` fails an otherwise-passing scenario on HTTP 500 with X9476!
+	net_toml := `
+name = "network-fail-gate"
+fail_on_network_error = true
+
+[[steps]]
+action = "goto"
+url = "/"
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Fail 500"]'
+
+[[steps]]
+action = "wait"
+text = "fetched-500"
+`
+	sc_net, msg_net, err_net := parse_scenario_toml(net_toml, context.allocator)
+	defer scenario_destroy(&sc_net)
+	defer delete(msg_net, context.allocator)
+	testing.expect_value(t, err_net, Runner_Error.None)
+	res_net, rerr_net := run_scenario(
+		&sc_net,
+		Run_Options{artifacts_root_override = art_root, base_url_override = base_url, existing_browser = br},
+		context.allocator,
+	)
+	defer run_result_destroy(&res_net)
+	testing.expect_value(t, rerr_net, Runner_Error.Step_Failed)
+	testing.expect(t, !res_net.passed)
+	testing.expect_value(t, res_net.error_code, DIAG_X_NETWORK_ERROR)
+
+	// 6. Failing step emits X9474 + failure screenshot + A11y snapshot + console tail + strict JSONL!
 	fail_json := `[
 		{"action":"goto","url":"/"},
 		{"action":"click","selector":"role=button[name=\"Greet\"]"},
@@ -366,7 +583,7 @@ out = "final.png"
 		Run_Options{
 			artifacts_root_override = art_root,
 			base_url_override       = base_url,
-			browser_opts            = bproc.Chrome_Options{browser_path = disc.path, sandbox = .Auto},
+			existing_browser        = br,
 		},
 		context.allocator,
 	)
@@ -374,9 +591,9 @@ out = "final.png"
 	testing.expect_value(t, rerr2, Runner_Error.Step_Failed)
 	testing.expect(t, !res_fail.passed)
 	testing.expect_value(t, res_fail.failed_step, 2)
+	testing.expect_value(t, res_fail.steps[2].error_code, DIAG_X_EXPECT_FAILED)
 	testing.expect(t, os.is_file(res_fail.steps[2].failure_screenshot))
 	testing.expect(t, len(res_fail.steps[2].failure_snapshot) > 0)
-	// Verify console error tail captured "intentional-console-marker".
 	saw_console := false
 	for ce in res_fail.console_tail {
 		if strings.contains(ce.text, "intentional-console-marker") {
@@ -385,7 +602,6 @@ out = "final.png"
 	}
 	testing.expect(t, saw_console)
 
-	// Verify emitted JSONL is 100% strict RFC 8259.
 	jsonl := format_report_jsonl(&res_fail, context.allocator)
 	defer delete(jsonl, context.allocator)
 	jlines := strings.split(strings.trim_space(jsonl), "\n", context.allocator)

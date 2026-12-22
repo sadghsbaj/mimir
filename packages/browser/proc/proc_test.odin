@@ -40,6 +40,10 @@ test_devtools_ws_url_parser :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	testing.expect_value(t, url, "ws://127.0.0.1:41234/devtools/browser/abc-123-def")
 
+	// Incomplete line without \r or \n MUST NOT match (A-P0-8 mid-line split protection)!
+	_, partial := parse_devtools_ws_url("DevTools listening on ws://127.0.0.1:41234/devtools/browser/abc")
+	testing.expect(t, !partial)
+
 	// Non-loopback must be rejected.
 	_, bad_host := parse_devtools_ws_url("DevTools listening on ws://10.0.0.5:9222/devtools/browser/abc\n")
 	testing.expect(t, !bad_host)
@@ -47,6 +51,11 @@ test_devtools_ws_url_parser :: proc(t: ^testing.T) {
 	// Incomplete line without /devtools/browser/ must be rejected.
 	_, bad_path := parse_devtools_ws_url("DevTools listening on ws://127.0.0.1:9222/other\n")
 	testing.expect(t, !bad_path)
+
+	// A-P0-5: pgid <= 1 and pid <= 1 with destructive signals MUST be refused.
+	testing.expect(t, !signal_process_group(1, .Kill))
+	testing.expect(t, !signal_process_group(0, .Term))
+	testing.expect(t, !signal_pid(1, .Kill))
 }
 
 @(test)
@@ -115,7 +124,7 @@ test_spawn_exec_failure_and_pgid_zombie_reap :: proc(t: ^testing.T) {
 	testing.expect_value(t, child.pgid, child.pid)
 	testing.expect(t, is_pid_alive(child.pid))
 
-	terminate_child_pgid(&child, 500)
+	terminate_child_pgid(&child, 500, context.allocator)
 	close_fd(child.stderr_fd)
 	testing.expect(t, !child.alive)
 	testing.expect(t, !is_pid_alive(child.pid))

@@ -291,6 +291,32 @@ test_url_loopback_validation :: proc(t: ^testing.T) {
 
 	_, err5 := parse_url("wss://127.0.0.1:9222/")
 	testing.expect_value(t, err5, WS_Error.Invalid_URL)
+
+	// A-P0-1: CRLF / control-char injection rejected; fragments stripped; query-only prepends `/`.
+	_, err_crlf := parse_url("http://127.0.0.1:8080/ok\r\nX-Injected: yes")
+	testing.expect_value(t, err_crlf, WS_Error.Invalid_URL)
+	_, err_space := parse_url("http://127.0.0.1:8080/a b")
+	testing.expect_value(t, err_space, WS_Error.Invalid_URL)
+
+	u_frag, err_frag := parse_url("http://127.0.0.1:8080/path?q=1#frag")
+	testing.expect_value(t, err_frag, WS_Error.None)
+	testing.expect_value(t, u_frag.path, "/path?q=1")
+
+	u_q, err_q := parse_url("http://127.0.0.1:8080?x=1")
+	testing.expect_value(t, err_q, WS_Error.None)
+	testing.expect_value(t, u_q.path, "?x=1")
+	testing.expect(t, u_q.prepend_bar)
+
+	// A-P0-2 & A-P1-9: strict hex/dec parser rejects signs, underscores, and overflows.
+	_, bad_hex1 := parse_strict_hex_int("-1", MAX_HTTP_BODY_BYTES)
+	testing.expect(t, !bad_hex1)
+	_, bad_hex2 := parse_strict_hex_int("1_0", MAX_HTTP_BODY_BYTES)
+	testing.expect(t, !bad_hex2)
+	_, bad_hex3 := parse_strict_hex_int("ffffffffffffffff", MAX_HTTP_BODY_BYTES)
+	testing.expect(t, !bad_hex3)
+	hv, good_hex := parse_strict_hex_int("1aF", MAX_HTTP_BODY_BYTES)
+	testing.expect(t, good_hex)
+	testing.expect_value(t, hv, 0x1af)
 }
 
 @(test)

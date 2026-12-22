@@ -4,27 +4,53 @@ package browser_driver
 // Anonymous JS IIFEs executed via Runtime.evaluate / Runtime.callFunctionOn.
 // All dynamic locator parameters are passed strictly as JSON values (zero JS string injection).
 
-// Query all matching elements for a parsed locator chain, piercing open Shadow DOM.
+// Query all matching elements for a parsed locator chain, piercing nested open Shadow DOM
+// and same-origin iframes.
 // Invoked as: (<JS_LOCATOR_RESOLVE_FN>)(<locator_json>, <return_element_bool>)
-// When return_element == false: returns JSON summary { count, candidates: [...] }.
+// When return_element == false: returns { count, candidates: [...], invalid_css?: string }.
 // When return_element == true: returns the single matched DOM Element (or null if count != 1).
 JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 	function norm(s) {
 		return String(s == null ? "" : s).replace(/\s+/g, " ").trim();
 	}
-	function collectAll(root, out) {
+	var SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, HEAD: 1, TITLE: 1 };
+	function isSubtreeExcluded(el) {
+		if (!el || el.nodeType !== 1) return false;
+		if (SKIP_TAGS[el.tagName]) return true;
+		if (el.hidden) return true;
+		if (el.getAttribute && el.getAttribute("aria-hidden") === "true") return true;
+		var win = el.ownerDocument && el.ownerDocument.defaultView;
+		if (win && win.getComputedStyle) {
+			var cs = win.getComputedStyle(el);
+			if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) {
+				return true;
+			}
+		}
+		return false;
+	}
+	function collectAll(root, out, skipHidden) {
 		if (!root) return;
 		var stack = [root];
 		while (stack.length > 0) {
 			var cur = stack.pop();
+			if (cur !== root && cur.nodeType === 1) {
+				if (skipHidden && isSubtreeExcluded(cur)) continue;
+				out.push(cur);
+			}
+			// Traverse same-origin iframe documents cleanly (including when root itself is an <iframe>).
+			if (cur.tagName === "IFRAME") {
+				try {
+					if (cur.contentDocument && cur.contentDocument.documentElement) {
+						stack.push(cur.contentDocument);
+					}
+				} catch (e) {}
+			}
+			if (cur.shadowRoot) {
+				stack.push(cur.shadowRoot);
+			}
 			var children = cur.children || [];
 			for (var i = children.length - 1; i >= 0; i--) {
-				var el = children[i];
-				if (el.shadowRoot) stack.push(el.shadowRoot);
-				stack.push(el);
-			}
-			if (cur !== root && cur.nodeType === 1) {
-				out.push(cur);
+				stack.push(children[i]);
 			}
 		}
 	}
@@ -53,7 +79,9 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 		if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") return "heading";
 		if (tag === "input") {
 			var t = (el.getAttribute("type") || "text").toLowerCase();
-			if (t === "button" || t === "submit" || t === "reset") return "button";
+			if (t === "hidden" || t === "file" || t === "color" || t === "date" ||
+			    t === "time" || t === "datetime-local" || t === "month" || t === "week") return "";
+			if (t === "button" || t === "submit" || t === "reset" || t === "image") return "button";
 			if (t === "checkbox") return "checkbox";
 			if (t === "radio") return "radio";
 			if (t === "search") return "searchbox";
@@ -78,25 +106,44 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 		return tag === "input" || tag === "textarea" || tag === "select" || tag === "button" ||
 			tag === "meter" || tag === "output" || tag === "progress" || Boolean(el.isContentEditable);
 	}
+	function labelNodeText(lbl) {
+		if (!lbl) return "";
+		// Exclude embedded <select> option text inside wrapping <label> elements.
+		var parts = [];
+		for (var i = 0; i < lbl.childNodes.length; i++) {
+			var n = lbl.childNodes[i];
+			if (n.nodeType === 3) {
+				var t = norm(n.textContent);
+				if (t) parts.push(t);
+			} else if (n.nodeType === 1) {
+				var tg = (n.tagName || "").toLowerCase();
+				if (tg !== "select" && tg !== "input" && tg !== "textarea" && tg !== "option") {
+					var et = norm(n.innerText || n.textContent);
+					if (et) parts.push(et);
+				}
+			}
+		}
+		return norm(parts.join(" "));
+	}
 	function labelTextFor(el) {
 		if (!isLabelableControl(el)) return "";
 		if (el.labels && el.labels.length > 0) {
 			var parts = [];
 			for (var i = 0; i < el.labels.length; i++) {
-				var t = norm(el.labels[i].innerText || el.labels[i].textContent);
+				var t = labelNodeText(el.labels[i]);
 				if (t) parts.push(t);
 			}
 			if (parts.length > 0) return parts.join(" ");
 		}
 		if (el.id) {
-			var root = el.getRootNode ? el.getRootNode() : document;
+			var root = el.getRootNode ? el.getRootNode() : el.ownerDocument;
 			if (root && root.querySelector) {
 				var lbl = root.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-				if (lbl) return norm(lbl.innerText || lbl.textContent);
+				if (lbl) return labelNodeText(lbl);
 			}
 		}
 		var parent = el.parentElement && el.parentElement.closest && el.parentElement.closest("label");
-		if (parent) return norm(parent.innerText || parent.textContent);
+		if (parent) return labelNodeText(parent);
 		return "";
 	}
 	function accessibleName(el) {
@@ -104,11 +151,12 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 		if (ariaLabel) return norm(ariaLabel);
 		var labelledBy = el.getAttribute && el.getAttribute("aria-labelledby");
 		if (labelledBy) {
-			var root = el.getRootNode ? el.getRootNode() : document;
+			var root = el.getRootNode ? el.getRootNode() : el.ownerDocument;
+			var doc = el.ownerDocument || document;
 			var ids = labelledBy.trim().split(/\s+/);
 			var parts = [];
 			for (var i = 0; i < ids.length; i++) {
-				var ref = root.getElementById ? root.getElementById(ids[i]) : document.getElementById(ids[i]);
+				var ref = (root && root.getElementById) ? root.getElementById(ids[i]) : doc.getElementById(ids[i]);
 				if (ref) parts.push(norm(ref.innerText || ref.textContent));
 			}
 			if (parts.length > 0) return parts.join(" ");
@@ -123,8 +171,13 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 			var t = (el.getAttribute("type") || "text").toLowerCase();
 			if ((t === "button" || t === "submit" || t === "reset") && el.value) return norm(el.value);
 			if (ph) return norm(ph);
+			return "";
 		}
-		if (tag === "textarea" && ph) return norm(ph);
+		if (tag === "textarea") return ph ? norm(ph) : "";
+		if (tag === "select") {
+			var title0 = el.getAttribute && el.getAttribute("title");
+			return title0 ? norm(title0) : "";
+		}
 		var txt = norm(el.innerText || el.textContent);
 		if (txt) return txt;
 		var title = el.getAttribute && el.getAttribute("title");
@@ -134,10 +187,18 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 	function matchName(actual, expected, exact, substr) {
 		var a = norm(actual);
 		var e = norm(expected);
+		if (exact) {
+			return substr ? (a.indexOf(e) >= 0) : (a === e);
+		}
 		if (substr) return a.toLowerCase().indexOf(e.toLowerCase()) >= 0;
-		if (exact) return a === e;
 		return a.toLowerCase() === e.toLowerCase();
 	}
+	function isElDisabled(el) {
+		return Boolean(el.disabled ||
+			(el.getAttribute && el.getAttribute("aria-disabled") === "true") ||
+			(el.closest && el.closest("fieldset[disabled]")));
+	}
+	var cssError = "";
 	function querySegment(roots, seg) {
 		if (seg.kind === "first") return roots.length > 0 ? [roots[0]] : [];
 		if (seg.kind === "last") return roots.length > 0 ? [roots[roots.length - 1]] : [];
@@ -149,16 +210,22 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 		var seen = new Set();
 		for (var r = 0; r < roots.length; r++) {
 			var root = roots[r];
-			var pool = [];
 			if (seg.kind === "css") {
 				var qRoots = [root];
 				if (root.shadowRoot) qRoots.push(root.shadowRoot);
+				if (root.tagName === "IFRAME") {
+					try { if (root.contentDocument) qRoots.push(root.contentDocument); } catch (e) {}
+				}
 				var allEls = [];
-				collectAll(root, allEls);
+				collectAll(root, allEls, false);
 				for (var j = 0; j < allEls.length; j++) {
 					if (allEls[j].shadowRoot) qRoots.push(allEls[j].shadowRoot);
+					if (allEls[j].tagName === "IFRAME") {
+						try { if (allEls[j].contentDocument) qRoots.push(allEls[j].contentDocument); } catch (e) {}
+					}
 				}
 				for (var q = 0; q < qRoots.length; q++) {
+					if (!qRoots[q] || !qRoots[q].querySelectorAll) continue;
 					try {
 						var found = qRoots[q].querySelectorAll(seg.value);
 						for (var k = 0; k < found.length; k++) {
@@ -167,12 +234,18 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 								out.push(found[k]);
 							}
 						}
-					} catch (e) {}
+					} catch (e) {
+						if (e && e.name === "SyntaxError") {
+							cssError = String(e.message || "invalid CSS selector");
+							return [];
+						}
+					}
 				}
 				continue;
 			}
-			if (root.shadowRoot) collectAll(root.shadowRoot, pool);
-			collectAll(root, pool);
+			var pool = [];
+			var skipHidden = (seg.kind === "text" || seg.kind === "role");
+			collectAll(root, pool, skipHidden);
 			for (var i = 0; i < pool.length; i++) {
 				var el = pool[i];
 				if (seen.has(el)) continue;
@@ -188,9 +261,9 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 				} else if (seg.kind === "text") {
 					var elTxt = norm(el.innerText || el.textContent);
 					if (elTxt.length > 0 && matchName(elTxt, seg.value, seg.exact, !seg.exact)) {
-						// Prefer deepest matching element (exclude ancestor if a child also matches).
 						var childMatches = false;
 						for (var c = 0; c < el.children.length; c++) {
+							if (isSubtreeExcluded(el.children[c])) continue;
 							var ct = norm(el.children[c].innerText || el.children[c].textContent);
 							if (ct.length > 0 && matchName(ct, seg.value, seg.exact, !seg.exact)) {
 								childMatches = true;
@@ -211,8 +284,7 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 							ok = chk === seg.checked;
 						}
 						if (ok && seg.has_disabled) {
-							var dis = Boolean(el.disabled || el.getAttribute("aria-disabled") === "true");
-							ok = dis === seg.disabled;
+							ok = isElDisabled(el) === seg.disabled;
 						}
 						if (ok && seg.has_level) {
 							ok = headingLevel(el) === seg.level;
@@ -234,10 +306,13 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 	var current = [document];
 	for (var s = 0; s < spec.segments.length; s++) {
 		current = querySegment(current, spec.segments[s]);
-		if (current.length === 0) break;
+		if (cssError || current.length === 0) break;
 	}
 	if (returnEl) {
-		return current.length === 1 ? current[0] : null;
+		return (!cssError && current.length === 1) ? current[0] : null;
+	}
+	if (cssError) {
+		return { count: 0, invalid_css: cssError, candidates: [] };
 	}
 	var cands = [];
 	var limit = Math.min(current.length, 5);
@@ -255,16 +330,29 @@ JS_LOCATOR_RESOLVE_FN :: `(function(spec, returnEl) {
 })`
 
 // Actionability inspection + scrollIntoView + 2-rAF stability check with 50ms hidden fallback (Concept B6).
-// Invoked via Runtime.callFunctionOn(objectId, JS_CHECK_ACTIONABLE_FN, awaitPromise: true, returnByValue: true).
-JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable) {
+// B-P0-2 & B-P1-4: Returns BOTH top-viewport coords (x, y for Input.dispatchMouseEvent) AND
+// top-document coords (doc_x, doc_y for DOM.getNodeForLocation; doc_left, doc_top for Page.captureScreenshot),
+// accumulating ancestor same-origin iframe offsets cleanly!
+JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable, forceCenterScroll) {
 	var el = this;
 	if (!el || !el.isConnected) {
 		return { connected: false };
 	}
+	var elDoc = el.ownerDocument || document;
+	var elWin = elDoc.defaultView || window;
 	function isVisibleNow(node) {
-		var style = window.getComputedStyle(node);
-		if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
-			return false;
+		var doc = node.ownerDocument || document;
+		var win = doc.defaultView || window;
+		var cur = node;
+		var guard = 0;
+		while (cur && cur.nodeType === 1 && guard < 128) {
+			guard++;
+			var style = win.getComputedStyle(cur);
+			if (!style || style.display === "none" || style.visibility === "hidden" ||
+			    style.visibility === "collapse" || parseFloat(style.opacity) === 0) {
+				return false;
+			}
+			cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
 		}
 		var r = node.getBoundingClientRect();
 		return r.width > 0 && r.height > 0;
@@ -272,10 +360,38 @@ JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable) {
 	if (!isVisibleNow(el)) {
 		return { connected: true, visible: false };
 	}
+	function getTopViewportRect(node) {
+		var r = node.getBoundingClientRect();
+		var left = r.left;
+		var top = r.top;
+		var win = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+		var guard = 0;
+		while (win && win !== window.top && guard < 32) {
+			guard++;
+			var fe = null;
+			try { fe = win.frameElement; } catch (e) { break; }
+			if (!fe) break;
+			var fr = fe.getBoundingClientRect();
+			var fcs = fe.ownerDocument.defaultView.getComputedStyle(fe);
+			var bl = parseFloat(fcs.borderLeftWidth) || 0;
+			var bt = parseFloat(fcs.borderTopWidth) || 0;
+			var pl = parseFloat(fcs.paddingLeft) || 0;
+			var pt = parseFloat(fcs.paddingTop) || 0;
+			left += fr.left + bl + pl;
+			top += fr.top + bt + pt;
+			win = fe.ownerDocument.defaultView;
+		}
+		return { left: left, top: top, right: left + r.width, bottom: top + r.height, width: r.width, height: r.height };
+	}
 	if (needScroll) {
-		var r0 = el.getBoundingClientRect();
-		var inView = r0.top >= 0 && r0.left >= 0 && r0.bottom <= window.innerHeight && r0.right <= window.innerWidth;
-		if (!inView && el.scrollIntoView) {
+		var r0 = getTopViewportRect(el);
+		var vw = window.top.innerWidth || window.innerWidth;
+		var vh = window.top.innerHeight || window.innerHeight;
+		var tall = r0.height > vh || r0.width > vw;
+		var hasOverlap = r0.bottom > 0 && r0.top < vh && r0.right > 0 && r0.left < vw;
+		var fullyInView = r0.top >= 0 && r0.left >= 0 && r0.bottom <= vh && r0.right <= vw;
+		var shouldScroll = forceCenterScroll || (tall ? !hasOverlap : !fullyInView);
+		if (shouldScroll && el.scrollIntoView) {
 			el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 		}
 	}
@@ -295,12 +411,12 @@ JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable) {
 		});
 	}
 	var stable = true;
-	var r1 = el.getBoundingClientRect();
+	var r1 = getTopViewportRect(el);
 	if (needStable) {
 		await nextFrame();
-		var r2 = el.getBoundingClientRect();
+		var r2 = getTopViewportRect(el);
 		await nextFrame();
-		var r3 = el.getBoundingClientRect();
+		var r3 = getTopViewportRect(el);
 		stable = Math.abs(r1.left - r2.left) < 0.5 && Math.abs(r1.top - r2.top) < 0.5 &&
 		         Math.abs(r2.left - r3.left) < 0.5 && Math.abs(r2.top - r3.top) < 0.5 &&
 		         Math.abs(r2.width - r3.width) < 0.5 && Math.abs(r2.height - r3.height) < 0.5;
@@ -312,24 +428,47 @@ JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable) {
 	var tag = (el.tagName || "").toLowerCase();
 	var disabled = Boolean(el.disabled || el.getAttribute("aria-disabled") === "true" ||
 		(el.closest && el.closest("fieldset[disabled]")));
+	// B-P0-10: Exclude <select> from text-editable controls!
+	var inputType = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : "";
+	var nonEditableInput = (inputType === "checkbox" || inputType === "radio" || inputType === "button" ||
+		inputType === "submit" || inputType === "reset" || inputType === "file" || inputType === "hidden" ||
+		inputType === "image");
 	var editable = !disabled && (
-		el.isContentEditable ||
-		tag === "textarea" ||
-		tag === "select" ||
-		(tag === "input" && !el.readOnly)
+		Boolean(el.isContentEditable) ||
+		(tag === "textarea" && !el.readOnly) ||
+		(tag === "input" && !el.readOnly && !nonEditableInput)
 	);
-	var cx = r1.left + r1.width / 2;
-	var cy = r1.top + r1.height / 2;
+	var specialValueInput = tag === "input" && (
+		inputType === "date" || inputType === "time" || inputType === "datetime-local" ||
+		inputType === "month" || inputType === "week" || inputType === "color" || inputType === "range"
+	);
+	// Clamp click/hit point to visible intersection with viewport (handles tall elements cleanly).
+	var topWin = window.top || elWin;
+	var vw2 = topWin.innerWidth || window.innerWidth;
+	var vh2 = topWin.innerHeight || window.innerHeight;
+	var visL = Math.max(0, r1.left);
+	var visT = Math.max(0, r1.top);
+	var visR = Math.min(vw2, r1.right);
+	var visB = Math.min(vh2, r1.bottom);
+	var cx = (visR > visL) ? (visL + visR) / 2 : (r1.left + r1.width / 2);
+	var cy = (visB > visT) ? (visT + visB) / 2 : (r1.top + r1.height / 2);
+	var sx = topWin.scrollX || 0;
+	var sy = topWin.scrollY || 0;
 	return {
 		connected: true,
 		visible: true,
 		stable: stable,
 		enabled: !disabled,
 		editable: editable,
+		special_value_input: specialValueInput,
 		x: cx,
 		y: cy,
+		doc_x: cx + sx,
+		doc_y: cy + sy,
 		left: r1.left,
 		top: r1.top,
+		doc_left: r1.left + sx,
+		doc_top: r1.top + sy,
 		width: r1.width,
 		height: r1.height,
 		tag: tag,
@@ -340,7 +479,8 @@ JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable) {
 }`
 
 // Hit-test verification: checks whether `hitNode` (from DOM.getNodeForLocation with
-// includeUserAgentShadowDOM: true) is the target element, inside it, or inside its shadow tree.
+// includeUserAgentShadowDOM: true) is the target element, inside it, inside its shadow tree,
+// or inside a <label> whose `.control` is the target element!
 JS_HIT_NODE_MATCHES_FN :: `function(hitNode) {
 	var target = this;
 	if (!target || !hitNode) return false;
@@ -350,6 +490,7 @@ JS_HIT_NODE_MATCHES_FN :: `function(hitNode) {
 		guard++;
 		if (cur === target) return true;
 		if (target.contains && target.contains(cur)) return true;
+		if (cur.tagName === "LABEL" && cur.control === target) return true;
 		if (cur.parentNode) {
 			cur = cur.parentNode;
 		} else if (cur.host) {
@@ -361,30 +502,69 @@ JS_HIT_NODE_MATCHES_FN :: `function(hitNode) {
 	return false;
 }`
 
-// Focus element and clear editable value prior to Input.insertText.
-JS_FOCUS_AND_CLEAR_FN :: `function(clearVal) {
+// Focus element and select all existing content (for controlled React/Svelte/Vue inputs + contenteditable).
+JS_FOCUS_AND_SELECT_FN :: `function(selectAll) {
 	var el = this;
 	if (el.focus) el.focus();
-	if (clearVal) {
+	if (selectAll) {
 		var tag = (el.tagName || "").toLowerCase();
 		if (tag === "input" || tag === "textarea") {
-			el.value = "";
-			el.dispatchEvent(new Event("input", { bubbles: true }));
+			if (typeof el.select === "function") {
+				try { el.select(); } catch (e) {}
+			}
+			if (typeof el.setSelectionRange === "function") {
+				try { el.setSelectionRange(0, String(el.value || "").length); } catch (e) {}
+			}
 		} else if (el.isContentEditable) {
-			el.textContent = "";
-			el.dispatchEvent(new Event("input", { bubbles: true }));
+			var doc = el.ownerDocument || document;
+			var win = doc.defaultView || window;
+			var sel = win.getSelection && win.getSelection();
+			if (sel && doc.createRange) {
+				var range = doc.createRange();
+				range.selectNodeContents(el);
+				sel.removeAllRanges();
+				sel.addRange(range);
+			}
 		}
 	}
 	return true;
 }`
 
-// Select an option on a <select> element by value or visible label.
+// Dispatch change event after Input.insertText / Backspace fill.
+JS_DISPATCH_CHANGE_FN :: `function() {
+	var el = this;
+	if (el && el.dispatchEvent) {
+		el.dispatchEvent(new Event("change", { bubbles: true }));
+	}
+	return true;
+}`
+
+// Set value on special non-text HTML inputs (date/time/color/range) using native prototype setter
+// so React/Svelte/Vue controlled value trackers observe the update!
+JS_SET_SPECIAL_VALUE_FN :: `function(val) {
+	var el = this;
+	if (!el) return false;
+	if (el.focus) el.focus();
+	var proto = Object.getPrototypeOf(el);
+	var desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+	if (desc && desc.set) {
+		desc.set.call(el, val);
+	} else {
+		el.value = val;
+	}
+	el.dispatchEvent(new Event("input", { bubbles: true }));
+	el.dispatchEvent(new Event("change", { bubbles: true }));
+	return true;
+}`
+
+// Select a non-disabled option on a <select> element by value or visible label.
 JS_SELECT_OPTION_FN :: `function(targetVal) {
 	var el = this;
 	if (!el || (el.tagName || "").toLowerCase() !== "select") return false;
 	var found = false;
 	for (var i = 0; i < el.options.length; i++) {
 		var opt = el.options[i];
+		if (opt.disabled) continue;
 		if (opt.value === targetVal || opt.text.trim() === targetVal) {
 			el.selectedIndex = i;
 			found = true;
@@ -402,11 +582,25 @@ JS_SELECT_OPTION_FN :: `function(targetVal) {
 JS_READ_ELEMENT_STATE_FN :: `function(attrName) {
 	var el = this;
 	if (!el || !el.isConnected) return { connected: false };
-	var style = window.getComputedStyle(el);
+	var doc = el.ownerDocument || document;
+	var win = doc.defaultView || window;
+	var visible = true;
+	var cur = el;
+	var guard = 0;
+	while (cur && cur.nodeType === 1 && guard < 128) {
+		guard++;
+		var st = win.getComputedStyle(cur);
+		if (!st || st.display === "none" || st.visibility === "hidden" ||
+		    st.visibility === "collapse" || parseFloat(st.opacity) === 0) {
+			visible = false;
+			break;
+		}
+		cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+	}
 	var r = el.getBoundingClientRect();
-	var visible = Boolean(style && style.display !== "none" && style.visibility !== "hidden" &&
-		parseFloat(style.opacity) > 0 && r.width > 0 && r.height > 0);
-	var disabled = Boolean(el.disabled || el.getAttribute("aria-disabled") === "true");
+	if (visible) visible = r.width > 0 && r.height > 0;
+	var disabled = Boolean(el.disabled || el.getAttribute("aria-disabled") === "true" ||
+		(el.closest && el.closest("fieldset[disabled]")));
 	return {
 		connected: true,
 		visible: visible,

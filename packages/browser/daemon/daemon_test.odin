@@ -1,11 +1,14 @@
 package browser_daemon
 
+import "core:c"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import bproc "mimir_browser:proc"
 
 @(test)
 test_sun_path_103_byte_threshold_and_fallback :: proc(t: ^testing.T) {
@@ -17,22 +20,36 @@ test_sun_path_103_byte_threshold_and_fallback :: proc(t: ^testing.T) {
 	testing.expect(t, len(p1) <= SUN_PATH_MAX_LEN)
 	testing.expect(t, strings.has_suffix(p1, "/.mimir/cache/e2e/daemon-default.sock"))
 
-	// Deep workspace path (>103 bytes) transparently falls back to hashed runtime socket <= 103B.
+	// Deep workspace path (>103 bytes) transparently falls back to hashed runtime socket <= 103B inside owner-only dir!
 	deep := "/tmp/very/deeply/nested/workspace/directory/structure/that/exceeds/one/hundred/and/three/bytes/easily"
 	p2, fb2, err2 := resolve_socket_path(deep, "my-session", context.allocator)
 	testing.expect_value(t, err2, Daemon_Error.None)
 	defer delete(p2, context.allocator)
 	testing.expect(t, fb2)
 	testing.expect(t, len(p2) <= SUN_PATH_MAX_LEN)
-	testing.expect(t, strings.contains(p2, "mimir-e2e-"))
+	testing.expect(t, strings.contains(p2, "mimir-e2e"))
 	testing.expect(t, strings.has_suffix(p2, ".sock"))
 
-	// Deterministic across calls for the same workspace + session.
-	p3, fb3, err3 := resolve_socket_path(deep, "my-session", context.allocator)
+	// Deterministic across calls for equivalent uncleaned paths (A-P1-5).
+	deep_unclean := "/tmp/very/deeply/nested//workspace/./directory/structure/that/exceeds/one/hundred/and/three/bytes/easily/"
+	p3, fb3, err3 := resolve_socket_path(deep_unclean, "my-session", context.allocator)
 	testing.expect_value(t, err3, Daemon_Error.None)
 	defer delete(p3, context.allocator)
 	testing.expect(t, fb3)
 	testing.expect_value(t, p2, p3)
+
+	// A-P1-5: Session name > 64 bytes is deterministically capped at 64 bytes!
+	long_sess := strings.repeat("a", 90, context.allocator)
+	defer delete(long_sess, context.allocator)
+	s_capped := sanitize_session_name(long_sess, context.allocator)
+	defer delete(s_capped, context.allocator)
+	testing.expect_value(t, len(s_capped), MAX_SESSION_NAME_LEN)
+
+	// A-P0-13: Embedded NUL byte rejected (blocks Linux abstract-socket namespace bypass!).
+	_, _, nul_ok := build_sockaddr_un("\x00abstract-socket")
+	testing.expect(t, !nul_ok)
+	_, nul_err := unix_connect("/tmp/bad\x00path.sock")
+	testing.expect_value(t, nul_err, Daemon_Error.Invalid_Argument)
 }
 
 @(test)
@@ -68,33 +85,54 @@ test_state_persistence_and_stale_pid_cleanup :: proc(t: ^testing.T) {
 	testing.expect_value(t, serr, Daemon_Error.None)
 	defer delete(state_path, context.allocator)
 
-	fake_sock, _ := filepath.join({root, "stale.sock"}, context.allocator)
-	defer delete(fake_sock, context.allocator)
-	_ = os.make_directory_all(root, os.perm(0o700))
-	_ = os.write_entire_file(fake_sock, transmute([]u8)string("x"))
+	// Create a REAL AF_UNIX socket file (then close fd so it becomes stale/unlistening).
+	sock_dir, _ := filepath.join({root, ".mimir", "cache", "e2e"}, context.allocator)
+	defer delete(sock_dir, context.allocator)
+	stale_sock, _ := filepath.join({sock_dir, "stale.sock"}, context.allocator)
+	defer delete(stale_sock, context.allocator)
+	lfd, lerr := unix_listen(stale_sock, context.allocator)
+	testing.expect_value(t, lerr, Daemon_Error.None)
+	_ = posix.close(lfd)
 
 	st := Daemon_State{
 		pid             = 999999, // Dead PID
 		pgid            = 999999,
 		session_name    = "s1",
-		sock_path       = fake_sock,
+		sock_path       = stale_sock,
 		token           = "0123456789abcdef0123456789abcdef",
 		started_unix_ms = 123456789,
 		idle_timeout_s  = 900,
 	}
 	testing.expect_value(t, state_write(state_path, &st, context.allocator), Daemon_Error.None)
 
-	loaded, lerr := state_read(state_path, context.allocator)
-	testing.expect_value(t, lerr, Daemon_Error.None)
+	// Verify atomic 0600 permissions on state file!
+	fi, fi_err := os.stat(state_path, context.allocator)
+	testing.expect(t, fi_err == nil)
+	defer os.file_info_delete(fi, context.allocator)
+	testing.expect(t, .Read_User in fi.mode && .Write_User in fi.mode)
+	testing.expect(t, .Read_Group not_in fi.mode && .Read_Other not_in fi.mode)
+
+	loaded, rerr := state_read(state_path, context.allocator)
+	testing.expect_value(t, rerr, Daemon_Error.None)
 	defer daemon_state_destroy(&loaded)
 	testing.expect_value(t, loaded.pid, i32(999999))
 	testing.expect_value(t, loaded.token, "0123456789abcdef0123456789abcdef")
 
-	// Stale PID cleanup removes both state file and stale socket!
-	cleaned := cleanup_stale_daemon(state_path, fake_sock, context.allocator)
+	// Stale PID cleanup removes both state file and verified S_ISSOCK stale socket!
+	cleaned := cleanup_stale_daemon(state_path, stale_sock, context.allocator)
 	testing.expect(t, cleaned)
 	testing.expect(t, !os.exists(state_path))
-	testing.expect(t, !os.exists(fake_sock))
+	testing.expect(t, !os.exists(stale_sock))
+
+	// A-P1-2: Tampered state pointing at a regular file MUST NOT delete the regular file!
+	victim_file, _ := filepath.join({root, "important.txt"}, context.allocator)
+	defer delete(victim_file, context.allocator)
+	_ = os.write_entire_file(victim_file, transmute([]u8)string("keep-me"))
+	st_tampered := st
+	st_tampered.sock_path = victim_file
+	testing.expect_value(t, state_write(state_path, &st_tampered, context.allocator), Daemon_Error.None)
+	_ = cleanup_stale_daemon(state_path, stale_sock, context.allocator)
+	testing.expect(t, os.is_file(victim_file))
 }
 
 @(private = "file")
@@ -104,7 +142,7 @@ server_thread_proc :: proc(t: ^thread.Thread) {
 }
 
 @(test)
-test_unix_ipc_auth_rejection_and_shutdown :: proc(t: ^testing.T) {
+test_unix_ipc_auth_flock_sigpipe_and_shutdown :: proc(t: ^testing.T) {
 	tmp, _ := os.temp_directory(context.allocator)
 	defer delete(tmp, context.allocator)
 	ws, _ := filepath.join({tmp, "mimir-d-ipc"}, context.allocator)
@@ -114,7 +152,35 @@ test_unix_ipc_auth_rejection_and_shutdown :: proc(t: ^testing.T) {
 	}
 	_ = os.remove_all(ws)
 
+	// A-P0-14: Pass heap-allocated browser_opts and free caller copies immediately after server_init!
+	tmp_browser_path, _ := strings.clone("/nonexistent/chrome", context.allocator)
+	tmp_arg, _ := strings.clone("--custom-flag", context.allocator)
+	tmp_args := [1]string{tmp_arg}
+
 	srv, serr := server_init(
+		Server_Config{
+			workspace_root = ws,
+			session_name   = "ipc",
+			idle_timeout_s = 30,
+			ready_pipe_fd  = -1,
+			lazy_browser   = true,
+			browser_opts   = bproc.Chrome_Options{
+				browser_path = tmp_browser_path,
+				extra_args   = tmp_args[:],
+			},
+		},
+		context.allocator,
+	)
+	delete(tmp_browser_path, context.allocator)
+	delete(tmp_arg, context.allocator)
+	testing.expect_value(t, serr, Daemon_Error.None)
+	defer server_destroy(srv)
+	testing.expect_value(t, srv.browser_opts.browser_path, "/nonexistent/chrome")
+	testing.expect_value(t, len(srv.browser_opts.extra_args), 1)
+	testing.expect_value(t, srv.browser_opts.extra_args[0], "--custom-flag")
+
+	// A-P0-13: Duplicate server_init on the same session MUST fail immediately with .Already_Running via flock!
+	dup_srv, dup_err := server_init(
 		Server_Config{
 			workspace_root = ws,
 			session_name   = "ipc",
@@ -124,8 +190,8 @@ test_unix_ipc_auth_rejection_and_shutdown :: proc(t: ^testing.T) {
 		},
 		context.allocator,
 	)
-	testing.expect_value(t, serr, Daemon_Error.None)
-	defer server_destroy(srv)
+	testing.expect_value(t, dup_err, Daemon_Error.Already_Running)
+	testing.expect(t, dup_srv == nil)
 
 	// Verify 0600 permissions on AF_UNIX socket.
 	fi, fi_err := os.stat(srv.sock_path, context.allocator)
@@ -143,6 +209,22 @@ test_unix_ipc_auth_rejection_and_shutdown :: proc(t: ^testing.T) {
 		thread.destroy(th)
 	}
 
+	// A-P1-5: Partial frame without '\n' followed by immediate EOF is rejected without killing server.
+	if raw_fd, cerr := unix_connect(srv.sock_path); cerr == .None {
+		partial := `{"token":"bad","cmd":"ping"}` // NO trailing newline!
+		_ = posix.send(raw_fd, raw_data(partial), c.size_t(len(partial)), {.NOSIGNAL})
+		_ = posix.close(raw_fd)
+	}
+
+	// A-P0-12: Abrupt disconnect immediately after sending valid request (SIGPIPE stress!).
+	if raw_fd2, cerr2 := unix_connect(srv.sock_path); cerr2 == .None {
+		req := strings.concatenate({`{"token":"`, srv.token, `","cmd":"ping"}`}, context.allocator)
+		_ = ipc_write_line(raw_fd2, req, 2000)
+		delete(req, context.allocator)
+		_ = posix.close(raw_fd2) // Close before daemon writes response -> triggers EPIPE/SIGPIPE!
+	}
+	time.sleep(30 * time.Millisecond)
+
 	// 1. Wrong token MUST be rejected with UNAUTHORIZED!
 	bad_resp, bad_err := daemon_ping(srv.sock_path, "00000000000000000000000000000000", 3000, context.allocator)
 	testing.expect_value(t, bad_err, Daemon_Error.None)
@@ -156,7 +238,7 @@ test_unix_ipc_auth_rejection_and_shutdown :: proc(t: ^testing.T) {
 	defer delete(empty_resp, context.allocator)
 	testing.expect(t, strings.contains(empty_resp, `"UNAUTHORIZED"`))
 
-	// 3. Valid token succeeds on ping + status!
+	// 3. Valid token succeeds on ping + status (proves daemon survived SIGPIPE & partial EOF!).
 	ping_resp, ping_err := daemon_ping(srv.sock_path, srv.token, 3000, context.allocator)
 	testing.expect_value(t, ping_err, Daemon_Error.None)
 	defer delete(ping_resp, context.allocator)
@@ -174,6 +256,21 @@ test_unix_ipc_auth_rejection_and_shutdown :: proc(t: ^testing.T) {
 	defer delete(sd_resp, context.allocator)
 	testing.expect(t, strings.contains(sd_resp, `"stopping":true`))
 	thread.join(th)
+}
+
+@(test)
+test_ipc_read_line_rejects_unterminated_eof :: proc(t: ^testing.T) {
+	fds, pok := create_cloexec_pipe(false)
+	testing.expect(t, pok)
+	defer _ = posix.close(fds[0])
+
+	partial := "truncated-without-newline"
+	_ = posix.write(fds[1], raw_data(partial), c.size_t(len(partial)))
+	_ = posix.close(fds[1])
+
+	line, err := ipc_read_line(fds[0], 1000, context.allocator)
+	delete(line, context.allocator)
+	testing.expect_value(t, err, Daemon_Error.Protocol_Error)
 }
 
 @(test)

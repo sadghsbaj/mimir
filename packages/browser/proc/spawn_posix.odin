@@ -87,6 +87,15 @@ set_cloexec :: proc(fd: posix.FD) {
 	}
 }
 
+@(private = "file")
+child_dup_to_std :: proc(src: posix.FD, dst: posix.FD) {
+	if src == dst {
+		_ = posix.fcntl(dst, .SETFD, c.int(0))
+	} else {
+		_ = posix.dup2(src, dst)
+	}
+}
+
 @(require_results)
 spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_Process, Proc_Error) {
 	if len(opts.argv) == 0 || len(opts.argv[0]) == 0 {
@@ -173,26 +182,52 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 
 	if pid == 0 {
 		_ = posix.close(exec_pipe[0])
+
+		// Relocate exec_pipe[1] to FD >= 3 if <= 2 before dup2ing stdin/stdout/stderr.
+		err_w := exec_pipe[1]
+		if err_w <= 2 {
+			nfd := posix.FD(posix.fcntl(err_w, .DUPFD_CLOEXEC, c.int(3)))
+			if nfd >= 3 {
+				_ = posix.close(err_w)
+				err_w = nfd
+			}
+		}
+
+		out_w := stdout_pipe[1]
+		if opts.capture_stdout && out_w >= 0 && out_w <= 2 && out_w != 1 {
+			nfd := posix.FD(posix.fcntl(out_w, .DUPFD_CLOEXEC, c.int(3)))
+			if nfd >= 3 {
+				_ = posix.close(out_w)
+				out_w = nfd
+			}
+		}
+		se_w := stderr_pipe[1]
+		if opts.capture_stderr && se_w >= 0 && se_w <= 2 && se_w != 2 {
+			nfd := posix.FD(posix.fcntl(se_w, .DUPFD_CLOEXEC, c.int(3)))
+			if nfd >= 3 {
+				_ = posix.close(se_w)
+				se_w = nfd
+			}
+		}
+
 		if opts.new_process_group {
 			_ = posix.setpgid(0, 0)
 		}
 
 		devnull_r := posix.open("/dev/null", {})
 		if devnull_r >= 0 {
-			_ = posix.dup2(devnull_r, posix.FD(0))
+			child_dup_to_std(devnull_r, posix.FD(0))
 			if devnull_r > 2 {
 				_ = posix.close(devnull_r)
 			}
 		}
 
 		if opts.capture_stdout {
-			_ = posix.dup2(stdout_pipe[1], posix.FD(1))
-			_ = posix.close(stdout_pipe[0])
-			_ = posix.close(stdout_pipe[1])
+			child_dup_to_std(out_w, posix.FD(1))
 		} else if opts.merge_stdout_to_null {
 			devnull_w := posix.open("/dev/null", {.WRONLY})
 			if devnull_w >= 0 {
-				_ = posix.dup2(devnull_w, posix.FD(1))
+				child_dup_to_std(devnull_w, posix.FD(1))
 				if devnull_w > 2 {
 					_ = posix.close(devnull_w)
 				}
@@ -200,17 +235,22 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 		}
 
 		if opts.capture_stderr {
-			_ = posix.dup2(stderr_pipe[1], posix.FD(2))
-			_ = posix.close(stderr_pipe[0])
-			_ = posix.close(stderr_pipe[1])
+			child_dup_to_std(se_w, posix.FD(2))
+		}
+
+		// Close inherited descriptors >= 3 except exec-error pipe `err_w`.
+		for fd := posix.FD(3); fd < 1024; fd += 1 {
+			if fd != err_w {
+				_ = posix.close(fd)
+			}
 		}
 
 		if cwd_c != nil {
 			if posix.chdir(cwd_c) != .OK {
 				code := i32(posix.errno())
 				buf := transmute([4]u8)code
-				_ = posix.write(exec_pipe[1], &buf[0], 4)
-				_ = posix.close(exec_pipe[1])
+				_ = posix.write(err_w, &buf[0], 4)
+				_ = posix.close(err_w)
 				posix._exit(126)
 			}
 		}
@@ -218,8 +258,8 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 		_ = posix.execve(path_c, raw_data(argv_c), raw_data(envp_c))
 		code := i32(posix.errno())
 		buf := transmute([4]u8)code
-		_ = posix.write(exec_pipe[1], &buf[0], 4)
-		_ = posix.close(exec_pipe[1])
+		_ = posix.write(err_w, &buf[0], 4)
+		_ = posix.close(err_w)
 		posix._exit(127)
 	}
 
@@ -254,7 +294,13 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 
 	if got > 0 {
 		status: c.int
-		_ = posix.waitpid(pid, &status, {})
+		for {
+			rc := posix.waitpid(pid, &status, {})
+			if rc < 0 && posix.errno() == .EINTR {
+				continue
+			}
+			break
+		}
 		if stderr_pipe[0] >= 0 {
 			_ = posix.close(stderr_pipe[0])
 		}
@@ -320,7 +366,7 @@ close_fd :: proc(fd: i32) {
 }
 
 signal_process_group :: proc(pgid: i32, sig: Process_Signal) -> bool {
-	if pgid <= 0 {
+	if pgid <= 1 {
 		return false
 	}
 	psig: posix.Signal
@@ -340,6 +386,9 @@ signal_process_group :: proc(pgid: i32, sig: Process_Signal) -> bool {
 
 signal_pid :: proc(pid: i32, sig: Process_Signal) -> bool {
 	if pid <= 0 {
+		return false
+	}
+	if pid <= 1 && sig != .Zero {
 		return false
 	}
 	psig: posix.Signal
@@ -362,27 +411,32 @@ try_wait :: proc(child: ^Child_Process) -> bool {
 		return true
 	}
 	status: c.int
-	wpid := posix.waitpid(posix.pid_t(child.pid), &status, {.NOHANG})
-	if wpid < 0 {
-		if posix.errno() == .ECHILD {
-			child.alive = false
-			return true
+	for {
+		wpid := posix.waitpid(posix.pid_t(child.pid), &status, {.NOHANG})
+		if wpid < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			if posix.errno() == .ECHILD {
+				child.alive = false
+				return true
+			}
+			return false
 		}
-		return false
+		if wpid == 0 {
+			return false
+		}
+		child.alive = false
+		if posix.WIFEXITED(status) {
+			child.exit_code = i32(posix.WEXITSTATUS(status))
+			child.signaled = false
+		} else if posix.WIFSIGNALED(status) {
+			child.signaled = true
+			child.signal = i32(posix.WTERMSIG(status))
+			child.exit_code = 128 + child.signal
+		}
+		return true
 	}
-	if wpid == 0 {
-		return false
-	}
-	child.alive = false
-	if posix.WIFEXITED(status) {
-		child.exit_code = i32(posix.WEXITSTATUS(status))
-		child.signaled = false
-	} else if posix.WIFSIGNALED(status) {
-		child.signaled = true
-		child.signal = i32(posix.WTERMSIG(status))
-		child.exit_code = 128 + child.signal
-	}
-	return true
 }
 
 wait_timeout :: proc(child: ^Child_Process, timeout_ms: int) -> bool {
@@ -415,6 +469,64 @@ is_pid_alive :: proc(pid: i32) -> bool {
 		return true
 	}
 	return posix.errno() == .EPERM
+}
+
+@(require_results)
+current_euid :: proc() -> u32 {
+	return u32(posix.geteuid())
+}
+
+@(require_results)
+ensure_owner_only_dir :: proc(path: string, allocator: mem.Allocator) -> bool {
+	if len(path) == 0 {
+		return false
+	}
+	path_c, cerr := strings.clone_to_cstring(path, allocator)
+	if cerr != .None {
+		return false
+	}
+	defer delete(path_c, allocator)
+
+	mode_0700 := posix.mode_t{.IRUSR, .IWUSR, .IXUSR}
+	if posix.mkdir(path_c, mode_0700) != .OK && posix.errno() != .EEXIST {
+		if mk_err := os.make_directory_all(path, os.perm(0o700)); mk_err != nil && !os.is_directory(path) {
+			return false
+		}
+	}
+
+	st: posix.stat_t
+	if posix.lstat(path_c, &st) != .OK {
+		return false
+	}
+	if !posix.S_ISDIR(st.st_mode) || st.st_uid != posix.geteuid() {
+		return false
+	}
+	bad_bits := posix.mode_t{.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}
+	if (st.st_mode & bad_bits) != {} {
+		if posix.chmod(path_c, mode_0700) != .OK {
+			return false
+		}
+		if posix.lstat(path_c, &st) != .OK {
+			return false
+		}
+		if !posix.S_ISDIR(st.st_mode) || st.st_uid != posix.geteuid() || (st.st_mode & bad_bits) != {} {
+			return false
+		}
+	}
+	return true
+}
+
+@(require_results)
+mkdir_exclusive_0700 :: proc(path: string, allocator: mem.Allocator) -> bool {
+	if len(path) == 0 {
+		return false
+	}
+	path_c, cerr := strings.clone_to_cstring(path, allocator)
+	if cerr != .None {
+		return false
+	}
+	defer delete(path_c, allocator)
+	return posix.mkdir(path_c, posix.mode_t{.IRUSR, .IWUSR, .IXUSR}) == .OK
 }
 
 @(require_results)

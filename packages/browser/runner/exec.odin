@@ -18,6 +18,8 @@ Run_Options :: struct {
 	existing_browser:        ^driver.Browser,
 	default_timeout_ms:      int,
 	max_runs:                int,
+	fail_on_console_error:   bool,
+	fail_on_network_error:   bool,
 }
 
 Step_Result :: struct {
@@ -35,19 +37,22 @@ Step_Result :: struct {
 }
 
 Run_Result :: struct {
-	scenario_name:  string,
-	run_id:         string,
-	run_dir:        string,
-	passed:         bool,
-	total_steps:    int,
-	passed_steps:   int,
-	failed_step:    int, // -1 if none
-	duration_ms:    f64,
-	steps:          []Step_Result,
-	console_tail:   []cdp.Console_Entry,
-	network_errors: []cdp.Network_Entry,
-	exceptions:     []cdp.Exception_Entry,
-	allocator:      mem.Allocator,
+	scenario_name:     string,
+	run_id:            string,
+	run_dir:           string,
+	passed:            bool,
+	total_steps:       int,
+	passed_steps:      int,
+	failed_step:       int, // -1 if none
+	duration_ms:       f64,
+	error_code:        string,
+	error_detail:      string,
+	failure_recording: string,
+	steps:             []Step_Result,
+	console_tail:      []cdp.Console_Entry,
+	network_errors:    []cdp.Network_Entry,
+	exceptions:        []cdp.Exception_Entry,
+	allocator:         mem.Allocator,
 }
 
 run_result_destroy :: proc(r: ^Run_Result) {
@@ -58,6 +63,9 @@ run_result_destroy :: proc(r: ^Run_Result) {
 	delete(r.scenario_name, a)
 	delete(r.run_id, a)
 	delete(r.run_dir, a)
+	delete(r.error_code, a)
+	delete(r.error_detail, a)
+	delete(r.failure_recording, a)
 	for st in r.steps {
 		delete(st.action, a)
 		delete(st.name, a)
@@ -75,12 +83,17 @@ run_result_destroy :: proc(r: ^Run_Result) {
 	r^ = {}
 }
 
-@(private = "file")
+// B-P1-10: RFC 3986 origin/path resolution:
+//   - Absolute URLs (`http://`, `https://`, `about:`, `data:`) pass through unchanged.
+//   - Origin-relative `/login` against `http://host:5173/app/page` -> `http://host:5173/login`.
+//   - Path-relative `sub` against `http://host:5173/app/page` -> `http://host:5173/app/sub`.
 resolve_url :: proc(base_url, target: string, allocator: mem.Allocator) -> string {
 	if strings.has_prefix(target, "http://") ||
 	   strings.has_prefix(target, "https://") ||
 	   strings.has_prefix(target, "about:") ||
-	   strings.has_prefix(target, "data:") {
+	   strings.has_prefix(target, "data:") ||
+	   strings.has_prefix(target, "ws://") ||
+	   strings.has_prefix(target, "wss://") {
 		c, _ := strings.clone(target, allocator)
 		return c
 	}
@@ -88,12 +101,49 @@ resolve_url :: proc(base_url, target: string, allocator: mem.Allocator) -> strin
 		c, _ := strings.clone(target, allocator)
 		return c
 	}
-	b := strings.trim_right(base_url, "/")
+
+	// Extract origin (`scheme://authority`) when present.
+	scheme_end := strings.index(base_url, "://")
+	origin := base_url
+	path_part := ""
+	if scheme_end >= 0 {
+		after_scheme := base_url[scheme_end + 3:]
+		path_start := strings.index_byte(after_scheme, '/')
+		if path_start >= 0 {
+			origin = base_url[:scheme_end + 3 + path_start]
+			path_part = after_scheme[path_start:]
+		} else {
+			origin = base_url
+			path_part = ""
+		}
+	} else {
+		origin = strings.trim_right(base_url, "/")
+	}
+
+	// Origin-relative `/path` resolves against scheme://authority!
 	if len(target) > 0 && target[0] == '/' {
-		c, _ := strings.concatenate({b, target}, allocator)
+		c, _ := strings.concatenate({origin, target}, allocator)
 		return c
 	}
-	c, _ := strings.concatenate({b, "/", target}, allocator)
+
+	// Strip query/fragment from base path_part before taking directory prefix.
+	clean_path := path_part
+	if q := strings.index_byte(clean_path, '?'); q >= 0 {
+		clean_path = clean_path[:q]
+	}
+	if h := strings.index_byte(clean_path, '#'); h >= 0 {
+		clean_path = clean_path[:h]
+	}
+	if len(clean_path) == 0 {
+		c, _ := strings.concatenate({origin, "/", target}, allocator)
+		return c
+	}
+	last_slash := strings.last_index_byte(clean_path, '/')
+	dir_prefix := "/"
+	if last_slash >= 0 {
+		dir_prefix = clean_path[:last_slash + 1]
+	}
+	c, _ := strings.concatenate({origin, dir_prefix, target}, allocator)
 	return c
 }
 
@@ -123,39 +173,81 @@ parse_selector_state :: proc(s: string) -> driver.Selector_Wait_State {
 	return .Visible
 }
 
+// B-P0-7: Hard errors that MUST NOT be flipped to `true` under `negate = true`
+// and MUST NOT be treated as `Hidden == true`!
+@(private = "file")
+is_hard_expect_error :: proc "contextless" (err: driver.Driver_Error) -> bool {
+	#partial switch err {
+	case .Invalid_Locator,
+	     .Ambiguous_Locator,
+	     .Stale_Ref,
+	     .CDP_Failed,
+	     .Eval_Error,
+	     .Alloc_Failed,
+	     .Invalid_Argument,
+	     .Path_Escape:
+		return true
+	}
+	return false
+}
+
 @(private = "file")
 check_expect_once :: proc(
 	s: ^driver.Session,
 	st: ^Step,
 	allocator: mem.Allocator,
-) -> (passed: bool, detail: string) {
+) -> (passed: bool, hard_err: driver.Driver_Error, detail: string) {
 	switch st.expect_kind {
 	case .None:
-		return false, fmt.aprintf("invalid expect kind", allocator = allocator)
+		return false, .Invalid_Argument, fmt.aprintf("invalid expect kind", allocator = allocator)
 
 	case .Visible:
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		vis := err == .None && es.connected && es.visible
 		driver.element_state_destroy(&es)
-		if vis {
-			return true, ""
+		if is_hard_expect_error(err) {
+			msg := clone_opt(s.last_error_detail, allocator)
+			if len(msg) == 0 {
+				msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(err), allocator = allocator)
+			}
+			return false, err, msg
 		}
-		return false, fmt.aprintf("expected %q to be visible (err=%v)", st.selector, err, allocator = allocator)
+		if vis {
+			return true, .None, ""
+		}
+		return false, .None, fmt.aprintf("expected %q to be visible", st.selector, allocator = allocator)
 
 	case .Hidden:
 		cnt, cerr := driver.locator_count(s, st.selector, allocator)
 		c := cnt.count
 		driver.locator_count_result_destroy(&cnt)
+		if is_hard_expect_error(cerr) {
+			msg := clone_opt(s.last_error_detail, allocator)
+			if len(msg) == 0 {
+				msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(cerr), allocator = allocator)
+			}
+			return false, cerr, msg
+		}
 		if cerr == .None && c == 0 {
-			return true, ""
+			return true, .None, ""
+		}
+		if cerr == .None && c > 1 {
+			return false, .Ambiguous_Locator, fmt.aprintf("ambiguous locator %q matched %d elements", st.selector, c, allocator = allocator)
 		}
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		vis := err == .None && es.connected && es.visible
 		driver.element_state_destroy(&es)
-		if !vis {
-			return true, ""
+		if is_hard_expect_error(err) {
+			msg := clone_opt(s.last_error_detail, allocator)
+			if len(msg) == 0 {
+				msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(err), allocator = allocator)
+			}
+			return false, err, msg
 		}
-		return false, fmt.aprintf("expected %q to be hidden", st.selector, allocator = allocator)
+		if !vis {
+			return true, .None, ""
+		}
+		return false, .None, fmt.aprintf("expected %q to be hidden", st.selector, allocator = allocator)
 
 	case .Text, .Text_Contains:
 		if len(st.selector) == 0 {
@@ -165,121 +257,205 @@ check_expect_once :: proc(
 				allocator,
 			)
 			if err != .None {
-				return false, fmt.aprintf("failed to read body text: %v", err, allocator = allocator)
+				if is_hard_expect_error(err) {
+					return false, err, fmt.aprintf("failed to read body text: %s", driver.driver_error_code(err), allocator = allocator)
+				}
+				return false, .None, fmt.aprintf("failed to read body text", allocator = allocator)
 			}
 			defer delete(body, allocator)
 			ok := (body == st.text) if st.expect_kind == .Text else strings.contains(body, st.text)
 			if ok {
-				return true, ""
+				return true, .None, ""
 			}
-			return false, fmt.aprintf("expected body text %q", st.text, allocator = allocator)
+			return false, .None, fmt.aprintf("expected body text %q", st.text, allocator = allocator)
 		}
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		defer driver.element_state_destroy(&es)
 		if err != .None {
-			return false, fmt.aprintf("locator %q not ready: %v", st.selector, err, allocator = allocator)
+			if is_hard_expect_error(err) {
+				msg := clone_opt(s.last_error_detail, allocator)
+				if len(msg) == 0 {
+					msg = fmt.aprintf("locator %q failed: %s", st.selector, driver.driver_error_code(err), allocator = allocator)
+				}
+				return false, err, msg
+			}
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
 		}
 		ok := (es.text == st.text) if st.expect_kind == .Text else strings.contains(es.text, st.text)
 		if ok {
-			return true, ""
+			return true, .None, ""
 		}
-		return false, fmt.aprintf("expected %q text %q, got %q", st.selector, st.text, es.text, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q text %q, got %q", st.selector, st.text, es.text, allocator = allocator)
 
 	case .Value:
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		defer driver.element_state_destroy(&es)
 		if err != .None {
-			return false, fmt.aprintf("locator %q not ready: %v", st.selector, err, allocator = allocator)
+			if is_hard_expect_error(err) {
+				return false, err, clone_opt(s.last_error_detail, allocator)
+			}
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
 		}
 		if es.value == st.value {
-			return true, ""
+			return true, .None, ""
 		}
-		return false, fmt.aprintf("expected %q value %q, got %q", st.selector, st.value, es.value, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q value %q, got %q", st.selector, st.value, es.value, allocator = allocator)
 
 	case .Checked, .Unchecked:
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		defer driver.element_state_destroy(&es)
 		if err != .None {
-			return false, fmt.aprintf("locator %q not ready: %v", st.selector, err, allocator = allocator)
+			if is_hard_expect_error(err) {
+				return false, err, clone_opt(s.last_error_detail, allocator)
+			}
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
 		}
 		want := st.expect_kind == .Checked
 		if es.checked == want {
-			return true, ""
+			return true, .None, ""
 		}
-		return false, fmt.aprintf("expected %q checked=%v, got %v", st.selector, want, es.checked, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q checked=%v, got %v", st.selector, want, es.checked, allocator = allocator)
 
 	case .Enabled, .Disabled:
 		es, err := driver.read_element_state(s, st.selector, "", allocator)
 		defer driver.element_state_destroy(&es)
 		if err != .None {
-			return false, fmt.aprintf("locator %q not ready: %v", st.selector, err, allocator = allocator)
+			if is_hard_expect_error(err) {
+				return false, err, clone_opt(s.last_error_detail, allocator)
+			}
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
 		}
 		want := st.expect_kind == .Enabled
 		if es.enabled == want {
-			return true, ""
+			return true, .None, ""
 		}
-		return false, fmt.aprintf("expected %q enabled=%v, got %v", st.selector, want, es.enabled, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q enabled=%v, got %v", st.selector, want, es.enabled, allocator = allocator)
 
 	case .Count:
 		cnt, cerr := driver.locator_count(s, st.selector, allocator)
 		c := cnt.count
 		driver.locator_count_result_destroy(&cnt)
 		if cerr != .None {
-			return false, fmt.aprintf("locator %q count error: %v", st.selector, cerr, allocator = allocator)
+			if is_hard_expect_error(cerr) {
+				return false, cerr, clone_opt(s.last_error_detail, allocator)
+			}
+			return false, .None, fmt.aprintf("locator %q count failed", st.selector, allocator = allocator)
 		}
 		if c == st.count {
-			return true, ""
+			return true, .None, ""
 		}
-		return false, fmt.aprintf("expected %q count=%d, got %d", st.selector, st.count, c, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q count=%d, got %d", st.selector, st.count, c, allocator = allocator)
 
 	case .Attr:
 		es, err := driver.read_element_state(s, st.selector, st.attr, allocator)
 		defer driver.element_state_destroy(&es)
 		if err != .None {
-			return false, fmt.aprintf("locator %q not ready: %v", st.selector, err, allocator = allocator)
+			if is_hard_expect_error(err) {
+				return false, err, clone_opt(s.last_error_detail, allocator)
+			}
+			return false, .None, fmt.aprintf("locator %q not found", st.selector, allocator = allocator)
 		}
 		if es.has_attr && (len(st.value) == 0 || es.attr == st.value) {
-			return true, ""
+			return true, .None, ""
 		}
-		return false, fmt.aprintf("expected %q attr %s=%q, got %q (present=%v)", st.selector, st.attr, st.value, es.attr, es.has_attr, allocator = allocator)
+		return false, .None, fmt.aprintf("expected %q attr %s=%q, got %q (present=%v)", st.selector, st.attr, st.value, es.attr, es.has_attr, allocator = allocator)
 
 	case .URL, .URL_Contains:
 		u, err := driver.current_url(s, allocator)
 		if err != .None {
-			return false, fmt.aprintf("failed to read URL: %v", err, allocator = allocator)
+			if is_hard_expect_error(err) {
+				return false, err, fmt.aprintf("failed to read URL: %s", driver.driver_error_code(err), allocator = allocator)
+			}
+			return false, .None, fmt.aprintf("failed to read URL", allocator = allocator)
 		}
 		defer delete(u, allocator)
 		ok := (u == st.url) if st.expect_kind == .URL else strings.contains(u, st.url)
 		if ok {
-			return true, ""
+			return true, .None, ""
 		}
-		return false, fmt.aprintf("expected URL %q, got %q", st.url, u, allocator = allocator)
+		return false, .None, fmt.aprintf("expected URL %q, got %q", st.url, u, allocator = allocator)
 
 	case .Title, .Title_Contains:
 		title, err := driver.page_title(s, allocator)
 		if err != .None {
-			return false, fmt.aprintf("failed to read title: %v", err, allocator = allocator)
+			if is_hard_expect_error(err) {
+				return false, err, fmt.aprintf("failed to read title: %s", driver.driver_error_code(err), allocator = allocator)
+			}
+			return false, .None, fmt.aprintf("failed to read title", allocator = allocator)
 		}
 		defer delete(title, allocator)
 		want := st.text if len(st.text) > 0 else st.value
 		ok := (title == want) if st.expect_kind == .Title else strings.contains(title, want)
 		if ok {
-			return true, ""
+			return true, .None, ""
 		}
-		return false, fmt.aprintf("expected title %q, got %q", want, title, allocator = allocator)
+		return false, .None, fmt.aprintf("expected title %q, got %q", want, title, allocator = allocator)
 
 	case .Eval_Truthy:
-		val, err := driver.eval_string(s, fmt.aprintf("Boolean(%s)", st.expr, allocator = allocator), allocator)
+		// B-P0-5: Free wrapped expression string on EVERY poll iteration (zero heap leak!).
+		wrapped := fmt.aprintf("Boolean(%s)", st.expr, allocator = allocator)
+		defer delete(wrapped, allocator)
+		val, err := driver.eval_string(s, wrapped, allocator)
 		if err != .None {
-			return false, fmt.aprintf("eval failed: %v", err, allocator = allocator)
+			if is_hard_expect_error(err) {
+				msg := clone_opt(s.last_error_detail, allocator)
+				if len(msg) == 0 {
+					msg = fmt.aprintf("eval(%s) failed: %s", st.expr, driver.driver_error_code(err), allocator = allocator)
+				}
+				return false, err, msg
+			}
+			return false, .None, fmt.aprintf("eval(%s) failed", st.expr, allocator = allocator)
 		}
 		defer delete(val, allocator)
 		if val == "true" {
-			return true, ""
+			return true, .None, ""
 		}
-		return false, fmt.aprintf("expected eval(%s) to be truthy, got %q", st.expr, val, allocator = allocator)
+		return false, .None, fmt.aprintf("expected eval(%s) to be truthy, got %q", st.expr, val, allocator = allocator)
+
+	case .Console_Clean:
+		con := cdp.session_console_snapshot(s.cdp, s.session_id, 0, allocator)
+		defer cdp.console_snapshot_destroy(con, allocator)
+		exs := cdp.session_exception_snapshot(s.cdp, s.session_id, 0, allocator)
+		defer cdp.exception_snapshot_destroy(exs, allocator)
+		err_cnt := len(exs)
+		first_msg := ""
+		if len(exs) > 0 {
+			first_msg = exs[0].text
+		}
+		for ce in con {
+			if ce.level == "error" {
+				err_cnt += 1
+				if len(first_msg) == 0 {
+					first_msg = ce.text
+				}
+			}
+		}
+		if err_cnt == 0 {
+			return true, .None, ""
+		}
+		return false, .None, fmt.aprintf("console not clean: %d error(s), first=%q", err_cnt, first_msg, allocator = allocator)
+
+	case .Network_Ok:
+		net_all := cdp.session_network_snapshot(s.cdp, s.session_id, 0, allocator)
+		defer cdp.network_snapshot_destroy(net_all, allocator)
+		bad_cnt := 0
+		first_url := ""
+		first_status: i64 = 0
+		for ne in net_all {
+			if ne.failed || ne.status >= 400 {
+				bad_cnt += 1
+				if len(first_url) == 0 {
+					first_url = ne.url
+					first_status = ne.status
+				}
+			}
+		}
+		if bad_cnt == 0 {
+			return true, .None, ""
+		}
+		return false, .None, fmt.aprintf("network errors: %d failed/4xx+ request(s), first=%s (status=%d)", bad_cnt, first_url, first_status, allocator = allocator)
 	}
-	return false, ""
+	return false, .None, ""
 }
 
 @(private = "file")
@@ -288,7 +464,7 @@ exec_expect_auto_retry :: proc(
 	st: ^Step,
 	default_timeout_ms: int,
 	allocator: mem.Allocator,
-) -> (ok: bool, detail: string) {
+) -> (ok: bool, err_code: string, detail: string) {
 	timeout := st.timeout_ms if st.timeout_ms > 0 else default_timeout_ms
 	if timeout <= 0 {
 		timeout = 5000
@@ -298,14 +474,22 @@ exec_expect_auto_retry :: proc(
 	}
 	last_detail := ""
 	for {
-		matched, msg := check_expect_once(s, st, allocator)
+		matched, hard_err, msg := check_expect_once(s, st, allocator)
+		// B-P0-7: NEVER flip a hard error to `true` on `negate = true`!
+		if hard_err != .None {
+			delete(last_detail, allocator)
+			if len(msg) == 0 {
+				msg = fmt.aprintf("expect failed with %s", driver.driver_error_code(hard_err), allocator = allocator)
+			}
+			return false, driver.driver_error_code(hard_err), msg
+		}
 		if st.negate {
 			matched = !matched
 		}
 		if matched {
 			delete(msg, allocator)
 			delete(last_detail, allocator)
-			return true, ""
+			return true, "", ""
 		}
 		delete(last_detail, allocator)
 		last_detail = msg
@@ -313,7 +497,13 @@ exec_expect_auto_retry :: proc(
 			last_detail = fmt.aprintf("negated assertion remained true for %q", st.selector, allocator = allocator)
 		}
 		if time.tick_now()._nsec >= deadline._nsec {
-			return false, last_detail
+			code := DIAG_X_EXPECT_FAILED
+			if st.expect_kind == .Console_Clean {
+				code = DIAG_X_CONSOLE_ERROR
+			} else if st.expect_kind == .Network_Ok {
+				code = DIAG_X_NETWORK_ERROR
+			}
+			return false, code, last_detail
 		}
 		time.sleep(50 * time.Millisecond)
 	}
@@ -328,6 +518,9 @@ exec_single_step :: proc(
 	default_timeout_ms: int,
 	allocator: mem.Allocator,
 ) -> Step_Result {
+	// B-P1-7: Clear stale error detail from any previous step before starting!
+	driver.clear_session_error(s)
+
 	t0 := time.tick_now()
 	res := Step_Result{
 		index  = st.index,
@@ -337,6 +530,7 @@ exec_single_step :: proc(
 	timeout := st.timeout_ms if st.timeout_ms > 0 else default_timeout_ms
 
 	derr := driver.Driver_Error.None
+	custom_code := ""
 	custom_err := ""
 
 	switch st.kind {
@@ -401,7 +595,7 @@ exec_single_step :: proc(
 
 	case .Dialog:
 		accept := st.accept if st.has_accept else true
-		driver.dialog(s, accept, st.prompt_text)
+		driver.dialog(s, accept, st.prompt_text, st.has_prompt_text)
 
 	case .Wait:
 		if st.state == "networkidle" {
@@ -417,9 +611,10 @@ exec_single_step :: proc(
 		}
 
 	case .Expect:
-		ok, msg := exec_expect_auto_retry(s, st, timeout, allocator)
+		ok, code, msg := exec_expect_auto_retry(s, st, timeout, allocator)
 		if !ok {
 			derr = .Timeout
+			custom_code = code
 			custom_err = msg
 		}
 
@@ -540,6 +735,9 @@ exec_single_step :: proc(
 			} else {
 				res.artifact_path = clone_opt(rec.ffconcat_path, allocator)
 			}
+			if len(rec.warning) > 0 {
+				res.output = clone_opt(rec.warning, allocator)
+			}
 		}
 		driver.recording_result_destroy(&rec)
 	}
@@ -549,17 +747,23 @@ exec_single_step :: proc(
 		res.ok = true
 	} else {
 		res.ok = false
-		res.error_code = fmt.aprintf("%v", derr, allocator = allocator)
+		// B-P0-11: Emit stable X94xx diagnostic codes everywhere (NEVER raw Odin enum names!).
+		code := custom_code if len(custom_code) > 0 else driver.driver_error_code(derr)
+		res.error_code = clone_opt(code, allocator)
 		if len(custom_err) > 0 {
 			res.error_msg = custom_err
 		} else if len(s.last_error_detail) > 0 {
 			res.error_msg = clone_opt(s.last_error_detail, allocator)
 		} else {
-			res.error_msg = fmt.aprintf("step %s failed: %v", res.action, derr, allocator = allocator)
+			res.error_msg = fmt.aprintf("step %s failed (%s)", res.action, code, allocator = allocator)
 		}
 
-		// Automatic failure screenshot + A11y snapshot!
+		// Automatic failure screenshot + A11y snapshot with 2000ms timeout cap (B-P1-7)!
 		if len(run_dir) > 0 {
+			saved_timeout := s.default_timeout_ms
+			s.default_timeout_ms = 2000
+			defer s.default_timeout_ms = saved_timeout
+
 			f_png_name := fmt.aprintf("failure-step-%02d.png", st.index + 1, allocator = allocator)
 			defer delete(f_png_name, allocator)
 			if f_png, ferr := resolve_artifact_path(run_dir, "", f_png_name, allocator); ferr == .None {
@@ -609,12 +813,22 @@ run_scenario :: proc(
 	owns_browser := false
 	if br == nil {
 		launched, detail, berr := driver.browser_launch(opts.browser_opts, allocator)
-		delete(detail, allocator)
 		if berr != .None {
-			delete(run_id, allocator)
-			delete(run_dir, allocator)
-			return {}, .Browser_Failed
+			// B-P1-10: Preserve browser_launch detail (including X9451 candidates!) on Run_Result.
+			return Run_Result{
+				scenario_name = clone_opt(sc.name, allocator),
+				run_id        = run_id,
+				run_dir       = run_dir,
+				passed        = false,
+				total_steps   = len(sc.steps),
+				failed_step   = -1,
+				duration_ms   = f64(time.tick_since(t0)) / f64(time.Millisecond),
+				error_code    = clone_opt(DIAG_X_BROWSER_LAUNCH, allocator),
+				error_detail  = detail,
+				allocator     = allocator,
+			}, .Browser_Failed
 		}
+		delete(detail, allocator)
 		br = launched
 		owns_browser = true
 	}
@@ -624,30 +838,45 @@ run_scenario :: proc(
 
 	def_to := opts.default_timeout_ms if opts.default_timeout_ms > 0 else (sc.timeout_ms if sc.timeout_ms > 0 else 10_000)
 	vw, vh := 1280, 720
+	dpr := 1.0
+	mob := false
 	if len(sc.viewport) > 0 {
-		if pw, ph, _, _, pok := driver.parse_viewport_preset(sc.viewport); pok {
+		if pw, ph, pdpr, pmob, pok := driver.parse_viewport_preset(sc.viewport); pok {
 			vw = pw
 			vh = ph
+			dpr = pdpr
+			mob = pmob
 		}
 	}
 
 	sess, serr := driver.session_create(
 		br.cdp,
 		driver.Session_Options{
-			viewport_width     = vw,
-			viewport_height    = vh,
-			default_timeout_ms = def_to,
-			workspace_root     = opts.workspace_root,
-			artifacts_dir      = run_dir,
-			color_scheme       = sc.color_scheme,
-			reduced_motion     = sc.reduced_motion,
+			viewport_width      = vw,
+			viewport_height     = vh,
+			device_scale_factor = dpr,
+			mobile              = mob,
+			default_timeout_ms  = def_to,
+			workspace_root      = opts.workspace_root,
+			artifacts_dir       = run_dir,
+			color_scheme        = sc.color_scheme,
+			reduced_motion      = sc.reduced_motion,
 		},
 		allocator,
 	)
 	if serr != .None {
-		delete(run_id, allocator)
-		delete(run_dir, allocator)
-		return {}, .Browser_Failed
+		return Run_Result{
+			scenario_name = clone_opt(sc.name, allocator),
+			run_id        = run_id,
+			run_dir       = run_dir,
+			passed        = false,
+			total_steps   = len(sc.steps),
+			failed_step   = -1,
+			duration_ms   = f64(time.tick_since(t0)) / f64(time.Millisecond),
+			error_code    = clone_opt(driver.driver_error_code(serr), allocator),
+			error_detail  = fmt.aprintf("failed to create browser session (%s)", driver.driver_error_code(serr), allocator = allocator),
+			allocator     = allocator,
+		}, .Browser_Failed
 	}
 	defer driver.session_close(sess)
 
@@ -675,10 +904,38 @@ run_scenario :: proc(
 		}
 	}
 
-	// Capture console & network error tails (always captured on failure; concise tail on pass).
-	console_tail := cdp.session_console_snapshot(br.cdp, sess.session_id, 20, allocator)
-	exceptions := cdp.session_exception_snapshot(br.cdp, sess.session_id, 10, allocator)
-	all_net := cdp.session_network_snapshot(br.cdp, sess.session_id, 64, allocator)
+	// Capture full console, exception, and network error telemetry!
+	all_console := cdp.session_console_snapshot(br.cdp, sess.session_id, 0, allocator)
+	console_err_count := 0
+	first_console_err := ""
+	for ce in all_console {
+		if ce.level == "error" {
+			console_err_count += 1
+			if len(first_console_err) == 0 {
+				first_console_err = ce.text
+			}
+		}
+	}
+	// Keep tail of up to 20 console entries on Run_Result.
+	tail_start := max(0, len(all_console) - 20)
+	tail_len := len(all_console) - tail_start
+	console_tail, _ := make([]cdp.Console_Entry, tail_len, allocator)
+	for i in 0 ..< tail_len {
+		src := all_console[tail_start + i]
+		console_tail[i] = cdp.Console_Entry{
+			level        = clone_opt(src.level, allocator),
+			text         = clone_opt(src.text, allocator),
+			timestamp_ms = src.timestamp_ms,
+		}
+	}
+
+	exceptions := cdp.session_exception_snapshot(br.cdp, sess.session_id, 0, allocator)
+	if len(exceptions) > 0 && len(first_console_err) == 0 {
+		first_console_err = exceptions[0].text
+	}
+
+	// B-P1-10: Scan FULL network ring (max_items = 0) instead of only the last 64!
+	all_net := cdp.session_network_snapshot(br.cdp, sess.session_id, 0, allocator)
 	net_errs_dyn, _ := make([dynamic]cdp.Network_Entry, 0, 16, allocator)
 	for ne in all_net {
 		if ne.failed || ne.status >= 400 {
@@ -695,19 +952,67 @@ run_scenario :: proc(
 	}
 	cdp.network_snapshot_destroy(all_net, allocator)
 
+	// B-P0-12: Enforce `fail_on_console_error` and `fail_on_network_error`!
+	run_err_code := ""
+	run_err_detail := ""
+	fail_console := sc.fail_on_console_error || opts.fail_on_console_error
+	fail_net := sc.fail_on_network_error || opts.fail_on_network_error
+	if passed && fail_console && (console_err_count > 0 || len(exceptions) > 0) {
+		passed = false
+		run_err_code = clone_opt(DIAG_X_CONSOLE_ERROR, allocator)
+		run_err_detail = fmt.aprintf(
+			"fail_on_console_error: %d console error(s), %d exception(s); first=%q",
+			console_err_count,
+			len(exceptions),
+			first_console_err,
+			allocator = allocator,
+		)
+	} else if passed && fail_net && len(net_errs_dyn) > 0 {
+		passed = false
+		run_err_code = clone_opt(DIAG_X_NETWORK_ERROR, allocator)
+		run_err_detail = fmt.aprintf(
+			"fail_on_network_error: %d failed/4xx+ request(s); first=%s (status=%d)",
+			len(net_errs_dyn),
+			net_errs_dyn[0].url,
+			net_errs_dyn[0].status,
+			allocator = allocator,
+		)
+	}
+	cdp.console_snapshot_destroy(all_console, allocator)
+
+	// B-P1-7: If a screencast is still active on failure, finalize it to `failure-recording.mp4`!
+	failure_recording := ""
+	if !passed && sess.screencast != nil && len(run_dir) > 0 {
+		if mp4_path, perr := resolve_artifact_path(run_dir, "", "failure-recording.mp4", allocator); perr == .None {
+			rec, rerr := driver.record_stop(sess, mp4_path, allocator)
+			if rerr == .None {
+				if rec.mp4_assembled && len(rec.mp4_path) > 0 {
+					failure_recording = clone_opt(rec.mp4_path, allocator)
+				} else if len(rec.ffconcat_path) > 0 {
+					failure_recording = clone_opt(rec.ffconcat_path, allocator)
+				}
+			}
+			driver.recording_result_destroy(&rec)
+			delete(mp4_path, allocator)
+		}
+	}
+
 	return Run_Result{
-		scenario_name  = clone_opt(sc.name, allocator),
-		run_id         = run_id,
-		run_dir        = run_dir,
-		passed         = passed,
-		total_steps    = len(sc.steps),
-		passed_steps   = passed_steps,
-		failed_step    = failed_step,
-		duration_ms    = f64(time.tick_since(t0)) / f64(time.Millisecond),
-		steps          = step_results[:],
-		console_tail   = console_tail,
-		network_errors = net_errs_dyn[:],
-		exceptions     = exceptions,
-		allocator      = allocator,
+		scenario_name     = clone_opt(sc.name, allocator),
+		run_id            = run_id,
+		run_dir           = run_dir,
+		passed            = passed,
+		total_steps       = len(sc.steps),
+		passed_steps      = passed_steps,
+		failed_step       = failed_step,
+		duration_ms       = f64(time.tick_since(t0)) / f64(time.Millisecond),
+		error_code        = run_err_code,
+		error_detail      = run_err_detail,
+		failure_recording = failure_recording,
+		steps             = step_results[:],
+		console_tail      = console_tail,
+		network_errors    = net_errs_dyn[:],
+		exceptions        = exceptions,
+		allocator         = allocator,
 	}, .None if passed else .Step_Failed
 }

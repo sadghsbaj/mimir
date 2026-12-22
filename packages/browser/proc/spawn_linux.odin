@@ -82,9 +82,44 @@ build_merged_env :: proc(overrides: []string, allocator: mem.Allocator) -> (ptrs
 	return build_cstr_array(merged[:], allocator)
 }
 
+@(private = "file")
+child_close_fds_above_2 :: proc "contextless" (keep_fd: linux.Fd) {
+	if keep_fd > 3 {
+		err1 := linux.close_range(linux.Fd(3), keep_fd - 1, {})
+		err2 := linux.close_range(keep_fd + 1, linux.Fd(max(i32)), {})
+		if err1 == .NONE || err2 == .NONE {
+			return
+		}
+	} else if keep_fd == 3 {
+		if linux.close_range(linux.Fd(4), linux.Fd(max(i32)), {}) == .NONE {
+			return
+		}
+	} else {
+		if linux.close_range(linux.Fd(3), linux.Fd(max(i32)), {}) == .NONE {
+			return
+		}
+	}
+	// Fallback when kernel lacks close_range (< 5.9).
+	for fd := linux.Fd(3); fd < 1024; fd += 1 {
+		if fd != keep_fd {
+			_ = linux.close(fd)
+		}
+	}
+}
+
+@(private = "file")
+child_dup_to_std :: proc "contextless" (src: linux.Fd, dst: linux.Fd) {
+	if src == dst {
+		// Clear FD_CLOEXEC so the descriptor survives execve.
+		_ = linux.fcntl(dst, linux.F_SETFD, {})
+	} else {
+		_, _ = linux.dup2(src, dst)
+	}
+}
+
 // Spawn a child process directly via fork + execve (NEVER /bin/sh) on the caller's thread.
 // Enforces setpgid(0, 0), PR_SET_PDEATHSIG(SIGKILL) with 4 uint args + getppid race check,
-// and an O_CLOEXEC exec-error pipe so execve failures are immediately reported to the parent.
+// FD >= 3 relocation & full FD hygiene, and an O_CLOEXEC exec-error pipe.
 @(require_results)
 spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_Process, Proc_Error) {
 	if len(opts.argv) == 0 || len(opts.argv[0]) == 0 {
@@ -168,6 +203,32 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 		// Child process: strictly async-signal-safe syscalls only (zero allocations).
 		_ = linux.close(exec_pipe[0])
 
+		// Relocate exec_pipe[1] to FD >= 3 if <= 2 before dup2ing stdin/stdout/stderr.
+		err_w := exec_pipe[1]
+		if err_w <= 2 {
+			new_fd, derr := linux.fcntl(err_w, linux.F_DUPFD_CLOEXEC, linux.Fd(3))
+			if derr == .NONE && new_fd >= 3 {
+				_ = linux.close(err_w)
+				err_w = new_fd
+			}
+		}
+
+		// Relocate stdout/stderr write ends above 2 if they collide with stdio slots we're about to overwrite.
+		out_w := stdout_pipe[1]
+		if opts.capture_stdout && out_w >= 0 && out_w <= 2 && out_w != 1 {
+			if nfd, derr := linux.fcntl(out_w, linux.F_DUPFD_CLOEXEC, linux.Fd(3)); derr == .NONE && nfd >= 3 {
+				_ = linux.close(out_w)
+				out_w = nfd
+			}
+		}
+		se_w := stderr_pipe[1]
+		if opts.capture_stderr && se_w >= 0 && se_w <= 2 && se_w != 2 {
+			if nfd, derr := linux.fcntl(se_w, linux.F_DUPFD_CLOEXEC, linux.Fd(3)); derr == .NONE && nfd >= 3 {
+				_ = linux.close(se_w)
+				se_w = nfd
+			}
+		}
+
 		if opts.new_process_group {
 			_ = linux.setpgid(0, 0)
 		}
@@ -182,20 +243,18 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 		// Redirect stdin to /dev/null.
 		devnull_r, dn_err := linux.open("/dev/null", {})
 		if dn_err == .NONE {
-			_, _ = linux.dup2(devnull_r, linux.Fd(0))
+			child_dup_to_std(devnull_r, linux.Fd(0))
 			if devnull_r > 2 {
 				_ = linux.close(devnull_r)
 			}
 		}
 
 		if opts.capture_stdout {
-			_, _ = linux.dup2(stdout_pipe[1], linux.Fd(1))
-			_ = linux.close(stdout_pipe[0])
-			_ = linux.close(stdout_pipe[1])
+			child_dup_to_std(out_w, linux.Fd(1))
 		} else if opts.merge_stdout_to_null {
 			devnull_w, dnw_err := linux.open("/dev/null", {.WRONLY})
 			if dnw_err == .NONE {
-				_, _ = linux.dup2(devnull_w, linux.Fd(1))
+				child_dup_to_std(devnull_w, linux.Fd(1))
 				if devnull_w > 2 {
 					_ = linux.close(devnull_w)
 				}
@@ -203,18 +262,19 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 		}
 
 		if opts.capture_stderr {
-			_, _ = linux.dup2(stderr_pipe[1], linux.Fd(2))
-			_ = linux.close(stderr_pipe[0])
-			_ = linux.close(stderr_pipe[1])
+			child_dup_to_std(se_w, linux.Fd(2))
 		}
+
+		// Close ALL inherited descriptors >= 3 except exec-error pipe `err_w`.
+		child_close_fds_above_2(err_w)
 
 		if cwd_c != nil {
 			chdir_err := linux.chdir(cwd_c)
 			if chdir_err != .NONE {
 				code := i32(chdir_err)
 				buf := transmute([4]u8)code
-				_, _ = linux.write(exec_pipe[1], buf[:])
-				_ = linux.close(exec_pipe[1])
+				_, _ = linux.write(err_w, buf[:])
+				_ = linux.close(err_w)
 				linux.exit(126)
 			}
 		}
@@ -222,8 +282,8 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 		exec_errno := linux.execve(path_c, raw_data(argv_c), raw_data(envp_c))
 		code := i32(exec_errno)
 		buf := transmute([4]u8)code
-		_, _ = linux.write(exec_pipe[1], buf[:])
-		_ = linux.close(exec_pipe[1])
+		_, _ = linux.write(err_w, buf[:])
+		_ = linux.close(err_w)
 		linux.exit(127)
 	}
 
@@ -256,9 +316,14 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 	_ = linux.close(exec_pipe[0])
 
 	if got > 0 {
-		// Child failed before/during execve -> reap immediately and close pipes.
+		// Child failed before/during execve -> reap immediately (EINTR-safe!) and close pipes.
 		status: u32
-		_, _ = linux.wait4(pid, &status, {}, nil)
+		for {
+			_, werr := linux.wait4(pid, &status, {}, nil)
+			if werr != .EINTR {
+				break
+			}
+		}
 		if stderr_pipe[0] >= 0 {
 			_ = linux.close(stderr_pipe[0])
 		}
@@ -323,8 +388,9 @@ close_fd :: proc(fd: i32) {
 	}
 }
 
+// Guard `pgid <= 1` so we NEVER accidentally invoke `kill(-1, SIGKILL)` (all user processes)!
 signal_process_group :: proc(pgid: i32, sig: Process_Signal) -> bool {
-	if pgid <= 0 {
+	if pgid <= 1 {
 		return false
 	}
 	lsig: linux.Signal
@@ -342,6 +408,9 @@ signal_process_group :: proc(pgid: i32, sig: Process_Signal) -> bool {
 
 signal_pid :: proc(pid: i32, sig: Process_Signal) -> bool {
 	if pid <= 0 {
+		return false
+	}
+	if pid <= 1 && sig != .Zero {
 		return false
 	}
 	lsig: linux.Signal
@@ -362,24 +431,29 @@ try_wait :: proc(child: ^Child_Process) -> bool {
 		return true
 	}
 	status: u32
-	wpid, werr := linux.wait4(linux.Pid(child.pid), &status, {.WNOHANG}, nil)
-	if werr == .ECHILD {
+	for {
+		wpid, werr := linux.wait4(linux.Pid(child.pid), &status, {.WNOHANG}, nil)
+		if werr == .EINTR {
+			continue
+		}
+		if werr == .ECHILD {
+			child.alive = false
+			return true
+		}
+		if werr != .NONE || wpid == 0 {
+			return false
+		}
 		child.alive = false
+		if linux.WIFEXITED(status) {
+			child.exit_code = i32(linux.WEXITSTATUS(status))
+			child.signaled = false
+		} else if linux.WIFSIGNALED(status) {
+			child.signaled = true
+			child.signal = i32(status & 0x7f)
+			child.exit_code = 128 + child.signal
+		}
 		return true
 	}
-	if werr != .NONE || wpid == 0 {
-		return false
-	}
-	child.alive = false
-	if linux.WIFEXITED(status) {
-		child.exit_code = i32(linux.WEXITSTATUS(status))
-		child.signaled = false
-	} else if linux.WIFSIGNALED(status) {
-		child.signaled = true
-		child.signal = i32(status & 0x7f)
-		child.exit_code = 128 + child.signal
-	}
-	return true
 }
 
 wait_timeout :: proc(child: ^Child_Process, timeout_ms: int) -> bool {
@@ -412,12 +486,81 @@ is_pid_alive :: proc(pid: i32) -> bool {
 	return err == .NONE || err == .EPERM
 }
 
+@(require_results)
+current_euid :: proc() -> u32 {
+	return u32(linux.geteuid())
+}
+
+// Verify `path` is a real directory (not a symlink!) owned by current EUID with mode 0700 (no group/other bits).
+// Creates it with 0700 if absent, then verifies via lstat().
+@(require_results)
+ensure_owner_only_dir :: proc(path: string, allocator: mem.Allocator) -> bool {
+	if len(path) == 0 {
+		return false
+	}
+	path_c, cerr := strings.clone_to_cstring(path, allocator)
+	if cerr != .None {
+		return false
+	}
+	defer delete(path_c, allocator)
+
+	mode_0700 := linux.Mode{.IRUSR, .IWUSR, .IXUSR}
+	merr := linux.mkdir(path_c, mode_0700)
+	if merr != .NONE && merr != .EEXIST {
+		// Try creating parents via os.make_directory_all then mkdir/verify leaf.
+		if mk_err := os.make_directory_all(path, os.perm(0o700)); mk_err != nil && !os.is_directory(path) {
+			return false
+		}
+	}
+
+	st: linux.Stat
+	if linux.lstat(path_c, &st) != .NONE {
+		return false
+	}
+	raw_mode := transmute(u32)st.mode
+	is_dir := (raw_mode & 0o170000) == 0o040000
+	if !is_dir {
+		return false
+	}
+	if st.uid != linux.geteuid() {
+		return false
+	}
+	if (raw_mode & 0o077) != 0 {
+		// Tighten perms if we own it, then re-verify.
+		if linux.chmod(path_c, mode_0700) != .NONE {
+			return false
+		}
+		if linux.lstat(path_c, &st) != .NONE {
+			return false
+		}
+		raw_mode = transmute(u32)st.mode
+		if (raw_mode & 0o170000) != 0o040000 || st.uid != linux.geteuid() || (raw_mode & 0o077) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Exclusively create a new 0700 directory (fails if target already exists or is a symlink).
+@(require_results)
+mkdir_exclusive_0700 :: proc(path: string, allocator: mem.Allocator) -> bool {
+	if len(path) == 0 {
+		return false
+	}
+	path_c, cerr := strings.clone_to_cstring(path, allocator)
+	if cerr != .None {
+		return false
+	}
+	defer delete(path_c, allocator)
+	return linux.mkdir(path_c, linux.Mode{.IRUSR, .IWUSR, .IXUSR}) == .NONE
+}
+
 // Check whether any non-zombie process is still running in process group `pgid`.
 // Uses `/proc/<pid>/stat` on Linux so dead reparented zombies under a non-reaping container PID 1
 // are not mistaken for surviving live processes.
 @(require_results)
 has_live_process_in_pgid :: proc(pgid: i32, allocator: mem.Allocator) -> bool {
-	if pgid <= 0 {
+	if pgid <= 1 {
 		return false
 	}
 	if !signal_process_group(pgid, .Zero) {
@@ -446,15 +589,11 @@ has_live_process_in_pgid :: proc(pgid: i32, allocator: mem.Allocator) -> bool {
 			continue
 		}
 		s := string(data)
-		// Format: `<pid> (<comm>) <state> <ppid> <pgrp> ...`
-		// Find last `)` because `<comm>` can contain spaces or parentheses.
 		rparen := strings.last_index_byte(s, ')')
 		is_live_member := false
 		if rparen >= 0 && rparen + 2 < len(s) {
 			rest := strings.trim_left_space(s[rparen + 1:])
-			// Fields after `)`: state ppid pgrp ...
 			if len(rest) > 0 && rest[0] != 'Z' && rest[0] != 'X' {
-				// Skip state, then skip ppid, then parse pgrp.
 				sp1 := strings.index_byte(rest, ' ')
 				if sp1 > 0 {
 					after_state := strings.trim_left_space(rest[sp1 + 1:])

@@ -103,6 +103,8 @@ unquote_string :: proc(raw: string, allocator: mem.Allocator) -> (string, bool) 
 	return cloned, err == .None
 }
 
+// B-P1-1: Only enter quote mode immediately after `=`/`==`/`~=` or inside `[...]`,
+// so unquoted apostrophes/quotes like `text=Don't save` or `label=User's Email` parse cleanly!
 @(private = "file")
 split_chain_segments :: proc(raw: string, allocator: mem.Allocator) -> ([]string, bool) {
 	out, merr := make([dynamic]string, 0, 4, allocator)
@@ -128,7 +130,20 @@ split_chain_segments :: proc(raw: string, allocator: mem.Allocator) -> ([]string
 			continue
 		}
 		if ch == '"' || ch == '\'' {
-			in_quote = ch
+			// Enter quote mode if inside `[...]` OR immediately following `=` (ignoring whitespace).
+			can_quote := bracket_depth > 0
+			if !can_quote {
+				k := i - 1
+				for k >= start && (raw[k] == ' ' || raw[k] == '\t') {
+					k -= 1
+				}
+				if k >= start && raw[k] == '=' {
+					can_quote = true
+				}
+			}
+			if can_quote {
+				in_quote = ch
+			}
 			i += 1
 			continue
 		}
@@ -171,9 +186,6 @@ split_chain_segments :: proc(raw: string, allocator: mem.Allocator) -> ([]string
 
 @(private = "file")
 parse_role_attrs :: proc(seg: ^Locator_Segment, attrs: string, allocator: mem.Allocator) -> bool {
-	// Parse comma- or space-separated attributes inside `[...]`
-	// Supports: name="...", name~="...", exact=true|false, checked=true|false,
-	//           disabled=true|false, level=1..6, pressed=true|false
 	i := 0
 	for i < len(attrs) {
 		for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t' || attrs[i] == ',') {
@@ -200,7 +212,6 @@ parse_role_attrs :: proc(seg: ^Locator_Segment, attrs: string, allocator: mem.Al
 		} else if i < len(attrs) && attrs[i] == '=' {
 			i += 1
 		} else {
-			// Bare boolean attribute like `[checked]` or `[exact]`.
 			switch key {
 			case "exact":
 				seg.exact = true
@@ -325,7 +336,7 @@ parse_single_segment :: proc(part: string, allocator: mem.Allocator) -> (Locator
 		return Locator_Segment{kind = .Nth, nth = n}, true
 	}
 	if strings.has_prefix(part, "role=") {
-		rest := part[5:]
+		rest := strings.trim_space(part[5:])
 		if len(rest) == 0 {
 			return {}, false
 		}
@@ -346,7 +357,12 @@ parse_single_segment :: proc(part: string, allocator: mem.Allocator) -> (Locator
 				return {}, false
 			}
 		} else {
-			seg.role = strings.to_lower(strings.trim_space(rest), allocator)
+			role_name := strings.to_lower(strings.trim_space(rest), allocator)
+			if len(role_name) == 0 {
+				delete(role_name, allocator)
+				return {}, false
+			}
+			seg.role = role_name
 		}
 		return seg, true
 	}
@@ -366,13 +382,29 @@ parse_single_segment :: proc(part: string, allocator: mem.Allocator) -> (Locator
 		}
 		return Locator_Segment{kind = .Text, value = v, exact = false}, true
 	}
+	if strings.has_prefix(part, "label==") {
+		v, ok := unquote_string(part[7:], allocator)
+		if !ok || len(v) == 0 {
+			delete(v, allocator)
+			return {}, false
+		}
+		return Locator_Segment{kind = .Label, value = v, exact = true}, true
+	}
 	if strings.has_prefix(part, "label=") {
 		v, ok := unquote_string(part[6:], allocator)
 		if !ok || len(v) == 0 {
 			delete(v, allocator)
 			return {}, false
 		}
-		return Locator_Segment{kind = .Label, value = v}, true
+		return Locator_Segment{kind = .Label, value = v, exact = false}, true
+	}
+	if strings.has_prefix(part, "placeholder==") {
+		v, ok := unquote_string(part[13:], allocator)
+		if !ok || len(v) == 0 {
+			delete(v, allocator)
+			return {}, false
+		}
+		return Locator_Segment{kind = .Placeholder, value = v, exact = true}, true
 	}
 	if strings.has_prefix(part, "placeholder=") {
 		v, ok := unquote_string(part[12:], allocator)
@@ -380,7 +412,7 @@ parse_single_segment :: proc(part: string, allocator: mem.Allocator) -> (Locator
 			delete(v, allocator)
 			return {}, false
 		}
-		return Locator_Segment{kind = .Placeholder, value = v}, true
+		return Locator_Segment{kind = .Placeholder, value = v, exact = false}, true
 	}
 	if strings.has_prefix(part, "testid=") {
 		v, ok := unquote_string(part[7:], allocator)
@@ -398,7 +430,6 @@ parse_single_segment :: proc(part: string, allocator: mem.Allocator) -> (Locator
 		}
 		return Locator_Segment{kind = .CSS, value = v}, true
 	}
-	// Bare CSS selector.
 	v, err := strings.clone(part, allocator)
 	if err != .None {
 		return {}, false
@@ -417,7 +448,6 @@ parse_locator :: proc(raw: string, allocator: mem.Allocator) -> (Locator, Driver
 		return {}, .Alloc_Failed
 	}
 
-	// Snapshot ref `@eN`
 	if strings.has_prefix(trimmed, "@e") {
 		num_part := trimmed[2:]
 		n, ok := strconv.parse_int(num_part)
@@ -534,9 +564,9 @@ locator_to_json :: proc(loc: ^Locator, w: ^cdp.JSON_Writer) {
 }
 
 Locator_Count_Result :: struct {
-	count:           int,
-	disambiguation:  string,
-	allocator:       mem.Allocator,
+	count:          int,
+	disambiguation: string,
+	allocator:      mem.Allocator,
 }
 
 locator_count_result_destroy :: proc(r: ^Locator_Count_Result) {
@@ -545,6 +575,39 @@ locator_count_result_destroy :: proc(r: ^Locator_Count_Result) {
 	}
 	delete(r.disambiguation, r.allocator)
 	r^ = {}
+}
+
+// Verify a resolved RemoteObject is still connected to the live DOM.
+@(private = "file")
+is_object_connected :: proc(s: ^Session, object_id: string, allocator: mem.Allocator) -> bool {
+	cw: cdp.JSON_Writer
+	if cdp.jw_init(&cw, 160, allocator) != .None {
+		return false
+	}
+	defer cdp.jw_destroy(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_string(&cw, "objectId", object_id)
+	cdp.jw_kv_string(&cw, "functionDeclaration", "function(){ return Boolean(this && this.isConnected); }")
+	cdp.jw_kv_bool(&cw, "returnByValue", true)
+	cdp.jw_end_object(&cw)
+
+	res, err := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 3000, allocator)
+	defer cdp.call_result_destroy(&res)
+	if err != .None || !res.ok {
+		return false
+	}
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
+		return false
+	}
+	defer arena.destroy(&a)
+	if obj, ok := cdp.parse_result_object(&a, res.raw_frame); ok {
+		if ro, rok := json.object_get_object(obj, "result"); rok {
+			v, _ := json.object_get_bool(ro, "value")
+			return v
+		}
+	}
+	return false
 }
 
 // Count matches for a locator and return compact top-5 disambiguation string if count > 1.
@@ -560,11 +623,22 @@ locator_count :: proc(
 	}
 	defer locator_destroy(&loc)
 
+	// B-P1-3: For `@eN`, verify navigation sequence and live DOM attachment!
 	if loc.is_ref {
-		if _, ok := s.ref_table[loc.ref_id]; ok {
-			return Locator_Count_Result{count = 1, allocator = allocator}, .None
+		if s.snapshot_gen == 0 || cdp.session_nav_seq(s.cdp, s.session_id) != s.snapshot_nav_seq {
+			return {}, .Stale_Ref
 		}
-		return Locator_Count_Result{count = 0, allocator = allocator}, .None
+		ref, ok := s.ref_table[loc.ref_id]
+		if !ok || ref.backend_node_id == 0 {
+			return {}, .Stale_Ref
+		}
+		oid, _, rerr := resolve_locator_object(s, raw_locator, allocator)
+		if rerr != .None {
+			return {}, rerr
+		}
+		delete(oid, allocator)
+		release_step_objects(s)
+		return Locator_Count_Result{count = 1, allocator = allocator}, .None
 	}
 
 	sw: cdp.JSON_Writer
@@ -611,6 +685,13 @@ locator_count :: proc(
 	if !v_ok {
 		return {}, .CDP_Failed
 	}
+
+	// B-P1-2: Propagate CSS SyntaxError immediately as .Invalid_Locator!
+	if css_err, has_css_err := json.object_get_string(val_obj, "invalid_css"); has_css_err && len(css_err) > 0 {
+		set_session_error(s, css_err)
+		return {}, .Invalid_Locator
+	}
+
 	cnt, _ := json.object_get_int(val_obj, "count")
 
 	disambig := ""
@@ -673,8 +754,19 @@ resolve_locator_object :: proc(
 	}
 	defer arena.destroy(&a)
 
-	// 1. `@eN` ref resolution via DOM.resolveNode({backendNodeId, objectGroup: "mimir-step"}).
+	// 1. `@eN` ref resolution: check frame_navigated_seq staleness + DOM.resolveNode + isConnected.
 	if loc.is_ref {
+		if s.snapshot_gen == 0 || cdp.session_nav_seq(s.cdp, s.session_id) != s.snapshot_nav_seq {
+			msg := fmt.aprintf(
+				"stale ref %s: page navigated since snapshot gen=%d",
+				loc.ref_id,
+				s.snapshot_gen,
+				allocator = allocator,
+			)
+			set_session_error(s, msg)
+			delete(msg, allocator)
+			return "", 0, .Stale_Ref
+		}
 		ref, ok := s.ref_table[loc.ref_id]
 		if !ok || ref.backend_node_id == 0 {
 			msg := fmt.aprintf(
@@ -713,6 +805,13 @@ resolve_locator_object :: proc(
 		}
 		oid, has_oid := json.object_get_string(ro, "objectId")
 		if !has_oid || len(oid) == 0 {
+			return "", 0, .Stale_Ref
+		}
+		if !is_object_connected(s, oid, allocator) {
+			release_step_objects(s)
+			msg := fmt.aprintf("stale ref %s: element detached from DOM", loc.ref_id, allocator = allocator)
+			set_session_error(s, msg)
+			delete(msg, allocator)
 			return "", 0, .Stale_Ref
 		}
 		cloned, _ := strings.clone(oid, allocator)

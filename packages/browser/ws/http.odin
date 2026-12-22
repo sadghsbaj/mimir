@@ -5,7 +5,6 @@ import "core:c"
 import "core:fmt"
 import "core:mem"
 import "core:net"
-import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -29,10 +28,11 @@ WS_Error :: enum u8 {
 }
 
 Parsed_URL :: struct {
-	scheme: string,
-	host:   string,
-	path:   string,
-	port:   int,
+	scheme:      string,
+	host:        string,
+	path:        string,
+	port:        int,
+	prepend_bar: bool, // True when query-only path (`?x=1`) needs leading `/` on the wire.
 }
 
 HTTP_Response :: struct {
@@ -72,29 +72,98 @@ is_loopback_host :: proc "contextless" (host: string) -> bool {
 	return true
 }
 
+// Strict unsigned base-10 ASCII integer parser (digits 0..9 only, no sign/underscores, overflow safe).
+@(private, require_results)
+parse_strict_dec_int :: proc "contextless" (s: string, max_val: int) -> (int, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	val := 0
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		d := int(ch - '0')
+		if val > (max_val - d) / 10 {
+			return 0, false
+		}
+		val = val * 10 + d
+	}
+	return val, true
+}
+
+// Strict unsigned base-16 ASCII integer parser (0-9, a-f, A-F only, no sign/underscores, overflow safe).
+@(private, require_results)
+parse_strict_hex_int :: proc "contextless" (s: string, max_val: int) -> (int, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	val := 0
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		d: int
+		if ch >= '0' && ch <= '9' {
+			d = int(ch - '0')
+		} else if ch >= 'a' && ch <= 'f' {
+			d = 10 + int(ch - 'a')
+		} else if ch >= 'A' && ch <= 'F' {
+			d = 10 + int(ch - 'A')
+		} else {
+			return 0, false
+		}
+		if val > (max_val - d) / 16 {
+			return 0, false
+		}
+		val = val * 16 + d
+	}
+	return val, true
+}
+
 @(require_results)
 parse_url :: proc(raw_url: string) -> (Parsed_URL, WS_Error) {
-	sep := strings.index(raw_url, "://")
+	if len(raw_url) == 0 {
+		return {}, .Invalid_URL
+	}
+	// Reject any control char, whitespace (<= 0x20), or non-ASCII/DEL (>= 0x7F) to block CRLF injection.
+	for i in 0 ..< len(raw_url) {
+		b := raw_url[i]
+		if b <= 0x20 || b >= 0x7F {
+			return {}, .Invalid_URL
+		}
+	}
+
+	// Strip RFC 3986 fragment (`#...`) before extracting request-target.
+	clean_url := raw_url
+	if hash := strings.index_byte(clean_url, '#'); hash >= 0 {
+		clean_url = clean_url[:hash]
+	}
+
+	sep := strings.index(clean_url, "://")
 	if sep <= 0 {
 		return {}, .Invalid_URL
 	}
-	scheme := raw_url[:sep]
+	scheme := clean_url[:sep]
 	if scheme != "http" && scheme != "ws" {
 		return {}, .Invalid_URL
 	}
-	rest := raw_url[sep + 3:]
+	rest := clean_url[sep + 3:]
 	if len(rest) == 0 {
 		return {}, .Invalid_URL
 	}
 
 	authority := rest
 	path := "/"
-	if slash := strings.index_byte(rest, '/'); slash >= 0 {
+	prepend_bar := false
+	slash := strings.index_byte(rest, '/')
+	qmark := strings.index_byte(rest, '?')
+	if slash >= 0 && (qmark < 0 || slash < qmark) {
 		authority = rest[:slash]
 		path = rest[slash:]
-	} else if q := strings.index_byte(rest, '?'); q >= 0 {
-		authority = rest[:q]
-		path = rest[q:]
+	} else if qmark >= 0 {
+		authority = rest[:qmark]
+		path = rest[qmark:]
+		prepend_bar = true
 	}
 	if len(authority) == 0 {
 		return {}, .Invalid_URL
@@ -113,8 +182,8 @@ parse_url :: proc(raw_url: string) -> (Parsed_URL, WS_Error) {
 			if after[0] != ':' || len(after) == 1 {
 				return {}, .Invalid_URL
 			}
-			p, ok := strconv.parse_int(after[1:])
-			if !ok || p <= 0 || p > 65535 {
+			p, ok := parse_strict_dec_int(after[1:], 65535)
+			if !ok || p <= 0 {
 				return {}, .Invalid_URL
 			}
 			port = p
@@ -124,11 +193,8 @@ parse_url :: proc(raw_url: string) -> (Parsed_URL, WS_Error) {
 		if colon >= 0 {
 			host = authority[:colon]
 			port_str := authority[colon + 1:]
-			if len(port_str) == 0 {
-				return {}, .Invalid_URL
-			}
-			p, ok := strconv.parse_int(port_str)
-			if !ok || p <= 0 || p > 65535 {
+			p, ok := parse_strict_dec_int(port_str, 65535)
+			if !ok || p <= 0 {
 				return {}, .Invalid_URL
 			}
 			port = p
@@ -144,10 +210,11 @@ parse_url :: proc(raw_url: string) -> (Parsed_URL, WS_Error) {
 		return {}, .Non_Loopback_Host
 	}
 	return Parsed_URL{
-		scheme = scheme,
-		host   = host,
-		path   = path,
-		port   = port,
+		scheme      = scheme,
+		host        = host,
+		path        = path,
+		port        = port,
+		prepend_bar = prepend_bar,
 	}, .None
 }
 
@@ -283,20 +350,44 @@ dial_loopback_tcp :: proc(host: string, port: int, timeout_ms: int) -> (net.TCP_
 	return dial_endpoint(net.Endpoint{address = net.IP6_Loopback, port = port}, timeout_ms)
 }
 
+// Send all bytes on TCP socket, cleanly retrying EINTR (.Interrupted) and partial writes.
 @(private)
 send_all_tcp :: proc(sock: net.TCP_Socket, data: []u8) -> WS_Error {
 	off := 0
 	for off < len(data) {
 		n, err := net.send_tcp(sock, data[off:])
+		if n > 0 {
+			off += n
+		}
 		if err != nil {
+			if err == .Interrupted {
+				continue
+			}
+			if err == .Timeout {
+				return .Timeout
+			}
+			if err == .Connection_Closed {
+				return .Closed
+			}
 			return .IO_Error
 		}
 		if n <= 0 {
 			return .Closed
 		}
-		off += n
 	}
 	return .None
+}
+
+// Receive bytes on TCP socket, cleanly retrying EINTR (.Interrupted).
+@(private)
+recv_tcp_retry_eintr :: proc(sock: net.TCP_Socket, dst: []u8) -> (int, net.TCP_Recv_Error) {
+	for {
+		n, err := net.recv_tcp(sock, dst)
+		if err == .Interrupted {
+			continue
+		}
+		return n, err
+	}
 }
 
 @(private)
@@ -321,6 +412,22 @@ ascii_equal_fold :: proc "contextless" (a, b: string) -> bool {
 }
 
 @(private)
+ascii_contains_fold :: proc "contextless" (haystack, needle: string) -> bool {
+	if len(needle) == 0 {
+		return true
+	}
+	if len(needle) > len(haystack) {
+		return false
+	}
+	for i := 0; i <= len(haystack) - len(needle); i += 1 {
+		if ascii_equal_fold(haystack[i:i + len(needle)], needle) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 find_crlfcrlf :: proc "contextless" (buf: []u8) -> int {
 	if len(buf) < 4 {
 		return -1
@@ -333,63 +440,118 @@ find_crlfcrlf :: proc "contextless" (buf: []u8) -> int {
 	return -1
 }
 
-@(private)
-decode_chunked_body :: proc(raw: []u8, allocator: mem.Allocator) -> ([]u8, bool, WS_Error) {
-	out, make_err := make([dynamic]u8, 0, min(len(raw), 4096), allocator)
-	if make_err != .None {
-		return nil, false, .Alloc_Failed
-	}
+// Incremental O(N) RFC 9112 chunked transfer-coding decoder with overflow-safe subtraction guards.
+@(private = "file")
+Chunked_State :: enum u8 {
+	Size_Line = 0,
+	Chunk_Data,
+	Chunk_CRLF,
+	Trailers,
+	Done,
+}
 
-	pos := 0
-	for {
-		line_end := -1
-		for i := pos; i + 1 < len(raw); i += 1 {
-			if raw[i] == '\r' && raw[i + 1] == '\n' {
-				line_end = i
-				break
+@(private = "file")
+Chunked_Decoder :: struct {
+	state:      Chunked_State,
+	pos:        int, // Offset into raw body slice
+	chunk_rem:  int, // Remaining bytes in current chunk
+	out:        [dynamic]u8,
+}
+
+@(private = "file")
+chunked_decoder_advance :: proc(dec: ^Chunked_Decoder, raw: []u8) -> WS_Error {
+	for dec.state != .Done {
+		switch dec.state {
+		case .Size_Line:
+			line_end := -1
+			for i := dec.pos; i + 1 < len(raw); i += 1 {
+				if raw[i] == '\r' && raw[i + 1] == '\n' {
+					line_end = i
+					break
+				}
 			}
-		}
-		if line_end < 0 {
-			delete(out)
-			return nil, false, .None
-		}
-		size_str := strings.trim_space(string(raw[pos:line_end]))
-		if semi := strings.index_byte(size_str, ';'); semi >= 0 {
-			size_str = strings.trim_space(size_str[:semi])
-		}
-		chunk_len, ok := strconv.parse_int(size_str, 16)
-		if !ok || chunk_len < 0 {
-			delete(out)
-			return nil, false, .Protocol_Error
-		}
-		pos = line_end + 2
-		if chunk_len == 0 {
-			if pos + 2 <= len(raw) && raw[pos] == '\r' && raw[pos + 1] == '\n' {
-				return out[:], true, .None
+			if line_end < 0 {
+				if len(raw) - dec.pos > 1024 {
+					return .Protocol_Error
+				}
+				return .None
 			}
-			// Wait for trailing CRLF (or accept EOF if caller passed complete stream).
-			return out[:], true, .None
+			size_str := strings.trim_space(string(raw[dec.pos:line_end]))
+			if semi := strings.index_byte(size_str, ';'); semi >= 0 {
+				size_str = strings.trim_space(size_str[:semi])
+			}
+			chunk_len, ok := parse_strict_hex_int(size_str, MAX_HTTP_BODY_BYTES)
+			if !ok {
+				return .Protocol_Error
+			}
+			if chunk_len > MAX_HTTP_BODY_BYTES - len(dec.out) {
+				return .Payload_Too_Large
+			}
+			dec.pos = line_end + 2
+			if chunk_len == 0 {
+				dec.state = .Trailers
+			} else {
+				dec.chunk_rem = chunk_len
+				dec.state = .Chunk_Data
+			}
+
+		case .Chunk_Data:
+			avail := len(raw) - dec.pos
+			if avail <= 0 {
+				return .None
+			}
+			take := min(avail, dec.chunk_rem)
+			if _, app_err := append(&dec.out, ..raw[dec.pos:dec.pos + take]); app_err != .None {
+				return .Alloc_Failed
+			}
+			dec.pos += take
+			dec.chunk_rem -= take
+			if dec.chunk_rem == 0 {
+				dec.state = .Chunk_CRLF
+			}
+
+		case .Chunk_CRLF:
+			if len(raw) - dec.pos < 2 {
+				return .None
+			}
+			if raw[dec.pos] != '\r' || raw[dec.pos + 1] != '\n' {
+				return .Protocol_Error
+			}
+			dec.pos += 2
+			dec.state = .Size_Line
+
+		case .Trailers:
+			// Consume trailer header lines until empty CRLF line.
+			for {
+				if len(raw) - dec.pos < 2 {
+					return .None
+				}
+				if raw[dec.pos] == '\r' && raw[dec.pos + 1] == '\n' {
+					dec.pos += 2
+					dec.state = .Done
+					return .None
+				}
+				line_end := -1
+				for i := dec.pos; i + 1 < len(raw); i += 1 {
+					if raw[i] == '\r' && raw[i + 1] == '\n' {
+						line_end = i
+						break
+					}
+				}
+				if line_end < 0 {
+					if len(raw) - dec.pos > MAX_HTTP_HEADER_BYTES {
+						return .Protocol_Error
+					}
+					return .None
+				}
+				dec.pos = line_end + 2
+			}
+
+		case .Done:
+			return .None
 		}
-		if len(out) + chunk_len > MAX_HTTP_BODY_BYTES {
-			delete(out)
-			return nil, false, .Payload_Too_Large
-		}
-		if pos + chunk_len + 2 > len(raw) {
-			delete(out)
-			return nil, false, .None
-		}
-		_, app_err := append(&out, ..raw[pos:pos + chunk_len])
-		if app_err != .None {
-			delete(out)
-			return nil, false, .Alloc_Failed
-		}
-		pos += chunk_len
-		if raw[pos] != '\r' || raw[pos + 1] != '\n' {
-			delete(out)
-			return nil, false, .Protocol_Error
-		}
-		pos += 2
 	}
+	return .None
 }
 
 @(require_results)
@@ -425,8 +587,10 @@ http_get :: proc(
 	)
 	defer delete(host_hdr, allocator)
 
+	req_prefix := "/" if parsed.prepend_bar else ""
 	req := fmt.aprintf(
-		"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: mimir-browser/1\r\nConnection: close\r\n\r\n",
+		"GET %s%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: mimir-browser/1\r\nConnection: close\r\n\r\n",
+		req_prefix,
 		parsed.path,
 		host_hdr,
 		allocator = allocator,
@@ -450,14 +614,14 @@ http_get :: proc(
 		if poll_err != .None || !ready {
 			return {}, poll_err if poll_err != .None else .Timeout
 		}
-		n, recv_err := net.recv_tcp(sock, tmp[:])
+		n, recv_err := recv_tcp_retry_eintr(sock, tmp[:])
 		if recv_err != nil {
 			return {}, .IO_Error
 		}
 		if n == 0 {
 			return {}, .Protocol_Error
 		}
-		if len(buf) + n > MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES {
+		if n > (MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES) - len(buf) {
 			return {}, .Payload_Too_Large
 		}
 		if _, app_err := append(&buf, ..tmp[:n]); app_err != .None {
@@ -485,8 +649,11 @@ http_get :: proc(
 	rest_status := strings.trim_left_space(status_line[sp1 + 1:])
 	sp2 := strings.index_byte(rest_status, ' ')
 	code_str := rest_status[:sp2] if sp2 >= 0 else rest_status
-	status_code, code_ok := strconv.parse_int(code_str)
-	if !code_ok || status_code < 100 || status_code > 999 {
+	if len(code_str) != 3 {
+		return {}, .Protocol_Error
+	}
+	status_code, code_ok := parse_strict_dec_int(code_str, 999)
+	if !code_ok || status_code < 100 {
 		return {}, .Protocol_Error
 	}
 
@@ -500,52 +667,91 @@ http_get :: proc(
 		k := strings.trim_space(lines[i][:colon])
 		v := strings.trim_space(lines[i][colon + 1:])
 		if ascii_equal_fold(k, "content-length") {
-			if cl, ok := strconv.parse_int(v); ok && cl >= 0 {
-				content_length = cl
+			cl, ok := parse_strict_dec_int(v, MAX_HTTP_BODY_BYTES)
+			if !ok {
+				return {}, .Protocol_Error
 			}
+			content_length = cl
 		} else if ascii_equal_fold(k, "transfer-encoding") {
-			if strings.contains(v, "chunked") || strings.contains(v, "Chunked") {
+			if ascii_contains_fold(v, "chunked") {
 				is_chunked = true
 			}
 		}
 	}
 
-	if content_length > MAX_HTTP_BODY_BYTES {
-		return {}, .Payload_Too_Large
+	// RFC 9112: Transfer-Encoding takes precedence over Content-Length.
+	if is_chunked {
+		content_length = -1
 	}
 
-	// Read remaining body bytes.
+	if is_chunked {
+		out_dyn, omerr := make([dynamic]u8, 0, 1024, allocator)
+		if omerr != .None {
+			return {}, .Alloc_Failed
+		}
+		dec := Chunked_Decoder{state = .Size_Line, out = out_dyn}
+		if cerr := chunked_decoder_advance(&dec, buf[header_end:]); cerr != .None {
+			delete(dec.out)
+			return {}, cerr
+		}
+		for dec.state != .Done {
+			ready, _, poll_err := poll_readable(sock, -1, deadline, true)
+			if poll_err != .None || !ready {
+				delete(dec.out)
+				return {}, poll_err if poll_err != .None else .Timeout
+			}
+			n, recv_err := recv_tcp_retry_eintr(sock, tmp[:])
+			if recv_err != nil {
+				delete(dec.out)
+				return {}, .IO_Error
+			}
+			if n == 0 {
+				// Truncated chunked stream without final `0\r\n\r\n`.
+				delete(dec.out)
+				return {}, .Protocol_Error
+			}
+			if n > (MAX_HTTP_BODY_BYTES + MAX_HTTP_HEADER_BYTES) - (len(buf) - header_end) {
+				delete(dec.out)
+				return {}, .Payload_Too_Large
+			}
+			if _, app_err := append(&buf, ..tmp[:n]); app_err != .None {
+				delete(dec.out)
+				return {}, .Alloc_Failed
+			}
+			if cerr := chunked_decoder_advance(&dec, buf[header_end:]); cerr != .None {
+				delete(dec.out)
+				return {}, cerr
+			}
+		}
+		return HTTP_Response{
+			status_code = status_code,
+			body        = dec.out[:],
+			allocator   = allocator,
+		}, .None
+	}
+
+	// Fixed Content-Length or read-until-EOF body.
 	for {
 		body_have := len(buf) - header_end
 		if content_length >= 0 && body_have >= content_length {
 			break
-		}
-		if is_chunked {
-			decoded, done, cerr := decode_chunked_body(buf[header_end:], allocator)
-			if cerr != .None {
-				return {}, cerr
-			}
-			if done {
-				return HTTP_Response{
-					status_code = status_code,
-					body        = decoded,
-					allocator   = allocator,
-				}, .None
-			}
 		}
 
 		ready, _, poll_err := poll_readable(sock, -1, deadline, true)
 		if poll_err != .None || !ready {
 			return {}, poll_err if poll_err != .None else .Timeout
 		}
-		n, recv_err := net.recv_tcp(sock, tmp[:])
+		n, recv_err := recv_tcp_retry_eintr(sock, tmp[:])
 		if recv_err != nil {
 			return {}, .IO_Error
 		}
 		if n == 0 {
+			if content_length >= 0 && (len(buf) - header_end) < content_length {
+				return {}, .Protocol_Error
+			}
 			break
 		}
-		if len(buf) - header_end + n > MAX_HTTP_BODY_BYTES {
+		if n > MAX_HTTP_BODY_BYTES - (len(buf) - header_end) {
 			return {}, .Payload_Too_Large
 		}
 		if _, app_err := append(&buf, ..tmp[:n]); app_err != .None {
@@ -554,21 +760,6 @@ http_get :: proc(
 	}
 
 	raw_body := buf[header_end:]
-	if is_chunked {
-		decoded, done, cerr := decode_chunked_body(raw_body, allocator)
-		if cerr != .None {
-			return {}, cerr
-		}
-		if !done {
-			return {}, .Protocol_Error
-		}
-		return HTTP_Response{
-			status_code = status_code,
-			body        = decoded,
-			allocator   = allocator,
-		}, .None
-	}
-
 	final_len := len(raw_body)
 	if content_length >= 0 && content_length < final_len {
 		final_len = content_length

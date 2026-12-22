@@ -1,6 +1,8 @@
 #+vet explicit-allocators
 package browser_daemon
 
+import "core:c"
+import "core:crypto"
 import "core:fmt"
 import "core:mem"
 import "core:os"
@@ -48,19 +50,25 @@ resolve_state_path :: proc(
 	sess := sanitize_session_name(session_name, allocator)
 	defer delete(sess, allocator)
 
-	ws := workspace_root
-	owns_ws := false
-	if len(ws) == 0 {
+	raw_ws := workspace_root
+	owns_raw := false
+	if len(raw_ws) == 0 {
 		cwd, cerr := os.get_working_directory(allocator)
 		if cerr != nil {
 			return "", .IO_Error
 		}
-		ws = cwd
-		owns_ws = true
+		raw_ws = cwd
+		owns_raw = true
 	}
-	defer if owns_ws {
-		delete(ws, allocator)
+	defer if owns_raw {
+		delete(raw_ws, allocator)
 	}
+
+	ws, clean_err := filepath.clean(raw_ws, allocator)
+	if clean_err != .None {
+		return "", .Alloc_Failed
+	}
+	defer delete(ws, allocator)
 
 	fname := fmt.aprintf("daemon-%s.json", sess, allocator = allocator)
 	defer delete(fname, allocator)
@@ -72,16 +80,28 @@ resolve_state_path :: proc(
 	return full, .None
 }
 
-// Write daemon state file with strict owner-only 0600 permissions.
+// Derive the exclusive flock file path corresponding to `state_path`.
+@(require_results)
+resolve_lock_path_from_state :: proc(state_path: string, allocator: mem.Allocator) -> (string, Daemon_Error) {
+	if len(state_path) == 0 {
+		return "", .Invalid_Argument
+	}
+	base := strings.trim_suffix(state_path, ".json")
+	full, err := strings.concatenate({base, ".lock"}, allocator)
+	if err != .None {
+		return "", .Alloc_Failed
+	}
+	return full, .None
+}
+
+// A-P0-13: Atomic owner-only 0600 state write via O_CREAT|O_EXCL|O_NOFOLLOW temp file + rename().
 state_write :: proc(path: string, st: ^Daemon_State, allocator: mem.Allocator) -> Daemon_Error {
 	if len(path) == 0 || st == nil {
 		return .Invalid_Argument
 	}
 	parent := filepath.dir(path)
-	if len(parent) > 0 && parent != "." && !os.is_directory(parent) {
-		if mk_err := os.make_directory_all(parent, os.perm(0o700)); mk_err != nil && !os.is_directory(parent) {
-			return .IO_Error
-		}
+	if !ensure_secure_dir(parent, allocator) {
+		return .IO_Error
 	}
 
 	w: cdp.JSON_Writer
@@ -100,13 +120,56 @@ state_write :: proc(path: string, st: ^Daemon_State, allocator: mem.Allocator) -
 	cdp.jw_kv_int(&w, "started_unix_ms", st.started_unix_ms)
 	cdp.jw_kv_int(&w, "idle_timeout_s", i64(st.idle_timeout_s))
 	cdp.jw_end_object(&w)
+	if !cdp.jw_ok(&w) {
+		return .Alloc_Failed
+	}
 
-	if werr := os.write_entire_file(path, transmute([]u8)cdp.jw_string(&w), os.perm(0o600)); werr != nil {
+	rnd: [8]u8
+	crypto.rand_bytes(rnd[:])
+	tag := u64(rnd[0]) | (u64(rnd[1]) << 8) | (u64(rnd[2]) << 16) | (u64(rnd[3]) << 24) |
+		(u64(rnd[4]) << 32) | (u64(rnd[5]) << 40) | (u64(rnd[6]) << 48) | (u64(rnd[7]) << 56)
+
+	tmp_path := fmt.aprintf("%s.tmp.%d.%016x", path, os.get_pid(), tag, allocator = allocator)
+	defer delete(tmp_path, allocator)
+	tmp_c, tcerr := strings.clone_to_cstring(tmp_path, allocator)
+	if tcerr != .None {
+		return .Alloc_Failed
+	}
+	defer delete(tmp_c, allocator)
+
+	fd := posix.open(tmp_c, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd < 0 {
 		return .IO_Error
 	}
-	if path_c, cerr := strings.clone_to_cstring(path, allocator); cerr == .None {
-		_ = posix.chmod(path_c, {.IRUSR, .IWUSR})
-		delete(path_c, allocator)
+
+	payload := transmute([]u8)cdp.jw_string(&w)
+	off := 0
+	for off < len(payload) {
+		rem := len(payload) - off
+		n := posix.write(fd, &payload[off], c.size_t(rem))
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
+			_ = posix.close(fd)
+			_ = posix.unlink(tmp_c)
+			return .IO_Error
+		}
+		if n == 0 {
+			_ = posix.close(fd)
+			_ = posix.unlink(tmp_c)
+			return .IO_Error
+		}
+		off += int(n)
+	}
+	if posix.close(fd) != .OK {
+		_ = posix.unlink(tmp_c)
+		return .IO_Error
+	}
+
+	if rerr := os.rename(tmp_path, path); rerr != nil {
+		_ = posix.unlink(tmp_c)
+		return .IO_Error
 	}
 	return .None
 }
@@ -165,38 +228,88 @@ state_read :: proc(path: string, allocator: mem.Allocator) -> (Daemon_State, Dae
 	}, .None
 }
 
-// Inspect state file; if its PID is no longer alive, remove stale state file and socket file.
-// Returns true if stale artifacts were cleaned (or no state existed), false if daemon is still live.
+@(private = "file")
+is_pid_non_zombie :: proc(pid: i32, allocator: mem.Allocator) -> bool {
+	if !bproc.is_pid_alive(pid) {
+		return false
+	}
+	when ODIN_OS == .Linux {
+		stat_path := fmt.aprintf("/proc/%d/stat", pid, allocator = allocator)
+		defer delete(stat_path, allocator)
+		data, err := os.read_entire_file(stat_path, allocator)
+		if err != nil {
+			return false
+		}
+		defer delete(data, allocator)
+		s := string(data)
+		rparen := strings.last_index_byte(s, ')')
+		if rparen >= 0 && rparen + 2 < len(s) {
+			state_ch := s[rparen + 2]
+			if state_ch == 'Z' || state_ch == 'X' {
+				return false
+			}
+		}
+	} else {
+		_ = allocator
+	}
+	return true
+}
+
+@(private = "file")
+is_socket_listening :: proc(sock_path: string) -> bool {
+	if len(sock_path) == 0 {
+		return false
+	}
+	fd, err := unix_connect(sock_path)
+	if err != .None {
+		return false
+	}
+	_ = posix.close(fd)
+	return true
+}
+
+// A-P1-2: Verify non-zombie PID AND active socket liveness before treating daemon as live.
+// Only unlinks socket paths that match `expected_sock_path` and pass `lstat` `S_ISSOCK`!
+// Returns true if stale artifacts were cleaned (or no state existed), false if daemon is live.
 cleanup_stale_daemon :: proc(
 	state_path: string,
-	fallback_sock_path: string,
+	expected_sock_path: string,
 	allocator: mem.Allocator,
 ) -> bool {
 	st, err := state_read(state_path, allocator)
 	if err == .State_Not_Found {
-		// Still unlink orphaned socket if present without state.
-		if len(fallback_sock_path) > 0 && os.exists(fallback_sock_path) {
-			_ = os.remove(fallback_sock_path)
+		if len(expected_sock_path) > 0 && is_socket_file_not_symlink(expected_sock_path, allocator) {
+			if is_socket_listening(expected_sock_path) {
+				return false
+			}
+			_ = os.remove(expected_sock_path)
 		}
 		return true
 	}
 	if err != .None {
 		_ = os.remove(state_path)
-		if len(fallback_sock_path) > 0 && os.exists(fallback_sock_path) {
-			_ = os.remove(fallback_sock_path)
+		if len(expected_sock_path) > 0 && is_socket_file_not_symlink(expected_sock_path, allocator) {
+			if !is_socket_listening(expected_sock_path) {
+				_ = os.remove(expected_sock_path)
+			}
 		}
 		return true
 	}
 	defer daemon_state_destroy(&st)
 
-	if st.pid > 0 && bproc.is_pid_alive(st.pid) {
-		return false
+	// Daemon is considered live ONLY if its PID is alive (non-zombie) AND its socket accepts connections.
+	if st.pid > 0 && is_pid_non_zombie(st.pid, allocator) {
+		sock_to_probe := st.sock_path if len(st.sock_path) > 0 else expected_sock_path
+		if is_socket_listening(sock_to_probe) {
+			return false
+		}
 	}
-	if len(st.sock_path) > 0 && os.exists(st.sock_path) {
-		_ = os.remove(st.sock_path)
-	}
-	if len(fallback_sock_path) > 0 && fallback_sock_path != st.sock_path && os.exists(fallback_sock_path) {
-		_ = os.remove(fallback_sock_path)
+
+	// Safe unlink: ONLY remove expected socket path when verified to be a real socket (S_ISSOCK, !S_ISLNK).
+	if len(expected_sock_path) > 0 &&
+	   (len(st.sock_path) == 0 || st.sock_path == expected_sock_path) &&
+	   is_socket_file_not_symlink(expected_sock_path, allocator) {
+		_ = os.remove(expected_sock_path)
 	}
 	_ = os.remove(state_path)
 	return true

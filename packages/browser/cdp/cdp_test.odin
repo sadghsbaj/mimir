@@ -283,6 +283,13 @@ test_json_writer_escaping_and_structure :: proc(t: ^testing.T) {
 		jw_string(&w),
 		`{"msg":"a\"b\\c\n\t\u0001","n":-42,"ok":true,"arr":[1,"two",null]}`,
 	)
+
+	// A-P1-12: invalid UTF-8 bytes are replaced with U+FFFD so emitted JSON stays valid UTF-8.
+	jw_reset(&w)
+	bad_bytes := [3]u8{'x', 0xFF, 'y'}
+	jw_string_val(&w, string(bad_bytes[:]))
+	testing.expect(t, jw_ok(&w))
+	testing.expect_value(t, jw_string(&w), "\"x\uFFFDy\"")
 }
 
 @(test)

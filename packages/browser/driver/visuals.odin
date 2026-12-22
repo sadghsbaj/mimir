@@ -8,6 +8,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sync"
+import "core:time"
 import "mimir:arena"
 import json "../../json"
 import cdp "mimir_browser:cdp"
@@ -25,10 +26,11 @@ Screenshot_Format :: enum u8 {
 }
 
 Screenshot_Options :: struct {
-	mode:     Screenshot_Mode,
-	format:   Screenshot_Format,
-	selector: string,
-	quality:  int, // 1..100 for JPEG
+	mode:       Screenshot_Mode,
+	format:     Screenshot_Format,
+	selector:   string,
+	quality:    int, // 1..100 for JPEG
+	timeout_ms: int,
 }
 
 Screencast_Options :: struct {
@@ -48,6 +50,7 @@ Screencast_State :: struct {
 	frames_dir: string,
 	session_id: string,
 	frames:     [dynamic]Screencast_Frame_Meta,
+	next_seq:   int,
 	active:     bool,
 	allocator:  mem.Allocator,
 }
@@ -56,6 +59,7 @@ Recording_Result :: struct {
 	frames_dir:    string,
 	ffconcat_path: string,
 	mp4_path:      string,
+	warning:       string,
 	frame_count:   int,
 	mp4_assembled: bool,
 	allocator:     mem.Allocator,
@@ -69,6 +73,7 @@ recording_result_destroy :: proc(r: ^Recording_Result) {
 	delete(r.frames_dir, a)
 	delete(r.ffconcat_path, a)
 	delete(r.mp4_path, a)
+	delete(r.warning, a)
 	r^ = {}
 }
 
@@ -92,7 +97,22 @@ ensure_artifacts_gitignore :: proc(dir: string, allocator: mem.Allocator) {
 	}
 }
 
+// B-P0-4: Enforce confinement for driver artifact paths whenever `s.artifacts_dir` or `s.workspace_root` is set.
+@(private = "file")
+confine_driver_output :: proc(s: ^Session, out_path: string, allocator: mem.Allocator) -> (string, Driver_Error) {
+	root := s.artifacts_dir if len(s.artifacts_dir) > 0 else s.workspace_root
+	if len(root) == 0 {
+		c, err := strings.clone(out_path, allocator)
+		if err != .None {
+			return "", .Alloc_Failed
+		}
+		return c, .None
+	}
+	return confine_path_to_workspace(root, out_path, allocator)
+}
+
 // Capture a PNG/JPEG screenshot (`viewport`, `full_page`, or `selector`) to `out_path`.
+// B-P0-2: Selector screenshots use top-document `(doc_left, doc_top)` + `captureBeyondViewport: true`!
 @(require_results)
 screenshot :: proc(
 	s: ^Session,
@@ -102,8 +122,16 @@ screenshot :: proc(
 	if s == nil || len(out_path) == 0 {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
 
-	parent := filepath.dir(out_path)
+	safe_path, perr := confine_driver_output(s, out_path, s.allocator)
+	if perr != .None {
+		set_session_error(s, "screenshot path escapes artifacts/workspace root")
+		return perr
+	}
+	defer delete(safe_path, s.allocator)
+
+	parent := filepath.dir(safe_path)
 	if len(parent) > 0 && parent != "." && !os.is_directory(parent) {
 		if mk_err := os.make_directory_all(parent, os.perm(0o755)); mk_err != nil && !os.is_directory(parent) {
 			return .IO_Error
@@ -120,7 +148,7 @@ screenshot :: proc(
 			s,
 			opts.selector,
 			Actionability_Req{need_visible = true, need_scroll = true, need_stable = true},
-			0,
+			opts.timeout_ms,
 		)
 		defer {
 			action_target_destroy(&tgt)
@@ -130,8 +158,8 @@ screenshot :: proc(
 			return terr
 		}
 		has_clip = true
-		clip_x = tgt.left
-		clip_y = tgt.top
+		clip_x = tgt.doc_left
+		clip_y = tgt.doc_top
 		clip_w = tgt.width
 		clip_h = tgt.height
 	}
@@ -148,7 +176,7 @@ screenshot :: proc(
 		q := opts.quality if (opts.quality >= 1 && opts.quality <= 100) else 80
 		cdp.jw_kv_int(&w, "quality", i64(q))
 	}
-	if opts.mode == .Full_Page {
+	if opts.mode == .Full_Page || has_clip {
 		cdp.jw_kv_bool(&w, "captureBeyondViewport", true)
 	}
 	if has_clip {
@@ -163,18 +191,19 @@ screenshot :: proc(
 	}
 	cdp.jw_end_object(&w)
 
+	call_to := opts.timeout_ms if opts.timeout_ms > 0 else 15_000
 	res, cerr := cdp.call(
 		s.cdp,
 		s.session_id,
 		"Page.captureScreenshot",
 		cdp.jw_string(&w),
-		15_000,
+		call_to,
 		s.allocator,
 	)
 	defer cdp.call_result_destroy(&res)
 	if cerr != .None || !res.ok {
 		set_session_error(s, res.remote_error_msg)
-		return .CDP_Failed
+		return .Timeout if cerr == .Timeout else .CDP_Failed
 	}
 
 	a: arena.Arena
@@ -198,13 +227,14 @@ screenshot :: proc(
 	}
 	defer delete(raw_img, s.allocator)
 
-	if werr := os.write_entire_file(out_path, raw_img); werr != nil {
+	if werr := os.write_entire_file(safe_path, raw_img); werr != nil {
 		return .IO_Error
 	}
 	return .None
 }
 
-// Async callback invoked on CDP's async worker thread AFTER Page.screencastFrameAck was already sent.
+// B-P0-1: Executed on CDP async worker thread AFTER Page.screencastFrameAck was already sent.
+// Writes JPEG bytes to disk BEFORE appending metadata to `st.frames` (so ffmpeg never sees half-written files!).
 @(private = "file")
 screencast_frame_callback :: proc(
 	client: ^cdp.Client,
@@ -223,12 +253,40 @@ screencast_frame_callback :: proc(
 		sync.mutex_unlock(&st.mu)
 		return
 	}
-	frame_num := len(st.frames) + 1
+	st.next_seq += 1
+	frame_num := st.next_seq
+	frames_dir_copy, d_err := strings.clone(st.frames_dir, alloc)
+	sync.mutex_unlock(&st.mu)
+	if d_err != .None {
+		return
+	}
+	defer delete(frames_dir_copy, alloc)
+
 	fname := fmt.aprintf("frame-%04d.jpg", frame_num, allocator = alloc)
-	fpath, jerr := filepath.join({st.frames_dir, fname}, alloc)
+	fpath, jerr := filepath.join({frames_dir_copy, fname}, alloc)
 	if jerr != .None {
 		delete(fname, alloc)
+		return
+	}
+	defer delete(fpath, alloc)
+
+	raw_jpg, derr := base64.decode(ev.data_b64, allocator = alloc)
+	if derr != nil {
+		delete(fname, alloc)
+		return
+	}
+	werr := os.write_entire_file(fpath, raw_jpg)
+	delete(raw_jpg, alloc)
+	if werr != nil {
+		delete(fname, alloc)
+		return
+	}
+
+	// Only record frame in `st.frames` AFTER write succeeded!
+	sync.mutex_lock(&st.mu)
+	if !st.active {
 		sync.mutex_unlock(&st.mu)
+		delete(fname, alloc)
 		return
 	}
 	_, app_err := append(&st.frames, Screencast_Frame_Meta{
@@ -236,19 +294,9 @@ screencast_frame_callback :: proc(
 		timestamp = ev.timestamp,
 	})
 	sync.mutex_unlock(&st.mu)
-
 	if app_err != .None {
 		delete(fname, alloc)
-		delete(fpath, alloc)
-		return
 	}
-
-	raw_jpg, derr := base64.decode(ev.data_b64, allocator = alloc)
-	if derr == nil {
-		_ = os.write_entire_file(fpath, raw_jpg)
-		delete(raw_jpg, alloc)
-	}
-	delete(fpath, alloc)
 }
 
 record_start :: proc(
@@ -259,12 +307,20 @@ record_start :: proc(
 	if s == nil || len(frames_dir) == 0 {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
+	safe_dir, perr := confine_driver_output(s, frames_dir, s.allocator)
+	if perr != .None {
+		set_session_error(s, "record_start frames_dir escapes artifacts/workspace root")
+		return perr
+	}
+	defer delete(safe_dir, s.allocator)
+
 	if s.screencast != nil {
 		prev, _ := record_stop(s, "")
 		recording_result_destroy(&prev)
 	}
-	if !os.is_directory(frames_dir) {
-		if mk_err := os.make_directory_all(frames_dir, os.perm(0o755)); mk_err != nil && !os.is_directory(frames_dir) {
+	if !os.is_directory(safe_dir) {
+		if mk_err := os.make_directory_all(safe_dir, os.perm(0o755)); mk_err != nil && !os.is_directory(safe_dir) {
 			return .IO_Error
 		}
 	}
@@ -278,7 +334,7 @@ record_start :: proc(
 		free(st, s.allocator)
 		return .Alloc_Failed
 	}
-	dir_c, _ := strings.clone(frames_dir, s.allocator)
+	dir_c, _ := strings.clone(safe_dir, s.allocator)
 	sid_c, _ := strings.clone(s.session_id, s.allocator)
 	st.frames_dir = dir_c
 	st.session_id = sid_c
@@ -287,10 +343,13 @@ record_start :: proc(
 	st.allocator = s.allocator
 	s.screencast = st
 
-	cdp.set_screencast_handler(s.cdp, screencast_frame_callback, st)
+	cdp.set_screencast_handler(s.cdp, screencast_frame_callback, st, s.session_id)
 
 	w: cdp.JSON_Writer
 	if cdp.jw_init(&w, 160, s.allocator) != .None {
+		cdp.set_screencast_handler(s.cdp, nil, nil, s.session_id)
+		s.screencast = nil
+		destroy_screencast_state(st)
 		return .Alloc_Failed
 	}
 	defer cdp.jw_destroy(&w)
@@ -318,13 +377,92 @@ record_start :: proc(
 	)
 	defer cdp.call_result_destroy(&res)
 	if cerr != .None || !res.ok {
+		// B-P1-8: Clean up handler & state immediately if Page.startScreencast fails!
+		cdp.set_screencast_handler(s.cdp, nil, nil, s.session_id)
+		s.screencast = nil
+		destroy_screencast_state(st)
 		set_session_error(s, res.remote_error_msg)
 		return .CDP_Failed
 	}
 	return .None
 }
 
-// Stop screencast, emit `ffconcat.txt`, and optionally assemble `.mp4` via direct `execve` of `ffmpeg` (zero shell!).
+// B-P1-8: Spawn `argv` in its own PGID with continuous stderr drain up to a real wall-clock deadline!
+// Never aborts healthy long-output encodes based on read count, and SIGKILLs + reaps on deadline expiry.
+@(private)
+run_argv_with_deadline :: proc(
+	argv: []string,
+	timeout_ms: int,
+	allocator: mem.Allocator,
+) -> (exit_code: i32, timed_out: bool, err: bproc.Proc_Error) {
+	child, serr := bproc.spawn_process(
+		bproc.Spawn_Options{
+			argv                 = argv,
+			merge_stdout_to_null = true,
+			capture_stderr       = true,
+			new_process_group    = true,
+			pdeathsig_kill       = true,
+		},
+		allocator,
+	)
+	if serr != .None {
+		return -1, false, serr
+	}
+
+	eff_ms := timeout_ms if timeout_ms > 0 else 15_000
+	deadline := time.Tick{
+		_nsec = time.tick_now()._nsec + i64(eff_ms) * i64(time.Millisecond),
+	}
+	drain: [2048]u8 = ---
+	for {
+		if bproc.try_wait(&child) {
+			bproc.close_fd(child.stderr_fd)
+			return child.exit_code, false, .None
+		}
+		now := time.tick_now()
+		if now._nsec >= deadline._nsec {
+			break
+		}
+		rem_ms := int(time.tick_diff(now, deadline) / time.Millisecond)
+		if rem_ms <= 0 {
+			break
+		}
+		if child.stderr_fd >= 0 {
+			_, eof, _, rerr := bproc.poll_fd_read(child.stderr_fd, drain[:], min(rem_ms, 100))
+			if eof || rerr {
+				bproc.close_fd(child.stderr_fd)
+				child.stderr_fd = -1
+			}
+		} else {
+			if bproc.wait_timeout(&child, rem_ms) {
+				return child.exit_code, false, .None
+			}
+			break
+		}
+	}
+
+	_ = bproc.signal_process_group(child.pgid, .Kill)
+	_ = bproc.wait_timeout(&child, 500)
+	bproc.close_fd(child.stderr_fd)
+	return child.exit_code, true, .None
+}
+
+// Escape single quotes inside ffconcat `file '...'` entries (`'` -> `'\''`).
+@(private)
+write_ffconcat_file_line :: proc(b: ^strings.Builder, name: string) {
+	strings.write_string(b, "file '")
+	for i in 0 ..< len(name) {
+		if name[i] == '\'' {
+			strings.write_string(b, `'\''`)
+		} else {
+			strings.write_byte(b, name[i])
+		}
+	}
+	strings.write_string(b, "'\n")
+}
+
+// Stop screencast, wait for all in-flight frame writes (B-P0-1), emit `ffconcat.txt` (when frames > 0),
+// and optionally assemble `.mp4` via direct `execve` of `ffmpeg` using a real 15s wall-clock deadline (B-P1-8)!
 @(require_results)
 record_stop :: proc(
 	s: ^Session,
@@ -336,32 +474,45 @@ record_stop :: proc(
 	}
 	out_alloc := allocator if allocator.procedure != nil else s.allocator
 
+	safe_mp4 := ""
+	if len(mp4_out_path) > 0 {
+		p, perr := confine_driver_output(s, mp4_out_path, out_alloc)
+		if perr != .None {
+			set_session_error(s, "record_stop mp4_out_path escapes artifacts/workspace root")
+			return {}, perr
+		}
+		safe_mp4 = p
+	}
+	defer if len(safe_mp4) > 0 {
+		delete(safe_mp4, out_alloc)
+	}
+
 	res_stop, _ := cdp.call(s.cdp, s.session_id, "Page.stopScreencast", "{}", 5000, s.allocator)
 	cdp.call_result_destroy(&res_stop)
 
 	st := s.screencast
 	s.screencast = nil
 
+	// B-P0-1: Mark inactive AND unregister per-session handler which waits for ALL in-flight
+	// screencast callbacks to finish writing JPEG files BEFORE touching `st.frames` or spawning `ffmpeg`!
 	sync.mutex_lock(&st.mu)
 	st.active = false
 	sync.mutex_unlock(&st.mu)
-
-	cdp.set_screencast_handler(s.cdp, nil, nil)
-
-	// Build ffconcat.txt from collected frames.
-	ffconcat_path, jerr := filepath.join({st.frames_dir, "ffconcat.txt"}, out_alloc)
-	if jerr != .None {
-		destroy_screencast_state(st)
-		return {}, .Alloc_Failed
-	}
+	cdp.set_screencast_handler(s.cdp, nil, nil, s.session_id)
 
 	frame_count := len(st.frames)
+	ffconcat_path := ""
 	if frame_count > 0 {
+		fp, jerr := filepath.join({st.frames_dir, "ffconcat.txt"}, out_alloc)
+		if jerr != .None {
+			destroy_screencast_state(st)
+			return {}, .Alloc_Failed
+		}
 		b := strings.builder_make(0, 512, out_alloc)
 		defer strings.builder_destroy(&b)
 		strings.write_string(&b, "ffconcat version 1.0\n")
 		for f, i in st.frames {
-			fmt.sbprintf(&b, "file '%s'\n", f.filename)
+			write_ffconcat_file_line(&b, f.filename)
 			dur := 0.1
 			if i + 1 < frame_count && st.frames[i + 1].timestamp > f.timestamp {
 				d := st.frames[i + 1].timestamp - f.timestamp
@@ -371,18 +522,23 @@ record_stop :: proc(
 			}
 			fmt.sbprintf(&b, "duration %.3f\n", dur)
 		}
-		// Repeat last file per ffmpeg concat demuxer requirement so final frame holds duration.
-		fmt.sbprintf(&b, "file '%s'\n", st.frames[frame_count - 1].filename)
-		_ = os.write_entire_file(ffconcat_path, transmute([]u8)strings.to_string(b))
+		write_ffconcat_file_line(&b, st.frames[frame_count - 1].filename)
+		if os.write_entire_file(fp, transmute([]u8)strings.to_string(b)) == nil {
+			ffconcat_path = fp
+		} else {
+			delete(fp, out_alloc)
+		}
 	}
 
 	mp4_assembled := false
 	mp4_final := ""
-	if len(mp4_out_path) > 0 && frame_count > 0 {
+	warning := ""
+
+	if len(safe_mp4) > 0 && frame_count > 0 && len(ffconcat_path) > 0 {
 		if ffmpeg_bin, ok := bproc.find_in_path("ffmpeg", out_alloc); ok {
 			defer delete(ffmpeg_bin, out_alloc)
-			mp4_dir := filepath.dir(mp4_out_path)
-			if len(mp4_dir) > 0 && mp4_dir != "." {
+			mp4_dir := filepath.dir(safe_mp4)
+			if len(mp4_dir) > 0 && mp4_dir != "." && !os.is_directory(mp4_dir) {
 				_ = os.make_directory_all(mp4_dir, os.perm(0o755))
 			}
 
@@ -396,38 +552,41 @@ record_stop :: proc(
 				"-c:v", "libx264",
 				"-pix_fmt", "yuv420p",
 				"-movflags", "+faststart",
-				mp4_out_path,
+				safe_mp4,
 			}
-			child, serr := bproc.spawn_process(
-				bproc.Spawn_Options{
-					argv                 = argv[:],
-					merge_stdout_to_null = true,
-					capture_stderr       = true,
-					new_process_group    = true,
-					pdeathsig_kill       = true,
-				},
-				out_alloc,
-			)
+			exit_code, timed_out, serr := run_argv_with_deadline(argv[:], 15_000, out_alloc)
 			if serr == .None {
-				// Drain stderr while waiting up to 15s for ffmpeg to finish.
-				drain: [1024]u8 = ---
-				for _ in 0 ..< 300 {
-					n, eof, _, _ := bproc.poll_fd_read(child.stderr_fd, drain[:], 50)
-					_ = n
-					if bproc.try_wait(&child) || eof {
-						break
-					}
-				}
-				if !bproc.wait_timeout(&child, 1000) {
-					_ = bproc.signal_process_group(child.pgid, .Kill)
-					_ = bproc.wait_timeout(&child, 500)
-				}
-				bproc.close_fd(child.stderr_fd)
-				if !child.alive && child.exit_code == 0 && os.is_file(mp4_out_path) {
+				if !timed_out && exit_code == 0 && os.is_file(safe_mp4) {
 					mp4_assembled = true
-					mp4_final, _ = strings.clone(mp4_out_path, out_alloc)
+					mp4_final, _ = strings.clone(safe_mp4, out_alloc)
+				} else if timed_out {
+					warning = fmt.aprintf(
+						"ffmpeg timed out after 15000ms; raw JPEG keyframes kept in %s",
+						st.frames_dir,
+						allocator = out_alloc,
+					)
+				} else {
+					warning = fmt.aprintf(
+						"ffmpeg failed (exit=%d); raw JPEG keyframes kept in %s",
+						exit_code,
+						st.frames_dir,
+						allocator = out_alloc,
+					)
 				}
+			} else {
+				warning = fmt.aprintf(
+					"ffmpeg spawn failed (%v); raw JPEG keyframes kept in %s",
+					serr,
+					st.frames_dir,
+					allocator = out_alloc,
+				)
 			}
+		} else {
+			warning = fmt.aprintf(
+				"ffmpeg not found on PATH; raw JPEG keyframes kept in %s",
+				st.frames_dir,
+				allocator = out_alloc,
+			)
 		}
 	}
 
@@ -438,6 +597,7 @@ record_stop :: proc(
 		frames_dir    = dir_out,
 		ffconcat_path = ffconcat_path,
 		mp4_path      = mp4_final,
+		warning       = warning,
 		frame_count   = frame_count,
 		mp4_assembled = mp4_assembled,
 		allocator     = out_alloc,

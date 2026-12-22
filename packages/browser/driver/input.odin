@@ -6,7 +6,9 @@ import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sys/posix"
 import "core:time"
+import "core:unicode/utf8"
 import "mimir:arena"
 import json "../../json"
 import cdp "mimir_browser:cdp"
@@ -214,8 +216,14 @@ lookup_key_spec :: proc(name: string) -> (Key_Spec, bool) {
 	return {}, false
 }
 
+// B-P1-9: Preserves single space `" "` and chords ending in `++` (e.g. `"Control+Shift++"`),
+// and uppercases shifted alpha keys cleanly!
 @(require_results)
 parse_key_chord :: proc(chord: string) -> (Parsed_Chord, bool) {
+	if chord == " " {
+		spec, ok := lookup_key_spec(" ")
+		return Parsed_Chord{spec = spec, modifiers = 0}, ok
+	}
 	trimmed := strings.trim_space(chord)
 	if len(trimmed) == 0 {
 		return {}, false
@@ -229,30 +237,18 @@ parse_key_chord :: proc(chord: string) -> (Parsed_Chord, bool) {
 	rest := trimmed
 	last_part := trimmed
 	for {
+		// Handle trailing `++` (e.g. `Control+Shift++` -> modifier `Shift`, key `+`).
+		if rest == "+" {
+			last_part = "+"
+			break
+		}
 		plus := strings.index_byte(rest, '+')
 		if plus < 0 {
 			last_part = rest
 			break
 		}
 		tok := strings.trim_space(rest[:plus])
-		rest = rest[plus + 1:]
-		if len(rest) == 0 {
-			// Trailing "+" like "Control++" -> key is "+"!
-			last_part = "+"
-			switch tok {
-			case "Control", "Ctrl":
-				mods |= MOD_CTRL
-			case "Shift":
-				mods |= MOD_SHIFT
-			case "Alt":
-				mods |= MOD_ALT
-			case "Meta", "Cmd", "Command":
-				mods |= MOD_META
-			case:
-				return {}, false
-			}
-			break
-		}
+		after := rest[plus + 1:]
 		switch tok {
 		case "Control", "Ctrl":
 			mods |= MOD_CTRL
@@ -265,6 +261,14 @@ parse_key_chord :: proc(chord: string) -> (Parsed_Chord, bool) {
 		case:
 			return {}, false
 		}
+		if len(after) == 0 {
+			return {}, false
+		}
+		if after == "+" {
+			last_part = "+"
+			break
+		}
+		rest = after
 	}
 
 	spec, ok := lookup_key_spec(last_part)
@@ -273,6 +277,17 @@ parse_key_chord :: proc(chord: string) -> (Parsed_Chord, bool) {
 	}
 	if spec.need_shift {
 		mods |= MOD_SHIFT
+	}
+	// If Shift modifier is active and key is lowercase a..z, promote key/text to uppercase A..Z!
+	if (mods & MOD_SHIFT) != 0 && len(spec.key) == 1 && spec.key[0] >= 'a' && spec.key[0] <= 'z' {
+		@(static)
+		upper_letters := [26]string{
+			"A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+			"N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+		}
+		idx := int(spec.key[0] - 'a')
+		spec.key = upper_letters[idx]
+		spec.text = upper_letters[idx]
 	}
 	return Parsed_Chord{spec = spec, modifiers = mods}, true
 }
@@ -342,7 +357,6 @@ dispatch_key :: proc(
 		cdp.jw_kv_int(&w, "windowsVirtualKeyCode", spec.key_code)
 		cdp.jw_kv_int(&w, "nativeVirtualKeyCode", spec.key_code)
 	}
-	// Only attach text when Control/Alt/Meta are NOT held (so Control+a selects all instead of typing 'a').
 	if (modifiers & (MOD_CTRL | MOD_ALT | MOD_META)) == 0 && len(spec.text) > 0 && ev_type != "keyUp" {
 		cdp.jw_kv_string(&w, "text", spec.text)
 		cdp.jw_kv_string(&w, "unmodifiedText", spec.text)
@@ -352,6 +366,29 @@ dispatch_key :: proc(
 	res, err := cdp.call(s.cdp, s.session_id, "Input.dispatchKeyEvent", cdp.jw_string(&w), 5000, s.allocator)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
+		set_session_error(s, res.remote_error_msg)
+		return .CDP_Failed
+	}
+	return .None
+}
+
+@(private = "file")
+dispatch_insert_text :: proc(s: ^Session, txt: string) -> Driver_Error {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 64 + len(txt), s.allocator) != .None {
+		return .Alloc_Failed
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "text", txt)
+	cdp.jw_end_object(&w)
+	if !cdp.jw_ok(&w) {
+		return .Alloc_Failed
+	}
+
+	res, cerr := cdp.call(s.cdp, s.session_id, "Input.insertText", cdp.jw_string(&w), 5000, s.allocator)
+	defer cdp.call_result_destroy(&res)
+	if cerr != .None || !res.ok {
 		set_session_error(s, res.remote_error_msg)
 		return .CDP_Failed
 	}
@@ -445,19 +482,19 @@ hover :: proc(s: ^Session, locator_str: string, timeout_ms: int = 0) -> Driver_E
 }
 
 @(private = "file")
-focus_element :: proc(s: ^Session, object_id: string, clear_val: bool) -> Driver_Error {
+focus_and_select :: proc(s: ^Session, object_id: string, select_all: bool) -> Driver_Error {
 	w: cdp.JSON_Writer
-	if cdp.jw_init(&w, len(JS_FOCUS_AND_CLEAR_FN) + 192, s.allocator) != .None {
+	if cdp.jw_init(&w, len(JS_FOCUS_AND_SELECT_FN) + 192, s.allocator) != .None {
 		return .Alloc_Failed
 	}
 	defer cdp.jw_destroy(&w)
 	cdp.jw_begin_object(&w)
 	cdp.jw_kv_string(&w, "objectId", object_id)
-	cdp.jw_kv_string(&w, "functionDeclaration", JS_FOCUS_AND_CLEAR_FN)
+	cdp.jw_kv_string(&w, "functionDeclaration", JS_FOCUS_AND_SELECT_FN)
 	cdp.jw_key(&w, "arguments")
 	cdp.jw_begin_array(&w)
 	cdp.jw_begin_object(&w)
-	cdp.jw_kv_bool(&w, "value", clear_val)
+	cdp.jw_kv_bool(&w, "value", select_all)
 	cdp.jw_end_object(&w)
 	cdp.jw_end_array(&w)
 	cdp.jw_kv_bool(&w, "returnByValue", true)
@@ -471,7 +508,53 @@ focus_element :: proc(s: ^Session, object_id: string, clear_val: bool) -> Driver
 	return .None
 }
 
-// Fill editable element: wait actionable (visible+stable+editable), focus + clear, then Input.insertText.
+@(private = "file")
+dispatch_change_event :: proc(s: ^Session, object_id: string) {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, len(JS_DISPATCH_CHANGE_FN) + 128, s.allocator) != .None {
+		return
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "objectId", object_id)
+	cdp.jw_kv_string(&w, "functionDeclaration", JS_DISPATCH_CHANGE_FN)
+	cdp.jw_kv_bool(&w, "returnByValue", true)
+	cdp.jw_end_object(&w)
+	res, _ := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&w), 3000, s.allocator)
+	cdp.call_result_destroy(&res)
+}
+
+@(private = "file")
+set_special_input_value :: proc(s: ^Session, object_id: string, value: string) -> Driver_Error {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, len(JS_SET_SPECIAL_VALUE_FN) + len(value) + 128, s.allocator) != .None {
+		return .Alloc_Failed
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "objectId", object_id)
+	cdp.jw_kv_string(&w, "functionDeclaration", JS_SET_SPECIAL_VALUE_FN)
+	cdp.jw_key(&w, "arguments")
+	cdp.jw_begin_array(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "value", value)
+	cdp.jw_end_object(&w)
+	cdp.jw_end_array(&w)
+	cdp.jw_kv_bool(&w, "returnByValue", true)
+	cdp.jw_end_object(&w)
+
+	res, err := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&w), 5000, s.allocator)
+	defer cdp.call_result_destroy(&res)
+	if err != .None || !res.ok {
+		return .CDP_Failed
+	}
+	return .None
+}
+
+// B-P0-10: Controlled-input safe `fill` (React/Svelte/Vue/contenteditable/date/range):
+//   - Special inputs (`date`/`time`/`color`/`range`): native prototype value setter + input + change.
+//   - Text/textarea/contenteditable: focus -> native select-all -> Backspace (if `""`) or
+//     Input.insertText (replaces selection atomically via real browser editing pipeline!) -> change.
 fill :: proc(s: ^Session, locator_str: string, value: string, timeout_ms: int = 0) -> Driver_Error {
 	tgt, err := wait_actionable(
 		s,
@@ -493,31 +576,37 @@ fill :: proc(s: ^Session, locator_str: string, value: string, timeout_ms: int = 
 	if err != .None {
 		return err
 	}
-	if ferr := focus_element(s, tgt.object_id, true); ferr != .None {
+
+	if tgt.special_value_input {
+		return set_special_input_value(s, tgt.object_id, value)
+	}
+
+	if ferr := focus_and_select(s, tgt.object_id, true); ferr != .None {
 		return ferr
 	}
+
 	if len(value) == 0 {
+		// Delete selected text via real CDP Backspace so React/Svelte controlled inputs fire native input!
+		if bs, ok := lookup_key_spec("Backspace"); ok {
+			if e := dispatch_key(s, "rawKeyDown", bs, 0); e != .None {
+				return e
+			}
+			if e := dispatch_key(s, "keyUp", bs, 0); e != .None {
+				return e
+			}
+		}
+		dispatch_change_event(s, tgt.object_id)
 		return .None
 	}
 
-	w: cdp.JSON_Writer
-	if cdp.jw_init(&w, 64 + len(value), s.allocator) != .None {
-		return .Alloc_Failed
+	if ierr := dispatch_insert_text(s, value); ierr != .None {
+		return ierr
 	}
-	defer cdp.jw_destroy(&w)
-	cdp.jw_begin_object(&w)
-	cdp.jw_kv_string(&w, "text", value)
-	cdp.jw_end_object(&w)
-
-	res, cerr := cdp.call(s.cdp, s.session_id, "Input.insertText", cdp.jw_string(&w), 5000, s.allocator)
-	defer cdp.call_result_destroy(&res)
-	if cerr != .None || !res.ok {
-		set_session_error(s, res.remote_error_msg)
-		return .CDP_Failed
-	}
+	dispatch_change_event(s, tgt.object_id)
 	return .None
 }
 
+// B-P0-3: Iterate full UTF-8 runes (never slicing multibyte German umlauts or emoji byte-by-byte!).
 type_text :: proc(
 	s: ^Session,
 	locator_str: string,
@@ -544,32 +633,30 @@ type_text :: proc(
 	if err != .None {
 		return err
 	}
-	if ferr := focus_element(s, tgt.object_id, false); ferr != .None {
+	if ferr := focus_and_select(s, tgt.object_id, false); ferr != .None {
 		return ferr
 	}
 
-	for i in 0 ..< len(text) {
-		ch_str := text[i:i + 1]
-		if spec, ok := lookup_key_spec(ch_str); ok {
-			mods := MOD_SHIFT if spec.need_shift else i64(0)
-			if e := dispatch_key(s, "keyDown", spec, mods); e != .None {
-				return e
-			}
-			if e := dispatch_key(s, "keyUp", spec, mods); e != .None {
-				return e
+	for r in text {
+		enc_bytes, width := utf8.encode_rune(r)
+		rune_str := string(enc_bytes[:width])
+		if r < 128 {
+			if spec, ok := lookup_key_spec(rune_str); ok {
+				mods := MOD_SHIFT if spec.need_shift else i64(0)
+				if e := dispatch_key(s, "keyDown", spec, mods); e != .None {
+					return e
+				}
+				if e := dispatch_key(s, "keyUp", spec, mods); e != .None {
+					return e
+				}
+			} else {
+				if e := dispatch_insert_text(s, rune_str); e != .None {
+					return e
+				}
 			}
 		} else {
-			w: cdp.JSON_Writer
-			if cdp.jw_init(&w, 64, s.allocator) == .None {
-				cdp.jw_begin_object(&w)
-				cdp.jw_kv_string(&w, "text", ch_str)
-				cdp.jw_end_object(&w)
-				res, cerr := cdp.call(s.cdp, s.session_id, "Input.insertText", cdp.jw_string(&w), 5000, s.allocator)
-				cdp.call_result_destroy(&res)
-				cdp.jw_destroy(&w)
-				if cerr != .None {
-					return .CDP_Failed
-				}
+			if e := dispatch_insert_text(s, rune_str); e != .None {
+				return e
 			}
 		}
 		if delay_ms > 0 {
@@ -607,57 +694,66 @@ press :: proc(
 		if err != .None {
 			return err
 		}
-		if ferr := focus_element(s, tgt.object_id, false); ferr != .None {
+		if ferr := focus_and_select(s, tgt.object_id, false); ferr != .None {
 			return ferr
 		}
 	}
 
-	// Press modifier keys down, dispatch primary keyDown/keyUp, release modifiers.
+	// B-P1-9: Incrementally update active modifier bitmask during press/release.
+	cur_mods: i64 = 0
 	if (chord.modifiers & MOD_CTRL) != 0 {
+		cur_mods |= MOD_CTRL
 		if sp, mok := lookup_key_spec("Control"); mok {
-			_ = dispatch_key(s, "rawKeyDown", sp, chord.modifiers)
+			_ = dispatch_key(s, "rawKeyDown", sp, cur_mods)
 		}
 	}
 	if (chord.modifiers & MOD_SHIFT) != 0 {
+		cur_mods |= MOD_SHIFT
 		if sp, mok := lookup_key_spec("Shift"); mok {
-			_ = dispatch_key(s, "rawKeyDown", sp, chord.modifiers)
+			_ = dispatch_key(s, "rawKeyDown", sp, cur_mods)
 		}
 	}
 	if (chord.modifiers & MOD_ALT) != 0 {
+		cur_mods |= MOD_ALT
 		if sp, mok := lookup_key_spec("Alt"); mok {
-			_ = dispatch_key(s, "rawKeyDown", sp, chord.modifiers)
+			_ = dispatch_key(s, "rawKeyDown", sp, cur_mods)
 		}
 	}
 	if (chord.modifiers & MOD_META) != 0 {
+		cur_mods |= MOD_META
 		if sp, mok := lookup_key_spec("Meta"); mok {
-			_ = dispatch_key(s, "rawKeyDown", sp, chord.modifiers)
+			_ = dispatch_key(s, "rawKeyDown", sp, cur_mods)
 		}
 	}
 
-	ev_down := "keyDown" if (len(chord.spec.text) > 0 && (chord.modifiers & (MOD_CTRL | MOD_ALT | MOD_META)) == 0) else "rawKeyDown"
-	err := dispatch_key(s, ev_down, chord.spec, chord.modifiers)
+	ev_down := "keyDown" if (len(chord.spec.text) > 0 && (cur_mods & (MOD_CTRL | MOD_ALT | MOD_META)) == 0) else "rawKeyDown"
+	err := dispatch_key(s, ev_down, chord.spec, cur_mods)
 	if err == .None {
-		err = dispatch_key(s, "keyUp", chord.spec, chord.modifiers)
+		err = dispatch_key(s, "keyUp", chord.spec, cur_mods)
 	}
 
 	if (chord.modifiers & MOD_META) != 0 {
+		cur_mods &~= MOD_META
 		if sp, mok := lookup_key_spec("Meta"); mok {
-			_ = dispatch_key(s, "keyUp", sp, 0)
+			_ = dispatch_key(s, "keyUp", sp, cur_mods)
 		}
 	}
 	if (chord.modifiers & MOD_ALT) != 0 {
+		cur_mods &~= MOD_ALT
 		if sp, mok := lookup_key_spec("Alt"); mok {
-			_ = dispatch_key(s, "keyUp", sp, 0)
+			_ = dispatch_key(s, "keyUp", sp, cur_mods)
 		}
 	}
 	if (chord.modifiers & MOD_SHIFT) != 0 {
+		cur_mods &~= MOD_SHIFT
 		if sp, mok := lookup_key_spec("Shift"); mok {
-			_ = dispatch_key(s, "keyUp", sp, 0)
+			_ = dispatch_key(s, "keyUp", sp, cur_mods)
 		}
 	}
 	if (chord.modifiers & MOD_CTRL) != 0 {
+		cur_mods &~= MOD_CTRL
 		if sp, mok := lookup_key_spec("Control"); mok {
-			_ = dispatch_key(s, "keyUp", sp, 0)
+			_ = dispatch_key(s, "keyUp", sp, cur_mods)
 		}
 	}
 	return err
@@ -810,7 +906,52 @@ lexical_abs_clean :: proc(p: string, allocator: mem.Allocator) -> (string, Drive
 	return cleaned, .None
 }
 
-// Verify `candidate` stays strictly confined within `workspace_root` (blocks `..` & escape).
+@(private = "file")
+resolve_realpath_if_exists :: proc(p: string, allocator: mem.Allocator) -> (string, bool) {
+	pc, err := strings.clone_to_cstring(p, allocator)
+	if err != .None {
+		return "", false
+	}
+	defer delete(pc, allocator)
+	buf: [4096]u8
+	res := posix.realpath(pc, &buf[0])
+	if res == nil {
+		return "", false
+	}
+	cloned, cerr := strings.clone(string(res), allocator)
+	return cloned, cerr == .None
+}
+
+@(private = "file")
+is_symlink_lstat :: proc(p: string, allocator: mem.Allocator) -> bool {
+	pc, err := strings.clone_to_cstring(p, allocator)
+	if err != .None {
+		return false
+	}
+	defer delete(pc, allocator)
+	st: posix.stat_t
+	if posix.lstat(pc, &st) != .OK {
+		return false
+	}
+	return posix.S_ISLNK(st.st_mode)
+}
+
+@(private = "file")
+is_path_within_root :: proc "contextless" (cand, root: string) -> bool {
+	if cand == root {
+		return true
+	}
+	if root == "/" {
+		return len(cand) > 0 && cand[0] == '/'
+	}
+	return len(cand) > len(root) && cand[:len(root)] == root && cand[len(root)] == '/'
+}
+
+// B-P0-4: Symlink-safe canonical workspace confinement via `posix.realpath`!
+//   - Canonicalizes `workspace_root` (with realpath when existing on disk, else lexical clean).
+//   - If `candidate` exists on disk, canonicalizes it with `posix.realpath` (catches symlink escapes!).
+//   - If `candidate` does NOT exist yet (e.g. screenshot output), rejects dangling leaf symlinks and
+//     canonicalizes the deepest existing ancestor via `posix.realpath` before checking containment!
 @(require_results)
 confine_path_to_workspace :: proc(
 	workspace_root: string,
@@ -834,16 +975,26 @@ confine_path_to_workspace :: proc(
 		delete(root, allocator)
 	}
 
-	clean_root, rerr := lexical_abs_clean(root, allocator)
+	lex_root, rerr := lexical_abs_clean(root, allocator)
 	if rerr != .None {
 		return "", rerr
 	}
-	defer delete(clean_root, allocator)
+	defer delete(lex_root, allocator)
+
+	canon_root := lex_root
+	owns_canon_root := false
+	if rp, ok := resolve_realpath_if_exists(lex_root, allocator); ok {
+		canon_root = rp
+		owns_canon_root = true
+	}
+	defer if owns_canon_root {
+		delete(canon_root, allocator)
+	}
 
 	joined := candidate
 	owns_joined := false
 	if !filepath.is_abs(candidate) {
-		j, jerr := filepath.join({clean_root, candidate}, allocator)
+		j, jerr := filepath.join({canon_root, candidate}, allocator)
 		if jerr != .None {
 			return "", .Alloc_Failed
 		}
@@ -854,22 +1005,64 @@ confine_path_to_workspace :: proc(
 		delete(joined, allocator)
 	}
 
-	clean_cand, cerr := lexical_abs_clean(joined, allocator)
+	lex_cand, cerr := lexical_abs_clean(joined, allocator)
 	if cerr != .None {
 		return "", cerr
 	}
 
-	// Ensure clean_cand == clean_root or starts with clean_root + "/"
-	if clean_cand != clean_root {
-		prefix_ok := strings.has_prefix(clean_cand, clean_root) &&
-			len(clean_cand) > len(clean_root) &&
-			(clean_root == "/" || clean_cand[len(clean_root)] == '/')
-		if !prefix_ok {
-			delete(clean_cand, allocator)
+	// Lexical check first (blocks `..` escapes even when directories don't exist yet).
+	if !is_path_within_root(lex_cand, canon_root) && !is_path_within_root(lex_cand, lex_root) {
+		delete(lex_cand, allocator)
+		return "", .Path_Escape
+	}
+
+	// Reject dangling symlink at target leaf.
+	if is_symlink_lstat(lex_cand, allocator) {
+		if rp, ok := resolve_realpath_if_exists(lex_cand, allocator); ok {
+			delete(lex_cand, allocator)
+			if !is_path_within_root(rp, canon_root) {
+				delete(rp, allocator)
+				return "", .Path_Escape
+			}
+			return rp, .None
+		}
+		// Dangling symlink -> fail closed!
+		delete(lex_cand, allocator)
+		return "", .Path_Escape
+	}
+
+	// If target exists on disk, canonicalize full path via realpath.
+	if rp, ok := resolve_realpath_if_exists(lex_cand, allocator); ok {
+		delete(lex_cand, allocator)
+		if !is_path_within_root(rp, canon_root) {
+			delete(rp, allocator)
 			return "", .Path_Escape
 		}
+		return rp, .None
 	}
-	return clean_cand, .None
+
+	// Target doesn't exist yet: walk up to deepest existing ancestor and verify its realpath
+	// does NOT escape `canon_root` via an intermediate symlink directory!
+	probe := lex_cand
+	for len(probe) > 1 {
+		parent := filepath.dir(probe)
+		if parent == probe || len(parent) == 0 {
+			break
+		}
+		if rp, ok := resolve_realpath_if_exists(parent, allocator); ok {
+			// Ensure parent realpath is strictly inside canon_root (or if root itself doesn't exist, matches lexical).
+			if owns_canon_root && !is_path_within_root(rp, canon_root) {
+				delete(rp, allocator)
+				delete(lex_cand, allocator)
+				return "", .Path_Escape
+			}
+			delete(rp, allocator)
+			break
+		}
+		probe = parent
+	}
+
+	return lex_cand, .None
 }
 
 // Workspace-confined file upload via DOM.setFileInputFiles.
@@ -882,6 +1075,7 @@ upload :: proc(
 	if s == nil || len(files) == 0 {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
 	resolved, merr := make([dynamic]string, 0, len(files), s.allocator)
 	if merr != .None {
 		return .Alloc_Failed
@@ -955,6 +1149,7 @@ scroll :: proc(
 	if s == nil {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
 	cx := f64(s.viewport_width) / 2.0
 	cy := f64(s.viewport_height) / 2.0
 	if len(locator_str) > 0 {
@@ -977,9 +1172,14 @@ scroll :: proc(
 	return dispatch_mouse(s, "mouseWheel", cx, cy, "none", 0, dx, dy)
 }
 
-dialog :: proc(s: ^Session, accept: bool, prompt_text: string = "") {
+dialog :: proc(
+	s: ^Session,
+	accept: bool,
+	prompt_text: string = "",
+	has_prompt_text: bool = false,
+) {
 	if s == nil || s.cdp == nil {
 		return
 	}
-	cdp.session_set_next_dialog(s.cdp, s.session_id, accept, prompt_text)
+	cdp.session_set_next_dialog(s.cdp, s.session_id, accept, prompt_text, has_prompt_text)
 }

@@ -61,6 +61,25 @@ is_pid_alive :: proc(pid: i32) -> bool {
 }
 
 @(require_results)
+current_euid :: proc() -> u32 {
+	return 0
+}
+
+@(require_results)
+ensure_owner_only_dir :: proc(path: string, allocator: mem.Allocator) -> bool {
+	_ = path
+	_ = allocator
+	return false
+}
+
+@(require_results)
+mkdir_exclusive_0700 :: proc(path: string, allocator: mem.Allocator) -> bool {
+	_ = path
+	_ = allocator
+	return false
+}
+
+@(require_results)
 has_live_process_in_pgid :: proc(pgid: i32, allocator: mem.Allocator) -> bool {
 	_ = pgid
 	_ = allocator

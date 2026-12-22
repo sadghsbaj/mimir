@@ -20,6 +20,7 @@ session_telemetry_create :: proc(allocator: mem.Allocator) -> ^Session_Telemetry
 		return nil
 	}
 	tel.allocator = allocator
+	tel.ref_count = 1 // Initial reference held by `Client.sessions` map.
 	tel.inflight_requests = inflight
 	tel.last_network_ns = time.tick_now()._nsec
 	tel.dialog_policy = .Auto_Dismiss
@@ -33,9 +34,8 @@ session_telemetry_destroy :: proc(tel: ^Session_Telemetry) {
 	}
 	a := tel.allocator
 	for i in 0 ..< tel.console_count {
-		idx := i if tel.console_count < CONSOLE_RING_CAP else i
-		delete(tel.console_ring[idx].level, a)
-		delete(tel.console_ring[idx].text, a)
+		delete(tel.console_ring[i].level, a)
+		delete(tel.console_ring[i].text, a)
 	}
 	for i in 0 ..< tel.exception_count {
 		delete(tel.exception_ring[i].text, a)
@@ -63,14 +63,29 @@ session_telemetry_destroy :: proc(tel: ^Session_Telemetry) {
 	free(tel, a)
 }
 
-session_telemetry_get :: proc(c: ^Client, session_id: string) -> ^Session_Telemetry {
+// Acquire a refcounted handle to `Session_Telemetry` (returns nil if session was already removed).
+// Every non-nil return MUST be paired with `session_telemetry_release(c, tel)`!
+@(private)
+session_telemetry_acquire :: proc(
+	c: ^Client,
+	session_id: string,
+	create_if_missing: bool = true,
+) -> ^Session_Telemetry {
 	if c == nil {
 		return nil
 	}
 	sync.mutex_lock(&c.sessions_mu)
 	defer sync.mutex_unlock(&c.sessions_mu)
+
+	if _, was_removed := c.removed_sessions[session_id]; was_removed {
+		return nil
+	}
 	if tel, ok := c.sessions[session_id]; ok {
+		tel.ref_count += 1
 		return tel
+	}
+	if !create_if_missing {
+		return nil
 	}
 	tel := session_telemetry_create(c.allocator)
 	if tel == nil {
@@ -82,16 +97,75 @@ session_telemetry_get :: proc(c: ^Client, session_id: string) -> ^Session_Teleme
 		return nil
 	}
 	c.sessions[key_copy] = tel
+	tel.ref_count += 1 // Caller's acquired reference (map holds 1, caller holds 1).
 	return tel
 }
 
-session_telemetry_remove :: proc(c: ^Client, session_id: string) {
+@(private)
+session_telemetry_release :: proc(c: ^Client, tel: ^Session_Telemetry) {
+	if c == nil || tel == nil {
+		return
+	}
+	should_free := false
+	sync.mutex_lock(&c.sessions_mu)
+	tel.ref_count -= 1
+	if tel.ref_count == 0 && tel.removed {
+		should_free = true
+	}
+	sync.mutex_unlock(&c.sessions_mu)
+
+	if should_free {
+		session_telemetry_destroy(tel)
+	}
+}
+
+// Explicitly register a session's telemetry bucket (removes it from removed_sessions if reused).
+session_telemetry_register :: proc(c: ^Client, session_id: string) {
 	if c == nil {
 		return
 	}
 	sync.mutex_lock(&c.sessions_mu)
-	defer sync.mutex_unlock(&c.sessions_mu)
-	// Find matching key so we can free both key string and value.
+	// Clear from removed_sessions if somehow reused.
+	rem_key := ""
+	rem_found := false
+	for k in c.removed_sessions {
+		if k == session_id {
+			rem_key = k
+			rem_found = true
+			break
+		}
+	}
+	if rem_found {
+		delete_key(&c.removed_sessions, rem_key)
+		delete(rem_key, c.allocator)
+	}
+	if _, ok := c.sessions[session_id]; !ok {
+		tel := session_telemetry_create(c.allocator)
+		if tel != nil {
+			if kc, err := strings.clone(session_id, c.allocator); err == .None {
+				c.sessions[kc] = tel
+			} else {
+				session_telemetry_destroy(tel)
+			}
+		}
+	}
+	sync.mutex_unlock(&c.sessions_mu)
+}
+
+// Safely remove a session's telemetry without risking UAF against concurrent reader_loop events!
+session_telemetry_remove :: proc(c: ^Client, session_id: string) {
+	if c == nil {
+		return
+	}
+	should_free := false
+	tel_to_free: ^Session_Telemetry = nil
+
+	sync.mutex_lock(&c.sessions_mu)
+	if _, already := c.removed_sessions[session_id]; !already {
+		if rk, err := strings.clone(session_id, c.allocator); err == .None {
+			c.removed_sessions[rk] = {}
+		}
+	}
 	found_key := ""
 	found := false
 	tel: ^Session_Telemetry
@@ -106,15 +180,26 @@ session_telemetry_remove :: proc(c: ^Client, session_id: string) {
 	if found {
 		delete_key(&c.sessions, found_key)
 		delete(found_key, c.allocator)
-		session_telemetry_destroy(tel)
+		tel.removed = true
+		tel.ref_count -= 1 // Release map's reference.
+		if tel.ref_count == 0 {
+			should_free = true
+			tel_to_free = tel
+		}
+	}
+	sync.mutex_unlock(&c.sessions_mu)
+
+	if should_free && tel_to_free != nil {
+		session_telemetry_destroy(tel_to_free)
 	}
 }
 
 session_set_dialog_policy :: proc(c: ^Client, session_id: string, policy: Dialog_Policy) {
-	tel := session_telemetry_get(c, session_id)
+	tel := session_telemetry_acquire(c, session_id)
 	if tel == nil {
 		return
 	}
+	defer session_telemetry_release(c, tel)
 	sync.mutex_lock(&tel.mu)
 	defer sync.mutex_unlock(&tel.mu)
 	tel.dialog_policy = policy
@@ -125,11 +210,13 @@ session_set_next_dialog :: proc(
 	session_id: string,
 	accept: bool,
 	prompt_text: string = "",
+	has_prompt_text: bool = false,
 ) {
-	tel := session_telemetry_get(c, session_id)
+	tel := session_telemetry_acquire(c, session_id)
 	if tel == nil {
 		return
 	}
+	defer session_telemetry_release(c, tel)
 	sync.mutex_lock(&tel.mu)
 	defer sync.mutex_unlock(&tel.mu)
 	if len(tel.next_dialog_prompt) > 0 {
@@ -138,28 +225,68 @@ session_set_next_dialog :: proc(
 	}
 	tel.has_next_dialog_action = true
 	tel.next_dialog_accept = accept
+	tel.has_next_dialog_prompt = has_prompt_text || len(prompt_text) > 0
 	if len(prompt_text) > 0 {
 		tel.next_dialog_prompt, _ = strings.clone(prompt_text, tel.allocator)
 	}
 }
 
 session_reset_navigation_state :: proc(c: ^Client, session_id: string) {
-	tel := session_telemetry_get(c, session_id)
+	tel := session_telemetry_acquire(c, session_id)
 	if tel == nil {
 		return
 	}
+	defer session_telemetry_release(c, tel)
 	sync.mutex_lock(&tel.mu)
 	defer sync.mutex_unlock(&tel.mu)
 	tel.load_event_fired = false
 	tel.dom_content_loaded = false
 	tel.lifecycle_network_idle = false
+	// A-P1-11: Reset stale inflight map & refresh activity timestamp on new navigation.
+	for k in tel.inflight_requests {
+		delete(k, tel.allocator)
+	}
+	clear(&tel.inflight_requests)
+	tel.inflight_count = 0
+	tel.last_network_ns = time.tick_now()._nsec
+}
+
+session_nav_state :: proc(
+	c: ^Client,
+	session_id: string,
+) -> (nav_seq: u64, load_fired: bool, dcl_fired: bool, lifecycle_idle: bool) {
+	tel := session_telemetry_acquire(c, session_id)
+	if tel == nil {
+		return 0, false, false, false
+	}
+	defer session_telemetry_release(c, tel)
+	sync.mutex_lock(&tel.mu)
+	defer sync.mutex_unlock(&tel.mu)
+	return tel.frame_navigated_seq, tel.load_event_fired, tel.dom_content_loaded, tel.lifecycle_network_idle
+}
+
+session_nav_seq :: proc(c: ^Client, session_id: string) -> u64 {
+	seq, _, _, _ := session_nav_state(c, session_id)
+	return seq
+}
+
+session_touch_network_activity :: proc(c: ^Client, session_id: string) {
+	tel := session_telemetry_acquire(c, session_id)
+	if tel == nil {
+		return
+	}
+	defer session_telemetry_release(c, tel)
+	sync.mutex_lock(&tel.mu)
+	tel.last_network_ns = time.tick_now()._nsec
+	sync.mutex_unlock(&tel.mu)
 }
 
 session_is_network_idle :: proc(c: ^Client, session_id: string, idle_window_ms: int) -> bool {
-	tel := session_telemetry_get(c, session_id)
+	tel := session_telemetry_acquire(c, session_id)
 	if tel == nil {
 		return true
 	}
+	defer session_telemetry_release(c, tel)
 	sync.mutex_lock(&tel.mu)
 	defer sync.mutex_unlock(&tel.mu)
 	if tel.inflight_count > 0 {
@@ -176,10 +303,11 @@ session_console_snapshot :: proc(
 	max_items: int,
 	allocator: mem.Allocator,
 ) -> []Console_Entry {
-	tel := session_telemetry_get(c, session_id)
+	tel := session_telemetry_acquire(c, session_id, false)
 	if tel == nil {
 		return nil
 	}
+	defer session_telemetry_release(c, tel)
 	sync.mutex_lock(&tel.mu)
 	defer sync.mutex_unlock(&tel.mu)
 	if tel.console_count == 0 {
@@ -219,10 +347,11 @@ session_network_snapshot :: proc(
 	max_items: int,
 	allocator: mem.Allocator,
 ) -> []Network_Entry {
-	tel := session_telemetry_get(c, session_id)
+	tel := session_telemetry_acquire(c, session_id, false)
 	if tel == nil {
 		return nil
 	}
+	defer session_telemetry_release(c, tel)
 	sync.mutex_lock(&tel.mu)
 	defer sync.mutex_unlock(&tel.mu)
 	if tel.network_count == 0 {
@@ -272,10 +401,11 @@ session_dialog_snapshot :: proc(
 	max_items: int,
 	allocator: mem.Allocator,
 ) -> []Dialog_Entry {
-	tel := session_telemetry_get(c, session_id)
+	tel := session_telemetry_acquire(c, session_id, false)
 	if tel == nil {
 		return nil
 	}
+	defer session_telemetry_release(c, tel)
 	sync.mutex_lock(&tel.mu)
 	defer sync.mutex_unlock(&tel.mu)
 	if tel.dialog_count == 0 {
@@ -319,10 +449,11 @@ session_exception_snapshot :: proc(
 	max_items: int,
 	allocator: mem.Allocator,
 ) -> []Exception_Entry {
-	tel := session_telemetry_get(c, session_id)
+	tel := session_telemetry_acquire(c, session_id, false)
 	if tel == nil {
 		return nil
 	}
+	defer session_telemetry_release(c, tel)
 	sync.mutex_lock(&tel.mu)
 	defer sync.mutex_unlock(&tel.mu)
 	if tel.exception_count == 0 {
@@ -401,6 +532,11 @@ push_exception :: proc(tel: ^Session_Telemetry, text, url: string, line, col: i6
 	tel.exception_head = (slot + 1) % EXCEPTION_RING_CAP
 }
 
+@(private = "file")
+is_long_lived_stream :: proc "contextless" (resource_type: string) -> bool {
+	return resource_type == "EventSource" || resource_type == "WebSocket"
+}
+
 @(private)
 handle_cdp_event :: proc(
 	c: ^Client,
@@ -447,16 +583,6 @@ handle_cdp_event :: proc(
 			return
 		}
 		frame_session, _ := json.object_get_int(params, "sessionId")
-		// ZERO-DEADLOCK: ACK immediately before writing JPEG frame on async worker!
-		ack_w: JSON_Writer
-		if jw_init(&ack_w, 64, c.allocator) == .None {
-			jw_begin_object(&ack_w)
-			jw_kv_int(&ack_w, "sessionId", frame_session)
-			jw_end_object(&ack_w)
-			_ = send_fire_and_forget(c, session_id, "Page.screencastFrameAck", jw_string(&ack_w))
-			jw_destroy(&ack_w)
-		}
-
 		data_b64, _ := json.object_get_string(params, "data")
 		ts: f64
 		dw, dh: i64
@@ -469,6 +595,7 @@ handle_cdp_event :: proc(
 		}
 		sid_c, _ := strings.clone(session_id, c.allocator)
 		data_c, _ := strings.clone(data_b64, c.allocator)
+		// A-P0-11: Page.screencastFrameAck is sent from async_dispatch_loop (never blocking reader_loop!).
 		enqueue_async_event(c, Async_Event{
 			kind       = .Screencast_Frame,
 			screencast = Screencast_Frame_Event{
@@ -486,25 +613,30 @@ handle_cdp_event :: proc(
 		if params == nil {
 			return
 		}
-		tel := session_telemetry_get(c, session_id)
+		tel := session_telemetry_acquire(c, session_id)
 		if tel == nil {
 			return
 		}
+		defer session_telemetry_release(c, tel)
+
 		dtype, _ := json.object_get_string(params, "type")
 		msg, _ := json.object_get_string(params, "message")
 		def_prompt, _ := json.object_get_string(params, "defaultPrompt")
 
 		accept := false
+		has_prompt := false
 		prompt_text := ""
 		sync.mutex_lock(&tel.mu)
 		if tel.has_next_dialog_action {
 			accept = tel.next_dialog_accept
+			has_prompt = tel.has_next_dialog_prompt
 			if len(tel.next_dialog_prompt) > 0 {
 				prompt_text, _ = strings.clone(tel.next_dialog_prompt, c.allocator)
 				delete(tel.next_dialog_prompt, tel.allocator)
 				tel.next_dialog_prompt = ""
 			}
 			tel.has_next_dialog_action = false
+			tel.has_next_dialog_prompt = false
 		} else {
 			accept = tel.dialog_policy == .Auto_Accept
 		}
@@ -534,10 +666,11 @@ handle_cdp_event :: proc(
 		enqueue_async_event(c, Async_Event{
 			kind   = .Dialog_Handle,
 			dialog = Dialog_Opening_Event{
-				session_id  = sid_c,
-				accept      = accept,
-				prompt_text = prompt_text,
-				allocator   = c.allocator,
+				session_id      = sid_c,
+				accept          = accept,
+				has_prompt_text = has_prompt,
+				prompt_text     = prompt_text,
+				allocator       = c.allocator,
 			},
 		})
 
@@ -545,10 +678,11 @@ handle_cdp_event :: proc(
 		if params == nil {
 			return
 		}
-		tel := session_telemetry_get(c, session_id)
+		tel := session_telemetry_acquire(c, session_id)
 		if tel == nil {
 			return
 		}
+		defer session_telemetry_release(c, tel)
 		level, _ := json.object_get_string(params, "type")
 		ts, _ := json.object_get_number(params, "timestamp")
 		b := strings.builder_make(0, 128, c.allocator)
@@ -592,10 +726,11 @@ handle_cdp_event :: proc(
 		if params == nil {
 			return
 		}
-		tel := session_telemetry_get(c, session_id)
+		tel := session_telemetry_acquire(c, session_id)
 		if tel == nil {
 			return
 		}
+		defer session_telemetry_release(c, tel)
 		if entry, ok := json.object_get_object(params, "entry"); ok {
 			lvl, _ := json.object_get_string(entry, "level")
 			txt, _ := json.object_get_string(entry, "text")
@@ -607,10 +742,11 @@ handle_cdp_event :: proc(
 		if params == nil {
 			return
 		}
-		tel := session_telemetry_get(c, session_id)
+		tel := session_telemetry_acquire(c, session_id)
 		if tel == nil {
 			return
 		}
+		defer session_telemetry_release(c, tel)
 		if details, ok := json.object_get_object(params, "exceptionDetails"); ok {
 			txt, _ := json.object_get_string(details, "text")
 			if exc, eok := json.object_get_object(details, "exception"); eok {
@@ -628,10 +764,11 @@ handle_cdp_event :: proc(
 		if params == nil {
 			return
 		}
-		tel := session_telemetry_get(c, session_id)
+		tel := session_telemetry_acquire(c, session_id)
 		if tel == nil {
 			return
 		}
+		defer session_telemetry_release(c, tel)
 		req_id, _ := json.object_get_string(params, "requestId")
 		res_type, _ := json.object_get_string(params, "type")
 		url := ""
@@ -647,6 +784,11 @@ handle_cdp_event :: proc(
 
 		slot := tel.network_head
 		if tel.network_count == NETWORK_RING_CAP {
+			// Evict any stale inflight_requests pointer referencing the overwritten slot.
+			old_rid := tel.network_ring[slot].request_id
+			if mapped_slot, has_old := tel.inflight_requests[old_rid]; has_old && mapped_slot == slot {
+				remove_inflight(tel, old_rid)
+			}
 			delete(tel.network_ring[slot].request_id, tel.allocator)
 			delete(tel.network_ring[slot].method, tel.allocator)
 			delete(tel.network_ring[slot].url, tel.allocator)
@@ -667,11 +809,15 @@ handle_cdp_event :: proc(
 		}
 		tel.network_head = (slot + 1) % NETWORK_RING_CAP
 
-		if _, already := tel.inflight_requests[req_id]; !already {
-			key_c, kerr := strings.clone(req_id, tel.allocator)
-			if kerr == .None {
-				tel.inflight_requests[key_c] = slot
-				tel.inflight_count += 1
+		// A-P1-11: Exclude EventSource & WebSocket from inflight tracking; update slot on redirects.
+		if !is_long_lived_stream(res_type) {
+			if _, already := tel.inflight_requests[req_id]; already {
+				tel.inflight_requests[req_id] = slot
+			} else {
+				if key_c, kerr := strings.clone(req_id, tel.allocator); kerr == .None {
+					tel.inflight_requests[key_c] = slot
+					tel.inflight_count += 1
+				}
 			}
 		}
 		tel.last_network_ns = time.tick_now()._nsec
@@ -680,10 +826,11 @@ handle_cdp_event :: proc(
 		if params == nil {
 			return
 		}
-		tel := session_telemetry_get(c, session_id)
+		tel := session_telemetry_acquire(c, session_id)
 		if tel == nil {
 			return
 		}
+		defer session_telemetry_release(c, tel)
 		req_id, _ := json.object_get_string(params, "requestId")
 		status: i64
 		if resp_obj, ok := json.object_get_object(params, "response"); ok {
@@ -695,6 +842,15 @@ handle_cdp_event :: proc(
 			if tel.network_ring[slot].request_id == req_id {
 				tel.network_ring[slot].status = status
 			}
+		} else {
+			// Also update recent non-inflight entry (e.g. EventSource/WebSocket).
+			for i := 0; i < tel.network_count; i += 1 {
+				idx := (tel.network_head - 1 - i + NETWORK_RING_CAP) % NETWORK_RING_CAP
+				if tel.network_ring[idx].request_id == req_id {
+					tel.network_ring[idx].status = status
+					break
+				}
+			}
 		}
 		tel.last_network_ns = time.tick_now()._nsec
 
@@ -702,10 +858,11 @@ handle_cdp_event :: proc(
 		if params == nil {
 			return
 		}
-		tel := session_telemetry_get(c, session_id)
+		tel := session_telemetry_acquire(c, session_id)
 		if tel == nil {
 			return
 		}
+		defer session_telemetry_release(c, tel)
 		req_id, _ := json.object_get_string(params, "requestId")
 		sync.mutex_lock(&tel.mu)
 		defer sync.mutex_unlock(&tel.mu)
@@ -716,10 +873,11 @@ handle_cdp_event :: proc(
 		if params == nil {
 			return
 		}
-		tel := session_telemetry_get(c, session_id)
+		tel := session_telemetry_acquire(c, session_id)
 		if tel == nil {
 			return
 		}
+		defer session_telemetry_release(c, tel)
 		req_id, _ := json.object_get_string(params, "requestId")
 		err_txt, _ := json.object_get_string(params, "errorText")
 		sync.mutex_lock(&tel.mu)
@@ -735,14 +893,16 @@ handle_cdp_event :: proc(
 		tel.last_network_ns = time.tick_now()._nsec
 
 	case "Page.loadEventFired":
-		if tel := session_telemetry_get(c, session_id); tel != nil {
+		if tel := session_telemetry_acquire(c, session_id); tel != nil {
+			defer session_telemetry_release(c, tel)
 			sync.mutex_lock(&tel.mu)
 			tel.load_event_fired = true
 			sync.mutex_unlock(&tel.mu)
 		}
 
 	case "Page.domContentEventFired":
-		if tel := session_telemetry_get(c, session_id); tel != nil {
+		if tel := session_telemetry_acquire(c, session_id); tel != nil {
+			defer session_telemetry_release(c, tel)
 			sync.mutex_lock(&tel.mu)
 			tel.dom_content_loaded = true
 			sync.mutex_unlock(&tel.mu)
@@ -753,7 +913,8 @@ handle_cdp_event :: proc(
 			return
 		}
 		if name, ok := json.object_get_string(params, "name"); ok && name == "networkIdle" {
-			if tel := session_telemetry_get(c, session_id); tel != nil {
+			if tel := session_telemetry_acquire(c, session_id); tel != nil {
+				defer session_telemetry_release(c, tel)
 				sync.mutex_lock(&tel.mu)
 				tel.lifecycle_network_idle = true
 				sync.mutex_unlock(&tel.mu)
@@ -761,7 +922,8 @@ handle_cdp_event :: proc(
 		}
 
 	case "Page.frameNavigated":
-		if tel := session_telemetry_get(c, session_id); tel != nil {
+		if tel := session_telemetry_acquire(c, session_id); tel != nil {
+			defer session_telemetry_release(c, tel)
 			sync.mutex_lock(&tel.mu)
 			tel.frame_navigated_seq += 1
 			sync.mutex_unlock(&tel.mu)

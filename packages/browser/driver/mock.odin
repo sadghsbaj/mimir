@@ -6,6 +6,7 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:thread"
 import "core:time"
 import cdp "mimir_browser:cdp"
 
@@ -25,11 +26,53 @@ Mock_Rule :: struct {
 }
 
 Mock_State :: struct {
-	mu:           sync.Mutex,
-	rules:        [dynamic]Mock_Rule,
-	fetch_active: bool,
-	session_id:   string,
-	allocator:    mem.Allocator,
+	mu:            sync.Mutex,
+	rules:         [dynamic]Mock_Rule,
+	delay_threads: [dynamic]^thread.Thread,
+	fetch_active:  bool,
+	stopping:      bool,
+	session_id:    string,
+	allocator:     mem.Allocator,
+}
+
+// Normalize & validate CDP Network.ErrorReason aliases (returns `("", false)` on invalid reason).
+@(require_results)
+normalize_fail_reason :: proc(raw: string) -> (string, bool) {
+	trimmed := strings.trim_space(raw)
+	if len(trimmed) == 0 {
+		return "", true
+	}
+	switch trimmed {
+	case "Failed", "failed":
+		return "Failed", true
+	case "Aborted", "aborted", "abort":
+		return "Aborted", true
+	case "TimedOut", "timedout", "timeout":
+		return "TimedOut", true
+	case "AccessDenied", "accessdenied":
+		return "AccessDenied", true
+	case "ConnectionClosed", "connectionclosed":
+		return "ConnectionClosed", true
+	case "ConnectionReset", "connectionreset", "reset":
+		return "ConnectionReset", true
+	case "ConnectionRefused", "connectionrefused", "refused":
+		return "ConnectionRefused", true
+	case "ConnectionAborted", "connectionaborted":
+		return "ConnectionAborted", true
+	case "ConnectionFailed", "connectionfailed":
+		return "ConnectionFailed", true
+	case "NameNotResolved", "namenotresolved", "dns":
+		return "NameNotResolved", true
+	case "InternetDisconnected", "internetdisconnected", "offline":
+		return "InternetDisconnected", true
+	case "AddressUnreachable", "addressunreachable":
+		return "AddressUnreachable", true
+	case "BlockedByClient", "blockedbyclient", "blocked":
+		return "BlockedByClient", true
+	case "BlockedByResponse", "blockedbyresponse":
+		return "BlockedByResponse", true
+	}
+	return "", false
 }
 
 // Wildcard glob matcher (`*` matches any sequence, `?` matches any single byte).
@@ -126,61 +169,27 @@ destroy_mock_rule :: proc(r: ^Mock_Rule, allocator: mem.Allocator) {
 	r^ = {}
 }
 
-// Executed on CDP client's dedicated async dispatch worker thread (NEVER blocks reader/main thread).
 @(private = "file")
-fetch_paused_callback :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Event, user_data: rawptr) {
-	st := (^Mock_State)(user_data)
-	if st == nil || ev == nil {
-		return
-	}
-
-	matched := false
-	rule_copy: Mock_Rule
-	alloc := st.allocator
-
-	sync.mutex_lock(&st.mu)
-	if ev.session_id == st.session_id {
-		for &rule in st.rules {
-			if mock_match_rule(&rule, ev.url, ev.method) {
-				rule.hit_count += 1
-				rule_copy, matched = clone_mock_rule(rule, alloc)
-				break
-			}
-		}
-	}
-	sync.mutex_unlock(&st.mu)
-
-	if !matched {
-		w: cdp.JSON_Writer
-		if cdp.jw_init(&w, 128, alloc) == .None {
-			defer cdp.jw_destroy(&w)
-			cdp.jw_begin_object(&w)
-			cdp.jw_kv_string(&w, "requestId", ev.request_id)
-			cdp.jw_end_object(&w)
-			_ = cdp.send_fire_and_forget(client, ev.session_id, "Fetch.continueRequest", cdp.jw_string(&w))
-		}
-		return
-	}
-	defer destroy_mock_rule(&rule_copy, alloc)
-
-	if rule_copy.delay_ms > 0 {
-		time.sleep(time.Duration(rule_copy.delay_ms) * time.Millisecond)
-	}
-
+fulfill_mock_now :: proc(
+	client: ^cdp.Client,
+	session_id: string,
+	request_id: string,
+	rule_copy: ^Mock_Rule,
+	alloc: mem.Allocator,
+) {
 	if len(rule_copy.fail_reason) > 0 {
 		w: cdp.JSON_Writer
 		if cdp.jw_init(&w, 160, alloc) == .None {
 			defer cdp.jw_destroy(&w)
 			cdp.jw_begin_object(&w)
-			cdp.jw_kv_string(&w, "requestId", ev.request_id)
+			cdp.jw_kv_string(&w, "requestId", request_id)
 			cdp.jw_kv_string(&w, "errorReason", rule_copy.fail_reason)
 			cdp.jw_end_object(&w)
-			_ = cdp.send_fire_and_forget(client, ev.session_id, "Fetch.failRequest", cdp.jw_string(&w))
+			_ = cdp.send_fire_and_forget(client, session_id, "Fetch.failRequest", cdp.jw_string(&w))
 		}
 		return
 	}
 
-	// Build response body bytes (body_json > body > body_file).
 	body_bytes: []u8
 	owns_body := false
 	content_type := rule_copy.content_type
@@ -222,7 +231,7 @@ fetch_paused_callback :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Event, 
 	defer cdp.jw_destroy(&w)
 
 	cdp.jw_begin_object(&w)
-	cdp.jw_kv_string(&w, "requestId", ev.request_id)
+	cdp.jw_kv_string(&w, "requestId", request_id)
 	cdp.jw_kv_int(&w, "responseCode", i64(rule_copy.status))
 	cdp.jw_key(&w, "responseHeaders")
 	cdp.jw_begin_array(&w)
@@ -248,20 +257,153 @@ fetch_paused_callback :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Event, 
 	}
 	cdp.jw_end_object(&w)
 
-	_ = cdp.send_fire_and_forget(client, ev.session_id, "Fetch.fulfillRequest", cdp.jw_string(&w))
+	_ = cdp.send_fire_and_forget(client, session_id, "Fetch.fulfillRequest", cdp.jw_string(&w))
+}
+
+@(private = "file")
+Delayed_Mock_Task :: struct {
+	client:     ^cdp.Client,
+	st:         ^Mock_State,
+	session_id: string,
+	request_id: string,
+	rule:       Mock_Rule,
+	alloc:      mem.Allocator,
+}
+
+@(private = "file")
+delayed_mock_thread_proc :: proc(t: ^thread.Thread) {
+	task := (^Delayed_Mock_Task)(t.data)
+	defer {
+		delete(task.session_id, task.alloc)
+		delete(task.request_id, task.alloc)
+		destroy_mock_rule(&task.rule, task.alloc)
+		free(task, task.alloc)
+	}
+
+	// Sleep in 10ms slices checking `st.stopping` so session teardown never hangs!
+	deadline := time.Tick{
+		_nsec = time.tick_now()._nsec + i64(task.rule.delay_ms) * i64(time.Millisecond),
+	}
+	for {
+		if sync.atomic_load_explicit(&task.st.stopping, .Acquire) {
+			return
+		}
+		if time.tick_now()._nsec >= deadline._nsec {
+			break
+		}
+		time.sleep(10 * time.Millisecond)
+	}
+	if !sync.atomic_load_explicit(&task.st.stopping, .Acquire) {
+		fulfill_mock_now(task.client, task.session_id, task.request_id, &task.rule, task.alloc)
+	}
+}
+
+// Executed on CDP client's dedicated async dispatch worker thread (NEVER blocks reader/main thread).
+// Delayed mocks run on tracked worker threads so dialogs & concurrent requests are never blocked!
+@(private = "file")
+fetch_paused_callback :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Event, user_data: rawptr) {
+	st := (^Mock_State)(user_data)
+	if st == nil || ev == nil || sync.atomic_load_explicit(&st.stopping, .Acquire) {
+		return
+	}
+
+	matched := false
+	rule_copy: Mock_Rule
+	alloc := st.allocator
+
+	sync.mutex_lock(&st.mu)
+	if !sync.atomic_load_explicit(&st.stopping, .Acquire) && ev.session_id == st.session_id {
+		for &rule in st.rules {
+			if mock_match_rule(&rule, ev.url, ev.method) {
+				rule.hit_count += 1
+				rule_copy, matched = clone_mock_rule(rule, alloc)
+				break
+			}
+		}
+	}
+	sync.mutex_unlock(&st.mu)
+
+	if !matched {
+		w: cdp.JSON_Writer
+		if cdp.jw_init(&w, 128, alloc) == .None {
+			defer cdp.jw_destroy(&w)
+			cdp.jw_begin_object(&w)
+			cdp.jw_kv_string(&w, "requestId", ev.request_id)
+			cdp.jw_end_object(&w)
+			_ = cdp.send_fire_and_forget(client, ev.session_id, "Fetch.continueRequest", cdp.jw_string(&w))
+		}
+		return
+	}
+
+	if rule_copy.delay_ms > 0 {
+		task, terr := new(Delayed_Mock_Task, alloc)
+		if terr == .None {
+			sid_c, _ := strings.clone(ev.session_id, alloc)
+			rid_c, _ := strings.clone(ev.request_id, alloc)
+			task^ = Delayed_Mock_Task{
+				client     = client,
+				st         = st,
+				session_id = sid_c,
+				request_id = rid_c,
+				rule       = rule_copy,
+				alloc      = alloc,
+			}
+			th := thread.create(delayed_mock_thread_proc)
+			if th != nil {
+				th.data = task
+				sync.mutex_lock(&st.mu)
+				// Reap any already-completed delay threads to keep slice bounded.
+				i := 0
+				for i < len(st.delay_threads) {
+					if thread.is_done(st.delay_threads[i]) {
+						thread.join(st.delay_threads[i])
+						thread.destroy(st.delay_threads[i])
+						ordered_remove(&st.delay_threads, i)
+					} else {
+						i += 1
+					}
+				}
+				_, _ = append(&st.delay_threads, th)
+				sync.mutex_unlock(&st.mu)
+				thread.start(th)
+				return
+			}
+			delete(sid_c, alloc)
+			delete(rid_c, alloc)
+			free(task, alloc)
+		}
+	}
+
+	defer destroy_mock_rule(&rule_copy, alloc)
+	fulfill_mock_now(client, ev.session_id, ev.request_id, &rule_copy, alloc)
 }
 
 mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 	if s == nil {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
 
 	resolved_rule := rule
+	if len(rule.fail_reason) > 0 {
+		norm_reason, ok := normalize_fail_reason(rule.fail_reason)
+		if !ok {
+			set_session_error(s, "invalid mock fail_reason")
+			return .Invalid_Argument
+		}
+		resolved_rule.fail_reason = norm_reason
+	}
+
 	confined_file := ""
 	if len(rule.body_file) > 0 {
 		p, perr := confine_path_to_workspace(s.workspace_root, rule.body_file, s.allocator)
 		if perr != .None {
 			return perr
+		}
+		if !os.is_file(p) {
+			delete(p, s.allocator)
+			set_session_error(s, "mock body_file does not exist")
+			return .IO_Error
 		}
 		confined_file = p
 		resolved_rule.body_file = confined_file
@@ -280,8 +422,15 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 			free(st, s.allocator)
 			return .Alloc_Failed
 		}
+		dthreads, derr := make([dynamic]^thread.Thread, 0, 4, s.allocator)
+		if derr != .None {
+			delete(rules)
+			free(st, s.allocator)
+			return .Alloc_Failed
+		}
 		sid_c, _ := strings.clone(s.session_id, s.allocator)
 		st.rules = rules
+		st.delay_threads = dthreads
 		st.session_id = sid_c
 		st.allocator = s.allocator
 		s.mock_state = st
@@ -300,6 +449,7 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 		destroy_mock_rule(&cloned, s.allocator)
 		return .Alloc_Failed
 	}
+	added_idx := len(s.mock_state.rules) - 1
 	if !s.mock_state.fetch_active {
 		s.mock_state.fetch_active = true
 		need_enable = true
@@ -307,7 +457,7 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 	sync.mutex_unlock(&s.mock_state.mu)
 
 	if need_enable {
-		cdp.set_fetch_handler(s.cdp, fetch_paused_callback, s.mock_state)
+		cdp.set_fetch_handler(s.cdp, fetch_paused_callback, s.mock_state, s.session_id)
 		res, cerr := cdp.call(
 			s.cdp,
 			s.session_id,
@@ -318,6 +468,15 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 		)
 		defer cdp.call_result_destroy(&res)
 		if cerr != .None || !res.ok {
+			// B-P1-5: Rollback handler, fetch_active, and newly appended rule on Fetch.enable failure!
+			cdp.set_fetch_handler(s.cdp, nil, nil, s.session_id)
+			sync.mutex_lock(&s.mock_state.mu)
+			s.mock_state.fetch_active = false
+			if added_idx < len(s.mock_state.rules) {
+				destroy_mock_rule(&s.mock_state.rules[added_idx], s.mock_state.allocator)
+				ordered_remove(&s.mock_state.rules, added_idx)
+			}
+			sync.mutex_unlock(&s.mock_state.mu)
 			set_session_error(s, res.remote_error_msg)
 			return .CDP_Failed
 		}
@@ -356,7 +515,8 @@ mock_clear :: proc(s: ^Session, url_pattern: string = "") -> Driver_Error {
 	if need_disable {
 		res, _ := cdp.call(s.cdp, s.session_id, "Fetch.disable", "{}", 3000, s.allocator)
 		cdp.call_result_destroy(&res)
-		cdp.set_fetch_handler(s.cdp, nil, nil)
+		// Blocks until any in-flight fetch callback completes!
+		cdp.set_fetch_handler(s.cdp, nil, nil, s.session_id)
 	}
 	return .None
 }
@@ -382,8 +542,20 @@ mock_state_destroy :: proc(s: ^Session) {
 	if s == nil || s.mock_state == nil {
 		return
 	}
-	_ = mock_clear(s, "")
 	st := s.mock_state
+	sync.atomic_store_explicit(&st.stopping, true, .Release)
+
+	// Unregister per-session handler & wait for in-flight callbacks BEFORE freeing st!
+	_ = mock_clear(s, "")
+	cdp.set_fetch_handler(s.cdp, nil, nil, s.session_id)
+
+	// Join all delayed-mock worker threads before freeing st.
+	for th in st.delay_threads {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	delete(st.delay_threads)
+
 	s.mock_state = nil
 	a := st.allocator
 	delete(st.rules)

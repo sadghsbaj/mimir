@@ -5,7 +5,6 @@ import "core:fmt"
 import "core:mem"
 import "core:strconv"
 import "core:strings"
-import "core:sync"
 import "core:time"
 import "mimir:arena"
 import json "../../json"
@@ -13,6 +12,26 @@ import cdp "mimir_browser:cdp"
 import bproc "mimir_browser:proc"
 
 STEP_OBJECT_GROUP :: "mimir-step"
+
+// Stable browser/E2E diagnostic codes partitioned in X9450..=X9499 (X9451 = browser not found).
+DIAG_X_CDP_FAILED        :: "X9450"
+DIAG_X_BROWSER_NOT_FOUND :: bproc.DIAG_X_BROWSER_NOT_FOUND // "X9451"
+DIAG_X_LAUNCH_FAILED     :: "X9452"
+DIAG_X_INVALID_LOCATOR   :: "X9453"
+DIAG_X_ELEMENT_NOT_FOUND :: "X9454"
+DIAG_X_AMBIGUOUS_LOCATOR :: "X9455"
+DIAG_X_STALE_REF         :: "X9456"
+DIAG_X_NOT_ACTIONABLE    :: "X9457"
+DIAG_X_NOT_VISIBLE       :: "X9458"
+DIAG_X_NOT_ENABLED       :: "X9459"
+DIAG_X_NOT_EDITABLE      :: "X9460"
+DIAG_X_OBSCURED          :: "X9461"
+DIAG_X_TIMEOUT           :: "X9462"
+DIAG_X_EVAL_ERROR        :: "X9463"
+DIAG_X_INVALID_ARGUMENT  :: "X9464"
+DIAG_X_PATH_ESCAPE       :: "X9465"
+DIAG_X_IO_ERROR          :: "X9466"
+DIAG_X_ALLOC_FAILED      :: "X9467"
 
 Driver_Error :: enum u8 {
 	None = 0,
@@ -33,6 +52,49 @@ Driver_Error :: enum u8 {
 	Path_Escape,
 	IO_Error,
 	Alloc_Failed,
+}
+
+@(require_results)
+driver_error_code :: proc "contextless" (err: Driver_Error) -> string {
+	switch err {
+	case .None:
+		return ""
+	case .CDP_Failed:
+		return DIAG_X_CDP_FAILED
+	case .Launch_Failed:
+		return DIAG_X_LAUNCH_FAILED
+	case .Invalid_Locator:
+		return DIAG_X_INVALID_LOCATOR
+	case .Element_Not_Found:
+		return DIAG_X_ELEMENT_NOT_FOUND
+	case .Ambiguous_Locator:
+		return DIAG_X_AMBIGUOUS_LOCATOR
+	case .Stale_Ref:
+		return DIAG_X_STALE_REF
+	case .Not_Actionable:
+		return DIAG_X_NOT_ACTIONABLE
+	case .Not_Visible:
+		return DIAG_X_NOT_VISIBLE
+	case .Not_Enabled:
+		return DIAG_X_NOT_ENABLED
+	case .Not_Editable:
+		return DIAG_X_NOT_EDITABLE
+	case .Obscured:
+		return DIAG_X_OBSCURED
+	case .Timeout:
+		return DIAG_X_TIMEOUT
+	case .Eval_Error:
+		return DIAG_X_EVAL_ERROR
+	case .Invalid_Argument:
+		return DIAG_X_INVALID_ARGUMENT
+	case .Path_Escape:
+		return DIAG_X_PATH_ESCAPE
+	case .IO_Error:
+		return DIAG_X_IO_ERROR
+	case .Alloc_Failed:
+		return DIAG_X_ALLOC_FAILED
+	}
+	return DIAG_X_CDP_FAILED
 }
 
 Wait_Until :: enum u8 {
@@ -58,13 +120,15 @@ Snapshot_Ref :: struct {
 }
 
 Session_Options :: struct {
-	viewport_width:     int,
-	viewport_height:    int,
-	default_timeout_ms: int,
-	workspace_root:     string,
-	artifacts_dir:      string,
-	color_scheme:       string,
-	reduced_motion:     string,
+	viewport_width:      int,
+	viewport_height:     int,
+	device_scale_factor: f64,
+	mobile:              bool,
+	default_timeout_ms:  int,
+	workspace_root:      string,
+	artifacts_dir:       string,
+	color_scheme:        string,
+	reduced_motion:      string,
 }
 
 Browser :: struct {
@@ -84,6 +148,7 @@ Session :: struct {
 	workspace_root:     string,
 	artifacts_dir:      string,
 	snapshot_gen:       u64,
+	snapshot_nav_seq:   u64,
 	ref_table:          map[string]Snapshot_Ref,
 	mock_state:         ^Mock_State,
 	screencast:         ^Screencast_State,
@@ -149,7 +214,6 @@ browser_close :: proc(b: ^Browser) {
 	free(b, alloc)
 }
 
-@(private)
 set_session_error :: proc(s: ^Session, detail: string) {
 	if s == nil {
 		return
@@ -161,6 +225,10 @@ set_session_error :: proc(s: ^Session, detail: string) {
 	if len(detail) > 0 {
 		s.last_error_detail, _ = strings.clone(detail, s.allocator)
 	}
+}
+
+clear_session_error :: proc(s: ^Session) {
+	set_session_error(s, "")
 }
 
 @(private)
@@ -354,6 +422,7 @@ session_create :: proc(
 
 	vw := opts.viewport_width if opts.viewport_width > 0 else 1280
 	vh := opts.viewport_height if opts.viewport_height > 0 else 720
+	dpr := opts.device_scale_factor if opts.device_scale_factor > 0 else 1.0
 	def_to := opts.default_timeout_ms if opts.default_timeout_ms > 0 else 10_000
 
 	s^ = Session{
@@ -370,8 +439,8 @@ session_create :: proc(
 		allocator          = allocator,
 	}
 
-	// Ensure telemetry ring is allocated for this session.
-	_ = cdp.session_telemetry_get(cdp_client, session_id)
+	// Register telemetry bucket for this session.
+	cdp.session_telemetry_register(cdp_client, session_id)
 
 	// 4. Pipelined domain enables + Concept Red-Team B6 focus/lifecycle hardening.
 	_ = cdp.send_fire_and_forget(cdp_client, session_id, "Page.enable", "{}")
@@ -386,7 +455,6 @@ session_create :: proc(
 		"Page.setLifecycleEventsEnabled",
 		`{"enabled":true}`,
 	)
-	// Concept Red-Team B6: keep page active & focused so rAF and focus events never stall.
 	_ = cdp.send_fire_and_forget(
 		cdp_client,
 		session_id,
@@ -401,7 +469,7 @@ session_create :: proc(
 	)
 
 	// Synchronous fence: set initial viewport (waits until all pipelined enables above complete).
-	_ = set_viewport(s, vw, vh, 1.0, false)
+	_ = set_viewport(s, vw, vh, dpr, opts.mobile)
 	if len(opts.color_scheme) > 0 || len(opts.reduced_motion) > 0 {
 		_ = set_media(s, opts.color_scheme, opts.reduced_motion)
 	}
@@ -493,6 +561,7 @@ set_viewport :: proc(
 	if s == nil || width <= 0 || height <= 0 {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
 	w: cdp.JSON_Writer
 	if cdp.jw_init(&w, 128, s.allocator) != .None {
 		return .Alloc_Failed
@@ -562,6 +631,7 @@ set_media :: proc(s: ^Session, color_scheme: string, reduced_motion: string) -> 
 	if s == nil {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
 	w: cdp.JSON_Writer
 	if cdp.jw_init(&w, 160, s.allocator) != .None {
 		return .Alloc_Failed
@@ -606,6 +676,7 @@ set_cookie :: proc(s: ^Session, name, value, url: string) -> Driver_Error {
 	if s == nil || len(name) == 0 {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
 	w: cdp.JSON_Writer
 	if cdp.jw_init(&w, 160, s.allocator) != .None {
 		return .Alloc_Failed
@@ -629,7 +700,19 @@ set_cookie :: proc(s: ^Session, name, value, url: string) -> Driver_Error {
 	)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
+		set_session_error(s, res.remote_error_msg)
 		return .CDP_Failed
+	}
+	// B-P1-10: Verify Chrome reported `result.success == true`.
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) == nil {
+		defer arena.destroy(&a)
+		if obj, ok := cdp.parse_result_object(&a, res.raw_frame); ok {
+			if succ, has_s := json.object_get_bool(obj, "success"); has_s && !succ {
+				set_session_error(s, "Network.setCookie returned success=false")
+				return .CDP_Failed
+			}
+		}
 	}
 	return .None
 }
@@ -638,6 +721,7 @@ clear_cookies :: proc(s: ^Session) -> Driver_Error {
 	if s == nil {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
 	res, err := cdp.call(
 		s.cdp,
 		s.session_id,
@@ -659,6 +743,7 @@ set_storage :: proc(s: ^Session, kind, key, value: string) -> Driver_Error {
 	if s == nil || len(key) == 0 {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
 	target := "sessionStorage" if kind == "session" else "localStorage"
 	kw: cdp.JSON_Writer
 	if cdp.jw_init(&kw, 128 + len(key) + len(value), s.allocator) != .None {
@@ -687,6 +772,7 @@ clear_storage :: proc(s: ^Session, kind: string = "") -> Driver_Error {
 	if s == nil {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
 	expr := "window.localStorage.clear(); window.sessionStorage.clear(); true"
 	if kind == "local" {
 		expr = "window.localStorage.clear(); true"
@@ -698,35 +784,73 @@ clear_storage :: proc(s: ^Session, kind: string = "") -> Driver_Error {
 	return err
 }
 
+// B-P0-6 & B-P1-6: Never match the OLD document's `readyState === "complete"`!
+// Wait for the new navigation's load/DCL event (only consulting readyState after frame_navigated_seq advances).
 @(private = "file")
-wait_for_load_state :: proc(s: ^Session, wait_until: Wait_Until, timeout_ms: int) -> Driver_Error {
+wait_for_load_state :: proc(
+	s: ^Session,
+	wait_until: Wait_Until,
+	prev_nav_seq: u64,
+	timeout_ms: int,
+) -> Driver_Error {
 	if wait_until == .Commit {
 		return .None
-	}
-	if wait_until == .Network_Idle {
-		return wait_for_network_idle(s, 500, timeout_ms)
 	}
 
 	eff := effective_timeout(s, timeout_ms)
 	deadline := time.Tick{
 		_nsec = time.tick_now()._nsec + i64(eff) * i64(time.Millisecond),
 	}
-	tel := cdp.session_telemetry_get(s.cdp, s.session_id)
-	for {
-		if tel != nil {
-			sync.mutex_lock(&tel.mu)
-			done := tel.load_event_fired if wait_until == .Load else (tel.dom_content_loaded || tel.load_event_fired)
-			sync.mutex_unlock(&tel.mu)
-			if done {
+
+	// For .Network_Idle, first wait until DOMContentLoaded (or lifecycle networkIdle) fires,
+	// then wait for the 500ms idle window!
+	if wait_until == .Network_Idle {
+		for {
+			nav_seq, load_fired, dcl_fired, life_idle := cdp.session_nav_state(s.cdp, s.session_id)
+			if life_idle {
 				return .None
 			}
+			if dcl_fired || load_fired {
+				break
+			}
+			if nav_seq > prev_nav_seq {
+				rs, rerr := eval_string(s, "document.readyState", s.allocator)
+				if rerr == .None {
+					ready := rs == "complete" || rs == "interactive"
+					delete(rs, s.allocator)
+					if ready {
+						break
+					}
+				}
+			}
+			if time.tick_now()._nsec >= deadline._nsec {
+				return .Timeout
+			}
+			time.sleep(25 * time.Millisecond)
 		}
-		// Fallback check on document.readyState in case load fired before event flag check.
-		rs, rerr := eval_string(s, "document.readyState", s.allocator)
-		if rerr == .None {
-			defer delete(rs, s.allocator)
-			if rs == "complete" || (wait_until == .DOM_Content_Loaded && rs == "interactive") {
-				return .None
+		cdp.session_touch_network_activity(s.cdp, s.session_id)
+		rem := int(time.tick_diff(time.tick_now(), deadline) / time.Millisecond)
+		if rem <= 0 {
+			rem = 1
+		}
+		return wait_for_network_idle(s, 500, rem)
+	}
+
+	for {
+		nav_seq, load_fired, dcl_fired, _ := cdp.session_nav_state(s.cdp, s.session_id)
+		done := load_fired if wait_until == .Load else (dcl_fired || load_fired)
+		if done {
+			return .None
+		}
+		// Only consult document.readyState AFTER frameNavigated confirms the new document committed!
+		if nav_seq > prev_nav_seq {
+			rs, rerr := eval_string(s, "document.readyState", s.allocator)
+			if rerr == .None {
+				ready := rs == "complete" || (wait_until == .DOM_Content_Loaded && rs == "interactive")
+				delete(rs, s.allocator)
+				if ready {
+					return .None
+				}
 			}
 		}
 		if time.tick_now()._nsec >= deadline._nsec {
@@ -745,6 +869,8 @@ goto :: proc(
 	if s == nil || len(url) == 0 {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
+	prev_seq := cdp.session_nav_seq(s.cdp, s.session_id)
 	cdp.session_reset_navigation_state(s.cdp, s.session_id)
 	clear_ref_table(s)
 
@@ -765,6 +891,7 @@ goto :: proc(
 		return .Timeout if err == .Timeout else .CDP_Failed
 	}
 
+	has_loader_id := false
 	a: arena.Arena
 	if arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) == nil {
 		defer arena.destroy(&a)
@@ -773,16 +900,25 @@ goto :: proc(
 				set_session_error(s, err_txt)
 				return .CDP_Failed
 			}
+			if lid, has_lid := json.object_get_string(obj, "loaderId"); has_lid && len(lid) > 0 {
+				has_loader_id = true
+			}
 		}
 	}
 
-	return wait_for_load_state(s, wait_until, eff)
+	// Same-document hash/fragment navigation omits `loaderId` and will not fire a new load event.
+	if !has_loader_id {
+		return .None
+	}
+	return wait_for_load_state(s, wait_until, prev_seq, eff)
 }
 
 reload :: proc(s: ^Session, wait_until: Wait_Until = .Load, timeout_ms: int = 0) -> Driver_Error {
 	if s == nil {
 		return .Invalid_Argument
 	}
+	clear_session_error(s)
+	prev_seq := cdp.session_nav_seq(s.cdp, s.session_id)
 	cdp.session_reset_navigation_state(s.cdp, s.session_id)
 	clear_ref_table(s)
 	eff := effective_timeout(s, timeout_ms)
@@ -792,7 +928,7 @@ reload :: proc(s: ^Session, wait_until: Wait_Until = .Load, timeout_ms: int = 0)
 		set_session_error(s, res.remote_error_msg)
 		return .CDP_Failed
 	}
-	return wait_for_load_state(s, wait_until, eff)
+	return wait_for_load_state(s, wait_until, prev_seq, eff)
 }
 
 back :: proc(s: ^Session, timeout_ms: int = 0) -> Driver_Error {
@@ -811,6 +947,7 @@ forward :: proc(s: ^Session, timeout_ms: int = 0) -> Driver_Error {
 
 @(private = "file")
 navigate_history_delta :: proc(s: ^Session, delta: int, timeout_ms: int) -> Driver_Error {
+	clear_session_error(s)
 	eff := effective_timeout(s, timeout_ms)
 	res, err := cdp.call(s.cdp, s.session_id, "Page.getNavigationHistory", "{}", eff, s.allocator)
 	defer cdp.call_result_destroy(&res)
@@ -846,6 +983,7 @@ navigate_history_delta :: proc(s: ^Session, delta: int, timeout_ms: int) -> Driv
 		return .CDP_Failed
 	}
 
+	prev_seq := cdp.session_nav_seq(s.cdp, s.session_id)
 	cdp.session_reset_navigation_state(s.cdp, s.session_id)
 	clear_ref_table(s)
 
@@ -870,7 +1008,7 @@ navigate_history_delta :: proc(s: ^Session, delta: int, timeout_ms: int) -> Driv
 	if nerr != .None || !nres.ok {
 		return .CDP_Failed
 	}
-	return wait_for_load_state(s, .Load, eff)
+	return wait_for_load_state(s, .Load, prev_seq, eff)
 }
 
 wait_for_network_idle :: proc(s: ^Session, idle_ms: int = 500, timeout_ms: int = 0) -> Driver_Error {
@@ -958,7 +1096,6 @@ eval_json :: proc(
 		u, _ := strings.clone("undefined", allocator)
 		return u, .None
 	}
-	// Slice exact JSON span of `value` out of raw_frame when valid!
 	vspan := val_member.value.span
 	if int(vspan.start) < int(vspan.end) && int(vspan.end) <= len(res.raw_frame) {
 		cloned, cerr := strings.clone(res.raw_frame[vspan.start:vspan.end], allocator)

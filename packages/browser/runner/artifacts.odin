@@ -8,6 +8,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
+import "core:sys/posix"
 import "core:time"
 import driver "mimir_browser:driver"
 
@@ -79,12 +80,13 @@ create_run_dir :: proc(
 		}
 	}
 
+	// B-P0-8: Pass `exclude_name = id` so pruning NEVER deletes the active run directory!
 	cap_runs := max_runs if max_runs > 0 else DEFAULT_MAX_RUNS
-	_ = prune_old_runs(runs_root, cap_runs, allocator)
+	_ = prune_old_runs(runs_root, cap_runs, allocator, id)
 	return id, dir, .None
 }
 
-// Resolve an artifact output path strictly confined inside `run_dir` (blocks `..` / absolute escape).
+// Resolve an artifact output path strictly confined inside `run_dir` (blocks `..`, symlinks, & absolute escapes).
 @(require_results)
 resolve_artifact_path :: proc(
 	run_dir: string,
@@ -109,9 +111,32 @@ resolve_artifact_path :: proc(
 	return confined, .None
 }
 
+@(private = "file")
+is_real_directory_not_symlink :: proc(path: string, allocator: mem.Allocator) -> bool {
+	pc, cerr := strings.clone_to_cstring(path, allocator)
+	if cerr != .None {
+		return false
+	}
+	defer delete(pc, allocator)
+	st: posix.stat_t
+	if posix.lstat(pc, &st) != .OK {
+		return false
+	}
+	if posix.S_ISLNK(st.st_mode) {
+		return false
+	}
+	return posix.S_ISDIR(st.st_mode)
+}
+
 // Prune oldest run directories in `runs_root` so at most `max_runs` directories remain.
-prune_old_runs :: proc(runs_root: string, max_runs: int, allocator: mem.Allocator) -> int {
-	if max_runs <= 0 || len(runs_root) == 0 || !os.is_directory(runs_root) {
+// B-P0-8: Never removes `exclude_name` (active run), never follows symlinks, and verifies containment!
+prune_old_runs :: proc(
+	runs_root: string,
+	max_runs: int,
+	allocator: mem.Allocator,
+	exclude_name: string = "",
+) -> int {
+	if max_runs <= 0 || len(runs_root) == 0 || !is_real_directory_not_symlink(runs_root, allocator) {
 		return 0
 	}
 	entries, err := os.read_directory_by_path(runs_root, 0, allocator)
@@ -130,13 +155,19 @@ prune_old_runs :: proc(runs_root: string, max_runs: int, allocator: mem.Allocato
 	}
 	defer delete(dirs)
 
+	total_dirs := 0
 	for fi in entries {
-		if fi.type == .Directory {
-			_, _ = append(&dirs, Dir_Entry{name = fi.name, fullpath = fi.fullpath})
+		if !is_real_directory_not_symlink(fi.fullpath, allocator) {
+			continue
 		}
+		total_dirs += 1
+		if len(exclude_name) > 0 && fi.name == exclude_name {
+			continue
+		}
+		_, _ = append(&dirs, Dir_Entry{name = fi.name, fullpath = fi.fullpath})
 	}
 
-	if len(dirs) <= max_runs {
+	if total_dirs <= max_runs {
 		return 0
 	}
 
@@ -145,12 +176,18 @@ prune_old_runs :: proc(runs_root: string, max_runs: int, allocator: mem.Allocato
 		return a.name < b.name
 	})
 
-	to_remove := len(dirs) - max_runs
+	to_remove := min(total_dirs - max_runs, len(dirs))
 	removed := 0
 	for i in 0 ..< to_remove {
-		if os.remove_all(dirs[i].fullpath) == nil {
+		// Verify canonical containment inside `runs_root` before recursive removal.
+		confined, cerr := driver.confine_path_to_workspace(runs_root, dirs[i].name, allocator)
+		if cerr != .None {
+			continue
+		}
+		if os.remove_all(confined) == nil {
 			removed += 1
 		}
+		delete(confined, allocator)
 	}
 	return removed
 }

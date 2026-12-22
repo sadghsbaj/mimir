@@ -6,7 +6,6 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
-import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -14,35 +13,76 @@ import "core:time"
 
 DEVTOOLS_PREFIX :: "DevTools listening on "
 PROFILE_PREFIX :: "mimir-chrome-"
+MAX_DEVTOOLS_SCAN_BYTES :: 64 * 1024
 
+// Parse `DevTools listening on ws://127.0.0.1:<port>/devtools/browser/<id>` ONLY when terminated
+// by `\r` or `\n` so chunk splits mid-line never truncate the WebSocket UUID!
 @(require_results)
 parse_devtools_ws_url :: proc(text: string) -> (string, bool) {
-	idx := strings.index(text, DEVTOOLS_PREFIX)
-	if idx < 0 {
-		return "", false
-	}
-	rest := text[idx + len(DEVTOOLS_PREFIX):]
-	end := len(rest)
-	for i in 0 ..< len(rest) {
-		ch := rest[i]
-		if ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t' {
-			end = i
+	pos := 0
+	for pos < len(text) {
+		nl := strings.index_byte(text[pos:], '\n')
+		cr := strings.index_byte(text[pos:], '\r')
+		end_rel := -1
+		if nl >= 0 && cr >= 0 {
+			end_rel = min(nl, cr)
+		} else if nl >= 0 {
+			end_rel = nl
+		} else if cr >= 0 {
+			end_rel = cr
+		}
+		if end_rel < 0 {
+			// Incomplete line: wait for more bytes before accepting URL!
 			break
 		}
+		line := text[pos:pos + end_rel]
+		pos = pos + end_rel + 1
+
+		idx := strings.index(line, DEVTOOLS_PREFIX)
+		if idx < 0 {
+			continue
+		}
+		candidate := strings.trim_space(line[idx + len(DEVTOOLS_PREFIX):])
+		if sp := strings.index_any(candidate, " \t"); sp >= 0 {
+			candidate = candidate[:sp]
+		}
+		if !strings.has_prefix(candidate, "ws://127.0.0.1:") &&
+		   !strings.has_prefix(candidate, "ws://localhost:") &&
+		   !strings.has_prefix(candidate, "ws://[::1]:") {
+			continue
+		}
+		if !strings.contains(candidate, "/devtools/browser/") {
+			continue
+		}
+		return candidate, true
 	}
-	candidate := rest[:end]
-	if !strings.has_prefix(candidate, "ws://127.0.0.1:") &&
-	   !strings.has_prefix(candidate, "ws://localhost:") &&
-	   !strings.has_prefix(candidate, "ws://[::1]:") {
-		return "", false
+	return "", false
+}
+
+@(private = "file", require_results)
+parse_strict_pid :: proc "contextless" (s: string) -> (i32, bool) {
+	if len(s) == 0 || len(s) > 10 {
+		return 0, false
 	}
-	if !strings.contains(candidate, "/devtools/browser/") {
-		return "", false
+	val: i64 = 0
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		val = val * 10 + i64(ch - '0')
+		if val > i64(max(i32)) {
+			return 0, false
+		}
 	}
-	return candidate, true
+	if val <= 0 {
+		return 0, false
+	}
+	return i32(val), true
 }
 
 // Remove stale `mimir-chrome-<pid>-<rand>` profile dirs belonging to dead PIDs.
+// Preserves profiles that are very recent (< 60s) or still hold a Chrome SingletonLock on non-Linux.
 sweep_stale_profiles :: proc(profile_root: string, allocator: mem.Allocator) {
 	if len(profile_root) == 0 || !os.is_directory(profile_root) {
 		return
@@ -53,6 +93,7 @@ sweep_stale_profiles :: proc(profile_root: string, allocator: mem.Allocator) {
 	}
 	defer os.file_info_slice_delete(entries, allocator)
 
+	now_ns := time.to_unix_nanoseconds(time.now())
 	for fi in entries {
 		if fi.type != .Directory {
 			continue
@@ -65,13 +106,31 @@ sweep_stale_profiles :: proc(profile_root: string, allocator: mem.Allocator) {
 		if dash <= 0 {
 			continue
 		}
-		pid, ok := strconv.parse_int(rest[:dash])
-		if !ok || pid <= 0 {
+		pid, ok := parse_strict_pid(rest[:dash])
+		if !ok {
 			continue
 		}
-		if !is_pid_alive(i32(pid)) {
-			_ = os.remove_all(fi.fullpath)
+		if is_pid_alive(pid) {
+			continue
 		}
+		// On non-Linux (e.g. macOS without PR_SET_PDEATHSIG), avoid sweeping a freshly created
+		// profile still holding a SingletonLock from an active orphan Chrome process.
+		when ODIN_OS != .Linux {
+			age_ns := now_ns - time.to_unix_nanoseconds(fi.modification_time)
+			if age_ns < i64(60 * time.Second) {
+				sl, sl_err := filepath.join({fi.fullpath, "SingletonLock"}, allocator)
+				if sl_err == .None {
+					has_lock := os.exists(sl)
+					delete(sl, allocator)
+					if has_lock {
+						continue
+					}
+				}
+			}
+		} else {
+			_ = now_ns
+		}
+		_ = os.remove_all(fi.fullpath)
 	}
 }
 
@@ -83,55 +142,72 @@ create_unique_profile_dir :: proc(
 	root := profile_root
 	owns_root := false
 	if len(root) == 0 {
-		tmp, terr := os.temp_directory(allocator)
-		if terr != nil {
-			return "", .Profile_Dir_Failed
+		// Prefer XDG_RUNTIME_DIR (already per-user 0700), else per-EUID dir under /tmp.
+		if xdg_rt, has_rt := os.lookup_env_alloc("XDG_RUNTIME_DIR", allocator); has_rt {
+			defer delete(xdg_rt, allocator)
+			if len(xdg_rt) > 0 && os.is_directory(xdg_rt) {
+				cand, jerr := filepath.join({xdg_rt, "mimir-browser-profiles"}, allocator)
+				if jerr == .None {
+					if ensure_owner_only_dir(cand, allocator) {
+						root = cand
+						owns_root = true
+					} else {
+						delete(cand, allocator)
+					}
+				}
+			}
 		}
-		defer delete(tmp, allocator)
-		joined, jerr := filepath.join({tmp, "mimir-browser-profiles"}, allocator)
-		if jerr != .None {
-			return "", .Alloc_Failed
+		if !owns_root {
+			tmp, terr := os.temp_directory(allocator)
+			if terr != nil {
+				return "", .Profile_Dir_Failed
+			}
+			defer delete(tmp, allocator)
+			dirname := fmt.aprintf("mimir-browser-profiles-%d", current_euid(), allocator = allocator)
+			defer delete(dirname, allocator)
+			joined, jerr := filepath.join({tmp, dirname}, allocator)
+			if jerr != .None {
+				return "", .Alloc_Failed
+			}
+			root = joined
+			owns_root = true
 		}
-		root = joined
-		owns_root = true
 	}
 	defer if owns_root {
 		delete(root, allocator)
 	}
 
-	if !os.is_directory(root) {
-		if mk_err := os.make_directory_all(root, os.perm(0o700)); mk_err != nil && !os.is_directory(root) {
-			return "", .Profile_Dir_Failed
-		}
+	// Fail closed unless `root` is a genuine directory owned by current EUID with mode 0700 (no symlink/pre-creation hijack).
+	if !ensure_owner_only_dir(root, allocator) {
+		return "", .Profile_Dir_Failed
 	}
 
 	sweep_stale_profiles(root, allocator)
 
-	rand_buf: [8]u8
-	crypto.rand_bytes(rand_buf[:])
-	hex_val := u64(rand_buf[0]) |
-		(u64(rand_buf[1]) << 8) |
-		(u64(rand_buf[2]) << 16) |
-		(u64(rand_buf[3]) << 24) |
-		(u64(rand_buf[4]) << 32) |
-		(u64(rand_buf[5]) << 40) |
-		(u64(rand_buf[6]) << 48) |
-		(u64(rand_buf[7]) << 56)
+	for _ in 0 ..< 8 {
+		rand_buf: [8]u8
+		crypto.rand_bytes(rand_buf[:])
+		hex_val := u64(rand_buf[0]) |
+			(u64(rand_buf[1]) << 8) |
+			(u64(rand_buf[2]) << 16) |
+			(u64(rand_buf[3]) << 24) |
+			(u64(rand_buf[4]) << 32) |
+			(u64(rand_buf[5]) << 40) |
+			(u64(rand_buf[6]) << 48) |
+			(u64(rand_buf[7]) << 56)
 
-	name := fmt.aprintf("%s%d-%016x", PROFILE_PREFIX, os.get_pid(), hex_val, allocator = allocator)
-	defer delete(name, allocator)
-
-	full, jerr := filepath.join({root, name}, allocator)
-	if jerr != .None {
-		return "", .Alloc_Failed
-	}
-	if !os.is_directory(full) {
-		if mk_err := os.make_directory_all(full, os.perm(0o700)); mk_err != nil && !os.is_directory(full) {
-			delete(full, allocator)
-			return "", .Profile_Dir_Failed
+		name := fmt.aprintf("%s%d-%016x", PROFILE_PREFIX, os.get_pid(), hex_val, allocator = allocator)
+		full, jerr := filepath.join({root, name}, allocator)
+		delete(name, allocator)
+		if jerr != .None {
+			return "", .Alloc_Failed
 		}
+		if mkdir_exclusive_0700(full, allocator) {
+			return full, .None
+		}
+		delete(full, allocator)
 	}
-	return full, .None
+	return "", .Profile_Dir_Failed
 }
 
 @(private = "file")
@@ -312,8 +388,8 @@ chrome_launch :: proc(
 	env_overrides := [2]string{}
 	env_slice: []string
 	if xcfg_err == .None && xcache_err == .None {
-		_ = os.make_directory_all(xdg_cfg, os.perm(0o700))
-		_ = os.make_directory_all(xdg_cache, os.perm(0o700))
+		_ = mkdir_exclusive_0700(xdg_cfg, allocator)
+		_ = mkdir_exclusive_0700(xdg_cache, allocator)
 		env_overrides[0] = fmt.aprintf("XDG_CONFIG_HOME=%s", xdg_cfg, allocator = allocator)
 		env_overrides[1] = fmt.aprintf("XDG_CACHE_HOME=%s", xdg_cache, allocator = allocator)
 		env_slice = env_overrides[:]
@@ -347,7 +423,7 @@ chrome_launch :: proc(
 
 	ring, rerr := new(Stderr_Ring, allocator)
 	if rerr != .None {
-		terminate_child_pgid(&child, 300)
+		terminate_child_pgid(&child, 300, allocator)
 		close_fd(child.stderr_fd)
 		_ = os.remove_all(profile_dir)
 		delete(profile_dir, allocator)
@@ -355,7 +431,7 @@ chrome_launch :: proc(
 		return nil, "", .Alloc_Failed
 	}
 
-	// Parse `DevTools listening on ws://127.0.0.1:<port>/devtools/browser/<id>` from stderr.
+	// Parse complete newline-terminated `DevTools listening on ws://...` lines with bounded buffer.
 	timeout_ms := opts.startup_timeout_ms if opts.startup_timeout_ms > 0 else 15_000
 	deadline := time.Tick{
 		_nsec = time.tick_now()._nsec + i64(timeout_ms) * i64(time.Millisecond),
@@ -364,7 +440,7 @@ chrome_launch :: proc(
 	scan_buf, sb_err := make([dynamic]u8, 0, 4096, allocator)
 	if sb_err != .None {
 		free(ring, allocator)
-		terminate_child_pgid(&child, 300)
+		terminate_child_pgid(&child, 300, allocator)
 		close_fd(child.stderr_fd)
 		_ = os.remove_all(profile_dir)
 		delete(profile_dir, allocator)
@@ -380,7 +456,7 @@ chrome_launch :: proc(
 		if now._nsec >= deadline._nsec {
 			stderr_snap := stderr_ring_snapshot(ring, allocator)
 			free(ring, allocator)
-			terminate_child_pgid(&child, 300)
+			terminate_child_pgid(&child, 300, allocator)
 			close_fd(child.stderr_fd)
 			_ = os.remove_all(profile_dir)
 			delete(profile_dir, allocator)
@@ -398,7 +474,7 @@ chrome_launch :: proc(
 			_ = wait_timeout(&child, 200)
 			stderr_snap := stderr_ring_snapshot(ring, allocator)
 			free(ring, allocator)
-			terminate_child_pgid(&child, 300)
+			terminate_child_pgid(&child, 300, allocator)
 			close_fd(child.stderr_fd)
 			_ = os.remove_all(profile_dir)
 			delete(profile_dir, allocator)
@@ -409,6 +485,7 @@ chrome_launch :: proc(
 			if try_wait(&child) {
 				stderr_snap := stderr_ring_snapshot(ring, allocator)
 				free(ring, allocator)
+				terminate_child_pgid(&child, 300, allocator)
 				close_fd(child.stderr_fd)
 				_ = os.remove_all(profile_dir)
 				delete(profile_dir, allocator)
@@ -424,7 +501,7 @@ chrome_launch :: proc(
 			cloned, cerr := strings.clone(found, allocator)
 			if cerr != .None {
 				free(ring, allocator)
-				terminate_child_pgid(&child, 300)
+				terminate_child_pgid(&child, 300, allocator)
 				close_fd(child.stderr_fd)
 				_ = os.remove_all(profile_dir)
 				delete(profile_dir, allocator)
@@ -434,13 +511,26 @@ chrome_launch :: proc(
 			ws_url = cloned
 			break
 		}
+		// Keep scan_buf bounded by discarding already-scanned complete lines!
+		if last_nl := strings.last_index_any(string(scan_buf[:]), "\r\n"); last_nl >= 0 {
+			tail_len := len(scan_buf) - (last_nl + 1)
+			if tail_len > 0 {
+				copy(scan_buf[:tail_len], scan_buf[last_nl + 1:])
+			}
+			resize(&scan_buf, tail_len)
+		} else if len(scan_buf) > MAX_DEVTOOLS_SCAN_BYTES {
+			// Single absurdly long line without newline: keep last 4 KiB tail.
+			keep := 4096
+			copy(scan_buf[:keep], scan_buf[len(scan_buf) - keep:])
+			resize(&scan_buf, keep)
+		}
 	}
 
 	proc_obj, obj_err := new(Chrome_Process, allocator)
 	if obj_err != .None {
 		delete(ws_url, allocator)
 		free(ring, allocator)
-		terminate_child_pgid(&child, 300)
+		terminate_child_pgid(&child, 300, allocator)
 		close_fd(child.stderr_fd)
 		_ = os.remove_all(profile_dir)
 		delete(profile_dir, allocator)
@@ -468,18 +558,18 @@ chrome_launch :: proc(
 }
 
 @(private)
-terminate_child_pgid :: proc(child: ^Child_Process, term_wait_ms: int, allocator: mem.Allocator = {}) {
+terminate_child_pgid :: proc(child: ^Child_Process, term_wait_ms: int, allocator: mem.Allocator) {
 	if child == nil {
 		return
 	}
 	if !try_wait(child) {
-		if child.pgid > 0 {
+		if child.pgid > 1 {
 			_ = signal_process_group(child.pgid, .Term)
 		} else {
 			_ = signal_pid(child.pid, .Term)
 		}
 		if !wait_timeout(child, term_wait_ms) {
-			if child.pgid > 0 {
+			if child.pgid > 1 {
 				_ = signal_process_group(child.pgid, .Kill)
 			} else {
 				_ = signal_pid(child.pid, .Kill)
@@ -487,10 +577,11 @@ terminate_child_pgid :: proc(child: ^Child_Process, term_wait_ms: int, allocator
 			_ = wait_timeout(child, 2000)
 		}
 	}
-	// Even if leader exited via Browser.close, sweep any lingering live helper/crashpad process in -pgid.
-	if child.pgid > 0 && allocator.procedure != nil && has_live_process_in_pgid(child.pgid, allocator) {
+	// Sweep any lingering live helper/crashpad processes in -pgid.
+	if child.pgid > 1 && allocator.procedure != nil && has_live_process_in_pgid(child.pgid, allocator) {
 		_ = signal_process_group(child.pgid, .Term)
-		for _ in 0 ..< 40 {
+		term_polls := 40 when ODIN_OS == .Linux else 10
+		for _ in 0 ..< term_polls {
 			if !has_live_process_in_pgid(child.pgid, allocator) {
 				break
 			}
@@ -498,7 +589,8 @@ terminate_child_pgid :: proc(child: ^Child_Process, term_wait_ms: int, allocator
 		}
 		if has_live_process_in_pgid(child.pgid, allocator) {
 			_ = signal_process_group(child.pgid, .Kill)
-			for _ in 0 ..< 50 {
+			kill_polls := 50 when ODIN_OS == .Linux else 5
+			for _ in 0 ..< kill_polls {
 				if !has_live_process_in_pgid(child.pgid, allocator) {
 					break
 				}
@@ -511,7 +603,7 @@ terminate_child_pgid :: proc(child: ^Child_Process, term_wait_ms: int, allocator
 // Clean teardown:
 //   1. Optional graceful Browser.close callback -> wait 300ms
 //   2. SIGTERM to -pgid -> wait 1000ms
-//   3. SIGKILL to -pgid -> reap
+//   3. SIGKILL to -pgid -> reap & sweep live PGID members
 //   4. Stop & join stderr drain thread, close fd
 //   5. os.remove_all(profile_dir)
 chrome_close :: proc(

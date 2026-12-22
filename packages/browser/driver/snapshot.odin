@@ -4,15 +4,20 @@ package browser_driver
 import "core:fmt"
 import "core:mem"
 import "core:strings"
+import "core:unicode/utf8"
 import "mimir:arena"
 import json "../../json"
 import cdp "mimir_browser:cdp"
+
+AX_MAX_RAW_RECURSION :: 256
+AX_MAX_TOTAL_VISITS :: 16_384
 
 Snapshot_Options :: struct {
 	interactive_only: bool,
 	scope:            string,
 	max_depth:        int,
 	max_bytes:        int,
+	timeout_ms:       int,
 }
 
 AX_Node :: struct {
@@ -220,53 +225,72 @@ parse_ax_nodes_from_json :: proc(
 
 @(private = "file")
 AX_Emit_Ctx :: struct {
-	b:          ^strings.Builder,
-	refs:       ^[dynamic]Snapshot_Ref,
-	by_id:      map[string]int,
-	nodes:      []AX_Node,
-	opts:       Snapshot_Options,
-	max_depth:  int,
-	max_bytes:  int,
-	next_ref:   int,
-	truncated:  bool,
-	allocator:  mem.Allocator,
+	b:            ^strings.Builder,
+	refs:         ^[dynamic]Snapshot_Ref,
+	by_id:        map[string]int,
+	nodes:        []AX_Node,
+	visited:      []bool,
+	opts:         Snapshot_Options,
+	max_depth:    int,
+	max_bytes:    int,
+	next_ref:     int,
+	total_visits: int,
+	truncated:    bool,
+	allocator:    mem.Allocator,
 }
 
+// B-P0-9: UTF-8 rune-safe compact string writer (never slices mid-rune, strips/escapes control chars < 0x20).
 @(private = "file")
-write_compact_string :: proc(b: ^strings.Builder, s: string, max_len: int) {
+write_compact_string :: proc(b: ^strings.Builder, s: string, max_runes: int) {
 	strings.write_byte(b, '"')
-	written := 0
+	written_runes := 0
 	prev_space := false
-	for i in 0 ..< len(s) {
-		ch := s[i]
-		if ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ' {
-			if written == 0 || prev_space {
+	i := 0
+	for i < len(s) {
+		r, width := utf8.decode_rune_in_string(s[i:])
+		if r == utf8.RUNE_ERROR && width == 1 {
+			i += 1
+			r = 0xFFFD
+		} else {
+			i += width
+		}
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
+			if written_runes == 0 || prev_space {
 				continue
 			}
 			prev_space = true
-			if written < max_len {
+			if written_runes < max_runes {
 				strings.write_byte(b, ' ')
-				written += 1
+				written_runes += 1
 			}
 			continue
 		}
+		if r < 0x20 || r == 0x7F {
+			// Skip raw control chars to keep snapshot clean & safe.
+			continue
+		}
 		prev_space = false
-		if written >= max_len {
+		if written_runes >= max_runes {
 			strings.write_string(b, "...")
 			break
 		}
-		if ch == '"' || ch == '\\' {
+		if r == '"' || r == '\\' {
 			strings.write_byte(b, '\\')
+			strings.write_byte(b, u8(r))
+		} else {
+			strings.write_rune(b, r)
 		}
-		strings.write_byte(b, ch)
-		written += 1
+		written_runes += 1
 	}
 	strings.write_byte(b, '"')
 }
 
 @(private = "file")
-emit_ax_subtree :: proc(ctx: ^AX_Emit_Ctx, idx: int, depth: int) {
+emit_ax_subtree :: proc(ctx: ^AX_Emit_Ctx, idx: int, depth: int, raw_depth: int, parent_name: string) {
 	if ctx.truncated || idx < 0 || idx >= len(ctx.nodes) {
+		return
+	}
+	if ctx.visited[idx] || raw_depth > AX_MAX_RAW_RECURSION || ctx.total_visits >= AX_MAX_TOTAL_VISITS {
 		return
 	}
 	if depth > ctx.max_depth {
@@ -277,11 +301,15 @@ emit_ax_subtree :: proc(ctx: ^AX_Emit_Ctx, idx: int, depth: int) {
 		return
 	}
 
+	ctx.visited[idx] = true
+	ctx.total_visits += 1
+
 	node := &ctx.nodes[idx]
 	role := normalize_ax_role(node.role)
 	interactive := is_interactive_role(role)
 	semantic := is_semantic_landmark_or_content(role)
-	has_name := len(strings.trim_space(node.name)) > 0
+	trimmed_name := strings.trim_space(node.name)
+	has_name := len(trimmed_name) > 0
 
 	should_emit := false
 	if !node.ignored {
@@ -291,12 +319,14 @@ emit_ax_subtree :: proc(ctx: ^AX_Emit_Ctx, idx: int, depth: int) {
 			should_emit = true
 		} else if !is_noise_role(role) && (semantic || has_name) {
 			should_emit = true
-		} else if role == "StaticText" && has_name && depth <= 4 {
-			should_emit = true
+		} else if role == "StaticText" && has_name {
+			// B-P1-10: Keep StaticText at any depth unless it duplicates parent's accessible name!
+			should_emit = (trimmed_name != parent_name)
 		}
 	}
 
 	child_depth := depth
+	next_parent_name := parent_name
 	if should_emit {
 		for _ in 0 ..< depth {
 			strings.write_string(ctx.b, "  ")
@@ -305,6 +335,7 @@ emit_ax_subtree :: proc(ctx: ^AX_Emit_Ctx, idx: int, depth: int) {
 		if has_name {
 			strings.write_byte(ctx.b, ' ')
 			write_compact_string(ctx.b, node.name, 80)
+			next_parent_name = trimmed_name
 		}
 		if len(node.value) > 0 && node.value != node.name {
 			strings.write_string(ctx.b, " val=")
@@ -349,7 +380,7 @@ emit_ax_subtree :: proc(ctx: ^AX_Emit_Ctx, idx: int, depth: int) {
 
 	for cid in node.child_ids {
 		if cidx, ok := ctx.by_id[cid]; ok {
-			emit_ax_subtree(ctx, cidx, child_depth)
+			emit_ax_subtree(ctx, cidx, child_depth, raw_depth + 1, next_parent_name)
 			if ctx.truncated {
 				return
 			}
@@ -357,31 +388,56 @@ emit_ax_subtree :: proc(ctx: ^AX_Emit_Ctx, idx: int, depth: int) {
 	}
 }
 
-// Pure AX tree pruner + compact formatter (also directly unit-tested without Chrome!).
+// Pure AX tree pruner + compact formatter (cycle-safe, UTF-8 rune-safe, unit-tested without Chrome!).
 @(require_results)
 prune_and_format_ax_nodes :: proc(
 	nodes: []AX_Node,
 	opts: Snapshot_Options,
 	allocator: mem.Allocator,
 	start_ref_num: int = 0,
-) -> (text: string, refs: []Snapshot_Ref) {
+) -> (text: string, refs: []Snapshot_Ref, scope_matched: bool) {
 	if len(nodes) == 0 {
-		return "", nil
+		return "", nil, len(opts.scope) == 0
+	}
+
+	root_idx := 0
+	if len(opts.scope) > 0 {
+		found_scope := false
+		for i in 0 ..< len(nodes) {
+			r := normalize_ax_role(nodes[i].role)
+			if r == opts.scope || nodes[i].name == opts.scope ||
+			   strings.contains(nodes[i].name, opts.scope) {
+				root_idx = i
+				found_scope = true
+				break
+			}
+		}
+		if !found_scope {
+			return "", nil, false
+		}
 	}
 
 	b := strings.builder_make(0, 1024, allocator)
 	refs_dyn, rerr := make([dynamic]Snapshot_Ref, 0, 32, allocator)
 	if rerr != .None {
 		strings.builder_destroy(&b)
-		return "", nil
+		return "", nil, false
 	}
 	by_id, merr := make(map[string]int, len(nodes) * 2, allocator)
 	if merr != .None {
 		delete(refs_dyn)
 		strings.builder_destroy(&b)
-		return "", nil
+		return "", nil, false
 	}
 	defer delete(by_id)
+
+	visited, verr := make([]bool, len(nodes), allocator)
+	if verr != .None {
+		delete(refs_dyn)
+		strings.builder_destroy(&b)
+		return "", nil, false
+	}
+	defer delete(visited, allocator)
 
 	for i in 0 ..< len(nodes) {
 		if len(nodes[i].node_id) > 0 {
@@ -394,6 +450,7 @@ prune_and_format_ax_nodes :: proc(
 		refs      = &refs_dyn,
 		by_id     = by_id,
 		nodes     = nodes,
+		visited   = visited,
 		opts      = opts,
 		max_depth = opts.max_depth if opts.max_depth > 0 else 12,
 		max_bytes = opts.max_bytes if opts.max_bytes > 0 else 4096,
@@ -401,26 +458,14 @@ prune_and_format_ax_nodes :: proc(
 		allocator = allocator,
 	}
 
-	root_idx := 0
-	if len(opts.scope) > 0 {
-		for i in 0 ..< len(nodes) {
-			r := normalize_ax_role(nodes[i].role)
-			if r == opts.scope || nodes[i].name == opts.scope ||
-			   strings.contains(nodes[i].name, opts.scope) {
-				root_idx = i
-				break
-			}
-		}
-	}
-
-	emit_ax_subtree(&ctx, root_idx, 0)
+	emit_ax_subtree(&ctx, root_idx, 0, 0, "")
 	if ctx.truncated {
 		strings.write_string(&b, "... (truncated)\n")
 	}
 
 	out_str, _ := strings.clone(strings.to_string(b), allocator)
 	strings.builder_destroy(&b)
-	return out_str, refs_dyn[:]
+	return out_str, refs_dyn[:], true
 }
 
 snapshot_refs_destroy :: proc(refs: []Snapshot_Ref, allocator: mem.Allocator) {
@@ -434,7 +479,7 @@ snapshot_refs_destroy :: proc(refs: []Snapshot_Ref, allocator: mem.Allocator) {
 }
 
 // Capture a compact A11y tree snapshot across the main frame and same-origin iframes.
-// Assigns deterministic `@e1..@eN` refs, updates `s.ref_table` and `s.snapshot_gen`.
+// Assigns deterministic `@e1..@eN` refs, updates `s.ref_table`, `s.snapshot_gen`, and `s.snapshot_nav_seq`.
 @(require_results)
 snapshot :: proc(
 	s: ^Session,
@@ -445,6 +490,7 @@ snapshot :: proc(
 		return "", .Invalid_Argument
 	}
 	alloc := allocator if allocator.procedure != nil else s.allocator
+	call_timeout := opts.timeout_ms if opts.timeout_ms > 0 else 10_000
 
 	a: arena.Arena
 	if arena.init(&a, {mode = .Growing_VM, reserve_size = 4 * mem.Megabyte}) != nil {
@@ -464,7 +510,7 @@ snapshot :: proc(
 		delete(frame_ids)
 	}
 
-	ft_res, ft_err := cdp.call(s.cdp, s.session_id, "Page.getFrameTree", "{}", 5000, alloc)
+	ft_res, ft_err := cdp.call(s.cdp, s.session_id, "Page.getFrameTree", "{}", min(call_timeout, 5000), alloc)
 	defer cdp.call_result_destroy(&ft_res)
 	if ft_err == .None && ft_res.ok {
 		if ft_obj, ok := cdp.parse_result_object(&a, ft_res.raw_frame); ok {
@@ -487,11 +533,13 @@ snapshot :: proc(
 
 	clear_ref_table(s)
 	s.snapshot_gen += 1
+	s.snapshot_nav_seq = cdp.session_nav_seq(s.cdp, s.session_id)
 
 	out_b := strings.builder_make(0, 2048, alloc)
 	defer strings.builder_destroy(&out_b)
 
 	ref_counter := 0
+	any_scope_matched := len(opts.scope) == 0
 	max_bytes := opts.max_bytes if opts.max_bytes > 0 else 4096
 
 	for fid, fi in frame_ids {
@@ -514,7 +562,7 @@ snapshot :: proc(
 			s.session_id,
 			"Accessibility.getFullAXTree",
 			cdp.jw_string(&pw),
-			10_000,
+			call_timeout,
 			alloc,
 		)
 		cdp.jw_destroy(&pw)
@@ -532,7 +580,10 @@ snapshot :: proc(
 				ax_nodes := parse_ax_nodes_from_json(nodes_arr, fid, &a)
 				sub_opts := opts
 				sub_opts.max_bytes = max_bytes - strings.builder_len(out_b)
-				part_txt, part_refs := prune_and_format_ax_nodes(ax_nodes, sub_opts, alloc, ref_counter)
+				part_txt, part_refs, matched := prune_and_format_ax_nodes(ax_nodes, sub_opts, alloc, ref_counter)
+				if matched {
+					any_scope_matched = true
+				}
 				if fi > 0 && len(part_txt) > 0 {
 					fmt.sbprintf(&out_b, "--- iframe %s ---\n", fid)
 				}
@@ -558,6 +609,13 @@ snapshot :: proc(
 			}
 		}
 		cdp.call_result_destroy(&ax_res)
+	}
+
+	if !any_scope_matched {
+		msg := fmt.aprintf("snapshot scope %q matched no AX node", opts.scope, allocator = alloc)
+		set_session_error(s, msg)
+		delete(msg, alloc)
+		return "", .Element_Not_Found
 	}
 
 	result_str, cerr := strings.clone(strings.to_string(out_b), alloc)

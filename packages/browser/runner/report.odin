@@ -27,6 +27,12 @@ format_report_text :: proc(res: ^Run_Result, allocator: mem.Allocator) -> string
 		res.run_id,
 		res.run_dir,
 	)
+	if len(res.error_code) > 0 || len(res.error_detail) > 0 {
+		fmt.sbprintf(&b, "  error code=%s msg=%q\n", res.error_code, res.error_detail)
+	}
+	if len(res.failure_recording) > 0 {
+		fmt.sbprintf(&b, "  failure_recording=%s\n", res.failure_recording)
+	}
 
 	for st in res.steps {
 		mark := "OK" if st.ok else "ERR"
@@ -41,6 +47,24 @@ format_report_text :: proc(res: ^Run_Result, allocator: mem.Allocator) -> string
 			fmt.sbprintf(&b, " code=%s msg=%q", st.error_code, st.error_msg)
 		}
 		strings.write_byte(&b, '\n')
+
+		// B-P1-10: Surface step output (eval/snapshot/recording warning) concisely!
+		if len(st.output) > 0 {
+			if !strings.contains_any(st.output, "\r\n") && len(st.output) <= 200 {
+				fmt.sbprintf(&b, "    output=%s\n", st.output)
+			} else {
+				strings.write_string(&b, "    output:\n")
+				lines := strings.split(st.output, "\n", allocator)
+				limit := min(len(lines), 30)
+				for i in 0 ..< limit {
+					if len(lines[i]) > 0 {
+						fmt.sbprintf(&b, "      %s\n", lines[i])
+					}
+				}
+				delete(lines, allocator)
+			}
+		}
+
 		if !st.ok {
 			if len(st.failure_screenshot) > 0 {
 				fmt.sbprintf(&b, "    failure_screenshot=%s\n", st.failure_screenshot)
@@ -143,6 +167,15 @@ format_report_jsonl :: proc(res: ^Run_Result, allocator: mem.Allocator) -> strin
 	cdp.jw_kv_int(&w, "passed_steps", i64(res.passed_steps))
 	cdp.jw_kv_int(&w, "failed_step", i64(res.failed_step))
 	cdp.jw_kv_float(&w, "duration_ms", res.duration_ms)
+	if len(res.error_code) > 0 {
+		cdp.jw_kv_string(&w, "error_code", res.error_code)
+	}
+	if len(res.error_detail) > 0 {
+		cdp.jw_kv_string(&w, "error", res.error_detail)
+	}
+	if len(res.failure_recording) > 0 {
+		cdp.jw_kv_string(&w, "failure_recording", res.failure_recording)
+	}
 
 	cdp.jw_key(&w, "console_tail")
 	cdp.jw_begin_array(&w)
@@ -173,6 +206,7 @@ format_report_jsonl :: proc(res: ^Run_Result, allocator: mem.Allocator) -> strin
 		cdp.jw_kv_string(&w, "text", ex.text)
 		cdp.jw_kv_string(&w, "url", ex.url)
 		cdp.jw_kv_int(&w, "line", ex.line)
+		cdp.jw_kv_int(&w, "column", ex.column)
 		cdp.jw_end_object(&w)
 	}
 	cdp.jw_end_array(&w)

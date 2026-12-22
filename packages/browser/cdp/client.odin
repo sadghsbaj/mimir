@@ -23,50 +23,124 @@ Pending_Call :: struct {
 }
 
 Client :: struct {
-	ws:                   ^bws.Client,
-	allocator:            mem.Allocator,
-	next_id:              i64,
+	ws:                  ^bws.Client,
+	allocator:           mem.Allocator,
+	next_id:             i64,
 
-	pending_mu:           sync.Mutex,
-	pending:              map[i64]^Pending_Call,
+	pending_mu:          sync.Mutex,
+	pending:             map[i64]^Pending_Call,
 
-	sessions_mu:          sync.Mutex,
-	sessions:             map[string]^Session_Telemetry,
+	sessions_mu:         sync.Mutex,
+	sessions:            map[string]^Session_Telemetry,
+	removed_sessions:    map[string]struct{},
 
-	handler_mu:           sync.Mutex,
-	fetch_handler:        Fetch_Handler,
-	fetch_user_data:      rawptr,
-	screencast_handler:   Screencast_Handler,
-	screencast_user_data: rawptr,
+	// Per-session handlers + in-flight callback barrier (fixes multi-session clobbering & destroy UAF!).
+	handler_mu:          sync.Mutex,
+	handler_done_cond:   sync.Cond,
+	handler_inflight:    int,
+	fetch_handlers:      map[string]Fetch_Handler_Entry,
+	screencast_handlers: map[string]Screencast_Handler_Entry,
 
-	async_mu:             sync.Mutex,
-	async_cond:           sync.Cond,
-	async_queue:          [dynamic]Async_Event,
-	async_stop:           bool,
+	// Bounded O(1) circular ring for async events + dedicated priority ring for dialogs.
+	async_mu:            sync.Mutex,
+	async_cond:          sync.Cond,
+	async_ring:          [ASYNC_QUEUE_CAP]Async_Event,
+	async_head:          int,
+	async_count:         int,
+	dialog_ring:         [DIALOG_RING_CAP]Async_Event,
+	dialog_head:         int,
+	dialog_count:        int,
+	async_stop:          bool,
 
-	reader_thread:        ^thread.Thread,
-	async_thread:         ^thread.Thread,
-	closed:               bool,
+	reader_thread:       ^thread.Thread,
+	async_thread:        ^thread.Thread,
+	closed:              bool,
 }
 
-set_fetch_handler :: proc(c: ^Client, handler: Fetch_Handler, user_data: rawptr) {
+// Register/unregister a Fetch handler for `session_id` (empty `session_id` sets default fallback).
+// When unregistering (`handler == nil`), waits for any in-flight callback to finish before returning!
+set_fetch_handler :: proc(
+	c: ^Client,
+	handler: Fetch_Handler,
+	user_data: rawptr,
+	session_id: string = "",
+) {
 	if c == nil {
 		return
 	}
 	sync.mutex_lock(&c.handler_mu)
-	defer sync.mutex_unlock(&c.handler_mu)
-	c.fetch_handler = handler
-	c.fetch_user_data = user_data
+	if handler == nil {
+		remove_handler_entry(&c.fetch_handlers, session_id, c.allocator)
+		for c.handler_inflight > 0 {
+			sync.cond_wait(&c.handler_done_cond, &c.handler_mu)
+		}
+	} else {
+		upsert_handler_entry(&c.fetch_handlers, session_id, Fetch_Handler_Entry{handler = handler, user_data = user_data}, c.allocator)
+	}
+	sync.mutex_unlock(&c.handler_mu)
 }
 
-set_screencast_handler :: proc(c: ^Client, handler: Screencast_Handler, user_data: rawptr) {
+// Register/unregister a Screencast handler for `session_id` (empty `session_id` sets default fallback).
+// When unregistering (`handler == nil`), waits for any in-flight callback to finish before returning!
+set_screencast_handler :: proc(
+	c: ^Client,
+	handler: Screencast_Handler,
+	user_data: rawptr,
+	session_id: string = "",
+) {
 	if c == nil {
 		return
 	}
 	sync.mutex_lock(&c.handler_mu)
-	defer sync.mutex_unlock(&c.handler_mu)
-	c.screencast_handler = handler
-	c.screencast_user_data = user_data
+	if handler == nil {
+		remove_handler_entry(&c.screencast_handlers, session_id, c.allocator)
+		for c.handler_inflight > 0 {
+			sync.cond_wait(&c.handler_done_cond, &c.handler_mu)
+		}
+	} else {
+		upsert_handler_entry(&c.screencast_handlers, session_id, Screencast_Handler_Entry{handler = handler, user_data = user_data}, c.allocator)
+	}
+	sync.mutex_unlock(&c.handler_mu)
+}
+
+// Wait until no async fetch/screencast callback is currently executing.
+drain_async_handlers :: proc(c: ^Client) {
+	if c == nil {
+		return
+	}
+	sync.mutex_lock(&c.handler_mu)
+	for c.handler_inflight > 0 {
+		sync.cond_wait(&c.handler_done_cond, &c.handler_mu)
+	}
+	sync.mutex_unlock(&c.handler_mu)
+}
+
+@(private = "file")
+upsert_handler_entry :: proc(m: ^map[string]$T, key: string, val: T, allocator: mem.Allocator) {
+	if _, exists := m[key]; exists {
+		m[key] = val
+		return
+	}
+	if kc, err := strings.clone(key, allocator); err == .None {
+		m[kc] = val
+	}
+}
+
+@(private = "file")
+remove_handler_entry :: proc(m: ^map[string]$T, key: string, allocator: mem.Allocator) {
+	found_k := ""
+	found := false
+	for k in m {
+		if k == key {
+			found_k = k
+			found = true
+			break
+		}
+	}
+	if found {
+		delete_key(m, found_k)
+		delete(found_k, allocator)
+	}
 }
 
 @(require_results)
@@ -101,8 +175,29 @@ connect :: proc(
 		return nil, .Alloc_Failed
 	}
 
-	async_q, qerr := make([dynamic]Async_Event, 0, 32, allocator)
-	if qerr != .None {
+	removed, rem_err := make(map[string]struct{}, 8, allocator)
+	if rem_err != .None {
+		delete(sessions)
+		delete(pending)
+		free(c, allocator)
+		bws.destroy(ws_client)
+		return nil, .Alloc_Failed
+	}
+
+	fh, fh_err := make(map[string]Fetch_Handler_Entry, 8, allocator)
+	if fh_err != .None {
+		delete(removed)
+		delete(sessions)
+		delete(pending)
+		free(c, allocator)
+		bws.destroy(ws_client)
+		return nil, .Alloc_Failed
+	}
+
+	sh, sh_err := make(map[string]Screencast_Handler_Entry, 8, allocator)
+	if sh_err != .None {
+		delete(fh)
+		delete(removed)
 		delete(sessions)
 		delete(pending)
 		free(c, allocator)
@@ -115,7 +210,9 @@ connect :: proc(
 	c.next_id = 1
 	c.pending = pending
 	c.sessions = sessions
-	c.async_queue = async_q
+	c.removed_sessions = removed
+	c.fetch_handlers = fh
+	c.screencast_handlers = sh
 
 	c.async_thread = thread.create(async_dispatch_loop)
 	if c.async_thread == nil {
@@ -136,6 +233,7 @@ connect :: proc(
 	return c, .None
 }
 
+// Enqueue an async event into bounded O(1) ring (dialogs go to priority ring; excess screencast frames coalesce).
 @(private)
 enqueue_async_event :: proc(c: ^Client, ev: Async_Event) {
 	sync.mutex_lock(&c.async_mu)
@@ -145,13 +243,58 @@ enqueue_async_event :: proc(c: ^Client, ev: Async_Event) {
 		async_event_destroy(&tmp)
 		return
 	}
-	_, err := append(&c.async_queue, ev)
-	if err != .None {
+
+	if ev.kind == .Dialog_Handle {
+		if c.dialog_count == DIALOG_RING_CAP {
+			// Evict oldest dialog event only if ring completely full.
+			async_event_destroy(&c.dialog_ring[c.dialog_head])
+			c.dialog_head = (c.dialog_head + 1) % DIALOG_RING_CAP
+			c.dialog_count -= 1
+		}
+		tail := (c.dialog_head + c.dialog_count) % DIALOG_RING_CAP
+		c.dialog_ring[tail] = ev
+		c.dialog_count += 1
+		sync.cond_signal(&c.async_cond)
 		sync.mutex_unlock(&c.async_mu)
-		tmp := ev
-		async_event_destroy(&tmp)
 		return
 	}
+
+	if c.async_count == ASYNC_QUEUE_CAP {
+		// If incoming is a screencast frame, drop it cleanly when saturated (still ACK'd? Wait:
+		// better to evict an older queued Screencast_Frame so Chrome still gets ACKs on latest frame!).
+		evicted := false
+		for i in 0 ..< c.async_count {
+			idx := (c.async_head + i) % ASYNC_QUEUE_CAP
+			if c.async_ring[idx].kind == .Screencast_Frame {
+				// Replace that older screencast slot in-place if incoming is also screencast.
+				if ev.kind == .Screencast_Frame {
+					async_event_destroy(&c.async_ring[idx])
+					c.async_ring[idx] = ev
+					sync.cond_signal(&c.async_cond)
+					sync.mutex_unlock(&c.async_mu)
+					return
+				}
+				// Incoming is Fetch_Paused: evict oldest slot if it's screencast.
+				if i == 0 {
+					async_event_destroy(&c.async_ring[idx])
+					c.async_head = (c.async_head + 1) % ASYNC_QUEUE_CAP
+					c.async_count -= 1
+					evicted = true
+					break
+				}
+			}
+		}
+		if !evicted {
+			// Drop oldest event to stay strictly bounded.
+			async_event_destroy(&c.async_ring[c.async_head])
+			c.async_head = (c.async_head + 1) % ASYNC_QUEUE_CAP
+			c.async_count -= 1
+		}
+	}
+
+	tail := (c.async_head + c.async_count) % ASYNC_QUEUE_CAP
+	c.async_ring[tail] = ev
+	c.async_count += 1
 	sync.cond_signal(&c.async_cond)
 	sync.mutex_unlock(&c.async_mu)
 }
@@ -161,27 +304,50 @@ async_dispatch_loop :: proc(t: ^thread.Thread) {
 	c := (^Client)(t.data)
 	for {
 		sync.mutex_lock(&c.async_mu)
-		for len(c.async_queue) == 0 && !c.async_stop {
+		for c.dialog_count == 0 && c.async_count == 0 && !c.async_stop {
 			sync.cond_wait(&c.async_cond, &c.async_mu)
 		}
-		if len(c.async_queue) == 0 && c.async_stop {
+		if c.dialog_count == 0 && c.async_count == 0 && c.async_stop {
 			sync.mutex_unlock(&c.async_mu)
 			break
 		}
-		ev := c.async_queue[0]
-		ordered_remove(&c.async_queue, 0)
+
+		ev: Async_Event
+		if c.dialog_count > 0 {
+			// Always prioritize JS dialog handling so page never stalls behind fetch/screencast.
+			ev = c.dialog_ring[c.dialog_head]
+			c.dialog_ring[c.dialog_head] = {}
+			c.dialog_head = (c.dialog_head + 1) % DIALOG_RING_CAP
+			c.dialog_count -= 1
+		} else {
+			ev = c.async_ring[c.async_head]
+			c.async_ring[c.async_head] = {}
+			c.async_head = (c.async_head + 1) % ASYNC_QUEUE_CAP
+			c.async_count -= 1
+		}
 		sync.mutex_unlock(&c.async_mu)
 
 		switch ev.kind {
 		case .Fetch_Paused:
 			sync.mutex_lock(&c.handler_mu)
-			h := c.fetch_handler
-			ud := c.fetch_user_data
+			entry, found := c.fetch_handlers[ev.fetch.session_id]
+			if !found {
+				entry, found = c.fetch_handlers[""]
+			}
+			if found && entry.handler != nil {
+				c.handler_inflight += 1
+			}
 			sync.mutex_unlock(&c.handler_mu)
-			if h != nil {
-				h(c, &ev.fetch, ud)
+
+			if found && entry.handler != nil {
+				entry.handler(c, &ev.fetch, entry.user_data)
+				sync.mutex_lock(&c.handler_mu)
+				c.handler_inflight -= 1
+				if c.handler_inflight == 0 {
+					sync.cond_broadcast(&c.handler_done_cond)
+				}
+				sync.mutex_unlock(&c.handler_mu)
 			} else {
-				// No handler registered: continue request so browser never stalls.
 				w: JSON_Writer
 				if jw_init(&w, 128, c.allocator) == .None {
 					defer jw_destroy(&w)
@@ -193,12 +359,40 @@ async_dispatch_loop :: proc(t: ^thread.Thread) {
 			}
 
 		case .Screencast_Frame:
+			// A-P0-11: Send Page.screencastFrameAck on async worker (never blocking reader_loop on TCP writes),
+			// BEFORE decoding/writing JPEG frames in the registered screencast handler!
+			ack_w: JSON_Writer
+			if jw_init(&ack_w, 64, c.allocator) == .None {
+				jw_begin_object(&ack_w)
+				jw_kv_int(&ack_w, "sessionId", ev.screencast.frame_session)
+				jw_end_object(&ack_w)
+				_ = send_fire_and_forget(
+					c,
+					ev.screencast.session_id,
+					"Page.screencastFrameAck",
+					jw_string(&ack_w),
+				)
+				jw_destroy(&ack_w)
+			}
+
 			sync.mutex_lock(&c.handler_mu)
-			h := c.screencast_handler
-			ud := c.screencast_user_data
+			entry, found := c.screencast_handlers[ev.screencast.session_id]
+			if !found {
+				entry, found = c.screencast_handlers[""]
+			}
+			if found && entry.handler != nil {
+				c.handler_inflight += 1
+			}
 			sync.mutex_unlock(&c.handler_mu)
-			if h != nil {
-				h(c, &ev.screencast, ud)
+
+			if found && entry.handler != nil {
+				entry.handler(c, &ev.screencast, entry.user_data)
+				sync.mutex_lock(&c.handler_mu)
+				c.handler_inflight -= 1
+				if c.handler_inflight == 0 {
+					sync.cond_broadcast(&c.handler_done_cond)
+				}
+				sync.mutex_unlock(&c.handler_mu)
 			}
 
 		case .Dialog_Handle:
@@ -207,7 +401,7 @@ async_dispatch_loop :: proc(t: ^thread.Thread) {
 				defer jw_destroy(&w)
 				jw_begin_object(&w)
 				jw_kv_bool(&w, "accept", ev.dialog.accept)
-				if len(ev.dialog.prompt_text) > 0 {
+				if ev.dialog.has_prompt_text {
 					jw_kv_string(&w, "promptText", ev.dialog.prompt_text)
 				}
 				jw_end_object(&w)
@@ -240,20 +434,21 @@ fail_all_pending :: proc(c: ^Client, err: CDP_Error) {
 @(private = "file")
 reader_loop :: proc(t: ^thread.Thread) {
 	c := (^Client)(t.data)
+	// A-P0-10: Always wake every pending RPC on ANY reader_loop exit path!
+	defer {
+		sync.atomic_store_explicit(&c.closed, true, .Release)
+		fail_all_pending(c, .Closed)
+	}
 
 	// Resettable per-frame arena for incoming CDP JSON frames.
 	frame_arena: arena.Arena
 	if arena.init(&frame_arena, {mode = .Growing_VM, reserve_size = 4 * mem.Megabyte}) != nil {
-		sync.atomic_store_explicit(&c.closed, true, .Release)
-		fail_all_pending(c, .Alloc_Failed)
 		return
 	}
 	defer arena.destroy(&frame_arena)
 
 	msg_buf, berr := make([dynamic]u8, 0, 8192, c.allocator)
 	if berr != .None {
-		sync.atomic_store_explicit(&c.closed, true, .Release)
-		fail_all_pending(c, .Alloc_Failed)
 		return
 	}
 	defer delete(msg_buf)
@@ -264,8 +459,6 @@ reader_loop :: proc(t: ^thread.Thread) {
 		}
 		op, ws_err := bws.recv(c.ws, &msg_buf, -1)
 		if ws_err != .None {
-			sync.atomic_store_explicit(&c.closed, true, .Release)
-			fail_all_pending(c, .Closed)
 			break
 		}
 		if op != .Text || len(msg_buf) == 0 {
@@ -341,7 +534,7 @@ build_cdp_request :: proc(
 	jw_end_object(w)
 }
 
-// Send a CDP command without waiting for a response (used for non-blocking Screencast ACKs & close).
+// Send a CDP command without waiting for a response.
 send_fire_and_forget :: proc(
 	c: ^Client,
 	session_id: string,
@@ -358,6 +551,9 @@ send_fire_and_forget :: proc(
 	}
 	defer jw_destroy(&w)
 	build_cdp_request(&w, id, session_id, method, params_json)
+	if !jw_ok(&w) {
+		return .Alloc_Failed
+	}
 	if bws.send_text(c.ws, jw_string(&w)) != .None {
 		return .Send_Failed
 	}
@@ -387,6 +583,9 @@ call :: proc(
 	}
 	defer jw_destroy(&w)
 	build_cdp_request(&w, id, session_id, method, params_json)
+	if !jw_ok(&w) {
+		return {}, .Alloc_Failed
+	}
 
 	pending_call, pc_err := new(Pending_Call, out_alloc)
 	if pc_err != .None {
@@ -474,6 +673,9 @@ destroy :: proc(c: ^Client) {
 		return
 	}
 	sync.atomic_store_explicit(&c.closed, true, .Release)
+	// Wake any pending RPCs immediately (including callbacks inside async_thread!).
+	fail_all_pending(c, .Closed)
+
 	if c.ws != nil {
 		bws.close(c.ws)
 	}
@@ -482,6 +684,9 @@ destroy :: proc(c: ^Client) {
 		thread.destroy(c.reader_thread)
 		c.reader_thread = nil
 	}
+
+	// Ensure any late-registered pending call from async_thread is woken before joining async_thread.
+	fail_all_pending(c, .Closed)
 
 	sync.mutex_lock(&c.async_mu)
 	c.async_stop = true
@@ -494,13 +699,30 @@ destroy :: proc(c: ^Client) {
 		c.async_thread = nil
 	}
 
-	for &ev in c.async_queue {
-		async_event_destroy(&ev)
+	for i in 0 ..< c.dialog_count {
+		idx := (c.dialog_head + i) % DIALOG_RING_CAP
+		async_event_destroy(&c.dialog_ring[idx])
 	}
-	delete(c.async_queue)
+	c.dialog_count = 0
+	for i in 0 ..< c.async_count {
+		idx := (c.async_head + i) % ASYNC_QUEUE_CAP
+		async_event_destroy(&c.async_ring[idx])
+	}
+	c.async_count = 0
 
 	fail_all_pending(c, .Closed)
 	delete(c.pending)
+
+	sync.mutex_lock(&c.handler_mu)
+	for k in c.fetch_handlers {
+		delete(k, c.allocator)
+	}
+	delete(c.fetch_handlers)
+	for k in c.screencast_handlers {
+		delete(k, c.allocator)
+	}
+	delete(c.screencast_handlers)
+	sync.mutex_unlock(&c.handler_mu)
 
 	sync.mutex_lock(&c.sessions_mu)
 	for k, tel in c.sessions {
@@ -508,6 +730,10 @@ destroy :: proc(c: ^Client) {
 		session_telemetry_destroy(tel)
 	}
 	delete(c.sessions)
+	for k in c.removed_sessions {
+		delete(k, c.allocator)
+	}
+	delete(c.removed_sessions)
 	sync.mutex_unlock(&c.sessions_mu)
 
 	if c.ws != nil {

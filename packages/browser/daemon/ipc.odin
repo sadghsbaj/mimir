@@ -16,6 +16,36 @@ import "core:time"
 SUN_PATH_MAX_LEN :: 103
 MAX_IPC_FRAME_BYTES :: 8 * 1024 * 1024
 TOKEN_RAW_BYTES :: 16 // 128-bit random token -> 32 hex chars
+MAX_SESSION_NAME_LEN :: 64
+
+LOCK_EX :: c.int(2)
+LOCK_NB :: c.int(4)
+LOCK_UN :: c.int(8)
+
+when ODIN_OS == .Darwin {
+	foreign import _daemon_libc "system:System"
+} else {
+	foreign import _daemon_libc "system:c"
+}
+
+foreign _daemon_libc {
+	@(link_name = "flock")
+	_posix_flock :: proc(fd: posix.FD, operation: c.int) -> c.int ---
+}
+
+when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD {
+	foreign _daemon_libc {
+		@(link_name = "getpeereid")
+		_posix_getpeereid :: proc(fd: posix.FD, euid: ^posix.uid_t, egid: ^posix.gid_t) -> c.int ---
+	}
+}
+
+when ODIN_OS == .Linux {
+	foreign _daemon_libc {
+		@(link_name = "pipe2")
+		_linux_pipe2 :: proc(fds: ^[2]posix.FD, flags: c.int) -> c.int ---
+	}
+}
 
 Daemon_Error :: enum u8 {
 	None = 0,
@@ -23,6 +53,7 @@ Daemon_Error :: enum u8 {
 	Socket_Failed,
 	Bind_Failed,
 	Connect_Failed,
+	Already_Running,
 	Auth_Failed,
 	Peer_UID_Mismatch,
 	Timeout,
@@ -32,6 +63,50 @@ Daemon_Error :: enum u8 {
 	Spawn_Failed,
 	State_Not_Found,
 	Alloc_Failed,
+}
+
+// A-P0-12: Ignore SIGPIPE process-wide so peer disconnects never terminate the daemon or client.
+ignore_sigpipe :: proc() {
+	_ = posix.sigignore(.SIGPIPE)
+}
+
+@(private)
+set_socket_nosigpipe :: proc(fd: posix.FD) {
+	when ODIN_OS == .Darwin {
+		if fd >= 0 {
+			SO_NOSIGPIPE :: posix.Sock_Option(0x1022)
+			one := c.int(1)
+			_ = posix.setsockopt(fd, c.int(posix.SOL_SOCKET), SO_NOSIGPIPE, &one, size_of(one))
+		}
+	} else {
+		_ = fd
+	}
+}
+
+@(private)
+create_cloexec_pipe :: proc(nonblock: bool = false) -> (fds: [2]posix.FD, ok: bool) {
+	fds = {-1, -1}
+	when ODIN_OS == .Linux {
+		flags := c.int(posix.O_CLOEXEC)
+		if nonblock {
+			flags |= c.int(posix.O_NONBLOCK)
+		}
+		if _linux_pipe2(&fds, flags) != 0 {
+			return {-1, -1}, false
+		}
+		return fds, true
+	} else {
+		if posix.pipe(&fds) != .OK {
+			return {-1, -1}, false
+		}
+		set_fd_cloexec(fds[0])
+		set_fd_cloexec(fds[1])
+		if nonblock {
+			set_fd_nonblock(fds[0])
+			set_fd_nonblock(fds[1])
+		}
+		return fds, true
+	}
 }
 
 // Generate a 128-bit cryptographically random hex token (32 lowercase hex chars).
@@ -60,6 +135,7 @@ verify_token_constant_time :: proc(expected, provided: string) -> bool {
 	return crypto.compare_constant_time(transmute([]u8)expected, transmute([]u8)provided) == 1
 }
 
+// A-P1-5: Sanitize session name and cap strictly at <= 64 bytes (hashing overflow deterministically).
 @(require_results)
 sanitize_session_name :: proc(raw: string, allocator: mem.Allocator) -> string {
 	s := strings.trim_space(raw)
@@ -67,7 +143,7 @@ sanitize_session_name :: proc(raw: string, allocator: mem.Allocator) -> string {
 		c, _ := strings.clone("default", allocator)
 		return c
 	}
-	b := strings.builder_make(0, len(s), allocator)
+	b := strings.builder_make(0, min(len(s), MAX_SESSION_NAME_LEN), allocator)
 	defer strings.builder_destroy(&b)
 	for i in 0 ..< len(s) {
 		ch := s[i]
@@ -82,13 +158,82 @@ sanitize_session_name :: proc(raw: string, allocator: mem.Allocator) -> string {
 		c, _ := strings.clone("default", allocator)
 		return c
 	}
+	if len(res) > MAX_SESSION_NAME_LEN {
+		digest := xxhash.XXH3_64(transmute([]u8)s)
+		return fmt.aprintf("%s-%016x", res[:47], digest, allocator = allocator)
+	}
 	c, _ := strings.clone(res, allocator)
 	return c
 }
 
+// A-P0-13: Verify `dir` is a real owner-only 0700 directory (never a symlink, never world-writable `/tmp`!).
+@(require_results)
+ensure_secure_dir :: proc(dir: string, allocator: mem.Allocator) -> bool {
+	if len(dir) == 0 || dir == "/" || dir == "/tmp" || dir == "/var/tmp" {
+		return false
+	}
+	if !os.exists(dir) {
+		if mk_err := os.make_directory_all(dir, os.perm(0o700)); mk_err != nil && !os.is_directory(dir) {
+			return false
+		}
+	}
+	dc, cerr := strings.clone_to_cstring(dir, allocator)
+	if cerr != .None {
+		return false
+	}
+	defer delete(dc, allocator)
+
+	st: posix.stat_t
+	if posix.lstat(dc, &st) != .OK {
+		return false
+	}
+	if posix.S_ISLNK(st.st_mode) || !posix.S_ISDIR(st.st_mode) {
+		return false
+	}
+	if st.st_uid != posix.geteuid() {
+		return false
+	}
+	group_other := posix.mode_t{.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}
+	if (st.st_mode & group_other) != {} {
+		if posix.chmod(dc, {.IRUSR, .IWUSR, .IXUSR}) != .OK {
+			return false
+		}
+		if posix.lstat(dc, &st) != .OK {
+			return false
+		}
+		if posix.S_ISLNK(st.st_mode) || !posix.S_ISDIR(st.st_mode) || st.st_uid != posix.geteuid() {
+			return false
+		}
+		if (st.st_mode & group_other) != {} {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+is_socket_file_not_symlink :: proc(path: string, allocator: mem.Allocator) -> bool {
+	if len(path) == 0 {
+		return false
+	}
+	pc, cerr := strings.clone_to_cstring(path, allocator)
+	if cerr != .None {
+		return false
+	}
+	defer delete(pc, allocator)
+	st: posix.stat_t
+	if posix.lstat(pc, &st) != .OK {
+		return false
+	}
+	if posix.S_ISLNK(st.st_mode) {
+		return false
+	}
+	return posix.S_ISSOCK(st.st_mode)
+}
+
 // Resolve AF_UNIX socket path with strict 103-byte `sun_path` threshold.
-// If `<workspace>/.mimir/cache/e2e/daemon-<session>.sock` exceeds 103 bytes, falls back to
-// a deterministic hashed runtime socket under `$XDG_RUNTIME_DIR` or `/tmp` (guaranteed <= 103B).
+// A-P0-13 + A-P1-5: Cleans workspace path before hashing; fallback lives inside a verified
+// owner-only `0700` directory (`$XDG_RUNTIME_DIR/mimir-e2e` or `/tmp/mimir-e2e-<uid>`).
 @(require_results)
 resolve_socket_path :: proc(
 	workspace_root: string,
@@ -98,19 +243,25 @@ resolve_socket_path :: proc(
 	sess := sanitize_session_name(session_name, allocator)
 	defer delete(sess, allocator)
 
-	ws := workspace_root
-	owns_ws := false
-	if len(ws) == 0 {
+	raw_ws := workspace_root
+	owns_raw := false
+	if len(raw_ws) == 0 {
 		cwd, cerr := os.get_working_directory(allocator)
 		if cerr != nil {
 			return "", false, .IO_Error
 		}
-		ws = cwd
-		owns_ws = true
+		raw_ws = cwd
+		owns_raw = true
 	}
-	defer if owns_ws {
-		delete(ws, allocator)
+	defer if owns_raw {
+		delete(raw_ws, allocator)
 	}
+
+	ws, clean_err := filepath.clean(raw_ws, allocator)
+	if clean_err != .None {
+		return "", false, .Alloc_Failed
+	}
+	defer delete(ws, allocator)
 
 	sock_name := fmt.aprintf("daemon-%s.sock", sess, allocator = allocator)
 	defer delete(sock_name, allocator)
@@ -133,13 +284,13 @@ resolve_socket_path :: proc(
 	delete(hash_in, allocator)
 
 	uid := u32(posix.geteuid())
-	short_name := fmt.aprintf("mimir-e2e-%d-%016x.sock", uid, digest, allocator = allocator)
+	short_name := fmt.aprintf("m-%016x.sock", digest, allocator = allocator)
 	defer delete(short_name, allocator)
 
 	if xdg_rt, has_rt := os.lookup_env_alloc("XDG_RUNTIME_DIR", allocator); has_rt {
 		defer delete(xdg_rt, allocator)
 		if len(xdg_rt) > 0 && os.is_directory(xdg_rt) {
-			cand, cjerr := filepath.join({xdg_rt, short_name}, allocator)
+			cand, cjerr := filepath.join({xdg_rt, "mimir-e2e", short_name}, allocator)
 			if cjerr == .None {
 				if len(cand) <= SUN_PATH_MAX_LEN {
 					return cand, true, .None
@@ -149,16 +300,22 @@ resolve_socket_path :: proc(
 		}
 	}
 
-	fallback, fjerr := filepath.join({"/tmp", short_name}, allocator)
+	uid_dir := fmt.aprintf("/tmp/mimir-e2e-%d", uid, allocator = allocator)
+	defer delete(uid_dir, allocator)
+	fallback, fjerr := filepath.join({uid_dir, short_name}, allocator)
 	if fjerr != .None {
 		return "", true, .Alloc_Failed
 	}
 	return fallback, true, .None
 }
 
+// A-P0-13: Reject embedded NUL bytes (blocks Linux abstract-socket namespace bypass!).
 @(private)
 build_sockaddr_un :: proc(sock_path: string) -> (addr: posix.sockaddr_un, addr_len: posix.socklen_t, ok: bool) {
 	if len(sock_path) == 0 || len(sock_path) > SUN_PATH_MAX_LEN || len(sock_path) >= len(addr.sun_path) {
+		return {}, 0, false
+	}
+	if strings.index_byte(sock_path, 0) >= 0 {
 		return {}, 0, false
 	}
 	addr.sun_family = .UNIX
@@ -189,18 +346,61 @@ set_fd_nonblock :: proc(fd: posix.FD) {
 	}
 }
 
-// Create, bind, chmod 0600, and listen on an AF_UNIX stream socket.
+// A-P0-13: Exclusive non-blocking flock() guarding daemon startup, bind, and state updates.
+@(require_results)
+acquire_lock_file :: proc(lock_path: string, allocator: mem.Allocator) -> (posix.FD, Daemon_Error) {
+	if len(lock_path) == 0 {
+		return -1, .Invalid_Argument
+	}
+	parent := filepath.dir(lock_path)
+	if !ensure_secure_dir(parent, allocator) {
+		return -1, .Bind_Failed
+	}
+	lc, cerr := strings.clone_to_cstring(lock_path, allocator)
+	if cerr != .None {
+		return -1, .Alloc_Failed
+	}
+	defer delete(lc, allocator)
+
+	fd := posix.open(lc, {.RDWR, .CREAT, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})
+	if fd < 0 {
+		return -1, .Bind_Failed
+	}
+	set_fd_cloexec(fd)
+
+	for {
+		rc := _posix_flock(fd, LOCK_EX | LOCK_NB)
+		if rc == 0 {
+			return fd, .None
+		}
+		if posix.errno() == .EINTR {
+			continue
+		}
+		_ = posix.close(fd)
+		if posix.errno() == .EWOULDBLOCK || posix.errno() == .EAGAIN {
+			return -1, .Already_Running
+		}
+		return -1, .Bind_Failed
+	}
+}
+
+release_lock_file :: proc(fd: posix.FD) {
+	if fd >= 0 {
+		_ = _posix_flock(fd, LOCK_UN)
+		_ = posix.close(fd)
+	}
+}
+
+// Create, bind under umask(0077) inside verified 0700 parent dir, chmod 0600, and listen on AF_UNIX.
 @(require_results)
 unix_listen :: proc(sock_path: string, allocator: mem.Allocator) -> (posix.FD, Daemon_Error) {
-	if len(sock_path) == 0 || len(sock_path) > SUN_PATH_MAX_LEN {
+	if len(sock_path) == 0 || len(sock_path) > SUN_PATH_MAX_LEN || strings.index_byte(sock_path, 0) >= 0 {
 		return -1, .Invalid_Argument
 	}
 
 	parent := filepath.dir(sock_path)
-	if len(parent) > 0 && parent != "." && !os.is_directory(parent) {
-		if mk_err := os.make_directory_all(parent, os.perm(0o700)); mk_err != nil && !os.is_directory(parent) {
-			return -1, .Bind_Failed
-		}
+	if !ensure_secure_dir(parent, allocator) {
+		return -1, .Bind_Failed
 	}
 
 	path_c, cerr := strings.clone_to_cstring(sock_path, allocator)
@@ -209,14 +409,17 @@ unix_listen :: proc(sock_path: string, allocator: mem.Allocator) -> (posix.FD, D
 	}
 	defer delete(path_c, allocator)
 
-	// Remove any stale socket file before bind.
-	_ = posix.unlink(path_c)
+	// Only unlink a pre-existing path if it is actually a socket (never follow symlinks or unlink regular files).
+	if is_socket_file_not_symlink(sock_path, allocator) {
+		_ = posix.unlink(path_c)
+	}
 
 	fd := posix.socket(.UNIX, .STREAM)
 	if fd < 0 {
 		return -1, .Socket_Failed
 	}
 	set_fd_cloexec(fd)
+	set_socket_nosigpipe(fd)
 
 	addr, addr_len, ok := build_sockaddr_un(sock_path)
 	if !ok {
@@ -224,12 +427,17 @@ unix_listen :: proc(sock_path: string, allocator: mem.Allocator) -> (posix.FD, D
 		return -1, .Invalid_Argument
 	}
 
-	if posix.bind(fd, (^posix.sockaddr)(&addr), addr_len) != .OK {
+	// A-P0-13: Set umask(0077) around bind() to eliminate any bind()->chmod() permission race!
+	old_mask := posix.umask({.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH})
+	bind_res := posix.bind(fd, (^posix.sockaddr)(&addr), addr_len)
+	_ = posix.umask(old_mask)
+
+	if bind_res != .OK {
 		_ = posix.close(fd)
 		return -1, .Bind_Failed
 	}
 
-	// Enforce owner-only 0600 permissions immediately on the socket path.
+	// Belt-and-suspenders 0600 chmod on the socket path.
 	if posix.chmod(path_c, {.IRUSR, .IWUSR}) != .OK {
 		_ = posix.close(fd)
 		_ = posix.unlink(path_c)
@@ -257,6 +465,7 @@ unix_connect :: proc(sock_path: string) -> (posix.FD, Daemon_Error) {
 		return -1, .Socket_Failed
 	}
 	set_fd_cloexec(fd)
+	set_socket_nosigpipe(fd)
 	if posix.connect(fd, (^posix.sockaddr)(&addr), addr_len) != .OK {
 		_ = posix.close(fd)
 		return -1, .Connect_Failed
@@ -264,8 +473,8 @@ unix_connect :: proc(sock_path: string) -> (posix.FD, Daemon_Error) {
 	return fd, .None
 }
 
-// Verify peer UID on Linux using SO_PEERCRED (level=SOL_SOCKET, opt=17).
-// On Darwin/BSD, relies on 0600 socket permissions + mandatory 128-bit constant-time token.
+// A-P1-1: Real peer EUID verification on BOTH Linux (SO_PEERCRED with full len + pid > 0 check)
+// and Darwin/BSD (getpeereid).
 @(require_results)
 verify_peer_uid :: proc(client_fd: posix.FD) -> bool {
 	when ODIN_OS == .Linux {
@@ -286,14 +495,24 @@ verify_peer_uid :: proc(client_fd: posix.FD) -> bool {
 		) != .OK {
 			return false
 		}
-		return cred.uid == u32(posix.geteuid())
+		return cred_len == posix.socklen_t(size_of(Linux_UCred)) &&
+			cred.pid > 0 &&
+			cred.uid == u32(posix.geteuid())
+	} else when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD {
+		euid: posix.uid_t
+		egid: posix.gid_t
+		if _posix_getpeereid(client_fd, &euid, &egid) != 0 {
+			return false
+		}
+		return euid == posix.geteuid()
 	} else {
 		_ = client_fd
 		return true
 	}
 }
 
-// Write a complete newline-delimited frame to a Unix socket with timeout.
+// A-P0-12: Write a complete newline-delimited frame using `posix.send(..., {.NOSIGNAL})` so
+// peer disconnects NEVER deliver SIGPIPE!
 ipc_write_line :: proc(fd: posix.FD, payload: string, timeout_ms: int) -> Daemon_Error {
 	if fd < 0 {
 		return .IO_Error
@@ -326,7 +545,7 @@ ipc_write_line :: proc(fd: posix.FD, payload: string, timeout_ms: int) -> Daemon
 				continue
 			}
 			rem := len(data) - off
-			n := posix.write(fd, &data[off], c.size_t(rem))
+			n := posix.send(fd, &data[off], c.size_t(rem), {.NOSIGNAL})
 			if n < 0 {
 				if posix.errno() == .EINTR || posix.errno() == .EAGAIN {
 					continue
@@ -351,6 +570,7 @@ ipc_write_line :: proc(fd: posix.FD, payload: string, timeout_ms: int) -> Daemon
 }
 
 // Read one newline-delimited frame from a Unix socket up to MAX_IPC_FRAME_BYTES with timeout.
+// A-P1-5: Fails explicitly on EOF before `\n` (never accepts truncated frames!).
 @(require_results)
 ipc_read_line :: proc(
 	fd: posix.FD,
@@ -402,11 +622,10 @@ ipc_read_line :: proc(
 			return "", .IO_Error
 		}
 		if n == 0 {
-			if len(buf) == 0 {
-				delete(buf)
-				return "", .IO_Error
-			}
-			return string(buf[:]), .None
+			// A-P1-5: EOF without terminating '\n' is always a truncated/broken frame!
+			has_partial := len(buf) > 0
+			delete(buf)
+			return "", .Protocol_Error if has_partial else .IO_Error
 		}
 		chunk := tmp[:int(n)]
 		for b in chunk {

@@ -11,6 +11,7 @@ CONSOLE_RING_CAP :: 256
 EXCEPTION_RING_CAP :: 128
 NETWORK_RING_CAP :: 512
 DIALOG_RING_CAP :: 64
+ASYNC_QUEUE_CAP :: 256
 
 // Concept Red-Team B7: Chrome CDP payloads can contain JS lone UTF-16 surrogates
 // and deep DOM/AX trees -> parse with allow_lone_surrogates = true and max_depth = 512.
@@ -110,6 +111,8 @@ Dialog_Policy :: enum u8 {
 Session_Telemetry :: struct {
 	mu:                     sync.Mutex,
 	allocator:              mem.Allocator,
+	ref_count:              i64,  // Protected by Client.sessions_mu (eliminates remove vs reader UAF!)
+	removed:                bool, // Protected by Client.sessions_mu
 
 	console_ring:           [CONSOLE_RING_CAP]Console_Entry,
 	console_head:           int,
@@ -139,6 +142,7 @@ Session_Telemetry :: struct {
 	dialog_policy:          Dialog_Policy,
 	has_next_dialog_action: bool,
 	next_dialog_accept:     bool,
+	has_next_dialog_prompt: bool,
 	next_dialog_prompt:     string,
 }
 
@@ -163,14 +167,27 @@ Screencast_Frame_Event :: struct {
 }
 
 Dialog_Opening_Event :: struct {
-	session_id:  string,
-	accept:      bool,
-	prompt_text: string,
-	allocator:   mem.Allocator,
+	session_id:      string,
+	accept:          bool,
+	has_prompt_text: bool,
+	prompt_text:     string,
+	allocator:       mem.Allocator,
 }
 
 Fetch_Handler :: #type proc(client: ^Client, ev: ^Fetch_Paused_Event, user_data: rawptr)
 Screencast_Handler :: #type proc(client: ^Client, ev: ^Screencast_Frame_Event, user_data: rawptr)
+
+@(private)
+Fetch_Handler_Entry :: struct {
+	handler:   Fetch_Handler,
+	user_data: rawptr,
+}
+
+@(private)
+Screencast_Handler_Entry :: struct {
+	handler:   Screencast_Handler,
+	user_data: rawptr,
+}
 
 @(private)
 Async_Event_Kind :: enum u8 {

@@ -10,6 +10,8 @@ import "core:sys/posix"
 import "core:time"
 import cdp "mimir_browser:cdp"
 
+READY_PIPE_MAX_BYTES :: 256
+
 // Send a JSON command over the daemon's AF_UNIX socket authenticated with the 128-bit token.
 @(require_results)
 daemon_send_request :: proc(
@@ -20,6 +22,7 @@ daemon_send_request :: proc(
 	timeout_ms: int,
 	allocator: mem.Allocator,
 ) -> (string, Daemon_Error) {
+	ignore_sigpipe()
 	fd, cerr := unix_connect(sock_path)
 	if cerr != .None {
 		return "", cerr
@@ -39,6 +42,9 @@ daemon_send_request :: proc(
 		cdp.jw_kv_raw(&w, "params", params_json)
 	}
 	cdp.jw_end_object(&w)
+	if !cdp.jw_ok(&w) {
+		return "", .Alloc_Failed
+	}
 
 	eff := timeout_ms if timeout_ms > 0 else 10_000
 	if werr := ipc_write_line(fd, cdp.jw_string(&w), eff); werr != .None {
@@ -77,9 +83,14 @@ daemon_shutdown :: proc(
 	return daemon_send_request(sock_path, token, "shutdown", "", timeout_ms, allocator)
 }
 
-// Spawn the current executable detached via `os.get_executable_path()` + `setsid()` + startup
-// ready pipe (so parent shells NEVER hang waiting on inherited stdout/stderr descriptors!).
-// The child receives `MIMIR_DAEMON_READY_FD=<fd>` in its environment and inherits ONLY that pipe fd.
+// Spawn the current executable detached via `os.get_executable_path()` + double-fork + `setsid()` +
+// startup ready pipe (so parent shells NEVER hang AND detached daemons NEVER leak zombies!).
+// A-P0-15 + A-P1-4:
+//   - Atomic CLOEXEC pipe (`pipe2` on Linux).
+//   - Relocates `ready_pipe[1]` to FD >= 3 before `fork()` so `dup2(..., 0/1/2)` cannot clobber it.
+//   - Closes all inherited FDs >= 3 except `ready_pipe[1]` before `execve()`.
+//   - Double-forks & reaps intermediate child immediately with EINTR-safe `waitpid`.
+//   - Retries `EINTR`/`EAGAIN` on ready-pipe read, caps at 256 bytes, verifies exact `"READY"`.
 @(require_results)
 spawn_detached_self :: proc(
 	args: []string,
@@ -92,15 +103,25 @@ spawn_detached_self :: proc(
 	}
 	defer delete(exe_path, allocator)
 
-	// Create startup ready pipe (both ends CLOEXEC initially; child explicitly clears CLOEXEC on write end).
-	ready_pipe: [2]posix.FD = {-1, -1}
-	if posix.pipe(&ready_pipe) != .OK {
+	// Create startup ready pipe atomically with CLOEXEC.
+	ready_pipe, pok := create_cloexec_pipe(false)
+	if !pok {
 		return 0, "", .Spawn_Failed
 	}
-	set_fd_cloexec(ready_pipe[0])
-	set_fd_cloexec(ready_pipe[1])
 
-	// Prepare argv & envp BEFORE fork (zero allocations after fork!).
+	// A-P0-15: Guarantee ready_pipe[1] >= 3 BEFORE formatting MIMIR_DAEMON_READY_FD & forking!
+	if ready_pipe[1] <= 2 {
+		reloc := posix.fcntl(ready_pipe[1], .DUPFD_CLOEXEC, c.int(3))
+		if reloc < 0 {
+			_ = posix.close(ready_pipe[0])
+			_ = posix.close(ready_pipe[1])
+			return 0, "", .Spawn_Failed
+		}
+		_ = posix.close(ready_pipe[1])
+		ready_pipe[1] = posix.FD(reloc)
+	}
+
+	// Prepare argv & envp BEFORE fork (zero allocations after fork, checking EVERY alloc error!).
 	argv_c, aerr := make([]cstring, len(args) + 2, allocator)
 	if aerr != .None {
 		_ = posix.close(ready_pipe[0])
@@ -115,9 +136,21 @@ spawn_detached_self :: proc(
 		}
 		delete(argv_c, allocator)
 	}
-	argv_c[0], _ = strings.clone_to_cstring(exe_path, allocator)
+	exe_c, ecerr := strings.clone_to_cstring(exe_path, allocator)
+	if ecerr != .None {
+		_ = posix.close(ready_pipe[0])
+		_ = posix.close(ready_pipe[1])
+		return 0, "", .Alloc_Failed
+	}
+	argv_c[0] = exe_c
 	for arg, i in args {
-		argv_c[i + 1], _ = strings.clone_to_cstring(arg, allocator)
+		ac, cerr := strings.clone_to_cstring(arg, allocator)
+		if cerr != .None {
+			_ = posix.close(ready_pipe[0])
+			_ = posix.close(ready_pipe[1])
+			return 0, "", .Alloc_Failed
+		}
+		argv_c[i + 1] = ac
 	}
 	argv_c[len(args) + 1] = nil
 
@@ -149,27 +182,47 @@ spawn_detached_self :: proc(
 	idx := 0
 	for s in base_env {
 		if !strings.has_prefix(s, "MIMIR_DAEMON_READY_FD=") {
-			envp_c[idx], _ = strings.clone_to_cstring(s, allocator)
+			ec, cerr := strings.clone_to_cstring(s, allocator)
+			if cerr != .None {
+				_ = posix.close(ready_pipe[0])
+				_ = posix.close(ready_pipe[1])
+				return 0, "", .Alloc_Failed
+			}
+			envp_c[idx] = ec
 			idx += 1
 		}
 	}
-	envp_c[idx], _ = strings.clone_to_cstring(ready_env_str, allocator)
+	rc_env, rce_err := strings.clone_to_cstring(ready_env_str, allocator)
+	if rce_err != .None {
+		_ = posix.close(ready_pipe[0])
+		_ = posix.close(ready_pipe[1])
+		return 0, "", .Alloc_Failed
+	}
+	envp_c[idx] = rc_env
 	envp_c[idx + 1] = nil
 
-	pid := posix.fork()
-	if pid < 0 {
+	pid1 := posix.fork()
+	if pid1 < 0 {
 		_ = posix.close(ready_pipe[0])
 		_ = posix.close(ready_pipe[1])
 		return 0, "", .Spawn_Failed
 	}
 
-	if pid == 0 {
-		// Child: detach into new session via setsid(), close stdin/stdout/stderr to /dev/null.
+	if pid1 == 0 {
+		// Intermediate child: create new session, fork detached grandchild, exit immediately!
 		_ = posix.setsid()
-		_ = posix.close(ready_pipe[0])
+		pid2 := posix.fork()
+		if pid2 < 0 {
+			posix._exit(127)
+		}
+		if pid2 > 0 {
+			posix._exit(0)
+		}
 
-		// Clear FD_CLOEXEC on ready_pipe[1] so execve'd daemon inherits it.
-		_ = posix.fcntl(ready_pipe[1], .SETFD, c.int(0))
+		// Detached grandchild: keep ONLY ready_pipe[1], redirect 0/1/2 to /dev/null, close all other FDs!
+		keep_fd := ready_pipe[1]
+		_ = posix.close(ready_pipe[0])
+		_ = posix.fcntl(keep_fd, .SETFD, c.int(0)) // clear FD_CLOEXEC so execve'd daemon inherits it
 
 		dn_r := posix.open("/dev/null", {})
 		if dn_r >= 0 {
@@ -187,13 +240,29 @@ spawn_detached_self :: proc(
 			}
 		}
 
+		// Close all inherited FDs >= 3 except keep_fd (bounded loop, 100% async-signal-safe & portable).
+		for fd := posix.FD(3); fd < posix.FD(4096); fd += 1 {
+			if fd != keep_fd {
+				_ = posix.close(fd)
+			}
+		}
+
 		_ = posix.execve(argv_c[0], raw_data(argv_c), raw_data(envp_c))
 		posix._exit(127)
 	}
 
-	// Parent: close write end and wait up to `timeout_ms` for child's READY line.
+	// Parent: close write end and reap intermediate child IMMEDIATELY (EINTR-safe -> zero zombie!).
 	_ = posix.close(ready_pipe[1])
 	defer _ = posix.close(ready_pipe[0])
+	{
+		status: c.int
+		for {
+			wp := posix.waitpid(pid1, &status, {})
+			if wp >= 0 || posix.errno() != .EINTR {
+				break
+			}
+		}
+	}
 
 	eff := timeout_ms if timeout_ms > 0 else 5000
 	deadline := time.Tick{
@@ -202,7 +271,7 @@ spawn_detached_self :: proc(
 
 	buf, berr := make([dynamic]u8, 0, 64, allocator)
 	if berr != .None {
-		return i32(pid), "", .Alloc_Failed
+		return 0, "", .Alloc_Failed
 	}
 
 	tmp: [64]u8 = ---
@@ -210,7 +279,7 @@ spawn_detached_self :: proc(
 		now := time.tick_now()
 		if now._nsec >= deadline._nsec {
 			delete(buf)
-			return i32(pid), "", .Timeout
+			return 0, "", .Timeout
 		}
 		rem_ms := int(time.tick_diff(now, deadline) / time.Millisecond)
 		if rem_ms <= 0 {
@@ -223,25 +292,40 @@ spawn_detached_self :: proc(
 				continue
 			}
 			delete(buf)
-			return i32(pid), "", .IO_Error
+			return 0, "", .IO_Error
 		}
 		if rc == 0 {
 			continue
 		}
 		n := posix.read(ready_pipe[0], &tmp[0], c.size_t(len(tmp)))
-		if n <= 0 {
+		if n < 0 {
+			if posix.errno() == .EINTR || posix.errno() == .EAGAIN {
+				continue
+			}
+			delete(buf)
+			return 0, "", .IO_Error
+		}
+		if n == 0 {
 			break
 		}
 		for b in tmp[:int(n)] {
 			if b == '\n' {
-				return i32(pid), string(buf[:]), .None
+				line := strings.trim_right(string(buf[:]), "\r")
+				if line != "READY" {
+					delete(buf)
+					return 0, "", .Spawn_Failed
+				}
+				res, _ := strings.clone(line, allocator)
+				delete(buf)
+				return 0, res, .None
+			}
+			if len(buf) >= READY_PIPE_MAX_BYTES {
+				delete(buf)
+				return 0, "", .Protocol_Error
 			}
 			_, _ = append(&buf, b)
 		}
 	}
-	if len(buf) == 0 {
-		delete(buf)
-		return i32(pid), "", .Spawn_Failed
-	}
-	return i32(pid), string(buf[:]), .None
+	delete(buf)
+	return 0, "", .Spawn_Failed
 }

@@ -17,6 +17,20 @@ import driver "mimir_browser:driver"
 import bproc "mimir_browser:proc"
 import runner "mimir_browser:runner"
 
+// A-P1-3: File-scope self-pipe FD for async-signal-safe SIGTERM/SIGINT graceful shutdown!
+@(private = "file")
+g_signal_wake_fd: i32 = -1
+
+@(private = "file")
+daemon_signal_handler :: proc "c" (sig: posix.Signal) {
+	_ = sig
+	fd := sync.atomic_load_explicit(&g_signal_wake_fd, .Acquire)
+	if fd >= 0 {
+		b: [1]u8 = {'s'}
+		_ = posix.write(posix.FD(fd), &b[0], 1)
+	}
+}
+
 Server_Config :: struct {
 	workspace_root:   string,
 	session_name:     string,
@@ -32,6 +46,7 @@ Server_Config :: struct {
 
 Server :: struct {
 	listen_fd:        posix.FD,
+	lock_fd:          posix.FD,
 	wake_r:           posix.FD,
 	wake_w:           posix.FD,
 	workspace_root:   string,
@@ -50,8 +65,94 @@ Server :: struct {
 	allocator:        mem.Allocator,
 }
 
+// A-P0-14: Deep-clone every string & extra_args slice inside Chrome_Options so lazy Chrome launch never UAFs.
+@(private = "file")
+clone_chrome_options :: proc(src: bproc.Chrome_Options, allocator: mem.Allocator) -> (bproc.Chrome_Options, Daemon_Error) {
+	dst := bproc.Chrome_Options{
+		sandbox            = src.sandbox,
+		startup_timeout_ms = src.startup_timeout_ms,
+		viewport_width     = src.viewport_width,
+		viewport_height    = src.viewport_height,
+		headed             = src.headed,
+	}
+	if len(src.browser_path) > 0 {
+		s, err := strings.clone(src.browser_path, allocator)
+		if err != .None { destroy_chrome_options(&dst, allocator); return {}, .Alloc_Failed }
+		dst.browser_path = s
+	}
+	if len(src.cli_browser) > 0 {
+		s, err := strings.clone(src.cli_browser, allocator)
+		if err != .None { destroy_chrome_options(&dst, allocator); return {}, .Alloc_Failed }
+		dst.cli_browser = s
+	}
+	if len(src.config_browser) > 0 {
+		s, err := strings.clone(src.config_browser, allocator)
+		if err != .None { destroy_chrome_options(&dst, allocator); return {}, .Alloc_Failed }
+		dst.config_browser = s
+	}
+	if len(src.profile_root) > 0 {
+		s, err := strings.clone(src.profile_root, allocator)
+		if err != .None { destroy_chrome_options(&dst, allocator); return {}, .Alloc_Failed }
+		dst.profile_root = s
+	}
+	if len(src.extra_args) > 0 {
+		args, aerr := make([]string, len(src.extra_args), allocator)
+		if aerr != .None {
+			destroy_chrome_options(&dst, allocator)
+			return {}, .Alloc_Failed
+		}
+		for a, i in src.extra_args {
+			ac, cerr := strings.clone(a, allocator)
+			if cerr != .None {
+				for j in 0 ..< i { delete(args[j], allocator) }
+				delete(args, allocator)
+				destroy_chrome_options(&dst, allocator)
+				return {}, .Alloc_Failed
+			}
+			args[i] = ac
+		}
+		dst.extra_args = args
+	}
+	return dst, .None
+}
+
+@(private = "file")
+destroy_chrome_options :: proc(opts: ^bproc.Chrome_Options, allocator: mem.Allocator) {
+	delete(opts.browser_path, allocator)
+	delete(opts.cli_browser, allocator)
+	delete(opts.config_browser, allocator)
+	delete(opts.profile_root, allocator)
+	for a in opts.extra_args {
+		delete(a, allocator)
+	}
+	delete(opts.extra_args, allocator)
+	opts^ = {}
+}
+
+@(private = "file")
+write_current_state :: proc(srv: ^Server) -> Daemon_Error {
+	ws_url := ""
+	if srv.browser != nil && srv.browser.chrome != nil {
+		ws_url = srv.browser.chrome.ws_url
+	}
+	st := Daemon_State{
+		pid             = i32(os.get_pid()),
+		pgid            = i32(posix.getpgrp()),
+		session_name    = srv.session_name,
+		sock_path       = srv.sock_path,
+		token           = srv.token,
+		ws_url          = ws_url,
+		started_unix_ms = srv.started_unix_ms,
+		idle_timeout_s  = int(srv.idle_timeout_ns / i64(time.Second)),
+	}
+	return state_write(srv.state_path, &st, srv.allocator)
+}
+
 @(require_results)
 server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, Daemon_Error) {
+	// A-P0-12: Ignore SIGPIPE on daemon startup.
+	ignore_sigpipe()
+
 	sess_name := sanitize_session_name(cfg.session_name, allocator)
 
 	sock_path := ""
@@ -79,12 +180,39 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 		state_path = stp
 	}
 
+	// A-P0-13: Acquire exclusive flock() BEFORE stale check, bind, and state write!
+	lock_path, lperr := resolve_lock_path_from_state(state_path, allocator)
+	if lperr != .None {
+		delete(state_path, allocator)
+		delete(sock_path, allocator)
+		delete(sess_name, allocator)
+		return nil, lperr
+	}
+	lock_fd, lferr := acquire_lock_file(lock_path, allocator)
+	delete(lock_path, allocator)
+	if lferr != .None {
+		delete(state_path, allocator)
+		delete(sock_path, allocator)
+		delete(sess_name, allocator)
+		return nil, lferr
+	}
+
+	// Abort if an existing live daemon owns this session!
+	if !cleanup_stale_daemon(state_path, sock_path, allocator) {
+		release_lock_file(lock_fd)
+		delete(state_path, allocator)
+		delete(sock_path, allocator)
+		delete(sess_name, allocator)
+		return nil, .Already_Running
+	}
+
 	token := ""
 	if len(cfg.token) > 0 {
 		token, _ = strings.clone(cfg.token, allocator)
 	} else {
 		t, terr := generate_token(allocator)
 		if terr != .None {
+			release_lock_file(lock_fd)
 			delete(state_path, allocator)
 			delete(sock_path, allocator)
 			delete(sess_name, allocator)
@@ -93,10 +221,21 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 		token = t
 	}
 
-	_ = cleanup_stale_daemon(state_path, sock_path, allocator)
+	// A-P0-14: Deep-clone browser_opts before storing on Server.
+	cloned_opts, copts_err := clone_chrome_options(cfg.browser_opts, allocator)
+	if copts_err != .None {
+		release_lock_file(lock_fd)
+		delete(token, allocator)
+		delete(state_path, allocator)
+		delete(sock_path, allocator)
+		delete(sess_name, allocator)
+		return nil, copts_err
+	}
 
 	lfd, lerr := unix_listen(sock_path, allocator)
 	if lerr != .None {
+		destroy_chrome_options(&cloned_opts, allocator)
+		release_lock_file(lock_fd)
 		delete(token, allocator)
 		delete(state_path, allocator)
 		delete(sock_path, allocator)
@@ -104,20 +243,18 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 		return nil, lerr
 	}
 
-	pipes: [2]posix.FD = {-1, -1}
-	if posix.pipe(&pipes) != .OK {
+	pipes, pok := create_cloexec_pipe(true)
+	if !pok {
 		_ = posix.close(lfd)
 		_ = os.remove(sock_path)
+		destroy_chrome_options(&cloned_opts, allocator)
+		release_lock_file(lock_fd)
 		delete(token, allocator)
 		delete(state_path, allocator)
 		delete(sock_path, allocator)
 		delete(sess_name, allocator)
 		return nil, .IO_Error
 	}
-	set_fd_cloexec(pipes[0])
-	set_fd_cloexec(pipes[1])
-	set_fd_nonblock(pipes[0])
-	set_fd_nonblock(pipes[1])
 
 	srv, aerr := new(Server, allocator)
 	if aerr != .None {
@@ -125,6 +262,8 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 		_ = posix.close(pipes[1])
 		_ = posix.close(lfd)
 		_ = os.remove(sock_path)
+		destroy_chrome_options(&cloned_opts, allocator)
+		release_lock_file(lock_fd)
 		delete(token, allocator)
 		delete(state_path, allocator)
 		delete(sock_path, allocator)
@@ -150,6 +289,7 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 
 	srv^ = Server{
 		listen_fd        = lfd,
+		lock_fd          = lock_fd,
 		wake_r           = pipes[0],
 		wake_w           = pipes[1],
 		workspace_root   = ws_root,
@@ -160,21 +300,12 @@ server_init :: proc(cfg: Server_Config, allocator: mem.Allocator) -> (^Server, D
 		idle_timeout_ns  = idle_ns,
 		started_unix_ms  = started_ms,
 		last_activity_ns = now_tick,
-		browser_opts     = cfg.browser_opts,
+		browser_opts     = cloned_opts,
 		allocator        = allocator,
 	}
 
-	// Write owner-only 0600 state file.
-	st := Daemon_State{
-		pid             = i32(os.get_pid()),
-		pgid            = i32(os.get_pid()),
-		session_name    = srv.session_name,
-		sock_path       = srv.sock_path,
-		token           = srv.token,
-		started_unix_ms = srv.started_unix_ms,
-		idle_timeout_s  = int(idle_ns / i64(time.Second)),
-	}
-	if werr := state_write(srv.state_path, &st, allocator); werr != .None {
+	// Write owner-only 0600 state file atomically.
+	if werr := write_current_state(srv); werr != .None {
 		server_destroy(srv)
 		return nil, werr
 	}
@@ -205,6 +336,9 @@ server_destroy :: proc(srv: ^Server) {
 		return
 	}
 	server_request_stop(srv)
+	// Clear global signal wake fd if pointing to this server.
+	_ = sync.atomic_compare_exchange_strong_explicit(&g_signal_wake_fd, i32(srv.wake_w), -1, .Acq_Rel, .Acquire)
+
 	if srv.session != nil {
 		driver.session_close(srv.session)
 		srv.session = nil
@@ -231,7 +365,13 @@ server_destroy :: proc(srv: ^Server) {
 	if len(srv.state_path) > 0 {
 		_ = os.remove(srv.state_path)
 	}
+	// Release flock AFTER removing socket & state files (never unlink lockfile!).
+	if srv.lock_fd >= 0 {
+		release_lock_file(srv.lock_fd)
+		srv.lock_fd = -1
+	}
 	a := srv.allocator
+	destroy_chrome_options(&srv.browser_opts, a)
 	delete(srv.workspace_root, a)
 	delete(srv.session_name, a)
 	delete(srv.state_path, a)
@@ -249,6 +389,8 @@ ensure_browser_session :: proc(srv: ^Server) -> (string, bool) {
 		}
 		delete(detail, srv.allocator)
 		srv.browser = br
+		// A-P1-3: Refresh state file with launched Chrome WebSocket URL!
+		_ = write_current_state(srv)
 	}
 	if srv.session == nil {
 		sess, serr := driver.session_create(
@@ -257,7 +399,7 @@ ensure_browser_session :: proc(srv: ^Server) -> (string, bool) {
 			srv.allocator,
 		)
 		if serr != .None {
-			msg := fmt.aprintf("failed to create browser session: %v", serr, allocator = srv.allocator)
+			msg := fmt.aprintf("failed to create browser session: %s", driver.driver_error_code(serr), allocator = srv.allocator)
 			return msg, false
 		}
 		srv.session = sess
@@ -283,8 +425,9 @@ write_error_response :: proc(fd: posix.FD, code, msg: string, allocator: mem.All
 @(private = "file")
 handle_client_connection :: proc(srv: ^Server, client_fd: posix.FD) {
 	defer _ = posix.close(client_fd)
+	set_socket_nosigpipe(client_fd)
 
-	// 1. Verify peer UID via SO_PEERCRED on Linux.
+	// 1. Verify peer UID via SO_PEERCRED (Linux) / getpeereid (Darwin/BSD).
 	if !verify_peer_uid(client_fd) {
 		write_error_response(client_fd, "PEER_UID_MISMATCH", "peer UID rejected", srv.allocator)
 		return
@@ -453,11 +596,32 @@ handle_client_connection :: proc(srv: ^Server, client_fd: posix.FD) {
 	}
 }
 
-// Run the daemon event loop until `shutdown` command, `server_request_stop`, or `idle_timeout` expiry.
-server_run :: proc(srv: ^Server) {
+// Run the daemon event loop until `shutdown` command, SIGTERM/SIGINT, `server_request_stop`, or `idle_timeout` expiry.
+server_run :: proc(srv: ^Server, install_signal_handlers: bool = false) {
 	if srv == nil {
 		return
 	}
+
+	// A-P1-3: Optional self-pipe SIGTERM/SIGINT handler for standalone daemon processes.
+	old_term: posix.sigaction_t
+	old_int: posix.sigaction_t
+	installed_sigs := false
+	if install_signal_handlers && srv.wake_w >= 0 {
+		sync.atomic_store_explicit(&g_signal_wake_fd, i32(srv.wake_w), .Release)
+		act := posix.sigaction_t{
+			sa_handler = daemon_signal_handler,
+		}
+		_ = posix.sigemptyset(&act.sa_mask)
+		_ = posix.sigaction(.SIGTERM, &act, &old_term)
+		_ = posix.sigaction(.SIGINT, &act, &old_int)
+		installed_sigs = true
+	}
+	defer if installed_sigs {
+		_ = posix.sigaction(.SIGTERM, &old_term, nil)
+		_ = posix.sigaction(.SIGINT, &old_int, nil)
+		_ = sync.atomic_compare_exchange_strong_explicit(&g_signal_wake_fd, i32(srv.wake_w), -1, .Acq_Rel, .Acquire)
+	}
+
 	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
 		now := time.tick_now()._nsec
 		last := sync.atomic_load_explicit(&srv.last_activity_ns, .Acquire)
@@ -496,6 +660,7 @@ server_run :: proc(srv: ^Server) {
 			cfd := posix.accept(srv.listen_fd, nil, nil)
 			if cfd >= 0 {
 				set_fd_cloexec(cfd)
+				set_socket_nosigpipe(cfd)
 				handle_client_connection(srv, cfd)
 			}
 		}
