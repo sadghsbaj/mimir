@@ -404,11 +404,13 @@ parse_sourcemap_object :: proc(
 }
 
 // Parses a raw SourceMap v3 JSON text string into arena `a`.
+// Optional `reuse_scratch` avoids per-file VM arena allocation/teardown on batch workloads.
 @(require_results)
 parse_sourcemap_json :: proc(
 	a: ^arena.Arena,
 	json_text: string,
 	scratch_alloc: mem.Allocator,
+	reuse_scratch: ^arena.Arena = nil,
 ) -> (
 	sm: Source_Map,
 	ok: bool,
@@ -416,17 +418,25 @@ parse_sourcemap_json :: proc(
 	if a == nil || len(json_text) == 0 {
 		return {}, false
 	}
-	scratch: arena.Arena
-	if aerr := arena.init(&scratch, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 1 * mem.Megabyte,
-		commit_size  = 64 * mem.Kilobyte,
-	}); aerr != nil {
-		return {}, false
+	local_scratch: arena.Arena
+	scratch_ptr := reuse_scratch
+	if scratch_ptr == nil {
+		if aerr := arena.init(&local_scratch, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 1 * mem.Megabyte,
+			commit_size  = 64 * mem.Kilobyte,
+		}); aerr != nil {
+			return {}, false
+		}
+		scratch_ptr = &local_scratch
+	} else {
+		arena.reset(scratch_ptr)
 	}
-	defer arena.destroy(&scratch)
+	defer if reuse_scratch == nil {
+		arena.destroy(&local_scratch)
+	}
 
-	parsed := json.parse_string(&scratch, json_text, nil, json.Parse_Options{
+	parsed := json.parse_string(scratch_ptr, json_text, nil, json.Parse_Options{
 		allow_lone_surrogates = true,
 		max_depth             = 64,
 	})

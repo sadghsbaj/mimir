@@ -20,37 +20,48 @@ Ast_Span :: struct {
 	end:   u32,
 }
 
+// Execution scope tag distinguishing V8's `<static_initializer>` vs `<instance_members_initializer>`
+// ranges, which share the identical class-body span `{ ... }` in V8 precise coverage (P1-1).
+Ast_Site_Scope :: enum u8 {
+	Normal         = 0,
+	Class_Static   = 1,
+	Class_Instance = 2,
+}
+
 // Executable statement site extracted from an original JS/TS/JSX/TSX/Svelte/Astro AST.
 Ast_Stmt_Site :: struct {
-	span:       Ast_Span, // Tight fallback lookup span (never bleeds into nested function bodies)
-	probe_byte: u32,      // Primary executable UTF-8 byte offset
-	line:       u32,      // 1-based start line in original source
-	end_line:   u32,      // 1-based end line in original source
+	span:       Ast_Span,       // Tight fallback lookup span (never bleeds into nested function bodies)
+	probe_byte: u32,            // Primary executable UTF-8 byte offset
+	line:       u32,            // 1-based start line in original source
+	end_line:   u32,            // 1-based end line in original source
+	scope:      Ast_Site_Scope, // Disambiguates static vs instance class initializer statements
 }
 
 Ast_Branch_Kind :: enum u8 {
-	If            = 0,
-	Conditional   = 1,
-	Logical       = 2,
-	Switch        = 3,
-	Default_Param = 4,
+	If             = 0,
+	Conditional    = 1,
+	Logical        = 2,
+	Switch         = 3,
+	Default_Param  = 4,
+	Optional_Chain = 5,
 }
 
-// Single arm of a branch construct (e.g. `then`, `else`, implicit `else`, `case`, RHS of `&&`/`||`/`??`, default param).
+// Single arm of a branch construct (e.g. `then`, `else`, implicit `else`, `case`, RHS of `&&`/`||`/`??`, optional chain).
 Ast_Branch_Arm :: struct {
 	span:        Ast_Span, // Tight fallback lookup span inside this arm
 	probe_byte:  u32,      // Primary executable UTF-8 byte offset inside this arm
 	line:        u32,      // 1-based start line of this arm
-	is_implicit: bool,     // True for implicit `else` arm of `if (cond) { ... }` (hit iff parent_count > then_count)
+	is_implicit: bool,     // True for implicit `else` / nullish short-circuit arm (hit iff parent_count > arm0_count)
 	ignored:     bool,     // True if excluded by an inline ignore directive (excluded from both hit and total)
 }
 
 // Executable branch construct with 1+ arms extracted from the original AST.
 Ast_Branch_Site :: struct {
-	span:         Ast_Span, // Enclosing construct header span (e.g. `if (cond)`)
-	parent_probe: u32,      // Byte offset carrying parent execution count (used for implicit `else`)
-	line:         u32,      // 1-based line of the branch construct
+	span:         Ast_Span,       // Enclosing construct header span (e.g. `if (cond)`)
+	parent_probe: u32,            // Byte offset carrying parent execution count (used for implicit arms)
+	line:         u32,            // 1-based line of the branch construct
 	kind:         Ast_Branch_Kind,
+	scope:        Ast_Site_Scope, // Disambiguates static vs instance class initializer branches
 	arms:         []Ast_Branch_Arm,
 }
 
@@ -96,6 +107,7 @@ _MAX_AST_WALK_DEPTH :: u32(256)
 // Extracts exact executable statements, branches, functions, and inline ignore ranges
 // from `source_text` (supporting `.js`/`.mjs`/`.cjs`/`.jsx`/`.ts`/`.mts`/`.cts`/`.tsx`,
 // `.svelte` `<script>` + `<script module>`, and `.astro` frontmatter) into arena `a`.
+// Optional `reuse_parse_arena` avoids per-file VM arena mmap/munmap overhead on batch workloads.
 // Returns `(sites, false)` cleanly if parsing fails fatally so callers can fall back gracefully.
 @(require_results)
 extract_ast_cov_sites :: proc(
@@ -103,6 +115,7 @@ extract_ast_cov_sites :: proc(
 	source_text: string,
 	path: string,
 	scratch_alloc: mem.Allocator,
+	reuse_parse_arena: ^arena.Arena = nil,
 ) -> (
 	sites: Ast_Cov_Sites,
 	ok: bool,
@@ -141,15 +154,23 @@ extract_ast_cov_sites :: proc(
 		return {}, false
 	}
 
-	parse_arena: arena.Arena
-	if aerr := arena.init(&parse_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 4 * mem.Megabyte,
-		commit_size  = 128 * mem.Kilobyte,
-	}); aerr != nil {
-		return {}, false
+	local_parse_arena: arena.Arena
+	parse_arena := reuse_parse_arena
+	if parse_arena == nil {
+		if aerr := arena.init(&local_parse_arena, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 4 * mem.Megabyte,
+			commit_size  = 128 * mem.Kilobyte,
+		}); aerr != nil {
+			return {}, false
+		}
+		parse_arena = &local_parse_arena
+	} else {
+		arena.reset(parse_arena)
 	}
-	defer arena.destroy(&parse_arena)
+	defer if reuse_parse_arena == nil {
+		arena.destroy(&local_parse_arena)
+	}
 
 	progs, p_err := make([dynamic]^ast.Program, 0, 2, scratch_alloc)
 	if p_err != .None {
@@ -159,7 +180,7 @@ extract_ast_cov_sites :: proc(
 
 	#partial switch desc.extension {
 	case .Svelte:
-		sres := svelte.parse(&parse_arena, &sf, nil, svelte.Parse_Options{
+		sres := svelte.parse(parse_arena, &sf, nil, svelte.Parse_Options{
 			allow_async         = true,
 			loose               = true,
 			parse_scripts       = true,
@@ -184,7 +205,7 @@ extract_ast_cov_sites :: proc(
 		}
 
 	case .Astro:
-		ares := astro.parse(&parse_arena, &sf, nil, astro.Parse_Options{
+		ares := astro.parse(parse_arena, &sf, nil, astro.Parse_Options{
 			loose               = true,
 			parse_frontmatter   = true,
 			parse_expressions   = false,
@@ -200,7 +221,7 @@ extract_ast_cov_sites :: proc(
 		}
 
 	case:
-		pres := parser.parse(&parse_arena, &sf, nil, parser.Parse_Options{
+		pres := parser.parse(parse_arena, &sf, nil, parser.Parse_Options{
 			skip_module_record    = true,
 			skip_regex_validation = true,
 			recovery_mode         = .Fail_Fast,
@@ -366,10 +387,47 @@ orig_line_end_byte :: proc "contextless" (sites: ^Ast_Cov_Sites, line_0based: u3
 	return end
 }
 
+// Returns the UTF-16 code-unit length (excluding line break) of `line_0based` in `sites.source_text`.
+@(require_results)
+orig_line_u16_len :: proc "contextless" (sites: ^Ast_Cov_Sites, line_0based: u32) -> u32 {
+	if sites == nil || len(sites.line_starts) == 0 || int(line_0based) >= len(sites.line_starts) {
+		return 0
+	}
+	start := sites.line_starts[line_0based]
+	end := orig_line_end_byte(sites, line_0based)
+	if end <= start {
+		return 0
+	}
+	if sites.is_ascii {
+		return end - start
+	}
+	u16_len: u32 = 0
+	pos := int(start)
+	limit := int(end)
+	for pos < limit {
+		b := sites.source_text[pos]
+		if b < 0x80 {
+			u16_len += 1
+			pos += 1
+			continue
+		}
+		r, sz := utf8.decode_rune_in_string(sites.source_text[pos:limit])
+		if sz <= 0 {
+			pos += 1
+			u16_len += 1
+			continue
+		}
+		u16_len += 2 if r > 0xffff else 1
+		pos += sz
+	}
+	return u16_len
+}
+
 // Flattens possibly-overlapping `raw` intervals from a single script group into a strictly
-// sorted, disjoint, coalesced slice in O(R log R) time (narrower range overrides wider
-// enclosing range; duplicate identical spans keep max count).
-// Caller owns returned slice on `alloc`.
+// sorted, disjoint, coalesced slice in O(R log R) time.
+// P0-5: Always selects the narrowest active interval (`min(end - start)`, tie-breaking on lowest
+// `count` so coverage holes win over equal-width covering segments), handling non-nested partial
+// overlaps accurately. Caller owns returned slice on `alloc`.
 @(require_results)
 normalize_orig_cov_ranges :: proc(
 	raw: []Orig_Cov_Range,
@@ -409,8 +467,7 @@ normalize_orig_cov_ranges :: proc(
 		return out[:], true
 	}
 
-	// General O(R log R) range-tree stack sweep:
-	// Sort `start ASC, end DESC` (enclosing wider ranges pushed first, narrower inner ranges on top).
+	// General O(R log R) sweep with narrowest-active selection across arbitrary overlaps.
 	sorted, serr := make([dynamic]Orig_Cov_Range, 0, len(raw), alloc)
 	if serr != .None {
 		return nil, false
@@ -442,7 +499,9 @@ normalize_orig_cov_ranges :: proc(
 		return a.end > b.end
 	})
 
-	// Deduplicate identical `(start, end)` spans keeping max count (same script emitting 2 segments for 1 token).
+	// Deduplicate identical `(start, end)` spans keeping lowest count if a hole exists,
+	// or wait: identical `(start, end)` from 2 generated pieces mapping to the same original token
+	// keeps max count when executed on either path.
 	dedup_n := 1
 	for i in 1 ..< len(sorted) {
 		prev := &sorted[dedup_n - 1]
@@ -468,11 +527,11 @@ normalize_orig_cov_ranges :: proc(
 	}
 	u_pts := pts[:uniq_n]
 
-	stack, st_err := make([dynamic]Orig_Cov_Range, 0, 16, alloc)
-	if st_err != .None {
+	active, act_err := make([dynamic]Orig_Cov_Range, 0, 16, alloc)
+	if act_err != .None {
 		return nil, false
 	}
-	defer delete(stack)
+	defer delete(active)
 
 	out, oerr := make([dynamic]Orig_Cov_Range, 0, len(u_pts), alloc)
 	if oerr != .None {
@@ -486,19 +545,39 @@ normalize_orig_cov_ranges :: proc(
 		if seg_e <= seg_s {
 			continue
 		}
-		for len(stack) > 0 && stack[len(stack) - 1].end <= seg_s {
-			pop(&stack)
+		// Compact expired intervals in place (handles non-nested partial overlaps cleanly!).
+		w := 0
+		for r in active {
+			if r.end > seg_s {
+				active[w] = r
+				w += 1
+			}
 		}
+		resize(&active, w)
+
 		for cursor < len(rs) && rs[cursor].start <= seg_s {
 			if rs[cursor].end > seg_s {
-				_, _ = append(&stack, rs[cursor])
+				_, _ = append(&active, rs[cursor])
 			}
 			cursor += 1
 		}
-		if len(stack) == 0 {
+		if len(active) == 0 {
 			continue
 		}
-		cnt := stack[len(stack) - 1].count
+
+		// Pick the narrowest active interval (tie-breaking on lowest count to preserve holes!).
+		best := active[0]
+		best_len := best.end - best.start
+		for ai in 1 ..< len(active) {
+			cand := active[ai]
+			cand_len := cand.end - cand.start
+			if cand_len < best_len || (cand_len == best_len && cand.count < best.count) {
+				best = cand
+				best_len = cand_len
+			}
+		}
+
+		cnt := best.count
 		if len(out) > 0 && out[len(out) - 1].end == seg_s && out[len(out) - 1].count == cnt {
 			out[len(out) - 1].end = seg_e
 		} else {
@@ -596,6 +675,7 @@ _Ast_Extractor :: struct {
 	funcs:       [dynamic]Ast_Func_Site,
 	ign_ranges:  [dynamic]Ignore_Range,
 	point_igns:  [dynamic]_Point_Ignore,
+	cur_scope:   Ast_Site_Scope,
 	depth:       u32,
 }
 
@@ -823,14 +903,15 @@ _parse_comment_ignore_directive :: proc(raw: string) -> (kind: _Directive_Kind, 
 		return .None, 0
 	}
 
-	// `mimir-cov-ignore-*` single-token directives.
-	if _ascii_eq_ci(toks[0], "mimir-cov-ignore-next-line") {
+	// `mimir-cov-ignore-*` single-token directives (stripping trailing `:` / `,` / `;`).
+	kw0 := _strip_trailing_directive_punct(toks[0])
+	if _ascii_eq_ci(kw0, "mimir-cov-ignore-next-line") {
 		return .Next_Lines, 1
 	}
-	if _ascii_eq_ci(toks[0], "mimir-cov-ignore-start") {
+	if _ascii_eq_ci(kw0, "mimir-cov-ignore-start") {
 		return .Start, 0
 	}
-	if _ascii_eq_ci(toks[0], "mimir-cov-ignore-end") || _ascii_eq_ci(toks[0], "mimir-cov-ignore-stop") {
+	if _ascii_eq_ci(kw0, "mimir-cov-ignore-end") || _ascii_eq_ci(kw0, "mimir-cov-ignore-stop") {
 		return .Stop, 0
 	}
 
@@ -838,46 +919,68 @@ _parse_comment_ignore_directive :: proc(raw: string) -> (kind: _Directive_Kind, 
 		return .None, 0
 	}
 
-	// `v8 ignore ...` / `c8 ignore ...`
-	if _ascii_eq_ci(toks[0], "v8") || _ascii_eq_ci(toks[0], "c8") {
-		if _ascii_eq_ci(toks[2], "start") {
+	kw2 := _strip_trailing_directive_punct(toks[2])
+
+	// `v8 ignore ...` / `c8 ignore ...` (supports start/stop/end/next [N]/if/else/file).
+	if _ascii_eq_ci(kw0, "v8") || _ascii_eq_ci(kw0, "c8") {
+		if _ascii_eq_ci(kw2, "start") {
 			return .Start, 0
 		}
-		if _ascii_eq_ci(toks[2], "stop") || _ascii_eq_ci(toks[2], "end") {
+		if _ascii_eq_ci(kw2, "stop") || _ascii_eq_ci(kw2, "end") {
 			return .Stop, 0
 		}
-		if _ascii_eq_ci(toks[2], "next") {
+		if _ascii_eq_ci(kw2, "next") {
 			if ntoks >= 4 {
-				if n, ok := _parse_positive_u32(toks[3]); ok {
+				if n, ok := _parse_positive_u32(_strip_trailing_directive_punct(toks[3])); ok {
 					return .Next_Lines, n
 				}
 			}
 			return .Next_Node, 0
 		}
-		if _ascii_eq_ci(toks[2], "file") {
+		if _ascii_eq_ci(kw2, "if") {
+			return .Ignore_If, 0
+		}
+		if _ascii_eq_ci(kw2, "else") {
+			return .Ignore_Else, 0
+		}
+		if _ascii_eq_ci(kw2, "file") {
 			return .Ignore_File, 0
 		}
 		return .None, 0
 	}
 
 	// `istanbul ignore ...`
-	if _ascii_eq_ci(toks[0], "istanbul") {
-		if _ascii_eq_ci(toks[2], "next") {
+	if _ascii_eq_ci(kw0, "istanbul") {
+		if _ascii_eq_ci(kw2, "next") {
 			return .Next_Node, 0
 		}
-		if _ascii_eq_ci(toks[2], "if") {
+		if _ascii_eq_ci(kw2, "if") {
 			return .Ignore_If, 0
 		}
-		if _ascii_eq_ci(toks[2], "else") {
+		if _ascii_eq_ci(kw2, "else") {
 			return .Ignore_Else, 0
 		}
-		if _ascii_eq_ci(toks[2], "file") {
+		if _ascii_eq_ci(kw2, "file") {
 			return .Ignore_File, 0
 		}
 		return .None, 0
 	}
 
 	return .None, 0
+}
+
+@(private = "file", require_results)
+_strip_trailing_directive_punct :: proc "contextless" (s: string) -> string {
+	end := len(s)
+	for end > 0 {
+		ch := s[end - 1]
+		if ch == ':' || ch == ',' || ch == ';' {
+			end -= 1
+		} else {
+			break
+		}
+	}
+	return s[:end]
 }
 
 @(private = "file", require_results)
@@ -892,10 +995,13 @@ _skip_trivia_to_node_target :: proc "contextless" (
 	n := u32(len(text))
 	c_idx := comment_idx + 1
 
-	// Skip whitespace and adjacent comments.
+	// Skip whitespace and adjacent comments (advancing `c_idx` past any already-passed comments).
 	for pos < n {
 		for pos < n && _is_ascii_ws(text[pos]) {
 			pos += 1
+		}
+		for c_idx < len(comments) && comments[c_idx].span.end <= pos {
+			c_idx += 1
 		}
 		if c_idx < len(comments) && comments[c_idx].span.start == pos {
 			pos = comments[c_idx].span.end
@@ -909,14 +1015,19 @@ _skip_trivia_to_node_target :: proc "contextless" (
 		return pos
 	}
 
-	// Allow `/* v8 ignore next */ else { ... }`, `a /* v8 ignore next */ || b`, etc.
+	// Allow `/* v8 ignore next */ else { ... }`, `/* v8 ignore next */ finally { ... }`,
+	// `a /* v8 ignore next */ || b`, `a /* v8 ignore next */ ?.b`, etc.
 	advanced := false
 	if _match_keyword_at(text, pos, "else") {
 		pos += 4
 		advanced = true
+	} else if _match_keyword_at(text, pos, "finally") {
+		pos += 7
+		advanced = true
 	} else if pos + 1 < n && ((text[pos] == '&' && text[pos + 1] == '&') ||
 	                          (text[pos] == '|' && text[pos + 1] == '|') ||
-	                          (text[pos] == '?' && text[pos + 1] == '?')) {
+	                          (text[pos] == '?' && text[pos + 1] == '?') ||
+	                          (text[pos] == '?' && text[pos + 1] == '.')) {
 		pos += 2
 		advanced = true
 	} else if text[pos] == '?' || text[pos] == ':' {
@@ -928,6 +1039,9 @@ _skip_trivia_to_node_target :: proc "contextless" (
 		for pos < n {
 			for pos < n && _is_ascii_ws(text[pos]) {
 				pos += 1
+			}
+			for c_idx < len(comments) && comments[c_idx].span.end <= pos {
+				c_idx += 1
 			}
 			if c_idx < len(comments) && comments[c_idx].span.start == pos {
 				pos = comments[c_idx].span.end
@@ -1086,7 +1200,29 @@ _emit_stmt :: proc(ext: ^_Ast_Extractor, probe_span: Ast_Span, probe_byte: u32, 
 		probe_byte = probe_byte,
 		line       = _line_1based(ext, full_span.start),
 		end_line   = _span_end_line_1based(ext, full_span),
+		scope      = ext.cur_scope,
 	})
+}
+
+@(private = "file")
+_emit_branch :: proc(
+	ext: ^_Ast_Extractor,
+	span: Ast_Span,
+	parent_probe: u32,
+	line: u32,
+	kind: Ast_Branch_Kind,
+	arms: []Ast_Branch_Arm,
+) {
+	if cloned_arms, cerr := arena.alloc_slice_clone(ext.out_arena, arms); cerr == nil {
+		_, _ = append(&ext.branches, Ast_Branch_Site{
+			span         = span,
+			parent_probe = parent_probe,
+			line         = line,
+			kind         = kind,
+			scope        = ext.cur_scope,
+			arms         = cloned_arms,
+		})
+	}
 }
 
 @(private = "file")
@@ -1255,15 +1391,7 @@ _walk_stmt :: proc(ext: ^_Ast_Extractor, stmt: ast.Stmt) {
 
 		if !arm0.ignored || !arm1.ignored {
 			arms_buf := [2]Ast_Branch_Arm{arm0, arm1}
-			if cloned_arms, cerr := arena.alloc_slice_clone(ext.out_arena, arms_buf[:]); cerr == nil {
-				_, _ = append(&ext.branches, Ast_Branch_Site{
-					span         = hdr_span,
-					parent_probe = parent_pb,
-					line         = _line_1based(ext, n.span.start),
-					kind         = .If,
-					arms         = cloned_arms,
-				})
-			}
+			_emit_branch(ext, hdr_span, parent_pb, _line_1based(ext, n.span.start), .If, arms_buf[:])
 		}
 
 		if !cons_ignored {
@@ -1313,15 +1441,7 @@ _walk_stmt :: proc(ext: ^_Ast_Extractor, stmt: ast.Stmt) {
 					}
 				}
 				if any_active && len(arms_dyn) > 0 {
-					if cloned_arms, cerr := arena.alloc_slice_clone(ext.out_arena, arms_dyn[:]); cerr == nil {
-						_, _ = append(&ext.branches, Ast_Branch_Site{
-							span         = hdr_span,
-							parent_probe = parent_pb,
-							line         = _line_1based(ext, n.span.start),
-							kind         = .Switch,
-							arms         = cloned_arms,
-						})
-					}
+					_emit_branch(ext, hdr_span, parent_pb, _line_1based(ext, n.span.start), .Switch, arms_dyn[:])
 				}
 			}
 		}
@@ -1437,15 +1557,15 @@ _walk_stmt :: proc(ext: ^_Ast_Extractor, stmt: ast.Stmt) {
 		if n.block != nil {
 			_walk_stmt(ext, n.block)
 		}
-		if n.handler != nil {
+		if n.handler != nil && !_is_node_ignored(ext, n.handler.span.start) {
 			if n.handler.param != nil {
 				_walk_binding_pattern(ext, n.handler.param.pattern)
 			}
-			if n.handler.body != nil {
+			if n.handler.body != nil && !_is_node_ignored(ext, n.handler.body.span.start) {
 				_walk_stmt(ext, n.handler.body)
 			}
 		}
-		if n.finalizer != nil {
+		if n.finalizer != nil && !_is_node_ignored(ext, n.finalizer.span.start) {
 			_walk_stmt(ext, n.finalizer)
 		}
 
@@ -1589,7 +1709,11 @@ _extract_function_node :: proc(
 		end_line   = _span_end_line_1based(ext, decl_span),
 	})
 
-	_walk_formal_params(ext, fn.params, pb)
+	prev_scope := ext.cur_scope
+	ext.cur_scope = .Normal
+	defer ext.cur_scope = prev_scope
+
+	_walk_formal_params(ext, fn.params)
 	for s in fn.body.statements {
 		_walk_stmt(ext, s)
 	}
@@ -1614,6 +1738,7 @@ _extract_arrow_function :: proc(
 	body_sp := ast.arrow_body_span(arrow.body)
 	pb: u32
 	ps: Ast_Span
+	is_curried_fn := false
 
 	switch b in arrow.body {
 	case ^ast.Function_Body:
@@ -1623,6 +1748,7 @@ _extract_arrow_function :: proc(
 		_, is_nested_arrow := inner.(^ast.Arrow_Function_Expr)
 		_, is_nested_fn := inner.(^ast.Function_Node)
 		if is_nested_arrow || is_nested_fn {
+			is_curried_fn = true
 			pb = arrow.span.start
 			ps = Ast_Span{arrow.span.start, max(body_sp.start, arrow.span.start + 1)}
 		} else {
@@ -1641,7 +1767,11 @@ _extract_arrow_function :: proc(
 		end_line   = _span_end_line_1based(ext, arrow.span),
 	})
 
-	_walk_formal_params(ext, arrow.params, pb)
+	prev_scope := ext.cur_scope
+	ext.cur_scope = .Normal
+	defer ext.cur_scope = prev_scope
+
+	_walk_formal_params(ext, arrow.params)
 
 	switch b in arrow.body {
 	case ^ast.Function_Body:
@@ -1653,8 +1783,13 @@ _extract_arrow_function :: proc(
 	case ast.Expr:
 		if b != nil {
 			expr_sp := ast.expr_span(b)
-			epb, eps := _expr_probe_avoiding_fn_body(expr_sp, b)
-			_emit_stmt(ext, eps, epb, expr_sp)
+			if is_curried_fn {
+				// P1-2: Probe outer curried arrow span (before inner uncalled arrow range starts!).
+				_emit_stmt(ext, ps, pb, expr_sp)
+			} else {
+				epb, eps := _expr_probe_avoiding_fn_body(expr_sp, b)
+				_emit_stmt(ext, eps, epb, expr_sp)
+			}
 			_walk_expr(ext, b, "")
 		}
 	}
@@ -1722,8 +1857,11 @@ _extract_class_node :: proc(ext: ^_Ast_Extractor, cls: ^ast.Class_Node) {
 			if m.value != nil {
 				fname := _property_key_name(m.key)
 				pb, ps := _expr_probe_avoiding_fn_body(m.span, m.value)
+				prev_scope := ext.cur_scope
+				ext.cur_scope = .Class_Static if (.Static in m.flags) else .Class_Instance
 				_emit_stmt(ext, ps, pb, m.span)
 				_walk_expr(ext, m.value, fname)
+				ext.cur_scope = prev_scope
 			}
 
 		case ^ast.Accessor_Property:
@@ -1746,17 +1884,23 @@ _extract_class_node :: proc(ext: ^_Ast_Extractor, cls: ^ast.Class_Node) {
 			if m.value != nil {
 				fname := _property_key_name(m.key)
 				pb, ps := _expr_probe_avoiding_fn_body(m.span, m.value)
+				prev_scope := ext.cur_scope
+				ext.cur_scope = .Class_Static if (.Static in m.flags) else .Class_Instance
 				_emit_stmt(ext, ps, pb, m.span)
 				_walk_expr(ext, m.value, fname)
+				ext.cur_scope = prev_scope
 			}
 
 		case ^ast.Static_Block:
 			if m == nil || _is_node_ignored(ext, m.span.start) {
 				continue
 			}
+			prev_scope := ext.cur_scope
+			ext.cur_scope = .Class_Static
 			for s in m.body {
 				_walk_stmt(ext, s)
 			}
+			ext.cur_scope = prev_scope
 
 		case ^ast.Ts_Index_Signature:
 			continue
@@ -1765,7 +1909,7 @@ _extract_class_node :: proc(ext: ^_Ast_Extractor, cls: ^ast.Class_Node) {
 }
 
 @(private = "file")
-_walk_formal_params :: proc(ext: ^_Ast_Extractor, params: ^ast.Formal_Parameters, parent_probe: u32) {
+_walk_formal_params :: proc(ext: ^_Ast_Extractor, params: ^ast.Formal_Parameters) {
 	if params == nil {
 		return
 	}
@@ -1776,23 +1920,12 @@ _walk_formal_params :: proc(ext: ^_Ast_Extractor, params: ^ast.Formal_Parameters
 			}
 		}
 		_walk_binding_pattern(ext, p.pattern)
+		// P0-3: Native V8 Ignition does not emit block coverage counters for JS default parameter
+		// initializers; do not emit phantom Default_Param branches, while still walking `p.initializer`
+		// so nested V8-tracked branches/functions inside defaults (e.g. `a = x || y`, `cb = () => 1`) are tracked.
 		if p.initializer != nil {
 			init_sp := ast.expr_span(p.initializer)
 			if sp.is_valid(init_sp) && !_is_node_ignored(ext, p.span.start) && !_is_node_ignored(ext, init_sp.start) {
-				arm := [1]Ast_Branch_Arm{{
-					span       = Ast_Span{init_sp.start, init_sp.end},
-					probe_byte = init_sp.start,
-					line       = _line_1based(ext, init_sp.start),
-				}}
-				if cloned, cerr := arena.alloc_slice_clone(ext.out_arena, arm[:]); cerr == nil {
-					_, _ = append(&ext.branches, Ast_Branch_Site{
-						span         = Ast_Span{p.span.start, p.span.end},
-						parent_probe = parent_probe,
-						line         = _line_1based(ext, init_sp.start),
-						kind         = .Default_Param,
-						arms         = cloned,
-					})
-				}
 				_walk_expr(ext, p.initializer, _binding_ident_name(p.pattern))
 			}
 		}
@@ -1852,23 +1985,10 @@ _walk_binding_pattern :: proc(ext: ^_Ast_Extractor, pat: ast.Binding_Pattern) {
 			return
 		}
 		_walk_binding_pattern(ext, p.left)
+		// P0-3: Do not emit phantom Default_Param branches for destructuring defaults; still walk `p.right`.
 		if p.right != nil {
 			rsp := ast.expr_span(p.right)
 			if sp.is_valid(rsp) && !_is_node_ignored(ext, p.span.start) && !_is_node_ignored(ext, rsp.start) {
-				arm := [1]Ast_Branch_Arm{{
-					span       = Ast_Span{rsp.start, rsp.end},
-					probe_byte = rsp.start,
-					line       = _line_1based(ext, rsp.start),
-				}}
-				if cloned, cerr := arena.alloc_slice_clone(ext.out_arena, arm[:]); cerr == nil {
-					_, _ = append(&ext.branches, Ast_Branch_Site{
-						span         = Ast_Span{p.span.start, p.span.end},
-						parent_probe = p.span.start,
-						line         = _line_1based(ext, rsp.start),
-						kind         = .Default_Param,
-						arms         = cloned,
-					})
-				}
 				_walk_expr(ext, p.right, _binding_ident_name(p.left))
 			}
 		}
@@ -2084,16 +2204,15 @@ _walk_expr :: proc(ext: ^_Ast_Extractor, expr: ast.Expr, inferred_name: string) 
 					ignored    = alt_ign,
 				},
 			}
-			if cloned, cerr := arena.alloc_slice_clone(ext.out_arena, arms[:]); cerr == nil {
-				test_sp := ast.expr_span(n.test)
-				_, _ = append(&ext.branches, Ast_Branch_Site{
-					span         = Ast_Span{n.span.start, n.span.end},
-					parent_probe = test_sp.start if sp.is_valid(test_sp) else n.span.start,
-					line         = _line_1based(ext, n.span.start),
-					kind         = .Conditional,
-					arms         = cloned,
-				})
-			}
+			test_sp := ast.expr_span(n.test)
+			_emit_branch(
+				ext,
+				Ast_Span{n.span.start, n.span.end},
+				test_sp.start if sp.is_valid(test_sp) else n.span.start,
+				_line_1based(ext, n.span.start),
+				.Conditional,
+				arms[:],
+			)
 		}
 
 		if !cons_ign {
@@ -2140,15 +2259,14 @@ _walk_expr :: proc(ext: ^_Ast_Extractor, expr: ast.Expr, inferred_name: string) 
 		}
 
 		if any_active && len(arms_dyn) > 0 {
-			if cloned, cerr := arena.alloc_slice_clone(ext.out_arena, arms_dyn[:]); cerr == nil {
-				_, _ = append(&ext.branches, Ast_Branch_Site{
-					span         = Ast_Span{n.span.start, n.span.end},
-					parent_probe = arms_dyn[0].probe_byte,
-					line         = _line_1based(ext, n.span.start),
-					kind         = .Logical,
-					arms         = cloned,
-				})
-			}
+			_emit_branch(
+				ext,
+				Ast_Span{n.span.start, n.span.end},
+				arms_dyn[0].probe_byte,
+				_line_1based(ext, n.span.start),
+				.Logical,
+				arms_dyn[:],
+			)
 		}
 
 		for op_expr, i in operands {
@@ -2234,17 +2352,33 @@ _walk_expr :: proc(ext: ^_Ast_Extractor, expr: ast.Expr, inferred_name: string) 
 	case ^ast.Computed_Member_Expr:
 		if n != nil {
 			_walk_expr(ext, n.object, "")
+			if n.optional {
+				expr_sp := ast.expr_span(n.expression)
+				tail_start := _optional_chain_tail_start(ext.source_text, ast.expr_span(n.object).end, n.span.end)
+				tail_probe := expr_sp.start if sp.is_valid(expr_sp) else tail_start
+				_emit_optional_chain_branch(ext, n.span, n.object, tail_start, tail_probe)
+			}
 			_walk_expr(ext, n.expression, "")
 		}
 
 	case ^ast.Static_Member_Expr:
 		if n != nil {
 			_walk_expr(ext, n.object, "")
+			if n.optional {
+				tail_start := _optional_chain_tail_start(ext.source_text, ast.expr_span(n.object).end, n.span.end)
+				tail_probe := n.property.span.start if sp.is_valid(n.property.span) else tail_start
+				_emit_optional_chain_branch(ext, n.span, n.object, tail_start, tail_probe)
+			}
 		}
 
 	case ^ast.Private_Field_Expr:
 		if n != nil {
 			_walk_expr(ext, n.object, "")
+			if n.optional {
+				tail_start := _optional_chain_tail_start(ext.source_text, ast.expr_span(n.object).end, n.span.end)
+				tail_probe := n.field.span.start if (n.field != nil && sp.is_valid(n.field.span)) else tail_start
+				_emit_optional_chain_branch(ext, n.span, n.object, tail_start, tail_probe)
+			}
 		}
 
 	case ^ast.Call_Expr:
@@ -2252,6 +2386,10 @@ _walk_expr :: proc(ext: ^_Ast_Extractor, expr: ast.Expr, inferred_name: string) 
 			return
 		}
 		_walk_expr(ext, n.callee, "")
+		if n.optional {
+			tail_start := _optional_chain_tail_start(ext.source_text, ast.expr_span(n.callee).end, n.span.end)
+			_emit_optional_chain_branch(ext, n.span, n.callee, tail_start, tail_start)
+		}
 		for arg in n.arguments {
 			if spread, is_sp := arg.(^ast.Spread_Element); is_sp {
 				if spread != nil {
@@ -2459,6 +2597,90 @@ _collect_logical_chain :: proc(e: ast.Expr, op: syntax.Logical_Op, out: ^[dynami
 	_, _ = append(out, e)
 }
 
+// P1-3: Locates the `?.` start offset between `base_end` and `outer_end` for an optional chain link.
+@(private = "file", require_results)
+_optional_chain_tail_start :: proc "contextless" (text: string, base_end, outer_end: u32) -> u32 {
+	pos := base_end
+	limit := min(outer_end, u32(len(text)))
+	for pos < limit && _is_ascii_ws(text[pos]) {
+		pos += 1
+	}
+	return min(pos, limit)
+}
+
+// P1-3: Resolves the probe byte carrying the execution count reaching `base` in an optional chain.
+// For chained `a?.b?.c`, probing `b` (the prior link's tail) ensures `?.c` only counts hits when
+// `a?.b` actually evaluated rather than short-circuiting earlier at `a`!
+@(private = "file", require_results)
+_optional_chain_base_probe :: proc "contextless" (text: string, base: ast.Expr) -> (probe_byte: u32, probe_span: Ast_Span) {
+	inner := ast.expr_without_parens(base)
+	#partial switch b in inner {
+	case ^ast.Static_Member_Expr:
+		if b != nil && sp.is_valid(b.property.span) {
+			return b.property.span.start, Ast_Span{b.property.span.start, b.property.span.end}
+		}
+	case ^ast.Computed_Member_Expr:
+		if b != nil {
+			esp := ast.expr_span(b.expression)
+			if sp.is_valid(esp) {
+				return esp.start, Ast_Span{esp.start, esp.end}
+			}
+		}
+	case ^ast.Private_Field_Expr:
+		if b != nil && b.field != nil && sp.is_valid(b.field.span) {
+			return b.field.span.start, Ast_Span{b.field.span.start, b.field.span.end}
+		}
+	case ^ast.Call_Expr:
+		if b != nil && b.optional {
+			ts := _optional_chain_tail_start(text, ast.expr_span(b.callee).end, b.span.end)
+			return ts, Ast_Span{ts, b.span.end}
+		}
+	}
+	bsp := ast.expr_span(base)
+	if !sp.is_valid(bsp) {
+		return 0, {}
+	}
+	return bsp.start, Ast_Span{bsp.start, bsp.end}
+}
+
+// P1-3: Emits a 2-arm `.Optional_Chain` branch site (evaluated tail arm + implicit nullish short-circuit arm).
+@(private = "file")
+_emit_optional_chain_branch :: proc(
+	ext: ^_Ast_Extractor,
+	outer_span: sp.Span,
+	base: ast.Expr,
+	tail_start: u32,
+	tail_probe: u32,
+) {
+	if !sp.is_valid(outer_span) || tail_start >= outer_span.end {
+		return
+	}
+	parent_pb, parent_sp := _optional_chain_base_probe(ext.source_text, base)
+	tail_sp := Ast_Span{start = tail_start, end = outer_span.end}
+	tail_ign := _is_node_ignored(ext, tail_start) || _is_node_ignored(ext, tail_probe)
+	nullish_ign := _has_point_ignore(ext, outer_span.start, .Ignore_Else)
+
+	if tail_ign && nullish_ign {
+		return
+	}
+	arms := [2]Ast_Branch_Arm{
+		{
+			span       = tail_sp,
+			probe_byte = tail_probe,
+			line       = _line_1based(ext, tail_start),
+			ignored    = tail_ign,
+		},
+		{
+			span        = parent_sp,
+			probe_byte  = parent_pb,
+			line        = _line_1based(ext, tail_start),
+			is_implicit = true,
+			ignored     = nullish_ign,
+		},
+	}
+	_emit_branch(ext, parent_sp, parent_pb, _line_1based(ext, tail_start), .Optional_Chain, arms[:])
+}
+
 // =============================================================================
 // Representative Probe-Point Helpers
 // =============================================================================
@@ -2606,6 +2828,10 @@ _stmt_arm_probe :: proc "contextless" (stmt: ast.Stmt) -> (probe_byte: u32, prob
 		case ^ast.Expr_Stmt:
 			if n != nil {
 				return _expr_stmt_probe(n)
+			}
+		case ^ast.Return_Stmt:
+			if n != nil && n.argument != nil {
+				return _expr_probe_avoiding_fn_body(n.span, n.argument)
 			}
 		}
 		s := ast.stmt_span(cur)
