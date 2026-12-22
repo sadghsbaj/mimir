@@ -2198,7 +2198,10 @@ _build_resolve_map_and_dict :: proc(
 
 	direct_imports, _ := make(map[binder.File_Id]struct{}, 16, allocator)
 	defer delete(direct_imports)
+	direct_import_order, _ := make([dynamic]binder.File_Id, 0, 16, allocator)
+	defer delete(direct_import_order)
 	direct_imports[target_fid] = {}
+	_, _ = append(&direct_import_order, target_fid)
 
 	spec_buf, _ := make([dynamic]string, 0, 16, allocator)
 	defer delete(spec_buf)
@@ -2246,7 +2249,10 @@ _build_resolve_map_and_dict :: proc(
 				target_file = target_copy,
 			})
 			if meta.file_id == target_fid {
-				direct_imports[to_fid] = {}
+				if _, seen_di := direct_imports[to_fid]; !seen_di {
+					direct_imports[to_fid] = {}
+					_, _ = append(&direct_import_order, to_fid)
+				}
 			}
 		}
 	}
@@ -2254,7 +2260,9 @@ _build_resolve_map_and_dict :: proc(
 	seen_json, _ := make(map[string]struct{}, 8, allocator)
 	defer delete(seen_json)
 
-	for fid in direct_imports {
+	// Iterate in deterministic insertion order (target file first, then direct imports in AST order)
+	// so `--seed` reproducibility never depends on randomized map iteration order!
+	for fid in direct_import_order {
 		if int(fid) >= len(prog.files) {
 			continue
 		}

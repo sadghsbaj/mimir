@@ -1313,7 +1313,16 @@ _mutate_string :: proc(
 	case 1:
 		if dict != nil && len(dict.strings) > 0 {
 			tok := dict.strings[rng_index(rng, len(dict.strings))]
-			pos := rng_index(rng, len(cur) + 1)
+			// Favor boundary concatenation (append/prepend) half the time for protocol/prefix parsers.
+			pos: int
+			switch rng_index(rng, 4) {
+			case 0:
+				pos = len(cur)
+			case 1:
+				pos = 0
+			case:
+				pos = rng_index(rng, len(cur) + 1)
+			}
 			buf, err := make([dynamic]u8, 0, len(cur) + len(tok), allocator)
 			if err == .None {
 				_, _ = append(&buf, cur[:pos])
