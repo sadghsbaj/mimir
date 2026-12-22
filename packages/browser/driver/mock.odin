@@ -1,0 +1,392 @@
+#+vet explicit-allocators
+package browser_driver
+
+import "core:encoding/base64"
+import "core:mem"
+import "core:os"
+import "core:strings"
+import "core:sync"
+import "core:time"
+import cdp "mimir_browser:cdp"
+
+Mock_Rule :: struct {
+	url_pattern:  string,
+	method:       string,
+	content_type: string,
+	body:         string,
+	body_json:    string,
+	body_file:    string,
+	fail_reason:  string,
+	headers:      [][2]string,
+	status:       int,
+	delay_ms:     int,
+	times:        int,
+	hit_count:    int,
+}
+
+Mock_State :: struct {
+	mu:           sync.Mutex,
+	rules:        [dynamic]Mock_Rule,
+	fetch_active: bool,
+	session_id:   string,
+	allocator:    mem.Allocator,
+}
+
+// Wildcard glob matcher (`*` matches any sequence, `?` matches any single byte).
+@(require_results)
+glob_match :: proc "contextless" (pattern, text: string) -> bool {
+	pi, ti := 0, 0
+	star_pi, star_ti := -1, 0
+	for ti < len(text) {
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+			pi += 1
+			ti += 1
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			star_pi = pi
+			star_ti = ti
+			pi += 1
+		} else if star_pi >= 0 {
+			pi = star_pi + 1
+			star_ti += 1
+			ti = star_ti
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi += 1
+	}
+	return pi == len(pattern)
+}
+
+@(require_results)
+mock_match_rule :: proc(rule: ^Mock_Rule, url: string, method: string) -> bool {
+	if rule == nil {
+		return false
+	}
+	if rule.times > 0 && rule.hit_count >= rule.times {
+		return false
+	}
+	if len(rule.method) > 0 && !strings.equal_fold(rule.method, method) {
+		return false
+	}
+	if len(rule.url_pattern) == 0 || rule.url_pattern == "*" {
+		return true
+	}
+	if strings.index_byte(rule.url_pattern, '*') >= 0 || strings.index_byte(rule.url_pattern, '?') >= 0 {
+		return glob_match(rule.url_pattern, url)
+	}
+	return url == rule.url_pattern || strings.contains(url, rule.url_pattern)
+}
+
+@(private = "file")
+clone_mock_rule :: proc(src: Mock_Rule, allocator: mem.Allocator) -> (Mock_Rule, bool) {
+	r := Mock_Rule{
+		status    = src.status if src.status > 0 else 200,
+		delay_ms  = src.delay_ms,
+		times     = src.times,
+		hit_count = src.hit_count,
+	}
+	r.url_pattern, _ = strings.clone(src.url_pattern, allocator)
+	r.method, _ = strings.clone(src.method, allocator)
+	r.content_type, _ = strings.clone(src.content_type, allocator)
+	r.body, _ = strings.clone(src.body, allocator)
+	r.body_json, _ = strings.clone(src.body_json, allocator)
+	r.body_file, _ = strings.clone(src.body_file, allocator)
+	r.fail_reason, _ = strings.clone(src.fail_reason, allocator)
+	if len(src.headers) > 0 {
+		hdrs, err := make([][2]string, len(src.headers), allocator)
+		if err != .None {
+			destroy_mock_rule(&r, allocator)
+			return {}, false
+		}
+		for h, i in src.headers {
+			hdrs[i][0], _ = strings.clone(h[0], allocator)
+			hdrs[i][1], _ = strings.clone(h[1], allocator)
+		}
+		r.headers = hdrs
+	}
+	return r, true
+}
+
+@(private = "file")
+destroy_mock_rule :: proc(r: ^Mock_Rule, allocator: mem.Allocator) {
+	delete(r.url_pattern, allocator)
+	delete(r.method, allocator)
+	delete(r.content_type, allocator)
+	delete(r.body, allocator)
+	delete(r.body_json, allocator)
+	delete(r.body_file, allocator)
+	delete(r.fail_reason, allocator)
+	for h in r.headers {
+		delete(h[0], allocator)
+		delete(h[1], allocator)
+	}
+	delete(r.headers, allocator)
+	r^ = {}
+}
+
+// Executed on CDP client's dedicated async dispatch worker thread (NEVER blocks reader/main thread).
+@(private = "file")
+fetch_paused_callback :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Event, user_data: rawptr) {
+	st := (^Mock_State)(user_data)
+	if st == nil || ev == nil {
+		return
+	}
+
+	matched := false
+	rule_copy: Mock_Rule
+	alloc := st.allocator
+
+	sync.mutex_lock(&st.mu)
+	if ev.session_id == st.session_id {
+		for &rule in st.rules {
+			if mock_match_rule(&rule, ev.url, ev.method) {
+				rule.hit_count += 1
+				rule_copy, matched = clone_mock_rule(rule, alloc)
+				break
+			}
+		}
+	}
+	sync.mutex_unlock(&st.mu)
+
+	if !matched {
+		w: cdp.JSON_Writer
+		if cdp.jw_init(&w, 128, alloc) == .None {
+			defer cdp.jw_destroy(&w)
+			cdp.jw_begin_object(&w)
+			cdp.jw_kv_string(&w, "requestId", ev.request_id)
+			cdp.jw_end_object(&w)
+			_ = cdp.send_fire_and_forget(client, ev.session_id, "Fetch.continueRequest", cdp.jw_string(&w))
+		}
+		return
+	}
+	defer destroy_mock_rule(&rule_copy, alloc)
+
+	if rule_copy.delay_ms > 0 {
+		time.sleep(time.Duration(rule_copy.delay_ms) * time.Millisecond)
+	}
+
+	if len(rule_copy.fail_reason) > 0 {
+		w: cdp.JSON_Writer
+		if cdp.jw_init(&w, 160, alloc) == .None {
+			defer cdp.jw_destroy(&w)
+			cdp.jw_begin_object(&w)
+			cdp.jw_kv_string(&w, "requestId", ev.request_id)
+			cdp.jw_kv_string(&w, "errorReason", rule_copy.fail_reason)
+			cdp.jw_end_object(&w)
+			_ = cdp.send_fire_and_forget(client, ev.session_id, "Fetch.failRequest", cdp.jw_string(&w))
+		}
+		return
+	}
+
+	// Build response body bytes (body_json > body > body_file).
+	body_bytes: []u8
+	owns_body := false
+	content_type := rule_copy.content_type
+	if len(rule_copy.body_json) > 0 {
+		body_bytes = transmute([]u8)rule_copy.body_json
+		if len(content_type) == 0 {
+			content_type = "application/json"
+		}
+	} else if len(rule_copy.body) > 0 {
+		body_bytes = transmute([]u8)rule_copy.body
+		if len(content_type) == 0 {
+			content_type = "text/plain; charset=utf-8"
+		}
+	} else if len(rule_copy.body_file) > 0 {
+		if data, rerr := os.read_entire_file(rule_copy.body_file, alloc); rerr == nil {
+			body_bytes = data
+			owns_body = true
+		}
+		if len(content_type) == 0 {
+			content_type = "application/octet-stream"
+		}
+	}
+	defer if owns_body {
+		delete(body_bytes, alloc)
+	}
+
+	body_b64 := ""
+	if len(body_bytes) > 0 {
+		body_b64, _ = base64.encode(body_bytes, allocator = alloc)
+	}
+	defer if len(body_b64) > 0 {
+		delete(body_b64, alloc)
+	}
+
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 256 + len(body_b64), alloc) != .None {
+		return
+	}
+	defer cdp.jw_destroy(&w)
+
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "requestId", ev.request_id)
+	cdp.jw_kv_int(&w, "responseCode", i64(rule_copy.status))
+	cdp.jw_key(&w, "responseHeaders")
+	cdp.jw_begin_array(&w)
+	has_ct := false
+	for h in rule_copy.headers {
+		if strings.equal_fold(h[0], "content-type") {
+			has_ct = true
+		}
+		cdp.jw_begin_object(&w)
+		cdp.jw_kv_string(&w, "name", h[0])
+		cdp.jw_kv_string(&w, "value", h[1])
+		cdp.jw_end_object(&w)
+	}
+	if !has_ct && len(content_type) > 0 {
+		cdp.jw_begin_object(&w)
+		cdp.jw_kv_string(&w, "name", "content-type")
+		cdp.jw_kv_string(&w, "value", content_type)
+		cdp.jw_end_object(&w)
+	}
+	cdp.jw_end_array(&w)
+	if len(body_b64) > 0 {
+		cdp.jw_kv_string(&w, "body", body_b64)
+	}
+	cdp.jw_end_object(&w)
+
+	_ = cdp.send_fire_and_forget(client, ev.session_id, "Fetch.fulfillRequest", cdp.jw_string(&w))
+}
+
+mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
+	if s == nil {
+		return .Invalid_Argument
+	}
+
+	resolved_rule := rule
+	confined_file := ""
+	if len(rule.body_file) > 0 {
+		p, perr := confine_path_to_workspace(s.workspace_root, rule.body_file, s.allocator)
+		if perr != .None {
+			return perr
+		}
+		confined_file = p
+		resolved_rule.body_file = confined_file
+	}
+	defer if len(confined_file) > 0 {
+		delete(confined_file, s.allocator)
+	}
+
+	if s.mock_state == nil {
+		st, err := new(Mock_State, s.allocator)
+		if err != .None {
+			return .Alloc_Failed
+		}
+		rules, rerr := make([dynamic]Mock_Rule, 0, 8, s.allocator)
+		if rerr != .None {
+			free(st, s.allocator)
+			return .Alloc_Failed
+		}
+		sid_c, _ := strings.clone(s.session_id, s.allocator)
+		st.rules = rules
+		st.session_id = sid_c
+		st.allocator = s.allocator
+		s.mock_state = st
+	}
+
+	cloned, ok := clone_mock_rule(resolved_rule, s.allocator)
+	if !ok {
+		return .Alloc_Failed
+	}
+
+	need_enable := false
+	sync.mutex_lock(&s.mock_state.mu)
+	_, app_err := append(&s.mock_state.rules, cloned)
+	if app_err != .None {
+		sync.mutex_unlock(&s.mock_state.mu)
+		destroy_mock_rule(&cloned, s.allocator)
+		return .Alloc_Failed
+	}
+	if !s.mock_state.fetch_active {
+		s.mock_state.fetch_active = true
+		need_enable = true
+	}
+	sync.mutex_unlock(&s.mock_state.mu)
+
+	if need_enable {
+		cdp.set_fetch_handler(s.cdp, fetch_paused_callback, s.mock_state)
+		res, cerr := cdp.call(
+			s.cdp,
+			s.session_id,
+			"Fetch.enable",
+			`{"patterns":[{"urlPattern":"*"}]}`,
+			5000,
+			s.allocator,
+		)
+		defer cdp.call_result_destroy(&res)
+		if cerr != .None || !res.ok {
+			set_session_error(s, res.remote_error_msg)
+			return .CDP_Failed
+		}
+	}
+	return .None
+}
+
+mock_clear :: proc(s: ^Session, url_pattern: string = "") -> Driver_Error {
+	if s == nil || s.mock_state == nil {
+		return .None
+	}
+	need_disable := false
+	sync.mutex_lock(&s.mock_state.mu)
+	if len(url_pattern) == 0 {
+		for &r in s.mock_state.rules {
+			destroy_mock_rule(&r, s.mock_state.allocator)
+		}
+		clear(&s.mock_state.rules)
+	} else {
+		i := 0
+		for i < len(s.mock_state.rules) {
+			if s.mock_state.rules[i].url_pattern == url_pattern {
+				destroy_mock_rule(&s.mock_state.rules[i], s.mock_state.allocator)
+				ordered_remove(&s.mock_state.rules, i)
+			} else {
+				i += 1
+			}
+		}
+	}
+	if len(s.mock_state.rules) == 0 && s.mock_state.fetch_active {
+		s.mock_state.fetch_active = false
+		need_disable = true
+	}
+	sync.mutex_unlock(&s.mock_state.mu)
+
+	if need_disable {
+		res, _ := cdp.call(s.cdp, s.session_id, "Fetch.disable", "{}", 3000, s.allocator)
+		cdp.call_result_destroy(&res)
+		cdp.set_fetch_handler(s.cdp, nil, nil)
+	}
+	return .None
+}
+
+@(require_results)
+mock_hit_count :: proc(s: ^Session, url_pattern: string) -> int {
+	if s == nil || s.mock_state == nil {
+		return 0
+	}
+	sync.mutex_lock(&s.mock_state.mu)
+	defer sync.mutex_unlock(&s.mock_state.mu)
+	total := 0
+	for r in s.mock_state.rules {
+		if len(url_pattern) == 0 || r.url_pattern == url_pattern {
+			total += r.hit_count
+		}
+	}
+	return total
+}
+
+@(private)
+mock_state_destroy :: proc(s: ^Session) {
+	if s == nil || s.mock_state == nil {
+		return
+	}
+	_ = mock_clear(s, "")
+	st := s.mock_state
+	s.mock_state = nil
+	a := st.allocator
+	delete(st.rules)
+	delete(st.session_id, a)
+	free(st, a)
+}
