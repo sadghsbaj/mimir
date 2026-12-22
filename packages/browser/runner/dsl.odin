@@ -438,6 +438,9 @@ parse_step_kind :: proc "contextless" (s: string) -> (Step_Kind, bool) {
 }
 
 @(private = "file")
+EXPECT_ASSERT_LIST :: "visible|hidden|text|text_contains|value|checked|unchecked|enabled|disabled|count|attr|url|url_contains|title|title_contains|eval|console_clean|network_ok|style|no_overflow"
+
+@(private = "file")
 parse_expect_kind :: proc "contextless" (s: string) -> (Expect_Kind, bool) {
 	switch s {
 	case "visible":
@@ -699,7 +702,7 @@ validate_step :: proc(st: ^Step, allocator: mem.Allocator) -> (string, bool) {
 		infer_expect_kind(st)
 		switch st.expect_kind {
 		case .None:
-			return fmt.aprintf("E[%s] step[%d] (expect): could not determine assertion kind", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+			return fmt.aprintf(`E[%s] step[%d] (expect): requires assert="%s"`, DIAG_X_DSL_VALIDATION, st.index, EXPECT_ASSERT_LIST, allocator = allocator), false
 		case .Visible, .Hidden, .Value, .Checked, .Unchecked, .Enabled, .Disabled:
 			if len(st.selector) == 0 {
 				return fmt.aprintf("E[%s] step[%d] (expect): assertion requires 'selector'", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
@@ -985,10 +988,14 @@ parse_step_from_toml :: proc(
 			set_str_field(&st.fail_reason, v.str_val, allocator)
 		case "assert":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].assert: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			if len(v.str_val) == 0 {
+				step_destroy(&st, allocator)
+				return {}, fmt.aprintf(`E[%s] step[%d] (expect): requires assert="%s"`, DIAG_X_DSL_VALIDATION, idx, EXPECT_ASSERT_LIST, allocator = allocator), .Validation_Error
+			}
 			ek, eok := parse_expect_kind(v.str_val)
 			if !eok {
 				step_destroy(&st, allocator)
-				return {}, fmt.aprintf("E[%s] step[%d] (expect): unknown assert %q", DIAG_X_DSL_VALIDATION, idx, v.str_val, allocator = allocator), .Validation_Error
+				return {}, fmt.aprintf(`E[%s] step[%d] (expect): unknown assert %q; requires assert="%s"`, DIAG_X_DSL_VALIDATION, idx, v.str_val, EXPECT_ASSERT_LIST, allocator = allocator), .Validation_Error
 			}
 			st.expect_kind = ek
 
@@ -1471,10 +1478,14 @@ parse_step_from_json :: proc(
 		case "assert":
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].assert: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			if len(sv) == 0 {
+				step_destroy(&st, allocator)
+				return {}, fmt.aprintf(`E[%s] step[%d] (expect): requires assert="%s"`, DIAG_X_DSL_VALIDATION, idx, EXPECT_ASSERT_LIST, allocator = allocator), .Validation_Error
+			}
 			ek, eok := parse_expect_kind(sv)
 			if !eok {
 				step_destroy(&st, allocator)
-				return {}, fmt.aprintf("E[%s] step[%d] (expect): unknown assert %q", DIAG_X_DSL_VALIDATION, idx, sv, allocator = allocator), .Validation_Error
+				return {}, fmt.aprintf(`E[%s] step[%d] (expect): unknown assert %q; requires assert="%s"`, DIAG_X_DSL_VALIDATION, idx, sv, EXPECT_ASSERT_LIST, allocator = allocator), .Validation_Error
 			}
 			st.expect_kind = ek
 
