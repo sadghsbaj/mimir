@@ -21,15 +21,17 @@ Actionability_Req :: struct {
 
 Action_Target :: struct {
 	object_id:           string,
+	owner_session_id:    string,
+	frame_id:            string,
 	backend_node_id:     i64,
-	x:                   f64, // Viewport X (for Input.dispatchMouseEvent)
-	y:                   f64, // Viewport Y (for Input.dispatchMouseEvent)
-	doc_x:               f64, // Document X (for DOM.getNodeForLocation)
-	doc_y:               f64, // Document Y (for DOM.getNodeForLocation)
-	left:                f64, // Viewport left
-	top:                 f64, // Viewport top
-	doc_left:            f64, // Document left (for Page.captureScreenshot clip)
-	doc_top:             f64, // Document top (for Page.captureScreenshot clip)
+	x:                   f64, // Top-level Viewport X (for Input.dispatchMouseEvent)
+	y:                   f64, // Top-level Viewport Y (for Input.dispatchMouseEvent)
+	doc_x:               f64, // Top-level Document X (for DOM.getNodeForLocation)
+	doc_y:               f64, // Top-level Document Y (for DOM.getNodeForLocation)
+	left:                f64, // Top-level Viewport left
+	top:                 f64, // Top-level Viewport top
+	doc_left:            f64, // Top-level Document left (for Page.captureScreenshot clip)
+	doc_top:             f64, // Top-level Document top (for Page.captureScreenshot clip)
 	width:               f64,
 	height:              f64,
 	checked:             bool,
@@ -43,7 +45,10 @@ action_target_destroy :: proc(t: ^Action_Target) {
 	if t == nil || t.allocator.procedure == nil {
 		return
 	}
-	delete(t.object_id, t.allocator)
+	a := t.allocator
+	delete(t.object_id, a)
+	delete(t.owner_session_id, a)
+	delete(t.frame_id, a)
 	t^ = {}
 }
 
@@ -59,7 +64,7 @@ is_transient_nav_race :: proc(msg: string) -> bool {
 
 // Resolve an element's `backendNodeId` via `DOM.describeNode({objectId})`.
 @(private = "file")
-describe_object_backend_id :: proc(s: ^Session, object_id: string, allocator: mem.Allocator) -> i64 {
+describe_object_backend_id :: proc(s: ^Session, target_session_id: string, object_id: string, allocator: mem.Allocator) -> i64 {
 	w: cdp.JSON_Writer
 	if cdp.jw_init(&w, 128, allocator) != .None {
 		return 0
@@ -69,7 +74,7 @@ describe_object_backend_id :: proc(s: ^Session, object_id: string, allocator: me
 	cdp.jw_kv_string(&w, "objectId", object_id)
 	cdp.jw_end_object(&w)
 
-	res, err := cdp.call(s.cdp, s.session_id, "DOM.describeNode", cdp.jw_string(&w), 3000, allocator)
+	res, err := cdp.call(s.cdp, target_session_id, "DOM.describeNode", cdp.jw_string(&w), 3000, allocator)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
 		return 0
@@ -92,6 +97,7 @@ describe_object_backend_id :: proc(s: ^Session, object_id: string, allocator: me
 @(private = "file")
 describe_backend_node_is_pseudo :: proc(
 	s: ^Session,
+	target_session_id: string,
 	backend_node_id: i64,
 	allocator: mem.Allocator,
 ) -> bool {
@@ -107,7 +113,7 @@ describe_backend_node_is_pseudo :: proc(
 	cdp.jw_kv_int(&w, "backendNodeId", backend_node_id)
 	cdp.jw_end_object(&w)
 
-	res, err := cdp.call(s.cdp, s.session_id, "DOM.describeNode", cdp.jw_string(&w), 3000, allocator)
+	res, err := cdp.call(s.cdp, target_session_id, "DOM.describeNode", cdp.jw_string(&w), 3000, allocator)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
 		return false
@@ -140,6 +146,7 @@ describe_backend_node_is_pseudo :: proc(
 @(private = "file")
 verify_hit_test_js_element_from_point :: proc(
 	s: ^Session,
+	target_session_id: string,
 	target_object_id: string,
 	viewport_x, viewport_y: f64,
 	allocator: mem.Allocator,
@@ -164,7 +171,7 @@ verify_hit_test_js_element_from_point :: proc(
 	cdp.jw_kv_bool(&cw, "returnByValue", true)
 	cdp.jw_end_object(&cw)
 
-	res, err := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 3000, allocator)
+	res, err := cdp.call(s.cdp, target_session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 3000, allocator)
 	defer cdp.call_result_destroy(&res)
 	if err != .None || !res.ok {
 		return false
@@ -186,15 +193,17 @@ verify_hit_test_js_element_from_point :: proc(
 	return matched
 }
 
-// B-P0-2: Verify hit-test at top-document coordinates `(doc_x, doc_y)` using
+// B-P0-2: Verify hit-test at document coordinates `(doc_x, doc_y)` on `target_session_id` using
 // `DOM.getNodeForLocation({x, y, includeUserAgentShadowDOM: true})`.
 // Handles scrolled pages, open/closed Shadow DOM (Concept B7), wrapping <label>,
-// same-origin iframes, and CSS ::before/::after pseudo-elements!
+// same-origin iframes, cross-origin OOPIFs, and CSS ::before/::after pseudo-elements!
 @(private = "file")
 verify_hit_test :: proc(
 	s: ^Session,
+	target_session_id: string,
 	target_object_id: string,
 	target_backend_id: i64,
+	context_id: i64,
 	viewport_x, viewport_y: f64,
 	doc_x, doc_y: f64,
 	allocator: mem.Allocator,
@@ -221,7 +230,7 @@ verify_hit_test :: proc(
 
 	loc_res, lerr := cdp.call(
 		s.cdp,
-		s.session_id,
+		target_session_id,
 		"DOM.getNodeForLocation",
 		cdp.jw_string(&lw),
 		3000,
@@ -252,7 +261,7 @@ verify_hit_test :: proc(
 		return true, false
 	}
 
-	// Resolve hit backendNodeId in STEP_OBJECT_GROUP (cleaned up by release_step_objects).
+	// Resolve hit backendNodeId in STEP_OBJECT_GROUP (cleaned up by release_step_objects_on).
 	rw: cdp.JSON_Writer
 	if cdp.jw_init(&rw, 128, allocator) != .None {
 		return false, false
@@ -261,14 +270,15 @@ verify_hit_test :: proc(
 	cdp.jw_begin_object(&rw)
 	cdp.jw_kv_int(&rw, "backendNodeId", hit_backend_id)
 	cdp.jw_kv_string(&rw, "objectGroup", STEP_OBJECT_GROUP)
+	if context_id > 0 {
+		cdp.jw_kv_int(&rw, "executionContextId", context_id)
+	}
 	cdp.jw_end_object(&rw)
 
-	res_node, rerr := cdp.call(s.cdp, s.session_id, "DOM.resolveNode", cdp.jw_string(&rw), 3000, allocator)
+	res_node, rerr := cdp.call(s.cdp, target_session_id, "DOM.resolveNode", cdp.jw_string(&rw), 3000, allocator)
 	defer cdp.call_result_destroy(&res_node)
 	if rerr != .None || !res_node.ok {
-		// CSS ::before/::after pseudo-elements cannot be resolved as JS Elements via DOM.resolveNode;
-		// check JS elementFromPoint (piercing open shadow roots & same-origin iframes) before failing!
-		if verify_hit_test_js_element_from_point(s, target_object_id, viewport_x, viewport_y, allocator) {
+		if verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
 			return true, false
 		}
 		return false, is_transient_nav_race(res_node.remote_error_msg)
@@ -281,15 +291,14 @@ verify_hit_test :: proc(
 	}
 	obj_wrap, ow_ok := json.object_get_object(rn_obj, "object")
 	if !ow_ok {
-		if verify_hit_test_js_element_from_point(s, target_object_id, viewport_x, viewport_y, allocator) {
+		if verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
 			return true, false
 		}
 		return false, true
 	}
 	hit_oid, has_hit_oid := json.object_get_string(obj_wrap, "objectId")
 	if !has_hit_oid || len(hit_oid) == 0 {
-		// Pseudo-elements may resolve to `{type: "undefined"}` without an `objectId`.
-		if verify_hit_test_js_element_from_point(s, target_object_id, viewport_x, viewport_y, allocator) {
+		if verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
 			return true, false
 		}
 		return false, true
@@ -315,7 +324,7 @@ verify_hit_test :: proc(
 
 	cmp_res, cerr := cdp.call(
 		s.cdp,
-		s.session_id,
+		target_session_id,
 		"Runtime.callFunctionOn",
 		cdp.jw_string(&cw),
 		3000,
@@ -323,17 +332,15 @@ verify_hit_test :: proc(
 	)
 	defer cdp.call_result_destroy(&cmp_res)
 	if cerr != .None || !cmp_res.ok {
-		// Cross-world fallback (e.g. same-origin iframe target vs hit node resolved in child frame context):
-		// Compare backendNodeId directly via DOM.describeNode, then check JS elementFromPoint if pseudo!
 		t_bid := target_backend_id
 		if t_bid == 0 {
-			t_bid = describe_object_backend_id(s, target_object_id, allocator)
+			t_bid = describe_object_backend_id(s, target_session_id, target_object_id, allocator)
 		}
 		if t_bid > 0 && t_bid == hit_backend_id {
 			return true, false
 		}
-		if describe_backend_node_is_pseudo(s, hit_backend_id, allocator) &&
-		   verify_hit_test_js_element_from_point(s, target_object_id, viewport_x, viewport_y, allocator) {
+		if describe_backend_node_is_pseudo(s, target_session_id, hit_backend_id, allocator) &&
+		   verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
 			return true, false
 		}
 		return false, is_transient_nav_race(cmp_res.remote_error_msg)
@@ -352,22 +359,149 @@ verify_hit_test :: proc(
 	if matched {
 		return true, false
 	}
-	// If Chrome resolved a pseudo-element node that didn't match `target` directly, inspect
-	// `DOM.describeNode` and fall back to JS `elementFromPoint` (which strictly rejects real overlays).
-	if describe_backend_node_is_pseudo(s, hit_backend_id, allocator) {
-		return verify_hit_test_js_element_from_point(s, target_object_id, viewport_x, viewport_y, allocator), false
+	if describe_backend_node_is_pseudo(s, target_session_id, hit_backend_id, allocator) {
+		return verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator), false
 	}
 	return false, false
 }
 
-// 6-step Auto-Waiting Actionability Engine:
+// Resolve a parent <iframe> element's content-box offset (viewport & document) for an OOPIF `frame_id`.
+@(private = "file")
+resolve_oopif_parent_offset :: proc(
+	s: ^Session,
+	frame_id: string,
+	existing_iframe_oid: string,
+	need_scroll: bool,
+	allocator: mem.Allocator,
+) -> (
+	iframe_oid: string,
+	iframe_bid: i64,
+	left, top, doc_left, doc_top: f64,
+	visible: bool,
+	ok: bool,
+) {
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
+		return "", 0, 0, 0, 0, 0, false, false
+	}
+	defer arena.destroy(&a)
+
+	oid := ""
+	bid := i64(0)
+	if len(existing_iframe_oid) > 0 {
+		oid, _ = strings.clone(existing_iframe_oid, allocator)
+		bid = describe_object_backend_id(s, s.session_id, oid, allocator)
+	} else if len(frame_id) > 0 {
+		fw: cdp.JSON_Writer
+		if cdp.jw_init(&fw, 96, allocator) != .None {
+			return "", 0, 0, 0, 0, 0, false, false
+		}
+		cdp.jw_begin_object(&fw)
+		cdp.jw_kv_string(&fw, "frameId", frame_id)
+		cdp.jw_end_object(&fw)
+		fres, ferr := cdp.call(s.cdp, s.session_id, "DOM.getFrameOwner", cdp.jw_string(&fw), 3000, allocator)
+		cdp.jw_destroy(&fw)
+		defer cdp.call_result_destroy(&fres)
+		if ferr != .None || !fres.ok {
+			return "", 0, 0, 0, 0, 0, false, false
+		}
+		if fobj, fok := cdp.parse_result_object(&a, fres.raw_frame); fok {
+			bid, _ = json.object_get_int(fobj, "backendNodeId")
+		}
+		if bid <= 0 {
+			return "", 0, 0, 0, 0, 0, false, false
+		}
+		rw: cdp.JSON_Writer
+		if cdp.jw_init(&rw, 128, allocator) != .None {
+			return "", 0, 0, 0, 0, 0, false, false
+		}
+		cdp.jw_begin_object(&rw)
+		cdp.jw_kv_int(&rw, "backendNodeId", bid)
+		cdp.jw_kv_string(&rw, "objectGroup", STEP_OBJECT_GROUP)
+		cdp.jw_end_object(&rw)
+		rres, rerr := cdp.call(s.cdp, s.session_id, "DOM.resolveNode", cdp.jw_string(&rw), 3000, allocator)
+		cdp.jw_destroy(&rw)
+		defer cdp.call_result_destroy(&rres)
+		if rerr != .None || !rres.ok {
+			return "", 0, 0, 0, 0, 0, false, false
+		}
+		arena.reset(&a)
+		if robj, rok := cdp.parse_result_object(&a, rres.raw_frame); rok {
+			if wrap, wok := json.object_get_object(robj, "object"); wok {
+				if s_oid, has_s := json.object_get_string(wrap, "objectId"); has_s && len(s_oid) > 0 {
+					oid, _ = strings.clone(s_oid, allocator)
+				}
+			}
+		}
+	}
+
+	if len(oid) == 0 {
+		return "", 0, 0, 0, 0, 0, false, false
+	}
+
+	cw: cdp.JSON_Writer
+	if cdp.jw_init(&cw, len(JS_GET_IFRAME_CONTENT_OFFSET_FN) + 160, allocator) != .None {
+		delete(oid, allocator)
+		return "", 0, 0, 0, 0, 0, false, false
+	}
+	defer cdp.jw_destroy(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_string(&cw, "objectId", oid)
+	cdp.jw_kv_string(&cw, "functionDeclaration", JS_GET_IFRAME_CONTENT_OFFSET_FN)
+	cdp.jw_key(&cw, "arguments")
+	cdp.jw_begin_array(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_bool(&cw, "value", need_scroll)
+	cdp.jw_end_object(&cw)
+	cdp.jw_end_array(&cw)
+	cdp.jw_kv_bool(&cw, "returnByValue", true)
+	cdp.jw_end_object(&cw)
+
+	cres, cerr := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 3000, allocator)
+	defer cdp.call_result_destroy(&cres)
+	if cerr != .None || !cres.ok {
+		delete(oid, allocator)
+		return "", 0, 0, 0, 0, 0, false, false
+	}
+
+	arena.reset(&a)
+	obj, pok := cdp.parse_result_object(&a, cres.raw_frame)
+	if !pok {
+		delete(oid, allocator)
+		return "", 0, 0, 0, 0, 0, false, false
+	}
+	ro, rok := json.object_get_object(obj, "result")
+	if !rok {
+		delete(oid, allocator)
+		return "", 0, 0, 0, 0, 0, false, false
+	}
+	vo, vok := json.object_get_object(ro, "value")
+	if !vok {
+		delete(oid, allocator)
+		return "", 0, 0, 0, 0, 0, false, false
+	}
+	conn, _ := json.object_get_bool(vo, "connected")
+	if !conn {
+		delete(oid, allocator)
+		return "", 0, 0, 0, 0, 0, false, false
+	}
+	vis, _ := json.object_get_bool(vo, "visible")
+	l, _ := json.object_get_number(vo, "left")
+	t, _ := json.object_get_number(vo, "top")
+	dl, _ := json.object_get_number(vo, "doc_left")
+	dt, _ := json.object_get_number(vo, "doc_top")
+	return oid, bid, l, t, dl, dt, vis, true
+}
+
+// 6-step Auto-Waiting Actionability Engine (supporting main frame, Shadow DOM, same-origin iframes,
+// and Cross-Origin OOPIFs!):
 //   1. attached & strict count == 1
 //   2. visible (including ancestor opacity/collapse)
 //   3. scrollIntoView (with sticky-header recenter on prior .Obscured!)
 //   4. stable (2 consecutive rAF frames, 50ms fallback if hidden - Concept B6)
 //   5. enabled / editable
 //   6. hit-test via DOM.getNodeForLocation(doc_x, doc_y, includeUserAgentShadowDOM: true) (Concept B7)
-// Caller MUST call `release_step_objects(s)` after finishing with the returned `Action_Target.object_id`.
+// Caller MUST call `release_step_objects_on(s, tgt.owner_session_id)` after finishing with `Action_Target`.
 @(require_results)
 wait_actionable :: proc(
 	s: ^Session,
@@ -395,8 +529,8 @@ wait_actionable :: proc(
 	defer arena.destroy(&a)
 
 	for {
-		// Step 1: resolve locator (strict count == 1).
-		oid, bid, rerr := resolve_locator_object(s, locator_str, alloc)
+		// Step 1: resolve locator (strict count == 1, including Cross-Origin OOPIFs!).
+		resolved, rerr := resolve_locator_target(s, locator_str, alloc)
 		if rerr != .None {
 			if rerr == .Invalid_Locator || rerr == .Ambiguous_Locator || rerr == .Stale_Ref {
 				return {}, rerr
@@ -409,15 +543,50 @@ wait_actionable :: proc(
 			continue
 		}
 
-		// Steps 2..5: visibility + scrollIntoView + 2-rAF stability + enabled/editable.
+		is_oopif := resolved.owner_session_id != s.session_id
+		is_cross_origin_subframe := is_oopif || resolved.context_id > 0
+		iframe_oid := ""
+		iframe_bid := i64(0)
+		frame_left, frame_top, frame_doc_left, frame_doc_top: f64
+		has_parent_offset := false
+		if is_cross_origin_subframe {
+			ioid, ibid, fl, ft, fdl, fdt, fvis, fok := resolve_oopif_parent_offset(
+				s,
+				resolved.frame_id,
+				resolved.iframe_object_id,
+				req.need_scroll,
+				alloc,
+			)
+			if !fok || (req.need_visible && !fvis) {
+				delete(ioid, alloc)
+				release_step_objects_on(s, resolved.owner_session_id)
+				resolved_target_object_destroy(&resolved)
+				last_err = .Not_Visible if fok else .Element_Not_Found
+				if time.tick_now()._nsec >= deadline._nsec {
+					return {}, last_err
+				}
+				time.sleep(50 * time.Millisecond)
+				continue
+			}
+			iframe_oid = ioid
+			iframe_bid = ibid
+			frame_left = fl
+			frame_top = ft
+			frame_doc_left = fdl
+			frame_doc_top = fdt
+			has_parent_offset = true
+		}
+
+		// Steps 2..5: visibility + scrollIntoView + 2-rAF stability + enabled/editable on `resolved.owner_session_id`.
 		cw: cdp.JSON_Writer
 		if cdp.jw_init(&cw, len(JS_CHECK_ACTIONABLE_FN) + 256, alloc) != .None {
-			delete(oid, alloc)
-			release_step_objects(s)
+			delete(iframe_oid, alloc)
+			release_step_objects_on(s, resolved.owner_session_id)
+			resolved_target_object_destroy(&resolved)
 			return {}, .Alloc_Failed
 		}
 		cdp.jw_begin_object(&cw)
-		cdp.jw_kv_string(&cw, "objectId", oid)
+		cdp.jw_kv_string(&cw, "objectId", resolved.object_id)
 		cdp.jw_kv_string(&cw, "functionDeclaration", JS_CHECK_ACTIONABLE_FN)
 		cdp.jw_key(&cw, "arguments")
 		cdp.jw_begin_array(&cw)
@@ -437,7 +606,7 @@ wait_actionable :: proc(
 
 		res, cerr := cdp.call(
 			s.cdp,
-			s.session_id,
+			resolved.owner_session_id,
 			"Runtime.callFunctionOn",
 			cdp.jw_string(&cw),
 			min(eff, 5000),
@@ -448,8 +617,9 @@ wait_actionable :: proc(
 		if cerr != .None || !res.ok {
 			retryable := is_transient_nav_race(res.remote_error_msg)
 			cdp.call_result_destroy(&res)
-			delete(oid, alloc)
-			release_step_objects(s)
+			delete(iframe_oid, alloc)
+			release_step_objects_on(s, resolved.owner_session_id)
+			resolved_target_object_destroy(&resolved)
 			last_err = .Not_Actionable if retryable else .CDP_Failed
 			if time.tick_now()._nsec >= deadline._nsec {
 				return {}, last_err
@@ -471,8 +641,9 @@ wait_actionable :: proc(
 
 		if val_obj == nil {
 			cdp.call_result_destroy(&res)
-			delete(oid, alloc)
-			release_step_objects(s)
+			delete(iframe_oid, alloc)
+			release_step_objects_on(s, resolved.owner_session_id)
+			resolved_target_object_destroy(&resolved)
 			last_err = .Not_Actionable
 			if time.tick_now()._nsec >= deadline._nsec {
 				return {}, last_err
@@ -487,18 +658,60 @@ wait_actionable :: proc(
 		enabled, _ := json.object_get_bool(val_obj, "enabled")
 		editable, _ := json.object_get_bool(val_obj, "editable")
 		special_val, _ := json.object_get_bool(val_obj, "special_value_input")
-		cx, _ := json.object_get_number(val_obj, "x")
-		cy, _ := json.object_get_number(val_obj, "y")
-		doc_x, _ := json.object_get_number(val_obj, "doc_x")
-		doc_y, _ := json.object_get_number(val_obj, "doc_y")
-		left, _ := json.object_get_number(val_obj, "left")
-		top, _ := json.object_get_number(val_obj, "top")
-		doc_left, _ := json.object_get_number(val_obj, "doc_left")
-		doc_top, _ := json.object_get_number(val_obj, "doc_top")
+		needs_parent_offset, _ := json.object_get_bool(val_obj, "needs_parent_offset")
+		local_cx, _ := json.object_get_number(val_obj, "x")
+		local_cy, _ := json.object_get_number(val_obj, "y")
+		local_doc_x, _ := json.object_get_number(val_obj, "doc_x")
+		local_doc_y, _ := json.object_get_number(val_obj, "doc_y")
+		local_left, _ := json.object_get_number(val_obj, "left")
+		local_top, _ := json.object_get_number(val_obj, "top")
+		local_doc_left, _ := json.object_get_number(val_obj, "doc_left")
+		local_doc_top, _ := json.object_get_number(val_obj, "doc_top")
 		width, _ := json.object_get_number(val_obj, "width")
 		height, _ := json.object_get_number(val_obj, "height")
 		checked, _ := json.object_get_bool(val_obj, "checked")
 		cdp.call_result_destroy(&res)
+
+		// Handles `@eN` refs inside same-process cross-origin frames where `needs_parent_offset == true`!
+		if needs_parent_offset && !has_parent_offset && len(resolved.frame_id) > 0 {
+			ioid, ibid, fl, ft, fdl, fdt, fvis, fok := resolve_oopif_parent_offset(
+				s,
+				resolved.frame_id,
+				resolved.iframe_object_id,
+				req.need_scroll,
+				alloc,
+			)
+			if !fok || (req.need_visible && !fvis) {
+				delete(ioid, alloc)
+				delete(iframe_oid, alloc)
+				release_step_objects_on(s, resolved.owner_session_id)
+				resolved_target_object_destroy(&resolved)
+				last_err = .Not_Visible if fok else .Element_Not_Found
+				if time.tick_now()._nsec >= deadline._nsec {
+					return {}, last_err
+				}
+				time.sleep(50 * time.Millisecond)
+				continue
+			}
+			iframe_oid = ioid
+			iframe_bid = ibid
+			frame_left = fl
+			frame_top = ft
+			frame_doc_left = fdl
+			frame_doc_top = fdt
+			has_parent_offset = true
+		}
+
+		// Map cross-origin iframe-local coords to top-level viewport & top-level document coords!
+		apply_offset := has_parent_offset && (is_oopif || needs_parent_offset)
+		top_cx := (frame_left + local_cx) if apply_offset else local_cx
+		top_cy := (frame_top + local_cy) if apply_offset else local_cy
+		top_doc_x := (frame_doc_left + local_cx) if apply_offset else local_doc_x
+		top_doc_y := (frame_doc_top + local_cy) if apply_offset else local_doc_y
+		top_left := (frame_left + local_left) if apply_offset else local_left
+		top_top := (frame_top + local_top) if apply_offset else local_top
+		top_doc_left := (frame_doc_left + local_left) if apply_offset else local_doc_left
+		top_doc_top := (frame_doc_top + local_top) if apply_offset else local_doc_top
 
 		fail_err := Driver_Error.None
 		if !connected {
@@ -514,17 +727,61 @@ wait_actionable :: proc(
 		}
 
 		if fail_err == .None && req.need_hit_test {
-			hit_ok, _ := verify_hit_test(s, oid, bid, cx, cy, doc_x, doc_y, alloc)
+			hit_ok := false
+			if is_oopif {
+				// 1. Verify parent page doesn't obscure the <iframe> at (top_doc_x, top_doc_y), AND
+				// 2. Verify nothing inside the OOPIF obscures the element at (local_doc_x, local_doc_y)!
+				parent_ok, _ := verify_hit_test(
+					s,
+					s.session_id,
+					iframe_oid,
+					iframe_bid,
+					0,
+					top_cx,
+					top_cy,
+					top_doc_x,
+					top_doc_y,
+					alloc,
+				)
+				if parent_ok {
+					child_ok, _ := verify_hit_test(
+						s,
+						resolved.owner_session_id,
+						resolved.object_id,
+						resolved.backend_node_id,
+						0,
+						local_cx,
+						local_cy,
+						local_doc_x,
+						local_doc_y,
+						alloc,
+					)
+					hit_ok = child_ok
+				}
+			} else {
+				hit_ok, _ = verify_hit_test(
+					s,
+					resolved.owner_session_id,
+					resolved.object_id,
+					resolved.backend_node_id,
+					resolved.context_id,
+					top_cx,
+					top_cy,
+					top_doc_x,
+					top_doc_y,
+					alloc,
+				)
+			}
 			if !hit_ok {
 				fail_err = .Obscured
 				force_center = true // Recenter on next retry to clear sticky/fixed headers!
 				msg := fmt.aprintf(
 					"element %q obscured at viewport(%.1f, %.1f) doc(%.1f, %.1f)",
 					locator_str,
-					cx,
-					cy,
-					doc_x,
-					doc_y,
+					top_cx,
+					top_cy,
+					top_doc_x,
+					top_doc_y,
 					allocator = alloc,
 				)
 				set_session_error(s, msg)
@@ -532,18 +789,22 @@ wait_actionable :: proc(
 			}
 		}
 
+		delete(iframe_oid, alloc)
+
 		if fail_err == .None {
-			return Action_Target{
-				object_id           = oid,
-				backend_node_id     = bid,
-				x                   = cx,
-				y                   = cy,
-				doc_x               = doc_x,
-				doc_y               = doc_y,
-				left                = left,
-				top                 = top,
-				doc_left            = doc_left,
-				doc_top             = doc_top,
+			out := Action_Target{
+				object_id           = resolved.object_id,
+				owner_session_id    = resolved.owner_session_id,
+				frame_id            = resolved.frame_id,
+				backend_node_id     = resolved.backend_node_id,
+				x                   = top_cx,
+				y                   = top_cy,
+				doc_x               = top_doc_x,
+				doc_y               = top_doc_y,
+				left                = top_left,
+				top                 = top_top,
+				doc_left            = top_doc_left,
+				doc_top             = top_doc_top,
 				width               = width,
 				height              = height,
 				checked             = checked,
@@ -551,11 +812,16 @@ wait_actionable :: proc(
 				editable            = editable,
 				special_value_input = special_val,
 				allocator           = alloc,
-			}, .None
+			}
+			resolved.object_id = ""
+			resolved.owner_session_id = ""
+			resolved.frame_id = ""
+			resolved_target_object_destroy(&resolved)
+			return out, .None
 		}
 
-		delete(oid, alloc)
-		release_step_objects(s)
+		release_step_objects_on(s, resolved.owner_session_id)
+		resolved_target_object_destroy(&resolved)
 		last_err = fail_err
 		if time.tick_now()._nsec >= deadline._nsec {
 			return {}, last_err
@@ -605,8 +871,8 @@ wait_for_selector :: proc(
 				min(eff, 250),
 				s.allocator,
 			)
+			release_step_objects_on(s, tgt.owner_session_id)
 			action_target_destroy(&tgt)
-			release_step_objects(s)
 			if terr == .None {
 				return .None
 			}
@@ -636,8 +902,8 @@ wait_for_selector :: proc(
 				100,
 				s.allocator,
 			)
+			release_step_objects_on(s, tgt.owner_session_id)
 			action_target_destroy(&tgt)
-			release_step_objects(s)
 			if terr == .Ambiguous_Locator || terr == .Invalid_Locator || terr == .Stale_Ref {
 				return terr
 			}
@@ -684,13 +950,13 @@ read_element_state :: proc(
 	allocator: mem.Allocator = {},
 ) -> (Element_State, Driver_Error) {
 	alloc := allocator if allocator.procedure != nil else s.allocator
-	oid, _, rerr := resolve_locator_object(s, locator_str, alloc)
+	resolved, rerr := resolve_locator_target(s, locator_str, alloc)
 	if rerr != .None {
 		return {}, rerr
 	}
 	defer {
-		delete(oid, alloc)
-		release_step_objects(s)
+		release_step_objects_on(s, resolved.owner_session_id)
+		resolved_target_object_destroy(&resolved)
 	}
 
 	cw: cdp.JSON_Writer
@@ -699,7 +965,7 @@ read_element_state :: proc(
 	}
 	defer cdp.jw_destroy(&cw)
 	cdp.jw_begin_object(&cw)
-	cdp.jw_kv_string(&cw, "objectId", oid)
+	cdp.jw_kv_string(&cw, "objectId", resolved.object_id)
 	cdp.jw_kv_string(&cw, "functionDeclaration", JS_READ_ELEMENT_STATE_FN)
 	cdp.jw_key(&cw, "arguments")
 	cdp.jw_begin_array(&cw)
@@ -710,7 +976,7 @@ read_element_state :: proc(
 	cdp.jw_kv_bool(&cw, "returnByValue", true)
 	cdp.jw_end_object(&cw)
 
-	res, cerr := cdp.call(s.cdp, s.session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 5000, alloc)
+	res, cerr := cdp.call(s.cdp, resolved.owner_session_id, "Runtime.callFunctionOn", cdp.jw_string(&cw), 5000, alloc)
 	defer cdp.call_result_destroy(&res)
 	if cerr != .None || !res.ok {
 		return {}, .CDP_Failed

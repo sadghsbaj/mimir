@@ -11,6 +11,7 @@ CONSOLE_RING_CAP :: 256
 EXCEPTION_RING_CAP :: 128
 NETWORK_RING_CAP :: 512
 DIALOG_RING_CAP :: 64
+DOWNLOAD_RING_CAP :: 64
 ASYNC_QUEUE_CAP :: 256
 
 // Concept Red-Team B7: Chrome CDP payloads can contain JS lone UTF-16 surrogates
@@ -180,6 +181,49 @@ Dialog_Opening_Event :: struct {
 	allocator:       mem.Allocator,
 }
 
+Download_State :: enum u8 {
+	In_Progress = 0,
+	Completed,
+	Canceled,
+}
+
+Download_Entry :: struct {
+	guid:               string,
+	url:                string,
+	suggested_filename: string,
+	frame_id:           string,
+	session_id:         string,
+	total_bytes:        i64,
+	received_bytes:     i64,
+	state:              Download_State,
+	seq:                u64,
+}
+
+Target_Info :: struct {
+	target_id:          string,
+	target_type:        string,
+	title:              string,
+	url:                string,
+	browser_context_id: string,
+	opener_id:          string,
+	seq:                u64,
+}
+
+Child_Frame_Session :: struct {
+	parent_session_id: string,
+	session_id:        string,
+	target_id:         string,
+	url:               string,
+	title:             string,
+	seq:               u64,
+}
+
+@(private)
+Child_Frame_Attach_Event :: struct {
+	child_session_id: string,
+	allocator:        mem.Allocator,
+}
+
 Fetch_Handler :: #type proc(client: ^Client, ev: ^Fetch_Paused_Event, user_data: rawptr)
 Screencast_Handler :: #type proc(client: ^Client, ev: ^Screencast_Frame_Event, user_data: rawptr)
 
@@ -200,14 +244,16 @@ Async_Event_Kind :: enum u8 {
 	Fetch_Paused = 0,
 	Screencast_Frame,
 	Dialog_Handle,
+	Child_Frame_Attach,
 }
 
 @(private)
 Async_Event :: struct {
-	kind:       Async_Event_Kind,
-	fetch:      Fetch_Paused_Event,
-	screencast: Screencast_Frame_Event,
-	dialog:     Dialog_Opening_Event,
+	kind:        Async_Event_Kind,
+	fetch:       Fetch_Paused_Event,
+	screencast:  Screencast_Frame_Event,
+	dialog:      Dialog_Opening_Event,
+	child_frame: Child_Frame_Attach_Event,
 }
 
 @(private)
@@ -233,6 +279,11 @@ async_event_destroy :: proc(ev: ^Async_Event) {
 		if a.procedure != nil {
 			delete(ev.dialog.session_id, a)
 			delete(ev.dialog.prompt_text, a)
+		}
+	case .Child_Frame_Attach:
+		a := ev.child_frame.allocator
+		if a.procedure != nil {
+			delete(ev.child_frame.child_session_id, a)
 		}
 	}
 }

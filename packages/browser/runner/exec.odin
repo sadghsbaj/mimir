@@ -533,6 +533,39 @@ exec_expect_auto_retry :: proc(
 	}
 }
 
+@(require_results)
+format_download_result_json :: proc(dl: ^driver.Download_Result, allocator: mem.Allocator) -> string {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 256, allocator) != .None {
+		return ""
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "guid", dl.guid)
+	cdp.jw_kv_string(&w, "suggested_filename", dl.suggested_filename)
+	cdp.jw_kv_string(&w, "saved_path", dl.saved_path)
+	cdp.jw_kv_int(&w, "size_bytes", dl.size_bytes)
+	cdp.jw_end_object(&w)
+	out, _ := strings.clone(cdp.jw_string(&w), allocator)
+	return out
+}
+
+@(require_results)
+format_tab_info_json :: proc(tab: ^driver.Tab_Info, allocator: mem.Allocator) -> string {
+	w: cdp.JSON_Writer
+	if cdp.jw_init(&w, 192, allocator) != .None {
+		return ""
+	}
+	defer cdp.jw_destroy(&w)
+	cdp.jw_begin_object(&w)
+	cdp.jw_kv_string(&w, "target_id", tab.target_id)
+	cdp.jw_kv_string(&w, "url", tab.url)
+	cdp.jw_kv_string(&w, "title", tab.title)
+	cdp.jw_end_object(&w)
+	out, _ := strings.clone(cdp.jw_string(&w), allocator)
+	return out
+}
+
 @(private = "file")
 exec_single_step :: proc(
 	s: ^driver.Session,
@@ -601,6 +634,9 @@ exec_single_step :: proc(
 	case .Hover:
 		derr = driver.hover(s, st.selector, timeout)
 
+	case .Drag:
+		derr = driver.drag_and_drop(s, st.selector, st.target, timeout)
+
 	case .Fill:
 		val := st.value if len(st.value) > 0 else st.text
 		derr = driver.fill(s, st.selector, val, timeout)
@@ -643,6 +679,99 @@ exec_single_step :: proc(
 		} else if st.ms > 0 {
 			time.sleep(time.Duration(st.ms) * time.Millisecond)
 		}
+
+	case .Wait_Download:
+		dl, dl_err := driver.wait_download(s, st.filename_contains, i64(st.min_bytes), timeout, allocator)
+		if dl_err != .None {
+			derr = dl_err
+		} else {
+			res.output = format_download_result_json(&dl, allocator)
+			res.artifact_path = clone_opt(dl.saved_path, allocator)
+		}
+		driver.download_result_destroy(&dl)
+
+	case .Wait_Popup:
+		tab, perr := driver.wait_popup(s, timeout, allocator)
+		if perr != .None {
+			derr = perr
+		} else {
+			res.output = format_tab_info_json(&tab, allocator)
+		}
+		driver.tab_info_destroy(&tab, allocator)
+
+	case .Switch_Tab:
+		derr = driver.switch_tab(
+			s,
+			driver.Switch_Tab_Options{
+				index          = st.tab_index,
+				has_index      = st.has_tab_index,
+				url_contains   = st.url_contains,
+				title_contains = st.title_contains,
+				latest         = st.latest,
+			},
+		)
+
+	case .Close_Tab:
+		derr = driver.close_tab(s)
+
+	case .Tabs:
+		tabs_json, terr := driver.list_tabs_json(s, allocator)
+		if terr != .None {
+			derr = terr
+		} else {
+			res.output = tabs_json
+		}
+
+	case .Set_Cookie:
+		cookie_url := ""
+		if len(st.url) > 0 {
+			cookie_url = resolve_url(base_url, st.url, allocator)
+		}
+		defer delete(cookie_url, allocator)
+		derr = driver.set_cookie(
+			s,
+			driver.Cookie_Input{
+				name        = st.name,
+				value       = st.value,
+				url         = cookie_url,
+				domain      = st.domain,
+				path        = st.cookie_path,
+				same_site   = st.same_site,
+				expires     = st.expires,
+				http_only   = st.http_only,
+				secure      = st.secure,
+				has_expires = st.has_expires,
+			},
+		)
+
+	case .Clear_Cookies:
+		derr = driver.clear_cookies(s)
+
+	case .Get_Cookies:
+		urls_arr: [1]string
+		urls_slice: []string
+		owned_u := ""
+		if len(st.url) > 0 {
+			owned_u = resolve_url(base_url, st.url, allocator)
+			urls_arr[0] = owned_u
+			urls_slice = urls_arr[:]
+		}
+		defer delete(owned_u, allocator)
+		cjson, cerr := driver.get_cookies(s, urls_slice, allocator)
+		if cerr != .None {
+			derr = cerr
+		} else {
+			res.output = cjson
+		}
+
+	case .Set_Storage:
+		derr = driver.set_storage(s, st.storage_kind, st.key, st.value)
+
+	case .Remove_Storage:
+		derr = driver.remove_storage(s, st.storage_kind, st.key)
+
+	case .Clear_Storage:
+		derr = driver.clear_storage(s, st.storage_kind)
 
 	case .Expect:
 		ok, code, msg := exec_expect_auto_retry(s, st, timeout, allocator)

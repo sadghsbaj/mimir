@@ -85,23 +85,8 @@ normalize_ax_role :: proc "contextless" (role: string) -> string {
 }
 
 @(private = "file")
-extract_origin :: proc "contextless" (url: string) -> string {
-	sep := strings.index(url, "://")
-	if sep < 0 {
-		return ""
-	}
-	rest := url[sep + 3:]
-	slash := strings.index_byte(rest, '/')
-	if slash < 0 {
-		return url
-	}
-	return url[:sep + 3 + slash]
-}
-
-@(private = "file")
-collect_same_origin_frames :: proc(
+collect_frame_tree_ids :: proc(
 	frame_tree_obj: ^json.Object,
-	main_origin: string,
 	out: ^[dynamic]string,
 	allocator: mem.Allocator,
 ) {
@@ -110,22 +95,17 @@ collect_same_origin_frames :: proc(
 	}
 	if frame_obj, ok := json.object_get_object(frame_tree_obj, "frame"); ok {
 		fid, fok := json.object_get_string(frame_obj, "id")
-		furl, uok := json.object_get_string(frame_obj, "url")
 		if fok && len(fid) > 0 {
-			same := len(main_origin) == 0 ||
-				(uok && (extract_origin(furl) == main_origin || strings.has_prefix(furl, "about:")))
-			if same {
-				cloned, cerr := strings.clone(fid, allocator)
-				if cerr == .None {
-					_, _ = append(out, cloned)
-				}
+			cloned, cerr := strings.clone(fid, allocator)
+			if cerr == .None {
+				_, _ = append(out, cloned)
 			}
 		}
 	}
 	if children, cok := json.object_get_array(frame_tree_obj, "childFrames"); cok {
 		for i in 0 ..< len(children) {
 			if child_obj, ook := json.value_object(&children[i]); ook {
-				collect_same_origin_frames(child_obj, main_origin, out, allocator)
+				collect_frame_tree_ids(child_obj, out, allocator)
 			}
 		}
 	}
@@ -474,6 +454,7 @@ snapshot_refs_destroy :: proc(refs: []Snapshot_Ref, allocator: mem.Allocator) {
 		delete(r.role, allocator)
 		delete(r.name, allocator)
 		delete(r.frame_id, allocator)
+		delete(r.owner_session_id, allocator)
 	}
 	delete(refs, allocator)
 }
@@ -515,13 +496,7 @@ snapshot :: proc(
 	if ft_err == .None && ft_res.ok {
 		if ft_obj, ok := cdp.parse_result_object(&a, ft_res.raw_frame); ok {
 			if tree, tok := json.object_get_object(ft_obj, "frameTree"); tok {
-				main_origin := ""
-				if fobj, fok := json.object_get_object(tree, "frame"); fok {
-					if furl, uok := json.object_get_string(fobj, "url"); uok {
-						main_origin = extract_origin(furl)
-					}
-				}
-				collect_same_origin_frames(tree, main_origin, &frame_ids, alloc)
+				collect_frame_tree_ids(tree, &frame_ids, alloc)
 			}
 		}
 	}
@@ -597,12 +572,78 @@ snapshot :: proc(
 					role_c, _ := strings.clone(r.role, s.allocator)
 					name_c, _ := strings.clone(r.name, s.allocator)
 					fid_c, _ := strings.clone(r.frame_id, s.allocator)
+					osid_c, _ := strings.clone(s.session_id, s.allocator)
 					s.ref_table[key_c] = Snapshot_Ref{
-						ref_id          = rid_c,
-						backend_node_id = r.backend_node_id,
-						role            = role_c,
-						name            = name_c,
-						frame_id        = fid_c,
+						ref_id           = rid_c,
+						backend_node_id  = r.backend_node_id,
+						role             = role_c,
+						name             = name_c,
+						frame_id         = fid_c,
+						owner_session_id = osid_c,
+					}
+				}
+				snapshot_refs_destroy(part_refs, alloc)
+			}
+		}
+		cdp.call_result_destroy(&ax_res)
+	}
+
+	// Traverse attached Cross-Origin OOPIF child sessions so interactive `@eN` elements inside
+	// cross-origin iframes are surfaced directly in `snapshot` and clickable via `@eN`!
+	child_frames := cdp.child_frames_for_parent(s.cdp, s.session_id, alloc)
+	defer cdp.child_frame_sessions_destroy(child_frames, alloc)
+
+	for cf in child_frames {
+		if strings.builder_len(out_b) >= max_bytes {
+			break
+		}
+		_ = cdp.send_fire_and_forget(s.cdp, cf.session_id, "DOM.enable", "{}")
+		_ = cdp.send_fire_and_forget(s.cdp, cf.session_id, "Accessibility.enable", "{}")
+
+		ax_res, ax_err := cdp.call(
+			s.cdp,
+			cf.session_id,
+			"Accessibility.getFullAXTree",
+			"{}",
+			call_timeout,
+			alloc,
+		)
+		if ax_err != .None || !ax_res.ok {
+			cdp.call_result_destroy(&ax_res)
+			continue
+		}
+
+		arena.reset(&a)
+		if ax_obj, ok := cdp.parse_result_object(&a, ax_res.raw_frame); ok {
+			if nodes_arr, nok := json.object_get_array(ax_obj, "nodes"); nok {
+				ax_nodes := parse_ax_nodes_from_json(nodes_arr, cf.target_id, &a)
+				sub_opts := opts
+				sub_opts.max_bytes = max_bytes - strings.builder_len(out_b)
+				part_txt, part_refs, matched := prune_and_format_ax_nodes(ax_nodes, sub_opts, alloc, ref_counter)
+				if matched {
+					any_scope_matched = true
+				}
+				if len(part_txt) > 0 {
+					fmt.sbprintf(&out_b, "--- oopif %s (%s) ---\n", cf.target_id, cf.url)
+					strings.write_string(&out_b, part_txt)
+				}
+				delete(part_txt, alloc)
+
+				for r in part_refs {
+					ref_counter += 1
+					key_c, _ := strings.clone(r.ref_id, s.allocator)
+					rid_c, _ := strings.clone(r.ref_id, s.allocator)
+					role_c, _ := strings.clone(r.role, s.allocator)
+					name_c, _ := strings.clone(r.name, s.allocator)
+					fid_c, _ := strings.clone(cf.target_id, s.allocator)
+					osid_c, _ := strings.clone(cf.session_id, s.allocator)
+					s.ref_table[key_c] = Snapshot_Ref{
+						ref_id           = rid_c,
+						backend_node_id  = r.backend_node_id,
+						role             = role_c,
+						name             = name_c,
+						frame_id         = fid_c,
+						owner_session_id = osid_c,
 					}
 				}
 				snapshot_refs_destroy(part_refs, alloc)

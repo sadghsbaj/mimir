@@ -782,9 +782,12 @@ _cmd_browser_run :: proc(
 					"Execute steps on the live persistent browser session.\n" +
 					"shorthand actions:\n" +
 					"  goto <url> | reload | back | forward | viewport <preset|WxH>\n" +
-					"  click <sel> | dblclick <sel> | hover <sel> | check <sel> | uncheck <sel>\n" +
+					"  click <sel> | dblclick <sel> | hover <sel> | drag <src> <dst> | check <sel> | uncheck <sel>\n" +
 					"  fill <sel> <value> | type <sel> <text> | press <key> [sel] | select <sel> <val>\n" +
-					"  wait <ms|networkidle|sel> | eval <expr> | snapshot [scope] | screenshot [out]\n" +
+					"  set_cookie <name> <val> [url] | clear_cookies | get_cookies\n" +
+					"  set_storage <local|session> <key> <val> | remove_storage <local|session> <key> | clear_storage [local|session|all]\n" +
+					"  wait <ms|networkidle|sel> | wait_download [substr] | wait_popup | switch_tab <idx|latest> | close_tab | tabs\n" +
+					"  eval <expr> | snapshot [scope] | screenshot [out]\n" +
 					"  expect <visible|hidden|text|text_contains|value|checked|unchecked|enabled|disabled|count|attr|url|url_contains|title|title_contains|eval|console_clean|network_ok> ...\n" +
 					"flags:\n" +
 					"  --session <name>   Named session (default: default)\n" +
@@ -1636,6 +1639,8 @@ _cmd_browser_status :: proc(
 	browser_running := false
 	requests := i64(0)
 	cur_url := ""
+	tab_count := i64(0)
+	tabs_raw := ""
 	if !pr.has_errors && pr.doc != nil && pr.doc.has_root {
 		if root_obj, rok := json.value_object(&pr.doc.root); rok {
 			if res_obj, res_ok := json.object_get_object(root_obj, "result"); res_ok {
@@ -1645,13 +1650,20 @@ _cmd_browser_status :: proc(
 				browser_running, _ = json.object_get_bool(res_obj, "browser_running")
 				requests, _ = json.object_get_int(res_obj, "requests")
 				cur_url, _ = json.object_get_string(res_obj, "url")
+				tab_count, _ = json.object_get_int(res_obj, "tab_count")
+				if tm, has_tm := json.object_get(res_obj, "tabs"); has_tm {
+					sp := tm.value.span
+					if int(sp.start) < int(sp.end) && int(sp.end) <= len(resp) {
+						tabs_raw = resp[sp.start:sp.end]
+					}
+				}
 			}
 		}
 	}
 
 	if json_mode {
 		jw: cdp.JSON_Writer
-		if cdp.jw_init(&jw, 256, allocator) != .None {
+		if cdp.jw_init(&jw, 256 + len(tabs_raw), allocator) != .None {
 			return .IO_Error
 		}
 		defer cdp.jw_destroy(&jw)
@@ -1663,6 +1675,12 @@ _cmd_browser_status :: proc(
 		cdp.jw_kv_bool(&jw, "browser_running", browser_running)
 		cdp.jw_kv_int(&jw, "requests", requests)
 		cdp.jw_kv_string(&jw, "url", cur_url)
+		if tab_count > 0 {
+			cdp.jw_kv_int(&jw, "tab_count", tab_count)
+		}
+		if len(tabs_raw) > 0 {
+			cdp.jw_kv_raw(&jw, "tabs", tabs_raw)
+		}
 		cdp.jw_kv_string(&jw, "sock_path", st.sock_path)
 		cdp.jw_end_object(&jw)
 		if _write_str(io_ctx.stdout, cdp.jw_string(&jw)) != .None || _write_str(io_ctx.stdout, "\n") != .None {
@@ -1671,12 +1689,19 @@ _cmd_browser_status :: proc(
 		return .Ok
 	}
 
+	tabs_suffix := ""
+	if tab_count > 1 {
+		tabs_suffix = fmt.aprintf(" tabs=%d", tab_count, allocator = allocator)
+	}
+	defer delete(tabs_suffix, allocator)
+
 	msg := fmt.aprintf(
-		"browser: running session=%s pid=%d chrome=%s requests=%d%s%s\n",
+		"browser: running session=%s pid=%d chrome=%s requests=%d%s%s%s\n",
 		sanitized_sess,
 		pid,
 		"up" if browser_running else "idle",
 		requests,
+		tabs_suffix,
 		" url=" if len(cur_url) > 0 else "",
 		cur_url,
 		allocator = allocator,
@@ -2587,14 +2612,23 @@ _handle_daemon_client :: proc(d: ^_Browser_Daemon, client_fd: posix.FD) {
 		// P0-3: Verify Chrome/CDP liveness accurately and reap dead Chrome cleanly!
 		browser_alive := _daemon_check_browser_alive(d)
 		cur_url := ""
+		tabs_json := ""
+		tab_count := 0
 		if browser_alive {
 			if u, uerr := driver.eval_string(d.session, "location.href", d.allocator, 2000); uerr == .None {
 				cur_url = u
 			} else {
 				browser_alive = _daemon_check_browser_alive(d)
 			}
+			if browser_alive {
+				if tj, terr := driver.list_tabs_json(d.session, d.allocator); terr == .None {
+					tabs_json = tj
+					tab_count = len(d.session.tabs)
+				}
+			}
 		}
 		defer delete(cur_url, d.allocator)
+		defer delete(tabs_json, d.allocator)
 
 		cdp.jw_begin_object(&jw)
 		cdp.jw_kv_bool(&jw, "ok", true)
@@ -2606,6 +2640,12 @@ _handle_daemon_client :: proc(d: ^_Browser_Daemon, client_fd: posix.FD) {
 		cdp.jw_kv_bool(&jw, "browser_running", browser_alive)
 		cdp.jw_kv_int(&jw, "requests", d.request_count)
 		cdp.jw_kv_string(&jw, "url", cur_url)
+		if tab_count > 0 {
+			cdp.jw_kv_int(&jw, "tab_count", i64(tab_count))
+		}
+		if len(tabs_json) > 0 {
+			cdp.jw_kv_raw(&jw, "tabs", tabs_json)
+		}
 		cdp.jw_end_object(&jw)
 		cdp.jw_end_object(&jw)
 		_ = daemon.ipc_write_line(client_fd, cdp.jw_string(&jw), 3000)
@@ -3022,6 +3062,8 @@ _daemon_exec_single_step :: proc(
 		derr = driver.dblclick(s, st.selector, timeout)
 	case .Hover:
 		derr = driver.hover(s, st.selector, timeout)
+	case .Drag:
+		derr = driver.drag_and_drop(s, st.selector, st.target, timeout)
 	case .Fill:
 		val := st.value if len(st.value) > 0 else st.text
 		derr = driver.fill(s, st.selector, val, timeout)
@@ -3055,6 +3097,88 @@ _daemon_exec_single_step :: proc(
 		} else if st.ms > 0 {
 			time.sleep(time.Duration(st.ms) * time.Millisecond)
 		}
+	case .Wait_Download:
+		dl, dl_err := driver.wait_download(s, st.filename_contains, i64(st.min_bytes), timeout, allocator)
+		if dl_err != .None {
+			derr = dl_err
+		} else {
+			res.output = runner.format_download_result_json(&dl, allocator)
+			res.artifact_path, _ = strings.clone(dl.saved_path, allocator)
+		}
+		driver.download_result_destroy(&dl)
+	case .Wait_Popup:
+		tab, perr := driver.wait_popup(s, timeout, allocator)
+		if perr != .None {
+			derr = perr
+		} else {
+			res.output = runner.format_tab_info_json(&tab, allocator)
+		}
+		driver.tab_info_destroy(&tab, allocator)
+	case .Switch_Tab:
+		derr = driver.switch_tab(
+			s,
+			driver.Switch_Tab_Options{
+				index          = st.tab_index,
+				has_index      = st.has_tab_index,
+				url_contains   = st.url_contains,
+				title_contains = st.title_contains,
+				latest         = st.latest,
+			},
+		)
+	case .Close_Tab:
+		derr = driver.close_tab(s)
+	case .Tabs:
+		tabs_json, terr := driver.list_tabs_json(s, allocator)
+		if terr != .None {
+			derr = terr
+		} else {
+			res.output = tabs_json
+		}
+	case .Set_Cookie:
+		cookie_url := ""
+		if len(st.url) > 0 {
+			cookie_url = runner.resolve_url(base_url, st.url, allocator)
+		}
+		defer delete(cookie_url, allocator)
+		derr = driver.set_cookie(
+			s,
+			driver.Cookie_Input{
+				name        = st.name,
+				value       = st.value,
+				url         = cookie_url,
+				domain      = st.domain,
+				path        = st.cookie_path,
+				same_site   = st.same_site,
+				expires     = st.expires,
+				http_only   = st.http_only,
+				secure      = st.secure,
+				has_expires = st.has_expires,
+			},
+		)
+	case .Clear_Cookies:
+		derr = driver.clear_cookies(s)
+	case .Get_Cookies:
+		urls_arr: [1]string
+		urls_slice: []string
+		owned_u := ""
+		if len(st.url) > 0 {
+			owned_u = runner.resolve_url(base_url, st.url, allocator)
+			urls_arr[0] = owned_u
+			urls_slice = urls_arr[:]
+		}
+		defer delete(owned_u, allocator)
+		cjson, cerr := driver.get_cookies(s, urls_slice, allocator)
+		if cerr != .None {
+			derr = cerr
+		} else {
+			res.output = cjson
+		}
+	case .Set_Storage:
+		derr = driver.set_storage(s, st.storage_kind, st.key, st.value)
+	case .Remove_Storage:
+		derr = driver.remove_storage(s, st.storage_kind, st.key)
+	case .Clear_Storage:
+		derr = driver.clear_storage(s, st.storage_kind)
 	case .Expect:
 		// P0-2: Reuse hardened runner.exec_expect_auto_retry (hard_err + ambiguous .Hidden + negate guards)!
 		ok, code, msg := runner.exec_expect_auto_retry(s, st, timeout, allocator)
@@ -3377,6 +3501,71 @@ _build_shorthand_step_json :: proc(
 			return "", fmt.aprintf("error: usage: mimir browser run %s <selector>", act, allocator = allocator), false
 		}
 		cdp.jw_kv_string(&jw, "selector", rest[0])
+	case "drag":
+		if len(rest) != 2 {
+			return "", fmt.aprintf("error: usage: mimir browser run drag <src_selector> <dst_selector>", allocator = allocator), false
+		}
+		cdp.jw_kv_string(&jw, "selector", rest[0])
+		cdp.jw_kv_string(&jw, "target", rest[1])
+	case "set_cookie":
+		if len(rest) < 2 || len(rest) > 3 {
+			return "", fmt.aprintf("error: usage: mimir browser run set_cookie <name> <value> [url]", allocator = allocator), false
+		}
+		cdp.jw_kv_string(&jw, "name", rest[0])
+		cdp.jw_kv_string(&jw, "value", rest[1])
+		if len(rest) == 3 {
+			cdp.jw_kv_string(&jw, "url", rest[2])
+		}
+	case "clear_cookies", "get_cookies", "wait_popup", "close_tab", "tabs":
+		if len(rest) != 0 {
+			return "", fmt.aprintf("error: usage: mimir browser run %s", act, allocator = allocator), false
+		}
+	case "set_storage":
+		if len(rest) != 3 {
+			return "", fmt.aprintf("error: usage: mimir browser run set_storage <local|session> <key> <value>", allocator = allocator), false
+		}
+		cdp.jw_kv_string(&jw, "kind", rest[0])
+		cdp.jw_kv_string(&jw, "key", rest[1])
+		cdp.jw_kv_string(&jw, "value", rest[2])
+	case "remove_storage":
+		if len(rest) != 2 {
+			return "", fmt.aprintf("error: usage: mimir browser run remove_storage <local|session> <key>", allocator = allocator), false
+		}
+		cdp.jw_kv_string(&jw, "kind", rest[0])
+		cdp.jw_kv_string(&jw, "key", rest[1])
+	case "clear_storage":
+		if len(rest) > 1 {
+			return "", fmt.aprintf("error: usage: mimir browser run clear_storage [local|session|all]", allocator = allocator), false
+		}
+		if len(rest) == 1 {
+			cdp.jw_kv_string(&jw, "kind", rest[0])
+		}
+	case "wait_download":
+		if len(rest) > 1 {
+			return "", fmt.aprintf("error: usage: mimir browser run wait_download [filename_contains]", allocator = allocator), false
+		}
+		if len(rest) == 1 {
+			cdp.jw_kv_string(&jw, "filename_contains", rest[0])
+		}
+	case "switch_tab":
+		if len(rest) != 1 {
+			return "", fmt.aprintf("error: usage: mimir browser run switch_tab <index|latest|url_substr>", allocator = allocator), false
+		}
+		if rest[0] == "latest" {
+			cdp.jw_kv_bool(&jw, "latest", true)
+		} else if _is_all_ascii_digits(rest[0]) {
+			idx, iok := strconv.parse_int(rest[0], 10)
+			if !iok || idx < 0 {
+				return "", fmt.aprintf("error: invalid tab index %q", rest[0], allocator = allocator), false
+			}
+			cdp.jw_kv_int(&jw, "index", i64(idx))
+		} else if strings.has_prefix(rest[0], "title=") {
+			cdp.jw_kv_string(&jw, "title_contains", rest[0][6:])
+		} else if strings.has_prefix(rest[0], "url=") {
+			cdp.jw_kv_string(&jw, "url_contains", rest[0][4:])
+		} else {
+			cdp.jw_kv_string(&jw, "url_contains", rest[0])
+		}
 	case "fill":
 		if len(rest) != 2 {
 			return "", fmt.aprintf("error: usage: mimir browser run fill <selector> <value>", allocator = allocator), false
@@ -3582,7 +3771,7 @@ _expect_kind_to_str :: proc "contextless" (k: runner.Expect_Kind) -> string {
 }
 
 // Serialize a loaded TOML/JSON `runner.Scenario` into canonical JSON for daemon IPC.
-@(private = "file", require_results)
+@(private = "package", require_results)
 _serialize_scenario_to_json :: proc(sc: ^runner.Scenario, allocator: mem.Allocator) -> (string, bool) {
 	jw: cdp.JSON_Writer
 	if cdp.jw_init(&jw, 512, allocator) != .None {
@@ -3609,6 +3798,7 @@ _serialize_scenario_to_json :: proc(sc: ^runner.Scenario, allocator: mem.Allocat
 		if st.expect_kind != .None { cdp.jw_kv_string(&jw, "assert", _expect_kind_to_str(st.expect_kind)) }
 		if len(st.url) > 0 { cdp.jw_kv_string(&jw, "url", st.url) }
 		if len(st.selector) > 0 { cdp.jw_kv_string(&jw, "selector", st.selector) }
+		if len(st.target) > 0 { cdp.jw_kv_string(&jw, "target", st.target) }
 		if len(st.value) > 0 { cdp.jw_kv_string(&jw, "value", st.value) }
 		if len(st.text) > 0 { cdp.jw_kv_string(&jw, "text", st.text) }
 		if len(st.key) > 0 { cdp.jw_kv_string(&jw, "key", st.key) }
@@ -3617,6 +3807,13 @@ _serialize_scenario_to_json :: proc(sc: ^runner.Scenario, allocator: mem.Allocat
 		if len(st.reduced_motion) > 0 { cdp.jw_kv_string(&jw, "reduced_motion", st.reduced_motion) }
 		if len(st.expr) > 0 { cdp.jw_kv_string(&jw, "expr", st.expr) }
 		if len(st.out) > 0 { cdp.jw_kv_string(&jw, "out", st.out) }
+		if len(st.domain) > 0 { cdp.jw_kv_string(&jw, "domain", st.domain) }
+		if len(st.cookie_path) > 0 { cdp.jw_kv_string(&jw, "path", st.cookie_path) }
+		if len(st.same_site) > 0 { cdp.jw_kv_string(&jw, "same_site", st.same_site) }
+		if len(st.storage_kind) > 0 { cdp.jw_kv_string(&jw, "kind", st.storage_kind) }
+		if len(st.filename_contains) > 0 { cdp.jw_kv_string(&jw, "filename_contains", st.filename_contains) }
+		if len(st.url_contains) > 0 { cdp.jw_kv_string(&jw, "url_contains", st.url_contains) }
+		if len(st.title_contains) > 0 { cdp.jw_kv_string(&jw, "title_contains", st.title_contains) }
 		if len(st.mode) > 0 { cdp.jw_kv_string(&jw, "mode", st.mode) }
 		if len(st.format) > 0 { cdp.jw_kv_string(&jw, "format", st.format) }
 		if len(st.wait_until) > 0 { cdp.jw_kv_string(&jw, "wait_until", st.wait_until) }
@@ -3641,12 +3838,18 @@ _serialize_scenario_to_json :: proc(sc: ^runner.Scenario, allocator: mem.Allocat
 		if st.max_depth > 0 { cdp.jw_kv_int(&jw, "max_depth", i64(st.max_depth)) }
 		if st.max_bytes > 0 { cdp.jw_kv_int(&jw, "max_bytes", i64(st.max_bytes)) }
 		if st.quality > 0 { cdp.jw_kv_int(&jw, "quality", i64(st.quality)) }
+		if st.min_bytes > 0 { cdp.jw_kv_int(&jw, "min_bytes", i64(st.min_bytes)) }
+		if st.has_tab_index { cdp.jw_kv_int(&jw, "index", i64(st.tab_index)) }
 		if st.dx != 0 { cdp.jw_kv_float(&jw, "dx", st.dx) }
 		if st.dy != 0 { cdp.jw_kv_float(&jw, "dy", st.dy) }
+		if st.has_expires { cdp.jw_kv_float(&jw, "expires", st.expires) }
 		if st.has_accept { cdp.jw_kv_bool(&jw, "accept", st.accept) }
 		if st.interactive_only { cdp.jw_kv_bool(&jw, "interactive_only", true) }
 		if st.exact { cdp.jw_kv_bool(&jw, "exact", true) }
 		if st.negate { cdp.jw_kv_bool(&jw, "negate", true) }
+		if st.http_only { cdp.jw_kv_bool(&jw, "http_only", true) }
+		if st.secure { cdp.jw_kv_bool(&jw, "secure", true) }
+		if st.latest { cdp.jw_kv_bool(&jw, "latest", true) }
 		if len(st.files) > 0 {
 			cdp.jw_key(&jw, "files")
 			cdp.jw_begin_array(&jw)

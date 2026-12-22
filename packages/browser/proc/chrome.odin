@@ -321,7 +321,7 @@ chrome_launch :: proc(
 		return nil, "", perr
 	}
 
-	argv, aerr := make([dynamic]string, 0, 24 + len(opts.extra_args), allocator)
+	argv, aerr := make([dynamic]string, 0, 42 + len(opts.extra_args), allocator)
 	if aerr != .None {
 		_ = os.remove_all(profile_dir)
 		delete(profile_dir, allocator)
@@ -336,7 +336,7 @@ chrome_launch :: proc(
 	_, _ = append(&argv, browser_bin)
 	_, _ = append(&argv, user_data_arg)
 	if !opts.headed {
-		_, _ = append(&argv, "--headless=new")
+		_, _ = append(&argv, "--headless=new", "--no-startup-window")
 	}
 	_, _ = append(&argv,
 		"--remote-debugging-port=0",
@@ -349,7 +349,22 @@ chrome_launch :: proc(
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-extensions",
+		"--disable-component-extensions-with-background-pages",
 		"--mute-audio",
+		"--disable-background-networking",
+		"--disable-component-update",
+		"--disable-default-apps",
+		"--disable-sync",
+		"--metrics-recording-only",
+		"--no-pings",
+		"--disable-client-side-phishing-detection",
+		"--disable-hang-monitor",
+		"--disable-ipc-flooding-protection",
+		"--disable-popup-blocking",
+		"--disable-breakpad",
+		"--password-store=basic",
+		"--use-mock-keychain",
+		"--disable-features=BackForwardCache,SpareRendererForSitePerProcess,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,AcceptCHFrame",
 	)
 
 	win_size_arg := ""
@@ -371,6 +386,9 @@ chrome_launch :: proc(
 	}
 	for extra in opts.extra_args {
 		_, _ = append(&argv, extra)
+	}
+	if opts.headed {
+		_, _ = append(&argv, "about:blank")
 	}
 
 	// Isolate XDG config/cache inside the unique profile dir so Chrome 136+ crashpad_handler

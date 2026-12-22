@@ -153,8 +153,8 @@ screenshot :: proc(
 			opts.timeout_ms,
 		)
 		defer {
+			release_step_objects_on(s, tgt.owner_session_id)
 			action_target_destroy(&tgt)
-			release_step_objects(s)
 		}
 		if terr != .None {
 			return terr
