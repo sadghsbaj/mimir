@@ -1,0 +1,156 @@
+# Mimir Browser & E2E Reference (`mimir test e2e`, `mimir browser`)
+
+Dependency-free native Odin Chrome-CDP engine (zero Playwright, zero Puppeteer, zero Node runtime required). Provides both declarative batch E2E scenarios (`mimir test e2e`) and a persistent interactive background Chrome daemon (`mimir browser`) for AI agents.
+
+## 1. Browser Discovery & Security Contracts
+
+- **Discovery priority:** `--browser <path>` -> `MIMIR_BROWSER` env -> `[test.e2e].browser` -> `PATH` (`chromium`, `chromium-browser`, `google-chrome`, `google-chrome-stable`) -> OS install paths (Linux `/usr/bin/*`, `/snap/bin/chromium`; macOS `/Applications/Google Chrome.app/...`). Missing binary fails fast with `E[X9451]` and exit `2`.
+- **Sandbox policy (`--no-sandbox` / `[test.e2e].no_sandbox`):** `auto` (default: adds `--no-sandbox` only inside containers or as root), `always` (always pass `--no-sandbox`), `never` (keep Chrome sandbox enabled).
+- **Zero orphan Chrome processes:** Chrome runs in its own PGID with `PR_SET_PDEATHSIG(SIGKILL)` on Linux, isolated `--user-data-dir` (cleaned up on close), and continuous stderr ring-buffer draining.
+- **Workspace confinement:** All screenshot, recording, upload, and `mock` `body_file` paths are symlink-safely confined inside `project_root` / `run_dir` (`X9465` on escape).
+- **Daemon IPC security:** Per-session AF_UNIX socket (`0600` in `0700` dir, 103-byte `sun_path` hash fallback), exclusive `flock()`, OS peer UID verification (`SO_PEERCRED` / `getpeereid`), constant-time 128-bit random token auth in `daemon-<session>.json` (`0600`), and idle auto-shutdown (`--idle-timeout`, default `900s`).
+- **Artifacts:** E2E runs write into `.mimir/cache/e2e/runs/<run-id>/` (auto `.gitignore` with `*\n`) and prune oldest runs to `[test.e2e].max_runs` (default `20`).
+
+## 2. Declarative E2E Runner: `mimir test e2e`
+
+```bash
+mimir test e2e [files/dirs...] [flags]
+```
+
+- **Scenario resolution:** `--steps <json>` (inline array or object) | explicit `[files/dirs...]` (`*.e2e.toml` / `*.e2e.json`) | auto-discover `[test.e2e].dir` (default `tests/e2e`) matching `[test.e2e].pattern`.
+- **Dev server lifecycle:** If `[test.e2e].start_command` is set (and `--url` does not override to a different URL), checks `reuse_existing_server` (HTTP 200..399 at `url + ready_path`), starts directly via `execve` (no shell), polls readiness, and stops `-PGID` on exit.
+- **Isolation:** Shares one Chrome process across all scenarios in a run; each scenario runs in its own isolated `BrowserContext` (fresh cookies/storage).
+
+### `mimir test e2e` Flags
+| Flag | Values / Default | Meaning |
+|---|---|---|
+| `--url <url>` | URL | Override base URL (default `[test.e2e].url` = `http://127.0.0.1:5173`). |
+| `--steps <json>` | JSON array/object | Run inline scenario without a file (cannot combine with positional paths). |
+| `--browser <path>` | path | Explicit Chrome/Chromium binary. |
+| `--headed` / `--headless` | bool (def headless) | Visible window vs `--headless=new` (mutually exclusive). |
+| `--viewport <v>` | `desktop\|laptop\|tablet\|mobile\|WxH` | Viewport preset (`1440x900`, `1280x800`, `768x1024`, `390x844`) or `WxH` (def `1280x720`). |
+| `--video` | bool | Record screencast (MP4 via `ffmpeg` if available, else JPEG frames + `ffconcat`). |
+| `--timeout-ms <N>` | `1..300000` | Default step/action/expect/navigation timeout override (CLI > scenario `timeout_ms` > config). |
+| `--fail-on-console-error` | bool | Fail scenario on any `console.error` or uncaught `pageerror` (default `true` in config). |
+| `--no-fail-on-console-error` | bool | Disable failing scenario on `console.error` or uncaught `pageerror` (overrides config/scenario). |
+| `--fail-on-network-error` | bool | Fail scenario on failed or 4xx/5xx HTTP responses. |
+| `--no-screenshot-on-failure` | bool | Disable automatic `failure-step-NN.png` artifact on failure. |
+| `--no-sandbox <m>` | `auto\|always\|never` | Chrome sandbox policy. |
+| `--config <path>` | file path | Explicit `mimir.toml` path. |
+| `--json` | bool | Emit strict RFC 8259 JSONL (`step`, `summary`, and `e2e_summary` for multi-scenario runs). |
+
+## 3. Interactive Browser Daemon: `mimir browser`
+
+Maintains a live persistent tab/session (cookies, DOM, SPA state, `@eN` snapshot refs, mocks) across commands. With `--json`, all commands emit strict RFC 8259 JSONL on `stdout` — including structured error objects (`{"type":"browser_error","ok":false,"code":"...","error":"..."}`) on validation, daemon, or IPC failures. If Chrome exits unexpectedly while the daemon is still alive, re-running `mimir browser start` automatically recycles the stale daemon and launches a fresh Chrome session.
+
+| Command | Flags / Usage | Purpose |
+|---|---|---|
+| `mimir browser start` | `[--session <name>] [--url <url>] [--browser <path>] [--headed\|--headless] [--viewport <v>] [--idle-timeout <s>] [--no-sandbox <m>] [--config <path>] [--json]` | Start detached Chrome daemon (idempotent if already running). |
+| `mimir browser run` | `[--session <name>] [--timeout-ms <N>] (--steps <json> \| --file <path> \| <action> [args...]) [--config <path>] [--json]` | Execute 1-liner shorthand, batch JSON `--steps` (including multi-line JSON), or `.e2e.toml`/`.e2e.json` `--file` on the live session. `--json` emits `{"type":"browser_run","ok":...,"session":"...","result":{...}}`. |
+| `mimir browser snapshot` | `[--session <name>] [--scope <sel>] [-i\|--interactive-only] [--max-depth <N>] [--max-bytes <N>] [--config <path>] [--json]` | Print compact Accessibility tree with `@e1`, `@e2`, ... element refs usable directly as locators. |
+| `mimir browser screenshot` | `[--session <name>] [--out <path>] [--selector <sel>] [--full-page] [--format png\|jpeg] [--quality <1..100>] [--config <path>] [--json]` | Save PNG/JPEG screenshot confined to workspace (default `.mimir/cache/e2e/screenshots/shot-<ms>.png`). |
+| `mimir browser status` | `[--session <name>] [--config <path>] [--json]` | Report running/stopped state (`busy: true` if daemon PID is alive but busy on status timeout), PID, Chrome liveness, request count, current URL. |
+| `mimir browser stop` | `[--session <name>] [--config <path>] [--json]` | Gracefully shut down daemon and Chrome and wait for clean teardown. |
+
+### `mimir browser run` Shorthand Actions
+`goto <url>`, `reload`, `back`, `forward`, `viewport <preset|WxH>`, `click <sel>`, `dblclick <sel>`, `hover <sel>`, `fill <sel> <val>`, `type <sel> <text>`, `press <key> [sel]`, `select <sel> <val>`, `check <sel>`, `uncheck <sel>`, `wait <ms|networkidle|sel>`, `eval <expr>`, `snapshot [scope]`, `screenshot [out]`, `expect <kind> [args...]`.
+
+## 4. Locator Grammar
+
+Locators support strict single-match enforcement (multiple matches fail with `X9455` with top-5 candidate disambiguation) and `>>` chaining across descendant, open Shadow DOM, and same-origin `<iframe>` boundaries:
+
+| Syntax | Meaning | Example |
+|---|---|---|
+| `@eN` | Ref from last `snapshot` (stale after navigation -> `X9456`) | `@e3` |
+| `role=<r>[attrs]` | ARIA role + optional `name="..."`, `name~="..."`, `exact`, `checked`, `disabled`, `level=N`, `pressed` | `role=button[name="Sign in"]` |
+| `text=<s\|"s">` / `text==<s>` | Substring / exact visible text match | `text=Welcome`, `text=="Exact"` |
+| `label=<s>` / `label==<s>` | Form control by associated `<label>` / `aria-label` | `label=Email` |
+| `placeholder=<s>` / `placeholder==<s>` | Input by `placeholder` attribute | `placeholder="Search..."` |
+| `testid=<id>` | Element by `[<testid_attr>="<id>"]` (default `data-testid`; configurable via `[test.e2e].testid_attr`) | `testid=submit-btn` |
+| `css=<sel>` or bare `<sel>` | CSS selector (pierces open shadow roots & same-origin `<iframe>` via `>>`) | `#email`, `form.login >> input[type=email]`, `iframe#checkout >> role=button[name="Pay"]` |
+| `first` / `last` / `nth=<N>` | Chain narrowing combinators | `role=listitem >> nth=0` |
+
+## 5. All 27 E2E Step Kinds & 18 Expect Assertions
+
+### Step Actions (`action` / `kind` / `do`)
+| Category | Actions & Key Fields |
+|---|---|
+| Navigation | `goto` (`url`, `wait_until`: `load\|domcontentloaded\|networkidle\|commit`), `reload` (`wait_until`), `back`, `forward` |
+| Emulation | `viewport` (`preset` or `width`+`height`), `media` (`color_scheme`: `dark\|light\|no-preference`, `reduced_motion`: `reduce\|no-preference`) |
+| Pointer & Form | `click` (`selector`), `dblclick` (`selector`), `hover` (`selector`), `fill` (`selector`, `value`), `type` (`selector`, `text`, `delay_ms`), `press` (`key`, optional `selector`), `select` (`selector`, `value`), `check` (`selector`), `uncheck` (`selector`), `upload` (`selector`, `files` or `file`), `scroll` (`dx`, `dy`, optional `selector`) |
+| Dialogs & Waits | `dialog` (`accept` bool, `prompt_text`), `wait` (`ms` \| `selector` + `state`: `visible\|attached\|hidden\|detached` \| `url` + `exact` \| `text` \| `state="networkidle"`) |
+| Assertions | `expect` (`assert`, `selector`, `text`, `value`, `attr`, `count`, `url`, `expr`, `exact`, `negate`/`not`, `timeout_ms`) |
+| Network Mocks | `mock` (`url` pattern, `method`, `status`, `content_type`, `body` \| `body_json` \| `body_file`, `headers`, `delay_ms`, `times`, `fail_reason`), `unmock` (optional `url`). Note: `body_json` is a JSON string in `.e2e.toml` (`body_json = '{"ok":true}'`), while JSON `--steps`/`.e2e.json` accepts either a JSON string or an inline JSON object/array (`"body_json":{"ok":true}`). |
+| Inspection & Media | `eval` (`expr`), `snapshot` (`scope`, `interactive_only`, `max_depth`, `max_bytes`), `screenshot` (`out`, `mode`: `viewport\|full_page\|selector`, `selector`, `format`: `png\|jpeg`, `quality`), `record_start` (`out`, `quality`), `record_stop` (`out`). Note: `screenshot.out` relative paths resolve against `run_dir` in `mimir test e2e` (absolute paths rejected with `X9465`), against `cwd` in `mimir browser screenshot` / shorthand `browser run screenshot`, and against `project_root` in batch `browser run --steps`/`--file` (all confined to `project_root`). |
+
+### All 18 `expect` Assert Kinds
+`visible`, `hidden`, `text`, `text_contains`, `value`, `checked`, `unchecked`, `enabled`, `disabled`, `count`, `attr` (`attribute`), `url`, `url_contains`, `title`, `title_contains`, `eval` (`truthy`), `console_clean`, `network_ok`. (Auto-retries up to `timeout_ms`; supports `negate = true`; hard locator/CDP errors never invert to pass.)
+
+## 6. Exit Codes & Error Codes (`X9450..X9479`)
+
+| Exit Code | Meaning |
+|---|---|
+| `0` | All E2E scenarios / browser commands succeeded (or `status`/`stop` succeeded). |
+| `1` | Scenario/step/assertion/console/network failure, daemon not running, or invalid `mimir.toml`. |
+| `2` | CLI usage/flag error, invalid TOML/JSON DSL (`X9470..X9473`), missing scenario files, or Chrome not found (`X9451`). |
+| `3` | IPC/filesystem I/O error or OOM. |
+
+| Code | Meaning | Code | Meaning |
+|---|---|---|---|
+| `X9450` | CDP protocol/transport failure | `X9463` | JS `eval` exception |
+| `X9451` | Chrome/Chromium binary not found | `X9464` | Invalid driver argument |
+| `X9452` | Chrome process launch failure | `X9465` | Path escapes workspace/run_dir |
+| `X9453` | Invalid locator syntax | `X9466` | Artifact/file I/O error |
+| `X9454` | Element not found | `X9467` | Memory allocation failure |
+| `X9455` | Ambiguous locator (>1 match) | `X9470` | DSL TOML/JSON syntax error |
+| `X9456` | Stale `@eN` snapshot ref | `X9471` | Unknown DSL key |
+| `X9457` | Element not actionable | `X9472` | DSL field type mismatch |
+| `X9458` | Element not visible | `X9473` | DSL step validation error |
+| `X9459` | Element not enabled | `X9474` | `expect` assertion failed |
+| `X9460` | Element not editable | `X9475` | `console.error` / uncaught `pageerror` |
+| `X9461` | Element obscured by another node | `X9476` | Failed or 4xx/5xx HTTP response |
+| `X9462` | Action / wait / navigation timeout | | |
+
+## 7. Copy-Pasteable Examples
+
+### Declarative `.e2e.toml` Scenario
+```toml
+name = "login-flow"
+base_url = "http://127.0.0.1:5173"
+viewport = "desktop"
+fail_on_console_error = true
+
+[[steps]]
+action = "goto"
+url = "/login"
+
+[[steps]]
+action = "fill"
+selector = "label=Email"
+value = "alice@example.com"
+
+[[steps]]
+action = "click"
+selector = "role=button[name=\"Sign in\"]"
+
+[[steps]]
+action = "expect"
+assert = "url_contains"
+url = "/dashboard"
+```
+
+### Inline E2E & Interactive Agent Session
+```bash
+# One-shot inline E2E check (JSONL)
+mimir test e2e --url http://127.0.0.1:5173 --json \
+  --steps '[{"action":"goto","url":"/"},{"action":"expect","assert":"text_contains","selector":"h1","text":"Dashboard"}]'
+
+# Persistent interactive agent workflow
+mimir browser start --url http://127.0.0.1:5173
+mimir browser snapshot -i
+mimir browser run fill "#email" "alice@example.com"
+mimir browser run click "@e2"
+mimir browser run expect text_contains "#status" "Signed in"
+mimir browser screenshot --out .mimir/cache/e2e/after-login.png
+mimir browser stop
+```

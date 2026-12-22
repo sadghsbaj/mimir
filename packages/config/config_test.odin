@@ -72,6 +72,17 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
 	testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
 	testing.expect_value(t, len(cfg.map_cfg.entry_points), 0)
+	testing.expect(t, cfg.has_test, "template must include explicit [test] defaults")
+	testing.expect_value(t, cfg.test.runner, Test_Runner.Auto)
+	testing.expect_value(t, len(cfg.test.runner_cmd), 0)
+	testing.expect_value(t, len(cfg.test.test_patterns), 3)
+	testing.expect_value(t, cfg.test.timeout_ms, DEFAULT_TEST_TIMEOUT_MS)
+	testing.expect_value(t, cfg.test.coverage_provider, Test_Coverage_Provider.Auto)
+	testing.expect_value(t, len(cfg.test.setup_files), 0)
+	testing.expect(t, !cfg.test.has_mutate, "template must keep [test.mutate] opt-in")
+	testing.expect(t, !cfg.test.has_fuzz, "template must keep [test.fuzz] opt-in")
+	testing.expect(t, !cfg.test.has_e2e, "template must keep [test.e2e] opt-in")
+	testing.expect_value(t, cfg.test.e2e.url, DEFAULT_TEST_E2E_URL)
 
 	testing.expect_value(t, len(cfg.workspace.include), 1)
 	if len(cfg.workspace.include) == 1 {
@@ -131,6 +142,10 @@ test_valid_workspace_only_opt_in :: proc(t: ^testing.T) {
 	testing.expect_value(t, cfg.map_cfg.max_file_size, DEFAULT_MAP_MAX_FILE_SIZE)
 	testing.expect_value(t, len(cfg.map_cfg.test_patterns), 3)
 	testing.expect_value(t, len(cfg.map_cfg.entry_points), 0)
+	testing.expect(t, !cfg.has_test, "[test] must be optional opt-in")
+	testing.expect_value(t, cfg.test.runner, Test_Runner.Auto)
+	testing.expect_value(t, cfg.test.timeout_ms, DEFAULT_TEST_TIMEOUT_MS)
+	testing.expect_value(t, cfg.test.e2e.viewport, DEFAULT_TEST_E2E_VIEWPORT)
 	testing.expect_value(t, len(cfg.overrides), 0)
 	testing.expect_value(t, cfg.workspace.threads, 0)
 	testing.expect_value(t, cfg.workspace.respect_gitignore, true)
@@ -790,6 +805,16 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, lint_found && lint_spec != nil && !lint_spec.required && lint_spec.allow_in_override)
 	map_spec, map_found := find_section_spec("map")
 	testing.expect(t, map_found && map_spec != nil && !map_spec.required && !map_spec.allow_in_override)
+	test_spec, test_found := find_section_spec("test")
+	testing.expect(t, test_found && test_spec != nil && !test_spec.required && !test_spec.allow_in_override)
+	mut_spec, mut_found := find_subtable_spec("test.mutate")
+	testing.expect(t, mut_found && mut_spec != nil && mut_spec.sub_section == "test.mutate")
+	fuzz_spec, fuzz_found := find_subtable_spec("test.fuzz")
+	testing.expect(t, fuzz_found && fuzz_spec != nil && fuzz_spec.sub_section == "test.fuzz")
+	e2e_spec, e2e_found := find_subtable_spec("test.e2e")
+	testing.expect(t, e2e_found && e2e_spec != nil && e2e_spec.sub_section == "test.e2e")
+	_, missing_sub := find_subtable_spec("test.bogus")
+	testing.expect(t, !missing_sub)
 	_, missing_found := find_section_spec("nonexistent")
 	testing.expect(t, !missing_found)
 	testing.expect(t, is_config_diag_code(DIAG_X_CFG_NOT_FOUND))
@@ -809,12 +834,17 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(all_text, "[fmt]"))
 	testing.expect(t, strings.contains(all_text, "[lint]"))
 	testing.expect(t, strings.contains(all_text, "[map]"))
+	testing.expect(t, strings.contains(all_text, "[test]"))
+	testing.expect(t, strings.contains(all_text, "[test.mutate]"))
+	testing.expect(t, strings.contains(all_text, "[test.fuzz]"))
+	testing.expect(t, strings.contains(all_text, "[test.e2e]"))
 	testing.expect(t, strings.contains(all_text, "[[overrides]]"))
 	testing.expect(t, strings.contains(all_text, "[[boundaries]]"))
 	testing.expect(t, strings.contains(all_text, "fmt: table (optional) - override fields from [fmt]"))
 	testing.expect(t, strings.contains(all_text, "lint: table (optional) - override fields from [lint]"))
 	testing.expect(t, !strings.contains(all_text, "map: table (optional) - override fields from [map]"))
-	testing.expect(t, len(all_text) < 4000, "full schema must remain compact (< 1000 tokens)")
+	testing.expect(t, !strings.contains(all_text, "test: table (optional) - override fields from [test]"))
+	testing.expect(t, len(all_text) < 8000, "full schema must remain compact (< 2000 tokens)")
 
 	// Single section "workspace".
 	sb_ws: strings.Builder
@@ -903,6 +933,41 @@ test_write_schema :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(map_text, "entry_points: glob[] (optional)"))
 	testing.expect(t, !strings.contains(map_text, "[workspace]"))
 	testing.expect(t, !strings.contains(map_text, "[lint]"))
+
+	// Single section "test" (renders [test] + nested [test.mutate], [test.fuzz], [test.e2e]).
+	sb_test: strings.Builder
+	strings.builder_init(&sb_test, alloc)
+	defer strings.builder_destroy(&sb_test)
+	ok_test, err_test := write_schema(strings.to_writer(&sb_test), "test")
+	testing.expect(t, ok_test)
+	testing.expect(t, err_test == .None)
+	test_text := strings.to_string(sb_test)
+	testing.expect(t, strings.contains(test_text, "[test] (optional)"))
+	testing.expect(t, strings.contains(test_text, `runner: "auto"|"vitest"|"node"|"custom" (optional)`))
+	testing.expect(t, strings.contains(test_text, "[test.mutate] (optional)"))
+	testing.expect(t, strings.contains(test_text, "[test.fuzz] (optional)"))
+	testing.expect(t, strings.contains(test_text, "[test.e2e] (optional)"))
+	testing.expect(t, !strings.contains(test_text, "[workspace]"))
+	testing.expect(t, !strings.contains(test_text, "[map]"))
+
+	// Dotted subtable filters: "test.mutate", "test.fuzz", "test.e2e".
+	for sub in ([?]struct{ filter, header, field, excluded: string }{
+		{"test.mutate", "[test.mutate] (optional)", "dry_run_timeout_ms: int[5000..600000]", "[test.e2e]"},
+		{"test.fuzz", "[test.fuzz] (optional)", `loader: "auto"|"native"|"tsx"|"esbuild"`, "[test.mutate]"},
+		{"test.e2e", "[test.e2e] (optional)", `no_sandbox: "auto"|"always"|"never"`, "[test.fuzz]"},
+	}) {
+		sb_sub: strings.Builder
+		strings.builder_init(&sb_sub, alloc)
+		defer strings.builder_destroy(&sb_sub)
+		ok_s, err_s := write_schema(strings.to_writer(&sb_sub), sub.filter)
+		testing.expect(t, ok_s)
+		testing.expect(t, err_s == .None)
+		sub_text := strings.to_string(sb_sub)
+		testing.expect(t, strings.contains(sub_text, sub.header))
+		testing.expect(t, strings.contains(sub_text, sub.field))
+		testing.expect(t, !strings.contains(sub_text, sub.excluded))
+		testing.expect(t, !strings.contains(sub_text, "[test] (optional)"))
+	}
 
 	// Single section "overrides".
 	sb_ovr: strings.Builder
@@ -2762,18 +2827,19 @@ foo = "bar"
 
 	// Missing_Required: workspace.threads, fmt.css_order (2)
 	testing.expect_value(t, d.missing_required_count, 2)
-	// Missing_Optional: [check], [map] (2)
-	testing.expect_value(t, d.missing_optional_count, 2)
+	// Missing_Optional: [check], [map], [test] (3)
+	testing.expect_value(t, d.missing_optional_count, 3)
 	// Unknown_Or_Deprecated: fmt.old_removed_opt, lint.rules.bogus/nonexistent-rule, [legacy_section] (3)
 	testing.expect_value(t, d.unknown_count, 3)
 	// Customized: workspace.include, fmt.line_width, fmt.quotes, lint.rules.no-explicit-any, overrides[0] (5)
 	testing.expect_value(t, d.customized_count, 5)
 
-	// Verify deterministic ordering: workspace -> check -> fmt -> lint -> map -> overrides -> legacy_section.
+	// Verify deterministic ordering: workspace -> check -> fmt -> lint -> map -> test -> overrides -> legacy_section.
 	saw_ws_threads := false
 	saw_fmt_css_order := false
 	saw_missing_check := false
 	saw_missing_map := false
+	saw_missing_test := false
 	saw_unknown_fmt := false
 	saw_unknown_rule := false
 	saw_unknown_sec := false
@@ -2792,10 +2858,12 @@ foo = "bar"
 			sec_rank = 3
 		case "map":
 			sec_rank = 4
-		case "overrides":
+		case "test", "test.mutate", "test.fuzz", "test.e2e":
 			sec_rank = 5
-		case "legacy_section":
+		case "overrides":
 			sec_rank = 6
+		case "legacy_section":
+			sec_rank = 7
 		}
 		testing.expectf(t, sec_rank >= last_order, "expected deterministic schema section ordering, got %s after rank %d", it.section, last_order)
 		last_order = sec_rank
@@ -2813,6 +2881,9 @@ foo = "bar"
 		}
 		if it.category == .Missing_Optional && it.section == "map" && it.is_section {
 			saw_missing_map = true
+		}
+		if it.category == .Missing_Optional && it.section == "test" && it.is_section {
+			saw_missing_test = true
 		}
 		if it.category == .Unknown_Or_Deprecated && it.section == "fmt" && it.key == "old_removed_opt" {
 			saw_unknown_fmt = true
@@ -2832,6 +2903,7 @@ foo = "bar"
 	testing.expect(t, saw_fmt_css_order)
 	testing.expect(t, saw_missing_check)
 	testing.expect(t, saw_missing_map)
+	testing.expect(t, saw_missing_test)
 	testing.expect(t, saw_unknown_fmt)
 	testing.expect(t, saw_unknown_rule)
 	testing.expect(t, saw_unknown_sec)
@@ -2902,6 +2974,7 @@ test_config_merge_preserves_comments_values_and_overrides :: proc(t: ^testing.T)
 		testing.expect_value(t, mres.validated_cfg.lint.warnings_as_errors, false)
 		testing.expect(t, !mres.validated_cfg.has_check, "--required-only must NOT add optional [check]")
 		testing.expect(t, !mres.validated_cfg.has_map, "--required-only must NOT add optional [map]")
+		testing.expect(t, !mres.validated_cfg.has_test, "--required-only must NOT add optional [test]")
 
 		// Verify comments, inline comments, and overrides preserved verbatim.
 		testing.expect(t, strings.contains(mres.merged, "# Top project header comment"))
@@ -2926,26 +2999,28 @@ test_config_merge_preserves_comments_values_and_overrides :: proc(t: ^testing.T)
 		testing.expect_value(t, mres2.added_sections, 0)
 	}
 
-	// 2. Full additive merge: inserts missing keys AND missing `[check]` + `[map]` BEFORE `# Custom test overrides` + `[[overrides]]`.
+	// 2. Full additive merge: inserts missing keys AND missing `[check]` + `[map]` + `[test]` BEFORE `# Custom test overrides` + `[[overrides]]`.
 	{
 		mres := merge_config_with_template("mimir.toml", user_cfg, tpl_with_map, Config_Merge_Options{required_only = false}, alloc)
 		defer config_merge_result_destroy(&mres)
 
 		testing.expect_value(t, mres.status, Config_Merge_Status.Ok)
 		testing.expect_value(t, mres.added_keys, 3)
-		testing.expect_value(t, mres.added_sections, 2)
+		testing.expect_value(t, mres.added_sections, 3)
 		testing.expect(t, mres.validated_cfg.valid)
 		testing.expect(t, mres.validated_cfg.has_check)
 		testing.expect(t, mres.validated_cfg.has_map)
+		testing.expect(t, mres.validated_cfg.has_test)
 		testing.expect_value(t, len(mres.validated_cfg.overrides), 1)
 		testing.expect_value(t, mres.validated_cfg.fmt.line_width, 120)
 
 		// Verify inserted sections appear BEFORE the attached overrides comment and `[[overrides]]`.
 		check_idx := strings.index(mres.merged, "[check]")
 		map_idx := strings.index(mres.merged, "[map]")
+		test_idx := strings.index(mres.merged, "[test]")
 		ov_comment_idx := strings.index(mres.merged, "# Custom test overrides")
 		ov_idx := strings.index(mres.merged, "[[overrides]]")
-		testing.expect(t, check_idx >= 0 && map_idx > check_idx && ov_comment_idx > map_idx && ov_idx > ov_comment_idx)
+		testing.expect(t, check_idx >= 0 && map_idx > check_idx && test_idx > map_idx && ov_comment_idx > test_idx && ov_idx > ov_comment_idx)
 
 		// Idempotency: second full merge is a strict no-op!
 		mres2 := merge_config_with_template("mimir.toml", mres.merged, tpl_with_map, Config_Merge_Options{required_only = false}, alloc)
@@ -3590,5 +3665,731 @@ allow = ["src/domain/**", "src/shared/**"]
 		idx_bd := strings.index(m.merged, "# Boundary comment\n[[boundaries]]")
 		idx_ov := strings.index(m.merged, "# Overrides comment\n[[overrides]]")
 		testing.expect(t, idx_map >= 0 && idx_bd > idx_map && idx_ov > idx_bd)
+	}
+}
+
+@(test)
+test_test_defaults_empty_and_partial :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. default_test_config() is strictly zero-alloc (proven with panic_allocator!).
+	{
+		prev := context.allocator
+		context.allocator = runtime.panic_allocator()
+		defer context.allocator = prev
+
+		def := default_test_config()
+		testing.expect_value(t, def.runner, Test_Runner.Auto)
+		testing.expect_value(t, len(def.runner_cmd), 0)
+		testing.expect_value(t, len(def.test_patterns), 3)
+		testing.expect_value(t, def.timeout_ms, DEFAULT_TEST_TIMEOUT_MS)
+		testing.expect_value(t, def.coverage_provider, Test_Coverage_Provider.Auto)
+		testing.expect_value(t, len(def.setup_files), 0)
+		testing.expect(t, !def.has_mutate && !def.has_fuzz && !def.has_e2e)
+
+		testing.expect_value(t, len(def.mutate.include), 1)
+		testing.expect_value(t, def.mutate.include[0], "src/**")
+		testing.expect_value(t, len(def.mutate.exclude), 5)
+		testing.expect_value(t, len(def.mutate.mutators), 1)
+		testing.expect_value(t, def.mutate.mutators[0], "all")
+		testing.expect_value(t, def.mutate.budget, 0)
+		testing.expect_value(t, def.mutate.timeout_ms, 5000)
+		testing.expect_value(t, def.mutate.timeout_factor, 3)
+		testing.expect_value(t, def.mutate.workers, 0)
+		testing.expect_value(t, def.mutate.type_check, true)
+		testing.expect_value(t, def.mutate.cache, true)
+		testing.expect_value(t, def.mutate.dry_run_timeout_ms, 60000)
+
+		testing.expect_value(t, len(def.fuzz.patterns), 2)
+		testing.expect_value(t, def.fuzz.default_time_ms, 5000)
+		testing.expect_value(t, def.fuzz.default_runs, 5000)
+		testing.expect_value(t, def.fuzz.timeout_ms, 250)
+		testing.expect_value(t, def.fuzz.allow_throws, "custom")
+		testing.expect_value(t, def.fuzz.loader, Test_Fuzz_Loader.Auto)
+		testing.expect_value(t, def.fuzz.stub_assets, false)
+
+		testing.expect_value(t, def.e2e.dir, "tests/e2e")
+		testing.expect_value(t, len(def.e2e.pattern), 2)
+		testing.expect_value(t, def.e2e.url, "http://127.0.0.1:5173")
+		testing.expect_value(t, len(def.e2e.start_command), 0)
+		testing.expect_value(t, def.e2e.ready_path, "/")
+		testing.expect_value(t, def.e2e.ready_timeout_ms, 30000)
+		testing.expect_value(t, def.e2e.reuse_existing_server, true)
+		testing.expect_value(t, def.e2e.browser, "")
+		testing.expect_value(t, def.e2e.headless, true)
+		testing.expect_value(t, def.e2e.no_sandbox, Test_E2E_No_Sandbox.Auto)
+		testing.expect_value(t, def.e2e.viewport, "1280x720")
+		testing.expect_value(t, def.e2e.testid_attr, "data-testid")
+		testing.expect_value(t, def.e2e.action_timeout_ms, 5000)
+		testing.expect_value(t, def.e2e.expect_timeout_ms, 5000)
+		testing.expect_value(t, def.e2e.navigation_timeout_ms, 30000)
+		testing.expect_value(t, def.e2e.launch_timeout_ms, 15000)
+		testing.expect_value(t, def.e2e.fail_on_console_error, true)
+		testing.expect_value(t, def.e2e.fail_on_network_error, false)
+		testing.expect_value(t, def.e2e.screenshot_on_failure, true)
+		testing.expect_value(t, def.e2e.max_runs, 20)
+		testing.expect_value(t, def.e2e.idle_timeout_s, 900)
+	}
+
+	// 2. Setting ONLY `[test.e2e]\nurl = "http://127.0.0.1:4321"` (no `[test]` header, 0 boilerplate) succeeds!
+	{
+		minimal_e2e := VALID_WORKSPACE_ONLY + "\n[test.e2e]\nurl = \"http://127.0.0.1:4321\"\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)minimal_e2e, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, cfg.has_test)
+		testing.expect(t, cfg.test.has_e2e)
+		testing.expect(t, !cfg.test.has_mutate)
+		testing.expect(t, !cfg.test.has_fuzz)
+		testing.expect_value(t, cfg.test.e2e.url, "http://127.0.0.1:4321")
+		testing.expect_value(t, cfg.test.e2e.dir, "tests/e2e")
+		testing.expect_value(t, cfg.test.e2e.viewport, "1280x720")
+		testing.expect_value(t, cfg.test.e2e.headless, true)
+		testing.expect_value(t, cfg.test.timeout_ms, 30000)
+	}
+
+	// 3. Empty `[test]`, `[test.mutate]`, `[test.fuzz]`, `[test.e2e]` are all valid with canonical defaults.
+	{
+		empty_all := VALID_WORKSPACE_ONLY + "\n[test]\n[test.mutate]\n[test.fuzz]\n[test.e2e]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)empty_all, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect(t, cfg.has_test && cfg.test.has_mutate && cfg.test.has_fuzz && cfg.test.has_e2e)
+		testing.expect_value(t, cfg.test.mutate.timeout_factor, 3)
+		testing.expect_value(t, cfg.test.fuzz.timeout_ms, 250)
+		testing.expect_value(t, cfg.test.e2e.max_runs, 20)
+	}
+}
+
+@(test)
+test_test_full_config_all_subtables_and_bounds :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	full_toml := VALID_WORKSPACE_ONLY + `
+[test]
+runner = "custom"
+runner_cmd = ["bun", "test", "--bail"]
+test_patterns = ["src/**/*.test.ts"]
+timeout_ms = 3600000
+coverage_provider = "mimir-v8"
+setup_files = ["tests/setup.ts", "./tests/env.ts"]
+
+[test.mutate]
+include = ["src/core/**"]
+exclude = ["src/core/generated/**"]
+mutators = ["all", "arithmetic", "equality", "logical", "conditional", "boolean", "block", "string", "array", "object", "optional_chain", "method_expr", "assignment", "update", "regex"]
+budget = 100000
+timeout_ms = 600000
+timeout_factor = 20
+workers = 64
+type_check = false
+cache = false
+dry_run_timeout_ms = 600000
+
+[test.fuzz]
+patterns = ["fuzz/**/*.fuzz.ts"]
+default_time_ms = 3600000
+default_runs = 10000000
+timeout_ms = 60000
+allow_throws = "TypeError, RangeError, ValidationError"
+loader = "esbuild"
+stub_assets = true
+
+[test.e2e]
+dir = "e2e/specs"
+pattern = ["**/*.e2e.toml"]
+url = "https://localhost:8443/app"
+start_command = ["pnpm", "dev", "--port", "8443"]
+ready_path = "/api/health"
+ready_timeout_ms = 300000
+reuse_existing_server = false
+browser = "/usr/bin/chromium"
+headless = false
+no_sandbox = "never"
+viewport = "mobile"
+testid_attr = "data-cy"
+action_timeout_ms = 120000
+expect_timeout_ms = 120000
+navigation_timeout_ms = 300000
+launch_timeout_ms = 120000
+fail_on_console_error = false
+fail_on_network_error = true
+screenshot_on_failure = false
+max_runs = 500
+idle_timeout_s = 86400
+`
+	{
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)full_toml, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+
+		testing.expect_value(t, cfg.test.runner, Test_Runner.Custom)
+		testing.expect_value(t, len(cfg.test.runner_cmd), 3)
+		testing.expect_value(t, cfg.test.runner_cmd[0], "bun")
+		testing.expect_value(t, cfg.test.timeout_ms, 3600000)
+		testing.expect_value(t, cfg.test.coverage_provider, Test_Coverage_Provider.Mimir_V8)
+		testing.expect_value(t, len(cfg.test.setup_files), 2)
+
+		testing.expect_value(t, len(cfg.test.mutate.mutators), 15)
+		testing.expect_value(t, cfg.test.mutate.budget, 100000)
+		testing.expect_value(t, cfg.test.mutate.timeout_ms, 600000)
+		testing.expect_value(t, cfg.test.mutate.timeout_factor, 20)
+		testing.expect_value(t, cfg.test.mutate.workers, 64)
+		testing.expect_value(t, cfg.test.mutate.type_check, false)
+		testing.expect_value(t, cfg.test.mutate.cache, false)
+		testing.expect_value(t, cfg.test.mutate.dry_run_timeout_ms, 600000)
+
+		testing.expect_value(t, cfg.test.fuzz.default_time_ms, 3600000)
+		testing.expect_value(t, cfg.test.fuzz.default_runs, 10000000)
+		testing.expect_value(t, cfg.test.fuzz.timeout_ms, 60000)
+		testing.expect_value(t, cfg.test.fuzz.allow_throws, "TypeError, RangeError, ValidationError")
+		testing.expect_value(t, cfg.test.fuzz.loader, Test_Fuzz_Loader.Esbuild)
+		testing.expect_value(t, cfg.test.fuzz.stub_assets, true)
+
+		testing.expect_value(t, cfg.test.e2e.dir, "e2e/specs")
+		testing.expect_value(t, cfg.test.e2e.url, "https://localhost:8443/app")
+		testing.expect_value(t, len(cfg.test.e2e.start_command), 4)
+		testing.expect_value(t, cfg.test.e2e.ready_path, "/api/health")
+		testing.expect_value(t, cfg.test.e2e.ready_timeout_ms, 300000)
+		testing.expect_value(t, cfg.test.e2e.reuse_existing_server, false)
+		testing.expect_value(t, cfg.test.e2e.browser, "/usr/bin/chromium")
+		testing.expect_value(t, cfg.test.e2e.headless, false)
+		testing.expect_value(t, cfg.test.e2e.no_sandbox, Test_E2E_No_Sandbox.Never)
+		testing.expect_value(t, cfg.test.e2e.viewport, "mobile")
+		testing.expect_value(t, cfg.test.e2e.testid_attr, "data-cy")
+		testing.expect_value(t, cfg.test.e2e.action_timeout_ms, 120000)
+		testing.expect_value(t, cfg.test.e2e.expect_timeout_ms, 120000)
+		testing.expect_value(t, cfg.test.e2e.navigation_timeout_ms, 300000)
+		testing.expect_value(t, cfg.test.e2e.launch_timeout_ms, 120000)
+		testing.expect_value(t, cfg.test.e2e.fail_on_console_error, false)
+		testing.expect_value(t, cfg.test.e2e.fail_on_network_error, true)
+		testing.expect_value(t, cfg.test.e2e.screenshot_on_failure, false)
+		testing.expect_value(t, cfg.test.e2e.max_runs, 500)
+		testing.expect_value(t, cfg.test.e2e.idle_timeout_s, 86400)
+	}
+
+	// Minimum boundaries and alternate enums / presets.
+	min_toml := VALID_WORKSPACE_ONLY + `
+[test]
+runner = "vitest"
+timeout_ms = 1000
+coverage_provider = "istanbul"
+
+[test.mutate]
+budget = 0
+timeout_ms = 500
+timeout_factor = 1
+workers = 0
+dry_run_timeout_ms = 5000
+
+[test.fuzz]
+default_time_ms = 100
+default_runs = 0
+timeout_ms = 50
+allow_throws = "none"
+loader = "tsx"
+
+[test.e2e]
+ready_timeout_ms = 500
+no_sandbox = "always"
+viewport = "1920x1080"
+action_timeout_ms = 100
+expect_timeout_ms = 100
+navigation_timeout_ms = 500
+launch_timeout_ms = 1000
+max_runs = 1
+idle_timeout_s = 30
+`
+	{
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)min_toml, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect_value(t, cfg.test.runner, Test_Runner.Vitest)
+		testing.expect_value(t, cfg.test.coverage_provider, Test_Coverage_Provider.Istanbul)
+		testing.expect_value(t, cfg.test.fuzz.loader, Test_Fuzz_Loader.Tsx)
+		testing.expect_value(t, cfg.test.e2e.no_sandbox, Test_E2E_No_Sandbox.Always)
+		testing.expect_value(t, cfg.test.e2e.viewport, "1920x1080")
+	}
+
+	// All 4 viewport presets accepted.
+	for vp in ([?]string{"desktop", "laptop", "tablet", "mobile", "375x812"}) {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[test.e2e]\nviewport = \"", vp, "\"\n"}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(t, st == .Ok && cfg.valid, "viewport '%s' must be valid", vp)
+	}
+
+	// Valid `[test.mutate].mutators` negation combinations (including leading `!` exclusion).
+	for mut_expr in ([?]string{
+		`["!block"]`,
+		`["all", "!block", "!string"]`,
+		`["arithmetic", "equality", "!equality"]`,
+		`["optional_chain", "method_expr", "assignment", "object", "regex"]`,
+	}) {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n[test.mutate]\nmutators = ", mut_expr, "\n"}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(t, st == .Ok && cfg.valid, "mutators %s must be valid", mut_expr)
+	}
+}
+
+@(test)
+test_test_negative_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Cross-field rule: runner = "custom" requires non-empty runner_cmd -> X9107.
+	for bad_custom in ([?]string{
+		VALID_WORKSPACE_ONLY + "\n[test]\nrunner = \"custom\"\n",
+		VALID_WORKSPACE_ONLY + "\n[test]\nrunner = \"custom\"\nrunner_cmd = []\n",
+	}) {
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_custom, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect(t, len(cfg.diags.items) >= 1)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_MISSING_KEY)
+	}
+
+	// 2. Enum typo suggestions + Fix_Edit on runner, coverage_provider, mutators, fuzz.loader, e2e.no_sandbox, e2e.viewport.
+	typo_cases := [?]struct{ toml_tail, want_fix: string }{
+		{"[test]\nrunner = \"vites\"\n", `"vitest"`},
+		{"[test]\ncoverage_provider = \"mimir-v9\"\n", `"mimir-v8"`},
+		{"[test.mutate]\nmutators = [\"arithmetc\"]\n", `"arithmetic"`},
+		{"[test.mutate]\nmutators = [\"!blck\"]\n", `"!block"`},
+		{"[test.fuzz]\nloader = \"tsxx\"\n", `"tsx"`},
+		{"[test.e2e]\nno_sandbox = \"alway\"\n", `"always"`},
+		{"[test.e2e]\nviewport = \"desktp\"\n", `"desktop"`},
+	}
+	for tc in typo_cases {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", tc.toml_tail}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect(t, len(cfg.diags.items) >= 1)
+		d := cfg.diags.items[0]
+		testing.expect_value(t, d.code, DIAG_X_CFG_VALUE_OUT_OF_RANGE)
+		edits := diag.diag_fix_edits(&d)
+		testing.expectf(t, len(edits) == 1 && edits[0].replacement == tc.want_fix, "expected suggestion %s, got len=%d", tc.want_fix, len(edits))
+	}
+
+	// 3. Path traversal / absolute / empty / NUL errors -> X9114.
+	bad_paths := [?]string{
+		"[test]\nsetup_files = [\"\"]\n",
+		"[test]\nsetup_files = [\"/etc/passwd\"]\n",
+		"[test]\nsetup_files = [\"../escape.ts\"]\n",
+		"[test]\nsetup_files = [\"C:\\\\setup.ts\"]\n",
+		"[test]\nsetup_files = [\"tests/\"]\n",
+		"[test]\nsetup_files = [\".\"]\n",
+		"[test]\nsetup_files = [\"a\\u0000b.ts\"]\n",
+		"[test.e2e]\ndir = \"\"\n",
+		"[test.e2e]\ndir = \"/tmp/e2e\"\n",
+		"[test.e2e]\ndir = \"../e2e\"\n",
+		"[test.e2e]\ndir = \"C:\\\\e2e\"\n",
+		"[test.e2e]\nbrowser = \"/usr/bin/chrome\\u0000\"\n",
+	}
+	for bp in bad_paths {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", bp}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(t, st == .Invalid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == DIAG_X_CFG_INVALID_PATH,
+			"expected X9114 for %s, got st=%v", bp, st)
+	}
+
+	// 4. Out-of-range ints, empty mutators, invalid viewport/url/ready_path/testid_attr/allow_throws -> X9109.
+	bad_ranges := [?]string{
+		"[test]\ntimeout_ms = 999\n",
+		"[test]\ntimeout_ms = 3600001\n",
+		"[test]\nrunner_cmd = [\"\"]\n",
+		"[test.mutate]\nmutators = []\n",
+		"[test.mutate]\nmutators = [\"!\"]\n",
+		"[test.mutate]\nmutators = [\"!all\"]\n",
+		"[test.mutate]\nmutators = [\"!unknown_mutator\"]\n",
+		"[test.mutate]\nmutators = [\"comparison\"]\n",
+		"[test.mutate]\nmutators = [\"unary\"]\n",
+		"[test.mutate]\nmutators = [\"nullish\"]\n",
+		"[test.mutate]\nmutators = [\"return\"]\n",
+		"[test.mutate]\nmutators = [\"method\"]\n",
+		"[test.mutate]\nmutators = [\"arithmetic\", \"!arithmetic\"]\n",
+		"[test.mutate]\nmutators = [\"arithmetic\", \"!arithmetic\", \"!equality\"]\n",
+		"[test.mutate]\nbudget = -1\n",
+		"[test.mutate]\nbudget = 100001\n",
+		"[test.mutate]\ntimeout_ms = 499\n",
+		"[test.mutate]\ntimeout_factor = 0\n",
+		"[test.mutate]\ntimeout_factor = 21\n",
+		"[test.mutate]\nworkers = 65\n",
+		"[test.mutate]\ndry_run_timeout_ms = 4999\n",
+		"[test.fuzz]\ndefault_time_ms = 99\n",
+		"[test.fuzz]\ndefault_runs = -1\n",
+		"[test.fuzz]\ndefault_runs = 10000001\n",
+		"[test.fuzz]\ntimeout_ms = 49\n",
+		"[test.fuzz]\ntimeout_ms = 60001\n",
+		"[test.fuzz]\nallow_throws = \"\"\n",
+		"[test.fuzz]\nallow_throws = \"TypeError,\"\n",
+		"[test.fuzz]\nallow_throws = \",Error\"\n",
+		"[test.fuzz]\nallow_throws = \"a b\"\n",
+		"[test.fuzz]\nallow_throws = \"123Error\"\n",
+		"[test.e2e]\nstart_command = [\"\"]\n",
+		"[test.e2e]\nurl = \"\"\n",
+		"[test.e2e]\nurl = \"localhost:5173\"\n",
+		"[test.e2e]\nurl = \"ftp://127.0.0.1:5173\"\n",
+		"[test.e2e]\nurl = \"http://127.0.0.1:5173/bad space\"\n",
+		"[test.e2e]\nready_path = \"\"\n",
+		"[test.e2e]\nready_path = \"health\"\n",
+		"[test.e2e]\nready_path = \"//evil.com\"\n",
+		"[test.e2e]\nready_timeout_ms = 499\n",
+		"[test.e2e]\nviewport = \"0x720\"\n",
+		"[test.e2e]\nviewport = \"1280x0\"\n",
+		"[test.e2e]\nviewport = \"1280x\"\n",
+		"[test.e2e]\nviewport = \"1280x720x2\"\n",
+		"[test.e2e]\nviewport = \"1280X720\"\n",
+		"[test.e2e]\nviewport = \"16385x720\"\n",
+		"[test.e2e]\nviewport = \"99999x720\"\n",
+		"[test.e2e]\ntestid_attr = \"\"\n",
+		"[test.e2e]\ntestid_attr = \"bad=attr\"\n",
+		"[test.e2e]\ntestid_attr = \"data[x]\"\n",
+		"[test.e2e]\ntestid_attr = \"data]x\"\n",
+		"[test.e2e]\ntestid_attr = \"data<x\"\n",
+		"[test.e2e]\ntestid_attr = \"data\\\\x\"\n",
+		"[test.e2e]\naction_timeout_ms = 99\n",
+		"[test.e2e]\nexpect_timeout_ms = 120001\n",
+		"[test.e2e]\nnavigation_timeout_ms = 499\n",
+		"[test.e2e]\nlaunch_timeout_ms = 999\n",
+		"[test.e2e]\nmax_runs = 0\n",
+		"[test.e2e]\nmax_runs = 501\n",
+		"[test.e2e]\nidle_timeout_s = 29\n",
+		"[test.e2e]\nidle_timeout_s = 86401\n",
+	}
+	for br in bad_ranges {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", br}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(t, st == .Invalid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			"expected X9109 for %s, got st=%v", br, st)
+	}
+
+	// 5. Invalid globs -> X9110.
+	for bg in ([?]string{
+		"[test]\ntest_patterns = [\"src/[z-a]*.ts\"]\n",
+		"[test.mutate]\ninclude = [\"src/{unclosed\"]\n",
+		"[test.fuzz]\npatterns = [\"\"]\n",
+		"[test.e2e]\npattern = [\"e2e/[\"]\n",
+	}) {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", bg}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_GLOB)
+	}
+
+	// 6. Non-table [test] or subtables -> X9108.
+	{
+		bad_root_test := "test = \"bad\"\n" + VALID_WORKSPACE_ONLY
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_root_test, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_TYPE_MISMATCH)
+	}
+	for bt in ([?]string{
+		"[test]\nmutate = 123\n",
+		"[test]\nmutate = \"bad\"\n",
+		"[test]\nfuzz = []\n",
+		"[test]\ne2e = true\n",
+	}) {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", bt}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_TYPE_MISMATCH)
+	}
+
+	// 6b. Unknown nested subtables (`[test.unknown_subtable]`, `[test.mutate.nested]`) -> X9105.
+	for bad_sub in ([?]string{
+		"[test.unknown_subtable]\nfoo = true\n",
+		"[test.mutate.nested]\nfoo = true\n",
+	}) {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", bad_sub}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_UNKNOWN_KEY)
+	}
+
+	// 7. Unknown keys inside [test], [test.mutate], [test.fuzz], [test.e2e] -> X9105 with typo suggestion.
+	for uk in ([?]struct{ tail, want_fix: string }{
+		{"[test]\ntimeout_m = 5000\n", "timeout_ms"},
+		{"[test.mutate]\nworker = 4\n", "workers"},
+		{"[test.fuzz]\nloadr = \"tsx\"\n", "loader"},
+		{"[test.e2e]\nheadles = false\n", "headless"},
+	}) {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", uk.tail}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		d := cfg.diags.items[0]
+		testing.expect_value(t, d.code, DIAG_X_CFG_UNKNOWN_KEY)
+		edits := diag.diag_fix_edits(&d)
+		testing.expectf(t, len(edits) == 1 && edits[0].replacement == uk.want_fix, "expected key fix %s, got len=%d", uk.want_fix, len(edits))
+	}
+
+	// 8. [test] inside [[overrides]] strictly rejected -> X9111.
+	{
+		bad_ov := VALID_WORKSPACE_ONLY + "\n[[overrides]]\nfiles = [\"src/**\"]\n[overrides.test]\ntimeout_ms = 5000\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)bad_ov, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_INVALID_OVERRIDE)
+	}
+}
+
+@(test)
+test_test_subtables_diff_and_sync_roundtrip :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	emb := default_mimir_config_template()
+
+	// Template extended with an optional [test.e2e] subtable to test full nested-subtable diff & sync.
+	tpl_with_e2e, cat_err := strings.concatenate({
+		emb,
+		"\n\n[test.e2e]\nurl = \"http://127.0.0.1:5173\"\nheadless = true\nviewport = \"1280x720\"\n",
+	}, alloc)
+	testing.expect_value(t, cat_err, mem.Allocator_Error.None)
+	defer delete(tpl_with_e2e, alloc)
+
+	// 1. Project with ONLY `[test.e2e]` (`.Implicit_Super` `[test]`) + custom comment + `[[overrides]]`:
+	//    diff classifies missing [test] keys & missing [test.e2e] keys, unknown key in [test.e2e], and Customized url!
+	{
+		proj := VALID_WORKSPACE_ONLY + `
+# E2E config comment
+[test.e2e]
+url = "http://127.0.0.1:4321"
+bogus_e2e_key = true
+`
+		d := compute_config_diff(proj, tpl_with_e2e, {}, alloc)
+		defer config_diff_destroy(&d)
+		testing.expect(t, !d.project_parse_error)
+		testing.expect_value(t, d.unknown_count, 1)
+
+		saw_custom_url := false
+		saw_missing_headless := false
+		saw_unknown_e2e := false
+		for it in d.items {
+			if it.category == .Customized && it.section == "test.e2e" && it.key == "url" {
+				saw_custom_url = true
+				testing.expect_value(t, it.current_val, `"http://127.0.0.1:4321"`)
+				testing.expect_value(t, it.default_val, `"http://127.0.0.1:5173"`)
+			}
+			if it.category == .Missing_Optional && it.section == "test.e2e" && it.key == "headless" {
+				saw_missing_headless = true
+			}
+			if it.category == .Unknown_Or_Deprecated && it.section == "test.e2e" && it.key == "bogus_e2e_key" {
+				saw_unknown_e2e = true
+			}
+		}
+		testing.expect(t, saw_custom_url)
+		testing.expect(t, saw_missing_headless)
+		testing.expect(t, saw_unknown_e2e)
+	}
+
+	// 2. Round-trip merge across all 4 TOML forms (.Standard, .Implicit_Super, .Implicit_Dotted, .Inline)
+	//    with comments & `[[overrides]]` preserved and 100% idempotency on second merge!
+	forms := [?]struct{ label, src: string }{
+		{
+			"standard",
+			VALID_WORKSPACE_ONLY + "\n# keep test comment\n[test]\ntimeout_ms = 60000\n\n[test.e2e]\nurl = \"http://127.0.0.1:4321\"\n\n[[overrides]]\nfiles = [\"**/*.test.ts\"]\n[overrides.fmt]\nline_width = 80\n",
+		},
+		{
+			"implicit_super",
+			VALID_WORKSPACE_ONLY + "\n[test.e2e]\nurl = \"http://127.0.0.1:4321\"\n\n[[overrides]]\nfiles = [\"**/*.test.ts\"]\n[overrides.fmt]\nline_width = 80\n",
+		},
+		{
+			"implicit_dotted",
+			"test.e2e.url = \"http://127.0.0.1:4321\"\n\n" + VALID_WORKSPACE_ONLY,
+		},
+		{
+			"inline_parent_only",
+			"test = { timeout_ms = 60000 }\n\n" + VALID_WORKSPACE_ONLY,
+		},
+		{
+			"inline_nested",
+			"test = { timeout_ms = 60000, e2e = { url = \"http://127.0.0.1:4321\" } }\n\n" + VALID_WORKSPACE_ONLY,
+		},
+		{
+			// Blocker 1 regression: inline [test] containing dotted subtable key `e2e.url`!
+			"inline_with_dotted_subtable",
+			"test = { timeout_ms = 60000, e2e.url = \"http://127.0.0.1:4321\" }\n\n" + VALID_WORKSPACE_ONLY,
+		},
+	}
+
+	for f in forms {
+		m1 := merge_config_with_template("mimir.toml", f.src, tpl_with_e2e, {}, alloc)
+		defer config_merge_result_destroy(&m1)
+		testing.expectf(t, m1.status == .Ok, "form %s: expected .Ok, got %v (diags=%d)", f.label, m1.status, len(m1.validated_cfg.diags.items))
+		testing.expectf(t, m1.validated_cfg.valid, "form %s: merged config must be valid", f.label)
+		testing.expectf(t, m1.validated_cfg.has_test && m1.validated_cfg.test.has_e2e, "form %s: must have [test] and [test.e2e]", f.label)
+		if f.label == "inline_with_dotted_subtable" {
+			testing.expect_value(t, m1.validated_cfg.test.timeout_ms, 60000)
+			testing.expect_value(t, m1.validated_cfg.test.e2e.url, "http://127.0.0.1:4321")
+			testing.expect_value(t, m1.validated_cfg.test.e2e.headless, true)
+			testing.expect_value(t, m1.validated_cfg.test.e2e.viewport, "1280x720")
+		}
+
+		// After merge, 0 missing_required, 0 missing_optional, 0 unknown!
+		d_after := compute_config_diff(m1.merged, tpl_with_e2e, {}, alloc)
+		defer config_diff_destroy(&d_after)
+		testing.expectf(t, !config_diff_has_actionable(&d_after),
+			"form %s: expected 0 actionable diffs after merge, got req=%d opt=%d unk=%d schema_err=%v",
+			f.label, d_after.missing_required_count, d_after.missing_optional_count, d_after.unknown_count, d_after.has_schema_errors)
+
+		// Second merge MUST be strictly idempotent (.No_Changes)!
+		m2 := merge_config_with_template("mimir.toml", m1.merged, tpl_with_e2e, {}, alloc)
+		defer config_merge_result_destroy(&m2)
+		testing.expectf(t, m2.status == .No_Changes, "form %s: second merge must be No_Changes, got %v", f.label, m2.status)
+	}
+
+	// 3. Inline and dotted subtables inside standard `[test]` merged against BOTH canonical default template
+	//    and a custom template containing `[test.mutate]`.
+	tpl_with_mutate, mut_cat_err := strings.concatenate({
+		emb,
+		"\n\n[test.mutate]\nbudget = 0\nworkers = 4\ncache = true\n",
+	}, alloc)
+	testing.expect_value(t, mut_cat_err, mem.Allocator_Error.None)
+	defer delete(tpl_with_mutate, alloc)
+
+	for proj_sub in ([?]struct{ label, src: string }{
+		{"std_inline_mutate", VALID_WORKSPACE_ONLY + "\n[test]\nmutate = { budget = 10 }\n"},
+		{"std_dotted_mutate", VALID_WORKSPACE_ONLY + "\n[test]\nmutate.budget = 10\n"},
+	}) {
+		// Against canonical template (no [test.mutate] in template).
+		m_def := merge_config_with_template("mimir.toml", proj_sub.src, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_def)
+		testing.expectf(t, m_def.status == .Ok && m_def.validated_cfg.valid, "%s vs emb failed: %v", proj_sub.label, m_def.status)
+		testing.expect_value(t, m_def.validated_cfg.test.mutate.budget, 10)
+		d_def := compute_config_diff(m_def.merged, emb, {}, alloc)
+		defer config_diff_destroy(&d_def)
+		testing.expect(t, !config_diff_has_actionable(&d_def))
+		m_def2 := merge_config_with_template("mimir.toml", m_def.merged, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_def2)
+		testing.expect_value(t, m_def2.status, Config_Merge_Status.No_Changes)
+
+		// Against custom template with `[test.mutate]`.
+		m_cus := merge_config_with_template("mimir.toml", proj_sub.src, tpl_with_mutate, {}, alloc)
+		defer config_merge_result_destroy(&m_cus)
+		testing.expectf(t, m_cus.status == .Ok && m_cus.validated_cfg.valid, "%s vs tpl_with_mutate failed: %v", proj_sub.label, m_cus.status)
+		testing.expect_value(t, m_cus.validated_cfg.test.mutate.budget, 10)
+		testing.expect_value(t, m_cus.validated_cfg.test.mutate.workers, 4)
+		d_cus := compute_config_diff(m_cus.merged, tpl_with_mutate, {}, alloc)
+		defer config_diff_destroy(&d_cus)
+		testing.expect(t, !config_diff_has_actionable(&d_cus))
+		m_cus2 := merge_config_with_template("mimir.toml", m_cus.merged, tpl_with_mutate, {}, alloc)
+		defer config_merge_result_destroy(&m_cus2)
+		testing.expect_value(t, m_cus2.status, Config_Merge_Status.No_Changes)
+	}
+
+	// 4. Blocker 2 regression: custom template defining subtable inline or dotted inside `[test]` or `[lint]`
+	//    merged into a project WITHOUT `[test]` / `[lint]` must NOT emit duplicate subtables (M7204/M7207)!
+	for tpl_case in ([?]struct{ label, tpl: string }{
+		{
+			"tpl_inline_mutate",
+			VALID_WORKSPACE_ONLY + "\n[test]\nrunner = \"auto\"\nmutate = { budget = 0 }\n",
+		},
+		{
+			"tpl_dotted_mutate",
+			VALID_WORKSPACE_ONLY + "\n[test]\nrunner = \"auto\"\nmutate.budget = 0\n",
+		},
+		{
+			"tpl_inline_lint_rules",
+			VALID_WORKSPACE_ONLY + "\n[lint]\ntype_aware = true\ntypos = true\nunused = true\nentry_points = []\nignore_words = []\nplugins = []\nwarnings_as_errors = false\nrules = { \"no-var\" = \"error\" }\n",
+		},
+		{
+			"tpl_dotted_lint_rules",
+			VALID_WORKSPACE_ONLY + "\n[lint]\ntype_aware = true\ntypos = true\nunused = true\nentry_points = []\nignore_words = []\nplugins = []\nwarnings_as_errors = false\nrules.no-var = \"error\"\n",
+		},
+	}) {
+		m1 := merge_config_with_template("mimir.toml", VALID_WORKSPACE_ONLY, tpl_case.tpl, {}, alloc)
+		defer config_merge_result_destroy(&m1)
+		testing.expectf(t, m1.status == .Ok && m1.validated_cfg.valid,
+			"%s: expected .Ok & valid, got status=%v diags=%d", tpl_case.label, m1.status, len(m1.validated_cfg.diags.items))
+
+		d_after := compute_config_diff(m1.merged, tpl_case.tpl, {}, alloc)
+		defer config_diff_destroy(&d_after)
+		testing.expectf(t, !config_diff_has_actionable(&d_after), "%s: expected 0 actionable diffs after merge", tpl_case.label)
+
+		m2 := merge_config_with_template("mimir.toml", m1.merged, tpl_case.tpl, {}, alloc)
+		defer config_merge_result_destroy(&m2)
+		testing.expectf(t, m2.status == .No_Changes, "%s: second merge must be No_Changes", tpl_case.label)
+	}
+
+	// 5. Minor 1 regression: empty `[test.e2e]` in custom template must NOT cause unresolvable diff/sync mismatch.
+	{
+		tpl_empty_e2e, ee_err := strings.concatenate({emb, "\n\n[test.e2e]\n"}, alloc)
+		testing.expect_value(t, ee_err, mem.Allocator_Error.None)
+		defer delete(tpl_empty_e2e, alloc)
+
+		d := compute_config_diff(emb, tpl_empty_e2e, {}, alloc)
+		defer config_diff_destroy(&d)
+		testing.expect_value(t, d.missing_optional_count, 0)
+		testing.expect(t, !config_diff_has_actionable(&d))
+
+		m := merge_config_with_template("mimir.toml", emb, tpl_empty_e2e, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect_value(t, m.status, Config_Merge_Status.No_Changes)
+	}
+
+	// 6. Minor 4 regression: project ending at EOF with NO trailing newline and BOTH `[test]` & dotted `mutate`
+	//    appending at EOF must NOT emit a double leading newline!
+	{
+		no_nl_eof := VALID_WORKSPACE_ONLY + "\n[test]\nmutate.budget = 10"
+		m := merge_config_with_template("mimir.toml", no_nl_eof, tpl_with_mutate, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect_value(t, m.status, Config_Merge_Status.Ok)
+		testing.expect(t, m.validated_cfg.valid)
+		testing.expect_value(t, m.validated_cfg.test.mutate.budget, 10)
+		testing.expect_value(t, m.validated_cfg.test.mutate.workers, 4)
+		testing.expect(t, !strings.contains(m.merged, "mutate.budget = 10\n\n"), "must not emit double newline inside [test] at EOF")
+	}
+
+	// 7. Partial-override destroy + setup_files normalization under ASan / bad-memory tracking:
+	//    override a subset of arena-allocated slices while leaving other @(rodata) defaults untouched.
+	{
+		partial_slices := VALID_WORKSPACE_ONLY + `
+[test]
+test_patterns = ["spec/**/*.spec.ts"]
+setup_files = ["tests/./setup.ts", "./tests//sub\\env.ts"]
+
+[test.mutate]
+include = ["src/domain/**"]
+
+[test.e2e]
+start_command = ["pnpm", "preview"]
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)partial_slices, alloc)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect_value(t, len(cfg.test.setup_files), 2)
+		testing.expect_value(t, cfg.test.setup_files[0], "tests/setup.ts")
+		testing.expect_value(t, cfg.test.setup_files[1], "tests/sub/env.ts")
+		testing.expect_value(t, len(cfg.test.test_patterns), 1)
+		testing.expect_value(t, cfg.test.test_patterns[0], "spec/**/*.spec.ts")
+		testing.expect_value(t, len(cfg.test.mutate.include), 1)
+		// Untouched @(rodata) default slices remain intact and safe across config_destroy(&cfg)!
+		testing.expect_value(t, len(cfg.test.mutate.exclude), 5)
+		testing.expect_value(t, len(cfg.test.mutate.mutators), 1)
+		testing.expect_value(t, cfg.test.mutate.mutators[0], "all")
+		testing.expect_value(t, len(cfg.test.fuzz.patterns), 2)
+		testing.expect_value(t, len(cfg.test.e2e.pattern), 2)
+		testing.expect_value(t, len(cfg.test.e2e.start_command), 2)
+		config_destroy(&cfg)
+		testing.expect_value(t, cfg.valid, false)
 	}
 }

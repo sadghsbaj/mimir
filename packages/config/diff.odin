@@ -203,6 +203,21 @@ compute_config_diff :: proc(
 				)
 				continue
 			}
+			if field.kind == .Table && len(field.sub_fields) > 0 {
+				_diff_fixed_subtable(
+					&diff,
+					&items,
+					field.sub_section,
+					field.name,
+					field.sub_fields,
+					proj_tbl,
+					tpl_tbl,
+					template_content,
+					tpl_root,
+					allocator,
+				)
+				continue
+			}
 
 			proj_entry, in_proj := toml.table_get(proj_tbl, field.name)
 			tpl_entry, in_tpl := toml.table_get(tpl_tbl, field.name)
@@ -429,6 +444,125 @@ _field_allowed_in_override :: proc "contextless" (fields: []Field_Spec, name: st
 		}
 	}
 	return false
+}
+
+@(private = "file")
+_diff_fixed_subtable :: proc(
+	diff: ^Config_Diff,
+	items: ^[dynamic]Config_Diff_Item,
+	sub_section: string,
+	sub_key: string,
+	sub_fields: []Field_Spec,
+	proj_parent: ^toml.Table,
+	tpl_parent: ^toml.Table,
+	template_content: string,
+	tpl_root: ^toml.Table,
+	allocator: mem.Allocator,
+) {
+	_, has_proj_any := toml.table_get(proj_parent, sub_key)
+	proj_sub, has_proj := toml.table_get_table(proj_parent, sub_key)
+	tpl_sub: ^toml.Table
+	has_tpl := false
+	if tpl_parent != nil {
+		tpl_sub, has_tpl = toml.table_get_table(tpl_parent, sub_key)
+	}
+
+	if !has_proj_any {
+		if has_tpl && len(tpl_sub.entries) > 0 {
+			def_block := _get_template_or_schema_subtable_block(
+				&diff.arena,
+				template_content,
+				tpl_root,
+				tpl_sub,
+				sub_section,
+				sub_fields,
+				allocator,
+			)
+			_push_diff_item(diff, items, Config_Diff_Item{
+				category    = .Missing_Optional,
+				section     = sub_section,
+				key         = "",
+				default_val = def_block,
+				is_section  = true,
+			})
+		}
+		return
+	}
+
+	if !has_proj {
+		diff.has_schema_errors = true
+		return
+	}
+
+	for &sf in sub_fields {
+		if sf.kind == .Table && len(sf.sub_fields) > 0 {
+			_diff_fixed_subtable(
+				diff,
+				items,
+				sf.sub_section,
+				sf.name,
+				sf.sub_fields,
+				proj_sub,
+				tpl_sub,
+				template_content,
+				tpl_root,
+				allocator,
+			)
+			continue
+		}
+
+		proj_entry, in_proj := toml.table_get(proj_sub, sf.name)
+		tpl_entry: ^toml.Entry
+		in_tpl := false
+		if tpl_sub != nil {
+			tpl_entry, in_tpl = toml.table_get(tpl_sub, sf.name)
+		}
+
+		if !in_proj {
+			if sf.required {
+				def_str := _get_key_default_value(&diff.arena, tpl_entry, in_tpl, sub_section, sf.name, allocator)
+				_push_diff_item(diff, items, Config_Diff_Item{
+					category    = .Missing_Required,
+					section     = sub_section,
+					key         = sf.name,
+					default_val = def_str,
+				})
+			} else if in_tpl {
+				def_str := _get_key_default_value(&diff.arena, tpl_entry, true, sub_section, sf.name, allocator)
+				_push_diff_item(diff, items, Config_Diff_Item{
+					category    = .Missing_Optional,
+					section     = sub_section,
+					key         = sf.name,
+					default_val = def_str,
+				})
+			}
+			continue
+		}
+
+		if in_tpl {
+			if !_toml_values_equal(&proj_entry.value, &tpl_entry.value) {
+				cur_str := _format_toml_value_arena(&diff.arena, &proj_entry.value, allocator)
+				def_str := _format_toml_value_arena(&diff.arena, &tpl_entry.value, allocator)
+				_push_diff_item(diff, items, Config_Diff_Item{
+					category    = .Customized,
+					section     = sub_section,
+					key         = sf.name,
+					current_val = cur_str,
+					default_val = def_str,
+				})
+			}
+		} else {
+			cur_str := _format_toml_value_arena(&diff.arena, &proj_entry.value, allocator)
+			_push_diff_item(diff, items, Config_Diff_Item{
+				category    = .Customized,
+				section     = sub_section,
+				key         = sf.name,
+				current_val = cur_str,
+			})
+		}
+	}
+
+	_collect_unknown_table_keys(diff, items, sub_section, proj_sub, sub_fields, allocator)
 }
 
 @(private = "file")
@@ -910,6 +1044,106 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 		case "entry_points":
 			return "[]", true
 		}
+	case "test":
+		switch key {
+		case "runner":
+			return `"auto"`, true
+		case "runner_cmd":
+			return "[]", true
+		case "test_patterns":
+			return `["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]`, true
+		case "timeout_ms":
+			return "30000", true
+		case "coverage_provider":
+			return `"auto"`, true
+		case "setup_files":
+			return "[]", true
+		}
+	case "test.mutate":
+		switch key {
+		case "include":
+			return `["src/**"]`, true
+		case "exclude":
+			return `["**/*.test.*", "**/*.spec.*", "**/__tests__/**", "**/*.d.ts", "**/*.config.*"]`, true
+		case "mutators":
+			return `["all"]`, true
+		case "budget":
+			return "0", true
+		case "timeout_ms":
+			return "5000", true
+		case "timeout_factor":
+			return "3", true
+		case "workers":
+			return "0", true
+		case "type_check":
+			return "true", true
+		case "cache":
+			return "true", true
+		case "dry_run_timeout_ms":
+			return "60000", true
+		}
+	case "test.fuzz":
+		switch key {
+		case "patterns":
+			return `["**/*.fuzz.*", "**/*.prop.*"]`, true
+		case "default_time_ms":
+			return "5000", true
+		case "default_runs":
+			return "5000", true
+		case "timeout_ms":
+			return "250", true
+		case "allow_throws":
+			return `"custom"`, true
+		case "loader":
+			return `"auto"`, true
+		case "stub_assets":
+			return "false", true
+		}
+	case "test.e2e":
+		switch key {
+		case "dir":
+			return `"tests/e2e"`, true
+		case "pattern":
+			return `["**/*.e2e.toml", "**/*.e2e.json"]`, true
+		case "url":
+			return `"http://127.0.0.1:5173"`, true
+		case "start_command":
+			return "[]", true
+		case "ready_path":
+			return `"/"`, true
+		case "ready_timeout_ms":
+			return "30000", true
+		case "reuse_existing_server":
+			return "true", true
+		case "browser":
+			return `""`, true
+		case "headless":
+			return "true", true
+		case "no_sandbox":
+			return `"auto"`, true
+		case "viewport":
+			return `"1280x720"`, true
+		case "testid_attr":
+			return `"data-testid"`, true
+		case "action_timeout_ms":
+			return "5000", true
+		case "expect_timeout_ms":
+			return "5000", true
+		case "navigation_timeout_ms":
+			return "30000", true
+		case "launch_timeout_ms":
+			return "15000", true
+		case "fail_on_console_error":
+			return "true", true
+		case "fail_on_network_error":
+			return "false", true
+		case "screenshot_on_failure":
+			return "true", true
+		case "max_runs":
+			return "20", true
+		case "idle_timeout_s":
+			return "900", true
+		}
 	}
 	return "", false
 }
@@ -949,6 +1183,51 @@ _get_template_or_schema_section_block :: proc(
 	return _synthesize_schema_section_block(a, spec, scratch_alloc)
 }
 
+@(private = "file", require_results)
+_get_template_or_schema_subtable_block :: proc(
+	a: ^arena.Arena,
+	tpl_src: string,
+	tpl_root: ^toml.Table,
+	tpl_sub: ^toml.Table,
+	sub_section: string,
+	sub_fields: []Field_Spec,
+	scratch_alloc: mem.Allocator,
+) -> string {
+	if tpl_sub != nil {
+		if raw_block, ok := _extract_template_section_block(tpl_src, tpl_root, tpl_sub); ok {
+			return _clone_str_arena(a, raw_block)
+		}
+	}
+	sb: strings.Builder
+	strings.builder_init(&sb, scratch_alloc)
+	defer strings.builder_destroy(&sb)
+
+	strings.write_byte(&sb, '[')
+	strings.write_string(&sb, sub_section)
+	strings.write_byte(&sb, ']')
+	for &sf in sub_fields {
+		if sf.kind == .Table {
+			continue
+		}
+		if tpl_sub != nil {
+			if entry, found := toml.table_get(tpl_sub, sf.name); found {
+				strings.write_byte(&sb, '\n')
+				_write_toml_key(&sb, sf.name)
+				strings.write_string(&sb, " = ")
+				_write_toml_value(&sb, &entry.value)
+				continue
+			}
+		}
+		if def, ok := _schema_default_toml(sub_section, sf.name); ok {
+			strings.write_byte(&sb, '\n')
+			strings.write_string(&sb, sf.name)
+			strings.write_string(&sb, " = ")
+			strings.write_string(&sb, def)
+		}
+	}
+	return _clone_str_arena(a, strings.to_string(sb))
+}
+
 @(private = "package", require_results)
 _synthesize_schema_section_block :: proc(
 	a: ^arena.Arena,
@@ -966,7 +1245,7 @@ _synthesize_schema_section_block :: proc(
 		if f.kind == .Table {
 			continue
 		}
-		if !f.required && spec.name != "map" {
+		if !f.required && spec.name != "map" && spec.name != "test" {
 			continue
 		}
 		if def, ok := _schema_default_toml(spec.name, f.name); ok {

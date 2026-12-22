@@ -38,3 +38,11 @@ include_locals = false
 max_file_size = 4194304
 test_patterns = ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
 entry_points = []
+
+[test]
+runner = "auto"
+runner_cmd = []
+test_patterns = ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
+timeout_ms = 30000
+coverage_provider = "auto"
+setup_files = []

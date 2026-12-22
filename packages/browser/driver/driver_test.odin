@@ -1,0 +1,835 @@
+package browser_driver
+
+import "core:fmt"
+import "core:log"
+import "core:net"
+import "core:os"
+import "core:path/filepath"
+import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:testing"
+import "core:thread"
+import "core:time"
+import "core:unicode/utf8"
+import cdp "mimir_browser:cdp"
+import bproc "mimir_browser:proc"
+
+@(test)
+test_locator_grammar_and_serialization :: proc(t: ^testing.T) {
+	// 1. Snapshot ref @eN.
+	l1, e1 := parse_locator("@e12", context.allocator)
+	testing.expect_value(t, e1, Driver_Error.None)
+	defer locator_destroy(&l1)
+	testing.expect(t, l1.is_ref)
+	testing.expect_value(t, l1.ref_id, "@e12")
+
+	// 2. Role with rich attributes + chaining + nth.
+	l2, e2 := parse_locator(
+		`my-widget >> role=button[name~="Save", exact=false, disabled=false, pressed=true] >> first`,
+		context.allocator,
+	)
+	testing.expect_value(t, e2, Driver_Error.None)
+	defer locator_destroy(&l2)
+	testing.expect_value(t, len(l2.segments), 3)
+	testing.expect_value(t, l2.segments[0].kind, Locator_Seg_Kind.CSS)
+	testing.expect_value(t, l2.segments[0].value, "my-widget")
+	testing.expect_value(t, l2.segments[1].kind, Locator_Seg_Kind.Role)
+	testing.expect_value(t, l2.segments[1].role, "button")
+	testing.expect(t, l2.segments[1].has_name)
+	testing.expect(t, l2.segments[1].name_contains)
+	testing.expect_value(t, l2.segments[1].name, "Save")
+	testing.expect(t, l2.segments[1].has_disabled && !l2.segments[1].disabled)
+	testing.expect(t, l2.segments[1].has_pressed && l2.segments[1].pressed)
+	testing.expect_value(t, l2.segments[2].kind, Locator_Seg_Kind.First)
+
+	// Serialize to JSON cleanly (no JS injection even with quotes/newlines).
+	w: cdp.JSON_Writer
+	testing.expect(t, cdp.jw_init(&w, 256, context.allocator) == .None)
+	defer cdp.jw_destroy(&w)
+	locator_to_json(&l2, &w)
+	testing.expect(t, strings.contains(cdp.jw_string(&w), `"role":"button"`))
+
+	// 3. Exact text, label, placeholder, testid, heading level, nth, last.
+	l3, e3 := parse_locator(`text=="Exact \"Quote\"" >> nth=2 >> last`, context.allocator)
+	testing.expect_value(t, e3, Driver_Error.None)
+	defer locator_destroy(&l3)
+	testing.expect_value(t, l3.segments[0].kind, Locator_Seg_Kind.Text)
+	testing.expect(t, l3.segments[0].exact)
+	testing.expect_value(t, l3.segments[0].value, `Exact "Quote"`)
+	testing.expect_value(t, l3.segments[1].kind, Locator_Seg_Kind.Nth)
+	testing.expect_value(t, l3.segments[1].nth, 2)
+	testing.expect_value(t, l3.segments[2].kind, Locator_Seg_Kind.Last)
+
+	l4, e4 := parse_locator(`role=heading[level=2, name="Settings"]`, context.allocator)
+	testing.expect_value(t, e4, Driver_Error.None)
+	defer locator_destroy(&l4)
+	testing.expect(t, l4.segments[0].has_level)
+	testing.expect_value(t, l4.segments[0].level, 2)
+
+	// 4. B-P1-1: Unquoted apostrophes/quotes in values & exact label==/placeholder==.
+	l5, e5 := parse_locator(`text=Don't save >> first`, context.allocator)
+	testing.expect_value(t, e5, Driver_Error.None)
+	defer locator_destroy(&l5)
+	testing.expect_value(t, len(l5.segments), 2)
+	testing.expect_value(t, l5.segments[0].kind, Locator_Seg_Kind.Text)
+	testing.expect_value(t, l5.segments[0].value, "Don't save")
+
+	l6, e6 := parse_locator(`label==User's Email`, context.allocator)
+	testing.expect_value(t, e6, Driver_Error.None)
+	defer locator_destroy(&l6)
+	testing.expect_value(t, l6.segments[0].kind, Locator_Seg_Kind.Label)
+	testing.expect(t, l6.segments[0].exact)
+	testing.expect_value(t, l6.segments[0].value, "User's Email")
+
+	l7, e7 := parse_locator(`placeholder=="Search..."`, context.allocator)
+	testing.expect_value(t, e7, Driver_Error.None)
+	defer locator_destroy(&l7)
+	testing.expect_value(t, l7.segments[0].kind, Locator_Seg_Kind.Placeholder)
+	testing.expect(t, l7.segments[0].exact)
+	testing.expect_value(t, l7.segments[0].value, "Search...")
+
+	l8, e8 := parse_locator(`testid=a"b >> last`, context.allocator)
+	testing.expect_value(t, e8, Driver_Error.None)
+	defer locator_destroy(&l8)
+	testing.expect_value(t, len(l8.segments), 2)
+	testing.expect_value(t, l8.segments[0].value, `a"b`)
+
+	// 5. Invalid locators rejected (including empty `role=   `).
+	_, bad1 := parse_locator("", context.allocator)
+	testing.expect_value(t, bad1, Driver_Error.Invalid_Locator)
+	_, bad2 := parse_locator("@e0", context.allocator)
+	testing.expect_value(t, bad2, Driver_Error.Invalid_Locator)
+	_, bad3 := parse_locator("role=heading[level=9]", context.allocator)
+	testing.expect_value(t, bad3, Driver_Error.Invalid_Locator)
+	_, bad4 := parse_locator("div >> ", context.allocator)
+	testing.expect_value(t, bad4, Driver_Error.Invalid_Locator)
+	_, bad5 := parse_locator("role=   ", context.allocator)
+	testing.expect_value(t, bad5, Driver_Error.Invalid_Locator)
+}
+
+@(test)
+test_ax_tree_pruner_and_compact_format :: proc(t: ^testing.T) {
+	c0 := [?]string{"n2", "n3", "n4"}
+	c2 := [?]string{"n5"}
+	nodes := [?]AX_Node{
+		{node_id = "n1", role = "RootWebArea", name = "Todo App", child_ids = c0[:], backend_node_id = 10},
+		{node_id = "n2", role = "generic", ignored = false, child_ids = c2[:], backend_node_id = 11},
+		{node_id = "n3", role = "none", ignored = true, backend_node_id = 12},
+		{node_id = "n4", role = "button", name = "Add", backend_node_id = 14},
+		{node_id = "n5", role = "textbox", name = "Task", value = "Buy milk", backend_node_id = 15},
+	}
+
+	txt, refs, matched := prune_and_format_ax_nodes(nodes[:], Snapshot_Options{}, context.allocator)
+	defer delete(txt, context.allocator)
+	defer snapshot_refs_destroy(refs, context.allocator)
+	testing.expect(t, matched)
+
+	testing.expect(t, strings.contains(txt, `document "Todo App"`))
+	testing.expect(t, !strings.contains(txt, "generic"))
+	testing.expect(t, !strings.contains(txt, "none"))
+	testing.expect(t, strings.contains(txt, `textbox "Task" val="Buy milk"`))
+	testing.expect(t, strings.contains(txt, `button "Add"`))
+	testing.expect(t, len(refs) >= 2)
+
+	// Interactive-only mode omits document landmark.
+	itxt, irefs, imatched := prune_and_format_ax_nodes(
+		nodes[:],
+		Snapshot_Options{interactive_only = true},
+		context.allocator,
+	)
+	defer delete(itxt, context.allocator)
+	defer snapshot_refs_destroy(irefs, context.allocator)
+	testing.expect(t, imatched)
+	testing.expect(t, !strings.contains(itxt, "document"))
+	testing.expect_value(t, len(irefs), 2)
+	testing.expect_value(t, irefs[0].ref_id, "@e1")
+	testing.expect_value(t, irefs[0].role, "textbox")
+	testing.expect_value(t, irefs[1].ref_id, "@e2")
+	testing.expect_value(t, irefs[1].role, "button")
+
+	// B-P1-10: Unmatched scope sets scope_matched == false explicitly.
+	utxt, urefs, umatched := prune_and_format_ax_nodes(
+		nodes[:],
+		Snapshot_Options{scope = "nonexistent-landmark"},
+		context.allocator,
+	)
+	defer delete(utxt, context.allocator)
+	defer snapshot_refs_destroy(urefs, context.allocator)
+	testing.expect(t, !umatched)
+
+	// B-P0-9: Cyclic AX graph (n1 -> n2 -> n1) must terminate safely without stack overflow!
+	cyc_c1 := [?]string{"c2"}
+	cyc_c2 := [?]string{"c1"}
+	long_utf8 := "Übersicht 🚀 ääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääääää\x07\x1b"
+	cyc_nodes := [?]AX_Node{
+		{node_id = "c1", role = "RootWebArea", name = long_utf8, child_ids = cyc_c1[:], backend_node_id = 100},
+		{node_id = "c2", role = "button", name = "CycleBtn", child_ids = cyc_c2[:], backend_node_id = 101},
+	}
+	ctxt, crefs, cmatched := prune_and_format_ax_nodes(cyc_nodes[:], Snapshot_Options{}, context.allocator)
+	defer delete(ctxt, context.allocator)
+	defer snapshot_refs_destroy(crefs, context.allocator)
+	testing.expect(t, cmatched)
+	testing.expect(t, utf8.valid_string(ctxt))
+	testing.expect(t, !strings.contains_any(ctxt, "\x07\x1b"))
+	testing.expect(t, strings.contains(ctxt, `button "CycleBtn"`))
+}
+
+@(test)
+test_us_keymap_and_chords :: proc(t: ^testing.T) {
+	c1, ok1 := parse_key_chord("Control+a")
+	testing.expect(t, ok1)
+	testing.expect_value(t, c1.spec.code, "KeyA")
+	testing.expect_value(t, c1.modifiers, MOD_CTRL)
+
+	c2, ok2 := parse_key_chord("Shift+Tab")
+	testing.expect(t, ok2)
+	testing.expect_value(t, c2.spec.code, "Tab")
+	testing.expect_value(t, c2.modifiers, MOD_SHIFT)
+
+	c3, ok3 := parse_key_chord("Control+Shift+Enter")
+	testing.expect(t, ok3)
+	testing.expect_value(t, c3.spec.key_code, i64(13))
+	testing.expect_value(t, c3.modifiers, MOD_CTRL | MOD_SHIFT)
+
+	c4, ok4 := parse_key_chord("F12")
+	testing.expect(t, ok4)
+	testing.expect_value(t, c4.spec.key_code, i64(123))
+
+	// B-P1-9: Single space `" "`, trailing `++`, and Shift+alpha uppercasing!
+	c_sp, ok_sp := parse_key_chord(" ")
+	testing.expect(t, ok_sp)
+	testing.expect_value(t, c_sp.spec.code, "Space")
+	testing.expect_value(t, c_sp.spec.text, " ")
+
+	c_plus, ok_plus := parse_key_chord("Control+Shift++")
+	testing.expect(t, ok_plus)
+	testing.expect_value(t, c_plus.spec.key, "+")
+	testing.expect_value(t, c_plus.modifiers, MOD_CTRL | MOD_SHIFT)
+
+	c_sh, ok_sh := parse_key_chord("Shift+a")
+	testing.expect(t, ok_sh)
+	testing.expect_value(t, c_sh.spec.key, "A")
+	testing.expect_value(t, c_sh.spec.text, "A")
+	testing.expect_value(t, c_sh.modifiers, MOD_SHIFT)
+
+	_, ok_bad := parse_key_chord("BogusMod+x")
+	testing.expect(t, !ok_bad)
+}
+
+@(test)
+test_mock_matcher_error_codes_and_symlink_confinement :: proc(t: ^testing.T) {
+	rule := Mock_Rule{
+		url_pattern = "*/api/v*/items*",
+		method      = "GET",
+		times       = 2,
+	}
+	testing.expect(t, mock_match_rule(&rule, "http://127.0.0.1:8080/api/v1/items?a=1", "get"))
+	testing.expect(t, !mock_match_rule(&rule, "http://127.0.0.1:8080/api/v1/items", "POST"))
+	testing.expect(t, !mock_match_rule(&rule, "http://127.0.0.1:8080/other", "GET"))
+
+	rule.hit_count = 2
+	testing.expect(t, !mock_match_rule(&rule, "http://127.0.0.1:8080/api/v1/items", "GET"))
+
+	// B-P1-5: Fail reason aliases.
+	fr1, ok_fr1 := normalize_fail_reason("abort")
+	testing.expect(t, ok_fr1 && fr1 == "Aborted")
+	fr2, ok_fr2 := normalize_fail_reason("timeout")
+	testing.expect(t, ok_fr2 && fr2 == "TimedOut")
+	fr3, ok_fr3 := normalize_fail_reason("ConnectionRefused")
+	testing.expect(t, ok_fr3 && fr3 == "ConnectionRefused")
+	_, ok_fr4 := normalize_fail_reason("MadeUpError")
+	testing.expect(t, !ok_fr4)
+
+	// B-P0-11: Stable X94xx diagnostic codes.
+	testing.expect_value(t, driver_error_code(.Obscured), DIAG_X_OBSCURED)
+	testing.expect_value(t, driver_error_code(.Stale_Ref), DIAG_X_STALE_REF)
+	testing.expect_value(t, driver_error_code(.Ambiguous_Locator), DIAG_X_AMBIGUOUS_LOCATOR)
+	testing.expect_value(t, driver_error_code(.Path_Escape), DIAG_X_PATH_ESCAPE)
+	testing.expect(t, strings.has_prefix(driver_error_code(.Timeout), "X94"))
+
+	// Viewport presets.
+	w, h, dpr, mob, ok := parse_viewport_preset("mobile")
+	testing.expect(t, ok)
+	testing.expect_value(t, w, 390)
+	testing.expect_value(t, h, 844)
+	testing.expect_value(t, dpr, 2.0)
+	testing.expect(t, mob)
+
+	w2, h2, _, _, ok2 := parse_viewport_preset("1024x600")
+	testing.expect(t, ok2)
+	testing.expect_value(t, w2, 1024)
+	testing.expect_value(t, h2, 600)
+
+	// Workspace confinement blocks lexical `..` AND real symlink escapes (B-P0-4)!
+	tmp_base, _ := os.temp_directory(context.allocator)
+	defer delete(tmp_base, context.allocator)
+	ws_root, _ := filepath.join({tmp_base, "mimir-confine-ws"}, context.allocator)
+	outside_dir, _ := filepath.join({tmp_base, "mimir-confine-outside"}, context.allocator)
+	defer {
+		_ = os.remove_all(ws_root)
+		_ = os.remove_all(outside_dir)
+		delete(ws_root, context.allocator)
+		delete(outside_dir, context.allocator)
+	}
+	_ = os.remove_all(ws_root)
+	_ = os.remove_all(outside_dir)
+	testing.expect(t, os.make_directory_all(ws_root, os.perm(0o755)) == nil)
+	testing.expect(t, os.make_directory_all(outside_dir, os.perm(0o755)) == nil)
+
+	ok_p, ok_err := confine_path_to_workspace(ws_root, "fixtures/file.txt", context.allocator)
+	testing.expect_value(t, ok_err, Driver_Error.None)
+	testing.expect(t, strings.has_suffix(ok_p, "/fixtures/file.txt"))
+	delete(ok_p, context.allocator)
+
+	_, esc_err := confine_path_to_workspace(ws_root, "../../etc/passwd", context.allocator)
+	testing.expect_value(t, esc_err, Driver_Error.Path_Escape)
+
+	// Create symlink inside ws_root pointing to outside_dir -> MUST be rejected!
+	link_path, _ := filepath.join({ws_root, "escape-link"}, context.allocator)
+	defer delete(link_path, context.allocator)
+	target_c, _ := strings.clone_to_cstring(outside_dir, context.allocator)
+	link_c, _ := strings.clone_to_cstring(link_path, context.allocator)
+	defer delete(target_c, context.allocator)
+	defer delete(link_c, context.allocator)
+	if posix.symlink(target_c, link_c) == .OK {
+		_, sym_err := confine_path_to_workspace(ws_root, "escape-link/secret.png", context.allocator)
+		testing.expect_value(t, sym_err, Driver_Error.Path_Escape)
+		_, sym_leaf_err := confine_path_to_workspace(ws_root, "escape-link", context.allocator)
+		testing.expect_value(t, sym_leaf_err, Driver_Error.Path_Escape)
+	}
+
+	// P1-8: Dangling intermediate symlink directory pointing outside workspace MUST fail closed!
+	dangling_target, _ := filepath.join({outside_dir, "nonexistent-sub"}, context.allocator)
+	dangling_link, _ := filepath.join({ws_root, "dangling-dir"}, context.allocator)
+	defer delete(dangling_target, context.allocator)
+	defer delete(dangling_link, context.allocator)
+	dt_c, _ := strings.clone_to_cstring(dangling_target, context.allocator)
+	dl_c, _ := strings.clone_to_cstring(dangling_link, context.allocator)
+	defer delete(dt_c, context.allocator)
+	defer delete(dl_c, context.allocator)
+	if posix.symlink(dt_c, dl_c) == .OK {
+		_, dang_err := confine_path_to_workspace(ws_root, "dangling-dir/nested/shot.png", context.allocator)
+		testing.expect_value(t, dang_err, Driver_Error.Path_Escape)
+	}
+}
+
+@(test)
+test_ffmpeg_wall_clock_deadline_and_ffconcat_escaping :: proc(t: ^testing.T) {
+	// B-P1-8: Single-quote escaping in ffconcat lines (`'` -> `'\''`).
+	b := strings.builder_make(0, 64, context.allocator)
+	defer strings.builder_destroy(&b)
+	write_ffconcat_file_line(&b, "frame'01.jpg")
+	testing.expect_value(t, strings.to_string(b), "file 'frame'\\''01.jpg'\n")
+
+	// B-P1-8: Wall-clock deadline kills hanging child cleanly in ~200ms (not 15s) and survives >500 stderr lines!
+	if sh_bin, has_sh := bproc.find_in_path("sh", context.allocator); has_sh {
+		defer delete(sh_bin, context.allocator)
+
+		// 1. Verbose stderr (>500 writes, well above old buggy 300-read cap) completes with exit 0!
+		noisy_argv := [?]string{sh_bin, "-c", "i=0; while [ $i -lt 500 ]; do echo line-$i >&2; i=$((i+1)); done"}
+		rc1, to1, err1 := run_argv_with_deadline(noisy_argv[:], 5000, context.allocator)
+		testing.expect_value(t, err1, bproc.Proc_Error.None)
+		testing.expect(t, !to1)
+		testing.expect_value(t, rc1, i32(0))
+
+		// 2. Hanging child is cleanly SIGKILL'd at the real wall-clock deadline!
+		t0 := time.tick_now()
+		hang_argv := [?]string{sh_bin, "-c", "sleep 5"}
+		_, to2, err2 := run_argv_with_deadline(hang_argv[:], 200, context.allocator)
+		elapsed_ms := int(time.tick_since(t0) / time.Millisecond)
+		testing.expect_value(t, err2, bproc.Proc_Error.None)
+		testing.expect(t, to2)
+		testing.expect(t, elapsed_ms >= 150 && elapsed_ms < 2500)
+	}
+}
+
+// =============================================================================
+// LIVE CHROME E2E TEST (runs whenever Chrome/Chromium is detected on host)
+// =============================================================================
+
+@(private = "file")
+LIVE_IFRAME_HTML :: `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Inner Frame</title></head>
+<body style="margin:0;padding:10px;background:#eef;">
+  <button id="frame-btn" type="button" onclick="document.getElementById('frame-out').textContent='frame-clicked'">Inside Frame</button>
+  <span id="frame-out">frame-idle</span>
+</body>
+</html>`
+
+@(private = "file")
+LIVE_TEST_HTML :: `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Mimir Live E2E Harness</title>
+<style>
+  body { font-family: sans-serif; padding: 20px; background: #f4f6f9; color: #111; }
+  #overlay {
+    position: fixed; inset: 0; background: rgba(20, 40, 80, 0.85);
+    color: white; display: flex; align-items: center; justify-content: center;
+    font-size: 24px; z-index: 9999;
+  }
+  #overlay.hidden { display: none; }
+  button { padding: 8px 14px; margin: 4px; }
+  #tall-spacer { height: 1900px; background: linear-gradient(#f4f6f9, #dbe4f0); }
+  #css-cb {
+    appearance: none; -webkit-appearance: none;
+    position: relative; width: 22px; height: 22px;
+    border: 2px solid #334; border-radius: 4px; vertical-align: middle; cursor: pointer;
+  }
+  #css-cb:checked::after {
+    content: "✓"; position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: #2563eb; color: #fff; font-size: 16px;
+  }
+  #pseudo-btn { position: relative; min-width: 110px; min-height: 36px; }
+  #pseudo-btn::after {
+    content: "X"; position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(37, 99, 235, 0.2);
+  }
+  #perm-wrap { position: relative; display: inline-block; }
+  #perm-blocker { position: absolute; inset: 0; background: rgba(200, 0, 0, 0.5); z-index: 10; }
+  #perm-blocker::after { content: "BLOCKED"; position: absolute; inset: 0; }
+</style>
+</head>
+<body>
+  <h1>Mimir Live Demo</h1>
+  <div id="overlay">Loading overlay...</div>
+
+  <form id="task-form" onsubmit="event.preventDefault(); addTask();">
+    <label for="task-input">Task Name</label>
+    <input id="task-input" type="text" placeholder="Enter task..." />
+    <select id="priority" aria-label="Priority">
+      <option value="low">Low</option>
+      <option value="high">High</option>
+      <option value="vip" disabled>VIP</option>
+    </select>
+    <label><input id="agree" type="checkbox" /> Accept Terms</label>
+    <button id="add-btn" type="submit">Add Task</button>
+  </form>
+
+  <div>
+    <input id="css-cb" type="checkbox" />
+    <button id="pseudo-btn" type="button" onclick="document.getElementById('pseudo-out').textContent='pseudo-clicked'">Pseudo Action</button>
+    <span id="pseudo-out" data-testid="pseudo-out">idle</span>
+    <span id="perm-wrap">
+      <button id="blocked-btn" type="button">Blocked Button</button>
+      <div id="perm-blocker"></div>
+    </span>
+  </div>
+
+  <ul id="tasks"></ul>
+
+  <div>
+    <label for="unicode-input">Unicode Field</label>
+    <input id="unicode-input" type="text" />
+  </div>
+
+  <div>
+    <label for="ctrl-input">Controlled Input</label>
+    <input id="ctrl-input" type="text" value="seed" />
+    <span id="ctrl-state" data-testid="ctrl-state">seed|in:0|ch:0</span>
+  </div>
+
+  <button id="fetch-btn" type="button" onclick="loadItems()">Fetch API</button>
+  <div id="api-result" data-testid="api-result">idle</div>
+
+  <button id="dialog-btn" type="button" onclick="triggerDialog()">Open Confirm</button>
+  <div id="dialog-result" data-testid="dialog-result">none</div>
+
+  <div id="shadow-host"></div>
+
+  <iframe id="child-frame" src="/frame" width="320" height="80" style="border:1px solid #999;"></iframe>
+
+  <div id="tall-spacer"></div>
+  <button id="below-fold-btn" type="button" onclick="document.getElementById('below-out').textContent='scrolled-hit-ok'">Below The Fold</button>
+  <span id="below-out" data-testid="below-out">waiting</span>
+
+  <script>
+    // Remove blocking overlay after 350ms to verify 6-step actionability hit-test auto-wait!
+    setTimeout(function() {
+      document.getElementById("overlay").classList.add("hidden");
+    }, 350);
+
+    function addTask() {
+      var val = document.getElementById("task-input").value.trim();
+      var prio = document.getElementById("priority").value;
+      var li = document.createElement("li");
+      li.textContent = val + " [" + prio + "]";
+      document.getElementById("tasks").appendChild(li);
+      document.getElementById("task-input").value = "";
+    }
+
+    // Controlled-input emulation: tracks input & change events faithfully.
+    (function() {
+      var inp = document.getElementById("ctrl-input");
+      var out = document.getElementById("ctrl-state");
+      var inCount = 0, chCount = 0;
+      inp.addEventListener("input", function() {
+        inCount += 1;
+        out.textContent = inp.value + "|in:" + inCount + "|ch:" + chCount;
+      });
+      inp.addEventListener("change", function() {
+        chCount += 1;
+        out.textContent = inp.value + "|in:" + inCount + "|ch:" + chCount;
+      });
+    })();
+
+    async function loadItems() {
+      var res = await fetch("/api/items");
+      var data = await res.json();
+      document.getElementById("api-result").textContent = (data.items || []).join(",");
+    }
+
+    function triggerDialog() {
+      var ok = window.confirm("Proceed with deploy?");
+      document.getElementById("dialog-result").textContent = ok ? "accepted" : "dismissed";
+    }
+
+    // Open Shadow DOM widget
+    var host = document.getElementById("shadow-host");
+    var root = host.attachShadow({ mode: "open" });
+    root.innerHTML = '<button id="sbtn">Shadow Action</button><span id="sout">waiting</span>';
+    root.getElementById("sbtn").addEventListener("click", function() {
+      root.getElementById("sout").textContent = "shadow-clicked";
+    });
+  </script>
+</body>
+</html>`
+
+@(private = "file")
+Live_HTTP_Server :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+live_http_server_proc :: proc(t: ^thread.Thread) {
+	srv := (^Live_HTTP_Server)(t.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		req_buf: [2048]u8
+		n, rerr := net.recv_tcp(sock, req_buf[:])
+		if rerr == nil && n > 0 {
+			req := string(req_buf[:n])
+			body := ""
+			ctype := "text/html; charset=utf-8"
+			if strings.has_prefix(req, "GET /api/items") {
+				body = `{"items":["real-server-item"]}`
+				ctype = "application/json"
+			} else if strings.has_prefix(req, "GET /frame") {
+				body = LIVE_IFRAME_HTML
+			} else {
+				body = LIVE_TEST_HTML
+			}
+			hdr := fmt.aprintf(
+				"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+				ctype,
+				len(body),
+				allocator = context.allocator,
+			)
+			_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+			_, _ = net.send_tcp(sock, transmute([]u8)body)
+			delete(hdr, context.allocator)
+		}
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_chrome_e2e_full_matrix :: proc(t: ^testing.T) {
+	disc, derr := bproc.discover_browser({}, context.allocator)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		log.info("Skipping live Chrome E2E test: no local Chrome/Chromium detected")
+		return
+	}
+
+	// Start in-process loopback HTTP test server.
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	ep, eperr := net.bound_endpoint(listener)
+	testing.expect(t, eperr == nil)
+
+	http_srv := Live_HTTP_Server{listener = listener, port = ep.port}
+	srv_th := thread.create(live_http_server_proc)
+	srv_th.data = &http_srv
+	thread.start(srv_th)
+	defer {
+		sync.atomic_store_explicit(&http_srv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if wake_s, werr := net.dial_tcp_from_endpoint(
+			net.Endpoint{address = net.IP4_Loopback, port = http_srv.port},
+		); werr == nil {
+			net.close(wake_s)
+		}
+		net.close(listener)
+		thread.join(srv_th)
+		thread.destroy(srv_th)
+	}
+
+	// Prepare temp artifacts dir.
+	tmp_base, _ := os.temp_directory(context.allocator)
+	defer delete(tmp_base, context.allocator)
+	art_dir, _ := filepath.join({tmp_base, "mimir-driver-live-e2e"}, context.allocator)
+	defer {
+		_ = os.remove_all(art_dir)
+		delete(art_dir, context.allocator)
+	}
+	_ = os.remove_all(art_dir)
+	ensure_artifacts_gitignore(art_dir, context.allocator)
+
+	// Launch REAL Chrome headless on caller's thread.
+	br, launch_detail, berr := browser_launch(
+		bproc.Chrome_Options{
+			browser_path       = disc.path,
+			sandbox            = .Auto,
+			startup_timeout_ms = 15_000,
+		},
+		context.allocator,
+	)
+	if len(launch_detail) > 0 {
+		defer delete(launch_detail, context.allocator)
+	}
+	testing.expectf(t, berr == .None, "Chrome launch failed: %v (%s)", berr, launch_detail)
+	if berr != .None {
+		return
+	}
+
+	chrome_pid := br.chrome.child.pid
+	chrome_pgid := br.chrome.child.pgid
+
+	{
+		sess, serr := session_create(
+			br.cdp,
+			Session_Options{
+				viewport_width     = 1024,
+				viewport_height    = 720,
+				default_timeout_ms = 10_000,
+				artifacts_dir      = art_dir,
+			},
+			context.allocator,
+		)
+		testing.expect_value(t, serr, Driver_Error.None)
+		defer session_close(sess)
+
+		// Start screencast recording.
+		frames_dir, _ := filepath.join({art_dir, "frames"}, context.allocator)
+		defer delete(frames_dir, context.allocator)
+		testing.expect_value(t, record_start(sess, frames_dir), Driver_Error.None)
+
+		// 1. Navigate to our live HTML+JS+ShadowDOM+iframe+below-fold harness.
+		page_url := fmt.aprintf("http://127.0.0.1:%d/", http_srv.port, allocator = context.allocator)
+		defer delete(page_url, context.allocator)
+		testing.expect_value(t, goto(sess, page_url, .Load), Driver_Error.None)
+
+		title, terr := page_title(sess, context.allocator)
+		testing.expect_value(t, terr, Driver_Error.None)
+		testing.expect_value(t, title, "Mimir Live E2E Harness")
+		delete(title, context.allocator)
+
+		// 2. Ambiguous locator returns .Ambiguous_Locator with top-5 disambiguation!
+		_, _, amb_err := resolve_locator_object(sess, "role=button", context.allocator)
+		release_step_objects(sess)
+		testing.expect_value(t, amb_err, Driver_Error.Ambiguous_Locator)
+		testing.expect(t, strings.contains(sess.last_error_detail, "ambiguous locator"))
+
+		// 3. Auto-wait over blocking overlay (350ms): fill + select + check + click!
+		testing.expect_value(t, fill(sess, `label="Task Name"`, "Ship CDP Engine"), Driver_Error.None)
+		testing.expect_value(t, select_option(sess, `#priority`, "high"), Driver_Error.None)
+		// Study 2 P2-4: Disabled <option> MUST fail with .Not_Enabled (X9459) and crisp message!
+		testing.expect_value(t, select_option(sess, `#priority`, "vip"), Driver_Error.Not_Enabled)
+		testing.expect(t, strings.contains(sess.last_error_detail, "is disabled"))
+		testing.expect_value(t, check(sess, `#agree`), Driver_Error.None)
+		testing.expect_value(t, click(sess, `role=button[name="Add Task"]`), Driver_Error.None)
+		testing.expect_value(t, wait_for_text(sess, "Ship CDP Engine [high]"), Driver_Error.None)
+
+		// 3b. Hardening H2-1: CSS ::after pseudo-elements on custom checkbox (check -> uncheck)
+		//     and full-cover button::after MUST NOT trigger false X9461 (Obscured), while a real
+		//     occluding overlay (even one with ::after) MUST STILL reject with .Obscured!
+		testing.expect_value(t, check(sess, `#css-cb`), Driver_Error.None)
+		cb_st1, cb_e1 := read_element_state(sess, `#css-cb`, "", context.allocator)
+		testing.expect_value(t, cb_e1, Driver_Error.None)
+		testing.expect(t, cb_st1.checked)
+		element_state_destroy(&cb_st1)
+
+		testing.expect_value(t, uncheck(sess, `#css-cb`), Driver_Error.None)
+		cb_st2, cb_e2 := read_element_state(sess, `#css-cb`, "", context.allocator)
+		testing.expect_value(t, cb_e2, Driver_Error.None)
+		testing.expect(t, !cb_st2.checked)
+		element_state_destroy(&cb_st2)
+
+		testing.expect_value(t, click(sess, `#pseudo-btn`), Driver_Error.None)
+		ps_st, ps_e := read_element_state(sess, `testid=pseudo-out`, "", context.allocator)
+		testing.expect_value(t, ps_e, Driver_Error.None)
+		testing.expect_value(t, ps_st.text, "pseudo-clicked")
+		element_state_destroy(&ps_st)
+
+		testing.expect_value(t, click(sess, `#blocked-btn`, 200), Driver_Error.Obscured)
+
+		// Study 2 P2-4: Escaping mock body_file and screenshot paths MUST set crisp session errors!
+		testing.expect_value(
+			t,
+			mock_add(sess, Mock_Rule{url_pattern = "*/esc*", body_file = "../../etc/passwd"}),
+			Driver_Error.Path_Escape,
+		)
+		testing.expect(t, strings.contains(sess.last_error_detail, "escapes workspace root"))
+		testing.expect_value(t, screenshot(sess, "../../escape-shot.png"), Driver_Error.Path_Escape)
+		testing.expect(t, strings.contains(sess.last_error_detail, "escapes workspace root"))
+
+		// 4. B-P0-3: German umlauts + emoji `type_text` (must NOT break UTF-8 / WS 1007!).
+		unicode_sample := "Größe 🚀 äöüß"
+		testing.expect_value(t, type_text(sess, `#unicode-input`, unicode_sample), Driver_Error.None)
+		uni_st, uni_err := read_element_state(sess, `#unicode-input`, "", context.allocator)
+		testing.expect_value(t, uni_err, Driver_Error.None)
+		testing.expect_value(t, uni_st.value, unicode_sample)
+		element_state_destroy(&uni_st)
+
+		// 5. B-P0-10: Controlled-input `fill("alpha")` then `fill("")` fires input+change and clears!
+		testing.expect_value(t, fill(sess, `#ctrl-input`, "alpha"), Driver_Error.None)
+		testing.expect_value(t, fill(sess, `#ctrl-input`, ""), Driver_Error.None)
+		ctrl_st, ctrl_err := read_element_state(sess, `testid=ctrl-state`, "", context.allocator)
+		testing.expect_value(t, ctrl_err, Driver_Error.None)
+		testing.expect(t, strings.has_prefix(ctrl_st.text, "|in:"))
+		testing.expect(t, !strings.contains(ctrl_st.text, "|in:0"))
+		testing.expect(t, !strings.contains(ctrl_st.text, "|ch:0"))
+		element_state_destroy(&ctrl_st)
+
+		// 6. Open Shadow DOM piercing locator (`>>`) + hit-test via DOM.getNodeForLocation!
+		testing.expect_value(
+			t,
+			click(sess, `#shadow-host >> role=button[name="Shadow Action"]`),
+			Driver_Error.None,
+		)
+		shadow_st, sh_err := read_element_state(sess, `#shadow-host >> #sout`, "", context.allocator)
+		testing.expect_value(t, sh_err, Driver_Error.None)
+		testing.expect_value(t, shadow_st.text, "shadow-clicked")
+		element_state_destroy(&shadow_st)
+
+		// 7. B-P0-2: Same-origin `<iframe>` piercing locator + hit-testing!
+		testing.expect_value(
+			t,
+			click(sess, `#child-frame >> role=button[name="Inside Frame"]`),
+			Driver_Error.None,
+		)
+		frame_st, fr_err := read_element_state(sess, `#child-frame >> #frame-out`, "", context.allocator)
+		testing.expect_value(t, fr_err, Driver_Error.None)
+		testing.expect_value(t, frame_st.text, "frame-clicked")
+		element_state_destroy(&frame_st)
+
+		// 8. B-P0-2: Scrolled below-the-fold button hit-testing + selector screenshot!
+		testing.expect_value(t, click(sess, `#below-fold-btn`), Driver_Error.None)
+		below_st, bl_err := read_element_state(sess, `testid=below-out`, "", context.allocator)
+		testing.expect_value(t, bl_err, Driver_Error.None)
+		testing.expect_value(t, below_st.text, "scrolled-hit-ok")
+		element_state_destroy(&below_st)
+
+		sel_png, _ := filepath.join({art_dir, "below-fold-btn.png"}, context.allocator)
+		defer delete(sel_png, context.allocator)
+		testing.expect_value(
+			t,
+			screenshot(sess, sel_png, Screenshot_Options{mode = .Selector, selector = "#below-fold-btn"}),
+			Driver_Error.None,
+		)
+		sel_bytes, sberr := os.read_entire_file(sel_png, context.allocator)
+		testing.expect(t, sberr == nil && len(sel_bytes) > 64)
+		if sberr == nil {
+			testing.expect_value(t, sel_bytes[0], u8(0x89))
+			testing.expect_value(t, sel_bytes[1], u8('P'))
+			delete(sel_bytes, context.allocator)
+		}
+
+		// 9. Network mock (`Fetch.enable` async handler) intercepting `/api/items`!
+		testing.expect_value(
+			t,
+			mock_add(
+				sess,
+				Mock_Rule{
+					url_pattern = "*/api/items*",
+					method      = "GET",
+					status      = 200,
+					body_json   = `{"items":["mocked-alpha","mocked-beta"]}`,
+				},
+			),
+			Driver_Error.None,
+		)
+		testing.expect_value(t, click(sess, `role=button[name="Fetch API"]`), Driver_Error.None)
+		testing.expect_value(t, wait_for_text(sess, "mocked-alpha,mocked-beta"), Driver_Error.None)
+		testing.expect_value(t, mock_hit_count(sess, "*/api/items*"), 1)
+
+		// 10. JS Dialog auto-handling (`confirm()` accepted cleanly without hanging!).
+		dialog(sess, true)
+		testing.expect_value(t, click(sess, `role=button[name="Open Confirm"]`), Driver_Error.None)
+		testing.expect_value(t, wait_for_text(sess, "accepted"), Driver_Error.None)
+
+		// 11. Compact A11y Snapshot (including same-origin iframe) + clicking via `@eN` ref!
+		snap, snap_err := snapshot(sess, Snapshot_Options{interactive_only = true}, context.allocator)
+		testing.expect_value(t, snap_err, Driver_Error.None)
+		testing.expect(t, strings.contains(snap, `button "Fetch API"`))
+		testing.expect(t, strings.contains(snap, `button "Inside Frame"`))
+		testing.expect(t, strings.contains(snap, "@e1"))
+		delete(snap, context.allocator)
+
+		add_ref := ""
+		for k, v in sess.ref_table {
+			if v.role == "button" && v.name == "Add Task" {
+				add_ref = k
+				break
+			}
+		}
+		testing.expect(t, len(add_ref) > 0)
+		add_ref_copy, _ := strings.clone(add_ref, context.allocator)
+		defer delete(add_ref_copy, context.allocator)
+		testing.expect_value(t, click(sess, add_ref_copy), Driver_Error.None)
+
+		// 12. B-P1-3: Stale `@eN` ref after navigation MUST fail with `.Stale_Ref`!
+		testing.expect_value(t, reload(sess, .Load), Driver_Error.None)
+		stale_err := click(sess, add_ref_copy, 500)
+		testing.expect_value(t, stale_err, Driver_Error.Stale_Ref)
+
+		// 13. Screenshot PNG magic bytes verification (`\x89PNG\r\n\x1a\n`).
+		png_path, _ := filepath.join({art_dir, "page.png"}, context.allocator)
+		defer delete(png_path, context.allocator)
+		testing.expect_value(t, screenshot(sess, png_path), Driver_Error.None)
+		png_bytes, rerr := os.read_entire_file(png_path, context.allocator)
+		testing.expect(t, rerr == nil)
+		defer delete(png_bytes, context.allocator)
+		testing.expect(t, len(png_bytes) > 64)
+		testing.expect_value(t, png_bytes[0], u8(0x89))
+		testing.expect_value(t, png_bytes[1], u8('P'))
+		testing.expect_value(t, png_bytes[2], u8('N'))
+		testing.expect_value(t, png_bytes[3], u8('G'))
+
+		// 14. Stop screencast & verify frames + mp4 (when ffmpeg is installed).
+		time.sleep(150 * time.Millisecond)
+		mp4_path, _ := filepath.join({art_dir, "run.mp4"}, context.allocator)
+		defer delete(mp4_path, context.allocator)
+		rec, rec_err := record_stop(sess, mp4_path, context.allocator)
+		defer recording_result_destroy(&rec)
+		testing.expect_value(t, rec_err, Driver_Error.None)
+		testing.expect(t, rec.frame_count >= 1)
+		testing.expect(t, os.is_file(rec.ffconcat_path))
+		if ff, has_ff := bproc.find_in_path("ffmpeg", context.allocator); has_ff {
+			delete(ff, context.allocator)
+			testing.expect(t, rec.mp4_assembled)
+			testing.expect(t, os.is_file(rec.mp4_path))
+			mp4_bytes, merr := os.read_entire_file(rec.mp4_path, context.allocator)
+			testing.expect(t, merr == nil)
+			defer delete(mp4_bytes, context.allocator)
+			testing.expect(t, len(mp4_bytes) > 128)
+			testing.expect(t, strings.contains(string(mp4_bytes[:32]), "ftyp"))
+		}
+	}
+
+	// 15. Close Chrome and verify ZERO surviving Chrome processes!
+	browser_close(br)
+	testing.expect(t, !bproc.is_pid_alive(chrome_pid))
+	testing.expect(t, !bproc.has_live_process_in_pgid(chrome_pgid, context.allocator))
+}

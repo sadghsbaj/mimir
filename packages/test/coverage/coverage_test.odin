@@ -1,0 +1,1413 @@
+package test_coverage
+
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "mimir:arena"
+import json "../../json"
+import mimir_map "mimir_map:."
+import test_core "mimir_test:core"
+
+@(private = "file")
+_make_temp_cov_dir :: proc(prefix: string, alloc: mem.Allocator) -> (string, bool) {
+	tmp, terr := os.temp_directory(alloc)
+	if terr != nil {
+		return "", false
+	}
+	defer delete(tmp, alloc)
+	name := fmt.aprintf("%s-%d", prefix, test_core.current_pid(), allocator = alloc)
+	defer delete(name, alloc)
+	dir, ok := _join_path_alloc(tmp, name, alloc)
+	if !ok {
+		return "", false
+	}
+	_ = os.remove_all(dir)
+	if mk_err := os.make_directory_all(dir); mk_err != nil {
+		delete(dir, alloc)
+		return "", false
+	}
+	return dir, true
+}
+
+// Helper to encode a signed integer as Base64-VLQ for test fixture construction.
+@(private = "file")
+_encode_vlq :: proc(val: i64, b: ^strings.Builder) {
+	b64 := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	vlq: u64 = (u64(-val) << 1) | 1 if val < 0 else u64(val) << 1
+	for {
+		digit := vlq & 0x1f
+		vlq >>= 5
+		if vlq > 0 {
+			digit |= 0x20
+		}
+		strings.write_byte(b, b64[digit])
+		if vlq == 0 {
+			break
+		}
+	}
+}
+
+@(test)
+test_sourcemap_vlq_standard_negative_multisource_and_malformed :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	a: arena.Arena
+	_ = arena.init(&a, arena.Arena_Options{mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte})
+	defer arena.destroy(&a)
+
+	// Build a multi-line, multi-source, negative-delta SourceMap v3:
+	// Line 1 (gen 1): empty (simulates `;` anchor shift!)
+	// Line 2 (gen 2): gen_col 0 -> src 0 ("a.ts"), orig_line 13 (1-based L14), orig_col 0
+	//                 gen_col 10 -> src 0 ("a.ts"), orig_line 13 (1-based L14), orig_col 8, name 0 ("foo")
+	// Line 3 (gen 3): gen_col 2 -> src 1 ("b.ts"), orig_line 5 (1-based L6, negative line delta -8!), orig_col 0 (negative col delta -8!)
+	// Line 4 (gen 4): 1-field unmapped segment at gen_col 0, then mapped at gen_col 4 -> src 1, orig_line 43 (L44), orig_col 2
+	mb, _ := strings.builder_make(0, 128, alloc)
+	defer strings.builder_destroy(&mb)
+	// Line 1 empty:
+	strings.write_byte(&mb, ';')
+	// Line 2 seg 0: (0, 0, 13, 0)
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(13, &mb); _encode_vlq(0, &mb)
+	strings.write_byte(&mb, ',')
+	// Line 2 seg 1: delta (+10, 0, 0, +8, 0)
+	_encode_vlq(10, &mb); _encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(8, &mb); _encode_vlq(0, &mb)
+	strings.write_byte(&mb, ';')
+	// Line 3 seg 0: (2, +1, -8, -8) -> src 1, orig_line 5 (L6), orig_col 0
+	_encode_vlq(2, &mb); _encode_vlq(1, &mb); _encode_vlq(-8, &mb); _encode_vlq(-8, &mb)
+	strings.write_byte(&mb, ';')
+	// Line 4 seg 0 (1-field unmapped): (0)
+	_encode_vlq(0, &mb)
+	strings.write_byte(&mb, ',')
+	// Line 4 seg 1: (+4, 0, +38, +2) -> src 1, orig_line 43 (L44), orig_col 2
+	_encode_vlq(4, &mb); _encode_vlq(0, &mb); _encode_vlq(38, &mb); _encode_vlq(2, &mb)
+
+	sources := [2]string{"src/a.ts", "src/b.ts"}
+	names := [1]string{"foo"}
+	sm, ok := parse_sourcemap_mappings(&a, strings.to_string(mb), sources[:], "", names[:], alloc)
+	testing.expect(t, ok, "valid VLQ parsed")
+	testing.expect(t, sm.valid, "sm.valid")
+	testing.expect_value(t, len(sm.lines), 4)
+
+	// Line 1 is empty.
+	p1 := sourcemap_lookup(&sm, 1, 0)
+	testing.expect(t, !p1.found, "empty line 1 returns not found")
+
+	// Line 2 lookups.
+	p2a := sourcemap_lookup(&sm, 2, 5)
+	testing.expect(t, p2a.found, "line 2 col 5 GLB")
+	testing.expect_value(t, p2a.source, "src/a.ts")
+	testing.expect_value(t, p2a.line, u32(14))
+	testing.expect_value(t, p2a.col, u32(0))
+
+	p2b := sourcemap_lookup(&sm, 2, 12)
+	testing.expect(t, p2b.found, "line 2 col 12 GLB")
+	testing.expect_value(t, p2b.line, u32(14))
+	testing.expect_value(t, p2b.col, u32(8))
+
+	// Line 3 negative-delta multi-source lookup.
+	p3 := sourcemap_lookup(&sm, 3, 2)
+	testing.expect(t, p3.found, "line 3 found")
+	testing.expect_value(t, p3.source, "src/b.ts")
+	testing.expect_value(t, p3.line, u32(6))
+	testing.expect_value(t, p3.col, u32(0))
+
+	// Line 3 col 0 precedes gen_col 2: exact lookup misses, best-line fallback succeeds!
+	p3_exact := sourcemap_lookup(&sm, 3, 0)
+	testing.expect(t, !p3_exact.found, "exact GLB before first segment returns false")
+	p3_best := sourcemap_lookup_line_best(&sm, 3, 0)
+	testing.expect(t, p3_best.found, "line-best fallback succeeds")
+	testing.expect_value(t, p3_best.line, u32(6))
+
+	// Line 4 unmapped col 0 vs mapped col 4.
+	p4_unmapped := sourcemap_lookup(&sm, 4, 1)
+	testing.expect(t, !p4_unmapped.found, "1-field unmapped segment returns false")
+	p4_mapped := sourcemap_lookup(&sm, 4, 4)
+	testing.expect(t, p4_mapped.found, "line 4 col 4 mapped")
+	testing.expect_value(t, p4_mapped.line, u32(44))
+
+	// Malformed inputs must NEVER panic and must return ok == false.
+	malformed := [6]string{
+		"!!!invalid!!!",
+		"g",                  // Truncated continuation bit
+		"gggggggggggggggg",   // Shift overflow
+		"AA",                 // Invalid 2-field segment
+		"AAA",                // Invalid 3-field segment
+		"AADAA",              // Negative source_idx delta (-1) -> out of bounds
+	}
+	for bad in malformed {
+		_, bad_ok := parse_sourcemap_mappings(&a, bad, sources[:], "", nil, alloc)
+		testing.expectf(t, !bad_ok, "malformed VLQ %q must be rejected", bad)
+	}
+}
+
+@(test)
+test_utf16_line_table_emoji_surrogate_pairs :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	// Line 1: `const a = "🚀";\n` -> 11 ASCII + 2 UTF-16 units (🚀 = 4 UTF-8 bytes) + 3 ASCII (`";\n`) = 16 UTF-16 units!
+	// Line 2: `const b = "€🎉";\n` -> 11 + 1 (€ BMP) + 2 (🎉 surrogate pair) + 3 = 17 UTF-16 units (starts at 16, ends at 33)
+	// Line 3: `return a + b;` -> starts at UTF-16 offset 33!
+	code := "const a = \"🚀\";\nconst b = \"€🎉\";\nreturn a + b;"
+	tbl, ok := build_utf16_line_table(code, alloc)
+	testing.expect(t, ok, "build table")
+	defer utf16_line_table_destroy(&tbl)
+
+	l1, c1 := utf16_offset_to_line_col(&tbl, 13) // right after 🚀 (`"`)
+	testing.expect_value(t, l1, u32(1))
+	testing.expect_value(t, c1, u32(13))
+
+	l2, c2 := utf16_offset_to_line_col(&tbl, 16) // exact start of line 2
+	testing.expect_value(t, l2, u32(2))
+	testing.expect_value(t, c2, u32(0))
+
+	l3, c3 := utf16_offset_to_line_col(&tbl, 33) // exact start of line 3
+	testing.expect_value(t, l3, u32(3))
+	testing.expect_value(t, c3, u32(0))
+}
+
+@(test)
+test_v8_parse_anchor_w61_and_w209_emoji_nested_branches_and_coalescing :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Synthetic transformed JS (4 lines, line 1 has an emoji surrogate pair!):
+	// Line 1 (u16 0..25):   `const tag = "🚀";\n` (18 u16 units!)
+	// Line 2 (u16 18..57):  `export function calc(x) { if (x) return 1;\n` (43 u16 units -> ends at 61)
+	// Line 3 (u16 61..82):  `  else return 2; }\n` (19 u16 units -> ends at 80)
+	// Line 4 (u16 80..115): `export function deadFn() { return 0; }` (38 u16 units -> ends at 118)
+	code := "const tag = \"🚀\";\nexport function calc(x) { if (x) return 1;\n  else return 2; }\nexport function deadFn() { return 0; }"
+	tbl, _ := build_utf16_line_table(code, alloc)
+	defer utf16_line_table_destroy(&tbl)
+
+	u16_l2 := tbl.line_u16_starts[1]
+	u16_l3 := tbl.line_u16_starts[2]
+	u16_l4 := tbl.line_u16_starts[3]
+	u16_end := tbl.total_u16_len
+
+	// Build shifted SourceMap v3 (`anchor_shifted = true` with leading `;`):
+	// Gen line 1 (anchor): empty (`;`)
+	// Gen line 2 (code line 1) -> orig line 10
+	// Gen line 3 (code line 2) -> orig line 11
+	// Gen line 4 (code line 3) -> orig line 14 (uncovered else branch!)
+	// Gen line 5 (code line 4) -> orig line 44 (uncovered deadFn!)
+	mb, _ := strings.builder_make(0, 64, alloc)
+	defer strings.builder_destroy(&mb)
+	strings.write_byte(&mb, ';') // anchor line
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(9, &mb); _encode_vlq(0, &mb); strings.write_byte(&mb, ';')  // L10
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(1, &mb); _encode_vlq(0, &mb); strings.write_byte(&mb, ';')  // L11
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(3, &mb); _encode_vlq(0, &mb); strings.write_byte(&mb, ';')  // L14
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(30, &mb); _encode_vlq(0, &mb)                               // L44
+
+	map_json := fmt.aprintf(
+		`{{"version":3,"sources":["/repo/src/calc.ts"],"mappings":"%s"}}`,
+		strings.to_string(mb),
+		allocator = alloc,
+	)
+	defer delete(map_json, alloc)
+
+	// Test BOTH wrapperLength = 61 AND wrapperLength = 209!
+	wrapper_lens := [2]u32{61, 209}
+	for w in wrapper_lens {
+		base := w + MIMIR_COV_ANCHOR_LEN
+		v8_json := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"/repo/src/calc.ts","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+			`{{"functionName":"__mimir_cov_anchor__","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}},` +
+			`{{"functionName":"calc","isBlockCoverage":true,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":3}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}},` +
+			`{{"functionName":"deadFn","isBlockCoverage":true,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+			`]}}]}}`,
+			base + u16_end,
+			w, w + MIMIR_COV_ANCHOR_LEN - 1,
+			base + u16_l2, base + u16_l4,
+			base + u16_l3, base + u16_l4,
+			base + u16_l4, base + u16_end,
+			allocator = alloc,
+		)
+		defer delete(v8_json, alloc)
+
+		blobs := [1]string{v8_json}
+		trs := [1]V8_Transform_Record{{
+			url            = "/repo/src/calc.ts",
+			file           = "/repo/src/calc.ts",
+			code           = code,
+			map_json       = map_json,
+			anchor_shifted = true,
+		}}
+
+		rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{
+			project_root = "/repo",
+			transforms   = trs[:],
+		}, alloc)
+		defer coverage_report_destroy(&rep)
+
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect_value(t, rep.provider, Provider_Kind.Mimir_V8)
+		testing.expect_value(t, len(rep.files), 1)
+
+		fc := rep.files[0]
+		testing.expect_value(t, fc.rel_path, "src/calc.ts")
+		testing.expect_value(t, fc.lines_total, u32(4))
+		testing.expect_value(t, fc.lines_hit, u32(2)) // L10, L11 hit; L14, L44 uncovered!
+		testing.expect_value(t, fc.funcs_total, u32(2)) // __mimir_cov_anchor__ excluded!
+		testing.expect_value(t, fc.funcs_hit, u32(1))
+		// P0-4: Single missed child range inside hit parent credits implicit taken sibling -> 1/2 (50%).
+		testing.expect_value(t, fc.branches_total, u32(2))
+		testing.expect_value(t, fc.branches_hit, u32(1))
+		testing.expect_value(t, len(fc.uncovered_lines), 2)
+		testing.expect_value(t, fc.uncovered_lines[0], Line_Range{start = 14, end = 14})
+		testing.expect_value(t, fc.uncovered_lines[1], Line_Range{start = 44, end = 44})
+		testing.expect_value(t, len(fc.uncovered_funcs), 1)
+		testing.expect_value(t, fc.uncovered_funcs[0].name, "deadFn")
+		testing.expect_value(t, fc.uncovered_funcs[0].line, u32(44))
+	}
+}
+
+@(test)
+test_v8_parse_raw_no_anchor_and_multiworker_merge_and_dir :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	run_dir, ok := _make_temp_cov_dir("mimir-tcov-v8dir", alloc)
+	testing.expect(t, ok, "create run_dir")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(run_dir)
+		delete(run_dir, alloc)
+	}
+
+	// Raw JS without anchor (`W = 0`):
+	// Line 1 (0..22):  `function pick(flag) {\n`
+	// Line 2 (22..45): `  if (flag) return 1;\n`
+	// Line 3 (45..64): `  else return 2;\n`
+	// Line 4 (64..65): `}`
+	code := "function pick(flag) {\n  if (flag) return 1;\n  else return 2;\n}"
+	src_file, _ := _join_path_alloc(run_dir, "pick.js", alloc)
+	defer delete(src_file, alloc)
+	_ = os.write_entire_file(src_file, code)
+
+	// Worker 1 calls pick(true) -> line 2 hit, line 3 missed.
+	w1 := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"pick","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":22,"endOffset":44,"count":1}},{{"startOffset":45,"endOffset":62,"count":0}}]}}` +
+		`]}}]}}`,
+		src_file, len(code), len(code),
+		allocator = alloc,
+	)
+	defer delete(w1, alloc)
+
+	// Worker 2 calls pick(false) -> line 2 missed, line 3 hit!
+	w2 := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"pick","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":22,"endOffset":44,"count":0}},{{"startOffset":45,"endOffset":62,"count":1}}]}}` +
+		`]}}]}}`,
+		src_file, len(code), len(code),
+		allocator = alloc,
+	)
+	defer delete(w2, alloc)
+
+	p1, _ := _join_path_alloc(run_dir, "v8-100-0.json", alloc)
+	defer delete(p1, alloc)
+	p2, _ := _join_path_alloc(run_dir, "v8-100-1.json", alloc)
+	defer delete(p2, alloc)
+	_ = os.write_entire_file(p1, w1)
+	_ = os.write_entire_file(p2, w2)
+
+	rep, err := parse_v8_coverage_dir(run_dir, run_dir, alloc)
+	defer coverage_report_destroy(&rep)
+
+	testing.expect_value(t, err, Coverage_Error.None)
+	testing.expect_value(t, len(rep.files), 1)
+	fc := rep.files[0]
+	testing.expect_value(t, fc.rel_path, "pick.js")
+	testing.expect_value(t, fc.lines_hit, fc.lines_total)
+	testing.expect_value(t, fc.branches_hit, u32(2))
+	testing.expect_value(t, fc.branches_total, u32(2))
+	testing.expect_value(t, len(fc.uncovered_lines), 0)
+}
+
+@(test)
+test_istanbul_parse_coalesced_ranges_sorting_and_filtering :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	sample := `{
+		"/repo/src/full.ts": {
+			"path": "/repo/src/full.ts",
+			"statementMap": {
+				"0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 10}},
+				"1": {"start": {"line": 2, "column": 0}, "end": {"line": 2, "column": 10}}
+			},
+			"s": {"0": 5, "1": 5},
+			"fnMap": {
+				"0": {"name": "ok", "decl": {"start": {"line": 1, "column": 0}}, "loc": {"start": {"line": 1, "column": 0}, "end": {"line": 2, "column": 1}}}
+			},
+			"f": {"0": 5},
+			"branchMap": {},
+			"b": {}
+		},
+		"/repo/src/partial.ts": {
+			"path": "/repo/src/partial.ts",
+			"statementMap": {
+				"0": {"start": {"line": 5, "column": 0}, "end": {"line": 5, "column": 10}},
+				"1": {"start": {"line": 14, "column": 0}, "end": {"line": 14, "column": 10}},
+				"2": {"start": {"line": 15, "column": 0}, "end": {"line": 15, "column": 10}},
+				"3": {"start": {"line": 16, "column": 0}, "end": {"line": 16, "column": 10}},
+				"4": {"start": {"line": 44, "column": 0}, "end": {"line": 44, "column": 10}}
+			},
+			"s": {"0": 2, "1": 0, "2": 0, "3": 0, "4": 0},
+			"fnMap": {
+				"0": {"name": "entry", "decl": {"start": {"line": 5, "column": 0}}, "loc": {"start": {"line": 5, "column": 0}, "end": {"line": 10, "column": 1}}},
+				"1": {"name": "fallback", "decl": {"start": {"line": 14, "column": 0}}, "loc": {"start": {"line": 14, "column": 0}, "end": {"line": 16, "column": 1}}}
+			},
+			"f": {"0": 2, "1": 0},
+			"branchMap": {"0": {"type": "if"}},
+			"b": {"0": [2, 0]}
+		},
+		"/repo/node_modules/pkg/index.js": {
+			"path": "/repo/node_modules/pkg/index.js",
+			"statementMap": {"0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 5}}},
+			"s": {"0": 0},
+			"fnMap": {},
+			"f": {},
+			"branchMap": {},
+			"b": {}
+		}
+	}`
+
+	rep, err := parse_istanbul_coverage(sample, "/repo", .Vitest_V8, alloc)
+	defer coverage_report_destroy(&rep)
+
+	testing.expect_value(t, err, Coverage_Error.None)
+	testing.expect_value(t, rep.provider, Provider_Kind.Vitest_V8)
+	testing.expect_value(t, len(rep.files), 2) // node_modules excluded!
+
+	// Sorted lowest line_pct first: `src/partial.ts` (20%) before `src/full.ts` (100%)!
+	f0 := rep.files[0]
+	testing.expect_value(t, f0.rel_path, "src/partial.ts")
+	testing.expect_value(t, f0.lines_hit, u32(1))
+	testing.expect_value(t, f0.lines_total, u32(5))
+	testing.expect_value(t, f0.branches_hit, u32(1))
+	testing.expect_value(t, f0.branches_total, u32(2))
+	testing.expect_value(t, f0.funcs_hit, u32(1))
+	testing.expect_value(t, f0.funcs_total, u32(2))
+	testing.expect_value(t, len(f0.uncovered_lines), 2)
+	testing.expect_value(t, f0.uncovered_lines[0], Line_Range{start = 14, end = 16})
+	testing.expect_value(t, f0.uncovered_lines[1], Line_Range{start = 44, end = 44})
+	testing.expect_value(t, len(f0.uncovered_funcs), 1)
+	testing.expect_value(t, f0.uncovered_funcs[0].name, "fallback")
+	testing.expect_value(t, f0.uncovered_funcs[0].line, u32(14))
+
+	f1 := rep.files[1]
+	testing.expect_value(t, f1.rel_path, "src/full.ts")
+	testing.expect(t, file_is_full_100(f1), "full.ts at 100%")
+	testing.expect_value(t, rep.totals.files_full_100, 1)
+}
+
+@(test)
+test_wrapper_gen_b1_b2_invariants_and_node_syntax_check :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir, ok := _make_temp_cov_dir("mimir-tcov-wrap", alloc)
+	testing.expect(t, ok, "create temp dir")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	wf, gen_ok := generate_mimir_v8_wrapper(Wrapper_Config{
+		project_root = dir,
+		run_dir      = dir,
+	}, alloc)
+	testing.expect(t, gen_ok, "generate wrapper files")
+	defer wrapper_files_destroy(&wf)
+
+	cfg_bytes, err1 := os.read_entire_file(wf.config_path, alloc)
+	testing.expect(t, err1 == nil, "read vitest.cov.mjs")
+	defer delete(cfg_bytes, alloc)
+	cfg_src := string(cfg_bytes)
+
+	setup_bytes, err2 := os.read_entire_file(wf.setup_path, alloc)
+	testing.expect(t, err2 == nil, "read setup-cov.mjs")
+	defer delete(setup_bytes, alloc)
+	setup_src := string(setup_bytes)
+
+	// P0-1 & P1-3 invariants: ESM-safe vitest/package.json -> vite/package.json exports resolution,
+	// ZERO bare 'vite' imports, ZERO CJS 'vitest/node' require, vitest.config.* precedence, no error swallowing,
+	// root preserved, inline test.projects patched, coverage thresholds cleared.
+	testing.expect(t, !strings.contains(cfg_src, "from 'vite'"), "must NEVER bare-import vite")
+	testing.expect(t, !strings.contains(cfg_src, `from "vite"`), "must NEVER bare-import vite")
+	testing.expect(t, !strings.contains(cfg_src, "resolve('vitest/node')"), "must NEVER CJS-resolve vitest/node")
+	testing.expect(t, strings.contains(cfg_src, "projectReq.resolve('vitest/package.json')"), "resolves vitest/package.json")
+	testing.expect(t, strings.contains(cfg_src, "vitestReq.resolve('vite/package.json')"), "resolves vite/package.json")
+	testing.expect(t, strings.contains(cfg_src, "resolvePackageEsmEntry"), "parses ESM exports map")
+	testing.expect(t, strings.contains(cfg_src, "'vitest.config.ts'"), "probes vitest.config.* before vite.config.*")
+	testing.expect(t, strings.contains(cfg_src, "loadConfigFromFile"), "uses loadConfigFromFile")
+	testing.expect(t, strings.contains(cfg_src, "baseConfig.root ?? projectRoot"), "preserves root")
+	testing.expect(t, strings.contains(cfg_src, "next.projects"), "injects setupFile into inline test.projects")
+	testing.expect(t, strings.contains(cfg_src, "delete testCfg.coverage.thresholds"), "clears coverage thresholds")
+	testing.expect(t, !strings.contains(cfg_src, "function __mimir_cov_anchor__()"), "no pre-SSR source mutation")
+
+	// P0-2, P0-3, P1-9 invariants: Debugger.enable + Debugger.scriptParsed + Debugger.getScriptSource,
+	// process[Symbol.for('mimir.cov.session')] singleton (vmThreads safe), per-session nonce, virtual asset filter.
+	testing.expect(t, strings.contains(setup_src, "Symbol.for('mimir.cov.session')"), "process-anchored singleton")
+	testing.expect(t, strings.contains(setup_src, "Debugger.enable"), "enables V8 Debugger")
+	testing.expect(t, strings.contains(setup_src, "Debugger.scriptParsed"), "tracks parsed scripts & sourceMapURL")
+	testing.expect(t, strings.contains(setup_src, "Debugger.getScriptSource"), "captures exact post-SSR script source")
+	testing.expect(t, strings.contains(setup_src, "Profiler.startPreciseCoverage"), "starts V8 precise coverage")
+	testing.expect(t, strings.contains(setup_src, "Profiler.takePreciseCoverage"), "flushes V8 precise coverage")
+	testing.expect(t, strings.contains(setup_src, "VIRTUAL_ASSET_QUERY_RE"), "skips virtual CSS/asset queries")
+
+	// Verify both generated `.mjs` files pass real `node --check` ESM syntax validation if Node is installed!
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin {
+		chk1 := [3]string{"node", "--check", wf.config_path}
+		r1 := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{
+			argv       = chk1[:],
+			timeout_ms = 5000,
+		}, alloc)
+		if r1.err != .Executable_Not_Found {
+			testing.expect_value(t, r1.err, test_core.Proc_Error.None)
+			testing.expect_value(t, r1.exit_code, 0)
+		}
+
+		chk2 := [3]string{"node", "--check", wf.setup_path}
+		r2 := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{
+			argv       = chk2[:],
+			timeout_ms = 5000,
+		}, alloc)
+		if r2.err != .Executable_Not_Found {
+			testing.expect_value(t, r2.err, test_core.Proc_Error.None)
+			testing.expect_value(t, r2.exit_code, 0)
+		}
+	}
+}
+
+@(test)
+test_map_join_real_sqlite_uncovered_exports_and_formatters :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-mapjoin", alloc)
+	testing.expect(t, ok, "create temp workspace")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	// Write a real TypeScript file with:
+	// - L1..3: covered export `verifyToken`
+	// - L5..7: uncovered export `refreshSession`
+	// - L9..11: uncovered non-exported local `internalPad` (MUST NOT be in uncovered_exports!)
+	auth_ts := "export function verifyToken(t: string): boolean {\n  return t.length > 0;\n}\n\nexport function refreshSession(id: string): string {\n  return id + ':new';\n}\n\nfunction internalPad(s: string): string {\n  return ' ' + s;\n}\n"
+	auth_path, _ := _join_path_alloc(src_dir, "auth.ts", alloc)
+	defer delete(auth_path, alloc)
+	_ = os.write_entire_file(auth_path, auth_ts)
+
+	// Build a REAL `.mimir/cache/index.v1.sqlite` via `mimir_map.sync_workspace`!
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", alloc)
+	defer delete(cache_dir, alloc)
+	sync_res, sync_err := mimir_map.sync_workspace(mimir_map.Map_Options{
+		project_root = root,
+		cache_dir    = ".mimir/cache",
+	}, alloc)
+	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
+	testing.expect(t, sync_res.total_files >= 1, "mimir_map indexed src/auth.ts")
+
+	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	defer delete(db_path, alloc)
+	testing.expect(t, os.is_file(db_path), "index.v1.sqlite exists")
+
+	// Construct Istanbul coverage where L2 (`verifyToken`) is hit, L6 (`refreshSession`) & L10 (`internalPad`) have 0 hits,
+	// plus a 100%-covered file `src/ok.ts` so we also verify `(+1 file at 100%)` formatting.
+	cov_json := fmt.aprintf(`{{
+		"%s": {{
+			"path": "%s",
+			"statementMap": {{
+				"0": {{"start": {{"line": 2, "column": 2}}, "end": {{"line": 2, "column": 22}}}},
+				"1": {{"start": {{"line": 6, "column": 2}}, "end": {{"line": 6, "column": 21}}}},
+				"2": {{"start": {{"line": 10, "column": 2}}, "end": {{"line": 10, "column": 17}}}}
+			}},
+			"s": {{"0": 4, "1": 0, "2": 0}},
+			"fnMap": {{
+				"0": {{"name": "verifyToken", "decl": {{"start": {{"line": 1, "column": 0}}}}, "loc": {{"start": {{"line": 1, "column": 0}}, "end": {{"line": 3, "column": 1}}}}}},
+				"1": {{"name": "refreshSession", "decl": {{"start": {{"line": 5, "column": 0}}}}, "loc": {{"start": {{"line": 5, "column": 0}}, "end": {{"line": 7, "column": 1}}}}}},
+				"2": {{"name": "internalPad", "decl": {{"start": {{"line": 9, "column": 0}}}}, "loc": {{"start": {{"line": 9, "column": 0}}, "end": {{"line": 11, "column": 1}}}}}}
+			}},
+			"f": {{"0": 4, "1": 0, "2": 0}},
+			"branchMap": {{}},
+			"b": {{}}
+		}},
+		"%s/src/ok.ts": {{
+			"path": "%s/src/ok.ts",
+			"statementMap": {{"0": {{"start": {{"line": 1, "column": 0}}, "end": {{"line": 1, "column": 10}}}}}},
+			"s": {{"0": 1}},
+			"fnMap": {{}},
+			"f": {{}},
+			"branchMap": {{}},
+			"b": {{}}
+		}}
+	}}`, auth_path, auth_path, root, root, allocator = alloc)
+	defer delete(cov_json, alloc)
+
+	rep, cerr := parse_istanbul_coverage(cov_json, root, .Vitest_V8, alloc)
+	defer coverage_report_destroy(&rep)
+	testing.expect_value(t, cerr, Coverage_Error.None)
+
+	joined := join_uncovered_exports(&rep, db_path, alloc)
+	testing.expect(t, joined, "map_join succeeded against real index.v1.sqlite")
+	testing.expect(t, rep.map_joined, "rep.map_joined set")
+
+	testing.expect_value(t, len(rep.files), 2)
+	f_auth := rep.files[0]
+	testing.expect_value(t, f_auth.rel_path, "src/auth.ts")
+	testing.expect_value(t, len(f_auth.uncovered_exports), 1)
+	testing.expect_value(t, f_auth.uncovered_exports[0].qualname, "refreshSession")
+	testing.expect_value(t, f_auth.uncovered_exports[0].start_line, u32(5))
+
+	// Compact formatting assertions.
+	cb, _ := strings.builder_make(0, 512, alloc)
+	defer strings.builder_destroy(&cb)
+	format_coverage(strings.to_writer(&cb), &rep, .Compact)
+	compact := strings.to_string(cb)
+	testing.expect(t, strings.contains(compact, "coverage (vitest-v8):"), "compact header with provider")
+	testing.expect(t, strings.contains(compact, "src/auth.ts"), "lowest-coverage file listed")
+	testing.expect(t, strings.contains(compact, "uncovered_export: refreshSession@L5"), "uncovered_export surfaced")
+	testing.expect(t, strings.contains(compact, "(+1 file at 100%)"), "100% file folded")
+
+	// Strict RFC 8259 JSONL validation via `packages/json`.
+	jb, _ := strings.builder_make(0, 1024, alloc)
+	defer strings.builder_destroy(&jb)
+	format_coverage(strings.to_writer(&jb), &rep, .Jsonl)
+	jsonl := strings.to_string(jb)
+
+	parse_arena: arena.Arena
+	_ = arena.init(&parse_arena, arena.Arena_Options{mode = .Growing_VM, reserve_size = 512 * mem.Kilobyte})
+	defer arena.destroy(&parse_arena)
+
+	file_lines := 0
+	saw_summary := false
+	rest := jsonl
+	for len(rest) > 0 {
+		nl := strings.index_byte(rest, '\n')
+		line: string
+		if nl < 0 {
+			line = rest
+			rest = ""
+		} else {
+			line = rest[:nl]
+			rest = rest[nl + 1:]
+		}
+		if len(line) == 0 {
+			continue
+		}
+		arena.reset(&parse_arena)
+		pr := json.parse_string(&parse_arena, line, nil, json.JSON_OPTIONS_STRICT)
+		testing.expect(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root, "coverage JSONL must be strict RFC 8259 JSON")
+		if obj, o_ok := json.value_object(&pr.doc.root); o_ok {
+			typ, _ := json.object_get_string(obj, "type")
+			if typ == "coverage_file" {
+				file_lines += 1
+			} else if typ == "coverage_summary" {
+				saw_summary = true
+				prov, _ := json.object_get_string(obj, "provider")
+				testing.expect_value(t, prov, "vitest-v8")
+				mj, _ := json.object_get_bool(obj, "map_joined")
+				testing.expect(t, mj, "map_joined reflected in JSONL summary")
+			}
+		}
+	}
+	testing.expect_value(t, file_lines, 2)
+	testing.expect(t, saw_summary, "coverage_summary emitted")
+
+	// Nonexistent DB path returns false gracefully.
+	testing.expect(t, !join_uncovered_exports(&rep, "/nonexistent/index.v1.sqlite", alloc), "missing DB returns false")
+
+	// Freshness guard: modifying the file size on disk causes stale DB rows to be skipped cleanly.
+	_ = os.write_entire_file(auth_path, "export function changed() {}\n")
+	rep_stale, cerr2 := parse_istanbul_coverage(cov_json, root, .Vitest_V8, alloc)
+	defer coverage_report_destroy(&rep_stale)
+	testing.expect_value(t, cerr2, Coverage_Error.None)
+	testing.expect(t, join_uncovered_exports(&rep_stale, db_path, alloc, check_freshness = true), "db opened")
+	testing.expect_value(t, len(rep_stale.files[0].uncovered_exports), 0)
+}
+
+@(test)
+test_live_node_inspector_setup_cov_end_to_end :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+	dir, ok := _make_temp_cov_dir("mimir-tcov-live-node", alloc)
+	testing.expect(t, ok, "create temp dir")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	// Use a dedicated run_dir separate from project_root (matches real sandbox layout!).
+	run_dir, _ := _join_path_alloc(dir, ".mimir-run", alloc)
+	defer delete(run_dir, alloc)
+
+	wf, gen_ok := generate_mimir_v8_wrapper(Wrapper_Config{
+		project_root = dir,
+		run_dir      = run_dir,
+	}, alloc)
+	testing.expect(t, gen_ok, "generate setup-cov.mjs")
+	defer wrapper_files_destroy(&wf)
+
+	// Write a real ES module with `'use strict'` prologue, a covered function `liveAdd`,
+	// and an uncalled function `liveUnused` (proving P0-2/P0-3 zero-mutation Debugger capture!).
+	mod_path, _ := _join_path_alloc(dir, "math_mod.mjs", alloc)
+	defer delete(mod_path, alloc)
+	mod_src := "'use strict';\nexport function liveAdd(a, b) {\n  return a + b;\n}\n\nexport function liveUnused(x) {\n  const y = x * 2;\n  return y + 1;\n}\n"
+	_ = os.write_entire_file(mod_path, mod_src)
+
+	entry_path, _ := _join_path_alloc(dir, "run.mjs", alloc)
+	defer delete(entry_path, alloc)
+	entry_src := "import { liveAdd } from './math_mod.mjs';\nif (liveAdd(2, 3) !== 5) process.exit(1);\n"
+	_ = os.write_entire_file(entry_path, entry_src)
+
+	// Run real Node with `--import <setup-cov.mjs>` so V8 Debugger+Profiler captures real post-load source & coverage!
+	import_arg := fmt.aprintf("--import=file://%s", wf.setup_path, allocator = alloc)
+	defer delete(import_arg, alloc)
+	argv := [3]string{"node", import_arg, entry_path}
+	pr := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{
+		argv        = argv[:],
+		working_dir = dir,
+		timeout_ms  = 5000,
+	}, alloc)
+	if pr.err == .Executable_Not_Found {
+		return
+	}
+	testing.expect_value(t, pr.err, test_core.Proc_Error.None)
+	testing.expect_value(t, pr.exit_code, 0)
+
+	rep, cov_err := parse_v8_coverage_dir(run_dir, dir, alloc)
+	defer coverage_report_destroy(&rep)
+	testing.expect_value(t, cov_err, Coverage_Error.None)
+	testing.expect_value(t, rep.provider, Provider_Kind.Mimir_V8)
+
+	found_mod := false
+	for f in rep.files {
+		if f.rel_path == "math_mod.mjs" {
+			found_mod = true
+			testing.expect(t, f.lines_hit > 0, "liveAdd lines covered")
+			testing.expect(t, len(f.uncovered_lines) > 0, "liveUnused lines uncovered")
+			testing.expect_value(t, len(f.uncovered_funcs), 1)
+			if len(f.uncovered_funcs) == 1 {
+				testing.expect_value(t, f.uncovered_funcs[0].name, "liveUnused")
+				testing.expect_value(t, f.uncovered_funcs[0].line, u32(6))
+			}
+		}
+	}
+	testing.expect(t, found_mod, "real Node V8 Debugger+Profiler captured and parsed math_mod.mjs")
+}
+
+@(test)
+test_redteam_p0_4_realistic_v8_elided_branch_merge :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	// Real V8 omits any child range whose count === parent.count!
+	// Line 1 (0..22):  `function pick(flag) {\n`
+	// Line 2 (22..44): `  if (flag) return 1;\n`
+	// Line 3 (44..62): `  else return 2;\n`
+	// Line 4 (62..63): `}`
+	code := "function pick(flag) {\n  if (flag) return 1;\n  else return 2;\n}"
+
+	// Worker 1 calls pick(true): V8 emits ONLY root [0,63):1 and missed else [44,61):0 (NO explicit then range!).
+	w1 := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/pick.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"pick","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":44,"endOffset":61,"count":0}}]}}` +
+		`]}}]}}`,
+		len(code), len(code), allocator = alloc,
+	)
+	defer delete(w1, alloc)
+
+	// Worker 2 calls pick(false): V8 emits ONLY root [0,63):1 and missed then [22,43):0 (NO explicit else range!).
+	w2 := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/repo/src/pick.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"pick","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":22,"endOffset":43,"count":0}}]}}` +
+		`]}}]}}`,
+		len(code), len(code), allocator = alloc,
+	)
+	defer delete(w2, alloc)
+
+	trs := [1]V8_Transform_Record{{url = "/repo/src/pick.js", file = "/repo/src/pick.js", code = code}}
+
+	// 1. Worker 1 alone: 1/2 branches (50%), line 3 uncovered, NOT full 100%!
+	b1 := [1]string{w1}
+	rep1, e1 := parse_v8_coverage(b1[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+	defer coverage_report_destroy(&rep1)
+	testing.expect_value(t, e1, Coverage_Error.None)
+	testing.expect_value(t, len(rep1.files), 1)
+	testing.expect_value(t, rep1.files[0].branches_hit, u32(1))
+	testing.expect_value(t, rep1.files[0].branches_total, u32(2))
+	testing.expect(t, !file_is_full_100(rep1.files[0]), "partial branch file is NOT full 100%")
+
+	// 2. Worker 1 + Worker 2 merged: BOTH elided arms inherit parent count -> 2/2 branches (100%) AND 100% lines!
+	b12 := [2]string{w1, w2}
+	rep12, e12 := parse_v8_coverage(b12[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+	defer coverage_report_destroy(&rep12)
+	testing.expect_value(t, e12, Coverage_Error.None)
+	testing.expect_value(t, len(rep12.files), 1)
+	fc := rep12.files[0]
+	testing.expect_value(t, fc.branches_hit, u32(2))
+	testing.expect_value(t, fc.branches_total, u32(2))
+	testing.expect_value(t, fc.lines_hit, fc.lines_total)
+	testing.expect_value(t, len(fc.uncovered_lines), 0)
+	testing.expect(t, file_is_full_100(fc), "merged 100% lines + 100% branches + 100% funcs is full 100%")
+}
+
+@(test)
+test_redteam_p0_5_p1_4_inline_b64_sourcemap_unmapped_boilerplate_and_external_map :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Build a SourceMap v3 mapping ONLY lines 2 & 3 (leaving lines 1 & 4 completely unmapped SSR boilerplate!).
+	// Line 1: empty (`;`) -> unmapped `__vite_ssr_exports__`
+	// Line 2: -> source 0 (`../src/calc.ts`, with sourceRoot `/repo/dist`), orig line 5 (0-based 4)
+	// Line 3: -> source 0, orig line 9 (0-based 8)
+	// Line 4: empty (`;`) -> unmapped `export {};`
+	mb, _ := strings.builder_make(0, 64, alloc)
+	defer strings.builder_destroy(&mb)
+	strings.write_byte(&mb, ';') // Line 1 unmapped
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(4, &mb); _encode_vlq(0, &mb); strings.write_byte(&mb, ';') // Line 2 -> L5
+	_encode_vlq(0, &mb); _encode_vlq(0, &mb); _encode_vlq(4, &mb); _encode_vlq(0, &mb); strings.write_byte(&mb, ';') // Line 3 -> L9
+
+	raw_sm := fmt.aprintf(
+		`{{"version":3,"sourceRoot":"/repo/dist","sources":["../src/calc.ts"],"mappings":"%s"}}`,
+		strings.to_string(mb), allocator = alloc,
+	)
+	defer delete(raw_sm, alloc)
+
+	// Encode as base64 inline data URL (with `;charset=utf-8;base64`).
+	b64_sm := _encode_base64_test(raw_sm, alloc)
+	defer delete(b64_sm, alloc)
+
+	// Post-ssrTransform code with unmapped boilerplate on lines 1 & 4 + comment + closing brace + inline sourcemap!
+	code := fmt.aprintf(
+		"const __vite_ssr_exports__ = {{}};\nconst ok = run();\nconst missed = fallback();\nexport {{}};\n//# sourceMappingURL=data:application/json;charset=utf-8;base64,%s\n",
+		b64_sm, allocator = alloc,
+	)
+	defer delete(code, alloc)
+
+	// Line 2 (`const ok = run();`) covered, Line 3 (`const missed = fallback();`) uncovered!
+	idx_l3 := strings.index(code, "const missed")
+	idx_l4 := strings.index(code, "export {};")
+	v8_json := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":"/@fs/repo/dist/calc.js","functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}},{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}]}}`,
+		len(code), idx_l3, idx_l4, allocator = alloc,
+	)
+	defer delete(v8_json, alloc)
+
+	// Pass ONLY `code` (NO `map_json`!) — `v8_parse` must decode the inline base64 sourcemap automatically!
+	trs := [1]V8_Transform_Record{{url = "/@fs/repo/dist/calc.js", file = "/@fs/repo/dist/calc.js", code = code}}
+	blobs := [1]string{v8_json}
+	rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+	defer coverage_report_destroy(&rep)
+
+	testing.expect_value(t, err, Coverage_Error.None)
+	testing.expect_value(t, len(rep.files), 1)
+	fc := rep.files[0]
+	// P1-4: `/repo/dist` + `../src/calc.ts` collapsed cleanly to `src/calc.ts`!
+	testing.expect_value(t, fc.rel_path, "src/calc.ts")
+	// P0-5: Unmapped boilerplate lines 1 & 4 were SKIPPED (NOT reported as phantom lines 1 & 4)!
+	testing.expect_value(t, fc.lines_total, u32(2))
+	testing.expect_value(t, fc.lines_hit, u32(1))
+	testing.expect_value(t, len(fc.uncovered_lines), 1)
+	testing.expect_value(t, fc.uncovered_lines[0], Line_Range{start = 9, end = 9})
+	testing.expect_value(t, len(fc.covered_lines), 1)
+	testing.expect_value(t, fc.covered_lines[0], Line_Range{start = 5, end = 5})
+
+	// P1-4: Also verify external `.map` file resolution from disk!
+	tmp_dir, tok := _make_temp_cov_dir("mimir-tcov-extmap", alloc)
+	testing.expect(t, tok, "create temp dir")
+	if tok {
+		defer {
+			_ = os.remove_all(tmp_dir)
+			delete(tmp_dir, alloc)
+		}
+		dist_dir, _ := _join_path_alloc(tmp_dir, "dist", alloc)
+		defer delete(dist_dir, alloc)
+		_ = os.make_directory_all(dist_dir)
+
+		js_path, _ := _join_path_alloc(dist_dir, "bundle.js", alloc)
+		defer delete(js_path, alloc)
+		map_path, _ := _join_path_alloc(dist_dir, "bundle.js.map", alloc)
+		defer delete(map_path, alloc)
+
+		ext_sm := fmt.aprintf(
+			`{{"version":3,"sources":["../src/ext.ts"],"mappings":"%s"}}`,
+			strings.to_string(mb), allocator = alloc,
+		)
+		defer delete(ext_sm, alloc)
+		_ = os.write_entire_file(map_path, ext_sm)
+
+		ext_js := "const boot = 1;\nconst ok = run();\nconst missed = 0;\n//# sourceMappingURL=bundle.js.map\n"
+		_ = os.write_entire_file(js_path, ext_js)
+
+		ext_v8 := fmt.aprintf(
+			`{{"result":[{{"scriptId":"1","url":"file://%s","functions":[` +
+			`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}}` +
+			`]}}]}}`,
+			js_path, len(ext_js), allocator = alloc,
+		)
+		defer delete(ext_v8, alloc)
+		eb := [1]string{ext_v8}
+		rep_ext, e_ext := parse_v8_coverage(eb[:], V8_Parse_Options{project_root = tmp_dir}, alloc)
+		defer coverage_report_destroy(&rep_ext)
+		testing.expect_value(t, e_ext, Coverage_Error.None)
+		testing.expect_value(t, len(rep_ext.files), 1)
+		testing.expect_value(t, rep_ext.files[0].rel_path, "src/ext.ts")
+		testing.expect_value(t, rep_ext.files[0].lines_total, u32(2))
+	}
+}
+
+@(test)
+test_redteam_p0_6_p1_10_class_method_map_join_wal_readonly_and_p1_9_filters :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-rt-map", alloc)
+	testing.expect(t, ok, "create root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	// TS module with:
+	// - L1: `export type Token = string;` (ns='type', MUST be excluded!)
+	// - L3..10: `export class AuthService` (ns='any'!) with covered `login` (L4..6) & uncovered `revokeAll` (L7..9)!
+	// - L12..16: `export class DeadService` (0 hits -> MUST be in uncovered_exports!)
+	// - L18..22: `export function partialFn(x: boolean)` (L19 hit, L21 missed + nested callback -> MUST NOT be in uncovered_exports!)
+	svc_ts := "export type Token = string;\n\nexport class AuthService {\n  login(): boolean {\n    return true;\n  }\n  revokeAll(): void {\n    console.log('revoked');\n  }\n}\n\nexport class DeadService {\n  ping(): number {\n    return 0;\n  }\n}\n\nexport function partialFn(x: boolean): number {\n  if (x) return 1;\n  const cb = () => 2;\n  return cb();\n}\n"
+	svc_path, _ := _join_path_alloc(src_dir, "service.ts", alloc)
+	defer delete(svc_path, alloc)
+	_ = os.write_entire_file(svc_path, svc_ts)
+
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", alloc)
+	defer delete(cache_dir, alloc)
+	_, sync_err := mimir_map.sync_workspace(mimir_map.Map_Options{
+		project_root = root,
+		cache_dir    = ".mimir/cache",
+	}, alloc)
+	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
+
+	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	defer delete(db_path, alloc)
+
+	// Istanbul coverage: L5 (login) & L19 (partialFn) covered; L8 (revokeAll), L14 (DeadService.ping), L20-21 (partialFn else/cb) uncovered!
+	cov_json := fmt.aprintf(`{{
+		"%s": {{
+			"path": "%s",
+			"statementMap": {{
+				"0": {{"start": {{"line": 5, "column": 4}}, "end": {{"line": 5, "column": 16}}}},
+				"1": {{"start": {{"line": 8, "column": 4}}, "end": {{"line": 8, "column": 27}}}},
+				"2": {{"start": {{"line": 14, "column": 4}}, "end": {{"line": 14, "column": 13}}}},
+				"3": {{"start": {{"line": 19, "column": 2}}, "end": {{"line": 19, "column": 18}}}},
+				"4": {{"start": {{"line": 20, "column": 2}}, "end": {{"line": 20, "column": 21}}}},
+				"5": {{"start": {{"line": 21, "column": 2}}, "end": {{"line": 21, "column": 14}}}}
+			}},
+			"s": {{"0": 3, "1": 0, "2": 0, "3": 2, "4": 0, "5": 0}},
+			"fnMap": {{
+				"0": {{"name": "login", "decl": {{"start": {{"line": 4, "column": 2}}}}, "loc": {{"start": {{"line": 4, "column": 2}}, "end": {{"line": 6, "column": 3}}}}}},
+				"1": {{"name": "revokeAll", "decl": {{"start": {{"line": 7, "column": 2}}}}, "loc": {{"start": {{"line": 7, "column": 2}}, "end": {{"line": 9, "column": 3}}}}}},
+				"2": {{"name": "ping", "decl": {{"start": {{"line": 13, "column": 2}}}}, "loc": {{"start": {{"line": 13, "column": 2}}, "end": {{"line": 15, "column": 3}}}}}},
+				"3": {{"name": "partialFn", "decl": {{"start": {{"line": 18, "column": 0}}}}, "loc": {{"start": {{"line": 18, "column": 0}}, "end": {{"line": 22, "column": 1}}}}}},
+				"4": {{"name": "cb", "decl": {{"start": {{"line": 20, "column": 13}}}}, "loc": {{"start": {{"line": 20, "column": 13}}, "end": {{"line": 20, "column": 20}}}}}}
+			}},
+			"f": {{"0": 3, "1": 0, "2": 0, "3": 2, "4": 0}},
+			"branchMap": {{}},
+			"b": {{}}
+		}}
+	}}`, svc_path, svc_path, allocator = alloc)
+	defer delete(cov_json, alloc)
+
+	rep, cerr := parse_istanbul_coverage(cov_json, root, .Vitest_V8, alloc)
+	defer coverage_report_destroy(&rep)
+	testing.expect_value(t, cerr, Coverage_Error.None)
+
+	testing.expect(t, join_uncovered_exports(&rep, db_path, alloc), "map_join ok")
+	fc := rep.files[0]
+
+	has_export :: proc(list: []Uncovered_Export, qn: string) -> bool {
+		for e in list {
+			if e.qualname == qn {
+				return true
+			}
+		}
+		return false
+	}
+
+	// P0-6: `AuthService.revokeAll` (exported class method!) AND `DeadService` (ns='any' exported class!) MUST appear!
+	testing.expect(t, has_export(fc.uncovered_exports, "AuthService.revokeAll"), "uncovered exported class method surfaced")
+	testing.expect(t, has_export(fc.uncovered_exports, "DeadService"), "uncovered exported class (ns='any') surfaced")
+	testing.expect(t, has_export(fc.uncovered_exports, "DeadService.ping"), "uncovered method of DeadService surfaced")
+	// P1-10: Covered class `AuthService`, covered method `AuthService.login`, partially covered `partialFn`, and type `Token` MUST NOT appear!
+	testing.expect(t, !has_export(fc.uncovered_exports, "AuthService"), "partially covered class not falsely flagged")
+	testing.expect(t, !has_export(fc.uncovered_exports, "AuthService.login"), "covered method not flagged")
+	testing.expect(t, !has_export(fc.uncovered_exports, "partialFn"), "partially covered fn not falsely flagged by nested cb")
+	testing.expect(t, !has_export(fc.uncovered_exports, "Token"), "type-only export excluded")
+
+	// P0-6: Read-only 0555 directory WAL safety test (skip if running as root).
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin {
+		if os.get_euid() != 0 {
+			// Remove any existing -wal/-shm, make cache_dir 0555 -> `?immutable=1` succeeds when -wal is absent!
+			wal_p, _ := strings.concatenate({db_path, "-wal"}, alloc)
+			defer delete(wal_p, alloc)
+			shm_p, _ := strings.concatenate({db_path, "-shm"}, alloc)
+			defer delete(shm_p, alloc)
+			_ = os.remove(wal_p)
+			_ = os.remove(shm_p)
+
+			_ = os.chmod(cache_dir, os.perm(0o555))
+			defer _ = os.chmod(cache_dir, os.perm(0o755))
+
+			rep_ro, _ := parse_istanbul_coverage(cov_json, root, .Vitest_V8, alloc)
+			defer coverage_report_destroy(&rep_ro)
+			testing.expect(t, join_uncovered_exports(&rep_ro, db_path, alloc), "0555 dir without -wal opens via immutable fallback")
+
+			// Now plant a non-empty -wal file and re-lock to 0555 -> MUST refuse `?immutable=1` (return false)!
+			_ = os.chmod(cache_dir, os.perm(0o755))
+			_ = os.write_entire_file(wal_p, "non-empty-wal-frame-bytes")
+			_ = os.chmod(cache_dir, os.perm(0o555))
+
+			rep_wal, _ := parse_istanbul_coverage(cov_json, root, .Vitest_V8, alloc)
+			defer coverage_report_destroy(&rep_wal)
+			testing.expect(t, !join_uncovered_exports(&rep_wal, db_path, alloc), "0555 dir WITH non-empty -wal must refuse immutable fallback")
+
+			_ = os.chmod(cache_dir, os.perm(0o755))
+			_ = os.remove(wal_p)
+		}
+	}
+
+	// P1-9: Verify test file exclusion, comment/closing-brace skipping, and corrupt v8 JSON tolerance!
+	run_dir, _ := _join_path_alloc(root, "v8-mix", alloc)
+	defer delete(run_dir, alloc)
+	_ = os.make_directory_all(run_dir)
+
+	corrupt_p, _ := _join_path_alloc(run_dir, "v8-0-corrupt.json", alloc)
+	defer delete(corrupt_p, alloc)
+	_ = os.write_entire_file(corrupt_p, `{"result": [TRUNCATED`)
+
+	code_with_comments := "// header comment\n/* block */\nfunction f() {\n  return 1;\n};\n"
+	app_p, _ := _join_path_alloc(src_dir, "app.js", alloc)
+	defer delete(app_p, alloc)
+	_ = os.write_entire_file(app_p, code_with_comments)
+
+	test_p, _ := _join_path_alloc(src_dir, "app.test.js", alloc)
+	defer delete(test_p, alloc)
+	_ = os.write_entire_file(test_p, "const t = 1;\n")
+
+	good_p, _ := _join_path_alloc(run_dir, "v8-1-good.json", alloc)
+	defer delete(good_p, alloc)
+	good_v8 := fmt.aprintf(
+		`{{"result":[` +
+		`{{"scriptId":"1","url":"file://%s","functions":[{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}}]}},` +
+		`{{"scriptId":"2","url":"file://%s","functions":[{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":13,"count":1}}]}}]}}` +
+		`]}}`,
+		app_p, len(code_with_comments), test_p, allocator = alloc,
+	)
+	defer delete(good_v8, alloc)
+	_ = os.write_entire_file(good_p, good_v8)
+
+	rep_dir, derr := parse_v8_coverage_dir(run_dir, root, alloc)
+	defer coverage_report_destroy(&rep_dir)
+	testing.expect_value(t, derr, Coverage_Error.None) // Corrupt v8-0-corrupt.json tolerated!
+	testing.expect_value(t, len(rep_dir.files), 1)     // `src/app.test.js` excluded by default!
+	testing.expect_value(t, rep_dir.files[0].rel_path, "src/app.js")
+	// Lines 1 (`//`), 2 (`/*`), and 5 (`};`) skipped -> only lines 3 (`function f() {`) & 4 (`return 1;`) counted!
+	testing.expect_value(t, rep_dir.files[0].lines_total, u32(2))
+
+	// P1-10: `file_is_full_100` returns false when lines are 100% but branches < 100%.
+	partial_br := File_Coverage{
+		rel_path       = "src/x.ts",
+		lines_hit      = 5,
+		lines_total    = 5,
+		branches_hit   = 1,
+		branches_total = 2,
+		funcs_hit      = 1,
+		funcs_total    = 1,
+	}
+	testing.expect(t, !file_is_full_100(partial_br), "100% lines + 50% branches must NOT be hidden as 100%")
+}
+
+@(test)
+test_redteam_p0_1_p1_3_live_node_esm_only_vitest_cov_wrapper_exec :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-esm-wrap", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	// Create mock ESM-only `vitest` (NO CJS export for `./node`, ONLY `package.json`) and
+	// ESM-only `vite` (`exports["."].import`, NO `require`!) in `node_modules`.
+	pkg_root, _ := _join_path_alloc(root, "package.json", alloc)
+	defer delete(pkg_root, alloc)
+	_ = os.write_entire_file(pkg_root, `{"name":"esm-demo","type":"module"}`)
+
+	vitest_dir, _ := _join_path_alloc(root, "node_modules/vitest", alloc)
+	defer delete(vitest_dir, alloc)
+	_ = os.make_directory_all(vitest_dir)
+	vitest_pkg, _ := _join_path_alloc(vitest_dir, "package.json", alloc)
+	defer delete(vitest_pkg, alloc)
+	_ = os.write_entire_file(vitest_pkg, `{"name":"vitest","type":"module","exports":{"./package.json":"./package.json","./node":{"import":"./dist/node.mjs"}}}`)
+
+	vite_dist, _ := _join_path_alloc(root, "node_modules/vite/dist", alloc)
+	defer delete(vite_dist, alloc)
+	_ = os.make_directory_all(vite_dist)
+	vite_pkg, _ := _join_path_alloc(root, "node_modules/vite/package.json", alloc)
+	defer delete(vite_pkg, alloc)
+	_ = os.write_entire_file(vite_pkg, `{"name":"vite","type":"module","exports":{"./package.json":"./package.json",".":{"import":"./dist/index.mjs"}}}`)
+	vite_idx, _ := _join_path_alloc(vite_dist, "index.mjs", alloc)
+	defer delete(vite_idx, alloc)
+	_ = os.write_entire_file(vite_idx, `export async function loadConfigFromFile(env, configFile, root) {
+  return {
+    path: configFile,
+    config: {
+      root,
+      _loadedConfigPath: configFile,
+      test: {
+        setupFiles: './user-setup.ts',
+        coverage: { enabled: true, thresholds: { lines: 95, 100: true } },
+        projects: [{ test: { name: 'unit', coverage: { thresholds: { lines: 90 } } } }],
+      },
+    },
+  };
+}
+`)
+
+	// Plant BOTH `vitest.config.ts` and `vite.config.ts` -> P1-3 must pick `vitest.config.ts`!
+	vitest_cfg, _ := _join_path_alloc(root, "vitest.config.ts", alloc)
+	defer delete(vitest_cfg, alloc)
+	_ = os.write_entire_file(vitest_cfg, "export default {};\n")
+	vite_cfg, _ := _join_path_alloc(root, "vite.config.ts", alloc)
+	defer delete(vite_cfg, alloc)
+	_ = os.write_entire_file(vite_cfg, "export default {};\n")
+
+	run_dir, _ := _join_path_alloc(root, ".mimir-run", alloc)
+	defer delete(run_dir, alloc)
+	wf, gok := generate_mimir_v8_wrapper(Wrapper_Config{project_root = root, run_dir = run_dir}, alloc)
+	testing.expect(t, gok, "generate wrapper")
+	defer wrapper_files_destroy(&wf)
+
+	// Dynamically import the generated `vitest.cov.mjs` in real Node v22 and verify its resolved export!
+	verify_js := fmt.aprintf(
+		`import cfg from 'file://%s';
+if (cfg.root !== %q) {{ console.error('bad root', cfg.root); process.exit(2); }}
+if (!cfg._loadedConfigPath || !cfg._loadedConfigPath.endsWith('vitest.config.ts')) {{ console.error('wrong config precedence', cfg._loadedConfigPath); process.exit(6); }}
+if (!Array.isArray(cfg.test.setupFiles) || !cfg.test.setupFiles.includes(%q)) {{ console.error('missing setupFile', cfg.test.setupFiles); process.exit(3); }}
+if (cfg.test.coverage.thresholds !== undefined || cfg.test.coverage.enabled !== false) {{ console.error('thresholds not cleared', cfg.test.coverage); process.exit(4); }}
+if (!cfg.test.projects[0].test.setupFiles.includes(%q) || cfg.test.projects[0].test.coverage.thresholds !== undefined) {{ console.error('project not patched', cfg.test.projects); process.exit(5); }}
+`,
+		wf.config_path, root, wf.setup_path, wf.setup_path, allocator = alloc,
+	)
+	defer delete(verify_js, alloc)
+
+	verify_path, _ := _join_path_alloc(run_dir, "verify.mjs", alloc)
+	defer delete(verify_path, alloc)
+	_ = os.write_entire_file(verify_path, verify_js)
+
+	argv := [2]string{"node", verify_path}
+	pr := test_core.run_command_with_pgid_timeout(test_core.Proc_Options{
+		argv        = argv[:],
+		working_dir = root,
+		timeout_ms  = 5000,
+	}, alloc)
+	if pr.err != .Executable_Not_Found {
+		testing.expect_value(t, pr.err, test_core.Proc_Error.None)
+		testing.expect_value(t, pr.exit_code, 0)
+	}
+}
+
+@(test)
+test_redteam_p1_9_sweep_500_nested_ranges_stress :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	code_b, _ := strings.builder_make(0, 8192, alloc)
+	defer strings.builder_destroy(&code_b)
+	for i in 0 ..< 500 {
+		fmt.sbprintf(&code_b, "const x%d = %d;\n", i, i)
+	}
+	code := strings.to_string(code_b)
+	tbl, _ := build_utf16_line_table(code, alloc)
+	defer utf16_line_table_destroy(&tbl)
+
+	jb, _ := strings.builder_make(0, 16384, alloc)
+	defer strings.builder_destroy(&jb)
+	strings.write_string(&jb, `{"result":[{"scriptId":"1","url":"/repo/src/stress.js","functions":[{"functionName":"","isBlockCoverage":true,"ranges":[`)
+	fmt.sbprintf(&jb, `{{"startOffset":0,"endOffset":%d,"count":1}}`, tbl.total_u16_len)
+	for i := 0; i < 500; i += 2 {
+		s := tbl.line_u16_starts[i]
+		e := tbl.line_u16_starts[i + 1]
+		fmt.sbprintf(&jb, `,{{"startOffset":%d,"endOffset":%d,"count":0}}`, s, e)
+	}
+	strings.write_string(&jb, `]}]}]}`)
+
+	trs := [1]V8_Transform_Record{{url = "/repo/src/stress.js", file = "/repo/src/stress.js", code = code}}
+	blobs := [1]string{strings.to_string(jb)}
+	rep, err := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = "/repo", transforms = trs[:]}, alloc)
+	defer coverage_report_destroy(&rep)
+
+	testing.expect_value(t, err, Coverage_Error.None)
+	testing.expect_value(t, len(rep.files), 1)
+	testing.expect_value(t, rep.files[0].lines_total, u32(500))
+	testing.expect_value(t, rep.files[0].lines_hit, u32(250))
+}
+
+// Helper for encoding Base64 in unit test fixtures.
+@(private = "file")
+_encode_base64_test :: proc(input: string, alloc: mem.Allocator) -> string {
+	b64 := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	out_len := ((len(input) + 2) / 3) * 4
+	buf, _ := make([]u8, out_len, alloc)
+	w := 0
+	i := 0
+	for i < len(input) {
+		b0 := u32(input[i])
+		b1 := u32(input[i + 1]) if i + 1 < len(input) else 0
+		b2 := u32(input[i + 2]) if i + 2 < len(input) else 0
+		triple := (b0 << 16) | (b1 << 8) | b2
+		buf[w] = b64[(triple >> 18) & 0x3f]
+		buf[w + 1] = b64[(triple >> 12) & 0x3f]
+		buf[w + 2] = b64[(triple >> 6) & 0x3f] if i + 1 < len(input) else '='
+		buf[w + 3] = b64[triple & 0x3f] if i + 2 < len(input) else '='
+		w += 4
+		i += 3
+	}
+	return string(buf[:w])
+}
+
+// Regression test for Path A (`@vitest/coverage-v8`) `map_join`:
+// Verifies BOTH real `@vitest/coverage-v8` shapes against a real `mimir_map` SQLite DB:
+// 1. Declaration line has `s=1` (V8 enclosing script/class range) while body lines have `s=0` and `fnMap`/`f=0`
+// 2. No statement on declaration line (L41/L63), statements only on body lines (L42-46/L64-65) with `s=0` and `fnMap`/`f=0`
+// Ensures `unusedHelper` and `Calculator.unusedMethod` are surfaced while covered functions,
+// partially covered functions with nested callbacks, covered classes, and `type`/`interface` stay excluded.
+@(test)
+test_path_a_vitest_v8_coverage_final_map_join_uncovered_exports :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-path-a-v8", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	// Build a realistic TypeScript file with `unusedHelper` at L41 and `Calculator.unusedMethod` at L63
+	// plus covered functions, partially covered functions with nested callbacks, and `type`/`interface`.
+	sb, _ := strings.builder_make(0, 2048, alloc)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "export type FormatMode = 'short' | 'long';\n") // L1
+	strings.write_string(&sb, "export interface CalcConfig {\n")              // L2
+	strings.write_string(&sb, "  precision: number;\n")                       // L3
+	strings.write_string(&sb, "}\n")                                          // L4
+	strings.write_string(&sb, "\n")                                           // L5
+	strings.write_string(&sb, "export function coveredFn(a: number): number {\n") // L6
+	strings.write_string(&sb, "  return a + 1;\n")                            // L7
+	strings.write_string(&sb, "}\n")                                          // L8
+	strings.write_string(&sb, "\n")                                           // L9
+	strings.write_string(&sb, "export function oneLineOuter(xs: number[]): number[] { return xs.map(() => 2); }\n") // L10
+	strings.write_string(&sb, "\n")                                           // L11
+	strings.write_string(&sb, "export function partialFn(flag: boolean): number {\n") // L12
+	strings.write_string(&sb, "  if (flag) {\n")                              // L13
+	strings.write_string(&sb, "    return 1;\n")                              // L14
+	strings.write_string(&sb, "  }\n")                                        // L15
+	strings.write_string(&sb, "  const cb = () => 2;\n")                      // L16
+	strings.write_string(&sb, "  return cb();\n")                             // L17
+	strings.write_string(&sb, "}\n")                                          // L18
+	for ln := 19; ln <= 40; ln += 1 {
+		strings.write_string(&sb, "// filler\n")
+	}
+	// L41..46: unusedHelper
+	strings.write_string(&sb, "export function unusedHelper(x: number): number {\n") // L41
+	strings.write_string(&sb, "  const a = x * 2;\n")                                // L42
+	strings.write_string(&sb, "  const b = a + 1;\n")                                // L43
+	strings.write_string(&sb, "  const c = b - 3;\n")                                // L44
+	strings.write_string(&sb, "  return c;\n")                                       // L45
+	strings.write_string(&sb, "}\n")                                                 // L46
+	for ln := 47; ln <= 56; ln += 1 {
+		strings.write_string(&sb, "// filler\n")
+	}
+	// L57..66: export class Calculator with covered `add` (L58..60) and uncovered `unusedMethod` (L63..65)
+	strings.write_string(&sb, "export class Calculator {\n")                         // L57
+	strings.write_string(&sb, "  add(a: number, b: number): number {\n")             // L58
+	strings.write_string(&sb, "    return a + b;\n")                                 // L59
+	strings.write_string(&sb, "  }\n")                                               // L60
+	strings.write_string(&sb, "\n")                                                  // L61
+	strings.write_string(&sb, "  // never invoked\n")                                // L62
+	strings.write_string(&sb, "  unusedMethod(a: number, b: number): number {\n")    // L63
+	strings.write_string(&sb, "    const d = a - b;\n")                              // L64
+	strings.write_string(&sb, "    return d * 2;\n")                                 // L65
+	strings.write_string(&sb, "  }\n")                                               // L66
+	strings.write_string(&sb, "}\n")                                                 // L67
+
+	mod_path, _ := _join_path_alloc(src_dir, "strings.ts", alloc)
+	defer delete(mod_path, alloc)
+	testing.expect(t, os.write_entire_file(mod_path, strings.to_string(sb)) == nil, "write src/strings.ts")
+
+	cache_dir, _ := _join_path_alloc(root, ".mimir/cache", alloc)
+	defer delete(cache_dir, alloc)
+	_, sync_err := mimir_map.sync_workspace(mimir_map.Map_Options{
+		project_root = root,
+		cache_dir    = ".mimir/cache",
+	}, alloc)
+	testing.expect_value(t, sync_err, mimir_map.Map_Error.None)
+
+	db_path, _ := _join_path_alloc(cache_dir, mimir_map.MAP_DB_FILENAME, alloc)
+	defer delete(db_path, alloc)
+
+	has_export :: proc(list: []Uncovered_Export, qn: string) -> bool {
+		for e in list {
+			if e.qualname == qn {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Shape A (exact live `@vitest/coverage-v8@3.2.7` output):
+	// Declaration lines L41 & L63 have `s=1` (from V8 module/class range!), body lines L42-46 & L64-66 have `s=0`,
+	// and `fnMap`/`f` explicitly records `unusedHelper@L41 = 0` and `unusedMethod@L63 = 0`!
+	// Also includes covered `oneLineOuter@L10` (`f=1`) with an unexecuted inner anonymous callback (`f=0` at L10),
+	// and `partialFn@L12` (`f=1`) with uncovered inner `cb@L16` (`f=0`).
+	cov_v8_decl_hit := fmt.aprintf(`{{
+		"%s": {{
+			"path": "%s",
+			"statementMap": {{
+				"0": {{"start": {{"line": 6, "column": 0}}, "end": {{"line": 6, "column": 42}}}},
+				"1": {{"start": {{"line": 7, "column": 0}}, "end": {{"line": 7, "column": 15}}}},
+				"2": {{"start": {{"line": 10, "column": 0}}, "end": {{"line": 10, "column": 78}}}},
+				"3": {{"start": {{"line": 12, "column": 0}}, "end": {{"line": 12, "column": 48}}}},
+				"4": {{"start": {{"line": 13, "column": 0}}, "end": {{"line": 13, "column": 14}}}},
+				"5": {{"start": {{"line": 14, "column": 0}}, "end": {{"line": 14, "column": 13}}}},
+				"6": {{"start": {{"line": 16, "column": 0}}, "end": {{"line": 16, "column": 21}}}},
+				"7": {{"start": {{"line": 17, "column": 0}}, "end": {{"line": 17, "column": 14}}}},
+				"8": {{"start": {{"line": 41, "column": 0}}, "end": {{"line": 41, "column": 49}}}},
+				"9": {{"start": {{"line": 42, "column": 0}}, "end": {{"line": 42, "column": 18}}}},
+				"10": {{"start": {{"line": 43, "column": 0}}, "end": {{"line": 43, "column": 18}}}},
+				"11": {{"start": {{"line": 44, "column": 0}}, "end": {{"line": 44, "column": 18}}}},
+				"12": {{"start": {{"line": 45, "column": 0}}, "end": {{"line": 45, "column": 11}}}},
+				"13": {{"start": {{"line": 46, "column": 0}}, "end": {{"line": 46, "column": 1}}}},
+				"14": {{"start": {{"line": 57, "column": 0}}, "end": {{"line": 57, "column": 25}}}},
+				"15": {{"start": {{"line": 58, "column": 0}}, "end": {{"line": 58, "column": 37}}}},
+				"16": {{"start": {{"line": 59, "column": 0}}, "end": {{"line": 59, "column": 17}}}},
+				"17": {{"start": {{"line": 63, "column": 0}}, "end": {{"line": 63, "column": 46}}}},
+				"18": {{"start": {{"line": 64, "column": 0}}, "end": {{"line": 64, "column": 20}}}},
+				"19": {{"start": {{"line": 65, "column": 0}}, "end": {{"line": 65, "column": 17}}}},
+				"20": {{"start": {{"line": 66, "column": 0}}, "end": {{"line": 66, "column": 3}}}}
+			}},
+			"s": {{"0":1,"1":1,"2":1,"3":1,"4":1,"5":1,"6":0,"7":0,"8":1,"9":0,"10":0,"11":0,"12":0,"13":0,"14":1,"15":1,"16":1,"17":1,"18":0,"19":0,"20":0}},
+			"fnMap": {{
+				"0": {{"name": "coveredFn", "decl": {{"start": {{"line": 6, "column": 7}}, "end": {{"line": 8, "column": 1}}}}, "loc": {{"start": {{"line": 6, "column": 7}}, "end": {{"line": 8, "column": 1}}}}, "line": 6}},
+				"1": {{"name": "oneLineOuter", "decl": {{"start": {{"line": 10, "column": 7}}, "end": {{"line": 10, "column": 78}}}}, "loc": {{"start": {{"line": 10, "column": 7}}, "end": {{"line": 10, "column": 78}}}}, "line": 10}},
+				"2": {{"name": "(anonymous)", "decl": {{"start": {{"line": 10, "column": 66}}, "end": {{"line": 10, "column": 74}}}}, "loc": {{"start": {{"line": 10, "column": 66}}, "end": {{"line": 10, "column": 74}}}}, "line": 10}},
+				"3": {{"name": "partialFn", "decl": {{"start": {{"line": 12, "column": 7}}, "end": {{"line": 18, "column": 1}}}}, "loc": {{"start": {{"line": 12, "column": 7}}, "end": {{"line": 18, "column": 1}}}}, "line": 12}},
+				"4": {{"name": "cb", "decl": {{"start": {{"line": 16, "column": 13}}, "end": {{"line": 16, "column": 20}}}}, "loc": {{"start": {{"line": 16, "column": 13}}, "end": {{"line": 16, "column": 20}}}}, "line": 16}},
+				"5": {{"name": "unusedHelper", "decl": {{"start": {{"line": 41, "column": 7}}, "end": {{"line": 46, "column": 1}}}}, "loc": {{"start": {{"line": 41, "column": 7}}, "end": {{"line": 46, "column": 1}}}}, "line": 41}},
+				"6": {{"name": "add", "decl": {{"start": {{"line": 58, "column": 2}}, "end": {{"line": 60, "column": 3}}}}, "loc": {{"start": {{"line": 58, "column": 2}}, "end": {{"line": 60, "column": 3}}}}, "line": 58}},
+				"7": {{"name": "unusedMethod", "decl": {{"start": {{"line": 63, "column": 2}}, "end": {{"line": 66, "column": 3}}}}, "loc": {{"start": {{"line": 63, "column": 2}}, "end": {{"line": 66, "column": 3}}}}, "line": 63}}
+			}},
+			"f": {{"0":1,"1":1,"2":0,"3":1,"4":0,"5":0,"6":1,"7":0}},
+			"branchMap": {{}},
+			"b": {{}}
+		}}
+	}}`, mod_path, mod_path, allocator = alloc)
+	defer delete(cov_v8_decl_hit, alloc)
+
+	{
+		rep, err := parse_istanbul_coverage(cov_v8_decl_hit, root, .Vitest_V8, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect(t, join_uncovered_exports(&rep, db_path, alloc), "map_join ok (decl s=1 shape)")
+		testing.expect(t, rep.map_joined, "map_joined true")
+		testing.expect_value(t, len(rep.files), 1)
+		fc := rep.files[0]
+
+		testing.expect(t, has_export(fc.uncovered_exports, "unusedHelper"), "unusedHelper surfaced despite decl line s=1")
+		testing.expect(t, has_export(fc.uncovered_exports, "Calculator.unusedMethod"), "Calculator.unusedMethod surfaced despite decl line s=1")
+		testing.expect(t, !has_export(fc.uncovered_exports, "coveredFn"), "coveredFn excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "oneLineOuter"), "covered oneLineOuter with inner anon cb excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "partialFn"), "partially covered partialFn excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "Calculator"), "covered Calculator class excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "Calculator.add"), "covered Calculator.add excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "FormatMode"), "type export excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "CalcConfig"), "interface export excluded")
+	}
+
+	// Shape B (no statement emitted on declaration lines L41/L63; statements only on body lines L42-45 & L64-65 with s=0):
+	cov_v8_body_only := fmt.aprintf(`{{
+		"%s": {{
+			"path": "%s",
+			"statementMap": {{
+				"0": {{"start": {{"line": 7, "column": 2}}, "end": {{"line": 7, "column": 15}}}},
+				"1": {{"start": {{"line": 14, "column": 4}}, "end": {{"line": 14, "column": 13}}}},
+				"2": {{"start": {{"line": 16, "column": 2}}, "end": {{"line": 16, "column": 21}}}},
+				"3": {{"start": {{"line": 42, "column": 2}}, "end": {{"line": 42, "column": 18}}}},
+				"4": {{"start": {{"line": 43, "column": 2}}, "end": {{"line": 43, "column": 18}}}},
+				"5": {{"start": {{"line": 44, "column": 2}}, "end": {{"line": 44, "column": 18}}}},
+				"6": {{"start": {{"line": 45, "column": 2}}, "end": {{"line": 45, "column": 11}}}},
+				"7": {{"start": {{"line": 59, "column": 4}}, "end": {{"line": 59, "column": 17}}}},
+				"8": {{"start": {{"line": 64, "column": 4}}, "end": {{"line": 64, "column": 20}}}},
+				"9": {{"start": {{"line": 65, "column": 4}}, "end": {{"line": 65, "column": 17}}}}
+			}},
+			"s": {{"0":1,"1":1,"2":0,"3":0,"4":0,"5":0,"6":0,"7":1,"8":0,"9":0}},
+			"fnMap": {{
+				"0": {{"name": "coveredFn", "decl": {{"start": {{"line": 6, "column": 7}}}}, "loc": {{"start": {{"line": 6, "column": 7}}, "end": {{"line": 8, "column": 1}}}}, "line": 6}},
+				"1": {{"name": "partialFn", "decl": {{"start": {{"line": 12, "column": 7}}}}, "loc": {{"start": {{"line": 12, "column": 7}}, "end": {{"line": 18, "column": 1}}}}, "line": 12}},
+				"2": {{"name": "unusedHelper", "decl": {{"start": {{"line": 41, "column": 7}}}}, "loc": {{"start": {{"line": 41, "column": 7}}, "end": {{"line": 46, "column": 1}}}}, "line": 41}},
+				"3": {{"name": "add", "decl": {{"start": {{"line": 58, "column": 2}}}}, "loc": {{"start": {{"line": 58, "column": 2}}, "end": {{"line": 60, "column": 3}}}}, "line": 58}},
+				"4": {{"name": "unusedMethod", "decl": {{"start": {{"line": 63, "column": 2}}}}, "loc": {{"start": {{"line": 63, "column": 2}}, "end": {{"line": 66, "column": 3}}}}, "line": 63}}
+			}},
+			"f": {{"0":1,"1":1,"2":0,"3":1,"4":0}},
+			"branchMap": {{}},
+			"b": {{}}
+		}}
+	}}`, mod_path, mod_path, allocator = alloc)
+	defer delete(cov_v8_body_only, alloc)
+
+	{
+		rep, err := parse_istanbul_coverage(cov_v8_body_only, root, .Vitest_V8, alloc)
+		defer coverage_report_destroy(&rep)
+		testing.expect_value(t, err, Coverage_Error.None)
+		testing.expect(t, join_uncovered_exports(&rep, db_path, alloc), "map_join ok (body-only shape)")
+		fc := rep.files[0]
+
+		testing.expect(t, has_export(fc.uncovered_exports, "unusedHelper"), "unusedHelper surfaced in body-only shape")
+		testing.expect(t, has_export(fc.uncovered_exports, "Calculator.unusedMethod"), "Calculator.unusedMethod surfaced in body-only shape")
+		testing.expect(t, !has_export(fc.uncovered_exports, "coveredFn"), "coveredFn excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "partialFn"), "partialFn excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "Calculator"), "Calculator excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "Calculator.add"), "Calculator.add excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "FormatMode"), "type excluded")
+		testing.expect(t, !has_export(fc.uncovered_exports, "CalcConfig"), "interface excluded")
+	}
+}

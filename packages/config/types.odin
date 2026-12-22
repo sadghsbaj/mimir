@@ -37,6 +37,103 @@ DEFAULT_MAP_TEST_PATTERNS := [3]string{
 	"**/__tests__/**",
 }
 
+// Test runner, mutation, fuzzing, and native CDP E2E configuration defaults and numeric bounds.
+DEFAULT_TEST_TIMEOUT_MS :: 30000
+MIN_TEST_TIMEOUT_MS     :: 1000
+MAX_TEST_TIMEOUT_MS     :: 3600000
+
+@(rodata)
+DEFAULT_TEST_PATTERNS := [3]string{
+	"**/*.test.*",
+	"**/*.spec.*",
+	"**/__tests__/**",
+}
+
+DEFAULT_TEST_MUTATE_BUDGET             :: 0
+MIN_TEST_MUTATE_BUDGET                 :: 0
+MAX_TEST_MUTATE_BUDGET                 :: 100000
+DEFAULT_TEST_MUTATE_TIMEOUT_MS         :: 5000
+MIN_TEST_MUTATE_TIMEOUT_MS             :: 500
+MAX_TEST_MUTATE_TIMEOUT_MS             :: 600000
+DEFAULT_TEST_MUTATE_TIMEOUT_FACTOR     :: 3
+MIN_TEST_MUTATE_TIMEOUT_FACTOR         :: 1
+MAX_TEST_MUTATE_TIMEOUT_FACTOR         :: 20
+DEFAULT_TEST_MUTATE_WORKERS            :: 0
+MIN_TEST_MUTATE_WORKERS                :: 0
+MAX_TEST_MUTATE_WORKERS                :: 64
+DEFAULT_TEST_MUTATE_DRY_RUN_TIMEOUT_MS :: 60000
+MIN_TEST_MUTATE_DRY_RUN_TIMEOUT_MS     :: 5000
+MAX_TEST_MUTATE_DRY_RUN_TIMEOUT_MS     :: 600000
+
+@(rodata)
+DEFAULT_TEST_MUTATE_INCLUDE := [1]string{
+	"src/**",
+}
+
+@(rodata)
+DEFAULT_TEST_MUTATE_EXCLUDE := [5]string{
+	"**/*.test.*",
+	"**/*.spec.*",
+	"**/__tests__/**",
+	"**/*.d.ts",
+	"**/*.config.*",
+}
+
+@(rodata)
+DEFAULT_TEST_MUTATE_MUTATORS := [1]string{
+	"all",
+}
+
+DEFAULT_TEST_FUZZ_TIME_MS      :: 5000
+MIN_TEST_FUZZ_TIME_MS          :: 100
+MAX_TEST_FUZZ_TIME_MS          :: 3600000
+DEFAULT_TEST_FUZZ_RUNS         :: 5000
+MIN_TEST_FUZZ_RUNS             :: 0
+MAX_TEST_FUZZ_RUNS             :: 10000000
+DEFAULT_TEST_FUZZ_TIMEOUT_MS   :: 250
+MIN_TEST_FUZZ_TIMEOUT_MS       :: 50
+MAX_TEST_FUZZ_TIMEOUT_MS       :: 60000
+DEFAULT_TEST_FUZZ_ALLOW_THROWS :: "custom"
+
+@(rodata)
+DEFAULT_TEST_FUZZ_PATTERNS := [2]string{
+	"**/*.fuzz.*",
+	"**/*.prop.*",
+}
+
+DEFAULT_TEST_E2E_DIR                   :: "tests/e2e"
+DEFAULT_TEST_E2E_URL                   :: "http://127.0.0.1:5173"
+DEFAULT_TEST_E2E_READY_PATH            :: "/"
+DEFAULT_TEST_E2E_READY_TIMEOUT_MS      :: 30000
+MIN_TEST_E2E_READY_TIMEOUT_MS          :: 500
+MAX_TEST_E2E_READY_TIMEOUT_MS          :: 300000
+DEFAULT_TEST_E2E_VIEWPORT              :: "1280x720"
+DEFAULT_TEST_E2E_TESTID_ATTR           :: "data-testid"
+DEFAULT_TEST_E2E_ACTION_TIMEOUT_MS     :: 5000
+MIN_TEST_E2E_ACTION_TIMEOUT_MS         :: 100
+MAX_TEST_E2E_ACTION_TIMEOUT_MS         :: 120000
+DEFAULT_TEST_E2E_EXPECT_TIMEOUT_MS     :: 5000
+MIN_TEST_E2E_EXPECT_TIMEOUT_MS         :: 100
+MAX_TEST_E2E_EXPECT_TIMEOUT_MS         :: 120000
+DEFAULT_TEST_E2E_NAVIGATION_TIMEOUT_MS :: 30000
+MIN_TEST_E2E_NAVIGATION_TIMEOUT_MS     :: 500
+MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS     :: 300000
+DEFAULT_TEST_E2E_LAUNCH_TIMEOUT_MS     :: 15000
+MIN_TEST_E2E_LAUNCH_TIMEOUT_MS         :: 1000
+MAX_TEST_E2E_LAUNCH_TIMEOUT_MS         :: 120000
+DEFAULT_TEST_E2E_MAX_RUNS              :: 20
+MIN_TEST_E2E_MAX_RUNS                  :: 1
+MAX_TEST_E2E_MAX_RUNS                  :: 500
+DEFAULT_TEST_E2E_IDLE_TIMEOUT_S        :: 900
+MIN_TEST_E2E_IDLE_TIMEOUT_S            :: 30
+MAX_TEST_E2E_IDLE_TIMEOUT_S            :: 86400
+
+@(rodata)
+DEFAULT_TEST_E2E_PATTERN := [2]string{
+	"**/*.e2e.toml",
+	"**/*.e2e.json",
+}
+
 // Configuration diagnostic codes partitioned in mimir:diag bucket X9100..=X9199.
 CONFIG_DIAG_CODE_MIN :: diag.Diag_Code(9100)
 CONFIG_DIAG_CODE_MAX :: diag.Diag_Code(9199)
@@ -237,6 +334,181 @@ default_map_config :: proc "contextless" () -> Map_Config {
 	}
 }
 
+// Test runner selection for [test].runner.
+Test_Runner :: enum u8 {
+	Auto   = 0,
+	Vitest = 1,
+	Node   = 2,
+	Custom = 3,
+}
+
+// Test coverage engine selection for [test].coverage_provider.
+Test_Coverage_Provider :: enum u8 {
+	Auto     = 0,
+	V8       = 1,
+	Istanbul = 2,
+	Mimir_V8 = 3,
+}
+
+// Module loader selection for [test.fuzz].loader.
+Test_Fuzz_Loader :: enum u8 {
+	Auto    = 0,
+	Native  = 1,
+	Tsx     = 2,
+	Esbuild = 3,
+}
+
+// Chromium sandbox policy for [test.e2e].no_sandbox.
+Test_E2E_No_Sandbox :: enum u8 {
+	Auto   = 0,
+	Always = 1,
+	Never  = 2,
+}
+
+// Optional [test.mutate] mutation testing configuration section.
+Test_Mutate_Config :: struct {
+	include:            []string,
+	exclude:            []string,
+	mutators:           []string,
+	budget:             int,
+	timeout_ms:         int,
+	timeout_factor:     int,
+	workers:            int,
+	dry_run_timeout_ms: int,
+	type_check:         bool,
+	cache:              bool,
+}
+
+// Optional [test.fuzz] property and fuzz testing configuration section.
+Test_Fuzz_Config :: struct {
+	patterns:        []string,
+	allow_throws:    string,
+	default_time_ms: int,
+	default_runs:    int,
+	timeout_ms:      int,
+	loader:          Test_Fuzz_Loader,
+	stub_assets:     bool,
+}
+
+// Optional [test.e2e] native Chrome-CDP E2E testing configuration section.
+Test_E2E_Config :: struct {
+	dir:                   string,
+	pattern:               []string,
+	url:                   string,
+	start_command:         []string,
+	ready_path:            string,
+	browser:               string,
+	viewport:              string,
+	testid_attr:           string,
+	ready_timeout_ms:      int,
+	action_timeout_ms:     int,
+	expect_timeout_ms:     int,
+	navigation_timeout_ms: int,
+	launch_timeout_ms:     int,
+	max_runs:              int,
+	idle_timeout_s:        int,
+	no_sandbox:            Test_E2E_No_Sandbox,
+	reuse_existing_server: bool,
+	headless:              bool,
+	fail_on_console_error: bool,
+	fail_on_network_error: bool,
+	screenshot_on_failure: bool,
+}
+
+// Optional [test] configuration section (opt-in per project; all fields fall back to canonical defaults).
+Test_Config :: struct {
+	runner_cmd:        []string,
+	test_patterns:     []string,
+	setup_files:       []string,
+	timeout_ms:        int,
+	runner:            Test_Runner,
+	coverage_provider: Test_Coverage_Provider,
+	mutate:            Test_Mutate_Config,
+	has_mutate:        bool,
+	fuzz:              Test_Fuzz_Config,
+	has_fuzz:          bool,
+	e2e:               Test_E2E_Config,
+	has_e2e:           bool,
+}
+
+// Return canonical zero-allocation defaults for [test.mutate].
+@(require_results)
+default_test_mutate_config :: proc "contextless" () -> Test_Mutate_Config {
+	return Test_Mutate_Config{
+		include            = DEFAULT_TEST_MUTATE_INCLUDE[:],
+		exclude            = DEFAULT_TEST_MUTATE_EXCLUDE[:],
+		mutators           = DEFAULT_TEST_MUTATE_MUTATORS[:],
+		budget             = DEFAULT_TEST_MUTATE_BUDGET,
+		timeout_ms         = DEFAULT_TEST_MUTATE_TIMEOUT_MS,
+		timeout_factor     = DEFAULT_TEST_MUTATE_TIMEOUT_FACTOR,
+		workers            = DEFAULT_TEST_MUTATE_WORKERS,
+		type_check         = true,
+		cache              = true,
+		dry_run_timeout_ms = DEFAULT_TEST_MUTATE_DRY_RUN_TIMEOUT_MS,
+	}
+}
+
+// Return canonical zero-allocation defaults for [test.fuzz].
+@(require_results)
+default_test_fuzz_config :: proc "contextless" () -> Test_Fuzz_Config {
+	return Test_Fuzz_Config{
+		patterns        = DEFAULT_TEST_FUZZ_PATTERNS[:],
+		default_time_ms = DEFAULT_TEST_FUZZ_TIME_MS,
+		default_runs    = DEFAULT_TEST_FUZZ_RUNS,
+		timeout_ms      = DEFAULT_TEST_FUZZ_TIMEOUT_MS,
+		allow_throws    = DEFAULT_TEST_FUZZ_ALLOW_THROWS,
+		loader          = .Auto,
+		stub_assets     = false,
+	}
+}
+
+// Return canonical zero-allocation defaults for [test.e2e].
+@(require_results)
+default_test_e2e_config :: proc "contextless" () -> Test_E2E_Config {
+	return Test_E2E_Config{
+		dir                   = DEFAULT_TEST_E2E_DIR,
+		pattern               = DEFAULT_TEST_E2E_PATTERN[:],
+		url                   = DEFAULT_TEST_E2E_URL,
+		start_command         = nil,
+		ready_path            = DEFAULT_TEST_E2E_READY_PATH,
+		ready_timeout_ms      = DEFAULT_TEST_E2E_READY_TIMEOUT_MS,
+		reuse_existing_server = true,
+		browser               = "",
+		headless              = true,
+		no_sandbox            = .Auto,
+		viewport              = DEFAULT_TEST_E2E_VIEWPORT,
+		testid_attr           = DEFAULT_TEST_E2E_TESTID_ATTR,
+		action_timeout_ms     = DEFAULT_TEST_E2E_ACTION_TIMEOUT_MS,
+		expect_timeout_ms     = DEFAULT_TEST_E2E_EXPECT_TIMEOUT_MS,
+		navigation_timeout_ms = DEFAULT_TEST_E2E_NAVIGATION_TIMEOUT_MS,
+		launch_timeout_ms     = DEFAULT_TEST_E2E_LAUNCH_TIMEOUT_MS,
+		fail_on_console_error = true,
+		fail_on_network_error = false,
+		screenshot_on_failure = true,
+		max_runs              = DEFAULT_TEST_E2E_MAX_RUNS,
+		idle_timeout_s        = DEFAULT_TEST_E2E_IDLE_TIMEOUT_S,
+	}
+}
+
+// Return canonical zero-allocation defaults for [test] and all subtables ([test.mutate], [test.fuzz], [test.e2e]).
+@(require_results)
+default_test_config :: proc "contextless" () -> Test_Config {
+	return Test_Config{
+		runner            = .Auto,
+		runner_cmd        = nil,
+		test_patterns     = DEFAULT_TEST_PATTERNS[:],
+		timeout_ms        = DEFAULT_TEST_TIMEOUT_MS,
+		coverage_provider = .Auto,
+		setup_files       = nil,
+		mutate            = default_test_mutate_config(),
+		has_mutate        = false,
+		fuzz              = default_test_fuzz_config(),
+		has_fuzz          = false,
+		e2e               = default_test_e2e_config(),
+		has_e2e           = false,
+	}
+}
+
 // Single [[overrides]] rule matching file globs with optional tool override tables.
 Override_Rule :: struct {
 	files:     []string,
@@ -280,6 +552,8 @@ Config :: struct {
 	has_lint:      bool,
 	map_cfg:       Map_Config,
 	has_map:       bool,
+	test:          Test_Config,
+	has_test:      bool,
 	overrides:     []Override_Rule,
 	boundaries:    []Boundary_Rule,
 	sf:            source.Source_File,

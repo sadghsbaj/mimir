@@ -20,7 +20,7 @@ MAX_SUGGESTION_KEY_LEN :: 64
 
 @(private = "file")
 @(rodata)
-TOP_LEVEL_KEYS := [7]string{"workspace", "check", "fmt", "lint", "map", "overrides", "boundaries"}
+TOP_LEVEL_KEYS := [8]string{"workspace", "check", "fmt", "lint", "map", "test", "overrides", "boundaries"}
 
 @(private = "file")
 @(rodata)
@@ -96,6 +96,73 @@ MAP_KEYS := [5]string{
 
 @(private = "file")
 @(rodata)
+TEST_KEYS := [9]string{
+	"runner",
+	"runner_cmd",
+	"test_patterns",
+	"timeout_ms",
+	"coverage_provider",
+	"setup_files",
+	"mutate",
+	"fuzz",
+	"e2e",
+}
+
+@(private = "file")
+@(rodata)
+TEST_MUTATE_KEYS := [10]string{
+	"include",
+	"exclude",
+	"mutators",
+	"budget",
+	"timeout_ms",
+	"timeout_factor",
+	"workers",
+	"type_check",
+	"cache",
+	"dry_run_timeout_ms",
+}
+
+@(private = "file")
+@(rodata)
+TEST_FUZZ_KEYS := [7]string{
+	"patterns",
+	"default_time_ms",
+	"default_runs",
+	"timeout_ms",
+	"allow_throws",
+	"loader",
+	"stub_assets",
+}
+
+@(private = "file")
+@(rodata)
+TEST_E2E_KEYS := [21]string{
+	"dir",
+	"pattern",
+	"url",
+	"start_command",
+	"ready_path",
+	"ready_timeout_ms",
+	"reuse_existing_server",
+	"browser",
+	"headless",
+	"no_sandbox",
+	"viewport",
+	"testid_attr",
+	"action_timeout_ms",
+	"expect_timeout_ms",
+	"navigation_timeout_ms",
+	"launch_timeout_ms",
+	"fail_on_console_error",
+	"fail_on_network_error",
+	"screenshot_on_failure",
+	"max_runs",
+	"idle_timeout_s",
+}
+
+@(private = "file")
+@(rodata)
 OVERRIDE_ENTRY_KEYS := [4]string{"files", "check", "fmt", "lint"}
 
 @(private = "file")
@@ -109,6 +176,10 @@ BOUNDARY_ENTRY_KEYS := [5]string{"name", "from", "deny", "allow", "ignore_type_o
 #assert(int(Fmt_Trailing_Comma_Style.All) == 0 && int(Fmt_Trailing_Comma_Style.None) == 1)
 #assert(int(Fmt_Html_Whitespace.Css) == 0 && int(Fmt_Html_Whitespace.Strict) == 1 && int(Fmt_Html_Whitespace.Ignore) == 2)
 #assert(int(Lint_Rule_Severity.Off) == 0 && int(Lint_Rule_Severity.Warn) == 1 && int(Lint_Rule_Severity.Error) == 2)
+#assert(int(Test_Runner.Auto) == 0 && int(Test_Runner.Vitest) == 1 && int(Test_Runner.Node) == 2 && int(Test_Runner.Custom) == 3)
+#assert(int(Test_Coverage_Provider.Auto) == 0 && int(Test_Coverage_Provider.V8) == 1 && int(Test_Coverage_Provider.Istanbul) == 2 && int(Test_Coverage_Provider.Mimir_V8) == 3)
+#assert(int(Test_Fuzz_Loader.Auto) == 0 && int(Test_Fuzz_Loader.Native) == 1 && int(Test_Fuzz_Loader.Tsx) == 2 && int(Test_Fuzz_Loader.Esbuild) == 3)
+#assert(int(Test_E2E_No_Sandbox.Auto) == 0 && int(Test_E2E_No_Sandbox.Always) == 1 && int(Test_E2E_No_Sandbox.Never) == 2)
 
 // Parse and strictly validate raw mimir.toml bytes.
 // Owns a copy of path and raw inside cfg.arena; caller must destroy cfg via config_destroy.
@@ -124,6 +195,7 @@ parse_and_validate_bytes :: proc(
 	cfg: Config
 	cfg.allocator = allocator
 	cfg.map_cfg = default_map_config()
+	cfg.test = default_test_config()
 
 	if bag_err := diag.bag_init(&cfg.diags, {}, allocator); bag_err != .None {
 		return cfg, .IO_Error
@@ -298,6 +370,22 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 			cfg.has_map = true
 			_validate_map(cfg, entry.value.table)
 
+		case "test":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [test]",
+					_toml_kind_name(entry.value.kind),
+					"[test] must be a TOML table",
+				)
+				continue
+			}
+			cfg.has_test = true
+			_validate_test(cfg, entry.value.table)
+
 		case "overrides":
 			if entry.value.kind != .Array {
 				_emit_error(
@@ -334,7 +422,7 @@ _validate_root :: proc(cfg: ^Config, root: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_SECTION,
 				entry.key_span,
 				"config.unknown_section",
-				"workspace | check | fmt | lint | map | overrides | boundaries",
+				"workspace | check | fmt | lint | map | test | overrides | boundaries",
 				entry.key,
 				TOP_LEVEL_KEYS[:],
 			)
@@ -875,6 +963,534 @@ _validate_map :: proc(cfg: ^Config, tbl: ^toml.Table) {
 }
 
 @(private = "file")
+_validate_test :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	seen_runner_cmd := false
+	runner_cmd_ok := true
+	runner_cmd_span := _table_anchor_span(tbl)
+
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "runner":
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"test.runner",
+				`"auto"|"vitest"|"node"|"custom"`,
+				TEST_RUNNER_VALUES[:],
+			); ok {
+				cfg.test.runner = Test_Runner(idx)
+			}
+
+		case "runner_cmd":
+			seen_runner_cmd = true
+			runner_cmd_span = entry.value.span
+			if cmd, ok := _validate_non_empty_string_array(cfg, &entry.value, "test.runner_cmd"); ok {
+				cfg.test.runner_cmd = cmd
+			} else {
+				runner_cmd_ok = false
+			}
+
+		case "test_patterns":
+			if globs, ok := _validate_glob_array(cfg, &entry.value, non_empty = false); ok {
+				cfg.test.test_patterns = globs
+			}
+
+		case "timeout_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_TIMEOUT_MS,
+				MAX_TEST_TIMEOUT_MS,
+				"test.timeout_ms",
+				"int[1000..3600000]",
+				"1000..=3600000",
+				"test.timeout_ms must be between 1000 and 3600000 ms",
+			); ok {
+				cfg.test.timeout_ms = v
+			}
+
+		case "coverage_provider":
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"test.coverage_provider",
+				`"auto"|"v8"|"istanbul"|"mimir-v8"`,
+				TEST_COVERAGE_PROVIDER_VALUES[:],
+			); ok {
+				cfg.test.coverage_provider = Test_Coverage_Provider(idx)
+			}
+
+		case "setup_files":
+			if files, ok := _validate_relative_file_path_array(cfg, &entry.value, "test.setup_files"); ok {
+				cfg.test.setup_files = files
+			}
+
+		case "mutate":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [test.mutate]",
+					_toml_kind_name(entry.value.kind),
+					"[test.mutate] must be a TOML table",
+				)
+				continue
+			}
+			cfg.test.has_mutate = true
+			_validate_test_mutate(cfg, entry.value.table)
+
+		case "fuzz":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [test.fuzz]",
+					_toml_kind_name(entry.value.kind),
+					"[test.fuzz] must be a TOML table",
+				)
+				continue
+			}
+			cfg.test.has_fuzz = true
+			_validate_test_fuzz(cfg, entry.value.table)
+
+		case "e2e":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [test.e2e]",
+					_toml_kind_name(entry.value.kind),
+					"[test.e2e] must be a TOML table",
+				)
+				continue
+			}
+			cfg.test.has_e2e = true
+			_validate_test_e2e(cfg, entry.value.table)
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"runner | runner_cmd | test_patterns | timeout_ms | coverage_provider | setup_files | mutate | fuzz | e2e",
+				entry.key,
+				TEST_KEYS[:],
+			)
+		}
+	}
+
+	if cfg.test.runner == .Custom && (!seen_runner_cmd || (runner_cmd_ok && len(cfg.test.runner_cmd) == 0)) {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_MISSING_KEY,
+			runner_cmd_span,
+			"config.missing_key",
+			"non-empty runner_cmd",
+			"empty or missing in [test]" if seen_runner_cmd else "missing in [test]",
+			`test.runner = "custom" requires a non-empty test.runner_cmd argv array`,
+		)
+	}
+}
+
+@(private = "file")
+_validate_test_mutate :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "include":
+			if globs, ok := _validate_glob_array(cfg, &entry.value, non_empty = false); ok {
+				cfg.test.mutate.include = globs
+			}
+
+		case "exclude":
+			if globs, ok := _validate_glob_array(cfg, &entry.value, non_empty = false); ok {
+				cfg.test.mutate.exclude = globs
+			}
+
+		case "mutators":
+			if groups, ok := _validate_mutators_array(cfg, &entry.value); ok {
+				cfg.test.mutate.mutators = groups
+			}
+
+		case "budget":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_MUTATE_BUDGET,
+				MAX_TEST_MUTATE_BUDGET,
+				"test.mutate.budget",
+				"int[0..100000]",
+				"0..=100000",
+				"test.mutate.budget must be between 0 (unlimited) and 100000",
+			); ok {
+				cfg.test.mutate.budget = v
+			}
+
+		case "timeout_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_MUTATE_TIMEOUT_MS,
+				MAX_TEST_MUTATE_TIMEOUT_MS,
+				"test.mutate.timeout_ms",
+				"int[500..600000]",
+				"500..=600000",
+				"test.mutate.timeout_ms must be between 500 and 600000 ms",
+			); ok {
+				cfg.test.mutate.timeout_ms = v
+			}
+
+		case "timeout_factor":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_MUTATE_TIMEOUT_FACTOR,
+				MAX_TEST_MUTATE_TIMEOUT_FACTOR,
+				"test.mutate.timeout_factor",
+				"int[1..20]",
+				"1..=20",
+				"test.mutate.timeout_factor must be between 1 and 20",
+			); ok {
+				cfg.test.mutate.timeout_factor = v
+			}
+
+		case "workers":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_MUTATE_WORKERS,
+				MAX_TEST_MUTATE_WORKERS,
+				"test.mutate.workers",
+				"int[0..64]",
+				"0..=64",
+				"test.mutate.workers must be between 0 (auto) and 64",
+			); ok {
+				cfg.test.mutate.workers = v
+			}
+
+		case "type_check":
+			if v, ok := _expect_bool(cfg, &entry.value, "test.mutate.type_check"); ok {
+				cfg.test.mutate.type_check = v
+			}
+
+		case "cache":
+			if v, ok := _expect_bool(cfg, &entry.value, "test.mutate.cache"); ok {
+				cfg.test.mutate.cache = v
+			}
+
+		case "dry_run_timeout_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_MUTATE_DRY_RUN_TIMEOUT_MS,
+				MAX_TEST_MUTATE_DRY_RUN_TIMEOUT_MS,
+				"test.mutate.dry_run_timeout_ms",
+				"int[5000..600000]",
+				"5000..=600000",
+				"test.mutate.dry_run_timeout_ms must be between 5000 and 600000 ms",
+			); ok {
+				cfg.test.mutate.dry_run_timeout_ms = v
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"include | exclude | mutators | budget | timeout_ms | timeout_factor | workers | type_check | cache | dry_run_timeout_ms",
+				entry.key,
+				TEST_MUTATE_KEYS[:],
+			)
+		}
+	}
+}
+
+@(private = "file")
+_validate_test_fuzz :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "patterns":
+			if globs, ok := _validate_glob_array(cfg, &entry.value, non_empty = false); ok {
+				cfg.test.fuzz.patterns = globs
+			}
+
+		case "default_time_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_FUZZ_TIME_MS,
+				MAX_TEST_FUZZ_TIME_MS,
+				"test.fuzz.default_time_ms",
+				"int[100..3600000]",
+				"100..=3600000",
+				"test.fuzz.default_time_ms must be between 100 and 3600000 ms",
+			); ok {
+				cfg.test.fuzz.default_time_ms = v
+			}
+
+		case "default_runs":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_FUZZ_RUNS,
+				MAX_TEST_FUZZ_RUNS,
+				"test.fuzz.default_runs",
+				"int[0..10000000]",
+				"0..=10000000",
+				"test.fuzz.default_runs must be between 0 and 10000000",
+			); ok {
+				cfg.test.fuzz.default_runs = v
+			}
+
+		case "timeout_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_FUZZ_TIMEOUT_MS,
+				MAX_TEST_FUZZ_TIMEOUT_MS,
+				"test.fuzz.timeout_ms",
+				"int[50..60000]",
+				"50..=60000",
+				"test.fuzz.timeout_ms must be between 50 and 60000 ms",
+			); ok {
+				cfg.test.fuzz.timeout_ms = v
+			}
+
+		case "allow_throws":
+			if s, ok := _expect_fuzz_allow_throws(cfg, &entry.value); ok {
+				cfg.test.fuzz.allow_throws = s
+			}
+
+		case "loader":
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"test.fuzz.loader",
+				`"auto"|"native"|"tsx"|"esbuild"`,
+				TEST_FUZZ_LOADER_VALUES[:],
+			); ok {
+				cfg.test.fuzz.loader = Test_Fuzz_Loader(idx)
+			}
+
+		case "stub_assets":
+			if v, ok := _expect_bool(cfg, &entry.value, "test.fuzz.stub_assets"); ok {
+				cfg.test.fuzz.stub_assets = v
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"patterns | default_time_ms | default_runs | timeout_ms | allow_throws | loader | stub_assets",
+				entry.key,
+				TEST_FUZZ_KEYS[:],
+			)
+		}
+	}
+}
+
+@(private = "file")
+_validate_test_e2e :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "dir":
+			if dir, ok := _expect_e2e_dir(cfg, &entry.value); ok {
+				cfg.test.e2e.dir = dir
+			}
+
+		case "pattern":
+			if globs, ok := _validate_glob_array(cfg, &entry.value, non_empty = false); ok {
+				cfg.test.e2e.pattern = globs
+			}
+
+		case "url":
+			if u, ok := _expect_e2e_url(cfg, &entry.value); ok {
+				cfg.test.e2e.url = u
+			}
+
+		case "start_command":
+			if cmd, ok := _validate_non_empty_string_array(cfg, &entry.value, "test.e2e.start_command"); ok {
+				cfg.test.e2e.start_command = cmd
+			}
+
+		case "ready_path":
+			if rp, ok := _expect_e2e_ready_path(cfg, &entry.value); ok {
+				cfg.test.e2e.ready_path = rp
+			}
+
+		case "ready_timeout_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_E2E_READY_TIMEOUT_MS,
+				MAX_TEST_E2E_READY_TIMEOUT_MS,
+				"test.e2e.ready_timeout_ms",
+				"int[500..300000]",
+				"500..=300000",
+				"test.e2e.ready_timeout_ms must be between 500 and 300000 ms",
+			); ok {
+				cfg.test.e2e.ready_timeout_ms = v
+			}
+
+		case "reuse_existing_server":
+			if v, ok := _expect_bool(cfg, &entry.value, "test.e2e.reuse_existing_server"); ok {
+				cfg.test.e2e.reuse_existing_server = v
+			}
+
+		case "browser":
+			if b, ok := _expect_e2e_browser(cfg, &entry.value); ok {
+				cfg.test.e2e.browser = b
+			}
+
+		case "headless":
+			if v, ok := _expect_bool(cfg, &entry.value, "test.e2e.headless"); ok {
+				cfg.test.e2e.headless = v
+			}
+
+		case "no_sandbox":
+			if idx, ok := _expect_enum(
+				cfg,
+				&entry.value,
+				"test.e2e.no_sandbox",
+				`"auto"|"always"|"never"`,
+				TEST_E2E_NO_SANDBOX_VALUES[:],
+			); ok {
+				cfg.test.e2e.no_sandbox = Test_E2E_No_Sandbox(idx)
+			}
+
+		case "viewport":
+			if vp, ok := _expect_e2e_viewport(cfg, &entry.value); ok {
+				cfg.test.e2e.viewport = vp
+			}
+
+		case "testid_attr":
+			if attr, ok := _expect_e2e_testid_attr(cfg, &entry.value); ok {
+				cfg.test.e2e.testid_attr = attr
+			}
+
+		case "action_timeout_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_E2E_ACTION_TIMEOUT_MS,
+				MAX_TEST_E2E_ACTION_TIMEOUT_MS,
+				"test.e2e.action_timeout_ms",
+				"int[100..120000]",
+				"100..=120000",
+				"test.e2e.action_timeout_ms must be between 100 and 120000 ms",
+			); ok {
+				cfg.test.e2e.action_timeout_ms = v
+			}
+
+		case "expect_timeout_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_E2E_EXPECT_TIMEOUT_MS,
+				MAX_TEST_E2E_EXPECT_TIMEOUT_MS,
+				"test.e2e.expect_timeout_ms",
+				"int[100..120000]",
+				"100..=120000",
+				"test.e2e.expect_timeout_ms must be between 100 and 120000 ms",
+			); ok {
+				cfg.test.e2e.expect_timeout_ms = v
+			}
+
+		case "navigation_timeout_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_E2E_NAVIGATION_TIMEOUT_MS,
+				MAX_TEST_E2E_NAVIGATION_TIMEOUT_MS,
+				"test.e2e.navigation_timeout_ms",
+				"int[500..300000]",
+				"500..=300000",
+				"test.e2e.navigation_timeout_ms must be between 500 and 300000 ms",
+			); ok {
+				cfg.test.e2e.navigation_timeout_ms = v
+			}
+
+		case "launch_timeout_ms":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_E2E_LAUNCH_TIMEOUT_MS,
+				MAX_TEST_E2E_LAUNCH_TIMEOUT_MS,
+				"test.e2e.launch_timeout_ms",
+				"int[1000..120000]",
+				"1000..=120000",
+				"test.e2e.launch_timeout_ms must be between 1000 and 120000 ms",
+			); ok {
+				cfg.test.e2e.launch_timeout_ms = v
+			}
+
+		case "fail_on_console_error":
+			if v, ok := _expect_bool(cfg, &entry.value, "test.e2e.fail_on_console_error"); ok {
+				cfg.test.e2e.fail_on_console_error = v
+			}
+
+		case "fail_on_network_error":
+			if v, ok := _expect_bool(cfg, &entry.value, "test.e2e.fail_on_network_error"); ok {
+				cfg.test.e2e.fail_on_network_error = v
+			}
+
+		case "screenshot_on_failure":
+			if v, ok := _expect_bool(cfg, &entry.value, "test.e2e.screenshot_on_failure"); ok {
+				cfg.test.e2e.screenshot_on_failure = v
+			}
+
+		case "max_runs":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_E2E_MAX_RUNS,
+				MAX_TEST_E2E_MAX_RUNS,
+				"test.e2e.max_runs",
+				"int[1..500]",
+				"1..=500",
+				"test.e2e.max_runs must be between 1 and 500",
+			); ok {
+				cfg.test.e2e.max_runs = v
+			}
+
+		case "idle_timeout_s":
+			if v, ok := _expect_int_range(
+				cfg,
+				&entry.value,
+				MIN_TEST_E2E_IDLE_TIMEOUT_S,
+				MAX_TEST_E2E_IDLE_TIMEOUT_S,
+				"test.e2e.idle_timeout_s",
+				"int[30..86400]",
+				"30..=86400",
+				"test.e2e.idle_timeout_s must be between 30 and 86400 seconds",
+			); ok {
+				cfg.test.e2e.idle_timeout_s = v
+			}
+
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"dir | pattern | url | start_command | ready_path | ready_timeout_ms | reuse_existing_server | browser | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | screenshot_on_failure | max_runs | idle_timeout_s",
+				entry.key,
+				TEST_E2E_KEYS[:],
+			)
+		}
+	}
+}
+
+@(private = "file")
 _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 	items := root_entry.value.array
 	if len(items) == 0 {
@@ -970,6 +1586,17 @@ _validate_overrides :: proc(cfg: ^Config, root_entry: ^toml.Entry) {
 					"files | check | fmt | lint",
 					sub.key,
 					"section [map] is project-wide and cannot be overridden per file",
+				)
+
+			case "test":
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_INVALID_OVERRIDE,
+					sub.key_span,
+					"config.invalid_override",
+					"files | check | fmt | lint",
+					sub.key,
+					"section [test] is project-wide and cannot be overridden per file",
 				)
 
 			case "boundaries":
@@ -1898,6 +2525,768 @@ _expect_cache_dir :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
 	}
 
 	return string(buf[:pos]), true
+}
+
+// Validate a project-relative file path (used by test.setup_files).
+// Rejects: empty, NUL, absolute (/, \, C:), '..' traversal segments, bare '.', and trailing slash.
+// Returns normalized POSIX byte length and whether rewriting (stripping `./`, `//`, `\`) is required.
+@(private = "file", require_results)
+_validate_relative_file_path :: proc "contextless" (
+	path: string,
+) -> (
+	out_len: int,
+	needs_rewrite: bool,
+	ok: bool,
+	reason: string,
+) {
+	n := len(path)
+	if n == 0 {
+		return 0, false, false, "path must not be empty"
+	}
+	if _has_nul_byte(path) {
+		return 0, false, false, "NUL byte in path"
+	}
+	if path[0] == '/' || path[0] == '\\' {
+		return 0, false, false, "path must be relative, not absolute"
+	}
+	if n >= 2 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':' {
+		return 0, false, false, "path must be relative, not drive-qualified"
+	}
+	if path[n - 1] == '/' || path[n - 1] == '\\' {
+		return 0, false, false, "file path must not end with a directory separator"
+	}
+
+	seg_count := 0
+	seg_start := 0
+	for i := 0; i <= n; i += 1 {
+		if i < n && path[i] == '\\' {
+			needs_rewrite = true
+		}
+		if i == n || path[i] == '/' || path[i] == '\\' {
+			seg := path[seg_start:i]
+			seg_start = i + 1
+			if len(seg) == 0 || seg == "." {
+				needs_rewrite = true
+				continue
+			}
+			if seg == ".." {
+				return 0, false, false, "path must not contain '..' traversal segment"
+			}
+			if seg_count > 0 {
+				out_len += 1
+			}
+			out_len += len(seg)
+			seg_count += 1
+		}
+	}
+	if seg_count == 0 {
+		return 0, false, false, "path must point to a file, not '.'"
+	}
+	if out_len != n {
+		needs_rewrite = true
+	}
+	return out_len, needs_rewrite, true, ""
+}
+
+@(private = "file", require_results)
+_normalize_relative_file_path_arena :: proc(
+	cfg: ^Config,
+	raw: string,
+	out_len: int,
+	needs_rewrite: bool,
+) -> (
+	string,
+	bool,
+) {
+	if !needs_rewrite {
+		return raw, true
+	}
+	buf, alloc_err := arena.alloc_slice(&cfg.arena, u8, out_len)
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return "", false
+	}
+	pos := 0
+	seg_count := 0
+	seg_start := 0
+	n := len(raw)
+	for i := 0; i <= n; i += 1 {
+		if i == n || raw[i] == '/' || raw[i] == '\\' {
+			seg := raw[seg_start:i]
+			seg_start = i + 1
+			if len(seg) == 0 || seg == "." {
+				continue
+			}
+			if seg_count > 0 {
+				buf[pos] = '/'
+				pos += 1
+			}
+			copy(buf[pos:], seg)
+			pos += len(seg)
+			seg_count += 1
+		}
+	}
+	return string(buf[:pos]), true
+}
+
+@(private = "file", require_results)
+_validate_relative_file_path_array :: proc(
+	cfg: ^Config,
+	val: ^toml.Value,
+	field_label: string,
+) -> (
+	[]string,
+	bool,
+) {
+	if val.kind != .Array {
+		hint, _ := arena.alloc_concat(&cfg.arena, field_label, " must be an array of project-relative file paths")
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string[]",
+			_toml_kind_name(val.kind),
+			hint,
+		)
+		return nil, false
+	}
+
+	if len(val.array) == 0 {
+		return nil, true
+	}
+
+	out, alloc_err := arena.alloc_slice(&cfg.arena, string, len(val.array))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return nil, false
+	}
+
+	all_ok := true
+	valid_n := 0
+	for &elem in val.array {
+		if elem.kind != .String {
+			all_ok = false
+			hint, _ := arena.alloc_concat(&cfg.arena, field_label, " elements must be strings")
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_TYPE_MISMATCH,
+				elem.span,
+				"config.type_mismatch",
+				"string (relative path)",
+				_toml_kind_name(elem.kind),
+				hint,
+			)
+			continue
+		}
+		out_len, needs_rewrite, path_ok, reason := _validate_relative_file_path(elem.str_val)
+		if !path_ok {
+			all_ok = false
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_INVALID_PATH,
+				elem.span,
+				"config.invalid_path",
+				"project-relative file path",
+				elem.str_val,
+				reason,
+			)
+			continue
+		}
+		norm_path, norm_ok := _normalize_relative_file_path_arena(cfg, elem.str_val, out_len, needs_rewrite)
+		if !norm_ok {
+			return nil, false
+		}
+		out[valid_n] = norm_path
+		valid_n += 1
+	}
+
+	return out[:valid_n], all_ok
+}
+
+@(private = "file", require_results)
+_validate_mutators_array :: proc(cfg: ^Config, val: ^toml.Value) -> ([]string, bool) {
+	if val.kind != .Array {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string[]",
+			_toml_kind_name(val.kind),
+			"test.mutate.mutators must be a non-empty array of mutator group names",
+		)
+		return nil, false
+	}
+
+	if len(val.array) == 0 {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"non-empty string[]",
+			"[]",
+			"test.mutate.mutators must contain at least one mutator group",
+		)
+		return nil, false
+	}
+
+	out, alloc_err := arena.alloc_slice(&cfg.arena, string, len(val.array))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return nil, false
+	}
+
+	MUTATOR_EXPECTED :: `"all"|"arithmetic"|"equality"|"logical"|"conditional"|"boolean"|"block"|"string"|"array"|"object"|"optional_chain"|"method_expr"|"assignment"|"update"|"regex"`
+	ALL_MUTATOR_BITS :: u32((1 << 14) - 1)
+	all_ok := true
+	valid_n := 0
+	selected_bits: u32 = 0
+	initialized := false
+	for &elem in val.array {
+		if elem.kind != .String {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_TYPE_MISMATCH,
+				elem.span,
+				"config.type_mismatch",
+				MUTATOR_EXPECTED,
+				_toml_kind_name(elem.kind),
+				"test.mutate.mutators elements must be mutator group names (optional leading '!' to exclude)",
+			)
+			all_ok = false
+			continue
+		}
+
+		raw := elem.str_val
+		if len(raw) > 0 && raw[0] == '!' {
+			inner := raw[1:]
+			if len(inner) == 0 {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+					elem.span,
+					"config.value_out_of_range",
+					MUTATOR_EXPECTED,
+					raw,
+					"negated mutator must specify a family name after '!' (e.g. '!block')",
+				)
+				all_ok = false
+				continue
+			}
+			if inner == "all" {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+					elem.span,
+					"config.value_out_of_range",
+					MUTATOR_EXPECTED,
+					raw,
+					"'!all' is not allowed; exclude individual mutator families (e.g. '!block')",
+				)
+				all_ok = false
+				continue
+			}
+
+			fam_idx := -1
+			for cand, i in TEST_MUTATOR_GROUP_VALUES[1:] {
+				if inner == cand {
+					fam_idx = i
+					break
+				}
+			}
+			if fam_idx < 0 {
+				d := diag.Diagnostic{
+					span      = elem.span,
+					source_id = CONFIG_SOURCE_ID,
+					code      = DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+					severity  = .Error,
+					tag       = "config.value_out_of_range",
+					expected  = MUTATOR_EXPECTED,
+					found     = raw,
+				}
+				if suggestion, sok := _closest_key(inner, TEST_MUTATOR_GROUP_VALUES[1:]); sok {
+					quoted, _ := arena.alloc_concat(&cfg.arena, `"!`, suggestion, `"`)
+					hint, _ := arena.alloc_concat(&cfg.arena, "Did you mean ", quoted, "?")
+					d.hint = hint
+					diag.diag_set_fix(&d, diag.Fix_Edit{
+						span        = elem.span,
+						replacement = quoted,
+					}, .Suggestion)
+				} else {
+					d.hint = "negated mutator must reference one of the 14 mutator families (e.g. '!block')"
+				}
+				diag.bag_push(&cfg.diags, d)
+				all_ok = false
+				continue
+			}
+
+			if !initialized {
+				selected_bits = ALL_MUTATOR_BITS
+				initialized = true
+			}
+			selected_bits &~= u32(1) << u32(fam_idx)
+			out[valid_n] = raw
+			valid_n += 1
+			continue
+		}
+
+		idx, ok := _expect_enum(
+			cfg,
+			&elem,
+			"test.mutate.mutators",
+			MUTATOR_EXPECTED,
+			TEST_MUTATOR_GROUP_VALUES[:],
+		)
+		if !ok {
+			all_ok = false
+			continue
+		}
+		if idx == 0 {
+			selected_bits = ALL_MUTATOR_BITS
+		} else {
+			selected_bits |= u32(1) << u32(idx - 1)
+		}
+		initialized = true
+		out[valid_n] = raw
+		valid_n += 1
+	}
+
+	if all_ok && selected_bits == 0 {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"non-empty resolved mutator set",
+			"empty",
+			"test.mutate.mutators excludes all selected mutator families; keep at least one active family",
+		)
+		return nil, false
+	}
+
+	return out[:valid_n], all_ok
+}
+
+@(private = "file", require_results)
+_is_js_ident_start :: #force_inline proc "contextless" (c: u8) -> bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$'
+}
+
+@(private = "file", require_results)
+_is_js_ident_cont :: #force_inline proc "contextless" (c: u8) -> bool {
+	return _is_js_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+@(private = "file", require_results)
+_validate_fuzz_allow_throws :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 || _has_nul_byte(s) {
+		return false
+	}
+	if s == "custom" || s == "none" || s == "error" || s == "all" {
+		return true
+	}
+
+	n := len(s)
+	seg_start := 0
+	seg_count := 0
+	for i := 0; i <= n; i += 1 {
+		if i == n || s[i] == ',' {
+			a := seg_start
+			b := i
+			for a < b && (s[a] == ' ' || s[a] == '\t') {
+				a += 1
+			}
+			for b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') {
+				b -= 1
+			}
+			if a >= b {
+				return false
+			}
+			if !_is_js_ident_start(s[a]) {
+				return false
+			}
+			for k := a + 1; k < b; k += 1 {
+				if !_is_js_ident_cont(s[k]) {
+					return false
+				}
+			}
+			seg_count += 1
+			seg_start = i + 1
+		}
+	}
+	return seg_count > 0
+}
+
+@(private = "file", require_results)
+_expect_fuzz_allow_throws :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			`string ("custom"|"none"|"error"|"all" or CSV error classes)`,
+			_toml_kind_name(val.kind),
+			`test.fuzz.allow_throws must be "custom", "none", "error", "all", or comma-separated error class names`,
+		)
+		return "", false
+	}
+	if !_validate_fuzz_allow_throws(val.str_val) {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			`"custom"|"none"|"error"|"all" or CSV error class names`,
+			val.str_val,
+			`test.fuzz.allow_throws must be non-empty ("custom", "none", "error", "all", or comma-separated Error class identifiers)`,
+		)
+		return "", false
+	}
+	return val.str_val, true
+}
+
+@(private = "file", require_results)
+_expect_e2e_dir :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string (relative directory path)",
+			_toml_kind_name(val.kind),
+			"test.e2e.dir must be a project-relative directory path",
+		)
+		return "", false
+	}
+
+	raw := val.str_val
+	n := len(raw)
+	if n == 0 {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_PATH,
+			val.span,
+			"config.invalid_path",
+			"project-relative directory path",
+			raw,
+			"test.e2e.dir must not be empty",
+		)
+		return "", false
+	}
+	if _has_nul_byte(raw) {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_PATH,
+			val.span,
+			"config.invalid_path",
+			"project-relative directory path",
+			raw,
+			"NUL byte in test.e2e.dir",
+		)
+		return "", false
+	}
+	if raw[0] == '/' || raw[0] == '\\' {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_PATH,
+			val.span,
+			"config.invalid_path",
+			"project-relative directory path",
+			raw,
+			"test.e2e.dir must be relative, not absolute",
+		)
+		return "", false
+	}
+	if n >= 2 && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':' {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_PATH,
+			val.span,
+			"config.invalid_path",
+			"project-relative directory path",
+			raw,
+			"test.e2e.dir must be relative, not drive-qualified",
+		)
+		return "", false
+	}
+
+	seg_start := 0
+	for i := 0; i <= n; i += 1 {
+		if i == n || raw[i] == '/' || raw[i] == '\\' {
+			seg := raw[seg_start:i]
+			seg_start = i + 1
+			if seg == ".." {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_INVALID_PATH,
+					val.span,
+					"config.invalid_path",
+					"project-relative directory path",
+					raw,
+					"test.e2e.dir must not contain '..' traversal segment",
+				)
+				return "", false
+			}
+		}
+	}
+
+	return raw, true
+}
+
+@(private = "file", require_results)
+_expect_e2e_url :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"http(s):// URL string",
+			_toml_kind_name(val.kind),
+			"test.e2e.url must be an http:// or https:// URL",
+		)
+		return "", false
+	}
+
+	s := val.str_val
+	host_start := 0
+	if len(s) >= 7 && s[:7] == "http://" {
+		host_start = 7
+	} else if len(s) >= 8 && s[:8] == "https://" {
+		host_start = 8
+	}
+
+	valid := host_start > 0 && host_start < len(s)
+	if valid {
+		first := s[host_start]
+		if first == '/' || first == ':' || first == '?' || first == '#' {
+			valid = false
+		}
+	}
+	if valid {
+		for i in 0 ..< len(s) {
+			c := s[i]
+			if c <= 0x20 || c == 0x7F {
+				valid = false
+				break
+			}
+		}
+	}
+
+	if !valid {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"http:// or https:// URL",
+			s,
+			`test.e2e.url must be a valid http:// or https:// URL (e.g. "http://127.0.0.1:5173")`,
+		)
+		return "", false
+	}
+	return s, true
+}
+
+@(private = "file", require_results)
+_expect_e2e_ready_path :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			`string starting with "/"`,
+			_toml_kind_name(val.kind),
+			`test.e2e.ready_path must be a URL path starting with "/"`,
+		)
+		return "", false
+	}
+
+	s := val.str_val
+	valid := len(s) > 0 && s[0] == '/' && !(len(s) >= 2 && s[1] == '/')
+	if valid {
+		for i in 0 ..< len(s) {
+			c := s[i]
+			if c <= 0x20 || c == 0x7F {
+				valid = false
+				break
+			}
+		}
+	}
+
+	if !valid {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			`path starting with "/"`,
+			s,
+			`test.e2e.ready_path must start with a single "/" (not "//") and contain no whitespace or control characters`,
+		)
+		return "", false
+	}
+	return s, true
+}
+
+@(private = "file", require_results)
+_expect_e2e_browser :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			`string (binary path or "" for auto)`,
+			_toml_kind_name(val.kind),
+			`test.e2e.browser must be a browser executable path or "" for auto-detect`,
+		)
+		return "", false
+	}
+	if _has_nul_byte(val.str_val) {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_PATH,
+			val.span,
+			"config.invalid_path",
+			"path without NUL",
+			val.str_val,
+			"NUL byte in test.e2e.browser",
+		)
+		return "", false
+	}
+	return val.str_val, true
+}
+
+@(private = "file", require_results)
+_parse_viewport_dim :: proc "contextless" (s: string) -> (val: int, ok: bool) {
+	if len(s) == 0 || len(s) > 5 || s[0] == '0' {
+		return 0, false
+	}
+	v := 0
+	for i in 0 ..< len(s) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v * 10 + int(c - '0')
+	}
+	if v < 1 || v > 16384 {
+		return 0, false
+	}
+	return v, true
+}
+
+@(private = "file", require_results)
+_validate_viewport_spec :: proc "contextless" (s: string) -> bool {
+	for preset in TEST_E2E_VIEWPORT_PRESETS {
+		if s == preset {
+			return true
+		}
+	}
+	x_pos := -1
+	for i in 0 ..< len(s) {
+		if s[i] == 'x' {
+			if x_pos >= 0 {
+				return false
+			}
+			x_pos = i
+		}
+	}
+	if x_pos <= 0 || x_pos + 1 >= len(s) {
+		return false
+	}
+	_, w_ok := _parse_viewport_dim(s[:x_pos])
+	_, h_ok := _parse_viewport_dim(s[x_pos + 1:])
+	return w_ok && h_ok
+}
+
+@(private = "file", require_results)
+_expect_e2e_viewport :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	VIEWPORT_EXPECTED :: `"desktop"|"laptop"|"tablet"|"mobile"|"<W>x<H>"`
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			VIEWPORT_EXPECTED,
+			_toml_kind_name(val.kind),
+			`test.e2e.viewport must be a preset ("desktop", "laptop", "tablet", "mobile") or "<W>x<H>" (e.g. "1280x720")`,
+		)
+		return "", false
+	}
+	if _validate_viewport_spec(val.str_val) {
+		return val.str_val, true
+	}
+
+	d := diag.Diagnostic{
+		span      = val.span,
+		source_id = CONFIG_SOURCE_ID,
+		code      = DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+		severity  = .Error,
+		tag       = "config.value_out_of_range",
+		expected  = VIEWPORT_EXPECTED,
+		found     = val.str_val,
+	}
+	if suggestion, ok := _closest_key(val.str_val, TEST_E2E_VIEWPORT_PRESETS[:]); ok {
+		quoted, _ := arena.alloc_concat(&cfg.arena, `"`, suggestion, `"`)
+		hint, _ := arena.alloc_concat(&cfg.arena, "Did you mean ", quoted, "?")
+		d.hint = hint
+		diag.diag_set_fix(&d, diag.Fix_Edit{
+			span        = val.span,
+			replacement = quoted,
+		}, .Suggestion)
+	} else {
+		d.hint = `test.e2e.viewport must be "desktop", "laptop", "tablet", "mobile", or "<W>x<H>" (1..=16384)`
+	}
+	diag.bag_push(&cfg.diags, d)
+	return "", false
+}
+
+@(private = "file", require_results)
+_expect_e2e_testid_attr :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"non-empty HTML attribute string",
+			_toml_kind_name(val.kind),
+			`test.e2e.testid_attr must be a non-empty HTML attribute name (e.g. "data-testid")`,
+		)
+		return "", false
+	}
+	s := val.str_val
+	valid := len(s) > 0
+	if valid {
+		for i in 0 ..< len(s) {
+			c := s[i]
+			if c <= 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '<' || c == '>' || c == '=' || c == '"' || c == '\'' || c == '[' || c == ']' {
+				valid = false
+				break
+			}
+		}
+	}
+	if !valid {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			val.span,
+			"config.value_out_of_range",
+			"non-empty HTML attribute name",
+			s,
+			`test.e2e.testid_attr must be a non-empty HTML attribute name without spaces, quotes, brackets, slashes, '<', '>', or '='`,
+		)
+		return "", false
+	}
+	return s, true
 }
 
 // --- Value & Glob Helpers ---
