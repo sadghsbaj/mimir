@@ -52,32 +52,24 @@ _cmd_init :: proc(
 		}
 		tpl_path = resolved
 		tpl_owned = owned
-	} else {
-		def_path, found := config.default_template_path(allocator)
-		if !found {
-			_write_err_line(
-				io_ctx.stderr,
-				"error: cannot resolve default template path (XDG_CONFIG_HOME and HOME unset); run 'make install' or pass '--template <path>'",
-			)
-			return .Usage_Or_Config
-		}
-		tpl_path = def_path
-		tpl_owned = true
 	}
 	defer if tpl_owned {
 		delete(tpl_path, allocator)
 	}
 
 	target_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	res := config.init_project(target_dir, tpl_path, force, allocator)
+	res := config.init_project_resolved(target_dir, tpl_path, force, allocator)
 	defer config.init_result_destroy(&res)
+
+	err_label := res.template_path if len(res.template_path) > 0 else tpl_path
 
 	switch res.status {
 	case .Ok:
 		if !_init_mimir_subdirs_and_order_templates(res.mimir_dir, force, io_ctx, allocator) {
 			return .IO_Error
 		}
-		if _write_str(io_ctx.stdout, "ok: initialized mimir.toml and .mimir/\n") != .None {
+		msg := "ok: initialized mimir.toml and .mimir/ (source: embedded)\n" if res.template_path == "<embedded:templates/mimir.toml>" else "ok: initialized mimir.toml and .mimir/\n"
+		if _write_str(io_ctx.stdout, msg) != .None {
 			return .IO_Error
 		}
 		return .Ok
@@ -86,13 +78,13 @@ _cmd_init :: proc(
 		_write_err_line(
 			io_ctx.stderr,
 			"error: template not found at '",
-			tpl_path,
+			err_label,
 			"'; run 'make install' or pass '--template <path>'",
 		)
 		return .Usage_Or_Config
 
 	case .Template_Invalid:
-		_write_err_line(io_ctx.stderr, "error: template '", tpl_path, "' failed strict validation:")
+		_write_err_line(io_ctx.stderr, "error: template '", err_label, "' failed strict validation:")
 		if len(res.template_cfg.diags.items) > 0 {
 			_ = diag.format_bag_compact(io_ctx.stderr, &res.template_cfg.diags, &res.template_cfg.sf)
 		}

@@ -35,7 +35,7 @@ description: >-
 
 | Command | Summary |
 |---|---|
-| `mimir init [--force] [--template <path>]` | Validate template, write SHA-256 stamped `./mimir.toml`, create `.mimir/{plugins,fmt,lint}/` + stamped `.mimir/fmt/{css,import}-order.toml`. |
+| `mimir init [--force] [--template <path>]` | Validate template (`--template` -> `~/.config/mimir/mimir.toml` -> embedded default), write SHA-256 stamped `./mimir.toml`, create `.mimir/{plugins,fmt,lint}/` + stamped `.mimir/fmt/{css,import}-order.toml`. |
 | `mimir config <status\|diff\|sync> [flags]` | Inspect template sync status (`status`), 4-category structural diff (`diff`), or safely upgrade/additively `--merge`/`--reset` `mimir.toml` (`sync`). |
 | `mimir validate [--config <path>] [--json]` | Strictly validate `mimir.toml` and linked order files (never walks workspace or loads TS libs). |
 | `mimir schema [section]` | Print strict `mimir.toml` schema (`workspace`, `check`, `fmt`, `lint`, `lint.complexity`, `map`, `test`, `test.mutate`, `test.fuzz`, `test.e2e`, `test.e2e.chaos`, `overrides`, `boundaries`, or omit for all). |

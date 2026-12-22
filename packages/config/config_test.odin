@@ -5535,3 +5535,88 @@ cognitive_warn = 40
 	testing.expect_value(t, st_ok, Load_Status.Ok)
 	testing.expect_value(t, cfg_ok.diags.error_count, u32(0))
 }
+
+@(test)
+test_init_project_resolved_embedded_and_central_precedence :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cfg-init-resolved-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Missing central template -> falls back cleanly to embedded templates/mimir.toml.
+	proj_emb, _ := os.join_path({tmp_root, "proj_emb"}, alloc)
+	defer delete(proj_emb, alloc)
+	testing.expect_value(t, os.make_directory(proj_emb), nil)
+	missing_central, _ := os.join_path({tmp_root, "no-such-xdg", "mimir.toml"}, alloc)
+	defer delete(missing_central, alloc)
+	{
+		r := _init_project_resolved_with_central(proj_emb, "", missing_central, false, alloc)
+		defer init_result_destroy(&r)
+		testing.expect_value(t, r.status, Init_Status.Ok)
+		testing.expect_value(t, r.template_path, "<embedded:templates/mimir.toml>")
+
+		written, werr := os.read_entire_file(r.config_path, alloc)
+		testing.expect_value(t, werr, nil)
+		defer delete(written, alloc)
+		_, body, has_hdr := strip_managed_template_header(string(written))
+		testing.expect(t, has_hdr)
+		testing.expect_value(t, body, default_mimir_config_template())
+		testing.expect_value(t, inspect_managed_template(string(written), default_mimir_config_template()), Managed_Template_Status.Up_To_Date)
+	}
+
+	// 2. Existing valid central user template takes precedence over embedded fallback.
+	proj_central, _ := os.join_path({tmp_root, "proj_central"}, alloc)
+	defer delete(proj_central, alloc)
+	testing.expect_value(t, os.make_directory(proj_central), nil)
+	central_valid, _ := os.join_path({tmp_root, "central_valid.toml"}, alloc)
+	defer delete(central_valid, alloc)
+	custom_central := "# user central override\n[workspace]\ninclude = [\"app/**\"]\nignore = [\".git/**\"]\nrespect_gitignore = true\nthreads = 4\n"
+	testing.expect_value(t, os.write_entire_file(central_valid, custom_central), nil)
+	{
+		r := _init_project_resolved_with_central(proj_central, "", central_valid, false, alloc)
+		defer init_result_destroy(&r)
+		testing.expect_value(t, r.status, Init_Status.Ok)
+		testing.expect_value(t, r.template_path, central_valid)
+
+		written, werr := os.read_entire_file(r.config_path, alloc)
+		testing.expect_value(t, werr, nil)
+		defer delete(written, alloc)
+		_, body, has_hdr := strip_managed_template_header(string(written))
+		testing.expect(t, has_hdr)
+		testing.expect_value(t, body, custom_central)
+	}
+
+	// 3. Existing INVALID central user template fails fast (MUST NOT silently fall back to embedded!).
+	proj_bad, _ := os.join_path({tmp_root, "proj_bad"}, alloc)
+	defer delete(proj_bad, alloc)
+	testing.expect_value(t, os.make_directory(proj_bad), nil)
+	central_invalid, _ := os.join_path({tmp_root, "central_invalid.toml"}, alloc)
+	defer delete(central_invalid, alloc)
+	testing.expect_value(t, os.write_entire_file(central_invalid, "[workspace]\nbogus_key = 1\n"), nil)
+	{
+		r := _init_project_resolved_with_central(proj_bad, "", central_invalid, false, alloc)
+		defer init_result_destroy(&r)
+		testing.expect_value(t, r.status, Init_Status.Template_Invalid)
+		testing.expect_value(t, r.template_path, central_invalid)
+		testing.expect(t, !os.exists(r.config_path), "invalid central template must not write mimir.toml")
+	}
+
+	// 4. Explicit --template overrides both central and embedded.
+	proj_exp, _ := os.join_path({tmp_root, "proj_exp"}, alloc)
+	defer delete(proj_exp, alloc)
+	testing.expect_value(t, os.make_directory(proj_exp), nil)
+	explicit_tpl, _ := os.join_path({tmp_root, "explicit.toml"}, alloc)
+	defer delete(explicit_tpl, alloc)
+	explicit_body := "# explicit\n[workspace]\ninclude = [\"lib/**\"]\nignore = []\nrespect_gitignore = true\nthreads = 1\n"
+	testing.expect_value(t, os.write_entire_file(explicit_tpl, explicit_body), nil)
+	{
+		r := _init_project_resolved_with_central(proj_exp, explicit_tpl, central_valid, false, alloc)
+		defer init_result_destroy(&r)
+		testing.expect_value(t, r.status, Init_Status.Ok)
+		testing.expect_value(t, r.template_path, explicit_tpl)
+	}
+}

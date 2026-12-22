@@ -306,9 +306,10 @@ warnings_as_errors = false
 ## 5. Central Template & `mimir init` Contract
 
 - **Template lookup order:**
-  1. Explicit `--template <path>` (resolved relative to `cwd` if relative).
-  2. `$XDG_CONFIG_HOME/mimir/mimir.toml` (if `XDG_CONFIG_HOME` is set and non-empty).
-  3. `$HOME/.config/mimir/mimir.toml` (if `HOME` is set and non-empty).
+  1. Explicit `--template <path>` (resolved relative to `cwd` if relative; fail-fast if missing or invalid).
+  2. `$XDG_CONFIG_HOME/mimir/mimir.toml` (if `XDG_CONFIG_HOME` is set and non-empty and the file exists; fail-fast if invalid).
+  3. `$HOME/.config/mimir/mimir.toml` (if `HOME` is set and non-empty and the file exists; fail-fast if invalid).
+  4. Compile-time embedded canonical `templates/mimir.toml` fallback (standalone zero-setup mode; prints `(source: embedded)`).
 - **Pre-copy validation:** Template bytes are parsed and strictly validated **before** writing anything. An invalid template exits `2` with diagnostics on `stderr` and creates neither `mimir.toml` nor `.mimir/`.
 - **Overwrite guard:** Refuses to overwrite an existing `./mimir.toml` unless `--force` is passed (exit `2`). Existing `.mimir/fmt/*.toml` files are also preserved unless `--force` is passed.
 - **Artifacts created:**

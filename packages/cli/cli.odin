@@ -261,7 +261,8 @@ REGISTERED_COMMANDS := [16]Command_Meta{
 		name    = "init",
 		summary = "Initialize mimir.toml from template and create .mimir/",
 		usage   = "mimir init [--force] [--template <path>]",
-		details = "flags:\n" +
+		details = "template resolution: --template <path> -> ~/.config/mimir/mimir.toml -> embedded default\n" +
+			"flags:\n" +
 			"  --force            Overwrite existing mimir.toml\n" +
 			"  --template <path>  Explicit template mimir.toml path\n" +
 			"  -h, --help         Show help\n",

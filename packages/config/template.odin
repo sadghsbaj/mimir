@@ -314,6 +314,220 @@ default_template_path :: proc(allocator: mem.Allocator = context.allocator) -> (
 	return "", false
 }
 
+// Initialize a Mimir project in target_dir from raw template bytes (already loaded or embedded),
+// validating strictly, writing stamped `<target_dir>/mimir.toml`, and creating `<target_dir>/.mimir`
+// (with NO .gitignore inside). Caller must destroy returned Init_Result via init_result_destroy.
+@(require_results)
+init_project_from_bytes :: proc(
+	target_dir: string,
+	template_label: string,
+	raw: []u8,
+	force: bool = false,
+	allocator: mem.Allocator = context.allocator,
+) -> Init_Result {
+	res: Init_Result
+	res.allocator = allocator
+
+	dir := target_dir if len(target_dir) > 0 else "."
+
+	if len(template_label) > 0 {
+		if cloned_tpl, err := strings.clone(template_label, allocator); err == .None {
+			res.template_path = cloned_tpl
+		} else {
+			res.status = .IO_Error
+			return res
+		}
+	}
+
+	cfg_path, cfg_join_err := os.join_path({dir, CONFIG_FILENAME}, allocator)
+	if cfg_join_err != .None {
+		res.status = .IO_Error
+		return res
+	}
+	res.config_path = cfg_path
+
+	mimir_dir, dir_join_err := os.join_path({dir, MIMIR_DIRNAME}, allocator)
+	if dir_join_err != .None {
+		res.status = .IO_Error
+		return res
+	}
+	res.mimir_dir = mimir_dir
+
+	if len(raw) > MAX_CONFIG_FILE_BYTES {
+		res.template_cfg = _make_load_error_config(
+			allocator,
+			DIAG_X_CFG_TOO_LARGE,
+			"config.too_large",
+			"<= 1048576 bytes",
+			"file too large",
+			"template mimir.toml exceeds 1 MiB size limit",
+		)
+		res.status = .Template_Invalid
+		return res
+	}
+
+	// 1. Strictly validate template bytes before touching target_dir.
+	tpl_cfg, load_status := parse_and_validate_bytes(template_label, raw, allocator)
+	res.template_cfg = tpl_cfg
+	if load_status != .Ok || !res.template_cfg.valid {
+		res.status = .Template_Invalid
+		return res
+	}
+
+	// 2. Refuse to overwrite an existing mimir.toml unless force == true.
+	if os.exists(res.config_path) && !force {
+		stored_path := res.config_path
+		if cloned, err := arena.alloc_string(&res.template_cfg.arena, res.config_path); err == nil {
+			stored_path = cloned
+		}
+		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
+			span      = sp.SPAN_EMPTY,
+			source_id = CONFIG_SOURCE_ID,
+			code      = DIAG_X_CFG_ALREADY_EXISTS,
+			severity  = .Error,
+			flags     = {.Fatal},
+			tag       = "config.already_exists",
+			expected  = "no existing mimir.toml",
+			found     = stored_path,
+			hint      = "pass '--force' to overwrite existing mimir.toml",
+		})
+		res.status = .Config_Already_Exists
+		return res
+	}
+
+	if !os.is_directory(dir) {
+		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
+			span      = sp.SPAN_EMPTY,
+			source_id = CONFIG_SOURCE_ID,
+			code      = DIAG_X_CFG_IO_ERROR,
+			severity  = .Error,
+			flags     = {.Fatal},
+			tag       = "config.io_error",
+			expected  = "existing target directory",
+			found     = "missing or not a directory",
+			hint      = "target directory must exist before running mimir init",
+		})
+		res.status = .IO_Error
+		return res
+	}
+
+	// 3. Stamp template with managed SHA-256 header (idempotent) and write to <target_dir>/mimir.toml.
+	stamped, stamp_err := stamp_managed_template(string(raw), allocator)
+	if stamp_err != .None {
+		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
+			span      = sp.SPAN_EMPTY,
+			source_id = CONFIG_SOURCE_ID,
+			code      = diag.DIAG_X_ENGINE_OOM,
+			severity  = .Error,
+			flags     = {.Fatal},
+			tag       = "config.oom",
+			expected  = "stamped mimir.toml",
+			found     = "out of memory",
+			hint      = "failed to allocate stamped mimir.toml buffer",
+		})
+		res.status = .IO_Error
+		return res
+	}
+	defer delete(stamped, allocator)
+
+	if write_err := os.write_entire_file(res.config_path, stamped); write_err != nil {
+		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
+			span      = sp.SPAN_EMPTY,
+			source_id = CONFIG_SOURCE_ID,
+			code      = DIAG_X_CFG_IO_ERROR,
+			severity  = .Error,
+			flags     = {.Fatal},
+			tag       = "config.io_error",
+			expected  = "writable mimir.toml",
+			found     = os.error_string(write_err),
+			hint      = "failed to write mimir.toml",
+		})
+		res.status = .IO_Error
+		return res
+	}
+
+	// 4. Create version-controlled <target_dir>/.mimir directory (with NO .gitignore inside).
+	if !os.exists(res.mimir_dir) {
+		if mkdir_err := os.make_directory(res.mimir_dir); mkdir_err != nil && mkdir_err != .Exist {
+			diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
+				span      = sp.SPAN_EMPTY,
+				source_id = CONFIG_SOURCE_ID,
+				code      = DIAG_X_CFG_IO_ERROR,
+				severity  = .Error,
+				flags     = {.Fatal},
+				tag       = "config.io_error",
+				expected  = "writable .mimir directory",
+				found     = os.error_string(mkdir_err),
+				hint      = "failed to create .mimir directory",
+			})
+			res.status = .IO_Error
+			return res
+		}
+	} else if !os.is_directory(res.mimir_dir) {
+		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
+			span      = sp.SPAN_EMPTY,
+			source_id = CONFIG_SOURCE_ID,
+			code      = DIAG_X_CFG_IO_ERROR,
+			severity  = .Error,
+			flags     = {.Fatal},
+			tag       = "config.io_error",
+			expected  = ".mimir directory",
+			found     = "non-directory file",
+			hint      = ".mimir exists and is not a directory",
+		})
+		res.status = .IO_Error
+		return res
+	}
+
+	res.status = .Ok
+	return res
+}
+
+@(private = "package", require_results)
+_init_project_resolved_with_central :: proc(
+	target_dir: string,
+	explicit_template_path: string,
+	central_path: string,
+	force: bool,
+	allocator: mem.Allocator,
+) -> Init_Result {
+	if len(explicit_template_path) > 0 {
+		return init_project(target_dir, explicit_template_path, force, allocator)
+	}
+	if len(central_path) > 0 && os.exists(central_path) {
+		return init_project(target_dir, central_path, force, allocator)
+	}
+	emb := default_mimir_config_template()
+	return init_project_from_bytes(
+		target_dir,
+		"<embedded:templates/mimir.toml>",
+		transmute([]u8)emb,
+		force,
+		allocator,
+	)
+}
+
+// Initialize a Mimir project in target_dir using 3-tier template resolution:
+//   1. explicit_template_path != "" -> read & validate that exact file (fail-fast if missing/invalid).
+//   2. $XDG_CONFIG_HOME/mimir/mimir.toml or $HOME/.config/mimir/mimir.toml if present on disk (fail-fast if invalid).
+//   3. Compile-time embedded default templates/mimir.toml fallback (standalone zero-setup mode).
+@(require_results)
+init_project_resolved :: proc(
+	target_dir: string,
+	explicit_template_path: string = "",
+	force: bool = false,
+	allocator: mem.Allocator = context.allocator,
+) -> Init_Result {
+	if len(explicit_template_path) > 0 {
+		return init_project(target_dir, explicit_template_path, force, allocator)
+	}
+	central_path, has_central := default_template_path(allocator)
+	defer if has_central {
+		delete(central_path, allocator)
+	}
+	return _init_project_resolved_with_central(target_dir, "", central_path if has_central else "", force, allocator)
+}
+
 // Initialize a Mimir project in target_dir by validating template_path and writing it stamped
 // with `# mimir-template-sha256: <hex>` to <target_dir>/mimir.toml, then creating <target_dir>/.mimir
 // (with NO .gitignore inside). Caller must destroy the returned Init_Result via init_result_destroy.
@@ -446,121 +660,8 @@ init_project :: proc(
 	}
 	defer delete(raw, allocator)
 
-	// 2. Strictly validate template bytes before touching target_dir.
-	tpl_cfg, load_status := parse_and_validate_bytes(template_path, raw, allocator)
-	res.template_cfg = tpl_cfg
-	if load_status != .Ok || !res.template_cfg.valid {
-		res.status = .Template_Invalid
-		return res
-	}
-
-	// 3. Refuse to overwrite an existing mimir.toml unless force == true.
-	if os.exists(res.config_path) && !force {
-		stored_path := res.config_path
-		if cloned, err := arena.alloc_string(&res.template_cfg.arena, res.config_path); err == nil {
-			stored_path = cloned
-		}
-		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
-			span      = sp.SPAN_EMPTY,
-			source_id = CONFIG_SOURCE_ID,
-			code      = DIAG_X_CFG_ALREADY_EXISTS,
-			severity  = .Error,
-			flags     = {.Fatal},
-			tag       = "config.already_exists",
-			expected  = "no existing mimir.toml",
-			found     = stored_path,
-			hint      = "pass '--force' to overwrite existing mimir.toml",
-		})
-		res.status = .Config_Already_Exists
-		return res
-	}
-
-	if !os.is_directory(dir) {
-		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
-			span      = sp.SPAN_EMPTY,
-			source_id = CONFIG_SOURCE_ID,
-			code      = DIAG_X_CFG_IO_ERROR,
-			severity  = .Error,
-			flags     = {.Fatal},
-			tag       = "config.io_error",
-			expected  = "existing target directory",
-			found     = "missing or not a directory",
-			hint      = "target directory must exist before running mimir init",
-		})
-		res.status = .IO_Error
-		return res
-	}
-
-	// 4. Stamp template with managed SHA-256 header (idempotent) and write to <target_dir>/mimir.toml.
-	stamped, stamp_err := stamp_managed_template(string(raw), allocator)
-	if stamp_err != .None {
-		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
-			span      = sp.SPAN_EMPTY,
-			source_id = CONFIG_SOURCE_ID,
-			code      = diag.DIAG_X_ENGINE_OOM,
-			severity  = .Error,
-			flags     = {.Fatal},
-			tag       = "config.oom",
-			expected  = "stamped mimir.toml",
-			found     = "out of memory",
-			hint      = "failed to allocate stamped mimir.toml buffer",
-		})
-		res.status = .IO_Error
-		return res
-	}
-	defer delete(stamped, allocator)
-
-	if write_err := os.write_entire_file(res.config_path, stamped); write_err != nil {
-		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
-			span      = sp.SPAN_EMPTY,
-			source_id = CONFIG_SOURCE_ID,
-			code      = DIAG_X_CFG_IO_ERROR,
-			severity  = .Error,
-			flags     = {.Fatal},
-			tag       = "config.io_error",
-			expected  = "writable mimir.toml",
-			found     = os.error_string(write_err),
-			hint      = "failed to write mimir.toml",
-		})
-		res.status = .IO_Error
-		return res
-	}
-
-	// 5. Create version-controlled <target_dir>/.mimir directory (with NO .gitignore inside).
-	if !os.exists(res.mimir_dir) {
-		if mkdir_err := os.make_directory(res.mimir_dir); mkdir_err != nil && mkdir_err != .Exist {
-			diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
-				span      = sp.SPAN_EMPTY,
-				source_id = CONFIG_SOURCE_ID,
-				code      = DIAG_X_CFG_IO_ERROR,
-				severity  = .Error,
-				flags     = {.Fatal},
-				tag       = "config.io_error",
-				expected  = "writable .mimir directory",
-				found     = os.error_string(mkdir_err),
-				hint      = "failed to create .mimir directory",
-			})
-			res.status = .IO_Error
-			return res
-		}
-	} else if !os.is_directory(res.mimir_dir) {
-		diag.bag_push(&res.template_cfg.diags, diag.Diagnostic{
-			span      = sp.SPAN_EMPTY,
-			source_id = CONFIG_SOURCE_ID,
-			code      = DIAG_X_CFG_IO_ERROR,
-			severity  = .Error,
-			flags     = {.Fatal},
-			tag       = "config.io_error",
-			expected  = ".mimir directory",
-			found     = "non-directory file",
-			hint      = ".mimir exists and is not a directory",
-		})
-		res.status = .IO_Error
-		return res
-	}
-
-	res.status = .Ok
-	return res
+	init_result_destroy(&res)
+	return init_project_from_bytes(dir, template_path, raw, force, allocator)
 }
 
 // --- Self-Verifying Managed Template SHA-256 Helpers ---
