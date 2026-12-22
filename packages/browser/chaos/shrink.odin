@@ -784,6 +784,27 @@ write_repro_toml :: proc(
 			return "", false
 		}
 	}
+	if len(opts.repro_dir_override) == 0 {
+		// Ensure `<cache_dir>/.gitignore` (`*\n`) exists whenever writing into the workspace cache.
+		base := opts.workspace_root
+		owns_base := false
+		if len(base) == 0 {
+			if cwd, err := os.get_working_directory(allocator); err == nil {
+				base = cwd
+				owns_base = true
+			}
+		}
+		if len(base) > 0 {
+			raw_cache := opts.cache_dir if len(opts.cache_dir) > 0 else ".mimir/cache"
+			if cache_root, cerr := driver.confine_path_to_workspace(base, raw_cache, allocator); cerr == .None {
+				driver.ensure_artifacts_gitignore(cache_root, allocator)
+				delete(cache_root, allocator)
+			}
+		}
+		if owns_base {
+			delete(base, allocator)
+		}
+	}
 
 	stem := sanitize_repro_stem(name, allocator)
 	defer delete(stem, allocator)
