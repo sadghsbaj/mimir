@@ -5,14 +5,20 @@ package test_core
 import "core:c"
 import "core:mem"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:time"
+
+// P1-7: Serializes POSIX pipe()+FD_CLOEXEC+fork() across threads so a sibling thread's
+// fork() cannot inherit an exec-error pipe FD before FD_CLOEXEC is applied.
+@(private = "file")
+_g_posix_fork_mu: sync.Mutex
 
 @(private = "file")
 _FILE_CREATE_MODE :: posix.mode_t{.IRUSR, .IWUSR, .IRGRP, .IROTH}
 
 @(private = "package", require_results)
-_current_pid_platform :: proc "contextless" () -> i64 {
+_current_pid_platform :: proc() -> i64 {
 	return i64(posix.getpid())
 }
 
@@ -208,23 +214,34 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 	}
 
 	err_pipe: [2]posix.FD = ---
+	start_tick: time.Tick
+	pid: posix.pid_t = -1
+
+	// P1-7: Hold mutex across pipe() -> fcntl(FD_CLOEXEC) -> fork() to avoid FD leaks across threads.
+	sync.mutex_lock(&_g_posix_fork_mu)
 	if posix.pipe(&err_pipe) != .OK {
-		return Proc_Result{err = .Spawn_Failed, err_errno = int(posix.errno())}
+		e := int(posix.errno())
+		sync.mutex_unlock(&_g_posix_fork_mu)
+		return Proc_Result{err = .Spawn_Failed, err_errno = e}
 	}
 	if posix.fcntl(err_pipe[0], .SETFD, i32(posix.FD_CLOEXEC)) == -1 ||
 	   posix.fcntl(err_pipe[1], .SETFD, i32(posix.FD_CLOEXEC)) == -1 {
 		e := int(posix.errno())
 		_ = posix.close(err_pipe[0])
 		_ = posix.close(err_pipe[1])
+		sync.mutex_unlock(&_g_posix_fork_mu)
 		return Proc_Result{err = .Spawn_Failed, err_errno = e}
 	}
 
-	start_tick := time.tick_now()
-	pid := posix.fork()
-	if pid < 0 {
+	start_tick = time.tick_now()
+	pid = posix.fork()
+	if pid > 0 {
+		sync.mutex_unlock(&_g_posix_fork_mu)
+	} else if pid < 0 {
 		e := int(posix.errno())
 		_ = posix.close(err_pipe[0])
 		_ = posix.close(err_pipe[1])
+		sync.mutex_unlock(&_g_posix_fork_mu)
 		return Proc_Result{err = .Spawn_Failed, err_errno = e}
 	}
 
@@ -232,16 +249,27 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 		// Child process: ZERO heap allocations, async-signal-safe POSIX calls only.
 		_ = posix.close(err_pipe[0])
 
+		// P0-7: Relocate err_pipe[1] to FD >= 3 with FD_CLOEXEC if it landed on FD 0/1/2.
+		err_out_fd := err_pipe[1]
+		if err_out_fd <= posix.STDERR_FILENO {
+			moved := posix.fcntl(err_out_fd, .DUPFD_CLOEXEC, i32(3))
+			if moved < 0 {
+				_child_report_err_and_exit(err_out_fd, posix.errno())
+			}
+			_ = posix.close(err_out_fd)
+			err_out_fd = posix.FD(moved)
+		}
+
 		if posix.setpgid(0, 0) != .OK {
-			_child_report_err_and_exit(err_pipe[1], posix.errno())
+			_child_report_err_and_exit(err_out_fd, posix.errno())
 		}
 
 		devnull_r := posix.open("/dev/null", {})
 		if devnull_r < 0 {
-			_child_report_err_and_exit(err_pipe[1], posix.errno())
+			_child_report_err_and_exit(err_out_fd, posix.errno())
 		}
 		if posix.dup2(devnull_r, posix.STDIN_FILENO) < 0 {
-			_child_report_err_and_exit(err_pipe[1], posix.errno())
+			_child_report_err_and_exit(err_out_fd, posix.errno())
 		}
 		if devnull_r > posix.STDERR_FILENO {
 			_ = posix.close(devnull_r)
@@ -254,15 +282,15 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 			out_fd = posix.open("/dev/null", {.WRONLY})
 		}
 		if out_fd < 0 {
-			_child_report_err_and_exit(err_pipe[1], posix.errno())
+			_child_report_err_and_exit(err_out_fd, posix.errno())
 		}
 		if posix.dup2(out_fd, posix.STDOUT_FILENO) < 0 {
-			_child_report_err_and_exit(err_pipe[1], posix.errno())
+			_child_report_err_and_exit(err_out_fd, posix.errno())
 		}
 
 		if same_stdio {
 			if posix.dup2(out_fd, posix.STDERR_FILENO) < 0 {
-				_child_report_err_and_exit(err_pipe[1], posix.errno())
+				_child_report_err_and_exit(err_out_fd, posix.errno())
 			}
 			if out_fd > posix.STDERR_FILENO {
 				_ = posix.close(out_fd)
@@ -278,10 +306,10 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 				err_fd = posix.open("/dev/null", {.WRONLY})
 			}
 			if err_fd < 0 {
-				_child_report_err_and_exit(err_pipe[1], posix.errno())
+				_child_report_err_and_exit(err_out_fd, posix.errno())
 			}
 			if posix.dup2(err_fd, posix.STDERR_FILENO) < 0 {
-				_child_report_err_and_exit(err_pipe[1], posix.errno())
+				_child_report_err_and_exit(err_out_fd, posix.errno())
 			}
 			if err_fd > posix.STDERR_FILENO {
 				_ = posix.close(err_fd)
@@ -290,12 +318,12 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 
 		if c_cwd != nil {
 			if posix.chdir(c_cwd) != .OK {
-				_child_report_err_and_exit(err_pipe[1], posix.errno())
+				_child_report_err_and_exit(err_out_fd, posix.errno())
 			}
 		}
 
 		_ = posix.execve(c_exe, &cargs[0], &cenv[0])
-		_child_report_err_and_exit(err_pipe[1], posix.errno())
+		_child_report_err_and_exit(err_out_fd, posix.errno())
 	}
 
 	// Parent process.
@@ -348,6 +376,7 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 	status: c.int
 	reaped := false
 	timed_out := false
+	wait_errno: int = 0
 
 	for {
 		wpid := posix.waitpid(pid, &status, {.NOHANG})
@@ -355,6 +384,7 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 			if posix.errno() == .EINTR {
 				continue
 			}
+			wait_errno = int(posix.errno())
 			break
 		}
 		if wpid == pid {
@@ -378,20 +408,22 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 	}
 
 	if timed_out {
+		// P0-7 Race-free PGID kill: keep leader `pid` unreaped via `waitid(.NOWAIT)` until
+		// after group `SIGKILL` finishes so the OS can never recycle `pid` before signaling `-pgid`.
 		_ = posix.kill(pgid, .SIGTERM)
 		grace_start := time.tick_now()
 		grace_dur := time.Duration(grace_ms) * time.Millisecond
 
 		for {
-			wpid := posix.waitpid(pid, &status, {.NOHANG})
-			if wpid < 0 {
+			sig_info: posix.siginfo_t
+			wres := posix.waitid(.P_PID, posix.id_t(pid), &sig_info, {.EXITED, .NOHANG, .NOWAIT})
+			if wres < 0 {
 				if posix.errno() == .EINTR {
 					continue
 				}
 				break
 			}
-			if wpid == pid {
-				reaped = true
+			if sig_info.si_signo == .SIGCHLD {
 				break
 			}
 			elapsed_grace := time.tick_since(grace_start)
@@ -405,21 +437,8 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 			_ = posix.poll(nil, 0, c.int(min(rem_grace, i64(10))))
 		}
 
+		// Escalate to SIGKILL on entire process group while `pid` is still reserved/unreaped.
 		_ = posix.kill(pgid, .SIGKILL)
-
-		if !reaped {
-			for {
-				wpid := posix.waitpid(pid, &status, {})
-				if wpid < 0 && posix.errno() == .EINTR {
-					continue
-				}
-				if wpid == pid {
-					reaped = true
-				}
-				break
-			}
-		}
-
 		for _ in 0 ..< 20 {
 			if !_pgid_is_alive_platform(i64(pid)) {
 				break
@@ -427,10 +446,32 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 			_ = posix.kill(pgid, .SIGKILL)
 			_ = posix.poll(nil, 0, 5)
 		}
+
+		// Reap leader synchronously; never signal `-pgid` after reaping.
+		for {
+			wpid := posix.waitpid(pid, &status, {})
+			if wpid < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				wait_errno = int(posix.errno())
+				break
+			}
+			if wpid == pid {
+				reaped = true
+			}
+			break
+		}
 	}
 
 	exit_code, sig := _decode_posix_status(status)
 	elapsed_ms := i64(time.duration_milliseconds(time.tick_since(start_tick)))
+	final_err: Proc_Error = .None
+	if timed_out {
+		final_err = .Timeout
+	} else if !reaped {
+		final_err = .IO_Error
+	}
 	return Proc_Result{
 		pid        = i64(pid),
 		pgid       = i64(pid),
@@ -439,6 +480,7 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 		timed_out  = timed_out,
 		exited     = reaped,
 		elapsed_ms = elapsed_ms,
-		err        = .Timeout if timed_out else .None,
+		err        = final_err,
+		err_errno  = wait_errno,
 	}
 }

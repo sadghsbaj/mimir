@@ -52,8 +52,14 @@ parse_istanbul_coverage :: proc(
 		return {}, .OOM
 	}
 	rep.provider = provider if provider != .Unknown else .Vitest_Istanbul
+
+	canon_root, cr_ok := _canonicalize_path_alloc(project_root, alloc)
+	defer if cr_ok && len(canon_root) > 0 {
+		delete(canon_root, alloc)
+	}
+
 	if len(project_root) > 0 {
-		pr, perr := arena.alloc_string(rep._arena, project_root)
+		pr, perr := arena.alloc_string(rep._arena, canon_root if (cr_ok && len(canon_root) > 0) else project_root)
 		if perr != nil {
 			coverage_report_destroy(&rep)
 			return {}, .OOM
@@ -103,17 +109,17 @@ parse_istanbul_coverage :: proc(
 		if !has_p || len(raw_path) == 0 {
 			raw_path = member.key
 		}
-		if len(raw_path) == 0 {
-			continue
-		}
-		if strings.contains(raw_path, "/node_modules/") || strings.contains(raw_path, "\\node_modules\\") {
+		if len(raw_path) == 0 || _is_node_modules_path(raw_path) {
 			continue
 		}
 
-		fc, fc_ok := _parse_istanbul_file_entry(out_arena, entry_obj, raw_path, project_root, alloc)
+		fc, fc_ok := _parse_istanbul_file_entry(out_arena, entry_obj, raw_path, project_root, canon_root, alloc)
 		if !fc_ok {
 			coverage_report_destroy(&rep)
 			return {}, .OOM
+		}
+		if _is_node_modules_path(fc.rel_path) {
+			continue
 		}
 		if _, aerr := append(&files_dyn, fc); aerr != .None {
 			coverage_report_destroy(&rep)
@@ -138,18 +144,28 @@ parse_istanbul_coverage :: proc(
 // Internal Istanbul File Entry Decoder
 // =============================================================================
 
+// P2: Exclude both absolute `/node_modules/` and relative `node_modules/` paths.
+@(private = "file", require_results)
+_is_node_modules_path :: proc(p: string) -> bool {
+	return strings.has_prefix(p, "node_modules/") ||
+		strings.has_prefix(p, "node_modules\\") ||
+		strings.contains(p, "/node_modules/") ||
+		strings.contains(p, "\\node_modules\\")
+}
+
 @(private = "file", require_results)
 _parse_istanbul_file_entry :: proc(
 	out_arena: ^arena.Arena,
 	entry: ^json.Object,
 	raw_path: string,
 	project_root: string,
+	canon_root: string,
 	alloc: mem.Allocator,
 ) -> (
 	fc: File_Coverage,
 	ok: bool,
 ) {
-	fc.rel_path = relativize_coverage_path(out_arena, raw_path, project_root)
+	fc.rel_path = relativize_coverage_path(out_arena, raw_path, project_root, canon_root)
 
 	// 1. Statements & Line aggregation (standard Istanbul `getLineCoverage` semantics).
 	line_hits, lh_err := make(map[u32]u64, 64, alloc)
@@ -182,6 +198,12 @@ _parse_istanbul_file_entry :: proc(
 		}
 	}
 
+	covered_lines_dyn, cl_err := make([dynamic]u32, 0, len(line_hits), alloc)
+	if cl_err != .None {
+		return {}, false
+	}
+	defer delete(covered_lines_dyn)
+
 	uncovered_lines_dyn, ul_err := make([dynamic]u32, 0, len(line_hits), alloc)
 	if ul_err != .None {
 		return {}, false
@@ -192,10 +214,12 @@ _parse_istanbul_file_entry :: proc(
 		fc.lines_total += 1
 		if hits > 0 {
 			fc.lines_hit += 1
+			_, _ = append(&covered_lines_dyn, ln)
 		} else {
 			_, _ = append(&uncovered_lines_dyn, ln)
 		}
 	}
+	fc.covered_lines = coalesce_line_ranges(covered_lines_dyn[:], out_arena)
 	fc.uncovered_lines = coalesce_line_ranges(uncovered_lines_dyn[:], out_arena)
 
 	// 2. Branches (`b` maps branch id -> array of per-arm hit counts).

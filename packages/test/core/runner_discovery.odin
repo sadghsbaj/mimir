@@ -42,13 +42,13 @@ discover_runner :: proc(opts: Run_Options, alloc: mem.Allocator) -> (spec: Runne
 		}, .Invalid_Root
 	}
 
-	clean_root, clean_err := os.clean_path(opts.project_root, alloc)
-	if clean_err != nil {
+	clean_root, clean_ok := _canonicalize_path_alloc(opts.project_root, alloc)
+	if !clean_ok {
 		return Runner_Spec{hint = "out of memory normalizing project_root"}, .OOM
 	}
 	defer delete(clean_root, alloc)
 
-	// 1. Explicit runner command override.
+	// 1. Explicit runner command override (P1-5: Custom with empty runner_cmd must NOT fall back to Vitest).
 	if len(opts.runner_cmd) > 0 {
 		kind := opts.runner_kind if opts.runner_kind != .Auto else .Custom
 		cov := detect_installed_coverage_provider(clean_root, alloc)
@@ -61,6 +61,12 @@ discover_runner :: proc(opts: Run_Options, alloc: mem.Allocator) -> (spec: Runne
 			cov,
 			alloc,
 		)
+	}
+	if opts.runner_kind == .Custom {
+		return Runner_Spec{
+			kind = .Custom,
+			hint = "runner_kind is Custom but runner_cmd is empty; pass --runner-cmd",
+		}, .Runner_Not_Found
 	}
 
 	// 2. Native `node --test` mode.
@@ -224,11 +230,23 @@ create_run_sandbox :: proc(
 		}
 		defer delete(tmp_root, alloc)
 
-		cand, cok := _join_path_alloc(tmp_root, "mimir-test", alloc)
+		// P1-7: Scope fallback temp dir by EUID with 0o700 permissions on multi-user systems.
+		uid := os.get_euid()
+		uid_dir_name := fmt.aprintf("mimir-test-%d", uid, allocator = alloc) if uid >= 0 else strings.clone("mimir-test", alloc)
+		defer delete(uid_dir_name, alloc)
+
+		cand, cok := _join_path_alloc(tmp_root, uid_dir_name, alloc)
 		if !cok {
 			return {}, false
 		}
-		if !_ensure_writable_dir(cand, alloc) {
+		if !os.is_directory(cand) {
+			if mk_err := os.make_directory_all(cand, os.perm(0o700)); mk_err != nil && !os.is_directory(cand) {
+				delete(cand, alloc)
+				return {}, false
+			}
+		}
+		_ = os.chmod(cand, os.perm(0o700))
+		if !_dir_is_writable(cand, alloc) {
 			delete(cand, alloc)
 			return {}, false
 		}
@@ -622,15 +640,27 @@ _resolve_pkg_manager_vitest :: proc(
 		out, ok_m := _make_owned_argv(parts[:], alloc)
 		return out, "pnpm exec vitest", ok_m
 	}
+	try_yarn := proc(root: string, alloc: mem.Allocator) -> ([]string, string, bool) {
+		bin, found := _resolve_executable_path("yarn", root, alloc)
+		if !found {
+			return nil, "", false
+		}
+		defer delete(bin, alloc)
+		// `yarn vitest` works across both Yarn v1 (Classic) and Yarn v2+ (Berry) without auto-downloading.
+		parts := [2]string{bin, "vitest"}
+		out, ok_m := _make_owned_argv(parts[:], alloc)
+		return out, "yarn vitest", ok_m
+	}
 	try_npm := proc(root: string, alloc: mem.Allocator) -> ([]string, string, bool) {
 		bin, found := _resolve_executable_path("npm", root, alloc)
 		if !found {
 			return nil, "", false
 		}
 		defer delete(bin, alloc)
-		parts := [4]string{bin, "exec", "--", "vitest"}
+		// P1-5: `--no` prevents npm exec from downloading packages or prompting interactively.
+		parts := [5]string{bin, "exec", "--no", "--", "vitest"}
 		out, ok_m := _make_owned_argv(parts[:], alloc)
-		return out, "npm exec -- vitest", ok_m
+		return out, "npm exec --no -- vitest", ok_m
 	}
 	try_bunx := proc(root: string, alloc: mem.Allocator) -> ([]string, string, bool) {
 		bin, found := _resolve_executable_path("bunx", root, alloc)
@@ -638,14 +668,20 @@ _resolve_pkg_manager_vitest :: proc(
 			return nil, "", false
 		}
 		defer delete(bin, alloc)
-		parts := [2]string{bin, "vitest"}
+		// P1-5: `--no-install` prevents bunx from downloading packages from the network.
+		parts := [3]string{bin, "--no-install", "vitest"}
 		out, ok_m := _make_owned_argv(parts[:], alloc)
-		return out, "bunx vitest", ok_m
+		return out, "bunx --no-install vitest", ok_m
 	}
 
 	// Lockfile hint first.
 	if _has_ancestor_file(root, "pnpm-lock.yaml", alloc) {
 		if a, d, ok_p := try_pnpm(root, alloc); ok_p {
+			return a, d, true
+		}
+	}
+	if _has_ancestor_file(root, "yarn.lock", alloc) {
+		if a, d, ok_y := try_yarn(root, alloc); ok_y {
 			return a, d, true
 		}
 	}
@@ -660,8 +696,11 @@ _resolve_pkg_manager_vitest :: proc(
 		}
 	}
 
-	// Deterministic fallback order: pnpm -> npm -> bunx.
+	// Deterministic fallback order: pnpm -> yarn -> npm -> bunx.
 	if a, d, ok_p := try_pnpm(root, alloc); ok_p {
+		return a, d, true
+	}
+	if a, d, ok_y := try_yarn(root, alloc); ok_y {
 		return a, d, true
 	}
 	if a, d, ok_n := try_npm(root, alloc); ok_n {

@@ -33,8 +33,9 @@ Proc_Result :: struct {
 
 // Runs `opts.argv` in a dedicated process group (`PGID == child PID`), redirecting
 // stdout/stderr directly to files to avoid pipe buffer deadlocks. On timeout, kills
-// the ENTIRE process group (`SIGTERM` -> `kill_grace_ms` grace -> `SIGKILL`) and reaps
-// the child synchronously so zero zombies or orphan grandchildren survive.
+// the ENTIRE process group (`SIGTERM` -> `kill_grace_ms` grace -> `SIGKILL`) before
+// reaping the leader synchronously so zero zombies, orphan grandchildren, or recycled
+// PID races can occur.
 //
 // Exposed publicly so downstream modules (`mutate`, `fuzz`, CLI runners) reuse the
 // same battle-tested anti-zombie PGID engine.
@@ -48,23 +49,23 @@ run_command_with_pgid_timeout :: proc(opts: Proc_Options, alloc: mem.Allocator) 
 
 // Returns the current OS process ID.
 @(require_results)
-current_pid :: proc "contextless" () -> i64 {
+current_pid :: proc() -> i64 {
 	return _current_pid_platform()
 }
 
-// Returns true iff `pid` currently exists as an active OS process.
+// Returns true iff `pid` currently exists as an active (non-zombie) OS process.
 @(require_results)
 pid_is_alive :: proc "contextless" (pid: i64) -> bool {
-	if pid <= 0 {
+	if pid <= 0 || pid > i64(max(i32)) {
 		return false
 	}
 	return _pid_is_alive_platform(pid)
 }
 
-// Returns true iff at least one process in process group `pgid` is still alive.
+// Returns true iff at least one active (non-zombie) process in process group `pgid` is alive.
 @(require_results)
 pgid_is_alive :: proc "contextless" (pgid: i64) -> bool {
-	if pgid <= 0 {
+	if pgid <= 0 || pgid > i64(max(i32)) {
 		return false
 	}
 	return _pgid_is_alive_platform(pgid)
@@ -82,7 +83,57 @@ _is_executable_file :: proc(path: string, alloc: mem.Allocator) -> bool {
 	return _is_executable_file_platform(path, alloc)
 }
 
-// Resolves `cmd0` to an executable path: if it contains `/`, checks directly
+// Canonicalizes `path` via `os.get_absolute_path` (which invokes kernel/POSIX `realpath`,
+// resolving macOS `/var` -> `/private/var` and `/tmp` -> `/private/tmp`), falling back
+// cleanly to `os.clean_path` when `path` does not exist on disk.
+@(private = "package", require_results)
+_canonicalize_path_alloc :: proc(path: string, alloc: mem.Allocator) -> (string, bool) {
+	if len(path) == 0 {
+		return "", true
+	}
+	if real, rerr := os.get_absolute_path(path, alloc); rerr == nil && len(real) > 0 {
+		return real, true
+	}
+	cleaned, cerr := os.clean_path(path, alloc)
+	if cerr != nil {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// Makes a discovered executable path absolute BEFORE `fork()` so `chdir(working_dir)`
+// inside the child process can never break relative paths (e.g. `./node_modules/.bin/vitest`).
+@(private = "file", require_results)
+_make_abs_executable :: proc(cand: string, alloc: mem.Allocator) -> (string, bool) {
+	if len(cand) == 0 {
+		return "", false
+	}
+	if cand[0] == '/' || (len(cand) >= 3 && cand[1] == ':' && (cand[2] == '/' || cand[2] == '\\')) {
+		out, err := strings.clone(cand, alloc)
+		return out, err == .None
+	}
+	if real, rerr := os.get_absolute_path(cand, alloc); rerr == nil && len(real) > 0 {
+		return real, true
+	}
+	cwd, cwd_err := os.get_working_directory(alloc)
+	if cwd_err != nil {
+		out, err := strings.clone(cand, alloc)
+		return out, err == .None
+	}
+	defer delete(cwd, alloc)
+	joined, jok := _join_path_alloc(cwd, cand, alloc)
+	if !jok {
+		return "", false
+	}
+	cleaned, cerr := os.clean_path(joined, alloc)
+	delete(joined, alloc)
+	if cerr != nil {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// Resolves `cmd0` to an absolute executable path: if it contains `/`, checks directly
 // (relative to `working_dir` if non-absolute); otherwise searches `PATH`.
 @(private = "package", require_results)
 _resolve_executable_path :: proc(
@@ -100,11 +151,7 @@ _resolve_executable_path :: proc(
 	if has_slash {
 		if cmd0[0] == '/' || len(working_dir) == 0 {
 			if _is_executable_file(cmd0, alloc) {
-				cloned, cerr := strings.clone(cmd0, alloc)
-				if cerr != .None {
-					return "", false
-				}
-				return cloned, true
+				return _make_abs_executable(cmd0, alloc)
 			}
 			return "", false
 		}
@@ -113,20 +160,18 @@ _resolve_executable_path :: proc(
 			return "", false
 		}
 		if _is_executable_file(joined, alloc) {
-			return joined, true
+			abs, aok := _make_abs_executable(joined, alloc)
+			delete(joined, alloc)
+			return abs, aok
 		}
 		delete(joined, alloc)
 		if _is_executable_file(cmd0, alloc) {
-			cloned, cerr := strings.clone(cmd0, alloc)
-			if cerr != .None {
-				return "", false
-			}
-			return cloned, true
+			return _make_abs_executable(cmd0, alloc)
 		}
 		return "", false
 	}
 
-	path_env, path_found := os.lookup_env( "PATH", alloc)
+	path_env, path_found := os.lookup_env("PATH", alloc)
 	if !path_found || len(path_env) == 0 {
 		if path_found {
 			delete(path_env, alloc)
@@ -150,7 +195,9 @@ _resolve_executable_path :: proc(
 			return "", false
 		}
 		if _is_executable_file(cand, alloc) {
-			return cand, true
+			abs, aok := _make_abs_executable(cand, alloc)
+			delete(cand, alloc)
+			return abs, aok
 		}
 		delete(cand, alloc)
 	}

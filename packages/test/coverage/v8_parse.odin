@@ -9,19 +9,21 @@ import "core:unicode/utf8"
 import "mimir:arena"
 import json "../../json"
 
-// Metadata recorded per transformed module in `<run_dir>/sourcemaps.ndjson` (or passed directly in tests).
+// Metadata recorded per script in `<run_dir>/sourcemaps*.ndjson` (or passed directly in tests).
 V8_Transform_Record :: struct {
 	url:            string, // Vite module URL / id or `file://` URL
 	file:           string, // Original source file path
-	code:           string, // Optional transformed JS source (if empty, falls back to reading `file` on disk)
-	map_json:       string, // Optional SourceMap v3 JSON string
-	anchor_shifted: bool,   // True when `map_json` has the prepended `;` for `__mimir_cov_anchor__`
+	code:           string, // Exact post-ssrTransform JS source (from V8 Debugger.getScriptSource or disk fallback)
+	map_json:       string, // Optional inline SourceMap v3 JSON string
+	source_map_url: string, // Optional `sourceMapURL` from `Debugger.scriptParsed` (inline `data:` or `.map` path)
+	anchor_shifted: bool,   // Optional backwards-compat flag when `map_json` has prepended `;` for `__mimir_cov_anchor__`
 }
 
 // Options controlling Path B V8 coverage parsing and remapping.
 V8_Parse_Options :: struct {
-	project_root: string,
-	transforms:   []V8_Transform_Record,
+	project_root:  string,
+	transforms:    []V8_Transform_Record,
+	include_tests: bool, // P1-9: Defaults to false (excludes *.test.*, *.spec.*, __tests__/ from coverage)
 }
 
 // Fast exact UTF-16 code-unit offset -> 1-based `(line, col)` lookup table.
@@ -116,7 +118,7 @@ utf16_offset_to_line_col :: proc "contextless" (
 	return u32(idx + 1), off - tbl.line_u16_starts[idx]
 }
 
-// Parses `<run_dir>/sourcemaps.ndjson` lines into arena-allocated `V8_Transform_Record`s.
+// Parses `<run_dir>/sourcemaps*.ndjson` lines into arena-allocated `V8_Transform_Record`s.
 @(require_results)
 parse_sourcemaps_ndjson :: proc(
 	ndjson_text: string,
@@ -139,13 +141,30 @@ parse_sourcemaps_ndjson :: proc(
 	}
 	defer delete(out)
 
+	_append_sourcemaps_ndjson(ndjson_text, a, &out)
+	if len(out) == 0 {
+		return nil, true
+	}
+	cloned, cerr := arena.alloc_slice_clone(a, out[:])
+	if cerr != nil {
+		return nil, false
+	}
+	return cloned, true
+}
+
+@(private = "file")
+_append_sourcemaps_ndjson :: proc(
+	ndjson_text: string,
+	a: ^arena.Arena,
+	out: ^[dynamic]V8_Transform_Record,
+) {
 	scratch: arena.Arena
 	if aerr := arena.init(&scratch, arena.Arena_Options{
 		mode         = .Growing_VM,
 		reserve_size = 2 * mem.Megabyte,
 		commit_size  = 128 * mem.Kilobyte,
 	}); aerr != nil {
-		return nil, false
+		return
 	}
 	defer arena.destroy(&scratch)
 
@@ -181,12 +200,12 @@ parse_sourcemaps_ndjson :: proc(
 		url_raw, _ := json.object_get_string(obj, "url")
 		file_raw, _ := json.object_get_string(obj, "file")
 		code_raw, _ := json.object_get_string(obj, "code")
+		sm_url_raw, _ := json.object_get_string(obj, "sourceMapURL")
 		anchor_shifted, _ := json.object_get_bool(obj, "anchor_shifted")
 
 		map_raw := ""
 		if map_mem, has_m := json.object_get(obj, "map"); has_m {
 			if map_mem.value.kind == .Object {
-				// Slice exact original JSON substring using exact byte span from `mimir_json`!
 				s0 := int(map_mem.value.span.start)
 				s1 := int(map_mem.value.span.end)
 				if s0 >= 0 && s1 <= len(trimmed) && s0 < s1 {
@@ -201,32 +220,27 @@ parse_sourcemaps_ndjson :: proc(
 		file_s, _ := arena.alloc_string(a, file_raw)
 		code_s, _ := arena.alloc_string(a, code_raw)
 		map_s, _ := arena.alloc_string(a, map_raw)
+		sm_url_s, _ := arena.alloc_string(a, sm_url_raw)
 
-		_, _ = append(&out, V8_Transform_Record{
+		_, _ = append(out, V8_Transform_Record{
 			url            = url_s,
 			file           = file_s,
 			code           = code_s,
 			map_json       = map_s,
+			source_map_url = sm_url_s,
 			anchor_shifted = anchor_shifted,
 		})
 	}
-
-	if len(out) == 0 {
-		return nil, true
-	}
-	cloned, cerr := arena.alloc_slice_clone(a, out[:])
-	if cerr != nil {
-		return nil, false
-	}
-	return cloned, true
 }
 
-// Parses all `v8-*.json` files and optional `sourcemaps.ndjson` in `run_dir` into a `Coverage_Report`.
+// Parses all `v8-*.json` files and `sourcemaps*.ndjson` files in `run_dir` into a `Coverage_Report`.
+// P1-9: Tolerates individual corrupt/truncated `v8-*.json` files instead of aborting the whole directory.
 @(require_results)
 parse_v8_coverage_dir :: proc(
 	run_dir: string,
 	project_root: string,
 	alloc: mem.Allocator,
+	include_tests: bool = false,
 ) -> (
 	rep: Coverage_Report,
 	err: Coverage_Error,
@@ -245,18 +259,6 @@ parse_v8_coverage_dir :: proc(
 	}
 	defer arena.destroy(&sm_arena)
 
-	transforms: []V8_Transform_Record
-	sm_path, sm_ok := _join_path_alloc(run_dir, "sourcemaps.ndjson", alloc)
-	if sm_ok {
-		defer delete(sm_path, alloc)
-		if os.is_file(sm_path) {
-			if sm_bytes, rerr := os.read_entire_file(sm_path, alloc); rerr == nil {
-				defer delete(sm_bytes, alloc)
-				transforms, _ = parse_sourcemaps_ndjson(string(sm_bytes), &sm_arena, alloc)
-			}
-		}
-	}
-
 	entries, derr := os.read_directory_by_path(run_dir, -1, alloc)
 	if derr != nil {
 		return {}, .IO_Error
@@ -267,6 +269,17 @@ parse_v8_coverage_dir :: proc(
 		}
 		delete(entries, alloc)
 	}
+
+	// Sort filenames deterministically so `sourcemaps*.ndjson` and `v8-*.json` order is stable.
+	slice.sort_by(entries, proc(a, b: os.File_Info) -> bool {
+		return a.name < b.name
+	})
+
+	transforms_dyn, td_err := make([dynamic]V8_Transform_Record, 0, 32, alloc)
+	if td_err != .None {
+		return {}, .OOM
+	}
+	defer delete(transforms_dyn)
 
 	blobs, berr := make([dynamic]string, 0, len(entries), alloc)
 	if berr != .None {
@@ -283,31 +296,44 @@ parse_v8_coverage_dir :: proc(
 		if fi.type != .Regular {
 			continue
 		}
-		if !strings.has_prefix(fi.name, "v8-") || !strings.has_suffix(fi.name, ".json") {
+		if fi.name == "sourcemaps.ndjson" ||
+		   (strings.has_prefix(fi.name, "sourcemaps-") && strings.has_suffix(fi.name, ".ndjson")) {
+			fp, jok := _join_path_alloc(run_dir, fi.name, alloc)
+			if !jok {
+				continue
+			}
+			if data, rerr := os.read_entire_file(fp, alloc); rerr == nil {
+				_append_sourcemaps_ndjson(string(data), &sm_arena, &transforms_dyn)
+				delete(data, alloc)
+			}
+			delete(fp, alloc)
 			continue
 		}
-		fp, jok := _join_path_alloc(run_dir, fi.name, alloc)
-		if !jok {
-			continue
+		if strings.has_prefix(fi.name, "v8-") && strings.has_suffix(fi.name, ".json") {
+			fp, jok := _join_path_alloc(run_dir, fi.name, alloc)
+			if !jok {
+				continue
+			}
+			data, rerr := os.read_entire_file(fp, alloc)
+			delete(fp, alloc)
+			if rerr != nil {
+				continue
+			}
+			_, _ = append(&blobs, string(data))
 		}
-		data, rerr := os.read_entire_file(fp, alloc)
-		delete(fp, alloc)
-		if rerr != nil {
-			continue
-		}
-		_, _ = append(&blobs, string(data))
 	}
 
 	return parse_v8_coverage(blobs[:], V8_Parse_Options{
-		project_root = project_root,
-		transforms   = transforms,
+		project_root  = project_root,
+		transforms    = transforms_dyn[:],
+		include_tests = include_tests,
 	}, alloc)
 }
 
-// Path B: Parses one or more V8 `ScriptCoverage` JSON blobs (`{"result":[...]}`), locates
-// `__mimir_cov_anchor__` (`startOffset = W`), subtracts `W + 34` (or `0` for raw
-// `NODE_V8_COVERAGE`), converts UTF-16 code unit offsets to 1-based `(line, col)`,
-// remaps via `sourcemap_vlq.odin`, and merges line/branch/function hits across workers.
+// Path B: Parses and merges one or more V8 `ScriptCoverage` JSON blobs (`{"result":[...]}`)
+// using true V8 range-tree merging (`bcoe/v8-coverage` semantics, P0-4), O(R log R) stack
+// sweep (P1-9), inline base64 + external `.map` sourcemaps (P1-4), and strict unmapped
+// boilerplate skipping (P0-5).
 @(require_results)
 parse_v8_coverage :: proc(
 	v8_json_blobs: []string,
@@ -321,8 +347,14 @@ parse_v8_coverage :: proc(
 		return {}, .OOM
 	}
 	rep.provider = .Mimir_V8
+
+	canon_root, cr_ok := _canonicalize_path_alloc(opts.project_root, alloc)
+	defer if cr_ok && len(canon_root) > 0 {
+		delete(canon_root, alloc)
+	}
+
 	if len(opts.project_root) > 0 {
-		pr, perr := arena.alloc_string(rep._arena, opts.project_root)
+		pr, perr := arena.alloc_string(rep._arena, canon_root if (cr_ok && len(canon_root) > 0) else opts.project_root)
 		if perr != nil {
 			coverage_report_destroy(&rep)
 			return {}, .OOM
@@ -334,35 +366,10 @@ parse_v8_coverage :: proc(
 		return rep, .None
 	}
 
-	// Per-file merged accumulators across all worker snapshots.
-	file_accs, fa_err := make(map[string]^_File_Acc, 32, alloc)
-	if fa_err != .None {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer {
-		for _, acc in file_accs {
-			_file_acc_destroy(acc, alloc)
-		}
-		delete(file_accs)
-	}
-
-	scratch: arena.Arena
-	if aerr := arena.init(&scratch, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 4 * mem.Megabyte,
-		commit_size  = 256 * mem.Kilobyte,
-	}); aerr != nil {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer arena.destroy(&scratch)
-
-	// Parse transforms' sourcemaps once up front into an arena.
 	sm_arena: arena.Arena
 	if aerr := arena.init(&sm_arena, arena.Arena_Options{
 		mode         = .Growing_VM,
-		reserve_size = 2 * mem.Megabyte,
+		reserve_size = 4 * mem.Megabyte,
 		commit_size  = 128 * mem.Kilobyte,
 	}); aerr != nil {
 		coverage_report_destroy(&rep)
@@ -378,9 +385,7 @@ parse_v8_coverage :: proc(
 	defer delete(parsed_transforms, alloc)
 
 	for tr, i in opts.transforms {
-		ct := _Compiled_Transform{
-			rec = tr,
-		}
+		ct := _Compiled_Transform{rec = tr}
 		if len(tr.map_json) > 0 {
 			sm, sm_ok := parse_sourcemap_json(&sm_arena, tr.map_json, alloc)
 			if sm_ok {
@@ -391,29 +396,69 @@ parse_v8_coverage :: proc(
 		parsed_transforms[i] = ct
 	}
 
+	// Stage 1: Parse all non-corrupt V8 JSON blobs into normalized per-script snapshot groups.
+	// P1-9: Tolerate individual truncated/corrupt `v8-*.json` blobs when multiple blobs exist.
+	snap_arena: arena.Arena
+	if aerr := arena.init(&snap_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+		commit_size  = 128 * mem.Kilobyte,
+	}); aerr != nil {
+		coverage_report_destroy(&rep)
+		return {}, .OOM
+	}
+	defer arena.destroy(&snap_arena)
+
+	script_groups, sg_err := make(map[string]^_Script_Group, 32, alloc)
+	if sg_err != .None {
+		coverage_report_destroy(&rep)
+		return {}, .OOM
+	}
+	defer {
+		for _, grp in script_groups {
+			_script_group_destroy(grp, alloc)
+		}
+		delete(script_groups)
+	}
+
+	parse_scratch: arena.Arena
+	if aerr := arena.init(&parse_scratch, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+		commit_size  = 256 * mem.Kilobyte,
+	}); aerr != nil {
+		coverage_report_destroy(&rep)
+		return {}, .OOM
+	}
+	defer arena.destroy(&parse_scratch)
+
+	non_empty_blobs := 0
 	valid_blobs := 0
+	bad_format_blobs := 0
+
 	for blob in v8_json_blobs {
 		if len(strings.trim_space(blob)) == 0 {
 			continue
 		}
-		arena.reset(&scratch)
-		parsed := json.parse_string(&scratch, blob, nil, json.Parse_Options{
+		non_empty_blobs += 1
+		arena.reset(&parse_scratch)
+
+		parsed := json.parse_string(&parse_scratch, blob, nil, json.Parse_Options{
 			allow_lone_surrogates = true,
 			max_depth             = 256,
 		})
 		if parsed.has_errors || parsed.doc == nil || !parsed.doc.has_root {
-			coverage_report_destroy(&rep)
-			return {}, .Invalid_JSON
+			continue
 		}
 		root_obj, root_ok := json.value_object(&parsed.doc.root)
 		if !root_ok {
-			coverage_report_destroy(&rep)
-			return {}, .Invalid_Format
+			bad_format_blobs += 1
+			continue
 		}
 		scripts, has_res := json.object_get_array(root_obj, "result")
 		if !has_res {
-			coverage_report_destroy(&rep)
-			return {}, .Invalid_Format
+			bad_format_blobs += 1
+			continue
 		}
 		valid_blobs += 1
 
@@ -422,22 +467,47 @@ parse_v8_coverage :: proc(
 			if !sok {
 				continue
 			}
-			_process_v8_script(
-				script_obj,
-				parsed_transforms,
-				opts.project_root,
-				rep._arena,
-				&file_accs,
-				alloc,
-			)
+			_collect_v8_script_snapshot(script_obj, &snap_arena, &script_groups, alloc)
 		}
 	}
 
+	if non_empty_blobs > 0 && valid_blobs == 0 {
+		coverage_report_destroy(&rep)
+		return {}, .Invalid_Format if bad_format_blobs > 0 else .Invalid_JSON
+	}
 	if valid_blobs == 0 {
 		return rep, .None
 	}
 
-	// Materialize sorted `File_Coverage` slice into `rep._arena`.
+	// Stage 2: Merge each script's snapshots via true V8 range-tree merging (P0-4) and
+	// map to original lines/functions/branches into `file_accs`.
+	file_accs, fa_err := make(map[string]^_File_Acc, 32, alloc)
+	if fa_err != .None {
+		coverage_report_destroy(&rep)
+		return {}, .OOM
+	}
+	defer {
+		for _, acc in file_accs {
+			_file_acc_destroy(acc, alloc)
+		}
+		delete(file_accs)
+	}
+
+	for _, grp in script_groups {
+		_merge_and_process_script_group(
+			grp,
+			parsed_transforms,
+			opts.project_root,
+			canon_root,
+			opts.include_tests,
+			&sm_arena,
+			rep._arena,
+			&file_accs,
+			alloc,
+		)
+	}
+
+	// Stage 3: Materialize sorted `File_Coverage` slice into `rep._arena`.
 	files_dyn, fd_err := make([dynamic]File_Coverage, 0, len(file_accs), alloc)
 	if fd_err != .None {
 		coverage_report_destroy(&rep)
@@ -464,7 +534,7 @@ parse_v8_coverage :: proc(
 }
 
 // =============================================================================
-// Internal V8 Script Processing & Interval Sweep
+// Internal V8 Snapshot Grouping, Range-Tree Merge & O(R log R) Sweep
 // =============================================================================
 
 @(private = "file")
@@ -472,6 +542,72 @@ _Compiled_Transform :: struct {
 	rec:    V8_Transform_Record,
 	sm:     Source_Map,
 	has_sm: bool,
+}
+
+@(private = "file")
+_Raw_Range :: struct {
+	start: i64,
+	end:   i64,
+	count: u64,
+}
+
+@(private = "file")
+_Raw_Fn :: struct {
+	name:     string,
+	is_block: bool,
+	ranges:   []_Raw_Range,
+}
+
+@(private = "file")
+_Script_Snapshot :: struct {
+	base_strip:   u32,
+	found_anchor: bool,
+	fns:          []_Raw_Fn,
+}
+
+@(private = "file")
+_Script_Group :: struct {
+	url:       string,
+	snapshots: [dynamic]_Script_Snapshot,
+}
+
+@(private = "file")
+_script_group_destroy :: proc(grp: ^_Script_Group, alloc: mem.Allocator) {
+	if grp == nil {
+		return
+	}
+	delete(grp.snapshots)
+	free(grp, alloc)
+}
+
+@(private = "file")
+_Adj_Range :: struct {
+	start: u32,
+	end:   u32,
+	count: u64,
+	order: u32,
+}
+
+@(private = "file")
+_Fn_Span_Key :: struct {
+	start: u32,
+	end:   u32,
+}
+
+@(private = "file")
+_Branch_Span :: struct {
+	start: u32,
+	end:   u32,
+}
+
+@(private = "file")
+_Fn_Group :: struct {
+	start:         u32,
+	end:           u32,
+	name:          string,
+	is_block:      bool,
+	explicit_user: bool, // True if raw startOffset >= base_strip (not Vite SSR wrapper)
+	children:      [dynamic]_Branch_Span,
 }
 
 @(private = "file")
@@ -492,6 +628,7 @@ _Fn_Acc :: struct {
 _Branch_Key :: struct {
 	start_u16: u32,
 	end_u16:   u32,
+	tag:       u8, // 0 = explicit child range, 1 = implicit taken sibling arm
 }
 
 @(private = "file")
@@ -518,6 +655,9 @@ _get_or_create_file_acc :: proc(
 	rel_path: string,
 	alloc: mem.Allocator,
 ) -> ^_File_Acc {
+	if len(rel_path) == 0 {
+		return nil
+	}
 	if existing, ok := accs^[rel_path]; ok {
 		return existing
 	}
@@ -532,14 +672,6 @@ _get_or_create_file_acc :: proc(
 	return acc
 }
 
-@(private = "file")
-_Adj_Range :: struct {
-	start: u32,
-	end:   u32,
-	count: u64,
-	order: u32,
-}
-
 @(private = "file", require_results)
 _should_skip_v8_url :: proc(url: string) -> bool {
 	if len(url) == 0 {
@@ -548,110 +680,253 @@ _should_skip_v8_url :: proc(url: string) -> bool {
 	if strings.has_prefix(url, "node:") ||
 	   strings.has_prefix(url, "v8:") ||
 	   strings.has_prefix(url, "internal/") ||
+	   strings.has_prefix(url, "node_modules/") ||
+	   strings.has_prefix(url, "node_modules\\") ||
 	   strings.contains(url, "/node_modules/") ||
 	   strings.contains(url, "\\node_modules\\") ||
 	   strings.contains(url, "vitest.cov.mjs") ||
 	   strings.contains(url, "setup-cov.mjs") {
 		return true
 	}
+	if strings.contains(url, "?raw") || strings.contains(url, "&raw") ||
+	   strings.contains(url, "?url") || strings.contains(url, "&url") ||
+	   strings.contains(url, "?inline") || strings.contains(url, "&inline") ||
+	   strings.contains(url, "type=style") || strings.contains(url, "lang.css") ||
+	   strings.contains(url, "lang.scss") || strings.contains(url, "lang.sass") ||
+	   strings.contains(url, "lang.less") || strings.contains(url, "lang.styl") {
+		return true
+	}
+	return false
+}
+
+// P1-9: Exclude test files (`*.test.*`, `*.spec.*`, `__tests__/`) by default in Path B.
+@(private = "file", require_results)
+_is_test_file_path :: proc(rel_path: string) -> bool {
+	if len(rel_path) == 0 {
+		return false
+	}
+	if strings.has_prefix(rel_path, "__tests__/") ||
+	   strings.contains(rel_path, "/__tests__/") ||
+	   strings.contains(rel_path, "\\__tests__\\") {
+		return true
+	}
+	base := rel_path
+	if sl := strings.last_index_byte(rel_path, '/'); sl >= 0 {
+		base = rel_path[sl + 1:]
+	}
+	if strings.contains(base, ".test.") || strings.contains(base, ".spec.") {
+		return true
+	}
 	return false
 }
 
 @(private = "file", require_results)
+_strip_url_scheme_and_query :: proc(raw: string) -> string {
+	s := raw
+	if strings.has_prefix(s, "file://localhost/") {
+		s = s[len("file://localhost"):]
+	} else if strings.has_prefix(s, "file://") {
+		s = s[len("file://"):]
+	}
+	if q := strings.index_byte(s, '?'); q >= 0 {
+		s = s[:q]
+	}
+	if strings.has_prefix(s, "/@fs/") {
+		s = s[len("/@fs"):]
+	}
+	return s
+}
+
+@(private = "file", require_results)
+_has_path_boundary_suffix :: proc "contextless" (full: string, suffix: string) -> bool {
+	if len(suffix) == 0 || len(full) < len(suffix) {
+		return false
+	}
+	if full[len(full) - len(suffix):] != suffix {
+		return false
+	}
+	if len(full) == len(suffix) {
+		return true
+	}
+	if suffix[0] == '/' || suffix[0] == '\\' {
+		return true
+	}
+	prev := full[len(full) - len(suffix) - 1]
+	return prev == '/' || prev == '\\'
+}
+
+// P1-2 & P2: Scan transforms in reverse (latest transform wins) and enforce `/` path
+// boundaries on suffix matching so `index.ts` never matches `my_index.ts`.
+@(private = "file", require_results)
 _match_transform :: proc(
 	url: string,
 	transforms: []_Compiled_Transform,
+	project_root: string,
 ) -> (^_Compiled_Transform, bool) {
 	if len(transforms) == 0 {
 		return nil, false
 	}
 	clean_url := _strip_url_scheme_and_query(url)
 
-	// 1. Exact URL match.
-	for &tr in transforms {
-		if tr.rec.url == url {
-			return &tr, true
+	// 1. Exact URL match (latest wins).
+	for i := len(transforms) - 1; i >= 0; i -= 1 {
+		if transforms[i].rec.url == url {
+			return &transforms[i], true
 		}
 	}
-	// 2. Normalized path match (`url` or `file`).
-	for &tr in transforms {
-		if _strip_url_scheme_and_query(tr.rec.url) == clean_url ||
-		   _strip_url_scheme_and_query(tr.rec.file) == clean_url {
-			return &tr, true
+	// 2. Normalized path match (`url` or `file`, latest wins).
+	for i := len(transforms) - 1; i >= 0; i -= 1 {
+		if _strip_url_scheme_and_query(transforms[i].rec.url) == clean_url ||
+		   _strip_url_scheme_and_query(transforms[i].rec.file) == clean_url {
+			return &transforms[i], true
 		}
 	}
-	// 3. Suffix match when Vite emitted root-relative `/src/...` URL.
-	for &tr in transforms {
-		cf := _strip_url_scheme_and_query(tr.rec.file)
-		if len(clean_url) > 1 && strings.has_suffix(cf, clean_url) {
-			return &tr, true
+	// 3. Path-boundary-checked suffix match (e.g. Vite `/src/foo.ts` against `/repo/src/foo.ts`).
+	_ = project_root
+	for i := len(transforms) - 1; i >= 0; i -= 1 {
+		cf := _strip_url_scheme_and_query(transforms[i].rec.file)
+		if len(clean_url) > 1 && (_has_path_boundary_suffix(cf, clean_url) || _has_path_boundary_suffix(clean_url, cf)) {
+			return &transforms[i], true
 		}
 	}
 	return nil, false
 }
 
-@(private = "file", require_results)
-_strip_url_scheme_and_query :: proc(raw: string) -> string {
-	s := raw
-	if strings.has_prefix(s, "file://") {
-		s = s[len("file://"):]
-	}
-	if q := strings.index_byte(s, '?'); q >= 0 {
-		s = s[:q]
-	}
-	return s
-}
-
 @(private = "file")
-_process_v8_script :: proc(
+_collect_v8_script_snapshot :: proc(
 	script_obj: ^json.Object,
-	transforms: []_Compiled_Transform,
-	project_root: string,
-	out_arena: ^arena.Arena,
-	file_accs: ^map[string]^_File_Acc,
+	snap_arena: ^arena.Arena,
+	groups: ^map[string]^_Script_Group,
 	alloc: mem.Allocator,
 ) {
 	url, has_url := json.object_get_string(script_obj, "url")
 	if !has_url || _should_skip_v8_url(url) {
 		return
 	}
-	fns, has_fns := json.object_get_array(script_obj, "functions")
-	if !has_fns || len(fns) == 0 {
+	fns_arr, has_fns := json.object_get_array(script_obj, "functions")
+	if !has_fns || len(fns_arr) == 0 {
 		return
 	}
 
-	tr, has_tr := _match_transform(url, transforms)
-	raw_file := tr.rec.file if (has_tr && len(tr.rec.file) > 0) else url
-	if _should_skip_v8_url(raw_file) {
+	norm_key := _strip_url_scheme_and_query(url)
+	if len(norm_key) == 0 {
 		return
 	}
 
-	// Find `__mimir_cov_anchor__` (`startOffset = W`).
-	// If found -> `base_strip = W + 34`. If absent (raw NODE_V8_COVERAGE) -> `base_strip = 0`.
+	grp, exists := groups^[norm_key]
+	if !exists {
+		key_a, kerr := arena.alloc_string(snap_arena, norm_key)
+		url_a, uerr := arena.alloc_string(snap_arena, url)
+		if kerr != nil || uerr != nil {
+			return
+		}
+		g, gerr := new(_Script_Group, alloc)
+		if gerr != .None {
+			return
+		}
+		g.url = url_a
+		g.snapshots = make([dynamic]_Script_Snapshot, 0, 4, alloc)
+		groups^[key_a] = g
+		grp = g
+	}
+
 	base_strip: u32 = 0
 	found_anchor := false
-	for &fn_val in fns {
+	fns_out, fn_err := arena.alloc_slice(snap_arena, _Raw_Fn, len(fns_arr))
+	if fn_err != nil {
+		return
+	}
+
+	fn_count := 0
+	for &fn_val in fns_arr {
 		fn_obj, fok := json.value_object(&fn_val)
 		if !fok {
 			continue
 		}
 		fn_name, _ := json.object_get_string(fn_obj, "functionName")
-		if fn_name != MIMIR_COV_ANCHOR_NAME {
+		is_block, _ := json.object_get_bool(fn_obj, "isBlockCoverage")
+		ranges_arr, rok := json.object_get_array(fn_obj, "ranges")
+		if !rok || len(ranges_arr) == 0 {
 			continue
 		}
-		ranges, rok := json.object_get_array(fn_obj, "ranges")
-		if rok && len(ranges) > 0 {
-			if r0, r0_ok := json.value_object(&ranges[0]); r0_ok {
+
+		if fn_name == MIMIR_COV_ANCHOR_NAME {
+			if r0, r0_ok := json.value_object(&ranges_arr[0]); r0_ok {
 				if so, so_ok := json.object_get_int(r0, "startOffset"); so_ok && so >= 0 {
 					base_strip = u32(so) + MIMIR_COV_ANCHOR_LEN
 					found_anchor = true
-					break
 				}
 			}
+			continue
 		}
+
+		r_slice, rerr := arena.alloc_slice(snap_arena, _Raw_Range, len(ranges_arr))
+		if rerr != nil {
+			continue
+		}
+		rc := 0
+		for &rv in ranges_arr {
+			robj, robj_ok := json.value_object(&rv)
+			if !robj_ok {
+				continue
+			}
+			rs, s_ok := json.object_get_int(robj, "startOffset")
+			re, e_ok := json.object_get_int(robj, "endOffset")
+			if !s_ok || !e_ok || re <= rs {
+				continue
+			}
+			r_slice[rc] = _Raw_Range{
+				start = rs,
+				end   = re,
+				count = _json_obj_u64(robj, "count"),
+			}
+			rc += 1
+		}
+		if rc == 0 {
+			continue
+		}
+		name_a, _ := arena.alloc_string(snap_arena, fn_name)
+		fns_out[fn_count] = _Raw_Fn{
+			name     = name_a,
+			is_block = is_block,
+			ranges   = r_slice[:rc],
+		}
+		fn_count += 1
 	}
 
-	// Obtain transformed source text for UTF-16 offset -> (line, col) conversion.
+	if fn_count == 0 {
+		return
+	}
+	_, _ = append(&grp.snapshots, _Script_Snapshot{
+		base_strip   = base_strip,
+		found_anchor = found_anchor,
+		fns          = fns_out[:fn_count],
+	})
+}
+
+@(private = "file")
+_merge_and_process_script_group :: proc(
+	grp: ^_Script_Group,
+	transforms: []_Compiled_Transform,
+	project_root: string,
+	canon_root: string,
+	include_tests: bool,
+	sm_arena: ^arena.Arena,
+	out_arena: ^arena.Arena,
+	file_accs: ^map[string]^_File_Acc,
+	alloc: mem.Allocator,
+) {
+	if grp == nil || len(grp.snapshots) == 0 {
+		return
+	}
+
+	tr, has_tr := _match_transform(grp.url, transforms, project_root)
+	raw_file := tr.rec.file if (has_tr && len(tr.rec.file) > 0) else grp.url
+	if _should_skip_v8_url(raw_file) {
+		return
+	}
+
+	// Obtain exact script text (post-ssrTransform code from Debugger.getScriptSource or disk fallback).
 	code := ""
 	owned_code: []u8 = nil
 	defer if owned_code != nil {
@@ -672,14 +947,62 @@ _process_v8_script :: proc(
 		return
 	}
 
-	// If `code` itself still includes the leading anchor prefix, strip it so offset 0
-	// of `code` matches `base_strip = W + 34` exactly.
+	any_anchor := false
+	for snap in grp.snapshots {
+		if snap.found_anchor {
+			any_anchor = true
+			break
+		}
+	}
 	anchor_line_shift: u32 = 0
 	if has_tr && tr.rec.anchor_shifted {
 		anchor_line_shift = 1
 	}
-	if found_anchor && strings.has_prefix(code, MIMIR_COV_ANCHOR_PREFIX) {
+	if any_anchor && strings.has_prefix(code, MIMIR_COV_ANCHOR_PREFIX) {
 		code = code[MIMIR_COV_ANCHOR_LEN:]
+	}
+
+	// P1-4: Resolve sourcemap from transform record, inline `//# sourceMappingURL=data:...`, or external `.map` file!
+	script_dir := _dir_of_path(_strip_url_scheme_and_query(raw_file))
+	sm_ptr: ^Source_Map = nil
+	local_sm: Source_Map
+	map_dir := script_dir
+	if has_tr && tr.has_sm {
+		sm_ptr = &tr.sm
+	} else {
+		sm_url := tr.rec.source_map_url if (has_tr && len(tr.rec.source_map_url) > 0) else ""
+		if len(sm_url) == 0 {
+			sm_url = extract_sourcemap_url_from_code(code)
+		}
+		if len(sm_url) > 0 {
+			sm_json_str := ""
+			owned_sm_json := ""
+			defer if len(owned_sm_json) > 0 {
+				delete(owned_sm_json, alloc)
+			}
+			if strings.has_prefix(sm_url, "data:") {
+				if decoded, d_ok := decode_inline_sourcemap_json(sm_url, alloc); d_ok {
+					owned_sm_json = decoded
+					sm_json_str = decoded
+				}
+			} else {
+				ext_map_path := resolve_sourcemap_source_path(sm_arena, "", sm_url, script_dir, alloc)
+				ext_clean := _strip_url_scheme_and_query(ext_map_path)
+				if len(ext_clean) > 0 && os.is_file(ext_clean) {
+					if mbytes, merr := os.read_entire_file(ext_clean, alloc); merr == nil {
+						owned_sm_json = string(mbytes)
+						sm_json_str = owned_sm_json
+						map_dir = _dir_of_path(ext_clean)
+					}
+				}
+			}
+			if len(sm_json_str) > 0 {
+				if parsed_sm, p_ok := parse_sourcemap_json(sm_arena, sm_json_str, alloc); p_ok {
+					local_sm = parsed_sm
+					sm_ptr = &local_sm
+				}
+			}
+		}
 	}
 
 	tbl, tbl_ok := build_utf16_line_table(code, alloc)
@@ -688,238 +1011,435 @@ _process_v8_script :: proc(
 	}
 	defer utf16_line_table_destroy(&tbl)
 
-	default_rel := relativize_coverage_path(out_arena, raw_file, project_root)
+	default_rel := relativize_coverage_path(out_arena, raw_file, project_root, canon_root)
 	if len(default_rel) == 0 {
 		return
 	}
 
-	// Collect all adjusted ranges across all non-anchor functions in this script.
-	adj_ranges, ar_err := make([dynamic]_Adj_Range, 0, len(fns) * 2, alloc)
-	if ar_err != .None {
+	// Build sorted adjusted range lists per snapshot + union of boundary points + merged function/branch groups.
+	n_snaps := len(grp.snapshots)
+	per_snap_ranges, psr_err := make([][dynamic]_Adj_Range, n_snaps, alloc)
+	if psr_err != .None {
 		return
 	}
-	defer delete(adj_ranges)
+	defer {
+		for s in 0 ..< n_snaps {
+			delete(per_snap_ranges[s])
+		}
+		delete(per_snap_ranges, alloc)
+	}
 
-	pts, pts_err := make([dynamic]u32, 0, len(fns) * 4, alloc)
+	all_pts, pts_err := make([dynamic]u32, 0, 128, alloc)
 	if pts_err != .None {
 		return
 	}
-	defer delete(pts)
+	defer delete(all_pts)
 
-	order_counter: u32 = 0
-	for &fn_val in fns {
-		fn_obj, fok := json.value_object(&fn_val)
-		if !fok {
+	fn_groups, fg_err := make(map[_Fn_Span_Key]^_Fn_Group, 16, alloc)
+	if fg_err != .None {
+		return
+	}
+	defer {
+		for _, fg in fn_groups {
+			delete(fg.children)
+			free(fg, alloc)
+		}
+		delete(fn_groups)
+	}
+
+	for snap, s_idx in grp.snapshots {
+		sr, sr_err := make([dynamic]_Adj_Range, 0, len(snap.fns) * 2, alloc)
+		if sr_err != .None {
 			continue
 		}
-		fn_name, _ := json.object_get_string(fn_obj, "functionName")
-		if fn_name == MIMIR_COV_ANCHOR_NAME {
-			continue
-		}
-		is_block, _ := json.object_get_bool(fn_obj, "isBlockCoverage")
-		ranges, rok := json.object_get_array(fn_obj, "ranges")
-		if !rok || len(ranges) == 0 {
-			continue
-		}
-
-		for &rv, ridx in ranges {
-			robj, robj_ok := json.value_object(&rv)
-			if !robj_ok {
-				continue
-			}
-			raw_s, s_ok := json.object_get_int(robj, "startOffset")
-			raw_e, e_ok := json.object_get_int(robj, "endOffset")
-			if !s_ok || !e_ok || raw_e <= raw_s {
-				continue
-			}
-			cnt := _json_obj_u64(robj, "count")
-
-			// Adjust by `base_strip` (`W + 34` or `0`), clamping out wrapper/anchor bytes.
-			if raw_e <= i64(base_strip) {
-				continue
-			}
-			adj_s := u32(max(raw_s - i64(base_strip), 0))
-			adj_e := min(u32(raw_e - i64(base_strip)), tbl.total_u16_len)
-			if adj_e <= adj_s {
+		order_counter: u32 = 0
+		for fn in snap.fns {
+			if len(fn.ranges) == 0 {
 				continue
 			}
 
-			order_counter += 1
-			_, _ = append(&adj_ranges, _Adj_Range{
-				start = adj_s,
-				end   = adj_e,
-				count = cnt,
-				order = order_counter,
-			})
-			_, _ = append(&pts, adj_s)
-			_, _ = append(&pts, adj_e)
+			fn_adj_s: u32 = 0
+			fn_adj_e: u32 = 0
+			fn_valid := false
+			fn_explicit_user := false
 
-			// Function coverage: top range (`ridx == 0`) of named non-anchor functions.
-			if ridx == 0 && len(fn_name) > 0 && raw_s >= i64(base_strip) {
-				gen_l1, gen_c1 := utf16_offset_to_line_col(&tbl, adj_s)
-				gen_l2, gen_c2 := utf16_offset_to_line_col(&tbl, adj_e - 1)
-				orig_rel, orig_l1 := _remap_pos(
-					out_arena,
-					tr,
-					has_tr,
-					anchor_line_shift,
-					gen_l1,
-					gen_c1,
-					default_rel,
-					project_root,
-				)
-				_, orig_l2 := _remap_pos(
-					out_arena,
-					tr,
-					has_tr,
-					anchor_line_shift,
-					gen_l2,
-					gen_c2,
-					default_rel,
-					project_root,
-				)
-				if orig_l2 < orig_l1 {
-					orig_l2 = orig_l1
+			for r, ridx in fn.ranges {
+				if r.end <= i64(snap.base_strip) {
+					continue
 				}
-				if acc := _get_or_create_file_acc(file_accs, orig_rel, alloc); acc != nil {
-					fn_name_a, _ := arena.alloc_string(out_arena, fn_name)
-					fk := _Fn_Key{line = orig_l1, name = fn_name_a}
-					if existing, ex := acc.fn_accs[fk]; ex {
-						existing.hits += cnt
-						if orig_l2 > existing.end_line {
-							existing.end_line = orig_l2
+				adj_s := u32(max(r.start - i64(snap.base_strip), 0))
+				adj_e := min(u32(r.end - i64(snap.base_strip)), tbl.total_u16_len)
+				if adj_e <= adj_s {
+					continue
+				}
+
+				order_counter += 1
+				_, _ = append(&sr, _Adj_Range{
+					start = adj_s,
+					end   = adj_e,
+					count = r.count,
+					order = order_counter,
+				})
+				_, _ = append(&all_pts, adj_s)
+				_, _ = append(&all_pts, adj_e)
+
+				if ridx == 0 {
+					fn_adj_s = adj_s
+					fn_adj_e = adj_e
+					fn_valid = true
+					fn_explicit_user = r.start >= i64(snap.base_strip)
+					if len(fn.name) > 0 || fn.is_block {
+						fk := _Fn_Span_Key{start = fn_adj_s, end = fn_adj_e}
+						fg, ex := fn_groups[fk]
+						if !ex {
+							nf, nferr := new(_Fn_Group, alloc)
+							if nferr == .None {
+								nf.start = fn_adj_s
+								nf.end = fn_adj_e
+								nf.name = fn.name
+								nf.is_block = fn.is_block
+								nf.explicit_user = fn_explicit_user
+								nf.children = make([dynamic]_Branch_Span, 0, 4, alloc)
+								fn_groups[fk] = nf
+								fg = nf
+							}
+						} else {
+							if len(fg.name) == 0 && len(fn.name) > 0 {
+								fg.name = fn.name
+							}
+							if fn.is_block {
+								fg.is_block = true
+							}
+							if fn_explicit_user {
+								fg.explicit_user = true
+							}
 						}
-						acc.fn_accs[fk] = existing
-					} else {
-						acc.fn_accs[fk] = _Fn_Acc{
-							name     = fn_name_a,
-							line     = orig_l1,
-							end_line = orig_l2,
-							hits     = cnt,
-						}
+					}
+				} else if fn_valid && fn.is_block && r.start >= i64(snap.base_strip) {
+					fk := _Fn_Span_Key{start = fn_adj_s, end = fn_adj_e}
+					if fg, ex := fn_groups[fk]; ex {
+						_append_unique_branch(&fg.children, _Branch_Span{start = adj_s, end = adj_e})
 					}
 				}
 			}
-
-			// Branch coverage: nested block ranges (`ridx > 0`) inside block-coverage functions.
-			if is_block && ridx > 0 && raw_s >= i64(base_strip) {
-				gen_l1, gen_c1 := utf16_offset_to_line_col(&tbl, adj_s)
-				orig_rel, _ := _remap_pos(
-					out_arena,
-					tr,
-					has_tr,
-					anchor_line_shift,
-					gen_l1,
-					gen_c1,
-					default_rel,
-					project_root,
-				)
-				if acc := _get_or_create_file_acc(file_accs, orig_rel, alloc); acc != nil {
-					bk := _Branch_Key{start_u16 = adj_s, end_u16 = adj_e}
-					prev_b, _ := acc.branch_hits[bk]
-					acc.branch_hits[bk] = prev_b + cnt
-				}
-			}
 		}
+
+		// Sort snapshot ranges in V8 nesting tree order: `start ASC, end DESC, order ASC`.
+		if len(sr) > 1 {
+			slice.sort_by(sr[:], proc(a, b: _Adj_Range) -> bool {
+				if a.start != b.start {
+					return a.start < b.start
+				}
+				if a.end != b.end {
+					return a.end > b.end
+				}
+				return a.order < b.order
+			})
+		}
+		per_snap_ranges[s_idx] = sr
 	}
 
-	if len(adj_ranges) == 0 || len(pts) < 2 {
+	if len(all_pts) < 2 {
 		return
 	}
 
 	// Coordinate-compress unique boundary points.
-	slice.sort(pts[:])
+	slice.sort(all_pts[:])
 	unique_n := 1
-	for i in 1 ..< len(pts) {
-		if pts[i] != pts[unique_n - 1] {
-			pts[unique_n] = pts[i]
+	for i in 1 ..< len(all_pts) {
+		if all_pts[i] != all_pts[unique_n - 1] {
+			all_pts[unique_n] = all_pts[i]
 			unique_n += 1
 		}
 	}
-	u_pts := pts[:unique_n]
+	u_pts := all_pts[:unique_n]
+	n_segs := len(u_pts) - 1
 
-	// Compute per-snapshot line hits via innermost-range sweep.
-	// Local snapshot map uses max-hit per line; then we ADD snapshot hits into `file_accs`
-	// so multi-worker runs sum cleanly!
-	snap_lines, sl_err := make(map[_Snap_Line_Key]u64, 64, alloc)
-	if sl_err != .None {
+	merged_seg_counts, mc_err := make([]u64, n_segs, alloc)
+	if mc_err != .None {
 		return
 	}
-	defer delete(snap_lines)
+	defer delete(merged_seg_counts, alloc)
 
-	for i in 0 ..< len(u_pts) - 1 {
-		seg_s := u_pts[i]
-		seg_e := u_pts[i + 1]
+	merged_seg_seen, ms_err := make([]bool, n_segs, alloc)
+	if ms_err != .None {
+		return
+	}
+	defer delete(merged_seg_seen, alloc)
+
+	// P1-9: O(R log R) stack-based sweep line per snapshot!
+	// Automatically inherits tightest enclosing parent count when V8 omitted a child range
+	// whose count equaled its parent (P0-4 true V8 range-tree merge!).
+	active_stack, as_err := make([dynamic]_Adj_Range, 0, 32, alloc)
+	if as_err != .None {
+		return
+	}
+	defer delete(active_stack)
+
+	for s_idx in 0 ..< n_snaps {
+		sr := per_snap_ranges[s_idx][:]
+		if len(sr) == 0 {
+			continue
+		}
+		clear(&active_stack)
+		r_cursor := 0
+		for seg_i in 0 ..< n_segs {
+			seg_s := u_pts[seg_i]
+			for len(active_stack) > 0 && active_stack[len(active_stack) - 1].end <= seg_s {
+				pop(&active_stack)
+			}
+			for r_cursor < len(sr) && sr[r_cursor].start <= seg_s {
+				if sr[r_cursor].end > seg_s {
+					_, _ = append(&active_stack, sr[r_cursor])
+				}
+				r_cursor += 1
+			}
+			if len(active_stack) > 0 {
+				merged_seg_counts[seg_i] += active_stack[len(active_stack) - 1].count
+				merged_seg_seen[seg_i] = true
+			}
+		}
+	}
+
+	// Emit merged line coverage from the O(R log R) swept elementary intervals.
+	for seg_i in 0 ..< n_segs {
+		if !merged_seg_seen[seg_i] {
+			continue
+		}
+		seg_s := u_pts[seg_i]
+		seg_e := u_pts[seg_i + 1]
 		if seg_e <= seg_s {
 			continue
 		}
-
-		// Find innermost (narrowest span) range covering `[seg_s, seg_e)`.
-		best_span := max(u32)
-		best_order: u32 = 0
-		best_count: u64 = 0
-		found := false
-		for r in adj_ranges {
-			if r.start <= seg_s && r.end >= seg_e {
-				span := r.end - r.start
-				if !found || span < best_span || (span == best_span && r.order > best_order) {
-					best_span = span
-					best_order = r.order
-					best_count = r.count
-					found = true
-				}
-			}
-		}
-		if !found {
-			continue
-		}
+		seg_hits := merged_seg_counts[seg_i]
 
 		l1, c1 := utf16_offset_to_line_col(&tbl, seg_s)
 		l2, c2 := utf16_offset_to_line_col(&tbl, seg_e - 1)
 		for ln := l1; ln <= l2; ln += 1 {
 			col_start := c1 if ln == l1 else u32(0)
 			col_end_incl := c2 if ln == l2 else max(u32)
-			first_non_ws_col, has_code := _find_first_non_ws_u16_col(code, &tbl, ln, col_start, col_end_incl)
-			if !has_code {
+			first_col, has_exec := _find_executable_u16_col(code, &tbl, ln, col_start, col_end_incl)
+			if !has_exec {
 				continue
 			}
 			orig_rel, orig_ln := _remap_pos(
 				out_arena,
-				tr,
-				has_tr,
+				sm_ptr,
 				anchor_line_shift,
 				ln,
-				first_non_ws_col,
+				first_col,
 				default_rel,
+				map_dir,
 				project_root,
+				canon_root,
+				alloc,
 			)
 			if orig_ln == 0 || len(orig_rel) == 0 {
 				continue
 			}
-			key := _Snap_Line_Key{rel_path = orig_rel, line = orig_ln}
-			if prev, ex := snap_lines[key]; !ex || best_count > prev {
-				snap_lines[key] = best_count
+			if !include_tests && _is_test_file_path(orig_rel) {
+				continue
+			}
+			if acc := _get_or_create_file_acc(file_accs, orig_rel, alloc); acc != nil {
+				if prev, ex := acc.line_hits[orig_ln]; !ex || seg_hits > prev {
+					acc.line_hits[orig_ln] = seg_hits
+				}
 			}
 		}
 	}
 
-	// Merge snapshot line hits into global `file_accs`.
-	for k, hits in snap_lines {
-		if acc := _get_or_create_file_acc(file_accs, k.rel_path, alloc); acc != nil {
-			prev_h, _ := acc.line_hits[k.line]
-			acc.line_hits[k.line] = prev_h + hits
+	// Emit merged function & branch coverage via true V8 range-tree inheritance (P0-4).
+	for _, fg in fn_groups {
+		merged_parent_count := _sum_enclosing_count_across_snapshots(per_snap_ranges, fg.start, fg.end)
+
+		// Function coverage (named user functions only).
+		if len(fg.name) > 0 && fg.explicit_user {
+			gen_l1, gen_c1 := utf16_offset_to_line_col(&tbl, fg.start)
+			gen_l2, gen_c2 := utf16_offset_to_line_col(&tbl, fg.end - 1)
+			orig_rel, orig_l1 := _remap_pos(
+				out_arena,
+				sm_ptr,
+				anchor_line_shift,
+				gen_l1,
+				gen_c1,
+				default_rel,
+				map_dir,
+				project_root,
+				canon_root,
+				alloc,
+			)
+			if orig_l1 > 0 && len(orig_rel) > 0 && (include_tests || !_is_test_file_path(orig_rel)) {
+				_, orig_l2 := _remap_pos(
+					out_arena,
+					sm_ptr,
+					anchor_line_shift,
+					gen_l2,
+					gen_c2,
+					default_rel,
+					map_dir,
+					project_root,
+					canon_root,
+					alloc,
+				)
+				if orig_l2 < orig_l1 {
+					orig_l2 = orig_l1
+				}
+				if acc := _get_or_create_file_acc(file_accs, orig_rel, alloc); acc != nil {
+					// P2: Look up by raw `fg.name` BEFORE cloning into `out_arena`.
+					probe_fk := _Fn_Key{line = orig_l1, name = fg.name}
+					if existing, ex := acc.fn_accs[probe_fk]; ex {
+						existing.hits += merged_parent_count
+						if orig_l2 > existing.end_line {
+							existing.end_line = orig_l2
+						}
+						acc.fn_accs[probe_fk] = existing
+					} else {
+						fn_name_a, _ := arena.alloc_string(out_arena, fg.name)
+						ins_fk := _Fn_Key{line = orig_l1, name = fn_name_a}
+						acc.fn_accs[ins_fk] = _Fn_Acc{
+							name     = fn_name_a,
+							line     = orig_l1,
+							end_line = orig_l2,
+							hits     = merged_parent_count,
+						}
+					}
+				}
+			}
+		}
+
+		// Branch coverage (P0-4 true V8 range-tree merge across all snapshots!).
+		if fg.is_block && len(fg.children) > 0 {
+			for child in fg.children {
+				merged_child_count := _sum_enclosing_count_across_snapshots(per_snap_ranges, child.start, child.end)
+				gen_l1, gen_c1 := utf16_offset_to_line_col(&tbl, child.start)
+				orig_rel, orig_l1 := _remap_pos(
+					out_arena,
+					sm_ptr,
+					anchor_line_shift,
+					gen_l1,
+					gen_c1,
+					default_rel,
+					map_dir,
+					project_root,
+					canon_root,
+					alloc,
+				)
+				if orig_l1 == 0 || len(orig_rel) == 0 {
+					continue
+				}
+				if !include_tests && _is_test_file_path(orig_rel) {
+					continue
+				}
+				if acc := _get_or_create_file_acc(file_accs, orig_rel, alloc); acc != nil {
+					bk := _Branch_Key{start_u16 = child.start, end_u16 = child.end, tag = 0}
+					prev_b, _ := acc.branch_hits[bk]
+					acc.branch_hits[bk] = prev_b + merged_child_count
+
+					// When V8 emitted only 1 explicit child range inside a hit parent because
+					// the taken sibling branch had `count === parent.count`, credit the implicit
+					// taken sibling arm (`1/2 = 50%` on a single-branch hit!).
+					if len(fg.children) == 1 && merged_parent_count > 0 && merged_child_count < merged_parent_count {
+						sib_bk := _Branch_Key{start_u16 = fg.start, end_u16 = fg.end, tag = 1}
+						prev_sib, _ := acc.branch_hits[sib_bk]
+						acc.branch_hits[sib_bk] = prev_sib + (merged_parent_count - merged_child_count)
+					}
+				}
+			}
 		}
 	}
 }
 
 @(private = "file")
-_Snap_Line_Key :: struct {
-	rel_path: string,
-	line:     u32,
+_append_unique_branch :: proc(list: ^[dynamic]_Branch_Span, cand: _Branch_Span) {
+	for existing in list^ {
+		if existing.start == cand.start && existing.end == cand.end {
+			return
+		}
+	}
+	_, _ = append(list, cand)
+}
+
+// Finds the tightest range enclosing `[q_start, q_end)` in a snapshot's sorted range slice
+// (`start ASC, end DESC, order ASC`) using binary search for the rightmost `r.start <= q_start`,
+// then scanning backward for the narrowest enclosing span!
+@(private = "file", require_results)
+_enclosing_count_in_snapshot :: proc "contextless" (ranges: []_Adj_Range, q_start, q_end: u32) -> (count: u64, found: bool) {
+	if len(ranges) == 0 {
+		return 0, false
+	}
+	// Binary search for first index with `r.start > q_start`.
+	lo := 0
+	hi := len(ranges)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if ranges[mid].start <= q_start {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	best_span := max(u32)
+	best_order: u32 = 0
+	best_count: u64 = 0
+	for i := lo - 1; i >= 0; i -= 1 {
+		r := ranges[i]
+		if r.end >= q_end {
+			span := r.end - r.start
+			if !found || span < best_span || (span == best_span && r.order > best_order) {
+				best_span = span
+				best_order = r.order
+				best_count = r.count
+				found = true
+			}
+			// Exact match cannot be beaten by any earlier wider range.
+			if r.start == q_start && r.end == q_end {
+				break
+			}
+		}
+	}
+	return best_count, found
 }
 
 @(private = "file", require_results)
-_find_first_non_ws_u16_col :: proc(
+_sum_enclosing_count_across_snapshots :: proc "contextless" (
+	per_snap: [][dynamic]_Adj_Range,
+	q_start, q_end: u32,
+) -> u64 {
+	total: u64 = 0
+	for sr in per_snap {
+		if c, ok := _enclosing_count_in_snapshot(sr[:], q_start, q_end); ok {
+			total += c
+		}
+	}
+	return total
+}
+
+// P1-9: Returns true iff a line's trimmed content is non-executable boilerplate
+// (blank, comment-only `//` / `/* ... */` / `* ...`, or bare closing braces `}`, `};`, `});`, `},`, `]`, `);`).
+@(private = "file", require_results)
+_is_non_executable_line :: proc(line: string) -> bool {
+	t := strings.trim_space(line)
+	if len(t) == 0 {
+		return true
+	}
+	if strings.has_prefix(t, "//") || strings.has_prefix(t, "/*") ||
+	   strings.has_prefix(t, "*/") || strings.has_prefix(t, "* ") || t == "*" {
+		return true
+	}
+	// Bare closing delimiter / semicolon boilerplate lines (`}`, `};`, `});`, `},`, `]`, `];`, `);`, `;`).
+	for i in 0 ..< len(t) {
+		switch t[i] {
+		case '}', ')', ']', ';', ',', ' ', '\t':
+			continue
+		case:
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_find_executable_u16_col :: proc(
 	code: string,
 	tbl: ^Utf16_Line_Table,
 	line_1based: u32,
@@ -927,7 +1447,7 @@ _find_first_non_ws_u16_col :: proc(
 	col_end_incl: u32,
 ) -> (
 	col_0based: u32,
-	has_non_ws: bool,
+	has_exec: bool,
 ) {
 	idx := int(line_1based) - 1
 	if idx < 0 || idx >= len(tbl.line_byte_starts) {
@@ -939,6 +1459,10 @@ _find_first_non_ws_u16_col :: proc(
 		b_end = int(tbl.line_byte_starts[idx + 1])
 	}
 	if b_start >= b_end {
+		return 0, false
+	}
+	full_line := code[b_start:b_end]
+	if _is_non_executable_line(full_line) {
 		return 0, false
 	}
 
@@ -969,37 +1493,50 @@ _find_first_non_ws_u16_col :: proc(
 	return 0, false
 }
 
+// P0-5: When a valid sourcemap with mapped segments is present and `sourcemap_lookup_line_best`
+// returns `found == false` (unmapped synthetic boilerplate like `__vite_ssr_exports__`,
+// `$.template`, `export {}`), returns `("", 0)` so synthetic lines are NEVER falsely attributed!
 @(private = "file", require_results)
 _remap_pos :: proc(
 	out_arena: ^arena.Arena,
-	tr: ^_Compiled_Transform,
-	has_tr: bool,
+	sm: ^Source_Map,
 	anchor_line_shift: u32,
 	gen_line: u32,
 	gen_col: u32,
 	default_rel: string,
+	map_dir: string,
 	project_root: string,
+	canon_root: string,
+	alloc: mem.Allocator,
 ) -> (
 	rel_path: string,
 	orig_line: u32,
 ) {
-	if has_tr && tr != nil && tr.has_sm {
-		mapped := sourcemap_lookup_line_best(&tr.sm, gen_line + anchor_line_shift, gen_col)
-		if mapped.found {
-			if len(mapped.source) > 0 {
-				src_path := mapped.source
-				if len(tr.sm.source_root) > 0 && !strings.has_prefix(src_path, "/") && !strings.has_prefix(src_path, "file://") {
-					combined, cerr := arena.alloc_concat(out_arena, tr.sm.source_root, src_path)
-					if cerr == nil {
-						src_path = combined
-					}
-				}
-				return relativize_coverage_path(out_arena, src_path, project_root), mapped.line
-			}
-			return default_rel, mapped.line
+	if sm != nil && sm.valid && len(sm.segments) > 0 {
+		mapped := sourcemap_lookup_line_best(sm, gen_line + anchor_line_shift, gen_col)
+		if !mapped.found {
+			return "", 0
 		}
+		if len(mapped.source) > 0 {
+			resolved := resolve_sourcemap_source_path(out_arena, sm.source_root, mapped.source, map_dir, alloc)
+			return relativize_coverage_path(out_arena, resolved, project_root, canon_root), mapped.line
+		}
+		return default_rel, mapped.line
 	}
 	return default_rel, gen_line
+}
+
+@(private = "file", require_results)
+_dir_of_path :: proc "contextless" (p: string) -> string {
+	for i := len(p) - 1; i >= 0; i -= 1 {
+		if p[i] == '/' || p[i] == '\\' {
+			if i == 0 {
+				return "/"
+			}
+			return p[:i]
+		}
+	}
+	return ""
 }
 
 @(private = "file", require_results)
@@ -1013,6 +1550,9 @@ _finalize_file_acc :: proc(
 		rel_path = rel_path,
 	}
 
+	cov_lines, _ := make([dynamic]u32, 0, len(acc.line_hits), alloc)
+	defer delete(cov_lines)
+
 	uncov_lines, _ := make([dynamic]u32, 0, len(acc.line_hits), alloc)
 	defer delete(uncov_lines)
 
@@ -1020,10 +1560,12 @@ _finalize_file_acc :: proc(
 		fc.lines_total += 1
 		if hits > 0 {
 			fc.lines_hit += 1
+			_, _ = append(&cov_lines, ln)
 		} else {
 			_, _ = append(&uncov_lines, ln)
 		}
 	}
+	fc.covered_lines = coalesce_line_ranges(cov_lines[:], out_arena)
 	fc.uncovered_lines = coalesce_line_ranges(uncov_lines[:], out_arena)
 
 	for _, hits in acc.branch_hits {

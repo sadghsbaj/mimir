@@ -18,9 +18,9 @@ write_json_string_content :: proc(w: io.Writer, s: string) -> io.Error {
 			r, size := utf8.decode_rune_in_string(s[i:])
 			if r == utf8.RUNE_ERROR && size == 1 {
 				if i > seg_start {
-					_, _ = io.write_string(w, s[seg_start:i])
+					io.write_string(w, s[seg_start:i]) or_return
 				}
-				_, _ = io.write_string(w, `\uFFFD`)
+				io.write_string(w, `\uFFFD`) or_return
 				i += 1
 				seg_start = i
 				continue
@@ -47,10 +47,10 @@ write_json_string_content :: proc(w: io.Writer, s: string) -> io.Error {
 		case:
 			if b < 0x20 {
 				if i > seg_start {
-					_, _ = io.write_string(w, s[seg_start:i])
+					io.write_string(w, s[seg_start:i]) or_return
 				}
 				buf := [6]u8{'\\', 'u', '0', '0', hex[(b >> 4) & 0xf], hex[b & 0xf]}
-				_, _ = io.write(w, buf[:])
+				io.write(w, buf[:]) or_return
 				i += 1
 				seg_start = i
 				continue
@@ -59,15 +59,14 @@ write_json_string_content :: proc(w: io.Writer, s: string) -> io.Error {
 			continue
 		}
 		if i > seg_start {
-			_, _ = io.write_string(w, s[seg_start:i])
+			io.write_string(w, s[seg_start:i]) or_return
 		}
-		_, _ = io.write_string(w, esc)
+		io.write_string(w, esc) or_return
 		i += 1
 		seg_start = i
 	}
 	if seg_start < len(s) {
-		_, err := io.write_string(w, s[seg_start:])
-		return err
+		io.write_string(w, s[seg_start:]) or_return
 	}
 	return .None
 }
@@ -95,6 +94,14 @@ format_run_result_compact :: proc(w: io.Writer, res: ^Test_Run_Result) {
 		return
 	}
 
+	if len(res.stderr_tail) > 0 {
+		_, _ = io.write_string(w, `,"stderr_tail":`)
+		_ = write_json_string(w, res.stderr_tail)
+	}
+	if len(res.stdout_tail) > 0 && (res.status == .Runner_Error || res.status == .Timeout || (res.status == .Fail && len(res.failures) == 0)) {
+		_, _ = io.write_string(w, `,"stdout_tail":`)
+		_ = write_json_string(w, res.stdout_tail)
+	}
 	if res.has_scope {
 		_ = fmt.wprintf(
 			w,
@@ -181,7 +188,9 @@ format_run_result_compact :: proc(w: io.Writer, res: ^Test_Run_Result) {
 		_ = io.write_byte(w, '\n')
 	}
 
-	if res.status == .Runner_Error && len(res.stderr_tail) > 0 {
+	// P2: Surface stderr_tail on Timeout as well as Runner_Error (and unexplained Fail).
+	if (res.status == .Runner_Error || res.status == .Timeout || (res.status == .Fail && len(res.failures) == 0)) &&
+	   len(res.stderr_tail) > 0 {
 		_, _ = io.write_string(w, "stderr: ")
 		_write_single_line(w, res.stderr_tail)
 		_ = io.write_byte(w, '\n')
@@ -269,6 +278,14 @@ format_run_result_jsonl :: proc(w: io.Writer, res: ^Test_Run_Result) {
 		res.suites_total,
 		"true" if res.report_valid else "false",
 	)
+	if len(res.stderr_tail) > 0 {
+		_, _ = io.write_string(w, `,"stderr_tail":`)
+		_ = write_json_string(w, res.stderr_tail)
+	}
+	if len(res.stdout_tail) > 0 && (res.status == .Runner_Error || res.status == .Timeout || (res.status == .Fail && len(res.failures) == 0)) {
+		_, _ = io.write_string(w, `,"stdout_tail":`)
+		_ = write_json_string(w, res.stdout_tail)
+	}
 	if res.has_scope {
 		_, _ = io.write_string(w, `,"scope":{"scope":`)
 		_ = write_json_string(w, res.scope.scope)

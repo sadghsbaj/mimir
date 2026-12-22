@@ -11,8 +11,8 @@ import "core:os"
 import "core:time"
 
 @(private = "package", require_results)
-_current_pid_platform :: proc "contextless" () -> i64 {
-	return 0
+_current_pid_platform :: proc() -> i64 {
+	return i64(os.get_pid())
 }
 
 @(private = "package", require_results)
@@ -100,10 +100,14 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 
 	state, wait_err := os.process_wait(proc_handle, wait_timeout)
 	timed_out := false
+	final_err: Proc_Error = .None
 	if wait_err == .Timeout {
 		timed_out = true
+		final_err = .Timeout
 		_ = os.process_kill(proc_handle)
 		state, _ = os.process_wait(proc_handle)
+	} else if wait_err != nil {
+		final_err = .IO_Error
 	}
 
 	elapsed_ms := i64(time.duration_milliseconds(time.tick_since(start_tick)))
@@ -115,6 +119,6 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 		timed_out  = timed_out,
 		exited     = state.exited,
 		elapsed_ms = elapsed_ms,
-		err        = .Timeout if timed_out else .None,
+		err        = final_err,
 	}
 }

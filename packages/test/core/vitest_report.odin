@@ -181,6 +181,7 @@ build_vitest_args :: proc(
 	}
 
 	// Positional targets: raw normalized relative paths (NO regex escaping!).
+	// P2: Prefix paths starting with `-` with `./` so Vitest never parses them as CLI flags.
 	for tgt in opts.targets {
 		if len(tgt) == 0 {
 			continue
@@ -191,6 +192,11 @@ build_vitest_args :: proc(
 		}
 		if len(norm) == 0 {
 			continue
+		}
+		if norm[0] == '-' {
+			prefixed := fmt.aprintf("./%s", norm, allocator = alloc)
+			delete(norm, alloc)
+			norm = prefixed
 		}
 		if _, aerr := append(&args, norm); aerr != .None {
 			delete(norm, alloc)
@@ -244,6 +250,19 @@ run_vitest :: proc(opts: Run_Options, alloc: mem.Allocator) -> Test_Run_Result {
 	defer runner_spec_destroy(&spec)
 
 	res.runner = spec.kind
+
+	// P1-5: Reject `.Node` cleanly instead of passing Vitest-only flags (`--reporter=json`) to `node --test`.
+	if spec.kind == .Node {
+		res.status = .Runner_Error
+		_append_diag(
+			&res,
+			DIAG_X_TEST_RUNNER_FAILED,
+			"run_vitest does not support native node --test runner flags",
+			"use runner_kind = .Vitest or invoke node --test directly via run_command_with_pgid_timeout",
+			spec.project_root,
+		)
+		return res
+	}
 
 	sb, sb_ok := create_run_sandbox(opts.cache_dir, spec.project_root, alloc, opts.keep_sandbox)
 	if !sb_ok {
@@ -323,14 +342,18 @@ run_vitest :: proc(opts: Run_Options, alloc: mem.Allocator) -> Test_Run_Result {
 		raw_json, rerr := os.read_entire_file(sb.report_path, alloc)
 		if rerr == nil {
 			defer delete(raw_json, alloc)
-			if _parse_vitest_report_into(&res, string(raw_json), spec.project_root, alloc) {
+			report_success := true
+			if _parse_vitest_report_into(&res, string(raw_json), spec.project_root, &report_success, alloc) {
 				res.report_valid = true
 				if res.failed > 0 || res.suites_failed > 0 || len(res.failures) > 0 {
 					res.status = .Fail
+				} else if res.exit_code != 0 || !report_success {
+					// P1-6: Unhandled error / worker crash / user threshold exit with 0 parsed failures.
+					res.status = .Fail
+					_attach_stdio_tails(&res, sb.stdout_log, sb.stderr_log, alloc)
+					_append_unhandled_exit_failure(&res)
 				} else if res.total == 0 && res.suites_total == 0 {
 					res.status = .Pass if (opts.pass_with_no_tests && res.exit_code == 0) else .No_Tests
-				} else if res.exit_code != 0 {
-					res.status = .Fail
 				} else {
 					res.status = .Pass
 				}
@@ -382,7 +405,8 @@ parse_vitest_report :: proc(
 		return {}, false
 	}
 	res.runner = .Vitest
-	if !_parse_vitest_report_into(&res, json_text, project_root, alloc) {
+	report_success := true
+	if !_parse_vitest_report_into(&res, json_text, project_root, &report_success, alloc) {
 		res.status = .Runner_Error
 		_append_diag(
 			&res,
@@ -394,8 +418,11 @@ parse_vitest_report :: proc(
 		return res, false
 	}
 	res.report_valid = true
-	if res.failed > 0 || res.suites_failed > 0 || len(res.failures) > 0 {
+	if res.failed > 0 || res.suites_failed > 0 || len(res.failures) > 0 || !report_success {
 		res.status = .Fail
+		if len(res.failures) == 0 && !report_success {
+			_append_unhandled_exit_failure(&res)
+		}
 	} else if res.total == 0 && res.suites_total == 0 {
 		res.status = .No_Tests
 	} else {
@@ -445,7 +472,11 @@ _strip_ansi_into_buf :: proc "contextless" (s: string, dst: []u8) -> int {
 	n := len(s)
 	for i < n {
 		b := s[i]
-		if b == 0x1b && i + 1 < n {
+		if b == 0x1b {
+			if i + 1 >= n {
+				// P2: Drop lone trailing ESC byte at EOF.
+				break
+			}
 			next := s[i + 1]
 			if next == '[' {
 				// CSI sequence: ESC [ <params/intermediates> <final byte 0x40..0x7E>
@@ -473,9 +504,13 @@ _strip_ansi_into_buf :: proc "contextless" (s: string, dst: []u8) -> int {
 					i += 1
 				}
 				continue
-			} else {
-				// 2-byte ESC sequence.
+			} else if next >= 0x20 && next <= 0x7e {
+				// Standard 2-byte ESC sequence (never eat control chars like `\n` or `\r`).
 				i += 2
+				continue
+			} else {
+				// Lone ESC before control character -> drop ESC only.
+				i += 1
 				continue
 			}
 		}
@@ -517,10 +552,16 @@ _parse_vitest_report_into :: proc(
 	res: ^Test_Run_Result,
 	json_text: string,
 	project_root: string,
+	out_report_success: ^bool,
 	alloc: mem.Allocator,
 ) -> bool {
 	if res == nil || res._arena == nil || len(json_text) == 0 {
 		return false
+	}
+
+	canon_root, cr_ok := _canonicalize_path_alloc(project_root, alloc)
+	defer if cr_ok && len(canon_root) > 0 {
+		delete(canon_root, alloc)
 	}
 
 	scratch: arena.Arena
@@ -550,6 +591,14 @@ _parse_vitest_report_into :: proc(
 		return false
 	}
 
+	if out_report_success != nil {
+		if succ, has_succ := json.object_get_bool(root_obj, "success"); has_succ {
+			out_report_success^ = succ
+		} else {
+			out_report_success^ = true
+		}
+	}
+
 	if v, ok := _json_obj_int(root_obj, "numPassedTests"); ok {
 		res.passed = v
 	}
@@ -575,6 +624,9 @@ _parse_vitest_report_into :: proc(
 		res.suites_total = v
 	}
 
+	report_start_ms, has_start_ms := _json_obj_i64(root_obj, "startTime")
+	max_end_ms: i64 = 0
+
 	failures_dyn, f_err := make([dynamic]Test_Failure, 0, 16, alloc)
 	if f_err != .None {
 		return false
@@ -587,8 +639,11 @@ _parse_vitest_report_into :: proc(
 		if !sok {
 			continue
 		}
+		if et, has_et := _json_obj_i64(suite_obj, "endTime"); has_et && et > max_end_ms {
+			max_end_ms = et
+		}
 		raw_file, _ := json.object_get_string(suite_obj, "name")
-		rel_file := _relativize_path_arena(out_arena, raw_file, project_root)
+		rel_file := _relativize_path_arena(out_arena, raw_file, project_root, canon_root)
 		suite_status, _ := json.object_get_string(suite_obj, "status")
 		suite_msg_raw, _ := json.object_get_string(suite_obj, "message")
 
@@ -624,7 +679,7 @@ _parse_vitest_report_into :: proc(
 			clean_msg := _strip_ansi_arena(&scratch, raw_msg)
 
 			concise_msg, expected, got := _extract_failure_summary(out_arena, clean_msg)
-			frames := _parse_and_filter_stack_frames(out_arena, clean_msg, project_root, alloc)
+			frames := _parse_and_filter_stack_frames(out_arena, clean_msg, project_root, canon_root, alloc)
 
 			// Backfill line/col from top relevant stack frame when Vitest omitted `location`.
 			if line == 0 && len(frames) > 0 {
@@ -661,7 +716,7 @@ _parse_vitest_report_into :: proc(
 				clean_suite_msg = "test suite failed to load or execute"
 			}
 			concise_msg, expected, got := _extract_failure_summary(out_arena, clean_suite_msg)
-			frames := _parse_and_filter_stack_frames(out_arena, clean_suite_msg, project_root, alloc)
+			frames := _parse_and_filter_stack_frames(out_arena, clean_suite_msg, project_root, canon_root, alloc)
 
 			line: u32 = 0
 			col: u32 = 0
@@ -695,6 +750,11 @@ _parse_vitest_report_into :: proc(
 		res.failures = cloned
 	}
 
+	// P2: Derive report duration from `startTime` / max `endTime` when not set by process wall clock.
+	if res.duration_ms == 0 && has_start_ms && max_end_ms > report_start_ms {
+		res.duration_ms = max_end_ms - report_start_ms
+	}
+
 	// Reconcile suite failure count if report omitted top-level counters.
 	if res.suites_total == 0 && len(test_results) > 0 {
 		res.suites_total = len(test_results)
@@ -704,6 +764,17 @@ _parse_vitest_report_into :: proc(
 	}
 
 	return true
+}
+
+@(private = "file", require_results)
+_json_obj_i64 :: proc "contextless" (obj: ^json.Object, key: string) -> (i64, bool) {
+	if v, ok := json.object_get_int(obj, key); ok {
+		return v, true
+	}
+	if f, ok := json.object_get_float(obj, key); ok {
+		return i64(f), true
+	}
+	return 0, false
 }
 
 @(private = "file", require_results)
@@ -921,6 +992,11 @@ _parse_chai_expected_line :: proc(line: string) -> (got: string, expected: strin
 	}
 	body := s[len("expected "):]
 
+	// P2: Negated Chai assertions (`expected X not to equal Y`) do not specify `expected = Y`.
+	if strings.contains(body, " not to ") {
+		return "", "", false
+	}
+
 	seps := [7]string{
 		" to deeply equal ",
 		" to strictly equal ",
@@ -970,6 +1046,7 @@ _parse_and_filter_stack_frames :: proc(
 	a: ^arena.Arena,
 	clean_msg: string,
 	project_root: string,
+	canon_root: string,
 	alloc: mem.Allocator,
 ) -> []Stack_Frame {
 	if len(clean_msg) == 0 {
@@ -1001,11 +1078,30 @@ _parse_and_filter_stack_frames :: proc(
 			continue
 		}
 
+		// P1-1: Match balanced `(...)` from the right so SvelteKit/Next/Astro route-group
+		// paths like `/repo/src/routes/(marketing)/+page.test.ts:12:5` are NOT sliced in half!
 		fn_name := ""
 		loc_str := body
-		if open_p := strings.last_index_byte(body, '('); open_p >= 0 && body[len(body) - 1] == ')' {
-			fn_name = strings.trim_space(body[:open_p])
-			loc_str = body[open_p + 1:len(body) - 1]
+		if body[len(body) - 1] == ')' {
+			depth := 0
+			match_open := -1
+			for idx := len(body) - 1; idx >= 0; idx -= 1 {
+				if body[idx] == ')' {
+					depth += 1
+				} else if body[idx] == '(' {
+					depth -= 1
+					if depth == 0 {
+						match_open = idx
+						break
+					}
+				}
+			}
+			if match_open > 0 && body[match_open - 1] == ' ' {
+				fn_name = strings.trim_space(body[:match_open])
+				loc_str = body[match_open + 1:len(body) - 1]
+			} else if match_open == 0 {
+				loc_str = body[1:len(body) - 1]
+			}
 		}
 
 		file_part, ln, cn, parsed_ok := _split_file_line_col(loc_str)
@@ -1016,7 +1112,7 @@ _parse_and_filter_stack_frames :: proc(
 			continue
 		}
 
-		rel_file := _relativize_path_arena(a, file_part, project_root)
+		rel_file := _relativize_path_arena(a, file_part, project_root, canon_root)
 		if _is_internal_stack_path(rel_file) {
 			continue
 		}
@@ -1072,20 +1168,69 @@ _split_file_line_col :: proc(s: string) -> (file: string, line: u32, col: u32, o
 }
 
 @(private = "file", require_results)
-_relativize_path_arena :: proc(a: ^arena.Arena, raw_path: string, project_root: string) -> string {
+_strip_root_prefix :: proc "contextless" (norm: string, root: string) -> (string, bool) {
+	if len(root) == 0 {
+		return norm, false
+	}
+	root_end := len(root)
+	for root_end > 1 && (root[root_end - 1] == '/' || root[root_end - 1] == '\\') {
+		root_end -= 1
+	}
+	if root_end == 0 || len(norm) <= root_end || norm[root_end] != '/' {
+		return norm, false
+	}
+	for k in 0 ..< root_end {
+		rc := '/' if root[k] == '\\' else root[k]
+		if norm[k] != rc {
+			return norm, false
+		}
+	}
+	return norm[root_end + 1:], true
+}
+
+@(private = "file", require_results)
+_is_win_drive_after_slash :: #force_inline proc "contextless" (s: string) -> bool {
+	if len(s) < 3 || s[0] != '/' || s[2] != ':' {
+		return false
+	}
+	ch := s[1]
+	return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+}
+
+// P1-2: Relativizes raw file paths and URLs cleanly:
+// - Only percent-decodes `%XX` when `file://` URL scheme was present (preserves literal `100%20off.ts`).
+// - Handles `file://localhost/...`, Windows `file:///C:/...`, and Vite `/@fs/...` prefixes.
+// - Matches against both `project_root` and canonicalized `canon_root` (macOS `/var` -> `/private/var`).
+@(private = "file", require_results)
+_relativize_path_arena :: proc(
+	a: ^arena.Arena,
+	raw_path: string,
+	project_root: string,
+	canon_root: string = "",
+) -> string {
 	if len(raw_path) == 0 {
 		return ""
 	}
 	p := raw_path
-	if strings.has_prefix(p, "file://") {
+	is_url := false
+	if strings.has_prefix(p, "file://localhost/") {
+		p = p[len("file://localhost"):]
+		is_url = true
+	} else if strings.has_prefix(p, "file://") {
 		p = p[len("file://"):]
+		is_url = true
 	}
-	// Strip Vite `?v=...` query suffix if present.
 	if q := strings.index_byte(p, '?'); q >= 0 {
 		p = p[:q]
 	}
+	// Strip Vite's `/@fs/` prefix while preserving leading `/` on POSIX and stripping leading `/` before `X:` on Windows.
+	if strings.has_prefix(p, "/@fs/") {
+		p = p[len("/@fs"):] // Keeps leading `/` (e.g. `/Users/...` or `/C:/...`)
+	}
+	if _is_win_drive_after_slash(p) {
+		p = p[1:]
+	}
 
-	// Normalize slashes and percent-decode `%20` etc. into arena buffer.
 	buf, err := arena.alloc_slice(a, u8, len(p))
 	if err != nil {
 		return ""
@@ -1094,7 +1239,7 @@ _relativize_path_arena :: proc(a: ^arena.Arena, raw_path: string, project_root: 
 	i := 0
 	for i < len(p) {
 		ch := p[i]
-		if ch == '%' && i + 2 < len(p) {
+		if is_url && ch == '%' && i + 2 < len(p) {
 			hi := _hex_val(p[i + 1])
 			lo := _hex_val(p[i + 2])
 			if hi >= 0 && lo >= 0 {
@@ -1113,25 +1258,16 @@ _relativize_path_arena :: proc(a: ^arena.Arena, raw_path: string, project_root: 
 		w += 1
 	}
 	norm := string(buf[:w])
+	if _is_win_drive_after_slash(norm) {
+		norm = norm[1:]
+	}
 
-	if len(project_root) > 0 {
-		// Normalize project_root trailing slash for prefix match.
-		root_end := len(project_root)
-		for root_end > 1 && (project_root[root_end - 1] == '/' || project_root[root_end - 1] == '\\') {
-			root_end -= 1
-		}
-		if root_end > 0 && len(norm) > root_end && norm[root_end] == '/' {
-			matched := true
-			for k in 0 ..< root_end {
-				rc := '/' if project_root[k] == '\\' else project_root[k]
-				if norm[k] != rc {
-					matched = false
-					break
-				}
-			}
-			if matched {
-				return norm[root_end + 1:]
-			}
+	if rel, ok := _strip_root_prefix(norm, project_root); ok {
+		return rel
+	}
+	if len(canon_root) > 0 && canon_root != project_root {
+		if rel, ok := _strip_root_prefix(norm, canon_root); ok {
+			return rel
 		}
 	}
 
@@ -1187,6 +1323,36 @@ _append_diag :: proc(
 }
 
 @(private = "file")
+_append_unhandled_exit_failure :: proc(res: ^Test_Run_Result) {
+	if res == nil || res._arena == nil {
+		return
+	}
+	a := res._arena
+	msg_src := res.stderr_tail
+	if len(msg_src) == 0 {
+		msg_src = res.stdout_tail
+	}
+	if len(msg_src) == 0 {
+		msg_src = "runner reported failure without per-test assertion failures (unhandled error, worker crash, or threshold)"
+	}
+	concise := _truncate_utf8_arena(a, msg_src, MAX_MESSAGE_BYTES)
+	name_s, _ := arena.alloc_string(a, "(unhandled)")
+	next, err := arena.alloc_slice(a, Test_Failure, len(res.failures) + 1)
+	if err != nil {
+		return
+	}
+	if len(res.failures) > 0 {
+		copy(next[:len(res.failures)], res.failures)
+	}
+	next[len(res.failures)] = Test_Failure{
+		name    = name_s,
+		kind    = .Unhandled_Error,
+		message = concise,
+	}
+	res.failures = next
+}
+
+@(private = "file")
 _attach_stdio_tails :: proc(res: ^Test_Run_Result, stdout_path, stderr_path: string, alloc: mem.Allocator) {
 	if res == nil || res._arena == nil {
 		return
@@ -1195,31 +1361,60 @@ _attach_stdio_tails :: proc(res: ^Test_Run_Result, stdout_path, stderr_path: str
 	res.stderr_tail = _read_clean_tail(res._arena, stderr_path, MAX_STDIO_TAIL_BYTES, alloc)
 }
 
-@(private = "file", require_results)
+// P1-8: Bounded tail reader using `os.open` + `os.file_size` + `os.seek` + `os.read`
+// so multi-hundred-megabyte runaway logs never cause an OOM spike.
+@(private = "package", require_results)
 _read_clean_tail :: proc(a: ^arena.Arena, path: string, max_bytes: int, alloc: mem.Allocator) -> string {
-	if len(path) == 0 || !os.is_file(path) {
+	if len(path) == 0 || max_bytes <= 0 || !os.is_file(path) {
 		return ""
 	}
-	data, err := os.read_entire_file(path, alloc)
-	if err != nil || len(data) == 0 {
-		if len(data) > 0 {
-			delete(data, alloc)
-		}
+	f, oerr := os.open(path)
+	if oerr != nil || f == nil {
 		return ""
 	}
-	defer delete(data, alloc)
+	defer _ = os.close(f)
 
-	s := string(data)
-	if len(s) > max_bytes {
-		start := len(s) - max_bytes
-		// Advance past any UTF-8 continuation bytes.
-		for start < len(s) && (s[start] & 0xc0) == 0x80 {
-			start += 1
-		}
-		s = s[start:]
+	sz, serr := os.file_size(f)
+	if serr != nil || sz <= 0 {
+		return ""
 	}
-	// Strip ANSI escapes and verify UTF-8 cleanliness via `_strip_ansi_arena`.
-	cleaned := _strip_ansi_arena(a, s)
+	to_read := int(min(sz, i64(max_bytes)))
+	start_off := sz - i64(to_read)
+	if start_off > 0 {
+		if _, seek_err := os.seek(f, start_off, .Start); seek_err != nil {
+			return ""
+		}
+	}
+
+	buf, berr := make([]u8, to_read, alloc)
+	if berr != .None {
+		return ""
+	}
+	defer delete(buf, alloc)
+
+	total := 0
+	for total < to_read {
+		n, rerr := os.read(f, buf[total:])
+		if n > 0 {
+			total += n
+		}
+		if rerr != nil || n == 0 {
+			break
+		}
+	}
+	if total == 0 {
+		return ""
+	}
+
+	s := string(buf[:total])
+	// Advance past any partial leading UTF-8 continuation bytes when seek landed mid-codepoint.
+	cut := 0
+	if start_off > 0 {
+		for cut < len(s) && (s[cut] & 0xc0) == 0x80 {
+			cut += 1
+		}
+	}
+	cleaned := _strip_ansi_arena(a, s[cut:])
 	_ = utf8.RUNE_ERROR
 	return strings.trim_space(cleaned)
 }

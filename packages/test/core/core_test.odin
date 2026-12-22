@@ -404,7 +404,7 @@ test_parse_vitest_report_failures_ansi_stack_and_suite_errors :: proc(t: ^testin
 						"title": "handles overflow \uD800 lone surrogate",
 						"status": "failed",
 						"failureMessages": [
-							"\u001b[31mAssertionError: expected 42 to deeply equal 99\u001b[39m\n    at internalHelper (node:internal/process/task_queues:95:5)\n    at runTest (/repo/node_modules/vitest/dist/chunks/runner.js:120:11)\n    at proxy (/repo/node_modules/@vitest/runner/dist/index.js:44:7)\n    at run (/repo/node_modules/tinypool/dist/worker.js:10:2)\n    at eval (/repo/node_modules/vite/dist/node/index.js:88:3)\n    at assert (/repo/node_modules/chai/index.js:51:9)\n    at computeSum (file:///repo/src/math.ts:12:8)\n    at Object.<anonymous> (/repo/src/math.test.ts:24:15)\n    at outerHelper (/repo/src/helper%20util.ts:7:3)\n    at fourthFrame (/repo/src/ignored_4th.ts:99:1)"
+							"\u001b[31mAssertionError: expected 42 to deeply equal 99\u001b[39m\n    at internalHelper (node:internal/process/task_queues:95:5)\n    at runTest (/repo/node_modules/vitest/dist/chunks/runner.js:120:11)\n    at proxy (/repo/node_modules/@vitest/runner/dist/index.js:44:7)\n    at run (/repo/node_modules/tinypool/dist/worker.js:10:2)\n    at eval (/repo/node_modules/vite/dist/node/index.js:88:3)\n    at assert (/repo/node_modules/chai/index.js:51:9)\n    at computeSum (file:///repo/src/math.ts:12:8)\n    at Object.<anonymous> (/repo/src/math.test.ts:24:15)\n    at outerHelper (file:///repo/src/helper%20util.ts:7:3)\n    at fourthFrame (/repo/src/ignored_4th.ts:99:1)"
 						]
 					},
 					{
@@ -728,4 +728,201 @@ test_run_vitest_timeout_and_missing_report_diagnostics :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(res_err.diagnostics), 1)
 	testing.expect_value(t, res_err.diagnostics[0].code, DIAG_X_TEST_RUNNER_FAILED)
 	testing.expect_value(t, res_err.stderr_tail, "fatal config error")
+}
+
+@(test)
+test_redteam_p1_route_group_stacktrace_url_percent_atfs_and_p2_polish :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// P1-1 (route-group parens), P1-2 (literal %20 vs file://, /@fs/, file://localhost/),
+	// P2 (negated Chai `not to`, duration from startTime/endTime, lone trailing ESC).
+	sample := `{
+		"startTime": 1000,
+		"numTotalTestSuites": 1,
+		"numPassedTestSuites": 0,
+		"numFailedTestSuites": 1,
+		"numTotalTests": 2,
+		"numPassedTests": 0,
+		"numFailedTests": 2,
+		"numPendingTests": 0,
+		"numTodoTests": 0,
+		"success": false,
+		"testResults": [{
+			"name": "/@fs/repo/src/routes/(marketing)/+page.test.ts",
+			"endTime": 1425,
+			"status": "failed",
+			"assertionResults": [
+				{
+					"ancestorTitles": ["routes"],
+					"title": "route group parens & path forms",
+					"status": "failed",
+					"failureMessages": [
+						"AssertionError: expected 1 not to equal 1\u001b\n    at renderPage (/repo/src/routes/(marketing)/+page.test.ts:12:5)\n    at loadDiscount (/repo/src/100%20off.ts:8:2)\n    at viaLocalhost (file://localhost/repo/src/my%20file.ts:3:1)"
+					]
+				},
+				{
+					"ancestorTitles": ["win"],
+					"title": "windows file url",
+					"status": "failed",
+					"location": {"line": 2, "column": 1},
+					"failureMessages": [
+						"Error: boom\n    at fn (file:///C:/repo/src/win.ts:2:1)"
+					]
+				}
+			]
+		}]
+	}`
+
+	res, ok := parse_vitest_report(sample, "/repo", alloc)
+	defer test_run_result_destroy(&res)
+	testing.expect(t, ok, "parsed report")
+	testing.expect_value(t, res.duration_ms, i64(425)) // P2: derived from endTime - startTime
+
+	f0 := res.failures[0]
+	testing.expect_value(t, f0.file, "src/routes/(marketing)/+page.test.ts") // P1-2: /@fs/ stripped
+	testing.expect_value(t, f0.expected, "") // P2: negated `not to` must NOT set expected
+	testing.expect_value(t, f0.got, "")
+	testing.expect_value(t, f0.message, "AssertionError: expected 1 not to equal 1") // P2: trailing 0x1b dropped
+	testing.expect_value(t, len(f0.frames), 3)
+	// P1-1: nested `(marketing)` route group parsed intact!
+	testing.expect_value(t, f0.frames[0].func, "renderPage")
+	testing.expect_value(t, f0.frames[0].file, "src/routes/(marketing)/+page.test.ts")
+	testing.expect_value(t, f0.frames[0].line, u32(12))
+	testing.expect_value(t, f0.frames[0].col, u32(5))
+	// P1-2: literal `%20` filename preserved when NOT a `file://` URL!
+	testing.expect_value(t, f0.frames[1].file, "src/100%20off.ts")
+	// P1-2: `file://localhost/...` decoded `%20` -> space!
+	testing.expect_value(t, f0.frames[2].file, "src/my file.ts")
+
+	// Windows drive letter normalized cleanly (`file:///C:/...` -> `C:/...`).
+	f1 := res.failures[1]
+	testing.expect_value(t, len(f1.frames), 1)
+	testing.expect_value(t, f1.frames[0].file, "C:/repo/src/win.ts")
+
+	// P2: target starting with `-` gets `./` prefix in build_vitest_args.
+	base_argv := [1]string{"/repo/node_modules/.bin/vitest"}
+	spec := Runner_Spec{kind = .Vitest, argv = base_argv[:]}
+	dash_tgts := [1]string{"-dash.test.ts"}
+	argv, a_ok := build_vitest_args(&spec, Run_Options{targets = dash_tgts[:]}, "", alloc)
+	testing.expect(t, a_ok, "build args ok")
+	defer _free_string_slice(argv, alloc)
+	testing.expect_value(t, argv[len(argv) - 1], "./-dash.test.ts")
+
+	// P2: Lone trailing 0x1b at EOF dropped cleanly by strip_ansi.
+	stripped, sok := strip_ansi("hello\x1b", alloc)
+	testing.expect(t, sok, "strip_ansi ok")
+	defer delete(stripped, alloc)
+	testing.expect_value(t, stripped, "hello")
+}
+
+@(test)
+test_redteam_p1_custom_empty_node_reject_unhandled_exit_and_bounded_tail :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+	root, ok := _make_temp_test_dir("mimir-tcore-rt", alloc)
+	testing.expect(t, ok, "create root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	// P1-7: Out-of-i32-range PIDs safely return false.
+	testing.expect(t, !pid_is_alive(i64(max(i32)) + 100), "overflow pid_is_alive false")
+	testing.expect(t, !pgid_is_alive(i64(max(i32)) + 100), "overflow pgid_is_alive false")
+
+	// P1-5: Custom runner with empty runner_cmd MUST fail instead of falling back to Vitest.
+	_, cerr := discover_runner(Run_Options{
+		project_root = root,
+		runner_kind  = .Custom,
+	}, alloc)
+	testing.expect_value(t, cerr, Discovery_Error.Runner_Not_Found)
+
+	// P1-5: run_vitest rejects `.Node` cleanly instead of passing Vitest CLI flags.
+	node_res := run_vitest(Run_Options{
+		project_root = root,
+		runner_kind  = .Node,
+	}, alloc)
+	defer test_run_result_destroy(&node_res)
+	testing.expect_value(t, node_res.status, Test_Status.Runner_Error)
+	testing.expect(t, len(node_res.diagnostics) >= 1, "diagnostic emitted for .Node")
+
+	// P1-6: Valid JSON report with 0 assertion failures but exit_code != 0 emits `.Unhandled_Error` + `stderr_tail` in JSONL!
+	bin_dir, _ := _join_path_alloc(root, "node_modules/.bin", alloc)
+	defer delete(bin_dir, alloc)
+	_ = os.make_directory_all(bin_dir)
+
+	stub_bin, _ := _join_path_alloc(bin_dir, "vitest", alloc)
+	defer delete(stub_bin, alloc)
+	stub_script := `#!/bin/sh
+out=""
+for arg in "$@"; do
+  case "$arg" in
+    --outputFile=*) out="${arg#--outputFile=}" ;;
+  esac
+done
+if [ -n "$out" ]; then
+  printf '{"numTotalTestSuites":1,"numPassedTestSuites":1,"numFailedTestSuites":0,"numTotalTests":1,"numPassedTests":1,"numFailedTests":0,"numPendingTests":0,"numTodoTests":0,"success":false,"testResults":[]}' > "$out"
+fi
+echo "UnhandledPromiseRejection: boom" >&2
+exit 1
+`
+	_ = os.write_entire_file(stub_bin, stub_script)
+	_ = os.chmod(stub_bin, os.perm(0o755))
+
+	unh := run_vitest(Run_Options{
+		project_root = root,
+		timeout_ms   = 5000,
+	}, alloc)
+	defer test_run_result_destroy(&unh)
+	testing.expect_value(t, unh.status, Test_Status.Fail)
+	testing.expect_value(t, len(unh.failures), 1)
+	testing.expect_value(t, unh.failures[0].kind, Failure_Kind.Unhandled_Error)
+	testing.expect(t, strings.contains(unh.stderr_tail, "UnhandledPromiseRejection"), "stderr_tail captured")
+
+	// Verify JSONL summary contains stderr_tail and parses strictly!
+	jb, _ := strings.builder_make(0, 512, alloc)
+	defer strings.builder_destroy(&jb)
+	format_run_result_jsonl(strings.to_writer(&jb), &unh)
+	jsonl := strings.to_string(jb)
+	testing.expect(t, strings.contains(jsonl, `"stderr_tail":"UnhandledPromiseRejection: boom"`), "JSONL includes stderr_tail")
+
+	pa: arena.Arena
+	_ = arena.init(&pa, arena.Arena_Options{mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte})
+	defer arena.destroy(&pa)
+	rest := jsonl
+	for len(rest) > 0 {
+		nl := strings.index_byte(rest, '\n')
+		line := rest if nl < 0 else rest[:nl]
+		rest = "" if nl < 0 else rest[nl + 1:]
+		if len(line) == 0 {
+			continue
+		}
+		arena.reset(&pa)
+		pr := json.parse_string(&pa, line, nil, json.JSON_OPTIONS_STRICT)
+		testing.expect(t, !pr.has_errors && pr.doc != nil && pr.doc.has_root, "strict RFC 8259 JSONL")
+	}
+
+	// P1-8: Bounded `_read_clean_tail` reads only the tail of a large file (> 64 KiB) without OOM,
+	// preserving valid UTF-8 even if seek lands mid-emoji!
+	big_path, _ := _join_path_alloc(root, "big.log", alloc)
+	defer delete(big_path, alloc)
+	big_b, _ := strings.builder_make(0, 80_000, alloc)
+	defer strings.builder_destroy(&big_b)
+	for _ in 0 ..< 16_000 {
+		strings.write_string(&big_b, "🚀a") // 5 bytes each = 80,000 bytes
+	}
+	strings.write_string(&big_b, "TAIL_MARKER_99")
+	_ = os.write_entire_file(big_path, strings.to_string(big_b))
+
+	ta: arena.Arena
+	_ = arena.init(&ta, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte})
+	defer arena.destroy(&ta)
+	tail := _read_clean_tail(&ta, big_path, 64, alloc)
+	testing.expect(t, len(tail) <= 64, "tail bounded to max_bytes")
+	testing.expect(t, strings.has_suffix(tail, "TAIL_MARKER_99"), "tail contains end of file")
 }

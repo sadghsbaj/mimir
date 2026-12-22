@@ -2,11 +2,13 @@
 package test_coverage
 
 import "core:mem"
+import "core:os"
 import "core:slice"
 import "core:strings"
 import "mimir:arena"
 
-// Exact anchor symbol and 34-character prefix injected by the Path B Vite transform plugin (B1 fix).
+// Anchor symbol constants retained for backwards-compatible synthetic V8 fixtures
+// (live Path B captures exact post-ssrTransform scripts via V8 Debugger.getScriptSource).
 MIMIR_COV_ANCHOR_NAME   :: "__mimir_cov_anchor__"
 MIMIR_COV_ANCHOR_PREFIX :: "function __mimir_cov_anchor__(){}\n"
 MIMIR_COV_ANCHOR_LEN    :: u32(len(MIMIR_COV_ANCHOR_PREFIX))
@@ -82,6 +84,7 @@ File_Coverage :: struct {
 	line_pct:          f64,
 	branch_pct:        f64,
 	func_pct:          f64,
+	covered_lines:     []Line_Range,
 	uncovered_lines:   []Line_Range,
 	uncovered_funcs:   []Uncovered_Function,
 	uncovered_exports: []Uncovered_Export,
@@ -166,7 +169,6 @@ coalesce_line_ranges :: proc(lines: []u32, a: ^arena.Arena) -> []Line_Range {
 	}
 	slice.sort(lines)
 
-	// Count distinct coalesced ranges first.
 	range_count := 0
 	prev: u32 = 0
 	have_prev := false
@@ -241,6 +243,29 @@ line_in_ranges :: proc "contextless" (line: u32, ranges: []Line_Range) -> bool {
 	return false
 }
 
+// Returns true iff ANY range in `ranges` (sorted ascending) overlaps `[start, end]` inclusive.
+@(require_results)
+any_line_in_ranges :: proc "contextless" (start, end: u32, ranges: []Line_Range) -> bool {
+	if len(ranges) == 0 || end < start {
+		return false
+	}
+	// Binary search for the first range with `r.end >= start`.
+	lo := 0
+	hi := len(ranges)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if ranges[mid].end < start {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= len(ranges) {
+		return false
+	}
+	return ranges[lo].start <= end
+}
+
 // Sorts files lowest `line_pct` first, tie-breaking by `lines_total` descending then `rel_path` ascending.
 sort_coverage_files :: proc(files: []File_Coverage) {
 	if len(files) <= 1 {
@@ -257,10 +282,13 @@ sort_coverage_files :: proc(files: []File_Coverage) {
 	})
 }
 
-// Returns true iff `fc` has 100% line coverage and zero uncovered lines/functions/exports.
+// P1-10: Returns true iff `fc` has 100% lines, 100% branches, AND 100% functions
+// with zero uncovered lines/functions/exports (never hides partial-branch files!).
 @(require_results)
 file_is_full_100 :: #force_inline proc "contextless" (fc: File_Coverage) -> bool {
 	return fc.lines_hit >= fc.lines_total &&
+		fc.branches_hit >= fc.branches_total &&
+		fc.funcs_hit >= fc.funcs_total &&
 		len(fc.uncovered_lines) == 0 &&
 		len(fc.uncovered_funcs) == 0 &&
 		len(fc.uncovered_exports) == 0
@@ -290,19 +318,85 @@ compute_coverage_totals :: proc "contextless" (files: []File_Coverage) -> Covera
 	return t
 }
 
-// Normalizes `raw_path` (strips `file://`, `?query`, decodes `%XX`, normalizes `\`,
-// relativizes against `project_root`) into arena `a`.
+// Canonicalizes `path` via kernel/POSIX realpath (`os.get_absolute_path`), falling back
+// cleanly to `os.clean_path` when `path` does not exist on disk.
+@(private = "package", require_results)
+_canonicalize_path_alloc :: proc(path: string, alloc: mem.Allocator) -> (string, bool) {
+	if len(path) == 0 {
+		return "", true
+	}
+	if real, rerr := os.get_absolute_path(path, alloc); rerr == nil && len(real) > 0 {
+		return real, true
+	}
+	cleaned, cerr := os.clean_path(path, alloc)
+	if cerr != nil {
+		return "", false
+	}
+	return cleaned, true
+}
+
+@(private = "file", require_results)
+_is_win_drive_after_slash :: #force_inline proc "contextless" (s: string) -> bool {
+	if len(s) < 3 || s[0] != '/' || s[2] != ':' {
+		return false
+	}
+	ch := s[1]
+	return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+}
+
+@(private = "file", require_results)
+_strip_root_prefix :: proc "contextless" (norm: string, root: string) -> (string, bool) {
+	if len(root) == 0 {
+		return norm, false
+	}
+	root_end := len(root)
+	for root_end > 1 && (root[root_end - 1] == '/' || root[root_end - 1] == '\\') {
+		root_end -= 1
+	}
+	if root_end == 0 || len(norm) <= root_end || norm[root_end] != '/' {
+		return norm, false
+	}
+	for k in 0 ..< root_end {
+		rc := '/' if root[k] == '\\' else root[k]
+		if norm[k] != rc {
+			return norm, false
+		}
+	}
+	return norm[root_end + 1:], true
+}
+
+// P1-2: Normalizes `raw_path` into arena `a`:
+// - Strips `file://localhost/...` and `file://...`, decoding `%XX` ONLY when a URL scheme was present
+//   (preserving literal filenames such as `src/100%20off.ts`).
+// - Strips Vite's `/@fs/` prefix (preserving leading `/` on POSIX and removing `/` before `C:` on Windows).
+// - Relativizes against both `project_root` and optional canonicalized `canon_root` (macOS `/var` -> `/private/var`).
 @(require_results)
-relativize_coverage_path :: proc(a: ^arena.Arena, raw_path: string, project_root: string) -> string {
+relativize_coverage_path :: proc(
+	a: ^arena.Arena,
+	raw_path: string,
+	project_root: string,
+	canon_root: string = "",
+) -> string {
 	if len(raw_path) == 0 || a == nil {
 		return ""
 	}
 	p := raw_path
-	if strings.has_prefix(p, "file://") {
+	is_url := false
+	if strings.has_prefix(p, "file://localhost/") {
+		p = p[len("file://localhost"):]
+		is_url = true
+	} else if strings.has_prefix(p, "file://") {
 		p = p[len("file://"):]
+		is_url = true
 	}
 	if q := strings.index_byte(p, '?'); q >= 0 {
 		p = p[:q]
+	}
+	if strings.has_prefix(p, "/@fs/") {
+		p = p[len("/@fs"):]
+	}
+	if _is_win_drive_after_slash(p) {
+		p = p[1:]
 	}
 
 	buf, err := arena.alloc_slice(a, u8, len(p))
@@ -313,7 +407,7 @@ relativize_coverage_path :: proc(a: ^arena.Arena, raw_path: string, project_root
 	i := 0
 	for i < len(p) {
 		ch := p[i]
-		if ch == '%' && i + 2 < len(p) {
+		if is_url && ch == '%' && i + 2 < len(p) {
 			hi := _hex_nibble(p[i + 1])
 			lo := _hex_nibble(p[i + 2])
 			if hi >= 0 && lo >= 0 {
@@ -332,24 +426,16 @@ relativize_coverage_path :: proc(a: ^arena.Arena, raw_path: string, project_root
 		w += 1
 	}
 	norm := string(buf[:w])
+	if _is_win_drive_after_slash(norm) {
+		norm = norm[1:]
+	}
 
-	if len(project_root) > 0 {
-		root_end := len(project_root)
-		for root_end > 1 && (project_root[root_end - 1] == '/' || project_root[root_end - 1] == '\\') {
-			root_end -= 1
-		}
-		if root_end > 0 && len(norm) > root_end && norm[root_end] == '/' {
-			matched := true
-			for k in 0 ..< root_end {
-				rc := '/' if project_root[k] == '\\' else project_root[k]
-				if norm[k] != rc {
-					matched = false
-					break
-				}
-			}
-			if matched {
-				return norm[root_end + 1:]
-			}
+	if rel, ok := _strip_root_prefix(norm, project_root); ok {
+		return rel
+	}
+	if len(canon_root) > 0 && canon_root != project_root {
+		if rel, ok := _strip_root_prefix(norm, canon_root); ok {
+			return rel
 		}
 	}
 

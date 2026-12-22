@@ -21,7 +21,7 @@ _STDERR_FD :: linux.Fd(2)
 _FILE_CREATE_MODE :: linux.Mode{.IRUSR, .IWUSR, .IRGRP, .IROTH}
 
 @(private = "package", require_results)
-_current_pid_platform :: proc "contextless" () -> i64 {
+_current_pid_platform :: proc() -> i64 {
 	return i64(linux.getpid())
 }
 
@@ -405,8 +405,20 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 		// Child process: ZERO heap allocations, raw syscalls only.
 		_ = linux.close(err_pipe[0])
 
+		// P0-7: If err_pipe[1] landed on FD 0/1/2 (e.g. parent ran with closed stdio),
+		// relocate it to >= 3 with FD_CLOEXEC before dup2'ing STDIN/STDOUT/STDERR.
+		err_out_fd := err_pipe[1]
+		if err_out_fd <= _STDERR_FD {
+			moved_fd, f_err := linux.fcntl(err_out_fd, linux.F_DUPFD_CLOEXEC, linux.Fd(3))
+			if f_err != .NONE {
+				_child_report_err_and_exit(err_out_fd, f_err)
+			}
+			_ = linux.close(err_out_fd)
+			err_out_fd = moved_fd
+		}
+
 		if pg_err := linux.setpgid(0, 0); pg_err != .NONE {
-			_child_report_err_and_exit(err_pipe[1], pg_err)
+			_child_report_err_and_exit(err_out_fd, pg_err)
 		}
 
 		// MUST pass all 4 `uint` args to avoid Odin stdlib `args[0..3]` OOB bug in `linux.prctl`.
@@ -417,10 +429,10 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 
 		devnull_r, dn_r_err := linux.open("/dev/null", {})
 		if dn_r_err != .NONE {
-			_child_report_err_and_exit(err_pipe[1], dn_r_err)
+			_child_report_err_and_exit(err_out_fd, dn_r_err)
 		}
 		if _, derr := linux.dup2(devnull_r, _STDIN_FD); derr != .NONE {
-			_child_report_err_and_exit(err_pipe[1], derr)
+			_child_report_err_and_exit(err_out_fd, derr)
 		}
 		if devnull_r > _STDERR_FD {
 			_ = linux.close(devnull_r)
@@ -434,15 +446,15 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 			out_fd, out_err = linux.open("/dev/null", {.WRONLY})
 		}
 		if out_err != .NONE {
-			_child_report_err_and_exit(err_pipe[1], out_err)
+			_child_report_err_and_exit(err_out_fd, out_err)
 		}
 		if _, derr := linux.dup2(out_fd, _STDOUT_FD); derr != .NONE {
-			_child_report_err_and_exit(err_pipe[1], derr)
+			_child_report_err_and_exit(err_out_fd, derr)
 		}
 
 		if same_stdio {
 			if _, derr := linux.dup2(out_fd, _STDERR_FD); derr != .NONE {
-				_child_report_err_and_exit(err_pipe[1], derr)
+				_child_report_err_and_exit(err_out_fd, derr)
 			}
 			if out_fd > _STDERR_FD {
 				_ = linux.close(out_fd)
@@ -459,10 +471,10 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 				err_fd, e_err = linux.open("/dev/null", {.WRONLY})
 			}
 			if e_err != .NONE {
-				_child_report_err_and_exit(err_pipe[1], e_err)
+				_child_report_err_and_exit(err_out_fd, e_err)
 			}
 			if _, derr := linux.dup2(err_fd, _STDERR_FD); derr != .NONE {
-				_child_report_err_and_exit(err_pipe[1], derr)
+				_child_report_err_and_exit(err_out_fd, derr)
 			}
 			if err_fd > _STDERR_FD {
 				_ = linux.close(err_fd)
@@ -471,12 +483,12 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 
 		if c_cwd != nil {
 			if cd_err := linux.chdir(c_cwd); cd_err != .NONE {
-				_child_report_err_and_exit(err_pipe[1], cd_err)
+				_child_report_err_and_exit(err_out_fd, cd_err)
 			}
 		}
 
 		exec_err := linux.execve(c_exe, &cargs[0], &cenv[0])
-		_child_report_err_and_exit(err_pipe[1], exec_err)
+		_child_report_err_and_exit(err_out_fd, exec_err)
 	}
 
 	// Parent process.
@@ -533,6 +545,7 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 	status: u32
 	reaped := false
 	timed_out := false
+	wait_errno: linux.Errno = .NONE
 
 	for {
 		wpid, werr := linux.wait4(pid, &status, {.WNOHANG}, nil)
@@ -544,6 +557,7 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 			break
 		}
 		if werr != .NONE {
+			wait_errno = werr
 			break
 		}
 
@@ -575,21 +589,25 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 	}
 
 	if timed_out {
-		// Kill entire process group: SIGTERM -> grace -> SIGKILL -> blocking wait4 reap.
+		// P0-7 Race-free PGID kill protocol:
+		// 1. Send SIGTERM to -pgid while leader `pid` is STILL unreaped (kernel cannot recycle PID `pid`).
+		// 2. Poll leader exit with `waitid(.WEXITED | .WNOHANG | .WNOWAIT)` (leaves `pid` unreaped!).
+		// 3. Escalate to SIGKILL on -pgid & wait for all non-zombie PGID members to exit BEFORE reaping `pid`!
+		// 4. Finally reap `pid` synchronously with blocking `wait4` and NEVER signal `-pgid` afterwards.
 		_ = linux.kill(pgid, .SIGTERM)
 		grace_start := time.tick_now()
 		grace_dur := time.Duration(grace_ms) * time.Millisecond
 
 		for {
-			wpid, werr := linux.wait4(pid, &status, {.WNOHANG}, nil)
-			if werr == .EINTR {
+			sig_info: linux.Sig_Info
+			wi_err := linux.waitid(.PID, linux.Id(pid), &sig_info, {.WEXITED, .WNOHANG, .WNOWAIT}, nil)
+			if wi_err == .EINTR {
 				continue
 			}
-			if werr == .NONE && wpid == pid {
-				reaped = true
+			if wi_err == .NONE && sig_info.signo == .SIGCHLD {
 				break
 			}
-			if werr != .NONE {
+			if wi_err != .NONE {
 				break
 			}
 			elapsed_grace := time.tick_since(grace_start)
@@ -608,23 +626,8 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 			}
 		}
 
-		// Always escalate to SIGKILL on the entire process group so surviving grandchildren die too.
+		// Escalate to SIGKILL on the entire process group while PID `pid` is still reserved/unreaped.
 		_ = linux.kill(pgid, .SIGKILL)
-
-		if !reaped {
-			for {
-				wpid, werr := linux.wait4(pid, &status, {}, nil)
-				if werr == .EINTR {
-					continue
-				}
-				if werr == .NONE && wpid == pid {
-					reaped = true
-				}
-				break
-			}
-		}
-
-		// Wait briefly for kernel teardown of any killed grandchildren in the process group.
 		for _ in 0 ..< 20 {
 			if !_pgid_is_alive_platform(i64(pid)) {
 				break
@@ -632,10 +635,30 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 			_ = linux.kill(pgid, .SIGKILL)
 			_sleep_ms_poll(5)
 		}
+
+		// Now synchronously reap leader `pid` (after this, never signal `-pgid` again).
+		for {
+			wpid, werr := linux.wait4(pid, &status, {}, nil)
+			if werr == .EINTR {
+				continue
+			}
+			if werr == .NONE && wpid == pid {
+				reaped = true
+			} else if werr != .NONE {
+				wait_errno = werr
+			}
+			break
+		}
 	}
 
 	exit_code, sig := _decode_wait_status(status)
 	elapsed_ms := i64(time.duration_milliseconds(time.tick_since(start_tick)))
+	final_err: Proc_Error = .None
+	if timed_out {
+		final_err = .Timeout
+	} else if !reaped {
+		final_err = .IO_Error
+	}
 	return Proc_Result{
 		pid        = i64(pid),
 		pgid       = i64(pid),
@@ -644,6 +667,7 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 		timed_out  = timed_out,
 		exited     = reaped,
 		elapsed_ms = elapsed_ms,
-		err        = .Timeout if timed_out else .None,
+		err        = final_err,
+		err_errno  = int(wait_errno),
 	}
 }

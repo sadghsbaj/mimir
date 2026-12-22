@@ -1,8 +1,10 @@
 #+vet explicit-allocators
 package test_coverage
 
+import "core:encoding/base64"
 import "core:mem"
 import "core:slice"
+import "core:strings"
 import "mimir:arena"
 import json "../../json"
 
@@ -112,7 +114,7 @@ decode_vlq :: proc "contextless" (s: string, pos: ^int) -> (val: i64, ok: bool) 
 
 // Decodes SourceMap v3 `mappings` string into arena `a`.
 // Handles empty lines (`;`), multi-segment lines (`,`), 1/4/5-field segments, negative deltas,
-// and rejects malformed or out-of-bounds inputs cleanly without panicking.
+// validates `source_idx < len(sources)` when sources are provided, and rejects malformed inputs safely.
 @(require_results)
 parse_sourcemap_mappings :: proc(
 	a: ^arena.Arena,
@@ -129,7 +131,6 @@ parse_sourcemap_mappings :: proc(
 		return {}, false
 	}
 
-	// Copy sources, source_root, and names into `a`.
 	if len(sources) > 0 {
 		dst_src, serr := arena.alloc_slice(a, string, len(sources))
 		if serr != nil {
@@ -171,7 +172,6 @@ parse_sourcemap_mappings :: proc(
 		return sm, true
 	}
 
-	// Count total lines (`;` + 1).
 	line_count := 1
 	for i in 0 ..< len(mappings) {
 		if mappings[i] == ';' {
@@ -190,7 +190,6 @@ parse_sourcemap_mappings :: proc(
 	}
 	defer delete(segs_dyn)
 
-	// Running VLQ decoder state across the whole file (`gen_col` resets each line).
 	gen_col: i64 = 0
 	source_idx: i64 = 0
 	orig_line: i64 = 0
@@ -220,12 +219,11 @@ parse_sourcemap_mappings :: proc(
 			continue
 		}
 
-		// Decode up to 5 VLQ fields for this segment.
 		fields: [5]i64
 		fcount := 0
 		for pos < n && mappings[pos] != ',' && mappings[pos] != ';' {
 			if fcount >= 5 {
-				return {}, false // Invalid segment with >5 fields
+				return {}, false
 			}
 			v, vok := decode_vlq(mappings, &pos)
 			if !vok {
@@ -255,6 +253,7 @@ parse_sourcemap_mappings :: proc(
 			orig_line += fields[2]
 			orig_col += fields[3]
 			if source_idx < 0 || source_idx > i64(max(i32)) ||
+			   (len(sources) > 0 && source_idx >= i64(len(sources))) ||
 			   orig_line < 0 || orig_line > i64(max(u32)) ||
 			   orig_col < 0 || orig_col > i64(max(u32)) {
 				return {}, false
@@ -284,7 +283,7 @@ parse_sourcemap_mappings :: proc(
 		}
 	}
 
-	// Ensure segments within each line are sorted by `gen_col` ascending for binary search.
+	// P2: Use `stable_sort_by` so equal `gen_col` segments preserve deterministic source order.
 	for l in lines_out {
 		if l.count <= 1 {
 			continue
@@ -298,7 +297,7 @@ parse_sourcemap_mappings :: proc(
 			}
 		}
 		if !sorted {
-			slice.sort_by(line_segs, proc(x, y: Source_Map_Segment) -> bool {
+			slice.stable_sort_by(line_segs, proc(x, y: Source_Map_Segment) -> bool {
 				return x.gen_col < y.gen_col
 			})
 		}
@@ -407,6 +406,249 @@ parse_sourcemap_json :: proc(
 	return parse_sourcemap_object(a, obj, scratch_alloc)
 }
 
+// P1-4: Scans from the end of `code` for the last `//# sourceMappingURL=...` or
+// `//@ sourceMappingURL=...` directive (ignoring trailing whitespace).
+@(require_results)
+extract_sourcemap_url_from_code :: proc(code: string) -> string {
+	if len(code) == 0 {
+		return ""
+	}
+	// Scan lines backward from the end (check up to last 8 non-empty lines).
+	end := len(code)
+	checked := 0
+	for end > 0 && checked < 8 {
+		for end > 0 && (code[end - 1] == '\n' || code[end - 1] == '\r') {
+			end -= 1
+		}
+		if end == 0 {
+			break
+		}
+		start := end
+		for start > 0 && code[start - 1] != '\n' {
+			start -= 1
+		}
+		line := strings.trim_space(code[start:end])
+		end = start
+		if len(line) == 0 {
+			continue
+		}
+		checked += 1
+		url := ""
+		if strings.has_prefix(line, "//# sourceMappingURL=") {
+			url = strings.trim_space(line[len("//# sourceMappingURL="):])
+		} else if strings.has_prefix(line, "//@ sourceMappingURL=") {
+			url = strings.trim_space(line[len("//@ sourceMappingURL="):])
+		} else if strings.has_prefix(line, "/*# sourceMappingURL=") && strings.has_suffix(line, "*/") {
+			url = strings.trim_space(line[len("/*# sourceMappingURL=") : len(line) - 2])
+		}
+		if len(url) > 0 {
+			return url
+		}
+	}
+	return ""
+}
+
+// P1-4: Decodes an inline `data:application/json[;charset=utf-8][;base64],<payload>`
+// sourcemap URL into a heap-allocated JSON string (caller deletes with `alloc`).
+@(require_results)
+decode_inline_sourcemap_json :: proc(url: string, alloc: mem.Allocator) -> (json_text: string, ok: bool) {
+	if !strings.has_prefix(url, "data:") {
+		return "", false
+	}
+	comma := strings.index_byte(url, ',')
+	if comma < 0 || comma + 1 >= len(url) {
+		return "", false
+	}
+	meta := url[len("data:"):comma]
+	payload := url[comma + 1:]
+
+	// Verify JSON media type (e.g. `application/json`, `application/json;charset=utf-8;base64`).
+	if !strings.has_prefix(meta, "application/json") {
+		return "", false
+	}
+
+	is_base64 := strings.has_suffix(meta, ";base64") || strings.contains(meta, ";base64;")
+	if is_base64 {
+		decoded, derr := base64.decode(payload, allocator = alloc)
+		if derr != nil || len(decoded) == 0 {
+			if len(decoded) > 0 {
+				delete(decoded, alloc)
+			}
+			return "", false
+		}
+		return string(decoded), true
+	}
+
+	// Non-base64 URL percent-encoded JSON payload.
+	buf, berr := make([]u8, len(payload), alloc)
+	if berr != .None {
+		return "", false
+	}
+	w := 0
+	i := 0
+	for i < len(payload) {
+		ch := payload[i]
+		if ch == '%' && i + 2 < len(payload) {
+			hi := _sm_hex_val(payload[i + 1])
+			lo := _sm_hex_val(payload[i + 2])
+			if hi >= 0 && lo >= 0 {
+				ch = u8((hi << 4) | lo)
+				i += 3
+			} else {
+				i += 1
+			}
+		} else {
+			i += 1
+		}
+		buf[w] = ch
+		w += 1
+	}
+	if w == len(buf) {
+		return string(buf), true
+	}
+	out, cerr := strings.clone(string(buf[:w]), alloc)
+	delete(buf, alloc)
+	return out, cerr == .None
+}
+
+// P1-4: Joins `source_root` + `source` (inserting `/` if missing) and resolves relative
+// paths against `map_dir`, collapsing `.` and `..` segments cleanly into arena `a`.
+@(require_results)
+resolve_sourcemap_source_path :: proc(
+	a: ^arena.Arena,
+	source_root: string,
+	source: string,
+	map_dir: string,
+	scratch_alloc: mem.Allocator,
+) -> string {
+	if a == nil || len(source) == 0 {
+		return ""
+	}
+	if strings.has_prefix(source, "file://") || strings.has_prefix(source, "/@fs/") {
+		out, _ := arena.alloc_string(a, source)
+		return out
+	}
+
+	combined := source
+	owned_combined := ""
+	defer if len(owned_combined) > 0 {
+		delete(owned_combined, scratch_alloc)
+	}
+
+	if len(source_root) > 0 && !strings.has_prefix(source, "/") && !(len(source) >= 2 && source[1] == ':') {
+		sr := source_root
+		if strings.has_suffix(sr, "/") || strings.has_suffix(sr, "\\") {
+			owned_combined = strings.concatenate({sr, source}, scratch_alloc)
+		} else {
+			owned_combined = strings.concatenate({sr, "/", source}, scratch_alloc)
+		}
+		combined = owned_combined
+	}
+
+	full := combined
+	owned_full := ""
+	defer if len(owned_full) > 0 {
+		delete(owned_full, scratch_alloc)
+	}
+
+	is_abs := strings.has_prefix(combined, "/") || strings.has_prefix(combined, "file://") ||
+		(len(combined) >= 2 && combined[1] == ':')
+	if !is_abs && len(map_dir) > 0 {
+		if strings.has_suffix(map_dir, "/") || strings.has_suffix(map_dir, "\\") {
+			owned_full = strings.concatenate({map_dir, combined}, scratch_alloc)
+		} else {
+			owned_full = strings.concatenate({map_dir, "/", combined}, scratch_alloc)
+		}
+		full = owned_full
+	}
+
+	return _normalize_dot_segments_arena(a, full, scratch_alloc)
+}
+
+@(private = "file", require_results)
+_normalize_dot_segments_arena :: proc(a: ^arena.Arena, raw: string, scratch_alloc: mem.Allocator) -> string {
+	if len(raw) == 0 {
+		return ""
+	}
+	leading_slash := raw[0] == '/' || raw[0] == '\\'
+	segs, err := make([dynamic]string, 0, 16, scratch_alloc)
+	if err != .None {
+		out, _ := arena.alloc_string(a, raw)
+		return out
+	}
+	defer delete(segs)
+
+	i := 0
+	for i < len(raw) {
+		for i < len(raw) && (raw[i] == '/' || raw[i] == '\\') {
+			i += 1
+		}
+		start := i
+		for i < len(raw) && raw[i] != '/' && raw[i] != '\\' {
+			i += 1
+		}
+		if i == start {
+			break
+		}
+		part := raw[start:i]
+		if part == "." {
+			continue
+		}
+		if part == ".." {
+			if len(segs) > 0 && segs[len(segs) - 1] != ".." {
+				pop(&segs)
+			} else if !leading_slash {
+				_, _ = append(&segs, part)
+			}
+			continue
+		}
+		_, _ = append(&segs, part)
+	}
+
+	total := (1 if leading_slash else 0)
+	for s, idx in segs {
+		if idx > 0 {
+			total += 1
+		}
+		total += len(s)
+	}
+	if total == 0 {
+		out, _ := arena.alloc_string(a, "/" if leading_slash else ".")
+		return out
+	}
+	buf, berr := arena.alloc_slice(a, u8, total)
+	if berr != nil {
+		return ""
+	}
+	off := 0
+	if leading_slash {
+		buf[off] = '/'
+		off += 1
+	}
+	for s, idx in segs {
+		if idx > 0 {
+			buf[off] = '/'
+			off += 1
+		}
+		copy(buf[off:], s)
+		off += len(s)
+	}
+	return string(buf[:off])
+}
+
+@(private = "file", require_results)
+_sm_hex_val :: #force_inline proc "contextless" (b: u8) -> int {
+	switch b {
+	case '0' ..= '9':
+		return int(b - '0')
+	case 'a' ..= 'f':
+		return int(b - 'a') + 10
+	case 'A' ..= 'F':
+		return int(b - 'A') + 10
+	}
+	return -1
+}
+
 // Exact SourceMap v3 greatest-lower-bound lookup for 1-based `gen_line` and 0-based `gen_col`.
 @(require_results)
 sourcemap_lookup :: proc "contextless" (
@@ -427,7 +669,6 @@ sourcemap_lookup :: proc "contextless" (
 	}
 	segs := sm.segments[l.start : l.start + l.count]
 
-	// Binary search for the rightmost segment with `seg.gen_col <= gen_col_0based`.
 	lo := 0
 	hi := len(segs)
 	for lo < hi {
@@ -460,7 +701,7 @@ sourcemap_lookup :: proc "contextless" (
 
 // Coverage-friendly lookup: tries exact GLB lookup first; if `gen_col_0based` falls in
 // leading indentation before the line's first segment, falls back to the first mapped
-// segment on `gen_line_1based`.
+// segment on `gen_line_1based`. Returns `found = false` on unmapped synthetic lines.
 @(require_results)
 sourcemap_lookup_line_best :: proc "contextless" (
 	sm: ^Source_Map,
