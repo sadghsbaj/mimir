@@ -117,6 +117,10 @@ _collect_git_changed_files :: proc(
 	defer delete(diff_stderr, allocator)
 
 	if opts.has_base {
+		if len(opts.base_ref) == 0 || opts.base_ref[0] == '-' {
+			_write_err_line(io_ctx.stderr, "error: invalid '--base' ref '", opts.base_ref, "' (must be non-empty and not start with '-')")
+			return {}, .Usage_Or_Config
+		}
 		diff_range, dr_err := strings.concatenate({opts.base_ref, "...HEAD"}, allocator)
 		if dr_err != .None {
 			_write_err_line(io_ctx.stderr, "error: out of memory")
@@ -449,25 +453,49 @@ _parse_nul_delimited_paths :: proc(
 }
 
 @(private = "file", require_results)
+_git_next_norm_path_seg :: proc "contextless" (s: string, pos: ^int) -> (seg: string, ok: bool) {
+	n := len(s)
+	for pos^ < n {
+		for pos^ < n && (s[pos^] == '/' || s[pos^] == '\\') {
+			pos^ += 1
+		}
+		start := pos^
+		for pos^ < n && s[pos^] != '/' && s[pos^] != '\\' {
+			pos^ += 1
+		}
+		if pos^ > start {
+			part := s[start:pos^]
+			if part == "." {
+				continue
+			}
+			return part, true
+		}
+	}
+	return "", false
+}
+
+@(private = "file", require_results)
 _git_cfg_rel_path_matches :: proc "contextless" (cfg_path: string, rel_path: string) -> bool {
 	if len(cfg_path) == 0 || len(rel_path) == 0 {
 		return false
 	}
-	start := 0
-	for start + 1 < len(cfg_path) && cfg_path[start] == '.' && (cfg_path[start + 1] == '/' || cfg_path[start + 1] == '\\') {
-		start += 2
-	}
-	trimmed := cfg_path[start:]
-	if len(trimmed) != len(rel_path) {
-		return false
-	}
-	for i in 0 ..< len(trimmed) {
-		c := '/' if trimmed[i] == '\\' else trimmed[i]
-		if c != rel_path[i] {
+	pa := 0
+	pb := 0
+	matched_any := false
+	for {
+		sa, oka := _git_next_norm_path_seg(cfg_path, &pa)
+		sb, okb := _git_next_norm_path_seg(rel_path, &pb)
+		if oka != okb {
 			return false
 		}
+		if !oka {
+			return matched_any
+		}
+		if sa != sb {
+			return false
+		}
+		matched_any = true
 	}
-	return true
 }
 
 @(private = "file", require_results)

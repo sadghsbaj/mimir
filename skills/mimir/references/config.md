@@ -330,7 +330,7 @@ TOML syntax errors emit `M7001..M7299`. Schema and loader errors emit `X9101..X9
 | `X9105` | `config.unknown_key` | Unknown key inside `[workspace]`, `[check]`, `[fmt]`, `[lint]`, `[map]`, `[test]`, `[test.mutate]`, `[test.fuzz]`, `[test.e2e]`, `[[overrides]]`, `[overrides.check]`, `[overrides.fmt]`, `[overrides.lint]`, or `[[boundaries]]`. |
 | `X9106` | `config.missing_section` | Required `[workspace]` section missing. |
 | `X9107` | `config.missing_key` | Required key missing in a section, override entry, boundary entry (`from`, or neither `deny` nor `allow`), or `[test]` (`runner = "custom"` requires non-empty `runner_cmd`). |
-| `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array) or invalid enum value. |
+| `X9108` | `config.type_mismatch` | Value has wrong TOML type (e.g. string instead of bool/int/table/array). |
 | `X9109` | `config.value_out_of_range` | Numeric value out of range, invalid enum/mutator/viewport/URL/ready_path/testid_attr/allow_throws, or empty string where non-empty is required. |
 | `X9110` | `config.invalid_glob` | Malformed glob pattern in `include`, `ignore`, `lint.entry_points`, `map.*`, `test.*`, `overrides.files`, or `boundaries.{from,deny,allow}`. |
 | `X9111` | `config.invalid_override` / `config.invalid_boundary` | Non-table override/boundary entry, empty `overrides.files` or `boundaries.{from,deny,allow}`, or non-overridable key (`tsconfig`, `lib_dir`, `unused`, `plugins`, `entry_points`, `ignore_words`, `map`, `test`, `boundaries`). |

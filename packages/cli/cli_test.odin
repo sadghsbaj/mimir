@@ -6382,7 +6382,8 @@ test_verify_prevalidation_no_disk_mutation_and_negative_dedup :: proc(t: ^testin
 test_git_changed_test_config_escalation_and_extra_files :: proc(t: ^testing.T) {
 	alloc := context.allocator
 
-	// 1. Pure predicate checks for `escalate_on_test_configs` + `extra_escalation_files` + `cfg.test.setup_files`.
+	// 1. Pure predicate checks for `escalate_on_test_configs` + `extra_escalation_files` + `cfg.test.setup_files`
+	//    (including non-normalized `./` and `//` segments).
 	cfg_src := `[workspace]
 include = ["src/**"]
 ignore = [".git/**", "node_modules/**", "dist/**"]
@@ -6390,7 +6391,7 @@ respect_gitignore = true
 threads = 0
 
 [test]
-setup_files = ["tests/setup.ts", "./tests/globals.ts"]
+setup_files = ["tests/./setup.ts", "./tests//globals.ts"]
 `
 	cfg, cfg_st := config.parse_and_validate_bytes("mimir.toml", transmute([]u8)cfg_src, alloc)
 	defer config.config_destroy(&cfg)
@@ -6435,10 +6436,10 @@ setup_files = ["tests/setup.ts", "./tests/globals.ts"]
 			"expected normal file '%s' not to escalate", normal)
 	}
 
-	// Extra caller-supplied escalation files always escalate (even when escalate_on_test_configs=false).
-	extra_files := [1]string{"./fixtures/shared.json"}
+	// Extra caller-supplied escalation files always escalate (even with non-normalized `./` / `//` segments).
+	extra_files := [1]string{"./fixtures/./sub//shared.json"}
 	opts_extra := _Git_Changed_Options{extra_escalation_files = extra_files[:]}
-	testing.expect(t, _is_git_changed_escalation_file(&cfg, "fixtures/shared.json", opts_extra))
+	testing.expect(t, _is_git_changed_escalation_file(&cfg, "fixtures/sub/shared.json", opts_extra))
 	testing.expect(t, !_is_git_changed_escalation_file(&cfg, "fixtures/other.json", opts_extra))
 
 	// 2. End-to-end real git repo test of `_collect_git_changed_files`.
@@ -6453,7 +6454,7 @@ setup_files = ["tests/setup.ts", "./tests/globals.ts"]
 	_write_file(t, tmp_dir, {"src", "a.ts"}, "export const a = 1;\n", alloc)
 	_write_file(t, tmp_dir, {"tests", "setup.ts"}, "globalThis.ready = true;\n", alloc)
 	_write_file(t, tmp_dir, {"vitest.config.ts"}, "export default {};\n", alloc)
-	_write_file(t, tmp_dir, {"fixtures", "shared.json"}, "{}\n", alloc)
+	_write_file(t, tmp_dir, {"fixtures", "sub", "shared.json"}, "{}\n", alloc)
 
 	_run_git_cmd(t, tmp_dir, {"git", "init", "-q"}, alloc)
 	_run_git_cmd(t, tmp_dir, {"git", "config", "user.email", "test@mimir.dev"}, alloc)
@@ -6534,9 +6535,9 @@ setup_files = ["tests/setup.ts", "./tests/globals.ts"]
 		testing.expect_value(t, gres.escalation_reason, _Git_Changed_Escalation_Reason.Config_Or_Manifest)
 	}
 
-	// 2d. Reset setup.ts, edit extra escalation file fixtures/shared.json -> escalates via extra_escalation_files!
+	// 2d. Reset setup.ts, edit extra escalation file fixtures/sub/shared.json -> escalates via extra_escalation_files!
 	_run_git_cmd(t, tmp_dir, {"git", "checkout", "--", "tests/setup.ts"}, alloc)
-	_write_file(t, tmp_dir, {"fixtures", "shared.json"}, `{"v":2}` + "\n", alloc)
+	_write_file(t, tmp_dir, {"fixtures", "sub", "shared.json"}, `{"v":2}` + "\n", alloc)
 	{
 		sc_arena: arena.Arena
 		testing.expect_value(t, arena.init(&sc_arena, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
@@ -6550,8 +6551,61 @@ setup_files = ["tests/setup.ts", "./tests/globals.ts"]
 		testing.expect_value(t, gres.escalation_reason, _Git_Changed_Escalation_Reason.Config_Or_Manifest)
 	}
 
-	// 2e. Reset fixtures/shared.json, delete src/a.ts -> escalates with Deleted_Or_Renamed!
-	_run_git_cmd(t, tmp_dir, {"git", "checkout", "--", "fixtures/shared.json"}, alloc)
+	// 2e. `skip_workspace_include = true` returns files outside `workspace.include` (e.g. `tests/foo.test.ts`)
+	//     while STILL excluding `workspace.ignore` (e.g. `dist/out.js`)!
+	_run_git_cmd(t, tmp_dir, {"git", "checkout", "--", "fixtures/sub/shared.json"}, alloc)
+	_write_file(t, tmp_dir, {"tests", "foo.test.ts"}, "export const ok = true;\n", alloc)
+	_write_file(t, tmp_dir, {"dist", "out.js"}, "console.log(1);\n", alloc)
+	{
+		sc_arena: arena.Arena
+		testing.expect_value(t, arena.init(&sc_arena, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&sc_arena)
+		rels, _ := make([dynamic]string, 0, 8, alloc)
+		defer delete(rels)
+
+		opts_skip_inc := _Git_Changed_Options{
+			escalate_on_test_configs = true,
+			skip_workspace_include   = true,
+		}
+		gres, gcode := _collect_git_changed_files(&disk_cfg, opts_skip_inc, &sc_arena, &rels, io_ctx, alloc)
+		testing.expect_value(t, gcode, Exit_Code.Ok)
+		testing.expect(t, !gres.escalated)
+		saw_a := false
+		saw_test := false
+		saw_dist := false
+		for r in rels {
+			if r == "src/a.ts" {
+				saw_a = true
+			}
+			if r == "tests/foo.test.ts" {
+				saw_test = true
+			}
+			if r == "dist/out.js" {
+				saw_dist = true
+			}
+		}
+		testing.expect(t, saw_a, "expected src/a.ts")
+		testing.expect(t, saw_test, "skip_workspace_include=true must include tests/foo.test.ts outside src/**")
+		testing.expect(t, !saw_dist, "skip_workspace_include=true must still respect workspace.ignore for dist/**")
+	}
+
+	// 2f. Flag-injection guard: empty or `-`-prefixed `base_ref` is rejected with Usage_Or_Config!
+	for bad_ref in ([?]string{"", "--output=/tmp/pwn", "-n"}) {
+		sc_arena: arena.Arena
+		testing.expect_value(t, arena.init(&sc_arena, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&sc_arena)
+		rels, _ := make([dynamic]string, 0, 4, alloc)
+		defer delete(rels)
+
+		opts_bad_base := _Git_Changed_Options{
+			has_base = true,
+			base_ref = bad_ref,
+		}
+		_, gcode := _collect_git_changed_files(&disk_cfg, opts_bad_base, &sc_arena, &rels, io_ctx, alloc)
+		testing.expectf(t, gcode == .Usage_Or_Config, "expected Usage_Or_Config for base_ref=%q, got %v", bad_ref, gcode)
+	}
+
+	// 2g. Delete src/a.ts -> escalates with Deleted_Or_Renamed!
 	a_path, _ := os.join_path({tmp_dir, "src", "a.ts"}, alloc)
 	defer delete(a_path, alloc)
 	testing.expect_value(t, os.remove(a_path), nil)
@@ -6572,10 +6626,14 @@ setup_files = ["tests/setup.ts", "./tests/globals.ts"]
 @(test)
 test_run_process_streaming_command_predicate :: proc(t: ^testing.T) {
 	testing.expect(t, _is_streaming_command({"test"}))
+	testing.expect(t, _is_streaming_command({"test", "--help"}))
 	testing.expect(t, _is_streaming_command({"test", "mutate", "--changed"}))
 	testing.expect(t, _is_streaming_command({"browser"}))
+	testing.expect(t, _is_streaming_command({"browser", "--help"}))
 	testing.expect(t, _is_streaming_command({"browser", "open", "http://127.0.0.1:5173"}))
 	testing.expect(t, !_is_streaming_command({}))
+	testing.expect(t, !_is_streaming_command({"-h"}))
+	testing.expect(t, !_is_streaming_command({"--help"}))
 	testing.expect(t, !_is_streaming_command({"check"}))
 	testing.expect(t, !_is_streaming_command({"fmt"}))
 	testing.expect(t, !_is_streaming_command({"lint"}))

@@ -2529,43 +2529,104 @@ _expect_cache_dir :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
 
 // Validate a project-relative file path (used by test.setup_files).
 // Rejects: empty, NUL, absolute (/, \, C:), '..' traversal segments, bare '.', and trailing slash.
+// Returns normalized POSIX byte length and whether rewriting (stripping `./`, `//`, `\`) is required.
 @(private = "file", require_results)
-_validate_relative_file_path :: proc "contextless" (path: string) -> (ok: bool, reason: string) {
+_validate_relative_file_path :: proc "contextless" (
+	path: string,
+) -> (
+	out_len: int,
+	needs_rewrite: bool,
+	ok: bool,
+	reason: string,
+) {
 	n := len(path)
 	if n == 0 {
-		return false, "path must not be empty"
+		return 0, false, false, "path must not be empty"
 	}
 	if _has_nul_byte(path) {
-		return false, "NUL byte in path"
+		return 0, false, false, "NUL byte in path"
 	}
 	if path[0] == '/' || path[0] == '\\' {
-		return false, "path must be relative, not absolute"
+		return 0, false, false, "path must be relative, not absolute"
 	}
 	if n >= 2 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':' {
-		return false, "path must be relative, not drive-qualified"
+		return 0, false, false, "path must be relative, not drive-qualified"
 	}
 	if path[n - 1] == '/' || path[n - 1] == '\\' {
-		return false, "file path must not end with a directory separator"
+		return 0, false, false, "file path must not end with a directory separator"
 	}
 
-	non_dot_segments := 0
+	seg_count := 0
 	seg_start := 0
 	for i := 0; i <= n; i += 1 {
+		if i < n && path[i] == '\\' {
+			needs_rewrite = true
+		}
 		if i == n || path[i] == '/' || path[i] == '\\' {
 			seg := path[seg_start:i]
 			seg_start = i + 1
+			if len(seg) == 0 || seg == "." {
+				needs_rewrite = true
+				continue
+			}
 			if seg == ".." {
-				return false, "path must not contain '..' traversal segment"
+				return 0, false, false, "path must not contain '..' traversal segment"
 			}
-			if len(seg) > 0 && seg != "." {
-				non_dot_segments += 1
+			if seg_count > 0 {
+				out_len += 1
 			}
+			out_len += len(seg)
+			seg_count += 1
 		}
 	}
-	if non_dot_segments == 0 {
-		return false, "path must point to a file, not '.'"
+	if seg_count == 0 {
+		return 0, false, false, "path must point to a file, not '.'"
 	}
-	return true, ""
+	if out_len != n {
+		needs_rewrite = true
+	}
+	return out_len, needs_rewrite, true, ""
+}
+
+@(private = "file", require_results)
+_normalize_relative_file_path_arena :: proc(
+	cfg: ^Config,
+	raw: string,
+	out_len: int,
+	needs_rewrite: bool,
+) -> (
+	string,
+	bool,
+) {
+	if !needs_rewrite {
+		return raw, true
+	}
+	buf, alloc_err := arena.alloc_slice(&cfg.arena, u8, out_len)
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return "", false
+	}
+	pos := 0
+	seg_count := 0
+	seg_start := 0
+	n := len(raw)
+	for i := 0; i <= n; i += 1 {
+		if i == n || raw[i] == '/' || raw[i] == '\\' {
+			seg := raw[seg_start:i]
+			seg_start = i + 1
+			if len(seg) == 0 || seg == "." {
+				continue
+			}
+			if seg_count > 0 {
+				buf[pos] = '/'
+				pos += 1
+			}
+			copy(buf[pos:], seg)
+			pos += len(seg)
+			seg_count += 1
+		}
+	}
+	return string(buf[:pos]), true
 }
 
 @(private = "file", require_results)
@@ -2618,7 +2679,8 @@ _validate_relative_file_path_array :: proc(
 			)
 			continue
 		}
-		if path_ok, reason := _validate_relative_file_path(elem.str_val); !path_ok {
+		out_len, needs_rewrite, path_ok, reason := _validate_relative_file_path(elem.str_val)
+		if !path_ok {
 			all_ok = false
 			_emit_error(
 				cfg,
@@ -2631,7 +2693,11 @@ _validate_relative_file_path_array :: proc(
 			)
 			continue
 		}
-		out[valid_n] = elem.str_val
+		norm_path, norm_ok := _normalize_relative_file_path_arena(cfg, elem.str_val, out_len, needs_rewrite)
+		if !norm_ok {
+			return nil, false
+		}
+		out[valid_n] = norm_path
 		valid_n += 1
 	}
 
@@ -2932,7 +2998,7 @@ _expect_e2e_ready_path :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool)
 	}
 
 	s := val.str_val
-	valid := len(s) > 0 && s[0] == '/'
+	valid := len(s) > 0 && s[0] == '/' && !(len(s) >= 2 && s[1] == '/')
 	if valid {
 		for i in 0 ..< len(s) {
 			c := s[i]
@@ -2951,7 +3017,7 @@ _expect_e2e_ready_path :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool)
 			"config.value_out_of_range",
 			`path starting with "/"`,
 			s,
-			`test.e2e.ready_path must start with "/" and contain no whitespace or control characters`,
+			`test.e2e.ready_path must start with a single "/" (not "//") and contain no whitespace or control characters`,
 		)
 		return "", false
 	}
@@ -3092,7 +3158,7 @@ _expect_e2e_testid_attr :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool
 	if valid {
 		for i in 0 ..< len(s) {
 			c := s[i]
-			if c <= 0x20 || c == 0x7F || c == '/' || c == '>' || c == '=' || c == '"' || c == '\'' {
+			if c <= 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '<' || c == '>' || c == '=' || c == '"' || c == '\'' || c == '[' || c == ']' {
 				valid = false
 				break
 			}
@@ -3106,7 +3172,7 @@ _expect_e2e_testid_attr :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool
 			"config.value_out_of_range",
 			"non-empty HTML attribute name",
 			s,
-			`test.e2e.testid_attr must be a non-empty HTML attribute name without spaces, quotes, '/', '>', or '='`,
+			`test.e2e.testid_attr must be a non-empty HTML attribute name without spaces, quotes, brackets, slashes, '<', '>', or '='`,
 		)
 		return "", false
 	}

@@ -468,7 +468,7 @@ _diff_fixed_subtable :: proc(
 	}
 
 	if !has_proj_any {
-		if has_tpl {
+		if has_tpl && len(tpl_sub.entries) > 0 {
 			def_block := _get_template_or_schema_subtable_block(
 				&diff.arena,
 				template_content,

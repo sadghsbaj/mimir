@@ -274,7 +274,7 @@ merge_config_with_template :: proc(
 			// E.g. `fmt.line_width = 80` in root scope: MUST emit dotted assignments (`fmt.<key> = <val>`),
 			// inserted after the last dotted entry of this table strictly before the first `[header]`.
 			insert_pos := _find_dotted_table_insert_offset(project_content, proj_root, proj_tbl)
-			needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+			needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
 
 			sb: strings.Builder
 			strings.builder_init(&sb, allocator)
@@ -438,7 +438,7 @@ merge_config_with_template :: proc(
 				continue
 			}
 			insert_pos := _find_existing_section_insert_offset(project_content, proj_root, proj_tbl)
-			needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+			needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
 
 			sb: strings.Builder
 			strings.builder_init(&sb, allocator)
@@ -1190,8 +1190,42 @@ _merge_missing_fixed_subtable :: proc(
 		return true
 
 	case .Implicit_Dotted:
+		// When the dotted subtable lives inside an inline parent (e.g. `test = { e2e.url = "..." }`),
+		// we MUST insert single-line `, <sub_name>.<key> = <val>` pairs inside `proj_parent`'s `{ ... }`
+		// rather than emitting top-level lines after `}`.
+		if proj_parent.kind == .Inline {
+			close_pos, has_close := _find_inline_table_insert_offset(project_content, proj_parent)
+			if !has_close {
+				return true
+			}
+			sb: strings.Builder
+			strings.builder_init(&sb, allocator)
+			has_existing := len(proj_parent.entries) > 0
+			for fi, i in missing_fields {
+				sf := &field.sub_fields[fi]
+				if i > 0 || has_existing {
+					strings.write_string(&sb, ", ")
+				} else {
+					strings.write_byte(&sb, ' ')
+				}
+				_write_toml_key(&sb, field.name)
+				strings.write_byte(&sb, '.')
+				_append_inline_key_assignment(&sb, tpl_sub, field.sub_section, sf.name)
+			}
+			if _, a_err := append(inserts, _Text_Insert{
+				offset = close_pos,
+				order  = order_seq^,
+				text   = strings.to_string(sb),
+			}); a_err != .None {
+				strings.builder_destroy(&sb)
+				return false
+			}
+			order_seq^ += 1
+			return true
+		}
+
 		insert_pos := _find_dotted_table_insert_offset(project_content, proj_root, proj_sub)
-		needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+		needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl^ && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
 
 		sb: strings.Builder
 		strings.builder_init(&sb, allocator)
@@ -1246,7 +1280,7 @@ _merge_missing_fixed_subtable :: proc(
 			return true
 		}
 		insert_pos := _find_existing_section_insert_offset(project_content, proj_root, proj_sub)
-		needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+		needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl^ && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
 
 		sb: strings.Builder
 		strings.builder_init(&sb, allocator)
@@ -1389,7 +1423,7 @@ _merge_missing_lint_rules :: proc(
 
 	case .Implicit_Dotted:
 		insert_pos := _find_dotted_table_insert_offset(project_content, proj_root, proj_rules)
-		needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+		needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl^ && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
 		prefix := "lint.rules." if proj_lint.kind == .Implicit_Dotted else "rules."
 
 		sb: strings.Builder
@@ -1424,7 +1458,7 @@ _merge_missing_lint_rules :: proc(
 			return true
 		}
 		insert_pos := _find_existing_section_insert_offset(project_content, proj_root, proj_rules)
-		needs_leading_nl := insert_pos == len(project_content) && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
+		needs_leading_nl := insert_pos == len(project_content) && !eof_key_insert_ends_nl^ && (insert_pos > bom_end && project_content[insert_pos - 1] != '\n')
 
 		sb: strings.Builder
 		strings.builder_init(&sb, allocator)
@@ -1539,34 +1573,38 @@ _build_missing_section_block :: proc(
 		}
 	}
 
-	// If inserting `[lint]` and template also defines `[lint.rules]`, include it right below `[lint]`.
+	// If inserting `[lint]` and template also defines `[lint.rules]`, include it right below `[lint]`
+	// unless `wrote_main` already copied an inline or dotted `rules` definition verbatim inside `[lint]`.
 	if spec.name == "lint" && include_optional_subtables && tpl_tbl != nil {
 		if tpl_rules, has_rules := toml.table_get_table(tpl_tbl, "rules"); has_rules && len(tpl_rules.entries) > 0 {
-			n := len(tpl_rules.entries)
-			indices, err := make([]int, n, allocator)
-			if err != .None {
-				strings.builder_destroy(&sb)
-				return "", false
-			}
-			defer delete(indices, allocator)
-			for i in 0 ..< n {
-				indices[i] = i
-			}
-			_sort_entry_indices(tpl_rules, indices)
+			if !(wrote_main && (tpl_rules.kind == .Inline || tpl_rules.kind == .Implicit_Dotted)) {
+				n := len(tpl_rules.entries)
+				indices, err := make([]int, n, allocator)
+				if err != .None {
+					strings.builder_destroy(&sb)
+					return "", false
+				}
+				defer delete(indices, allocator)
+				for i in 0 ..< n {
+					indices[i] = i
+				}
+				_sort_entry_indices(tpl_rules, indices)
 
-			strings.write_string(&sb, nl)
-			strings.write_string(&sb, nl)
-			strings.write_string(&sb, "[lint.rules]")
-			for idx in indices {
-				re := &tpl_rules.entries[idx]
 				strings.write_string(&sb, nl)
-				_append_rule_entry_line(&sb, tpl_src, tpl_rules, re, nl)
+				strings.write_string(&sb, nl)
+				strings.write_string(&sb, "[lint.rules]")
+				for idx in indices {
+					re := &tpl_rules.entries[idx]
+					strings.write_string(&sb, nl)
+					_append_rule_entry_line(&sb, tpl_src, tpl_rules, re, nl)
+				}
 			}
 		}
 	}
 
 	// If inserting a top-level section whose template also defines fixed-schema subtables
-	// (e.g. [test.mutate], [test.fuzz], [test.e2e]), include them right below the section.
+	// (e.g. [test.mutate], [test.fuzz], [test.e2e]), include them right below the section
+	// unless `wrote_main` already copied an inline or dotted subtable verbatim inside `[section]`.
 	if include_optional_subtables && tpl_tbl != nil {
 		for &f in spec.fields {
 			if f.kind != .Table || len(f.sub_fields) == 0 {
@@ -1574,6 +1612,9 @@ _build_missing_section_block :: proc(
 			}
 			tpl_sub, has_sub := toml.table_get_table(tpl_tbl, f.name)
 			if !has_sub || len(tpl_sub.entries) == 0 {
+				continue
+			}
+			if wrote_main && (tpl_sub.kind == .Inline || tpl_sub.kind == .Implicit_Dotted) {
 				continue
 			}
 			sub_blk, sub_ok := _build_missing_fixed_subtable_block(tpl_src, tpl_root, tpl_sub, &f, nl, allocator)

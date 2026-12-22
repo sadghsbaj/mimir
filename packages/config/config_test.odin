@@ -4007,19 +4007,31 @@ test_test_negative_validation :: proc(t: ^testing.T) {
 		"[test.fuzz]\ntimeout_ms = 60001\n",
 		"[test.fuzz]\nallow_throws = \"\"\n",
 		"[test.fuzz]\nallow_throws = \"TypeError,\"\n",
+		"[test.fuzz]\nallow_throws = \",Error\"\n",
+		"[test.fuzz]\nallow_throws = \"a b\"\n",
 		"[test.fuzz]\nallow_throws = \"123Error\"\n",
+		"[test.e2e]\nstart_command = [\"\"]\n",
 		"[test.e2e]\nurl = \"\"\n",
 		"[test.e2e]\nurl = \"localhost:5173\"\n",
 		"[test.e2e]\nurl = \"ftp://127.0.0.1:5173\"\n",
 		"[test.e2e]\nurl = \"http://127.0.0.1:5173/bad space\"\n",
+		"[test.e2e]\nready_path = \"\"\n",
 		"[test.e2e]\nready_path = \"health\"\n",
+		"[test.e2e]\nready_path = \"//evil.com\"\n",
 		"[test.e2e]\nready_timeout_ms = 499\n",
 		"[test.e2e]\nviewport = \"0x720\"\n",
 		"[test.e2e]\nviewport = \"1280x0\"\n",
+		"[test.e2e]\nviewport = \"1280x\"\n",
+		"[test.e2e]\nviewport = \"1280x720x2\"\n",
 		"[test.e2e]\nviewport = \"1280X720\"\n",
+		"[test.e2e]\nviewport = \"16385x720\"\n",
 		"[test.e2e]\nviewport = \"99999x720\"\n",
 		"[test.e2e]\ntestid_attr = \"\"\n",
 		"[test.e2e]\ntestid_attr = \"bad=attr\"\n",
+		"[test.e2e]\ntestid_attr = \"data[x]\"\n",
+		"[test.e2e]\ntestid_attr = \"data]x\"\n",
+		"[test.e2e]\ntestid_attr = \"data<x\"\n",
+		"[test.e2e]\ntestid_attr = \"data\\\\x\"\n",
 		"[test.e2e]\naction_timeout_ms = 99\n",
 		"[test.e2e]\nexpect_timeout_ms = 120001\n",
 		"[test.e2e]\nnavigation_timeout_ms = 499\n",
@@ -4063,6 +4075,7 @@ test_test_negative_validation :: proc(t: ^testing.T) {
 	}
 	for bt in ([?]string{
 		"[test]\nmutate = 123\n",
+		"[test]\nmutate = \"bad\"\n",
 		"[test]\nfuzz = []\n",
 		"[test]\ne2e = true\n",
 	}) {
@@ -4072,6 +4085,19 @@ test_test_negative_validation :: proc(t: ^testing.T) {
 		defer config_destroy(&cfg)
 		testing.expect_value(t, st, Load_Status.Invalid)
 		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_TYPE_MISMATCH)
+	}
+
+	// 6b. Unknown nested subtables (`[test.unknown_subtable]`, `[test.mutate.nested]`) -> X9105.
+	for bad_sub in ([?]string{
+		"[test.unknown_subtable]\nfoo = true\n",
+		"[test.mutate.nested]\nfoo = true\n",
+	}) {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, "\n", bad_sub}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Invalid)
+		testing.expect_value(t, cfg.diags.items[0].code, DIAG_X_CFG_UNKNOWN_KEY)
 	}
 
 	// 7. Unknown keys inside [test], [test.mutate], [test.fuzz], [test.e2e] -> X9105 with typo suggestion.
@@ -4173,6 +4199,11 @@ bogus_e2e_key = true
 			"inline_nested",
 			"test = { timeout_ms = 60000, e2e = { url = \"http://127.0.0.1:4321\" } }\n\n" + VALID_WORKSPACE_ONLY,
 		},
+		{
+			// Blocker 1 regression: inline [test] containing dotted subtable key `e2e.url`!
+			"inline_with_dotted_subtable",
+			"test = { timeout_ms = 60000, e2e.url = \"http://127.0.0.1:4321\" }\n\n" + VALID_WORKSPACE_ONLY,
+		},
 	}
 
 	for f in forms {
@@ -4181,6 +4212,12 @@ bogus_e2e_key = true
 		testing.expectf(t, m1.status == .Ok, "form %s: expected .Ok, got %v (diags=%d)", f.label, m1.status, len(m1.validated_cfg.diags.items))
 		testing.expectf(t, m1.validated_cfg.valid, "form %s: merged config must be valid", f.label)
 		testing.expectf(t, m1.validated_cfg.has_test && m1.validated_cfg.test.has_e2e, "form %s: must have [test] and [test.e2e]", f.label)
+		if f.label == "inline_with_dotted_subtable" {
+			testing.expect_value(t, m1.validated_cfg.test.timeout_ms, 60000)
+			testing.expect_value(t, m1.validated_cfg.test.e2e.url, "http://127.0.0.1:4321")
+			testing.expect_value(t, m1.validated_cfg.test.e2e.headless, true)
+			testing.expect_value(t, m1.validated_cfg.test.e2e.viewport, "1280x720")
+		}
 
 		// After merge, 0 missing_required, 0 missing_optional, 0 unknown!
 		d_after := compute_config_diff(m1.merged, tpl_with_e2e, {}, alloc)
@@ -4193,5 +4230,141 @@ bogus_e2e_key = true
 		m2 := merge_config_with_template("mimir.toml", m1.merged, tpl_with_e2e, {}, alloc)
 		defer config_merge_result_destroy(&m2)
 		testing.expectf(t, m2.status == .No_Changes, "form %s: second merge must be No_Changes, got %v", f.label, m2.status)
+	}
+
+	// 3. Inline and dotted subtables inside standard `[test]` merged against BOTH canonical default template
+	//    and a custom template containing `[test.mutate]`.
+	tpl_with_mutate, mut_cat_err := strings.concatenate({
+		emb,
+		"\n\n[test.mutate]\nbudget = 0\nworkers = 4\ncache = true\n",
+	}, alloc)
+	testing.expect_value(t, mut_cat_err, mem.Allocator_Error.None)
+	defer delete(tpl_with_mutate, alloc)
+
+	for proj_sub in ([?]struct{ label, src: string }{
+		{"std_inline_mutate", VALID_WORKSPACE_ONLY + "\n[test]\nmutate = { budget = 10 }\n"},
+		{"std_dotted_mutate", VALID_WORKSPACE_ONLY + "\n[test]\nmutate.budget = 10\n"},
+	}) {
+		// Against canonical template (no [test.mutate] in template).
+		m_def := merge_config_with_template("mimir.toml", proj_sub.src, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_def)
+		testing.expectf(t, m_def.status == .Ok && m_def.validated_cfg.valid, "%s vs emb failed: %v", proj_sub.label, m_def.status)
+		testing.expect_value(t, m_def.validated_cfg.test.mutate.budget, 10)
+		d_def := compute_config_diff(m_def.merged, emb, {}, alloc)
+		defer config_diff_destroy(&d_def)
+		testing.expect(t, !config_diff_has_actionable(&d_def))
+		m_def2 := merge_config_with_template("mimir.toml", m_def.merged, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_def2)
+		testing.expect_value(t, m_def2.status, Config_Merge_Status.No_Changes)
+
+		// Against custom template with `[test.mutate]`.
+		m_cus := merge_config_with_template("mimir.toml", proj_sub.src, tpl_with_mutate, {}, alloc)
+		defer config_merge_result_destroy(&m_cus)
+		testing.expectf(t, m_cus.status == .Ok && m_cus.validated_cfg.valid, "%s vs tpl_with_mutate failed: %v", proj_sub.label, m_cus.status)
+		testing.expect_value(t, m_cus.validated_cfg.test.mutate.budget, 10)
+		testing.expect_value(t, m_cus.validated_cfg.test.mutate.workers, 4)
+		d_cus := compute_config_diff(m_cus.merged, tpl_with_mutate, {}, alloc)
+		defer config_diff_destroy(&d_cus)
+		testing.expect(t, !config_diff_has_actionable(&d_cus))
+		m_cus2 := merge_config_with_template("mimir.toml", m_cus.merged, tpl_with_mutate, {}, alloc)
+		defer config_merge_result_destroy(&m_cus2)
+		testing.expect_value(t, m_cus2.status, Config_Merge_Status.No_Changes)
+	}
+
+	// 4. Blocker 2 regression: custom template defining subtable inline or dotted inside `[test]` or `[lint]`
+	//    merged into a project WITHOUT `[test]` / `[lint]` must NOT emit duplicate subtables (M7204/M7207)!
+	for tpl_case in ([?]struct{ label, tpl: string }{
+		{
+			"tpl_inline_mutate",
+			VALID_WORKSPACE_ONLY + "\n[test]\nrunner = \"auto\"\nmutate = { budget = 0 }\n",
+		},
+		{
+			"tpl_dotted_mutate",
+			VALID_WORKSPACE_ONLY + "\n[test]\nrunner = \"auto\"\nmutate.budget = 0\n",
+		},
+		{
+			"tpl_inline_lint_rules",
+			VALID_WORKSPACE_ONLY + "\n[lint]\ntype_aware = true\ntypos = true\nunused = true\nentry_points = []\nignore_words = []\nplugins = []\nwarnings_as_errors = false\nrules = { \"no-var\" = \"error\" }\n",
+		},
+		{
+			"tpl_dotted_lint_rules",
+			VALID_WORKSPACE_ONLY + "\n[lint]\ntype_aware = true\ntypos = true\nunused = true\nentry_points = []\nignore_words = []\nplugins = []\nwarnings_as_errors = false\nrules.no-var = \"error\"\n",
+		},
+	}) {
+		m1 := merge_config_with_template("mimir.toml", VALID_WORKSPACE_ONLY, tpl_case.tpl, {}, alloc)
+		defer config_merge_result_destroy(&m1)
+		testing.expectf(t, m1.status == .Ok && m1.validated_cfg.valid,
+			"%s: expected .Ok & valid, got status=%v diags=%d", tpl_case.label, m1.status, len(m1.validated_cfg.diags.items))
+
+		d_after := compute_config_diff(m1.merged, tpl_case.tpl, {}, alloc)
+		defer config_diff_destroy(&d_after)
+		testing.expectf(t, !config_diff_has_actionable(&d_after), "%s: expected 0 actionable diffs after merge", tpl_case.label)
+
+		m2 := merge_config_with_template("mimir.toml", m1.merged, tpl_case.tpl, {}, alloc)
+		defer config_merge_result_destroy(&m2)
+		testing.expectf(t, m2.status == .No_Changes, "%s: second merge must be No_Changes", tpl_case.label)
+	}
+
+	// 5. Minor 1 regression: empty `[test.e2e]` in custom template must NOT cause unresolvable diff/sync mismatch.
+	{
+		tpl_empty_e2e, ee_err := strings.concatenate({emb, "\n\n[test.e2e]\n"}, alloc)
+		testing.expect_value(t, ee_err, mem.Allocator_Error.None)
+		defer delete(tpl_empty_e2e, alloc)
+
+		d := compute_config_diff(emb, tpl_empty_e2e, {}, alloc)
+		defer config_diff_destroy(&d)
+		testing.expect_value(t, d.missing_optional_count, 0)
+		testing.expect(t, !config_diff_has_actionable(&d))
+
+		m := merge_config_with_template("mimir.toml", emb, tpl_empty_e2e, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect_value(t, m.status, Config_Merge_Status.No_Changes)
+	}
+
+	// 6. Minor 4 regression: project ending at EOF with NO trailing newline and BOTH `[test]` & dotted `mutate`
+	//    appending at EOF must NOT emit a double leading newline!
+	{
+		no_nl_eof := VALID_WORKSPACE_ONLY + "\n[test]\nmutate.budget = 10"
+		m := merge_config_with_template("mimir.toml", no_nl_eof, tpl_with_mutate, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		testing.expect_value(t, m.status, Config_Merge_Status.Ok)
+		testing.expect(t, m.validated_cfg.valid)
+		testing.expect_value(t, m.validated_cfg.test.mutate.budget, 10)
+		testing.expect_value(t, m.validated_cfg.test.mutate.workers, 4)
+		testing.expect(t, !strings.contains(m.merged, "mutate.budget = 10\n\n"), "must not emit double newline inside [test] at EOF")
+	}
+
+	// 7. Partial-override destroy + setup_files normalization under ASan / bad-memory tracking:
+	//    override a subset of arena-allocated slices while leaving other @(rodata) defaults untouched.
+	{
+		partial_slices := VALID_WORKSPACE_ONLY + `
+[test]
+test_patterns = ["spec/**/*.spec.ts"]
+setup_files = ["tests/./setup.ts", "./tests//sub\\env.ts"]
+
+[test.mutate]
+include = ["src/domain/**"]
+
+[test.e2e]
+start_command = ["pnpm", "preview"]
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)partial_slices, alloc)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect_value(t, len(cfg.test.setup_files), 2)
+		testing.expect_value(t, cfg.test.setup_files[0], "tests/setup.ts")
+		testing.expect_value(t, cfg.test.setup_files[1], "tests/sub/env.ts")
+		testing.expect_value(t, len(cfg.test.test_patterns), 1)
+		testing.expect_value(t, cfg.test.test_patterns[0], "spec/**/*.spec.ts")
+		testing.expect_value(t, len(cfg.test.mutate.include), 1)
+		// Untouched @(rodata) default slices remain intact and safe across config_destroy(&cfg)!
+		testing.expect_value(t, len(cfg.test.mutate.exclude), 5)
+		testing.expect_value(t, len(cfg.test.mutate.mutators), 1)
+		testing.expect_value(t, cfg.test.mutate.mutators[0], "all")
+		testing.expect_value(t, len(cfg.test.fuzz.patterns), 2)
+		testing.expect_value(t, len(cfg.test.e2e.pattern), 2)
+		testing.expect_value(t, len(cfg.test.e2e.start_command), 2)
+		config_destroy(&cfg)
+		testing.expect_value(t, cfg.valid, false)
 	}
 }
