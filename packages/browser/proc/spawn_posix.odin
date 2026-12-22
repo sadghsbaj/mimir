@@ -217,7 +217,7 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 		devnull_r := posix.open("/dev/null", {})
 		if devnull_r >= 0 {
 			child_dup_to_std(devnull_r, posix.FD(0))
-			if devnull_r > 2 {
+			if devnull_r != 0 {
 				_ = posix.close(devnull_r)
 			}
 		}
@@ -230,7 +230,7 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 			devnull_w := posix.open("/dev/null", {.WRONLY})
 			if devnull_w >= 0 {
 				child_dup_to_std(devnull_w, posix.FD(1))
-				if devnull_w > 2 {
+				if devnull_w != 1 {
 					_ = posix.close(devnull_w)
 				}
 			}

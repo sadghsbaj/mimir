@@ -13,6 +13,9 @@ MAX_URL_REGEX_INSTS :: 4096
 MAX_URL_REGEX_QUANT_EXPAND :: u64(256)
 
 @(private = "file")
+MAX_URL_REGEX_COMPILE_STEPS :: 16384
+
+@(private = "file")
 URL_Regex_Op :: enum u8 {
 	Match = 0,
 	Any_Rune,        // Matches any UTF-8 rune (used for unanchored search prefix)
@@ -66,13 +69,14 @@ URL_Regex :: struct {
 
 @(private = "file")
 URL_Regex_Compiler :: struct {
-	insts:       [dynamic]URL_Regex_Inst,
-	classes:     [dynamic]URL_Regex_Class,
-	allocator:   mem.Allocator,
-	next_group:  int,
-	ignore_case: bool,
-	dot_all:     bool,
-	failed:      bool,
+	insts:         [dynamic]URL_Regex_Inst,
+	classes:       [dynamic]URL_Regex_Class,
+	allocator:     mem.Allocator,
+	next_group:    int,
+	compile_steps: int,
+	ignore_case:   bool,
+	dot_all:       bool,
+	failed:        bool,
 }
 
 @(private = "file")
@@ -161,8 +165,65 @@ compile_char_class :: proc(c: ^URL_Regex_Compiler, cc: ^mregex.Character_Class) 
 }
 
 @(private = "file")
+advance_groups_in_disjunction :: proc(c: ^URL_Regex_Compiler, d: mregex.Disjunction) {
+	if c.failed {
+		return
+	}
+	for alt in d.body {
+		for term in alt.body {
+			advance_groups_in_term(c, term)
+			if c.failed {
+				return
+			}
+		}
+	}
+}
+
+@(private = "file")
+advance_groups_in_term :: proc(c: ^URL_Regex_Compiler, term: mregex.Term) {
+	if c.failed {
+		return
+	}
+	c.compile_steps += 1
+	if c.compile_steps > MAX_URL_REGEX_COMPILE_STEPS {
+		c.failed = true
+		return
+	}
+	switch v in term {
+	case ^mregex.Capturing_Group:
+		if v == nil {
+			c.failed = true
+			return
+		}
+		c.next_group += 1
+		advance_groups_in_disjunction(c, v.body)
+	case ^mregex.Ignore_Group:
+		if v == nil {
+			c.failed = true
+			return
+		}
+		advance_groups_in_disjunction(c, v.body)
+	case ^mregex.Quantifier:
+		if v == nil {
+			c.failed = true
+			return
+		}
+		advance_groups_in_term(c, v.body)
+	case ^mregex.Character, ^mregex.Dot, ^mregex.Character_Class_Escape, ^mregex.Character_Class, ^mregex.Boundary_Assertion:
+		// No capturing groups.
+	case ^mregex.Look_Around_Assertion, ^mregex.Unicode_Property_Escape, ^mregex.Indexed_Reference, ^mregex.Named_Reference:
+		c.failed = true
+	}
+}
+
+@(private = "file")
 compile_quantifier :: proc(c: ^URL_Regex_Compiler, q: ^mregex.Quantifier) {
 	if c.failed || q == nil {
+		c.failed = true
+		return
+	}
+	c.compile_steps += 1
+	if c.compile_steps > MAX_URL_REGEX_COMPILE_STEPS {
 		c.failed = true
 		return
 	}
@@ -173,6 +234,12 @@ compile_quantifier :: proc(c: ^URL_Regex_Compiler, q: ^mregex.Quantifier) {
 	}
 	if !unbounded && q.max < q.min {
 		c.failed = true
+		return
+	}
+
+	// `{0}` / `{0,0}` emits no instructions, but still numbers any capturing groups inside `q.body`.
+	if !unbounded && q.max == 0 {
+		advance_groups_in_term(c, q.body)
 		return
 	}
 
@@ -190,6 +257,15 @@ compile_quantifier :: proc(c: ^URL_Regex_Compiler, q: ^mregex.Quantifier) {
 			c.next_group = saved_group
 			compile_term(c, q.body)
 			end_group = c.next_group
+			if c.failed {
+				return
+			}
+			if len(c.insts) == body_pc {
+				// Zero-instruction body: roll back the useless Split loop.
+				resize(&c.insts, split_pc)
+				c.next_group = end_group
+				return
+			}
 			_ = emit_inst(c, URL_Regex_Inst{op = .Jump, x = split_pc})
 			if c.failed {
 				return
@@ -208,10 +284,20 @@ compile_quantifier :: proc(c: ^URL_Regex_Compiler, q: ^mregex.Quantifier) {
 
 		// e{min,} with min >= 1: emit (min - 1) mandatory copies, then 1+ loop.
 		for _ in u64(0) ..< q.min - 1 {
+			c.compile_steps += 1
+			if c.compile_steps > MAX_URL_REGEX_COMPILE_STEPS {
+				c.failed = true
+				return
+			}
+			before := len(c.insts)
 			c.next_group = saved_group
 			compile_term(c, q.body)
 			end_group = c.next_group
 			if c.failed {
+				return
+			}
+			if len(c.insts) == before {
+				c.next_group = end_group
 				return
 			}
 		}
@@ -219,6 +305,13 @@ compile_quantifier :: proc(c: ^URL_Regex_Compiler, q: ^mregex.Quantifier) {
 		c.next_group = saved_group
 		compile_term(c, q.body)
 		end_group = c.next_group
+		if c.failed {
+			return
+		}
+		if len(c.insts) == loop_pc {
+			c.next_group = end_group
+			return
+		}
 		split_pc := emit_inst(c, URL_Regex_Inst{op = .Split})
 		if c.failed {
 			return
@@ -237,14 +330,29 @@ compile_quantifier :: proc(c: ^URL_Regex_Compiler, q: ^mregex.Quantifier) {
 
 	// Finite repetition e{min, max}.
 	for _ in u64(0) ..< q.min {
+		c.compile_steps += 1
+		if c.compile_steps > MAX_URL_REGEX_COMPILE_STEPS {
+			c.failed = true
+			return
+		}
+		before := len(c.insts)
 		c.next_group = saved_group
 		compile_term(c, q.body)
 		end_group = c.next_group
 		if c.failed {
 			return
 		}
+		if len(c.insts) == before {
+			c.next_group = end_group
+			return
+		}
 	}
 	for _ in q.min ..< q.max {
+		c.compile_steps += 1
+		if c.compile_steps > MAX_URL_REGEX_COMPILE_STEPS {
+			c.failed = true
+			return
+		}
 		split_pc := emit_inst(c, URL_Regex_Inst{op = .Split})
 		if c.failed {
 			return
@@ -254,6 +362,11 @@ compile_quantifier :: proc(c: ^URL_Regex_Compiler, q: ^mregex.Quantifier) {
 		compile_term(c, q.body)
 		end_group = c.next_group
 		if c.failed {
+			return
+		}
+		if len(c.insts) == body_pc {
+			resize(&c.insts, split_pc)
+			c.next_group = end_group
 			return
 		}
 		after_pc := len(c.insts)
@@ -271,6 +384,11 @@ compile_quantifier :: proc(c: ^URL_Regex_Compiler, q: ^mregex.Quantifier) {
 @(private = "file")
 compile_term :: proc(c: ^URL_Regex_Compiler, term: mregex.Term) {
 	if c.failed {
+		return
+	}
+	c.compile_steps += 1
+	if c.compile_steps > MAX_URL_REGEX_COMPILE_STEPS {
+		c.failed = true
 		return
 	}
 	switch v in term {
@@ -533,13 +651,26 @@ match_class_escape :: proc "contextless" (kind: mregex.Class_Escape_Kind, r: run
 }
 
 @(private = "file", require_results)
+ascii_toggle_case :: #force_inline proc "contextless" (r: rune) -> (rune, bool) {
+	if r >= 'A' && r <= 'Z' {
+		return r + 32, true
+	}
+	if r >= 'a' && r <= 'z' {
+		return r - 32, true
+	}
+	return r, false
+}
+
+@(private = "file", require_results)
 match_char_class :: proc "contextless" (cls: URL_Regex_Class, r: rune) -> bool {
 	matched := false
-	cr := ascii_fold_lower(r) if cls.ignore_case else r
+	alt_r, has_alt := ascii_toggle_case(r)
 	for rg in cls.ranges {
-		lo := ascii_fold_lower(rg.lo) if cls.ignore_case else rg.lo
-		hi := ascii_fold_lower(rg.hi) if cls.ignore_case else rg.hi
-		if cr >= lo && cr <= hi {
+		if r >= rg.lo && r <= rg.hi {
+			matched = true
+			break
+		}
+		if cls.ignore_case && has_alt && alt_r >= rg.lo && alt_r <= rg.hi {
 			matched = true
 			break
 		}
@@ -561,61 +692,92 @@ Pike_Thread :: struct {
 	saved: [4]int, // [0..1] = full match (group 0), [2..3] = capture group 1
 }
 
+// Iterative epsilon-closure using an explicit bounded work stack (`len(work) == len(re.insts) + 1`),
+// preserving leftmost-first Split priority without risking worker-thread stack overflow.
 @(private = "file")
 pike_add_thread :: proc(
 	re: ^URL_Regex,
 	list: []Pike_Thread,
 	list_len: ^int,
+	work: []Pike_Thread,
 	visited: []u32,
 	gen: u32,
-	pc: int,
-	saved: [4]int,
+	start_pc: int,
+	start_saved: [4]int,
 	byte_pos: int,
 	text_len: int,
 	prev_is_word: bool,
 	cur_is_word: bool,
 ) {
-	if pc < 0 || pc >= len(re.insts) {
+	if len(work) == 0 {
 		return
 	}
-	if visited[pc] == gen {
-		return
-	}
-	visited[pc] = gen
+	work_len := 1
+	work[0] = Pike_Thread{pc = start_pc, saved = start_saved}
 
-	inst := re.insts[pc]
-	#partial switch inst.op {
-	case .Jump:
-		pike_add_thread(re, list, list_len, visited, gen, inst.x, saved, byte_pos, text_len, prev_is_word, cur_is_word)
-	case .Split:
-		pike_add_thread(re, list, list_len, visited, gen, inst.x, saved, byte_pos, text_len, prev_is_word, cur_is_word)
-		pike_add_thread(re, list, list_len, visited, gen, inst.y, saved, byte_pos, text_len, prev_is_word, cur_is_word)
-	case .Save:
-		ns := saved
-		if int(inst.slot) < len(ns) {
-			ns[inst.slot] = byte_pos
+	for work_len > 0 {
+		work_len -= 1
+		th := work[work_len]
+		pc := th.pc
+		if pc < 0 || pc >= len(re.insts) {
+			continue
 		}
-		pike_add_thread(re, list, list_len, visited, gen, pc + 1, ns, byte_pos, text_len, prev_is_word, cur_is_word)
-	case .Assert_Start:
-		if byte_pos == 0 {
-			pike_add_thread(re, list, list_len, visited, gen, pc + 1, saved, byte_pos, text_len, prev_is_word, cur_is_word)
+		if visited[pc] == gen {
+			continue
 		}
-	case .Assert_End:
-		if byte_pos == text_len {
-			pike_add_thread(re, list, list_len, visited, gen, pc + 1, saved, byte_pos, text_len, prev_is_word, cur_is_word)
-		}
-	case .Assert_Word:
-		if prev_is_word != cur_is_word {
-			pike_add_thread(re, list, list_len, visited, gen, pc + 1, saved, byte_pos, text_len, prev_is_word, cur_is_word)
-		}
-	case .Assert_Not_Word:
-		if prev_is_word == cur_is_word {
-			pike_add_thread(re, list, list_len, visited, gen, pc + 1, saved, byte_pos, text_len, prev_is_word, cur_is_word)
-		}
-	case:
-		if list_len^ < len(list) {
-			list[list_len^] = Pike_Thread{pc = pc, saved = saved}
-			list_len^ += 1
+		visited[pc] = gen
+
+		inst := re.insts[pc]
+		#partial switch inst.op {
+		case .Jump:
+			if work_len < len(work) {
+				work[work_len] = Pike_Thread{pc = inst.x, saved = th.saved}
+				work_len += 1
+			}
+		case .Split:
+			// Push lower-priority `y` first so higher-priority `x` is popped first.
+			if work_len < len(work) {
+				work[work_len] = Pike_Thread{pc = inst.y, saved = th.saved}
+				work_len += 1
+			}
+			if work_len < len(work) {
+				work[work_len] = Pike_Thread{pc = inst.x, saved = th.saved}
+				work_len += 1
+			}
+		case .Save:
+			ns := th.saved
+			if int(inst.slot) < len(ns) {
+				ns[inst.slot] = byte_pos
+			}
+			if work_len < len(work) {
+				work[work_len] = Pike_Thread{pc = pc + 1, saved = ns}
+				work_len += 1
+			}
+		case .Assert_Start:
+			if byte_pos == 0 && work_len < len(work) {
+				work[work_len] = Pike_Thread{pc = pc + 1, saved = th.saved}
+				work_len += 1
+			}
+		case .Assert_End:
+			if byte_pos == text_len && work_len < len(work) {
+				work[work_len] = Pike_Thread{pc = pc + 1, saved = th.saved}
+				work_len += 1
+			}
+		case .Assert_Word:
+			if prev_is_word != cur_is_word && work_len < len(work) {
+				work[work_len] = Pike_Thread{pc = pc + 1, saved = th.saved}
+				work_len += 1
+			}
+		case .Assert_Not_Word:
+			if prev_is_word == cur_is_word && work_len < len(work) {
+				work[work_len] = Pike_Thread{pc = pc + 1, saved = th.saved}
+				work_len += 1
+			}
+		case:
+			if list_len^ < len(list) {
+				list[list_len^] = th
+				list_len^ += 1
+			}
 		}
 	}
 }
@@ -624,6 +786,7 @@ pike_add_thread :: proc(
 Pike_Scratch :: struct {
 	curr:      []Pike_Thread,
 	next:      []Pike_Thread,
+	work:      []Pike_Thread,
 	visited:   []u32,
 	gen:       u32,
 	allocator: mem.Allocator,
@@ -644,8 +807,15 @@ pike_scratch_init :: proc(re: ^URL_Regex, allocator: mem.Allocator) -> (Pike_Scr
 		delete(curr, allocator)
 		return {}, false
 	}
-	visited, e3 := make([]u32, n, allocator)
+	work, e3 := make([]Pike_Thread, n + 1, allocator)
 	if e3 != .None {
+		delete(next, allocator)
+		delete(curr, allocator)
+		return {}, false
+	}
+	visited, e4 := make([]u32, n, allocator)
+	if e4 != .None {
+		delete(work, allocator)
 		delete(next, allocator)
 		delete(curr, allocator)
 		return {}, false
@@ -653,6 +823,7 @@ pike_scratch_init :: proc(re: ^URL_Regex, allocator: mem.Allocator) -> (Pike_Scr
 	return Pike_Scratch{
 		curr      = curr,
 		next      = next,
+		work      = work,
 		visited   = visited,
 		gen       = 0,
 		allocator = allocator,
@@ -666,6 +837,7 @@ pike_scratch_destroy :: proc(sc: ^Pike_Scratch) {
 	}
 	delete(sc.curr, sc.allocator)
 	delete(sc.next, sc.allocator)
+	delete(sc.work, sc.allocator)
 	delete(sc.visited, sc.allocator)
 	sc^ = {}
 }
@@ -680,23 +852,30 @@ pike_next_gen :: proc(sc: ^Pike_Scratch) -> u32 {
 	return sc.gen
 }
 
-// Match `re` against a single line `text`.
-// Returns capture group 1 slice if group 1 matched, otherwise the full match slice (group 0).
+// Match `re` against a single line `text` starting at byte offset `start_offset`.
+// Preserves full-line anchor (`^`) and word-boundary (`\b`) context at `start_offset`.
+// Returns capture group 1 slice if group 1 matched, otherwise the full match slice (group 0),
+// along with the full match byte range `[match_start, match_end)`.
 // Returned slice borrows from `text` (zero allocations).
 @(private, require_results)
-url_regex_match_line :: proc(
+url_regex_match_line_from :: proc(
 	re: ^URL_Regex,
 	sc: ^Pike_Scratch,
 	text: string,
-) -> (matched_slice: string, ok: bool) {
-	if re == nil || sc == nil || len(re.insts) == 0 {
-		return "", false
+	start_offset: int,
+) -> (matched_slice: string, match_start: int, match_end: int, ok: bool) {
+	if re == nil || sc == nil || len(re.insts) == 0 || start_offset < 0 || start_offset > len(text) {
+		return "", 0, 0, false
 	}
 
-	first_r: rune
+	prev_is_word := false
+	if start_offset > 0 {
+		prev_r, _ := utf8.decode_last_rune_in_string(text[:start_offset])
+		prev_is_word = is_regex_word_rune(prev_r)
+	}
 	first_is_word := false
-	if len(text) > 0 {
-		first_r, _ = utf8.decode_rune_in_string(text)
+	if start_offset < len(text) {
+		first_r, _ := utf8.decode_rune_in_string(text[start_offset:])
 		first_is_word = is_regex_word_rune(first_r)
 	}
 
@@ -706,20 +885,21 @@ url_regex_match_line :: proc(
 		re,
 		sc.curr,
 		&curr_len,
+		sc.work,
 		sc.visited,
 		pike_next_gen(sc),
 		0,
 		init_saved,
-		0,
+		start_offset,
 		len(text),
-		false,
+		prev_is_word,
 		first_is_word,
 	)
 
 	best_saved := [4]int{-1, -1, -1, -1}
 	matched := false
 
-	pos := 0
+	pos := start_offset
 	for {
 		at_end := pos >= len(text)
 		cur_r: rune = 0
@@ -785,6 +965,7 @@ url_regex_match_line :: proc(
 					re,
 					sc.next,
 					&next_len,
+					sc.work,
 					sc.visited,
 					next_gen,
 					th.pc + 1,
@@ -806,14 +987,29 @@ url_regex_match_line :: proc(
 	}
 
 	if !matched {
-		return "", false
+		return "", 0, 0, false
+	}
+	full_start := best_saved[0]
+	full_end := best_saved[1]
+	if full_start < 0 || full_end < full_start || full_end > len(text) {
+		return "", 0, 0, false
 	}
 	// Prefer capture group 1 when captured; otherwise use full match (group 0).
 	if best_saved[2] >= 0 && best_saved[3] >= best_saved[2] && best_saved[3] <= len(text) {
-		return text[best_saved[2]:best_saved[3]], true
+		return text[best_saved[2]:best_saved[3]], full_start, full_end, true
 	}
-	if best_saved[0] >= 0 && best_saved[1] >= best_saved[0] && best_saved[1] <= len(text) {
-		return text[best_saved[0]:best_saved[1]], true
-	}
-	return "", false
+	return text[full_start:full_end], full_start, full_end, true
+}
+
+// Match `re` against a single line `text`.
+// Returns capture group 1 slice if group 1 matched, otherwise the full match slice (group 0).
+// Returned slice borrows from `text` (zero allocations).
+@(private, require_results)
+url_regex_match_line :: proc(
+	re: ^URL_Regex,
+	sc: ^Pike_Scratch,
+	text: string,
+) -> (matched_slice: string, ok: bool) {
+	slice, _, _, matched := url_regex_match_line_from(re, sc, text, 0)
+	return slice, matched
 }

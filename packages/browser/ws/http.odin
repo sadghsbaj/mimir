@@ -589,7 +589,7 @@ http_get :: proc(
 
 	req_prefix := "/" if parsed.prepend_bar else ""
 	req := fmt.aprintf(
-		"GET %s%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: mimir-browser/1\r\nConnection: close\r\n\r\n",
+		"GET %s%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: mimir-browser/1\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
 		req_prefix,
 		parsed.path,
 		host_hdr,
@@ -690,42 +690,45 @@ http_get :: proc(
 			return {}, .Alloc_Failed
 		}
 		dec := Chunked_Decoder{state = .Size_Line, out = out_dyn}
+		defer delete(dec.out)
 		if cerr := chunked_decoder_advance(&dec, buf[header_end:]); cerr != .None {
-			delete(dec.out)
 			return {}, cerr
 		}
 		for dec.state != .Done {
 			ready, _, poll_err := poll_readable(sock, -1, deadline, true)
 			if poll_err != .None || !ready {
-				delete(dec.out)
 				return {}, poll_err if poll_err != .None else .Timeout
 			}
 			n, recv_err := recv_tcp_retry_eintr(sock, tmp[:])
 			if recv_err != nil {
-				delete(dec.out)
 				return {}, .IO_Error
 			}
 			if n == 0 {
 				// Truncated chunked stream without final `0\r\n\r\n`.
-				delete(dec.out)
 				return {}, .Protocol_Error
 			}
 			if n > (MAX_HTTP_BODY_BYTES + MAX_HTTP_HEADER_BYTES) - (len(buf) - header_end) {
-				delete(dec.out)
 				return {}, .Payload_Too_Large
 			}
 			if _, app_err := append(&buf, ..tmp[:n]); app_err != .None {
-				delete(dec.out)
 				return {}, .Alloc_Failed
 			}
 			if cerr := chunked_decoder_advance(&dec, buf[header_end:]); cerr != .None {
-				delete(dec.out)
 				return {}, cerr
 			}
 		}
+		body_copy: []u8 = nil
+		if len(dec.out) > 0 {
+			copy_buf, cerr := make([]u8, len(dec.out), allocator)
+			if cerr != .None {
+				return {}, .Alloc_Failed
+			}
+			copy(copy_buf, dec.out[:])
+			body_copy = copy_buf
+		}
 		return HTTP_Response{
 			status_code = status_code,
-			body        = dec.out[:],
+			body        = body_copy,
 			allocator   = allocator,
 		}, .None
 	}
@@ -764,12 +767,14 @@ http_get :: proc(
 	if content_length >= 0 && content_length < final_len {
 		final_len = content_length
 	}
-	out_body, out_err := make([]u8, final_len, allocator)
-	if out_err != .None {
-		return {}, .Alloc_Failed
-	}
+	out_body: []u8 = nil
 	if final_len > 0 {
-		copy(out_body, raw_body[:final_len])
+		b, out_err := make([]u8, final_len, allocator)
+		if out_err != .None {
+			return {}, .Alloc_Failed
+		}
+		copy(b, raw_body[:final_len])
+		out_body = b
 	}
 	return HTTP_Response{
 		status_code = status_code,

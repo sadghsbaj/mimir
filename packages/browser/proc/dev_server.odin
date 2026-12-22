@@ -8,7 +8,17 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
+import "core:unicode/utf8"
 import bws "mimir_browser:ws"
+
+@(private = "file")
+MAX_DEV_SERVER_SCAN_BYTES :: 64 * 1024
+
+@(private = "file")
+DEV_SERVER_IDLE_FLUSH :: 250 * time.Millisecond
+
+@(private = "file")
+HTTPS_UNSUPPORTED_DETAIL :: "HTTPS readiness probe is not supported for local E2E dev servers; use http://"
 
 // Bind an ephemeral loopback TCP port via the OS, read the assigned port, and immediately release it.
 @(require_results)
@@ -49,7 +59,7 @@ build_ready_url :: proc(base_url: string, ready_path: string, allocator: mem.All
 	return joined, .None
 }
 
-// Strip ANSI CSI escape sequences (`\x1b\[[0-9:;<=>?]*[ -/]*[@-~]`).
+// Strip ANSI CSI (`\x1b\[[0-9:;<=>?]*[ -/]*[@-~]`) and OSC (`\x1b]...(?:\x07|\x1b\\)`) escape sequences.
 // Returns a slice of `raw` with `owned = false` on the fast path when no ESC byte is present.
 @(private = "file", require_results)
 strip_ansi_csi :: proc(raw: string, allocator: mem.Allocator) -> (clean: string, owned: bool) {
@@ -59,17 +69,41 @@ strip_ansi_csi :: proc(raw: string, allocator: mem.Allocator) -> (clean: string,
 	b := strings.builder_make(0, len(raw), allocator)
 	i := 0
 	for i < len(raw) {
-		if raw[i] == 0x1b && i + 1 < len(raw) && raw[i + 1] == '[' {
-			j := i + 2
-			for j < len(raw) && raw[j] >= 0x30 && raw[j] <= 0x3F {
-				j += 1
-			}
-			for j < len(raw) && raw[j] >= 0x20 && raw[j] <= 0x2F {
-				j += 1
-			}
-			if j < len(raw) && raw[j] >= 0x40 && raw[j] <= 0x7E {
-				i = j + 1
-				continue
+		if raw[i] == 0x1b && i + 1 < len(raw) {
+			if raw[i + 1] == '[' {
+				j := i + 2
+				for j < len(raw) && raw[j] >= 0x30 && raw[j] <= 0x3F {
+					j += 1
+				}
+				for j < len(raw) && raw[j] >= 0x20 && raw[j] <= 0x2F {
+					j += 1
+				}
+				if j < len(raw) && raw[j] >= 0x40 && raw[j] <= 0x7E {
+					i = j + 1
+					continue
+				}
+			} else if raw[i + 1] == ']' {
+				j := i + 2
+				found_term := false
+				for j < len(raw) {
+					if raw[j] == 0x07 {
+						i = j + 1
+						found_term = true
+						break
+					}
+					if raw[j] == 0x1b && j + 1 < len(raw) && raw[j + 1] == '\\' {
+						i = j + 2
+						found_term = true
+						break
+					}
+					if raw[j] == '\n' || raw[j] == '\r' {
+						break
+					}
+					j += 1
+				}
+				if found_term {
+					continue
+				}
 			}
 		}
 		strings.write_byte(&b, raw[i])
@@ -147,9 +181,54 @@ ascii_iequal_localhost :: proc "contextless" (s: string) -> bool {
 	return true
 }
 
+@(private = "file", require_results)
+match_http_scheme_prefix :: proc "contextless" (s: string) -> (scheme: string, scheme_len: int, ok: bool) {
+	if len(s) >= 7 &&
+	   (s[0] == 'h' || s[0] == 'H') &&
+	   (s[1] == 't' || s[1] == 'T') &&
+	   (s[2] == 't' || s[2] == 'T') &&
+	   (s[3] == 'p' || s[3] == 'P') {
+		if s[4] == ':' && s[5] == '/' && s[6] == '/' {
+			return "http", 7, true
+		}
+		if len(s) >= 8 &&
+		   (s[4] == 's' || s[4] == 'S') &&
+		   s[5] == ':' && s[6] == '/' && s[7] == '/' {
+			return "https", 8, true
+		}
+	}
+	return "", 0, false
+}
+
+@(private = "file", require_results)
+has_https_scheme :: proc "contextless" (s: string) -> bool {
+	scheme, _, ok := match_http_scheme_prefix(s)
+	return ok && scheme == "https"
+}
+
+@(private = "file", require_results)
+find_ascii_http_ci :: proc "contextless" (s: string) -> int {
+	if len(s) < 7 {
+		return -1
+	}
+	for i := 0; i <= len(s) - 7; i += 1 {
+		b0 := s[i]
+		if b0 != 'h' && b0 != 'H' {
+			continue
+		}
+		if (s[i + 1] == 't' || s[i + 1] == 'T') &&
+		   (s[i + 2] == 't' || s[i + 2] == 'T') &&
+		   (s[i + 3] == 'p' || s[i + 3] == 'P') {
+			return i
+		}
+	}
+	return -1
+}
+
 // Validate and canonicalize a candidate dev-server URL.
-// Enforces loopback-only SSRF rules: scheme must be `http://` or `https://`, host must be
-// `127.0.0.1`, `localhost`, or `[::1]`, and explicit port must be in `1..=65535`.
+// Enforces loopback-only SSRF rules: scheme must be `http://` or `https://` (case-insensitive,
+// canonicalized to lowercase), host must be `127.0.0.1`, `localhost`, or `[::1]`, and explicit
+// port must be in `1..=65535`.
 // Strips trailing `/` and trailing punctuation (`,`, `)`, `]`, `.`, `"`, `'`).
 // Returns canonical `scheme://host:port` (no trailing slash) + parsed port.
 @(private = "file", require_results)
@@ -170,17 +249,11 @@ parse_and_validate_loopback_url :: proc(
 		}
 	}
 
-	scheme: string
-	rest: string
-	if strings.has_prefix(s, "http://") {
-		scheme = "http"
-		rest = s[7:]
-	} else if strings.has_prefix(s, "https://") {
-		scheme = "https"
-		rest = s[8:]
-	} else {
+	scheme, scheme_len, scheme_ok := match_http_scheme_prefix(s)
+	if !scheme_ok {
 		return "", 0, false
 	}
+	rest := s[scheme_len:]
 	if len(rest) == 0 {
 		return "", 0, false
 	}
@@ -249,7 +322,7 @@ scan_line_for_loopback_url :: proc(
 ) -> (url: string, port: int, ok: bool) {
 	pos := 0
 	for pos < len(line) {
-		rel := strings.index(line[pos:], "http")
+		rel := find_ascii_http_ci(line[pos:])
 		if rel < 0 {
 			break
 		}
@@ -259,17 +332,33 @@ scan_line_for_loopback_url :: proc(
 			continue
 		}
 		tail := line[idx:]
-		scheme_len := 0
-		if strings.has_prefix(tail, "http://") {
-			scheme_len = 7
-		} else if strings.has_prefix(tail, "https://") {
-			scheme_len = 8
-		} else {
+		_, scheme_len, scheme_ok := match_http_scheme_prefix(tail)
+		if !scheme_ok {
 			pos = idx + 4
 			continue
 		}
 		end := scheme_len
-		for end < len(tail) && !is_url_token_stop(tail[end]) {
+		in_ipv6_bracket := end < len(tail) && tail[end] == '['
+		if in_ipv6_bracket {
+			end += 1
+		}
+		for end < len(tail) {
+			ch := tail[end]
+			if is_url_token_stop(ch) {
+				break
+			}
+			if in_ipv6_bracket {
+				if ch == '[' {
+					break
+				}
+				if ch == ']' {
+					in_ipv6_bracket = false
+					end += 1
+					continue
+				}
+			} else if ch == ']' || ch == '[' {
+				break
+			}
 			end += 1
 		}
 		if canon, p, valid := parse_and_validate_loopback_url(tail[:end], allocator); valid {
@@ -280,15 +369,12 @@ scan_line_for_loopback_url :: proc(
 	return "", 0, false
 }
 
-// Extract the dynamically bound loopback base URL from dev-server output.
-// Strips ANSI CSI escape sequences, scans line-by-line (using `custom_pattern` compiled via
-// `mimir:regex` when provided, or the built-in loopback scanner otherwise), and enforces
-// loopback-only SSRF rules.
-// Returns canonical `scheme://host:port` (no trailing slash) + parsed port.
-@(require_results)
-extract_dev_server_url :: proc(
+@(private = "file", require_results)
+extract_dev_server_url_compiled :: proc(
 	raw_output: string,
-	custom_pattern: string,
+	has_custom_re: bool,
+	custom_re: ^URL_Regex,
+	custom_sc: ^Pike_Scratch,
 	allocator: mem.Allocator,
 ) -> (url: string, port: int, ok: bool) {
 	if len(raw_output) == 0 {
@@ -300,19 +386,7 @@ extract_dev_server_url :: proc(
 		delete(clean, allocator)
 	}
 
-	if len(custom_pattern) > 0 {
-		re, re_ok := url_regex_compile(custom_pattern, allocator)
-		if !re_ok {
-			return "", 0, false
-		}
-		defer url_regex_destroy(&re)
-
-		sc, sc_ok := pike_scratch_init(&re, allocator)
-		if !sc_ok {
-			return "", 0, false
-		}
-		defer pike_scratch_destroy(&sc)
-
+	if has_custom_re {
 		pos := 0
 		for pos < len(clean) {
 			end := pos
@@ -325,9 +399,32 @@ extract_dev_server_url :: proc(
 				continue
 			}
 
-			if candidate, matched := url_regex_match_line(&re, &sc, line); matched {
+			search_off := 0
+			for search_off <= len(line) {
+				candidate, m_start, m_end, matched := url_regex_match_line_from(
+					custom_re,
+					custom_sc,
+					line,
+					search_off,
+				)
+				if !matched {
+					break
+				}
 				if canon_url, parsed_port, valid := parse_and_validate_loopback_url(candidate, allocator); valid {
 					return canon_url, parsed_port, true
+				}
+				if m_end > m_start {
+					search_off = m_end
+				} else {
+					base := max(search_off, m_start)
+					if base >= len(line) {
+						break
+					}
+					_, step := utf8.decode_rune_in_string(line[base:])
+					if step <= 0 {
+						step = 1
+					}
+					search_off = base + step
 				}
 			}
 		}
@@ -352,14 +449,38 @@ extract_dev_server_url :: proc(
 	return "", 0, false
 }
 
-@(private = "file", require_results)
-validate_custom_url_pattern :: proc(pattern: string, allocator: mem.Allocator) -> bool {
-	re, ok := url_regex_compile(pattern, allocator)
-	if !ok {
-		return false
+// Extract the dynamically bound loopback base URL from dev-server output.
+// Strips ANSI CSI/OSC escape sequences, scans line-by-line (using `custom_pattern` compiled via
+// `mimir:regex` when provided, or the built-in loopback scanner otherwise), and enforces
+// loopback-only SSRF rules.
+// Returns canonical `scheme://host:port` (no trailing slash) + parsed port.
+@(require_results)
+extract_dev_server_url :: proc(
+	raw_output: string,
+	custom_pattern: string,
+	allocator: mem.Allocator,
+) -> (url: string, port: int, ok: bool) {
+	if len(raw_output) == 0 {
+		return "", 0, false
 	}
-	url_regex_destroy(&re)
-	return true
+
+	if len(custom_pattern) > 0 {
+		re, re_ok := url_regex_compile(custom_pattern, allocator)
+		if !re_ok {
+			return "", 0, false
+		}
+		defer url_regex_destroy(&re)
+
+		sc, sc_ok := pike_scratch_init(&re, allocator)
+		if !sc_ok {
+			return "", 0, false
+		}
+		defer pike_scratch_destroy(&sc)
+
+		return extract_dev_server_url_compiled(raw_output, true, &re, &sc, allocator)
+	}
+
+	return extract_dev_server_url_compiled(raw_output, false, nil, nil, allocator)
 }
 
 @(private = "file", require_results)
@@ -563,9 +684,24 @@ dev_server_start :: proc(
 		}
 	}
 
+	custom_re: URL_Regex
+	custom_sc: Pike_Scratch
+	has_custom_re := false
+	defer if has_custom_re {
+		pike_scratch_destroy(&custom_sc)
+		url_regex_destroy(&custom_re)
+	}
+
 	if is_port_template {
 		if !has_start_cmd {
 			return nil, "", .Invalid_Args
+		}
+		if has_https_scheme(trimmed_url) {
+			detail, derr := strings.clone(HTTPS_UNSUPPORTED_DETAIL, allocator)
+			if derr != .None {
+				return nil, "", .Alloc_Failed
+			}
+			return nil, detail, .Invalid_Args
 		}
 		port, perr := reserve_ephemeral_loopback_port()
 		if perr != .None {
@@ -576,14 +712,21 @@ dev_server_start :: proc(
 		defer delete(port_str, allocator)
 
 		if len(trimmed_url) == 0 || trimmed_url == "auto" || !strings.contains(trimmed_url, "{port}") {
-			scheme := "https" if strings.has_prefix(trimmed_url, "https://") else "http"
-			resolved_url = fmt.aprintf("%s://127.0.0.1:%d", scheme, port, allocator = allocator)
+			resolved_url = fmt.aprintf("http://127.0.0.1:%d", port, allocator = allocator)
 		} else {
 			u, uerr := replace_port_placeholder_alloc(trimmed_url, port_str, allocator)
 			if uerr != .None {
 				return nil, "", .Alloc_Failed
 			}
 			resolved_url = u
+		}
+
+		if has_https_scheme(resolved_url) {
+			detail, derr := strings.clone(HTTPS_UNSUPPORTED_DETAIL, allocator)
+			if derr != .None {
+				return nil, "", .Alloc_Failed
+			}
+			return nil, detail, .Invalid_Args
 		}
 
 		built_ready, rerr := build_ready_url(resolved_url, opts.ready_path, allocator)
@@ -595,11 +738,29 @@ dev_server_start :: proc(
 		if !has_start_cmd {
 			return nil, "", .Invalid_Args
 		}
-		if len(trimmed_pattern) > 0 && !validate_custom_url_pattern(trimmed_pattern, allocator) {
-			detail := fmt.aprintf("invalid ready_url_pattern regex: %q", trimmed_pattern, allocator = allocator)
-			return nil, detail, .Invalid_Args
+		if len(trimmed_pattern) > 0 {
+			re, re_ok := url_regex_compile(trimmed_pattern, allocator)
+			if !re_ok {
+				detail := fmt.aprintf("invalid ready_url_pattern regex: %q", trimmed_pattern, allocator = allocator)
+				return nil, detail, .Invalid_Args
+			}
+			sc, sc_ok := pike_scratch_init(&re, allocator)
+			if !sc_ok {
+				url_regex_destroy(&re)
+				return nil, "", .Alloc_Failed
+			}
+			custom_re = re
+			custom_sc = sc
+			has_custom_re = true
 		}
 	} else {
+		if has_https_scheme(trimmed_url) {
+			detail, derr := strings.clone(HTTPS_UNSUPPORTED_DETAIL, allocator)
+			if derr != .None {
+				return nil, "", .Alloc_Failed
+			}
+			return nil, detail, .Invalid_Args
+		}
 		built_ready, rerr := build_ready_url(trimmed_url, opts.ready_path, allocator)
 		if rerr != .None {
 			return nil, "", rerr
@@ -640,7 +801,7 @@ dev_server_start :: proc(
 			}
 			if status_code >= 200 && status_code <= 399 && body_mismatch {
 				detail := fmt.aprintf(
-					"existing server at %s returned HTTP %d but body did not match ready_contains=%q; refusing to test wrong app (use '{port}' or url='auto' for isolated E2E ports)",
+					"existing server at %s returned HTTP %d but body did not match ready_contains=%q; refusing to test wrong app (use '{{port}}' or url='auto' for isolated E2E ports)",
 					trimmed_url,
 					status_code,
 					opts.ready_contains,
@@ -771,12 +932,6 @@ dev_server_start :: proc(
 		allocator   = allocator,
 	}
 	transferred = true
-	ds.drain_thread = start_stderr_drain(
-		ds.child.stderr_fd,
-		ds.stderr_ring,
-		&ds.stop_drain,
-		allocator,
-	)
 
 	timeout_ms := opts.startup_timeout_ms if opts.startup_timeout_ms > 0 else 30_000
 	poll_ms := opts.poll_interval_ms if opts.poll_interval_ms > 0 else 150
@@ -784,74 +939,180 @@ dev_server_start :: proc(
 		_nsec = time.tick_now()._nsec + i64(timeout_ms) * i64(time.Millisecond),
 	}
 
-	// Phase 1 (auto-detect mode): poll combined output until loopback URL is discovered.
+	// Phase 1 (auto-detect mode): synchronously stream combined stdout+stderr line-by-line
+	// BEFORE spawning `drain_thread`, guaranteeing noisy logs never evict the URL from the
+	// 16 KiB ring, zero ring-full aliasing, and sub-millisecond detection on newline-terminated lines.
 	if is_auto_detect {
-		detect_poll_ms := min(poll_ms, 25)
-		if detect_poll_ms <= 0 {
-			detect_poll_ms = 10
+		scan_buf, sb_err := make([dynamic]u8, 0, 4096, allocator)
+		if sb_err != .None {
+			dev_server_stop(ds)
+			return nil, "", .Alloc_Failed
 		}
-		prev_snap_len := 0
-		stable_polls := 0
+		defer delete(scan_buf)
+
+		detected_url := ""
+		detected_port := 0
+		found_url := false
+		last_byte_tick := time.tick_now()
+		idle_scanned_len := 0
+		tmp: [4096]u8 = ---
+
 		for {
-			snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
-			detected_url := ""
-			detected_port := 0
-			found_url := false
-
-			// Scan complete newline-terminated lines first to avoid mid-line port truncation.
-			if last_nl := strings.last_index_any(snap, "\r\n"); last_nl >= 0 {
-				detected_url, detected_port, found_url = extract_dev_server_url(
-					snap[:last_nl + 1],
-					trimmed_pattern,
-					allocator,
-				)
-			}
-			// Fallback for servers that flush a URL line without a trailing newline.
-			if !found_url && len(snap) > 0 {
-				if len(snap) == prev_snap_len {
-					stable_polls += 1
-				} else {
-					prev_snap_len = len(snap)
-					stable_polls = 0
-				}
-				if stable_polls >= 2 {
-					detected_url, detected_port, found_url = extract_dev_server_url(
-						snap,
-						trimmed_pattern,
+			now := time.tick_now()
+			if now._nsec >= deadline._nsec {
+				if len(scan_buf) > 0 && idle_scanned_len != len(scan_buf) &&
+				   time.tick_diff(last_byte_tick, now) >= DEV_SERVER_IDLE_FLUSH {
+					if cand_url, cand_port, ok := extract_dev_server_url_compiled(
+						string(scan_buf[:]),
+						has_custom_re,
+						&custom_re,
+						&custom_sc,
 						allocator,
-					)
+					); ok {
+						detected_url = cand_url
+						detected_port = cand_port
+						found_url = true
+						break
+					}
 				}
-			}
-
-			if found_url {
-				delete(snap, allocator)
-				built_ready, br_err := build_ready_url(detected_url, opts.ready_path, allocator)
-				if br_err != .None {
-					delete(detected_url, allocator)
-					dev_server_stop(ds)
-					return nil, "", br_err
-				}
-				ds.url = detected_url
-				ds.ready_url = built_ready
-				ds.port = detected_port
-				break
-			}
-
-			if try_wait(&ds.child) {
-				delete(snap, allocator)
-				time.sleep(20 * time.Millisecond)
-				final_snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
-				dev_server_stop(ds)
-				return nil, final_snap, .Premature_Exit
-			}
-			if time.tick_now()._nsec >= deadline._nsec {
+				snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 				dev_server_stop(ds)
 				return nil, snap, .Dev_Server_Not_Ready
 			}
-			delete(snap, allocator)
-			time.sleep(time.Duration(detect_poll_ms) * time.Millisecond)
+			rem_ms := int(time.tick_diff(now, deadline) / time.Millisecond)
+			if rem_ms <= 0 {
+				rem_ms = 1
+			}
+			wait_ms := min(rem_ms, 50)
+
+			n, eof, timed_out, rfail := poll_fd_read(ds.child.stderr_fd, tmp[:], wait_ms)
+			if rfail || eof {
+				if wait_timeout(&ds.child, 200) {
+					snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
+					dev_server_stop(ds)
+					return nil, snap, .Premature_Exit
+				}
+				if len(scan_buf) > 0 {
+					if cand_url, cand_port, ok := extract_dev_server_url_compiled(
+						string(scan_buf[:]),
+						has_custom_re,
+						&custom_re,
+						&custom_sc,
+						allocator,
+					); ok {
+						detected_url = cand_url
+						detected_port = cand_port
+						found_url = true
+						break
+					}
+				}
+				snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
+				dev_server_stop(ds)
+				return nil, snap, .Dev_Server_Not_Ready
+			}
+			if timed_out || n <= 0 {
+				if try_wait(&ds.child) {
+					for {
+						dn, deof, dtimed, drfail := poll_fd_read(ds.child.stderr_fd, tmp[:], 0)
+						if drfail || deof || dtimed || dn <= 0 {
+							break
+						}
+						stderr_ring_write(ds.stderr_ring, tmp[:dn])
+					}
+					snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
+					dev_server_stop(ds)
+					return nil, snap, .Premature_Exit
+				}
+				// Only scan an unterminated tail after a genuine >= 250ms read-idle window.
+				if len(scan_buf) > 0 && idle_scanned_len != len(scan_buf) {
+					if time.tick_diff(last_byte_tick, time.tick_now()) >= DEV_SERVER_IDLE_FLUSH {
+						idle_scanned_len = len(scan_buf)
+						if cand_url, cand_port, ok := extract_dev_server_url_compiled(
+							string(scan_buf[:]),
+							has_custom_re,
+							&custom_re,
+							&custom_sc,
+							allocator,
+						); ok {
+							detected_url = cand_url
+							detected_port = cand_port
+							found_url = true
+							break
+						}
+					}
+				}
+				continue
+			}
+
+			last_byte_tick = time.tick_now()
+			idle_scanned_len = 0
+			stderr_ring_write(ds.stderr_ring, tmp[:n])
+			if _, sb_app_err := append(&scan_buf, ..tmp[:n]); sb_app_err != .None {
+				dev_server_stop(ds)
+				return nil, "", .Alloc_Failed
+			}
+
+			// Scan all complete `\r`/`\n`-terminated lines immediately and discard them from `scan_buf`.
+			if last_nl := strings.last_index_any(string(scan_buf[:]), "\r\n"); last_nl >= 0 {
+				if cand_url, cand_port, ok := extract_dev_server_url_compiled(
+					string(scan_buf[:last_nl + 1]),
+					has_custom_re,
+					&custom_re,
+					&custom_sc,
+					allocator,
+				); ok {
+					detected_url = cand_url
+					detected_port = cand_port
+					found_url = true
+					break
+				}
+				tail_len := len(scan_buf) - (last_nl + 1)
+				if tail_len > 0 {
+					copy(scan_buf[:tail_len], scan_buf[last_nl + 1:])
+				}
+				resize(&scan_buf, tail_len)
+			}
+			if len(scan_buf) > MAX_DEV_SERVER_SCAN_BYTES {
+				keep := 4096
+				copy(scan_buf[:keep], scan_buf[len(scan_buf) - keep:])
+				resize(&scan_buf, keep)
+			}
 		}
+
+		if !found_url {
+			snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
+			dev_server_stop(ds)
+			return nil, snap, .Dev_Server_Not_Ready
+		}
+
+		if has_https_scheme(detected_url) {
+			delete(detected_url, allocator)
+			dev_server_stop(ds)
+			detail, https_err := strings.clone(HTTPS_UNSUPPORTED_DETAIL, allocator)
+			if https_err != .None {
+				return nil, "", .Alloc_Failed
+			}
+			return nil, detail, .Invalid_Args
+		}
+
+		built_ready, br_err := build_ready_url(detected_url, opts.ready_path, allocator)
+		if br_err != .None {
+			delete(detected_url, allocator)
+			dev_server_stop(ds)
+			return nil, "", br_err
+		}
+		ds.url = detected_url
+		ds.ready_url = built_ready
+		ds.port = detected_port
 	}
+
+	// Start continuous output drain thread now so stdout+stderr never blocks the child during Phase 2+
+	ds.drain_thread = start_stderr_drain(
+		ds.child.stderr_fd,
+		ds.stderr_ring,
+		&ds.stop_drain,
+		allocator,
+	)
 
 	// Phase 2: probe HTTP readiness (status 200..399 + optional ready_contains).
 	last_body_mismatch := false
