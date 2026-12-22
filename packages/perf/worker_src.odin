@@ -317,12 +317,20 @@ async function handleRunTarget(req) {
 	const mod = await import(fileUrl);
 
 	const expName = req.export_name || "default";
-	if (!(expName in mod)) {
-		throw new Error("Export '" + expName + "' not found in " + req.file_path);
+	if (!(expName in mod) || mod[expName] === undefined) {
+		writeJsonFrame(MSG_ERROR, {
+			code: "target_not_found",
+			message: "export '" + expName + "' not found in " + req.file_path,
+		});
+		return;
 	}
 	const exported = mod[expName];
-	if (!isBenchCandidate(expName, exported) && !(expName === "default" && (typeof exported === "function" || isDescriptor(exported)))) {
-		throw new Error("Export '" + expName + "' is not a callable function or benchmark descriptor");
+	if (typeof exported !== "function" && !isDescriptor(exported)) {
+		writeJsonFrame(MSG_ERROR, {
+			code: "target_not_found",
+			message: "export '" + expName + "' in " + req.file_path + " is not a callable function or benchmark descriptor",
+		});
+		return;
 	}
 
 	const desc = isDescriptor(exported) ? exported : { run: exported };

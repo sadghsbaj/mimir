@@ -1102,7 +1102,12 @@ _run_single_node_target :: proc(
 
 	if mtype == .Error {
 		msg, _ := json.object_get_string(root_obj, "message")
-		res.error_code = DIAG_X_PERF_WORKER_ERROR
+		err_kind, _ := json.object_get_string(root_obj, "code")
+		if err_kind == "target_not_found" {
+			res.error_code = DIAG_X_PERF_TARGET_NOT_FOUND
+		} else {
+			res.error_code = DIAG_X_PERF_WORKER_ERROR
+		}
 		res.error_message = strings.clone(msg if len(msg) > 0 else "target execution failed", allocator)
 		return res
 	}

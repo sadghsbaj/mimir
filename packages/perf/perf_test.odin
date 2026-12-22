@@ -1290,3 +1290,165 @@ export function cleanFn(): number {
 	}
 	testing.expect_value(t, store_save_baseline(tmp_dir, ".mimir/cache", "dedup-base", "node", "", rep_dup.node_version, dup_recs, alloc), Store_Error.None)
 }
+
+// =============================================================================
+// 7. Real-World QA Regression Tests (Angle 6 P1-3, Angle 5 P2-6, P2-7, P2-8)
+// =============================================================================
+
+@(test)
+test_browser_leak_thresholds_form_fill_noise_vs_real_leaks :: proc(t: ^testing.T) {
+	// 1. Leak-free form `fill`: Blink <input> edit/undo stack adds +1.0 node/cycle (+5 total over 6 cycles)
+	//    and transient V8 heap noise of +50 KB/cycle (+250 KB total) -> MUST NOT trigger any leak suspect!
+	noise_heap := [6]f64{10_000_000, 10_051_200, 10_102_400, 10_153_600, 10_204_800, 10_256_000}
+	noise_nodes := [6]f64{100, 101, 102, 103, 104, 105}
+	noise_list := [6]f64{10, 10, 10, 10, 10, 10}
+	hs1, ds1, ls1 := _classify_browser_leaks(ols_regression(noise_heap[:]), ols_regression(noise_nodes[:]), ols_regression(noise_list[:]))
+	testing.expect(t, !hs1)
+	testing.expect(t, !ds1)
+	testing.expect(t, !ls1)
+
+	// 2. Real DOM leak (+6 nodes/cyc, +30 total) -> MUST trigger dom_leak_suspect!
+	real_nodes := [6]f64{100, 106, 112, 118, 124, 130}
+	_, ds2, _ := _classify_browser_leaks(ols_regression(noise_heap[:]), ols_regression(real_nodes[:]), ols_regression(noise_list[:]))
+	testing.expect(t, ds2)
+
+	// 3. Real EventListener leak (+2 listeners/cyc, +10 total) -> MUST trigger listener_leak_suspect!
+	real_list := [6]f64{10, 12, 14, 16, 18, 20}
+	_, _, ls3 := _classify_browser_leaks(ols_regression(noise_heap[:]), ols_regression(noise_nodes[:]), ols_regression(real_list[:]))
+	testing.expect(t, ls3)
+
+	// 4. Real JS Heap leak (+256 KB/cyc, +1280 KB total) -> MUST trigger heap_leak_suspect!
+	real_heap := [6]f64{10_000_000, 10_262_144, 10_524_288, 10_786_432, 11_048_576, 11_310_720}
+	hs4, _, _ := _classify_browser_leaks(ols_regression(real_heap[:]), ols_regression(noise_nodes[:]), ols_regression(noise_list[:]))
+	testing.expect(t, hs4)
+}
+
+@(test)
+test_format_node_report_dual_heap_and_external_leak :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	results := [1]Node_Bench_Result{{
+		target = "src/buf.ts#leakBoth",
+		ok     = true,
+		stats  = Stats_Summary{count = 30, p50 = 1000.0, p95 = 1200.0, p99 = 1300.0, ops_per_sec = 1_000_000.0, cv_pct = 2.5},
+		leak   = Leak_Result{
+			ran               = true,
+			cycles            = 8,
+			ops_per_cycle     = 100,
+			heap_ols          = OLS_Result{n = 8, slope = 450.0 * 1024.0, r2 = 0.98, t_stat = 14.2, total_delta = 3150.0 * 1024.0},
+			external_ols      = OLS_Result{n = 8, slope = 150.1 * 1024.0 * 1024.0, r2 = 0.999, t_stat = 88.5, total_delta = 1050.7 * 1024.0 * 1024.0},
+			heap_leak_suspect = true,
+			ext_leak_suspect  = true,
+			leak_suspect      = true,
+		},
+	}}
+	rep := Node_Run_Report{results = results[:], ok = true}
+
+	// Text summary MUST surface BOTH heap and ext slopes when both trigger (never hide +150MB/cyc ext behind +450KB/cyc heap).
+	txt := format_node_report_text(&rep, alloc)
+	defer delete(txt, alloc)
+	testing.expect(t, strings.contains(txt, "LEAK_SUSPECT (heap +450.0KB/cyc, ext +150.10MB/cyc"))
+
+	// JSONL MUST emit external_total_delta AND report the dominant external total_delta.
+	jsonl := format_node_report_jsonl(&rep, alloc)
+	defer delete(jsonl, alloc)
+	testing.expect(t, strings.contains(jsonl, `"heap_suspect":true,"external_suspect":true`))
+	testing.expect(t, strings.contains(jsonl, `"external_total_delta":1101738803.2`))
+	testing.expect(t, strings.contains(jsonl, `"total_delta":1101738803.2`))
+}
+
+@(test)
+test_v8_cpu_profile_filters_zero_point_zero_noise_frames :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Total time = 1,000,000 us.
+	// `hotFn`: 999,900 us (99.99%) -> MUST appear.
+	// `bootstrapNoise`: 100 us (0.01% < 0.05% self AND total) -> MUST be filtered out!
+	cpu_json := `{
+		"nodes": [
+			{"id": 1, "callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": [2, 3]},
+			{"id": 2, "callFrame": {"functionName": "hotFn", "url": "file:///app/work.ts", "lineNumber": 4, "columnNumber": 0}, "children": []},
+			{"id": 3, "callFrame": {"functionName": "bootstrapNoise", "url": "node:internal/bootstrap/realm", "lineNumber": 10, "columnNumber": 0}, "children": []}
+		],
+		"samples": [2, 3],
+		"timeDeltas": [999900, 100]
+	}`
+
+	summary, ok := parse_cpu_profile_json(cpu_json, 5, "", nil, alloc)
+	defer cpu_profile_summary_destroy(&summary)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(summary.hotspots), 1)
+	if len(summary.hotspots) == 1 {
+		testing.expect_value(t, summary.hotspots[0].function_name, "hotFn")
+	}
+}
+
+@(test)
+test_live_node_mode_a_missing_and_non_callable_export_clean_x19200 :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, terr := os.make_directory_temp("", "mimir-perf-missing-exp-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	mod_path, _ := os.join_path({tmp_dir, "mod.ts"}, alloc)
+	defer delete(mod_path, alloc)
+	mod_src := "export const notAFunction = 42;\nexport function realFn(): number { return 1; }\n"
+	testing.expect_value(t, os.write_entire_file(mod_path, transmute([]u8)mod_src), nil)
+
+	// 1. Missing export -> X19200 (target_not_found), NO internal worker stack trace!
+	t_missing := fmt.aprintf("%s#missingExport", mod_path, allocator = alloc)
+	defer delete(t_missing, alloc)
+	arr1 := [1]string{t_missing}
+	rep1 := run_node_perf(
+		Node_Run_Options{
+			project_root = tmp_dir,
+			cache_dir    = ".mimir/cache",
+			targets      = arr1[:],
+			no_profile   = true,
+			no_leak      = true,
+		},
+		alloc,
+	)
+	defer node_run_report_destroy(&rep1)
+	testing.expect(t, !rep1.ok)
+	testing.expect_value(t, len(rep1.results), 1)
+	if len(rep1.results) == 1 {
+		testing.expect(t, !rep1.results[0].ok)
+		testing.expect_value(t, rep1.results[0].error_code, DIAG_X_PERF_TARGET_NOT_FOUND)
+		testing.expect(t, strings.contains(rep1.results[0].error_message, "missingExport"))
+		testing.expect(t, !strings.contains(rep1.results[0].error_message, ".mimir-perf-worker"))
+		testing.expect(t, !strings.contains(rep1.results[0].error_message, "at handleRunTarget"))
+	}
+	testing.expect_value(t, len(rep1.diags), 1)
+	if len(rep1.diags) == 1 {
+		testing.expect_value(t, rep1.diags[0].code, DIAG_X_PERF_TARGET_NOT_FOUND)
+	}
+
+	// 2. Non-callable export -> X19200 (target_not_found), NO internal worker stack trace!
+	t_nonfn := fmt.aprintf("%s#notAFunction", mod_path, allocator = alloc)
+	defer delete(t_nonfn, alloc)
+	arr2 := [1]string{t_nonfn}
+	rep2 := run_node_perf(
+		Node_Run_Options{
+			project_root = tmp_dir,
+			cache_dir    = ".mimir/cache",
+			targets      = arr2[:],
+			no_profile   = true,
+			no_leak      = true,
+		},
+		alloc,
+	)
+	defer node_run_report_destroy(&rep2)
+	testing.expect(t, !rep2.ok)
+	testing.expect_value(t, len(rep2.results), 1)
+	if len(rep2.results) == 1 {
+		testing.expect(t, !rep2.results[0].ok)
+		testing.expect_value(t, rep2.results[0].error_code, DIAG_X_PERF_TARGET_NOT_FOUND)
+		testing.expect(t, strings.contains(rep2.results[0].error_message, "notAFunction"))
+		testing.expect(t, !strings.contains(rep2.results[0].error_message, ".mimir-perf-worker"))
+	}
+}

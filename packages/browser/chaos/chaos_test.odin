@@ -490,8 +490,9 @@ reduced_motion = "reduce"
 	)
 	defer delete(exported, alloc)
 
-	// Synthetic 503 mocks MUST emit deduplicated ignore_network_urls in repro header!
-	testing.expect(t, strings.contains(exported, "ignore_network_urls = [\"http://127.0.0.1:8080/api/flaky\"]"))
+	// Synthetic 503 mocks MUST emit deduplicated port-agnostic ignore_network_urls & mock.url in repro!
+	testing.expect(t, strings.contains(exported, `ignore_network_urls = ["*/api/flaky"]`))
+	testing.expect(t, strings.contains(exported, `url = "*/api/flaky"`))
 
 	sc2, msg2, err2 := runner.parse_scenario_toml(exported, alloc)
 	defer runner.scenario_destroy(&sc2)
@@ -500,7 +501,47 @@ reduced_motion = "reduce"
 	testing.expect_value(t, len(sc2.steps), 11)
 	testing.expect_value(t, len(sc2.ignore_network_urls), 1)
 	if len(sc2.ignore_network_urls) == 1 {
-		testing.expect_value(t, sc2.ignore_network_urls[0], "http://127.0.0.1:8080/api/flaky")
+		testing.expect_value(t, sc2.ignore_network_urls[0], "*/api/flaky")
+	}
+	testing.expect_value(t, sc2.steps[5].url, "*/api/flaky")
+
+	// Cross-origin URLs MUST NOT be normalized; query strings on same-origin URLs MUST be preserved.
+	{
+		n_same, a_same := normalize_same_origin_pattern("http://127.0.0.1:8080/api/race?q=first", "http://127.0.0.1:8080", alloc)
+		defer if a_same { delete(n_same, alloc) }
+		testing.expect(t, a_same)
+		testing.expect_value(t, n_same, "*/api/race?q=first")
+
+		n_cross, a_cross := normalize_same_origin_pattern("https://other.example.com/api/data", "http://127.0.0.1:8080", alloc)
+		defer if a_cross { delete(n_cross, alloc) }
+		testing.expect(t, !a_cross)
+		testing.expect_value(t, n_cross, "https://other.example.com/api/data")
+	}
+
+	// Legacy repro with hardcoded port A gets rewritten cleanly to port B via rewrite_scenario_origin.
+	{
+		legacy_toml := `
+name = "legacy-503"
+base_url = "http://127.0.0.1:41111"
+ignore_network_urls = ["http://127.0.0.1:41111/api/data", "https://external.test/keep"]
+[[steps]]
+action = "mock"
+url = "http://127.0.0.1:41111/api/data"
+status = 503
+times = 1
+[[steps]]
+action = "goto"
+url = "http://127.0.0.1:41111/page"
+`
+		sc_leg, msg_leg, err_leg := runner.parse_scenario_toml(legacy_toml, alloc)
+		defer runner.scenario_destroy(&sc_leg)
+		defer delete(msg_leg, alloc)
+		testing.expect_value(t, err_leg, runner.Runner_Error.None)
+		rewrite_scenario_origin(&sc_leg, "http://127.0.0.1:52222")
+		testing.expect_value(t, sc_leg.ignore_network_urls[0], "http://127.0.0.1:52222/api/data")
+		testing.expect_value(t, sc_leg.ignore_network_urls[1], "https://external.test/keep")
+		testing.expect_value(t, sc_leg.steps[0].url, "http://127.0.0.1:52222/api/data")
+		testing.expect_value(t, sc_leg.steps[1].url, "http://127.0.0.1:52222/page")
 	}
 
 	// Verify key fields survived round-trip intact!
@@ -561,14 +602,15 @@ reduced_motion = "reduce"
 
 @(private = "file")
 Chaos_Fixture_Server :: struct {
-	listen_sock:  net.TCP_Socket,
-	port:         int,
-	stop:         bool,
-	th:           ^thread.Thread,
-	mu:           sync.Mutex,
-	order_posts:  int,
-	nuke_clicked: bool,
-	allocator:    mem.Allocator,
+	listen_sock:   net.TCP_Socket,
+	port:          int,
+	stop:          bool,
+	th:            ^thread.Thread,
+	mu:            sync.Mutex,
+	order_posts:   int,
+	guarded_posts: int,
+	nuke_clicked:  bool,
+	allocator:     mem.Allocator,
 }
 
 @(private = "file")
@@ -702,6 +744,32 @@ document.getElementById('pay-btn').addEventListener('click', () => {
 			sync.mutex_lock(&srv.mu)
 			srv.order_posts += 1
 			sync.mutex_unlock(&srv.mu)
+			resp = fixture_http_response("200 OK", "application/json", `{"ok":true}`, alloc)
+
+		case path == "/guarded-dblclick":
+			html := `<!doctype html><html><body>
+<h1>Guarded Checkout</h1>
+<button id="guarded-submit">Submit Order</button>
+<div id="status">ready</div>
+<script>
+document.getElementById('guarded-submit').addEventListener('click', async () => {
+  const btn = document.getElementById('guarded-submit');
+  btn.disabled = true;
+  try {
+    await fetch('/api/guarded-save', { method: 'POST', headers: {'content-type':'application/json'}, body: '{"sku":"book","qty":1}' });
+    document.getElementById('status').textContent = 'saved';
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script></body></html>`
+			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", html, alloc)
+
+		case path == "/api/guarded-save" && method == "POST":
+			sync.mutex_lock(&srv.mu)
+			srv.guarded_posts += 1
+			sync.mutex_unlock(&srv.mu)
+			time.sleep(200 * time.Millisecond)
 			resp = fixture_http_response("200 OK", "application/json", `{"ok":true}`, alloc)
 
 		case path == "/bug-race":
@@ -1672,6 +1740,209 @@ selector = "#pay-btn"
 		if len(cr.warnings) == 1 {
 			testing.expect_value(t, cr.warnings[0].code, DIAG_X_CHAOS_DUPLICATE_POST)
 			testing.expect_value(t, cr.warnings[0].step_index, 1)
+		}
+	}
+
+	// 15. Angle 6 P1-1: Properly guarded submit button (`btn.disabled = true` during 200ms POST)
+	//     MUST produce ZERO findings under `double-click` profile (no X9483 false positive)!
+	{
+		sync.mutex_lock(&srv.mu)
+		srv.guarded_posts = 0
+		sync.mutex_unlock(&srv.mu)
+
+		guarded_toml := `
+name = "guarded-submit-dblclick"
+[[steps]]
+action = "goto"
+url = "/guarded-dblclick"
+[[steps]]
+action = "click"
+selector = "#guarded-submit"
+[[steps]]
+action = "expect"
+selector = "#status"
+assert = "text"
+text = "saved"
+`
+		sc, msg, perr := runner.parse_scenario_toml(guarded_toml, alloc)
+		defer runner.scenario_destroy(&sc)
+		defer delete(msg, alloc)
+		testing.expect_value(t, perr, runner.Runner_Error.None)
+
+		cr := run_scenario_chaos(
+			&sc,
+			Chaos_Options{
+				profiles           = {.Double_Click},
+				seed               = 0x7007,
+				has_seed           = true,
+				workspace_root     = tmp_dir,
+				repro_dir_override = tmp_dir,
+				base_url_override  = base_url,
+				existing_browser   = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&cr)
+		testing.expectf(t, cr.passed && len(cr.findings) == 0, "expected 0 false positives on guarded submit button, got %v", cr.findings)
+		sync.mutex_lock(&srv.mu)
+		posts := srv.guarded_posts
+		sync.mutex_unlock(&srv.mu)
+		testing.expect_value(t, posts, 1)
+	}
+
+	// 16. Angle 6 P1-2: `network-503` repro recorded against ephemeral port A MUST reproduce X9480
+	//     when replayed with `base_url_override` pointing at a DIFFERENT ephemeral port B (and PASS when fixed)!
+	{
+		srv_b, srv_b_ok := start_fixture_server(alloc)
+		testing.expect(t, srv_b_ok)
+		if srv_b_ok {
+			defer stop_fixture_server(srv_b)
+			testing.expect(t, srv_b.port != srv.port)
+			base_url_b := fmt.aprintf("http://127.0.0.1:%d", srv_b.port, allocator = alloc)
+			defer delete(base_url_b, alloc)
+
+			s503_toml := `
+name = "cross-port-503"
+[[steps]]
+action = "goto"
+url = "/bug-503"
+[[steps]]
+action = "click"
+selector = "#load-503"
+[[steps]]
+action = "wait"
+ms = 150
+`
+			sc, msg, perr := runner.parse_scenario_toml(s503_toml, alloc)
+			defer runner.scenario_destroy(&sc)
+			defer delete(msg, alloc)
+			testing.expect_value(t, perr, runner.Runner_Error.None)
+
+			cr := run_scenario_chaos(
+				&sc,
+				Chaos_Options{
+					profiles           = {.Network_503},
+					seed               = 0x7008,
+					has_seed           = true,
+					network_503_rate   = 1.0,
+					workspace_root     = tmp_dir,
+					repro_dir_override = tmp_dir,
+					base_url_override  = base_url,
+					existing_browser   = br,
+				},
+				alloc,
+			)
+			defer chaos_result_destroy(&cr)
+			testing.expect(t, !cr.passed)
+			testing.expect_value(t, len(cr.findings), 1)
+			if len(cr.findings) == 1 {
+				testing.expect_value(t, cr.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
+				raw_repro, rerr := os.read_entire_file(cr.findings[0].repro_path, alloc)
+				testing.expect_value(t, rerr, nil)
+				if rerr == nil {
+					repro_str := string(raw_repro)
+					// Exported repro MUST use port-agnostic `*/api/flaky503` (never hardcoded port A)!
+					testing.expect(t, strings.contains(repro_str, `ignore_network_urls = ["*/api/flaky503"]`))
+					testing.expect(t, strings.contains(repro_str, `url = "*/api/flaky503"`))
+
+					// Replay exported repro against port B -> MUST reproduce X9480!
+					rep_b, found_b := replay_repro(
+						cr.findings[0].repro_path,
+						Chaos_Options{
+							workspace_root     = tmp_dir,
+							repro_dir_override = tmp_dir,
+							base_url_override  = base_url_b,
+							existing_browser   = br,
+						},
+						tmp_dir,
+						alloc,
+					)
+					defer chaos_result_destroy(&rep_b)
+					testing.expect(t, found_b)
+					testing.expectf(t, !rep_b.passed && len(rep_b.findings) == 1, "expected cross-port replay on port B to reproduce X9480")
+					if len(rep_b.findings) == 1 {
+						testing.expect_value(t, rep_b.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
+					}
+
+					// Replay fixed endpoint against port B -> MUST PASS!
+					fixed_b_toml, _ := strings.replace_all(repro_str, "/bug-503", "/bug-503-fixed", alloc)
+					defer delete(fixed_b_toml, alloc)
+					fixed_b_path, _ := filepath.join({tmp_dir, "fixed-cross-port-503.e2e.toml"}, alloc)
+					defer delete(fixed_b_path, alloc)
+					testing.expect_value(t, os.write_entire_file(fixed_b_path, transmute([]u8)fixed_b_toml), nil)
+
+					rep_fix_b, found_fix_b := replay_repro(
+						fixed_b_path,
+						Chaos_Options{
+							workspace_root     = tmp_dir,
+							repro_dir_override = tmp_dir,
+							base_url_override  = base_url_b,
+							existing_browser   = br,
+						},
+						tmp_dir,
+						alloc,
+					)
+					defer chaos_result_destroy(&rep_fix_b)
+					testing.expect(t, found_fix_b)
+					testing.expectf(t, rep_fix_b.passed && len(rep_fix_b.findings) == 0, "expected fixed cross-port replay on port B to pass, got %v", rep_fix_b.findings)
+
+					// Also verify already-saved legacy repro with hardcoded port A replays cleanly on port B!
+					legacy_repro := fmt.aprintf(
+						`name = "legacy-port-a-503"
+base_url = "%s"
+ignore_network_urls = ["%s/api/flaky503"]
+
+[[steps]]
+action = "mock"
+url = "%s/api/flaky503"
+method = "GET"
+status = 503
+body_json = '{{"error":"service_unavailable"}}'
+times = 1
+
+[[steps]]
+action = "goto"
+url = "/bug-503"
+
+[[steps]]
+action = "click"
+selector = "#load-503"
+
+[[steps]]
+action = "wait"
+ms = 150
+`,
+						base_url,
+						base_url,
+						base_url,
+						allocator = alloc,
+					)
+					defer delete(legacy_repro, alloc)
+					legacy_path, _ := filepath.join({tmp_dir, "legacy-port-a-503.e2e.toml"}, alloc)
+					defer delete(legacy_path, alloc)
+					testing.expect_value(t, os.write_entire_file(legacy_path, transmute([]u8)legacy_repro), nil)
+
+					rep_leg, found_leg := replay_repro(
+						legacy_path,
+						Chaos_Options{
+							workspace_root     = tmp_dir,
+							repro_dir_override = tmp_dir,
+							base_url_override  = base_url_b,
+							existing_browser   = br,
+						},
+						tmp_dir,
+						alloc,
+					)
+					defer chaos_result_destroy(&rep_leg)
+					testing.expect(t, found_leg)
+					testing.expectf(t, !rep_leg.passed && len(rep_leg.findings) == 1, "expected legacy hardcoded-port repro to reproduce X9480 on port B")
+					if len(rep_leg.findings) == 1 {
+						testing.expect_value(t, rep_leg.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
+					}
+
+					delete(raw_repro, alloc)
+				}
+			}
 		}
 	}
 }

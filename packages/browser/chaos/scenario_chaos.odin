@@ -302,7 +302,6 @@ finalize_scenario_finding :: proc(
 @(private = "file")
 DblClick_State :: struct {
 	oc:               Oracle_Context,
-	rng:              Rng,
 	ignore_selectors: []string,
 	action_timeout:   int,
 	faults:           [dynamic]Chaos_Fault,
@@ -349,23 +348,19 @@ dblclick_before_step :: proc(
 
 	_, _, seq_before := cdp.session_telemetry_seqs(s.cdp, s.session_id)
 	eff_to := step.timeout_ms if step.timeout_ms > 0 else st.action_timeout
-	if derr1 := driver.click(s, step.selector, eff_to); derr1 != .None {
+	// Dispatch a genuine rapid double-click (single actionability wait + click #1 + immediate click #2)
+	// so buttons that properly disable themselves on click #1 naturally deflect click #2 instead of
+	// waiting out the in-flight request via actionability polling. Matches exported `action = "dblclick"` 1:1.
+	if derr := driver.dblclick(s, step.selector, eff_to); derr != .None {
 		// Let normal step run so standard error reporting handles broken selectors.
 		return .Continue
 	}
-
-	delay := rng_range_inclusive(&st.rng, 20, 60)
-	time.sleep(time.Duration(delay) * time.Millisecond)
-
-	// Short 200ms timeout for click #2: Not_Enabled / Not_Visible / Element_Not_Found / Obscured = cleanly deflected!
-	_ = driver.click(s, step.selector, 200)
 	st.steps_executed += 1
 
 	_, _ = append(&st.faults, Chaos_Fault{
 		kind       = .Double_Click,
 		step_index = step_idx,
 		selector   = clone_str(step.selector, st.allocator),
-		delay_ms   = delay,
 	})
 	rec := Recorded_Step{
 		action   = clone_str("dblclick", st.allocator),
@@ -453,7 +448,6 @@ run_profile_double_click :: proc(
 			ignore_duplicate_post_urls = opts.ignore_duplicate_post_urls,
 			allocator                  = allocator,
 		},
-		rng              = rng_init(seed ~ 0x1111_2222_3333_4444),
 		ignore_selectors = opts.ignore_selectors,
 		action_timeout   = opts.default_timeout_ms,
 		warning_step_idx = -1,

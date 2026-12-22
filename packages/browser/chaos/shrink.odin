@@ -347,6 +347,89 @@ write_toml_string_array :: proc(b: ^strings.Builder, key: string, vals: []string
 	strings.write_string(b, "]\n")
 }
 
+// Normalize a same-origin URL (matching `base_origin`) into a port-agnostic wildcard pattern
+// (`*<path_and_query>`, e.g. `*/api/data` or `*/api/items?q=a`) so exported repros replay cleanly
+// across ephemeral ports in both `driver.mock_add` and `runner.matches_ignore_pattern`.
+@(require_results)
+normalize_same_origin_pattern :: proc(
+	url: string,
+	base_origin: string,
+	allocator: mem.Allocator,
+) -> (
+	out: string,
+	allocated: bool,
+) {
+	if len(url) == 0 || len(base_origin) == 0 {
+		return url, false
+	}
+	cand_origin := extract_url_origin(url)
+	if len(cand_origin) == 0 || !strings.equal_fold(cand_origin, base_origin) {
+		return url, false
+	}
+	rest := url[len(cand_origin):]
+	if len(rest) == 0 || (rest[0] != '/' && rest[0] != '?') {
+		return url, false
+	}
+	joined, jerr := strings.concatenate({"*", rest}, allocator)
+	if jerr != .None {
+		return url, false
+	}
+	return joined, true
+}
+
+@(private = "file", require_results)
+replace_url_origin :: proc(
+	url: string,
+	old_origin: string,
+	new_origin: string,
+	allocator: mem.Allocator,
+) -> (
+	out: string,
+	replaced: bool,
+) {
+	if len(url) == 0 || len(old_origin) == 0 || len(new_origin) == 0 {
+		return "", false
+	}
+	cand_origin := extract_url_origin(url)
+	if len(cand_origin) == 0 || !strings.equal_fold(cand_origin, old_origin) {
+		return "", false
+	}
+	rest := url[len(cand_origin):]
+	joined, jerr := strings.concatenate({new_origin, rest}, allocator)
+	if jerr != .None {
+		return "", false
+	}
+	return joined, true
+}
+
+// Rewrite any hardcoded same-origin URLs in an already-loaded scenario (such as saved legacy repros)
+// when `new_base_url` overrides `sc.base_url` with a different origin/ephemeral port.
+rewrite_scenario_origin :: proc(sc: ^runner.Scenario, new_base_url: string) {
+	if sc == nil || len(new_base_url) == 0 || len(sc.base_url) == 0 || sc.allocator.procedure == nil {
+		return
+	}
+	old_origin := extract_url_origin(sc.base_url)
+	new_origin := extract_url_origin(new_base_url)
+	if len(old_origin) == 0 || len(new_origin) == 0 || strings.equal_fold(old_origin, new_origin) {
+		return
+	}
+	a := sc.allocator
+	for i in 0 ..< len(sc.ignore_network_urls) {
+		if rewritten, ok := replace_url_origin(sc.ignore_network_urls[i], old_origin, new_origin, a); ok {
+			delete(sc.ignore_network_urls[i], a)
+			sc.ignore_network_urls[i] = rewritten
+		}
+	}
+	for &st in sc.steps {
+		if (st.kind == .Mock || st.kind == .Goto) && len(st.url) > 0 {
+			if rewritten, ok := replace_url_origin(st.url, old_origin, new_origin, a); ok {
+				delete(st.url, a)
+				st.url = rewritten
+			}
+		}
+	}
+}
+
 // Export a 100% standard valid `.e2e.toml` repro scenario (round-trip parseable by `runner.parse_scenario_toml`).
 @(require_results)
 format_repro_toml :: proc(
@@ -403,14 +486,32 @@ format_repro_toml :: proc(
 
 	// Collect deduplicated ignore_network_urls: any caller-supplied patterns + every synthetic 503 mock URL
 	// so `mimir test e2e`, `--replay`, and shrinking ignore synthetic 503s and test only the actual bug.
+	// Normalize same-origin URLs to port-agnostic `*<path_and_query>` so replays work across ephemeral ports.
+	base_origin := extract_url_origin(base_url)
+	owned_norm, _ := make([dynamic]string, 0, len(extra_ignore_network_urls) + 4, allocator)
+	defer {
+		for s in owned_norm {
+			delete(s, allocator)
+		}
+		delete(owned_norm)
+	}
+
 	ignore_net, _ := make([dynamic]string, 0, len(extra_ignore_network_urls) + 4, allocator)
 	defer delete(ignore_net)
 	for pat in extra_ignore_network_urls {
-		append_unique_str(&ignore_net, pat)
+		norm_pat, alloc_pat := normalize_same_origin_pattern(pat, base_origin, allocator)
+		if alloc_pat {
+			_, _ = append(&owned_norm, norm_pat)
+		}
+		append_unique_str(&ignore_net, norm_pat)
 	}
 	for st in steps {
 		if st.action == "mock" && st.status == 503 && len(st.url) > 0 {
-			append_unique_str(&ignore_net, st.url)
+			norm_url, alloc_url := normalize_same_origin_pattern(st.url, base_origin, allocator)
+			if alloc_url {
+				_, _ = append(&owned_norm, norm_url)
+			}
+			append_unique_str(&ignore_net, norm_url)
 		}
 	}
 	if len(ignore_net) > 0 {
@@ -430,9 +531,17 @@ format_repro_toml :: proc(
 			strings.write_byte(&b, '\n')
 		}
 		if len(st.url) > 0 {
+			eff_url := st.url
+			alloc_eff := false
+			if st.action == "mock" {
+				eff_url, alloc_eff = normalize_same_origin_pattern(st.url, base_origin, allocator)
+			}
 			strings.write_string(&b, "url = ")
-			write_toml_escaped_string(&b, st.url)
+			write_toml_escaped_string(&b, eff_url)
 			strings.write_byte(&b, '\n')
+			if alloc_eff {
+				delete(eff_url, allocator)
+			}
 		}
 		if len(st.selector) > 0 {
 			strings.write_string(&b, "selector = ")
@@ -1053,6 +1162,9 @@ run_scenario_oracle_probe :: proc(
 	check_overflow_always: bool,
 	allocator: mem.Allocator,
 ) -> (hit: Oracle_Hit, has_hit: bool) {
+	if len(opts.base_url_override) > 0 {
+		rewrite_scenario_origin(sc, opts.base_url_override)
+	}
 	eff_ignore_con := merge_patterns(opts.ignore_console_errors, sc.ignore_console_errors, allocator)
 	defer delete(eff_ignore_con, allocator)
 	eff_ignore_net := merge_patterns(opts.ignore_network_urls, sc.ignore_network_urls, allocator)

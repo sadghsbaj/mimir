@@ -450,6 +450,38 @@ _is_passive_step_kind :: proc "contextless" (k: runner.Step_Kind) -> bool {
 	return false
 }
 
+@(private = "package", require_results)
+_classify_browser_leaks :: proc "contextless" (
+	heap_ols: OLS_Result,
+	nodes_ols: OLS_Result,
+	list_ols: OLS_Result,
+) -> (
+	heap_suspect: bool,
+	dom_suspect: bool,
+	list_suspect: bool,
+) {
+	// Noise-free floor after double GC: avoids transient 37-67 KB/cyc form/fetch variance
+	// while still catching sustained JS heap leaks cleanly.
+	heap_suspect =
+		heap_ols.r2 >= 0.75 &&
+		heap_ols.t_stat >= 2.5 &&
+		heap_ols.slope >= 128.0 * 1024.0 &&
+		heap_ols.total_delta >= 512.0 * 1024.0
+	// Noise-free DOM floor: Blink's native <input> undo/edit stack appends +1.0 Text node/cycle
+	// on repeated `fill` inside the same document; require >= 3.0 nodes/cyc & >= 15 total nodes.
+	dom_suspect =
+		nodes_ols.r2 >= 0.70 &&
+		nodes_ols.t_stat >= 2.5 &&
+		nodes_ols.slope >= 3.0 &&
+		nodes_ols.total_delta >= 15.0
+	list_suspect =
+		list_ols.r2 >= 0.80 &&
+		list_ols.t_stat >= 2.5 &&
+		list_ols.slope >= 1.0 &&
+		list_ols.total_delta >= 3.0
+	return heap_suspect, dom_suspect, list_suspect
+}
+
 // Compute the 0-based split index between setup steps (run once) and loop steps (run per leak cycle).
 @(private = "package", require_results)
 _compute_leak_loop_start :: proc "contextless" (sc: ^runner.Scenario, mode: Browser_Leak_Mode, from_step_1based: int) -> int {
@@ -902,9 +934,7 @@ run_browser_perf :: proc(
 						nodes_ols := ols_regression(nodes_s)
 						list_ols := ols_regression(list_s)
 
-						heap_suspect := heap_ols.r2 >= 0.75 && heap_ols.t_stat >= 2.5 && heap_ols.slope >= 16384.0 && heap_ols.total_delta >= 65536.0
-						dom_suspect := nodes_ols.r2 >= 0.80 && nodes_ols.t_stat >= 2.5 && nodes_ols.slope >= 1.0 && nodes_ols.total_delta >= 5.0
-						list_suspect := list_ols.r2 >= 0.80 && list_ols.t_stat >= 2.5 && list_ols.slope >= 1.0 && list_ols.total_delta >= 3.0
+						heap_suspect, dom_suspect, list_suspect := _classify_browser_leaks(heap_ols, nodes_ols, list_ols)
 						any_leak := heap_suspect || dom_suspect || list_suspect
 
 						leak_res = Browser_Leak_Result{

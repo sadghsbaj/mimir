@@ -299,6 +299,26 @@ action = "close_tab"
 	_, bad_sw2_msg, bad_sw2_err := parse_scenario_json(`[{"action":"switch_tab","index":-1}]`, context.allocator)
 	defer delete(bad_sw2_msg, context.allocator)
 	testing.expect_value(t, bad_sw2_err, Runner_Error.Validation_Error)
+
+	// Angle 6 P2-1: Missing or empty `assert` on `action = "expect"` hints all valid assert kinds in X9473!
+	expected_assert_hint := `requires assert="visible|hidden|text|text_contains|value|checked|unchecked|enabled|disabled|count|attr|url|url_contains|title|title_contains|eval|console_clean|network_ok|style|no_overflow"`
+	_, exp_miss_msg, exp_miss_err := parse_scenario_json(`[{"action":"expect"}]`, context.allocator)
+	defer delete(exp_miss_msg, context.allocator)
+	testing.expect_value(t, exp_miss_err, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(exp_miss_msg, DIAG_X_DSL_VALIDATION))
+	testing.expect(t, strings.contains(exp_miss_msg, expected_assert_hint))
+
+	_, exp_empty_j_msg, exp_empty_j_err := parse_scenario_json(`[{"action":"expect","assert":""}]`, context.allocator)
+	defer delete(exp_empty_j_msg, context.allocator)
+	testing.expect_value(t, exp_empty_j_err, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(exp_empty_j_msg, DIAG_X_DSL_VALIDATION))
+	testing.expect(t, strings.contains(exp_empty_j_msg, expected_assert_hint))
+
+	_, exp_empty_t_msg, exp_empty_t_err := parse_scenario_toml("[[steps]]\naction = \"expect\"\nassert = \"\"\n", context.allocator)
+	defer delete(exp_empty_t_msg, context.allocator)
+	testing.expect_value(t, exp_empty_t_err, Runner_Error.Validation_Error)
+	testing.expect(t, strings.contains(exp_empty_t_msg, DIAG_X_DSL_VALIDATION))
+	testing.expect(t, strings.contains(exp_empty_t_msg, expected_assert_hint))
 }
 
 @(test)

@@ -426,6 +426,10 @@ parse_cpu_profile_object :: proc(
 	}
 
 	// Rank user frames by Self-Time desc, tie-break Total-Time desc, then function name.
+	// Filter out negligible noise frames (< 0.05% self AND < 0.05% total, which format as 0.0%/0.0%).
+	active_us := max(0.0, total_us - idle_us)
+	denom := total_us if total_us > 0.0 else 1.0
+
 	ranked, rerr := make([dynamic]_Frame_Accum, 0, len(accums), allocator)
 	if rerr != .None {
 		return {}, false
@@ -433,9 +437,15 @@ parse_cpu_profile_object :: proc(
 	defer delete(ranked)
 
 	for _, acc in accums {
-		if acc.self_us > 0.0 || acc.total_us > 0.0 {
-			_, _ = append(&ranked, acc)
+		if acc.self_us <= 0.0 && acc.total_us <= 0.0 {
+			continue
 		}
+		self_pct := min(100.0, (acc.self_us / denom) * 100.0) if total_us > 0.0 else 0.0
+		total_pct := min(100.0, (acc.total_us / denom) * 100.0) if total_us > 0.0 else 0.0
+		if self_pct < 0.05 && total_pct < 0.05 {
+			continue
+		}
+		_, _ = append(&ranked, acc)
 	}
 	slice.sort_by(ranked[:], proc(a, b: _Frame_Accum) -> bool {
 		if a.self_us != b.self_us {
@@ -477,9 +487,6 @@ parse_cpu_profile_object :: proc(
 	if herr != .None {
 		return {}, false
 	}
-
-	active_us := max(0.0, total_us - idle_us)
-	denom := total_us if total_us > 0.0 else 1.0
 
 	for i in 0 ..< out_count {
 		acc := ranked[i]

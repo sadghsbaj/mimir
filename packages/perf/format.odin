@@ -199,7 +199,12 @@ format_node_report_text :: proc(rep: ^Node_Run_Report, alloc: mem.Allocator) -> 
 		}
 		if r.leak.ran {
 			if r.leak.leak_suspect {
-				if r.leak.ext_leak_suspect && !r.leak.heap_leak_suspect {
+				if r.leak.heap_leak_suspect && r.leak.ext_leak_suspect {
+					hsl_s := format_bytes(r.leak.heap_ols.slope, alloc); defer delete(hsl_s, alloc)
+					esl_s := format_bytes(r.leak.external_ols.slope, alloc); defer delete(esl_s, alloc)
+					dom_ols := r.leak.external_ols if r.leak.external_ols.slope >= r.leak.heap_ols.slope else r.leak.heap_ols
+					fmt.sbprintf(&sb, " | LEAK_SUSPECT (heap +%s/cyc, ext +%s/cyc R2=%.2f t=%.1f)", hsl_s, esl_s, dom_ols.r2, dom_ols.t_stat)
+				} else if r.leak.ext_leak_suspect {
 					sl_s := format_bytes(r.leak.external_ols.slope, alloc); defer delete(sl_s, alloc)
 					fmt.sbprintf(&sb, " | LEAK_SUSPECT (ext +%s/cyc R2=%.2f t=%.1f)", sl_s, r.leak.external_ols.r2, r.leak.external_ols.t_stat)
 				} else {
@@ -317,7 +322,8 @@ format_node_report_jsonl :: proc(rep: ^Node_Run_Report, alloc: mem.Allocator) ->
 			strings.write_byte(&sb, '}')
 		}
 		if r.leak.ran {
-			primary_ols := r.leak.external_ols if (r.leak.ext_leak_suspect && !r.leak.heap_leak_suspect) else r.leak.heap_ols
+			use_ext_primary := r.leak.ext_leak_suspect && (!r.leak.heap_leak_suspect || r.leak.external_ols.slope >= r.leak.heap_ols.slope)
+			primary_ols := r.leak.external_ols if use_ext_primary else r.leak.heap_ols
 			strings.write_string(&sb, `,"leak":{`)
 			fmt.sbprintf(
 				&sb,
@@ -337,6 +343,8 @@ format_node_report_jsonl :: proc(rep: ^Node_Run_Report, alloc: mem.Allocator) ->
 			_sb_write_f64(&sb, primary_ols.t_stat, 2)
 			strings.write_string(&sb, `,"total_delta":`)
 			_sb_write_f64(&sb, primary_ols.total_delta, 1)
+			strings.write_string(&sb, `,"external_total_delta":`)
+			_sb_write_f64(&sb, r.leak.external_ols.total_delta, 1)
 			strings.write_byte(&sb, '}')
 		}
 		strings.write_string(&sb, "}\n")
