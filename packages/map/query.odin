@@ -2264,3 +2264,330 @@ _count_filtered_join :: proc(
 	}
 	return sqlite.column_int64(&stmt, 0)
 }
+
+// =============================================================================
+// 10. Hotspots (`mimir map hotspots [path]`)
+// =============================================================================
+
+@(private = "file")
+_Hotspot_Row :: struct {
+	file:        string,
+	qualname:    string,
+	kind:        string,
+	start_line:  i64,
+	end_line:    i64,
+	lines:       i64,
+	cognitive:   i64,
+	cyclomatic:  i64,
+	max_nesting: i64,
+	params:      i64,
+	exact_refs:  i64,
+	risk:        i64,
+}
+
+@(require_results)
+run_hotspots :: proc(
+	w: io.Writer,
+	opts: Map_Options,
+	hopts: Hotspots_Options,
+	alloc: mem.Allocator,
+) -> Map_Error {
+	if hopts.has_min_cognitive && hopts.min_cognitive < 0 {
+		return .Invalid_Options
+	}
+
+	sess, err := _open_synced_session(opts, false, alloc)
+	if err != .None {
+		return err
+	}
+	defer _session_close(&sess)
+
+	db := &sess.db
+	limit := hopts.limit if hopts.limit > 0 else DEFAULT_HOTSPOTS_LIMIT
+
+	path_prefix, p_ok := _normalize_rel_path(hopts.path, alloc)
+	if !p_ok {
+		return .OOM
+	}
+	defer if len(path_prefix) > 0 {
+		delete(path_prefix, alloc)
+	}
+	like_pat, lp_ok := _make_path_prefix_like(path_prefix, alloc)
+	if !lp_ok {
+		return .OOM
+	}
+	defer if len(like_pat) > 0 {
+		delete(like_pat, alloc)
+	}
+
+	// Return `.Not_Found` only when an explicit `[path]` matches 0 indexed files.
+	if len(path_prefix) > 0 {
+		if _count_filtered_files(db, true, path_prefix, like_pat, "") == 0 {
+			return .Not_Found
+		}
+	}
+
+	eff_min_cog := 0
+	if hopts.has_min_cognitive {
+		eff_min_cog = hopts.min_cognitive
+	} else if hopts.sort == .Risk || hopts.sort == .Cognitive {
+		eff_min_cog = 1
+	}
+
+	sql: string
+	switch hopts.sort {
+	case .Risk:
+		sql = `SELECT
+				rel_path, qualname, kind, start_line, end_line, lines,
+				cognitive_complexity, cyclomatic_complexity, max_nesting, param_count,
+				exact_refs, (cognitive_complexity * (1 + exact_refs)) AS risk
+			FROM (
+				SELECT
+					f.rel_path,
+					s.qualname,
+					s.kind,
+					s.start_line,
+					s.end_line,
+					MAX(1, s.end_line - s.start_line + 1) AS lines,
+					s.cognitive_complexity,
+					s.cyclomatic_complexity,
+					s.max_nesting,
+					s.param_count,
+					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS exact_refs
+				FROM symbols s
+				JOIN files f ON f.id = s.file_id
+				WHERE s.cyclomatic_complexity > 0
+				  AND s.cognitive_complexity >= ?
+				  AND (? = 1 OR f.is_test = 0)
+				  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
+				  AND (? = '' OR f.language = ?)
+			)
+			ORDER BY risk DESC, cognitive_complexity DESC, cyclomatic_complexity DESC, rel_path ASC, start_line ASC
+			LIMIT ?;`
+	case .Cognitive:
+		sql = `SELECT
+				rel_path, qualname, kind, start_line, end_line, lines,
+				cognitive_complexity, cyclomatic_complexity, max_nesting, param_count,
+				exact_refs, (cognitive_complexity * (1 + exact_refs)) AS risk
+			FROM (
+				SELECT
+					f.rel_path,
+					s.qualname,
+					s.kind,
+					s.start_line,
+					s.end_line,
+					MAX(1, s.end_line - s.start_line + 1) AS lines,
+					s.cognitive_complexity,
+					s.cyclomatic_complexity,
+					s.max_nesting,
+					s.param_count,
+					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS exact_refs
+				FROM (
+					SELECT s.id, s.file_id, s.qualname, s.kind, s.start_line, s.end_line,
+					       s.cognitive_complexity, s.cyclomatic_complexity, s.max_nesting, s.param_count
+					FROM symbols s
+					JOIN files f ON f.id = s.file_id
+					WHERE s.cyclomatic_complexity > 0
+					  AND s.cognitive_complexity >= ?
+					  AND (? = 1 OR f.is_test = 0)
+					  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
+					  AND (? = '' OR f.language = ?)
+					ORDER BY s.cognitive_complexity DESC, s.cyclomatic_complexity DESC, s.max_nesting DESC, f.rel_path ASC, s.start_line ASC
+					LIMIT ?
+				) s
+				JOIN files f ON f.id = s.file_id
+			)
+			ORDER BY cognitive_complexity DESC, cyclomatic_complexity DESC, max_nesting DESC, rel_path ASC, start_line ASC;`
+	case .Cyclomatic:
+		sql = `SELECT
+				rel_path, qualname, kind, start_line, end_line, lines,
+				cognitive_complexity, cyclomatic_complexity, max_nesting, param_count,
+				exact_refs, (cognitive_complexity * (1 + exact_refs)) AS risk
+			FROM (
+				SELECT
+					f.rel_path,
+					s.qualname,
+					s.kind,
+					s.start_line,
+					s.end_line,
+					MAX(1, s.end_line - s.start_line + 1) AS lines,
+					s.cognitive_complexity,
+					s.cyclomatic_complexity,
+					s.max_nesting,
+					s.param_count,
+					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS exact_refs
+				FROM (
+					SELECT s.id, s.file_id, s.qualname, s.kind, s.start_line, s.end_line,
+					       s.cognitive_complexity, s.cyclomatic_complexity, s.max_nesting, s.param_count
+					FROM symbols s
+					JOIN files f ON f.id = s.file_id
+					WHERE s.cyclomatic_complexity > 0
+					  AND s.cognitive_complexity >= ?
+					  AND (? = 1 OR f.is_test = 0)
+					  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
+					  AND (? = '' OR f.language = ?)
+					ORDER BY s.cyclomatic_complexity DESC, s.cognitive_complexity DESC, s.max_nesting DESC, f.rel_path ASC, s.start_line ASC
+					LIMIT ?
+				) s
+				JOIN files f ON f.id = s.file_id
+			)
+			ORDER BY cyclomatic_complexity DESC, cognitive_complexity DESC, max_nesting DESC, rel_path ASC, start_line ASC;`
+	case .Nesting:
+		sql = `SELECT
+				rel_path, qualname, kind, start_line, end_line, lines,
+				cognitive_complexity, cyclomatic_complexity, max_nesting, param_count,
+				exact_refs, (cognitive_complexity * (1 + exact_refs)) AS risk
+			FROM (
+				SELECT
+					f.rel_path,
+					s.qualname,
+					s.kind,
+					s.start_line,
+					s.end_line,
+					MAX(1, s.end_line - s.start_line + 1) AS lines,
+					s.cognitive_complexity,
+					s.cyclomatic_complexity,
+					s.max_nesting,
+					s.param_count,
+					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS exact_refs
+				FROM (
+					SELECT s.id, s.file_id, s.qualname, s.kind, s.start_line, s.end_line,
+					       s.cognitive_complexity, s.cyclomatic_complexity, s.max_nesting, s.param_count
+					FROM symbols s
+					JOIN files f ON f.id = s.file_id
+					WHERE s.cyclomatic_complexity > 0
+					  AND s.cognitive_complexity >= ?
+					  AND (? = 1 OR f.is_test = 0)
+					  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
+					  AND (? = '' OR f.language = ?)
+					ORDER BY s.max_nesting DESC, s.cognitive_complexity DESC, s.cyclomatic_complexity DESC, f.rel_path ASC, s.start_line ASC
+					LIMIT ?
+				) s
+				JOIN files f ON f.id = s.file_id
+			)
+			ORDER BY max_nesting DESC, cognitive_complexity DESC, cyclomatic_complexity DESC, rel_path ASC, start_line ASC;`
+	case .Lines:
+		sql = `SELECT
+				rel_path, qualname, kind, start_line, end_line, lines,
+				cognitive_complexity, cyclomatic_complexity, max_nesting, param_count,
+				exact_refs, (cognitive_complexity * (1 + exact_refs)) AS risk
+			FROM (
+				SELECT
+					f.rel_path,
+					s.qualname,
+					s.kind,
+					s.start_line,
+					s.end_line,
+					MAX(1, s.end_line - s.start_line + 1) AS lines,
+					s.cognitive_complexity,
+					s.cyclomatic_complexity,
+					s.max_nesting,
+					s.param_count,
+					(SELECT COUNT(*) FROM refs r WHERE r.dst_symbol_id = s.id AND r.confidence = 'exact') AS exact_refs
+				FROM (
+					SELECT s.id, s.file_id, s.qualname, s.kind, s.start_line, s.end_line,
+					       s.cognitive_complexity, s.cyclomatic_complexity, s.max_nesting, s.param_count
+					FROM symbols s
+					JOIN files f ON f.id = s.file_id
+					WHERE s.cyclomatic_complexity > 0
+					  AND s.cognitive_complexity >= ?
+					  AND (? = 1 OR f.is_test = 0)
+					  AND (? = '' OR f.rel_path = ? OR f.rel_path LIKE ? ESCAPE '\')
+					  AND (? = '' OR f.language = ?)
+					ORDER BY MAX(1, s.end_line - s.start_line + 1) DESC, s.cognitive_complexity DESC, f.rel_path ASC, s.start_line ASC
+					LIMIT ?
+				) s
+				JOIN files f ON f.id = s.file_id
+			)
+			ORDER BY lines DESC, cognitive_complexity DESC, rel_path ASC, start_line ASC;`
+	}
+
+	stmt, _, rc := sqlite.prepare(db, sql)
+	if rc != .OK {
+		return .DB_Error
+	}
+	defer _ = sqlite.finalize(&stmt)
+
+	_ = sqlite.bind_int64(&stmt, 1, i64(eff_min_cog))
+	_ = sqlite.bind_int64(&stmt, 2, 1 if hopts.include_tests else 0)
+	_ = sqlite.bind_text(&stmt, 3, path_prefix)
+	_ = sqlite.bind_text(&stmt, 4, path_prefix)
+	_ = sqlite.bind_text(&stmt, 5, like_pat)
+	_ = sqlite.bind_text(&stmt, 6, hopts.lang)
+	_ = sqlite.bind_text(&stmt, 7, hopts.lang)
+	_ = sqlite.bind_int64(&stmt, 8, i64(limit) + 1)
+
+	work: arena.Arena
+	if aerr := arena.init(&work, {mode = .Growing_VM, reserve_size = 256 * mem.Kilobyte}); aerr != nil {
+		return .OOM
+	}
+	defer arena.destroy(&work)
+	walloc := arena.allocator(&work)
+
+	rows := make([dynamic]_Hotspot_Row, 0, min(limit, 64), walloc)
+	truncated := false
+	for {
+		s_rc := sqlite.step(&stmt)
+		if s_rc == .DONE {
+			break
+		}
+		if s_rc != .ROW {
+			return .DB_Error
+		}
+		if len(rows) >= limit {
+			truncated = true
+			break
+		}
+		_, _ = append(&rows, _Hotspot_Row{
+			file        = _clone_arena_str(&work, sqlite.column_text(&stmt, 0)),
+			qualname    = _clone_arena_str(&work, sqlite.column_text(&stmt, 1)),
+			kind        = _clone_arena_str(&work, sqlite.column_text(&stmt, 2)),
+			start_line  = sqlite.column_int64(&stmt, 3),
+			end_line    = sqlite.column_int64(&stmt, 4),
+			lines       = sqlite.column_int64(&stmt, 5),
+			cognitive   = sqlite.column_int64(&stmt, 6),
+			cyclomatic  = sqlite.column_int64(&stmt, 7),
+			max_nesting = sqlite.column_int64(&stmt, 8),
+			params      = sqlite.column_int64(&stmt, 9),
+			exact_refs  = sqlite.column_int64(&stmt, 10),
+			risk        = sqlite.column_int64(&stmt, 11),
+		})
+	}
+
+	sort_str := hotspots_sort_name(hopts.sort)
+	if hopts.format == .Json {
+		for &r in rows {
+			_, _ = io.write_string(w, `{"type":"hotspot","file":`)
+			_ = _write_json_string(w, r.file)
+			_, _ = io.write_string(w, `,"qualname":`)
+			_ = _write_json_string(w, r.qualname)
+			_, _ = io.write_string(w, `,"kind":`)
+			_ = _write_json_string(w, r.kind)
+			_ = fmt.wprintf(
+				w,
+				`,"start_line":%d,"end_line":%d,"lines":%d,"cognitive":%d,"cyclomatic":%d,"max_nesting":%d,"params":%d,"exact_refs":%d,"risk":%d}` + "\n",
+				r.start_line, r.end_line, r.lines, r.cognitive, r.cyclomatic, r.max_nesting, r.params, r.exact_refs, r.risk,
+			)
+		}
+		if truncated {
+			_ = fmt.wprintf(w, `{{"type":"truncated","limit":%d}}` + "\n", limit)
+		}
+		_write_caveats_jsonl(w, sess.sync_res.caveats)
+	} else {
+		_ = fmt.wprintf(w, "hotspots: %d shown (sort=%s)\n", len(rows), sort_str)
+		for &r in rows {
+			_ = fmt.wprintf(
+				w,
+				"  risk=%d  cog=%d cyc=%d nest=%d params=%d refs=%d lines=%d  %s:%d-%d  %s (%s)\n",
+				r.risk, r.cognitive, r.cyclomatic, r.max_nesting, r.params, r.exact_refs, r.lines,
+				r.file, r.start_line, r.end_line, r.qualname, r.kind,
+			)
+		}
+		if truncated {
+			_ = fmt.wprintf(w, "truncated: limit=%d\n", limit)
+		}
+		_write_caveats_compact(w, sess.sync_res.caveats)
+	}
+
+	return .None
+}

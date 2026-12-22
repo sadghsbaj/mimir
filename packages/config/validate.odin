@@ -65,7 +65,7 @@ FMT_KEYS := [9]string{
 
 @(private = "file")
 @(rodata)
-LINT_KEYS := [8]string{
+LINT_KEYS := [9]string{
 	"type_aware",
 	"typos",
 	"unused",
@@ -74,15 +74,26 @@ LINT_KEYS := [8]string{
 	"plugins",
 	"warnings_as_errors",
 	"rules",
+	"complexity",
 }
 
 @(private = "file")
 @(rodata)
-LINT_OVERRIDE_KEYS := [4]string{
+LINT_OVERRIDE_KEYS := [5]string{
 	"type_aware",
 	"typos",
 	"warnings_as_errors",
 	"rules",
+	"complexity",
+}
+
+@(private = "file")
+@(rodata)
+LINT_COMPLEXITY_KEYS := [4]string{
+	"cognitive_warn",
+	"cognitive_error",
+	"nesting_warn",
+	"nesting_error",
 }
 
 @(private = "file")
@@ -201,6 +212,7 @@ parse_and_validate_bytes :: proc(
 	cfg.workspace.cache_dir = DEFAULT_WORKSPACE_CACHE_DIR
 	cfg.map_cfg = default_map_config()
 	cfg.test = default_test_config()
+	cfg.lint.complexity = default_lint_complexity_config()
 
 	if bag_err := diag.bag_init(&cfg.diags, {}, allocator); bag_err != .None {
 		return cfg, .IO_Error
@@ -278,6 +290,7 @@ parse_and_validate_bytes :: proc(
 	}
 
 	_validate_root(&cfg, parse_res.doc.root)
+	_validate_override_complexity_ranges(&cfg)
 
 	cfg.valid = cfg.diags.error_count == 0
 	if cfg.valid {
@@ -883,13 +896,29 @@ _validate_lint :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				cfg.lint.rules = rules
 			}
 
+		case "complexity":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [lint.complexity]",
+					_toml_kind_name(entry.value.kind),
+					"[lint.complexity] must be a TOML table",
+				)
+				continue
+			}
+			cfg.lint.has_complexity = true
+			_validate_lint_complexity(cfg, entry.value.table)
+
 		case:
 			_emit_unknown_key(
 				cfg,
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"type_aware | typos | unused | entry_points | ignore_words | plugins | warnings_as_errors | rules",
+				"type_aware | typos | unused | entry_points | ignore_words | plugins | warnings_as_errors | rules | complexity",
 				entry.key,
 				LINT_KEYS[:],
 			)
@@ -2030,13 +2059,29 @@ _validate_lint_override :: proc(cfg: ^Config, tbl: ^toml.Table, dst: ^Lint_Overr
 				dst.rules = rules
 			}
 
+		case "complexity":
+			if entry.value.kind != .Table || entry.value.table == nil {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_TYPE_MISMATCH,
+					entry.value.span,
+					"config.type_mismatch",
+					"table [overrides.lint.complexity]",
+					_toml_kind_name(entry.value.kind),
+					"[overrides.lint.complexity] must be a TOML table",
+				)
+				continue
+			}
+			dst.has_complexity = true
+			_validate_lint_complexity_override(cfg, entry.value.table, &dst.complexity)
+
 		case "unused", "plugins", "entry_points", "ignore_words":
 			_emit_error(
 				cfg,
 				DIAG_X_CFG_INVALID_OVERRIDE,
 				entry.key_span,
 				"config.invalid_override",
-				"type_aware | typos | warnings_as_errors | rules",
+				"type_aware | typos | warnings_as_errors | rules | complexity",
 				entry.key,
 				"key is project-wide and cannot be overridden per file",
 			)
@@ -2047,11 +2092,235 @@ _validate_lint_override :: proc(cfg: ^Config, tbl: ^toml.Table, dst: ^Lint_Overr
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"type_aware | typos | warnings_as_errors | rules",
+				"type_aware | typos | warnings_as_errors | rules | complexity",
 				entry.key,
 				LINT_OVERRIDE_KEYS[:],
 			)
 		}
+	}
+}
+
+@(private = "file")
+_validate_lint_complexity :: proc(cfg: ^Config, tbl: ^toml.Table) {
+	cw_span := _table_anchor_span(tbl)
+	nw_span := cw_span
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "cognitive_warn":
+			cw_span = entry.value.span
+			if v, ok := _expect_int_range(
+				cfg, &entry.value,
+				MIN_LINT_COMPLEXITY_COGNITIVE, MAX_LINT_COMPLEXITY_COGNITIVE,
+				"lint.complexity.cognitive_warn", "integer", "1..=1000",
+				"lint.complexity.cognitive_warn must be between 1 and 1000",
+			); ok {
+				cfg.lint.complexity.cognitive_warn = v
+			}
+		case "cognitive_error":
+			if v, ok := _expect_int_range(
+				cfg, &entry.value,
+				MIN_LINT_COMPLEXITY_COGNITIVE, MAX_LINT_COMPLEXITY_COGNITIVE,
+				"lint.complexity.cognitive_error", "integer", "1..=1000",
+				"lint.complexity.cognitive_error must be between 1 and 1000",
+			); ok {
+				cfg.lint.complexity.cognitive_error = v
+			}
+		case "nesting_warn":
+			nw_span = entry.value.span
+			if v, ok := _expect_int_range(
+				cfg, &entry.value,
+				MIN_LINT_COMPLEXITY_NESTING, MAX_LINT_COMPLEXITY_NESTING,
+				"lint.complexity.nesting_warn", "integer", "1..=100",
+				"lint.complexity.nesting_warn must be between 1 and 100",
+			); ok {
+				cfg.lint.complexity.nesting_warn = v
+			}
+		case "nesting_error":
+			if v, ok := _expect_int_range(
+				cfg, &entry.value,
+				MIN_LINT_COMPLEXITY_NESTING, MAX_LINT_COMPLEXITY_NESTING,
+				"lint.complexity.nesting_error", "integer", "1..=100",
+				"lint.complexity.nesting_error must be between 1 and 100",
+			); ok {
+				cfg.lint.complexity.nesting_error = v
+			}
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"cognitive_warn | cognitive_error | nesting_warn | nesting_error",
+				entry.key,
+				LINT_COMPLEXITY_KEYS[:],
+			)
+		}
+	}
+	if cfg.lint.complexity.cognitive_warn > cfg.lint.complexity.cognitive_error {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			cw_span,
+			"config.value_out_of_range",
+			"cognitive_warn <= cognitive_error",
+			"cognitive_warn > cognitive_error",
+			"lint.complexity.cognitive_warn must be <= cognitive_error",
+		)
+	}
+	if cfg.lint.complexity.nesting_warn > cfg.lint.complexity.nesting_error {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			nw_span,
+			"config.value_out_of_range",
+			"nesting_warn <= nesting_error",
+			"nesting_warn > nesting_error",
+			"lint.complexity.nesting_warn must be <= nesting_error",
+		)
+	}
+}
+
+@(private = "file")
+_validate_lint_complexity_override :: proc(cfg: ^Config, tbl: ^toml.Table, dst: ^Lint_Complexity_Override) {
+	dst.table_span = _table_anchor_span(tbl)
+	cw_span := dst.table_span
+	nw_span := dst.table_span
+	for &entry in tbl.entries {
+		switch entry.key {
+		case "cognitive_warn":
+			cw_span = entry.value.span
+			if v, ok := _expect_int_range(
+				cfg, &entry.value,
+				MIN_LINT_COMPLEXITY_COGNITIVE, MAX_LINT_COMPLEXITY_COGNITIVE,
+				"overrides.lint.complexity.cognitive_warn", "integer", "1..=1000",
+				"overrides.lint.complexity.cognitive_warn must be between 1 and 1000",
+			); ok {
+				dst.has_cognitive_warn = true
+				dst.cognitive_warn = v
+			}
+		case "cognitive_error":
+			if v, ok := _expect_int_range(
+				cfg, &entry.value,
+				MIN_LINT_COMPLEXITY_COGNITIVE, MAX_LINT_COMPLEXITY_COGNITIVE,
+				"overrides.lint.complexity.cognitive_error", "integer", "1..=1000",
+				"overrides.lint.complexity.cognitive_error must be between 1 and 1000",
+			); ok {
+				dst.has_cognitive_error = true
+				dst.cognitive_error = v
+			}
+		case "nesting_warn":
+			nw_span = entry.value.span
+			if v, ok := _expect_int_range(
+				cfg, &entry.value,
+				MIN_LINT_COMPLEXITY_NESTING, MAX_LINT_COMPLEXITY_NESTING,
+				"overrides.lint.complexity.nesting_warn", "integer", "1..=100",
+				"overrides.lint.complexity.nesting_warn must be between 1 and 100",
+			); ok {
+				dst.has_nesting_warn = true
+				dst.nesting_warn = v
+			}
+		case "nesting_error":
+			if v, ok := _expect_int_range(
+				cfg, &entry.value,
+				MIN_LINT_COMPLEXITY_NESTING, MAX_LINT_COMPLEXITY_NESTING,
+				"overrides.lint.complexity.nesting_error", "integer", "1..=100",
+				"overrides.lint.complexity.nesting_error must be between 1 and 100",
+			); ok {
+				dst.has_nesting_error = true
+				dst.nesting_error = v
+			}
+		case:
+			_emit_unknown_key(
+				cfg,
+				DIAG_X_CFG_UNKNOWN_KEY,
+				entry.key_span,
+				"config.unknown_key",
+				"cognitive_warn | cognitive_error | nesting_warn | nesting_error",
+				entry.key,
+				LINT_COMPLEXITY_KEYS[:],
+			)
+		}
+	}
+	if dst.has_cognitive_warn && dst.has_cognitive_error && dst.cognitive_warn > dst.cognitive_error {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			cw_span,
+			"config.value_out_of_range",
+			"cognitive_warn <= cognitive_error",
+			"cognitive_warn > cognitive_error",
+			"overrides.lint.complexity.cognitive_warn must be <= cognitive_error",
+		)
+	}
+	if dst.has_nesting_warn && dst.has_nesting_error && dst.nesting_warn > dst.nesting_error {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+			nw_span,
+			"config.value_out_of_range",
+			"nesting_warn <= nesting_error",
+			"nesting_warn > nesting_error",
+			"overrides.lint.complexity.nesting_warn must be <= nesting_error",
+		)
+	}
+}
+
+@(private = "file")
+_validate_override_complexity_ranges :: proc(cfg: ^Config) {
+	base := cfg.lint.complexity
+	prior_touched := false
+	for &rule in cfg.overrides {
+		if !rule.has_lint || !rule.lint.has_complexity {
+			continue
+		}
+		ov := &rule.lint.complexity
+		if !prior_touched {
+			if ov.has_cognitive_warn && !ov.has_cognitive_error && ov.cognitive_warn > base.cognitive_error {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+					ov.table_span,
+					"config.value_out_of_range",
+					"cognitive_warn <= base cognitive_error",
+					"cognitive_warn > cognitive_error",
+					"overrides.lint.complexity.cognitive_warn exceeds resolved cognitive_error; also override cognitive_error",
+				)
+			}
+			if !ov.has_cognitive_warn && ov.has_cognitive_error && base.cognitive_warn > ov.cognitive_error {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+					ov.table_span,
+					"config.value_out_of_range",
+					"base cognitive_warn <= cognitive_error",
+					"cognitive_warn > cognitive_error",
+					"overrides.lint.complexity.cognitive_error is below resolved cognitive_warn; also override cognitive_warn",
+				)
+			}
+			if ov.has_nesting_warn && !ov.has_nesting_error && ov.nesting_warn > base.nesting_error {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+					ov.table_span,
+					"config.value_out_of_range",
+					"nesting_warn <= base nesting_error",
+					"nesting_warn > nesting_error",
+					"overrides.lint.complexity.nesting_warn exceeds resolved nesting_error; also override nesting_error",
+				)
+			}
+			if !ov.has_nesting_warn && ov.has_nesting_error && base.nesting_warn > ov.nesting_error {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+					ov.table_span,
+					"config.value_out_of_range",
+					"base nesting_warn <= nesting_error",
+					"nesting_warn > nesting_error",
+					"overrides.lint.complexity.nesting_error is below resolved nesting_warn; also override nesting_warn",
+				)
+			}
+		}
+		prior_touched = true
 	}
 }
 

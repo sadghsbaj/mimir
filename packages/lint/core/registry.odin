@@ -7,7 +7,7 @@ import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
 
-// Canonical read-only metadata table for all 97 built-in rules.
+// Canonical read-only metadata table for all 99 built-in rules.
 @(rodata)
 ALL_RULES := [Rule_Id]Rule_Meta {
 	// JS/TS Correctness (10001..=10018): all Error.
@@ -498,6 +498,28 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		default_severity = .Warning,
 		fixable          = .None,
 		summary          = "disallow synchronous fs.*Sync calls inside async functions",
+	},
+
+	// Complexity (13501..=13502): Warning (2-tier auto-escalation to Error when not explicitly overridden).
+	.Complexity_Max_Cognitive = {
+		id               = .Complexity_Max_Cognitive,
+		name             = "complexity/max-cognitive",
+		code             = u16(DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE),
+		domain           = .JS,
+		category         = .Complexity,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "enforce maximum cognitive complexity per function",
+	},
+	.Complexity_Max_Nesting = {
+		id               = .Complexity_Max_Nesting,
+		name             = "complexity/max-nesting",
+		code             = u16(DIAG_X_LINT_COMPLEXITY_MAX_NESTING),
+		domain           = .JS,
+		category         = .Complexity,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "enforce maximum control-flow nesting depth per function",
 	},
 
 	// Web (14001..=14608).
@@ -1064,6 +1086,7 @@ is_valid_rule_pattern :: proc "contextless" (pattern: string) -> bool {
 	     "svelte/*",
 	     "astro/*",
 	     "perf/*",
+	     "complexity/*",
 	     "unused/*",
 	     "arch/*",
 	     "typos/*",
@@ -1156,7 +1179,7 @@ pattern_required_parts :: proc "contextless" (pattern: string) -> Lint_Domain_Ma
 		return {.Arch}
 	case "plugin/*":
 		return {.Plugins}
-	case "security/*", "perf/*", "html/*", "css/*", "svelte/*", "astro/*", "lint/*":
+	case "security/*", "perf/*", "complexity/*", "html/*", "css/*", "svelte/*", "astro/*", "lint/*":
 		return {.Rules}
 	}
 	if str_has_prefix(pattern, "plugin/") {
@@ -1263,11 +1286,13 @@ apply_rule_overrides :: proc(
 		if entry.pattern == "*" {
 			for id in Rule_Id {
 				cfg.severities[id] = entry.severity
+				cfg.explicit_overrides[id] = true
 			}
 			continue
 		}
 		if id, ok := find_rule_by_name(entry.pattern); ok {
 			cfg.severities[id] = entry.severity
+			cfg.explicit_overrides[id] = true
 			continue
 		}
 		if is_valid_rule_pattern(entry.pattern) {
@@ -1276,6 +1301,7 @@ apply_rule_overrides :: proc(
 				for id in Rule_Id {
 					if strings.has_prefix(ALL_RULES[id].name, prefix) {
 						cfg.severities[id] = entry.severity
+						cfg.explicit_overrides[id] = true
 					}
 				}
 			}

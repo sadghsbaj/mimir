@@ -2256,7 +2256,7 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 		delete(tmp_root, alloc)
 	}
 
-	// Works in an empty directory WITHOUT mimir.toml and prints all 97 built-in rules.
+	// Works in an empty directory WITHOUT mimir.toml and prints all 99 built-in rules.
 	c := _run_capture({"lint", "--list-rules"}, tmp_root, alloc)
 	defer _capture_destroy(&c)
 	testing.expect_value(t, c.code, Exit_Code.Ok)
@@ -2265,6 +2265,8 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(c.stdout, "X10001 | no-undef"))
 	testing.expect(t, strings.contains(c.stdout, "X12011 | prefer-const"))
 	testing.expect(t, strings.contains(c.stdout, "X12014 | prefer-node-protocol"))
+	testing.expect(t, strings.contains(c.stdout, "X13501 | complexity/max-cognitive"))
+	testing.expect(t, strings.contains(c.stdout, "X13502 | complexity/max-nesting"))
 	testing.expect(t, strings.contains(c.stdout, "X14404 | svelte/no-class-directive"))
 	testing.expect(t, strings.contains(c.stdout, "X14405 | svelte/no-use-action"))
 	testing.expect(t, strings.contains(c.stdout, "X14417 | svelte/no-legacy-options"))
@@ -2280,10 +2282,10 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(c.stdout, "X17501 | arch/no-cycles"))
 	testing.expect(t, strings.contains(c.stdout, "X17502 | arch/no-boundary-violation"))
 
-	// 1 header line + 97 rule lines = 98 lines total.
+	// 1 header line + 99 rule lines = 100 lines total.
 	lines := strings.split(strings.trim_right(c.stdout, "\n"), "\n", alloc)
 	defer delete(lines, alloc)
-	testing.expect_value(t, len(lines), 98)
+	testing.expect_value(t, len(lines), 100)
 }
 
 @(test)
@@ -8717,5 +8719,68 @@ threads = 1
 		outside_gi, _ := os.join_path({outside, ".gitignore"}, alloc)
 		defer delete(outside_gi, alloc)
 		testing.expect(t, !os.exists(outside_gi), "symlink escape must NEVER write outside/.gitignore")
+	}
+}
+
+@(test)
+test_cli_map_hotspots_and_schema_lint_complexity :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-hotspots-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. `mimir schema lint.complexity` works without mimir.toml.
+	{
+		c := _run_capture({"schema", "lint.complexity"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c.stdout, "[lint.complexity] (optional, overridable)"))
+		testing.expect(t, strings.contains(c.stdout, "cognitive_warn: int[1..1000]"))
+	}
+
+	// 2. `mimir map hotspots` end-to-end (compact + JSONL + flags).
+	_write_file(t, tmp_root, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 1
+`, alloc)
+	_write_file(t, tmp_root, {"src", "engine.ts"},
+		"export function evaluate(a: boolean, b: boolean, c: boolean): number {\n" +
+		"  if (a) {\n" +
+		"    if (b) {\n" +
+		"      if (c) return 1;\n" +
+		"    }\n" +
+		"  }\n" +
+		"  return 0;\n" +
+		"}\n",
+		alloc,
+	)
+	_write_file(t, tmp_root, {"src", "use.ts"},
+		"import { evaluate } from './engine';\n" +
+		"export const res = evaluate(true, true, false);\n",
+		alloc,
+	)
+
+	{
+		c_txt := _run_capture({"map", "hotspots", "--sort", "risk", "--limit", "5"}, tmp_root, alloc)
+		defer _capture_destroy(&c_txt)
+		testing.expect_value(t, c_txt.code, Exit_Code.Ok)
+		testing.expect(t, strings.contains(c_txt.stdout, "hotspots: 1 shown (sort=risk)"))
+		testing.expect(t, strings.contains(c_txt.stdout, "risk=12  cog=6 cyc=4 nest=3 params=3 refs=1 lines=8  src/engine.ts:1-8  evaluate (fn)"))
+
+		c_json := _run_capture({"map", "hotspots", "--json"}, tmp_root, alloc)
+		defer _capture_destroy(&c_json)
+		testing.expect_value(t, c_json.code, Exit_Code.Ok)
+		_expect_valid_jsonl(t, c_json.stdout, 1)
+		testing.expect(t, strings.contains(c_json.stdout, `"type":"hotspot","file":"src/engine.ts","qualname":"evaluate"`))
+		testing.expect(t, strings.contains(c_json.stdout, `"risk":12`))
+
+		c_bad := _run_capture({"map", "hotspots", "--sort", "bogus"}, tmp_root, alloc)
+		defer _capture_destroy(&c_bad)
+		testing.expect_value(t, c_bad.code, Exit_Code.Usage_Or_Config)
 	}
 }

@@ -745,7 +745,7 @@ test_sqlite_cache_roundtrip_invalidation_lru_and_readonly :: proc(t: ^testing.T)
 	idx_db, idx_rc := sqlite.open(idx_path, {.Read_Write, .Create, .No_Follow, .Ex_Res_Code}, alloc)
 	testing.expect_value(t, idx_rc, sqlite.Result_Code.OK)
 	setup_sql := `
-		PRAGMA user_version = 1;
+		PRAGMA user_version = 2;
 		CREATE TABLE files (id INTEGER PRIMARY KEY, rel_path TEXT NOT NULL UNIQUE);
 		CREATE TABLE edges (
 			id INTEGER PRIMARY KEY,

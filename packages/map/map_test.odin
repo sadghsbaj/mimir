@@ -3854,6 +3854,177 @@ test_readonly_0555_zero_byte_wal_immutable_and_caveat :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(strings.to_string(b), "=== src/app.ts:1-3 [exported fn] greet ==="))
 }
 
+@(test)
+test_schema_v2_auto_rebuild_complexity_hotspots_and_show :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-hotspots-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/core.ts",
+		"export function complexHot(a: boolean, b: boolean, c: boolean) {\n" +
+		"\tif (a) {\n" +
+		"\t\tif (b) {\n" +
+		"\t\t\tif (c) {\n" +
+		"\t\t\t\treturn 1;\n" +
+		"\t\t\t}\n" +
+		"\t\t}\n" +
+		"\t}\n" +
+		"\treturn 0;\n" +
+		"}\n" +
+		"export const simpleFn = (x: number) => x + 1;\n" +
+		"export class Worker {\n" +
+		"\tprocess(xs: number[]) {\n" +
+		"\t\tfor (const x of xs) {\n" +
+		"\t\t\tif (x > 0) return x;\n" +
+		"\t\t}\n" +
+		"\t\treturn 0;\n" +
+		"\t}\n" +
+		"}\n" +
+		"export type Item = { id: number };\n",
+	)
+	_write_project_file(t, root, "src/caller.ts",
+		"import { complexHot } from './core';\n" +
+		"export function runA() { return complexHot(true, true, true); }\n" +
+		"export function runB() { return complexHot(false, true, false); }\n",
+	)
+	_write_project_file(t, root, "src/core.test.ts",
+		"export function testHeavy(a: boolean, b: boolean, c: boolean, d: boolean) {\n" +
+		"\tif (a) { if (b) { if (c) { if (d) { return 1; } } } }\n" +
+		"\treturn 0;\n" +
+		"}\n",
+	)
+	_write_project_file(t, root, "src/Page.astro",
+		"---\n" +
+		"const ok = true;\n" +
+		"let title = 'hi';\n" +
+		"if (ok) { if (title.length > 0) { title = 'hello'; } }\n" +
+		"---\n" +
+		"<h1>{title}</h1>\n",
+	)
+
+	// 1. Seed a legacy schema v1 DB at `.mimir/cache/map/index.v1.sqlite` to verify clean auto-rebuild to v2.
+	map_dir, _ := _join_path_alloc(root, ".mimir/cache/map", context.allocator)
+	defer delete(map_dir, context.allocator)
+	testing.expect_value(t, os.make_directory_all(map_dir), nil)
+	db_path, _ := _join_path_alloc(map_dir, MAP_DB_FILENAME, context.allocator)
+	defer delete(db_path, context.allocator)
+	{
+		v1_db, v1_rc := sqlite.open(db_path, {.Read_Write, .Create, .No_Follow, .Ex_Res_Code}, context.allocator)
+		testing.expect_value(t, v1_rc, sqlite.Result_Code.OK)
+		testing.expect_value(t, sqlite.exec(&v1_db, "PRAGMA user_version = 1; CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);", context.allocator), sqlite.Result_Code.OK)
+		_ = sqlite.close(&v1_db)
+	}
+
+	opts := Map_Options{project_root = root}
+	sync_res, sync_err := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, sync_err, Map_Error.None)
+	testing.expect(t, sync_res.rebuilt, "v1 DB must auto-rebuild to v2 in-place")
+
+	// 2. Default hotspots (sort=risk, excludes tests, min-cognitive=1): complexHot (cog=6, refs=2 -> risk=18) ranks #1!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_hotspots(strings.to_writer(&b), opts, Hotspots_Options{
+			sort   = .Risk,
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "hotspots: 3 shown (sort=risk)"), "should include complexHot, Worker.process, Page (Astro); exclude simpleFn & testHeavy")
+		testing.expect(t, strings.contains(out, "risk=18  cog=6 cyc=4 nest=3 params=3 refs=2 lines=10  src/core.ts:1-10  complexHot (fn)"))
+		testing.expect(t, strings.contains(out, "Worker.process (method)"))
+		testing.expect(t, strings.contains(out, "Page (component)"))
+		testing.expect(t, !strings.contains(out, "testHeavy"), "test files must be excluded by default")
+		testing.expect(t, !strings.contains(out, "simpleFn"), "cog=0 must be excluded by default min-cognitive=1 for sort=risk")
+	}
+
+	// 3. --include-tests + --sort nesting + JSONL format.
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_hotspots(strings.to_writer(&b), opts, Hotspots_Options{
+			sort          = .Nesting,
+			include_tests = true,
+			limit         = 2,
+			format        = .Json,
+		}, context.allocator), Map_Error.None)
+		jout := strings.to_string(b)
+		_assert_valid_jsonl(t, jout)
+		testing.expect(t, strings.contains(jout, `"type":"hotspot","file":"src/core.test.ts","qualname":"testHeavy","kind":"fn"`))
+		testing.expect(t, strings.contains(jout, `"max_nesting":4`))
+		testing.expect(t, strings.contains(jout, `"type":"truncated","limit":2`))
+	}
+
+	// 4. sort=cyclomatic defaults min-cognitive=0 so simpleFn (cog=0, cyc=1) is included!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_hotspots(strings.to_writer(&b), opts, Hotspots_Options{
+			path   = "src/core.ts",
+			sort   = .Cyclomatic,
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expect(t, strings.contains(out, "simpleFn (fn)"), "sort=cyclomatic must default min-cognitive=0")
+	}
+
+	// 5. Explicit nonexistent [path] returns .Not_Found; valid path with high --min-cognitive returns 0 shown (.None).
+	{
+		b1: strings.Builder
+		strings.builder_init(&b1, context.allocator)
+		defer strings.builder_destroy(&b1)
+		testing.expect_value(t, run_hotspots(strings.to_writer(&b1), opts, Hotspots_Options{
+			path = "src/does-not-exist.ts",
+		}, context.allocator), Map_Error.Not_Found)
+
+		b2: strings.Builder
+		strings.builder_init(&b2, context.allocator)
+		defer strings.builder_destroy(&b2)
+		testing.expect_value(t, run_hotspots(strings.to_writer(&b2), opts, Hotspots_Options{
+			path              = "src/core.ts",
+			min_cognitive     = 999,
+			has_min_cognitive = true,
+		}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(b2), "hotspots: 0 shown (sort=risk)"))
+	}
+
+	// 6. `run_show` includes complexity metrics for callable symbols (both compact & JSONL) and omits for types.
+	{
+		bc: strings.Builder
+		strings.builder_init(&bc, context.allocator)
+		defer strings.builder_destroy(&bc)
+		testing.expect_value(t, run_show(strings.to_writer(&bc), opts, Show_Options{
+			target = "src/core.ts#complexHot",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		testing.expect(t, strings.contains(strings.to_string(bc), "=== src/core.ts:1-10 [exported fn] complexHot ===  cog=6 cyc=4 nest=3 params=3"))
+
+		bj: strings.Builder
+		strings.builder_init(&bj, context.allocator)
+		defer strings.builder_destroy(&bj)
+		testing.expect_value(t, run_show(strings.to_writer(&bj), opts, Show_Options{
+			target = "src/core.ts#complexHot",
+			format = .Json,
+		}, context.allocator), Map_Error.None)
+		jout := strings.to_string(bj)
+		_assert_valid_jsonl(t, jout)
+		testing.expect(t, strings.contains(jout, `"cognitive":6,"cyclomatic":4,"max_nesting":3,"params":3`))
+
+		bt: strings.Builder
+		strings.builder_init(&bt, context.allocator)
+		defer strings.builder_destroy(&bt)
+		testing.expect_value(t, run_show(strings.to_writer(&bt), opts, Show_Options{
+			target = "src/core.ts#Item",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		testing.expect(t, !strings.contains(strings.to_string(bt), "cog="), "non-callable type should omit cog= in show header")
+	}
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {

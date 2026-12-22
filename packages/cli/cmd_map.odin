@@ -23,6 +23,7 @@ _Map_Subcmd :: enum u8 {
 	Callers,
 	Impact,
 	Show,
+	Hotspots,
 	Sql,
 	Status,
 	Rebuild,
@@ -136,6 +137,19 @@ _MAP_SUBCMD_HELP := [_Map_Subcmd]string{
 		"  --json             Output strict RFC 8259 JSONL\n" +
 		"  --no-sync          Query existing index without syncing; exit 1 if missing\n" +
 		"  -h, --help         Show help\n",
+	.Hotspots = "usage: mimir map hotspots [path] [--sort risk|cognitive|cyclomatic|nesting|lines] [--min-cognitive <N>] [--lang <lang>] [--include-tests] [--limit <N>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
+		"Rank complex functions and methods by risk (cognitive * (1 + exact_refs)) or individual complexity metrics.\n" +
+		"flags:\n" +
+		"  --sort <key>         Sort order: risk (default), cognitive, cyclomatic, nesting, lines\n" +
+		"  --min-cognitive <N>  Minimum cognitive complexity (default: 1 for risk/cognitive, 0 otherwise)\n" +
+		"  --lang <lang>        Filter by language (js, ts, tsx, svelte, astro, ...)\n" +
+		"  --include-tests      Include test files (excluded by default)\n" +
+		"  --limit <N>          Max hotspots returned (1..10000; default 20)\n" +
+		"  --config <path>      Explicit path to mimir.toml\n" +
+		"  --threads <N>        Worker threads (0..256; 0 = auto)\n" +
+		"  --json               Output strict RFC 8259 JSONL\n" +
+		"  --no-sync            Query existing index without syncing; exit 1 if missing\n" +
+		"  -h, --help           Show help\n",
 	.Sql = "usage: mimir map sql \"<SELECT ...>\" [--format compact|tsv|json] [--limit <N>] [--timeout-ms <N>] [--config <path>] [--threads <N>] [--json] [--no-sync]\n" +
 		"Run a single sandboxed read-only SQL/FTS5 query against the map index.\n" +
 		"flags:\n" +
@@ -202,6 +216,10 @@ _Map_Args :: struct {
 	has_sql_format:       bool,
 	timeout_ms:           i32,
 	has_timeout_ms:       bool,
+	hotspots_sort:        mimir_map.Hotspots_Sort,
+	min_cognitive:        int,
+	has_min_cognitive:    bool,
+	include_tests:        bool,
 }
 
 // Handle `mimir map [subcommand] [args] [flags]`.
@@ -250,6 +268,9 @@ _cmd_map :: proc(
 			sub_args = args[1:]
 		case "show":
 			subcmd = .Show
+			sub_args = args[1:]
+		case "hotspots":
+			subcmd = .Hotspots
 			sub_args = args[1:]
 		case "sql":
 			subcmd = .Sql
@@ -345,7 +366,7 @@ _cmd_map :: proc(
 	}
 
 	switch parsed.subcmd {
-	case .Overview, .Outline:
+	case .Overview, .Outline, .Hotspots:
 		if parsed.has_positional {
 			rel, escaped, ok := _normalize_path_within_root(parsed.positional, start_dir, cfg.project_root, allocator)
 			if !ok {
@@ -474,6 +495,17 @@ _cmd_map :: proc(
 			with_callers = parsed.with_callers,
 			budget       = parsed.budget,
 			format       = out_fmt,
+		}, allocator)
+	case .Hotspots:
+		map_err = mimir_map.run_hotspots(buf_w, map_opts, mimir_map.Hotspots_Options{
+			path              = norm_pos,
+			lang              = parsed.lang,
+			sort              = parsed.hotspots_sort,
+			min_cognitive     = parsed.min_cognitive,
+			has_min_cognitive = parsed.has_min_cognitive,
+			include_tests     = parsed.include_tests,
+			limit             = parsed.limit,
+			format            = out_fmt,
 		}, allocator)
 	case .Sql:
 		sql_fmt := mimir_map.Output_Format.Compact
@@ -813,6 +845,64 @@ _parse_map_args :: proc(
 					out.has_budget = true
 					continue
 				}
+			case .Hotspots:
+				if arg == "--include-tests" {
+					out.include_tests = true
+					continue
+				}
+				if val, matched, ok := _parse_flag_value(args, &i, "--sort"); matched {
+					if !ok {
+						_write_err_line(io_ctx.stderr, "error: '--sort' requires risk, cognitive, cyclomatic, nesting, or lines")
+						return {}, false, .Usage_Or_Config
+					}
+					switch val {
+					case "risk":
+						out.hotspots_sort = .Risk
+					case "cognitive":
+						out.hotspots_sort = .Cognitive
+					case "cyclomatic":
+						out.hotspots_sort = .Cyclomatic
+					case "nesting":
+						out.hotspots_sort = .Nesting
+					case "lines":
+						out.hotspots_sort = .Lines
+					case:
+						_write_err_line(io_ctx.stderr, "error: invalid '--sort' value '", val, "' (expected risk, cognitive, cyclomatic, nesting, or lines)")
+						return {}, false, .Usage_Or_Config
+					}
+					continue
+				}
+				if val, matched, ok := _parse_flag_value(args, &i, "--min-cognitive"); matched {
+					if !ok {
+						_write_err_line(io_ctx.stderr, "error: '--min-cognitive' requires an integer >= 0")
+						return {}, false, .Usage_Or_Config
+					}
+					n, p_ok := strconv.parse_int(val, 10)
+					if !p_ok || n < 0 || n > 1_000_000 {
+						_write_err_line(io_ctx.stderr, "error: invalid '--min-cognitive' value '", val, "' (expected integer 0..1000000)")
+						return {}, false, .Usage_Or_Config
+					}
+					out.min_cognitive = n
+					out.has_min_cognitive = true
+					continue
+				}
+				if val, matched, ok := _parse_flag_value(args, &i, "--lang"); matched {
+					if !ok {
+						_write_err_line(io_ctx.stderr, "error: '--lang' requires a valid language name")
+						return {}, false, .Usage_Or_Config
+					}
+					if !_is_valid_map_lang(val) {
+						_write_err_line(
+							io_ctx.stderr,
+							"error: invalid '--lang' value '",
+							val,
+							"' (valid: js, mjs, cjs, jsx, ts, mts, cts, tsx, d.ts, svelte, astro, css, html, json, jsonc, yaml, xml, md, toml)",
+						)
+						return {}, false, .Usage_Or_Config
+					}
+					out.lang = val
+					continue
+				}
 			case .Sql:
 				if val, matched, ok := _parse_flag_value(args, &i, "--format"); matched {
 					if !ok {
@@ -915,7 +1005,7 @@ _parse_map_args :: proc(
 			_write_err_line(io_ctx.stderr, "error: 'map sql' requires \"<SELECT ...>\"; run 'mimir map sql --help'")
 			return {}, false, .Usage_Or_Config
 		}
-	case .Overview, .Status, .Rebuild:
+	case .Overview, .Hotspots, .Status, .Rebuild:
 	}
 
 	return out, false, .Ok
@@ -938,6 +1028,8 @@ _map_subcmd_label :: proc "contextless" (s: _Map_Subcmd) -> string {
 		return "map impact"
 	case .Show:
 		return "map show"
+	case .Hotspots:
+		return "map hotspots"
 	case .Sql:
 		return "map sql"
 	case .Status:

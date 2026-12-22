@@ -16,6 +16,7 @@ import lint_core "mimir_lint:core"
 // Configuration for JS/TS/JSX/TSX linting.
 JS_Lint_Options :: struct {
 	rules:                  ^lint_core.Rule_Config, // nil -> strict defaults from lint_core.ALL_RULES
+	complexity:             Complexity_Thresholds,  // zero fields default to {15, 25, 4, 6}
 	extra_globals:          []string,               // e.g., Astro, Svelte runes, define:vars names
 	template_used_names:    []string,               // top-level bindings referenced by host templates
 	template_mutated_names: []string,               // top-level/module bindings mutated by host templates (e.g. Svelte bind:*, event handlers)
@@ -188,6 +189,9 @@ lint_program :: proc(
 	// Single-pass AST walk running all AST-based rules and recording exempt symbols.
 	_visit_program(&l, prog)
 
+	// Complexity pass (`complexity/max-cognitive`, `complexity/max-nesting`) — zero overhead when disabled.
+	_check_complexity(&l)
+
 	// Semantic post-pass for `no-unused-vars`.
 	if (.No_Unused_Vars in l.enabled) && l.sem != nil && !l.is_dts {
 		_check_unused_vars(&l)
@@ -285,7 +289,7 @@ lint_source :: proc(
 // Internal Linter State & Rule Mask
 // =============================================================================
 
-// Dense bit_set covering all 53 JS/TS/JSX/TSX (+ Svelte/Astro-in-JS) rules for O(1) per-node dispatch.
+// Dense bit_set covering all 55 JS/TS/JSX/TSX (+ Svelte/Astro-in-JS) rules for O(1) per-node dispatch.
 @(private = "package")
 _JS_Rule :: enum u8 {
 	// Correctness (18)
@@ -338,6 +342,9 @@ _JS_Rule :: enum u8 {
 	Perf_No_Regex_In_Loop,
 	Perf_No_Delete,
 	Perf_No_Sync_Fs_In_Async,
+	// Complexity (2)
+	Complexity_Max_Cognitive,
+	Complexity_Max_Nesting,
 	// Svelte-in-JS (3)
 	Svelte_No_Legacy_Context,
 	Svelte_No_Document_Query,
@@ -401,7 +408,9 @@ _JS_RULE_TO_CORE := [_JS_Rule]lint_core.Rule_Id{
 	.Perf_No_Accumulating_Spread       = .Perf_No_Accumulating_Spread,
 	.Perf_No_Regex_In_Loop             = .Perf_No_Regex_In_Loop,
 	.Perf_No_Delete                    = .Perf_No_Delete,
-	.Perf_No_Sync_Fs_In_Async          = .Perf_No_Sync_Fs_In_Async,
+	.Perf_No_Sync_Fs_In_Async             = .Perf_No_Sync_Fs_In_Async,
+	.Complexity_Max_Cognitive             = .Complexity_Max_Cognitive,
+	.Complexity_Max_Nesting               = .Complexity_Max_Nesting,
 	.Svelte_No_Legacy_Context             = .Svelte_No_Legacy_Context,
 	.Svelte_No_Document_Query             = .Svelte_No_Document_Query,
 	.Svelte_No_Legacy_Slots               = .Svelte_No_Legacy_Slots,
@@ -806,6 +815,38 @@ _emit_diag :: #force_no_inline proc(
 		}
 	}
 
+	_push_diag(l, d)
+}
+
+// Emit a lint diagnostic with an explicit diag.Severity (used by 2-tier complexity rules).
+@(private = "package", cold)
+_emit_diag_with_severity :: #force_no_inline proc(
+	l: ^_Linter,
+	rule_id: lint_core.Rule_Id,
+	sev: diag.Severity,
+	node_span: sp.Span,
+	expected: string = "",
+	found: string = "",
+	hint: string = "",
+) {
+	if l.stopped || !sp.is_valid(node_span) {
+		return
+	}
+	shifted, shift_ok := sp.shift(node_span, l.emit_base)
+	if !shift_ok {
+		return
+	}
+	meta := lint_core.ALL_RULES[rule_id]
+	d := diag.Diagnostic{
+		span      = shifted,
+		source_id = l.source_id,
+		code      = diag.Diag_Code(meta.code),
+		severity  = sev,
+		tag       = meta.name,
+		expected  = expected,
+		found     = found,
+		hint      = hint,
+	}
 	_push_diag(l, d)
 }
 

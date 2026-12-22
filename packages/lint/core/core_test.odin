@@ -52,7 +52,7 @@ test_registry_invariants_and_roundtrips :: proc(t: ^testing.T) {
 		testing.expect(t, is_valid_rule_pattern(meta.name), "exact rule name must be valid pattern")
 	}
 
-	testing.expect_value(t, count, 97)
+	testing.expect_value(t, count, 99)
 
 	// Negative lookups & boundary checks.
 	_, bad_name := find_rule_by_name("no-such-rule")
@@ -265,12 +265,14 @@ test_write_rule_list :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(out, "X14607 | astro/no-set-html-directive | web | error | none |"))
 	testing.expect(t, strings.contains(out, "X14608 | astro/no-conflict-set-directives | web | error | none |"))
 	testing.expect(t, strings.contains(out, "X17008 | unused/unresolved-imports | unused | error | none |"))
+	testing.expect(t, strings.contains(out, "X13501 | complexity/max-cognitive | js | warn | none |"))
+	testing.expect(t, strings.contains(out, "X13502 | complexity/max-nesting | js | warn | none |"))
 	testing.expect(t, strings.contains(out, "X17501 | arch/no-cycles | arch | error | none |"))
 	testing.expect(t, strings.contains(out, "X17502 | arch/no-boundary-violation | arch | error | none |"))
 
-	// Header + 97 rule lines = 98 lines.
+	// Header + 99 rule lines = 100 lines.
 	lines := strings.count(out, "\n")
-	testing.expect_value(t, lines, 98)
+	testing.expect_value(t, lines, 100)
 }
 
 // ============================================================================

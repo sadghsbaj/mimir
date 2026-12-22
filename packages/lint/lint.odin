@@ -79,6 +79,7 @@ Plugin_Rule_Overrides :: struct {
 // Per-file lint configuration resolved from [lint] + matching [[overrides]] + CLI flags.
 File_Lint_Options :: struct {
 	rules:              lint_core.Rule_Config,
+	complexity:         config.Lint_Complexity_Config,
 	plugin_rules:       Plugin_Rule_Overrides,
 	ignore_words:       []string,
 	parts:              lint_core.Lint_Domain_Mask,
@@ -172,12 +173,13 @@ _LINT_AUTO_MAX_WORKERS :: 8
 @(private = "file")
 _LINT_FALLBACK_CORES :: 4
 
-// Return strict default File_Lint_Options (all 97 built-in rules at default severity, all parts active).
+// Return strict default File_Lint_Options (all 99 built-in rules at default severity, all parts active).
 @(require_results)
 default_file_lint_options :: proc "contextless" () -> File_Lint_Options {
 	return File_Lint_Options{
-		rules = lint_core.default_rule_config(),
-		parts = lint_core.LINT_PARTS_ALL,
+		rules      = lint_core.default_rule_config(),
+		complexity = config.default_lint_complexity_config(),
+		parts      = lint_core.LINT_PARTS_ALL,
 	}
 }
 
@@ -367,11 +369,13 @@ apply_config_rule_overrides :: proc(
 		if entry.name == "*" {
 			for id in lint_core.Rule_Id {
 				dst.severities[id] = sev
+				dst.explicit_overrides[id] = true
 			}
 			continue
 		}
 		if id, ok := lint_core.find_rule_by_name(entry.name); ok {
 			dst.severities[id] = sev
+			dst.explicit_overrides[id] = true
 			continue
 		}
 		if len(entry.name) >= 2 && entry.name[len(entry.name) - 1] == '*' && entry.name[len(entry.name) - 2] == '/' {
@@ -379,6 +383,7 @@ apply_config_rule_overrides :: proc(
 			for id in lint_core.Rule_Id {
 				if strings.has_prefix(lint_core.ALL_RULES[id].name, prefix) {
 					dst.severities[id] = sev
+					dst.explicit_overrides[id] = true
 				}
 			}
 		}
@@ -450,6 +455,7 @@ resolve_file_options :: proc(
 
 	wae := cfg.lint.warnings_as_errors if (cfg != nil && cfg.has_lint) else false
 	ignore_words := cfg.lint.ignore_words if (cfg != nil && cfg.has_lint) else nil
+	comp := cfg.lint.complexity if (cfg != nil && cfg.has_lint && cfg.lint.complexity.cognitive_warn > 0) else config.default_lint_complexity_config()
 
 	if cfg != nil && len(cfg.overrides) > 0 && len(rel_path) > 0 {
 		for ov in cfg.overrides {
@@ -476,6 +482,21 @@ resolve_file_options :: proc(
 			if ov.lint.has_warnings_as_errors {
 				wae = ov.lint.warnings_as_errors
 			}
+			if ov.lint.has_complexity {
+				c := ov.lint.complexity
+				if c.has_cognitive_warn {
+					comp.cognitive_warn = c.cognitive_warn
+				}
+				if c.has_cognitive_error {
+					comp.cognitive_error = c.cognitive_error
+				}
+				if c.has_nesting_warn {
+					comp.nesting_warn = c.nesting_warn
+				}
+				if c.has_nesting_error {
+					comp.nesting_error = c.nesting_error
+				}
+			}
 			if len(ov.lint.rules) > 0 {
 				apply_config_rule_overrides(&rules, ov.lint.rules)
 				_append_plugin_rule_overrides(&plugin_rules, ov.lint.rules)
@@ -483,11 +504,20 @@ resolve_file_options :: proc(
 		}
 	}
 
+	// Defensive clamp for layered partial overrides so warn <= error always holds.
+	if comp.cognitive_error < comp.cognitive_warn {
+		comp.cognitive_error = comp.cognitive_warn
+	}
+	if comp.nesting_error < comp.nesting_warn {
+		comp.nesting_error = comp.nesting_warn
+	}
+
 	// CLI flags (--only / --no-*) always restrict active parts.
 	parts &= cli_parts
 
 	return File_Lint_Options{
 		rules              = rules,
+		complexity         = comp,
 		plugin_rules       = plugin_rules,
 		ignore_words       = ignore_words,
 		parts              = parts,
@@ -582,6 +612,13 @@ _lint_file_source_with_arena :: proc(
 
 	plugin_tokens: []lint_plugin.Mimir_Plugin_Token
 
+	js_complexity := lint_js.Complexity_Thresholds{
+		cognitive_warn  = opts.complexity.cognitive_warn,
+		cognitive_error = opts.complexity.cognitive_error,
+		nesting_warn    = opts.complexity.nesting_warn,
+		nesting_error   = opts.complexity.nesting_error,
+	}
+
 	switch dialect {
 	case .Unknown:
 		return 0
@@ -601,9 +638,10 @@ _lint_file_source_with_arena :: proc(
 
 		if run_rules && parse_res.program != nil {
 			js_opts := lint_js.JS_Lint_Options{
-				rules  = &rules_local,
-				is_ts  = dialect == .TS || dialect == .TSX,
-				is_jsx = dialect == .JSX || dialect == .TSX,
+				rules      = &rules_local,
+				complexity = js_complexity,
+				is_ts      = dialect == .TS || dialect == .TSX,
+				is_jsx     = dialect == .JSX || dialect == .TSX,
 			}
 			if _is_svelte_module_path(file_path) {
 				js_opts.extra_globals = SVELTE_EXTRA_GLOBALS[:]
@@ -629,7 +667,7 @@ _lint_file_source_with_arena :: proc(
 			// Lint embedded instance, module, and any extra <script> blocks using the already-parsed ASTs.
 			// Note: svelte.parse parses scripts via parser.parse_section, so AST node spans are ALREADY
 			// in host coordinates (prog.source_desc.base_offset == body_span.start) -> pass base_offset = 0.
-			_lint_svelte_scripts(parse_res.doc, src, &sf, &rules_local, &work_bag, work_arena, alloc)
+			_lint_svelte_scripts(parse_res.doc, src, &sf, &rules_local, js_complexity, &work_bag, work_arena, alloc)
 		}
 
 	case .Astro:
@@ -649,6 +687,7 @@ _lint_file_source_with_arena :: proc(
 					&sf,
 					lint_js.JS_Lint_Options{
 						rules                = &rules_local,
+						complexity           = js_complexity,
 						extra_globals        = ASTRO_FRONTMATTER_GLOBALS[:],
 						base_offset          = 0,
 						is_embedded          = true,
@@ -680,6 +719,7 @@ _lint_file_source_with_arena :: proc(
 					&sf,
 					lint_js.JS_Lint_Options{
 						rules         = &rules_local,
+						complexity    = js_complexity,
 						extra_globals = dv_globals,
 						base_offset   = 0,
 						is_embedded   = is_classic_inline,
@@ -2189,6 +2229,7 @@ _lint_svelte_scripts :: proc(
 	host_src: string,
 	sf: ^source.Source_File,
 	rules: ^lint_core.Rule_Config,
+	js_complexity: lint_js.Complexity_Thresholds,
 	bag: ^diag.Diag_Bag,
 	work_arena: ^arena.Arena,
 	alloc: mem.Allocator,
@@ -2245,6 +2286,7 @@ _lint_svelte_scripts :: proc(
 				host_src,
 				sf,
 				rules,
+				js_complexity,
 				bag,
 				work_arena,
 				alloc,
@@ -2259,6 +2301,7 @@ _lint_svelte_scripts :: proc(
 				host_src,
 				sf,
 				rules,
+				js_complexity,
 				bag,
 				work_arena,
 				alloc,
@@ -2269,16 +2312,16 @@ _lint_svelte_scripts :: proc(
 				scope_end              = hook_state.inst_scope,
 			)
 		} else {
-			_lint_svelte_script_block(inst_blk, host_src, sf, rules, bag, work_arena, alloc, template_mutated_names = mutated_names)
-			_lint_svelte_script_block(mod_blk, host_src, sf, rules, bag, work_arena, alloc, template_mutated_names = mutated_names)
+			_lint_svelte_script_block(inst_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_mutated_names = mutated_names)
+			_lint_svelte_script_block(mod_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_mutated_names = mutated_names)
 		}
 	} else {
-		_lint_svelte_script_block(inst_blk, host_src, sf, rules, bag, work_arena, alloc, template_mutated_names = mutated_names)
-		_lint_svelte_script_block(mod_blk, host_src, sf, rules, bag, work_arena, alloc, template_mutated_names = mutated_names)
+		_lint_svelte_script_block(inst_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_mutated_names = mutated_names)
+		_lint_svelte_script_block(mod_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_mutated_names = mutated_names)
 	}
 
 	for extra in doc.extra_scripts {
-		_lint_svelte_script_block(extra, host_src, sf, rules, bag, work_arena, alloc, template_mutated_names = mutated_names)
+		_lint_svelte_script_block(extra, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_mutated_names = mutated_names)
 	}
 }
 
@@ -2654,6 +2697,7 @@ _lint_svelte_script_block :: proc(
 	host_src: string,
 	sf: ^source.Source_File,
 	rules: ^lint_core.Rule_Config,
+	js_complexity: lint_js.Complexity_Thresholds,
 	bag: ^diag.Diag_Bag,
 	work_arena: ^arena.Arena,
 	alloc: mem.Allocator,
@@ -2675,6 +2719,7 @@ _lint_svelte_script_block :: proc(
 		sf,
 		lint_js.JS_Lint_Options{
 			rules                  = rules,
+			complexity             = js_complexity,
 			extra_globals          = eff_globals,
 			template_mutated_names = template_mutated_names,
 			base_offset            = 0,

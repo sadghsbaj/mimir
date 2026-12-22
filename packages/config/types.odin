@@ -27,6 +27,16 @@ FMT_LINE_WIDTH_MAX   :: 200
 FMT_INDENT_WIDTH_MIN :: 1
 FMT_INDENT_WIDTH_MAX :: 8
 
+// Complexity lint defaults and numeric bounds ([lint.complexity]).
+DEFAULT_LINT_COMPLEXITY_COGNITIVE_WARN  :: 15
+DEFAULT_LINT_COMPLEXITY_COGNITIVE_ERROR :: 25
+MIN_LINT_COMPLEXITY_COGNITIVE           :: 1
+MAX_LINT_COMPLEXITY_COGNITIVE           :: 1000
+DEFAULT_LINT_COMPLEXITY_NESTING_WARN    :: 4
+DEFAULT_LINT_COMPLEXITY_NESTING_ERROR   :: 6
+MIN_LINT_COMPLEXITY_NESTING             :: 1
+MAX_LINT_COMPLEXITY_NESTING             :: 100
+
 // Map index configuration defaults and numeric bounds.
 DEFAULT_MAP_MAX_FILE_SIZE :: i64(4 * 1024 * 1024) // 4 MiB
 MIN_MAP_MAX_FILE_SIZE     :: i64(1024)
@@ -293,12 +303,46 @@ Lint_Rule_Override :: struct {
 	severity:   Lint_Rule_Severity,
 }
 
+// Optional [lint.complexity] two-tier threshold configuration.
+Lint_Complexity_Config :: struct {
+	cognitive_warn:  int,
+	cognitive_error: int,
+	nesting_warn:    int,
+	nesting_error:   int,
+}
+
+// Return canonical zero-allocation defaults for [lint.complexity].
+@(require_results)
+default_lint_complexity_config :: proc "contextless" () -> Lint_Complexity_Config {
+	return Lint_Complexity_Config{
+		cognitive_warn  = DEFAULT_LINT_COMPLEXITY_COGNITIVE_WARN,
+		cognitive_error = DEFAULT_LINT_COMPLEXITY_COGNITIVE_ERROR,
+		nesting_warn    = DEFAULT_LINT_COMPLEXITY_NESTING_WARN,
+		nesting_error   = DEFAULT_LINT_COMPLEXITY_NESTING_ERROR,
+	}
+}
+
+// Per-file partial overrides for [lint.complexity] inside [[overrides]].
+Lint_Complexity_Override :: struct {
+	cognitive_warn:      int,
+	cognitive_error:     int,
+	nesting_warn:        int,
+	nesting_error:       int,
+	has_cognitive_warn:  bool,
+	has_cognitive_error: bool,
+	has_nesting_warn:    bool,
+	has_nesting_error:   bool,
+	table_span:          sp.Span,
+}
+
 // Optional [lint] configuration section (opt-in per project).
 Lint_Config :: struct {
 	entry_points:       []string,
 	ignore_words:       []string,
 	plugins:            []string,
 	rules:              []Lint_Rule_Override,
+	complexity:         Lint_Complexity_Config,
+	has_complexity:     bool,
 	type_aware:         bool,
 	typos:              bool,
 	unused:             bool,
@@ -308,6 +352,8 @@ Lint_Config :: struct {
 // Per-file partial overrides for [lint] fields inside [[overrides]].
 Lint_Override :: struct {
 	rules:                  []Lint_Rule_Override,
+	complexity:             Lint_Complexity_Override,
+	has_complexity:         bool,
 	has_type_aware:         bool,
 	type_aware:             bool,
 	has_typos:              bool,

@@ -5,6 +5,7 @@ import "core:slice"
 import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
+import "mimir:complexity"
 import "mimir:diag"
 import "mimir:parser"
 import "mimir:semantic"
@@ -773,6 +774,22 @@ _extract_export_all_edge :: proc(ctx: ^_JS_Prog_Ctx, decl: ^ast.Export_All_Decla
 	}
 }
 
+@(private = "file", require_results)
+_callable_expr_metrics :: proc "contextless" (
+	e: ast.Expr,
+	self_name: string,
+	is_method: bool = false,
+) -> complexity.Function_Metrics {
+	u := complexity.unwrap_expr(e)
+	#partial switch n in u {
+	case ^ast.Arrow_Function_Expr:
+		return complexity.compute_arrow_metrics(n, self_name)
+	case ^ast.Function_Node:
+		return complexity.compute_function_metrics(n, self_name, is_method)
+	}
+	return {}
+}
+
 @(private = "file")
 _extract_export_default_symbol :: proc(ctx: ^_JS_Prog_Ctx, decl: ^ast.Export_Default_Declaration) {
 	if decl == nil || ctx.is_svelte_instance {
@@ -795,24 +812,30 @@ _extract_export_default_symbol :: proc(ctx: ^_JS_Prog_Ctx, decl: ^ast.Export_Def
 		doc := _extract_leading_doc(ctx, rawptr(decl), decl.span.start)
 		sig := _extract_signature(ctx.st.scratch, ctx.st.sf, decl.span, false)
 		name := "default"
+		is_call := _expr_is_callable(d)
+		cm := _callable_expr_metrics(d, "", false) if is_call else complexity.Function_Metrics{}
 		sym_idx := _emit_default_symbol(ctx.st, ctx.region, Extracted_Symbol{
-			name        = name,
-			qualname    = name,
-			kind        = .Function if _expr_is_callable(d) else .Const,
-			visibility  = .Default_Export,
-			ns          = .Value,
-			export_name = "default",
-			has_export  = true,
-			is_default  = true,
-			parent_idx  = INDEX_NONE,
-			start_line  = sl,
-			start_col   = sc,
-			end_line    = el,
-			end_col     = ec,
-			byte_start  = decl.span.start,
-			byte_end    = decl.span.end,
-			signature   = sig,
-			doc         = doc,
+			name                  = name,
+			qualname              = name,
+			kind                  = .Function if is_call else .Const,
+			visibility            = .Default_Export,
+			ns                    = .Value,
+			export_name           = "default",
+			has_export            = true,
+			is_default            = true,
+			parent_idx            = INDEX_NONE,
+			start_line            = sl,
+			start_col             = sc,
+			end_line              = el,
+			end_col               = ec,
+			byte_start            = decl.span.start,
+			byte_end              = decl.span.end,
+			cognitive_complexity  = cm.cognitive,
+			cyclomatic_complexity = cm.cyclomatic,
+			max_nesting           = cm.max_nesting,
+			param_count           = cm.param_count,
+			signature             = sig,
+			doc                   = doc,
 		})
 		ctx.node_to_sym_idx[rawptr(decl)] = sym_idx
 		// If `export default () => { ... }` or `export default function() {}`, descend into body for nested callables.
@@ -854,25 +877,32 @@ _extract_function_symbol :: proc(
 		has_exp = true
 	}
 
+	fn_self := fn.name.name if fn.name != nil else ""
+	cm := complexity.compute_function_metrics(fn, fn_self, false)
+
 	sym := Extracted_Symbol{
-		name        = name,
-		qualname    = qual,
-		kind        = .Function,
-		visibility  = vis,
-		ns          = .Type if (export_is_type || fn.kind == .TS_Declare_Function) else .Value,
-		export_name = exp_name,
-		has_export  = has_exp,
-		is_async    = .Async in fn.flags,
-		is_default  = is_default,
-		parent_idx  = parent_idx,
-		start_line  = sl,
-		start_col   = sc,
-		end_line    = el,
-		end_col     = ec,
-		byte_start  = fn.span.start,
-		byte_end    = fn.span.end,
-		signature   = sig,
-		doc         = doc,
+		name                  = name,
+		qualname              = qual,
+		kind                  = .Function,
+		visibility            = vis,
+		ns                    = .Type if (export_is_type || fn.kind == .TS_Declare_Function) else .Value,
+		export_name           = exp_name,
+		has_export            = has_exp,
+		is_async              = .Async in fn.flags,
+		is_default            = is_default,
+		parent_idx            = parent_idx,
+		start_line            = sl,
+		start_col             = sc,
+		end_line              = el,
+		end_col               = ec,
+		byte_start            = fn.span.start,
+		byte_end              = fn.span.end,
+		cognitive_complexity  = cm.cognitive,
+		cyclomatic_complexity = cm.cyclomatic,
+		max_nesting           = cm.max_nesting,
+		param_count           = cm.param_count,
+		signature             = sig,
+		doc                   = doc,
 	}
 
 	idx: u32
@@ -1004,23 +1034,28 @@ _extract_class_symbol :: proc(
 			mdoc := _extract_leading_doc(ctx, rawptr(m), m.span.start)
 			msig := _extract_header_before_brace(ctx.st.scratch, ctx.st.sf, m.span)
 			m_async := m.value != nil && (.Async in m.value.flags)
+			mcm := complexity.compute_function_metrics(m.value, raw_mname if len(raw_mname) > 0 else mname, true)
 
 			m_idx := _emit_symbol(ctx.st, ctx.region, ns_tag, cls_chain, mname, mqual, Extracted_Symbol{
-				name       = mname,
-				qualname   = mqual,
-				kind       = mkind,
-				visibility = .Internal,
-				ns         = .Value,
-				parent_idx = cls_idx,
-				is_async   = m_async,
-				start_line = msl,
-				start_col  = msc,
-				end_line   = mel,
-				end_col    = mec,
-				byte_start = m.span.start,
-				byte_end   = m.span.end,
-				signature  = msig,
-				doc        = mdoc,
+				name                  = mname,
+				qualname              = mqual,
+				kind                  = mkind,
+				visibility            = .Internal,
+				ns                    = .Value,
+				parent_idx            = cls_idx,
+				is_async              = m_async,
+				start_line            = msl,
+				start_col             = msc,
+				end_line              = mel,
+				end_col               = mec,
+				byte_start            = m.span.start,
+				byte_end              = m.span.end,
+				cognitive_complexity  = mcm.cognitive,
+				cyclomatic_complexity = mcm.cyclomatic,
+				max_nesting           = mcm.max_nesting,
+				param_count           = mcm.param_count,
+				signature             = msig,
+				doc                   = mdoc,
 			})
 			if len(raw_mname) > 0 {
 				_register_class_member(ctx, cls_idx, raw_mname, m_idx)
@@ -1049,21 +1084,26 @@ _extract_class_symbol :: proc(
 			pdoc := _extract_leading_doc(ctx, rawptr(m), m.span.start)
 			psig := _extract_signature(ctx.st.scratch, ctx.st.sf, m.span, false)
 			p_is_fn := _expr_is_callable(m.value)
+			pcm := _callable_expr_metrics(m.value, pname, true) if p_is_fn else complexity.Function_Metrics{}
 			p_idx := _emit_symbol(ctx.st, ctx.region, "method" if p_is_fn else "prop", cls_chain, pname, pqual, Extracted_Symbol{
-				name       = pname,
-				qualname   = pqual,
-				kind       = .Method if p_is_fn else .Property,
-				visibility = .Internal,
-				ns         = .Value,
-				parent_idx = cls_idx,
-				start_line = psl,
-				start_col  = psc,
-				end_line   = pel,
-				end_col    = pec,
-				byte_start = m.span.start,
-				byte_end   = m.span.end,
-				signature  = psig,
-				doc        = pdoc,
+				name                  = pname,
+				qualname              = pqual,
+				kind                  = .Method if p_is_fn else .Property,
+				visibility            = .Internal,
+				ns                    = .Value,
+				parent_idx            = cls_idx,
+				start_line            = psl,
+				start_col             = psc,
+				end_line              = pel,
+				end_col               = pec,
+				byte_start            = m.span.start,
+				byte_end              = m.span.end,
+				cognitive_complexity  = pcm.cognitive,
+				cyclomatic_complexity = pcm.cyclomatic,
+				max_nesting           = pcm.max_nesting,
+				param_count           = pcm.param_count,
+				signature             = psig,
+				doc                   = pdoc,
 			})
 			_register_class_member(ctx, cls_idx, pname, p_idx)
 			_extract_callable_init_body(ctx, p_idx, pname, m.value)
@@ -1190,24 +1230,30 @@ _emit_var_binding_symbol :: proc(
 		has_exp = true
 	}
 
+	vcm := _callable_expr_metrics(init, name, false) if (is_callable && !is_svelte_prop) else complexity.Function_Metrics{}
+
 	idx := _emit_symbol(ctx.st, ctx.region, ns_tag, parent_chain, name, qual, Extracted_Symbol{
-		name        = name,
-		qualname    = qual,
-		kind        = kind,
-		visibility  = vis,
-		ns          = .Type if export_is_type else .Value,
-		export_name = exp_name,
-		has_export  = has_exp,
-		is_async    = is_async,
-		parent_idx  = parent_idx,
-		start_line  = sl,
-		start_col   = sc,
-		end_line    = el,
-		end_col     = ec,
-		byte_start  = use_span.start,
-		byte_end    = use_span.end,
-		signature   = sig,
-		doc         = doc,
+		name                  = name,
+		qualname              = qual,
+		kind                  = kind,
+		visibility            = vis,
+		ns                    = .Type if export_is_type else .Value,
+		export_name           = exp_name,
+		has_export            = has_exp,
+		is_async              = is_async,
+		parent_idx            = parent_idx,
+		start_line            = sl,
+		start_col             = sc,
+		end_line              = el,
+		end_col               = ec,
+		byte_start            = use_span.start,
+		byte_end              = use_span.end,
+		cognitive_complexity  = vcm.cognitive,
+		cyclomatic_complexity = vcm.cyclomatic,
+		max_nesting           = vcm.max_nesting,
+		param_count           = vcm.param_count,
+		signature             = sig,
+		doc                   = doc,
 	})
 	_register_local_sym(ctx, bi, idx, false)
 	return idx

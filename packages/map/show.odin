@@ -32,18 +32,22 @@ _SHOW_OMITTED_NAMES_CAP :: 8
 
 @(private = "file")
 _Show_Symbol :: struct {
-	id:         i64,
-	file_id:    i64,
-	rel_path:   string,
-	name:       string,
-	qualname:   string,
-	kind:       string,
-	visibility: string,
-	start_line: i64,
-	end_line:   i64,
-	byte_start: i64,
-	byte_end:   i64,
-	signature:  string,
+	id:                    i64,
+	file_id:               i64,
+	rel_path:              string,
+	name:                  string,
+	qualname:              string,
+	kind:                  string,
+	visibility:            string,
+	start_line:            i64,
+	end_line:              i64,
+	byte_start:            i64,
+	byte_end:              i64,
+	signature:             string,
+	cognitive_complexity:  i64,
+	cyclomatic_complexity: i64,
+	max_nesting:           i64,
+	param_count:           i64,
 }
 
 @(private = "file")
@@ -372,7 +376,8 @@ _load_show_symbol :: proc(db: ^sqlite.DB, work: ^arena.Arena, sym_id: i64) -> (_
 	stmt, _, rc := sqlite.prepare(
 		db,
 		`SELECT s.id, s.file_id, f.rel_path, s.name, s.qualname, s.kind, s.visibility,
-		        s.start_line, s.end_line, s.byte_start, s.byte_end, s.signature
+		        s.start_line, s.end_line, s.byte_start, s.byte_end, s.signature,
+		        s.cognitive_complexity, s.cyclomatic_complexity, s.max_nesting, s.param_count
 		FROM symbols s
 		JOIN files f ON f.id = s.file_id
 		WHERE s.id = ?;`,
@@ -386,18 +391,22 @@ _load_show_symbol :: proc(db: ^sqlite.DB, work: ^arena.Arena, sym_id: i64) -> (_
 		return {}, false
 	}
 	return _Show_Symbol{
-		id         = sqlite.column_int64(&stmt, 0),
-		file_id    = sqlite.column_int64(&stmt, 1),
-		rel_path   = _clone_arena_str(work, sqlite.column_text(&stmt, 2)),
-		name       = _clone_arena_str(work, sqlite.column_text(&stmt, 3)),
-		qualname   = _clone_arena_str(work, sqlite.column_text(&stmt, 4)),
-		kind       = _clone_arena_str(work, sqlite.column_text(&stmt, 5)),
-		visibility = _clone_arena_str(work, sqlite.column_text(&stmt, 6)),
-		start_line = sqlite.column_int64(&stmt, 7),
-		end_line   = sqlite.column_int64(&stmt, 8),
-		byte_start = sqlite.column_int64(&stmt, 9),
-		byte_end   = sqlite.column_int64(&stmt, 10),
-		signature  = _clone_arena_str(work, sqlite.column_text(&stmt, 11)),
+		id                    = sqlite.column_int64(&stmt, 0),
+		file_id               = sqlite.column_int64(&stmt, 1),
+		rel_path              = _clone_arena_str(work, sqlite.column_text(&stmt, 2)),
+		name                  = _clone_arena_str(work, sqlite.column_text(&stmt, 3)),
+		qualname              = _clone_arena_str(work, sqlite.column_text(&stmt, 4)),
+		kind                  = _clone_arena_str(work, sqlite.column_text(&stmt, 5)),
+		visibility            = _clone_arena_str(work, sqlite.column_text(&stmt, 6)),
+		start_line            = sqlite.column_int64(&stmt, 7),
+		end_line              = sqlite.column_int64(&stmt, 8),
+		byte_start            = sqlite.column_int64(&stmt, 9),
+		byte_end              = sqlite.column_int64(&stmt, 10),
+		signature             = _clone_arena_str(work, sqlite.column_text(&stmt, 11)),
+		cognitive_complexity  = sqlite.column_int64(&stmt, 12),
+		cyclomatic_complexity = sqlite.column_int64(&stmt, 13),
+		max_nesting           = sqlite.column_int64(&stmt, 14),
+		param_count           = sqlite.column_int64(&stmt, 15),
 	}, true
 }
 
@@ -1055,11 +1064,20 @@ _write_show_compact :: proc(
 	omitted: ^_Omitted_Tracker,
 	caveats: Caveats,
 ) {
-	_ = fmt.wprintf(
-		w,
-		"=== %s:%d-%d [%s %s] %s ===\n",
-		target.rel_path, target_sl, target_el, target.visibility, target.kind, target.qualname,
-	)
+	if target.cyclomatic_complexity > 0 {
+		_ = fmt.wprintf(
+			w,
+			"=== %s:%d-%d [%s %s] %s ===  cog=%d cyc=%d nest=%d params=%d\n",
+			target.rel_path, target_sl, target_el, target.visibility, target.kind, target.qualname,
+			target.cognitive_complexity, target.cyclomatic_complexity, target.max_nesting, target.param_count,
+		)
+	} else {
+		_ = fmt.wprintf(
+			w,
+			"=== %s:%d-%d [%s %s] %s ===\n",
+			target.rel_path, target_sl, target_el, target.visibility, target.kind, target.qualname,
+		)
+	}
 	_write_numbered_code(w, target_code, target_sl, target_el)
 
 	if len(types) > 0 {
@@ -1155,6 +1173,13 @@ _write_show_jsonl :: proc(
 	_ = _write_json_string(w, target.visibility)
 	_ = fmt.wprintf(w, `,"start_line":%d,"end_line":%d,"code":`, target_sl, target_el)
 	_ = _write_json_string(w, target_code)
+	if target.cyclomatic_complexity > 0 {
+		_ = fmt.wprintf(
+			w,
+			`,"cognitive":%d,"cyclomatic":%d,"max_nesting":%d,"params":%d`,
+			target.cognitive_complexity, target.cyclomatic_complexity, target.max_nesting, target.param_count,
+		)
+	}
 	_ = fmt.wprintf(w, `,"est_tokens":%d}` + "\n", target_tokens)
 
 	for &ty in types {

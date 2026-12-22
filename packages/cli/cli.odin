@@ -103,7 +103,7 @@ REGISTERED_COMMANDS := [16]Command_Meta{
 			"  --no-typos       Disable typos/no-misspelling\n" +
 			"  --no-unused      Disable project-wide unused/* (Knip) analysis\n" +
 			"  --no-arch        Disable project-wide arch/* cycle and boundary checks\n" +
-			"  --list-rules     Print all 97 built-in rules and exit 0\n" +
+			"  --list-rules     Print all 99 built-in rules and exit 0\n" +
 			"  --config <path>  Explicit path to mimir.toml\n" +
 			"  --threads <N>    Worker threads (0..256; 0 = auto)\n" +
 			"  --json           Output diagnostics as mimir:diag JSONL\n" +
@@ -131,7 +131,7 @@ REGISTERED_COMMANDS := [16]Command_Meta{
 		id      = .Map,
 		name    = "map",
 		summary = "Query auto-synced codebase symbol, call, and dependency map",
-		usage   = "mimir map [path|outline|find|refs|callers|impact|show|sql|status|rebuild] [args] [flags]",
+		usage   = "mimir map [path|outline|find|refs|callers|impact|show|hotspots|sql|status|rebuild] [args] [flags]",
 		details = "subcommands:\n" +
 			"  [path]              Overview: counts, dirs, entries, hubs, top exports (--depth, --limit, --lang)\n" +
 			"  outline <file|dir>  File/dir symbol outline (--exported, --locals, --kind, --depth, --limit)\n" +
@@ -140,6 +140,7 @@ REGISTERED_COMMANDS := [16]Command_Meta{
 			"  callers <target>    Cycle-safe call graph (--direction in|out, --depth, --include-heuristic, --limit)\n" +
 			"  impact <file|sym>   Reverse dependency blast radius (--depth, --runtime-only, --limit)\n" +
 			"  show <target>       Exact symbol source + optional context (--with-types, --with-callers, --budget)\n" +
+			"  hotspots [path]     Rank complex functions/methods (--sort, --min-cognitive, --lang, --include-tests, --limit)\n" +
 			"  sql \"<SELECT ...>\"  Sandboxed read-only SQL/FTS5 query (--format compact|tsv|json, --limit, --timeout-ms)\n" +
 			"  status              Non-mutating index health & staleness check\n" +
 			"  rebuild             Force atomic full cold rebuild of index\n" +
@@ -269,7 +270,7 @@ REGISTERED_COMMANDS := [16]Command_Meta{
 		name    = "schema",
 		summary = "Print strict mimir.toml schema [section]",
 		usage   = "mimir schema [section]",
-		details = "sections: workspace, check, fmt, lint, map, test, test.mutate, test.fuzz, test.e2e, overrides, boundaries (omit for all)\n" +
+		details = "sections: workspace, check, fmt, lint, lint.complexity, map, test, test.mutate, test.fuzz, test.e2e, overrides, boundaries (omit for all)\n" +
 			"flags:\n" +
 			"  -h, --help  Show help\n",
 	},

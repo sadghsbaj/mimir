@@ -2443,3 +2443,133 @@ test_redteam_autofix_asi_fusion_comments_and_delete :: proc(t: ^testing.T) {
 		)
 	}
 }
+
+@(test)
+test_complexity_rules_two_tier_bdd_and_react :: proc(t: ^testing.T) {
+	// 1. Default 2-tier severity: warn at >= warn_th, auto-escalate to error at >= error_th.
+	{
+		cfg := lint_core.default_rule_config()
+		for id in lint_core.Rule_Id {
+			cfg.severities[id] = .Off
+		}
+		cfg.severities[.Complexity_Max_Cognitive] = .Warning
+		cfg.severities[.Complexity_Max_Nesting] = .Warning
+		// Leave explicit_overrides = false to test 2-tier auto-escalation!
+
+		// cog = 1 + 2 + 3 = 6, max_nesting = 3
+		src := "function medium(a, b, c) { if (a) { if (b) { if (c) { return 1; } } } return 0; }\n"
+
+		// Warn tier (cog=6 in [5, 8), nest=3 in [3, 5))
+		bag_w := _run_lint(t, src, source.descriptor_js(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 5, cognitive_error = 8, nesting_warn = 3, nesting_error = 5},
+		})
+		defer diag.bag_destroy(&bag_w)
+		testing.expect_value(t, _count_code(&bag_w, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE), 1)
+		testing.expect_value(t, _count_code(&bag_w, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING), 1)
+		for d in bag_w.items {
+			testing.expect_value(t, d.severity, diag.Severity.Warning)
+		}
+
+		// Error tier (cog=6 >= 6, nest=3 >= 3)
+		bag_e := _run_lint(t, src, source.descriptor_js(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 3, cognitive_error = 6, nesting_warn = 2, nesting_error = 3},
+		})
+		defer diag.bag_destroy(&bag_e)
+		testing.expect_value(t, _count_code(&bag_e, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE), 1)
+		testing.expect_value(t, _count_code(&bag_e, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_NESTING), 1)
+		for d in bag_e.items {
+			testing.expect_value(t, d.severity, diag.Severity.Error)
+		}
+
+		// Explicit `"warn"` override pins to Warning even when val >= error_th!
+		cfg_pin_warn := cfg
+		lint_core.apply_rule_overrides(&cfg_pin_warn, {{pattern = "complexity/*", severity = .Warning}})
+		bag_pw := _run_lint(t, src, source.descriptor_js(), {
+			rules      = &cfg_pin_warn,
+			complexity = {cognitive_warn = 3, cognitive_error = 6, nesting_warn = 2, nesting_error = 3},
+		})
+		defer diag.bag_destroy(&bag_pw)
+		testing.expect_value(t, len(bag_pw.items), 2)
+		for d in bag_pw.items {
+			testing.expect_value(t, d.severity, diag.Severity.Warning)
+		}
+
+		// Explicit `"error"` override emits Error at >= warn_th!
+		cfg_pin_err := cfg
+		lint_core.apply_rule_overrides(&cfg_pin_err, {{pattern = "complexity/max-cognitive", severity = .Error}})
+		bag_pe := _run_lint(t, src, source.descriptor_js(), {
+			rules      = &cfg_pin_err,
+			complexity = {cognitive_warn = 5, cognitive_error = 99, nesting_warn = 10, nesting_error = 20},
+		})
+		defer diag.bag_destroy(&bag_pe)
+		testing.expect_value(t, _count_code(&bag_pe, lint_core.DIAG_X_LINT_COMPLEXITY_MAX_COGNITIVE), 1)
+		testing.expect_value(t, bag_pe.items[0].severity, diag.Severity.Error)
+
+		// Explicit `"off"` via `"complexity/*"` disables both!
+		cfg_off := cfg
+		lint_core.apply_rule_overrides(&cfg_off, {{pattern = "complexity/*", severity = .Off}})
+		bag_off := _run_lint(t, src, source.descriptor_js(), {
+			rules      = &cfg_off,
+			complexity = {cognitive_warn = 1, cognitive_error = 2, nesting_warn = 1, nesting_error = 2},
+		})
+		defer diag.bag_destroy(&bag_off)
+		testing.expect_value(t, len(bag_off.items), 0)
+	}
+
+	// 2. BDD suite transparent container guard: describe/suite/context + .only/.each must NOT sum sibling `it()` blocks!
+	{
+		cfg := _only_rule_cfg(.Complexity_Max_Cognitive)
+		cfg.severities[.Complexity_Max_Nesting] = .Warning
+		src := `
+			describe("outer", () => {
+				describe.each([1, 2])("inner %i", () => {
+					it("case 1", () => { if (a) { if (b) { return 1; } } });
+					it("case 2", () => { if (c) { if (d) { return 2; } } });
+					it("case 3", () => { if (e) { if (f) { return 3; } } });
+				});
+			});
+		`
+		// Each `it()` has cog=3, max_nesting=2. Without BDD guard, outer describe would have cog>15 and nesting>=4!
+		bag := _run_lint(t, src, source.descriptor_js(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 5, cognitive_error = 10, nesting_warn = 3, nesting_error = 5},
+		})
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+
+	// 3. React component with separate handlers + inline JSX callback: ZERO double-reporting & ZERO React FP!
+	{
+		cfg := _only_rule_cfg(.Complexity_Max_Cognitive)
+		src := `
+			function App(props: { ok: boolean; xs: number[] }) {
+				const onSave = () => {
+					if (props.ok) { if (props.xs.length > 0) { return 1; } }
+					return 0;
+				};
+				function onCancel() {
+					if (props.ok) { if (props.xs.length === 0) { return 1; } }
+					return 0;
+				}
+				return <button onClick={() => { if (props.ok) onSave(); }} />;
+			}
+		`
+		// onSave cog=3, onCancel cog=3, App cog=2 (only inline onClick). None >= 4!
+		bag := _run_lint(t, src, source.descriptor_tsx(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 4, cognitive_error = 8, nesting_warn = 10, nesting_error = 20},
+		})
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, len(bag.items), 0)
+
+		// Lower threshold to 3 -> reports onSave and onCancel once each (2 total), NOT App (cog=2)!
+		bag2 := _run_lint(t, src, source.descriptor_tsx(), {
+			rules      = &cfg,
+			complexity = {cognitive_warn = 3, cognitive_error = 8, nesting_warn = 10, nesting_error = 20},
+		})
+		defer diag.bag_destroy(&bag2)
+		testing.expect_value(t, len(bag2.items), 2)
+	}
+}
