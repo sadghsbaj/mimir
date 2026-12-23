@@ -2415,3 +2415,156 @@ test_scoped_check_resolves_ambient_env_dts :: proc(t: ^testing.T) {
 		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
 	}
 }
+
+// =============================================================================
+// Recursive Type Instantiation, Alias Memoization & Coinductive Relation Guards
+// =============================================================================
+
+@(test)
+test_recursive_plugin_option_and_generic_multi_branch_instantiation :: proc(t: ^testing.T) {
+	// 1. Exact Vite 8 / Rolldown `PluginOption` pattern:
+	//    Non-generic recursive union with 2 recursive Type_Reference branches (`Array<Self>` + `Promise<Self>`)
+	//    instantiated through mapped utility types (`Omit<RolldownOptions, ...>`, `Partial<...>`).
+	//    Previously hung indefinitely (`2^50` calls in `instantiate_type` -> `_instantiate_object_type`).
+	{
+		res := _check_single(`
+			interface Plugin { name: string; enforce?: "pre" | "post"; }
+			type Thenable<T> = T | Promise<T>;
+			type FalsyPlugin = false | null | undefined;
+			type PluginOption = Thenable<Plugin | { name: string } | FalsyPlugin | PluginOption[]>;
+			interface RolldownOptions {
+				input?: string;
+				plugins?: PluginOption;
+				treeshake?: boolean;
+			}
+			interface UserConfig {
+				plugins?: PluginOption[];
+				build?: {
+					rolldownOptions?: Omit<RolldownOptions, "input">;
+					rollupOptions?: Partial<RolldownOptions>;
+				};
+			}
+			declare function defineConfig(config: UserConfig): UserConfig;
+			declare function svelte(): Plugin[];
+
+			const cfg = defineConfig({
+				plugins: [svelte(), false, null, Promise.resolve({ name: "inline" })],
+				build: {
+					rolldownOptions: { plugins: [{ name: "a" }, [svelte()]], treeshake: true },
+				},
+			});
+			void cfg;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Negative check on Vite `PluginOption` pattern: invalid plugin shape is still rejected.
+	{
+		res := _check_single(`
+			interface Plugin { name: string; }
+			type Thenable<T> = T | Promise<T>;
+			type PluginOption = Thenable<Plugin | false | PluginOption[]>;
+			const bad: PluginOption = 123;
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+
+	// 3. Generic multi-branch recursive aliases (`Array<Self>` + `Promise<Self>` + recursive Tuple):
+	//    `could_contain_type_variables` is TRUE here, exercising lazy deferred shell cycle breaking
+	//    and `(type_id, mapper_id)` memoization in `instantiate_type`.
+	{
+		res := _check_single(`
+			type Nested<T> = T | Nested<T>[] | Promise<Nested<T>>;
+			type BinTree<T> = T | [BinTree<T>, BinTree<T>];
+
+			const n1: Nested<number> = [1, [2, Promise.resolve([3, 4])]];
+			const t1: BinTree<string> = ["a", ["b", ["c", "d"]]];
+			void [n1, t1];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 4. Negative check on generic multi-branch recursive alias instantiation.
+	{
+		res := _check_single(`
+			type Nested<T> = T | Nested<T>[] | Promise<Nested<T>>;
+			type BinTree<T> = T | [BinTree<T>, BinTree<T>];
+
+			const badN: Nested<number> = ["wrong"];
+			const badT: BinTree<number> = [1, ["wrong", 2]];
+			void [badN, badT];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 2)
+	}
+}
+
+@(test)
+test_cyclic_mapped_conditional_alias_and_covariant_recursive_relation :: proc(t: ^testing.T) {
+	// 1. Vitest / Chai `VitestAssertion<A, R, T>` pattern:
+	//    Mutually recursive mapped+conditional generic alias traversing cyclic interfaces (`ChainA <-> ChainB <-> ChainC`).
+	//    Exercises `Alias_Inst_Cache`, `active_alias_insts`, and conditional branch beta-reduction.
+	{
+		res := _check_single(`
+			interface ChainA {
+				readonly b: ChainB;
+				readonly c: ChainC;
+				readonly self: ChainA;
+				check(v: number): ChainA;
+			}
+			interface ChainB {
+				readonly c: ChainC;
+				readonly a: ChainA;
+				readonly b: ChainB;
+				equal(v: unknown): void;
+			}
+			interface ChainC {
+				readonly b: ChainB;
+				readonly a: ChainA;
+				include(v: string): void;
+			}
+			interface OutBase<R = void, T = unknown> {
+				toEqual(expected: T): R;
+			}
+			type WrapChain<A, R, T = unknown> = {
+				[K in keyof A]: A[K] extends ChainA
+					? OutBase<R, T>
+					: A[K] extends (...args: any[]) => any
+						? A[K]
+						: WrapChain<A[K], R, T>;
+			} & ((msg: string) => OutBase<R, T>);
+
+			declare function expectVal<T>(v: T): WrapChain<ChainA, void, T> & OutBase<void, T>;
+
+			const r1 = expectVal([1, 2, 3]);
+			r1.toEqual([1, 2, 3]);
+			r1.b.c.b.equal(1);
+			r1.c.b.c.include("hi");
+			r1("ok").toEqual([4]);
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Coinductive relation between two distinct covariant recursive generic references
+	//    (`Promise<Self>` + `Array<Self>`): exercises cycle stack in `_relate_same_target_via_variance`.
+	{
+		res := _check_single(`
+			type NarrowRec = string | NarrowRec[] | Promise<NarrowRec>;
+			type WideRec = string | number | WideRec[] | Promise<WideRec>;
+
+			declare const narrow: NarrowRec;
+			declare const wide: WideRec;
+
+			const ok: WideRec = narrow;
+			const bad: NarrowRec = wide;
+			void [ok, bad];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+}

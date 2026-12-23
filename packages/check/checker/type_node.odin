@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package checker
 
+import "core:mem"
 import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
@@ -494,6 +495,7 @@ _type_from_type_literal :: proc(
 	if err != nil {
 		return ct.TYPE_ERROR
 	}
+	ct.store_object(&c.store, obj_id).decl = binder.Node_Ref{file = file_id, node = n.id}
 	_populate_ts_signatures(c, file_id, obj_id, n.members)
 	return obj_id
 }
@@ -751,6 +753,7 @@ _type_from_function_type :: proc(
 		return ct.TYPE_ERROR
 	}
 	obj := ct.store_object(&c.store, obj_id)
+	obj.decl = binder.Node_Ref{file = file_id, node = n.id}
 	obj.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, c.store.alloc)
 	_, _ = append(&obj.call_sigs, sig_id)
 	return obj_id
@@ -798,6 +801,7 @@ _type_from_constructor_type :: proc(
 		return ct.TYPE_ERROR
 	}
 	obj := ct.store_object(&c.store, obj_id)
+	obj.decl = binder.Node_Ref{file = file_id, node = n.id}
 	obj.construct_sigs = make([dynamic]ct.Sig_Id, 0, 1, c.store.alloc)
 	_, _ = append(&obj.construct_sigs, sig_id)
 	return obj_id
@@ -1234,15 +1238,18 @@ _instantiate_type_alias_ref :: proc(
 		return ct.TYPE_ERROR
 	}
 
-	// Guard against runaway recursive generic alias expansion.
-	if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
-		emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_COMPLEXITY_LIMIT, "instantiation_depth_limit")
-		return ct.TYPE_ERROR
-	}
-	c.instantiation_depth += 1
-	defer c.instantiation_depth -= 1
+	return _instantiate_type_alias_body(c, sym.id, tparams, args, file_id, ref.span)
+}
 
-	body_t := get_declared_type_of_symbol(c, sym.id)
+@(private = "file", require_results)
+_instantiate_type_alias_body :: proc(
+	c: ^Checker,
+	sym_id: binder.Symbol_Id,
+	tparams: []ct.Type_Id,
+	args: []ct.Type_Id,
+	file_id: binder.File_Id,
+	span: sp.Span,
+) -> ct.Type_Id {
 	// Identity instantiation (`Tree<T>` inside `type Tree<T> = ...`): return `body_t` directly!
 	all_identity := len(args) == len(tparams)
 	if all_identity {
@@ -1254,10 +1261,240 @@ _instantiate_type_alias_ref :: proc(
 		}
 	}
 	if all_identity {
-		return body_t
+		return get_declared_type_of_symbol(c, sym_id)
 	}
+
+	// O(1) memoization lookup for `(alias_sym, args)`.
+	if cached, found := _alias_inst_cache_get(&c.alias_inst_cache, sym_id, args); found {
+		return cached
+	}
+
+	// Coinductive cycle guard for recursive generic type aliases (e.g. `VitestAssertion<Chai.Deep, void, T>`).
+	for &entry in c.active_alias_insts {
+		entry_args := entry.args_heap if len(entry.args_heap) > 0 else entry.args_inline[:entry.args_len]
+		if entry.sym == sym_id && _type_slices_equal(entry_args, args) {
+			body_preview := get_declared_type_of_symbol(c, sym_id)
+			bk := ct.store_kind(&c.store, body_preview)
+			if bk == .Object || bk == .Mapped || bk == .Intersection {
+				if entry.dst == ct.TYPE_NONE {
+					shell, s_err := ct.make_object_type(&c.store, {.Anonymous, .Base_Types_Resolved})
+					if s_err != nil {
+						return ct.TYPE_ERROR
+					}
+					entry.dst = shell
+					c.unpopulated_inst_shells += 1
+				}
+				return entry.dst
+			}
+			c.instantiation_limit_hits += 1
+			return ct.TYPE_ANY
+		}
+	}
+
+	// Guard against runaway recursive generic alias expansion.
+	if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
+		c.instantiation_limit_hits += 1
+		emit_diag(c, file_id, span, diag.DIAG_T_TYPE_COMPLEXITY_LIMIT, "instantiation_depth_limit")
+		return ct.TYPE_ERROR
+	}
+
+	hits_before := c.instantiation_limit_hits
+	c.instantiation_depth += 1
+	body_t := get_declared_type_of_symbol(c, sym_id)
+	active_entry := Active_Alias_Inst{
+		sym      = sym_id,
+		dst      = ct.TYPE_NONE,
+		args_len = u32(len(args)),
+	}
+	if len(args) <= len(active_entry.args_inline) {
+		for a, i in args {
+			active_entry.args_inline[i] = a
+		}
+	} else {
+		if hb, h_err := make([]ct.Type_Id, len(args), c.heap_alloc); h_err == nil {
+			copy(hb, args)
+			active_entry.args_heap = hb
+		}
+	}
+	_, _ = append(&c.active_alias_insts, active_entry)
 	mapper, _ := ct.make_array_mapper(&c.store, tparams, args)
-	return instantiate_type(c, body_t, mapper)
+	res := instantiate_type(c, body_t, mapper)
+	popped := pop(&c.active_alias_insts)
+	if popped.args_heap != nil {
+		delete(popped.args_heap, c.heap_alloc)
+	}
+	c.instantiation_depth -= 1
+
+	if popped.dst != ct.TYPE_NONE {
+		_populate_alias_shell_from_type(c, popped.dst, res, 0)
+		c.unpopulated_inst_shells -= 1
+		res = popped.dst
+	}
+
+	if c.instantiation_limit_hits == hits_before &&
+		c.resolving_type_alias_depth == 0 &&
+		len(c.pending_deferred_types) == 0 {
+		_alias_inst_cache_put(&c.alias_inst_cache, c.store.alloc, sym_id, args, res)
+	}
+	return res
+}
+
+@(private = "file")
+_populate_alias_shell_from_type :: proc(
+	c: ^Checker,
+	dst_id: ct.Type_Id,
+	src_id_in: ct.Type_Id,
+	depth: int,
+) {
+	if depth >= 8 || dst_id == ct.TYPE_NONE || src_id_in == ct.TYPE_NONE || src_id_in == dst_id {
+		return
+	}
+	src_id := src_id_in
+	if ct.store_kind(&c.store, src_id) == .Mapped {
+		src_id = resolve_mapped_type(c, src_id)
+	}
+	sk := ct.store_kind(&c.store, src_id)
+	if sk == .Intersection {
+		if inter := ct.store_intersection(&c.store, src_id); inter != nil && len(inter.types) > 0 {
+			m_stack: [8]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				_populate_alias_shell_from_type(c, dst_id, m, depth + 1)
+			}
+		}
+	} else if sk == .Object {
+		ensure_object_members_resolved(c, src_id)
+		if src_obj := ct.store_object(&c.store, src_id); src_obj != nil {
+			props_stack: [16]ct.Prop_Info = ---
+			props_snap, props_heap := _stack_or_heap_copy(src_obj.props[:], props_stack[:], c.heap_alloc)
+			calls_stack: [8]ct.Sig_Id = ---
+			calls_snap, calls_heap := _stack_or_heap_copy(src_obj.call_sigs[:], calls_stack[:], c.heap_alloc)
+			ctors_stack: [8]ct.Sig_Id = ---
+			ctors_snap, ctors_heap := _stack_or_heap_copy(src_obj.construct_sigs[:], ctors_stack[:], c.heap_alloc)
+			idx_stack: [4]ct.Index_Info = ---
+			idx_snap, idx_heap := _stack_or_heap_copy(src_obj.index_infos[:], idx_stack[:], c.heap_alloc)
+			defer {
+				if props_heap {
+					delete(props_snap, c.heap_alloc)
+				}
+				if calls_heap {
+					delete(calls_snap, c.heap_alloc)
+				}
+				if ctors_heap {
+					delete(ctors_snap, c.heap_alloc)
+				}
+				if idx_heap {
+					delete(idx_snap, c.heap_alloc)
+				}
+			}
+
+			for p in props_snap {
+				dst := ct.store_object(&c.store, dst_id)
+				if _, exists := ct.object_find_prop(dst, p.name); !exists {
+					_ = ct.object_add_prop(dst, p, c.store.alloc)
+				}
+			}
+			if len(calls_snap) > 0 {
+				dst := ct.store_object(&c.store, dst_id)
+				if cap(dst.call_sigs) == 0 {
+					dst.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
+				}
+				for s in calls_snap {
+					_, _ = append(&dst.call_sigs, s)
+				}
+			}
+			if len(ctors_snap) > 0 {
+				dst := ct.store_object(&c.store, dst_id)
+				if cap(dst.construct_sigs) == 0 {
+					dst.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
+				}
+				for s in ctors_snap {
+					_, _ = append(&dst.construct_sigs, s)
+				}
+			}
+			if len(idx_snap) > 0 {
+				dst := ct.store_object(&c.store, dst_id)
+				if cap(dst.index_infos) == 0 {
+					dst.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
+				}
+				for ii in idx_snap {
+					_, _ = append(&dst.index_infos, ii)
+				}
+			}
+		}
+	}
+	if depth == 0 {
+		if dh := ct.store_header(&c.store, dst_id); dh != nil {
+			dh.object_flags += {.Members_Resolved}
+			dh.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+		}
+	}
+}
+
+// Beta-reduce conditional branch references to module/namespace-scoped generic type aliases
+// (e.g. `VitestAssertion<A[K], R, T>`): substitute `mapper` directly into the alias type arguments
+// BEFORE calling `_instantiate_type_alias_body` so `Alias_Inst_Cache` and `active_alias_insts`
+// deduplicate and cycle-break on concrete arguments without building deep composite mappers!
+@(private = "package", require_results)
+_try_instantiate_alias_ref_with_mapper :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	ref: ^ast.Ts_Type_Reference,
+	mapper: ct.Mapper_Id,
+) -> (ct.Type_Id, bool) {
+	sym_id, found := _resolve_type_name(c, file_id, ref.id, ast.ts_type_ref_name(ref))
+	if !found || sym_id == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE, false
+	}
+	if resolved, r_ok := _resolve_alias(c, sym_id); r_ok {
+		sym_id = resolved
+	}
+	sym_id = binder.get_canonical_symbol(c.pb, sym_id)
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil || (.Type_Alias not_in sym.flags) {
+		return ct.TYPE_NONE, false
+	}
+	// Only beta-reduce module/namespace/global type aliases that cannot capture outer local type params.
+	if sym.parent != binder.SYMBOL_ID_NONE {
+		psym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym.parent))
+		if psym == nil || (psym.flags & {.Value_Module, .Namespace_Module}) == {} {
+			return ct.TYPE_NONE, false
+		}
+	}
+	decl_node, decl_file := _find_type_alias_decl(c, sym)
+	if decl_node == nil || decl_node.type_parameters == nil || len(decl_node.type_parameters.params) == 0 {
+		return ct.TYPE_NONE, false
+	}
+	if c.resolving_type_alias_depth > 0 &&
+		int(sym.id) < len(c.resolving_declared) && c.resolving_declared[sym.id] {
+		return ct.TYPE_NONE, false
+	}
+
+	tp_stack: [8]ct.Type_Id = ---
+	tparams, tp_heap := _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+	defer if tp_heap {
+		delete(tparams, c.heap_alloc)
+	}
+
+	save_diags := c.diags
+	c.diags = nil
+	args_stack: [8]ct.Type_Id = ---
+	args, args_heap, ok := _resolve_and_check_type_args_buf(c, file_id, ref.span, tparams, ref.type_arguments, args_stack[:])
+	c.diags = save_diags
+	defer if args_heap {
+		delete(args, c.heap_alloc)
+	}
+	if !ok {
+		return ct.TYPE_NONE, false
+	}
+
+	for a, i in args {
+		args[i] = instantiate_type(c, a, mapper)
+	}
+	return _instantiate_type_alias_body(c, sym.id, tparams, args, file_id, ref.span), true
 }
 
 @(private = "file", require_results)
@@ -1773,16 +2010,7 @@ _instantiate_type_alias_with_args :: proc(
 		return ct.TYPE_ERROR
 	}
 
-	if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
-		emit_diag(c, file_id, span, diag.DIAG_T_TYPE_COMPLEXITY_LIMIT, "instantiation_depth_limit")
-		return ct.TYPE_ERROR
-	}
-	c.instantiation_depth += 1
-	defer c.instantiation_depth -= 1
-
-	body_t := get_declared_type_of_symbol(c, sym.id)
-	mapper, _ := ct.make_array_mapper(&c.store, tparams, args)
-	return instantiate_type(c, body_t, mapper)
+	return _instantiate_type_alias_body(c, sym.id, tparams, args, file_id, span)
 }
 
 @(private = "file", require_results)
@@ -2019,6 +2247,270 @@ get_base_constraint_type :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
 }
 
 // =============================================================================
+// Instantiation Memoization Cache (`(Type_Id, Mapper_Id) -> Type_Id`)
+// =============================================================================
+
+@(private = "file")
+INST_MEMO_INIT_CAP :: u32(64)
+
+@(private = "file")
+INST_MEMO_MAX_CAP :: u32(1) << 24
+
+@(private = "package")
+_inst_memo_init :: proc(m: ^Inst_Memo_Cache, allocator: mem.Allocator) {
+	m^ = {}
+	m.alloc = allocator
+}
+
+@(private = "package")
+_inst_memo_destroy :: proc(m: ^Inst_Memo_Cache) {
+	if m == nil {
+		return
+	}
+	if m.entries != nil && m.alloc.procedure != nil {
+		delete(m.entries, m.alloc)
+	}
+	m^ = {}
+}
+
+@(private = "file", require_results)
+_inst_memo_hash :: #force_inline proc "contextless" (type_id: ct.Type_Id, mapper_id: ct.Mapper_Id) -> u32 {
+	return (u32(type_id) * 2654435761) ~ (u32(mapper_id) * 2246822519)
+}
+
+@(private = "file", require_results)
+_inst_memo_get :: #force_inline proc "contextless" (
+	m: ^Inst_Memo_Cache,
+	type_id: ct.Type_Id,
+	mapper_id: ct.Mapper_Id,
+) -> (ct.Type_Id, bool) {
+	if len(m.entries) == 0 {
+		return ct.TYPE_NONE, false
+	}
+	mask := m.mask
+	slot := _inst_memo_hash(type_id, mapper_id) & mask
+	for {
+		e := m.entries[slot]
+		if e.type_id == ct.TYPE_NONE {
+			return ct.TYPE_NONE, false
+		}
+		if e.type_id == type_id && e.mapper_id == mapper_id {
+			return e.result, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file")
+_inst_memo_grow :: proc(m: ^Inst_Memo_Cache) -> bool {
+	new_cap := INST_MEMO_INIT_CAP if len(m.entries) == 0 else u32(len(m.entries)) * 2
+	if new_cap > INST_MEMO_MAX_CAP {
+		return false
+	}
+	new_entries, err := make([]Inst_Memo_Entry, int(new_cap), m.alloc)
+	if err != nil {
+		return false
+	}
+	new_mask := new_cap - 1
+	for e in m.entries {
+		if e.type_id == ct.TYPE_NONE {
+			continue
+		}
+		slot := _inst_memo_hash(e.type_id, e.mapper_id) & new_mask
+		for new_entries[slot].type_id != ct.TYPE_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		new_entries[slot] = e
+	}
+	if m.entries != nil {
+		delete(m.entries, m.alloc)
+	}
+	m.entries = new_entries
+	m.mask = new_mask
+	return true
+}
+
+@(private = "file")
+_inst_memo_put :: proc(
+	m: ^Inst_Memo_Cache,
+	type_id: ct.Type_Id,
+	mapper_id: ct.Mapper_Id,
+	result: ct.Type_Id,
+) {
+	if type_id == ct.TYPE_NONE || mapper_id == ct.MAPPER_ID_NONE || result == ct.TYPE_NONE {
+		return
+	}
+	if len(m.entries) == 0 || (m.count + 1) * 4 >= u32(len(m.entries)) * 3 {
+		if !_inst_memo_grow(m) {
+			return
+		}
+	}
+	mask := m.mask
+	slot := _inst_memo_hash(type_id, mapper_id) & mask
+	for {
+		e := &m.entries[slot]
+		if e.type_id == ct.TYPE_NONE {
+			e^ = Inst_Memo_Entry{
+				type_id   = type_id,
+				mapper_id = mapper_id,
+				result    = result,
+			}
+			m.count += 1
+			return
+		}
+		if e.type_id == type_id && e.mapper_id == mapper_id {
+			e.result = result
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+// =============================================================================
+// Generic Type Alias Instantiation Cache (`(Symbol_Id, []Type_Id) -> Type_Id`)
+// =============================================================================
+
+@(private = "package")
+_alias_inst_cache_init :: proc(m: ^Alias_Inst_Cache, allocator: mem.Allocator) {
+	m^ = {}
+	m.alloc = allocator
+}
+
+@(private = "package")
+_alias_inst_cache_destroy :: proc(m: ^Alias_Inst_Cache) {
+	if m == nil {
+		return
+	}
+	if m.entries != nil && m.alloc.procedure != nil {
+		delete(m.entries, m.alloc)
+	}
+	m^ = {}
+}
+
+@(private = "file", require_results)
+_type_slices_equal :: #force_inline proc "contextless" (a, b: []ct.Type_Id) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i in 0 ..< len(a) {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_alias_inst_hash :: #force_inline proc "contextless" (sym: binder.Symbol_Id, args: []ct.Type_Id) -> u32 {
+	h := u32(sym) * 2654435761
+	for a in args {
+		h = (h ~ u32(a)) * 2246822519
+	}
+	return h
+}
+
+@(private = "file", require_results)
+_alias_inst_cache_get :: proc "contextless" (
+	m: ^Alias_Inst_Cache,
+	sym: binder.Symbol_Id,
+	args: []ct.Type_Id,
+) -> (ct.Type_Id, bool) {
+	if len(m.entries) == 0 || sym == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE, false
+	}
+	h := _alias_inst_hash(sym, args)
+	mask := m.mask
+	slot := h & mask
+	for {
+		e := m.entries[slot]
+		if e.sym == binder.SYMBOL_ID_NONE {
+			return ct.TYPE_NONE, false
+		}
+		if e.hash == h && e.sym == sym && _type_slices_equal(e.args, args) {
+			return e.result, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file")
+_alias_inst_cache_grow :: proc(m: ^Alias_Inst_Cache) -> bool {
+	new_cap := INST_MEMO_INIT_CAP if len(m.entries) == 0 else u32(len(m.entries)) * 2
+	if new_cap > INST_MEMO_MAX_CAP {
+		return false
+	}
+	new_entries, err := make([]Alias_Inst_Entry, int(new_cap), m.alloc)
+	if err != nil {
+		return false
+	}
+	new_mask := new_cap - 1
+	for e in m.entries {
+		if e.sym == binder.SYMBOL_ID_NONE {
+			continue
+		}
+		slot := e.hash & new_mask
+		for new_entries[slot].sym != binder.SYMBOL_ID_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		new_entries[slot] = e
+	}
+	if m.entries != nil {
+		delete(m.entries, m.alloc)
+	}
+	m.entries = new_entries
+	m.mask = new_mask
+	return true
+}
+
+@(private = "file")
+_alias_inst_cache_put :: proc(
+	m: ^Alias_Inst_Cache,
+	arena_alloc: mem.Allocator,
+	sym: binder.Symbol_Id,
+	args: []ct.Type_Id,
+	result: ct.Type_Id,
+) {
+	if sym == binder.SYMBOL_ID_NONE || result == ct.TYPE_NONE {
+		return
+	}
+	if len(m.entries) == 0 || (m.count + 1) * 4 >= u32(len(m.entries)) * 3 {
+		if !_alias_inst_cache_grow(m) {
+			return
+		}
+	}
+	h := _alias_inst_hash(sym, args)
+	mask := m.mask
+	slot := h & mask
+	for {
+		e := &m.entries[slot]
+		if e.sym == binder.SYMBOL_ID_NONE {
+			args_copy: []ct.Type_Id
+			if len(args) > 0 {
+				buf, a_err := make([]ct.Type_Id, len(args), arena_alloc)
+				if a_err != nil {
+					return
+				}
+				copy(buf, args)
+				args_copy = buf
+			}
+			e^ = Alias_Inst_Entry{
+				sym    = sym,
+				hash   = h,
+				result = result,
+				args   = args_copy,
+			}
+			m.count += 1
+			return
+		}
+		if e.hash == h && e.sym == sym && _type_slices_equal(e.args, args) {
+			e.result = result
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+// =============================================================================
 // Generic Type Instantiation (`instantiate_type`, `instantiate_signature`)
 // =============================================================================
 
@@ -2031,34 +2523,77 @@ instantiate_type :: proc(
 	if c == nil || type_id == ct.TYPE_NONE || mapper_id == ct.MAPPER_ID_NONE {
 		return type_id
 	}
-	if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
-		return ct.TYPE_ANY
-	}
 	h := ct.store_header(&c.store, type_id)
 	if h == nil {
 		return type_id
 	}
 
+	kind := h.kind
 	// Fast exit for primitives, literals, unique symbols.
-	#partial switch h.kind {
+	#partial switch kind {
 	case .Intrinsic, .Literal, .Unique_Symbol:
 		return type_id
 	}
 
-	c.instantiation_depth += 1
-	defer c.instantiation_depth -= 1
-
-	switch h.kind {
-	case .Intrinsic, .Literal, .Unique_Symbol:
+	// O(1) cached fast exit when `type_id` contains NO free type variables.
+	// (Exception: `.Substitution` with `is_no_infer` must still unwrap `NoInfer<T>` -> `T`.)
+	if kind != .Substitution && !could_contain_type_variables(c, type_id) {
 		return type_id
+	}
+
+	// O(1) memoization lookup for `(type_id, mapper_id)`.
+	if cached, ok := _inst_memo_get(&c.inst_memo, type_id, mapper_id); ok {
+		return cached
+	}
+
+	if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
+		c.instantiation_limit_hits += 1
+		return ct.TYPE_ANY
+	}
+	if !_bump_instantiation_budget(c) {
+		c.instantiation_limit_hits += 1
+		return ct.TYPE_ERROR
+	}
+
+	hits_before := c.instantiation_limit_hits
+	c.instantiation_depth += 1
+	res, hit_cycle := _instantiate_type_body(c, type_id, kind, mapper_id)
+	c.instantiation_depth -= 1
+
+	can_cache := !hit_cycle &&
+		c.instantiation_limit_hits == hits_before &&
+		c.resolving_type_alias_depth == 0 &&
+		len(c.pending_deferred_types) == 0 &&
+		kind != .Type_Parameter
+	if can_cache && c.unpopulated_inst_shells > 0 {
+		if kind == .Conditional || kind == .Mapped || kind == .Index || kind == .Indexed_Access {
+			can_cache = false
+		}
+	}
+	if can_cache {
+		_inst_memo_put(&c.inst_memo, type_id, mapper_id, res)
+	}
+	return res
+}
+
+@(private = "file", require_results)
+_instantiate_type_body :: proc(
+	c: ^Checker,
+	type_id: ct.Type_Id,
+	kind: ct.Type_Kind,
+	mapper_id: ct.Mapper_Id,
+) -> (ct.Type_Id, bool) {
+	switch kind {
+	case .Intrinsic, .Literal, .Unique_Symbol:
+		return type_id, false
 
 	case .Type_Parameter:
-		return _apply_mapper_to_type_param(c, type_id, mapper_id)
+		return _apply_mapper_to_type_param(c, type_id, mapper_id), false
 
 	case .Union:
 		u := ct.store_union(&c.store, type_id)
 		if u == nil || len(u.types) == 0 {
-			return type_id
+			return type_id, false
 		}
 		orig_stack: [16]ct.Type_Id = ---
 		orig, orig_heap := _stack_or_heap_copy(u.types, orig_stack[:], c.heap_alloc)
@@ -2074,15 +2609,15 @@ instantiate_type :: proc(
 			orig[i] = im
 		}
 		if !changed {
-			return type_id
+			return type_id, false
 		}
 		res, _ := ct.make_union(&c.store, orig)
-		return res
+		return res, false
 
 	case .Intersection:
 		inter := ct.store_intersection(&c.store, type_id)
 		if inter == nil || len(inter.types) == 0 {
-			return type_id
+			return type_id, false
 		}
 		orig_stack: [16]ct.Type_Id = ---
 		orig, orig_heap := _stack_or_heap_copy(inter.types, orig_stack[:], c.heap_alloc)
@@ -2098,15 +2633,29 @@ instantiate_type :: proc(
 			orig[i] = im
 		}
 		if !changed {
-			return type_id
+			return type_id, false
 		}
 		res, _ := ct.make_intersection(&c.store, orig)
-		return res
+		return res, false
 
 	case .Tuple:
 		tup := ct.store_tuple(&c.store, type_id)
 		if tup == nil || len(tup.elem_types) == 0 {
-			return type_id
+			return type_id, false
+		}
+		// Coinductive cycle guard for recursive generic tuple aliases (e.g. `type Tree<T> = T | [Tree<T>, Tree<T>]`).
+		for &entry in c.instantiating_objects {
+			if entry.src == type_id && entry.mapper == mapper_id {
+				if entry.dst == ct.TYPE_NONE {
+					shell, s_err := ct.make_deferred_tuple_shell(&c.store, tup.is_readonly)
+					if s_err != nil {
+						return ct.TYPE_ERROR, true
+					}
+					entry.dst = shell
+					c.unpopulated_inst_shells += 1
+				}
+				return entry.dst, true
+			}
 		}
 		elems_stack: [8]ct.Type_Id = ---
 		elems, elems_heap := _stack_or_heap_copy(tup.elem_types, elems_stack[:], c.heap_alloc)
@@ -2125,6 +2674,7 @@ instantiate_type :: proc(
 		}
 		is_ro := tup.is_readonly
 
+		_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = ct.TYPE_NONE})
 		changed := false
 		for et, i in elems {
 			iet := instantiate_type(c, et, mapper_id)
@@ -2133,10 +2683,16 @@ instantiate_type :: proc(
 			}
 			elems[i] = iet
 		}
-		if !changed {
-			return type_id
+		popped := pop(&c.instantiating_objects)
+		if popped.dst != ct.TYPE_NONE {
+			_ = ct.populate_deferred_tuple_shell(&c.store, popped.dst, elems, flags, names)
+			c.unpopulated_inst_shells -= 1
+			return popped.dst, false
 		}
-		return eval_tuple_type(c, elems, flags, names, is_ro)
+		if !changed {
+			return type_id, false
+		}
+		return eval_tuple_type(c, elems, flags, names, is_ro), false
 
 	case .Object:
 		return _instantiate_object_type(c, type_id, mapper_id)
@@ -2144,30 +2700,30 @@ instantiate_type :: proc(
 	case .Index:
 		idx := ct.store_index_type(&c.store, type_id)
 		if idx == nil {
-			return type_id
+			return type_id, false
 		}
 		it := instantiate_type(c, idx.target, mapper_id)
 		if it == idx.target {
-			return type_id
+			return type_id, false
 		}
-		return get_index_type_of(c, it)
+		return get_index_type_of(c, it), false
 
 	case .Indexed_Access:
 		ia := ct.store_indexed_access(&c.store, type_id)
 		if ia == nil {
-			return type_id
+			return type_id, false
 		}
 		io := instantiate_type(c, ia.object_type, mapper_id)
 		ii := instantiate_type(c, ia.index_type, mapper_id)
 		if io == ia.object_type && ii == ia.index_type {
-			return type_id
+			return type_id, false
 		}
-		return get_indexed_access_type(c, io, ii)
+		return get_indexed_access_type(c, io, ii), false
 
 	case .Conditional:
 		cd := ct.store_conditional(&c.store, type_id)
 		if cd == nil {
-			return type_id
+			return type_id, false
 		}
 		data := cd^
 		combined_mapper := mapper_id
@@ -2177,12 +2733,12 @@ instantiate_type :: proc(
 		new_data := data
 		new_data.mapper = combined_mapper
 		new_id, _ := ct.make_conditional_type(&c.store, new_data)
-		return eval_conditional_type(c, new_id)
+		return eval_conditional_type(c, new_id), false
 
 	case .Mapped:
 		md := ct.store_mapped(&c.store, type_id)
 		if md == nil {
-			return type_id
+			return type_id, false
 		}
 		data := md^
 		combined_mapper := mapper_id
@@ -2215,12 +2771,12 @@ instantiate_type :: proc(
 			readonly_mod    = data.readonly_mod,
 			optional_mod    = data.optional_mod,
 		})
-		return eval_mapped_type(c, new_id, homomorphic_src, direct_keyof)
+		return eval_mapped_type(c, new_id, homomorphic_src, direct_keyof), false
 
 	case .Template_Literal:
 		tpl := ct.store_template_literal(&c.store, type_id)
 		if tpl == nil || len(tpl.types) == 0 {
-			return type_id
+			return type_id, false
 		}
 		t_copy, _ := make([]ct.Type_Id, len(tpl.types), c.heap_alloc)
 		defer delete(t_copy, c.heap_alloc)
@@ -2237,40 +2793,40 @@ instantiate_type :: proc(
 			t_copy[i] = it
 		}
 		if !changed {
-			return type_id
+			return type_id, false
 		}
-		return eval_template_literal_type(c, texts_copy, t_copy)
+		return eval_template_literal_type(c, texts_copy, t_copy), false
 
 	case .String_Mapping:
 		sm := ct.store_string_mapping(&c.store, type_id)
 		if sm == nil {
-			return type_id
+			return type_id, false
 		}
-		kind := sm.kind
+		kind_sm := sm.kind
 		it := instantiate_type(c, sm.target, mapper_id)
 		if it == sm.target {
-			return type_id
+			return type_id, false
 		}
-		return _eval_string_mapping(c, kind, it)
+		return _eval_string_mapping(c, kind_sm, it), false
 
 	case .Substitution:
 		sub := ct.store_substitution(&c.store, type_id)
 		if sub == nil {
-			return type_id
+			return type_id, false
 		}
 		is_ni := sub.is_no_infer
 		ib := instantiate_type(c, sub.base_type, mapper_id)
 		ic := instantiate_type(c, sub.constraint, mapper_id)
 		if is_ni && !could_contain_type_variables(c, ib) {
-			return ib
+			return ib, false
 		}
 		if ib == sub.base_type && ic == sub.constraint {
-			return type_id
+			return type_id, false
 		}
 		res, _ := ct.make_substitution_type(&c.store, ib, ic, is_ni)
-		return res
+		return res, false
 	}
-	return type_id
+	return type_id, false
 }
 
 // Resolve a Type_Parameter through any composable mapper (Simple, Array, Merged, Composite),
@@ -2366,21 +2922,41 @@ _instantiate_object_type :: proc(
 	c: ^Checker,
 	type_id: ct.Type_Id,
 	mapper_id: ct.Mapper_Id,
-) -> ct.Type_Id {
+) -> (ct.Type_Id, bool) {
 	h := ct.store_header(&c.store, type_id)
 	obj := ct.store_object(&c.store, type_id)
 	if h == nil || obj == nil {
-		return type_id
+		return type_id, false
 	}
 
 	// Generic type reference `Foo<T, U>` -> instantiate its type arguments and intern via `make_type_reference`!
+	// Uses lazy deferred shell allocation on cycle detection so non-cyclic refs stay 100% canonically interned
+	// with zero extra allocation, while recursive generic refs (e.g. `type Tree<T> = T | Tree<T>[] | Promise<Tree<T>>`)
+	// instantiate in O(N) with exact cyclic structure.
 	if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE && len(obj.type_args) > 0 {
 		target := obj.target
+		arity := len(obj.type_args)
+		for &entry in c.instantiating_objects {
+			if entry.src == type_id && entry.mapper == mapper_id {
+				if entry.dst == ct.TYPE_NONE {
+					shell, s_err := ct.make_deferred_type_reference(&c.store, target, arity)
+					if s_err != nil {
+						return ct.TYPE_ERROR, true
+					}
+					entry.dst = shell
+					c.unpopulated_inst_shells += 1
+				}
+				return entry.dst, true
+			}
+		}
+
 		args_stack: [8]ct.Type_Id = ---
 		args, args_heap := _stack_or_heap_copy(obj.type_args, args_stack[:], c.heap_alloc)
 		defer if args_heap {
 			delete(args, c.heap_alloc)
 		}
+
+		_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = ct.TYPE_NONE})
 		changed := false
 		for a, i in args {
 			ia := instantiate_type(c, a, mapper_id)
@@ -2389,18 +2965,26 @@ _instantiate_object_type :: proc(
 			}
 			args[i] = ia
 		}
+		popped := pop(&c.instantiating_objects)
+		if popped.dst != ct.TYPE_NONE {
+			if dst_obj := ct.store_object(&c.store, popped.dst); dst_obj != nil && len(dst_obj.type_args) == len(args) {
+				copy(dst_obj.type_args, args)
+			}
+			c.unpopulated_inst_shells -= 1
+			return popped.dst, false
+		}
 		if !changed {
-			return type_id
+			return type_id, false
 		}
 		res, _ := ct.make_type_reference(&c.store, target, args)
-		return res
+		return res, false
 	}
 
 	// Nominal class/interface: non-generic has no free type params; generic (`this` on `Array<T>`,
 	// `Map<K, V>`, etc.) maps cleanly to an interned `Type_Reference` with substituted type args!
 	if (.Class in h.object_flags) || (.Interface in h.object_flags) {
 		if len(obj.type_params) == 0 {
-			return type_id
+			return type_id, false
 		}
 		tp_stack: [8]ct.Type_Id = ---
 		tparams, tp_heap := _stack_or_heap_copy(obj.type_params, tp_stack[:], c.heap_alloc)
@@ -2416,29 +3000,27 @@ _instantiate_object_type :: proc(
 			}
 		}
 		if !changed {
-			return type_id
+			return type_id, false
 		}
 		res, _ := ct.make_type_reference(&c.store, type_id, tparams)
-		return res
+		return res, false
 	}
 
 	// Anonymous object / function / type literal: create a lazy instantiated wrapper or instantiate eagerly.
 	if type_id == ct.TYPE_EMPTY_OBJECT {
-		return type_id
-	}
-	if !could_contain_type_variables(c, type_id) {
-		return type_id
+		return type_id, false
 	}
 	for entry in c.instantiating_objects {
 		if entry.src == type_id && entry.mapper == mapper_id {
-			return entry.dst
+			return entry.dst, true
 		}
 	}
 
 	ensure_object_members_resolved(c, type_id)
+	h = ct.store_header(&c.store, type_id)
 	obj = ct.store_object(&c.store, type_id)
-	if len(obj.props) == 0 && len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0 && len(obj.index_infos) == 0 {
-		return type_id
+	if h == nil || obj == nil || (len(obj.props) == 0 && len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0 && len(obj.index_infos) == 0) {
+		return type_id, false
 	}
 
 	// Snapshot members before creating new object (store may grow).
@@ -2469,14 +3051,20 @@ _instantiate_object_type :: proc(
 	orig_flags := h.object_flags
 	orig_sym := h.symbol
 	orig_name := obj.name
+	orig_decl := obj.decl
 
 	new_id, err := ct.make_object_type(&c.store, (orig_flags - {.Fresh_Literal}) | {.Instantiated, .Members_Resolved, .Base_Types_Resolved}, orig_sym, orig_name)
 	if err != nil {
-		return type_id
+		return type_id, false
 	}
+	ct.store_object(&c.store, new_id).decl = orig_decl
 
 	_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = new_id})
-	defer _ = pop(&c.instantiating_objects)
+	c.unpopulated_inst_shells += 1
+	defer {
+		c.unpopulated_inst_shells -= 1
+		_ = pop(&c.instantiating_objects)
+	}
 
 	for p in props_snap {
 		np := p
@@ -2512,7 +3100,7 @@ _instantiate_object_type :: proc(
 		}
 		_, _ = append(&nobj.index_infos, nii)
 	}
-	return new_id
+	return new_id, false
 }
 
 @(require_results)
@@ -2899,7 +3487,8 @@ _populate_deferred_tuple_from_ast :: proc(
 
 @(private = "package")
 _drain_pending_deferred_types :: proc(c: ^Checker) {
-	for len(c.pending_deferred_types) > 0 {
+	MAX_DRAIN_ROUNDS :: 1024
+	for round := 0; len(c.pending_deferred_types) > 0 && round < MAX_DRAIN_ROUNDS; round += 1 {
 		batch, err := make([]Pending_Deferred_Type, len(c.pending_deferred_types), c.heap_alloc)
 		if err != nil {
 			clear(&c.pending_deferred_types)
@@ -3032,10 +3621,17 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 				}
 			}
 
+			if eh := ct.store_header(&c.store, entry.type_id); eh != nil {
+				eh.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+			}
+
 			c.diags = save_diags
 			c.cur_this_type = save_this
 		}
 
 		delete(batch, c.heap_alloc)
+	}
+	if len(c.pending_deferred_types) > 0 {
+		clear(&c.pending_deferred_types)
 	}
 }

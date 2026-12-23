@@ -2845,6 +2845,9 @@ could_contain_type_variables :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 		return .Contains_Type_Variables in h.object_flags
 	}
 	state: _Type_Var_Check_State
+	if c.resolving_type_alias_depth > 0 || len(c.pending_deferred_types) > 0 {
+		state.saw_unresolved = true
+	}
 	res := _could_contain_type_vars_walk(c, id, &state, nil, nil, 0)
 	if res {
 		if h2 := ct.store_header(&c.store, id); h2 != nil {
@@ -3047,6 +3050,10 @@ _could_contain_type_vars_walk :: proc(
 		}
 		if .Reference in h.object_flags {
 			for a in obj.type_args {
+				if a == ct.TYPE_NONE {
+					state.saw_unresolved = true
+					return true
+				}
 				if _could_contain_type_vars_walk(c, a, state, bound_visited, bound_tparams, depth + 1) {
 					return true
 				}
@@ -3067,6 +3074,10 @@ _could_contain_type_vars_walk :: proc(
 		}
 		for p in obj.props {
 			if _could_contain_type_vars_walk(c, p.type_id, state, bound_visited, bound_tparams, depth + 1) {
+				return true
+			}
+			if p.write_type_id != ct.TYPE_NONE &&
+				_could_contain_type_vars_walk(c, p.write_type_id, state, bound_visited, bound_tparams, depth + 1) {
 				return true
 			}
 		}
