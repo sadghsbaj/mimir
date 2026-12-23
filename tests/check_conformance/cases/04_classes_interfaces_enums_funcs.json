@@ -1,0 +1,299 @@
+{
+  "category": "classes_interfaces_enums_funcs",
+  "cases": [
+    {
+      "id": "cls_readonly_ctor_assign_ok",
+      "description": "readonly property assignment allowed directly inside declaring constructor",
+      "expect_error": false,
+      "tags": ["class", "readonly"],
+      "files": {
+        "index.ts": "export class Config {\n  readonly id: string;\n  readonly createdAt: number = 0;\n  constructor(id: string) {\n    this.id = id;\n    this.createdAt = Date.now();\n  }\n}\n"
+      }
+    },
+    {
+      "id": "cls_readonly_method_assign_err",
+      "description": "readonly property cannot be reassigned inside class method",
+      "expect_error": true,
+      "tags": ["class", "readonly"],
+      "files": {
+        "index.ts": "export class Config {\n  readonly id: string;\n  constructor(id: string) { this.id = id; }\n  reset() { this.id = 'new'; }\n}\n"
+      }
+    },
+    {
+      "id": "cls_readonly_ctor_callback_err",
+      "description": "readonly property cannot be assigned inside nested arrow callback in constructor",
+      "expect_error": true,
+      "tags": ["class", "readonly"],
+      "files": {
+        "index.ts": "export class Config {\n  readonly id: string = 'init';\n  constructor() {\n    const assign = () => { this.id = 'late'; };\n    assign();\n  }\n}\n"
+      }
+    },
+    {
+      "id": "cls_readonly_ctor_other_instance_err",
+      "description": "readonly property cannot be assigned on another instance inside constructor",
+      "expect_error": true,
+      "tags": ["class", "readonly"],
+      "files": {
+        "index.ts": "export class Node {\n  readonly id: number;\n  constructor(id: number, peer?: Node) {\n    this.id = id;\n    if (peer) {\n      peer.id = id + 1;\n    }\n  }\n}\n"
+      }
+    },
+    {
+      "id": "cls_readonly_inherited_sub_ctor_err",
+      "description": "Inherited readonly property cannot be reassigned in subclass constructor",
+      "expect_error": true,
+      "tags": ["class", "readonly", "inheritance"],
+      "files": {
+        "index.ts": "class Base {\n  readonly kind: string = 'base';\n}\nexport class Derived extends Base {\n  constructor() {\n    super();\n    this.kind = 'derived';\n  }\n}\n"
+      }
+    },
+    {
+      "id": "cls_generic_mixin_ok",
+      "description": "Generic class mixin (`class extends Base`) preserves base and mixin members",
+      "expect_error": false,
+      "tags": ["class", "mixin", "generics"],
+      "files": {
+        "index.ts": "type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Timestamped<TBase extends Ctor>(Base: TBase) {\n  return class extends Base {\n    timestamp = 12345;\n    getAge(now: number) { return now - this.timestamp; }\n  };\n}\nclass User { constructor(public name: string) {} }\nconst TimedUser = Timestamped(User);\nconst u = new TimedUser('Ada');\nexport const summary: string = `${u.name}:${u.getAge(20000)}`;\n"
+      }
+    },
+    {
+      "id": "cls_generic_mixin_bad_member_err",
+      "description": "Generic class mixin rejects nonexistent member access",
+      "expect_error": true,
+      "tags": ["class", "mixin", "generics"],
+      "files": {
+        "index.ts": "type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Tagged<TBase extends Ctor>(Base: TBase) {\n  return class extends Base { tag = 'v1'; };\n}\nclass User { constructor(public name: string) {} }\nconst TaggedUser = Tagged(User);\nconst u = new TaggedUser('Ada');\nexport const bad = u.missingProp;\n"
+      }
+    },
+    {
+      "id": "cls_override_valid_ok",
+      "description": "override modifier succeeds when matching base class method exists",
+      "expect_error": false,
+      "tags": ["class", "override"],
+      "tsconfig": {
+        "compilerOptions": { "noImplicitOverride": true }
+      },
+      "files": {
+        "index.ts": "class Base {\n  greet(): string { return 'hi'; }\n}\nexport class Sub extends Base {\n  override greet(): string { return 'hello'; }\n}\n"
+      }
+    },
+    {
+      "id": "cls_override_missing_base_err",
+      "description": "override modifier on method absent from base class fails (TS4113)",
+      "expect_error": true,
+      "tags": ["class", "override"],
+      "files": {
+        "index.ts": "class Base {\n  greet(): string { return 'hi'; }\n}\nexport class Sub extends Base {\n  override bogus(): string { return 'nope'; }\n}\n"
+      }
+    },
+    {
+      "id": "cls_no_implicit_override_err",
+      "description": "noImplicitOverride requires explicit override keyword on overriding method (TS4114)",
+      "expect_error": true,
+      "tags": ["class", "override"],
+      "tsconfig": {
+        "compilerOptions": { "noImplicitOverride": true }
+      },
+      "files": {
+        "index.ts": "class Base {\n  greet(): string { return 'hi'; }\n}\nexport class Sub extends Base {\n  greet(): string { return 'hello'; }\n}\n"
+      }
+    },
+    {
+      "id": "cls_abstract_impl_ok",
+      "description": "Concrete subclass implementing abstract method instantiates cleanly",
+      "expect_error": false,
+      "tags": ["class", "abstract"],
+      "files": {
+        "index.ts": "abstract class Shape {\n  abstract area(): number;\n  describe(): string { return `area=${this.area()}`; }\n}\nclass Square extends Shape {\n  constructor(private side: number) { super(); }\n  area(): number { return this.side * this.side; }\n}\nexport const desc: string = new Square(4).describe();\n"
+      }
+    },
+    {
+      "id": "cls_abstract_instantiate_err",
+      "description": "Cannot directly instantiate an abstract class (TS2511)",
+      "expect_error": true,
+      "tags": ["class", "abstract"],
+      "files": {
+        "index.ts": "abstract class Shape {\n  abstract area(): number;\n}\nexport const s = new Shape();\n"
+      }
+    },
+    {
+      "id": "cls_abstract_missing_member_err",
+      "description": "Non-abstract subclass omitting abstract member fails (TS2515)",
+      "expect_error": true,
+      "tags": ["class", "abstract"],
+      "files": {
+        "index.ts": "abstract class Shape {\n  abstract area(): number;\n}\nexport class Incomplete extends Shape {}\n"
+      }
+    },
+    {
+      "id": "cls_private_hash_field_ok",
+      "description": "ES private #field and #method accessible within declaring class",
+      "expect_error": false,
+      "tags": ["class", "private-field"],
+      "files": {
+        "index.ts": "export class Counter {\n  #value = 0;\n  static #instances = 0;\n  constructor() { Counter.#instances += 1; }\n  #bump(n: number) { this.#value += n; }\n  inc(): number { this.#bump(1); return this.#value; }\n  static count(): number { return Counter.#instances; }\n}\n"
+      }
+    },
+    {
+      "id": "cls_private_hash_outside_err",
+      "description": "ES private #field cannot be accessed outside declaring class (TS18013)",
+      "expect_error": true,
+      "tags": ["class", "private-field"],
+      "files": {
+        "index.ts": "class Counter {\n  #value = 10;\n  get() { return this.#value; }\n}\nconst c = new Counter();\nexport const bad = c.#value;\n"
+      }
+    },
+    {
+      "id": "cls_private_hash_subclass_err",
+      "description": "ES private #field is not accessible in subclasses",
+      "expect_error": true,
+      "tags": ["class", "private-field"],
+      "files": {
+        "index.ts": "class Base {\n  #secret = 42;\n  reveal() { return this.#secret; }\n}\nexport class Sub extends Base {\n  steal() { return this.#secret; }\n}\n"
+      }
+    },
+    {
+      "id": "enum_numeric_reverse_mapping_ok",
+      "description": "Numeric enum supports reverse mapping Dir[Dir.Up] returning string",
+      "expect_error": false,
+      "tags": ["enum", "reverse-mapping"],
+      "files": {
+        "index.ts": "enum Dir { Up = 1, Down, Left, Right }\nexport const name: string = Dir[Dir.Up];\nexport const val: Dir = Dir.Down;\n"
+      }
+    },
+    {
+      "id": "enum_const_reverse_mapping_err",
+      "description": "const enum forbids reverse mapping via dynamic index (TS2476)",
+      "expect_error": true,
+      "tags": ["enum", "const-enum"],
+      "files": {
+        "index.ts": "const enum Dir { Up = 1, Down = 2 }\nconst d: Dir = Dir.Up;\nexport const bad = Dir[d];\n"
+      }
+    },
+    {
+      "id": "enum_string_no_reverse_mapping_err",
+      "description": "String enum does not allow reverse indexing by member value",
+      "expect_error": true,
+      "tags": ["enum", "string-enum"],
+      "files": {
+        "index.ts": "enum Color { Red = 'RED', Blue = 'BLUE' }\nconst c: Color = Color.Red;\nexport const bad = Color[c];\n"
+      }
+    },
+    {
+      "id": "enum_string_nominal_err",
+      "description": "String enum rejects raw string literal assignment",
+      "expect_error": true,
+      "tags": ["enum", "string-enum"],
+      "files": {
+        "index.ts": "enum Status { Open = 'open', Closed = 'closed' }\nexport const bad: Status = 'open';\n"
+      }
+    },
+    {
+      "id": "fn_generator_treturn_ok",
+      "description": "Generator<TYield, TReturn, TNext> checks both yield and return types",
+      "expect_error": false,
+      "tags": ["generator"],
+      "files": {
+        "index.ts": "export function* counter(): Generator<number, string, boolean> {\n  const reset = yield 1;\n  yield reset ? 0 : 2;\n  return 'done';\n}\n"
+      }
+    },
+    {
+      "id": "fn_generator_bad_return_err",
+      "description": "Generator returning wrong TReturn type is rejected",
+      "expect_error": true,
+      "tags": ["generator"],
+      "files": {
+        "index.ts": "export function* counter(): Generator<number, string, void> {\n  yield 1;\n  return 999;\n}\n"
+      }
+    },
+    {
+      "id": "fn_async_generator_treturn_ok",
+      "description": "AsyncGenerator<TYield, TReturn, TNext> validates awaited yields and return",
+      "expect_error": false,
+      "tags": ["generator", "async"],
+      "files": {
+        "index.ts": "export async function* stream(): AsyncGenerator<string, number, void> {\n  yield await Promise.resolve('chunk-1');\n  yield 'chunk-2';\n  return 2;\n}\n"
+      }
+    },
+    {
+      "id": "fn_async_generator_bad_yield_err",
+      "description": "AsyncGenerator yielding wrong type is rejected",
+      "expect_error": true,
+      "tags": ["generator", "async"],
+      "files": {
+        "index.ts": "export async function* stream(): AsyncGenerator<string, number, void> {\n  yield 42;\n  return 1;\n}\n"
+      }
+    },
+    {
+      "id": "fn_async_non_promise_return_err",
+      "description": "Async function return type must be Promise<T> (TS1064)",
+      "expect_error": true,
+      "tags": ["async", "ts1064"],
+      "files": {
+        "index.ts": "export async function fetchCount(): number {\n  return 42;\n}\n"
+      }
+    },
+    {
+      "id": "fn_overload_valid_impl_ok",
+      "description": "Overloaded function with compatible implementation resolves exact return types",
+      "expect_error": false,
+      "tags": ["overloads"],
+      "files": {
+        "index.ts": "function parse(input: string): number;\nfunction parse(input: number): string;\nfunction parse(input: string | number): number | string {\n  return typeof input === 'string' ? input.length : input.toFixed();\n}\nexport const a: number = parse('abc');\nexport const b: string = parse(123);\n"
+      }
+    },
+    {
+      "id": "fn_overload_incompatible_impl_err",
+      "description": "Overload signature incompatible with implementation fails (TS2394)",
+      "expect_error": true,
+      "tags": ["overloads", "ts2394"],
+      "files": {
+        "index.ts": "export function convert(x: string): number;\nexport function convert(x: boolean): number;\nexport function convert(x: string): number {\n  return x.length;\n}\n"
+      }
+    },
+    {
+      "id": "cls_extends_incompatible_member_err",
+      "description": "Class extends with incompatible overridden member fails (TS2416)",
+      "expect_error": true,
+      "tags": ["class", "inheritance", "ts2416"],
+      "files": {
+        "index.ts": "class Base {\n  compute(x: number): string { return x.toFixed(); }\n}\nexport class Derived extends Base {\n  compute(x: number): number { return x * 2; }\n}\n"
+      }
+    },
+    {
+      "id": "iface_extends_incompatible_member_err",
+      "description": "Interface extends with incompatible property type fails (TS2430)",
+      "expect_error": true,
+      "tags": ["interface", "inheritance", "ts2430"],
+      "files": {
+        "index.ts": "interface Base {\n  id: string;\n}\nexport interface Bad extends Base {\n  id: number;\n}\n"
+      }
+    },
+    {
+      "id": "iface_extends_narrowing_ok",
+      "description": "Interface extends narrowing property to subtype is valid",
+      "expect_error": false,
+      "tags": ["interface", "inheritance"],
+      "files": {
+        "index.ts": "interface Base {\n  kind: string;\n  value: string | number;\n}\nexport interface Specific extends Base {\n  kind: 'exact';\n  value: number;\n}\n"
+      }
+    },
+    {
+      "id": "cls_derived_missing_super_err",
+      "description": "Derived class constructor without super() call fails (TS2377)",
+      "expect_error": true,
+      "tags": ["class", "super", "ts2377"],
+      "files": {
+        "index.ts": "class Base {\n  constructor(public x: number) {}\n}\nexport class Derived extends Base {\n  constructor() {\n    const y = 1;\n    void y;\n  }\n}\n"
+      }
+    },
+    {
+      "id": "cls_derived_this_before_super_err",
+      "description": "Accessing this before super() in derived constructor fails (TS17009)",
+      "expect_error": true,
+      "tags": ["class", "super", "ts17009"],
+      "files": {
+        "index.ts": "class Base {\n  constructor(public x: number) {}\n}\nexport class Derived extends Base {\n  y: number;\n  constructor() {\n    this.y = 1;\n    super(this.y);\n  }\n}\n"
+      }
+    }
+  ]
+}

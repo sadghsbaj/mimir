@@ -1,0 +1,121 @@
+{
+  "category": "realworld_stress_antihang",
+  "cases": [
+    {
+      "id": "stress_antihang_vite_userconfig_ok",
+      "description": "Anti-hang stress: Vite/Rolldown-like recursive UserConfig + PluginOption tree completes in < 1s",
+      "expect_error": false,
+      "timeout_s": 1.0,
+      "tags": ["stress", "anti-hang", "recursive", "vite"],
+      "files": {
+        "index.ts": "type MaybePromise<T> = T | Promise<T>;\ntype DeepPartial<T> = T extends (...args: any[]) => any\n  ? T\n  : T extends readonly (infer U)[]\n    ? DeepPartial<U>[]\n    : T extends object\n      ? { [K in keyof T]?: DeepPartial<T[K]> }\n      : T;\n\ninterface HookHandler<Fn> { order?: 'pre' | 'post'; handler: Fn; }\ntype ObjectHook<Fn> = Fn | HookHandler<Fn>;\n\ninterface Plugin {\n  name: string;\n  enforce?: 'pre' | 'post';\n  config?: ObjectHook<(config: UserConfig, env: { mode: string }) => UserConfig | null | void>;\n  resolveId?: ObjectHook<(id: string, importer?: string) => MaybePromise<string | null | undefined>>;\n  transform?: ObjectHook<(code: string, id: string) => MaybePromise<string | { code: string; map?: string | null } | null | undefined>>;\n}\n\ntype PluginOption = MaybePromise<Plugin | { name: string } | false | null | undefined | PluginOption[]>;\n\ninterface RollupOutputOptions {\n  format?: 'es' | 'cjs' | 'iife' | 'umd';\n  dir?: string;\n  entryFileNames?: string | ((chunk: { name: string }) => string);\n  manualChunks?: Record<string, string[]> | ((id: string) => string | null | undefined);\n}\n\ninterface RollupOptions {\n  input?: string | string[] | Record<string, string>;\n  external?: string | RegExp | (string | RegExp)[] | ((id: string) => boolean);\n  output?: RollupOutputOptions | RollupOutputOptions[];\n  plugins?: PluginOption;\n}\n\ninterface BuildOptions {\n  target?: string | string[] | false;\n  outDir?: string;\n  sourcemap?: boolean | 'inline' | 'hidden';\n  minify?: boolean | 'esbuild' | 'terser';\n  rollupOptions?: RollupOptions;\n}\n\ninterface UserConfig {\n  root?: string;\n  base?: string;\n  mode?: string;\n  define?: Record<string, unknown>;\n  plugins?: PluginOption[];\n  resolve?: { alias?: Record<string, string> | { find: string | RegExp; replacement: string }[]; extensions?: string[] };\n  build?: BuildOptions;\n  server?: { port?: number; host?: string | boolean; proxy?: Record<string, string | { target: string; changeOrigin?: boolean }> };\n}\n\ntype UserConfigFn = (env: { command: 'build' | 'serve'; mode: string }) => MaybePromise<UserConfig>;\ntype UserConfigExport = UserConfig | Promise<UserConfig> | UserConfigFn;\n\nfunction defineConfig(config: UserConfigExport): UserConfigExport {\n  return config;\n}\n\nconst pluginA: Plugin = {\n  name: 'virtual-a',\n  enforce: 'pre',\n  config: (cfg) => ({ ...cfg, base: '/app/' }),\n  transform: { order: 'post', handler: (code, id) => (id.endsWith('.ts') ? { code } : null) },\n};\n\nexport const cfg = defineConfig(({ mode }) => ({\n  mode,\n  base: '/',\n  plugins: [pluginA, false, [pluginA, Promise.resolve([pluginA, null])]],\n  resolve: { alias: [{ find: '@', replacement: '/src' }], extensions: ['.ts', '.tsx'] },\n  build: {\n    target: ['es2022', 'chrome110'],\n    sourcemap: 'hidden',\n    rollupOptions: {\n      input: { main: 'index.html', admin: 'admin.html' },\n      output: [{ format: 'es', dir: 'dist/es' }, { format: 'cjs', dir: 'dist/cjs' }],\n      plugins: [pluginA],\n    },\n  },\n  server: { port: 5173, host: true, proxy: { '/api': { target: 'http://localhost:8080', changeOrigin: true } } },\n}));\n\nexport const override: DeepPartial<UserConfig> = { build: { rollupOptions: { output: { format: 'es' } } } };\n"
+      }
+    },
+    {
+      "id": "stress_antihang_vite_userconfig_err",
+      "description": "Anti-hang stress: Vite-like recursive UserConfig still catches deep invalid option in < 1s",
+      "expect_error": true,
+      "timeout_s": 1.0,
+      "tags": ["stress", "anti-hang", "recursive", "vite"],
+      "files": {
+        "index.ts": "type MaybePromise<T> = T | Promise<T>;\ninterface Plugin { name: string; config?: (c: UserConfig) => UserConfig | void; }\ntype PluginOption = MaybePromise<Plugin | false | null | undefined | PluginOption[]>;\ninterface UserConfig {\n  plugins?: PluginOption[];\n  build?: { sourcemap?: boolean | 'inline' | 'hidden'; rollupOptions?: { output?: { format?: 'es' | 'cjs' } } };\n}\nfunction defineConfig(c: UserConfig): UserConfig { return c; }\nexport const bad = defineConfig({\n  plugins: [[{ name: 'ok' }, null]],\n  build: { sourcemap: 'invalid-mode' },\n});\n"
+      }
+    },
+    {
+      "id": "stress_antihang_zod_schema_ok",
+      "description": "Anti-hang stress: Mutually recursive Zod-like schema builder and Infer<S> completes in < 1s",
+      "expect_error": false,
+      "timeout_s": 1.0,
+      "tags": ["stress", "anti-hang", "recursive", "schema"],
+      "files": {
+        "index.ts": "interface Schema<Out, In = Out> {\n  readonly _out: Out;\n  readonly _in: In;\n  parse(data: unknown): Out;\n  optional(): Schema<Out | undefined, In | undefined>;\n  array(): Schema<Out[], In[]>;\n}\ntype Infer<S extends Schema<any, any>> = S['_out'];\ntype Shape = Record<string, Schema<any, any>>;\ntype ObjectOut<T extends Shape> = { [K in keyof T]: Infer<T[K]> };\n\ndeclare const z: {\n  string(): Schema<string>;\n  number(): Schema<number>;\n  boolean(): Schema<boolean>;\n  object<T extends Shape>(shape: T): Schema<ObjectOut<T>>;\n};\n\nconst UserSchema = z.object({\n  id: z.string(),\n  age: z.number().optional(),\n  tags: z.string().array(),\n  profile: z.object({\n    bio: z.string(),\n    verified: z.boolean(),\n  }),\n});\n\ntype User = Infer<typeof UserSchema>;\nexport const u: User = {\n  id: 'u1',\n  age: 30,\n  tags: ['dev'],\n  profile: { bio: 'hi', verified: true },\n};\n"
+      }
+    },
+    {
+      "id": "stress_antihang_zod_schema_err",
+      "description": "Anti-hang stress: Recursive Zod-like schema catches wrong nested field type in < 1s",
+      "expect_error": true,
+      "timeout_s": 1.0,
+      "tags": ["stress", "anti-hang", "recursive", "schema"],
+      "files": {
+        "index.ts": "interface Schema<Out> {\n  readonly _out: Out;\n  parse(data: unknown): Out;\n  array(): Schema<Out[]>;\n}\ntype Infer<S extends Schema<any>> = S['_out'];\ntype ObjectOut<T extends Record<string, Schema<any>>> = { [K in keyof T]: Infer<T[K]> };\ndeclare const z: {\n  string(): Schema<string>;\n  number(): Schema<number>;\n  object<T extends Record<string, Schema<any>>>(shape: T): Schema<ObjectOut<T>>;\n};\nconst OrderSchema = z.object({\n  id: z.string(),\n  items: z.object({ sku: z.string(), qty: z.number() }).array(),\n});\ntype Order = Infer<typeof OrderSchema>;\nexport const bad: Order = {\n  id: 'o1',\n  items: [{ sku: 'A', qty: 'two' }],\n};\n"
+      }
+    },
+    {
+      "id": "stress_antihang_prisma_select_ok",
+      "description": "Anti-hang stress: Recursive Prisma-like Select projection mapped type completes in < 1s",
+      "expect_error": false,
+      "timeout_s": 1.0,
+      "tags": ["stress", "anti-hang", "mapped-type", "recursive"],
+      "files": {
+        "index.ts": "type SelectSpec<T> = {\n  [K in keyof T]?: T[K] extends object ? boolean | SelectSpec<T[K]> : boolean;\n};\ntype Selected<T, S> = {\n  [K in keyof S & keyof T as S[K] extends true | object ? K : never]:\n    S[K] extends true ? T[K] : S[K] extends object ? Selected<T[K], S[K]> : never;\n};\ninterface DbUser {\n  id: number;\n  email: string;\n  org: { id: number; name: string; plan: 'free' | 'pro' };\n}\ndeclare function findUser<S extends SelectSpec<DbUser>>(select: S): Selected<DbUser, S>;\n\nconst row = findUser({ id: true, org: { name: true, plan: true } } as const);\nexport const id: number = row.id;\nexport const plan: 'free' | 'pro' = row.org.plan;\n"
+      }
+    },
+    {
+      "id": "rw_typed_event_emitter_ok",
+      "description": "Real-world TypedEventEmitter with mapped event payload inference",
+      "expect_error": false,
+      "tags": ["realworld", "generics", "events"],
+      "files": {
+        "index.ts": "type EventMap = Record<string, unknown>;\nclass TypedEmitter<E extends EventMap> {\n  on<K extends keyof E>(_event: K, _listener: (payload: E[K]) => void): this { return this; }\n  emit<K extends keyof E>(_event: K, _payload: E[K]): boolean { return true; }\n}\ntype AppEvents = {\n  connect: { host: string; port: number };\n  disconnect: string;\n};\nconst bus = new TypedEmitter<AppEvents>();\nbus.on('connect', (p) => { const port: number = p.port; void port; });\nbus.emit('disconnect', 'timeout');\nexport { bus };\n"
+      }
+    },
+    {
+      "id": "rw_typed_event_emitter_err",
+      "description": "Real-world TypedEventEmitter rejects mismatched event payload",
+      "expect_error": true,
+      "tags": ["realworld", "generics", "events"],
+      "files": {
+        "index.ts": "class TypedEmitter<E extends Record<string, unknown>> {\n  emit<K extends keyof E>(_event: K, _payload: E[K]): boolean { return true; }\n}\ntype AppEvents = { connect: { host: string; port: number } };\nconst bus = new TypedEmitter<AppEvents>();\nbus.emit('connect', { host: 'localhost', port: '8080' });\nexport { bus };\n"
+      }
+    },
+    {
+      "id": "rw_branded_id_nominal_err",
+      "description": "Real-world branded ID pattern prevents mixing UserId and OrderId",
+      "expect_error": true,
+      "tags": ["realworld", "branded-type"],
+      "files": {
+        "index.ts": "declare const brand: unique symbol;\ntype Brand<T, B extends string> = T & { readonly [brand]: B };\ntype UserId = Brand<string, 'UserId'>;\ntype OrderId = Brand<string, 'OrderId'>;\nfunction fetchUser(id: UserId): string { return id; }\ndeclare const oid: OrderId;\nexport const bad = fetchUser(oid);\n"
+      }
+    },
+    {
+      "id": "rw_result_pipeline_ok",
+      "description": "Real-world Result<T, E> discriminated union map/flatMap pipeline",
+      "expect_error": false,
+      "tags": ["realworld", "discriminated-union", "generics"],
+      "files": {
+        "index.ts": "type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };\nfunction ok<T>(value: T): Result<T, never> { return { ok: true, value }; }\nfunction err<E>(error: E): Result<never, E> { return { ok: false, error }; }\nfunction andThen<T, U, E1, E2>(r: Result<T, E1>, fn: (v: T) => Result<U, E2>): Result<U, E1 | E2> {\n  return r.ok ? fn(r.value) : r;\n}\nconst r1 = ok('42');\nconst r2 = andThen(r1, (s) => (s.length > 0 ? ok(Number(s)) : err('empty' as const)));\nexport const out: number = r2.ok ? r2.value : -1;\n"
+      }
+    },
+    {
+      "id": "rw_table_column_def_ok",
+      "description": "Real-world TanStack Table-like generic column accessor definition",
+      "expect_error": false,
+      "tags": ["realworld", "generics", "callback"],
+      "files": {
+        "index.ts": "interface ColumnDef<TData, TValue = unknown> {\n  header: string;\n  accessorFn: (row: TData) => TValue;\n  cell?: (value: TValue) => string;\n}\nfunction createColumnHelper<TData>() {\n  return {\n    accessor<TValue>(accessorFn: (row: TData) => TValue, opts: { header: string; cell?: (v: TValue) => string }): ColumnDef<TData, TValue> {\n      return { header: opts.header, accessorFn, cell: opts.cell };\n    },\n  };\n}\ninterface Metric { service: string; p99Ms: number; }\nconst helper = createColumnHelper<Metric>();\nexport const col = helper.accessor((m) => m.p99Ms, {\n  header: 'P99',\n  cell: (ms) => `${ms.toFixed(1)}ms`,\n});\n"
+      }
+    },
+    {
+      "id": "rw_builder_this_chaining_ok",
+      "description": "Real-world fluent builder with polymorphic `this` return type across subclass",
+      "expect_error": false,
+      "tags": ["realworld", "class", "polymorphic-this"],
+      "files": {
+        "index.ts": "class QueryBuilder {\n  protected parts: string[] = [];\n  select(cols: string): this { this.parts.push(cols); return this; }\n  build(): string { return this.parts.join(' '); }\n}\nclass FilteredBuilder extends QueryBuilder {\n  where(cond: string): this { this.parts.push('WHERE ' + cond); return this; }\n}\nexport const sql: string = new FilteredBuilder().select('*').where('id = 1').select('name').build();\n"
+      }
+    },
+    {
+      "id": "rw_using_disposable_ok",
+      "description": "TS 5.2 Explicit Resource Management `using` with Disposable",
+      "expect_error": false,
+      "tags": ["realworld", "ts52", "using"],
+      "tsconfig": {
+        "compilerOptions": { "lib": ["ES2022", "ESNext.Disposable"] }
+      },
+      "files": {
+        "index.ts": "function openHandle(): Disposable & { read(): string } {\n  return {\n    read: () => 'ok',\n    [Symbol.dispose]() {},\n  };\n}\nexport function load(): string {\n  using h = openHandle();\n  return h.read();\n}\n"
+      }
+    }
+  ]
+}
