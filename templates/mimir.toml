@@ -85,6 +85,7 @@ ready_url_pattern = ""
 ready_timeout_ms = 30000
 reuse_existing_server = false
 browser = ""
+chrome_args = [] # e.g. ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
 headless = true
 no_sandbox = "auto"
 viewport = "1280x720"

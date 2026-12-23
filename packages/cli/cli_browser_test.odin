@@ -1984,3 +1984,109 @@ cache_dir = ".custom-cache"
 	defer delete(mimir_dir, alloc)
 	testing.expect(t, !os.exists(mimir_dir))
 }
+
+@(test)
+test_chrome_args_cli_validation_and_webgl2_smoke :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, derr := os.make_directory_temp("", "mimir-cli-chrome-args-*", alloc)
+	testing.expect_value(t, derr, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// 1. `_merge_chrome_args` preserves config-first, CLI-appended order.
+	{
+		cfg_a := [?]string{"--use-gl=angle", "--use-angle=swiftshader"}
+		cli_a := [?]string{"--enable-unsafe-swiftshader"}
+		merged, ok := _merge_chrome_args(cfg_a[:], cli_a[:], alloc)
+		defer delete(merged, alloc)
+		testing.expect(t, ok)
+		testing.expect_value(t, len(merged), 3)
+		testing.expect_value(t, merged[0], "--use-gl=angle")
+		testing.expect_value(t, merged[1], "--use-angle=swiftshader")
+		testing.expect_value(t, merged[2], "--enable-unsafe-swiftshader")
+	}
+
+	// 2. CLI `--chrome-arg` rejects invalid & reserved flags across test e2e, test chaos, browser start, and perf e2e.
+	bad_invocations := [?][]string{
+		{"test", "e2e", "--chrome-arg", "--remote-debugging-port=9222", "--json"},
+		{"test", "e2e", "--chrome-arg", "https://evil.test", "--json"},
+		{"test", "chaos", "--chrome-arg", "--user-data-dir=/tmp/x", "--json"},
+		{"browser", "start", "--chrome-arg", "--headless=new", "--json"},
+		{"browser", "start", "--chrome-arg=--remote-debugging-address=0.0.0.0", "--json"},
+		{"perf", "e2e", "--chrome-arg", "--remote-debugging-pipe", "--json"},
+	}
+	for inv in bad_invocations {
+		c := _hb_run_capture(inv, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Usage_Or_Config, "expected Usage_Or_Config for %v, got %v (stdout=%s stderr=%s)", inv, c.code, c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, "--chrome-arg"), "expected --chrome-arg error in JSON stdout for %v, got %s", inv, c.stdout)
+	}
+
+	// 3. Real-Chrome WebGL2 smoke check: `[test.e2e].chrome_args` with SwiftShader enables WebGL2 in headless Chrome!
+	disc, disc_err := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if disc_err != .None {
+		return
+	}
+
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+	cfg_toml := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[test.e2e]
+chrome_args = ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, cfg_toml), nil)
+
+	steps_json := `{"name":"webgl2_smoke","steps":[{"action":"goto","url":"about:blank"},{"action":"eval","expr":"if (!document.createElement('canvas').getContext('webgl2')) { throw new Error('NO_WEBGL2'); }"}]}`
+	c := _hb_run_capture({"test", "e2e", "--steps", steps_json, "--json"}, tmp_dir, alloc)
+	defer _hb_capture_destroy(&c)
+	testing.expectf(
+		t,
+		c.code == .Ok,
+		"expected WebGL2 smoke test with [test.e2e].chrome_args to pass, got code=%v stdout=%s stderr=%s",
+		c.code,
+		c.stdout,
+		c.stderr,
+	)
+
+	// 4. Real-Chrome WebGL2 smoke check via repeatable CLI `--chrome-arg` (with empty config chrome_args).
+	cfg_empty_args := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 0
+
+[test.e2e]
+chrome_args = []
+`
+	testing.expect_value(t, os.write_entire_file(cfg_path, cfg_empty_args), nil)
+	c2 := _hb_run_capture(
+		{
+			"test", "e2e",
+			"--chrome-arg", "--use-gl=angle",
+			"--chrome-arg", "--use-angle=swiftshader",
+			"--chrome-arg", "--enable-unsafe-swiftshader",
+			"--steps", steps_json,
+			"--json",
+		},
+		tmp_dir,
+		alloc,
+	)
+	defer _hb_capture_destroy(&c2)
+	testing.expectf(
+		t,
+		c2.code == .Ok,
+		"expected WebGL2 smoke test with CLI --chrome-arg to pass, got code=%v stdout=%s stderr=%s",
+		c2.code,
+		c2.stdout,
+		c2.stderr,
+	)
+}

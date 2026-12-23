@@ -63,6 +63,32 @@ _no_sandbox_flag_name :: proc "contextless" (m: config.Test_E2E_No_Sandbox) -> s
 	return "auto"
 }
 
+@(private = "package", require_results)
+_merge_chrome_args :: proc(
+	cfg_args: []string,
+	cli_args: []string,
+	allocator: mem.Allocator,
+) -> ([]string, bool) {
+	total := len(cfg_args) + len(cli_args)
+	if total == 0 {
+		return nil, true
+	}
+	out, err := make([]string, total, allocator)
+	if err != .None {
+		return nil, false
+	}
+	idx := 0
+	for a in cfg_args {
+		out[idx] = a
+		idx += 1
+	}
+	for a in cli_args {
+		out[idx] = a
+		idx += 1
+	}
+	return out, true
+}
+
 @(private = "file", require_results)
 _extract_e2e_diag_code :: proc(msg: string, fallback: string) -> string {
 	if len(msg) >= 8 && msg[0] == 'E' && msg[1] == '[' && msg[7] == ']' {
@@ -147,6 +173,13 @@ _cmd_test_e2e :: proc(
 		return .IO_Error
 	}
 	defer delete(pos_paths)
+
+	cli_chrome_args, ca_err := make([dynamic]string, 0, 4, allocator)
+	if ca_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(cli_chrome_args)
 
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
@@ -271,6 +304,23 @@ _cmd_test_e2e :: proc(
 				cli_browser = val
 				continue
 			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--chrome-arg"); matched {
+				if !ok {
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--chrome-arg' requires a Chrome CLI flag starting with '-'")
+					return .Usage_Or_Config
+				}
+				if reason, valid := bproc.validate_chrome_arg(val); !valid {
+					msg := fmt.aprintf("error: invalid '--chrome-arg' value '%s': %s", val, reason, allocator = allocator)
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg)
+					delete(msg, allocator)
+					return .Usage_Or_Config
+				}
+				if _, app_err := append(&cli_chrome_args, val); app_err != .None {
+					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
+					return .IO_Error
+				}
+				continue
+			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--viewport"); matched {
 				if !ok {
 					_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--viewport' requires a preset (desktop|laptop|tablet|mobile) or WxH")
@@ -361,6 +411,13 @@ _cmd_test_e2e :: proc(
 	defer config.config_destroy(&cfg)
 
 	e2e_cfg := cfg.test.e2e
+
+	merged_chrome_args, mca_ok := _merge_chrome_args(e2e_cfg.chrome_args, cli_chrome_args[:], allocator)
+	if !mca_ok {
+		_emit_e2e_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(merged_chrome_args, allocator)
 
 	// Fail-fast validation for `--replay <seed|file>` BEFORE discovering scenarios or launching dev server / Chrome.
 	if has_replay {
@@ -468,6 +525,7 @@ _cmd_test_e2e :: proc(
 				base_url_override     = replay_base,
 				browser_opts          = bproc.Chrome_Options{
 					browser_path       = browser_bin_r,
+					extra_args         = merged_chrome_args,
 					sandbox            = _map_no_sandbox_to_proc_mode(eff_no_sandbox_r),
 					startup_timeout_ms = e2e_cfg.launch_timeout_ms,
 					viewport_width     = vw_r,
@@ -761,6 +819,7 @@ _cmd_test_e2e :: proc(
 
 	chrome_opts := bproc.Chrome_Options{
 		browser_path       = browser_bin,
+		extra_args         = merged_chrome_args,
 		sandbox            = _map_no_sandbox_to_proc_mode(eff_no_sandbox),
 		startup_timeout_ms = e2e_cfg.launch_timeout_ms,
 		viewport_width     = vw,
@@ -1006,6 +1065,7 @@ _write_test_e2e_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"  --url <url>                  Override base URL\n" +
 		"  --steps <json>               Run inline JSON step array or scenario object\n" +
 		"  --browser <path>             Explicit Chrome/Chromium binary path\n" +
+		"  --chrome-arg <flag>          Extra Chrome CLI flag (repeatable; e.g. --use-gl=angle)\n" +
 		"  --headed                     Run Chrome with visible window\n" +
 		"  --headless                   Run Chrome headless (default)\n" +
 		"  --viewport <preset|WxH>      desktop|laptop|tablet|mobile or WxH (default: 1280x720)\n" +

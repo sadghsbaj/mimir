@@ -329,6 +329,13 @@ _cmd_browser_start :: proc(
 	explicit_cfg := ""
 	json_mode := _args_has_json_flag(args)
 
+	cli_chrome_args, ca_err := make([dynamic]string, 0, 4, allocator)
+	if ca_err != .None {
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", session_name, allocator)
+		return .IO_Error
+	}
+	defer delete(cli_chrome_args)
+
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if arg == "-h" || arg == "--help" {
@@ -340,6 +347,7 @@ _cmd_browser_start :: proc(
 				"  --session <name>       Named browser session (default: default)\n" +
 				"  --url <url>            Initial URL to open after launch\n" +
 				"  --browser <path>       Explicit Chrome/Chromium binary path\n" +
+				"  --chrome-arg <flag>    Extra Chrome CLI flag (repeatable; e.g. --use-gl=angle)\n" +
 				"  --headed               Run Chrome with visible window\n" +
 				"  --headless             Run Chrome headless (default)\n" +
 				"  --viewport <preset|WxH> desktop|laptop|tablet|mobile or WxH\n" +
@@ -385,6 +393,23 @@ _cmd_browser_start :: proc(
 				return .Usage_Or_Config
 			}
 			cli_browser = val
+			continue
+		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--chrome-arg"); matched {
+			if !ok {
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--chrome-arg' requires a Chrome CLI flag starting with '-'", "", allocator)
+				return .Usage_Or_Config
+			}
+			if reason, valid := bproc.validate_chrome_arg(val); !valid {
+				msg := fmt.aprintf("error: invalid '--chrome-arg' value '%s': %s", val, reason, allocator = allocator)
+				_emit_browser_error(io_ctx, json_mode, "USAGE_ERROR", msg, "", allocator)
+				delete(msg, allocator)
+				return .Usage_Or_Config
+			}
+			if _, app_err := append(&cli_chrome_args, val); app_err != .None {
+				_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", session_name, allocator)
+				return .IO_Error
+			}
 			continue
 		}
 		if val, matched, ok := _parse_flag_value(args, &i, "--viewport"); matched {
@@ -532,7 +557,14 @@ _cmd_browser_start :: proc(
 	expect_buf: [24]u8 = ---
 	expect_str := strconv.write_int(expect_buf[:], i64(e2e_cfg.expect_timeout_ms), 10)
 
-	serve_args, sa_err := make([dynamic]string, 0, 28, allocator)
+	merged_chrome_args, mca_ok := _merge_chrome_args(e2e_cfg.chrome_args, cli_chrome_args[:], allocator)
+	if !mca_ok {
+		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", sanitized_sess, allocator)
+		return .IO_Error
+	}
+	defer delete(merged_chrome_args, allocator)
+
+	serve_args, sa_err := make([dynamic]string, 0, 28 + len(merged_chrome_args) * 2, allocator)
 	if sa_err != .None {
 		_emit_browser_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", sanitized_sess, allocator)
 		return .IO_Error
@@ -540,7 +572,7 @@ _cmd_browser_start :: proc(
 	defer delete(serve_args)
 
 	// P0-4, P1-3 & T7 P1-10: Do NOT pass --url to _serve (initial goto runs over IPC after READY!);
-	// forward --launch-timeout, --action-timeout, --navigation-timeout, --expect-timeout, and --testid-attr to _serve.
+	// forward --launch-timeout, --action-timeout, --navigation-timeout, --expect-timeout, --testid-attr, and --chrome-arg to _serve.
 	_, _ = append(&serve_args,
 		"browser",
 		"_serve",
@@ -559,6 +591,9 @@ _cmd_browser_start :: proc(
 	)
 	if len(e2e_cfg.testid_attr) > 0 {
 		_, _ = append(&serve_args, "--testid-attr", e2e_cfg.testid_attr)
+	}
+	for ca in merged_chrome_args {
+		_, _ = append(&serve_args, "--chrome-arg", ca)
 	}
 
 	_, ready_line, spawn_err := daemon.spawn_detached_self(serve_args[:], launch_timeout, allocator)
@@ -2908,6 +2943,12 @@ _cmd_browser_serve :: proc(
 	headed := false
 	no_sandbox := config.Test_E2E_No_Sandbox.Auto
 
+	chrome_args, ca_err := make([dynamic]string, 0, 4, allocator)
+	if ca_err != .None {
+		return .IO_Error
+	}
+	defer delete(chrome_args)
+
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if arg == "--headed" {
@@ -2993,6 +3034,12 @@ _cmd_browser_serve :: proc(
 			}
 			continue
 		}
+		if val, matched, ok := _parse_flag_value(args, &i, "--chrome-arg"); matched {
+			if ok {
+				_, _ = append(&chrome_args, val)
+			}
+			continue
+		}
 	}
 
 	ready_fd := i32(-1)
@@ -3018,6 +3065,7 @@ _cmd_browser_serve :: proc(
 			install_signal_handlers = true,
 			browser_opts            = bproc.Chrome_Options{
 				browser_path       = browser_bin,
+				extra_args         = chrome_args[:],
 				sandbox            = _map_no_sandbox_to_proc_mode(no_sandbox),
 				startup_timeout_ms = launch_timeout_ms,
 				headed             = headed,

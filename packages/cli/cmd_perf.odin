@@ -500,6 +500,13 @@ _cmd_perf_e2e :: proc(
 	json_mode := _has_json_flag(args)
 	end_of_flags := false
 
+	cli_chrome_args, ca_err := make([dynamic]string, 0, 4, allocator)
+	if ca_err != .None {
+		_emit_perf_error(io_ctx, json_mode, "IO_ERROR", "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(cli_chrome_args)
+
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if !end_of_flags {
@@ -551,6 +558,20 @@ _cmd_perf_e2e :: proc(
 			if val, matched, ok := _parse_flag_value(args, &i, "--browser"); matched {
 				if !ok { _emit_perf_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--browser' requires a path"); return .Usage_Or_Config }
 				cli_browser = val; continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--chrome-arg"); matched {
+				if !ok { _emit_perf_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--chrome-arg' requires a Chrome CLI flag starting with '-'"); return .Usage_Or_Config }
+				if reason, valid := bproc.validate_chrome_arg(val); !valid {
+					msg := fmt.aprintf("error: invalid '--chrome-arg' value '%s': %s", val, reason, allocator = allocator)
+					_emit_perf_error(io_ctx, json_mode, "USAGE_ERROR", msg)
+					delete(msg, allocator)
+					return .Usage_Or_Config
+				}
+				if _, app_err := append(&cli_chrome_args, val); app_err != .None {
+					_emit_perf_error(io_ctx, json_mode, "IO_ERROR", "error: out of memory")
+					return .IO_Error
+				}
+				continue
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--viewport"); matched {
 				if !ok { _emit_perf_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--viewport' requires preset or WxH"); return .Usage_Or_Config }
@@ -742,6 +763,13 @@ _cmd_perf_e2e :: proc(
 	eff_headed := flag_headed if (flag_headed || flag_headless) else !e2e_cfg.headless
 	eff_no_sandbox := cli_no_sandbox if has_no_sandbox else e2e_cfg.no_sandbox
 
+	merged_chrome_args, mca_ok := _merge_chrome_args(e2e_cfg.chrome_args, cli_chrome_args[:], allocator)
+	if !mca_ok {
+		_emit_perf_error(io_ctx, json_mode, "IO_ERROR", "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(merged_chrome_args, allocator)
+
 	res := perf.run_browser_perf(
 		perf.Browser_Perf_Options{
 			workspace_root    = cfg.project_root,
@@ -752,6 +780,7 @@ _cmd_perf_e2e :: proc(
 			default_base_url  = resolved_url if len(resolved_url) > 0 else "",
 			browser_opts   = bproc.Chrome_Options{
 				browser_path       = browser_bin,
+				extra_args         = merged_chrome_args,
 				sandbox            = _map_no_sandbox_to_proc_mode(eff_no_sandbox),
 				startup_timeout_ms = e2e_cfg.launch_timeout_ms,
 				viewport_width     = vw,
@@ -1042,6 +1071,7 @@ _write_perf_e2e_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"  --leak-from-step <N>   Start leak loop at 1-based step N (implies --leak)\n" +
 		"  --top <N>              Top-N CPU hotspots (default: 5)\n" +
 		"  --browser <path>       Explicit Chrome/Chromium binary path\n" +
+		"  --chrome-arg <flag>    Extra Chrome CLI flag (repeatable; e.g. --use-gl=angle)\n" +
 		"  --viewport <preset|W>  desktop|laptop|tablet|mobile or WxH\n" +
 		"  --headed|--headless    Visible or headless Chrome (default: headless)\n" +
 		"  --no-sandbox <mode>    Chrome sandbox policy: auto|always|never\n" +

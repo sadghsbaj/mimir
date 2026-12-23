@@ -148,7 +148,7 @@ TEST_FUZZ_KEYS := [7]string{
 
 @(private = "file")
 @(rodata)
-TEST_E2E_KEYS := [26]string{
+TEST_E2E_KEYS := [27]string{
 	"dir",
 	"pattern",
 	"url",
@@ -159,6 +159,7 @@ TEST_E2E_KEYS := [26]string{
 	"ready_timeout_ms",
 	"reuse_existing_server",
 	"browser",
+	"chrome_args",
 	"headless",
 	"no_sandbox",
 	"viewport",
@@ -1419,6 +1420,11 @@ _validate_test_e2e :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				cfg.test.e2e.browser = b
 			}
 
+		case "chrome_args":
+			if args, ok := _validate_e2e_chrome_args(cfg, &entry.value); ok {
+				cfg.test.e2e.chrome_args = args
+			}
+
 		case "headless":
 			if v, ok := _expect_bool(cfg, &entry.value, "test.e2e.headless"); ok {
 				cfg.test.e2e.headless = v
@@ -1576,7 +1582,7 @@ _validate_test_e2e :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"dir | pattern | url | start_command | ready_path | ready_contains | ready_url_pattern | ready_timeout_ms | reuse_existing_server | browser | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | ignore_console_errors | ignore_network_urls | screenshot_on_failure | max_runs | idle_timeout_s | chaos",
+				"dir | pattern | url | start_command | ready_path | ready_contains | ready_url_pattern | ready_timeout_ms | reuse_existing_server | browser | chrome_args | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | ignore_console_errors | ignore_network_urls | screenshot_on_failure | max_runs | idle_timeout_s | chaos",
 				entry.key,
 				TEST_E2E_KEYS[:],
 			)
@@ -3817,6 +3823,139 @@ _expect_e2e_browser :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
 		return "", false
 	}
 	return val.str_val, true
+}
+
+@(private = "file", require_results)
+_ascii_eq_lower :: proc "contextless" (s: string, lower_lit: string) -> bool {
+	if len(s) != len(lower_lit) {
+		return false
+	}
+	for i in 0 ..< len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 32
+		}
+		if c != lower_lit[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_validate_single_chrome_arg :: proc "contextless" (arg: string) -> (expected: string, hint: string, ok: bool) {
+	if len(arg) == 0 {
+		return "Chrome CLI flag starting with '-'", "test.e2e.chrome_args elements must be non-empty Chrome flags starting with '-'", false
+	}
+	for i in 0 ..< len(arg) {
+		c := arg[i]
+		if c == 0 || c == '\r' || c == '\n' {
+			return "Chrome CLI flag without control chars", "test.e2e.chrome_args elements must not contain NUL or newline characters", false
+		}
+	}
+	if arg[0] != '-' {
+		return "Chrome CLI flag starting with '-'", "test.e2e.chrome_args elements must start with '-' (e.g. \"--use-gl=angle\"); positional URLs/paths are not allowed", false
+	}
+	rest := arg[2:] if (len(arg) >= 2 && arg[1] == '-') else arg[1:]
+	if len(rest) == 0 {
+		return "Chrome CLI flag starting with '-'", "test.e2e.chrome_args elements must include a flag name after '-'", false
+	}
+	eq_idx := -1
+	for i in 0 ..< len(rest) {
+		if rest[i] == '=' {
+			eq_idx = i
+			break
+		}
+	}
+	name := rest[:eq_idx] if eq_idx >= 0 else rest
+	if len(name) == 0 {
+		return "Chrome CLI flag starting with '-'", "test.e2e.chrome_args elements must include a flag name before '='", false
+	}
+	for i in 0 ..< len(name) {
+		if name[i] == ' ' || name[i] == '\t' {
+			return "single Chrome CLI flag token", "test.e2e.chrome_args flag names must not contain spaces; split separate flags into separate array items", false
+		}
+	}
+	if _ascii_eq_lower(name, "remote-debugging-port") {
+		return "non-reserved Chrome flag", "flag '--remote-debugging-port' is managed by Mimir for CDP isolation", false
+	}
+	if _ascii_eq_lower(name, "remote-debugging-pipe") {
+		return "non-reserved Chrome flag", "flag '--remote-debugging-pipe' is managed by Mimir (CDP uses loopback WebSocket)", false
+	}
+	if _ascii_eq_lower(name, "remote-debugging-address") {
+		return "non-reserved Chrome flag", "flag '--remote-debugging-address' is managed by Mimir (loopback 127.0.0.1 only)", false
+	}
+	if _ascii_eq_lower(name, "user-data-dir") {
+		return "non-reserved Chrome flag", "flag '--user-data-dir' is managed by Mimir for isolated temporary profiles", false
+	}
+	if _ascii_eq_lower(name, "headless") {
+		return "non-reserved Chrome flag", "flag '--headless' is managed by Mimir; configure [test.e2e].headless or pass --headed/--headless", false
+	}
+	return "", "", true
+}
+
+@(private = "file", require_results)
+_validate_e2e_chrome_args :: proc(cfg: ^Config, val: ^toml.Value) -> ([]string, bool) {
+	if val.kind != .Array {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			"string[]",
+			_toml_kind_name(val.kind),
+			"test.e2e.chrome_args must be an array of Chrome CLI flags (e.g. [\"--use-gl=angle\", \"--use-angle=swiftshader\"])",
+		)
+		return nil, false
+	}
+
+	if len(val.array) == 0 {
+		return nil, true
+	}
+
+	out, alloc_err := arena.alloc_slice(&cfg.arena, string, len(val.array))
+	if alloc_err != nil {
+		_emit_oom(cfg)
+		return nil, false
+	}
+
+	all_ok := true
+	valid_n := 0
+	for &elem in val.array {
+		if elem.kind != .String {
+			all_ok = false
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_TYPE_MISMATCH,
+				elem.span,
+				"config.type_mismatch",
+				"string",
+				_toml_kind_name(elem.kind),
+				"test.e2e.chrome_args elements must be strings",
+			)
+			continue
+		}
+		if expected, hint, ok := _validate_single_chrome_arg(elem.str_val); !ok {
+			all_ok = false
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_VALUE_OUT_OF_RANGE,
+				elem.span,
+				"config.value_out_of_range",
+				expected,
+				elem.str_val,
+				hint,
+			)
+			continue
+		}
+		out[valid_n] = elem.str_val
+		valid_n += 1
+	}
+
+	if !all_ok {
+		return nil, false
+	}
+	return out[:valid_n], true
 }
 
 @(private = "file", require_results)
