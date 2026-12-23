@@ -201,6 +201,9 @@ Type_Store :: struct {
 
 	// Set when `make_union` exceeds `MAX_UNION_CONSTITUENTS` (TS2590 guard; decoupled from `diag`).
 	union_complexity_exceeded: bool,
+
+	// True iff any `const` type parameter (`<const T>`) has been created in this store.
+	has_const_type_param: bool,
 }
 
 // Initialize a dual-allocator Type_Store with all 24 reserved intrinsic singleton slots populated.
@@ -2233,6 +2236,9 @@ make_type_param :: proc(
 	})
 	if h_err != nil {
 		return TYPE_NONE, h_err
+	}
+	if is_const {
+		s.has_const_type_param = true
 	}
 	return id, nil
 }

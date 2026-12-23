@@ -856,8 +856,15 @@ _build_signature_from_parts :: proc(
 	min_args: u32 = 0
 	has_rest := false
 
+	has_lit_param := false
+
 	if formal_params != nil {
 		for &p in formal_params.items {
+			if !has_lit_param && p.type_annotation != nil {
+				if _, is_lit := p.type_annotation.(^ast.Ts_Literal_Type); is_lit {
+					has_lit_param = true
+				}
+			}
 			is_opt := (.Optional in p.flags) || (p.initializer != nil)
 			if !is_opt {
 				min_args += 1
@@ -923,16 +930,17 @@ _build_signature_from_parts :: proc(
 	}
 
 	sig_id, _ := ct.store_add_signature(&c.store, ct.Signature{
-		type_params   = tparams,
-		params        = params_view,
-		decl          = binder.Node_Ref{file = file_id, node = decl_node},
-		predicate     = pred,
-		this_param    = this_t,
-		return_type   = ret_t,
-		min_arg_count = min_args,
-		has_rest      = has_rest,
-		is_abstract   = is_abstract,
-		is_method     = is_method,
+		type_params         = tparams,
+		params              = params_view,
+		decl                = binder.Node_Ref{file = file_id, node = decl_node},
+		predicate           = pred,
+		this_param          = this_t,
+		return_type         = ret_t,
+		min_arg_count       = min_args,
+		has_rest            = has_rest,
+		is_abstract         = is_abstract,
+		is_method           = is_method,
+		literal_param_state = .True if has_lit_param else .False,
 	})
 	return sig_id
 }
@@ -1168,7 +1176,7 @@ _resolve_and_check_type_args_buf :: proc(
 			}
 			if c.diags != nil {
 				arg_span := ast.ts_type_span(ta_node.params[i])
-				if c.members_resolving_depth > 0 {
+				if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 {
 					_, _ = append(&c.pending_constraint_checks, Pending_Constraint_Check{
 						file_id    = file_id,
 						span       = arg_span,
@@ -1808,6 +1816,87 @@ evaluate_conditional_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_I
 	return eval_conditional_type(c, cond_id)
 }
 
+@(private = "package", require_results)
+_resolve_non_generic_mapped_alias :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	sym_id: binder.Symbol_Id,
+	n: ^ast.Ts_Mapped_Type,
+) -> ct.Type_Id {
+	if n == nil || n.type_parameter == nil {
+		return ct.TYPE_ERROR
+	}
+	tp_id := _get_or_make_type_param(c, file_id, n.type_parameter)
+	constraint_t := ct.TYPE_NONE
+	homomorphic_src := ct.TYPE_NONE
+	direct_keyof := false
+	if n.type_parameter.constraint != nil {
+		if op, is_op := n.type_parameter.constraint.(^ast.Ts_Type_Operator); is_op && op != nil && op.op == .Keyof {
+			homomorphic_src = get_type_from_type_node(c, file_id, op.type_annotation)
+			direct_keyof = true
+			if n.name_type == nil {
+				hs := _unwrap_algebra_wrapper_pkg(c, homomorphic_src)
+				if ct.store_kind(&c.store, hs) == .Object {
+					constraint_t, _ = ct.make_index_type(&c.store, hs)
+				} else {
+					constraint_t = eval_keyof_type(c, homomorphic_src)
+				}
+			} else {
+				constraint_t = eval_keyof_type(c, homomorphic_src)
+			}
+		} else {
+			constraint_t = get_type_from_type_node(c, file_id, n.type_parameter.constraint)
+		}
+	}
+	name_t := ct.TYPE_NONE
+	if n.name_type != nil {
+		name_t = get_type_from_type_node(c, file_id, n.name_type)
+	}
+	ro_mod := _mapped_mod_from_ast(n.readonly)
+	opt_mod := _mapped_mod_from_ast(n.optional)
+
+	mapped_id, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
+		decl            = binder.Node_Ref{file = file_id, node = n.id},
+		type_param      = tp_id,
+		constraint_type = constraint_t,
+		name_type       = name_t,
+		template_type   = ct.TYPE_NONE,
+		readonly_mod    = ro_mod,
+		optional_mod    = opt_mod,
+	})
+	// Register the `.Mapped` shell in `c.declared_types[sym_id]` BEFORE resolving its template
+	// so recursive/mutually-recursive aliases (`JsonObject <-> JsonValue`, `DependencyOverrides`)
+	// resolve back to `mapped_id` cleanly without triggering `T3157 circular_type`.
+	if sym_id != binder.SYMBOL_ID_NONE && int(sym_id) < len(c.declared_types) {
+		c.declared_types[sym_id] = mapped_id
+	}
+
+	if n.type_annotation != nil && !direct_keyof && name_t == ct.TYPE_NONE &&
+		!could_contain_type_variables(c, constraint_t) &&
+		_type_node_refs_resolving_alias(c, file_id, n.type_annotation) {
+		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+			type_id   = mapped_id,
+			file_id   = file_id,
+			node      = n.id,
+			kind      = .Type_Literal,
+			this_type = c.cur_this_type,
+		})
+		return mapped_id
+	}
+
+	tmpl_t := ct.TYPE_ANY
+	if n.type_annotation != nil {
+		tmpl_t = get_type_from_type_node(c, file_id, n.type_annotation)
+	}
+	if md := ct.store_mapped(&c.store, mapped_id); md != nil {
+		md.template_type = tmpl_t
+	}
+	if mh := ct.store_header(&c.store, mapped_id); mh != nil {
+		mh.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+	}
+	return eval_mapped_type_or_defer(c, mapped_id, homomorphic_src, direct_keyof)
+}
+
 @(private = "file", require_results)
 _type_from_mapped_type :: proc(
 	c: ^Checker,
@@ -1843,13 +1932,38 @@ _type_from_mapped_type :: proc(
 	if n.name_type != nil {
 		name_t = get_type_from_type_node(c, file_id, n.name_type)
 	}
+	ro_mod := _mapped_mod_from_ast(n.readonly)
+	opt_mod := _mapped_mod_from_ast(n.optional)
+
+	// Defer mapped type template resolution inside recursive alias unions/intersections
+	// (e.g. `type JsonifiableObject = { [K in string]: Jsonifiable | undefined } | { toJSON: ... }`).
+	if c.resolving_type_alias_depth > 0 && n.type_annotation != nil &&
+		!direct_keyof && name_t == ct.TYPE_NONE &&
+		!could_contain_type_variables(c, constraint_t) &&
+		_type_node_refs_resolving_alias(c, file_id, n.type_annotation) {
+		mapped_id, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
+			decl            = binder.Node_Ref{file = file_id, node = n.id},
+			type_param      = tp_id,
+			constraint_type = constraint_t,
+			name_type       = name_t,
+			template_type   = ct.TYPE_NONE,
+			readonly_mod    = ro_mod,
+			optional_mod    = opt_mod,
+		})
+		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+			type_id   = mapped_id,
+			file_id   = file_id,
+			node      = n.id,
+			kind      = .Type_Literal,
+			this_type = c.cur_this_type,
+		})
+		return mapped_id
+	}
+
 	tmpl_t := ct.TYPE_ANY
 	if n.type_annotation != nil {
 		tmpl_t = get_type_from_type_node(c, file_id, n.type_annotation)
 	}
-
-	ro_mod := _mapped_mod_from_ast(n.readonly)
-	opt_mod := _mapped_mod_from_ast(n.optional)
 
 	mapped_id, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
 		decl            = binder.Node_Ref{file = file_id, node = n.id},
@@ -1861,6 +1975,39 @@ _type_from_mapped_type :: proc(
 		optional_mod    = opt_mod,
 	})
 	return eval_mapped_type_or_defer(c, mapped_id, homomorphic_src, direct_keyof)
+}
+
+@(private = "package")
+_populate_deferred_mapped_template :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	mapped_id: ct.Type_Id,
+	node_id: syntax.Node_Id,
+) {
+	md := ct.store_mapped(&c.store, mapped_id)
+	if md == nil || md.template_type != ct.TYPE_NONE {
+		return
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(node_id) >= len(f.nodes) {
+		md.template_type = ct.TYPE_ANY
+		return
+	}
+	n, ok := f.nodes[node_id].(^ast.Ts_Mapped_Type)
+	if !ok || n == nil || n.type_annotation == nil {
+		md.template_type = ct.TYPE_ANY
+		return
+	}
+	// Guard against re-entrant template evaluation.
+	md.template_type = ct.TYPE_ANY
+	tmpl_t := get_type_from_type_node(c, file_id, n.type_annotation)
+	if md2 := ct.store_mapped(&c.store, mapped_id); md2 != nil {
+		md2.template_type = tmpl_t
+		md2.resolved_object = ct.TYPE_NONE
+	}
+	if mh := ct.store_header(&c.store, mapped_id); mh != nil {
+		mh.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+	}
 }
 
 @(private = "file", require_results)
@@ -1879,6 +2026,9 @@ _mapped_mod_from_ast :: proc "contextless" (m: ast.Ts_Mapped_Type_Modifier) -> c
 // Evaluate a Mapped type into a concrete Object, Tuple, or Array when concrete.
 @(require_results)
 resolve_mapped_type :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Type_Id {
+	if md := ct.store_mapped(&c.store, mapped_id); md != nil && md.template_type == ct.TYPE_NONE && md.decl != binder.NODE_REF_NONE {
+		_populate_deferred_mapped_template(c, md.decl.file, mapped_id, md.decl.node)
+	}
 	return eval_mapped_type(c, mapped_id)
 }
 
@@ -3473,6 +3623,13 @@ _instantiate_type_body :: proc(
 		if md == nil {
 			return type_id, false
 		}
+		if md.template_type == ct.TYPE_NONE && md.decl != binder.NODE_REF_NONE {
+			_populate_deferred_mapped_template(c, md.decl.file, type_id, md.decl.node)
+			md = ct.store_mapped(&c.store, type_id)
+			if md == nil {
+				return type_id, false
+			}
+		}
 		data := md^
 		origin := data.origin if data.origin != ct.TYPE_NONE else type_id
 		hits_before := c.instantiation_limit_hits
@@ -5022,18 +5179,19 @@ instantiate_signature :: proc(
 	res_id := sig_id
 	if changed {
 		new_id, _ := ct.store_add_signature(&c.store, ct.Signature{
-			type_params   = new_tparams,
-			params        = params_copy,
-			decl          = s.decl,
-			predicate     = new_pred,
-			this_param    = new_this,
-			return_type   = new_ret,
-			min_arg_count = s.min_arg_count,
-			target        = origin_sig,
-			mapper        = stored_mapper,
-			has_rest      = s.has_rest,
-			is_abstract   = s.is_abstract,
-			is_method     = s.is_method,
+			type_params         = new_tparams,
+			params              = params_copy,
+			decl                = s.decl,
+			predicate           = new_pred,
+			this_param          = new_this,
+			return_type         = new_ret,
+			min_arg_count       = s.min_arg_count,
+			target              = origin_sig,
+			mapper              = stored_mapper,
+			has_rest            = s.has_rest,
+			is_abstract         = s.is_abstract,
+			is_method           = s.is_method,
+			literal_param_state = s.literal_param_state,
 		})
 		res_id = new_id
 	}
@@ -5179,12 +5337,13 @@ _type_args_ref_resolving_alias :: proc(
 	file_id: binder.File_Id,
 	ta: ^ast.Ts_Type_Parameter_Instantiation,
 	depth: int = 0,
+	visited: ^[dynamic; 16]binder.Symbol_Id = nil,
 ) -> bool {
 	if ta == nil {
 		return false
 	}
 	for p in ta.params {
-		if _type_node_refs_resolving_alias(c, file_id, p, depth + 1) {
+		if _type_node_refs_resolving_alias(c, file_id, p, depth + 1, visited) {
 			return true
 		}
 	}
@@ -5197,18 +5356,19 @@ _tuple_elem_refs_resolving_alias :: proc(
 	file_id: binder.File_Id,
 	el: ast.Ts_Tuple_Elem,
 	depth: int,
+	visited: ^[dynamic; 16]binder.Symbol_Id = nil,
 ) -> bool {
 	if v, is_opt := el.(^ast.Ts_Optional_Type); is_opt {
-		return v != nil && _type_node_refs_resolving_alias(c, file_id, v.type_annotation, depth + 1)
+		return v != nil && _type_node_refs_resolving_alias(c, file_id, v.type_annotation, depth + 1, visited)
 	}
 	if v, is_rest := el.(^ast.Ts_Rest_Type); is_rest {
-		return v != nil && _type_node_refs_resolving_alias(c, file_id, v.type_annotation, depth + 1)
+		return v != nil && _type_node_refs_resolving_alias(c, file_id, v.type_annotation, depth + 1, visited)
 	}
 	if v, is_named := el.(^ast.Ts_Named_Tuple_Member); is_named {
-		return v != nil && _tuple_elem_refs_resolving_alias(c, file_id, v.element_type, depth + 1)
+		return v != nil && _tuple_elem_refs_resolving_alias(c, file_id, v.element_type, depth + 1, visited)
 	}
 	if ty, ok := ast.ts_tuple_elem_as_type(el); ok {
-		return _type_node_refs_resolving_alias(c, file_id, ty, depth + 1)
+		return _type_node_refs_resolving_alias(c, file_id, ty, depth + 1, visited)
 	}
 	return false
 }
@@ -5219,9 +5379,15 @@ _type_node_refs_resolving_alias :: proc(
 	file_id: binder.File_Id,
 	tn: ast.Ts_Type,
 	depth: int = 0,
+	visited: ^[dynamic; 16]binder.Symbol_Id = nil,
 ) -> bool {
 	if tn == nil || depth >= 32 {
 		return false
+	}
+	local_visited: [dynamic; 16]binder.Symbol_Id
+	vis := visited
+	if vis == nil {
+		vis = &local_visited
 	}
 	#partial switch n in tn {
 	case ^ast.Ts_Type_Reference:
@@ -5236,24 +5402,48 @@ _type_node_refs_resolving_alias :: proc(
 			if int(sym_id) < len(c.resolving_declared) && c.resolving_declared[sym_id] {
 				return true
 			}
+			// Follow unresolved non-generic type aliases to catch mutually recursive cycles
+			// (e.g. `StructuredCloneableCollection <-> StructuredCloneable`, `JsonifiableObject <-> Jsonifiable`).
+			if n.type_arguments == nil && depth < 8 &&
+				int(sym_id) < len(c.declared_types) && c.declared_types[sym_id] == ct.TYPE_NONE {
+				sym := binder.get_symbol(c.pb, sym_id)
+				if sym != nil && (.Type_Alias in sym.flags) {
+					seen := false
+					for prev in vis {
+						if prev == sym_id {
+							seen = true
+							break
+						}
+					}
+					if !seen && len(vis) < cap(vis) {
+						append(vis, sym_id)
+						if alias_decl, alias_file := _find_type_alias_decl(c, sym); alias_decl != nil &&
+							alias_decl.type_parameters == nil && alias_decl.type_annotation != nil {
+							if _type_node_refs_resolving_alias(c, alias_file, alias_decl.type_annotation, depth + 1, vis) {
+								return true
+							}
+						}
+					}
+				}
+			}
 		}
-		return _type_args_ref_resolving_alias(c, file_id, n.type_arguments, depth + 1)
+		return _type_args_ref_resolving_alias(c, file_id, n.type_arguments, depth + 1, vis)
 
 	case ^ast.Ts_Parenthesized_Type:
-		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1)
+		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1, vis)
 
 	case ^ast.Ts_Array_Type:
-		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.element_type, depth + 1)
+		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.element_type, depth + 1, vis)
 
 	case ^ast.Ts_Type_Operator:
-		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1)
+		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1, vis)
 
 	case ^ast.Ts_Union_Type:
 		if n == nil {
 			return false
 		}
 		for t in n.types {
-			if _type_node_refs_resolving_alias(c, file_id, t, depth + 1) {
+			if _type_node_refs_resolving_alias(c, file_id, t, depth + 1, vis) {
 				return true
 			}
 		}
@@ -5264,7 +5454,7 @@ _type_node_refs_resolving_alias :: proc(
 			return false
 		}
 		for t in n.types {
-			if _type_node_refs_resolving_alias(c, file_id, t, depth + 1) {
+			if _type_node_refs_resolving_alias(c, file_id, t, depth + 1, vis) {
 				return true
 			}
 		}
@@ -5275,7 +5465,7 @@ _type_node_refs_resolving_alias :: proc(
 			return false
 		}
 		for el in n.element_types {
-			if _tuple_elem_refs_resolving_alias(c, file_id, el, depth + 1) {
+			if _tuple_elem_refs_resolving_alias(c, file_id, el, depth + 1, vis) {
 				return true
 			}
 		}
@@ -5285,33 +5475,33 @@ _type_node_refs_resolving_alias :: proc(
 		if n == nil {
 			return false
 		}
-		return _type_node_refs_resolving_alias(c, file_id, n.object_type, depth + 1) ||
-			_type_node_refs_resolving_alias(c, file_id, n.index_type, depth + 1)
+		return _type_node_refs_resolving_alias(c, file_id, n.object_type, depth + 1, vis) ||
+			_type_node_refs_resolving_alias(c, file_id, n.index_type, depth + 1, vis)
 
 	case ^ast.Ts_Conditional_Type:
 		if n == nil {
 			return false
 		}
-		return _type_node_refs_resolving_alias(c, file_id, n.check_type, depth + 1) ||
-			_type_node_refs_resolving_alias(c, file_id, n.extends_type, depth + 1) ||
-			_type_node_refs_resolving_alias(c, file_id, n.true_type, depth + 1) ||
-			_type_node_refs_resolving_alias(c, file_id, n.false_type, depth + 1)
+		return _type_node_refs_resolving_alias(c, file_id, n.check_type, depth + 1, vis) ||
+			_type_node_refs_resolving_alias(c, file_id, n.extends_type, depth + 1, vis) ||
+			_type_node_refs_resolving_alias(c, file_id, n.true_type, depth + 1, vis) ||
+			_type_node_refs_resolving_alias(c, file_id, n.false_type, depth + 1, vis)
 
 	case ^ast.Ts_Mapped_Type:
 		if n == nil {
 			return false
 		}
-		if n.type_parameter != nil && _type_node_refs_resolving_alias(c, file_id, n.type_parameter.constraint, depth + 1) {
+		if n.type_parameter != nil && _type_node_refs_resolving_alias(c, file_id, n.type_parameter.constraint, depth + 1, vis) {
 			return true
 		}
-		return _type_node_refs_resolving_alias(c, file_id, n.name_type, depth + 1) ||
-			_type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1)
+		return _type_node_refs_resolving_alias(c, file_id, n.name_type, depth + 1, vis) ||
+			_type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1, vis)
 
 	case ^ast.Jsdoc_Nullable_Type:
-		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1)
+		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1, vis)
 
 	case ^ast.Jsdoc_Non_Nullable_Type:
-		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1)
+		return n != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation, depth + 1, vis)
 	}
 	return false
 }
@@ -5455,7 +5645,11 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 
 			switch entry.kind {
 			case .Type_Literal, .Function_Type, .Constructor_Type:
-				ensure_object_members_resolved(c, entry.type_id)
+				if ct.store_kind(&c.store, entry.type_id) == .Mapped {
+					_populate_deferred_mapped_template(c, entry.file_id, entry.type_id, entry.node)
+				} else {
+					ensure_object_members_resolved(c, entry.type_id)
+				}
 
 			case .Array_Type:
 				if f := binder.get_file(c.pb, entry.file_id); f != nil && int(entry.node) < len(f.nodes) {

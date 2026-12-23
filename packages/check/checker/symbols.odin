@@ -157,8 +157,13 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 	}
 	c.declared_types[sym_id] = result
 
-	if is_type_alias && c.resolving_type_alias_depth == 0 && len(c.pending_deferred_types) > 0 {
-		_drain_pending_deferred_types(c)
+	if is_type_alias && c.resolving_type_alias_depth == 0 {
+		if len(c.pending_deferred_types) > 0 {
+			_drain_pending_deferred_types(c)
+		}
+		if c.members_resolving_depth == 0 && len(c.pending_constraint_checks) > 0 {
+			_drain_pending_constraint_checks(c)
+		}
 	}
 	return result
 }
@@ -993,9 +998,9 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		}
 	}
 
-	// Once all active object member resolutions have unwound, run deferred type-arg constraint checks
-	// so mutually recursive interfaces (`interface Base { f(): Box<Sub>; x: number }`) are 100% complete!
-	if c.members_resolving_depth == 0 && len(c.pending_constraint_checks) > 0 {
+	// Once all active object member & type alias resolutions have unwound, run deferred type-arg
+	// constraint checks so mutually recursive interfaces and aliases are 100% complete!
+	if c.members_resolving_depth == 0 && c.resolving_type_alias_depth == 0 && len(c.pending_constraint_checks) > 0 {
 		_drain_pending_constraint_checks(c)
 	}
 }
@@ -1071,6 +1076,9 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 
 @(private = "file")
 _drain_pending_constraint_checks :: proc(c: ^Checker) {
+	if c.diags == nil {
+		return
+	}
 	for len(c.pending_constraint_checks) > 0 {
 		batch, err := make([]Pending_Constraint_Check, len(c.pending_constraint_checks), c.heap_alloc)
 		if err != nil {
@@ -1175,7 +1183,7 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 			member_builder_add_call_sig(c, mb_mark, ns, true)
 		}
 		for sid in ctors_snap {
-			ns := instantiate_signature(c, sid, mapper) if mapper != ct.MAPPER_ID_NONE else sid
+			ns := _rebind_instantiated_sig_tparams(c, instantiate_signature(c, sid, mapper), mapper) if mapper != ct.MAPPER_ID_NONE else sid
 			member_builder_add_construct_sig(c, mb_mark, ns, true)
 		}
 		for ii in idx_snap {
@@ -1744,7 +1752,7 @@ _resolve_heritage_symbol :: proc(
 			file_id,
 			context_node,
 			atom,
-			binder.SYMBOL_TYPE_MASK | binder.SYMBOL_VALUE_MASK | {.Alias},
+			binder.SYMBOL_TYPE_MASK | binder.SYMBOL_VALUE_MASK | binder.SYMBOL_NAMESPACE_MASK | {.Alias},
 		)
 	case ^ast.Static_Member_Expr:
 		if e == nil {
@@ -1893,7 +1901,7 @@ _merge_base_type_into_object :: proc(
 		// Also rebind polymorphic `this_type`s inherited from non-generic base classes/interfaces
 		// (`interface ZodUUID extends ZodString`), ONLY when `base_id` actually mentions a `this_type`!
 		if dst_this != ct.TYPE_NONE && base_h != nil && (.Reference not_in base_h.object_flags) &&
-			_object_mentions_hierarchy_this(c, base_id) {
+			_object_has_polymorphic_this(c, base_id) {
 			this_tps: [dynamic; 32]ct.Type_Id
 			_collect_hierarchy_this_types_wide(c, base_id, &this_tps)
 			if len(this_tps) > 0 && !(len(this_tps) == 1 && this_tps[0] == dst_this) {
@@ -1976,7 +1984,7 @@ _merge_base_type_into_object :: proc(
 				inherited := p
 				inherited.flags += {.Inherited}
 				if inherit_mapper != ct.MAPPER_ID_NONE {
-					inherited.type_id = instantiate_type(c, p.type_id, inherit_mapper)
+					inherited.type_id = _rebind_instantiated_callable_tparams(c, instantiate_type(c, p.type_id, inherit_mapper), inherit_mapper)
 					if p.write_type_id != ct.TYPE_NONE {
 						inherited.write_type_id = instantiate_type(c, p.write_type_id, inherit_mapper)
 					}
@@ -1985,11 +1993,11 @@ _merge_base_type_into_object :: proc(
 			}
 		}
 		for sid in calls_snap {
-			ns := instantiate_signature(c, sid, inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
+			ns := _rebind_instantiated_sig_tparams(c, instantiate_signature(c, sid, inherit_mapper), inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
 			member_builder_add_call_sig(c, mb_mark^, ns, true)
 		}
 		for sid in ctors_snap {
-			ns := instantiate_signature(c, sid, inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
+			ns := _rebind_instantiated_sig_tparams(c, instantiate_signature(c, sid, inherit_mapper), inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
 			member_builder_add_construct_sig(c, mb_mark^, ns, true)
 		}
 		for ii in idx_snap {
@@ -2003,13 +2011,19 @@ _merge_base_type_into_object :: proc(
 		return
 	}
 
+	// Replayed deferred heritage merge adds members after initial freeze; invalidate cached
+	// polymorphic-this bit so the next check reflects newly inherited members.
+	if dh := ct.store_header(&c.store, dst_id); dh != nil {
+		dh.object_flags -= {.Polymorphic_This_Checked, .Has_Polymorphic_This}
+	}
+
 	for p in props_snap {
 		dst := ct.store_object(&c.store, dst_id)
 		if _, exists := ct.object_find_prop(&c.store, dst, p.name); !exists {
 			inherited := p
 			inherited.flags += {.Inherited}
 			if inherit_mapper != ct.MAPPER_ID_NONE {
-				inherited.type_id = instantiate_type(c, p.type_id, inherit_mapper)
+				inherited.type_id = _rebind_instantiated_callable_tparams(c, instantiate_type(c, p.type_id, inherit_mapper), inherit_mapper)
 				if p.write_type_id != ct.TYPE_NONE {
 					inherited.write_type_id = instantiate_type(c, p.write_type_id, inherit_mapper)
 				}
@@ -2018,11 +2032,11 @@ _merge_base_type_into_object :: proc(
 		}
 	}
 	for sid in calls_snap {
-		ns := instantiate_signature(c, sid, inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
+		ns := _rebind_instantiated_sig_tparams(c, instantiate_signature(c, sid, inherit_mapper), inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
 		_ = ct.object_add_call_sig(&c.store, dst_id, ns, true)
 	}
 	for sid in ctors_snap {
-		ns := instantiate_signature(c, sid, inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
+		ns := _rebind_instantiated_sig_tparams(c, instantiate_signature(c, sid, inherit_mapper), inherit_mapper) if inherit_mapper != ct.MAPPER_ID_NONE else sid
 		_ = ct.object_add_construct_sig(&c.store, dst_id, ns, true)
 	}
 	for ii in idx_snap {
@@ -3207,6 +3221,18 @@ _resolve_type_alias_body :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.T
 	if decl.type_parameters != nil {
 		tps := _resolve_type_param_list(c, file_id, decl.type_parameters)
 		delete(tps, c.heap_alloc)
+	} else if decl.type_annotation != nil {
+		inner_ann := decl.type_annotation
+		for {
+			if paren, is_p := inner_ann.(^ast.Ts_Parenthesized_Type); is_p && paren != nil {
+				inner_ann = paren.type_annotation
+				continue
+			}
+			break
+		}
+		if mapped_node, is_mapped := inner_ann.(^ast.Ts_Mapped_Type); is_mapped && mapped_node != nil {
+			return _resolve_non_generic_mapped_alias(c, file_id, sym.id, mapped_node)
+		}
 	}
 	t := get_type_from_type_node(c, file_id, decl.type_annotation)
 	return t
@@ -3932,7 +3958,7 @@ _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct
 
 	this_tps: [dynamic; 32]ct.Type_Id = ---
 	this_tps_len := 0
-	if _object_mentions_hierarchy_this(c, target) {
+	if _object_has_polymorphic_this(c, target) {
 		this_tps = {}
 		_collect_hierarchy_this_types_wide(c, target, &this_tps)
 		this_tps_len = len(this_tps)
@@ -4074,7 +4100,10 @@ get_property_of_type :: proc(
 			}
 			if p, ok := ct.object_find_prop(&c.store, obj, prop_name); ok {
 				prop := p^
-				if (.Reference not_in obj_flags) && (obj.this_type != ct.TYPE_NONE || len(ct.object_base_types(&c.store, obj)) > 0) {
+				cur_flags := ct.store_object_flags(&c.store, type_id)
+				if (.Reference not_in cur_flags) &&
+					((.Polymorphic_This_Checked not_in cur_flags) || (.Has_Polymorphic_This in cur_flags)) &&
+					(obj.this_type != ct.TYPE_NONE || len(ct.object_base_types(&c.store, obj)) > 0) {
 					prop = _instantiate_prop_this_types(c, prop, type_id, type_id)
 				}
 				return prop, true
@@ -4154,18 +4183,22 @@ get_property_of_type :: proc(
 		}
 
 		prop_stack: [16]ct.Type_Id = ---
-		prop_types, prop_heap := _stack_or_heap_alloc(ct.Type_Id, prop_stack[:], len(members_copy), c.heap_alloc)
+		prop_types, prop_heap := _stack_or_heap_alloc(ct.Type_Id, prop_stack[:], len(members_copy) + 1, c.heap_alloc)
 		defer if prop_heap {
 			delete(prop_types, c.heap_alloc)
 		}
-		if len(prop_types) != len(members_copy) {
+		if len(prop_types) != len(members_copy) + 1 {
 			c.oom = true
 			return {}, false
 		}
 		any_opt := false
 		any_ro := false
+		found_explicit := false
+		saw_empty_lit := false
+		saw_non_fresh_empty_lit := false
 		seen_prim_mask: u8 = 0
 		prop_len := 0
+		idx_key_type := ct.TYPE_NONE
 		for m in members_copy {
 			// Fast skip & dedup for primitive/unit literal unions (`"a" | "b" | ... | "z"`):
 			// unit types with no properties fail immediately; repeated literals of the same
@@ -4190,25 +4223,70 @@ get_property_of_type :: proc(
 				continue
 			}
 
-			p, ok := get_property_of_type(c, m, prop_name)
-			if !ok {
-				return {}, false
+			if p, ok := get_property_of_type(c, m, prop_name); ok {
+				found_explicit = true
+				if prim_bit != 0 {
+					seen_prim_mask |= prim_bit
+				}
+				pt := p.type_id
+				if .Optional in p.flags {
+					any_opt = true
+					if c.opts.strict_null_checks {
+						pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+					}
+				}
+				if .Readonly in p.flags {
+					any_ro = true
+				}
+				prop_types[prop_len] = pt
+				prop_len += 1
+				continue
 			}
-			if prim_bit != 0 {
-				seen_prim_mask |= prim_bit
+
+			// Fallback 1 (TS `getPropertyOfUnionOrIntersectionType`): check matching index signature!
+			if idx_key_type == ct.TYPE_NONE {
+				idx_key_type = _index_key_type_for_prop_name(c, prop_name)
 			}
-			pt := p.type_id
-			if .Optional in p.flags {
-				any_opt = true
-				if c.opts.strict_null_checks {
-					pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+			if idx_val, has_idx := get_index_value_of_type(c, m, idx_key_type); has_idx {
+				prop_types[prop_len] = idx_val
+				prop_len += 1
+				continue
+			}
+
+			// Fallback 2 (TS 3.5+ `isEmptyAnonymousObjectType`): an empty anonymous object literal `{}`
+			// in a union (`const { signal } = maybeObj ?? {}` or `const opts = maybeAllOpt || {}`)
+			// contributes `undefined` (optional) provided at least one other constituent declares `prop_name`.
+			if is_empty, is_fresh := _is_empty_object_literal(c, m); is_empty {
+				saw_empty_lit = true
+				if !is_fresh {
+					saw_non_fresh_empty_lit = true
+				}
+				continue
+			}
+
+			return {}, false
+		}
+		if !found_explicit {
+			return {}, false
+		}
+		if saw_non_fresh_empty_lit {
+			has_all_optional_obj := false
+			for m in members_copy {
+				if _object_all_props_optional(c, m) {
+					has_all_optional_obj = true
+					break
 				}
 			}
-			if .Readonly in p.flags {
-				any_ro = true
+			if !has_all_optional_obj {
+				return {}, false
 			}
-			prop_types[prop_len] = pt
-			prop_len += 1
+		}
+		if saw_empty_lit {
+			any_opt = true
+			if c.opts.strict_null_checks {
+				prop_types[prop_len] = ct.TYPE_UNDEFINED
+				prop_len += 1
+			}
 		}
 		res_t, _ := ct.make_union(&c.store, prop_types[:prop_len])
 		pf: ct.Prop_Flags
@@ -4277,6 +4355,9 @@ get_property_of_type :: proc(
 		}, true
 
 	case .Mapped:
+		if md := ct.store_mapped(&c.store, type_id); md != nil && md.template_type == ct.TYPE_NONE && md.decl != binder.NODE_REF_NONE {
+			_populate_deferred_mapped_template(c, md.decl.file, type_id, md.decl.node)
+		}
 		if p, found, handled, is_concrete := get_property_of_mapped_type(c, type_id, prop_name); handled {
 			if found {
 				return p, true
@@ -4312,7 +4393,12 @@ get_property_of_type :: proc(
 				ensure_object_members_resolved(c, con)
 				if cobj := ct.store_object(&c.store, con); cobj != nil {
 					if p, ok := ct.object_find_prop(&c.store, cobj, prop_name); ok {
-						return _instantiate_prop_this_types(c, p^, con, type_id), true
+						prop := p^
+						con_flags := ct.store_object_flags(&c.store, con)
+						if (.Polymorphic_This_Checked not_in con_flags) || (.Has_Polymorphic_This in con_flags) {
+							prop = _instantiate_prop_this_types(c, prop, con, type_id)
+						}
+						return prop, true
 					}
 				}
 			}
@@ -4355,6 +4441,9 @@ get_index_value_of_type :: proc(
 	}
 
 	if h.kind == .Mapped {
+		if md := ct.store_mapped(&c.store, obj_t); md != nil && md.template_type == ct.TYPE_NONE && md.decl != binder.NODE_REF_NONE {
+			_populate_deferred_mapped_template(c, md.decl.file, obj_t, md.decl.node)
+		}
 		if vt, found, handled := get_index_value_of_mapped_type(c, obj_t, key_type); handled {
 			return vt, found
 		}
@@ -4363,6 +4452,47 @@ get_index_value_of_type :: proc(
 			return get_index_value_of_type(c, res, key_type)
 		}
 		return ct.TYPE_NONE, false
+	}
+	if h.kind == .Union {
+		u := ct.store_union(&c.store, obj_t)
+		if u == nil || len(u.types) == 0 {
+			return ct.TYPE_NONE, false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		if len(members) != len(u.types) {
+			c.oom = true
+			return ct.TYPE_NONE, false
+		}
+		v_stack: [16]ct.Type_Id = ---
+		vals, v_heap := _stack_or_heap_alloc(ct.Type_Id, v_stack[:], len(members), c.heap_alloc)
+		defer if v_heap {
+			delete(vals, c.heap_alloc)
+		}
+		if len(vals) != len(members) {
+			c.oom = true
+			return ct.TYPE_NONE, false
+		}
+		val_len := 0
+		for m in members {
+			if m == ct.TYPE_NEVER {
+				continue
+			}
+			vt, ok := get_index_value_of_type(c, m, key_type)
+			if !ok {
+				return ct.TYPE_NONE, false
+			}
+			vals[val_len] = vt
+			val_len += 1
+		}
+		if val_len == 0 {
+			return ct.TYPE_NONE, false
+		}
+		res, _ := ct.make_union(&c.store, vals[:val_len])
+		return res, true
 	}
 	if h.kind == .Intersection {
 		inter := ct.store_intersection(&c.store, obj_t)
@@ -4665,12 +4795,22 @@ _instantiate_prop_this_types :: proc(
 	owner_obj_id: ct.Type_Id,
 	receiver_t: ct.Type_Id,
 ) -> ct.Prop_Info {
+	// Fast 1-bit skip when `owner_obj_id` is already known to have NO polymorphic `this`!
+	owner_flags := ct.store_object_flags(&c.store, owner_obj_id)
+	if (.Polymorphic_This_Checked in owner_flags) && (.Has_Polymorphic_This not_in owner_flags) {
+		return prop
+	}
 	// O(1)-cached skip: `this_type` is a Type_Parameter, so any property type without free
 	// type variables (primitives, literals, string[], non-generic objects/methods) can NEVER
-	// mention a hierarchy `this_type` — skip hierarchy walk & graph scan completely!
+	// mention a hierarchy `this_type` — skip scanning `owner_obj_id` completely!
 	has_r_tv := could_contain_type_variables(c, prop.type_id)
 	has_w_tv := prop.write_type_id != ct.TYPE_NONE && could_contain_type_variables(c, prop.write_type_id)
 	if !has_r_tv && !has_w_tv {
+		return prop
+	}
+	// Compute & cache `.Polymorphic_This_Checked` / `.Has_Polymorphic_This` on `owner_obj_id`
+	// once so the 99.5% of interfaces/classes without polymorphic `this` skip in 1 bit forever!
+	if (.Polymorphic_This_Checked not_in owner_flags) && !_object_mentions_hierarchy_this(c, owner_obj_id) {
 		return prop
 	}
 	this_tps: [dynamic; 32]ct.Type_Id
@@ -4922,22 +5062,36 @@ _type_contains_any_target :: proc(
 	return false
 }
 
+// O(1) 1-bit hot-path test for whether nominal class/interface `target` mentions any
+// polymorphic `this_type` from its hierarchy in its resolved members.
+@(private = "file", require_results)
+_object_has_polymorphic_this :: #force_inline proc(c: ^Checker, target: ct.Type_Id) -> bool {
+	if target < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	flags := ct.store_object_flags(&c.store, target)
+	if .Polymorphic_This_Checked in flags {
+		return .Has_Polymorphic_This in flags
+	}
+	return _object_mentions_hierarchy_this(c, target)
+}
+
 // Fast cached check: returns true iff nominal class/interface `target` (whose members are resolved)
 // mentions any polymorphic `this_type` from its hierarchy in any property, signature, or index info.
-// Memoized in `c.variance_cache.this_arg_cache` under key `(u32(target), 0)` so 99% of flat
-// interfaces/classes (`Entity`, `User`, etc.) short-circuit `get_type_with_this_argument` in O(1)!
+// Cached directly on `Type_Header.object_flags` (`.Polymorphic_This_Checked` / `.Has_Polymorphic_This`)
+// so 99.5% of interfaces/classes short-circuit in a single bit test!
 @(private = "file", require_results)
 _object_mentions_hierarchy_this :: proc(c: ^Checker, target: ct.Type_Id) -> bool {
 	if target < ct.TYPE_FIRST_DYNAMIC {
 		return false
 	}
-	if cached, hit := _steady_pair_map_get(&c.variance_cache.this_arg_cache, u32(target), 0); hit {
-		return cached == ct.TYPE_TRUE
-	}
 	th := ct.store_header(&c.store, target)
 	tobj := ct.store_object(&c.store, target)
 	if th == nil || tobj == nil || th.kind != .Object {
 		return false
+	}
+	if .Polymorphic_This_Checked in th.object_flags {
+		return .Has_Polymorphic_This in th.object_flags
 	}
 	// Resolve `target`'s members if not currently mid-resolution so we can accurately cache
 	// `false` for flat interfaces/classes (`Entity`, `User`) without creating spurious views!
@@ -4947,6 +5101,9 @@ _object_mentions_hierarchy_this :: proc(c: ^Checker, target: ct.Type_Id) -> bool
 		tobj = ct.store_object(&c.store, target)
 		if th == nil || tobj == nil {
 			return false
+		}
+		if .Polymorphic_This_Checked in th.object_flags {
+			return .Has_Polymorphic_This in th.object_flags
 		}
 	}
 	if .Members_Resolved not_in th.object_flags {
@@ -5011,14 +5168,22 @@ _object_mentions_hierarchy_this :: proc(c: ^Checker, target: ct.Type_Id) -> bool
 		}
 	}
 	if !has_any_tv {
-		_steady_pair_map_put(&c.variance_cache.this_arg_cache, u32(target), 0, ct.TYPE_FALSE)
+		if h_done := ct.store_header(&c.store, target); h_done != nil {
+			h_done.object_flags += {.Polymorphic_This_Checked}
+		}
 		return false
 	}
 
 	this_tps: [dynamic; 32]ct.Type_Id
 	_collect_hierarchy_this_types_wide(c, target, &this_tps)
 	if len(this_tps) == 0 {
-		_steady_pair_map_put(&c.variance_cache.this_arg_cache, u32(target), 0, ct.TYPE_FALSE)
+		if h_done := ct.store_header(&c.store, target); h_done != nil {
+			h_done.object_flags += {.Polymorphic_This_Checked}
+		}
+		return false
+	}
+	tobj = ct.store_object(&c.store, target)
+	if tobj == nil {
 		return false
 	}
 	found := false
@@ -5083,7 +5248,12 @@ _object_mentions_hierarchy_this :: proc(c: ^Checker, target: ct.Type_Id) -> bool
 			}
 		}
 	}
-	_steady_pair_map_put(&c.variance_cache.this_arg_cache, u32(target), 0, ct.TYPE_TRUE if found else ct.TYPE_FALSE)
+	if h_done := ct.store_header(&c.store, target); h_done != nil {
+		h_done.object_flags += {.Polymorphic_This_Checked}
+		if found {
+			h_done.object_flags += {.Has_Polymorphic_This}
+		}
+	}
 	return found
 }
 
@@ -5154,7 +5324,7 @@ get_type_with_this_argument :: proc(
 
 	// O(1)-cached skip: if `target` does not mention any polymorphic `this_type` in its
 	// resolved members, substituting `thisArgument` is a guaranteed identity no-op!
-	if !_object_mentions_hierarchy_this(c, target) {
+	if !_object_has_polymorphic_this(c, target) {
 		return type_id
 	}
 	// Re-fetch `obj`, `th`, `tobj` because `_object_mentions_hierarchy_this` may have resolved
@@ -5284,9 +5454,99 @@ _resolve_wildcard_ambient_alias :: proc(
 	return binder.SYMBOL_ID_NONE, false
 }
 
+// Determine the matching index-signature key type for property `prop_name` when falling back
+// to index signatures during union property lookup.
+@(private = "file", require_results)
+_index_key_type_for_prop_name :: proc(c: ^Checker, prop_name: str.Atom) -> ct.Type_Id {
+	s := atom_str(c, prop_name)
+	if _is_unique_symbol_key_str(s) {
+		return ct.TYPE_ES_SYMBOL
+	}
+	if len(s) > 0 && s[0] >= '0' && s[0] <= '9' {
+		if idx, ok := strconv.parse_int(s); ok && idx >= 0 {
+			return ct.TYPE_NUMBER
+		}
+	}
+	return ct.TYPE_STRING
+}
+
+// Returns `(is_empty, is_fresh)` iff `id` is an empty anonymous object literal `{}`
+// (0 properties, 0 call/construct signatures, 0 index signatures) — strictly excluding
+// nominal types and type-annotation `{}` (`TYPE_EMPTY_OBJECT`).
+@(private = "file", require_results)
+_is_empty_object_literal :: proc "contextless" (c: ^Checker, id: ct.Type_Id) -> (is_empty: bool, is_fresh: bool) {
+	if id < ct.TYPE_FIRST_DYNAMIC {
+		return false, false
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil || h.kind != .Object {
+		return false, false
+	}
+	if (.Anonymous not_in h.object_flags) || (.Object_Literal not_in h.object_flags) {
+		return false, false
+	}
+	if (.Class in h.object_flags) || (.Interface in h.object_flags) || (.Reference in h.object_flags) {
+		return false, false
+	}
+	obj := ct.store_object(&c.store, id)
+	if obj == nil {
+		return false, false
+	}
+	if len(ct.object_props(&c.store, obj)) != 0 ||
+		len(ct.object_call_sigs(&c.store, obj)) != 0 ||
+		len(ct.object_construct_sigs(&c.store, obj)) != 0 ||
+		len(ct.object_index_infos(&c.store, obj)) != 0 {
+		return false, false
+	}
+	return true, (.Fresh_Literal in h.object_flags)
+}
+
+// Returns true iff `id` is an object type (or mapped/intersection of object types) whose
+// declared properties are ALL optional and has no call/construct signatures (so `{}` is a subtype).
+@(private = "file", require_results)
+_object_all_props_optional :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	if id < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return false
+	}
+	if h.kind == .Mapped {
+		res := resolve_mapped_type(c, id)
+		if res != id {
+			return _object_all_props_optional(c, res)
+		}
+		return false
+	}
+	if h.kind != .Object {
+		return false
+	}
+	ensure_object_members_resolved(c, id)
+	obj := ct.store_object(&c.store, id)
+	if obj == nil {
+		return false
+	}
+	if len(ct.object_call_sigs(&c.store, obj)) > 0 || len(ct.object_construct_sigs(&c.store, obj)) > 0 {
+		return false
+	}
+	props := ct.object_props(&c.store, obj)
+	if len(props) == 0 {
+		return false
+	}
+	for p in props {
+		if .Optional not_in p.flags {
+			return false
+		}
+	}
+	return true
+}
+
 // Rebind method-level generic type parameters whose constraint or default references an outer
 // class/interface type parameter (e.g. `Array<T>.filter<S extends T>` instantiated at `T = string | number`
 // produces `S' extends string | number` so generic call constraint validation succeeds!).
+// Clones into a fresh anonymous object whenever any signature changes so shared generic method
+// objects on base classes/interfaces are never mutated in place.
 @(private = "file", require_results)
 _rebind_instantiated_callable_tparams :: proc(
 	c: ^Checker,
@@ -5297,22 +5557,128 @@ _rebind_instantiated_callable_tparams :: proc(
 		return type_id
 	}
 	h := ct.store_header(&c.store, type_id)
-	if h == nil || h.kind != .Object || (.Class in h.object_flags) || (.Interface in h.object_flags) {
+	if h == nil {
+		return type_id
+	}
+	// Handle optional generic methods (`foo?: <T extends DB>(x: T) => void`, represented as `Callable | undefined`).
+	if h.kind == .Union {
+		u := ct.store_union(&c.store, type_id)
+		if u == nil || len(u.types) == 0 {
+			return type_id
+		}
+		m_stack: [8]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		if len(members) != len(u.types) {
+			return type_id
+		}
+		any_u_changed := false
+		for m, i in members {
+			nm := _rebind_instantiated_callable_tparams(c, m, outer_mapper)
+			if nm != m {
+				members[i] = nm
+				any_u_changed = true
+			}
+		}
+		if !any_u_changed {
+			return type_id
+		}
+		res, err := ct.make_union(&c.store, members)
+		return res if err == nil else type_id
+	}
+	if h.kind != .Object || (.Class in h.object_flags) || (.Interface in h.object_flags) || (.Reference in h.object_flags) {
 		return type_id
 	}
 	obj := ct.store_object(&c.store, type_id)
-	sig_count := len(ct.object_call_sigs(&c.store, obj))
-	if obj == nil || sig_count == 0 {
+	if obj == nil {
 		return type_id
 	}
-	for i in 0 ..< sig_count {
-		sid := ct.object_call_sigs(&c.store, ct.store_object(&c.store, type_id))[i]
-		new_sid := _rebind_instantiated_sig_tparams(c, sid, outer_mapper)
-		if new_sid != sid {
-			ct.object_call_sigs(&c.store, ct.store_object(&c.store, type_id))[i] = new_sid
+	obj_calls := ct.object_call_sigs(&c.store, obj)
+	obj_ctors := ct.object_construct_sigs(&c.store, obj)
+	if len(obj_calls) == 0 && len(obj_ctors) == 0 {
+		return type_id
+	}
+
+	// Fast O(1) scan: skip completely when no signature has its own type parameters.
+	has_generic_sig := false
+	for sid in obj_calls {
+		if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
+			has_generic_sig = true
+			break
 		}
 	}
-	return type_id
+	if !has_generic_sig {
+		for sid in obj_ctors {
+			if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
+				has_generic_sig = true
+				break
+			}
+		}
+	}
+	if !has_generic_sig {
+		return type_id
+	}
+
+	call_n := len(obj_calls)
+	ctor_n := len(obj_ctors)
+	call_stack: [8]ct.Sig_Id = ---
+	ctor_stack: [8]ct.Sig_Id = ---
+	new_calls, calls_heap := _stack_or_heap_copy(obj_calls, call_stack[:], c.heap_alloc)
+	new_ctors, ctors_heap := _stack_or_heap_copy(obj_ctors, ctor_stack[:], c.heap_alloc)
+	defer {
+		if calls_heap {
+			delete(new_calls, c.heap_alloc)
+		}
+		if ctors_heap {
+			delete(new_ctors, c.heap_alloc)
+		}
+	}
+	if len(new_calls) != call_n || len(new_ctors) != ctor_n {
+		return type_id
+	}
+
+	any_changed := false
+	for sid, i in new_calls {
+		rebound := _rebind_instantiated_sig_tparams(c, sid, outer_mapper)
+		if rebound != sid {
+			new_calls[i] = rebound
+			any_changed = true
+		}
+	}
+	for sid, i in new_ctors {
+		rebound := _rebind_instantiated_sig_tparams(c, sid, outer_mapper)
+		if rebound != sid {
+			new_ctors[i] = rebound
+			any_changed = true
+		}
+	}
+	if !any_changed {
+		return type_id
+	}
+
+	// Clone into a fresh anonymous callable object so shared method objects are never mutated in place!
+	src_obj := ct.store_object(&c.store, type_id)
+	props_stack: [8]ct.Prop_Info = ---
+	idx_stack: [4]ct.Index_Info = ---
+	props_snap, props_heap := _stack_or_heap_copy(ct.object_props(&c.store, src_obj), props_stack[:], c.heap_alloc)
+	idx_snap, idx_heap := _stack_or_heap_copy(ct.object_index_infos(&c.store, src_obj), idx_stack[:], c.heap_alloc)
+	defer {
+		if props_heap {
+			delete(props_snap, c.heap_alloc)
+		}
+		if idx_heap {
+			delete(idx_snap, c.heap_alloc)
+		}
+	}
+
+	new_obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if err != nil {
+		return type_id
+	}
+	_ = ct.object_freeze_members(&c.store, new_obj_id, props_snap, new_calls, new_ctors, idx_snap)
+	return new_obj_id
 }
 
 @(private = "file", require_results)

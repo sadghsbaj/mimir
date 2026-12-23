@@ -92,21 +92,29 @@ Type_Predicate_Info :: struct {
 	kind:        Type_Predicate_Kind,
 }
 
-Signature :: struct {
-	type_params:   []Type_Id,
-	params:        []Param_Info,
-	decl:          binder.Node_Ref,
-	predicate:     Type_Predicate_Info,
-	id:            Sig_Id,
-	this_param:    Type_Id,
-	return_type:   Type_Id,
-	min_arg_count: u32,
-	target:        Sig_Id,
-	mapper:        Mapper_Id,
-	has_rest:      bool,
-	is_abstract:   bool,
-	is_method:     bool, // method signatures use bivariant parameter checking
+Literal_Param_State :: enum u8 {
+	Unknown = 0,
+	False   = 1,
+	True    = 2,
 }
+
+Signature :: struct {
+	type_params:         []Type_Id,
+	params:              []Param_Info,
+	decl:                binder.Node_Ref,
+	predicate:           Type_Predicate_Info,
+	id:                  Sig_Id,
+	this_param:          Type_Id,
+	return_type:         Type_Id,
+	min_arg_count:       u32,
+	target:              Sig_Id,
+	mapper:              Mapper_Id,
+	has_rest:            bool,
+	is_abstract:         bool,
+	is_method:           bool, // method signatures use bivariant parameter checking
+	literal_param_state: Literal_Param_State,
+}
+#assert(size_of(Signature) == 88 && align_of(Signature) == 8)
 
 // Compact 44-byte object shell; members live out-of-line in Type_Store.members only when present,
 // and rare (<2%) cold fields live in Type_Store.object_cold.

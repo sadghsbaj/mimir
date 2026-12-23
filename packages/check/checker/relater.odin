@@ -4,6 +4,7 @@ package checker
 import "core:mem"
 import "core:strings"
 import "mimir:arena"
+import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
 import "mimir:str"
@@ -992,20 +993,34 @@ _relate_types :: proc(
 		}
 		// Discriminated union splitting (matches `tsgo`'s `isRelatedToDiscriminatedType`, capped at 25 combinations):
 		// e.g. `{ status: "aborted" | "valid", value: any }` <: `{ status: "aborted" } | { status: "valid", value: any }`.
-		if kind != .Identity && (sk_pre == .Object || sk_pre == .Intersection) {
-			disc_maybe_start := len(c.relater.maybe_keys)
-			disc_unreliable_start := c.relater.had_unreliable_cutoff
-			if disc_r := _relate_to_discriminated_union(c, source, target, u_types, kind); disc_r != .False {
-				c.relater.mismatch = saved_mismatch
-				if can_cache_compound && c.members_resolving_depth == 0 && disc_r == .True {
-					_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), 0)
+		// Fast O(1) pre-check matching `tsgo`: only enter when target has >= 2 object/intersection/substitution
+		// members (skips 99% of unions like `T | undefined`, `T | null`, `string | number` with zero resolution!).
+		if kind != .Identity && (sk_pre == .Object || sk_pre == .Intersection) && len(u_types) >= 2 {
+			obj_target_count := 0
+			for m in u_types {
+				mk := ct.store_kind(&c.store, m)
+				if mk == .Object || mk == .Intersection || mk == .Substitution {
+					obj_target_count += 1
+					if obj_target_count >= 2 {
+						break
+					}
 				}
-				return disc_r
 			}
-			if len(c.relater.maybe_keys) > disc_maybe_start {
-				resize(&c.relater.maybe_keys, disc_maybe_start)
+			if obj_target_count >= 2 {
+				disc_maybe_start := len(c.relater.maybe_keys)
+				disc_unreliable_start := c.relater.had_unreliable_cutoff
+				if disc_r := _relate_to_discriminated_union(c, source, target, u_types, kind); disc_r != .False {
+					c.relater.mismatch = saved_mismatch
+					if can_cache_compound && c.members_resolving_depth == 0 && disc_r == .True {
+						_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), 0)
+					}
+					return disc_r
+				}
+				if len(c.relater.maybe_keys) > disc_maybe_start {
+					resize(&c.relater.maybe_keys, disc_maybe_start)
+				}
+				c.relater.had_unreliable_cutoff = disc_unreliable_start
 			}
-			c.relater.had_unreliable_cutoff = disc_unreliable_start
 		}
 		// If `source` is a deferred/constrained type (Conditional, Mapped, Indexed_Access, Type_Parameter,
 		// Template_Literal, String_Mapping), its base constraint may itself be a union whose members match
@@ -1223,6 +1238,31 @@ _relate_types :: proc(
 		if kind == .Identity {
 			return .True if source == target else .False
 		}
+		// Exact `tsgo` comparability carve-out (`relater.go:3467-3474`):
+		// Two distinct type parameters `T` and `U` are NOT comparable unless `source`'s constraint
+		// contains a type parameter (e.g. `T extends U` or `T extends U | string`) that relates to `target`.
+		if kind == .Comparable && tk == .Type_Parameter {
+			constraint := get_type_param_constraint(c, source)
+			if constraint != ct.TYPE_NONE && constraint != source && _type_has_type_param_constituent(c, constraint) {
+				tp_key := _pack_relater_pair(source, target)
+				if _is_active_deferred_pair(&c.relater, tp_key) {
+					return .Maybe
+				}
+				is_root := _is_relater_root(&c.relater)
+				_, _ = append(&c.relater.active_deferred, tp_key)
+				res := _relate_types(c, constraint, target, .Comparable, false)
+				_ = pop(&c.relater.active_deferred)
+				if is_root {
+					clear(&c.relater.maybe_keys)
+					c.relater.had_unreliable_cutoff = false
+					if res == .Maybe {
+						return .True
+					}
+				}
+				return res
+			}
+			return .False
+		}
 		// `T` is assignable to single-element variadic tuple `[...X]` (or `readonly [...X]`)
 		// when `T <: X` and mutability matches (`readonly` target always ok; mutable target
 		// requires `T`'s constraint not to be readonly).
@@ -1341,6 +1381,8 @@ _relate_types :: proc(
 	}
 
 	// 8. Primitive source against Object target (apparent type, e.g., `string` -> `{ length: number }`).
+	//    Preserve `source_is_primitive = true` so primitives are NEVER implicitly indexable against
+	//    string/symbol index signatures (even when target index value is `any`, matching `tsgo`).
 	if (ct.store_flags(&c.store, source) & ct.TYPE_FLAGS_PRIMITIVE) != {} && tk == .Object {
 		// Null/undefined/void do not have apparent object types.
 		sf := ct.store_flags(&c.store, source)
@@ -1349,6 +1391,9 @@ _relate_types :: proc(
 		}
 		apparent := get_apparent_type(c, source)
 		if apparent != source && apparent != ct.TYPE_NONE {
+			if ct.store_kind(&c.store, apparent) == .Object {
+				return _relate_objects(c, apparent, target, kind, false, source_is_primitive = true)
+			}
 			return _relate_types(c, apparent, target, kind, false)
 		}
 		return .False
@@ -1381,6 +1426,7 @@ _relate_objects :: proc(
 	source, target: ct.Type_Id,
 	kind: Relation_Kind,
 	check_excess: bool,
+	source_is_primitive: bool = false,
 ) -> ct.Ternary {
 	sh_init := ct.store_header(&c.store, source)
 	th_init := ct.store_header(&c.store, target)
@@ -1432,10 +1478,13 @@ _relate_objects :: proc(
 		}
 	}
 
-	// Cache lookup (do not consult cache when checking fresh-literal excess properties on top-level
-	// unless state distinguishes it: state bit 0 = check_excess).
+	// Cache lookup (state bit 0 = fresh-literal excess check, state bit 1 = source_is_primitive
+	// so apparent `interface String` never collides with primitive `string` in the relation cache!).
 	cache := _cache_for_kind(c, kind)
 	state := u8(1 if (check_excess && (.Fresh_Literal in sh_init.object_flags)) else 0)
+	if source_is_primitive {
+		state |= 2
+	}
 	if cached := ct.relation_cache_get(cache, source, target, state); cached != 0 {
 		if (cached & u8(ct.Relation_Result.Succeeded)) != 0 {
 			return .True
@@ -1584,6 +1633,19 @@ _relate_objects :: proc(
 				return base_res
 			}
 		}
+		// Sibling empty-interface shared-generic-base fast path:
+		// when two distinct named interfaces each have 0 own members and both extend the exact
+		// same single generic base interface/class (`interface A extends Base<X> {}` vs
+		// `interface B extends Base<Y> {}`), relate `Base<X>` vs `Base<Y>` directly in O(1)!
+		if !source_is_primitive && (s_has_sym || s_is_ref_b) && (t_has_sym || t_is_ref_b) {
+			if sib_res, sib_ok, sib_cacheable := _try_relate_sibling_empty_interfaces(c, source, target, kind); sib_ok {
+				if sib_cacheable && sib_res != .Maybe && c.members_resolving_depth == 0 && c.relater.probe_inst_limit == 0 {
+					res_flag := u8(ct.Relation_Result.Succeeded) if sib_res == .True else u8(ct.Relation_Result.Failed)
+					_ = ct.relation_cache_put(cache, source, target, res_flag, state)
+				}
+				return sib_res
+			}
+		}
 	}
 
 	// Resolve only the uninstantiated generic declaration shape for unmaterialized Type_References
@@ -1671,11 +1733,11 @@ _relate_objects :: proc(
 	_relater_push_pair(c, source, target)
 	defer _relater_pop_pair(c)
 
-	result := _relate_object_members(c, source, target, kind, check_excess, s_owner, s_lazy, t_owner, t_lazy)
+	result := _relate_object_members(c, source, target, kind, check_excess, s_owner, s_lazy, t_owner, t_lazy, source_is_primitive)
 
 	// For Identity, require symmetry in member count/direction.
 	if kind == .Identity && result != .False {
-		rev := _relate_object_members(c, target, source, .Identity, false, t_owner, t_lazy, s_owner, s_lazy)
+		rev := _relate_object_members(c, target, source, .Identity, false, t_owner, t_lazy, s_owner, s_lazy, false)
 		result = ct.ternary_and(result, rev)
 	}
 
@@ -1726,6 +1788,7 @@ _relate_object_members :: proc(
 	s_lazy_in: bool,
 	t_owner_in: ct.Type_Id,
 	t_lazy_in: bool,
+	source_is_primitive: bool = false,
 ) -> ct.Ternary {
 	// NOTE: Re-fetch pointers via store_object after any recursive call because `c.store.objects` may grow!
 	result := ct.Ternary.True
@@ -1977,12 +2040,13 @@ _relate_object_members :: proc(
 			// For anonymous / object-literal / type-alias sources WITHOUT call or construct signatures
 			// (or when target index value is `any`, e.g. `Record<string, any>`), verify every property
 			// whose key matches `t_idx.key_type`.
-			// Note: in TS, interfaces and callable/constructable objects (e.g. `() => 1`) do NOT have
-			// implicit index signatures for stricter value types (`Json`, `unknown`, `number`, ...).
+			// Note: in TS (`tsgo` `indexSignaturesRelatedTo`), primitives are NEVER implicitly indexable
+			// against string/symbol index signatures (even when `t_idx.value_type == any`), and interfaces /
+			// callable objects do not have implicit index signatures for stricter value types.
 			sobj_now := ct.store_object(&c.store, s_owner)
 			s_obj_flags := ct.store_object_flags(&c.store, source)
 			has_sigs := len(ct.object_call_sigs(&c.store, sobj_now)) > 0 || len(ct.object_construct_sigs(&c.store, sobj_now)) > 0
-			is_implicit_indexable := ((!has_sigs) && ((.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags))) || t_idx.value_type == ct.TYPE_ANY
+			is_implicit_indexable := !source_is_primitive && (((!has_sigs) && ((.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags))) || t_idx.value_type == ct.TYPE_ANY)
 			if !has_matching_src_idx && !is_implicit_indexable {
 				return .False
 			}
@@ -3415,9 +3479,26 @@ _relate_type_level_deferred :: proc(
 			return _relate_types(c, resolved, target, kind, false)
 		}
 		// Base constraint of a deferred homomorphic mapped type (e.g. `Partial<Props>` where
-		// `Props extends Record<string, any>` has base constraint `Partial<Record<string, any>>` = `{ [key: string]: any }`).
-		if base_mapped := _eval_homomorphic_mapped_base_constraint(c, source); base_mapped != ct.TYPE_NONE && base_mapped != source {
-			return _relate_types(c, base_mapped, target, kind, false)
+		// `Props extends Record<string, any>` has base constraint `Partial<Record<string, any>>` = `{ [key: string]: any }`,
+		// or `{ [P in keyof T]: Template }` over a tuple/array-constrained `T` has base constraint `readonly (Template[P := number])[]`).
+		if base_mapped := _eval_homomorphic_mapped_base_constraint(c, source, target); base_mapped != ct.TYPE_NONE && base_mapped != source {
+			saved_maybe := len(c.relater.maybe_keys)
+			saved_unreliable := c.relater.had_unreliable_cutoff
+			if r := _relate_types(c, base_mapped, target, kind, false); r != .False {
+				return r
+			}
+			if len(c.relater.maybe_keys) > saved_maybe {
+				resize(&c.relater.maybe_keys, saved_maybe)
+			}
+			c.relater.had_unreliable_cutoff = saved_unreliable
+		}
+		// Deferred / non-homomorphic mapped type `{ [P in C]: Template }` assigned to an index-signature
+		// target (e.g. `{ [P in allKeys<T>]?: string[] } <: { [k: string]: string[] | undefined }` or
+		// `{ [k in keyof S & string]: k } <: Readonly<Record<string, string | number>>`).
+		if kind != .Identity && tk == .Object {
+			if r := _relate_deferred_mapped_to_object_index(c, source, target, kind); r != .False {
+				return r
+			}
 		}
 	}
 	if tk == .Mapped {
@@ -3482,9 +3563,21 @@ _relate_type_level_deferred :: proc(
 			c.relater.had_unreliable_cutoff = saved_unreliable
 		}
 		// 5b. Default constraint preserving `Substitution(T, U)` — ONLY needed when target is
-		//     instantiable (e.g. `T extends string ? T : never <: T` or `Exclude<keyof T, K> <: keyof T`)
-		//     where `Substitution(T, U)` relates to `T` even though `U` does not!
-		if (ct.store_flags(&c.store, target) & (ct.TYPE_FLAGS_INSTANTIABLE | ct.TYPE_FLAGS_UNION_OR_INTERSECTION)) != {} {
+		//     genuinely instantiable (e.g. `T`, `keyof T`, or a union with an instantiable constituent
+		//     like `T | number`), NOT concrete unions like `string | number` or `Foo | undefined`!
+		t_flags := ct.store_flags(&c.store, target)
+		target_is_instantiable := (t_flags & ct.TYPE_FLAGS_INSTANTIABLE) != {}
+		if !target_is_instantiable && tk == .Union {
+			if u := ct.store_union(&c.store, target); u != nil {
+				for m in u.types {
+					if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+						target_is_instantiable = true
+						break
+					}
+				}
+			}
+		}
+		if target_is_instantiable {
 			default_c := get_conditional_default_constraint(c, source)
 			if default_c != source && default_c != base_c && default_c != ct.TYPE_NONE && default_c != ct.TYPE_UNKNOWN {
 				return _relate_types(c, default_c, target, kind, false)
@@ -4854,7 +4947,7 @@ _rebind_ref_sig_tparams :: proc(
 	return rebound_sid
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _type_mentions_this_type :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: int) -> bool {
 	if depth > 4 || t < ct.TYPE_FIRST_DYNAMIC {
 		return false
@@ -4965,18 +5058,70 @@ _type_mentions_this_type :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: int)
 			if _type_mentions_this_type(c, cond.check_type, this_t, depth + 1) ||
 				_type_mentions_this_type(c, cond.extends_type, this_t, depth + 1) ||
 				_type_mentions_this_type(c, cond.true_type, this_t, depth + 1) ||
-				_type_mentions_this_type(c, cond.false_type, this_t, depth + 1) {
+				_type_mentions_this_type(c, cond.false_type, this_t, depth + 1) ||
+				(cond.mapper != ct.MAPPER_ID_NONE && _mapper_mentions_this_type(c, cond.mapper, this_t, depth + 1)) {
 				return true
 			}
 		}
 	case .Mapped:
 		if md := ct.store_mapped(&c.store, t); md != nil {
 			if _type_mentions_this_type(c, md.constraint_type, this_t, depth + 1) ||
-				_type_mentions_this_type(c, md.template_type, this_t, depth + 1) {
+				_type_mentions_this_type(c, md.template_type, this_t, depth + 1) ||
+				(md.name_type != ct.TYPE_NONE && _type_mentions_this_type(c, md.name_type, this_t, depth + 1)) ||
+				(md.mapper != ct.MAPPER_ID_NONE && _mapper_mentions_this_type(c, md.mapper, this_t, depth + 1)) {
 				return true
 			}
 		}
-	case .Intrinsic, .Literal, .Unique_Symbol, .Index, .Template_Literal, .String_Mapping:
+	case .Index:
+		if idx := ct.store_index_type(&c.store, t); idx != nil {
+			if _type_mentions_this_type(c, idx.target, this_t, depth + 1) {
+				return true
+			}
+		}
+	case .Template_Literal:
+		if tpl := ct.store_template_literal(&c.store, t); tpl != nil {
+			for sub_t in tpl.types {
+				if _type_mentions_this_type(c, sub_t, this_t, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .String_Mapping:
+		if sm := ct.store_string_mapping(&c.store, t); sm != nil {
+			if _type_mentions_this_type(c, sm.target, this_t, depth + 1) {
+				return true
+			}
+		}
+	case .Intrinsic, .Literal, .Unique_Symbol:
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_mapper_mentions_this_type :: proc(c: ^Checker, mapper_id: ct.Mapper_Id, this_t: ct.Type_Id, depth: int) -> bool {
+	if depth > 6 || mapper_id == ct.MAPPER_ID_NONE {
+		return false
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return false
+	}
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return _type_mentions_this_type(c, ct.Type_Id(m.b), this_t, depth + 1)
+	case .Array:
+		tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
+		for tgt in tgts {
+			if _type_mentions_this_type(c, tgt, this_t, depth + 1) {
+				return true
+			}
+		}
+		return false
+	case .Merged, .Composite:
+		return _mapper_mentions_this_type(c, ct.Mapper_Id(m.a), this_t, depth + 1) ||
+			_mapper_mentions_this_type(c, ct.Mapper_Id(m.b), this_t, depth + 1)
 	}
 	return false
 }
@@ -5143,9 +5288,54 @@ _prop_has_contravariant_this :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: 
 					}
 				}
 			}
-			for a in ct.object_type_args(&c.store, po) {
-				if _type_mentions_this_type(c, a, this_t, 0) {
+			t_args_raw := ct.object_type_args(&c.store, po)
+			if len(t_args_raw) > 0 {
+				// Copy type args before calling `get_type_param_variances` (which may grow `c.store.objects`).
+				arg_stack: [8]ct.Type_Id = ---
+				t_args, arg_heap := _stack_or_heap_copy(t_args_raw, arg_stack[:], c.heap_alloc)
+				if len(t_args) != len(t_args_raw) {
 					return true
+				}
+				defer if arg_heap {
+					delete(t_args, c.heap_alloc)
+				}
+				target_sym := binder.SYMBOL_ID_NONE
+				if po.target != ct.TYPE_NONE {
+					if th := ct.store_header(&c.store, po.target); th != nil {
+						target_sym = th.symbol
+					}
+				}
+				var_mask: u64 = 0
+				any_mentions := false
+				for a, ai in t_args {
+					if _type_mentions_this_type(c, a, this_t, 0) {
+						any_mentions = true
+						if ai < 64 {
+							var_mask |= (u64(1) << uint(ai))
+						} else {
+							var_mask = ~u64(0)
+						}
+					}
+				}
+				if any_mentions {
+					variances := get_type_param_variances(c, target_sym, var_mask) if target_sym != binder.SYMBOL_ID_NONE else nil
+					for a, ai in t_args {
+						if !_type_mentions_this_type(c, a, this_t, 0) {
+							continue
+						}
+						if ai >= len(variances) {
+							return true
+						}
+						vf := variances[ai]
+						if (.Contravariant in vf) || (.Unmeasurable in vf) || (.Unreliable in vf) {
+							return true
+						}
+						// Parameter is covariant/independent/bivariant: still recurse into `a` in case
+						// `a` itself contains a contravariant `this` (e.g. `Box<(x: this) => void>`).
+						if _prop_has_contravariant_this(c, a, this_t, depth + 1) {
+							return true
+						}
+					}
 				}
 			}
 		}
@@ -5376,6 +5566,159 @@ _try_relate_via_base_type :: proc(
 	return .Unknown, false, false
 }
 
+// Fast O(1) AST check: return `(decl_id, can_sym, is_ref, true)` iff `id` is a named pure interface
+// (or Type_Reference to one) whose merged declarations have ZERO own members/signatures and EXACTLY 1 `extends` clause.
+@(private = "file", require_results)
+_empty_single_extends_interface_decl :: proc(
+	c: ^Checker,
+	id: ct.Type_Id,
+) -> (decl_id: ct.Type_Id, can_sym: binder.Symbol_Id, is_ref: bool, ok: bool) {
+	h := ct.store_header(&c.store, id)
+	if h == nil || h.kind != .Object {
+		return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+	}
+	decl_id = id
+	is_ref = .Reference in h.object_flags
+	if is_ref {
+		obj := ct.store_object(&c.store, id)
+		if obj == nil || obj.target == ct.TYPE_NONE {
+			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+		}
+		decl_id = obj.target
+	}
+	dh := ct.store_header(&c.store, decl_id)
+	if dh == nil || dh.kind != .Object || (.Interface not_in dh.object_flags) || (.Class in dh.object_flags) ||
+		dh.symbol == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+	}
+	// Fast O(1) rejection for already-resolved interfaces that do not have exactly 1 base type
+	// (eliminates symbol/AST lookup for 95%+ of interfaces on the hot path!).
+	if .Members_Resolved in dh.object_flags {
+		dobj := ct.store_object(&c.store, decl_id)
+		if dobj == nil || len(ct.object_base_types(&c.store, dobj)) != 1 {
+			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+		}
+	}
+	can_sym = binder.get_canonical_symbol(c.pb, dh.symbol)
+	if can_sym == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+	}
+	sym := binder.get_symbol(c.pb, can_sym)
+	if sym == nil || (.Class in sym.flags) {
+		return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+	}
+	extends_count := 0
+	it := binder.symbol_decl_iter(c.pb, sym)
+	for ref in binder.symbol_decl_next(&it) {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+		}
+		d, is_iface := f.nodes[ref.node].(^ast.Ts_Interface_Declaration)
+		if !is_iface || d == nil {
+			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+		}
+		if d.body != nil && len(d.body.body) > 0 {
+			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+		}
+		extends_count += len(d.extends)
+		if extends_count > 1 {
+			return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+		}
+	}
+	if extends_count != 1 {
+		return ct.TYPE_NONE, binder.SYMBOL_ID_NONE, false, false
+	}
+	return decl_id, can_sym, is_ref, true
+}
+
+// General TS sibling empty-interface shared-generic-base fast path:
+// When `source` (`interface A extends Base<X> {}`) and `target` (`interface B extends Base<Y> {}`)
+// are distinct empty interfaces that both inherit from the exact same single generic base `Base`,
+// relate their instantiated bases `Base<X>` vs `Base<Y>` directly (hitting O(1) variance!).
+@(private = "file", require_results)
+_try_relate_sibling_empty_interfaces :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	kind: Relation_Kind,
+) -> (ct.Ternary, bool, bool) {
+	s_decl, s_can, s_is_ref, s_ok := _empty_single_extends_interface_decl(c, source)
+	if !s_ok {
+		return .Unknown, false, false
+	}
+	t_decl, t_can, t_is_ref, t_ok := _empty_single_extends_interface_decl(c, target)
+	if !t_ok || s_can == t_can {
+		return .Unknown, false, false
+	}
+
+	ensure_object_members_resolved(c, s_decl)
+	ensure_object_members_resolved(c, t_decl)
+
+	s_obj := ct.store_object(&c.store, s_decl)
+	t_obj := ct.store_object(&c.store, t_decl)
+	if s_obj == nil || t_obj == nil {
+		return .Unknown, false, false
+	}
+	s_bases := ct.object_base_types(&c.store, s_obj)
+	t_bases := ct.object_base_types(&c.store, t_obj)
+	if len(s_bases) != 1 || len(t_bases) != 1 {
+		return .Unknown, false, false
+	}
+	raw_s_base := s_bases[0]
+	raw_t_base := t_bases[0]
+	if raw_s_base == ct.TYPE_NONE || raw_t_base == ct.TYPE_NONE {
+		return .Unknown, false, false
+	}
+	sbh := ct.store_header(&c.store, raw_s_base)
+	tbh := ct.store_header(&c.store, raw_t_base)
+	if sbh == nil || tbh == nil || sbh.kind != .Object || tbh.kind != .Object ||
+		(.Reference not_in sbh.object_flags) || (.Reference not_in tbh.object_flags) {
+		return .Unknown, false, false
+	}
+	sb_obj := ct.store_object(&c.store, raw_s_base)
+	tb_obj := ct.store_object(&c.store, raw_t_base)
+	if sb_obj == nil || tb_obj == nil || sb_obj.target == ct.TYPE_NONE || sb_obj.target != tb_obj.target {
+		return .Unknown, false, false
+	}
+	shared_base_target := sb_obj.target
+	if _target_decl_blocks_base_shortcut(c, shared_base_target) {
+		return .Unknown, false, false
+	}
+
+	inst_s_base := raw_s_base
+	if s_is_ref {
+		if s_mapper := _build_base_ref_mapper(c, source, s_decl); s_mapper != ct.MAPPER_ID_NONE {
+			inst_s_base = instantiate_type(c, raw_s_base, s_mapper)
+		}
+	}
+	inst_t_base := raw_t_base
+	if t_is_ref {
+		if t_mapper := _build_base_ref_mapper(c, target, t_decl); t_mapper != ct.MAPPER_ID_NONE {
+			inst_t_base = instantiate_type(c, raw_t_base, t_mapper)
+		}
+	}
+	if inst_s_base == ct.TYPE_NONE || inst_t_base == ct.TYPE_NONE ||
+		inst_s_base == source || inst_t_base == target {
+		return .Unknown, false, false
+	}
+
+	is_root := _is_relater_root(&c.relater)
+	_relater_push_pair(c, source, target)
+	r := _relate_types(c, inst_s_base, inst_t_base, kind, false)
+	_relater_pop_pair(c)
+
+	unreliable := c.relater.had_unreliable_cutoff
+	was_maybe := r == .Maybe
+	if is_root {
+		clear(&c.relater.maybe_keys)
+		c.relater.had_unreliable_cutoff = false
+		if r == .Maybe {
+			return .True, true, !unreliable
+		}
+	}
+	return r, true, !(was_maybe && unreliable)
+}
+
 @(private = "package", require_results)
 _recursion_identity_target :: proc "contextless" (c: ^Checker, t_in: ct.Type_Id) -> ct.Type_Id {
 	t := t_in
@@ -5515,26 +5858,31 @@ _relate_same_target_via_variance :: proc(
 			continue
 		}
 		vf := variances[i]
-		// Unmeasurable or unreliable variance must fall back safely to structural comparison!
-		if (.Unmeasurable in vf) || (.Unreliable in vf) {
-			return .Unknown, false
-		}
-
 		base_v := vf & VARIANCE_MASK_BASE
-		if base_v == {.Independent} {
-			continue
-		}
-
 		s_arg := s_args[i]
 		t_arg := t_args[i]
 		arg_r := ct.Ternary.False
 
-		if kind == .Identity {
+		// Exact `tsgo` variance relation (`relater.go:3955-3994`):
+		// 1. `.Unmeasurable`: test identity first (so structurally identical args like
+		//    `Transaction<DB> <: Transaction<DB>` succeed in O(1) without expanding 70 methods);
+		//    only bail to structural comparison when identity fails.
+		// 2. `.Unreliable`: STILL run the variance check; succeed in O(1) if all params pass,
+		//    and fall back to structural comparison ONLY on failure.
+		if .Unmeasurable in vf {
+			arg_r = _relate_types(c, s_arg, t_arg, .Identity, false)
+		} else if base_v == {.Independent} {
+			continue
+		} else if kind == .Identity {
 			arg_r = _relate_types(c, s_arg, t_arg, .Identity, false)
 		} else if kind == .Comparable {
+			// Short-circuit symmetric comparability to prevent 2^d explosion on nested generics!
 			r1 := _relate_types(c, s_arg, t_arg, .Comparable, false)
-			r2 := _relate_types(c, t_arg, s_arg, .Comparable, false)
-			arg_r = ct.ternary_or(r1, r2)
+			if r1 != .False {
+				arg_r = r1
+			} else {
+				arg_r = _relate_types(c, t_arg, s_arg, .Comparable, false)
+			}
 		} else if base_v == {.Covariant} {
 			arg_r = _relate_types(c, s_arg, t_arg, kind, false)
 		} else if base_v == {.Contravariant} {
@@ -5561,8 +5909,36 @@ _relate_same_target_via_variance :: proc(
 			if has_explicit {
 				return .False, true
 			}
-			// Empirically measured failure falls back cleanly to structural comparison (which also produces crisp prop mismatch hints!).
-			return .Unknown, false
+			// Exact `tsgo` fast-fail (`relater.go:3303-3330`):
+			// Allow structural fallback ONLY if any differing parameter is Unmeasurable/Unreliable,
+			// or has a covariant `void` target argument, or (when reporting errors) is invariant so
+			// structural comparison can produce crisp property mismatch elaborations.
+			allows_structural := (.Unmeasurable in vf) || (.Unreliable in vf)
+			has_invariant := false
+			if !allows_structural {
+				for j in 0 ..< n {
+					if s_args[j] == t_args[j] {
+						continue
+					}
+					vj := variances[j]
+					if (.Unmeasurable in vj) || (.Unreliable in vj) {
+						allows_structural = true
+						break
+					}
+					bvj := vj & VARIANCE_MASK_BASE
+					if bvj == {.Covariant} && _type_includes_void(c, t_args[j]) {
+						allows_structural = true
+						break
+					}
+					if bvj == {.Covariant, .Contravariant} {
+						has_invariant = true
+					}
+				}
+			}
+			if allows_structural || (c.relater.report_errors && has_invariant) {
+				return .Unknown, false
+			}
+			return .False, true
 		}
 		result = ct.ternary_and(result, arg_r)
 	}
@@ -5794,17 +6170,383 @@ _relate_deferred_homomorphic_mapped :: proc(
 }
 
 @(private = "file", require_results)
-_eval_homomorphic_mapped_base_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Type_Id {
-	s_src, _, ok := _get_homomorphic_mapped_source(c, mapped_id)
-	if !ok || ct.store_kind(&c.store, s_src) != .Type_Parameter {
+_type_has_type_param_constituent :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if t == ct.TYPE_NONE {
+		return false
+	}
+	#partial switch ct.store_kind(&c.store, t) {
+	case .Type_Parameter:
+		return true
+	case .Union:
+		if u := ct.store_union(&c.store, t); u != nil {
+			for m in u.types {
+				if ct.store_kind(&c.store, m) == .Type_Parameter {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, t); inter != nil {
+			for m in inter.types {
+				if ct.store_kind(&c.store, m) == .Type_Parameter {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_array_or_tuple_base_for_mapped :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> (ok: bool, is_ro: bool) {
+	if depth >= 5 || t == ct.TYPE_NONE {
+		return false, false
+	}
+	if _, ro, is_arr := get_array_element_type(c, t); is_arr {
+		return true, ro
+	}
+	#partial switch ct.store_kind(&c.store, t) {
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, t); tup != nil {
+			return true, tup.is_readonly
+		}
+	case .Type_Parameter, .Substitution, .Conditional:
+		bt := get_base_constraint_type(c, t)
+		if bt != t && bt != ct.TYPE_NONE && bt != ct.TYPE_ERROR && bt != ct.TYPE_UNKNOWN {
+			return _is_array_or_tuple_base_for_mapped(c, bt, depth + 1)
+		}
+	case .Indexed_Access:
+		bt := get_base_constraint_type(c, t)
+		if bt != t && bt != ct.TYPE_NONE && bt != ct.TYPE_ERROR && bt != ct.TYPE_UNKNOWN {
+			if m_ok, m_ro := _is_array_or_tuple_base_for_mapped(c, bt, depth + 1); m_ok {
+				return true, m_ro
+			}
+		}
+		// Homomorphic nested array/tuple indexing (e.g. `{ [K in keyof Chunks[I]]: ... }` where
+		// `Chunks extends readonly (readonly unknown[])[]` and `I extends keyof Chunks` or `number`).
+		if ia := ct.store_indexed_access(&c.store, t); ia != nil {
+			ia_obj := ia.object_type
+			ia_idx := ia.index_type
+			base_obj := get_base_constraint_type(c, ia_obj)
+			if elem, _, is_arr := get_array_element_type(c, base_obj); is_arr {
+				idx_ok := ia_idx == ct.TYPE_NUMBER || ct.store_kind(&c.store, ia_idx) == .Index
+				if !idx_ok && ct.store_kind(&c.store, ia_idx) == .Type_Parameter {
+					icon := get_type_param_constraint(c, ia_idx)
+					if icon == ct.TYPE_NUMBER || ct.store_kind(&c.store, icon) == .Index {
+						idx_ok = true
+					}
+				}
+				if idx_ok {
+					return _is_array_or_tuple_base_for_mapped(c, elem, depth + 1)
+				}
+			}
+		}
+	case .Union:
+		if u := ct.store_union(&c.store, t); u != nil && len(u.types) > 0 {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			if len(members) != len(u.types) {
+				return false, false
+			}
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			any_ro := false
+			for m in members {
+				m_ok, m_ro := _is_array_or_tuple_base_for_mapped(c, m, depth + 1)
+				if !m_ok {
+					return false, false
+				}
+				if m_ro {
+					any_ro = true
+				}
+			}
+			return true, any_ro
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, t); inter != nil && len(inter.types) > 0 {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			if len(members) != len(inter.types) {
+				return false, false
+			}
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				if m_ok, m_ro := _is_array_or_tuple_base_for_mapped(c, m, depth + 1); m_ok {
+					return true, m_ro
+				}
+			}
+		}
+	}
+	return false, false
+}
+
+@(private = "file", require_results)
+_target_can_accept_array_base :: proc(c: ^Checker, target: ct.Type_Id) -> bool {
+	if target == ct.TYPE_ANY || target == ct.TYPE_UNKNOWN ||
+		target == ct.TYPE_NON_PRIMITIVE_OBJECT || target == ct.TYPE_EMPTY_OBJECT {
+		return true
+	}
+	tk := ct.store_kind(&c.store, target)
+	if tk == .Tuple {
+		return true
+	}
+	if tk == .Object {
+		if _, _, is_arr := get_array_element_type(c, target); is_arr {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_eval_homomorphic_mapped_base_constraint :: proc(c: ^Checker, mapped_id, target: ct.Type_Id) -> ct.Type_Id {
+	s_src, orig_target, ok := _get_homomorphic_mapped_source(c, mapped_id)
+	if !ok || s_src == ct.TYPE_NONE {
 		return ct.TYPE_NONE
 	}
-	base_src := get_base_constraint_type(c, s_src)
-	if base_src == s_src || base_src == ct.TYPE_NONE || base_src == ct.TYPE_ERROR {
+	s_kind := ct.store_kind(&c.store, s_src)
+
+	// 1. For a Type_Parameter homomorphic source with a concrete base constraint (e.g.
+	//    `Props extends Record<string, any>` or `T extends [string, number]`), try substituting
+	//    `s_src -> base_src` so concrete objects and fixed tuples preserve their exact shape!
+	if s_kind == .Type_Parameter {
+		base_src := get_base_constraint_type(c, s_src)
+		if base_src == s_src || base_src == ct.TYPE_NONE || base_src == ct.TYPE_ERROR || base_src == ct.TYPE_UNKNOWN {
+			return ct.TYPE_NONE
+		}
+		sm, _ := ct.make_simple_mapper(&c.store, s_src, base_src)
+		inst := instantiate_type(c, mapped_id, sm)
+		if inst != ct.TYPE_NONE && inst != mapped_id {
+			res := resolve_mapped_type(c, inst)
+			if res != ct.TYPE_NONE && res != mapped_id && ct.store_kind(&c.store, res) != .Mapped {
+				return res
+			}
+			if is_arr_base, orig_ro := _is_array_or_tuple_base_for_mapped(c, base_src); is_arr_base {
+				return _make_homomorphic_mapped_array_base(c, mapped_id, s_src, orig_target, base_src, orig_ro)
+			}
+			return inst
+		}
 		return ct.TYPE_NONE
 	}
-	sm, _ := ct.make_simple_mapper(&c.store, s_src, base_src)
-	return instantiate_type(c, mapped_id, sm)
+
+	// 2. Non-Type_Parameter homomorphic source (Conditional, Indexed_Access, Substitution, generic Tuple):
+	//    only compute array/tuple base constraint when `target` can actually accept an array/tuple
+	//    (avoids expensive nested conditional constraint walks on unrelated targets in `type-fest`!).
+	if !_target_can_accept_array_base(c, target) {
+		return ct.TYPE_NONE
+	}
+	is_arr_or_tup, orig_ro := _is_array_or_tuple_base_for_mapped(c, s_src)
+	if !is_arr_or_tup {
+		return ct.TYPE_NONE
+	}
+	base_src := s_src if s_kind == .Tuple else get_base_constraint_type(c, s_src)
+	if base_src == ct.TYPE_NONE || base_src == ct.TYPE_ERROR || base_src == ct.TYPE_UNKNOWN {
+		base_src = s_src
+	}
+	return _make_homomorphic_mapped_array_base(c, mapped_id, s_src, orig_target, base_src, orig_ro)
+}
+
+@(private = "file", require_results)
+_make_homomorphic_mapped_array_base :: proc(
+	c: ^Checker,
+	mapped_id, s_src, orig_target, base_src: ct.Type_Id,
+	orig_ro: bool,
+) -> ct.Type_Id {
+	smd := ct.store_mapped(&c.store, mapped_id)
+	if smd == nil {
+		return ct.TYPE_NONE
+	}
+	md := smd^
+
+	key_m := md.mapper
+	if orig_target != ct.TYPE_NONE && ct.store_kind(&c.store, orig_target) == .Type_Parameter {
+		if om, err := ct.make_simple_mapper(&c.store, orig_target, base_src); err == nil && om != ct.MAPPER_ID_NONE {
+			key_m, _ = ct.merge_mappers(&c.store, om, key_m)
+		}
+	}
+	if s_src != orig_target && ct.store_kind(&c.store, s_src) == .Type_Parameter {
+		if sm2, err := ct.make_simple_mapper(&c.store, s_src, base_src); err == nil && sm2 != ct.MAPPER_ID_NONE {
+			key_m, _ = ct.merge_mappers(&c.store, sm2, key_m)
+		}
+	}
+	if md.type_param != ct.TYPE_NONE {
+		if pm, err := ct.make_simple_mapper(&c.store, md.type_param, ct.TYPE_NUMBER); err == nil && pm != ct.MAPPER_ID_NONE {
+			key_m, _ = ct.merge_mappers(&c.store, pm, key_m)
+		}
+	}
+
+	elem := instantiate_type(c, md.template_type, key_m)
+	if md.optional_mod == .Add && c.opts.strict_null_checks {
+		elem, _ = ct.make_union2(&c.store, elem, ct.TYPE_UNDEFINED)
+	}
+	new_ro := orig_ro
+	switch md.readonly_mod {
+	case .None:
+	case .Add:
+		new_ro = true
+	case .Remove:
+		new_ro = false
+	}
+	return make_array_type(c, elem, new_ro)
+}
+
+// Relate a deferred / non-homomorphic `.Mapped` source `{ [P in C]: Template }` to an `.Object`
+// target with index signatures (and no required concrete properties that `source` cannot guarantee).
+// Examples:
+//   `{ [P in allKeys<T>]?: string[] }` <: `{ [k: string]: string[] | undefined; [k: number]: ...; [k: symbol]: ... }`
+//   `{ [k in keyof S & string]: k }`   <: `Readonly<Record<string, string | number>>`
+@(private = "file", require_results)
+_relate_deferred_mapped_to_object_index :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	kind: Relation_Kind,
+) -> ct.Ternary {
+	smd := ct.store_mapped(&c.store, source)
+	if smd == nil {
+		return .False
+	}
+	s_md := smd^
+
+	t_owner, t_lazy := _obj_shape_owner(c, target)
+	tobj := ct.store_object(&c.store, t_owner)
+	if tobj == nil {
+		return .False
+	}
+	if len(ct.object_call_sigs(&c.store, tobj)) > 0 || len(ct.object_construct_sigs(&c.store, tobj)) > 0 {
+		return .False
+	}
+
+	t_props_init := ct.object_props(&c.store, tobj)
+	t_idx_count := len(ct.object_index_infos(&c.store, tobj))
+	if t_idx_count == 0 {
+		return .True if len(t_props_init) == 0 else .False
+	}
+	// Deferred mapped types cannot guarantee concrete required properties on `target`.
+	for tp in t_props_init {
+		if .Optional not_in tp.flags {
+			return .False
+		}
+	}
+
+	// Compute source's constraint base and template value type with `P := base_constraint(C)`
+	// (with lazy fallback to `P := C` for conditional constraints like `Extract<keyof T, K>`).
+	s_con_inst := instantiate_type(c, s_md.constraint_type, s_md.mapper)
+	s_con_base := get_base_constraint_type(c, s_con_inst)
+	if s_con_base == ct.TYPE_NONE || s_con_base == ct.TYPE_ERROR || s_con_base == ct.TYPE_UNKNOWN {
+		s_con_base = s_con_inst
+	}
+
+	val_mapper := s_md.mapper
+	if s_md.type_param != ct.TYPE_NONE && s_con_base != ct.TYPE_NONE {
+		if pm, err := ct.make_simple_mapper(&c.store, s_md.type_param, s_con_base); err == nil && pm != ct.MAPPER_ID_NONE {
+			val_mapper, _ = ct.merge_mappers(&c.store, pm, val_mapper)
+		}
+	}
+	s_val := instantiate_type(c, s_md.template_type, val_mapper)
+	if s_md.optional_mod == .Add && c.opts.strict_null_checks {
+		s_val, _ = ct.make_union2(&c.store, s_val, ct.TYPE_UNDEFINED)
+	}
+	s_val_inst := ct.TYPE_NONE
+	s_val_inst_computed := false
+
+	s_key_base := s_con_base
+	if s_md.name_type != ct.TYPE_NONE {
+		s_name := instantiate_type(c, s_md.name_type, val_mapper)
+		s_name_base := get_base_constraint_type(c, s_name)
+		if s_name_base == ct.TYPE_NONE || s_name_base == ct.TYPE_ERROR || s_name_base == ct.TYPE_UNKNOWN {
+			s_name_base = s_name
+		}
+		s_key_base = s_name_base
+	}
+
+	t_ref_mapper := ct.MAPPER_ID_NONE
+	if t_lazy {
+		t_ref_mapper = _build_base_ref_mapper(c, target, t_owner)
+	}
+
+	// Exact `tsgo` rule (`relater.go:4615-4623`): when `target` has a string index signature,
+	// every index signature on `target` (including co-occurring number/symbol indexers such as
+	// `Record<any, V>` / `{ [P in keyof any]: V }`) is satisfied as long as `s_val <: targetInfo.valueType`!
+	target_has_string_index := false
+	for i in 0 ..< t_idx_count {
+		t_key := ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner))[i].key_type
+		if t_lazy && t_ref_mapper != ct.MAPPER_ID_NONE {
+			t_key = instantiate_type(c, t_key, t_ref_mapper)
+		}
+		if t_key == ct.TYPE_STRING {
+			target_has_string_index = true
+			break
+		}
+	}
+
+	result := ct.Ternary.True
+	for i in 0 ..< t_idx_count {
+		t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner))[i]
+		if t_lazy && t_ref_mapper != ct.MAPPER_ID_NONE {
+			t_idx.key_type = instantiate_type(c, t_idx.key_type, t_ref_mapper)
+			t_idx.value_type = instantiate_type(c, t_idx.value_type, t_ref_mapper)
+		}
+
+		if !target_has_string_index {
+			key_ok := false
+			if t_idx.key_type == ct.TYPE_NUMBER {
+				key_ok = (_relate_types(c, s_key_base, ct.TYPE_NUMBER, kind, false) != .False) ||
+					(_relate_types(c, s_key_base, ct.TYPE_STRING, kind, false) != .False)
+			} else {
+				key_ok = _relate_types(c, s_key_base, t_idx.key_type, kind, false) != .False
+			}
+			if !key_ok {
+				return .False
+			}
+		}
+
+		vr := _relate_types(c, s_val, t_idx.value_type, kind, false)
+		if vr == .False && s_con_inst != s_con_base && s_md.type_param != ct.TYPE_NONE {
+			if !s_val_inst_computed {
+				s_val_inst_computed = true
+				inst_m := s_md.mapper
+				if pm2, err := ct.make_simple_mapper(&c.store, s_md.type_param, s_con_inst); err == nil && pm2 != ct.MAPPER_ID_NONE {
+					inst_m, _ = ct.merge_mappers(&c.store, pm2, inst_m)
+				}
+				s_val_inst = instantiate_type(c, s_md.template_type, inst_m)
+				if s_md.optional_mod == .Add && c.opts.strict_null_checks {
+					s_val_inst, _ = ct.make_union2(&c.store, s_val_inst, ct.TYPE_UNDEFINED)
+				}
+			}
+			if s_val_inst != ct.TYPE_NONE && s_val_inst != s_val {
+				vr = _relate_types(c, s_val_inst, t_idx.value_type, kind, false)
+			}
+		}
+		if vr == .False {
+			return .False
+		}
+		result = ct.ternary_and(result, vr)
+	}
+
+	// Verify any optional concrete properties on `target` also accept `s_val`.
+	t_prop_count := len(ct.object_props(&c.store, ct.store_object(&c.store, t_owner)))
+	for i in 0 ..< t_prop_count {
+		tp := ct.object_props(&c.store, ct.store_object(&c.store, t_owner))[i]
+		if t_lazy {
+			if inst_tp, ok := get_instantiated_property_of_ref(c, target, tp.name); ok {
+				tp = inst_tp
+			}
+		}
+		t_pt := tp.type_id
+		if c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+			t_pt, _ = ct.make_union2(&c.store, t_pt, ct.TYPE_UNDEFINED)
+		}
+		pr := _relate_types(c, s_val, t_pt, kind, false)
+		if pr == .False {
+			return .False
+		}
+		result = ct.ternary_and(result, pr)
+	}
+
+	return result
 }
 
 // Structural comparison for general deferred mapped types `{ [P in C1]: T1 }` vs `{ [Q in C2]: T2 }`
@@ -6258,7 +7000,15 @@ _relate_to_discriminated_union :: proc(
 	// Zero-alloc O(1) fast bailout: if `source` is an `.Object` with no unit-union / boolean /
 	// optional-unit property at all (99% of failing object-to-union checks), return immediately!
 	if ct.store_kind(&c.store, source) == .Object {
-		s_owner, _ := _obj_shape_owner(c, source)
+		// Arrays never carry unit-union discriminant properties: skip without resolving members!
+		if _, _, is_arr := get_array_element_type(c, source); is_arr {
+			return .False
+		}
+		sh := ct.store_header(&c.store, source)
+		s_owner := source
+		if sh != nil && (.Members_Resolved not_in sh.object_flags) {
+			s_owner, _ = _obj_shape_owner(c, source)
+		}
 		if sobj := ct.store_object(&c.store, s_owner); sobj != nil {
 			props := ct.object_props(&c.store, sobj)
 			if len(props) == 0 || len(props) > 32 {

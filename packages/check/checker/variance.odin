@@ -24,6 +24,32 @@ VARIANCE_WALK_MAX_DEPTH :: 24
 @(private = "file")
 VARIANCE_WALK_MAX_VISITED :: 2048
 
+// Bounded empirical marker-probe fallback limits (ONLY for genuinely `.Unmeasurable`
+// conditionals on small non-nested shapes like Hono `Context<E>`).
+@(private = "file")
+VARIANCE_PROBE_MAX_PROPS :: 48
+
+@(private = "file")
+VARIANCE_PROBE_MAX_CALL_SIGS :: 4
+
+@(private = "file")
+VARIANCE_PROBE_MAX_CONSTRUCT_SIGS :: 4
+
+@(private = "file")
+VARIANCE_PROBE_BUDGET_LIMIT :: 512
+
+@(private = "file")
+VARIANCE_PROBE_DEPTH_LIMIT :: 24
+
+@(private = "file")
+VARIANCE_PROBE_INST_DELTA :: 128
+
+@(private = "file")
+VARIANCE_PROBE_TYPE_DELTA :: 256
+
+@(private = "file")
+VARIANCE_PROBE_SIG_DELTA :: 128
+
 // Cached variance vector for a generic interface, class, or type alias symbol.
 // `sym == binder.SYMBOL_ID_NONE` marks an empty slot.
 // `measured_mask` bit `i` == 1 iff type parameter `i` has been measured (for `i < 64`).
@@ -36,19 +62,23 @@ Variance_Cache_Entry :: struct {
 
 // Per-checker variance table + active cycle-detection stack + interned `this`-arg view cache.
 Variance_Cache :: struct {
-	entries:            []Variance_Cache_Entry,
-	count:              u32,
-	mask:               u32,
-	stack:              [dynamic]binder.Symbol_Id,
-	active_reliability: u8,
-	alloc:              mem.Allocator,
-	this_arg_cache:     Steady_Pair_Map, // (type_id, this_arg) -> view Type_Id
+	entries:                     []Variance_Cache_Entry,
+	count:                       u32,
+	mask:                        u32,
+	stack:                       [dynamic]binder.Symbol_Id,
+	provisional:                 [dynamic; 16]Variance_Cache_Entry,
+	active_reliability:          u8,
+	active_unmeasurable_by_cond: bool,
+	active_cycle_min_depth:      int,
+	alloc:                       mem.Allocator,
+	this_arg_cache:              Steady_Pair_Map, // (type_id, this_arg) -> view Type_Id
 }
 
 @(private = "package")
 _variance_cache_init :: proc(vc: ^Variance_Cache, allocator: mem.Allocator) {
 	vc^ = {}
 	vc.alloc = allocator
+	vc.active_cycle_min_depth = max(int)
 	vc.stack, _ = make([dynamic]binder.Symbol_Id, 0, 16, allocator)
 	vc.this_arg_cache.alloc = allocator
 }
@@ -122,6 +152,19 @@ _get_type_param_variances_ex :: proc(
 		existing_out = cached_entry.variances
 		existing_mask = cached_entry.measured_mask
 		any_explicit = cached_entry.has_explicit
+	} else if len(c.variance_cache.stack) > 0 {
+		// Ephemeral hit for mutually recursive symbols already computed within the active root walk.
+		for &pe in c.variance_cache.provisional {
+			if pe.sym == sym_id {
+				n_cached := len(pe.variances)
+				all_cached_mask := (u64(1) << uint(n_cached)) - 1 if n_cached < 64 else ~u64(0)
+				req_cached := needed_mask & all_cached_mask
+				if (pe.measured_mask & req_cached) == req_cached {
+					return pe.variances, pe.has_explicit
+				}
+				break
+			}
+		}
 	}
 
 	// Fast path for built-in covariant containers (Array, ReadonlyArray, Promise, PromiseLike).
@@ -143,11 +186,14 @@ _get_type_param_variances_ex :: proc(
 	stack_len := len(c.variance_cache.stack)
 	for existing, idx in c.variance_cache.stack {
 		if existing == sym_id {
-			// Mutual recursion cycle (`A -> B -> A`): mark active walk unmeasurable/unreliable
-			// so relater falls back safely to structural comparison!
+			// Mutual recursion cycle (`A -> B -> A`): match `tsgo` (`relater.go:1429-1431`) —
+			// mark unreliable (NOT `.Unmeasurable`) and record ancestor cycle depth so O(1)
+			// covariant variance fast-path can succeed, falling back structurally only on failure.
 			if idx < stack_len - 1 {
-				c.variance_cache.active_reliability |=
-					u8(ct.Relation_Result.Reports_Unmeasurable) | u8(ct.Relation_Result.Reports_Unreliable)
+				c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+				if idx < c.variance_cache.active_cycle_min_depth {
+					c.variance_cache.active_cycle_min_depth = idx
+				}
 			}
 			return nil, false
 		}
@@ -199,11 +245,20 @@ _get_type_param_variances_ex :: proc(
 		missing_mask = req_mask
 	}
 
+	my_stack_idx := len(c.variance_cache.stack)
+	is_root_call := my_stack_idx == 0
 	_, _ = append(&c.variance_cache.stack, sym_id)
-	defer _ = pop(&c.variance_cache.stack)
+	defer {
+		_ = pop(&c.variance_cache.stack)
+		if is_root_call {
+			clear(&c.variance_cache.provisional)
+		}
+	}
 
 	members_ensured := false
 	newly_measured: u64 = 0
+	hit_ancestor_cycle := false
+	deferred_cond_probe := false
 
 	for tp, i in tparams {
 		bit := u64(1) << uint(i) if i < 64 else u64(0)
@@ -244,7 +299,11 @@ _get_type_param_variances_ex :: proc(
 
 		// 3. Pure read-only structural type-graph walk for `tp` at parameter index `i`.
 		save_rel := c.variance_cache.active_reliability
+		save_cond_unm := c.variance_cache.active_unmeasurable_by_cond
+		save_cycle_min := c.variance_cache.active_cycle_min_depth
 		c.variance_cache.active_reliability = 0
+		c.variance_cache.active_unmeasurable_by_cond = false
+		c.variance_cache.active_cycle_min_depth = max(int)
 
 		acc := _measure_structural_variance_of_param(c, sym_id, base_t, tp, i)
 		vf := _acc_to_variance_flags(acc)
@@ -255,7 +314,37 @@ _get_type_param_variances_ex :: proc(
 		if (c.variance_cache.active_reliability & u8(ct.Relation_Result.Reports_Unreliable)) != 0 {
 			vf += {.Unreliable}
 		}
+		cond_caused_unm := acc.unmeasurable_by_cond || c.variance_cache.active_unmeasurable_by_cond
+		min_cycle_hit := min(acc.hit_cycle_min_depth, c.variance_cache.active_cycle_min_depth)
+
 		c.variance_cache.active_reliability = save_rel
+		c.variance_cache.active_unmeasurable_by_cond = save_cond_unm || cond_caused_unm
+		if min_cycle_hit < save_cycle_min {
+			c.variance_cache.active_cycle_min_depth = min_cycle_hit
+		} else {
+			c.variance_cache.active_cycle_min_depth = save_cycle_min
+		}
+
+		// 4. Bounded empirical marker-probe fallback ONLY when structural walk produced
+		//    `.Unmeasurable` specifically due to a `.Conditional` (e.g. `IsAny<E>` in Hono
+		//    `Context<E>`), never nested (`stack_len == 1`, `probe_inst_limit == 0`), and
+		//    strictly limited to small shapes (`<= 48` props, `<= 4` call/construct sigs).
+		if (.Unmeasurable in vf) && cond_caused_unm {
+			if base_now := ct.store_object(&c.store, base_t); base_now != nil &&
+				len(ct.object_props(&c.store, base_now)) <= VARIANCE_PROBE_MAX_PROPS &&
+				len(ct.object_call_sigs(&c.store, base_now)) <= VARIANCE_PROBE_MAX_CALL_SIGS &&
+				len(ct.object_construct_sigs(&c.store, base_now)) <= VARIANCE_PROBE_MAX_CONSTRUCT_SIGS {
+				if len(c.variance_cache.stack) == 1 && c.relater.probe_inst_limit == 0 {
+					vf = _measure_variance_via_marker_probe(c, base_t, tparams, i)
+				} else if len(c.variance_cache.stack) > 1 {
+					deferred_cond_probe = true
+				}
+			}
+		}
+
+		if min_cycle_hit < my_stack_idx {
+			hit_ancestor_cycle = true
+		}
 
 		out[i] = vf
 		newly_measured |= bit
@@ -263,9 +352,170 @@ _get_type_param_variances_ex :: proc(
 
 	if newly_measured != 0 {
 		final_mask := (existing_mask | newly_measured) if n_params <= 64 else ~u64(0)
-		_variance_cache_put(&c.variance_cache, sym_id, out, final_mask, any_explicit)
+		if !hit_ancestor_cycle && !deferred_cond_probe {
+			_variance_cache_put(&c.variance_cache, sym_id, out, final_mask, any_explicit)
+		} else if len(c.variance_cache.stack) > 1 {
+			// Cache provisionally for the active root walk so repeated references to this
+			// mutually recursive type inside the same walk hit O(1) without permanently
+			// committing a result that depended on an unfinished ancestor!
+			updated := false
+			for &pe in c.variance_cache.provisional {
+				if pe.sym == sym_id {
+					pe.variances = out
+					pe.measured_mask = final_mask
+					pe.has_explicit = any_explicit
+					updated = true
+					break
+				}
+			}
+			if !updated && len(c.variance_cache.provisional) < cap(c.variance_cache.provisional) {
+				append(&c.variance_cache.provisional, Variance_Cache_Entry{
+					sym           = sym_id,
+					variances     = out,
+					measured_mask = final_mask,
+					has_explicit  = any_explicit,
+				})
+			}
+		}
 	}
 	return out, any_explicit
+}
+
+// Run a Subtype relation probe in a completely isolated `Relater_State` with tight relation
+// and instantiation budgets so outer coinductive stacks, diagnostics, and relation caches
+// are never polluted by `<marker:sub>`/`<marker:super>` probing.
+@(private = "file", require_results)
+_probe_subtype_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> (ok: bool, exceeded: bool) {
+	saved := c.relater
+	saved_inst := c.instantiation_count
+	saved_diags := c.diags
+	c.diags = nil
+
+	_relater_state_init(&c.relater, c.heap_alloc)
+	c.relater.budget_limit = VARIANCE_PROBE_BUDGET_LIMIT
+	c.relater.depth_limit = VARIANCE_PROBE_DEPTH_LIMIT
+	c.relater.probe_inst_limit = saved_inst + VARIANCE_PROBE_INST_DELTA
+	c.relater.probe_type_limit = len(c.store.headers) + VARIANCE_PROBE_TYPE_DELTA
+	c.relater.probe_sig_limit = len(c.store.signatures) + VARIANCE_PROBE_SIG_DELTA
+
+	res := is_type_subtype_of(c, src, tgt)
+
+	hit_budget := _probe_budget_exceeded(c)
+
+	_relater_state_destroy(&c.relater)
+	c.relater = saved
+	c.instantiation_count = saved_inst
+	c.diags = saved_diags
+
+	if hit_budget {
+		return false, true
+	}
+	return res, false
+}
+
+// Isolated assignability check for conditional base-constraint monotonicity (`base_chk <: ext`)
+// that never perturbs an outer active `Relater_State`, `diags`, or relation caches.
+@(private = "file", require_results)
+_check_assignable_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> bool {
+	if src == tgt {
+		return true
+	}
+	saved := c.relater
+	saved_inst := c.instantiation_count
+	saved_diags := c.diags
+	saved_rel := c.variance_cache.active_reliability
+	c.diags = nil
+
+	_relater_state_init(&c.relater, c.heap_alloc)
+	c.relater.budget_limit = VARIANCE_PROBE_BUDGET_LIMIT
+	c.relater.depth_limit = VARIANCE_PROBE_DEPTH_LIMIT
+	c.relater.probe_inst_limit = saved_inst + VARIANCE_PROBE_INST_DELTA
+	c.relater.probe_type_limit = len(c.store.headers) + VARIANCE_PROBE_TYPE_DELTA
+	c.relater.probe_sig_limit = len(c.store.signatures) + VARIANCE_PROBE_SIG_DELTA
+
+	res := is_type_assignable_to(c, src, tgt)
+	hit_budget := _probe_budget_exceeded(c)
+
+	_relater_state_destroy(&c.relater)
+	c.relater = saved
+	c.instantiation_count = saved_inst
+	c.diags = saved_diags
+	c.variance_cache.active_reliability = saved_rel
+
+	return !hit_budget && res
+}
+
+// Bounded empirical marker-probe fallback (`TYPE_MARKER_SUB` / `TYPE_MARKER_SUPER` / `TYPE_MARKER_OTHER`)
+// invoked strictly for small non-nested generics whose structural walk hit an unmeasurable `.Conditional`.
+@(private = "file", require_results)
+_measure_variance_via_marker_probe :: proc(
+	c: ^Checker,
+	base_t: ct.Type_Id,
+	tparams: []ct.Type_Id,
+	param_idx: int,
+) -> ct.Variance_Flags {
+	n_params := len(tparams)
+	args_stack: [8]ct.Type_Id = ---
+	args_buf, ab_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], n_params, c.heap_alloc)
+	if len(args_buf) != n_params {
+		return {.Unmeasurable}
+	}
+	defer if ab_heap {
+		delete(args_buf, c.heap_alloc)
+	}
+
+	copy(args_buf, tparams)
+	args_buf[param_idx] = ct.TYPE_MARKER_SUPER
+	ref_super, _ := ct.make_type_reference(&c.store, base_t, args_buf)
+
+	args_buf[param_idx] = ct.TYPE_MARKER_SUB
+	ref_sub, _ := ct.make_type_reference(&c.store, base_t, args_buf)
+
+	save_rel := c.variance_cache.active_reliability
+	c.variance_cache.active_reliability = 0
+	defer c.variance_cache.active_reliability = save_rel
+
+	vf: ct.Variance_Flags
+	is_cov, cov_exceeded := _probe_subtype_isolated(c, ref_sub, ref_super)
+	if cov_exceeded {
+		return {.Unmeasurable}
+	}
+	is_contra, contra_exceeded := _probe_subtype_isolated(c, ref_super, ref_sub)
+	if contra_exceeded {
+		return {.Unmeasurable}
+	}
+
+	if is_cov && is_contra {
+		args_buf[param_idx] = ct.TYPE_MARKER_OTHER
+		ref_other, _ := ct.make_type_reference(&c.store, base_t, args_buf)
+		is_indep, other_exceeded := _probe_subtype_isolated(c, ref_other, ref_super)
+		if other_exceeded {
+			return {.Unmeasurable}
+		} else if is_indep {
+			vf = {.Independent}
+		} else {
+			vf = {} // Bivariant
+		}
+	} else if is_cov {
+		vf = {.Covariant}
+	} else if is_contra {
+		vf = {.Contravariant}
+	} else {
+		// Neither Sub <: Super nor Super <: Sub -> Invariant!
+		vf = {.Covariant, .Contravariant}
+	}
+
+	if (c.variance_cache.active_reliability & u8(ct.Relation_Result.Reports_Unmeasurable)) != 0 {
+		vf += {.Unmeasurable}
+	}
+	// `Reports_Unreliable` is set only by `.Maybe` cutoffs (which can only turn `false` into `true`).
+	// When both `is_cov` and `is_contra` genuinely returned `false` (Invariant), no cutoff could
+	// have inflated the variance measurement!
+	if (is_cov || is_contra) &&
+		(c.variance_cache.active_reliability & u8(ct.Relation_Result.Reports_Unreliable)) != 0 {
+		vf += {.Unreliable}
+	}
+	return vf
 }
 
 // Return true iff `id` is one of the 3 legacy variance marker singletons.
@@ -411,11 +661,14 @@ _Var_Polarity :: enum u8 {
 
 @(private = "file")
 _Struct_Var_Acc :: struct {
-	seen_cov:       bool,
-	seen_contra:    bool,
-	seen_bivariant: bool,
-	unmeasurable:   bool,
-	unreliable:     bool,
+	seen_cov:             bool,
+	seen_contra:          bool,
+	seen_bivariant:       bool,
+	has_contra_self_rec:  bool,
+	unmeasurable:         bool,
+	unmeasurable_by_cond: bool,
+	unreliable:           bool,
+	hit_cycle_min_depth:  int,
 }
 
 @(private = "file", require_results)
@@ -471,12 +724,21 @@ _var_record :: #force_inline proc "contextless" (acc: ^_Struct_Var_Acc, pol: _Va
 
 @(private = "file", require_results)
 _acc_to_variance_flags :: #force_inline proc "contextless" (acc: _Struct_Var_Acc) -> ct.Variance_Flags {
+	seen_cov := acc.seen_cov
+	seen_contra := acc.seen_contra
+	// Exact fixed point for contravariant/invariant same-position self-recursion
+	// (`V(G) = V_other(G) U flip(V(G))`, e.g. `Context<E>` with `errorHandler: (err, c: Context<E>) => ...`):
+	// any covariant or contravariant witness flips to Invariant; Independent/Bivariant stay unchanged.
+	if acc.has_contra_self_rec && (seen_cov || seen_contra) {
+		seen_cov = true
+		seen_contra = true
+	}
 	vf: ct.Variance_Flags
-	if acc.seen_cov && acc.seen_contra {
+	if seen_cov && seen_contra {
 		vf = {.Covariant, .Contravariant}
-	} else if acc.seen_cov {
+	} else if seen_cov {
 		vf = {.Covariant}
-	} else if acc.seen_contra {
+	} else if seen_contra {
 		vf = {.Contravariant}
 	} else if acc.seen_bivariant {
 		vf = {} // Bivariant
@@ -604,6 +866,7 @@ _measure_structural_variance_of_param :: proc(
 	ctx.root_this_tp = obj.this_type
 	ctx.target_tp = target_tp
 	ctx.param_idx = param_idx
+	ctx.acc.hit_cycle_min_depth = max(int)
 	_var_visited_init(&ctx.visited, c.heap_alloc)
 	defer _var_visited_destroy(&ctx.visited)
 
@@ -879,14 +1142,22 @@ _walk_type_for_variance :: proc(
 					if !mentions_tp {
 						continue
 					}
-					// Only covariant same-position self-recursion is a variance-preserving fixed point.
-					if j != ctx.param_idx || pol != .Covariant {
+					if j != ctx.param_idx {
 						ctx.acc.unmeasurable = true
 						return
 					}
 					if arg == ctx.target_tp {
-						// Pure identity self-recursion `Self<..., T, ...>` in covariant position.
+						// Pure identity self-recursion `Self<..., T, ...>`:
+						// - Covariant/Bivariant: variance-preserving fixed point.
+						// - Contravariant/Invariant: exact fixed point `V = V_other U flip(V)`.
+						if pol == .Contravariant || pol == .Invariant {
+							ctx.acc.has_contra_self_rec = true
+						}
 						continue
+					}
+					if pol != .Covariant {
+						ctx.acc.unmeasurable = true
+						return
 					}
 					// Compound covariant self-arg (e.g. `SelectQueryBuilder<DB, TB, O & Extra>`):
 					// verify `arg` is purely covariant in `target_tp` (no contravariant flip!).
@@ -897,12 +1168,22 @@ _walk_type_for_variance :: proc(
 					sub_ctx.root_this_tp = ctx.root_this_tp
 					sub_ctx.target_tp = ctx.target_tp
 					sub_ctx.param_idx = ctx.param_idx
+					sub_ctx.acc.hit_cycle_min_depth = max(int)
 					_var_visited_init(&sub_ctx.visited, c.heap_alloc)
 					_walk_type_for_variance(&sub_ctx, arg, .Covariant, depth + 1)
 					_var_visited_destroy(&sub_ctx.visited)
 					if sub_ctx.acc.seen_contra || sub_ctx.acc.unmeasurable {
 						ctx.acc.unmeasurable = true
+						if sub_ctx.acc.unmeasurable_by_cond {
+							ctx.acc.unmeasurable_by_cond = true
+						}
 						return
+					}
+					if sub_ctx.acc.unreliable {
+						ctx.acc.unreliable = true
+					}
+					if sub_ctx.acc.hit_cycle_min_depth < ctx.acc.hit_cycle_min_depth {
+						ctx.acc.hit_cycle_min_depth = sub_ctx.acc.hit_cycle_min_depth
 					}
 				}
 				return
@@ -934,9 +1215,37 @@ _walk_type_for_variance :: proc(
 				return
 			}
 
+			// Mutual recursion cycle (`A -> B -> A`, e.g. `ZodOptional <-> ZodType`,
+			// `SelectQueryBuilder <-> ExpressionBuilder`): match `tsgo` (`relater.go:1429-1431`) —
+			// treat cycle parameters as `.Covariant + .Unreliable` and continue walking args
+			// instead of poisoning with `.Unmeasurable`!
+			cycle_idx := -1
+			for active_sym, s_idx in c.variance_cache.stack {
+				if active_sym == target_sym {
+					cycle_idx = s_idx
+					break
+				}
+			}
+			if cycle_idx >= 0 {
+				ctx.acc.unreliable = true
+				if cycle_idx < ctx.acc.hit_cycle_min_depth {
+					ctx.acc.hit_cycle_min_depth = cycle_idx
+				}
+				for arg, j in targs {
+					if j < 64 && (needed_mask & (u64(1) << uint(j))) == 0 {
+						continue
+					}
+					_walk_type_for_variance(ctx, arg, pol, depth + 1)
+					if ctx.acc.unmeasurable {
+						return
+					}
+				}
+				return
+			}
+
 			sub_vars, _ := _get_type_param_variances_ex(c, target_sym, needed_mask)
 			if len(sub_vars) == 0 {
-				// Mutual recursion cycle (`A -> B -> A`) or unresolvable target.
+				// Unresolvable target (e.g. `Members_Resolving` or non-object).
 				ctx.acc.unmeasurable = true
 				return
 			}
@@ -951,6 +1260,9 @@ _walk_type_for_variance :: proc(
 				sv := sub_vars[j]
 				if .Unmeasurable in sv {
 					ctx.acc.unmeasurable = true
+					if c.variance_cache.active_unmeasurable_by_cond {
+						ctx.acc.unmeasurable_by_cond = true
+					}
 					return
 				}
 				if .Unreliable in sv {
@@ -1007,17 +1319,64 @@ _walk_type_for_variance :: proc(
 		check_mentions := _type_mentions_target_tp(c, cd.check_type, ctx.target_tp, cd.mapper, 0)
 		extends_mentions := _type_mentions_target_tp(c, cd.extends_type, ctx.target_tp, cd.mapper, 0)
 		if check_mentions || extends_mentions {
-			// Exact sound recognition for distributive `Exclude<T, U>` / `NonNullable<T>` / `noUndefined<T>`
+			// 1. Exact sound recognition for distributive `Exclude<T, U>` / `NonNullable<T>` / `noUndefined<T>`
 			// (`T extends U ? never : T` where `U` does not mention `target_tp`): strictly monotone/covariant!
 			if cd.is_distributive && check_mentions && !extends_mentions && _is_exclude_conditional(c, cd) {
 				mapped_chk := _apply_mapper_if_tp(c, cd.check_type, cd.mapper)
 				_walk_type_for_variance(ctx, mapped_chk, pol, depth + 1)
 				return
 			}
+
+			// 2. General TypeScript monotone / wrapper-tuple conditionals (`Ext` does not mention `target_tp`,
+			//    no `infer` bindings):
+			//    (a) `[X] extends [unknown | any] ? True : False` (e.g. `DrainOuterGeneric<T>`) or
+			//        non-distributive `X extends unknown | any ? True : False`: always true -> walk `True` with `pol`.
+			//    (b) `Check extends Ext ? True : False` where `get_base_constraint_type(Check)` is assignable
+			//        to `Ext` (always true under constraint): walk `True` with `pol`.
+			//    (c) `Check extends Ext ? True : unknown | any` where `Check` is covariant in `target_tp`
+			//        (e.g. `T extends { _zod: { output: any } } ? T["_zod"]["output"] : unknown`):
+			//        boundary is monotone (`True(S) <: unknown/any`) -> record `pol` and walk `True` with `pol`.
+			if !extends_mentions && len(cd.infer_params) == 0 {
+				inst_check := instantiate_type(c, cd.check_type, cd.mapper) if cd.mapper != ct.MAPPER_ID_NONE else cd.check_type
+				inst_ext := instantiate_type(c, cd.extends_type, cd.mapper) if cd.mapper != ct.MAPPER_ID_NONE else cd.extends_type
+
+				if _is_always_true_conditional_ext(c, inst_check, inst_ext, cd.is_distributive) {
+					true_t := _resolve_cond_branch_silent(c, tid, true)
+					if true_t != ct.TYPE_NONE {
+						_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+						return
+					}
+				}
+
+				base_chk := get_base_constraint_type(c, inst_check)
+				if base_chk != ct.TYPE_NONE &&
+					base_chk != ct.TYPE_UNKNOWN &&
+					base_chk != ct.TYPE_ANY &&
+					base_chk != ct.TYPE_ERROR &&
+					base_chk != inst_check &&
+					_check_assignable_isolated(c, base_chk, inst_ext) {
+					true_t := _resolve_cond_branch_silent(c, tid, true)
+					if true_t != ct.TYPE_NONE {
+						_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+						return
+					}
+				}
+
+				if _is_cond_false_top_type(c, tid, cd) && _is_type_covariant_in_tp(c, ctx, inst_check, depth + 1) {
+					true_t := _resolve_cond_branch_silent(c, tid, true)
+					if true_t != ct.TYPE_NONE {
+						_var_record(&ctx.acc, pol)
+						_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+						return
+					}
+				}
+			}
+
 			ctx.acc.unmeasurable = true
+			ctx.acc.unmeasurable_by_cond = true
 			return
 		}
-		// `target_tp` does not appear in check/extends; check true/false branches (accounting for lazy AST branches).
+		// `target_tp` does not appear in check/extends; walk true/false branches (resolving lazy branches only if needed).
 		if cd.mapper == ct.MAPPER_ID_NONE {
 			if cd.true_type != ct.TYPE_NONE && cd.false_type != ct.TYPE_NONE {
 				_walk_type_for_variance(ctx, cd.true_type, pol, depth + 1)
@@ -1025,13 +1384,33 @@ _walk_type_for_variance :: proc(
 					_walk_type_for_variance(ctx, cd.false_type, pol, depth + 1)
 				}
 			} else if _has_real_decl(cd.decl) && is_type_param_possibly_referenced(c, ctx.target_tp, cd.decl) {
-				ctx.acc.unmeasurable = true
+				true_t := _resolve_cond_branch_silent(c, tid, true)
+				false_t := _resolve_cond_branch_silent(c, tid, false)
+				if true_t != ct.TYPE_NONE && false_t != ct.TYPE_NONE {
+					_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+					if !ctx.acc.unmeasurable {
+						_walk_type_for_variance(ctx, false_t, pol, depth + 1)
+					}
+				} else {
+					ctx.acc.unmeasurable = true
+					ctx.acc.unmeasurable_by_cond = true
+				}
 			}
 		} else {
 			if _mapper_targets_mention_tp(c, cd.mapper, ctx.target_tp, 0, nil) ||
 				(cd.true_type != ct.TYPE_NONE && _type_mentions_target_tp(c, cd.true_type, ctx.target_tp, cd.mapper, 0)) ||
 				(cd.false_type != ct.TYPE_NONE && _type_mentions_target_tp(c, cd.false_type, ctx.target_tp, cd.mapper, 0)) {
-				ctx.acc.unmeasurable = true
+				true_t := _resolve_cond_branch_silent(c, tid, true)
+				false_t := _resolve_cond_branch_silent(c, tid, false)
+				if true_t != ct.TYPE_NONE && false_t != ct.TYPE_NONE {
+					_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+					if !ctx.acc.unmeasurable {
+						_walk_type_for_variance(ctx, false_t, pol, depth + 1)
+					}
+				} else {
+					ctx.acc.unmeasurable = true
+					ctx.acc.unmeasurable_by_cond = true
+				}
 			}
 		}
 
@@ -1159,6 +1538,101 @@ _is_exclude_conditional :: proc(c: ^Checker, cd: ct.Conditional_Data) -> bool {
 		c_ref.qualified == nil && f_ref.qualified == nil &&
 		c_ref.type_arguments == nil && f_ref.type_arguments == nil &&
 		c_ref.ident.name == f_ref.ident.name
+}
+
+// Recognize unconditionally true non-distributive conditional heads:
+//   - Wrapper tuple `[X] extends [unknown]` / `[X] extends [any]` (e.g. `DrainOuterGeneric<T>`)
+//   - Non-distributive `X extends unknown` / `X extends any`
+@(private = "file", require_results)
+_is_always_true_conditional_ext :: proc(
+	c: ^Checker,
+	inst_check, inst_ext: ct.Type_Id,
+	is_distributive: bool,
+) -> bool {
+	if !is_distributive && (inst_ext == ct.TYPE_UNKNOWN || inst_ext == ct.TYPE_ANY) {
+		return true
+	}
+	if ct.store_kind(&c.store, inst_check) == .Tuple && ct.store_kind(&c.store, inst_ext) == .Tuple {
+		chk_tup := ct.store_tuple(&c.store, inst_check)
+		ext_tup := ct.store_tuple(&c.store, inst_ext)
+		if chk_tup != nil && ext_tup != nil && len(chk_tup.elem_types) == 1 && len(ext_tup.elem_types) == 1 {
+			chk_flags := chk_tup.elem_flags[0] if len(chk_tup.elem_flags) == 1 else ct.Tuple_Elem_Flags{}
+			ext_flags := ext_tup.elem_flags[0] if len(ext_tup.elem_flags) == 1 else ct.Tuple_Elem_Flags{}
+			if chk_flags == {} && ext_flags == {} {
+				ext_el := ext_tup.elem_types[0]
+				return ext_el == ct.TYPE_UNKNOWN || ext_el == ct.TYPE_ANY
+			}
+		}
+	}
+	return false
+}
+
+// Resolve a conditional branch silently (no speculative diagnostics emitted during variance walk).
+@(private = "file", require_results)
+_resolve_cond_branch_silent :: proc(c: ^Checker, cond_id: ct.Type_Id, is_true: bool) -> ct.Type_Id {
+	saved_diags := c.diags
+	c.diags = nil
+	res := get_conditional_true_type(c, cond_id) if is_true else get_conditional_false_type(c, cond_id)
+	c.diags = saved_diags
+	return res
+}
+
+// Check whether a conditional's false branch is top type (`unknown` or `any`), handling
+// both materialized branches and lazy AST branches without forcing full resolution when unnecessary.
+@(private = "file", require_results)
+_is_cond_false_top_type :: proc(c: ^Checker, cond_id: ct.Type_Id, cd: ct.Conditional_Data) -> bool {
+	if cd.false_type != ct.TYPE_NONE {
+		ft := _apply_mapper_if_tp(c, cd.false_type, cd.mapper)
+		return ft == ct.TYPE_UNKNOWN || ft == ct.TYPE_ANY
+	}
+	if _has_real_decl(cd.decl) {
+		f := binder.get_file(c.pb, cd.decl.file)
+		if f != nil && int(cd.decl.node) < len(f.nodes) {
+			if cn, is_cn := f.nodes[cd.decl.node].(^ast.Ts_Conditional_Type); is_cn && cn != nil && cn.false_type != nil {
+				fn := cn.false_type
+				for {
+					if p, ok := fn.(^ast.Ts_Parenthesized_Type); ok && p != nil && p.type_annotation != nil {
+						fn = p.type_annotation
+						continue
+					}
+					break
+				}
+				if _, is_unk := fn.(^ast.Ts_Unknown_Keyword); is_unk {
+					return true
+				}
+				if _, is_any := fn.(^ast.Ts_Any_Keyword); is_any {
+					return true
+				}
+			}
+		}
+	}
+	ft := _resolve_cond_branch_silent(c, cond_id, false)
+	return ft == ct.TYPE_UNKNOWN || ft == ct.TYPE_ANY
+}
+
+// Verify `tid` is purely covariant (never contravariant or unmeasurable) in `ctx.target_tp`.
+@(private = "file", require_results)
+_is_type_covariant_in_tp :: proc(
+	c: ^Checker,
+	ctx: ^_Struct_Var_Ctx,
+	tid: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if tid == ctx.target_tp {
+		return true
+	}
+	sub_ctx: _Struct_Var_Ctx
+	sub_ctx.c = c
+	sub_ctx.root_sym = ctx.root_sym
+	sub_ctx.root_obj = ctx.root_obj
+	sub_ctx.root_this_tp = ctx.root_this_tp
+	sub_ctx.target_tp = ctx.target_tp
+	sub_ctx.param_idx = ctx.param_idx
+	sub_ctx.acc.hit_cycle_min_depth = max(int)
+	_var_visited_init(&sub_ctx.visited, c.heap_alloc)
+	_walk_type_for_variance(&sub_ctx, tid, .Covariant, depth)
+	_var_visited_destroy(&sub_ctx.visited)
+	return !sub_ctx.acc.seen_contra && !sub_ctx.acc.unmeasurable
 }
 
 @(private = "file", require_results)

@@ -217,6 +217,8 @@ Object_Flag :: enum u32 {
 	Is_Constructor_Type              = 22,
 	Jsx_Attributes                   = 23,
 	Members_Resolving                = 24,
+	Has_Polymorphic_This             = 25,
+	Polymorphic_This_Checked         = 26,
 }
 
 Object_Flags :: bit_set[Object_Flag; u32]

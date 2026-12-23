@@ -270,11 +270,11 @@ appB = appA;
 	if c != nil {
 		app_v := get_type_param_variances(c, _wc2a_find_global_sym(c, "GiantApp"))
 		testing.expect_value(t, len(app_v), 3)
-		testing.expect(t, .Unmeasurable in app_v[0], "giant 34-prop generic must be marked .Unmeasurable")
+		testing.expect(t, .Unreliable in app_v[0], "mutually recursive GiantApp generic must be marked .Unreliable")
 
 		h_v := get_type_param_variances(c, _wc2a_find_global_sym(c, "GiantHandler"))
 		testing.expect_value(t, len(h_v), 3)
-		testing.expect(t, .Unmeasurable in h_v[0], "16-overload generic must be marked .Unmeasurable")
+		testing.expect(t, .Unreliable in h_v[0], "mutually recursive GiantHandler generic must be marked .Unreliable")
 	}
 
 	// Generous ceiling to avoid CI jitter while guaranteeing no quadratic blowup (seconds -> single-digit ms).

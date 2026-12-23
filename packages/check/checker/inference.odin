@@ -3759,19 +3759,19 @@ _infer_to_conditional_type :: proc(
 }
 
 @(private = "file", require_results)
-_has_uninstantiated_base_decl :: proc(
+_has_uninstantiated_base_or_implements_decl :: proc(
 	c: ^Checker,
-	source: ct.Type_Id,
-	t_target: ct.Type_Id,
-	t_can: binder.Symbol_Id,
+	start_obj: ct.Type_Id,
+	want_target: ct.Type_Id,
+	want_can: binder.Symbol_Id,
 ) -> bool {
-	sh := ct.store_header(&c.store, source)
+	sh := ct.store_header(&c.store, start_obj)
 	if sh == nil || sh.kind != .Object {
 		return false
 	}
-	start_decl := source
+	start_decl := start_obj
 	if .Reference in sh.object_flags {
-		if sobj := ct.store_object(&c.store, source); sobj != nil && sobj.target != ct.TYPE_NONE {
+		if sobj := ct.store_object(&c.store, start_obj); sobj != nil && sobj.target != ct.TYPE_NONE {
 			start_decl = sobj.target
 		} else {
 			return false
@@ -3797,52 +3797,324 @@ _has_uninstantiated_base_decl :: proc(
 			ensure_object_members_resolved(c, cur)
 		}
 		bobj := ct.store_object(&c.store, cur)
-		bases := ct.object_base_types(&c.store, bobj)
-		if bobj == nil || len(bases) == 0 {
-			continue
-		}
-		n_bases := len(bases)
-		for bi in 0 ..< n_bases {
-			raw_b := ct.object_base_types(&c.store, ct.store_object(&c.store, cur))[bi]
-			if raw_b == ct.TYPE_NONE {
-				continue
-			}
-			bh := ct.store_header(&c.store, raw_b)
-			if bh == nil || bh.kind != .Object {
-				continue
-			}
-			next_decl := raw_b
-			if (.Reference in bh.object_flags) {
-				if bo := ct.store_object(&c.store, raw_b); bo != nil && bo.target != ct.TYPE_NONE {
-					next_decl = bo.target
+		if bobj != nil {
+			bases := ct.object_base_types(&c.store, bobj)
+			n_bases := len(bases)
+			for bi in 0 ..< n_bases {
+				raw_b := ct.object_base_types(&c.store, ct.store_object(&c.store, cur))[bi]
+				if raw_b == ct.TYPE_NONE {
+					continue
 				}
-			}
-			if next_decl == t_target && t_target != ct.TYPE_NONE {
-				return true
-			}
-			if t_can != binder.SYMBOL_ID_NONE {
-				nh := ct.store_header(&c.store, next_decl)
-				if nh != nil && nh.symbol != binder.SYMBOL_ID_NONE &&
-					binder.get_canonical_symbol(c.pb, nh.symbol) == t_can {
-					return true
+				bh := ct.store_header(&c.store, raw_b)
+				if bh == nil || bh.kind != .Object {
+					continue
 				}
-			}
-			if q_tail < len(queue) {
-				seen := false
-				for qi in 0 ..< q_tail {
-					if queue[qi] == next_decl {
-						seen = true
-						break
+				next_decl := raw_b
+				if .Reference in bh.object_flags {
+					if bo := ct.store_object(&c.store, raw_b); bo != nil && bo.target != ct.TYPE_NONE {
+						next_decl = bo.target
 					}
 				}
-				if !seen {
-					queue[q_tail] = next_decl
-					q_tail += 1
+				if next_decl == want_target && want_target != ct.TYPE_NONE {
+					return true
+				}
+				if want_can != binder.SYMBOL_ID_NONE {
+					nh := ct.store_header(&c.store, next_decl)
+					if nh != nil && nh.symbol != binder.SYMBOL_ID_NONE &&
+						binder.get_canonical_symbol(c.pb, nh.symbol) == want_can {
+						return true
+					}
+				}
+				if q_tail < len(queue) {
+					seen := false
+					for qi in 0 ..< q_tail {
+						if queue[qi] == next_decl {
+							seen = true
+							break
+						}
+					}
+					if !seen {
+						queue[q_tail] = next_decl
+						q_tail += 1
+					}
+				}
+			}
+		}
+
+		// Also inspect `implements` clauses for classes (`class Impl<T> implements Iface<T>`).
+		ch_now := ct.store_header(&c.store, cur)
+		if ch_now != nil && (.Class in ch_now.object_flags) && ch_now.symbol != binder.SYMBOL_ID_NONE {
+			cls_sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, ch_now.symbol))
+			if cls_sym != nil && binder.symbol_has_decls(cls_sym) {
+				decl_it := binder.symbol_decl_iter(c.pb, cls_sym)
+				for ref in binder.symbol_decl_next(&decl_it) {
+					f := binder.get_file(c.pb, ref.file)
+					if f == nil || int(ref.node) >= len(f.nodes) {
+						continue
+					}
+					cls, is_cls := f.nodes[ref.node].(^ast.Class_Node)
+					if !is_cls || cls == nil || len(cls.implements) == 0 {
+						continue
+					}
+					for impl in cls.implements {
+						if impl == nil {
+							continue
+						}
+						impl_sym, ok := _resolve_type_name(c, ref.file, impl.id, impl.expression)
+						if !ok || impl_sym == binder.SYMBOL_ID_NONE {
+							continue
+						}
+						if resolved, r_ok := _resolve_alias(c, impl_sym); r_ok {
+							impl_sym = resolved
+						}
+						impl_can := binder.get_canonical_symbol(c.pb, impl_sym)
+						if want_can != binder.SYMBOL_ID_NONE && impl_can == want_can {
+							return true
+						}
+						impl_decl := get_declared_type_of_symbol(c, impl_sym)
+						if impl_decl == ct.TYPE_NONE || impl_decl == ct.TYPE_ERROR {
+							continue
+						}
+						if impl_decl == want_target && want_target != ct.TYPE_NONE {
+							return true
+						}
+						if q_tail < len(queue) {
+							seen := false
+							for qi in 0 ..< q_tail {
+								if queue[qi] == impl_decl {
+									seen = true
+									break
+								}
+							}
+							if !seen {
+								queue[q_tail] = impl_decl
+								q_tail += 1
+							}
+						}
+					}
 				}
 			}
 		}
 	}
 	return false
+}
+
+// Resolve a single `implements` clause silently (no diagnostics) with stack-backed type-arg buffer.
+@(private = "file", require_results)
+_resolve_implements_for_infer :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	impl: ^ast.Ts_Class_Implements,
+) -> ct.Type_Id {
+	if impl == nil {
+		return ct.TYPE_NONE
+	}
+	saved_diags := c.diags
+	c.diags = nil
+	defer c.diags = saved_diags
+
+	sym_id, ok := _resolve_type_name(c, file_id, impl.id, impl.expression)
+	if !ok || sym_id == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE
+	}
+	if resolved, r_ok := _resolve_alias(c, sym_id); r_ok {
+		sym_id = resolved
+	}
+	base_t := get_declared_type_of_symbol(c, sym_id)
+	if base_t == ct.TYPE_NONE || base_t == ct.TYPE_ERROR {
+		return ct.TYPE_NONE
+	}
+	if base_obj := ct.store_object(&c.store, base_t); base_obj != nil {
+		base_tparams := ct.object_type_params(&c.store, base_obj)
+		if len(base_tparams) > 0 {
+			tp_stack: [8]ct.Type_Id = ---
+			tp_copy, tp_heap := _stack_or_heap_copy(base_tparams, tp_stack[:], c.heap_alloc)
+			if len(tp_copy) != len(base_tparams) {
+				return ct.TYPE_NONE
+			}
+			defer if tp_heap {
+				delete(tp_copy, c.heap_alloc)
+			}
+
+			args_stack: [8]ct.Type_Id = ---
+			args, args_heap, ta_ok := _resolve_and_check_type_args_buf(
+				c,
+				file_id,
+				impl.span,
+				tp_copy,
+				impl.type_arguments,
+				args_stack[:],
+			)
+			defer if args_heap {
+				delete(args, c.heap_alloc)
+			}
+			if !ta_ok {
+				return ct.TYPE_NONE
+			}
+			inst, _ := ct.make_type_reference(&c.store, base_t, args)
+			return inst
+		}
+	}
+	return base_t
+}
+
+// Walk `start_obj`'s instantiated `extends` and `implements` chain to find an instantiation
+// matching `(want_target, want_can)` with `want_arg_count` type arguments.
+@(private = "file", require_results)
+_find_instantiated_base_or_implements :: proc(
+	c: ^Checker,
+	start_obj: ct.Type_Id,
+	want_target: ct.Type_Id,
+	want_can: binder.Symbol_Id,
+	want_arg_count: int,
+) -> ct.Type_Id {
+	if (want_target == ct.TYPE_NONE && want_can == binder.SYMBOL_ID_NONE) ||
+		!_has_uninstantiated_base_or_implements_decl(c, start_obj, want_target, want_can) {
+		return ct.TYPE_NONE
+	}
+
+	queue: [16]ct.Type_Id = ---
+	q_head := 0
+	q_tail := 1
+	queue[0] = start_obj
+
+	for q_head < q_tail {
+		cur := queue[q_head]
+		q_head += 1
+
+		ch := ct.store_header(&c.store, cur)
+		if ch == nil || ch.kind != .Object {
+			continue
+		}
+		base_owner := cur
+		ref_mapper := ct.MAPPER_ID_NONE
+		if .Reference in ch.object_flags {
+			if cobj := ct.store_object(&c.store, cur); cobj != nil && cobj.target != ct.TYPE_NONE {
+				base_owner = cobj.target
+				ensure_object_members_resolved(c, base_owner)
+				ref_mapper = _build_base_ref_mapper(c, cur, base_owner)
+			} else {
+				continue
+			}
+		} else if ch.symbol != binder.SYMBOL_ID_NONE {
+			ensure_object_members_resolved(c, base_owner)
+		} else {
+			continue
+		}
+
+		// 1. Walk `extends` base types.
+		if bobj := ct.store_object(&c.store, base_owner); bobj != nil {
+			n_bases := len(ct.object_base_types(&c.store, bobj))
+			for bi in 0 ..< n_bases {
+				raw_b := ct.object_base_types(&c.store, ct.store_object(&c.store, base_owner))[bi]
+				if raw_b == ct.TYPE_NONE || raw_b == cur {
+					continue
+				}
+				inst_b := instantiate_type(c, raw_b, ref_mapper) if ref_mapper != ct.MAPPER_ID_NONE else raw_b
+				if inst_b == ct.TYPE_NONE || inst_b == start_obj {
+					continue
+				}
+				if _matches_nominal_with_arity(c, inst_b, want_target, want_can, want_arg_count) {
+					return inst_b
+				}
+				if q_tail < len(queue) {
+					seen := false
+					for qi in 0 ..< q_tail {
+						if queue[qi] == inst_b {
+							seen = true
+							break
+						}
+					}
+					if !seen {
+						queue[q_tail] = inst_b
+						q_tail += 1
+					}
+				}
+			}
+		}
+
+		// 2. Walk class `implements` clauses (`class Impl<DB, TB, O> implements SelectQueryBuilder<DB, TB, O>`).
+		boh := ct.store_header(&c.store, base_owner)
+		if boh != nil && (.Class in boh.object_flags) && boh.symbol != binder.SYMBOL_ID_NONE {
+			cls_sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, boh.symbol))
+			if cls_sym != nil && binder.symbol_has_decls(cls_sym) {
+				decl_it := binder.symbol_decl_iter(c.pb, cls_sym)
+				for ref in binder.symbol_decl_next(&decl_it) {
+					f := binder.get_file(c.pb, ref.file)
+					if f == nil || int(ref.node) >= len(f.nodes) {
+						continue
+					}
+					cls, is_cls := f.nodes[ref.node].(^ast.Class_Node)
+					if !is_cls || cls == nil || len(cls.implements) == 0 {
+						continue
+					}
+					for impl in cls.implements {
+						raw_impl := _resolve_implements_for_infer(c, ref.file, impl)
+						if raw_impl == ct.TYPE_NONE || raw_impl == cur {
+							continue
+						}
+						inst_impl := instantiate_type(c, raw_impl, ref_mapper) if ref_mapper != ct.MAPPER_ID_NONE else raw_impl
+						if inst_impl == ct.TYPE_NONE || inst_impl == start_obj {
+							continue
+						}
+						if _matches_nominal_with_arity(c, inst_impl, want_target, want_can, want_arg_count) {
+							return inst_impl
+						}
+						if q_tail < len(queue) {
+							seen := false
+							for qi in 0 ..< q_tail {
+								if queue[qi] == inst_impl {
+									seen = true
+									break
+								}
+							}
+							if !seen {
+								queue[q_tail] = inst_impl
+								q_tail += 1
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_matches_nominal_with_arity :: proc(
+	c: ^Checker,
+	cand: ct.Type_Id,
+	want_target: ct.Type_Id,
+	want_can: binder.Symbol_Id,
+	want_arg_count: int,
+) -> bool {
+	bh := ct.store_header(&c.store, cand)
+	if bh == nil || bh.kind != .Object {
+		return false
+	}
+	ib_obj := ct.store_object(&c.store, cand)
+	if ib_obj == nil {
+		return false
+	}
+	ib_sym := bh.symbol
+	if ib_sym == binder.SYMBOL_ID_NONE && ib_obj.target != ct.TYPE_NONE {
+		if ibth := ct.store_header(&c.store, ib_obj.target); ibth != nil {
+			ib_sym = ibth.symbol
+		}
+	}
+	ib_can := binder.get_canonical_symbol(c.pb, ib_sym) if ib_sym != binder.SYMBOL_ID_NONE else binder.SYMBOL_ID_NONE
+	matches := (ib_obj.target != ct.TYPE_NONE && ib_obj.target == want_target) ||
+		(ib_obj.target == ct.TYPE_NONE && want_target != ct.TYPE_NONE && cand == want_target) ||
+		(ib_can != binder.SYMBOL_ID_NONE && ib_can == want_can)
+	if !matches {
+		return false
+	}
+	b_raw_args := ct.object_type_args(&c.store, ib_obj)
+	if len(b_raw_args) == 0 && ib_obj.target == ct.TYPE_NONE {
+		b_raw_args = ct.object_type_params(&c.store, ib_obj)
+	}
+	return len(b_raw_args) == want_arg_count
 }
 
 @(private = "file")
@@ -3862,16 +4134,19 @@ _infer_to_object :: proc(
 	state.top_level = false
 	defer state.top_level = save_top
 
-	// 1. Generic Type_Reference matching (`Foo<S...>` vs `Foo<T...>`, including raw generic
-	//    class/interface shells `sobj.target == TYPE_NONE && sh.symbol == th.symbol` AND
-	//    base-class/interface inheritance chains) respecting empirical variance BEFORE
-	//    forcing `ensure_object_members_resolved` on large instantiated objects!
-	if source_kind == .Object && (.Reference in th.object_flags) {
+	// 1. Generic Type_Reference & raw generic shell matching (`Foo<S...>` vs `Foo<T...>`,
+	//    including raw declared class/interface shells from `new GenericClass(...)` whose
+	//    constructor `sig.return_type` carries params in `object_type_params` rather than
+	//    `.Reference` `object_type_args`, AND bidirectional `extends`/`implements` chains)
+	//    respecting variance BEFORE forcing `ensure_object_members_resolved`!
+	if source_kind == .Object {
 		sobj := ct.store_object(&c.store, source)
 		tobj := ct.store_object(&c.store, target)
-		t_type_args := ct.object_type_args(&c.store, tobj)
+		t_is_ref := .Reference in th.object_flags
+		t_type_args := ct.object_type_args(&c.store, tobj) if t_is_ref else ct.object_type_params(&c.store, tobj)
 		if sobj != nil && tobj != nil && len(t_type_args) > 0 {
-			t_target := tobj.target
+			t_target := tobj.target if t_is_ref else target
+			t_type_args_len := len(t_type_args)
 			t_sym := th.symbol
 			if t_sym == binder.SYMBOL_ID_NONE && t_target != ct.TYPE_NONE {
 				if tth := ct.store_header(&c.store, t_target); tth != nil {
@@ -3880,6 +4155,8 @@ _infer_to_object :: proc(
 			}
 			t_can := binder.get_canonical_symbol(c.pb, t_sym) if t_sym != binder.SYMBOL_ID_NONE else binder.SYMBOL_ID_NONE
 
+			s_is_ref := .Reference in sh.object_flags
+			s_target := sobj.target if s_is_ref else (source if sh.symbol != binder.SYMBOL_ID_NONE else ct.TYPE_NONE)
 			s_sym := sh.symbol
 			if s_sym == binder.SYMBOL_ID_NONE && sobj.target != ct.TYPE_NONE {
 				if sth := ct.store_header(&c.store, sobj.target); sth != nil {
@@ -3899,7 +4176,7 @@ _infer_to_object :: proc(
 				}
 			}
 
-			if same_decl && len(s_raw_args) == len(t_type_args) {
+			if same_decl && len(s_raw_args) == t_type_args_len {
 				n := len(s_raw_args)
 				s_stack: [8]ct.Type_Id = ---
 				t_stack: [8]ct.Type_Id = ---
@@ -3950,98 +4227,20 @@ _infer_to_object :: proc(
 				return
 			}
 
-			// Walk `source`'s `base_types` inheritance chain ONLY when `target`'s declaration
-			// is actually reachable in `source`'s uninstantiated base hierarchy (zero-alloc
-			// pre-check prevents instantiating unrelated base chains on every mismatched call!).
-			if !same_decl && (t_target != ct.TYPE_NONE || t_can != binder.SYMBOL_ID_NONE) &&
-				_has_uninstantiated_base_decl(c, source, t_target, t_can) {
-				queue: [16]ct.Type_Id = ---
-				q_head := 0
-				q_tail := 1
-				queue[0] = source
-
-				for q_head < q_tail {
-					cur := queue[q_head]
-					q_head += 1
-
-					ch := ct.store_header(&c.store, cur)
-					if ch == nil || ch.kind != .Object {
-						continue
-					}
-					base_owner := cur
-					ref_mapper := ct.MAPPER_ID_NONE
-					if .Reference in ch.object_flags {
-						if cobj := ct.store_object(&c.store, cur); cobj != nil && cobj.target != ct.TYPE_NONE {
-							base_owner = cobj.target
-							ensure_object_members_resolved(c, base_owner)
-							ref_mapper = _build_base_ref_mapper(c, cur, base_owner)
-						} else {
-							continue
-						}
-					} else if ch.symbol != binder.SYMBOL_ID_NONE {
-						ensure_object_members_resolved(c, base_owner)
-					} else {
-						continue
-					}
-
-					bobj := ct.store_object(&c.store, base_owner)
-					b_bases := ct.object_base_types(&c.store, bobj)
-					if bobj == nil || len(b_bases) == 0 {
-						continue
-					}
-					n_bases := len(b_bases)
-					for bi in 0 ..< n_bases {
-						raw_b := ct.object_base_types(&c.store, ct.store_object(&c.store, base_owner))[bi]
-						if raw_b == ct.TYPE_NONE || raw_b == cur {
-							continue
-						}
-						inst_b := instantiate_type(c, raw_b, ref_mapper) if ref_mapper != ct.MAPPER_ID_NONE else raw_b
-						if inst_b == ct.TYPE_NONE || inst_b == source {
-							continue
-						}
-						bh := ct.store_header(&c.store, inst_b)
-						if bh == nil || bh.kind != .Object {
-							continue
-						}
-						ib_obj := ct.store_object(&c.store, inst_b)
-						if ib_obj == nil {
-							continue
-						}
-						ib_sym := bh.symbol
-						if ib_sym == binder.SYMBOL_ID_NONE && ib_obj.target != ct.TYPE_NONE {
-							if ibth := ct.store_header(&c.store, ib_obj.target); ibth != nil {
-								ib_sym = ibth.symbol
-							}
-						}
-						ib_can := binder.get_canonical_symbol(c.pb, ib_sym) if ib_sym != binder.SYMBOL_ID_NONE else binder.SYMBOL_ID_NONE
-						base_matches := (ib_obj.target != ct.TYPE_NONE && ib_obj.target == t_target) ||
-							(ib_obj.target == ct.TYPE_NONE && t_target != ct.TYPE_NONE && inst_b == t_target) ||
-							(ib_can != binder.SYMBOL_ID_NONE && ib_can == t_can)
-						if base_matches {
-							b_raw_args := ct.object_type_args(&c.store, ib_obj)
-							if len(b_raw_args) == 0 && ib_obj.target == ct.TYPE_NONE {
-								if b_tps := ct.object_type_params(&c.store, ib_obj); len(b_tps) > 0 {
-									b_raw_args = b_tps
-								}
-							}
-							if len(b_raw_args) == len(ct.object_type_args(&c.store, ct.store_object(&c.store, target))) {
-								_infer_from_types(c, state, inst_b, target)
-								return
-							}
-						}
-						if q_tail < len(queue) {
-							seen := false
-							for qi in 0 ..< q_tail {
-								if queue[qi] == inst_b {
-									seen = true
-									break
-								}
-							}
-							if !seen {
-								queue[q_tail] = inst_b
-								q_tail += 1
-							}
-						}
+			// Walk `source`'s `extends`/`implements` chain to find `target` (`Sub<A> -> Super<T>`).
+			if !same_decl {
+				if inst_b := _find_instantiated_base_or_implements(c, source, t_target, t_can, t_type_args_len); inst_b != ct.TYPE_NONE {
+					_infer_from_types(c, state, inst_b, target)
+					return
+				}
+				// Walk `target`'s `extends`/`implements` chain to find `source` (Pass 0 return-type
+				// inference `SuperInterface<DB, TB, O> -> ImplClass<DB', TB', O'>`, e.g.
+				// `return new SelectQueryBuilderImpl(props)` against `SelectQueryBuilder<DB, TB, O>`!).
+				if len(s_raw_args) > 0 {
+					if inst_t_base := _find_instantiated_base_or_implements(c, target, s_target, s_can, len(s_raw_args)); inst_t_base != ct.TYPE_NONE &&
+						could_contain_type_variables(c, inst_t_base) {
+						_infer_from_types(c, state, source, inst_t_base)
+						return
 					}
 				}
 			}
@@ -4885,7 +5084,7 @@ _type_mentions_target_tp :: proc(c: ^Checker, id, target_tp: ct.Type_Id, depth: 
 
 @(private = "file", require_results)
 _return_context_has_literal_or_tuple :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> bool {
-	if id == ct.TYPE_NONE || depth >= 4 {
+	if id == ct.TYPE_NONE || depth >= 6 {
 		return false
 	}
 	f := ct.store_flags(&c.store, id)
@@ -4893,8 +5092,54 @@ _return_context_has_literal_or_tuple :: proc(c: ^Checker, id: ct.Type_Id, depth:
 		return true
 	}
 	#partial switch ct.store_kind(&c.store, id) {
-	case .Tuple, .Mapped:
+	case .Tuple:
 		return true
+	case .Mapped:
+		if md_ptr := ct.store_mapped(&c.store, id); md_ptr != nil {
+			md := md_ptr^
+			if md.resolved_object != ct.TYPE_NONE && md.resolved_object != id {
+				return _return_context_has_literal_or_tuple(c, md.resolved_object, depth + 1)
+			}
+			// Unwrap lazy/deferred mapped types (`Readonly<{...}>`, `Omit<...>`, `Partial<...>`)
+			// so contextual return literals inside homomorphic targets or templates are preserved.
+			checked_any := false
+			if idx := ct.store_index_type(&c.store, md.constraint_type); idx != nil {
+				tgt := instantiate_type(c, idx.target, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else idx.target
+				if tgt != ct.TYPE_NONE && tgt != id {
+					checked_any = true
+					if _return_context_has_literal_or_tuple(c, tgt, depth + 1) {
+						return true
+					}
+				}
+			}
+			if md.template_type != ct.TYPE_NONE {
+				tpl := instantiate_type(c, md.template_type, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else md.template_type
+				if tpl != ct.TYPE_NONE && tpl != id {
+					checked_any = true
+					if _return_context_has_literal_or_tuple(c, tpl, depth + 1) {
+						return true
+					}
+				}
+			}
+			return !checked_any
+		}
+		return true
+	case .Indexed_Access, .Type_Parameter, .Substitution:
+		base := get_base_constraint_type(c, id)
+		if base != ct.TYPE_NONE && base != id {
+			return _return_context_has_literal_or_tuple(c, base, depth + 1)
+		}
+	case .Conditional:
+		if t_br := get_conditional_true_type(c, id); t_br != ct.TYPE_NONE && t_br != id {
+			if _return_context_has_literal_or_tuple(c, t_br, depth + 1) {
+				return true
+			}
+		}
+		if f_br := get_conditional_false_type(c, id); f_br != ct.TYPE_NONE && f_br != id {
+			if _return_context_has_literal_or_tuple(c, f_br, depth + 1) {
+				return true
+			}
+		}
 	case .Object:
 		if elem, _, is_arr := get_array_element_type(c, id); is_arr {
 			return _return_context_has_literal_or_tuple(c, elem, depth + 1)

@@ -58,12 +58,26 @@ _is_specialized_signature :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> bool {
 	// Syntactic-only `SignatureFlagsHasLiteralTypes` matching `tsgo` (`checker.go:19983`):
 	// a signature is specialized iff at least one parameter's declared type annotation
 	// is syntactically a `Ts_Literal_Type` (not a union, type alias, or semantic literal).
+	// Fast O(1) cached field check on `ct.Signature.literal_param_state`!
+	first_sig := ct.store_signature(&c.store, sig_id)
+	if first_sig == nil {
+		return false
+	}
+	if first_sig.literal_param_state != .Unknown {
+		return first_sig.literal_param_state == .True
+	}
+
 	cur_id := sig_id
 	decl := binder.NODE_REF_NONE
 	for _ in 0 ..< 4 {
 		sig := ct.store_signature(&c.store, cur_id)
 		if sig == nil {
+			first_sig.literal_param_state = .False
 			return false
+		}
+		if sig.literal_param_state != .Unknown {
+			first_sig.literal_param_state = sig.literal_param_state
+			return sig.literal_param_state == .True
 		}
 		if sig.decl != binder.NODE_REF_NONE {
 			decl = sig.decl
@@ -74,59 +88,67 @@ _is_specialized_signature :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> bool {
 		}
 		cur_id = sig.target
 	}
-	if decl == binder.NODE_REF_NONE || c.pb == nil {
-		return false
-	}
-	f := binder.get_file(c.pb, decl.file)
-	if f == nil || decl.node == syntax.NODE_ID_NONE || int(decl.node) >= len(f.nodes) {
-		return false
-	}
-	formal_params: ^ast.Formal_Parameters = nil
-	#partial switch d in f.nodes[decl.node] {
-	case ^ast.Ts_Function_Type:
-		if d != nil {
-			formal_params = d.params
-		}
-	case ^ast.Ts_Constructor_Type:
-		if d != nil {
-			formal_params = d.params
-		}
-	case ^ast.Ts_Call_Signature_Declaration:
-		if d != nil {
-			formal_params = d.params
-		}
-	case ^ast.Ts_Construct_Signature_Declaration:
-		if d != nil {
-			formal_params = d.params
-		}
-	case ^ast.Ts_Method_Signature:
-		if d != nil {
-			formal_params = d.params
-		}
-	case ^ast.Function_Node:
-		if d != nil {
-			formal_params = d.params
-		}
-	case ^ast.Method_Definition:
-		if d != nil && d.value != nil {
-			formal_params = d.value.params
-		}
-	case ^ast.Arrow_Function_Expr:
-		if d != nil {
-			formal_params = d.params
-		}
-	}
-	if formal_params == nil {
-		return false
-	}
-	for &p in formal_params.items {
-		if p.type_annotation != nil {
-			if _, is_lit := p.type_annotation.(^ast.Ts_Literal_Type); is_lit {
-				return true
+
+	result := false
+	if decl != binder.NODE_REF_NONE && c.pb != nil {
+		f := binder.get_file(c.pb, decl.file)
+		if f != nil && decl.node != syntax.NODE_ID_NONE && int(decl.node) < len(f.nodes) {
+			formal_params: ^ast.Formal_Parameters = nil
+			#partial switch d in f.nodes[decl.node] {
+			case ^ast.Ts_Function_Type:
+				if d != nil {
+					formal_params = d.params
+				}
+			case ^ast.Ts_Constructor_Type:
+				if d != nil {
+					formal_params = d.params
+				}
+			case ^ast.Ts_Call_Signature_Declaration:
+				if d != nil {
+					formal_params = d.params
+				}
+			case ^ast.Ts_Construct_Signature_Declaration:
+				if d != nil {
+					formal_params = d.params
+				}
+			case ^ast.Ts_Method_Signature:
+				if d != nil {
+					formal_params = d.params
+				}
+			case ^ast.Function_Node:
+				if d != nil {
+					formal_params = d.params
+				}
+			case ^ast.Method_Definition:
+				if d != nil && d.value != nil {
+					formal_params = d.value.params
+				}
+			case ^ast.Arrow_Function_Expr:
+				if d != nil {
+					formal_params = d.params
+				}
+			}
+			if formal_params != nil {
+				for &p in formal_params.items {
+					if p.type_annotation != nil {
+						if _, is_lit := p.type_annotation.(^ast.Ts_Literal_Type); is_lit {
+							result = true
+							break
+						}
+					}
+				}
 			}
 		}
 	}
-	return false
+
+	state: ct.Literal_Param_State = .True if result else .False
+	first_sig.literal_param_state = state
+	if cur_id != sig_id {
+		if origin_sig := ct.store_signature(&c.store, cur_id); origin_sig != nil && origin_sig.literal_param_state == .Unknown {
+			origin_sig.literal_param_state = state
+		}
+	}
+	return result
 }
 
 // =============================================================================

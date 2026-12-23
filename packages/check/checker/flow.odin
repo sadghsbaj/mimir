@@ -1128,7 +1128,7 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 				if hit.incomplete {
 					_flow_memo_taint(memo, 0)
 				}
-				if shared_flow != binder.FLOW_ID_NONE && shared_flow != flow_id && !hit.incomplete {
+				if shared_flow != binder.FLOW_ID_NONE && shared_flow != flow_id {
 					_flow_shared_push(fs, w.shared_start, Flow_Shared_Entry{
 						flow_id    = shared_flow,
 						type_id    = hit.type_id,
@@ -1258,7 +1258,7 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 				_flow_memo_taint(memo, 0)
 			}
 			is_pure := _flow_memo_end(memo, frame)
-			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 && !res.incomplete && !w.bailed {
+			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 && !w.bailed {
 				_flow_shared_push(fs, w.shared_start, Flow_Shared_Entry{
 					flow_id    = shared_flow,
 					type_id    = res.type_id,
@@ -1521,8 +1521,8 @@ _get_type_at_loop_label :: proc(
 				accum = next_accum
 				fs.active_loops[loop_idx].type_id = accum
 				changed = true
+				_flow_shared_truncate(fs, pass_shared_start)
 				if !w.is_evolving && accum == w.declared_type && w.declared_type == w.initial_type {
-					_flow_shared_truncate(fs, pass_shared_start)
 					return Flow_Result{type_id = accum, incomplete = entry_res.incomplete}
 				}
 			}
@@ -2928,7 +2928,11 @@ _some_constituent_has_in_prop :: proc(
 	t: ct.Type_Id,
 	prop_atom: str.Atom,
 	key_t: ct.Type_Id,
+	depth: int = 0,
 ) -> bool {
+	if depth >= 4 {
+		return false
+	}
 	if ct.store_kind(&c.store, t) == .Union {
 		u := ct.store_union(&c.store, t)
 		if u == nil {
@@ -2940,13 +2944,13 @@ _some_constituent_has_in_prop :: proc(
 			delete(snap, c.heap_alloc)
 		}
 		for m in snap {
-			if _constituent_has_in_prop_declared(c, m, prop_atom, key_t) {
+			if _constituent_has_in_prop_declared(c, m, prop_atom, key_t, depth) {
 				return true
 			}
 		}
 		return false
 	}
-	return _constituent_has_in_prop_declared(c, t, prop_atom, key_t)
+	return _constituent_has_in_prop_declared(c, t, prop_atom, key_t, depth)
 }
 
 @(private = "file", require_results)
@@ -2955,9 +2959,20 @@ _constituent_has_in_prop_declared :: proc(
 	m: ct.Type_Id,
 	prop_atom: str.Atom,
 	key_t: ct.Type_Id,
+	depth: int = 0,
 ) -> bool {
+	if depth >= 4 {
+		return false
+	}
 	mf := ct.store_flags(&c.store, m)
 	if (mf & (ct.TYPE_FLAGS_NULLABLE | ct.TYPE_FLAGS_PRIMITIVE | {.Never, .Unknown, .Non_Primitive})) != {} {
+		return false
+	}
+	mk := ct.store_kind(&c.store, m)
+	if mk == .Type_Parameter || mk == .Substitution {
+		if con := get_base_constraint_type(c, m); con != ct.TYPE_NONE && con != m && con != ct.TYPE_UNKNOWN {
+			return _some_constituent_has_in_prop(c, con, prop_atom, key_t, depth + 1)
+		}
 		return false
 	}
 	if _, ok := get_property_of_type(c, m, prop_atom); ok {
@@ -2970,12 +2985,53 @@ _constituent_has_in_prop_declared :: proc(
 }
 
 @(private = "file", require_results)
+_narrow_in_single_constituent :: proc(
+	c: ^Checker,
+	m: ct.Type_Id,
+	prop_atom: str.Atom,
+	key_t: ct.Type_Id,
+	assume_true: bool,
+	depth: int = 0,
+) -> ct.Type_Id {
+	if depth >= 4 {
+		return m
+	}
+	mk := ct.store_kind(&c.store, m)
+	if mk == .Type_Parameter || mk == .Substitution {
+		base_tp := m
+		if mk == .Substitution {
+			if sub := ct.store_substitution(&c.store, m); sub != nil {
+				base_tp = sub.base_type
+			}
+		}
+		if con := get_base_constraint_type(c, m); con != ct.TYPE_NONE && con != m && con != ct.TYPE_UNKNOWN {
+			if _some_constituent_has_in_prop(c, con, prop_atom, key_t, depth + 1) {
+				narrowed_con := _filter_constituents_by_in(c, con, prop_atom, key_t, assume_true, depth + 1)
+				if narrowed_con == ct.TYPE_NEVER {
+					return ct.TYPE_NEVER
+				}
+				if narrowed_con != con {
+					sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_con, false)
+					return sub_t
+				}
+				return m
+			}
+		}
+	}
+	if _is_in_presence_possible(c, m, prop_atom, key_t, assume_true) {
+		return m
+	}
+	return ct.TYPE_NEVER
+}
+
+@(private = "file", require_results)
 _filter_constituents_by_in :: proc(
 	c: ^Checker,
 	t: ct.Type_Id,
 	prop_atom: str.Atom,
 	key_t: ct.Type_Id,
 	assume_true: bool,
+	depth: int = 0,
 ) -> ct.Type_Id {
 	if ct.store_kind(&c.store, t) == .Union {
 		u := ct.store_union(&c.store, t)
@@ -2994,18 +3050,16 @@ _filter_constituents_by_in :: proc(
 		}
 		kept_len := 0
 		for m in snap {
-			if _is_in_presence_possible(c, m, prop_atom, key_t, assume_true) && kept_len < len(kept_buf) {
-				kept_buf[kept_len] = m
+			nm := _narrow_in_single_constituent(c, m, prop_atom, key_t, assume_true, depth)
+			if nm != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+				kept_buf[kept_len] = nm
 				kept_len += 1
 			}
 		}
 		res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 		return res
 	}
-	if _is_in_presence_possible(c, t, prop_atom, key_t, assume_true) {
-		return t
-	}
-	return ct.TYPE_NEVER
+	return _narrow_in_single_constituent(c, t, prop_atom, key_t, assume_true, depth)
 }
 
 @(private = "file", require_results)
