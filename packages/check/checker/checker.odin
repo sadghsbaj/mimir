@@ -384,6 +384,7 @@ Checker :: struct {
 	unpopulated_inst_shells:  int,
 	eval_depth:               int,
 	lazy_mapped_depth:        int,
+	mapped_eval_depth:        int,
 	complexity_limit_emitted: bool,
 	oom:                      bool,
 }
@@ -716,6 +717,16 @@ member_builder_push :: proc(c: ^Checker, obj_id: ct.Type_Id = ct.TYPE_NONE) -> M
 		bases_base   = len(mb.base_types),
 		frame_idx    = frame_idx,
 	}
+}
+
+@(private = "package")
+member_builder_reset_frame :: #force_inline proc "contextless" (c: ^Checker, mark: Member_Builder_Mark) {
+	mb := &c.member_builder
+	(^runtime.Raw_Dynamic_Array)(&mb.props).len = mark.props_base
+	(^runtime.Raw_Dynamic_Array)(&mb.call_sigs).len = mark.calls_base
+	(^runtime.Raw_Dynamic_Array)(&mb.construct_sigs).len = mark.ctors_base
+	(^runtime.Raw_Dynamic_Array)(&mb.index_infos).len = mark.indexes_base
+	(^runtime.Raw_Dynamic_Array)(&mb.base_types).len = mark.bases_base
 }
 
 @(private = "package")
