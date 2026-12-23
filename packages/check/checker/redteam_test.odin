@@ -5,6 +5,7 @@ import "core:testing"
 import "core:time"
 import "mimir:diag"
 import program "mimir_check:program"
+import ct "mimir_check:types"
 
 @(private = "file", require_results)
 _rt_check_single :: proc(t: ^testing.T, src: string) -> Check_Memory_Result {
@@ -620,4 +621,276 @@ void cyclicTParams;
 	elapsed_ms := time.duration_milliseconds(time.since(t0))
 	// Generous cap so 12-thread ASan contention does not flake, while any real blowup fails immediately.
 	testing.expectf(t, elapsed_ms < 1500.0, "recursive intersection/tuple/tparam cycles took %.1fms (expected <1500ms)", elapsed_ms)
+}
+
+@(test)
+test_redteam_instantiated_index_info_dedup_no_oob :: proc(t: ^testing.T) {
+	// P0 regression: `Dict<K extends string, V>` has 2 index signatures (`[k: K]: V` and `[s: string]: V`),
+	// which deduplicate to 1 when instantiated as `Dict<string, number>`. `_relate_object_members` must
+	// refresh `t_idx_count` after `ensure_object_members_resolved(c, target)` instead of indexing OOB.
+	{
+		res := _rt_check_single(
+			t,
+			`
+interface Dict<K extends string, V> {
+	[k: K]: V;
+	[s: string]: V;
+}
+const ok: Dict<string, number> = { a: 1, b: 2 };
+void ok;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_no_errors(t, &res)
+	}
+	{
+		res := _rt_check_single(
+			t,
+			`
+interface Dict<K extends string, V> {
+	[k: K]: V;
+	[s: string]: V;
+}
+const bad: Dict<string, number> = { a: "oops" };
+void bad;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
+
+@(test)
+test_redteam_maybe_keys_cross_kind_isolation_and_speculative_rollback :: proc(t: ^testing.T) {
+	// P1 regression:
+	// 1. `Relater_Key` must isolate Relation_Kind: a `.Comparable` key in `maybe_keys` must never match
+	//    `.Assignable` in `_is_in_maybe_keys` and must never be promoted into `c.relations.assignable`.
+	// 2. Unreliable cutoffs (`had_unreliable_cutoff`) must never permanently cache `.Maybe` promotions.
+	// 3. Speculative `.Maybe` -> `.True` union/overload branches must truncate earlier speculative `.Maybe` keys.
+	res := _rt_check_single(
+		t,
+		`
+interface NumBox { v: number; }
+interface StrBox { v: string; }
+interface CycleA { next: CycleA; }
+interface CycleB { next: CycleB; }
+declare const nb: NumBox;
+declare const sb: StrBox;
+declare const ca: CycleA;
+declare const cb: CycleB;
+void [nb, sb, ca, cb];
+`,
+	)
+	defer check_memory_result_destroy(&res)
+	_rt_expect_no_errors(t, &res)
+
+	c := res.checker
+	num_sym := _lookup_global_symbol(c, "nb")
+	str_sym := _lookup_global_symbol(c, "sb")
+	cyc_a_sym := _lookup_global_symbol(c, "ca")
+	cyc_b_sym := _lookup_global_symbol(c, "cb")
+	num_t := get_type_of_symbol(c, num_sym)
+	str_t := get_type_of_symbol(c, str_sym)
+	cyc_a_t := get_type_of_symbol(c, cyc_a_sym)
+	cyc_b_t := get_type_of_symbol(c, cyc_b_sym)
+	testing.expect(t, num_t != ct.TYPE_NONE && str_t != ct.TYPE_NONE && cyc_a_t != ct.TYPE_NONE && cyc_b_t != ct.TYPE_NONE, "expected test symbols")
+	testing.expect(t, !is_type_assignable_to(c, num_t, str_t), "NumBox must not be assignable to StrBox initially")
+
+	// 1. Cross-kind isolation in `_is_in_maybe_keys` and `_promote_maybe_keys_at_root`.
+	clear(&c.relater.maybe_keys)
+	c.relater.had_unreliable_cutoff = false
+	_, _ = append(&c.relater.maybe_keys, Relater_Key{source = num_t, target = str_t, state = 0, kind = .Comparable})
+	testing.expect(t, _is_in_maybe_keys(&c.relater, num_t, str_t, 0, .Comparable), "Comparable key should match .Comparable")
+	testing.expect(t, !_is_in_maybe_keys(&c.relater, num_t, str_t, 0, .Assignable), "Comparable key must NOT match .Assignable")
+
+	_promote_maybe_keys_at_root(c, &c.relations.assignable, cyc_a_t, cyc_b_t, 0, .Assignable)
+	assign_cached := ct.relation_cache_get(&c.relations.assignable, num_t, str_t, 0)
+	testing.expect(t, (assign_cached & u8(ct.Relation_Result.Succeeded)) == 0, "Comparable maybe_key must NEVER poison assignable cache")
+	comp_cached := ct.relation_cache_get(&c.relations.comparable, num_t, str_t, 0)
+	testing.expect(t, (comp_cached & u8(ct.Relation_Result.Succeeded)) != 0, "Comparable maybe_key should commit only to comparable cache")
+	testing.expect(t, !is_type_assignable_to(c, num_t, str_t), "NumBox must remain non-assignable to StrBox after promotion")
+
+	// 2. Unreliable cutoff must prevent permanent caching of both root and maybe_keys.
+	clear(&c.relater.maybe_keys)
+	c.relater.had_unreliable_cutoff = true
+	_, _ = append(&c.relater.maybe_keys, Relater_Key{source = num_t, target = str_t, state = 0, kind = .Assignable})
+	_promote_maybe_keys_at_root(c, &c.relations.assignable, str_t, num_t, 0, .Assignable)
+	testing.expect(t, !c.relater.had_unreliable_cutoff, "had_unreliable_cutoff must reset on root exit")
+	testing.expect(t, (ct.relation_cache_get(&c.relations.assignable, str_t, num_t, 0) & u8(ct.Relation_Result.Succeeded)) == 0, "unreliable root must not poison assignable cache")
+	testing.expect(t, (ct.relation_cache_get(&c.relations.assignable, num_t, str_t, 0) & u8(ct.Relation_Result.Succeeded)) == 0, "unreliable maybe_key must not poison assignable cache")
+	testing.expect(t, !is_type_assignable_to(c, num_t, str_t), "NumBox must remain non-assignable to StrBox after unreliable cutoff")
+
+	// 3. End-to-end speculative union branch rollback:
+	// Branch 0 hits expanding cutoff (returning .Maybe) before Branch 1 succeeds (.True);
+	// a subsequent direct assignment to the incompatible expanding target must still fail cleanly.
+	{
+		res2 := _rt_check_single(
+			t,
+			`
+interface Wrap<T> { inner: T; }
+interface ExpA<T> { next: ExpA<Wrap<T>>; payload: T; }
+interface ExpB<T> { next: ExpB<Wrap<T>>; payload: T; }
+interface Good { ok: true; }
+interface Both extends ExpA<string>, Good {}
+declare const both: Both;
+declare const a: ExpA<string>;
+const unionOk: ExpB<number> | Good = both;
+const directBad: ExpB<number> = a;
+void [unionOk, directBad];
+`,
+		)
+		defer check_memory_result_destroy(&res2)
+		_rt_expect_code(t, &res2, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
+
+@(test)
+test_redteam_contravariant_this_base_shortcut_soundness :: proc(t: ^testing.T) {
+	// P1 regression: `_try_relate_via_base_type` previously skipped the contravariant-`this` check
+	// whenever `Base` did not yet have `.Members_Resolved`, allowing `Derived <: Base` to falsely pass
+	// on the first check, and only checked direct `prm.type_id == this_type` (missing unions/wrappers/call_sigs).
+	{
+		res := _rt_check_single(
+			t,
+			`
+class Base {
+	cb!: (x: this) => void;
+}
+class Derived extends Base {
+	extra = 1;
+}
+declare const d: Derived;
+const b: Base = d;
+void b;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		// Union-wrapped contravariant `this` (`x: this | null`)
+		res := _rt_check_single(
+			t,
+			`
+class BaseUnion {
+	cb!: (x: this | null) => void;
+}
+class DerivedUnion extends BaseUnion {
+	extra = 1;
+}
+declare const d: DerivedUnion;
+const b: BaseUnion = d;
+void b;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		// Generic-wrapped contravariant `this` (`x: Box<this>` and `box: Consumer<this>`)
+		res := _rt_check_single(
+			t,
+			`
+interface Consumer<T> { accept: (v: T) => void; }
+class BaseGeneric {
+	consumer!: Consumer<this>;
+}
+class DerivedGeneric extends BaseGeneric {
+	extra = 1;
+}
+declare const d: DerivedGeneric;
+const b: BaseGeneric = d;
+void b;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		// Interface own call signature with contravariant `this`
+		res := _rt_check_single(
+			t,
+			`
+interface BaseCallable {
+	(x: this): void;
+}
+interface DerivedCallable extends BaseCallable {
+	extra: number;
+}
+declare const d: DerivedCallable;
+const b: BaseCallable = d;
+void b;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		// Positive check: bivariant method returning `this` must still be assignable via base shortcut.
+		res := _rt_check_single(
+			t,
+			`
+class FluentBase {
+	clone(): this { return this; }
+	merge(other: this): this { return other; }
+}
+class FluentDerived extends FluentBase {
+	extra = 1;
+}
+const ok: FluentBase = new FluentDerived();
+void ok;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_no_errors(t, &res)
+	}
+}
+
+@(test)
+test_redteam_excess_property_on_fresh_object_literal_union :: proc(t: ^testing.T) {
+	// P2 regression: `can_cache_compound` previously guarded only `sk_pre == .Object`, allowing
+	// a union of fresh object literals (`cond ? { a: 1, extra: 2 } : { a: 2 }`) to hit/poison
+	// the compound relation cache and bypass excess-property checking.
+	{
+		res := _rt_check_single(
+			t,
+			`
+interface Target { a: number; }
+declare const cond: boolean;
+const bad: Target = cond ? { a: 1, extra: 2 } : { a: 2 };
+void bad;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_EXCESS_PROPERTY)
+	}
+	{
+		// Even if an identical non-excess relation is checked first, fresh union literal must still reject excess prop.
+		res := _rt_check_single(
+			t,
+			`
+interface Target { a: number; }
+declare const cond: boolean;
+const saved = cond ? { a: 1, extra: 2 } : { a: 2 };
+const okIndirect: Target = saved;
+const badFresh: Target = cond ? { a: 1, extra: 2 } : { a: 2 };
+void [okIndirect, badFresh];
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_EXCESS_PROPERTY)
+	}
+	{
+		// Positive case: excess prop is known on one target union member.
+		res := _rt_check_single(
+			t,
+			`
+declare const cond: boolean;
+const ok: { a: number } | { a: number; extra: number } = cond ? { a: 1, extra: 2 } : { a: 2 };
+void ok;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_no_errors(t, &res)
+	}
 }
