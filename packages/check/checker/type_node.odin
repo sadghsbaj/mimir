@@ -2,6 +2,7 @@
 package checker
 
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
@@ -2237,11 +2238,66 @@ get_type_param_constraint :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ct.Type_Id 
 
 @(require_results)
 get_base_constraint_type :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
-	if ct.store_kind(&c.store, id) == .Type_Parameter {
-		if con := get_type_param_constraint(c, id); con != ct.TYPE_NONE {
-			return con
+	return _get_base_constraint_type_depth(c, id, 0)
+}
+
+@(private = "file", require_results)
+_get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> ct.Type_Id {
+	if depth >= 8 || id == ct.TYPE_NONE {
+		return id
+	}
+	#partial switch ct.store_kind(&c.store, id) {
+	case .Type_Parameter:
+		if con := get_type_param_constraint(c, id); con != ct.TYPE_NONE && con != id {
+			next := _get_base_constraint_type_depth(c, con, depth + 1)
+			return next if next != ct.TYPE_NONE else con
 		}
 		return ct.TYPE_UNKNOWN
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, id); sub != nil {
+			if sub.constraint != ct.TYPE_NONE && sub.constraint != id {
+				return _get_base_constraint_type_depth(c, sub.constraint, depth + 1)
+			}
+			return _get_base_constraint_type_depth(c, sub.base_type, depth + 1)
+		}
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
+			ia_obj := ia.object_type
+			ia_idx := ia.index_type
+			base_obj := _get_base_constraint_type_depth(c, ia_obj, depth + 1)
+			if ct.store_kind(&c.store, base_obj) == .Mapped {
+				if resolved := resolve_mapped_type(c, base_obj); resolved != ct.TYPE_NONE {
+					base_obj = resolved
+				}
+			}
+			base_idx := _get_base_constraint_type_depth(c, ia_idx, depth + 1)
+			// `T[K]` where `K extends keyof T` and `T` is constrained to a string-indexed record
+			// (`Record<string, V>` / `{ [k: string]: V }`): base constraint is `V` (or `V | symV`
+			// if `base_obj` also defines a symbol index signature).
+			if ct.store_kind(&c.store, base_idx) == .Index {
+				if str_val, has_str := get_index_value_of_type(c, base_obj, ct.TYPE_STRING); has_str {
+					if sym_val, has_sym := get_index_value_of_type(c, base_obj, ct.TYPE_ES_SYMBOL); has_sym {
+						u, _ := ct.make_union2(&c.store, str_val, sym_val)
+						return u
+					}
+					return str_val
+				}
+			} else if base_obj != ia_obj || base_idx != ia_idx {
+				eval_t := get_indexed_access_type(c, base_obj, base_idx)
+				if eval_t != id && eval_t != ct.TYPE_NONE {
+					return eval_t
+				}
+			}
+		}
+	case .Conditional:
+		base_c := get_conditional_base_constraint(c, id)
+		if base_c != id && base_c != ct.TYPE_NONE {
+			return base_c
+		}
+	case .Mapped:
+		if resolved := resolve_mapped_type(c, id); resolved != id && resolved != ct.TYPE_NONE {
+			return resolved
+		}
 	}
 	return id
 }
@@ -3181,6 +3237,48 @@ instantiate_signature :: proc(
 // Shared AST Property Key & Node Symbol Helpers
 // =============================================================================
 
+@(private = "package")
+UNIQUE_SYMBOL_KEY_PREFIX :: "\x00__sym#"
+
+@(private = "package", require_results)
+_unique_symbol_key_atom :: proc(c: ^Checker, sym_type: ct.Type_Id) -> str.Atom {
+	buf: [32]u8 = ---
+	copy(buf[:len(UNIQUE_SYMBOL_KEY_PREFIX)], UNIQUE_SYMBOL_KEY_PREFIX)
+	num_str := strconv.write_uint(buf[len(UNIQUE_SYMBOL_KEY_PREFIX):], u64(sym_type), 10)
+	key_str := string(buf[:len(UNIQUE_SYMBOL_KEY_PREFIX) + len(num_str)])
+	return intern_str(c, key_str)
+}
+
+@(private = "package", require_results)
+_is_unique_symbol_key_str :: #force_inline proc "contextless" (s: string) -> bool {
+	return len(s) > len(UNIQUE_SYMBOL_KEY_PREFIX) &&
+		s[0] == 0 &&
+		s[:len(UNIQUE_SYMBOL_KEY_PREFIX)] == UNIQUE_SYMBOL_KEY_PREFIX
+}
+
+@(private = "package", require_results)
+_unique_symbol_type_from_key_str :: proc "contextless" (s: string) -> (ct.Type_Id, bool) {
+	if !_is_unique_symbol_key_str(s) {
+		return ct.TYPE_NONE, false
+	}
+	rest := s[len(UNIQUE_SYMBOL_KEY_PREFIX):]
+	val: u64 = 0
+	for i in 0 ..< len(rest) {
+		ch := rest[i]
+		if ch < '0' || ch > '9' {
+			return ct.TYPE_NONE, false
+		}
+		val = val * 10 + u64(ch - '0')
+		if val > u64(max(u32)) {
+			return ct.TYPE_NONE, false
+		}
+	}
+	if val == 0 {
+		return ct.TYPE_NONE, false
+	}
+	return ct.Type_Id(val), true
+}
+
 @(private = "package", require_results)
 _property_key_atom :: proc(
 	c: ^Checker,
@@ -3223,7 +3321,7 @@ _property_key_atom :: proc(
 				}
 			}
 		} else {
-			// Evaluate computed key if it is a string/number literal type.
+			// Evaluate computed key if it is a string/number literal or unique symbol type.
 			kt := check_expr(c, file_id, expr)
 			if lit := ct.store_literal(&c.store, kt); lit != nil {
 				if lit.kind == .String {
@@ -3232,6 +3330,9 @@ _property_key_atom :: proc(
 				if lit.kind == .Number {
 					return intern_str(c, lit.raw_text), true
 				}
+			}
+			if ct.store_kind(&c.store, kt) == .Unique_Symbol {
+				return _unique_symbol_key_atom(c, kt), true
 			}
 		}
 	}

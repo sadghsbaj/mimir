@@ -736,6 +736,19 @@ _relate_types :: proc(
 		if kind == .Identity {
 			return .True if source == target else .False
 		}
+		// `T` is assignable to single-element variadic tuple `[...X]` (or `readonly [...X]`)
+		// when `T <: X` and mutability matches (`readonly` target always ok; mutable target
+		// requires `T`'s constraint not to be readonly).
+		if tk == .Tuple {
+			if tt := ct.store_tuple(&c.store, target); tt != nil && len(tt.elem_types) == 1 && (.Variadic in tt.elem_flags[0]) {
+				can_assign_ro := tt.is_readonly || kind == .Comparable || !_is_readonly_array_or_tuple_constraint(c, source)
+				if can_assign_ro {
+					if r := _relate_types(c, source, tt.elem_types[0], kind, false); r != .False {
+						return r
+					}
+				}
+			}
+		}
 		constraint := get_type_param_constraint(c, source)
 		if constraint != ct.TYPE_NONE && constraint != source {
 			return _relate_types(c, constraint, target, kind, false)
@@ -1139,12 +1152,15 @@ _relate_object_members :: proc(
 			}
 		}
 
-		// For anonymous / object-literal / type-alias sources (or when target index value is `any`,
-		// e.g. `Record<string, any>`), verify every property whose key matches `t_idx.key_type`.
-		// Note: in TS, interfaces without an explicit index signature satisfy `{ [k: string]: any }`
-		// (`Record<string, any>`), but do NOT implicitly satisfy stricter index value types (`unknown`, `number`, ...).
+		// For anonymous / object-literal / type-alias sources WITHOUT call or construct signatures
+		// (or when target index value is `any`, e.g. `Record<string, any>`), verify every property
+		// whose key matches `t_idx.key_type`.
+		// Note: in TS, interfaces and callable/constructable objects (e.g. `() => 1`) do NOT have
+		// implicit index signatures for stricter value types (`Json`, `unknown`, `number`, ...).
+		sobj_now := ct.store_object(&c.store, source)
 		s_obj_flags := ct.store_object_flags(&c.store, source)
-		is_implicit_indexable := (.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags) || t_idx.value_type == ct.TYPE_ANY
+		has_sigs := len(sobj_now.call_sigs) > 0 || len(sobj_now.construct_sigs) > 0
+		is_implicit_indexable := ((!has_sigs) && ((.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags))) || t_idx.value_type == ct.TYPE_ANY
 		if !has_matching_src_idx && !is_implicit_indexable {
 			return .False
 		}
@@ -1153,14 +1169,21 @@ _relate_object_members :: proc(
 		s_prop_count := len(ct.store_object(&c.store, source).props)
 		for j in 0 ..< s_prop_count {
 			sp_info := ct.store_object(&c.store, source).props[j]
+			prop_str := atom_str(c, sp_info.name)
+			is_sym_prop := _is_unique_symbol_key_str(prop_str)
 			if (.ES_Symbol in t_idx_flags) || (.Unique_ES_Symbol in t_idx_flags) {
-				continue
-			}
-			if t_idx.key_type == ct.TYPE_NUMBER && !_is_numeric_prop_name(atom_str(c, sp_info.name)) {
-				continue
-			}
-			if (.Template_Literal in t_idx_flags) && !_string_matches_template_literal(c, atom_str(c, sp_info.name), t_idx.key_type) {
-				continue
+				if !is_sym_prop {
+					continue
+				}
+			} else {
+				if is_sym_prop {
+					continue
+				}
+				if t_idx.key_type != ct.TYPE_STRING {
+					if !_match_pattern_index_key(c, t_idx.key_type, prop_str, 0) {
+						continue
+					}
+				}
 			}
 			prop_val_t := sp_info.type_id
 			if (.Optional in sp_info.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
@@ -1460,8 +1483,15 @@ _rest_param_elem_type :: proc(c: ^Checker, rest_type: ct.Type_Id) -> ct.Type_Id 
 	}
 	if ct.store_kind(&c.store, rest_type) == .Tuple {
 		if tup := ct.store_tuple(&c.store, rest_type); tup != nil && len(tup.elem_types) > 0 {
-			u, _ := ct.make_union(&c.store, tup.elem_types)
-			return u
+			// For unbounded rest tuples like `[number, ...string[]]`, return ONLY the trailing
+			// rest/variadic element type (not fixed leading prefix elements!).
+			for i := len(tup.elem_types) - 1; i >= 0; i -= 1 {
+				ef := tup.elem_flags[i]
+				if (.Rest in ef) || (.Variadic in ef) {
+					return _unwrap_tuple_rest_elem(c, tup.elem_types[i], ef, true)
+				}
+			}
+			return _tuple_element_union(c, rest_type)
 		}
 	}
 	return ct.TYPE_ANY
@@ -1681,7 +1711,7 @@ _relate_tuples_body :: proc(
 
 			// 3. Match middle elements `t_pre ..< mid_end` against target rest/variadic element.
 			tt_now := ct.store_tuple(&c.store, target)
-			t_rest_el := _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx])
+			t_rest_el := _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx], false)
 			for k := t_pre; k < mid_end; k += 1 {
 				st_now := ct.store_tuple(&c.store, source)
 				se := st_now.elem_types[k]
@@ -1709,8 +1739,8 @@ _relate_tuples_body :: proc(
 		for i in 0 ..< max_pre {
 			st_now := ct.store_tuple(&c.store, source)
 			tt_now := ct.store_tuple(&c.store, target)
-			se := st_now.elem_types[i] if i < s_pre else _unwrap_tuple_rest_elem(c, st_now.elem_types[s_rest_idx], st_now.elem_flags[s_rest_idx])
-			te := tt_now.elem_types[i] if i < t_pre else _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx])
+			se := st_now.elem_types[i] if i < s_pre else _unwrap_tuple_rest_elem(c, st_now.elem_types[s_rest_idx], st_now.elem_flags[s_rest_idx], true)
+			te := tt_now.elem_types[i] if i < t_pre else _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx], false)
 			if i < s_pre && (.Optional in st_now.elem_flags[i]) && c.opts.strict_null_checks {
 				se, _ = ct.make_union2(&c.store, se, ct.TYPE_UNDEFINED)
 			}
@@ -1729,21 +1759,50 @@ _relate_tuples_body :: proc(
 			st_now := ct.store_tuple(&c.store, source)
 			tt_now := ct.store_tuple(&c.store, target)
 			si := s_len - 1 - j
+			s_ef := st_now.elem_flags[si]
 			se := st_now.elem_types[si]
-			te := tt_now.elem_types[t_len - 1 - j] if j < t_suf else _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx])
-			r := _relate_types(c, se, te, kind, false)
+			r: ct.Ternary
+			if j < t_suf {
+				ti := t_len - 1 - j
+				t_ef := tt_now.elem_flags[ti]
+				te := tt_now.elem_types[ti]
+				if (.Variadic in s_ef) && (.Variadic in t_ef) {
+					r = _relate_variadic_tuple_elems(c, se, s_ef, te, t_ef, kind)
+				} else {
+					if (.Variadic in s_ef) || (.Rest in s_ef) {
+						se = _unwrap_tuple_rest_elem(c, se, s_ef, true)
+					}
+					if (.Variadic in t_ef) || (.Rest in t_ef) {
+						te = _unwrap_tuple_rest_elem(c, te, t_ef, false)
+					}
+					r = _relate_types(c, se, te, kind, false)
+				}
+			} else {
+				// Extra trailing elements in source (including second variadic `...U` in `[...T, ...U]`)
+				// must all be assignable to target's rest element.
+				if (.Variadic in s_ef) || (.Rest in s_ef) {
+					se = _unwrap_tuple_rest_elem(c, se, s_ef, true)
+				}
+				t_rest_el := _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx], false)
+				r = _relate_types(c, se, t_rest_el, kind, false)
+			}
 			if r == .False {
 				return .False
 			}
 			result = ct.ternary_and(result, r)
 		}
 
-		// Compare rest element types directly.
+		// Compare rest/variadic elements directly (preserving generic `[...T]` vs `[...U]` soundness!).
 		st_now := ct.store_tuple(&c.store, source)
 		tt_now := ct.store_tuple(&c.store, target)
-		s_rest_el := _unwrap_tuple_rest_elem(c, st_now.elem_types[s_rest_idx], st_now.elem_flags[s_rest_idx])
-		t_rest_el := _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx])
-		r := _relate_types(c, s_rest_el, t_rest_el, kind, false)
+		r := _relate_variadic_tuple_elems(
+			c,
+			st_now.elem_types[s_rest_idx],
+			st_now.elem_flags[s_rest_idx],
+			tt_now.elem_types[t_rest_idx],
+			tt_now.elem_flags[t_rest_idx],
+			kind,
+		)
 		if r == .False {
 			return .False
 		}
@@ -1754,7 +1813,53 @@ _relate_tuples_body :: proc(
 }
 
 @(private = "file", require_results)
-_unwrap_tuple_rest_elem :: proc(c: ^Checker, et: ct.Type_Id, ef: ct.Tuple_Elem_Flags) -> ct.Type_Id {
+_is_readonly_array_or_tuple_constraint :: proc(c: ^Checker, tp_id: ct.Type_Id) -> bool {
+	con := get_base_constraint_type(c, tp_id)
+	if con == ct.TYPE_NONE || con == tp_id {
+		return false
+	}
+	if _, is_ro, is_arr := get_array_element_type(c, con); is_arr {
+		return is_ro
+	}
+	if ct.store_kind(&c.store, con) == .Tuple {
+		if tup := ct.store_tuple(&c.store, con); tup != nil {
+			return tup.is_readonly
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_relate_variadic_tuple_elems :: proc(
+	c: ^Checker,
+	s_et: ct.Type_Id,
+	s_ef: ct.Tuple_Elem_Flags,
+	t_et: ct.Type_Id,
+	t_ef: ct.Tuple_Elem_Flags,
+	kind: Relation_Kind,
+) -> ct.Ternary {
+	// If both are variadic spreads (`...T` vs `...U`), check direct assignability `T <: U` first.
+	if (.Variadic in s_ef) && (.Variadic in t_ef) {
+		if r := _relate_types(c, s_et, t_et, kind, false); r != .False {
+			return r
+		}
+		// Never unwrap a target Type_Parameter to its constraint (`[...T]` is NOT assignable to `[...U]`).
+		if ct.store_kind(&c.store, t_et) == .Type_Parameter {
+			return .False
+		}
+	}
+	s_rest_el := _unwrap_tuple_rest_elem(c, s_et, s_ef, true)
+	t_rest_el := _unwrap_tuple_rest_elem(c, t_et, t_ef, false)
+	return _relate_types(c, s_rest_el, t_rest_el, kind, false)
+}
+
+@(private = "file", require_results)
+_unwrap_tuple_rest_elem :: proc(
+	c: ^Checker,
+	et: ct.Type_Id,
+	ef: ct.Tuple_Elem_Flags,
+	unwrap_tparam: bool,
+) -> ct.Type_Id {
 	if .Variadic in ef {
 		if arr_el, _, is_arr := get_array_element_type(c, et); is_arr {
 			return arr_el
@@ -1762,9 +1867,14 @@ _unwrap_tuple_rest_elem :: proc(c: ^Checker, et: ct.Type_Id, ef: ct.Tuple_Elem_F
 		if ct.store_kind(&c.store, et) == .Tuple {
 			return _tuple_element_union(c, et)
 		}
-		if con := get_type_param_constraint(c, et); con != ct.TYPE_NONE {
-			if arr_el, _, is_arr := get_array_element_type(c, con); is_arr {
-				return arr_el
+		if unwrap_tparam {
+			if con := get_type_param_constraint(c, et); con != ct.TYPE_NONE {
+				if arr_el, _, is_arr := get_array_element_type(c, con); is_arr {
+					return arr_el
+				}
+				if ct.store_kind(&c.store, con) == .Tuple {
+					return _tuple_element_union(c, con)
+				}
 			}
 		}
 	}
@@ -1795,9 +1905,7 @@ _relate_tuple_to_object :: proc(
 			et := tup_now.elem_types[i]
 			ef := tup_now.elem_flags[i]
 			if .Variadic in ef {
-				if arr_el, _, ok := get_array_element_type(c, et); ok {
-					et = arr_el
-				}
+				et = _unwrap_tuple_rest_elem(c, et, ef, true)
 			} else if .Optional in ef && c.opts.strict_null_checks {
 				et, _ = ct.make_union2(&c.store, et, ct.TYPE_UNDEFINED)
 			}
@@ -1832,9 +1940,7 @@ _tuple_element_union :: proc(c: ^Checker, tuple_id: ct.Type_Id) -> ct.Type_Id {
 		ef := tup.elem_flags[i]
 		t := et
 		if .Variadic in ef {
-			if arr_el, _, ok := get_array_element_type(c, t); ok {
-				t = arr_el
-			}
+			t = _unwrap_tuple_rest_elem(c, t, ef, true)
 		} else if .Optional in ef && c.opts.strict_null_checks {
 			t, _ = ct.make_union2(&c.store, t, ct.TYPE_UNDEFINED)
 		}
@@ -2137,18 +2243,9 @@ _relate_type_level :: proc(
 		}
 	}
 	if sk == .Indexed_Access {
-		ia := ct.store_indexed_access(&c.store, source)
-		if ia != nil {
-			ia_obj := ia.object_type
-			ia_idx := ia.index_type
-			base_obj := get_base_constraint_type(c, ia_obj)
-			base_idx := get_base_constraint_type(c, ia_idx)
-			if base_obj != ia_obj || base_idx != ia_idx {
-				eval_t := get_indexed_access_type(c, base_obj, base_idx)
-				if eval_t != source && eval_t != ct.TYPE_NONE {
-					return _relate_types(c, eval_t, target, kind, false)
-				}
-			}
+		base_ia := get_base_constraint_type(c, source)
+		if base_ia != source && base_ia != ct.TYPE_NONE && base_ia != ct.TYPE_UNKNOWN {
+			return _relate_types(c, base_ia, target, kind, false)
 		}
 	}
 
@@ -2521,6 +2618,80 @@ _is_hyphenated_jsx_attr_name :: #force_inline proc "contextless" (name: string) 
 	return strings.index_byte(name, '-') >= 0
 }
 
+// Zero-alloc matcher for non-intrinsic pattern index signature keys (`.Template_Literal`,
+// `.Union`, `.Literal`, `.String_Mapping`, constrained `.Type_Parameter`).
+@(private = "file", require_results)
+_match_pattern_index_key :: proc(
+	c: ^Checker,
+	key_type: ct.Type_Id,
+	prop_str: string,
+	depth: int = 0,
+) -> bool {
+	if depth >= 8 || key_type == ct.TYPE_NONE || _is_unique_symbol_key_str(prop_str) {
+		return false
+	}
+	if key_type == ct.TYPE_STRING {
+		return true
+	}
+	if key_type == ct.TYPE_NUMBER {
+		return _is_numeric_prop_name(prop_str)
+	}
+	h := ct.store_header(&c.store, key_type)
+	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Template_Literal:
+		return _string_matches_template_literal(c, prop_str, key_type)
+	case .Literal:
+		if lit := ct.store_literal(&c.store, key_type); lit != nil {
+			if lit.kind == .String || lit.kind == .Number {
+				return lit.raw_text == prop_str
+			}
+		}
+		return false
+	case .String_Mapping:
+		if sm := ct.store_string_mapping(&c.store, key_type); sm != nil {
+			transformed := transform_string_by_mapping(c, sm.kind, prop_str)
+			return transformed == prop_str && _match_pattern_index_key(c, sm.target, prop_str, depth + 1)
+		}
+		return false
+	case .Union:
+		if u := ct.store_union(&c.store, key_type); u != nil {
+			for m in u.types {
+				if _match_pattern_index_key(c, m, prop_str, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case .Type_Parameter:
+		if con := get_type_param_constraint(c, key_type); con != ct.TYPE_NONE && con != key_type {
+			return _match_pattern_index_key(c, con, prop_str, depth + 1)
+		}
+		return false
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_matches_any_pattern_index_info :: proc(
+	c: ^Checker,
+	tobj: ^ct.Object_Type_Data,
+	prop_str: string,
+) -> bool {
+	for ii in tobj.index_infos {
+		if ii.key_type == ct.TYPE_STRING || ii.key_type == ct.TYPE_NUMBER ||
+			ii.key_type == ct.TYPE_ES_SYMBOL || ii.key_type == ct.TYPE_NONE {
+			continue
+		}
+		if _match_pattern_index_key(c, ii.key_type, prop_str, 0) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "file", require_results)
 _find_excess_property :: proc(
 	c: ^Checker,
@@ -2536,15 +2707,38 @@ _find_excess_property :: proc(
 	if !is_jsx_attrs && len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
 		return str.ATOM_NONE, false
 	}
-	_, has_num_idx := _find_index_value_type(tobj, ct.TYPE_NUMBER)
+	has_num_idx := false
+	has_sym_idx := false
+	has_pattern_idx := false
+	if len(tobj.index_infos) > 0 {
+		for ii in tobj.index_infos {
+			if ii.key_type == ct.TYPE_NUMBER {
+				has_num_idx = true
+			} else if ii.key_type == ct.TYPE_ES_SYMBOL {
+				has_sym_idx = true
+			} else if ii.key_type != ct.TYPE_STRING && ii.key_type != ct.TYPE_NONE {
+				has_pattern_idx = true
+			}
+		}
+	}
 	for p in sobj.props {
-		if is_jsx_attrs && _is_hyphenated_jsx_attr_name(atom_str(c, p.name)) {
+		prop_str := atom_str(c, p.name)
+		if is_jsx_attrs && _is_hyphenated_jsx_attr_name(prop_str) {
 			continue
 		}
 		if _, exists := ct.object_find_prop(tobj, p.name); exists {
 			continue
 		}
-		if has_num_idx && _is_numeric_prop_name(atom_str(c, p.name)) {
+		if _is_unique_symbol_key_str(prop_str) {
+			if has_sym_idx {
+				continue
+			}
+			return p.name, true
+		}
+		if has_num_idx && _is_numeric_prop_name(prop_str) {
+			continue
+		}
+		if has_pattern_idx && _matches_any_pattern_index_info(c, tobj, prop_str) {
 			continue
 		}
 		return p.name, true
@@ -2651,8 +2845,30 @@ _target_member_has_prop :: proc(
 		if _, ok := ct.object_find_prop(tobj, prop_name); ok {
 			return true
 		}
-		if _, has_num := _find_index_value_type(tobj, ct.TYPE_NUMBER); has_num && _is_numeric_prop_name(atom_str(c, prop_name)) {
-			return true
+		if len(tobj.index_infos) > 0 {
+			prop_str := atom_str(c, prop_name)
+			if _is_unique_symbol_key_str(prop_str) {
+				if _, has_sym := _find_index_value_type(tobj, ct.TYPE_ES_SYMBOL); has_sym {
+					return true
+				}
+			} else {
+				for ii in tobj.index_infos {
+					if ii.key_type == ct.TYPE_STRING {
+						return true
+					}
+					if ii.key_type == ct.TYPE_NUMBER {
+						if _is_numeric_prop_name(prop_str) {
+							return true
+						}
+						continue
+					}
+					if ii.key_type != ct.TYPE_ES_SYMBOL && ii.key_type != ct.TYPE_NONE {
+						if _match_pattern_index_key(c, ii.key_type, prop_str, 0) {
+							return true
+						}
+					}
+				}
+			}
 		}
 	case .Union:
 		if u := ct.store_union(&c.store, tm); u != nil {

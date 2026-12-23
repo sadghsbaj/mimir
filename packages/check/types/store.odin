@@ -33,6 +33,9 @@ CANONICAL_NAN_BITS :: u64(0x7FF8_0000_0000_0000)
 @(private = "file")
 MAX_INTERSECTION_DISTRIBUTION :: 1024
 
+// TypeScript TS2590 cap on union constituents (guards against pathological Cartesian products).
+MAX_UNION_CONSTITUENTS :: 100_000
+
 // Flat 8-byte open-addressed interning bucket (zero Type_Info).
 // id == TYPE_NONE (0) indicates an empty slot.
 Intern_Bucket :: struct {
@@ -128,6 +131,9 @@ Type_Store :: struct {
 
 	// Owned string allocations (e.g., cloned literal/template texts) for clean teardown.
 	owned_strings: [dynamic]string,
+
+	// Set when `make_union` exceeds `MAX_UNION_CONSTITUENTS` (TS2590 guard; decoupled from `diag`).
+	union_complexity_exceeded: bool,
 }
 
 // Initialize a Type_Store with all 24 reserved intrinsic singleton slots populated.
@@ -1826,6 +1832,7 @@ make_union :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.Allocator_
 	has_es_symbol := false
 	has_true := false
 	has_false := false
+	exceeded := false
 
 	// Flatten input (including nested unions) and record absorbing base types.
 	for input_t in types {
@@ -1846,8 +1853,13 @@ make_union :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.Allocator_
 			&has_es_symbol,
 			&has_true,
 			&has_false,
+			&exceeded,
 		); err != nil {
 			return TYPE_NONE, err
+		}
+		if exceeded {
+			s.union_complexity_exceeded = true
+			return TYPE_ERROR, nil
 		}
 	}
 
@@ -1926,6 +1938,9 @@ make_union :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.Allocator_
 
 			if len(items) == 1 {
 				result = items[0]
+			} else if use_heap && len(items) > MAX_UNION_CONSTITUENTS {
+				s.union_complexity_exceeded = true
+				return TYPE_ERROR, nil
 			} else {
 				interned, err := _intern_union_slice(s, items)
 				if err != nil {
@@ -2592,8 +2607,9 @@ _union_collect :: proc(
 	has_es_symbol: ^bool,
 	has_true: ^bool,
 	has_false: ^bool,
+	exceeded: ^bool,
 ) -> mem.Allocator_Error {
-	if t == TYPE_NONE || int(t) >= len(s.headers) {
+	if exceeded^ || t == TYPE_NONE || int(t) >= len(s.headers) {
 		return nil
 	}
 	h := s.headers[t]
@@ -2616,8 +2632,12 @@ _union_collect :: proc(
 				has_es_symbol,
 				has_true,
 				has_false,
+				exceeded,
 			); err != nil {
 				return err
+			}
+			if exceeded^ {
+				return nil
 			}
 		}
 		return nil
@@ -2656,6 +2676,10 @@ _union_collect :: proc(
 		} else {
 			has_false^ = true
 		}
+	}
+	if use_heap^ && len(heap_buf^) >= MAX_UNION_CONSTITUENTS {
+		exceeded^ = true
+		return nil
 	}
 	return _buf_push(s.alloc, stack_buf, heap_buf, use_heap, t)
 }
