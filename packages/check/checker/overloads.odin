@@ -815,7 +815,7 @@ _check_spread_arg :: proc(
 
 	// Non-tuple spread (array or iterable): unbounded element stream.
 	is_unbounded = true
-	if spread_type == ct.TYPE_ANY || spread_type == ct.TYPE_ERROR {
+	if spread_type == ct.TYPE_ANY || spread_type == ct.TYPE_ERROR || spread_type == ct.TYPE_NEVER {
 		return true, true
 	}
 	if !eff_unbounded || param_idx^ < eff_min {
@@ -829,26 +829,37 @@ _check_spread_arg :: proc(
 		return false, true
 	}
 
+	spread_el := ct.TYPE_NONE
+	is_iterable := false
+	if arr_el, _, is_arr := get_array_element_type(c, spread_type); is_arr {
+		spread_el = arr_el
+		is_iterable = true
+	} else if iter_el, is_iter := get_iterable_element_type(c, spread_type); is_iter {
+		spread_el = iter_el
+		is_iterable = true
+	} else if sym_el, is_sym_iter := _get_symbol_iterator_element_type(c, spread_type, false); is_sym_iter {
+		spread_el = sym_el
+		is_iterable = true
+	}
+
+	if !is_iterable {
+		if !report {
+			return false, true
+		}
+		emit_diag(c, file_id, spread_span, diag.DIAG_T_NOT_ITERABLE, "spread_not_iterable", "Iterable", type_string(c, spread_type))
+		return false, true
+	}
+
 	param_t, has_param := _sig_param_type_at(c, sig, param_idx^)
 	if !has_param {
 		return true, true
 	}
-	if arr_el, _, is_arr := get_array_element_type(c, spread_type); is_arr {
-		if report {
-			if !check_type_assignable_to(c, arr_el, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
-				ok = false
-			}
-		} else if !_arg_matches_param(c, arr_el, param_t, rel_kind) {
-			return false, true
+	if report {
+		if !check_type_assignable_to(c, spread_el, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+			ok = false
 		}
-	} else if iter_el, is_iter := get_iterable_element_type(c, spread_type); is_iter {
-		if report {
-			if !check_type_assignable_to(c, iter_el, param_t, file_id, spread_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
-				ok = false
-			}
-		} else if !_arg_matches_param(c, iter_el, param_t, rel_kind) {
-			return false, true
-		}
+	} else if !_arg_matches_param(c, spread_el, param_t, rel_kind) {
+		return false, true
 	}
 	return ok, true
 }
