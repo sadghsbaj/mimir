@@ -2,6 +2,7 @@ package program
 
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -1903,5 +1904,148 @@ test_program_preserves_check_js_option :: proc(t: ^testing.T) {
 		testing.expect(t, p.options.allow_js, "tsconfig checkJs:true implies allow_js")
 		_, has_js := program_file_by_path(p, js_path)
 		testing.expect(t, has_js, "tsconfig checkJs:true discovers .js files")
+	}
+}
+
+@(test)
+test_jsx_import_source_resolves_relative_to_tsconfig_dir :: proc(t: ^testing.T) {
+	// 1. Relative `jsxImportSource` in tsconfig.json (`"./src/jsx"`) resolves relative to
+	//    tsconfig.json directory even when the TSX file is nested deep in `src/sub/deep/page.tsx`.
+	{
+		tmp_dir, mk_err := os.make_directory_temp("", "mimir-prog-jsx-src-*", context.allocator)
+		testing.expect_value(t, mk_err, nil)
+		defer {
+			_ = os.remove_all(tmp_dir)
+			delete(tmp_dir, context.allocator)
+		}
+
+		jsx_dir := fmt.tprintf("%s/src/jsx", tmp_dir)
+		deep_dir := fmt.tprintf("%s/src/sub/deep", tmp_dir)
+		testing.expect_value(t, os.make_directory_all(jsx_dir), nil)
+		testing.expect_value(t, os.make_directory_all(deep_dir), nil)
+
+		rt_path := fmt.tprintf("%s/jsx-runtime.ts", jsx_dir)
+		page_path := fmt.tprintf("%s/page.tsx", deep_dir)
+		pragma_path := fmt.tprintf("%s/local.tsx", jsx_dir)
+		tc_path := fmt.tprintf("%s/tsconfig.json", tmp_dir)
+
+		testing.expect_value(t, os.write_entire_file(rt_path, `
+export namespace JSX {
+	export interface Element { __tag: string }
+	export interface IntrinsicElements { card: { title: string } }
+}
+`), nil)
+		testing.expect_value(t, os.write_entire_file(page_path, `export const view = <card title="hi" />;`), nil)
+		testing.expect_value(t, os.write_entire_file(pragma_path, `/** @jsxImportSource ./ */
+export const local = <card title="ok" />;`), nil)
+		testing.expect_value(t, os.write_entire_file(tc_path, `{
+  "compilerOptions": {
+    "strict": true,
+    "noLib": true,
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "jsxImportSource": "./src/jsx"
+  },
+  "include": ["src/**/*"]
+}`), nil)
+
+		p, ok := program_load_from_tsconfig(tc_path, default_load_config(), context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "relative jsxImportSource from tsconfig dir should load cleanly")
+
+		rt_meta, has_rt := program_file_by_path(p, rt_path)
+		page_meta, has_page := program_file_by_path(p, page_path)
+		pragma_meta, has_pragma := program_file_by_path(p, pragma_path)
+		testing.expect(t, has_rt && rt_meta != nil, "src/jsx/jsx-runtime.ts must be loaded")
+		testing.expect(t, has_page && page_meta != nil, "nested page.tsx must be loaded")
+		testing.expect(t, has_pragma && pragma_meta != nil, "local.tsx with @jsxImportSource ./ must be loaded")
+		if has_rt && has_page {
+			testing.expect_value(t, page_meta.jsx_runtime_file_id, rt_meta.file_id)
+		}
+		if has_rt && has_pragma {
+			testing.expect_value(t, pragma_meta.jsx_runtime_file_id, rt_meta.file_id)
+			testing.expect_value(t, pragma_meta.jsx_runtime_spec, "./jsx-runtime")
+		}
+	}
+
+	// 2. Package `jsxImportSource` (`"hono/jsx"`) resolved relative to tsconfig dir via package.json self-reference
+	//    even when TSX file lives outside `tsconfig.json`'s subtree (or in nested subdir).
+	{
+		mem_files := [?]Memory_File{
+			{
+				path    = "/repo/package.json",
+				content = `{
+  "name": "hono",
+  "exports": {
+    "./jsx/jsx-runtime": {
+      "types": "./src/jsx/jsx-runtime.ts"
+    }
+  }
+}`,
+			},
+			{
+				path    = "/repo/src/jsx/jsx-runtime.ts",
+				content = `export namespace JSX { export interface Element {} export interface IntrinsicElements { box: { label: string } } }`,
+			},
+			{
+				path    = "/repo/src/features/nav/App.tsx",
+				content = `export const el = <box label="nav" />;`,
+			},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/repo"
+		cfg.options.no_lib = true
+		cfg.options.jsx = .React_JSX
+		cfg.options.jsx_import_source = "hono/jsx"
+		cfg.options.present += {.Jsx, .Jsx_Import_Source}
+
+		p, ok := program_load_memory(mem_files[:], []string{"/repo/src/features/nav/App.tsx"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "hono/jsx package self-reference jsxImportSource should resolve cleanly")
+		rt_meta, has_rt := program_file_by_path(p, "/repo/src/jsx/jsx-runtime.ts")
+		app_meta, has_app := program_file_by_path(p, "/repo/src/features/nav/App.tsx")
+		testing.expect(t, has_rt && has_app)
+		if has_rt && has_app {
+			testing.expect_value(t, app_meta.jsx_runtime_file_id, rt_meta.file_id)
+		}
+	}
+}
+
+@(test)
+test_program_parse_arenas_trimmed_after_parallel_wave :: proc(t: ^testing.T) {
+	// 36 small files triggers use_huge_pages (>= 32) and parallel wave parsing (>= 16).
+	files: [36]Memory_File
+	roots: [36]string
+	path_bufs: [36]string
+	for i in 0 ..< 36 {
+		path_bufs[i] = fmt.aprintf("/wave/f%02d.ts", i, allocator = context.allocator)
+		files[i] = Memory_File{
+			path    = path_bufs[i],
+			content = "export const v: number = 1;\n",
+		}
+		roots[i] = path_bufs[i]
+	}
+	defer for s in path_bufs {
+		delete(s, context.allocator)
+	}
+
+	cfg := default_load_config()
+	cfg.options.no_lib = true
+	p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+	defer program_destroy(p)
+	testing.expect(t, p != nil && ok)
+	testing.expect(t, len(p.parse_arenas) >= 2, "36 files should spawn parallel parse workers")
+	for &pa in p.parse_arenas {
+		if blk := pa.curr_block; blk != nil {
+			// After arena.trim(&pa), committed tail must be tightly bounded near live_used (well under 256 KiB).
+			live := uint(pa.cur - uintptr(blk.base))
+			testing.expectf(
+				t,
+				blk.committed <= live + 2 * uint(mem.PAGE_SIZE),
+				"parse_arena should be trimmed near live_used: committed=%d live=%d",
+				blk.committed,
+				live,
+			)
+		}
 	}
 }

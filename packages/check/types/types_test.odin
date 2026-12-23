@@ -772,8 +772,11 @@ test_zero_implicit_context_allocator :: proc(t: ^testing.T) {
 	m2, _ := make_array_mapper(&s, []Type_Id{tp, TYPE_STRING}, []Type_Id{lit_num, TYPE_BOOLEAN})
 	_, _ = merge_mappers(&s, m1, m2)
 	_, _ = combine_mappers(&s, m1, m2)
-	_ = relation_cache_put(&s.relations.assignable, inter, TYPE_ANY, u8(Relation_Result.Succeeded))
-	_ = relation_cache_get(&s.relations.assignable, inter, TYPE_ANY)
+	rels: Relation_Caches
+	relation_caches_init(&rels, arena_alloc)
+	defer relation_caches_destroy(&rels)
+	_ = relation_cache_put(&rels.assignable, inter, TYPE_ANY, u8(Relation_Result.Succeeded))
+	_ = relation_cache_get(&rels.assignable, inter, TYPE_ANY)
 
 	printed := type_to_string(&s, &it, inter, arena_alloc)
 	testing.expect(t, len(printed) > 0, "printer must succeed under panic context.allocator")

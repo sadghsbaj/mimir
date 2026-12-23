@@ -19,6 +19,10 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 	if c == nil || stmt == nil {
 		return
 	}
+	// Reset per-statement instantiation budget & complexity emission gate on entry ONLY
+	// (matching tsgo checkSourceElement — NEVER reset on exit!).
+	c.instantiation_count = 0
+	c.complexity_limit_emitted = false
 
 	switch s in stmt {
 	case ^ast.Invalid_Stmt, ^ast.Empty_Stmt, ^ast.Debugger_Stmt, ^ast.Break_Stmt, ^ast.Continue_Stmt:
@@ -327,6 +331,8 @@ _check_variable_declaration :: proc(
 	}
 
 	for &decl in vd.declarations {
+		c.instantiation_count = 0
+		c.complexity_limit_emitted = false
 		ann_t := get_type_from_type_annotation(c, file_id, decl.type_annotation)
 		if ann_t == ct.TYPE_NONE && jsdoc_vd_type != ct.TYPE_NONE {
 			ann_t = jsdoc_vd_type
@@ -2068,6 +2074,8 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 	}
 
 	for elem in cls.body.body {
+		c.instantiation_count = 0
+		c.complexity_limit_emitted = false
 		switch el in elem {
 		case ^ast.Static_Block:
 			if el != nil {
@@ -2941,6 +2949,9 @@ get_for_of_element_type :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.Fo
 		return rt
 	}
 	if el, ok := get_iterable_element_type(c, rt); ok {
+		return unwrap_awaited_type(c, el) if s.await else el
+	}
+	if el, ok := _get_symbol_iterator_element_type(c, rt, s.await); ok {
 		return unwrap_awaited_type(c, el) if s.await else el
 	}
 	emit_diag(c, file_id, ast.expr_span(s.right), diag.DIAG_T_NOT_ITERABLE, "not_iterable", "Iterable", type_string(c, rt))

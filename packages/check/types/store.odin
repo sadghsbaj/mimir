@@ -123,9 +123,6 @@ Type_Store :: struct {
 	string_mapping_intern: Intern_Table,
 	substitution_intern:   Intern_Table,
 
-	// All 5 relation caches.
-	relations: Relation_Caches,
-
 	// Optional Symbol_Id -> display name atom lookup for printing.
 	symbol_names: Symbol_Name_Table,
 
@@ -241,7 +238,6 @@ store_init :: proc(s: ^Type_Store, alloc: mem.Allocator) -> mem.Allocator_Error 
 	s.headers[TYPE_MARKER_OTHER] = Type_Header{kind = .Intrinsic, flags = {}}
 	s.headers[23] = Type_Header{kind = .Intrinsic, flags = {}}
 
-	relation_caches_init(&s.relations, alloc)
 	return nil
 }
 
@@ -387,7 +383,6 @@ store_destroy :: proc(s: ^Type_Store) {
 		if s.symbol_names.entries != nil {
 			delete(s.symbol_names.entries, s.alloc)
 		}
-		relation_caches_destroy(&s.relations)
 	}
 	s^ = {}
 }

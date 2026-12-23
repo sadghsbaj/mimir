@@ -36,6 +36,10 @@ check_expr :: proc(
 		}
 	}
 
+	// Reset per-expression instantiation budget on entry ONLY (matching tsgo checkExpressionEx —
+	// NEVER reset on exit, which would zero an outer recursive expression's counter!).
+	c.instantiation_count = 0
+
 	save_ctx := c.contextual_type
 	c.contextual_type = contextual
 	defer c.contextual_type = save_ctx
@@ -4619,7 +4623,7 @@ _make_untyped_function_call_sig :: proc(c: ^Checker) -> ct.Sig_Id {
 // Structural `[Symbol.iterator]` / `[Symbol.asyncIterator]` Element Extraction
 // =============================================================================
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _get_symbol_iterator_element_type :: proc(
 	c: ^Checker,
 	type_id: ct.Type_Id,

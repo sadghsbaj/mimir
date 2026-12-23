@@ -2968,11 +2968,14 @@ _instantiate_type_body :: proc(
 				}
 			} else {
 				remapped, changed, handled := _remap_mapper_targets(c, data.mapper, mapper_id)
-				if handled && !changed {
-					return type_id, false
+				if handled {
+					if !changed {
+						return type_id, false
+					}
+					combined_mapper = remapped
+				} else {
+					combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
 				}
-				_ = remapped
-				combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
 			}
 		} else if data.mapper != ct.MAPPER_ID_NONE {
 			combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
@@ -2991,6 +2994,7 @@ _instantiate_type_body :: proc(
 		}
 		data := md^
 		combined_mapper := mapper_id
+		used_remapped := false
 		new_con := instantiate_type(c, data.constraint_type, mapper_id)
 		if data.decl != binder.NODE_REF_NONE && !_mapper_sources_enclose_decl(c, data.decl, mapper_id, 0) {
 			if data.mapper == ct.MAPPER_ID_NONE {
@@ -3001,11 +3005,15 @@ _instantiate_type_body :: proc(
 				}
 			} else {
 				remapped, changed, handled := _remap_mapper_targets(c, data.mapper, mapper_id)
-				if handled && !changed && new_con == data.constraint_type {
-					return type_id, false
+				if handled {
+					if !changed && new_con == data.constraint_type {
+						return type_id, false
+					}
+					combined_mapper = remapped
+					used_remapped = true
+				} else {
+					combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
 				}
-				_ = remapped
-				combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
 			}
 		} else if data.mapper != ct.MAPPER_ID_NONE {
 			combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
@@ -3017,11 +3025,17 @@ _instantiate_type_body :: proc(
 		direct_keyof := false
 		if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
 			homomorphic_src = instantiate_type(c, idx_t.target, combined_mapper)
+			if used_remapped {
+				homomorphic_src = instantiate_type(c, homomorphic_src, mapper_id)
+			}
 			direct_keyof = true
 		} else if (ct.store_flags(&c.store, data.constraint_type) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
 			if base_con := get_base_constraint_type(c, data.constraint_type); base_con != ct.TYPE_NONE {
 				if con_idx_t := ct.store_index_type(&c.store, base_con); con_idx_t != nil {
 					homomorphic_src = instantiate_type(c, con_idx_t.target, combined_mapper)
+					if used_remapped {
+						homomorphic_src = instantiate_type(c, homomorphic_src, mapper_id)
+					}
 				}
 			}
 		}

@@ -88,7 +88,7 @@ cache_init :: proc(
 		reserve_size = reserve,
 	}
 	if len(opts.lib_dir) > 0 {
-		arena_opts.commit_size = 2 * mem.Megabyte
+		arena_opts.commit_size = 256 * mem.Kilobyte
 		arena_opts.advise_huge_pages = true
 	}
 	arena_err := arena.init(&c.arena, arena_opts)
@@ -576,7 +576,7 @@ parse_pending_lib_units :: proc(
 		}
 		if len(c.lib_dir) > 0 {
 			wa_opts.reserve_size = 8 * mem.Megabyte
-			wa_opts.commit_size = 2 * mem.Megabyte
+			wa_opts.commit_size = 256 * mem.Kilobyte
 			wa_opts.advise_huge_pages = true
 		}
 		if arena.init(&wa, wa_opts) != nil {
@@ -620,6 +620,9 @@ parse_pending_lib_units :: proc(
 			thread.join(threads[wi - 1])
 			thread.destroy(threads[wi - 1])
 		}
+	}
+	for wi in 0 ..< actual_w {
+		_ = arena.trim(&c.worker_arenas[wi])
 	}
 
 	any_err := false

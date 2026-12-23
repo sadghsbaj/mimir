@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package checker
 
+import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
@@ -3253,12 +3254,22 @@ _build_params_tuple :: proc(c: ^Checker, sig: ^ct.Signature, start_idx: int) -> 
 }
 
 @(private = "file", require_results)
+_mentions_cache_slot :: #force_inline proc "contextless" (id: ct.Type_Id, params: []ct.Type_Id) -> u32 {
+	h := u64(id) * 11400714819323198485
+	for p in params {
+		h = (h ~ u64(p)) * 1099511628211
+	}
+	return u32(h >> 32) & MENTIONS_CACHE_MASK
+}
+
+@(private = "package", require_results)
 _type_mentions_any_param :: proc(
 	c: ^Checker,
 	id: ct.Type_Id,
 	params: []ct.Type_Id,
 	depth: int,
 	visited: ^_Type_Visit_Set = nil,
+	saw_unresolved: ^bool = nil,
 ) -> bool {
 	if depth >= 12 || id < ct.TYPE_FIRST_DYNAMIC {
 		return false
@@ -3271,100 +3282,143 @@ _type_mentions_any_param :: proc(
 	if !could_contain_type_variables(c, id) {
 		return false
 	}
-	local_v: _Type_Visit_Set
-	v := visited if visited != nil else &local_v
+
+	use_cache := depth == 0 && visited == nil && len(params) >= 1 && len(params) <= 4
+	cache_slot := u32(0)
+	if use_cache {
+		cache_slot = _mentions_cache_slot(id, params)
+		if c.mentions_cache != nil {
+			entry := c.mentions_cache[cache_slot]
+			if entry.type_id == id && int(entry.params_len) == len(params) {
+				matched := true
+				for i in 0 ..< len(params) {
+					if entry.params[i] != params[i] {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					return entry.result != 0
+				}
+			}
+		}
+	}
+
+	local_v: _Type_Visit_Set = ---
+	v := visited
+	if v == nil {
+		local_v.len = 0
+		v = &local_v
+	}
 	if !_type_visit_enter(v, id) {
 		return false
 	}
+
+	local_unresolved := false
+	unres_ptr := saw_unresolved if saw_unresolved != nil else &local_unresolved
+
+	res := false
 	h := ct.store_header(&c.store, id)
-	if h == nil {
-		return false
-	}
-	#partial switch h.kind {
-	case .Union:
-		if u := ct.store_union(&c.store, id); u != nil {
-			for m in u.types {
-				if _type_mentions_any_param(c, m, params, depth + 1, v) {
-					return true
-				}
-			}
-		}
-	case .Intersection:
-		if inter := ct.store_intersection(&c.store, id); inter != nil {
-			for m in inter.types {
-				if _type_mentions_any_param(c, m, params, depth + 1, v) {
-					return true
-				}
-			}
-		}
-	case .Tuple:
-		if tup := ct.store_tuple(&c.store, id); tup != nil {
-			for e in tup.elem_types {
-				if _type_mentions_any_param(c, e, params, depth + 1, v) {
-					return true
-				}
-			}
-		}
-	case .Template_Literal:
-		if tpl := ct.store_template_literal(&c.store, id); tpl != nil {
-			for t in tpl.types {
-				if _type_mentions_any_param(c, t, params, depth + 1, v) {
-					return true
-				}
-			}
-		}
-	case .Index:
-		if idx := ct.store_index_type(&c.store, id); idx != nil {
-			return _type_mentions_any_param(c, idx.target, params, depth + 1, v)
-		}
-	case .Indexed_Access:
-		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
-			return _type_mentions_any_param(c, ia.object_type, params, depth + 1, v) ||
-				_type_mentions_any_param(c, ia.index_type, params, depth + 1, v)
-		}
-	case .String_Mapping:
-		if sm := ct.store_string_mapping(&c.store, id); sm != nil {
-			return _type_mentions_any_param(c, sm.target, params, depth + 1, v)
-		}
-	case .Substitution:
-		if sub := ct.store_substitution(&c.store, id); sub != nil {
-			return _type_mentions_any_param(c, sub.base_type, params, depth + 1, v) ||
-				_type_mentions_any_param(c, sub.constraint, params, depth + 1, v)
-		}
-	case .Mapped:
-		if md := ct.store_mapped(&c.store, id); md != nil {
-			return _type_mentions_any_param(c, md.constraint_type, params, depth + 1, v) ||
-				_type_mentions_any_param(c, md.name_type, params, depth + 1, v) ||
-				_type_mentions_any_param(c, md.template_type, params, depth + 1, v)
-		}
-	case .Conditional:
-		if cd := ct.store_conditional(&c.store, id); cd != nil {
-			return _type_mentions_any_param(c, cd.check_type, params, depth + 1, v) ||
-				_type_mentions_any_param(c, cd.extends_type, params, depth + 1, v) ||
-				_type_mentions_any_param(c, cd.true_type, params, depth + 1, v) ||
-				_type_mentions_any_param(c, cd.false_type, params, depth + 1, v)
-		}
-	case .Object:
-		if obj := ct.store_object(&c.store, id); obj != nil {
-			for a in obj.type_args {
-				if _type_mentions_any_param(c, a, params, depth + 1, v) {
-					return true
-				}
-			}
-			if .Reference not_in h.object_flags {
-				for prop in obj.props {
-					if _type_mentions_any_param(c, prop.type_id, params, depth + 1, v) {
-						return true
+	if h != nil {
+		#partial switch h.kind {
+		case .Union:
+			if u := ct.store_union(&c.store, id); u != nil {
+				for m in u.types {
+					if _type_mentions_any_param(c, m, params, depth + 1, v, unres_ptr) {
+						res = true
+						break
 					}
 				}
-				for sid in obj.call_sigs {
-					if sig := ct.store_signature(&c.store, sid); sig != nil {
-						if _type_mentions_any_param(c, sig.return_type, params, depth + 1, v) {
-							return true
+			}
+		case .Intersection:
+			if inter := ct.store_intersection(&c.store, id); inter != nil {
+				for m in inter.types {
+					if _type_mentions_any_param(c, m, params, depth + 1, v, unres_ptr) {
+						res = true
+						break
+					}
+				}
+			}
+		case .Tuple:
+			if tup := ct.store_tuple(&c.store, id); tup != nil {
+				for e in tup.elem_types {
+					if _type_mentions_any_param(c, e, params, depth + 1, v, unres_ptr) {
+						res = true
+						break
+					}
+				}
+			}
+		case .Template_Literal:
+			if tpl := ct.store_template_literal(&c.store, id); tpl != nil {
+				for t in tpl.types {
+					if _type_mentions_any_param(c, t, params, depth + 1, v, unres_ptr) {
+						res = true
+						break
+					}
+				}
+			}
+		case .Index:
+			if idx := ct.store_index_type(&c.store, id); idx != nil {
+				res = _type_mentions_any_param(c, idx.target, params, depth + 1, v, unres_ptr)
+			}
+		case .Indexed_Access:
+			if ia := ct.store_indexed_access(&c.store, id); ia != nil {
+				res = _type_mentions_any_param(c, ia.object_type, params, depth + 1, v, unres_ptr) ||
+					_type_mentions_any_param(c, ia.index_type, params, depth + 1, v, unres_ptr)
+			}
+		case .String_Mapping:
+			if sm := ct.store_string_mapping(&c.store, id); sm != nil {
+				res = _type_mentions_any_param(c, sm.target, params, depth + 1, v, unres_ptr)
+			}
+		case .Substitution:
+			if sub := ct.store_substitution(&c.store, id); sub != nil {
+				res = _type_mentions_any_param(c, sub.base_type, params, depth + 1, v, unres_ptr) ||
+					_type_mentions_any_param(c, sub.constraint, params, depth + 1, v, unres_ptr)
+			}
+		case .Mapped:
+			if md := ct.store_mapped(&c.store, id); md != nil {
+				res = _type_mentions_any_param(c, md.constraint_type, params, depth + 1, v, unres_ptr) ||
+					_type_mentions_any_param(c, md.name_type, params, depth + 1, v, unres_ptr) ||
+					_type_mentions_any_param(c, md.template_type, params, depth + 1, v, unres_ptr)
+			}
+		case .Conditional:
+			if cd := ct.store_conditional(&c.store, id); cd != nil {
+				res = _type_mentions_any_param(c, cd.check_type, params, depth + 1, v, unres_ptr) ||
+					_type_mentions_any_param(c, cd.extends_type, params, depth + 1, v, unres_ptr) ||
+					_type_mentions_any_param(c, cd.true_type, params, depth + 1, v, unres_ptr) ||
+					_type_mentions_any_param(c, cd.false_type, params, depth + 1, v, unres_ptr)
+			}
+		case .Object:
+			if obj := ct.store_object(&c.store, id); obj != nil {
+				for a in obj.type_args {
+					if _type_mentions_any_param(c, a, params, depth + 1, v, unres_ptr) {
+						res = true
+						break
+					}
+				}
+				if !res && (.Reference not_in h.object_flags) {
+					if .Members_Resolved not_in h.object_flags {
+						unres_ptr^ = true
+					}
+					for prop in obj.props {
+						if _type_mentions_any_param(c, prop.type_id, params, depth + 1, v, unres_ptr) {
+							res = true
+							break
 						}
-						for prm in sig.params {
-							if _type_mentions_any_param(c, prm.type_id, params, depth + 1, v) {
-								return true
+					}
+					if !res {
+						outer_sigs: for sid in obj.call_sigs {
+							if sig := ct.store_signature(&c.store, sid); sig != nil {
+								if _type_mentions_any_param(c, sig.return_type, params, depth + 1, v, unres_ptr) {
+									res = true
+									break outer_sigs
+								}
+								for prm in sig.params {
+									if _type_mentions_any_param(c, prm.type_id, params, depth + 1, v, unres_ptr) {
+										res = true
+										break outer_sigs
+									}
+								}
 							}
 						}
 					}
@@ -3372,7 +3426,27 @@ _type_mentions_any_param :: proc(
 			}
 		}
 	}
-	return false
+
+	if use_cache && (res || (!local_unresolved && c.members_resolving_depth == 0 && c.unpopulated_inst_shells == 0 && len(c.pending_deferred_types) == 0)) {
+		if c.mentions_cache == nil {
+			mc, mc_err := make([]Mentions_Param_Entry, MENTIONS_CACHE_SIZE, c.heap_alloc)
+			if mc_err == nil {
+				c.mentions_cache = mc
+			}
+		}
+		if c.mentions_cache != nil {
+			entry := Mentions_Param_Entry{
+				type_id    = id,
+				params_len = u8(len(params)),
+				result     = 1 if res else 0,
+			}
+			for i in 0 ..< len(params) {
+				entry.params[i] = params[i]
+			}
+			c.mentions_cache[cache_slot] = entry
+		}
+	}
+	return res
 }
 
 // =============================================================================
@@ -3516,76 +3590,132 @@ eval_template_literal_type :: proc(
 	return u_res
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _eval_single_template_literal :: proc(
 	c: ^Checker,
 	texts: []string,
 	types: []ct.Type_Id,
 ) -> ct.Type_Id {
-	flat_texts, e1 := make([dynamic]string, 0, len(texts), c.heap_alloc)
-	flat_types, e2 := make([dynamic]ct.Type_Id, 0, len(types), c.heap_alloc)
-	if e1 != nil || e2 != nil {
-		delete(flat_texts)
-		delete(flat_types)
-		return ct.TYPE_ERROR
-	}
-	defer {
-		delete(flat_texts)
-		delete(flat_types)
+	Text_Span :: struct {
+		off: int,
+		len: int,
 	}
 
-	cur_buf, b_err := strings.builder_make(0, 32, arena.allocator(&c.arena))
-	if b_err != nil {
-		return ct.TYPE_ERROR
+	// Re-entrant scratch save/restore on `c.template_str_buf` (backed by `c.heap_alloc`):
+	// zero bump-arena allocation during assembly; interners clone only on miss.
+	base := len(c.template_str_buf)
+	defer resize(&c.template_str_buf, base)
+
+	spans_stack: [16]Text_Span = ---
+	spans_len := 0
+	spans_heap: [dynamic]Text_Span
+	defer if spans_heap.allocator.procedure != nil {
+		delete(spans_heap)
 	}
-	strings.write_string(&cur_buf, texts[0])
+
+	types_stack: [16]ct.Type_Id = ---
+	types_len := 0
+	types_heap: [dynamic]ct.Type_Id
+	defer if types_heap.allocator.procedure != nil {
+		delete(types_heap)
+	}
+
+	push_span :: #force_inline proc(
+		sp_val: Text_Span,
+		stack: ^[16]Text_Span,
+		slen: ^int,
+		heap: ^[dynamic]Text_Span,
+		alloc: mem.Allocator,
+	) {
+		if heap.allocator.procedure == nil {
+			if slen^ < len(stack) {
+				stack[slen^] = sp_val
+				slen^ += 1
+				return
+			}
+			heap^, _ = make([dynamic]Text_Span, 0, 32, alloc)
+			_, _ = append(heap, ..stack[:slen^])
+		}
+		_, _ = append(heap, sp_val)
+	}
+
+	push_type :: #force_inline proc(
+		t_val: ct.Type_Id,
+		stack: ^[16]ct.Type_Id,
+		tlen: ^int,
+		heap: ^[dynamic]ct.Type_Id,
+		alloc: mem.Allocator,
+	) {
+		if heap.allocator.procedure == nil {
+			if tlen^ < len(stack) {
+				stack[tlen^] = t_val
+				tlen^ += 1
+				return
+			}
+			heap^, _ = make([dynamic]ct.Type_Id, 0, 32, alloc)
+			_, _ = append(heap, ..stack[:tlen^])
+		}
+		_, _ = append(heap, t_val)
+	}
+
+	chunk_start := len(c.template_str_buf)
+	_, _ = append_string(&c.template_str_buf, texts[0])
 
 	for i in 0 ..< len(types) {
 		t := types[i]
 		if lit_str, is_const := _template_const_text(c, t); is_const {
-			strings.write_string(&cur_buf, lit_str)
+			_, _ = append_string(&c.template_str_buf, lit_str)
 		} else if ct.store_kind(&c.store, t) == .Template_Literal {
 			// Splice nested template literal directly!
 			sub := ct.store_template_literal(&c.store, t)
 			if sub != nil && len(sub.texts) > 0 {
-				strings.write_string(&cur_buf, sub.texts[0])
+				_, _ = append_string(&c.template_str_buf, sub.texts[0])
 				for si in 0 ..< len(sub.types) {
-					_, _ = append(&flat_texts, strings.to_string(cur_buf))
-					_, _ = append(&flat_types, sub.types[si])
-					cur_buf, _ = strings.builder_make(0, 16, arena.allocator(&c.arena))
+					push_span(Text_Span{off = chunk_start, len = len(c.template_str_buf) - chunk_start}, &spans_stack, &spans_len, &spans_heap, c.heap_alloc)
+					push_type(sub.types[si], &types_stack, &types_len, &types_heap, c.heap_alloc)
+					chunk_start = len(c.template_str_buf)
 					if si + 1 < len(sub.texts) {
-						strings.write_string(&cur_buf, sub.texts[si + 1])
+						_, _ = append_string(&c.template_str_buf, sub.texts[si + 1])
 					}
 				}
 			}
 		} else {
 			// Collapse adjacent `${string}${string}` with empty separator.
-			if len(flat_types) > 0 && flat_types[len(flat_types) - 1] == ct.TYPE_STRING &&
-				t == ct.TYPE_STRING && strings.builder_len(cur_buf) == 0 {
+			cur_types_n := len(types_heap) if types_heap.allocator.procedure != nil else types_len
+			last_type := ct.TYPE_NONE
+			if cur_types_n > 0 {
+				last_type = types_heap[cur_types_n - 1] if types_heap.allocator.procedure != nil else types_stack[cur_types_n - 1]
+			}
+			if cur_types_n > 0 && last_type == ct.TYPE_STRING &&
+				t == ct.TYPE_STRING && len(c.template_str_buf) == chunk_start {
 				// Already covered by previous `${string}`.
 			} else {
-				_, _ = append(&flat_texts, strings.to_string(cur_buf))
-				_, _ = append(&flat_types, t)
-				cur_buf, _ = strings.builder_make(0, 16, arena.allocator(&c.arena))
+				push_span(Text_Span{off = chunk_start, len = len(c.template_str_buf) - chunk_start}, &spans_stack, &spans_len, &spans_heap, c.heap_alloc)
+				push_type(t, &types_stack, &types_len, &types_heap, c.heap_alloc)
+				chunk_start = len(c.template_str_buf)
 			}
 		}
 
 		if i + 1 < len(texts) {
-			strings.write_string(&cur_buf, texts[i + 1])
+			_, _ = append_string(&c.template_str_buf, texts[i + 1])
 		}
 	}
-	_, _ = append(&flat_texts, strings.to_string(cur_buf))
+	push_span(Text_Span{off = chunk_start, len = len(c.template_str_buf) - chunk_start}, &spans_stack, &spans_len, &spans_heap, c.heap_alloc)
+
+	text_spans := spans_heap[:] if spans_heap.allocator.procedure != nil else spans_stack[:spans_len]
+	flat_types := types_heap[:] if types_heap.allocator.procedure != nil else types_stack[:types_len]
 
 	// All placeholders were concrete -> collapse to a single String_Literal!
 	if len(flat_types) == 0 {
-		s := flat_texts[0]
+		sp0 := text_spans[0]
+		s := string(c.template_str_buf[sp0.off : sp0.off + sp0.len])
 		atom := intern_str(c, s)
 		lit, _ := ct.make_string_literal(&c.store, atom, s)
 		return lit
 	}
 
 	// Single placeholder with empty surrounding texts (`${T}`): simplify if string-like!
-	if len(flat_types) == 1 && len(flat_texts[0]) == 0 && len(flat_texts[1]) == 0 {
+	if len(flat_types) == 1 && text_spans[0].len == 0 && text_spans[1].len == 0 {
 		only := flat_types[0]
 		of := ct.store_flags(&c.store, only)
 		if (.String in of) || (.Template_Literal in of) || (.String_Mapping in of) || (.String_Literal in of) {
@@ -3596,7 +3726,19 @@ _eval_single_template_literal :: proc(
 		}
 	}
 
-	res, _ := ct.make_template_literal_type(&c.store, flat_texts[:], flat_types[:])
+	texts_stack: [16]string = ---
+	flat_texts, texts_on_heap := _stack_or_heap_alloc(string, texts_stack[:], len(text_spans), c.heap_alloc)
+	defer if texts_on_heap {
+		delete(flat_texts, c.heap_alloc)
+	}
+	if len(flat_texts) != len(text_spans) {
+		return ct.TYPE_ERROR
+	}
+	for sp_i, i in text_spans {
+		flat_texts[i] = string(c.template_str_buf[sp_i.off : sp_i.off + sp_i.len])
+	}
+
+	res, _ := ct.make_template_literal_type(&c.store, flat_texts, flat_types)
 	return res
 }
 
@@ -3792,8 +3934,12 @@ _is_instantiable_type :: proc(
 	if depth >= 16 || id < ct.TYPE_FIRST_DYNAMIC {
 		return false
 	}
-	local_v: _Type_Visit_Set
-	v := visited if visited != nil else &local_v
+	local_v: _Type_Visit_Set = ---
+	v := visited
+	if v == nil {
+		local_v.len = 0
+		v = &local_v
+	}
 	if !_type_visit_enter(v, id) {
 		return false
 	}

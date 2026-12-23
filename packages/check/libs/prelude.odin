@@ -578,9 +578,17 @@ interface ReadonlyArray<T> {
 	find<S extends T>(predicate: (value: T, index: number, obj: readonly T[]) => value is S, thisArg?: any): S | undefined;
 	find(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): T | undefined;
 	findIndex(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): number;
+	findLast<S extends T>(predicate: (value: T, index: number, array: readonly T[]) => value is S, thisArg?: any): S | undefined;
+	findLast(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): T | undefined;
+	findLastIndex(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): number;
 	flat<D extends number = 1>(depth?: D): FlatArray<T, D>[];
 	flatMap<U>(callback: _ArrCb<T, readonly T[], U | readonly U[]>, thisArg?: any): U[];
 	at(index: number): T | undefined;
+	toReversed(): T[];
+	toSorted(compareFn?: (a: T, b: T) => number): T[];
+	toSpliced(start: number, deleteCount?: number): T[];
+	toSpliced(start: number, deleteCount: number, ...items: T[]): T[];
+	with(index: number, value: T): T[];
 	entries(): IterableIterator<[number, T]>;
 	keys(): IterableIterator<number>;
 	values(): IterableIterator<T>;
@@ -622,10 +630,18 @@ interface Array<T> {
 	find<S extends T>(predicate: (value: T, index: number, obj: T[]) => value is S, thisArg?: any): S | undefined;
 	find(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): T | undefined;
 	findIndex(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): number;
+	findLast<S extends T>(predicate: (value: T, index: number, array: T[]) => value is S, thisArg?: any): S | undefined;
+	findLast(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): T | undefined;
+	findLastIndex(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): number;
 	flat<D extends number = 1>(depth?: D): FlatArray<T, D>[];
 	flatMap<U>(callback: _ArrCb<T, T[], U | readonly U[]>, thisArg?: any): U[];
 	fill(value: T, start?: number, end?: number): this;
 	at(index: number): T | undefined;
+	toReversed(): T[];
+	toSorted(compareFn?: (a: T, b: T) => number): T[];
+	toSpliced(start: number, deleteCount?: number): T[];
+	toSpliced(start: number, deleteCount: number, ...items: T[]): T[];
+	with(index: number, value: T): T[];
 	entries(): IterableIterator<[number, T]>;
 	keys(): IterableIterator<number>;
 	values(): IterableIterator<T>;
@@ -1043,7 +1059,7 @@ type _OptCb = (r?: any) => any;
 type _PipeOpts = { preventAbort?: boolean; preventCancel?: boolean; preventClose?: boolean; signal?: AbortSignal };
 type _Strat<T = any> = { highWaterMark?: number; size?(chunk: T): number };
 
-interface _IndexList<T> {
+interface _IndexList<T> extends Iterable<T> {
 	readonly length: number;
 	readonly [index: number]: T;
 	item(index: number): T | null;
@@ -1718,11 +1734,15 @@ interface _TypedEventTarget<TSelf, TMap> extends EventTarget {
 	removeEventListener(type: string, listener: _EvtListener, options?: _RmEvt): void;
 }
 
-interface NodeList extends _IndexList<Node> {
+interface NodeList extends _IndexList<Node>, Iterable<Node> {
 	forEach: _CbCall<_ForEachCb<Node, number, NodeList>, void>;
+	entries(): IterableIterator<[number, Node]>;
+	keys(): IterableIterator<number>;
+	values(): IterableIterator<Node>;
+	[Symbol.iterator](): IterableIterator<Node>;
 }
 
-interface NodeListOf<TNode extends Node> extends NodeList {
+interface NodeListOf<TNode extends Node> extends Iterable<TNode>, NodeList {
 	readonly [index: number]: TNode;
 	item(index: number): TNode;
 	forEach: _CbCall<_ForEachCb<TNode, number, NodeListOf<TNode>>, void>;

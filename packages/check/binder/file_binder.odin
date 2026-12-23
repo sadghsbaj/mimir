@@ -133,6 +133,10 @@ bind_file :: proc(
 		table_len = 1
 	}
 
+	desc := sf.desc if sf != nil else program.source_desc
+	is_dts := source.descriptor_is_dts(desc)
+	is_ext := _detect_external_module(program, desc)
+
 	nodes, n_err := arena.alloc_slice(&pb.arena, ast.Ast_Node, table_len)
 	if n_err != nil {
 		return {}, n_err
@@ -147,9 +151,14 @@ bind_file :: proc(
 	if ns_err != nil {
 		return {}, ns_err
 	}
-	node_flow, nf_err := arena.alloc_slice(&pb.arena, Flow_Id, table_len)
-	if nf_err != nil {
-		return {}, nf_err
+	// Ambient `.d.ts` files never undergo CFA narrowing; leave `node_flow` nil.
+	node_flow: []Flow_Id
+	if !is_dts {
+		nf_err: mem.Allocator_Error
+		node_flow, nf_err = arena.alloc_slice(&pb.arena, Flow_Id, table_len)
+		if nf_err != nil {
+			return {}, nf_err
+		}
 	}
 	node_locals, nl_err := arena.alloc_slice(&pb.arena, Symbol_Table_Id, table_len)
 	if nl_err != nil {
@@ -171,10 +180,6 @@ bind_file :: proc(
 		(^runtime.Raw_Dynamic_Array)(&pb.scratch_scopes).len = 1
 		pb.scratch_scopes[0] = {}
 	}
-
-	desc := sf.desc if sf != nil else program.source_desc
-	is_dts := source.descriptor_is_dts(desc)
-	is_ext := _detect_external_module(program, desc)
 
 	b := File_Binder{
 		pb                  = pb,
@@ -198,17 +203,21 @@ bind_file :: proc(
 	}
 	defer pb.scratch_scopes = b.scopes
 
-	if !pb.has_scratch_fb {
-		init_nodes := clamp(int(program.node_count) / 4, 64, 4096)
-		if fb_err := flow_builder_init(&pb.scratch_fb, scratch_alloc, init_nodes); fb_err != nil {
-			return {}, fb_err
+	if !is_dts {
+		if !pb.has_scratch_fb {
+			init_nodes := clamp(int(program.node_count) / 4, 64, 4096)
+			if fb_err := flow_builder_init(&pb.scratch_fb, scratch_alloc, init_nodes); fb_err != nil {
+				return {}, fb_err
+			}
+			pb.has_scratch_fb = true
+		} else {
+			flow_builder_reset(&pb.scratch_fb)
 		}
-		pb.has_scratch_fb = true
-	} else {
-		flow_builder_reset(&pb.scratch_fb)
+		b.fb = pb.scratch_fb
 	}
-	b.fb = pb.scratch_fb
-	defer pb.scratch_fb = b.fb
+	defer if !is_dts {
+		pb.scratch_fb = b.fb
+	}
 
 	// Register Program root node & root lexical scope.
 	_ = _push_scope(&b, program.id, true)
@@ -230,8 +239,10 @@ bind_file :: proc(
 		b.in_export_context = is_dts && !_stmts_have_export_decls(program.body)
 	}
 
-	// Start top-level program CFG.
-	b.fb.current_flow = flow_create_start(&b.fb, program.id)
+	// Start top-level program CFG (skipped for `.d.ts` declaration files).
+	if !is_dts {
+		b.fb.current_flow = flow_create_start(&b.fb, program.id)
+	}
 
 	if program.hashbang != nil {
 		_record_node(&b, program.hashbang.id, program.hashbang, program.id)
@@ -242,9 +253,15 @@ bind_file :: proc(
 
 	_bind_stmt_list(&b, program.body, program.id)
 
-	flow_nodes, flow_edges, reduce_labels, fin_err := _flow_builder_finish_arena(&b.fb, &pb.arena)
-	if fin_err != nil {
-		return {}, fin_err
+	flow_nodes: []Flow_Node
+	flow_edges: []Flow_Id
+	reduce_labels: []Flow_Reduce_Data
+	if !is_dts {
+		fin_err: mem.Allocator_Error
+		flow_nodes, flow_edges, reduce_labels, fin_err = _flow_builder_finish_arena(&b.fb, &pb.arena)
+		if fin_err != nil {
+			return {}, fin_err
+		}
 	}
 	scopes_out, sc_fin_err := _finalize_scopes(&b)
 	if sc_fin_err != nil {
@@ -949,6 +966,9 @@ _bind_expr_stmt :: proc(b: ^File_Binder, s: ^ast.Expr_Stmt, parent_id: syntax.No
 
 @(private = "file")
 _maybe_bind_call_flow :: #force_inline proc "contextless" (b: ^File_Binder, expr: ast.Expr) {
+	if b.is_declaration_file {
+		return
+	}
 	if call, ok := expr.(^ast.Call_Expr); ok && call != nil {
 		if _, is_super := call.callee.(^ast.Super_Expr); !is_super && is_dotted_callee(call.callee) {
 			b.fb.current_flow = flow_create_call(&b.fb, b.fb.current_flow, call.id)
@@ -962,6 +982,12 @@ _bind_if_stmt :: proc(b: ^File_Binder, s: ^ast.If_Stmt, parent_id: syntax.Node_I
 		return
 	}
 	_record_node(b, s.id, s, parent_id)
+	if b.is_declaration_file {
+		_bind_expr(b, s.test, s.id)
+		_bind_stmt(b, s.consequent, s.id)
+		_bind_stmt(b, s.alternate, s.id)
+		return
+	}
 	then_label := flow_create_branch_label(&b.fb)
 	else_label := flow_create_branch_label(&b.fb)
 	post_if_label := flow_create_branch_label(&b.fb)
@@ -985,6 +1011,11 @@ _bind_while_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.While_Stmt, p
 		return
 	}
 	_record_node(b, s.id, s, parent_id)
+	if b.is_declaration_file {
+		_bind_expr(b, s.test, s.id)
+		_bind_stmt(b, s.body, s.id)
+		return
+	}
 	pre_while := flow_create_loop_label(&b.fb)
 	flow_set_labeled_continue_target(&b.fb, s.id, b.parents, b.nodes, pre_while)
 	pre_body := flow_create_branch_label(&b.fb)
@@ -1013,6 +1044,11 @@ _bind_do_while_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.Do_While_S
 		return
 	}
 	_record_node(b, s.id, s, parent_id)
+	if b.is_declaration_file {
+		_bind_stmt(b, s.body, s.id)
+		_bind_expr(b, s.test, s.id)
+		return
+	}
 	pre_do := flow_create_loop_label(&b.fb)
 	pre_cond := flow_create_branch_label(&b.fb)
 	flow_set_labeled_continue_target(&b.fb, s.id, b.parents, b.nodes, pre_cond)
@@ -1059,7 +1095,7 @@ _bind_for_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.For_Stmt, paren
 		_bind_expr(b, init, s.id)
 	}
 
-	if flow_is_unreachable(&b.fb, b.fb.current_flow) {
+	if b.is_declaration_file || flow_is_unreachable(&b.fb, b.fb.current_flow) {
 		_bind_expr(b, s.test, s.id)
 		_bind_stmt(b, s.body, s.id)
 		_bind_expr(b, s.update, s.id)
@@ -1131,6 +1167,21 @@ _bind_for_in_or_of_common :: #force_no_inline proc(
 		b.in_export_context = save_exp_ctx
 	}
 
+	if b.is_declaration_file {
+		_bind_expr(b, right, stmt_id)
+		switch l in left {
+		case ^ast.Variable_Declaration:
+			save_for := b.in_for_in_or_of
+			b.in_for_in_or_of = true
+			_bind_var_decl(b, l, stmt_id)
+			b.in_for_in_or_of = save_for
+		case ast.Assign_Target:
+			_bind_assign_target(b, l, stmt_id)
+		}
+		_bind_stmt(b, body, stmt_id)
+		return
+	}
+
 	pre_loop := flow_create_loop_label(&b.fb)
 	flow_set_labeled_continue_target(&b.fb, stmt_id, b.parents, b.nodes, pre_loop)
 	post_loop := flow_create_branch_label(&b.fb)
@@ -1170,6 +1221,9 @@ _bind_return_stmt :: proc(b: ^File_Binder, s: ^ast.Return_Stmt, parent_id: synta
 	}
 	_record_node(b, s.id, s, parent_id)
 	_bind_expr(b, s.argument, s.id)
+	if b.is_declaration_file {
+		return
+	}
 	_set_node_flow(b, s.id, b.fb.current_flow)
 	if b.fb.return_target != FLOW_ID_NONE {
 		flow_add_antecedent(&b.fb, b.fb.return_target, b.fb.current_flow)
@@ -1185,6 +1239,9 @@ _bind_throw_stmt :: proc(b: ^File_Binder, s: ^ast.Throw_Stmt, parent_id: syntax.
 	}
 	_record_node(b, s.id, s, parent_id)
 	_bind_expr(b, s.argument, s.id)
+	if b.is_declaration_file {
+		return
+	}
 	_set_node_flow(b, s.id, b.fb.current_flow)
 	b.fb.current_flow = b.fb.unreachable_flow
 	b.fb.has_flow_effects = true
@@ -1196,6 +1253,12 @@ _bind_break_stmt :: proc "contextless" (b: ^File_Binder, s: ^ast.Break_Stmt, par
 		return
 	}
 	_record_node(b, s.id, s, parent_id)
+	if b.is_declaration_file {
+		if s.label != nil {
+			_record_node(b, s.label.id, s.label, s.id)
+		}
+		return
+	}
 	_set_node_flow(b, s.id, b.fb.current_flow)
 	target := b.fb.break_target
 	if s.label != nil {
@@ -1220,6 +1283,12 @@ _bind_continue_stmt :: proc "contextless" (b: ^File_Binder, s: ^ast.Continue_Stm
 		return
 	}
 	_record_node(b, s.id, s, parent_id)
+	if b.is_declaration_file {
+		if s.label != nil {
+			_record_node(b, s.label.id, s.label, s.id)
+		}
+		return
+	}
 	_set_node_flow(b, s.id, b.fb.current_flow)
 	target := b.fb.continue_target
 	if s.label != nil {
@@ -1259,6 +1328,13 @@ _bind_labeled_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.Labeled_Stm
 		return
 	}
 	_record_node(b, s.id, s, parent_id)
+	if b.is_declaration_file {
+		if s.label != nil {
+			_record_node(b, s.label.id, s.label, s.id)
+		}
+		_bind_stmt(b, s.body, s.id)
+		return
+	}
 	post_label := flow_create_branch_label(&b.fb)
 	label_name := ""
 	if s.label != nil {
@@ -1287,6 +1363,21 @@ _bind_switch_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.Switch_Stmt,
 		b.block_container = save_block
 		b.in_export_context = save_exp_ctx
 		b.current_scope = save_scope
+	}
+
+	if b.is_declaration_file {
+		_bind_expr(b, s.discriminant, s.id)
+		for c in s.cases {
+			if c == nil {
+				continue
+			}
+			_record_node(b, c.id, c, s.id)
+			if c.test != nil {
+				_bind_expr(b, c.test, c.id)
+			}
+			_bind_stmt_list(b, c.consequent, c.id)
+		}
+		return
 	}
 
 	post_switch := flow_create_branch_label(&b.fb)
@@ -1369,6 +1460,16 @@ _bind_try_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.Try_Stmt, paren
 		return
 	}
 	_record_node(b, s.id, s, parent_id)
+	if b.is_declaration_file {
+		_bind_block_stmt(b, s.block, s.id, true)
+		if s.handler != nil {
+			_bind_catch_clause(b, s.handler, s.id)
+		}
+		if s.finalizer != nil {
+			_bind_block_stmt(b, s.finalizer, s.id, true)
+		}
+		return
+	}
 
 	save_ret := b.fb.return_target
 	save_exc := b.fb.exception_target
@@ -1523,6 +1624,9 @@ _bind_var_decl :: proc(b: ^File_Binder, d: ^ast.Variable_Declaration, parent_id:
 
 @(private = "file")
 _bind_initialized_var_flow :: proc "contextless" (b: ^File_Binder, decl: ^ast.Variable_Declarator) {
+	if b.is_declaration_file {
+		return
+	}
 	if _, is_ident := decl.binding.(^ast.Binding_Ident); is_ident {
 		b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, decl.id)
 		return
@@ -1723,11 +1827,13 @@ _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure
 	}
 
 	enclosing := save_flow if is_closure else FLOW_ID_NONE
-	b.fb.current_flow = flow_create_start(&b.fb, fn.id, enclosing)
-	b.fb.break_target = FLOW_ID_NONE
-	b.fb.continue_target = FLOW_ID_NONE
-	b.fb.return_target = FLOW_ID_NONE
-	b.fb.exception_target = FLOW_ID_NONE
+	if !b.is_declaration_file {
+		b.fb.current_flow = flow_create_start(&b.fb, fn.id, enclosing)
+		b.fb.break_target = FLOW_ID_NONE
+		b.fb.continue_target = FLOW_ID_NONE
+		b.fb.return_target = FLOW_ID_NONE
+		b.fb.exception_target = FLOW_ID_NONE
+	}
 
 	_bind_type_param_decl(b, fn.type_parameters, fn.id, fn.id)
 	_bind_this_param(b, fn.this_param, fn.id)
@@ -1742,14 +1848,16 @@ _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure
 		_bind_stmt_list(b, fn.body.statements, fn.body.id)
 	}
 
-	if len(b.fb.active_labels) != save_labels_len {
-		(^runtime.Raw_Dynamic_Array)(&b.fb.active_labels).len = save_labels_len
+	if !b.is_declaration_file {
+		if len(b.fb.active_labels) != save_labels_len {
+			(^runtime.Raw_Dynamic_Array)(&b.fb.active_labels).len = save_labels_len
+		}
+		b.fb.current_flow = save_flow
+		b.fb.break_target = save_break
+		b.fb.continue_target = save_cont
+		b.fb.return_target = save_ret
+		b.fb.exception_target = save_exc
 	}
-	b.fb.current_flow = save_flow
-	b.fb.break_target = save_break
-	b.fb.continue_target = save_cont
-	b.fb.return_target = save_ret
-	b.fb.exception_target = save_exc
 	b.var_container = save_var
 	b.block_container = save_block
 	b.container_sym = save_cont_sym
@@ -1781,11 +1889,13 @@ _bind_arrow_function :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Arrow_Fu
 	b.container_sym = SYMBOL_ID_NONE
 	b.in_export_context = false
 
-	b.fb.current_flow = flow_create_start(&b.fb, fn.id, save_flow)
-	b.fb.break_target = FLOW_ID_NONE
-	b.fb.continue_target = FLOW_ID_NONE
-	b.fb.return_target = FLOW_ID_NONE
-	b.fb.exception_target = FLOW_ID_NONE
+	if !b.is_declaration_file {
+		b.fb.current_flow = flow_create_start(&b.fb, fn.id, save_flow)
+		b.fb.break_target = FLOW_ID_NONE
+		b.fb.continue_target = FLOW_ID_NONE
+		b.fb.return_target = FLOW_ID_NONE
+		b.fb.exception_target = FLOW_ID_NONE
+	}
 
 	_bind_type_param_decl(b, fn.type_parameters, fn.id, fn.id)
 	_bind_formal_params(b, fn.params, fn.id, fn.id, false)
@@ -1804,14 +1914,16 @@ _bind_arrow_function :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Arrow_Fu
 		_bind_expr(b, body, fn.id)
 	}
 
-	if len(b.fb.active_labels) != save_labels_len {
-		(^runtime.Raw_Dynamic_Array)(&b.fb.active_labels).len = save_labels_len
+	if !b.is_declaration_file {
+		if len(b.fb.active_labels) != save_labels_len {
+			(^runtime.Raw_Dynamic_Array)(&b.fb.active_labels).len = save_labels_len
+		}
+		b.fb.current_flow = save_flow
+		b.fb.break_target = save_break
+		b.fb.continue_target = save_cont
+		b.fb.return_target = save_ret
+		b.fb.exception_target = save_exc
 	}
-	b.fb.current_flow = save_flow
-	b.fb.break_target = save_break
-	b.fb.continue_target = save_cont
-	b.fb.return_target = save_ret
-	b.fb.exception_target = save_exc
 	b.var_container = save_var
 	b.block_container = save_block
 	b.container_sym = save_cont_sym
@@ -2005,19 +2117,23 @@ _bind_class_element :: proc(b: ^File_Binder, elem: ast.Class_Element, parent_id:
 		b.var_container = el.id
 		b.block_container = el.id
 		b.container_sym = SYMBOL_ID_NONE
-		b.fb.current_flow = flow_create_start(&b.fb, el.id)
-		b.fb.break_target = FLOW_ID_NONE
-		b.fb.continue_target = FLOW_ID_NONE
-		b.fb.return_target = FLOW_ID_NONE
-		b.fb.exception_target = FLOW_ID_NONE
+		if !b.is_declaration_file {
+			b.fb.current_flow = flow_create_start(&b.fb, el.id)
+			b.fb.break_target = FLOW_ID_NONE
+			b.fb.continue_target = FLOW_ID_NONE
+			b.fb.return_target = FLOW_ID_NONE
+			b.fb.exception_target = FLOW_ID_NONE
+		}
 
 		_bind_stmt_list(b, el.body, el.id)
 
-		b.fb.current_flow = save_flow
-		b.fb.break_target = save_break
-		b.fb.continue_target = save_cont
-		b.fb.return_target = save_ret
-		b.fb.exception_target = save_exc
+		if !b.is_declaration_file {
+			b.fb.current_flow = save_flow
+			b.fb.break_target = save_break
+			b.fb.continue_target = save_cont
+			b.fb.return_target = save_ret
+			b.fb.exception_target = save_exc
+		}
 		b.var_container = save_var
 		b.block_container = save_block
 		b.container_sym = save_cont_sym
@@ -2990,6 +3106,10 @@ _bind_condition :: proc(
 	false_target: Flow_Id,
 	in_nullish_lhs: bool = false,
 ) {
+	if b.is_declaration_file {
+		_bind_expr(b, expr, parent_id)
+		return
+	}
 	if expr == nil {
 		flow_add_antecedent(&b.fb, true_target, flow_create_condition(&b.fb, {.True_Condition}, b.fb.current_flow, nil))
 		flow_add_antecedent(&b.fb, false_target, flow_create_condition(&b.fb, {.False_Condition}, b.fb.current_flow, nil))
@@ -3370,7 +3490,7 @@ _bind_expr :: proc(b: ^File_Binder, expr: ast.Expr, parent_id: syntax.Node_Id) {
 			_bind_type_arg_instantiation(b, e.type_arguments, e.id)
 			_bind_arguments(b, e.arguments, e.id)
 			_set_node_flow(b, e.id, b.fb.current_flow)
-			if is_array_mutation_call(e) {
+			if !b.is_declaration_file && is_array_mutation_call(e) {
 				b.fb.current_flow = flow_create_mutation(&b.fb, {.Array_Mutation}, b.fb.current_flow, e.id)
 			}
 		}
@@ -3387,7 +3507,7 @@ _bind_expr :: proc(b: ^File_Binder, expr: ast.Expr, parent_id: syntax.Node_Id) {
 			_record_node(b, e.id, e, parent_id)
 			_bind_simple_assign_target(b, e.argument, e.id)
 			_set_node_flow(b, e.id, b.fb.current_flow)
-			if is_narrowable_simple_target(e.argument) {
+			if !b.is_declaration_file && is_narrowable_simple_target(e.argument) {
 				b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, e.id)
 			}
 		}
@@ -3395,7 +3515,7 @@ _bind_expr :: proc(b: ^File_Binder, expr: ast.Expr, parent_id: syntax.Node_Id) {
 		if e != nil {
 			_record_node(b, e.id, e, parent_id)
 			_bind_expr(b, e.argument, e.id)
-			if e.op == .Delete {
+			if !b.is_declaration_file && e.op == .Delete {
 				if sm, is_sm := e.argument.(^ast.Static_Member_Expr); is_sm && sm != nil && is_narrowable_reference(sm) {
 					b.fb.current_flow = flow_create_mutation(&b.fb, {.Assignment}, b.fb.current_flow, sm.id)
 				} else if cm, is_cm := e.argument.(^ast.Computed_Member_Expr); is_cm && cm != nil && is_narrowable_reference(cm) {
@@ -3420,48 +3540,62 @@ _bind_expr :: proc(b: ^File_Binder, expr: ast.Expr, parent_id: syntax.Node_Id) {
 	case ^ast.Logical_Expr:
 		if e != nil {
 			_record_node(b, e.id, e, parent_id)
-			post_label := flow_create_branch_label(&b.fb)
-			save_flow := b.fb.current_flow
-			save_effects := b.fb.has_flow_effects
-			b.fb.has_flow_effects = false
-			_bind_logical_expr_branches(b, e, post_label, post_label)
-			if b.fb.has_flow_effects {
-				b.fb.current_flow = flow_finish_label(&b.fb, post_label)
+			if b.is_declaration_file {
+				_bind_expr(b, e.left, e.id)
+				_bind_expr(b, e.right, e.id)
 			} else {
-				b.fb.current_flow = save_flow
+				post_label := flow_create_branch_label(&b.fb)
+				save_flow := b.fb.current_flow
+				save_effects := b.fb.has_flow_effects
+				b.fb.has_flow_effects = false
+				_bind_logical_expr_branches(b, e, post_label, post_label)
+				if b.fb.has_flow_effects {
+					b.fb.current_flow = flow_finish_label(&b.fb, post_label)
+				} else {
+					b.fb.current_flow = save_flow
+				}
+				b.fb.has_flow_effects = b.fb.has_flow_effects || save_effects
 			}
-			b.fb.has_flow_effects = b.fb.has_flow_effects || save_effects
 		}
 	case ^ast.Conditional_Expr:
 		if e != nil {
 			_record_node(b, e.id, e, parent_id)
-			true_label := flow_create_branch_label(&b.fb)
-			false_label := flow_create_branch_label(&b.fb)
-			post_label := flow_create_branch_label(&b.fb)
-			save_flow := b.fb.current_flow
-			save_effects := b.fb.has_flow_effects
-			b.fb.has_flow_effects = false
-
-			_bind_condition(b, e.test, e.id, true_label, false_label)
-			b.fb.current_flow = flow_finish_label(&b.fb, true_label)
-			_bind_expr(b, e.consequent, e.id)
-			flow_add_antecedent(&b.fb, post_label, b.fb.current_flow)
-
-			b.fb.current_flow = flow_finish_label(&b.fb, false_label)
-			_bind_expr(b, e.alternate, e.id)
-			flow_add_antecedent(&b.fb, post_label, b.fb.current_flow)
-
-			if b.fb.has_flow_effects {
-				b.fb.current_flow = flow_finish_label(&b.fb, post_label)
+			if b.is_declaration_file {
+				_bind_expr(b, e.test, e.id)
+				_bind_expr(b, e.consequent, e.id)
+				_bind_expr(b, e.alternate, e.id)
 			} else {
-				b.fb.current_flow = save_flow
+				true_label := flow_create_branch_label(&b.fb)
+				false_label := flow_create_branch_label(&b.fb)
+				post_label := flow_create_branch_label(&b.fb)
+				save_flow := b.fb.current_flow
+				save_effects := b.fb.has_flow_effects
+				b.fb.has_flow_effects = false
+
+				_bind_condition(b, e.test, e.id, true_label, false_label)
+				b.fb.current_flow = flow_finish_label(&b.fb, true_label)
+				_bind_expr(b, e.consequent, e.id)
+				flow_add_antecedent(&b.fb, post_label, b.fb.current_flow)
+
+				b.fb.current_flow = flow_finish_label(&b.fb, false_label)
+				_bind_expr(b, e.alternate, e.id)
+				flow_add_antecedent(&b.fb, post_label, b.fb.current_flow)
+
+				if b.fb.has_flow_effects {
+					b.fb.current_flow = flow_finish_label(&b.fb, post_label)
+				} else {
+					b.fb.current_flow = save_flow
+				}
+				b.fb.has_flow_effects = b.fb.has_flow_effects || save_effects
 			}
-			b.fb.has_flow_effects = b.fb.has_flow_effects || save_effects
 		}
 	case ^ast.Assignment_Expr:
 		if e != nil {
 			_record_node(b, e.id, e, parent_id)
-			if syntax.assignment_op_is_logical(e.op) {
+			if b.is_declaration_file {
+				_bind_assign_target(b, e.left, e.id)
+				_bind_expr(b, e.right, e.id)
+			} else if syntax.assignment_op_is_logical(e.op) {
 				post_label := flow_create_branch_label(&b.fb)
 				save_flow := b.fb.current_flow
 				save_effects := b.fb.has_flow_effects
@@ -3718,7 +3852,7 @@ _bind_simple_assign_target :: proc(b: ^File_Binder, target: ast.Simple_Assign_Ta
 
 @(private = "file")
 _bind_assign_target_flow :: proc "contextless" (b: ^File_Binder, target: ast.Assign_Target) {
-	if target == nil {
+	if b.is_declaration_file || target == nil {
 		return
 	}
 	switch t in target {

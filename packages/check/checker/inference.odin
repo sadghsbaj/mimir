@@ -50,22 +50,126 @@ Inference_Info :: struct {
 }
 
 @(private = "file")
-Infer_Visit_Key :: struct {
-	source:        ct.Type_Id,
-	target:        ct.Type_Id,
-	contravariant: bool,
-}
+INFER_STACK_CAP :: 64
+
+@(private = "file")
+INFER_VISIT_INLINE_CAP :: 16
+INFER_VISIT_INLINE_MASK :: INFER_VISIT_INLINE_CAP - 1
 
 @(private = "file")
 Inference_State :: struct {
-	infos:           []Inference_Info,
-	priority:        u16,
-	contravariant:   bool,
-	bivariant:       bool,
-	top_level:       bool,
-	reject_self_ref: bool,
-	depth:           int,
-	visited:         [dynamic]Infer_Visit_Key,
+	infos:              []Inference_Info,
+	priority:           u16,
+	inference_priority: u16,
+	contravariant:      bool,
+	bivariant:          bool,
+	top_level:          bool,
+	reject_self_ref:    bool,
+	expanding_flags:    u8,
+	depth:              int,
+	stack_len:          int,
+	// Open-addressed visited table (packed key -> Inference_Priority), inline for small
+	// inferences and spilling to `c.heap_alloc` on growth (0 heap allocs in common case).
+	visit_count:        u32,
+	visit_mask:         u32,
+	visit_keys_heap:    []u64,
+	visit_prios_heap:   []u16,
+	visit_keys_inline:  [INFER_VISIT_INLINE_CAP]u64,
+	visit_prios_inline: [INFER_VISIT_INLINE_CAP]u16,
+	// Active recursion stacks for tsgo-exact `invokeOnce` expanding-flags guard.
+	source_stack:       [INFER_STACK_CAP]ct.Type_Id,
+	target_stack:       [INFER_STACK_CAP]ct.Type_Id,
+	source_key_stack:   [INFER_STACK_CAP]u64,
+	target_key_stack:   [INFER_STACK_CAP]u64,
+}
+
+@(private = "file", require_results)
+_pack_infer_visit_key :: #force_inline proc "contextless" (
+	source, target: ct.Type_Id,
+	contravariant: bool,
+) -> u64 {
+	return (u64(1 if contravariant else 0) << 63) | (u64(source & 0x7FFF_FFFF) << 32) | u64(target)
+}
+
+@(private = "file", require_results)
+_infer_visit_get :: proc "contextless" (state: ^Inference_State, key: u64) -> (u16, bool) {
+	keys := state.visit_keys_heap if state.visit_keys_heap != nil else state.visit_keys_inline[:]
+	prios := state.visit_prios_heap if state.visit_prios_heap != nil else state.visit_prios_inline[:]
+	mask := state.visit_mask
+	slot := u32((key * INFER_MEMO_FIB_HASH) >> 32) & mask
+	for {
+		k := keys[slot]
+		if k == 0 {
+			return 0, false
+		}
+		if k == key {
+			return prios[slot], true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file")
+_infer_visit_grow :: proc(state: ^Inference_State, alloc: mem.Allocator) {
+	old_keys := state.visit_keys_heap if state.visit_keys_heap != nil else state.visit_keys_inline[:]
+	old_prios := state.visit_prios_heap if state.visit_prios_heap != nil else state.visit_prios_inline[:]
+	new_cap := max(u32(len(old_keys)) * 2, u32(64))
+	new_keys, k_err := make([]u64, int(new_cap), alloc)
+	if k_err != nil {
+		return
+	}
+	new_prios, p_err := non_zero_make([]u16, int(new_cap), alloc)
+	if p_err != nil {
+		delete(new_keys, alloc)
+		return
+	}
+	new_mask := new_cap - 1
+	for k, i in old_keys {
+		if k == 0 {
+			continue
+		}
+		slot := u32((k * INFER_MEMO_FIB_HASH) >> 32) & new_mask
+		for new_keys[slot] != 0 {
+			slot = (slot + 1) & new_mask
+		}
+		new_keys[slot] = k
+		new_prios[slot] = old_prios[i]
+	}
+	if state.visit_keys_heap != nil {
+		delete(state.visit_keys_heap, alloc)
+	}
+	if state.visit_prios_heap != nil {
+		delete(state.visit_prios_heap, alloc)
+	}
+	state.visit_keys_heap = new_keys
+	state.visit_prios_heap = new_prios
+	state.visit_mask = new_mask
+}
+
+@(private = "file")
+_infer_visit_set :: proc(state: ^Inference_State, key: u64, prio: u16, alloc: mem.Allocator) {
+	cap_now := state.visit_mask + 1
+	if (state.visit_count + 1) * 4 >= cap_now * 3 {
+		_infer_visit_grow(state, alloc)
+	}
+	keys := state.visit_keys_heap if state.visit_keys_heap != nil else state.visit_keys_inline[:]
+	prios := state.visit_prios_heap if state.visit_prios_heap != nil else state.visit_prios_inline[:]
+	mask := state.visit_mask
+	slot := u32((key * INFER_MEMO_FIB_HASH) >> 32) & mask
+	for {
+		k := keys[slot]
+		if k == 0 {
+			keys[slot] = key
+			prios[slot] = prio
+			state.visit_count += 1
+			return
+		}
+		if k == key {
+			prios[slot] = prio
+			return
+		}
+		slot = (slot + 1) & mask
+	}
 }
 
 // =============================================================================
@@ -825,11 +929,21 @@ _infer_non_sensitive_subexprs :: proc(
 						if t_info := _find_inference_info(infos, t_param); t_info != nil && !t_info.is_fixed {
 							if partial_obj, p_ok := _build_non_sensitive_object_type(c, file_id, e, 0); p_ok {
 								if rev, rev_ok := _reverse_infer_homomorphic_mapped(c, partial_obj, data, t_param); rev_ok {
-									state := Inference_State{
-										infos     = infos,
-										priority  = u16(Inference_Priority.Homomorphic_Mapped_Type),
-										top_level = false,
-									}
+									state: Inference_State = ---
+									state.infos = infos
+									state.priority = u16(Inference_Priority.Homomorphic_Mapped_Type)
+									state.inference_priority = INFERENCE_PRIORITY_MAX
+									state.contravariant = false
+									state.bivariant = false
+									state.top_level = false
+									state.reject_self_ref = false
+									state.expanding_flags = 0
+									state.depth = 0
+									state.stack_len = 0
+									state.visit_count = 0
+									state.visit_mask = INFER_VISIT_INLINE_MASK
+									state.visit_keys_heap = nil
+									state.visit_prios_heap = nil
 									_record_candidate(c, &state, t_info, rev)
 									return
 								}
@@ -1341,18 +1455,31 @@ _infer_types_entry :: proc(
 	contravariant: bool,
 	reject_self_ref: bool = false,
 ) {
-	visited, _ := make([dynamic]Infer_Visit_Key, 0, 16, c.heap_alloc)
-	defer delete(visited)
-	state := Inference_State{
-		infos           = infos,
-		priority        = priority,
-		contravariant   = contravariant,
-		top_level       = true,
-		reject_self_ref = reject_self_ref,
-		visited         = visited,
+	state: Inference_State = ---
+	state.infos = infos
+	state.priority = priority
+	state.inference_priority = INFERENCE_PRIORITY_MAX
+	state.contravariant = contravariant
+	state.bivariant = false
+	state.top_level = true
+	state.reject_self_ref = reject_self_ref
+	state.expanding_flags = 0
+	state.depth = 0
+	state.stack_len = 0
+	state.visit_count = 0
+	state.visit_mask = INFER_VISIT_INLINE_MASK
+	state.visit_keys_heap = nil
+	state.visit_prios_heap = nil
+	state.visit_keys_inline = {}
+	defer {
+		if state.visit_keys_heap != nil {
+			delete(state.visit_keys_heap, c.heap_alloc)
+		}
+		if state.visit_prios_heap != nil {
+			delete(state.visit_prios_heap, c.heap_alloc)
+		}
 	}
 	_infer_from_types(c, &state, source, target)
-	visited = state.visited
 }
 
 @(private = "file", require_results)
@@ -1382,6 +1509,7 @@ _record_candidate :: proc(
 		return
 	}
 	p := state.priority
+	state.inference_priority = min(state.inference_priority, p)
 	if p > info.priority {
 		return
 	}
@@ -1462,16 +1590,56 @@ _infer_from_types :: proc(
 		return
 	}
 
-	// Cycle protection on `(source, target, contravariant)`.
-	vkey := Infer_Visit_Key{source = source, target = target, contravariant = state.contravariant}
-	for v in state.visited {
-		if v == vkey {
-			return
+	// Cycle & coinductive expansion protection mirroring tsgo `invokeOnce` (inference.go:335-368):
+	// O(1) open-addressed visited lookup storing `Inference_Priority`, plus bilateral
+	// `expanding_flags == 3` (`Both`) cutoff via `is_deeply_nested_type(..., 2)`.
+	vkey := _pack_infer_visit_key(source, target, state.contravariant)
+	if status, ok := _infer_visit_get(state, vkey); ok {
+		state.inference_priority = min(state.inference_priority, status)
+		return
+	}
+	_infer_visit_set(state, vkey, u16(Inference_Priority.Circular), c.heap_alloc)
+
+	save_inf_prio := state.inference_priority
+	state.inference_priority = INFERENCE_PRIORITY_MAX
+	save_expanding := state.expanding_flags
+
+	pushed := false
+	if state.stack_len < INFER_STACK_CAP {
+		idx := state.stack_len
+		state.source_stack[idx] = source
+		state.target_stack[idx] = target
+		state.source_key_stack[idx] = RELATER_KEY_UNSET
+		state.target_key_stack[idx] = RELATER_KEY_UNSET
+		state.stack_len = idx + 1
+		pushed = true
+		if state.stack_len >= 2 {
+			if (state.expanding_flags & 1) == 0 &&
+				is_deeply_nested_type(c, source, state.source_stack[:state.stack_len], 2, state.source_key_stack[:state.stack_len]) {
+				state.expanding_flags |= 1
+			}
+			if (state.expanding_flags & 2) == 0 &&
+				is_deeply_nested_type(c, target, state.target_stack[:state.stack_len], 2, state.target_key_stack[:state.stack_len]) {
+				state.expanding_flags |= 2
+			}
 		}
 	}
-	_, _ = append(&state.visited, vkey)
+
 	state.depth += 1
-	defer state.depth -= 1
+	defer {
+		state.depth -= 1
+		if pushed {
+			state.stack_len -= 1
+		}
+		state.expanding_flags = save_expanding
+		_infer_visit_set(state, vkey, state.inference_priority, c.heap_alloc)
+		state.inference_priority = min(state.inference_priority, save_inf_prio)
+	}
+
+	if state.expanding_flags == 3 {
+		state.inference_priority = u16(Inference_Priority.Circular)
+		return
+	}
 
 	sh := ct.store_header(&c.store, source)
 	th := ct.store_header(&c.store, target)
@@ -2374,6 +2542,92 @@ _infer_to_conditional_type :: proc(
 	state.priority = save_p
 }
 
+@(private = "file", require_results)
+_has_uninstantiated_base_decl :: proc(
+	c: ^Checker,
+	source: ct.Type_Id,
+	t_target: ct.Type_Id,
+	t_can: binder.Symbol_Id,
+) -> bool {
+	sh := ct.store_header(&c.store, source)
+	if sh == nil || sh.kind != .Object {
+		return false
+	}
+	start_decl := source
+	if .Reference in sh.object_flags {
+		if sobj := ct.store_object(&c.store, source); sobj != nil && sobj.target != ct.TYPE_NONE {
+			start_decl = sobj.target
+		} else {
+			return false
+		}
+	} else if sh.symbol == binder.SYMBOL_ID_NONE {
+		return false
+	}
+
+	queue: [16]ct.Type_Id = ---
+	q_head := 0
+	q_tail := 1
+	queue[0] = start_decl
+
+	for q_head < q_tail {
+		cur := queue[q_head]
+		q_head += 1
+
+		ch := ct.store_header(&c.store, cur)
+		if ch == nil || ch.kind != .Object {
+			continue
+		}
+		if (.Members_Resolved not_in ch.object_flags) && ch.symbol != binder.SYMBOL_ID_NONE {
+			ensure_object_members_resolved(c, cur)
+		}
+		bobj := ct.store_object(&c.store, cur)
+		if bobj == nil || len(bobj.base_types) == 0 {
+			continue
+		}
+		n_bases := len(bobj.base_types)
+		for bi in 0 ..< n_bases {
+			raw_b := ct.store_object(&c.store, cur).base_types[bi]
+			if raw_b == ct.TYPE_NONE {
+				continue
+			}
+			bh := ct.store_header(&c.store, raw_b)
+			if bh == nil || bh.kind != .Object {
+				continue
+			}
+			next_decl := raw_b
+			if (.Reference in bh.object_flags) {
+				if bo := ct.store_object(&c.store, raw_b); bo != nil && bo.target != ct.TYPE_NONE {
+					next_decl = bo.target
+				}
+			}
+			if next_decl == t_target && t_target != ct.TYPE_NONE {
+				return true
+			}
+			if t_can != binder.SYMBOL_ID_NONE {
+				nh := ct.store_header(&c.store, next_decl)
+				if nh != nil && nh.symbol != binder.SYMBOL_ID_NONE &&
+					binder.get_canonical_symbol(c.pb, nh.symbol) == t_can {
+					return true
+				}
+			}
+			if q_tail < len(queue) {
+				seen := false
+				for qi in 0 ..< q_tail {
+					if queue[qi] == next_decl {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					queue[q_tail] = next_decl
+					q_tail += 1
+				}
+			}
+		}
+	}
+	return false
+}
+
 @(private = "file")
 _infer_to_object :: proc(
 	c: ^Checker,
@@ -2391,50 +2645,165 @@ _infer_to_object :: proc(
 	state.top_level = false
 	defer state.top_level = save_top
 
-	// 1. Generic Type_Reference matching (`Foo<S...>` vs `Foo<T...>`) respecting empirical variance!
+	// 1. Generic Type_Reference matching (`Foo<S...>` vs `Foo<T...>`, including raw generic
+	//    class/interface shells `sobj.target == TYPE_NONE && sh.symbol == th.symbol` AND
+	//    base-class/interface inheritance chains) respecting empirical variance BEFORE
+	//    forcing `ensure_object_members_resolved` on large instantiated objects!
 	if source_kind == .Object && (.Reference in th.object_flags) {
 		sobj := ct.store_object(&c.store, source)
 		tobj := ct.store_object(&c.store, target)
-		if sobj != nil && tobj != nil && len(tobj.type_args) > 0 &&
-			len(sobj.type_args) == len(tobj.type_args) &&
-			((sobj.target != ct.TYPE_NONE && sobj.target == tobj.target) ||
-				(sh.symbol != binder.SYMBOL_ID_NONE && sh.symbol == th.symbol)) {
-			n := len(sobj.type_args)
-			s_stack: [8]ct.Type_Id = ---
-			t_stack: [8]ct.Type_Id = ---
-			s_args, s_heap := _stack_or_heap_copy(sobj.type_args, s_stack[:], c.heap_alloc)
-			t_args, t_heap := _stack_or_heap_copy(tobj.type_args, t_stack[:], c.heap_alloc)
-			if len(s_args) == n && len(t_args) == n {
-				target_sym := th.symbol
-				if tobj.target != ct.TYPE_NONE {
-					if base_h := ct.store_header(&c.store, tobj.target); base_h != nil && base_h.symbol != binder.SYMBOL_ID_NONE {
-						target_sym = base_h.symbol
+		if sobj != nil && tobj != nil && len(tobj.type_args) > 0 {
+			t_target := tobj.target
+			t_sym := th.symbol
+			if t_sym == binder.SYMBOL_ID_NONE && t_target != ct.TYPE_NONE {
+				if tth := ct.store_header(&c.store, t_target); tth != nil {
+					t_sym = tth.symbol
+				}
+			}
+			t_can := binder.get_canonical_symbol(c.pb, t_sym) if t_sym != binder.SYMBOL_ID_NONE else binder.SYMBOL_ID_NONE
+
+			s_sym := sh.symbol
+			if s_sym == binder.SYMBOL_ID_NONE && sobj.target != ct.TYPE_NONE {
+				if sth := ct.store_header(&c.store, sobj.target); sth != nil {
+					s_sym = sth.symbol
+				}
+			}
+			s_can := binder.get_canonical_symbol(c.pb, s_sym) if s_sym != binder.SYMBOL_ID_NONE else binder.SYMBOL_ID_NONE
+
+			same_decl := (sobj.target != ct.TYPE_NONE && sobj.target == t_target) ||
+				(sobj.target == ct.TYPE_NONE && t_target != ct.TYPE_NONE && source == t_target) ||
+				(s_can != binder.SYMBOL_ID_NONE && s_can == t_can)
+
+			s_raw_args := sobj.type_args
+			if len(s_raw_args) == 0 && sobj.target == ct.TYPE_NONE && len(sobj.type_params) > 0 {
+				s_raw_args = sobj.type_params
+			}
+
+			if same_decl && len(s_raw_args) == len(tobj.type_args) {
+				n := len(s_raw_args)
+				s_stack: [8]ct.Type_Id = ---
+				t_stack: [8]ct.Type_Id = ---
+				s_args, s_heap := _stack_or_heap_copy(s_raw_args, s_stack[:], c.heap_alloc)
+				t_args, t_heap := _stack_or_heap_copy(tobj.type_args, t_stack[:], c.heap_alloc)
+				if len(s_args) == n && len(t_args) == n {
+					variances := get_type_param_variances(c, t_sym)
+					for i in 0 ..< n {
+						save_c := state.contravariant
+						save_b := state.bivariant
+						if i < len(variances) {
+							base_v := variances[i] & VARIANCE_MASK_BASE
+							if base_v == {.Contravariant} {
+								state.contravariant = !state.contravariant
+							} else if base_v == {} {
+								state.bivariant = true
+							}
+						}
+						_infer_from_types(c, state, s_args[i], t_args[i])
+						state.contravariant = save_c
+						state.bivariant = save_b
 					}
 				}
-				variances := get_type_param_variances(c, target_sym)
-				for i in 0 ..< n {
-					save_c := state.contravariant
-					save_b := state.bivariant
-					if i < len(variances) {
-						base_v := variances[i] & VARIANCE_MASK_BASE
-						if base_v == {.Contravariant} {
-							state.contravariant = !state.contravariant
-						} else if base_v == {} {
-							state.bivariant = true
+				if s_heap {
+					delete(s_args, c.heap_alloc)
+				}
+				if t_heap {
+					delete(t_args, c.heap_alloc)
+				}
+				return
+			}
+
+			// Walk `source`'s `base_types` inheritance chain ONLY when `target`'s declaration
+			// is actually reachable in `source`'s uninstantiated base hierarchy (zero-alloc
+			// pre-check prevents instantiating unrelated base chains on every mismatched call!).
+			if !same_decl && (t_target != ct.TYPE_NONE || t_can != binder.SYMBOL_ID_NONE) &&
+				_has_uninstantiated_base_decl(c, source, t_target, t_can) {
+				queue: [16]ct.Type_Id = ---
+				q_head := 0
+				q_tail := 1
+				queue[0] = source
+
+				for q_head < q_tail {
+					cur := queue[q_head]
+					q_head += 1
+
+					ch := ct.store_header(&c.store, cur)
+					if ch == nil || ch.kind != .Object {
+						continue
+					}
+					base_owner := cur
+					ref_mapper := ct.MAPPER_ID_NONE
+					if .Reference in ch.object_flags {
+						if cobj := ct.store_object(&c.store, cur); cobj != nil && cobj.target != ct.TYPE_NONE {
+							base_owner = cobj.target
+							ensure_object_members_resolved(c, base_owner)
+							ref_mapper = _build_base_ref_mapper(c, cur, base_owner)
+						} else {
+							continue
+						}
+					} else if ch.symbol != binder.SYMBOL_ID_NONE {
+						ensure_object_members_resolved(c, base_owner)
+					} else {
+						continue
+					}
+
+					bobj := ct.store_object(&c.store, base_owner)
+					if bobj == nil || len(bobj.base_types) == 0 {
+						continue
+					}
+					n_bases := len(bobj.base_types)
+					for bi in 0 ..< n_bases {
+						raw_b := ct.store_object(&c.store, base_owner).base_types[bi]
+						if raw_b == ct.TYPE_NONE || raw_b == cur {
+							continue
+						}
+						inst_b := instantiate_type(c, raw_b, ref_mapper) if ref_mapper != ct.MAPPER_ID_NONE else raw_b
+						if inst_b == ct.TYPE_NONE || inst_b == source {
+							continue
+						}
+						bh := ct.store_header(&c.store, inst_b)
+						if bh == nil || bh.kind != .Object {
+							continue
+						}
+						ib_obj := ct.store_object(&c.store, inst_b)
+						if ib_obj == nil {
+							continue
+						}
+						ib_sym := bh.symbol
+						if ib_sym == binder.SYMBOL_ID_NONE && ib_obj.target != ct.TYPE_NONE {
+							if ibth := ct.store_header(&c.store, ib_obj.target); ibth != nil {
+								ib_sym = ibth.symbol
+							}
+						}
+						ib_can := binder.get_canonical_symbol(c.pb, ib_sym) if ib_sym != binder.SYMBOL_ID_NONE else binder.SYMBOL_ID_NONE
+						base_matches := (ib_obj.target != ct.TYPE_NONE && ib_obj.target == t_target) ||
+							(ib_obj.target == ct.TYPE_NONE && t_target != ct.TYPE_NONE && inst_b == t_target) ||
+							(ib_can != binder.SYMBOL_ID_NONE && ib_can == t_can)
+						if base_matches {
+							b_raw_args := ib_obj.type_args
+							if len(b_raw_args) == 0 && ib_obj.target == ct.TYPE_NONE && len(ib_obj.type_params) > 0 {
+								b_raw_args = ib_obj.type_params
+							}
+							if len(b_raw_args) == len(ct.store_object(&c.store, target).type_args) {
+								_infer_from_types(c, state, inst_b, target)
+								return
+							}
+						}
+						if q_tail < len(queue) {
+							seen := false
+							for qi in 0 ..< q_tail {
+								if queue[qi] == inst_b {
+									seen = true
+									break
+								}
+							}
+							if !seen {
+								queue[q_tail] = inst_b
+								q_tail += 1
+							}
 						}
 					}
-					_infer_from_types(c, state, s_args[i], t_args[i])
-					state.contravariant = save_c
-					state.bivariant = save_b
 				}
 			}
-			if s_heap {
-				delete(s_args, c.heap_alloc)
-			}
-			if t_heap {
-				delete(t_args, c.heap_alloc)
-			}
-			return
 		}
 	}
 

@@ -41,11 +41,15 @@ Mismatch_Info :: struct {
 }
 
 MAX_RELATE_CALL_DEPTH :: 128
+RELATER_KEY_STACK_CAP :: 256
+RELATER_KEY_UNSET     :: ~u64(0)
 
 // Reusable coinductive relater state stored on `Checker` (zero per-call heap allocations).
 Relater_State :: struct {
 	source_stack:    [dynamic]ct.Type_Id,
 	target_stack:    [dynamic]ct.Type_Id,
+	source_keys:     [RELATER_KEY_STACK_CAP]u64, // cached `_recursion_identity_key` parallel to `source_stack`
+	target_keys:     [RELATER_KEY_STACK_CAP]u64, // cached `_recursion_identity_key` parallel to `target_stack`
 	maybe_keys:      [dynamic]Relater_Key,
 	active_deferred: [dynamic]u64, // packed `(u64(source) << 32) | u64(target)` for deferred/non-object cycles
 	prop_path_stack: [16]str.Atom,
@@ -92,6 +96,35 @@ _pack_relater_pair :: #force_inline proc "contextless" (source, target: ct.Type_
 @(private = "file", require_results)
 _is_relater_root :: #force_inline proc "contextless" (r: ^Relater_State) -> bool {
 	return len(r.source_stack) == 0 && len(r.active_deferred) == 0
+}
+
+@(private = "file")
+_relater_push_pair :: #force_inline proc(c: ^Checker, source, target: ct.Type_Id) {
+	idx := len(c.relater.source_stack)
+	_, _ = append(&c.relater.source_stack, source)
+	_, _ = append(&c.relater.target_stack, target)
+	if idx < RELATER_KEY_STACK_CAP {
+		c.relater.source_keys[idx] = RELATER_KEY_UNSET
+		c.relater.target_keys[idx] = RELATER_KEY_UNSET
+	}
+}
+
+@(private = "file")
+_relater_pop_pair :: #force_inline proc(c: ^Checker) {
+	_ = pop(&c.relater.source_stack)
+	_ = pop(&c.relater.target_stack)
+}
+
+@(private = "file", require_results)
+_relater_source_keys :: #force_inline proc "contextless" (r: ^Relater_State) -> []u64 {
+	n := min(len(r.source_stack), RELATER_KEY_STACK_CAP)
+	return r.source_keys[:n]
+}
+
+@(private = "file", require_results)
+_relater_target_keys :: #force_inline proc "contextless" (r: ^Relater_State) -> []u64 {
+	n := min(len(r.target_stack), RELATER_KEY_STACK_CAP)
+	return r.target_keys[:n]
 }
 
 @(private = "file", require_results)
@@ -770,10 +803,6 @@ _relate_types :: proc(
 	}
 
 	// Hard complexity, budget & depth guards.
-	if !_bump_instantiation_budget(c) {
-		c.relater.had_unreliable_cutoff = true
-		return .Maybe
-	}
 	c.relater.relation_count += 1
 	if c.relater.relation_count > c.relater.budget_limit {
 		_emit_complexity_limit_once(c, sp.SPAN_EMPTY, "relation_budget_limit")
@@ -1306,11 +1335,9 @@ _relate_objects :: proc(
 				return .Maybe
 			}
 			is_root := _is_relater_root(&c.relater)
-			_, _ = append(&c.relater.source_stack, source)
-			_, _ = append(&c.relater.target_stack, target)
+			_relater_push_pair(c, source, target)
 			arr_res := _relate_types(c, s_arr_elem, t_arr_elem, kind, false)
-			_ = pop(&c.relater.source_stack)
-			_ = pop(&c.relater.target_stack)
+			_relater_pop_pair(c)
 			unreliable := c.relater.had_unreliable_cutoff
 			was_maybe := arr_res == .Maybe
 			if is_root {
@@ -1352,10 +1379,10 @@ _relate_objects :: proc(
 	save_expanding := c.relater.expanding_flags
 	nest_limit :: 2
 	if len(c.relater.source_stack) >= nest_limit {
-		if (c.relater.expanding_flags & 1) == 0 && is_deeply_nested_type(c, source, c.relater.source_stack[:], nest_limit) {
+		if (c.relater.expanding_flags & 1) == 0 && is_deeply_nested_type(c, source, c.relater.source_stack[:], nest_limit, _relater_source_keys(&c.relater)) {
 			c.relater.expanding_flags |= 1
 		}
-		if (c.relater.expanding_flags & 2) == 0 && is_deeply_nested_type(c, target, c.relater.target_stack[:], nest_limit) {
+		if (c.relater.expanding_flags & 2) == 0 && is_deeply_nested_type(c, target, c.relater.target_stack[:], nest_limit, _relater_target_keys(&c.relater)) {
 			c.relater.expanding_flags |= 2
 		}
 	}
@@ -1405,11 +1432,9 @@ _relate_objects :: proc(
 				}
 				if can_var {
 					is_root := _is_relater_root(&c.relater)
-					_, _ = append(&c.relater.source_stack, source)
-					_, _ = append(&c.relater.target_stack, target)
+					_relater_push_pair(c, source, target)
 					var_res, decided := _relate_same_target_via_variance(c, s_vargs, t_vargs, var_target, kind)
-					_ = pop(&c.relater.source_stack)
-					_ = pop(&c.relater.target_stack)
+					_relater_pop_pair(c)
 					if decided {
 						unreliable := c.relater.had_unreliable_cutoff
 						was_maybe := var_res == .Maybe
@@ -1549,12 +1574,8 @@ _relate_objects :: proc(
 
 	// Push active coinductive pair onto stack.
 	is_root := _is_relater_root(&c.relater)
-	_, _ = append(&c.relater.source_stack, source)
-	_, _ = append(&c.relater.target_stack, target)
-	defer {
-		_ = pop(&c.relater.source_stack)
-		_ = pop(&c.relater.target_stack)
-	}
+	_relater_push_pair(c, source, target)
+	defer _relater_pop_pair(c)
 
 	result := _relate_object_members(c, source, target, kind, check_excess, s_owner, s_lazy, t_owner, t_lazy)
 
@@ -2288,11 +2309,9 @@ _relate_tuples :: proc(
 		return .Maybe
 	}
 	is_root := _is_relater_root(&c.relater)
-	_, _ = append(&c.relater.source_stack, source)
-	_, _ = append(&c.relater.target_stack, target)
+	_relater_push_pair(c, source, target)
 	res := _relate_tuples_body(c, source, target, kind)
-	_ = pop(&c.relater.source_stack)
-	_ = pop(&c.relater.target_stack)
+	_relater_pop_pair(c)
 	if res == .Maybe {
 		if is_root {
 			_promote_maybe_keys_at_root(c, tup_cache, source, target, 0, kind)
@@ -2682,8 +2701,7 @@ _relate_tuple_to_object :: proc(
 			return .Maybe
 		}
 		is_root := _is_relater_root(&c.relater)
-		_, _ = append(&c.relater.source_stack, source)
-		_, _ = append(&c.relater.target_stack, target)
+		_relater_push_pair(c, source, target)
 		result := ct.Ternary.True
 		for i in 0 ..< n {
 			tup_now := ct.store_tuple(&c.store, source)
@@ -2701,8 +2719,7 @@ _relate_tuple_to_object :: proc(
 			}
 			result = ct.ternary_and(result, r)
 		}
-		_ = pop(&c.relater.source_stack)
-		_ = pop(&c.relater.target_stack)
+		_relater_pop_pair(c)
 		if is_root {
 			clear(&c.relater.maybe_keys)
 			c.relater.had_unreliable_cutoff = false
@@ -2826,12 +2843,8 @@ _relate_intersection_source_to_object :: proc(
 		return .Maybe
 	}
 	is_root := _is_relater_root(&c.relater)
-	_, _ = append(&c.relater.source_stack, source)
-	_, _ = append(&c.relater.target_stack, target)
-	defer {
-		_ = pop(&c.relater.source_stack)
-		_ = pop(&c.relater.target_stack)
-	}
+	_relater_push_pair(c, source, target)
+	defer _relater_pop_pair(c)
 
 	// Copy member list because recursive calls may reallocate store slices.
 	m_stack: [16]ct.Type_Id = ---
@@ -3071,10 +3084,10 @@ _relate_type_level :: proc(
 
 		save_expanding := c.relater.expanding_flags
 		if len(c.relater.source_stack) >= 3 {
-			if (c.relater.expanding_flags & 1) == 0 && is_deeply_nested_type(c, source, c.relater.source_stack[:], 3) {
+			if (c.relater.expanding_flags & 1) == 0 && is_deeply_nested_type(c, source, c.relater.source_stack[:], 3, _relater_source_keys(&c.relater)) {
 				c.relater.expanding_flags |= 1
 			}
-			if (c.relater.expanding_flags & 2) == 0 && is_deeply_nested_type(c, target, c.relater.target_stack[:], 3) {
+			if (c.relater.expanding_flags & 2) == 0 && is_deeply_nested_type(c, target, c.relater.target_stack[:], 3, _relater_target_keys(&c.relater)) {
 				c.relater.expanding_flags |= 2
 			}
 		}
@@ -3087,11 +3100,9 @@ _relate_type_level :: proc(
 
 		is_root := _is_relater_root(&c.relater)
 		_, _ = append(&c.relater.active_deferred, key)
-		_, _ = append(&c.relater.source_stack, source)
-		_, _ = append(&c.relater.target_stack, target)
+		_relater_push_pair(c, source, target)
 		res := _relate_type_level_deferred(c, source, target, sk, tk, kind)
-		_ = pop(&c.relater.target_stack)
-		_ = pop(&c.relater.source_stack)
+		_relater_pop_pair(c)
 		_ = pop(&c.relater.active_deferred)
 
 		if res == .Maybe {
@@ -3169,6 +3180,19 @@ _relate_type_level_deferred :: proc(
 	}
 
 	// 5. Conditional types: try evaluating, structural deferred comparison, or base constraint (`true | false`)!
+	// Exact tsgo unilateral conditional cutoff (relater.go:3575, 3756): if we reach 10 levels of nesting
+	// for the same conditional type on either source or target, assume it is an infinitely expanding
+	// recursive conditional type and bail out with `.Maybe`.
+	if sk == .Conditional && is_deeply_nested_type(c, source, c.relater.source_stack[:], 10, _relater_source_keys(&c.relater)) {
+		c.relater.had_unreliable_cutoff = true
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+		return .Maybe
+	}
+	if tk == .Conditional && is_deeply_nested_type(c, target, c.relater.target_stack[:], 10, _relater_target_keys(&c.relater)) {
+		c.relater.had_unreliable_cutoff = true
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+		return .Maybe
+	}
 	if sk == .Conditional && tk == .Conditional {
 		s_res := eval_conditional_type(c, source)
 		t_res := eval_conditional_type(c, target)
@@ -4165,6 +4189,7 @@ is_deeply_nested_type :: proc(
 	t: ct.Type_Id,
 	stack: []ct.Type_Id,
 	depth_limit: int = 3,
+	keys: []u64 = nil,
 ) -> bool {
 	if c == nil || len(stack) < depth_limit || t == ct.TYPE_NONE {
 		return false
@@ -4173,7 +4198,7 @@ is_deeply_nested_type :: proc(
 	if ct.store_kind(&c.store, target) == .Intersection {
 		if inter := ct.store_intersection(&c.store, target); inter != nil {
 			for m in inter.types {
-				if is_deeply_nested_type(c, m, stack, depth_limit) {
+				if is_deeply_nested_type(c, m, stack, depth_limit, keys) {
 					return true
 				}
 			}
@@ -4186,9 +4211,20 @@ is_deeply_nested_type :: proc(
 	}
 	count := 0
 	last_id := ct.TYPE_NONE
-	for st in stack {
-		st_target := _recursion_identity_target(c, st)
-		if st_key, ok := _recursion_identity_key(c, st_target); ok && st_key == id_key {
+	keys_n := len(keys)
+	for st, i in stack {
+		st_key: u64
+		if i < keys_n {
+			st_key = keys[i]
+			if st_key == RELATER_KEY_UNSET {
+				st_key, _ = _recursion_identity_key(c, _recursion_identity_target(c, st))
+				keys[i] = st_key
+			}
+		} else {
+			st_target := _recursion_identity_target(c, st)
+			st_key, _ = _recursion_identity_key(c, st_target)
+		}
+		if st_key == id_key {
 			if st >= last_id {
 				count += 1
 				if count >= depth_limit {
@@ -4206,7 +4242,17 @@ is_deeply_nested_type :: proc(
 	if th := ct.store_header(&c.store, target); th != nil && th.kind == .Object && (.Reference in th.object_flags) {
 		inc_refs := 0
 		last_ref := ct.TYPE_NONE
-		for st in stack {
+		for st, i in stack {
+			if i < keys_n {
+				st_key := keys[i]
+				if st_key == RELATER_KEY_UNSET {
+					st_key, _ = _recursion_identity_key(c, _recursion_identity_target(c, st))
+					keys[i] = st_key
+				}
+				if (st_key >> 56) != 1 {
+					continue
+				}
+			}
 			st_t := _recursion_identity_target(c, st)
 			if sth := ct.store_header(&c.store, st_t); sth != nil && sth.kind == .Object &&
 				((.Reference in sth.object_flags) || sth.symbol != binder.SYMBOL_ID_NONE) {
@@ -4323,7 +4369,7 @@ _can_use_variance_fast_path :: proc(c: ^Checker, target_type: ct.Type_Id) -> (ca
 	return stack_len < 2, false
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _build_base_ref_mapper :: proc(c: ^Checker, ref_id, target_id: ct.Type_Id) -> ct.Mapper_Id {
 	obj := ct.store_object(&c.store, ref_id)
 	if obj == nil {
@@ -4842,11 +4888,9 @@ _try_relate_via_base_type :: proc(
 					is_root := _is_relater_root(&c.relater)
 					saved_maybe := len(c.relater.maybe_keys)
 					saved_unreliable := c.relater.had_unreliable_cutoff
-					_, _ = append(&c.relater.source_stack, source)
-					_, _ = append(&c.relater.target_stack, target)
+					_relater_push_pair(c, source, target)
 					r := _relate_types(c, inst_b, target, kind, false)
-					_ = pop(&c.relater.source_stack)
-					_ = pop(&c.relater.target_stack)
+					_relater_pop_pair(c)
 					if r != .False {
 						unreliable := c.relater.had_unreliable_cutoff
 						was_maybe := r == .Maybe
@@ -4891,7 +4935,7 @@ _try_relate_via_base_type :: proc(
 	return .Unknown, false, false
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _recursion_identity_target :: proc "contextless" (c: ^Checker, t_in: ct.Type_Id) -> ct.Type_Id {
 	t := t_in
 	for _ in 0 ..< 8 {
@@ -4918,7 +4962,7 @@ _recursion_identity_target :: proc "contextless" (c: ^Checker, t_in: ct.Type_Id)
 
 // Canonical identity key for recursion detection: distinguishes generic instantiations
 // originating from the same generic interface/class/mapped/conditional declaration.
-@(private = "file", require_results)
+@(private = "package", require_results)
 _recursion_identity_key :: proc "contextless" (c: ^Checker, t: ct.Type_Id) -> (u64, bool) {
 	h := ct.store_header(&c.store, t)
 	if h == nil {

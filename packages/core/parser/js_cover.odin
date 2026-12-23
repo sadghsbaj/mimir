@@ -28,6 +28,11 @@ _clear_cover_parenthesized_if_outer :: #force_inline proc "contextless" (p: ^Par
 }
 
 @(private = "file", require_results)
+_cover_list_hit_error :: #force_inline proc "contextless" (p: ^Parser, cp: Parser_Checkpoint) -> bool {
+	return has_fatal_error(p) || (p.bag != nil && len(p.bag.items) > cp.lex_cp.diag_len)
+}
+
+@(private = "file", require_results)
 _finish_paren_single_expr :: #force_inline proc "contextless" (
 	p: ^Parser,
 	start: u32,
@@ -297,10 +302,10 @@ parse_cover_paren_or_arrow :: #force_no_inline proc "contextless" (p: ^Parser, p
 						ts_cp = checkpoint(p)
 						have_ts_cp = true
 					}
-					has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p)
+					has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p, have_ts_cp)
 					ctx_restore(p, prev_ctx)
 
-					if have_ts_cp && (!at(p, .R_Paren) || has_fatal_error(p)) {
+					if have_ts_cp && (!at(p, .R_Paren) || _cover_list_hit_error(p, ts_cp)) {
 						if !state_is_not_parenthesized_arrow(&p.state, start) {
 							cover_scratch_truncate(&p.state.cover_elements, base)
 							p.state.cover_depth -= 1
@@ -358,12 +363,12 @@ parse_cover_paren_or_arrow :: #force_no_inline proc "contextless" (p: ^Parser, p
 
 		p.state.cover_depth += 1
 		prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
-		has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p)
+		has_trailing_comma, trailing_comma_span, has_spread = _parse_cover_list(p, have_ts_cp)
 		ctx_restore(p, prev_ctx)
 
 		// In TypeScript, if cover parsing hit a parameter-only construct (`({x}: T)`, `(...a: T[])`, `(this: T)`),
 		// rewind and try parsing as a typed arrow function.
-		if have_ts_cp && (!at(p, .R_Paren) || has_fatal_error(p)) {
+		if have_ts_cp && (!at(p, .R_Paren) || _cover_list_hit_error(p, ts_cp)) {
 			if !state_is_not_parenthesized_arrow(&p.state, start) {
 				cover_scratch_truncate(&p.state.cover_elements, base)
 				p.state.cover_depth -= 1
@@ -602,10 +607,10 @@ parse_cover_async_call_or_arrow :: #force_no_inline proc "contextless" (
 	p.state.cover_depth += 1
 
 	prev_ctx := ctx_with(p, {.In}, {.Decorator, .Disallow_Arrow_Return_Type, .Disallow_As_Expr})
-	has_trailing_comma, trailing_comma_span, _ := _parse_cover_list(p)
+	has_trailing_comma, trailing_comma_span, _ := _parse_cover_list(p, ts)
 	ctx_restore(p, prev_ctx)
 
-	if ts && (!at(p, .R_Paren) || has_fatal_error(p)) {
+	if ts && (!at(p, .R_Paren) || _cover_list_hit_error(p, cp)) {
 		if !state_is_not_parenthesized_arrow(&p.state, start) {
 			cover_scratch_truncate(&p.state.cover_elements, base)
 			p.state.cover_depth -= 1
@@ -1200,7 +1205,14 @@ _is_cover_param_list :: proc "contextless" (p: ^Parser, elems: []Cover_Element) 
 }
 
 @(private = "file", require_results)
-_parse_cover_list :: proc "contextless" (p: ^Parser) -> (has_trailing_comma: bool, trailing_comma_span: sp.Span, has_spread: bool) {
+_parse_cover_list :: proc "contextless" (
+	p: ^Parser,
+	stop_on_ts_param := false,
+) -> (
+	has_trailing_comma: bool,
+	trailing_comma_span: sp.Span,
+	has_spread: bool,
+) {
 	trailing_comma_span = sp.SPAN_NONE
 
 	for !at(p, .R_Paren) && !at(p, .Eof) && !at(p, .Host_Stop) && !has_fatal_error(p) {
@@ -1220,7 +1232,7 @@ _parse_cover_list :: proc "contextless" (p: ^Parser) -> (has_trailing_comma: boo
 				},
 			)
 		} else {
-			elem := _parse_cover_element(p)
+			elem := _parse_cover_element(p, stop_on_ts_param)
 			cover_scratch_push(p, elem)
 		}
 
@@ -1241,7 +1253,7 @@ _parse_cover_list :: proc "contextless" (p: ^Parser) -> (has_trailing_comma: boo
 }
 
 @(private = "file", require_results)
-_parse_cover_element :: proc "contextless" (p: ^Parser) -> Cover_Element {
+_parse_cover_element :: proc "contextless" (p: ^Parser, stop_on_ts_param := false) -> Cover_Element {
 	// Zero-lookahead fast path for identifiers: consume once and dispatch on the actual next token.
 	tok := p.cur_tok
 	if tok.kind == .Ident ||
@@ -1262,6 +1274,29 @@ _parse_cover_element :: proc "contextless" (p: ^Parser) -> Cover_Element {
 				ident_span    = ident_span,
 				ident_name    = name,
 				ident_escaped = escaped,
+			}
+		case .Colon:
+			if stop_on_ts_param {
+				return Cover_Element{
+					kind          = .Ident,
+					span          = ident_span,
+					ident_span    = ident_span,
+					ident_name    = name,
+					ident_escaped = escaped,
+				}
+			}
+		case .Question:
+			if stop_on_ts_param {
+				after_q := peek_token(p).kind
+				if after_q == .Colon || after_q == .Comma || after_q == .R_Paren || after_q == .Eq {
+					return Cover_Element{
+						kind          = .Ident,
+						span          = ident_span,
+						ident_span    = ident_span,
+						ident_name    = name,
+						ident_escaped = escaped,
+					}
+				}
 			}
 		case .Eq:
 			bump_any(p) // consume `=`

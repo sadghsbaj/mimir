@@ -104,6 +104,18 @@ Alias_Inst_Cache :: struct {
 	alloc:   mem.Allocator,
 }
 
+MENTIONS_CACHE_SIZE :: 1024
+MENTIONS_CACHE_MASK :: MENTIONS_CACHE_SIZE - 1
+
+Mentions_Param_Entry :: struct {
+	type_id:    ct.Type_Id, // TYPE_NONE == empty slot
+	params:     [4]ct.Type_Id,
+	params_len: u8,         // 1..4
+	result:     u8,         // 0 = false, 1 = true
+	_pad:       [2]u8,
+}
+#assert(size_of(Mentions_Param_Entry) == 24 && align_of(Mentions_Param_Entry) == 4)
+
 // Per-program / per-worker TypeScript type checker owning its private arena,
 // canonical Type_Store, relation caches, and flat Node_Id / Symbol_Id type caches.
 // Treats `prog` and `pb` as strictly read-only.
@@ -125,6 +137,8 @@ Checker :: struct {
 	inst_memo:        Inst_Memo_Cache,
 	alias_inst_cache: Alias_Inst_Cache,
 	variance_cache:   Variance_Cache,
+	mentions_cache:   []Mentions_Param_Entry, // lazily allocated direct-mapped cache (heap_alloc)
+	template_str_buf: [dynamic]u8,            // reusable re-entrant scratch buffer for template literals (heap_alloc)
 
 	prog:  ^program.Program,
 	pb:    ^binder.Program_Binder,
@@ -370,6 +384,7 @@ checker_init :: proc(
 	c.pending_deferred_types, _ = make([dynamic]Pending_Deferred_Type, 0, 8, allocator)
 	c.instantiating_objects, _ = make([dynamic]Instantiating_Object_Entry, 0, 8, allocator)
 	c.active_alias_insts, _ = make([dynamic]Active_Alias_Inst, 0, 8, allocator)
+	c.template_str_buf, _ = make([dynamic]u8, 0, 0, allocator)
 
 	// Pre-intern well-known atoms on checker interner.
 	c.atom_length = intern_str(c, "length")
@@ -430,6 +445,10 @@ checker_destroy :: proc(c: ^Checker) {
 	_flow_memo_destroy(&c.flow_memo)
 	_flow_state_destroy(&c.flow_state)
 	_relater_state_destroy(&c.relater)
+	if c.mentions_cache != nil {
+		delete(c.mentions_cache, c.heap_alloc)
+	}
+	delete(c.template_str_buf)
 	delete(c.resolution_stack)
 	delete(c.pending_heritage_merges)
 	delete(c.pending_constraint_checks)

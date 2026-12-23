@@ -567,3 +567,148 @@ test_ts_modifiers_before_literal_property_names :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_ts_arrow_cover_optional_and_annotated_non_first_params :: proc(t: ^testing.T) {
+	valid_cases := [?]struct {
+		name:        string,
+		src:         string,
+		param_count: int,
+		opt_mask:    u32,
+	}{
+		{"opt_second", `const f = (a, b?) => 1;`, 2, 0b10},
+		{"opt_typed_second", `const f = (a, b?: number) => b;`, 2, 0b10},
+		{"opt_second_and_third", `const f = (a, b?, c?: string) => {};`, 3, 0b110},
+		{"typed_first_opt_rest", `const f = (a: string, b?, c?: boolean) => {};`, 3, 0b110},
+		{"default_then_opt", `const f = (a, b = 1, c?: number) => b;`, 3, 0b100},
+		{"first_default_then_opt", `const f = (a = 1, b?: string) => a;`, 2, 0b10},
+		{"destr_obj_then_opt", `const f = ({ x }, y?: string) => x;`, 2, 0b10},
+		{"destr_obj_default_then_opt", `const f = ({ x = 1 }, y?: string) => x;`, 2, 0b10},
+		{"destr_arr_then_opt", `const f = ([x], y?) => x;`, 2, 0b10},
+		{"opt_destr_second", `const f = (a, { x }?: { x: number }) => a;`, 2, 0b10},
+		{"opt_destr_first", `const f = ({ x }?: { x: number }) => x;`, 1, 0b1},
+		{"opt_arr_second", `const f = (a, [x]?: number[]) => a;`, 2, 0b10},
+		{"async_opt_second", `const f = async (a, b?: string) => a;`, 2, 0b10},
+		{"async_opt_untyped_second", `const f = async (a, b?) => a;`, 2, 0b10},
+		{"async_destr_then_opt", `const f = async ({ x }, y?: number) => x;`, 2, 0b10},
+		{"opt_with_union_type", `const f = (a, b?: string | number) => b;`, 2, 0b10},
+		{"opt_with_ret_type", `const f = (a, b?: number): number => 1;`, 2, 0b10},
+		{"opt_with_trailing_comma", `const f = (a, b?: number,) => b;`, 2, 0b10},
+		{"opt_with_rest", `const f = (a, b?, ...rest: string[]) => rest;`, 2, 0b10},
+		{"nested_opt_arrow", `const f = (a, b?: (x, y?: string) => void) => b;`, 2, 0b10},
+		{"contextual_kw_first_opt_second", `const f = (type, b?: number) => b;`, 2, 0b10},
+	}
+
+	modes := [2]Recovery_Mode{.Fail_Fast, .Sync_Statements}
+	for mode in modes {
+		for tc in valid_cases {
+			a: arena.Arena
+			testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+			defer arena.destroy(&a)
+
+			bag: diag.Diag_Bag
+			testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), runtime.Allocator_Error.None)
+
+			opts := Parse_Options{recovery_mode = mode}
+			res, sf := _parse_ts(t, &a, &bag, tc.src, source.descriptor_ts(.Module), tc.name, opts)
+			if len(bag.items) > 0 {
+				d := bag.items[0]
+				testing.expectf(
+					t,
+					!res.has_errors,
+					"[%s mode=%v] expected 0 errors, got %d: code=%v tag=%s found=%q",
+					tc.name,
+					mode,
+					len(bag.items),
+					d.code,
+					d.tag,
+					d.found,
+				)
+			} else {
+				testing.expectf(t, !res.has_errors, "[%s mode=%v] expected 0 errors", tc.name, mode)
+			}
+			testing.expect(t, !res.has_fatal_error, "no fatal error expected")
+			verify_ast_invariants(t, res.program, &sf, tc.name, arena.allocator(&a))
+
+			testing.expect_value(t, len(res.program.body), 1)
+			vd, vd_ok := res.program.body[0].(^ast.Variable_Declaration)
+			testing.expectf(t, vd_ok && vd != nil && len(vd.declarations) == 1, "[%s] expected Variable_Declaration", tc.name)
+			if vd_ok && vd != nil && len(vd.declarations) == 1 {
+				arrow, ar_ok := vd.declarations[0].init.(^ast.Arrow_Function_Expr)
+				testing.expectf(t, ar_ok && arrow != nil && arrow.params != nil, "[%s] expected Arrow_Function_Expr", tc.name)
+				if ar_ok && arrow != nil && arrow.params != nil {
+					testing.expect_value(t, len(arrow.params.items), tc.param_count)
+					for item, i in arrow.params.items {
+						want_opt := ((tc.opt_mask >> u32(i)) & 1) != 0
+						got_opt := .Optional in item.flags
+						testing.expectf(t, got_opt == want_opt, "[%s param=%d] optional mismatch: got=%v want=%v", tc.name, i, got_opt, want_opt)
+					}
+				}
+			}
+		}
+	}
+
+	// Non-arrow conditional ternaries inside parentheses MUST still parse as Sequence/Conditional expressions.
+	for mode in modes {
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+		defer arena.destroy(&a)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), runtime.Allocator_Error.None)
+
+		src := `
+const t1 = (a ? b : c);
+const t2 = (a, b ? c : d);
+const t3 = ({ x }, b ? c : d);
+const t4 = async(a, b ? c : d);
+const t5 = cond ? (a, b?: number) => 1 : (a, b?: number) => 2;
+`
+		res, sf := _parse_ts(t, &a, &bag, src, source.descriptor_ts(.Module), "ternaries.ts", Parse_Options{recovery_mode = mode})
+		testing.expectf(t, !res.has_errors, "[ternaries mode=%v] expected 0 errors, got %d", mode, len(bag.items))
+		verify_ast_invariants(t, res.program, &sf, "ternaries.ts", arena.allocator(&a))
+
+		if len(res.program.body) >= 2 {
+			vd, ok := res.program.body[1].(^ast.Variable_Declaration)
+			testing.expect(t, ok && vd != nil && len(vd.declarations) == 1)
+			if ok && vd != nil && len(vd.declarations) == 1 {
+				paren, p_ok := vd.declarations[0].init.(^ast.Paren_Expr)
+				testing.expect(t, p_ok && paren != nil, "(a, b ? c : d) must parse as Paren_Expr")
+				if p_ok && paren != nil {
+					seq, s_ok := paren.expression.(^ast.Sequence_Expr)
+					testing.expect(t, s_ok && seq != nil && len(seq.expressions) == 2, "(a, b ? c : d) inner must be 2-elem Sequence_Expr")
+					if s_ok && seq != nil && len(seq.expressions) == 2 {
+						_, c_ok := seq.expressions[1].(^ast.Conditional_Expr)
+						testing.expect(t, c_ok, "second sequence elem must be Conditional_Expr")
+					}
+				}
+			}
+		}
+	}
+
+	// Non-arrow invalid `(a, b?: number)` in TS and optional/typed arrows in strict JS mode MUST fail cleanly.
+	error_cases := [?]struct {
+		name: string,
+		src:  string,
+		desc: source.Source_Descriptor,
+	}{
+		{"ts_non_arrow_opt", `const x = (a, b?: number);`, source.descriptor_ts(.Module)},
+		{"ts_non_arrow_opt_bare", `const x = (a, b?);`, source.descriptor_ts(.Module)},
+		{"js_opt_second", `const f = (a, b?) => 1;`, source.descriptor_js(.Module)},
+		{"js_opt_typed_second", `const f = (a, b?: number) => b;`, source.descriptor_js(.Module)},
+		{"js_typed_second", `const f = (a, b: number) => b;`, source.descriptor_js(.Module)},
+	}
+	for mode in modes {
+		for tc in error_cases {
+			a: arena.Arena
+			testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+			defer arena.destroy(&a)
+
+			bag: diag.Diag_Bag
+			testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), runtime.Allocator_Error.None)
+
+			res, _ := _parse_ts(t, &a, &bag, tc.src, tc.desc, tc.name, Parse_Options{recovery_mode = mode})
+			testing.expectf(t, res.has_errors, "[%s mode=%v] expected parse error", tc.name, mode)
+		}
+	}
+}
