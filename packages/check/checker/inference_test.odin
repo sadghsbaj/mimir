@@ -1005,3 +1005,412 @@ test_prod_finding_1_merged_interface_promise_all_tuple :: proc(t: ^testing.T) {
 		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
 	}
 }
+
+// =============================================================================
+// 16. Extended Conformance Regressions (Equality, Iterables, Reverse-Mapped,
+//     Generic Spread, Bind/Call/Apply, Generators, Mixins, Optional Chaining,
+//     Const Enums, Erasable Cast, Readonly Index, Result Pipeline, DOM Events)
+// =============================================================================
+
+@(test)
+test_extended_expr_and_equality_semantics :: proc(t: ^testing.T) {
+	// 1. Narrowed union literal equality fails TS2367, while nullish & reassigned checks pass.
+	{
+		res := _inf_check(`
+			export function bad(): boolean {
+				let s: 'a' | 'b' = 'a';
+				if (s === 'b') return true;
+				return false;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+	{
+		res := _inf_check(`
+			export function ok(flag: boolean): boolean {
+				let x: string | null = 'hi';
+				let s: 'a' | 'b' = 'a';
+				if (flag) s = 'b';
+				return (x !== null) && (s === 'b');
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// 2. Structural `[Symbol.iterator]` spread works; non-iterable object still fails.
+	{
+		res := _inf_check(`
+			class NumSeq implements Iterable<number> {
+				*[Symbol.iterator](): Iterator<number> {
+					yield 1;
+					yield 2;
+				}
+			}
+			export const xs: number[] = [...new NumSeq()];
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// 3. Unary `+` on bigint fails TS2736.
+	{
+		res := _inf_check(`
+			const a = 10n;
+			export const bad = +a;
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+
+	// 3b. Syntactic unary negation of numeric literal preserves fresh negative literal (`-7`) while widening on `let`.
+	{
+		res := _inf_check(
+			"type ParseNum<S extends string> = S extends `${infer N extends number}` ? N : never;\n" +
+			"export const n: ParseNum<'-7'> = -7;\n" +
+			"let m = -7;\n" +
+			"m = 42;\n" +
+			"export { m };\n",
+		)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// 4. Non-generic instantiation expression fails TS2635.
+	{
+		res := _inf_check(`
+			function plain(x: number): number { return x; }
+			export const bad = plain<number>;
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_ARG_COUNT)
+	}
+
+	// 5. Optional chaining short-circuits whole chain, while parens break short-circuiting.
+	{
+		res := _inf_check(`
+			interface Org { owner?: { profile?: { displayName: string } } }
+			export function ownerName(org: Org | null): string {
+				return org?.owner?.profile?.displayName.toUpperCase() ?? 'UNKNOWN';
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			interface Org { owner?: { profile?: { displayName: string } } }
+			export function badParen(org: Org | null): string {
+				return (org?.owner?.profile?.displayName).toUpperCase();
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_POSSIBLY_NULLISH)
+	}
+	{
+		res := _inf_check(`
+			interface Org { owner?: { profile?: { displayName?: string } } }
+			export function badInnerOptional(org: Org | null): string {
+				return org?.owner?.profile?.displayName.toUpperCase() ?? 'UNKNOWN';
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_POSSIBLY_NULLISH)
+	}
+}
+
+@(test)
+test_extended_generics_reverse_mapped_spread_and_mixins :: proc(t: ^testing.T) {
+	// 1. Reverse-mapped get/set descriptors + contextual `set(v)`.
+	{
+		res := _inf_check(`
+			type PropMap<T> = {
+				[K in keyof T]: { get: () => T[K]; set: (v: T[K]) => void };
+			};
+			declare function makeReactive<T>(map: PropMap<T>): T;
+			const state = makeReactive({
+				count: { get: () => 0, set: (v) => { const n: number = v; void n; } },
+				title: { get: () => 'hi', set: (v) => { const s: string = v; void s; } },
+			});
+			export const c: number = state.count;
+			export const s: string = state.title;
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// 2. `<const T extends readonly string[]>` indexing preserves `T[0]` <: `T[number]`.
+	{
+		res := _inf_check(`
+			function makeEnum<const T extends readonly string[]>(keys: T): T[number] {
+				return keys[0];
+			}
+			export const k: 'a' | 'b' | 'c' = makeEnum(['a', 'b', 'c']);
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// 3. Generic spread preserves `T` and `A & B`.
+	{
+		res := _inf_check(`
+			function setField<T, K extends keyof T, V extends T[K]>(obj: T, key: K, val: V): T {
+				return { ...obj, [key]: val };
+			}
+			function merge<A extends object, B extends object>(a: A, b: B): A & B {
+				return { ...a, ...b };
+			}
+			export const u = setField({ id: 1, role: 'user' as 'user' | 'admin' }, 'role', 'admin');
+			const m = merge({ id: 1 }, { name: 'ada', active: true });
+			export const out: [number, string, boolean] = [m.id, m.name, m.active];
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// 4. Stacked multi-level mixins compose all layers.
+	{
+		res := _inf_check(`
+			type Ctor<T = {}> = new (...args: any[]) => T;
+			function Tagged<TBase extends Ctor>(Base: TBase) {
+				return class extends Base { tag = 'v1'; };
+			}
+			function Activatable<TBase extends Ctor>(Base: TBase) {
+				return class extends Base {
+					active = false;
+					activate() { this.active = true; }
+				};
+			}
+			class Entity { constructor(public id: number) {} }
+			const RichEntity = Activatable(Tagged(Entity));
+			const e = new RichEntity(7);
+			e.activate();
+			export const out: [number, string, boolean] = [e.id, e.tag, e.active];
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// 5. Result monad pipeline preserves contextual return literals across ternary branches.
+	{
+		res := _inf_check(`
+			type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
+			const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
+			const err = <E>(error: E): Result<never, E> => ({ ok: false, error });
+			function flatMap<T, U, E1, E2>(r: Result<T, E1>, fn: (v: T) => Result<U, E2>): Result<U, E1 | E2> {
+				return r.ok ? fn(r.value) : r;
+			}
+			const parse = (s: string): Result<number, 'nan'> => (s ? ok(Number(s)) : err('nan'));
+			const positive = (n: number): Result<number, 'neg'> => (n > 0 ? ok(n) : err('neg'));
+			export const out: Result<number, 'nan' | 'neg'> = flatMap(parse('42'), positive);
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+}
+
+@(test)
+test_extended_bind_call_apply_generators_and_classes :: proc(t: ^testing.T) {
+	// 1. Typed `bind`/`call`/`apply` with explicit `this:` parameter (positive + negative).
+	{
+		res := _inf_check(`
+			function format(this: { sep: string }, a: string, b: number): string {
+				return a + this.sep + String(b);
+			}
+			type Ctx = ThisParameterType<typeof format>;
+			type Plain = OmitThisParameter<typeof format>;
+			const ctx: Ctx = { sep: ':' };
+			export const r1: string = format.call(ctx, 'id', 7);
+			export const r2: string = format.apply(ctx, ['id', 8]);
+			const bound = format.bind(ctx, 'id');
+			export const r3: string = bound(9);
+			export const plainFn: Plain = format.bind(ctx);
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			function format(this: { sep: string }, a: string, b: number): string {
+				return a + this.sep + String(b);
+			}
+			const badCtx = { sep: 123 };
+			export const bad = format.call(badCtx, 'id', 7);
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+	}
+
+	// 2. Generators: `yield*` returns TReturn, rejects bad delegated iterable, and `next` checks TNext.
+	{
+		res := _inf_check(`
+			function* inner(): Generator<number, string, unknown> {
+				yield 10;
+				return 'done';
+			}
+			export function* outer(): Generator<number, number, unknown> {
+				const msg: string = yield* inner();
+				yield msg.length;
+				return msg.length;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			export function* bad(): Generator<number, void, unknown> {
+				yield* ['a', 'b'];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res := _inf_check(`
+			function* stepper(): Generator<number, void, boolean> {
+				const flag: boolean = yield 1;
+				void flag;
+			}
+			const g = stepper();
+			g.next();
+			g.next(true);
+			export const bad = g.next('not-bool');
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_NO_OVERLOAD_MATCHES)
+	}
+
+	// 3. Static `#private` in field initializer + `protected constructor` direct `new`.
+	{
+		res := _inf_check(`
+			class Counter {
+				static #next = 0;
+				static #inc(): number { return ++Counter.#next; }
+				readonly id = Counter.#inc();
+			}
+			export const id: number = new Counter().id;
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			class Base {
+				protected constructor(public id: number) {}
+			}
+			export const bad = new Base(1);
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_ACCESSIBILITY)
+	}
+
+	// 4. Contextual `asserts` arrow + DOM `addEventListener` event map typing.
+	{
+		res := _inf_check(`
+			type AssertStr = (x: unknown) => asserts x is string;
+			const assertStr: AssertStr = (x) => {
+				if (typeof x !== 'string') throw new Error('not str');
+			};
+			export function run(x: unknown, el: HTMLElement): number {
+				assertStr(x);
+				el.addEventListener('keydown', (e) => {
+					const k: string = e.key;
+					void k;
+				});
+				el.addEventListener('click', (e) => {
+					const cx: number = e.clientX;
+					void cx;
+				});
+				return x.length;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+}
+
+@(test)
+test_extended_const_enum_strict_flags_and_readonly_record :: proc(t: ^testing.T) {
+	// 1. `const enum` as runtime value -> DIAG_T_INVALID_ENUM.
+	{
+		res := _inf_check(`
+			const enum Mode { Fast = 1, Safe = 2 }
+			export const obj = Object.keys(Mode);
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_ENUM)
+	}
+
+	// 2. `isolatedModules: true` rejects ambient `declare const enum` member access.
+	{
+		cfg := program.default_load_config()
+		cfg.options.isolated_modules = true
+		files := [1]program.Memory_File{{
+			path    = "/proj/index.ts",
+			content = "declare const enum E { A = 1, B = 2 }\nexport const x = E.A;\n",
+		}}
+		roots := [1]string{"/proj/index.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_ENUM)
+	}
+
+	// 3. `erasableSyntaxOnly: true` rejects angle-bracket cast `<string>x`.
+	{
+		cfg := program.default_load_config()
+		cfg.options.erasable_syntax_only = true
+		files := [1]program.Memory_File{{
+			path    = "/proj/index.ts",
+			content = "export function cast(x: unknown): string { return <string>x; }\n",
+		}}
+		roots := [1]string{"/proj/index.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_NON_ERASABLE_SYNTAX)
+	}
+
+	// 4. Mutating `Readonly<Record<string, string>>` (direct & via ambient wildcard default export) emits DIAG_T_READONLY_ASSIGN.
+	{
+		res := _inf_check(`
+			declare const styles: Readonly<Record<string, string>>;
+			styles.header = 'mutated';
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_READONLY_ASSIGN)
+	}
+	{
+		cfg := program.default_load_config()
+		files := [2]program.Memory_File{
+			{
+				path    = "/proj/env.d.ts",
+				content = "declare module '*.css' {\n  const classes: Readonly<Record<string, string>>;\n  export default classes;\n}\n",
+			},
+			{
+				path    = "/proj/index.ts",
+				content = "import styles from './app.css';\nstyles.header = 'mutated';\nexport { styles };\n",
+			},
+		}
+		roots := [2]string{"/proj/env.d.ts", "/proj/index.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_READONLY_ASSIGN)
+	}
+
+	// 5. `#private in x` outside declaring class emits DIAG_T_ACCESSIBILITY, inside class passes.
+	{
+		res := _inf_check(`
+			class Secret {
+				#token = 'abc';
+				has(x: unknown): boolean { return typeof x === 'object' && x !== null && #token in x; }
+			}
+			export function peek(x: unknown): boolean {
+				return typeof x === 'object' && x !== null && #token in x;
+			}
+			export { Secret };
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_ACCESSIBILITY)
+	}
+}

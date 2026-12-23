@@ -429,6 +429,22 @@ infer_call_type_arguments :: proc(
 		contextual_return_type != ct.TYPE_UNKNOWN &&
 		sig.return_type != ct.TYPE_NONE {
 		_infer_types_entry(c, infos, contextual_return_type, sig.return_type, u16(Inference_Priority.Return_Type), false)
+		// Preserve literal types in Pass 1 when the contextual return type expects a literal
+		// (or union of literals) for this type parameter (e.g. `const parse = (): Result<number, 'nan'> => err('nan')`).
+		for &info in infos {
+			if !info.prefer_literal && len(info.candidates) > 0 {
+				all_lit_ctx := true
+				for cand in info.candidates {
+					if !_type_prefers_literal_from_return(c, cand) {
+						all_lit_ctx = false
+						break
+					}
+				}
+				if all_lit_ctx {
+					info.prefer_literal = true
+				}
+			}
+		}
 	}
 
 	// =========================================================================
@@ -749,6 +765,37 @@ _infer_non_sensitive_subexprs :: proc(
 		if e == nil {
 			return
 		}
+		// Intra-expression Pass 1 for homomorphic mapped types `{ [K in keyof T]: Template }`:
+		// synthesize a partial object from non-context-sensitive sub-properties (e.g. `{ get: () => 0 }`
+		// inside `{ get: () => 0, set: (v) => ... }`) and reverse-infer `T` so Pass 2 contextualizes
+		// sibling callbacks like `set(v)` with the inferred property types!
+		if ct.store_kind(&c.store, target) == .Mapped {
+			if md := ct.store_mapped(&c.store, target); md != nil {
+				data := md^
+				con := data.constraint_type
+				if data.mapper != ct.MAPPER_ID_NONE && ct.store_kind(&c.store, con) != .Index {
+					con = instantiate_type(c, con, data.mapper)
+				}
+				if ct.store_kind(&c.store, con) == .Index {
+					if idx := ct.store_index_type(&c.store, con); idx != nil {
+						t_param := idx.target
+						if t_info := _find_inference_info(infos, t_param); t_info != nil && !t_info.is_fixed {
+							if partial_obj, p_ok := _build_non_sensitive_object_type(c, file_id, e, 0); p_ok {
+								if rev, rev_ok := _reverse_infer_homomorphic_mapped(c, partial_obj, data, t_param); rev_ok {
+									state := Inference_State{
+										infos     = infos,
+										priority  = u16(Inference_Priority.Homomorphic_Mapped_Type),
+										top_level = false,
+									}
+									_record_candidate(c, &state, t_info, rev)
+									return
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 		for pk in e.properties {
 			op, is_op := pk.(^ast.Object_Property)
 			if !is_op || op == nil || op.value == nil {
@@ -806,6 +853,67 @@ _infer_non_sensitive_subexprs :: proc(
 			}
 		}
 	}
+}
+
+@(private = "file", require_results)
+_build_non_sensitive_object_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.Object_Expr,
+	depth: int,
+) -> (ct.Type_Id, bool) {
+	if e == nil || depth >= 4 {
+		return ct.TYPE_NONE, false
+	}
+	obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if err != nil {
+		return ct.TYPE_NONE, false
+	}
+	added := 0
+	for pk in e.properties {
+		switch p in pk {
+		case ^ast.Object_Property:
+			if p == nil || p.value == nil {
+				continue
+			}
+			key_atom, key_ok := _property_key_atom(c, file_id, ast.object_property_key(p), .Computed in p.flags)
+			if !key_ok || key_atom == str.ATOM_NONE {
+				continue
+			}
+			val_t := ct.TYPE_NONE
+			if !_is_context_sensitive_expr(p.value) {
+				val_t = widen_fresh_type(c, check_expr(c, file_id, p.value))
+			} else if sub_obj, is_sub_obj := ast.expr_without_parens(p.value).(^ast.Object_Expr); is_sub_obj && sub_obj != nil {
+				if sub_t, ok := _build_non_sensitive_object_type(c, file_id, sub_obj, depth + 1); ok {
+					val_t = sub_t
+				}
+			}
+			if val_t != ct.TYPE_NONE {
+				_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), ct.Prop_Info{
+					name    = key_atom,
+					type_id = val_t,
+				}, c.store.alloc)
+				added += 1
+			}
+		case ^ast.Object_Method_Property:
+			if p == nil || p.value == nil || p.kind == .Get || p.kind == .Set || _is_context_sensitive_expr(p.value) {
+				continue
+			}
+			key_atom, key_ok := _property_key_atom(c, file_id, p.key, .Computed in p.flags)
+			if !key_ok || key_atom == str.ATOM_NONE {
+				continue
+			}
+			val_t := check_expr(c, file_id, p.value)
+			_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), ct.Prop_Info{
+				name    = key_atom,
+				type_id = val_t,
+				flags   = {.Method},
+			}, c.store.alloc)
+			added += 1
+		case ^ast.Spread_Element:
+		}
+	}
+	return obj_id, added > 0
 }
 
 @(private = "file", require_results)
@@ -1739,9 +1847,12 @@ _reverse_infer_homomorphic_mapped :: proc(
 		return ct.TYPE_NONE, false
 	}
 
+	any_resolved := false
 	for p in props_snap {
 		rev_t, ok := _reverse_infer_single_prop(c, p.type_id, tmpl, placeholder)
-		if !ok {
+		if ok {
+			any_resolved = true
+		} else {
 			rev_t = ct.TYPE_UNKNOWN
 		}
 		pf := p.flags & {.Optional, .Readonly}
@@ -1760,7 +1871,9 @@ _reverse_infer_homomorphic_mapped :: proc(
 
 	for ii in idx_snap {
 		rev_v, ok := _reverse_infer_single_prop(c, ii.value_type, tmpl, placeholder)
-		if !ok {
+		if ok {
+			any_resolved = true
+		} else {
 			rev_v = ct.TYPE_UNKNOWN
 		}
 		robj := ct.store_object(&c.store, rev_id)
@@ -1774,6 +1887,9 @@ _reverse_infer_homomorphic_mapped :: proc(
 		})
 	}
 
+	if !any_resolved {
+		return ct.TYPE_NONE, false
+	}
 	return rev_id, true
 }
 
@@ -2296,11 +2412,19 @@ _infer_to_object :: proc(
 	}
 
 	// 3. Construct signatures (`new (...args: S) => R1` vs `new (...args: T) => R2`).
+	// For an intersection of constructors (e.g. stacked mixins `MixinCtor & BaseCtor`),
+	// collect construct signatures from the outermost/first constructible constituent so
+	// `InstanceType<MixinCtor & BaseCtor>` preserves the outer mixin's added members
+	// rather than falling back to the innermost base class signature!
 	t_ctor_n := len(ct.store_object(&c.store, target).construct_sigs)
 	if t_ctor_n > 0 {
 		sbuf: _Sig_Buf
 		defer _sig_buf_destroy(&sbuf)
-		_collect_signatures_buf(c, source, true, &sbuf)
+		if source_kind == .Intersection {
+			_ = _collect_first_intersection_construct_sigs(c, source, &sbuf)
+		} else {
+			_collect_signatures_buf(c, source, true, &sbuf)
+		}
 		s_sigs := _sig_buf_slice(&sbuf)
 		if len(s_sigs) > 0 {
 			for i in 0 ..< t_ctor_n {
@@ -2762,6 +2886,56 @@ _is_no_infer_type :: proc "contextless" (c: ^Checker, id: ct.Type_Id) -> bool {
 	}
 	sub := ct.store_substitution(&c.store, id)
 	return sub != nil && sub.is_no_infer
+}
+
+@(private = "file", require_results)
+_collect_first_intersection_construct_sigs :: proc(
+	c: ^Checker,
+	type_id: ct.Type_Id,
+	out: ^_Sig_Buf,
+) -> bool {
+	if ct.store_kind(&c.store, type_id) == .Intersection {
+		inter := ct.store_intersection(&c.store, type_id)
+		if inter == nil {
+			return false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		for m in members {
+			if _collect_first_intersection_construct_sigs(c, m, out) {
+				return true
+			}
+		}
+		return false
+	}
+	before := out.len if !out.is_heap else len(out.heap)
+	_collect_signatures_buf(c, type_id, true, out)
+	after := out.len if !out.is_heap else len(out.heap)
+	return after > before
+}
+
+@(private = "file", require_results)
+_type_prefers_literal_from_return :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	if id == ct.TYPE_NONE {
+		return false
+	}
+	f := ct.store_flags(&c.store, id)
+	if (f & (ct.TYPE_FLAGS_LITERAL | ct.Type_Flags{.Unique_ES_Symbol, .Template_Literal})) != {} {
+		return true
+	}
+	if ct.store_kind(&c.store, id) == .Union {
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if _type_prefers_literal_from_return(c, m) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)
