@@ -107,6 +107,23 @@ _is_active_relation_pair :: #force_inline proc "contextless" (
 }
 
 @(private = "file", require_results)
+_is_in_maybe_keys :: #force_inline proc "contextless" (
+	r: ^Relater_State,
+	source, target: ct.Type_Id,
+	state: u8,
+) -> bool {
+	n := len(r.maybe_keys)
+	start := n - 64 if n > 64 else 0
+	for i := n - 1; i >= start; i -= 1 {
+		mk := r.maybe_keys[i]
+		if mk.source == source && mk.target == target && mk.state == state {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _is_active_deferred_pair :: #force_inline proc "contextless" (
 	r: ^Relater_State,
 	key: u64,
@@ -657,33 +674,58 @@ _relate_types :: proc(
 	}
 
 	// 1. Source is Union: every member must relate to target (except Comparable: any member suffices!).
-	if ct.store_kind(&c.store, source) == .Union {
+	sk_pre := ct.store_kind(&c.store, source)
+	tk_pre := ct.store_kind(&c.store, target)
+	can_cache_compound := (sk_pre == .Union || sk_pre == .Intersection || tk_pre == .Union || tk_pre == .Intersection) &&
+		!(check_excess && sk_pre == .Object)
+	if can_cache_compound {
+		compound_cache := _cache_for_kind(c, kind)
+		if cached := ct.relation_cache_get(compound_cache, source, target, 0); cached != 0 {
+			if (cached & u8(ct.Relation_Result.Succeeded)) != 0 {
+				return .True
+			}
+			if (cached & u8(ct.Relation_Result.Failed)) != 0 {
+				return .False
+			}
+		}
+	}
+
+	if sk_pre == .Union {
 		u := ct.store_union(&c.store, source)
 		if u == nil || len(u.types) == 0 {
 			return .True
 		}
 		// Copy slice header by value because recursive relation calls may reallocate `c.store.unions`.
 		u_types := u.types
+		u_res: ct.Ternary
 		if kind == .Comparable {
 			best := ct.Ternary.False
 			for m in u_types {
 				r := _relate_types(c, m, target, kind, false)
 				if r == .True {
-					return .True
+					best = .True
+					break
 				}
 				best = ct.ternary_or(best, r)
 			}
-			return best
-		}
-		acc := ct.Ternary.True
-		for m in u_types {
-			r := _relate_types(c, m, target, kind, check_excess)
-			if r == .False {
-				return .False
+			u_res = best
+		} else {
+			acc := ct.Ternary.True
+			for m in u_types {
+				r := _relate_types(c, m, target, kind, check_excess)
+				if r == .False {
+					acc = .False
+					break
+				}
+				acc = ct.ternary_and(acc, r)
 			}
-			acc = ct.ternary_and(acc, r)
+			u_res = acc
 		}
-		return acc
+		if can_cache_compound && c.members_resolving_depth == 0 && u_res != .Maybe {
+			res_flag := u8(ct.Relation_Result.Succeeded) if u_res == .True else u8(ct.Relation_Result.Failed)
+			_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, res_flag, 0)
+		}
+		return u_res
 	}
 
 	// 2. Target is Union: source must relate to at least one constituent.
@@ -737,10 +779,17 @@ _relate_types :: proc(
 		saved_mismatch := c.relater.mismatch
 		best := ct.Ternary.False
 		for m in u_types {
+			saved_maybe := len(c.relater.maybe_keys)
 			r := _relate_types(c, source, m, kind, false)
 			if r == .True {
 				c.relater.mismatch = saved_mismatch
+				if can_cache_compound && c.members_resolving_depth == 0 {
+					_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), 0)
+				}
 				return .True
+			}
+			if r == .False && len(c.relater.maybe_keys) > saved_maybe {
+				resize(&c.relater.maybe_keys, saved_maybe)
 			}
 			best = ct.ternary_or(best, r)
 		}
@@ -756,9 +805,15 @@ _relate_types :: proc(
 			if sk_u == .Conditional || sk_u == .Mapped || sk_u == .Indexed_Access || sk_u == .Type_Parameter {
 				c.relater.mismatch = saved_mismatch
 			} else {
+				if can_cache_compound && c.members_resolving_depth == 0 {
+					_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Failed), 0)
+				}
 				return .False
 			}
 		} else {
+			if can_cache_compound && c.members_resolving_depth == 0 {
+				_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Failed), 0)
+			}
 			return .False
 		}
 	}
@@ -840,22 +895,44 @@ _relate_types :: proc(
 		}
 		// Copy slice header by value because recursive relation calls may reallocate `c.store.intersections`.
 		inter_types := inter.types
+		best := ct.Ternary.False
 		for m in inter_types {
-			if r := _relate_types(c, m, target, kind, false); r == .True {
+			saved_maybe := len(c.relater.maybe_keys)
+			r := _relate_types(c, m, target, kind, false)
+			if r == .True {
+				if can_cache_compound && c.members_resolving_depth == 0 {
+					_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), 0)
+				}
 				return .True
 			}
+			if r == .False && len(c.relater.maybe_keys) > saved_maybe {
+				resize(&c.relater.maybe_keys, saved_maybe)
+			}
+			best = ct.ternary_or(best, r)
+		}
+		if best != .False {
+			return best
 		}
 		// Structural check against target using flattened intersection properties/signatures.
 		if ct.store_kind(&c.store, target) == .Object {
 			res := _relate_intersection_source_to_object(c, source, inter_types, target, kind)
 			if res != .False {
+				if can_cache_compound && c.members_resolving_depth == 0 && res == .True {
+					_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), 0)
+				}
 				return res
 			}
 		}
 		// TS 3.9+ uninhabited object intersection (conflicting required discriminant properties):
 		// equivalent to `never`, which is assignable/subtype to every target (including `never`).
 		if _is_empty_object_intersection(c, inter_types) {
+			if can_cache_compound && c.members_resolving_depth == 0 {
+				_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), 0)
+			}
 			return .True
+		}
+		if can_cache_compound && c.members_resolving_depth == 0 {
+			_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Failed), 0)
 		}
 		return .False
 	}
@@ -1077,18 +1154,20 @@ _relate_objects :: proc(
 		}
 	}
 
-	// Coinductive cycle check on active stack.
-	if _is_active_relation_pair(&c.relater, source, target) {
+	// Coinductive cycle check on active stack & active-root coinductive memo table.
+	if _is_active_relation_pair(&c.relater, source, target) ||
+		_is_in_maybe_keys(&c.relater, source, target, state) {
 		return .Maybe
 	}
 
 	// Hard non-termination guard for infinitely expanding generic coinductive types
 	// (e.g. `interface Inf<T> { next: Inf<Box<T>> }`).
 	save_expanding := c.relater.expanding_flags
-	if is_deeply_nested_type(c, source, c.relater.source_stack[:], 3) {
+	nest_limit := 2
+	if is_deeply_nested_type(c, source, c.relater.source_stack[:], nest_limit) {
 		c.relater.expanding_flags |= 1
 	}
-	if is_deeply_nested_type(c, target, c.relater.target_stack[:], 3) {
+	if is_deeply_nested_type(c, target, c.relater.target_stack[:], nest_limit) {
 		c.relater.expanding_flags |= 2
 	}
 	defer c.relater.expanding_flags = save_expanding
@@ -1097,52 +1176,135 @@ _relate_objects :: proc(
 		return .Maybe
 	}
 
-	// Empirical / explicit variance O(arity) fast-path for two Type_References to the same generic target.
+	// Empirical / explicit variance O(arity) fast-path for two instantiations of the same generic
+	// declaration (including raw generic shell `source == tobj.target`, e.g. polymorphic `this`
+	// in `ZodError` vs `ZodError<any>`, or `sobj.target == target`).
+	// Inside an active variance probe, short-circuit immediately on mutual-recursion cycles
+	// (`A -> B -> A` on `c.variance_cache.stack`) instead of materializing cyclic partner overloads!
 	sh_pre := ct.store_header(&c.store, source)
 	th_pre := ct.store_header(&c.store, target)
 	if sh_pre != nil && th_pre != nil &&
-		(.Reference in sh_pre.object_flags) && (.Reference in th_pre.object_flags) &&
-		!_is_variance_marker_ref(c, source) && !_is_variance_marker_ref(c, target) {
+		((.Reference in sh_pre.object_flags) || (.Reference in th_pre.object_flags)) {
 		sobj_pre := ct.store_object(&c.store, source)
 		tobj_pre := ct.store_object(&c.store, target)
-		if sobj_pre != nil && tobj_pre != nil &&
-			sobj_pre.target != ct.TYPE_NONE && sobj_pre.target == tobj_pre.target &&
-			len(sobj_pre.type_args) > 0 && len(sobj_pre.type_args) == len(tobj_pre.type_args) {
-			is_root := _is_relater_root(&c.relater)
-			_, _ = append(&c.relater.source_stack, source)
-			_, _ = append(&c.relater.target_stack, target)
-			var_res, decided := _relate_same_target_via_variance(c, source, target, sobj_pre.target, kind)
-			_ = pop(&c.relater.source_stack)
-			_ = pop(&c.relater.target_stack)
-			if decided {
-				if is_root {
-					clear(&c.relater.maybe_keys)
-					if var_res == .Maybe {
-						var_res = .True
+		if sobj_pre != nil && tobj_pre != nil {
+			s_is_ref := .Reference in sh_pre.object_flags
+			t_is_ref := .Reference in th_pre.object_flags
+			var_target := ct.TYPE_NONE
+			s_vargs: []ct.Type_Id
+			t_vargs: []ct.Type_Id
+			if s_is_ref && t_is_ref {
+				if sobj_pre.target != ct.TYPE_NONE && sobj_pre.target == tobj_pre.target {
+					var_target = sobj_pre.target
+					s_vargs = sobj_pre.type_args
+					t_vargs = tobj_pre.type_args
+				}
+			} else if !s_is_ref && t_is_ref && tobj_pre.target == source {
+				var_target = source
+				s_vargs = sobj_pre.type_params
+				t_vargs = tobj_pre.type_args
+			} else if s_is_ref && !t_is_ref && sobj_pre.target == target {
+				var_target = target
+				s_vargs = sobj_pre.type_args
+				t_vargs = tobj_pre.type_params
+			}
+			if var_target != ct.TYPE_NONE && len(s_vargs) > 0 && len(s_vargs) == len(t_vargs) {
+				can_var, is_mutual_cycle := _can_use_variance_fast_path(c, var_target)
+				if is_mutual_cycle {
+					return .Maybe
+				}
+				if can_var {
+					is_root := _is_relater_root(&c.relater)
+					_, _ = append(&c.relater.source_stack, source)
+					_, _ = append(&c.relater.target_stack, target)
+					var_res, decided := _relate_same_target_via_variance(c, s_vargs, t_vargs, var_target, kind)
+					_ = pop(&c.relater.source_stack)
+					_ = pop(&c.relater.target_stack)
+					if decided {
+						if is_root {
+							clear(&c.relater.maybe_keys)
+							if var_res == .Maybe {
+								var_res = .True
+							}
+						}
+						if var_res != .Maybe && c.members_resolving_depth == 0 {
+							res_flag := u8(ct.Relation_Result.Succeeded) if var_res == .True else u8(ct.Relation_Result.Failed)
+							_ = ct.relation_cache_put(cache, source, target, res_flag, state)
+						}
+						return var_res
 					}
 				}
-				if var_res != .Maybe {
-					res_flag := u8(ct.Relation_Result.Succeeded) if var_res == .True else u8(ct.Relation_Result.Failed)
-					_ = ct.relation_cache_put(cache, source, target, res_flag, state)
-				}
-				return var_res
 			}
 		}
 	}
 
-	// Ensure both object types have resolved their properties/signatures/heritage.
-	ensure_object_members_resolved(c, source)
-	ensure_object_members_resolved(c, target)
+	// Heritage base-type O(depth) fast-path: if `source` is a named interface/class (or generic
+	// Type_Reference) that extends `target`'s declaration (e.g. `ZodString extends ZodType<...>`
+	// or `ZodOptional<T> extends ZodType<...>`), check the matching instantiated base type directly
+	// without materializing all 50+ fluent methods of `source`!
+	// For `.Comparable` (`as` casts), also check the symmetric direction (`target extends source`,
+	// e.g. `ZodNumberFormat<...> as ZodInt`).
+	// Re-fetch headers because `_relate_same_target_via_variance` above may have grown `c.store.headers`.
+	sh_base := ct.store_header(&c.store, source)
+	th_base := ct.store_header(&c.store, target)
+	if (kind == .Assignable || kind == .Subtype || kind == .Comparable) &&
+		len(c.variance_cache.stack) == 0 && sh_base != nil && th_base != nil &&
+		(.Fresh_Literal not_in sh_base.object_flags) &&
+		(.Is_Constructor_Type not_in sh_base.object_flags) &&
+		(.Is_Constructor_Type not_in th_base.object_flags) {
+		s_has_sym := sh_base.symbol != binder.SYMBOL_ID_NONE
+		s_is_ref_b := .Reference in sh_base.object_flags
+		t_has_sym := th_base.symbol != binder.SYMBOL_ID_NONE
+		t_is_ref_b := .Reference in th_base.object_flags
+		if t_has_sym && (s_has_sym || s_is_ref_b) {
+			if base_res, base_ok := _try_relate_via_base_type(c, source, target, kind); base_ok {
+				if base_res != .Maybe && c.members_resolving_depth == 0 {
+					res_flag := u8(ct.Relation_Result.Succeeded) if base_res == .True else u8(ct.Relation_Result.Failed)
+					_ = ct.relation_cache_put(cache, source, target, res_flag, state)
+				}
+				return base_res
+			}
+		}
+		if kind == .Comparable && s_has_sym && (t_has_sym || t_is_ref_b) {
+			if base_res, base_ok := _try_relate_via_base_type(c, target, source, .Assignable); base_ok {
+				if base_res != .Maybe && c.members_resolving_depth == 0 {
+					res_flag := u8(ct.Relation_Result.Succeeded) if base_res == .True else u8(ct.Relation_Result.Failed)
+					_ = ct.relation_cache_put(cache, source, target, res_flag, state)
+				}
+				return base_res
+			}
+		}
+	}
 
-	sobj := ct.store_object(&c.store, source)
-	tobj := ct.store_object(&c.store, target)
+	// Resolve only the uninstantiated generic declaration shape for unmaterialized Type_References
+	// so `_relate_object_members` instantiates properties lazily on demand instead of eagerly
+	// materializing all 40-70 sibling methods of fluent builders / schema classes!
+	s_owner, s_lazy := _obj_shape_owner(c, source)
+	t_owner, t_lazy := _obj_shape_owner(c, target)
+
+	sobj := ct.store_object(&c.store, s_owner)
+	tobj := ct.store_object(&c.store, t_owner)
 	if sobj == nil || tobj == nil {
 		return .False
+	}
+
+	// In TypeScript, any callable or constructable object is assignable/subtype to global `Function`.
+	if kind != .Identity && _is_global_function_type(c, target) &&
+		(len(sobj.call_sigs) > 0 || len(sobj.construct_sigs) > 0) {
+		if c.members_resolving_depth == 0 {
+			_ = ct.relation_cache_put(cache, source, target, u8(ct.Relation_Result.Succeeded), state)
+		}
+		return .True
 	}
 
 	// Excess property check for fresh object literals (runs BEFORE empty-object fast exit for Jsx_Attributes).
 	s_obj_flags := ct.store_object_flags(&c.store, source)
 	if check_excess && kind == .Assignable && (.Fresh_Literal in s_obj_flags) {
+		if t_lazy {
+			ensure_object_members_resolved(c, target)
+			t_owner = target
+			t_lazy = false
+		}
 		if excess_prop, has_excess := _find_excess_property(c, source, target); has_excess {
 			if c.relater.report_errors {
 				c.relater.mismatch = Mismatch_Info{
@@ -1156,8 +1318,8 @@ _relate_objects :: proc(
 			return .False
 		}
 		// Re-fetch because pattern index matching inside `_find_excess_property` may grow `c.store.objects`.
-		sobj = ct.store_object(&c.store, source)
-		tobj = ct.store_object(&c.store, target)
+		sobj = ct.store_object(&c.store, s_owner)
+		tobj = ct.store_object(&c.store, t_owner)
 		if sobj == nil || tobj == nil {
 			return .False
 		}
@@ -1200,11 +1362,11 @@ _relate_objects :: proc(
 		_ = pop(&c.relater.target_stack)
 	}
 
-	result := _relate_object_members(c, source, target, kind, check_excess)
+	result := _relate_object_members(c, source, target, kind, check_excess, s_owner, s_lazy, t_owner, t_lazy)
 
 	// For Identity, require symmetry in member count/direction.
 	if kind == .Identity && result != .False {
-		rev := _relate_object_members(c, target, source, .Identity, false)
+		rev := _relate_object_members(c, target, source, .Identity, false, t_owner, t_lazy, s_owner, s_lazy)
 		result = ct.ternary_and(result, rev)
 	}
 
@@ -1237,77 +1399,133 @@ _relate_objects :: proc(
 }
 
 @(private = "file", require_results)
+_obj_shape_owner :: proc(c: ^Checker, id: ct.Type_Id) -> (owner: ct.Type_Id, is_lazy: bool) {
+	h := ct.store_header(&c.store, id)
+	if h != nil && (.Reference in h.object_flags) && (.Members_Resolved not_in h.object_flags) {
+		if obj := ct.store_object(&c.store, id); obj != nil && obj.target != ct.TYPE_NONE {
+			t_decl := obj.target
+			ensure_object_members_resolved(c, t_decl)
+			return t_decl, true
+		}
+	}
+	ensure_object_members_resolved(c, id)
+	return id, false
+}
+
+@(private = "file", require_results)
 _relate_object_members :: proc(
 	c: ^Checker,
 	source, target: ct.Type_Id,
 	kind: Relation_Kind,
 	check_excess: bool,
+	s_owner_in: ct.Type_Id,
+	s_lazy_in: bool,
+	t_owner_in: ct.Type_Id,
+	t_lazy_in: bool,
 ) -> ct.Ternary {
 	// NOTE: Re-fetch pointers via store_object after any recursive call because `c.store.objects` may grow!
 	result := ct.Ternary.True
+	s_owner := s_owner_in
+	s_lazy := s_lazy_in
+	t_owner := t_owner_in
+	t_lazy := t_lazy_in
 
 	// 1. Properties: every property on target must be satisfied by source.
-	t_prop_count := len(ct.store_object(&c.store, target).props)
+	// When an object has 4+ properties, check non-method data properties in pass 0 BEFORE
+	// callable methods in pass 1 so mismatches on `def`/`type`/`in`/`out` fail fast without
+	// expanding fluent self-returning wrapper methods first!
+	t_prop_count := len(ct.store_object(&c.store, t_owner).props)
+	num_passes := 2 if t_prop_count >= 4 else 1
+	for pass in 0 ..< num_passes {
 	for i in 0 ..< t_prop_count {
-		tp := ct.store_object(&c.store, target).props[i]
-		sobj := ct.store_object(&c.store, source)
-		sp_ptr, found := ct.object_find_prop(sobj, tp.name)
+		tp_shape := ct.store_object(&c.store, t_owner).props[i]
+		if num_passes == 2 {
+			is_m := .Method in tp_shape.flags
+			if (pass == 0 && is_m) || (pass == 1 && !is_m) {
+				continue
+			}
+		}
+		sobj_shape := ct.store_object(&c.store, s_owner)
+		sp_shape_ptr, found := ct.object_find_prop(sobj_shape, tp_shape.name)
 
 		if !found {
-			if .Optional in tp.flags {
+			if .Optional in tp_shape.flags {
 				continue
 			}
 			// ES `#private` field inherited by a derived class: every subclass instance possesses
 			// the base class's private brand slot automatically.
-			if (.Private in tp.flags) && _is_es_private_brand_inherited(c, source, tp) {
+			if (.Private in tp_shape.flags) && _is_es_private_brand_inherited(c, source, tp_shape) {
 				continue
 			}
 			// Check if source has a compatible string index signature (only for non-private/protected props).
-			if (.Private not_in tp.flags) && (.Protected not_in tp.flags) {
-				if idx_val, has_idx := _find_index_value_type(sobj, ct.TYPE_STRING); has_idx {
-					_push_mismatch_prop(c, tp.name)
-					r := _relate_types(c, idx_val, tp.type_id, kind, false)
-					_pop_mismatch_prop(c)
-					if r == .False {
-						if c.relater.report_errors {
-							_record_prop_mismatch(c, idx_val, tp.type_id, tp.name, false, false)
+			if (.Private not_in tp_shape.flags) && (.Protected not_in tp_shape.flags) {
+				if _, has_shape_idx := _find_index_value_type(sobj_shape, ct.TYPE_STRING); has_shape_idx {
+					idx_val, has_idx := get_index_value_of_type(c, source, ct.TYPE_STRING)
+					if has_idx {
+						tp_full := tp_shape
+						if t_lazy {
+							if inst_tp, ok := get_instantiated_property_of_ref(c, target, tp_shape.name); ok {
+								tp_full = inst_tp
+							}
 						}
-						return .False
+						_push_mismatch_prop(c, tp_full.name)
+						r := _relate_types(c, idx_val, tp_full.type_id, kind, false)
+						_pop_mismatch_prop(c)
+						if r == .False {
+							if c.relater.report_errors {
+								_record_prop_mismatch(c, idx_val, tp_full.type_id, tp_full.name, false, false)
+							}
+							return .False
+						}
+						result = ct.ternary_and(result, r)
+						continue
 					}
-					result = ct.ternary_and(result, r)
-					continue
 				}
 			}
 			if c.relater.report_errors {
-				_record_prop_mismatch(c, source, target, tp.name, true, false)
+				_record_prop_mismatch(c, source, target, tp_shape.name, true, false)
 			}
 			return .False
 		}
 
-		sp_info := sp_ptr^
+		sp_shape := sp_shape_ptr^
 
-		// Nominal origin check for private/protected members.
-		if (.Private in tp.flags) || (.Protected in tp.flags) {
+		// Nominal origin check for private/protected members (zero instantiation needed!).
+		if (.Private in tp_shape.flags) || (.Protected in tp_shape.flags) {
 			// ES `#private` fields are lexically scoped per class: if a subclass declares its own
 			// `#foo` (different symbol from `tp.symbol`), the subclass STILL inherits the base
 			// class's separate `#foo` slot unchanged (e.g. `Kysely.#props` vs `QueryCreator.#props`).
-			if (.Private in tp.flags) && sp_info.symbol != tp.symbol && _is_es_private_brand_inherited(c, source, tp) {
+			if (.Private in tp_shape.flags) && sp_shape.symbol != tp_shape.symbol && _is_es_private_brand_inherited(c, source, tp_shape) {
 				continue
 			}
-			if !_is_nominal_member_compatible(c, sp_info, tp) {
+			if !_is_nominal_member_compatible(c, sp_shape, tp_shape) {
 				if c.relater.report_errors {
-					_record_prop_mismatch(c, source, target, tp.name, false, true)
+					_record_prop_mismatch(c, source, target, tp_shape.name, false, true)
 				}
 				return .False
 			}
 		}
 
-		// Optional source property cannot satisfy required target property.
-		if (.Optional in sp_info.flags) && (.Optional not_in tp.flags) {
+		// Optional source property cannot satisfy required target property (zero instantiation needed!).
+		if (.Optional in sp_shape.flags) && (.Optional not_in tp_shape.flags) {
 			if c.relater.report_errors {
-				_record_prop_mismatch(c, sp_info.type_id, tp.type_id, tp.name, false, false)
+				_record_prop_mismatch(c, sp_shape.type_id, tp_shape.type_id, tp_shape.name, false, false)
 			}
 			return .False
+		}
+
+		// Lazily instantiate ONLY this property on `source` / `target` if either is an unmaterialized Type_Reference!
+		sp_info := sp_shape
+		if s_lazy {
+			if inst_sp, ok := get_instantiated_property_of_ref(c, source, tp_shape.name); ok {
+				sp_info = inst_sp
+			}
+		}
+		tp := tp_shape
+		if t_lazy {
+			if inst_tp, ok := get_instantiated_property_of_ref(c, target, tp_shape.name); ok {
+				tp = inst_tp
+			}
 		}
 
 		// Compute effective property types (respecting exactOptionalPropertyTypes).
@@ -1331,9 +1549,22 @@ _relate_object_members :: proc(
 		}
 		result = ct.ternary_and(result, r)
 	}
+	}
 
-	// 2. Index signatures on target.
-	t_idx_count := len(ct.store_object(&c.store, target).index_infos)
+	// 2. Index signatures on target (materialize lazily only if target actually has indexers).
+	t_idx_count := len(ct.store_object(&c.store, t_owner).index_infos)
+	if t_idx_count > 0 {
+		if t_lazy {
+			ensure_object_members_resolved(c, target)
+			t_owner = target
+			t_lazy = false
+		}
+		if s_lazy {
+			ensure_object_members_resolved(c, source)
+			s_owner = source
+			s_lazy = false
+		}
+	}
 	for i in 0 ..< t_idx_count {
 		t_idx := ct.store_object(&c.store, target).index_infos[i]
 		sobj := ct.store_object(&c.store, source)
@@ -1408,8 +1639,22 @@ _relate_object_members :: proc(
 	}
 
 	// 3. Call signatures: every target call signature must be matched by at least one source call signature.
-	t_call_count := len(ct.store_object(&c.store, target).call_sigs)
-	if t_call_count > 0 {
+	t_call_shape_count := len(ct.store_object(&c.store, t_owner).call_sigs)
+	if t_call_shape_count > 0 {
+		if len(ct.store_object(&c.store, s_owner).call_sigs) == 0 {
+			return .False
+		}
+		if t_lazy {
+			ensure_object_members_resolved(c, target)
+			t_owner = target
+			t_lazy = false
+		}
+		if s_lazy {
+			ensure_object_members_resolved(c, source)
+			s_owner = source
+			s_lazy = false
+		}
+		t_call_count := len(ct.store_object(&c.store, target).call_sigs)
 		s_call_count := len(ct.store_object(&c.store, source).call_sigs)
 		if s_call_count == 0 {
 			return .False
@@ -1418,11 +1663,15 @@ _relate_object_members :: proc(
 			tsig_id := ct.store_object(&c.store, target).call_sigs[i]
 			matched := ct.Ternary.False
 			for j in 0 ..< s_call_count {
+				saved_maybe := len(c.relater.maybe_keys)
 				ssig_id := ct.store_object(&c.store, source).call_sigs[j]
 				r := _relate_signatures(c, ssig_id, tsig_id, kind)
 				if r == .True {
 					matched = .True
 					break
+				}
+				if r == .False && len(c.relater.maybe_keys) > saved_maybe {
+					resize(&c.relater.maybe_keys, saved_maybe)
 				}
 				matched = ct.ternary_or(matched, r)
 			}
@@ -1434,8 +1683,22 @@ _relate_object_members :: proc(
 	}
 
 	// 4. Construct signatures: every target construct signature must be matched by at least one source construct sig.
-	t_ctor_count := len(ct.store_object(&c.store, target).construct_sigs)
-	if t_ctor_count > 0 {
+	t_ctor_shape_count := len(ct.store_object(&c.store, t_owner).construct_sigs)
+	if t_ctor_shape_count > 0 {
+		if len(ct.store_object(&c.store, s_owner).construct_sigs) == 0 {
+			return .False
+		}
+		if t_lazy {
+			ensure_object_members_resolved(c, target)
+			t_owner = target
+			t_lazy = false
+		}
+		if s_lazy {
+			ensure_object_members_resolved(c, source)
+			s_owner = source
+			s_lazy = false
+		}
+		t_ctor_count := len(ct.store_object(&c.store, target).construct_sigs)
 		s_ctor_count := len(ct.store_object(&c.store, source).construct_sigs)
 		if s_ctor_count == 0 {
 			return .False
@@ -1444,11 +1707,15 @@ _relate_object_members :: proc(
 			tsig_id := ct.store_object(&c.store, target).construct_sigs[i]
 			matched := ct.Ternary.False
 			for j in 0 ..< s_ctor_count {
+				saved_maybe := len(c.relater.maybe_keys)
 				ssig_id := ct.store_object(&c.store, source).construct_sigs[j]
 				r := _relate_signatures(c, ssig_id, tsig_id, kind)
 				if r == .True {
 					matched = .True
 					break
+				}
+				if r == .False && len(c.relater.maybe_keys) > saved_maybe {
+					resize(&c.relater.maybe_keys, saved_maybe)
 				}
 				matched = ct.ternary_or(matched, r)
 			}
@@ -1747,6 +2014,17 @@ _relate_tuples :: proc(
 		return .False
 	}
 
+	// Relation cache lookup for tuples (breaks exponential re-traversal on recursive union-of-tuple DAGs).
+	tup_cache := _cache_for_kind(c, kind)
+	if cached := ct.relation_cache_get(tup_cache, source, target, 0); cached != 0 {
+		if (cached & u8(ct.Relation_Result.Succeeded)) != 0 {
+			return .True
+		}
+		if (cached & u8(ct.Relation_Result.Failed)) != 0 {
+			return .False
+		}
+	}
+
 	// Coinductive cycle guard for recursive tuple aliases (e.g. `type T = number | [T, T]`).
 	if _is_active_relation_pair(&c.relater, source, target) {
 		return .Maybe
@@ -1754,16 +2032,29 @@ _relate_tuples :: proc(
 	is_root := _is_relater_root(&c.relater)
 	_, _ = append(&c.relater.source_stack, source)
 	_, _ = append(&c.relater.target_stack, target)
-	defer {
-		_ = pop(&c.relater.source_stack)
-		_ = pop(&c.relater.target_stack)
-	}
 	res := _relate_tuples_body(c, source, target, kind)
-	if is_root {
-		clear(&c.relater.maybe_keys)
-		if res == .Maybe {
+	_ = pop(&c.relater.source_stack)
+	_ = pop(&c.relater.target_stack)
+	if res == .Maybe {
+		if is_root {
+			if c.members_resolving_depth == 0 {
+				_ = ct.relation_cache_put(tup_cache, source, target, u8(ct.Relation_Result.Succeeded), 0)
+				for mk in c.relater.maybe_keys {
+					_ = ct.relation_cache_put(tup_cache, mk.source, mk.target, u8(ct.Relation_Result.Succeeded), mk.state)
+				}
+			}
+			clear(&c.relater.maybe_keys)
 			return .True
 		}
+		_, _ = append(&c.relater.maybe_keys, Relater_Key{source = source, target = target, state = 0})
+		return .Maybe
+	}
+	if is_root {
+		clear(&c.relater.maybe_keys)
+	}
+	if c.members_resolving_depth == 0 {
+		res_flag := u8(ct.Relation_Result.Succeeded) if res == .True else u8(ct.Relation_Result.Failed)
+		_ = ct.relation_cache_put(tup_cache, source, target, res_flag, 0)
 	}
 	return res
 }
@@ -2488,7 +2779,9 @@ _relate_type_level :: proc(
 		}
 
 		key := _pack_relater_pair(source, target)
-		if _is_active_deferred_pair(&c.relater, key) || _is_active_relation_pair(&c.relater, source, target) {
+		if _is_active_deferred_pair(&c.relater, key) ||
+			_is_active_relation_pair(&c.relater, source, target) ||
+			_is_in_maybe_keys(&c.relater, source, target, 0) {
 			return .Maybe
 		}
 
@@ -3623,7 +3916,319 @@ is_deeply_nested_type :: proc(
 			last_id = st
 		}
 	}
+	// Detect mutually-recursive expanding generic wrapper chains (e.g. `ZodOptional<ZodNullable<ZodDefault<...>>>`
+	// or `MergeQueryBuilder -> Wheneable -> Matched -> ...`): compare against generic `Type_Reference`
+	// frames on `stack` (ignoring intermediate anonymous method-signature wrapper objects whose Type_Ids
+	// are allocated immediately after their return types!). Finite pre-existing nested generics have
+	// strictly decreasing Type_Ids as they unwrap and never trigger this guard.
+	if th := ct.store_header(&c.store, target); th != nil && th.kind == .Object && (.Reference in th.object_flags) {
+		inc_refs := 0
+		last_ref := ct.TYPE_NONE
+		for st in stack {
+			st_t := _recursion_identity_target(c, st)
+			if sth := ct.store_header(&c.store, st_t); sth != nil && sth.kind == .Object &&
+				((.Reference in sth.object_flags) || sth.symbol != binder.SYMBOL_ID_NONE) {
+				if st_t >= last_ref {
+					inc_refs += 1
+				}
+				last_ref = st_t
+			}
+		}
+		if inc_refs >= 2 && target > last_ref && (count >= 1 || _generic_ref_nesting_depth(c, target, 0) >= 3) {
+			return true
+		}
+	}
 	return false
+}
+
+@(private = "file", require_results)
+_generic_ref_nesting_depth :: proc "contextless" (c: ^Checker, t: ct.Type_Id, depth: int) -> int {
+	if depth >= 3 || t < ct.TYPE_FIRST_DYNAMIC {
+		return depth
+	}
+	h := ct.store_header(&c.store, t)
+	if h == nil || h.kind != .Object || (.Reference not_in h.object_flags) {
+		return depth
+	}
+	obj := ct.store_object(&c.store, t)
+	if obj == nil || len(obj.type_args) == 0 {
+		return depth
+	}
+	best := depth + 1
+	for a in obj.type_args {
+		d := _generic_ref_nesting_depth(c, a, depth + 1)
+		if d > best {
+			best = d
+			if best >= 3 {
+				return best
+			}
+		}
+	}
+	return best
+}
+
+@(private = "file", require_results)
+_is_global_function_type :: proc(c: ^Checker, target: ct.Type_Id) -> bool {
+	if c == nil || target == ct.TYPE_NONE {
+		return false
+	}
+	_ensure_globals_cached(c)
+	if c.global_function_sym == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	th := ct.store_header(&c.store, target)
+	if th == nil || th.kind != .Object || th.symbol == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	if .Is_Constructor_Type in th.object_flags {
+		return false
+	}
+	if th.symbol == c.global_function_sym {
+		return true
+	}
+	return binder.get_canonical_symbol(c.pb, th.symbol) == binder.get_canonical_symbol(c.pb, c.global_function_sym)
+}
+
+@(private = "file", require_results)
+_relater_variance_cache_has :: proc "contextless" (vc: ^Variance_Cache, sym: binder.Symbol_Id) -> bool {
+	if vc == nil || len(vc.entries) == 0 || sym == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	mask := vc.mask
+	h := u32(sym) * u32(2654435769)
+	slot := (h ~ (h >> 16)) & mask
+	for {
+		e := vc.entries[slot]
+		if e.sym == binder.SYMBOL_ID_NONE {
+			return false
+		}
+		if e.sym == sym {
+			return true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file", require_results)
+_can_use_variance_fast_path :: proc(c: ^Checker, target_type: ct.Type_Id) -> (can_use: bool, is_mutual_cycle: bool) {
+	if len(c.variance_cache.stack) == 0 {
+		return true, false
+	}
+	th := ct.store_header(&c.store, target_type)
+	if th == nil || th.symbol == binder.SYMBOL_ID_NONE {
+		return false, false
+	}
+	t_can := binder.get_canonical_symbol(c.pb, th.symbol)
+	stack_len := len(c.variance_cache.stack)
+	for active_sym, idx in c.variance_cache.stack {
+		if active_sym == t_can {
+			if idx < stack_len - 1 {
+				c.variance_cache.active_reliability |=
+					u8(ct.Relation_Result.Reports_Unmeasurable) | u8(ct.Relation_Result.Reports_Unreliable)
+				return false, true
+			}
+			return false, false
+		}
+	}
+	// Always allow built-in Array/ReadonlyArray and already-cached variances inside a probe,
+	// and allow 1 level of nested probing so mutually recursive builders (`A -> B -> A`) hit
+	// the `is_mutual_cycle` fast short-circuit immediately instead of structurally expanding `B`!
+	_ensure_globals_cached(c)
+	if t_can == c.global_array_sym || t_can == c.global_readonly_array_sym ||
+		_relater_variance_cache_has(&c.variance_cache, t_can) {
+		return true, false
+	}
+	return stack_len < 2, false
+}
+
+@(private = "file", require_results)
+_build_base_ref_mapper :: proc(c: ^Checker, ref_id, target_id: ct.Type_Id) -> ct.Mapper_Id {
+	obj := ct.store_object(&c.store, ref_id)
+	if obj == nil {
+		return ct.MAPPER_ID_NONE
+	}
+	if obj.mapper != ct.MAPPER_ID_NONE {
+		return obj.mapper
+	}
+	tobj := ct.store_object(&c.store, target_id)
+	if tobj == nil {
+		return ct.MAPPER_ID_NONE
+	}
+	n_tp := min(len(tobj.type_params), len(obj.type_args))
+	has_this := tobj.this_type != ct.TYPE_NONE
+	total := n_tp + (1 if has_this else 0)
+	if total == 0 {
+		return ct.MAPPER_ID_NONE
+	}
+	tp_stack: [16]ct.Type_Id = ---
+	arg_stack: [16]ct.Type_Id = ---
+	tps, tp_heap := _stack_or_heap_alloc(ct.Type_Id, tp_stack[:], total, c.heap_alloc)
+	args, arg_heap := _stack_or_heap_alloc(ct.Type_Id, arg_stack[:], total, c.heap_alloc)
+	defer {
+		if tp_heap {
+			delete(tps, c.heap_alloc)
+		}
+		if arg_heap {
+			delete(args, c.heap_alloc)
+		}
+	}
+	if len(tps) != total || len(args) != total {
+		return ct.MAPPER_ID_NONE
+	}
+	for i in 0 ..< n_tp {
+		tps[i] = tobj.type_params[i]
+		args[i] = obj.type_args[i]
+	}
+	if has_this {
+		tps[n_tp] = tobj.this_type
+		args[n_tp] = ref_id
+	}
+	m, _ := ct.make_array_mapper(&c.store, tps, args)
+	return m
+}
+
+// Fast-path relation via declared `extends` heritage chain (without materializing all methods of `source`).
+// Only returns `(.True/.Maybe, true)` on positive proof; falls back to structural comparison on `.False`.
+@(private = "file", require_results)
+_try_relate_via_base_type :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	kind: Relation_Kind,
+) -> (ct.Ternary, bool) {
+	th := ct.store_header(&c.store, target)
+	if th == nil || th.symbol == binder.SYMBOL_ID_NONE {
+		return .Unknown, false
+	}
+	t_can := binder.get_canonical_symbol(c.pb, th.symbol)
+	if t_can == binder.SYMBOL_ID_NONE {
+		return .Unknown, false
+	}
+
+	// Do not shortcut if target declaration has contravariant non-method `this`-typed callable properties.
+	t_decl := target
+	if (.Reference in th.object_flags) {
+		if tobj := ct.store_object(&c.store, target); tobj != nil && tobj.target != ct.TYPE_NONE {
+			t_decl = tobj.target
+		}
+	}
+	if t_decl_obj := ct.store_object(&c.store, t_decl); t_decl_obj != nil && t_decl_obj.this_type != ct.TYPE_NONE {
+		if .Members_Resolved in ct.store_object_flags(&c.store, t_decl) {
+			for p in t_decl_obj.props {
+				if .Method in p.flags {
+					continue
+				}
+				if p.type_id != ct.TYPE_NONE && ct.store_kind(&c.store, p.type_id) == .Object {
+					if po := ct.store_object(&c.store, p.type_id); po != nil && len(po.call_sigs) > 0 {
+						for sid in po.call_sigs {
+							if sig := ct.store_signature(&c.store, sid); sig != nil {
+								for prm in sig.params {
+									if prm.type_id == t_decl_obj.this_type {
+										return .Unknown, false
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Small stack-allocated BFS over `source`'s `extends` base chain (max 16 visited).
+	queue: [16]ct.Type_Id = ---
+	q_head := 0
+	q_tail := 1
+	queue[0] = source
+
+	for q_head < q_tail {
+		cur := queue[q_head]
+		q_head += 1
+
+		ch := ct.store_header(&c.store, cur)
+		if ch == nil || ch.kind != .Object {
+			continue
+		}
+
+		base_owner := cur
+		ref_mapper := ct.MAPPER_ID_NONE
+		if .Reference in ch.object_flags {
+			if cobj := ct.store_object(&c.store, cur); cobj != nil && cobj.target != ct.TYPE_NONE {
+				base_owner = cobj.target
+				ensure_object_members_resolved(c, base_owner)
+				ref_mapper = _build_base_ref_mapper(c, cur, base_owner)
+			} else {
+				continue
+			}
+		} else {
+			if ch.symbol == binder.SYMBOL_ID_NONE {
+				continue
+			}
+			ensure_object_members_resolved(c, base_owner)
+		}
+
+		bobj := ct.store_object(&c.store, base_owner)
+		if bobj == nil || len(bobj.base_types) == 0 {
+			continue
+		}
+
+		n_bases := len(bobj.base_types)
+		for bi in 0 ..< n_bases {
+			raw_b := ct.store_object(&c.store, base_owner).base_types[bi]
+			if raw_b == ct.TYPE_NONE || raw_b == cur {
+				continue
+			}
+			inst_b := instantiate_type(c, raw_b, ref_mapper) if ref_mapper != ct.MAPPER_ID_NONE else raw_b
+			if inst_b == ct.TYPE_NONE || inst_b == source {
+				continue
+			}
+
+			if inst_b == target {
+				return .True, true
+			}
+
+			bh := ct.store_header(&c.store, inst_b)
+			if bh != nil && bh.kind == .Object && bh.symbol != binder.SYMBOL_ID_NONE {
+				b_can := binder.get_canonical_symbol(c.pb, bh.symbol)
+				if b_can == t_can {
+					is_root := _is_relater_root(&c.relater)
+					_, _ = append(&c.relater.source_stack, source)
+					_, _ = append(&c.relater.target_stack, target)
+					r := _relate_types(c, inst_b, target, kind, false)
+					_ = pop(&c.relater.source_stack)
+					_ = pop(&c.relater.target_stack)
+					if r != .False {
+						if is_root {
+							clear(&c.relater.maybe_keys)
+							if r == .Maybe {
+								return .True, true
+							}
+						}
+						return r, true
+					}
+					if is_root {
+						clear(&c.relater.maybe_keys)
+					}
+					continue
+				}
+			}
+
+			if q_tail < len(queue) {
+				seen := false
+				for qi in 0 ..< q_tail {
+					if queue[qi] == inst_b {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					queue[q_tail] = inst_b
+					q_tail += 1
+				}
+			}
+		}
+	}
+
+	return .Unknown, false
 }
 
 @(private = "file", require_results)
@@ -3666,32 +4271,37 @@ _recursion_identity_key :: proc "contextless" (c: ^Checker, t: ct.Type_Id) -> (u
 			return 0, false
 		}
 		if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE {
+			if th := ct.store_header(&c.store, obj.target); th != nil && th.symbol != binder.SYMBOL_ID_NONE {
+				return (u64(1) << 56) | u64(th.symbol), true
+			}
 			return (u64(1) << 56) | u64(obj.target), true
 		}
 		if h.symbol != binder.SYMBOL_ID_NONE {
-			return (u64(2) << 56) | u64(h.symbol), true
+			return (u64(1) << 56) | u64(h.symbol), true
 		}
-		if obj.decl != binder.NODE_REF_NONE {
+		if obj.decl != binder.NODE_REF_NONE && obj.decl.node != 0 {
 			return (u64(3) << 56) | (u64(obj.decl.file) << 32) | u64(obj.decl.node), true
 		}
 	case .Mapped:
-		if md := ct.store_mapped(&c.store, t); md != nil && md.decl != binder.NODE_REF_NONE {
+		if md := ct.store_mapped(&c.store, t); md != nil && md.decl != binder.NODE_REF_NONE && md.decl.node != 0 {
 			return (u64(4) << 56) | (u64(md.decl.file) << 32) | u64(md.decl.node), true
 		}
 	case .Conditional:
-		if cd := ct.store_conditional(&c.store, t); cd != nil && cd.decl != binder.NODE_REF_NONE {
+		if cd := ct.store_conditional(&c.store, t); cd != nil && cd.decl != binder.NODE_REF_NONE && cd.decl.node != 0 {
 			return (u64(5) << 56) | (u64(cd.decl.file) << 32) | u64(cd.decl.node), true
 		}
 	}
 	return 0, false
 }
 
-// Fast-path relation for two generic Type_References sharing `target_type` (e.g. `Tree<Sub>` vs `Tree<Base>`).
+// Fast-path relation for two generic instantiations sharing `target_type` (e.g. `Tree<Sub>` vs `Tree<Base>`
+// or raw generic shell `ZodError` vs `ZodError<any>`).
 // Returns `(result, true)` if variance definitively decides the relation, or `(.Unknown, false)` to fall back structurally.
 @(private = "file", require_results)
 _relate_same_target_via_variance :: proc(
 	c: ^Checker,
-	source, target, target_type: ct.Type_Id,
+	src_args_in, tgt_args_in: []ct.Type_Id,
+	target_type: ct.Type_Id,
 	kind: Relation_Kind,
 ) -> (ct.Ternary, bool) {
 	th := ct.store_header(&c.store, target_type)
@@ -3699,27 +4309,17 @@ _relate_same_target_via_variance :: proc(
 		return .Unknown, false
 	}
 
-	variances, has_explicit := _get_type_param_variances_ex(c, th.symbol)
-	if len(variances) == 0 {
-		return .Unknown, false
-	}
-
-	// Copy type arguments because recursive relation calls may grow store arrays.
-	sobj := ct.store_object(&c.store, source)
-	tobj := ct.store_object(&c.store, target)
-	if sobj == nil || tobj == nil || len(sobj.type_args) != len(tobj.type_args) {
-		return .Unknown, false
-	}
-	n := min(len(sobj.type_args), len(variances))
-	if n == 0 {
+	// Copy type arguments BEFORE `_get_type_param_variances_ex` because variance probing may grow store arrays.
+	n_raw := min(len(src_args_in), len(tgt_args_in))
+	if n_raw == 0 || len(src_args_in) != len(tgt_args_in) {
 		return .Unknown, false
 	}
 
 	s_stack: [8]ct.Type_Id = ---
 	t_stack: [8]ct.Type_Id = ---
-	s_args, s_heap := _stack_or_heap_copy(sobj.type_args[:n], s_stack[:], c.heap_alloc)
-	t_args, t_heap := _stack_or_heap_copy(tobj.type_args[:n], t_stack[:], c.heap_alloc)
-	if len(s_args) != n || len(t_args) != n {
+	s_args, s_heap := _stack_or_heap_copy(src_args_in[:n_raw], s_stack[:], c.heap_alloc)
+	t_args, t_heap := _stack_or_heap_copy(tgt_args_in[:n_raw], t_stack[:], c.heap_alloc)
+	if len(s_args) != n_raw || len(t_args) != n_raw {
 		if s_heap {
 			delete(s_args, c.heap_alloc)
 		}
@@ -3735,6 +4335,15 @@ _relate_same_target_via_variance :: proc(
 		if t_heap {
 			delete(t_args, c.heap_alloc)
 		}
+	}
+
+	variances, has_explicit := _get_type_param_variances_ex(c, th.symbol)
+	if len(variances) == 0 {
+		return .Unknown, false
+	}
+	n := min(n_raw, len(variances))
+	if n == 0 {
+		return .Unknown, false
 	}
 
 	result := ct.Ternary.True
