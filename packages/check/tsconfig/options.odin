@@ -25,6 +25,8 @@ Module_Kind :: enum u8 {
 	NodeNext = 4,
 	Preserve = 5,
 	CommonJS = 6,
+	ES2015   = 7,
+	None     = 8,
 }
 
 // Module resolution algorithm.
@@ -259,9 +261,9 @@ finalize_compiler_options :: proc "contextless" (opts: ^Compiler_Options) {
 			opts.module_resolution = .Node16
 		case .NodeNext:
 			opts.module_resolution = .NodeNext
-		case .Preserve, .ESNext, .ES2022, .ES2020:
+		case .Preserve, .ESNext, .ES2022, .ES2020, .ES2015:
 			opts.module_resolution = .Bundler
-		case .CommonJS:
+		case .CommonJS, .None:
 			opts.module_resolution = .Node10
 		}
 	}
@@ -492,6 +494,9 @@ parse_module_kind :: proc "contextless" (s: string) -> (Module_Kind, bool) {
 	if ascii_eq_fold(s, "es2020") {
 		return .ES2020, true
 	}
+	if ascii_eq_fold(s, "es2015") || ascii_eq_fold(s, "es6") {
+		return .ES2015, true
+	}
 	if ascii_eq_fold(s, "node16") {
 		return .Node16, true
 	}
@@ -503,6 +508,9 @@ parse_module_kind :: proc "contextless" (s: string) -> (Module_Kind, bool) {
 	}
 	if ascii_eq_fold(s, "commonjs") {
 		return .CommonJS, true
+	}
+	if ascii_eq_fold(s, "none") {
+		return .None, true
 	}
 	return .ESNext, false
 }

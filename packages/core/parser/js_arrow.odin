@@ -152,7 +152,7 @@ try_parse_generic_arrow_function :: #force_no_inline proc "contextless" (
 
 	cp := checkpoint(p)
 	type_params, has_trailing_comma := parse_ts_type_parameters_with_trailing_comma(p, false, true)
-	if type_params == nil || has_fatal_error(p) || !at(p, .L_Paren) {
+	if type_params == nil || has_fatal_error(p) || (p.bag != nil && len(p.bag.items) != cp.lex_cp.diag_len) || !at(p, .L_Paren) {
 		rewind(p, cp)
 		return nil, false
 	}

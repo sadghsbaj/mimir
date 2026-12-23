@@ -1391,3 +1391,51 @@ test_unused_and_unreachable_strict_flags :: proc(t: ^testing.T) {
 		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_option_type"))
 	}
 }
+
+@(test)
+test_module_kind_es2015_es6_and_none :: proc(t: ^testing.T) {
+	// Direct case-insensitive parsing of ES2015, ES6 alias, and None.
+	{
+		m1, ok1 := parse_module_kind("es2015")
+		testing.expect(t, ok1)
+		testing.expect_value(t, m1, Module_Kind.ES2015)
+
+		m2, ok2 := parse_module_kind("ES6")
+		testing.expect(t, ok2)
+		testing.expect_value(t, m2, Module_Kind.ES2015)
+
+		m3, ok3 := parse_module_kind("None")
+		testing.expect(t, ok3)
+		testing.expect_value(t, m3, Module_Kind.None)
+	}
+
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// Full tsconfig parsing + derived moduleResolution defaults.
+	for mod_str in ([2]string{"ES2015", "es6"}) {
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		src := `{ "compilerOptions": { "module": "ES2015" } }` if mod_str == "ES2015" else `{ "compilerOptions": { "module": "es6" } }`
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", src, &bag)
+		testing.expect(t, !res.has_errors)
+		testing.expect_value(t, len(bag.items), 0)
+		testing.expect_value(t, res.config.options.module, Module_Kind.ES2015)
+		testing.expect_value(t, res.config.options.module_resolution, Module_Resolution.Bundler)
+	}
+
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{ "compilerOptions": { "module": "none" } }`, &bag)
+		testing.expect(t, !res.has_errors)
+		testing.expect_value(t, len(bag.items), 0)
+		testing.expect_value(t, res.config.options.module, Module_Kind.None)
+		testing.expect_value(t, res.config.options.module_resolution, Module_Resolution.Node10)
+	}
+}

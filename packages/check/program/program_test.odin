@@ -2049,3 +2049,100 @@ test_program_parse_arenas_trimmed_after_parallel_wave :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_json_import_attributes_and_esm_format_metadata :: proc(t: ^testing.T) {
+	// 1. `with { type: "json" }` and `typeof import("./a.json", { with: { type: "json" } })`
+	//    resolve `.json` even when `resolveJsonModule` is false.
+	{
+		mem_files := [?]Memory_File{
+			{path = "/j/package.json", content = `{"name": "j", "type": "module"}`},
+			{path = "/j/a.json", content = `{"key": "value"}`},
+			{path = "/j/b.mts", content = `
+import a from "./a.json" with { type: "json" };
+export type T = typeof import("./a.json", { with: { type: "json" } });
+export const x = a;
+`},
+			{path = "/j/c.cts", content = `export const y = 1;`},
+			{path = "/j/d.ts", content = `export const z = 2;`},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/j"
+		cfg.options.no_lib = true
+		cfg.options.module = .NodeNext
+		cfg.options.module_resolution = .NodeNext
+		cfg.options.resolve_json_module = false
+		cfg.options.present += {.No_Lib, .Module, .Module_Resolution, .Resolve_Json_Module}
+
+		p, ok := program_load_memory(
+			mem_files[:],
+			[]string{"/j/b.mts", "/j/c.cts", "/j/d.ts"},
+			cfg,
+			context.allocator,
+		)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "JSON import with `with { type: \"json\" }` must load without errors")
+
+		_, has_json := program_file_by_path(p, "/j/a.json")
+		testing.expect(t, has_json, "a.json must be resolved and loaded")
+
+		b_meta, has_b := program_file_by_path(p, "/j/b.mts")
+		c_meta, has_c := program_file_by_path(p, "/j/c.cts")
+		d_meta, has_d := program_file_by_path(p, "/j/d.ts")
+		testing.expect(t, has_b && has_c && has_d)
+		if has_b {
+			testing.expect(t, program_file_is_esm_format(p, b_meta.file_id))
+		}
+		if has_c {
+			testing.expect(t, !program_file_is_esm_format(p, c_meta.file_id))
+		}
+		if has_d {
+			testing.expect(t, program_file_is_esm_format(p, d_meta.file_id))
+		}
+	}
+
+	// 2. Without `with { type: "json" }` and with `resolveJsonModule = false`, `.json` stays unresolved.
+	{
+		mem_files := [?]Memory_File{
+			{path = "/j2/a.json", content = `{"key": "value"}`},
+			{path = "/j2/b.mts", content = `import a from "./a.json"; export const x = a;`},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/j2"
+		cfg.options.no_lib = true
+		cfg.options.module = .NodeNext
+		cfg.options.module_resolution = .NodeNext
+		cfg.options.resolve_json_module = false
+		cfg.options.present += {.No_Lib, .Module, .Module_Resolution, .Resolve_Json_Module}
+
+		p, ok := program_load_memory(mem_files[:], []string{"/j2/b.mts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && !ok, "plain JSON import without resolveJsonModule or attributes must fail")
+	}
+
+	// 3. CommonJS module option marks `.ts` files as CJS while keeping `.mts` as ESM.
+	{
+		mem_files := [?]Memory_File{
+			{path = "/cjs/index.ts", content = `export const x = 1;`},
+			{path = "/cjs/esm.mts", content = `export const y = 2;`},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/cjs"
+		cfg.options.no_lib = true
+		cfg.options.module = .CommonJS
+		cfg.options.present += {.No_Lib, .Module}
+
+		p, ok := program_load_memory(mem_files[:], []string{"/cjs/index.ts", "/cjs/esm.mts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok)
+		ts_meta, has_ts := program_file_by_path(p, "/cjs/index.ts")
+		mts_meta, has_mts := program_file_by_path(p, "/cjs/esm.mts")
+		testing.expect(t, has_ts && has_mts)
+		if has_ts {
+			testing.expect(t, !program_file_is_esm_format(p, ts_meta.file_id))
+		}
+		if has_mts {
+			testing.expect(t, program_file_is_esm_format(p, mts_meta.file_id))
+		}
+	}
+}

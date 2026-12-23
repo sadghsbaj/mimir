@@ -294,11 +294,15 @@ _interner_insert_copy_miss :: #force_no_inline proc(it: ^Interner, s: string, id
 		return ATOM_NONE, .Out_Of_Memory
 	}
 
-	if err := reserve(&it.entries, len(it.entries) + 1); err != nil {
-		return ATOM_NONE, err
+	if len(it.entries) == cap(it.entries) {
+		if err := reserve(&it.entries, max(cap(it.entries) * 2, 16)); err != nil {
+			return ATOM_NONE, err
+		}
 	}
-	if err := reserve(&it.owned_copies, len(it.owned_copies) + 1); err != nil {
-		return ATOM_NONE, err
+	if len(it.owned_copies) == cap(it.owned_copies) {
+		if err := reserve(&it.owned_copies, max(cap(it.owned_copies) * 2, 16)); err != nil {
+			return ATOM_NONE, err
+		}
 	}
 
 	raw, clone_err := non_zero_make([]u8, len(s), it.allocator)

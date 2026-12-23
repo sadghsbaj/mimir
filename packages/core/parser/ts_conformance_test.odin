@@ -1056,3 +1056,58 @@ test_deterministic_ts_partial_ast_safety_fuzz :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, total_parses, 600)
 }
+
+@(test)
+test_ts_angle_bracket_function_type_assertion_rewind :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {reserve_size = 2 * 1024 * 1024, commit_size = 64 * 1024}), nil)
+	defer arena.destroy(&a)
+
+	// Angle-bracket assertions whose target is a parenthesized function type must rewind
+	// cleanly out of try_parse_generic_arrow_function in BOTH Fail_Fast and Sync_Statements modes.
+	assertion_cases := [?]string{
+		"var f = <(s: string) => number> null;",
+		"for (var a = <(s: string) => number> null; ; ) { break; }",
+		"const g = <(a: number, b?: string) => boolean>(x);",
+	}
+	modes := [2]Recovery_Mode{.Fail_Fast, .Sync_Statements}
+
+	for mode in modes {
+		for src in assertion_cases {
+			arena.reset(&a)
+			bag: diag.Diag_Bag
+			testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), nil)
+
+			sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "cast.ts", src, source.descriptor_ts(.Unambiguous))
+			testing.expect_value(t, sf_err, nil)
+
+			res := parse(&a, &sf, &bag, Parse_Options{recovery_mode = mode})
+			testing.expectf(t, len(bag.items) == 0, "expected 0 diags for `%s` (mode=%v), got %d", src, mode, len(bag.items))
+			testing.expect(t, res.program != nil && len(res.program.body) == 1)
+			if res.program != nil {
+				testing.expect(t, .Ts_Type_Assertion in res.program.present_kinds, "must parse as Ts_Type_Assertion")
+			}
+		}
+	}
+
+	// Genuine generic arrow functions must continue to parse cleanly as Arrow_Function_Expr.
+	arrow_cases := [?]string{
+		"const id = <T>(x: T): T => x;",
+		"const pair = <T, U>(a: T, b: U) => [a, b];",
+		"const asyncFn = async <T>(x: T) => x;",
+	}
+	for mode in modes {
+		for src in arrow_cases {
+			arena.reset(&a)
+			bag: diag.Diag_Bag
+			testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), nil)
+
+			sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "arrow.ts", src, source.descriptor_ts(.Unambiguous))
+			testing.expect_value(t, sf_err, nil)
+
+			res := parse(&a, &sf, &bag, Parse_Options{recovery_mode = mode})
+			testing.expectf(t, len(bag.items) == 0, "expected 0 diags for `%s` (mode=%v), got %d", src, mode, len(bag.items))
+			testing.expect(t, res.program != nil && .Arrow_Function_Expr in res.program.present_kinds)
+		}
+	}
+}

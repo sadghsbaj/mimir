@@ -1429,3 +1429,82 @@ test_os_realpath_ancestor_symlink_and_loop_detection :: proc(t: ^testing.T) {
 	testing.expect(t, !lp2_ok, "mutual symlink loop must return ok=false")
 	testing.expect_value(t, lp2, "")
 }
+
+@(test)
+test_package_imports_root_wildcard_json_attr_and_esm_helper :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {reserve_size = 1024 * 1024, commit_size = 64 * 1024}), nil)
+	defer arena.destroy(&a)
+
+	fs: Mem_FS
+	mem_fs_init(&fs)
+	defer mem_fs_destroy(&fs)
+
+	mem_fs_add_file(&fs, "/proj/package.json", `{
+		"name": "root-wild",
+		"private": true,
+		"type": "module",
+		"imports": {
+			"#/*": "./src/*"
+		}
+	}`)
+	mem_fs_add_file(&fs, "/proj/src/foo.ts")
+	mem_fs_add_file(&fs, "/proj/src/features/bar.ts")
+	mem_fs_add_file(&fs, "/proj/src/nested/deep/baz.ts")
+	mem_fs_add_file(&fs, "/proj/index.ts")
+	mem_fs_add_file(&fs, "/proj/index.mts")
+	mem_fs_add_file(&fs, "/proj/index.cts")
+	mem_fs_add_file(&fs, "/proj/data.json", `{"k": 1}`)
+	mem_fs_add_file(&fs, "/proj/cjs-pkg/package.json", `{"name": "cjs-pkg", "type": "commonjs"}`)
+	mem_fs_add_file(&fs, "/proj/cjs-pkg/index.ts")
+	mem_fs_add_file(&fs, "/proj/cjs-pkg/esm.mts")
+
+	r: Resolver
+	resolver_init(&r, &a, mem_fs_hooks(&fs), Resolve_Options{
+		mode                = .NodeNext,
+		base_dir            = "/proj",
+		resolve_json_module = false,
+	})
+	defer resolver_destroy(&r)
+
+	// 1. `#/*` root wildcard resolves from both ESM and CJS containing files.
+	r_esm := resolve_module(&r, "/proj/index.mts", "#/foo.js", .ESM_Import)
+	testing.expect_value(t, r_esm.kind, Resolved_Module_Kind.Source_TS)
+	testing.expect_value(t, r_esm.resolved_path, "/proj/src/foo.ts")
+
+	r_deep := resolve_module(&r, "/proj/index.cts", "#/nested/deep/baz.js", .CJS_Require)
+	testing.expect_value(t, r_deep.kind, Resolved_Module_Kind.Source_TS)
+	testing.expect_value(t, r_deep.resolved_path, "/proj/src/nested/deep/baz.ts")
+
+	// Bare "#" and "#/" remain rejected.
+	testing.expect_value(t, resolve_module(&r, "/proj/index.ts", "#", .ESM_Import).kind, Resolved_Module_Kind.Unresolved)
+	testing.expect_value(t, resolve_module(&r, "/proj/index.ts", "#/", .ESM_Import).kind, Resolved_Module_Kind.Unresolved)
+
+	// Under Node16, `#/*` root wildcard is NOT supported (Node 20.10+ / NodeNext / Bundler only).
+	r16: Resolver
+	resolver_init(&r16, &a, mem_fs_hooks(&fs), Resolve_Options{
+		mode     = .Node16,
+		base_dir = "/proj",
+	})
+	defer resolver_destroy(&r16)
+	testing.expect_value(t, resolve_module(&r16, "/proj/index.ts", "#/foo.js", .ESM_Import).kind, Resolved_Module_Kind.Unresolved)
+
+	// 2. Explicit JSON attribute allowance resolves `.json` without polluting default cache entries.
+	r_json_plain := resolve_module(&r, "/proj/index.mts", "./data.json", .ESM_Import)
+	testing.expect_value(t, r_json_plain.kind, Resolved_Module_Kind.Unresolved)
+
+	r_json_attr := resolve_module_with_json(&r, "/proj/index.mts", "./data.json", .ESM_Import, true)
+	testing.expect_value(t, r_json_attr.kind, Resolved_Module_Kind.Json)
+	testing.expect_value(t, r_json_attr.resolved_path, "/proj/data.json")
+
+	// Plain lookup must still hit its own cache entry and remain unresolved.
+	r_json_plain2 := resolve_module(&r, "/proj/index.mts", "./data.json", .ESM_Import)
+	testing.expect_value(t, r_json_plain2.kind, Resolved_Module_Kind.Unresolved)
+
+	// 3. Exported `file_is_esm_module` helper handles extensions + nearest package.json `"type"`.
+	testing.expect(t, file_is_esm_module(&r, "/proj/index.ts"))
+	testing.expect(t, file_is_esm_module(&r, "/proj/index.mts"))
+	testing.expect(t, !file_is_esm_module(&r, "/proj/index.cts"))
+	testing.expect(t, !file_is_esm_module(&r, "/proj/cjs-pkg/index.ts"))
+	testing.expect(t, file_is_esm_module(&r, "/proj/cjs-pkg/esm.mts"))
+}

@@ -1205,3 +1205,54 @@ test_paged_pool_pointer_stability_and_uaf_torture :: proc(t: ^testing.T) {
 		testing.expect_value(t, Type_Id(mapper0_ptr.b), TYPE_BOOLEAN)
 	}
 }
+
+@(test)
+test_intersection_union_distribution_complexity_cap :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+	arena_alloc := arena.allocator(&a)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, arena_alloc, context.allocator), nil)
+	defer store_destroy(&s)
+
+	// Build 5 disjoint 10-member unions of distinct object types: 10^5 == 100,000 == MAX_UNION_CONSTITUENTS.
+	unions: [5]Type_Id
+	for ui in 0 ..< 5 {
+		members: [10]Type_Id
+		for mi in 0 ..< 10 {
+			oid, oerr := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}, binder.Symbol_Id(ui * 100 + mi + 1))
+			testing.expect_value(t, oerr, nil)
+			members[mi] = oid
+		}
+		u, uerr := make_union(&s, members[:])
+		testing.expect_value(t, uerr, nil)
+		unions[ui] = u
+	}
+
+	// 1. 3 unions -> product 1,000 <= MAX_INTERSECTION_DISTRIBUTION (1024): distributes without error.
+	inter3, err3 := make_intersection(&s, unions[:3])
+	testing.expect_value(t, err3, nil)
+	testing.expect(t, !s.union_complexity_exceeded)
+	testing.expect_value(t, store_kind(&s, inter3), Type_Kind.Union)
+
+	// 2. 4 unions -> product 10,000 (between 1024 and 100,000): skips distribution, keeps intersection, no TS2590.
+	inter4, err4 := make_intersection(&s, unions[:4])
+	testing.expect_value(t, err4, nil)
+	testing.expect(t, !s.union_complexity_exceeded)
+	testing.expect_value(t, store_kind(&s, inter4), Type_Kind.Intersection)
+
+	// 3. 5 unions -> product 100,000 >= MAX_UNION_CONSTITUENTS: sets union_complexity_exceeded and returns TYPE_ERROR.
+	inter5, err5 := make_intersection(&s, unions[:5])
+	testing.expect_value(t, err5, nil)
+	testing.expect_value(t, inter5, TYPE_ERROR)
+	testing.expect(t, s.union_complexity_exceeded, "10^5 intersection cross-product must trigger TS2590 cap")
+
+	// 4. Left-associative `(U1 & U2 & U3 & U4) & U5` also flattens and triggers the 100,000 cap.
+	s.union_complexity_exceeded = false
+	inter_step, err_step := make_intersection2(&s, inter4, unions[4])
+	testing.expect_value(t, err_step, nil)
+	testing.expect_value(t, inter_step, TYPE_ERROR)
+	testing.expect(t, s.union_complexity_exceeded, "chained intersection reaching 10^5 must trigger TS2590 cap")
+}

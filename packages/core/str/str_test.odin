@@ -667,3 +667,56 @@ test_js_string_simd_chunk_boundaries :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_interner_copy_geometric_growth :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	tracked := mem.tracking_allocator(&track)
+
+	{
+		it: Interner
+		testing.expect_value(t, interner_init(&it, {}, tracked), mem.Allocator_Error.None)
+		defer interner_destroy(&it)
+
+		buf: [32]u8
+		prev_owned_cap := cap(it.owned_copies)
+		owned_resizes := 0
+		prev_entries_cap := cap(it.entries)
+		entries_resizes := 0
+
+		COUNT :: 10_000
+		for i in 0 ..< COUNT {
+			s := fmt.bprintf(buf[:], "tpl_sym_%d", i)
+			a, err := interner_intern_copy(&it, s)
+			testing.expect_value(t, err, mem.Allocator_Error.None)
+			testing.expect_value(t, interner_str(&it, a), s)
+
+			if cap(it.owned_copies) != prev_owned_cap {
+				owned_resizes += 1
+				prev_owned_cap = cap(it.owned_copies)
+			}
+			if cap(it.entries) != prev_entries_cap {
+				entries_resizes += 1
+				prev_entries_cap = cap(it.entries)
+			}
+		}
+
+		// Geometric doubling over 10,000 items takes O(log2 N) (~11-15) resizes, never O(N).
+		testing.expectf(t, owned_resizes <= 20, "owned_copies resized %d times (expected geometric growth)", owned_resizes)
+		testing.expectf(t, entries_resizes <= 20, "entries resized %d times (expected geometric growth)", entries_resizes)
+		testing.expect(t, cap(it.owned_copies) >= COUNT)
+		testing.expect(t, cap(it.entries) >= COUNT)
+
+		// Verify lookup hits and exact round-trip for boundary items.
+		a0, ok0 := interner_lookup(&it, "tpl_sym_0")
+		a_last, ok_last := interner_lookup(&it, "tpl_sym_9999")
+		testing.expect(t, ok0 && ok_last)
+		testing.expect_value(t, interner_str(&it, a0), "tpl_sym_0")
+		testing.expect_value(t, interner_str(&it, a_last), "tpl_sym_9999")
+	}
+
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+

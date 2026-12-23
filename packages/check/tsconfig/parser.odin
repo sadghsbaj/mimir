@@ -923,7 +923,7 @@ parse_compiler_options :: proc(
 				out.present += {.Module}
 			} else {
 				ctx.has_errors = true
-				emit_error(ctx.bag, sid, m.value.span, "tsconfig.invalid_module", "ESNext | ES2022 | ES2020 | Node16 | NodeNext | Preserve | CommonJS", s, "unsupported compilerOptions.module value")
+				emit_error(ctx.bag, sid, m.value.span, "tsconfig.invalid_module", "ESNext | ES2022 | ES2020 | ES2015 | Node16 | NodeNext | Preserve | CommonJS | None", s, "unsupported compilerOptions.module value")
 			}
 		}
 	}

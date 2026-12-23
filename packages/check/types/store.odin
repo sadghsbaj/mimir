@@ -2920,23 +2920,29 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 	}
 
 	// Distribute bounded intersections over union constituents: (A | B) & C => (A & C) | (B & C).
+	// Also enforce TS2590 complexity cap when the cumulative union cross-product reaches MAX_UNION_CONSTITUENTS.
 	if has_union {
-		product := 1
-		can_distribute := true
+		product := u64(1)
+		complexity_exceeded := false
 		for t in items {
 			th := paged_pool_get(&s.headers, int(t))
 			if th.kind == .Union {
-				u_len := len(paged_pool_get(&s.unions, int(th.payload_idx)).types)
+				u_len := u64(len(paged_pool_get(&s.unions, int(th.payload_idx)).types))
 				if u_len > 0 {
-					if product > MAX_INTERSECTION_DISTRIBUTION / u_len {
-						can_distribute = false
+					if u_len >= u64(MAX_UNION_CONSTITUENTS) ||
+					   product >= (u64(MAX_UNION_CONSTITUENTS) + u_len - 1) / u_len {
+						complexity_exceeded = true
 						break
 					}
 					product *= u_len
 				}
 			}
 		}
-		if can_distribute && product <= MAX_INTERSECTION_DISTRIBUTION {
+		if complexity_exceeded {
+			s.union_complexity_exceeded = true
+			return TYPE_ERROR, nil
+		}
+		if product <= u64(MAX_INTERSECTION_DISTRIBUTION) {
 			return _distribute_intersection_over_unions(s, items)
 		}
 	}

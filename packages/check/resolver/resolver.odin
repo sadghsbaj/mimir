@@ -83,6 +83,20 @@ resolve_module :: proc(
 	specifier: string,
 	kind: Import_Kind,
 ) -> Resolved_Module {
+	return resolve_module_with_json(r, containing_file, specifier, kind, false)
+}
+
+// Resolve a module `specifier` imported from `containing_file` under `kind`,
+// optionally allowing `.json` resolution even when `opts.resolve_json_module` is false
+// (e.g. for imports carrying `with { type: "json" }` or `assert { type: "json" }`).
+@(require_results)
+resolve_module_with_json :: proc(
+	r: ^Resolver,
+	containing_file: string,
+	specifier: string,
+	kind: Import_Kind,
+	allow_json: bool,
+) -> Resolved_Module {
 	if r == nil || r.arena == nil || len(specifier) == 0 {
 		return {}
 	}
@@ -95,13 +109,16 @@ resolve_module :: proc(
 	containing_dir := _containing_dir_buf(r, dir_buf[:], containing_file)
 
 	// In Node16/NodeNext, `import type` depends on containing file extension (.mts vs .cts).
-	// Encode the effective ESM flag into the cache discriminator for `.Type_Import` so
-	// `.mts` and `.cts` files in the same directory never collide in the cache.
+	// Encode the effective ESM flag (bit 7) and explicit JSON attribute allowance (bit 6)
+	// into the cache discriminator so distinct resolution modes never collide in the cache.
 	cache_disc := u8(kind)
 	if kind == .Type_Import && (r.opts.mode == .Node16 || r.opts.mode == .NodeNext) {
 		if _file_is_esm_module(r, containing_file, containing_dir) {
-			cache_disc = 0x80 | u8(kind)
+			cache_disc |= 0x80
 		}
+	}
+	if allow_json && !r.opts.resolve_json_module {
+		cache_disc |= 0x40
 	}
 
 	key_buf: [1024]u8 = ---
@@ -113,7 +130,7 @@ resolve_module :: proc(
 	r.cache_misses += 1
 
 	ext_mask := _Ext_Mask{.TypeScript, .Declaration, .JavaScript}
-	if r.opts.resolve_json_module {
+	if r.opts.resolve_json_module || allow_json {
 		ext_mask += {.Json}
 	}
 
@@ -126,6 +143,19 @@ resolve_module :: proc(
 		r.res_cache[owned_key] = res
 	}
 	return res
+}
+
+// Determine whether `file_path` is an ES module (vs CommonJS) under Node/TypeScript rules:
+// `.mts`/`.mjs`/`.d.mts` (and configured extra source extensions) -> true;
+// `.cts`/`.cjs`/`.d.cts` -> false; otherwise nearest `package.json` `"type": "module"`.
+@(require_results)
+file_is_esm_module :: proc(r: ^Resolver, file_path: string) -> bool {
+	if r == nil || len(file_path) == 0 {
+		return false
+	}
+	dir_buf: [1024]u8 = ---
+	dir := _containing_dir_buf(r, dir_buf[:], file_path)
+	return _file_is_esm_module(r, file_path, dir)
 }
 
 // Resolve a `/// <reference types="..." />` or `tsconfig` `types` entry from `containing_file`.
@@ -459,9 +489,10 @@ _resolve_uncached_with_esm :: proc(
 		return _try_ambient_fallback(r, specifier)
 	}
 
-	// 3. Subpath `#imports` via nearest `package.json`.
+	// 3. Subpath `#imports` via nearest `package.json` (`#/*` root wildcard requires NodeNext/Bundler, not Node16).
 	if supports_exports && specifier[0] == '#' {
-		if specifier != "#" && !strings.has_prefix(specifier, "#/") {
+		allow_root_wildcard := r.opts.mode != .Node16
+		if specifier != "#" && specifier != "#/" && (allow_root_wildcard || !strings.has_prefix(specifier, "#/")) {
 			if pkg := find_nearest_package_json(r, containing_dir); pkg != nil && pkg.has_imports {
 				priority := ext_mask & _EXT_PRIORITY
 				if priority != {} {

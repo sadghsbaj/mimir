@@ -75,6 +75,7 @@ Program_File_Meta :: struct {
 	kind:                Program_File_Kind,
 	is_external_lib:     bool,
 	is_declaration_file: bool,
+	is_esm_format:       bool,
 	user_data_host:      source.Host_Format, // host format from Preprocess_File_Result.desc.host when handled == true
 	sf:                  ^source.Source_File,
 	prog:                ^ast.Program,
@@ -734,6 +735,19 @@ program_file_by_id :: #force_inline proc "contextless" (
 	return &p.files[file_id], true
 }
 
+// Return true iff `file_id` uses ESM module format (based on `.mts`/`.mjs`/`.cts`/`.cjs` extension,
+// nearest `package.json` `"type"`, and `Program.options.module`).
+@(require_results)
+program_file_is_esm_format :: #force_inline proc "contextless" (
+	p: ^Program,
+	file_id: binder.File_Id,
+) -> bool {
+	if p == nil || file_id == binder.FILE_ID_NONE || int(file_id) >= len(p.files) {
+		return false
+	}
+	return p.files[file_id].is_esm_format
+}
+
 // Return the slice of root `binder.File_Id`s in deterministic load order.
 @(require_results)
 program_root_files :: #force_inline proc "contextless" (p: ^Program) -> []binder.File_Id {
@@ -986,6 +1000,7 @@ _File_Mod_Req :: struct {
 	specifier:   string,
 	span:        sp.Span,
 	import_kind: resolver.Import_Kind,
+	allow_json:  bool,
 }
 
 @(private = "file")
@@ -1633,6 +1648,7 @@ _load_files_internal :: proc(
 						specifier   = spec,
 						span        = req.span,
 						import_kind = ik,
+						allow_json  = _has_json_import_attr(req.attributes),
 					})
 				}
 			}
@@ -1661,7 +1677,7 @@ _load_files_internal :: proc(
 		}
 
 		for req in file_reqs {
-			rm := resolver.resolve_module(&res, cur_path, req.specifier, req.import_kind)
+			rm := resolver.resolve_module_with_json(&res, cur_path, req.specifier, req.import_kind, req.allow_json)
 			if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
 				target_path := _norm_owned(&p.arena, rm.resolved_path)
 				target_idx, _ := _enqueue_user_file(
@@ -1728,21 +1744,25 @@ _load_files_internal :: proc(
 					for inner_stmt in mb.body {
 						inner_spec := ""
 						inner_kind := resolver.Import_Kind.ESM_Import
+						inner_allow_json := false
 						#partial switch is in inner_stmt {
 						case ^ast.Export_All_Declaration:
 							if is != nil && is.source != nil && len(is.source.value) > 0 {
 								inner_spec = string(is.source.value)
 								inner_kind = .Type_Import if is.export_kind == .Type else .ESM_Import
+								inner_allow_json = _with_clause_has_json_attr(is.with_clause)
 							}
 						case ^ast.Export_From_Declaration:
 							if is != nil && is.source != nil && len(is.source.value) > 0 {
 								inner_spec = string(is.source.value)
 								inner_kind = .Type_Import if is.export_kind == .Type else .ESM_Import
+								inner_allow_json = _with_clause_has_json_attr(is.with_clause)
 							}
 						case ^ast.Import_Declaration:
 							if is != nil && is.source != nil && len(is.source.value) > 0 {
 								inner_spec = string(is.source.value)
 								inner_kind = .Type_Import if is.import_kind == .Type else .ESM_Import
+								inner_allow_json = _with_clause_has_json_attr(is.with_clause)
 							}
 						case ^ast.Ts_Import_Equals_Declaration:
 							if is != nil {
@@ -1755,7 +1775,7 @@ _load_files_internal :: proc(
 						if len(inner_spec) == 0 {
 							continue
 						}
-						rm := resolver.resolve_module(&res, cur_path, inner_spec, inner_kind)
+						rm := resolver.resolve_module_with_json(&res, cur_path, inner_spec, inner_kind, inner_allow_json)
 						if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
 							target_path := _norm_owned(&p.arena, rm.resolved_path)
 							target_idx, _ := _enqueue_user_file(
@@ -2050,6 +2070,7 @@ _load_files_internal :: proc(
 			kind                = pf.kind,
 			is_external_lib     = pf.is_external_lib,
 			is_declaration_file = pf.is_declaration_file,
+			is_esm_format       = _compute_file_is_esm_format(&res, pf.path, p.options.module),
 			user_data_host      = pf.user_data_host,
 			sf                  = pf.sf,
 			prog                = pf.prog,
@@ -2811,11 +2832,127 @@ _collect_import_type_reqs :: proc(
 				specifier   = spec,
 				span        = req_span,
 				import_kind = .Type_Import,
+				allow_json  = _import_type_has_json_attr(it.options),
 			})
 			return .Continue
 		},
 	}
 	ast.walk_program(prog, &visitor, &walk_ctx)
+}
+
+@(private = "file", require_results)
+_has_json_import_attr :: proc "contextless" (attrs: []syntax.Import_Attribute) -> bool {
+	for attr in attrs {
+		if string(attr.key.name) == "type" && string(attr.value.name) == "json" {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_with_clause_has_json_attr :: proc "contextless" (wc: ^ast.With_Clause) -> bool {
+	if wc == nil {
+		return false
+	}
+	for entry in wc.with_entries {
+		if entry == nil || entry.value == nil || string(entry.value.value) != "json" {
+			continue
+		}
+		key_str := ""
+		switch k in entry.key {
+		case ^ast.Ident_Name:
+			if k != nil {
+				key_str = k.name
+			}
+		case ^ast.String_Literal:
+			if k != nil {
+				key_str = string(k.value)
+			}
+		}
+		if key_str == "type" {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_obj_prop_static_key :: proc "contextless" (prop: ^ast.Object_Property) -> string {
+	if prop == nil || (.Computed in prop.flags) {
+		return ""
+	}
+	if prop.key == nil {
+		return prop.ident_key.name
+	}
+	#partial switch k in prop.key {
+	case ^ast.Ident_Name:
+		return k.name if k != nil else ""
+	case ^ast.String_Literal:
+		return string(k.value) if k != nil else ""
+	}
+	return ""
+}
+
+@(private = "file", require_results)
+_import_type_has_json_attr :: proc "contextless" (opts: ^ast.Object_Expr) -> bool {
+	if opts == nil {
+		return false
+	}
+	for item in opts.properties {
+		prop, is_prop := item.(^ast.Object_Property)
+		if !is_prop || prop == nil {
+			continue
+		}
+		k := _obj_prop_static_key(prop)
+		if k != "with" && k != "assert" {
+			continue
+		}
+		inner_obj, is_obj := prop.value.(^ast.Object_Expr)
+		if !is_obj || inner_obj == nil {
+			continue
+		}
+		for inner_item in inner_obj.properties {
+			ip, is_ip := inner_item.(^ast.Object_Property)
+			if !is_ip || ip == nil {
+				continue
+			}
+			if _obj_prop_static_key(ip) != "type" {
+				continue
+			}
+			if sval, is_str := ip.value.(^ast.String_Literal); is_str && sval != nil && string(sval.value) == "json" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_compute_file_is_esm_format :: proc(
+	res: ^resolver.Resolver,
+	file_path: string,
+	mod_kind: tsconfig.Module_Kind,
+) -> bool {
+	if _ends_with_ascii_ci(file_path, ".mts") ||
+	   _ends_with_ascii_ci(file_path, ".mjs") ||
+	   _ends_with_ascii_ci(file_path, ".d.mts") {
+		return true
+	}
+	if _ends_with_ascii_ci(file_path, ".cts") ||
+	   _ends_with_ascii_ci(file_path, ".cjs") ||
+	   _ends_with_ascii_ci(file_path, ".d.cts") {
+		return false
+	}
+	switch mod_kind {
+	case .Node16, .NodeNext:
+		return resolver.file_is_esm_module(res, file_path)
+	case .CommonJS, .None:
+		return false
+	case .ES2015, .ES2020, .ES2022, .ESNext, .Preserve:
+		return true
+	}
+	return true
 }
 
 @(private = "file", require_results)
