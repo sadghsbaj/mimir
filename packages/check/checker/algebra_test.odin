@@ -764,3 +764,194 @@ test_algebra_real_es5_es2015_libs_smoke :: proc(t: ^testing.T) {
 	defer check_memory_result_destroy(&res)
 	_alg_expect_ok(t, &res)
 }
+
+// =============================================================================
+// 10. Conformance Regression Tests (Pattern Index, Contravariant infer,
+//     Variadic Tuples, Recursive Json, Branded Unique Symbols, T[K] Constraints)
+// =============================================================================
+
+@(test)
+test_conformance_type_algebra_and_relater_fixes :: proc(t: ^testing.T) {
+	// 1. FP-5: Template-literal & union pattern index signatures (zero-alloc excess & value check).
+	{
+		res := _alg_check(`
+			interface DataAttrs {
+				id: string;
+				[k: ` + "`data-${string}`" + `]: string;
+			}
+			export const ok1: DataAttrs = {
+				id: "btn-1",
+				"data-testid": "submit",
+				"data-state": "open",
+			};
+			interface AriaOrData {
+				[k: ` + "`data-${string}` | `aria-${string}`" + `]: string;
+			}
+			export const ok2: AriaOrData | { other: number } = {
+				"data-id": "1",
+				"aria-label": "close",
+			};
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+	{
+		res := _alg_check(`
+			interface DataAttrs {
+				id: string;
+				[k: ` + "`data-${string}`" + `]: string;
+			}
+			export const badVal: DataAttrs = {
+				id: "btn-1",
+				"data-count": 42,
+			};
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res := _alg_check(`
+			interface DataAttrs {
+				id: string;
+				[k: ` + "`data-${string}`" + `]: string;
+			}
+			export const badKey: DataAttrs = {
+				id: "btn-1",
+				unknownKey: "nope",
+			};
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_EXCESS_PROPERTY)
+	}
+
+	// 2. FP-6: Contravariant infer U intersection (multi-param & object-wrapped unions).
+	{
+		res := _alg_check(`
+			type UnionToIntersection<U> = (U extends unknown ? (k: U) => void : never) extends (k: infer I) => void ? I : never;
+			type Combined = UnionToIntersection<{ a: number } | { b: string }>;
+			export const ok1: Combined = { a: 1, b: "ok" };
+
+			type IntersectParams<F> = F extends (a: infer U, b: infer U) => void ? U : never;
+			type Both = IntersectParams<(a: { x: number }, b: { y: string }) => void>;
+			export const ok2: Both = { x: 1, y: "ok" };
+
+			type MergeHandlers<T> = T extends { on: (x: infer U) => void } ? U : never;
+			type Merged = MergeHandlers<{ on: (x: { a: number }) => void } | { on: (x: { b: boolean }) => void }>;
+			export const ok3: Merged = { a: 1, b: true };
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+	{
+		res := _alg_check(`
+			type IntersectParams<F> = F extends (a: infer U, b: infer U) => void ? U : never;
+			type Both = IntersectParams<(a: { x: number }, b: { y: string }) => void>;
+			export const bad: Both = { x: 1 };
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// 3. FP-12: Variadic tuple spreads, readonly spreads, and rest tuple callable parameters.
+	{
+		res := _alg_check(`
+			export function g1<T extends readonly unknown[]>(x: T): readonly [...T] { return x; }
+			export function g2<T extends unknown[]>(x: T): [...T] { return x; }
+			export function g5<T extends string[], U extends string[]>(x: [...T, ...U]): [...string[]] { return x; }
+			export function g7<T extends readonly unknown[]>(x: [...T]): readonly unknown[] { return x; }
+			const fn1: (a: number, ...rest: string[]) => void = (_a, ..._r) => {};
+			export const f1: (...args: [number, ...string[]]) => void = fn1;
+			const add3 = (a: number, b: string, c: boolean) => a + b.length + (c ? 1 : 0);
+			export const f2: (...args: [number, string, boolean]) => number = add3;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+	{
+		res := _alg_check(`
+			export function badRo<T extends readonly unknown[]>(x: T): [...T] { return x; }
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res := _alg_check(`
+			export function badDistinct<T extends unknown[], U extends unknown[]>(x: [...T]): [...U] { return x; }
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// 4. Recursive Json rejects nested callables while allowing valid nested JSON and `{ [k: string]: any }`.
+	{
+		res := _alg_check(`
+			type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+			export const ok: Json = { a: 1, nested: { arr: ["x", null, true] } };
+			export const anyRec: { [k: string]: any } = () => 1;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+	{
+		res := _alg_check(`
+			type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+			export const bad: Json = { nested: { handler: () => 1 } };
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// 5. Unique-symbol branded nominal types catch mismatched brands and preserve keyof/indexed access.
+	{
+		res := _alg_check(`
+			declare const brand: unique symbol;
+			type Brand<T, B extends string> = T & { readonly [brand]: B };
+			type UserId = Brand<string, "UserId">;
+			function fetchUser(id: UserId): string { return id; }
+			declare const uid: UserId;
+			export const ok: string = fetchUser(uid);
+			type Tag = UserId[typeof brand];
+			export const tag: "UserId" = "UserId" as Tag;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+	{
+		res := _alg_check(`
+			declare const brand: unique symbol;
+			type Brand<T, B extends string> = T & { readonly [brand]: B };
+			type UserId = Brand<string, "UserId">;
+			type OrderId = Brand<string, "OrderId">;
+			function fetchUser(id: UserId): string { return id; }
+			declare const oid: OrderId;
+			export const bad = fetchUser(oid);
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+	}
+
+	// 6. Indexed access T[K] base constraint satisfaction for Record<string, Schema<any, any>>.
+	{
+		res := _alg_check(`
+			interface Schema<Out, In = Out> { readonly _out: Out; readonly _in: In; }
+			type Infer<S extends Schema<any, any>> = S["_out"];
+			type Shape = Record<string, Schema<any, any>>;
+			type ObjectOut<T extends Shape> = { [K in keyof T]: Infer<T[K]> };
+			export type Out = ObjectOut<{ a: Schema<number>; b: Schema<string> }>;
+			export const ok: Out = { a: 1, b: "hi" };
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+	{
+		res := _alg_check(`
+			interface Schema<Out, In = Out> { readonly _out: Out; readonly _in: In; }
+			type Infer<S extends Schema<any, any>> = S["_out"];
+			type FixedObj = { a: Schema<number>; b: Schema<string> };
+			type FixedOut<T extends FixedObj> = { [K in keyof T]: Infer<T[K]> };
+			export type Bad = FixedOut<FixedObj>;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_ARG_CONSTRAINT)
+	}
+}

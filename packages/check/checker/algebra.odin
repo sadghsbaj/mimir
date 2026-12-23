@@ -228,6 +228,10 @@ eval_keyof_type :: proc(c: ^Checker, target_in: ct.Type_Id) -> ct.Type_Id {
 				continue
 			}
 			kstr := atom_str(c, p.name)
+			if sym_type, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
+				_, _ = append(&keys, sym_type)
+				continue
+			}
 			lit, _ := ct.make_string_literal(&c.store, p.name, kstr)
 			_, _ = append(&keys, lit)
 		}
@@ -447,7 +451,7 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 		}
 	}
 
-	// Concrete property lookup by string or number literal (works on Objects, Intersections, Apparent Primitives).
+	// Concrete property lookup by string/number literal or unique symbol (works on Objects, Intersections, Apparent Primitives).
 	if lit := ct.store_literal(&c.store, idx_t); lit != nil {
 		prop_atom := str.ATOM_NONE
 		if lit.kind == .String {
@@ -463,6 +467,15 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 				}
 				return pt
 			}
+		}
+	} else if ct.store_kind(&c.store, idx_t) == .Unique_Symbol {
+		prop_atom := _unique_symbol_key_atom(c, idx_t)
+		if prop, ok := get_property_of_type(c, obj_t, prop_atom); ok {
+			pt := prop.type_id
+			if (.Optional in prop.flags) && c.opts.strict_null_checks {
+				pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+			}
+			return pt
 		}
 	}
 
@@ -894,6 +907,8 @@ eval_mapped_type :: proc(
 		orig_prop_atom := str.ATOM_NONE
 		if orig_lit := ct.store_literal(&c.store, k); orig_lit != nil {
 			orig_prop_atom = orig_lit.str_atom if orig_lit.kind == .String else intern_str(c, orig_lit.raw_text)
+		} else if ct.store_kind(&c.store, k) == .Unique_Symbol {
+			orig_prop_atom = _unique_symbol_key_atom(c, k)
 		}
 
 		for ok_id in out_keys {
@@ -921,11 +936,14 @@ eval_mapped_type :: proc(
 				continue
 			}
 
-			lit := ct.store_literal(&c.store, ok_id)
-			if lit == nil {
+			prop_atom := str.ATOM_NONE
+			if lit := ct.store_literal(&c.store, ok_id); lit != nil {
+				prop_atom = lit.str_atom if lit.kind == .String else intern_str(c, lit.raw_text)
+			} else if ct.store_kind(&c.store, ok_id) == .Unique_Symbol {
+				prop_atom = _unique_symbol_key_atom(c, ok_id)
+			} else {
 				continue
 			}
-			prop_atom := lit.str_atom if lit.kind == .String else intern_str(c, lit.raw_text)
 			pflags: ct.Prop_Flags
 			if homomorphic_src != ct.TYPE_NONE && orig_prop_atom != str.ATOM_NONE {
 				if orig, found := get_property_of_type(c, homomorphic_src, orig_prop_atom); found {
@@ -1311,27 +1329,60 @@ _eval_conditional_loop :: proc(
 		branch_mapper := cur_mapper
 
 		if len(cur_data.infer_params) > 0 {
-			// Copy infer_params because store arrays may grow during matching.
-			inf_params, ip_err := make([]ct.Type_Id, len(cur_data.infer_params), c.heap_alloc)
-			if ip_err != nil {
+			// Copy infer_params using stack fast-path (zero heap alloc for <= 8 infer params).
+			inf_stack: [8]ct.Type_Id = ---
+			inf_params, inf_heap := _stack_or_heap_copy(cur_data.infer_params, inf_stack[:], c.heap_alloc)
+			if len(inf_params) != len(cur_data.infer_params) {
+				if inf_heap {
+					delete(inf_params, c.heap_alloc)
+				}
 				return ct.TYPE_ERROR
 			}
-			copy(inf_params, cur_data.infer_params)
 
 			// Instantiate non-infer outer type parameters inside `extends_type` while keeping `infer_params` free!
 			inst_ext_pattern := instantiate_type(c, cur_data.extends_type, cur_mapper)
 
-			inferred_vals, iv_err := make([]ct.Type_Id, len(inf_params), c.heap_alloc)
-			if iv_err != nil {
-				delete(inf_params, c.heap_alloc)
+			slots_stack: [8]_Infer_Slot
+			slots: []_Infer_Slot
+			slots_heap := false
+			if len(inf_params) <= len(slots_stack) {
+				slots = slots_stack[:len(inf_params)]
+			} else {
+				s_buf, s_err := make([]_Infer_Slot, len(inf_params), c.heap_alloc)
+				if s_err != nil {
+					if inf_heap {
+						delete(inf_params, c.heap_alloc)
+					}
+					return ct.TYPE_ERROR
+				}
+				slots = s_buf
+				slots_heap = true
+			}
+
+			vals_stack: [8]ct.Type_Id = ---
+			inferred_vals, vals_heap := _stack_or_heap_alloc(ct.Type_Id, vals_stack[:], len(inf_params), c.heap_alloc)
+			if len(inferred_vals) != len(inf_params) {
+				if inf_heap {
+					delete(inf_params, c.heap_alloc)
+				}
+				if slots_heap {
+					delete(slots, c.heap_alloc)
+				}
+				if vals_heap {
+					delete(inferred_vals, c.heap_alloc)
+				}
 				return ct.TYPE_ERROR
 			}
 
-			match_ok := _match_infer_pattern(c, inst_check, inst_ext_pattern, inf_params, inferred_vals, 0)
+			match_ok := _match_infer_pattern(c, inst_check, inst_ext_pattern, inf_params, slots, 0, false)
 			if match_ok {
-				// Fill any unvisited infer param with `unknown`.
-				for v, idx in inferred_vals {
-					if v == ct.TYPE_NONE {
+				// Finalize each infer param: covariant candidates unioned, contravariant candidates intersected.
+				for slot, idx in slots {
+					if slot.covariant != ct.TYPE_NONE {
+						inferred_vals[idx] = slot.covariant
+					} else if slot.contravariant != ct.TYPE_NONE {
+						inferred_vals[idx] = slot.contravariant
+					} else {
 						inferred_vals[idx] = ct.TYPE_UNKNOWN
 					}
 				}
@@ -1361,8 +1412,15 @@ _eval_conditional_loop :: proc(
 				}
 			}
 
-			delete(inf_params, c.heap_alloc)
-			delete(inferred_vals, c.heap_alloc)
+			if inf_heap {
+				delete(inf_params, c.heap_alloc)
+			}
+			if slots_heap {
+				delete(slots, c.heap_alloc)
+			}
+			if vals_heap {
+				delete(inferred_vals, c.heap_alloc)
+			}
 		} else {
 			inst_ext := instantiate_type(c, cur_data.extends_type, cur_mapper)
 			if _is_instantiable_type(c, inst_ext) {
@@ -2080,16 +2138,23 @@ _collect_infer_from_formal_params :: proc(
 }
 
 // =============================================================================
-// Structural Pattern Matching for `infer U`
+// Structural Pattern Matching for `infer U` (Co- & Contra-variant Candidates)
 // =============================================================================
+
+@(private = "file")
+_Infer_Slot :: struct {
+	covariant:     ct.Type_Id,
+	contravariant: ct.Type_Id,
+}
 
 @(private = "file", require_results)
 _match_infer_pattern :: proc(
 	c: ^Checker,
 	source_in, target_in: ct.Type_Id,
 	infer_params: []ct.Type_Id,
-	inferred: []ct.Type_Id,
+	slots: []_Infer_Slot,
 	depth: int,
+	contravariant: bool,
 ) -> bool {
 	if depth >= 32 || source_in == ct.TYPE_NONE || target_in == ct.TYPE_NONE {
 		return true
@@ -2097,13 +2162,23 @@ _match_infer_pattern :: proc(
 	source := _unwrap_algebra_wrapper(c, source_in)
 	target := _unwrap_algebra_wrapper(c, target_in)
 
-	// 1. Direct match on an `infer` type parameter.
+	// 1. Direct match on an `infer` type parameter:
+	//    - Covariant positions union candidates (`make_union2`).
+	//    - Contravariant positions intersect candidates (`make_intersection2`, e.g. `UnionToIntersection<U>`).
 	for ip, idx in infer_params {
 		if target == ip {
-			if inferred[idx] == ct.TYPE_NONE {
-				inferred[idx] = source
-			} else if inferred[idx] != source {
-				inferred[idx], _ = ct.make_union2(&c.store, inferred[idx], source)
+			if contravariant {
+				if slots[idx].contravariant == ct.TYPE_NONE {
+					slots[idx].contravariant = source
+				} else if slots[idx].contravariant != source {
+					slots[idx].contravariant, _ = ct.make_intersection2(&c.store, slots[idx].contravariant, source)
+				}
+			} else {
+				if slots[idx].covariant == ct.TYPE_NONE {
+					slots[idx].covariant = source
+				} else if slots[idx].covariant != source {
+					slots[idx].covariant, _ = ct.make_union2(&c.store, slots[idx].covariant, source)
+				}
 			}
 			return true
 		}
@@ -2121,14 +2196,19 @@ _match_infer_pattern :: proc(
 		if inter == nil {
 			return true
 		}
-		m_copy, err := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
-		if err != nil {
+		m_stack: [8]ct.Type_Id = ---
+		m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		if len(m_copy) != len(inter.types) {
+			if m_heap {
+				delete(m_copy, c.heap_alloc)
+			}
 			return false
 		}
-		defer delete(m_copy, c.heap_alloc)
-		copy(m_copy, inter.types)
+		defer if m_heap {
+			delete(m_copy, c.heap_alloc)
+		}
 		for m in m_copy {
-			if !_match_infer_pattern(c, source, m, infer_params, inferred, depth + 1) {
+			if !_match_infer_pattern(c, source, m, infer_params, slots, depth + 1, contravariant) {
 				return false
 			}
 		}
@@ -2141,33 +2221,101 @@ _match_infer_pattern :: proc(
 		if u == nil {
 			return true
 		}
-		m_copy, err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-		if err != nil {
+		m_stack: [8]ct.Type_Id = ---
+		m_copy, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		if len(m_copy) != len(u.types) {
+			if m_heap {
+				delete(m_copy, c.heap_alloc)
+			}
 			return false
 		}
-		defer delete(m_copy, c.heap_alloc)
-		copy(m_copy, u.types)
+		defer if m_heap {
+			delete(m_copy, c.heap_alloc)
+		}
+
+		// When source is also a union, filter out source constituents already satisfied by
+		// non-infer target constituents (e.g. `{ a: number } | undefined` vs `{ a: infer V } | undefined`).
+		eff_source := source
+		if sh.kind == .Union {
+			if su := ct.store_union(&c.store, source); su != nil && len(su.types) > 0 {
+				su_stack: [16]ct.Type_Id = ---
+				su_copy, su_heap := _stack_or_heap_copy(su.types, su_stack[:], c.heap_alloc)
+				defer if su_heap {
+					delete(su_copy, c.heap_alloc)
+				}
+				rem_stack: [16]ct.Type_Id = ---
+				rem, rem_heap := _stack_or_heap_alloc(ct.Type_Id, rem_stack[:], len(su_copy), c.heap_alloc)
+				defer if rem_heap {
+					delete(rem, c.heap_alloc)
+				}
+				rem_len := 0
+				for sm in su_copy {
+					matched_non_infer := false
+					for tm in m_copy {
+						if !_type_mentions_any_param(c, tm, infer_params, 0) && is_type_assignable_to(c, sm, tm) {
+							matched_non_infer = true
+							break
+						}
+					}
+					if !matched_non_infer {
+						rem[rem_len] = sm
+						rem_len += 1
+					}
+				}
+				if rem_len > 0 && rem_len < len(su_copy) {
+					eff_source, _ = ct.make_union(&c.store, rem[:rem_len])
+				}
+			}
+		}
+
 		for m in m_copy {
 			if _type_mentions_any_param(c, m, infer_params, 0) {
-				_ = _match_infer_pattern(c, source, m, infer_params, inferred, depth + 1)
+				_ = _match_infer_pattern(c, eff_source, m, infer_params, slots, depth + 1, contravariant)
 			}
 		}
 		return true
 	}
 
-	// 4. Template literal pattern matching: `` S extends `${infer Head}-${infer Tail}` ``!
+	// 4. Union source against structured non-union target: distribute matching across every
+	//    constituent so covariant positions union and contravariant positions intersect
+	//    (handles `((k: A) => void) | ((k: B) => void)` -> `A & B` for any union arity).
+	if sh.kind == .Union {
+		su := ct.store_union(&c.store, source)
+		if su == nil || len(su.types) == 0 {
+			return false
+		}
+		s_stack: [16]ct.Type_Id = ---
+		s_copy, s_heap := _stack_or_heap_copy(su.types, s_stack[:], c.heap_alloc)
+		if len(s_copy) != len(su.types) {
+			if s_heap {
+				delete(s_copy, c.heap_alloc)
+			}
+			return false
+		}
+		defer if s_heap {
+			delete(s_copy, c.heap_alloc)
+		}
+		for sm in s_copy {
+			if !_match_infer_pattern(c, sm, target, infer_params, slots, depth + 1, contravariant) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// 5. Template literal pattern matching: `` S extends `${infer Head}-${infer Tail}` ``!
 	if th.kind == .Template_Literal {
-		return _match_infer_template_literal(c, source, target, infer_params, inferred, depth + 1)
+		return _match_infer_template_literal(c, source, target, infer_params, slots, depth + 1, contravariant)
 	}
 
-	// 5. Tuple / variadic tuple pattern matching: `[infer First, ...infer Rest]`, `[...infer Init, infer Last]`!
+	// 6. Tuple / variadic tuple pattern matching: `[infer First, ...infer Rest]`, `[...infer Init, infer Last]`!
 	if th.kind == .Tuple {
-		return _match_infer_tuple(c, source, target, infer_params, inferred, depth + 1)
+		return _match_infer_tuple(c, source, target, infer_params, slots, depth + 1, contravariant)
 	}
 
-	// 6. Object / Function / Constructor / Generic Type_Reference pattern matching.
+	// 7. Object / Function / Constructor / Generic Type_Reference pattern matching.
 	if th.kind == .Object {
-		return _match_infer_object(c, source, target, infer_params, inferred, depth + 1)
+		return _match_infer_object(c, source, target, infer_params, slots, depth + 1, contravariant)
 	}
 
 	return true
@@ -2178,8 +2326,9 @@ _match_infer_template_literal :: proc(
 	c: ^Checker,
 	source, target: ct.Type_Id,
 	infer_params: []ct.Type_Id,
-	inferred: []ct.Type_Id,
+	slots: []_Infer_Slot,
 	depth: int,
+	contravariant: bool,
 ) -> bool {
 	ttpl := ct.store_template_literal(&c.store, target)
 	if ttpl == nil || len(ttpl.texts) == 0 {
@@ -2253,7 +2402,7 @@ _match_infer_template_literal :: proc(
 			}
 
 			piece_t := _template_piece_to_type(c, piece, t_types[i], infer_params)
-			if !_match_infer_pattern(c, piece_t, t_types[i], infer_params, inferred, depth + 1) {
+			if !_match_infer_pattern(c, piece_t, t_types[i], infer_params, slots, depth + 1, contravariant) {
 				return false
 			}
 		}
@@ -2280,7 +2429,7 @@ _match_infer_template_literal :: proc(
 			defer delete(s_types, c.heap_alloc)
 			copy(s_types, stpl.types)
 			for i in 0 ..< len(t_types) {
-				if !_match_infer_pattern(c, s_types[i], t_types[i], infer_params, inferred, depth + 1) {
+				if !_match_infer_pattern(c, s_types[i], t_types[i], infer_params, slots, depth + 1, contravariant) {
 					return false
 				}
 			}
@@ -2341,8 +2490,9 @@ _match_infer_tuple :: proc(
 	c: ^Checker,
 	source, target: ct.Type_Id,
 	infer_params: []ct.Type_Id,
-	inferred: []ct.Type_Id,
+	slots: []_Infer_Slot,
 	depth: int,
+	contravariant: bool,
 ) -> bool {
 	tt := ct.store_tuple(&c.store, target)
 	if tt == nil {
@@ -2376,9 +2526,9 @@ _match_infer_tuple :: proc(
 	if s_arr_el, _, s_is_arr := get_array_element_type(c, source); s_is_arr {
 		if t_len == 1 && t_rest_idx == 0 {
 			if .Variadic in t_flags[0] {
-				return _match_infer_pattern(c, source, t_elems[0], infer_params, inferred, depth + 1)
+				return _match_infer_pattern(c, source, t_elems[0], infer_params, slots, depth + 1, contravariant)
 			}
-			return _match_infer_pattern(c, s_arr_el, t_elems[0], infer_params, inferred, depth + 1)
+			return _match_infer_pattern(c, s_arr_el, t_elems[0], infer_params, slots, depth + 1, contravariant)
 		}
 		return false
 	}
@@ -2420,7 +2570,7 @@ _match_infer_tuple :: proc(
 		}
 		for i in 0 ..< t_len {
 			if i < s_len {
-				if !_match_infer_pattern(c, s_elems[i], t_elems[i], infer_params, inferred, depth + 1) {
+				if !_match_infer_pattern(c, s_elems[i], t_elems[i], infer_params, slots, depth + 1, contravariant) {
 					return false
 				}
 			} else if .Optional not_in t_flags[i] {
@@ -2442,7 +2592,7 @@ _match_infer_tuple :: proc(
 		if (.Rest in s_flags[i]) || (.Variadic in s_flags[i]) {
 			return false
 		}
-		if !_match_infer_pattern(c, s_elems[i], t_elems[i], infer_params, inferred, depth + 1) {
+		if !_match_infer_pattern(c, s_elems[i], t_elems[i], infer_params, slots, depth + 1, contravariant) {
 			return false
 		}
 	}
@@ -2454,7 +2604,7 @@ _match_infer_tuple :: proc(
 		if (.Rest in s_flags[si]) || (.Variadic in s_flags[si]) {
 			return false
 		}
-		if !_match_infer_pattern(c, s_elems[si], t_elems[ti], infer_params, inferred, depth + 1) {
+		if !_match_infer_pattern(c, s_elems[si], t_elems[ti], infer_params, slots, depth + 1, contravariant) {
 			return false
 		}
 	}
@@ -2464,15 +2614,15 @@ _match_infer_tuple :: proc(
 	if .Variadic in t_flags[t_rest_idx] {
 		mid_names := s_names[pre:mid_end] if len(s_names) >= mid_end else nil
 		mid_tup := eval_tuple_type(c, s_elems[pre:mid_end], s_flags[pre:mid_end], mid_names, s_ro)
-		return _match_infer_pattern(c, mid_tup, t_elems[t_rest_idx], infer_params, inferred, depth + 1)
+		return _match_infer_pattern(c, mid_tup, t_elems[t_rest_idx], infer_params, slots, depth + 1, contravariant)
 	}
 
 	// `.Rest` element (e.g. `...(infer E)[]`).
 	if mid_end > pre {
 		mid_u, _ := ct.make_union(&c.store, s_elems[pre:mid_end])
-		return _match_infer_pattern(c, mid_u, t_elems[t_rest_idx], infer_params, inferred, depth + 1)
+		return _match_infer_pattern(c, mid_u, t_elems[t_rest_idx], infer_params, slots, depth + 1, contravariant)
 	}
-	return _match_infer_pattern(c, ct.TYPE_NEVER, t_elems[t_rest_idx], infer_params, inferred, depth + 1)
+	return _match_infer_pattern(c, ct.TYPE_NEVER, t_elems[t_rest_idx], infer_params, slots, depth + 1, contravariant)
 }
 
 @(private = "file", require_results)
@@ -2480,8 +2630,9 @@ _match_infer_object :: proc(
 	c: ^Checker,
 	source, target: ct.Type_Id,
 	infer_params: []ct.Type_Id,
-	inferred: []ct.Type_Id,
+	slots: []_Infer_Slot,
 	depth: int,
+	contravariant: bool,
 ) -> bool {
 	sh := ct.store_header(&c.store, source)
 	th := ct.store_header(&c.store, target)
@@ -2497,10 +2648,10 @@ _match_infer_object :: proc(
 			// Tuple vs Array<infer E> / ReadonlyArray<infer E>.
 			if t_arr_el, _, t_is_arr := get_array_element_type(c, target); t_is_arr {
 				if sh.kind == .Tuple {
-					return _match_infer_pattern(c, _tuple_element_union(c, source), t_arr_el, infer_params, inferred, depth + 1)
+					return _match_infer_pattern(c, _tuple_element_union(c, source), t_arr_el, infer_params, slots, depth + 1, contravariant)
 				}
 				if s_arr_el, _, s_is_arr := get_array_element_type(c, source); s_is_arr {
-					return _match_infer_pattern(c, s_arr_el, t_arr_el, infer_params, inferred, depth + 1)
+					return _match_infer_pattern(c, s_arr_el, t_arr_el, infer_params, slots, depth + 1, contravariant)
 				}
 			}
 
@@ -2517,7 +2668,7 @@ _match_infer_object :: proc(
 						copy(t_args, tobj.type_args)
 						ok := true
 						for i in 0 ..< len(s_args) {
-							if !_match_infer_pattern(c, s_args[i], t_args[i], infer_params, inferred, depth + 1) {
+							if !_match_infer_pattern(c, s_args[i], t_args[i], infer_params, slots, depth + 1, contravariant) {
 								ok = false
 								break
 							}
@@ -2541,7 +2692,7 @@ _match_infer_object :: proc(
 						for b in bases {
 							bh := ct.store_header(&c.store, b)
 							if bh != nil && bh.symbol == th.symbol && th.symbol != binder.SYMBOL_ID_NONE {
-								ok := _match_infer_object(c, b, target, infer_params, inferred, depth + 1)
+								ok := _match_infer_object(c, b, target, infer_params, slots, depth + 1, contravariant)
 								delete(bases, c.heap_alloc)
 								return ok
 							}
@@ -2571,7 +2722,7 @@ _match_infer_object :: proc(
 		// Per TS spec, conditional signature inference uses the LAST overload signature of source!
 		s_sig_id := s_sigs[len(s_sigs) - 1]
 		t_sig_id := ct.store_object(&c.store, target).call_sigs[0]
-		if !_match_infer_signature(c, s_sig_id, t_sig_id, infer_params, inferred, depth + 1) {
+		if !_match_infer_signature(c, s_sig_id, t_sig_id, infer_params, slots, depth + 1, contravariant) {
 			return false
 		}
 	}
@@ -2587,7 +2738,7 @@ _match_infer_object :: proc(
 		}
 		s_sig_id := s_sigs[len(s_sigs) - 1]
 		t_sig_id := ct.store_object(&c.store, target).construct_sigs[0]
-		if !_match_infer_signature(c, s_sig_id, t_sig_id, infer_params, inferred, depth + 1) {
+		if !_match_infer_signature(c, s_sig_id, t_sig_id, infer_params, slots, depth + 1, contravariant) {
 			return false
 		}
 	}
@@ -2603,7 +2754,7 @@ _match_infer_object :: proc(
 			}
 			return false
 		}
-		if !_match_infer_pattern(c, sp.type_id, tp.type_id, infer_params, inferred, depth + 1) {
+		if !_match_infer_pattern(c, sp.type_id, tp.type_id, infer_params, slots, depth + 1, contravariant) {
 			return false
 		}
 	}
@@ -2613,7 +2764,7 @@ _match_infer_object :: proc(
 	for i in 0 ..< t_idx_count {
 		t_idx := ct.store_object(&c.store, target).index_infos[i]
 		if s_val, has_idx := get_index_value_of_type(c, source, t_idx.key_type); has_idx {
-			if !_match_infer_pattern(c, s_val, t_idx.value_type, infer_params, inferred, depth + 1) {
+			if !_match_infer_pattern(c, s_val, t_idx.value_type, infer_params, slots, depth + 1, contravariant) {
 				return false
 			}
 		} else if sh.kind == .Object {
@@ -2628,7 +2779,7 @@ _match_infer_object :: proc(
 					}
 					u, _ := ct.make_union(&c.store, vals)
 					delete(vals, c.heap_alloc)
-					if !_match_infer_pattern(c, u, t_idx.value_type, infer_params, inferred, depth + 1) {
+					if !_match_infer_pattern(c, u, t_idx.value_type, infer_params, slots, depth + 1, contravariant) {
 						return false
 					}
 				}
@@ -2644,8 +2795,9 @@ _match_infer_signature :: proc(
 	c: ^Checker,
 	s_sig_id, t_sig_id: ct.Sig_Id,
 	infer_params: []ct.Type_Id,
-	inferred: []ct.Type_Id,
+	slots: []_Infer_Slot,
 	depth: int,
+	contravariant: bool,
 ) -> bool {
 	ssig := ct.store_signature(&c.store, s_sig_id)
 	tsig := ct.store_signature(&c.store, t_sig_id)
@@ -2654,30 +2806,31 @@ _match_infer_signature :: proc(
 	}
 	s := ssig^
 	t := tsig^
+	param_contra := !contravariant
 
 	// Match `this` parameter if target specifies one (e.g. `ThisParameterType<T>`).
 	if t.this_param != ct.TYPE_NONE {
 		s_this := s.this_param if s.this_param != ct.TYPE_NONE else ct.TYPE_UNKNOWN
-		if !_match_infer_pattern(c, s_this, t.this_param, infer_params, inferred, depth + 1) {
+		if !_match_infer_pattern(c, s_this, t.this_param, infer_params, slots, depth + 1, param_contra) {
 			return false
 		}
 	}
 
 	t_fixed := len(t.params) - (1 if t.has_rest else 0)
 
-	// Match leading fixed positional parameters.
+	// Match leading fixed positional parameters (contravariant position).
 	for i in 0 ..< t_fixed {
 		if i < len(s.params) {
 			sp_t, ok := _sig_param_type_at(c, &s, i)
 			if ok {
-				if !_match_infer_pattern(c, sp_t, t.params[i].type_id, infer_params, inferred, depth + 1) {
+				if !_match_infer_pattern(c, sp_t, t.params[i].type_id, infer_params, slots, depth + 1, param_contra) {
 					return false
 				}
 			}
 		} else if s.has_rest {
 			sp_t, ok := _sig_param_type_at(c, &s, i)
 			if ok {
-				if !_match_infer_pattern(c, sp_t, t.params[i].type_id, infer_params, inferred, depth + 1) {
+				if !_match_infer_pattern(c, sp_t, t.params[i].type_id, infer_params, slots, depth + 1, param_contra) {
 					return false
 				}
 			}
@@ -2689,17 +2842,17 @@ _match_infer_signature :: proc(
 		}
 	}
 
-	// Match target rest parameter (`...args: infer P`) as a Tuple of source's remaining params!
+	// Match target rest parameter (`...args: infer P`) as a Tuple of source's remaining params (contravariant).
 	if t.has_rest && len(t.params) > 0 {
 		t_rest_type := t.params[len(t.params) - 1].type_id
 		rem_tuple := _build_params_tuple(c, &s, t_fixed)
-		if !_match_infer_pattern(c, rem_tuple, t_rest_type, infer_params, inferred, depth + 1) {
+		if !_match_infer_pattern(c, rem_tuple, t_rest_type, infer_params, slots, depth + 1, param_contra) {
 			return false
 		}
 	}
 
-	// Match return type (`infer R`).
-	if !_match_infer_pattern(c, s.return_type, t.return_type, infer_params, inferred, depth + 1) {
+	// Match return type (`infer R`, covariant position).
+	if !_match_infer_pattern(c, s.return_type, t.return_type, infer_params, slots, depth + 1, contravariant) {
 		return false
 	}
 

@@ -778,3 +778,52 @@ test_zero_implicit_context_allocator :: proc(t: ^testing.T) {
 	printed := type_to_string(&s, &it, inter, arena_alloc)
 	testing.expect(t, len(printed) > 0, "printer must succeed under panic context.allocator")
 }
+
+@(test)
+test_union_complexity_cap_ts2590 :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+	arena_alloc := arena.allocator(&a)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, arena_alloc), nil)
+
+	// 1. Small/normal unions never trip the complexity cap.
+	small := [3]Type_Id{TYPE_STRING, TYPE_NUMBER, TYPE_BOOLEAN}
+	u_small, err_small := make_union(&s, small[:])
+	testing.expect_value(t, err_small, nil)
+	testing.expect(t, u_small != TYPE_ERROR, "small union must succeed")
+	testing.expect(t, !s.union_complexity_exceeded, "small union must not set union_complexity_exceeded")
+
+	// 2. Direct > MAX_UNION_CONSTITUENTS (100,001 distinct literals) triggers TS2590 guard -> TYPE_ERROR.
+	count := MAX_UNION_CONSTITUENTS + 1
+	members, m_err := make([]Type_Id, count, arena_alloc)
+	testing.expect_value(t, m_err, nil)
+	for i in 0 ..< count {
+		lit, l_err := make_number_literal(&s, f64(i))
+		testing.expect_value(t, l_err, nil)
+		members[i] = lit
+	}
+	u_huge, err_huge := make_union(&s, members)
+	testing.expect_value(t, err_huge, nil)
+	testing.expect_value(t, u_huge, TYPE_ERROR)
+	testing.expect(t, s.union_complexity_exceeded, "exceeding MAX_UNION_CONSTITUENTS must set union_complexity_exceeded")
+
+	// 3. Flattening two large unions whose combined size exceeds MAX_UNION_CONSTITUENTS also trips the guard.
+	s.union_complexity_exceeded = false
+	half := 60_000
+	u_left, l_err := make_union(&s, members[:half])
+	testing.expect_value(t, l_err, nil)
+	testing.expect(t, u_left != TYPE_ERROR, "60k union must be under cap")
+	testing.expect(t, !s.union_complexity_exceeded, "60k union must not trip cap")
+
+	u_right, r_err := make_union(&s, members[count - half : count])
+	testing.expect_value(t, r_err, nil)
+	testing.expect(t, u_right != TYPE_ERROR, "second 60k union must be under cap")
+
+	u_merged, merge_err := make_union2(&s, u_left, u_right)
+	testing.expect_value(t, merge_err, nil)
+	testing.expect_value(t, u_merged, TYPE_ERROR)
+	testing.expect(t, s.union_complexity_exceeded, "merging two 60k unions (120k flattened) must trip TS2590 guard")
+}
