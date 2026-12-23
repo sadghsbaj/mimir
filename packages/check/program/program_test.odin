@@ -2146,3 +2146,181 @@ export const x = a;
 		}
 	}
 }
+
+@(private = "file")
+_has_prog_diag_code :: proc(bag: ^diag.Diag_Bag, code: diag.Diag_Code) -> bool {
+	for d in bag.items {
+		if d.code == code {
+			return true
+		}
+	}
+	return false
+}
+
+@(test)
+test_wave2_always_strict_wiring :: proc(t: ^testing.T) {
+	// always_strict = true rejects `var arguments;` in a script file.
+	{
+		files := [?]Memory_File{{path = "/strict/a.ts", content = `var arguments;`}}
+		cfg := default_load_config()
+		cfg.base_dir = "/strict"
+		cfg.options.no_lib = true
+		cfg.options.always_strict = true
+		cfg.options.present += {.No_Lib, .Always_Strict}
+
+		p, ok := program_load_memory(files[:], []string{"/strict/a.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && !ok, "always_strict must report strict mode binding error in script")
+		testing.expect(t, _has_prog_diag_code(&p.diags, diag.DIAG_S_STRICT_MODE_ASSIGN))
+	}
+
+	// always_strict = false allows `var arguments;` in a non-module script file.
+	{
+		files := [?]Memory_File{{path = "/sloppy/a.ts", content = `var arguments;`}}
+		cfg := default_load_config()
+		cfg.base_dir = "/sloppy"
+		cfg.options.no_lib = true
+		cfg.options.strict = false
+		cfg.options.always_strict = false
+		cfg.options.present += {.No_Lib, .Strict, .Always_Strict}
+
+		p, ok := program_load_memory(files[:], []string{"/sloppy/a.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "non-strict script must allow var arguments")
+	}
+}
+
+@(test)
+test_wave2_import_conflict_and_export_star_assignment :: proc(t: ^testing.T) {
+	// TS2440: Import of const enum conflicts with local namespace declaration.
+	{
+		files := [?]Memory_File{
+			{path = "/m/enum.ts", content = `export const enum Enum { One = 1 }`},
+			{path = "/m/merge.ts", content = `import { Enum } from "./enum"; namespace Enum { export type Foo = number; } export { Enum };`},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/m"
+		cfg.options.no_lib = true
+		cfg.options.present += {.No_Lib}
+
+		p, ok := program_load_memory(files[:], []string{"/m/merge.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && !ok, "import of const enum merging with local namespace must emit TS2440")
+		testing.expect(t, _has_prog_diag_code(&p.diags, diag.DIAG_T_DUPLICATE_IDENTIFIER))
+	}
+
+	// TS2498: `export * as ns` targeting a module using `export =`.
+	{
+		files := [?]Memory_File{
+			{path = "/ea/a.ts", content = `export = {};`},
+			{path = "/ea/b.ts", content = `export * as ns from "./a";`},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/ea"
+		cfg.options.no_lib = true
+		cfg.options.present += {.No_Lib}
+
+		p, ok := program_load_memory(files[:], []string{"/ea/b.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && !ok, "export * as ns from export= module must emit TS2498")
+		testing.expect(t, _has_prog_diag_code(&p.diags, diag.DIAG_T_INVALID_IMPORT_EXPORT))
+	}
+}
+
+@(test)
+test_wave2_type_only_merge_local_value_fixup :: proc(t: ^testing.T) {
+	files := [?]Memory_File{
+		{path = "/tm/a.ts", content = `interface A {} export type { A };`},
+		{path = "/tm/b.ts", content = `import { A } from "./a"; const A = 0; export { A };`},
+		{path = "/tm/c.ts", content = `import { A } from "./b"; void A;`},
+	}
+	cfg := default_load_config()
+	cfg.base_dir = "/tm"
+	cfg.options.no_lib = true
+	cfg.options.present += {.No_Lib}
+
+	p, ok := program_load_memory(files[:], []string{"/tm/c.ts"}, cfg, context.allocator)
+	defer program_destroy(p)
+	testing.expect(t, p != nil && ok, "typeOnlyMerge1 files must load cleanly")
+
+	c_meta, has_c := program_file_by_path(p, "/tm/c.ts")
+	testing.expect(t, has_c)
+	a_atom, has_atom := str.interner_lookup(&p.pb.interner, "A")
+	testing.expect(t, has_atom)
+	c_sym_id := binder.resolve_name(&p.pb, c_meta.file_id, c_meta.prog.id, a_atom, binder.SYMBOL_ALL_MASK)
+	c_sym := binder.get_symbol(&p.pb, c_sym_id)
+	testing.expect(t, c_sym != nil && !binder.symbol_is_type_only_alias(c_sym), "c.ts import of merged value A must NOT be type-only")
+	target_id, res_ok := binder.resolve_alias(&p.pb, c_sym_id, false)
+	target := binder.get_symbol(&p.pb, target_id)
+	testing.expect(t, res_ok && target != nil && (target.flags & binder.SYMBOL_VALUE_MASK) != {}, "resolved target must have value meaning")
+	testing.expect(t, target != nil && (.Interface in target.flags), "resolved target must retain imported interface meaning")
+}
+
+@(test)
+test_wave2_missing_global_types :: proc(t: ^testing.T) {
+	// 1. noLib + lib_dir with missing core globals -> TS2318.
+	{
+		files := [?]Memory_File{
+			{path = "/nl/app.ts", content = `declare function foo(): void;`},
+			{path = "/libs/lib.es5.d.ts", content = `interface Array<T> {}`},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/nl"
+		cfg.lib_dir = "/libs"
+		cfg.options.no_lib = true
+		cfg.options.present += {.No_Lib}
+
+		p, ok := program_load_memory(files[:], []string{"/nl/app.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && !ok, "noLib with lib_dir missing Array must emit TS2318")
+		testing.expect(t, _has_prog_diag_code(&p.diags, diag.DIAG_T_CANNOT_FIND_NAME))
+	}
+
+	// 2. Untyped generator missing IterableIterator when lib_dir only provides es5.
+	{
+		files := [?]Memory_File{
+			{path = "/fg/app.ts", content = `function* g() { yield 1; }`},
+			{path = "/libs/lib.es5.d.ts", content = `interface Array<T> {} interface Object {}`},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/fg"
+		cfg.lib_dir = "/libs"
+		cfg.options.lib = []string{"es5"}
+		cfg.options.present += {.Lib}
+
+		p, ok := program_load_memory(files[:], []string{"/fg/app.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && !ok, "generator on es5 lib must report missing IterableIterator")
+		found_iter := false
+		for d in p.diags.items {
+			if d.tag == "cannot_find_global_type" && d.found == "IterableIterator" {
+				found_iter = true
+			}
+		}
+		testing.expect(t, found_iter, "expected missing IterableIterator global type")
+	}
+
+	// 3. `using` declaration missing Disposable when lib_dir only provides es5.
+	{
+		files := [?]Memory_File{
+			{path = "/ud/app.ts", content = `{ using x = null; void x; }`},
+			{path = "/libs/lib.es5.d.ts", content = `interface Array<T> {} interface Object {}`},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/ud"
+		cfg.lib_dir = "/libs"
+		cfg.options.lib = []string{"es5"}
+		cfg.options.present += {.Lib}
+
+		p, ok := program_load_memory(files[:], []string{"/ud/app.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && !ok, "using on es5 lib must report missing Disposable")
+		found_disp := false
+		for d in p.diags.items {
+			if d.tag == "cannot_find_global_type" && d.found == "Disposable" {
+				found_disp = true
+			}
+		}
+		testing.expect(t, found_disp, "expected missing Disposable global type")
+	}
+}

@@ -52,8 +52,11 @@ File_Bind_Result :: struct {
 	file_id:              File_Id,
 	sf:                   ^source.Source_File,
 	program:              ^ast.Program,
-	is_external_module:   bool,
-	is_declaration_file:  bool,
+	is_external_module:         bool,
+	is_declaration_file:        bool,
+	has_untyped_sync_generator: bool,
+	has_using_decl:             bool,
+	has_await_using_decl:       bool,
 
 	// Flat Node_Id-indexed arrays (length = program.node_count + 1, O(1) lookup).
 	nodes:                []ast.Ast_Node,
@@ -85,10 +88,13 @@ File_Binder :: struct {
 	file_id:            File_Id,
 	sf:                 ^source.Source_File,
 	program:            ^ast.Program,
-	is_external_module: bool,
-	is_declaration_file: bool,
-	is_ts:              bool,
-	in_strict:          bool,
+	is_external_module:         bool,
+	is_declaration_file:        bool,
+	is_ts:                      bool,
+	in_strict:                  bool,
+	has_untyped_sync_generator: bool,
+	has_using_decl:             bool,
+	has_await_using_decl:       bool,
 
 	// Flat node tables (length = node_count + 1).
 	nodes:              []ast.Ast_Node,
@@ -306,8 +312,11 @@ bind_file :: proc(
 		file_id              = file_id,
 		sf                   = sf,
 		program              = program,
-		is_external_module   = is_ext,
-		is_declaration_file  = is_dts,
+		is_external_module         = is_ext,
+		is_declaration_file        = is_dts,
+		has_untyped_sync_generator = b.has_untyped_sync_generator,
+		has_using_decl             = b.has_using_decl,
+		has_await_using_decl       = b.has_await_using_decl,
 		nodes                = b.nodes,
 		parents              = b.parents,
 		node_symbol          = b.node_symbol,
@@ -573,6 +582,13 @@ _new_symbol :: proc(
 	return sym_id
 }
 
+@(private = "file")
+_Member_Dup_Check :: enum u8 {
+	None       = 0,
+	Class_Body = 1,
+	Type_Body  = 2,
+}
+
 // Declare or merge a symbol into `table_id` using TypeScript's includes/excludes rules.
 // Emits DIAG_T_DUPLICATE_IDENTIFIER on incompatible redeclarations.
 @(private = "file")
@@ -586,6 +602,8 @@ _declare_in_table :: proc(
 	decl_node_id: syntax.Node_Id,
 	is_value_decl: bool = true,
 	prefer_overwrite_value_decl: bool = false,
+	dup_mode: _Member_Dup_Check = .None,
+	dup_body_id: syntax.Node_Id = syntax.NODE_ID_NONE,
 ) -> Symbol_Id {
 	if table_id == SYMBOL_TABLE_ID_NONE || name == str.ATOM_EMPTY {
 		return SYMBOL_ID_NONE
@@ -606,6 +624,15 @@ _declare_in_table :: proc(
 	existing := get_symbol(b.pb, existing_id)
 	if existing == nil {
 		return existing_id
+	}
+
+	// Same-body member duplicate & merged-member modifier conflict checks run ONLY on collision.
+	if dup_mode != .None && !b.is_declaration_file {
+		if dup_mode == .Class_Body {
+			_check_same_class_member_dup_existing(b, existing, name, flags, decl_node_id, prefer_overwrite_value_decl)
+		} else {
+			_check_same_type_body_member_dup_existing(b, existing, name, flags, dup_body_id, decl_node_id)
+		}
 	}
 
 	// Check mutual compatibility.
@@ -873,14 +900,44 @@ _bind_directive :: proc "contextless" (b: ^File_Binder, d: ^ast.Directive, paren
 
 @(private = "file")
 _bind_stmt_list :: proc(b: ^File_Binder, stmts: []ast.Stmt, parent_id: syntax.Node_Id) {
-	if !b.is_declaration_file && !b.in_ambient && len(stmts) > 0 {
+	if len(stmts) == 0 {
+		return
+	}
+	check_overloads := !b.is_declaration_file && !b.in_ambient
+	has_bodyless_fn := false
+	has_export_assign := false
+	for stmt in stmts {
+		#partial switch s in stmt {
+		case ^ast.Function_Node:
+			if check_overloads && s != nil && s.body == nil && (.Declare not_in s.flags) {
+				has_bodyless_fn = true
+			}
+		case ^ast.Export_Declaration:
+			if check_overloads && s != nil {
+				if f, ok := s.declaration.(^ast.Function_Node); ok && f != nil && f.body == nil && (.Declare not_in f.flags) {
+					has_bodyless_fn = true
+				}
+			}
+		case ^ast.Export_Default_Declaration:
+			if check_overloads && s != nil {
+				if f, ok := s.declaration.(^ast.Function_Node); ok && f != nil && f.body == nil && (.Declare not_in f.flags) {
+					has_bodyless_fn = true
+				}
+			}
+		case ^ast.Ts_Export_Assignment:
+			if s != nil {
+				has_export_assign = true
+			}
+		}
+		_bind_stmt(b, stmt, parent_id)
+	}
+	if intrinsics.unlikely(has_bodyless_fn) {
 		_check_stmt_list_overloads(b, stmts)
 	}
-	if parent_id == b.program.id || (int(parent_id) < len(b.nodes) && _is_ts_module_block_node(b.nodes[parent_id])) {
-		_check_export_assignment_conflict(b, stmts)
-	}
-	for stmt in stmts {
-		_bind_stmt(b, stmt, parent_id)
+	if intrinsics.unlikely(has_export_assign) {
+		if parent_id == b.program.id || (int(parent_id) < len(b.nodes) && _is_ts_module_block_node(b.nodes[parent_id])) {
+			_check_export_assignment_conflict(b, stmts)
+		}
 	}
 }
 
@@ -1712,6 +1769,13 @@ _bind_catch_clause :: #force_no_inline proc(b: ^File_Binder, c: ^ast.Catch_Claus
 			false,
 			!b.in_ambient,
 		)
+		if !b.is_declaration_file && c.param.type_annotation != nil {
+			#partial switch _ in c.param.type_annotation {
+			case ^ast.Ts_Any_Keyword, ^ast.Ts_Unknown_Keyword:
+			case:
+				_emit_binder_error(b, diag.DIAG_T_INVALID_TYPE_ANNOTATION, ast.ts_type_span(c.param.type_annotation), "catch_var_type_annotation")
+			}
+		}
 		_bind_type_annotation(b, c.param.type_annotation, c.param.id)
 	}
 	_bind_block_stmt(b, c.body, c.id, true)
@@ -1737,12 +1801,24 @@ _bind_var_decl :: proc(b: ^File_Binder, d: ^ast.Variable_Declaration, parent_id:
 	container := b.block_container
 	if is_var {
 		flags = {.Function_Scoped_Variable}
-		excludes = SYMBOL_EXCLUDES_FUNCTION_SCOPED_VAR
+		// TS2323: `export var` cannot be redeclared at top-level of a non-ambient external module.
+		if is_exported && b.is_external_module && b.container_sym == b.module_symbol && !b.is_declaration_file && !b.in_ambient && !d.declare {
+			excludes = SYMBOL_VALUE_MASK
+		} else {
+			excludes = SYMBOL_EXCLUDES_FUNCTION_SCOPED_VAR
+		}
 		container = b.var_container
 	} else {
 		flags = {.Block_Scoped_Variable}
 		if d.kind == .Const || d.kind == .Using || d.kind == .Await_Using {
 			flags += {.Const_Variable}
+		}
+		if !b.is_declaration_file && !b.in_ambient {
+			if d.kind == .Using {
+				b.has_using_decl = true
+			} else if d.kind == .Await_Using {
+				b.has_await_using_decl = true
+			}
 		}
 		excludes = SYMBOL_EXCLUDES_BLOCK_SCOPED_VAR
 	}
@@ -1751,6 +1827,7 @@ _bind_var_decl :: proc(b: ^File_Binder, d: ^ast.Variable_Declaration, parent_id:
 	}
 
 	check_strict_decl := !(d.declare || b.in_ambient)
+	check_var_hoist := is_var && !b.is_declaration_file && !b.in_ambient && !d.declare && b.block_container != b.var_container
 	for &decl in d.declarations {
 		_record_node(b, decl.id, &decl, d.id)
 		_set_node_flow(b, decl.id, b.fb.current_flow)
@@ -1761,6 +1838,9 @@ _bind_var_decl :: proc(b: ^File_Binder, d: ^ast.Variable_Declaration, parent_id:
 				_check_strict_binding_name(b, bi.name, bi.span)
 			}
 			atom := _intern_copy(b, bi.name)
+			if intrinsics.unlikely(check_var_hoist) {
+				_check_var_hoist_block_conflict(b, atom, bi.name, bi.span)
+			}
 			sym_id := _declare_in_scope(b, container, atom, flags, excludes, decl.id, is_exported)
 			_set_node_symbol(b, decl.id, sym_id)
 			_set_node_symbol(b, bi.id, sym_id)
@@ -1864,6 +1944,9 @@ _bind_binding_pattern :: proc(
 				tbl := _ensure_locals(b, scope_container)
 				sym_id = _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, flags, excludes, p.id)
 			} else {
+				if intrinsics.unlikely((.Function_Scoped_Variable in flags) && !b.is_declaration_file && !b.in_ambient && b.block_container != b.var_container) {
+					_check_var_hoist_block_conflict(b, atom, p.name, p.span)
+				}
 				sym_id = _declare_in_scope(b, scope_container, atom, flags, excludes, p.id, is_exported)
 			}
 			_set_node_symbol(b, p.id, sym_id)
@@ -1920,10 +2003,23 @@ _bind_function_decl :: proc(b: ^File_Binder, fn: ^ast.Function_Node, parent_id: 
 	b.export_next_type = false
 
 	flags := Check_Symbol_Flags{.Function}
-	if .Declare in fn.flags || b.in_ambient {
+	is_ambient_fn := .Declare in fn.flags || b.in_ambient
+	if is_ambient_fn {
 		flags += {.Ambient}
 	}
 	has_impl := fn.body != nil
+	if .Async in fn.flags && is_ambient_fn {
+		_emit_binder_error(b, diag.DIAG_T_INVALID_MODIFIER, fn.span, "async_in_ambient", "async")
+	}
+	if .Generator in fn.flags {
+		if is_ambient_fn {
+			_emit_binder_error(b, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, fn.span, "generator_in_ambient", "*")
+		} else if !has_impl {
+			_emit_binder_error(b, diag.DIAG_T_UNEXPECTED_TS_SYNTAX, fn.span, "generator_overload", "*")
+		} else if (.Async not_in fn.flags) && fn.return_type == nil && !b.is_declaration_file {
+			b.has_untyped_sync_generator = true
+		}
+	}
 
 	if fn.name != nil {
 		_record_node(b, fn.name.id, fn.name, fn.id)
@@ -1960,6 +2056,9 @@ _bind_function_expr :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Function_
 	}
 	save_scope := _push_scope(b, fn.id)
 	_record_node(b, fn.id, fn, parent_id)
+	if (.Generator in fn.flags) && (.Async not_in fn.flags) && fn.body != nil && fn.return_type == nil && !b.is_declaration_file && !b.in_ambient {
+		b.has_untyped_sync_generator = true
+	}
 	if fn.name != nil {
 		_record_node(b, fn.name.id, fn.name, fn.id)
 		if !b.in_ambient {
@@ -2000,8 +2099,12 @@ _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure
 	if .Declare in fn.flags {
 		b.in_ambient = true
 	}
-	if fn.body != nil && _directives_have_use_strict(fn.body.directives) {
+	has_fn_use_strict := fn.body != nil && _directives_have_use_strict(fn.body.directives)
+	if has_fn_use_strict {
 		b.in_strict = true
+		if !b.is_declaration_file && !b.in_ambient {
+			_check_use_strict_simple_params(b, fn.params)
+		}
 	}
 	b.jump_boundary = len(b.label_stack)
 	b.iter_depth = 0
@@ -2019,7 +2122,7 @@ _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure
 	_bind_type_param_decl(b, fn.type_parameters, fn.id, fn.id)
 	_bind_this_param(b, fn.this_param, fn.id)
 	allow_pp := b.in_constructor && fn.body != nil && !b.in_ambient
-	_bind_formal_params(b, fn.params, fn.id, fn.id, allow_pp, !b.in_ambient)
+	_bind_formal_params(b, fn.params, fn.id, fn.id, allow_pp, !b.in_ambient, fn.body != nil)
 	_bind_type_annotation(b, fn.return_type, fn.id)
 
 	if fn.body != nil {
@@ -2080,6 +2183,9 @@ _bind_arrow_function :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Arrow_Fu
 	b.in_export_context = false
 	if body_blk, is_blk := fn.body.(^ast.Function_Body); is_blk && body_blk != nil && _directives_have_use_strict(body_blk.directives) {
 		b.in_strict = true
+		if !b.is_declaration_file && !b.in_ambient {
+			_check_use_strict_simple_params(b, fn.params)
+		}
 	}
 	b.jump_boundary = len(b.label_stack)
 	b.iter_depth = 0
@@ -2148,6 +2254,7 @@ _bind_formal_params :: proc(
 	scope_container: syntax.Node_Id,
 	allow_param_props: bool,
 	check_strict_params: bool = false,
+	allow_initializers: bool = true,
 ) {
 	if params == nil {
 		return
@@ -2192,8 +2299,7 @@ _bind_formal_params :: proc(
 					prop_flags += {.Optional}
 				}
 				mem_tbl := _ensure_members(b, b.class_sym)
-				_check_same_class_member_dup(b, mem_tbl, atom, prop_flags, p.id, false)
-				_ = _declare_in_table(b, mem_tbl, b.class_sym, atom, prop_flags, SYMBOL_EXCLUDES_PROPERTY, p.id)
+				_ = _declare_in_table(b, mem_tbl, b.class_sym, atom, prop_flags, SYMBOL_EXCLUDES_PROPERTY, p.id, true, false, .Class_Body)
 			}
 		} else {
 			if has_param_prop_mod && allow_param_props && !b.is_declaration_file {
@@ -2203,6 +2309,9 @@ _bind_formal_params :: proc(
 		}
 		_bind_type_annotation(b, p.type_annotation, p.id)
 		if p.initializer != nil {
+			if !allow_initializers && !b.is_declaration_file {
+				_emit_binder_error(b, diag.DIAG_T_UNEXPECTED_TS_SYNTAX, p.span, "param_initializer_in_signature")
+			}
 			_bind_expr(b, p.initializer, p.id)
 		}
 	}
@@ -2314,14 +2423,46 @@ _bind_class :: #force_no_inline proc(b: ^File_Binder, cls: ^ast.Class_Node, pare
 
 	if cls.body != nil {
 		_record_node(b, cls.body.id, cls.body, cls.id)
-		if !b.is_declaration_file {
-			if !b.in_ambient {
+		computed_count := 0
+		has_bodyless_or_multi_ctor := false
+		seen_ctor := false
+		check_body := !b.is_declaration_file
+		for elem in cls.body.body {
+			if check_body {
+				#partial switch el in elem {
+				case ^ast.Method_Definition:
+					if el != nil {
+						if .Computed in el.flags {
+							computed_count += 1
+						}
+						if el.kind == .Constructor {
+							if seen_ctor || el.value == nil || el.value.body == nil {
+								has_bodyless_or_multi_ctor = true
+							}
+							seen_ctor = true
+						} else if el.value == nil || el.value.body == nil {
+							has_bodyless_or_multi_ctor = true
+						}
+					}
+				case ^ast.Property_Definition:
+					if el != nil && (.Computed in el.flags) {
+						computed_count += 1
+					}
+				case ^ast.Accessor_Property:
+					if el != nil && (.Computed in el.flags) {
+						computed_count += 1
+					}
+				}
+			}
+			_bind_class_element(b, elem, cls.body.id, cls_sym)
+		}
+		if check_body {
+			if intrinsics.unlikely(has_bodyless_or_multi_ctor) && !b.in_ambient {
 				_check_class_body_overloads(b, cls)
 			}
-			_check_class_computed_symbol_dups(b, cls.body.body)
-		}
-		for elem in cls.body.body {
-			_bind_class_element(b, elem, cls.body.id, cls_sym)
+			if intrinsics.unlikely(computed_count >= 2) {
+				_check_class_computed_symbol_dups(b, cls.body.body)
+			}
 		}
 	}
 
@@ -2393,6 +2534,21 @@ _bind_class_element :: proc(b: ^File_Binder, elem: ast.Class_Element, parent_id:
 		}
 		_record_node(b, el.id, el, parent_id)
 		has_body := el.value != nil && el.value.body != nil
+		if el.value != nil {
+			is_amb_method := b.in_ambient || (.Declare in el.flags)
+			if .Async in el.value.flags && is_amb_method {
+				_emit_binder_error(b, diag.DIAG_T_INVALID_MODIFIER, el.span, "async_in_ambient", "async")
+			}
+			if .Generator in el.value.flags {
+				if is_amb_method {
+					_emit_binder_error(b, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, el.span, "generator_in_ambient", "*")
+				} else if !has_body && (.Abstract not_in el.flags) {
+					_emit_binder_error(b, diag.DIAG_T_UNEXPECTED_TS_SYNTAX, el.span, "generator_overload", "*")
+				} else if has_body && (.Async not_in el.value.flags) && el.value.return_type == nil && !b.is_declaration_file {
+					b.has_untyped_sync_generator = true
+				}
+			}
+		}
 		for dec in el.decorators {
 			if !b.is_declaration_file && dec != nil {
 				if !has_body || .Abstract in el.flags || .Declare in el.flags || b.in_ambient {
@@ -2446,13 +2602,12 @@ _bind_class_element :: proc(b: ^File_Binder, elem: ast.Class_Element, parent_id:
 				is_static := .Static in el.flags
 				tbl := _ensure_exports(b, cls_sym) if is_static else _ensure_members(b, cls_sym)
 				if !b.is_declaration_file {
-					_check_same_class_member_dup(b, tbl, name_atom, m_flags, el.id, has_body)
 					if _, is_priv := el.key.(^ast.Private_Ident); is_priv {
 						other_tbl := _ensure_members(b, cls_sym) if is_static else _ensure_exports(b, cls_sym)
 						_check_same_class_private_cross_side(b, other_tbl, name_atom, el.id)
 					}
 				}
-				sym_id := _declare_in_table(b, tbl, cls_sym, name_atom, m_flags, m_excludes, el.id, true, has_body)
+				sym_id := _declare_in_table(b, tbl, cls_sym, name_atom, m_flags, m_excludes, el.id, true, has_body, .Class_Body)
 				_set_node_symbol(b, el.id, sym_id)
 			}
 		}
@@ -2488,13 +2643,12 @@ _bind_class_element :: proc(b: ^File_Binder, elem: ast.Class_Element, parent_id:
 				is_static := .Static in el.flags
 				tbl := _ensure_exports(b, cls_sym) if is_static else _ensure_members(b, cls_sym)
 				if !b.is_declaration_file {
-					_check_same_class_member_dup(b, tbl, name_atom, p_flags, el.id, false)
 					if _, is_priv := el.key.(^ast.Private_Ident); is_priv {
 						other_tbl := _ensure_members(b, cls_sym) if is_static else _ensure_exports(b, cls_sym)
 						_check_same_class_private_cross_side(b, other_tbl, name_atom, el.id)
 					}
 				}
-				sym_id := _declare_in_table(b, tbl, cls_sym, name_atom, p_flags, SYMBOL_EXCLUDES_PROPERTY, el.id)
+				sym_id := _declare_in_table(b, tbl, cls_sym, name_atom, p_flags, SYMBOL_EXCLUDES_PROPERTY, el.id, true, false, .Class_Body)
 				_set_node_symbol(b, el.id, sym_id)
 			}
 		}
@@ -2525,13 +2679,12 @@ _bind_class_element :: proc(b: ^File_Binder, elem: ast.Class_Element, parent_id:
 				is_static := .Static in el.flags
 				tbl := _ensure_exports(b, cls_sym) if is_static else _ensure_members(b, cls_sym)
 				if !b.is_declaration_file {
-					_check_same_class_member_dup(b, tbl, name_atom, p_flags, el.id, false)
 					if _, is_priv := el.key.(^ast.Private_Ident); is_priv {
 						other_tbl := _ensure_members(b, cls_sym) if is_static else _ensure_exports(b, cls_sym)
 						_check_same_class_private_cross_side(b, other_tbl, name_atom, el.id)
 					}
 				}
-				sym_id := _declare_in_table(b, tbl, cls_sym, name_atom, p_flags, SYMBOL_EXCLUDES_PROPERTY, el.id)
+				sym_id := _declare_in_table(b, tbl, cls_sym, name_atom, p_flags, SYMBOL_EXCLUDES_PROPERTY, el.id, true, false, .Class_Body)
 				_set_node_symbol(b, el.id, sym_id)
 			}
 		}
@@ -2700,11 +2853,25 @@ _bind_interface_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Interface_Declaratio
 
 	if decl.body != nil {
 		_record_node(b, decl.body.id, decl.body, decl.id)
-		if !b.is_declaration_file {
-			_check_sig_list_computed_symbol_dups(b, decl.body.body)
-		}
+		computed_count := 0
+		check_computed := !b.is_declaration_file
 		for sig in decl.body.body {
+			if check_computed {
+				#partial switch s in sig {
+				case ^ast.Ts_Property_Signature:
+					if s != nil && s.computed {
+						computed_count += 1
+					}
+				case ^ast.Ts_Method_Signature:
+					if s != nil && s.computed {
+						computed_count += 1
+					}
+				}
+			}
 			_bind_ts_signature(b, sig, decl.body.id, iface_sym)
+		}
+		if intrinsics.unlikely(computed_count >= 2) {
+			_check_sig_list_computed_symbol_dups(b, decl.body.body)
 		}
 	}
 }
@@ -3318,11 +3485,14 @@ _bind_export_all_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expor
 	}
 
 	if decl.exported != nil {
-		// `export * as ns from "spec"`
+		// `export * as ns from "spec"` — exports `ns` externally WITHOUT introducing `ns` into local scope.
 		exp_atom := _bind_module_export_name(b, decl.exported, decl.id)
 		exp_tbl := _ensure_exports(b, b.container_sym) if b.container_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
 		if exp_tbl != SYMBOL_TABLE_ID_NONE && exp_atom != str.ATOM_EMPTY {
-			sym_id := _declare_in_table(b, exp_tbl, b.container_sym, exp_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id)
+			// Pass `SYMBOL_ID_NONE` as parent and ensure `len(b.star_exports) > 0` so `resolve_name`
+			// filters this namespace re-export out of the file's own lexical scope while keeping it
+			// exported in `module_symbol.exports` for external importers.
+			sym_id := _declare_in_table(b, exp_tbl, SYMBOL_ID_NONE, exp_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id)
 			if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
 				file         = b.file_id,
 				specifier    = spec,
@@ -3331,6 +3501,12 @@ _bind_export_all_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expor
 				is_type_only = decl.export_kind == .Type,
 			}); err != nil {
 				b.oom = true
+			}
+			if len(b.star_exports) == 0 && b.container_sym == b.module_symbol {
+				_lazy_append(b, &b.star_exports, Star_Export_Entry{
+					specifier    = "",
+					is_type_only = true,
+				})
 			}
 			_set_node_symbol(b, decl.id, sym_id)
 		}
@@ -4417,10 +4593,7 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 					flags += {.Readonly}
 				}
 				mem_tbl := _ensure_members(b, owner_sym)
-				if !b.is_declaration_file {
-					_check_same_type_body_member_dup(b, mem_tbl, name_atom, flags, parent_id, s.id)
-				}
-				sym_id := _declare_in_table(b, mem_tbl, owner_sym, name_atom, flags, SYMBOL_EXCLUDES_PROPERTY, s.id)
+				sym_id := _declare_in_table(b, mem_tbl, owner_sym, name_atom, flags, SYMBOL_EXCLUDES_PROPERTY, s.id, true, false, .Type_Body, parent_id)
 				_set_node_symbol(b, s.id, sym_id)
 			}
 		}
@@ -4455,16 +4628,13 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 					flags += {.Optional}
 				}
 				mem_tbl := _ensure_members(b, owner_sym)
-				if !b.is_declaration_file {
-					_check_same_type_body_member_dup(b, mem_tbl, name_atom, flags, parent_id, s.id)
-				}
-				sym_id := _declare_in_table(b, mem_tbl, owner_sym, name_atom, flags, excludes, s.id)
+				sym_id := _declare_in_table(b, mem_tbl, owner_sym, name_atom, flags, excludes, s.id, true, false, .Type_Body, parent_id)
 				_set_node_symbol(b, s.id, sym_id)
 			}
 		}
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
 		_bind_this_param(b, s.this_param, s.id)
-		_bind_formal_params(b, s.params, s.id, s.id, false)
+		_bind_formal_params(b, s.params, s.id, s.id, false, false, false)
 		_bind_type_annotation(b, s.return_type, s.id)
 		b.current_scope = save_scope
 
@@ -4476,7 +4646,7 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 		_record_node(b, s.id, s, parent_id)
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
 		_bind_this_param(b, s.this_param, s.id)
-		_bind_formal_params(b, s.params, s.id, s.id, false)
+		_bind_formal_params(b, s.params, s.id, s.id, false, false, false)
 		_bind_type_annotation(b, s.return_type, s.id)
 		b.current_scope = save_scope
 
@@ -4487,7 +4657,7 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 		save_scope := _push_scope(b, s.id)
 		_record_node(b, s.id, s, parent_id)
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
-		_bind_formal_params(b, s.params, s.id, s.id, false)
+		_bind_formal_params(b, s.params, s.id, s.id, false, false, false)
 		_bind_type_annotation(b, s.return_type, s.id)
 		b.current_scope = save_scope
 
@@ -4574,7 +4744,7 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 			save_scope := _push_scope(b, t.id)
 			_record_node(b, t.id, t, parent_id)
 			_bind_type_param_decl(b, t.type_parameters, t.id, t.id)
-			_bind_formal_params(b, t.params, t.id, t.id, false)
+			_bind_formal_params(b, t.params, t.id, t.id, false, false, false)
 			_bind_type_annotation(b, t.return_type, t.id)
 			b.current_scope = save_scope
 		}
@@ -4584,7 +4754,7 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 			_record_node(b, t.id, t, parent_id)
 			_bind_type_param_decl(b, t.type_parameters, t.id, t.id)
 			_bind_this_param(b, t.this_param, t.id)
-			_bind_formal_params(b, t.params, t.id, t.id, false)
+			_bind_formal_params(b, t.params, t.id, t.id, false, false, false)
 			_bind_type_annotation(b, t.return_type, t.id)
 			b.current_scope = save_scope
 		}
@@ -4708,11 +4878,25 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 			_record_node(b, t.id, t, parent_id)
 			tl_sym := _new_symbol(b, str.ATOM_EMPTY, {.Type_Literal}, SYMBOL_ID_NONE, Node_Ref{file = b.file_id, node = t.id}, false)
 			_set_node_symbol(b, t.id, tl_sym)
-			if !b.is_declaration_file {
-				_check_sig_list_computed_symbol_dups(b, t.members)
-			}
+			computed_count := 0
+			check_computed := !b.is_declaration_file
 			for m in t.members {
+				if check_computed {
+					#partial switch ms in m {
+					case ^ast.Ts_Property_Signature:
+						if ms != nil && ms.computed {
+							computed_count += 1
+						}
+					case ^ast.Ts_Method_Signature:
+						if ms != nil && ms.computed {
+							computed_count += 1
+						}
+					}
+				}
 				_bind_ts_signature(b, m, t.id, tl_sym)
+			}
+			if intrinsics.unlikely(computed_count >= 2) {
+				_check_sig_list_computed_symbol_dups(b, t.members)
 			}
 		}
 	case ^ast.Ts_Type_Operator:
@@ -4723,6 +4907,9 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 	case ^ast.Ts_Type_Predicate:
 		if t != nil {
 			_record_node(b, t.id, t, parent_id)
+			if !b.is_declaration_file && !_is_valid_type_predicate_position(b, parent_id, t) {
+				_emit_binder_error(b, diag.DIAG_T_TYPE_PREDICATE_POSITION, t.span, "type_predicate_position")
+			}
 			switch pn in t.parameter_name {
 			case ^ast.Ident_Name:
 				if pn != nil {
@@ -5336,8 +5523,8 @@ _unwrap_stmt_function_decl :: proc "contextless" (stmt: ast.Stmt) -> (fn: ^ast.F
 }
 
 // Validate non-ambient function overload adjacency & missing implementation (TS2391 / TS2389).
-@(private = "file")
-_check_stmt_list_overloads :: proc(b: ^File_Binder, stmts: []ast.Stmt) {
+@(private = "file", cold)
+_check_stmt_list_overloads :: #force_no_inline proc(b: ^File_Binder, stmts: []ast.Stmt) {
 	for i in 0 ..< len(stmts) {
 		fn, is_def := _unwrap_stmt_function_decl(stmts[i])
 		if fn == nil || fn.body != nil || (.Declare in fn.flags) {
@@ -5395,8 +5582,8 @@ _check_dup_function_impl :: proc(
 }
 
 // Check TS2309: `export =` cannot coexist with other exported elements.
-@(private = "file")
-_check_export_assignment_conflict :: proc(b: ^File_Binder, stmts: []ast.Stmt) {
+@(private = "file", cold)
+_check_export_assignment_conflict :: #force_no_inline proc(b: ^File_Binder, stmts: []ast.Stmt) {
 	if b.is_declaration_file || len(stmts) < 2 {
 		return
 	}
@@ -5462,25 +5649,47 @@ _method_keys_compatible :: proc(b: ^File_Binder, a, c: ^ast.Method_Definition) -
 	return true
 }
 
-// Validate non-ambient class constructor & method overloads and duplicate constructors (TS2390 / TS2391 / TS2389 / TS2393).
-@(private = "file")
-_check_class_body_overloads :: proc(b: ^File_Binder, cls: ^ast.Class_Node) {
+@(private = "file", require_results)
+_effective_overload_accessibility :: #force_inline proc "contextless" (acc: ast.Ts_Accessibility) -> ast.Ts_Accessibility {
+	if acc == .Private || acc == .Protected {
+		return acc
+	}
+	return .Public
+}
+
+// Validate non-ambient class constructor & method overloads, overload accessibility (TS2385),
+// and duplicate constructors (TS2390 / TS2391 / TS2389 / TS2393).
+@(private = "file", cold)
+_check_class_body_overloads :: #force_no_inline proc(b: ^File_Binder, cls: ^ast.Class_Node) {
 	if cls == nil || cls.body == nil {
 		return
 	}
 	elems := cls.body.body
 	seen_ctor_impl := false
+	ctor_count := 0
+	ctor_canonical_acc := ast.Ts_Accessibility.Public
+	has_ctor_impl := false
 	for i in 0 ..< len(elems) {
 		m, is_m := elems[i].(^ast.Method_Definition)
 		if !is_m || m == nil {
 			continue
 		}
-		if m.kind == .Constructor && m.value != nil && m.value.body != nil {
-			if seen_ctor_impl {
-				_emit_binder_error(b, diag.DIAG_S_INVALID_CLASS, ast.property_key_span(m.key), "duplicate_constructor", "constructor")
+		if m.kind == .Constructor {
+			if ctor_count == 0 {
+				ctor_canonical_acc = _effective_overload_accessibility(m.accessibility)
 			}
-			seen_ctor_impl = true
-			continue
+			ctor_count += 1
+			if m.value != nil && m.value.body != nil {
+				if seen_ctor_impl {
+					_emit_binder_error(b, diag.DIAG_S_INVALID_CLASS, ast.property_key_span(m.key), "duplicate_constructor", "constructor")
+				}
+				seen_ctor_impl = true
+				if !has_ctor_impl {
+					has_ctor_impl = true
+					ctor_canonical_acc = _effective_overload_accessibility(m.accessibility)
+				}
+				continue
+			}
 		}
 		if m.value == nil || m.value.body != nil || (.Abstract in m.flags) || (.Optional in m.flags) || (.Declare in m.flags) {
 			continue
@@ -5496,6 +5705,10 @@ _check_class_body_overloads :: proc(b: ^File_Binder, cls: ^ast.Class_Node) {
 					(.Abstract not_in next_m.flags) &&
 					(.Declare not_in next_m.flags) {
 					if m.kind == .Constructor || _method_keys_compatible(b, m, next_m) {
+						if m.kind != .Constructor &&
+							_effective_overload_accessibility(m.accessibility) != _effective_overload_accessibility(next_m.accessibility) {
+							_emit_binder_error(b, diag.DIAG_T_INVALID_MODIFIER, ast.property_key_span(m.key), "overload_accessibility_mismatch")
+						}
 						continue
 					}
 					if next_m.value != nil && next_m.value.body != nil {
@@ -5507,6 +5720,18 @@ _check_class_body_overloads :: proc(b: ^File_Binder, cls: ^ast.Class_Node) {
 		}
 		tag := "constructor_impl_missing" if m.kind == .Constructor else "method_impl_missing"
 		_emit_binder_error(b, diag.DIAG_T_MISSING_IMPLEMENTATION, ast.property_key_span(m.key), tag)
+	}
+	// TS2385: Constructor overload signatures must all have the same effective accessibility.
+	if ctor_count >= 2 {
+		for elem in elems {
+			m, is_m := elem.(^ast.Method_Definition)
+			if !is_m || m == nil || m.kind != .Constructor {
+				continue
+			}
+			if _effective_overload_accessibility(m.accessibility) != ctor_canonical_acc {
+				_emit_binder_error(b, diag.DIAG_T_INVALID_MODIFIER, ast.property_key_span(m.key), "overload_accessibility_mismatch", "constructor")
+			}
+		}
 	}
 }
 
@@ -5536,34 +5761,81 @@ _decl_belongs_to_class_body :: proc "contextless" (
 	return false
 }
 
-// Check duplicate fields / property+accessor / duplicate getters or setters / duplicate concrete
-// method bodies within the SAME Class_Body (preserving cross-declaration interface+class merging).
 @(private = "file")
-_check_same_class_member_dup :: proc(
+_PROP_IDENTICAL_MOD_MASK :: Check_Symbol_Flags{.Optional, .Private, .Protected, .Readonly, .Abstract, .Static}
+
+@(private = "file", require_results)
+_prop_node_modifier_flags :: proc "contextless" (node: ast.Ast_Node) -> (mods: Check_Symbol_Flags, is_prop_like: bool) {
+	#partial switch n in node {
+	case ^ast.Property_Definition:
+		if n != nil {
+			return _class_member_flags(n.flags, n.accessibility) & _PROP_IDENTICAL_MOD_MASK, true
+		}
+	case ^ast.Accessor_Property:
+		if n != nil {
+			return _class_member_flags(n.flags, n.accessibility) & _PROP_IDENTICAL_MOD_MASK, true
+		}
+	case ^ast.Formal_Parameter:
+		if n != nil {
+			f := _accessibility_to_flag(n.accessibility)
+			if .Readonly in n.flags {
+				f += {.Readonly}
+			}
+			if .Optional in n.flags {
+				f += {.Optional}
+			}
+			return f & _PROP_IDENTICAL_MOD_MASK, true
+		}
+	case ^ast.Ts_Property_Signature:
+		if n != nil {
+			f: Check_Symbol_Flags
+			if n.optional {
+				f += {.Optional}
+			}
+			if n.readonly {
+				f += {.Readonly}
+			}
+			return f, true
+		}
+	}
+	return {}, false
+}
+
+// Check duplicate fields / property+accessor / duplicate getters or setters / duplicate concrete
+// method bodies within the SAME Class_Body, and conflicting modifiers (TS2687) across merged
+// class/interface declarations. Invoked ONLY on symbol-table collision (zero fast-path lookup).
+@(private = "file", cold)
+_check_same_class_member_dup_existing :: #force_no_inline proc(
 	b: ^File_Binder,
-	tbl: Symbol_Table_Id,
+	existing: ^Check_Symbol,
 	name: str.Atom,
 	incoming_flags: Check_Symbol_Flags,
 	decl_node_id: syntax.Node_Id,
 	incoming_has_body: bool,
 ) {
-	if tbl == SYMBOL_TABLE_ID_NONE || b.cur_class_body_id == syntax.NODE_ID_NONE {
+	if b.cur_class_body_id == syntax.NODE_ID_NONE || existing == nil {
 		return
 	}
-	existing_id, found := symbol_table_pool_get(&b.pb.tables, tbl, name)
-	if !found {
-		return
-	}
-	existing := get_symbol(b.pb, existing_id)
-	if existing == nil {
-		return
-	}
+	incoming_mods := incoming_flags & _PROP_IDENTICAL_MOD_MASK
+	check_prop_mods := .Property in incoming_flags
+	reported_mod_conflict := false
+
 	it := symbol_decl_iter(b.pb, existing)
 	for ref in symbol_decl_next(&it) {
-		if !_decl_belongs_to_class_body(b, ref, b.cur_class_body_id) || int(ref.node) >= len(b.nodes) {
+		if ref.file != b.file_id || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(b.nodes) {
 			continue
 		}
 		prev_node := b.nodes[ref.node]
+		if !_decl_belongs_to_class_body(b, ref, b.cur_class_body_id) {
+			if check_prop_mods && !reported_mod_conflict {
+				if prev_mods, ok := _prop_node_modifier_flags(prev_node); ok && prev_mods != incoming_mods {
+					err_span := ast.node_span(b.nodes[decl_node_id]) if int(decl_node_id) < len(b.nodes) else sp.SPAN_NONE
+					_emit_binder_error(b, diag.DIAG_T_INVALID_MODIFIER, err_span, "conflicting_member_modifiers", str.interner_str(&b.pb.interner, name))
+					reported_mod_conflict = true
+				}
+			}
+			continue
+		}
 		if .Property in incoming_flags {
 			// Property / Accessor_Property / param prop conflicts with any prior property or accessor in same class.
 			// (Property vs Method is already reported by `_declare_in_table`.)
@@ -5639,37 +5911,41 @@ _check_same_class_private_cross_side :: proc(
 	}
 }
 
-// Check duplicate properties / accessors within the SAME `Ts_Interface_Body` or `Ts_Type_Literal`
-// (preserving cross-declaration interface merging and method overloads).
-@(private = "file")
-_check_same_type_body_member_dup :: proc(
+// Check duplicate properties / accessors within the SAME `Ts_Interface_Body` or `Ts_Type_Literal`,
+// and conflicting modifiers (TS2687) across merged interface/class declarations.
+// Invoked ONLY on symbol-table collision (zero fast-path lookup).
+@(private = "file", cold)
+_check_same_type_body_member_dup_existing :: #force_no_inline proc(
 	b: ^File_Binder,
-	tbl: Symbol_Table_Id,
+	existing: ^Check_Symbol,
 	name: str.Atom,
 	incoming_flags: Check_Symbol_Flags,
 	body_node_id: syntax.Node_Id,
 	decl_node_id: syntax.Node_Id,
 ) {
-	if tbl == SYMBOL_TABLE_ID_NONE || body_node_id == syntax.NODE_ID_NONE {
+	if body_node_id == syntax.NODE_ID_NONE || existing == nil {
 		return
 	}
-	existing_id, found := symbol_table_pool_get(&b.pb.tables, tbl, name)
-	if !found {
-		return
-	}
-	existing := get_symbol(b.pb, existing_id)
-	if existing == nil {
-		return
-	}
+	incoming_mods := incoming_flags & _PROP_IDENTICAL_MOD_MASK
+	check_prop_mods := .Property in incoming_flags
+	reported_mod_conflict := false
+
 	it := symbol_decl_iter(b.pb, existing)
 	for ref in symbol_decl_next(&it) {
-		if ref.file != b.file_id || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(b.parents) {
-			continue
-		}
-		if b.parents[ref.node] != body_node_id || int(ref.node) >= len(b.nodes) {
+		if ref.file != b.file_id || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(b.parents) || int(ref.node) >= len(b.nodes) {
 			continue
 		}
 		prev_node := b.nodes[ref.node]
+		if b.parents[ref.node] != body_node_id {
+			if check_prop_mods && !reported_mod_conflict {
+				if prev_mods, ok := _prop_node_modifier_flags(prev_node); ok && prev_mods != incoming_mods {
+					err_span := ast.node_span(b.nodes[decl_node_id]) if int(decl_node_id) < len(b.nodes) else sp.SPAN_NONE
+					_emit_binder_error(b, diag.DIAG_T_INVALID_MODIFIER, err_span, "conflicting_member_modifiers", str.interner_str(&b.pb.interner, name))
+					reported_mod_conflict = true
+				}
+			}
+			continue
+		}
 		if .Property in incoming_flags {
 			#partial switch pn in prev_node {
 			case ^ast.Ts_Property_Signature:
@@ -5703,8 +5979,105 @@ _check_same_type_body_member_dup :: proc(
 					return
 				}
 			}
+		} else if .Method in incoming_flags {
+			// TS2386: Method signature overloads in the same body must all be optional or all required.
+			if pn, is_ms := prev_node.(^ast.Ts_Method_Signature); is_ms && pn != nil && pn.kind == .Method {
+				if pn.optional != (.Optional in incoming_flags) {
+					err_span := ast.node_span(b.nodes[decl_node_id]) if int(decl_node_id) < len(b.nodes) else sp.SPAN_NONE
+					_emit_binder_error(b, diag.DIAG_T_INVALID_MODIFIER, err_span, "overload_optionality_mismatch", str.interner_str(&b.pb.interner, name))
+					return
+				}
+			}
 		}
 	}
+}
+
+// TS1346: A function with a `"use strict"` directive in its body cannot have a non-simple parameter list
+// (default initializers, destructuring binding patterns, or rest parameters).
+@(private = "file", cold)
+_check_use_strict_simple_params :: #force_no_inline proc(b: ^File_Binder, params: ^ast.Formal_Parameters) {
+	if params == nil {
+		return
+	}
+	for &p in params.items {
+		_, is_ident := p.pattern.(^ast.Binding_Ident)
+		if p.initializer != nil || !is_ident {
+			_emit_binder_error(b, diag.DIAG_S_STRICT_MODE_ASSIGN, p.span, "use_strict_non_simple_params")
+		}
+	}
+	if params.rest != nil {
+		_emit_binder_error(b, diag.DIAG_S_STRICT_MODE_ASSIGN, params.rest.span, "use_strict_non_simple_params")
+	}
+}
+
+// TS2481: `var x` inside a nested block cannot hoist past an intervening block-scoped (`let`/`const`/`using`) `x`.
+// Annex B.3.5 allows `try {} catch (e) { var e; }`, so Catch_Clause scopes are skipped.
+@(private = "file", cold)
+_check_var_hoist_block_conflict :: #force_no_inline proc(
+	b: ^File_Binder,
+	atom: str.Atom,
+	name: string,
+	span: sp.Span,
+) {
+	sc_idx := b.current_scope
+	for steps := 0; steps < 64 && sc_idx != 0 && int(sc_idx) < len(b.scopes); steps += 1 {
+		sc := b.scopes[sc_idx]
+		nid := sc.node_id
+		if nid == b.var_container {
+			break
+		}
+		if nid != syntax.NODE_ID_NONE && int(nid) < len(b.node_locals) && int(nid) < len(b.nodes) {
+			if _, is_catch := b.nodes[nid].(^ast.Catch_Clause); !is_catch {
+				if tbl := b.node_locals[nid]; tbl != SYMBOL_TABLE_ID_NONE {
+					if sym_id, found := symbol_table_pool_get(&b.pb.tables, tbl, atom); found {
+						if sym := get_symbol(b.pb, sym_id); sym != nil && (.Block_Scoped_Variable in sym.flags) {
+							_emit_binder_error(b, diag.DIAG_T_DUPLICATE_IDENTIFIER, span, "var_shadows_block_scoped", name)
+							return
+						}
+					}
+				}
+			}
+		}
+		sc_idx = sc.parent
+	}
+}
+
+// TS1228: A type predicate (`x is T` / `asserts x` / `this is T`) is ONLY allowed in the direct
+// return-type position of functions, methods, arrow functions, call signatures, method signatures,
+// and function types (NOT getters, setters, constructors, properties, or variables).
+@(private = "file", cold, require_results)
+_is_valid_type_predicate_position :: #force_no_inline proc "contextless" (
+	b: ^File_Binder,
+	parent_id: syntax.Node_Id,
+	pred: ^ast.Ts_Type_Predicate,
+) -> bool {
+	if parent_id == syntax.NODE_ID_NONE || int(parent_id) >= len(b.nodes) {
+		return false
+	}
+	#partial switch p in b.nodes[parent_id] {
+	case ^ast.Function_Node:
+		if p == nil || p.return_type != pred {
+			return false
+		}
+		if int(parent_id) < len(b.parents) {
+			gp_id := b.parents[parent_id]
+			if gp_id != syntax.NODE_ID_NONE && int(gp_id) < len(b.nodes) {
+				if md, is_md := b.nodes[gp_id].(^ast.Method_Definition); is_md && md != nil {
+					return md.kind == .Method
+				}
+			}
+		}
+		return true
+	case ^ast.Arrow_Function_Expr:
+		return p != nil && p.return_type == pred
+	case ^ast.Ts_Function_Type:
+		return p != nil && p.return_type == pred
+	case ^ast.Ts_Call_Signature_Declaration:
+		return p != nil && p.return_type == pred
+	case ^ast.Ts_Method_Signature:
+		return p != nil && p.kind == .Method && p.return_type == pred
+	}
+	return false
 }
 
 // Check TS2435: ambient external module (`declare module "spec"`) cannot be nested inside a namespace/block.
@@ -5819,8 +6192,8 @@ _Computed_Sym_Entry :: struct {
 	kind:      _Computed_Sym_Member_Kind,
 }
 
-@(private = "file")
-_check_class_computed_symbol_dups :: proc(b: ^File_Binder, elems: []ast.Class_Element) {
+@(private = "file", cold)
+_check_class_computed_symbol_dups :: #force_no_inline proc(b: ^File_Binder, elems: []ast.Class_Element) {
 	if len(elems) < 2 {
 		return
 	}
@@ -5886,8 +6259,8 @@ _check_class_computed_symbol_dups :: proc(b: ^File_Binder, elems: []ast.Class_El
 	}
 }
 
-@(private = "file")
-_check_sig_list_computed_symbol_dups :: proc(b: ^File_Binder, sigs: []ast.Ts_Signature) {
+@(private = "file", cold)
+_check_sig_list_computed_symbol_dups :: #force_no_inline proc(b: ^File_Binder, sigs: []ast.Ts_Signature) {
 	if len(sigs) < 2 {
 		return
 	}

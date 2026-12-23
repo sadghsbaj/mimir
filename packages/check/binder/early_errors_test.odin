@@ -519,3 +519,207 @@ test_decorators_private_octals_and_structural_rules :: proc(t: ^testing.T) {
 		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, "statement_in_ambient_context"), "ambient statement")
 	}
 }
+
+// =============================================================================
+// 10. Wave-2 Conformance Early Errors
+// =============================================================================
+
+@(test)
+test_wave2_ambient_async_and_generator_rules :: proc(t: ^testing.T) {
+	// Negative: TS1040 (async in ambient), TS1221 (generator in ambient), TS1222 (generator overload).
+	{
+		ctx: _EE_Ctx
+		_bind_single(t, &ctx, `
+			declare async function a(): Promise<void>;
+			declare class AmbCls {
+				async m(): Promise<void>;
+				*g(): Iterable<any>;
+			}
+			function* ov(x: string): Iterable<any>;
+			function* ov(x: any): Iterable<any> { void x; }
+			class C {
+				*gm(x: string): Iterable<any>;
+				*gm(x: any): Iterable<any> { void x; }
+			}
+		`, source.descriptor_ts(.Module))
+		defer _ee_destroy(&ctx)
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_INVALID_MODIFIER, "async_in_ambient"), "TS1040 async in ambient")
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, "generator_in_ambient"), "TS1221 generator in ambient")
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_UNEXPECTED_TS_SYNTAX, "generator_overload"), "TS1222 generator overload")
+	}
+
+	// Positive: non-generator overloads followed by generator implementation.
+	{
+		ctx: _EE_Ctx
+		_bind_single(t, &ctx, `
+			export function ok(x: string): Iterable<any>;
+			export function* ok(x: any): Iterable<any> { yield x; }
+			export class C {
+				m(x: string): Iterable<any>;
+				*m(x: any): Iterable<any> { yield x; }
+			}
+		`, source.descriptor_ts(.Module))
+		defer _ee_destroy(&ctx)
+		testing.expect_value(t, ctx.bag.error_count, u32(0))
+	}
+}
+
+@(test)
+test_wave2_exported_var_redecl_and_var_hoist_block_conflict :: proc(t: ^testing.T) {
+	// Negative: TS2323 (duplicate export var in external module) & TS2481 (var hoisting past let/const).
+	{
+		ctx: _EE_Ctx
+		_bind_single(t, &ctx, `
+			export var dupExport: number;
+			export var dupExport: number;
+			for (let v of []) {
+				var v = 0;
+			}
+		`, source.descriptor_ts(.Module))
+		defer _ee_destroy(&ctx)
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_identifier"), "TS2323 duplicate export var")
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_DUPLICATE_IDENTIFIER, "var_shadows_block_scoped"), "TS2481 var shadows block-scoped")
+	}
+
+	// Positive: Annex B.3.5 `catch (e) { var e; }`, non-exported `var` redecl, and namespace `export var`.
+	{
+		ctx: _EE_Ctx
+		_bind_single(t, &ctx, `
+			var x = 1;
+			var x = 2;
+			export namespace N {
+				export var n = 1;
+				export var n = 2;
+			}
+			try {} catch (e) {
+				var e = 1;
+			}
+			for (let k of []) {
+				const fn = () => { var k = 1; return k; };
+				void fn;
+			}
+		`, source.descriptor_ts(.Module))
+		defer _ee_destroy(&ctx)
+		testing.expect_value(t, ctx.bag.error_count, u32(0))
+	}
+}
+
+@(test)
+test_wave2_overload_accessibility_and_merged_member_modifiers :: proc(t: ^testing.T) {
+	// Negative: TS2385 (constructor overload accessibility), TS2687 (merged class/interface modifiers), TS2386 (method sig optionality).
+	{
+		ctx: _EE_Ctx
+		_bind_single(t, &ctx, `
+			class BadCtor {
+				public constructor(a: boolean);
+				protected constructor(a: number);
+				private constructor(a?: any) { void a; }
+			}
+			declare class C2 { protected x: number; }
+			interface C2 { x: number; }
+			type BadOpt = {
+				fn?(x: number): number;
+				fn(x: string): string;
+			};
+		`, source.descriptor_ts(.Module))
+		defer _ee_destroy(&ctx)
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_INVALID_MODIFIER, "overload_accessibility_mismatch"), "TS2385 ctor accessibility")
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_INVALID_MODIFIER, "conflicting_member_modifiers"), "TS2687 class/interface merge modifiers")
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_INVALID_MODIFIER, "overload_optionality_mismatch"), "TS2386 method sig optionality")
+	}
+
+	// Positive: unspecified + explicit `public` match; matching class+interface public modifiers match.
+	{
+		ctx: _EE_Ctx
+		_bind_single(t, &ctx, `
+			export class GoodCtor {
+				constructor(a: number);
+				public constructor(a?: number) { void a; }
+			}
+			export declare class C1 { public x: number; }
+			export interface C1 { x: number; }
+			export type GoodOpt = {
+				fn?(x: number): number;
+				fn?(x: string): string;
+			};
+		`, source.descriptor_ts(.Module))
+		defer _ee_destroy(&ctx)
+		testing.expect_value(t, ctx.bag.error_count, u32(0))
+	}
+}
+
+@(test)
+test_wave2_type_predicate_position_and_param_rules :: proc(t: ^testing.T) {
+	// Negative: TS1228 (type predicate on var/prop/getter), TS1346 (use strict non-simple params), TS1196 (catch annotation), TS2371 (sig initializer).
+	{
+		ctx: _EE_Ctx
+		_bind_single(t, &ctx, `
+			var badPred: this is string;
+			class C {
+				p: this is C;
+				get g(): this is C { return true; }
+			}
+			function badStrict(a = 1) {
+				"use strict";
+				return a;
+			}
+			try {} catch (e: Error) { void e; }
+			interface BadInit {
+				(x = 1): void;
+			}
+		`, source.descriptor_ts(.Module))
+		defer _ee_destroy(&ctx)
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_TYPE_PREDICATE_POSITION, "type_predicate_position"), "TS1228 type predicate position")
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_S_STRICT_MODE_ASSIGN, "use_strict_non_simple_params"), "TS1346 use strict non-simple params")
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_INVALID_TYPE_ANNOTATION, "catch_var_type_annotation"), "TS1196 catch var type annotation")
+		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_T_UNEXPECTED_TS_SYNTAX, "param_initializer_in_signature"), "TS2371 sig param initializer")
+	}
+
+	// Positive: valid type predicates in function/method/arrow/call-sig/method-sig/fn-type return position, `catch (e: unknown)`.
+	{
+		ctx: _EE_Ctx
+		_bind_single(t, &ctx, `
+			export function isStr(x: unknown): x is string { return typeof x === "string"; }
+			export const arrowPred = (x: unknown): x is number => typeof x === "number";
+			export class C {
+				isSelf(): this is C { return true; }
+			}
+			export interface I {
+				(x: unknown): x is string;
+				check(x: unknown): x is number;
+			}
+			export type FnPred = (x: unknown) => x is boolean;
+			export function okStrict(a: number) {
+				"use strict";
+				return a;
+			}
+			try {} catch (e: unknown) { void e; }
+		`, source.descriptor_ts(.Module))
+		defer _ee_destroy(&ctx)
+		testing.expect_value(t, ctx.bag.error_count, u32(0))
+	}
+}
+
+@(test)
+test_wave2_export_as_namespace_not_in_local_scope :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, nil, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	f0 := _ee_parse_and_add(t, &pb, &pa, sp.Source_Id(1), "0.ts", `export const a = 1;`, source.descriptor_ts(.Module))
+	f1 := _ee_parse_and_add(t, &pb, &pa, sp.Source_Id(2), "1.ts", `export * as ns from "./0";`, source.descriptor_ts(.Module))
+	testing.expect(t, program_binder_set_module_edge(&pb, f1.id, "./0", f0.id) == nil, "edge")
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+
+	ns_atom, ok := str.interner_lookup(&pb.interner, "ns")
+	testing.expect(t, ok, "ns interned")
+	// `ns` MUST NOT resolve inside 1.ts's own lexical scope.
+	testing.expect_value(t, resolve_name(&pb, f1.id, f1.prog.id, ns_atom, SYMBOL_ALL_MASK), SYMBOL_ID_NONE)
+	// `ns` MUST still be exported externally on 1.ts's module exports table.
+	exp_sym, amb := resolve_module_export(&pb, f1.id, ns_atom)
+	testing.expect(t, !amb && exp_sym != SYMBOL_ID_NONE, "ns exported externally")
+}

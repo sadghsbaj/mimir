@@ -1050,13 +1050,22 @@ _load_files_internal :: proc(
 		return nil, false
 	}
 
-	binder_opts: binder.Program_Binder_Options
+	// Copy/default compiler options into p.arena so Program is self-contained.
+	cfg_opts := cfg.options
+	options_were_zero := _options_is_zero(&cfg_opts)
+	if options_were_zero {
+		p.options = tsconfig.default_compiler_options()
+	} else {
+		p.options = _clone_compiler_options(&p.arena, &cfg_opts)
+	}
+
+	binder_opts := binder.Program_Binder_Options{
+		always_strict = p.options.always_strict && !options_were_zero,
+	}
 	if use_huge_pages {
-		binder_opts = binder.Program_Binder_Options{
-			reserve_size      = 32 * mem.Megabyte,
-			commit_size       = 2 * mem.Megabyte,
-			advise_huge_pages = true,
-		}
+		binder_opts.reserve_size = 32 * mem.Megabyte
+		binder_opts.commit_size = 2 * mem.Megabyte
+		binder_opts.advise_huge_pages = true
 	}
 	if b_err := binder.program_binder_init(&p.pb, &p.diags, allocator, binder_opts); b_err != nil {
 		diag.bag_destroy(&p.diags)
@@ -1078,14 +1087,6 @@ _load_files_internal :: proc(
 		return nil, false
 	}
 	p.path_to_file = path_map
-
-	// Copy/default compiler options into p.arena so Program is self-contained.
-	cfg_opts := cfg.options
-	if _options_is_zero(&cfg_opts) {
-		p.options = tsconfig.default_compiler_options()
-	} else {
-		p.options = _clone_compiler_options(&p.arena, &cfg_opts)
-	}
 
 	// Resolve filesystem hooks (default to OS disk hooks).
 	using_os_fs := cfg.fs.file_exists == nil && cfg.fs.read_file == nil
@@ -2140,6 +2141,10 @@ _load_files_internal :: proc(
 		program_destroy(p)
 		return nil, false
 	}
+
+	// 4b. Post-link cross-file binder validations (TS2440, TS2498, TS2318) and merged type-only
+	//     import+local-value symbol fixup before freezing the Program_Binder.
+	_post_link_validate_and_fixup(p, len(cfg.lib_dir) > 0 || vfs_lib_reader != nil)
 	p.pb.frozen = true
 
 	// --- Phase D: Collect Ambient Modules & Emit Final Unresolved Diagnostics ---
@@ -2205,9 +2210,415 @@ _load_files_internal :: proc(
 	if p.options.skip_lib_check && len(p.diags.items) > 0 {
 		_filter_skip_lib_check_diags(p, allocator)
 	}
+	if p.options.target < .ES2016 && len(p.diags.items) > 0 {
+		_filter_pre_es2016_use_strict_param_diags(p)
+	}
 
 	diag.bag_sort_and_dedup(&p.diags)
 	return p, !diag.bag_has_errors(&p.diags)
+}
+
+@(private = "file")
+_post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
+	if p == nil {
+		return
+	}
+	pb := &p.pb
+	allow_synth := p.options.es_module_interop || p.options.allow_synthetic_default_imports
+
+	// 1. TS2318: Missing core global types when `--noLib` is explicitly active with a stdlib directory.
+	if p.options.no_lib && has_lib_dir && len(p.root_file_ids) > 0 {
+		CORE_GLOBAL_TYPES := [8]string{"Array", "Boolean", "Function", "IArguments", "Number", "Object", "RegExp", "String"}
+		first_sid := sp.SOURCE_ID_NONE
+		if m0, ok := program_file_by_id(p, p.root_file_ids[0]); ok && m0.sf != nil {
+			first_sid = m0.sf.id
+		}
+		for gname in CORE_GLOBAL_TYPES {
+			if !_pb_has_global_symbol(pb, gname) {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = sp.SPAN_EMPTY,
+					source_id = first_sid,
+					code      = diag.DIAG_T_CANNOT_FIND_NAME,
+					severity  = .Error,
+					tag       = "cannot_find_global_type",
+					expected  = "global type",
+					found     = gname,
+				})
+				break
+			}
+		}
+	}
+
+	check_feature_globals := has_lib_dir || !p.options.no_lib
+	fixed_type_only_merge := false
+
+	for &meta in p.files {
+		if meta.kind == .Lib || meta.is_declaration_file || meta.is_external_lib || meta.prog == nil {
+			continue
+		}
+		f := binder.get_file(pb, meta.file_id)
+		if f == nil || f.program == nil {
+			continue
+		}
+		src_id := meta.sf.id if meta.sf != nil else sp.SOURCE_ID_NONE
+
+		// 2. TS2318 for feature-specific globals (generators -> IterableIterator/Generator; using -> Disposable).
+		if check_feature_globals {
+			if f.has_untyped_sync_generator && !_pb_has_global_symbol(pb, "Generator") && !_pb_has_global_symbol(pb, "IterableIterator") {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = sp.SPAN_EMPTY,
+					source_id = src_id,
+					code      = diag.DIAG_T_CANNOT_FIND_NAME,
+					severity  = .Error,
+					tag       = "cannot_find_global_type",
+					expected  = "global type",
+					found     = "IterableIterator",
+				})
+			}
+			if f.has_using_decl && !_pb_has_global_symbol(pb, "Disposable") {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = sp.SPAN_EMPTY,
+					source_id = src_id,
+					code      = diag.DIAG_T_CANNOT_FIND_NAME,
+					severity  = .Error,
+					tag       = "cannot_find_global_type",
+					expected  = "global type",
+					found     = "Disposable",
+				})
+			}
+			if f.has_await_using_decl && (!_pb_has_global_symbol(pb, "AsyncDisposable") || !_pb_has_global_symbol(pb, "Disposable")) {
+				missing := "AsyncDisposable" if !_pb_has_global_symbol(pb, "AsyncDisposable") else "Disposable"
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = sp.SPAN_EMPTY,
+					source_id = src_id,
+					code      = diag.DIAG_T_CANNOT_FIND_NAME,
+					severity  = .Error,
+					tag       = "cannot_find_global_type",
+					expected  = "global type",
+					found     = missing,
+				})
+			}
+		}
+
+		// 3. TS2498: `export *` / `export * as ns` cannot target a module using `export =`.
+		if .Export_All_Declaration in meta.prog.present_kinds {
+			for stmt in meta.prog.body {
+				ea, is_ea := stmt.(^ast.Export_All_Declaration)
+				if !is_ea || ea == nil || ea.source == nil || len(ea.source.value) == 0 {
+					continue
+				}
+				spec := string(ea.source.value)
+				if _target_module_has_export_assignment(pb, meta.file_id, spec) {
+					diag.bag_push(&p.diags, diag.Diagnostic{
+						span      = ea.source.span,
+						source_id = src_id,
+						code      = diag.DIAG_T_INVALID_IMPORT_EXPORT,
+						severity  = .Error,
+						tag       = "export_star_on_export_assignment",
+						expected  = "ES module",
+						found     = spec,
+					})
+				}
+			}
+		}
+
+		// 4. TS2440: Import declaration conflicts with merged local declaration, plus
+		//    type-only import + local value merge fixup (`typeOnlyMerge1.ts`).
+		if f.is_external_module && int(f.program.id) < len(f.node_locals) {
+			locals_tbl := f.node_locals[f.program.id]
+			if locals_tbl != binder.SYMBOL_TABLE_ID_NONE {
+				entries := binder.symbol_table_pool_entries(&pb.tables, locals_tbl)
+				for entry in entries {
+					sym_id := binder.get_canonical_symbol(pb, entry.sym)
+					sym := binder.get_symbol(pb, sym_id)
+					if sym == nil || (.Alias not_in sym.flags) {
+						continue
+					}
+					local_meanings := sym.flags & (binder.SYMBOL_VALUE_MASK | binder.SYMBOL_TYPE_MASK | binder.SYMBOL_NAMESPACE_MASK)
+					if local_meanings == {} {
+						continue
+					}
+					info := binder.symbol_alias_info(pb, sym)
+					if info == nil {
+						continue
+					}
+					is_import_alias := info.kind == .Named_Import || info.kind == .Default_Import ||
+						info.kind == .Namespace_Import || info.kind == .Require_Import || info.kind == .Entity_Import_Equals
+					if !is_import_alias {
+						continue
+					}
+					target_id, ok := binder.resolve_alias(pb, sym_id, allow_synth)
+					if !ok || target_id == binder.SYMBOL_ID_NONE || target_id == sym_id {
+						continue
+					}
+					target := binder.get_symbol(pb, target_id)
+					if target == nil {
+						continue
+					}
+
+					excluded := binder.Check_Symbol_Flags{}
+					if (sym.flags & binder.SYMBOL_VALUE_MASK) != {} {
+						excluded |= binder.SYMBOL_VALUE_MASK
+					}
+					if (sym.flags & binder.SYMBOL_TYPE_MASK) != {} {
+						excluded |= binder.SYMBOL_TYPE_MASK
+					}
+					if (sym.flags & binder.SYMBOL_NAMESPACE_MASK) != {} {
+						excluded |= binder.SYMBOL_NAMESPACE_MASK
+					}
+					target_flags := target.flags
+					if binder.symbol_is_type_only_alias(sym) {
+						target_flags -= binder.SYMBOL_VALUE_MASK
+					}
+					if (target_flags & excluded) != {} {
+						err_span := sp.SPAN_EMPTY
+						if binder.symbol_has_decls(sym) && sym.first_decl.file == meta.file_id && int(sym.first_decl.node) < len(f.nodes) {
+							err_span = ast.node_span(f.nodes[sym.first_decl.node])
+						}
+						diag.bag_push(&p.diags, diag.Diagnostic{
+							span      = err_span,
+							source_id = src_id,
+							code      = diag.DIAG_T_DUPLICATE_IDENTIFIER,
+							severity  = .Error,
+							tag       = "import_conflicts_with_local",
+							found     = str.interner_str(&pb.interner, sym.name),
+						})
+						continue
+					}
+
+					// Merged import + local value where the imported target provides no runtime value
+					// (e.g. `import { A } from "./a"` where `a.ts` has `export type { A }` for `interface A {}`,
+					// merged with local `const A = 0; export { A };`). Materialize the imported pure-type
+					// meaning onto the local symbol and clear `.Alias`/`.Type_Only_Alias` so downstream
+					// `export { A }` / `import { A }` resolves to the local runtime value without T3119 FP!
+					if (sym.flags & binder.SYMBOL_VALUE_MASK) != {} &&
+						(sym.flags & binder.SYMBOL_TYPE_MASK) == {} &&
+						(binder.symbol_is_type_only_alias(sym) || (target.flags & binder.SYMBOL_VALUE_MASK) == {}) {
+						sym.flags -= {.Alias, .Type_Only_Alias}
+						sym.alias_idx = 0
+						// Point `value_declaration` at the non-import local value declaration.
+						it_val := binder.symbol_decl_iter(pb, sym)
+						for ref in binder.symbol_decl_next(&it_val) {
+							if ref.file == meta.file_id && int(ref.node) < len(f.nodes) {
+								#partial switch _ in f.nodes[ref.node] {
+								case ^ast.Import_Specifier, ^ast.Import_Default_Specifier, ^ast.Import_Namespace_Specifier, ^ast.Ts_Import_Equals_Declaration:
+									continue
+								case:
+									sym.value_declaration = ref
+								}
+							}
+						}
+						// Carry over pure-type declarations (`interface` / `type`) so type references still resolve.
+						pure_type := target.flags & {.Interface, .Type_Alias}
+						if pure_type != {} {
+							sym.flags |= pure_type
+							if sym.members == binder.SYMBOL_TABLE_ID_NONE && target.members != binder.SYMBOL_TABLE_ID_NONE {
+								sym.members = target.members
+							}
+							it_t := binder.symbol_decl_iter(pb, target)
+							for tref in binder.symbol_decl_next(&it_t) {
+								idx := u32(len(pb.extra_decls))
+								_, _ = append(&pb.extra_decls, binder.Extra_Decl_Node{ref = tref, next = 0})
+								if sym.extra_decl_head == 0 {
+									sym.extra_decl_head = idx
+									sym.extra_decl_tail = idx
+								} else {
+									pb.extra_decls[sym.extra_decl_tail].next = idx
+									sym.extra_decl_tail = idx
+								}
+							}
+						}
+						fixed_type_only_merge = true
+					}
+				}
+			}
+		}
+	}
+
+	// Recompute propagated `.Type_Only_Alias` flags when a merged local value unblocked an export chain.
+	if fixed_type_only_merge && pb.has_type_only_aliases {
+		_recompute_propagated_type_only_aliases(pb, allow_synth)
+	}
+}
+
+@(private = "file", require_results)
+_pb_has_global_symbol :: proc(pb: ^binder.Program_Binder, name: string) -> bool {
+	atom, ok := str.interner_lookup(&pb.interner, name)
+	if !ok {
+		return false
+	}
+	sym_id, found := binder.symbol_table_pool_get(&pb.tables, pb.globals, atom)
+	return found && sym_id != binder.SYMBOL_ID_NONE
+}
+
+@(private = "file", require_results)
+_target_module_has_export_assignment :: proc(pb: ^binder.Program_Binder, from_file: binder.File_Id, specifier: string) -> bool {
+	if target_fid, has_edge := binder.program_binder_get_module_edge(pb, from_file, specifier); has_edge {
+		if tf := binder.get_file(pb, target_fid); tf != nil && tf.export_assignment != binder.SYMBOL_ID_NONE {
+			return true
+		}
+		return false
+	}
+	if amb_mod := binder.get_ambient_module(pb, specifier); amb_mod != binder.SYMBOL_ID_NONE {
+		if eq_atom, ok := str.interner_lookup(&pb.interner, "export="); ok {
+			if mod := binder.get_symbol(pb, amb_mod); mod != nil && mod.exports != binder.SYMBOL_TABLE_ID_NONE {
+				if _, found := binder.symbol_table_pool_get(&pb.tables, mod.exports, eq_atom); found {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_alias_is_syntactically_type_only :: proc "contextless" (pb: ^binder.Program_Binder, sym: ^binder.Check_Symbol) -> bool {
+	if sym == nil || !binder.symbol_has_decls(sym) {
+		// Synthetic `export type *` re-export aliases have `first_decl == NODE_REF_NONE`.
+		return true
+	}
+	ref := sym.first_decl
+	f := binder.get_file(pb, ref.file)
+	if f == nil || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(f.nodes) {
+		return false
+	}
+	par_id := f.parents[ref.node] if int(ref.node) < len(f.parents) else syntax.NODE_ID_NONE
+	#partial switch n in f.nodes[ref.node] {
+	case ^ast.Import_Specifier:
+		if n != nil && n.import_kind == .Type {
+			return true
+		}
+		if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+			if imp, ok := f.nodes[par_id].(^ast.Import_Declaration); ok && imp != nil && imp.import_kind == .Type {
+				return true
+			}
+		}
+	case ^ast.Import_Default_Specifier, ^ast.Import_Namespace_Specifier:
+		if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+			if imp, ok := f.nodes[par_id].(^ast.Import_Declaration); ok && imp != nil && imp.import_kind == .Type {
+				return true
+			}
+		}
+	case ^ast.Export_Specifier:
+		if n != nil && n.export_kind == .Type {
+			return true
+		}
+		if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+			#partial switch pnode in f.nodes[par_id] {
+			case ^ast.Export_Named_Declaration:
+				if pnode != nil && pnode.export_kind == .Type {
+					return true
+				}
+			case ^ast.Export_From_Declaration:
+				if pnode != nil && pnode.export_kind == .Type {
+					return true
+				}
+			}
+		}
+	case ^ast.Export_All_Declaration:
+		if n != nil && n.export_kind == .Type {
+			return true
+		}
+	case ^ast.Ts_Import_Equals_Declaration:
+		if n != nil && n.import_kind == .Type {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_alias_single_step_target :: proc(pb: ^binder.Program_Binder, sym: ^binder.Check_Symbol, allow_synth: bool) -> binder.Symbol_Id {
+	info := binder.symbol_alias_info(pb, sym)
+	if info == nil {
+		return binder.SYMBOL_ID_NONE
+	}
+	#partial switch info.kind {
+	case .Local_Export, .Default_Export_Ident, .Export_Assignment:
+		f := binder.get_file(pb, info.file)
+		if f != nil && f.program != nil && int(f.program.id) < len(f.node_locals) {
+			if locals := f.node_locals[f.program.id]; locals != binder.SYMBOL_TABLE_ID_NONE {
+				if found, ok := binder.symbol_table_pool_get(&pb.tables, locals, info.export_name); ok {
+					canon := binder.get_canonical_symbol(pb, found)
+					if canon != sym.id {
+						return canon
+					}
+				}
+			}
+		}
+	case .Named_Import, .Re_Export, .Default_Import:
+		if target_fid, has_edge := binder.program_binder_get_module_edge(pb, info.file, info.specifier); has_edge {
+			exp_sym, amb := binder.resolve_module_export(pb, target_fid, info.export_name, false)
+			if !amb && exp_sym != binder.SYMBOL_ID_NONE {
+				return exp_sym
+			}
+			if info.kind == .Default_Import && allow_synth {
+				if tf := binder.get_file(pb, target_fid); tf != nil && tf.export_assignment != binder.SYMBOL_ID_NONE {
+					return binder.get_canonical_symbol(pb, tf.export_assignment)
+				}
+			}
+		}
+	}
+	return binder.SYMBOL_ID_NONE
+}
+
+@(private = "file")
+_recompute_propagated_type_only_aliases :: proc(pb: ^binder.Program_Binder, allow_synth: bool) {
+	for _ in 0 ..< 8 {
+		changed := false
+		for i in 1 ..< len(pb.symbols) {
+			sym := &pb.symbols[i]
+			if (.Alias not_in sym.flags) || (.Type_Only_Alias not_in sym.flags) || sym.alias_idx == 0 {
+				continue
+			}
+			if _alias_is_syntactically_type_only(pb, sym) {
+				continue
+			}
+			next_id := _alias_single_step_target(pb, sym, allow_synth)
+			if next_id == binder.SYMBOL_ID_NONE {
+				continue
+			}
+			next_sym := binder.get_symbol(pb, next_id)
+			if next_sym != nil && (.Type_Only_Alias not_in next_sym.flags) {
+				sym.flags -= {.Type_Only_Alias}
+				if int(sym.alias_idx) < len(pb.alias_infos) {
+					pb.alias_infos[sym.alias_idx].is_type_only = false
+				}
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+@(private = "file")
+_filter_pre_es2016_use_strict_param_diags :: proc(p: ^Program) {
+	w := 0
+	errs: u32 = 0
+	warns: u32 = 0
+	for &item in p.diags.items {
+		if item.code == diag.DIAG_S_STRICT_MODE_ASSIGN && item.tag == "use_strict_non_simple_params" {
+			if p.diags.owns_cloned_strings {
+				diag.diag_destroy_cloned(&item, p.diags.allocator)
+			}
+			continue
+		}
+		if w != 0 || &p.diags.items[w] != &item {
+			p.diags.items[w] = item
+		}
+		w += 1
+		#partial switch item.severity {
+		case .Error:
+			errs += 1
+		case .Warning:
+			warns += 1
+		}
+	}
+	resize(&p.diags.items, w)
+	p.diags.error_count = errs
+	p.diags.warning_count = warns
 }
 
 @(private = "file")
