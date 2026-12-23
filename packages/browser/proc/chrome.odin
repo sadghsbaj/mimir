@@ -268,6 +268,303 @@ start_stderr_drain :: proc(
 	return th
 }
 
+@(private = "file", require_results)
+_chrome_ascii_eq_lower :: proc "contextless" (s: string, lower_lit: string) -> bool {
+	if len(s) != len(lower_lit) {
+		return false
+	}
+	for i in 0 ..< len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 32
+		}
+		if c != lower_lit[i] {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_chrome_flag_name :: proc "contextless" (arg: string) -> (name: string, ok: bool) {
+	if len(arg) == 0 || arg[0] != '-' {
+		return "", false
+	}
+	rest := arg[2:] if (len(arg) >= 2 && arg[1] == '-') else arg[1:]
+	if len(rest) == 0 {
+		return "", false
+	}
+	eq_idx := -1
+	for i in 0 ..< len(rest) {
+		if rest[i] == '=' {
+			eq_idx = i
+			break
+		}
+	}
+	n := rest[:eq_idx] if eq_idx >= 0 else rest
+	if len(n) == 0 {
+		return "", false
+	}
+	return n, true
+}
+
+// Validate a user-supplied Chrome CLI flag before passing it to exec().
+// Rejects empty/positional arguments, control characters, embedded spaces in switch names,
+// and Mimir-managed isolation/protocol flags (--remote-debugging-*, --user-data-dir, --headless).
+@(require_results)
+validate_chrome_arg :: proc "contextless" (arg: string) -> (reason: string, ok: bool) {
+	if len(arg) == 0 {
+		return "Chrome flag must be non-empty and start with '-'", false
+	}
+	for i in 0 ..< len(arg) {
+		c := arg[i]
+		if c == 0 || c == '\r' || c == '\n' {
+			return "Chrome flag must not contain NUL or newline characters", false
+		}
+	}
+	if arg[0] != '-' {
+		return "Chrome flag must start with '-' (positional URLs/paths are not allowed)", false
+	}
+	name, name_ok := _chrome_flag_name(arg)
+	if !name_ok {
+		return "Chrome flag must include a switch name after '-'", false
+	}
+	for i in 0 ..< len(name) {
+		if name[i] == ' ' || name[i] == '\t' {
+			return "Chrome flag name must not contain spaces (pass separate flags as separate entries)", false
+		}
+	}
+	if _chrome_ascii_eq_lower(name, "remote-debugging-port") {
+		return "flag '--remote-debugging-port' is managed by Mimir for CDP isolation", false
+	}
+	if _chrome_ascii_eq_lower(name, "remote-debugging-pipe") {
+		return "flag '--remote-debugging-pipe' is managed by Mimir (CDP uses loopback WebSocket)", false
+	}
+	if _chrome_ascii_eq_lower(name, "remote-debugging-address") {
+		return "flag '--remote-debugging-address' is managed by Mimir (loopback 127.0.0.1 only)", false
+	}
+	if _chrome_ascii_eq_lower(name, "user-data-dir") {
+		return "flag '--user-data-dir' is managed by Mimir for isolated temporary profiles", false
+	}
+	if _chrome_ascii_eq_lower(name, "headless") {
+		return "flag '--headless' is managed by Mimir (use headless=true/false or --headed/--headless)", false
+	}
+	return "", true
+}
+
+// Return true when user-supplied Chrome flags explicitly configure GL/ANGLE/WebGL/GPU
+// (or explicitly pass --disable-gpu), so Mimir omits its default --disable-gpu flag to avoid
+// silently disabling hardware/ANGLE WebGL2 backends or duplicating --disable-gpu.
+@(require_results)
+chrome_args_request_gpu_or_gl :: proc "contextless" (extra_args: []string) -> bool {
+	for arg in extra_args {
+		name, ok := _chrome_flag_name(arg)
+		if !ok {
+			continue
+		}
+		if _chrome_ascii_eq_lower(name, "use-gl") ||
+		   _chrome_ascii_eq_lower(name, "use-angle") ||
+		   _chrome_ascii_eq_lower(name, "enable-webgl") ||
+		   _chrome_ascii_eq_lower(name, "enable-webgl2") ||
+		   _chrome_ascii_eq_lower(name, "enable-unsafe-swiftshader") ||
+		   _chrome_ascii_eq_lower(name, "enable-gpu") ||
+		   _chrome_ascii_eq_lower(name, "enable-vulkan") ||
+		   _chrome_ascii_eq_lower(name, "ignore-gpu-blocklist") ||
+		   _chrome_ascii_eq_lower(name, "disable-gpu") {
+			return true
+		}
+	}
+	return false
+}
+
+destroy_chrome_argv :: proc(argv: []string, allocator: mem.Allocator) {
+	if allocator.procedure == nil {
+		return
+	}
+	for a in argv {
+		delete(a, allocator)
+	}
+	delete(argv, allocator)
+}
+
+@(private = "file", require_results)
+_append_cloned_arg :: proc(argv: ^[dynamic]string, s: string, allocator: mem.Allocator) -> bool {
+	c, cerr := strings.clone(s, allocator)
+	if cerr != .None {
+		return false
+	}
+	if _, aerr := append(argv, c); aerr != .None {
+		delete(c, allocator)
+		return false
+	}
+	return true
+}
+
+// Build the exact exec() argv slice for launching Chrome with validated user `extra_args`.
+// Caller owns returned slice and all elements; free with `destroy_chrome_argv`.
+@(require_results)
+build_chrome_argv :: proc(
+	browser_bin: string,
+	profile_dir: string,
+	opts: Chrome_Options,
+	allocator: mem.Allocator,
+) -> (argv: []string, detail_err: string, err: Proc_Error) {
+	for extra in opts.extra_args {
+		if reason, ok := validate_chrome_arg(extra); !ok {
+			msg := fmt.aprintf("invalid chrome_arg %q: %s", extra, reason, allocator = allocator)
+			return nil, msg, .Invalid_Args
+		}
+	}
+
+	out, aerr := make([dynamic]string, 0, 42 + len(opts.extra_args), allocator)
+	if aerr != .None {
+		return nil, "", .Alloc_Failed
+	}
+	cleanup_on_err :: proc(arr: ^[dynamic]string, alloc: mem.Allocator) {
+		for s in arr^ {
+			delete(s, alloc)
+		}
+		delete(arr^)
+	}
+
+	if !_append_cloned_arg(&out, browser_bin, allocator) {
+		cleanup_on_err(&out, allocator)
+		return nil, "", .Alloc_Failed
+	}
+
+	user_data_arg := fmt.aprintf("--user-data-dir=%s", profile_dir, allocator = allocator)
+	if _, uerr := append(&out, user_data_arg); uerr != .None {
+		delete(user_data_arg, allocator)
+		cleanup_on_err(&out, allocator)
+		return nil, "", .Alloc_Failed
+	}
+
+	if !opts.headed {
+		if !_append_cloned_arg(&out, "--headless=new", allocator) ||
+		   !_append_cloned_arg(&out, "--no-startup-window", allocator) {
+			cleanup_on_err(&out, allocator)
+			return nil, "", .Alloc_Failed
+		}
+	}
+
+	// Merge any user `--disable-features=...` in `opts.extra_args` with our built-in lean flags
+	// so Chrome's last-flag-wins parsing never discards our low-RAM feature disables.
+	DEFAULT_DISABLE_FEATURES :: "BackForwardCache,SpareRendererForSitePerProcess,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,AcceptCHFrame"
+	disable_features_prefix :: "--disable-features="
+	merged_features := ""
+	has_extra_disable_features := false
+	for extra in opts.extra_args {
+		if strings.has_prefix(extra, disable_features_prefix) {
+			has_extra_disable_features = true
+			break
+		}
+	}
+	if has_extra_disable_features {
+		fb := strings.builder_make(0, len(disable_features_prefix) + len(DEFAULT_DISABLE_FEATURES) + 64, allocator)
+		strings.write_string(&fb, disable_features_prefix)
+		strings.write_string(&fb, DEFAULT_DISABLE_FEATURES)
+		for extra in opts.extra_args {
+			if strings.has_prefix(extra, disable_features_prefix) {
+				val := strings.trim_space(extra[len(disable_features_prefix):])
+				if len(val) > 0 {
+					strings.write_byte(&fb, ',')
+					strings.write_string(&fb, val)
+				}
+			}
+		}
+		merged_features, _ = strings.clone(strings.to_string(fb), allocator)
+		strings.builder_destroy(&fb)
+	}
+	defer if len(merged_features) > 0 {
+		delete(merged_features, allocator)
+	}
+
+	skip_default_disable_gpu := chrome_args_request_gpu_or_gl(opts.extra_args)
+
+	base_flags := [?]string{
+		"--remote-debugging-port=0",
+		"--remote-debugging-address=127.0.0.1",
+		"--disable-gpu",
+		"--disable-dev-shm-usage",
+		"--disable-background-timer-throttling",
+		"--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-extensions",
+		"--disable-component-extensions-with-background-pages",
+		"--mute-audio",
+		"--disable-background-networking",
+		"--disable-component-update",
+		"--disable-default-apps",
+		"--disable-sync",
+		"--metrics-recording-only",
+		"--no-pings",
+		"--disable-client-side-phishing-detection",
+		"--disable-hang-monitor",
+		"--disable-ipc-flooding-protection",
+		"--disable-popup-blocking",
+		"--disable-breakpad",
+		"--password-store=basic",
+		"--use-mock-keychain",
+	}
+	for f in base_flags {
+		if skip_default_disable_gpu && f == "--disable-gpu" {
+			continue
+		}
+		if !_append_cloned_arg(&out, f, allocator) {
+			cleanup_on_err(&out, allocator)
+			return nil, "", .Alloc_Failed
+		}
+	}
+
+	features_flag := merged_features if len(merged_features) > 0 else disable_features_prefix + DEFAULT_DISABLE_FEATURES
+	if !_append_cloned_arg(&out, features_flag, allocator) {
+		cleanup_on_err(&out, allocator)
+		return nil, "", .Alloc_Failed
+	}
+
+	if opts.viewport_width > 0 && opts.viewport_height > 0 {
+		win_size_arg := fmt.aprintf(
+			"--window-size=%d,%d",
+			opts.viewport_width,
+			opts.viewport_height,
+			allocator = allocator,
+		)
+		if _, werr := append(&out, win_size_arg); werr != .None {
+			delete(win_size_arg, allocator)
+			cleanup_on_err(&out, allocator)
+			return nil, "", .Alloc_Failed
+		}
+	}
+
+	if should_disable_sandbox(opts.sandbox, allocator) {
+		if !_append_cloned_arg(&out, "--no-sandbox", allocator) {
+			cleanup_on_err(&out, allocator)
+			return nil, "", .Alloc_Failed
+		}
+	}
+
+	for extra in opts.extra_args {
+		if strings.has_prefix(extra, disable_features_prefix) {
+			continue
+		}
+		if !_append_cloned_arg(&out, extra, allocator) {
+			cleanup_on_err(&out, allocator)
+			return nil, "", .Alloc_Failed
+		}
+	}
+
+	if opts.headed {
+		if !_append_cloned_arg(&out, "about:blank", allocator) {
+			cleanup_on_err(&out, allocator)
+			return nil, "", .Alloc_Failed
+		}
+	}
+
+	return out[:], "", .None
+}
+
 // Launch Chrome/Chromium directly on the caller's main/supervisor thread (NEVER on a short-lived
 // worker thread, so Linux PR_SET_PDEATHSIG stays tied to the supervising thread!).
 @(require_results)
@@ -275,6 +572,14 @@ chrome_launch :: proc(
 	opts: Chrome_Options,
 	allocator: mem.Allocator,
 ) -> (cp: ^Chrome_Process, detail_err: string, err: Proc_Error) {
+	// Fail fast on invalid/reserved extra_args BEFORE touching disk or spawning anything!
+	for extra in opts.extra_args {
+		if reason, ok := validate_chrome_arg(extra); !ok {
+			msg := fmt.aprintf("invalid chrome_arg %q: %s", extra, reason, allocator = allocator)
+			return nil, msg, .Invalid_Args
+		}
+	}
+
 	browser_bin := ""
 	if len(strings.trim_space(opts.browser_path)) > 0 {
 		if !is_executable_file(opts.browser_path, allocator) {
@@ -321,110 +626,14 @@ chrome_launch :: proc(
 		return nil, "", perr
 	}
 
-	argv, aerr := make([dynamic]string, 0, 42 + len(opts.extra_args), allocator)
+	argv, argv_detail, aerr := build_chrome_argv(browser_bin, profile_dir, opts, allocator)
 	if aerr != .None {
 		_ = os.remove_all(profile_dir)
 		delete(profile_dir, allocator)
 		delete(browser_bin, allocator)
-		return nil, "", .Alloc_Failed
+		return nil, argv_detail, aerr
 	}
-	defer delete(argv)
-
-	user_data_arg := fmt.aprintf("--user-data-dir=%s", profile_dir, allocator = allocator)
-	defer delete(user_data_arg, allocator)
-
-	_, _ = append(&argv, browser_bin)
-	_, _ = append(&argv, user_data_arg)
-	if !opts.headed {
-		_, _ = append(&argv, "--headless=new", "--no-startup-window")
-	}
-	// Merge any user `--disable-features=...` in `opts.extra_args` with our built-in lean flags
-	// so Chrome's last-flag-wins parsing never discards our low-RAM feature disables.
-	DEFAULT_DISABLE_FEATURES :: "BackForwardCache,SpareRendererForSitePerProcess,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,AcceptCHFrame"
-	disable_features_prefix :: "--disable-features="
-	merged_features := ""
-	has_extra_disable_features := false
-	for extra in opts.extra_args {
-		if strings.has_prefix(extra, disable_features_prefix) {
-			has_extra_disable_features = true
-			break
-		}
-	}
-	if has_extra_disable_features {
-		fb := strings.builder_make(0, len(disable_features_prefix) + len(DEFAULT_DISABLE_FEATURES) + 64, allocator)
-		strings.write_string(&fb, disable_features_prefix)
-		strings.write_string(&fb, DEFAULT_DISABLE_FEATURES)
-		for extra in opts.extra_args {
-			if strings.has_prefix(extra, disable_features_prefix) {
-				val := strings.trim_space(extra[len(disable_features_prefix):])
-				if len(val) > 0 {
-					strings.write_byte(&fb, ',')
-					strings.write_string(&fb, val)
-				}
-			}
-		}
-		merged_features, _ = strings.clone(strings.to_string(fb), allocator)
-		strings.builder_destroy(&fb)
-	}
-	defer if len(merged_features) > 0 {
-		delete(merged_features, allocator)
-	}
-
-	_, _ = append(&argv,
-		"--remote-debugging-port=0",
-		"--remote-debugging-address=127.0.0.1",
-		"--disable-gpu",
-		"--disable-dev-shm-usage",
-		"--disable-background-timer-throttling",
-		"--disable-backgrounding-occluded-windows",
-		"--disable-renderer-backgrounding",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-extensions",
-		"--disable-component-extensions-with-background-pages",
-		"--mute-audio",
-		"--disable-background-networking",
-		"--disable-component-update",
-		"--disable-default-apps",
-		"--disable-sync",
-		"--metrics-recording-only",
-		"--no-pings",
-		"--disable-client-side-phishing-detection",
-		"--disable-hang-monitor",
-		"--disable-ipc-flooding-protection",
-		"--disable-popup-blocking",
-		"--disable-breakpad",
-		"--password-store=basic",
-		"--use-mock-keychain",
-		merged_features if len(merged_features) > 0 else disable_features_prefix + DEFAULT_DISABLE_FEATURES,
-	)
-
-	win_size_arg := ""
-	if opts.viewport_width > 0 && opts.viewport_height > 0 {
-		win_size_arg = fmt.aprintf(
-			"--window-size=%d,%d",
-			opts.viewport_width,
-			opts.viewport_height,
-			allocator = allocator,
-		)
-		_, _ = append(&argv, win_size_arg)
-	}
-	defer if len(win_size_arg) > 0 {
-		delete(win_size_arg, allocator)
-	}
-
-	if should_disable_sandbox(opts.sandbox, allocator) {
-		_, _ = append(&argv, "--no-sandbox")
-	}
-	for extra in opts.extra_args {
-		if strings.has_prefix(extra, disable_features_prefix) {
-			continue
-		}
-		_, _ = append(&argv, extra)
-	}
-	if opts.headed {
-		_, _ = append(&argv, "about:blank")
-	}
+	defer destroy_chrome_argv(argv, allocator)
 
 	// Isolate XDG config/cache inside the unique profile dir so Chrome 136+ crashpad_handler
 	// never fails when $HOME / $XDG_CONFIG_HOME is read-only or sandboxed.

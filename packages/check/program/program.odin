@@ -1021,7 +1021,7 @@ _load_files_internal :: proc(
 	}
 	if use_huge_pages {
 		prog_arena_opts.reserve_size = 16 * mem.Megabyte
-		prog_arena_opts.commit_size = 2 * mem.Megabyte
+		prog_arena_opts.commit_size = 256 * mem.Kilobyte
 		prog_arena_opts.advise_huge_pages = true
 	}
 	if a_err := arena.init(&p.arena, prog_arena_opts); a_err != nil {
@@ -1264,6 +1264,7 @@ _load_files_internal :: proc(
 
 	// Wave-parallel BFS: pre-parse large waves concurrently across per-worker arenas, then
 	// run deterministic module resolution to discover the next wave.
+	tsconfig_jsx_anchor := ""
 	for wave_start := 0; wave_start < len(pending_files); {
 		wave_end := len(pending_files)
 		wave_len := wave_end - wave_start
@@ -1297,7 +1298,7 @@ _load_files_internal :: proc(
 					}
 					if use_huge_pages || wave_len >= 32 {
 						pa_opts.reserve_size = 16 * mem.Megabyte
-						pa_opts.commit_size = 2 * mem.Megabyte
+						pa_opts.commit_size = 256 * mem.Kilobyte
 						pa_opts.advise_huge_pages = true
 					}
 					if arena.init(&pa, pa_opts) != nil {
@@ -1809,18 +1810,35 @@ _load_files_internal :: proc(
 			}
 
 			if use_auto {
+				from_pragma := len(pragmas.jsx_import_source) > 0
+				from_tsconfig := !from_pragma && len(p.options.jsx_import_source) > 0
 				base_src := pragmas.jsx_import_source
-				if len(base_src) == 0 {
+				if !from_pragma {
 					base_src = p.options.jsx_import_source
 				}
 				if len(base_src) == 0 {
 					base_src = "react"
 				}
+				trimmed_src := strings.trim_right(base_src, "/")
 				suffix := "/jsx-dev-runtime" if is_dev else "/jsx-runtime"
-				rt_spec, _ := arena.alloc_concat(&p.arena, base_src, suffix)
+				rt_spec, _ := arena.alloc_concat(&p.arena, trimmed_src, suffix)
 				if len(rt_spec) > 0 {
 					pending_files[idx].jsx_runtime_spec = rt_spec
-					rm := resolver.resolve_module(&res, cur_path, rt_spec, .ESM_Import)
+					if len(tsconfig_jsx_anchor) == 0 && len(base_dir) > 0 {
+						tsconfig_jsx_anchor = _join_norm_arena(&p.arena, base_dir, "__tsconfig_jsx__.ts")
+					}
+					rm: resolver.Resolved_Module
+					if from_tsconfig && len(tsconfig_jsx_anchor) > 0 {
+						rm = resolver.resolve_module(&res, tsconfig_jsx_anchor, rt_spec, .ESM_Import)
+						if !resolver.resolved_is_found(rm) && !resolver.is_relative_specifier(rt_spec) {
+							rm = resolver.resolve_module(&res, cur_path, rt_spec, .ESM_Import)
+						}
+					} else {
+						rm = resolver.resolve_module(&res, cur_path, rt_spec, .ESM_Import)
+						if !from_pragma && !resolver.resolved_is_found(rm) && len(tsconfig_jsx_anchor) > 0 && !resolver.is_relative_specifier(rt_spec) {
+							rm = resolver.resolve_module(&res, tsconfig_jsx_anchor, rt_spec, .ESM_Import)
+						}
+					}
 					if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
 						target_path := _norm_owned(&p.arena, rm.resolved_path)
 						target_idx, _ := _enqueue_user_file(
@@ -1840,6 +1858,11 @@ _load_files_internal :: proc(
 		}
 		}
 		wave_start = wave_end
+	}
+
+	// Trim unused tail pages from worker parse arenas now that parallel parsing has completed.
+	for &pa in p.parse_arenas {
+		_ = arena.trim(&pa)
 	}
 
 	// Join concurrent background lib pre-loader if started.

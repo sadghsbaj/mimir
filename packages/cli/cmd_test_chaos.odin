@@ -67,6 +67,7 @@ _write_test_chaos_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"  --no-shrink                  Skip ddmin shrinking on finding\n" +
 		"  --viewport <preset|WxH>      desktop|laptop|tablet|mobile or WxH (default: 1280x720)\n" +
 		"  --browser <path>             Explicit Chrome/Chromium binary path\n" +
+		"  --chrome-arg <flag>          Extra Chrome CLI flag (repeatable; e.g. --use-gl=angle)\n" +
 		"  --headed                     Run Chrome with visible window\n" +
 		"  --headless                   Run Chrome headless (default)\n" +
 		"  --no-sandbox <mode>          Chrome sandbox policy: auto|always|never\n" +
@@ -227,6 +228,13 @@ _cmd_test_chaos :: proc(
 	}
 	defer delete(ignore_selectors)
 
+	cli_chrome_args, ca_err := make([dynamic]string, 0, 4, allocator)
+	if ca_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer delete(cli_chrome_args)
+
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if !end_of_flags {
@@ -370,6 +378,23 @@ _cmd_test_chaos :: proc(
 					return .Usage_Or_Config
 				}
 				cli_browser = val
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--chrome-arg"); matched {
+				if !ok {
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--chrome-arg' requires a Chrome CLI flag starting with '-'", allocator)
+					return .Usage_Or_Config
+				}
+				if reason, valid := bproc.validate_chrome_arg(val); !valid {
+					msg := fmt.aprintf("error: invalid '--chrome-arg' value '%s': %s", val, reason, allocator = allocator)
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, msg, allocator)
+					delete(msg, allocator)
+					return .Usage_Or_Config
+				}
+				if _, app_err := append(&cli_chrome_args, val); app_err != .None {
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", allocator)
+					return .IO_Error
+				}
 				continue
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--no-sandbox"); matched {
@@ -550,8 +575,16 @@ _cmd_test_chaos :: proc(
 	eff_headed := flag_headed if (flag_headed || flag_headless) else !e2e_cfg.headless
 	eff_no_sandbox := cli_no_sandbox if has_no_sandbox else e2e_cfg.no_sandbox
 
+	merged_chrome_args, mca_ok := _merge_chrome_args(e2e_cfg.chrome_args, cli_chrome_args[:], allocator)
+	if !mca_ok {
+		_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_ALLOC_FAILED, "error: out of memory", allocator)
+		return .IO_Error
+	}
+	defer delete(merged_chrome_args, allocator)
+
 	chrome_opts := bproc.Chrome_Options{
 		browser_path       = browser_bin,
+		extra_args         = merged_chrome_args,
 		sandbox            = _map_no_sandbox_to_proc_mode(eff_no_sandbox),
 		startup_timeout_ms = e2e_cfg.launch_timeout_ms,
 		viewport_width     = vw,

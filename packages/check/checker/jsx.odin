@@ -502,16 +502,17 @@ _instantiate_jsx_symbol :: proc(
 	if ct.store_kind(&c.store, decl_t) == .Object {
 		ensure_object_members_resolved(c, decl_t)
 		obj := ct.store_object(&c.store, decl_t)
-		if obj != nil && len(obj.type_params) > 0 {
-			if len(obj.type_params) < len(type_args) {
+		obj_tparams := ct.object_type_params(&c.store, obj)
+		if obj != nil && len(obj_tparams) > 0 {
+			if len(obj_tparams) < len(type_args) {
 				return ct.TYPE_NONE
 			}
-			tparams, tp_err := make([]ct.Type_Id, len(obj.type_params), c.heap_alloc)
+			tparams, tp_err := make([]ct.Type_Id, len(obj_tparams), c.heap_alloc)
 			if tp_err != nil {
 				return ct.TYPE_NONE
 			}
 			defer delete(tparams, c.heap_alloc)
-			copy(tparams, obj.type_params)
+			copy(tparams, obj_tparams)
 
 			filled, f_err := make([]ct.Type_Id, len(tparams), c.heap_alloc)
 			if f_err != nil {
@@ -740,8 +741,9 @@ _get_jsx_children_prop_name :: proc(c: ^Checker, ns_sym: binder.Symbol_Id) -> (s
 	if ct.store_kind(&c.store, container_t) == .Object {
 		ensure_object_members_resolved(c, container_t)
 		obj := ct.store_object(&c.store, container_t)
-		if obj != nil && len(obj.props) == 1 {
-			return obj.props[0].name, true
+		props := ct.object_props(&c.store, obj)
+		if obj != nil && len(props) == 1 {
+			return props[0].name, true
 		}
 	}
 	return c.atom_children, true
@@ -765,11 +767,12 @@ _get_jsx_element_attributes_prop_name :: proc(
 		ensure_object_members_resolved(c, container_t)
 		obj := ct.store_object(&c.store, container_t)
 		if obj != nil {
-			if len(obj.props) == 0 {
+			props := ct.object_props(&c.store, obj)
+			if len(props) == 0 {
 				return str.ATOM_NONE, false, true
 			}
-			if len(obj.props) == 1 {
-				return obj.props[0].name, true, false
+			if len(props) == 1 {
+				return props[0].name, true, false
 			}
 		}
 	}
@@ -1200,6 +1203,11 @@ _build_jsx_attributes_type :: proc(
 	}
 	reg_id, _ := ct.make_object_type(&c.store, {.Anonymous, .Object_Literal, .Jsx_Attributes, .Members_Resolved, .Base_Types_Resolved})
 
+	mb_mark := member_builder_push(c)
+	defer member_builder_pop(c, mb_mark)
+	fresh_diffs: _Fresh_Reg_Diff_Buf
+	defer _fresh_reg_diff_destroy(&fresh_diffs)
+
 	children_prop_atom, has_children_prop := _get_jsx_children_prop_name(c, ns_sym)
 	explicit_children_attr := false
 	has_spread := false
@@ -1232,7 +1240,7 @@ _build_jsx_attributes_type :: proc(
 				}
 				continue
 			}
-			_merge_spread_props(c, obj_id, reg_id, spread_t)
+			_merge_spread_props(c, mb_mark, &fresh_diffs, spread_t)
 			continue
 		}
 
@@ -1306,13 +1314,10 @@ _build_jsx_attributes_type :: proc(
 			type_id = fresh_val_t,
 			decl    = binder.Node_Ref{file = file_id, node = e.id},
 		}
-		reg_pinfo := ct.Prop_Info{
-			name    = key_atom,
-			type_id = reg_val_t,
-			decl    = binder.Node_Ref{file = file_id, node = e.id},
+		rel_idx := member_builder_add_prop(c, mb_mark, fresh_pinfo)
+		if fresh_val_t != reg_val_t || _fresh_reg_diff_nonempty(&fresh_diffs) {
+			_fresh_reg_diff_record(&fresh_diffs, rel_idx, reg_val_t, c.heap_alloc)
 		}
-		_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), fresh_pinfo, c.store.alloc)
-		_ = ct.object_add_prop(ct.store_object(&c.store, reg_id), reg_pinfo, c.store.alloc)
 	}
 
 	// Process semantic JSX children (ignoring trivia-only whitespace and empty `{/* comment */}`).
@@ -1349,14 +1354,19 @@ _build_jsx_attributes_type :: proc(
 				type_id = children_t,
 				decl    = binder.Node_Ref{file = file_id, node = e.id},
 			}
-			_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), cinfo, c.store.alloc)
-			_ = ct.object_add_prop(ct.store_object(&c.store, reg_id), cinfo, c.store.alloc)
+			rel_idx := member_builder_add_prop(c, mb_mark, cinfo)
+			if _fresh_reg_diff_nonempty(&fresh_diffs) {
+				_fresh_reg_diff_record(&fresh_diffs, rel_idx, children_t, c.heap_alloc)
+			}
 		}
 	}
 
 	if has_spread_any {
 		return ct.TYPE_ANY
 	}
+	member_builder_freeze(c, obj_id, mb_mark)
+	_fresh_reg_diff_apply(c, mb_mark, &fresh_diffs)
+	member_builder_freeze(c, reg_id, mb_mark)
 	if has_spread {
 		ct.store_header(&c.store, obj_id).object_flags += {.Contains_Spread}
 		ct.store_header(&c.store, obj_id).object_flags -= {.Fresh_Literal}

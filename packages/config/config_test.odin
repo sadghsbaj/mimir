@@ -6158,3 +6158,143 @@ warnings_as_errors = false
 			"same-offset key insert must precede [lint.complexity] and [map], all before # Tightly adjacent test section with clean CRLF")
 	}
 }
+
+@(test)
+test_e2e_chrome_args_validation_schema_diff_and_sync :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Canonical defaults have empty chrome_args.
+	def := default_test_e2e_config()
+	testing.expect_value(t, len(def.chrome_args), 0)
+
+	// 2. Omitted or explicit empty chrome_args parses cleanly.
+	{
+		empty_src := VALID_WORKSPACE_ONLY + "[test.e2e]\nchrome_args = []\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)string(empty_src), alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect_value(t, len(cfg.test.e2e.chrome_args), 0)
+	}
+
+	// 3. Valid Chrome CLI flags (including WebGL/SwiftShader + single-dash flags) preserve exact order.
+	{
+		raw := VALID_WORKSPACE_ONLY + `
+[test.e2e]
+chrome_args = [
+  "--use-gl=angle",
+  "--use-angle=swiftshader",
+  "--enable-unsafe-swiftshader",
+  "--lang=de-DE",
+  "-v",
+]
+`
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)raw, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect_value(t, len(cfg.test.e2e.chrome_args), 5)
+		testing.expect_value(t, cfg.test.e2e.chrome_args[0], "--use-gl=angle")
+		testing.expect_value(t, cfg.test.e2e.chrome_args[1], "--use-angle=swiftshader")
+		testing.expect_value(t, cfg.test.e2e.chrome_args[2], "--enable-unsafe-swiftshader")
+		testing.expect_value(t, cfg.test.e2e.chrome_args[3], "--lang=de-DE")
+		testing.expect_value(t, cfg.test.e2e.chrome_args[4], "-v")
+	}
+
+	// 4. Reject invalid types, empty/whitespace/positional values, and all reserved Mimir-managed flags.
+	{
+		Bad_Case :: struct {
+			name: string,
+			toml: string,
+			code: diag.Diag_Code,
+		}
+		bad_cases := [?]Bad_Case{
+			{"not_array", "[test.e2e]\nchrome_args = \"--use-gl=angle\"\n", DIAG_X_CFG_TYPE_MISMATCH},
+			{"non_string_elem", "[test.e2e]\nchrome_args = [42]\n", DIAG_X_CFG_TYPE_MISMATCH},
+			{"empty_elem", "[test.e2e]\nchrome_args = [\"\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"whitespace_only", "[test.e2e]\nchrome_args = [\"   \"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"leading_space", "[test.e2e]\nchrome_args = [\" --use-gl=angle\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"positional_url", "[test.e2e]\nchrome_args = [\"https://example.com\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"bare_single_dash", "[test.e2e]\nchrome_args = [\"-\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"bare_double_dash", "[test.e2e]\nchrome_args = [\"--\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"empty_name_before_eq", "[test.e2e]\nchrome_args = [\"--=foo\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"space_in_flag_name", "[test.e2e]\nchrome_args = [\"--use-gl angle\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"newline_in_flag", "[test.e2e]\nchrome_args = [\"--foo\\n--bar\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"reserved_rdp_eq", "[test.e2e]\nchrome_args = [\"--remote-debugging-port=9222\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"reserved_rdp_bare", "[test.e2e]\nchrome_args = [\"--remote-debugging-port\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"reserved_rdp_single_dash_upper", "[test.e2e]\nchrome_args = [\"-REMOTE-DEBUGGING-PORT=0\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"reserved_rd_pipe", "[test.e2e]\nchrome_args = [\"--remote-debugging-pipe\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"reserved_rd_addr", "[test.e2e]\nchrome_args = [\"--remote-debugging-address=0.0.0.0\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"reserved_udd_eq", "[test.e2e]\nchrome_args = [\"--user-data-dir=/tmp/x\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"reserved_udd_bare", "[test.e2e]\nchrome_args = [\"--user-data-dir\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"reserved_headless_eq", "[test.e2e]\nchrome_args = [\"--headless=new\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"reserved_headless_bare", "[test.e2e]\nchrome_args = [\"--headless\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+			{"reserved_headless_single_upper", "[test.e2e]\nchrome_args = [\"-HEADLESS=old\"]\n", DIAG_X_CFG_VALUE_OUT_OF_RANGE},
+		}
+		for tc in bad_cases {
+			src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, tc.toml}, alloc)
+			defer delete(src, alloc)
+			cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+			defer config_destroy(&cfg)
+			testing.expectf(
+				t,
+				st == .Invalid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == tc.code,
+				"chrome_args case '%s': expected %v, got status=%v diags=%d",
+				tc.name,
+				tc.code,
+				st,
+				len(cfg.diags.items),
+			)
+		}
+	}
+
+	// 5. Schema output includes chrome_args under [test.e2e] and stays within < 7900 byte budget.
+	{
+		sb_sub: strings.Builder
+		strings.builder_init(&sb_sub, alloc)
+		defer strings.builder_destroy(&sb_sub)
+		ok_sub, err_sub := write_schema(strings.to_writer(&sb_sub), "test.e2e")
+		testing.expect(t, ok_sub && err_sub == .None)
+		testing.expect(t, strings.contains(strings.to_string(sb_sub), "chrome_args: string[]"))
+
+		sb_all: strings.Builder
+		strings.builder_init(&sb_all, alloc)
+		defer strings.builder_destroy(&sb_all)
+		ok_all, err_all := write_schema(strings.to_writer(&sb_all))
+		testing.expect(t, ok_all && err_all == .None)
+		testing.expectf(t, len(strings.to_string(sb_all)) < 7900, "full schema must stay < 7900 bytes, got %d", len(strings.to_string(sb_all)))
+	}
+
+	// 6. Diff & sync --merge detect missing chrome_args and preserve customized chrome_args.
+	{
+		emb := default_mimir_config_template()
+		USER_MISSING :: VALID_WORKSPACE_ONLY + "[test.e2e]\nurl = \"http://127.0.0.1:5173\"\n"
+		diff_missing := compute_config_diff(USER_MISSING, emb, {}, alloc)
+		defer config_diff_destroy(&diff_missing)
+		saw_missing := false
+		for item in diff_missing.items {
+			if item.category == .Missing_Optional && item.section == "test.e2e" && item.key == "chrome_args" {
+				saw_missing = true
+			}
+		}
+		testing.expect(t, saw_missing, "diff must report missing optional chrome_args")
+
+		m_add := merge_config_with_template("mimir.toml", USER_MISSING, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_add)
+		testing.expect_value(t, m_add.status, Config_Merge_Status.Ok)
+		testing.expect(t, m_add.validated_cfg.valid)
+		testing.expect(t, strings.contains(m_add.merged, "chrome_args = []"))
+
+		USER_CUSTOM :: VALID_WORKSPACE_ONLY + "[test.e2e]\nchrome_args = [\"--use-gl=angle\", \"--use-angle=swiftshader\"]\n"
+		diff_custom := compute_config_diff(USER_CUSTOM, emb, {}, alloc)
+		defer config_diff_destroy(&diff_custom)
+		testing.expect_value(t, diff_custom.unknown_count, 0)
+		testing.expect(t, !diff_custom.has_schema_errors)
+
+		m_keep := merge_config_with_template("mimir.toml", USER_CUSTOM, emb, {}, alloc)
+		defer config_merge_result_destroy(&m_keep)
+		testing.expect(t, m_keep.status == .Ok || m_keep.status == .No_Changes)
+		testing.expect(t, m_keep.validated_cfg.valid)
+		testing.expect_value(t, len(m_keep.validated_cfg.test.e2e.chrome_args), 2)
+		testing.expect_value(t, m_keep.validated_cfg.test.e2e.chrome_args[0], "--use-gl=angle")
+		testing.expect_value(t, m_keep.validated_cfg.test.e2e.chrome_args[1], "--use-angle=swiftshader")
+	}
+}

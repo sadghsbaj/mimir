@@ -172,6 +172,7 @@ Check_Symbol_Flag :: enum u32 {
 	Ambient                  = 26,
 	Transient                = 27,
 	Const_Variable           = 28,
+	Type_Only_Alias          = 29,
 }
 
 Check_Symbol_Flags :: bit_set[Check_Symbol_Flag; u32]
@@ -306,27 +307,45 @@ Lexical_Scope :: struct {
 }
 #assert(size_of(Lexical_Scope) == 16 && align_of(Lexical_Scope) == 4)
 
-// Binder symbol record shared across single-file binding and cross-file program linking.
-// Hot lookup fields (flags, merged_into, exports, members, alias metadata) are packed into
-// Cache Line 0 (bytes 0..55) so `resolve_name` touches a single cache line per symbol.
-Check_Symbol :: struct {
-	id:                 Symbol_Id,
-	name:               str.Atom,
-	flags:              Check_Symbol_Flags,
-	merged_into:        Symbol_Id,
-	exports:            Symbol_Table_Id,
-	members:            Symbol_Table_Id,
-	parent:             Symbol_Id,
-	export_symbol:      Symbol_Id,
-	alias_file:         File_Id,
-	alias_export_name:  str.Atom,
-	value_declaration:  Node_Ref,
-	alias_kind:         Alias_Kind,
-	is_type_only_alias: bool,
-	alias_specifier:    string,
-	declarations:       [dynamic]Node_Ref,
+// Intrusive linked-list node for secondary declarations on a merged Check_Symbol.
+// Stored in Program_Binder.extra_decls (1-based; index 0 is reserved as empty/end sentinel).
+Extra_Decl_Node :: struct {
+	ref:  Node_Ref,
+	next: u32,
 }
+#assert(size_of(Extra_Decl_Node) == 12 && align_of(Extra_Decl_Node) == 4)
+
+// Sparse alias metadata stored in Program_Binder.alias_infos (1-based; 0 = not an alias).
+Alias_Info :: struct {
+	specifier:    string,
+	file:         File_Id,
+	export_name:  str.Atom,
+	kind:         Alias_Kind,
+	is_type_only: bool,
+	_pad:         [2]u8,
+}
+#assert(size_of(Alias_Info) == 32 && align_of(Alias_Info) == 8)
+
+// Compact 56-byte binder symbol record fitting cleanly inside a single 64-byte cache line.
+// Hot lookup fields (flags, merged_into, exports, members, alias_idx) plus inline first_decl
+// avoid per-symbol dynamic array headers and keep `resolve_name` single-cache-line.
+Check_Symbol :: struct {
+	id:                Symbol_Id,
+	name:              str.Atom,
+	flags:             Check_Symbol_Flags,
+	merged_into:       Symbol_Id,
+	exports:           Symbol_Table_Id,
+	members:           Symbol_Table_Id,
+	parent:            Symbol_Id,
+	alias_idx:         u32,      // 0 = not an alias; else 1-based index into pb.alias_infos
+	value_declaration: Node_Ref,
+	first_decl:        Node_Ref, // NODE_REF_NONE if symbol has no declarations
+	extra_decl_head:   u32,      // 0 = none; else 1-based index into pb.extra_decls
+	extra_decl_tail:   u32,
+}
+#assert(size_of(Check_Symbol) == 56 && align_of(Check_Symbol) == 4)
+#assert(size_of(Check_Symbol) <= 64 && align_of(Check_Symbol) <= 8)
 #assert(offset_of(Check_Symbol, flags) < 64)
 #assert(offset_of(Check_Symbol, merged_into) < 64)
 #assert(offset_of(Check_Symbol, exports) < 64)
-#assert(offset_of(Check_Symbol, is_type_only_alias) < 64)
+#assert(offset_of(Check_Symbol, alias_idx) < 64)

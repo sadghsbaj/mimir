@@ -92,44 +92,97 @@ Type_Predicate_Info :: struct {
 	kind:        Type_Predicate_Kind,
 }
 
-Signature :: struct {
-	type_params:   []Type_Id,
-	params:        []Param_Info,
-	decl:          binder.Node_Ref,
-	predicate:     Type_Predicate_Info,
-	id:            Sig_Id,
-	this_param:    Type_Id,
-	return_type:   Type_Id,
-	min_arg_count: u32,
-	target:        Sig_Id,
-	mapper:        Mapper_Id,
-	has_rest:      bool,
-	is_abstract:   bool,
-	is_method:     bool, // method signatures use bivariant parameter checking
+Literal_Param_State :: enum u8 {
+	Unknown = 0,
+	False   = 1,
+	True    = 2,
 }
 
+Signature :: struct {
+	type_params:         []Type_Id,
+	params:              []Param_Info,
+	decl:                binder.Node_Ref,
+	predicate:           Type_Predicate_Info,
+	id:                  Sig_Id,
+	this_param:          Type_Id,
+	return_type:         Type_Id,
+	min_arg_count:       u32,
+	target:              Sig_Id,
+	mapper:              Mapper_Id,
+	has_rest:            bool,
+	is_abstract:         bool,
+	is_method:           bool, // method signatures use bivariant parameter checking
+	literal_param_state: Literal_Param_State,
+}
+#assert(size_of(Signature) == 88 && align_of(Signature) == 8)
+
+// Compact 44-byte object shell; members live out-of-line in Type_Store.members only when present,
+// and rare (<2%) cold fields live in Type_Store.object_cold.
 Object_Type_Data :: struct {
-	props:                 [dynamic]Prop_Info,
-	prop_buckets:          []u32, // promoted open-addressed index (0 = empty, else idx + 1)
-	call_sigs:             [dynamic]Sig_Id,
-	construct_sigs:        [dynamic]Sig_Id,
-	index_infos:           [dynamic]Index_Info,
-	base_types:            [dynamic]Type_Id,
-	type_params:           []Type_Id,
-	type_args:             []Type_Id,
-	alias_type_args:       []Type_Id,
-	decl:                  binder.Node_Ref,
-	name:                  str.Atom,
-	prop_mask:             u32,
-	outer_type_param_count: u32,
-	this_type:             Type_Id,
-	target:                Type_Id,
-	mapper:                Mapper_Id,
-	regular_type:          Type_Id, // for fresh object literals
-	evolving_element_type: Type_Id, // for Object_Flag.Evolving_Array
+	members_id:             Members_Id,
+	decl:                   binder.Node_Ref,
+	name:                   str.Atom,
+	target:                 Type_Id,
+	mapper:                 Mapper_Id,
+	type_params:            Type_List_Id,
+	type_args:              Type_List_Id,
+	this_type:              Type_Id,
+	regular_type:           Type_Id, // for fresh object literals
+	outer_type_param_count: u16,
+	_pad:                   u16,
+}
+#assert(size_of(Object_Type_Data) == 44 && align_of(Object_Type_Data) == 4)
+#assert(size_of(Object_Type_Data) <= 48 && align_of(Object_Type_Data) == 4)
+
+Member_Heap_Flag :: enum u8 {
+	Props          = 0,
+	Prop_Buckets   = 1,
+	Call_Sigs      = 2,
+	Construct_Sigs = 3,
+	Index_Infos    = 4,
+	Base_Types     = 5,
+}
+
+Member_Heap_Flags :: bit_set[Member_Heap_Flag; u8]
+#assert(size_of(Member_Heap_Flags) == 1 && align_of(Member_Heap_Flags) == 1)
+
+// Out-of-line object member table allocated in Type_Store.members ONLY when an object
+// has properties, signatures, index signatures, or base types.
+// Frozen builders allocate exact-sized slices in arena_alloc (heap_mask == {}); rare post-freeze
+// or incremental appends grow geometrically in pool_alloc and mark their bit in heap_mask.
+Structured_Members :: struct {
+	props:          []Prop_Info,
+	prop_buckets:   []u32, // promoted open-addressed index (0 = empty, else idx + 1)
+	call_sigs:      []Sig_Id,
+	construct_sigs: []Sig_Id,
+	index_infos:    []Index_Info,
+	base_types:     []Type_Id,
+	prop_mask:      u32,
+	prop_cap:       u32,
+	call_cap:       u32,
+	construct_cap:  u32,
+	index_cap:      u32,
+	base_cap:       u32,
+	prop_shift:     u8,
+	heap_mask:      Member_Heap_Flags,
+	frozen:         bool,
+	_pad:           u8,
+}
+
+// Sparse cold metadata for <2% of Object types (alias args, evolving arrays, reverse-mapped).
+Object_Cold_Data :: struct {
+	obj_id:                Type_Id, // TYPE_NONE == empty slot
+	alias_type_args:       Type_List_Id,
+	evolving_element_type: Type_Id,
 	reverse_mapped_source: Type_Id,
 	reverse_mapped_target: Type_Id,
-	prop_shift:            u8,
+}
+#assert(size_of(Object_Cold_Data) == 20 && align_of(Object_Cold_Data) == 4)
+
+Object_Cold_Table :: struct {
+	entries: []Object_Cold_Data,
+	count:   u32,
+	mask:    u32,
 }
 
 Tuple_Elem_Flag :: enum u8 {
@@ -189,6 +242,7 @@ Indexed_Access_Data :: struct {
 Conditional_Data :: struct {
 	infer_params:   []Type_Id,
 	decl:           binder.Node_Ref,
+	origin:         Type_Id,
 	check_type:     Type_Id,
 	extends_type:   Type_Id,
 	true_type:      Type_Id,
@@ -207,6 +261,7 @@ Mapped_Mod_Kind :: enum u8 {
 
 Mapped_Data :: struct {
 	decl:            binder.Node_Ref,
+	origin:          Type_Id,
 	type_param:      Type_Id,
 	constraint_type: Type_Id,
 	name_type:       Type_Id,

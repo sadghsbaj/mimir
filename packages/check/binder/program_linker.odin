@@ -154,7 +154,9 @@ Program_Binder :: struct {
 	heap_alloc:      mem.Allocator,
 	interner:        str.Interner,
 	tables:          Symbol_Table_Pool,
-	symbols:         [dynamic]Check_Symbol, // index 0 = SYMBOL_ID_NONE sentinel
+	symbols:         [dynamic]Check_Symbol,    // index 0 = SYMBOL_ID_NONE sentinel
+	extra_decls:     [dynamic]Extra_Decl_Node, // index 0 = empty/end sentinel (heap_alloc)
+	alias_infos:     [dynamic]Alias_Info,      // index 0 = not-an-alias sentinel (heap_alloc)
 	files:           [dynamic]File_Bind_Result,
 	globals:         Symbol_Table_Id,
 	ambient_modules: Symbol_Table_Id, // interned specifier str.Atom -> Symbol_Id
@@ -205,7 +207,7 @@ program_binder_init :: proc(
 	}
 	pb.tables.arena_ptr = &pb.arena
 
-	syms, s_err := make([dynamic]Check_Symbol, 1, 256, a_alloc)
+	syms, s_err := make([dynamic]Check_Symbol, 1, 256, allocator)
 	if s_err != nil {
 		str.interner_destroy(&pb.interner)
 		arena.destroy(&pb.arena)
@@ -216,13 +218,40 @@ program_binder_init :: proc(
 		id                = SYMBOL_ID_NONE,
 		name              = str.ATOM_EMPTY,
 		value_declaration = NODE_REF_NONE,
-		alias_file        = FILE_ID_NONE,
-		alias_export_name = str.ATOM_NONE,
+		first_decl        = NODE_REF_NONE,
 	}
 	pb.symbols = syms
 
-	files, f_err := make([dynamic]File_Bind_Result, 0, 16, a_alloc)
+	extra_decls, ed_err := make([dynamic]Extra_Decl_Node, 1, 32, allocator)
+	if ed_err != nil {
+		delete(pb.symbols)
+		str.interner_destroy(&pb.interner)
+		arena.destroy(&pb.arena)
+		pb^ = {}
+		return ed_err
+	}
+	pb.extra_decls = extra_decls
+
+	alias_infos, ai_err := make([dynamic]Alias_Info, 1, 32, allocator)
+	if ai_err != nil {
+		delete(pb.symbols)
+		delete(pb.extra_decls)
+		str.interner_destroy(&pb.interner)
+		arena.destroy(&pb.arena)
+		pb^ = {}
+		return ai_err
+	}
+	alias_infos[0] = Alias_Info{
+		file        = FILE_ID_NONE,
+		export_name = str.ATOM_NONE,
+	}
+	pb.alias_infos = alias_infos
+
+	files, f_err := make([dynamic]File_Bind_Result, 0, 16, allocator)
 	if f_err != nil {
+		delete(pb.symbols)
+		delete(pb.extra_decls)
+		delete(pb.alias_infos)
 		str.interner_destroy(&pb.interner)
 		arena.destroy(&pb.arena)
 		pb^ = {}
@@ -232,6 +261,10 @@ program_binder_init :: proc(
 
 	g_tbl, g_err := symbol_table_pool_alloc(&pb.tables)
 	if g_err != nil {
+		delete(pb.symbols)
+		delete(pb.files)
+		delete(pb.extra_decls)
+		delete(pb.alias_infos)
 		str.interner_destroy(&pb.interner)
 		arena.destroy(&pb.arena)
 		pb^ = {}
@@ -241,6 +274,10 @@ program_binder_init :: proc(
 
 	am_tbl, am_err := symbol_table_pool_alloc(&pb.tables)
 	if am_err != nil {
+		delete(pb.symbols)
+		delete(pb.files)
+		delete(pb.extra_decls)
+		delete(pb.alias_infos)
 		str.interner_destroy(&pb.interner)
 		arena.destroy(&pb.arena)
 		pb^ = {}
@@ -261,6 +298,18 @@ program_binder_destroy :: proc(pb: ^Program_Binder) {
 	}
 	if pb.scratch_scopes.allocator.procedure != nil {
 		delete(pb.scratch_scopes)
+	}
+	if pb.extra_decls.allocator.procedure != nil {
+		delete(pb.extra_decls)
+	}
+	if pb.alias_infos.allocator.procedure != nil {
+		delete(pb.alias_infos)
+	}
+	if pb.symbols.allocator.procedure != nil {
+		delete(pb.symbols)
+	}
+	if pb.files.allocator.procedure != nil {
+		delete(pb.files)
 	}
 	// Destroy interner before pb.arena since arena-copied string slices live in pb.arena.
 	str.interner_destroy(&pb.interner)
@@ -299,7 +348,7 @@ program_binder_reserve :: proc(
 	if expected_files > 0 {
 		target_files := min(expected_files, 1_000_000)
 		if target_files > cap(pb.files) {
-			if err := reserve(&pb.files, target_files); err != nil {
+			if err := non_zero_reserve(&pb.files, target_files); err != nil {
 				return err
 			}
 		}
@@ -313,13 +362,13 @@ program_binder_reserve :: proc(
 		}
 	}
 	if expected_nodes > 0 {
-		est_syms := clamp(expected_nodes / 8, 256, 2_000_000)
+		est_syms := clamp(expected_nodes / 4, 256, 2_000_000)
 		if est_syms > cap(pb.symbols) {
-			if err := reserve(&pb.symbols, est_syms); err != nil {
+			if err := non_zero_reserve(&pb.symbols, est_syms); err != nil {
 				return err
 			}
 		}
-		est_tables := clamp(expected_nodes / 24, 128, 1_000_000)
+		est_tables := clamp(expected_nodes / 16, 128, 1_000_000)
 		if err := symbol_table_pool_reserve(&pb.tables, est_tables); err != nil {
 			return err
 		}
@@ -348,55 +397,214 @@ _pb_alloc_symbol :: proc(
 	decl: Node_Ref,
 	is_value_decl: bool = true,
 ) -> (Symbol_Id, mem.Allocator_Error) {
-	a_alloc := arena.allocator(&pb.arena)
-
-	decls: [dynamic]Node_Ref
-	raw_decls := (^runtime.Raw_Dynamic_Array)(&decls)
-	raw_decls.allocator = a_alloc
-	if decl != NODE_REF_NONE {
-		decl_ptr, d_err := arena.alloc_uninit(&pb.arena, Node_Ref)
-		if d_err != nil {
-			return SYMBOL_ID_NONE, d_err
-		}
-		decl_ptr^ = decl
-		raw_decls.data = decl_ptr
-		raw_decls.len = 1
-		raw_decls.cap = 1
-	}
-
 	val_decl := decl if is_value_decl else NODE_REF_NONE
 	n := len(pb.symbols)
 	id := Symbol_Id(n)
-	if intrinsics.likely(n < cap(pb.symbols)) {
-		(^runtime.Raw_Dynamic_Array)(&pb.symbols).len = n + 1
-		s := &raw_data(pb.symbols)[n]
-		s^ = Check_Symbol{
-			id                = id,
-			name              = name,
-			flags             = flags,
-			parent            = parent,
-			value_declaration = val_decl,
-			declarations      = decls,
-			alias_file        = FILE_ID_NONE,
-			alias_export_name = str.ATOM_NONE,
-		}
-		return id, nil
-	}
-
-	_, err := append(&pb.symbols, Check_Symbol{
+	sym_val := Check_Symbol{
 		id                = id,
 		name              = name,
 		flags             = flags,
 		parent            = parent,
 		value_declaration = val_decl,
-		declarations      = decls,
-		alias_file        = FILE_ID_NONE,
-		alias_export_name = str.ATOM_NONE,
-	})
+		first_decl        = decl,
+	}
+	if intrinsics.likely(n < cap(pb.symbols)) {
+		(^runtime.Raw_Dynamic_Array)(&pb.symbols).len = n + 1
+		raw_data(pb.symbols)[n] = sym_val
+		return id, nil
+	}
+
+	_, err := append(&pb.symbols, sym_val)
 	if err != nil {
 		return SYMBOL_ID_NONE, err
 	}
 	return id, nil
+}
+
+// Append a declaration Node_Ref to `sym_id` in O(1) preserving declaration order.
+@(private = "package", require_results)
+_pb_symbol_add_decl :: proc(pb: ^Program_Binder, sym_id: Symbol_Id, ref: Node_Ref) -> mem.Allocator_Error {
+	if pb == nil || sym_id == SYMBOL_ID_NONE || int(sym_id) >= len(pb.symbols) || ref == NODE_REF_NONE {
+		return nil
+	}
+	sym := &pb.symbols[sym_id]
+	if sym.first_decl == NODE_REF_NONE {
+		sym.first_decl = ref
+		return nil
+	}
+	idx := u32(len(pb.extra_decls))
+	_, err := append(&pb.extra_decls, Extra_Decl_Node{ref = ref, next = 0})
+	if err != nil {
+		return err
+	}
+	if sym.extra_decl_head == 0 {
+		sym.extra_decl_head = idx
+		sym.extra_decl_tail = idx
+	} else {
+		pb.extra_decls[sym.extra_decl_tail].next = idx
+		sym.extra_decl_tail = idx
+	}
+	return nil
+}
+
+// Attach or update sparse Alias_Info on `sym_id` and sync the hot `.Type_Only_Alias` flag bit.
+@(private = "package", require_results)
+_pb_symbol_set_alias :: proc(pb: ^Program_Binder, sym_id: Symbol_Id, info: Alias_Info) -> mem.Allocator_Error {
+	if pb == nil || sym_id == SYMBOL_ID_NONE || int(sym_id) >= len(pb.symbols) {
+		return nil
+	}
+	sym := &pb.symbols[sym_id]
+	if sym.alias_idx == 0 {
+		idx := u32(len(pb.alias_infos))
+		_, err := append(&pb.alias_infos, info)
+		if err != nil {
+			return err
+		}
+		sym.alias_idx = idx
+	} else {
+		pb.alias_infos[sym.alias_idx] = info
+	}
+	if info.is_type_only {
+		sym.flags += {.Type_Only_Alias}
+		pb.has_type_only_aliases = true
+	} else {
+		sym.flags -= {.Type_Only_Alias}
+	}
+	return nil
+}
+
+// Mark an existing alias symbol as type-only (syncs both Check_Symbol.flags and Alias_Info).
+@(private = "package")
+_pb_symbol_mark_type_only_alias :: proc "contextless" (pb: ^Program_Binder, sym_id: Symbol_Id) {
+	if pb == nil || sym_id == SYMBOL_ID_NONE || int(sym_id) >= len(pb.symbols) {
+		return
+	}
+	sym := &pb.symbols[sym_id]
+	sym.flags += {.Type_Only_Alias}
+	if sym.alias_idx != 0 && int(sym.alias_idx) < len(pb.alias_infos) {
+		pb.alias_infos[sym.alias_idx].is_type_only = true
+	}
+}
+
+// =============================================================================
+// Public Symbol Declaration & Alias Query Helpers
+// =============================================================================
+
+@(require_results)
+symbol_has_decls :: #force_inline proc "contextless" (sym: ^Check_Symbol) -> bool {
+	return sym != nil && sym.first_decl != NODE_REF_NONE
+}
+
+@(require_results)
+symbol_has_multiple_decls :: #force_inline proc "contextless" (sym: ^Check_Symbol) -> bool {
+	return sym != nil && sym.first_decl != NODE_REF_NONE && sym.extra_decl_head != 0
+}
+
+@(require_results)
+symbol_first_decl :: #force_inline proc "contextless" (sym: ^Check_Symbol) -> Node_Ref {
+	if sym == nil {
+		return NODE_REF_NONE
+	}
+	return sym.first_decl
+}
+
+@(require_results)
+symbol_decl_count :: proc "contextless" (pb: ^Program_Binder, sym: ^Check_Symbol) -> int {
+	if sym == nil || sym.first_decl == NODE_REF_NONE {
+		return 0
+	}
+	count := 1
+	if pb != nil {
+		idx := sym.extra_decl_head
+		for idx != 0 && int(idx) < len(pb.extra_decls) {
+			count += 1
+			idx = pb.extra_decls[idx].next
+		}
+	}
+	return count
+}
+
+Symbol_Decl_Iter :: struct {
+	pb:       ^Program_Binder,
+	sym:      ^Check_Symbol,
+	next_idx: u32,
+	started:  bool,
+}
+
+@(require_results)
+symbol_decl_iter :: #force_inline proc "contextless" (pb: ^Program_Binder, sym: ^Check_Symbol) -> Symbol_Decl_Iter {
+	return Symbol_Decl_Iter{pb = pb, sym = sym}
+}
+
+@(require_results)
+symbol_decl_next :: #force_inline proc "contextless" (it: ^Symbol_Decl_Iter) -> (Node_Ref, bool) {
+	if it == nil || it.sym == nil {
+		return NODE_REF_NONE, false
+	}
+	if !it.started {
+		it.started = true
+		if it.sym.first_decl == NODE_REF_NONE {
+			return NODE_REF_NONE, false
+		}
+		it.next_idx = it.sym.extra_decl_head
+		return it.sym.first_decl, true
+	}
+	if it.next_idx == 0 || it.pb == nil || int(it.next_idx) >= len(it.pb.extra_decls) {
+		return NODE_REF_NONE, false
+	}
+	node := it.pb.extra_decls[it.next_idx]
+	it.next_idx = node.next
+	return node.ref, true
+}
+
+// Collect all declarations of `sym` in declaration order into `stack_buf` (spilling to `heap_alloc`
+// only if count > len(stack_buf)). Enables zero-allocation reverse iteration on common symbols.
+@(require_results)
+symbol_collect_decls :: proc(
+	pb: ^Program_Binder,
+	sym: ^Check_Symbol,
+	stack_buf: []Node_Ref,
+	heap_alloc: mem.Allocator,
+) -> (decls: []Node_Ref, on_heap: bool) {
+	n := symbol_decl_count(pb, sym)
+	if n == 0 {
+		return nil, false
+	}
+	dst := stack_buf[:n] if n <= len(stack_buf) else nil
+	if dst == nil {
+		buf, err := make([]Node_Ref, n, heap_alloc)
+		if err != nil {
+			return nil, false
+		}
+		dst = buf
+		on_heap = true
+	}
+	w := 0
+	it := symbol_decl_iter(pb, sym)
+	for ref in symbol_decl_next(&it) {
+		dst[w] = ref
+		w += 1
+	}
+	return dst[:w], on_heap
+}
+
+@(require_results)
+symbol_alias_info :: #force_inline proc "contextless" (pb: ^Program_Binder, sym: ^Check_Symbol) -> ^Alias_Info {
+	if pb == nil || sym == nil || sym.alias_idx == 0 || int(sym.alias_idx) >= len(pb.alias_infos) {
+		return nil
+	}
+	return &pb.alias_infos[sym.alias_idx]
+}
+
+@(require_results)
+symbol_alias_kind :: #force_inline proc "contextless" (pb: ^Program_Binder, sym: ^Check_Symbol) -> Alias_Kind {
+	info := symbol_alias_info(pb, sym)
+	return info.kind if info != nil else .None
+}
+
+@(require_results)
+symbol_is_type_only_alias :: #force_inline proc "contextless" (sym: ^Check_Symbol) -> bool {
+	return sym != nil && (.Type_Only_Alias in sym.flags)
 }
 
 // Parse output binding: runs single-pass file binder and registers File_Bind_Result in pb.
@@ -633,11 +841,11 @@ _propagate_type_only_in_table :: proc(pb: ^Program_Binder, tbl_id: Symbol_Table_
 	for entry in entries {
 		canon := get_canonical_symbol(pb, entry.sym)
 		sym := get_symbol(pb, canon)
-		if sym == nil || (.Alias not_in sym.flags) || sym.alias_kind == .None || sym.is_type_only_alias {
+		if sym == nil || (.Alias not_in sym.flags) || symbol_alias_kind(pb, sym) == .None || symbol_is_type_only_alias(sym) {
 			continue
 		}
 		if _is_alias_chain_type_only(pb, canon) {
-			sym.is_type_only_alias = true
+			_pb_symbol_mark_type_only_alias(pb, canon)
 		}
 	}
 }
@@ -1016,17 +1224,20 @@ _expand_physical_star_exports :: proc(pb: ^Program_Binder) -> mem.Allocator_Erro
 		sym_to_store := item.raw_sym
 		if item.is_type_only {
 			raw_sym := get_symbol(pb, item.raw_sym)
-			if raw_sym == nil || !raw_sym.is_type_only_alias {
+			if raw_sym == nil || !symbol_is_type_only_alias(raw_sym) {
 				alias_id, s_err := _pb_alloc_symbol(pb, item.key, {.Alias, .Export_Value}, SYMBOL_ID_NONE, NODE_REF_NONE, false)
 				if s_err != nil {
 					return s_err
 				}
-				pb.symbols[alias_id].alias_kind = .Re_Export
-				pb.symbols[alias_id].alias_file = item.from_file
-				pb.symbols[alias_id].alias_specifier = item.specifier
-				pb.symbols[alias_id].alias_export_name = item.key
-				pb.symbols[alias_id].is_type_only_alias = true
-				pb.has_type_only_aliases = true
+				if a_err := _pb_symbol_set_alias(pb, alias_id, Alias_Info{
+					kind         = .Re_Export,
+					file         = item.from_file,
+					specifier    = item.specifier,
+					export_name  = item.key,
+					is_type_only = true,
+				}); a_err != nil {
+					return a_err
+				}
 				sym_to_store = alias_id
 			}
 		}
@@ -1084,7 +1295,7 @@ _record_physical_star_export_table :: proc(
 		rstate: _Resolve_State
 		resolved_id, res_ok := _resolve_alias_rec(pb, raw_sym_id, &rstate)
 		eff_resolved := resolved_id if res_ok else raw_sym_id
-		eff_type_only := is_type_only || rstate.crossed_type_only || (raw_sym != nil && raw_sym.is_type_only_alias)
+		eff_type_only := is_type_only || rstate.crossed_type_only || symbol_is_type_only_alias(raw_sym)
 
 		if prev, exists := ctx.candidates^[entry.key]; exists {
 			if prev.ambiguous {
@@ -1281,10 +1492,33 @@ _merge_symbols :: proc(pb: ^Program_Binder, target_id_in, source_id_in: Symbol_I
 	if target.value_declaration == NODE_REF_NONE && source.value_declaration != NODE_REF_NONE {
 		target.value_declaration = source.value_declaration
 	}
-	for decl_ref in source.declarations {
-		if _, err := append(&target.declarations, decl_ref); err != nil {
-			return err
+	// O(1) intrusive linked-list splice preserving exact declaration order.
+	if source.first_decl != NODE_REF_NONE {
+		if target.first_decl == NODE_REF_NONE {
+			target.first_decl = source.first_decl
+			target.extra_decl_head = source.extra_decl_head
+			target.extra_decl_tail = source.extra_decl_tail
+		} else {
+			node_idx := u32(len(pb.extra_decls))
+			if _, err := append(&pb.extra_decls, Extra_Decl_Node{
+				ref  = source.first_decl,
+				next = source.extra_decl_head,
+			}); err != nil {
+				return err
+			}
+			if target.extra_decl_head == 0 {
+				target.extra_decl_head = node_idx
+			} else {
+				pb.extra_decls[target.extra_decl_tail].next = node_idx
+			}
+			if source.extra_decl_tail != 0 {
+				target.extra_decl_tail = source.extra_decl_tail
+			} else {
+				target.extra_decl_tail = node_idx
+			}
 		}
+		source.extra_decl_head = 0
+		source.extra_decl_tail = 0
 	}
 
 	src_members := source.members
@@ -1321,7 +1555,8 @@ _check_cross_file_namespace_merge :: proc(pb: ^Program_Binder, target, source: ^
 
 	has_non_ambient_cf := false
 	cf_file := FILE_ID_NONE
-	for ref in cf_sym.declarations {
+	cf_it := symbol_decl_iter(pb, cf_sym)
+	for ref in symbol_decl_next(&cf_it) {
 		f := get_file(pb, ref.file)
 		if f == nil || f.is_declaration_file || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(f.nodes) {
 			continue
@@ -1346,7 +1581,8 @@ _check_cross_file_namespace_merge :: proc(pb: ^Program_Binder, target, source: ^
 		return
 	}
 
-	for ref in ns_sym.declarations {
+	ns_it := symbol_decl_iter(pb, ns_sym)
+	for ref in symbol_decl_next(&ns_it) {
 		if ref.file == cf_file {
 			continue
 		}
@@ -1377,14 +1613,14 @@ _emit_cross_file_duplicate :: proc(pb: ^Program_Binder, target, source: ^Check_S
 	}
 	err_span := sp.SPAN_NONE
 	err_src := sp.SOURCE_ID_NONE
-	if len(source.declarations) > 0 {
-		ref := source.declarations[0]
+	if symbol_has_decls(source) {
+		ref := source.first_decl
 		err_span, err_src = _node_ref_span_and_source(pb, ref)
 	}
 
 	labels: []diag.Diag_Label
-	if len(target.declarations) > 0 {
-		prev_span, prev_src := _node_ref_span_and_source(pb, target.declarations[0])
+	if symbol_has_decls(target) {
+		prev_span, prev_src := _node_ref_span_and_source(pb, target.first_decl)
 		if prev_span != sp.SPAN_NONE {
 			lbls, l_err := make([]diag.Diag_Label, 1, arena.allocator(&pb.arena))
 			if l_err == nil {
@@ -1811,10 +2047,10 @@ _resolve_alias_rec :: proc(
 		if sym == nil {
 			return SYMBOL_ID_NONE, false
 		}
-		if .Alias not_in sym.flags || sym.alias_kind == .None {
+		if .Alias not_in sym.flags || symbol_alias_kind(pb, sym) == .None {
 			return cur, true
 		}
-		if sym.is_type_only_alias {
+		if symbol_is_type_only_alias(sym) {
 			state.crossed_type_only = true
 		}
 
@@ -1839,39 +2075,43 @@ _resolve_alias_rec :: proc(
 
 @(private = "file", require_results)
 _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Resolve_State) -> Symbol_Id {
-	switch sym.alias_kind {
+	info := symbol_alias_info(pb, sym)
+	if info == nil {
+		return sym.id
+	}
+	switch info.kind {
 	case .None:
 		return sym.id
 
 	case .Named_Import, .Re_Export:
-		return _lookup_external_export(pb, sym.alias_file, sym.alias_specifier, sym.alias_export_name, state, false)
+		return _lookup_external_export(pb, info.file, info.specifier, info.export_name, state, false)
 
 	case .Default_Import:
-		return _lookup_external_export(pb, sym.alias_file, sym.alias_specifier, sym.alias_export_name, state, state.allow_synthetic_default)
+		return _lookup_external_export(pb, info.file, info.specifier, info.export_name, state, state.allow_synthetic_default)
 
 	case .Namespace_Import, .Namespace_Export:
-		return _lookup_external_module_symbol(pb, sym.alias_file, sym.alias_specifier, false)
+		return _lookup_external_module_symbol(pb, info.file, info.specifier, false)
 
 	case .Require_Import:
-		return _lookup_external_module_symbol(pb, sym.alias_file, sym.alias_specifier, true)
+		return _lookup_external_module_symbol(pb, info.file, info.specifier, true)
 
 	case .Local_Export, .Default_Export_Ident, .Export_Assignment:
-		f := get_file(pb, sym.alias_file)
+		f := get_file(pb, info.file)
 		if f == nil || f.program == nil {
 			return SYMBOL_ID_NONE
 		}
 		// Walk enclosing `node_locals` scopes first (covers both ambient modules
 		// `declare module "x" { ... export default/export {}/export = foo; }` and top-level Program locals),
 		// then parent ambient module exports when inside a nested module block.
-		if len(sym.declarations) > 0 {
-			cur_node := sym.declarations[0].node
+		if symbol_has_decls(sym) {
+			cur_node := sym.first_decl.node
 			for steps := 0; steps < 64 && cur_node != syntax.NODE_ID_NONE && int(cur_node) < len(f.parents); steps += 1 {
 				parent_node := f.parents[cur_node]
 				if parent_node == syntax.NODE_ID_NONE || int(parent_node) >= len(f.node_locals) {
 					break
 				}
 				if locals := f.node_locals[parent_node]; locals != SYMBOL_TABLE_ID_NONE {
-					if found, ok := symbol_table_pool_get(&pb.tables, locals, sym.alias_export_name); ok {
+					if found, ok := symbol_table_pool_get(&pb.tables, locals, info.export_name); ok {
 						canon := get_canonical_symbol(pb, found)
 						if canon != sym.id {
 							return canon
@@ -1883,7 +2123,7 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 		}
 		if sym.parent != SYMBOL_ID_NONE && sym.parent != f.module_symbol {
 			if pmod := get_symbol(pb, get_canonical_symbol(pb, sym.parent)); pmod != nil && pmod.exports != SYMBOL_TABLE_ID_NONE {
-				if found, ok := symbol_table_pool_get(&pb.tables, pmod.exports, sym.alias_export_name); ok {
+				if found, ok := symbol_table_pool_get(&pb.tables, pmod.exports, info.export_name); ok {
 					canon := get_canonical_symbol(pb, found)
 					if canon != sym.id {
 						return canon
@@ -1893,7 +2133,7 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 		}
 		// Check top-level file locals first (avoids self-looping on the export alias itself).
 		if locals := f.node_locals[f.program.id]; locals != SYMBOL_TABLE_ID_NONE {
-			if found, ok := symbol_table_pool_get(&pb.tables, locals, sym.alias_export_name); ok {
+			if found, ok := symbol_table_pool_get(&pb.tables, locals, info.export_name); ok {
 				canon := get_canonical_symbol(pb, found)
 				if canon != sym.id {
 					return canon
@@ -1903,7 +2143,7 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 		// Fallback to module exports (only own exports, excluding materialized star exports) and globals.
 		if f.module_symbol != SYMBOL_ID_NONE {
 			if mod := get_symbol(pb, get_canonical_symbol(pb, f.module_symbol)); mod != nil && mod.exports != SYMBOL_TABLE_ID_NONE {
-				if found, ok := symbol_table_pool_get(&pb.tables, mod.exports, sym.alias_export_name); ok {
+				if found, ok := symbol_table_pool_get(&pb.tables, mod.exports, info.export_name); ok {
 					canon := get_canonical_symbol(pb, found)
 					if canon != sym.id {
 						if fs := get_symbol(pb, canon); fs != nil && get_canonical_symbol(pb, fs.parent) == mod.id {
@@ -1913,7 +2153,7 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 				}
 			}
 		}
-		if found, ok := symbol_table_pool_get(&pb.tables, pb.globals, sym.alias_export_name); ok {
+		if found, ok := symbol_table_pool_get(&pb.tables, pb.globals, info.export_name); ok {
 			canon := get_canonical_symbol(pb, found)
 			if canon != sym.id {
 				return canon
@@ -2009,10 +2249,10 @@ _lookup_external_module_symbol :: proc(
 
 @(private = "file", require_results)
 _resolve_entity_import_equals :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Resolve_State) -> Symbol_Id {
-	if len(sym.declarations) == 0 {
+	if !symbol_has_decls(sym) {
 		return SYMBOL_ID_NONE
 	}
-	decl_ref := sym.declarations[0]
+	decl_ref := sym.first_decl
 	f := get_file(pb, decl_ref.file)
 	if f == nil || decl_ref.node == syntax.NODE_ID_NONE || int(decl_ref.node) >= len(f.nodes) {
 		return SYMBOL_ID_NONE
@@ -2108,7 +2348,7 @@ _symbol_matches_meaning :: #force_inline proc "contextless" (
 		return true
 	}
 	if .Alias in sym.flags {
-		if sym.is_type_only_alias {
+		if .Type_Only_Alias in sym.flags {
 			return (meaning & SYMBOL_PURE_TYPE_OR_NS_OR_ALIAS) != {}
 		}
 		return (meaning & (SYMBOL_VALUE_MASK | SYMBOL_TYPE_MASK | SYMBOL_NAMESPACE_MASK | {.Alias})) != {}

@@ -167,7 +167,7 @@ contains_any_or_error :: proc "contextless" (ta: ^ct.Type_Store, tid: ct.Type_Id
 		if obj == nil {
 			return false
 		}
-		for arg in obj.type_args {
+		for arg in ct.object_type_args(ta, obj) {
 			if contains_any_or_error(ta, arg, depth + 1) {
 				return true
 			}
@@ -364,13 +364,15 @@ _is_callable_then_method :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: c
 	if h == nil {
 		return false
 	}
+	sym := h.symbol
 	#partial switch h.kind {
 	case .Union:
 		u := ct.store_union(ta, tid)
 		if u == nil {
 			return false
 		}
-		for m in u.types {
+		u_types := u.types
+		for m in u_types {
 			if _is_callable_then_method(ta, c, m, depth + 1) {
 				return true
 			}
@@ -381,7 +383,8 @@ _is_callable_then_method :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: c
 		if inter == nil {
 			return false
 		}
-		for m in inter.types {
+		inter_types := inter.types
+		for m in inter_types {
 			if _is_callable_then_method(ta, c, m, depth + 1) {
 				return true
 			}
@@ -393,9 +396,10 @@ _is_callable_then_method :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: c
 		if obj == nil {
 			return false
 		}
-		if len(obj.call_sigs) > 0 {
+		call_sigs := ct.object_call_sigs(ta, obj)
+		if len(call_sigs) > 0 {
 			// Verify at least one call signature can be invoked as a thenable callback method.
-			for sid in obj.call_sigs {
+			for sid in call_sigs {
 				sig := ct.store_signature(ta, sid)
 				if sig == nil {
 					continue
@@ -410,7 +414,7 @@ _is_callable_then_method :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: c
 			}
 			return false
 		}
-		if _symbol_name_str(c, h.symbol) == "Function" {
+		if _symbol_name_str(c, sym) == "Function" {
 			return true
 		}
 	}
@@ -429,6 +433,7 @@ _type_can_be_callable :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.T
 	if h == nil {
 		return false
 	}
+	sym := h.symbol
 	#partial switch h.kind {
 	case .Type_Parameter:
 		return true
@@ -437,7 +442,8 @@ _type_can_be_callable :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.T
 		if u == nil {
 			return false
 		}
-		for m in u.types {
+		u_types := u.types
+		for m in u_types {
 			if _type_can_be_callable(ta, c, m, depth + 1) {
 				return true
 			}
@@ -447,7 +453,8 @@ _type_can_be_callable :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.T
 		if inter == nil {
 			return false
 		}
-		for m in inter.types {
+		inter_types := inter.types
+		for m in inter_types {
 			if _type_can_be_callable(ta, c, m, depth + 1) {
 				return true
 			}
@@ -455,10 +462,10 @@ _type_can_be_callable :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.T
 	case .Object:
 		checker.ensure_object_members_resolved(c, tid)
 		obj := ct.store_object(ta, tid)
-		if obj != nil && len(obj.call_sigs) > 0 {
+		if obj != nil && len(ct.object_call_sigs(ta, obj)) > 0 {
 			return true
 		}
-		if _symbol_name_str(c, h.symbol) == "Function" {
+		if _symbol_name_str(c, sym) == "Function" {
 			return true
 		}
 	}
@@ -628,11 +635,11 @@ is_always_truthy :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.Type_I
 			(.Object_Literal in h.object_flags) ||
 			(.Array_Literal in h.object_flags) ||
 			(.Reference in h.object_flags) ||
-			len(obj.props) > 0 ||
-			len(obj.call_sigs) > 0 ||
-			len(obj.construct_sigs) > 0 ||
-			len(obj.index_infos) > 0 ||
-			len(obj.base_types) > 0 {
+			len(ct.object_props(ta, obj)) > 0 ||
+			len(ct.object_call_sigs(ta, obj)) > 0 ||
+			len(ct.object_construct_sigs(ta, obj)) > 0 ||
+			len(ct.object_index_infos(ta, obj)) > 0 ||
+			len(ct.object_base_types(ta, obj)) > 0 {
 			return true
 		}
 		return false
@@ -933,7 +940,7 @@ has_custom_to_string :: proc(
 			return false
 		}
 		// Functions and constructors inherit `Function.prototype.toString`.
-		if len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0 {
+		if len(ct.object_call_sigs(ta, obj)) > 0 || len(ct.object_construct_sigs(ta, obj)) > 0 {
 			return true
 		}
 		// Generic type references (e.g., `Array<T>`, `CustomBox<T>`, `Map<K, V>`): check target.
@@ -946,13 +953,13 @@ has_custom_to_string :: proc(
 		if obj == nil {
 			return false
 		}
-		if len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0 {
+		if len(ct.object_call_sigs(ta, obj)) > 0 || len(ct.object_construct_sigs(ta, obj)) > 0 {
 			return true
 		}
 
-		// Look up own/inherited `toString` directly on `obj.props` (NOT falling back to `Object`).
+		// Look up own/inherited `toString` directly on `obj` (NOT falling back to `Object`).
 		if to_str_atom, ok := _lookup_atom(c, "toString"); ok {
-			if prop, found := ct.object_find_prop(obj, to_str_atom); found {
+			if prop, found := ct.object_find_prop(ta, obj, to_str_atom); found {
 				if !_prop_is_object_prototype(c, prop) {
 					return true
 				}
@@ -960,7 +967,7 @@ has_custom_to_string :: proc(
 		}
 
 		// Walk explicit base types (excluding `Object`).
-		for base in obj.base_types {
+		for base in ct.object_base_types(ta, obj) {
 			if base == ct.TYPE_NONE || base == cur {
 				continue
 			}
@@ -1028,10 +1035,11 @@ function_returns_thenable :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, fn_t:
 	case .Object:
 		checker.ensure_object_members_resolved(c, cur)
 		obj := ct.store_object(ta, cur)
-		if obj == nil || len(obj.call_sigs) == 0 {
+		call_sigs := ct.object_call_sigs(ta, obj)
+		if obj == nil || len(call_sigs) == 0 {
 			return false
 		}
-		for sid in obj.call_sigs {
+		for sid in call_sigs {
 			if sig := ct.store_signature(ta, sid); sig != nil {
 				if contains_thenable(ta, c, sig.return_type) {
 					return true
@@ -1103,10 +1111,11 @@ is_void_returning_callback_param :: proc(ta: ^ct.Type_Store, c: ^checker.Checker
 	case .Object:
 		checker.ensure_object_members_resolved(c, cur)
 		obj := ct.store_object(ta, cur)
-		if obj == nil || len(obj.call_sigs) == 0 {
+		call_sigs := ct.object_call_sigs(ta, obj)
+		if obj == nil || len(call_sigs) == 0 {
 			return false
 		}
-		for sid in obj.call_sigs {
+		for sid in call_sigs {
 			sig := ct.store_signature(ta, sid)
 			if sig == nil || !_is_strictly_void_return(ta, sig.return_type) {
 				return false
@@ -1138,11 +1147,11 @@ _is_non_callable_non_empty_member :: proc(ta: ^ct.Type_Store, c: ^checker.Checke
 	if h.kind == .Object {
 		checker.ensure_object_members_resolved(c, cur)
 		obj := ct.store_object(ta, cur)
-		if obj == nil || len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0 {
+		if obj == nil || len(ct.object_call_sigs(ta, obj)) > 0 || len(ct.object_construct_sigs(ta, obj)) > 0 {
 			return false
 		}
 		// Require at least one non-optional property so `{}` / `object` stays conservative.
-		for p in obj.props {
+		for p in ct.object_props(ta, obj) {
 			if .Optional not_in p.flags {
 				return true
 			}
@@ -1203,7 +1212,7 @@ collect_callee_signatures :: proc(
 		if obj == nil {
 			return
 		}
-		for sid in obj.call_sigs {
+		for sid in ct.object_call_sigs(ta, obj) {
 			_, _ = append(out, sid)
 		}
 	case .Union:

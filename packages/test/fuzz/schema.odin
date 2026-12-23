@@ -596,8 +596,8 @@ _extract_symbol_location :: proc(
 		return "", sp.SPAN_NONE, 0, 0, false
 	}
 	decl_ref := sym.value_declaration
-	if decl_ref == binder.NODE_REF_NONE && len(sym.declarations) > 0 {
-		decl_ref = sym.declarations[0]
+	if decl_ref == binder.NODE_REF_NONE && binder.symbol_has_decls(sym) {
+		decl_ref = binder.symbol_first_decl(sym)
 	}
 	if decl_ref == binder.NODE_REF_NONE || decl_ref.file == binder.FILE_ID_NONE || int(decl_ref.file) >= len(prog.files) {
 		return "", sp.SPAN_NONE, 0, 0, false
@@ -817,9 +817,10 @@ _extract_call_signature :: proc(chk: ^checker.Checker, tid: ct.Type_Id) -> ^ct.S
 	if h.kind == .Object {
 		checker.ensure_object_members_resolved(chk, tid)
 		obj := ct.store_object(&chk.store, tid)
-		if obj != nil && len(obj.call_sigs) > 0 {
+		call_sigs := ct.object_call_sigs(&chk.store, obj)
+		if obj != nil && len(call_sigs) > 0 {
 			best: ^ct.Signature = nil
-			for sid in obj.call_sigs {
+			for sid in call_sigs {
 				sig := ct.store_signature(&chk.store, sid)
 				if sig != nil && (best == nil || len(sig.params) > len(best.params)) {
 					best = sig
@@ -1154,9 +1155,12 @@ _lower_ts_type :: proc(
 			return _new_schema(a, .Date), false, false
 		case "Map", "ReadonlyMap":
 			s := _new_schema(a, .Map)
-			if len(obj.type_args) >= 2 {
-				ks, kunsup, kcyc := _lower_ts_type(a, chk, obj.type_args[0], seen, depth + 1)
-				vs, vunsup, vcyc := _lower_ts_type(a, chk, obj.type_args[1], seen, depth + 1)
+			targs := ct.object_type_args(&chk.store, obj)
+			if len(targs) >= 2 {
+				k_tid := targs[0]
+				v_tid := targs[1]
+				ks, kunsup, kcyc := _lower_ts_type(a, chk, k_tid, seen, depth + 1)
+				vs, vunsup, vcyc := _lower_ts_type(a, chk, v_tid, seen, depth + 1)
 				if kunsup || vunsup {
 					return nil, true, false
 				}
@@ -1176,8 +1180,9 @@ _lower_ts_type :: proc(
 			return s, false, false
 		case "Set", "ReadonlySet":
 			s := _new_schema(a, .Set)
-			if len(obj.type_args) >= 1 {
-				es, unsup, cyc := _lower_ts_type(a, chk, obj.type_args[0], seen, depth + 1)
+			targs := ct.object_type_args(&chk.store, obj)
+			if len(targs) >= 1 {
+				es, unsup, cyc := _lower_ts_type(a, chk, targs[0], seen, depth + 1)
 				if unsup {
 					return nil, true, false
 				}
@@ -1194,8 +1199,9 @@ _lower_ts_type :: proc(
 			return s, false, false
 		case "Array", "ReadonlyArray":
 			s := _new_schema(a, .Array)
-			if len(obj.type_args) >= 1 {
-				es, unsup, cyc := _lower_ts_type(a, chk, obj.type_args[0], seen, depth + 1)
+			targs := ct.object_type_args(&chk.store, obj)
+			if len(targs) >= 1 {
+				es, unsup, cyc := _lower_ts_type(a, chk, targs[0], seen, depth + 1)
 				if unsup {
 					return nil, true, false
 				}
@@ -1229,16 +1235,23 @@ _lower_ts_type :: proc(
 			return _new_schema(a, .Any), false, false
 		}
 
+		obj_props := ct.object_props(&chk.store, obj)
+		obj_calls := ct.object_call_sigs(&chk.store, obj)
+		obj_ctors := ct.object_construct_sigs(&chk.store, obj)
+		obj_idxs := ct.object_index_infos(&chk.store, obj)
+
 		// Reject pure callback function types as required fuzz parameters!
-		if (len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0) && len(obj.props) == 0 && len(obj.index_infos) == 0 {
+		if (len(obj_calls) > 0 || len(obj_ctors) > 0) && len(obj_props) == 0 && len(obj_idxs) == 0 {
 			return nil, true, false
 		}
 
 		// Record<K, V> / index signature object with no fixed properties.
-		if len(obj.props) == 0 && len(obj.index_infos) > 0 {
+		if len(obj_props) == 0 && len(obj_idxs) > 0 {
 			s := _new_schema(a, .Record)
-			ks, kunsup, kcyc := _lower_ts_type(a, chk, obj.index_infos[0].key_type, seen, depth + 1)
-			vs, vunsup, vcyc := _lower_ts_type(a, chk, obj.index_infos[0].value_type, seen, depth + 1)
+			k_tid := obj_idxs[0].key_type
+			v_tid := obj_idxs[0].value_type
+			ks, kunsup, kcyc := _lower_ts_type(a, chk, k_tid, seen, depth + 1)
+			vs, vunsup, vcyc := _lower_ts_type(a, chk, v_tid, seen, depth + 1)
 			if kunsup || vunsup {
 				return nil, true, false
 			}
@@ -1257,8 +1270,10 @@ _lower_ts_type :: proc(
 		// Fixed property object `{ a: string; b?: number }`.
 		// Reject objects/classes requiring unconstructible methods or private members (P0-16)!
 		a_alloc := arena.allocator(a)
-		fields, _ := make([dynamic]Fuzz_Schema_Field, 0, len(obj.props), a_alloc)
-		for prop in obj.props {
+		prop_count := len(obj_props)
+		fields, _ := make([dynamic]Fuzz_Schema_Field, 0, prop_count, a_alloc)
+		for pi in 0 ..< prop_count {
+			prop := ct.object_props(&chk.store, ct.store_object(&chk.store, tid_in))[pi]
 			if .Static in prop.flags {
 				continue
 			}
@@ -1349,8 +1364,8 @@ _extract_jsdoc_hints :: proc(
 	}
 
 	decl_ref := sym.value_declaration
-	if decl_ref == binder.NODE_REF_NONE && len(sym.declarations) > 0 {
-		decl_ref = sym.declarations[0]
+	if decl_ref == binder.NODE_REF_NONE && binder.symbol_has_decls(sym) {
+		decl_ref = binder.symbol_first_decl(sym)
 	}
 	fid := decl_ref.file if decl_ref.file != binder.FILE_ID_NONE else target_fid
 	if int(fid) >= len(prog.files) {
@@ -1621,8 +1636,8 @@ _find_descriptor_object_expr :: proc(prog: ^program.Program, sym: ^binder.Check_
 		return nil
 	}
 	decl_ref := sym.value_declaration
-	if decl_ref == binder.NODE_REF_NONE && len(sym.declarations) > 0 {
-		decl_ref = sym.declarations[0]
+	if decl_ref == binder.NODE_REF_NONE && binder.symbol_has_decls(sym) {
+		decl_ref = binder.symbol_first_decl(sym)
 	}
 	if decl_ref == binder.NODE_REF_NONE {
 		return nil

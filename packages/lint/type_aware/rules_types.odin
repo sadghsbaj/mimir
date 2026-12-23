@@ -680,10 +680,10 @@ _is_redundant_assertion_types :: proc(
 			eobj := ct.store_object(ta, expr_reg)
 			tobj := ct.store_object(ta, target_reg)
 			if eobj != nil && tobj != nil {
-				if (len(eobj.index_infos) == 0) != (len(tobj.index_infos) == 0) {
+				if (len(ct.object_index_infos(ta, eobj)) == 0) != (len(ct.object_index_infos(ta, tobj)) == 0) {
 					return false
 				}
-				if expr_reg == ct.TYPE_EMPTY_OBJECT && (len(tobj.props) > 0 || len(tobj.index_infos) > 0 || len(tobj.call_sigs) > 0) {
+				if expr_reg == ct.TYPE_EMPTY_OBJECT && (len(ct.object_props(ta, tobj)) > 0 || len(ct.object_index_infos(ta, tobj)) > 0 || len(ct.object_call_sigs(ta, tobj)) > 0) {
 					return false
 				}
 			}

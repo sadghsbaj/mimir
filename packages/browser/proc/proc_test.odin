@@ -1320,3 +1320,155 @@ srv.serve_forever()
 		testing.expect(t, !is_pid_alive(pid2))
 	}
 }
+
+@(test)
+test_chrome_args_validation_and_argv_construction :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. validate_chrome_arg accepts valid flags and rejects empty/positional/reserved flags.
+	valid_flags := [?]string{
+		"--use-gl=angle",
+		"--use-angle=swiftshader",
+		"--enable-unsafe-swiftshader",
+		"--lang=de-DE",
+		"--disable-features=CustomFeature",
+		"-v",
+		"--disable-gpu",
+	}
+	for f in valid_flags {
+		reason, ok := validate_chrome_arg(f)
+		testing.expectf(t, ok, "expected %q to be valid, got error: %s", f, reason)
+	}
+
+	invalid_flags := [?]string{
+		"",
+		"   ",
+		" --use-gl=angle",
+		"https://example.com",
+		"-",
+		"--",
+		"-=x",
+		"--=x",
+		"--use-gl angle",
+		"--foo\n--bar",
+		"--foo\x00bar",
+		"--remote-debugging-port=9222",
+		"--remote-debugging-port",
+		"-REMOTE-DEBUGGING-PORT=0",
+		"--remote-debugging-pipe",
+		"--remote-debugging-address=0.0.0.0",
+		"--remote-debugging-address",
+		"--user-data-dir=/tmp/hijack",
+		"--user-data-dir",
+		"-user-data-dir=/tmp",
+		"--headless=new",
+		"--headless",
+		"-HEADLESS=old",
+	}
+	for f in invalid_flags {
+		reason, ok := validate_chrome_arg(f)
+		testing.expectf(t, !ok && len(reason) > 0, "expected %q to be rejected with reason", f)
+	}
+
+	count_flag :: proc(argv: []string, target: string) -> int {
+		n := 0
+		for a in argv {
+			if a == target {
+				n += 1
+			}
+		}
+		return n
+	}
+
+	// 2. Default build_chrome_argv includes --disable-gpu.
+	{
+		argv, detail, err := build_chrome_argv(
+			"/usr/bin/chrome",
+			"/tmp/prof",
+			Chrome_Options{sandbox = .Always},
+			alloc,
+		)
+		defer destroy_chrome_argv(argv, alloc)
+		defer delete(detail, alloc)
+		testing.expect_value(t, err, Proc_Error.None)
+		testing.expect_value(t, count_flag(argv, "--disable-gpu"), 1)
+		testing.expect_value(t, count_flag(argv, "--headless=new"), 1)
+		testing.expect_value(t, count_flag(argv, "--remote-debugging-port=0"), 1)
+		testing.expect_value(t, count_flag(argv, "--remote-debugging-address=127.0.0.1"), 1)
+	}
+
+	// 3. Non-GPU extra_args keeps --disable-gpu and appends user flag directly to argv.
+	{
+		extra := [?]string{"--lang=de-DE"}
+		argv, detail, err := build_chrome_argv(
+			"/usr/bin/chrome",
+			"/tmp/prof",
+			Chrome_Options{sandbox = .Always, extra_args = extra[:]},
+			alloc,
+		)
+		defer destroy_chrome_argv(argv, alloc)
+		defer delete(detail, alloc)
+		testing.expect_value(t, err, Proc_Error.None)
+		testing.expect_value(t, count_flag(argv, "--disable-gpu"), 1)
+		testing.expect_value(t, count_flag(argv, "--lang=de-DE"), 1)
+	}
+
+	// 4. WebGL/SwiftShader flags omit default --disable-gpu and preserve all 3 flags in order.
+	{
+		extra := [?]string{"--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"}
+		argv, detail, err := build_chrome_argv(
+			"/usr/bin/chrome",
+			"/tmp/prof",
+			Chrome_Options{sandbox = .Always, extra_args = extra[:]},
+			alloc,
+		)
+		defer destroy_chrome_argv(argv, alloc)
+		defer delete(detail, alloc)
+		testing.expect_value(t, err, Proc_Error.None)
+		testing.expect_value(t, count_flag(argv, "--disable-gpu"), 0)
+		testing.expect_value(t, count_flag(argv, "--use-gl=angle"), 1)
+		testing.expect_value(t, count_flag(argv, "--use-angle=swiftshader"), 1)
+		testing.expect_value(t, count_flag(argv, "--enable-unsafe-swiftshader"), 1)
+	}
+
+	// 5. Explicit user --disable-gpu is NOT duplicated, and --disable-features merges cleanly.
+	{
+		extra := [?]string{"--disable-gpu", "--disable-features=CustomFeature", "--use-gl=angle"}
+		argv, detail, err := build_chrome_argv(
+			"/usr/bin/chrome",
+			"/tmp/prof",
+			Chrome_Options{sandbox = .Always, extra_args = extra[:]},
+			alloc,
+		)
+		defer destroy_chrome_argv(argv, alloc)
+		defer delete(detail, alloc)
+		testing.expect_value(t, err, Proc_Error.None)
+		testing.expect_value(t, count_flag(argv, "--disable-gpu"), 1)
+		testing.expect_value(t, count_flag(argv, "--use-gl=angle"), 1)
+		merged_found := false
+		for a in argv {
+			if strings.has_prefix(a, "--disable-features=") &&
+			   strings.contains(a, "BackForwardCache") &&
+			   strings.contains(a, "CustomFeature") {
+				merged_found = true
+			}
+		}
+		testing.expect(t, merged_found, "--disable-features must merge built-in and user flags")
+	}
+
+	// 6. Programmatic chrome_launch rejects reserved/invalid extra_args fail-fast with .Invalid_Args.
+	{
+		bad_extra := [?]string{"--remote-debugging-port=9222"}
+		cp, detail, err := chrome_launch(
+			Chrome_Options{
+				browser_path = "/nonexistent/not-even-probed",
+				extra_args   = bad_extra[:],
+			},
+			alloc,
+		)
+		defer delete(detail, alloc)
+		testing.expect_value(t, cp, nil)
+		testing.expect_value(t, err, Proc_Error.Invalid_Args)
+		testing.expect(t, strings.contains(detail, "remote-debugging-port"))
+	}
+}

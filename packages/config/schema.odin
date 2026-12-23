@@ -629,7 +629,7 @@ TEST_E2E_CHAOS_FIELDS := [7]Field_Spec{
 }
 
 @(private = "file")
-TEST_E2E_FIELDS := [26]Field_Spec{
+TEST_E2E_FIELDS := [27]Field_Spec{
 	{
 		name      = "dir",
 		kind      = .String,
@@ -695,6 +695,12 @@ TEST_E2E_FIELDS := [26]Field_Spec{
 		kind     = .String,
 		required = false,
 		desc     = `Chrome path (def ""=auto)`,
+	},
+	{
+		name     = "chrome_args",
+		kind     = .String_Array,
+		required = false,
+		desc     = "Chrome flags (def [])",
 	},
 	{
 		name     = "headless",
@@ -787,7 +793,7 @@ TEST_E2E_FIELDS := [26]Field_Spec{
 		name     = "screenshot_on_failure",
 		kind     = .Bool,
 		required = false,
-		desc     = "screenshot on failure (def true)",
+		desc     = "fail screenshot (def true)",
 	},
 	{
 		name      = "max_runs",
@@ -796,7 +802,7 @@ TEST_E2E_FIELDS := [26]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_MAX_RUNS,
 		max_val   = MAX_TEST_E2E_MAX_RUNS,
-		desc      = "retained E2E runs (def 20)",
+		desc      = "kept runs (def 20)",
 	},
 	{
 		name      = "idle_timeout_s",
@@ -805,7 +811,7 @@ TEST_E2E_FIELDS := [26]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_IDLE_TIMEOUT_S,
 		max_val   = MAX_TEST_E2E_IDLE_TIMEOUT_S,
-		desc      = "daemon idle timeout s (def 900)",
+		desc      = "idle timeout s (def 900)",
 	},
 	{
 		name        = "chaos",

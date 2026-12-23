@@ -72,22 +72,22 @@ type_to_string_layered :: proc(
 
 @(private = "file")
 _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
-	if p.store == nil || id == TYPE_NONE || int(id) >= len(p.store.headers) {
+	if p.store == nil || id == TYPE_NONE || int(id) >= paged_pool_len(&p.store.headers) {
 		strings.write_string(&p.b, "<none>")
 		return
 	}
 
-	h := &p.store.headers[id]
+	h := paged_pool_get(&p.store.headers, int(id))
 
 	// Preserve type alias name when registered.
 	if h.alias_symbol != binder.SYMBOL_ID_NONE {
 		if name, ok := _resolve_symbol_str(p, h.alias_symbol); ok {
 			strings.write_string(&p.b, _sanitize_synthetic_display_name(name))
 			if h.kind == .Object {
-				obj := &p.store.objects[h.payload_idx]
-				if len(obj.alias_type_args) > 0 && depth < p.max_depth && !_is_visited(p, id) {
+				alias_args := object_alias_type_args(p.store, id)
+				if len(alias_args) > 0 && depth < p.max_depth && !_is_visited(p, id) {
 					pushed := _push_visited(p, id)
-					_print_type_args(p, obj.alias_type_args, depth + 1)
+					_print_type_args(p, alias_args, depth + 1)
 					if pushed {
 						_pop_visited(p)
 					}
@@ -103,7 +103,7 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		return
 
 	case .Literal:
-		_print_literal(p, &p.store.literals[h.payload_idx])
+		_print_literal(p, paged_pool_get(&p.store.literals, int(h.payload_idx)))
 		return
 
 	case .Unique_Symbol:
@@ -136,23 +136,23 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 	case .Object:
 		_print_object(p, id, depth)
 	case .Tuple:
-		_print_tuple(p, &p.store.tuples[h.payload_idx], depth)
+		_print_tuple(p, paged_pool_get(&p.store.tuples, int(h.payload_idx)), depth)
 	case .Union:
-		_print_union(p, &p.store.unions[h.payload_idx], depth)
+		_print_union(p, paged_pool_get(&p.store.unions, int(h.payload_idx)), depth)
 	case .Intersection:
-		_print_intersection(p, &p.store.intersections[h.payload_idx], depth)
+		_print_intersection(p, paged_pool_get(&p.store.intersections, int(h.payload_idx)), depth)
 	case .Index:
-		idx_t := &p.store.index_types[h.payload_idx]
+		idx_t := paged_pool_get(&p.store.index_types, int(h.payload_idx))
 		strings.write_string(&p.b, "keyof ")
 		_print_maybe_paren(p, idx_t.target, depth + 1, _needs_parens_in_prefix_or_access(p.store, idx_t.target))
 	case .Indexed_Access:
-		ia := &p.store.indexed_accesses[h.payload_idx]
+		ia := paged_pool_get(&p.store.indexed_accesses, int(h.payload_idx))
 		_print_maybe_paren(p, ia.object_type, depth + 1, _needs_parens_in_prefix_or_access(p.store, ia.object_type))
 		strings.write_byte(&p.b, '[')
 		_print_type(p, ia.index_type, depth + 1)
 		strings.write_byte(&p.b, ']')
 	case .Conditional:
-		cond := &p.store.conditionals[h.payload_idx]
+		cond := paged_pool_get(&p.store.conditionals, int(h.payload_idx))
 		_print_type(p, cond.check_type, depth + 1)
 		strings.write_string(&p.b, " extends ")
 		_print_type(p, cond.extends_type, depth + 1)
@@ -171,11 +171,11 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 			strings.write_string(&p.b, "...")
 		}
 	case .Mapped:
-		_print_mapped(p, &p.store.mapped_types[h.payload_idx], depth)
+		_print_mapped(p, paged_pool_get(&p.store.mapped_types, int(h.payload_idx)), depth)
 	case .Template_Literal:
-		_print_template_literal(p, &p.store.template_literals[h.payload_idx], depth)
+		_print_template_literal(p, paged_pool_get(&p.store.template_literals, int(h.payload_idx)), depth)
 	case .String_Mapping:
-		sm := &p.store.string_mappings[h.payload_idx]
+		sm := paged_pool_get(&p.store.string_mappings, int(h.payload_idx))
 		switch sm.kind {
 		case .Uppercase:
 			strings.write_string(&p.b, "Uppercase<")
@@ -189,7 +189,7 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		_print_type(p, sm.target, depth + 1)
 		strings.write_byte(&p.b, '>')
 	case .Substitution:
-		sub := &p.store.substitutions[h.payload_idx]
+		sub := paged_pool_get(&p.store.substitutions, int(h.payload_idx))
 		if sub.is_no_infer {
 			strings.write_string(&p.b, "NoInfer<")
 			_print_type(p, sub.base_type, depth + 1)
@@ -291,8 +291,8 @@ _print_literal :: proc(p: ^_Printer, lit: ^Literal_Data) {
 
 @(private = "file")
 _print_type_param :: proc(p: ^_Printer, id: Type_Id) {
-	h := &p.store.headers[id]
-	tp := &p.store.type_params[h.payload_idx]
+	h := paged_pool_get(&p.store.headers, int(id))
+	tp := paged_pool_get(&p.store.type_params, int(h.payload_idx))
 	if tp.is_this_type {
 		strings.write_string(&p.b, "this")
 		return
@@ -310,22 +310,23 @@ _print_type_param :: proc(p: ^_Printer, id: Type_Id) {
 
 @(private = "file")
 _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
-	h := &p.store.headers[id]
-	obj := &p.store.objects[h.payload_idx]
+	h := paged_pool_get(&p.store.headers, int(id))
+	obj := paged_pool_get(&p.store.objects, int(h.payload_idx))
 
 	// Named reference / class / interface.
+	targs := object_type_args(p.store, obj)
 	if (h.object_flags & Object_Flags{.Reference, .Class, .Interface}) != {} {
 		if name, ok := _resolve_object_name(p, id); ok {
 			// Compact array syntax: `T[]` / `readonly T[]` with clean parenthesization.
-			if (.Reference in h.object_flags) && len(obj.type_args) == 1 {
+			if (.Reference in h.object_flags) && len(targs) == 1 {
 				if name == "Array" {
-					elem := obj.type_args[0]
+					elem := targs[0]
 					_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
 					strings.write_string(&p.b, "[]")
 					return
 				}
 				if name == "ReadonlyArray" {
-					elem := obj.type_args[0]
+					elem := targs[0]
 					strings.write_string(&p.b, "readonly ")
 					_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
 					strings.write_string(&p.b, "[]")
@@ -333,28 +334,33 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 				}
 			}
 			strings.write_string(&p.b, _sanitize_synthetic_display_name(name))
-			if len(obj.type_args) > 0 {
-				_print_type_args(p, obj.type_args, depth + 1)
+			if len(targs) > 0 {
+				_print_type_args(p, targs, depth + 1)
 			}
 			return
 		}
 	}
 
+	props := object_props(p.store, obj)
+	call_sigs := object_call_sigs(p.store, obj)
+	construct_sigs := object_construct_sigs(p.store, obj)
+	index_infos := object_index_infos(p.store, obj)
+
 	// Single-signature function or constructor shorthand.
-	if len(obj.props) == 0 && len(obj.index_infos) == 0 {
-		if len(obj.call_sigs) == 1 && len(obj.construct_sigs) == 0 {
-			if sig := store_signature(p.store, obj.call_sigs[0]); sig != nil {
+	if len(props) == 0 && len(index_infos) == 0 {
+		if len(call_sigs) == 1 && len(construct_sigs) == 0 {
+			if sig := store_signature(p.store, call_sigs[0]); sig != nil {
 				_print_signature(p, sig, depth + 1, false, true)
 				return
 			}
 		}
-		if len(obj.construct_sigs) == 1 && len(obj.call_sigs) == 0 {
-			if sig := store_signature(p.store, obj.construct_sigs[0]); sig != nil {
+		if len(construct_sigs) == 1 && len(call_sigs) == 0 {
+			if sig := store_signature(p.store, construct_sigs[0]); sig != nil {
 				_print_signature(p, sig, depth + 1, true, true)
 				return
 			}
 		}
-		if len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0 {
+		if len(call_sigs) == 0 && len(construct_sigs) == 0 {
 			strings.write_string(&p.b, "{}")
 			return
 		}
@@ -364,7 +370,7 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 	strings.write_string(&p.b, "{ ")
 	need_sep := false
 
-	for idx_info in obj.index_infos {
+	for idx_info in index_infos {
 		if need_sep {
 			strings.write_string(&p.b, "; ")
 		}
@@ -378,7 +384,7 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		_print_type(p, idx_info.value_type, depth + 1)
 	}
 
-	for sig_id in obj.call_sigs {
+	for sig_id in call_sigs {
 		if sig := store_signature(p.store, sig_id); sig != nil {
 			if need_sep {
 				strings.write_string(&p.b, "; ")
@@ -388,7 +394,7 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		}
 	}
 
-	for sig_id in obj.construct_sigs {
+	for sig_id in construct_sigs {
 		if sig := store_signature(p.store, sig_id); sig != nil {
 			if need_sep {
 				strings.write_string(&p.b, "; ")
@@ -398,9 +404,9 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		}
 	}
 
-	limit := min(len(obj.props), MAX_OBJECT_PRINT_PROPS)
+	limit := min(len(props), MAX_OBJECT_PRINT_PROPS)
 	for i in 0 ..< limit {
-		prop := obj.props[i]
+		prop := props[i]
 		if need_sep {
 			strings.write_string(&p.b, "; ")
 		}
@@ -419,12 +425,12 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		strings.write_string(&p.b, ": ")
 		_print_type(p, prop.type_id, depth + 1)
 	}
-	if len(obj.props) > MAX_OBJECT_PRINT_PROPS {
+	if len(props) > MAX_OBJECT_PRINT_PROPS {
 		if need_sep {
 			strings.write_string(&p.b, "; ")
 		}
 		strings.write_string(&p.b, "... (+")
-		strings.write_int(&p.b, len(obj.props) - MAX_OBJECT_PRINT_PROPS)
+		strings.write_int(&p.b, len(props) - MAX_OBJECT_PRINT_PROPS)
 		strings.write_string(&p.b, " more)")
 	}
 
@@ -780,12 +786,14 @@ _is_function_like_object :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> 
 	if (h.object_flags & Object_Flags{.Reference, .Class, .Interface}) != {} {
 		return false
 	}
-	obj := &s.objects[h.payload_idx]
-	if len(obj.props) != 0 || len(obj.index_infos) != 0 {
+	obj := paged_pool_get(&s.objects, int(h.payload_idx))
+	if len(object_props(s, obj)) != 0 || len(object_index_infos(s, obj)) != 0 {
 		return false
 	}
-	return (len(obj.call_sigs) == 1 && len(obj.construct_sigs) == 0) ||
-		(len(obj.construct_sigs) == 1 && len(obj.call_sigs) == 0)
+	calls := object_call_sigs(s, obj)
+	ctors := object_construct_sigs(s, obj)
+	return (len(calls) == 1 && len(ctors) == 0) ||
+		(len(ctors) == 1 && len(calls) == 0)
 }
 
 @(private = "file", require_results)
@@ -875,11 +883,11 @@ _resolve_symbol_str :: proc "contextless" (p: ^_Printer, sym: binder.Symbol_Id) 
 
 @(private = "file", require_results)
 _resolve_object_name :: proc "contextless" (p: ^_Printer, id: Type_Id) -> (string, bool) {
-	h := &p.store.headers[id]
+	h := paged_pool_get(&p.store.headers, int(id))
 	if name, ok := _resolve_symbol_str(p, h.symbol); ok {
 		return name, true
 	}
-	obj := &p.store.objects[h.payload_idx]
+	obj := paged_pool_get(&p.store.objects, int(h.payload_idx))
 	if name, ok := _resolve_atom_str(p, obj.name); ok {
 		return name, true
 	}
@@ -889,7 +897,7 @@ _resolve_object_name :: proc "contextless" (p: ^_Printer, id: Type_Id) -> (strin
 				return name, true
 			}
 			if th.kind == .Object {
-				if name, ok := _resolve_atom_str(p, p.store.objects[th.payload_idx].name); ok {
+				if name, ok := _resolve_atom_str(p, paged_pool_get(&p.store.objects, int(th.payload_idx)).name); ok {
 					return name, true
 				}
 			}
@@ -933,7 +941,7 @@ _sanitize_synthetic_display_name :: #force_inline proc "contextless" (name: stri
 
 @(private = "file", require_results)
 _resolve_type_display_name :: proc "contextless" (p: ^_Printer, id: Type_Id) -> (string, bool) {
-	h := &p.store.headers[id]
+	h := paged_pool_get(&p.store.headers, int(id))
 	if name, ok := _resolve_symbol_str(p, h.alias_symbol); ok {
 		return _sanitize_synthetic_display_name(name), true
 	}

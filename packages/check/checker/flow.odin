@@ -4,7 +4,6 @@ package checker
 import "core:math"
 import "core:mem"
 import "core:slice"
-import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
@@ -24,8 +23,11 @@ MAX_FLOW_EVAL_DEPTH       :: 4
 MAX_CONST_ALIAS_DEPTH     :: 2
 MAX_LOOP_FIXED_POINT_PASS :: 4
 
-FLOW_MEMO_UNTAINTED  :: max(u32)
-FLOW_MEMO_SLOT_COUNT :: 4096 // power of 2; 32B * 4096 = 128 KB + 4 KB tags (lazy arena alloc)
+FLOW_MEMO_UNTAINTED      :: max(u32)
+FLOW_MEMO_SLOT_COUNT     :: 4096 // power of 2; 32B * 4096 = 128 KB + 4 KB tags (lazy arena alloc)
+FLOW_TARGET_CACHE_SLOTS  :: 2048 // power of 2; 52B * 2048 = 104 KiB (lazy heap alloc)
+FLOW_SHARED_LINEAR_LIMIT :: 16
+FLOW_SHARED_INDEX_INIT   :: u32(64)
 
 // Normalized target identity for narrowing:
 // - Identifier reference: `base_sym = sym`, `prop_len = 0`, `is_this = false`
@@ -102,16 +104,37 @@ Flow_Memo_Cache :: struct {
 	disabled:  bool,
 }
 
+Flow_Target_Cache_Entry :: struct {
+	file_id:       binder.File_Id,
+	node_id_plus1: u32, // 0 = empty; otherwise u32(expr_node_id) + 1
+	target:        Flow_Target,
+}
+#assert(size_of(Flow_Target_Cache_Entry) == 52 && align_of(Flow_Target_Cache_Entry) == 4)
+
+Flow_Shared_Index_Slot :: struct {
+	gen:       u32, // 0 = empty; matches Flow_State.shared_index_gen when live
+	flow_id:   binder.Flow_Id,
+	entry_idx: u32,
+}
+#assert(size_of(Flow_Shared_Index_Slot) == 12 && align_of(Flow_Shared_Index_Slot) == 4)
+
 // Reusable per-Checker CFA scratch state (zero per-lookup heap churn).
 Flow_State :: struct {
-	shared_flows:    [dynamic]Flow_Shared_Entry,
-	active_loops:    [dynamic]Flow_Loop_Entry,
-	reduce_labels:   [dynamic]u32, // indices into File_Bind_Result.reduce_labels
-	bool_memo:       [dynamic]Flow_Bool_Entry,
-	mutated_by_file: []File_Mutated_Symbols, // lazily allocated in c.arena
-	eval_depth:      int,
-	in_typeof:       bool,
-	disabled:        bool,
+	allocator:          mem.Allocator,
+	shared_flows:       [dynamic]Flow_Shared_Entry,
+	shared_index:       []Flow_Shared_Index_Slot, // lazy open-addressed index when active shared_flows > 16
+	shared_index_gen:   u32,
+	shared_index_count: u32,
+	shared_index_start: int,
+	shared_index_len:   int,
+	target_cache:       []Flow_Target_Cache_Entry, // lazy direct-mapped cache keyed by (file_id, expr_node_id)
+	active_loops:       [dynamic]Flow_Loop_Entry,
+	reduce_labels:      [dynamic]u32, // indices into File_Bind_Result.reduce_labels
+	bool_memo:          [dynamic]Flow_Bool_Entry,
+	mutated_by_file:    []File_Mutated_Symbols, // lazily allocated in c.arena
+	eval_depth:         int,
+	in_typeof:          bool,
+	disabled:           bool,
 }
 
 // Per-walk immutable context threaded down recursive CFG traversal.
@@ -195,6 +218,8 @@ _FACTS_NULLISH_LOOSE :: _Type_Facts{.EQ_Undefined, .EQ_Null, .EQ_Undefined_Or_Nu
 @(private = "package")
 _flow_state_init :: proc(fs: ^Flow_State, allocator: mem.Allocator) {
 	fs^ = {}
+	fs.allocator = allocator
+	fs.shared_index_start = -1
 	fs.shared_flows, _ = make([dynamic]Flow_Shared_Entry, 0, 64, allocator)
 	fs.active_loops, _ = make([dynamic]Flow_Loop_Entry, 0, 16, allocator)
 	fs.reduce_labels, _ = make([dynamic]u32, 0, 8, allocator)
@@ -206,11 +231,202 @@ _flow_state_destroy :: proc(fs: ^Flow_State) {
 	if fs == nil {
 		return
 	}
+	if fs.allocator.procedure != nil {
+		if fs.shared_index != nil {
+			delete(fs.shared_index, fs.allocator)
+		}
+		if fs.target_cache != nil {
+			delete(fs.target_cache, fs.allocator)
+		}
+	}
 	delete(fs.shared_flows)
 	delete(fs.active_loops)
 	delete(fs.reduce_labels)
 	delete(fs.bool_memo)
 	fs^ = {}
+}
+
+@(private = "file")
+_flow_shared_index_grow :: proc(fs: ^Flow_State, min_cap: u32) -> bool {
+	if fs.allocator.procedure == nil {
+		return false
+	}
+	new_cap := u32(len(fs.shared_index))
+	if new_cap == 0 {
+		new_cap = FLOW_SHARED_INDEX_INIT
+	}
+	for new_cap < min_cap {
+		next_cap := new_cap << 1
+		if next_cap == 0 {
+			return false
+		}
+		new_cap = next_cap
+	}
+	new_slots, err := make([]Flow_Shared_Index_Slot, int(new_cap), fs.allocator)
+	if err != nil {
+		return false
+	}
+	if fs.shared_index != nil {
+		delete(fs.shared_index, fs.allocator)
+	}
+	fs.shared_index = new_slots
+	fs.shared_index_gen = 1
+	fs.shared_index_count = 0
+	return true
+}
+
+@(private = "file")
+_flow_shared_index_put_no_grow :: #force_inline proc "contextless" (
+	slots: []Flow_Shared_Index_Slot,
+	gen: u32,
+	count: ^u32,
+	flow_id: binder.Flow_Id,
+	entry_idx: u32,
+) {
+	mask := u32(len(slots)) - 1
+	slot := (u32(flow_id) * 2654435769) & mask
+	for {
+		s := &slots[slot]
+		if s.gen != gen {
+			s^ = Flow_Shared_Index_Slot{
+				gen       = gen,
+				flow_id   = flow_id,
+				entry_idx = entry_idx,
+			}
+			count^ += 1
+			return
+		}
+		if s.flow_id == flow_id {
+			s.entry_idx = entry_idx
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file")
+_flow_shared_index_rebuild :: proc(fs: ^Flow_State, shared_start: int) -> bool {
+	total := len(fs.shared_flows) - shared_start
+	if total <= 0 {
+		fs.shared_index_start = -1
+		fs.shared_index_len = 0
+		return false
+	}
+	needed_cap := u32(total) * 2
+	if needed_cap < FLOW_SHARED_INDEX_INIT {
+		needed_cap = FLOW_SHARED_INDEX_INIT
+	}
+	if u32(len(fs.shared_index)) < needed_cap || (u64(total) * 10 > u64(len(fs.shared_index)) * 7) {
+		if !_flow_shared_index_grow(fs, needed_cap) {
+			fs.shared_index_start = -1
+			fs.shared_index_len = 0
+			return false
+		}
+	} else {
+		fs.shared_index_gen += 1
+		if fs.shared_index_gen == 0 {
+			mem.zero_slice(fs.shared_index)
+			fs.shared_index_gen = 1
+		}
+		fs.shared_index_count = 0
+	}
+
+	gen := fs.shared_index_gen
+	for i in shared_start ..< len(fs.shared_flows) {
+		_flow_shared_index_put_no_grow(fs.shared_index, gen, &fs.shared_index_count, fs.shared_flows[i].flow_id, u32(i))
+	}
+	fs.shared_index_start = shared_start
+	fs.shared_index_len = len(fs.shared_flows)
+	return true
+}
+
+@(private = "package", require_results)
+_flow_shared_lookup :: proc(
+	fs: ^Flow_State,
+	shared_start: int,
+	flow_id: binder.Flow_Id,
+) -> (Flow_Shared_Entry, bool) {
+	n := len(fs.shared_flows)
+	active := n - shared_start
+	if active <= 0 {
+		return {}, false
+	}
+	if active <= FLOW_SHARED_LINEAR_LIMIT {
+		for i := n - 1; i >= shared_start; i -= 1 {
+			if fs.shared_flows[i].flow_id == flow_id {
+				return fs.shared_flows[i], true
+			}
+		}
+		return {}, false
+	}
+
+	if fs.shared_index_gen != 0 && fs.shared_index_start == shared_start && fs.shared_index_len < n {
+		added := u64(n - fs.shared_index_len)
+		if (u64(fs.shared_index_count) + added) * 10 <= u64(len(fs.shared_index)) * 7 {
+			gen := fs.shared_index_gen
+			for i in fs.shared_index_len ..< n {
+				_flow_shared_index_put_no_grow(fs.shared_index, gen, &fs.shared_index_count, fs.shared_flows[i].flow_id, u32(i))
+			}
+			fs.shared_index_len = n
+		} else if !_flow_shared_index_rebuild(fs, shared_start) {
+			for i := n - 1; i >= shared_start; i -= 1 {
+				if fs.shared_flows[i].flow_id == flow_id {
+					return fs.shared_flows[i], true
+				}
+			}
+			return {}, false
+		}
+	} else if fs.shared_index_gen == 0 || fs.shared_index_start != shared_start || fs.shared_index_len != n {
+		if !_flow_shared_index_rebuild(fs, shared_start) {
+			for i := n - 1; i >= shared_start; i -= 1 {
+				if fs.shared_flows[i].flow_id == flow_id {
+					return fs.shared_flows[i], true
+				}
+			}
+			return {}, false
+		}
+	}
+
+	slots := fs.shared_index
+	mask := u32(len(slots)) - 1
+	gen := fs.shared_index_gen
+	slot := (u32(flow_id) * 2654435769) & mask
+	for {
+		s := slots[slot]
+		if s.gen != gen {
+			return {}, false
+		}
+		if s.flow_id == flow_id {
+			return fs.shared_flows[s.entry_idx], true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "package")
+_flow_shared_push :: proc(fs: ^Flow_State, shared_start: int, entry: Flow_Shared_Entry) {
+	idx := len(fs.shared_flows)
+	_, err := append(&fs.shared_flows, entry)
+	if err != nil {
+		return
+	}
+	if fs.shared_index_gen != 0 && fs.shared_index_start == shared_start && fs.shared_index_len == idx {
+		if (u64(fs.shared_index_count) + 1) * 10 <= u64(len(fs.shared_index)) * 7 {
+			_flow_shared_index_put_no_grow(fs.shared_index, fs.shared_index_gen, &fs.shared_index_count, entry.flow_id, u32(idx))
+			fs.shared_index_len = idx + 1
+		}
+	}
+}
+
+@(private = "package")
+_flow_shared_truncate :: #force_inline proc(fs: ^Flow_State, new_len: int) {
+	if len(fs.shared_flows) != new_len {
+		resize(&fs.shared_flows, new_len)
+		if fs.shared_index_len > new_len {
+			fs.shared_index_start = -1
+			fs.shared_index_len = 0
+		}
+	}
 }
 
 @(private = "package")
@@ -506,6 +722,14 @@ get_flow_type_of_member :: proc(
 	if declared_t == ct.TYPE_NONE || declared_t == ct.TYPE_ERROR {
 		return declared_t
 	}
+	// Pure non-reference callable object types (anonymous functions/methods with no extra
+	// properties) cannot be refined further by control-flow analysis.
+	if h := ct.store_header(&c.store, declared_t); h != nil && h.kind == .Object && .Reference not_in h.object_flags {
+		if obj := ct.store_object(&c.store, declared_t); obj != nil &&
+			len(ct.object_call_sigs(&c.store, obj)) > 0 && len(ct.object_props(&c.store, obj)) == 0 {
+			return declared_t
+		}
+	}
 	node_id := ast.expr_id(expr)
 	f := binder.get_file(c.pb, file_id)
 	if f == nil || node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.node_flow) {
@@ -776,9 +1000,7 @@ _run_flow_walk :: proc(
 ) -> ct.Type_Id {
 	fs := &c.flow_state
 	shared_start := len(fs.shared_flows)
-	defer if len(fs.shared_flows) != shared_start {
-		resize(&fs.shared_flows, shared_start)
-	}
+	defer _flow_shared_truncate(fs, shared_start)
 
 	h1, h2 := _flow_walk_base_hash(file_id, target, declared_t, declared_t, false)
 	w := _Flow_Walk{
@@ -815,9 +1037,7 @@ _run_evolving_array_walk :: proc(
 ) -> ct.Type_Id {
 	fs := &c.flow_state
 	shared_start := len(fs.shared_flows)
-	defer if len(fs.shared_flows) != shared_start {
-		resize(&fs.shared_flows, shared_start)
-	}
+	defer _flow_shared_truncate(fs, shared_start)
 
 	target := Flow_Target{
 		base_sym = sym_id,
@@ -867,8 +1087,13 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 	flow_id := start_flow
 	shared_flow := binder.FLOW_ID_NONE
 	memo_checkpoint := binder.FLOW_ID_NONE
-	can_consult_memo := !memo.disabled && len(fs.active_loops) == 0 && len(fs.reduce_labels) == 0 &&
-		len(c.resolution_stack) == 0 && fs.eval_depth == 0
+	// Read-only lookups into already-cached untainted `flow_memo` entries are safe during
+	// `fs.eval_depth > 0` whenever we are outside active loops, reduce labels, and type resolution.
+	// Stores remain strictly untainted-only (`fs.eval_depth == 0`, `len(fs.active_loops) == 0`,
+	// `len(fs.reduce_labels) == 0`, `len(c.resolution_stack) == 0`).
+	can_read_memo := !memo.disabled && len(fs.active_loops) == 0 && len(fs.reduce_labels) == 0 &&
+		len(c.resolution_stack) == 0
+	can_store_memo := can_read_memo && fs.eval_depth == 0
 
 	for {
 		if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
@@ -879,52 +1104,51 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 		flags := fn.flags
 		is_checkpoint := (.Shared in flags) || (.Branch_Label in flags) || (.Loop_Label in flags)
 
-		// 1. Cross-walk persistent `flowmemo` lookup at checkpoint nodes (only when untainted context).
-		if is_checkpoint && can_consult_memo {
+		// 1. Cross-walk persistent `flowmemo` lookup at checkpoint nodes.
+		if is_checkpoint && can_read_memo {
 			if cached_t, hit_ok := _flow_memo_lookup(memo, w.file_id, flow_id, w.target_h1, w.target_h2); hit_ok {
 				if shared_flow != binder.FLOW_ID_NONE && shared_flow != flow_id {
-					_, _ = append(&fs.shared_flows, Flow_Shared_Entry{
+					_flow_shared_push(fs, w.shared_start, Flow_Shared_Entry{
 						flow_id    = shared_flow,
 						type_id    = cached_t,
 						incomplete = false,
 					})
 				}
 				is_pure := _flow_memo_end(memo, frame)
-				if is_pure && memo_checkpoint != binder.FLOW_ID_NONE && memo_checkpoint != flow_id {
+				if is_pure && can_store_memo && memo_checkpoint != binder.FLOW_ID_NONE && memo_checkpoint != flow_id &&
+					len(fs.active_loops) == 0 && len(fs.reduce_labels) == 0 && len(c.resolution_stack) == 0 && fs.eval_depth == 0 {
 					_flow_memo_store(memo, w.file_id, memo_checkpoint, w.target_h1, w.target_h2, cached_t)
 				}
 				return Flow_Result{type_id = cached_t, incomplete = false}
 			}
-			if memo_checkpoint == binder.FLOW_ID_NONE {
+			if can_store_memo && memo_checkpoint == binder.FLOW_ID_NONE {
 				memo_checkpoint = flow_id
 			}
 		}
 
-		// 2. Intra-walk shared-node memoization (O(N) on diamond chains).
+		// 2. Intra-walk shared-node memoization (linear <= 16, open-addressed index > 16).
 		if (.Shared in flags) && len(fs.reduce_labels) == 0 {
-			for i := len(fs.shared_flows) - 1; i >= w.shared_start; i -= 1 {
-				if fs.shared_flows[i].flow_id == flow_id {
-					hit := Flow_Result{
-						type_id    = fs.shared_flows[i].type_id,
-						incomplete = fs.shared_flows[i].incomplete,
-					}
-					if hit.incomplete {
-						_flow_memo_taint(memo, 0)
-					}
-					if shared_flow != binder.FLOW_ID_NONE && shared_flow != flow_id && !hit.incomplete {
-						_, _ = append(&fs.shared_flows, Flow_Shared_Entry{
-							flow_id    = shared_flow,
-							type_id    = hit.type_id,
-							incomplete = hit.incomplete,
-						})
-					}
-					is_pure := _flow_memo_end(memo, frame)
-					if is_pure && !hit.incomplete && !w.bailed && memo_checkpoint != binder.FLOW_ID_NONE &&
-						len(fs.reduce_labels) == 0 && len(c.resolution_stack) == 0 && fs.eval_depth == 0 {
-						_flow_memo_store(memo, w.file_id, memo_checkpoint, w.target_h1, w.target_h2, hit.type_id)
-					}
-					return hit
+			if cached_shared, found_shared := _flow_shared_lookup(fs, w.shared_start, flow_id); found_shared {
+				hit := Flow_Result{
+					type_id    = cached_shared.type_id,
+					incomplete = cached_shared.incomplete,
 				}
+				if hit.incomplete {
+					_flow_memo_taint(memo, 0)
+				}
+				if shared_flow != binder.FLOW_ID_NONE && shared_flow != flow_id {
+					_flow_shared_push(fs, w.shared_start, Flow_Shared_Entry{
+						flow_id    = shared_flow,
+						type_id    = hit.type_id,
+						incomplete = hit.incomplete,
+					})
+				}
+				is_pure := _flow_memo_end(memo, frame)
+				if is_pure && can_store_memo && !hit.incomplete && !w.bailed && memo_checkpoint != binder.FLOW_ID_NONE &&
+					len(fs.active_loops) == 0 && len(fs.reduce_labels) == 0 && len(c.resolution_stack) == 0 && fs.eval_depth == 0 {
+					_flow_memo_store(memo, w.file_id, memo_checkpoint, w.target_h1, w.target_h2, hit.type_id)
+				}
+				return hit
 			}
 			if shared_flow == binder.FLOW_ID_NONE {
 				shared_flow = flow_id
@@ -1042,15 +1266,15 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 				_flow_memo_taint(memo, 0)
 			}
 			is_pure := _flow_memo_end(memo, frame)
-			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 && !res.incomplete && !w.bailed {
-				_, _ = append(&fs.shared_flows, Flow_Shared_Entry{
+			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 && !w.bailed {
+				_flow_shared_push(fs, w.shared_start, Flow_Shared_Entry{
 					flow_id    = shared_flow,
 					type_id    = res.type_id,
 					incomplete = res.incomplete,
 				})
 			}
-			if is_pure && !res.incomplete && !w.bailed && memo_checkpoint != binder.FLOW_ID_NONE &&
-				len(fs.reduce_labels) == 0 && len(c.resolution_stack) == 0 && fs.eval_depth == 0 {
+			if is_pure && can_store_memo && !res.incomplete && !w.bailed && memo_checkpoint != binder.FLOW_ID_NONE &&
+				len(fs.active_loops) == 0 && len(fs.reduce_labels) == 0 && len(c.resolution_stack) == 0 && fs.eval_depth == 0 {
 				_flow_memo_store(memo, w.file_id, memo_checkpoint, w.target_h1, w.target_h2, res.type_id)
 			}
 			return res
@@ -1100,21 +1324,189 @@ _can_flow_cross_closure :: proc(
 	if sym.value_declaration.file != file_id {
 		return is_const
 	}
-	// If non-const, require zero assignments/updates anywhere in this file.
-	if !is_const {
-		if (sym.flags & binder.SYMBOL_VARIABLE_MASK) == {} {
-			return false
-		}
-		if _is_symbol_mutated_in_file(c, file_id, sym_id) {
-			return false
-		}
-	}
 	// Only cross into enclosing flow if the symbol is NOT declared inside this closure.
 	f := binder.get_file(c.pb, file_id)
 	if f == nil {
 		return false
 	}
-	return !_node_is_descendant_of(f, sym.value_declaration.node, closure_node_id)
+	if _node_is_descendant_of(f, sym.value_declaration.node, closure_node_id) {
+		return false
+	}
+	// If non-const, allow crossing when never mutated in this file OR when every mutation
+	// strictly precedes `closure_node_id` in the same function container (and outside any
+	// loop enclosing `closure_node_id` without enclosing `sym`'s declaration — matching tsgo).
+	if !is_const {
+		if (sym.flags & binder.SYMBOL_VARIABLE_MASK) == {} {
+			return false
+		}
+		if _is_symbol_mutated_in_file(c, file_id, sym_id) {
+			return _is_symbol_safe_after_last_assignment(c, file_id, f, closure_node_id, sym_id, sym)
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_is_formal_param_decl :: proc "contextless" (f: ^binder.File_Bind_Result, node_id: syntax.Node_Id) -> bool {
+	cur := node_id
+	for _ in 0 ..< 16 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return false
+		}
+		#partial switch _ in f.nodes[cur] {
+		case ^ast.Formal_Parameter, ^ast.Formal_Parameter_Rest:
+			return true
+		case ^ast.Variable_Declaration, ^ast.Function_Node, ^ast.Arrow_Function_Expr, ^ast.Block_Stmt, ^ast.Program:
+			return false
+		}
+		if int(cur) >= len(f.parents) {
+			return false
+		}
+		cur = f.parents[cur]
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_flow_node_mutates_sym :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	node_id: syntax.Node_Id,
+	sym_id: binder.Symbol_Id,
+	decl_node: syntax.Node_Id,
+) -> bool {
+	if node_id == syntax.NODE_ID_NONE || node_id == decl_node || int(node_id) >= len(f.nodes) {
+		return false
+	}
+	#partial switch n in f.nodes[node_id] {
+	case ^ast.Ident_Ref:
+		if n != nil {
+			if atom, ok := lookup_pb_atom(c, n.name); ok {
+				sid := binder.resolve_name(c.pb, file_id, n.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+				return sid != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, sid) == sym_id
+			}
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if n != nil {
+			if ir, ok := ast.expr_without_parens(n.expression).(^ast.Ident_Ref); ok && ir != nil {
+				if atom, ok2 := lookup_pb_atom(c, ir.name); ok2 {
+					sid := binder.resolve_name(c.pb, file_id, ir.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+					return sid != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, sid) == sym_id
+				}
+			}
+		}
+	case ^ast.Update_Expr:
+		if n != nil {
+			#partial switch t in n.argument {
+			case ^ast.Ident_Ref:
+				if t != nil {
+					if atom, ok := lookup_pb_atom(c, t.name); ok {
+						sid := binder.resolve_name(c.pb, file_id, t.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+						return sid != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, sid) == sym_id
+					}
+				}
+			case ^ast.Ts_Non_Null_Expr:
+				if t != nil {
+					if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok && ir != nil {
+						if atom, ok2 := lookup_pb_atom(c, ir.name); ok2 {
+							sid := binder.resolve_name(c.pb, file_id, ir.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+							return sid != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, sid) == sym_id
+						}
+					}
+				}
+			}
+		}
+	case ^ast.Variable_Declarator:
+		if n != nil {
+			ds := _node_symbol(c, file_id, n.id)
+			return ds != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, ds) == sym_id
+		}
+	case ^ast.Binding_Ident:
+		if n != nil {
+			bs := _node_symbol(c, file_id, n.id)
+			return bs != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, bs) == sym_id
+		}
+	}
+	return false
+}
+
+// Sound effectively-const closure narrowing for deferred single-assignment `let` bindings
+// (`let storage: S | undefined; try { storage = getStorage(); } catch { return; }`) and
+// single-default-normalized formal parameters (`if (!x) x = fallback;`):
+// a closure at `closure_node_id` inherits narrowed enclosing flow when the binding has
+// no initializer (or is a parameter) and its sole mutation in the file occurs strictly
+// before `closure_node_id`, in the same function container as `sym`'s declaration, and
+// not inside a loop enclosing `closure_node_id` that does not also enclose `sym`'s
+// declaration.
+@(private = "file", require_results)
+_is_symbol_safe_after_last_assignment :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	closure_node_id: syntax.Node_Id,
+	sym_id: binder.Symbol_Id,
+	sym: ^binder.Check_Symbol,
+) -> bool {
+	if closure_node_id == syntax.NODE_ID_NONE || int(closure_node_id) >= len(f.nodes) {
+		return false
+	}
+	decl_node := sym.value_declaration.node
+	if decl_node == syntax.NODE_ID_NONE || int(decl_node) >= len(f.nodes) {
+		return false
+	}
+	is_deferred_let := false
+	if .Block_Scoped_Variable in sym.flags {
+		if vd, is_vd := f.nodes[decl_node].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init == nil {
+			is_deferred_let = true
+		}
+	}
+	is_param := !is_deferred_let && _is_formal_param_decl(f, decl_node)
+	if !is_deferred_let && !is_param {
+		return false
+	}
+	closure_span := ast.node_span(f.nodes[closure_node_id])
+	decl_fn := _enclosing_flow_container(f, decl_node)
+
+	assign_count := 0
+	for fn in f.flow_nodes {
+		if .Assignment not_in fn.flags {
+			continue
+		}
+		if !_flow_node_mutates_sym(c, file_id, f, fn.node, sym_id, decl_node) {
+			continue
+		}
+		assign_count += 1
+		if assign_count > 1 {
+			return false
+		}
+		assign_span := ast.node_span(f.nodes[fn.node])
+		if assign_span.end > closure_span.start {
+			return false
+		}
+		if _enclosing_flow_container(f, fn.node) != decl_fn {
+			return false
+		}
+		// Reject if the assignment is inside a loop that encloses the closure without enclosing `decl_node`.
+		cur := fn.node
+		for _ in 0 ..< 128 {
+			if cur == syntax.NODE_ID_NONE || cur == decl_fn || int(cur) >= len(f.parents) {
+				break
+			}
+			par := f.parents[cur]
+			if par == syntax.NODE_ID_NONE || par == decl_fn || int(par) >= len(f.nodes) {
+				break
+			}
+			#partial switch _ in f.nodes[par] {
+			case ^ast.For_Stmt, ^ast.For_In_Stmt, ^ast.For_Of_Stmt, ^ast.While_Stmt, ^ast.Do_While_Stmt:
+				if !_node_is_descendant_of(f, decl_node, par) && _node_is_descendant_of(f, closure_node_id, par) {
+					return false
+				}
+			}
+			cur = par
+		}
+	}
+	return assign_count == 1
 }
 
 @(private = "file", require_results)
@@ -1285,12 +1677,11 @@ _get_type_at_loop_label :: proc(
 	pass_shared_start := len(fs.shared_flows)
 	for _ in 0 ..< MAX_LOOP_FIXED_POINT_PASS {
 		changed := false
-		if len(fs.shared_flows) != pass_shared_start {
-			resize(&fs.shared_flows, pass_shared_start)
-		}
+		_flow_shared_truncate(fs, pass_shared_start)
 		for edge in edges[1:] {
 			back_res := _get_type_at_flow_node(w, edge)
 			if w.bailed {
+				_flow_shared_truncate(fs, pass_shared_start)
 				return Flow_Result{type_id = w.declared_type}
 			}
 			if back_res.type_id == ct.TYPE_SILENT_NEVER || back_res.type_id == ct.TYPE_NEVER {
@@ -1306,10 +1697,8 @@ _get_type_at_loop_label :: proc(
 				accum = next_accum
 				fs.active_loops[loop_idx].type_id = accum
 				changed = true
+				_flow_shared_truncate(fs, pass_shared_start)
 				if !w.is_evolving && accum == w.declared_type && w.declared_type == w.initial_type {
-					if len(fs.shared_flows) != pass_shared_start {
-						resize(&fs.shared_flows, pass_shared_start)
-					}
 					return Flow_Result{type_id = accum, incomplete = entry_res.incomplete}
 				}
 			}
@@ -1318,9 +1707,7 @@ _get_type_at_loop_label :: proc(
 			break
 		}
 	}
-	if len(fs.shared_flows) != pass_shared_start {
-		resize(&fs.shared_flows, pass_shared_start)
-	}
+	_flow_shared_truncate(fs, pass_shared_start)
 	return Flow_Result{type_id = accum, incomplete = entry_res.incomplete}
 }
 
@@ -2680,10 +3067,11 @@ _narrow_by_in :: proc(
 	if assume_true {
 		rec_obj, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 		if err == nil {
-			_ = ct.object_add_prop(ct.store_object(&c.store, rec_obj), ct.Prop_Info{
+			p := [1]ct.Prop_Info{{
 				name    = prop_atom,
 				type_id = ct.TYPE_UNKNOWN,
-			}, c.store.alloc)
+			}}
+			_ = ct.object_freeze_members(&c.store, rec_obj, p[:])
 			if t == ct.TYPE_UNKNOWN {
 				return rec_obj
 			}
@@ -2716,7 +3104,11 @@ _some_constituent_has_in_prop :: proc(
 	t: ct.Type_Id,
 	prop_atom: str.Atom,
 	key_t: ct.Type_Id,
+	depth: int = 0,
 ) -> bool {
+	if depth >= 4 {
+		return false
+	}
 	if ct.store_kind(&c.store, t) == .Union {
 		u := ct.store_union(&c.store, t)
 		if u == nil {
@@ -2728,13 +3120,13 @@ _some_constituent_has_in_prop :: proc(
 			delete(snap, c.heap_alloc)
 		}
 		for m in snap {
-			if _constituent_has_in_prop_declared(c, m, prop_atom, key_t) {
+			if _constituent_has_in_prop_declared(c, m, prop_atom, key_t, depth) {
 				return true
 			}
 		}
 		return false
 	}
-	return _constituent_has_in_prop_declared(c, t, prop_atom, key_t)
+	return _constituent_has_in_prop_declared(c, t, prop_atom, key_t, depth)
 }
 
 @(private = "file", require_results)
@@ -2743,9 +3135,20 @@ _constituent_has_in_prop_declared :: proc(
 	m: ct.Type_Id,
 	prop_atom: str.Atom,
 	key_t: ct.Type_Id,
+	depth: int = 0,
 ) -> bool {
+	if depth >= 4 {
+		return false
+	}
 	mf := ct.store_flags(&c.store, m)
 	if (mf & (ct.TYPE_FLAGS_NULLABLE | ct.TYPE_FLAGS_PRIMITIVE | {.Never, .Unknown, .Non_Primitive})) != {} {
+		return false
+	}
+	mk := ct.store_kind(&c.store, m)
+	if mk == .Type_Parameter || mk == .Substitution {
+		if con := get_base_constraint_type(c, m); con != ct.TYPE_NONE && con != m && con != ct.TYPE_UNKNOWN {
+			return _some_constituent_has_in_prop(c, con, prop_atom, key_t, depth + 1)
+		}
 		return false
 	}
 	if _, ok := get_property_of_type(c, m, prop_atom); ok {
@@ -2758,12 +3161,53 @@ _constituent_has_in_prop_declared :: proc(
 }
 
 @(private = "file", require_results)
+_narrow_in_single_constituent :: proc(
+	c: ^Checker,
+	m: ct.Type_Id,
+	prop_atom: str.Atom,
+	key_t: ct.Type_Id,
+	assume_true: bool,
+	depth: int = 0,
+) -> ct.Type_Id {
+	if depth >= 4 {
+		return m
+	}
+	mk := ct.store_kind(&c.store, m)
+	if mk == .Type_Parameter || mk == .Substitution {
+		base_tp := m
+		if mk == .Substitution {
+			if sub := ct.store_substitution(&c.store, m); sub != nil {
+				base_tp = sub.base_type
+			}
+		}
+		if con := get_base_constraint_type(c, m); con != ct.TYPE_NONE && con != m && con != ct.TYPE_UNKNOWN {
+			if _some_constituent_has_in_prop(c, con, prop_atom, key_t, depth + 1) {
+				narrowed_con := _filter_constituents_by_in(c, con, prop_atom, key_t, assume_true, depth + 1)
+				if narrowed_con == ct.TYPE_NEVER {
+					return ct.TYPE_NEVER
+				}
+				if narrowed_con != con {
+					sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_con, false)
+					return sub_t
+				}
+				return m
+			}
+		}
+	}
+	if _is_in_presence_possible(c, m, prop_atom, key_t, assume_true) {
+		return m
+	}
+	return ct.TYPE_NEVER
+}
+
+@(private = "file", require_results)
 _filter_constituents_by_in :: proc(
 	c: ^Checker,
 	t: ct.Type_Id,
 	prop_atom: str.Atom,
 	key_t: ct.Type_Id,
 	assume_true: bool,
+	depth: int = 0,
 ) -> ct.Type_Id {
 	if ct.store_kind(&c.store, t) == .Union {
 		u := ct.store_union(&c.store, t)
@@ -2782,18 +3226,16 @@ _filter_constituents_by_in :: proc(
 		}
 		kept_len := 0
 		for m in snap {
-			if _is_in_presence_possible(c, m, prop_atom, key_t, assume_true) && kept_len < len(kept_buf) {
-				kept_buf[kept_len] = m
+			nm := _narrow_in_single_constituent(c, m, prop_atom, key_t, assume_true, depth)
+			if nm != ct.TYPE_NEVER && kept_len < len(kept_buf) {
+				kept_buf[kept_len] = nm
 				kept_len += 1
 			}
 		}
 		res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 		return res
 	}
-	if _is_in_presence_possible(c, t, prop_atom, key_t, assume_true) {
-		return t
-	}
-	return ct.TYPE_NEVER
+	return _narrow_in_single_constituent(c, t, prop_atom, key_t, assume_true, depth)
 }
 
 @(private = "file", require_results)
@@ -2850,10 +3292,7 @@ _narrow_by_private_in :: proc(
 		}
 		return _get_narrowed_type(c, t, brand_t, false, true)
 	}
-	b, _ := strings.builder_make(0, len(e.left.name) + 1, arena.allocator(&c.arena))
-	strings.write_byte(&b, '#')
-	strings.write_string(&b, e.left.name)
-	priv_atom := intern_str(c, strings.to_string(b))
+	priv_atom := _intern_private_name(c, e.left.name)
 	return _filter_constituents_by_in(c, t, priv_atom, ct.TYPE_STRING, assume_true)
 }
 
@@ -2992,19 +3431,22 @@ _get_instance_type_of_ctor :: proc(c: ^Checker, ctor_t: ct.Type_Id) -> ct.Type_I
 						if ct.store_kind(&c.store, ret_t) == .Object {
 							rh := ct.store_header(&c.store, ret_t)
 							if rh != nil && (.Class in rh.object_flags) && (.Reference not_in rh.object_flags) {
-								if ro := ct.store_object(&c.store, ret_t); ro != nil && len(ro.type_params) > 0 {
-									if len(ro.type_params) == len(any_args) {
-										ret_t, _ = ct.make_type_reference(&c.store, ret_t, any_args)
-										wrapped_class = true
-									} else {
-										inst_args, ia_err := make([]ct.Type_Id, len(ro.type_params), c.heap_alloc)
-										if ia_err == nil {
-											defer delete(inst_args, c.heap_alloc)
-											for tp, i in ro.type_params {
-												inst_args[i] = instantiate_type(c, tp, mapper)
-											}
-											ret_t, _ = ct.make_type_reference(&c.store, ret_t, inst_args)
+								if ro := ct.store_object(&c.store, ret_t); ro != nil {
+									ro_tparams := ct.object_type_params(&c.store, ro)
+									if len(ro_tparams) > 0 {
+										if len(ro_tparams) == len(any_args) {
+											ret_t, _ = ct.make_type_reference(&c.store, ret_t, any_args)
 											wrapped_class = true
+										} else {
+											inst_args, ia_err := make([]ct.Type_Id, len(ro_tparams), c.heap_alloc)
+											if ia_err == nil {
+												defer delete(inst_args, c.heap_alloc)
+												for tp, i in ro_tparams {
+													inst_args[i] = instantiate_type(c, tp, mapper)
+												}
+												ret_t, _ = ct.make_type_reference(&c.store, ret_t, inst_args)
+												wrapped_class = true
+											}
 										}
 									}
 								}
@@ -4104,7 +4546,7 @@ _is_empty_anonymous_object :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
 	if obj == nil {
 		return false
 	}
-	return len(obj.props) == 0 && len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0 && len(obj.index_infos) == 0
+	return len(ct.object_props(&c.store, obj)) == 0 && len(ct.object_call_sigs(&c.store, obj)) == 0 && len(ct.object_construct_sigs(&c.store, obj)) == 0 && len(ct.object_index_infos(&c.store, obj)) == 0
 }
 
 @(private = "file", require_results)
@@ -4122,7 +4564,7 @@ _is_function_object_type :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
 	if obj == nil {
 		return false
 	}
-	return len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0
+	return len(ct.object_call_sigs(&c.store, obj)) > 0 || len(ct.object_construct_sigs(&c.store, obj)) > 0
 }
 
 @(private = "file", require_results)
@@ -4327,6 +4769,27 @@ _check_definite_assignment :: proc(
 	// Only enforce DA within the same function/module container (closures can execute after assignment).
 	if _enclosing_flow_container(f, ref_node_id) != _enclosing_flow_container(f, vd.id) {
 		return
+	}
+	// `ident!` (definite-assignment / non-null assertion) suppresses `used_before_assigned`
+	// (matching tsgo, e.g. `let resolve; new Promise(r => { resolve = r }); return resolve!;`).
+	if int(ref_node_id) < len(f.parents) {
+		cur := f.parents[ref_node_id]
+		for _ in 0 ..< 16 {
+			if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+				break
+			}
+			#partial switch _ in f.nodes[cur] {
+			case ^ast.Paren_Expr:
+				if int(cur) >= len(f.parents) {
+					break
+				}
+				cur = f.parents[cur]
+				continue
+			case ^ast.Ts_Non_Null_Expr:
+				return
+			}
+			break
+		}
 	}
 
 	if !is_symbol_definitely_assigned(c, file_id, flow_id, sym_id) && is_flow_reachable(c, file_id, flow_id) {
@@ -4664,10 +5127,7 @@ _class_prop_key_atom :: proc(
 	computed: bool,
 ) -> (str.Atom, bool) {
 	if pi, is_priv := key.(^ast.Private_Ident); is_priv && pi != nil {
-		b, _ := strings.builder_make(0, len(pi.name) + 1, arena.allocator(&c.arena))
-		strings.write_byte(&b, '#')
-		strings.write_string(&b, pi.name)
-		return intern_str(c, strings.to_string(b)), true
+		return _intern_private_name(c, pi.name), true
 	}
 	return _property_key_atom(c, file_id, key, computed)
 }
@@ -4791,6 +5251,25 @@ _stmt_contains_unlabeled_break :: proc(stmt: ast.Stmt) -> bool {
 // =============================================================================
 
 @(private = "file", require_results)
+_intern_private_name :: proc(c: ^Checker, name: string) -> str.Atom {
+	buf: [256]u8 = ---
+	if len(name) + 1 <= len(buf) {
+		buf[0] = '#'
+		copy(buf[1:], name)
+		return intern_str(c, string(buf[:len(name) + 1]))
+	}
+	heap_buf, err := make([]u8, len(name) + 1, c.heap_alloc)
+	if err != nil {
+		c.oom = true
+		return str.ATOM_NONE
+	}
+	defer delete(heap_buf, c.heap_alloc)
+	heap_buf[0] = '#'
+	copy(heap_buf[1:], name)
+	return intern_str(c, string(heap_buf))
+}
+
+@(private = "file", require_results)
 _extract_flow_target :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -4799,6 +5278,54 @@ _extract_flow_target :: proc(
 	if expr == nil {
 		return {}
 	}
+	// Fast reject expression kinds that can never produce a Flow_Target without touching target_cache.
+	#partial switch _ in expr {
+	case ^ast.Ident_Ref, ^ast.This_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr,
+	     ^ast.Private_Field_Expr, ^ast.Paren_Expr, ^ast.Ts_Non_Null_Expr, ^ast.Chain_Expr:
+	case:
+		return {}
+	}
+	node_id := ast.expr_id(expr)
+	fs := &c.flow_state
+	slot: u32
+	nid_p1: u32
+	if node_id != syntax.NODE_ID_NONE {
+		nid_p1 = u32(node_id) + 1
+		slot = u32(_mix64((u64(file_id) << 32) | u64(node_id)) >> 32) & (FLOW_TARGET_CACHE_SLOTS - 1)
+		if len(fs.target_cache) > 0 {
+			entry := &fs.target_cache[slot]
+			if entry.node_id_plus1 == nid_p1 && entry.file_id == file_id {
+				return entry.target
+			}
+		}
+	}
+
+	res := _extract_flow_target_uncached(c, file_id, expr)
+
+	if node_id != syntax.NODE_ID_NONE {
+		if len(fs.target_cache) == 0 && fs.allocator.procedure != nil {
+			cache, err := make([]Flow_Target_Cache_Entry, FLOW_TARGET_CACHE_SLOTS, fs.allocator)
+			if err == nil {
+				fs.target_cache = cache
+			}
+		}
+		if len(fs.target_cache) > 0 {
+			fs.target_cache[slot] = Flow_Target_Cache_Entry{
+				file_id       = file_id,
+				node_id_plus1 = nid_p1,
+				target        = res,
+			}
+		}
+	}
+	return res
+}
+
+@(private = "file", require_results)
+_extract_flow_target_uncached :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+) -> Flow_Target {
 	#partial switch e in expr {
 	case ^ast.Paren_Expr:
 		return _extract_flow_target(c, file_id, e.expression) if e != nil else {}
@@ -4856,10 +5383,7 @@ _extract_flow_target :: proc(
 		if !base.valid || int(base.prop_len) >= MAX_FLOW_PROP_CHAIN {
 			return {}
 		}
-		b, _ := strings.builder_make(0, len(e.field.name) + 1, arena.allocator(&c.arena))
-		strings.write_byte(&b, '#')
-		strings.write_string(&b, e.field.name)
-		base.prop_chain[base.prop_len] = intern_str(c, strings.to_string(b))
+		base.prop_chain[base.prop_len] = _intern_private_name(c, e.field.name)
 		base.prop_len += 1
 		return base
 	case ^ast.Computed_Member_Expr:
@@ -4915,8 +5439,8 @@ _is_const_or_unmutated_param_sym :: proc(
 		return true
 	}
 	is_param := false
-	if len(sym.declarations) > 0 {
-		ref := sym.declarations[0]
+	if binder.symbol_has_decls(sym) {
+		ref := sym.first_decl
 		if df := binder.get_file(c.pb, ref.file); df != nil && int(ref.node) < len(df.nodes) {
 			if _, ok := df.nodes[ref.node].(^ast.Formal_Parameter); ok {
 				is_param = true
@@ -5541,6 +6065,12 @@ _is_symbol_mutated_in_file :: proc(
 		return true
 	}
 	canon := binder.get_canonical_symbol(c.pb, sym_id)
+	// O(1) fast-exit for non-assignable / immutable declarations (avoids scanning file flow nodes).
+	if sym := binder.get_symbol(c.pb, canon); sym != nil {
+		if (sym.flags & {.Function, .Class, .Regular_Enum, .Const_Enum, .Value_Module, .Namespace_Module, .Alias, .Const_Variable}) != {} {
+			return false
+		}
+	}
 	fs := &c.flow_state
 	if len(fs.mutated_by_file) == 0 && len(c.pb.files) > 0 {
 		arr, err := make([]File_Mutated_Symbols, len(c.pb.files), arena.allocator(&c.arena))
@@ -6368,9 +6898,6 @@ infer_type_predicate_from_expr :: proc(
 			continue
 		}
 		canon_sym := binder.get_canonical_symbol(c.pb, p.symbol)
-		if _is_symbol_mutated_in_file(c, file_id, canon_sym) {
-			continue
-		}
 
 		w := _Flow_Walk{
 			c             = c,
@@ -6393,6 +6920,12 @@ infer_type_predicate_from_expr :: proc(
 
 		// Must be strictly narrower than the parameter's declared type.
 		if is_type_assignable_to(c, param_t, narrowed_true) {
+			continue
+		}
+
+		// Check parameter mutation AFTER narrowing succeeds so plain non-narrowing arrows
+		// (e.g. `score => score < 0`) never trigger `_compute_file_mutated_symbols`.
+		if _is_symbol_mutated_in_file(c, file_id, canon_sym) {
 			continue
 		}
 

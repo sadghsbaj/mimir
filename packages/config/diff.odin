@@ -1144,6 +1144,8 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 			return "false", true
 		case "browser":
 			return `""`, true
+		case "chrome_args":
+			return "[]", true
 		case "headless":
 			return "true", true
 		case "no_sandbox":

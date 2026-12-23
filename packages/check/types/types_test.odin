@@ -12,6 +12,8 @@ import binder "mimir_check:binder"
 test_layout_intrinsics_and_ternary :: proc(t: ^testing.T) {
 	// Pin hot struct sizes.
 	testing.expect_value(t, size_of(Type_Header), 24)
+	testing.expect_value(t, size_of(Object_Type_Data), 44)
+	testing.expect_value(t, align_of(Object_Type_Data), 4)
 	testing.expect_value(t, size_of(Type_Id), 4)
 	testing.expect_value(t, size_of(Sig_Id), 4)
 	testing.expect_value(t, size_of(Mapper_Id), 4)
@@ -37,11 +39,11 @@ test_layout_intrinsics_and_ternary :: proc(t: ^testing.T) {
 
 	// Verify reserved intrinsic singleton headers.
 	s: Type_Store
-	err := store_init(&s, context.allocator)
+	err := store_init(&s, context.allocator, context.allocator)
 	testing.expect_value(t, err, nil)
 	defer store_destroy(&s)
 
-	testing.expect_value(t, len(s.headers), int(TYPE_FIRST_DYNAMIC))
+	testing.expect_value(t, store_type_count(&s), int(TYPE_FIRST_DYNAMIC))
 	testing.expect_value(t, store_flags(&s, TYPE_ANY), Type_Flags{.Any})
 	testing.expect_value(t, store_flags(&s, TYPE_ERROR), Type_Flags{.Any, .Error_Flag})
 	testing.expect_value(t, store_flags(&s, TYPE_UNKNOWN), Type_Flags{.Unknown})
@@ -70,7 +72,7 @@ test_literal_interning_and_widening :: proc(t: ^testing.T) {
 	defer str.interner_destroy(&it)
 
 	s: Type_Store
-	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	testing.expect_value(t, store_init(&s, context.allocator, context.allocator), nil)
 	defer store_destroy(&s)
 
 	atom_a, _ := str.interner_intern_slice(&it, "a")
@@ -161,7 +163,7 @@ test_union_canonicalization :: proc(t: ^testing.T) {
 	defer str.interner_destroy(&it)
 
 	s: Type_Store
-	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	testing.expect_value(t, store_init(&s, context.allocator, context.allocator), nil)
 	defer store_destroy(&s)
 
 	atom_a, _ := str.interner_intern_slice(&it, "a")
@@ -256,13 +258,14 @@ test_union_canonicalization :: proc(t: ^testing.T) {
 	testing.expect_value(t, uc.types[1], obj)
 	testing.expect_value(t, uc.types[2], cond)
 
-	// Fast 2-element cache hit check (`T | undefined`).
-	before_count := s.union2_cache.count
+	// Fast 2- and 3-element direct-mapped Union_Front_Cache hit check (`T | undefined`, `T | null | undefined`).
 	u_opt1, _ := make_union2(&s, obj, TYPE_UNDEFINED)
-	testing.expect(t, s.union2_cache.count == before_count + 1, "first pair union should populate union2_cache")
+	testing.expect(t, s.union_front_cache != nil, "first pair union should lazily allocate union_front_cache")
 	u_opt2, _ := make_union2(&s, TYPE_UNDEFINED, obj)
 	testing.expect_value(t, u_opt1, u_opt2)
-	testing.expect_value(t, s.union2_cache.count, before_count + 1)
+	u_tri1, _ := make_union(&s, []Type_Id{obj, TYPE_NULL, TYPE_UNDEFINED})
+	u_tri2, _ := make_union(&s, []Type_Id{TYPE_UNDEFINED, obj, TYPE_NULL})
+	testing.expect_value(t, u_tri1, u_tri2)
 
 	// Large union (> 32 elements) exercising heap spill + quicksort + deduplication + interning.
 	fwd: [50]Type_Id
@@ -291,7 +294,7 @@ test_intersection_canonicalization :: proc(t: ^testing.T) {
 	defer str.interner_destroy(&it)
 
 	s: Type_Store
-	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	testing.expect_value(t, store_init(&s, context.allocator, context.allocator), nil)
 	defer store_destroy(&s)
 
 	atom_a, _ := str.interner_intern_slice(&it, "a")
@@ -364,12 +367,11 @@ test_object_props_and_compound_interning :: proc(t: ^testing.T) {
 	defer str.interner_destroy(&it)
 
 	s: Type_Store
-	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	testing.expect_value(t, store_init(&s, context.allocator, context.allocator), nil)
 	defer store_destroy(&s)
 
 	// Test object property storage across linear (<= 8) and promoted hash (> 8) regimes.
 	obj_id, _ := make_object_type(&s, {.Object_Literal})
-	obj := store_object(&s, obj_id)
 
 	atoms: [50]str.Atom
 	for i in 0 ..< 50 {
@@ -381,33 +383,34 @@ test_object_props_and_compound_interning :: proc(t: ^testing.T) {
 		strings.builder_destroy(&b)
 		atoms[i] = atom
 
-		add_err := object_add_prop(obj, Prop_Info{
+		add_err := object_add_prop(&s, obj_id, Prop_Info{
 			name    = atom,
 			type_id = TYPE_NUMBER if i % 2 == 0 else TYPE_STRING,
-		}, s.alloc)
+		})
 		testing.expect_value(t, add_err, nil)
 
+		m := object_members(&s, store_object(&s, obj_id))
 		if i == 7 {
-			testing.expect_value(t, len(obj.prop_buckets), 0)
+			testing.expect_value(t, len(m.prop_buckets), 0)
 		}
 		if i == 8 {
-			testing.expect(t, len(obj.prop_buckets) > 0, "prop table should promote after > 8 properties")
+			testing.expect(t, len(m.prop_buckets) > 0, "prop table should promote after > 8 properties")
 		}
 	}
 
 	for i in 0 ..< 50 {
-		p, ok := object_find_prop(obj, atoms[i])
+		p, ok := object_find_prop(&s, store_object(&s, obj_id), atoms[i])
 		testing.expect(t, ok, "property must be found after hash promotion")
 		expected := TYPE_NUMBER if i % 2 == 0 else TYPE_STRING
 		testing.expect_value(t, p.type_id, expected)
 	}
 
 	// Overwrite an existing property.
-	testing.expect_value(t, object_add_prop(obj, Prop_Info{name = atoms[3], type_id = TYPE_BOOLEAN}, s.alloc), nil)
-	p3, ok3 := object_find_prop(obj, atoms[3])
+	testing.expect_value(t, object_add_prop(&s, obj_id, Prop_Info{name = atoms[3], type_id = TYPE_BOOLEAN}), nil)
+	p3, ok3 := object_find_prop(&s, store_object(&s, obj_id), atoms[3])
 	testing.expect(t, ok3, "overwritten property must be found")
 	testing.expect_value(t, p3.type_id, TYPE_BOOLEAN)
-	testing.expect_value(t, len(obj.props), 50)
+	testing.expect_value(t, len(object_props(&s, store_object(&s, obj_id))), 50)
 
 	// Tuple metadata & interning.
 	tup1, _ := make_tuple_type(
@@ -465,7 +468,7 @@ test_object_props_and_compound_interning :: proc(t: ^testing.T) {
 @(test)
 test_type_mappers :: proc(t: ^testing.T) {
 	s: Type_Store
-	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	testing.expect_value(t, store_init(&s, context.allocator, context.allocator), nil)
 	defer store_destroy(&s)
 
 	tp_t, _ := make_type_param(&s, binder.Symbol_Id(1))
@@ -592,7 +595,7 @@ test_printer_all_kinds_and_cycles :: proc(t: ^testing.T) {
 	defer str.interner_destroy(&it)
 
 	s: Type_Store
-	testing.expect_value(t, store_init(&s, context.allocator), nil)
+	testing.expect_value(t, store_init(&s, context.allocator, context.allocator), nil)
 	defer store_destroy(&s)
 
 	check_str :: proc(t: ^testing.T, s: ^Type_Store, it: ^str.Interner, id: Type_Id, expected: string, max_depth: int = 8) {
@@ -633,7 +636,7 @@ test_printer_all_kinds_and_cycles :: proc(t: ^testing.T) {
 		params      = []Param_Info{{name = atom_x, type_id = TYPE_NUMBER}},
 		return_type = TYPE_VOID,
 	})
-	_, _ = append(&store_object(&s, fn_obj).call_sigs, fn_sig_id)
+	_ = object_add_call_sig(&s, fn_obj, fn_sig_id)
 	check_str(t, &s, &it, fn_obj, "(x: number) => void")
 
 	atom_array, _ := str.interner_intern_slice(&it, "Array")
@@ -648,8 +651,8 @@ test_printer_all_kinds_and_cycles :: proc(t: ^testing.T) {
 	atom_id, _ := str.interner_intern_slice(&it, "id")
 	atom_opt, _ := str.interner_intern_slice(&it, "tag")
 	obj_lit, _ := make_object_type(&s, {.Object_Literal})
-	_ = object_add_prop(store_object(&s, obj_lit), Prop_Info{name = atom_id, type_id = TYPE_NUMBER, flags = {.Readonly}}, s.alloc)
-	_ = object_add_prop(store_object(&s, obj_lit), Prop_Info{name = atom_opt, type_id = TYPE_STRING, flags = {.Optional}}, s.alloc)
+	_ = object_add_prop(&s, obj_lit, Prop_Info{name = atom_id, type_id = TYPE_NUMBER, flags = {.Readonly}})
+	_ = object_add_prop(&s, obj_lit, Prop_Info{name = atom_opt, type_id = TYPE_STRING, flags = {.Optional}})
 	check_str(t, &s, &it, obj_lit, "{ readonly id: number; tag?: string }")
 
 	inter_fn_obj, _ := make_intersection2(&s, fn_obj, obj_lit)
@@ -716,14 +719,14 @@ test_printer_all_kinds_and_cycles :: proc(t: ^testing.T) {
 	// Self-referential recursive anonymous object: MUST terminate cleanly with `...`!
 	atom_next, _ := str.interner_intern_slice(&it, "next")
 	rec_obj, _ := make_object_type(&s, {.Anonymous})
-	_ = object_add_prop(store_object(&s, rec_obj), Prop_Info{name = atom_next, type_id = rec_obj}, s.alloc)
+	_ = object_add_prop(&s, rec_obj, Prop_Info{name = atom_next, type_id = rec_obj})
 	check_str(t, &s, &it, rec_obj, "{ next: ... }")
 
 	// Self-referential named interface: prints interface name cleanly!
 	atom_node, _ := str.interner_intern_slice(&it, "Node")
 	_ = store_register_symbol_name(&s, binder.Symbol_Id(301), atom_node)
 	rec_iface, _ := make_object_type(&s, {.Interface}, binder.Symbol_Id(301), atom_node)
-	_ = object_add_prop(store_object(&s, rec_iface), Prop_Info{name = atom_next, type_id = rec_iface}, s.alloc)
+	_ = object_add_prop(&s, rec_iface, Prop_Info{name = atom_next, type_id = rec_iface})
 	check_str(t, &s, &it, rec_iface, "Node")
 
 	// Huge union truncation (> 24 members).
@@ -753,7 +756,8 @@ test_zero_implicit_context_allocator :: proc(t: ^testing.T) {
 	testing.expect_value(t, str.interner_init(&it, {}, arena_alloc), nil)
 
 	s: Type_Store
-	testing.expect_value(t, store_init(&s, arena_alloc), nil)
+	testing.expect_value(t, store_init(&s, arena_alloc, arena_alloc), nil)
+	defer store_destroy(&s)
 
 	atom_foo, _ := str.interner_intern_slice(&it, "foo")
 	lit_foo, _ := make_string_literal(&s, atom_foo, "foo")
@@ -764,7 +768,7 @@ test_zero_implicit_context_allocator :: proc(t: ^testing.T) {
 
 	obj, _ := make_object_type(&s, {.Object_Literal})
 	for i in 0 ..< 12 {
-		_ = object_add_prop(store_object(&s, obj), Prop_Info{name = str.Atom(100 + i), type_id = non_null}, s.alloc)
+		_ = object_add_prop(&s, obj, Prop_Info{name = str.Atom(100 + i), type_id = non_null})
 	}
 	inter, _ := make_intersection2(&s, TYPE_STRING, obj)
 	tp, _ := make_type_param(&s, binder.Symbol_Id(1), atom_foo)
@@ -772,8 +776,11 @@ test_zero_implicit_context_allocator :: proc(t: ^testing.T) {
 	m2, _ := make_array_mapper(&s, []Type_Id{tp, TYPE_STRING}, []Type_Id{lit_num, TYPE_BOOLEAN})
 	_, _ = merge_mappers(&s, m1, m2)
 	_, _ = combine_mappers(&s, m1, m2)
-	_ = relation_cache_put(&s.relations.assignable, inter, TYPE_ANY, u8(Relation_Result.Succeeded))
-	_ = relation_cache_get(&s.relations.assignable, inter, TYPE_ANY)
+	rels: Relation_Caches
+	relation_caches_init(&rels, arena_alloc)
+	defer relation_caches_destroy(&rels)
+	_ = relation_cache_put(&rels.assignable, inter, TYPE_ANY, u8(Relation_Result.Succeeded))
+	_ = relation_cache_get(&rels.assignable, inter, TYPE_ANY)
 
 	printed := type_to_string(&s, &it, inter, arena_alloc)
 	testing.expect(t, len(printed) > 0, "printer must succeed under panic context.allocator")
@@ -787,7 +794,8 @@ test_union_complexity_cap_ts2590 :: proc(t: ^testing.T) {
 	arena_alloc := arena.allocator(&a)
 
 	s: Type_Store
-	testing.expect_value(t, store_init(&s, arena_alloc), nil)
+	testing.expect_value(t, store_init(&s, arena_alloc, context.allocator), nil)
+	defer store_destroy(&s)
 
 	// 1. Small/normal unions never trip the complexity cap.
 	small := [3]Type_Id{TYPE_STRING, TYPE_NUMBER, TYPE_BOOLEAN}
@@ -839,7 +847,8 @@ test_intersection_discriminant_reduction :: proc(t: ^testing.T) {
 	testing.expect_value(t, str.interner_init(&it, {}, arena_alloc), nil)
 
 	s: Type_Store
-	testing.expect_value(t, store_init(&s, arena_alloc), nil)
+	testing.expect_value(t, store_init(&s, arena_alloc, context.allocator), nil)
+	defer store_destroy(&s)
 
 	atom_kind, _ := str.interner_intern_slice(&it, "kind")
 	atom_a, _ := str.interner_intern_slice(&it, "a")
@@ -852,9 +861,9 @@ test_intersection_discriminant_reduction :: proc(t: ^testing.T) {
 
 	// 1. Conflicting required unit-type discriminants reduce to `TYPE_NEVER`.
 	obj_a, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_a), Prop_Info{name = atom_kind, type_id = lit_a}, s.alloc)
+	_ = object_add_prop(&s, obj_a, Prop_Info{name = atom_kind, type_id = lit_a})
 	obj_b, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_b), Prop_Info{name = atom_kind, type_id = lit_b}, s.alloc)
+	_ = object_add_prop(&s, obj_b, Prop_Info{name = atom_kind, type_id = lit_b})
 
 	conflict, err1 := make_intersection2(&s, obj_a, obj_b)
 	testing.expect_value(t, err1, nil)
@@ -863,9 +872,9 @@ test_intersection_discriminant_reduction :: proc(t: ^testing.T) {
 	// 2. Union of unit types (`'a' | 'b'`) disjoint from `'c'` reduces to `TYPE_NEVER`.
 	ab_union, _ := make_union2(&s, lit_a, lit_b)
 	obj_ab, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_ab), Prop_Info{name = atom_kind, type_id = ab_union}, s.alloc)
+	_ = object_add_prop(&s, obj_ab, Prop_Info{name = atom_kind, type_id = ab_union})
 	obj_c, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_c), Prop_Info{name = atom_kind, type_id = lit_c}, s.alloc)
+	_ = object_add_prop(&s, obj_c, Prop_Info{name = atom_kind, type_id = lit_c})
 
 	ab_vs_c, err2 := make_intersection2(&s, obj_ab, obj_c)
 	testing.expect_value(t, err2, nil)
@@ -878,9 +887,9 @@ test_intersection_discriminant_reduction :: proc(t: ^testing.T) {
 
 	// 4. Both optional (`{ kind?: 'a' } & { kind?: 'b' }`) is inhabited by `{}` -> NOT `TYPE_NEVER`.
 	opt_a, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, opt_a), Prop_Info{name = atom_kind, type_id = lit_a, flags = {.Optional}}, s.alloc)
+	_ = object_add_prop(&s, opt_a, Prop_Info{name = atom_kind, type_id = lit_a, flags = {.Optional}})
 	opt_b, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, opt_b), Prop_Info{name = atom_kind, type_id = lit_b, flags = {.Optional}}, s.alloc)
+	_ = object_add_prop(&s, opt_b, Prop_Info{name = atom_kind, type_id = lit_b, flags = {.Optional}})
 
 	opt_both, err4 := make_intersection2(&s, opt_a, opt_b)
 	testing.expect_value(t, err4, nil)
@@ -893,9 +902,9 @@ test_intersection_discriminant_reduction :: proc(t: ^testing.T) {
 
 	// 6. TS 3.9+ rule: non-unit `{ kind: string } & { kind: number }` does NOT reduce to `TYPE_NEVER`.
 	obj_str, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_str), Prop_Info{name = atom_kind, type_id = TYPE_STRING}, s.alloc)
+	_ = object_add_prop(&s, obj_str, Prop_Info{name = atom_kind, type_id = TYPE_STRING})
 	obj_num, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_num), Prop_Info{name = atom_kind, type_id = TYPE_NUMBER}, s.alloc)
+	_ = object_add_prop(&s, obj_num, Prop_Info{name = atom_kind, type_id = TYPE_NUMBER})
 
 	str_vs_num, err6 := make_intersection2(&s, obj_str, obj_num)
 	testing.expect_value(t, err6, nil)
@@ -909,21 +918,21 @@ test_intersection_discriminant_reduction :: proc(t: ^testing.T) {
 	lit_route, _ := make_string_literal(&s, atom_b, "Route")
 
 	obj_id_home, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_id_home), Prop_Info{name = atom_id, type_id = lit_home}, s.alloc)
+	_ = object_add_prop(&s, obj_id_home, Prop_Info{name = atom_id, type_id = lit_home})
 
 	obj_id_empty, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_id_empty), Prop_Info{name = atom_id, type_id = TYPE_EMPTY_OBJECT}, s.alloc)
+	_ = object_add_prop(&s, obj_id_empty, Prop_Info{name = atom_id, type_id = TYPE_EMPTY_OBJECT})
 
 	brand_obj, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, brand_obj), Prop_Info{name = atom_brand, type_id = lit_route, flags = {.Readonly}}, s.alloc)
+	_ = object_add_prop(&s, brand_obj, Prop_Info{name = atom_brand, type_id = lit_route, flags = {.Readonly}})
 	obj_id_brand, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_id_brand), Prop_Info{name = atom_id, type_id = brand_obj}, s.alloc)
+	_ = object_add_prop(&s, obj_id_brand, Prop_Info{name = atom_id, type_id = brand_obj})
 
 	obj_id_null, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_id_null), Prop_Info{name = atom_id, type_id = TYPE_NULL}, s.alloc)
+	_ = object_add_prop(&s, obj_id_null, Prop_Info{name = atom_id, type_id = TYPE_NULL})
 
 	obj_id_nonprim, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	_ = object_add_prop(store_object(&s, obj_id_nonprim), Prop_Info{name = atom_id, type_id = TYPE_NON_PRIMITIVE_OBJECT}, s.alloc)
+	_ = object_add_prop(&s, obj_id_nonprim, Prop_Info{name = atom_id, type_id = TYPE_NON_PRIMITIVE_OBJECT})
 
 	home_vs_empty, err7 := make_intersection2(&s, obj_id_home, obj_id_empty)
 	testing.expect_value(t, err7, nil)
@@ -940,4 +949,259 @@ test_intersection_discriminant_reduction :: proc(t: ^testing.T) {
 	home_vs_nonprim, err10 := make_intersection2(&s, obj_id_home, obj_id_nonprim)
 	testing.expect_value(t, err10, nil)
 	testing.expect_value(t, home_vs_nonprim, TYPE_NEVER)
+}
+
+@(test)
+test_inline_singleton_type_list_pointer_stability :: proc(t: ^testing.T) {
+	// Exercise BOTH tracking allocator (arena_supports_free == true) and real bump arena (false).
+	for use_bump in ([2]bool{false, true}) {
+		a: arena.Arena
+		if use_bump {
+			testing.expect_value(t, arena.init(&a), nil)
+		}
+		defer if use_bump {
+			arena.destroy(&a)
+		}
+		a_alloc := arena.allocator(&a) if use_bump else context.allocator
+
+		s: Type_Store
+		testing.expect_value(t, store_init(&s, a_alloc, context.allocator), nil)
+		defer store_destroy(&s)
+
+		// Empty list -> TYPE_LIST_NONE.
+		empty_id, empty_err := intern_type_list(&s, nil)
+		testing.expect_value(t, empty_err, nil)
+		testing.expect_value(t, empty_id, TYPE_LIST_NONE)
+		testing.expect_value(t, store_type_list_len(&s, empty_id), 0)
+		testing.expect_value(t, store_type_list_at(&s, empty_id, 0), TYPE_NONE)
+
+		// Inline 1-element list sets bit 31 and bypasses short_table completely.
+		id_none, e0 := intern_type_list(&s, []Type_Id{TYPE_NONE})
+		id_str, e1 := intern_type_list(&s, []Type_Id{TYPE_STRING})
+		id_str2, e2 := intern_type_list(&s, []Type_Id{TYPE_STRING})
+		testing.expect_value(t, e0, nil)
+		testing.expect_value(t, e1, nil)
+		testing.expect_value(t, e2, nil)
+		testing.expect(t, id_none != TYPE_LIST_NONE, "[TYPE_NONE] must be distinct from TYPE_LIST_NONE")
+		testing.expect(t, (u32(id_none) & TYPE_LIST_INLINE_BIT) != 0, "1-elem list must set TYPE_LIST_INLINE_BIT")
+		testing.expect(t, (u32(id_str) & TYPE_LIST_INLINE_BIT) != 0, "1-elem list must set TYPE_LIST_INLINE_BIT")
+		testing.expect_value(t, id_str, id_str2)
+		testing.expect_value(t, s.type_lists.short_count, u32(0))
+
+		// Hold raw pointer to the first singleton slice BEFORE growing across > 4 slabs (4,500+ types)!
+		s_str_before := store_type_list(&s, id_str)
+		testing.expect_value(t, len(s_str_before), 1)
+		testing.expect_value(t, s_str_before[0], TYPE_STRING)
+		ptr_before := raw_data(s_str_before)
+
+		// Allocate 4,500 dynamic literal types and intern 1-element lists spanning slabs 0..4.
+		ids, ids_err := make([]Type_List_Id, 4500, context.allocator)
+		testing.expect_value(t, ids_err, nil)
+		defer delete(ids, context.allocator)
+		lits, lits_err := make([]Type_Id, 4500, context.allocator)
+		testing.expect_value(t, lits_err, nil)
+		defer delete(lits, context.allocator)
+
+		for i in 0 ..< 4500 {
+			lit, l_err := make_number_literal(&s, f64(i))
+			testing.expect_value(t, l_err, nil)
+			lits[i] = lit
+			lid, i_err := intern_type_list(&s, []Type_Id{lit})
+			testing.expect_value(t, i_err, nil)
+			testing.expect(t, (u32(lid) & TYPE_LIST_INLINE_BIT) != 0, "dynamic 1-elem list must be inline")
+			ids[i] = lid
+		}
+		testing.expect(t, len(s.type_lists.singleton_slabs) >= 5, "should span >= 5 1024-entry slabs")
+		testing.expect_value(t, s.type_lists.short_count, u32(0))
+
+		// Original slice pointer MUST remain 100% stable and readable after multi-slab growth!
+		s_str_after := store_type_list(&s, id_str)
+		testing.expect_value(t, raw_data(s_str_after), ptr_before)
+		testing.expect_value(t, s_str_before[0], TYPE_STRING)
+
+		// Verify store_type_list, store_type_list_len, and store_type_list_at across slab boundaries.
+		for idx in ([5]int{0, 1000, 1023, 1024, 4499}) {
+			sl := store_type_list(&s, ids[idx])
+			testing.expect_value(t, len(sl), 1)
+			testing.expect_value(t, sl[0], lits[idx])
+			testing.expect_value(t, store_type_list_len(&s, ids[idx]), 1)
+			testing.expect_value(t, store_type_list_at(&s, ids[idx], 0), lits[idx])
+			testing.expect_value(t, store_type_list_at(&s, ids[idx], 1), TYPE_NONE)
+			testing.expect_value(t, store_type_list_at(&s, ids[idx], -1), TYPE_NONE)
+		}
+
+		// Verify multi-element lists (len 2, 3, 4) still dedup cleanly and never collide with inline IDs.
+		l2, e_l2 := intern_type_list(&s, []Type_Id{TYPE_STRING, TYPE_NONE})
+		l4, e_l4 := intern_type_list(&s, []Type_Id{TYPE_STRING, TYPE_NUMBER, TYPE_BOOLEAN, TYPE_BIGINT})
+		testing.expect_value(t, e_l2, nil)
+		testing.expect_value(t, e_l4, nil)
+		testing.expect(t, l2 != id_str, "[string, TYPE_NONE] must not collide with inline [string]")
+		testing.expect(t, (u32(l2) & TYPE_LIST_INLINE_BIT) == 0, "2-elem list must not set inline bit")
+		testing.expect_value(t, store_type_list_len(&s, l2), 2)
+		testing.expect_value(t, store_type_list_at(&s, l2, 1), TYPE_NONE)
+		testing.expect_value(t, store_type_list_len(&s, l4), 4)
+		testing.expect_value(t, store_type_list_at(&s, l4, 3), TYPE_BIGINT)
+		testing.expect_value(t, store_type_list_at(&s, l4, 4), TYPE_NONE)
+	}
+}
+
+@(test)
+test_paged_pool_pointer_stability_and_uaf_torture :: proc(t: ^testing.T) {
+	// 1. Direct Paged_Pool stress test across many chunk boundaries (SHIFT = 6 => 64 elements/chunk).
+	{
+		Pool_Item :: struct {
+			idx:   u32,
+			tag:   u64,
+			extra: [3]u32,
+		}
+		p: Paged_Pool(Pool_Item, 6)
+		paged_pool_init(&p, context.allocator)
+		defer paged_pool_destroy(&p)
+
+		// Empty sparse pool allocates 0 bytes!
+		testing.expect_value(t, paged_pool_len(&p), 0)
+		testing.expect_value(t, paged_pool_bytes(&p), uint(0))
+
+		const_count :: 5120 // 80 chunks!
+		ptrs, p_err := make([]^Pool_Item, const_count, context.allocator)
+		testing.expect_value(t, p_err, nil)
+		defer delete(ptrs, context.allocator)
+
+		for i in 0 ..< const_count {
+			idx, err := paged_pool_append(&p, Pool_Item{
+				idx   = u32(i),
+				tag   = u64(i) * 0x9E37_79B9_7F4A_7C15,
+				extra = {u32(i + 1), u32(i + 2), u32(i + 3)},
+			})
+			testing.expect_value(t, err, nil)
+			testing.expect_value(t, idx, i)
+			ptrs[i] = paged_pool_get(&p, i)
+		}
+
+		testing.expect_value(t, paged_pool_len(&p), const_count)
+		testing.expect_value(t, int(p.chunks_len), 80)
+		testing.expect(t, paged_pool_bytes(&p) >= uint(const_count) * size_of(Pool_Item), "paged_pool_bytes must cover live chunks")
+
+		// Every single captured pointer from chunk 0..79 MUST remain identical in address and value!
+		for i in 0 ..< const_count {
+			cur := paged_pool_get(&p, i)
+			testing.expect_value(t, ptrs[i], cur)
+			testing.expect_value(t, ptrs[i].idx, u32(i))
+			testing.expect_value(t, ptrs[i].tag, u64(i) * 0x9E37_79B9_7F4A_7C15)
+			testing.expect_value(t, ptrs[i].extra[2], u32(i + 3))
+		}
+	}
+
+	// 2. Full Type_Store pointer-stability torture test across 5,000+ appends for
+	//    Type_Header, Object_Type_Data, Structured_Members, Intersection_Data, Union_Data, Signature, Type_Mapper.
+	//    Tests BOTH tracking allocator and real bump arena (works cleanly under GLIBC_TUNABLES=glibc.malloc.mmap_threshold=64 + ASan).
+	for use_bump in ([2]bool{false, true}) {
+		a: arena.Arena
+		if use_bump {
+			testing.expect_value(t, arena.init(&a), nil)
+		}
+		defer if use_bump {
+			arena.destroy(&a)
+		}
+		a_alloc := arena.allocator(&a) if use_bump else context.allocator
+
+		s: Type_Store
+		testing.expect_value(t, store_init(&s, a_alloc, context.allocator), nil)
+		defer store_destroy(&s)
+
+		// Capture pointers BEFORE massive growth across dozens of chunk boundaries!
+		obj0_id, o0_err := make_object_type(&s, {.Anonymous, .Members_Resolved}, binder.Symbol_Id(42), str.Atom(7))
+		testing.expect_value(t, o0_err, nil)
+		testing.expect_value(t, object_add_prop(&s, obj0_id, Prop_Info{name = str.Atom(99), type_id = TYPE_STRING}), nil)
+
+		obj1_id, o1_err := make_object_type(&s, {.Interface}, binder.Symbol_Id(43), str.Atom(8))
+		testing.expect_value(t, o1_err, nil)
+
+		inter0_id, i0_err := make_intersection2(&s, obj0_id, obj1_id)
+		testing.expect_value(t, i0_err, nil)
+
+		union0_id, u0_err := make_union2(&s, obj0_id, TYPE_STRING)
+		testing.expect_value(t, u0_err, nil)
+
+		sig0_id, sig0_err := store_add_signature(&s, Signature{
+			return_type = obj0_id,
+			params      = []Param_Info{{name = str.Atom(5), type_id = TYPE_NUMBER}},
+		})
+		testing.expect_value(t, sig0_err, nil)
+
+		tp0_id, tp0_err := make_type_param(&s, binder.Symbol_Id(77), str.Atom(12))
+		testing.expect_value(t, tp0_err, nil)
+		mapper0_id, m0_err := make_simple_mapper(&s, tp0_id, TYPE_BOOLEAN)
+		testing.expect_value(t, m0_err, nil)
+
+		h0_ptr := store_header(&s, obj0_id)
+		obj0_ptr := store_object(&s, obj0_id)
+		mem0_ptr := object_members(&s, obj0_ptr)
+		inter0_ptr := store_intersection(&s, inter0_id)
+		union0_ptr := store_union(&s, union0_id)
+		sig0_ptr := store_signature(&s, sig0_id)
+		mapper0_ptr := store_mapper(&s, mapper0_id)
+
+		testing.expect(
+			t,
+			h0_ptr != nil && obj0_ptr != nil && mem0_ptr != nil && inter0_ptr != nil &&
+			union0_ptr != nil && sig0_ptr != nil && mapper0_ptr != nil,
+			"all initial Type_Store pointers must be non-nil",
+		)
+
+		// Append 5,500+ entries into every major pool (crossing > 10-80 chunk boundaries each!).
+		for i in 0 ..< 5500 {
+			oid, oe := make_object_type(&s, {.Anonymous}, binder.Symbol_Id(1000 + i), str.Atom(200 + i))
+			testing.expect_value(t, oe, nil)
+			if i < 600 {
+				testing.expect_value(t, object_add_prop(&s, oid, Prop_Info{name = str.Atom(300 + i), type_id = TYPE_NUMBER}), nil)
+			}
+			_, ie := make_intersection2(&s, oid, obj1_id)
+			testing.expect_value(t, ie, nil)
+			_, ue := make_union2(&s, oid, TYPE_NUMBER)
+			testing.expect_value(t, ue, nil)
+			_, se := store_add_signature(&s, Signature{return_type = oid})
+			testing.expect_value(t, se, nil)
+			if i < 600 {
+				_, me := make_simple_mapper(&s, tp0_id, oid)
+				testing.expect_value(t, me, nil)
+			}
+		}
+
+		testing.expect(t, store_type_count(&s) > 16_000, "headers pool should grow past 30+ chunks")
+		testing.expect(t, store_object_count(&s) > 5_500, "objects pool should grow past 20+ chunks")
+		testing.expect(t, store_sig_count(&s) > 5_500, "signatures pool should grow past 20+ chunks")
+		testing.expect(t, store_mapper_count(&s) > 600, "mappers pool should grow past 2+ chunks")
+
+		// Assert EVERY captured original pointer still has the EXACT same address AND intact data!
+		testing.expect_value(t, h0_ptr, store_header(&s, obj0_id))
+		testing.expect_value(t, h0_ptr.symbol, binder.Symbol_Id(42))
+		testing.expect_value(t, h0_ptr.kind, Type_Kind.Object)
+
+		testing.expect_value(t, obj0_ptr, store_object(&s, obj0_id))
+		testing.expect_value(t, obj0_ptr.name, str.Atom(7))
+
+		testing.expect_value(t, mem0_ptr, object_members(&s, obj0_ptr))
+		testing.expect_value(t, len(mem0_ptr.props), 1)
+		testing.expect_value(t, mem0_ptr.props[0].name, str.Atom(99))
+		testing.expect_value(t, mem0_ptr.props[0].type_id, TYPE_STRING)
+
+		testing.expect_value(t, inter0_ptr, store_intersection(&s, inter0_id))
+		testing.expect_value(t, len(inter0_ptr.types), 2)
+		testing.expect_value(t, inter0_ptr.types[0], obj0_id)
+		testing.expect_value(t, inter0_ptr.types[1], obj1_id)
+
+		testing.expect_value(t, union0_ptr, store_union(&s, union0_id))
+		testing.expect_value(t, len(union0_ptr.types), 2)
+
+		testing.expect_value(t, sig0_ptr, store_signature(&s, sig0_id))
+		testing.expect_value(t, sig0_ptr.return_type, obj0_id)
+		testing.expect_value(t, len(sig0_ptr.params), 1)
+		testing.expect_value(t, sig0_ptr.params[0].type_id, TYPE_NUMBER)
+
+		testing.expect_value(t, mapper0_ptr, store_mapper(&s, mapper0_id))
+		testing.expect_value(t, mapper0_ptr.kind, Mapper_Kind.Simple)
+		testing.expect_value(t, Type_Id(mapper0_ptr.a), tp0_id)
+		testing.expect_value(t, Type_Id(mapper0_ptr.b), TYPE_BOOLEAN)
+	}
 }

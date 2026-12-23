@@ -86,7 +86,7 @@ symbol_table_pool_reserve :: proc(
 	if pool == nil || pool.allocator.procedure == nil || cap_n <= 0 || cap_n <= cap(pool.tables) {
 		return nil
 	}
-	return reserve(&pool.tables, cap_n)
+	return non_zero_reserve(&pool.tables, cap_n)
 }
 
 // Allocate a new empty Symbol_Table in pool and return its 1-based Symbol_Table_Id.
@@ -180,7 +180,7 @@ _symbol_table_pool_insert_new :: proc(
 			if pool.arena_ptr != nil {
 				raw_mem, a_err := arena.alloc_bytes_raw(
 					pool.arena_ptr,
-					4 * size_of(Symbol_Table_Entry),
+					SYMBOL_TABLE_SMALL_CAP * size_of(Symbol_Table_Entry),
 					align_of(Symbol_Table_Entry),
 				)
 				if a_err != nil {
@@ -191,11 +191,11 @@ _symbol_table_pool_insert_new :: proc(
 				raw_arr := (^runtime.Raw_Dynamic_Array)(&tbl.entries)
 				raw_arr.data = raw_mem
 				raw_arr.len = 1
-				raw_arr.cap = 4
+				raw_arr.cap = SYMBOL_TABLE_SMALL_CAP
 				raw_arr.allocator = pool.allocator
 				return nil
 			}
-			entries, err := make([dynamic]Symbol_Table_Entry, 0, 4, pool.allocator)
+			entries, err := make([dynamic]Symbol_Table_Entry, 0, SYMBOL_TABLE_SMALL_CAP, pool.allocator)
 			if err != nil {
 				return err
 			}
@@ -314,7 +314,7 @@ symbol_table_set :: proc(
 			}
 		}
 		if cap(tbl.entries) == 0 {
-			entries, err := make([dynamic]Symbol_Table_Entry, 0, 4, allocator)
+			entries, err := make([dynamic]Symbol_Table_Entry, 0, SYMBOL_TABLE_SMALL_CAP, allocator)
 			if err != nil {
 				return err
 			}
@@ -463,5 +463,13 @@ _symbol_table_rehash :: proc(
 	tbl.buckets = new_buckets
 	tbl.mask = new_mask
 	tbl.shift = new_shift
+	// Pre-grow entries to match the new bucket load-factor capacity so subsequent inserts
+	// avoid incremental doubling arena resizes before the next rehash.
+	target_entries := int(u64(new_cap) * 7 / 10) + 1
+	if cap(tbl.entries) < target_entries {
+		if r_err := non_zero_reserve(&tbl.entries, target_entries); r_err != nil {
+			return r_err
+		}
+	}
 	return nil
 }

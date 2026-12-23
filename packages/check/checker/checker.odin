@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package checker
 
+import "base:runtime"
 import "core:mem"
 import "core:strings"
 import "mimir:arena"
@@ -82,6 +83,100 @@ Inst_Memo_Cache :: struct {
 	alloc:   mem.Allocator,
 }
 
+// Lazily allocated 12 KiB L1d-resident direct-mapped front-cache (`[1024]` * 12 B)
+// keyed by `(type_id, mapper_id)` (100% re-entrant safe across nested instantiations).
+INST_FRONT_CACHE_SIZE :: 1024
+INST_FRONT_CACHE_MASK :: INST_FRONT_CACHE_SIZE - 1
+
+// Canonical boundary instantiation cache entry `(origin_type, arg_list) -> result`.
+Canonical_Inst_Entry :: struct {
+	origin: ct.Type_Id,
+	args:   ct.Type_List_Id,
+	result: ct.Type_Id,
+}
+#assert(size_of(Canonical_Inst_Entry) == 12 && align_of(Canonical_Inst_Entry) == 4)
+
+Canonical_Inst_Cache :: struct {
+	entries: []Canonical_Inst_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
+// Signature instantiation cache entry `(sig_id, tagged_key) -> result`.
+// key_tag bits:
+//   bit 31 = erase_type_params
+//   bit 30 = is_arg_list (0 = Mapper_Id, 1 = Type_List_Id)
+//   bit 29 = is_inline_type_list (preserves TYPE_LIST_INLINE_BIT when is_arg_list == 1)
+//   bits 0..28 = payload id (< 536M)
+Sig_Inst_Entry :: struct {
+	sig_id:  ct.Sig_Id, // SIG_ID_NONE == empty
+	key_tag: u32,
+	result:  ct.Sig_Id,
+}
+#assert(size_of(Sig_Inst_Entry) == 12 && align_of(Sig_Inst_Entry) == 4)
+
+Sig_Inst_Cache :: struct {
+	entries: []Sig_Inst_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
+// Steady-state single-Type_Id memo (`index_type_memo: Type_Id -> keyof Type_Id`).
+Steady_Type_Entry :: struct {
+	key: ct.Type_Id, // TYPE_NONE == empty
+	val: ct.Type_Id,
+}
+#assert(size_of(Steady_Type_Entry) == 8 && align_of(Steady_Type_Entry) == 4)
+
+Steady_Type_Map :: struct {
+	entries: []Steady_Type_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
+// Steady-state pair-keyed memo (`indexed_access_union_memo`, `template_literal_results`, `generic_mapped_memo`).
+Steady_Pair_Entry :: struct {
+	a:   u32, // 0 == empty
+	b:   u32,
+	val: ct.Type_Id,
+}
+#assert(size_of(Steady_Pair_Entry) == 12 && align_of(Steady_Pair_Entry) == 4)
+
+Steady_Pair_Map :: struct {
+	entries: []Steady_Pair_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
+// O(1) lazy single-property lookup cache for mapped types (`TypeScript#64526`),
+// keyed by `(mapped_id, key_atom)` so accessing `mappedObj.foo` on a 70-property
+// `Partial<Big>` / `Pick<Big, K>` / `Omit<Big, K>` / `Record<K, V>` resolves only `.foo`.
+Lazy_Mapped_State :: enum u8 {
+	Empty   = 0,
+	Found   = 1,
+	Missing = 2,
+}
+
+Lazy_Mapped_Entry :: struct {
+	mapped_id: ct.Type_Id, // TYPE_NONE == empty
+	key_atom:  str.Atom,
+	prop:      ct.Prop_Info,
+	state:     Lazy_Mapped_State,
+	_pad:      [3]u8,
+}
+#assert(size_of(Lazy_Mapped_Entry) == 40 && align_of(Lazy_Mapped_Entry) == 4)
+
+Lazy_Mapped_Table :: struct {
+	entries: []Lazy_Mapped_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
 Active_Alias_Inst :: struct {
 	sym:         binder.Symbol_Id,
 	dst:         ct.Type_Id,
@@ -104,6 +199,44 @@ Alias_Inst_Cache :: struct {
 	alloc:   mem.Allocator,
 }
 
+MENTIONS_CACHE_SIZE :: 1024
+MENTIONS_CACHE_MASK :: MENTIONS_CACHE_SIZE - 1
+
+Mentions_Param_Entry :: struct {
+	type_id:    ct.Type_Id, // TYPE_NONE == empty slot
+	params:     [4]ct.Type_Id,
+	params_len: u8,         // 1..4
+	result:     u8,         // 0 = false, 1 = true
+	_pad:       [2]u8,
+}
+#assert(size_of(Mentions_Param_Entry) == 24 && align_of(Mentions_Param_Entry) == 4)
+
+// Re-entrant nested builder stack for constructing fresh Structured_Members with
+// zero per-object heap allocations (safe under nested object literals & recursive resolution).
+Member_Builder_Mark :: struct {
+	props_base:   int,
+	calls_base:   int,
+	ctors_base:   int,
+	indexes_base: int,
+	bases_base:   int,
+	frame_idx:    int,
+}
+
+Member_Builder_Frame :: struct {
+	obj_id:       ct.Type_Id,
+	props_base:   u32,
+	indexes_base: u32,
+}
+
+Member_Builder_Stack :: struct {
+	props:          [dynamic]ct.Prop_Info,
+	call_sigs:      [dynamic]ct.Sig_Id,
+	construct_sigs: [dynamic]ct.Sig_Id,
+	index_infos:    [dynamic]ct.Index_Info,
+	base_types:     [dynamic]ct.Type_Id,
+	frames:         [dynamic]Member_Builder_Frame,
+}
+
 // Per-program / per-worker TypeScript type checker owning its private arena,
 // canonical Type_Store, relation caches, and flat Node_Id / Symbol_Id type caches.
 // Treats `prog` and `pb` as strictly read-only.
@@ -121,10 +254,26 @@ Checker :: struct {
 	relater:        Relater_State,
 	flow_state:     Flow_State,
 	flow_memo:      Flow_Memo_Cache,
-	infer_memo:       Infer_Memo_Cache,
-	inst_memo:        Inst_Memo_Cache,
-	alias_inst_cache: Alias_Inst_Cache,
-	variance_cache:   Variance_Cache,
+	infer_memo:                Infer_Memo_Cache,
+	inst_memo:                 Inst_Memo_Cache,
+	inst_front_cache:          []Inst_Memo_Entry, // lazily allocated [1024] L1d-friendly direct-mapped front-cache (12 KiB, heap_alloc)
+	cond_inst_cache:           Canonical_Inst_Cache,
+	mapped_inst_cache:         Canonical_Inst_Cache,
+	sig_inst_cache:            Sig_Inst_Cache,
+	index_type_memo:           Steady_Type_Map,
+	cond_base_constraint_memo: Steady_Type_Map,   // deferred conditional -> default constraint (`true | false`)
+	mapped_homomorphic_src:    Steady_Type_Map,   // lazy non-direct-keyof mapped (`Pick`/`Omit`) -> homomorphic source
+	lazy_mapped_props:         Lazy_Mapped_Table, // `(mapped_id, key_atom)` -> lazily resolved Prop_Info
+	indexed_access_union_memo: Steady_Pair_Map,
+	template_literal_results:  Steady_Pair_Map,
+	generic_mapped_memo:       Steady_Pair_Map,
+	outer_params_cache:        Steady_Pair_Map, // (file_id+1, node_id) -> Type_List_Id+1 (0=miss, 1=empty)
+	alias_inst_cache:          Alias_Inst_Cache,
+	variance_cache:            Variance_Cache,
+	mentions_cache:   []Mentions_Param_Entry, // lazily allocated direct-mapped cache (heap_alloc)
+	template_str_buf: [dynamic]u8,            // reusable re-entrant scratch buffer for template literals (heap_alloc)
+	member_builder:   Member_Builder_Stack,   // reusable re-entrant builder stack for Structured_Members (heap_alloc)
+	scratch_walk_ctx: ast.Walk_Ctx,           // reusable non-reentrant AST walk scratch (avoids 1 KiB stack memset + heap init)
 
 	prog:  ^program.Program,
 	pb:    ^binder.Program_Binder,
@@ -232,6 +381,7 @@ Checker :: struct {
 	instantiation_limit_hits: u32,
 	unpopulated_inst_shells:  int,
 	eval_depth:               int,
+	lazy_mapped_depth:        int,
 	complexity_limit_emitted: bool,
 	oom:                      bool,
 }
@@ -287,7 +437,7 @@ checker_init :: proc(
 	// the frozen shared `pb.interner` (O(1) startup, zero re-hashing across workers!);
 	// only checker-only synthetic strings are interned into `c.interner` (arena-backed!) at offset `pb_atom_count`.
 	pb_count := u32(len(c.pb.interner.entries))
-	intern_cap := u32(256) if len(prog.files) >= 16 else u32(64)
+	intern_cap := u32(1024) if len(prog.files) >= 64 else (u32(256) if len(prog.files) >= 16 else u32(64))
 	if i_err := str.interner_init(&c.interner, str.Interner_Options{
 		initial_cap = intern_cap,
 	}, a_alloc); i_err != nil {
@@ -297,20 +447,33 @@ checker_init :: proc(
 	}
 	c.pb_atom_count = pb_count
 
-	if s_err := ct.store_init(&c.store, a_alloc); s_err != nil {
+	if s_err := ct.store_init(&c.store, a_alloc, allocator); s_err != nil {
 		arena.destroy(&c.arena)
 		c^ = {}
 		return s_err
 	}
 	ct.store_reserve_for_program(&c.store, len(prog.files))
-	ct.relation_caches_init(&c.relations, a_alloc)
+	ct.relation_caches_init(&c.relations, allocator)
 	_relater_state_init(&c.relater, allocator)
 	_flow_state_init(&c.flow_state, allocator)
 	_flow_memo_init(&c.flow_memo, a_alloc)
 	_infer_memo_init(&c.infer_memo, allocator)
 	_inst_memo_init(&c.inst_memo, allocator)
+	c.cond_inst_cache.alloc = allocator
+	c.mapped_inst_cache.alloc = allocator
+	c.sig_inst_cache.alloc = allocator
+	c.index_type_memo.alloc = allocator
+	c.cond_base_constraint_memo.alloc = allocator
+	c.mapped_homomorphic_src.alloc = allocator
+	c.lazy_mapped_props.alloc = allocator
+	c.indexed_access_union_memo.alloc = allocator
+	c.template_literal_results.alloc = allocator
+	c.generic_mapped_memo.alloc = allocator
+	c.outer_params_cache.alloc = allocator
 	_alias_inst_cache_init(&c.alias_inst_cache, allocator)
 	_variance_cache_init(&c.variance_cache, allocator)
+	_member_builder_init(&c.member_builder, allocator)
+	ast.walk_ctx_init(&c.scratch_walk_ctx, allocator)
 
 	// Allocate flat direct-indexed caches.
 	file_count := len(c.pb.files)
@@ -370,6 +533,7 @@ checker_init :: proc(
 	c.pending_deferred_types, _ = make([dynamic]Pending_Deferred_Type, 0, 8, allocator)
 	c.instantiating_objects, _ = make([dynamic]Instantiating_Object_Entry, 0, 8, allocator)
 	c.active_alias_insts, _ = make([dynamic]Active_Alias_Inst, 0, 8, allocator)
+	c.template_str_buf, _ = make([dynamic]u8, 0, 0, allocator)
 
 	// Pre-intern well-known atoms on checker interner.
 	c.atom_length = intern_str(c, "length")
@@ -425,21 +589,320 @@ checker_destroy :: proc(c: ^Checker) {
 	}
 	_variance_cache_destroy(&c.variance_cache)
 	_alias_inst_cache_destroy(&c.alias_inst_cache)
+	_steady_pair_map_destroy(&c.outer_params_cache)
+	_steady_pair_map_destroy(&c.generic_mapped_memo)
+	_steady_pair_map_destroy(&c.template_literal_results)
+	_steady_pair_map_destroy(&c.indexed_access_union_memo)
+	_lazy_mapped_table_destroy(&c.lazy_mapped_props)
+	_steady_type_map_destroy(&c.mapped_homomorphic_src)
+	_steady_type_map_destroy(&c.cond_base_constraint_memo)
+	_steady_type_map_destroy(&c.index_type_memo)
+	_sig_inst_cache_destroy(&c.sig_inst_cache)
+	_canonical_inst_cache_destroy(&c.mapped_inst_cache)
+	_canonical_inst_cache_destroy(&c.cond_inst_cache)
+	if c.inst_front_cache != nil {
+		delete(c.inst_front_cache, c.heap_alloc)
+	}
 	_inst_memo_destroy(&c.inst_memo)
 	_infer_memo_destroy(&c.infer_memo)
 	_flow_memo_destroy(&c.flow_memo)
 	_flow_state_destroy(&c.flow_state)
 	_relater_state_destroy(&c.relater)
+	if c.mentions_cache != nil {
+		delete(c.mentions_cache, c.heap_alloc)
+	}
+	_member_builder_destroy(&c.member_builder)
+	ast.walk_ctx_destroy(&c.scratch_walk_ctx)
+	delete(c.template_str_buf)
 	delete(c.resolution_stack)
 	delete(c.pending_heritage_merges)
 	delete(c.pending_constraint_checks)
 	delete(c.pending_deferred_types)
 	delete(c.instantiating_objects)
 	delete(c.active_alias_insts)
+	// CRITICAL: destroy pool_alloc-backed Type_Store & Relation_Caches BEFORE arena.destroy(&c.arena)!
+	ct.relation_caches_destroy(&c.relations)
+	ct.store_destroy(&c.store)
 	// c.interner lives inside c.arena, reclaimed in O(1) by arena.destroy.
 	c.interner = {}
 	arena.destroy(&c.arena)
 	c^ = {}
+}
+
+// Estimate total memory footprint (arena + Type_Store pools + Relation_Caches + checker caches)
+// so worker pool memory-budget watermarks account for dual-allocator heap pools accurately.
+@(require_results)
+checker_estimated_bytes :: proc "contextless" (c: ^Checker) -> uint {
+	if c == nil {
+		return 0
+	}
+	total := arena.total_used(&c.arena)
+	total += ct.store_heap_bytes(&c.store)
+	total += ct.relation_caches_heap_bytes(&c.relations)
+	total += uint(len(c.inst_memo.entries)) * size_of(Inst_Memo_Entry)
+	total += uint(len(c.inst_front_cache)) * size_of(Inst_Memo_Entry)
+	total += uint(len(c.cond_inst_cache.entries)) * size_of(Canonical_Inst_Entry)
+	total += uint(len(c.mapped_inst_cache.entries)) * size_of(Canonical_Inst_Entry)
+	total += uint(len(c.sig_inst_cache.entries)) * size_of(Sig_Inst_Entry)
+	total += uint(len(c.index_type_memo.entries)) * size_of(Steady_Type_Entry)
+	total += uint(len(c.cond_base_constraint_memo.entries)) * size_of(Steady_Type_Entry)
+	total += uint(len(c.mapped_homomorphic_src.entries)) * size_of(Steady_Type_Entry)
+	total += uint(len(c.lazy_mapped_props.entries)) * size_of(Lazy_Mapped_Entry)
+	total += uint(len(c.indexed_access_union_memo.entries)) * size_of(Steady_Pair_Entry)
+	total += uint(len(c.template_literal_results.entries)) * size_of(Steady_Pair_Entry)
+	total += uint(len(c.generic_mapped_memo.entries)) * size_of(Steady_Pair_Entry)
+	total += uint(len(c.outer_params_cache.entries)) * size_of(Steady_Pair_Entry)
+	total += uint(len(c.alias_inst_cache.entries)) * size_of(Alias_Inst_Entry)
+	total += uint(len(c.variance_cache.entries)) * size_of(Variance_Cache_Entry)
+	total += uint(len(c.infer_memo.entries)) * size_of(Infer_Memo_Entry)
+	total += uint(len(c.infer_memo.long_targets)) * size_of(ct.Type_Id)
+	total += uint(len(c.infer_memo.walk_entries)) * size_of(Infer_Walk_Entry)
+	total += uint(len(c.mentions_cache)) * size_of(Mentions_Param_Entry)
+	total += uint(cap(c.template_str_buf))
+	total += uint(cap(c.member_builder.props)) * size_of(ct.Prop_Info)
+	total += uint(cap(c.member_builder.call_sigs)) * size_of(ct.Sig_Id)
+	total += uint(cap(c.member_builder.construct_sigs)) * size_of(ct.Sig_Id)
+	total += uint(cap(c.member_builder.index_infos)) * size_of(ct.Index_Info)
+	total += uint(cap(c.member_builder.base_types)) * size_of(ct.Type_Id)
+	total += uint(cap(c.member_builder.frames)) * size_of(Member_Builder_Frame)
+	return total
+}
+
+// =============================================================================
+// Re-Entrant Member_Builder_Stack (Zero Per-Object Heap Allocations)
+// =============================================================================
+
+@(private = "file")
+_member_builder_init :: proc(mb: ^Member_Builder_Stack, alloc: mem.Allocator) {
+	mb.props = make([dynamic]ct.Prop_Info, 0, 0, alloc)
+	mb.call_sigs = make([dynamic]ct.Sig_Id, 0, 0, alloc)
+	mb.construct_sigs = make([dynamic]ct.Sig_Id, 0, 0, alloc)
+	mb.index_infos = make([dynamic]ct.Index_Info, 0, 0, alloc)
+	mb.base_types = make([dynamic]ct.Type_Id, 0, 0, alloc)
+	mb.frames = make([dynamic]Member_Builder_Frame, 0, 0, alloc)
+}
+
+@(private = "file")
+_member_builder_destroy :: proc(mb: ^Member_Builder_Stack) {
+	delete(mb.props)
+	delete(mb.call_sigs)
+	delete(mb.construct_sigs)
+	delete(mb.index_infos)
+	delete(mb.base_types)
+	delete(mb.frames)
+	mb^ = {}
+}
+
+@(private = "package", require_results)
+member_builder_push :: proc(c: ^Checker, obj_id: ct.Type_Id = ct.TYPE_NONE) -> Member_Builder_Mark {
+	mb := &c.member_builder
+	frame_idx := len(mb.frames)
+	props_base := len(mb.props)
+	indexes_base := len(mb.index_infos)
+	if _, err := append(&mb.frames, Member_Builder_Frame{
+		obj_id       = obj_id,
+		props_base   = u32(props_base),
+		indexes_base = u32(indexes_base),
+	}); err != nil {
+		c.oom = true
+	}
+	return Member_Builder_Mark{
+		props_base   = props_base,
+		calls_base   = len(mb.call_sigs),
+		ctors_base   = len(mb.construct_sigs),
+		indexes_base = indexes_base,
+		bases_base   = len(mb.base_types),
+		frame_idx    = frame_idx,
+	}
+}
+
+@(private = "package")
+member_builder_pop :: #force_inline proc "contextless" (c: ^Checker, mark: Member_Builder_Mark) {
+	mb := &c.member_builder
+	(^runtime.Raw_Dynamic_Array)(&mb.props).len = mark.props_base
+	(^runtime.Raw_Dynamic_Array)(&mb.call_sigs).len = mark.calls_base
+	(^runtime.Raw_Dynamic_Array)(&mb.construct_sigs).len = mark.ctors_base
+	(^runtime.Raw_Dynamic_Array)(&mb.index_infos).len = mark.indexes_base
+	(^runtime.Raw_Dynamic_Array)(&mb.base_types).len = mark.bases_base
+	if mark.frame_idx < len(mb.frames) {
+		(^runtime.Raw_Dynamic_Array)(&mb.frames).len = mark.frame_idx
+	}
+}
+
+// Live-visible slices for a mid-resolution `.Members_Resolving` object currently being built
+// on the re-entrant `Member_Builder_Stack` (zero allocations, exact frame bounds `[base : next_base]`).
+@(private = "package", require_results)
+member_builder_live_props :: proc "contextless" (c: ^Checker, obj_id: ct.Type_Id) -> []ct.Prop_Info {
+	if obj_id == ct.TYPE_NONE {
+		return nil
+	}
+	mb := &c.member_builder
+	n := len(mb.frames)
+	for i := n - 1; i >= 0; i -= 1 {
+		if mb.frames[i].obj_id == obj_id {
+			start := int(mb.frames[i].props_base)
+			end := int(mb.frames[i + 1].props_base) if (i + 1) < n else len(mb.props)
+			if start <= end && end <= len(mb.props) {
+				return mb.props[start:end]
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+@(private = "package", require_results)
+member_builder_live_find_prop :: proc "contextless" (c: ^Checker, obj_id: ct.Type_Id, name: str.Atom) -> (ct.Prop_Info, bool) {
+	for p in member_builder_live_props(c, obj_id) {
+		if p.name == name {
+			return p, true
+		}
+	}
+	return {}, false
+}
+
+@(private = "package", require_results)
+member_builder_live_index_infos :: proc "contextless" (c: ^Checker, obj_id: ct.Type_Id) -> []ct.Index_Info {
+	if obj_id == ct.TYPE_NONE {
+		return nil
+	}
+	mb := &c.member_builder
+	n := len(mb.frames)
+	for i := n - 1; i >= 0; i -= 1 {
+		if mb.frames[i].obj_id == obj_id {
+			start := int(mb.frames[i].indexes_base)
+			end := int(mb.frames[i + 1].indexes_base) if (i + 1) < n else len(mb.index_infos)
+			if start <= end && end <= len(mb.index_infos) {
+				return mb.index_infos[start:end]
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+@(private = "package", require_results)
+member_builder_props :: #force_inline proc "contextless" (c: ^Checker, mark: Member_Builder_Mark) -> []ct.Prop_Info {
+	return c.member_builder.props[mark.props_base:]
+}
+
+@(private = "package", require_results)
+member_builder_find_prop :: proc "contextless" (
+	c: ^Checker,
+	mark: Member_Builder_Mark,
+	name: str.Atom,
+) -> (^ct.Prop_Info, bool) {
+	slice := c.member_builder.props[mark.props_base:]
+	for &p in slice {
+		if p.name == name {
+			return &p, true
+		}
+	}
+	return nil, false
+}
+
+// Add or overwrite a property within the active builder frame; returns relative index from mark.props_base.
+@(private = "package")
+member_builder_add_prop :: proc(c: ^Checker, mark: Member_Builder_Mark, prop: ct.Prop_Info) -> int {
+	mb := &c.member_builder
+	slice := mb.props[mark.props_base:]
+	for &p, rel_idx in slice {
+		if p.name == prop.name {
+			p = prop
+			return rel_idx
+		}
+	}
+	rel_idx := len(mb.props) - mark.props_base
+	if _, err := append(&mb.props, prop); err != nil {
+		c.oom = true
+	}
+	return rel_idx
+}
+
+// O(1) append when caller guarantees `prop.name` is unique within the active builder frame.
+@(private = "package")
+member_builder_push_prop_unique :: #force_inline proc(c: ^Checker, prop: ct.Prop_Info) {
+	if _, err := append(&c.member_builder.props, prop); err != nil {
+		c.oom = true
+	}
+}
+
+@(private = "package")
+member_builder_add_call_sig :: proc(c: ^Checker, mark: Member_Builder_Mark, sig: ct.Sig_Id, dedup: bool = false) {
+	mb := &c.member_builder
+	if dedup {
+		for existing in mb.call_sigs[mark.calls_base:] {
+			if existing == sig {
+				return
+			}
+		}
+	}
+	if _, err := append(&mb.call_sigs, sig); err != nil {
+		c.oom = true
+	}
+}
+
+@(private = "package")
+member_builder_add_construct_sig :: proc(c: ^Checker, mark: Member_Builder_Mark, sig: ct.Sig_Id, dedup: bool = false) {
+	mb := &c.member_builder
+	if dedup {
+		for existing in mb.construct_sigs[mark.ctors_base:] {
+			if existing == sig {
+				return
+			}
+		}
+	}
+	if _, err := append(&mb.construct_sigs, sig); err != nil {
+		c.oom = true
+	}
+}
+
+@(private = "package")
+member_builder_add_index_info :: proc(c: ^Checker, mark: Member_Builder_Mark, info: ct.Index_Info, dedup_by_key: bool = false) {
+	mb := &c.member_builder
+	if dedup_by_key {
+		for existing in mb.index_infos[mark.indexes_base:] {
+			if existing.key_type == info.key_type {
+				return
+			}
+		}
+	}
+	if _, err := append(&mb.index_infos, info); err != nil {
+		c.oom = true
+	}
+}
+
+@(private = "package")
+member_builder_add_base_type :: proc(c: ^Checker, mark: Member_Builder_Mark, base: ct.Type_Id, dedup: bool = true) {
+	mb := &c.member_builder
+	if dedup {
+		for existing in mb.base_types[mark.bases_base:] {
+			if existing == base {
+				return
+			}
+		}
+	}
+	if _, err := append(&mb.base_types, base); err != nil {
+		c.oom = true
+	}
+}
+
+// Freeze the active builder frame into exact-sized immutable arena slices on `obj_id`.
+// Does NOT pop the frame (caller uses `defer member_builder_pop(c, mark)`).
+@(private = "package")
+member_builder_freeze :: proc(c: ^Checker, obj_id: ct.Type_Id, mark: Member_Builder_Mark) {
+	mb := &c.member_builder
+	if err := ct.object_freeze_members(
+		&c.store,
+		obj_id,
+		mb.props[mark.props_base:],
+		mb.call_sigs[mark.calls_base:],
+		mb.construct_sigs[mark.ctors_base:],
+		mb.index_infos[mark.indexes_base:],
+		mb.base_types[mark.bases_base:],
+	); err != nil {
+		c.oom = true
+	}
 }
 
 // Type-check all top-level statements in a single file of `c.prog` without applying
