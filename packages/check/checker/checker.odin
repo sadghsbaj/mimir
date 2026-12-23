@@ -283,6 +283,7 @@ Checker :: struct {
 	// Flat direct-indexed caches (allocated in c.arena).
 	node_types:         [][]ct.Type_Id, // [file_id][node_id] (lazily allocated per file)
 	file_nocheck_cache: []u8,           // [file_id]: 0 = unknown, 1 = check, 2 = @ts-nocheck
+	file_esm_cache:     []u8,           // [file_id]: 0 = unknown, 1 = CJS, 2 = ESM
 	symbol_types:       []ct.Type_Id,   // value-side type per Symbol_Id
 	declared_types:     []ct.Type_Id,   // type-side declared type per Symbol_Id
 	resolving_value:    []bool,
@@ -491,6 +492,13 @@ checker_init :: proc(
 			return nc_err
 		}
 		c.file_nocheck_cache = nc
+
+		ec, ec_err := make([]u8, file_count, a_alloc)
+		if ec_err != nil {
+			checker_destroy(c)
+			return ec_err
+		}
+		c.file_esm_cache = ec
 	}
 
 	sym_count := max(len(c.pb.symbols), 1)
@@ -963,6 +971,10 @@ _check_file_raw :: proc(c: ^Checker, file_id: binder.File_Id) {
 		c.instantiation_count = 0
 		c.complexity_limit_emitted = false
 		check_stmt(c, file_id, stmt)
+	}
+
+	if (.Has_Top_Level_Await in f.program.flags) && !_is_declaration_file(c, file_id) && _is_cjs_module_file(c, file_id) {
+		emit_diag(c, file_id, f.program.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "top_level_await_in_cjs", "ESM module", "top-level await")
 	}
 }
 
