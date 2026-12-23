@@ -1,0 +1,778 @@
+{
+  "category": "ext_realworld_ecosystems_jsx_dom",
+  "cases": [
+    {
+      "id": "ext10_zod_nested_union_ok",
+      "description": "Zod-like schema builder with object, array, optional, and union infers exact type",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "zod",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "interface Schema<O> { readonly _out: O; parse(input: unknown): O; optional(): Schema<O | undefined>; }\ntype Infer<S extends Schema<any>> = S['_out'];\ndeclare const z: {\n  string(): Schema<string>;\n  number(): Schema<number>;\n  literal<T extends string | number | boolean>(v: T): Schema<T>;\n  array<S extends Schema<any>>(item: S): Schema<Infer<S>[]>;\n  object<Shape extends Record<string, Schema<any>>>(shape: Shape): Schema<{ [K in keyof Shape]: Infer<Shape[K]> }>;\n  union<T extends readonly [Schema<any>, Schema<any>, ...Schema<any>[]]>(opts: T): Schema<Infer<T[number]>>;\n};\n\nconst EventSchema = z.object({\n  id: z.string(),\n  tags: z.array(z.string()),\n  note: z.string().optional(),\n  payload: z.union([\n    z.object({ kind: z.literal('inc'), by: z.number() }),\n    z.object({ kind: z.literal('msg'), text: z.string() }),\n  ]),\n});\ntype Event = Infer<typeof EventSchema>;\n\nexport const ev: Event = {\n  id: 'e1',\n  tags: ['a'],\n  note: undefined,\n  payload: { kind: 'inc', by: 5 },\n};\n"
+      }
+    },
+    {
+      "id": "ext10_zod_nested_union_err",
+      "description": "Zod-like inferred schema catches mismatched union variant field",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "zod",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "interface Schema<O> { readonly _out: O; }\ntype Infer<S extends Schema<any>> = S['_out'];\ndeclare const z: {\n  string(): Schema<string>;\n  number(): Schema<number>;\n  literal<T extends string>(v: T): Schema<T>;\n  object<Shape extends Record<string, Schema<any>>>(shape: Shape): Schema<{ [K in keyof Shape]: Infer<Shape[K]> }>;\n  union<T extends readonly [Schema<any>, Schema<any>, ...Schema<any>[]]>(opts: T): Schema<Infer<T[number]>>;\n};\nconst S = z.union([\n  z.object({ kind: z.literal('inc'), by: z.number() }),\n  z.object({ kind: z.literal('msg'), text: z.string() }),\n]);\nexport const bad: Infer<typeof S> = { kind: 'inc', by: 'five' };\n"
+      }
+    },
+    {
+      "id": "ext10_tanstack_table_column_helper_ok",
+      "description": "TanStack Table-like createColumnHelper infers cell value from accessor key",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "tanstack",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "interface CellContext<TData, TVal> {\n  row: { original: TData };\n  getValue(): TVal;\n}\ninterface ColumnDef<TData, TVal> {\n  accessorKey: keyof TData;\n  cell?: (info: CellContext<TData, TVal>) => string;\n}\ninterface ColumnHelper<TData> {\n  accessor<K extends keyof TData>(\n    key: K,\n    opts: { cell?: (info: CellContext<TData, TData[K]>) => string },\n  ): ColumnDef<TData, TData[K]>;\n}\ndeclare function createColumnHelper<TData>(): ColumnHelper<TData>;\n\ninterface User { id: number; email: string; active: boolean; }\nconst helper = createColumnHelper<User>();\nexport const col1 = helper.accessor('email', {\n  cell: (info) => info.getValue().toLowerCase(),\n});\nexport const col2 = helper.accessor('id', {\n  cell: (info) => `#${info.getValue().toFixed(0)}:${info.row.original.email}`,\n});\n"
+      }
+    },
+    {
+      "id": "ext10_tanstack_table_bad_key_err",
+      "description": "TanStack Table-like createColumnHelper rejects invalid accessor key",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "tanstack",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "interface ColumnHelper<TData> {\n  accessor<K extends keyof TData>(key: K, opts: { header: string }): K;\n}\ndeclare function createColumnHelper<TData>(): ColumnHelper<TData>;\ninterface User { id: number; email: string; }\nconst helper = createColumnHelper<User>();\nexport const bad = helper.accessor('username', { header: 'User' });\n"
+      }
+    },
+    {
+      "id": "ext10_tanstack_query_select_initial_ok",
+      "description": "TanStack Query-like useQuery with initialData narrows data from T | undefined to T",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "tanstack",
+        "overloads"
+      ],
+      "files": {
+        "index.ts": "interface BaseOpts<TData, TSelect> {\n  queryFn: () => Promise<TData>;\n  select?: (d: TData) => TSelect;\n}\ndeclare function useQuery<TData, TSelect = TData>(\n  opts: BaseOpts<TData, TSelect> & { initialData: TData },\n): { data: TSelect };\ndeclare function useQuery<TData, TSelect = TData>(\n  opts: BaseOpts<TData, TSelect>,\n): { data: TSelect | undefined };\n\nconst q = useQuery({\n  queryFn: async () => ({ count: 10 }),\n  initialData: { count: 0 },\n  select: (d) => d.count * 2,\n});\nexport const n: number = q.data;\n"
+      }
+    },
+    {
+      "id": "ext10_hono_route_params_ok",
+      "description": "Hono-like router extracts :param names from route path template literal",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "hono",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "type ExtractParams<Path extends string> =\n  Path extends `${string}:${infer Param}/${infer Rest}`\n    ? Param | ExtractParams<`/${Rest}`>\n    : Path extends `${string}:${infer Param}`\n      ? Param\n      : never;\n\ninterface Context<Path extends string> {\n  param<K extends ExtractParams<Path>>(name: K): string;\n}\ninterface App {\n  get<Path extends string>(path: Path, handler: (c: Context<Path>) => string): App;\n}\ndeclare const app: App;\napp.get('/orgs/:orgId/repos/:repoId', (c) => `${c.param('orgId')}/${c.param('repoId')}`);\nexport { app };\n"
+      }
+    },
+    {
+      "id": "ext10_hono_route_params_invalid_err",
+      "description": "Hono-like router rejects unknown route param name",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "hono",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "type ExtractParams<Path extends string> =\n  Path extends `${string}:${infer Param}/${infer Rest}`\n    ? Param | ExtractParams<`/${Rest}`>\n    : Path extends `${string}:${infer Param}`\n      ? Param\n      : never;\ninterface Context<Path extends string> {\n  param<K extends ExtractParams<Path>>(name: K): string;\n}\ninterface App {\n  get<Path extends string>(path: Path, handler: (c: Context<Path>) => string): App;\n}\ndeclare const app: App;\napp.get('/orgs/:orgId/repos/:repoId', (c) => c.param('userId'));\nexport { app };\n"
+      }
+    },
+    {
+      "id": "ext10_trpc_procedure_chain_ok",
+      "description": "tRPC-like procedure builder chains .input(parser).query(({ input }) => out)",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "trpc",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "interface Parser<T> { parse(v: unknown): T; }\ninterface Procedure<TIn, TOut> { readonly _in: TIn; readonly _out: TOut; }\ninterface ProcedureBuilder<TIn> {\n  input<Next>(p: Parser<Next>): ProcedureBuilder<Next>;\n  query<TOut>(fn: (opts: { input: TIn }) => TOut): Procedure<TIn, TOut>;\n}\ndeclare const t: { procedure: ProcedureBuilder<void> };\ndeclare const numParser: Parser<{ id: number }>;\n\nconst getUser = t.procedure.input(numParser).query(({ input }) => ({\n  id: input.id,\n  slug: `user-${input.id}`,\n}));\nexport const sample: typeof getUser._out = { id: 1, slug: 'user-1' };\n"
+      }
+    },
+    {
+      "id": "ext10_trpc_procedure_chain_err",
+      "description": "tRPC-like procedure builder catches wrong input field inside query callback",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "trpc",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "interface Parser<T> { parse(v: unknown): T; }\ninterface ProcedureBuilder<TIn> {\n  input<Next>(p: Parser<Next>): ProcedureBuilder<Next>;\n  query<TOut>(fn: (opts: { input: TIn }) => TOut): TOut;\n}\ndeclare const t: { procedure: ProcedureBuilder<void> };\ndeclare const numParser: Parser<{ id: number }>;\nexport const bad = t.procedure.input(numParser).query(({ input }) => input.id.toUpperCase());\n"
+      }
+    },
+    {
+      "id": "ext10_redux_reducer_exhaustive_ok",
+      "description": "Redux-like discriminated action union reducer passes exhaustive never check",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "redux",
+        "exhaustiveness"
+      ],
+      "files": {
+        "index.ts": "type State = { count: number; status: 'idle' | 'error'; msg?: string };\ntype Action =\n  | { type: 'inc'; by: number }\n  | { type: 'reset' }\n  | { type: 'fail'; reason: string };\n\nfunction exhaustive(x: never): never { throw new Error(String(x)); }\n\nexport function reducer(state: State, action: Action): State {\n  switch (action.type) {\n    case 'inc': return { ...state, count: state.count + action.by };\n    case 'reset': return { count: 0, status: 'idle' };\n    case 'fail': return { ...state, status: 'error', msg: action.reason };\n    default: return exhaustive(action);\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext10_redux_reducer_unhandled_action_err",
+      "description": "Redux-like reducer catches unhandled action variant via never exhaustiveness",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "redux",
+        "exhaustiveness"
+      ],
+      "files": {
+        "index.ts": "type State = { count: number };\ntype Action = { type: 'inc'; by: number } | { type: 'dec'; by: number } | { type: 'reset' };\nfunction exhaustive(x: never): never { throw new Error(String(x)); }\n\nexport function reducer(state: State, action: Action): State {\n  switch (action.type) {\n    case 'inc': return { count: state.count + action.by };\n    case 'reset': return { count: 0 };\n    default: return exhaustive(action);\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext10_event_emitter_tuple_args_ok",
+      "description": "Typed EventEmitter supports multi-argument tuple event payloads in on/emit",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "event-emitter",
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "type EventMap = {\n  data: [chunk: string, seq: number];\n  close: [];\n  error: [err: Error];\n};\ninterface Emitter<M extends Record<string, unknown[]>> {\n  on<K extends keyof M>(ev: K, fn: (...args: M[K]) => void): this;\n  emit<K extends keyof M>(ev: K, ...args: M[K]): boolean;\n}\ndeclare const em: Emitter<EventMap>;\nem.on('data', (chunk, seq) => { const s: string = chunk; const n: number = seq; void s; void n; });\nem.emit('data', 'abc', 1);\nem.emit('close');\nexport { em };\n"
+      }
+    },
+    {
+      "id": "ext10_event_emitter_tuple_args_err",
+      "description": "Typed EventEmitter rejects wrong argument order in emit",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "event-emitter",
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "type EventMap = {\n  data: [chunk: string, seq: number];\n  close: [];\n};\ninterface Emitter<M extends Record<string, unknown[]>> {\n  emit<K extends keyof M>(ev: K, ...args: M[K]): boolean;\n}\ndeclare const em: Emitter<EventMap>;\nexport const bad = em.emit('data', 1, 'abc');\n"
+      }
+    },
+    {
+      "id": "ext10_result_monad_pipeline_ok",
+      "description": "Result<T, E> with map, flatMap, and match preserves error union accumulation",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "result",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };\nconst ok = <T>(value: T): Result<T, never> => ({ ok: true, value });\nconst err = <E>(error: E): Result<never, E> => ({ ok: false, error });\nfunction flatMap<T, U, E1, E2>(r: Result<T, E1>, fn: (v: T) => Result<U, E2>): Result<U, E1 | E2> {\n  return r.ok ? fn(r.value) : r;\n}\nconst parse = (s: string): Result<number, 'nan'> => (s ? ok(Number(s)) : err('nan'));\nconst positive = (n: number): Result<number, 'neg'> => (n > 0 ? ok(n) : err('neg'));\n\nexport const res: Result<number, 'nan' | 'neg'> = flatMap(parse('42'), positive);\n"
+      }
+    },
+    {
+      "id": "ext10_result_monad_error_leak_err",
+      "description": "Result flatMap rejects ignoring accumulated second error type",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "result",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };\nconst ok = <T>(value: T): Result<T, never> => ({ ok: true, value });\nconst err = <E>(error: E): Result<never, E> => ({ ok: false, error });\nfunction flatMap<T, U, E1, E2>(r: Result<T, E1>, fn: (v: T) => Result<U, E2>): Result<U, E1 | E2> {\n  return r.ok ? fn(r.value) : r;\n}\nconst parse = (s: string): Result<number, 'nan'> => (s ? ok(Number(s)) : err('nan'));\nconst positive = (n: number): Result<number, 'neg'> => (n > 0 ? ok(n) : err('neg'));\n\nexport const bad: Result<number, 'nan'> = flatMap(parse('42'), positive);\n"
+      }
+    },
+    {
+      "id": "ext10_jsx_preserve_intrinsic_and_events_ok",
+      "description": "JSX preserve mode checks intrinsic elements, event callbacks, children, and key",
+      "expect_error": false,
+      "tags": [
+        "jsx",
+        "preserve"
+      ],
+      "files": {
+        "jsx.d.ts": "declare namespace JSX {\n  interface Element { readonly __brand: 'el'; }\n  interface IntrinsicElements {\n    div: { id?: string; children?: unknown };\n    button: { disabled?: boolean; onClick?: (e: { x: number }) => void; children?: unknown };\n  }\n  interface IntrinsicAttributes { key?: string | number; }\n}\n",
+        "index.tsx": "interface CardProps { title: string; children?: unknown; }\nfunction Card({ title, children }: CardProps) {\n  return <div id={title}>{children}</div>;\n}\nexport const view = (\n  <Card key=\"c1\" title=\"demo\">\n    <button disabled={false} onClick={(e) => { const x: number = e.x; void x; }}>Go</button>\n  </Card>\n);\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "jsx": "preserve"
+        }
+      }
+    },
+    {
+      "id": "ext10_jsx_preserve_unknown_intrinsic_err",
+      "description": "JSX preserve mode rejects unknown intrinsic element tag",
+      "expect_error": true,
+      "tags": [
+        "jsx",
+        "preserve"
+      ],
+      "files": {
+        "jsx.d.ts": "declare namespace JSX {\n  interface Element { readonly __brand: 'el'; }\n  interface IntrinsicElements { div: { id?: string }; }\n}\n",
+        "index.tsx": "export const bad = <notatag id=\"1\" />;\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "jsx": "preserve"
+        }
+      }
+    },
+    {
+      "id": "ext10_jsx_generic_component_ok",
+      "description": "Generic JSX component <List<User> items={...} renderItem={...} /> infers item type",
+      "expect_error": false,
+      "tags": [
+        "jsx",
+        "react-jsx",
+        "generics"
+      ],
+      "files": {
+        "jsx-rt/jsx-runtime.d.ts": "export namespace JSX {\n  export interface Element { readonly __brand: 'jsx-el'; }\n  export interface IntrinsicElements {\n    div: { id?: string; className?: string; children?: unknown };\n    span: { children?: unknown };\n    button: { disabled?: boolean; onClick?: (e: { clientX: number }) => void; children?: unknown };\n    input: { type?: 'text' | 'number'; value?: string; onChange?: (v: string) => void };\n  }\n  export interface ElementAttributesProperty { props: {}; }\n  export interface ElementChildrenAttribute { children: {}; }\n  export interface IntrinsicAttributes { key?: string | number; }\n}\nexport function jsx(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function jsxs(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function Fragment(props: { children?: unknown }): JSX.Element;\n",
+        "index.tsx": "interface ListProps<T> {\n  items: readonly T[];\n  renderItem: (item: T) => string;\n}\nfunction List<T>({ items, renderItem }: ListProps<T>) {\n  return <div>{items.map(renderItem)}</div>;\n}\ninterface User { id: number; name: string; }\nconst users: User[] = [{ id: 1, name: 'ada' }];\nexport const v1 = <List items={users} renderItem={(u) => u.name.toUpperCase()} />;\nexport const v2 = <List<User> items={users} renderItem={(u) => `#${u.id}`} />;\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "jsx": "react-jsx",
+          "jsxImportSource": "./jsx-rt"
+        }
+      }
+    },
+    {
+      "id": "ext10_jsx_generic_component_err",
+      "description": "Generic JSX component catches wrong item property inside renderItem callback",
+      "expect_error": true,
+      "tags": [
+        "jsx",
+        "react-jsx",
+        "generics"
+      ],
+      "files": {
+        "jsx-rt/jsx-runtime.d.ts": "export namespace JSX {\n  export interface Element { readonly __brand: 'jsx-el'; }\n  export interface IntrinsicElements {\n    div: { id?: string; className?: string; children?: unknown };\n    span: { children?: unknown };\n    button: { disabled?: boolean; onClick?: (e: { clientX: number }) => void; children?: unknown };\n    input: { type?: 'text' | 'number'; value?: string; onChange?: (v: string) => void };\n  }\n  export interface ElementAttributesProperty { props: {}; }\n  export interface ElementChildrenAttribute { children: {}; }\n  export interface IntrinsicAttributes { key?: string | number; }\n}\nexport function jsx(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function jsxs(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function Fragment(props: { children?: unknown }): JSX.Element;\n",
+        "index.tsx": "interface ListProps<T> {\n  items: readonly T[];\n  renderItem: (item: T) => string;\n}\nfunction List<T>({ items, renderItem }: ListProps<T>) {\n  return <div>{items.map(renderItem)}</div>;\n}\ninterface User { id: number; name: string; }\nconst users: User[] = [{ id: 1, name: 'ada' }];\nexport const bad = <List<User> items={users} renderItem={(u) => u.nonexistent} />;\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "jsx": "react-jsx",
+          "jsxImportSource": "./jsx-rt"
+        }
+      }
+    },
+    {
+      "id": "ext10_jsx_spread_props_override_ok",
+      "description": "JSX spread props {...base} with explicit override passes typecheck",
+      "expect_error": false,
+      "tags": [
+        "jsx",
+        "react-jsx",
+        "spread"
+      ],
+      "files": {
+        "jsx-rt/jsx-runtime.d.ts": "export namespace JSX {\n  export interface Element { readonly __brand: 'jsx-el'; }\n  export interface IntrinsicElements {\n    div: { id?: string; className?: string; children?: unknown };\n    span: { children?: unknown };\n    button: { disabled?: boolean; onClick?: (e: { clientX: number }) => void; children?: unknown };\n    input: { type?: 'text' | 'number'; value?: string; onChange?: (v: string) => void };\n  }\n  export interface ElementAttributesProperty { props: {}; }\n  export interface ElementChildrenAttribute { children: {}; }\n  export interface IntrinsicAttributes { key?: string | number; }\n}\nexport function jsx(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function jsxs(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function Fragment(props: { children?: unknown }): JSX.Element;\n",
+        "index.tsx": "interface BtnProps { label: string; count: number; disabled?: boolean; }\nfunction Btn({ label, count, disabled }: BtnProps) {\n  return <button disabled={disabled}>{label}:{count}</button>;\n}\nconst base = { label: 'ok', count: 'bad' };\nexport const view = <Btn {...base} count={42} />;\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "jsx": "react-jsx",
+          "jsxImportSource": "./jsx-rt"
+        }
+      }
+    },
+    {
+      "id": "ext10_jsx_spread_props_missing_err",
+      "description": "JSX spread props missing required prop fails",
+      "expect_error": true,
+      "tags": [
+        "jsx",
+        "react-jsx",
+        "spread"
+      ],
+      "files": {
+        "jsx-rt/jsx-runtime.d.ts": "export namespace JSX {\n  export interface Element { readonly __brand: 'jsx-el'; }\n  export interface IntrinsicElements {\n    div: { id?: string; className?: string; children?: unknown };\n    span: { children?: unknown };\n    button: { disabled?: boolean; onClick?: (e: { clientX: number }) => void; children?: unknown };\n    input: { type?: 'text' | 'number'; value?: string; onChange?: (v: string) => void };\n  }\n  export interface ElementAttributesProperty { props: {}; }\n  export interface ElementChildrenAttribute { children: {}; }\n  export interface IntrinsicAttributes { key?: string | number; }\n}\nexport function jsx(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function jsxs(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function Fragment(props: { children?: unknown }): JSX.Element;\n",
+        "index.tsx": "interface BtnProps { label: string; count: number; }\nfunction Btn({ label, count }: BtnProps) {\n  return <button>{label}:{count}</button>;\n}\nconst partial = { label: 'ok' };\nexport const bad = <Btn {...partial} />;\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "jsx": "react-jsx",
+          "jsxImportSource": "./jsx-rt"
+        }
+      }
+    },
+    {
+      "id": "ext10_jsx_fragment_and_children_ok",
+      "description": "JSX Fragment <>...</> and typed children work under react-jsx",
+      "expect_error": false,
+      "tags": [
+        "jsx",
+        "react-jsx",
+        "fragment"
+      ],
+      "files": {
+        "jsx-rt/jsx-runtime.d.ts": "export namespace JSX {\n  export interface Element { readonly __brand: 'jsx-el'; }\n  export interface IntrinsicElements {\n    div: { id?: string; className?: string; children?: unknown };\n    span: { children?: unknown };\n    button: { disabled?: boolean; onClick?: (e: { clientX: number }) => void; children?: unknown };\n    input: { type?: 'text' | 'number'; value?: string; onChange?: (v: string) => void };\n  }\n  export interface ElementAttributesProperty { props: {}; }\n  export interface ElementChildrenAttribute { children: {}; }\n  export interface IntrinsicAttributes { key?: string | number; }\n}\nexport function jsx(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function jsxs(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function Fragment(props: { children?: unknown }): JSX.Element;\n",
+        "index.tsx": "export const view = (\n  <>\n    <div id=\"a\"><span>hi</span></div>\n    <input type=\"text\" value=\"abc\" onChange={(v) => { const s: string = v; void s; }} />\n  </>\n);\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "jsx": "react-jsx",
+          "jsxImportSource": "./jsx-rt"
+        }
+      }
+    },
+    {
+      "id": "ext10_jsx_intrinsic_wrong_prop_err",
+      "description": "JSX intrinsic element catches wrong literal union prop value",
+      "expect_error": true,
+      "tags": [
+        "jsx",
+        "react-jsx"
+      ],
+      "files": {
+        "jsx-rt/jsx-runtime.d.ts": "export namespace JSX {\n  export interface Element { readonly __brand: 'jsx-el'; }\n  export interface IntrinsicElements {\n    div: { id?: string; className?: string; children?: unknown };\n    span: { children?: unknown };\n    button: { disabled?: boolean; onClick?: (e: { clientX: number }) => void; children?: unknown };\n    input: { type?: 'text' | 'number'; value?: string; onChange?: (v: string) => void };\n  }\n  export interface ElementAttributesProperty { props: {}; }\n  export interface ElementChildrenAttribute { children: {}; }\n  export interface IntrinsicAttributes { key?: string | number; }\n}\nexport function jsx(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function jsxs(type: unknown, props: unknown, key?: unknown): JSX.Element;\nexport function Fragment(props: { children?: unknown }): JSX.Element;\n",
+        "index.tsx": "export const bad = <input type=\"checkbox\" />;\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "jsx": "react-jsx",
+          "jsxImportSource": "./jsx-rt"
+        }
+      }
+    },
+    {
+      "id": "ext10_dom_query_selector_input_ok",
+      "description": "DOM querySelector('input') narrows to HTMLInputElement | null with .value",
+      "expect_error": false,
+      "tags": [
+        "dom",
+        "HTMLElementTagNameMap"
+      ],
+      "files": {
+        "index.ts": "export function readInput(): string {\n  const el = document.querySelector('input');\n  return el ? el.value : '';\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "DOM"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_dom_query_selector_null_err",
+      "description": "DOM querySelector('input') without null check fails under strictNullChecks",
+      "expect_error": true,
+      "tags": [
+        "dom",
+        "strictNullChecks"
+      ],
+      "files": {
+        "index.ts": "export function bad(): string {\n  const el = document.querySelector('input');\n  return el.value;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "DOM"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_dom_canvas_context_ok",
+      "description": "document.createElement('canvas').getContext('2d') returns CanvasRenderingContext2D | null",
+      "expect_error": false,
+      "tags": [
+        "dom",
+        "HTMLElementTagNameMap"
+      ],
+      "files": {
+        "index.ts": "export function draw() {\n  const canvas = document.createElement('canvas');\n  const ctx = canvas.getContext('2d');\n  if (ctx) {\n    ctx.fillRect(0, 0, 100, 50);\n  }\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "DOM"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_dom_addeventlistener_events_ok",
+      "description": "addEventListener infers KeyboardEvent for 'keydown' and MouseEvent for 'click'",
+      "expect_error": false,
+      "tags": [
+        "dom",
+        "events"
+      ],
+      "files": {
+        "index.ts": "export function attach(el: HTMLElement) {\n  el.addEventListener('keydown', (e) => {\n    const key: string = e.key;\n    void key;\n  });\n  el.addEventListener('click', (e) => {\n    const x: number = e.clientX;\n    void x;\n  });\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "DOM"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_dom_addeventlistener_wrong_event_prop_err",
+      "description": "addEventListener('click') rejects KeyboardEvent-only property e.key on MouseEvent",
+      "expect_error": true,
+      "tags": [
+        "dom",
+        "events"
+      ],
+      "files": {
+        "index.ts": "export function attach(el: HTMLElement) {\n  el.addEventListener('click', (e) => {\n    const bad: string = e.key;\n    void bad;\n  });\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "DOM"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_dom_formdata_abort_url_clone_ok",
+      "description": "DOM FormData, AbortController/AbortSignal, URL/URLSearchParams, and structuredClone",
+      "expect_error": false,
+      "tags": [
+        "dom",
+        "web-apis"
+      ],
+      "files": {
+        "index.ts": "export function webApis() {\n  const fd = new FormData();\n  fd.append('name', 'mimir');\n  const ctrl = new AbortController();\n  const sig: AbortSignal = ctrl.signal;\n  const aborted: boolean = sig.aborted;\n  const u = new URL('https://example.com?a=1');\n  const a: string | null = u.searchParams.get('a');\n  const copy = structuredClone({ host: u.hostname, aborted, a });\n  const h: string = copy.host;\n  return h;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "DOM"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_dom_div_no_value_err",
+      "description": "HTMLDivElement from createElement('div') does not have .value property",
+      "expect_error": true,
+      "tags": [
+        "dom",
+        "HTMLElementTagNameMap"
+      ],
+      "files": {
+        "index.ts": "export function bad(): string {\n  const div = document.createElement('div');\n  return div.value;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "DOM"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_dom_url_searchparams_mismatch_err",
+      "description": "URLSearchParams.get() returns string | null and rejects direct string assignment",
+      "expect_error": true,
+      "tags": [
+        "dom",
+        "web-apis"
+      ],
+      "files": {
+        "index.ts": "export function bad(): string {\n  const u = new URL('https://example.com?q=test');\n  return u.searchParams.get('q');\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "DOM"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_dom_structured_clone_mismatch_err",
+      "description": "structuredClone preserves exact generic type T and rejects incompatible assignment",
+      "expect_error": true,
+      "tags": [
+        "dom",
+        "web-apis",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "export function bad(): number {\n  const cloned = structuredClone({ a: 'hello' });\n  return cloned.a;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "DOM"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_using_sync_disposable_ok",
+      "description": "TS 5.2 using accepts object implementing Symbol.dispose",
+      "expect_error": false,
+      "tags": [
+        "using",
+        "disposable",
+        "ts5.2"
+      ],
+      "files": {
+        "index.ts": "function openHandle(): Disposable & { read(): string } {\n  return {\n    read: () => 'data',\n    [Symbol.dispose]() {},\n  };\n}\nexport function work(): string {\n  using h = openHandle();\n  return h.read();\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "ESNext.Disposable"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_using_null_allowed_ok",
+      "description": "TS 5.2 using allows Disposable | null | undefined",
+      "expect_error": false,
+      "tags": [
+        "using",
+        "disposable",
+        "ts5.2"
+      ],
+      "files": {
+        "index.ts": "declare function maybeHandle(): Disposable | null;\nexport function work(): void {\n  using h = maybeHandle();\n  void h;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "ESNext.Disposable"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_using_non_disposable_err",
+      "description": "TS 5.2 using rejects object without Symbol.dispose (TS2850)",
+      "expect_error": true,
+      "tags": [
+        "using",
+        "disposable",
+        "ts2850"
+      ],
+      "files": {
+        "index.ts": "export function bad(): void {\n  using x = { close() {} };\n  void x;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "ESNext.Disposable"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_await_using_async_disposable_ok",
+      "description": "TS 5.2 await using accepts AsyncDisposable and Disposable",
+      "expect_error": false,
+      "tags": [
+        "using",
+        "async-disposable",
+        "ts5.2"
+      ],
+      "files": {
+        "index.ts": "function openConn(): AsyncDisposable & { query(): Promise<number> } {\n  return {\n    query: async () => 1,\n    async [Symbol.asyncDispose]() {},\n  };\n}\nexport async function run(): Promise<number> {\n  await using conn = openConn();\n  return await conn.query();\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "ESNext.Disposable"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_sync_using_rejects_async_only_err",
+      "description": "TS 5.2 sync using rejects AsyncDisposable-only resource",
+      "expect_error": true,
+      "tags": [
+        "using",
+        "async-disposable",
+        "ts5.2"
+      ],
+      "files": {
+        "index.ts": "declare function openAsync(): AsyncDisposable;\nexport function bad(): void {\n  using conn = openAsync();\n  void conn;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "ESNext.Disposable"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_await_using_outside_async_err",
+      "description": "TS 5.2 await using outside async function is an error",
+      "expect_error": true,
+      "tags": [
+        "using",
+        "async-disposable",
+        "ts5.2"
+      ],
+      "files": {
+        "index.ts": "declare function openAsync(): AsyncDisposable;\nexport function bad(): void {\n  await using conn = openAsync();\n  void conn;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "lib": [
+            "ES2022",
+            "ESNext.Disposable"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ext10_vite_define_config_plugins_ok",
+      "description": "Vite/Rolldown-like defineConfig with recursive PluginOption arrays, promises, and falsy entries",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "vite",
+        "recursive"
+      ],
+      "files": {
+        "index.ts": "interface Plugin {\n  name: string;\n  enforce?: 'pre' | 'post';\n  transform?: (code: string, id: string) => string | { code: string; map?: string | null } | null | void;\n}\ntype PluginOption = Plugin | false | null | undefined | Promise<PluginOption> | PluginOption[];\ninterface UserConfig {\n  root?: string;\n  plugins?: PluginOption[];\n  build?: { target?: string | string[]; sourcemap?: boolean | 'inline' | 'hidden' };\n}\ntype UserConfigExport = UserConfig | ((env: { mode: string }) => UserConfig | Promise<UserConfig>);\nfunction defineConfig(cfg: UserConfigExport): UserConfigExport { return cfg; }\n\nconst isProd = false;\nexport default defineConfig(({ mode }) => ({\n  root: '.',\n  plugins: [\n    { name: 'a', enforce: 'pre', transform: (code) => code.trim() },\n    isProd && { name: 'prod-only' },\n    [Promise.resolve({ name: 'async-p' }), null],\n  ],\n  build: { target: mode === 'dev' ? 'esnext' : ['es2022'], sourcemap: 'hidden' },\n}));\n"
+      }
+    },
+    {
+      "id": "ext10_vite_define_config_bad_enforce_err",
+      "description": "Vite/Rolldown-like defineConfig catches invalid enforce literal inside nested PluginOption",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "vite",
+        "recursive"
+      ],
+      "files": {
+        "index.ts": "interface Plugin {\n  name: string;\n  enforce?: 'pre' | 'post';\n}\ntype PluginOption = Plugin | false | null | undefined | PluginOption[];\ninterface UserConfig { plugins?: PluginOption[]; }\nfunction defineConfig(cfg: UserConfig): UserConfig { return cfg; }\n\nexport default defineConfig({\n  plugins: [[{ name: 'bad', enforce: 'middle' }]],\n});\n"
+      }
+    },
+    {
+      "id": "ext10_vite_define_config_bad_sourcemap_err",
+      "description": "Vite/Rolldown-like defineConfig catches invalid deep build.sourcemap value",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "vite"
+      ],
+      "files": {
+        "index.ts": "interface UserConfig {\n  build?: { sourcemap?: boolean | 'inline' | 'hidden' };\n}\nfunction defineConfig(cfg: UserConfig): UserConfig { return cfg; }\n\nexport default defineConfig({\n  build: { sourcemap: 'external' },\n});\n"
+      }
+    },
+    {
+      "id": "ext10_json_value_recursive_ok",
+      "description": "Recursive JsonValue type accepts arbitrarily nested JSON structures",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "recursive",
+        "json"
+      ],
+      "files": {
+        "index.ts": "type JsonPrimitive = string | number | boolean | null;\ntype JsonValue = JsonPrimitive | JsonObject | JsonArray;\ntype JsonObject = { [key: string]: JsonValue };\ntype JsonArray = JsonValue[];\n\nexport const payload: JsonValue = {\n  ok: true,\n  items: [1, 'two', null, { nested: [false] }],\n};\n"
+      }
+    },
+    {
+      "id": "ext10_json_value_rejects_fn_err",
+      "description": "Recursive JsonValue rejects function nested inside object",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "recursive",
+        "json"
+      ],
+      "files": {
+        "index.ts": "type JsonPrimitive = string | number | boolean | null;\ntype JsonValue = JsonPrimitive | { [key: string]: JsonValue } | JsonValue[];\nexport const bad: JsonValue = { nested: { fn: () => 1 } };\n"
+      }
+    },
+    {
+      "id": "ext10_branded_opaque_nominal_ok",
+      "description": "Unique-symbol branded nominal types allow validated construction and distinct functions",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "branded",
+        "unique-symbol"
+      ],
+      "files": {
+        "index.ts": "declare const brand: unique symbol;\ntype Brand<T, B extends string> = T & { readonly [brand]: B };\ntype Email = Brand<string, 'Email'>;\ntype UserId = Brand<string, 'UserId'>;\n\nconst asEmail = (s: string): Email => s as Email;\nconst asUserId = (s: string): UserId => s as UserId;\nfunction sendMail(to: Email, uid: UserId): string { return `${to}:${uid}`; }\n\nexport const res: string = sendMail(asEmail('a@b.c'), asUserId('u_1'));\n"
+      }
+    },
+    {
+      "id": "ext10_branded_opaque_swap_err",
+      "description": "Branded opaque types reject swapping Email and UserId arguments",
+      "expect_error": true,
+      "tags": [
+        "realworld",
+        "branded",
+        "unique-symbol"
+      ],
+      "files": {
+        "index.ts": "declare const brand: unique symbol;\ntype Brand<T, B extends string> = T & { readonly [brand]: B };\ntype Email = Brand<string, 'Email'>;\ntype UserId = Brand<string, 'UserId'>;\n\ndeclare const email: Email;\ndeclare const uid: UserId;\nfunction sendMail(to: Email, id: UserId): string { return `${to}:${id}`; }\n\nexport const bad = sendMail(uid, email);\n"
+      }
+    },
+    {
+      "id": "ext10_middleware_ctx_enrichment_ok",
+      "description": "Hono/Express-like middleware pipeline accumulates typed context keys across chained .use()",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "middleware",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "interface App<Ctx> {\n  use<Add extends object>(mw: (ctx: Ctx) => Add): App<Ctx & Add>;\n  handle(fn: (ctx: Ctx) => string): string;\n}\ndeclare const app: App<{ reqId: string }>;\nexport const res: string = app\n  .use((c) => ({ userId: c.reqId.length }))\n  .use((c) => ({ isAdmin: c.userId > 0 }))\n  .handle((c) => `${c.reqId}:${c.userId}:${c.isAdmin}`);\n"
+      }
+    },
+    {
+      "id": "ext10_option_combinator_chain_ok",
+      "description": "Option<T> algebraic data type with map, filter, and unwrapOr preserves type flow",
+      "expect_error": false,
+      "tags": [
+        "realworld",
+        "option",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "type Option<T> = { some: true; value: T } | { some: false };\nconst some = <T>(value: T): Option<T> => ({ some: true, value });\nconst none: Option<never> = { some: false };\nconst map = <T, U>(o: Option<T>, f: (v: T) => U): Option<U> => (o.some ? some(f(o.value)) : none);\nconst unwrapOr = <T>(o: Option<T>, def: T): T => (o.some ? o.value : def);\n\nexport const len: number = unwrapOr(map(some('hello'), (s) => s.length), 0);\n"
+      }
+    }
+  ]
+}

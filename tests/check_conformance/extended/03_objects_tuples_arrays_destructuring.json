@@ -1,0 +1,601 @@
+{
+  "category": "ext_objects_tuples_arrays_destructuring",
+  "cases": [
+    {
+      "id": "ext03_excess_nested_err",
+      "description": "Excess property check catches unknown property inside nested object literal",
+      "expect_error": true,
+      "tags": [
+        "objects",
+        "excess-property"
+      ],
+      "files": {
+        "index.ts": "interface Config { db: { host: string; port: number }; }\nexport const cfg: Config = { db: { host: '127.0.0.1', port: 5432, ssl: true } };\n"
+      }
+    },
+    {
+      "id": "ext03_excess_union_target_ok",
+      "description": "Object literal matching one branch of union passes excess property check",
+      "expect_error": false,
+      "tags": [
+        "objects",
+        "excess-property",
+        "union"
+      ],
+      "files": {
+        "index.ts": "type Shape = { kind: 'circle'; radius: number } | { kind: 'rect'; w: number; h: number };\nexport const s: Shape = { kind: 'rect', w: 10, h: 20 };\n"
+      }
+    },
+    {
+      "id": "ext03_excess_union_target_err",
+      "description": "Object literal with property absent from every union member fails excess check",
+      "expect_error": true,
+      "tags": [
+        "objects",
+        "excess-property",
+        "union"
+      ],
+      "files": {
+        "index.ts": "type Shape = { kind: 'circle'; radius: number } | { kind: 'rect'; w: number; h: number };\nexport const s: Shape = { kind: 'circle', radius: 5, color: 'red' };\n"
+      }
+    },
+    {
+      "id": "ext03_weak_type_disjoint_err",
+      "description": "Weak type detection rejects non-fresh object with zero overlapping properties (TS2559)",
+      "expect_error": true,
+      "tags": [
+        "objects",
+        "weak-type",
+        "ts2559"
+      ],
+      "files": {
+        "index.ts": "interface Options { timeout?: number; retries?: number; }\nconst unrelated = { verbose: true };\nexport const opts: Options = unrelated;\n"
+      }
+    },
+    {
+      "id": "ext03_fresh_vs_nonfresh_ok",
+      "description": "Non-fresh variable with extra properties is structurally assignable to narrower interface",
+      "expect_error": false,
+      "tags": [
+        "objects",
+        "structural"
+      ],
+      "files": {
+        "index.ts": "interface Point { x: number; y: number; }\nconst point3d = { x: 1, y: 2, z: 3 };\nexport const p: Point = point3d;\n"
+      }
+    },
+    {
+      "id": "ext03_spread_override_type_ok",
+      "description": "Object spread overriding property replaces its type in resulting object",
+      "expect_error": false,
+      "tags": [
+        "objects",
+        "spread"
+      ],
+      "files": {
+        "index.ts": "const base = { id: '1', count: 'zero' };\nconst updated = { ...base, count: 0 };\nexport const n: number = updated.count;\nexport const id: string = updated.id;\n"
+      }
+    },
+    {
+      "id": "ext03_spread_missing_required_err",
+      "description": "Object spread missing required property of target interface fails",
+      "expect_error": true,
+      "tags": [
+        "objects",
+        "spread"
+      ],
+      "files": {
+        "index.ts": "interface Full { a: number; b: string; c: boolean; }\nconst part = { a: 1, b: 'x' };\nexport const bad: Full = { ...part };\n"
+      }
+    },
+    {
+      "id": "ext03_optional_default_allows_undef_ok",
+      "description": "Without exactOptionalPropertyTypes, optional property accepts explicit undefined",
+      "expect_error": false,
+      "tags": [
+        "objects",
+        "optional"
+      ],
+      "files": {
+        "index.ts": "interface Opts { label?: string; }\nexport const o: Opts = { label: undefined };\n"
+      }
+    },
+    {
+      "id": "ext03_exact_optional_rejects_undef_err",
+      "description": "With exactOptionalPropertyTypes, optional property rejects explicit undefined",
+      "expect_error": true,
+      "tags": [
+        "objects",
+        "optional",
+        "exactOptionalPropertyTypes"
+      ],
+      "files": {
+        "index.ts": "interface Opts { label?: string; }\nexport const o: Opts = { label: undefined };\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "exactOptionalPropertyTypes": true
+        }
+      }
+    },
+    {
+      "id": "ext03_exact_optional_explicit_union_ok",
+      "description": "With exactOptionalPropertyTypes, label?: string | undefined permits explicit undefined",
+      "expect_error": false,
+      "tags": [
+        "objects",
+        "optional",
+        "exactOptionalPropertyTypes"
+      ],
+      "files": {
+        "index.ts": "interface Opts { label?: string | undefined; }\nexport const o1: Opts = {};\nexport const o2: Opts = { label: undefined };\nexport const o3: Opts = { label: 'ok' };\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "exactOptionalPropertyTypes": true
+        }
+      }
+    },
+    {
+      "id": "ext03_index_sig_named_conflict_err",
+      "description": "Named property incompatible with string index signature fails (TS2411)",
+      "expect_error": true,
+      "tags": [
+        "index-signature",
+        "ts2411"
+      ],
+      "files": {
+        "index.ts": "export interface Dict {\n  [key: string]: number;\n  name: string;\n}\n"
+      }
+    },
+    {
+      "id": "ext03_index_sig_num_str_conflict_err",
+      "description": "Numeric index signature must be assignable to string index signature (TS2413)",
+      "expect_error": true,
+      "tags": [
+        "index-signature",
+        "ts2413"
+      ],
+      "files": {
+        "index.ts": "export interface BadDict {\n  [key: string]: number;\n  [index: number]: string;\n}\n"
+      }
+    },
+    {
+      "id": "ext03_index_sig_symbol_ok",
+      "description": "Symbol index signature allows arbitrary symbol keys while keeping string keys separate",
+      "expect_error": false,
+      "tags": [
+        "index-signature",
+        "symbol"
+      ],
+      "files": {
+        "index.ts": "interface SymBag {\n  [key: symbol]: number;\n  label: string;\n}\nconst k = Symbol('k');\nexport const bag: SymBag = { label: 'ok', [k]: 42 };\nexport const v: number = bag[k];\n"
+      }
+    },
+    {
+      "id": "ext03_index_sig_template_literal_ok",
+      "description": "TS 4.4 template literal index signature constrains matching keys only",
+      "expect_error": false,
+      "tags": [
+        "index-signature",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "interface DataAttrs {\n  id: number;\n  [key: `data-${string}`]: string;\n}\nexport const el: DataAttrs = { id: 1, 'data-role': 'button', 'data-state': 'open' };\nexport const r: string = el['data-role'];\n"
+      }
+    },
+    {
+      "id": "ext03_index_sig_template_literal_err",
+      "description": "TS 4.4 template literal index signature rejects wrong value type on matching key",
+      "expect_error": true,
+      "tags": [
+        "index-signature",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "interface DataAttrs {\n  [key: `data-${string}`]: string;\n}\nexport const bad: DataAttrs = { 'data-count': 42 };\n"
+      }
+    },
+    {
+      "id": "ext03_no_prop_access_index_sig_err",
+      "description": "noPropertyAccessFromIndexSignature forbids dot access on index-signature key (TS4111)",
+      "expect_error": true,
+      "tags": [
+        "index-signature",
+        "noPropertyAccessFromIndexSignature",
+        "ts4111"
+      ],
+      "files": {
+        "index.ts": "interface Env { NODE_ENV: string; [key: string]: string; }\nexport function read(env: Env) {\n  return env.API_URL;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noPropertyAccessFromIndexSignature": true
+        }
+      }
+    },
+    {
+      "id": "ext03_no_prop_access_index_sig_ok",
+      "description": "noPropertyAccessFromIndexSignature allows dot access on declared property and bracket on index key",
+      "expect_error": false,
+      "tags": [
+        "index-signature",
+        "noPropertyAccessFromIndexSignature"
+      ],
+      "files": {
+        "index.ts": "interface Env { NODE_ENV: string; [key: string]: string; }\nexport function read(env: Env): [string, string] {\n  return [env.NODE_ENV, env['API_URL']];\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noPropertyAccessFromIndexSignature": true
+        }
+      }
+    },
+    {
+      "id": "ext03_unchecked_index_tuple_fixed_ok",
+      "description": "Under noUncheckedIndexedAccess, fixed tuple index is NOT undefined",
+      "expect_error": false,
+      "tags": [
+        "tuple",
+        "noUncheckedIndexedAccess"
+      ],
+      "files": {
+        "index.ts": "const pair: [string, number] = ['a', 1];\nexport const s: string = pair[0];\nexport const n: number = pair[1];\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noUncheckedIndexedAccess": true
+        }
+      }
+    },
+    {
+      "id": "ext03_unchecked_index_record_err",
+      "description": "Under noUncheckedIndexedAccess, Record lookup includes undefined",
+      "expect_error": true,
+      "tags": [
+        "index-signature",
+        "noUncheckedIndexedAccess"
+      ],
+      "files": {
+        "index.ts": "const scores: Record<string, number> = { alice: 10 };\nexport const n: number = scores['alice'];\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noUncheckedIndexedAccess": true
+        }
+      }
+    },
+    {
+      "id": "ext03_readonly_array_covariant_ok",
+      "description": "Mutable string[] is assignable to readonly (string | number)[]",
+      "expect_error": false,
+      "tags": [
+        "readonly",
+        "array"
+      ],
+      "files": {
+        "index.ts": "const xs: string[] = ['a', 'b'];\nexport const ro: readonly (string | number)[] = xs;\n"
+      }
+    },
+    {
+      "id": "ext03_readonly_array_to_mutable_err",
+      "description": "readonly string[] is NOT assignable to mutable string[]",
+      "expect_error": true,
+      "tags": [
+        "readonly",
+        "array"
+      ],
+      "files": {
+        "index.ts": "const ro: readonly string[] = ['a'];\nexport const mut: string[] = ro;\n"
+      }
+    },
+    {
+      "id": "ext03_readonly_tuple_mutate_err",
+      "description": "Mutating element of readonly tuple is rejected",
+      "expect_error": true,
+      "tags": [
+        "readonly",
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "const t: readonly [number, string] = [1, 'a'];\nt[0] = 2;\nexport { t };\n"
+      }
+    },
+    {
+      "id": "ext03_readonly_shallow_nested_ok",
+      "description": "Readonly<T> is shallow so nested mutable objects remain writable",
+      "expect_error": false,
+      "tags": [
+        "readonly",
+        "objects"
+      ],
+      "files": {
+        "index.ts": "interface Outer { inner: { count: number }; }\nconst o: Readonly<Outer> = { inner: { count: 1 } };\no.inner.count = 2;\nexport { o };\n"
+      }
+    },
+    {
+      "id": "ext03_readonly_top_write_err",
+      "description": "Readonly<T> rejects reassignment of top-level property",
+      "expect_error": true,
+      "tags": [
+        "readonly",
+        "objects"
+      ],
+      "files": {
+        "index.ts": "interface Outer { inner: { count: number }; }\nconst o: Readonly<Outer> = { inner: { count: 1 } };\no.inner = { count: 2 };\nexport { o };\n"
+      }
+    },
+    {
+      "id": "ext03_tuple_labeled_optional_ok",
+      "description": "Labeled tuple with optional trailing elements accepts omitted or present args",
+      "expect_error": false,
+      "tags": [
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "type Range = [start: number, end: number, step?: number];\nexport const r1: Range = [0, 10];\nexport const r2: Range = [0, 10, 2];\n"
+      }
+    },
+    {
+      "id": "ext03_tuple_required_after_optional_err",
+      "description": "Required tuple element cannot follow optional tuple element (TS1257)",
+      "expect_error": true,
+      "tags": [
+        "tuple",
+        "ts1257"
+      ],
+      "files": {
+        "index.ts": "export type Bad = [a?: number, b: string];\n"
+      }
+    },
+    {
+      "id": "ext03_tuple_leading_rest_ok",
+      "description": "TS 4.2 leading rest element [...string[], number] matches variable prefix",
+      "expect_error": false,
+      "tags": [
+        "tuple",
+        "variadic-tuple"
+      ],
+      "files": {
+        "index.ts": "type Leading = [...string[], number];\nexport const a: Leading = [1];\nexport const b: Leading = ['x', 'y', 2];\n"
+      }
+    },
+    {
+      "id": "ext03_tuple_leading_rest_err",
+      "description": "Leading rest tuple [...string[], number] rejects wrong final element type",
+      "expect_error": true,
+      "tags": [
+        "tuple",
+        "variadic-tuple"
+      ],
+      "files": {
+        "index.ts": "type Leading = [...string[], number];\nexport const bad: Leading = ['x', 'y'];\n"
+      }
+    },
+    {
+      "id": "ext03_tuple_middle_rest_ok",
+      "description": "TS 4.2 middle rest element [boolean, ...string[], number]",
+      "expect_error": false,
+      "tags": [
+        "tuple",
+        "variadic-tuple"
+      ],
+      "files": {
+        "index.ts": "type Mid = [boolean, ...string[], number];\nexport const a: Mid = [true, 0];\nexport const b: Mid = [false, 'a', 'b', 9];\nexport const first: boolean = b[0];\n"
+      }
+    },
+    {
+      "id": "ext03_tuple_middle_rest_err",
+      "description": "Middle rest tuple rejects non-string in middle position",
+      "expect_error": true,
+      "tags": [
+        "tuple",
+        "variadic-tuple"
+      ],
+      "files": {
+        "index.ts": "type Mid = [boolean, ...string[], number];\nexport const bad: Mid = [true, 42, 99];\n"
+      }
+    },
+    {
+      "id": "ext03_tuple_double_rest_err",
+      "description": "Tuple type cannot have two unbounded rest elements (TS1262)",
+      "expect_error": true,
+      "tags": [
+        "tuple",
+        "ts1262"
+      ],
+      "files": {
+        "index.ts": "export type Bad = [...string[], ...number[]];\n"
+      }
+    },
+    {
+      "id": "ext03_tuple_length_mismatch_err",
+      "description": "Fixed tuple rejects too many elements",
+      "expect_error": true,
+      "tags": [
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "export const pair: [number, string] = [1, 'a', true];\n"
+      }
+    },
+    {
+      "id": "ext03_tuple_oob_index_err",
+      "description": "Out-of-bounds literal index on fixed tuple is rejected (TS2493)",
+      "expect_error": true,
+      "tags": [
+        "tuple",
+        "ts2493"
+      ],
+      "files": {
+        "index.ts": "const pair: [number, string] = [1, 'a'];\nexport const bad = pair[2];\n"
+      }
+    },
+    {
+      "id": "ext03_destructure_deep_defaults_ok",
+      "description": "Deep nested object & tuple destructuring with defaults infers narrowed types",
+      "expect_error": false,
+      "tags": [
+        "destructuring"
+      ],
+      "files": {
+        "index.ts": "interface Payload {\n  user?: { name: string; scores: [number, number] };\n  meta: { retries?: number };\n}\nexport function read(p: Payload) {\n  const {\n    user: { name, scores: [first, second] } = { name: 'anon', scores: [0, 0] },\n    meta: { retries = 3 },\n  } = p;\n  const s: string = name;\n  const n: number = first + second + retries;\n  return { s, n };\n}\n"
+      }
+    },
+    {
+      "id": "ext03_destructure_object_rest_ok",
+      "description": "Object rest omits destructured keys and preserves remaining property types",
+      "expect_error": false,
+      "tags": [
+        "destructuring",
+        "rest"
+      ],
+      "files": {
+        "index.ts": "const full = { id: 1, secret: 'pw', name: 'ada', active: true };\nconst { secret, ...pub } = full;\nexport const s: string = secret;\nexport const clean: { id: number; name: string; active: boolean } = pub;\n"
+      }
+    },
+    {
+      "id": "ext03_destructure_object_rest_omitted_err",
+      "description": "Accessing omitted key on object rest result fails",
+      "expect_error": true,
+      "tags": [
+        "destructuring",
+        "rest"
+      ],
+      "files": {
+        "index.ts": "const full = { id: 1, secret: 'pw', name: 'ada' };\nconst { secret, ...pub } = full;\nvoid secret;\nexport const bad = pub.secret;\n"
+      }
+    },
+    {
+      "id": "ext03_destructure_tuple_rest_ok",
+      "description": "Array rest destructuring on tuple produces exact tail tuple",
+      "expect_error": false,
+      "tags": [
+        "destructuring",
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "const tuple: [string, number, boolean] = ['a', 1, true];\nconst [head, ...tail] = tuple;\nexport const h: string = head;\nexport const t: [number, boolean] = tail;\n"
+      }
+    },
+    {
+      "id": "ext03_destructure_nullable_err",
+      "description": "Destructuring potentially undefined property without default fails",
+      "expect_error": true,
+      "tags": [
+        "destructuring",
+        "strictNullChecks"
+      ],
+      "files": {
+        "index.ts": "interface Wrapper { inner?: { x: number }; }\nexport function bad(w: Wrapper) {\n  const { inner: { x } } = w;\n  return x;\n}\n"
+      }
+    },
+    {
+      "id": "ext03_destructure_rename_type_err",
+      "description": "Renamed destructured variable preserves source property type and catches mismatch",
+      "expect_error": true,
+      "tags": [
+        "destructuring"
+      ],
+      "files": {
+        "index.ts": "const obj = { count: 42 };\nconst { count: label } = obj;\nexport const bad: string = label;\n"
+      }
+    },
+    {
+      "id": "ext03_computed_const_key_ok",
+      "description": "Computed property with const string literal key produces known named property",
+      "expect_error": false,
+      "tags": [
+        "objects",
+        "computed-property"
+      ],
+      "files": {
+        "index.ts": "const KEY = 'status';\nconst obj = { [KEY]: 200 };\nexport const s: number = obj.status;\n"
+      }
+    },
+    {
+      "id": "ext03_computed_dynamic_key_ok",
+      "description": "Computed property with dynamic string key produces string index signature",
+      "expect_error": false,
+      "tags": [
+        "objects",
+        "computed-property"
+      ],
+      "files": {
+        "index.ts": "export function make(k: string): Record<string, number> {\n  return { [k]: 1 };\n}\n"
+      }
+    },
+    {
+      "id": "ext03_computed_const_key_err",
+      "description": "Computed property with const literal key rejects wrong property access",
+      "expect_error": true,
+      "tags": [
+        "objects",
+        "computed-property"
+      ],
+      "files": {
+        "index.ts": "const KEY = 'status';\nconst obj = { [KEY]: 200 };\nexport const bad = obj.other;\n"
+      }
+    },
+    {
+      "id": "ext03_divergent_get_set_ok",
+      "description": "TS 4.3 getter and setter with divergent types (wider setter accepts string | number)",
+      "expect_error": false,
+      "tags": [
+        "accessors",
+        "ts4.3"
+      ],
+      "files": {
+        "index.ts": "class Meter {\n  #val = 0;\n  get size(): number { return this.#val; }\n  set size(v: string | number) { this.#val = Number(v); }\n}\nconst m = new Meter();\nm.size = '42';\nm.size = 10;\nexport const n: number = m.size;\n"
+      }
+    },
+    {
+      "id": "ext03_divergent_get_set_write_err",
+      "description": "Divergent setter rejects type outside setter parameter union",
+      "expect_error": true,
+      "tags": [
+        "accessors",
+        "ts4.3"
+      ],
+      "files": {
+        "index.ts": "class Meter {\n  #val = 0;\n  get size(): number { return this.#val; }\n  set size(v: string | number) { this.#val = Number(v); }\n}\nconst m = new Meter();\nm.size = true;\nexport { m };\n"
+      }
+    },
+    {
+      "id": "ext03_divergent_get_set_unrelated_ts51_ok",
+      "description": "TS 5.1 allows completely unrelated getter and setter types",
+      "expect_error": false,
+      "tags": [
+        "accessors",
+        "ts5.1"
+      ],
+      "files": {
+        "index.ts": "class Formatter {\n  #raw = 0;\n  get value(): string { return String(this.#raw); }\n  set value(v: number) { this.#raw = v; }\n}\nconst f = new Formatter();\nf.value = 123;\nexport const s: string = f.value;\n"
+      }
+    },
+    {
+      "id": "ext03_interface_vs_type_index_sig_ok",
+      "description": "Type alias object has implicit index signature assignable to Record<string, unknown>",
+      "expect_error": false,
+      "tags": [
+        "objects",
+        "index-signature"
+      ],
+      "files": {
+        "index.ts": "type EventPayload = { id: string; count: number };\nfunction inspect(rec: Record<string, unknown>): number {\n  return Object.keys(rec).length;\n}\nconst ev: EventPayload = { id: 'e1', count: 3 };\nexport const n: number = inspect(ev);\n"
+      }
+    },
+    {
+      "id": "ext03_tuple_trailing_rest_readonly_ok",
+      "description": "Readonly trailing rest tuple allows slicing and indexed access of fixed prefix",
+      "expect_error": false,
+      "tags": [
+        "tuple",
+        "readonly"
+      ],
+      "files": {
+        "index.ts": "type Cmd = readonly [bin: string, ...args: string[]];\nconst cmd: Cmd = ['git', 'status', '-s'];\nexport const bin: string = cmd[0];\nexport const rest: string[] = cmd.slice(1);\n"
+      }
+    }
+  ]
+}

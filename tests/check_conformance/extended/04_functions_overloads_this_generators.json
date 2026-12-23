@@ -1,0 +1,560 @@
+{
+  "category": "ext_functions_overloads_this_generators",
+  "cases": [
+    {
+      "id": "ext04_overload_order_specific_ok",
+      "description": "Overload resolution selects more specific literal overload before general string overload",
+      "expect_error": false,
+      "tags": [
+        "overloads"
+      ],
+      "files": {
+        "index.ts": "function create(tag: 'a'): { href: string };\nfunction create(tag: 'img'): { src: string };\nfunction create(tag: string): { tag: string };\nfunction create(tag: string) {\n  if (tag === 'a') return { href: '' };\n  if (tag === 'img') return { src: '' };\n  return { tag };\n}\nexport const link: { href: string } = create('a');\nexport const img: { src: string } = create('img');\nexport const other: { tag: string } = create('div');\n"
+      }
+    },
+    {
+      "id": "ext04_overload_impl_hidden_err",
+      "description": "Overload implementation signature is NOT callable directly with union arg",
+      "expect_error": true,
+      "tags": [
+        "overloads"
+      ],
+      "files": {
+        "index.ts": "function fmt(x: string): string;\nfunction fmt(x: number): number;\nfunction fmt(x: string | number): string | number {\n  return x;\n}\ndeclare const val: string | number;\nexport const bad = fmt(val);\n"
+      }
+    },
+    {
+      "id": "ext04_overload_impl_incompatible_err",
+      "description": "Overload implementation signature incompatible with declared overload fails (TS2394)",
+      "expect_error": true,
+      "tags": [
+        "overloads",
+        "ts2394"
+      ],
+      "files": {
+        "index.ts": "export function parse(x: string): number;\nexport function parse(x: number): string;\nexport function parse(x: string): number {\n  return x.length;\n}\n"
+      }
+    },
+    {
+      "id": "ext04_overload_generic_ok",
+      "description": "Generic function overloads select distinct return types for array vs scalar",
+      "expect_error": false,
+      "tags": [
+        "overloads",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "function wrap<T>(x: T[]): T[];\nfunction wrap<T>(x: T): [T];\nfunction wrap<T>(x: T | T[]): T[] {\n  return Array.isArray(x) ? x : [x];\n}\nexport const a: number[] = wrap([1, 2]);\nexport const b: [string] = wrap('hi');\n"
+      }
+    },
+    {
+      "id": "ext04_overload_method_ok",
+      "description": "Class method overloads resolve correctly per argument shape",
+      "expect_error": false,
+      "tags": [
+        "overloads",
+        "classes"
+      ],
+      "files": {
+        "index.ts": "class Store {\n  get(key: string): string | undefined;\n  get(key: string, fallback: string): string;\n  get(key: string, fallback?: string): string | undefined {\n    return fallback ?? (key ? 'val' : undefined);\n  }\n}\nconst s = new Store();\nexport const a: string | undefined = s.get('k');\nexport const b: string = s.get('k', 'def');\n"
+      }
+    },
+    {
+      "id": "ext04_overload_method_err",
+      "description": "Class method overload rejects assigning optional return to non-undefined",
+      "expect_error": true,
+      "tags": [
+        "overloads",
+        "classes"
+      ],
+      "files": {
+        "index.ts": "class Store {\n  get(key: string): string | undefined;\n  get(key: string, fallback: string): string;\n  get(key: string, fallback?: string): string | undefined {\n    return fallback;\n  }\n}\nconst s = new Store();\nexport const bad: string = s.get('k');\n"
+      }
+    },
+    {
+      "id": "ext04_overload_ctor_ok",
+      "description": "Class constructor overloads typecheck multiple construction arities",
+      "expect_error": false,
+      "tags": [
+        "overloads",
+        "constructors"
+      ],
+      "files": {
+        "index.ts": "class Vec2 {\n  x: number;\n  y: number;\n  constructor(xy: number);\n  constructor(x: number, y: number);\n  constructor(a: number, b?: number) {\n    this.x = a;\n    this.y = b ?? a;\n  }\n}\nexport const v1 = new Vec2(5);\nexport const v2 = new Vec2(3, 4);\n"
+      }
+    },
+    {
+      "id": "ext04_overload_ctor_err",
+      "description": "Class constructor overload rejects unmatched argument types",
+      "expect_error": true,
+      "tags": [
+        "overloads",
+        "constructors"
+      ],
+      "files": {
+        "index.ts": "class Vec2 {\n  x: number;\n  y: number;\n  constructor(xy: number);\n  constructor(x: number, y: number);\n  constructor(a: number, b?: number) {\n    this.x = a;\n    this.y = b ?? a;\n  }\n}\nexport const bad = new Vec2('3', 4);\n"
+      }
+    },
+    {
+      "id": "ext04_overload_contextual_cb_ok",
+      "description": "Overloaded listener registration contextually types callback parameter per event literal",
+      "expect_error": false,
+      "tags": [
+        "overloads",
+        "contextual-typing"
+      ],
+      "files": {
+        "index.ts": "interface Bus {\n  on(event: 'click', cb: (x: number, y: number) => void): void;\n  on(event: 'error', cb: (err: Error) => void): void;\n}\ndeclare const bus: Bus;\nbus.on('click', (x, y) => { const sum: number = x + y; void sum; });\nbus.on('error', (err) => { const m: string = err.message; void m; });\nexport { bus };\n"
+      }
+    },
+    {
+      "id": "ext04_overload_contextual_cb_err",
+      "description": "Overloaded callback catches invalid property access on contextually typed param",
+      "expect_error": true,
+      "tags": [
+        "overloads",
+        "contextual-typing"
+      ],
+      "files": {
+        "index.ts": "interface Bus {\n  on(event: 'click', cb: (x: number, y: number) => void): void;\n  on(event: 'error', cb: (err: Error) => void): void;\n}\ndeclare const bus: Bus;\nbus.on('error', (err) => {\n  const bad: number = err.nonexistent;\n  void bad;\n});\n"
+      }
+    },
+    {
+      "id": "ext04_this_param_valid_ok",
+      "description": "Explicit this parameter allows calling method on compatible receiver",
+      "expect_error": false,
+      "tags": [
+        "this-param"
+      ],
+      "files": {
+        "index.ts": "interface Counter { count: number; inc(this: Counter, n: number): number; }\nconst c: Counter = {\n  count: 0,\n  inc(n) { this.count += n; return this.count; },\n};\nexport const v: number = c.inc(5);\n"
+      }
+    },
+    {
+      "id": "ext04_this_param_wrong_receiver_err",
+      "description": "Calling method with explicit this parameter on incompatible receiver fails (TS2684)",
+      "expect_error": true,
+      "tags": [
+        "this-param",
+        "ts2684"
+      ],
+      "files": {
+        "index.ts": "interface Counter { count: number; inc(this: Counter): number; }\ndeclare const c: Counter;\nconst detached = c.inc;\nexport const bad = detached();\n"
+      }
+    },
+    {
+      "id": "ext04_this_void_detached_ok",
+      "description": "Method declaring this: void can be called detached without a receiver",
+      "expect_error": false,
+      "tags": [
+        "this-param"
+      ],
+      "files": {
+        "index.ts": "class Logger {\n  log(this: void, msg: string): string {\n    return msg;\n  }\n}\nconst fn = new Logger().log;\nexport const out: string = fn('hello');\n"
+      }
+    },
+    {
+      "id": "ext04_this_param_utilities_ok",
+      "description": "ThisParameterType and OmitThisParameter extract and strip explicit this parameter",
+      "expect_error": false,
+      "tags": [
+        "this-param",
+        "utility-types"
+      ],
+      "files": {
+        "index.ts": "function greet(this: { name: string }, prefix: string): string {\n  return `${prefix} ${this.name}`;\n}\ntype Ctx = ThisParameterType<typeof greet>;\ntype Plain = OmitThisParameter<typeof greet>;\nexport const ctx: Ctx = { name: 'ada' };\nexport const bound: Plain = greet.bind(ctx);\nexport const msg: string = bound('Hello');\n"
+      }
+    },
+    {
+      "id": "ext04_this_param_utilities_err",
+      "description": "ThisParameterType catches missing property on extracted this context",
+      "expect_error": true,
+      "tags": [
+        "this-param",
+        "utility-types"
+      ],
+      "files": {
+        "index.ts": "function greet(this: { name: string }, prefix: string): string {\n  return `${prefix} ${this.name}`;\n}\ntype Ctx = ThisParameterType<typeof greet>;\nexport const bad: Ctx = { id: 1 };\n"
+      }
+    },
+    {
+      "id": "ext04_thistype_descriptor_ok",
+      "description": "ThisType<T> provides contextual this type inside object literal methods",
+      "expect_error": false,
+      "tags": [
+        "this-param",
+        "ThisType"
+      ],
+      "files": {
+        "index.ts": "type ObjectDescriptor<D, M> = {\n  data?: D;\n  methods?: M & ThisType<D & M>;\n};\ndeclare function makeObject<D, M>(desc: ObjectDescriptor<D, M>): D & M;\n\nconst obj = makeObject({\n  data: { x: 0, y: 0 },\n  methods: {\n    moveBy(dx: number, dy: number) {\n      this.x += dx;\n      this.y += dy;\n    },\n  },\n});\nobj.moveBy(3, 4);\nexport const x: number = obj.x;\n"
+      }
+    },
+    {
+      "id": "ext04_thistype_descriptor_err",
+      "description": "ThisType<T> catches nonexistent property access on contextual this",
+      "expect_error": true,
+      "tags": [
+        "this-param",
+        "ThisType"
+      ],
+      "files": {
+        "index.ts": "type ObjectDescriptor<D, M> = {\n  data?: D;\n  methods?: M & ThisType<D & M>;\n};\ndeclare function makeObject<D, M>(desc: ObjectDescriptor<D, M>): D & M;\n\nexport const obj = makeObject({\n  data: { x: 0 },\n  methods: {\n    bad() {\n      return this.nonexistent;\n    },\n  },\n});\n"
+      }
+    },
+    {
+      "id": "ext04_bind_call_apply_ok",
+      "description": "strictBindCallApply validates call, apply, and partial bind arguments",
+      "expect_error": false,
+      "tags": [
+        "strictBindCallApply"
+      ],
+      "files": {
+        "index.ts": "function format(this: { sep: string }, a: string, b: number): string {\n  return `${a}${this.sep}${b}`;\n}\nconst ctx = { sep: ':' };\nexport const r1: string = format.call(ctx, 'id', 7);\nexport const r2: string = format.apply(ctx, ['id', 8]);\nconst bound = format.bind(ctx, 'id');\nexport const r3: string = bound(9);\n"
+      }
+    },
+    {
+      "id": "ext04_call_wrong_arg_err",
+      "description": "strictBindCallApply catches wrong argument type in .call()",
+      "expect_error": true,
+      "tags": [
+        "strictBindCallApply"
+      ],
+      "files": {
+        "index.ts": "function add(a: number, b: number): number { return a + b; }\nexport const bad = add.call(undefined, 1, 'two');\n"
+      }
+    },
+    {
+      "id": "ext04_apply_wrong_tuple_err",
+      "description": "strictBindCallApply catches wrong argument tuple in .apply()",
+      "expect_error": true,
+      "tags": [
+        "strictBindCallApply"
+      ],
+      "files": {
+        "index.ts": "function add(a: number, b: number): number { return a + b; }\nexport const bad = add.apply(undefined, [1]);\n"
+      }
+    },
+    {
+      "id": "ext04_bind_wrong_remaining_arg_err",
+      "description": "strictBindCallApply catches wrong type for remaining parameter after .bind()",
+      "expect_error": true,
+      "tags": [
+        "strictBindCallApply"
+      ],
+      "files": {
+        "index.ts": "function pair(a: string, b: number): [string, number] { return [a, b]; }\nconst bound = pair.bind(null, 'key');\nexport const bad = bound('not-a-number');\n"
+      }
+    },
+    {
+      "id": "ext04_rest_tuple_params_ok",
+      "description": "Function rest parameter typed with tuple containing optional element",
+      "expect_error": false,
+      "tags": [
+        "functions",
+        "tuple",
+        "rest"
+      ],
+      "files": {
+        "index.ts": "function log(...args: [level: 'info' | 'err', msg: string, code?: number]): string {\n  return `${args[0]}:${args[1]}:${args[2] ?? 0}`;\n}\nexport const a = log('info', 'started');\nexport const b = log('err', 'failed', 500);\n"
+      }
+    },
+    {
+      "id": "ext04_rest_tuple_params_err",
+      "description": "Rest tuple parameter rejects missing required element",
+      "expect_error": true,
+      "tags": [
+        "functions",
+        "tuple",
+        "rest"
+      ],
+      "files": {
+        "index.ts": "function log(...args: [level: 'info' | 'err', msg: string]): string {\n  return `${args[0]}:${args[1]}`;\n}\nexport const bad = log('info');\n"
+      }
+    },
+    {
+      "id": "ext04_optional_before_required_err",
+      "description": "Required parameter cannot follow optional parameter (TS1016)",
+      "expect_error": true,
+      "tags": [
+        "functions",
+        "ts1016"
+      ],
+      "files": {
+        "index.ts": "export function bad(a?: number, b: string) {\n  return `${a}${b}`;\n}\n"
+      }
+    },
+    {
+      "id": "ext04_default_param_before_required_ok",
+      "description": "Default-initialized parameter before required parameter is valid and accepts undefined",
+      "expect_error": false,
+      "tags": [
+        "functions",
+        "defaults"
+      ],
+      "files": {
+        "index.ts": "function make(prefix: string = 'id', num: number): string {\n  return `${prefix}_${num}`;\n}\nexport const a: string = make(undefined, 1);\nexport const b: string = make('u', 2);\n"
+      }
+    },
+    {
+      "id": "ext04_param_destructure_default_ok",
+      "description": "Destructured object parameter with nested defaults allows zero-argument call",
+      "expect_error": false,
+      "tags": [
+        "functions",
+        "destructuring"
+      ],
+      "files": {
+        "index.ts": "interface Opts { host?: string; port?: number; }\nfunction connect({ host = 'localhost', port = 8080 }: Opts = {}): string {\n  return `${host}:${port}`;\n}\nexport const a: string = connect();\nexport const b: string = connect({ port: 3000 });\n"
+      }
+    },
+    {
+      "id": "ext04_param_destructure_mismatch_err",
+      "description": "Destructured parameter catches wrong property value type at call site",
+      "expect_error": true,
+      "tags": [
+        "functions",
+        "destructuring"
+      ],
+      "files": {
+        "index.ts": "function connect({ host = 'localhost', port = 8080 }: { host?: string; port?: number } = {}) {\n  return `${host}:${port}`;\n}\nexport const bad = connect({ port: '8080' });\n"
+      }
+    },
+    {
+      "id": "ext04_awaited_nested_promiselike_ok",
+      "description": "Awaited<T> recursively unwraps nested Promise, PromiseLike, and distributes unions",
+      "expect_error": false,
+      "tags": [
+        "async",
+        "Awaited"
+      ],
+      "files": {
+        "index.ts": "interface CustomThenable<T> {\n  then<R>(onfulfilled: (value: T) => R): CustomThenable<R>;\n}\ntype R1 = Awaited<Promise<Promise<number>>>;\ntype R2 = Awaited<CustomThenable<string>>;\ntype R3 = Awaited<boolean | Promise<number>>;\nexport const a: R1 = 42;\nexport const b: R2 = 'ok';\nexport const c: R3 = true;\nexport const d: R3 = 7;\n"
+      }
+    },
+    {
+      "id": "ext04_awaited_mismatch_err",
+      "description": "Awaited<Promise<Promise<number>>> rejects string assignment",
+      "expect_error": true,
+      "tags": [
+        "async",
+        "Awaited"
+      ],
+      "files": {
+        "index.ts": "type R = Awaited<Promise<Promise<number>>>;\nexport const bad: R = 'nope';\n"
+      }
+    },
+    {
+      "id": "ext04_async_non_promise_return_err",
+      "description": "Async function return type annotation must be Promise<T> (TS1064)",
+      "expect_error": true,
+      "tags": [
+        "async",
+        "ts1064"
+      ],
+      "files": {
+        "index.ts": "export async function bad(): number {\n  return 42;\n}\n"
+      }
+    },
+    {
+      "id": "ext04_async_unwraps_return_ok",
+      "description": "Async function returning a Promise<T> automatically flattens to Promise<T>",
+      "expect_error": false,
+      "tags": [
+        "async"
+      ],
+      "files": {
+        "index.ts": "async function inner(): Promise<string> { return 'ok'; }\nexport async function outer(): Promise<string> {\n  return inner();\n}\n"
+      }
+    },
+    {
+      "id": "ext04_generator_full_types_ok",
+      "description": "Generator<TYield, TReturn, TNext> checks yield value, next() input, and return value",
+      "expect_error": false,
+      "tags": [
+        "generators"
+      ],
+      "files": {
+        "index.ts": "function* stepper(): Generator<number, string, boolean> {\n  const go: boolean = yield 1;\n  if (go) {\n    yield 2;\n  }\n  return 'finished';\n}\nconst g = stepper();\nconst r1 = g.next();\nconst r2 = g.next(true);\nexport const v: number | string = r1.value;\nexport const v2: number | string = r2.value;\n"
+      }
+    },
+    {
+      "id": "ext04_generator_yield_wrong_type_err",
+      "description": "Generator catches yielding a value incompatible with TYield",
+      "expect_error": true,
+      "tags": [
+        "generators"
+      ],
+      "files": {
+        "index.ts": "export function* bad(): Generator<number, void, unknown> {\n  yield 'not-a-number';\n}\n"
+      }
+    },
+    {
+      "id": "ext04_generator_return_wrong_type_err",
+      "description": "Generator catches returning a value incompatible with TReturn",
+      "expect_error": true,
+      "tags": [
+        "generators"
+      ],
+      "files": {
+        "index.ts": "export function* bad(): Generator<number, string, unknown> {\n  yield 1;\n  return 999;\n}\n"
+      }
+    },
+    {
+      "id": "ext04_generator_next_wrong_arg_err",
+      "description": "Calling generator.next() with wrong TNext argument fails",
+      "expect_error": true,
+      "tags": [
+        "generators"
+      ],
+      "files": {
+        "index.ts": "function* stepper(): Generator<number, void, boolean> {\n  const flag: boolean = yield 1;\n  void flag;\n}\nconst g = stepper();\ng.next();\nexport const bad = g.next('not-bool');\n"
+      }
+    },
+    {
+      "id": "ext04_generator_yield_star_ok",
+      "description": "yield* delegates to sub-generator and captures its TReturn value",
+      "expect_error": false,
+      "tags": [
+        "generators",
+        "yield-star"
+      ],
+      "files": {
+        "index.ts": "function* inner(): Generator<number, string, unknown> {\n  yield 10;\n  return 'inner-done';\n}\nexport function* outer(): Generator<number, number, unknown> {\n  const msg: string = yield* inner();\n  yield msg.length;\n  return msg.length;\n}\n"
+      }
+    },
+    {
+      "id": "ext04_generator_yield_star_err",
+      "description": "yield* rejects delegating to iterable whose yielded element is incompatible",
+      "expect_error": true,
+      "tags": [
+        "generators",
+        "yield-star"
+      ],
+      "files": {
+        "index.ts": "export function* bad(): Generator<number, void, unknown> {\n  yield* ['a', 'b'];\n}\n"
+      }
+    },
+    {
+      "id": "ext04_async_generator_for_await_ok",
+      "description": "AsyncGenerator with for-await-of infers yielded chunk type cleanly",
+      "expect_error": false,
+      "tags": [
+        "generators",
+        "async-generator"
+      ],
+      "files": {
+        "index.ts": "async function* chunks(): AsyncGenerator<string, number, void> {\n  yield await Promise.resolve('hello');\n  yield 'world';\n  return 2;\n}\nexport async function collect(): Promise<string[]> {\n  const out: string[] = [];\n  for await (const c of chunks()) {\n    out.push(c.toUpperCase());\n  }\n  return out;\n}\n"
+      }
+    },
+    {
+      "id": "ext04_async_generator_yield_err",
+      "description": "AsyncGenerator catches yielding incompatible value type",
+      "expect_error": true,
+      "tags": [
+        "generators",
+        "async-generator"
+      ],
+      "files": {
+        "index.ts": "export async function* bad(): AsyncGenerator<string, void, void> {\n  yield 123;\n}\n"
+      }
+    },
+    {
+      "id": "ext04_for_await_non_async_err",
+      "description": "for-await-of rejects non-iterable value",
+      "expect_error": true,
+      "tags": [
+        "async-generator"
+      ],
+      "files": {
+        "index.ts": "export async function bad() {\n  for await (const x of 42) {\n    void x;\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext04_fn_bivariant_method_vs_strict_fn_ok",
+      "description": "Method shorthand syntax is bivariant under strictFunctionTypes while function property is contravariant",
+      "expect_error": false,
+      "tags": [
+        "functions",
+        "variance",
+        "strictFunctionTypes"
+      ],
+      "files": {
+        "index.ts": "interface Animal { name: string; }\ninterface Dog extends Animal { bark(): void; }\ninterface MethodBox<T> { handle(x: T): void; }\ndeclare const dogBox: MethodBox<Dog>;\nexport const animalBox: MethodBox<Animal> = dogBox;\n"
+      }
+    },
+    {
+      "id": "ext04_fn_strict_function_types_err",
+      "description": "strictFunctionTypes enforces contravariance on function-typed properties",
+      "expect_error": true,
+      "tags": [
+        "functions",
+        "variance",
+        "strictFunctionTypes"
+      ],
+      "files": {
+        "index.ts": "interface Animal { name: string; }\ninterface Dog extends Animal { bark(): void; }\ninterface FnBox<T> { handle: (x: T) => void; }\ndeclare const dogBox: FnBox<Dog>;\nexport const animalBox: FnBox<Animal> = dogBox;\n"
+      }
+    },
+    {
+      "id": "ext04_fn_fewer_params_callback_ok",
+      "description": "Callback with fewer parameters is assignable to wider callback signature",
+      "expect_error": false,
+      "tags": [
+        "functions",
+        "assignability"
+      ],
+      "files": {
+        "index.ts": "const nums = [1, 2, 3];\nexport const doubled: number[] = nums.map((x) => x * 2);\nexport const constant: number[] = nums.map(() => 0);\n"
+      }
+    },
+    {
+      "id": "ext04_fn_extra_required_param_err",
+      "description": "Callback requiring more parameters than caller provides is rejected",
+      "expect_error": true,
+      "tags": [
+        "functions",
+        "assignability"
+      ],
+      "files": {
+        "index.ts": "function run(cb: (a: number) => void) { cb(1); }\nexport const bad = run((a: number, b: string) => { void a; void b; });\n"
+      }
+    },
+    {
+      "id": "ext04_arrow_lexical_this_ok",
+      "description": "Arrow function inside method preserves lexical this type of class instance",
+      "expect_error": false,
+      "tags": [
+        "functions",
+        "this-param",
+        "classes"
+      ],
+      "files": {
+        "index.ts": "class Timer {\n  ticks = 0;\n  makeTicker(): () => number {\n    return () => ++this.ticks;\n  }\n}\nexport const n: number = new Timer().makeTicker()();\n"
+      }
+    },
+    {
+      "id": "ext04_async_iife_and_catch_ok",
+      "description": "Promise .then/.catch chain preserves widened union return type cleanly",
+      "expect_error": false,
+      "tags": [
+        "async",
+        "promise"
+      ],
+      "files": {
+        "index.ts": "export function loadValue(ok: boolean): Promise<number | string> {\n  return Promise.resolve(ok ? 42 : Promise.reject(new Error('fail')))\n    .then((n) => n + 1)\n    .catch(() => 'fallback');\n}\n"
+      }
+    },
+    {
+      "id": "ext04_generator_iterable_spread_ok",
+      "description": "Spreading Generator<number> into array infers number[]",
+      "expect_error": false,
+      "tags": [
+        "generators",
+        "iterable"
+      ],
+      "files": {
+        "index.ts": "function* range(n: number): Generator<number> {\n  for (let i = 0; i < n; i++) yield i;\n}\nexport const nums: number[] = [...range(5)];\n"
+      }
+    }
+  ]
+}

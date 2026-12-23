@@ -1,0 +1,800 @@
+{
+  "category": "ext_modules_tsconfig_strict_flags",
+  "cases": [
+    {
+      "id": "ext09_esm_barrel_chain_ok",
+      "description": "3-hop barrel re-export chain with export * as ns and aliased re-export",
+      "expect_error": false,
+      "tags": [
+        "modules",
+        "barrel"
+      ],
+      "files": {
+        "leaf.ts": "export interface Item { id: number; }\nexport function makeItem(id: number): Item { return { id }; }\n",
+        "mid.ts": "export { makeItem as createItem, type Item } from './leaf';\n",
+        "barrel.ts": "export * as items from './mid';\n",
+        "index.ts": "import { items } from './barrel';\nconst x: items.Item = items.createItem(7);\nexport const id: number = x.id;\n"
+      }
+    },
+    {
+      "id": "ext09_esm_barrel_chain_err",
+      "description": "3-hop barrel chain catches wrong argument type to re-exported function",
+      "expect_error": true,
+      "tags": [
+        "modules",
+        "barrel"
+      ],
+      "files": {
+        "leaf.ts": "export function makeItem(id: number) { return { id }; }\n",
+        "mid.ts": "export { makeItem as createItem } from './leaf';\n",
+        "barrel.ts": "export * as items from './mid';\n",
+        "index.ts": "import { items } from './barrel';\nexport const bad = items.createItem('wrong');\n"
+      }
+    },
+    {
+      "id": "ext09_esm_circular_type_imports_ok",
+      "description": "Mutually recursive circular import type across two modules resolves cleanly",
+      "expect_error": false,
+      "tags": [
+        "modules",
+        "circular",
+        "import-type"
+      ],
+      "files": {
+        "a.ts": "import type { NodeB } from './b';\nexport interface NodeA { name: string; child?: NodeB; }\n",
+        "b.ts": "import type { NodeA } from './a';\nexport interface NodeB { count: number; parent?: NodeA; }\n",
+        "index.ts": "import type { NodeA } from './a';\nexport const root: NodeA = { name: 'r', child: { count: 1, parent: { name: 'p' } } };\n"
+      }
+    },
+    {
+      "id": "ext09_esm_import_type_used_as_value_err",
+      "description": "Symbol imported via import type cannot be used in value position (TS1361)",
+      "expect_error": true,
+      "tags": [
+        "modules",
+        "import-type",
+        "ts1361"
+      ],
+      "files": {
+        "model.ts": "export class User { constructor(public name: string) {} }\n",
+        "index.ts": "import type { User } from './model';\nexport const bad = new User('ada');\n"
+      }
+    },
+    {
+      "id": "ext09_esm_export_type_used_as_value_err",
+      "description": "Symbol re-exported via export type cannot be instantiated as value (TS1362)",
+      "expect_error": true,
+      "tags": [
+        "modules",
+        "export-type",
+        "ts1362"
+      ],
+      "files": {
+        "model.ts": "export class User { constructor(public name: string) {} }\n",
+        "reexp.ts": "export type { User } from './model';\n",
+        "index.ts": "import { User } from './reexp';\nexport const bad = new User('ada');\n"
+      }
+    },
+    {
+      "id": "ext09_esm_default_and_named_ok",
+      "description": "Combining default export with named exports and inline type modifier",
+      "expect_error": false,
+      "tags": [
+        "modules",
+        "esm"
+      ],
+      "files": {
+        "mod.ts": "export interface Opts { retries: number; }\nexport const DEFAULT_RETRIES = 3;\nexport default function run(opts: Opts): number { return opts.retries; }\n",
+        "index.ts": "import run, { DEFAULT_RETRIES, type Opts } from './mod';\nconst o: Opts = { retries: DEFAULT_RETRIES };\nexport const n: number = run(o);\n"
+      }
+    },
+    {
+      "id": "ext09_ambient_wildcard_css_ok",
+      "description": "Ambient declare module '*.css' types CSS module default import",
+      "expect_error": false,
+      "tags": [
+        "ambient",
+        "wildcard-module"
+      ],
+      "files": {
+        "env.d.ts": "declare module '*.css' {\n  const classes: Readonly<Record<string, string>>;\n  export default classes;\n}\n",
+        "index.ts": "import styles from './app.css';\nexport const cls: string = styles.header;\n"
+      }
+    },
+    {
+      "id": "ext09_ambient_wildcard_css_mutate_err",
+      "description": "Ambient '*.css' Readonly record prevents mutating imported style map",
+      "expect_error": true,
+      "tags": [
+        "ambient",
+        "wildcard-module"
+      ],
+      "files": {
+        "env.d.ts": "declare module '*.css' {\n  const classes: Readonly<Record<string, string>>;\n  export default classes;\n}\n",
+        "index.ts": "import styles from './app.css';\nstyles.header = 'mutated';\nexport { styles };\n"
+      }
+    },
+    {
+      "id": "ext09_declare_global_array_aug_ok",
+      "description": "declare global inside module augments global Array<T> interface",
+      "expect_error": false,
+      "tags": [
+        "ambient",
+        "declare-global"
+      ],
+      "files": {
+        "polyfill.ts": "export {};\ndeclare global {\n  interface Array<T> {\n    firstOrNull(): T | null;\n  }\n}\n",
+        "index.ts": "import './polyfill';\nexport function head(xs: number[]): number | null {\n  return xs.firstOrNull();\n}\n"
+      }
+    },
+    {
+      "id": "ext09_declare_global_mismatch_err",
+      "description": "Augmented global Array method catches wrong return type assignment",
+      "expect_error": true,
+      "tags": [
+        "ambient",
+        "declare-global"
+      ],
+      "files": {
+        "polyfill.ts": "export {};\ndeclare global {\n  interface Array<T> {\n    firstOrNull(): T | null;\n  }\n}\n",
+        "index.ts": "import './polyfill';\nexport function head(xs: number[]): number {\n  return xs.firstOrNull();\n}\n"
+      }
+    },
+    {
+      "id": "ext09_tsconfig_paths_multi_fallback_ok",
+      "description": "tsconfig paths resolves multi-target fallback array ['src/*', 'fallback/*']",
+      "expect_error": false,
+      "tags": [
+        "tsconfig",
+        "paths"
+      ],
+      "files": {
+        "src/alpha.ts": "export const A = 1;\n",
+        "fallback/beta.ts": "export const B = 'two';\n",
+        "index.ts": "import { A } from '@lib/alpha';\nimport { B } from '@lib/beta';\nexport const out: [number, string] = [A, B];\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "paths": {
+            "@lib/*": [
+              "./src/*",
+              "./fallback/*"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "ext09_tsconfig_paths_missing_err",
+      "description": "tsconfig paths alias pointing to nonexistent module fails (TS2307)",
+      "expect_error": true,
+      "tags": [
+        "tsconfig",
+        "paths",
+        "ts2307"
+      ],
+      "files": {
+        "index.ts": "import { nope } from '@app/missing';\nexport const x = nope;\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "paths": {
+            "@app/*": [
+              "./src/*"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "ext09_tsconfig_paths_exact_and_wildcard_ok",
+      "description": "tsconfig paths resolves both exact alias and wildcard alias cleanly",
+      "expect_error": false,
+      "tags": [
+        "tsconfig",
+        "paths"
+      ],
+      "files": {
+        "src/config.ts": "export const BASE = 10;\n",
+        "src/utils/math.ts": "export const add = (a: number, b: number) => a + b;\n",
+        "index.ts": "import { BASE } from '@config';\nimport { add } from '@utils/math';\nexport const sum: number = add(BASE, 3);\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "paths": {
+            "@config": [
+              "./src/config.ts"
+            ],
+            "@utils/*": [
+              "./src/utils/*"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "ext09_verbatim_inline_type_ok",
+      "description": "verbatimModuleSyntax allows mixed value + inline type import and export type",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "verbatimModuleSyntax"
+      ],
+      "files": {
+        "types.ts": "export interface Token { raw: string; }\nexport const EMPTY: Token = { raw: '' };\n",
+        "index.ts": "import { EMPTY, type Token } from './types';\nexport type { Token };\nexport const t: Token = EMPTY;\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "verbatimModuleSyntax": true
+        }
+      }
+    },
+    {
+      "id": "ext09_verbatim_type_reexport_err",
+      "description": "verbatimModuleSyntax rejects value re-export of interface without export type",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "verbatimModuleSyntax"
+      ],
+      "files": {
+        "types.ts": "export interface Token { raw: string; }\n",
+        "index.ts": "export { Token } from './types';\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "verbatimModuleSyntax": true
+        }
+      }
+    },
+    {
+      "id": "ext09_isolated_ambient_const_enum_err",
+      "description": "isolatedModules rejects accessing ambient declare const enum (TS2748)",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "isolatedModules",
+        "ts2748"
+      ],
+      "files": {
+        "index.ts": "declare const enum E { A = 1, B = 2 }\nexport const x = E.A;\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "isolatedModules": true
+        }
+      }
+    },
+    {
+      "id": "ext09_isolated_export_empty_ok",
+      "description": "isolatedModules accepts file turned into module via export {}",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "isolatedModules"
+      ],
+      "files": {
+        "index.ts": "const localOnly = 42;\nexport {};\nvoid localOnly;\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "isolatedModules": true
+        }
+      }
+    },
+    {
+      "id": "ext09_erasable_runtime_namespace_err",
+      "description": "TS 5.8 erasableSyntaxOnly rejects runtime namespace with value members (TS1294)",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "erasableSyntaxOnly",
+        "ts1294"
+      ],
+      "files": {
+        "index.ts": "export namespace RuntimeNs {\n  export const x = 1;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "erasableSyntaxOnly": true
+        }
+      }
+    },
+    {
+      "id": "ext09_erasable_type_only_namespace_ok",
+      "description": "TS 5.8 erasableSyntaxOnly allows namespace containing only types",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "erasableSyntaxOnly"
+      ],
+      "files": {
+        "index.ts": "export namespace TypeNs {\n  export interface User { id: number; }\n  export type Id = number;\n}\nexport const u: TypeNs.User = { id: 1 };\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "erasableSyntaxOnly": true
+        }
+      }
+    },
+    {
+      "id": "ext09_erasable_angle_cast_err",
+      "description": "TS 5.8 erasableSyntaxOnly rejects angle-bracket type assertion <string>x (TS1294)",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "erasableSyntaxOnly",
+        "ts1294"
+      ],
+      "files": {
+        "index.ts": "export function cast(x: unknown): string {\n  return <string>x;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "erasableSyntaxOnly": true
+        }
+      }
+    },
+    {
+      "id": "ext09_erasable_as_cast_ok",
+      "description": "TS 5.8 erasableSyntaxOnly accepts `as` type assertion and `satisfies`",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "erasableSyntaxOnly"
+      ],
+      "files": {
+        "index.ts": "export function cast(x: unknown): string {\n  return (x as string) satisfies string;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "erasableSyntaxOnly": true
+        }
+      }
+    },
+    {
+      "id": "ext09_no_implicit_returns_never_helper_ok",
+      "description": "noImplicitReturns passes when fallback path calls never-returning throw helper",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "noImplicitReturns"
+      ],
+      "files": {
+        "index.ts": "function fail(msg: string): never { throw new Error(msg); }\nexport function check(x: number): string {\n  if (x > 0) return 'pos';\n  fail('non-positive');\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noImplicitReturns": true
+        }
+      }
+    },
+    {
+      "id": "ext09_no_implicit_returns_switch_err",
+      "description": "noImplicitReturns catches switch with missing default return (TS7030)",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "noImplicitReturns",
+        "ts7030"
+      ],
+      "files": {
+        "index.ts": "export function name(n: number): string | undefined {\n  switch (n) {\n    case 1: return 'one';\n    case 2: return 'two';\n  }\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noImplicitReturns": true
+        }
+      }
+    },
+    {
+      "id": "ext09_no_implicit_this_nested_fn_err",
+      "description": "noImplicitThis catches untyped this in regular function nested inside class method",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "noImplicitThis",
+        "ts2683"
+      ],
+      "files": {
+        "index.ts": "export class Counter {\n  n = 0;\n  make(): () => number {\n    return function () {\n      return this.n;\n    };\n  }\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noImplicitThis": true
+        }
+      }
+    },
+    {
+      "id": "ext09_no_implicit_this_arrow_ok",
+      "description": "noImplicitThis passes when arrow function captures lexical class this",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "noImplicitThis"
+      ],
+      "files": {
+        "index.ts": "export class Counter {\n  n = 0;\n  make(): () => number {\n    return () => this.n;\n  }\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noImplicitThis": true
+        }
+      }
+    },
+    {
+      "id": "ext09_fallthrough_throw_ok",
+      "description": "noFallthroughCasesInSwitch allows case terminated by throw",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "noFallthroughCasesInSwitch"
+      ],
+      "files": {
+        "index.ts": "export function parse(n: number): string {\n  switch (n) {\n    case 0:\n      throw new Error('zero');\n    case 1:\n      return 'one';\n    default:\n      return 'many';\n  }\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noFallthroughCasesInSwitch": true
+        }
+      }
+    },
+    {
+      "id": "ext09_fallthrough_nonempty_to_default_err",
+      "description": "noFallthroughCasesInSwitch catches fallthrough from non-empty case into default",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "noFallthroughCasesInSwitch"
+      ],
+      "files": {
+        "index.ts": "export function parse(n: number): number {\n  let x = 0;\n  switch (n) {\n    case 1:\n      x = 1;\n    default:\n      x += 10;\n  }\n  return x;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noFallthroughCasesInSwitch": true
+        }
+      }
+    },
+    {
+      "id": "ext09_unchecked_index_for_of_ok",
+      "description": "Under noUncheckedIndexedAccess, for-of loop element is T (not T | undefined)",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "noUncheckedIndexedAccess"
+      ],
+      "files": {
+        "index.ts": "export function sum(xs: number[]): number {\n  let total = 0;\n  for (const x of xs) {\n    total += x;\n  }\n  return total;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noUncheckedIndexedAccess": true
+        }
+      }
+    },
+    {
+      "id": "ext09_unchecked_index_rest_tuple_err",
+      "description": "Under noUncheckedIndexedAccess, indexing into tuple rest portion includes undefined",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "noUncheckedIndexedAccess",
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "export function bad(t: [string, ...number[]]): number {\n  return t[2];\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noUncheckedIndexedAccess": true
+        }
+      }
+    },
+    {
+      "id": "ext09_exact_optional_assign_prop_undef_err",
+      "description": "exactOptionalPropertyTypes rejects assigning undefined to optional property via member write",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "exactOptionalPropertyTypes"
+      ],
+      "files": {
+        "index.ts": "interface Opts { title?: string; }\nconst o: Opts = {};\no.title = undefined;\nexport { o };\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "exactOptionalPropertyTypes": true
+        }
+      }
+    },
+    {
+      "id": "ext09_exact_optional_delete_ok",
+      "description": "exactOptionalPropertyTypes allows deleting optional property",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "exactOptionalPropertyTypes"
+      ],
+      "files": {
+        "index.ts": "interface Opts { title?: string; }\nconst o: Opts = { title: 'hi' };\ndelete o.title;\nexport { o };\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "exactOptionalPropertyTypes": true
+        }
+      }
+    },
+    {
+      "id": "ext09_no_prop_access_nested_err",
+      "description": "noPropertyAccessFromIndexSignature catches dot access on nested Record-like index type",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "noPropertyAccessFromIndexSignature"
+      ],
+      "files": {
+        "index.ts": "interface Bag { [k: string]: { value: number }; }\nexport function get(b: Bag): number {\n  return b.item.value;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noPropertyAccessFromIndexSignature": true
+        }
+      }
+    },
+    {
+      "id": "ext09_no_prop_access_bracket_nested_ok",
+      "description": "noPropertyAccessFromIndexSignature allows bracket on index signature then dot on known nested prop",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "noPropertyAccessFromIndexSignature"
+      ],
+      "files": {
+        "index.ts": "interface Bag { [k: string]: { value: number }; }\nexport function get(b: Bag): number {\n  return b['item'].value;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noPropertyAccessFromIndexSignature": true
+        }
+      }
+    },
+    {
+      "id": "ext09_catch_unknown_disabled_ok",
+      "description": "useUnknownInCatchVariables: false types catch variable as any",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "useUnknownInCatchVariables"
+      ],
+      "files": {
+        "index.ts": "export function getMsg(fn: () => void): string {\n  try {\n    fn();\n    return '';\n  } catch (e) {\n    return e.message;\n  }\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "useUnknownInCatchVariables": false
+        }
+      }
+    },
+    {
+      "id": "ext09_catch_explicit_any_ok",
+      "description": "Explicit catch (e: any) overrides useUnknownInCatchVariables cleanly",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "useUnknownInCatchVariables"
+      ],
+      "files": {
+        "index.ts": "export function getMsg(fn: () => void): string {\n  try {\n    fn();\n    return '';\n  } catch (e: any) {\n    return String(e.message);\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext09_checkjs_typedef_param_returns_ok",
+      "description": "checkJs validates @typedef, @param, and @returns across JS file",
+      "expect_error": false,
+      "tags": [
+        "checkJs",
+        "jsdoc"
+      ],
+      "files": {
+        "index.js": "/**\n * @typedef {{ id: number, name: string }} User\n */\n\n/**\n * @param {User} u\n * @returns {string}\n */\nexport function formatUser(u) {\n  return `${u.id}:${u.name.toUpperCase()}`;\n}\n\nexport const out = formatUser({ id: 1, name: 'ada' });\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "allowJs": true,
+          "checkJs": true
+        }
+      }
+    },
+    {
+      "id": "ext09_checkjs_typedef_mismatch_err",
+      "description": "checkJs catches @typedef property type mismatch in JS file",
+      "expect_error": true,
+      "tags": [
+        "checkJs",
+        "jsdoc"
+      ],
+      "files": {
+        "index.js": "/**\n * @typedef {{ id: number, name: string }} User\n */\n\n/**\n * @param {User} u\n * @returns {number}\n */\nexport function getId(u) {\n  return u.id;\n}\n\nexport const bad = getId({ id: 'wrong', name: 'ada' });\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "allowJs": true,
+          "checkJs": true
+        }
+      }
+    },
+    {
+      "id": "ext09_checkjs_type_cast_ok",
+      "description": "checkJs supports JSDoc inline @type cast /** @type {number} */",
+      "expect_error": false,
+      "tags": [
+        "checkJs",
+        "jsdoc"
+      ],
+      "files": {
+        "index.js": "/** @type {string | number} */\nconst raw = 42;\n/** @type {number} */\nexport const n = /** @type {number} */ (raw);\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "allowJs": true,
+          "checkJs": true
+        }
+      }
+    },
+    {
+      "id": "ext09_checkjs_type_annotation_err",
+      "description": "checkJs catches variable violating JSDoc @type annotation",
+      "expect_error": true,
+      "tags": [
+        "checkJs",
+        "jsdoc"
+      ],
+      "files": {
+        "index.js": "/** @type {number} */\nexport const count = 'forty-two';\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "allowJs": true,
+          "checkJs": true
+        }
+      }
+    },
+    {
+      "id": "ext09_checkjs_template_generic_ok",
+      "description": "checkJs supports generic @template T JSDoc function",
+      "expect_error": false,
+      "tags": [
+        "checkJs",
+        "jsdoc",
+        "generics"
+      ],
+      "files": {
+        "index.js": "/**\n * @template T\n * @param {T} val\n * @returns {T[]}\n */\nexport function wrap(val) {\n  return [val];\n}\n/** @type {number[]} */\nexport const xs = wrap(10);\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "allowJs": true,
+          "checkJs": true
+        }
+      }
+    },
+    {
+      "id": "ext09_checkjs_template_generic_err",
+      "description": "checkJs catches generic @template T return mismatch",
+      "expect_error": true,
+      "tags": [
+        "checkJs",
+        "jsdoc",
+        "generics"
+      ],
+      "files": {
+        "index.js": "/**\n * @template T\n * @param {T} val\n * @returns {T[]}\n */\nexport function wrap(val) {\n  return [val];\n}\n/** @type {string[]} */\nexport const bad = wrap(10);\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "allowJs": true,
+          "checkJs": true
+        }
+      }
+    },
+    {
+      "id": "ext09_no_unused_locals_err",
+      "description": "noUnusedLocals catches unused local variable (TS6133)",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "noUnusedLocals",
+        "ts6133"
+      ],
+      "files": {
+        "index.ts": "export function run(): number {\n  const unused = 123;\n  return 1;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noUnusedLocals": true
+        }
+      }
+    },
+    {
+      "id": "ext09_no_unused_params_underscore_ok",
+      "description": "noUnusedParameters allows parameters prefixed with underscore _",
+      "expect_error": false,
+      "tags": [
+        "strict-flag",
+        "noUnusedParameters"
+      ],
+      "files": {
+        "index.ts": "export function run(_ignored: string, used: number): number {\n  return used * 2;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noUnusedParameters": true
+        }
+      }
+    },
+    {
+      "id": "ext09_no_unused_params_err",
+      "description": "noUnusedParameters catches unused parameter without underscore prefix (TS6133)",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "noUnusedParameters",
+        "ts6133"
+      ],
+      "files": {
+        "index.ts": "export function run(ignored: string, used: number): number {\n  return used * 2;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noUnusedParameters": true
+        }
+      }
+    },
+    {
+      "id": "ext09_allow_unreachable_false_err",
+      "description": "allowUnreachableCode: false catches statement after return (TS7027)",
+      "expect_error": true,
+      "tags": [
+        "strict-flag",
+        "allowUnreachableCode",
+        "ts7027"
+      ],
+      "files": {
+        "index.ts": "export function run(): number {\n  return 1;\n  const dead = 2;\n  return dead;\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "allowUnreachableCode": false
+        }
+      }
+    },
+    {
+      "id": "ext09_esm_namespace_import_types_and_values_ok",
+      "description": "import * as ns accesses both exported values and exported types on namespace",
+      "expect_error": false,
+      "tags": [
+        "modules",
+        "esm"
+      ],
+      "files": {
+        "math.ts": "export type Vec = [number, number];\nexport function dot(a: Vec, b: Vec): number { return a[0]*b[0] + a[1]*b[1]; }\n",
+        "index.ts": "import * as m from './math';\nconst v: m.Vec = [3, 4];\nexport const d: number = m.dot(v, v);\n"
+      }
+    },
+    {
+      "id": "ext09_ambient_module_reexport_ok",
+      "description": "Ambient declare module re-exporting types from another ambient module resolves cleanly",
+      "expect_error": false,
+      "tags": [
+        "ambient",
+        "modules"
+      ],
+      "files": {
+        "types.d.ts": "declare module 'pkg-core' {\n  export interface Client { ping(): Promise<boolean>; }\n}\ndeclare module 'pkg-wrapper' {\n  export * from 'pkg-core';\n  export function createClient(): import('pkg-core').Client;\n}\n",
+        "index.ts": "import { createClient, type Client } from 'pkg-wrapper';\nconst c: Client = createClient();\nexport const p: Promise<boolean> = c.ping();\n"
+      }
+    }
+  ]
+}

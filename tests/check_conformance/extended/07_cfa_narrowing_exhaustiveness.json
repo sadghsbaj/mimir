@@ -1,0 +1,586 @@
+{
+  "category": "ext_cfa_narrowing_exhaustiveness",
+  "cases": [
+    {
+      "id": "ext07_typeof_all_eight_tags_ok",
+      "description": "typeof narrows string, number, boolean, bigint, symbol, undefined, function, and object",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "typeof"
+      ],
+      "files": {
+        "index.ts": "type AnyVal = string | number | boolean | bigint | symbol | undefined | (() => number) | { k: string } | null;\nexport function describe(x: AnyVal): string {\n  if (typeof x === 'string') return x.toUpperCase();\n  if (typeof x === 'number') return x.toFixed(1);\n  if (typeof x === 'boolean') return x ? 'T' : 'F';\n  if (typeof x === 'bigint') return (x + 1n).toString();\n  if (typeof x === 'symbol') return x.description ?? 'sym';\n  if (typeof x === 'undefined') return 'undef';\n  if (typeof x === 'function') return String(x());\n  if (x === null) return 'null';\n  return x.k;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_typeof_object_null_pitfall_err",
+      "description": "typeof x === 'object' does NOT rule out null",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "typeof",
+        "null"
+      ],
+      "files": {
+        "index.ts": "export function bad(x: { a: number } | null): number {\n  if (typeof x === 'object') {\n    return x.a;\n  }\n  return 0;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_instanceof_hierarchy_ok",
+      "description": "instanceof narrows class hierarchy and built-in union Date | RegExp | Error",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "instanceof"
+      ],
+      "files": {
+        "index.ts": "export function format(v: Date | RegExp | Error): string {\n  if (v instanceof Date) return v.toISOString();\n  if (v instanceof RegExp) return v.source;\n  return v.message;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_instanceof_wrong_branch_err",
+      "description": "After instanceof Date fails, remaining union does not have Date methods",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "instanceof"
+      ],
+      "files": {
+        "index.ts": "export function bad(v: Date | Error): string {\n  if (v instanceof Error) return v.message;\n  return v.message;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_in_union_and_optional_ok",
+      "description": "in operator narrows union members and keeps optional property as T | undefined",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "in-operator"
+      ],
+      "files": {
+        "index.ts": "interface Bird { fly(): void; wings?: number; }\ninterface Fish { swim(): void; }\nexport function act(pet: Bird | Fish): number {\n  if ('fly' in pet) {\n    pet.fly();\n    return pet.wings ?? 2;\n  }\n  pet.swim();\n  return 0;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_in_optional_still_undefined_err",
+      "description": "Checking 'prop' in obj does NOT eliminate undefined from optional property",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "in-operator"
+      ],
+      "files": {
+        "index.ts": "interface Box { count?: number; }\nexport function bad(b: Box): number {\n  if ('count' in b) {\n    return b.count + 1;\n  }\n  return 0;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_in_unknown_object_ok",
+      "description": "TS 4.9 'prop' in x narrows object/unknown to Record<'prop', unknown>",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "in-operator",
+        "ts4.9"
+      ],
+      "files": {
+        "index.ts": "export function readId(x: unknown): string {\n  if (typeof x === 'object' && x !== null && 'id' in x && typeof x.id === 'string') {\n    return x.id;\n  }\n  return '';\n}\n"
+      }
+    },
+    {
+      "id": "ext07_in_unknown_still_unknown_err",
+      "description": "TS 4.9 'id' in x narrows x.id to unknown (not string)",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "in-operator",
+        "ts4.9"
+      ],
+      "files": {
+        "index.ts": "export function bad(x: unknown): string {\n  if (typeof x === 'object' && x !== null && 'id' in x) {\n    return x.id;\n  }\n  return '';\n}\n"
+      }
+    },
+    {
+      "id": "ext07_private_in_brand_ok",
+      "description": "TS 4.5 #private in obj narrows unknown to class instance cleanly",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "private-in"
+      ],
+      "files": {
+        "index.ts": "class Secret {\n  #val: string;\n  constructor(v: string) { this.#val = v; }\n  static extract(x: unknown): string | null {\n    if (typeof x === 'object' && x !== null && #val in x) {\n      return x.#val;\n    }\n    return null;\n  }\n}\nexport const r = Secret.extract(new Secret('ok'));\n"
+      }
+    },
+    {
+      "id": "ext07_discrim_bool_num_sym_null_ok",
+      "description": "Discriminated unions narrow on boolean, number, unique symbol, and null tags",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "discriminated-union"
+      ],
+      "files": {
+        "index.ts": "const TAG_A = Symbol('a');\nconst TAG_B = Symbol('b');\ntype BoolDU = { ok: true; data: string } | { ok: false; err: number };\ntype NumDU = { code: 200; body: string } | { code: 404; missing: boolean };\ntype SymDU = { [TAG_A]: true; v: number } | { [TAG_B]: true; s: string };\ntype NullDU = { err: null; val: number } | { err: Error; val: null };\n\nexport function use(a: BoolDU, b: NumDU, c: SymDU, d: NullDU): number {\n  const n1 = a.ok ? a.data.length : a.err;\n  const n2 = b.code === 200 ? b.body.length : (b.missing ? 1 : 0);\n  const n3 = TAG_A in c ? c.v : c.s.length;\n  const n4 = d.err === null ? d.val : d.err.message.length;\n  return n1 + n2 + n3 + n4;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_discrim_destructured_ok",
+      "description": "TS 4.6 destructuring a discriminated union correlates kind and payload",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "discriminated-union",
+        "destructuring"
+      ],
+      "files": {
+        "index.ts": "type Msg = { kind: 'text'; body: string } | { kind: 'num'; body: number };\nexport function process(m: Msg): number {\n  const { kind, body } = m;\n  if (kind === 'text') {\n    return body.length;\n  }\n  return body * 2;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_discrim_destructured_mismatch_err",
+      "description": "TS 4.6 destructured discriminated union catches wrong operation in branch",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "discriminated-union",
+        "destructuring"
+      ],
+      "files": {
+        "index.ts": "type Msg = { kind: 'text'; body: string } | { kind: 'num'; body: number };\nexport function bad(m: Msg): number {\n  const { kind, body } = m;\n  if (kind === 'text') {\n    return body * 2;\n  }\n  return body;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_discrim_aliased_bool_ok",
+      "description": "TS 4.4 aliased boolean const condition narrows discriminated union and typeof",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "aliased-condition"
+      ],
+      "files": {
+        "index.ts": "type Res = { ok: true; value: string } | { ok: false; code: number };\nexport function handle(r: Res, x: string | number): number {\n  const isOk = r.ok;\n  const isStr = typeof x === 'string';\n  if (isOk && isStr) {\n    return r.value.length + x.length;\n  }\n  return 0;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_discrim_aliased_let_not_narrowed_err",
+      "description": "Mutable let boolean alias does NOT narrow discriminated union",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "aliased-condition"
+      ],
+      "files": {
+        "index.ts": "type Res = { ok: true; value: string } | { ok: false; code: number };\nexport function bad(r: Res): string {\n  let isOk = r.ok;\n  if (isOk) {\n    return r.value;\n  }\n  return '';\n}\n"
+      }
+    },
+    {
+      "id": "ext07_discrim_multi_tag_ok",
+      "description": "Multi-discriminant union narrows through two sequential tag checks",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "discriminated-union"
+      ],
+      "files": {
+        "index.ts": "type Packet =\n  | { kind: 'req'; auth: true; userId: string }\n  | { kind: 'req'; auth: false; ip: string }\n  | { kind: 'res'; status: number };\n\nexport function inspect(p: Packet): string {\n  if (p.kind === 'req') {\n    return p.auth ? p.userId : p.ip;\n  }\n  return String(p.status);\n}\n"
+      }
+    },
+    {
+      "id": "ext07_discrim_nested_inner_ok",
+      "description": "Nested discriminated union narrows inner union property cleanly",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "discriminated-union"
+      ],
+      "files": {
+        "index.ts": "interface Wrapper {\n  inner: { kind: 'a'; aVal: number } | { kind: 'b'; bVal: string };\n}\nexport function read(w: Wrapper): number {\n  if (w.inner.kind === 'a') {\n    return w.inner.aVal + 1;\n  }\n  return w.inner.bVal.length;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_discrim_nested_parent_not_narrowed_err",
+      "description": "Checking deeply nested discriminant w.meta.type does NOT narrow outer union w",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "discriminated-union"
+      ],
+      "files": {
+        "index.ts": "type Wrapper =\n  | { meta: { type: 'a' }; aVal: number }\n  | { meta: { type: 'b' }; bVal: string };\n\nexport function read(w: Wrapper): number {\n  if (w.meta.type === 'a') {\n    return w.aVal + 1;\n  }\n  return w.bVal.length;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_switch_exhaustive_never_ok",
+      "description": "Exhaustive switch with default: never verifies all union members are handled",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "exhaustiveness",
+        "switch"
+      ],
+      "files": {
+        "index.ts": "type Dir = 'N' | 'S' | 'E' | 'W';\nfunction assertNever(x: never): never { throw new Error(String(x)); }\nexport function dx(d: Dir): number {\n  switch (d) {\n    case 'E': return 1;\n    case 'W': return -1;\n    case 'N':\n    case 'S': return 0;\n    default: return assertNever(d);\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext07_switch_non_exhaustive_err",
+      "description": "Switch missing a union member fails default: never exhaustiveness check",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "exhaustiveness",
+        "switch"
+      ],
+      "files": {
+        "index.ts": "type Dir = 'N' | 'S' | 'E' | 'W';\nfunction assertNever(x: never): never { throw new Error(String(x)); }\nexport function dx(d: Dir): number {\n  switch (d) {\n    case 'E': return 1;\n    case 'W': return -1;\n    case 'N': return 0;\n    default: return assertNever(d);\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext07_short_circuit_and_nullish_ok",
+      "description": "Short-circuit &&, ||, ??, and ??= narrow types accurately",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "nullish-coalescing"
+      ],
+      "files": {
+        "index.ts": "export function compute(a: string | null, b: number | undefined): [number, number] {\n  const len: number = (a && a.length) || 0;\n  b ??= 10;\n  const doubled: number = b * 2;\n  return [len, doubled];\n}\n"
+      }
+    },
+    {
+      "id": "ext07_throw_return_eliminates_branch_ok",
+      "description": "Early throw/return eliminates nullish branch for remainder of function",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "throw"
+      ],
+      "files": {
+        "index.ts": "export function mustGet(v: string | null | undefined): string {\n  if (v == null) {\n    throw new Error('missing');\n  }\n  return v.trim();\n}\n"
+      }
+    },
+    {
+      "id": "ext07_loop_reassignment_widens_err",
+      "description": "Reassigning variable inside loop widens type so narrow assumption fails",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "loops"
+      ],
+      "files": {
+        "index.ts": "export function bad(): number {\n  let x: string | number = 10;\n  for (let i = 0; i < 3; i++) {\n    const n: number = x;\n    x = 'now-string';\n    void n;\n  }\n  return 0;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_loop_break_continue_ok",
+      "description": "continue inside loop narrows remaining loop body cleanly",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "loops"
+      ],
+      "files": {
+        "index.ts": "export function sumValid(items: (number | null)[]): number {\n  let total = 0;\n  for (const item of items) {\n    if (item === null) continue;\n    total += item;\n  }\n  return total;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_while_narrow_condition_ok",
+      "description": "while (node !== null) narrows node inside loop body and allows advancing",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "loops"
+      ],
+      "files": {
+        "index.ts": "interface ListNode { val: number; next: ListNode | null; }\nexport function sumList(head: ListNode | null): number {\n  let cur = head;\n  let total = 0;\n  while (cur !== null) {\n    total += cur.val;\n    cur = cur.next;\n  }\n  return total;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_try_catch_unknown_ok",
+      "description": "try/catch under strict types catch variable as unknown and narrows via instanceof Error",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "try-catch",
+        "useUnknownInCatchVariables"
+      ],
+      "files": {
+        "index.ts": "export function safeRun(fn: () => void): string {\n  try {\n    fn();\n    return 'ok';\n  } catch (e) {\n    return e instanceof Error ? e.message : String(e);\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext07_try_catch_unknown_unnarrowed_err",
+      "description": "Accessing .message on catch variable without narrowing fails under strict",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "try-catch",
+        "useUnknownInCatchVariables"
+      ],
+      "files": {
+        "index.ts": "export function bad(fn: () => void): string {\n  try {\n    fn();\n    return 'ok';\n  } catch (e) {\n    return e.message;\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext07_closure_const_keeps_narrowing_ok",
+      "description": "Narrowed const variable preserves its narrowed type inside nested closure",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "closures"
+      ],
+      "files": {
+        "index.ts": "export function makeGetter(val: string | null): () => number {\n  if (val === null) return () => 0;\n  return () => val.length;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_closure_reassigned_let_loses_narrowing_err",
+      "description": "Reassigned let variable loses narrowing inside closure",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "closures"
+      ],
+      "files": {
+        "index.ts": "export function bad(init: string | null): () => number {\n  let val = init;\n  if (val === null) return () => 0;\n  const fn = () => val.length;\n  val = null;\n  return fn;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_closure_never_reassigned_let_keeps_ok",
+      "description": "let variable that is never reassigned keeps narrowing inside closure (TS 5.4+)",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "closures"
+      ],
+      "files": {
+        "index.ts": "export function ok(init: string | null): () => number {\n  let val = init;\n  if (val === null) return () => 0;\n  return () => val.length;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_closure_callback_mutation_not_tracked_ok",
+      "description": "Immediate arrow function inside narrowing guard sees narrowed const",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "closures"
+      ],
+      "files": {
+        "index.ts": "export function mapOpt(prefix: string | undefined, items: string[]): string[] {\n  if (!prefix) return items;\n  return items.map((s) => prefix.toUpperCase() + s);\n}\n"
+      }
+    },
+    {
+      "id": "ext07_type_predicate_custom_ok",
+      "description": "Custom type predicate narrows both true and false branches of union",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "type-predicate"
+      ],
+      "files": {
+        "index.ts": "interface Cat { meow(): void; }\ninterface Dog { bark(): void; }\nfunction isDog(p: Cat | Dog): p is Dog { return 'bark' in p; }\nexport function speak(p: Cat | Dog): void {\n  if (isDog(p)) p.bark();\n  else p.meow();\n}\n"
+      }
+    },
+    {
+      "id": "ext07_type_predicate_incompatible_err",
+      "description": "Type predicate return type must be assignable to parameter type (TS2677)",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "type-predicate",
+        "ts2677"
+      ],
+      "files": {
+        "index.ts": "export function isNum(x: string): x is number {\n  return typeof x === 'number';\n}\n"
+      }
+    },
+    {
+      "id": "ext07_this_type_predicate_ok",
+      "description": "Method with `this is Ready` type predicate narrows receiver instance",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "type-predicate",
+        "this-predicate"
+      ],
+      "files": {
+        "index.ts": "class Box<T> {\n  value?: T;\n  hasValue(): this is { value: T } {\n    return this.value !== undefined;\n  }\n}\nexport function read(b: Box<string>): string {\n  return b.hasValue() ? b.value.toUpperCase() : '';\n}\n"
+      }
+    },
+    {
+      "id": "ext07_inferred_predicate_filter_null_ok",
+      "description": "TS 5.5 inferred type predicate narrows array.filter(x => x !== null) to string[]",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "type-predicate",
+        "ts5.5"
+      ],
+      "files": {
+        "index.ts": "const raw: (string | null)[] = ['a', null, 'b'];\nexport const clean: string[] = raw.filter((x) => x !== null);\n"
+      }
+    },
+    {
+      "id": "ext07_inferred_predicate_filter_typeof_ok",
+      "description": "TS 5.5 inferred type predicate narrows array.filter(x => typeof x === 'number') to number[]",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "type-predicate",
+        "ts5.5"
+      ],
+      "files": {
+        "index.ts": "const mixed: (string | number)[] = ['a', 1, 'b', 2];\nexport const nums: number[] = mixed.filter((x) => typeof x === 'number');\n"
+      }
+    },
+    {
+      "id": "ext07_inferred_predicate_mismatch_err",
+      "description": "TS 5.5 inferred type predicate catches assigning filtered number[] to string[]",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "type-predicate",
+        "ts5.5"
+      ],
+      "files": {
+        "index.ts": "const mixed: (string | number)[] = ['a', 1, 'b', 2];\nexport const bad: string[] = mixed.filter((x) => typeof x === 'number');\n"
+      }
+    },
+    {
+      "id": "ext07_asserts_cond_ok",
+      "description": "Assertion function asserts cond narrows following expressions",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "assertion-function"
+      ],
+      "files": {
+        "index.ts": "function assert(cond: unknown, msg?: string): asserts cond {\n  if (!cond) throw new Error(msg ?? 'Assertion failed');\n}\nexport function len(s: string | null): number {\n  assert(typeof s === 'string');\n  return s.length;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_asserts_is_type_ok",
+      "description": "Generic assertion function asserts v is NonNullable<T> removes null and undefined",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "assertion-function"
+      ],
+      "files": {
+        "index.ts": "function assertDefined<T>(v: T): asserts v is NonNullable<T> {\n  if (v === null || v === undefined) throw new Error('nullish');\n}\nexport function upper(s: string | undefined): string {\n  assertDefined(s);\n  return s.toUpperCase();\n}\n"
+      }
+    },
+    {
+      "id": "ext07_asserts_const_fn_without_annotation_err",
+      "description": "Calling assertion function declared via const arrow without explicit annotation fails (TS2775)",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "assertion-function",
+        "ts2775"
+      ],
+      "files": {
+        "index.ts": "const assertStr = (x: unknown): asserts x is string => {\n  if (typeof x !== 'string') throw new Error('not str');\n};\nexport function run(x: unknown): number {\n  assertStr(x);\n  return x.length;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_asserts_const_fn_annotated_ok",
+      "description": "Assertion function via const with explicit type annotation works cleanly",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "assertion-function"
+      ],
+      "files": {
+        "index.ts": "type AssertStr = (x: unknown) => asserts x is string;\nconst assertStr: AssertStr = (x) => {\n  if (typeof x !== 'string') throw new Error('not str');\n};\nexport function run(x: unknown): number {\n  assertStr(x);\n  return x.length;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_indexed_const_key_narrow_ok",
+      "description": "TS 5.5 control flow narrowing for const obj[key] with const key",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "indexed-narrowing",
+        "ts5.5"
+      ],
+      "files": {
+        "index.ts": "export function upperProp(obj: Record<string, unknown>, key: string): string {\n  if (typeof obj[key] === 'string') {\n    return obj[key].toUpperCase();\n  }\n  return '';\n}\n"
+      }
+    },
+    {
+      "id": "ext07_indexed_let_key_not_narrowed_err",
+      "description": "Variable-indexed obj[key] does NOT stay narrowed if key is reassigned",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "indexed-narrowing"
+      ],
+      "files": {
+        "index.ts": "export function bad(obj: Record<string, unknown>, k: string): string {\n  let key = k;\n  if (typeof obj[key] === 'string') {\n    key = 'other';\n    return obj[key].toUpperCase();\n  }\n  return '';\n}\n"
+      }
+    },
+    {
+      "id": "ext07_definite_assignment_local_ok",
+      "description": "Local variable assigned on every branch before read passes strict definite assignment",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "definite-assignment"
+      ],
+      "files": {
+        "index.ts": "export function pick(flag: boolean): number {\n  let result: number;\n  if (flag) {\n    result = 1;\n  } else {\n    result = 2;\n  }\n  return result;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_definite_assignment_local_err",
+      "description": "Reading local variable not assigned on all branches fails (TS2454)",
+      "expect_error": true,
+      "tags": [
+        "cfa",
+        "definite-assignment",
+        "ts2454"
+      ],
+      "files": {
+        "index.ts": "export function bad(flag: boolean): number {\n  let result: number;\n  if (flag) {\n    result = 1;\n  }\n  return result;\n}\n"
+      }
+    },
+    {
+      "id": "ext07_ternary_narrowing_ok",
+      "description": "Nested ternary narrows union progressively across branches",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "ternary"
+      ],
+      "files": {
+        "index.ts": "export function toLen(x: string | number[] | null): number {\n  return x === null ? 0 : typeof x === 'string' ? x.trim().length : x.reduce((a, b) => a + b, 0);\n}\n"
+      }
+    },
+    {
+      "id": "ext07_array_isarray_narrow_ok",
+      "description": "Array.isArray narrows string | string[] in both true and false branches",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "isArray"
+      ],
+      "files": {
+        "index.ts": "export function first(v: string | string[]): string {\n  return Array.isArray(v) ? (v[0] ?? '') : v.toUpperCase();\n}\n"
+      }
+    },
+    {
+      "id": "ext07_optional_chaining_narrow_ok",
+      "description": "Optional chaining with nullish coalescing safely traverses nested nullable properties",
+      "expect_error": false,
+      "tags": [
+        "cfa",
+        "optional-chaining"
+      ],
+      "files": {
+        "index.ts": "interface Org { owner?: { profile?: { displayName: string } } }\nexport function ownerName(org: Org | null): string {\n  return org?.owner?.profile?.displayName.toUpperCase() ?? 'UNKNOWN';\n}\n"
+      }
+    }
+  ]
+}
