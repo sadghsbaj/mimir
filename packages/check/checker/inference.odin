@@ -65,6 +65,8 @@ Inference_State :: struct {
 	bivariant:          bool,
 	top_level:          bool,
 	reject_self_ref:    bool,
+	hit_circular:       bool,
+	hit_depth_limit:    bool,
 	expanding_flags:    u8,
 	depth:              int,
 	stack_len:          int,
@@ -185,6 +187,30 @@ INFER_MEMO_MAX_CAP :: u32(1) << 18
 @(private = "file")
 INFER_MEMO_FIB_HASH :: u64(11400714819323198485)
 
+@(private = "file")
+INFER_WALK_MIN_STEPS :: u32(16)
+
+@(private = "file")
+INFER_WALK_MAX_INFOS :: 8
+
+@(private = "file")
+INFER_LONG_TARGETS_INIT_CAP :: u32(64)
+
+@(private = "file")
+INFER_LONG_TARGETS_MAX_CAP :: u32(1) << 16
+
+@(private = "file")
+INFER_WALK_MEMO_INIT_CAP :: u32(64)
+
+@(private = "file")
+INFER_WALK_MEMO_MAX_CAP :: u32(1) << 16
+
+@(private = "file")
+INFER_DEADRETURN_INIT_CAP :: u32(64)
+
+@(private = "file")
+INFER_DEADRETURN_MAX_CAP :: u32(1) << 16
+
 Infer_Memo_Entry :: struct {
 	sig_id:         ct.Sig_Id, // SIG_ID_NONE == empty slot
 	contextual_ret: ct.Type_Id,
@@ -193,11 +219,51 @@ Infer_Memo_Entry :: struct {
 	result:         []ct.Type_Id, // arena-allocated inferred type args
 }
 
+Infer_Walk_Info_Outcome :: struct {
+	candidates:        []ct.Type_Id, // arena-allocated
+	contra_candidates: []ct.Type_Id, // arena-allocated
+	priority:          u16,
+	top_level:         bool,
+}
+
+Infer_Walk_Entry :: struct {
+	key_hash: u64,
+	key:      []u32,                     // arena-allocated exact key; nil == empty slot
+	outcomes: []Infer_Walk_Info_Outcome, // arena-allocated, len == n_infos
+	steps:    u32,
+}
+
 Infer_Memo_Cache :: struct {
+	// Call-level inference memoization (non-context-sensitive generic calls).
 	entries: []Infer_Memo_Entry,
 	count:   u32,
 	mask:    u32,
-	alloc:   mem.Allocator,
+
+	// 2-stage structural inference walk memoization (mirroring tsrs InferMemo):
+	// Stage 1: targets whose walk exceeded `INFER_WALK_MIN_STEPS` (lazily allocated).
+	long_targets:       []ct.Type_Id, // TYPE_NONE == empty slot
+	long_targets_count: u32,
+	long_targets_mask:  u32,
+
+	// Stage 2: memoized outcomes for top-level `_infer_types_entry` walks to `long_targets` (lazily allocated).
+	walk_entries: []Infer_Walk_Entry,
+	walk_count:   u32,
+	walk_mask:    u32,
+
+	// Lazily allocated per-signature syntactic `deadreturn` cache.
+	// Slot value: 0 = empty, else `(u32(sig_id) << 1) | (1 if dead else 0)`.
+	deadreturn_entries: []u32,
+	deadreturn_count:   u32,
+	deadreturn_mask:    u32,
+
+	// Wrapping `_infer_from_types` step counter + telemetry for tests/diagnostics.
+	steps:            u32,
+	walk_hits:        u64,
+	walk_stores:      u64,
+	walk_skipped:     u64,
+	deadreturn_skips: u64,
+
+	alloc: mem.Allocator,
 }
 
 @(private = "package")
@@ -211,10 +277,948 @@ _infer_memo_destroy :: proc(m: ^Infer_Memo_Cache) {
 	if m == nil {
 		return
 	}
-	if m.entries != nil && m.alloc.procedure != nil {
-		delete(m.entries, m.alloc)
+	if m.alloc.procedure != nil {
+		if m.entries != nil {
+			delete(m.entries, m.alloc)
+		}
+		if m.long_targets != nil {
+			delete(m.long_targets, m.alloc)
+		}
+		if m.walk_entries != nil {
+			delete(m.walk_entries, m.alloc)
+		}
+		if m.deadreturn_entries != nil {
+			delete(m.deadreturn_entries, m.alloc)
+		}
 	}
 	m^ = {}
+}
+
+// =============================================================================
+// 2-Stage Structural Walk Memo Helpers (`long_targets` + `walk_entries`)
+// =============================================================================
+
+@(private = "file", require_results)
+_infer_long_targets_slot :: #force_inline proc "contextless" (target: ct.Type_Id, mask: u32) -> u32 {
+	h := (u64(target) * INFER_MEMO_FIB_HASH) >> 32
+	return u32(h) & mask
+}
+
+@(private = "file", require_results)
+_infer_long_targets_has :: proc "contextless" (m: ^Infer_Memo_Cache, target: ct.Type_Id) -> bool {
+	if m == nil || len(m.long_targets) == 0 || target == ct.TYPE_NONE {
+		return false
+	}
+	mask := m.long_targets_mask
+	slot := _infer_long_targets_slot(target, mask)
+	for {
+		cur := m.long_targets[slot]
+		if cur == ct.TYPE_NONE {
+			return false
+		}
+		if cur == target {
+			return true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file", require_results)
+_infer_long_targets_grow :: proc(m: ^Infer_Memo_Cache, new_cap: u32) -> bool {
+	new_table, err := make([]ct.Type_Id, int(new_cap), m.alloc)
+	if err != nil {
+		return false
+	}
+	new_mask := new_cap - 1
+	for cur in m.long_targets {
+		if cur == ct.TYPE_NONE {
+			continue
+		}
+		slot := _infer_long_targets_slot(cur, new_mask)
+		for new_table[slot] != ct.TYPE_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		new_table[slot] = cur
+	}
+	if m.long_targets != nil {
+		delete(m.long_targets, m.alloc)
+	}
+	m.long_targets = new_table
+	m.long_targets_mask = new_mask
+	return true
+}
+
+@(private = "file")
+_infer_long_targets_insert :: proc(m: ^Infer_Memo_Cache, target: ct.Type_Id) {
+	if m == nil || target == ct.TYPE_NONE || m.alloc.procedure == nil {
+		return
+	}
+	if len(m.long_targets) == 0 {
+		if !_infer_long_targets_grow(m, INFER_LONG_TARGETS_INIT_CAP) {
+			return
+		}
+	} else if (u64(m.long_targets_count) + 1) * 10 > u64(len(m.long_targets)) * 7 {
+		new_cap := u32(len(m.long_targets)) << 1
+		if new_cap == 0 || new_cap > INFER_LONG_TARGETS_MAX_CAP {
+			return
+		}
+		if !_infer_long_targets_grow(m, new_cap) {
+			return
+		}
+	}
+	mask := m.long_targets_mask
+	slot := _infer_long_targets_slot(target, mask)
+	for {
+		cur := m.long_targets[slot]
+		if cur == ct.TYPE_NONE {
+			m.long_targets[slot] = target
+			m.long_targets_count += 1
+			return
+		}
+		if cur == target {
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file", require_results)
+_hash_u32_slice :: proc "contextless" (xs: []u32) -> u64 {
+	h := u64(14695981039346656037)
+	for x in xs {
+		h ~= u64(x)
+		h *= 1099511628211
+	}
+	return h
+}
+
+@(private = "file", require_results)
+_infer_walk_slot :: #force_inline proc "contextless" (key_hash: u64, mask: u32) -> u32 {
+	return u32((key_hash * INFER_MEMO_FIB_HASH) >> 32) & mask
+}
+
+@(private = "file", require_results)
+_infer_walk_key_len :: proc "contextless" (infos: []Inference_Info) -> int {
+	n := 4
+	for &info in infos {
+		n += 5 + len(info.candidates) + len(info.contra_candidates)
+	}
+	return n
+}
+
+@(private = "file")
+_infer_walk_key_fill :: proc "contextless" (
+	dst: []u32,
+	source, target: ct.Type_Id,
+	priority: u16,
+	contravariant, bivariant, top_level, reject_self_ref: bool,
+	infos: []Inference_Info,
+) {
+	flags: u32 = 0
+	if contravariant {
+		flags |= 1
+	}
+	if bivariant {
+		flags |= 2
+	}
+	if top_level {
+		flags |= 4
+	}
+	if reject_self_ref {
+		flags |= 8
+	}
+	dst[0] = u32(source)
+	dst[1] = u32(target)
+	dst[2] = u32(priority) | (flags << 16)
+	dst[3] = u32(len(infos))
+	pos := 4
+	for &info in infos {
+		iflags: u32 = 0
+		if info.top_level {
+			iflags |= 1
+		}
+		if info.is_fixed {
+			iflags |= 2
+		}
+		dst[pos] = u32(info.type_param)
+		dst[pos + 1] = u32(info.priority) | (iflags << 16)
+		dst[pos + 2] = u32(info.implied_arity)
+		dst[pos + 3] = u32(len(info.candidates))
+		pos += 4
+		for cand in info.candidates {
+			dst[pos] = u32(cand)
+			pos += 1
+		}
+		dst[pos] = u32(len(info.contra_candidates))
+		pos += 1
+		for cc in info.contra_candidates {
+			dst[pos] = u32(cc)
+			pos += 1
+		}
+	}
+}
+
+@(private = "file", require_results)
+_infer_walk_get :: proc "contextless" (
+	m: ^Infer_Memo_Cache,
+	key_hash: u64,
+	key: []u32,
+) -> (^Infer_Walk_Entry, bool) {
+	if m == nil || len(m.walk_entries) == 0 || len(key) == 0 {
+		return nil, false
+	}
+	mask := m.walk_mask
+	slot := _infer_walk_slot(key_hash, mask)
+	for {
+		e := &m.walk_entries[slot]
+		if e.key == nil {
+			return nil, false
+		}
+		if e.key_hash == key_hash && len(e.key) == len(key) {
+			eq := true
+			for v, i in key {
+				if e.key[i] != v {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				return e, true
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file", require_results)
+_infer_walk_grow :: proc(m: ^Infer_Memo_Cache, new_cap: u32) -> bool {
+	new_entries, err := make([]Infer_Walk_Entry, int(new_cap), m.alloc)
+	if err != nil {
+		return false
+	}
+	new_mask := new_cap - 1
+	for e in m.walk_entries {
+		if e.key == nil {
+			continue
+		}
+		slot := _infer_walk_slot(e.key_hash, new_mask)
+		for new_entries[slot].key != nil {
+			slot = (slot + 1) & new_mask
+		}
+		new_entries[slot] = e
+	}
+	if m.walk_entries != nil {
+		delete(m.walk_entries, m.alloc)
+	}
+	m.walk_entries = new_entries
+	m.walk_mask = new_mask
+	return true
+}
+
+@(private = "file")
+_infer_walk_put :: proc(
+	c: ^Checker,
+	m: ^Infer_Memo_Cache,
+	key_hash: u64,
+	key: []u32,
+	infos: []Inference_Info,
+	steps: u32,
+) {
+	if m == nil || len(key) == 0 || m.alloc.procedure == nil {
+		return
+	}
+	if len(m.walk_entries) == 0 {
+		if !_infer_walk_grow(m, INFER_WALK_MEMO_INIT_CAP) {
+			return
+		}
+	} else if (u64(m.walk_count) + 1) * 10 > u64(len(m.walk_entries)) * 7 {
+		new_cap := u32(len(m.walk_entries)) << 1
+		if new_cap == 0 || new_cap > INFER_WALK_MEMO_MAX_CAP {
+			return
+		}
+		if !_infer_walk_grow(m, new_cap) {
+			return
+		}
+	}
+
+	a_alloc := arena.allocator(&c.arena)
+	key_copy, ke := make([]u32, len(key), a_alloc)
+	outcomes, oe := make([]Infer_Walk_Info_Outcome, len(infos), a_alloc)
+	if ke != nil || oe != nil {
+		return
+	}
+	copy(key_copy, key)
+	for &info, i in infos {
+		cands: []ct.Type_Id = nil
+		if len(info.candidates) > 0 {
+			buf, e1 := make([]ct.Type_Id, len(info.candidates), a_alloc)
+			if e1 != nil {
+				return
+			}
+			copy(buf, info.candidates[:])
+			cands = buf
+		}
+		contras: []ct.Type_Id = nil
+		if len(info.contra_candidates) > 0 {
+			buf, e2 := make([]ct.Type_Id, len(info.contra_candidates), a_alloc)
+			if e2 != nil {
+				return
+			}
+			copy(buf, info.contra_candidates[:])
+			contras = buf
+		}
+		outcomes[i] = Infer_Walk_Info_Outcome{
+			candidates        = cands,
+			contra_candidates = contras,
+			priority          = info.priority,
+			top_level         = info.top_level,
+		}
+	}
+
+	mask := m.walk_mask
+	slot := _infer_walk_slot(key_hash, mask)
+	for {
+		e := &m.walk_entries[slot]
+		if e.key == nil {
+			e^ = Infer_Walk_Entry{
+				key_hash = key_hash,
+				key      = key_copy,
+				outcomes = outcomes,
+				steps    = steps,
+			}
+			m.walk_count += 1
+			return
+		}
+		if e.key_hash == key_hash && len(e.key) == len(key) {
+			eq := true
+			for v, i in key {
+				if e.key[i] != v {
+					eq = false
+					break
+				}
+			}
+			if eq {
+				e.outcomes = outcomes
+				e.steps = steps
+				return
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file")
+_infer_walk_apply_outcome :: proc(
+	c: ^Checker,
+	infos: []Inference_Info,
+	outcomes: []Infer_Walk_Info_Outcome,
+) {
+	if len(infos) != len(outcomes) {
+		return
+	}
+	for &info, i in infos {
+		out := outcomes[i]
+		if info.candidates.allocator.procedure != nil {
+			clear(&info.candidates)
+		}
+		if len(out.candidates) > 0 {
+			if info.candidates.allocator.procedure == nil {
+				info.candidates, _ = make([dynamic]ct.Type_Id, 0, len(out.candidates), c.heap_alloc)
+			}
+			for t in out.candidates {
+				_, _ = append(&info.candidates, t)
+			}
+		}
+		if info.contra_candidates.allocator.procedure != nil {
+			clear(&info.contra_candidates)
+		}
+		if len(out.contra_candidates) > 0 {
+			if info.contra_candidates.allocator.procedure == nil {
+				info.contra_candidates, _ = make([dynamic]ct.Type_Id, 0, len(out.contra_candidates), c.heap_alloc)
+			}
+			for t in out.contra_candidates {
+				_, _ = append(&info.contra_candidates, t)
+			}
+		}
+		info.priority = out.priority
+		info.top_level = out.top_level
+	}
+}
+
+// =============================================================================
+// tsrs-Exact Syntactic `deadreturn` Cache & AST Return-Type Walk (Pass 0 Only)
+// =============================================================================
+
+@(private = "file", require_results)
+_deadreturn_slot :: #force_inline proc "contextless" (sig_id: ct.Sig_Id, mask: u32) -> u32 {
+	return u32((u64(sig_id) * INFER_MEMO_FIB_HASH) >> 32) & mask
+}
+
+@(private = "file", require_results)
+_deadreturn_cache_get :: proc "contextless" (m: ^Infer_Memo_Cache, sig_id: ct.Sig_Id) -> (is_dead: bool, found: bool) {
+	if m == nil || len(m.deadreturn_entries) == 0 || sig_id == ct.SIG_ID_NONE {
+		return false, false
+	}
+	mask := m.deadreturn_mask
+	slot := _deadreturn_slot(sig_id, mask)
+	target_hi := u32(sig_id) << 1
+	for {
+		v := m.deadreturn_entries[slot]
+		if v == 0 {
+			return false, false
+		}
+		if (v & ~u32(1)) == target_hi {
+			return (v & 1) != 0, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file", require_results)
+_deadreturn_cache_grow :: proc(m: ^Infer_Memo_Cache, new_cap: u32) -> bool {
+	new_table, err := make([]u32, int(new_cap), m.alloc)
+	if err != nil {
+		return false
+	}
+	new_mask := new_cap - 1
+	for v in m.deadreturn_entries {
+		if v == 0 {
+			continue
+		}
+		sid := ct.Sig_Id(v >> 1)
+		slot := _deadreturn_slot(sid, new_mask)
+		for new_table[slot] != 0 {
+			slot = (slot + 1) & new_mask
+		}
+		new_table[slot] = v
+	}
+	if m.deadreturn_entries != nil {
+		delete(m.deadreturn_entries, m.alloc)
+	}
+	m.deadreturn_entries = new_table
+	m.deadreturn_mask = new_mask
+	return true
+}
+
+@(private = "file")
+_deadreturn_cache_put :: proc(m: ^Infer_Memo_Cache, sig_id: ct.Sig_Id, is_dead: bool) {
+	if m == nil || sig_id == ct.SIG_ID_NONE || u32(sig_id) >= (u32(1) << 31) || m.alloc.procedure == nil {
+		return
+	}
+	if len(m.deadreturn_entries) == 0 {
+		if !_deadreturn_cache_grow(m, INFER_DEADRETURN_INIT_CAP) {
+			return
+		}
+	} else if (u64(m.deadreturn_count) + 1) * 10 > u64(len(m.deadreturn_entries)) * 7 {
+		new_cap := u32(len(m.deadreturn_entries)) << 1
+		if new_cap == 0 || new_cap > INFER_DEADRETURN_MAX_CAP {
+			return
+		}
+		if !_deadreturn_cache_grow(m, new_cap) {
+			return
+		}
+	}
+	mask := m.deadreturn_mask
+	slot := _deadreturn_slot(sig_id, mask)
+	target_hi := u32(sig_id) << 1
+	packed := target_hi | (u32(1) if is_dead else u32(0))
+	for {
+		v := m.deadreturn_entries[slot]
+		if v == 0 {
+			m.deadreturn_entries[slot] = packed
+			m.deadreturn_count += 1
+			return
+		}
+		if (v & ~u32(1)) == target_hi {
+			m.deadreturn_entries[slot] = packed
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file", require_results)
+_name_matches_decl_tparams :: proc "contextless" (name: string, tparams: []ast.Ts_Type_Parameter) -> bool {
+	for &tp in tparams {
+		if tp.name != nil && tp.name.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ts_type_name_mentions_param :: proc "contextless" (
+	tn: ast.Ts_Type_Name,
+	tparams: []ast.Ts_Type_Parameter,
+	depth: int,
+) -> bool {
+	if depth >= 64 {
+		return true
+	}
+	switch n in tn {
+	case ^ast.Ident_Ref:
+		return n != nil && _name_matches_decl_tparams(n.name, tparams)
+	case ^ast.Ts_Qualified_Name:
+		if n == nil {
+			return false
+		}
+		if _ts_type_name_mentions_param(n.left, tparams, depth + 1) {
+			return true
+		}
+		return n.right != nil && _name_matches_decl_tparams(n.right.name, tparams)
+	case ^ast.This_Expr:
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ts_type_param_decl_mentions_param :: proc "contextless" (
+	tpd: ^ast.Ts_Type_Parameter_Declaration,
+	tparams: []ast.Ts_Type_Parameter,
+	depth: int,
+) -> bool {
+	if tpd == nil {
+		return false
+	}
+	for &p in tpd.params {
+		if _ts_type_mentions_any_param(p.constraint, tparams, depth + 1) ||
+			_ts_type_mentions_any_param(p.default_type, tparams, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_formal_params_mention_param :: proc "contextless" (
+	fp: ^ast.Formal_Parameters,
+	tparams: []ast.Ts_Type_Parameter,
+	depth: int,
+) -> bool {
+	if fp == nil {
+		return false
+	}
+	for &p in fp.items {
+		if _ts_type_mentions_any_param(p.type_annotation, tparams, depth + 1) {
+			return true
+		}
+	}
+	if fp.rest != nil && _ts_type_mentions_any_param(fp.rest.type_annotation, tparams, depth + 1) {
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ts_tuple_elem_mentions_param :: proc "contextless" (
+	el: ast.Ts_Tuple_Elem,
+	tparams: []ast.Ts_Type_Parameter,
+	depth: int,
+) -> bool {
+	if depth >= 64 {
+		return true
+	}
+	if opt, is_opt := el.(^ast.Ts_Optional_Type); is_opt {
+		return opt != nil && _ts_type_mentions_any_param(opt.type_annotation, tparams, depth + 1)
+	}
+	if rest, is_rest := el.(^ast.Ts_Rest_Type); is_rest {
+		return rest != nil && _ts_type_mentions_any_param(rest.type_annotation, tparams, depth + 1)
+	}
+	if t, ok := ast.ts_tuple_elem_as_type(el); ok {
+		return _ts_type_mentions_any_param(t, tparams, depth + 1)
+	}
+	return false
+}
+
+// Syntactically checks whether a return-type AST node may reference any of `tparams`
+// (or contains `typeof`, `this`, JSDoc type annotations, computed keys, or invalid nodes).
+// Zero allocations; exhaustive switch over all 38 `ast.Ts_Type` variants.
+@(private = "file", require_results)
+_ts_type_mentions_any_param :: proc "contextless" (
+	node: ast.Ts_Type,
+	tparams: []ast.Ts_Type_Parameter,
+	depth: int,
+) -> bool {
+	if node == nil {
+		return false
+	}
+	if depth >= 64 {
+		return true
+	}
+	switch n in node {
+	case ^ast.Invalid_Ts_Type,
+		^ast.Ts_Type_Query,
+		^ast.Ts_This_Type,
+		^ast.Jsdoc_Nullable_Type,
+		^ast.Jsdoc_Non_Nullable_Type,
+		^ast.Jsdoc_Unknown_Type:
+		return true
+
+	case ^ast.Ts_Any_Keyword,
+		^ast.Ts_BigInt_Keyword,
+		^ast.Ts_Boolean_Keyword,
+		^ast.Ts_Intrinsic_Keyword,
+		^ast.Ts_Never_Keyword,
+		^ast.Ts_Null_Keyword,
+		^ast.Ts_Number_Keyword,
+		^ast.Ts_Object_Keyword,
+		^ast.Ts_String_Keyword,
+		^ast.Ts_Symbol_Keyword,
+		^ast.Ts_Undefined_Keyword,
+		^ast.Ts_Unknown_Keyword,
+		^ast.Ts_Void_Keyword,
+		^ast.Ts_Literal_Type:
+		return false
+
+	case ^ast.Ts_Array_Type:
+		return n != nil && _ts_type_mentions_any_param(n.element_type, tparams, depth + 1)
+
+	case ^ast.Ts_Parenthesized_Type:
+		return n != nil && _ts_type_mentions_any_param(n.type_annotation, tparams, depth + 1)
+
+	case ^ast.Ts_Type_Operator:
+		return n != nil && _ts_type_mentions_any_param(n.type_annotation, tparams, depth + 1)
+
+	case ^ast.Ts_Indexed_Access_Type:
+		return n != nil &&
+			(_ts_type_mentions_any_param(n.object_type, tparams, depth + 1) ||
+				_ts_type_mentions_any_param(n.index_type, tparams, depth + 1))
+
+	case ^ast.Ts_Conditional_Type:
+		return n != nil &&
+			(_ts_type_mentions_any_param(n.check_type, tparams, depth + 1) ||
+				_ts_type_mentions_any_param(n.extends_type, tparams, depth + 1) ||
+				_ts_type_mentions_any_param(n.true_type, tparams, depth + 1) ||
+				_ts_type_mentions_any_param(n.false_type, tparams, depth + 1))
+
+	case ^ast.Ts_Infer_Type:
+		if n == nil || n.type_parameter == nil {
+			return false
+		}
+		return _ts_type_mentions_any_param(n.type_parameter.constraint, tparams, depth + 1) ||
+			_ts_type_mentions_any_param(n.type_parameter.default_type, tparams, depth + 1)
+
+	case ^ast.Ts_Mapped_Type:
+		if n == nil {
+			return false
+		}
+		if n.type_parameter != nil {
+			if _ts_type_mentions_any_param(n.type_parameter.constraint, tparams, depth + 1) ||
+				_ts_type_mentions_any_param(n.type_parameter.default_type, tparams, depth + 1) {
+				return true
+			}
+		}
+		return _ts_type_mentions_any_param(n.name_type, tparams, depth + 1) ||
+			_ts_type_mentions_any_param(n.type_annotation, tparams, depth + 1)
+
+	case ^ast.Ts_Union_Type:
+		if n == nil {
+			return false
+		}
+		for m in n.types {
+			if _ts_type_mentions_any_param(m, tparams, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^ast.Ts_Intersection_Type:
+		if n == nil {
+			return false
+		}
+		for m in n.types {
+			if _ts_type_mentions_any_param(m, tparams, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^ast.Ts_Tuple_Type:
+		if n == nil {
+			return false
+		}
+		for el in n.element_types {
+			if _ts_tuple_elem_mentions_param(el, tparams, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^ast.Ts_Named_Tuple_Member:
+		return n != nil && _ts_tuple_elem_mentions_param(n.element_type, tparams, depth + 1)
+
+	case ^ast.Ts_Template_Literal_Type:
+		if n == nil {
+			return false
+		}
+		for m in n.types {
+			if _ts_type_mentions_any_param(m, tparams, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^ast.Ts_Import_Type:
+		if n == nil || n.type_arguments == nil {
+			return false
+		}
+		for ta in n.type_arguments.params {
+			if _ts_type_mentions_any_param(ta, tparams, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^ast.Ts_Type_Predicate:
+		if n == nil {
+			return false
+		}
+		if _, is_this := n.parameter_name.(^ast.Ts_This_Type); is_this {
+			return true
+		}
+		return _ts_type_mentions_any_param(n.type_annotation, tparams, depth + 1)
+
+	case ^ast.Ts_Type_Reference:
+		if n == nil {
+			return false
+		}
+		if n.qualified != nil {
+			if _ts_type_name_mentions_param(n.qualified, tparams, depth + 1) {
+				return true
+			}
+		} else if _name_matches_decl_tparams(n.ident.name, tparams) {
+			return true
+		}
+		if n.type_arguments != nil {
+			for ta in n.type_arguments.params {
+				if _ts_type_mentions_any_param(ta, tparams, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+
+	case ^ast.Ts_Function_Type:
+		if n == nil {
+			return false
+		}
+		if _ts_type_param_decl_mentions_param(n.type_parameters, tparams, depth) {
+			return true
+		}
+		if n.this_param != nil && _ts_type_mentions_any_param(n.this_param.type_annotation, tparams, depth + 1) {
+			return true
+		}
+		if _formal_params_mention_param(n.params, tparams, depth) {
+			return true
+		}
+		return _ts_type_mentions_any_param(n.return_type, tparams, depth + 1)
+
+	case ^ast.Ts_Constructor_Type:
+		if n == nil {
+			return false
+		}
+		if _ts_type_param_decl_mentions_param(n.type_parameters, tparams, depth) {
+			return true
+		}
+		if _formal_params_mention_param(n.params, tparams, depth) {
+			return true
+		}
+		return _ts_type_mentions_any_param(n.return_type, tparams, depth + 1)
+
+	case ^ast.Ts_Type_Literal:
+		if n == nil {
+			return false
+		}
+		for mem_sig in n.members {
+			switch m in mem_sig {
+			case ^ast.Ts_Property_Signature:
+				if m == nil {
+					continue
+				}
+				if m.computed {
+					return true
+				}
+				if _ts_type_mentions_any_param(m.type_annotation, tparams, depth + 1) {
+					return true
+				}
+			case ^ast.Ts_Index_Signature:
+				if m == nil {
+					continue
+				}
+				for p in m.parameters {
+					if p != nil && _ts_type_mentions_any_param(p.type_annotation, tparams, depth + 1) {
+						return true
+					}
+				}
+				if _ts_type_mentions_any_param(m.type_annotation, tparams, depth + 1) {
+					return true
+				}
+			case ^ast.Ts_Call_Signature_Declaration:
+				if m == nil {
+					continue
+				}
+				if _ts_type_param_decl_mentions_param(m.type_parameters, tparams, depth) ||
+					(m.this_param != nil && _ts_type_mentions_any_param(m.this_param.type_annotation, tparams, depth + 1)) ||
+					_formal_params_mention_param(m.params, tparams, depth) ||
+					_ts_type_mentions_any_param(m.return_type, tparams, depth + 1) {
+					return true
+				}
+			case ^ast.Ts_Construct_Signature_Declaration:
+				if m == nil {
+					continue
+				}
+				if _ts_type_param_decl_mentions_param(m.type_parameters, tparams, depth) ||
+					_formal_params_mention_param(m.params, tparams, depth) ||
+					_ts_type_mentions_any_param(m.return_type, tparams, depth + 1) {
+					return true
+				}
+			case ^ast.Ts_Method_Signature:
+				if m == nil {
+					continue
+				}
+				if m.computed {
+					return true
+				}
+				if _ts_type_param_decl_mentions_param(m.type_parameters, tparams, depth) ||
+					(m.this_param != nil && _ts_type_mentions_any_param(m.this_param.type_annotation, tparams, depth + 1)) ||
+					_formal_params_mention_param(m.params, tparams, depth) ||
+					_ts_type_mentions_any_param(m.return_type, tparams, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// tsrs-exact syntactic `deadreturn` predicate (for Pass 0 contextual-return inference ONLY).
+// Returns `true` iff `sig` is an uninstantiated, bodiless declared signature whose explicit
+// return-type annotation syntactically names NONE of `tparams` (and contains no `typeof`,
+// `this`, JSDoc type annotation, or invalid/computed constructs).
+@(private = "package", require_results)
+_return_type_names_no_type_param :: proc(
+	c: ^Checker,
+	sig_id: ct.Sig_Id,
+	sig: ^ct.Signature,
+	tparams: []ct.Type_Id,
+) -> bool {
+	if c == nil || sig == nil || len(tparams) == 0 {
+		return false
+	}
+	if sig.target != ct.SIG_ID_NONE || sig.mapper != ct.MAPPER_ID_NONE || sig.decl == binder.NODE_REF_NONE {
+		return false
+	}
+	if sig_id != ct.SIG_ID_NONE {
+		if cached, ok := _deadreturn_cache_get(&c.infer_memo, sig_id); ok {
+			return cached
+		}
+	}
+	result := _declared_return_type_names_no_type_param(c, sig, tparams)
+	if sig_id != ct.SIG_ID_NONE {
+		_deadreturn_cache_put(&c.infer_memo, sig_id, result)
+	}
+	return result
+}
+
+@(private = "file", require_results)
+_declared_return_type_names_no_type_param :: proc(
+	c: ^Checker,
+	sig: ^ct.Signature,
+	tparams: []ct.Type_Id,
+) -> bool {
+	if _is_js_file_id(c, sig.decl.file) {
+		return false
+	}
+	f := binder.get_file(c.pb, sig.decl.file)
+	if f == nil || sig.decl.node == syntax.NODE_ID_NONE || int(sig.decl.node) >= len(f.nodes) {
+		return false
+	}
+
+	decl_tparams: ^ast.Ts_Type_Parameter_Declaration = nil
+	return_type: ast.Ts_Type = nil
+	#partial switch d in f.nodes[sig.decl.node] {
+	case ^ast.Ts_Function_Type:
+		if d == nil {
+			return false
+		}
+		decl_tparams = d.type_parameters
+		return_type = d.return_type
+	case ^ast.Ts_Constructor_Type:
+		if d == nil {
+			return false
+		}
+		decl_tparams = d.type_parameters
+		return_type = d.return_type
+	case ^ast.Ts_Call_Signature_Declaration:
+		if d == nil {
+			return false
+		}
+		decl_tparams = d.type_parameters
+		return_type = d.return_type
+	case ^ast.Ts_Construct_Signature_Declaration:
+		if d == nil {
+			return false
+		}
+		decl_tparams = d.type_parameters
+		return_type = d.return_type
+	case ^ast.Ts_Method_Signature:
+		if d == nil {
+			return false
+		}
+		decl_tparams = d.type_parameters
+		return_type = d.return_type
+	case ^ast.Function_Node:
+		// Only bodiless declared functions / overload declarations / ambient methods!
+		if d == nil || d.body != nil {
+			return false
+		}
+		decl_tparams = d.type_parameters
+		return_type = d.return_type
+	case ^ast.Method_Definition:
+		if d == nil || d.value == nil || d.value.body != nil {
+			return false
+		}
+		decl_tparams = d.value.type_parameters
+		return_type = d.value.return_type
+	case:
+		return false
+	}
+
+	if return_type == nil || decl_tparams == nil || len(decl_tparams.params) != len(tparams) {
+		return false
+	}
+
+	// Verify every signature type parameter is declared directly on THIS signature declaration
+	// (rejecting outer class/interface type params copied onto constructors or merged decls).
+	for tp in tparams {
+		tpd := ct.store_type_param(&c.store, tp)
+		if tpd == nil || tpd.is_this_type || tpd.symbol == binder.SYMBOL_ID_NONE {
+			return false
+		}
+		sym := binder.get_symbol(c.pb, tpd.symbol)
+		if sym == nil || len(sym.declarations) != 1 {
+			return false
+		}
+		dref := sym.declarations[0]
+		if dref.file != sig.decl.file {
+			return false
+		}
+		found_here := false
+		for &dp in decl_tparams.params {
+			if dp.id == dref.node && dp.name != nil {
+				found_here = true
+				break
+			}
+		}
+		if !found_here {
+			return false
+		}
+	}
+
+	return !_ts_type_mentions_any_param(return_type, decl_tparams.params, 0)
 }
 
 @(private = "file", require_results)
@@ -548,6 +1552,10 @@ infer_call_type_arguments :: proc(
 		}
 	}
 
+	call_limit_hits_before := c.instantiation_limit_hits
+	call_complexity_before := c.complexity_limit_emitted
+	any_infer_tainted := false
+
 	// =========================================================================
 	// Pass 0: Return-Type Contextual Inference (lowest priority: .Return_Type)
 	// =========================================================================
@@ -556,20 +1564,24 @@ infer_call_type_arguments :: proc(
 		contextual_return_type != ct.TYPE_ANY &&
 		contextual_return_type != ct.TYPE_UNKNOWN &&
 		sig.return_type != ct.TYPE_NONE {
-		_infer_types_entry(c, infos, contextual_return_type, sig.return_type, u16(Inference_Priority.Return_Type), false)
-		// Preserve literal types in Pass 1 when the contextual return type expects a literal
-		// (or union of literals) for this type parameter (e.g. `const parse = (): Result<number, 'nan'> => err('nan')`).
-		for &info in infos {
-			if !info.prefer_literal && len(info.candidates) > 0 {
-				all_lit_ctx := true
-				for cand in info.candidates {
-					if !_type_prefers_literal_from_return(c, cand) {
-						all_lit_ctx = false
-						break
+		if _return_type_names_no_type_param(c, sig_id, sig, tparams) {
+			c.infer_memo.deadreturn_skips += 1
+		} else {
+			_infer_types_entry(c, infos, contextual_return_type, sig.return_type, u16(Inference_Priority.Return_Type), false, false, false, &any_infer_tainted)
+			// Preserve literal types in Pass 1 when the contextual return type expects a literal
+			// (or union of literals) for this type parameter (e.g. `const parse = (): Result<number, 'nan'> => err('nan')`).
+			for &info in infos {
+				if !info.prefer_literal && len(info.candidates) > 0 {
+					all_lit_ctx := true
+					for cand in info.candidates {
+						if !_type_prefers_literal_from_return(c, cand) {
+							all_lit_ctx = false
+							break
+						}
 					}
-				}
-				if all_lit_ctx {
-					info.prefer_literal = true
+					if all_lit_ctx {
+						info.prefer_literal = true
+					}
 				}
 			}
 		}
@@ -719,7 +1731,7 @@ infer_call_type_arguments :: proc(
 						at = pass1_ctx
 					}
 				}
-				_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false)
+				_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, false, false, &any_infer_tainted)
 			} else {
 				// Intra-expression Pass 1: infer from non-context-sensitive properties/elements
 				// inside a context-sensitive object or array literal (e.g. `{ state: { count: 0 }, getter: s => s.count }`)!
@@ -855,8 +1867,14 @@ infer_call_type_arguments :: proc(
 		info.inferred_type = resolved
 	}
 
-	// Store in O(1) `infer_memo` cache for non-context-sensitive calls!
-	if can_memo && pre_arg_types != nil {
+	// Store in O(1) `infer_memo` cache for non-context-sensitive calls, strictly excluding
+	// circular, depth-capped, or budget-aborted inference probes.
+	if can_memo &&
+		pre_arg_types != nil &&
+		!any_infer_tainted &&
+		c.instantiation_limit_hits == call_limit_hits_before &&
+		c.complexity_limit_emitted == call_complexity_before &&
+		!c.oom {
 		_infer_memo_put(c, &c.infer_memo, sig_id, contextual_return_type, arg_hash, pre_arg_types, inferred)
 	}
 
@@ -937,6 +1955,8 @@ _infer_non_sensitive_subexprs :: proc(
 									state.bivariant = false
 									state.top_level = false
 									state.reject_self_ref = false
+									state.hit_circular = false
+									state.hit_depth_limit = false
 									state.expanding_flags = 0
 									state.depth = 0
 									state.stack_len = 0
@@ -1446,7 +2466,7 @@ infer_types_for_jsx :: proc(
 	return out
 }
 
-@(private = "file")
+@(private = "package")
 _infer_types_entry :: proc(
 	c: ^Checker,
 	infos: []Inference_Info,
@@ -1454,15 +2474,118 @@ _infer_types_entry :: proc(
 	priority: u16,
 	contravariant: bool,
 	reject_self_ref: bool = false,
+	bivariant: bool = false,
+	out_tainted: ^bool = nil,
 ) {
+	if source == ct.TYPE_NONE || target == ct.TYPE_NONE ||
+		source == ct.TYPE_ERROR || target == ct.TYPE_ERROR ||
+		len(infos) == 0 || _is_no_infer_type(c, target) {
+		return
+	}
+
+	// 2-stage structural inference walk memoization:
+	// Stage 1: only track targets whose walk took >= INFER_WALK_MIN_STEPS steps (`long_targets`).
+	// Flat projects / short walks pay a single branch and zero allocations!
+	target_is_tp := ct.store_kind(&c.store, target) == .Type_Parameter
+	is_long := !target_is_tp &&
+		len(c.infer_memo.long_targets) > 0 &&
+		len(infos) <= INFER_WALK_MAX_INFOS &&
+		_infer_long_targets_has(&c.infer_memo, target)
+
+	if !is_long {
+		steps_before := c.infer_memo.steps
+		state: Inference_State = ---
+		state.infos = infos
+		state.priority = priority
+		state.inference_priority = INFERENCE_PRIORITY_MAX
+		state.contravariant = contravariant
+		state.bivariant = bivariant
+		state.top_level = true
+		state.reject_self_ref = reject_self_ref
+		state.hit_circular = false
+		state.hit_depth_limit = false
+		state.expanding_flags = 0
+		state.depth = 0
+		state.stack_len = 0
+		state.visit_count = 0
+		state.visit_mask = INFER_VISIT_INLINE_MASK
+		state.visit_keys_heap = nil
+		state.visit_prios_heap = nil
+		state.visit_keys_inline = {}
+		defer {
+			if state.visit_keys_heap != nil {
+				delete(state.visit_keys_heap, c.heap_alloc)
+			}
+			if state.visit_prios_heap != nil {
+				delete(state.visit_prios_heap, c.heap_alloc)
+			}
+		}
+		_infer_from_types(c, &state, source, target)
+		if out_tainted != nil && (state.hit_circular || state.hit_depth_limit) {
+			out_tainted^ = true
+		}
+		if !target_is_tp && (c.infer_memo.steps - steps_before) >= INFER_WALK_MIN_STEPS {
+			_infer_long_targets_insert(&c.infer_memo, target)
+		}
+		return
+	}
+
+	// Stage 2: target is a known heavy target (`long_targets`). Build exact key on stack
+	// (spilling to heap only for > 64 u32s) and probe `walk_entries` in O(1).
+	key_len := _infer_walk_key_len(infos)
+	key_stack: [64]u32 = ---
+	key: []u32
+	key_heap := false
+	if key_len <= len(key_stack) {
+		key = key_stack[:key_len]
+	} else {
+		buf, k_err := make([]u32, key_len, c.heap_alloc)
+		if k_err == nil {
+			key = buf
+			key_heap = true
+		}
+	}
+	defer if key_heap && key != nil {
+		delete(key, c.heap_alloc)
+	}
+
+	key_hash: u64 = 0
+	if key != nil {
+		_infer_walk_key_fill(key, source, target, priority, contravariant, bivariant, true, reject_self_ref, infos)
+		key_hash = _hash_u32_slice(key)
+		if entry, hit := _infer_walk_get(&c.infer_memo, key_hash, key); hit {
+			_infer_walk_apply_outcome(c, infos, entry.outcomes)
+			c.infer_memo.walk_hits += 1
+			c.infer_memo.walk_skipped += u64(entry.steps)
+			return
+		}
+	}
+
+	in_inst := c.instantiation_depth > 0 ||
+		c.unpopulated_inst_shells > 0 ||
+		len(c.pending_deferred_types) > 0 ||
+		len(c.active_alias_insts) > 0 ||
+		c.resolving_type_alias_depth > 0 ||
+		c.members_resolving_depth > 0
+	types_before := len(c.store.headers)
+	sigs_before := len(c.store.signatures)
+	inst_before := c.instantiation_count
+	limit_hits_before := c.instantiation_limit_hits
+	complexity_before := c.complexity_limit_emitted
+	diags_before := len(c.diags.items) if c.diags != nil else 0
+	relater_cutoff_before := c.relater.had_unreliable_cutoff
+	steps_before := c.infer_memo.steps
+
 	state: Inference_State = ---
 	state.infos = infos
 	state.priority = priority
 	state.inference_priority = INFERENCE_PRIORITY_MAX
 	state.contravariant = contravariant
-	state.bivariant = false
+	state.bivariant = bivariant
 	state.top_level = true
 	state.reject_self_ref = reject_self_ref
+	state.hit_circular = false
+	state.hit_depth_limit = false
 	state.expanding_flags = 0
 	state.depth = 0
 	state.stack_len = 0
@@ -1480,6 +2603,30 @@ _infer_types_entry :: proc(
 		}
 	}
 	_infer_from_types(c, &state, source, target)
+
+	if out_tainted != nil && (state.hit_circular || state.hit_depth_limit) {
+		out_tainted^ = true
+	}
+
+	steps_delta := c.infer_memo.steps - steps_before
+	diags_after := len(c.diags.items) if c.diags != nil else 0
+	can_store := key != nil &&
+		!in_inst &&
+		!state.hit_circular &&
+		!state.hit_depth_limit &&
+		steps_delta >= INFER_WALK_MIN_STEPS &&
+		len(c.store.headers) == types_before &&
+		len(c.store.signatures) == sigs_before &&
+		c.instantiation_count == inst_before &&
+		c.instantiation_limit_hits == limit_hits_before &&
+		c.complexity_limit_emitted == complexity_before &&
+		!c.oom &&
+		diags_after == diags_before &&
+		c.relater.had_unreliable_cutoff == relater_cutoff_before
+	if can_store {
+		_infer_walk_put(c, &c.infer_memo, key_hash, key, infos, steps_delta)
+		c.infer_memo.walk_stores += 1
+	}
 }
 
 @(private = "file", require_results)
@@ -1554,7 +2701,12 @@ _infer_from_types :: proc(
 	state: ^Inference_State,
 	source_in, target_in: ct.Type_Id,
 ) {
-	if state.depth >= 24 || source_in == ct.TYPE_NONE || target_in == ct.TYPE_NONE {
+	c.infer_memo.steps += 1
+	if state.depth >= 24 {
+		state.hit_depth_limit = true
+		return
+	}
+	if source_in == ct.TYPE_NONE || target_in == ct.TYPE_NONE {
 		return
 	}
 	if source_in == ct.TYPE_ERROR || target_in == ct.TYPE_ERROR {
@@ -1595,6 +2747,9 @@ _infer_from_types :: proc(
 	// `expanding_flags == 3` (`Both`) cutoff via `is_deeply_nested_type(..., 2)`.
 	vkey := _pack_infer_visit_key(source, target, state.contravariant)
 	if status, ok := _infer_visit_get(state, vkey); ok {
+		if status == u16(Inference_Priority.Circular) {
+			state.hit_circular = true
+		}
 		state.inference_priority = min(state.inference_priority, status)
 		return
 	}
@@ -1623,6 +2778,8 @@ _infer_from_types :: proc(
 				state.expanding_flags |= 2
 			}
 		}
+	} else {
+		state.hit_depth_limit = true
 	}
 
 	state.depth += 1
@@ -1637,6 +2794,7 @@ _infer_from_types :: proc(
 	}
 
 	if state.expanding_flags == 3 {
+		state.hit_circular = true
 		state.inference_priority = u16(Inference_Priority.Circular)
 		return
 	}

@@ -384,11 +384,10 @@ const badC: WrapCond<"abc"> = { kind: "other", v: "abc" };
 	m_ptr := ct.store_mapper(&c.store, cd.mapper)
 	testing.expect(t, m_ptr != nil, "remapped conditional should have a mapper")
 	if m_ptr != nil {
-		ms, is_simple := m_ptr.(ct.Mapper_Simple)
-		testing.expect(t, is_simple, "remapped mapper must stay flat Mapper_Simple (not Mapper_Composite)")
-		if is_simple {
-			testing.expect_value(t, ms.source, tp_t)
-			testing.expect_value(t, ms.target, tp_v)
+		testing.expect_value(t, m_ptr.kind, ct.Mapper_Kind.Simple)
+		if m_ptr.kind == .Simple {
+			testing.expect_value(t, ct.Type_Id(m_ptr.a), tp_t)
+			testing.expect_value(t, ct.Type_Id(m_ptr.b), tp_v)
 		}
 	}
 }

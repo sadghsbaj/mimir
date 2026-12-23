@@ -124,6 +124,7 @@ Object_Type_Data :: struct {
 	outer_type_param_count: u32,
 	this_type:             Type_Id,
 	target:                Type_Id,
+	type_args_list:        Type_List_Id,
 	mapper:                Mapper_Id,
 	regular_type:          Type_Id, // for fresh object literals
 	evolving_element_type: Type_Id, // for Object_Flag.Evolving_Array
@@ -189,6 +190,7 @@ Indexed_Access_Data :: struct {
 Conditional_Data :: struct {
 	infer_params:   []Type_Id,
 	decl:           binder.Node_Ref,
+	origin:         Type_Id,
 	check_type:     Type_Id,
 	extends_type:   Type_Id,
 	true_type:      Type_Id,
@@ -207,6 +209,7 @@ Mapped_Mod_Kind :: enum u8 {
 
 Mapped_Data :: struct {
 	decl:            binder.Node_Ref,
+	origin:          Type_Id,
 	type_param:      Type_Id,
 	constraint_type: Type_Id,
 	name_type:       Type_Id,

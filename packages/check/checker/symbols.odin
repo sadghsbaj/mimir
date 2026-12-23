@@ -2492,6 +2492,9 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 				for bsig_id in _sig_buf_slice(&sbuf) {
 					if bsig := ct.store_signature(&c.store, bsig_id); bsig != nil {
 						derived_sig := bsig^
+						derived_sig.decl = binder.NODE_REF_NONE
+						derived_sig.target = ct.SIG_ID_NONE
+						derived_sig.mapper = ct.MAPPER_ID_NONE
 						derived_sig.return_type = ret_inst_t
 						derived_sig.is_abstract = is_abstract
 						if len(cls_tparams) > 0 {
@@ -2604,6 +2607,9 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 									delete(b_args, c.heap_alloc)
 								}
 							}
+							derived_sig.decl = binder.NODE_REF_NONE
+							derived_sig.target = ct.SIG_ID_NONE
+							derived_sig.mapper = ct.MAPPER_ID_NONE
 							derived_sig.return_type = inst_type
 							derived_sig.is_abstract = is_abstract
 							derived_sig.type_params = cls_tparams
@@ -4441,7 +4447,7 @@ _is_empty_array_literal :: proc "contextless" (expr: ast.Expr) -> bool {
 }
 
 // Collect `obj_id.this_type` and all inherited base `this_type`s into `out` (deduplicated).
-@(private = "file")
+@(private = "package")
 _collect_hierarchy_this_types :: proc(
 	c: ^Checker,
 	obj_id: ct.Type_Id,

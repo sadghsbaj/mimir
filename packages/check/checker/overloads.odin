@@ -6,6 +6,7 @@ import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
 import "mimir:str"
+import "mimir:syntax"
 import binder "mimir_check:binder"
 import ct "mimir_check:types"
 
@@ -117,7 +118,7 @@ resolve_call_overloads :: proc(
 	// Capture outer contextual return type BEFORE checking any call arguments!
 	call_ctx := c.contextual_type
 	if len(sigs) == 1 {
-		ret, _ := _check_signature_call(
+		ret, _, _ := _check_signature_call(
 			c,
 			file_id,
 			call_span,
@@ -141,7 +142,7 @@ resolve_call_overloads :: proc(
 
 	for phase_kind in phases {
 		for sid in ordered {
-			ret, matched := _check_signature_call(
+			ret, matched, touched_args := _check_signature_call(
 				c,
 				file_id,
 				call_span,
@@ -154,16 +155,18 @@ resolve_call_overloads :: proc(
 				false,
 				synth_first_arg_type,
 			)
-			has_new_err := _has_error_diag_since(c.diags, checkpoint)
+			has_new_err := touched_args && _has_error_diag_since(c.diags, checkpoint)
 			if matched && !has_new_err {
 				return ret
 			}
-			// Roll back diagnostics and clear cached node types of context-sensitive arguments
-			// so subsequent candidates re-check callbacks cleanly with their own contextual types!
-			if c.diags != nil {
-				diag.bag_rewind(c.diags, checkpoint)
+			// Only rewind diagnostics and invalidate callback AST caches when this candidate
+			// actually evaluated arguments (pruned arity/literal mismatches never touch args!).
+			if touched_args {
+				if c.diags != nil {
+					diag.bag_rewind(c.diags, checkpoint)
+				}
+				_invalidate_context_sensitive_arg_caches(c, file_id, args)
 			}
-			_invalidate_context_sensitive_arg_caches(c, file_id, args)
 		}
 	}
 
@@ -208,10 +211,10 @@ _check_signature_call :: proc(
 	rel_kind: Relation_Kind,
 	report: bool,
 	synth_first_arg_type: ct.Type_Id = ct.TYPE_NONE,
-) -> (ret_type: ct.Type_Id, ok: bool) {
+) -> (ret_type: ct.Type_Id, ok: bool, touched_args: bool) {
 	sig_ptr := ct.store_signature(&c.store, sig_id_in)
 	if sig_ptr == nil {
-		return ct.TYPE_ERROR, false
+		return ct.TYPE_ERROR, false, false
 	}
 	orig_sig := sig_ptr^
 	sig_id := sig_id_in
@@ -237,9 +240,17 @@ _check_signature_call :: proc(
 					_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
 				}
 				emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
+				return sig.return_type, false, true
 			}
-			return sig.return_type, false
+			return sig.return_type, false, false
 		}
+	}
+
+	// 1b. Sound O(1) literal-discriminant rejection BEFORE generic instantiation / callback checking!
+	// Strictly gated on `!report && !has_spread`, non-rest concrete unit / unit-union params,
+	// and non-context-sensitive plain concrete unit literal arguments.
+	if !report && !has_spread && _overload_literal_tag_mismatch(c, file_id, &sig, args, arg_offset) {
+		return sig.return_type, false, false
 	}
 
 	// 2. Explicit or inferred generic type arguments.
@@ -247,7 +258,7 @@ _check_signature_call :: proc(
 		tp_stack: [8]ct.Type_Id = ---
 		tparams, tp_heap := _stack_or_heap_copy(sig.type_params, tp_stack[:], c.heap_alloc)
 		if len(tparams) != len(sig.type_params) {
-			return ct.TYPE_ERROR, false
+			return ct.TYPE_ERROR, false, false
 		}
 		defer if tp_heap {
 			delete(tparams, c.heap_alloc)
@@ -261,7 +272,7 @@ _check_signature_call :: proc(
 			}
 			if !ta_ok {
 				if !report {
-					return ct.TYPE_ERROR, false
+					return ct.TYPE_ERROR, false, true
 				}
 			} else {
 				mapper, _ := ct.make_array_mapper(&c.store, tparams, targs)
@@ -269,15 +280,16 @@ _check_signature_call :: proc(
 				if inst_sig := ct.store_signature(&c.store, sig_id); inst_sig != nil {
 					sig = inst_sig^
 				} else {
-					return ct.TYPE_ERROR, false
+					return ct.TYPE_ERROR, false, true
 				}
 			}
 		} else {
+			touched_args = true
 			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, !report, synth_first_arg_type)
 			defer delete(inferred, c.heap_alloc)
 			if !inf_ok {
 				if !report {
-					return ct.TYPE_ERROR, false
+					return ct.TYPE_ERROR, false, true
 				}
 			} else {
 				mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
@@ -306,7 +318,7 @@ _check_signature_call :: proc(
 				if inst_sig := ct.store_signature(&c.store, sig_id); inst_sig != nil {
 					sig = inst_sig^
 				} else {
-					return ct.TYPE_ERROR, false
+					return ct.TYPE_ERROR, false, true
 				}
 				// Clear speculative node_type cache entries inside arguments so Step 3/4 re-checks
 				// all sub-expressions cleanly with final inferred contextual types and emits exact diagnostics!
@@ -317,7 +329,7 @@ _check_signature_call :: proc(
 		if report {
 			emit_diag(c, file_id, call_span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic", "0 type arguments", "")
 		}
-		return sig.return_type, false
+		return sig.return_type, false, false
 	}
 
 	// Recompute effective arity after generic instantiation (e.g. `(...args: T)` -> `(...args: [string, number])`).
@@ -329,8 +341,9 @@ _check_signature_call :: proc(
 					_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
 				}
 				emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
+				return sig.return_type, false, true
 			}
-			return sig.return_type, false
+			return sig.return_type, false, touched_args
 		}
 	}
 
@@ -342,10 +355,10 @@ _check_signature_call :: proc(
 			param_t, has_param := _sig_param_type_at(c, &sig, 0)
 			if !has_param {
 				if !eff_unbounded {
-					return sig.return_type, false
+					return sig.return_type, false, touched_args
 				}
 			} else if !_arg_matches_param(c, synth_first_arg_type, param_t, rel_kind) {
-				return sig.return_type, false
+				return sig.return_type, false, touched_args
 			}
 			param_idx = 1
 		}
@@ -353,6 +366,7 @@ _check_signature_call :: proc(
 		for arg in args {
 			if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 				if a != nil {
+					touched_args = true
 					st := check_expr(c, file_id, a.argument)
 					sp_ok, sp_unbounded := _check_spread_arg(
 						c, file_id, call_span, a.span, st, &sig, eff_min, eff_unbounded, &param_idx, rel_kind, false, nil,
@@ -361,18 +375,19 @@ _check_signature_call :: proc(
 						has_unbounded_spread = true
 					}
 					if !sp_ok {
-						return sig.return_type, false
+						return sig.return_type, false, true
 					}
 				}
 			} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 				param_t, has_param := _sig_param_type_at(c, &sig, param_idx)
 				if !has_param {
 					if !eff_unbounded {
-						return sig.return_type, false
+						return sig.return_type, false, touched_args
 					}
 					param_t = ct.TYPE_NONE
 				}
 				if !_is_context_sensitive_expr(a) {
+					touched_args = true
 					arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx)
 					save_const := c.in_const_context
 					if arg_const {
@@ -381,7 +396,7 @@ _check_signature_call :: proc(
 					at := check_expr(c, file_id, a, param_t)
 					c.in_const_context = save_const
 					if has_param && !_arg_matches_param(c, at, param_t, rel_kind) {
-						return sig.return_type, false
+						return sig.return_type, false, true
 					}
 				}
 				param_idx += 1
@@ -389,12 +404,13 @@ _check_signature_call :: proc(
 		}
 		if has_spread && !has_unbounded_spread {
 			if param_idx < eff_min || (!eff_unbounded && param_idx > eff_max) {
-				return sig.return_type, false
+				return sig.return_type, false, touched_args
 			}
 		}
 	}
 
 	// 4. Full argument checking with contextual parameter types.
+	touched_args = true
 	all_ok := true
 	param_idx := 0
 	has_unbounded_spread := false
@@ -503,7 +519,7 @@ _check_signature_call :: proc(
 		}
 	}
 
-	return ret_t, all_ok
+	return ret_t, all_ok, touched_args
 }
 
 @(private = "file", require_results)
@@ -665,6 +681,214 @@ _arg_matches_param :: proc(
 		}
 	}
 	return true
+}
+
+// =============================================================================
+// Sound O(1) Overload Literal-Tag Pruning (Pre-Instantiation Fast Reject)
+// =============================================================================
+
+// Returns true iff `id` is a concrete, non-instantiable plain unit literal
+// (string/number/boolean/bigint — strictly excluding enums, type variables, any/unknown/never/error).
+@(private = "file", require_results)
+_is_plain_unit_literal :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	if id == ct.TYPE_NONE {
+		return false
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return false
+	}
+	if (h.flags & ct.TYPE_FLAGS_LITERAL) == {} {
+		return false
+	}
+	if (h.flags & ct.Type_Flags{.Enum_Literal, .Enum, .Any, .Unknown, .Never, .Error_Flag, .Type_Parameter}) != {} {
+		return false
+	}
+	if h.kind == .Literal {
+		lit := ct.store_literal(&c.store, id)
+		if lit == nil || lit.enum_symbol != binder.SYMBOL_ID_NONE {
+			return false
+		}
+	}
+	return true
+}
+
+// Returns true iff `param_t` is concrete, non-instantiable, and either a single plain
+// unit literal or a union strictly of plain unit literals (plus optional `undefined`/`null`
+// from optional parameters). Any general type, enum, template literal, or type variable
+// causes an immediate `false` bailout so pruning is 100% sound.
+@(private = "file", require_results)
+_param_is_prunable_unit_literal :: proc(c: ^Checker, param_t: ct.Type_Id) -> bool {
+	if param_t == ct.TYPE_NONE {
+		return false
+	}
+	h := ct.store_header(&c.store, param_t)
+	if h == nil {
+		return false
+	}
+	// O(1) fast bailout for the common case (non-literal, non-union parameter types).
+	if (h.flags & (ct.TYPE_FLAGS_LITERAL | ct.Type_Flags{.Union})) == {} {
+		return false
+	}
+	if (h.flags & ct.Type_Flags{.Any, .Unknown, .Never, .Error_Flag, .Type_Parameter, .Enum_Literal, .Enum}) != {} {
+		return false
+	}
+	if h.kind != .Union {
+		return _is_plain_unit_literal(c, param_t)
+	}
+	if could_contain_type_variables(c, param_t) {
+		return false
+	}
+	u := ct.store_union(&c.store, param_t)
+	if u == nil || len(u.types) == 0 {
+		return false
+	}
+	has_lit := false
+	for m in u.types {
+		if _is_plain_unit_literal(c, m) {
+			has_lit = true
+		} else if m == ct.TYPE_UNDEFINED || m == ct.TYPE_NULL {
+			// Optional/nullable unit-literal union (e.g. `mode?: "GET" | "POST"`):
+			// a concrete string/number/boolean/bigint literal still cannot match null/undefined.
+			continue
+		} else {
+			return false
+		}
+	}
+	return has_lit
+}
+
+// Extract a concrete plain unit literal's regular Type_Id from `arg` WITHOUT triggering
+// side effects or contextual evaluation. Checks pure AST literal syntax first, and falls
+// back to already-cached `c.node_types` strictly for non-contextual `Ident_Ref` / `Static_Member_Expr`.
+@(private = "file", require_results)
+_try_extract_concrete_literal_arg :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	arg: ast.Argument,
+) -> (ct.Type_Id, bool) {
+	expr, is_expr := ast.argument_as_expr(arg)
+	if !is_expr || expr == nil {
+		return ct.TYPE_NONE, false
+	}
+	inner := ast.expr_without_parens(expr)
+	if inner == nil {
+		return ct.TYPE_NONE, false
+	}
+	#partial switch e in inner {
+	case ^ast.String_Literal:
+		if e != nil {
+			raw := string(e.value)
+			atom := intern_str(c, raw)
+			lit, err := ct.make_string_literal(&c.store, atom, raw)
+			if err == nil {
+				return lit, true
+			}
+		}
+		return ct.TYPE_NONE, false
+	case ^ast.Numeric_Literal:
+		if e != nil {
+			lit, err := ct.make_number_literal(&c.store, e.value)
+			if err == nil {
+				return lit, true
+			}
+		}
+		return ct.TYPE_NONE, false
+	case ^ast.Boolean_Literal:
+		if e != nil {
+			return (ct.TYPE_TRUE if e.value else ct.TYPE_FALSE), true
+		}
+		return ct.TYPE_NONE, false
+	case ^ast.BigInt_Literal:
+		if e != nil {
+			atom := intern_str(c, e.value)
+			lit, err := ct.make_bigint_literal(&c.store, atom, e.value)
+			if err == nil {
+				return lit, true
+			}
+		}
+		return ct.TYPE_NONE, false
+	case ^ast.Unary_Expr:
+		if e != nil && e.op == .Unary_Negation {
+			if nl, ok := ast.expr_without_parens(e.argument).(^ast.Numeric_Literal); ok && nl != nil {
+				lit, err := ct.make_number_literal(&c.store, -nl.value)
+				if err == nil {
+					return lit, true
+				}
+			}
+		}
+		return ct.TYPE_NONE, false
+	case ^ast.Ident_Ref, ^ast.Static_Member_Expr:
+		if file_id == binder.FILE_ID_NONE || int(file_id) >= len(c.node_types) {
+			return ct.TYPE_NONE, false
+		}
+		nt := c.node_types[file_id]
+		nid := ast.expr_id(inner)
+		if nid == syntax.NODE_ID_NONE || int(nid) >= len(nt) {
+			return ct.TYPE_NONE, false
+		}
+		cached := nt[nid]
+		if _is_plain_unit_literal(c, cached) {
+			return ct.get_regular_type(&c.store, cached), true
+		}
+		return ct.TYPE_NONE, false
+	}
+	return ct.TYPE_NONE, false
+}
+
+@(private = "file", require_results)
+_plain_literal_matches_param :: proc(c: ^Checker, arg_reg: ct.Type_Id, param_t: ct.Type_Id) -> bool {
+	if ct.store_kind(&c.store, param_t) == .Union {
+		u := ct.store_union(&c.store, param_t)
+		if u == nil {
+			return true
+		}
+		for m in u.types {
+			if ct.get_regular_type(&c.store, m) == arg_reg {
+				return true
+			}
+		}
+		return false
+	}
+	return ct.get_regular_type(&c.store, param_t) == arg_reg
+}
+
+// Returns true iff at least one positional non-rest parameter of `sig` is a concrete
+// unit-literal / unit-literal-union that cannot possibly match the corresponding concrete
+// unit-literal argument in `args`. Caller MUST guarantee `!has_spread`.
+@(private = "package", require_results)
+_overload_literal_tag_mismatch :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	sig: ^ct.Signature,
+	args: []ast.Argument,
+	arg_offset: int,
+) -> bool {
+	if sig == nil || len(sig.params) == 0 || len(args) == 0 {
+		return false
+	}
+	fixed_count := len(sig.params) - (1 if sig.has_rest else 0)
+	if fixed_count <= arg_offset {
+		return false
+	}
+	check_n := min(len(args), fixed_count - arg_offset)
+	for i in 0 ..< check_n {
+		p := sig.params[i + arg_offset]
+		if p.is_rest {
+			break
+		}
+		if !_param_is_prunable_unit_literal(c, p.type_id) {
+			continue
+		}
+		arg_reg, has_lit := _try_extract_concrete_literal_arg(c, file_id, args[i])
+		if !has_lit {
+			continue
+		}
+		if !_plain_literal_matches_param(c, arg_reg, p.type_id) {
+			return true
+		}
+	}
+	return false
 }
 
 // =============================================================================

@@ -256,13 +256,14 @@ test_union_canonicalization :: proc(t: ^testing.T) {
 	testing.expect_value(t, uc.types[1], obj)
 	testing.expect_value(t, uc.types[2], cond)
 
-	// Fast 2-element cache hit check (`T | undefined`).
-	before_count := s.union2_cache.count
+	// Fast 2- and 3-element direct-mapped Union_Front_Cache hit check (`T | undefined`, `T | null | undefined`).
 	u_opt1, _ := make_union2(&s, obj, TYPE_UNDEFINED)
-	testing.expect(t, s.union2_cache.count == before_count + 1, "first pair union should populate union2_cache")
+	testing.expect(t, s.union_front_cache != nil, "first pair union should lazily allocate union_front_cache")
 	u_opt2, _ := make_union2(&s, TYPE_UNDEFINED, obj)
 	testing.expect_value(t, u_opt1, u_opt2)
-	testing.expect_value(t, s.union2_cache.count, before_count + 1)
+	u_tri1, _ := make_union(&s, []Type_Id{obj, TYPE_NULL, TYPE_UNDEFINED})
+	u_tri2, _ := make_union(&s, []Type_Id{TYPE_UNDEFINED, obj, TYPE_NULL})
+	testing.expect_value(t, u_tri1, u_tri2)
 
 	// Large union (> 32 elements) exercising heap spill + quicksort + deduplication + interning.
 	fwd: [50]Type_Id

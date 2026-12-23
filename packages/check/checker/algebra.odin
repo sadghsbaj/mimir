@@ -64,6 +64,22 @@ eval_keyof_type :: proc(c: ^Checker, target_in: ct.Type_Id) -> ct.Type_Id {
 		return ct.TYPE_ERROR
 	}
 	target := _unwrap_algebra_wrapper(c, target_in)
+	if cached, hit := _steady_type_map_get(&c.index_type_memo, target); hit {
+		return cached
+	}
+	hits_before := c.instantiation_limit_hits
+	res := _eval_keyof_type_uncached(c, target)
+	if _can_steady_cache(c, hits_before) && res != ct.TYPE_ERROR && res != ct.TYPE_NONE {
+		th := ct.store_header(&c.store, target)
+		if th != nil && (th.kind != .Object || (.Members_Resolved in th.object_flags)) {
+			_steady_type_map_put(&c.index_type_memo, target, res)
+		}
+	}
+	return res
+}
+
+@(private = "file", require_results)
+_eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id {
 	h := ct.store_header(&c.store, target)
 	if h == nil {
 		return ct.TYPE_NEVER
@@ -318,6 +334,26 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 		return ct.TYPE_NEVER
 	}
 
+	is_union_ia := ct.store_kind(&c.store, obj_t) == .Union || ct.store_kind(&c.store, idx_t) == .Union
+	if is_union_ia {
+		if cached, hit := _steady_pair_map_get(&c.indexed_access_union_memo, u32(obj_t), u32(idx_t)); hit {
+			return cached
+		}
+	}
+	hits_before := c.instantiation_limit_hits
+	res := _eval_indexed_access_uncached(c, obj_t, idx_t)
+	if is_union_ia && _can_steady_cache(c, hits_before) && res != ct.TYPE_ERROR && res != ct.TYPE_NONE {
+		oh := ct.store_header(&c.store, obj_t)
+		if oh != nil && (oh.kind != .Object || (.Members_Resolved in oh.object_flags)) {
+			_steady_pair_map_put(&c.indexed_access_union_memo, u32(obj_t), u32(idx_t), res)
+		}
+	}
+	return res
+}
+
+@(private = "file", require_results)
+_eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> ct.Type_Id {
+
 	// Eagerly resolve Mapped / Conditional operands when concrete.
 	if ct.store_kind(&c.store, obj_t) == .Mapped {
 		res := eval_mapped_type(c, obj_t)
@@ -344,9 +380,12 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 					can_simplify = true
 				}
 				if can_simplify {
-					sub_m, _ := ct.make_simple_mapper(&c.store, data.type_param, idx_t)
+					sub_m: ct.Mapper_Id
 					if data.mapper != ct.MAPPER_ID_NONE {
+						sub_m, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, idx_t)
 						sub_m, _ = ct.merge_mappers(&c.store, sub_m, data.mapper)
+					} else {
+						sub_m, _ = ct.make_simple_mapper(&c.store, data.type_param, idx_t)
 					}
 					val := instantiate_type(c, data.template_type, sub_m)
 					if data.optional_mod == .Add && c.opts.strict_null_checks {
@@ -948,9 +987,12 @@ eval_mapped_type :: proc(
 	ct.store_object(&c.store, obj_id).decl = data.decl
 
 	for k in keys {
-		key_mapper, _ := ct.make_simple_mapper(&c.store, data.type_param, k)
+		key_mapper: ct.Mapper_Id
 		if data.mapper != ct.MAPPER_ID_NONE {
+			key_mapper, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, k)
 			key_mapper, _ = ct.merge_mappers(&c.store, key_mapper, data.mapper)
+		} else {
+			key_mapper, _ = ct.make_simple_mapper(&c.store, data.type_param, k)
 		}
 
 		// Key remapping (`as NameType`): if evaluates to `never`, filter key out!
@@ -1393,7 +1435,7 @@ eval_conditional_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_Id {
 	return _eval_conditional_loop(c, cond_id, data, data.mapper, 0)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _eval_conditional_loop :: proc(
 	c: ^Checker,
 	initial_cond_id: ct.Type_Id,
@@ -1484,6 +1526,9 @@ _eval_conditional_loop :: proc(
 
 		// Distributive union: bind `cur_data.check_type` to each union member `m` and evaluate!
 		if cur_data.is_distributive && ct.store_kind(&c.store, inst_check) == .Union {
+			if fast_res, fast_ok := _try_distribute_conditional_by_ref_arg(c, cur_data, inst_check, cur_mapper, step); fast_ok {
+				return fast_res
+			}
 			u := ct.store_union(&c.store, inst_check)
 			if u != nil && len(u.types) > 0 {
 				u_copy, u_err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
@@ -1502,8 +1547,12 @@ _eval_conditional_loop :: proc(
 				for m, i in u_copy {
 					mem_mapper := cur_mapper
 					if ct.store_kind(&c.store, cur_data.check_type) == .Type_Parameter {
-						sm, _ := ct.make_simple_mapper(&c.store, cur_data.check_type, m)
-						mem_mapper, _ = ct.merge_mappers(&c.store, sm, cur_mapper)
+						if cur_mapper != ct.MAPPER_ID_NONE {
+							sm, _ := ct.make_shadow_simple_mapper(&c.store, cur_data.check_type, m)
+							mem_mapper, _ = ct.merge_mappers(&c.store, sm, cur_mapper)
+						} else {
+							mem_mapper, _ = ct.make_simple_mapper(&c.store, cur_data.check_type, m)
+						}
 					}
 					results[i] = _eval_conditional_loop(c, ct.TYPE_NONE, cur_data, mem_mapper, step + 1)
 				}
@@ -1532,7 +1581,7 @@ _eval_conditional_loop :: proc(
 			// same `infer` AST Type_Ids (e.g. `SnakeToCamel`, `Split`, `Reverse`) do not substitute outer bindings.
 			pattern_mapper := cur_mapper
 			if pattern_mapper != ct.MAPPER_ID_NONE {
-				id_inf_mapper, _ := ct.make_array_mapper(&c.store, inf_params, inf_params)
+				id_inf_mapper, _ := ct.make_shadow_array_mapper(&c.store, inf_params, inf_params)
 				pattern_mapper, _ = ct.merge_mappers(&c.store, id_inf_mapper, cur_mapper)
 			}
 			inst_ext_pattern := instantiate_type(c, cur_data.extends_type, pattern_mapper)
@@ -1581,8 +1630,15 @@ _eval_conditional_loop :: proc(
 						inferred_vals[idx] = ct.TYPE_UNKNOWN
 					}
 				}
-				inf_mapper, _ := ct.make_array_mapper(&c.store, inf_params, inferred_vals)
-				merged_m, _ := ct.merge_mappers(&c.store, inf_mapper, cur_mapper)
+				inf_mapper: ct.Mapper_Id
+				merged_m: ct.Mapper_Id
+				if cur_mapper != ct.MAPPER_ID_NONE {
+					inf_mapper, _ = ct.make_shadow_array_mapper(&c.store, inf_params, inferred_vals)
+					merged_m, _ = ct.merge_mappers(&c.store, inf_mapper, cur_mapper)
+				} else {
+					inf_mapper, _ = ct.make_array_mapper(&c.store, inf_params, inferred_vals)
+					merged_m = inf_mapper
+				}
 
 				// Validate TS 4.7 `infer U extends Constraint` constraints!
 				constraints_ok := true
@@ -1696,6 +1752,230 @@ _eval_conditional_loop :: proc(
 		"type instantiation is excessively deep and possibly infinite",
 	)
 	return ct.TYPE_ERROR
+}
+
+@(private = "file", require_results)
+_is_distinct_unit_literal :: #force_inline proc "contextless" (s: ^ct.Type_Store, tid: ct.Type_Id) -> bool {
+	f := ct.store_flags(s, tid)
+	return (f & ct.TYPE_FLAGS_LITERAL) != {} && (.Enum_Literal not_in f)
+}
+
+@(private = "file", require_results)
+_iface_has_direct_param_prop :: proc(c: ^Checker, iface_id, tp_id: ct.Type_Id) -> bool {
+	ensure_object_members_resolved(c, iface_id)
+	obj := ct.store_object(&c.store, iface_id)
+	if obj == nil {
+		return false
+	}
+	for p in obj.props {
+		if (.Optional not_in p.flags) && (.Private not_in p.flags) && (.Protected not_in p.flags) && p.type_id == tp_id {
+			return true
+		}
+	}
+	return false
+}
+
+// Fast path mirroring tsrs's `try_distribute_conditional_by_ref_arg`:
+// When a distributive conditional `T extends Target<..., Lit, ...> ? X : never` distributes
+// over a large union (`>= 8` members) of `Target<...>` references, skip members whose
+// discriminant type argument is a distinct unit literal != `Lit` (guaranteed to yield `never`).
+@(private = "file", require_results)
+_try_distribute_conditional_by_ref_arg :: proc(
+	c: ^Checker,
+	cur_data: ct.Conditional_Data,
+	inst_check: ct.Type_Id,
+	cur_mapper: ct.Mapper_Id,
+	step: int,
+) -> (ct.Type_Id, bool) {
+	if !cur_data.is_distributive || ct.store_kind(&c.store, cur_data.check_type) != .Type_Parameter {
+		return ct.TYPE_NONE, false
+	}
+	u := ct.store_union(&c.store, inst_check)
+	if u == nil || len(u.types) < 8 {
+		return ct.TYPE_NONE, false
+	}
+
+	// False branch MUST be unconditionally `never`.
+	false_is_never := cur_data.false_type == ct.TYPE_NEVER
+	if !false_is_never && cur_data.false_type == ct.TYPE_NONE {
+		if f_ast, _, ok := _get_conditional_branch_ast(c, cur_data.decl, false); ok && f_ast != nil {
+			_, false_is_never = _unwrap_paren_type_ast(f_ast).(^ast.Ts_Never_Keyword)
+		}
+	}
+	if !false_is_never {
+		return ct.TYPE_NONE, false
+	}
+
+	// `extends_type` must be a generic Type_Reference `Target<...>` (not tuple, no alias).
+	ext_h := ct.store_header(&c.store, cur_data.extends_type)
+	if ext_h == nil || ext_h.kind != .Object || (.Reference not_in ext_h.object_flags) ||
+		(.Tuple in ext_h.object_flags) || ext_h.alias_symbol != binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE, false
+	}
+	ext_obj := ct.store_object(&c.store, cur_data.extends_type)
+	if ext_obj == nil || ext_obj.target == ct.TYPE_NONE || len(ext_obj.type_args) == 0 {
+		return ct.TYPE_NONE, false
+	}
+	target_iface := ext_obj.target
+
+	// Fast bailout on unrelated unions: check first 4 members for a matching Target ref.
+	has_matching_member := false
+	probe_n := min(4, len(u.types))
+	for i in 0 ..< probe_n {
+		m := u.types[i]
+		mh := ct.store_header(&c.store, m)
+		if mh != nil && mh.kind == .Object && (.Reference in mh.object_flags) {
+			if mobj := ct.store_object(&c.store, m); mobj != nil && mobj.target == target_iface {
+				has_matching_member = true
+				break
+			}
+		}
+	}
+	if !has_matching_member {
+		return ct.TYPE_NONE, false
+	}
+
+	th := ct.store_header(&c.store, target_iface)
+	if th == nil || th.symbol == binder.SYMBOL_ID_NONE ||
+		((.Interface not_in th.object_flags) && (.Class not_in th.object_flags)) {
+		return ct.TYPE_NONE, false
+	}
+
+	// Snapshot `ext_args` before variance probing (store may grow).
+	ext_args_stack: [8]ct.Type_Id = ---
+	ext_args, ext_heap := _stack_or_heap_copy(ext_obj.type_args, ext_args_stack[:], c.heap_alloc)
+	if len(ext_args) != len(ext_obj.type_args) {
+		return ct.TYPE_NONE, false
+	}
+	defer if ext_heap {
+		delete(ext_args, c.heap_alloc)
+	}
+
+	variances := get_type_param_variances(c, th.symbol)
+	if len(variances) == 0 || len(variances) != len(ext_args) {
+		return ct.TYPE_NONE, false
+	}
+	tobj := ct.store_object(&c.store, target_iface)
+	if tobj == nil || len(tobj.type_params) != len(variances) {
+		return ct.TYPE_NONE, false
+	}
+
+	// Locate a discriminant parameter index bound to a concrete distinct unit literal.
+	disc_idx := -1
+	target_lit := ct.TYPE_NONE
+	has_direct_prop := false
+	for arg, i in ext_args {
+		v := variances[i]
+		if (.Covariant not_in v && .Contravariant not_in v) || (.Unmeasurable in v) || (.Unreliable in v) {
+			continue
+		}
+		if arg == cur_data.check_type {
+			continue
+		}
+		is_inf := false
+		for ip in cur_data.infer_params {
+			if ip == arg {
+				is_inf = true
+				break
+			}
+		}
+		if is_inf {
+			continue
+		}
+		concrete := instantiate_type(c, arg, cur_mapper)
+		if _is_distinct_unit_literal(&c.store, concrete) {
+			tobj_now := ct.store_object(&c.store, target_iface)
+			direct := tobj_now != nil && i < len(tobj_now.type_params) &&
+				_iface_has_direct_param_prop(c, target_iface, tobj_now.type_params[i])
+			disc_idx = i
+			target_lit = ct.get_regular_type(&c.store, concrete)
+			has_direct_prop = direct
+			if direct {
+				break
+			}
+		}
+	}
+	if disc_idx < 0 || target_lit == ct.TYPE_NONE {
+		return ct.TYPE_NONE, false
+	}
+	if !has_direct_prop {
+		// Without a direct required discriminant property, require all variances to be reliable.
+		for v in variances {
+			if (.Unmeasurable in v) || (.Unreliable in v) {
+				return ct.TYPE_NONE, false
+			}
+		}
+	}
+
+	// Re-fetch union slice (variance probing / member resolution may have grown store).
+	u_now := ct.store_union(&c.store, inst_check)
+	if u_now == nil || len(u_now.types) == 0 {
+		return ct.TYPE_NONE, false
+	}
+	u_copy, u_err := make([]ct.Type_Id, len(u_now.types), c.heap_alloc)
+	if u_err != nil {
+		return ct.TYPE_NONE, false
+	}
+	defer delete(u_copy, c.heap_alloc)
+	copy(u_copy, u_now.types)
+
+	kept, k_err := make([dynamic]ct.Type_Id, 0, 8, c.heap_alloc)
+	if k_err != nil {
+		return ct.TYPE_NONE, false
+	}
+	defer delete(kept)
+
+	arity := len(variances)
+	for m in u_copy {
+		skip := false
+		mh := ct.store_header(&c.store, m)
+		if mh != nil && mh.kind == .Object && (.Reference in mh.object_flags) && (.Tuple not_in mh.object_flags) {
+			if mobj := ct.store_object(&c.store, m); mobj != nil && mobj.target == target_iface && len(mobj.type_args) == arity {
+				disc_arg := mobj.type_args[disc_idx]
+				if _is_distinct_unit_literal(&c.store, disc_arg) && ct.get_regular_type(&c.store, disc_arg) != target_lit {
+					if has_direct_prop {
+						skip = true
+					} else {
+						args_safe := true
+						for a in mobj.type_args {
+							af := ct.store_flags(&c.store, a)
+							if (af & ct.Type_Flags{.Any, .Never, .Error_Flag, .Void}) != {} {
+								args_safe = false
+								break
+							}
+						}
+						skip = args_safe
+					}
+				}
+			}
+		}
+		if !skip {
+			_, _ = append(&kept, m)
+		}
+	}
+
+	if len(kept) == 0 {
+		return ct.TYPE_NEVER, true
+	}
+
+	results, r_err := make([]ct.Type_Id, len(kept), c.heap_alloc)
+	if r_err != nil {
+		return ct.TYPE_NONE, false
+	}
+	defer delete(results, c.heap_alloc)
+
+	for m, i in kept {
+		mem_mapper := cur_mapper
+		if cur_mapper != ct.MAPPER_ID_NONE {
+			sm, _ := ct.make_shadow_simple_mapper(&c.store, cur_data.check_type, m)
+			mem_mapper, _ = ct.merge_mappers(&c.store, sm, cur_mapper)
+		} else {
+			mem_mapper, _ = ct.make_simple_mapper(&c.store, cur_data.check_type, m)
+		}
+		results[i] = _eval_conditional_loop(c, ct.TYPE_NONE, cur_data, mem_mapper, step + 1)
+	}
+	res, _ := ct.make_union(&c.store, results)
+	return res, true
 }
 
 @(private = "file", require_results)
@@ -1893,7 +2173,7 @@ get_conditional_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_I
 				}
 				pattern_mapper := data.mapper
 				if pattern_mapper != ct.MAPPER_ID_NONE {
-					id_inf_mapper, _ := ct.make_array_mapper(&c.store, inf_params, inf_params)
+					id_inf_mapper, _ := ct.make_shadow_array_mapper(&c.store, inf_params, inf_params)
 					pattern_mapper, _ = ct.merge_mappers(&c.store, id_inf_mapper, data.mapper)
 				}
 				inst_ext_pattern := instantiate_type(c, data.extends_type, pattern_mapper)
@@ -2239,7 +2519,7 @@ _get_restrictive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) 
 // AST `infer` Parameter Discovery
 // =============================================================================
 
-@(private = "file")
+@(private = "package")
 _collect_infer_params_from_ast :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,

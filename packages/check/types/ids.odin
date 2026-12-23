@@ -20,6 +20,12 @@ Mapper_Id :: distinct u32
 
 MAPPER_ID_NONE :: Mapper_Id(0)
 
+// Dense 1-based interned immutable []Type_Id handle into Type_Store.type_lists; 0 is reserved as empty list.
+Type_List_Id :: distinct u32
+#assert(size_of(Type_List_Id) == 4 && align_of(Type_List_Id) == 4)
+
+TYPE_LIST_NONE :: Type_List_Id(0)
+
 // Reserved intrinsic singleton Type_Ids (0..=23).
 TYPE_NONE                 :: Type_Id(0)
 TYPE_ERROR                :: Type_Id(1)

@@ -2498,6 +2498,435 @@ _inst_memo_destroy :: proc(m: ^Inst_Memo_Cache) {
 	m^ = {}
 }
 
+// =============================================================================
+// Wave B Caches: Canonical Boundary Inst, Signature Inst & Steady Memos
+// (All lazily allocated on first write; zero startup cost on flat files!)
+// =============================================================================
+
+@(private = "package", require_results)
+_can_cache_canonical :: #force_inline proc "contextless" (c: ^Checker, hits_before: u32) -> bool {
+	return c.instantiation_limit_hits == hits_before &&
+		c.resolving_type_alias_depth == 0 &&
+		len(c.pending_deferred_types) == 0 &&
+		c.unpopulated_inst_shells == 0
+}
+
+@(private = "package", require_results)
+_can_steady_cache :: #force_inline proc "contextless" (c: ^Checker, hits_before: u32) -> bool {
+	return c.instantiation_limit_hits == hits_before &&
+		len(c.pending_deferred_types) == 0 &&
+		c.unpopulated_inst_shells == 0 &&
+		c.members_resolving_depth == 0 &&
+		len(c.pending_heritage_merges) == 0 &&
+		len(c.variance_cache.stack) == 0
+}
+
+@(private = "file")
+_inst_front_put :: #force_inline proc(c: ^Checker, type_id: ct.Type_Id, mapper_id: ct.Mapper_Id, result: ct.Type_Id) {
+	if type_id == ct.TYPE_NONE || mapper_id == ct.MAPPER_ID_NONE || result == ct.TYPE_NONE {
+		return
+	}
+	if c.inst_front_cache == nil {
+		buf, err := make([]Inst_Memo_Entry, INST_FRONT_CACHE_SIZE, c.heap_alloc)
+		if err != nil {
+			return
+		}
+		c.inst_front_cache = buf
+	}
+	slot := _inst_memo_hash(type_id, mapper_id) & INST_FRONT_CACHE_MASK
+	c.inst_front_cache[slot] = Inst_Memo_Entry{
+		type_id   = type_id,
+		mapper_id = mapper_id,
+		result    = result,
+	}
+}
+
+@(private = "package")
+_canonical_inst_cache_destroy :: proc(m: ^Canonical_Inst_Cache) {
+	if m == nil {
+		return
+	}
+	if m.entries != nil && m.alloc.procedure != nil {
+		delete(m.entries, m.alloc)
+	}
+	m^ = {}
+}
+
+@(private = "file", require_results)
+_canonical_inst_hash :: #force_inline proc "contextless" (origin: ct.Type_Id, args: ct.Type_List_Id) -> u32 {
+	return (u32(origin) * 2654435761) ~ (u32(args) * 2246822519)
+}
+
+@(private = "package", require_results)
+_canonical_inst_cache_get :: #force_inline proc "contextless" (
+	m: ^Canonical_Inst_Cache,
+	origin: ct.Type_Id,
+	args: ct.Type_List_Id,
+) -> (ct.Type_Id, bool) {
+	if len(m.entries) == 0 || origin == ct.TYPE_NONE {
+		return ct.TYPE_NONE, false
+	}
+	mask := m.mask
+	slot := _canonical_inst_hash(origin, args) & mask
+	for {
+		e := m.entries[slot]
+		if e.origin == ct.TYPE_NONE {
+			return ct.TYPE_NONE, false
+		}
+		if e.origin == origin && e.args == args {
+			return e.result, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file")
+_canonical_inst_cache_grow :: proc(m: ^Canonical_Inst_Cache) -> bool {
+	new_cap := INST_MEMO_INIT_CAP if len(m.entries) == 0 else u32(len(m.entries)) * 2
+	if new_cap > INST_MEMO_MAX_CAP {
+		return false
+	}
+	new_entries, err := make([]Canonical_Inst_Entry, int(new_cap), m.alloc)
+	if err != nil {
+		return false
+	}
+	new_mask := new_cap - 1
+	for e in m.entries {
+		if e.origin == ct.TYPE_NONE {
+			continue
+		}
+		slot := _canonical_inst_hash(e.origin, e.args) & new_mask
+		for new_entries[slot].origin != ct.TYPE_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		new_entries[slot] = e
+	}
+	if m.entries != nil {
+		delete(m.entries, m.alloc)
+	}
+	m.entries = new_entries
+	m.mask = new_mask
+	return true
+}
+
+@(private = "package")
+_canonical_inst_cache_put :: proc(
+	m: ^Canonical_Inst_Cache,
+	origin: ct.Type_Id,
+	args: ct.Type_List_Id,
+	result: ct.Type_Id,
+) {
+	if origin == ct.TYPE_NONE || result == ct.TYPE_NONE || result == ct.TYPE_ERROR {
+		return
+	}
+	if len(m.entries) == 0 || (m.count + 1) * 4 >= u32(len(m.entries)) * 3 {
+		if !_canonical_inst_cache_grow(m) {
+			return
+		}
+	}
+	mask := m.mask
+	slot := _canonical_inst_hash(origin, args) & mask
+	for {
+		e := &m.entries[slot]
+		if e.origin == ct.TYPE_NONE {
+			e^ = Canonical_Inst_Entry{origin = origin, args = args, result = result}
+			m.count += 1
+			return
+		}
+		if e.origin == origin && e.args == args {
+			e.result = result
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "package")
+_sig_inst_cache_destroy :: proc(m: ^Sig_Inst_Cache) {
+	if m == nil {
+		return
+	}
+	if m.entries != nil && m.alloc.procedure != nil {
+		delete(m.entries, m.alloc)
+	}
+	m^ = {}
+}
+
+@(private = "file", require_results)
+_sig_inst_pack_key :: #force_inline proc "contextless" (
+	raw_id: u32,
+	is_arg_list: bool,
+	erase_tp: bool,
+) -> u32 {
+	k := raw_id & 0x3FFF_FFFF
+	if is_arg_list {
+		k |= u32(1) << 30
+	}
+	if erase_tp {
+		k |= u32(1) << 31
+	}
+	return k
+}
+
+@(private = "file", require_results)
+_sig_inst_hash :: #force_inline proc "contextless" (sig_id: ct.Sig_Id, key_tag: u32) -> u32 {
+	return (u32(sig_id) * 2654435761) ~ (key_tag * 2246822519)
+}
+
+@(private = "file", require_results)
+_sig_inst_cache_get :: #force_inline proc "contextless" (
+	m: ^Sig_Inst_Cache,
+	sig_id: ct.Sig_Id,
+	key_tag: u32,
+) -> (ct.Sig_Id, bool) {
+	if len(m.entries) == 0 || sig_id == ct.SIG_ID_NONE {
+		return ct.SIG_ID_NONE, false
+	}
+	mask := m.mask
+	slot := _sig_inst_hash(sig_id, key_tag) & mask
+	for {
+		e := m.entries[slot]
+		if e.sig_id == ct.SIG_ID_NONE {
+			return ct.SIG_ID_NONE, false
+		}
+		if e.sig_id == sig_id && e.key_tag == key_tag {
+			return e.result, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file")
+_sig_inst_cache_grow :: proc(m: ^Sig_Inst_Cache) -> bool {
+	new_cap := INST_MEMO_INIT_CAP if len(m.entries) == 0 else u32(len(m.entries)) * 2
+	if new_cap > INST_MEMO_MAX_CAP {
+		return false
+	}
+	new_entries, err := make([]Sig_Inst_Entry, int(new_cap), m.alloc)
+	if err != nil {
+		return false
+	}
+	new_mask := new_cap - 1
+	for e in m.entries {
+		if e.sig_id == ct.SIG_ID_NONE {
+			continue
+		}
+		slot := _sig_inst_hash(e.sig_id, e.key_tag) & new_mask
+		for new_entries[slot].sig_id != ct.SIG_ID_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		new_entries[slot] = e
+	}
+	if m.entries != nil {
+		delete(m.entries, m.alloc)
+	}
+	m.entries = new_entries
+	m.mask = new_mask
+	return true
+}
+
+@(private = "file")
+_sig_inst_cache_put :: proc(
+	m: ^Sig_Inst_Cache,
+	sig_id: ct.Sig_Id,
+	key_tag: u32,
+	result: ct.Sig_Id,
+) {
+	if sig_id == ct.SIG_ID_NONE || result == ct.SIG_ID_NONE {
+		return
+	}
+	if len(m.entries) == 0 || (m.count + 1) * 4 >= u32(len(m.entries)) * 3 {
+		if !_sig_inst_cache_grow(m) {
+			return
+		}
+	}
+	mask := m.mask
+	slot := _sig_inst_hash(sig_id, key_tag) & mask
+	for {
+		e := &m.entries[slot]
+		if e.sig_id == ct.SIG_ID_NONE {
+			e^ = Sig_Inst_Entry{sig_id = sig_id, key_tag = key_tag, result = result}
+			m.count += 1
+			return
+		}
+		if e.sig_id == sig_id && e.key_tag == key_tag {
+			e.result = result
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "package")
+_steady_type_map_destroy :: proc(m: ^Steady_Type_Map) {
+	if m == nil {
+		return
+	}
+	if m.entries != nil && m.alloc.procedure != nil {
+		delete(m.entries, m.alloc)
+	}
+	m^ = {}
+}
+
+@(private = "package", require_results)
+_steady_type_map_get :: #force_inline proc "contextless" (
+	m: ^Steady_Type_Map,
+	key: ct.Type_Id,
+) -> (ct.Type_Id, bool) {
+	if len(m.entries) == 0 || key == ct.TYPE_NONE {
+		return ct.TYPE_NONE, false
+	}
+	mask := m.mask
+	slot := (u32(key) * 2654435761) & mask
+	for {
+		e := m.entries[slot]
+		if e.key == ct.TYPE_NONE {
+			return ct.TYPE_NONE, false
+		}
+		if e.key == key {
+			return e.val, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "package")
+_steady_type_map_put :: proc(
+	m: ^Steady_Type_Map,
+	key: ct.Type_Id,
+	val: ct.Type_Id,
+) {
+	if key == ct.TYPE_NONE || val == ct.TYPE_NONE || val == ct.TYPE_ERROR {
+		return
+	}
+	if len(m.entries) == 0 || (m.count + 1) * 4 >= u32(len(m.entries)) * 3 {
+		new_cap := INST_MEMO_INIT_CAP if len(m.entries) == 0 else u32(len(m.entries)) * 2
+		if new_cap > INST_MEMO_MAX_CAP {
+			return
+		}
+		new_entries, err := make([]Steady_Type_Entry, int(new_cap), m.alloc)
+		if err != nil {
+			return
+		}
+		new_mask := new_cap - 1
+		for e in m.entries {
+			if e.key == ct.TYPE_NONE {
+				continue
+			}
+			s := (u32(e.key) * 2654435761) & new_mask
+			for new_entries[s].key != ct.TYPE_NONE {
+				s = (s + 1) & new_mask
+			}
+			new_entries[s] = e
+		}
+		if m.entries != nil {
+			delete(m.entries, m.alloc)
+		}
+		m.entries = new_entries
+		m.mask = new_mask
+	}
+	mask := m.mask
+	slot := (u32(key) * 2654435761) & mask
+	for {
+		e := &m.entries[slot]
+		if e.key == ct.TYPE_NONE {
+			e^ = Steady_Type_Entry{key = key, val = val}
+			m.count += 1
+			return
+		}
+		if e.key == key {
+			e.val = val
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "package")
+_steady_pair_map_destroy :: proc(m: ^Steady_Pair_Map) {
+	if m == nil {
+		return
+	}
+	if m.entries != nil && m.alloc.procedure != nil {
+		delete(m.entries, m.alloc)
+	}
+	m^ = {}
+}
+
+@(private = "package", require_results)
+_steady_pair_map_get :: #force_inline proc "contextless" (
+	m: ^Steady_Pair_Map,
+	a, b: u32,
+) -> (ct.Type_Id, bool) {
+	if len(m.entries) == 0 || a == 0 {
+		return ct.TYPE_NONE, false
+	}
+	mask := m.mask
+	slot := ((a * 2654435761) ~ (b * 2246822519)) & mask
+	for {
+		e := m.entries[slot]
+		if e.a == 0 {
+			return ct.TYPE_NONE, false
+		}
+		if e.a == a && e.b == b {
+			return e.val, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "package")
+_steady_pair_map_put :: proc(
+	m: ^Steady_Pair_Map,
+	a, b: u32,
+	val: ct.Type_Id,
+) {
+	if a == 0 || val == ct.TYPE_NONE || val == ct.TYPE_ERROR {
+		return
+	}
+	if len(m.entries) == 0 || (m.count + 1) * 4 >= u32(len(m.entries)) * 3 {
+		new_cap := INST_MEMO_INIT_CAP if len(m.entries) == 0 else u32(len(m.entries)) * 2
+		if new_cap > INST_MEMO_MAX_CAP {
+			return
+		}
+		new_entries, err := make([]Steady_Pair_Entry, int(new_cap), m.alloc)
+		if err != nil {
+			return
+		}
+		new_mask := new_cap - 1
+		for e in m.entries {
+			if e.a == 0 {
+				continue
+			}
+			s := ((e.a * 2654435761) ~ (e.b * 2246822519)) & new_mask
+			for new_entries[s].a != 0 {
+				s = (s + 1) & new_mask
+			}
+			new_entries[s] = e
+		}
+		if m.entries != nil {
+			delete(m.entries, m.alloc)
+		}
+		m.entries = new_entries
+		m.mask = new_mask
+	}
+	mask := m.mask
+	slot := ((a * 2654435761) ~ (b * 2246822519)) & mask
+	for {
+		e := &m.entries[slot]
+		if e.a == 0 {
+			e^ = Steady_Pair_Entry{a = a, b = b, val = val}
+			m.count += 1
+			return
+		}
+		if e.a == a && e.b == b {
+			e.val = val
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
 @(private = "file", require_results)
 _inst_memo_hash :: #force_inline proc "contextless" (type_id: ct.Type_Id, mapper_id: ct.Mapper_Id) -> u32 {
 	return (u32(type_id) * 2654435761) ~ (u32(mapper_id) * 2246822519)
@@ -2766,8 +3195,17 @@ instantiate_type :: proc(
 		return type_id
 	}
 
+	// O(1) L2-resident re-entrant-safe front-cache lookup for `(type_id, mapper_id)`.
+	if c.inst_front_cache != nil {
+		fe := c.inst_front_cache[_inst_memo_hash(type_id, mapper_id) & INST_FRONT_CACHE_MASK]
+		if fe.type_id == type_id && fe.mapper_id == mapper_id {
+			return fe.result
+		}
+	}
+
 	// O(1) memoization lookup for `(type_id, mapper_id)`.
 	if cached, ok := _inst_memo_get(&c.inst_memo, type_id, mapper_id); ok {
+		_inst_front_put(c, type_id, mapper_id, cached)
 		return cached
 	}
 
@@ -2785,17 +3223,13 @@ instantiate_type :: proc(
 	res, hit_cycle := _instantiate_type_body(c, type_id, kind, mapper_id)
 	c.instantiation_depth -= 1
 
+	// Strict cache-poisoning invariant: never persist while a cycle hit, deferred types
+	// are pending, or unpopulated instantiation shells are live on the stack.
 	can_cache := !hit_cycle &&
-		c.instantiation_limit_hits == hits_before &&
-		c.resolving_type_alias_depth == 0 &&
-		len(c.pending_deferred_types) == 0 &&
+		_can_cache_canonical(c, hits_before) &&
 		kind != .Type_Parameter
-	if can_cache && c.unpopulated_inst_shells > 0 {
-		if kind == .Conditional || kind == .Mapped || kind == .Index || kind == .Indexed_Access {
-			can_cache = false
-		}
-	}
 	if can_cache {
+		_inst_front_put(c, type_id, mapper_id, res)
 		_inst_memo_put(&c.inst_memo, type_id, mapper_id, res)
 	}
 	return res
@@ -2954,69 +3388,150 @@ _instantiate_type_body :: proc(
 			return type_id, false
 		}
 		data := cd^
-		combined_mapper := mapper_id
-		if data.decl != binder.NODE_REF_NONE && !_mapper_sources_enclose_decl(c, data.decl, mapper_id, 0) {
-			if data.mapper == ct.MAPPER_ID_NONE {
-				// None of `mapper_id`'s sources lexically enclose `data.decl`, and `data.mapper` is empty:
-				// check if any stored operand actually changes; if not, `type_id` is strictly unchanged!
-				chk_same := instantiate_type(c, data.check_type, mapper_id) == data.check_type
-				ext_same := chk_same && instantiate_type(c, data.extends_type, mapper_id) == data.extends_type
-				t_same := ext_same && (data.true_type == ct.TYPE_NONE || instantiate_type(c, data.true_type, mapper_id) == data.true_type)
-				f_same := t_same && (data.false_type == ct.TYPE_NONE || instantiate_type(c, data.false_type, mapper_id) == data.false_type)
-				if f_same {
-					return type_id, false
-				}
-			} else {
-				remapped, changed, handled := _remap_mapper_targets(c, data.mapper, mapper_id)
-				if handled {
-					if !changed {
+		origin := data.origin if data.origin != ct.TYPE_NONE else type_id
+		hits_before := c.instantiation_limit_hits
+		flat_mapper := mapper_id
+		arg_list := ct.TYPE_LIST_NONE
+		use_canonical := false
+
+		if _has_real_decl(data.decl) {
+			fl_args, fl_mapper, fl_changed, fl_canon, fl_ok := _flatten_boundary_mapper(
+				c,
+				data.decl,
+				data.mapper,
+				mapper_id,
+				nil,
+			)
+			if fl_ok {
+				if !fl_changed {
+					if fl_canon {
 						return type_id, false
 					}
-					combined_mapper = remapped
+					// Extra/synthetic params exist: also verify direct stored operands.
+					chk_same := instantiate_type(c, data.check_type, mapper_id) == data.check_type
+					ext_same := chk_same && instantiate_type(c, data.extends_type, mapper_id) == data.extends_type
+					t_same := ext_same && (data.true_type == ct.TYPE_NONE || instantiate_type(c, data.true_type, mapper_id) == data.true_type)
+					f_same := t_same && (data.false_type == ct.TYPE_NONE || instantiate_type(c, data.false_type, mapper_id) == data.false_type)
+					if f_same {
+						return type_id, false
+					}
 				} else {
-					combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
+					flat_mapper = fl_mapper
+					arg_list = fl_args
+					use_canonical = fl_canon
+					if use_canonical {
+						if cached, hit := _canonical_inst_cache_get(&c.cond_inst_cache, origin, arg_list); hit {
+							return cached, false
+						}
+					}
+				}
+			} else if data.mapper != ct.MAPPER_ID_NONE {
+				remapped, changed, handled := _remap_mapper_targets(c, data.mapper, mapper_id)
+				if handled {
+					if !changed && !_mapper_sources_enclose_decl(c, data.decl, mapper_id, 0) {
+						return type_id, false
+					}
+					if !_mapper_sources_enclose_decl(c, data.decl, mapper_id, 0) {
+						flat_mapper = remapped
+					} else {
+						flat_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
+					}
+				} else {
+					flat_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
 				}
 			}
 		} else if data.mapper != ct.MAPPER_ID_NONE {
-			combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
+			flat_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
 		}
+
 		new_data := data
-		new_data.mapper = combined_mapper
+		new_data.origin = origin
+		new_data.mapper = flat_mapper
 		new_data.resolved_true = ct.TYPE_NONE
 		new_data.resolved_false = ct.TYPE_NONE
-		new_id, _ := ct.make_conditional_type(&c.store, new_data)
-		return eval_conditional_type(c, new_id), false
+		// Lazy conditional evaluation (`lazy_cond_mapper`): evaluate directly without
+		// eagerly allocating a `Conditional_Data` unless the conditional actually stays deferred!
+		res := _eval_conditional_loop(c, ct.TYPE_NONE, new_data, flat_mapper, 0)
+		if use_canonical && _can_cache_canonical(c, hits_before) {
+			_canonical_inst_cache_put(&c.cond_inst_cache, origin, arg_list, res)
+		}
+		return res, false
 
 	case .Mapped:
+		if cached, hit := _steady_pair_map_get(&c.generic_mapped_memo, u32(type_id), u32(mapper_id)); hit {
+			return cached, false
+		}
 		md := ct.store_mapped(&c.store, type_id)
 		if md == nil {
 			return type_id, false
 		}
 		data := md^
-		combined_mapper := mapper_id
-		used_remapped := false
-		new_con := instantiate_type(c, data.constraint_type, mapper_id)
-		if data.decl != binder.NODE_REF_NONE && !_mapper_sources_enclose_decl(c, data.decl, mapper_id, 0) {
-			if data.mapper == ct.MAPPER_ID_NONE {
-				if new_con == data.constraint_type &&
-					(data.name_type == ct.TYPE_NONE || instantiate_type(c, data.name_type, mapper_id) == data.name_type) &&
-					(data.template_type == ct.TYPE_NONE || instantiate_type(c, data.template_type, mapper_id) == data.template_type) {
-					return type_id, false
-				}
-			} else {
-				remapped, changed, handled := _remap_mapper_targets(c, data.mapper, mapper_id)
-				if handled {
-					if !changed && new_con == data.constraint_type {
+		origin := data.origin if data.origin != ct.TYPE_NONE else type_id
+		hits_before := c.instantiation_limit_hits
+		flat_mapper := mapper_id
+		arg_list := ct.TYPE_LIST_NONE
+		use_canonical := false
+		used_flattened := false
+
+		if _has_real_decl(data.decl) {
+			fl_args, fl_mapper, fl_changed, fl_canon, fl_ok := _flatten_boundary_mapper(
+				c,
+				data.decl,
+				data.mapper,
+				mapper_id,
+				nil,
+			)
+			if fl_ok {
+				if !fl_changed {
+					if fl_canon {
 						return type_id, false
 					}
-					combined_mapper = remapped
-					used_remapped = true
-				} else {
-					combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
+					new_con_check := instantiate_type(c, data.constraint_type, mapper_id)
+					if new_con_check == data.constraint_type &&
+						(data.name_type == ct.TYPE_NONE || instantiate_type(c, data.name_type, mapper_id) == data.name_type) &&
+						(data.template_type == ct.TYPE_NONE || instantiate_type(c, data.template_type, mapper_id) == data.template_type) {
+						return type_id, false
+					}
 				}
+				if fl_canon {
+					if cached, hit := _canonical_inst_cache_get(&c.mapped_inst_cache, origin, fl_args); hit {
+						if _can_steady_cache(c, hits_before) {
+							_steady_pair_map_put(&c.generic_mapped_memo, u32(type_id), u32(mapper_id), cached)
+						}
+						return cached, false
+					}
+				}
+				flat_mapper = fl_mapper
+				arg_list = fl_args
+				use_canonical = fl_canon
+				used_flattened = true
 			}
-		} else if data.mapper != ct.MAPPER_ID_NONE {
-			combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
+		}
+
+		new_con := instantiate_type(c, data.constraint_type, mapper_id)
+		if !used_flattened {
+			if data.decl != binder.NODE_REF_NONE && !_mapper_sources_enclose_decl(c, data.decl, mapper_id, 0) {
+				if data.mapper == ct.MAPPER_ID_NONE {
+					if new_con == data.constraint_type &&
+						(data.name_type == ct.TYPE_NONE || instantiate_type(c, data.name_type, mapper_id) == data.name_type) &&
+						(data.template_type == ct.TYPE_NONE || instantiate_type(c, data.template_type, mapper_id) == data.template_type) {
+						return type_id, false
+					}
+				} else {
+					remapped, changed, handled := _remap_mapper_targets(c, data.mapper, mapper_id)
+					if handled {
+						if !changed && new_con == data.constraint_type {
+							return type_id, false
+						}
+						flat_mapper = remapped
+						used_flattened = true
+					} else {
+						flat_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
+					}
+				}
+			} else if data.mapper != ct.MAPPER_ID_NONE {
+				flat_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
+			}
 		}
 
 		// Detect homomorphic source BEFORE expanding `keyof S` constraint!
@@ -3024,39 +3539,47 @@ _instantiate_type_body :: proc(
 		homomorphic_src := ct.TYPE_NONE
 		direct_keyof := false
 		if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
-			homomorphic_src = instantiate_type(c, idx_t.target, combined_mapper)
-			if used_remapped {
-				homomorphic_src = instantiate_type(c, homomorphic_src, mapper_id)
-			}
+			// `data.constraint_type` is already in `data.mapper`'s target space, so `mapper_id`
+			// advances it cleanly without double-applying swap mappers!
+			homomorphic_src = instantiate_type(c, idx_t.target, mapper_id)
 			direct_keyof = true
 		} else if (ct.store_flags(&c.store, data.constraint_type) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
 			if base_con := get_base_constraint_type(c, data.constraint_type); base_con != ct.TYPE_NONE {
 				if con_idx_t := ct.store_index_type(&c.store, base_con); con_idx_t != nil {
-					homomorphic_src = instantiate_type(c, con_idx_t.target, combined_mapper)
-					if used_remapped {
-						homomorphic_src = instantiate_type(c, homomorphic_src, mapper_id)
-					}
+					homomorphic_src = instantiate_type(c, con_idx_t.target, mapper_id)
 				}
 			}
 		}
 
 		new_id, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
 			decl            = data.decl,
+			origin          = origin,
 			type_param      = data.type_param,
 			constraint_type = new_con,
 			name_type       = data.name_type,
 			template_type   = data.template_type,
-			mapper          = combined_mapper,
+			mapper          = flat_mapper,
 			readonly_mod    = data.readonly_mod,
 			optional_mod    = data.optional_mod,
 		})
-		return eval_mapped_type(c, new_id, homomorphic_src, direct_keyof), false
+		res := eval_mapped_type(c, new_id, homomorphic_src, direct_keyof)
+		if use_canonical && _can_cache_canonical(c, hits_before) {
+			_canonical_inst_cache_put(&c.mapped_inst_cache, origin, arg_list, res)
+		}
+		if _can_steady_cache(c, hits_before) {
+			_steady_pair_map_put(&c.generic_mapped_memo, u32(type_id), u32(mapper_id), res)
+		}
+		return res, false
 
 	case .Template_Literal:
+		if cached, hit := _steady_pair_map_get(&c.template_literal_results, u32(type_id), u32(mapper_id)); hit {
+			return cached, false
+		}
 		tpl := ct.store_template_literal(&c.store, type_id)
 		if tpl == nil || len(tpl.types) == 0 {
 			return type_id, false
 		}
+		hits_before := c.instantiation_limit_hits
 		t_copy, _ := make([]ct.Type_Id, len(tpl.types), c.heap_alloc)
 		defer delete(t_copy, c.heap_alloc)
 		copy(t_copy, tpl.types)
@@ -3074,7 +3597,11 @@ _instantiate_type_body :: proc(
 		if !changed {
 			return type_id, false
 		}
-		return eval_template_literal_type(c, texts_copy, t_copy), false
+		res := eval_template_literal_type(c, texts_copy, t_copy)
+		if _can_steady_cache(c, hits_before) {
+			_steady_pair_map_put(&c.template_literal_results, u32(type_id), u32(mapper_id), res)
+		}
+		return res, false
 
 	case .String_Mapping:
 		sm := ct.store_string_mapping(&c.store, type_id)
@@ -3111,6 +3638,654 @@ _instantiate_type_body :: proc(
 	return type_id, false
 }
 
+// =============================================================================
+// Wave B Boundary Re-Flattening (`get_outer_type_params` + Conservative Ref Check)
+// =============================================================================
+
+@(private = "file")
+_append_unique_tp :: #force_inline proc(out: ^[dynamic]ct.Type_Id, tp: ct.Type_Id) {
+	if tp == ct.TYPE_NONE {
+		return
+	}
+	for existing in out {
+		if existing == tp {
+			return
+		}
+	}
+	_, _ = append(out, tp)
+}
+
+@(private = "file")
+_collect_decl_tparams :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	tp_decl: ^ast.Ts_Type_Parameter_Declaration,
+	out: ^[dynamic]ct.Type_Id,
+) {
+	if tp_decl == nil {
+		return
+	}
+	for &p in tp_decl.params {
+		tp_id := _get_or_make_type_param(c, file_id, &p)
+		_append_unique_tp(out, tp_id)
+	}
+}
+
+// Return true iff `decl` points to a real non-root AST declaration (excludes both
+// `NODE_REF_NONE` and zero-initialized `Node_Ref{0, 0}` on synthetic types/signatures).
+@(private = "file", require_results)
+_has_real_decl :: #force_inline proc "contextless" (decl: binder.Node_Ref) -> bool {
+	return decl.file != binder.FILE_ID_NONE && decl.node != syntax.NODE_ID_NONE && decl.node != 0
+}
+
+// Collect all enclosing generic type parameters (and optionally enclosing class/interface
+// hierarchy `this_type` parameters) visible at `decl`.
+@(private = "package", require_results)
+get_outer_type_params :: proc(
+	c: ^Checker,
+	decl: binder.Node_Ref,
+	out: ^[dynamic]ct.Type_Id,
+	include_this_types: bool = true,
+) -> bool {
+	if c == nil || !_has_real_decl(decl) {
+		return false
+	}
+	f := binder.get_file(c.pb, decl.file)
+	if f == nil || int(decl.node) >= len(f.parents) || int(decl.node) >= len(f.nodes) {
+		return false
+	}
+	cur := f.parents[decl.node]
+	for step := 0; cur != syntax.NODE_ID_NONE && int(cur) < len(f.nodes) && step < 256; step += 1 {
+		#partial switch n in f.nodes[cur] {
+		case ^ast.Ts_Type_Alias_Declaration:
+			if n != nil {
+				_collect_decl_tparams(c, decl.file, n.type_parameters, out)
+			}
+		case ^ast.Ts_Interface_Declaration:
+			if n != nil {
+				_collect_decl_tparams(c, decl.file, n.type_parameters, out)
+				if include_this_types && int(cur) < len(f.node_symbol) {
+					sym := f.node_symbol[cur]
+					if sym != binder.SYMBOL_ID_NONE {
+						canon := binder.get_canonical_symbol(c.pb, sym)
+						if int(canon) < len(c.declared_types) && c.declared_types[canon] != ct.TYPE_NONE {
+							this_tps: [dynamic; 8]ct.Type_Id
+							_collect_hierarchy_this_types(c, c.declared_types[canon], &this_tps)
+							for ttp in this_tps {
+								_append_unique_tp(out, ttp)
+							}
+						} else if c.cur_this_type != ct.TYPE_NONE {
+							_append_unique_tp(out, c.cur_this_type)
+						}
+					}
+				}
+			}
+		case ^ast.Class_Node:
+			if n != nil {
+				_collect_decl_tparams(c, decl.file, n.type_parameters, out)
+				if include_this_types {
+					collected := false
+					if int(cur) < len(f.node_symbol) {
+						sym := f.node_symbol[cur]
+						if sym != binder.SYMBOL_ID_NONE {
+							canon := binder.get_canonical_symbol(c.pb, sym)
+							if int(canon) < len(c.declared_types) && c.declared_types[canon] != ct.TYPE_NONE {
+								this_tps: [dynamic; 8]ct.Type_Id
+								_collect_hierarchy_this_types(c, c.declared_types[canon], &this_tps)
+								for ttp in this_tps {
+									_append_unique_tp(out, ttp)
+									collected = true
+								}
+							}
+						}
+					}
+					if !collected && c.cur_this_type != ct.TYPE_NONE {
+						_append_unique_tp(out, c.cur_this_type)
+					}
+				}
+			}
+		case ^ast.Function_Node:
+			if n != nil {
+				_collect_decl_tparams(c, decl.file, n.type_parameters, out)
+			}
+		case ^ast.Arrow_Function_Expr:
+			if n != nil {
+				_collect_decl_tparams(c, decl.file, n.type_parameters, out)
+			}
+		case ^ast.Method_Definition:
+			if n != nil && n.value != nil {
+				_collect_decl_tparams(c, decl.file, n.value.type_parameters, out)
+			}
+		case ^ast.Ts_Method_Signature:
+			if n != nil {
+				_collect_decl_tparams(c, decl.file, n.type_parameters, out)
+			}
+		case ^ast.Ts_Call_Signature_Declaration:
+			if n != nil {
+				_collect_decl_tparams(c, decl.file, n.type_parameters, out)
+			}
+		case ^ast.Ts_Construct_Signature_Declaration:
+			if n != nil {
+				_collect_decl_tparams(c, decl.file, n.type_parameters, out)
+			}
+		case ^ast.Ts_Function_Type:
+			if n != nil {
+				_collect_decl_tparams(c, decl.file, n.type_parameters, out)
+			}
+		case ^ast.Ts_Constructor_Type:
+			if n != nil {
+				_collect_decl_tparams(c, decl.file, n.type_parameters, out)
+			}
+		case ^ast.Ts_Mapped_Type:
+			if n != nil && n.type_parameter != nil {
+				tp_id := _get_or_make_type_param(c, decl.file, n.type_parameter)
+				_append_unique_tp(out, tp_id)
+			}
+		case ^ast.Ts_Conditional_Type:
+			if n != nil && n.extends_type != nil {
+				inf_buf, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
+				_collect_infer_params_from_ast(c, decl.file, n.extends_type, &inf_buf)
+				for ip in inf_buf {
+					_append_unique_tp(out, ip)
+				}
+				delete(inf_buf)
+			}
+		}
+		cur = f.parents[cur]
+	}
+	return true
+}
+
+@(private = "file")
+_Tp_Ref_Walk_State :: struct {
+	tp_name: string,
+	is_this: bool,
+	found:   bool,
+}
+
+@(private = "file")
+_tp_ref_enter_node :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+	st := (^_Tp_Ref_Walk_State)(ctx.user_data)
+	if st.found {
+		return .Stop
+	}
+	#partial switch n in node {
+	case ^ast.Ts_This_Type:
+		if st.is_this {
+			st.found = true
+			return .Stop
+		}
+		return .Skip_Children
+	case ^ast.This_Expr:
+		if st.is_this {
+			st.found = true
+			return .Stop
+		}
+		return .Skip_Children
+	case ^ast.Ts_Type_Reference:
+		if n != nil && !st.is_this && n.qualified == nil && n.type_arguments == nil && n.ident.name == st.tp_name {
+			st.found = true
+			return .Stop
+		}
+	case ^ast.Ts_Type_Query:
+		// Strictly conservative on `typeof ...` queries.
+		st.found = true
+		return .Stop
+	case ^ast.Method_Definition:
+		if n != nil && n.value != nil {
+			if n.value.return_type == nil && n.value.body != nil {
+				st.found = true
+				return .Stop
+			}
+			// Annotated method: inspect signature parts only, skipping body statements.
+			sub_v := ast.Visitor{enter_node = _tp_ref_enter_node}
+			if n.value.type_parameters != nil {
+				ast.walk_node(n.value.type_parameters, &sub_v, ctx)
+			}
+			if !st.found && n.value.this_param != nil {
+				ast.walk_node(n.value.this_param, &sub_v, ctx)
+			}
+			if !st.found && n.value.params != nil {
+				ast.walk_node(n.value.params, &sub_v, ctx)
+			}
+			if !st.found && n.value.return_type != nil {
+				ast.walk_ts_type(n.value.return_type, &sub_v, ctx)
+			}
+			return .Stop if st.found else .Skip_Children
+		}
+	case ^ast.Function_Node:
+		if n != nil {
+			if n.return_type == nil && n.body != nil {
+				st.found = true
+				return .Stop
+			}
+			sub_v := ast.Visitor{enter_node = _tp_ref_enter_node}
+			if n.type_parameters != nil {
+				ast.walk_node(n.type_parameters, &sub_v, ctx)
+			}
+			if !st.found && n.this_param != nil {
+				ast.walk_node(n.this_param, &sub_v, ctx)
+			}
+			if !st.found && n.params != nil {
+				ast.walk_node(n.params, &sub_v, ctx)
+			}
+			if !st.found && n.return_type != nil {
+				ast.walk_ts_type(n.return_type, &sub_v, ctx)
+			}
+			return .Stop if st.found else .Skip_Children
+		}
+	case ^ast.Arrow_Function_Expr:
+		if n != nil {
+			if n.return_type == nil {
+				st.found = true
+				return .Stop
+			}
+			sub_v := ast.Visitor{enter_node = _tp_ref_enter_node}
+			if n.type_parameters != nil {
+				ast.walk_node(n.type_parameters, &sub_v, ctx)
+			}
+			if !st.found && n.params != nil {
+				ast.walk_node(n.params, &sub_v, ctx)
+			}
+			if !st.found && n.return_type != nil {
+				ast.walk_ts_type(n.return_type, &sub_v, ctx)
+			}
+			return .Stop if st.found else .Skip_Children
+		}
+	case ^ast.Block_Stmt, ^ast.Function_Body:
+		// Intervening block statements are conservatively assumed to possibly reference any outer param.
+		st.found = true
+		return .Stop
+	}
+	return .Continue
+}
+
+@(private = "file", require_results)
+_node_possibly_refs_param :: proc(
+	c: ^Checker,
+	node: ast.Ast_Node,
+	tp_name: string,
+	is_this: bool,
+) -> bool {
+	if node == nil {
+		return false
+	}
+	state := _Tp_Ref_Walk_State{
+		tp_name = tp_name,
+		is_this = is_this,
+	}
+	ctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&ctx, c.heap_alloc, &state)
+	defer ast.walk_ctx_destroy(&ctx)
+	v := ast.Visitor{enter_node = _tp_ref_enter_node}
+	ast.walk_node(node, &v, &ctx)
+	return state.found
+}
+
+@(private = "file", require_results)
+_ts_type_possibly_refs_param :: proc(
+	c: ^Checker,
+	tn: ast.Ts_Type,
+	tp_name: string,
+	is_this: bool,
+) -> bool {
+	if tn == nil {
+		return false
+	}
+	state := _Tp_Ref_Walk_State{
+		tp_name = tp_name,
+		is_this = is_this,
+	}
+	ctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&ctx, c.heap_alloc, &state)
+	defer ast.walk_ctx_destroy(&ctx)
+	v := ast.Visitor{enter_node = _tp_ref_enter_node}
+	ast.walk_ts_type(tn, &v, &ctx)
+	return state.found
+}
+
+// Strictly conservative check mirroring tsgo's `isTypeParameterPossiblyReferenced`:
+// returns `true` on any ambiguity (`typeof`, `this`, unannotated method bodies,
+// intervening blocks, conditional `extends` clauses, multi-decl params, synthetic params).
+@(private = "package", require_results)
+is_type_param_possibly_referenced :: proc(
+	c: ^Checker,
+	tp_id: ct.Type_Id,
+	decl: binder.Node_Ref,
+) -> bool {
+	if c == nil || tp_id == ct.TYPE_NONE || !_has_real_decl(decl) {
+		return true
+	}
+	tpd := ct.store_type_param(&c.store, tp_id)
+	if tpd == nil || tpd.symbol == binder.SYMBOL_ID_NONE {
+		return true
+	}
+	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, tpd.symbol))
+	if sym == nil || len(sym.declarations) != 1 {
+		return true
+	}
+	tp_decl := sym.declarations[0]
+	if tp_decl.file != decl.file {
+		return true
+	}
+	f := binder.get_file(c.pb, decl.file)
+	if f == nil || int(decl.node) >= len(f.nodes) || int(tp_decl.node) >= len(f.parents) {
+		return true
+	}
+
+	tp_name := atom_str(c, sym.name)
+	is_this := tpd.is_this_type
+
+	container := tp_decl.node
+	if !is_this {
+		container = f.parents[tp_decl.node]
+		if container != syntax.NODE_ID_NONE && int(container) < len(f.nodes) {
+			if _, is_tpd := f.nodes[container].(^ast.Ts_Type_Parameter_Declaration); is_tpd {
+				container = f.parents[container]
+			}
+		}
+	}
+
+	// Walk from `decl.node` up to `container`: bail true on missing container,
+	// intervening statement blocks, or enclosing conditional `extends` clauses referencing `tp`.
+	cur := decl.node
+	reached := false
+	for step := 0; cur != syntax.NODE_ID_NONE && int(cur) < len(f.nodes) && step < 256; step += 1 {
+		if cur == container {
+			reached = true
+			break
+		}
+		if cur != decl.node {
+			#partial switch n in f.nodes[cur] {
+			case ^ast.Block_Stmt, ^ast.Function_Body:
+				return true
+			case ^ast.Ts_Conditional_Type:
+				if n != nil && _ts_type_possibly_refs_param(c, n.extends_type, tp_name, is_this) {
+					return true
+				}
+			}
+		}
+		cur = f.parents[cur]
+	}
+	if !reached {
+		return true
+	}
+
+	return _node_possibly_refs_param(c, f.nodes[decl.node], tp_name, is_this)
+}
+
+// Collect any source `Type_Id` bound in `mapper_id` into a stack/heap buffer.
+@(private = "file")
+_collect_mapper_source_params_buf :: proc(
+	c: ^Checker,
+	mapper_id: ct.Mapper_Id,
+	stack_buf: ^[16]ct.Type_Id,
+	stack_len: ^int,
+	heap_buf: ^[dynamic]ct.Type_Id,
+	use_heap: ^bool,
+	depth: int = 0,
+) {
+	if mapper_id == ct.MAPPER_ID_NONE || depth >= 32 {
+		return
+	}
+	m_ptr := ct.store_mapper(&c.store, mapper_id)
+	if m_ptr == nil {
+		return
+	}
+	m := m_ptr^
+	switch m.kind {
+	case .Identity:
+	case .Simple:
+		_push_unique_param_buf(c.heap_alloc, stack_buf, stack_len, heap_buf, use_heap, ct.Type_Id(m.a))
+	case .Array:
+		srcs := ct.store_type_list(&c.store, ct.Type_List_Id(m.a))
+		for s in srcs {
+			_push_unique_param_buf(c.heap_alloc, stack_buf, stack_len, heap_buf, use_heap, s)
+		}
+	case .Merged, .Composite:
+		_collect_mapper_source_params_buf(c, ct.Mapper_Id(m.a), stack_buf, stack_len, heap_buf, use_heap, depth + 1)
+		_collect_mapper_source_params_buf(c, ct.Mapper_Id(m.b), stack_buf, stack_len, heap_buf, use_heap, depth + 1)
+	}
+}
+
+@(private = "file")
+_push_unique_param_buf :: proc(
+	alloc: mem.Allocator,
+	stack_buf: ^[16]ct.Type_Id,
+	stack_len: ^int,
+	heap_buf: ^[dynamic]ct.Type_Id,
+	use_heap: ^bool,
+	tp: ct.Type_Id,
+) {
+	if tp == ct.TYPE_NONE {
+		return
+	}
+	if !use_heap^ {
+		for i in 0 ..< stack_len^ {
+			if stack_buf[i] == tp {
+				return
+			}
+		}
+		if stack_len^ < len(stack_buf^) {
+			stack_buf[stack_len^] = tp
+			stack_len^ += 1
+			return
+		}
+		hb, err := make([dynamic]ct.Type_Id, stack_len^, 32, alloc)
+		if err != nil {
+			return
+		}
+		copy(hb[:], stack_buf[:stack_len^])
+		heap_buf^ = hb
+		use_heap^ = true
+	} else {
+		for existing in heap_buf^ {
+			if existing == tp {
+				return
+			}
+		}
+	}
+	_, _ = append(heap_buf, tp)
+}
+
+// Compute (and cache per AST `decl`) the list of referenced outer type parameters
+// (including enclosing class/interface hierarchy `this_type`s).
+@(private = "file", require_results)
+_get_cached_referenced_outer_params :: proc(
+	c: ^Checker,
+	decl: binder.Node_Ref,
+) -> (ct.Type_List_Id, bool) {
+	if !_has_real_decl(decl) {
+		return ct.TYPE_LIST_NONE, false
+	}
+	cache_a := u32(decl.file) + 1
+	cache_b := u32(decl.node)
+	if cached, hit := _steady_pair_map_get(&c.outer_params_cache, cache_a, cache_b); hit {
+		return ct.Type_List_Id(u32(cached) - 1), true
+	}
+
+	raw_outer, r_err := make([dynamic]ct.Type_Id, 0, 8, c.heap_alloc)
+	if r_err != nil {
+		return ct.TYPE_LIST_NONE, false
+	}
+	defer delete(raw_outer)
+
+	if !get_outer_type_params(c, decl, &raw_outer, include_this_types = true) {
+		return ct.TYPE_LIST_NONE, false
+	}
+
+	kept_slice := raw_outer[:]
+	kept_stack: [16]ct.Type_Id = ---
+	kept_len := 0
+	kept_heap: [dynamic]ct.Type_Id
+	use_kept_heap := false
+	defer if use_kept_heap {
+		delete(kept_heap)
+	}
+
+	has_this_tp := false
+	for tp in raw_outer {
+		if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.is_this_type {
+			has_this_tp = true
+		}
+	}
+
+	// Fast path: 0 or 1 outer type param needs zero AST walk (100% conservative & sound:
+	// `instantiate_type` already proved `could_contain_type_variables == true`).
+	if len(raw_outer) >= 2 {
+		for tp in raw_outer {
+			if is_type_param_possibly_referenced(c, tp, decl) {
+				_push_unique_param_buf(c.heap_alloc, &kept_stack, &kept_len, &kept_heap, &use_kept_heap, tp)
+			}
+		}
+		kept_slice = kept_heap[:] if use_kept_heap else kept_stack[:kept_len]
+	}
+	list_id, l_err := ct.intern_type_list(&c.store, kept_slice)
+	if l_err != nil {
+		return ct.TYPE_LIST_NONE, false
+	}
+
+	// Only cache when no enclosing class/interface hierarchy is still resolving base types.
+	can_cache_decl := !has_this_tp || (c.members_resolving_depth == 0 && len(c.pending_heritage_merges) == 0)
+	if can_cache_decl {
+		_steady_pair_map_put(&c.outer_params_cache, cache_a, cache_b, ct.Type_Id(u32(list_id) + 1))
+	}
+	return list_id, true
+}
+
+// Flatten `(inner_mapper, outer_mapper)` at AST boundary `decl` onto referenced outer
+// type parameters (plus optional `own_params` for signatures).
+// Zero heap allocations on the common path (`<= 16` params) via `outer_params_cache`!
+@(private = "file", require_results)
+_flatten_boundary_mapper :: proc(
+	c: ^Checker,
+	decl: binder.Node_Ref,
+	inner_mapper: ct.Mapper_Id,
+	outer_mapper: ct.Mapper_Id,
+	own_params: []ct.Type_Id,
+) -> (arg_list: ct.Type_List_Id, flat_mapper: ct.Mapper_Id, changed: bool, can_use_canonical: bool, ok: bool) {
+	outer_list, outer_ok := _get_cached_referenced_outer_params(c, decl)
+	if !outer_ok {
+		return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, false, false, false
+	}
+
+	outer_slice := ct.store_type_list(&c.store, outer_list)
+
+	params_stack: [16]ct.Type_Id = ---
+	params_len := 0
+	params_heap: [dynamic]ct.Type_Id
+	use_params_heap := false
+	defer if use_params_heap {
+		delete(params_heap)
+	}
+
+	for tp in outer_slice {
+		_push_unique_param_buf(c.heap_alloc, &params_stack, &params_len, &params_heap, &use_params_heap, tp)
+	}
+	for tp in own_params {
+		_push_unique_param_buf(c.heap_alloc, &params_stack, &params_len, &params_heap, &use_params_heap, tp)
+	}
+	canon_count := len(params_heap) if use_params_heap else params_len
+
+	// Preserve any extra/synthetic source params already bound in `inner_mapper`.
+	if inner_mapper != ct.MAPPER_ID_NONE {
+		_collect_mapper_source_params_buf(c, inner_mapper, &params_stack, &params_len, &params_heap, &use_params_heap)
+	}
+	params := params_heap[:] if use_params_heap else params_stack[:params_len]
+	has_extra := len(params) > canon_count
+
+	n := len(params)
+	if n == 0 {
+		return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, false, true, true
+	}
+
+	args_stack: [16]ct.Type_Id = ---
+	args, args_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], n, c.heap_alloc)
+	if len(args) != n {
+		return ct.TYPE_LIST_NONE, ct.MAPPER_ID_NONE, false, false, false
+	}
+	defer if args_heap {
+		delete(args, c.heap_alloc)
+	}
+
+	any_changed := false
+	non_id_count := 0
+	for p, i in params {
+		prev_t := p
+		mapped_t: ct.Type_Id
+		if inner_mapper != ct.MAPPER_ID_NONE {
+			if t1, bound := _apply_mapper_lookup(c, p, inner_mapper, 0); bound {
+				prev_t = t1
+				mapped_t = instantiate_type(c, t1, outer_mapper)
+			} else {
+				mapped_t = _apply_mapper_to_type_param(c, p, outer_mapper)
+			}
+		} else {
+			mapped_t = _apply_mapper_to_type_param(c, p, outer_mapper)
+		}
+		args[i] = mapped_t
+		if mapped_t != prev_t {
+			any_changed = true
+		}
+		if mapped_t != p {
+			non_id_count += 1
+		}
+	}
+
+	can_canon := !has_extra
+	al := ct.TYPE_LIST_NONE
+	if can_canon {
+		al_res, al_err := ct.intern_type_list(&c.store, args[:canon_count])
+		if al_err == nil {
+			al = al_res
+		} else {
+			can_canon = false
+		}
+	}
+
+	if !any_changed {
+		return al, inner_mapper, false, can_canon, true
+	}
+
+	// Construct depth-1 flat mapper containing only non-identity bindings (so `Array` collapses to
+	// `Simple` or `MAPPER_ID_NONE` whenever possible!).
+	fm := ct.MAPPER_ID_NONE
+	if non_id_count == 1 {
+		for p, i in params {
+			if args[i] != p {
+				fm, _ = ct.make_simple_mapper(&c.store, p, args[i])
+				break
+			}
+		}
+	} else if non_id_count > 1 {
+		f_srcs_stack: [16]ct.Type_Id = ---
+		f_tgts_stack: [16]ct.Type_Id = ---
+		f_srcs, fs_heap := _stack_or_heap_alloc(ct.Type_Id, f_srcs_stack[:], non_id_count, c.heap_alloc)
+		f_tgts, ft_heap := _stack_or_heap_alloc(ct.Type_Id, f_tgts_stack[:], non_id_count, c.heap_alloc)
+		defer {
+			if fs_heap {
+				delete(f_srcs, c.heap_alloc)
+			}
+			if ft_heap {
+				delete(f_tgts, c.heap_alloc)
+			}
+		}
+		if len(f_srcs) == non_id_count && len(f_tgts) == non_id_count {
+			wi := 0
+			for p, i in params {
+				if args[i] != p {
+					f_srcs[wi] = p
+					f_tgts[wi] = args[i]
+					wi += 1
+				}
+			}
+			fm, _ = ct.make_array_mapper(&c.store, f_srcs, f_tgts)
+		}
+	}
+
+	return al, fm, true, can_canon, true
+}
+
 // Return true iff any source `Type_Parameter` in `mapper_id` belongs to a lexical scope
 // that encloses `decl` (or cannot be proven disjoint from `decl`).
 // Because TypeScript is strictly lexically scoped, a deferred conditional or mapped AST node
@@ -3122,29 +4297,30 @@ _mapper_sources_enclose_decl :: proc(
 	mapper_id: ct.Mapper_Id,
 	depth: int,
 ) -> bool {
-	if decl == binder.NODE_REF_NONE || mapper_id == ct.MAPPER_ID_NONE || depth >= 32 {
+	if !_has_real_decl(decl) || mapper_id == ct.MAPPER_ID_NONE || depth >= 32 {
 		return true
 	}
 	m_ptr := ct.store_mapper(&c.store, mapper_id)
 	if m_ptr == nil {
 		return true
 	}
-	switch m in m_ptr^ {
-	case ct.Mapper_Simple:
-		return _type_param_encloses_decl(c, m.source, decl)
-	case ct.Mapper_Array:
-		for src in m.sources {
+	m := m_ptr^
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return _type_param_encloses_decl(c, ct.Type_Id(m.a), decl)
+	case .Array:
+		srcs := ct.store_type_list(&c.store, ct.Type_List_Id(m.a))
+		for src in srcs {
 			if _type_param_encloses_decl(c, src, decl) {
 				return true
 			}
 		}
 		return false
-	case ct.Mapper_Merged:
-		return _mapper_sources_enclose_decl(c, decl, m.m1, depth + 1) ||
-			_mapper_sources_enclose_decl(c, decl, m.m2, depth + 1)
-	case ct.Mapper_Composite:
-		return _mapper_sources_enclose_decl(c, decl, m.m1, depth + 1) ||
-			_mapper_sources_enclose_decl(c, decl, m.m2, depth + 1)
+	case .Merged, .Composite:
+		return _mapper_sources_enclose_decl(c, decl, ct.Mapper_Id(m.a), depth + 1) ||
+			_mapper_sources_enclose_decl(c, decl, ct.Mapper_Id(m.b), depth + 1)
 	}
 	return true
 }
@@ -3230,10 +4406,13 @@ _remap_mapper_targets :: proc(
 	if m_ptr == nil {
 		return inner_mapper, false, false
 	}
-	switch m in m_ptr^ {
-	case ct.Mapper_Simple:
-		src := m.source
-		tgt := m.target
+	m := m_ptr^
+	switch m.kind {
+	case .Identity:
+		return inner_mapper, false, true
+	case .Simple:
+		src := ct.Type_Id(m.a)
+		tgt := ct.Type_Id(m.b)
 		nt := instantiate_type(c, tgt, outer_mapper)
 		if nt == tgt {
 			return inner_mapper, false, true
@@ -3243,11 +4422,13 @@ _remap_mapper_targets :: proc(
 			return inner_mapper, false, false
 		}
 		return nm, true, true
-	case ct.Mapper_Array:
+	case .Array:
+		m_srcs := ct.store_type_list(&c.store, ct.Type_List_Id(m.a))
+		m_tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
 		srcs_stack: [8]ct.Type_Id = ---
 		tgts_stack: [8]ct.Type_Id = ---
-		srcs, srcs_heap := _stack_or_heap_copy(m.sources, srcs_stack[:], c.heap_alloc)
-		tgts, tgts_heap := _stack_or_heap_copy(m.targets, tgts_stack[:], c.heap_alloc)
+		srcs, srcs_heap := _stack_or_heap_copy(m_srcs, srcs_stack[:], c.heap_alloc)
+		tgts, tgts_heap := _stack_or_heap_copy(m_tgts, tgts_stack[:], c.heap_alloc)
 		defer {
 			if srcs_heap {
 				delete(srcs, c.heap_alloc)
@@ -3256,7 +4437,7 @@ _remap_mapper_targets :: proc(
 				delete(tgts, c.heap_alloc)
 			}
 		}
-		if len(srcs) != len(m.sources) || len(tgts) != len(m.targets) {
+		if len(srcs) != len(m_srcs) || len(tgts) != len(m_tgts) {
 			return inner_mapper, false, false
 		}
 		changed := false
@@ -3275,8 +4456,8 @@ _remap_mapper_targets :: proc(
 			return inner_mapper, false, false
 		}
 		return nm, true, true
-	case ct.Mapper_Merged:
-		m1, m2 := m.m1, m.m2
+	case .Merged:
+		m1, m2 := ct.Mapper_Id(m.a), ct.Mapper_Id(m.b)
 		nm1, ch1, ok1 := _remap_mapper_targets(c, m1, outer_mapper, depth + 1)
 		if !ok1 {
 			return inner_mapper, false, false
@@ -3293,7 +4474,7 @@ _remap_mapper_targets :: proc(
 			return inner_mapper, false, false
 		}
 		return nm, true, true
-	case ct.Mapper_Composite:
+	case .Composite:
 		return inner_mapper, false, false
 	}
 	return inner_mapper, false, false
@@ -3315,27 +4496,32 @@ _apply_mapper_to_type_param :: proc(
 	if m_ptr == nil {
 		return tp_id
 	}
-	switch m in m_ptr^ {
-	case ct.Mapper_Simple:
-		if tp_id == m.source {
-			return m.target
+	m := m_ptr^
+	switch m.kind {
+	case .Identity:
+		return tp_id
+	case .Simple:
+		if tp_id == ct.Type_Id(m.a) {
+			return ct.Type_Id(m.b)
 		}
 		return tp_id
-	case ct.Mapper_Array:
-		for src, i in m.sources {
+	case .Array:
+		srcs := ct.store_type_list(&c.store, ct.Type_List_Id(m.a))
+		tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
+		for src, i in srcs {
 			if src == tp_id {
-				return m.targets[i] if i < len(m.targets) else ct.TYPE_ANY
+				return tgts[i] if i < len(tgts) else ct.TYPE_ANY
 			}
 		}
 		return tp_id
-	case ct.Mapper_Merged:
-		m1, m2 := m.m1, m.m2
+	case .Merged:
+		m1, m2 := ct.Mapper_Id(m.a), ct.Mapper_Id(m.b)
 		if t1, ok := _apply_mapper_lookup(c, tp_id, m1, depth + 1); ok {
 			return t1
 		}
 		return _apply_mapper_to_type_param(c, tp_id, m2, depth + 1)
-	case ct.Mapper_Composite:
-		m1, m2 := m.m1, m.m2
+	case .Composite:
+		m1, m2 := ct.Mapper_Id(m.a), ct.Mapper_Id(m.b)
 		if t1, ok := _apply_mapper_lookup(c, tp_id, m1, depth + 1); ok {
 			return instantiate_type(c, t1, m2)
 		}
@@ -3358,27 +4544,32 @@ _apply_mapper_lookup :: proc(
 	if m_ptr == nil {
 		return ct.TYPE_NONE, false
 	}
-	switch m in m_ptr^ {
-	case ct.Mapper_Simple:
-		if tp_id == m.source {
-			return m.target, true
+	m := m_ptr^
+	switch m.kind {
+	case .Identity:
+		return ct.TYPE_NONE, false
+	case .Simple:
+		if tp_id == ct.Type_Id(m.a) {
+			return ct.Type_Id(m.b), true
 		}
 		return ct.TYPE_NONE, false
-	case ct.Mapper_Array:
-		for src, i in m.sources {
+	case .Array:
+		srcs := ct.store_type_list(&c.store, ct.Type_List_Id(m.a))
+		tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
+		for src, i in srcs {
 			if src == tp_id {
-				return (m.targets[i] if i < len(m.targets) else ct.TYPE_ANY), true
+				return (tgts[i] if i < len(tgts) else ct.TYPE_ANY), true
 			}
 		}
 		return ct.TYPE_NONE, false
-	case ct.Mapper_Merged:
-		m1, m2 := m.m1, m.m2
+	case .Merged:
+		m1, m2 := ct.Mapper_Id(m.a), ct.Mapper_Id(m.b)
 		if t1, ok := _apply_mapper_lookup(c, tp_id, m1, depth + 1); ok {
 			return t1, true
 		}
 		return _apply_mapper_lookup(c, tp_id, m2, depth + 1)
-	case ct.Mapper_Composite:
-		m1, m2 := m.m1, m.m2
+	case .Composite:
+		m1, m2 := ct.Mapper_Id(m.a), ct.Mapper_Id(m.b)
 		if t1, ok := _apply_mapper_lookup(c, tp_id, m1, depth + 1); ok {
 			return instantiate_type(c, t1, m2), true
 		}
@@ -3644,11 +4835,79 @@ instantiate_signature :: proc(
 	if sig_id == ct.SIG_ID_NONE || mapper_id == ct.MAPPER_ID_NONE {
 		return sig_id
 	}
+
+	// Fast O(1) lookup by `(sig_id, interned mapper_id, erase_type_params)` — zero AST walk!
+	direct_key := _sig_inst_pack_key(u32(mapper_id), false, erase_type_params)
+	if cached, hit := _sig_inst_cache_get(&c.sig_inst_cache, sig_id, direct_key); hit {
+		return cached
+	}
+
 	sig := ct.store_signature(&c.store, sig_id)
 	if sig == nil {
 		return sig_id
 	}
 	s := sig^
+
+	hits_before := c.instantiation_limit_hits
+	origin_sig := sig_id
+	origin_tparams := s.type_params
+	if s.target != ct.SIG_ID_NONE {
+		cur_t := s.target
+		for step := 0; cur_t != ct.SIG_ID_NONE && step < 16; step += 1 {
+			if osig := ct.store_signature(&c.store, cur_t); osig != nil {
+				origin_sig = cur_t
+				origin_tparams = osig.type_params
+				cur_t = osig.target
+			} else {
+				break
+			}
+		}
+	}
+
+	// Boundary re-flattening for chained signature instantiations (`s.mapper != NONE` or `s.target != NONE`):
+	// flattens `(s.mapper, mapper_id)` to depth-1 `flat_mapper` and checks canonical `(origin_sig, arg_list)`
+	// AND `(origin_sig, flat_mapper)` hits without penalizing unchained first-time instantiations!
+	canon_key := u32(0)
+	flat_direct_key := u32(0)
+	use_canonical := false
+	stored_mapper := mapper_id
+	if (s.mapper != ct.MAPPER_ID_NONE || s.target != ct.SIG_ID_NONE) && _has_real_decl(s.decl) {
+		fl_args, fl_mapper, fl_changed, fl_canon, fl_ok := _flatten_boundary_mapper(
+			c,
+			s.decl,
+			s.mapper,
+			mapper_id,
+			origin_tparams,
+		)
+		if fl_ok {
+			if !fl_changed && fl_canon && (!erase_type_params || len(s.type_params) == 0) {
+				if _can_cache_canonical(c, hits_before) {
+					_sig_inst_cache_put(&c.sig_inst_cache, sig_id, direct_key, sig_id)
+				}
+				return sig_id
+			}
+			stored_mapper = fl_mapper
+			if fl_mapper != ct.MAPPER_ID_NONE {
+				flat_direct_key = _sig_inst_pack_key(u32(fl_mapper), false, erase_type_params)
+				if cached, hit := _sig_inst_cache_get(&c.sig_inst_cache, origin_sig, flat_direct_key); hit {
+					if _can_cache_canonical(c, hits_before) {
+						_sig_inst_cache_put(&c.sig_inst_cache, sig_id, direct_key, cached)
+					}
+					return cached
+				}
+			}
+			if fl_canon {
+				use_canonical = true
+				canon_key = _sig_inst_pack_key(u32(fl_args), true, erase_type_params)
+				if cached, hit := _sig_inst_cache_get(&c.sig_inst_cache, origin_sig, canon_key); hit {
+					if _can_cache_canonical(c, hits_before) {
+						_sig_inst_cache_put(&c.sig_inst_cache, sig_id, direct_key, cached)
+					}
+					return cached
+				}
+			}
+		}
+	}
 
 	params_stack: [8]ct.Param_Info = ---
 	params_copy, params_heap := _stack_or_heap_copy(s.params, params_stack[:], c.heap_alloc)
@@ -3687,25 +4946,35 @@ instantiate_signature :: proc(
 		changed = true
 	}
 
-	if !changed {
-		return sig_id
+	res_id := sig_id
+	if changed {
+		new_id, _ := ct.store_add_signature(&c.store, ct.Signature{
+			type_params   = new_tparams,
+			params        = params_copy,
+			decl          = s.decl,
+			predicate     = new_pred,
+			this_param    = new_this,
+			return_type   = new_ret,
+			min_arg_count = s.min_arg_count,
+			target        = origin_sig,
+			mapper        = stored_mapper,
+			has_rest      = s.has_rest,
+			is_abstract   = s.is_abstract,
+			is_method     = s.is_method,
+		})
+		res_id = new_id
 	}
 
-	new_id, _ := ct.store_add_signature(&c.store, ct.Signature{
-		type_params   = new_tparams,
-		params        = params_copy,
-		decl          = s.decl,
-		predicate     = new_pred,
-		this_param    = new_this,
-		return_type   = new_ret,
-		min_arg_count = s.min_arg_count,
-		target        = sig_id,
-		mapper        = mapper_id,
-		has_rest      = s.has_rest,
-		is_abstract   = s.is_abstract,
-		is_method     = s.is_method,
-	})
-	return new_id
+	if _can_cache_canonical(c, hits_before) {
+		_sig_inst_cache_put(&c.sig_inst_cache, sig_id, direct_key, res_id)
+		if flat_direct_key != 0 {
+			_sig_inst_cache_put(&c.sig_inst_cache, origin_sig, flat_direct_key, res_id)
+		}
+		if use_canonical {
+			_sig_inst_cache_put(&c.sig_inst_cache, origin_sig, canon_key, res_id)
+		}
+	}
+	return res_id
 }
 
 // =============================================================================

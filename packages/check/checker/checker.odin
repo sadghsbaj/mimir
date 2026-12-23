@@ -82,6 +82,71 @@ Inst_Memo_Cache :: struct {
 	alloc:   mem.Allocator,
 }
 
+// Lazily allocated 48 KiB direct-mapped front-cache (`[4096]` * 12 B) keyed by `(type_id, mapper_id)`
+// (100% re-entrant safe across nested instantiations with different mappers).
+INST_FRONT_CACHE_SIZE :: 4096
+INST_FRONT_CACHE_MASK :: INST_FRONT_CACHE_SIZE - 1
+
+// Canonical boundary instantiation cache entry `(origin_type, arg_list) -> result`.
+Canonical_Inst_Entry :: struct {
+	origin: ct.Type_Id,
+	args:   ct.Type_List_Id,
+	result: ct.Type_Id,
+}
+#assert(size_of(Canonical_Inst_Entry) == 12 && align_of(Canonical_Inst_Entry) == 4)
+
+Canonical_Inst_Cache :: struct {
+	entries: []Canonical_Inst_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
+// Signature instantiation cache entry `(sig_id, tagged_key) -> result`.
+// key_tag bits: bit 31 = erase_type_params, bit 30 = is_arg_list (0 = Mapper_Id, 1 = Type_List_Id), bits 0..29 = id.
+Sig_Inst_Entry :: struct {
+	sig_id:  ct.Sig_Id, // SIG_ID_NONE == empty
+	key_tag: u32,
+	result:  ct.Sig_Id,
+}
+#assert(size_of(Sig_Inst_Entry) == 12 && align_of(Sig_Inst_Entry) == 4)
+
+Sig_Inst_Cache :: struct {
+	entries: []Sig_Inst_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
+// Steady-state single-Type_Id memo (`index_type_memo: Type_Id -> keyof Type_Id`).
+Steady_Type_Entry :: struct {
+	key: ct.Type_Id, // TYPE_NONE == empty
+	val: ct.Type_Id,
+}
+#assert(size_of(Steady_Type_Entry) == 8 && align_of(Steady_Type_Entry) == 4)
+
+Steady_Type_Map :: struct {
+	entries: []Steady_Type_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
+// Steady-state pair-keyed memo (`indexed_access_union_memo`, `template_literal_results`, `generic_mapped_memo`).
+Steady_Pair_Entry :: struct {
+	a:   u32, // 0 == empty
+	b:   u32,
+	val: ct.Type_Id,
+}
+#assert(size_of(Steady_Pair_Entry) == 12 && align_of(Steady_Pair_Entry) == 4)
+
+Steady_Pair_Map :: struct {
+	entries: []Steady_Pair_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
 Active_Alias_Inst :: struct {
 	sym:         binder.Symbol_Id,
 	dst:         ct.Type_Id,
@@ -133,10 +198,19 @@ Checker :: struct {
 	relater:        Relater_State,
 	flow_state:     Flow_State,
 	flow_memo:      Flow_Memo_Cache,
-	infer_memo:       Infer_Memo_Cache,
-	inst_memo:        Inst_Memo_Cache,
-	alias_inst_cache: Alias_Inst_Cache,
-	variance_cache:   Variance_Cache,
+	infer_memo:                Infer_Memo_Cache,
+	inst_memo:                 Inst_Memo_Cache,
+	inst_front_cache:          []Inst_Memo_Entry, // lazily allocated [4096] direct-mapped front-cache (48 KiB, heap_alloc)
+	cond_inst_cache:           Canonical_Inst_Cache,
+	mapped_inst_cache:         Canonical_Inst_Cache,
+	sig_inst_cache:            Sig_Inst_Cache,
+	index_type_memo:           Steady_Type_Map,
+	indexed_access_union_memo: Steady_Pair_Map,
+	template_literal_results:  Steady_Pair_Map,
+	generic_mapped_memo:       Steady_Pair_Map,
+	outer_params_cache:        Steady_Pair_Map, // (file_id+1, node_id) -> Type_List_Id+1 (0=miss, 1=empty)
+	alias_inst_cache:          Alias_Inst_Cache,
+	variance_cache:            Variance_Cache,
 	mentions_cache:   []Mentions_Param_Entry, // lazily allocated direct-mapped cache (heap_alloc)
 	template_str_buf: [dynamic]u8,            // reusable re-entrant scratch buffer for template literals (heap_alloc)
 
@@ -323,6 +397,14 @@ checker_init :: proc(
 	_flow_memo_init(&c.flow_memo, a_alloc)
 	_infer_memo_init(&c.infer_memo, allocator)
 	_inst_memo_init(&c.inst_memo, allocator)
+	c.cond_inst_cache.alloc = allocator
+	c.mapped_inst_cache.alloc = allocator
+	c.sig_inst_cache.alloc = allocator
+	c.index_type_memo.alloc = allocator
+	c.indexed_access_union_memo.alloc = allocator
+	c.template_literal_results.alloc = allocator
+	c.generic_mapped_memo.alloc = allocator
+	c.outer_params_cache.alloc = allocator
 	_alias_inst_cache_init(&c.alias_inst_cache, allocator)
 	_variance_cache_init(&c.variance_cache, allocator)
 
@@ -440,6 +522,17 @@ checker_destroy :: proc(c: ^Checker) {
 	}
 	_variance_cache_destroy(&c.variance_cache)
 	_alias_inst_cache_destroy(&c.alias_inst_cache)
+	_steady_pair_map_destroy(&c.outer_params_cache)
+	_steady_pair_map_destroy(&c.generic_mapped_memo)
+	_steady_pair_map_destroy(&c.template_literal_results)
+	_steady_pair_map_destroy(&c.indexed_access_union_memo)
+	_steady_type_map_destroy(&c.index_type_memo)
+	_sig_inst_cache_destroy(&c.sig_inst_cache)
+	_canonical_inst_cache_destroy(&c.mapped_inst_cache)
+	_canonical_inst_cache_destroy(&c.cond_inst_cache)
+	if c.inst_front_cache != nil {
+		delete(c.inst_front_cache, c.heap_alloc)
+	}
 	_inst_memo_destroy(&c.inst_memo)
 	_infer_memo_destroy(&c.infer_memo)
 	_flow_memo_destroy(&c.flow_memo)

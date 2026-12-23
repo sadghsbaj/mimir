@@ -5537,51 +5537,14 @@ _is_es_private_brand_inherited :: proc(c: ^Checker, source: ct.Type_Id, tp: ct.P
 }
 
 // Fast structural equality check for two mappers (avoids re-expanding identical recursive
-// conditional/mapped instantiations that were created with distinct equivalent Mapper_Ids).
+// Compare two Type_Mappers for structural equality.
+// Because Type_Store value-interns all Type_Mappers (and their Type_List_Id arrays),
+// structural equality is O(1) Mapper_Id identity!
 @(private = "file", require_results)
-_mappers_structurally_equal :: proc(
-	c: ^Checker,
+_mappers_structurally_equal :: #force_inline proc "contextless" (
+	_c: ^Checker,
 	m1, m2: ct.Mapper_Id,
-	depth: int,
+	_depth: int,
 ) -> bool {
-	if m1 == m2 {
-		return true
-	}
-	if m1 == ct.MAPPER_ID_NONE || m2 == ct.MAPPER_ID_NONE || depth >= 16 {
-		return false
-	}
-	p1 := ct.store_mapper(&c.store, m1)
-	p2 := ct.store_mapper(&c.store, m2)
-	if p1 == nil || p2 == nil {
-		return false
-	}
-	switch a in p1^ {
-	case ct.Mapper_Simple:
-		if b, ok := p2^.(ct.Mapper_Simple); ok {
-			return a.source == b.source && a.target == b.target
-		}
-	case ct.Mapper_Array:
-		if b, ok := p2^.(ct.Mapper_Array); ok {
-			if len(a.sources) != len(b.sources) || len(a.targets) != len(b.targets) {
-				return false
-			}
-			for i in 0 ..< len(a.sources) {
-				if a.sources[i] != b.sources[i] || a.targets[i] != b.targets[i] {
-					return false
-				}
-			}
-			return true
-		}
-	case ct.Mapper_Merged:
-		if b, ok := p2^.(ct.Mapper_Merged); ok {
-			return _mappers_structurally_equal(c, a.m1, b.m1, depth + 1) &&
-				_mappers_structurally_equal(c, a.m2, b.m2, depth + 1)
-		}
-	case ct.Mapper_Composite:
-		if b, ok := p2^.(ct.Mapper_Composite); ok {
-			return _mappers_structurally_equal(c, a.m1, b.m1, depth + 1) &&
-				_mappers_structurally_equal(c, a.m2, b.m2, depth + 1)
-		}
-	}
-	return false
+	return m1 == m2
 }

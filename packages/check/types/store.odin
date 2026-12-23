@@ -16,7 +16,13 @@ INTERN_INIT_CAP :: u32(32)
 INTERN_MAX_CAP :: u32(1) << 28
 
 @(private = "file")
-UNION2_INIT_CAP :: u32(64)
+UNION_FRONT_CACHE_SIZE :: 1024
+
+@(private = "file")
+UNION_FRONT_CACHE_MASK :: UNION_FRONT_CACHE_SIZE - 1
+
+@(private = "file")
+TYPE_LIST_INIT_CAP :: u32(32)
 
 @(private = "file")
 PROP_SMALL_CAP :: 8
@@ -50,18 +56,55 @@ Intern_Table :: struct {
 	mask:    u32,
 }
 
-// Fast 2-element union cache entry (ordered a <= b) for hot `T | undefined` / `T | null` paths.
-Union2_Entry :: struct {
-	a:      Type_Id,
-	b:      Type_Id,
-	result: Type_Id,
+// Lazily allocated 16 KiB direct-mapped front-cache entry for hot 2- and 3-element unions
+// (`T | undefined`, `T | null`, literal pairs/triples). Ordered t0 <= t1 (<= t2); t2 == TYPE_NONE for pairs.
+Union_Front_Entry :: struct {
+	t0:     Type_Id,
+	t1:     Type_Id,
+	t2:     Type_Id,
+	result: Type_Id, // TYPE_NONE == empty slot
 }
-#assert(size_of(Union2_Entry) == 12 && align_of(Union2_Entry) == 4)
+#assert(size_of(Union_Front_Entry) == 16 && align_of(Union_Front_Entry) == 4)
 
-Union2_Cache :: struct {
-	entries: []Union2_Entry,
+// Compact 4-byte keyless open-addressed interning table for Type_Reference `(target, type_args_list)`.
+Ref_Inst_Table :: struct {
+	buckets: []Type_Id, // TYPE_NONE == empty
 	count:   u32,
 	mask:    u32,
+}
+
+// Interned immutable []Type_Id pool:
+// - len <= 3: 16-byte packed inline fast-key table (zero slab indirection on hit).
+// - len >= 4: 8-byte hash table backed by flat `data` slab.
+Type_List_Meta :: struct {
+	offset: u32,
+	len:    u32,
+}
+#assert(size_of(Type_List_Meta) == 8 && align_of(Type_List_Meta) == 4)
+
+Type_List_Short_Entry :: struct {
+	t0:            Type_Id,
+	t1:            Type_Id,
+	t2:            Type_Id,
+	packed_len_id: u32, // 0 == empty; top 2 bits = len (1..3), low 30 bits = Type_List_Id
+}
+#assert(size_of(Type_List_Short_Entry) == 16 && align_of(Type_List_Short_Entry) == 4)
+
+Type_List_Long_Bucket :: struct {
+	hash: u32,
+	id:   Type_List_Id, // TYPE_LIST_NONE == empty
+}
+#assert(size_of(Type_List_Long_Bucket) == 8 && align_of(Type_List_Long_Bucket) == 4)
+
+Type_List_Pool :: struct {
+	data:        [dynamic]Type_Id,
+	meta:        [dynamic]Type_List_Meta,
+	short_table: []Type_List_Short_Entry,
+	short_count: u32,
+	short_mask:  u32,
+	long_table:  []Type_List_Long_Bucket,
+	long_count:  u32,
+	long_mask:   u32,
 }
 
 // Optional sparse Symbol_Id -> str.Atom table so printer & diagnostics can display
@@ -105,18 +148,22 @@ Type_Store :: struct {
 	// Call/construct signatures (index 0 reserved as SIG_ID_NONE).
 	signatures: [dynamic]Signature,
 
-	// Composable substitution mappers (index 0 reserved as MAPPER_ID_NONE).
-	mappers: [dynamic]Type_Mapper,
+	// Composable value-interned substitution mappers (index 0 reserved as MAPPER_ID_NONE).
+	mappers:       [dynamic]Type_Mapper,
+	mapper_intern: Mapper_Intern_Table,
+
+	// Interned immutable []Type_Id pool (index 0 reserved as TYPE_LIST_NONE).
+	type_lists: Type_List_Pool,
 
 	// Zero-Type_Info flat open-addressed interning tables.
 	str_lit_intern:        Intern_Table,
 	num_lit_intern:        Intern_Table,
 	bigint_lit_intern:     Intern_Table,
 	union_intern:          Intern_Table,
-	union2_cache:          Union2_Cache,
+	union_front_cache:     []Union_Front_Entry, // lazily allocated [1024] direct-mapped cache (16 KiB)
 	intersection_intern:   Intern_Table,
 	tuple_intern:          Intern_Table,
-	instantiation_intern:  Intern_Table,
+	ref_inst_cache:        Ref_Inst_Table,      // 4 B keyless open-addressed `(target, type_args_list)` cache
 	index_intern:          Intern_Table,
 	indexed_access_intern: Intern_Table,
 	template_lit_intern:   Intern_Table,
@@ -331,16 +378,6 @@ store_destroy :: proc(s: ^Type_Store) {
 				delete(sig.params, s.alloc)
 			}
 		}
-		for &m in s.mappers {
-			if arr, ok := m.(Mapper_Array); ok {
-				if arr.sources != nil {
-					delete(arr.sources, s.alloc)
-				}
-				if arr.targets != nil {
-					delete(arr.targets, s.alloc)
-				}
-			}
-		}
 		for owned in s.owned_strings {
 			delete(owned, s.alloc)
 		}
@@ -364,16 +401,21 @@ store_destroy :: proc(s: ^Type_Store) {
 		delete(s.signatures)
 		delete(s.mappers)
 
+		_mapper_intern_destroy(&s.mapper_intern, s.alloc)
+		_type_list_pool_destroy(&s.type_lists, s.alloc)
+
 		_intern_destroy(&s.str_lit_intern, s.alloc)
 		_intern_destroy(&s.num_lit_intern, s.alloc)
 		_intern_destroy(&s.bigint_lit_intern, s.alloc)
 		_intern_destroy(&s.union_intern, s.alloc)
-		if s.union2_cache.entries != nil {
-			delete(s.union2_cache.entries, s.alloc)
+		if s.union_front_cache != nil {
+			delete(s.union_front_cache, s.alloc)
 		}
 		_intern_destroy(&s.intersection_intern, s.alloc)
 		_intern_destroy(&s.tuple_intern, s.alloc)
-		_intern_destroy(&s.instantiation_intern, s.alloc)
+		if s.ref_inst_cache.buckets != nil {
+			delete(s.ref_inst_cache.buckets, s.alloc)
+		}
 		_intern_destroy(&s.index_intern, s.alloc)
 		_intern_destroy(&s.indexed_access_intern, s.alloc)
 		_intern_destroy(&s.template_lit_intern, s.alloc)
@@ -1048,27 +1090,31 @@ make_object_type :: proc(
 }
 
 // Create or reuse an interned generic type instantiation / reference `Target<Arg0, Arg1, ...>`.
+// Uses a 4-byte keyless open-addressed `ref_inst_cache` keyed by `(target, arg_list: Type_List_Id)`.
 @(require_results)
 make_type_reference :: proc(
 	s: ^Type_Store,
 	target: Type_Id,
 	type_args: []Type_Id = nil,
 ) -> (Type_Id, mem.Allocator_Error) {
-	h := _hash_instantiation(target, type_args)
-	if len(s.instantiation_intern.buckets) > 0 {
-		buckets := raw_data(s.instantiation_intern.buckets)
-		mask := s.instantiation_intern.mask
+	args_list, list_err := intern_type_list(s, type_args)
+	if list_err != nil {
+		return TYPE_NONE, list_err
+	}
+
+	h := _hash_u32_pair(u32(target), u32(args_list))
+	if len(s.ref_inst_cache.buckets) > 0 {
+		buckets := raw_data(s.ref_inst_cache.buckets)
+		mask := s.ref_inst_cache.mask
 		slot := h & mask
 		for {
-			b := buckets[slot]
-			if b.id == TYPE_NONE {
+			bid := buckets[slot]
+			if bid == TYPE_NONE {
 				break
 			}
-			if b.hash == h {
-				obj := &s.objects[s.headers[b.id].payload_idx]
-				if obj.target == target && _type_slices_eq(obj.type_args, type_args) {
-					return b.id, nil
-				}
+			obj := &s.objects[s.headers[bid].payload_idx]
+			if obj.target == target && obj.type_args_list == args_list {
+				return bid, nil
 			}
 			slot = (slot + 1) & mask
 		}
@@ -1100,9 +1146,10 @@ make_type_reference :: proc(
 	payload_idx := u32(len(s.objects))
 	id := Type_Id(len(s.headers))
 	_, o_err := append(&s.objects, Object_Type_Data{
-		name      = target_name,
-		target    = target,
-		type_args = args_copy,
+		name           = target_name,
+		target         = target,
+		type_args      = args_copy,
+		type_args_list = args_list,
 	})
 	if o_err != nil {
 		if args_copy != nil {
@@ -1120,7 +1167,7 @@ make_type_reference :: proc(
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.instantiation_intern, h, id, s.alloc); i_err != nil {
+	if i_err := _ref_inst_put(s, h, id); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -1565,6 +1612,9 @@ make_conditional_type :: proc(
 
 	payload_idx := u32(len(s.conditionals))
 	id := Type_Id(len(s.headers))
+	if copy_data.origin == TYPE_NONE {
+		copy_data.origin = id
+	}
 	_, err := append(&s.conditionals, copy_data)
 	if err != nil {
 		if copy_data.infer_params != nil {
@@ -1587,7 +1637,11 @@ make_conditional_type :: proc(
 make_mapped_type :: proc(s: ^Type_Store, data: Mapped_Data) -> (Type_Id, mem.Allocator_Error) {
 	payload_idx := u32(len(s.mapped_types))
 	id := Type_Id(len(s.headers))
-	_, err := append(&s.mapped_types, data)
+	copy_data := data
+	if copy_data.origin == TYPE_NONE {
+		copy_data.origin = id
+	}
+	_, err := append(&s.mapped_types, copy_data)
 	if err != nil {
 		return TYPE_NONE, err
 	}
@@ -1802,19 +1856,48 @@ make_union :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.Allocator_
 		return types[0], nil
 	}
 
-	// Fast 2-element cache path (hits `T | undefined`, `T | null`, etc. in O(1)).
-	is_pair := len(types) == 2
-	pair_a, pair_b: Type_Id
-	if is_pair {
-		pair_a, pair_b = types[0], types[1]
-		if pair_a == pair_b {
-			return pair_a, nil
+	// Fast direct-mapped front-cache for 2- and 3-element unions (`T | undefined`, `T | null`, literal pairs/triples).
+	can_front_cache := false
+	fc_a, fc_b, fc_c: Type_Id
+	fc_slot: u32
+	if len(types) == 2 {
+		fc_a, fc_b = types[0], types[1]
+		if fc_a == fc_b {
+			return fc_a, nil
 		}
-		if pair_a > pair_b {
-			pair_a, pair_b = pair_b, pair_a
+		if fc_a != TYPE_NONE && fc_b != TYPE_NONE {
+			if fc_a > fc_b {
+				fc_a, fc_b = fc_b, fc_a
+			}
+			can_front_cache = true
+			fc_slot = _hash_u32_pair(u32(fc_a), u32(fc_b)) & UNION_FRONT_CACHE_MASK
+			if s.union_front_cache != nil {
+				fe := s.union_front_cache[fc_slot]
+				if fe.result != TYPE_NONE && fe.t2 == TYPE_NONE && fe.t0 == fc_a && fe.t1 == fc_b {
+					return fe.result, nil
+				}
+			}
 		}
-		if cached, ok := _union2_get(&s.union2_cache, pair_a, pair_b); ok {
-			return cached, nil
+	} else if len(types) == 3 {
+		fc_a, fc_b, fc_c = types[0], types[1], types[2]
+		if fc_a != TYPE_NONE && fc_b != TYPE_NONE && fc_c != TYPE_NONE {
+			if fc_a > fc_b {
+				fc_a, fc_b = fc_b, fc_a
+			}
+			if fc_b > fc_c {
+				fc_b, fc_c = fc_c, fc_b
+			}
+			if fc_a > fc_b {
+				fc_a, fc_b = fc_b, fc_a
+			}
+			can_front_cache = true
+			fc_slot = _hash_u32_triple(u32(fc_a), u32(fc_b), u32(fc_c)) & UNION_FRONT_CACHE_MASK
+			if s.union_front_cache != nil {
+				fe := s.union_front_cache[fc_slot]
+				if fe.result != TYPE_NONE && fe.t0 == fc_a && fe.t1 == fc_b && fe.t2 == fc_c {
+					return fe.result, nil
+				}
+			}
 		}
 	}
 
@@ -1955,9 +2038,20 @@ make_union :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.Allocator_
 		}
 	}
 
-	if is_pair {
-		if err := _union2_put(&s.union2_cache, pair_a, pair_b, result, s.alloc); err != nil {
-			return TYPE_NONE, err
+	if can_front_cache && result != TYPE_NONE && result != TYPE_ERROR && !s.union_complexity_exceeded {
+		if s.union_front_cache == nil {
+			buf, fc_err := make([]Union_Front_Entry, UNION_FRONT_CACHE_SIZE, s.alloc)
+			if fc_err == nil {
+				s.union_front_cache = buf
+			}
+		}
+		if s.union_front_cache != nil {
+			s.union_front_cache[fc_slot] = Union_Front_Entry{
+				t0     = fc_a,
+				t1     = fc_b,
+				t2     = fc_c,
+				result = result,
+			}
 		}
 	}
 	return result, nil
@@ -3355,94 +3449,333 @@ _intern_grow :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
-_union2_get :: proc "contextless" (c: ^Union2_Cache, a, b: Type_Id) -> (Type_Id, bool) {
-	if len(c.entries) == 0 {
-		return TYPE_NONE, false
+// ============================================================================
+// Interned Immutable Type_List Pool (`Type_List_Id` <-> `[]Type_Id`)
+// ============================================================================
+
+@(require_results)
+store_type_list :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_List_Id) -> []Type_Id {
+	if s == nil || id == TYPE_LIST_NONE || int(id) >= len(s.type_lists.meta) {
+		return nil
 	}
-	entries := raw_data(c.entries)
-	mask := c.mask
-	slot := _hash_u32_pair(u32(a), u32(b)) & mask
-	for {
-		e := entries[slot]
-		if e.result == TYPE_NONE {
-			return TYPE_NONE, false
-		}
-		if e.a == a && e.b == b {
-			return e.result, true
-		}
-		slot = (slot + 1) & mask
+	m := s.type_lists.meta[id]
+	return s.type_lists.data[m.offset : m.offset + m.len]
+}
+
+@(require_results)
+intern_type_list :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_List_Id, mem.Allocator_Error) {
+	n := len(items)
+	if n == 0 {
+		return TYPE_LIST_NONE, nil
 	}
+	pool := &s.type_lists
+
+	// Fast path for len <= 3 (packed 16-byte inline key, zero slab indirection on hit).
+	if n <= 3 {
+		t0 := items[0]
+		t1 := items[1] if n >= 2 else TYPE_NONE
+		t2 := items[2] if n >= 3 else TYPE_NONE
+		h := _hash_short_type_list(u32(n), t0, t1, t2)
+		if len(pool.short_table) > 0 {
+			entries := raw_data(pool.short_table)
+			mask := pool.short_mask
+			slot := h & mask
+			for {
+				e := entries[slot]
+				if e.packed_len_id == 0 {
+					break
+				}
+				if (e.packed_len_id >> 30) == u32(n) && e.t0 == t0 && e.t1 == t1 && e.t2 == t2 {
+					return Type_List_Id(e.packed_len_id & 0x3FFF_FFFF), nil
+				}
+				slot = (slot + 1) & mask
+			}
+		}
+
+		id, a_err := _type_list_append_slab(pool, items, s.alloc)
+		if a_err != nil {
+			return TYPE_LIST_NONE, a_err
+		}
+		if p_err := _type_list_short_put(pool, h, u32(n), t0, t1, t2, id, s.alloc); p_err != nil {
+			return TYPE_LIST_NONE, p_err
+		}
+		return id, nil
+	}
+
+	// Long path for len >= 4 (8-byte hash bucket + flat slab comparison).
+	h := _hash_type_slice(items)
+	if len(pool.long_table) > 0 {
+		buckets := raw_data(pool.long_table)
+		mask := pool.long_mask
+		slot := h & mask
+		for {
+			b := buckets[slot]
+			if b.id == TYPE_LIST_NONE {
+				break
+			}
+			if b.hash == h {
+				existing := store_type_list(s, b.id)
+				if _type_slices_eq(existing, items) {
+					return b.id, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+
+	id, a_err := _type_list_append_slab(pool, items, s.alloc)
+	if a_err != nil {
+		return TYPE_LIST_NONE, a_err
+	}
+	if p_err := _type_list_long_put(pool, h, id, s.alloc); p_err != nil {
+		return TYPE_LIST_NONE, p_err
+	}
+	return id, nil
+}
+
+@(private = "file")
+_type_list_pool_destroy :: proc(pool: ^Type_List_Pool, alloc: mem.Allocator) {
+	if pool == nil {
+		return
+	}
+	if pool.data.allocator.procedure != nil {
+		delete(pool.data)
+	}
+	if pool.meta.allocator.procedure != nil {
+		delete(pool.meta)
+	}
+	if pool.short_table != nil {
+		delete(pool.short_table, alloc)
+	}
+	if pool.long_table != nil {
+		delete(pool.long_table, alloc)
+	}
+	pool^ = {}
 }
 
 @(private = "file", require_results)
-_union2_put :: proc(
-	c: ^Union2_Cache,
-	a, b, result: Type_Id,
+_hash_short_type_list :: #force_inline proc "contextless" (n: u32, t0, t1, t2: Type_Id) -> u32 {
+	h := _hash_u32_triple(u32(t0), u32(t1), u32(t2))
+	return _hash_u32(h ~ (n * FIB_HASH_32))
+}
+
+@(private = "file", require_results)
+_type_list_append_slab :: proc(
+	pool: ^Type_List_Pool,
+	items: []Type_Id,
+	alloc: mem.Allocator,
+) -> (Type_List_Id, mem.Allocator_Error) {
+	if len(pool.meta) == 0 {
+		m_arr, m_err := make([dynamic]Type_List_Meta, 1, 32, alloc)
+		if m_err != nil {
+			return TYPE_LIST_NONE, m_err
+		}
+		pool.meta = m_arr
+		d_arr, d_err := make([dynamic]Type_Id, 0, 64, alloc)
+		if d_err != nil {
+			return TYPE_LIST_NONE, d_err
+		}
+		pool.data = d_arr
+	}
+	offset := u32(len(pool.data))
+	_, d_err := append(&pool.data, ..items)
+	if d_err != nil {
+		return TYPE_LIST_NONE, d_err
+	}
+	id := Type_List_Id(len(pool.meta))
+	_, m_err := append(&pool.meta, Type_List_Meta{offset = offset, len = u32(len(items))})
+	if m_err != nil {
+		return TYPE_LIST_NONE, m_err
+	}
+	return id, nil
+}
+
+@(private = "file", require_results)
+_type_list_short_put :: proc(
+	pool: ^Type_List_Pool,
+	h: u32,
+	n: u32,
+	t0, t1, t2: Type_Id,
+	id: Type_List_Id,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
-	if result == TYPE_NONE {
-		return nil
-	}
-	if len(c.entries) == 0 {
-		if err := _union2_grow(c, UNION2_INIT_CAP, alloc); err != nil {
+	if len(pool.short_table) == 0 {
+		if err := _type_list_short_grow(pool, TYPE_LIST_INIT_CAP, alloc); err != nil {
 			return err
 		}
-	} else if (u64(c.count) + 1) * 10 > u64(len(c.entries)) * 7 {
-		new_cap := u32(len(c.entries)) << 1
+	} else if (u64(pool.short_count) + 1) * 10 > u64(len(pool.short_table)) * 7 {
+		new_cap := u32(len(pool.short_table)) << 1
 		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
 			return .Out_Of_Memory
 		}
-		if err := _union2_grow(c, new_cap, alloc); err != nil {
+		if err := _type_list_short_grow(pool, new_cap, alloc); err != nil {
 			return err
 		}
 	}
-
-	entries := raw_data(c.entries)
-	mask := c.mask
-	slot := _hash_u32_pair(u32(a), u32(b)) & mask
-	for {
-		e := &entries[slot]
-		if e.result == TYPE_NONE {
-			e^ = Union2_Entry{a = a, b = b, result = result}
-			c.count += 1
-			return nil
-		}
-		if e.a == a && e.b == b {
-			e.result = result
-			return nil
-		}
+	entries := raw_data(pool.short_table)
+	mask := pool.short_mask
+	slot := h & mask
+	for entries[slot].packed_len_id != 0 {
 		slot = (slot + 1) & mask
 	}
+	entries[slot] = Type_List_Short_Entry{
+		t0            = t0,
+		t1            = t1,
+		t2            = t2,
+		packed_len_id = (n << 30) | (u32(id) & 0x3FFF_FFFF),
+	}
+	pool.short_count += 1
+	return nil
 }
 
 @(private = "file", require_results)
-_union2_grow :: proc(
-	c: ^Union2_Cache,
+_type_list_short_grow :: proc(
+	pool: ^Type_List_Pool,
 	new_cap: u32,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
-	new_entries, err := make([]Union2_Entry, int(new_cap), alloc)
+	new_entries, err := make([]Type_List_Short_Entry, int(new_cap), alloc)
 	if err != nil {
 		return err
 	}
 	new_mask := new_cap - 1
 	ne := raw_data(new_entries)
-	for e in c.entries {
-		if e.result == TYPE_NONE {
+	for e in pool.short_table {
+		if e.packed_len_id == 0 {
 			continue
 		}
-		slot := _hash_u32_pair(u32(e.a), u32(e.b)) & new_mask
-		for ne[slot].result != TYPE_NONE {
+		n := e.packed_len_id >> 30
+		slot := _hash_short_type_list(n, e.t0, e.t1, e.t2) & new_mask
+		for ne[slot].packed_len_id != 0 {
 			slot = (slot + 1) & new_mask
 		}
 		ne[slot] = e
 	}
-	if c.entries != nil {
-		delete(c.entries, alloc)
+	if pool.short_table != nil {
+		delete(pool.short_table, alloc)
 	}
-	c.entries = new_entries
-	c.mask = new_mask
+	pool.short_table = new_entries
+	pool.short_mask = new_mask
+	return nil
+}
+
+@(private = "file", require_results)
+_type_list_long_put :: proc(
+	pool: ^Type_List_Pool,
+	h: u32,
+	id: Type_List_Id,
+	alloc: mem.Allocator,
+) -> mem.Allocator_Error {
+	if len(pool.long_table) == 0 {
+		if err := _type_list_long_grow(pool, TYPE_LIST_INIT_CAP, alloc); err != nil {
+			return err
+		}
+	} else if (u64(pool.long_count) + 1) * 10 > u64(len(pool.long_table)) * 7 {
+		new_cap := u32(len(pool.long_table)) << 1
+		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
+			return .Out_Of_Memory
+		}
+		if err := _type_list_long_grow(pool, new_cap, alloc); err != nil {
+			return err
+		}
+	}
+	buckets := raw_data(pool.long_table)
+	mask := pool.long_mask
+	slot := h & mask
+	for buckets[slot].id != TYPE_LIST_NONE {
+		slot = (slot + 1) & mask
+	}
+	buckets[slot] = Type_List_Long_Bucket{hash = h, id = id}
+	pool.long_count += 1
+	return nil
+}
+
+@(private = "file", require_results)
+_type_list_long_grow :: proc(
+	pool: ^Type_List_Pool,
+	new_cap: u32,
+	alloc: mem.Allocator,
+) -> mem.Allocator_Error {
+	new_buckets, err := make([]Type_List_Long_Bucket, int(new_cap), alloc)
+	if err != nil {
+		return err
+	}
+	new_mask := new_cap - 1
+	nb := raw_data(new_buckets)
+	for b in pool.long_table {
+		if b.id == TYPE_LIST_NONE {
+			continue
+		}
+		slot := b.hash & new_mask
+		for nb[slot].id != TYPE_LIST_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		nb[slot] = b
+	}
+	if pool.long_table != nil {
+		delete(pool.long_table, alloc)
+	}
+	pool.long_table = new_buckets
+	pool.long_mask = new_mask
+	return nil
+}
+
+// ============================================================================
+// 4-Byte Keyless Open-Addressed Type_Reference Intern Table
+// ============================================================================
+
+@(private = "file", require_results)
+_ref_inst_put :: proc(s: ^Type_Store, h: u32, id: Type_Id) -> mem.Allocator_Error {
+	tbl := &s.ref_inst_cache
+	if len(tbl.buckets) == 0 {
+		if err := _ref_inst_grow(s, INTERN_INIT_CAP); err != nil {
+			return err
+		}
+	} else if (u64(tbl.count) + 1) * 10 > u64(len(tbl.buckets)) * 7 {
+		new_cap := u32(len(tbl.buckets)) << 1
+		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
+			return .Out_Of_Memory
+		}
+		if err := _ref_inst_grow(s, new_cap); err != nil {
+			return err
+		}
+	}
+	buckets := raw_data(tbl.buckets)
+	mask := tbl.mask
+	slot := h & mask
+	for buckets[slot] != TYPE_NONE {
+		slot = (slot + 1) & mask
+	}
+	buckets[slot] = id
+	tbl.count += 1
+	return nil
+}
+
+@(private = "file", require_results)
+_ref_inst_grow :: proc(s: ^Type_Store, new_cap: u32) -> mem.Allocator_Error {
+	tbl := &s.ref_inst_cache
+	new_buckets, err := make([]Type_Id, int(new_cap), s.alloc)
+	if err != nil {
+		return err
+	}
+	new_mask := new_cap - 1
+	nb := raw_data(new_buckets)
+	for bid in tbl.buckets {
+		if bid == TYPE_NONE {
+			continue
+		}
+		obj := &s.objects[s.headers[bid].payload_idx]
+		slot := _hash_u32_pair(u32(obj.target), u32(obj.type_args_list)) & new_mask
+		for nb[slot] != TYPE_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		nb[slot] = bid
+	}
+	if tbl.buckets != nil {
+		delete(tbl.buckets, s.alloc)
+	}
+	tbl.buckets = new_buckets
+	tbl.mask = new_mask
 	return nil
 }
 
@@ -3476,7 +3809,7 @@ _symbol_name_grow :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _hash_u32 :: #force_inline proc "contextless" (x: u32) -> u32 {
 	h := x
 	h ~= h >> 16
@@ -3487,35 +3820,24 @@ _hash_u32 :: #force_inline proc "contextless" (x: u32) -> u32 {
 	return h
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _hash_u32_pair :: #force_inline proc "contextless" (a, b: u32) -> u32 {
 	h := _hash_u32(a)
 	h = _hash_u32(h ~ (b * FIB_HASH_32))
 	return h
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _hash_u32_triple :: #force_inline proc "contextless" (a, b, c: u32) -> u32 {
 	h := _hash_u32_pair(a, b)
 	return _hash_u32(h ~ (c * FIB_HASH_32))
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _hash_type_slice :: proc "contextless" (ts: []Type_Id) -> u32 {
 	h := u32(2166136261)
 	for t in ts {
 		h ~= u32(t)
-		h *= 16777619
-	}
-	return _hash_u32(h)
-}
-
-@(private = "file", require_results)
-_hash_instantiation :: proc "contextless" (target: Type_Id, args: []Type_Id) -> u32 {
-	h := u32(2166136261) ~ u32(target)
-	h *= 16777619
-	for a in args {
-		h ~= u32(a)
 		h *= 16777619
 	}
 	return _hash_u32(h)
