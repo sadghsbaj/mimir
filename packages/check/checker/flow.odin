@@ -45,6 +45,12 @@ Flow_Target :: struct {
 	valid:            bool,
 }
 
+// A valid target with `!is_this && !is_destr_pattern && base_sym == SYMBOL_ID_NONE` represents `super`.
+@(private = "file", require_results)
+_flow_target_is_super :: #force_inline proc "contextless" (t: Flow_Target) -> bool {
+	return t.valid && !t.is_this && !t.is_destr_pattern && t.base_sym == binder.SYMBOL_ID_NONE
+}
+
 Flow_Result :: struct {
 	type_id:    ct.Type_Id,
 	incomplete: bool,
@@ -506,7 +512,8 @@ _flow_walk_base_hash :: proc "contextless" (
 	flags_bits := u64(target.prop_len) |
 		(u64(1 if target.is_this else 0) << 8) |
 		(u64(1 if target.is_destr_pattern else 0) << 9) |
-		(u64(1 if is_evolving else 0) << 10)
+		(u64(1 if is_evolving else 0) << 10) |
+		(u64(1 if _flow_target_is_super(target) else 0) << 11)
 	c := (u64(target.destr_pattern) << 32) | flags_bits
 
 	h1 = _mix64(a ~ 0x9E3779B97F4A7C15) ~ _mix64(b ~ 0x517CC1B727220A95) ~ _mix64(c)
@@ -632,6 +639,7 @@ get_flow_type_of_reference :: proc(
 	// Definite assignment check on uninitialized local variables before reading.
 	if check_da && c.diags != nil && c.flow_state.eval_depth == 0 {
 		_check_definite_assignment(c, file_id, f, node_id, flow_id, canon_sym, declared_t)
+		_check_static_block_tdz(c, file_id, f, node_id, canon_sym)
 	}
 
 	// Evolving `any[]` arrays (`const arr = []; arr.push(1); arr.push("x");`):
@@ -1763,7 +1771,7 @@ _get_type_at_flow_assignment :: proc(
 		if decl_sym != binder.SYMBOL_ID_NONE {
 			decl_sym = binder.get_canonical_symbol(c.pb, decl_sym)
 		}
-		if !w.target.is_this && w.target.base_sym == decl_sym {
+		if !w.target.is_this && !_flow_target_is_super(w.target) && w.target.base_sym == decl_sym {
 			if w.is_evolving {
 				return Flow_Result{type_id = _evolving_array_init_elem_type(c, w.file_id, n.init)}, true
 			}
@@ -1793,7 +1801,7 @@ _get_type_at_flow_assignment :: proc(
 		if bi_sym != binder.SYMBOL_ID_NONE {
 			bi_sym = binder.get_canonical_symbol(c.pb, bi_sym)
 		}
-		if !w.target.is_this && (w.target.base_sym == bi_sym || _flow_target_uses_prop_sym(w.target, bi_sym)) {
+		if !w.target.is_this && !_flow_target_is_super(w.target) && (w.target.base_sym == bi_sym || _flow_target_uses_prop_sym(w.target, bi_sym)) {
 			return Flow_Result{type_id = w.declared_type}, true
 		}
 		return {}, false
@@ -1811,7 +1819,7 @@ _get_type_at_flow_assignment :: proc(
 			return Flow_Result{type_id = ct.widen_literal_type(&c.store, ant.type_id), incomplete = ant.incomplete}, true
 		}
 		if _flow_target_is_prefix(upd_target, w.target) ||
-			(upd_target.prop_len == 0 && !upd_target.is_this && _flow_target_uses_prop_sym(w.target, upd_target.base_sym)) {
+			(upd_target.prop_len == 0 && !upd_target.is_this && !_flow_target_is_super(upd_target) && _flow_target_uses_prop_sym(w.target, upd_target.base_sym)) {
 			return Flow_Result{type_id = w.declared_type}, true
 		}
 		return {}, false
@@ -1884,7 +1892,7 @@ _get_type_at_flow_assignment :: proc(
 	// Reassignment of a prefix object (e.g. `obj = newObj`) or dynamic index key (`k = other`)
 	// invalidates narrowing of `obj.prop` / `obj[k]`.
 	if _flow_target_is_prefix(lhs_target, w.target) ||
-		(lhs_target.prop_len == 0 && !lhs_target.is_this && _flow_target_uses_prop_sym(w.target, lhs_target.base_sym)) {
+		(lhs_target.prop_len == 0 && !lhs_target.is_this && !_flow_target_is_super(lhs_target) && _flow_target_uses_prop_sym(w.target, lhs_target.base_sym)) {
 		return Flow_Result{type_id = w.declared_type}, true
 	}
 
@@ -1970,6 +1978,11 @@ _get_assignment_reduced_type :: proc(
 	reduced, _ := ct.make_union(&c.store, kept_slice)
 	// Only narrow if the assigned type is actually assignable to the reduced union (avoids bad narrowing on type errors).
 	if is_type_assignable_to(c, assigned_t, reduced) {
+		if declared_t == ct.TYPE_BOOLEAN && (reduced == ct.TYPE_TRUE || reduced == ct.TYPE_FALSE) {
+			if fresh_b, ferr := ct.make_fresh_literal(&c.store, reduced); ferr == nil {
+				return fresh_b
+			}
+		}
 		return reduced
 	}
 	return declared_t
@@ -2523,6 +2536,9 @@ _narrow_type_by_typeof_name :: proc(
 			return t
 		}
 		obj_part := _narrow_by_type_facts_and_implied(c, t, ct.TYPE_NON_PRIMITIVE_OBJECT, {.Typeof_EQ_Object})
+		if !c.opts.strict_null_checks {
+			return obj_part
+		}
 		null_part := _narrow_by_type_facts_and_implied(c, t, ct.TYPE_NULL, {.EQ_Null})
 		res, _ := ct.make_union2(&c.store, obj_part, null_part)
 		return res
@@ -2629,7 +2645,10 @@ _narrow_single_by_type_facts_and_implied :: proc(
 		return m
 	}
 	// If `implied_t` is a subtype of `m` (e.g. `m` is `{}` or `unknown` or a supertype).
-	if is_type_subtype_of(c, implied_t, m) {
+	// Under `!strictNullChecks`, `null`/`undefined` are subtypes of every type, so skip
+	// this fallback for nullish `implied_t` to avoid turning `typeof x === "object"` into `null`.
+	if ((implied_t != ct.TYPE_NULL && implied_t != ct.TYPE_UNDEFINED) || c.opts.strict_null_checks) &&
+		is_type_subtype_of(c, implied_t, m) {
 		return implied_t
 	}
 	if _has_type_facts(c, m, facts) {
@@ -3956,11 +3975,21 @@ _is_type_derived_or_subtype :: proc(
 			return false
 		}
 		sh := ct.store_header(&c.store, source)
+		if sh != nil && sh.kind == .Type_Parameter {
+			if con := get_type_param_constraint(c, source); con != ct.TYPE_NONE && con != source {
+				return _is_type_derived_or_subtype(c, con, target, true)
+			}
+		}
 		th := ct.store_header(&c.store, target)
-		if sh != nil && th != nil && sh.kind == .Object && th.kind == .Object &&
-			(.Class in sh.object_flags) && (.Class in th.object_flags) &&
-			sh.symbol != binder.SYMBOL_ID_NONE && th.symbol != binder.SYMBOL_ID_NONE {
-			return _is_class_derived_from(c, sh.symbol, th.symbol)
+		if sh != nil && th != nil && th.kind == .Object && (.Class in th.object_flags) && th.symbol != binder.SYMBOL_ID_NONE {
+			if sh.kind == .Object && (.Class in sh.object_flags) && sh.symbol != binder.SYMBOL_ID_NONE {
+				return _is_class_derived_from(c, sh.symbol, th.symbol)
+			}
+			// Nominal check for `instanceof Class`: an anonymous object literal type `{ x: string }`
+			// is NOT derived from `class E { x: string | undefined }` even if structurally assignable.
+			if sh.kind == .Object && (.Anonymous in sh.object_flags) && sh.symbol == binder.SYMBOL_ID_NONE {
+				return false
+			}
 		}
 		if _is_global_object_interface(c, target) && sh != nil &&
 			(sh.kind == .Object || sh.kind == .Tuple || (.Non_Primitive in sh.flags)) {
@@ -4923,6 +4952,9 @@ _check_definite_assignment :: proc(
 	}
 
 	if !is_symbol_definitely_assigned(c, file_id, flow_id, sym_id) && is_flow_reachable(c, file_id, flow_id) {
+		if _assigned_in_preceding_class_static_block(c, file_id, f, vd.id, ref_node_id, sym_id) {
+			return
+		}
 		span := ast.node_span(f.nodes[ref_node_id])
 		emit_diag(
 			c,
@@ -4933,6 +4965,143 @@ _check_definite_assignment :: proc(
 			type_string(c, declared_t),
 			atom_str(c, sym.name),
 			"variable is used before being assigned",
+		)
+	}
+}
+
+// Cold-path fallback for `let x: T; class C { static { x = val; } } use(x);`:
+// static blocks execute synchronously at class evaluation time.
+@(private = "file", require_results)
+_assigned_in_preceding_class_static_block :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	decl_node_id: syntax.Node_Id,
+	ref_node_id: syntax.Node_Id,
+	sym_id: binder.Symbol_Id,
+) -> bool {
+	if f == nil || f.program == nil {
+		return false
+	}
+	decl_span := ast.node_span(f.nodes[decl_node_id])
+	ref_span := ast.node_span(f.nodes[ref_node_id])
+	if ref_span.start <= decl_span.end {
+		return false
+	}
+	container := _enclosing_flow_container(f, ref_node_id)
+	stmts: []ast.Stmt
+	if container != syntax.NODE_ID_NONE && int(container) < len(f.nodes) {
+		#partial switch cn in f.nodes[container] {
+		case ^ast.Program:
+			if cn != nil {
+				stmts = cn.body
+			}
+		case ^ast.Function_Node:
+			if cn != nil && cn.body != nil {
+				stmts = cn.body.statements
+			}
+		case ^ast.Arrow_Function_Expr:
+			if cn != nil {
+				if fb, ok := cn.body.(^ast.Function_Body); ok && fb != nil {
+					stmts = fb.statements
+				}
+			}
+		}
+	}
+	for st in stmts {
+		st_span := ast.stmt_span(st)
+		if st_span.start < decl_span.start || st_span.end > ref_span.start {
+			continue
+		}
+		cls: ^ast.Class_Node
+		#partial switch s in st {
+		case ^ast.Class_Node:
+			cls = s
+		case ^ast.Export_Declaration:
+			if s != nil {
+				if cd, ok := s.declaration.(^ast.Class_Node); ok {
+					cls = cd
+				}
+			}
+		}
+		if cls == nil || cls.body == nil {
+			continue
+		}
+		for elem in cls.body.body {
+			sb, is_sb := elem.(^ast.Static_Block)
+			if !is_sb || sb == nil {
+				continue
+			}
+			for bst in sb.body {
+				es, is_es := bst.(^ast.Expr_Stmt)
+				if !is_es || es == nil {
+					continue
+				}
+				ae, is_ae := ast.expr_without_parens(es.expression).(^ast.Assignment_Expr)
+				if !is_ae || ae == nil || ae.op != .Assign {
+					continue
+				}
+				if le, ok := _assign_target_to_expr(ae.left); ok {
+					lt := _extract_flow_target(c, file_id, le)
+					if lt.valid && !lt.is_this && !_flow_target_is_super(lt) && lt.prop_len == 0 && lt.base_sym == sym_id {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// TS2448: Detect synchronous TDZ access inside a class `static { ... }` block to a
+// block-scoped `const`/`let` variable declared later in the same enclosing container.
+@(private = "file")
+_check_static_block_tdz :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	ref_node_id: syntax.Node_Id,
+	sym_id: binder.Symbol_Id,
+) {
+	if f == nil || f.is_declaration_file {
+		return
+	}
+	encl := _enclosing_flow_container(f, ref_node_id)
+	if encl == syntax.NODE_ID_NONE || int(encl) >= len(f.nodes) {
+		return
+	}
+	if _, is_sb := f.nodes[encl].(^ast.Static_Block); !is_sb {
+		return
+	}
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil || (.Block_Scoped_Variable not_in sym.flags) || (.Ambient in sym.flags) {
+		return
+	}
+	if sym.value_declaration.file != file_id || sym.value_declaration.node == syntax.NODE_ID_NONE ||
+		int(sym.value_declaration.node) >= len(f.nodes) {
+		return
+	}
+	vd, is_vd := f.nodes[sym.value_declaration.node].(^ast.Variable_Declarator)
+	if !is_vd || vd == nil {
+		return
+	}
+	// Static block executes synchronously inside the enclosing function/program of its class.
+	sb_outer := _enclosing_flow_container(f, encl)
+	vd_outer := _enclosing_flow_container(f, vd.id)
+	if sb_outer != vd_outer {
+		return
+	}
+	ref_span := ast.node_span(f.nodes[ref_node_id])
+	if ref_span.end <= vd.span.start {
+		emit_diag(
+			c,
+			file_id,
+			ref_span,
+			diag.DIAG_T_DEFINITE_ASSIGNMENT,
+			"used_before_declaration",
+			"declared variable",
+			atom_str(c, sym.name),
+			"block-scoped variable used before its declaration",
 		)
 	}
 }
@@ -5500,6 +5669,18 @@ _extract_flow_target_uncached :: proc(
 			return {}
 		}
 		return Flow_Target{is_this = true, valid = true}
+	case ^ast.Super_Expr:
+		if e == nil {
+			return {}
+		}
+		return Flow_Target{valid = true}
+	case ^ast.Assignment_Expr:
+		if e != nil && (e.op == .Assign || syntax.assignment_op_is_logical(e.op)) {
+			if le, ok := _assign_target_to_expr(e.left); ok {
+				return _extract_flow_target(c, file_id, le)
+			}
+		}
+		return {}
 	case ^ast.Static_Member_Expr:
 		if e == nil {
 			return {}
@@ -5573,6 +5754,11 @@ _is_const_or_unmutated_param_sym :: proc(
 	}
 	if .Const_Variable in sym.flags {
 		return true
+	}
+	if (.Block_Scoped_Variable in sym.flags) || (.Function_Scoped_Variable in sym.flags) {
+		if .Export_Value not_in sym.flags {
+			return !_is_symbol_mutated_in_file(c, file_id, canon)
+		}
 	}
 	is_param := false
 	if binder.symbol_has_decls(sym) {
@@ -5648,7 +5834,8 @@ _computed_index_atom :: proc(c: ^Checker, expr: ast.Expr) -> (str.Atom, bool) {
 
 @(private = "file", require_results)
 _flow_target_eq :: proc "contextless" (a, b: Flow_Target) -> bool {
-	if !a.valid || !b.valid || a.is_this != b.is_this || a.is_destr_pattern != b.is_destr_pattern ||
+	if !a.valid || !b.valid || a.is_this != b.is_this ||
+		a.is_destr_pattern != b.is_destr_pattern ||
 		a.destr_pattern != b.destr_pattern || a.base_sym != b.base_sym || a.prop_len != b.prop_len {
 		return false
 	}

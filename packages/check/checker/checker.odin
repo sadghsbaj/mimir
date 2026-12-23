@@ -283,7 +283,6 @@ Checker :: struct {
 	// Flat direct-indexed caches (allocated in c.arena).
 	node_types:         [][]ct.Type_Id, // [file_id][node_id] (lazily allocated per file)
 	file_nocheck_cache: []u8,           // [file_id]: 0 = unknown, 1 = check, 2 = @ts-nocheck
-	file_esm_cache:     []u8,           // [file_id]: 0 = unknown, 1 = CJS, 2 = ESM
 	symbol_types:       []ct.Type_Id,   // value-side type per Symbol_Id
 	declared_types:     []ct.Type_Id,   // type-side declared type per Symbol_Id
 	resolving_value:    []bool,
@@ -373,6 +372,7 @@ Checker :: struct {
 	in_constructor_of_class: binder.Symbol_Id,
 	cur_this_type:           ct.Type_Id,
 	in_non_arrow_fn:         bool,
+	in_class_field_init:     bool,
 	in_async:             bool,
 	in_generator:         bool,
 	in_const_context:     bool,
@@ -492,13 +492,6 @@ checker_init :: proc(
 			return nc_err
 		}
 		c.file_nocheck_cache = nc
-
-		ec, ec_err := make([]u8, file_count, a_alloc)
-		if ec_err != nil {
-			checker_destroy(c)
-			return ec_err
-		}
-		c.file_esm_cache = ec
 	}
 
 	sym_count := max(len(c.pb.symbols), 1)
