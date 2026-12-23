@@ -2718,6 +2718,11 @@ _infer_from_types :: proc(
 		state.hit_depth_limit = true
 		return
 	}
+	if _probe_budget_exceeded(c) {
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
+		state.hit_depth_limit = true
+		return
+	}
 	if source_in == ct.TYPE_NONE || target_in == ct.TYPE_NONE {
 		return
 	}
@@ -2835,10 +2840,12 @@ _infer_from_types :: proc(
 	if s_kind == .Union {
 		u := ct.store_union(&c.store, source)
 		if u != nil && len(u.types) > 0 {
-			m_copy, err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-			if err == nil {
-				defer delete(m_copy, c.heap_alloc)
-				copy(m_copy, u.types)
+			m_stack: [16]ct.Type_Id = ---
+			m_copy, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			if len(m_copy) == len(u.types) {
+				defer if m_heap {
+					delete(m_copy, c.heap_alloc)
+				}
 				for m in m_copy {
 					_infer_from_types(c, state, m, target)
 				}
@@ -2955,39 +2962,75 @@ _infer_to_union :: proc(
 		delete(sources, c.heap_alloc)
 	}
 
-	// Filter out exact/primitive-identical constituents (e.g. `undefined` in `T | undefined`).
-	rem_sources, rs_err := make([dynamic]ct.Type_Id, 0, len(sources), c.heap_alloc)
-	rem_targets, rt_err := make([dynamic]ct.Type_Id, 0, len(targets), c.heap_alloc)
-	if rs_err != nil || rt_err != nil {
-		delete(rem_sources)
-		delete(rem_targets)
+	// Partition `targets` ONCE before looping over `sources` so `_type_mentions_any_info`
+	// runs O(|T|) times instead of O(|S| * |T|) on large multi-member unions (e.g. Zod).
+	rem_targets_stack: [64]ct.Type_Id = ---
+	rem_targets_buf, rt_heap := _stack_or_heap_alloc(ct.Type_Id, rem_targets_stack[:], len(targets), c.heap_alloc)
+	if len(rem_targets_buf) != len(targets) {
 		return
 	}
-	defer {
-		delete(rem_sources)
-		delete(rem_targets)
+	defer if rt_heap {
+		delete(rem_targets_buf, c.heap_alloc)
 	}
 
-	for s in sources {
-		matched_exact := false
-		for t in targets {
-			if _find_inference_info(state.infos, t) == nil && !_type_mentions_any_info(c, t, state.infos, 0) {
+	non_infer_stack: [64]ct.Type_Id = ---
+	non_infer_buf, ni_heap := _stack_or_heap_alloc(ct.Type_Id, non_infer_stack[:], len(targets), c.heap_alloc)
+	if len(non_infer_buf) != len(targets) {
+		return
+	}
+	defer if ni_heap {
+		delete(non_infer_buf, c.heap_alloc)
+	}
+
+	rem_targets_n := 0
+	non_infer_n := 0
+	for t in targets {
+		if _find_inference_info(state.infos, t) != nil || _type_mentions_any_info(c, t, state.infos, 0) {
+			rem_targets_buf[rem_targets_n] = t
+			rem_targets_n += 1
+		} else {
+			non_infer_buf[non_infer_n] = t
+			non_infer_n += 1
+		}
+	}
+	rem_targets := rem_targets_buf[:rem_targets_n]
+	non_infer_targets := non_infer_buf[:non_infer_n]
+	if len(rem_targets) == 0 {
+		return
+	}
+
+	// Filter out exact/subtype constituents matching non-inferable targets (e.g. `undefined` in `T | undefined`).
+	rem_sources_stack: [64]ct.Type_Id = ---
+	rem_sources_buf: []ct.Type_Id
+	rem_sources: []ct.Type_Id
+	rs_heap := false
+	if len(non_infer_targets) == 0 {
+		rem_sources = sources
+	} else {
+		rem_sources_buf, rs_heap = _stack_or_heap_alloc(ct.Type_Id, rem_sources_stack[:], len(sources), c.heap_alloc)
+		if len(rem_sources_buf) != len(sources) {
+			return
+		}
+		rem_sources_n := 0
+		for s in sources {
+			matched_exact := false
+			for t in non_infer_targets {
 				if is_type_identical_to(c, s, t) || is_type_subtype_of(c, s, t) {
 					matched_exact = true
 					break
 				}
 			}
+			if !matched_exact {
+				rem_sources_buf[rem_sources_n] = s
+				rem_sources_n += 1
+			}
 		}
-		if !matched_exact {
-			_, _ = append(&rem_sources, s)
-		}
+		rem_sources = rem_sources_buf[:rem_sources_n]
 	}
-	for t in targets {
-		if _type_mentions_any_info(c, t, state.infos, 0) {
-			_, _ = append(&rem_targets, t)
-		}
+	defer if rs_heap {
+		delete(rem_sources_buf, c.heap_alloc)
 	}
-	if len(rem_sources) == 0 || len(rem_targets) == 0 {
+	if len(rem_sources) == 0 {
 		return
 	}
 
@@ -3863,21 +3906,39 @@ _infer_to_object :: proc(
 				s_args, s_heap := _stack_or_heap_copy(s_raw_args, s_stack[:], c.heap_alloc)
 				t_args, t_heap := _stack_or_heap_copy(t_type_args, t_stack[:], c.heap_alloc)
 				if len(s_args) == n && len(t_args) == n {
-					variances := get_type_param_variances(c, t_sym)
+					needed_mask: u64 = 0
 					for i in 0 ..< n {
-						save_c := state.contravariant
-						save_b := state.bivariant
-						if i < len(variances) {
-							base_v := variances[i] & VARIANCE_MASK_BASE
-							if base_v == {.Contravariant} {
-								state.contravariant = !state.contravariant
-							} else if base_v == {} {
-								state.bivariant = true
+						if could_contain_type_variables(c, t_args[i]) {
+							if i < 64 {
+								needed_mask |= (u64(1) << uint(i))
+							} else {
+								needed_mask = ~u64(0)
 							}
 						}
-						_infer_from_types(c, state, s_args[i], t_args[i])
-						state.contravariant = save_c
-						state.bivariant = save_b
+					}
+					if needed_mask != 0 {
+						variances := get_type_param_variances(c, t_sym, needed_mask)
+						for i in 0 ..< n {
+							if i < 64 && (needed_mask & (u64(1) << uint(i))) == 0 {
+								continue
+							}
+							save_c := state.contravariant
+							save_b := state.bivariant
+							if i < len(variances) {
+								vf := variances[i]
+								if (.Unmeasurable not_in vf) && (.Unreliable not_in vf) {
+									base_v := vf & VARIANCE_MASK_BASE
+									if base_v == {.Contravariant} {
+										state.contravariant = !state.contravariant
+									} else if base_v == {} {
+										state.bivariant = true
+									}
+								}
+							}
+							_infer_from_types(c, state, s_args[i], t_args[i])
+							state.contravariant = save_c
+							state.bivariant = save_b
+						}
 					}
 				}
 				if s_heap {
@@ -3987,30 +4048,53 @@ _infer_to_object :: proc(
 		}
 	}
 
-	ensure_object_members_resolved(c, target)
 	if !could_contain_type_variables(c, target) {
 		return
 	}
-	if source_kind == .Object {
-		ensure_object_members_resolved(c, source)
+	t_owner, t_lazy := _obj_shape_owner(c, target)
+	if !t_lazy && !could_contain_type_variables(c, target) {
+		return
 	}
-	tobj := ct.store_object(&c.store, target)
+	tobj := ct.store_object(&c.store, t_owner)
 	if tobj == nil {
 		return
 	}
 
+	s_owner := source
+	s_lazy := false
+	if source_kind == .Object {
+		s_owner, s_lazy = _obj_shape_owner(c, source)
+	}
+	t_ref_mapper := ct.MAPPER_ID_NONE
+	s_ref_mapper := ct.MAPPER_ID_NONE
+
 	// 2. Call signatures (`(x: S) => R1` vs `(x: T) => R2`, contravariant in parameters, covariant in return/predicate!).
 	t_call_n := len(ct.object_call_sigs(&c.store, tobj))
 	if t_call_n > 0 {
-		sbuf: _Sig_Buf
-		defer _sig_buf_destroy(&sbuf)
-		_collect_signatures_buf(c, source, false, &sbuf)
-		s_sigs := _sig_buf_slice(&sbuf)
-		if len(s_sigs) > 0 {
-			for i in 0 ..< t_call_n {
-				t_sig_id := ct.object_call_sigs(&c.store, ct.store_object(&c.store, target))[i]
-				s_idx := max(len(s_sigs) - t_call_n + i, 0)
-				_infer_from_signature(c, state, s_sigs[s_idx], t_sig_id)
+		if s_lazy {
+			s_call_n := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, s_owner)))
+			if s_call_n > 0 {
+				for i in 0 ..< t_call_n {
+					raw_t_sig := ct.object_call_sigs(&c.store, ct.store_object(&c.store, t_owner))[i]
+					t_sig_id := _instantiate_ref_sig(c, target, t_owner, raw_t_sig, false, &t_ref_mapper) if t_lazy else raw_t_sig
+					s_idx := max(s_call_n - t_call_n + i, 0)
+					raw_s_sig := ct.object_call_sigs(&c.store, ct.store_object(&c.store, s_owner))[s_idx]
+					s_sig_id := _instantiate_ref_sig(c, source, s_owner, raw_s_sig, false, &s_ref_mapper)
+					_infer_from_signature(c, state, s_sig_id, t_sig_id)
+				}
+			}
+		} else {
+			sbuf: _Sig_Buf
+			defer _sig_buf_destroy(&sbuf)
+			_collect_signatures_buf(c, source, false, &sbuf)
+			s_sigs := _sig_buf_slice(&sbuf)
+			if len(s_sigs) > 0 {
+				for i in 0 ..< t_call_n {
+					raw_t_sig := ct.object_call_sigs(&c.store, ct.store_object(&c.store, t_owner))[i]
+					t_sig_id := _instantiate_ref_sig(c, target, t_owner, raw_t_sig, false, &t_ref_mapper) if t_lazy else raw_t_sig
+					s_idx := max(len(s_sigs) - t_call_n + i, 0)
+					_infer_from_signature(c, state, s_sigs[s_idx], t_sig_id)
+				}
 			}
 		}
 	}
@@ -4020,56 +4104,142 @@ _infer_to_object :: proc(
 	// collect construct signatures from the outermost/first constructible constituent so
 	// `InstanceType<MixinCtor & BaseCtor>` preserves the outer mixin's added members
 	// rather than falling back to the innermost base class signature!
-	t_ctor_n := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target)))
+	t_ctor_n := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, t_owner)))
 	if t_ctor_n > 0 {
-		sbuf: _Sig_Buf
-		defer _sig_buf_destroy(&sbuf)
-		if source_kind == .Intersection {
-			_ = _collect_first_intersection_construct_sigs(c, source, &sbuf)
+		if s_lazy {
+			s_ctor_n := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, s_owner)))
+			if s_ctor_n > 0 {
+				for i in 0 ..< t_ctor_n {
+					raw_t_sig := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, t_owner))[i]
+					t_sig_id := _instantiate_ref_sig(c, target, t_owner, raw_t_sig, true, &t_ref_mapper) if t_lazy else raw_t_sig
+					s_idx := max(s_ctor_n - t_ctor_n + i, 0)
+					raw_s_sig := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, s_owner))[s_idx]
+					s_sig_id := _instantiate_ref_sig(c, source, s_owner, raw_s_sig, true, &s_ref_mapper)
+					_infer_from_signature(c, state, s_sig_id, t_sig_id)
+				}
+			}
 		} else {
-			_collect_signatures_buf(c, source, true, &sbuf)
-		}
-		s_sigs := _sig_buf_slice(&sbuf)
-		if len(s_sigs) > 0 {
-			for i in 0 ..< t_ctor_n {
-				t_sig_id := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target))[i]
-				s_idx := max(len(s_sigs) - t_ctor_n + i, 0)
-				_infer_from_signature(c, state, s_sigs[s_idx], t_sig_id)
+			sbuf: _Sig_Buf
+			defer _sig_buf_destroy(&sbuf)
+			if source_kind == .Intersection {
+				_ = _collect_first_intersection_construct_sigs(c, source, &sbuf)
+			} else {
+				_collect_signatures_buf(c, source, true, &sbuf)
+			}
+			s_sigs := _sig_buf_slice(&sbuf)
+			if len(s_sigs) > 0 {
+				for i in 0 ..< t_ctor_n {
+					raw_t_sig := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, t_owner))[i]
+					t_sig_id := _instantiate_ref_sig(c, target, t_owner, raw_t_sig, true, &t_ref_mapper) if t_lazy else raw_t_sig
+					s_idx := max(len(s_sigs) - t_ctor_n + i, 0)
+					_infer_from_signature(c, state, s_sigs[s_idx], t_sig_id)
+				}
 			}
 		}
 	}
 
-	// 4. Structural properties.
-	t_prop_n := len(ct.object_props(&c.store, ct.store_object(&c.store, target)))
-	for i in 0 ..< t_prop_n {
-		tp := ct.object_props(&c.store, ct.store_object(&c.store, target))[i]
-		if sp, found := get_property_of_type(c, source, tp.name); found {
-			s_pt := sp.type_id
-			t_pt := tp.type_id
-			if .Optional in sp.flags {
-				s_pt = _strip_undefined_for_infer(c, s_pt)
+	// 4. Structural properties (lazily resolve ONLY properties present on BOTH source and target,
+	//    and iterate over the smaller property set when `source` is a concrete/ref object!).
+	t_prop_n := len(ct.object_props(&c.store, ct.store_object(&c.store, t_owner)))
+	if t_prop_n > 0 {
+		s_prop_n := len(ct.object_props(&c.store, ct.store_object(&c.store, s_owner))) if source_kind == .Object else -1
+		if source_kind == .Object && s_prop_n >= 0 && t_prop_n > 8 && s_prop_n < t_prop_n {
+			for i in 0 ..< s_prop_n {
+				sp_shape := ct.object_props(&c.store, ct.store_object(&c.store, s_owner))[i]
+				tp_ptr, has_t := ct.object_find_prop(&c.store, ct.store_object(&c.store, t_owner), sp_shape.name)
+				if !has_t {
+					continue
+				}
+				tp := tp_ptr^
+				if t_lazy {
+					if inst_tp, ok := get_instantiated_property_of_ref(c, target, sp_shape.name); ok {
+						tp = inst_tp
+					}
+				}
+				sp := sp_shape
+				if s_lazy {
+					if inst_sp, ok := get_instantiated_property_of_ref(c, source, sp_shape.name); ok {
+						sp = inst_sp
+					}
+				}
+				s_pt := sp.type_id
+				t_pt := tp.type_id
+				if .Optional in sp.flags {
+					s_pt = _strip_undefined_for_infer(c, s_pt)
+				}
+				if .Optional in tp.flags {
+					t_pt = _strip_undefined_for_infer(c, t_pt)
+				}
+				_infer_from_types(c, state, s_pt, t_pt)
 			}
-			if .Optional in tp.flags {
-				t_pt = _strip_undefined_for_infer(c, t_pt)
+		} else {
+			for i in 0 ..< t_prop_n {
+				tp_shape := ct.object_props(&c.store, ct.store_object(&c.store, t_owner))[i]
+				sp: ct.Prop_Info
+				found: bool
+				if s_lazy {
+					if _, has_s_shape := ct.object_find_prop(&c.store, ct.store_object(&c.store, s_owner), tp_shape.name); has_s_shape {
+						sp, found = get_instantiated_property_of_ref(c, source, tp_shape.name)
+					} else if t_prop_n <= 8 {
+						// Preserve `Function` / `Object` fallback (e.g. `{ toString(): T }`) without penalizing giant targets.
+						sp, found = get_property_of_type(c, source, tp_shape.name)
+					}
+				} else {
+					sp, found = get_property_of_type(c, source, tp_shape.name)
+				}
+				if !found {
+					continue
+				}
+				tp := tp_shape
+				if t_lazy {
+					if inst_tp, ok := get_instantiated_property_of_ref(c, target, tp_shape.name); ok {
+						tp = inst_tp
+					}
+				}
+				s_pt := sp.type_id
+				t_pt := tp.type_id
+				if .Optional in sp.flags {
+					s_pt = _strip_undefined_for_infer(c, s_pt)
+				}
+				if .Optional in tp.flags {
+					t_pt = _strip_undefined_for_infer(c, t_pt)
+				}
+				_infer_from_types(c, state, s_pt, t_pt)
 			}
-			_infer_from_types(c, state, s_pt, t_pt)
 		}
 	}
 
 	// 5. Index signatures (`{ [k: string]: T }` against `{ a: number; b: string }` or `{ [k: string]: S }`).
-	t_idx_n := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, target)))
+	t_idx_n := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner)))
 	for i in 0 ..< t_idx_n {
-		t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, target))[i]
+		t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner))[i]
+		if t_lazy {
+			if t_ref_mapper == ct.MAPPER_ID_NONE {
+				t_ref_mapper = _build_base_ref_mapper(c, target, t_owner)
+			}
+			if t_ref_mapper != ct.MAPPER_ID_NONE {
+				t_idx.key_type = instantiate_type(c, t_idx.key_type, t_ref_mapper)
+				t_idx.value_type = instantiate_type(c, t_idx.value_type, t_ref_mapper)
+			}
+		}
 		if s_val, has_idx := get_index_value_of_type(c, source, t_idx.key_type); has_idx {
 			_infer_from_types(c, state, s_val, t_idx.value_type)
 		} else if source_kind == .Object && t_idx.key_type == ct.TYPE_STRING {
-			sobj := ct.store_object(&c.store, source)
-			s_props := ct.object_props(&c.store, sobj)
-			if sobj != nil && len(s_props) > 0 {
-				vals, v_err := make([]ct.Type_Id, len(s_props), c.heap_alloc)
+			s_prop_n := len(ct.object_props(&c.store, ct.store_object(&c.store, s_owner)))
+			if s_prop_n > 0 {
+				vals, v_err := make([]ct.Type_Id, s_prop_n, c.heap_alloc)
 				if v_err == nil {
-					for p, pi in s_props {
-						vals[pi] = p.type_id
+					for pi in 0 ..< s_prop_n {
+						sp_shape := ct.object_props(&c.store, ct.store_object(&c.store, s_owner))[pi]
+						if s_lazy {
+							if inst_sp, ok := get_instantiated_property_of_ref(c, source, sp_shape.name); ok {
+								vals[pi] = inst_sp.type_id
+							} else {
+								vals[pi] = sp_shape.type_id
+							}
+						} else {
+							vals[pi] = sp_shape.type_id
+						}
 					}
 					u, _ := ct.make_union(&c.store, vals)
 					delete(vals, c.heap_alloc)
@@ -4949,7 +5119,7 @@ could_contain_type_variables :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 	}
 	state: _Type_Var_Check_State = ---
 	state.visited.len = 0
-	state.saw_unresolved = c.resolving_type_alias_depth > 0 || len(c.pending_deferred_types) > 0
+	state.saw_unresolved = false
 	state.overflow = false
 	res := _could_contain_type_vars_walk(c, id, &state, nil, nil, 0)
 	if res {
@@ -5125,6 +5295,14 @@ _could_contain_type_vars_walk :: proc(
 		return false
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
+			if len(tup.elem_types) == 0 && len(c.pending_deferred_types) > 0 {
+				for p in c.pending_deferred_types {
+					if p.type_id == id {
+						state.saw_unresolved = true
+						return true
+					}
+				}
+			}
 			for el in tup.elem_types {
 				if _could_contain_type_vars_walk(c, el, state, bound_visited, bound_tparams, depth + 1) {
 					return true

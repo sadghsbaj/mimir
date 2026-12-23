@@ -1822,7 +1822,16 @@ _type_from_mapped_type :: proc(
 		if op, is_op := n.type_parameter.constraint.(^ast.Ts_Type_Operator); is_op && op != nil && op.op == .Keyof {
 			homomorphic_src = get_type_from_type_node(c, file_id, op.type_annotation)
 			direct_keyof = true
-			constraint_t = eval_keyof_type(c, homomorphic_src)
+			if n.name_type == nil {
+				hs := _unwrap_algebra_wrapper_pkg(c, homomorphic_src)
+				if ct.store_kind(&c.store, hs) == .Object {
+					constraint_t, _ = ct.make_index_type(&c.store, hs)
+				} else {
+					constraint_t = eval_keyof_type(c, homomorphic_src)
+				}
+			} else {
+				constraint_t = eval_keyof_type(c, homomorphic_src)
+			}
 		} else {
 			constraint_t = get_type_from_type_node(c, file_id, n.type_parameter.constraint)
 		}
@@ -1848,7 +1857,7 @@ _type_from_mapped_type :: proc(
 		readonly_mod    = ro_mod,
 		optional_mod    = opt_mod,
 	})
-	return eval_mapped_type(c, mapped_id, homomorphic_src, direct_keyof)
+	return eval_mapped_type_or_defer(c, mapped_id, homomorphic_src, direct_keyof)
 }
 
 @(private = "file", require_results)
@@ -2621,15 +2630,18 @@ _sig_inst_cache_destroy :: proc(m: ^Sig_Inst_Cache) {
 	m^ = {}
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _sig_inst_pack_key :: #force_inline proc "contextless" (
 	raw_id: u32,
 	is_arg_list: bool,
 	erase_tp: bool,
 ) -> u32 {
-	k := raw_id & 0x3FFF_FFFF
+	k := raw_id & 0x1FFF_FFFF
 	if is_arg_list {
 		k |= u32(1) << 30
+		if (raw_id & ct.TYPE_LIST_INLINE_BIT) != 0 {
+			k |= u32(1) << 29
+		}
 	}
 	if erase_tp {
 		k |= u32(1) << 31
@@ -3363,7 +3375,30 @@ _instantiate_type_body :: proc(
 		arg_list := ct.TYPE_LIST_NONE
 		use_canonical := false
 
-		if _has_real_decl(data.decl) {
+		// Fast path: unchained conditional (`data.mapper == NONE`) with a `.Simple` mapper whose
+		// mapped param IS `data.check_type` is guaranteed referenced & already depth-1 flat —
+		// skip `_flatten_boundary_mapper` / AST outer-param scans! (Unrelated `.Simple` mappers
+		// where `m.a != data.check_type` still go through `_flatten_boundary_mapper` so `!fl_changed`
+		// avoids cloning deferred conditionals with irrelevant mappers!)
+		skip_flatten := false
+		if data.mapper == ct.MAPPER_ID_NONE {
+			if m := ct.store_mapper(&c.store, mapper_id); m != nil && m.kind == .Simple && data.check_type == ct.Type_Id(m.a) {
+				skip_flatten = true
+				if c.cond_inst_cache.count > 0 && _has_real_decl(data.decl) {
+					if cached_op, op_hit := _steady_pair_map_get(&c.outer_params_cache, u32(data.decl.file) + 1, u32(data.decl.node)); op_hit && cached_op != ct.TYPE_NONE {
+						op_list := ct.Type_List_Id(u32(cached_op) - 1)
+						if op_list == ct.Type_List_Id(ct.TYPE_LIST_INLINE_BIT | m.a) {
+							inline_args := ct.Type_List_Id(ct.TYPE_LIST_INLINE_BIT | m.b)
+							if cached_res, c_hit := _canonical_inst_cache_get(&c.cond_inst_cache, origin, inline_args); c_hit {
+								return cached_res, false
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if !skip_flatten && _has_real_decl(data.decl) {
 			fl_args, fl_mapper, fl_changed, fl_canon, fl_ok := _flatten_boundary_mapper(
 				c,
 				data.decl,
@@ -3477,7 +3512,38 @@ _instantiate_type_body :: proc(
 			}
 		}
 
-		new_con := instantiate_type(c, data.constraint_type, mapper_id)
+		// Detect homomorphic source BEFORE expanding `keyof S` constraint so direct `keyof Obj`
+		// mapped types without `as` remapping stay lazy (zero eager 70-key `eval_keyof_type`!).
+		// Covers direct `keyof S`, `Pick<T, K>` (`K extends keyof T`), and `Omit<T, K>` (`Exclude<keyof T, K>`).
+		homomorphic_src := ct.TYPE_NONE
+		direct_keyof := false
+		new_con := ct.TYPE_NONE
+		if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
+			// `data.constraint_type` is already in `data.mapper`'s target space, so `mapper_id`
+			// advances it cleanly without double-applying swap mappers!
+			homomorphic_src = instantiate_type(c, idx_t.target, mapper_id)
+			direct_keyof = true
+			if data.name_type == ct.TYPE_NONE {
+				hs := _unwrap_algebra_wrapper_pkg(c, homomorphic_src)
+				if ct.store_kind(&c.store, hs) == .Object {
+					new_con, _ = ct.make_index_type(&c.store, hs)
+				} else {
+					new_con = eval_keyof_type(c, homomorphic_src)
+				}
+			} else {
+				new_con = eval_keyof_type(c, homomorphic_src)
+			}
+		} else {
+			if (ct.store_flags(&c.store, data.constraint_type) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+				if base_con := get_base_constraint_type(c, data.constraint_type); base_con != ct.TYPE_NONE {
+					if con_idx_t := ct.store_index_type(&c.store, base_con); con_idx_t != nil {
+						homomorphic_src = instantiate_type(c, con_idx_t.target, mapper_id)
+					}
+				}
+			}
+			new_con = instantiate_type(c, data.constraint_type, mapper_id)
+		}
+
 		if !used_flattened {
 			if data.decl != binder.NODE_REF_NONE && !_mapper_sources_enclose_decl(c, data.decl, mapper_id, 0) {
 				if data.mapper == ct.MAPPER_ID_NONE {
@@ -3503,23 +3569,6 @@ _instantiate_type_body :: proc(
 			}
 		}
 
-		// Detect homomorphic source BEFORE expanding `keyof S` constraint!
-		// Covers direct `keyof S`, `Pick<T, K>` (`K extends keyof T`), and `Omit<T, K>` (`Exclude<keyof T, K>`).
-		homomorphic_src := ct.TYPE_NONE
-		direct_keyof := false
-		if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
-			// `data.constraint_type` is already in `data.mapper`'s target space, so `mapper_id`
-			// advances it cleanly without double-applying swap mappers!
-			homomorphic_src = instantiate_type(c, idx_t.target, mapper_id)
-			direct_keyof = true
-		} else if (ct.store_flags(&c.store, data.constraint_type) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
-			if base_con := get_base_constraint_type(c, data.constraint_type); base_con != ct.TYPE_NONE {
-				if con_idx_t := ct.store_index_type(&c.store, base_con); con_idx_t != nil {
-					homomorphic_src = instantiate_type(c, con_idx_t.target, mapper_id)
-				}
-			}
-		}
-
 		new_id, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
 			decl            = data.decl,
 			origin          = origin,
@@ -3531,7 +3580,7 @@ _instantiate_type_body :: proc(
 			readonly_mod    = data.readonly_mod,
 			optional_mod    = data.optional_mod,
 		})
-		res := eval_mapped_type(c, new_id, homomorphic_src, direct_keyof)
+		res := eval_mapped_type_or_defer(c, new_id, homomorphic_src, direct_keyof)
 		if use_canonical && _can_cache_canonical(c, hits_before) {
 			_canonical_inst_cache_put(&c.mapped_inst_cache, origin, arg_list, res)
 		}

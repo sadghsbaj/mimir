@@ -83,9 +83,9 @@ Inst_Memo_Cache :: struct {
 	alloc:   mem.Allocator,
 }
 
-// Lazily allocated 48 KiB direct-mapped front-cache (`[4096]` * 12 B) keyed by `(type_id, mapper_id)`
-// (100% re-entrant safe across nested instantiations with different mappers).
-INST_FRONT_CACHE_SIZE :: 4096
+// Lazily allocated 12 KiB L1d-resident direct-mapped front-cache (`[1024]` * 12 B)
+// keyed by `(type_id, mapper_id)` (100% re-entrant safe across nested instantiations).
+INST_FRONT_CACHE_SIZE :: 1024
 INST_FRONT_CACHE_MASK :: INST_FRONT_CACHE_SIZE - 1
 
 // Canonical boundary instantiation cache entry `(origin_type, arg_list) -> result`.
@@ -104,7 +104,11 @@ Canonical_Inst_Cache :: struct {
 }
 
 // Signature instantiation cache entry `(sig_id, tagged_key) -> result`.
-// key_tag bits: bit 31 = erase_type_params, bit 30 = is_arg_list (0 = Mapper_Id, 1 = Type_List_Id), bits 0..29 = id.
+// key_tag bits:
+//   bit 31 = erase_type_params
+//   bit 30 = is_arg_list (0 = Mapper_Id, 1 = Type_List_Id)
+//   bit 29 = is_inline_type_list (preserves TYPE_LIST_INLINE_BIT when is_arg_list == 1)
+//   bits 0..28 = payload id (< 536M)
 Sig_Inst_Entry :: struct {
 	sig_id:  ct.Sig_Id, // SIG_ID_NONE == empty
 	key_tag: u32,
@@ -143,6 +147,31 @@ Steady_Pair_Entry :: struct {
 
 Steady_Pair_Map :: struct {
 	entries: []Steady_Pair_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
+// O(1) lazy single-property lookup cache for mapped types (`TypeScript#64526`),
+// keyed by `(mapped_id, key_atom)` so accessing `mappedObj.foo` on a 70-property
+// `Partial<Big>` / `Pick<Big, K>` / `Omit<Big, K>` / `Record<K, V>` resolves only `.foo`.
+Lazy_Mapped_State :: enum u8 {
+	Empty   = 0,
+	Found   = 1,
+	Missing = 2,
+}
+
+Lazy_Mapped_Entry :: struct {
+	mapped_id: ct.Type_Id, // TYPE_NONE == empty
+	key_atom:  str.Atom,
+	prop:      ct.Prop_Info,
+	state:     Lazy_Mapped_State,
+	_pad:      [3]u8,
+}
+#assert(size_of(Lazy_Mapped_Entry) == 40 && align_of(Lazy_Mapped_Entry) == 4)
+
+Lazy_Mapped_Table :: struct {
+	entries: []Lazy_Mapped_Entry,
 	count:   u32,
 	mask:    u32,
 	alloc:   mem.Allocator,
@@ -227,11 +256,14 @@ Checker :: struct {
 	flow_memo:      Flow_Memo_Cache,
 	infer_memo:                Infer_Memo_Cache,
 	inst_memo:                 Inst_Memo_Cache,
-	inst_front_cache:          []Inst_Memo_Entry, // lazily allocated [4096] direct-mapped front-cache (48 KiB, heap_alloc)
+	inst_front_cache:          []Inst_Memo_Entry, // lazily allocated [1024] L1d-friendly direct-mapped front-cache (12 KiB, heap_alloc)
 	cond_inst_cache:           Canonical_Inst_Cache,
 	mapped_inst_cache:         Canonical_Inst_Cache,
 	sig_inst_cache:            Sig_Inst_Cache,
 	index_type_memo:           Steady_Type_Map,
+	cond_base_constraint_memo: Steady_Type_Map,   // deferred conditional -> default constraint (`true | false`)
+	mapped_homomorphic_src:    Steady_Type_Map,   // lazy non-direct-keyof mapped (`Pick`/`Omit`) -> homomorphic source
+	lazy_mapped_props:         Lazy_Mapped_Table, // `(mapped_id, key_atom)` -> lazily resolved Prop_Info
 	indexed_access_union_memo: Steady_Pair_Map,
 	template_literal_results:  Steady_Pair_Map,
 	generic_mapped_memo:       Steady_Pair_Map,
@@ -348,6 +380,7 @@ Checker :: struct {
 	instantiation_limit_hits: u32,
 	unpopulated_inst_shells:  int,
 	eval_depth:               int,
+	lazy_mapped_depth:        int,
 	complexity_limit_emitted: bool,
 	oom:                      bool,
 }
@@ -429,6 +462,9 @@ checker_init :: proc(
 	c.mapped_inst_cache.alloc = allocator
 	c.sig_inst_cache.alloc = allocator
 	c.index_type_memo.alloc = allocator
+	c.cond_base_constraint_memo.alloc = allocator
+	c.mapped_homomorphic_src.alloc = allocator
+	c.lazy_mapped_props.alloc = allocator
 	c.indexed_access_union_memo.alloc = allocator
 	c.template_literal_results.alloc = allocator
 	c.generic_mapped_memo.alloc = allocator
@@ -555,6 +591,9 @@ checker_destroy :: proc(c: ^Checker) {
 	_steady_pair_map_destroy(&c.generic_mapped_memo)
 	_steady_pair_map_destroy(&c.template_literal_results)
 	_steady_pair_map_destroy(&c.indexed_access_union_memo)
+	_lazy_mapped_table_destroy(&c.lazy_mapped_props)
+	_steady_type_map_destroy(&c.mapped_homomorphic_src)
+	_steady_type_map_destroy(&c.cond_base_constraint_memo)
 	_steady_type_map_destroy(&c.index_type_memo)
 	_sig_inst_cache_destroy(&c.sig_inst_cache)
 	_canonical_inst_cache_destroy(&c.mapped_inst_cache)
@@ -603,6 +642,9 @@ checker_estimated_bytes :: proc "contextless" (c: ^Checker) -> uint {
 	total += uint(len(c.mapped_inst_cache.entries)) * size_of(Canonical_Inst_Entry)
 	total += uint(len(c.sig_inst_cache.entries)) * size_of(Sig_Inst_Entry)
 	total += uint(len(c.index_type_memo.entries)) * size_of(Steady_Type_Entry)
+	total += uint(len(c.cond_base_constraint_memo.entries)) * size_of(Steady_Type_Entry)
+	total += uint(len(c.mapped_homomorphic_src.entries)) * size_of(Steady_Type_Entry)
+	total += uint(len(c.lazy_mapped_props.entries)) * size_of(Lazy_Mapped_Entry)
 	total += uint(len(c.indexed_access_union_memo.entries)) * size_of(Steady_Pair_Entry)
 	total += uint(len(c.template_literal_results.entries)) * size_of(Steady_Pair_Entry)
 	total += uint(len(c.generic_mapped_memo.entries)) * size_of(Steady_Pair_Entry)

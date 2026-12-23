@@ -950,3 +950,97 @@ test_intersection_discriminant_reduction :: proc(t: ^testing.T) {
 	testing.expect_value(t, err10, nil)
 	testing.expect_value(t, home_vs_nonprim, TYPE_NEVER)
 }
+
+@(test)
+test_inline_singleton_type_list_pointer_stability :: proc(t: ^testing.T) {
+	// Exercise BOTH tracking allocator (arena_supports_free == true) and real bump arena (false).
+	for use_bump in ([2]bool{false, true}) {
+		a: arena.Arena
+		if use_bump {
+			testing.expect_value(t, arena.init(&a), nil)
+		}
+		defer if use_bump {
+			arena.destroy(&a)
+		}
+		a_alloc := arena.allocator(&a) if use_bump else context.allocator
+
+		s: Type_Store
+		testing.expect_value(t, store_init(&s, a_alloc, context.allocator), nil)
+		defer store_destroy(&s)
+
+		// Empty list -> TYPE_LIST_NONE.
+		empty_id, empty_err := intern_type_list(&s, nil)
+		testing.expect_value(t, empty_err, nil)
+		testing.expect_value(t, empty_id, TYPE_LIST_NONE)
+		testing.expect_value(t, store_type_list_len(&s, empty_id), 0)
+		testing.expect_value(t, store_type_list_at(&s, empty_id, 0), TYPE_NONE)
+
+		// Inline 1-element list sets bit 31 and bypasses short_table completely.
+		id_none, e0 := intern_type_list(&s, []Type_Id{TYPE_NONE})
+		id_str, e1 := intern_type_list(&s, []Type_Id{TYPE_STRING})
+		id_str2, e2 := intern_type_list(&s, []Type_Id{TYPE_STRING})
+		testing.expect_value(t, e0, nil)
+		testing.expect_value(t, e1, nil)
+		testing.expect_value(t, e2, nil)
+		testing.expect(t, id_none != TYPE_LIST_NONE, "[TYPE_NONE] must be distinct from TYPE_LIST_NONE")
+		testing.expect(t, (u32(id_none) & TYPE_LIST_INLINE_BIT) != 0, "1-elem list must set TYPE_LIST_INLINE_BIT")
+		testing.expect(t, (u32(id_str) & TYPE_LIST_INLINE_BIT) != 0, "1-elem list must set TYPE_LIST_INLINE_BIT")
+		testing.expect_value(t, id_str, id_str2)
+		testing.expect_value(t, s.type_lists.short_count, u32(0))
+
+		// Hold raw pointer to the first singleton slice BEFORE growing across > 4 slabs (4,500+ types)!
+		s_str_before := store_type_list(&s, id_str)
+		testing.expect_value(t, len(s_str_before), 1)
+		testing.expect_value(t, s_str_before[0], TYPE_STRING)
+		ptr_before := raw_data(s_str_before)
+
+		// Allocate 4,500 dynamic literal types and intern 1-element lists spanning slabs 0..4.
+		ids, ids_err := make([]Type_List_Id, 4500, context.allocator)
+		testing.expect_value(t, ids_err, nil)
+		defer delete(ids, context.allocator)
+		lits, lits_err := make([]Type_Id, 4500, context.allocator)
+		testing.expect_value(t, lits_err, nil)
+		defer delete(lits, context.allocator)
+
+		for i in 0 ..< 4500 {
+			lit, l_err := make_number_literal(&s, f64(i))
+			testing.expect_value(t, l_err, nil)
+			lits[i] = lit
+			lid, i_err := intern_type_list(&s, []Type_Id{lit})
+			testing.expect_value(t, i_err, nil)
+			testing.expect(t, (u32(lid) & TYPE_LIST_INLINE_BIT) != 0, "dynamic 1-elem list must be inline")
+			ids[i] = lid
+		}
+		testing.expect(t, len(s.type_lists.singleton_slabs) >= 5, "should span >= 5 1024-entry slabs")
+		testing.expect_value(t, s.type_lists.short_count, u32(0))
+
+		// Original slice pointer MUST remain 100% stable and readable after multi-slab growth!
+		s_str_after := store_type_list(&s, id_str)
+		testing.expect_value(t, raw_data(s_str_after), ptr_before)
+		testing.expect_value(t, s_str_before[0], TYPE_STRING)
+
+		// Verify store_type_list, store_type_list_len, and store_type_list_at across slab boundaries.
+		for idx in ([5]int{0, 1000, 1023, 1024, 4499}) {
+			sl := store_type_list(&s, ids[idx])
+			testing.expect_value(t, len(sl), 1)
+			testing.expect_value(t, sl[0], lits[idx])
+			testing.expect_value(t, store_type_list_len(&s, ids[idx]), 1)
+			testing.expect_value(t, store_type_list_at(&s, ids[idx], 0), lits[idx])
+			testing.expect_value(t, store_type_list_at(&s, ids[idx], 1), TYPE_NONE)
+			testing.expect_value(t, store_type_list_at(&s, ids[idx], -1), TYPE_NONE)
+		}
+
+		// Verify multi-element lists (len 2, 3, 4) still dedup cleanly and never collide with inline IDs.
+		l2, e_l2 := intern_type_list(&s, []Type_Id{TYPE_STRING, TYPE_NONE})
+		l4, e_l4 := intern_type_list(&s, []Type_Id{TYPE_STRING, TYPE_NUMBER, TYPE_BOOLEAN, TYPE_BIGINT})
+		testing.expect_value(t, e_l2, nil)
+		testing.expect_value(t, e_l4, nil)
+		testing.expect(t, l2 != id_str, "[string, TYPE_NONE] must not collide with inline [string]")
+		testing.expect(t, (u32(l2) & TYPE_LIST_INLINE_BIT) == 0, "2-elem list must not set inline bit")
+		testing.expect_value(t, store_type_list_len(&s, l2), 2)
+		testing.expect_value(t, store_type_list_at(&s, l2, 1), TYPE_NONE)
+		testing.expect_value(t, store_type_list_len(&s, l4), 4)
+		testing.expect_value(t, store_type_list_at(&s, l4, 3), TYPE_BIGINT)
+		testing.expect_value(t, store_type_list_at(&s, l4, 4), TYPE_NONE)
+	}
+}

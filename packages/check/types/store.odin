@@ -28,6 +28,15 @@ TYPE_LIST_INIT_CAP :: u32(32)
 TYPE_LIST_SLAB_CAP :: 1024
 
 @(private = "file")
+SINGLETON_SLAB_SHIFT :: u32(10)
+
+@(private = "file")
+SINGLETON_SLAB_LEN :: 1024
+
+@(private = "file")
+SINGLETON_SLAB_MASK :: u32(SINGLETON_SLAB_LEN - 1)
+
+@(private = "file")
 PROP_SMALL_CAP :: 8
 
 @(private = "file")
@@ -95,16 +104,17 @@ Type_List_Long_Bucket :: struct {
 #assert(size_of(Type_List_Long_Bucket) == 8 && align_of(Type_List_Long_Bucket) == 4)
 
 Type_List_Pool :: struct {
-	slabs:        [dynamic][]Type_Id,      // pool_alloc; each slab lives in arena_alloc
-	cur_slab:     []Type_Id,
-	cur_slab_len: int,
-	meta:         [dynamic][]Type_Id,      // pool_alloc; index 0 = TYPE_LIST_NONE sentinel (nil)
-	short_table:  []Type_List_Short_Entry, // pool_alloc
-	short_count:  u32,
-	short_mask:   u32,
-	long_table:   []Type_List_Long_Bucket, // pool_alloc
-	long_count:   u32,
-	long_mask:    u32,
+	slabs:           [dynamic][]Type_Id,      // pool_alloc; each slab lives in arena_alloc
+	singleton_slabs: [dynamic][]Type_Id,      // pool_alloc; pointer-stable 1024-entry identity slabs in arena_alloc
+	cur_slab:        []Type_Id,
+	cur_slab_len:    int,
+	meta:            [dynamic][]Type_Id,      // pool_alloc; index 0 = TYPE_LIST_NONE sentinel (nil)
+	short_table:     []Type_List_Short_Entry, // pool_alloc
+	short_count:     u32,
+	short_mask:      u32,
+	long_table:      []Type_List_Long_Bucket, // pool_alloc
+	long_count:      u32,
+	long_mask:       u32,
 }
 
 // Optional sparse Symbol_Id -> str.Atom table so printer & diagnostics can display
@@ -367,6 +377,7 @@ store_heap_bytes :: proc "contextless" (s: ^Type_Store) -> uint {
 	total += uint(cap(s.mappers)) * size_of(Type_Mapper)
 	total += uint(len(s.mapper_intern.buckets)) * size_of(Mapper_Intern_Bucket)
 	total += uint(cap(s.type_lists.slabs)) * size_of([]Type_Id)
+	total += uint(cap(s.type_lists.singleton_slabs)) * size_of([]Type_Id)
 	total += uint(cap(s.type_lists.meta)) * size_of([]Type_Id)
 	total += uint(len(s.type_lists.short_table)) * size_of(Type_List_Short_Entry)
 	total += uint(len(s.type_lists.long_table)) * size_of(Type_List_Long_Bucket)
@@ -446,6 +457,11 @@ store_destroy :: proc(s: ^Type_Store) {
 		}
 		for slab in s.type_lists.slabs {
 			delete(slab, s.arena_alloc)
+		}
+		for slab in s.type_lists.singleton_slabs {
+			if slab != nil {
+				delete(slab, s.arena_alloc)
+			}
 		}
 	} else if s.any_heap_member_slices && s.pool_alloc.procedure != nil {
 		for &m in s.members {
@@ -4188,10 +4204,58 @@ _intern_grow :: proc(
 
 @(require_results)
 store_type_list :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_List_Id) -> []Type_Id {
-	if s == nil || id == TYPE_LIST_NONE || int(id) >= len(s.type_lists.meta) {
+	if s == nil || id == TYPE_LIST_NONE {
 		return nil
 	}
-	return s.type_lists.meta[id]
+	raw := u32(id)
+	if (raw & TYPE_LIST_INLINE_BIT) != 0 {
+		t0 := raw & TYPE_LIST_INLINE_MASK
+		slab_idx := int(t0 >> SINGLETON_SLAB_SHIFT)
+		if slab_idx >= len(s.type_lists.singleton_slabs) {
+			return nil
+		}
+		slab := s.type_lists.singleton_slabs[slab_idx]
+		if slab == nil {
+			return nil
+		}
+		off := int(t0 & SINGLETON_SLAB_MASK)
+		return slab[off : off + 1]
+	}
+	if int(raw) >= len(s.type_lists.meta) {
+		return nil
+	}
+	return s.type_lists.meta[raw]
+}
+
+@(require_results)
+store_type_list_len :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_List_Id) -> int {
+	if s == nil || id == TYPE_LIST_NONE {
+		return 0
+	}
+	raw := u32(id)
+	if (raw & TYPE_LIST_INLINE_BIT) != 0 {
+		return 1
+	}
+	if int(raw) >= len(s.type_lists.meta) {
+		return 0
+	}
+	return len(s.type_lists.meta[raw])
+}
+
+@(require_results)
+store_type_list_at :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_List_Id, idx: int) -> Type_Id {
+	if s == nil || id == TYPE_LIST_NONE || idx < 0 {
+		return TYPE_NONE
+	}
+	raw := u32(id)
+	if (raw & TYPE_LIST_INLINE_BIT) != 0 {
+		return Type_Id(raw & TYPE_LIST_INLINE_MASK) if idx == 0 else TYPE_NONE
+	}
+	if int(raw) >= len(s.type_lists.meta) {
+		return TYPE_NONE
+	}
+	sl := s.type_lists.meta[raw]
+	return sl[idx] if idx < len(sl) else TYPE_NONE
 }
 
 @(require_results)
@@ -4201,6 +4265,21 @@ intern_type_list :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_List_Id, mem
 		return TYPE_LIST_NONE, nil
 	}
 	pool := &s.type_lists
+
+	// Inline 1-element fast path (`bit 31` tag, pointer-stable 1024-entry identity slab,
+	// zero hashing, zero table probing).
+	if n == 1 {
+		t0 := u32(items[0])
+		if t0 < TYPE_LIST_INLINE_BIT {
+			slab_idx := int(t0 >> SINGLETON_SLAB_SHIFT)
+			if slab_idx >= len(pool.singleton_slabs) || pool.singleton_slabs[slab_idx] == nil {
+				if err := _type_list_ensure_singleton_slab(s, pool, slab_idx); err != nil {
+					return TYPE_LIST_NONE, err
+				}
+			}
+			return Type_List_Id(TYPE_LIST_INLINE_BIT | t0), nil
+		}
+	}
 
 	// Fast path for len <= 3 (packed 16-byte inline key, zero slab indirection on hit).
 	if n <= 3 {
@@ -4265,6 +4344,39 @@ intern_type_list :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_List_Id, mem
 	return id, nil
 }
 
+@(private = "file", require_results)
+_type_list_ensure_singleton_slab :: proc(
+	s: ^Type_Store,
+	pool: ^Type_List_Pool,
+	slab_idx: int,
+) -> mem.Allocator_Error {
+	if pool.singleton_slabs.allocator.procedure == nil {
+		arr, err := make([dynamic][]Type_Id, 0, max(4, slab_idx + 1), s.pool_alloc)
+		if err != nil {
+			return err
+		}
+		pool.singleton_slabs = arr
+	}
+	if slab_idx >= len(pool.singleton_slabs) {
+		if err := resize(&pool.singleton_slabs, slab_idx + 1); err != nil {
+			return err
+		}
+	}
+	if pool.singleton_slabs[slab_idx] != nil {
+		return nil
+	}
+	slab, sl_err := non_zero_make([]Type_Id, SINGLETON_SLAB_LEN, s.arena_alloc)
+	if sl_err != nil {
+		return sl_err
+	}
+	base := u32(slab_idx) << SINGLETON_SLAB_SHIFT
+	for i in 0 ..< SINGLETON_SLAB_LEN {
+		slab[i] = Type_Id(base + u32(i))
+	}
+	pool.singleton_slabs[slab_idx] = slab
+	return nil
+}
+
 @(private = "file")
 _type_list_pool_destroy :: proc(pool: ^Type_List_Pool, pool_alloc: mem.Allocator) {
 	if pool == nil {
@@ -4272,6 +4384,9 @@ _type_list_pool_destroy :: proc(pool: ^Type_List_Pool, pool_alloc: mem.Allocator
 	}
 	if pool.slabs.allocator.procedure != nil {
 		delete(pool.slabs)
+	}
+	if pool.singleton_slabs.allocator.procedure != nil {
+		delete(pool.singleton_slabs)
 	}
 	if pool.meta.allocator.procedure != nil {
 		delete(pool.meta)

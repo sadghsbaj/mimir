@@ -43,6 +43,7 @@ Mismatch_Info :: struct {
 MAX_RELATE_CALL_DEPTH :: 128
 RELATER_KEY_STACK_CAP :: 256
 RELATER_KEY_UNSET     :: ~u64(0)
+RELATER_KEY_WRAPPED   :: u64(1) << 63 // set when stack entry required `_recursion_identity_target` unwrapping
 
 // Reusable coinductive relater state stored on `Checker` (zero per-call heap allocations).
 Relater_State :: struct {
@@ -54,9 +55,12 @@ Relater_State :: struct {
 	active_deferred: [dynamic]u64, // packed `(u64(source) << 32) | u64(target)` for deferred/non-object cycles
 	prop_path_stack: [16]str.Atom,
 	prop_path_depth: int,
-	relation_count:  int,
-	depth_limit:     int,
-	budget_limit:    int,
+	relation_count:        int,
+	depth_limit:           int,
+	budget_limit:          int,
+	probe_inst_limit:      int, // >0 only inside empirical variance probes
+	probe_type_limit:      int, // max `len(c.store.headers)` during an empirical variance probe
+	probe_sig_limit:       int, // max `len(c.store.signatures)` during an empirical variance probe
 	call_depth:            u32,
 	expanding_flags:       u8,
 	mismatch:              Mismatch_Info,
@@ -86,6 +90,18 @@ _relater_state_destroy :: proc(r: ^Relater_State) {
 	delete(r.maybe_keys)
 	delete(r.active_deferred)
 	r^ = {}
+}
+
+@(private = "package", require_results)
+_probe_budget_exceeded :: #force_inline proc "contextless" (c: ^Checker) -> bool {
+	if c.relater.probe_inst_limit == 0 {
+		return false
+	}
+	return (c.variance_cache.active_reliability & u8(ct.Relation_Result.Reports_Unmeasurable)) != 0 ||
+		c.relater.relation_count > c.relater.budget_limit ||
+		c.instantiation_count > c.relater.probe_inst_limit ||
+		len(c.store.headers) > c.relater.probe_type_limit ||
+		len(c.store.signatures) > c.relater.probe_sig_limit
 }
 
 @(private = "file", require_results)
@@ -170,7 +186,7 @@ _promote_maybe_keys_at_root :: proc(
 	state: u8,
 	kind: Relation_Kind,
 ) {
-	if c.members_resolving_depth == 0 && !c.relater.had_unreliable_cutoff {
+	if c.members_resolving_depth == 0 && !c.relater.had_unreliable_cutoff && c.relater.probe_inst_limit == 0 {
 		_ = ct.relation_cache_put(root_cache, source, target, u8(ct.Relation_Result.Succeeded), state)
 		for mk in c.relater.maybe_keys {
 			if mk.kind == kind || mk.kind == .Comparable {
@@ -619,6 +635,9 @@ _should_cache_compound :: #force_inline proc "contextless" (
 	sk, tk: ct.Type_Kind,
 	check_excess: bool,
 ) -> bool {
+	if c.relater.probe_inst_limit > 0 {
+		return false
+	}
 	if sk != .Union && sk != .Intersection && tk != .Union && tk != .Intersection {
 		return false
 	}
@@ -804,12 +823,20 @@ _relate_types :: proc(
 
 	// Hard complexity, budget & depth guards.
 	c.relater.relation_count += 1
+	if _probe_budget_exceeded(c) {
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
+		c.relater.had_unreliable_cutoff = true
+		return .Maybe
+	}
 	if c.relater.relation_count > c.relater.budget_limit {
 		_emit_complexity_limit_once(c, sp.SPAN_EMPTY, "relation_budget_limit")
 		c.relater.had_unreliable_cutoff = true
 		return .Maybe
 	}
 	if len(c.relater.source_stack) >= c.relater.depth_limit {
+		if c.relater.probe_inst_limit > 0 {
+			c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
+		}
 		c.relater.had_unreliable_cutoff = true
 		return .Maybe
 	}
@@ -1347,7 +1374,7 @@ _relate_objects :: proc(
 					arr_res = .True
 				}
 			}
-			if arr_res != .Maybe && !(was_maybe && unreliable) && c.members_resolving_depth == 0 {
+			if arr_res != .Maybe && !(was_maybe && unreliable) && c.members_resolving_depth == 0 && c.relater.probe_inst_limit == 0 {
 				res_flag := u8(ct.Relation_Result.Succeeded) if arr_res == .True else u8(ct.Relation_Result.Failed)
 				_ = ct.relation_cache_put(arr_cache, source, target, res_flag, 0)
 			}
@@ -1425,6 +1452,21 @@ _relate_objects :: proc(
 				t_vargs = ct.object_type_params(&c.store, tobj_pre)
 			}
 			if var_target != ct.TYPE_NONE && len(s_vargs) > 0 && len(s_vargs) == len(t_vargs) {
+				// O(1) identical-argument short-circuit: `Foo<A, B> <: Foo<A, B>` NEVER needs variance probing!
+				all_args_eq := true
+				for i in 0 ..< len(s_vargs) {
+					if s_vargs[i] != t_vargs[i] {
+						all_args_eq = false
+						break
+					}
+				}
+				if all_args_eq {
+					if c.members_resolving_depth == 0 && c.relater.probe_inst_limit == 0 {
+						_ = ct.relation_cache_put(cache, source, target, u8(ct.Relation_Result.Succeeded), state)
+					}
+					return .True
+				}
+
 				can_var, is_mutual_cycle := _can_use_variance_fast_path(c, var_target)
 				if is_mutual_cycle {
 					c.relater.had_unreliable_cutoff = true
@@ -1445,7 +1487,7 @@ _relate_objects :: proc(
 								var_res = .True
 							}
 						}
-						if var_res != .Maybe && !(was_maybe && unreliable) && c.members_resolving_depth == 0 {
+						if var_res != .Maybe && !(was_maybe && unreliable) && c.members_resolving_depth == 0 && c.relater.probe_inst_limit == 0 {
 							res_flag := u8(ct.Relation_Result.Succeeded) if var_res == .True else u8(ct.Relation_Result.Failed)
 							_ = ct.relation_cache_put(cache, source, target, res_flag, state)
 						}
@@ -1510,7 +1552,7 @@ _relate_objects :: proc(
 	if kind != .Identity &&
 		(len(ct.object_call_sigs(&c.store, sobj)) > 0 || len(ct.object_construct_sigs(&c.store, sobj)) > 0) &&
 		_is_global_function_type(c, target) {
-		if c.members_resolving_depth == 0 {
+		if c.members_resolving_depth == 0 && c.relater.probe_inst_limit == 0 {
 			_ = ct.relation_cache_put(cache, source, target, u8(ct.Relation_Result.Succeeded), state)
 		}
 		return .True
@@ -1603,14 +1645,14 @@ _relate_objects :: proc(
 		clear(&c.relater.maybe_keys)
 		c.relater.had_unreliable_cutoff = false
 	}
-	if c.members_resolving_depth == 0 {
+	if c.members_resolving_depth == 0 && c.relater.probe_inst_limit == 0 {
 		res_flag := u8(ct.Relation_Result.Succeeded) if result == .True else u8(ct.Relation_Result.Failed)
 		_ = ct.relation_cache_put(cache, source, target, res_flag, state)
 	}
 	return result
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _obj_shape_owner :: proc(c: ^Checker, id: ct.Type_Id) -> (owner: ct.Type_Id, is_lazy: bool) {
 	h := ct.store_header(&c.store, id)
 	if h != nil && (.Reference in h.object_flags) && (.Members_Resolved not_in h.object_flags) {
@@ -1648,6 +1690,15 @@ _relate_object_members :: proc(
 	// expanding fluent self-returning wrapper methods first!
 	s_obj_init := ct.store_object(&c.store, s_owner)
 	t_obj_init := ct.store_object(&c.store, t_owner)
+	if c.relater.probe_inst_limit > 0 &&
+		(_probe_budget_exceeded(c) ||
+			(t_obj_init != nil &&
+				(len(ct.object_call_sigs(&c.store, t_obj_init)) > 8 ||
+					len(ct.object_construct_sigs(&c.store, t_obj_init)) > 8))) {
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
+		c.relater.had_unreliable_cutoff = true
+		return .Maybe
+	}
 	s_this_t := s_obj_init.this_type if s_obj_init != nil else ct.TYPE_NONE
 	s_may_have_this := !s_lazy && s_obj_init != nil && (.Reference not_in ct.store_object_flags(&c.store, source)) &&
 		(s_this_t != ct.TYPE_NONE || len(ct.object_base_types(&c.store, s_obj_init)) > 0)
@@ -1666,6 +1717,11 @@ _relate_object_members :: proc(
 		break
 	}
 	for i in 0 ..< t_prop_count {
+		if _probe_budget_exceeded(c) {
+			c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
+			c.relater.had_unreliable_cutoff = true
+			return .Maybe
+		}
 		tp_shape := ct.object_props(&c.store, ct.store_object(&c.store, t_owner))[i]
 		if num_passes == 2 {
 			is_m := .Method in tp_shape.flags
@@ -1792,130 +1848,222 @@ _relate_object_members :: proc(
 	}
 	}
 
-	// 2. Index signatures on target (materialize lazily only if target actually has indexers).
+	// 2. Index signatures on target (lazily instantiate individual indexers & matching properties
+	//    on demand instead of eagerly materializing all sibling methods of `Type_Reference`s!).
+	s_ref_mapper := ct.MAPPER_ID_NONE
+	t_ref_mapper := ct.MAPPER_ID_NONE
+
 	t_idx_count := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner)))
 	if t_idx_count > 0 {
-		if t_lazy {
-			ensure_object_members_resolved(c, target)
-			t_owner = target
-			t_lazy = false
-		}
-		if s_lazy {
-			ensure_object_members_resolved(c, source)
-			s_owner = source
-			s_lazy = false
-		}
-		// Recompute after instantiation because instantiated index keys can collide/deduplicate.
-		t_idx_count = len(ct.object_index_infos(&c.store, ct.store_object(&c.store, target)))
-	}
-	for i in 0 ..< t_idx_count {
-		t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, target))[i]
-		sobj := ct.store_object(&c.store, source)
+		seen_t_idx_keys: [4]ct.Type_Id = ---
+		seen_t_idx_n := 0
+		for i in 0 ..< t_idx_count {
+			t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner))[i]
+			if t_lazy {
+				if t_ref_mapper == ct.MAPPER_ID_NONE {
+					t_ref_mapper = _build_base_ref_mapper(c, target, t_owner)
+				}
+				if t_ref_mapper != ct.MAPPER_ID_NONE {
+					t_idx.key_type = instantiate_type(c, t_idx.key_type, t_ref_mapper)
+					t_idx.value_type = instantiate_type(c, t_idx.value_type, t_ref_mapper)
+				}
+				dup_t_key := false
+				for k in 0 ..< seen_t_idx_n {
+					if seen_t_idx_keys[k] == t_idx.key_type {
+						dup_t_key = true
+						break
+					}
+				}
+				if dup_t_key {
+					continue
+				}
+				if seen_t_idx_n < len(seen_t_idx_keys) {
+					seen_t_idx_keys[seen_t_idx_n] = t_idx.key_type
+					seen_t_idx_n += 1
+				}
+			}
 
-		// Check source's own index signatures if present.
-		has_matching_src_idx := false
-		s_idx_count := len(ct.object_index_infos(&c.store, sobj))
-		for j in 0 ..< s_idx_count {
-			s_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, source))[j]
-			if s_idx.key_type == t_idx.key_type ||
-				(s_idx.key_type == ct.TYPE_STRING && (t_idx.key_type == ct.TYPE_NUMBER || ct.store_kind(&c.store, t_idx.key_type) == .Template_Literal)) {
-				has_matching_src_idx = true
-				r := _relate_types(c, s_idx.value_type, t_idx.value_type, kind, false)
+			// Check source's own index signatures if present (lazily instantiated from `s_owner`).
+			has_matching_src_idx := false
+			s_idx_count := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, s_owner)))
+			seen_s_idx_keys: [4]ct.Type_Id = ---
+			seen_s_idx_n := 0
+			for j in 0 ..< s_idx_count {
+				s_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, s_owner))[j]
+				if s_lazy {
+					if s_ref_mapper == ct.MAPPER_ID_NONE {
+						s_ref_mapper = _build_base_ref_mapper(c, source, s_owner)
+					}
+					if s_ref_mapper != ct.MAPPER_ID_NONE {
+						s_idx.key_type = instantiate_type(c, s_idx.key_type, s_ref_mapper)
+						s_idx.value_type = instantiate_type(c, s_idx.value_type, s_ref_mapper)
+					}
+					dup_s_key := false
+					for k in 0 ..< seen_s_idx_n {
+						if seen_s_idx_keys[k] == s_idx.key_type {
+							dup_s_key = true
+							break
+						}
+					}
+					if dup_s_key {
+						continue
+					}
+					if seen_s_idx_n < len(seen_s_idx_keys) {
+						seen_s_idx_keys[seen_s_idx_n] = s_idx.key_type
+						seen_s_idx_n += 1
+					}
+				}
+				if s_idx.key_type == t_idx.key_type ||
+					(s_idx.key_type == ct.TYPE_STRING && (t_idx.key_type == ct.TYPE_NUMBER || ct.store_kind(&c.store, t_idx.key_type) == .Template_Literal)) {
+					has_matching_src_idx = true
+					r := _relate_types(c, s_idx.value_type, t_idx.value_type, kind, false)
+					if r == .False {
+						return .False
+					}
+					result = ct.ternary_and(result, r)
+				}
+			}
+
+			// For anonymous / object-literal / type-alias sources WITHOUT call or construct signatures
+			// (or when target index value is `any`, e.g. `Record<string, any>`), verify every property
+			// whose key matches `t_idx.key_type`.
+			// Note: in TS, interfaces and callable/constructable objects (e.g. `() => 1`) do NOT have
+			// implicit index signatures for stricter value types (`Json`, `unknown`, `number`, ...).
+			sobj_now := ct.store_object(&c.store, s_owner)
+			s_obj_flags := ct.store_object_flags(&c.store, source)
+			has_sigs := len(ct.object_call_sigs(&c.store, sobj_now)) > 0 || len(ct.object_construct_sigs(&c.store, sobj_now)) > 0
+			is_implicit_indexable := ((!has_sigs) && ((.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags))) || t_idx.value_type == ct.TYPE_ANY
+			if !has_matching_src_idx && !is_implicit_indexable {
+				return .False
+			}
+
+			// Fast skip: every property value is assignable/subtype/comparable to `any` (zero property materialization!).
+			if t_idx.value_type == ct.TYPE_ANY && kind != .Identity {
+				continue
+			}
+
+			t_idx_flags := ct.store_flags(&c.store, t_idx.key_type)
+			s_prop_count := len(ct.object_props(&c.store, ct.store_object(&c.store, s_owner)))
+			for j in 0 ..< s_prop_count {
+				sp_shape := ct.object_props(&c.store, ct.store_object(&c.store, s_owner))[j]
+				prop_str := atom_str(c, sp_shape.name)
+				is_sym_prop := _is_unique_symbol_key_str(prop_str)
+				if (.ES_Symbol in t_idx_flags) || (.Unique_ES_Symbol in t_idx_flags) {
+					if !is_sym_prop {
+						continue
+					}
+				} else {
+					if is_sym_prop {
+						continue
+					}
+					if t_idx.key_type != ct.TYPE_STRING {
+						if !_match_pattern_index_key(c, t_idx.key_type, prop_str, 0) {
+							continue
+						}
+					}
+				}
+				sp_info := sp_shape
+				if s_lazy {
+					if inst_sp, ok := get_instantiated_property_of_ref(c, source, sp_shape.name); ok {
+						sp_info = inst_sp
+					}
+				}
+				prop_val_t := sp_info.type_id
+				if (.Optional in sp_info.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+					prop_val_t, _ = ct.make_union2(&c.store, prop_val_t, ct.TYPE_UNDEFINED)
+				}
+				r := _relate_types(c, prop_val_t, t_idx.value_type, kind, check_excess)
 				if r == .False {
+					if c.relater.report_errors && !c.relater.mismatch.has_mismatch {
+						c.relater.mismatch = Mismatch_Info{
+							has_mismatch = true,
+							source       = prop_val_t,
+							target       = t_idx.value_type,
+							prop_name    = sp_info.name,
+						}
+					}
 					return .False
 				}
 				result = ct.ternary_and(result, r)
 			}
 		}
-
-		// For anonymous / object-literal / type-alias sources WITHOUT call or construct signatures
-		// (or when target index value is `any`, e.g. `Record<string, any>`), verify every property
-		// whose key matches `t_idx.key_type`.
-		// Note: in TS, interfaces and callable/constructable objects (e.g. `() => 1`) do NOT have
-		// implicit index signatures for stricter value types (`Json`, `unknown`, `number`, ...).
-		sobj_now := ct.store_object(&c.store, source)
-		s_obj_flags := ct.store_object_flags(&c.store, source)
-		has_sigs := len(ct.object_call_sigs(&c.store, sobj_now)) > 0 || len(ct.object_construct_sigs(&c.store, sobj_now)) > 0
-		is_implicit_indexable := ((!has_sigs) && ((.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags))) || t_idx.value_type == ct.TYPE_ANY
-		if !has_matching_src_idx && !is_implicit_indexable {
-			return .False
-		}
-
-		t_idx_flags := ct.store_flags(&c.store, t_idx.key_type)
-		s_prop_count := len(ct.object_props(&c.store, ct.store_object(&c.store, source)))
-		for j in 0 ..< s_prop_count {
-			sp_info := ct.object_props(&c.store, ct.store_object(&c.store, source))[j]
-			prop_str := atom_str(c, sp_info.name)
-			is_sym_prop := _is_unique_symbol_key_str(prop_str)
-			if (.ES_Symbol in t_idx_flags) || (.Unique_ES_Symbol in t_idx_flags) {
-				if !is_sym_prop {
-					continue
-				}
-			} else {
-				if is_sym_prop {
-					continue
-				}
-				if t_idx.key_type != ct.TYPE_STRING {
-					if !_match_pattern_index_key(c, t_idx.key_type, prop_str, 0) {
-						continue
-					}
-				}
-			}
-			prop_val_t := sp_info.type_id
-			if (.Optional in sp_info.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
-				prop_val_t, _ = ct.make_union2(&c.store, prop_val_t, ct.TYPE_UNDEFINED)
-			}
-			r := _relate_types(c, prop_val_t, t_idx.value_type, kind, check_excess)
-			if r == .False {
-				if c.relater.report_errors && !c.relater.mismatch.has_mismatch {
-					c.relater.mismatch = Mismatch_Info{
-						has_mismatch = true,
-						source       = prop_val_t,
-						target       = t_idx.value_type,
-						prop_name    = sp_info.name,
-					}
-				}
-				return .False
-			}
-			result = ct.ternary_and(result, r)
-		}
 	}
 
-	// 3. Call signatures: every target call signature must be matched by at least one source call signature.
-	t_call_shape_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, t_owner)))
-	if t_call_shape_count > 0 {
-		if len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, s_owner))) == 0 {
-			return .False
-		}
-		if t_lazy {
-			ensure_object_members_resolved(c, target)
-			t_owner = target
-			t_lazy = false
-		}
-		if s_lazy {
-			ensure_object_members_resolved(c, source)
-			s_owner = source
-			s_lazy = false
-		}
-		t_call_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, target)))
-		s_call_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, source)))
+	// 3. Call signatures: every target call signature must be matched by at least one source call signature
+	//    (lazily instantiated on demand from `t_owner`/`s_owner`, failing fast on first mismatch!).
+	t_call_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, t_owner)))
+	if t_call_count > 0 {
+		s_call_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, s_owner)))
 		if s_call_count == 0 {
 			return .False
 		}
+		s_inst_stack: [16]ct.Sig_Id = ---
+		s_inst_sigs: []ct.Sig_Id
+		s_inst_heap := false
+		if s_lazy && s_call_count > 1 {
+			s_inst_sigs, s_inst_heap = _stack_or_heap_alloc(ct.Sig_Id, s_inst_stack[:], s_call_count, c.heap_alloc)
+			for k in 0 ..< len(s_inst_sigs) {
+				s_inst_sigs[k] = ct.SIG_ID_NONE
+			}
+		}
+		defer if s_inst_heap {
+			delete(s_inst_sigs, c.heap_alloc)
+		}
+
+		same_call_owner := s_owner == t_owner && s_call_count == t_call_count && s_call_count > 1
 		for i in 0 ..< t_call_count {
-			tsig_id := ct.object_call_sigs(&c.store, ct.store_object(&c.store, target))[i]
-			if t_may_have_this {
+			if _probe_budget_exceeded(c) {
+				c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
+				c.relater.had_unreliable_cutoff = true
+				return .Maybe
+			}
+			tsig_id := ct.object_call_sigs(&c.store, ct.store_object(&c.store, t_owner))[i]
+			if t_lazy {
+				tsig_id = _instantiate_ref_sig(c, target, t_owner, tsig_id, false, &t_ref_mapper)
+			} else if t_may_have_this {
 				tsig_id = _relater_instantiate_this_in_sig(c, tsig_id, target, &t_this_mapper, &t_this_mapper_checked)
 			}
+			tsig_ptr := ct.store_signature(&c.store, tsig_id)
+			t_fixed_arity := len(tsig_ptr.params) if (tsig_ptr != nil && !tsig_ptr.has_rest) else -1
+
 			loop_maybe_start := len(c.relater.maybe_keys)
 			loop_unreliable_start := c.relater.had_unreliable_cutoff
 			matched := ct.Ternary.False
-			for j in 0 ..< s_call_count {
+			for step in 0 ..< s_call_count {
+				// When relating two instantiations of the SAME overloaded interface (e.g. HandlerInterface),
+				// try matching position `j == i` first so overload `i` resolves in O(1) instead of O(N)!
+				j := step
+				if same_call_owner {
+					if step == 0 {
+						j = i
+					} else if step <= i {
+						j = step - 1
+					}
+				}
+				if s_lazy && t_fixed_arity >= 0 && (j >= len(s_inst_sigs) || s_inst_sigs[j] == ct.SIG_ID_NONE) {
+					raw_ssig := ct.object_call_sigs(&c.store, ct.store_object(&c.store, s_owner))[j]
+					if _raw_sig_exceeds_fixed_arity(&c.store, raw_ssig, t_fixed_arity) {
+						continue
+					}
+				}
 				saved_maybe := len(c.relater.maybe_keys)
 				saved_unreliable := c.relater.had_unreliable_cutoff
-				ssig_id := ct.object_call_sigs(&c.store, ct.store_object(&c.store, source))[j]
-				if s_may_have_this {
-					ssig_id = _relater_instantiate_this_in_sig(c, ssig_id, source, &s_this_mapper, &s_this_mapper_checked)
+				ssig_id: ct.Sig_Id
+				if s_lazy {
+					if j < len(s_inst_sigs) && s_inst_sigs[j] != ct.SIG_ID_NONE {
+						ssig_id = s_inst_sigs[j]
+					} else {
+						raw_ssig := ct.object_call_sigs(&c.store, ct.store_object(&c.store, s_owner))[j]
+						ssig_id = _instantiate_ref_sig(c, source, s_owner, raw_ssig, false, &s_ref_mapper)
+						if j < len(s_inst_sigs) {
+							s_inst_sigs[j] = ssig_id
+						}
+					}
+				} else {
+					ssig_id = ct.object_call_sigs(&c.store, ct.store_object(&c.store, s_owner))[j]
+					if s_may_have_this {
+						ssig_id = _relater_instantiate_this_in_sig(c, ssig_id, source, &s_this_mapper, &s_this_mapper_checked)
+					}
 				}
 				r := _relate_signatures(c, ssig_id, tsig_id, kind)
 				if r == .True {
@@ -1942,29 +2090,35 @@ _relate_object_members :: proc(
 	}
 
 	// 4. Construct signatures: every target construct signature must be matched by at least one source construct sig.
-	t_ctor_shape_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, t_owner)))
-	if t_ctor_shape_count > 0 {
-		if len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, s_owner))) == 0 {
-			return .False
-		}
-		if t_lazy {
-			ensure_object_members_resolved(c, target)
-			t_owner = target
-			t_lazy = false
-		}
-		if s_lazy {
-			ensure_object_members_resolved(c, source)
-			s_owner = source
-			s_lazy = false
-		}
-		t_ctor_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target)))
-		s_ctor_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, source)))
+	t_ctor_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, t_owner)))
+	if t_ctor_count > 0 {
+		s_ctor_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, s_owner)))
 		if s_ctor_count == 0 {
 			return .False
 		}
+		s_ctor_stack: [16]ct.Sig_Id = ---
+		s_inst_ctors: []ct.Sig_Id
+		s_ctor_heap := false
+		if s_lazy && s_ctor_count > 1 {
+			s_inst_ctors, s_ctor_heap = _stack_or_heap_alloc(ct.Sig_Id, s_ctor_stack[:], s_ctor_count, c.heap_alloc)
+			for k in 0 ..< len(s_inst_ctors) {
+				s_inst_ctors[k] = ct.SIG_ID_NONE
+			}
+		}
+		defer if s_ctor_heap {
+			delete(s_inst_ctors, c.heap_alloc)
+		}
+
 		for i in 0 ..< t_ctor_count {
-			tsig_id := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target))[i]
-			if t_may_have_this {
+			if _probe_budget_exceeded(c) {
+				c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
+				c.relater.had_unreliable_cutoff = true
+				return .Maybe
+			}
+			tsig_id := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, t_owner))[i]
+			if t_lazy {
+				tsig_id = _instantiate_ref_sig(c, target, t_owner, tsig_id, true, &t_ref_mapper)
+			} else if t_may_have_this {
 				tsig_id = _relater_instantiate_this_in_sig(c, tsig_id, target, &t_this_mapper, &t_this_mapper_checked)
 			}
 			loop_maybe_start := len(c.relater.maybe_keys)
@@ -1973,9 +2127,22 @@ _relate_object_members :: proc(
 			for j in 0 ..< s_ctor_count {
 				saved_maybe := len(c.relater.maybe_keys)
 				saved_unreliable := c.relater.had_unreliable_cutoff
-				ssig_id := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, source))[j]
-				if s_may_have_this {
-					ssig_id = _relater_instantiate_this_in_sig(c, ssig_id, source, &s_this_mapper, &s_this_mapper_checked)
+				ssig_id: ct.Sig_Id
+				if s_lazy {
+					if j < len(s_inst_ctors) && s_inst_ctors[j] != ct.SIG_ID_NONE {
+						ssig_id = s_inst_ctors[j]
+					} else {
+						raw_ssig := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, s_owner))[j]
+						ssig_id = _instantiate_ref_sig(c, source, s_owner, raw_ssig, true, &s_ref_mapper)
+						if j < len(s_inst_ctors) {
+							s_inst_ctors[j] = ssig_id
+						}
+					}
+				} else {
+					ssig_id = ct.object_construct_sigs(&c.store, ct.store_object(&c.store, s_owner))[j]
+					if s_may_have_this {
+						ssig_id = _relater_instantiate_this_in_sig(c, ssig_id, source, &s_this_mapper, &s_this_mapper_checked)
+					}
 				}
 				r := _relate_signatures(c, ssig_id, tsig_id, kind)
 				if r == .True {
@@ -2326,7 +2493,7 @@ _relate_tuples :: proc(
 		clear(&c.relater.maybe_keys)
 		c.relater.had_unreliable_cutoff = false
 	}
-	if c.members_resolving_depth == 0 {
+	if c.members_resolving_depth == 0 && c.relater.probe_inst_limit == 0 {
 		res_flag := u8(ct.Relation_Result.Succeeded) if res == .True else u8(ct.Relation_Result.Failed)
 		_ = ct.relation_cache_put(tup_cache, source, target, res_flag, 0)
 	}
@@ -3120,7 +3287,7 @@ _relate_type_level :: proc(
 			clear(&c.relater.maybe_keys)
 			c.relater.had_unreliable_cutoff = false
 		}
-		if c.members_resolving_depth == 0 {
+		if c.members_resolving_depth == 0 && c.relater.probe_inst_limit == 0 {
 			res_flag := u8(ct.Relation_Result.Succeeded) if res == .True else u8(ct.Relation_Result.Failed)
 			_ = ct.relation_cache_put(cache, source, target, res_flag, 0)
 		}
@@ -4207,8 +4374,16 @@ is_deeply_nested_type :: proc(
 	if c == nil || len(stack) < depth_limit || t == ct.TYPE_NONE {
 		return false
 	}
-	target := _recursion_identity_target(c, t)
-	if ct.store_kind(&c.store, target) == .Intersection {
+	target := t
+	th := ct.store_header(&c.store, target)
+	if th != nil && (th.kind == .Indexed_Access || th.kind == .Substitution) {
+		target = _recursion_identity_target(c, t)
+		th = ct.store_header(&c.store, target)
+	}
+	if th == nil {
+		return false
+	}
+	if th.kind == .Intersection {
 		if inter := ct.store_intersection(&c.store, target); inter != nil {
 			for m in inter.types {
 				if is_deeply_nested_type(c, m, stack, depth_limit, keys) {
@@ -4222,21 +4397,38 @@ is_deeply_nested_type :: proc(
 	if !has_id {
 		return false
 	}
+
+	// Fuse same-identity counting AND mutually-recursive generic wrapper detection into a
+	// single pass over `stack`. Bit 63 (`RELATER_KEY_WRAPPED`) avoids `store_header` lookups
+	// for direct Object frames (99%+ of stack entries) inside the hot loop!
+	check_inc_refs := th.kind == .Object && (.Reference in th.object_flags)
 	count := 0
 	last_id := ct.TYPE_NONE
+	inc_refs := 0
+	last_ref := ct.TYPE_NONE
 	keys_n := len(keys)
 	for st, i in stack {
-		st_key: u64
+		raw_key: u64
 		if i < keys_n {
-			st_key = keys[i]
-			if st_key == RELATER_KEY_UNSET {
-				st_key, _ = _recursion_identity_key(c, _recursion_identity_target(c, st))
-				keys[i] = st_key
+			raw_key = keys[i]
+			if raw_key == RELATER_KEY_UNSET {
+				st_t := _recursion_identity_target(c, st)
+				st_k, _ := _recursion_identity_key(c, st_t)
+				if st_t != st {
+					st_k |= RELATER_KEY_WRAPPED
+				}
+				raw_key = st_k
+				keys[i] = raw_key
 			}
 		} else {
-			st_target := _recursion_identity_target(c, st)
-			st_key, _ = _recursion_identity_key(c, st_target)
+			st_t := _recursion_identity_target(c, st)
+			st_k, _ := _recursion_identity_key(c, st_t)
+			if st_t != st {
+				st_k |= RELATER_KEY_WRAPPED
+			}
+			raw_key = st_k
 		}
+		st_key := raw_key & ~RELATER_KEY_WRAPPED
 		if st_key == id_key {
 			if st >= last_id {
 				count += 1
@@ -4246,38 +4438,17 @@ is_deeply_nested_type :: proc(
 			}
 			last_id = st
 		}
+		if check_inc_refs && (st_key >> 56) == 1 {
+			st_t := _recursion_identity_target(c, st) if (raw_key & RELATER_KEY_WRAPPED) != 0 else st
+			if st_t >= last_ref {
+				inc_refs += 1
+			}
+			last_ref = st_t
+		}
 	}
-	// Detect mutually-recursive expanding generic wrapper chains (e.g. `ZodOptional<ZodNullable<ZodDefault<...>>>`
-	// or `MergeQueryBuilder -> Wheneable -> Matched -> ...`): compare against generic `Type_Reference`
-	// frames on `stack` (ignoring intermediate anonymous method-signature wrapper objects whose Type_Ids
-	// are allocated immediately after their return types!). Finite pre-existing nested generics have
-	// strictly decreasing Type_Ids as they unwrap and never trigger this guard.
-	if th := ct.store_header(&c.store, target); th != nil && th.kind == .Object && (.Reference in th.object_flags) {
-		inc_refs := 0
-		last_ref := ct.TYPE_NONE
-		for st, i in stack {
-			if i < keys_n {
-				st_key := keys[i]
-				if st_key == RELATER_KEY_UNSET {
-					st_key, _ = _recursion_identity_key(c, _recursion_identity_target(c, st))
-					keys[i] = st_key
-				}
-				if (st_key >> 56) != 1 {
-					continue
-				}
-			}
-			st_t := _recursion_identity_target(c, st)
-			if sth := ct.store_header(&c.store, st_t); sth != nil && sth.kind == .Object &&
-				((.Reference in sth.object_flags) || sth.symbol != binder.SYMBOL_ID_NONE) {
-				if st_t >= last_ref {
-					inc_refs += 1
-				}
-				last_ref = st_t
-			}
-		}
-		if inc_refs >= 2 && target > last_ref && (count >= 1 || _generic_ref_nesting_depth(c, target, 0) >= 3) {
-			return true
-		}
+	if check_inc_refs && inc_refs >= 2 &&
+		((count >= 1 && target > last_id) || (target > last_ref && _generic_ref_nesting_depth(c, target, 0) >= 3)) {
+		return true
 	}
 	return false
 }
@@ -4372,15 +4543,16 @@ _can_use_variance_fast_path :: proc(c: ^Checker, target_type: ct.Type_Id) -> (ca
 			return false, false
 		}
 	}
-	// Always allow built-in Array/ReadonlyArray and already-cached variances inside a probe,
-	// and allow 1 level of nested probing so mutually recursive builders (`A -> B -> A`) hit
-	// the `is_mutual_cycle` fast short-circuit immediately instead of structurally expanding `B`!
+	// Always allow built-in Array/ReadonlyArray and already-cached variances inside a probe.
+	// Never launch nested uncached empirical probes (`stack_len >= 1`): `_get_type_param_variances_ex`
+	// still allows explicit `in`/`out` annotations if called, while structural fallback runs under
+	// the tight per-probe budget.
 	_ensure_globals_cached(c)
 	if t_can == c.global_array_sym || t_can == c.global_readonly_array_sym ||
 		_relater_variance_cache_has(&c.variance_cache, t_can) {
 		return true, false
 	}
-	return stack_len < 2, false
+	return false, false
 }
 
 @(private = "package", require_results)
@@ -4396,11 +4568,13 @@ _build_base_ref_mapper :: proc(c: ^Checker, ref_id, target_id: ct.Type_Id) -> ct
 	if tobj == nil {
 		return ct.MAPPER_ID_NONE
 	}
+	this_tps: [dynamic; 8]ct.Type_Id
+	_collect_hierarchy_this_types(c, target_id, &this_tps)
+
 	t_tps := ct.object_type_params(&c.store, tobj)
 	o_args := ct.object_type_args(&c.store, obj)
 	n_tp := min(len(t_tps), len(o_args))
-	has_this := tobj.this_type != ct.TYPE_NONE
-	total := n_tp + (1 if has_this else 0)
+	total := n_tp + len(this_tps)
 	if total == 0 {
 		return ct.MAPPER_ID_NONE
 	}
@@ -4423,12 +4597,148 @@ _build_base_ref_mapper :: proc(c: ^Checker, ref_id, target_id: ct.Type_Id) -> ct
 		tps[i] = t_tps[i]
 		args[i] = o_args[i]
 	}
-	if has_this {
-		tps[n_tp] = tobj.this_type
-		args[n_tp] = ref_id
+	for tp, i in this_tps {
+		tps[n_tp + i] = tp
+		args[n_tp + i] = ref_id
 	}
 	m, _ := ct.make_array_mapper(&c.store, tps, args)
+	if ref_obj := ct.store_object(&c.store, ref_id); ref_obj != nil {
+		ref_obj.mapper = m
+	}
 	return m
+}
+
+// Lazily instantiate a single call or construct signature of an unmaterialized generic
+// `Type_Reference`, rebinding any signature-local type parameter constraints/defaults
+// that reference outer class/interface type parameters.
+// Sound O(1) pre-filter: returns true iff uninstantiated `raw_sid` definitely requires more
+// non-void/non-undefined/non-any arguments than `t_fixed_arity`, avoiding wasted lazy
+// instantiation on incompatible overloads of giant interfaces (e.g. `HandlerInterface`).
+@(private = "file", require_results)
+_raw_sig_exceeds_fixed_arity :: #force_inline proc "contextless" (
+	s: ^ct.Type_Store,
+	raw_sid: ct.Sig_Id,
+	t_fixed_arity: int,
+) -> bool {
+	raw_s := ct.store_signature(s, raw_sid)
+	if raw_s == nil || raw_s.has_rest || int(raw_s.min_arg_count) <= t_fixed_arity {
+		return false
+	}
+	if t_fixed_arity >= len(raw_s.params) {
+		return false
+	}
+	extra_t := raw_s.params[t_fixed_arity].type_id
+	if extra_t == ct.TYPE_NONE {
+		return false
+	}
+	ef := ct.store_flags(s, extra_t)
+	return (ef & ({.Any, .Unknown, .Void, .Undefined} | ct.TYPE_FLAGS_INSTANTIABLE | ct.TYPE_FLAGS_UNION_OR_INTERSECTION)) == {}
+}
+
+@(private = "package", require_results)
+_instantiate_ref_sig :: proc(
+	c: ^Checker,
+	ref_id, owner_id: ct.Type_Id,
+	raw_sid: ct.Sig_Id,
+	is_construct: bool,
+	mapper_slot: ^ct.Mapper_Id,
+) -> ct.Sig_Id {
+	if raw_sid == ct.SIG_ID_NONE {
+		return ct.SIG_ID_NONE
+	}
+	m := mapper_slot^
+	if m == ct.MAPPER_ID_NONE {
+		m = _build_base_ref_mapper(c, ref_id, owner_id)
+		mapper_slot^ = m
+	}
+	if m == ct.MAPPER_ID_NONE {
+		return raw_sid
+	}
+	inst := instantiate_signature(c, raw_sid, m)
+	if is_construct {
+		return inst
+	}
+	return _rebind_ref_sig_tparams(c, inst, m)
+}
+
+@(private = "file", require_results)
+_rebind_ref_sig_tparams :: proc(
+	c: ^Checker,
+	sig_id: ct.Sig_Id,
+	outer_mapper: ct.Mapper_Id,
+) -> ct.Sig_Id {
+	if sig_id == ct.SIG_ID_NONE || outer_mapper == ct.MAPPER_ID_NONE {
+		return sig_id
+	}
+	sig := ct.store_signature(&c.store, sig_id)
+	if sig == nil || len(sig.type_params) == 0 {
+		return sig_id
+	}
+	old_stack: [8]ct.Type_Id = ---
+	old_tps, old_heap := _stack_or_heap_copy(sig.type_params, old_stack[:], c.heap_alloc)
+	if len(old_tps) == 0 {
+		return sig_id
+	}
+	defer if old_heap {
+		delete(old_tps, c.heap_alloc)
+	}
+
+	new_stack: [8]ct.Type_Id = ---
+	new_tps, new_heap := _stack_or_heap_alloc(ct.Type_Id, new_stack[:], len(old_tps), c.heap_alloc)
+	if len(new_tps) != len(old_tps) {
+		return sig_id
+	}
+	defer if new_heap {
+		delete(new_tps, c.heap_alloc)
+	}
+
+	any_changed := false
+	for tp, i in old_tps {
+		new_tps[i] = tp
+		tpd := ct.store_type_param(&c.store, tp)
+		if tpd == nil {
+			continue
+		}
+		orig_con := tpd.constraint
+		orig_def := tpd.default_type
+		inst_con := instantiate_type(c, orig_con, outer_mapper) if orig_con != ct.TYPE_NONE else ct.TYPE_NONE
+		inst_def := instantiate_type(c, orig_def, outer_mapper) if orig_def != ct.TYPE_NONE else ct.TYPE_NONE
+		if inst_con != orig_con || inst_def != orig_def {
+			tpd2 := ct.store_type_param(&c.store, tp)
+			if cloned, c_err := ct.make_type_param(&c.store, tpd2.symbol, tpd2.name, inst_con, inst_def, tpd2.is_this_type, tpd2.is_const); c_err == nil {
+				new_tps[i] = cloned
+				any_changed = true
+			}
+		}
+	}
+	if !any_changed {
+		return sig_id
+	}
+
+	rebind_mapper, m_err := ct.make_array_mapper(&c.store, old_tps, new_tps)
+	if m_err != nil || rebind_mapper == ct.MAPPER_ID_NONE {
+		return sig_id
+	}
+	for tp in new_tps {
+		tpd := ct.store_type_param(&c.store, tp)
+		if tpd == nil {
+			continue
+		}
+		con := tpd.constraint
+		def := tpd.default_type
+		if con != ct.TYPE_NONE {
+			nc := instantiate_type(c, con, rebind_mapper)
+			ct.store_type_param(&c.store, tp).constraint = nc
+		}
+		if def != ct.TYPE_NONE {
+			nd := instantiate_type(c, def, rebind_mapper)
+			ct.store_type_param(&c.store, tp).default_type = nd
+		}
+	}
+
+	rebound_sid := instantiate_signature(c, sig_id, rebind_mapper, false)
+	_ = ct.store_signature_set_type_params(&c.store, rebound_sid, new_tps)
+	return rebound_sid
 }
 
 @(private = "file", require_results)
@@ -5031,12 +5341,30 @@ _relate_same_target_via_variance :: proc(
 		return .Unknown, false
 	}
 
-	// Copy type arguments BEFORE `_get_type_param_variances_ex` because variance probing may grow store arrays.
+	// Pre-filter identical args BEFORE copying or probing variance:
+	// - If ALL args are identical, immediately return `.True, true` (zero variance probing!).
+	// - Otherwise measure variance ONLY for differing parameter indices (`needed_mask`).
 	n_raw := min(len(src_args_in), len(tgt_args_in))
 	if n_raw == 0 || len(src_args_in) != len(tgt_args_in) {
 		return .Unknown, false
 	}
+	needed_mask: u64 = 0
+	all_equal := true
+	for i in 0 ..< n_raw {
+		if src_args_in[i] != tgt_args_in[i] {
+			all_equal = false
+			if i < 64 {
+				needed_mask |= (u64(1) << uint(i))
+			} else {
+				needed_mask = ~u64(0)
+			}
+		}
+	}
+	if all_equal {
+		return .True, true
+	}
 
+	// Copy type arguments BEFORE `_get_type_param_variances_ex` because variance probing may grow store arrays.
 	s_stack: [8]ct.Type_Id = ---
 	t_stack: [8]ct.Type_Id = ---
 	s_args, s_heap := _stack_or_heap_copy(src_args_in[:n_raw], s_stack[:], c.heap_alloc)
@@ -5059,7 +5387,7 @@ _relate_same_target_via_variance :: proc(
 		}
 	}
 
-	variances, has_explicit := _get_type_param_variances_ex(c, th.symbol)
+	variances, has_explicit := _get_type_param_variances_ex(c, th.symbol, needed_mask)
 	if len(variances) == 0 {
 		return .Unknown, false
 	}
@@ -5070,12 +5398,12 @@ _relate_same_target_via_variance :: proc(
 
 	result := ct.Ternary.True
 	for i in 0 ..< n {
+		if s_args[i] == t_args[i] {
+			continue
+		}
 		vf := variances[i]
 		// Unmeasurable or unreliable variance must fall back safely to structural comparison!
 		if (.Unmeasurable in vf) || (.Unreliable in vf) {
-			if s_args[i] == t_args[i] {
-				continue
-			}
 			return .Unknown, false
 		}
 

@@ -20,11 +20,16 @@ Mapper_Id :: distinct u32
 
 MAPPER_ID_NONE :: Mapper_Id(0)
 
-// Dense 1-based interned immutable []Type_Id handle into Type_Store.type_lists; 0 is reserved as empty list.
+// Dense 32-bit handle for an interned immutable []Type_Id:
+//   - 0 (`TYPE_LIST_NONE`): empty list
+//   - bit 31 set (`TYPE_LIST_INLINE_BIT | u32(t0)`): inline 1-element list `[t0]` (0 hashing, 0 probing)
+//   - bit 31 clear (1..): 1-based index into Type_Store.type_lists.meta (len >= 2)
 Type_List_Id :: distinct u32
 #assert(size_of(Type_List_Id) == 4 && align_of(Type_List_Id) == 4)
 
-TYPE_LIST_NONE :: Type_List_Id(0)
+TYPE_LIST_NONE        :: Type_List_Id(0)
+TYPE_LIST_INLINE_BIT  :: u32(0x8000_0000)
+TYPE_LIST_INLINE_MASK :: u32(0x7FFF_FFFF)
 
 // Dense 1-based handle into Type_Store.members; 0 is reserved as empty / unresolved.
 Members_Id :: distinct u32

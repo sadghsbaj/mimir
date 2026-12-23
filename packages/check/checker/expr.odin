@@ -3079,6 +3079,9 @@ _is_index_readonly :: proc(c: ^Checker, obj_t, key_t: ct.Type_Id, depth: int = 0
 		return false
 	}
 	if h.kind == .Mapped {
+		if is_ro, handled := _is_mapped_index_readonly(c, obj_t, key_t); handled {
+			return is_ro
+		}
 		res := resolve_mapped_type(c, obj_t)
 		if res != obj_t && res != ct.TYPE_NONE {
 			return _is_index_readonly(c, res, key_t, depth + 1)

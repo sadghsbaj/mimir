@@ -18,12 +18,41 @@ VARIANCE_CACHE_INIT_CAP :: u32(32)
 @(private = "file")
 VARIANCE_FIB_HASH_32 :: u32(2654435769)
 
+// Shape & per-probe budget caps preventing nested empirical variance probing storms
+// on giant fluent builders / 100-overload handler interfaces (`HonoBase`, `HandlerInterface`,
+// `SelectQueryBuilder`). Exceeding these safely falls back to lazy structural comparison.
+@(private = "file")
+VARIANCE_MAX_PROPS :: 64
+
+@(private = "file")
+VARIANCE_MAX_CALL_SIGS :: 8
+
+@(private = "file")
+VARIANCE_MAX_CONSTRUCT_SIGS :: 8
+
+@(private = "file")
+VARIANCE_PROBE_BUDGET_LIMIT :: 1024
+
+@(private = "file")
+VARIANCE_PROBE_DEPTH_LIMIT :: 24
+
+@(private = "file")
+VARIANCE_PROBE_INST_DELTA :: 256
+
+@(private = "file")
+VARIANCE_PROBE_TYPE_DELTA :: 512
+
+@(private = "file")
+VARIANCE_PROBE_SIG_DELTA :: 256
+
 // Cached variance vector for a generic interface, class, or type alias symbol.
 // `sym == binder.SYMBOL_ID_NONE` marks an empty slot.
+// `measured_mask` bit `i` == 1 iff type parameter `i` has been measured (for `i < 64`).
 Variance_Cache_Entry :: struct {
-	sym:          binder.Symbol_Id,
-	variances:    []ct.Variance_Flags,
-	has_explicit: bool,
+	sym:           binder.Symbol_Id,
+	variances:     []ct.Variance_Flags,
+	measured_mask: u64,
+	has_explicit:  bool,
 }
 
 // Per-checker variance table + active cycle-detection stack.
@@ -75,8 +104,9 @@ VARIANCE_MASK_BASE :: ct.Variance_Flags{.Covariant, .Contravariant, .Independent
 get_type_param_variances :: proc(
 	c: ^Checker,
 	sym_id: binder.Symbol_Id,
+	needed_mask: u64 = ~u64(0),
 ) -> []ct.Variance_Flags {
-	vars, _ := _get_type_param_variances_ex(c, sym_id)
+	vars, _ := _get_type_param_variances_ex(c, sym_id, needed_mask)
 	return vars
 }
 
@@ -84,8 +114,9 @@ get_type_param_variances :: proc(
 _get_type_param_variances_ex :: proc(
 	c: ^Checker,
 	sym_id_in: binder.Symbol_Id,
+	needed_mask: u64 = ~u64(0),
 ) -> (variances: []ct.Variance_Flags, has_explicit: bool) {
-	if c == nil || c.pb == nil || sym_id_in == binder.SYMBOL_ID_NONE {
+	if c == nil || c.pb == nil || sym_id_in == binder.SYMBOL_ID_NONE || needed_mask == 0 {
 		return nil, false
 	}
 	sym_id := binder.get_canonical_symbol(c.pb, sym_id_in)
@@ -93,9 +124,21 @@ _get_type_param_variances_ex :: proc(
 		return nil, false
 	}
 
-	// O(1) cache hit.
-	if cached, exp, found := _variance_cache_get(&c.variance_cache, sym_id); found {
-		return cached, exp
+	// O(1) cache hit when all requested parameter positions are already measured.
+	cached_entry := _variance_cache_get_ptr(&c.variance_cache, sym_id)
+	existing_out: []ct.Variance_Flags
+	existing_mask: u64 = 0
+	any_explicit := false
+	if cached_entry != nil {
+		n_cached := len(cached_entry.variances)
+		all_cached_mask := (u64(1) << uint(n_cached)) - 1 if n_cached < 64 else ~u64(0)
+		req_cached := needed_mask & all_cached_mask
+		if (cached_entry.measured_mask & req_cached) == req_cached {
+			return cached_entry.variances, cached_entry.has_explicit
+		}
+		existing_out = cached_entry.variances
+		existing_mask = cached_entry.measured_mask
+		any_explicit = cached_entry.has_explicit
 	}
 
 	// Fast path for built-in Array / ReadonlyArray (always covariant).
@@ -106,7 +149,7 @@ _get_type_param_variances_ex :: proc(
 			return nil, false
 		}
 		arr_v[0] = {.Covariant}
-		_variance_cache_put(&c.variance_cache, sym_id, arr_v, false)
+		_variance_cache_put(&c.variance_cache, sym_id, arr_v, u64(1), false)
 		return arr_v, false
 	}
 
@@ -138,6 +181,13 @@ _get_type_param_variances_ex :: proc(
 	}
 
 	n_params := len(base_tparams)
+	all_mask := (u64(1) << uint(n_params)) - 1 if n_params < 64 else ~u64(0)
+	req_mask := needed_mask & all_mask
+	missing_mask := req_mask & ~existing_mask
+	if missing_mask == 0 && len(existing_out) == n_params {
+		return existing_out, any_explicit
+	}
+
 	tp_stack: [8]ct.Type_Id = ---
 	tparams, tp_heap := _stack_or_heap_copy(base_tparams, tp_stack[:], c.heap_alloc)
 	if len(tparams) != n_params {
@@ -147,13 +197,23 @@ _get_type_param_variances_ex :: proc(
 		delete(tparams, c.heap_alloc)
 	}
 
-	out, out_err := make([]ct.Variance_Flags, n_params, arena.allocator(&c.arena))
-	if out_err != nil {
-		return nil, false
+	out := existing_out
+	if len(out) != n_params {
+		var_buf, out_err := make([]ct.Variance_Flags, n_params, arena.allocator(&c.arena))
+		if out_err != nil {
+			return nil, false
+		}
+		out = var_buf
+		existing_mask = 0
+		missing_mask = req_mask
 	}
 
 	_, _ = append(&c.variance_cache.stack, sym_id)
 	defer _ = pop(&c.variance_cache.stack)
+
+	// Strictly cap empirical variance probing nesting: never launch nested `_probe_subtype_isolated`
+	// probes beyond stack depth 1 (`len(stack) >= 2`). Explicit `in`/`out` annotations are still honored.
+	is_nested_probe := len(c.variance_cache.stack) >= 2
 
 	args_stack: [8]ct.Type_Id = ---
 	args_buf, ab_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], n_params, c.heap_alloc)
@@ -164,27 +224,64 @@ _get_type_param_variances_ex :: proc(
 		delete(args_buf, c.heap_alloc)
 	}
 
-	any_explicit := false
+	shape_checked := false
+	is_giant_shape := false
+	newly_measured: u64 = 0
+	hit_nested_cutoff := false
+
 	for tp, i in tparams {
-		// 1. Honor explicit TS 4.7 `in`, `out`, `in out` variance annotations immediately.
+		bit := u64(1) << uint(i) if i < 64 else u64(0)
+		if i < 64 && (missing_mask & bit) == 0 {
+			continue
+		}
+
+		// 1. Honor explicit TS 4.7 `in`, `out`, `in out` variance annotations immediately (zero probing).
 		ast_flags := _get_type_param_ast_flags(c, tp)
 		if (.In in ast_flags) && (.Out in ast_flags) {
 			out[i] = {.Covariant, .Contravariant}
 			any_explicit = true
+			newly_measured |= bit
 			continue
 		}
 		if .Out in ast_flags {
 			out[i] = {.Covariant}
 			any_explicit = true
+			newly_measured |= bit
 			continue
 		}
 		if .In in ast_flags {
 			out[i] = {.Contravariant}
 			any_explicit = true
+			newly_measured |= bit
 			continue
 		}
 
-		// 2. Empirical probing: instantiate Target<..., Marker, ...> and test Subtype relation!
+		// 2. Never run nested empirical probes (`len(stack) >= 2`): mark `.Unmeasurable` on the
+		//    local return without poisoning the global cache for future top-level queries.
+		if is_nested_probe {
+			out[i] = {.Unmeasurable}
+			hit_nested_cutoff = true
+			continue
+		}
+
+		// 3. Skip empirical marker probing on giant fluent/overloaded shapes (`HonoBase`,
+		//    `HandlerInterface`, `SelectQueryBuilder`), falling back cleanly to lazy structural checks.
+		if !shape_checked {
+			shape_checked = true
+			ensure_object_members_resolved(c, base_t)
+			base_obj_now := ct.store_object(&c.store, base_t)
+			is_giant_shape = base_obj_now == nil ||
+				len(ct.object_props(&c.store, base_obj_now)) > VARIANCE_MAX_PROPS ||
+				len(ct.object_call_sigs(&c.store, base_obj_now)) > VARIANCE_MAX_CALL_SIGS ||
+				len(ct.object_construct_sigs(&c.store, base_obj_now)) > VARIANCE_MAX_CONSTRUCT_SIGS
+		}
+		if is_giant_shape {
+			out[i] = {.Unmeasurable}
+			newly_measured |= bit
+			continue
+		}
+
+		// 4. Empirical probing with tight per-probe relater & instantiation budgets.
 		copy(args_buf, tparams)
 		args_buf[i] = ct.TYPE_MARKER_SUPER
 		ref_super, _ := ct.make_type_reference(&c.store, base_t, args_buf)
@@ -195,26 +292,34 @@ _get_type_param_variances_ex :: proc(
 		save_rel := c.variance_cache.active_reliability
 		c.variance_cache.active_reliability = 0
 
-		is_cov := _probe_subtype_isolated(c, ref_sub, ref_super)
-		is_contra := _probe_subtype_isolated(c, ref_super, ref_sub)
-
 		vf: ct.Variance_Flags
-		if is_cov && is_contra {
-			// Distinguish Independent (unwitnessed) from Bivariant (e.g. method param)!
-			args_buf[i] = ct.TYPE_MARKER_OTHER
-			ref_other, _ := ct.make_type_reference(&c.store, base_t, args_buf)
-			if _probe_subtype_isolated(c, ref_other, ref_super) {
-				vf = {.Independent}
-			} else {
-				vf = {} // Bivariant
-			}
-		} else if is_cov {
-			vf = {.Covariant}
-		} else if is_contra {
-			vf = {.Contravariant}
+		is_cov, cov_exceeded := _probe_subtype_isolated(c, ref_sub, ref_super)
+		if cov_exceeded {
+			vf = {.Unmeasurable}
 		} else {
-			// Neither Sub <: Super nor Super <: Sub -> Invariant!
-			vf = {.Covariant, .Contravariant}
+			is_contra, contra_exceeded := _probe_subtype_isolated(c, ref_super, ref_sub)
+			if contra_exceeded {
+				vf = {.Unmeasurable}
+			} else if is_cov && is_contra {
+				// Distinguish Independent (unwitnessed) from Bivariant (e.g. method param)!
+				args_buf[i] = ct.TYPE_MARKER_OTHER
+				ref_other, _ := ct.make_type_reference(&c.store, base_t, args_buf)
+				is_indep, other_exceeded := _probe_subtype_isolated(c, ref_other, ref_super)
+				if other_exceeded {
+					vf = {.Unmeasurable}
+				} else if is_indep {
+					vf = {.Independent}
+				} else {
+					vf = {} // Bivariant
+				}
+			} else if is_cov {
+				vf = {.Covariant}
+			} else if is_contra {
+				vf = {.Contravariant}
+			} else {
+				// Neither Sub <: Super nor Super <: Sub -> Invariant!
+				vf = {.Covariant, .Contravariant}
+			}
 		}
 
 		if (c.variance_cache.active_reliability & u8(ct.Relation_Result.Reports_Unmeasurable)) != 0 {
@@ -225,9 +330,18 @@ _get_type_param_variances_ex :: proc(
 		}
 		c.variance_cache.active_reliability = save_rel
 		out[i] = vf
+		newly_measured |= bit
 	}
 
-	_variance_cache_put(&c.variance_cache, sym_id, out, any_explicit)
+	if hit_nested_cutoff {
+		if newly_measured != 0 && existing_mask != 0 {
+			_variance_cache_put(&c.variance_cache, sym_id, out, existing_mask | newly_measured, any_explicit)
+		}
+		return out, any_explicit
+	}
+
+	final_mask := (existing_mask | newly_measured) if n_params <= 64 else ~u64(0)
+	_variance_cache_put(&c.variance_cache, sym_id, out, final_mask, any_explicit)
 	return out, any_explicit
 }
 
@@ -253,16 +367,36 @@ _is_variance_marker_ref :: proc "contextless" (c: ^Checker, type_id: ct.Type_Id)
 	return false
 }
 
-// Run a Subtype relation probe in a completely isolated `Relater_State` so outer coinductive
-// stacks and mismatch diagnostics are never polluted by variance probing.
+// Run a Subtype relation probe in a completely isolated `Relater_State` with tight relation
+// and instantiation budgets so outer coinductive stacks, diagnostics, and relation caches
+// are never polluted by `<marker:sub>`/`<marker:super>` probing.
 @(private = "file", require_results)
-_probe_subtype_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> bool {
+_probe_subtype_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> (ok: bool, exceeded: bool) {
 	saved := c.relater
+	saved_inst := c.instantiation_count
+	saved_diags := c.diags
+	c.diags = nil
+
 	_relater_state_init(&c.relater, c.heap_alloc)
+	c.relater.budget_limit = VARIANCE_PROBE_BUDGET_LIMIT
+	c.relater.depth_limit = VARIANCE_PROBE_DEPTH_LIMIT
+	c.relater.probe_inst_limit = saved_inst + VARIANCE_PROBE_INST_DELTA
+	c.relater.probe_type_limit = len(c.store.headers) + VARIANCE_PROBE_TYPE_DELTA
+	c.relater.probe_sig_limit = len(c.store.signatures) + VARIANCE_PROBE_SIG_DELTA
+
 	res := is_type_subtype_of(c, src, tgt)
+
+	hit_budget := _probe_budget_exceeded(c)
+
 	_relater_state_destroy(&c.relater)
 	c.relater = saved
-	return res
+	c.instantiation_count = saved_inst
+	c.diags = saved_diags
+
+	if hit_budget {
+		return false, true
+	}
+	return res, false
 }
 
 // Validate explicit TS 4.7 `in` / `out` variance annotations on a generic interface or class
@@ -331,6 +465,9 @@ _check_explicit_variance_annotations :: proc(
 	_, _ = append(&c.variance_cache.stack, sym_id)
 	defer _ = pop(&c.variance_cache.stack)
 
+	save_rel := c.variance_cache.active_reliability
+	defer c.variance_cache.active_reliability = save_rel
+
 	for tp, i in tparams {
 		node, node_file := _get_type_param_ast_node(c, tp)
 		if node == nil {
@@ -354,8 +491,9 @@ _check_explicit_variance_annotations :: proc(
 		args_buf[i] = ct.TYPE_MARKER_SUB
 		ref_sub, _ := ct.make_type_reference(&c.store, obj_id, args_buf)
 
+		c.variance_cache.active_reliability = 0
 		if want_out {
-			if !_probe_subtype_isolated(c, ref_sub, ref_super) {
+			if ok_sub, exceeded := _probe_subtype_isolated(c, ref_sub, ref_super); !exceeded && !ok_sub {
 				emit_diag(
 					c,
 					err_file,
@@ -367,7 +505,7 @@ _check_explicit_variance_annotations :: proc(
 				)
 			}
 		} else if want_in {
-			if !_probe_subtype_isolated(c, ref_super, ref_sub) {
+			if ok_sup, exceeded := _probe_subtype_isolated(c, ref_super, ref_sub); !exceeded && !ok_sup {
 				emit_diag(
 					c,
 					err_file,
@@ -425,22 +563,22 @@ _variance_slot :: #force_inline proc "contextless" (sym: binder.Symbol_Id, mask:
 }
 
 @(private = "file", require_results)
-_variance_cache_get :: proc "contextless" (
+_variance_cache_get_ptr :: proc "contextless" (
 	vc: ^Variance_Cache,
 	sym: binder.Symbol_Id,
-) -> ([]ct.Variance_Flags, bool, bool) {
+) -> ^Variance_Cache_Entry {
 	if vc == nil || len(vc.entries) == 0 || sym == binder.SYMBOL_ID_NONE {
-		return nil, false, false
+		return nil
 	}
 	mask := vc.mask
 	slot := _variance_slot(sym, mask)
 	for {
-		e := vc.entries[slot]
+		e := &vc.entries[slot]
 		if e.sym == binder.SYMBOL_ID_NONE {
-			return nil, false, false
+			return nil
 		}
 		if e.sym == sym {
-			return e.variances, e.has_explicit, true
+			return e
 		}
 		slot = (slot + 1) & mask
 	}
@@ -451,6 +589,7 @@ _variance_cache_put :: proc(
 	vc: ^Variance_Cache,
 	sym: binder.Symbol_Id,
 	variances: []ct.Variance_Flags,
+	measured_mask: u64,
 	has_explicit: bool,
 ) {
 	if vc == nil || sym == binder.SYMBOL_ID_NONE {
@@ -471,15 +610,17 @@ _variance_cache_put :: proc(
 		e := &vc.entries[slot]
 		if e.sym == binder.SYMBOL_ID_NONE {
 			e^ = Variance_Cache_Entry{
-				sym          = sym,
-				variances    = variances,
-				has_explicit = has_explicit,
+				sym           = sym,
+				variances     = variances,
+				measured_mask = measured_mask,
+				has_explicit  = has_explicit,
 			}
 			vc.count += 1
 			return
 		}
 		if e.sym == sym {
 			e.variances = variances
+			e.measured_mask = measured_mask
 			e.has_explicit = has_explicit
 			return
 		}

@@ -1154,8 +1154,10 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		defer member_builder_pop(c, mb_mark)
 
 		for p in props_snap {
-			// Skip properties already materialized lazily via `get_instantiated_property_of_ref`!
-			if _, already := ct.object_find_prop(&c.store, ct.store_object(&c.store, type_id), p.name); already {
+			// Reuse properties already materialized lazily via `get_instantiated_property_of_ref`
+			// so we always freeze once into exact-sized arena_alloc slices (0 post-freeze reallocs!).
+			if existing, already := ct.object_find_prop(&c.store, ct.store_object(&c.store, type_id), p.name); already {
+				member_builder_add_prop(c, mb_mark, existing^)
 				continue
 			}
 			np := p
@@ -1183,26 +1185,13 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 			}
 			member_builder_add_index_info(c, mb_mark, nii, true)
 		}
-
-		if cur_obj := ct.store_object(&c.store, type_id); cur_obj != nil && cur_obj.members_id == ct.MEMBERS_ID_NONE {
-			member_builder_freeze(c, type_id, mb_mark)
-		} else {
-			mb := &c.member_builder
-			for p in mb.props[mb_mark.props_base:] {
-				if _, already := ct.object_find_prop(&c.store, ct.store_object(&c.store, type_id), p.name); !already {
-					_ = ct.object_add_prop(&c.store, type_id, p)
-				}
-			}
-			for ns in mb.call_sigs[mb_mark.calls_base:] {
-				_ = ct.object_add_call_sig(&c.store, type_id, ns, true)
-			}
-			for ns in mb.construct_sigs[mb_mark.ctors_base:] {
-				_ = ct.object_add_construct_sig(&c.store, type_id, ns, true)
-			}
-			for nii in mb.index_infos[mb_mark.indexes_base:] {
-				_ = ct.object_add_index_info(&c.store, type_id, nii, true)
+		// Preserve any pre-existing base types before freezing exact-sized slices.
+		if cur_obj := ct.store_object(&c.store, type_id); cur_obj != nil && cur_obj.members_id != ct.MEMBERS_ID_NONE {
+			for bt in ct.object_base_types(&c.store, cur_obj) {
+				member_builder_add_base_type(c, mb_mark, bt, true)
 			}
 		}
+		member_builder_freeze(c, type_id, mb_mark)
 		return
 	}
 
@@ -1840,46 +1829,11 @@ _merge_base_type_into_object :: proc(
 	if bk != .Object {
 		return
 	}
-	ensure_object_members_resolved(c, base_id)
-
-	// If `base_id` (or its generic target for a `Type_Reference`) is still mid-resolution on
-	// the active stack (or awaits a pending base merge), defer a follow-up merge once it completes
-	// so no properties/inherited bases are ever lost!
-	bh_check := ct.store_header(&c.store, base_id)
-	base_incomplete := (bh_check != nil && (.Members_Resolving in bh_check.object_flags)) ||
-		(len(c.pending_heritage_merges) > 0 && _has_pending_heritage_dst(c, base_id))
-	if !base_incomplete && bh_check != nil && (.Reference in bh_check.object_flags) {
-		if ref_target := _ref_target_of(c, base_id); ref_target != ct.TYPE_NONE {
-			if th := ct.store_header(&c.store, ref_target); th != nil && (.Members_Resolving in th.object_flags) {
-				base_incomplete = true
-			} else if len(c.pending_heritage_merges) > 0 && _has_pending_heritage_dst(c, ref_target) {
-				base_incomplete = true
-			}
-		}
-	}
-	if base_incomplete {
-		dup := false
-		for entry in c.pending_heritage_merges {
-			if entry.dst == dst_id && entry.base == base_id {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			_, _ = append(&c.pending_heritage_merges, Pending_Heritage_Merge{dst = dst_id, base = base_id})
-		}
-	}
-
-	if mb_mark != nil {
-		member_builder_add_base_type(c, mb_mark^, base_id, true)
-	} else {
-		_ = ct.object_add_base_type(&c.store, dst_id, base_id, true)
-	}
 
 	// If `base_id` is a generic Type_Reference (e.g. `class Sub extends Box<number>`) and `dst`
 	// has a polymorphic `this_type`, instantiate directly from `base.target` mapping
-	// `[type_params -> type_args, target_this_types -> dst.this_type]` so fluent `: this`
-	// methods stay polymorphic on `Sub`!
+	// `[type_params -> type_args, target_this_types -> dst.this_type]` WITHOUT eagerly resolving
+	// `base_id` first — eliminates double heritage instantiation!
 	base_h := ct.store_header(&c.store, base_id)
 	dst_this := ct.store_object(&c.store, dst_id).this_type
 	src_obj_id := base_id
@@ -1931,6 +1885,44 @@ _merge_base_type_into_object :: proc(
 				}
 			}
 		}
+	}
+
+	if src_obj_id == base_id {
+		ensure_object_members_resolved(c, base_id)
+	}
+
+	// If `src_obj_id` (or `base_id` / its generic target for a `Type_Reference`) is still
+	// mid-resolution on the active stack (or awaits a pending base merge), defer a follow-up
+	// merge once it completes so no properties/inherited bases are ever lost!
+	bh_check := ct.store_header(&c.store, src_obj_id)
+	base_incomplete := (bh_check != nil && (.Members_Resolving in bh_check.object_flags)) ||
+		(len(c.pending_heritage_merges) > 0 && _has_pending_heritage_dst(c, src_obj_id))
+	if !base_incomplete && src_obj_id == base_id && bh_check != nil && (.Reference in bh_check.object_flags) {
+		if ref_target := _ref_target_of(c, base_id); ref_target != ct.TYPE_NONE {
+			if th := ct.store_header(&c.store, ref_target); th != nil && (.Members_Resolving in th.object_flags) {
+				base_incomplete = true
+			} else if len(c.pending_heritage_merges) > 0 && _has_pending_heritage_dst(c, ref_target) {
+				base_incomplete = true
+			}
+		}
+	}
+	if base_incomplete {
+		dup := false
+		for entry in c.pending_heritage_merges {
+			if entry.dst == dst_id && entry.base == base_id {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			_, _ = append(&c.pending_heritage_merges, Pending_Heritage_Merge{dst = dst_id, base = base_id})
+		}
+	}
+
+	if mb_mark != nil {
+		member_builder_add_base_type(c, mb_mark^, base_id, true)
+	} else {
+		_ = ct.object_add_base_type(&c.store, dst_id, base_id, true)
 	}
 
 	base := ct.store_object(&c.store, src_obj_id)
@@ -3909,7 +3901,7 @@ get_instantiated_property_of_ref :: proc(
 	return inst_prop, true
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct.Mapper_Id {
 	obj := ct.store_object(&c.store, ref_id)
 	if obj == nil {
@@ -4133,10 +4125,38 @@ get_property_of_type :: proc(
 		}
 		any_opt := false
 		any_ro := false
-		for m, i in members_copy {
+		seen_prim_mask: u8 = 0
+		prop_len := 0
+		for m in members_copy {
+			// Fast skip & dedup for primitive/unit literal unions (`"a" | "b" | ... | "z"`):
+			// unit types with no properties fail immediately; repeated literals of the same
+			// primitive family share the identical apparent prototype property!
+			mf := ct.store_flags(&c.store, m)
+			prim_bit: u8 = 0
+			if (mf & ct.Type_Flags{.Undefined, .Null, .Void, .Never, .Unknown, .Any, .Non_Primitive}) != {} {
+				return {}, false
+			}
+			if (mf & ct.TYPE_FLAGS_STRING_LIKE) != {} {
+				prim_bit = 1
+			} else if (mf & ct.TYPE_FLAGS_NUMBER_LIKE) != {} {
+				prim_bit = 2
+			} else if (mf & ct.TYPE_FLAGS_BOOLEAN_LIKE) != {} {
+				prim_bit = 4
+			} else if (mf & ct.TYPE_FLAGS_ES_SYMBOL_LIKE) != {} {
+				prim_bit = 8
+			} else if (mf & ct.TYPE_FLAGS_BIGINT_LIKE) != {} {
+				prim_bit = 16
+			}
+			if prim_bit != 0 && (seen_prim_mask & prim_bit) != 0 {
+				continue
+			}
+
 			p, ok := get_property_of_type(c, m, prop_name)
 			if !ok {
 				return {}, false
+			}
+			if prim_bit != 0 {
+				seen_prim_mask |= prim_bit
 			}
 			pt := p.type_id
 			if .Optional in p.flags {
@@ -4148,9 +4168,10 @@ get_property_of_type :: proc(
 			if .Readonly in p.flags {
 				any_ro = true
 			}
-			prop_types[i] = pt
+			prop_types[prop_len] = pt
+			prop_len += 1
 		}
-		res_t, _ := ct.make_union(&c.store, prop_types)
+		res_t, _ := ct.make_union(&c.store, prop_types[:prop_len])
 		pf: ct.Prop_Flags
 		if any_opt {
 			pf += {.Optional}
@@ -4217,6 +4238,27 @@ get_property_of_type :: proc(
 		}, true
 
 	case .Mapped:
+		if p, found, handled, is_concrete := get_property_of_mapped_type(c, type_id, prop_name); handled {
+			if found {
+				return p, true
+			}
+			if is_concrete {
+				// Resolved mapped object still inherits global `Object` prototype members (toString/hasOwnProperty).
+				_ensure_globals_cached(c)
+				if c.global_object_sym != binder.SYMBOL_ID_NONE {
+					obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
+					if obj_t != type_id {
+						ensure_object_members_resolved(c, obj_t)
+						if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+							if op, op_ok := ct.object_find_prop(&c.store, base_o, prop_name); op_ok {
+								return op^, true
+							}
+						}
+					}
+				}
+			}
+			return {}, false
+		}
 		resolved := resolve_mapped_type(c, type_id)
 		if resolved != type_id {
 			return get_property_of_type(c, resolved, prop_name)
@@ -4243,6 +4285,10 @@ get_property_of_type :: proc(
 		return {}, false
 
 	case .Intrinsic, .Literal, .Unique_Symbol, .Template_Literal, .String_Mapping, .Substitution:
+		// Fast unit-type skip: null/undefined/void/never/unknown/any/object have no properties.
+		if kind == .Intrinsic && (h.flags & ct.Type_Flags{.Undefined, .Null, .Void, .Never, .Unknown, .Any, .Non_Primitive}) != {} {
+			return {}, false
+		}
 		apparent := get_apparent_type(c, type_id)
 		if apparent != type_id && apparent != ct.TYPE_NONE {
 			return get_property_of_type(c, apparent, prop_name)
@@ -4270,6 +4316,9 @@ get_index_value_of_type :: proc(
 	}
 
 	if h.kind == .Mapped {
+		if vt, found, handled := get_index_value_of_mapped_type(c, obj_t, key_type); handled {
+			return vt, found
+		}
 		res := resolve_mapped_type(c, obj_t)
 		if res != obj_t {
 			return get_index_value_of_type(c, res, key_type)
