@@ -556,6 +556,7 @@ interface PromiseConstructor {
 	new <T>(executor: (resolve: (value: T | PromiseLike<T>) => void, reject: (reason?: any) => void) => void): Promise<T>;
 	all<T extends readonly unknown[] | []>(values: T): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }>;
 	all<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>[]>;
+	allSettled<T extends readonly unknown[] | []>(values: T): Promise<{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }>;
 	allSettled<T>(values: Iterable<T | PromiseLike<T>>): Promise<PromiseSettledResult<Awaited<T>>[]>;
 	race<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>>;
 	any<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>>;
