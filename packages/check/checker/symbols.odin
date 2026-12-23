@@ -2327,6 +2327,7 @@ _populate_class_instance_members :: proc(
 				if el.value.body != nil {
 					continue
 				}
+				existing_type_id := existing.type_id
 				sig_id := _build_signature_from_parts(
 					c,
 					file_id,
@@ -2338,7 +2339,7 @@ _populate_class_instance_members :: proc(
 					true,
 					false,
 				)
-				if m_obj := ct.store_object(&c.store, existing.type_id); m_obj != nil {
+				if m_obj := ct.store_object(&c.store, existing_type_id); m_obj != nil {
 					_, _ = append(&m_obj.call_sigs, sig_id)
 				}
 				continue
@@ -2845,13 +2846,21 @@ _type_refs_any_type_param :: proc(
 			return true
 		}
 	}
-	local_v: _Type_Visit_Set
-	v := visited if visited != nil else &local_v
-	if !_type_visit_enter(v, tid) {
-		return false
-	}
 	h := ct.store_header(&c.store, tid)
 	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Intrinsic, .Literal, .Unique_Symbol, .Type_Parameter:
+		return false
+	}
+	local_v: _Type_Visit_Set = ---
+	v := visited
+	if v == nil {
+		local_v.len = 0
+		v = &local_v
+	}
+	if !_type_visit_enter(v, tid) {
 		return false
 	}
 	#partial switch h.kind {
@@ -4479,7 +4488,12 @@ _instantiate_prop_this_types :: proc(
 	owner_obj_id: ct.Type_Id,
 	receiver_t: ct.Type_Id,
 ) -> ct.Prop_Info {
-	if prop.type_id < ct.TYPE_FIRST_DYNAMIC && prop.write_type_id < ct.TYPE_FIRST_DYNAMIC {
+	// O(1)-cached skip: `this_type` is a Type_Parameter, so any property type without free
+	// type variables (primitives, literals, string[], non-generic objects/methods) can NEVER
+	// mention a hierarchy `this_type` — skip hierarchy walk & graph scan completely!
+	has_r_tv := could_contain_type_variables(c, prop.type_id)
+	has_w_tv := prop.write_type_id != ct.TYPE_NONE && could_contain_type_variables(c, prop.write_type_id)
+	if !has_r_tv && !has_w_tv {
 		return prop
 	}
 	this_tps: [dynamic; 8]ct.Type_Id
@@ -4491,12 +4505,12 @@ _instantiate_prop_this_types :: proc(
 	if len(this_tps) == 1 && this_tps[0] == receiver_t {
 		return prop
 	}
-	needs_r := _type_contains_any_target(c, prop.type_id, this_tps[:], 0)
-	needs_w := prop.write_type_id != ct.TYPE_NONE && _type_contains_any_target(c, prop.write_type_id, this_tps[:], 0)
+	needs_r := has_r_tv && _type_contains_any_target(c, prop.type_id, this_tps[:], 0)
+	needs_w := has_w_tv && _type_contains_any_target(c, prop.write_type_id, this_tps[:], 0)
 	if !needs_r && !needs_w {
 		return prop
 	}
-	targets: [8]ct.Type_Id
+	targets: [8]ct.Type_Id = ---
 	for i in 0 ..< len(this_tps) {
 		targets[i] = receiver_t
 	}
@@ -4530,13 +4544,21 @@ _type_contains_any_target :: proc(
 			return true
 		}
 	}
-	local_v: _Type_Visit_Set
-	v := visited if visited != nil else &local_v
-	if !_type_visit_enter(v, tid) {
-		return false
-	}
 	h := ct.store_header(&c.store, tid)
 	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Intrinsic, .Literal, .Unique_Symbol, .Type_Parameter:
+		return false
+	}
+	local_v: _Type_Visit_Set = ---
+	v := visited
+	if v == nil {
+		local_v.len = 0
+		v = &local_v
+	}
+	if !_type_visit_enter(v, tid) {
 		return false
 	}
 	#partial switch h.kind {

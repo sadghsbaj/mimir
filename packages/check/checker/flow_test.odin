@@ -1406,3 +1406,97 @@ test_flow_deep_elseif_discriminated_union_and_generic_narrowing :: proc(t: ^test
 		_flow_expect_ok(t, &res)
 	}
 }
+
+@(test)
+test_flow_non_union_defensive_guards_do_not_narrow_to_never :: proc(t: ^testing.T) {
+	// 1. Plain non-union object under equality guard (`== null`) MUST NOT narrow to `never`!
+	{
+		res := _flow_check(`
+			function validateEq(user: { name: string; age: number }) {
+				if (user.name == null) {
+					const typo = user.doesNotExist;
+					const bad: boolean = user;
+					return [typo, bad];
+				}
+				return null;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _flow_count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 1)
+		testing.expect_value(t, _flow_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+
+	// 2. Plain non-union object under `typeof` guard MUST NOT narrow to `never`!
+	{
+		res := _flow_check(`
+			function validateTypeof(user: { name: string; age: number }) {
+				if (typeof user.name !== "string") {
+					const typo = user.doesNotExist;
+					const bad: boolean = user;
+					return [typo, bad];
+				}
+				return null;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _flow_count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 1)
+		testing.expect_value(t, _flow_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+
+	// 3. Plain non-union object under truthiness guard (`!user.obj`) MUST NOT narrow to `never`!
+	{
+		res := _flow_check(`
+			function validateTruthy(user: { obj: { x: number }; age: number }) {
+				if (!user.obj) {
+					const typo = user.doesNotExist;
+					const bad: boolean = user;
+					return [typo, bad];
+				}
+				return null;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _flow_count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 1)
+		testing.expect_value(t, _flow_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+
+	// 4. Plain non-union object under type-predicate guard (`!isStr(user.name)`) MUST NOT narrow to `never`!
+	{
+		res := _flow_check(`
+			function isStr(v: unknown): v is string {
+				return typeof v === "string";
+			}
+			function validatePred(user: { name: string; age: number }) {
+				if (!isStr(user.name)) {
+					const typo = user.doesNotExist;
+					const bad: boolean = user;
+					return [typo, bad];
+				}
+				return null;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _flow_count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 1)
+		testing.expect_value(t, _flow_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+
+	// 5. Exhausted declared union STILL narrows to `never` across equality, typeof, truthiness, and predicates!
+	{
+		res := _flow_check(`
+			function assertNever(x: never): never { throw new Error(String(x)); }
+			function isStr(v: unknown): v is string { return typeof v === "string"; }
+			type U = { v: string; a: number } | { v: number; b: boolean };
+			export function exhaustWithPred(u: U): number {
+				if (isStr(u.v)) {
+					return u.a;
+				} else if (typeof u.v === "number") {
+					return u.b ? 1 : 0;
+				} else {
+					return assertNever(u);
+				}
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+}

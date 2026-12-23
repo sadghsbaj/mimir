@@ -426,6 +426,8 @@ check_program_parallel :: proc(
 		_check_worker_entry(&slot)
 		defer diag.bag_destroy(&slot.collected_diags)
 
+		_apply_ts_comment_directives_for_program(prog, &slot.collected_diags, allocator)
+
 		stats.files_checked = slot.files_checked
 		stats.workers_used = 1
 		stats.budget_resets = slot.budget_resets
@@ -495,12 +497,11 @@ check_program_parallel :: proc(
 		}
 	}
 
-	any_failed := false
-	any_errors := diag.bag_has_errors(&prog.diags)
-	if diags != nil {
-		_ = diag.bag_merge_cloned(diags, &prog.diags)
-	}
+	merged_checker: diag.Diag_Bag
+	merged_init_ok := diag.bag_init(&merged_checker, diag.Bag_Options{unlimited = true}, allocator) == .None
+	defer diag.bag_destroy(&merged_checker)
 
+	any_failed := !merged_init_ok
 	for i in 0 ..< actual_workers {
 		slot := &slots[i]
 		stats.files_checked += slot.files_checked
@@ -508,17 +509,22 @@ check_program_parallel :: proc(
 		if slot.failed {
 			any_failed = true
 		}
-		if diag.bag_has_errors(&slot.collected_diags) {
-			any_errors = true
-		}
-		if diags != nil {
-			_ = diag.bag_merge_cloned(diags, &slot.collected_diags)
+		if merged_init_ok && len(slot.collected_diags.items) > 0 {
+			_ = diag.bag_merge_cloned(&merged_checker, &slot.collected_diags)
 		}
 		diag.bag_destroy(&slot.collected_diags)
 	}
 	stats.workers_used = actual_workers
 
+	if merged_init_ok {
+		diag.bag_sort_and_dedup(&merged_checker)
+		_apply_ts_comment_directives_for_program(prog, &merged_checker, allocator)
+	}
+
+	any_errors := diag.bag_has_errors(&prog.diags) || diag.bag_has_errors(&merged_checker)
 	if diags != nil {
+		_ = diag.bag_merge_cloned(diags, &prog.diags)
+		_ = diag.bag_merge_cloned(diags, &merged_checker)
 		diag.bag_sort_and_dedup(diags)
 		return !any_failed && !diag.bag_has_errors(diags), stats
 	}
@@ -638,7 +644,7 @@ _worker_check_one :: proc(
 	fid: binder.File_Id,
 	has_more: bool,
 ) {
-	check_file(c, fid)
+	_check_file_raw(c, fid)
 	slot.files_checked += 1
 
 	// Check memory budget between files (never after the last known file to avoid pointless re-init).

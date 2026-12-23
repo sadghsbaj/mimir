@@ -3870,3 +3870,152 @@ test_generic_class_polymorphic_this_fluent_chaining :: proc(t: ^testing.T) {
 		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
 	}
 }
+
+@(test)
+test_ts_comment_directives_cross_file_parallel_and_regex_safety :: proc(t: ^testing.T) {
+	// 1. Cross-file single-threaded (`a.ts` checked BEFORE `b.ts`, lazily resolving `b.ts`'s exported type error).
+	{
+		files := [2]program.Memory_File{
+			{
+				path = "/app/a.ts",
+				content = `
+					import { bad, badFn } from "./b";
+					export const x: number = bad;
+					export const y: number = badFn();
+				`,
+			},
+			{
+				path = "/app/b.ts",
+				content = `
+					// @ts-expect-error intentional cross-file suppressed error
+					export const bad: number = "oops";
+					export function badFn(): number {
+						// @ts-expect-error intentional suppressed return error
+						return "nope";
+					}
+				`,
+			},
+		}
+		roots := [2]string{"/app/a.ts", "/app/b.ts"}
+		res := check_memory_files(files[:], roots[:])
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Cross-file multi-threaded (`check_program_parallel` with 2 workers across partitions).
+	{
+		files := [4]program.Memory_File{
+			{
+				path = "/app/a.ts",
+				content = `
+					import { bad, badObj } from "./b";
+					export const x: number = bad + badObj.n;
+				`,
+			},
+			{
+				path = "/app/c.ts",
+				content = `
+					import { bad } from "./b";
+					export const cVal: number = bad + 1;
+				`,
+			},
+			{
+				path = "/app/d.ts",
+				content = `
+					export const dVal: string = "ok";
+				`,
+			},
+			{
+				path = "/app/b.ts",
+				content = `
+					// @ts-expect-error suppressed across worker boundaries
+					export const bad: number = "oops";
+					// @ts-expect-error suppressed object initializer mismatch
+					export const badObj: { n: number } = {
+						n: "not a number",
+					};
+				`,
+			},
+		}
+		roots := [4]string{"/app/a.ts", "/app/c.ts", "/app/d.ts", "/app/b.ts"}
+		prog, _ := program.program_load_memory(files[:], roots[:])
+		testing.expect(t, prog != nil, "expected loaded program")
+		defer program.program_destroy(prog)
+
+		diags: diag.Diag_Bag
+		_ = diag.bag_init(&diags, diag.Bag_Options{unlimited = true}, context.allocator)
+		defer diag.bag_destroy(&diags)
+
+		ok, stats := check_program_parallel(prog, &diags, Check_Pool_Options{
+			worker_count            = 2,
+			use_fennel_partitioning = false,
+		})
+		testing.expect(t, stats.workers_used == 2, "expected 2 workers")
+		if !ok {
+			for d in diags.items {
+				log.errorf("unexpected parallel diag code=%v tag=%s expected=%q found=%q", d.code, d.tag, d.expected, d.found)
+			}
+		}
+		testing.expect(t, ok, "expected 0 errors in parallel cross-file @ts-expect-error check")
+		testing.expect_value(t, len(diags.items), 0)
+	}
+
+	// 3. Regex literal containing backtick (`/`/`) or char-class slashes (`/[//]@ts-expect-error/`) MUST NOT corrupt directive scanning.
+	{
+		res := _check_single("const re = /`/;\n" +
+			"const re2 = /[//]@ts-expect-error/;\n" +
+			"const tpl = `${/`/.source}`;\n" +
+			"// @ts-expect-error directive after backtick regex must still work\n" +
+			"const bad: number = \"oops\";\n" +
+			"const ratio = 10 / 2;\n" +
+			"// @ts-expect-error directive after division must still work\n" +
+			"const bad2: string = 123;\n" +
+			"void [re, re2, tpl, bad, ratio, bad2];\n")
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+}
+
+@(test)
+test_hybrid_callable_object_assertion_comparability :: proc(t: ^testing.T) {
+	// 1. Negative: hybrid callable objects with incompatible call signatures MUST emit DIAG_T_INVALID_ASSERTION.
+	{
+		res := _check_single(`
+			type A = { (): string; id: number };
+			type B = { (): number; id: number };
+			declare const a: A;
+			const b = a as B;
+			void b;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_INVALID_ASSERTION), 1)
+	}
+
+	// 2. Negative: hybrid constructable objects with incompatible construct signatures MUST emit DIAG_T_INVALID_ASSERTION.
+	{
+		res := _check_single(`
+			type CA = { new (): string; id: number };
+			type CB = { new (): number; id: number };
+			declare const ca: CA;
+			const cb = ca as CB;
+			void cb;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_INVALID_ASSERTION), 1)
+	}
+
+	// 3. Positive: hybrid callable objects with comparable call signatures and overlapping properties ARE comparable.
+	{
+		res := _check_single(`
+			type A = { (x: string | number): string; id: number; extra?: boolean };
+			type B = { (x: string): string; id?: number };
+			declare const a: A;
+			const b = a as B;
+			void b;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+}

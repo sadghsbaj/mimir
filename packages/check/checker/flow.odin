@@ -1857,6 +1857,20 @@ _narrow_by_logical :: proc(
 }
 
 @(private = "file", require_results)
+_declared_type_is_union :: proc "contextless" (c: ^Checker, declared_t: ct.Type_Id) -> bool {
+	dk := ct.store_kind(&c.store, declared_t)
+	if dk == .Union {
+		return true
+	}
+	if dk == .Substitution {
+		if sub := ct.store_substitution(&c.store, declared_t); sub != nil {
+			return ct.store_kind(&c.store, sub.base_type) == .Union
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _narrow_by_optionality :: proc(
 	w: ^_Flow_Walk,
 	t: ct.Type_Id,
@@ -1876,7 +1890,7 @@ _narrow_by_optionality :: proc(
 		return _get_adjusted_type_with_facts(c, t, facts)
 	}
 	if disc_len, ok := _discriminant_prop_slice(w.target, et); ok {
-		return _narrow_by_discriminant_facts(c, t, et.prop_chain[w.target.prop_len:disc_len], facts)
+		return _narrow_by_discriminant_facts(c, t, et.prop_chain[w.target.prop_len:disc_len], facts, _declared_type_is_union(c, w.declared_type))
 	}
 	return t
 }
@@ -1907,7 +1921,7 @@ _narrow_by_truthiness :: proc(
 
 	// Discriminant truthiness (e.g. `if (r.ok)` on `{ ok: true, v: number } | { ok: false, e: string }`).
 	if disc_len, ok := _discriminant_prop_slice(w.target, et); ok {
-		return _narrow_by_discriminant_facts(c, cur_t, et.prop_chain[w.target.prop_len:disc_len], facts)
+		return _narrow_by_discriminant_facts(c, cur_t, et.prop_chain[w.target.prop_len:disc_len], facts, _declared_type_is_union(c, w.declared_type))
 	}
 
 	// Check const alias to a condition expression up to MAX_CONST_ALIAS_DEPTH (2) levels
@@ -1973,13 +1987,13 @@ _narrow_by_binary :: proc(
 		if left_target.valid {
 			if disc_len, ok := _discriminant_prop_slice(w.target, left_target); ok {
 				val_t := _eval_flow_expr_type(c, w.file_id, right)
-				return _narrow_by_discriminant_equality(c, t, left_target.prop_chain[w.target.prop_len:disc_len], e.op, val_t, assume_true)
+				return _narrow_by_discriminant_equality(c, t, left_target.prop_chain[w.target.prop_len:disc_len], e.op, val_t, assume_true, _declared_type_is_union(c, w.declared_type))
 			}
 		}
 		if right_target.valid {
 			if disc_len, ok := _discriminant_prop_slice(w.target, right_target); ok {
 				val_t := _eval_flow_expr_type(c, w.file_id, left)
-				return _narrow_by_discriminant_equality(c, t, right_target.prop_chain[w.target.prop_len:disc_len], e.op, val_t, assume_true)
+				return _narrow_by_discriminant_equality(c, t, right_target.prop_chain[w.target.prop_len:disc_len], e.op, val_t, assume_true, _declared_type_is_union(c, w.declared_type))
 			}
 		}
 
@@ -2031,7 +2045,7 @@ _narrow_by_typeof :: proc(
 		return _narrow_type_by_typeof_name(c, t, type_name, assume_true)
 	}
 	if disc_len, ok := _discriminant_prop_slice(w.target, et); ok {
-		return _narrow_by_discriminant_typeof(c, t, et.prop_chain[w.target.prop_len:disc_len], type_name, assume_true)
+		return _narrow_by_discriminant_typeof(c, t, et.prop_chain[w.target.prop_len:disc_len], type_name, assume_true, _declared_type_is_union(c, w.declared_type))
 	}
 	return t
 }
@@ -2477,13 +2491,14 @@ _narrow_by_discriminant_equality :: proc(
 	op: syntax.Binary_Op,
 	val_t: ct.Type_Id,
 	assume_true: bool,
+	allow_single_never: bool,
 ) -> ct.Type_Id {
 	if len(props) == 0 {
 		return t
 	}
 	tk := ct.store_kind(&c.store, t)
 	if tk != .Union {
-		if tk == .Object || tk == .Intersection || tk == .Tuple {
+		if allow_single_never && (tk == .Object || tk == .Intersection || tk == .Tuple) {
 			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
 				if _narrow_type_by_equality_type(c, prop_t, op, val_t, assume_true) == ct.TYPE_NEVER {
 					return ct.TYPE_NEVER
@@ -2530,13 +2545,14 @@ _narrow_by_discriminant_facts :: proc(
 	t: ct.Type_Id,
 	props: []str.Atom,
 	facts: _Type_Facts,
+	allow_single_never: bool,
 ) -> ct.Type_Id {
 	if len(props) == 0 {
 		return t
 	}
 	tk := ct.store_kind(&c.store, t)
 	if tk != .Union {
-		if tk == .Object || tk == .Intersection || tk == .Tuple {
+		if allow_single_never && (tk == .Object || tk == .Intersection || tk == .Tuple) {
 			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
 				if _get_adjusted_type_with_facts(c, prop_t, facts) == ct.TYPE_NEVER {
 					return ct.TYPE_NEVER
@@ -2583,13 +2599,14 @@ _narrow_by_discriminant_typeof :: proc(
 	props: []str.Atom,
 	type_name: string,
 	assume_true: bool,
+	allow_single_never: bool,
 ) -> ct.Type_Id {
 	if len(props) == 0 {
 		return t
 	}
 	tk := ct.store_kind(&c.store, t)
 	if tk != .Union {
-		if tk == .Object || tk == .Intersection || tk == .Tuple {
+		if allow_single_never && (tk == .Object || tk == .Intersection || tk == .Tuple) {
 			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
 				if _narrow_type_by_typeof_name(c, prop_t, type_name, assume_true) == ct.TYPE_NEVER {
 					return ct.TYPE_NEVER
@@ -3260,7 +3277,7 @@ _narrow_by_type_predicate :: proc(
 			}
 			res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 			return res
-		} else if tk == .Object || tk == .Intersection || tk == .Tuple {
+		} else if _declared_type_is_union(c, w.declared_type) && (tk == .Object || tk == .Intersection || tk == .Tuple) {
 			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
 				if _get_narrowed_type(c, prop_t, pred.type_id, assume_true, false) == ct.TYPE_NEVER {
 					return ct.TYPE_NEVER
@@ -5590,27 +5607,27 @@ _compute_file_mutated_symbols :: proc(
 		delete(col.heap)
 	}
 
-	for node in f.nodes {
-		#partial switch n in node {
-		case ^ast.Assignment_Expr:
+	// Walk compact `.Assignment` Flow_Nodes instead of all AST nodes (~25x fewer nodes scanned).
+	for fn in f.flow_nodes {
+		if .Assignment not_in fn.flags {
+			continue
+		}
+		nid := fn.node
+		if nid == syntax.NODE_ID_NONE || int(nid) >= len(f.nodes) {
+			continue
+		}
+		#partial switch n in f.nodes[nid] {
+		case ^ast.Ident_Ref:
+			_mark_ident_ref_mutated(c, file_id, n, &col)
+		case ^ast.Ts_Non_Null_Expr:
 			if n != nil {
-				_mark_assign_target_mutated(c, file_id, n.left, &col)
+				if ir, ok := ast.expr_without_parens(n.expression).(^ast.Ident_Ref); ok {
+					_mark_ident_ref_mutated(c, file_id, ir, &col)
+				}
 			}
 		case ^ast.Update_Expr:
 			if n != nil {
 				_mark_simple_assign_target_mutated(c, file_id, n.argument, &col)
-			}
-		case ^ast.For_In_Stmt:
-			if n != nil {
-				if tgt, ok := n.left.(ast.Assign_Target); ok {
-					_mark_assign_target_mutated(c, file_id, tgt, &col)
-				}
-			}
-		case ^ast.For_Of_Stmt:
-			if n != nil {
-				if tgt, ok := n.left.(ast.Assign_Target); ok {
-					_mark_assign_target_mutated(c, file_id, tgt, &col)
-				}
 			}
 		case ^ast.Variable_Declarator:
 			// Only `var` declarations can legally re-declare and mutate an earlier symbol.
@@ -5624,6 +5641,33 @@ _compute_file_mutated_symbols :: proc(
 								sym.value_declaration.file == file_id && sym.value_declaration.node != n.id {
 								_mutated_collector_push(&col, canon)
 							}
+						}
+					}
+				}
+			}
+		case ^ast.Binding_Ident:
+			// Destructured `var` re-declaration (e.g. `var { x } = obj` mutating an earlier `var x`).
+			if n != nil {
+				if ds := _node_symbol(c, file_id, n.id); ds != binder.SYMBOL_ID_NONE {
+					canon := binder.get_canonical_symbol(c.pb, ds)
+					if sym := binder.get_symbol(c.pb, canon); sym != nil &&
+						sym.value_declaration.file == file_id && sym.value_declaration.node != n.id {
+						cur_p := n.id
+						for _ in 0 ..< 16 {
+							if int(cur_p) >= len(f.parents) {
+								break
+							}
+							par_id := f.parents[cur_p]
+							if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+								break
+							}
+							if vd, is_vd := f.nodes[par_id].(^ast.Variable_Declaration); is_vd {
+								if vd != nil && vd.kind == .Var {
+									_mutated_collector_push(&col, canon)
+								}
+								break
+							}
+							cur_p = par_id
 						}
 					}
 				}
@@ -5701,76 +5745,6 @@ _mark_simple_assign_target_mutated :: proc(
 		if t != nil {
 			if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok {
 				_mark_ident_ref_mutated(c, file_id, ir, col)
-			}
-		}
-	}
-}
-
-@(private = "file")
-_mark_assign_target_maybe_default_mutated :: proc(
-	c: ^Checker,
-	file_id: binder.File_Id,
-	t: ast.Assign_Target_Maybe_Default,
-	col: ^_Mutated_Sym_Collector,
-) {
-	#partial switch v in t {
-	case ^ast.Assign_Target_With_Default:
-		if v != nil {
-			_mark_assign_target_mutated(c, file_id, v.binding, col)
-		}
-	case ast.Assign_Target:
-		_mark_assign_target_mutated(c, file_id, v, col)
-	}
-}
-
-@(private = "file")
-_mark_assign_target_mutated :: proc(
-	c: ^Checker,
-	file_id: binder.File_Id,
-	target: ast.Assign_Target,
-	col: ^_Mutated_Sym_Collector,
-) {
-	#partial switch t in target {
-	case ^ast.Ident_Ref:
-		_mark_ident_ref_mutated(c, file_id, t, col)
-	case ^ast.Ts_Non_Null_Expr:
-		if t != nil {
-			if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok {
-				_mark_ident_ref_mutated(c, file_id, ir, col)
-			}
-		}
-	case ^ast.Array_Assign_Target:
-		if t != nil {
-			for el in t.elements {
-				#partial switch e in el {
-				case ^ast.Assign_Target_With_Default:
-					if e != nil {
-						_mark_assign_target_mutated(c, file_id, e.binding, col)
-					}
-				case ast.Assign_Target:
-					_mark_assign_target_mutated(c, file_id, e, col)
-				}
-			}
-			if t.rest != nil {
-				_mark_assign_target_mutated(c, file_id, t.rest.target, col)
-			}
-		}
-	case ^ast.Object_Assign_Target:
-		if t != nil {
-			for prop in t.properties {
-				switch p in prop {
-				case ^ast.Assign_Target_Property_Ident:
-					if p != nil {
-						_mark_ident_ref_mutated(c, file_id, p.binding, col)
-					}
-				case ^ast.Assign_Target_Property_Property:
-					if p != nil {
-						_mark_assign_target_maybe_default_mutated(c, file_id, p.binding, col)
-					}
-				}
-			}
-			if t.rest != nil {
-				_mark_assign_target_mutated(c, file_id, t.rest.target, col)
 			}
 		}
 	}

@@ -442,8 +442,12 @@ checker_destroy :: proc(c: ^Checker) {
 	c^ = {}
 }
 
-// Type-check all top-level statements in a single file of `c.prog`.
-check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
+// Type-check all top-level statements in a single file of `c.prog` without applying
+// per-file `@ts-ignore` / `@ts-expect-error` filtering (used by `check_program`,
+// `check_memory_files`, and `check_program_parallel`, which apply directives in a clean
+// post-check pass over the complete multi-file diagnostic bag).
+@(private = "package")
+_check_file_raw :: proc(c: ^Checker, file_id: binder.File_Id) {
 	if c == nil || c.pb == nil || file_id == binder.FILE_ID_NONE {
 		return
 	}
@@ -456,8 +460,6 @@ check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
 	}
 
 	_ensure_file_node_cache(c, file_id)
-
-	diag_start := len(c.diags.items) if c.diags != nil else 0
 
 	save_file := c.cur_file
 	save_ret := c.cur_return_type
@@ -499,11 +501,22 @@ check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
 		c.complexity_limit_emitted = false
 		check_stmt(c, file_id, stmt)
 	}
+}
 
-	// Post-check per-file `// @ts-ignore` / `// @ts-expect-error` directive pass.
-	// O(1) fast path: SIMD `index_byte('@')` skips 99% of files with ZERO allocations.
-	if c.diags != nil && f.sf != nil && strings.index_byte(f.sf.text, '@') >= 0 && strings.contains(f.sf.text, "@ts-") {
-		_apply_ts_comment_directives(c, file_id, f.sf.text, f.sf.id, f.sf.desc.base_offset, diag_start)
+// Type-check all top-level statements in a single file of `c.prog`.
+// Standalone callers also get per-file `@ts-ignore` / `@ts-expect-error` filtering.
+check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
+	if c == nil || c.pb == nil || file_id == binder.FILE_ID_NONE {
+		return
+	}
+	diag_start := len(c.diags.items) if c.diags != nil else 0
+	_check_file_raw(c, file_id)
+	if c.diags == nil || _file_has_ts_nocheck(c, file_id) {
+		return
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f != nil && f.sf != nil && strings.index_byte(f.sf.text, '@') >= 0 && strings.contains(f.sf.text, "@ts-") {
+		_apply_ts_comment_directives_for_file(c.prog, c.diags, f.sf.text, f.sf.id, f.sf.desc.base_offset, diag_start, c.heap_alloc)
 	}
 }
 
@@ -545,8 +558,10 @@ check_program :: proc(
 		if meta.prog == nil {
 			continue
 		}
-		check_file(&c, meta.file_id)
+		_check_file_raw(&c, meta.file_id)
 	}
+
+	_apply_ts_comment_directives_for_program(prog, &local_bag, allocator)
 
 	if diags != nil {
 		_ = diag.bag_merge_cloned(diags, &prog.diags)
@@ -608,8 +623,10 @@ check_memory_files :: proc(
 		if meta.prog == nil {
 			continue
 		}
-		check_file(chk, meta.file_id)
+		_check_file_raw(chk, meta.file_id)
 	}
+
+	_apply_ts_comment_directives_for_program(prog, &local_bag, allocator)
 
 	// Clear borrowed pointer to stack-local `local_bag` before returning.
 	chk.diags = nil
@@ -1059,29 +1076,88 @@ _record_ts_directive :: proc(
 	_, _ = append(directives, entry)
 }
 
+@(private = "file", require_results)
+_is_js_ident_start :: #force_inline proc "contextless" (b: u8) -> bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+@(private = "file", require_results)
+_is_js_ident_part :: #force_inline proc "contextless" (b: u8) -> bool {
+	return _is_js_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+@(private = "file", require_results)
+_is_regex_prefix_keyword :: proc "contextless" (word: string) -> bool {
+	switch word {
+	case "return", "case", "throw", "in", "of", "instanceof", "typeof",
+	     "void", "delete", "yield", "await", "new", "do", "else",
+	     "extends", "export", "default", "import":
+		return true
+	}
+	return false
+}
+
+// Post-check pass over ALL eligible checkable user files in `prog` applying
+// `// @ts-ignore` and `// @ts-expect-error` directives across the complete diagnostic bag
+// (including cross-file diagnostics emitted lazily while checking another file or worker).
+@(private = "package")
+_apply_ts_comment_directives_for_program :: proc(
+	prog: ^program.Program,
+	bag: ^diag.Diag_Bag,
+	allocator: mem.Allocator,
+) {
+	if prog == nil || bag == nil {
+		return
+	}
+	for meta in prog.files {
+		if meta.kind == .Lib || meta.prog == nil || meta.sf == nil {
+			continue
+		}
+		if prog.options.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
+			continue
+		}
+		if _is_unchecked_js_file(prog, meta) {
+			continue
+		}
+		src := meta.sf.text
+		// O(1) SIMD fast path: skip files without `@ts-` with ZERO allocations!
+		if strings.index_byte(src, '@') < 0 || !strings.contains(src, "@ts-") {
+			continue
+		}
+		if _has_ts_nocheck_directive(src) {
+			continue
+		}
+		_apply_ts_comment_directives_for_file(prog, bag, src, meta.sf.id, meta.sf.desc.base_offset, 0, allocator)
+	}
+}
+
 @(private = "file")
-_apply_ts_comment_directives :: proc(
-	c: ^Checker,
-	file_id: binder.File_Id,
+_apply_ts_comment_directives_for_file :: proc(
+	prog: ^program.Program,
+	bag: ^diag.Diag_Bag,
 	src: string,
 	src_id: sp.Source_Id,
 	base_offset: u32,
 	diag_start: int,
+	allocator: mem.Allocator,
 ) {
+	if bag == nil {
+		return
+	}
 	n := len(src)
-	line_starts, ls_err := make([dynamic]u32, 0, max(16, n / 40), c.heap_alloc)
+	line_starts, ls_err := make([dynamic]u32, 0, max(16, n / 40), allocator)
 	if ls_err != nil {
 		return
 	}
 	defer delete(line_starts)
 
-	line_is_trivia, lt_err := make([dynamic]bool, 0, max(16, n / 40), c.heap_alloc)
+	line_is_trivia, lt_err := make([dynamic]bool, 0, max(16, n / 40), allocator)
 	if lt_err != nil {
 		return
 	}
 	defer delete(line_is_trivia)
 
-	directives, dir_err := make([dynamic]_Ts_Comment_Directive, 0, 8, c.heap_alloc)
+	directives, dir_err := make([dynamic]_Ts_Comment_Directive, 0, 8, allocator)
 	if dir_err != nil {
 		return
 	}
@@ -1090,10 +1166,11 @@ _apply_ts_comment_directives :: proc(
 	_, _ = append(&line_starts, u32(0))
 	_, _ = append(&line_is_trivia, true)
 
-	// Single comment- and string-aware scan over `src` collecting line starts,
+	// Single comment-, string-, template-, and regex-aware scan over `src` collecting line starts,
 	// blank/comment-only line flags, and `@ts-ignore` / `@ts-expect-error` directives.
 	tpl_brace_stack: [dynamic; 16]int
 	in_template := false
+	can_start_regex := true
 	i := 0
 	for i < n {
 		cur_line := u32(len(line_starts) - 1)
@@ -1117,11 +1194,13 @@ _apply_ts_comment_directives :: proc(
 			}
 			if b == '`' {
 				in_template = false
+				can_start_regex = false
 				i += 1
 				continue
 			}
 			if b == '$' && i + 1 < n && src[i + 1] == '{' {
 				in_template = false
+				can_start_regex = true
 				if len(tpl_brace_stack) < cap(tpl_brace_stack) {
 					append(&tpl_brace_stack, 1)
 				}
@@ -1160,48 +1239,99 @@ _apply_ts_comment_directives :: proc(
 			continue
 		}
 
-		// Comments (`//` and `/* ... */`).
-		if b == '/' && i + 1 < n {
-			next := src[i + 1]
-			if next == '/' {
-				start := i
-				i += 2
-				for i < n && src[i] != '\n' && src[i] != '\r' {
-					i += 1
-				}
-				if kind := _match_ts_comment_directive(src, start, i, false); kind != .None {
-					_record_ts_directive(&directives, cur_line, base_offset, start, i, kind)
-				}
-				continue
-			}
-			if next == '*' {
-				start := i
-				last_line_start := start
-				i += 2
-				for i < n {
-					if src[i] == '*' && i + 1 < n && src[i + 1] == '/' {
-						i += 2
-						break
+		// Comments (`//` and `/* ... */`) and regex literals (`/.../flags`).
+		if b == '/' {
+			if i + 1 < n {
+				next := src[i + 1]
+				if next == '/' {
+					start := i
+					i += 2
+					for i < n && src[i] != '\n' && src[i] != '\r' {
+						i += 1
 					}
-					if src[i] == '\r' || src[i] == '\n' {
-						if src[i] == '\r' && i + 1 < n && src[i + 1] == '\n' {
+					if kind := _match_ts_comment_directive(src, start, i, false); kind != .None {
+						_record_ts_directive(&directives, cur_line, base_offset, start, i, kind)
+					}
+					continue
+				}
+				if next == '*' {
+					start := i
+					last_line_start := start
+					i += 2
+					for i < n {
+						if src[i] == '*' && i + 1 < n && src[i + 1] == '/' {
 							i += 2
-						} else {
-							i += 1
+							break
 						}
-						_, _ = append(&line_starts, u32(i))
-						_, _ = append(&line_is_trivia, true)
-						last_line_start = i
+						if src[i] == '\r' || src[i] == '\n' {
+							if src[i] == '\r' && i + 1 < n && src[i + 1] == '\n' {
+								i += 2
+							} else {
+								i += 1
+							}
+							_, _ = append(&line_starts, u32(i))
+							_, _ = append(&line_is_trivia, true)
+							last_line_start = i
+							continue
+						}
+						i += 1
+					}
+					end_line := u32(len(line_starts) - 1)
+					if kind := _match_ts_comment_directive(src, last_line_start, i, true); kind != .None {
+						_record_ts_directive(&directives, end_line, base_offset, last_line_start, i, kind)
+					}
+					continue
+				}
+			}
+
+			line_is_trivia[cur_line] = false
+			if can_start_regex {
+				// Scan JS regex literal (`/.../flags`) respecting escapes `\.` and character classes `[...]`.
+				i += 1
+				in_class := false
+				for i < n {
+					rb := src[i]
+					if rb == '\\' && i + 1 < n {
+						if src[i + 1] == '\n' || src[i + 1] == '\r' {
+							break
+						}
+						i += 2
 						continue
 					}
+					if rb == '\n' || rb == '\r' {
+						break
+					}
+					if rb == '[' {
+						in_class = true
+						i += 1
+						continue
+					}
+					if rb == ']' && in_class {
+						in_class = false
+						i += 1
+						continue
+					}
+					if rb == '/' && !in_class {
+						i += 1
+						for i < n && _is_js_ident_part(src[i]) {
+							i += 1
+						}
+						break
+					}
 					i += 1
 				}
-				end_line := u32(len(line_starts) - 1)
-				if kind := _match_ts_comment_directive(src, last_line_start, i, true); kind != .None {
-					_record_ts_directive(&directives, end_line, base_offset, last_line_start, i, kind)
-				}
+				can_start_regex = false
 				continue
 			}
+
+			// Division operator (`/` or `/=`).
+			if i + 1 < n && src[i + 1] == '=' {
+				i += 2
+			} else {
+				i += 1
+			}
+			can_start_regex = true
+			continue
 		}
 
 		// Single- or double-quoted string literal (terminates at unescaped line break).
@@ -1235,6 +1365,7 @@ _apply_ts_comment_directives :: proc(
 				}
 				i += 1
 			}
+			can_start_regex = false
 			continue
 		}
 
@@ -1242,7 +1373,31 @@ _apply_ts_comment_directives :: proc(
 		if b == '`' {
 			line_is_trivia[cur_line] = false
 			in_template = true
+			can_start_regex = false
 			i += 1
+			continue
+		}
+
+		// Identifier or keyword (tracks expression-prefix keywords that allow a regex next).
+		if _is_js_ident_start(b) {
+			line_is_trivia[cur_line] = false
+			start := i
+			i += 1
+			for i < n && _is_js_ident_part(src[i]) {
+				i += 1
+			}
+			can_start_regex = _is_regex_prefix_keyword(src[start:i])
+			continue
+		}
+
+		// Numeric literal.
+		if b >= '0' && b <= '9' {
+			line_is_trivia[cur_line] = false
+			i += 1
+			for i < n && (_is_js_ident_part(src[i]) || src[i] == '.') {
+				i += 1
+			}
+			can_start_regex = false
 			continue
 		}
 
@@ -1255,6 +1410,10 @@ _apply_ts_comment_directives :: proc(
 				if top <= 0 {
 					_ = pop(&tpl_brace_stack)
 					in_template = true
+					can_start_regex = false
+					line_is_trivia[cur_line] = false
+					i += 1
+					continue
 				} else {
 					tpl_brace_stack[len(tpl_brace_stack) - 1] = top
 				}
@@ -1262,6 +1421,17 @@ _apply_ts_comment_directives :: proc(
 		}
 
 		line_is_trivia[cur_line] = false
+		if (b == '+' || b == '-') && i + 1 < n && src[i + 1] == b {
+			// Preserve `can_start_regex`: postfix `x++ / 2` keeps false, prefix `++x` keeps true.
+			i += 2
+			continue
+		}
+		switch b {
+		case '=', '(', '[', '{', '}', ',', ';', ':', '!', '&', '|', '?', '+', '-', '*', '%', '^', '~', '<', '>':
+			can_start_regex = true
+		case ')', ']', '.':
+			can_start_regex = false
+		}
 		i += 1
 	}
 
@@ -1269,9 +1439,9 @@ _apply_ts_comment_directives :: proc(
 		return
 	}
 
-	// Mark any `@ts-expect-error` satisfied by a read-only parser/binder diagnostic in `c.prog.diags`.
-	if c.prog != nil {
-		for &pd in c.prog.diags.items {
+	// Mark any `@ts-expect-error` satisfied by a read-only parser/binder diagnostic in `prog.diags`.
+	if prog != nil {
+		for &pd in prog.diags.items {
 			if pd.source_id != src_id {
 				continue
 			}
@@ -1289,8 +1459,7 @@ _apply_ts_comment_directives :: proc(
 		}
 	}
 
-	// Filter checker diagnostics emitted during this `check_file` call.
-	bag := c.diags
+	// Filter checker diagnostics in `bag.items[diag_start:]` belonging to `src_id`.
 	write_idx := diag_start
 	for idx := diag_start; idx < len(bag.items); idx += 1 {
 		d := bag.items[idx]
@@ -1339,7 +1508,15 @@ _apply_ts_comment_directives :: proc(
 	// Emit diagnostic for every unused `@ts-expect-error` directive.
 	for dir in directives {
 		if dir.kind == .Expect_Error && !dir.used {
-			emit_diag(c, file_id, dir.span, diag.DIAG_T_INVALID_ASSERTION, "unused_ts_expect_error", "error", "@ts-expect-error")
+			diag.bag_push(bag, diag.Diagnostic{
+				span      = dir.span,
+				source_id = src_id,
+				code      = diag.DIAG_T_INVALID_ASSERTION,
+				severity  = .Error,
+				tag       = "unused_ts_expect_error",
+				expected  = "error",
+				found     = "@ts-expect-error",
+			})
 		}
 	}
 }

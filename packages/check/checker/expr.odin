@@ -2364,6 +2364,9 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 
 	switch e.op {
 	case .Addition:
+		if (lf & ct.TYPE_FLAGS_NUMBER_LIKE) != {} && (rf & ct.TYPE_FLAGS_NUMBER_LIKE) != {} {
+			return ct.TYPE_NUMBER
+		}
 		if (lf & ct.TYPE_FLAGS_STRING_LIKE) != {} || (rf & ct.TYPE_FLAGS_STRING_LIKE) != {} {
 			return ct.TYPE_STRING
 		}
@@ -2393,6 +2396,9 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 	case .Subtraction, .Multiplication, .Division, .Remainder, .Exponential,
 	     .Shift_Left, .Shift_Right, .Shift_Right_Zero_Fill,
 	     .Bitwise_Or, .Bitwise_Xor, .Bitwise_And:
+		if (lf & ct.TYPE_FLAGS_NUMBER_LIKE) != {} && (rf & ct.TYPE_FLAGS_NUMBER_LIKE) != {} {
+			return ct.TYPE_NUMBER
+		}
 		l_num := _is_all_number_like(c, lt)
 		r_num := _is_all_number_like(c, rt)
 		l_bi := _is_all_bigint_like(c, lt)
@@ -3627,6 +3633,34 @@ _type_has_any_signatures :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 	return has_ctor
 }
 
+@(private = "file", require_results)
+_sigs_have_comparable_pair :: proc(c: ^Checker, src_sigs, tgt_sigs: []ct.Sig_Id) -> bool {
+	s_stack: [8]ct.Sig_Id = ---
+	t_stack: [8]ct.Sig_Id = ---
+	s_copy, s_heap := _stack_or_heap_copy(src_sigs, s_stack[:], c.heap_alloc)
+	defer if s_heap {
+		delete(s_copy, c.heap_alloc)
+	}
+	t_copy, t_heap := _stack_or_heap_copy(tgt_sigs, t_stack[:], c.heap_alloc)
+	defer if t_heap {
+		delete(t_copy, c.heap_alloc)
+	}
+	for ts in t_copy {
+		matched := false
+		for ss in s_copy {
+			if _relate_signatures(c, ss, ts, .Comparable) != .False ||
+				_relate_signatures(c, ts, ss, .Comparable) != .False {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
 // TypeScript `comparableRelation` skips optional-vs-required mismatch on object properties
 // (`propertyRelatedTo(..., skipOptional = true)` in `relater.go:4291`).
 @(private = "file", require_results)
@@ -3674,11 +3708,31 @@ _is_object_comparable_skip_optional :: proc(c: ^Checker, source, target: ct.Type
 	if tobj == nil || sobj == nil || len(tobj.props) == 0 {
 		return false
 	}
-	if len(tobj.call_sigs) > 0 && len(sobj.call_sigs) == 0 {
-		return false
+	if len(tobj.call_sigs) > 0 {
+		if len(sobj.call_sigs) == 0 {
+			return false
+		}
+		if !_sigs_have_comparable_pair(c, sobj.call_sigs[:], tobj.call_sigs[:]) {
+			return false
+		}
+		tobj = ct.store_object(&c.store, target)
+		sobj = ct.store_object(&c.store, source)
+		if tobj == nil || sobj == nil {
+			return false
+		}
 	}
-	if len(tobj.construct_sigs) > 0 && len(sobj.construct_sigs) == 0 {
-		return false
+	if len(tobj.construct_sigs) > 0 {
+		if len(sobj.construct_sigs) == 0 {
+			return false
+		}
+		if !_sigs_have_comparable_pair(c, sobj.construct_sigs[:], tobj.construct_sigs[:]) {
+			return false
+		}
+		tobj = ct.store_object(&c.store, target)
+		sobj = ct.store_object(&c.store, source)
+		if tobj == nil || sobj == nil {
+			return false
+		}
 	}
 
 	t_prop_count := len(tobj.props)

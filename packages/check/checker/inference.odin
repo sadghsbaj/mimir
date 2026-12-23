@@ -3090,11 +3090,14 @@ _expr_is_empty_object_literal :: proc "contextless" (expr: ast.Expr) -> bool {
 
 @(private = "file", require_results)
 _type_mentions_target_tp :: proc(c: ^Checker, id, target_tp: ct.Type_Id, depth: int) -> bool {
-	if depth >= 6 || id == ct.TYPE_NONE || target_tp == ct.TYPE_NONE {
+	if depth >= 6 || id < ct.TYPE_FIRST_DYNAMIC || target_tp == ct.TYPE_NONE {
 		return false
 	}
 	if id == target_tp {
 		return true
+	}
+	if depth == 0 && !could_contain_type_variables(c, id) {
+		return false
 	}
 	#partial switch ct.store_kind(&c.store, id) {
 	case .Union:
@@ -3393,10 +3396,10 @@ could_contain_type_variables :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 	if .Contains_Type_Variables_Computed in h.object_flags {
 		return .Contains_Type_Variables in h.object_flags
 	}
-	state: _Type_Var_Check_State
-	if c.resolving_type_alias_depth > 0 || len(c.pending_deferred_types) > 0 {
-		state.saw_unresolved = true
-	}
+	state: _Type_Var_Check_State = ---
+	state.visited.len = 0
+	state.saw_unresolved = c.resolving_type_alias_depth > 0 || len(c.pending_deferred_types) > 0
+	state.overflow = false
 	res := _could_contain_type_vars_walk(c, id, &state, nil, nil, 0)
 	if res {
 		if h2 := ct.store_header(&c.store, id); h2 != nil {
@@ -3436,8 +3439,8 @@ _could_contain_type_vars_sig :: proc(
 	}
 	next_bound := bound_tparams
 	next_bv := bound_visited
-	local_bv: _Type_Visit_Set
-	bound_stack: [32]ct.Type_Id
+	local_bv: _Type_Visit_Set = ---
+	bound_stack: [32]ct.Type_Id = ---
 	if len(sig.type_params) > 0 {
 		bn := 0
 		for bp in bound_tparams {
@@ -3454,11 +3457,18 @@ _could_contain_type_vars_sig :: proc(
 		}
 		next_bound = bound_stack[:bn]
 		if bound_visited != nil {
-			local_bv = bound_visited^
+			local_bv.len = bound_visited.len
+			for i in 0 ..< bound_visited.len {
+				local_bv.buf[i] = bound_visited.buf[i]
+			}
+		} else {
+			local_bv.len = 0
 		}
 		next_bv = &local_bv
 	}
-	if _could_contain_type_vars_walk(c, sig.return_type, state, next_bv, next_bound, depth + 1) {
+	if sig.return_type == ct.TYPE_NONE {
+		state.saw_unresolved = true
+	} else if _could_contain_type_vars_walk(c, sig.return_type, state, next_bv, next_bound, depth + 1) {
 		return true
 	}
 	if sig.this_param != ct.TYPE_NONE &&
@@ -3674,8 +3684,12 @@ _type_mentions_const_tparam :: proc(
 	if !could_contain_type_variables(c, id) {
 		return false
 	}
-	local_v: _Type_Visit_Set
-	v := visited if visited != nil else &local_v
+	local_v: _Type_Visit_Set = ---
+	v := visited
+	if v == nil {
+		local_v.len = 0
+		v = &local_v
+	}
 	if !_type_visit_enter(v, id) {
 		return false
 	}
@@ -3750,8 +3764,12 @@ _param_references_const_param :: proc(
 	if !could_contain_type_variables(c, id) {
 		return false
 	}
-	local_v: _Type_Visit_Set
-	v := visited if visited != nil else &local_v
+	local_v: _Type_Visit_Set = ---
+	v := visited
+	if v == nil {
+		local_v.len = 0
+		v = &local_v
+	}
 	if !_type_visit_enter(v, id) {
 		return false
 	}
@@ -3826,8 +3844,12 @@ _type_mentions_any_info :: proc(
 	if !could_contain_type_variables(c, id) {
 		return false
 	}
-	local_v: _Type_Visit_Set
-	v := visited if visited != nil else &local_v
+	local_v: _Type_Visit_Set = ---
+	v := visited
+	if v == nil {
+		local_v.len = 0
+		v = &local_v
+	}
 	if !_type_visit_enter(v, id) {
 		return false
 	}
