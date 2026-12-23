@@ -157,9 +157,19 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		strings.write_string(&p.b, " extends ")
 		_print_type(p, cond.extends_type, depth + 1)
 		strings.write_string(&p.b, " ? ")
-		_print_type(p, cond.true_type, depth + 1)
+		t_branch := cond.resolved_true if cond.resolved_true != TYPE_NONE else cond.true_type
+		if t_branch != TYPE_NONE {
+			_print_type(p, t_branch, depth + 1)
+		} else {
+			strings.write_string(&p.b, "...")
+		}
 		strings.write_string(&p.b, " : ")
-		_print_type(p, cond.false_type, depth + 1)
+		f_branch := cond.resolved_false if cond.resolved_false != TYPE_NONE else cond.false_type
+		if f_branch != TYPE_NONE {
+			_print_type(p, f_branch, depth + 1)
+		} else {
+			strings.write_string(&p.b, "...")
+		}
 	case .Mapped:
 		_print_mapped(p, &p.store.mapped_types[h.payload_idx], depth)
 	case .Template_Literal:

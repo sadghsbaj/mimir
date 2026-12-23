@@ -2382,6 +2382,52 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int)
 				}
 			}
 		}
+	case .Union:
+		if u := ct.store_union(&c.store, id); u != nil && len(u.types) > 0 {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			if len(members) == len(u.types) {
+				defer if m_heap {
+					delete(members, c.heap_alloc)
+				}
+				changed := false
+				for m, i in members {
+					bm := _get_base_constraint_type_depth(c, m, depth + 1)
+					if bm != m && bm != ct.TYPE_NONE {
+						members[i] = bm
+						changed = true
+					}
+				}
+				if changed {
+					if res, err := ct.make_union(&c.store, members); err == nil && res != ct.TYPE_NONE {
+						return res
+					}
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, id); inter != nil && len(inter.types) > 0 {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			if len(members) == len(inter.types) {
+				defer if m_heap {
+					delete(members, c.heap_alloc)
+				}
+				changed := false
+				for m, i in members {
+					bm := _get_base_constraint_type_depth(c, m, depth + 1)
+					if bm != m && bm != ct.TYPE_NONE {
+						members[i] = bm
+						changed = true
+					}
+				}
+				if changed {
+					if res, err := ct.make_intersection(&c.store, members); err == nil && res != ct.TYPE_NONE {
+						return res
+					}
+				}
+			}
+		}
 	case .Conditional:
 		base_c := get_conditional_base_constraint(c, id)
 		if base_c != id && base_c != ct.TYPE_NONE {
@@ -2879,11 +2925,32 @@ _instantiate_type_body :: proc(
 		}
 		data := cd^
 		combined_mapper := mapper_id
-		if data.mapper != ct.MAPPER_ID_NONE {
+		if data.decl != binder.NODE_REF_NONE && !_mapper_sources_enclose_decl(c, data.decl, mapper_id, 0) {
+			if data.mapper == ct.MAPPER_ID_NONE {
+				// None of `mapper_id`'s sources lexically enclose `data.decl`, and `data.mapper` is empty:
+				// check if any stored operand actually changes; if not, `type_id` is strictly unchanged!
+				chk_same := instantiate_type(c, data.check_type, mapper_id) == data.check_type
+				ext_same := chk_same && instantiate_type(c, data.extends_type, mapper_id) == data.extends_type
+				t_same := ext_same && (data.true_type == ct.TYPE_NONE || instantiate_type(c, data.true_type, mapper_id) == data.true_type)
+				f_same := t_same && (data.false_type == ct.TYPE_NONE || instantiate_type(c, data.false_type, mapper_id) == data.false_type)
+				if f_same {
+					return type_id, false
+				}
+			} else {
+				remapped, changed, handled := _remap_mapper_targets(c, data.mapper, mapper_id)
+				if handled && !changed {
+					return type_id, false
+				}
+				_ = remapped
+				combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
+			}
+		} else if data.mapper != ct.MAPPER_ID_NONE {
 			combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
 		}
 		new_data := data
 		new_data.mapper = combined_mapper
+		new_data.resolved_true = ct.TYPE_NONE
+		new_data.resolved_false = ct.TYPE_NONE
 		new_id, _ := ct.make_conditional_type(&c.store, new_data)
 		return eval_conditional_type(c, new_id), false
 
@@ -2894,7 +2961,23 @@ _instantiate_type_body :: proc(
 		}
 		data := md^
 		combined_mapper := mapper_id
-		if data.mapper != ct.MAPPER_ID_NONE {
+		new_con := instantiate_type(c, data.constraint_type, mapper_id)
+		if data.decl != binder.NODE_REF_NONE && !_mapper_sources_enclose_decl(c, data.decl, mapper_id, 0) {
+			if data.mapper == ct.MAPPER_ID_NONE {
+				if new_con == data.constraint_type &&
+					(data.name_type == ct.TYPE_NONE || instantiate_type(c, data.name_type, mapper_id) == data.name_type) &&
+					(data.template_type == ct.TYPE_NONE || instantiate_type(c, data.template_type, mapper_id) == data.template_type) {
+					return type_id, false
+				}
+			} else {
+				remapped, changed, handled := _remap_mapper_targets(c, data.mapper, mapper_id)
+				if handled && !changed && new_con == data.constraint_type {
+					return type_id, false
+				}
+				_ = remapped
+				combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
+			}
+		} else if data.mapper != ct.MAPPER_ID_NONE {
 			combined_mapper, _ = ct.combine_mappers(&c.store, data.mapper, mapper_id)
 		}
 
@@ -2913,7 +2996,6 @@ _instantiate_type_body :: proc(
 			}
 		}
 
-		new_con := instantiate_type(c, data.constraint_type, mapper_id)
 		new_id, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
 			decl            = data.decl,
 			type_param      = data.type_param,
@@ -2983,6 +3065,194 @@ _instantiate_type_body :: proc(
 		return res, false
 	}
 	return type_id, false
+}
+
+// Return true iff any source `Type_Parameter` in `mapper_id` belongs to a lexical scope
+// that encloses `decl` (or cannot be proven disjoint from `decl`).
+// Because TypeScript is strictly lexically scoped, a deferred conditional or mapped AST node
+// at `decl` can ONLY directly reference type parameters whose declaring scope encloses `decl`.
+@(private = "file", require_results)
+_mapper_sources_enclose_decl :: proc(
+	c: ^Checker,
+	decl: binder.Node_Ref,
+	mapper_id: ct.Mapper_Id,
+	depth: int,
+) -> bool {
+	if decl == binder.NODE_REF_NONE || mapper_id == ct.MAPPER_ID_NONE || depth >= 32 {
+		return true
+	}
+	m_ptr := ct.store_mapper(&c.store, mapper_id)
+	if m_ptr == nil {
+		return true
+	}
+	switch m in m_ptr^ {
+	case ct.Mapper_Simple:
+		return _type_param_encloses_decl(c, m.source, decl)
+	case ct.Mapper_Array:
+		for src in m.sources {
+			if _type_param_encloses_decl(c, src, decl) {
+				return true
+			}
+		}
+		return false
+	case ct.Mapper_Merged:
+		return _mapper_sources_enclose_decl(c, decl, m.m1, depth + 1) ||
+			_mapper_sources_enclose_decl(c, decl, m.m2, depth + 1)
+	case ct.Mapper_Composite:
+		return _mapper_sources_enclose_decl(c, decl, m.m1, depth + 1) ||
+			_mapper_sources_enclose_decl(c, decl, m.m2, depth + 1)
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_type_param_encloses_decl :: proc(
+	c: ^Checker,
+	tp_id: ct.Type_Id,
+	decl: binder.Node_Ref,
+) -> bool {
+	tpd := ct.store_type_param(&c.store, tp_id)
+	if tpd == nil || tpd.symbol == binder.SYMBOL_ID_NONE {
+		return true
+	}
+	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, tpd.symbol))
+	if sym == nil || len(sym.declarations) == 0 {
+		return true
+	}
+	decl_file := binder.get_file(c.pb, decl.file)
+	if decl_file == nil || int(decl.node) >= len(decl_file.nodes) {
+		return true
+	}
+	// For `this` type params, `tpd.symbol` is the enclosing class/interface symbol itself.
+	if tpd.is_this_type {
+		decl_span := ast.node_span(decl_file.nodes[decl.node])
+		for dref in sym.declarations {
+			if dref.file != decl.file {
+				continue
+			}
+			if int(dref.node) >= len(decl_file.nodes) {
+				return true
+			}
+			p_span := ast.node_span(decl_file.nodes[dref.node])
+			if p_span.start <= decl_span.start && decl_span.end <= p_span.end {
+				return true
+			}
+		}
+		return false
+	}
+	// Regular type parameters: `dref` is the `Ts_Type_Parameter` AST node, whose `node_scope`
+	// is the lexical scope owning that type parameter. `decl` can only reference `tp_id` if
+	// `tp_scope` lies on `decl`'s lexical scope ancestor chain (same file + ancestor scope).
+	if int(decl.node) >= len(decl_file.node_scope) {
+		return true
+	}
+	decl_scope := decl_file.node_scope[decl.node]
+	for dref in sym.declarations {
+		if dref.file != decl.file {
+			continue
+		}
+		if int(dref.node) >= len(decl_file.node_scope) {
+			return true
+		}
+		tp_scope := decl_file.node_scope[dref.node]
+		if tp_scope == 0 {
+			return true
+		}
+		cur := decl_scope
+		for step := 0; cur != 0 && int(cur) < len(decl_file.scopes) && step < 128; step += 1 {
+			if cur == tp_scope {
+				return true
+			}
+			cur = decl_file.scopes[cur].parent
+		}
+	}
+	return false
+}
+
+// Instantiate the target types of a flat `inner_mapper` under `outer_mapper`.
+// Returns `(new_mapper, changed, handled)`: when `handled && !changed`, composing
+// `inner_mapper` with `outer_mapper` is a guaranteed no-op for closed deferred types!
+@(private = "file", require_results)
+_remap_mapper_targets :: proc(
+	c: ^Checker,
+	inner_mapper: ct.Mapper_Id,
+	outer_mapper: ct.Mapper_Id,
+	depth: int = 0,
+) -> (ct.Mapper_Id, bool, bool) {
+	if inner_mapper == ct.MAPPER_ID_NONE || depth >= 16 {
+		return inner_mapper, false, false
+	}
+	m_ptr := ct.store_mapper(&c.store, inner_mapper)
+	if m_ptr == nil {
+		return inner_mapper, false, false
+	}
+	switch m in m_ptr^ {
+	case ct.Mapper_Simple:
+		src := m.source
+		tgt := m.target
+		nt := instantiate_type(c, tgt, outer_mapper)
+		if nt == tgt {
+			return inner_mapper, false, true
+		}
+		nm, err := ct.make_simple_mapper(&c.store, src, nt)
+		if err != nil {
+			return inner_mapper, false, false
+		}
+		return nm, true, true
+	case ct.Mapper_Array:
+		srcs_stack: [8]ct.Type_Id = ---
+		tgts_stack: [8]ct.Type_Id = ---
+		srcs, srcs_heap := _stack_or_heap_copy(m.sources, srcs_stack[:], c.heap_alloc)
+		tgts, tgts_heap := _stack_or_heap_copy(m.targets, tgts_stack[:], c.heap_alloc)
+		defer {
+			if srcs_heap {
+				delete(srcs, c.heap_alloc)
+			}
+			if tgts_heap {
+				delete(tgts, c.heap_alloc)
+			}
+		}
+		if len(srcs) != len(m.sources) || len(tgts) != len(m.targets) {
+			return inner_mapper, false, false
+		}
+		changed := false
+		for &t in tgts {
+			nt := instantiate_type(c, t, outer_mapper)
+			if nt != t {
+				t = nt
+				changed = true
+			}
+		}
+		if !changed {
+			return inner_mapper, false, true
+		}
+		nm, err := ct.make_array_mapper(&c.store, srcs, tgts)
+		if err != nil {
+			return inner_mapper, false, false
+		}
+		return nm, true, true
+	case ct.Mapper_Merged:
+		m1, m2 := m.m1, m.m2
+		nm1, ch1, ok1 := _remap_mapper_targets(c, m1, outer_mapper, depth + 1)
+		if !ok1 {
+			return inner_mapper, false, false
+		}
+		nm2, ch2, ok2 := _remap_mapper_targets(c, m2, outer_mapper, depth + 1)
+		if !ok2 {
+			return inner_mapper, false, false
+		}
+		if !ch1 && !ch2 {
+			return inner_mapper, false, true
+		}
+		nm, err := ct.merge_mappers(&c.store, nm1, nm2)
+		if err != nil {
+			return inner_mapper, false, false
+		}
+		return nm, true, true
+	case ct.Mapper_Composite:
+		return inner_mapper, false, false
+	}
+	return inner_mapper, false, false
 }
 
 // Resolve a Type_Parameter through any composable mapper (Simple, Array, Merged, Composite),
@@ -3162,12 +3432,31 @@ _instantiate_object_type :: proc(
 		return res, false
 	}
 
-	// Anonymous object / function / type literal: create a lazy instantiated wrapper or instantiate eagerly.
+	// Anonymous object / function / type literal: lazy deferred shell on cycle detection
+	// and zero-allocation identity return when no member actually changes under `mapper_id`.
 	if type_id == ct.TYPE_EMPTY_OBJECT {
 		return type_id, false
 	}
-	for entry in c.instantiating_objects {
+	for &entry in c.instantiating_objects {
 		if entry.src == type_id && entry.mapper == mapper_id {
+			if entry.dst == ct.TYPE_NONE {
+				ch := ct.store_header(&c.store, type_id)
+				cobj := ct.store_object(&c.store, type_id)
+				if ch == nil || cobj == nil {
+					return type_id, true
+				}
+				c_flags := ch.object_flags
+				c_sym := ch.symbol
+				c_name := cobj.name
+				c_decl := cobj.decl
+				shell, s_err := ct.make_object_type(&c.store, (c_flags - {.Fresh_Literal}) | {.Instantiated, .Members_Resolved, .Base_Types_Resolved}, c_sym, c_name)
+				if s_err != nil {
+					return ct.TYPE_ERROR, true
+				}
+				ct.store_object(&c.store, shell).decl = c_decl
+				entry.dst = shell
+				c.unpopulated_inst_shells += 1
+			}
 			return entry.dst, true
 		}
 	}
@@ -3179,7 +3468,7 @@ _instantiate_object_type :: proc(
 		return type_id, false
 	}
 
-	// Snapshot members before creating new object (store may grow).
+	// Snapshot members before instantiating (store may grow).
 	props_stack: [16]ct.Prop_Info = ---
 	props_snap, props_heap := _stack_or_heap_copy(obj.props[:], props_stack[:], c.heap_alloc)
 	defer if props_heap {
@@ -3209,54 +3498,96 @@ _instantiate_object_type :: proc(
 	orig_name := obj.name
 	orig_decl := obj.decl
 
-	new_id, err := ct.make_object_type(&c.store, (orig_flags - {.Fresh_Literal}) | {.Instantiated, .Members_Resolved, .Base_Types_Resolved}, orig_sym, orig_name)
-	if err != nil {
+	_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = ct.TYPE_NONE})
+
+	changed := false
+	for &p in props_snap {
+		nt := instantiate_type(c, p.type_id, mapper_id)
+		if nt != p.type_id {
+			p.type_id = nt
+			changed = true
+		}
+		if p.write_type_id != ct.TYPE_NONE {
+			nw := instantiate_type(c, p.write_type_id, mapper_id)
+			if nw != p.write_type_id {
+				p.write_type_id = nw
+				changed = true
+			}
+		}
+	}
+	for &sid in calls_snap {
+		nsig := instantiate_signature(c, sid, mapper_id)
+		if nsig != sid {
+			sid = nsig
+			changed = true
+		}
+	}
+	for &sid in ctors_snap {
+		nsig := instantiate_signature(c, sid, mapper_id)
+		if nsig != sid {
+			sid = nsig
+			changed = true
+		}
+	}
+	for &ii in idx_snap {
+		nk := instantiate_type(c, ii.key_type, mapper_id)
+		nv := instantiate_type(c, ii.value_type, mapper_id)
+		if nk != ii.key_type || nv != ii.value_type {
+			ii.key_type = nk
+			ii.value_type = nv
+			changed = true
+		}
+	}
+
+	popped := pop(&c.instantiating_objects)
+	if popped.dst == ct.TYPE_NONE && !changed {
 		return type_id, false
 	}
-	ct.store_object(&c.store, new_id).decl = orig_decl
 
-	_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = new_id})
-	c.unpopulated_inst_shells += 1
-	defer {
-		c.unpopulated_inst_shells -= 1
-		_ = pop(&c.instantiating_objects)
+	out_id := popped.dst
+	if out_id == ct.TYPE_NONE {
+		new_id, err := ct.make_object_type(&c.store, (orig_flags - {.Fresh_Literal}) | {.Instantiated, .Members_Resolved, .Base_Types_Resolved}, orig_sym, orig_name)
+		if err != nil {
+			return type_id, false
+		}
+		ct.store_object(&c.store, new_id).decl = orig_decl
+		out_id = new_id
 	}
 
 	for p in props_snap {
-		np := p
-		np.type_id = instantiate_type(c, p.type_id, mapper_id)
-		if p.write_type_id != ct.TYPE_NONE {
-			np.write_type_id = instantiate_type(c, p.write_type_id, mapper_id)
-		}
-		_ = ct.object_add_prop(ct.store_object(&c.store, new_id), np, c.store.alloc)
+		_ = ct.object_add_prop(ct.store_object(&c.store, out_id), p, c.store.alloc)
 	}
-	for sid in calls_snap {
-		nsig := instantiate_signature(c, sid, mapper_id)
-		nobj := ct.store_object(&c.store, new_id)
+	if len(calls_snap) > 0 {
+		nobj := ct.store_object(&c.store, out_id)
 		if cap(nobj.call_sigs) == 0 {
 			nobj.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
 		}
-		_, _ = append(&nobj.call_sigs, nsig)
+		for sid in calls_snap {
+			_, _ = append(&nobj.call_sigs, sid)
+		}
 	}
-	for sid in ctors_snap {
-		nsig := instantiate_signature(c, sid, mapper_id)
-		nobj := ct.store_object(&c.store, new_id)
+	if len(ctors_snap) > 0 {
+		nobj := ct.store_object(&c.store, out_id)
 		if cap(nobj.construct_sigs) == 0 {
 			nobj.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
 		}
-		_, _ = append(&nobj.construct_sigs, nsig)
+		for sid in ctors_snap {
+			_, _ = append(&nobj.construct_sigs, sid)
+		}
 	}
-	for ii in idx_snap {
-		nii := ii
-		nii.key_type = instantiate_type(c, ii.key_type, mapper_id)
-		nii.value_type = instantiate_type(c, ii.value_type, mapper_id)
-		nobj := ct.store_object(&c.store, new_id)
+	if len(idx_snap) > 0 {
+		nobj := ct.store_object(&c.store, out_id)
 		if cap(nobj.index_infos) == 0 {
 			nobj.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
 		}
-		_, _ = append(&nobj.index_infos, nii)
+		for ii in idx_snap {
+			_, _ = append(&nobj.index_infos, ii)
+		}
 	}
-	return new_id, false
+	if popped.dst != ct.TYPE_NONE {
+		c.unpopulated_inst_shells -= 1
+	}
+	return out_id, false
 }
 
 @(require_results)

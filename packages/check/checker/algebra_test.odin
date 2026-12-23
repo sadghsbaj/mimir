@@ -1424,3 +1424,272 @@ test_store_pool_reallocation_asan_stress :: proc(t: ^testing.T) {
 		_alg_expect_ok(t, &res)
 	}
 }
+
+@(test)
+test_deferred_conditionals_lazy_branches_and_printer_no_none :: proc(t: ^testing.T) {
+	// 1. Valibot `ContentRequirement<TInput>` + `ExcludesAction`: deferred conditional equivalence
+	//    via `Substitution(T, U) <: Substitution(T, U)` and lazy branch resolution.
+	// 2. Kysely `ReleaseSavepoint<S, SN>`: implied tuple `infer` base constraints (`S extends string[]`
+	//    against `[...infer L, infer R]` implies `L <: string[]`).
+	// 3. Valibot `InferIssue<TItem>` = `NonNullable<TItem["~types"]>["issue"]`: intersection base
+	//    constraint + concrete property lookup on generic interface references.
+	// 4. Kysely `keyof { [C in keyof DB | A]: ... }` + general deferred mapped self-assignability.
+	// 5. Zod `DeepPartial<T>`: narrowed conditional true branch does not emit false constraint errors.
+	{
+		res := _alg_check(`
+			// 1. Valibot ContentRequirement + ExcludesAction
+			type ContentInput = string | unknown[] | readonly unknown[];
+			type ContentRequirement<TInput extends ContentInput> =
+				TInput extends readonly unknown[] ? TInput[number] : TInput;
+			interface ExcludesAction<
+				TInput extends ContentInput,
+				TRequirement extends ContentRequirement<TInput>,
+				TMessage,
+			> {
+				readonly requirement: TRequirement;
+				readonly message: TMessage;
+			}
+			export declare function excludes<
+				TInput extends ContentInput,
+				const TRequirement extends ContentRequirement<TInput>,
+			>(requirement: TRequirement): ExcludesAction<TInput, TRequirement, undefined>;
+
+			// 2. Kysely ReleaseSavepoint base constraint assignable to string[]
+			type ReleaseSavepoint<
+				S extends string[],
+				SN extends S[number],
+			> = S extends [...infer L, infer R]
+				? R extends SN
+					? L
+					: ReleaseSavepoint<L extends string[] ? L : never, SN>
+				: never;
+			interface ControlledTx<DB, S extends string[] = []> {
+				releaseSavepoint<SN extends S[number]>(
+					name: SN,
+				): ReleaseSavepoint<S, SN> extends string[]
+					? ControlledTx<DB, ReleaseSavepoint<S, SN>>
+					: never;
+			}
+			export type CTx = ControlledTx<{ users: { id: number } }, ["a", "b"]>;
+
+			// 3. Valibot InferIssue / PipeAction constraint through NonNullable<T["~types"]>["issue"]
+			interface BaseIssue<TInput> { readonly input: TInput; }
+			interface BaseSchema<TInput, TOutput, TIssue extends BaseIssue<unknown>> {
+				readonly "~types"?: { readonly input: TInput; readonly output: TOutput; readonly issue: TIssue } | undefined;
+			}
+			interface BaseValidation<TInput, TOutput, TIssue extends BaseIssue<unknown>> {
+				readonly "~types"?: { readonly input: TInput; readonly output: TOutput; readonly issue: TIssue } | undefined;
+			}
+			type PipeItem<TInput, TOutput, TIssue extends BaseIssue<unknown>> =
+				| BaseSchema<TInput, TOutput, TIssue>
+				| BaseValidation<TInput, TOutput, TIssue>;
+			type InferOutput<TItem extends PipeItem<any, unknown, BaseIssue<unknown>>> =
+				NonNullable<TItem["~types"]>["output"];
+			type InferIssue<TItem extends PipeItem<any, unknown, BaseIssue<unknown>>> =
+				NonNullable<TItem["~types"]>["issue"];
+			export declare function pipe1<
+				const TSchema extends BaseSchema<unknown, unknown, BaseIssue<unknown>>,
+				const TItem1 extends PipeItem<InferOutput<TSchema>, unknown, BaseIssue<unknown>>,
+			>(
+				schema: TSchema,
+				item1: TItem1 | BaseValidation<InferOutput<TSchema>, InferOutput<TItem1>, InferIssue<TItem1>>,
+			): TItem1;
+
+			// 4. Kysely keyof deferred mapped type + structural deferred mapped self-assignability
+			type AddedTable<DB, A extends string> = { [C in keyof DB | A]: C extends A ? { v: number } : DB[C & keyof DB] };
+			interface Builder<DB, TB extends keyof DB> {
+				withTable<A extends string>(): Builder<AddedTable<DB, A>, TB | A>;
+			}
+			type ColRef<DB, TB extends keyof DB> = { [T in TB]: keyof DB[T] }[TB] & string;
+			interface ColConsumer<DB, TB extends keyof DB, C extends ColRef<DB, TB>> {
+				readonly col: C;
+			}
+			export declare function useCol<DB, TB extends keyof DB, C extends ColRef<DB, TB>>(
+				c: C,
+			): ColConsumer<DB, TB, C>;
+
+			// 5. Zod DeepPartial nested T["shape"][k] constraint inside true branch
+			interface ZodType<O = any> { readonly _output: O; }
+			type ZodRawShape = { [k: string]: ZodType };
+			interface ZodOptional<T extends ZodType> extends ZodType<T["_output"] | undefined> { readonly inner: T; }
+			interface ZodObject<T extends ZodRawShape> extends ZodType<T> { readonly shape: T; }
+			export type DeepPartial<T extends ZodType> = T extends ZodObject<ZodRawShape>
+				? ZodObject<{ [k in keyof T["shape"]]: ZodOptional<DeepPartial<T["shape"][k]>> }>
+				: T;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+
+		// Verify printer NEVER emits "<none>" for lazy deferred conditional types.
+		c := res.checker
+		tp_x, _ := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "X"))
+		lazy_cond, _ := ct.make_conditional_type(&c.store, ct.Conditional_Data{
+			check_type      = tp_x,
+			extends_type    = ct.TYPE_STRING,
+			true_type       = ct.TYPE_NONE,
+			false_type      = ct.TYPE_NONE,
+			is_distributive = true,
+		})
+		printed := type_string(c, lazy_cond)
+		testing.expect(t, !strings.contains(printed, "<none>"), "lazy conditional must never print '<none>'")
+		testing.expect(t, strings.contains(printed, "..."), "unresolved lazy conditional branches should print '...'")
+	}
+}
+
+@(test)
+test_overloaded_generic_callable_and_void_param_and_private_brand_overrides :: proc(t: ^testing.T) {
+	// 1. Valibot overloaded generic callable override (`typeof base64` <: `(...args: any[]) => BaseValidation<any, any, BaseIssue<unknown>>`)
+	// 2. Kysely trailing `void`-accepting parameter optionality (`(v: void | PromiseLike<void>) => void` <: `() => void`)
+	// 3. Kysely subclass `#private` brand override covariance (`Kysely.#props` overriding `QueryCreator.#props`)
+	{
+		res := _alg_check(`
+			// 1. Valibot overloaded generic callable override
+			interface BaseIssue<TInput> { readonly input: TInput; }
+			interface BaseValidation<TInput, TOutput, TIssue extends BaseIssue<unknown>> {
+				readonly kind: "validation";
+				readonly reference: (...args: any[]) => BaseValidation<any, any, BaseIssue<unknown>>;
+				readonly "~types"?: { readonly input: TInput; readonly output: TOutput; readonly issue: TIssue } | undefined;
+			}
+			interface Base64Issue<TInput extends string> extends BaseIssue<TInput> { readonly type: "base64"; }
+			interface Base64Action<TInput extends string, TMessage>
+				extends BaseValidation<TInput, TInput, Base64Issue<TInput>> {
+				readonly reference: typeof base64;
+				readonly message: TMessage;
+			}
+			export function base64<TInput extends string>(): Base64Action<TInput, undefined>;
+			export function base64<TInput extends string, const TMessage>(message: TMessage): Base64Action<TInput, TMessage>;
+			export function base64(message?: unknown): Base64Action<string, unknown> {
+				return { kind: "validation", reference: base64, message };
+			}
+
+			// 2. Trailing void-parameter optionality (Promise<void> resolve callback)
+			export class ConnectionMutex {
+				#resolve?: () => void;
+				obtain(): Promise<void> {
+					return new Promise<void>((resolve) => {
+						this.#resolve = resolve;
+					});
+				}
+			}
+			declare const voidTwoArg: (a: number, b: void) => void;
+			export const oneArg: (a: number) => void = voidTwoArg;
+
+			// 3. Subclass #private brand override covariance
+			interface BaseProps { a: number; }
+			interface SubProps { a: number; b: string; }
+			class QueryCreator<DB> {
+				readonly #props: BaseProps;
+				constructor(props: BaseProps) { this.#props = props; }
+				withPlugin(): QueryCreator<DB> { return new QueryCreator(this.#props); }
+			}
+			export class Kysely<DB> extends QueryCreator<DB> {
+				readonly #props: SubProps;
+				constructor(props: SubProps) {
+					super(props);
+					this.#props = props;
+				}
+				override withPlugin(): Kysely<DB> { return new Kysely(this.#props); }
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Negative soundness checks:
+	// - `<T extends string>(x: T) => number` is NOT assignable to `(x: number) => number`
+	// - `(x: string) => void` and `(x: undefined) => void` are NOT assignable to `() => void`
+	// - Unrelated classes with `#props` are NOT assignable to each other!
+	{
+		res_bad_gen := _alg_check(`
+			declare function strOnly<T extends string>(x: T): number;
+			export const bad: (x: number) => number = strOnly;
+		`)
+		defer check_memory_result_destroy(&res_bad_gen)
+		testing.expect(t, res_bad_gen.has_errors, "constrained generic fn must not assign to incompatible param target")
+	}
+	{
+		res_bad_void := _alg_check(`
+			declare const needsUndef: (x: undefined) => void;
+			export const bad: () => void = needsUndef;
+		`)
+		defer check_memory_result_destroy(&res_bad_void)
+		testing.expect(t, res_bad_void.has_errors, "(x: undefined) => void must NOT assign to () => void")
+	}
+	{
+		res_bad_priv := _alg_check(`
+			class A { readonly #props: number = 1; }
+			class B { readonly #props: number = 1; }
+			export const bad: A = new B();
+		`)
+		defer check_memory_result_destroy(&res_bad_priv)
+		testing.expect(t, res_bad_priv.has_errors, "unrelated classes with #private fields must NOT be assignable")
+	}
+}
+
+@(test)
+test_valibot_guard_and_deep_readonly_anti_explosion :: proc(t: ^testing.T) {
+	// Anti-regression for the 15-second Valibot type explosion:
+	// 1. `GuardAction` with `readonly reference: typeof guard` + overloaded `Parameters<TGuard>[0]`
+	// 2. Recursive `DeepReadonly<T>` deferred conditional relation
+	// Must complete cleanly with zero errors and tiny bounded type-store allocation count.
+	res := _alg_check(`
+		interface BaseIssue<TInput> { readonly input: TInput; }
+		interface BaseTransformation<in out TInput, out TOutput, out TIssue extends BaseIssue<unknown>> {
+			readonly kind: "transformation";
+			readonly reference: (...args: any[]) => BaseTransformation<any, any, BaseIssue<unknown>>;
+			readonly "~types"?: { readonly input: TInput; readonly output: TOutput; readonly issue: TIssue } | undefined;
+		}
+		type GuardFunction<TInput> = (input: TInput) => input is any;
+		type InferGuardOutput<TGuard extends GuardFunction<any>> =
+			TGuard extends (input: any) => input is infer TOutput ? TOutput : unknown;
+		interface GuardIssue<TInput, TGuard extends GuardFunction<TInput>> extends BaseIssue<TInput> {
+			readonly requirement: TGuard;
+		}
+		type ErrorMessage<TIssue extends BaseIssue<unknown>> = string | ((issue: TIssue) => string);
+		interface GuardAction<
+			TInput,
+			TGuard extends GuardFunction<TInput>,
+			TMessage extends ErrorMessage<GuardIssue<TInput, TGuard>> | undefined,
+		> extends BaseTransformation<TInput, TInput & InferGuardOutput<TGuard>, GuardIssue<TInput, TGuard>> {
+			readonly reference: typeof guard;
+			readonly requirement: TGuard;
+			readonly message: TMessage;
+		}
+		export function guard<TInput, const TGuard extends GuardFunction<TInput>>(
+			requirement: TGuard,
+		): GuardAction<TInput, TGuard, undefined>;
+		export function guard<const TGuard extends GuardFunction<any>>(
+			requirement: TGuard,
+		): GuardAction<Parameters<TGuard>[0], TGuard, undefined>;
+		export function guard<
+			TInput,
+			const TGuard extends GuardFunction<TInput>,
+			const TMessage extends ErrorMessage<GuardIssue<TInput, TGuard>> | undefined,
+		>(requirement: TGuard, message: TMessage): GuardAction<TInput, TGuard, TMessage>;
+		export function guard<
+			const TGuard extends GuardFunction<any>,
+			const TMessage extends ErrorMessage<GuardIssue<Parameters<TGuard>[0], TGuard>> | undefined,
+		>(requirement: TGuard, message: TMessage): GuardAction<Parameters<TGuard>[0], TGuard, TMessage>;
+		export function guard(
+			requirement: GuardFunction<unknown>,
+			message?: ErrorMessage<GuardIssue<unknown, GuardFunction<unknown>>>,
+		): GuardAction<unknown, GuardFunction<unknown>, ErrorMessage<GuardIssue<unknown, GuardFunction<unknown>>> | undefined> {
+			return { kind: "transformation", reference: guard, requirement, message };
+		}
+
+		// Recursive DeepReadonly deferred conditional relation (Valibot optional/nullable pattern)
+		type DeepReadonly<TValue> = TValue extends Record<string, unknown> | readonly unknown[]
+			? { readonly [TKey in keyof TValue]: DeepReadonly<TValue[TKey]> }
+			: TValue;
+		type DefaultVal<T> = T | DeepReadonly<T> | undefined | (() => T | DeepReadonly<T> | undefined);
+		interface OptionalBox<T, D extends DefaultVal<T>> { readonly def: D; }
+		export declare function opt<T, const D extends DefaultVal<T>>(d: D): OptionalBox<T, D>;
+	`)
+	defer check_memory_result_destroy(&res)
+	_alg_expect_ok(t, &res)
+	testing.expect(
+		t,
+		len(res.checker.store.headers) < 2000,
+		"GuardAction + DeepReadonly must not explode Type_Store allocations",
+	)
+}
