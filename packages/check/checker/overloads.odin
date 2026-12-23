@@ -505,8 +505,8 @@ _check_signature_call :: proc(
 		rh := ct.store_header(&c.store, ret_t)
 		if rh != nil && (.Class in rh.object_flags) && (.Reference not_in rh.object_flags) {
 			ro := ct.store_object(&c.store, ret_t)
-			if ro != nil && len(ro.type_params) > 0 && sig.mapper != ct.MAPPER_ID_NONE {
-				ro_tparams := ro.type_params
+			ro_tparams := ct.object_type_params(&c.store, ro)
+			if ro != nil && len(ro_tparams) > 0 && sig.mapper != ct.MAPPER_ID_NONE {
 				inst_args, ia_err := make([]ct.Type_Id, len(ro_tparams), c.heap_alloc)
 				if ia_err == nil {
 					defer delete(inst_args, c.heap_alloc)
@@ -1181,20 +1181,22 @@ _rebind_returned_callable_tparams :: proc(
 		return type_id
 	}
 	obj := ct.store_object(&c.store, type_id)
-	if obj == nil || (len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0) {
+	obj_calls := ct.object_call_sigs(&c.store, obj)
+	obj_ctors := ct.object_construct_sigs(&c.store, obj)
+	if obj == nil || (len(obj_calls) == 0 && len(obj_ctors) == 0) {
 		return type_id
 	}
 
 	// Fast O(1) scan: skip completely when no signature has its own type parameters.
 	has_generic_sig := false
-	for sid in obj.call_sigs {
+	for sid in obj_calls {
 		if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
 			has_generic_sig = true
 			break
 		}
 	}
 	if !has_generic_sig {
-		for sid in obj.construct_sigs {
+		for sid in obj_ctors {
 			if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
 				has_generic_sig = true
 				break
@@ -1205,12 +1207,12 @@ _rebind_returned_callable_tparams :: proc(
 		return type_id
 	}
 
-	call_n := len(obj.call_sigs)
-	ctor_n := len(obj.construct_sigs)
+	call_n := len(obj_calls)
+	ctor_n := len(obj_ctors)
 	call_stack: [8]ct.Sig_Id = ---
 	ctor_stack: [8]ct.Sig_Id = ---
-	new_calls, calls_heap := _stack_or_heap_copy(obj.call_sigs[:], call_stack[:], c.heap_alloc)
-	new_ctors, ctors_heap := _stack_or_heap_copy(obj.construct_sigs[:], ctor_stack[:], c.heap_alloc)
+	new_calls, calls_heap := _stack_or_heap_copy(obj_calls, call_stack[:], c.heap_alloc)
+	new_ctors, ctors_heap := _stack_or_heap_copy(obj_ctors, ctor_stack[:], c.heap_alloc)
 	defer {
 		if calls_heap {
 			delete(new_calls, c.heap_alloc)
@@ -1247,8 +1249,8 @@ _rebind_returned_callable_tparams :: proc(
 	src_obj := ct.store_object(&c.store, type_id)
 	props_stack: [8]ct.Prop_Info = ---
 	idx_stack: [4]ct.Index_Info = ---
-	props_snap, props_heap := _stack_or_heap_copy(src_obj.props[:], props_stack[:], c.heap_alloc)
-	idx_snap, idx_heap := _stack_or_heap_copy(src_obj.index_infos[:], idx_stack[:], c.heap_alloc)
+	props_snap, props_heap := _stack_or_heap_copy(ct.object_props(&c.store, src_obj), props_stack[:], c.heap_alloc)
+	idx_snap, idx_heap := _stack_or_heap_copy(ct.object_index_infos(&c.store, src_obj), idx_stack[:], c.heap_alloc)
 	defer {
 		if props_heap {
 			delete(props_snap, c.heap_alloc)
@@ -1262,28 +1264,7 @@ _rebind_returned_callable_tparams :: proc(
 	if err != nil {
 		return type_id
 	}
-	nobj := ct.store_object(&c.store, new_obj_id)
-	if len(new_calls) > 0 {
-		nobj.call_sigs = make([dynamic]ct.Sig_Id, 0, len(new_calls), c.store.alloc)
-		for sid in new_calls {
-			_, _ = append(&nobj.call_sigs, sid)
-		}
-	}
-	if len(new_ctors) > 0 {
-		nobj.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(new_ctors), c.store.alloc)
-		for sid in new_ctors {
-			_, _ = append(&nobj.construct_sigs, sid)
-		}
-	}
-	for p in props_snap {
-		_ = ct.object_add_prop(nobj, p, c.store.alloc)
-	}
-	if len(idx_snap) > 0 {
-		nobj.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
-		for ii in idx_snap {
-			_, _ = append(&nobj.index_infos, ii)
-		}
-	}
+	_ = ct.object_freeze_members(&c.store, new_obj_id, props_snap, new_calls, new_ctors, idx_snap)
 	return new_obj_id
 }
 
@@ -1365,9 +1346,12 @@ _rebind_returned_sig_tparams :: proc(
 
 	rebound_sid := instantiate_signature(c, sig_id, rebind_mapper, false)
 	if rsig := ct.store_signature(&c.store, rebound_sid); rsig != nil {
-		tp_store, tp_err := make([]ct.Type_Id, len(new_tps), c.store.alloc)
+		tp_store, tp_err := make([]ct.Type_Id, len(new_tps), c.store.arena_alloc)
 		if tp_err == nil {
 			copy(tp_store, new_tps)
+			if c.store.arena_supports_free && rsig.type_params != nil {
+				delete(rsig.type_params, c.store.arena_alloc)
+			}
 			rsig.type_params = tp_store
 		}
 	}

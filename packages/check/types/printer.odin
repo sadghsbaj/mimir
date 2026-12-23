@@ -84,10 +84,10 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		if name, ok := _resolve_symbol_str(p, h.alias_symbol); ok {
 			strings.write_string(&p.b, _sanitize_synthetic_display_name(name))
 			if h.kind == .Object {
-				obj := &p.store.objects[h.payload_idx]
-				if len(obj.alias_type_args) > 0 && depth < p.max_depth && !_is_visited(p, id) {
+				alias_args := object_alias_type_args(p.store, id)
+				if len(alias_args) > 0 && depth < p.max_depth && !_is_visited(p, id) {
 					pushed := _push_visited(p, id)
-					_print_type_args(p, obj.alias_type_args, depth + 1)
+					_print_type_args(p, alias_args, depth + 1)
 					if pushed {
 						_pop_visited(p)
 					}
@@ -314,18 +314,19 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 	obj := &p.store.objects[h.payload_idx]
 
 	// Named reference / class / interface.
+	targs := object_type_args(p.store, obj)
 	if (h.object_flags & Object_Flags{.Reference, .Class, .Interface}) != {} {
 		if name, ok := _resolve_object_name(p, id); ok {
 			// Compact array syntax: `T[]` / `readonly T[]` with clean parenthesization.
-			if (.Reference in h.object_flags) && len(obj.type_args) == 1 {
+			if (.Reference in h.object_flags) && len(targs) == 1 {
 				if name == "Array" {
-					elem := obj.type_args[0]
+					elem := targs[0]
 					_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
 					strings.write_string(&p.b, "[]")
 					return
 				}
 				if name == "ReadonlyArray" {
-					elem := obj.type_args[0]
+					elem := targs[0]
 					strings.write_string(&p.b, "readonly ")
 					_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
 					strings.write_string(&p.b, "[]")
@@ -333,28 +334,33 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 				}
 			}
 			strings.write_string(&p.b, _sanitize_synthetic_display_name(name))
-			if len(obj.type_args) > 0 {
-				_print_type_args(p, obj.type_args, depth + 1)
+			if len(targs) > 0 {
+				_print_type_args(p, targs, depth + 1)
 			}
 			return
 		}
 	}
 
+	props := object_props(p.store, obj)
+	call_sigs := object_call_sigs(p.store, obj)
+	construct_sigs := object_construct_sigs(p.store, obj)
+	index_infos := object_index_infos(p.store, obj)
+
 	// Single-signature function or constructor shorthand.
-	if len(obj.props) == 0 && len(obj.index_infos) == 0 {
-		if len(obj.call_sigs) == 1 && len(obj.construct_sigs) == 0 {
-			if sig := store_signature(p.store, obj.call_sigs[0]); sig != nil {
+	if len(props) == 0 && len(index_infos) == 0 {
+		if len(call_sigs) == 1 && len(construct_sigs) == 0 {
+			if sig := store_signature(p.store, call_sigs[0]); sig != nil {
 				_print_signature(p, sig, depth + 1, false, true)
 				return
 			}
 		}
-		if len(obj.construct_sigs) == 1 && len(obj.call_sigs) == 0 {
-			if sig := store_signature(p.store, obj.construct_sigs[0]); sig != nil {
+		if len(construct_sigs) == 1 && len(call_sigs) == 0 {
+			if sig := store_signature(p.store, construct_sigs[0]); sig != nil {
 				_print_signature(p, sig, depth + 1, true, true)
 				return
 			}
 		}
-		if len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0 {
+		if len(call_sigs) == 0 && len(construct_sigs) == 0 {
 			strings.write_string(&p.b, "{}")
 			return
 		}
@@ -364,7 +370,7 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 	strings.write_string(&p.b, "{ ")
 	need_sep := false
 
-	for idx_info in obj.index_infos {
+	for idx_info in index_infos {
 		if need_sep {
 			strings.write_string(&p.b, "; ")
 		}
@@ -378,7 +384,7 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		_print_type(p, idx_info.value_type, depth + 1)
 	}
 
-	for sig_id in obj.call_sigs {
+	for sig_id in call_sigs {
 		if sig := store_signature(p.store, sig_id); sig != nil {
 			if need_sep {
 				strings.write_string(&p.b, "; ")
@@ -388,7 +394,7 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		}
 	}
 
-	for sig_id in obj.construct_sigs {
+	for sig_id in construct_sigs {
 		if sig := store_signature(p.store, sig_id); sig != nil {
 			if need_sep {
 				strings.write_string(&p.b, "; ")
@@ -398,9 +404,9 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		}
 	}
 
-	limit := min(len(obj.props), MAX_OBJECT_PRINT_PROPS)
+	limit := min(len(props), MAX_OBJECT_PRINT_PROPS)
 	for i in 0 ..< limit {
-		prop := obj.props[i]
+		prop := props[i]
 		if need_sep {
 			strings.write_string(&p.b, "; ")
 		}
@@ -419,12 +425,12 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		strings.write_string(&p.b, ": ")
 		_print_type(p, prop.type_id, depth + 1)
 	}
-	if len(obj.props) > MAX_OBJECT_PRINT_PROPS {
+	if len(props) > MAX_OBJECT_PRINT_PROPS {
 		if need_sep {
 			strings.write_string(&p.b, "; ")
 		}
 		strings.write_string(&p.b, "... (+")
-		strings.write_int(&p.b, len(obj.props) - MAX_OBJECT_PRINT_PROPS)
+		strings.write_int(&p.b, len(props) - MAX_OBJECT_PRINT_PROPS)
 		strings.write_string(&p.b, " more)")
 	}
 
@@ -781,11 +787,13 @@ _is_function_like_object :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> 
 		return false
 	}
 	obj := &s.objects[h.payload_idx]
-	if len(obj.props) != 0 || len(obj.index_infos) != 0 {
+	if len(object_props(s, obj)) != 0 || len(object_index_infos(s, obj)) != 0 {
 		return false
 	}
-	return (len(obj.call_sigs) == 1 && len(obj.construct_sigs) == 0) ||
-		(len(obj.construct_sigs) == 1 && len(obj.call_sigs) == 0)
+	calls := object_call_sigs(s, obj)
+	ctors := object_construct_sigs(s, obj)
+	return (len(calls) == 1 && len(ctors) == 0) ||
+		(len(ctors) == 1 && len(calls) == 0)
 }
 
 @(private = "file", require_results)

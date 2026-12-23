@@ -283,6 +283,26 @@ relation_caches_clear :: proc(rc: ^Relation_Caches) {
 	relation_cache_clear(&rc.comparable)
 }
 
+@(require_results)
+relation_cache_heap_bytes :: proc "contextless" (c: ^Relation_Cache) -> uint {
+	if c == nil {
+		return 0
+	}
+	return uint(len(c.slots)) * size_of(u64) + uint(len(c.overflow_slots)) * size_of(Relation_Overflow_Entry)
+}
+
+@(require_results)
+relation_caches_heap_bytes :: proc "contextless" (rc: ^Relation_Caches) -> uint {
+	if rc == nil {
+		return 0
+	}
+	return relation_cache_heap_bytes(&rc.identity) +
+		relation_cache_heap_bytes(&rc.subtype) +
+		relation_cache_heap_bytes(&rc.strict_subtype) +
+		relation_cache_heap_bytes(&rc.assignable) +
+		relation_cache_heap_bytes(&rc.comparable)
+}
+
 @(private = "file", require_results)
 _relation_pack_key :: #force_inline proc "contextless" (
 	source, target: Type_Id,

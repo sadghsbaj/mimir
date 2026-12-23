@@ -26,6 +26,12 @@ Type_List_Id :: distinct u32
 
 TYPE_LIST_NONE :: Type_List_Id(0)
 
+// Dense 1-based handle into Type_Store.members; 0 is reserved as empty / unresolved.
+Members_Id :: distinct u32
+#assert(size_of(Members_Id) == 4 && align_of(Members_Id) == 4)
+
+MEMBERS_ID_NONE :: Members_Id(0)
+
 // Reserved intrinsic singleton Type_Ids (0..=23).
 TYPE_NONE                 :: Type_Id(0)
 TYPE_ERROR                :: Type_Id(1)

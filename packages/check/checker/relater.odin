@@ -1412,17 +1412,17 @@ _relate_objects :: proc(
 			if s_is_ref && t_is_ref {
 				if sobj_pre.target != ct.TYPE_NONE && sobj_pre.target == tobj_pre.target {
 					var_target = sobj_pre.target
-					s_vargs = sobj_pre.type_args
-					t_vargs = tobj_pre.type_args
+					s_vargs = ct.object_type_args(&c.store, sobj_pre)
+					t_vargs = ct.object_type_args(&c.store, tobj_pre)
 				}
 			} else if !s_is_ref && t_is_ref && tobj_pre.target == source {
 				var_target = source
-				s_vargs = sobj_pre.type_params
-				t_vargs = tobj_pre.type_args
+				s_vargs = ct.object_type_params(&c.store, sobj_pre)
+				t_vargs = ct.object_type_args(&c.store, tobj_pre)
 			} else if s_is_ref && !t_is_ref && sobj_pre.target == target {
 				var_target = target
-				s_vargs = sobj_pre.type_args
-				t_vargs = tobj_pre.type_params
+				s_vargs = ct.object_type_args(&c.store, sobj_pre)
+				t_vargs = ct.object_type_params(&c.store, tobj_pre)
 			}
 			if var_target != ct.TYPE_NONE && len(s_vargs) > 0 && len(s_vargs) == len(t_vargs) {
 				can_var, is_mutual_cycle := _can_use_variance_fast_path(c, var_target)
@@ -1508,7 +1508,7 @@ _relate_objects :: proc(
 
 	// In TypeScript, any callable or constructable object is assignable/subtype to global `Function`.
 	if kind != .Identity &&
-		(len(sobj.call_sigs) > 0 || len(sobj.construct_sigs) > 0) &&
+		(len(ct.object_call_sigs(&c.store, sobj)) > 0 || len(ct.object_construct_sigs(&c.store, sobj)) > 0) &&
 		_is_global_function_type(c, target) {
 		if c.members_resolving_depth == 0 {
 			_ = ct.relation_cache_put(cache, source, target, u8(ct.Relation_Result.Succeeded), state)
@@ -1545,9 +1545,11 @@ _relate_objects :: proc(
 	}
 
 	// Target has zero members, zero signatures, zero indexers -> empty object `{}` accepts any object!
-	if len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
+	if len(ct.object_props(&c.store, tobj)) == 0 && len(ct.object_call_sigs(&c.store, tobj)) == 0 &&
+		len(ct.object_construct_sigs(&c.store, tobj)) == 0 && len(ct.object_index_infos(&c.store, tobj)) == 0 {
 		if kind == .Identity {
-			if len(sobj.props) != 0 || len(sobj.call_sigs) != 0 || len(sobj.construct_sigs) != 0 || len(sobj.index_infos) != 0 {
+			if len(ct.object_props(&c.store, sobj)) != 0 || len(ct.object_call_sigs(&c.store, sobj)) != 0 ||
+				len(ct.object_construct_sigs(&c.store, sobj)) != 0 || len(ct.object_index_infos(&c.store, sobj)) != 0 {
 				return .False
 			}
 		}
@@ -1558,8 +1560,8 @@ _relate_objects :: proc(
 	// Note: when checking individual constituents of an intersection target (`check_excess == false`
 	// from intersection decomposition, or when suppressed), weak-type check runs on the whole intersection,
 	// not per constituent (e.g. `IntrinsicAttributes & { id: string }`).
-	if check_excess && kind == .Assignable && _is_weak_object_type(tobj) {
-		if _has_non_exempt_props_for_weak_check(c, source, sobj) && !_has_common_properties(sobj, tobj) {
+	if check_excess && kind == .Assignable && _is_weak_object_type(&c.store, tobj) {
+		if _has_non_exempt_props_for_weak_check(c, source, sobj) && !_has_common_properties(&c.store, sobj, tobj) {
 			if c.relater.report_errors {
 				c.relater.mismatch = Mismatch_Info{
 					has_mismatch = true,
@@ -1648,15 +1650,15 @@ _relate_object_members :: proc(
 	t_obj_init := ct.store_object(&c.store, t_owner)
 	s_this_t := s_obj_init.this_type if s_obj_init != nil else ct.TYPE_NONE
 	s_may_have_this := !s_lazy && s_obj_init != nil && (.Reference not_in ct.store_object_flags(&c.store, source)) &&
-		(s_this_t != ct.TYPE_NONE || len(s_obj_init.base_types) > 0)
+		(s_this_t != ct.TYPE_NONE || len(ct.object_base_types(&c.store, s_obj_init)) > 0)
 	t_may_have_this := !t_lazy && t_obj_init != nil && (.Reference not_in ct.store_object_flags(&c.store, target)) &&
-		(t_obj_init.this_type != ct.TYPE_NONE || len(t_obj_init.base_types) > 0)
+		(t_obj_init.this_type != ct.TYPE_NONE || len(ct.object_base_types(&c.store, t_obj_init)) > 0)
 	s_this_mapper := ct.MAPPER_ID_NONE
 	t_this_mapper := ct.MAPPER_ID_NONE
 	s_this_mapper_checked := false
 	t_this_mapper_checked := false
 
-	t_prop_count := len(t_obj_init.props)
+	t_prop_count := len(ct.object_props(&c.store, t_obj_init))
 	num_passes := 2 if t_prop_count >= 4 else 1
 	has_methods := false
 	for pass in 0 ..< num_passes {
@@ -1664,7 +1666,7 @@ _relate_object_members :: proc(
 		break
 	}
 	for i in 0 ..< t_prop_count {
-		tp_shape := ct.store_object(&c.store, t_owner).props[i]
+		tp_shape := ct.object_props(&c.store, ct.store_object(&c.store, t_owner))[i]
 		if num_passes == 2 {
 			is_m := .Method in tp_shape.flags
 			if pass == 0 {
@@ -1677,7 +1679,7 @@ _relate_object_members :: proc(
 			}
 		}
 		sobj_shape := ct.store_object(&c.store, s_owner)
-		sp_shape_ptr, found := ct.object_find_prop(sobj_shape, tp_shape.name)
+		sp_shape_ptr, found := ct.object_find_prop(&c.store, sobj_shape, tp_shape.name)
 
 		if !found {
 			if .Optional in tp_shape.flags {
@@ -1690,7 +1692,7 @@ _relate_object_members :: proc(
 			}
 			// Check if source has a compatible string index signature (only for non-private/protected props).
 			if (.Private not_in tp_shape.flags) && (.Protected not_in tp_shape.flags) {
-				if _, has_shape_idx := _find_index_value_type(sobj_shape, ct.TYPE_STRING); has_shape_idx {
+				if _, has_shape_idx := _find_index_value_type(&c.store, sobj_shape, ct.TYPE_STRING); has_shape_idx {
 					idx_val, has_idx := get_index_value_of_type(c, source, ct.TYPE_STRING)
 					if has_idx {
 						tp_full := tp_shape
@@ -1791,7 +1793,7 @@ _relate_object_members :: proc(
 	}
 
 	// 2. Index signatures on target (materialize lazily only if target actually has indexers).
-	t_idx_count := len(ct.store_object(&c.store, t_owner).index_infos)
+	t_idx_count := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner)))
 	if t_idx_count > 0 {
 		if t_lazy {
 			ensure_object_members_resolved(c, target)
@@ -1804,17 +1806,17 @@ _relate_object_members :: proc(
 			s_lazy = false
 		}
 		// Recompute after instantiation because instantiated index keys can collide/deduplicate.
-		t_idx_count = len(ct.store_object(&c.store, target).index_infos)
+		t_idx_count = len(ct.object_index_infos(&c.store, ct.store_object(&c.store, target)))
 	}
 	for i in 0 ..< t_idx_count {
-		t_idx := ct.store_object(&c.store, target).index_infos[i]
+		t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, target))[i]
 		sobj := ct.store_object(&c.store, source)
 
 		// Check source's own index signatures if present.
 		has_matching_src_idx := false
-		s_idx_count := len(sobj.index_infos)
+		s_idx_count := len(ct.object_index_infos(&c.store, sobj))
 		for j in 0 ..< s_idx_count {
-			s_idx := ct.store_object(&c.store, source).index_infos[j]
+			s_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, source))[j]
 			if s_idx.key_type == t_idx.key_type ||
 				(s_idx.key_type == ct.TYPE_STRING && (t_idx.key_type == ct.TYPE_NUMBER || ct.store_kind(&c.store, t_idx.key_type) == .Template_Literal)) {
 				has_matching_src_idx = true
@@ -1833,16 +1835,16 @@ _relate_object_members :: proc(
 		// implicit index signatures for stricter value types (`Json`, `unknown`, `number`, ...).
 		sobj_now := ct.store_object(&c.store, source)
 		s_obj_flags := ct.store_object_flags(&c.store, source)
-		has_sigs := len(sobj_now.call_sigs) > 0 || len(sobj_now.construct_sigs) > 0
+		has_sigs := len(ct.object_call_sigs(&c.store, sobj_now)) > 0 || len(ct.object_construct_sigs(&c.store, sobj_now)) > 0
 		is_implicit_indexable := ((!has_sigs) && ((.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags))) || t_idx.value_type == ct.TYPE_ANY
 		if !has_matching_src_idx && !is_implicit_indexable {
 			return .False
 		}
 
 		t_idx_flags := ct.store_flags(&c.store, t_idx.key_type)
-		s_prop_count := len(ct.store_object(&c.store, source).props)
+		s_prop_count := len(ct.object_props(&c.store, ct.store_object(&c.store, source)))
 		for j in 0 ..< s_prop_count {
-			sp_info := ct.store_object(&c.store, source).props[j]
+			sp_info := ct.object_props(&c.store, ct.store_object(&c.store, source))[j]
 			prop_str := atom_str(c, sp_info.name)
 			is_sym_prop := _is_unique_symbol_key_str(prop_str)
 			if (.ES_Symbol in t_idx_flags) || (.Unique_ES_Symbol in t_idx_flags) {
@@ -1880,9 +1882,9 @@ _relate_object_members :: proc(
 	}
 
 	// 3. Call signatures: every target call signature must be matched by at least one source call signature.
-	t_call_shape_count := len(ct.store_object(&c.store, t_owner).call_sigs)
+	t_call_shape_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, t_owner)))
 	if t_call_shape_count > 0 {
-		if len(ct.store_object(&c.store, s_owner).call_sigs) == 0 {
+		if len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, s_owner))) == 0 {
 			return .False
 		}
 		if t_lazy {
@@ -1895,13 +1897,13 @@ _relate_object_members :: proc(
 			s_owner = source
 			s_lazy = false
 		}
-		t_call_count := len(ct.store_object(&c.store, target).call_sigs)
-		s_call_count := len(ct.store_object(&c.store, source).call_sigs)
+		t_call_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, target)))
+		s_call_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, source)))
 		if s_call_count == 0 {
 			return .False
 		}
 		for i in 0 ..< t_call_count {
-			tsig_id := ct.store_object(&c.store, target).call_sigs[i]
+			tsig_id := ct.object_call_sigs(&c.store, ct.store_object(&c.store, target))[i]
 			if t_may_have_this {
 				tsig_id = _relater_instantiate_this_in_sig(c, tsig_id, target, &t_this_mapper, &t_this_mapper_checked)
 			}
@@ -1911,7 +1913,7 @@ _relate_object_members :: proc(
 			for j in 0 ..< s_call_count {
 				saved_maybe := len(c.relater.maybe_keys)
 				saved_unreliable := c.relater.had_unreliable_cutoff
-				ssig_id := ct.store_object(&c.store, source).call_sigs[j]
+				ssig_id := ct.object_call_sigs(&c.store, ct.store_object(&c.store, source))[j]
 				if s_may_have_this {
 					ssig_id = _relater_instantiate_this_in_sig(c, ssig_id, source, &s_this_mapper, &s_this_mapper_checked)
 				}
@@ -1940,9 +1942,9 @@ _relate_object_members :: proc(
 	}
 
 	// 4. Construct signatures: every target construct signature must be matched by at least one source construct sig.
-	t_ctor_shape_count := len(ct.store_object(&c.store, t_owner).construct_sigs)
+	t_ctor_shape_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, t_owner)))
 	if t_ctor_shape_count > 0 {
-		if len(ct.store_object(&c.store, s_owner).construct_sigs) == 0 {
+		if len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, s_owner))) == 0 {
 			return .False
 		}
 		if t_lazy {
@@ -1955,13 +1957,13 @@ _relate_object_members :: proc(
 			s_owner = source
 			s_lazy = false
 		}
-		t_ctor_count := len(ct.store_object(&c.store, target).construct_sigs)
-		s_ctor_count := len(ct.store_object(&c.store, source).construct_sigs)
+		t_ctor_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target)))
+		s_ctor_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, source)))
 		if s_ctor_count == 0 {
 			return .False
 		}
 		for i in 0 ..< t_ctor_count {
-			tsig_id := ct.store_object(&c.store, target).construct_sigs[i]
+			tsig_id := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target))[i]
 			if t_may_have_this {
 				tsig_id = _relater_instantiate_this_in_sig(c, tsig_id, target, &t_this_mapper, &t_this_mapper_checked)
 			}
@@ -1971,7 +1973,7 @@ _relate_object_members :: proc(
 			for j in 0 ..< s_ctor_count {
 				saved_maybe := len(c.relater.maybe_keys)
 				saved_unreliable := c.relater.had_unreliable_cutoff
-				ssig_id := ct.store_object(&c.store, source).construct_sigs[j]
+				ssig_id := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, source))[j]
 				if s_may_have_this {
 					ssig_id = _relater_instantiate_this_in_sig(c, ssig_id, source, &s_this_mapper, &s_this_mapper_checked)
 				}
@@ -2805,12 +2807,12 @@ _is_empty_object_intersection :: proc(c: ^Checker, inter_types: []ct.Type_Id) ->
 	}
 	for i in 0 ..< len(list) {
 		oi := ct.store_object(&c.store, list[i])
-		if oi == nil || len(oi.props) == 0 {
+		if oi == nil || len(ct.object_props(&c.store, oi)) == 0 {
 			continue
 		}
 		for j in i + 1 ..< len(list) {
 			oj := ct.store_object(&c.store, list[j])
-			if oj == nil || len(oj.props) == 0 {
+			if oj == nil || len(ct.object_props(&c.store, oj)) == 0 {
 				continue
 			}
 			if ct.are_object_props_discriminant_disjoint(&c.store, oi, oj) {
@@ -2834,7 +2836,8 @@ _relate_intersection_source_to_object :: proc(
 	if tobj == nil {
 		return .False
 	}
-	if len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
+	if len(ct.object_props(&c.store, tobj)) == 0 && len(ct.object_call_sigs(&c.store, tobj)) == 0 &&
+		len(ct.object_construct_sigs(&c.store, tobj)) == 0 && len(ct.object_index_infos(&c.store, tobj)) == 0 {
 		return .True
 	}
 
@@ -2882,9 +2885,9 @@ _relate_intersection_source_to_object_body :: proc(
 	result := ct.Ternary.True
 
 	// Check every target property against the merged property across intersection constituents.
-	t_prop_count := len(ct.store_object(&c.store, target).props)
+	t_prop_count := len(ct.object_props(&c.store, ct.store_object(&c.store, target)))
 	for i in 0 ..< t_prop_count {
-		tp := ct.store_object(&c.store, target).props[i]
+		tp := ct.object_props(&c.store, ct.store_object(&c.store, target))[i]
 		sp_info, found := get_property_of_type(c, source, tp.name)
 		if !found {
 			if .Optional in tp.flags {
@@ -2916,9 +2919,9 @@ _relate_intersection_source_to_object_body :: proc(
 	}
 
 	// Check target call signatures against any constituent's call signatures.
-	t_call_count := len(ct.store_object(&c.store, target).call_sigs)
+	t_call_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, target)))
 	for i in 0 ..< t_call_count {
-		tsig_id := ct.store_object(&c.store, target).call_sigs[i]
+		tsig_id := ct.object_call_sigs(&c.store, ct.store_object(&c.store, target))[i]
 		loop_maybe_start := len(c.relater.maybe_keys)
 		loop_unreliable_start := c.relater.had_unreliable_cutoff
 		matched := ct.Ternary.False
@@ -2927,11 +2930,11 @@ _relate_intersection_source_to_object_body :: proc(
 				continue
 			}
 			ensure_object_members_resolved(c, m)
-			s_count := len(ct.store_object(&c.store, m).call_sigs)
+			s_count := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, m)))
 			for j in 0 ..< s_count {
 				saved_maybe := len(c.relater.maybe_keys)
 				saved_unreliable := c.relater.had_unreliable_cutoff
-				ssig_id := ct.store_object(&c.store, m).call_sigs[j]
+				ssig_id := ct.object_call_sigs(&c.store, ct.store_object(&c.store, m))[j]
 				r := _relate_signatures(c, ssig_id, tsig_id, kind)
 				if r == .True {
 					if len(c.relater.maybe_keys) > loop_maybe_start {
@@ -2960,9 +2963,9 @@ _relate_intersection_source_to_object_body :: proc(
 	}
 
 	// Check target construct signatures against any constituent's construct signatures.
-	t_ctor_count := len(ct.store_object(&c.store, target).construct_sigs)
+	t_ctor_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target)))
 	for i in 0 ..< t_ctor_count {
-		tsig_id := ct.store_object(&c.store, target).construct_sigs[i]
+		tsig_id := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target))[i]
 		loop_maybe_start := len(c.relater.maybe_keys)
 		loop_unreliable_start := c.relater.had_unreliable_cutoff
 		matched := ct.Ternary.False
@@ -2971,11 +2974,11 @@ _relate_intersection_source_to_object_body :: proc(
 				continue
 			}
 			ensure_object_members_resolved(c, m)
-			s_count := len(ct.store_object(&c.store, m).construct_sigs)
+			s_count := len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, m)))
 			for j in 0 ..< s_count {
 				saved_maybe := len(c.relater.maybe_keys)
 				saved_unreliable := c.relater.had_unreliable_cutoff
-				ssig_id := ct.store_object(&c.store, m).construct_sigs[j]
+				ssig_id := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, m))[j]
 				r := _relate_signatures(c, ssig_id, tsig_id, kind)
 				if r == .True {
 					if len(c.relater.maybe_keys) > loop_maybe_start {
@@ -3172,7 +3175,8 @@ _relate_type_level_deferred :: proc(
 			if tmd := ct.store_mapped(&c.store, target); tmd != nil && tmd.optional_mod == .Add {
 				ensure_object_members_resolved(c, source)
 				if sobj := ct.store_object(&c.store, source); sobj != nil &&
-					len(sobj.props) == 0 && len(sobj.call_sigs) == 0 && len(sobj.construct_sigs) == 0 && len(sobj.index_infos) == 0 {
+					len(ct.object_props(&c.store, sobj)) == 0 && len(ct.object_call_sigs(&c.store, sobj)) == 0 &&
+					len(ct.object_construct_sigs(&c.store, sobj)) == 0 && len(ct.object_index_infos(&c.store, sobj)) == 0 {
 					return .True
 				}
 			}
@@ -3734,10 +3738,10 @@ _matches_any_pattern_index_info :: proc(
 	if tobj == nil {
 		return false
 	}
-	idx_count := len(tobj.index_infos)
+	idx_count := len(ct.object_index_infos(&c.store, tobj))
 	for i in 0 ..< idx_count {
 		// Re-fetch because `_match_pattern_index_key` -> `get_type_param_constraint` may grow `c.store.objects`.
-		ii := ct.store_object(&c.store, target).index_infos[i]
+		ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, target))[i]
 		if ii.key_type == ct.TYPE_STRING || ii.key_type == ct.TYPE_NUMBER ||
 			ii.key_type == ct.TYPE_ES_SYMBOL || ii.key_type == ct.TYPE_NONE {
 			continue
@@ -3760,19 +3764,21 @@ _find_excess_property :: proc(
 		return str.ATOM_NONE, false
 	}
 	// Target with string index signature allows arbitrary string properties.
-	if _, has_str_idx := _find_index_value_type(tobj, ct.TYPE_STRING); has_str_idx {
+	if _, has_str_idx := _find_index_value_type(&c.store, tobj, ct.TYPE_STRING); has_str_idx {
 		return str.ATOM_NONE, false
 	}
 	is_jsx_attrs := .Jsx_Attributes in ct.store_object_flags(&c.store, source)
+	t_idxs := ct.object_index_infos(&c.store, tobj)
 	// Empty object target `{}` accepts anything EXCEPT fresh JSX attributes (matches TS/tsgo).
-	if !is_jsx_attrs && len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
+	if !is_jsx_attrs && len(ct.object_props(&c.store, tobj)) == 0 && len(ct.object_call_sigs(&c.store, tobj)) == 0 &&
+		len(ct.object_construct_sigs(&c.store, tobj)) == 0 && len(t_idxs) == 0 {
 		return str.ATOM_NONE, false
 	}
 	has_num_idx := false
 	has_sym_idx := false
 	has_pattern_idx := false
-	if len(tobj.index_infos) > 0 {
-		for ii in tobj.index_infos {
+	if len(t_idxs) > 0 {
+		for ii in t_idxs {
 			if ii.key_type == ct.TYPE_NUMBER {
 				has_num_idx = true
 			} else if ii.key_type == ct.TYPE_ES_SYMBOL {
@@ -3782,15 +3788,15 @@ _find_excess_property :: proc(
 			}
 		}
 	}
-	s_prop_count := len(sobj.props)
+	s_prop_count := len(ct.object_props(&c.store, sobj))
 	for i in 0 ..< s_prop_count {
 		// Re-fetch because `_matches_any_pattern_index_info` may grow `c.store.objects`.
-		p := ct.store_object(&c.store, source).props[i]
+		p := ct.object_props(&c.store, ct.store_object(&c.store, source))[i]
 		prop_str := atom_str(c, p.name)
 		if is_jsx_attrs && _is_hyphenated_jsx_attr_name(prop_str) {
 			continue
 		}
-		if _, exists := ct.object_find_prop(ct.store_object(&c.store, target), p.name); exists {
+		if _, exists := ct.object_find_prop(&c.store, ct.store_object(&c.store, target), p.name); exists {
 			continue
 		}
 		if _is_unique_symbol_key_str(prop_str) {
@@ -3842,10 +3848,11 @@ _target_member_allows_any_prop :: proc(
 		ensure_object_members_resolved(c, tm)
 		tobj := ct.store_object(&c.store, tm)
 		if tobj != nil {
-			if _, has_str := _find_index_value_type(tobj, ct.TYPE_STRING); has_str {
+			if _, has_str := _find_index_value_type(&c.store, tobj, ct.TYPE_STRING); has_str {
 				return true
 			}
-			if !is_jsx_attrs && len(tobj.props) == 0 && len(tobj.call_sigs) == 0 && len(tobj.construct_sigs) == 0 && len(tobj.index_infos) == 0 {
+			if !is_jsx_attrs && len(ct.object_props(&c.store, tobj)) == 0 && len(ct.object_call_sigs(&c.store, tobj)) == 0 &&
+				len(ct.object_construct_sigs(&c.store, tobj)) == 0 && len(ct.object_index_infos(&c.store, tobj)) == 0 {
 				return true
 			}
 		}
@@ -3906,20 +3913,21 @@ _target_member_has_prop :: proc(
 		if tobj == nil {
 			return false
 		}
-		if _, ok := ct.object_find_prop(tobj, prop_name); ok {
+		if _, ok := ct.object_find_prop(&c.store, tobj, prop_name); ok {
 			return true
 		}
-		if len(tobj.index_infos) > 0 {
+		t_idxs := ct.object_index_infos(&c.store, tobj)
+		if len(t_idxs) > 0 {
 			prop_str := atom_str(c, prop_name)
 			if _is_unique_symbol_key_str(prop_str) {
-				if _, has_sym := _find_index_value_type(tobj, ct.TYPE_ES_SYMBOL); has_sym {
+				if _, has_sym := _find_index_value_type(&c.store, tobj, ct.TYPE_ES_SYMBOL); has_sym {
 					return true
 				}
 			} else {
-				idx_count := len(tobj.index_infos)
+				idx_count := len(t_idxs)
 				for i in 0 ..< idx_count {
 					// Re-fetch because `_match_pattern_index_key` may grow `c.store.objects`.
-					ii := ct.store_object(&c.store, tm).index_infos[i]
+					ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, tm))[i]
 					if ii.key_type == ct.TYPE_STRING {
 						return true
 					}
@@ -3982,9 +3990,9 @@ _find_excess_property_in_union :: proc(
 		}
 	}
 
-	s_prop_count := len(ct.store_object(&c.store, source).props)
+	s_prop_count := len(ct.object_props(&c.store, ct.store_object(&c.store, source)))
 	for i in 0 ..< s_prop_count {
-		p := ct.store_object(&c.store, source).props[i]
+		p := ct.object_props(&c.store, ct.store_object(&c.store, source))[i]
 		if is_jsx_attrs && _is_hyphenated_jsx_attr_name(atom_str(c, p.name)) {
 			continue
 		}
@@ -4004,16 +4012,17 @@ _find_excess_property_in_union :: proc(
 
 @(private = "file", require_results)
 _has_non_exempt_props_for_weak_check :: proc(c: ^Checker, source: ct.Type_Id, sobj: ^ct.Object_Type_Data) -> bool {
-	if len(sobj.index_infos) > 0 {
+	if len(ct.object_index_infos(&c.store, sobj)) > 0 {
 		return true
 	}
-	if len(sobj.props) == 0 {
+	s_props := ct.object_props(&c.store, sobj)
+	if len(s_props) == 0 {
 		return false
 	}
 	if .Jsx_Attributes not_in ct.store_object_flags(&c.store, source) {
 		return true
 	}
-	for p in sobj.props {
+	for p in s_props {
 		if !_is_hyphenated_jsx_attr_name(atom_str(c, p.name)) {
 			return true
 		}
@@ -4033,13 +4042,15 @@ _is_weak_intersection :: proc(c: ^Checker, members: []ct.Type_Id) -> bool {
 		if tobj == nil {
 			return false
 		}
-		if len(tobj.call_sigs) > 0 || len(tobj.construct_sigs) > 0 || len(tobj.index_infos) > 0 {
+		if len(ct.object_call_sigs(&c.store, tobj)) > 0 || len(ct.object_construct_sigs(&c.store, tobj)) > 0 ||
+			len(ct.object_index_infos(&c.store, tobj)) > 0 {
 			return false
 		}
-		if len(tobj.props) == 0 {
+		t_props := ct.object_props(&c.store, tobj)
+		if len(t_props) == 0 {
 			continue
 		}
-		for p in tobj.props {
+		for p in t_props {
 			if .Optional not_in p.flags {
 				return false
 			}
@@ -4056,7 +4067,7 @@ _has_common_properties_with_any :: proc(c: ^Checker, sobj: ^ct.Object_Type_Data,
 			continue
 		}
 		if tobj := ct.store_object(&c.store, m); tobj != nil {
-			if _has_common_properties(sobj, tobj) {
+			if _has_common_properties(&c.store, sobj, tobj) {
 				return true
 			}
 		}
@@ -4065,14 +4076,15 @@ _has_common_properties_with_any :: proc(c: ^Checker, sobj: ^ct.Object_Type_Data,
 }
 
 @(private = "file", require_results)
-_is_weak_object_type :: proc "contextless" (obj: ^ct.Object_Type_Data) -> bool {
-	if obj == nil || len(obj.props) == 0 {
+_is_weak_object_type :: proc "contextless" (s: ^ct.Type_Store, obj: ^ct.Object_Type_Data) -> bool {
+	props := ct.object_props(s, obj)
+	if obj == nil || len(props) == 0 {
 		return false
 	}
-	if len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0 || len(obj.index_infos) > 0 {
+	if len(ct.object_call_sigs(s, obj)) > 0 || len(ct.object_construct_sigs(s, obj)) > 0 || len(ct.object_index_infos(s, obj)) > 0 {
 		return false
 	}
-	for p in obj.props {
+	for p in props {
 		if .Optional not_in p.flags {
 			return false
 		}
@@ -4081,12 +4093,12 @@ _is_weak_object_type :: proc "contextless" (obj: ^ct.Object_Type_Data) -> bool {
 }
 
 @(private = "file", require_results)
-_has_common_properties :: proc "contextless" (sobj, tobj: ^ct.Object_Type_Data) -> bool {
-	if _, has_str := _find_index_value_type(sobj, ct.TYPE_STRING); has_str {
+_has_common_properties :: proc "contextless" (s: ^ct.Type_Store, sobj, tobj: ^ct.Object_Type_Data) -> bool {
+	if _, has_str := _find_index_value_type(s, sobj, ct.TYPE_STRING); has_str {
 		return true
 	}
-	for tp in tobj.props {
-		if _, found := ct.object_find_prop(sobj, tp.name); found {
+	for tp in ct.object_props(s, tobj) {
+		if _, found := ct.object_find_prop(s, sobj, tp.name); found {
 			return true
 		}
 	}
@@ -4095,13 +4107,14 @@ _has_common_properties :: proc "contextless" (sobj, tobj: ^ct.Object_Type_Data) 
 
 @(private = "package", require_results)
 _find_index_value_type :: proc "contextless" (
+	s: ^ct.Type_Store,
 	obj: ^ct.Object_Type_Data,
 	key_type: ct.Type_Id,
 ) -> (ct.Type_Id, bool) {
 	if obj == nil {
 		return ct.TYPE_NONE, false
 	}
-	for idx in obj.index_infos {
+	for idx in ct.object_index_infos(s, obj) {
 		if idx.key_type == key_type {
 			return idx.value_type, true
 		}
@@ -4279,11 +4292,12 @@ _generic_ref_nesting_depth :: proc "contextless" (c: ^Checker, t: ct.Type_Id, de
 		return depth
 	}
 	obj := ct.store_object(&c.store, t)
-	if obj == nil || len(obj.type_args) == 0 {
+	obj_args := ct.object_type_args(&c.store, obj)
+	if obj == nil || len(obj_args) == 0 {
 		return depth
 	}
 	best := depth + 1
-	for a in obj.type_args {
+	for a in obj_args {
 		d := _generic_ref_nesting_depth(c, a, depth + 1)
 		if d > best {
 			best = d
@@ -4382,7 +4396,9 @@ _build_base_ref_mapper :: proc(c: ^Checker, ref_id, target_id: ct.Type_Id) -> ct
 	if tobj == nil {
 		return ct.MAPPER_ID_NONE
 	}
-	n_tp := min(len(tobj.type_params), len(obj.type_args))
+	t_tps := ct.object_type_params(&c.store, tobj)
+	o_args := ct.object_type_args(&c.store, obj)
+	n_tp := min(len(t_tps), len(o_args))
 	has_this := tobj.this_type != ct.TYPE_NONE
 	total := n_tp + (1 if has_this else 0)
 	if total == 0 {
@@ -4404,8 +4420,8 @@ _build_base_ref_mapper :: proc(c: ^Checker, ref_id, target_id: ct.Type_Id) -> ct
 		return ct.MAPPER_ID_NONE
 	}
 	for i in 0 ..< n_tp {
-		tps[i] = tobj.type_params[i]
-		args[i] = obj.type_args[i]
+		tps[i] = t_tps[i]
+		args[i] = o_args[i]
 	}
 	if has_this {
 		tps[n_tp] = tobj.this_type
@@ -4456,7 +4472,7 @@ _type_mentions_this_type :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: int)
 		}
 	case .Object:
 		if obj := ct.store_object(&c.store, t); obj != nil {
-			for a in obj.type_args {
+			for a in ct.object_type_args(&c.store, obj) {
 				if _type_mentions_this_type(c, a, this_t, depth + 1) {
 					return true
 				}
@@ -4465,14 +4481,15 @@ _type_mentions_this_type :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: int)
 			// Only inspect members of anonymous/inline objects (`h.symbol == SYMBOL_ID_NONE`),
 			// never unrelated named class/interface declarations (whose own `this` is distinct).
 			if h != nil && (.Reference not_in h.object_flags) && h.symbol == binder.SYMBOL_ID_NONE {
-				if len(obj.props) <= 16 {
-					for p in obj.props {
+				o_props := ct.object_props(&c.store, obj)
+				if len(o_props) <= 16 {
+					for p in o_props {
 						if _type_mentions_this_type(c, p.type_id, this_t, depth + 1) {
 							return true
 						}
 					}
 				}
-				for sid in obj.call_sigs {
+				for sid in ct.object_call_sigs(&c.store, obj) {
 					if sig := ct.store_signature(&c.store, sid); sig != nil {
 						if sig.this_param != ct.TYPE_NONE && _type_mentions_this_type(c, sig.this_param, this_t, depth + 1) {
 							return true
@@ -4487,7 +4504,7 @@ _type_mentions_this_type :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: int)
 						}
 					}
 				}
-				for sid in obj.construct_sigs {
+				for sid in ct.object_construct_sigs(&c.store, obj) {
 					if sig := ct.store_signature(&c.store, sid); sig != nil {
 						for prm in sig.params {
 							if _type_mentions_this_type(c, prm.type_id, this_t, depth + 1) {
@@ -4499,7 +4516,7 @@ _type_mentions_this_type :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: int)
 						}
 					}
 				}
-				for idx in obj.index_infos {
+				for idx in ct.object_index_infos(&c.store, obj) {
 					if _type_mentions_this_type(c, idx.value_type, this_t, depth + 1) {
 						return true
 					}
@@ -4574,7 +4591,7 @@ _relater_collect_hierarchy_this_types :: proc(
 	if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE {
 		_relater_collect_hierarchy_this_types(c, obj.target, out, depth + 1)
 	}
-	for bt in obj.base_types {
+	for bt in ct.object_base_types(&c.store, obj) {
 		_relater_collect_hierarchy_this_types(c, bt, out, depth + 1)
 	}
 }
@@ -4682,7 +4699,7 @@ _prop_has_contravariant_this :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: 
 		}
 	case .Object:
 		if po := ct.store_object(&c.store, t); po != nil {
-			for sid in po.call_sigs {
+			for sid in ct.object_call_sigs(&c.store, po) {
 				if sig := ct.store_signature(&c.store, sid); sig != nil && !sig.is_method {
 					if sig.this_param != ct.TYPE_NONE && _type_mentions_this_type(c, sig.this_param, this_t, 0) {
 						return true
@@ -4694,7 +4711,7 @@ _prop_has_contravariant_this :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: 
 					}
 				}
 			}
-			for sid in po.construct_sigs {
+			for sid in ct.object_construct_sigs(&c.store, po) {
 				if sig := ct.store_signature(&c.store, sid); sig != nil {
 					for prm in sig.params {
 						if _type_mentions_this_type(c, prm.type_id, this_t, 0) {
@@ -4703,7 +4720,7 @@ _prop_has_contravariant_this :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: 
 					}
 				}
 			}
-			for a in po.type_args {
+			for a in ct.object_type_args(&c.store, po) {
 				if _type_mentions_this_type(c, a, this_t, 0) {
 					return true
 				}
@@ -4734,7 +4751,7 @@ _target_decl_blocks_base_shortcut :: proc(c: ^Checker, t_decl: ct.Type_Id) -> bo
 		}
 	}
 	// Match any polymorphic `this` type parameter (`this_t = TYPE_NONE`), including inherited base `this_type`s.
-	for sid in t_decl_obj.call_sigs {
+	for sid in ct.object_call_sigs(&c.store, t_decl_obj) {
 		if sig := ct.store_signature(&c.store, sid); sig != nil && !sig.is_method {
 			if sig.this_param != ct.TYPE_NONE && _type_mentions_this_type(c, sig.this_param, ct.TYPE_NONE, 0) {
 				return true
@@ -4746,7 +4763,7 @@ _target_decl_blocks_base_shortcut :: proc(c: ^Checker, t_decl: ct.Type_Id) -> bo
 			}
 		}
 	}
-	for sid in t_decl_obj.construct_sigs {
+	for sid in ct.object_construct_sigs(&c.store, t_decl_obj) {
 		if sig := ct.store_signature(&c.store, sid); sig != nil {
 			for prm in sig.params {
 				if _type_mentions_this_type(c, prm.type_id, ct.TYPE_NONE, 0) {
@@ -4755,7 +4772,7 @@ _target_decl_blocks_base_shortcut :: proc(c: ^Checker, t_decl: ct.Type_Id) -> bo
 			}
 		}
 	}
-	for p in t_decl_obj.props {
+	for p in ct.object_props(&c.store, t_decl_obj) {
 		if .Method in p.flags {
 			continue
 		}
@@ -4763,7 +4780,7 @@ _target_decl_blocks_base_shortcut :: proc(c: ^Checker, t_decl: ct.Type_Id) -> bo
 			return true
 		}
 	}
-	for idx in t_decl_obj.index_infos {
+	for idx in ct.object_index_infos(&c.store, t_decl_obj) {
 		if _prop_has_contravariant_this(c, idx.value_type, ct.TYPE_NONE, 0) {
 			return true
 		}
@@ -4796,7 +4813,7 @@ _try_relate_via_base_type :: proc(
 		return .Unknown, false, false
 	}
 	ensure_object_members_resolved(c, s0_owner)
-	if s0_bobj := ct.store_object(&c.store, s0_owner); s0_bobj == nil || len(s0_bobj.base_types) == 0 {
+	if s0_bobj := ct.store_object(&c.store, s0_owner); s0_bobj == nil || len(ct.object_base_types(&c.store, s0_bobj)) == 0 {
 		return .Unknown, false, false
 	}
 
@@ -4850,13 +4867,14 @@ _try_relate_via_base_type :: proc(
 		}
 
 		bobj := ct.store_object(&c.store, base_owner)
-		if bobj == nil || len(bobj.base_types) == 0 {
+		b_bases := ct.object_base_types(&c.store, bobj)
+		if bobj == nil || len(b_bases) == 0 {
 			continue
 		}
 
-		n_bases := len(bobj.base_types)
+		n_bases := len(b_bases)
 		for bi in 0 ..< n_bases {
-			raw_b := ct.store_object(&c.store, base_owner).base_types[bi]
+			raw_b := ct.object_base_types(&c.store, ct.store_object(&c.store, base_owner))[bi]
 			if raw_b == ct.TYPE_NONE || raw_b == cur {
 				continue
 			}

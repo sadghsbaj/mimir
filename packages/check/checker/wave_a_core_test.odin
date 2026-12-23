@@ -350,11 +350,11 @@ const badC: WrapCond<"abc"> = { kind: "other", v: "abc" };
 	for sym_idx in 1 ..< len(c.pb.symbols) {
 		sym := &c.pb.symbols[sym_idx]
 		name := atom_str(c, sym.name)
-		if name == "U" && len(sym.declarations) > 0 && tp_u == ct.TYPE_NONE {
+		if name == "U" && binder.symbol_has_decls(sym) && tp_u == ct.TYPE_NONE {
 			tp_u, _ = ct.make_type_param(&c.store, binder.Symbol_Id(sym_idx))
 		}
-		if name == "InnerCond" && len(sym.declarations) > 0 {
-			inner_cond_decl = sym.declarations[0]
+		if name == "InnerCond" && binder.symbol_has_decls(sym) {
+			inner_cond_decl = sym.first_decl
 		}
 	}
 

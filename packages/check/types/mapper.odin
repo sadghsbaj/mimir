@@ -116,7 +116,7 @@ _make_array_mapper_internal :: proc(
 			}
 			norm_targets = stack_tgts[:n]
 		} else {
-			buf, err := non_zero_make([]Type_Id, n, s.alloc)
+			buf, err := non_zero_make([]Type_Id, n, s.pool_alloc)
 			if err != nil {
 				return MAPPER_ID_NONE, err
 			}
@@ -128,7 +128,7 @@ _make_array_mapper_internal :: proc(
 		}
 	}
 	defer if heap_tgts != nil {
-		delete(heap_tgts, s.alloc)
+		delete(heap_tgts, s.pool_alloc)
 	}
 
 	src_list, src_err := intern_type_list(s, sources)
@@ -295,7 +295,7 @@ _intern_mapper :: proc(
 	if err != nil {
 		return MAPPER_ID_NONE, err
 	}
-	if put_err := _mapper_intern_put(tbl, h, id, s.alloc); put_err != nil {
+	if put_err := _mapper_intern_put(tbl, h, id, s.pool_alloc); put_err != nil {
 		return MAPPER_ID_NONE, put_err
 	}
 	return id, nil

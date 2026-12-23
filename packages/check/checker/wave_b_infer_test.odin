@@ -456,8 +456,8 @@ test_wave_b_infer_memo_two_stage_and_soundness :: proc(t: ^testing.T) {
 		atom := intern_str(c, name)
 		s_t := ct.TYPE_NUMBER if i == 19 else ct.TYPE_STRING
 		t_t := tp_t if i == 19 else ct.TYPE_STRING
-		_ = ct.object_add_prop(ct.store_object(&c.store, src_obj), ct.Prop_Info{name = atom, type_id = s_t}, c.store.alloc)
-		_ = ct.object_add_prop(ct.store_object(&c.store, tgt_obj), ct.Prop_Info{name = atom, type_id = t_t}, c.store.alloc)
+		_ = ct.object_add_prop(&c.store, src_obj, ct.Prop_Info{name = atom, type_id = s_t})
+		_ = ct.object_add_prop(&c.store, tgt_obj, ct.Prop_Info{name = atom, type_id = t_t})
 	}
 
 	make_info :: proc(tp: ct.Type_Id) -> [1]Inference_Info {
@@ -543,13 +543,13 @@ test_wave_b_infer_memo_two_stage_and_soundness :: proc(t: ^testing.T) {
 	for name, i in prop_names {
 		atom := intern_str(c, name)
 		if i == 0 {
-			_ = ct.object_add_prop(ct.store_object(&c.store, circ_src), ct.Prop_Info{name = atom, type_id = circ_src}, c.store.alloc)
-			_ = ct.object_add_prop(ct.store_object(&c.store, circ_tgt), ct.Prop_Info{name = atom, type_id = circ_tgt}, c.store.alloc)
+			_ = ct.object_add_prop(&c.store, circ_src, ct.Prop_Info{name = atom, type_id = circ_src})
+			_ = ct.object_add_prop(&c.store, circ_tgt, ct.Prop_Info{name = atom, type_id = circ_tgt})
 		} else {
 			s_t := ct.TYPE_BOOLEAN if i == 19 else ct.TYPE_STRING
 			t_t := tp_t if i == 19 else ct.TYPE_STRING
-			_ = ct.object_add_prop(ct.store_object(&c.store, circ_src), ct.Prop_Info{name = atom, type_id = s_t}, c.store.alloc)
-			_ = ct.object_add_prop(ct.store_object(&c.store, circ_tgt), ct.Prop_Info{name = atom, type_id = t_t}, c.store.alloc)
+			_ = ct.object_add_prop(&c.store, circ_src, ct.Prop_Info{name = atom, type_id = s_t})
+			_ = ct.object_add_prop(&c.store, circ_tgt, ct.Prop_Info{name = atom, type_id = t_t})
 		}
 	}
 

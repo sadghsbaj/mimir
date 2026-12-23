@@ -6,7 +6,6 @@ import "core:mem"
 import "core:os"
 import "core:sync"
 import "core:thread"
-import "mimir:arena"
 import "mimir:diag"
 import binder "mimir_check:binder"
 import program "mimir_check:program"
@@ -648,7 +647,7 @@ _worker_check_one :: proc(
 	slot.files_checked += 1
 
 	// Check memory budget between files (never after the last known file to avoid pointless re-init).
-	if slot.budget_bytes > 0 && has_more && arena.total_used(&c.arena) > slot.budget_bytes {
+	if slot.budget_bytes > 0 && has_more && checker_estimated_bytes(c) > slot.budget_bytes {
 		if len(local_bag.items) > 0 {
 			_ = diag.bag_merge_cloned(&slot.collected_diags, local_bag)
 			diag.bag_rewind(local_bag, 0)

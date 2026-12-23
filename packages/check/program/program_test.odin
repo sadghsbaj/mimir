@@ -588,7 +588,7 @@ declare global {
 	arr_sym := binder.get_symbol(&p.pb, arr_sym_id)
 	testing.expect(t, arr_sym != nil)
 	// Merged from prelude lib + global.d.ts + mod.ts `declare global`.
-	testing.expect(t, len(arr_sym.declarations) >= 3)
+	testing.expect(t, binder.symbol_decl_count(&p.pb, arr_sym) >= 3)
 
 	_, has_first := lookup_member(p, arr_sym_id, "firstOrUndefined")
 	_, has_last := lookup_member(p, arr_sym_id, "lastOrUndefined")

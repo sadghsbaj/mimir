@@ -242,8 +242,11 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 		if obj == nil {
 			return ct.TYPE_NEVER
 		}
-		prop_count := len(obj.props)
-		idx_count := len(obj.index_infos)
+		is_live_resolving := (.Members_Resolving in ct.store_object_flags(&c.store, target)) && obj.members_id == ct.MEMBERS_ID_NONE
+		props := member_builder_live_props(c, target) if is_live_resolving else ct.object_props(&c.store, obj)
+		idxs := member_builder_live_index_infos(c, target) if is_live_resolving else ct.object_index_infos(&c.store, obj)
+		prop_count := len(props)
+		idx_count := len(idxs)
 		keys, k_err := make([dynamic]ct.Type_Id, 0, prop_count + idx_count + 1, c.heap_alloc)
 		if k_err != nil {
 			return ct.TYPE_ERROR
@@ -252,7 +255,7 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 
 		// Snapshot property names & flags so store growth during literal creation is safe.
 		for i in 0 ..< prop_count {
-			p := ct.store_object(&c.store, target).props[i]
+			p := member_builder_live_props(c, target)[i] if is_live_resolving else ct.object_props(&c.store, ct.store_object(&c.store, target))[i]
 			if (.Private in p.flags) || (.Protected in p.flags) {
 				continue
 			}
@@ -265,7 +268,7 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 			_, _ = append(&keys, lit)
 		}
 		for i in 0 ..< idx_count {
-			idx_info := ct.store_object(&c.store, target).index_infos[i]
+			idx_info := member_builder_live_index_infos(c, target)[i] if is_live_resolving else ct.object_index_infos(&c.store, ct.store_object(&c.store, target))[i]
 			if idx_info.key_type == ct.TYPE_STRING {
 				_, _ = append(&keys, ct.TYPE_STRING)
 				_, _ = append(&keys, ct.TYPE_NUMBER)
@@ -985,6 +988,8 @@ eval_mapped_type :: proc(
 		return mapped_id
 	}
 	ct.store_object(&c.store, obj_id).decl = data.decl
+	mb_mark := member_builder_push(c)
+	defer member_builder_pop(c, mb_mark)
 
 	for k in keys {
 		key_mapper: ct.Mapper_Id
@@ -1046,9 +1051,8 @@ eval_mapped_type :: proc(
 				} else if data.optional_mod == .Remove {
 					idx_val = _strip_undefined(c, idx_val)
 				}
-				obj := ct.store_object(&c.store, obj_id)
 				merged_idx := false
-				for &existing in obj.index_infos {
+				for &existing in c.member_builder.index_infos[mb_mark.indexes_base:] {
 					if existing.key_type == idx_key {
 						if existing.value_type != idx_val {
 							existing.value_type, _ = ct.make_union2(&c.store, existing.value_type, idx_val)
@@ -1059,10 +1063,7 @@ eval_mapped_type :: proc(
 					}
 				}
 				if !merged_idx {
-					if cap(obj.index_infos) == 0 {
-						obj.index_infos = make([dynamic]ct.Index_Info, 0, 2, c.store.alloc)
-					}
-					_, _ = append(&obj.index_infos, ct.Index_Info{
+					member_builder_add_index_info(c, mb_mark, ct.Index_Info{
 						key_type    = idx_key,
 						value_type  = idx_val,
 						is_readonly = is_ro,
@@ -1103,16 +1104,16 @@ eval_mapped_type :: proc(
 					prop_val = _strip_undefined(c, prop_val)
 				}
 			}
-			obj := ct.store_object(&c.store, obj_id)
-			_ = ct.object_add_prop(obj, ct.Prop_Info{
+			member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 				name    = prop_atom,
 				type_id = prop_val,
 				flags   = pflags,
-			}, c.store.alloc)
+			})
 		}
 		delete(out_keys)
 	}
 
+	member_builder_freeze(c, obj_id, mb_mark)
 	if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
 		md_now.resolved_object = obj_id
 	}
@@ -1339,8 +1340,8 @@ _mapped_key_index_signature_kind :: proc(c: ^Checker, key_id: ct.Type_Id) -> ct.
 			if ct.store_kind(&c.store, m) == .Object {
 				ensure_object_members_resolved(c, m)
 				if obj := ct.store_object(&c.store, m); obj != nil &&
-					len(obj.props) == 0 && len(obj.call_sigs) == 0 &&
-					len(obj.construct_sigs) == 0 && len(obj.index_infos) == 0 {
+					len(ct.object_props(&c.store, obj)) == 0 && len(ct.object_call_sigs(&c.store, obj)) == 0 &&
+					len(ct.object_construct_sigs(&c.store, obj)) == 0 && len(ct.object_index_infos(&c.store, obj)) == 0 {
 					continue
 				}
 			}
@@ -1361,7 +1362,7 @@ _is_source_index_readonly :: proc(c: ^Checker, src_t, key_t: ct.Type_Id) -> bool
 	if obj == nil {
 		return false
 	}
-	for idx in obj.index_infos {
+	for idx in ct.object_index_infos(&c.store, obj) {
 		if idx.key_type == key_t {
 			return idx.is_readonly
 		}
@@ -1767,7 +1768,7 @@ _iface_has_direct_param_prop :: proc(c: ^Checker, iface_id, tp_id: ct.Type_Id) -
 	if obj == nil {
 		return false
 	}
-	for p in obj.props {
+	for p in ct.object_props(&c.store, obj) {
 		if (.Optional not_in p.flags) && (.Private not_in p.flags) && (.Protected not_in p.flags) && p.type_id == tp_id {
 			return true
 		}
@@ -1813,7 +1814,8 @@ _try_distribute_conditional_by_ref_arg :: proc(
 		return ct.TYPE_NONE, false
 	}
 	ext_obj := ct.store_object(&c.store, cur_data.extends_type)
-	if ext_obj == nil || ext_obj.target == ct.TYPE_NONE || len(ext_obj.type_args) == 0 {
+	ext_type_args := ct.object_type_args(&c.store, ext_obj)
+	if ext_obj == nil || ext_obj.target == ct.TYPE_NONE || len(ext_type_args) == 0 {
 		return ct.TYPE_NONE, false
 	}
 	target_iface := ext_obj.target
@@ -1843,8 +1845,8 @@ _try_distribute_conditional_by_ref_arg :: proc(
 
 	// Snapshot `ext_args` before variance probing (store may grow).
 	ext_args_stack: [8]ct.Type_Id = ---
-	ext_args, ext_heap := _stack_or_heap_copy(ext_obj.type_args, ext_args_stack[:], c.heap_alloc)
-	if len(ext_args) != len(ext_obj.type_args) {
+	ext_args, ext_heap := _stack_or_heap_copy(ext_type_args, ext_args_stack[:], c.heap_alloc)
+	if len(ext_args) != len(ext_type_args) {
 		return ct.TYPE_NONE, false
 	}
 	defer if ext_heap {
@@ -1856,7 +1858,7 @@ _try_distribute_conditional_by_ref_arg :: proc(
 		return ct.TYPE_NONE, false
 	}
 	tobj := ct.store_object(&c.store, target_iface)
-	if tobj == nil || len(tobj.type_params) != len(variances) {
+	if tobj == nil || len(ct.object_type_params(&c.store, tobj)) != len(variances) {
 		return ct.TYPE_NONE, false
 	}
 
@@ -1885,8 +1887,9 @@ _try_distribute_conditional_by_ref_arg :: proc(
 		concrete := instantiate_type(c, arg, cur_mapper)
 		if _is_distinct_unit_literal(&c.store, concrete) {
 			tobj_now := ct.store_object(&c.store, target_iface)
-			direct := tobj_now != nil && i < len(tobj_now.type_params) &&
-				_iface_has_direct_param_prop(c, target_iface, tobj_now.type_params[i])
+			t_params_now := ct.object_type_params(&c.store, tobj_now)
+			direct := tobj_now != nil && i < len(t_params_now) &&
+				_iface_has_direct_param_prop(c, target_iface, t_params_now[i])
 			disc_idx = i
 			target_lit = ct.get_regular_type(&c.store, concrete)
 			has_direct_prop = direct
@@ -1930,21 +1933,24 @@ _try_distribute_conditional_by_ref_arg :: proc(
 		skip := false
 		mh := ct.store_header(&c.store, m)
 		if mh != nil && mh.kind == .Object && (.Reference in mh.object_flags) && (.Tuple not_in mh.object_flags) {
-			if mobj := ct.store_object(&c.store, m); mobj != nil && mobj.target == target_iface && len(mobj.type_args) == arity {
-				disc_arg := mobj.type_args[disc_idx]
-				if _is_distinct_unit_literal(&c.store, disc_arg) && ct.get_regular_type(&c.store, disc_arg) != target_lit {
-					if has_direct_prop {
-						skip = true
-					} else {
-						args_safe := true
-						for a in mobj.type_args {
-							af := ct.store_flags(&c.store, a)
-							if (af & ct.Type_Flags{.Any, .Never, .Error_Flag, .Void}) != {} {
-								args_safe = false
-								break
+			if mobj := ct.store_object(&c.store, m); mobj != nil && mobj.target == target_iface {
+				m_args := ct.object_type_args(&c.store, mobj)
+				if len(m_args) == arity {
+					disc_arg := m_args[disc_idx]
+					if _is_distinct_unit_literal(&c.store, disc_arg) && ct.get_regular_type(&c.store, disc_arg) != target_lit {
+						if has_direct_prop {
+							skip = true
+						} else {
+							args_safe := true
+							for a in m_args {
+								af := ct.store_flags(&c.store, a)
+								if (af & ct.Type_Flags{.Any, .Never, .Error_Flag, .Void}) != {} {
+									args_safe = false
+									break
+								}
 							}
+							skip = args_safe
 						}
-						skip = args_safe
 					}
 				}
 			}
@@ -2398,29 +2404,32 @@ _get_permissive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -
 		}
 	case .Object:
 		if (.Reference in h.object_flags) {
-			if obj := ct.store_object(&c.store, id); obj != nil && obj.target != ct.TYPE_NONE && len(obj.type_args) > 0 {
-				target := obj.target
-				a_stack: [8]ct.Type_Id = ---
-				args, a_heap := _stack_or_heap_copy(obj.type_args, a_stack[:], c.heap_alloc)
-				if len(args) != len(obj.type_args) {
-					return ct.TYPE_WILDCARD
-				}
-				defer if a_heap {
-					delete(args, c.heap_alloc)
-				}
-				changed := false
-				for a, i in args {
-					pa := _get_permissive_instantiation(c, a, depth + 1)
-					if pa != a {
-						changed = true
+			if obj := ct.store_object(&c.store, id); obj != nil && obj.target != ct.TYPE_NONE {
+				obj_args := ct.object_type_args(&c.store, obj)
+				if len(obj_args) > 0 {
+					target := obj.target
+					a_stack: [8]ct.Type_Id = ---
+					args, a_heap := _stack_or_heap_copy(obj_args, a_stack[:], c.heap_alloc)
+					if len(args) != len(obj_args) {
+						return ct.TYPE_WILDCARD
 					}
-					args[i] = pa
+					defer if a_heap {
+						delete(args, c.heap_alloc)
+					}
+					changed := false
+					for a, i in args {
+						pa := _get_permissive_instantiation(c, a, depth + 1)
+						if pa != a {
+							changed = true
+						}
+						args[i] = pa
+					}
+					if !changed {
+						return id
+					}
+					res, _ := ct.make_type_reference(&c.store, target, args)
+					return res
 				}
-				if !changed {
-					return id
-				}
-				res, _ := ct.make_type_reference(&c.store, target, args)
-				return res
 			}
 		}
 	case .Index, .Indexed_Access, .Conditional, .Mapped, .Template_Literal, .String_Mapping:
@@ -2488,27 +2497,30 @@ _get_restrictive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) 
 		}
 	case .Object:
 		if (.Reference in h.object_flags) {
-			if obj := ct.store_object(&c.store, id); obj != nil && obj.target != ct.TYPE_NONE && len(obj.type_args) > 0 {
-				target := obj.target
-				args, err := make([]ct.Type_Id, len(obj.type_args), c.heap_alloc)
-				if err != nil {
-					return id
-				}
-				defer delete(args, c.heap_alloc)
-				copy(args, obj.type_args)
-				changed := false
-				for a, i in args {
-					ra := _get_restrictive_instantiation(c, a, depth + 1)
-					if ra != a {
-						changed = true
+			if obj := ct.store_object(&c.store, id); obj != nil && obj.target != ct.TYPE_NONE {
+				obj_args := ct.object_type_args(&c.store, obj)
+				if len(obj_args) > 0 {
+					target := obj.target
+					args, err := make([]ct.Type_Id, len(obj_args), c.heap_alloc)
+					if err != nil {
+						return id
 					}
-					args[i] = ra
+					defer delete(args, c.heap_alloc)
+					copy(args, obj_args)
+					changed := false
+					for a, i in args {
+						ra := _get_restrictive_instantiation(c, a, depth + 1)
+						if ra != a {
+							changed = true
+						}
+						args[i] = ra
+					}
+					if !changed {
+						return id
+					}
+					res, _ := ct.make_type_reference(&c.store, target, args)
+					return res
 				}
-				if !changed {
-					return id
-				}
-				res, _ := ct.make_type_reference(&c.store, target, args)
-				return res
 			}
 		}
 	}
@@ -3264,7 +3276,8 @@ _match_infer_object :: proc(
 	// `Array<string>` vs `Array<infer E>`, `Tuple` vs `Array<infer E>`).
 	if (.Reference in t_obj_flags) {
 		tobj := ct.store_object(&c.store, target)
-		if tobj != nil && len(tobj.type_args) > 0 {
+		t_type_args := ct.object_type_args(&c.store, tobj)
+		if tobj != nil && len(t_type_args) > 0 {
 			// Tuple vs Array<infer E> / ReadonlyArray<infer E>.
 			if t_arr_el, _, t_is_arr := get_array_element_type(c, target); t_is_arr {
 				if s_kind == .Tuple {
@@ -3278,14 +3291,15 @@ _match_infer_object :: proc(
 			// Direct same-target or same-symbol Type_Reference match.
 			if s_kind == .Object {
 				sobj := ct.store_object(&c.store, source)
-				if sobj != nil && len(sobj.type_args) == len(tobj.type_args) &&
+				s_type_args := ct.object_type_args(&c.store, sobj)
+				if sobj != nil && len(s_type_args) == len(t_type_args) &&
 					((sobj.target != ct.TYPE_NONE && sobj.target == tobj.target) ||
 						(s_sym != binder.SYMBOL_ID_NONE && s_sym == t_sym)) {
-					s_args, sa_err := make([]ct.Type_Id, len(sobj.type_args), c.heap_alloc)
-					t_args, ta_err := make([]ct.Type_Id, len(tobj.type_args), c.heap_alloc)
+					s_args, sa_err := make([]ct.Type_Id, len(s_type_args), c.heap_alloc)
+					t_args, ta_err := make([]ct.Type_Id, len(t_type_args), c.heap_alloc)
 					if sa_err == nil && ta_err == nil {
-						copy(s_args, sobj.type_args)
-						copy(t_args, tobj.type_args)
+						copy(s_args, s_type_args)
+						copy(t_args, t_type_args)
 						ok := true
 						for i in 0 ..< len(s_args) {
 							if !_match_infer_pattern(c, s_args[i], t_args[i], infer_params, slots, depth + 1, contravariant) {
@@ -3305,19 +3319,22 @@ _match_infer_object :: proc(
 			// Check base types of `source` (e.g. `RegExpMatchArray extends Array<string>` vs `Array<infer E>`).
 			if s_kind == .Object {
 				ensure_object_members_resolved(c, source)
-				if sobj_now := ct.store_object(&c.store, source); sobj_now != nil && len(sobj_now.base_types) > 0 {
-					bases, b_err := make([]ct.Type_Id, len(sobj_now.base_types), c.heap_alloc)
-					if b_err == nil {
-						copy(bases, sobj_now.base_types[:])
-						for b in bases {
-							bh := ct.store_header(&c.store, b)
-							if bh != nil && bh.symbol == t_sym && t_sym != binder.SYMBOL_ID_NONE {
-								ok := _match_infer_object(c, b, target, infer_params, slots, depth + 1, contravariant)
-								delete(bases, c.heap_alloc)
-								return ok
+				if sobj_now := ct.store_object(&c.store, source); sobj_now != nil {
+					s_bases := ct.object_base_types(&c.store, sobj_now)
+					if len(s_bases) > 0 {
+						bases, b_err := make([]ct.Type_Id, len(s_bases), c.heap_alloc)
+						if b_err == nil {
+							copy(bases, s_bases)
+							for b in bases {
+								bh := ct.store_header(&c.store, b)
+								if bh != nil && bh.symbol == t_sym && t_sym != binder.SYMBOL_ID_NONE {
+									ok := _match_infer_object(c, b, target, infer_params, slots, depth + 1, contravariant)
+									delete(bases, c.heap_alloc)
+									return ok
+								}
 							}
+							delete(bases, c.heap_alloc)
 						}
-						delete(bases, c.heap_alloc)
 					}
 				}
 			}
@@ -3331,7 +3348,7 @@ _match_infer_object :: proc(
 	}
 
 	// 2. Call signatures: `(...args: infer P) => infer R`!
-	if len(tobj.call_sigs) > 0 {
+	if len(ct.object_call_sigs(&c.store, tobj)) > 0 {
 		sbuf: _Sig_Buf
 		defer _sig_buf_destroy(&sbuf)
 		_collect_signatures_buf(c, source, false, &sbuf)
@@ -3341,14 +3358,14 @@ _match_infer_object :: proc(
 		}
 		// Per TS spec, conditional signature inference uses the LAST overload signature of source!
 		s_sig_id := s_sigs[len(s_sigs) - 1]
-		t_sig_id := ct.store_object(&c.store, target).call_sigs[0]
+		t_sig_id := ct.object_call_sigs(&c.store, ct.store_object(&c.store, target))[0]
 		if !_match_infer_signature(c, s_sig_id, t_sig_id, infer_params, slots, depth + 1, contravariant) {
 			return false
 		}
 	}
 
 	// 3. Construct signatures: `abstract new (...args: infer P) => infer R`!
-	if len(ct.store_object(&c.store, target).construct_sigs) > 0 {
+	if len(ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target))) > 0 {
 		sbuf: _Sig_Buf
 		defer _sig_buf_destroy(&sbuf)
 		_collect_signatures_buf(c, source, true, &sbuf)
@@ -3357,16 +3374,16 @@ _match_infer_object :: proc(
 			return false
 		}
 		s_sig_id := s_sigs[len(s_sigs) - 1]
-		t_sig_id := ct.store_object(&c.store, target).construct_sigs[0]
+		t_sig_id := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target))[0]
 		if !_match_infer_signature(c, s_sig_id, t_sig_id, infer_params, slots, depth + 1, contravariant) {
 			return false
 		}
 	}
 
 	// 4. Structural properties: `T extends { prop: infer V }` & `Promise<T> extends PromiseLike<infer V>`!
-	t_prop_count := len(ct.store_object(&c.store, target).props)
+	t_prop_count := len(ct.object_props(&c.store, ct.store_object(&c.store, target)))
 	for i in 0 ..< t_prop_count {
-		tp := ct.store_object(&c.store, target).props[i]
+		tp := ct.object_props(&c.store, ct.store_object(&c.store, target))[i]
 		sp, found := get_property_of_type(c, source, tp.name)
 		if !found {
 			if .Optional in tp.flags {
@@ -3380,9 +3397,9 @@ _match_infer_object :: proc(
 	}
 
 	// 5. Index signatures: `T extends { [k: string]: infer V }`!
-	t_idx_count := len(ct.store_object(&c.store, target).index_infos)
+	t_idx_count := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, target)))
 	for i in 0 ..< t_idx_count {
-		t_idx := ct.store_object(&c.store, target).index_infos[i]
+		t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, target))[i]
 		if s_val, has_idx := get_index_value_of_type(c, source, t_idx.key_type); has_idx {
 			if !_match_infer_pattern(c, s_val, t_idx.value_type, infer_params, slots, depth + 1, contravariant) {
 				return false
@@ -3391,10 +3408,11 @@ _match_infer_object :: proc(
 			// Anonymous object literal props against index sig value type.
 			ensure_object_members_resolved(c, source)
 			sobj := ct.store_object(&c.store, source)
-			if sobj != nil && len(sobj.props) > 0 {
-				vals, v_err := make([]ct.Type_Id, len(sobj.props), c.heap_alloc)
+			s_props := ct.object_props(&c.store, sobj)
+			if sobj != nil && len(s_props) > 0 {
+				vals, v_err := make([]ct.Type_Id, len(s_props), c.heap_alloc)
 				if v_err == nil {
-					for p, pi in sobj.props {
+					for p, pi in s_props {
 						vals[pi] = p.type_id
 					}
 					u, _ := ct.make_union(&c.store, vals)
@@ -3670,7 +3688,7 @@ _type_mentions_any_param :: proc(
 			}
 		case .Object:
 			if obj := ct.store_object(&c.store, id); obj != nil {
-				for a in obj.type_args {
+				for a in ct.object_type_args(&c.store, obj) {
 					if _type_mentions_any_param(c, a, params, depth + 1, v, unres_ptr) {
 						res = true
 						break
@@ -3680,14 +3698,14 @@ _type_mentions_any_param :: proc(
 					if .Members_Resolved not_in h.object_flags {
 						unres_ptr^ = true
 					}
-					for prop in obj.props {
+					for prop in ct.object_props(&c.store, obj) {
 						if _type_mentions_any_param(c, prop.type_id, params, depth + 1, v, unres_ptr) {
 							res = true
 							break
 						}
 					}
 					if !res {
-						outer_sigs: for sid in obj.call_sigs {
+						outer_sigs: for sid in ct.object_call_sigs(&c.store, obj) {
 							if sig := ct.store_signature(&c.store, sid); sig != nil {
 								if _type_mentions_any_param(c, sig.return_type, params, depth + 1, v, unres_ptr) {
 									res = true
@@ -4284,7 +4302,7 @@ _is_instantiable_type :: proc(
 			return false
 		}
 		if .Reference in h.object_flags {
-			for a in obj.type_args {
+			for a in ct.object_type_args(&c.store, obj) {
 				if _is_instantiable_type(c, a, depth + 1, v) {
 					return true
 				}
@@ -4295,12 +4313,12 @@ _is_instantiable_type :: proc(
 			// Skip call/construct signatures (e.g. `Promise.then`'s callback `(value: T) => TResult1`)
 			// because method-level type parameters like `TResult1` are bound by the outer signature,
 			// not free instantiable type parameters of the conditional!
-			for p in obj.props {
+			for p in ct.object_props(&c.store, obj) {
 				if _is_instantiable_type(c, p.type_id, depth + 1, v) {
 					return true
 				}
 			}
-			for ii in obj.index_infos {
+			for ii in ct.object_index_infos(&c.store, obj) {
 				if _is_instantiable_type(c, ii.key_type, depth + 1, v) ||
 					_is_instantiable_type(c, ii.value_type, depth + 1, v) {
 					return true

@@ -609,11 +609,14 @@ _build_object_rest_type :: proc(c: ^Checker, src_type: ct.Type_Id, omitted: []st
 	if sobj == nil {
 		return ct.TYPE_EMPTY_OBJECT
 	}
-	props_snap, _ := make([]ct.Prop_Info, len(sobj.props), c.heap_alloc)
+	sprops := ct.object_props(&c.store, sobj)
+	props_snap, _ := make([]ct.Prop_Info, len(sprops), c.heap_alloc)
 	defer delete(props_snap, c.heap_alloc)
-	copy(props_snap, sobj.props[:])
+	copy(props_snap, sprops)
 
 	obj_id, _ := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	mb_mark := member_builder_push(c)
+	defer member_builder_pop(c, mb_mark)
 	for p in props_snap {
 		skip := false
 		for om in omitted {
@@ -625,8 +628,9 @@ _build_object_rest_type :: proc(c: ^Checker, src_type: ct.Type_Id, omitted: []st
 		if skip || (.Private in p.flags) || (.Protected in p.flags) {
 			continue
 		}
-		_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), p, c.store.alloc)
+		member_builder_push_prop_unique(c, p)
 	}
+	member_builder_freeze(c, obj_id, mb_mark)
 	return obj_id
 }
 
@@ -865,8 +869,9 @@ _unwrap_generator_type_arg :: proc(
 			name == "Iterator" || name == "AsyncIterator" ||
 			name == "IterableIterator" || name == "AsyncIterableIterator" ||
 			name == "Iterable" || name == "AsyncIterable" {
-			if arg_index < len(obj.type_args) {
-				tr := obj.type_args[arg_index]
+			targs := ct.object_type_args(&c.store, obj)
+			if arg_index < len(targs) {
+				tr := targs[arg_index]
 				return unwrap_awaited_type(c, tr) if is_async else tr
 			}
 			return ct.TYPE_ANY
@@ -874,9 +879,10 @@ _unwrap_generator_type_arg :: proc(
 	}
 	ensure_object_members_resolved(c, ret_t)
 	obj = ct.store_object(&c.store, ret_t)
-	if obj != nil && len(obj.base_types) > 0 {
+	base_types := ct.object_base_types(&c.store, obj)
+	if obj != nil && len(base_types) > 0 {
 		bases_stack: [8]ct.Type_Id = ---
-		bases, bases_heap := _stack_or_heap_copy(obj.base_types[:], bases_stack[:], c.heap_alloc)
+		bases, bases_heap := _stack_or_heap_copy(base_types, bases_stack[:], c.heap_alloc)
 		defer if bases_heap {
 			delete(bases, c.heap_alloc)
 		}
@@ -1140,11 +1146,11 @@ _resolve_jsdoc_object_literal :: proc(
 		if pt == ct.TYPE_NONE {
 			pt = ct.TYPE_ANY
 		}
-		_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), ct.Prop_Info{
+		_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
 			name    = intern_str(c, lhs),
 			type_id = pt,
 			flags   = flags,
-		}, c.store.alloc)
+		})
 	}
 	return obj_id
 }
@@ -1248,11 +1254,11 @@ _lookup_jsdoc_typedef :: proc(
 				if pt == ct.TYPE_NONE {
 					pt = ct.TYPE_ANY
 				}
-				_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), ct.Prop_Info{
+				_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
 					name    = intern_str(c, pname),
 					type_id = pt,
 					flags   = pflags,
-				}, c.store.alloc)
+				})
 			}
 			return obj_id
 		}
@@ -1584,7 +1590,7 @@ _lookup_jsdoc_fn_types :: proc(
 		if len(last_sig.type_params) == 0 && last_sig.decl.file == file_id &&
 			last_sig.decl.node != syntax.NODE_ID_NONE && int(last_sig.decl.node) < len(f.nodes) {
 			if fn_node, is_fn := f.nodes[last_sig.decl.node].(^ast.Function_Node); is_fn && fn_node != nil && fn_node.span.start == fn_start {
-				if tp_slice, alloc_err := make([]ct.Type_Id, tpl_count, c.store.alloc); alloc_err == nil {
+				if tp_slice, alloc_err := make([]ct.Type_Id, tpl_count, c.store.arena_alloc); alloc_err == nil {
 					for ti in 0 ..< tpl_count {
 						tp_slice[ti] = tpl_buf[ti].type_id
 					}
@@ -1816,15 +1822,18 @@ _is_valid_async_return_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) 
 			return true
 		}
 		ensure_object_members_resolved(c, t)
-		if obj := ct.store_object(&c.store, t); obj != nil && len(obj.base_types) > 0 {
-			bases_stack: [8]ct.Type_Id = ---
-			bases, bases_heap := _stack_or_heap_copy(obj.base_types[:], bases_stack[:], c.heap_alloc)
-			defer if bases_heap {
-				delete(bases, c.heap_alloc)
-			}
-			for bt in bases {
-				if _is_valid_async_return_type(c, bt, depth + 1) {
-					return true
+		if obj := ct.store_object(&c.store, t); obj != nil {
+			base_types := ct.object_base_types(&c.store, obj)
+			if len(base_types) > 0 {
+				bases_stack: [8]ct.Type_Id = ---
+				bases, bases_heap := _stack_or_heap_copy(base_types, bases_stack[:], c.heap_alloc)
+				defer if bases_heap {
+					delete(bases, c.heap_alloc)
+				}
+				for bt in bases {
+					if _is_valid_async_return_type(c, bt, depth + 1) {
+						return true
+					}
 				}
 			}
 		}
@@ -1868,12 +1877,13 @@ _check_function_overloads_compat :: proc(c: ^Checker, file_id: binder.File_Id, f
 		return
 	}
 	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, fn_sym))
-	if sym == nil || len(sym.declarations) <= 1 {
+	if sym == nil || !binder.symbol_has_multiple_decls(sym) {
 		return
 	}
 
 	has_overloads := false
-	for ref in sym.declarations {
+	it1 := binder.symbol_decl_iter(c.pb, sym)
+	for ref in binder.symbol_decl_next(&it1) {
 		f := binder.get_file(c.pb, ref.file)
 		if f == nil || int(ref.node) >= len(f.nodes) {
 			continue
@@ -1888,7 +1898,8 @@ _check_function_overloads_compat :: proc(c: ^Checker, file_id: binder.File_Id, f
 	}
 
 	impl_sig := _build_function_node_signature(c, file_id, fn, false)
-	for ref in sym.declarations {
+	it2 := binder.symbol_decl_iter(c.pb, sym)
+	for ref in binder.symbol_decl_next(&it2) {
 		f := binder.get_file(c.pb, ref.file)
 		if f == nil || int(ref.node) >= len(f.nodes) {
 			continue
@@ -1942,17 +1953,18 @@ _check_object_index_signature_compat :: proc(
 	fallback_span: sp.Span,
 ) {
 	obj := ct.store_object(&c.store, type_id)
-	if obj == nil || len(obj.index_infos) == 0 {
+	obj_indexes := ct.object_index_infos(&c.store, obj)
+	if obj == nil || len(obj_indexes) == 0 {
 		return
 	}
 
-	idx_count := len(obj.index_infos)
-	prop_count := len(obj.props)
+	idx_count := len(obj_indexes)
+	prop_count := len(ct.object_props(&c.store, obj))
 
 	// 1. If both string and number index signatures exist, number-index value must satisfy string-index value.
 	str_idx_val := ct.TYPE_NONE
 	for i in 0 ..< idx_count {
-		ii := ct.store_object(&c.store, type_id).index_infos[i]
+		ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, type_id))[i]
 		if ii.key_type == ct.TYPE_STRING {
 			str_idx_val = ii.value_type
 			break
@@ -1960,7 +1972,7 @@ _check_object_index_signature_compat :: proc(
 	}
 	if str_idx_val != ct.TYPE_NONE {
 		for i in 0 ..< idx_count {
-			ii := ct.store_object(&c.store, type_id).index_infos[i]
+			ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, type_id))[i]
 			if ii.key_type == ct.TYPE_NUMBER {
 				if ii.decl.file == file_id || ii.decl.file == binder.FILE_ID_NONE {
 					_ = check_type_assignable_to(c, ii.value_type, str_idx_val, file_id, fallback_span, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
@@ -1971,12 +1983,12 @@ _check_object_index_signature_compat :: proc(
 
 	// 2. Check each explicit property against every matching index signature.
 	for i in 0 ..< idx_count {
-		ii := ct.store_object(&c.store, type_id).index_infos[i]
+		ii := ct.object_index_infos(&c.store, ct.store_object(&c.store, type_id))[i]
 		if ii.key_type != ct.TYPE_STRING && ii.key_type != ct.TYPE_NUMBER {
 			continue
 		}
 		for j in 0 ..< prop_count {
-			p := ct.store_object(&c.store, type_id).props[j]
+			p := ct.object_props(&c.store, ct.store_object(&c.store, type_id))[j]
 			if p.decl.file != file_id && p.decl.file != binder.FILE_ID_NONE {
 				continue
 			}
@@ -2026,21 +2038,23 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 
 	// 2. Validate abstract, override, and member-compatibility rules against base class.
 	base_t := ct.TYPE_NONE
-	if inst_obj := ct.store_object(&c.store, inst_t); inst_obj != nil && len(inst_obj.base_types) > 0 {
-		base_t = inst_obj.base_types[0]
-		ensure_object_members_resolved(c, base_t)
-		_check_extends_member_compat(c, file_id, inst_t, cls.span)
+	if inst_obj := ct.store_object(&c.store, inst_t); inst_obj != nil {
+		if ibases := ct.object_base_types(&c.store, inst_obj); len(ibases) > 0 {
+			base_t = ibases[0]
+			ensure_object_members_resolved(c, base_t)
+			_check_extends_member_compat(c, file_id, inst_t, cls.span)
+		}
 	}
 
 	if !is_abstract_class && base_t != ct.TYPE_NONE {
 		// Concrete class must implement all inherited abstract members!
 		if bobj := ct.store_object(&c.store, base_t); bobj != nil {
 			inst_obj := ct.store_object(&c.store, inst_t)
-			for bp in bobj.props {
+			for bp in ct.object_props(&c.store, bobj) {
 				if .Abstract not_in bp.flags {
 					continue
 				}
-				if ip, ok := ct.object_find_prop(inst_obj, bp.name); !ok || (.Abstract in ip.flags) {
+				if ip, ok := ct.object_find_prop(&c.store, inst_obj, bp.name); !ok || (.Abstract in ip.flags) {
 					emit_diag(
 						c,
 						file_id,
@@ -2173,20 +2187,22 @@ _check_extends_member_compat :: proc(
 		return
 	}
 	dobj := ct.store_object(&c.store, derived_t)
-	if dobj == nil || len(dobj.base_types) == 0 || len(dobj.props) == 0 {
+	dbases := ct.object_base_types(&c.store, dobj)
+	dprops := ct.object_props(&c.store, dobj)
+	if dobj == nil || len(dbases) == 0 || len(dprops) == 0 {
 		return
 	}
 
 	derived_this_t := dobj.this_type if dobj.this_type != ct.TYPE_NONE else derived_t
 
 	bases_stack: [8]ct.Type_Id = ---
-	bases, bases_heap := _stack_or_heap_copy(dobj.base_types[:], bases_stack[:], c.heap_alloc)
+	bases, bases_heap := _stack_or_heap_copy(dbases, bases_stack[:], c.heap_alloc)
 	defer if bases_heap {
 		delete(bases, c.heap_alloc)
 	}
 
 	props_stack: [32]ct.Prop_Info = ---
-	props, props_heap := _stack_or_heap_copy(dobj.props[:], props_stack[:], c.heap_alloc)
+	props, props_heap := _stack_or_heap_copy(dprops, props_stack[:], c.heap_alloc)
 	defer if props_heap {
 		delete(props, c.heap_alloc)
 	}
@@ -2215,7 +2231,7 @@ _check_extends_member_compat :: proc(
 			if bobj == nil {
 				break
 			}
-			bp_ptr, has_bp := ct.object_find_prop(bobj, dp.name)
+			bp_ptr, has_bp := ct.object_find_prop(&c.store, bobj, dp.name)
 			if !has_bp || bp_ptr == nil {
 				continue
 			}
@@ -2731,17 +2747,20 @@ _resolve_implements_clause :: proc(
 		sym_id = resolved
 	}
 	base_t := get_declared_type_of_symbol(c, sym_id)
-	if base_obj := ct.store_object(&c.store, base_t); base_obj != nil && len(base_obj.type_params) > 0 {
-		tp_copy, _ := make([]ct.Type_Id, len(base_obj.type_params), c.heap_alloc)
-		defer delete(tp_copy, c.heap_alloc)
-		copy(tp_copy, base_obj.type_params)
-		args, ta_ok := _resolve_and_check_type_args(c, file_id, impl.span, tp_copy, impl.type_arguments)
-		defer delete(args, c.heap_alloc)
-		if !ta_ok {
-			return ct.TYPE_ERROR
+	if base_obj := ct.store_object(&c.store, base_t); base_obj != nil {
+		base_tparams := ct.object_type_params(&c.store, base_obj)
+		if len(base_tparams) > 0 {
+			tp_copy, _ := make([]ct.Type_Id, len(base_tparams), c.heap_alloc)
+			defer delete(tp_copy, c.heap_alloc)
+			copy(tp_copy, base_tparams)
+			args, ta_ok := _resolve_and_check_type_args(c, file_id, impl.span, tp_copy, impl.type_arguments)
+			defer delete(args, c.heap_alloc)
+			if !ta_ok {
+				return ct.TYPE_ERROR
+			}
+			inst, _ := ct.make_type_reference(&c.store, base_t, args)
+			return inst
 		}
-		inst, _ := ct.make_type_reference(&c.store, base_t, args)
-		return inst
 	}
 	return base_t
 }
@@ -2767,7 +2786,7 @@ _check_override_flag :: proc(
 	exists_on_base := false
 	if base_t != ct.TYPE_NONE {
 		if bobj := ct.store_object(&c.store, base_t); bobj != nil {
-			_, exists_on_base = ct.object_find_prop(bobj, key_atom)
+			_, exists_on_base = ct.object_find_prop(&c.store, bobj, key_atom)
 		}
 	}
 	if has_override && !exists_on_base {
@@ -3003,19 +3022,20 @@ get_iterable_element_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> (ct.Type_
 	if h.kind == .Object {
 		_ensure_globals_cached(c)
 		obj := ct.store_object(&c.store, type_id)
-		if obj != nil && (.Reference in h.object_flags) && len(obj.type_args) >= 1 {
+		targs := ct.object_type_args(&c.store, obj)
+		if obj != nil && (.Reference in h.object_flags) && len(targs) >= 1 {
 			if (c.global_iterable_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_iterable_sym) ||
 				(c.global_async_iterable_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_async_iterable_sym) {
-				return obj.type_args[0], true
+				return targs[0], true
 			}
 			// Common ES built-in iterables: Set<T>, Map<K, V>, Generator<T>, IterableIterator<T>.
 			sym_name := atom_str(c, obj.name)
 			if sym_name == "Set" || sym_name == "ReadonlySet" || sym_name == "IterableIterator" ||
 				sym_name == "AsyncIterableIterator" || sym_name == "Generator" || sym_name == "AsyncGenerator" {
-				return obj.type_args[0], true
+				return targs[0], true
 			}
-			if (sym_name == "Map" || sym_name == "ReadonlyMap") && len(obj.type_args) == 2 {
-				pair := [2]ct.Type_Id{obj.type_args[0], obj.type_args[1]}
+			if (sym_name == "Map" || sym_name == "ReadonlyMap") && len(targs) == 2 {
+				pair := [2]ct.Type_Id{targs[0], targs[1]}
 				tup, _ := ct.make_tuple_type(&c.store, pair[:])
 				return tup, true
 			}
@@ -3023,15 +3043,17 @@ get_iterable_element_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> (ct.Type_
 		// Check base types for `extends Iterable<T>`.
 		ensure_object_members_resolved(c, type_id)
 		obj = ct.store_object(&c.store, type_id)
-		if obj != nil && len(obj.base_types) > 0 {
-			bases_stack: [8]ct.Type_Id = ---
-			bases, bases_heap := _stack_or_heap_copy(obj.base_types[:], bases_stack[:], c.heap_alloc)
-			defer if bases_heap {
-				delete(bases, c.heap_alloc)
-			}
-			for bt in bases {
-				if el, ok := get_iterable_element_type(c, bt); ok {
-					return el, true
+		if obj != nil {
+			if base_types := ct.object_base_types(&c.store, obj); len(base_types) > 0 {
+				bases_stack: [8]ct.Type_Id = ---
+				bases, bases_heap := _stack_or_heap_copy(base_types, bases_stack[:], c.heap_alloc)
+				defer if bases_heap {
+					delete(bases, c.heap_alloc)
+				}
+				for bt in bases {
+					if el, ok := get_iterable_element_type(c, bt); ok {
+						return el, true
+					}
 				}
 			}
 		}
@@ -3182,11 +3204,11 @@ _is_type_only_export_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 	if orig == nil {
 		return false
 	}
-	if orig.is_type_only_alias {
+	if binder.symbol_is_type_only_alias(orig) {
 		return true
 	}
 	target_id := sym_id
-	if .Alias in orig.flags && orig.alias_kind != .None {
+	if .Alias in orig.flags && binder.symbol_alias_kind(c.pb, orig) != .None {
 		if resolved, ok := _resolve_alias(c, sym_id); ok {
 			target_id = binder.get_canonical_symbol(c.pb, resolved)
 		} else {
@@ -3197,7 +3219,7 @@ _is_type_only_export_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 	if target == nil {
 		return false
 	}
-	if target.is_type_only_alias {
+	if binder.symbol_is_type_only_alias(target) {
 		return true
 	}
 	return (target.flags & binder.SYMBOL_VALUE_MASK) == {} &&

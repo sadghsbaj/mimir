@@ -132,13 +132,14 @@ _get_type_param_variances_ex :: proc(
 		return nil, false
 	}
 	base_obj := ct.store_object(&c.store, base_t)
-	if base_obj == nil || len(base_obj.type_params) == 0 {
+	base_tparams := ct.object_type_params(&c.store, base_obj)
+	if base_obj == nil || len(base_tparams) == 0 {
 		return nil, false
 	}
 
-	n_params := len(base_obj.type_params)
+	n_params := len(base_tparams)
 	tp_stack: [8]ct.Type_Id = ---
-	tparams, tp_heap := _stack_or_heap_copy(base_obj.type_params, tp_stack[:], c.heap_alloc)
+	tparams, tp_heap := _stack_or_heap_copy(base_tparams, tp_stack[:], c.heap_alloc)
 	if len(tparams) != n_params {
 		return nil, false
 	}
@@ -240,10 +241,11 @@ _is_variance_marker :: #force_inline proc "contextless" (id: ct.Type_Id) -> bool
 @(private = "package", require_results)
 _is_variance_marker_ref :: proc "contextless" (c: ^Checker, type_id: ct.Type_Id) -> bool {
 	obj := ct.store_object(&c.store, type_id)
-	if obj == nil || len(obj.type_args) == 0 {
+	targs := ct.object_type_args(&c.store, obj)
+	if obj == nil || len(targs) == 0 {
 		return false
 	}
-	for a in obj.type_args {
+	for a in targs {
 		if _is_variance_marker(a) {
 			return true
 		}
@@ -279,14 +281,15 @@ _check_explicit_variance_annotations :: proc(
 		return
 	}
 	obj := ct.store_object(&c.store, obj_id)
-	if obj == nil || len(obj.type_params) == 0 {
+	obj_tparams := ct.object_type_params(&c.store, obj)
+	if obj == nil || len(obj_tparams) == 0 {
 		return
 	}
 
 	// Fast exit: 99.9% of generic interfaces have no strict `in` or `out` annotation.
-	n_params := len(obj.type_params)
+	n_params := len(obj_tparams)
 	has_checkable := false
-	for tp in obj.type_params {
+	for tp in obj_tparams {
 		f := _get_type_param_ast_flags(c, tp)
 		if (.Out in f) != (.In in f) {
 			has_checkable = true
@@ -308,7 +311,7 @@ _check_explicit_variance_annotations :: proc(
 	}
 
 	tp_stack: [8]ct.Type_Id = ---
-	tparams, tp_heap := _stack_or_heap_copy(obj.type_params, tp_stack[:], c.heap_alloc)
+	tparams, tp_heap := _stack_or_heap_copy(obj_tparams, tp_stack[:], c.heap_alloc)
 	if len(tparams) != n_params {
 		return
 	}
@@ -386,10 +389,11 @@ _get_type_param_ast_node :: proc(c: ^Checker, tp_id: ct.Type_Id) -> (^ast.Ts_Typ
 		return nil, binder.FILE_ID_NONE
 	}
 	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, tp.symbol))
-	if sym == nil || len(sym.declarations) == 0 {
+	if sym == nil || !binder.symbol_has_decls(sym) {
 		return nil, binder.FILE_ID_NONE
 	}
-	for ref in sym.declarations {
+	decl_it := binder.symbol_decl_iter(c.pb, sym)
+	for ref in binder.symbol_decl_next(&decl_it) {
 		f := binder.get_file(c.pb, ref.file)
 		if f == nil || int(ref.node) >= len(f.nodes) {
 			continue

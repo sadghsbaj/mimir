@@ -589,8 +589,7 @@ _declare_in_table :: proc(
 	}
 	existing.flags |= flags
 	if decl_node_id != syntax.NODE_ID_NONE {
-		_, app_err := append(&existing.declarations, decl_ref)
-		if app_err != nil {
+		if app_err := _pb_symbol_add_decl(b.pb, existing_id, decl_ref); app_err != nil {
 			b.oom = true
 		}
 		if is_value_decl && (existing.value_declaration == NODE_REF_NONE || prefer_overwrite_value_decl) {
@@ -681,8 +680,8 @@ _emit_duplicate_ident :: #force_no_inline proc(
 	src_id := b.sf.id if b.sf != nil else sp.SOURCE_ID_NONE
 
 	labels: []diag.Diag_Label
-	if len(existing.declarations) > 0 {
-		prev_ref := existing.declarations[0]
+	if symbol_has_decls(existing) {
+		prev_ref := existing.first_decl
 		prev_span := sp.SPAN_NONE
 		prev_src := src_id
 		if prev_ref.file == b.file_id && prev_ref.node != syntax.NODE_ID_NONE && int(prev_ref.node) < len(b.nodes) {
@@ -729,7 +728,8 @@ _check_namespace_before_class_or_fn :: #force_no_inline proc(b: ^File_Binder, ex
 	}
 	// If a non-ambient class or function already appeared earlier (e.g. an earlier
 	// function overload signature), the namespace came AFTER the first class/function.
-	for prev_ref in existing.declarations {
+	it1 := symbol_decl_iter(b.pb, existing)
+	for prev_ref in symbol_decl_next(&it1) {
 		if prev_ref.file != b.file_id || prev_ref.node == syntax.NODE_ID_NONE || int(prev_ref.node) >= len(b.nodes) {
 			continue
 		}
@@ -747,7 +747,8 @@ _check_namespace_before_class_or_fn :: #force_no_inline proc(b: ^File_Binder, ex
 
 	src_id := b.sf.id if b.sf != nil else sp.SOURCE_ID_NONE
 	sym_name := str.interner_str(&b.pb.interner, existing.name)
-	for prev_ref in existing.declarations {
+	it2 := symbol_decl_iter(b.pb, existing)
+	for prev_ref in symbol_decl_next(&it2) {
 		if prev_ref.file != b.file_id || prev_ref.node == syntax.NODE_ID_NONE || int(prev_ref.node) >= len(b.nodes) {
 			continue
 		}
@@ -2653,15 +2654,14 @@ _bind_import_decl :: proc(b: ^File_Binder, decl: ^ast.Import_Declaration, parent
 				_record_node(b, s.local.id, s.local, s.id)
 				local_atom := _intern_copy(b, s.local.name)
 				sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, local_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, s.id)
-				if sym := get_symbol(b.pb, sym_id); sym != nil {
-					sym.alias_file = b.file_id
-					sym.alias_specifier = spec
-					sym.alias_export_name = imp_atom
-					sym.alias_kind = .Named_Import
-					sym.is_type_only_alias = decl_type_only || s.import_kind == .Type
-					if sym.is_type_only_alias {
-						b.pb.has_type_only_aliases = true
-					}
+				if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+					file         = b.file_id,
+					specifier    = spec,
+					export_name  = imp_atom,
+					kind         = .Named_Import,
+					is_type_only = decl_type_only || s.import_kind == .Type,
+				}); err != nil {
+					b.oom = true
 				}
 				_set_node_symbol(b, s.id, sym_id)
 				_set_node_symbol(b, s.local.id, sym_id)
@@ -2676,15 +2676,14 @@ _bind_import_decl :: proc(b: ^File_Binder, decl: ^ast.Import_Declaration, parent
 				_record_node(b, s.local.id, s.local, s.id)
 				local_atom := _intern_copy(b, s.local.name)
 				sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, local_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, s.id)
-				if sym := get_symbol(b.pb, sym_id); sym != nil {
-					sym.alias_file = b.file_id
-					sym.alias_specifier = spec
-					sym.alias_export_name = str.ATOM_DEFAULT
-					sym.alias_kind = .Default_Import
-					sym.is_type_only_alias = decl_type_only
-					if sym.is_type_only_alias {
-						b.pb.has_type_only_aliases = true
-					}
+				if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+					file         = b.file_id,
+					specifier    = spec,
+					export_name  = str.ATOM_DEFAULT,
+					kind         = .Default_Import,
+					is_type_only = decl_type_only,
+				}); err != nil {
+					b.oom = true
 				}
 				_set_node_symbol(b, s.id, sym_id)
 				_set_node_symbol(b, s.local.id, sym_id)
@@ -2699,15 +2698,14 @@ _bind_import_decl :: proc(b: ^File_Binder, decl: ^ast.Import_Declaration, parent
 				_record_node(b, s.local.id, s.local, s.id)
 				local_atom := _intern_copy(b, s.local.name)
 				sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, local_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, s.id)
-				if sym := get_symbol(b.pb, sym_id); sym != nil {
-					sym.alias_file = b.file_id
-					sym.alias_specifier = spec
-					sym.alias_export_name = str.ATOM_NONE
-					sym.alias_kind = .Namespace_Import
-					sym.is_type_only_alias = decl_type_only
-					if sym.is_type_only_alias {
-						b.pb.has_type_only_aliases = true
-					}
+				if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+					file         = b.file_id,
+					specifier    = spec,
+					export_name  = str.ATOM_NONE,
+					kind         = .Namespace_Import,
+					is_type_only = decl_type_only,
+				}); err != nil {
+					b.oom = true
 				}
 				_set_node_symbol(b, s.id, sym_id)
 				_set_node_symbol(b, s.local.id, sym_id)
@@ -2750,15 +2748,14 @@ _bind_import_equals_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts
 		_record_node(b, decl.name.id, decl.name, decl.id)
 		atom := _intern_copy(b, decl.name.name)
 		sym_id := _declare_in_scope(b, b.var_container, atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id, is_exported)
-		if sym := get_symbol(b.pb, sym_id); sym != nil {
-			sym.alias_file = b.file_id
-			sym.alias_specifier = spec
-			sym.alias_export_name = str.ATOM_NONE
-			sym.alias_kind = alias_kind
-			sym.is_type_only_alias = decl.import_kind == .Type
-			if sym.is_type_only_alias {
-				b.pb.has_type_only_aliases = true
-			}
+		if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+			file         = b.file_id,
+			specifier    = spec,
+			export_name  = str.ATOM_NONE,
+			kind         = alias_kind,
+			is_type_only = decl.import_kind == .Type,
+		}); err != nil {
+			b.oom = true
 		}
 		_set_node_symbol(b, decl.id, sym_id)
 		_set_node_symbol(b, decl.name.id, sym_id)
@@ -2799,15 +2796,14 @@ _bind_export_named_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Exp
 		}
 		if exp_tbl != SYMBOL_TABLE_ID_NONE && exp_atom != str.ATOM_EMPTY {
 			sym_id := _declare_in_table(b, exp_tbl, b.container_sym, exp_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, sp_item.id)
-			if sym := get_symbol(b.pb, sym_id); sym != nil {
-				sym.alias_file = b.file_id
-				sym.alias_specifier = ""
-				sym.alias_export_name = local_atom
-				sym.alias_kind = .Local_Export
-				sym.is_type_only_alias = decl_type_only || sp_item.export_kind == .Type
-				if sym.is_type_only_alias {
-					b.pb.has_type_only_aliases = true
-				}
+			if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+				file         = b.file_id,
+				specifier    = "",
+				export_name  = local_atom,
+				kind         = .Local_Export,
+				is_type_only = decl_type_only || sp_item.export_kind == .Type,
+			}); err != nil {
+				b.oom = true
 			}
 			_set_node_symbol(b, sp_item.id, sym_id)
 		}
@@ -2843,15 +2839,14 @@ _bind_export_from_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expo
 		}
 		if exp_tbl != SYMBOL_TABLE_ID_NONE && exp_atom != str.ATOM_EMPTY {
 			sym_id := _declare_in_table(b, exp_tbl, b.container_sym, exp_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, sp_item.id)
-			if sym := get_symbol(b.pb, sym_id); sym != nil {
-				sym.alias_file = b.file_id
-				sym.alias_specifier = spec
-				sym.alias_export_name = imp_atom
-				sym.alias_kind = .Re_Export
-				sym.is_type_only_alias = decl_type_only || sp_item.export_kind == .Type
-				if sym.is_type_only_alias {
-					b.pb.has_type_only_aliases = true
-				}
+			if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+				file         = b.file_id,
+				specifier    = spec,
+				export_name  = imp_atom,
+				kind         = .Re_Export,
+				is_type_only = decl_type_only || sp_item.export_kind == .Type,
+			}); err != nil {
+				b.oom = true
 			}
 			_set_node_symbol(b, sp_item.id, sym_id)
 		}
@@ -2926,11 +2921,13 @@ _bind_export_default_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.E
 			unwrapped := ast.expr_without_parens(d)
 			if ir, is_ident := unwrapped.(^ast.Ident_Ref); is_ident && ir != nil {
 				sym_id := _declare_in_table(b, exp_tbl, b.container_sym, str.ATOM_DEFAULT, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id)
-				if sym := get_symbol(b.pb, sym_id); sym != nil {
-					sym.alias_file = b.file_id
-					sym.alias_specifier = ""
-					sym.alias_export_name = _intern_copy(b, ir.name)
-					sym.alias_kind = .Default_Export_Ident
+				if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+					file        = b.file_id,
+					specifier   = "",
+					export_name = _intern_copy(b, ir.name),
+					kind        = .Default_Export_Ident,
+				}); err != nil {
+					b.oom = true
 				}
 				_set_node_symbol(b, decl.id, sym_id)
 			} else {
@@ -2962,15 +2959,14 @@ _bind_export_all_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expor
 		exp_tbl := _ensure_exports(b, b.container_sym) if b.container_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
 		if exp_tbl != SYMBOL_TABLE_ID_NONE && exp_atom != str.ATOM_EMPTY {
 			sym_id := _declare_in_table(b, exp_tbl, b.container_sym, exp_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id)
-			if sym := get_symbol(b.pb, sym_id); sym != nil {
-				sym.alias_file = b.file_id
-				sym.alias_specifier = spec
-				sym.alias_export_name = str.ATOM_NONE
-				sym.alias_kind = .Namespace_Export
-				sym.is_type_only_alias = decl.export_kind == .Type
-				if sym.is_type_only_alias {
-					b.pb.has_type_only_aliases = true
-				}
+			if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+				file         = b.file_id,
+				specifier    = spec,
+				export_name  = str.ATOM_NONE,
+				kind         = .Namespace_Export,
+				is_type_only = decl.export_kind == .Type,
+			}); err != nil {
+				b.oom = true
 			}
 			_set_node_symbol(b, decl.id, sym_id)
 		}
@@ -3012,11 +3008,13 @@ _bind_export_assignment :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_
 		} else {
 			sym_id = _new_symbol(b, exp_eq_atom, {.Alias}, b.container_sym, Node_Ref{file = b.file_id, node = decl.id})
 		}
-		if sym := get_symbol(b.pb, sym_id); sym != nil {
-			sym.alias_file = b.file_id
-			sym.alias_specifier = ""
-			sym.alias_export_name = _intern_copy(b, ir.name)
-			sym.alias_kind = .Export_Assignment
+		if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+			file        = b.file_id,
+			specifier   = "",
+			export_name = _intern_copy(b, ir.name),
+			kind        = .Export_Assignment,
+		}); err != nil {
+			b.oom = true
 		}
 	} else {
 		if exp_tbl != SYMBOL_TABLE_ID_NONE {

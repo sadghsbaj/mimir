@@ -525,7 +525,10 @@ _type_from_type_literal :: proc(
 		return ct.TYPE_ERROR
 	}
 	ct.store_object(&c.store, obj_id).decl = binder.Node_Ref{file = file_id, node = n.id}
-	_populate_ts_signatures(c, file_id, obj_id, n.members)
+	mb_mark := member_builder_push(c)
+	defer member_builder_pop(c, mb_mark)
+	_populate_ts_signatures(c, file_id, mb_mark, n.members)
+	member_builder_freeze(c, obj_id, mb_mark)
 	return obj_id
 }
 
@@ -533,10 +536,9 @@ _type_from_type_literal :: proc(
 _populate_ts_signatures :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
-	obj_id: ct.Type_Id,
+	mb_mark: Member_Builder_Mark,
 	members: []ast.Ts_Signature,
 ) {
-	store_alloc := c.store.alloc
 	for mem_sig in members {
 		switch s in mem_sig {
 		case ^ast.Ts_Property_Signature:
@@ -559,14 +561,13 @@ _populate_ts_signatures :: proc(
 				pflags += {.Readonly}
 			}
 			sym_id := _node_symbol(c, file_id, s.id)
-			obj := ct.store_object(&c.store, obj_id)
-			_ = ct.object_add_prop(obj, ct.Prop_Info{
+			member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 				name    = key_atom,
 				type_id = prop_t,
 				symbol  = sym_id,
 				decl    = binder.Node_Ref{file = file_id, node = s.id},
 				flags   = pflags,
-			}, store_alloc)
+			})
 
 		case ^ast.Ts_Method_Signature:
 			if s == nil {
@@ -585,21 +586,20 @@ _populate_ts_signatures :: proc(
 				if s.optional {
 					pflags += {.Optional}
 				}
-				obj := ct.store_object(&c.store, obj_id)
-				if existing, ok := ct.object_find_prop(obj, key_atom); ok {
+				if existing, ok := member_builder_find_prop(c, mb_mark, key_atom); ok {
 					existing.type_id = ret_t
 					existing.flags += {.Get_Accessor}
 					if .Set_Accessor in existing.flags {
 						existing.flags -= {.Readonly}
 					}
 				} else {
-					_ = ct.object_add_prop(obj, ct.Prop_Info{
+					member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 						name    = key_atom,
 						type_id = ret_t,
 						symbol  = _node_symbol(c, file_id, s.id),
 						decl    = binder.Node_Ref{file = file_id, node = s.id},
 						flags   = pflags,
-					}, store_alloc)
+					})
 				}
 				continue
 			}
@@ -610,8 +610,7 @@ _populate_ts_signatures :: proc(
 						write_t = pt
 					}
 				}
-				obj := ct.store_object(&c.store, obj_id)
-				if existing, ok := ct.object_find_prop(obj, key_atom); ok {
+				if existing, ok := member_builder_find_prop(c, mb_mark, key_atom); ok {
 					existing.write_type_id = write_t
 					existing.flags += {.Set_Accessor}
 					existing.flags -= {.Readonly}
@@ -620,14 +619,14 @@ _populate_ts_signatures :: proc(
 					if s.optional {
 						pflags += {.Optional}
 					}
-					_ = ct.object_add_prop(obj, ct.Prop_Info{
+					member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 						name          = key_atom,
 						type_id       = write_t,
 						write_type_id = write_t,
 						symbol        = _node_symbol(c, file_id, s.id),
 						decl          = binder.Node_Ref{file = file_id, node = s.id},
 						flags         = pflags,
-					}, store_alloc)
+					})
 				}
 				continue
 			}
@@ -644,10 +643,9 @@ _populate_ts_signatures :: proc(
 				false,
 			)
 			// Support overloaded method signatures on interfaces/type literals!
-			obj := ct.store_object(&c.store, obj_id)
-			if existing, ok := ct.object_find_prop(obj, key_atom); ok && (.Method in existing.flags) {
-				if m_obj := ct.store_object(&c.store, existing.type_id); m_obj != nil {
-					_, _ = append(&m_obj.call_sigs, sig_id)
+			if existing, ok := member_builder_find_prop(c, mb_mark, key_atom); ok && (.Method in existing.flags) {
+				if ct.store_object(&c.store, existing.type_id) != nil {
+					_ = ct.object_add_call_sig(&c.store, existing.type_id, sig_id)
 					continue
 				}
 			}
@@ -655,22 +653,20 @@ _populate_ts_signatures :: proc(
 			if f_err != nil {
 				continue
 			}
-			fn_data := ct.store_object(&c.store, fn_obj)
-			fn_data.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, store_alloc)
-			_, _ = append(&fn_data.call_sigs, sig_id)
+			single_sig := [1]ct.Sig_Id{sig_id}
+			_ = ct.object_freeze_members(&c.store, fn_obj, nil, single_sig[:], nil, nil, nil)
 
 			pflags := ct.Prop_Flags{.Method}
 			if s.optional {
 				pflags += {.Optional}
 			}
-			obj = ct.store_object(&c.store, obj_id)
-			_ = ct.object_add_prop(obj, ct.Prop_Info{
+			member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 				name    = key_atom,
 				type_id = fn_obj,
 				symbol  = _node_symbol(c, file_id, s.id),
 				decl    = binder.Node_Ref{file = file_id, node = s.id},
 				flags   = pflags,
-			}, store_alloc)
+			})
 
 		case ^ast.Ts_Call_Signature_Declaration:
 			if s == nil {
@@ -687,11 +683,7 @@ _populate_ts_signatures :: proc(
 				false,
 				false,
 			)
-			obj := ct.store_object(&c.store, obj_id)
-			if cap(obj.call_sigs) == 0 {
-				obj.call_sigs = make([dynamic]ct.Sig_Id, 0, 2, store_alloc)
-			}
-			_, _ = append(&obj.call_sigs, sig_id)
+			member_builder_add_call_sig(c, mb_mark, sig_id)
 
 		case ^ast.Ts_Construct_Signature_Declaration:
 			if s == nil {
@@ -708,11 +700,7 @@ _populate_ts_signatures :: proc(
 				false,
 				false,
 			)
-			obj := ct.store_object(&c.store, obj_id)
-			if cap(obj.construct_sigs) == 0 {
-				obj.construct_sigs = make([dynamic]ct.Sig_Id, 0, 2, store_alloc)
-			}
-			_, _ = append(&obj.construct_sigs, sig_id)
+			member_builder_add_construct_sig(c, mb_mark, sig_id)
 
 		case ^ast.Ts_Index_Signature:
 			if s == nil || len(s.parameters) == 0 || s.parameters[0] == nil {
@@ -726,11 +714,7 @@ _populate_ts_signatures :: proc(
 			if val_t == ct.TYPE_NONE {
 				val_t = ct.TYPE_ANY
 			}
-			obj := ct.store_object(&c.store, obj_id)
-			if cap(obj.index_infos) == 0 {
-				obj.index_infos = make([dynamic]ct.Index_Info, 0, 2, store_alloc)
-			}
-			_, _ = append(&obj.index_infos, ct.Index_Info{
+			member_builder_add_index_info(c, mb_mark, ct.Index_Info{
 				key_type    = key_t,
 				value_type  = val_t,
 				decl        = binder.Node_Ref{file = file_id, node = s.id},
@@ -783,8 +767,8 @@ _type_from_function_type :: proc(
 	}
 	obj := ct.store_object(&c.store, obj_id)
 	obj.decl = binder.Node_Ref{file = file_id, node = n.id}
-	obj.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, c.store.alloc)
-	_, _ = append(&obj.call_sigs, sig_id)
+	single_sig := [1]ct.Sig_Id{sig_id}
+	_ = ct.object_freeze_members(&c.store, obj_id, nil, single_sig[:], nil, nil, nil)
 	return obj_id
 }
 
@@ -831,8 +815,8 @@ _type_from_constructor_type :: proc(
 	}
 	obj := ct.store_object(&c.store, obj_id)
 	obj.decl = binder.Node_Ref{file = file_id, node = n.id}
-	obj.construct_sigs = make([dynamic]ct.Sig_Id, 0, 1, c.store.alloc)
-	_, _ = append(&obj.construct_sigs, sig_id)
+	single_sig := [1]ct.Sig_Id{sig_id}
+	_ = ct.object_freeze_members(&c.store, obj_id, nil, nil, single_sig[:], nil, nil)
 	return obj_id
 }
 
@@ -1052,10 +1036,11 @@ _type_from_type_reference :: proc(
 
 	// Check generic type parameters on interfaces / classes.
 	base_obj := ct.store_object(&c.store, base_type)
-	if base_obj != nil && len(base_obj.type_params) > 0 {
+	base_tparams := ct.object_type_params(&c.store, base_obj)
+	if base_obj != nil && len(base_tparams) > 0 {
 		// Copy type_params because evaluating type arguments may grow store arrays.
 		tp_stack: [8]ct.Type_Id = ---
-		tparams, tp_heap := _stack_or_heap_copy(base_obj.type_params, tp_stack[:], c.heap_alloc)
+		tparams, tp_heap := _stack_or_heap_copy(base_tparams, tp_stack[:], c.heap_alloc)
 		defer if tp_heap {
 			delete(tparams, c.heap_alloc)
 		}
@@ -1359,7 +1344,14 @@ _instantiate_type_alias_body :: proc(
 	c.instantiation_depth -= 1
 
 	if popped.dst != ct.TYPE_NONE {
-		_populate_alias_shell_from_type(c, popped.dst, res, 0)
+		mb_mark := member_builder_push(c)
+		_populate_alias_shell_from_type(c, popped.dst, res, mb_mark, 0)
+		member_builder_freeze(c, popped.dst, mb_mark)
+		member_builder_pop(c, mb_mark)
+		if dh := ct.store_header(&c.store, popped.dst); dh != nil {
+			dh.object_flags += {.Members_Resolved}
+			dh.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+		}
 		c.unpopulated_inst_shells -= 1
 		res = popped.dst
 	}
@@ -1367,7 +1359,7 @@ _instantiate_type_alias_body :: proc(
 	if c.instantiation_limit_hits == hits_before &&
 		c.resolving_type_alias_depth == 0 &&
 		len(c.pending_deferred_types) == 0 {
-		_alias_inst_cache_put(&c.alias_inst_cache, c.store.alloc, sym_id, args, res)
+		_alias_inst_cache_put(&c.alias_inst_cache, c.store.arena_alloc, sym_id, args, res)
 	}
 	return res
 }
@@ -1377,6 +1369,7 @@ _populate_alias_shell_from_type :: proc(
 	c: ^Checker,
 	dst_id: ct.Type_Id,
 	src_id_in: ct.Type_Id,
+	mb_mark: Member_Builder_Mark,
 	depth: int,
 ) {
 	if depth >= 8 || dst_id == ct.TYPE_NONE || src_id_in == ct.TYPE_NONE || src_id_in == dst_id {
@@ -1395,20 +1388,20 @@ _populate_alias_shell_from_type :: proc(
 				delete(members, c.heap_alloc)
 			}
 			for m in members {
-				_populate_alias_shell_from_type(c, dst_id, m, depth + 1)
+				_populate_alias_shell_from_type(c, dst_id, m, mb_mark, depth + 1)
 			}
 		}
 	} else if sk == .Object {
 		ensure_object_members_resolved(c, src_id)
 		if src_obj := ct.store_object(&c.store, src_id); src_obj != nil {
 			props_stack: [16]ct.Prop_Info = ---
-			props_snap, props_heap := _stack_or_heap_copy(src_obj.props[:], props_stack[:], c.heap_alloc)
+			props_snap, props_heap := _stack_or_heap_copy(ct.object_props(&c.store, src_obj), props_stack[:], c.heap_alloc)
 			calls_stack: [8]ct.Sig_Id = ---
-			calls_snap, calls_heap := _stack_or_heap_copy(src_obj.call_sigs[:], calls_stack[:], c.heap_alloc)
+			calls_snap, calls_heap := _stack_or_heap_copy(ct.object_call_sigs(&c.store, src_obj), calls_stack[:], c.heap_alloc)
 			ctors_stack: [8]ct.Sig_Id = ---
-			ctors_snap, ctors_heap := _stack_or_heap_copy(src_obj.construct_sigs[:], ctors_stack[:], c.heap_alloc)
+			ctors_snap, ctors_heap := _stack_or_heap_copy(ct.object_construct_sigs(&c.store, src_obj), ctors_stack[:], c.heap_alloc)
 			idx_stack: [4]ct.Index_Info = ---
-			idx_snap, idx_heap := _stack_or_heap_copy(src_obj.index_infos[:], idx_stack[:], c.heap_alloc)
+			idx_snap, idx_heap := _stack_or_heap_copy(ct.object_index_infos(&c.store, src_obj), idx_stack[:], c.heap_alloc)
 			defer {
 				if props_heap {
 					delete(props_snap, c.heap_alloc)
@@ -1425,44 +1418,19 @@ _populate_alias_shell_from_type :: proc(
 			}
 
 			for p in props_snap {
-				dst := ct.store_object(&c.store, dst_id)
-				if _, exists := ct.object_find_prop(dst, p.name); !exists {
-					_ = ct.object_add_prop(dst, p, c.store.alloc)
+				if _, exists := member_builder_find_prop(c, mb_mark, p.name); !exists {
+					member_builder_push_prop_unique(c, p)
 				}
 			}
-			if len(calls_snap) > 0 {
-				dst := ct.store_object(&c.store, dst_id)
-				if cap(dst.call_sigs) == 0 {
-					dst.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
-				}
-				for s in calls_snap {
-					_, _ = append(&dst.call_sigs, s)
-				}
+			for s in calls_snap {
+				member_builder_add_call_sig(c, mb_mark, s)
 			}
-			if len(ctors_snap) > 0 {
-				dst := ct.store_object(&c.store, dst_id)
-				if cap(dst.construct_sigs) == 0 {
-					dst.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
-				}
-				for s in ctors_snap {
-					_, _ = append(&dst.construct_sigs, s)
-				}
+			for s in ctors_snap {
+				member_builder_add_construct_sig(c, mb_mark, s)
 			}
-			if len(idx_snap) > 0 {
-				dst := ct.store_object(&c.store, dst_id)
-				if cap(dst.index_infos) == 0 {
-					dst.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
-				}
-				for ii in idx_snap {
-					_, _ = append(&dst.index_infos, ii)
-				}
+			for ii in idx_snap {
+				member_builder_add_index_info(c, mb_mark, ii)
 			}
-		}
-	}
-	if depth == 0 {
-		if dh := ct.store_header(&c.store, dst_id); dh != nil {
-			dh.object_flags += {.Members_Resolved}
-			dh.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
 		}
 	}
 }
@@ -2019,10 +1987,11 @@ _type_from_import_type :: proc(
 	}
 
 	base_obj := ct.store_object(&c.store, base_type)
-	if base_obj != nil && len(base_obj.type_params) > 0 {
-		tparams, _ := make([]ct.Type_Id, len(base_obj.type_params), c.heap_alloc)
+	base_tparams := ct.object_type_params(&c.store, base_obj)
+	if base_obj != nil && len(base_tparams) > 0 {
+		tparams, _ := make([]ct.Type_Id, len(base_tparams), c.heap_alloc)
 		defer delete(tparams, c.heap_alloc)
-		copy(tparams, base_obj.type_params)
+		copy(tparams, base_tparams)
 
 		args, ok := _resolve_and_check_type_args(c, file_id, n.span, tparams, n.type_arguments)
 		defer delete(args, c.heap_alloc)
@@ -3961,10 +3930,10 @@ is_type_param_possibly_referenced :: proc(
 		return true
 	}
 	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, tpd.symbol))
-	if sym == nil || len(sym.declarations) != 1 {
+	if sym == nil || binder.symbol_decl_count(c.pb, sym) != 1 {
 		return true
 	}
-	tp_decl := sym.declarations[0]
+	tp_decl := binder.symbol_first_decl(sym)
 	if tp_decl.file != decl.file {
 		return true
 	}
@@ -4336,7 +4305,7 @@ _type_param_encloses_decl :: proc(
 		return true
 	}
 	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, tpd.symbol))
-	if sym == nil || len(sym.declarations) == 0 {
+	if sym == nil || !binder.symbol_has_decls(sym) {
 		return true
 	}
 	decl_file := binder.get_file(c.pb, decl.file)
@@ -4346,7 +4315,8 @@ _type_param_encloses_decl :: proc(
 	// For `this` type params, `tpd.symbol` is the enclosing class/interface symbol itself.
 	if tpd.is_this_type {
 		decl_span := ast.node_span(decl_file.nodes[decl.node])
-		for dref in sym.declarations {
+		it := binder.symbol_decl_iter(c.pb, sym)
+		for dref in binder.symbol_decl_next(&it) {
 			if dref.file != decl.file {
 				continue
 			}
@@ -4367,7 +4337,8 @@ _type_param_encloses_decl :: proc(
 		return true
 	}
 	decl_scope := decl_file.node_scope[decl.node]
-	for dref in sym.declarations {
+	it := binder.symbol_decl_iter(c.pb, sym)
+	for dref in binder.symbol_decl_next(&it) {
 		if dref.file != decl.file {
 			continue
 		}
@@ -4594,61 +4565,63 @@ _instantiate_object_type :: proc(
 	// Uses lazy deferred shell allocation on cycle detection so non-cyclic refs stay 100% canonically interned
 	// with zero extra allocation, while recursive generic refs (e.g. `type Tree<T> = T | Tree<T>[] | Promise<Tree<T>>`)
 	// instantiate in O(N) with exact cyclic structure.
-	if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE && len(obj.type_args) > 0 {
-		target := obj.target
-		arity := len(obj.type_args)
-		for &entry in c.instantiating_objects {
-			if entry.src == type_id && entry.mapper == mapper_id {
-				if entry.dst == ct.TYPE_NONE {
-					shell, s_err := ct.make_deferred_type_reference(&c.store, target, arity)
-					if s_err != nil {
-						return ct.TYPE_ERROR, true
+	if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE {
+		obj_type_args := ct.object_type_args(&c.store, obj)
+		if len(obj_type_args) > 0 {
+			target := obj.target
+			arity := len(obj_type_args)
+			for &entry in c.instantiating_objects {
+				if entry.src == type_id && entry.mapper == mapper_id {
+					if entry.dst == ct.TYPE_NONE {
+						shell, s_err := ct.make_deferred_type_reference(&c.store, target, arity)
+						if s_err != nil {
+							return ct.TYPE_ERROR, true
+						}
+						entry.dst = shell
+						c.unpopulated_inst_shells += 1
 					}
-					entry.dst = shell
-					c.unpopulated_inst_shells += 1
+					return entry.dst, true
 				}
-				return entry.dst, true
 			}
-		}
 
-		args_stack: [8]ct.Type_Id = ---
-		args, args_heap := _stack_or_heap_copy(obj.type_args, args_stack[:], c.heap_alloc)
-		defer if args_heap {
-			delete(args, c.heap_alloc)
-		}
+			args_stack: [8]ct.Type_Id = ---
+			args, args_heap := _stack_or_heap_copy(obj_type_args, args_stack[:], c.heap_alloc)
+			defer if args_heap {
+				delete(args, c.heap_alloc)
+			}
 
-		_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = ct.TYPE_NONE})
-		changed := false
-		for a, i in args {
-			ia := instantiate_type(c, a, mapper_id)
-			if ia != a {
-				changed = true
+			_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = ct.TYPE_NONE})
+			changed := false
+			for a, i in args {
+				ia := instantiate_type(c, a, mapper_id)
+				if ia != a {
+					changed = true
+				}
+				args[i] = ia
 			}
-			args[i] = ia
-		}
-		popped := pop(&c.instantiating_objects)
-		if popped.dst != ct.TYPE_NONE {
-			if dst_obj := ct.store_object(&c.store, popped.dst); dst_obj != nil && len(dst_obj.type_args) == len(args) {
-				copy(dst_obj.type_args, args)
+			popped := pop(&c.instantiating_objects)
+			if popped.dst != ct.TYPE_NONE {
+				_ = ct.object_set_type_args(&c.store, popped.dst, args)
+				c.unpopulated_inst_shells -= 1
+				return popped.dst, false
 			}
-			c.unpopulated_inst_shells -= 1
-			return popped.dst, false
+			if !changed {
+				return type_id, false
+			}
+			res, _ := ct.make_type_reference(&c.store, target, args)
+			return res, false
 		}
-		if !changed {
-			return type_id, false
-		}
-		res, _ := ct.make_type_reference(&c.store, target, args)
-		return res, false
 	}
 
 	// Nominal class/interface: non-generic has no free type params; generic (`this` on `Array<T>`,
 	// `Map<K, V>`, etc.) maps cleanly to an interned `Type_Reference` with substituted type args!
 	if (.Class in h.object_flags) || (.Interface in h.object_flags) {
-		if len(obj.type_params) == 0 {
+		obj_tparams := ct.object_type_params(&c.store, obj)
+		if len(obj_tparams) == 0 {
 			return type_id, false
 		}
 		tp_stack: [8]ct.Type_Id = ---
-		tparams, tp_heap := _stack_or_heap_copy(obj.type_params, tp_stack[:], c.heap_alloc)
+		tparams, tp_heap := _stack_or_heap_copy(obj_tparams, tp_stack[:], c.heap_alloc)
 		defer if tp_heap {
 			delete(tparams, c.heap_alloc)
 		}
@@ -4699,31 +4672,35 @@ _instantiate_object_type :: proc(
 	ensure_object_members_resolved(c, type_id)
 	h = ct.store_header(&c.store, type_id)
 	obj = ct.store_object(&c.store, type_id)
-	if h == nil || obj == nil || (len(obj.props) == 0 && len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0 && len(obj.index_infos) == 0) {
+	obj_props := ct.object_props(&c.store, obj)
+	obj_calls := ct.object_call_sigs(&c.store, obj)
+	obj_ctors := ct.object_construct_sigs(&c.store, obj)
+	obj_idxs := ct.object_index_infos(&c.store, obj)
+	if h == nil || obj == nil || (len(obj_props) == 0 && len(obj_calls) == 0 && len(obj_ctors) == 0 && len(obj_idxs) == 0) {
 		return type_id, false
 	}
 
 	// Snapshot members before instantiating (store may grow).
 	props_stack: [16]ct.Prop_Info = ---
-	props_snap, props_heap := _stack_or_heap_copy(obj.props[:], props_stack[:], c.heap_alloc)
+	props_snap, props_heap := _stack_or_heap_copy(obj_props, props_stack[:], c.heap_alloc)
 	defer if props_heap {
 		delete(props_snap, c.heap_alloc)
 	}
 
 	calls_stack: [8]ct.Sig_Id = ---
-	calls_snap, calls_heap := _stack_or_heap_copy(obj.call_sigs[:], calls_stack[:], c.heap_alloc)
+	calls_snap, calls_heap := _stack_or_heap_copy(obj_calls, calls_stack[:], c.heap_alloc)
 	defer if calls_heap {
 		delete(calls_snap, c.heap_alloc)
 	}
 
 	ctors_stack: [8]ct.Sig_Id = ---
-	ctors_snap, ctors_heap := _stack_or_heap_copy(obj.construct_sigs[:], ctors_stack[:], c.heap_alloc)
+	ctors_snap, ctors_heap := _stack_or_heap_copy(obj_ctors, ctors_stack[:], c.heap_alloc)
 	defer if ctors_heap {
 		delete(ctors_snap, c.heap_alloc)
 	}
 
 	idx_stack: [4]ct.Index_Info = ---
-	idx_snap, idx_heap := _stack_or_heap_copy(obj.index_infos[:], idx_stack[:], c.heap_alloc)
+	idx_snap, idx_heap := _stack_or_heap_copy(obj_idxs, idx_stack[:], c.heap_alloc)
 	defer if idx_heap {
 		delete(idx_snap, c.heap_alloc)
 	}
@@ -4789,36 +4766,7 @@ _instantiate_object_type :: proc(
 		out_id = new_id
 	}
 
-	for p in props_snap {
-		_ = ct.object_add_prop(ct.store_object(&c.store, out_id), p, c.store.alloc)
-	}
-	if len(calls_snap) > 0 {
-		nobj := ct.store_object(&c.store, out_id)
-		if cap(nobj.call_sigs) == 0 {
-			nobj.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
-		}
-		for sid in calls_snap {
-			_, _ = append(&nobj.call_sigs, sid)
-		}
-	}
-	if len(ctors_snap) > 0 {
-		nobj := ct.store_object(&c.store, out_id)
-		if cap(nobj.construct_sigs) == 0 {
-			nobj.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
-		}
-		for sid in ctors_snap {
-			_, _ = append(&nobj.construct_sigs, sid)
-		}
-	}
-	if len(idx_snap) > 0 {
-		nobj := ct.store_object(&c.store, out_id)
-		if cap(nobj.index_infos) == 0 {
-			nobj.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
-		}
-		for ii in idx_snap {
-			_, _ = append(&nobj.index_infos, ii)
-		}
-	}
+	_ = ct.object_freeze_members(&c.store, out_id, props_snap, calls_snap, ctors_snap, idx_snap, nil)
 	if popped.dst != ct.TYPE_NONE {
 		c.unpopulated_inst_shells -= 1
 	}
@@ -5388,9 +5336,8 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 				if f := binder.get_file(c.pb, entry.file_id); f != nil && int(entry.node) < len(f.nodes) {
 					if arr_node, ok := f.nodes[entry.node].(^ast.Ts_Array_Type); ok && arr_node != nil {
 						elem := get_type_from_type_node(c, entry.file_id, arr_node.element_type)
-						if obj := ct.store_object(&c.store, entry.type_id); obj != nil && len(obj.type_args) == 1 {
-							obj.type_args[0] = elem
-						}
+						single_arg := [1]ct.Type_Id{elem}
+						_ = ct.object_set_type_args(&c.store, entry.type_id, single_arg[:])
 					}
 				}
 
@@ -5408,15 +5355,14 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 						if obj != nil && obj.target != ct.TYPE_NONE {
 							target := obj.target
 							base_obj := ct.store_object(&c.store, target)
-							if base_obj != nil && len(base_obj.type_params) > 0 {
+							base_tparams := ct.object_type_params(&c.store, base_obj)
+							if base_obj != nil && len(base_tparams) > 0 {
 								tp_stack: [8]ct.Type_Id = ---
-								tparams, tp_heap := _stack_or_heap_copy(base_obj.type_params, tp_stack[:], c.heap_alloc)
+								tparams, tp_heap := _stack_or_heap_copy(base_tparams, tp_stack[:], c.heap_alloc)
 								args_stack: [8]ct.Type_Id = ---
 								args, args_heap, ta_ok := _resolve_and_check_type_args_buf(c, entry.file_id, ref.span, tparams, ref.type_arguments, args_stack[:])
 								if ta_ok {
-									if dst_obj := ct.store_object(&c.store, entry.type_id); dst_obj != nil && len(dst_obj.type_args) == len(args) {
-										copy(dst_obj.type_args, args)
-									}
+									_ = ct.object_set_type_args(&c.store, entry.type_id, args)
 								}
 								if args_heap {
 									delete(args, c.heap_alloc)
@@ -5440,38 +5386,15 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 							ensure_object_members_resolved(c, resolved)
 							if src_obj := ct.store_object(&c.store, resolved); src_obj != nil {
 								props_stack: [16]ct.Prop_Info = ---
-								props_snap, props_heap := _stack_or_heap_copy(src_obj.props[:], props_stack[:], c.heap_alloc)
+								props_snap, props_heap := _stack_or_heap_copy(ct.object_props(&c.store, src_obj), props_stack[:], c.heap_alloc)
 								calls_stack: [8]ct.Sig_Id = ---
-								calls_snap, calls_heap := _stack_or_heap_copy(src_obj.call_sigs[:], calls_stack[:], c.heap_alloc)
+								calls_snap, calls_heap := _stack_or_heap_copy(ct.object_call_sigs(&c.store, src_obj), calls_stack[:], c.heap_alloc)
 								ctors_stack: [8]ct.Sig_Id = ---
-								ctors_snap, ctors_heap := _stack_or_heap_copy(src_obj.construct_sigs[:], ctors_stack[:], c.heap_alloc)
+								ctors_snap, ctors_heap := _stack_or_heap_copy(ct.object_construct_sigs(&c.store, src_obj), ctors_stack[:], c.heap_alloc)
 								idx_stack: [4]ct.Index_Info = ---
-								idx_snap, idx_heap := _stack_or_heap_copy(src_obj.index_infos[:], idx_stack[:], c.heap_alloc)
+								idx_snap, idx_heap := _stack_or_heap_copy(ct.object_index_infos(&c.store, src_obj), idx_stack[:], c.heap_alloc)
 
-								for p in props_snap {
-									_ = ct.object_add_prop(ct.store_object(&c.store, entry.type_id), p, c.store.alloc)
-								}
-								if len(calls_snap) > 0 {
-									dst := ct.store_object(&c.store, entry.type_id)
-									dst.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
-									for s in calls_snap {
-										_, _ = append(&dst.call_sigs, s)
-									}
-								}
-								if len(ctors_snap) > 0 {
-									dst := ct.store_object(&c.store, entry.type_id)
-									dst.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
-									for s in ctors_snap {
-										_, _ = append(&dst.construct_sigs, s)
-									}
-								}
-								if len(idx_snap) > 0 {
-									dst := ct.store_object(&c.store, entry.type_id)
-									dst.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
-									for ii in idx_snap {
-										_, _ = append(&dst.index_infos, ii)
-									}
-								}
+								_ = ct.object_freeze_members(&c.store, entry.type_id, props_snap, calls_snap, ctors_snap, idx_snap, nil)
 
 								if props_heap {
 									delete(props_snap, c.heap_alloc)

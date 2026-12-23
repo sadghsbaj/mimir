@@ -2891,10 +2891,11 @@ _narrow_by_in :: proc(
 	if assume_true {
 		rec_obj, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 		if err == nil {
-			_ = ct.object_add_prop(ct.store_object(&c.store, rec_obj), ct.Prop_Info{
+			p := [1]ct.Prop_Info{{
 				name    = prop_atom,
 				type_id = ct.TYPE_UNKNOWN,
-			}, c.store.alloc)
+			}}
+			_ = ct.object_freeze_members(&c.store, rec_obj, p[:])
 			if t == ct.TYPE_UNKNOWN {
 				return rec_obj
 			}
@@ -3200,19 +3201,22 @@ _get_instance_type_of_ctor :: proc(c: ^Checker, ctor_t: ct.Type_Id) -> ct.Type_I
 						if ct.store_kind(&c.store, ret_t) == .Object {
 							rh := ct.store_header(&c.store, ret_t)
 							if rh != nil && (.Class in rh.object_flags) && (.Reference not_in rh.object_flags) {
-								if ro := ct.store_object(&c.store, ret_t); ro != nil && len(ro.type_params) > 0 {
-									if len(ro.type_params) == len(any_args) {
-										ret_t, _ = ct.make_type_reference(&c.store, ret_t, any_args)
-										wrapped_class = true
-									} else {
-										inst_args, ia_err := make([]ct.Type_Id, len(ro.type_params), c.heap_alloc)
-										if ia_err == nil {
-											defer delete(inst_args, c.heap_alloc)
-											for tp, i in ro.type_params {
-												inst_args[i] = instantiate_type(c, tp, mapper)
-											}
-											ret_t, _ = ct.make_type_reference(&c.store, ret_t, inst_args)
+								if ro := ct.store_object(&c.store, ret_t); ro != nil {
+									ro_tparams := ct.object_type_params(&c.store, ro)
+									if len(ro_tparams) > 0 {
+										if len(ro_tparams) == len(any_args) {
+											ret_t, _ = ct.make_type_reference(&c.store, ret_t, any_args)
 											wrapped_class = true
+										} else {
+											inst_args, ia_err := make([]ct.Type_Id, len(ro_tparams), c.heap_alloc)
+											if ia_err == nil {
+												defer delete(inst_args, c.heap_alloc)
+												for tp, i in ro_tparams {
+													inst_args[i] = instantiate_type(c, tp, mapper)
+												}
+												ret_t, _ = ct.make_type_reference(&c.store, ret_t, inst_args)
+												wrapped_class = true
+											}
 										}
 									}
 								}
@@ -4312,7 +4316,7 @@ _is_empty_anonymous_object :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
 	if obj == nil {
 		return false
 	}
-	return len(obj.props) == 0 && len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0 && len(obj.index_infos) == 0
+	return len(ct.object_props(&c.store, obj)) == 0 && len(ct.object_call_sigs(&c.store, obj)) == 0 && len(ct.object_construct_sigs(&c.store, obj)) == 0 && len(ct.object_index_infos(&c.store, obj)) == 0
 }
 
 @(private = "file", require_results)
@@ -4330,7 +4334,7 @@ _is_function_object_type :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
 	if obj == nil {
 		return false
 	}
-	return len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0
+	return len(ct.object_call_sigs(&c.store, obj)) > 0 || len(ct.object_construct_sigs(&c.store, obj)) > 0
 }
 
 @(private = "file", require_results)
@@ -5184,8 +5188,8 @@ _is_const_or_unmutated_param_sym :: proc(
 		return true
 	}
 	is_param := false
-	if len(sym.declarations) > 0 {
-		ref := sym.declarations[0]
+	if binder.symbol_has_decls(sym) {
+		ref := sym.first_decl
 		if df := binder.get_file(c.pb, ref.file); df != nil && int(ref.node) < len(df.nodes) {
 			if _, ok := df.nodes[ref.node].(^ast.Formal_Parameter); ok {
 				is_param = true

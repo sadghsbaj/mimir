@@ -617,7 +617,7 @@ test_algebra_generic_constraints_defaults_and_lazy_refs :: proc(t: ^testing.T) {
 			obj := ct.store_object(&res.checker.store, nums_t)
 			testing.expect(t, h != nil && (.Reference in h.object_flags), "expected Type_Reference for number[]")
 			testing.expect(t, h != nil && (.Members_Resolved not_in h.object_flags), "expected lazy Type_Reference (not eagerly materialized)")
-			testing.expect(t, obj != nil && len(obj.props) == 1, "expected only `length` lazily cached on number[]")
+			testing.expect(t, obj != nil && len(ct.object_props(&res.checker.store, obj)) == 1, "expected only `length` lazily cached on number[]")
 		}
 	}
 
@@ -1241,7 +1241,7 @@ test_store_pool_reallocation_asan_stress :: proc(t: ^testing.T) {
 
 			obj_i, _ := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 			prop_name := intern_str(c, "p")
-			_ = ct.object_add_prop(ct.store_object(&c.store, obj_i), ct.Prop_Info{name = prop_name, type_id = ia_i}, c.store.alloc)
+			_ = ct.object_add_prop(&c.store, obj_i, ct.Prop_Info{name = prop_name, type_id = ia_i})
 			idx_i, _ := ct.make_index_type(&c.store, obj_i)
 			idx_branches[i] = idx_i
 

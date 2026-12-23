@@ -362,7 +362,7 @@ _has_svelte5_component_marker :: proc(c: ^Checker, comp_t: ct.Type_Id, depth: in
 		if obj == nil {
 			return false
 		}
-		for p in obj.props {
+		for p in ct.object_props(&c.store, obj) {
 			pname := atom_str(c, p.name)
 			if pname == "z_$$bindings" || pname == "__checkBinding" || pname == "__bindings" {
 				return true
@@ -492,19 +492,15 @@ _astro_normalize_component_signature :: proc(
 		return ct.SIG_ID_NONE, false
 	}
 
-	params, p_err := make([]ct.Param_Info, 1, c.store.alloc)
-	if p_err != nil {
-		return ct.SIG_ID_NONE, false
-	}
-	params[0] = ct.Param_Info{
+	params := [1]ct.Param_Info{{
 		name        = c.atom_props,
 		type_id     = props_t,
 		is_optional = false,
-	}
+	}}
 
 	nsid, add_err := ct.store_add_signature(&c.store, ct.Signature{
 		type_params   = sig.type_params,
-		params        = params,
+		params        = params[:],
 		return_type   = ret_t,
 		min_arg_count = 1,
 		has_rest      = false,
@@ -669,18 +665,16 @@ _check_astro_props_expr :: proc(
 	if has_children && target_props != ct.TYPE_NONE && target_props != ct.TYPE_ANY && target_props != ct.TYPE_ERROR {
 		sobj := ct.store_object(&c.store, props_t)
 		if sobj != nil {
-			if _, has_explicit := ct.object_find_prop(sobj, c.atom_children); !has_explicit {
+			if _, has_explicit := ct.object_find_prop(&c.store, sobj, c.atom_children); !has_explicit {
 				if target_ch_t, target_wants_children := _find_astro_target_children_type(c, target_props); target_wants_children {
 					slot_val_t := _synthesize_astro_default_slot_type(c, file_id, call_expr, target_ch_t)
 					ch_pinfo := ct.Prop_Info{
 						name    = c.atom_children,
 						type_id = slot_val_t,
 					}
-					_ = ct.object_add_prop(ct.store_object(&c.store, props_t), ch_pinfo, c.store.alloc)
+					_ = ct.object_add_prop(&c.store, props_t, ch_pinfo)
 					if reg_id := ct.store_object(&c.store, props_t).regular_type; reg_id != ct.TYPE_NONE {
-						if reg_obj := ct.store_object(&c.store, reg_id); reg_obj != nil {
-							_ = ct.object_add_prop(reg_obj, ch_pinfo, c.store.alloc)
-						}
+						_ = ct.object_add_prop(&c.store, reg_id, ch_pinfo)
 					}
 				}
 			}
@@ -795,14 +789,15 @@ _extract_zero_arg_svelte_snippet_type :: proc(
 	}
 	ensure_object_members_resolved(c, type_id)
 	obj := ct.store_object(&c.store, type_id)
-	if obj == nil || len(obj.call_sigs) == 0 {
+	call_sigs := ct.object_call_sigs(&c.store, obj)
+	if obj == nil || len(call_sigs) == 0 {
 		return ct.TYPE_NONE, false
 	}
 
 	is_named_snippet := _type_symbol_is_named(c, type_id, "Snippet") ||
 		_type_symbol_is_named(c, type_id, "__MimirSvelteSnippet")
 
-	for sid in obj.call_sigs {
+	for sid in call_sigs {
 		sig := ct.store_signature(&c.store, sid)
 		if sig == nil {
 			continue
@@ -848,7 +843,7 @@ _is_svelte_snippet_return_type :: proc(c: ^Checker, ret_t: ct.Type_Id, depth: in
 	case .Object:
 		ensure_object_members_resolved(c, ret_t)
 		if obj := ct.store_object(&c.store, ret_t); obj != nil {
-			for p in obj.props {
+			for p in ct.object_props(&c.store, obj) {
 				if atom_str(c, p.name) == "{@render ...} must be called with a Snippet" {
 					return true
 				}
@@ -1046,7 +1041,7 @@ _report_astro_props_mismatch :: proc(
 			if sobj == nil {
 				break
 			}
-			sp_info, has_sp := ct.object_find_prop(sobj, key_atom)
+			sp_info, has_sp := ct.object_find_prop(&c.store, sobj, key_atom)
 			if !has_sp {
 				continue
 			}

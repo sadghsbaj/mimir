@@ -515,7 +515,7 @@ test_meaning_resolution_and_merging :: proc(t: ^testing.T) {
 	mi_atom, _ := str.interner_lookup(&pb.interner, "MergedIface")
 	mi_sym := get_symbol(&pb, resolve_name(&pb, tf.id, tf.prog.id, mi_atom, SYMBOL_TYPE_MASK))
 	testing.expect(t, mi_sym != nil, "MergedIface")
-	testing.expect_value(t, len(mi_sym.declarations), 2)
+	testing.expect_value(t, symbol_decl_count(&pb, mi_sym), 2)
 	testing.expect_value(t, len(symbol_table_pool_entries(&pb.tables, mi_sym.members)), 2)
 
 	// Class + Interface merged.
@@ -545,7 +545,7 @@ test_meaning_resolution_and_merging :: proc(t: ^testing.T) {
 	ov_atom, _ := str.interner_lookup(&pb.interner, "overloaded")
 	ov_sym := get_symbol(&pb, resolve_name(&pb, tf.id, tf.prog.id, ov_atom, SYMBOL_VALUE_MASK))
 	testing.expect(t, ov_sym != nil, "overloaded")
-	testing.expect_value(t, len(ov_sym.declarations), 3)
+	testing.expect_value(t, symbol_decl_count(&pb, ov_sym), 3)
 	impl_fn, is_fn := f.nodes[ov_sym.value_declaration.node].(^ast.Function_Node)
 	testing.expect(t, is_fn && impl_fn != nil && impl_fn.body != nil, "value_declaration prefers implementation")
 
@@ -696,7 +696,7 @@ test_multi_file_linking_aliases_augmentations_and_cycles :: proc(t: ^testing.T) 
 	box_id := resolve_name(&pb, f_consumer.id, f_consumer.prog.id, box_atom, SYMBOL_TYPE_MASK)
 	box_sym := get_symbol(&pb, box_id)
 	testing.expect(t, box_sym != nil, "Box global merged")
-	testing.expect_value(t, len(box_sym.declarations), 3)
+	testing.expect_value(t, symbol_decl_count(&pb, box_sym), 3)
 	testing.expect_value(t, len(symbol_table_pool_entries(&pb.tables, box_sym.members)), 3)
 
 	// 2. Named import through `export *` chain (`a1` -> `base.alpha`).
@@ -886,7 +886,7 @@ test_real_world_typescript_libs_and_types :: proc(t: ^testing.T) {
 	arr_atom, _ := str.interner_lookup(&pb.interner, "Array")
 	arr_id, _ := symbol_table_pool_get(&pb.tables, pb.globals, arr_atom)
 	arr_sym := get_symbol(&pb, get_canonical_symbol(&pb, arr_id))
-	testing.expect(t, len(arr_sym.declarations) >= 4, "Array merged across >= 4 lib files")
+	testing.expect(t, symbol_decl_count(&pb, arr_sym) >= 4, "Array merged across >= 4 lib files")
 
 	// Check members from distinct lib files live in the same merged Array.members table:
 	// `push` (es5), `find` (es2015.core), `includes` (es2016.array.include).
@@ -968,7 +968,7 @@ test_edge_cases_hoisting_labels_type_only_and_shorthand_ambient :: proc(t: ^test
 	mt_val := resolve_name(&pb, f_main.id, f_main.prog.id, mt_atom, SYMBOL_VALUE_MASK)
 	testing.expect(t, mt_type != SYMBOL_ID_NONE, "type-only import resolves in type meaning")
 	testing.expect_value(t, mt_val, SYMBOL_ID_NONE)
-	testing.expect(t, get_symbol(&pb, mt_type).is_type_only_alias, "is_type_only_alias set")
+	testing.expect(t, symbol_is_type_only_alias(get_symbol(&pb, mt_type)), "is_type_only_alias set")
 	mt_target, mt_ok := resolve_alias(&pb, mt_type)
 	testing.expect(t, mt_ok && .Interface in get_symbol(&pb, mt_target).flags, "type-only import resolves to interface")
 
@@ -1264,7 +1264,7 @@ _ref_matches_meaning :: proc(sym: ^Check_Symbol, meaning: Check_Symbol_Flags) ->
 		return true
 	}
 	if .Alias in sym.flags {
-		if sym.is_type_only_alias {
+		if symbol_is_type_only_alias(sym) {
 			return (meaning & Check_Symbol_Flags{.Interface, .Type_Alias, .Type_Parameter, .Type_Literal, .Namespace_Module, .Alias}) != {}
 		}
 		return (meaning & (SYMBOL_VALUE_MASK | SYMBOL_TYPE_MASK | SYMBOL_NAMESPACE_MASK | {.Alias})) != {}
@@ -1585,7 +1585,7 @@ test_ambient_declare_module_export_star_materialization :: proc(t: ^testing.T) {
 	testing.expect(t, has_iv, "facade-pkg materializes implValue from ./impl")
 	testing.expect(t, has_ov, "facade-pkg keeps explicit overridden")
 	ov_sym := get_symbol(&pb, get_canonical_symbol(&pb, ov_sym_id))
-	testing.expect(t, ov_sym != nil && len(ov_sym.declarations) > 0 && ov_sym.declarations[0].file == f_amb.id, "explicit export in facade-pkg must not be overwritten by export *")
+	testing.expect(t, ov_sym != nil && symbol_has_decls(ov_sym) && ov_sym.first_decl.file == f_amb.id, "explicit export in facade-pkg must not be overwritten by export *")
 
 	// 3. Ambient->physical->physical (`astro:middleware` -> `./virtual` -> `./leaf`), excluding `default`.
 	astro_mw := get_ambient_module(&pb, "astro:middleware")
@@ -1760,9 +1760,9 @@ test_transitive_type_only_export_alias_propagation :: proc(t: ^testing.T) {
 	idx_star_admin := resolve_name(&pb, f_idx.id, f_idx.prog.id, star_admin_atom, SYMBOL_ALL_MASK)
 	testing.expect(t, idx_user != SYMBOL_ID_NONE && idx_admin != SYMBOL_ID_NONE && idx_star_admin != SYMBOL_ID_NONE)
 
-	testing.expect(t, get_symbol(&pb, idx_user).is_type_only_alias, "transitive export type { User } propagates is_type_only_alias")
-	testing.expect(t, !get_symbol(&pb, idx_admin).is_type_only_alias, "value re-export Admin remains non-type-only")
-	testing.expect(t, get_symbol(&pb, idx_star_admin).is_type_only_alias, "export type * propagates is_type_only_alias")
+	testing.expect(t, symbol_is_type_only_alias(get_symbol(&pb, idx_user)), "transitive export type { User } propagates is_type_only_alias")
+	testing.expect(t, !symbol_is_type_only_alias(get_symbol(&pb, idx_admin)), "value re-export Admin remains non-type-only")
+	testing.expect(t, symbol_is_type_only_alias(get_symbol(&pb, idx_star_admin)), "export type * propagates is_type_only_alias")
 
 	// Type-side alias resolution must still reach model.ts User class symbol.
 	model_user, amb := resolve_module_export(&pb, f_model.id, user_atom)
@@ -1872,7 +1872,7 @@ test_physical_star_export_materialization_and_isolation :: proc(t: ^testing.T) {
 	shad_atom, _ := str.interner_lookup(&pb.interner, "shadowed")
 	mid_mod := get_symbol(&pb, get_canonical_symbol(&pb, get_file(&pb, f_mid.id).module_symbol))
 	mid_shad, mid_has_shad := symbol_table_pool_get(&pb.tables, mid_mod.exports, shad_atom)
-	testing.expect(t, mid_has_shad && get_symbol(&pb, mid_shad).declarations[0].file == f_mid.id, "mid keeps its own shadowed export")
+	testing.expect(t, mid_has_shad && get_symbol(&pb, mid_shad).first_decl.file == f_mid.id, "mid keeps its own shadowed export")
 
 	// 5. Star-exported symbols MUST NOT leak into the re-exporting file's own lexical scope!
 	leaked_local := resolve_name(&pb, f_mid.id, f_mid.prog.id, cs_atom, SYMBOL_ALL_MASK)
@@ -1881,7 +1881,7 @@ test_physical_star_export_materialization_and_isolation :: proc(t: ^testing.T) {
 	// 6. `export type *` materializes as a type-only alias symbol so values cannot leak through namespace value access.
 	ts_mod := get_symbol(&pb, get_canonical_symbol(&pb, get_file(&pb, f_type_star.id).module_symbol))
 	ts_cs, has_ts_cs := symbol_table_pool_get(&pb.tables, ts_mod.exports, cs_atom)
-	testing.expect(t, has_ts_cs && get_symbol(&pb, ts_cs).is_type_only_alias, "export type * synthesizes type-only alias")
+	testing.expect(t, has_ts_cs && symbol_is_type_only_alias(get_symbol(&pb, ts_cs)), "export type * synthesizes type-only alias")
 
 	// 7. Cyclic physical `export *` terminates cleanly and exposes both files' exports.
 	cyc_a_mod := get_symbol(&pb, get_canonical_symbol(&pb, get_file(&pb, f_cyc_a.id).module_symbol))
