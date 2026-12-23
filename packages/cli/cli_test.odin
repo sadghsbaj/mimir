@@ -9032,3 +9032,135 @@ export default defineConfig({
 	testing.expectf(t, strings.contains(c.stdout, "truly-unused-dev-dep") && strings.contains(c.stdout, "X17004"), "expected X17004 on truly-unused-dev-dep, got:\n%s", c.stdout)
 	testing.expectf(t, strings.contains(c.stdout, "src/orphan.ts") && strings.contains(c.stdout, "X17001"), "expected X17001 on src/orphan.ts, got:\n%s", c.stdout)
 }
+
+@(test)
+test_check_astro_prelude_gating_non_astro_vs_astro :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-astro-gate-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Non-Astro Vite/TS project with default `astro = true`:
+	//    ASTRO_PRELUDE_DTS must NOT be injected, so Vite-style `ImportMeta.glob` in `env.d.ts`
+	//    is never shadowed and `astro:content` is NOT spuriously resolved as an ambient module.
+	vite_proj, _ := os.join_path({tmp_root, "vite_proj"}, alloc)
+	defer delete(vite_proj, alloc)
+	_write_file(t, vite_proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = false
+astro = true
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+`, alloc)
+	_write_file(t, vite_proj, {"package.json"}, `{
+  "name": "vite-only-app",
+  "devDependencies": { "vite": "^6.0.0", "typescript": "^5.8.0" }
+}
+`, alloc)
+	_write_file(t, vite_proj, {"tsconfig.json"}, `{
+  "compilerOptions": { "strict": true },
+  "include": ["src"]
+}
+`, alloc)
+	_write_file(t, vite_proj, {"src", "env.d.ts"}, `interface ViteGlobFn {
+  <T = unknown>(pattern: string, options: { eager: true }): Record<string, T>;
+  <T = unknown>(pattern: string, options?: { eager?: false }): Record<string, () => Promise<T>>;
+}
+interface ImportMeta {
+  readonly glob: ViteGlobFn;
+}
+`, alloc)
+	_write_file(t, vite_proj, {"src", "main.ts"}, `declare const meta: ImportMeta;
+export const eager: Record<string, string> = meta.glob<string>("./*.txt", { eager: true });
+export const resolved: string = meta.resolve("./x.ts");
+`, alloc)
+
+	{
+		c := _run_capture({"check"}, vite_proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "non-Astro Vite project must pass with 0 errors (no ASTRO_PRELUDE_DTS shadowing), got:\n%s\n%s", c.stdout, c.stderr)
+	}
+
+	// Verify `astro:content` is NOT ambiently resolved in this non-Astro project.
+	_write_file(t, vite_proj, {"src", "bad_astro_imp.ts"}, `import { getCollection } from "astro:content";
+export const x = getCollection;
+`, alloc)
+	{
+		c := _run_capture({"check", "src/bad_astro_imp.ts"}, vite_proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Diag_Error, "non-Astro project must NOT resolve astro:content ambiently, got:\n%s", c.stdout)
+	}
+
+	// 2. Direct `mimir check Page.astro` without `astro.config.*` or `package.json` MUST still inject ASTRO_PRELUDE_DTS!
+	standalone_dir, _ := os.join_path({tmp_root, "standalone_astro"}, alloc)
+	defer delete(standalone_dir, alloc)
+	_write_file(t, standalone_dir, {"mimir.toml"}, `[workspace]
+include = ["**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = ""
+svelte = false
+astro = true
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+`, alloc)
+	_write_file(t, standalone_dir, {"Page.astro"}, `---
+interface Props { title: string; }
+const { title } = Astro.props;
+---
+<h1>{title}</h1>
+`, alloc)
+
+	{
+		c := _run_capture({"check", "Page.astro"}, standalone_dir, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "direct `mimir check Page.astro` without astro.config.* must inject ASTRO_PRELUDE_DTS and pass, got:\n%s\n%s", c.stdout, c.stderr)
+	}
+
+	// 3. Checking a `.ts` file inside an Astro repo (`astro.config.mjs`) MUST inject ASTRO_PRELUDE_DTS!
+	astro_ts_proj, _ := os.join_path({tmp_root, "astro_ts_proj"}, alloc)
+	defer delete(astro_ts_proj, alloc)
+	_write_file(t, astro_ts_proj, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = false
+astro = true
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+`, alloc)
+	_write_file(t, astro_ts_proj, {"astro.config.mjs"}, "export default {};\n", alloc)
+	_write_file(t, astro_ts_proj, {"tsconfig.json"}, `{
+  "compilerOptions": { "strict": true },
+  "include": ["src"]
+}
+`, alloc)
+	_write_file(t, astro_ts_proj, {"src", "content.ts"}, `import { getCollection } from "astro:content";
+export const loadPosts = () => getCollection("blog");
+`, alloc)
+
+	{
+		c := _run_capture({"check", "src/content.ts"}, astro_ts_proj, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "checking .ts file inside Astro repo must inject ASTRO_PRELUDE_DTS, got:\n%s\n%s", c.stdout, c.stderr)
+	}
+}

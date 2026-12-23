@@ -1901,3 +1901,124 @@ _join_path :: proc(a, b: string, allocator: mem.Allocator) -> string {
 	copy(buf[len(a) + 1:], b)
 	return string(buf)
 }
+
+@(test)
+test_flow_builder_super_and_assignment_narrowing :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa, {mode = .Growing_VM}) == nil, "arena init")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == .None, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	code := `
+		class Base {
+			protected m?(): void;
+			protected assertOk?(v: unknown): asserts v is string;
+		}
+		class Derived extends Base {
+			run(a?: { b?: { c?: number } }) {
+				super.m && super.m();
+				if ((a?.b).c) {
+					const ok = a;
+				}
+				super.assertOk?.("hi");
+			}
+		}
+		declare function fn(): { done: true; value: 1 } | { done: false; value: 2 };
+		let o: { done: true; value: 1 } | { done: false; value: 2 };
+		if ((o = fn()).done) {
+			const y = o.value;
+		}
+		let x: number | string = 1;
+		if ((x = "s").length) {
+			const z = x;
+		}
+	`
+	tf := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "flow_super_assign.ts", code, source.descriptor_ts(.Module))
+	f := get_file(&pb, tf.id)
+	testing.expect(t, f != nil, "bound file")
+
+	// 1. Verify predicate behavior directly on parsed AST expressions.
+	found_super_member := false
+	found_assign_member := false
+	found_paren_chain_member := false
+	found_super_call_callee := false
+	for node in f.nodes {
+		#partial switch n in node {
+		case ^ast.Static_Member_Expr:
+			if n == nil {
+				continue
+			}
+			if _, is_sup := n.object.(^ast.Super_Expr); is_sup {
+				testing.expect(t, contains_narrowable_reference(n), "super.prop must contain narrowable reference")
+				testing.expect(t, is_narrowing_expression(n), "super.prop must be a narrowing expression")
+				if n.property.name == "m" {
+					found_super_member = true
+				}
+				if n.property.name == "assertOk" {
+					testing.expect(t, is_dotted_callee(n), "super.assertOk must be a dotted callee")
+					found_super_call_callee = true
+				}
+			}
+			if par, is_par := n.object.(^ast.Paren_Expr); is_par && par != nil {
+				if _, is_assign := par.expression.(^ast.Assignment_Expr); is_assign {
+					testing.expect(t, contains_narrowable_reference(n), "(o = fn()).done must contain narrowable reference")
+					testing.expect(t, is_narrowing_expression(n), "(o = fn()).done must be a narrowing expression")
+					found_assign_member = true
+				}
+				if _, is_chain := par.expression.(^ast.Chain_Expr); is_chain {
+					testing.expect(t, contains_narrowable_reference(n), "(a?.b).c must contain narrowable reference")
+					testing.expect(t, is_narrowing_expression(n), "(a?.b).c must be a narrowing expression")
+					found_paren_chain_member = true
+				}
+			}
+		}
+	}
+	testing.expect(t, found_super_member, "found super.m")
+	testing.expect(t, found_assign_member, "found (o = fn()).done")
+	testing.expect(t, found_paren_chain_member, "found (a?.b).c")
+	testing.expect(t, found_super_call_callee, "found super.assertOk")
+
+	// 2. Verify CFG actually emitted True_Condition flow nodes on RHS of `super.m && super.m()` and `if ((o = fn()).done)`.
+	super_true_cond := false
+	assign_true_cond := false
+	for fn in f.flow_nodes {
+		if .True_Condition not_in fn.flags || fn.node == syntax.NODE_ID_NONE || int(fn.node) >= len(f.nodes) {
+			continue
+		}
+		if sm, ok := f.nodes[fn.node].(^ast.Static_Member_Expr); ok && sm != nil {
+			if _, is_sup := sm.object.(^ast.Super_Expr); is_sup && sm.property.name == "m" {
+				super_true_cond = true
+			}
+			if par, is_par := sm.object.(^ast.Paren_Expr); is_par && par != nil {
+				if _, is_assign := par.expression.(^ast.Assignment_Expr); is_assign && sm.property.name == "done" {
+					assign_true_cond = true
+				}
+			}
+		}
+	}
+	testing.expect(t, super_true_cond, "super.m && super.m() must emit True_Condition flow node")
+	testing.expect(t, assign_true_cond, "if ((o = fn()).done) must emit True_Condition flow node")
+
+	// 3. Compound arithmetic assignment `(x += 1)` is NOT a narrowable reference.
+	sf_neg, _ := source.from_string(sp.Source_Id(2), "neg.ts", "let x = 1; (x += 1);", source.descriptor_ts(.Script))
+	pr_neg := parser.parse(&pa, &sf_neg, &bag)
+	found_compound := false
+	if pr_neg.program != nil && len(pr_neg.program.body) >= 2 {
+		if es, ok := pr_neg.program.body[1].(^ast.Expr_Stmt); ok && es != nil {
+			if par, ok2 := es.expression.(^ast.Paren_Expr); ok2 && par != nil {
+				if ae, ok3 := par.expression.(^ast.Assignment_Expr); ok3 && ae != nil {
+					found_compound = true
+					testing.expect(t, !contains_narrowable_reference(ae), "compound += assignment must not be narrowable")
+				}
+			}
+		}
+	}
+	testing.expect(t, found_compound, "parsed compound assignment expr")
+}

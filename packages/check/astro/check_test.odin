@@ -2450,3 +2450,122 @@ const document = { slug: "intro" };
 		testing.expect(t, res.ok && !res.has_errors, "const document in both frontmatter and <script> must produce 0 TS2451 errors")
 	}
 }
+
+@(test)
+test_astro_prelude_import_meta_glob_eager_and_lazy :: proc(t: ^testing.T) {
+	good_src := `---
+interface Mod { default: string; }
+declare const meta: ImportMeta;
+declare const dynamicFlag: boolean;
+
+const eagerMods: Record<string, Mod> = meta.glob<Mod>("./*.md", { eager: true });
+const lazyModsDefault: Record<string, () => Promise<Mod>> = meta.glob<Mod>("./*.md");
+const lazyModsExplicit: Record<string, () => Promise<Mod>> = meta.glob<Mod>("./*.md", { eager: false });
+const mixedMods: Record<string, Mod | (() => Promise<Mod>)> = meta.glob<Mod>("./*.md", { eager: dynamicFlag });
+const firstEager: string = eagerMods["./a.md"].default;
+const firstLazy: Promise<Mod> = lazyModsDefault["./a.md"]();
+const firstLazy2: Promise<Mod> = lazyModsExplicit["./a.md"]();
+const urlVal: string = meta.url;
+const resolvedUrl: string = meta.resolve("./a.md");
+---
+<p>{firstEager}{urlVal}{resolvedUrl}</p>
+<p>{mixedMods["./a.md"] ? "ok" : "no"}{firstLazy ? "1" : "0"}{firstLazy2 ? "1" : "0"}</p>
+`
+	{
+		files := [1]program.Memory_File{{path = "/glob/Good.astro", content = good_src}}
+		roots := [1]string{"/glob/Good.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected glob overload diag: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "eager, lazy, and boolean ImportMeta.glob overloads must all typecheck cleanly")
+	}
+
+	// Treating an eager glob result as a lazy loader function must fail.
+	bad_eager := `---
+interface Mod { default: string; }
+declare const meta: ImportMeta;
+const bad: Record<string, () => Promise<Mod>> = meta.glob<Mod>("./*.md", { eager: true });
+---
+<p>{bad["a"] ? "1" : "0"}</p>
+`
+	{
+		files := [1]program.Memory_File{{path = "/glob/BadEager.astro", content = bad_eager}}
+		roots := [1]string{"/glob/BadEager.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "eager glob result must not be assignable to lazy loader record")
+	}
+
+	// Treating a lazy glob result as an eager Mod must fail.
+	bad_lazy := `---
+interface Mod { default: string; }
+declare const meta: ImportMeta;
+const bad: Record<string, Mod> = meta.glob<Mod>("./*.md");
+---
+<p>{bad["a"].default}</p>
+`
+	{
+		files := [1]program.Memory_File{{path = "/glob/BadLazy.astro", content = bad_lazy}}
+		roots := [1]string{"/glob/BadLazy.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "lazy glob result must not be assignable to eager Mod record")
+	}
+}
+
+@(test)
+test_workspace_uses_astro_heuristic :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-astro-detect-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// 1. Direct `.astro` target path returns true even with empty/non-Astro root.
+	direct_targets := [1]string{"foo.astro"}
+	testing.expect(t, workspace_uses_astro(tmp_root, direct_targets[:], alloc), "direct .astro target must return true")
+	testing.expect(t, workspace_uses_astro("", direct_targets[:], alloc), "direct .astro target with empty root must return true")
+
+	// 2. Pure Vite/TS workspace with non-dep "astro" mentions and sibling `astro/` dir outside `src/` -> false!
+	vite_dir := fmt.tprintf("%s/vite_app", tmp_root)
+	testing.expect_value(t, os.make_directory_all(fmt.tprintf("%s/src", vite_dir)), nil)
+	testing.expect_value(t, os.make_directory_all(fmt.tprintf("%s/astro/src", vite_dir)), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/package.json", vite_dir), `{
+  "name": "astro-inspired-vite-app",
+  "description": "Not using astro",
+  "keywords": ["astro"],
+  "dependencies": { "vite": "^6.0.0" },
+  "devDependencies": { "typescript": "^5.8.0" }
+}`), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/src/main.ts", vite_dir), "export const x = 1;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/astro/astro.config.mjs", vite_dir), "export default {};\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/astro/src/Page.astro", vite_dir), "---\n---\n<p>hi</p>\n"), nil)
+	testing.expect(t, !workspace_uses_astro(vite_dir, nil, alloc), "non-Astro Vite repo must return false")
+
+	// 3. Workspace with `astro.config.mjs` -> true!
+	cfg_dir := fmt.tprintf("%s/astro_cfg", tmp_root)
+	testing.expect_value(t, os.make_directory_all(cfg_dir), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/astro.config.mjs", cfg_dir), "export default {};\n"), nil)
+	testing.expect(t, workspace_uses_astro(cfg_dir, nil, alloc), "astro.config.mjs must return true")
+
+	// 4. Workspace with `"astro"` in package.json dependencies -> true!
+	pkg_dir := fmt.tprintf("%s/astro_pkg", tmp_root)
+	testing.expect_value(t, os.make_directory_all(pkg_dir), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/package.json", pkg_dir), `{
+  "name": "site",
+  "dependencies": { "astro": "^5.0.0" }
+}`), nil)
+	testing.expect(t, workspace_uses_astro(pkg_dir, nil, alloc), "package.json dependency on astro must return true")
+
+	// 5. Minimal Astro workspace with `src/Page.astro` (no config, no package.json) -> true!
+	src_only_dir := fmt.tprintf("%s/astro_src_only", tmp_root)
+	testing.expect_value(t, os.make_directory_all(fmt.tprintf("%s/src/pages", src_only_dir)), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/src/pages/index.astro", src_only_dir), "---\n---\n<h1>Hi</h1>\n"), nil)
+	testing.expect(t, workspace_uses_astro(src_only_dir, nil, alloc), "src/**/*.astro must return true")
+}

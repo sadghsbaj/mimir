@@ -887,3 +887,23 @@ test_builtin_prelude_dom_cssom_observers_messaging_crypto_intl :: proc(t: ^testi
 	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "type LocalesArgument"))
 	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "interface Segmenter"))
 }
+
+@(test)
+test_builtin_prelude_import_meta :: proc(t: ^testing.T) {
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, {}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	u, ok := cache_load_prelude(&cache, &bag)
+	testing.expect(t, ok && u != nil && !u.has_errors && u.program != nil)
+	testing.expect_value(t, len(bag.items), 0)
+
+	im_iface := find_interface_decl(u.program, "ImportMeta")
+	testing.expect(t, im_iface != nil, "ImportMeta interface must be declared in BUILTIN_CORE_PRELUDE_DTS")
+	testing.expect(t, interface_has_member(im_iface, "url"), "ImportMeta must declare url: string")
+	testing.expect(t, interface_has_member(im_iface, "resolve"), "ImportMeta must declare resolve(specifier: string): string")
+}

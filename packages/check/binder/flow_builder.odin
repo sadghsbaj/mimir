@@ -703,7 +703,7 @@ is_narrowing_expression :: proc "contextless" (expr: ast.Expr) -> bool {
 		return false
 	}
 	#partial switch e in expr {
-	case ^ast.Ident_Ref, ^ast.This_Expr:
+	case ^ast.Ident_Ref, ^ast.This_Expr, ^ast.Super_Expr:
 		return e != nil
 	case ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
 		return contains_narrowable_reference(expr)
@@ -775,7 +775,7 @@ is_narrowable_reference :: proc "contextless" (expr: ast.Expr) -> bool {
 		}
 		return is_narrowable_reference(e.expressions[len(e.expressions) - 1])
 	case ^ast.Assignment_Expr:
-		return e != nil && _contains_narrowable_assign_target(e.left)
+		return e != nil && (e.op == .Assign || syntax.assignment_op_is_logical(e.op)) && _contains_narrowable_assign_target(e.left)
 	}
 	return false
 }
@@ -810,20 +810,34 @@ contains_narrowable_reference :: proc "contextless" (expr: ast.Expr) -> bool {
 		return true
 	}
 	#partial switch e in expr {
+	case ^ast.Super_Expr:
+		return e != nil
+	case ^ast.Assignment_Expr:
+		if e != nil && (e.op == .Assign || syntax.assignment_op_is_logical(e.op)) {
+			return _contains_narrowable_assign_target(e.left)
+		}
+	case ^ast.Paren_Expr:
+		if e != nil {
+			return contains_narrowable_reference(e.expression)
+		}
+	case ^ast.Sequence_Expr:
+		if e != nil && len(e.expressions) > 0 {
+			return contains_narrowable_reference(e.expressions[len(e.expressions) - 1])
+		}
 	case ^ast.Chain_Expr:
 		if e != nil {
 			return _contains_narrowable_chain_elem(e.expression)
 		}
 	case ^ast.Static_Member_Expr:
-		if e != nil && e.optional {
+		if e != nil {
 			return contains_narrowable_reference(e.object)
 		}
 	case ^ast.Computed_Member_Expr:
-		if e != nil && e.optional {
+		if e != nil && (e.optional || _is_string_or_numeric_literal(e.expression) || _is_entity_name_expr(e.expression)) {
 			return contains_narrowable_reference(e.object)
 		}
 	case ^ast.Private_Field_Expr:
-		if e != nil && e.optional {
+		if e != nil {
 			return contains_narrowable_reference(e.object)
 		}
 	case ^ast.Call_Expr:
@@ -847,7 +861,7 @@ is_narrowable_operand :: proc "contextless" (expr: ast.Expr) -> bool {
 	case ^ast.Paren_Expr:
 		return e != nil && is_narrowable_operand(e.expression)
 	case ^ast.Assignment_Expr:
-		if e != nil && e.op == .Assign {
+		if e != nil && (e.op == .Assign || syntax.assignment_op_is_logical(e.op)) {
 			return _contains_narrowable_assign_target(e.left)
 		}
 	case ^ast.Sequence_Expr:
@@ -866,9 +880,7 @@ is_dotted_callee :: proc "contextless" (expr: ast.Expr) -> bool {
 	}
 	unwrapped := ast.expr_without_parens(expr)
 	#partial switch e in unwrapped {
-	case ^ast.Ident_Ref:
-		return e != nil
-	case ^ast.This_Expr:
+	case ^ast.Ident_Ref, ^ast.This_Expr, ^ast.Super_Expr:
 		return e != nil
 	case ^ast.Static_Member_Expr:
 		return e != nil && is_dotted_callee(e.object)

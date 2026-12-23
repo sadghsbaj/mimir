@@ -131,6 +131,7 @@ Type_Filter_Context :: struct {
 	compiler_opt: tsconfig.Compiler_Options,
 	base_dir:     string,
 	lib_dir:      string,
+	uses_astro:   bool,
 	initialized:  bool,
 	_alloc:       mem.Allocator,
 }
@@ -198,6 +199,10 @@ type_filter_init :: proc(
 		arena.destroy(&ctx.ts_arena)
 		ctx^ = {}
 		return false
+	}
+
+	if len(ctx.base_dir) > 0 {
+		ctx.uses_astro = astro_check.workspace_uses_astro(ctx.base_dir, nil, alloc)
 	}
 
 	ctx.initialized = true
@@ -350,7 +355,8 @@ type_filter_file_mutants :: proc(
 			content = svelte_check.SVELTE5_PRELUDE_DTS,
 		}
 		ambient_len += 1
-	} else if kind == .Astro {
+	}
+	if kind == .Astro || ctx.uses_astro {
 		extra_exts_buf[extra_exts_len] = ".astro"
 		extra_exts_len += 1
 		hooks_buf[hooks_len] = astro_check.astro_preprocess_hook(&astro_ctx)

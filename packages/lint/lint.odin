@@ -1422,6 +1422,7 @@ _run_type_aware_pass :: proc(
 	any_ts_rule := false
 	has_svelte := opts.use_svelte
 	has_astro := opts.use_astro
+	has_astro_target := false
 	has_jsx := opts.use_jsx
 
 	// Track whether EVERY target running `ts/no-unnecessary-condition` also runs `no-constant-condition`.
@@ -1459,6 +1460,7 @@ _run_type_aware_pass :: proc(
 			has_svelte = true
 		} else if t.dialect == .Astro {
 			has_astro = true
+			has_astro_target = true
 		} else if t.dialect == .JSX || t.dialect == .TSX {
 			has_jsx = true
 		}
@@ -1524,11 +1526,13 @@ _run_type_aware_pass :: proc(
 		extra_exts_len += 1
 		hooks_buf[hooks_len] = astro_check.astro_preprocess_hook(&astro_ctx)
 		hooks_len += 1
-		ambient_buf[ambient_len] = program.Memory_File{
-			path    = astro_check.ASTRO_PRELUDE_PATH,
-			content = astro_check.ASTRO_PRELUDE_DTS,
+		if has_astro_target || astro_check.workspace_uses_astro(opts.project_root, nil, alloc) {
+			ambient_buf[ambient_len] = program.Memory_File{
+				path    = astro_check.ASTRO_PRELUDE_PATH,
+				content = astro_check.ASTRO_PRELUDE_DTS,
+			}
+			ambient_len += 1
 		}
-		ambient_len += 1
 	}
 
 	abs_map_local := abs_to_target

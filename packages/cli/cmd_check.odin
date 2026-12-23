@@ -224,11 +224,6 @@ _run_check_with_config :: proc(
 		extra_exts_len += 1
 		hooks_buf[hooks_len] = astro_check.astro_preprocess_hook(&astro_ctx)
 		hooks_len += 1
-		ambient_buf[ambient_len] = program.Memory_File{
-			path    = astro_check.ASTRO_PRELUDE_PATH,
-			content = astro_check.ASTRO_PRELUDE_DTS,
-		}
-		ambient_len += 1
 	}
 
 	load_cfg := program.Load_Config{
@@ -456,6 +451,15 @@ _run_check_with_config :: proc(
 		load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
 		load_cfg.options.present += {.Skip_Lib_Check}
 
+		if cfg.check.astro && astro_check.workspace_uses_astro(cfg.project_root, root_files[:], allocator) {
+			ambient_buf[ambient_len] = program.Memory_File{
+				path    = astro_check.ASTRO_PRELUDE_PATH,
+				content = astro_check.ASTRO_PRELUDE_DTS,
+			}
+			ambient_len += 1
+			load_cfg.extra_ambient_sources = ambient_buf[:ambient_len]
+		}
+
 		prog, _ = program.program_load_files(root_files[:], load_cfg, allocator)
 	} else if len(cfg.check.tsconfig) > 0 {
 		ts_path, ts_owned, ts_ok := _resolve_path_from_dir(cfg.project_root, cfg.check.tsconfig, allocator)
@@ -509,10 +513,40 @@ _run_check_with_config :: proc(
 		load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
 		load_cfg.options.present = {.Skip_Lib_Check}
 
+		if cfg.check.astro {
+			ts_dir := _dir_of_path(abs_ts_path)
+			uses_astro := astro_check.workspace_uses_astro(cfg.project_root, nil, allocator)
+			if !uses_astro && len(ts_dir) > 0 && ts_dir != cfg.project_root {
+				uses_astro = astro_check.workspace_uses_astro(ts_dir, nil, allocator)
+			}
+			if uses_astro {
+				ambient_buf[ambient_len] = program.Memory_File{
+					path    = astro_check.ASTRO_PRELUDE_PATH,
+					content = astro_check.ASTRO_PRELUDE_DTS,
+				}
+				ambient_len += 1
+				load_cfg.extra_ambient_sources = ambient_buf[:ambient_len]
+			}
+		}
+
 		if len(project_configs) == 1 && !ts_has_errors {
 			// Fast single-project path (including a solution tsconfig with a single concrete reference).
 			single_cfg := load_cfg
 			single_cfg.base_dir = ""
+			single_ambient_buf: [4]program.Memory_File
+			if cfg.check.astro && !_has_astro_prelude(single_cfg.extra_ambient_sources) {
+				sub_dir := _dir_of_path(project_configs[0])
+				if len(sub_dir) > 0 && astro_check.workspace_uses_astro(sub_dir, nil, allocator) {
+					n_amb := copy(single_ambient_buf[:], single_cfg.extra_ambient_sources)
+					if n_amb < len(single_ambient_buf) {
+						single_ambient_buf[n_amb] = program.Memory_File{
+							path    = astro_check.ASTRO_PRELUDE_PATH,
+							content = astro_check.ASTRO_PRELUDE_DTS,
+						}
+						single_cfg.extra_ambient_sources = single_ambient_buf[:n_amb + 1]
+					}
+				}
+			}
 			prog, _ = program.program_load_from_tsconfig(project_configs[0], single_cfg, allocator)
 		} else {
 			return _run_multi_project_check(
@@ -577,6 +611,15 @@ _run_check_with_config :: proc(
 		if cfg.check.jsx {
 			load_cfg.options.jsx = .Preserve
 			load_cfg.options.present += {.Jsx}
+		}
+
+		if cfg.check.astro && astro_check.workspace_uses_astro(cfg.project_root, root_files[:], allocator) {
+			ambient_buf[ambient_len] = program.Memory_File{
+				path    = astro_check.ASTRO_PRELUDE_PATH,
+				content = astro_check.ASTRO_PRELUDE_DTS,
+			}
+			ambient_len += 1
+			load_cfg.extra_ambient_sources = ambient_buf[:ambient_len]
 		}
 
 		prog, _ = program.program_load_files(root_files[:], load_cfg, allocator)
@@ -874,6 +917,26 @@ _normalize_dir_slashes :: proc(dir: string, allocator: mem.Allocator) -> (norm: 
 }
 
 @(private = "file", require_results)
+_dir_of_path :: proc "contextless" (path: string) -> string {
+	for i := len(path) - 1; i >= 0; i -= 1 {
+		if path[i] == '/' || path[i] == '\\' {
+			return path[:i]
+		}
+	}
+	return ""
+}
+
+@(private = "file", require_results)
+_has_astro_prelude :: proc "contextless" (ambients: []program.Memory_File) -> bool {
+	for a in ambients {
+		if a.path == astro_check.ASTRO_PRELUDE_PATH {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _rel_or_orig_path :: proc "contextless" (norm_root: string, path: string) -> string {
 	if len(norm_root) > 0 && norm_root != "/" && len(path) > len(norm_root) + 1 {
 		if path[:len(norm_root)] == norm_root && path[len(norm_root)] == '/' {
@@ -1058,6 +1121,20 @@ _check_one_referenced_project :: proc(
 	sub_load_cfg.options.present = {.Skip_Lib_Check}
 	if shared_lib_cache != nil {
 		sub_load_cfg.lib_cache = shared_lib_cache
+	}
+	sub_ambient_buf: [4]program.Memory_File
+	if cfg.check.astro && !_has_astro_prelude(sub_load_cfg.extra_ambient_sources) {
+		sub_dir := _dir_of_path(sub_ts_path)
+		if len(sub_dir) > 0 && astro_check.workspace_uses_astro(sub_dir, nil, allocator) {
+			n_amb := copy(sub_ambient_buf[:], sub_load_cfg.extra_ambient_sources)
+			if n_amb < len(sub_ambient_buf) {
+				sub_ambient_buf[n_amb] = program.Memory_File{
+					path    = astro_check.ASTRO_PRELUDE_PATH,
+					content = astro_check.ASTRO_PRELUDE_DTS,
+				}
+				sub_load_cfg.extra_ambient_sources = sub_ambient_buf[:n_amb + 1]
+			}
+		}
 	}
 
 	sub_prog, _ := program.program_load_from_tsconfig(sub_ts_path, sub_load_cfg, allocator)

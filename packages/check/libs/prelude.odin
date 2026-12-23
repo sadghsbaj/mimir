@@ -2675,4 +2675,9 @@ declare var navigator: Navigator;
 declare var localStorage: Storage;
 declare var sessionStorage: Storage;
 declare var globalThis: typeof globalThis;
+
+interface ImportMeta {
+	url: string;
+	resolve(specifier: string): string;
+}
 `

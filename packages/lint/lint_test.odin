@@ -2584,3 +2584,68 @@ test_complexity_hardening_suppressions_and_bdd_production :: proc(t: ^testing.T)
 		testing.expect(t, saw_p_cog && saw_p_nst, "non-test src/server.ts context() callback must emit X13501 and X13502")
 	}
 }
+
+@(test)
+test_type_aware_lint_astro_prelude_gating :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-lint-astro-gate-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	// Non-Astro TS project with `use_astro = true` (default) and Vite-style eager ImportMeta.glob in env.d.ts:
+	// `meta.glob("./*.txt", { eager: true })` returns synchronous `Record<string, string>`, NOT a Promise,
+	// so `ts/await-thenable` must flag awaiting an eager result without ASTRO_PRELUDE_DTS shadowing!
+	pkg_p := _write_file(t, tmp_root, {"package.json"}, `{"name":"vite-lint-test","devDependencies":{"vite":"^6.0.0"}}` + "\n", alloc)
+	defer delete(pkg_p, alloc)
+	tc_p := _write_file(t, tmp_root, {"tsconfig.json"}, `{"compilerOptions":{"strict":true},"include":["src"]}` + "\n", alloc)
+	defer delete(tc_p, alloc)
+	env_p := _write_file(t, tmp_root, {"src", "env.d.ts"}, `interface ViteGlob {
+  <T = unknown>(pattern: string, options: { eager: true }): Record<string, T>;
+}
+interface ImportMeta {
+  readonly glob: ViteGlob;
+}
+`, alloc)
+	defer delete(env_p, alloc)
+	main_abs := _write_file(t, tmp_root, {"src", "main.ts"}, `/// <reference path="./env.d.ts" />
+declare const meta: ImportMeta;
+export async function run(): Promise<string> {
+  const mods = meta.glob<string>("./*.txt", { eager: true });
+  return await mods["./a.txt"];
+}
+`, alloc)
+	defer delete(main_abs, alloc)
+
+	fopts := default_file_lint_options()
+	fopts.parts = {.Type_Aware}
+
+	targets := [1]Workspace_Target{
+		{
+			abs_path = main_abs,
+			rel_path = "src/main.ts",
+			dialect  = .TS,
+			opts     = fopts,
+		},
+	}
+
+	res := lint_workspace(Workspace_Lint_Options{
+		targets      = targets[:],
+		project_root = tmp_root,
+		parts        = {.Type_Aware},
+		threads      = 1,
+		use_astro    = true,
+	}, alloc)
+	defer workspace_lint_result_destroy(&res)
+
+	testing.expect_value(t, len(res.files), 1)
+	saw_await_thenable := false
+	for d in res.files[0].diags.items {
+		if d.code == lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE {
+			saw_await_thenable = true
+		}
+	}
+	testing.expect(t, saw_await_thenable, "eager Vite ImportMeta.glob result is string (non-thenable), so ts/await-thenable must fire without ASTRO_PRELUDE_DTS shadowing")
+}

@@ -1,6 +1,10 @@
 #+vet explicit-allocators
 package astro_check
 
+import "core:mem"
+import "core:os"
+import "core:strings"
+
 // Virtual path for Mimir's embedded Astro ambient declaration prelude.
 ASTRO_PRELUDE_PATH :: "<mimir-astro-prelude>/astro.d.ts"
 
@@ -33,7 +37,9 @@ interface ImportMetaEnv {
 interface ImportMeta {
 	readonly env: ImportMetaEnv;
 	readonly url: string;
-	glob<T = unknown>(pattern: string | string[], options?: Record<string, any>): Record<string, () => Promise<T>>;
+	glob<T = unknown>(pattern: string | string[], options: { eager: true; [key: string]: any }): Record<string, T>;
+	glob<T = unknown>(pattern: string | string[], options?: { eager?: false; [key: string]: any }): Record<string, () => Promise<T>>;
+	glob<T = unknown>(pattern: string | string[], options: { eager: boolean; [key: string]: any }): Record<string, T | (() => Promise<T>)>;
 }
 
 declare namespace App {
@@ -1643,3 +1649,245 @@ declare function __mimir_astro_directive_class_list(val: any): void;
 declare function __mimir_astro_directive_define_vars(val: Record<string, any>): void;
 declare function __mimir_astro_slot_attr(val: string | null | undefined): void;
 `
+
+@(private = "file", rodata)
+_ASTRO_CONFIG_FILES := [5]string{
+	"astro.config.mjs",
+	"astro.config.mts",
+	"astro.config.ts",
+	"astro.config.js",
+	"astro.config.cjs",
+}
+
+@(private = "file")
+_ASTRO_SRC_SCAN_MAX_DEPTH :: 6
+
+// Returns true iff the workspace or explicit target paths actually use Astro, so
+// `ASTRO_PRELUDE_DTS` is injected only for Astro projects / `.astro` files and never
+// shadows `vite/client` `ImportMeta.glob` or wastes parse/bind time on non-Astro repos.
+@(require_results)
+workspace_uses_astro :: proc(
+	project_root: string,
+	target_paths: []string,
+	allocator: mem.Allocator,
+) -> bool {
+	// 1. Explicit `.astro` target path (e.g. `mimir check foo.astro` without astro.config.*).
+	for p in target_paths {
+		if _path_is_astro(p) {
+			return true
+		}
+	}
+
+	if len(project_root) == 0 {
+		return false
+	}
+
+	// 2. Astro config file at project root (`astro.config.{mjs,mts,ts,js,cjs}`).
+	for cfg_name in _ASTRO_CONFIG_FILES {
+		if cfg_path, j_err := os.join_path({project_root, cfg_name}, allocator); j_err == .None {
+			exists := os.is_file(cfg_path)
+			delete(cfg_path, allocator)
+			if exists {
+				return true
+			}
+		}
+	}
+
+	// 3. `package.json` declares `"astro"` in dependencies / devDependencies / peerDependencies / optionalDependencies.
+	if pkg_path, j_err := os.join_path({project_root, "package.json"}, allocator); j_err == .None {
+		defer delete(pkg_path, allocator)
+		if os.is_file(pkg_path) {
+			if pkg_bytes, r_err := os.read_entire_file(pkg_path, allocator); r_err == nil {
+				has_dep := _package_json_has_astro_dep(string(pkg_bytes))
+				delete(pkg_bytes, allocator)
+				if has_dep {
+					return true
+				}
+			}
+		}
+	}
+
+	// 4. Fallback: top-level `*.astro` file in `project_root` or any `*.astro` under `<project_root>/src`.
+	if _dir_has_top_level_astro_file(project_root, allocator) {
+		return true
+	}
+	if src_dir, j_err := os.join_path({project_root, "src"}, allocator); j_err == .None {
+		defer delete(src_dir, allocator)
+		if os.is_directory(src_dir) && _dir_contains_astro_file(src_dir, allocator, 0) {
+			return true
+		}
+	}
+
+	return false
+}
+
+@(private = "file", require_results)
+_path_is_astro :: proc "contextless" (path: string) -> bool {
+	if len(path) < 6 {
+		return false
+	}
+	ext := path[len(path) - 6:]
+	return ext[0] == '.' &&
+		(ext[1] == 'a' || ext[1] == 'A') &&
+		(ext[2] == 's' || ext[2] == 'S') &&
+		(ext[3] == 't' || ext[3] == 'T') &&
+		(ext[4] == 'r' || ext[4] == 'R') &&
+		(ext[5] == 'o' || ext[5] == 'O')
+}
+
+// Zero-allocation single-pass JSON scanner checking whether `"astro"` appears as a
+// dependency key inside top-level `dependencies`, `devDependencies`, `peerDependencies`,
+// or `optionalDependencies` objects in `package.json`.
+@(private = "file", require_results)
+_package_json_has_astro_dep :: proc "contextless" (src: string) -> bool {
+	n := len(src)
+	i := 0
+	depth := 0
+	in_dep_section := false
+	dep_depth := 0
+
+	for i < n {
+		c := src[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' {
+			i += 1
+			continue
+		}
+		if c == '{' {
+			depth += 1
+			i += 1
+			continue
+		}
+		if c == '}' {
+			if in_dep_section && depth == dep_depth {
+				in_dep_section = false
+			}
+			if depth > 0 {
+				depth -= 1
+			}
+			i += 1
+			continue
+		}
+		if c == '[' {
+			depth += 1
+			i += 1
+			continue
+		}
+		if c == ']' {
+			if depth > 0 {
+				depth -= 1
+			}
+			i += 1
+			continue
+		}
+		if c == '"' {
+			start := i + 1
+			i += 1
+			for i < n {
+				ch := src[i]
+				if ch == '\\' {
+					i += 2
+					continue
+				}
+				if ch == '"' {
+					break
+				}
+				i += 1
+			}
+			if i >= n {
+				break
+			}
+			str_val := src[start:i]
+			i += 1
+
+			// Peek next non-whitespace byte to determine whether this string is an object key (`:`).
+			j := i
+			for j < n && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
+				j += 1
+			}
+			is_key := j < n && src[j] == ':'
+			if !is_key {
+				continue
+			}
+			j += 1
+			for j < n && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
+				j += 1
+			}
+
+			if depth == 1 && j < n && src[j] == '{' {
+				if str_val == "dependencies" ||
+					str_val == "devDependencies" ||
+					str_val == "peerDependencies" ||
+					str_val == "optionalDependencies" {
+					in_dep_section = true
+					dep_depth = depth + 1
+				}
+			} else if in_dep_section && depth == dep_depth {
+				if str_val == "astro" {
+					return true
+				}
+			}
+			i = j
+			continue
+		}
+		i += 1
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_skipped_astro_scan_dir :: proc "contextless" (name: string) -> bool {
+	if len(name) == 0 || name[0] == '.' {
+		return true
+	}
+	return name == "node_modules" || name == "dist" || name == "build" || name == "coverage"
+}
+
+@(private = "file", require_results)
+_dir_has_top_level_astro_file :: proc(dir: string, allocator: mem.Allocator) -> bool {
+	entries, err := os.read_all_directory_by_path(dir, allocator)
+	if err != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(entries, allocator)
+
+	for fi in entries {
+		if fi.type != .Directory && _path_is_astro(fi.name) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_dir_contains_astro_file :: proc(dir: string, allocator: mem.Allocator, depth: int) -> bool {
+	if depth >= _ASTRO_SRC_SCAN_MAX_DEPTH {
+		return false
+	}
+	entries, err := os.read_all_directory_by_path(dir, allocator)
+	if err != nil {
+		return false
+	}
+	defer os.file_info_slice_delete(entries, allocator)
+
+	for fi in entries {
+		if fi.type != .Directory && _path_is_astro(fi.name) {
+			return true
+		}
+	}
+	for fi in entries {
+		if fi.type != .Directory || _is_skipped_astro_scan_dir(fi.name) {
+			continue
+		}
+		if strings.has_prefix(fi.name, ".") {
+			continue
+		}
+		if child, j_err := os.join_path({dir, fi.name}, allocator); j_err == .None {
+			found := _dir_contains_astro_file(child, allocator, depth + 1)
+			delete(child, allocator)
+			if found {
+				return true
+			}
+		}
+	}
+	return false
+}
