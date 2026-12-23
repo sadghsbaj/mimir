@@ -108,7 +108,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 
 	case ^ast.While_Stmt:
 		if s != nil {
-			_check_truthiness_expr(c, file_id, s.test)
+			_check_truthiness_expr(c, file_id, s.test, true)
 			check_stmt(c, file_id, s.body)
 		}
 
@@ -163,6 +163,8 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 							(!is_type_comparable_to(c, ct_t, decl_disc_t) && !is_type_comparable_to(c, decl_disc_t, ct_t)) {
 							emit_diag(c, file_id, ast.expr_span(cs.test), diag.DIAG_T_INVALID_OPERATOR, "switch_case_uncomparable", type_string(c, disc_t), type_string(c, ct_t))
 						}
+					} else if _, is_obj_lit := ast.expr_without_parens(cs.test).(^ast.Object_Expr); is_obj_lit {
+						_check_switch_case_excess_props(c, file_id, ast.expr_span(cs.test), ct_t, disc_t)
 					}
 				}
 				_check_stmt_list(c, file_id, cs.consequent)
@@ -259,7 +261,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 
 	case ^ast.Export_All_Declaration:
 		if s != nil && s.with_clause != nil {
-			_check_import_attributes_support(c, file_id, s.with_clause.span)
+			_check_import_attributes_support(c, file_id, s.with_clause)
 		}
 
 	case ^ast.Ts_Export_Assignment:
@@ -308,13 +310,144 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 }
 
 @(private = "file")
-_check_truthiness_expr :: proc(c: ^Checker, file_id: binder.File_Id, expr: ast.Expr) {
+_check_switch_case_excess_props :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	span: sp.Span,
+	case_t, disc_t: ct.Type_Id,
+) {
+	if c.diags == nil || disc_t == ct.TYPE_NONE || disc_t == ct.TYPE_ANY || disc_t == ct.TYPE_UNKNOWN || disc_t == ct.TYPE_ERROR {
+		return
+	}
+	dh := ct.store_header(&c.store, disc_t)
+	if dh == nil || dh.kind != .Object {
+		return
+	}
+	ensure_object_members_resolved(c, disc_t)
+	dobj := ct.store_object(&c.store, disc_t)
+	if dobj == nil || len(ct.object_props(&c.store, dobj)) == 0 {
+		return
+	}
+	if _, has_str_idx := get_index_value_of_type(c, disc_t, ct.TYPE_STRING); has_str_idx {
+		return
+	}
+	cobj := ct.store_object(&c.store, case_t)
+	if cobj == nil {
+		return
+	}
+	for cp in ct.object_props(&c.store, cobj) {
+		if _, found := get_property_of_type(c, disc_t, cp.name); !found {
+			emit_diag(c, file_id, span, diag.DIAG_T_EXCESS_PROPERTY, "excess_property", type_string(c, disc_t), atom_str(c, cp.name))
+			return
+		}
+	}
+}
+
+@(private = "file")
+_Syntactic_Truthy_Semantics :: enum u8 {
+	None      = 0,
+	Always    = 1,
+	Never     = 2,
+	Sometimes = 3,
+}
+
+@(private = "file", require_results)
+_get_syntactic_truthy_semantics :: proc(c: ^Checker, file_id: binder.File_Id, expr: ast.Expr) -> _Syntactic_Truthy_Semantics {
+	if expr == nil {
+		return .Sometimes
+	}
+	cur := expr
+	for cur != nil {
+		prev := cur
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_As_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_Satisfies_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_Type_Assertion:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_Non_Null_Expr:
+			cur = e.expression if e != nil else nil
+		}
+		if cur == prev {
+			break
+		}
+	}
+	if cur == nil {
+		return .Sometimes
+	}
+	#partial switch e in cur {
+	case ^ast.Numeric_Literal:
+		if e == nil {
+			return .Sometimes
+		}
+		if e.raw == "0" || e.raw == "1" {
+			return .Sometimes
+		}
+		return .Never if e.value == 0 else .Always
+	case ^ast.Array_Expr, ^ast.Arrow_Function_Expr, ^ast.BigInt_Literal, ^ast.Class_Node,
+	     ^ast.Function_Node, ^ast.Jsx_Element, ^ast.Jsx_Fragment, ^ast.Object_Expr, ^ast.RegExp_Literal:
+		return .Always
+	case ^ast.Null_Literal:
+		return .Never
+	case ^ast.Unary_Expr:
+		if e != nil && e.op == .Void {
+			return .Never
+		}
+	case ^ast.String_Literal:
+		if e != nil {
+			return .Always if len(e.value) > 0 else .Never
+		}
+	case ^ast.Template_Literal:
+		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 {
+			return .Always if len(e.quasis[0].cooked) > 0 else .Never
+		}
+	case ^ast.Conditional_Expr:
+		if e != nil {
+			a := u8(_get_syntactic_truthy_semantics(c, file_id, e.consequent))
+			b := u8(_get_syntactic_truthy_semantics(c, file_id, e.alternate))
+			return _Syntactic_Truthy_Semantics(a | b)
+		}
+	case ^ast.Ident_Ref:
+		if e != nil && e.name == "undefined" {
+			if atom, ok := lookup_pb_atom(c, "undefined"); ok {
+				sym := binder.resolve_name(c.pb, file_id, e.id, atom, binder.SYMBOL_VALUE_MASK)
+				if sym == binder.SYMBOL_ID_NONE {
+					return .Never
+				}
+				if s := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym)); s != nil && (.Ambient in s.flags) && s.parent == binder.SYMBOL_ID_NONE {
+					return .Never
+				}
+			} else {
+				return .Never
+			}
+		}
+	}
+	return .Sometimes
+}
+
+@(private = "file")
+_check_truthiness_expr :: proc(c: ^Checker, file_id: binder.File_Id, expr: ast.Expr, is_while: bool = false) {
 	if expr == nil {
 		return
 	}
 	t := check_expr(c, file_id, expr)
 	if t == ct.TYPE_VOID {
 		emit_diag(c, file_id, ast.expr_span(expr), diag.DIAG_T_INVALID_OPERATOR, "void_truthiness_test", "non-void expression", "void")
+		return
+	}
+	if is_while {
+		if _, is_null := ast.expr_without_parens(expr).(^ast.Null_Literal); is_null {
+			return
+		}
+	}
+	sem := _get_syntactic_truthy_semantics(c, file_id, expr)
+	if sem == .Always {
+		emit_diag(c, file_id, ast.expr_span(expr), diag.DIAG_T_INVALID_OPERATOR, "always_truthy_expression", "conditional expression", "always truthy")
+	} else if sem == .Never {
+		emit_diag(c, file_id, ast.expr_span(expr), diag.DIAG_T_INVALID_OPERATOR, "always_falsy_expression", "conditional expression", "always falsy")
 	}
 }
 
@@ -378,6 +511,11 @@ _check_variable_declaration :: proc(
 	}
 	is_const := vd.kind == .Const || vd.kind == .Using || vd.kind == .Await_Using
 	is_using := vd.kind == .Using || vd.kind == .Await_Using
+	if vd.kind == .Await_Using && !vd.declare && !_is_declaration_file(c, file_id) &&
+		!c.in_async && !c.in_non_arrow_fn && c.cur_class_sym == binder.SYMBOL_ID_NONE &&
+		c.opts.target < .ES2017 {
+		emit_diag(c, file_id, vd.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "top_level_await_using_target", "target >= es2017", "top-level await using")
+	}
 	is_js := _is_js_file_id(c, file_id)
 	jsdoc_vd_type := ct.TYPE_NONE
 	if is_js && len(vd.declarations) == 1 && vd.declarations[0].type_annotation == nil {
@@ -424,14 +562,41 @@ _check_variable_declaration :: proc(
 				}
 				init_t := check_expr(c, file_id, decl.init, ctx_t)
 				if ann_t != ct.TYPE_NONE {
-					_ = check_type_assignable_to(c, init_t, ann_t, file_id, decl.span)
+					eff_init_t := init_t
+					if vd.kind == .Const {
+						if bi, is_bi := decl.binding.(^ast.Binding_Ident); is_bi && bi != nil {
+							eff_init_t = _maybe_augment_expando_fn_init(c, file_id, vd, bi.name, decl.init, init_t, ann_t)
+						}
+					}
+					_ = check_type_assignable_to(c, eff_init_t, ann_t, file_id, decl.span)
 					var_t = ann_t
 				} else if is_const {
-					var_t = ct.get_regular_type(&c.store, init_t)
+					if _maybe_refine_never_fn_init(c, file_id, decl.init, init_t) {
+						var_t = init_t
+					} else {
+						var_t = ct.get_regular_type(&c.store, init_t)
+					}
 				} else {
+					_ = _maybe_refine_never_fn_init(c, file_id, decl.init, init_t)
+					if !c.opts.strict_null_checks && c.opts.no_implicit_any && !is_js &&
+						_pattern_has_array_pattern(decl.binding) && _tuple_has_nullish_widening(c, init_t) {
+						_emit_widening_tuple_destr_diags(c, file_id, decl.binding, decl.init, init_t)
+					}
 					var_t = widen_fresh_type(c, init_t)
 					if !c.opts.strict_null_checks {
 						var_t = _widen_non_strict_nullish_containers(c, var_t)
+					} else if init_t == ct.TYPE_UNDEFINED || init_t == ct.TYPE_NULL {
+						// Evolving `any` local (`let x = undefined; x = ...;`): allow subsequent
+						// assignments of any type while CFA tracks the evolved type at read sites.
+						if bi, is_bi := decl.binding.(^ast.Binding_Ident); is_bi && bi != nil {
+							ev_sym := _node_symbol(c, file_id, decl.id)
+							if ev_sym == binder.SYMBOL_ID_NONE {
+								ev_sym = _node_symbol(c, file_id, bi.id)
+							}
+							if ev_sym != binder.SYMBOL_ID_NONE && _is_symbol_mutated_in_file(c, file_id, binder.get_canonical_symbol(c.pb, ev_sym)) {
+								var_t = ct.TYPE_ANY
+							}
+						}
 					}
 				}
 			}
@@ -464,7 +629,7 @@ _check_variable_declaration :: proc(
 					init_is_fresh_lit = true
 				}
 			}
-			_bind_pattern_types(c, file_id, decl.binding, var_t, is_const, true, vd.kind == .Var, init_is_fresh_lit)
+			_bind_pattern_types(c, file_id, decl.binding, var_t, is_const, true, vd.kind == .Var, init_is_fresh_lit, decl.type_annotation != nil)
 			_cache_node_type(c, file_id, decl.id, var_t)
 		}
 	}
@@ -480,6 +645,7 @@ _bind_pattern_types :: proc(
 	report_errors: bool,
 	is_var_decl: bool = false,
 	allow_default_missing: bool = false,
+	has_type_ann: bool = false,
 ) {
 	if pat == nil {
 		return
@@ -503,8 +669,13 @@ _bind_pattern_types :: proc(
 		if p == nil {
 			return
 		}
-		def_t := check_expr(c, file_id, p.right)
 		nn_src, _ := ct.get_non_nullable_type(&c.store, src_type)
+		ctx_def := nn_src if (src_type != ct.TYPE_UNDEFINED && src_type != ct.TYPE_NONE && nn_src != ct.TYPE_NEVER) else ct.TYPE_NONE
+		def_t := check_expr(c, file_id, p.right, ctx_def)
+		if report_errors && has_type_ann && src_type != ct.TYPE_UNDEFINED && src_type != ct.TYPE_NONE &&
+			src_type != ct.TYPE_ANY && src_type != ct.TYPE_ERROR && nn_src != ct.TYPE_NEVER {
+			_ = check_type_assignable_to(c, def_t, nn_src, file_id, ast.expr_span(p.right))
+		}
 		eff_t := def_t
 		if src_type != ct.TYPE_UNDEFINED && nn_src != ct.TYPE_NEVER {
 			if src_type == ct.TYPE_ANY {
@@ -515,13 +686,13 @@ _bind_pattern_types :: proc(
 				eff_t, _ = ct.make_union2(&c.store, nn_src, widen_fresh_type(c, def_t))
 			}
 		}
-		_bind_pattern_types(c, file_id, p.left, eff_t, is_const, report_errors, is_var_decl)
+		_bind_pattern_types(c, file_id, p.left, eff_t, is_const, report_errors, is_var_decl, false, has_type_ann)
 
 	case ^ast.Object_Pattern:
 		if p == nil {
 			return
 		}
-		if report_errors && c.opts.strict_null_checks && ct.is_nullable_type(&c.store, src_type) {
+		if report_errors && c.opts.strict_null_checks && (ct.is_nullable_type(&c.store, src_type) || _type_contains_void(c, src_type)) {
 			emit_diag(c, file_id, p.span, diag.DIAG_T_POSSIBLY_NULLISH, "destructure_nullish", "non-nullish object", type_string(c, src_type))
 		}
 		eff_src, _ := ct.get_non_nullable_type(&c.store, src_type)
@@ -537,6 +708,9 @@ _bind_pattern_types :: proc(
 				if eff_src == ct.TYPE_ANY || eff_src == ct.TYPE_ERROR {
 					prop_t = eff_src
 				} else if pi, found := get_property_of_type(c, eff_src, key_atom); found {
+					if report_errors && ((.Private in pi.flags) || (.Protected in pi.flags)) {
+						_check_destructuring_prop_accessibility(c, file_id, prop.span, eff_src, pi, atom_str(c, key_atom))
+					}
 					prop_t = pi.type_id
 					if (.Optional in pi.flags) && c.opts.strict_null_checks {
 						prop_t, _ = ct.make_union2(&c.store, prop_t, ct.TYPE_UNDEFINED)
@@ -557,12 +731,12 @@ _bind_pattern_types :: proc(
 					prop_t = ct.TYPE_ERROR
 				}
 			}
-			_bind_pattern_types(c, file_id, prop.value, prop_t, is_const, report_errors, is_var_decl)
+			_bind_pattern_types(c, file_id, prop.value, prop_t, is_const, report_errors, is_var_decl, false, has_type_ann)
 		}
 
 		if p.rest != nil {
 			rest_t := _build_object_rest_type(c, eff_src, omitted_keys[:])
-			_bind_pattern_types(c, file_id, p.rest.argument, rest_t, is_const, report_errors, is_var_decl)
+			_bind_pattern_types(c, file_id, p.rest.argument, rest_t, is_const, report_errors, is_var_decl, false, has_type_ann)
 		}
 
 	case ^ast.Array_Pattern:
@@ -574,9 +748,9 @@ _bind_pattern_types :: proc(
 		}
 		eff_src, _ := ct.get_non_nullable_type(&c.store, src_type)
 		iter_elem, is_iter := get_iterable_element_type(c, eff_src)
-		if !is_iter && eff_src != ct.TYPE_ANY && eff_src != ct.TYPE_ERROR {
-			if report_errors {
-				emit_diag(c, file_id, p.span, diag.DIAG_T_NOT_ITERABLE, "destructure_not_iterable", "Iterable", type_string(c, eff_src))
+		if (!is_iter || eff_src == ct.TYPE_NEVER) && eff_src != ct.TYPE_ANY && eff_src != ct.TYPE_ERROR {
+			if report_errors && (src_type == ct.TYPE_NULL || src_type == ct.TYPE_UNDEFINED || !is_iter) {
+				emit_diag(c, file_id, p.span, diag.DIAG_T_NOT_ITERABLE, "destructure_not_iterable", "Iterable", type_string(c, src_type if eff_src == ct.TYPE_NEVER else eff_src))
 			}
 			iter_elem = ct.TYPE_ERROR
 		}
@@ -623,13 +797,13 @@ _bind_pattern_types :: proc(
 						el_t = union_el
 					}
 				}
-				_bind_pattern_types(c, file_id, el, el_t, is_const, report_errors, is_var_decl)
+				_bind_pattern_types(c, file_id, el, el_t, is_const, report_errors, is_var_decl, false, has_type_ann)
 			}
 		}
 
 		if p.rest != nil {
 			rest_t := _build_tuple_or_array_rest_type(c, eff_src, iter_elem, len(p.elements))
-			_bind_pattern_types(c, file_id, p.rest.argument, rest_t, is_const, report_errors, is_var_decl)
+			_bind_pattern_types(c, file_id, p.rest.argument, rest_t, is_const, report_errors, is_var_decl, false, has_type_ann)
 		}
 	}
 }
@@ -945,9 +1119,11 @@ _check_function_declaration :: proc(
 					}
 				}
 			}
+			param_init_t := ct.TYPE_NONE
 			if pt == ct.TYPE_NONE {
 				if p.initializer != nil {
-					pt = widen_fresh_type(c, check_expr(c, file_id, p.initializer))
+					param_init_t = check_expr(c, file_id, p.initializer)
+					pt = widen_fresh_type(c, param_init_t)
 				} else {
 					if fn.body != nil && c.opts.no_implicit_any {
 						emit_diag(c, file_id, p.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_param", "type annotation", "any")
@@ -955,18 +1131,28 @@ _check_function_declaration :: proc(
 					pt = ct.TYPE_ANY
 				}
 			} else if p.initializer != nil {
-				init_t := check_expr(c, file_id, p.initializer, pt)
-				_ = check_type_assignable_to(c, init_t, pt, file_id, ast.expr_span(p.initializer))
+				param_init_t = check_expr(c, file_id, p.initializer, pt)
+				_ = check_type_assignable_to(c, param_init_t, pt, file_id, ast.expr_span(p.initializer))
 			}
 			sym_id := _node_symbol(c, file_id, p.id)
 			sym_pt := pt
 			if (.Optional in p.flags) && p.initializer == nil && c.opts.strict_null_checks {
 				sym_pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+			} else if p.initializer != nil && c.opts.strict_null_checks && param_init_t != ct.TYPE_NONE &&
+				!_type_includes_undefined(c, param_init_t) {
+				sym_pt = _strip_undefined_from_type(c, sym_pt)
 			}
 			if sym_id != binder.SYMBOL_ID_NONE && int(sym_id) < len(c.symbol_types) {
 				c.symbol_types[sym_id] = sym_pt
 			} else {
-				_bind_pattern_types(c, file_id, p.pattern, sym_pt, false, false)
+				report_param_pat := fn.body != nil && !_is_declaration_file(c, file_id) && (p.type_annotation != nil || p.initializer != nil)
+				allow_def_missing := p.initializer != nil
+				pat_src_t := sym_pt
+				if p.type_annotation == nil && p.initializer != nil &&
+					(param_init_t == ct.TYPE_NULL || param_init_t == ct.TYPE_UNDEFINED) {
+					pat_src_t = param_init_t
+				}
+				_bind_pattern_types(c, file_id, p.pattern, pat_src_t, false, report_param_pat, false, allow_def_missing, p.type_annotation != nil)
 			}
 			_cache_node_type(c, file_id, p.id, sym_pt)
 		}
@@ -1169,7 +1355,15 @@ _check_return_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.Return_
 		return
 	}
 
-	arg_t := check_expr(c, file_id, s.argument, expected)
+	ctx_expected := expected
+	if c.in_async && !c.in_generator && expected != ct.TYPE_NONE && expected != ct.TYPE_ANY && expected != ct.TYPE_ERROR {
+		// In `async (): Promise<R>`, `return expr` has contextual type `R | PromiseLike<R>`
+		// so `return new Promise((resolve) => ...)` infers `T = R` cleanly.
+		if pl_t := _make_promise_like_type(c, expected); pl_t != ct.TYPE_NONE {
+			ctx_expected, _ = ct.make_union2(&c.store, expected, pl_t)
+		}
+	}
+	arg_t := check_expr(c, file_id, s.argument, ctx_expected)
 	if c.cur_inferred_returns != nil {
 		_, _ = append(c.cur_inferred_returns, arg_t)
 		return
@@ -1209,7 +1403,43 @@ _unwrap_generator_type_arg :: proc(
 		return ret_t
 	}
 	h := ct.store_header(&c.store, ret_t)
-	if h == nil || h.kind != .Object {
+	if h == nil {
+		return ret_t
+	}
+	if h.kind == .Union {
+		u := ct.store_union(&c.store, ret_t)
+		if u == nil || len(u.types) == 0 {
+			return ret_t
+		}
+		m_stack: [8]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		out_stack: [8]ct.Type_Id = ---
+		out, out_heap := _stack_or_heap_alloc(ct.Type_Id, out_stack[:], len(members), c.heap_alloc)
+		defer if out_heap {
+			delete(out, c.heap_alloc)
+		}
+		out_len := 0
+		any_unwrapped := false
+		for m in members {
+			um := _unwrap_generator_type_arg(c, m, arg_index, is_async, depth + 1)
+			if um != m {
+				any_unwrapped = true
+				if out_len < len(out) {
+					out[out_len] = um
+					out_len += 1
+				}
+			}
+		}
+		if any_unwrapped && out_len > 0 {
+			res, _ := ct.make_union(&c.store, out[:out_len])
+			return res
+		}
+		return ret_t
+	}
+	if h.kind != .Object {
 		return ret_t
 	}
 	obj := ct.store_object(&c.store, ret_t)
@@ -2506,6 +2736,9 @@ _check_object_index_signature_compat :: proc(
 check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_Node) {
 	if cls == nil {
 		return
+	}
+	if len(cls.decorators) > 0 && !_is_declaration_file(c, file_id) && (.Declare not_in cls.flags) {
+		_check_es_class_decorators(c, file_id, cls.decorators)
 	}
 	cls_sym := _node_symbol(c, file_id, cls.id)
 	inst_t := get_declared_type_of_symbol(c, cls_sym) if cls_sym != binder.SYMBOL_ID_NONE else ct.TYPE_ANY
@@ -3856,9 +4089,54 @@ get_iterable_element_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> (ct.Type_
 	if h == nil {
 		return ct.TYPE_NONE, false
 	}
-	if h.kind == .Type_Parameter || h.kind == .Substitution || h.kind == .Indexed_Access {
+	if h.kind == .Type_Parameter || h.kind == .Substitution || h.kind == .Indexed_Access ||
+		h.kind == .Conditional || h.kind == .Mapped {
+		if h.kind == .Mapped {
+			resolved := resolve_mapped_type(c, type_id)
+			if resolved != type_id {
+				return get_iterable_element_type(c, resolved)
+			}
+		}
 		if base := get_base_constraint_type(c, type_id); base != ct.TYPE_NONE && base != type_id {
+			if h.kind == .Type_Parameter && _is_array_or_tuple_constrained_type(c, base) {
+				// Preserve `T[number]` for generic array/tuple-constrained type parameters
+				// (`for (const x of options)` where `T extends [ZodTypeAny, ...ZodTypeAny[]]`).
+				return get_indexed_access_type(c, type_id, ct.TYPE_NUMBER), true
+			}
 			return get_iterable_element_type(c, base)
+		}
+		if h.kind == .Conditional {
+			if app := _get_conditional_apparent_constraint(c, type_id); app != ct.TYPE_NONE && app != type_id {
+				if el, ok := get_iterable_element_type(c, app); ok {
+					return el, true
+				}
+			}
+			if c.eval_depth < MAX_EVAL_DEPTH {
+				c.eval_depth += 1
+				defer c.eval_depth -= 1
+				tt := get_conditional_true_type(c, type_id)
+				ft := get_conditional_false_type(c, type_id)
+				parts: [2]ct.Type_Id
+				n := 0
+				ok_all := true
+				branches := [2]ct.Type_Id{tt, ft}
+				for br in branches {
+					if br == ct.TYPE_NONE || br == ct.TYPE_NEVER || br == ct.TYPE_SILENT_NEVER {
+						continue
+					}
+					if el, ok := get_iterable_element_type(c, br); ok {
+						parts[n] = el
+						n += 1
+					} else {
+						ok_all = false
+						break
+					}
+				}
+				if ok_all && n > 0 {
+					res, _ := ct.make_union(&c.store, parts[:n])
+					return res, true
+				}
+			}
 		}
 		return ct.TYPE_NONE, false
 	}
@@ -3969,7 +4247,7 @@ _check_import_declaration :: proc(c: ^Checker, file_id: binder.File_Id, imp: ^as
 		return
 	}
 	if imp.with_clause != nil {
-		_check_import_attributes_support(c, file_id, imp.with_clause.span)
+		_check_import_attributes_support(c, file_id, imp.with_clause)
 	}
 	spec := string(imp.source.value)
 	target_file, has_edge := binder.program_binder_get_module_edge(c.pb, file_id, spec)
@@ -4053,12 +4331,22 @@ _check_export_named_declaration :: proc(c: ^Checker, file_id: binder.File_Id, ex
 			continue
 		}
 		local_name := _module_export_name_str(sp_item.local)
+		// TS2661: Cannot export a built-in primitive keyword (`export { string }`, `export type { number }`).
+		if _is_builtin_type_keyword_name(local_name) {
+			emit_diag(c, file_id, sp_item.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "export_non_local_declaration", "local declaration", local_name)
+			continue
+		}
 		if atom, ok := lookup_pb_atom(c, local_name); ok {
 			sym := binder.resolve_name(c.pb, file_id, sp_item.id, atom, binder.SYMBOL_ALL_MASK)
 			if sym != binder.SYMBOL_ID_NONE {
+				canon_sym := binder.get_canonical_symbol(c.pb, sym)
+				if !_symbol_has_decl_in_file(c, canon_sym, file_id) {
+					emit_diag(c, file_id, sp_item.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "export_non_local_declaration", "local declaration", local_name)
+					continue
+				}
 				if local_name == "Object" && exp.export_kind != .Type && sp_item.export_kind != .Type &&
 					!_is_declaration_file(c, file_id) && _is_cjs_module_file(c, file_id) {
-					if sym_obj := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym)); sym_obj != nil && (.Class in sym_obj.flags) {
+					if sym_obj := binder.get_symbol(c.pb, canon_sym); sym_obj != nil && (.Class in sym_obj.flags) {
 						emit_diag(c, file_id, sp_item.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "exported_class_named_object_cjs", "non-Object class name", "Object")
 					}
 				}
@@ -4078,7 +4366,7 @@ _check_export_from_declaration :: proc(c: ^Checker, file_id: binder.File_Id, exp
 		return
 	}
 	if exp.with_clause != nil {
-		_check_import_attributes_support(c, file_id, exp.with_clause.span)
+		_check_import_attributes_support(c, file_id, exp.with_clause)
 	}
 	spec := string(exp.source.value)
 	target_file, has_edge := binder.program_binder_get_module_edge(c.pb, file_id, spec)
@@ -6322,21 +6610,44 @@ _check_import_equals_declaration :: proc(
 		emit_diag(c, file_id, s.span, diag.DIAG_T_NON_ERASABLE_SYNTAX, "erasable_syntax_only", "erasable syntax", "import =")
 	}
 
+	// TS2440: Check if `import X = ...` alias name is a reserved type keyword or conflicts with a local decl.
+	if s.name != nil {
+		if _is_builtin_type_keyword_name(s.name.name) {
+			emit_diag(c, file_id, s.name.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "import_alias_reserved_name", "identifier", s.name.name)
+		} else if alias_sym := _node_symbol(c, file_id, s.id); alias_sym != binder.SYMBOL_ID_NONE {
+			canon_alias := binder.get_canonical_symbol(c.pb, alias_sym)
+			if asym := binder.get_symbol(c.pb, canon_alias); asym != nil && binder.symbol_has_multiple_decls(asym) {
+				// Any non-alias value/type/namespace declaration merged with an `import =` alias conflicts (TS2440).
+				if (asym.flags & (binder.SYMBOL_VALUE_MASK | binder.SYMBOL_TYPE_MASK | {.Namespace_Module, .Value_Module})) != {} {
+					emit_diag(c, file_id, s.name.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "import_decl_conflicts_with_local", "unique name", s.name.name)
+				}
+			}
+		}
+	}
+
 	switch mr in s.module_reference {
 	case ^ast.Ts_External_Module_Reference:
 		if mr == nil {
 			return
+		}
+		if mr.expression != nil {
+			spec := string(mr.expression.value)
+			if target_file, has_edge := binder.program_binder_get_module_edge(c.pb, file_id, spec); has_edge {
+				// TS2306: `import foo = require("./script")` when target file is not an external module.
+				if tf := binder.get_file(c.pb, target_file); tf != nil &&
+					tf.module_symbol == binder.SYMBOL_ID_NONE && tf.export_assignment == binder.SYMBOL_ID_NONE {
+					emit_diag(c, file_id, mr.expression.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "file_is_not_a_module", "external module", spec)
+				}
+				if !_is_declaration_file(c, file_id) && !_node_in_ambient_module(c, file_id, s.id) && s.import_kind != .Type {
+					_check_node_cjs_importing_esm(c, file_id, s.span, target_file)
+				}
+			}
 		}
 		if !_is_declaration_file(c, file_id) && !_node_in_ambient_module(c, file_id, s.id) {
 			is_esm_target := (c.opts.module == .ES2015 || c.opts.module == .ES2020 || c.opts.module == .ES2022) ||
 				(c.opts.module == .ESNext && ((.Module in c.opts.present) || (.Target in c.opts.present)))
 			if is_esm_target && s.import_kind != .Type {
 				emit_diag(c, file_id, s.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "import_equals_in_esm", "ES import", "import = require")
-			} else if mr.expression != nil && s.import_kind != .Type {
-				spec := string(mr.expression.value)
-				if target_file, has_edge := binder.program_binder_get_module_edge(c.pb, file_id, spec); has_edge {
-					_check_node_cjs_importing_esm(c, file_id, s.span, target_file)
-				}
 			}
 		}
 
@@ -6344,7 +6655,21 @@ _check_import_equals_declaration :: proc(
 		if mr == nil {
 			return
 		}
-		_ = _resolve_import_equals_entity(c, file_id, mr, s.import_kind == .Type)
+		target := _resolve_import_equals_entity(c, file_id, mr, s.import_kind == .Type)
+		if target != binder.SYMBOL_ID_NONE {
+			resolved := target
+			if tsym := binder.get_symbol(c.pb, resolved); tsym != nil && (.Alias in tsym.flags) {
+				if r, ok := _resolve_alias(c, resolved); ok {
+					resolved = binder.get_canonical_symbol(c.pb, r)
+				}
+			}
+			// TS2503 / TS2702 / TS2437: Bare `import x = Y` MUST target a namespace/module (not a plain var/class/enum/interface).
+			if rsym := binder.get_symbol(c.pb, resolved); rsym != nil &&
+				(rsym.flags & {.Namespace_Module, .Value_Module}) == {} &&
+				!_is_shorthand_ambient_module(c, rsym) {
+				emit_diag(c, file_id, mr.span, diag.DIAG_T_CANNOT_FIND_NAMESPACE, "import_equals_not_namespace", "namespace", mr.name)
+			}
+		}
 
 	case ^ast.Ts_Qualified_Name:
 		if mr == nil {
@@ -6473,17 +6798,63 @@ _node_in_ambient_module :: proc "contextless" (c: ^Checker, file_id: binder.File
 }
 
 @(private = "file")
-_check_import_attributes_support :: proc(c: ^Checker, file_id: binder.File_Id, span: sp.Span) {
-	if _is_declaration_file(c, file_id) {
+_check_import_attributes_support :: proc(c: ^Checker, file_id: binder.File_Id, with_clause: ^ast.With_Clause) {
+	if with_clause == nil || _is_declaration_file(c, file_id) {
 		return
 	}
-	if c.opts.module == .ESNext || c.opts.module == .Preserve {
+	supported := c.opts.module == .ESNext || c.opts.module == .Preserve ||
+		(c.opts.module == .NodeNext && _file_is_esm_format(c, file_id))
+	if !supported {
+		emit_diag(c, file_id, with_clause.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "import_attributes_unsupported", "ESM with esnext/nodenext/preserve", "import attributes")
 		return
 	}
-	if c.opts.module == .NodeNext && _file_is_esm_format(c, file_id) {
+	// TS2322: Check `with { key: "val" }` attributes against global `interface ImportAttributes`.
+	if len(with_clause.with_entries) == 0 || c.diags == nil {
 		return
 	}
-	emit_diag(c, file_id, span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "import_attributes_unsupported", "ESM with esnext/nodenext/preserve", "import attributes")
+	ia_atom, has_ia := lookup_pb_atom(c, "ImportAttributes")
+	if !has_ia {
+		return
+	}
+	ia_sym, found_ia := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, ia_atom)
+	if !found_ia {
+		return
+	}
+	ia_type := get_declared_type_of_symbol(c, ia_sym)
+	if ia_type == ct.TYPE_NONE || ia_type == ct.TYPE_ERROR || ia_type == ct.TYPE_ANY {
+		return
+	}
+	ensure_object_members_resolved(c, ia_type)
+	ia_obj := ct.store_object(&c.store, ia_type)
+	if ia_obj == nil || len(ct.object_props(&c.store, ia_obj)) == 0 {
+		return
+	}
+	for attr in with_clause.with_entries {
+		if attr == nil || attr.value == nil {
+			continue
+		}
+		key_str := ""
+		switch k in attr.key {
+		case ^ast.Ident_Name:
+			if k != nil {
+				key_str = k.name
+			}
+		case ^ast.String_Literal:
+			if k != nil {
+				key_str = string(k.value)
+			}
+		}
+		if len(key_str) == 0 {
+			continue
+		}
+		prop, ok := ct.object_find_prop(&c.store, ia_obj, intern_str(c, key_str))
+		if !ok || prop == nil {
+			continue
+		}
+		val_str := string(attr.value.value)
+		val_t, _ := ct.make_string_literal(&c.store, intern_str(c, val_str), val_str)
+		_ = check_type_assignable_to(c, val_t, prop.type_id, file_id, attr.value.span)
+	}
 }
 
 // TS1479: Under `--module node16`, a CJS file cannot statically import an ESM file.
@@ -6829,11 +7200,11 @@ _check_intersection_base_accessor_compat :: proc(
 		if dp.decl.file != file_id && dp.decl.file != binder.FILE_ID_NONE {
 			continue
 		}
-		if !_prop_is_accessor(c, dp) {
-			continue
-		}
+		der_is_acc := _prop_is_accessor(c, dp)
+		der_is_method := .Method in dp.flags
 		hit_count := 0
 		has_concrete_prop := false
+		has_base_accessor := false
 		for m in members {
 			if ct.store_kind(&c.store, m) != .Object {
 				continue
@@ -6848,13 +7219,22 @@ _check_intersection_base_accessor_compat :: proc(
 				continue
 			}
 			hit_count += 1
-			if _prop_is_concrete_class_member(c, bp_ptr^) && !_prop_is_accessor(c, bp_ptr^) && (.Method not_in bp_ptr.flags) && (.Abstract not_in bp_ptr.flags) {
-				has_concrete_prop = true
+			if _prop_is_concrete_class_member(c, bp_ptr^) {
+				if _prop_is_accessor(c, bp_ptr^) {
+					has_base_accessor = true
+				} else if (.Method not_in bp_ptr.flags) && (.Abstract not_in bp_ptr.flags) {
+					has_concrete_prop = true
+				}
 			}
 		}
-		if has_concrete_prop || hit_count >= 2 {
+		if der_is_acc {
+			if has_concrete_prop || hit_count >= 2 {
+				err_span := _decl_span_or_fallback(c, dp.decl, file_id, fallback_span)
+				emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "accessor_overrides_property", "property", atom_str(c, dp.name))
+			}
+		} else if !der_is_method && (.Abstract not_in dp.flags) && has_base_accessor {
 			err_span := _decl_span_or_fallback(c, dp.decl, file_id, fallback_span)
-			emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "accessor_overrides_property", "property", atom_str(c, dp.name))
+			emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "property_overrides_accessor", "accessor", atom_str(c, dp.name))
 		}
 	}
 }
@@ -6983,6 +7363,505 @@ _scan_for_rhs_tdz :: proc(
 	case ^ast.Ts_Non_Null_Expr:
 		if e != nil {
 			_scan_for_rhs_tdz(c, file_id, e.expression, loop_syms)
+		}
+	}
+}
+
+// =============================================================================
+// Final Parity Helpers (Expando Functions, Default-Init Params, Async PromiseLike,
+// Destructuring Accessibility/Void/Widening, ES Class Decorators, Export/Iterable)
+// =============================================================================
+
+@(private = "file", require_results)
+_maybe_augment_expando_fn_init :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	vd: ^ast.Variable_Declaration,
+	var_name: string,
+	init_expr: ast.Expr,
+	init_t: ct.Type_Id,
+	ann_t: ct.Type_Id,
+) -> ct.Type_Id {
+	if init_expr == nil || init_t == ct.TYPE_NONE || init_t == ct.TYPE_ERROR || init_t == ct.TYPE_ANY {
+		return init_t
+	}
+	unw := ast.expr_without_parens(init_expr)
+	is_fn_lit := false
+	#partial switch _ in unw {
+	case ^ast.Arrow_Function_Expr, ^ast.Function_Node:
+		is_fn_lit = true
+	}
+	if !is_fn_lit {
+		return init_t
+	}
+	// Only trigger when `init_t` is a callable object and `ann_t` expects at least one property.
+	if ct.store_kind(&c.store, init_t) != .Object {
+		return init_t
+	}
+	init_obj := ct.store_object(&c.store, init_t)
+	if init_obj == nil || len(ct.object_call_sigs(&c.store, init_obj)) == 0 {
+		return init_t
+	}
+	if ct.store_kind(&c.store, ann_t) == .Object {
+		ensure_object_members_resolved(c, ann_t)
+		if aobj := ct.store_object(&c.store, ann_t); aobj != nil && len(ct.object_props(&c.store, aobj)) == 0 {
+			return init_t
+		}
+	}
+
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || vd.id == syntax.NODE_ID_NONE || int(vd.id) >= len(f.parents) {
+		return init_t
+	}
+	par_id := f.parents[vd.id]
+	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+		return init_t
+	}
+	sib_stmts: []ast.Stmt
+	#partial switch par in f.nodes[par_id] {
+	case ^ast.Block_Stmt:
+		if par != nil {
+			sib_stmts = par.body
+		}
+	case ^ast.Function_Body:
+		if par != nil {
+			sib_stmts = par.statements
+		}
+	case ^ast.Program:
+		if par != nil {
+			sib_stmts = par.body
+		}
+	case ^ast.Switch_Case:
+		if par != nil {
+			sib_stmts = par.consequent
+		}
+	}
+	if len(sib_stmts) < 2 {
+		return init_t
+	}
+	my_idx := -1
+	for st, idx in sib_stmts {
+		if ast.stmt_id(st) == vd.id {
+			my_idx = idx
+			break
+		}
+	}
+	if my_idx < 0 || my_idx + 1 >= len(sib_stmts) {
+		return init_t
+	}
+
+	expando_props: [dynamic; 16]ct.Prop_Info
+	for i in my_idx + 1 ..< len(sib_stmts) {
+		es, is_es := sib_stmts[i].(^ast.Expr_Stmt)
+		if !is_es || es == nil {
+			break
+		}
+		ae, is_ae := ast.expr_without_parens(es.expression).(^ast.Assignment_Expr)
+		if !is_ae || ae == nil || ae.op != .Assign {
+			break
+		}
+		prop_name := ""
+		obj_ir: ^ast.Ident_Ref
+		#partial switch lhs in ae.left {
+		case ^ast.Static_Member_Expr:
+			if lhs != nil && !lhs.optional {
+				if ir, ok := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); ok {
+					obj_ir = ir
+					prop_name = lhs.property.name
+				}
+			}
+		case ^ast.Computed_Member_Expr:
+			if lhs != nil && !lhs.optional {
+				if ir, ok := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); ok {
+					if sl, is_sl := ast.expr_without_parens(lhs.expression).(^ast.String_Literal); is_sl && sl != nil {
+						obj_ir = ir
+						prop_name = string(sl.value)
+					}
+				}
+			}
+		}
+		if obj_ir == nil || obj_ir.name != var_name || len(prop_name) == 0 {
+			break
+		}
+		prop_atom := intern_str(c, prop_name)
+		prop_ctx := ct.TYPE_NONE
+		if ap, found := get_property_of_type(c, ann_t, prop_atom); found {
+			prop_ctx = ap.type_id
+		}
+		save_diags := c.diags
+		c.diags = nil
+		rhs_t := check_expr(c, file_id, ae.right, prop_ctx)
+		c.diags = save_diags
+		if prop_ctx == ct.TYPE_NONE {
+			rhs_t = widen_fresh_type(c, rhs_t)
+		}
+		replaced := false
+		for &ep in expando_props {
+			if ep.name == prop_atom {
+				ep.type_id = rhs_t
+				replaced = true
+				break
+			}
+		}
+		if !replaced && len(expando_props) < cap(expando_props) {
+			append(&expando_props, ct.Prop_Info{
+				name    = prop_atom,
+				type_id = rhs_t,
+			})
+		}
+	}
+	if len(expando_props) == 0 {
+		return init_t
+	}
+	// Construct combined callable+expando-properties anonymous object for assignability check.
+	comb_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if err != nil {
+		return init_t
+	}
+	init_obj = ct.store_object(&c.store, init_t)
+	if init_obj == nil {
+		return init_t
+	}
+	mb := member_builder_push(c)
+	defer member_builder_pop(c, mb)
+	for sig_id in ct.object_call_sigs(&c.store, init_obj) {
+		member_builder_add_call_sig(c, mb, sig_id)
+	}
+	for sig_id in ct.object_construct_sigs(&c.store, init_obj) {
+		member_builder_add_construct_sig(c, mb, sig_id)
+	}
+	for p in ct.object_props(&c.store, init_obj) {
+		member_builder_add_prop(c, mb, p)
+	}
+	for ep in expando_props {
+		member_builder_add_prop(c, mb, ep)
+	}
+	member_builder_freeze(c, comb_id, mb)
+	return comb_id
+}
+
+@(private = "file")
+_maybe_refine_never_fn_init :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	init_expr: ast.Expr,
+	init_t: ct.Type_Id,
+) -> bool {
+	if init_expr == nil || ct.store_kind(&c.store, init_t) != .Object {
+		return false
+	}
+	body: ^ast.Function_Body
+	is_async := false
+	is_gen := false
+	has_ret_ann := false
+	#partial switch fn in ast.expr_without_parens(init_expr) {
+	case ^ast.Arrow_Function_Expr:
+		if fn == nil {
+			return false
+		}
+		has_ret_ann = fn.return_type != nil
+		is_async = .Async in fn.flags
+		body, _ = fn.body.(^ast.Function_Body)
+	case ^ast.Function_Node:
+		if fn == nil {
+			return false
+		}
+		has_ret_ann = fn.return_type != nil
+		is_async = .Async in fn.flags
+		is_gen = .Generator in fn.flags
+		body = fn.body
+	case:
+		return false
+	}
+	if has_ret_ann || is_gen || body == nil || len(body.statements) == 0 {
+		return false
+	}
+	if _stmts_have_any_return(body.statements) {
+		return false
+	}
+	if !stmt_list_terminates_with_flow(c, file_id, body.statements) {
+		return false
+	}
+	obj := ct.store_object(&c.store, init_t)
+	if obj == nil {
+		return false
+	}
+	sigs := ct.object_call_sigs(&c.store, obj)
+	if len(sigs) != 1 {
+		return false
+	}
+	if sig := ct.store_signature(&c.store, sigs[0]); sig != nil {
+		never_ret := make_promise_type(c, ct.TYPE_NEVER) if is_async else ct.TYPE_NEVER
+		if sig.return_type == ct.TYPE_VOID || (is_async && unwrap_awaited_type(c, sig.return_type) == ct.TYPE_VOID) {
+			sig.return_type = never_ret
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_arr_elem_is_nullish_lit :: proc(arr: ^ast.Array_Expr, idx: int) -> bool {
+	if arr == nil || idx < 0 || idx >= len(arr.elements) {
+		return false
+	}
+	ae, ok := ast.array_elem_as_expr(arr.elements[idx])
+	if !ok || ae == nil {
+		return false
+	}
+	#partial switch e in ast.expr_without_parens(ae) {
+	case ^ast.Null_Literal:
+		return true
+	case ^ast.Ident_Ref:
+		return e != nil && e.name == "undefined"
+	}
+	return false
+}
+
+@(private = "file")
+_emit_widening_tuple_destr_diags :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	pat: ast.Binding_Pattern,
+	init_expr: ast.Expr,
+	init_t: ct.Type_Id,
+) {
+	if c.diags == nil || pat == nil {
+		return
+	}
+	ap, is_ap := pat.(^ast.Array_Pattern)
+	if !is_ap || ap == nil {
+		return
+	}
+	tup := ct.store_tuple(&c.store, init_t)
+	if tup == nil {
+		return
+	}
+	arr, _ := ast.expr_without_parens(init_expr).(^ast.Array_Expr)
+	for raw_el, idx in ap.elements {
+		el_pat, is_pat := raw_el.(ast.Binding_Pattern)
+		if !is_pat || el_pat == nil || idx >= len(tup.elem_types) {
+			continue
+		}
+		el_t := tup.elem_types[idx]
+		if el_t == ct.TYPE_NULL || el_t == ct.TYPE_UNDEFINED || (el_t == ct.TYPE_ANY && _arr_elem_is_nullish_lit(arr, idx)) {
+			name := ""
+			if bi, is_bi := el_pat.(^ast.Binding_Ident); is_bi && bi != nil {
+				name = bi.name
+			}
+			emit_diag(c, file_id, ast.pattern_span(el_pat), diag.DIAG_T_IMPLICIT_ANY, "implicit_any_binding", "type annotation", name)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_type_contains_void :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if t == ct.TYPE_VOID {
+		return true
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		if u := ct.store_union(&c.store, t); u != nil {
+			for m in u.types {
+				if m == ct.TYPE_VOID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_check_destructuring_prop_accessibility :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	span: sp.Span,
+	obj_t: ct.Type_Id,
+	prop: ct.Prop_Info,
+	prop_str: string,
+) {
+	if c.diags == nil {
+		return
+	}
+	decl_class := binder.SYMBOL_ID_NONE
+	if prop.symbol != binder.SYMBOL_ID_NONE {
+		if ps := binder.get_symbol(c.pb, prop.symbol); ps != nil {
+			decl_class = binder.get_canonical_symbol(c.pb, ps.parent)
+		}
+	}
+	if decl_class == binder.SYMBOL_ID_NONE {
+		if h := ct.store_header(&c.store, obj_t); h != nil && h.symbol != binder.SYMBOL_ID_NONE {
+			decl_class = binder.get_canonical_symbol(c.pb, h.symbol)
+		}
+	}
+	if decl_class == binder.SYMBOL_ID_NONE {
+		return
+	}
+	if .Private in prop.flags {
+		if c.cur_class_sym == binder.SYMBOL_ID_NONE || binder.get_canonical_symbol(c.pb, c.cur_class_sym) != decl_class {
+			emit_diag(c, file_id, span, diag.DIAG_T_ACCESSIBILITY, "private_member_access", "accessible member", prop_str)
+		}
+		return
+	}
+	if .Protected in prop.flags {
+		if c.cur_class_sym == binder.SYMBOL_ID_NONE || !_is_class_derived_from(c, binder.get_canonical_symbol(c.pb, c.cur_class_sym), decl_class) {
+			emit_diag(c, file_id, span, diag.DIAG_T_ACCESSIBILITY, "protected_member_access", "accessible member", prop_str)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_type_includes_undefined :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if t == ct.TYPE_UNDEFINED || t == ct.TYPE_VOID || t == ct.TYPE_ANY || t == ct.TYPE_UNKNOWN {
+		return true
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		if u := ct.store_union(&c.store, t); u != nil {
+			for m in u.types {
+				if m == ct.TYPE_UNDEFINED || m == ct.TYPE_VOID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_strip_undefined_from_type :: proc(c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
+	if t == ct.TYPE_UNDEFINED {
+		return ct.TYPE_UNDEFINED
+	}
+	if ct.store_kind(&c.store, t) != .Union {
+		return t
+	}
+	u := ct.store_union(&c.store, t)
+	if u == nil || len(u.types) == 0 {
+		return t
+	}
+	has_undef := false
+	for m in u.types {
+		if m == ct.TYPE_UNDEFINED {
+			has_undef = true
+			break
+		}
+	}
+	if !has_undef {
+		return t
+	}
+	kept_stack: [16]ct.Type_Id = ---
+	kept, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(u.types), c.heap_alloc)
+	defer if kept_heap {
+		delete(kept, c.heap_alloc)
+	}
+	n := 0
+	for m in u.types {
+		if m != ct.TYPE_UNDEFINED && n < len(kept) {
+			kept[n] = m
+			n += 1
+		}
+	}
+	if n == 0 {
+		return t
+	}
+	res, _ := ct.make_union(&c.store, kept[:n])
+	return res
+}
+
+@(private = "file", require_results)
+_make_promise_like_type :: proc(c: ^Checker, elem_t: ct.Type_Id) -> ct.Type_Id {
+	_ensure_globals_cached(c)
+	if c.global_promise_like_sym == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE
+	}
+	pl_decl := get_declared_type_of_symbol(c, c.global_promise_like_sym)
+	if pl_decl == ct.TYPE_NONE || pl_decl == ct.TYPE_ERROR {
+		return ct.TYPE_NONE
+	}
+	args := [1]ct.Type_Id{elem_t}
+	ref, _ := ct.make_type_reference(&c.store, pl_decl, args[:])
+	return ref
+}
+
+@(private = "file", require_results)
+_is_array_or_tuple_constrained_type :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if ct.store_kind(&c.store, t) == .Tuple {
+		return true
+	}
+	if _, _, is_arr := get_array_element_type(c, t); is_arr {
+		return true
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		if u := ct.store_union(&c.store, t); u != nil && len(u.types) > 0 {
+			for m in u.types {
+				if !_is_array_or_tuple_constrained_type(c, m) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_builtin_type_keyword_name :: proc "contextless" (name: string) -> bool {
+	switch name {
+	case "string", "number", "boolean", "symbol", "bigint", "void", "never", "unknown", "any", "object", "undefined", "null":
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_symbol_has_decl_in_file :: proc(c: ^Checker, sym_id: binder.Symbol_Id, file_id: binder.File_Id) -> bool {
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil {
+		return false
+	}
+	it := binder.symbol_decl_iter(c.pb, sym)
+	for ref in binder.symbol_decl_next(&it) {
+		if ref.file == file_id {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_check_es_class_decorators :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	decorators: []^ast.Decorator,
+) {
+	for dec in decorators {
+		if dec == nil || dec.expression == nil {
+			continue
+		}
+		dec_t := check_expr(c, file_id, dec.expression)
+		if dec_t == ct.TYPE_NONE || dec_t == ct.TYPE_ANY || dec_t == ct.TYPE_ERROR {
+			continue
+		}
+		sbuf: _Sig_Buf
+		defer _sig_buf_destroy(&sbuf)
+		_collect_signatures_buf(c, dec_t, false, &sbuf)
+		sigs := _sig_buf_slice(&sbuf)
+		if len(sigs) == 0 {
+			continue
+		}
+		// Stage-3 ES class decorators receive 2 arguments: `(value, context)`.
+		// Reject decorators whose every signature requires > 2 arguments (TS1238).
+		any_accepts_two := false
+		for sid in sigs {
+			if sp := ct.store_signature(&c.store, sid); sp != nil {
+				if sp.min_arg_count <= 2 {
+					any_accepts_two = true
+					break
+				}
+			}
+		}
+		if !any_accepts_two {
+			emit_diag(c, file_id, dec.span, diag.DIAG_T_ARG_COUNT_MISMATCH, "decorator_arg_count", "at most 2 parameters", "3+ required parameters")
 		}
 	}
 }

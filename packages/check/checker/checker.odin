@@ -15,9 +15,8 @@ import program "mimir_check:program"
 import tsconfig "mimir_check:tsconfig"
 import ct "mimir_check:types"
 
-MAX_INSTANTIATION_DEPTH    :: 50
 MAX_EVAL_DEPTH             :: 64
-INSTANTIATION_COUNT_BUDGET :: 5_000_000
+INSTANTIATION_COUNT_BUDGET :: 500_000
 
 Resolution_Kind :: enum u8 {
 	Symbol_Value        = 0,
@@ -973,14 +972,237 @@ _check_file_raw :: proc(c: ^Checker, file_id: binder.File_Id) {
 	}
 
 	for stmt in f.program.body {
+		if c.oom {
+			break
+		}
 		c.instantiation_count = 0
+		c.mapped_eval_depth = 0
 		c.complexity_limit_emitted = false
 		check_stmt(c, file_id, stmt)
 	}
 
-	if (.Has_Top_Level_Await in f.program.flags) && !_is_declaration_file(c, file_id) && _is_cjs_module_file(c, file_id) {
-		emit_diag(c, file_id, f.program.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "top_level_await_in_cjs", "ESM module", "top-level await")
+	if !_is_declaration_file(c, file_id) && _is_cjs_module_file(c, file_id) {
+		if (.Has_Top_Level_Await in f.program.flags) || _stmts_have_top_level_await(f.program.body) {
+			emit_diag(c, file_id, f.program.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "top_level_await_in_cjs", "ESM module", "top-level await")
+		}
 	}
+}
+
+@(private = "file", require_results)
+_stmts_have_top_level_await :: proc(stmts: []ast.Stmt) -> bool {
+	for s in stmts {
+		if _stmt_has_top_level_await(s) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_stmt_has_top_level_await :: proc(stmt: ast.Stmt) -> bool {
+	if stmt == nil {
+		return false
+	}
+	#partial switch s in stmt {
+	case ^ast.Expr_Stmt:
+		return s != nil && _expr_has_top_level_await(s.expression)
+	case ^ast.Variable_Declaration:
+		if s == nil {
+			return false
+		}
+		if s.kind == .Await_Using {
+			return true
+		}
+		for &d in s.declarations {
+			if _expr_has_top_level_await(d.init) {
+				return true
+			}
+		}
+	case ^ast.Block_Stmt:
+		return s != nil && _stmts_have_top_level_await(s.body)
+	case ^ast.If_Stmt:
+		return s != nil && (_expr_has_top_level_await(s.test) || _stmt_has_top_level_await(s.consequent) || _stmt_has_top_level_await(s.alternate))
+	case ^ast.While_Stmt:
+		return s != nil && (_expr_has_top_level_await(s.test) || _stmt_has_top_level_await(s.body))
+	case ^ast.Do_While_Stmt:
+		return s != nil && (_stmt_has_top_level_await(s.body) || _expr_has_top_level_await(s.test))
+	case ^ast.For_Stmt:
+		if s == nil {
+			return false
+		}
+		switch init in s.init {
+		case ^ast.Variable_Declaration:
+			if _stmt_has_top_level_await(init) {
+				return true
+			}
+		case ast.Expr:
+			if _expr_has_top_level_await(init) {
+				return true
+			}
+		}
+		return _expr_has_top_level_await(s.test) || _expr_has_top_level_await(s.update) || _stmt_has_top_level_await(s.body)
+	case ^ast.For_In_Stmt:
+		return s != nil && (_expr_has_top_level_await(s.right) || _stmt_has_top_level_await(s.body))
+	case ^ast.For_Of_Stmt:
+		return s != nil && (s.await || _expr_has_top_level_await(s.right) || _stmt_has_top_level_await(s.body))
+	case ^ast.Switch_Stmt:
+		if s == nil {
+			return false
+		}
+		if _expr_has_top_level_await(s.discriminant) {
+			return true
+		}
+		for cs in s.cases {
+			if cs != nil && (_expr_has_top_level_await(cs.test) || _stmts_have_top_level_await(cs.consequent)) {
+				return true
+			}
+		}
+	case ^ast.Try_Stmt:
+		if s == nil {
+			return false
+		}
+		if s.block != nil && _stmts_have_top_level_await(s.block.body) {
+			return true
+		}
+		if s.handler != nil && s.handler.body != nil && _stmts_have_top_level_await(s.handler.body.body) {
+			return true
+		}
+		if s.finalizer != nil && _stmts_have_top_level_await(s.finalizer.body) {
+			return true
+		}
+	case ^ast.Throw_Stmt:
+		return s != nil && _expr_has_top_level_await(s.argument)
+	case ^ast.Labeled_Stmt:
+		return s != nil && _stmt_has_top_level_await(s.body)
+	case ^ast.Export_Declaration:
+		return s != nil && s.declaration != nil && _stmt_has_top_level_await(ast.decl_to_stmt(s.declaration))
+	case ^ast.Export_Default_Declaration:
+		if s != nil {
+			if e, is_e := s.declaration.(ast.Expr); is_e {
+				return _expr_has_top_level_await(e)
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_has_top_level_await :: proc(expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch e in expr {
+	case ^ast.Await_Expr:
+		return true
+	case ^ast.Paren_Expr:
+		return e != nil && _expr_has_top_level_await(e.expression)
+	case ^ast.Unary_Expr:
+		return e != nil && _expr_has_top_level_await(e.argument)
+	case ^ast.Binary_Expr:
+		return e != nil && (_expr_has_top_level_await(e.left) || _expr_has_top_level_await(e.right))
+	case ^ast.Logical_Expr:
+		return e != nil && (_expr_has_top_level_await(e.left) || _expr_has_top_level_await(e.right))
+	case ^ast.Conditional_Expr:
+		return e != nil && (_expr_has_top_level_await(e.test) || _expr_has_top_level_await(e.consequent) || _expr_has_top_level_await(e.alternate))
+	case ^ast.Assignment_Expr:
+		return e != nil && _expr_has_top_level_await(e.right)
+	case ^ast.Sequence_Expr:
+		if e != nil {
+			for sub in e.expressions {
+				if _expr_has_top_level_await(sub) {
+					return true
+				}
+			}
+		}
+	case ^ast.Call_Expr:
+		if e != nil {
+			if _expr_has_top_level_await(e.callee) {
+				return true
+			}
+			for arg in e.arguments {
+				if ae, ok := ast.argument_as_expr(arg); ok && _expr_has_top_level_await(ae) {
+					return true
+				}
+				if sp_el, is_sp := arg.(^ast.Spread_Element); is_sp && sp_el != nil && _expr_has_top_level_await(sp_el.argument) {
+					return true
+				}
+			}
+		}
+	case ^ast.New_Expr:
+		if e != nil {
+			if _expr_has_top_level_await(e.callee) {
+				return true
+			}
+			for arg in e.arguments {
+				if ae, ok := ast.argument_as_expr(arg); ok && _expr_has_top_level_await(ae) {
+					return true
+				}
+			}
+		}
+	case ^ast.Static_Member_Expr:
+		return e != nil && _expr_has_top_level_await(e.object)
+	case ^ast.Computed_Member_Expr:
+		return e != nil && (_expr_has_top_level_await(e.object) || _expr_has_top_level_await(e.expression))
+	case ^ast.Array_Expr:
+		if e != nil {
+			for el in e.elements {
+				if ae, ok := ast.array_elem_as_expr(el); ok {
+					if _expr_has_top_level_await(ae) {
+						return true
+					}
+				} else if sp_el, is_sp := el.(^ast.Spread_Element); is_sp && sp_el != nil && _expr_has_top_level_await(sp_el.argument) {
+					return true
+				}
+			}
+		}
+	case ^ast.Object_Expr:
+		if e != nil {
+			for prop in e.properties {
+				#partial switch p in prop {
+				case ^ast.Object_Property:
+					if p != nil && _expr_has_top_level_await(p.value) {
+						return true
+					}
+				case ^ast.Spread_Element:
+					if p != nil && _expr_has_top_level_await(p.argument) {
+						return true
+					}
+				}
+			}
+		}
+	case ^ast.Template_Literal:
+		if e != nil {
+			for sub in e.expressions {
+				if _expr_has_top_level_await(sub) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_As_Expr:
+		return e != nil && _expr_has_top_level_await(e.expression)
+	case ^ast.Ts_Satisfies_Expr:
+		return e != nil && _expr_has_top_level_await(e.expression)
+	case ^ast.Ts_Type_Assertion:
+		return e != nil && _expr_has_top_level_await(e.expression)
+	case ^ast.Ts_Non_Null_Expr:
+		return e != nil && _expr_has_top_level_await(e.expression)
+	case ^ast.Chain_Expr:
+		if e != nil {
+			switch ce in e.expression {
+			case ^ast.Static_Member_Expr:
+				return _expr_has_top_level_await(ce)
+			case ^ast.Computed_Member_Expr:
+				return _expr_has_top_level_await(ce)
+			case ^ast.Private_Field_Expr:
+				return ce != nil && _expr_has_top_level_await(ce.object)
+			case ^ast.Call_Expr:
+				return _expr_has_top_level_await(ce)
+			case ^ast.Ts_Non_Null_Expr:
+				return _expr_has_top_level_await(ce)
+			}
+		}
+	}
+	return false
 }
 
 // Type-check all top-level statements in a single file of `c.prog`.

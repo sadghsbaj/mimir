@@ -25,6 +25,17 @@ _resolve_alias :: #force_inline proc(c: ^Checker, sym_id: binder.Symbol_Id) -> (
 	return binder.resolve_alias(c.pb, sym_id, allow_synth)
 }
 
+@(private = "file", require_results)
+_can_cache_symbol_result :: #force_inline proc "contextless" (c: ^Checker, hits_before: u32, result: ct.Type_Id) -> bool {
+	if c.oom || c.instantiation_count > INSTANTIATION_COUNT_BUDGET {
+		return false
+	}
+	if c.instantiation_limit_hits != hits_before && (result == ct.TYPE_ERROR || result == ct.TYPE_ANY) {
+		return false
+	}
+	return true
+}
+
 // class constructors, enum objects, namespaces, modules, aliases).
 @(require_results)
 get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_Id {
@@ -45,16 +56,22 @@ get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_
 		return ct.TYPE_ERROR
 	}
 
+	hits_before := c.instantiation_limit_hits
+
 	// Follow import / export / `import x = ...` aliases transparently.
 	if .Alias in sym.flags && binder.symbol_alias_kind(c.pb, sym) != .None {
 		if target_sym, ok := _resolve_alias(c, sym_id); ok && target_sym != sym_id {
 			t := get_type_of_symbol(c, target_sym)
-			c.symbol_types[sym_id] = t
+			if _can_cache_symbol_result(c, hits_before, t) {
+				c.symbol_types[sym_id] = t
+			}
 			return t
 		}
 		if target_sym, ok := _resolve_wildcard_ambient_alias(c, sym); ok && target_sym != sym_id {
 			t := get_type_of_symbol(c, target_sym)
-			c.symbol_types[sym_id] = t
+			if _can_cache_symbol_result(c, hits_before, t) {
+				c.symbol_types[sym_id] = t
+			}
 			return t
 		}
 		if _alias_targets_shorthand_ambient_module(c, sym) {
@@ -98,7 +115,9 @@ get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_
 	if result == ct.TYPE_NONE {
 		result = ct.TYPE_ANY
 	}
-	c.symbol_types[sym_id] = result
+	if _can_cache_symbol_result(c, hits_before, result) {
+		c.symbol_types[sym_id] = result
+	}
 	return result
 }
 
@@ -123,15 +142,21 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 		return ct.TYPE_ERROR
 	}
 
+	hits_before := c.instantiation_limit_hits
+
 	if .Alias in sym.flags && binder.symbol_alias_kind(c.pb, sym) != .None {
 		if target_sym, ok := _resolve_alias(c, sym_id); ok && target_sym != sym_id {
 			t := get_declared_type_of_symbol(c, target_sym)
-			c.declared_types[sym_id] = t
+			if _can_cache_symbol_result(c, hits_before, t) {
+				c.declared_types[sym_id] = t
+			}
 			return t
 		}
 		if target_sym, ok := _resolve_wildcard_ambient_alias(c, sym); ok && target_sym != sym_id {
 			t := get_declared_type_of_symbol(c, target_sym)
-			c.declared_types[sym_id] = t
+			if _can_cache_symbol_result(c, hits_before, t) {
+				c.declared_types[sym_id] = t
+			}
 			return t
 		}
 		if _alias_targets_shorthand_ambient_module(c, sym) {
@@ -175,7 +200,7 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 	if result == ct.TYPE_NONE {
 		result = ct.TYPE_ERROR
 	}
-	if result != ct.TYPE_ERROR || c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+	if _can_cache_symbol_result(c, hits_before, result) {
 		c.declared_types[sym_id] = result
 	}
 
@@ -497,7 +522,11 @@ _resolve_function_init_variable_type :: proc(
 			switch b in fn.body {
 			case ^ast.Function_Body:
 				body_block = b
-				inferred = _infer_function_body_return_type(c, file_id, b, is_async, false)
+				widened_tuple := false
+				inferred = _infer_function_body_return_type(c, file_id, b, is_async, false, ct.TYPE_NONE, &widened_tuple, true)
+				if widened_tuple && c.opts.no_implicit_any && !c.opts.strict_null_checks && !_is_js_file_id(c, file_id) && c.diags != nil {
+					emit_diag(c, file_id, fn.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_return", "type annotation", "")
+				}
 			case ast.Expr:
 				body_expr = b
 				save_diags := c.diags
@@ -694,7 +723,7 @@ _finish_function_node_signature_inference :: proc(
 		is_async := .Async in fn.flags
 		is_gen := .Generator in fn.flags
 		widened_tuple := false
-		inferred := _infer_function_body_return_type(c, file_id, fn.body, is_async, is_gen, ct.TYPE_NONE, &widened_tuple)
+		inferred := _infer_function_body_return_type(c, file_id, fn.body, is_async, is_gen, ct.TYPE_NONE, &widened_tuple, fn.kind == .Expression)
 		if widened_tuple && c.opts.no_implicit_any && !c.opts.strict_null_checks && !_is_js_file_id(c, file_id) && c.diags != nil {
 			fn_name := fn.name.name if fn.name != nil else ""
 			emit_diag(c, file_id, fn.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_return", "type annotation", fn_name)
@@ -744,6 +773,7 @@ _infer_function_body_return_type :: proc(
 	is_gen: bool,
 	contextual_ret: ct.Type_Id = ct.TYPE_NONE,
 	out_widened_tuple: ^bool = nil,
+	is_fn_expr_or_arrow: bool = false,
 ) -> ct.Type_Id {
 	if body == nil {
 		return make_promise_type(c, ct.TYPE_VOID) if is_async else ct.TYPE_VOID
@@ -778,6 +808,10 @@ _infer_function_body_return_type :: proc(
 			out_widened_tuple^ = true
 		}
 		raw_ret = widen_fresh_type(c, u)
+	} else if is_fn_expr_or_arrow && !is_gen && stmt_list_terminates_with_flow(c, file_id, body.statements) {
+		// TypeScript infers `never` (not `void`) for arrow functions and function expressions
+		// with zero return statements whose body end is unreachable (e.g. `() => { throw err; }`).
+		raw_ret = ct.TYPE_NEVER
 	}
 	if is_async {
 		return make_promise_type(c, unwrap_awaited_type(c, raw_ret))
@@ -1210,7 +1244,14 @@ _drain_pending_constraint_checks :: proc(c: ^Checker) {
 	if c.diags == nil {
 		return
 	}
+	MAX_CONSTRAINT_DRAIN_ROUNDS :: 256
+	rounds := 0
 	for len(c.pending_constraint_checks) > 0 {
+		rounds += 1
+		if rounds > MAX_CONSTRAINT_DRAIN_ROUNDS {
+			clear(&c.pending_constraint_checks)
+			return
+		}
 		batch, err := make([]Pending_Constraint_Check, len(c.pending_constraint_checks), c.heap_alloc)
 		if err != nil {
 			clear(&c.pending_constraint_checks)
@@ -2533,7 +2574,9 @@ _populate_class_instance_members :: proc(
 						is_readonly = .Readonly in el.flags,
 					})
 				} else if c.opts.no_implicit_any && !is_js && (is_ambient_cls || (.Declare in el.flags) || (.Abstract in el.flags) || !has_ctor_body) {
-					emit_diag(c, file_id, el.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_member", "type annotation", atom_str(c, key_atom))
+					if !((is_ambient_cls || (.Declare in el.flags)) && el.accessibility == .Private) {
+						emit_diag(c, file_id, el.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_member", "type annotation", atom_str(c, key_atom))
+					}
 				}
 			}
 			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
@@ -2571,7 +2614,9 @@ _populate_class_instance_members :: proc(
 						is_readonly = false,
 					})
 				} else if c.opts.no_implicit_any && !is_js && (is_ambient_cls || (.Declare in el.flags) || (.Abstract in el.flags) || !has_ctor_body) {
-					emit_diag(c, file_id, el.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_member", "type annotation", atom_str(c, key_atom))
+					if !((is_ambient_cls || (.Declare in el.flags)) && el.accessibility == .Private) {
+						emit_diag(c, file_id, el.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_member", "type annotation", atom_str(c, key_atom))
+					}
 				}
 			}
 			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
@@ -4642,7 +4687,7 @@ unwrap_awaited_type :: proc(c: ^Checker, type_id: ct.Type_Id, depth: int = 0) ->
 
 // Resolve the apparent base constraint of a deferred `.Conditional` type for property/index
 // lookup, following TS/tsgo's `getApparentType` / `getConstraintOfConditionalType` rules.
-@(private = "file", require_results)
+@(private = "package", require_results)
 _get_conditional_apparent_constraint :: proc(c: ^Checker, type_id: ct.Type_Id) -> ct.Type_Id {
 	if type_id == ct.TYPE_NONE || c.eval_depth >= MAX_EVAL_DEPTH {
 		return ct.TYPE_NONE
@@ -4780,6 +4825,7 @@ get_instantiated_property_of_ref :: proc(
 	}
 	raw_prop := raw_ptr^
 
+	hits_before := c.instantiation_limit_hits
 	mapper := _get_or_create_ref_mapper(c, ref_id, target)
 	inst_prop := raw_prop
 	if mapper != ct.MAPPER_ID_NONE {
@@ -4788,7 +4834,10 @@ get_instantiated_property_of_ref :: proc(
 			inst_prop.write_type_id = instantiate_type(c, raw_prop.write_type_id, mapper)
 		}
 	}
-	_ = ct.object_add_prop(&c.store, ref_id, inst_prop)
+	if _can_cache_symbol_result(c, hits_before, inst_prop.type_id) &&
+		(inst_prop.write_type_id == ct.TYPE_NONE || _can_cache_symbol_result(c, hits_before, inst_prop.write_type_id)) {
+		_ = ct.object_add_prop(&c.store, ref_id, inst_prop)
+	}
 	return inst_prop, true
 }
 
@@ -4882,6 +4931,88 @@ get_property_of_type :: proc(
 	type_id: ct.Type_Id,
 	prop_name: str.Atom,
 ) -> (ct.Prop_Info, bool) {
+	return _get_property_of_type_with_receiver(c, type_id, prop_name, type_id)
+}
+
+@(private = "file", require_results)
+_get_instantiated_property_of_ref_with_receiver :: proc(
+	c: ^Checker,
+	ref_id: ct.Type_Id,
+	prop_name: str.Atom,
+	receiver_t: ct.Type_Id,
+) -> (ct.Prop_Info, bool) {
+	if receiver_t == ref_id {
+		return get_instantiated_property_of_ref(c, ref_id, prop_name)
+	}
+	obj := ct.store_object(&c.store, ref_id)
+	if obj == nil || obj.target == ct.TYPE_NONE {
+		return get_instantiated_property_of_ref(c, ref_id, prop_name)
+	}
+	target := obj.target
+	if !_object_has_polymorphic_this(c, target) {
+		return get_instantiated_property_of_ref(c, ref_id, prop_name)
+	}
+	ensure_object_members_resolved(c, target)
+	obj = ct.store_object(&c.store, ref_id)
+	tobj := ct.store_object(&c.store, target)
+	if obj == nil || tobj == nil {
+		return {}, false
+	}
+	raw_ptr, found := ct.object_find_prop(&c.store, tobj, prop_name)
+	if !found {
+		return {}, false
+	}
+	raw_prop := raw_ptr^
+	this_tps: [dynamic; 32]ct.Type_Id
+	_collect_hierarchy_this_types_wide(c, target, &this_tps)
+	t_tparams := ct.object_type_params(&c.store, tobj)
+	o_targs := ct.object_type_args(&c.store, obj)
+	n_tp := min(len(t_tparams), len(o_targs))
+	total := n_tp + len(this_tps)
+	if total == 0 {
+		return raw_prop, true
+	}
+	tp_stack: [32]ct.Type_Id = ---
+	args_stack: [32]ct.Type_Id = ---
+	tp_copy, tp_heap := _stack_or_heap_alloc(ct.Type_Id, tp_stack[:], total, c.heap_alloc)
+	args_copy, args_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], total, c.heap_alloc)
+	defer {
+		if tp_heap {
+			delete(tp_copy, c.heap_alloc)
+		}
+		if args_heap {
+			delete(args_copy, c.heap_alloc)
+		}
+	}
+	if len(tp_copy) != total || len(args_copy) != total {
+		return get_instantiated_property_of_ref(c, ref_id, prop_name)
+	}
+	for i in 0 ..< n_tp {
+		tp_copy[i] = t_tparams[i]
+		args_copy[i] = o_targs[i]
+	}
+	for i in 0 ..< len(this_tps) {
+		tp_copy[n_tp + i] = this_tps[i]
+		args_copy[n_tp + i] = receiver_t
+	}
+	mapper, _ := ct.make_array_mapper(&c.store, tp_copy, args_copy)
+	inst_prop := raw_prop
+	if mapper != ct.MAPPER_ID_NONE {
+		inst_prop.type_id = _rebind_instantiated_callable_tparams(c, instantiate_type(c, raw_prop.type_id, mapper), mapper)
+		if raw_prop.write_type_id != ct.TYPE_NONE {
+			inst_prop.write_type_id = instantiate_type(c, raw_prop.write_type_id, mapper)
+		}
+	}
+	return inst_prop, true
+}
+
+@(private = "file", require_results)
+_get_property_of_type_with_receiver :: proc(
+	c: ^Checker,
+	type_id: ct.Type_Id,
+	prop_name: str.Atom,
+	receiver_t: ct.Type_Id,
+) -> (ct.Prop_Info, bool) {
 	if type_id == ct.TYPE_NONE || prop_name == str.ATOM_NONE {
 		return {}, false
 	}
@@ -4897,7 +5028,7 @@ get_property_of_type :: proc(
 	case .Object:
 		// Lazy on-demand property lookup for generic `Type_Reference`s without materializing all members!
 		if (.Reference in obj_flags) && (.Members_Resolved not_in obj_flags) {
-			if p, ok := get_instantiated_property_of_ref(c, type_id, prop_name); ok {
+			if p, ok := _get_instantiated_property_of_ref_with_receiver(c, type_id, prop_name, receiver_t); ok {
 				return p, true
 			}
 			// Check if target has call/construct signatures for `Function` fallback without materializing `ref_id`.
@@ -4943,7 +5074,7 @@ get_property_of_type :: proc(
 				if live_prop, ok := member_builder_live_find_prop(c, type_id, prop_name); ok {
 					prop := live_prop
 					if (.Reference not_in obj_flags) && obj.this_type != ct.TYPE_NONE {
-						prop = _instantiate_prop_this_types(c, prop, type_id, type_id)
+						prop = _instantiate_prop_this_types(c, prop, type_id, receiver_t)
 					}
 					return prop, true
 				}
@@ -4954,7 +5085,7 @@ get_property_of_type :: proc(
 				if (.Reference not_in cur_flags) &&
 					((.Polymorphic_This_Checked not_in cur_flags) || (.Has_Polymorphic_This in cur_flags)) &&
 					(obj.this_type != ct.TYPE_NONE || len(ct.object_base_types(&c.store, obj)) > 0) {
-					prop = _instantiate_prop_this_types(c, prop, type_id, type_id)
+					prop = _instantiate_prop_this_types(c, prop, type_id, receiver_t)
 				}
 				return prop, true
 			}
@@ -5181,7 +5312,7 @@ get_property_of_type :: proc(
 		all_opt := true
 		all_ro := true
 		for m in members_copy {
-			if p, ok := get_property_of_type(c, m, prop_name); ok {
+			if p, ok := _get_property_of_type_with_receiver(c, m, prop_name, receiver_t); ok {
 				if found_len == 0 {
 					first_prop = p
 				}
@@ -5248,37 +5379,43 @@ get_property_of_type :: proc(
 		return {}, false
 
 	case .Type_Parameter:
-		// Polymorphic `this` type parameter: look up on constraint object and keep `this` bound to `type_id`!
-		if tp := ct.store_type_param(&c.store, type_id); tp != nil && tp.is_this_type && tp.constraint != ct.TYPE_NONE {
-			con := tp.constraint
-			if ct.store_kind(&c.store, con) == .Object {
-				ensure_object_members_resolved(c, con)
-				if cobj := ct.store_object(&c.store, con); cobj != nil {
-					if p, ok := ct.object_find_prop(&c.store, cobj, prop_name); ok {
-						prop := p^
-						con_flags := ct.store_object_flags(&c.store, con)
-						if (.Polymorphic_This_Checked not_in con_flags) || (.Has_Polymorphic_This in con_flags) {
-							prop = _instantiate_prop_this_types(c, prop, con, type_id)
-						}
-						return prop, true
-					}
-				}
+		// Polymorphic `this` type parameter OR any constrained type parameter (`U extends T extends A`):
+		// resolve property on base constraint with polymorphic `this` bound to `receiver_t`!
+		if con := get_base_constraint_type(c, type_id); con != ct.TYPE_NONE && con != type_id {
+			if p, ok := _get_property_of_type_with_receiver(c, con, prop_name, receiver_t); ok {
+				return p, true
 			}
 		}
 		apparent := get_apparent_type(c, type_id)
 		if apparent != type_id && apparent != ct.TYPE_NONE {
-			return get_property_of_type(c, apparent, prop_name)
+			return _get_property_of_type_with_receiver(c, apparent, prop_name, receiver_t)
 		}
 		return {}, false
 
 	case .Intrinsic, .Literal, .Unique_Symbol, .Template_Literal, .String_Mapping, .Substitution:
-		// Fast unit-type skip: null/undefined/void/never/unknown/any/object have no properties.
-		if kind == .Intrinsic && (h.flags & ct.Type_Flags{.Undefined, .Null, .Void, .Never, .Unknown, .Any, .Non_Primitive}) != {} {
-			return {}, false
+		// Fast unit-type skip: null/undefined/void/never/unknown/any have no properties.
+		if kind == .Intrinsic {
+			if (h.flags & ct.Type_Flags{.Undefined, .Null, .Void, .Never, .Unknown, .Any}) != {} {
+				return {}, false
+			}
+			// `object` (`TYPE_NON_PRIMITIVE_OBJECT`) inherits global `Object` prototype methods (toString/valueOf/hasOwnProperty).
+			if .Non_Primitive in h.flags {
+				_ensure_globals_cached(c)
+				if c.global_object_sym != binder.SYMBOL_ID_NONE {
+					obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
+					ensure_object_members_resolved(c, obj_t)
+					if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+						if op, op_ok := ct.object_find_prop(&c.store, base_o, prop_name); op_ok {
+							return op^, true
+						}
+					}
+				}
+				return {}, false
+			}
 		}
 		apparent := get_apparent_type(c, type_id)
 		if apparent != type_id && apparent != ct.TYPE_NONE {
-			return get_property_of_type(c, apparent, prop_name)
+			return _get_property_of_type_with_receiver(c, apparent, prop_name, receiver_t)
 		}
 		return {}, false
 
@@ -5292,7 +5429,17 @@ get_property_of_type :: proc(
 		}
 		return {}, false
 
-	case .Index, .Indexed_Access:
+	case .Index:
+		return {}, false
+
+	case .Indexed_Access:
+		if c.eval_depth < MAX_EVAL_DEPTH {
+			if bc := get_base_constraint_type(c, type_id); bc != ct.TYPE_NONE && bc != type_id {
+				c.eval_depth += 1
+				defer c.eval_depth -= 1
+				return _get_property_of_type_with_receiver(c, bc, prop_name, receiver_t)
+			}
+		}
 		return {}, false
 	}
 	return {}, false
@@ -7335,6 +7482,12 @@ _lookup_global_this_property :: proc(c: ^Checker, prop_name: str.Atom) -> (ct.Pr
 	if gsym == nil || (gsym.flags & binder.SYMBOL_VALUE_MASK) == {} {
 		return {}, false
 	}
+	// ES2019: top-level `let` bindings (`Block_Scoped_Variable` without `Const_Variable`) do NOT create properties on `globalThis`.
+	// Note: top-level `const` bindings are kept readonly here to preserve existing `test_handoff_globalthis_*` & `test_w2_globalthis_*` expectations.
+	if (.Block_Scoped_Variable in gsym.flags) && (.Const_Variable not_in gsym.flags) &&
+		((gsym.flags & (binder.SYMBOL_VALUE_MASK - {.Block_Scoped_Variable, .Const_Variable})) == {}) {
+		return {}, false
+	}
 	gt := get_type_of_symbol(c, canon)
 	is_readonly := (.Const_Variable in gsym.flags) || (.Readonly in gsym.flags) || ((gsym.flags & binder.SYMBOL_VARIABLE_MASK) == {})
 	pflags: ct.Prop_Flags = {.Readonly} if is_readonly else {}
@@ -7483,7 +7636,7 @@ _check_fn_explicit_return_rules :: proc(
 	}
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _tuple_has_nullish_widening :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 	h := ct.store_header(&c.store, id)
 	if h == nil {

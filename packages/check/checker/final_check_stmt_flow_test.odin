@@ -1,0 +1,500 @@
+package checker
+
+import "core:fmt"
+import "core:testing"
+import "mimir:diag"
+import program "mimir_check:program"
+import tsconfig "mimir_check:tsconfig"
+
+@(private = "file", require_results)
+_fc6_check :: proc(t: ^testing.T, src: string, strict: bool = true) -> Check_Memory_Result {
+	opts := tsconfig.default_compiler_options()
+	opts.strict = strict
+	opts.strict_null_checks = strict
+	opts.no_implicit_any = strict
+	files := [1]program.Memory_File{{path = "/fc6.ts", content = src}}
+	roots := [1]string{"/fc6.ts"}
+	cfg := program.default_load_config()
+	cfg.options = opts
+	res := check_memory_files(files[:], roots[:], cfg)
+	testing.expect(t, res.prog != nil && res.checker != nil, "check_memory_files failed")
+	return res
+}
+
+@(private = "file")
+_fc6_expect_ok :: proc(t: ^testing.T, res: ^Check_Memory_Result) {
+	if res.has_errors {
+		for d in res.diags.items {
+			fmt.printf("  unexpected fc6 diag: code=%v tag=%s exp=%q found=%q\n", d.code, d.tag, d.expected, d.found)
+		}
+	}
+	testing.expectf(t, !res.has_errors, "expected 0 errors, got %d", len(res.diags.items))
+}
+
+@(private = "file")
+_fc6_expect_code :: proc(t: ^testing.T, res: ^Check_Memory_Result, code: diag.Diag_Code) {
+	for d in res.diags.items {
+		if d.code == code {
+			return
+		}
+	}
+	testing.expectf(t, false, "expected diag code %v, got %d diags", code, len(res.diags.items))
+}
+
+// 1. Flow: false branch of type predicate / instanceof keeps `any` (never narrows `any` to `never`).
+@(test)
+test_fc6_flow_false_branch_preserves_any :: proc(t: ^testing.T) {
+	res := _fc6_check(t, `
+function isPlainObj(x: unknown): x is Record<string, unknown> { return typeof x === "object" && x !== null; }
+function clone(o: any): any {
+  if (isPlainObj(o)) return { ...o };
+  if (Array.isArray(o)) return [...o];
+  return o.toString();
+}
+void clone;
+`)
+	defer check_memory_result_destroy(&res)
+	_fc6_expect_ok(t, &res)
+}
+
+// 2. Flow: nominal `instanceof` unwraps `.Reference` (`ZodType<any>`) instead of structural subtype-to-never.
+@(test)
+test_fc6_flow_instanceof_reference_nominal :: proc(t: ^testing.T) {
+	res := _fc6_check(t, `
+class Base<O> {
+  _out!: O;
+}
+class SubA extends Base<undefined> {}
+class SubB<T> extends Base<T> { unwrap(): T { return this._out; } }
+class SubC<T> extends Base<T> { inner(): T { return this._out; } }
+
+function inspect(x: Base<any>): number {
+  if (x instanceof SubA) {
+    return 1;
+  } else if (x instanceof SubB) {
+    x.unwrap();
+    return 2;
+  } else if (x instanceof SubC) {
+    x.inner();
+    return 3;
+  }
+  return 0;
+}
+void inspect;
+`)
+	defer check_memory_result_destroy(&res)
+	_fc6_expect_ok(t, &res)
+}
+
+// 3. Flow: optional-chain root narrowing (`a?.b()`, `typeof a?.b === "undefined"`, `Array.isArray(a?.b)`).
+@(test)
+test_fc6_flow_optional_chain_narrowing :: proc(t: ^testing.T) {
+	res := _fc6_check(t, `
+function f(
+  traits?: { has(k: string): boolean },
+  opts?: { precision?: number },
+  params?: { input?: unknown },
+): number {
+  if (traits?.has("ok")) {
+    traits.has("next");
+  }
+  if (typeof opts?.precision !== "undefined") {
+    const p: number = opts.precision;
+    void p;
+  }
+  if (Array.isArray(params?.input)) {
+    const len: number = params.input.length;
+    return len;
+  }
+  return 0;
+}
+void f;
+`)
+	defer check_memory_result_destroy(&res)
+	_fc6_expect_ok(t, &res)
+}
+
+// 4. Flow: `Array.isArray` on generic tuple-constrained type parameter + generic predicate instantiation.
+@(test)
+test_fc6_flow_array_is_array_generic_tp_and_generic_predicate :: proc(t: ^testing.T) {
+	res := _fc6_check(t, `
+function wrapTuple<T extends [number, ...number[]] | []>(items: T): T {
+  if (!Array.isArray(items)) {
+    throw new Error("bad");
+  }
+  return items;
+}
+
+type SyncRes<T> = { ok: true; value: T };
+type AsyncRes<T> = Promise<SyncRes<T>>;
+function isAsync<T>(x: SyncRes<T> | AsyncRes<T>): x is AsyncRes<T> {
+  return x instanceof Promise;
+}
+function handle<Output>(r: SyncRes<Output> | AsyncRes<Output>): Promise<Output> | Output {
+  if (isAsync(r)) {
+    return r.then((v) => v.value);
+  }
+  return r.value;
+}
+void wrapTuple; void handle;
+`)
+	defer check_memory_result_destroy(&res)
+	_fc6_expect_ok(t, &res)
+}
+
+// 5. Flow: fast-reject targets (Assignment_Expr, Super_Expr, Import_Meta), `this` across arrow,
+// `Indexed_Access` narrowing, string enum discriminant, `[0]` on `string | undefined`,
+// mutable field alias across `try/catch`, chained constant-indexed element access.
+@(test)
+test_fc6_flow_targets_this_arrow_enum_and_aliases :: proc(t: ^testing.T) {
+	res := _fc6_check(t, `
+// Assignment expression narrowing
+function assignFlow(next: () => { done: boolean; value?: string }) {
+  let o: { done: boolean; value?: string };
+  if (!(o = next()).done && o.value) {
+    const s: string = o.value;
+    void s;
+  }
+}
+
+// Super property narrowing
+class Base { m?(): number { return 1; } }
+class Der extends Base {
+  run() {
+    if (super.m) {
+      const n: number = super.m();
+      void n;
+    }
+  }
+}
+
+// Narrowed this captured inside arrow function
+class Box {
+  tag: "a" | "b" = "a";
+  getA(this: { tag: "a"; a: number } | { tag: "b"; b: string }): () => number {
+    if (this.tag === "a") {
+      return () => this.a;
+    }
+    return () => 0;
+  }
+}
+
+// Indexed_Access truthiness narrowing
+function lookup<K extends string>(rec: Record<K, string | undefined>, k: K): string {
+  if (rec[k]) {
+    return rec[k];
+  }
+  return "";
+}
+
+// String enum discriminant equality narrowing
+enum AnimalType { cat = "cat", dog = "dog" }
+type Animal = { type: AnimalType.cat; meow: number } | { type: AnimalType.dog; bark: string };
+function sound(a: Animal): number | string {
+  if (a.type === AnimalType.cat) {
+    return a.meow;
+  }
+  return a.bark;
+}
+
+// [0] on string | undefined must NOT narrow string to never!
+function trimSlash(sub: string | undefined): string | undefined {
+  return sub?.[0] === "/" ? sub.slice(1) : sub;
+}
+
+// Mutable field alias across try/catch must NOT falsely narrow this.#db.inTransaction to true!
+class Driver {
+  #db = { inTransaction: false as boolean };
+  exec() {
+    const before = this.#db.inTransaction;
+    try {
+      this.#db.inTransaction = false;
+    } catch {
+      if (before && this.#db.inTransaction === false) {
+        return;
+      }
+    }
+  }
+}
+
+// Chained constant-indexed element access narrowing
+const KEY = "__stash";
+function stashAccess(node: { [KEY]: [number, number, string[] | undefined] }) {
+  node[KEY][2] = node[KEY][2] || [];
+  const arr: string[] = node[KEY][2];
+  void arr;
+}
+
+// Type predicate isFunction excludes non-callable { [key: string]: any } index-signature objects
+function isFn(x: unknown): x is Function { return typeof x === "function"; }
+function callIfFn(arg: { [key: string]: any } | ((x: number) => string)): string | { [key: string]: any } {
+  return isFn(arg) ? arg(1) : arg;
+}
+
+void assignFlow; void Der; void Box; void lookup; void sound; void trimSlash; void Driver; void stashAccess; void callIfFn;
+`)
+	defer check_memory_result_destroy(&res)
+	_fc6_expect_ok(t, &res)
+}
+
+// 6. Evolving `any` locals (`let x;` and `let x = undefined;`).
+@(test)
+test_fc6_evolving_any_locals :: proc(t: ^testing.T) {
+	res := _fc6_check(t, `
+function f(flag: boolean, tags: [string, number][]): string {
+  let insertTags;
+  if (flag) {
+    insertTags = tags.map(([tag]) => tag);
+  } else {
+    insertTags = tags.map(([tag]) => tag);
+  }
+  let out = "";
+  insertTags.forEach((tag) => {
+    out += tag.toUpperCase();
+  });
+  const lazyJoin = () => insertTags.join("");
+  void lazyJoin;
+
+  let userPass = undefined;
+  try {
+    userPass = /a/.exec(out);
+  } catch {}
+  if (!userPass) {
+    return out;
+  }
+  const s: string = userPass[0];
+  return s;
+}
+void f;
+`)
+	defer check_memory_result_destroy(&res)
+	_fc6_expect_ok(t, &res)
+}
+
+// 7. Expando functions, default-init params stripping `undefined`, `async` PromiseLike context,
+// iterable `.Conditional`/`.Mapped` + generic `T[number]`, always-throwing arrow -> `never`,
+// polymorphic `this` on `.Intersection` & `.Type_Parameter`, and `object.toString()`.
+@(test)
+test_fc6_stmt_and_symbols_parity :: proc(t: ^testing.T) {
+	res := _fc6_check(t, `
+// RC-6: Expando function
+interface Parser {
+  (x: unknown): number;
+  schema: string;
+}
+function makeParser(schema: string): Parser {
+  const fn: Parser = (x: unknown) => (x ? 1 : 0);
+  fn.schema = schema;
+  return fn;
+}
+
+// RC-8: Default-init param strips undefined inside body
+function joinItems(xs: string[] | undefined = []): string {
+  return xs.map((s) => s).join(",");
+}
+
+// RC-7: async return contextual type R | PromiseLike<R>
+async function destroy(): Promise<void> {
+  return new Promise((resolve) => {
+    resolve(undefined);
+  });
+}
+
+// RC-10 + RC-8: Iterable .Conditional, .Mapped, and generic T[number]
+function iterCond<T extends boolean>(xs: T extends true ? string[] : number[]) {
+  for (const x of xs) {
+    void x;
+  }
+}
+function iterGenericTuple<T extends [string, ...string[]]>(xs: T): T[number][] {
+  const out: T[number][] = [];
+  for (const item of xs) {
+    out.push(item);
+  }
+  return out;
+}
+
+// Always-throwing arrow infers never
+const failArrow = () => { throw new Error("boom"); };
+const neverVal: () => never = failArrow;
+
+// Polymorphic this on .Intersection and constrained .Type_Parameter
+interface Thing1 { a: number; self(): this; }
+interface Thing2 { b: string; }
+function interThis(t: Thing1 & Thing2): Thing1 & Thing2 {
+  return t.self();
+}
+class BaseSelf {
+  self() { return this; }
+}
+function tpThis<T extends BaseSelf>(x: T) {
+  function inner<U extends T>(u: U): U {
+    return u.self();
+  }
+  const r: T = x.self();
+  void inner; void r;
+}
+
+// object inherits Object.prototype
+function objToStr(o: object): string {
+  return o.toString();
+}
+
+// Ambient declare class private field exempted from TS7008
+declare class AmbientCls {
+  private hidden;
+}
+
+// Generator union return contextual type
+function* genUnion(): Generator<number, string> | AsyncGenerator<number, string> {
+  yield 1;
+  return "done";
+}
+
+// Destructuring Assignment_Pattern contextual initializer
+interface Show { show?: (v: number) => string; }
+function ctxBind({ show = (v) => v.toFixed() }: Show) {
+  void show;
+}
+
+void makeParser; void joinItems; void destroy; void iterCond; void iterGenericTuple;
+void neverVal; void interThis; void tpThis; void objToStr; void genUnion; void ctxBind;
+`)
+	defer check_memory_result_destroy(&res)
+	_fc6_expect_ok(t, &res)
+}
+
+// 8. Negative spec checks: destructuring void/private/null-rest, widening tuple TS7031,
+// export non-local TS2661, import= non-namespace/conflict, top-level await in CJS TS1309,
+// ES class decorator 3+ params TS1238, with { ... } ImportAttributes TS2322,
+// top-level await using target TS2854, always-truthy if ([]) TS2872, switch excess prop TS2353.
+@(test)
+test_fc6_negative_spec_checks :: proc(t: ^testing.T) {
+	// 8a. Destructuring `void` under strictNullChecks -> DIAG_T_POSSIBLY_NULLISH
+	{
+		res := _fc6_check(t, `declare const v: void; const {} = v;`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_POSSIBLY_NULLISH)
+	}
+	// 8b. Destructuring private/protected member -> DIAG_T_ACCESSIBILITY
+	{
+		res := _fc6_check(t, `class C { private a = 1; } function f({ a }: C) { void a; }`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_ACCESSIBILITY)
+	}
+	// 8c. Rest element with `null` initializer under `!strictNullChecks` -> DIAG_T_NOT_ITERABLE
+	{
+		res := _fc6_check(t, `function foo([...r] = null) { void r; }`, false)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_NOT_ITERABLE)
+	}
+	// 8d. Widening tuple destructuring (`noImplicitAny && !strictNullChecks`) -> DIAG_T_IMPLICIT_ANY
+	{
+		opts := tsconfig.default_compiler_options()
+		opts.strict = false
+		opts.strict_null_checks = false
+		opts.no_implicit_any = true
+		files := [1]program.Memory_File{{path = "/w5.ts", content = `var [a, b] = [undefined, null]; void a; void b;`}}
+		roots := [1]string{"/w5.ts"}
+		cfg := program.default_load_config()
+	cfg.options = opts
+	res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_IMPLICIT_ANY)
+	}
+	// 8e. `export { string }` -> DIAG_T_INVALID_IMPORT_EXPORT (TS2661)
+	{
+		res := _fc6_check(t, `export { string };`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_INVALID_IMPORT_EXPORT)
+	}
+	// 8f. `import v = V` on non-namespace -> DIAG_T_CANNOT_FIND_NAMESPACE
+	{
+		res := _fc6_check(t, `var V = 12; import v = V; void v;`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_CANNOT_FIND_NAMESPACE)
+	}
+	// 8g. `import Y = X.Y; var Y = 12;` conflict -> DIAG_T_DUPLICATE_IDENTIFIER
+	{
+		res := _fc6_check(t, `namespace X { export namespace Y { export const a = 1; } } namespace Z { import Y = X.Y; var Y = 12; void Y; }`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_DUPLICATE_IDENTIFIER)
+	}
+	// 8h. Top-level `await` in CommonJS -> DIAG_T_INVALID_IMPORT_EXPORT (TS1309)
+	{
+		opts := tsconfig.default_compiler_options()
+		opts.module = .CommonJS
+		files := [1]program.Memory_File{{path = "/cjs.ts", content = `const x = await 1; export { x };`}}
+		roots := [1]string{"/cjs.ts"}
+		cfg := program.default_load_config()
+	cfg.options = opts
+	res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_INVALID_IMPORT_EXPORT)
+	}
+	// 8i. ES class decorator with 3 required params -> DIAG_T_ARG_COUNT_MISMATCH (TS1238)
+	{
+		res := _fc6_check(t, `@((a: any, b: any, c: any) => {}) class C1 {} void C1;`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_ARG_COUNT_MISMATCH)
+	}
+	// 8j. `with { type: "not-json" }` against global `ImportAttributes` -> DIAG_T_TYPE_NOT_ASSIGNABLE (TS2322)
+	{
+		opts := tsconfig.default_compiler_options()
+		opts.module = .ESNext
+		files := [2]program.Memory_File{
+			{path = "/a.ts", content = `export default {};`},
+			{
+				path = "/b.ts",
+				content = `
+declare global { interface ImportAttributes { type: "json"; } }
+import * as ns from "./a" with { type: "not-json" };
+void ns;
+`,
+			},
+		}
+		roots := [2]string{"/a.ts", "/b.ts"}
+		cfg := program.default_load_config()
+	cfg.options = opts
+	res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	// 8k. Top-level `await using` with target < es2017 -> DIAG_T_INVALID_IMPORT_EXPORT (TS2854)
+	{
+		opts := tsconfig.default_compiler_options()
+		opts.target = .ES2015
+		opts.module = .ESNext
+		files := [1]program.Memory_File{{path = "/au.ts", content = `await using d = { async [Symbol.asyncDispose]() {} }; export {};`}}
+		roots := [1]string{"/au.ts"}
+		cfg := program.default_load_config()
+	cfg.options = opts
+	res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_INVALID_IMPORT_EXPORT)
+	}
+	// 8l. Always-truthy `if ([]) {}` -> DIAG_T_INVALID_OPERATOR (TS2872)
+	{
+		res := _fc6_check(t, `if ([]) {}`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+	// 8m. Switch case fresh object literal excess property -> DIAG_T_EXCESS_PROPERTY (TS2353)
+	{
+		res := _fc6_check(t, `class C { id = 1; } switch (new C()) { case { id: 12, name: "" }: break; }`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_EXCESS_PROPERTY)
+	}
+	// 8n. `globalThis` excludes top-level `let` -> DIAG_T_PROPERTY_NOT_EXIST
+	{
+		res := _fc6_check(t, `let z = 3; void globalThis.z;`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
+	}
+	// 8o. Annotated destructuring default mismatch -> DIAG_T_TYPE_NOT_ASSIGNABLE
+	{
+		res := _fc6_check(t, `interface StringUnion { prop: "foo" | "bar"; } function h({ prop = "baz" }: StringUnion) { void prop; }`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}

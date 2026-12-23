@@ -18,6 +18,7 @@ import ct "mimir_check:types"
 // =============================================================================
 
 FLOW_DEPTH_LIMIT          :: 2000
+FLOW_TOTAL_STEPS_LIMIT    :: 65_536
 MAX_FLOW_PROP_CHAIN       :: 4
 MAX_FLOW_EVAL_DEPTH       :: 4
 MAX_CONST_ALIAS_DEPTH     :: 2
@@ -29,10 +30,22 @@ FLOW_TARGET_CACHE_SLOTS  :: 2048 // power of 2; 52B * 2048 = 104 KiB (lazy heap 
 FLOW_SHARED_LINEAR_LIMIT :: 16
 FLOW_SHARED_INDEX_INIT   :: u32(64)
 
+// Base root kind for a `Flow_Target`.
+Flow_Target_Base_Kind :: enum u8 {
+	Symbol      = 0,
+	This        = 1,
+	Super       = 2,
+	Import_Meta = 3,
+	New_Target  = 4,
+}
+
 // Normalized target identity for narrowing:
-// - Identifier reference: `base_sym = sym`, `prop_len = 0`, `is_this = false`
-// - `this` reference:     `base_sym = 0`,   `prop_len = 0`, `is_this = true`
-// - Member chain:         `obj.a.b`, `obj["a"]`, `this.x`, `this.#x`
+// - Identifier reference: `base_kind = .Symbol`, `base_sym = sym`, `prop_len = 0`
+// - `this` reference:     `base_kind = .This`, `prop_len = 0`
+// - `super` reference:    `base_kind = .Super`, `prop_len = 0`
+// - `import.meta`:        `base_kind = .Import_Meta`, `prop_len = 0`
+// - `new.target`:         `base_kind = .New_Target`, `prop_len = 0`
+// - Member chain:         `obj.a.b`, `obj["a"]`, `this.x`, `this.#x`, `import.meta.foo`
 // - Destructured pattern: `is_destr_pattern = true`, `destr_pattern = Object_Pattern/Array_Pattern Node_Id`
 Flow_Target :: struct {
 	base_sym:         binder.Symbol_Id,
@@ -40,15 +53,24 @@ Flow_Target :: struct {
 	prop_chain:       [MAX_FLOW_PROP_CHAIN]str.Atom,
 	prop_syms:        [MAX_FLOW_PROP_CHAIN]binder.Symbol_Id,
 	prop_len:         u8,
-	is_this:          bool,
+	base_kind:        Flow_Target_Base_Kind,
 	is_destr_pattern: bool,
 	valid:            bool,
 }
 
-// A valid target with `!is_this && !is_destr_pattern && base_sym == SYMBOL_ID_NONE` represents `super`.
+@(private = "file", require_results)
+_flow_target_is_this :: #force_inline proc "contextless" (t: Flow_Target) -> bool {
+	return t.valid && !t.is_destr_pattern && t.base_kind == .This
+}
+
 @(private = "file", require_results)
 _flow_target_is_super :: #force_inline proc "contextless" (t: Flow_Target) -> bool {
-	return t.valid && !t.is_this && !t.is_destr_pattern && t.base_sym == binder.SYMBOL_ID_NONE
+	return t.valid && !t.is_destr_pattern && t.base_kind == .Super
+}
+
+@(private = "file", require_results)
+_flow_target_is_symbol :: #force_inline proc "contextless" (t: Flow_Target) -> bool {
+	return t.valid && !t.is_destr_pattern && t.base_kind == .Symbol && t.base_sym != binder.SYMBOL_ID_NONE
 }
 
 Flow_Result :: struct {
@@ -157,9 +179,11 @@ _Flow_Walk :: struct {
 	cur_flow:      binder.Flow_Id,
 	shared_start:  int,
 	depth:         int,
-	alias_depth:   u8,
-	is_evolving:   bool,
-	bailed:        bool,
+	total_steps:     int,
+	alias_depth:     u8,
+	is_evolving:     bool,
+	is_evolving_any: bool,
+	bailed:          bool,
 }
 
 // Bitset of runtime JS facts used for typeof, nullish, and truthiness narrowing.
@@ -510,10 +534,9 @@ _flow_walk_base_hash :: proc "contextless" (
 	a := (u64(file_id) << 32) | u64(target.base_sym)
 	b := (u64(declared_t) << 32) | u64(initial_t)
 	flags_bits := u64(target.prop_len) |
-		(u64(1 if target.is_this else 0) << 8) |
-		(u64(1 if target.is_destr_pattern else 0) << 9) |
-		(u64(1 if is_evolving else 0) << 10) |
-		(u64(1 if _flow_target_is_super(target) else 0) << 11)
+		(u64(target.base_kind) << 8) |
+		(u64(1 if target.is_destr_pattern else 0) << 12) |
+		(u64(1 if is_evolving else 0) << 13)
 	c := (u64(target.destr_pattern) << 32) | flags_bits
 
 	h1 = _mix64(a ~ 0x9E3779B97F4A7C15) ~ _mix64(b ~ 0x517CC1B727220A95) ~ _mix64(c)
@@ -652,6 +675,14 @@ get_flow_type_of_reference :: proc(
 		return _run_evolving_array_walk(c, file_id, f, flow_id, canon_sym)
 	}
 
+	// Evolving `any` locals (`let x;` / `let x = undefined;` / `let x = null;` without type annotation):
+	// track assigned types via CFA when the symbol is mutated in this file!
+	if declared_t == ct.TYPE_ANY && c.opts.strict_null_checks {
+		if init_t, is_ev_any := _is_evolving_any_local(c, file_id, f, canon_sym); is_ev_any {
+			return _run_evolving_any_walk(c, file_id, f, flow_id, canon_sym, init_t)
+		}
+	}
+
 	// Fast-path: at an isolated `.Start` node (no preceding statements/conditions and no enclosing
 	// closure flow), neither destructured-union narrowing nor direct CFA can refine `declared_t`.
 	start_fn := f.flow_nodes[flow_id]
@@ -709,10 +740,20 @@ get_flow_type_of_this :: proc(
 	if flow_id == binder.FLOW_ID_NONE || int(flow_id) >= len(f.flow_nodes) {
 		return declared_t
 	}
-	if .Start in f.flow_nodes[flow_id].flags {
-		return declared_t
+	start_fn := f.flow_nodes[flow_id]
+	if .Start in start_fn.flags {
+		ant := binder.flow_node_antecedent(start_fn)
+		can_cross_arrow := false
+		if ant != binder.FLOW_ID_NONE && start_fn.node != syntax.NODE_ID_NONE && int(start_fn.node) < len(f.nodes) {
+			if _, is_arrow := f.nodes[start_fn.node].(^ast.Arrow_Function_Expr); is_arrow {
+				can_cross_arrow = true
+			}
+		}
+		if !can_cross_arrow {
+			return declared_t
+		}
 	}
-	target := Flow_Target{is_this = true, valid = true}
+	target := Flow_Target{base_kind = .This, valid = true}
 	return _run_flow_walk(c, file_id, f, flow_id, target, declared_t)
 }
 
@@ -1073,8 +1114,95 @@ _run_evolving_array_walk :: proc(
 }
 
 @(private = "file", require_results)
+_is_evolving_any_local :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	sym_id: binder.Symbol_Id,
+) -> (ct.Type_Id, bool) {
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil || sym.value_declaration.file != file_id {
+		return ct.TYPE_ANY, false
+	}
+	if (.Const_Variable in sym.flags) || (.Export_Value in sym.flags) || (.Ambient in sym.flags) {
+		return ct.TYPE_ANY, false
+	}
+	if (sym.flags & {.Block_Scoped_Variable, .Function_Scoped_Variable}) == {} {
+		return ct.TYPE_ANY, false
+	}
+	decl_node := sym.value_declaration.node
+	if decl_node == syntax.NODE_ID_NONE || int(decl_node) >= len(f.nodes) {
+		return ct.TYPE_ANY, false
+	}
+	vd, is_vd := f.nodes[decl_node].(^ast.Variable_Declarator)
+	if !is_vd || vd == nil || vd.type_annotation != nil {
+		return ct.TYPE_ANY, false
+	}
+	if _, is_bi := vd.binding.(^ast.Binding_Ident); !is_bi {
+		return ct.TYPE_ANY, false
+	}
+	init_t := ct.TYPE_UNDEFINED
+	if vd.init != nil {
+		unw := ast.expr_without_parens(vd.init)
+		#partial switch e in unw {
+		case ^ast.Null_Literal:
+			init_t = ct.TYPE_NULL
+		case ^ast.Ident_Ref:
+			if e != nil && e.name == "undefined" {
+				init_t = ct.TYPE_UNDEFINED
+			} else {
+				return ct.TYPE_ANY, false
+			}
+		case:
+			return ct.TYPE_ANY, false
+		}
+	}
+	if !_is_symbol_mutated_in_file(c, file_id, sym_id) {
+		return ct.TYPE_ANY, false
+	}
+	return init_t, true
+}
+
+@(private = "file", require_results)
+_run_evolving_any_walk :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	flow_id: binder.Flow_Id,
+	sym_id: binder.Symbol_Id,
+	init_t: ct.Type_Id,
+) -> ct.Type_Id {
+	fs := &c.flow_state
+	shared_start := len(fs.shared_flows)
+	defer _flow_shared_truncate(fs, shared_start)
+
+	target := Flow_Target{
+		base_sym = sym_id,
+		valid    = true,
+	}
+	h1, h2 := _flow_walk_base_hash(file_id, target, ct.TYPE_ANY, init_t, true)
+	w := _Flow_Walk{
+		c               = c,
+		file_id         = file_id,
+		f               = f,
+		target          = target,
+		declared_type   = ct.TYPE_ANY,
+		initial_type    = init_t,
+		target_h1       = h1,
+		target_h2       = h2,
+		shared_start    = shared_start,
+		is_evolving_any = true,
+	}
+	res := _get_type_at_flow_node(&w, flow_id)
+	if w.bailed || res.type_id == ct.TYPE_NONE || res.type_id == ct.TYPE_SILENT_NEVER {
+		return ct.TYPE_ANY
+	}
+	return res.type_id
+}
+
+@(private = "file", require_results)
 _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Flow_Result {
-	if w.depth >= FLOW_DEPTH_LIMIT {
+	if w.bailed || w.depth >= FLOW_DEPTH_LIMIT {
 		w.bailed = true
 		_flow_memo_taint(&w.c.flow_memo, 0)
 		return Flow_Result{type_id = w.declared_type}
@@ -1111,6 +1239,13 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 			return Flow_Result{type_id = w.initial_type}
 		}
 		steps += 1
+		w.total_steps += 1
+		if w.total_steps > FLOW_TOTAL_STEPS_LIMIT {
+			w.bailed = true
+			_flow_memo_taint(memo, 0)
+			_ = _flow_memo_end(memo, frame)
+			return Flow_Result{type_id = w.declared_type}
+		}
 		if steps > max_steps {
 			_flow_memo_taint(memo, 0)
 			_ = _flow_memo_end(memo, frame)
@@ -1143,7 +1278,9 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 		}
 
 		// 2. Intra-walk shared-node memoization (linear <= 16, open-addressed index > 16).
-		if (.Shared in flags) && len(fs.reduce_labels) == 0 {
+		// Safe inside `.Reduce_Label` scopes because `.Reduce_Label` isolates `w.shared_start`
+		// and truncates its entries on exit.
+		if .Shared in flags {
 			if cached_shared, found_shared := _flow_shared_lookup(fs, w.shared_start, flow_id); found_shared {
 				hit := Flow_Result{
 					type_id    = cached_shared.type_id,
@@ -1261,25 +1398,37 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 			}
 		} else if .Reduce_Label in flags {
 			_flow_memo_taint(memo, 0)
+			save_shared_start := w.shared_start
+			w.shared_start = len(fs.shared_flows)
 			_, _ = append(&fs.reduce_labels, fn.edge_count)
 			res = _get_type_at_flow_node(w, binder.flow_node_antecedent(fn))
 			_ = pop(&fs.reduce_labels)
+			_flow_shared_truncate(fs, w.shared_start)
+			w.shared_start = save_shared_start
 			has_res = true
 		} else if .Start in flags {
-			// Check enclosing flow for closures / arrow functions when target is an immutable outer binding.
+			// Check enclosing flow for closures / arrow functions when target is an immutable outer binding
+			// or lexically captured `this` inside an arrow function.
 			ant := binder.flow_node_antecedent(fn)
-			if ant != binder.FLOW_ID_NONE && w.target.prop_len == 0 && !w.target.is_this {
-				if w.target.is_destr_pattern {
+			if ant != binder.FLOW_ID_NONE && w.target.prop_len == 0 {
+				if _flow_target_is_this(w.target) {
+					if fn.node != syntax.NODE_ID_NONE && int(fn.node) < len(f.nodes) {
+						if _, is_arrow := f.nodes[fn.node].(^ast.Arrow_Function_Expr); is_arrow {
+							flow_id = ant
+							continue
+						}
+					}
+				} else if w.target.is_destr_pattern {
 					if _can_pattern_cross_closure(c, w.file_id, fn.node, w.target.destr_pattern) {
 						flow_id = ant
 						continue
 					}
-				} else if _can_flow_cross_closure(c, w.file_id, fn.node, w.target.base_sym) {
+				} else if _flow_target_is_symbol(w.target) && _can_flow_cross_closure(c, w.file_id, fn.node, w.target.base_sym) {
 					flow_id = ant
 					continue
 				}
 			}
-			res = Flow_Result{type_id = w.initial_type}
+			res = Flow_Result{type_id = ct.TYPE_ANY if w.is_evolving_any else w.initial_type}
 			has_res = true
 		} else {
 			// .Unreachable
@@ -1292,7 +1441,7 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 				_flow_memo_taint(memo, 0)
 			}
 			is_pure := _flow_memo_end(memo, frame)
-			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 && !w.bailed {
+			if shared_flow != binder.FLOW_ID_NONE && !w.bailed {
 				_flow_shared_push(fs, w.shared_start, Flow_Shared_Entry{
 					flow_id    = shared_flow,
 					type_id    = res.type_id,
@@ -1771,9 +1920,12 @@ _get_type_at_flow_assignment :: proc(
 		if decl_sym != binder.SYMBOL_ID_NONE {
 			decl_sym = binder.get_canonical_symbol(c.pb, decl_sym)
 		}
-		if !w.target.is_this && !_flow_target_is_super(w.target) && w.target.base_sym == decl_sym {
+		if _flow_target_is_symbol(w.target) && w.target.base_sym == decl_sym {
 			if w.is_evolving {
 				return Flow_Result{type_id = _evolving_array_init_elem_type(c, w.file_id, n.init)}, true
+			}
+			if w.is_evolving_any {
+				return Flow_Result{type_id = w.initial_type}, true
 			}
 			if w.target.prop_len > 0 {
 				// Base variable initialized/rebound -> reset property narrowing to declared type.
@@ -1801,7 +1953,7 @@ _get_type_at_flow_assignment :: proc(
 		if bi_sym != binder.SYMBOL_ID_NONE {
 			bi_sym = binder.get_canonical_symbol(c.pb, bi_sym)
 		}
-		if !w.target.is_this && !_flow_target_is_super(w.target) && (w.target.base_sym == bi_sym || _flow_target_uses_prop_sym(w.target, bi_sym)) {
+		if _flow_target_is_symbol(w.target) && (w.target.base_sym == bi_sym || _flow_target_uses_prop_sym(w.target, bi_sym)) {
 			return Flow_Result{type_id = w.declared_type}, true
 		}
 		return {}, false
@@ -1819,7 +1971,7 @@ _get_type_at_flow_assignment :: proc(
 			return Flow_Result{type_id = ct.widen_literal_type(&c.store, ant.type_id), incomplete = ant.incomplete}, true
 		}
 		if _flow_target_is_prefix(upd_target, w.target) ||
-			(upd_target.prop_len == 0 && !upd_target.is_this && !_flow_target_is_super(upd_target) && _flow_target_uses_prop_sym(w.target, upd_target.base_sym)) {
+			(upd_target.prop_len == 0 && _flow_target_is_symbol(upd_target) && _flow_target_uses_prop_sym(w.target, upd_target.base_sym)) {
 			return Flow_Result{type_id = w.declared_type}, true
 		}
 		return {}, false
@@ -1854,6 +2006,13 @@ _get_type_at_flow_assignment :: proc(
 					if par.op == .Assign || syntax.assignment_op_is_logical(par.op) {
 						if w.is_evolving {
 							return Flow_Result{type_id = _evolving_array_init_elem_type(c, w.file_id, par.right)}, true
+						}
+						if w.is_evolving_any {
+							rhs_t := widen_fresh_type(c, _eval_flow_expr_type(c, w.file_id, par.right))
+							if rhs_t == ct.TYPE_NONE || rhs_t == ct.TYPE_ERROR {
+								return Flow_Result{type_id = ct.TYPE_ANY}, true
+							}
+							return Flow_Result{type_id = rhs_t}, true
 						}
 						if _type_can_be_assignment_narrowed(c, w.declared_type) {
 							rhs_t := _eval_flow_expr_type(c, w.file_id, par.right)
@@ -1892,7 +2051,7 @@ _get_type_at_flow_assignment :: proc(
 	// Reassignment of a prefix object (e.g. `obj = newObj`) or dynamic index key (`k = other`)
 	// invalidates narrowing of `obj.prop` / `obj[k]`.
 	if _flow_target_is_prefix(lhs_target, w.target) ||
-		(lhs_target.prop_len == 0 && !lhs_target.is_this && !_flow_target_is_super(lhs_target) && _flow_target_uses_prop_sym(w.target, lhs_target.base_sym)) {
+		(lhs_target.prop_len == 0 && _flow_target_is_symbol(lhs_target) && _flow_target_uses_prop_sym(w.target, lhs_target.base_sym)) {
 		return Flow_Result{type_id = w.declared_type}, true
 	}
 
@@ -2217,7 +2376,8 @@ _narrow_type :: proc(
 				return _narrow_by_truthiness(w, t1, left_expr, assume_true)
 			}
 		}
-	case ^ast.Ident_Ref, ^ast.This_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
+	case ^ast.Ident_Ref, ^ast.This_Expr, ^ast.Super_Expr, ^ast.Import_Meta, ^ast.New_Target,
+	     ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
 		return _narrow_by_truthiness(w, t, expr, assume_true)
 	}
 	return t
@@ -2418,17 +2578,33 @@ _narrow_by_binary :: proc(
 			return _narrow_type_by_equality_type(c, t, e.op, val_t, assume_true)
 		}
 
+		// 2b. Optional-chain containment (`a?.b === "x"` or `a?.b !== undefined` narrows `a` non-nullish).
+		cur_t := t
+		if c.opts.strict_null_checks {
+			if _optional_chain_contains_target(c, w.file_id, left, w.target) {
+				val_t := _eval_flow_expr_type(c, w.file_id, right)
+				if _narrow_type_by_equality_type(c, ct.TYPE_UNDEFINED, e.op, val_t, assume_true) == ct.TYPE_NEVER {
+					cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
+				}
+			} else if _optional_chain_contains_target(c, w.file_id, right, w.target) {
+				val_t := _eval_flow_expr_type(c, w.file_id, left)
+				if _narrow_type_by_equality_type(c, ct.TYPE_UNDEFINED, e.op, val_t, assume_true) == ct.TYPE_NEVER {
+					cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
+				}
+			}
+		}
+
 		// 3. Discriminated union equality: `action.kind === "add"` or `"add" === action.kind`
 		if left_target.valid {
 			if disc_len, ok := _discriminant_prop_slice(w.target, left_target); ok {
 				val_t := _eval_flow_expr_type(c, w.file_id, right)
-				return _narrow_by_discriminant_equality(c, t, left_target.prop_chain[w.target.prop_len:disc_len], e.op, val_t, assume_true, _declared_type_is_union(c, w.declared_type))
+				return _narrow_by_discriminant_equality(c, cur_t, left_target.prop_chain[w.target.prop_len:disc_len], e.op, val_t, assume_true, _declared_type_is_union(c, w.declared_type))
 			}
 		}
 		if right_target.valid {
 			if disc_len, ok := _discriminant_prop_slice(w.target, right_target); ok {
 				val_t := _eval_flow_expr_type(c, w.file_id, left)
-				return _narrow_by_discriminant_equality(c, t, right_target.prop_chain[w.target.prop_len:disc_len], e.op, val_t, assume_true, _declared_type_is_union(c, w.declared_type))
+				return _narrow_by_discriminant_equality(c, cur_t, right_target.prop_chain[w.target.prop_len:disc_len], e.op, val_t, assume_true, _declared_type_is_union(c, w.declared_type))
 			}
 		}
 
@@ -2436,13 +2612,14 @@ _narrow_by_binary :: proc(
 		if bl, is_b := right.(^ast.Boolean_Literal); is_b && bl != nil {
 			eff_eq := e.op == .Equality || e.op == .Strict_Equality
 			eff_true := (assume_true == eff_eq) == bl.value
-			return _narrow_type(w, t, left, eff_true)
+			return _narrow_type(w, cur_t, left, eff_true)
 		}
 		if bl, is_b := left.(^ast.Boolean_Literal); is_b && bl != nil {
 			eff_eq := e.op == .Equality || e.op == .Strict_Equality
 			eff_true := (assume_true == eff_eq) == bl.value
-			return _narrow_type(w, t, right, eff_true)
+			return _narrow_type(w, cur_t, right, eff_true)
 		}
+		return cur_t
 
 	case .In:
 		return _narrow_by_in(w, t, e, assume_true)
@@ -2472,17 +2649,23 @@ _narrow_by_typeof :: proc(
 	}
 	c := w.c
 	cand := _unwrap_reference_candidate(operand)
+	cur_t := t
+	if c.opts.strict_null_checks && ((assume_true && type_name != "undefined") || (!assume_true && type_name == "undefined")) {
+		if _optional_chain_contains_target(c, w.file_id, cand, w.target) {
+			cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
+		}
+	}
 	et := _extract_flow_target_for_walk(w, cand)
 	if !et.valid {
-		return t
+		return cur_t
 	}
 	if _flow_target_eq(w.target, et) {
-		return _narrow_type_by_typeof_name(c, t, type_name, assume_true)
+		return _narrow_type_by_typeof_name(c, cur_t, type_name, assume_true)
 	}
 	if disc_len, ok := _discriminant_prop_slice(w.target, et); ok {
-		return _narrow_by_discriminant_typeof(c, t, et.prop_chain[w.target.prop_len:disc_len], type_name, assume_true, _declared_type_is_union(c, w.declared_type))
+		return _narrow_by_discriminant_typeof(c, cur_t, et.prop_chain[w.target.prop_len:disc_len], type_name, assume_true, _declared_type_is_union(c, w.declared_type))
 	}
-	return t
+	return cur_t
 }
 
 @(private = "file", require_results)
@@ -2784,7 +2967,7 @@ _filter_and_refine_equality_true :: proc(
 	}
 
 	// Single constituent check.
-	comparable := is_type_comparable_to(c, t, val_t) || is_type_comparable_to(c, val_t, t)
+	comparable := is_type_comparable_to(c, t, val_t) || is_type_comparable_to(c, val_t, t) || _is_matching_string_enum_literal(c, t, val_t)
 	if !comparable && is_double && _is_coercible_double_equals(c, t, val_t) {
 		comparable = true
 	}
@@ -2797,6 +2980,23 @@ _filter_and_refine_equality_true :: proc(
 		return _replace_primitive_with_literal(c, t, val_t)
 	}
 	return t
+}
+
+@(private = "file", require_results)
+_is_matching_string_enum_literal :: proc "contextless" (c: ^Checker, a, b: ct.Type_Id) -> bool {
+	af := ct.store_flags(&c.store, a)
+	bf := ct.store_flags(&c.store, b)
+	if !((.String_Literal in af) && (.String_Literal in bf)) {
+		return false
+	}
+	a_enum := .Enum_Literal in af
+	b_enum := .Enum_Literal in bf
+	if a_enum == b_enum {
+		return false
+	}
+	al := ct.store_literal(&c.store, a)
+	bl := ct.store_literal(&c.store, b)
+	return al != nil && bl != nil && al.kind == .String && bl.kind == .String && al.str_atom == bl.str_atom
 }
 
 @(private = "file", require_results)
@@ -2856,7 +3056,7 @@ _filter_equality_false :: proc(
 		res, _ := ct.make_union(&c.store, kept_heap[:] if use_kept_heap else kept_stack[:kept_len])
 		return res
 	}
-	if ct.is_unit_type(&c.store, t) && (is_type_comparable_to(c, t, unit_val) || is_type_comparable_to(c, unit_val, t)) {
+	if ct.is_unit_type(&c.store, t) && (is_type_comparable_to(c, t, unit_val) || is_type_comparable_to(c, unit_val, t) || _is_matching_string_enum_literal(c, t, unit_val)) {
 		return ct.TYPE_NEVER
 	}
 	return t
@@ -2919,9 +3119,33 @@ _lookup_prop_chain_on_type :: proc(
 			cur = idx_t
 			continue
 		}
+		if _is_numeric_prop_atom(c, prop_atom) {
+			if (ct.store_flags(&c.store, cur) & ct.TYPE_FLAGS_STRING_LIKE) != {} {
+				cur = ct.TYPE_STRING
+				continue
+			}
+			if idx_t, has_num := get_index_value_of_type(c, cur, ct.TYPE_NUMBER); has_num {
+				cur = idx_t
+				continue
+			}
+		}
 		return ct.TYPE_UNDEFINED, false
 	}
 	return cur, true
+}
+
+@(private = "file", require_results)
+_is_numeric_prop_atom :: proc(c: ^Checker, atom: str.Atom) -> bool {
+	s := atom_str(c, atom)
+	if len(s) == 0 {
+		return false
+	}
+	for i in 0 ..< len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 @(private = "file", require_results)
@@ -3607,17 +3831,25 @@ _narrow_by_call :: proc(
 	assume_true: bool,
 ) -> ct.Type_Id {
 	c := w.c
+	cur_t := t
+	if c.opts.strict_null_checks && assume_true && _optional_chain_contains_target(c, w.file_id, call, w.target) {
+		cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
+	}
 
 	// 1. Special built-in `Array.isArray(x)` (supports `T[]`, `readonly T[]`, tuples, `unknown`, `noLib`, discriminants).
 	if _is_array_is_array_call(call) && len(call.arguments) >= 1 {
 		if arg_expr, ok := ast.argument_as_expr(call.arguments[0]); ok && arg_expr != nil {
-			arg_target := _extract_flow_target_for_walk(w, _unwrap_reference_candidate(arg_expr))
+			cand := _unwrap_reference_candidate(arg_expr)
+			if c.opts.strict_null_checks && assume_true && _optional_chain_contains_target(c, w.file_id, cand, w.target) {
+				cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
+			}
+			arg_target := _extract_flow_target_for_walk(w, cand)
 			if arg_target.valid {
 				if _flow_target_eq(w.target, arg_target) {
-					return _narrow_by_array_is_array(c, t, assume_true)
+					return _narrow_by_array_is_array(c, cur_t, assume_true)
 				}
 				if disc_len, is_disc := _discriminant_prop_slice(w.target, arg_target); is_disc {
-					return _narrow_by_discriminant_array(c, t, arg_target.prop_chain[w.target.prop_len:disc_len], assume_true)
+					return _narrow_by_discriminant_array(c, cur_t, arg_target.prop_chain[w.target.prop_len:disc_len], assume_true)
 				}
 			}
 		}
@@ -3626,12 +3858,12 @@ _narrow_by_call :: proc(
 	// 2. User-defined type predicate calls (`isFoo(x)` or `obj.isFoo()`).
 	sig, has_sig := _get_call_effects_signature(c, w.file_id, call)
 	if !has_sig {
-		return t
+		return cur_t
 	}
 	if sig.predicate.kind == .Identifier || sig.predicate.kind == .This {
-		return _narrow_by_type_predicate(w, t, sig.predicate, call, assume_true)
+		return _narrow_by_type_predicate(w, cur_t, sig.predicate, call, assume_true)
 	}
-	return t
+	return cur_t
 }
 
 @(private = "file", require_results)
@@ -3682,6 +3914,14 @@ _narrow_by_array_is_array :: proc(
 		if _is_array_or_tuple_type(c, t) {
 			return ct.TYPE_NEVER
 		}
+		tk_f := ct.store_kind(&c.store, t)
+		if tk_f == .Type_Parameter || tk_f == .Substitution {
+			if base := get_base_constraint_type(c, t); base != ct.TYPE_NONE && base != t && base != ct.TYPE_UNKNOWN {
+				if _narrow_by_array_is_array(c, base, false) == ct.TYPE_NEVER {
+					return ct.TYPE_NEVER
+				}
+			}
+		}
 		return t
 	}
 
@@ -3720,6 +3960,30 @@ _narrow_by_array_is_array :: proc(
 		return t
 	}
 	any_arr := make_array_type(c, ct.TYPE_ANY, false)
+	tk_t := ct.store_kind(&c.store, t)
+	if tk_t == .Type_Parameter || tk_t == .Substitution {
+		base_tp := t
+		if tk_t == .Substitution {
+			if sub := ct.store_substitution(&c.store, t); sub != nil {
+				base_tp = sub.base_type
+			}
+		}
+		if base := get_base_constraint_type(c, t); base != ct.TYPE_NONE && base != t && base != ct.TYPE_UNKNOWN {
+			narrowed_base := _narrow_by_array_is_array(c, base, true)
+			if narrowed_base == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+			if narrowed_base == base {
+				return t
+			}
+			if !is_type_subtype_of(c, any_arr, base) {
+				sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_base, false)
+				return sub_t
+			}
+		}
+		inter, _ := ct.make_intersection2(&c.store, t, any_arr)
+		return inter
+	}
 	if t == ct.TYPE_NON_PRIMITIVE_OBJECT || _is_empty_anonymous_object(c, t) || is_type_subtype_of(c, any_arr, t) {
 		return any_arr
 	}
@@ -3786,6 +4050,10 @@ _narrow_by_type_predicate :: proc(
 	if pred.type_id == ct.TYPE_NONE || pred.type_id == ct.TYPE_ERROR {
 		return t
 	}
+	// Don't narrow from `any` if the predicate type is global `Object` or `Function` (matches `tsgo`).
+	if (.Any in ct.store_flags(&c.store, t)) && (_is_global_object_interface(c, pred.type_id) || _is_global_function_interface(c, pred.type_id)) {
+		return t
+	}
 	arg_expr: ast.Expr
 	if pred.kind == .Identifier || pred.kind == .Asserts_Identifier {
 		pidx := int(pred.param_index)
@@ -3807,20 +4075,28 @@ _narrow_by_type_predicate :: proc(
 		return t
 	}
 
-	arg_target := _extract_flow_target_for_walk(w, _unwrap_reference_candidate(arg_expr))
-	if !arg_target.valid {
-		return t
+	cand := _unwrap_reference_candidate(arg_expr)
+	cur_t := t
+	arg_target := _extract_flow_target_for_walk(w, cand)
+	if arg_target.valid && _flow_target_eq(w.target, arg_target) {
+		return _get_narrowed_type(c, cur_t, pred.type_id, assume_true, false)
 	}
-	if _flow_target_eq(w.target, arg_target) {
-		return _get_narrowed_type(c, t, pred.type_id, assume_true, false)
+	if c.opts.strict_null_checks && _optional_chain_contains_target(c, w.file_id, cand, w.target) {
+		if (assume_true && !_has_type_facts(c, pred.type_id, {.EQ_Undefined})) ||
+			(!assume_true && _is_all_nullable(c, pred.type_id)) {
+			cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
+		}
+	}
+	if !arg_target.valid {
+		return cur_t
 	}
 	if disc_len, is_disc := _discriminant_prop_slice(w.target, arg_target); is_disc {
 		props := arg_target.prop_chain[w.target.prop_len:disc_len]
-		tk := ct.store_kind(&c.store, t)
+		tk := ct.store_kind(&c.store, cur_t)
 		if tk == .Union {
-			u := ct.store_union(&c.store, t)
+			u := ct.store_union(&c.store, cur_t)
 			if u == nil {
-				return t
+				return cur_t
 			}
 			snap_stack: [16]ct.Type_Id = ---
 			snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
@@ -3846,14 +4122,14 @@ _narrow_by_type_predicate :: proc(
 			res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 			return res
 		} else if _declared_type_is_union(c, w.declared_type) && (tk == .Object || tk == .Intersection || tk == .Tuple) {
-			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
+			if prop_t, found := _lookup_prop_chain_on_type(c, cur_t, props); found {
 				if _get_narrowed_type(c, prop_t, pred.type_id, assume_true, false) == ct.TYPE_NEVER {
 					return ct.TYPE_NEVER
 				}
 			}
 		}
 	}
-	return t
+	return cur_t
 }
 
 // Narrow `t` by a predicate or `instanceof` candidate type `candidate`.
@@ -3865,6 +4141,9 @@ _get_narrowed_type :: proc(
 	check_derived: bool,
 ) -> ct.Type_Id {
 	if !assume_true {
+		if .Any in ct.store_flags(&c.store, t) {
+			return t
+		}
 		if t == candidate {
 			return ct.TYPE_NEVER
 		}
@@ -3885,7 +4164,7 @@ _get_narrowed_type :: proc(
 			}
 			kept_len := 0
 			for m in snap {
-				excluded := _is_type_derived_or_subtype(c, m, candidate, check_derived)
+				excluded := (.Any not_in ct.store_flags(&c.store, m)) && _is_type_derived_or_subtype(c, m, candidate, check_derived)
 				if !excluded && kept_len < len(kept_buf) {
 					kept_buf[kept_len] = m
 					kept_len += 1
@@ -3957,6 +4236,12 @@ _get_narrowed_type :: proc(
 	if is_type_assignable_to(c, t, candidate) {
 		return t
 	}
+	if ct.store_kind(&c.store, t) == .Object {
+		ensure_object_members_resolved(c, t)
+	}
+	if ct.store_kind(&c.store, candidate) == .Object {
+		ensure_object_members_resolved(c, candidate)
+	}
 	inter, _ := ct.make_intersection2(&c.store, t, candidate)
 	return inter
 }
@@ -3980,14 +4265,30 @@ _is_type_derived_or_subtype :: proc(
 				return _is_type_derived_or_subtype(c, con, target, true)
 			}
 		}
+		// Unwrap `.Reference` shells (`ZodType<any, any, any>`) to their underlying class target
+		// so nominal class hierarchy checks run instead of falling through to structural subtyping.
+		src_cls := source
+		if sh != nil && sh.kind == .Object && (.Reference in sh.object_flags) {
+			if sobj := ct.store_object(&c.store, source); sobj != nil && sobj.target != ct.TYPE_NONE {
+				src_cls = sobj.target
+			}
+		}
 		th := ct.store_header(&c.store, target)
-		if sh != nil && th != nil && th.kind == .Object && (.Class in th.object_flags) && th.symbol != binder.SYMBOL_ID_NONE {
-			if sh.kind == .Object && (.Class in sh.object_flags) && sh.symbol != binder.SYMBOL_ID_NONE {
-				return _is_class_derived_from(c, sh.symbol, th.symbol)
+		tgt_cls := target
+		if th != nil && th.kind == .Object && (.Reference in th.object_flags) {
+			if tobj := ct.store_object(&c.store, target); tobj != nil && tobj.target != ct.TYPE_NONE {
+				tgt_cls = tobj.target
+			}
+		}
+		src_ch := ct.store_header(&c.store, src_cls)
+		tgt_ch := ct.store_header(&c.store, tgt_cls)
+		if src_ch != nil && tgt_ch != nil && tgt_ch.kind == .Object && (.Class in tgt_ch.object_flags) && tgt_ch.symbol != binder.SYMBOL_ID_NONE {
+			if src_ch.kind == .Object && (.Class in src_ch.object_flags) && src_ch.symbol != binder.SYMBOL_ID_NONE {
+				return _is_class_derived_from(c, src_ch.symbol, tgt_ch.symbol)
 			}
 			// Nominal check for `instanceof Class`: an anonymous object literal type `{ x: string }`
 			// is NOT derived from `class E { x: string | undefined }` even if structurally assignable.
-			if sh.kind == .Object && (.Anonymous in sh.object_flags) && sh.symbol == binder.SYMBOL_ID_NONE {
+			if src_ch.kind == .Object && (.Anonymous in src_ch.object_flags) && src_ch.symbol == binder.SYMBOL_ID_NONE {
 				return false
 			}
 		}
@@ -3996,9 +4297,15 @@ _is_type_derived_or_subtype :: proc(
 			return true
 		}
 	}
-	// Any callable or constructable object type satisfies a `x is Function` type predicate.
-	if !check_derived && _is_global_function_interface(c, target) && _is_function_object_type(c, source) {
-		return true
+	// Any callable or constructable object type satisfies a `x is Function` type predicate,
+	// whereas a non-callable object (even `{ [key: string]: any }`) is NEVER a `Function`!
+	if !check_derived && _is_global_function_interface(c, target) {
+		if _is_function_object_type(c, source) {
+			return true
+		}
+		if sh := ct.store_header(&c.store, source); sh != nil && (sh.kind == .Object || sh.kind == .Intersection || sh.kind == .Tuple || sh.kind == .Mapped) {
+			return false
+		}
 	}
 	return is_type_subtype_of(c, source, target)
 }
@@ -4498,7 +4805,7 @@ _get_adjusted_type_with_facts :: proc(
 		return res
 	}
 	tk := ct.store_kind(&c.store, t)
-	if tk == .Type_Parameter || tk == .Substitution {
+	if tk == .Type_Parameter || tk == .Substitution || tk == .Indexed_Access {
 		base_tp := t
 		if tk == .Substitution {
 			if sub := ct.store_substitution(&c.store, t); sub != nil {
@@ -4705,7 +5012,20 @@ _is_empty_anonymous_object :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
 @(private = "file", require_results)
 _is_function_object_type :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
 	h := ct.store_header(&c.store, t)
-	if h == nil || h.kind != .Object {
+	if h == nil {
+		return false
+	}
+	if h.kind == .Intersection {
+		if inter := ct.store_intersection(&c.store, t); inter != nil {
+			for m in inter.types {
+				if _is_function_object_type(c, m) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if h.kind != .Object {
 		return false
 	}
 	_ensure_globals_cached(c)
@@ -4776,7 +5096,7 @@ _is_flow_reachable_walk :: proc(
 		fn := f.flow_nodes[flow_id]
 		flags := fn.flags
 
-		if (.Shared in flags) && len(fs.reduce_labels) == 0 {
+		if .Shared in flags {
 			for i := len(fs.bool_memo) - 1; i >= memo_start; i -= 1 {
 				if fs.bool_memo[i].flow_id == flow_id {
 					hit := fs.bool_memo[i].value
@@ -4858,9 +5178,11 @@ _is_flow_reachable_walk :: proc(
 				continue
 			}
 		} else if .Reduce_Label in flags {
+			inner_memo_start := len(fs.bool_memo)
 			_, _ = append(&fs.reduce_labels, fn.edge_count)
-			res = _is_flow_reachable_walk(c, file_id, f, binder.flow_node_antecedent(fn), memo_start, depth)
+			res = _is_flow_reachable_walk(c, file_id, f, binder.flow_node_antecedent(fn), inner_memo_start, depth)
 			_ = pop(&fs.reduce_labels)
+			resize(&fs.bool_memo, inner_memo_start)
 			done = true
 		} else {
 			res = true
@@ -4868,7 +5190,7 @@ _is_flow_reachable_walk :: proc(
 		}
 
 		if done {
-			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 {
+			if shared_flow != binder.FLOW_ID_NONE {
 				_, _ = append(&fs.bool_memo, Flow_Bool_Entry{flow_id = shared_flow, value = res})
 			}
 			return res
@@ -5043,7 +5365,7 @@ _assigned_in_preceding_class_static_block :: proc(
 				}
 				if le, ok := _assign_target_to_expr(ae.left); ok {
 					lt := _extract_flow_target(c, file_id, le)
-					if lt.valid && !lt.is_this && !_flow_target_is_super(lt) && lt.prop_len == 0 && lt.base_sym == sym_id {
+					if _flow_target_is_symbol(lt) && lt.prop_len == 0 && lt.base_sym == sym_id {
 						return true
 					}
 				}
@@ -5139,7 +5461,7 @@ _is_da_walk :: proc(
 		fn := f.flow_nodes[flow_id]
 		flags := fn.flags
 
-		if (.Shared in flags) && len(fs.reduce_labels) == 0 {
+		if .Shared in flags {
 			for i := len(fs.bool_memo) - 1; i >= memo_start; i -= 1 {
 				if fs.bool_memo[i].flow_id == flow_id {
 					hit := fs.bool_memo[i].value
@@ -5221,9 +5543,11 @@ _is_da_walk :: proc(
 				continue
 			}
 		} else if .Reduce_Label in flags {
+			inner_memo_start := len(fs.bool_memo)
 			_, _ = append(&fs.reduce_labels, fn.edge_count)
-			res = _is_da_walk(c, file_id, f, binder.flow_node_antecedent(fn), sym_id, memo_start, depth)
+			res = _is_da_walk(c, file_id, f, binder.flow_node_antecedent(fn), sym_id, inner_memo_start, depth)
 			_ = pop(&fs.reduce_labels)
+			resize(&fs.bool_memo, inner_memo_start)
 			done = true
 		} else {
 			res = true
@@ -5231,7 +5555,7 @@ _is_da_walk :: proc(
 		}
 
 		if done {
-			if shared_flow != binder.FLOW_ID_NONE && len(fs.reduce_labels) == 0 {
+			if shared_flow != binder.FLOW_ID_NONE {
 				_, _ = append(&fs.bool_memo, Flow_Bool_Entry{flow_id = shared_flow, value = res})
 			}
 			return res
@@ -5264,7 +5588,7 @@ _flow_assignment_targets_sym :: proc(
 	case ^ast.Ident_Ref:
 		if n != nil {
 			et := _extract_flow_target(c, file_id, n)
-			return et.valid && !et.is_this && et.prop_len == 0 && et.base_sym == sym_id
+			return _flow_target_is_symbol(et) && et.prop_len == 0 && et.base_sym == sym_id
 		}
 	}
 	return false
@@ -5406,7 +5730,7 @@ _expr_assigns_this_prop :: proc(
 		if e.op == .Assign {
 			if left_expr, ok := _assign_target_to_expr(e.left); ok {
 				ft := _extract_flow_target(c, file_id, left_expr)
-				if ft.valid && ft.is_this && ft.prop_len == 1 && ft.prop_syms[0] == binder.SYMBOL_ID_NONE && ft.prop_chain[0] == prop_atom {
+				if _flow_target_is_this(ft) && ft.prop_len == 1 && ft.prop_syms[0] == binder.SYMBOL_ID_NONE && ft.prop_chain[0] == prop_atom {
 					return true
 				}
 			}
@@ -5585,7 +5909,8 @@ _extract_flow_target :: proc(
 	}
 	// Fast reject expression kinds that can never produce a Flow_Target without touching target_cache.
 	#partial switch _ in expr {
-	case ^ast.Ident_Ref, ^ast.This_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr,
+	case ^ast.Ident_Ref, ^ast.This_Expr, ^ast.Super_Expr, ^ast.Import_Meta, ^ast.New_Target,
+	     ^ast.Assignment_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr,
 	     ^ast.Private_Field_Expr, ^ast.Paren_Expr, ^ast.Ts_Non_Null_Expr, ^ast.Chain_Expr:
 	case:
 		return {}
@@ -5668,12 +5993,22 @@ _extract_flow_target_uncached :: proc(
 		if e == nil {
 			return {}
 		}
-		return Flow_Target{is_this = true, valid = true}
+		return Flow_Target{base_kind = .This, valid = true}
 	case ^ast.Super_Expr:
 		if e == nil {
 			return {}
 		}
-		return Flow_Target{valid = true}
+		return Flow_Target{base_kind = .Super, valid = true}
+	case ^ast.Import_Meta:
+		if e == nil {
+			return {}
+		}
+		return Flow_Target{base_kind = .Import_Meta, valid = true}
+	case ^ast.New_Target:
+		if e == nil {
+			return {}
+		}
+		return Flow_Target{base_kind = .New_Target, valid = true}
 	case ^ast.Assignment_Expr:
 		if e != nil && (e.op == .Assign || syntax.assignment_op_is_logical(e.op)) {
 			if le, ok := _assign_target_to_expr(e.left); ok {
@@ -5717,19 +6052,16 @@ _extract_flow_target_uncached :: proc(
 			base.prop_len += 1
 			return base
 		}
-		// TS 5.5 control-flow narrowing for constant indexed accesses `obj[k]`:
-		// only when `obj` is a direct `Ident_Ref`/`This_Expr` (`prop_len == 0`) and `k` is an
-		// unmutated `const` variable or formal parameter (O(1) Symbol_Id compare, zero recursion).
-		if base.prop_len == 0 {
-			if ki, is_ki := ast.expr_without_parens(e.expression).(^ast.Ident_Ref); is_ki && ki != nil {
-				if k_atom, in_pb := lookup_pb_atom(c, ki.name); in_pb {
-					k_sym := binder.resolve_name(c.pb, file_id, ki.id, k_atom, binder.SYMBOL_VALUE_MASK | {.Alias})
-					if _is_const_or_unmutated_param_sym(c, file_id, k_sym) {
-						base.prop_chain[0] = str.ATOM_NONE
-						base.prop_syms[0] = binder.get_canonical_symbol(c.pb, k_sym)
-						base.prop_len = 1
-						return base
-					}
+		// TS 5.5 control-flow narrowing for constant indexed accesses `obj[k]` (including chained
+		// accesses like `oldChild[DOM_STASH][2]` where `DOM_STASH` is a local or imported `const`).
+		if ki, is_ki := ast.expr_without_parens(e.expression).(^ast.Ident_Ref); is_ki && ki != nil {
+			if k_atom, in_pb := lookup_pb_atom(c, ki.name); in_pb {
+				k_sym := binder.resolve_name(c.pb, file_id, ki.id, k_atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+				if _is_const_or_unmutated_param_sym(c, file_id, k_sym) {
+					base.prop_chain[base.prop_len] = str.ATOM_NONE
+					base.prop_syms[base.prop_len] = binder.get_canonical_symbol(c.pb, k_sym)
+					base.prop_len += 1
+					return base
 				}
 			}
 		}
@@ -5750,6 +6082,14 @@ _is_const_or_unmutated_param_sym :: proc(
 	canon := binder.get_canonical_symbol(c.pb, sym_id)
 	sym := binder.get_symbol(c.pb, canon)
 	if sym == nil {
+		return false
+	}
+	if .Alias in sym.flags && binder.symbol_alias_kind(c.pb, sym) != .None {
+		if target_sym, ok := _resolve_alias(c, canon); ok && target_sym != canon {
+			if tsym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, target_sym)); tsym != nil {
+				return .Const_Variable in tsym.flags
+			}
+		}
 		return false
 	}
 	if .Const_Variable in sym.flags {
@@ -5834,7 +6174,7 @@ _computed_index_atom :: proc(c: ^Checker, expr: ast.Expr) -> (str.Atom, bool) {
 
 @(private = "file", require_results)
 _flow_target_eq :: proc "contextless" (a, b: Flow_Target) -> bool {
-	if !a.valid || !b.valid || a.is_this != b.is_this ||
+	if !a.valid || !b.valid || a.base_kind != b.base_kind ||
 		a.is_destr_pattern != b.is_destr_pattern ||
 		a.destr_pattern != b.destr_pattern || a.base_sym != b.base_sym || a.prop_len != b.prop_len {
 		return false
@@ -5850,7 +6190,7 @@ _flow_target_eq :: proc "contextless" (a, b: Flow_Target) -> bool {
 // Return true iff `prefix` is a strict prefix of `full` (e.g. `obj` is a strict prefix of `obj.a.b`).
 @(private = "file", require_results)
 _flow_target_is_prefix :: proc "contextless" (prefix, full: Flow_Target) -> bool {
-	if !prefix.valid || !full.valid || prefix.is_this != full.is_this ||
+	if !prefix.valid || !full.valid || prefix.base_kind != full.base_kind ||
 		prefix.is_destr_pattern != full.is_destr_pattern ||
 		prefix.destr_pattern != full.destr_pattern || prefix.base_sym != full.base_sym {
 		return false
@@ -5890,6 +6230,10 @@ _optional_chain_contains_target :: proc(
 		return false
 	}
 	#partial switch e in expr {
+	case ^ast.Paren_Expr:
+		return _optional_chain_contains_target(c, file_id, e.expression, target) if e != nil else false
+	case ^ast.Ts_Non_Null_Expr:
+		return _optional_chain_contains_target(c, file_id, e.expression, target) if e != nil else false
 	case ^ast.Chain_Expr:
 		if e != nil {
 			#partial switch ce in e.expression {
@@ -6059,8 +6403,8 @@ _get_call_effects_signature :: proc(
 			continue
 		}
 		if arg_count >= int(sp_val.min_arg_count) && (sp_val.has_rest || arg_count <= len(sp_val.params)) {
-			// Instantiate generic predicate signature if explicit type arguments are provided.
-			if len(sp_val.type_params) > 0 && call.type_arguments != nil && len(call.type_arguments.params) == len(sp_val.type_params) {
+			// Instantiate generic predicate signature using explicit or inferred type arguments.
+			if len(sp_val.type_params) > 0 {
 				tparams_stack: [8]ct.Type_Id = ---
 				tparams_copy, tp_heap := _stack_or_heap_copy(sp_val.type_params, tparams_stack[:], c.heap_alloc)
 				defer if tp_heap {
@@ -6070,22 +6414,41 @@ _get_call_effects_signature :: proc(
 					c.oom = true
 					return {}, false
 				}
-				targs_stack: [8]ct.Type_Id = ---
-				targs, ta_heap := _stack_or_heap_alloc(ct.Type_Id, targs_stack[:], len(tparams_copy), c.heap_alloc)
-				defer if ta_heap {
-					delete(targs, c.heap_alloc)
-				}
-				if len(targs) != len(tparams_copy) {
-					c.oom = true
-					return {}, false
-				}
-				for ta, i in call.type_arguments.params {
-					targs[i] = get_type_from_type_node(c, file_id, ta)
-				}
-				mapper, _ := ct.make_array_mapper(&c.store, tparams_copy, targs)
-				inst_sid := instantiate_signature(c, sid, mapper, true)
-				if inst_sp := ct.store_signature(&c.store, inst_sid); inst_sp != nil {
-					return inst_sp^, true
+				if call.type_arguments != nil && len(call.type_arguments.params) == len(tparams_copy) {
+					targs_stack: [8]ct.Type_Id = ---
+					targs, ta_heap := _stack_or_heap_alloc(ct.Type_Id, targs_stack[:], len(tparams_copy), c.heap_alloc)
+					defer if ta_heap {
+						delete(targs, c.heap_alloc)
+					}
+					if len(targs) != len(tparams_copy) {
+						c.oom = true
+						return {}, false
+					}
+					for ta, i in call.type_arguments.params {
+						targs[i] = get_type_from_type_node(c, file_id, ta)
+					}
+					mapper, _ := ct.make_array_mapper(&c.store, tparams_copy, targs)
+					inst_sid := instantiate_signature(c, sid, mapper, true)
+					if inst_sp := ct.store_signature(&c.store, inst_sid); inst_sp != nil {
+						return inst_sp^, true
+					}
+				} else if call.type_arguments == nil && c.flow_state.eval_depth < MAX_FLOW_EVAL_DEPTH {
+					c.flow_state.eval_depth += 1
+					save_diags := c.diags
+					c.diags = nil
+					inferred, inf_ok := infer_call_type_arguments(c, file_id, sid, tparams_copy, &sp_val, call.arguments, ct.TYPE_NONE, false)
+					c.diags = save_diags
+					c.flow_state.eval_depth -= 1
+					if inf_ok && len(inferred) == len(tparams_copy) {
+						mapper, _ := ct.make_array_mapper(&c.store, tparams_copy, inferred)
+						delete(inferred, c.heap_alloc)
+						inst_sid := instantiate_signature(c, sid, mapper, true)
+						if inst_sp := ct.store_signature(&c.store, inst_sid); inst_sp != nil {
+							return inst_sp^, true
+						}
+					} else if inferred != nil {
+						delete(inferred, c.heap_alloc)
+					}
 				}
 			}
 			return sp_val, true
@@ -6276,6 +6639,10 @@ _ast_node_to_expr :: proc "contextless" (n: ast.Ast_Node) -> (ast.Expr, bool) {
 		return v, true
 	case ^ast.Super_Expr:
 		return v, true
+	case ^ast.Import_Meta:
+		return v, true
+	case ^ast.New_Target:
+		return v, true
 	case ^ast.Template_Literal:
 		return v, true
 	case ^ast.Computed_Member_Expr:
@@ -6389,7 +6756,7 @@ _mutated_collector_push :: proc(col: ^_Mutated_Sym_Collector, sym_id: binder.Sym
 	_, _ = append(&col.heap, sym_id)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_symbol_mutated_in_file :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -6628,7 +6995,7 @@ _is_const_alias_valid_at_flow :: proc(w: ^_Flow_Walk, vd: ^ast.Variable_Declarat
 	if w.target.is_destr_pattern {
 		return true
 	}
-	if !w.target.is_this && w.target.prop_len == 0 && w.target.base_sym != binder.SYMBOL_ID_NONE {
+	if _flow_target_is_symbol(w.target) && w.target.prop_len == 0 {
 		sym := binder.get_symbol(w.c.pb, w.target.base_sym)
 		if sym != nil && .Const_Variable in sym.flags {
 			return true
@@ -6663,6 +7030,46 @@ _is_const_alias_valid_at_flow :: proc(w: ^_Flow_Walk, vd: ^ast.Variable_Declarat
 				continue
 			}
 			if .Start in fn.flags || .Unreachable in fn.flags || .Loop_Label in fn.flags || .Branch_Label in fn.flags {
+				return false
+			}
+			cur = binder.flow_node_antecedent(fn)
+		}
+		return false
+	}
+	// For mutable member targets (`this.#db.inTransaction`, `obj.prop`), do NOT propagate a saved
+	// boolean alias across `try/catch`, branches, loops, calls, or intervening assignments.
+	if w.target.prop_len > 0 {
+		f := w.f
+		if w.cur_flow == binder.FLOW_ID_NONE || int(vd.id) >= len(f.node_flow) {
+			return false
+		}
+		vd_flow := f.node_flow[vd.id]
+		cur := w.cur_flow
+		for _ in 0 ..< 64 {
+			if cur == binder.FLOW_ID_NONE || int(cur) >= len(f.flow_nodes) {
+				return false
+			}
+			if cur == vd_flow {
+				return true
+			}
+			fn := f.flow_nodes[cur]
+			if .Assignment in fn.flags {
+				if fn.node == vd.id {
+					return true
+				}
+				if fn.node != syntax.NODE_ID_NONE && int(fn.node) < len(f.nodes) {
+					if expr, is_e := _ast_node_to_expr(f.nodes[fn.node]); is_e {
+						lt := _extract_flow_target(w.c, w.file_id, expr)
+						if _flow_target_eq(w.target, lt) || _flow_target_is_prefix(lt, w.target) {
+							return false
+						}
+					}
+				}
+				cur = binder.flow_node_antecedent(fn)
+				continue
+			}
+			if .Call in fn.flags || .Start in fn.flags || .Unreachable in fn.flags ||
+				.Loop_Label in fn.flags || .Branch_Label in fn.flags || .Reduce_Label in fn.flags {
 				return false
 			}
 			cur = binder.flow_node_antecedent(fn)
@@ -6811,7 +7218,7 @@ _get_destructured_binding_info :: proc(
 @(private = "file", require_results)
 _extract_flow_target_for_walk :: proc(w: ^_Flow_Walk, expr: ast.Expr) -> Flow_Target {
 	et := _extract_flow_target(w.c, w.file_id, expr)
-	if !et.valid || et.is_this {
+	if !et.valid || et.base_kind != .Symbol {
 		return et
 	}
 	if int(et.prop_len) >= MAX_FLOW_PROP_CHAIN {
@@ -6834,14 +7241,14 @@ _extract_flow_target_for_walk :: proc(w: ^_Flow_Walk, expr: ast.Expr) -> Flow_Ta
 		}
 		return et
 	}
-	if (w.target.is_this || (w.target.base_sym != binder.SYMBOL_ID_NONE && et.base_sym != w.target.base_sym)) {
+	if _flow_target_is_this(w.target) || (_flow_target_is_symbol(w.target) && et.base_sym != w.target.base_sym) {
 		if prefix, prefix_len, ok := _lookup_aliased_base_prop_chain(w.c, w.file_id, w.f, et.base_sym, w.target); ok {
 			if prefix_len + int(et.prop_len) <= MAX_FLOW_PROP_CHAIN {
 				mapped := Flow_Target{
-					base_sym = w.target.base_sym,
-					is_this  = w.target.is_this,
-					prop_len = u8(prefix_len) + et.prop_len,
-					valid    = true,
+					base_sym  = w.target.base_sym,
+					base_kind = w.target.base_kind,
+					prop_len  = u8(prefix_len) + et.prop_len,
+					valid     = true,
 				}
 				for i in 0 ..< prefix_len {
 					mapped.prop_chain[i] = prefix[i]
@@ -6862,10 +7269,10 @@ _alias_init_matches_target_prefix :: proc "contextless" (target, init_t: Flow_Ta
 	if !init_t.valid || init_t.is_destr_pattern {
 		return false
 	}
-	if target.is_this != init_t.is_this {
+	if target.base_kind != init_t.base_kind {
 		return false
 	}
-	if !target.is_this && target.base_sym != init_t.base_sym {
+	if target.base_kind == .Symbol && target.base_sym != init_t.base_sym {
 		return false
 	}
 	if init_t.prop_len <= target.prop_len {
@@ -6889,10 +7296,10 @@ _alias_init_matches_target_eq_or_prefix :: proc "contextless" (target, init_t: F
 	if !init_t.valid || init_t.is_destr_pattern {
 		return false
 	}
-	if target.is_this != init_t.is_this {
+	if target.base_kind != init_t.base_kind {
 		return false
 	}
-	if !target.is_this && target.base_sym != init_t.base_sym {
+	if target.base_kind == .Symbol && target.base_sym != init_t.base_sym {
 		return false
 	}
 	if init_t.prop_len < target.prop_len {
@@ -6919,7 +7326,7 @@ _lookup_aliased_base_prop_chain :: proc(
 	alias_sym: binder.Symbol_Id,
 	target: Flow_Target,
 ) -> (chain: [MAX_FLOW_PROP_CHAIN]str.Atom, chain_len: int, ok: bool) {
-	if alias_sym == binder.SYMBOL_ID_NONE || (!target.is_this && target.base_sym == binder.SYMBOL_ID_NONE) {
+	if alias_sym == binder.SYMBOL_ID_NONE || (!_flow_target_is_this(target) && !_flow_target_is_symbol(target)) {
 		return {}, 0, false
 	}
 	sym := binder.get_symbol(c.pb, alias_sym)
@@ -7015,7 +7422,7 @@ _lookup_aliased_base_prop_chain :: proc(
 	if .Const_Variable not_in sym.flags {
 		return {}, 0, false
 	}
-	if !target.is_this && _is_symbol_mutated_in_file(c, file_id, target.base_sym) {
+	if _flow_target_is_symbol(target) && _is_symbol_mutated_in_file(c, file_id, target.base_sym) {
 		return {}, 0, false
 	}
 	return chain, chain_len, true
