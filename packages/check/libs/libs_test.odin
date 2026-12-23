@@ -777,3 +777,113 @@ test_builtin_prelude_es2022_and_web_api_declarations :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "canParse(url: string | URL, base?: string | URL): boolean;"))
 	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "readonly body: ReadableStream<Uint8Array<ArrayBuffer>> | null;"))
 }
+
+@(test)
+test_builtin_prelude_dom_cssom_observers_messaging_crypto_intl :: proc(t: ^testing.T) {
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, {}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	u, ok := cache_load_prelude(&cache, &bag)
+	testing.expect(t, ok && u != nil && !u.has_errors && u.program != nil)
+	testing.expect_value(t, len(bag.items), 0)
+	prog := u.program
+
+	// 1. Standard DOM / CSSOM / Nodes / Collections / Mixins / MathML & SVG.
+	for iface_name in ([?]string{
+		"StyleSheet", "CSSStyleSheet", "CSSRule", "CSSRuleList",
+		"DOMRectReadOnly", "DOMRect", "DOMTokenList", "DocumentFragment", "ShadowRoot",
+		"HTMLTemplateElement", "HTMLSlotElement", "FileList",
+		"ChildNode", "ParentNode", "HTMLCollection", "HTMLCollectionOf",
+		"CharacterData", "Text", "Comment", "Attr", "NamedNodeMap",
+		"SVGElement", "MathMLElement",
+	}) {
+		testing.expect(t, find_interface_decl(prog, iface_name) != nil, iface_name)
+	}
+	for var_name in ([?]string{
+		"StyleSheet", "CSSStyleSheet", "CSSRule", "CSSRuleList",
+		"DOMRectReadOnly", "DOMRect", "CharacterData", "Text", "Comment",
+		"Attr", "NamedNodeMap", "HTMLCollection", "SVGElement", "MathMLElement", "FileList",
+	}) {
+		testing.expect(t, has_var_decl(prog, var_name), var_name)
+	}
+
+	// Verify key DOM members used by real-world frameworks (e.g. Hono JSX DOM).
+	css_sheet := find_interface_decl(prog, "CSSStyleSheet")
+	for m in ([?]string{"cssRules", "ownerRule", "rules", "insertRule", "deleteRule", "replace", "replaceSync"}) {
+		testing.expect(t, interface_has_member(css_sheet, m), m)
+	}
+	style_el := find_interface_decl(prog, "HTMLStyleElement")
+	testing.expect(t, interface_has_member(style_el, "sheet"))
+	node_iface := find_interface_decl(prog, "Node")
+	for m in ([?]string{"insertBefore", "replaceChild", "contains", "hasChildNodes", "ownerDocument", "previousSibling"}) {
+		testing.expect(t, interface_has_member(node_iface, m), m)
+	}
+	parent_node := find_interface_decl(prog, "ParentNode")
+	for m in ([?]string{"children", "append", "prepend", "replaceChildren", "querySelector", "querySelectorAll"}) {
+		testing.expect(t, interface_has_member(parent_node, m), m)
+	}
+	child_node := find_interface_decl(prog, "ChildNode")
+	for m in ([?]string{"after", "before", "remove", "replaceWith"}) {
+		testing.expect(t, interface_has_member(child_node, m), m)
+	}
+	doc_iface := find_interface_decl(prog, "Document")
+	for m in ([?]string{"createDocumentFragment", "createElementNS", "createComment", "createTextNode", "adoptedStyleSheets"}) {
+		testing.expect(t, interface_has_member(doc_iface, m), m)
+	}
+
+	// 2. Observers, Events, WebSocket, EventSource, Channels, WindowOrWorkerGlobalScope.
+	for iface_name in ([?]string{
+		"CompositionEvent", "FormDataEvent", "CloseEvent", "MessageEvent",
+		"MutationObserver", "MutationRecord", "MutationObserverInit",
+		"ResizeObserver", "ResizeObserverEntry", "ResizeObserverSize", "ResizeObserverOptions",
+		"IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit",
+		"WebSocket", "WebSocketEventMap", "EventSource", "EventSourceInit", "EventSourceEventMap",
+		"BroadcastChannel", "MessageChannel", "MessagePort", "WindowOrWorkerGlobalScope",
+	}) {
+		testing.expect(t, find_interface_decl(prog, iface_name) != nil, iface_name)
+	}
+	for var_name in ([?]string{
+		"CompositionEvent", "FormDataEvent", "CloseEvent", "MessageEvent",
+		"MutationObserver", "ResizeObserver", "IntersectionObserver",
+		"WebSocket", "EventSource", "BroadcastChannel", "MessageChannel", "MessagePort",
+	}) {
+		testing.expect(t, has_var_decl(prog, var_name), var_name)
+	}
+	for ta_name in ([?]string{
+		"RequestInfo", "BinaryType",
+		"MutationCallback", "ResizeObserverCallback", "IntersectionObserverCallback",
+	}) {
+		testing.expect(t, has_type_alias_decl(prog, ta_name), ta_name)
+	}
+	evt_iface := find_interface_decl(prog, "Event")
+	testing.expect(t, interface_has_member(evt_iface, "isTrusted"))
+	win_iface := find_interface_decl(prog, "Window")
+	testing.expect(t, win_iface != nil && len(win_iface.extends) >= 2)
+
+	// 3. WebCrypto, Cache API, ES2021 WeakRef/FinalizationRegistry, and ES2022 Intl.
+	for iface_name in ([?]string{
+		"Cache", "CacheStorage", "CacheQueryOptions", "MultiCacheQueryOptions",
+		"Algorithm", "RsaHashedImportParams", "RsaPssParams", "EcdsaParams",
+		"EcKeyImportParams", "HmacImportParams", "RsaOtherPrimesInfo", "JsonWebKey", "CryptoKeyPair",
+		"WeakRef", "WeakRefConstructor", "FinalizationRegistry", "FinalizationRegistryConstructor",
+	}) {
+		testing.expect(t, find_interface_decl(prog, iface_name) != nil, iface_name)
+	}
+	for ta_name in ([?]string{
+		"AlgorithmIdentifier", "HashAlgorithmIdentifier", "KeyAlgorithm",
+		"NamedCurve", "KeyFormat", "KeyType", "KeyUsage",
+	}) {
+		testing.expect(t, has_type_alias_decl(prog, ta_name), ta_name)
+	}
+	for var_name in ([?]string{"Cache", "CacheStorage", "caches", "WeakRef", "FinalizationRegistry", "eval"}) {
+		testing.expect(t, has_var_decl(prog, var_name), var_name)
+	}
+	testing.expect(t, has_namespace_decl(prog, "Intl"))
+	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "type LocalesArgument"))
+	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "interface Segmenter"))
+}

@@ -67,14 +67,17 @@ interface TypedPropertyDescriptor<T> {
 	set?: (value: T) => void;
 }
 
+type _PropKeyPred = (v: PropertyKey) => boolean;
+type _ObjBool = (o: any) => boolean;
+
 interface Object {
 	constructor: Function;
 	toString(): string;
 	toLocaleString(): string;
 	valueOf(): Object;
-	hasOwnProperty(v: PropertyKey): boolean;
+	hasOwnProperty: _PropKeyPred;
 	isPrototypeOf(v: Object): boolean;
-	propertyIsEnumerable(v: PropertyKey): boolean;
+	propertyIsEnumerable: _PropKeyPred;
 }
 
 interface ObjectConstructor {
@@ -95,9 +98,9 @@ interface ObjectConstructor {
 	freeze<T extends { [idx: string]: U | null | undefined | object }, U extends string | bigint | number | boolean | symbol>(o: T): Readonly<T>;
 	freeze<T>(o: T): Readonly<T>;
 	preventExtensions<T>(o: T): T;
-	isSealed(o: any): boolean;
-	isFrozen(o: any): boolean;
-	isExtensible(o: any): boolean;
+	isSealed: _ObjBool;
+	isFrozen: _ObjBool;
+	isExtensible: _ObjBool;
 	keys(o: object): string[];
 	values<T>(o: { [s: string]: T } | ArrayLike<T>): T[];
 	values(o: {}): any[];
@@ -113,10 +116,12 @@ interface ObjectConstructor {
 }
 declare var Object: ObjectConstructor;
 
+type _FnVar = (this: Function, thisArg: any, ...argArray: any[]) => any;
+
 interface Function {
 	apply(this: Function, thisArg: any, argArray?: any): any;
-	call(this: Function, thisArg: any, ...argArray: any[]): any;
-	bind(this: Function, thisArg: any, ...argArray: any[]): any;
+	call: _FnVar;
+	bind: _FnVar;
 	toString(): string;
 	prototype: any;
 	readonly length: number;
@@ -154,6 +159,12 @@ interface IArguments {
 	[Symbol.iterator](): IterableIterator<any>;
 }
 
+type _StrNum = (searchString: string, position?: number) => number;
+type _StrBool = (searchString: string, position?: number) => boolean;
+type _StrPad = (maxLength: number, fillString?: string) => string;
+type _StrLoc = (locales?: string | string[]) => string;
+type _StrRep = (searchValue: string | RegExp, replaceValue: string | ((substring: string, ...args: any[]) => string)) => string;
+
 interface String {
 	readonly length: number;
 	readonly [index: number]: string;
@@ -163,32 +174,29 @@ interface String {
 	charCodeAt(index: number): number;
 	codePointAt(pos: number): number | undefined;
 	concat(...strings: string[]): string;
-	indexOf(searchString: string, position?: number): number;
-	lastIndexOf(searchString: string, position?: number): number;
-	includes(searchString: string, position?: number): boolean;
-	startsWith(searchString: string, position?: number): boolean;
-	endsWith(searchString: string, endPosition?: number): boolean;
+	indexOf: _StrNum;
+	lastIndexOf: _StrNum;
+	includes: _StrBool;
+	startsWith: _StrBool;
+	endsWith: _StrBool;
 	slice(start?: number, end?: number): string;
 	substring(start: number, end?: number): string;
 	split(splitter: string | RegExp, limit?: number): string[];
 	match(matcher: string | RegExp): RegExpMatchArray | null;
 	matchAll(regexp: RegExp): IterableIterator<RegExpExecArray>;
 	normalize(form?: "NFC" | "NFD" | "NFKC" | "NFKD" | (string & {})): string;
-	replace(searchValue: string | RegExp, replaceValue: string): string;
-	replace(searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string;
-	replaceAll(searchValue: string | RegExp, replaceValue: string): string;
-	replaceAll(searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string;
-	replaceAll(searchValue: string | RegExp, replaceValue: string | ((substring: string, ...args: any[]) => string)): string;
+	replace: _StrRep;
+	replaceAll: _StrRep;
 	search(regexp: string | RegExp): number;
 	toLowerCase(): string;
 	toUpperCase(): string;
-	toLocaleLowerCase(locales?: string | string[]): string;
-	toLocaleUpperCase(locales?: string | string[]): string;
+	toLocaleLowerCase: _StrLoc;
+	toLocaleUpperCase: _StrLoc;
 	trim(): string;
 	trimStart(): string;
 	trimEnd(): string;
-	padStart(maxLength: number, fillString?: string): string;
-	padEnd(maxLength: number, fillString?: string): string;
+	padStart: _StrPad;
+	padEnd: _StrPad;
 	repeat(count: number): string;
 	at(index: number): string | undefined;
 	localeCompare(that: string, locales?: string | string[], options?: any): number;
@@ -216,11 +224,14 @@ interface BooleanConstructor {
 }
 declare var Boolean: BooleanConstructor;
 
+type _NumFmt = (digits?: number) => string;
+type _UnkPred = (number: unknown) => boolean;
+
 interface Number {
 	toString(radix?: number): string;
-	toFixed(fractionDigits?: number): string;
-	toExponential(fractionDigits?: number): string;
-	toPrecision(precision?: number): string;
+	toFixed: _NumFmt;
+	toExponential: _NumFmt;
+	toPrecision: _NumFmt;
 	valueOf(): number;
 }
 
@@ -236,11 +247,11 @@ interface NumberConstructor {
 	readonly MAX_SAFE_INTEGER: number;
 	readonly MIN_SAFE_INTEGER: number;
 	readonly EPSILON: number;
-	isFinite(number: unknown): boolean;
-	isInteger(number: unknown): boolean;
-	isNaN(number: unknown): boolean;
-	isSafeInteger(number: unknown): boolean;
-	parseFloat(string: string): number;
+	isFinite: _UnkPred;
+	isInteger: _UnkPred;
+	isNaN: _UnkPred;
+	isSafeInteger: _UnkPred;
+	parseFloat: _StrOp<number>;
 	parseInt(string: string, radix?: number): number;
 }
 declare var Number: NumberConstructor;
@@ -343,14 +354,16 @@ interface Date {
 	setTime(time: number): number;
 }
 
+type _DateArgs = [year: number, monthIndex: number, date?: number, hours?: number, minutes?: number, seconds?: number, ms?: number];
+
 interface DateConstructor {
 	new (): Date;
 	new (value: number | string | Date): Date;
-	new (year: number, monthIndex: number, date?: number, hours?: number, minutes?: number, seconds?: number, ms?: number): Date;
+	new (...args: _DateArgs): Date;
 	(): string;
 	readonly prototype: Date;
-	parse(s: string): number;
-	UTC(year: number, monthIndex: number, date?: number, hours?: number, minutes?: number, seconds?: number, ms?: number): number;
+	parse: _StrOp<number>;
+	UTC(...args: _DateArgs): number;
 	now(): number;
 }
 declare var Date: DateConstructor;
@@ -403,18 +416,21 @@ declare var AggregateError: {
 
 // --- Proxy & Reflect ---
 
+type _TrapObj<T, R = boolean> = (target: T) => R;
+type _TrapKey<T, R = boolean> = (target: T, p: string | symbol) => R;
+
 interface ProxyHandler<T extends object> {
 	apply?(target: T, thisArg: any, argArray: any[]): any;
 	construct?(target: T, argArray: any[], newTarget: Function): object;
 	defineProperty?(target: T, property: string | symbol, attributes: PropertyDescriptor): boolean;
-	deleteProperty?(target: T, p: string | symbol): boolean;
+	deleteProperty?: _TrapKey<T>;
 	get?(target: T, p: string | symbol, receiver: any): any;
-	getOwnPropertyDescriptor?(target: T, p: string | symbol): PropertyDescriptor | undefined;
-	getPrototypeOf?(target: T): object | null;
-	has?(target: T, p: string | symbol): boolean;
-	isExtensible?(target: T): boolean;
-	ownKeys?(target: T): ArrayLike<string | symbol>;
-	preventExtensions?(target: T): boolean;
+	getOwnPropertyDescriptor?: _TrapKey<T, PropertyDescriptor | undefined>;
+	getPrototypeOf?: _TrapObj<T, object | null>;
+	has?: _TrapKey<T>;
+	isExtensible?: _TrapObj<T>;
+	ownKeys?: _TrapObj<T, ArrayLike<string | symbol>>;
+	preventExtensions?: _TrapObj<T>;
 	set?(target: T, p: string | symbol, newValue: any, receiver: any): boolean;
 	setPrototypeOf?(target: T, v: object | null): boolean;
 }
@@ -426,19 +442,21 @@ interface ProxyConstructor {
 declare var Proxy: ProxyConstructor;
 
 declare namespace Reflect {
+	type _ObjFn<R = boolean> = (target: object) => R;
+	type _KeyPred = (target: object, propertyKey: PropertyKey) => boolean;
 	function apply<T, A extends readonly any[], R>(target: (this: T, ...args: A) => R, thisArgument: T, argumentsList: Readonly<A>): R;
 	function apply(target: Function | ((...args: any[]) => any), thisArgument: any, argumentsList: ArrayLike<any>): any;
 	function construct<A extends readonly any[], R>(target: new (...args: A) => R, argumentsList: Readonly<A>, newTarget?: new (...args: any) => any): R;
 	function construct(target: Function | (new (...args: any[]) => any), argumentsList: ArrayLike<any>, newTarget?: Function | (new (...args: any[]) => any)): any;
 	function defineProperty(target: object, propertyKey: PropertyKey, attributes: PropertyDescriptor & ThisType<any>): boolean;
-	function deleteProperty(target: object, propertyKey: PropertyKey): boolean;
+	const deleteProperty: _KeyPred;
 	function get<T extends object, P extends PropertyKey>(target: T, propertyKey: P, receiver?: unknown): P extends keyof T ? T[P] : any;
 	function getOwnPropertyDescriptor<T extends object, P extends PropertyKey>(target: T, propertyKey: P): TypedPropertyDescriptor<P extends keyof T ? T[P] : any> | undefined;
-	function getPrototypeOf(target: object): object | null;
-	function has(target: object, propertyKey: PropertyKey): boolean;
-	function isExtensible(target: object): boolean;
-	function ownKeys(target: object): (string | symbol)[];
-	function preventExtensions(target: object): boolean;
+	const getPrototypeOf: _ObjFn<object | null>;
+	const has: _KeyPred;
+	const isExtensible: _ObjFn;
+	const ownKeys: _ObjFn<(string | symbol)[]>;
+	const preventExtensions: _ObjFn;
 	function set<T extends object, P extends PropertyKey>(target: T, propertyKey: P, value: P extends keyof T ? T[P] : any, receiver?: any): boolean;
 	function set(target: object, propertyKey: PropertyKey, value: any, receiver?: any): boolean;
 	function setPrototypeOf(target: object, proto: object | null): boolean;
@@ -479,8 +497,6 @@ interface IterableIterator<T> extends Iterator<T>, Iterable<T> {
 }
 
 interface Generator<T = unknown, TReturn = any, TNext = any> extends Iterator<T, TReturn, TNext>, Iterable<T> {
-	next(): IteratorResult<T, TReturn>;
-	next(value: TNext): IteratorResult<T, TReturn>;
 	return(value: TReturn): IteratorResult<T, TReturn>;
 	throw(e: any): IteratorResult<T, TReturn>;
 	[Symbol.iterator](): Generator<T, TReturn, TNext>;
@@ -502,8 +518,6 @@ interface AsyncIterableIterator<T> extends AsyncIterator<T>, AsyncIterable<T> {
 }
 
 interface AsyncGenerator<T = unknown, TReturn = any, TNext = any> extends AsyncIterator<T, TReturn, TNext>, AsyncIterable<T> {
-	next(): Promise<IteratorResult<T, TReturn>>;
-	next(value: TNext): Promise<IteratorResult<T, TReturn>>;
 	return(value: TReturn | PromiseLike<TReturn>): Promise<IteratorResult<T, TReturn>>;
 	throw(e: any): Promise<IteratorResult<T, TReturn>>;
 	[Symbol.asyncIterator](): AsyncGenerator<T, TReturn, TNext>;
@@ -662,6 +676,8 @@ interface PromiseRejectedResult {
 
 type PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult;
 
+type _PromiseRace = <T>(values: Iterable<T | PromiseLike<T>>) => Promise<Awaited<T>>;
+
 interface PromiseConstructor {
 	readonly prototype: Promise<any>;
 	new <T>(executor: (resolve: (value: T | PromiseLike<T>) => void, reject: (reason?: any) => void) => void): Promise<T>;
@@ -669,8 +685,8 @@ interface PromiseConstructor {
 	all<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>[]>;
 	allSettled<T extends readonly unknown[] | []>(values: T): Promise<{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }>;
 	allSettled<T>(values: Iterable<T | PromiseLike<T>>): Promise<PromiseSettledResult<Awaited<T>>[]>;
-	race<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>>;
-	any<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>>;
+	race: _PromiseRace;
+	any: _PromiseRace;
 	reject<T = never>(reason?: any): Promise<T>;
 	resolve(): Promise<void>;
 	resolve<T>(value: T): Promise<Awaited<T>>;
@@ -689,18 +705,11 @@ interface ReadonlyMap<K, V> extends Iterable<[K, V]> {
 	[Symbol.iterator](): IterableIterator<[K, V]>;
 }
 
-interface Map<K, V> extends Iterable<[K, V]> {
+interface Map<K, V> extends ReadonlyMap<K, V> {
 	clear(): void;
 	delete(key: K): boolean;
 	forEach(callbackfn: _ForEachCb<V, K, Map<K, V>>, thisArg?: any): void;
-	get(key: K): V | undefined;
-	has(key: K): boolean;
 	set(key: K, value: V): this;
-	readonly size: number;
-	entries(): IterableIterator<[K, V]>;
-	keys(): IterableIterator<K>;
-	values(): IterableIterator<V>;
-	[Symbol.iterator](): IterableIterator<[K, V]>;
 }
 
 interface MapConstructor {
@@ -721,17 +730,11 @@ interface ReadonlySet<T> extends Iterable<T> {
 	[Symbol.iterator](): IterableIterator<T>;
 }
 
-interface Set<T> extends Iterable<T> {
+interface Set<T> extends ReadonlySet<T> {
 	add(value: T): this;
 	clear(): void;
 	delete(value: T): boolean;
 	forEach(callbackfn: _ForEachCb<T, T, Set<T>>, thisArg?: any): void;
-	has(value: T): boolean;
-	readonly size: number;
-	entries(): IterableIterator<[T, T]>;
-	keys(): IterableIterator<T>;
-	values(): IterableIterator<T>;
-	[Symbol.iterator](): IterableIterator<T>;
 }
 
 interface SetConstructor {
@@ -765,6 +768,40 @@ interface WeakSetConstructor {
 }
 declare var WeakSet: WeakSetConstructor;
 
+interface WeakRef<T extends WeakKey> {
+	readonly [Symbol.toStringTag]: "WeakRef";
+	deref(): T | undefined;
+}
+interface WeakRefConstructor {
+	readonly prototype: WeakRef<any>;
+	new <T extends WeakKey>(target: T): WeakRef<T>;
+}
+declare var WeakRef: WeakRefConstructor;
+
+interface FinalizationRegistry<T> {
+	readonly [Symbol.toStringTag]: "FinalizationRegistry";
+	register(target: WeakKey, heldValue: T, unregisterToken?: WeakKey): void;
+	unregister(unregisterToken: WeakKey): boolean;
+}
+interface FinalizationRegistryConstructor {
+	readonly prototype: FinalizationRegistry<any>;
+	new <T>(cleanupCallback: (heldValue: T) => void): FinalizationRegistry<T>;
+}
+declare var FinalizationRegistry: FinalizationRegistryConstructor;
+
+declare namespace Intl {
+	type UnicodeBCP47LocaleIdentifier = string;
+	type LocalesArgument = UnicodeBCP47LocaleIdentifier | Locale | readonly (UnicodeBCP47LocaleIdentifier | Locale)[] | undefined;
+	interface Locale { baseName: string; language: string; region?: string; script?: string; toString(): string }
+	const Locale: _Ctor2<Locale, UnicodeBCP47LocaleIdentifier | Locale, Record<string, any>>;
+	interface SegmenterOptions { localeMatcher?: "best fit" | "lookup"; granularity?: "grapheme" | "word" | "sentence" }
+	interface SegmentData { segment: string; index: number; input: string; isWordLike?: boolean }
+	interface Segments { containing(codeUnitIndex?: number): SegmentData | undefined; [Symbol.iterator](): IterableIterator<SegmentData> }
+	interface Segmenter { segment(input: string): Segments; resolvedOptions(): { locale: string; granularity: "grapheme" | "word" | "sentence" } }
+	const Segmenter: _Ctor2Opt<Segmenter, LocalesArgument, SegmenterOptions> & { supportedLocalesOf(locales: LocalesArgument, options?: SegmenterOptions): string[] };
+	function supportedValuesOf(key: "calendar" | "collation" | "currency" | "numberingSystem" | "timeZone" | "unit"): string[];
+}
+
 // --- Binary & TypedArray Types (ES2022 / TS 5.7+) ---
 
 interface ArrayBuffer {
@@ -779,15 +816,18 @@ interface ArrayBufferConstructor {
 }
 declare var ArrayBuffer: ArrayBufferConstructor;
 
+interface _Ctor<T> { prototype: T; new (): T }
+interface _Ctor1<T, A> { prototype: T; new (a?: A): T }
+interface _Ctor1Req<T, A> { prototype: T; new (a: A): T }
+interface _Ctor2<T, A, B> { prototype: T; new (a: A, b?: B): T }
+interface _Ctor2Opt<T, A, B> { prototype: T; new (a?: A, b?: B): T }
+
 interface SharedArrayBuffer {
 	readonly byteLength: number;
 	slice(begin?: number, end?: number): SharedArrayBuffer;
 	readonly [Symbol.toStringTag]: "SharedArrayBuffer";
 }
-declare var SharedArrayBuffer: {
-	readonly prototype: SharedArrayBuffer;
-	new (byteLength?: number): SharedArrayBuffer;
-};
+declare var SharedArrayBuffer: _Ctor1<SharedArrayBuffer, number>;
 
 type ArrayBufferLike = ArrayBuffer | SharedArrayBuffer;
 
@@ -797,31 +837,42 @@ interface ArrayBufferView<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike
 	readonly byteOffset: number;
 }
 
+type _DvGet<R = number> = (byteOffset: number, littleEndian?: boolean) => R;
+type _DvGet1 = (byteOffset: number) => number;
+type _DvSet<V = number> = (byteOffset: number, value: V, littleEndian?: boolean) => void;
+type _DvSet1 = (byteOffset: number, value: number) => void;
+
 interface DataView<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends ArrayBufferView<TArrayBuffer> {
-	getFloat32(byteOffset: number, littleEndian?: boolean): number;
-	getFloat64(byteOffset: number, littleEndian?: boolean): number;
-	getInt8(byteOffset: number): number;
-	getInt16(byteOffset: number, littleEndian?: boolean): number;
-	getInt32(byteOffset: number, littleEndian?: boolean): number;
-	getUint8(byteOffset: number): number;
-	getUint16(byteOffset: number, littleEndian?: boolean): number;
-	getUint32(byteOffset: number, littleEndian?: boolean): number;
-	getBigInt64(byteOffset: number, littleEndian?: boolean): bigint;
-	getBigUint64(byteOffset: number, littleEndian?: boolean): bigint;
-	setFloat32(byteOffset: number, value: number, littleEndian?: boolean): void;
-	setFloat64(byteOffset: number, value: number, littleEndian?: boolean): void;
-	setInt8(byteOffset: number, value: number): void;
-	setInt16(byteOffset: number, value: number, littleEndian?: boolean): void;
-	setInt32(byteOffset: number, value: number, littleEndian?: boolean): void;
-	setUint8(byteOffset: number, value: number): void;
-	setUint16(byteOffset: number, value: number, littleEndian?: boolean): void;
-	setUint32(byteOffset: number, value: number, littleEndian?: boolean): void;
-	setBigInt64(byteOffset: number, value: bigint, littleEndian?: boolean): void;
-	setBigUint64(byteOffset: number, value: bigint, littleEndian?: boolean): void;
+	getFloat32: _DvGet;
+	getFloat64: _DvGet;
+	getInt8: _DvGet1;
+	getInt16: _DvGet;
+	getInt32: _DvGet;
+	getUint8: _DvGet1;
+	getUint16: _DvGet;
+	getUint32: _DvGet;
+	getBigInt64: _DvGet<bigint>;
+	getBigUint64: _DvGet<bigint>;
+	setFloat32: _DvSet;
+	setFloat64: _DvSet;
+	setInt8: _DvSet1;
+	setInt16: _DvSet;
+	setInt32: _DvSet;
+	setUint8: _DvSet1;
+	setUint16: _DvSet;
+	setUint32: _DvSet;
+	setBigInt64: _DvSet<bigint>;
+	setBigUint64: _DvSet<bigint>;
 }
 declare var DataView: {
 	readonly prototype: DataView<ArrayBufferLike>;
 	new <TArrayBuffer extends ArrayBufferLike = ArrayBuffer>(buffer: TArrayBuffer, byteOffset?: number, byteLength?: number): DataView<TArrayBuffer>;
+};
+
+type _IdxFn<T, R = number> = (searchElement: T, fromIndex?: number) => R;
+type _TypedRed<T, A> = {
+	(callbackfn: _ArrRed<T, A, T>, initialValue?: T): T;
+	<U>(callbackfn: _ArrRed<T, A, U>, initialValue: U): U;
 };
 
 interface _TypedArray<TSelf, TElem, TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends ArrayBufferView<TArrayBuffer>, Iterable<TElem> {
@@ -830,26 +881,24 @@ interface _TypedArray<TSelf, TElem, TArrayBuffer extends ArrayBufferLike = Array
 	[index: number]: TElem;
 	at(index: number): TElem | undefined;
 	copyWithin(target: number, start: number, end?: number): this;
-	every(predicate: _ArrCb<TElem, this, unknown>, thisArg?: any): boolean;
+	every: _CbCall<_ArrCb<TElem, this, unknown>, boolean>;
 	fill(value: TElem, start?: number, end?: number): this;
-	filter(predicate: _ArrCb<TElem, this, any>, thisArg?: any): TSelf;
-	find(predicate: _ArrCb<TElem, this, boolean>, thisArg?: any): TElem | undefined;
-	findIndex(predicate: _ArrCb<TElem, this, boolean>, thisArg?: any): number;
-	forEach(callbackfn: _ArrCb<TElem, this, void>, thisArg?: any): void;
-	includes(searchElement: TElem, fromIndex?: number): boolean;
-	indexOf(searchElement: TElem, fromIndex?: number): number;
+	filter: _CbCall<_ArrCb<TElem, this, any>, TSelf>;
+	find: _CbCall<_ArrCb<TElem, this, boolean>, TElem | undefined>;
+	findIndex: _CbCall<_ArrCb<TElem, this, boolean>, number>;
+	forEach: _CbCall<_ArrCb<TElem, this, void>, void>;
+	includes: _IdxFn<TElem, boolean>;
+	indexOf: _IdxFn<TElem>;
 	join(separator?: string): string;
-	lastIndexOf(searchElement: TElem, fromIndex?: number): number;
-	map(callbackfn: _ArrCb<TElem, this, TElem>, thisArg?: any): TSelf;
-	reduce(callbackfn: _ArrRed<TElem, this, TElem>, initialValue?: TElem): TElem;
-	reduce<U>(callbackfn: _ArrRed<TElem, this, U>, initialValue: U): U;
-	reduceRight(callbackfn: _ArrRed<TElem, this, TElem>, initialValue?: TElem): TElem;
-	reduceRight<U>(callbackfn: _ArrRed<TElem, this, U>, initialValue: U): U;
+	lastIndexOf: _IdxFn<TElem>;
+	map: _CbCall<_ArrCb<TElem, this, TElem>, TSelf>;
+	reduce: _TypedRed<TElem, this>;
+	reduceRight: _TypedRed<TElem, this>;
 	reverse(): this;
 	set(array: ArrayLike<TElem>, offset?: number): void;
 	slice(start?: number, end?: number): TSelf;
 	subarray(begin?: number, end?: number): this;
-	some(predicate: _ArrCb<TElem, this, unknown>, thisArg?: any): boolean;
+	some: _CbCall<_ArrCb<TElem, this, unknown>, boolean>;
 	sort(compareFn?: (a: TElem, b: TElem) => number | bigint): this;
 	toString(): string;
 	entries(): IterableIterator<[number, TElem]>;
@@ -911,12 +960,18 @@ interface TextDecoder {
 	readonly ignoreBOM: boolean;
 	decode(input?: BufferSource | SharedArrayBuffer, options?: { stream?: boolean }): string;
 }
-declare var TextDecoder: {
-	prototype: TextDecoder;
-	new (label?: string, options?: { fatal?: boolean; ignoreBOM?: boolean }): TextDecoder;
-};
+declare var TextDecoder: _Ctor2Opt<TextDecoder, string, { fatal?: boolean; ignoreBOM?: boolean }>;
 
 // --- Global Built-ins & Minimal DOM ---
+
+type _Num1 = (x: number) => number;
+type _NumVar = (...values: number[]) => number;
+type _LogFn = (...data: any[]) => void;
+type _StrOp<R = void> = (key: string) => R;
+type _StrKV<V = string, R = void> = (key: string, value: V) => R;
+type _NumPred = (n: number) => boolean;
+type _TimerFn = (handler: (...args: any[]) => void, timeout?: number, ...args: any[]) => number;
+type _ClearTimer = (id?: number) => void;
 
 interface Math {
 	readonly E: number;
@@ -924,17 +979,17 @@ interface Math {
 	readonly LN2: number;
 	readonly PI: number;
 	readonly SQRT2: number;
-	abs(x: number): number;
-	ceil(x: number): number;
-	floor(x: number): number;
-	max(...values: number[]): number;
-	min(...values: number[]): number;
+	abs: _Num1;
+	ceil: _Num1;
+	floor: _Num1;
+	max: _NumVar;
+	min: _NumVar;
 	pow(x: number, y: number): number;
 	random(): number;
-	round(x: number): number;
-	sqrt(x: number): number;
-	trunc(x: number): number;
-	sign(x: number): number;
+	round: _Num1;
+	sqrt: _Num1;
+	trunc: _Num1;
+	sign: _Num1;
 }
 declare var Math: Math;
 
@@ -947,44 +1002,65 @@ declare var JSON: JSON;
 interface Console {
 	assert(condition?: boolean, ...data: any[]): void;
 	clear(): void;
-	debug(...data: any[]): void;
-	error(...data: any[]): void;
-	info(...data: any[]): void;
-	log(...data: any[]): void;
-	trace(...data: any[]): void;
-	warn(...data: any[]): void;
+	debug: _LogFn;
+	error: _LogFn;
+	info: _LogFn;
+	log: _LogFn;
+	trace: _LogFn;
+	warn: _LogFn;
 }
 declare var console: Console;
 
+declare var eval: _StrOp<any>;
 declare function parseInt(string: string, radix?: number): number;
-declare function parseFloat(string: string): number;
-declare function isNaN(number: number): boolean;
-declare function isFinite(number: number): boolean;
-declare function encodeURI(uri: string): string;
-declare function decodeURI(encodedURI: string): string;
+declare var parseFloat: _StrOp<number>;
+declare var isNaN: _NumPred;
+declare var isFinite: _NumPred;
+declare var encodeURI: _StrOp<string>;
+declare var decodeURI: _StrOp<string>;
 declare function encodeURIComponent(uriComponent: string | number | boolean): string;
-declare function decodeURIComponent(encodedURIComponent: string): string;
-declare function atob(data: string): string;
-declare function btoa(data: string): string;
+declare var decodeURIComponent: _StrOp<string>;
+declare var atob: _StrOp<string>;
+declare var btoa: _StrOp<string>;
 declare var NaN: number;
 declare var Infinity: number;
 declare var undefined: undefined;
 
-declare function setTimeout(handler: (...args: any[]) => void, timeout?: number, ...args: any[]): number;
-declare function clearTimeout(id?: number): void;
-declare function setInterval(handler: (...args: any[]) => void, timeout?: number, ...args: any[]): number;
-declare function clearInterval(id?: number): void;
+declare var setTimeout: _TimerFn;
+declare var clearTimeout: _ClearTimer;
+declare var setInterval: _TimerFn;
+declare var clearInterval: _ClearTimer;
 declare function queueMicrotask(callback: () => void): void;
 declare function structuredClone<T>(value: T, options?: { transfer?: any[] }): T;
 
 // --- Web Streams, Fetch, Files, URL, Crypto, Performance ---
 
+type _CbCall<F, R> = (callbackfn: F, thisArg?: any) => R;
+type _ReasonFn = (reason?: any) => Promise<void>;
+type _AnyFn = (e?: any) => void;
+type _SCb<C = any> = (c: C) => any;
+type _OptCb = (r?: any) => any;
 type _PipeOpts = { preventAbort?: boolean; preventCancel?: boolean; preventClose?: boolean; signal?: AbortSignal };
 type _Strat<T = any> = { highWaterMark?: number; size?(chunk: T): number };
 
+interface _IndexList<T> {
+	readonly length: number;
+	readonly [index: number]: T;
+	item(index: number): T | null;
+	[Symbol.iterator](): IterableIterator<T>;
+}
+
+interface _KVIter<V, P> extends Iterable<[string, V]> {
+	forEach: _CbCall<_ForEachCb<V, string, P>, void>;
+	entries(): IterableIterator<[string, V]>;
+	keys(): IterableIterator<string>;
+	values(): IterableIterator<V>;
+	[Symbol.iterator](): IterableIterator<[string, V]>;
+}
+
 interface ReadableStreamDefaultReader<R = any> {
 	readonly closed: Promise<undefined>;
-	cancel(reason?: any): Promise<void>;
+	cancel: _ReasonFn;
 	read(): Promise<{ done: false; value: R } | { done: true; value?: R }>;
 	releaseLock(): void;
 }
@@ -992,11 +1068,11 @@ interface ReadableStreamDefaultController<R = any> {
 	readonly desiredSize: number | null;
 	close(): void;
 	enqueue(chunk?: R): void;
-	error(e?: any): void;
+	error: _AnyFn;
 }
 interface ReadableStream<R = any> extends AsyncIterable<R> {
 	readonly locked: boolean;
-	cancel(reason?: any): Promise<void>;
+	cancel: _ReasonFn;
 	getReader(options?: { mode?: "byob" }): ReadableStreamDefaultReader<R>;
 	pipeThrough<T>(transform: { readable: ReadableStream<T>; writable: WritableStream<R> }, options?: _PipeOpts): ReadableStream<T>;
 	pipeTo(destination: WritableStream<R>, options?: _PipeOpts): Promise<void>;
@@ -1006,33 +1082,33 @@ interface ReadableStream<R = any> extends AsyncIterable<R> {
 }
 declare var ReadableStream: {
 	prototype: ReadableStream;
-	new <R = any>(underlyingSource?: { start?(c: ReadableStreamDefaultController<R>): any; pull?(c: ReadableStreamDefaultController<R>): any; cancel?(r?: any): any; type?: "bytes" }, strategy?: _Strat<R>): ReadableStream<R>;
+	new <R = any>(underlyingSource?: { start?: _SCb<ReadableStreamDefaultController<R>>; pull?: _SCb<ReadableStreamDefaultController<R>>; cancel?: _OptCb; type?: "bytes" }, strategy?: _Strat<R>): ReadableStream<R>;
 };
 
 interface WritableStreamDefaultWriter<W = any> {
 	readonly closed: Promise<void>;
 	readonly desiredSize: number | null;
 	readonly ready: Promise<void>;
-	abort(reason?: any): Promise<void>;
+	abort: _ReasonFn;
 	close(): Promise<void>;
 	releaseLock(): void;
 	write(chunk?: W): Promise<void>;
 }
 interface WritableStream<W = any> {
 	readonly locked: boolean;
-	abort(reason?: any): Promise<void>;
+	abort: _ReasonFn;
 	close(): Promise<void>;
 	getWriter(): WritableStreamDefaultWriter<W>;
 }
 declare var WritableStream: {
 	prototype: WritableStream;
-	new <W = any>(underlyingSink?: { abort?(r?: any): any; close?(): any; start?(c: any): any; write?(chunk: W, c: any): any }, strategy?: _Strat<W>): WritableStream<W>;
+	new <W = any>(underlyingSink?: { abort?: _OptCb; close?(): any; start?: _SCb; write?(chunk: W, c: any): any }, strategy?: _Strat<W>): WritableStream<W>;
 };
 
 interface TransformStreamDefaultController<O = any> {
 	readonly desiredSize: number | null;
 	enqueue(chunk?: O): void;
-	error(reason?: any): void;
+	error: _AnyFn;
 	terminate(): void;
 }
 interface TransformStream<I = any, O = any> {
@@ -1041,7 +1117,7 @@ interface TransformStream<I = any, O = any> {
 }
 declare var TransformStream: {
 	prototype: TransformStream;
-	new <I = any, O = any>(transformer?: { flush?(c: TransformStreamDefaultController<O>): any; start?(c: TransformStreamDefaultController<O>): any; transform?(chunk: I, c: TransformStreamDefaultController<O>): any }, ws?: _Strat<I>, rs?: _Strat<O>): TransformStream<I, O>;
+	new <I = any, O = any>(transformer?: { flush?: _SCb<TransformStreamDefaultController<O>>; start?: _SCb<TransformStreamDefaultController<O>>; transform?(chunk: I, c: TransformStreamDefaultController<O>): any }, ws?: _Strat<I>, rs?: _Strat<O>): TransformStream<I, O>;
 };
 
 type HeadersInit = [string, string][] | string[][] | Record<string, string> | Headers;
@@ -1054,22 +1130,19 @@ type RequestRedirect = "error" | "follow" | "manual";
 type ResponseType = "basic" | "cors" | "default" | "error" | "opaque" | "opaqueredirect";
 
 interface Headers extends Iterable<[string, string]> {
-	append(name: string, value: string): void;
-	delete(name: string): void;
-	get(name: string): string | null;
+	append: _StrKV;
+	delete: _StrOp;
+	get: _StrOp<string | null>;
 	getSetCookie(): string[];
-	has(name: string): boolean;
-	set(name: string, value: string): void;
-	forEach(callbackfn: _ForEachCb<string, string, Headers>, thisArg?: any): void;
+	has: _StrOp<boolean>;
+	set: _StrKV;
+	forEach: _CbCall<_ForEachCb<string, string, Headers>, void>;
 	entries(): IterableIterator<[string, string]>;
 	keys(): IterableIterator<string>;
 	values(): IterableIterator<string>;
 	[Symbol.iterator](): IterableIterator<[string, string]>;
 }
-declare var Headers: {
-	prototype: Headers;
-	new (init?: HeadersInit): Headers;
-};
+declare var Headers: _Ctor1<Headers, HeadersInit>;
 
 interface Blob {
 	readonly size: number;
@@ -1080,10 +1153,9 @@ interface Blob {
 	stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
 	text(): Promise<string>;
 }
-declare var Blob: {
-	prototype: Blob;
-	new (blobParts?: (BufferSource | Blob | string)[], options?: { endings?: "native" | "transparent"; type?: string }): Blob;
-};
+type _BlobPart = BufferSource | Blob | string;
+type _BlobOpts = { endings?: "native" | "transparent"; type?: string };
+declare var Blob: _Ctor2Opt<Blob, _BlobPart[], _BlobOpts>;
 
 interface File extends Blob {
 	readonly lastModified: number;
@@ -1092,28 +1164,23 @@ interface File extends Blob {
 }
 declare var File: {
 	prototype: File;
-	new (fileBits: (BufferSource | Blob | string)[], fileName: string, options?: { endings?: "native" | "transparent"; type?: string; lastModified?: number }): File;
+	new (fileBits: _BlobPart[], fileName: string, options?: _BlobOpts & { lastModified?: number }): File;
 };
+
+interface FileList extends _IndexList<File> {}
+declare var FileList: _Ctor<FileList>;
 
 type FormDataEntryValue = File | string;
 
-interface FormData extends Iterable<[string, FormDataEntryValue]> {
+interface FormData extends _KVIter<FormDataEntryValue, FormData> {
 	append(name: string, value: string | Blob, fileName?: string): void;
-	delete(name: string): void;
-	get(name: string): FormDataEntryValue | null;
-	getAll(name: string): FormDataEntryValue[];
-	has(name: string): boolean;
+	delete: _StrOp;
+	get: _StrOp<FormDataEntryValue | null>;
+	getAll: _StrOp<FormDataEntryValue[]>;
+	has: _StrOp<boolean>;
 	set(name: string, value: string | Blob, fileName?: string): void;
-	forEach(callbackfn: _ForEachCb<FormDataEntryValue, string, FormData>, thisArg?: any): void;
-	entries(): IterableIterator<[string, FormDataEntryValue]>;
-	keys(): IterableIterator<string>;
-	values(): IterableIterator<FormDataEntryValue>;
-	[Symbol.iterator](): IterableIterator<[string, FormDataEntryValue]>;
 }
-declare var FormData: {
-	prototype: FormData;
-	new (form?: HTMLElement): FormData;
-};
+declare var FormData: _Ctor1<FormData, HTMLElement>;
 
 interface RequestInit {
 	body?: BodyInit | null;
@@ -1147,7 +1214,7 @@ declare var AbortSignal: {
 
 interface AbortController {
 	readonly signal: AbortSignal;
-	abort(reason?: any): void;
+	abort: _AnyFn;
 }
 declare var AbortController: _Ctor<AbortController>;
 
@@ -1177,10 +1244,9 @@ interface Request extends Body {
 	readonly url: string;
 	clone(): Request;
 }
-declare var Request: {
-	prototype: Request;
-	new (input: string | URL | Request, init?: RequestInit): Request;
-};
+type RequestInfo = Request | string;
+type _Req = RequestInfo | URL;
+declare var Request: _Ctor2<Request, _Req, RequestInit>;
 
 interface ResponseInit {
 	headers?: HeadersInit;
@@ -1206,43 +1272,61 @@ declare var Response: {
 	redirect(url: string | URL, status?: number): Response;
 };
 
-declare function fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;
+declare function fetch(input: _Req, init?: RequestInit): Promise<Response>;
 
-interface URLSearchParams extends Iterable<[string, string]> {
+type _CacheQ<R> = (request: _Req, options?: CacheQueryOptions) => Promise<R>;
+interface CacheQueryOptions { ignoreMethod?: boolean; ignoreSearch?: boolean; ignoreVary?: boolean }
+interface MultiCacheQueryOptions extends CacheQueryOptions { cacheName?: string }
+interface Cache {
+	add(request: _Req): Promise<void>;
+	addAll(requests: Iterable<RequestInfo>): Promise<void>;
+	delete: _CacheQ<boolean>;
+	keys(request?: _Req, options?: CacheQueryOptions): Promise<readonly Request[]>;
+	match: _CacheQ<Response | undefined>;
+	matchAll(request?: _Req, options?: CacheQueryOptions): Promise<readonly Response[]>;
+	put(request: _Req, response: Response): Promise<void>;
+}
+declare var Cache: _Ctor<Cache>;
+interface CacheStorage {
+	delete: _StrOp<Promise<boolean>>;
+	has: _StrOp<Promise<boolean>>;
+	keys(): Promise<string[]>;
+	match(request: _Req, options?: MultiCacheQueryOptions): Promise<Response | undefined>;
+	open: _StrOp<Promise<Cache>>;
+}
+declare var CacheStorage: _Ctor<CacheStorage>;
+declare var caches: CacheStorage;
+
+interface URLSearchParams extends _KVIter<string, URLSearchParams> {
 	readonly size: number;
-	append(name: string, value: string): void;
+	append: _StrKV;
 	delete(name: string, value?: string): void;
-	get(name: string): string | null;
-	getAll(name: string): string[];
+	get: _StrOp<string | null>;
+	getAll: _StrOp<string[]>;
 	has(name: string, value?: string): boolean;
-	set(name: string, value: string): void;
+	set: _StrKV;
 	sort(): void;
 	toString(): string;
-	forEach(callbackfn: _ForEachCb<string, string, URLSearchParams>, thisArg?: any): void;
-	entries(): IterableIterator<[string, string]>;
-	keys(): IterableIterator<string>;
-	values(): IterableIterator<string>;
-	[Symbol.iterator](): IterableIterator<[string, string]>;
 }
-declare var URLSearchParams: {
-	prototype: URLSearchParams;
-	new (init?: string[][] | Record<string, string> | string | URLSearchParams): URLSearchParams;
-};
+declare var URLSearchParams: _Ctor1<URLSearchParams, string[][] | Record<string, string> | string | URLSearchParams>;
 
-interface URL {
+interface _URLBase {
 	hash: string;
 	host: string;
 	hostname: string;
 	href: string;
 	readonly origin: string;
-	password: string;
 	pathname: string;
 	port: string;
 	protocol: string;
 	search: string;
+	toString(): string;
+}
+
+interface URL extends _URLBase {
+	password: string;
 	readonly searchParams: URLSearchParams;
 	username: string;
-	toString(): string;
 	toJSON(): string;
 }
 declare var URL: {
@@ -1254,28 +1338,48 @@ declare var URL: {
 	revokeObjectURL(url: string): void;
 };
 
-type _Alg = string | Record<string, any>;
+interface Algorithm { name: string }
+type KeyAlgorithm = Algorithm;
+type AlgorithmIdentifier = Algorithm | string;
+type HashAlgorithmIdentifier = AlgorithmIdentifier;
+type NamedCurve = string;
+type _RawKeyFormat = "pkcs8" | "raw" | "spki";
+type KeyFormat = "jwk" | _RawKeyFormat;
+type KeyType = "private" | "public" | "secret";
+type KeyUsage = "decrypt" | "deriveBits" | "deriveKey" | "encrypt" | "sign" | "unwrapKey" | "verify" | "wrapKey";
+interface RsaHashedImportParams extends Algorithm { hash: HashAlgorithmIdentifier }
+interface RsaPssParams extends Algorithm { saltLength: number }
+interface EcdsaParams extends Algorithm { hash: HashAlgorithmIdentifier }
+interface EcKeyImportParams extends Algorithm { namedCurve: NamedCurve }
+interface HmacImportParams extends Algorithm { hash: HashAlgorithmIdentifier; length?: number }
+interface RsaOtherPrimesInfo { d?: string; r?: string; t?: string }
+interface JsonWebKey { alg?: string; crv?: string; d?: string; dp?: string; dq?: string; e?: string; ext?: boolean; k?: string; key_ops?: string[]; kty?: string; n?: string; oth?: RsaOtherPrimesInfo[]; p?: string; q?: string; qi?: string; use?: string; x?: string; y?: string }
+interface CryptoKeyPair { privateKey: CryptoKey; publicKey: CryptoKey }
+
+type _Alg = AlgorithmIdentifier | Record<string, any>;
+type _Usages = readonly KeyUsage[];
+type _CryOp = (algorithm: _Alg, key: CryptoKey, data: BufferSource) => Promise<ArrayBuffer>;
 interface CryptoKey {
-	readonly algorithm: Record<string, any>;
+	readonly algorithm: KeyAlgorithm;
 	readonly extractable: boolean;
-	readonly type: "private" | "public" | "secret";
-	readonly usages: string[];
+	readonly type: KeyType;
+	readonly usages: KeyUsage[];
 }
 interface SubtleCrypto {
-	decrypt(algorithm: _Alg, key: CryptoKey, data: BufferSource): Promise<ArrayBuffer>;
+	decrypt: _CryOp;
 	deriveBits(algorithm: _Alg, baseKey: CryptoKey, length?: number | null): Promise<ArrayBuffer>;
-	deriveKey(algorithm: _Alg, baseKey: CryptoKey, derivedKeyType: _Alg, extractable: boolean, keyUsages: readonly string[]): Promise<CryptoKey>;
+	deriveKey(algorithm: _Alg, baseKey: CryptoKey, derivedKeyType: _Alg, extractable: boolean, keyUsages: _Usages): Promise<CryptoKey>;
 	digest(algorithm: _Alg, data: BufferSource): Promise<ArrayBuffer>;
-	encrypt(algorithm: _Alg, key: CryptoKey, data: BufferSource): Promise<ArrayBuffer>;
-	exportKey(format: "jwk", key: CryptoKey): Promise<Record<string, any>>;
-	exportKey(format: string, key: CryptoKey): Promise<ArrayBuffer>;
-	generateKey(algorithm: _Alg, extractable: boolean, keyUsages: readonly string[]): Promise<{ privateKey: CryptoKey; publicKey: CryptoKey } | CryptoKey>;
-	importKey(format: "jwk", keyData: Record<string, any>, algorithm: _Alg, extractable: boolean, keyUsages: readonly string[]): Promise<CryptoKey>;
-	importKey(format: string, keyData: BufferSource, algorithm: _Alg, extractable: boolean, keyUsages: readonly string[]): Promise<CryptoKey>;
-	sign(algorithm: _Alg, key: CryptoKey, data: BufferSource): Promise<ArrayBuffer>;
-	unwrapKey(format: string, wrappedKey: BufferSource, unwrappingKey: CryptoKey, unwrapAlgorithm: _Alg, unwrappedKeyAlgorithm: _Alg, extractable: boolean, keyUsages: readonly string[]): Promise<CryptoKey>;
+	encrypt: _CryOp;
+	exportKey(format: "jwk", key: CryptoKey): Promise<JsonWebKey>;
+	exportKey(format: _RawKeyFormat, key: CryptoKey): Promise<ArrayBuffer>;
+	generateKey(algorithm: _Alg, extractable: boolean, keyUsages: _Usages): Promise<CryptoKeyPair | CryptoKey>;
+	importKey(format: "jwk", keyData: JsonWebKey, algorithm: _Alg, extractable: boolean, keyUsages: _Usages): Promise<CryptoKey>;
+	importKey(format: _RawKeyFormat, keyData: BufferSource, algorithm: _Alg, extractable: boolean, keyUsages: _Usages): Promise<CryptoKey>;
+	sign: _CryOp;
+	unwrapKey(format: KeyFormat, wrappedKey: BufferSource, unwrappingKey: CryptoKey, unwrapAlgorithm: _Alg, unwrappedKeyAlgorithm: _Alg, extractable: boolean, keyUsages: _Usages): Promise<CryptoKey>;
 	verify(algorithm: _Alg, key: CryptoKey, signature: BufferSource, data: BufferSource): Promise<boolean>;
-	wrapKey(format: string, key: CryptoKey, wrappingKey: CryptoKey, wrapAlgorithm: _Alg): Promise<ArrayBuffer>;
+	wrapKey(format: KeyFormat, key: CryptoKey, wrappingKey: CryptoKey, wrapAlgorithm: _Alg): Promise<ArrayBuffer>;
 }
 interface Crypto {
 	readonly subtle: SubtleCrypto;
@@ -1285,13 +1389,14 @@ interface Crypto {
 declare var Crypto: _Ctor<Crypto>;
 declare var crypto: Crypto;
 
+type _OptStrFn = (name?: string) => void;
 interface Performance extends EventTarget {
 	readonly timeOrigin: number;
 	now(): number;
 	mark(name: string, options?: any): any;
 	measure(name: string, start?: any, end?: string): any;
-	clearMarks(name?: string): void;
-	clearMeasures(name?: string): void;
+	clearMarks: _OptStrFn;
+	clearMeasures: _OptStrFn;
 	getEntries(): any[];
 	getEntriesByName(name: string, type?: string): any[];
 	getEntriesByType(type: string): any[];
@@ -1300,8 +1405,10 @@ interface Performance extends EventTarget {
 declare var Performance: _Ctor<Performance>;
 declare var performance: Performance;
 
-interface _Ctor<T> { prototype: T; new (): T }
 interface _EventCtor<T> { prototype: T; new (type: string, eventInitDict?: EventInit): T }
+type _EvtFn<T, E> = (this: T, ev: E) => any;
+type _AddEvt = boolean | AddEventListenerOptions;
+type _RmEvt = boolean | EventListenerOptions;
 
 interface EventInit {
 	bubbles?: boolean;
@@ -1314,6 +1421,7 @@ interface Event {
 	readonly cancelable: boolean;
 	readonly currentTarget: EventTarget | null;
 	readonly defaultPrevented: boolean;
+	readonly isTrusted: boolean;
 	readonly target: EventTarget | null;
 	readonly timeStamp: number;
 	readonly type: string;
@@ -1341,14 +1449,18 @@ interface UIEvent extends Event {
 }
 declare var UIEvent: _EventCtor<UIEvent>;
 
-interface MouseEvent extends UIEvent {
+interface _ModKeys {
 	readonly altKey: boolean;
+	readonly ctrlKey: boolean;
+	readonly metaKey: boolean;
+	readonly shiftKey: boolean;
+}
+
+interface MouseEvent extends UIEvent, _ModKeys {
 	readonly button: number;
 	readonly buttons: number;
 	readonly clientX: number;
 	readonly clientY: number;
-	readonly ctrlKey: boolean;
-	readonly metaKey: boolean;
 	readonly movementX: number;
 	readonly movementY: number;
 	readonly offsetX: number;
@@ -1358,7 +1470,6 @@ interface MouseEvent extends UIEvent {
 	readonly relatedTarget: EventTarget | null;
 	readonly screenX: number;
 	readonly screenY: number;
-	readonly shiftKey: boolean;
 	readonly x: number;
 	readonly y: number;
 	getModifierState(keyArg: string): boolean;
@@ -1390,16 +1501,12 @@ interface DragEvent extends MouseEvent {
 }
 declare var DragEvent: _EventCtor<DragEvent>;
 
-interface KeyboardEvent extends UIEvent {
-	readonly altKey: boolean;
+interface KeyboardEvent extends UIEvent, _ModKeys {
 	readonly code: string;
-	readonly ctrlKey: boolean;
 	readonly isComposing: boolean;
 	readonly key: string;
 	readonly location: number;
-	readonly metaKey: boolean;
 	readonly repeat: boolean;
-	readonly shiftKey: boolean;
 	getModifierState(keyArg: string): boolean;
 }
 declare var KeyboardEvent: _EventCtor<KeyboardEvent>;
@@ -1416,12 +1523,24 @@ interface InputEvent extends UIEvent {
 }
 declare var InputEvent: _EventCtor<InputEvent>;
 
-interface TouchEvent extends UIEvent {
-	readonly altKey: boolean;
-	readonly ctrlKey: boolean;
-	readonly metaKey: boolean;
-	readonly shiftKey: boolean;
+interface CompositionEvent extends UIEvent {
+	readonly data: string;
 }
+declare var CompositionEvent: _EventCtor<CompositionEvent>;
+
+interface FormDataEvent extends Event {
+	readonly formData: FormData;
+}
+declare var FormDataEvent: _Ctor2<FormDataEvent, string, EventInit & { formData: FormData }>;
+
+interface CloseEvent extends Event {
+	readonly code: number;
+	readonly reason: string;
+	readonly wasClean: boolean;
+}
+declare var CloseEvent: _Ctor2<CloseEvent, string, EventInit & { code?: number; reason?: string; wasClean?: boolean }>;
+
+interface TouchEvent extends UIEvent, _ModKeys {}
 declare var TouchEvent: _EventCtor<TouchEvent>;
 
 interface ClipboardEvent extends Event {
@@ -1447,10 +1566,12 @@ interface MessageEvent<T = any> extends Event {
 	readonly data: T;
 	readonly lastEventId: string;
 	readonly origin: string;
+	readonly ports: readonly MessagePort[];
+	readonly source: Window | MessagePort | null;
 }
 declare var MessageEvent: {
 	prototype: MessageEvent;
-	new <T>(type: string, eventInitDict?: EventInit): MessageEvent<T>;
+	new <T>(type: string, eventInitDict?: EventInit & { data?: T; origin?: string }): MessageEvent<T>;
 };
 
 interface HashChangeEvent extends Event {
@@ -1467,15 +1588,15 @@ interface StorageEvent extends Event {
 	readonly storageArea: Storage | null;
 	readonly url: string;
 }
-interface TransitionEvent extends Event {
+interface _TimedCssEvent extends Event {
 	readonly elapsedTime: number;
-	readonly propertyName: string;
 	readonly pseudoElement: string;
 }
-interface AnimationEvent extends Event {
+interface TransitionEvent extends _TimedCssEvent {
+	readonly propertyName: string;
+}
+interface AnimationEvent extends _TimedCssEvent {
 	readonly animationName: string;
-	readonly elapsedTime: number;
-	readonly pseudoElement: string;
 }
 
 interface GlobalEventHandlersEventMap {
@@ -1488,6 +1609,9 @@ interface GlobalEventHandlersEventMap {
 	"blur": FocusEvent;
 	"change": Event;
 	"click": MouseEvent;
+	"compositionend": CompositionEvent;
+	"compositionstart": CompositionEvent;
+	"compositionupdate": CompositionEvent;
 	"contextmenu": MouseEvent;
 	"copy": ClipboardEvent;
 	"cut": ClipboardEvent;
@@ -1503,6 +1627,7 @@ interface GlobalEventHandlersEventMap {
 	"focus": FocusEvent;
 	"focusin": FocusEvent;
 	"focusout": FocusEvent;
+	"formdata": FormDataEvent;
 	"input": Event;
 	"keydown": KeyboardEvent;
 	"keypress": KeyboardEvent;
@@ -1567,6 +1692,8 @@ interface EventListenerObject {
 	handleEvent(object: Event): void;
 }
 
+type _EvtListener = EventListener | EventListenerObject;
+
 interface EventListenerOptions {
 	capture?: boolean;
 }
@@ -1578,31 +1705,39 @@ interface AddEventListenerOptions extends EventListenerOptions {
 }
 
 interface EventTarget {
-	addEventListener(type: string, callback: EventListener | EventListenerObject | null, options?: AddEventListenerOptions | boolean): void;
+	addEventListener(type: string, callback: _EvtListener | null, options?: _AddEvt): void;
 	dispatchEvent(event: Event): boolean;
-	removeEventListener(type: string, callback: EventListener | EventListenerObject | null, options?: EventListenerOptions | boolean): void;
+	removeEventListener(type: string, callback: _EvtListener | null, options?: _RmEvt): void;
 }
 declare var EventTarget: _Ctor<EventTarget>;
 
-interface NodeList {
-	readonly length: number;
-	readonly [index: number]: Node;
-	item(index: number): Node | null;
-	forEach(callbackfn: _ForEachCb<Node, number, NodeList>, thisArg?: any): void;
-	[Symbol.iterator](): IterableIterator<Node>;
+interface _TypedEventTarget<TSelf, TMap> extends EventTarget {
+	addEventListener<K extends keyof TMap>(type: K, listener: _EvtFn<TSelf, TMap[K]>, options?: _AddEvt): void;
+	addEventListener(type: string, listener: _EvtListener, options?: _AddEvt): void;
+	removeEventListener<K extends keyof TMap>(type: K, listener: _EvtFn<TSelf, TMap[K]>, options?: _RmEvt): void;
+	removeEventListener(type: string, listener: _EvtListener, options?: _RmEvt): void;
+}
+
+interface NodeList extends _IndexList<Node> {
+	forEach: _CbCall<_ForEachCb<Node, number, NodeList>, void>;
 }
 
 interface NodeListOf<TNode extends Node> extends NodeList {
-	readonly length: number;
 	readonly [index: number]: TNode;
 	item(index: number): TNode;
-	forEach(callbackfn: _ForEachCb<TNode, number, NodeListOf<TNode>>, thisArg?: any): void;
+	forEach: _CbCall<_ForEachCb<TNode, number, NodeListOf<TNode>>, void>;
 	entries(): IterableIterator<[number, TNode]>;
 	keys(): IterableIterator<number>;
 	values(): IterableIterator<TNode>;
 	[Symbol.iterator](): IterableIterator<TNode>;
 }
 
+type _RectInit = { height?: number; width?: number; x?: number; y?: number };
+interface _RectCtor<T> {
+	prototype: T;
+	new (x?: number, y?: number, width?: number, height?: number): T;
+	fromRect(other?: _RectInit): T;
+}
 interface DOMRectReadOnly {
 	readonly bottom: number;
 	readonly height: number;
@@ -1614,6 +1749,7 @@ interface DOMRectReadOnly {
 	readonly y: number;
 	toJSON(): any;
 }
+declare var DOMRectReadOnly: _RectCtor<DOMRectReadOnly>;
 
 interface DOMRect extends DOMRectReadOnly {
 	height: number;
@@ -1621,16 +1757,46 @@ interface DOMRect extends DOMRectReadOnly {
 	x: number;
 	y: number;
 }
-declare var DOMRect: {
-	prototype: DOMRect;
-	new (x?: number, y?: number, width?: number, height?: number): DOMRect;
-};
+declare var DOMRect: _RectCtor<DOMRect>;
+
+interface StyleSheet {
+	disabled: boolean;
+	readonly href: string | null;
+	readonly media: any;
+	readonly ownerNode: Element | null;
+	readonly parentStyleSheet: CSSStyleSheet | null;
+	readonly title: string | null;
+	readonly type: string;
+}
+declare var StyleSheet: _Ctor<StyleSheet>;
+
+interface CSSRule {
+	cssText: string;
+	readonly parentRule: CSSRule | null;
+	readonly parentStyleSheet: CSSStyleSheet | null;
+	readonly type: number;
+}
+declare var CSSRule: _Ctor<CSSRule>;
+
+interface CSSRuleList extends _IndexList<CSSRule> {}
+declare var CSSRuleList: _Ctor<CSSRuleList>;
+
+interface CSSStyleSheet extends StyleSheet {
+	readonly cssRules: CSSRuleList;
+	readonly ownerRule: CSSRule | null;
+	readonly rules: CSSRuleList;
+	deleteRule(index: number): void;
+	insertRule(rule: string, index?: number): number;
+	replace(text: string): Promise<CSSStyleSheet>;
+	replaceSync(text: string): void;
+}
+declare var CSSStyleSheet: _Ctor1<CSSStyleSheet, { baseURL?: string; disabled?: boolean; media?: string }>;
 
 interface CSSStyleDeclaration {
 	cssText: string;
 	readonly length: number;
-	getPropertyValue(property: string): string;
-	removeProperty(property: string): string;
+	getPropertyValue: _StrOp<string>;
+	removeProperty: _StrOp<string>;
 	setProperty(property: string, value: string | null, priority?: string): void;
 	item(index: number): string;
 	readonly [index: number]: string;
@@ -1659,6 +1825,10 @@ interface CSSStyleDeclaration {
 }
 declare var CSSStyleDeclaration: _Ctor<CSSStyleDeclaration>;
 
+type _NodeOrStr = Node | string;
+type _NodesFn = (...nodes: _NodeOrStr[]) => void;
+type _DataRange<R = void> = (offset: number, count: number) => R;
+
 interface Node extends EventTarget {
 	readonly childNodes: NodeList;
 	readonly firstChild: Node | null;
@@ -1666,24 +1836,94 @@ interface Node extends EventTarget {
 	readonly nextSibling: Node | null;
 	readonly nodeName: string;
 	readonly nodeType: number;
+	nodeValue: string | null;
+	readonly ownerDocument: Document | null;
 	readonly parentElement: HTMLElement | null;
 	readonly parentNode: Node | null;
+	readonly previousSibling: Node | null;
 	textContent: string | null;
 	appendChild<T extends Node>(node: T): T;
-	removeChild<T extends Node>(child: T): T;
 	cloneNode(deep?: boolean): Node;
+	contains(other: Node | null): boolean;
+	hasChildNodes(): boolean;
+	insertBefore<T extends Node>(node: T, child: Node | null): T;
+	removeChild<T extends Node>(child: T): T;
+	replaceChild<T extends Node>(node: Node, child: T): T;
 }
 declare var Node: _Ctor<Node>;
 
-interface DocumentFragment extends Node {
+interface ChildNode extends Node {
+	after: _NodesFn;
+	before: _NodesFn;
+	remove(): void;
+	replaceWith: _NodesFn;
+}
+
+interface HTMLCollection extends _IndexList<Element> {
+	namedItem: _StrOp<Element | null>;
+}
+declare var HTMLCollection: _Ctor<HTMLCollection>;
+interface HTMLCollectionOf<T extends Element> extends _IndexList<T> {
+	namedItem: _StrOp<T | null>;
+}
+
+interface ParentNode extends Node {
+	readonly childElementCount: number;
+	readonly children: HTMLCollection;
+	readonly firstElementChild: Element | null;
+	readonly lastElementChild: Element | null;
+	append: _NodesFn;
+	prepend: _NodesFn;
+	replaceChildren: _NodesFn;
 	querySelector<K extends keyof HTMLElementTagNameMap>(selectors: K): HTMLElementTagNameMap[K] | null;
 	querySelector<E extends Element = Element>(selectors: string): E | null;
 	querySelectorAll<K extends keyof HTMLElementTagNameMap>(selectors: K): NodeListOf<HTMLElementTagNameMap[K]>;
 	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
 }
+
+interface CharacterData extends Node, ChildNode {
+	data: string;
+	readonly length: number;
+	appendData: _StrOp;
+	deleteData: _DataRange;
+	insertData(offset: number, data: string): void;
+	replaceData(offset: number, count: number, data: string): void;
+	substringData: _DataRange<string>;
+}
+declare var CharacterData: _Ctor<CharacterData>;
+
+interface Text extends CharacterData {
+	readonly wholeText: string;
+	splitText(offset: number): Text;
+}
+declare var Text: _Ctor1<Text, string>;
+
+interface Comment extends CharacterData {}
+declare var Comment: _Ctor1<Comment, string>;
+
+interface Attr extends Node {
+	readonly localName: string;
+	readonly name: string;
+	readonly namespaceURI: string | null;
+	readonly ownerElement: Element | null;
+	readonly prefix: string | null;
+	readonly specified: boolean;
+	value: string;
+}
+declare var Attr: _Ctor<Attr>;
+
+interface NamedNodeMap extends _IndexList<Attr> {
+	getNamedItem: _StrOp<Attr | null>;
+	removeNamedItem: _StrOp<Attr>;
+	setNamedItem(attr: Attr): Attr | null;
+}
+declare var NamedNodeMap: _Ctor<NamedNodeMap>;
+
+interface DocumentFragment extends Node, ParentNode {}
 declare var DocumentFragment: _Ctor<DocumentFragment>;
 
 interface ShadowRoot extends DocumentFragment {
+	adoptedStyleSheets: CSSStyleSheet[];
 	readonly host: Element;
 	readonly mode: "open" | "closed";
 	innerHTML: string;
@@ -1700,80 +1940,77 @@ interface DOMTokenList {
 	value: string;
 	readonly [index: number]: string;
 	add(...tokens: string[]): void;
-	contains(token: string): boolean;
+	contains: _StrOp<boolean>;
 	item(index: number): string | null;
 	remove(...tokens: string[]): void;
-	replace(token: string, newToken: string): boolean;
+	replace: _StrKV<string, boolean>;
 	toggle(token: string, force?: boolean): boolean;
-	forEach(callbackfn: _ForEachCb<string, number, DOMTokenList>, thisArg?: any): void;
+	forEach: _CbCall<_ForEachCb<string, number, DOMTokenList>, void>;
 	[Symbol.iterator](): IterableIterator<string>;
 }
 declare var DOMTokenList: _Ctor<DOMTokenList>;
 
-interface Element extends Node {
+interface Element extends Node, ChildNode, ParentNode, _TypedEventTarget<Element, ElementEventMap> {
+	readonly attributes: NamedNodeMap;
 	id: string;
 	className: string;
 	readonly classList: DOMTokenList;
 	innerHTML: string;
 	outerHTML: string;
 	readonly localName: string;
+	readonly shadowRoot: ShadowRoot | null;
 	readonly tagName: string;
-	readonly firstElementChild: Element | null;
-	readonly lastElementChild: Element | null;
 	readonly nextElementSibling: Element | null;
 	readonly previousElementSibling: Element | null;
-	getAttribute(qualifiedName: string): string | null;
-	setAttribute(qualifiedName: string, value: string): void;
-	removeAttribute(qualifiedName: string): void;
-	hasAttribute(qualifiedName: string): boolean;
+	attachShadow(init: { mode: "open" | "closed" }): ShadowRoot;
+	getAttribute: _StrOp<string | null>;
+	setAttribute: _StrKV;
+	removeAttribute: _StrOp;
+	hasAttribute: _StrOp<boolean>;
 	toggleAttribute(qualifiedName: string, force?: boolean): boolean;
-	matches(selectors: string): boolean;
+	matches: _StrOp<boolean>;
 	closest<K extends keyof HTMLElementTagNameMap>(selector: K): HTMLElementTagNameMap[K] | null;
 	closest<E extends Element = Element>(selectors: string): E | null;
 	getBoundingClientRect(): DOMRect;
-	remove(): void;
-	querySelector<K extends keyof HTMLElementTagNameMap>(selectors: K): HTMLElementTagNameMap[K] | null;
-	querySelector<E extends Element = Element>(selectors: string): E | null;
-	querySelectorAll<K extends keyof HTMLElementTagNameMap>(selectors: K): NodeListOf<HTMLElementTagNameMap[K]>;
-	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
-	addEventListener<K extends keyof ElementEventMap>(type: K, listener: (this: Element, ev: ElementEventMap[K]) => any, options?: boolean | AddEventListenerOptions): void;
-	addEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | AddEventListenerOptions): void;
-	removeEventListener<K extends keyof ElementEventMap>(type: K, listener: (this: Element, ev: ElementEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
-	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
 }
 declare var Element: _Ctor<Element>;
 
-interface HTMLElement extends Element {
+interface _StylableElement extends Element {
 	readonly dataset: DOMStringMap;
 	readonly style: CSSStyleDeclaration;
+	tabIndex: number;
+	blur(): void;
+	focus(): void;
+}
+interface SVGElement extends _StylableElement {}
+declare var SVGElement: _Ctor<SVGElement>;
+interface MathMLElement extends _StylableElement {}
+declare var MathMLElement: _Ctor<MathMLElement>;
+
+interface HTMLElement extends _StylableElement {
 	dir: string;
 	hidden: boolean;
 	innerText: string;
 	lang: string;
-	tabIndex: number;
 	title: string;
 	click(): void;
-	focus(): void;
-	blur(): void;
-	addEventListener<K extends keyof HTMLElementEventMap>(type: K, listener: (this: HTMLElement, ev: HTMLElementEventMap[K]) => any, options?: boolean | AddEventListenerOptions): void;
-	addEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | AddEventListenerOptions): void;
-	removeEventListener<K extends keyof HTMLElementEventMap>(type: K, listener: (this: HTMLElement, ev: HTMLElementEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
-	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
+	addEventListener<K extends keyof HTMLElementEventMap>(type: K, listener: _EvtFn<HTMLElement, HTMLElementEventMap[K]>, options?: _AddEvt): void;
+	removeEventListener<K extends keyof HTMLElementEventMap>(type: K, listener: _EvtFn<HTMLElement, HTMLElementEventMap[K]>, options?: _RmEvt): void;
 }
 declare var HTMLElement: _Ctor<HTMLElement>;
 
-interface HTMLAnchorElement extends HTMLElement {
-	download: string;
+interface _LinkEl extends HTMLElement {
 	href: string;
-	rel: string;
 	target: string;
+}
+interface HTMLAnchorElement extends _LinkEl {
+	download: string;
+	rel: string;
 }
 declare var HTMLAnchorElement: _Ctor<HTMLAnchorElement>;
 
-interface HTMLAreaElement extends HTMLElement {
+interface HTMLAreaElement extends _LinkEl {
 	alt: string;
-	href: string;
-	target: string;
 }
 declare var HTMLAreaElement: _Ctor<HTMLAreaElement>;
 
@@ -1802,18 +2039,24 @@ declare var HTMLBodyElement: _Ctor<HTMLBodyElement>;
 interface HTMLBRElement extends HTMLElement {}
 declare var HTMLBRElement: _Ctor<HTMLBRElement>;
 
-interface HTMLButtonElement extends HTMLElement {
+interface _FormCtrl extends HTMLElement {
 	disabled: boolean;
-	readonly form: HTMLFormElement | null;
 	name: string;
-	type: string;
 	value: string;
+}
+
+interface HTMLButtonElement extends _FormCtrl {
+	readonly form: HTMLFormElement | null;
+	type: string;
 }
 declare var HTMLButtonElement: _Ctor<HTMLButtonElement>;
 
-interface HTMLCanvasElement extends HTMLElement {
+interface _SizedEl extends HTMLElement {
 	height: number;
 	width: number;
+}
+
+interface HTMLCanvasElement extends _SizedEl {
 	getContext(contextId: string, options?: any): any;
 	toDataURL(type?: string, quality?: any): string;
 }
@@ -1842,13 +2085,16 @@ interface HTMLFieldSetElement extends HTMLElement {
 }
 declare var HTMLFieldSetElement: _Ctor<HTMLFieldSetElement>;
 
-interface HTMLFormElement extends HTMLElement {
+interface _Validatable {
+	checkValidity(): boolean;
+	reportValidity(): boolean;
+}
+
+interface HTMLFormElement extends HTMLElement, _Validatable {
 	action: string;
 	readonly elements: any;
 	method: string;
 	name: string;
-	checkValidity(): boolean;
-	reportValidity(): boolean;
 	reset(): void;
 	submit(): void;
 }
@@ -1877,36 +2123,33 @@ interface HTMLIFrameElement extends HTMLElement {
 }
 declare var HTMLIFrameElement: _Ctor<HTMLIFrameElement>;
 
-interface HTMLImageElement extends HTMLElement {
+interface HTMLImageElement extends _SizedEl {
 	alt: string;
 	readonly complete: boolean;
-	height: number;
 	loading: string;
 	readonly naturalHeight: number;
 	readonly naturalWidth: number;
 	src: string;
-	width: number;
 }
 declare var HTMLImageElement: _Ctor<HTMLImageElement>;
 
-interface HTMLInputElement extends HTMLElement {
-	checked: boolean;
-	disabled: boolean;
-	files: any;
-	max: string;
-	min: string;
-	multiple: boolean;
-	name: string;
+interface _TextCtrl extends _FormCtrl {
 	placeholder: string;
 	readOnly: boolean;
 	required: boolean;
+	select(): void;
+}
+
+interface HTMLInputElement extends _TextCtrl, _Validatable {
+	checked: boolean;
+	files: FileList | null;
+	readonly form: HTMLFormElement | null;
+	max: string;
+	min: string;
+	multiple: boolean;
 	step: string;
 	type: string;
-	value: string;
 	valueAsNumber: number;
-	checkValidity(): boolean;
-	reportValidity(): boolean;
-	select(): void;
 	setSelectionRange(start: number | null, end: number | null, direction?: string): void;
 }
 declare var HTMLInputElement: _Ctor<HTMLInputElement>;
@@ -1928,6 +2171,7 @@ declare var HTMLLIElement: _Ctor<HTMLLIElement>;
 interface HTMLLinkElement extends HTMLElement {
 	href: string;
 	rel: string;
+	readonly sheet: CSSStyleSheet | null;
 	type: string;
 }
 declare var HTMLLinkElement: _Ctor<HTMLLinkElement>;
@@ -1991,14 +2235,11 @@ interface HTMLScriptElement extends HTMLElement {
 }
 declare var HTMLScriptElement: _Ctor<HTMLScriptElement>;
 
-interface HTMLSelectElement extends HTMLElement {
-	disabled: boolean;
+interface HTMLSelectElement extends _FormCtrl {
 	length: number;
 	multiple: boolean;
-	name: string;
 	required: boolean;
 	selectedIndex: number;
-	value: string;
 }
 declare var HTMLSelectElement: _Ctor<HTMLSelectElement>;
 
@@ -2015,6 +2256,7 @@ declare var HTMLSpanElement: _Ctor<HTMLSpanElement>;
 interface HTMLStyleElement extends HTMLElement {
 	disabled: boolean;
 	media: string;
+	readonly sheet: CSSStyleSheet | null;
 }
 declare var HTMLStyleElement: _Ctor<HTMLStyleElement>;
 
@@ -2042,16 +2284,9 @@ interface HTMLTemplateElement extends HTMLElement {
 }
 declare var HTMLTemplateElement: _Ctor<HTMLTemplateElement>;
 
-interface HTMLTextAreaElement extends HTMLElement {
+interface HTMLTextAreaElement extends _TextCtrl {
 	cols: number;
-	disabled: boolean;
-	name: string;
-	placeholder: string;
-	readOnly: boolean;
-	required: boolean;
 	rows: number;
-	value: string;
-	select(): void;
 }
 declare var HTMLTextAreaElement: _Ctor<HTMLTextAreaElement>;
 
@@ -2063,12 +2298,10 @@ declare var HTMLTitleElement: _Ctor<HTMLTitleElement>;
 interface HTMLUListElement extends HTMLElement {}
 declare var HTMLUListElement: _Ctor<HTMLUListElement>;
 
-interface HTMLVideoElement extends HTMLMediaElement {
-	height: number;
+interface HTMLVideoElement extends HTMLMediaElement, _SizedEl {
 	poster: string;
 	readonly videoHeight: number;
 	readonly videoWidth: number;
-	width: number;
 }
 declare var HTMLVideoElement: _Ctor<HTMLVideoElement>;
 
@@ -2164,39 +2397,31 @@ interface HTMLElementTagNameMap {
 interface Storage {
 	readonly length: number;
 	clear(): void;
-	getItem(key: string): string | null;
+	getItem: _StrOp<string | null>;
 	key(index: number): string | null;
-	removeItem(key: string): void;
-	setItem(key: string, value: string): void;
+	removeItem: _StrOp;
+	setItem: _StrKV;
 	[name: string]: any;
 }
 declare var Storage: _Ctor<Storage>;
 
-interface Location {
-	hash: string;
-	host: string;
-	hostname: string;
-	href: string;
-	readonly origin: string;
-	pathname: string;
-	port: string;
-	protocol: string;
-	search: string;
-	assign(url: string | URL): void;
+type _UrlFn = (url: string | URL) => void;
+interface Location extends _URLBase {
+	assign: _UrlFn;
 	reload(): void;
-	replace(url: string | URL): void;
-	toString(): string;
+	replace: _UrlFn;
 }
 declare var Location: _Ctor<Location>;
 
+type _HistFn = (data: any, unused: string, url?: string | URL | null) => void;
 interface History {
 	readonly length: number;
 	readonly state: any;
 	back(): void;
 	forward(): void;
 	go(delta?: number): void;
-	pushState(data: any, unused: string, url?: string | URL | null): void;
-	replaceState(data: any, unused: string, url?: string | URL | null): void;
+	pushState: _HistFn;
+	replaceState: _HistFn;
 }
 declare var History: _Ctor<History>;
 
@@ -2216,8 +2441,113 @@ interface MediaQueryList extends EventTarget {
 }
 declare var MediaQueryList: _Ctor<MediaQueryList>;
 
-interface Document extends Node {
+type _ObsCb<E, O> = (entries: E[], observer: O) => void;
+interface MutationObserverInit { attributeFilter?: string[]; attributeOldValue?: boolean; attributes?: boolean; characterData?: boolean; characterDataOldValue?: boolean; childList?: boolean; subtree?: boolean }
+interface MutationRecord {
+	readonly addedNodes: NodeList;
+	readonly attributeName: string | null;
+	readonly attributeNamespace: string | null;
+	readonly nextSibling: Node | null;
+	readonly oldValue: string | null;
+	readonly previousSibling: Node | null;
+	readonly removedNodes: NodeList;
+	readonly target: Node;
+	readonly type: "attributes" | "characterData" | "childList";
+}
+type MutationCallback = _ObsCb<MutationRecord, MutationObserver>;
+interface MutationObserver { disconnect(): void; observe(target: Node, options?: MutationObserverInit): void; takeRecords(): MutationRecord[] }
+declare var MutationObserver: _Ctor1Req<MutationObserver, MutationCallback>;
+
+interface ResizeObserverSize { readonly blockSize: number; readonly inlineSize: number }
+interface ResizeObserverOptions { box?: "border-box" | "content-box" | "device-pixel-content-box" }
+interface ResizeObserverEntry {
+	readonly borderBoxSize: readonly ResizeObserverSize[];
+	readonly contentBoxSize: readonly ResizeObserverSize[];
+	readonly contentRect: DOMRectReadOnly;
+	readonly devicePixelContentBoxSize: readonly ResizeObserverSize[];
+	readonly target: Element;
+}
+type ResizeObserverCallback = _ObsCb<ResizeObserverEntry, ResizeObserver>;
+interface _ElemObs { disconnect(): void; unobserve(target: Element): void }
+interface ResizeObserver extends _ElemObs { observe(target: Element, options?: ResizeObserverOptions): void }
+declare var ResizeObserver: _Ctor1Req<ResizeObserver, ResizeObserverCallback>;
+
+interface IntersectionObserverInit { root?: Element | Document | null; rootMargin?: string; scrollMargin?: string; threshold?: number | number[] }
+interface IntersectionObserverEntry {
+	readonly boundingClientRect: DOMRectReadOnly;
+	readonly intersectionRatio: number;
+	readonly intersectionRect: DOMRectReadOnly;
+	readonly isIntersecting: boolean;
+	readonly rootBounds: DOMRectReadOnly | null;
+	readonly target: Element;
+	readonly time: number;
+}
+type IntersectionObserverCallback = _ObsCb<IntersectionObserverEntry, IntersectionObserver>;
+interface IntersectionObserver extends _ElemObs {
+	readonly root: Element | Document | null;
+	readonly rootMargin: string;
+	readonly scrollMargin: string;
+	readonly thresholds: readonly number[];
+	observe(target: Element): void;
+	takeRecords(): IntersectionObserverEntry[];
+}
+declare var IntersectionObserver: _Ctor2<IntersectionObserver, IntersectionObserverCallback, IntersectionObserverInit>;
+
+type BinaryType = "arraybuffer" | "blob";
+interface _ESConst { readonly CONNECTING: 0; readonly OPEN: 1; readonly CLOSED: 2 }
+interface _WSConst { readonly CONNECTING: 0; readonly OPEN: 1; readonly CLOSING: 2; readonly CLOSED: 3 }
+interface _NetStream<T, M> extends _TypedEventTarget<T, M> {
+	onerror: _EvtFn<T, Event> | null;
+	onmessage: _EvtFn<T, MessageEvent> | null;
+	onopen: _EvtFn<T, Event> | null;
+	readonly readyState: number;
+	readonly url: string;
+	close(): void;
+}
+
+interface WebSocketEventMap { "close": CloseEvent; "error": Event; "message": MessageEvent; "open": Event }
+interface WebSocket extends _NetStream<WebSocket, WebSocketEventMap>, _WSConst {
+	binaryType: BinaryType;
+	readonly bufferedAmount: number;
+	readonly extensions: string;
+	onclose: _EvtFn<WebSocket, CloseEvent> | null;
+	readonly protocol: string;
+	close(code?: number, reason?: string): void;
+	send(data: _BlobPart): void;
+}
+declare var WebSocket: _Ctor2<WebSocket, string | URL, string | string[]> & _WSConst;
+
+interface EventSourceInit { withCredentials?: boolean }
+interface EventSourceEventMap { "error": Event; "message": MessageEvent; "open": Event }
+interface EventSource extends _NetStream<EventSource, EventSourceEventMap>, _ESConst {
+	readonly withCredentials: boolean;
+}
+declare var EventSource: _Ctor2<EventSource, string | URL, EventSourceInit> & _ESConst;
+
+interface MessageEventMap { "message": MessageEvent; "messageerror": MessageEvent }
+interface _MsgTarget<T> extends _TypedEventTarget<T, MessageEventMap> {
+	onmessage: _EvtFn<T, MessageEvent> | null;
+	onmessageerror: _EvtFn<T, MessageEvent> | null;
+	close(): void;
+}
+interface BroadcastChannel extends _MsgTarget<BroadcastChannel> {
+	readonly name: string;
+	postMessage(message: any): void;
+}
+declare var BroadcastChannel: _Ctor1Req<BroadcastChannel, string>;
+
+interface MessagePort extends _MsgTarget<MessagePort> {
+	postMessage(message: any, transfer?: any[] | { transfer?: any[] }): void;
+	start(): void;
+}
+declare var MessagePort: _Ctor<MessagePort>;
+
+interface MessageChannel { readonly port1: MessagePort; readonly port2: MessagePort }
+declare var MessageChannel: _Ctor<MessageChannel>;
+
+interface Document extends Node, ParentNode, _TypedEventTarget<Document, DocumentEventMap> {
 	readonly activeElement: Element | null;
+	adoptedStyleSheets: CSSStyleSheet[];
 	readonly body: HTMLElement;
 	cookie: string;
 	readonly documentElement: HTMLElement;
@@ -2227,18 +2557,13 @@ interface Document extends Node {
 	readonly readyState: "loading" | "interactive" | "complete";
 	readonly visibilityState: "hidden" | "visible";
 	title: string;
+	createComment: _StrOp<Comment>;
+	createDocumentFragment(): DocumentFragment;
 	createElement<K extends keyof HTMLElementTagNameMap>(tagName: K): HTMLElementTagNameMap[K];
 	createElement(tagName: string): HTMLElement;
-	createTextNode(data: string): Node;
-	getElementById(elementId: string): HTMLElement | null;
-	querySelector<K extends keyof HTMLElementTagNameMap>(selectors: K): HTMLElementTagNameMap[K] | null;
-	querySelector<E extends Element = Element>(selectors: string): E | null;
-	querySelectorAll<K extends keyof HTMLElementTagNameMap>(selectors: K): NodeListOf<HTMLElementTagNameMap[K]>;
-	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
-	addEventListener<K extends keyof DocumentEventMap>(type: K, listener: (this: Document, ev: DocumentEventMap[K]) => any, options?: boolean | AddEventListenerOptions): void;
-	addEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | AddEventListenerOptions): void;
-	removeEventListener<K extends keyof DocumentEventMap>(type: K, listener: (this: Document, ev: DocumentEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
-	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
+	createElementNS(namespaceURI: string | null, qualifiedName: string): Element;
+	createTextNode: _StrOp<Text>;
+	getElementById: _StrOp<HTMLElement | null>;
 }
 declare var Document: _Ctor<Document>;
 
@@ -2246,13 +2571,30 @@ declare function requestAnimationFrame(callback: (time: number) => void): number
 declare function cancelAnimationFrame(handle: number): void;
 declare function matchMedia(query: string): MediaQueryList;
 
-interface Window extends EventTarget {
+interface WindowOrWorkerGlobalScope {
+	readonly caches: CacheStorage;
+	readonly crossOriginIsolated: boolean;
+	readonly crypto: Crypto;
+	readonly isSecureContext: boolean;
+	readonly origin: string;
+	readonly performance: Performance;
+	atob: typeof atob;
+	btoa: typeof btoa;
+	clearInterval: typeof clearInterval;
+	clearTimeout: typeof clearTimeout;
+	fetch: typeof fetch;
+	queueMicrotask: typeof queueMicrotask;
+	reportError: _AnyFn;
+	setInterval: typeof setInterval;
+	setTimeout: typeof setTimeout;
+	structuredClone: typeof structuredClone;
+}
+
+interface Window extends WindowOrWorkerGlobalScope, _TypedEventTarget<Window, WindowEventMap> {
 	readonly document: Document;
 	readonly window: Window;
 	readonly self: Window;
 	readonly console: Console;
-	readonly crypto: Crypto;
-	readonly performance: Performance;
 	get location(): Location;
 	set location(href: string);
 	readonly history: History;
@@ -2264,18 +2606,9 @@ interface Window extends EventTarget {
 	readonly devicePixelRatio: number;
 	readonly scrollX: number;
 	readonly scrollY: number;
-	setTimeout: typeof setTimeout;
-	clearTimeout: typeof clearTimeout;
-	setInterval: typeof setInterval;
-	clearInterval: typeof clearInterval;
-	fetch: typeof fetch;
 	requestAnimationFrame: typeof requestAnimationFrame;
 	cancelAnimationFrame: typeof cancelAnimationFrame;
 	matchMedia: typeof matchMedia;
-	addEventListener<K extends keyof WindowEventMap>(type: K, listener: (this: Window, ev: WindowEventMap[K]) => any, options?: boolean | AddEventListenerOptions): void;
-	addEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | AddEventListenerOptions): void;
-	removeEventListener<K extends keyof WindowEventMap>(type: K, listener: (this: Window, ev: WindowEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
-	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
 }
 declare var Window: _Ctor<Window>;
 
