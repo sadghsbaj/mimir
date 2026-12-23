@@ -1083,14 +1083,15 @@ _drain_pending_constraint_checks :: proc(c: ^Checker) {
 			if c.diags == nil {
 				continue
 			}
-			if !is_type_assignable_to(c, chk.arg, chk.constraint) {
+			check_con := get_type_with_this_argument(c, chk.constraint, chk.arg)
+			if !is_type_assignable_to(c, chk.arg, check_con) {
 				emit_assign_error(
 					c,
 					chk.file_id,
 					chk.span,
 					diag.DIAG_T_TYPE_ARG_CONSTRAINT,
 					chk.arg,
-					chk.constraint,
+					check_con,
 					"type_arg_constraint",
 				)
 			}
@@ -1847,15 +1848,15 @@ _merge_base_type_into_object :: proc(
 			tobj := ct.store_object(&c.store, target)
 			ref_obj = ct.store_object(&c.store, base_id)
 			if tobj != nil && ref_obj != nil {
-				this_tps: [dynamic; 8]ct.Type_Id
-				_collect_hierarchy_this_types(c, target, &this_tps)
+				this_tps: [dynamic; 32]ct.Type_Id
+				_collect_hierarchy_this_types_wide(c, target, &this_tps)
 				if len(this_tps) > 0 {
 					t_tparams := ct.object_type_params(&c.store, tobj)
 					r_targs := ct.object_type_args(&c.store, ref_obj)
 					src_obj_id = target
 					total := len(t_tparams) + len(this_tps)
-					srcs_stack: [16]ct.Type_Id = ---
-					tgts_stack: [16]ct.Type_Id = ---
+					srcs_stack: [32]ct.Type_Id = ---
+					tgts_stack: [32]ct.Type_Id = ---
 					srcs, srcs_heap := _stack_or_heap_alloc(ct.Type_Id, srcs_stack[:], total, c.heap_alloc)
 					tgts, tgts_heap := _stack_or_heap_alloc(ct.Type_Id, tgts_stack[:], total, c.heap_alloc)
 					defer {
@@ -1889,6 +1890,20 @@ _merge_base_type_into_object :: proc(
 
 	if src_obj_id == base_id {
 		ensure_object_members_resolved(c, base_id)
+		// Also rebind polymorphic `this_type`s inherited from non-generic base classes/interfaces
+		// (`interface ZodUUID extends ZodString`), ONLY when `base_id` actually mentions a `this_type`!
+		if dst_this != ct.TYPE_NONE && base_h != nil && (.Reference not_in base_h.object_flags) &&
+			_object_mentions_hierarchy_this(c, base_id) {
+			this_tps: [dynamic; 32]ct.Type_Id
+			_collect_hierarchy_this_types_wide(c, base_id, &this_tps)
+			if len(this_tps) > 0 && !(len(this_tps) == 1 && this_tps[0] == dst_this) {
+				tgts: [32]ct.Type_Id = ---
+				for i in 0 ..< len(this_tps) {
+					tgts[i] = dst_this
+				}
+				inherit_mapper, _ = ct.make_array_mapper(&c.store, this_tps[:], tgts[:len(this_tps)])
+			}
+		}
 	}
 
 	// If `src_obj_id` (or `base_id` / its generic target for a `Type_Reference`) is still
@@ -3915,19 +3930,39 @@ _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct
 		return ct.MAPPER_ID_NONE
 	}
 
-	this_tps: [dynamic; 8]ct.Type_Id
-	_collect_hierarchy_this_types(c, target, &this_tps)
+	this_tps: [dynamic; 32]ct.Type_Id = ---
+	this_tps_len := 0
+	if _object_mentions_hierarchy_this(c, target) {
+		this_tps = {}
+		_collect_hierarchy_this_types_wide(c, target, &this_tps)
+		this_tps_len = len(this_tps)
+	}
+	// Re-fetch `obj` and `tobj` because `_object_mentions_hierarchy_this` may have resolved
+	// `target`'s members and grown `c.store.objects`!
+	obj = ct.store_object(&c.store, ref_id)
+	tobj = ct.store_object(&c.store, target)
+	if obj == nil || tobj == nil {
+		return ct.MAPPER_ID_NONE
+	}
+	if obj.mapper != ct.MAPPER_ID_NONE {
+		return obj.mapper
+	}
 
 	t_tparams := ct.object_type_params(&c.store, tobj)
 	o_targs := ct.object_type_args(&c.store, obj)
 	n_tp := min(len(t_tparams), len(o_targs))
-	total := n_tp + len(this_tps)
+	total := n_tp + this_tps_len
 	if total == 0 {
 		return ct.MAPPER_ID_NONE
 	}
+	if total == 1 && n_tp == 1 {
+		mapper, _ := ct.make_simple_mapper(&c.store, t_tparams[0], o_targs[0])
+		ct.store_object(&c.store, ref_id).mapper = mapper
+		return mapper
+	}
 
-	tp_stack: [16]ct.Type_Id = ---
-	args_stack: [16]ct.Type_Id = ---
+	tp_stack: [32]ct.Type_Id = ---
+	args_stack: [32]ct.Type_Id = ---
 	tp_copy, tp_heap := _stack_or_heap_alloc(ct.Type_Id, tp_stack[:], total, c.heap_alloc)
 	args_copy, args_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], total, c.heap_alloc)
 	if len(tp_copy) != total || len(args_copy) != total {
@@ -3951,9 +3986,13 @@ _get_or_create_ref_mapper :: proc(c: ^Checker, ref_id, target: ct.Type_Id) -> ct
 		tp_copy[i] = t_tparams[i]
 		args_copy[i] = o_targs[i]
 	}
-	for tp, i in this_tps {
-		tp_copy[n_tp + i] = tp
-		args_copy[n_tp + i] = ref_id
+	// Honor explicit `this_type` substitution argument set by `get_type_with_this_argument`!
+	if this_tps_len > 0 {
+		this_arg := obj.this_type if obj.this_type != ct.TYPE_NONE else ref_id
+		for i in 0 ..< this_tps_len {
+			tp_copy[n_tp + i] = this_tps[i]
+			args_copy[n_tp + i] = this_arg
+		}
 	}
 	mapper, _ := ct.make_array_mapper(&c.store, tp_copy, args_copy)
 	ct.store_object(&c.store, ref_id).mapper = mapper
@@ -4537,6 +4576,9 @@ _is_empty_array_literal :: proc "contextless" (expr: ast.Expr) -> bool {
 }
 
 // Collect `obj_id.this_type` and all inherited base `this_type`s into `out` (deduplicated).
+// Note: for `.Reference` views created by `get_type_with_this_argument`, `obj.this_type` stores
+// the replacement `thisArgument` rather than a declared polymorphic `this_type` parameter, so
+// we only collect `obj.this_type` on non-Reference declarations.
 @(private = "package")
 _collect_hierarchy_this_types :: proc(
 	c: ^Checker,
@@ -4555,7 +4597,7 @@ _collect_hierarchy_this_types :: proc(
 	if obj == nil {
 		return
 	}
-	if obj.this_type != ct.TYPE_NONE {
+	if (.Reference not_in h.object_flags) && obj.this_type != ct.TYPE_NONE {
 		dup := false
 		for existing in out {
 			if existing == obj.this_type {
@@ -4572,6 +4614,45 @@ _collect_hierarchy_this_types :: proc(
 	}
 	for bt in ct.object_base_types(&c.store, obj) {
 		_collect_hierarchy_this_types(c, bt, out, depth + 1)
+	}
+}
+
+// Wide collector (`cap == 32`) for deep diamond class/interface hierarchies (e.g. Zod v4).
+@(private = "package")
+_collect_hierarchy_this_types_wide :: proc(
+	c: ^Checker,
+	obj_id: ct.Type_Id,
+	out: ^[dynamic; 32]ct.Type_Id,
+	depth: int = 0,
+) {
+	if depth >= 16 || obj_id == ct.TYPE_NONE || len(out) >= cap(out) {
+		return
+	}
+	h := ct.store_header(&c.store, obj_id)
+	if h == nil || h.kind != .Object {
+		return
+	}
+	obj := ct.store_object(&c.store, obj_id)
+	if obj == nil {
+		return
+	}
+	if (.Reference not_in h.object_flags) && obj.this_type != ct.TYPE_NONE {
+		dup := false
+		for existing in out {
+			if existing == obj.this_type {
+				dup = true
+				break
+			}
+		}
+		if !dup && len(out) < cap(out) {
+			append(out, obj.this_type)
+		}
+	}
+	if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE {
+		_collect_hierarchy_this_types_wide(c, obj.target, out, depth + 1)
+	}
+	for bt in ct.object_base_types(&c.store, obj) {
+		_collect_hierarchy_this_types_wide(c, bt, out, depth + 1)
 	}
 }
 
@@ -4592,8 +4673,8 @@ _instantiate_prop_this_types :: proc(
 	if !has_r_tv && !has_w_tv {
 		return prop
 	}
-	this_tps: [dynamic; 8]ct.Type_Id
-	_collect_hierarchy_this_types(c, owner_obj_id, &this_tps)
+	this_tps: [dynamic; 32]ct.Type_Id
+	_collect_hierarchy_this_types_wide(c, owner_obj_id, &this_tps)
 	if len(this_tps) == 0 {
 		return prop
 	}
@@ -4606,7 +4687,7 @@ _instantiate_prop_this_types :: proc(
 	if !needs_r && !needs_w {
 		return prop
 	}
-	targets: [8]ct.Type_Id = ---
+	targets: [32]ct.Type_Id = ---
 	for i in 0 ..< len(this_tps) {
 		targets[i] = receiver_t
 	}
@@ -4625,6 +4706,42 @@ _instantiate_prop_this_types :: proc(
 }
 
 @(private = "file", require_results)
+_mapper_targets_contain_any_target :: proc(
+	c: ^Checker,
+	mapper_id: ct.Mapper_Id,
+	targets: []ct.Type_Id,
+	depth: int,
+	visited: ^_Type_Visit_Set,
+) -> bool {
+	if mapper_id == ct.MAPPER_ID_NONE || depth >= 16 {
+		return false
+	}
+	m_ptr := ct.store_mapper(&c.store, mapper_id)
+	if m_ptr == nil {
+		return false
+	}
+	m := m_ptr^
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return _type_contains_any_target(c, ct.Type_Id(m.b), targets, depth + 1, visited)
+	case .Array:
+		tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
+		for t in tgts {
+			if _type_contains_any_target(c, t, targets, depth + 1, visited) {
+				return true
+			}
+		}
+		return false
+	case .Merged, .Composite:
+		return _mapper_targets_contain_any_target(c, ct.Mapper_Id(m.a), targets, depth + 1, visited) ||
+			_mapper_targets_contain_any_target(c, ct.Mapper_Id(m.b), targets, depth + 1, visited)
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _type_contains_any_target :: proc(
 	c: ^Checker,
 	tid: ct.Type_Id,
@@ -4632,7 +4749,7 @@ _type_contains_any_target :: proc(
 	depth: int,
 	visited: ^_Type_Visit_Set = nil,
 ) -> bool {
-	if tid < ct.TYPE_FIRST_DYNAMIC || depth >= 6 {
+	if tid < ct.TYPE_FIRST_DYNAMIC || depth >= 16 {
 		return false
 	}
 	for t in targets {
@@ -4733,73 +4850,397 @@ _type_contains_any_target :: proc(
 			if _type_contains_any_target(c, p.type_id, targets, depth + 1, v) {
 				return true
 			}
+			if p.write_type_id != ct.TYPE_NONE && p.write_type_id != p.type_id &&
+				_type_contains_any_target(c, p.write_type_id, targets, depth + 1, v) {
+				return true
+			}
+		}
+		for ii in ct.object_index_infos(&c.store, obj) {
+			if _type_contains_any_target(c, ii.key_type, targets, depth + 1, v) ||
+				_type_contains_any_target(c, ii.value_type, targets, depth + 1, v) {
+				return true
+			}
+		}
+	case .Index:
+		if idx := ct.store_index_type(&c.store, tid); idx != nil {
+			return _type_contains_any_target(c, idx.target, targets, depth + 1, v)
+		}
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, tid); ia != nil {
+			return _type_contains_any_target(c, ia.object_type, targets, depth + 1, v) ||
+				_type_contains_any_target(c, ia.index_type, targets, depth + 1, v)
+		}
+	case .Conditional:
+		if cd := ct.store_conditional(&c.store, tid); cd != nil {
+			if cd.mapper != ct.MAPPER_ID_NONE && _mapper_targets_contain_any_target(c, cd.mapper, targets, depth + 1, v) {
+				return true
+			}
+			if _type_contains_any_target(c, cd.check_type, targets, depth + 1, v) ||
+				_type_contains_any_target(c, cd.extends_type, targets, depth + 1, v) ||
+				_type_contains_any_target(c, cd.true_type, targets, depth + 1, v) ||
+				_type_contains_any_target(c, cd.false_type, targets, depth + 1, v) {
+				return true
+			}
+			// Lazy AST branches (`true_type == TYPE_NONE || false_type == TYPE_NONE`): check
+			// syntactically whether any target `this_type` is referenced inside `cd.decl`!
+			if (cd.true_type == ct.TYPE_NONE || cd.false_type == ct.TYPE_NONE) && _has_real_decl(cd.decl) {
+				for tgt in targets {
+					if is_type_param_possibly_referenced(c, tgt, cd.decl) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+	case .Mapped:
+		if md := ct.store_mapped(&c.store, tid); md != nil {
+			if md.mapper != ct.MAPPER_ID_NONE && _mapper_targets_contain_any_target(c, md.mapper, targets, depth + 1, v) {
+				return true
+			}
+			return _type_contains_any_target(c, md.constraint_type, targets, depth + 1, v) ||
+				(md.name_type != ct.TYPE_NONE && _type_contains_any_target(c, md.name_type, targets, depth + 1, v)) ||
+				_type_contains_any_target(c, md.template_type, targets, depth + 1, v)
+		}
+	case .Template_Literal:
+		if tpl := ct.store_template_literal(&c.store, tid); tpl != nil {
+			for et in tpl.types {
+				if _type_contains_any_target(c, et, targets, depth + 1, v) {
+					return true
+				}
+			}
+		}
+	case .String_Mapping:
+		if sm := ct.store_string_mapping(&c.store, tid); sm != nil {
+			return _type_contains_any_target(c, sm.target, targets, depth + 1, v)
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, tid); sub != nil {
+			return _type_contains_any_target(c, sub.base_type, targets, depth + 1, v) ||
+				(sub.constraint != ct.TYPE_NONE && _type_contains_any_target(c, sub.constraint, targets, depth + 1, v))
 		}
 	}
 	return false
 }
 
-// When checking `class C implements I`, if interface `I` mentions polymorphic `this`,
-// create a structural check view of `I` with `I`'s hierarchy `this_type`s substituted by `C`'s `this_type`.
+// Fast cached check: returns true iff nominal class/interface `target` (whose members are resolved)
+// mentions any polymorphic `this_type` from its hierarchy in any property, signature, or index info.
+// Memoized in `c.variance_cache.this_arg_cache` under key `(u32(target), 0)` so 99% of flat
+// interfaces/classes (`Entity`, `User`, etc.) short-circuit `get_type_with_this_argument` in O(1)!
+@(private = "file", require_results)
+_object_mentions_hierarchy_this :: proc(c: ^Checker, target: ct.Type_Id) -> bool {
+	if target < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	if cached, hit := _steady_pair_map_get(&c.variance_cache.this_arg_cache, u32(target), 0); hit {
+		return cached == ct.TYPE_TRUE
+	}
+	th := ct.store_header(&c.store, target)
+	tobj := ct.store_object(&c.store, target)
+	if th == nil || tobj == nil || th.kind != .Object {
+		return false
+	}
+	// Resolve `target`'s members if not currently mid-resolution so we can accurately cache
+	// `false` for flat interfaces/classes (`Entity`, `User`) without creating spurious views!
+	if (.Members_Resolved not_in th.object_flags) && (.Members_Resolving not_in th.object_flags) {
+		ensure_object_members_resolved(c, target)
+		th = ct.store_header(&c.store, target)
+		tobj = ct.store_object(&c.store, target)
+		if th == nil || tobj == nil {
+			return false
+		}
+	}
+	if .Members_Resolved not_in th.object_flags {
+		return tobj.this_type != ct.TYPE_NONE
+	}
+	// Quick pre-scan before zeroing `this_tps: [dynamic; 32]`: 99% of flat non-generic
+	// interfaces/classes (`Entity`, `User`) have zero members containing any type variables!
+	has_any_tv := false
+	for p in ct.object_props(&c.store, tobj) {
+		if could_contain_type_variables(c, p.type_id) ||
+			(p.write_type_id != ct.TYPE_NONE && p.write_type_id != p.type_id && could_contain_type_variables(c, p.write_type_id)) {
+			has_any_tv = true
+			break
+		}
+	}
+	if !has_any_tv {
+		for sid in ct.object_call_sigs(&c.store, tobj) {
+			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				if (sig.this_param != ct.TYPE_NONE && could_contain_type_variables(c, sig.this_param)) ||
+					could_contain_type_variables(c, sig.return_type) ||
+					(sig.predicate.type_id != ct.TYPE_NONE && could_contain_type_variables(c, sig.predicate.type_id)) {
+					has_any_tv = true
+					break
+				}
+				for prm in sig.params {
+					if could_contain_type_variables(c, prm.type_id) {
+						has_any_tv = true
+						break
+					}
+				}
+				if has_any_tv {
+					break
+				}
+			}
+		}
+	}
+	if !has_any_tv {
+		for sid in ct.object_construct_sigs(&c.store, tobj) {
+			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				if could_contain_type_variables(c, sig.return_type) {
+					has_any_tv = true
+					break
+				}
+				for prm in sig.params {
+					if could_contain_type_variables(c, prm.type_id) {
+						has_any_tv = true
+						break
+					}
+				}
+				if has_any_tv {
+					break
+				}
+			}
+		}
+	}
+	if !has_any_tv {
+		for ii in ct.object_index_infos(&c.store, tobj) {
+			if could_contain_type_variables(c, ii.key_type) || could_contain_type_variables(c, ii.value_type) {
+				has_any_tv = true
+				break
+			}
+		}
+	}
+	if !has_any_tv {
+		_steady_pair_map_put(&c.variance_cache.this_arg_cache, u32(target), 0, ct.TYPE_FALSE)
+		return false
+	}
+
+	this_tps: [dynamic; 32]ct.Type_Id
+	_collect_hierarchy_this_types_wide(c, target, &this_tps)
+	if len(this_tps) == 0 {
+		_steady_pair_map_put(&c.variance_cache.this_arg_cache, u32(target), 0, ct.TYPE_FALSE)
+		return false
+	}
+	found := false
+	for p in ct.object_props(&c.store, tobj) {
+		if could_contain_type_variables(c, p.type_id) && _type_contains_any_target(c, p.type_id, this_tps[:], 0) {
+			found = true
+			break
+		}
+		if p.write_type_id != ct.TYPE_NONE && p.write_type_id != p.type_id &&
+			could_contain_type_variables(c, p.write_type_id) &&
+			_type_contains_any_target(c, p.write_type_id, this_tps[:], 0) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		for sid in ct.object_call_sigs(&c.store, tobj) {
+			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				if (sig.this_param != ct.TYPE_NONE && could_contain_type_variables(c, sig.this_param) && _type_contains_any_target(c, sig.this_param, this_tps[:], 0)) ||
+					(could_contain_type_variables(c, sig.return_type) && _type_contains_any_target(c, sig.return_type, this_tps[:], 0)) ||
+					(sig.predicate.type_id != ct.TYPE_NONE && could_contain_type_variables(c, sig.predicate.type_id) && _type_contains_any_target(c, sig.predicate.type_id, this_tps[:], 0)) {
+					found = true
+					break
+				}
+				for prm in sig.params {
+					if could_contain_type_variables(c, prm.type_id) && _type_contains_any_target(c, prm.type_id, this_tps[:], 0) {
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+		}
+	}
+	if !found {
+		for sid in ct.object_construct_sigs(&c.store, tobj) {
+			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				if could_contain_type_variables(c, sig.return_type) && _type_contains_any_target(c, sig.return_type, this_tps[:], 0) {
+					found = true
+					break
+				}
+				for prm in sig.params {
+					if could_contain_type_variables(c, prm.type_id) && _type_contains_any_target(c, prm.type_id, this_tps[:], 0) {
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+		}
+	}
+	if !found {
+		for ii in ct.object_index_infos(&c.store, tobj) {
+			if (could_contain_type_variables(c, ii.key_type) && _type_contains_any_target(c, ii.key_type, this_tps[:], 0)) ||
+				(could_contain_type_variables(c, ii.value_type) && _type_contains_any_target(c, ii.value_type, this_tps[:], 0)) {
+				found = true
+				break
+			}
+		}
+	}
+	_steady_pair_map_put(&c.variance_cache.this_arg_cache, u32(target), 0, ct.TYPE_TRUE if found else ct.TYPE_FALSE)
+	return found
+}
+
+// Mirror `tsgo`'s `getTypeWithThisArgument(t, thisArgument)`: produce a view of `type_id`
+// (generic `Type_Reference`, class/interface, or intersection thereof) where polymorphic `this`
+// parameters in `type_id`'s hierarchy are bound to `this_arg` instead of `type_id` itself.
+// Used on generic type-argument constraint checks, default constraint checks, and `extends`/`implements`.
+@(private = "package", require_results)
+get_type_with_this_argument :: proc(
+	c: ^Checker,
+	type_id: ct.Type_Id,
+	this_arg: ct.Type_Id,
+	depth: int = 0,
+) -> ct.Type_Id {
+	if c == nil || type_id < ct.TYPE_FIRST_DYNAMIC || depth >= 8 {
+		return type_id
+	}
+	h := ct.store_header(&c.store, type_id)
+	if h == nil {
+		return type_id
+	}
+	if h.kind == .Intersection {
+		inter := ct.store_intersection(&c.store, type_id)
+		if inter == nil || len(inter.types) == 0 {
+			return type_id
+		}
+		m_stack: [8]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		if len(members) != len(inter.types) {
+			return type_id
+		}
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		changed := false
+		for m, i in members {
+			nm := get_type_with_this_argument(c, m, this_arg, depth + 1)
+			if nm != m {
+				members[i] = nm
+				changed = true
+			}
+		}
+		if !changed {
+			return type_id
+		}
+		res, err := ct.make_intersection(&c.store, members)
+		return res if err == nil else type_id
+	}
+	if h.kind != .Object {
+		return type_id
+	}
+	obj := ct.store_object(&c.store, type_id)
+	if obj == nil {
+		return type_id
+	}
+
+	is_ref := .Reference in h.object_flags
+	target := obj.target if (is_ref && obj.target != ct.TYPE_NONE) else type_id
+	th := ct.store_header(&c.store, target)
+	tobj := ct.store_object(&c.store, target)
+	if th == nil || tobj == nil {
+		return type_id
+	}
+	// Anonymous objects without a class/interface target have no polymorphic `this_type`.
+	if !is_ref && (.Class not_in th.object_flags) && (.Interface not_in th.object_flags) {
+		return type_id
+	}
+
+	// O(1)-cached skip: if `target` does not mention any polymorphic `this_type` in its
+	// resolved members, substituting `thisArgument` is a guaranteed identity no-op!
+	if !_object_mentions_hierarchy_this(c, target) {
+		return type_id
+	}
+	// Re-fetch `obj`, `th`, `tobj` because `_object_mentions_hierarchy_this` may have resolved
+	// `target`'s members and grown `c.store.headers` / `c.store.objects`!
+	obj = ct.store_object(&c.store, type_id)
+	th = ct.store_header(&c.store, target)
+	tobj = ct.store_object(&c.store, target)
+	if obj == nil || th == nil || tobj == nil {
+		return type_id
+	}
+
+	eff_this := this_arg if this_arg != ct.TYPE_NONE else tobj.this_type
+	if eff_this == ct.TYPE_NONE {
+		return type_id
+	}
+	if cached_view, hit := _steady_pair_map_get(&c.variance_cache.this_arg_cache, u32(type_id), u32(eff_this)); hit {
+		return cached_view
+	}
+	if is_ref {
+		cur_this := obj.this_type if obj.this_type != ct.TYPE_NONE else type_id
+		if cur_this == eff_this {
+			return type_id
+		}
+		target_sym := th.symbol
+		target_name := tobj.name
+		targs_list := obj.type_args
+		view_flags := ct.Object_Flags{.Reference}
+		if targs_list != ct.TYPE_LIST_NONE {
+			view_flags |= {.Instantiated}
+		}
+		view_id, v_err := ct.make_object_type(&c.store, view_flags, target_sym, target_name)
+		if v_err != nil {
+			return type_id
+		}
+		vobj := ct.store_object(&c.store, view_id)
+		vobj.target = target
+		vobj.type_args = targs_list
+		vobj.this_type = eff_this
+		if (.Base_Types_Resolved in ct.store_object_flags(&c.store, target)) ||
+			(.Members_Resolved in ct.store_object_flags(&c.store, target)) {
+			_ = _get_or_create_ref_mapper(c, view_id, target)
+		}
+		_steady_pair_map_put(&c.variance_cache.this_arg_cache, u32(type_id), u32(eff_this), view_id)
+		return view_id
+	}
+
+	// Non-reference class/interface: if `eff_this` already matches its sole `this_type`, no-op.
+	if tobj.this_type == eff_this && len(ct.object_base_types(&c.store, tobj)) == 0 {
+		return type_id
+	}
+	target_sym := th.symbol
+	target_name := tobj.name
+	tparams_list := tobj.type_params
+	view_flags := ct.Object_Flags{.Reference}
+	if tparams_list != ct.TYPE_LIST_NONE {
+		view_flags |= {.Instantiated}
+	}
+	view_id, v_err := ct.make_object_type(&c.store, view_flags, target_sym, target_name)
+	if v_err != nil {
+		return type_id
+	}
+	vobj := ct.store_object(&c.store, view_id)
+	vobj.target = target
+	vobj.type_args = tparams_list
+	vobj.this_type = eff_this
+	if (.Base_Types_Resolved in ct.store_object_flags(&c.store, target)) ||
+		(.Members_Resolved in ct.store_object_flags(&c.store, target)) {
+		_ = _get_or_create_ref_mapper(c, view_id, target)
+	}
+	_steady_pair_map_put(&c.variance_cache.this_arg_cache, u32(type_id), u32(eff_this), view_id)
+	return view_id
+}
+
+// When checking `class C implements I` or `interface D extends B`, substitute `I`/`B`'s
+// polymorphic `this` directly from its target declaration with `replacement_this` (WITHOUT
+// prematurely baking `I`'s `this` to `I` itself first!).
 @(private = "package", require_results)
 _instantiate_interface_this_for_implements :: proc(
 	c: ^Checker,
 	iface_t: ct.Type_Id,
 	replacement_this: ct.Type_Id,
 ) -> ct.Type_Id {
-	if iface_t == ct.TYPE_NONE || replacement_this == ct.TYPE_NONE || ct.store_kind(&c.store, iface_t) != .Object {
+	if iface_t == ct.TYPE_NONE || replacement_this == ct.TYPE_NONE {
 		return iface_t
 	}
-	ensure_object_members_resolved(c, iface_t)
-	this_tps: [dynamic; 8]ct.Type_Id
-	_collect_hierarchy_this_types(c, iface_t, &this_tps)
-	if len(this_tps) == 0 {
-		return iface_t
-	}
-	iobj := ct.store_object(&c.store, iface_t)
-	if iobj == nil {
-		return iface_t
-	}
-	has_this := false
-	for p in ct.object_props(&c.store, iobj) {
-		if _type_contains_any_target(c, p.type_id, this_tps[:], 0) {
-			has_this = true
-			break
-		}
-	}
-	if !has_this {
-		return iface_t
-	}
-
-	targets: [8]ct.Type_Id
-	for i in 0 ..< len(this_tps) {
-		targets[i] = replacement_this
-	}
-	mapper, err := ct.make_array_mapper(&c.store, this_tps[:], targets[:len(this_tps)])
-	if err != nil || mapper == ct.MAPPER_ID_NONE {
-		return iface_t
-	}
-
-	iobj = ct.store_object(&c.store, iface_t)
-	if iobj == nil {
-		return iface_t
-	}
-	i_props := ct.object_props(&c.store, iobj)
-	props_snap, _ := make([]ct.Prop_Info, len(i_props), c.heap_alloc)
-	defer delete(props_snap, c.heap_alloc)
-	copy(props_snap, i_props)
-
-	view_id, v_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-	if v_err != nil {
-		return iface_t
-	}
-	for &p in props_snap {
-		p.type_id = instantiate_type(c, p.type_id, mapper)
-		if p.write_type_id != ct.TYPE_NONE {
-			p.write_type_id = instantiate_type(c, p.write_type_id, mapper)
-		}
-	}
-	_ = ct.object_freeze_members(&c.store, view_id, props_snap, nil, nil, nil, nil)
-	return view_id
+	return get_type_with_this_argument(c, iface_t, replacement_this)
 }
 
 // Fallback alias resolution for wildcard ambient modules (e.g. `declare module "*.css"`).

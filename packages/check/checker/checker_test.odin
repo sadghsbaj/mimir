@@ -2974,11 +2974,23 @@ test_prod_finding_3_cfa_narrowed_equality_comparability :: proc(t: ^testing.T) {
 		_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
 	}
 
-	// Negative 2: `let x: string = "hi"; x === null` MUST still fail E[T3141].
+	// Positive 2 (TS/tsgo parity): `let x: string = "hi"; x === null` is always allowed (no TS2367 vs bare null/undefined).
 	{
 		res := _check_single(`
 			let x: string = "hi";
 			const b = x === null;
+			void b;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Negative 2: `let x: string = "hi"; x === (123 as number | null)` MUST still fail E[T3141].
+	{
+		res := _check_single(`
+			let x: string = "hi";
+			const y: number | null = 123;
+			const b = x === y;
 			void b;
 		`)
 		defer check_memory_result_destroy(&res)

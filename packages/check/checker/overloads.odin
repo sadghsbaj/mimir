@@ -55,43 +55,76 @@ reorder_overload_candidates :: proc(
 
 @(private = "file", require_results)
 _is_specialized_signature :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> bool {
-	sig := ct.store_signature(&c.store, sig_id)
-	if sig == nil {
-		return false
-	}
-	for p in sig.params {
-		if _is_specialized_param_type(c, p.type_id) {
-			return true
-		}
-	}
-	return false
-}
-
-@(private = "file", require_results)
-_is_specialized_param_type :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
-	h := ct.store_header(&c.store, id)
-	if h == nil {
-		return false
-	}
-	if (h.flags & (ct.TYPE_FLAGS_LITERAL | ct.Type_Flags{.Unique_ES_Symbol, .Template_Literal})) != {} {
-		return true
-	}
-	if h.kind == .Union {
-		u := ct.store_union(&c.store, id)
-		if u == nil || len(u.types) == 0 {
+	// Syntactic-only `SignatureFlagsHasLiteralTypes` matching `tsgo` (`checker.go:19983`):
+	// a signature is specialized iff at least one parameter's declared type annotation
+	// is syntactically a `Ts_Literal_Type` (not a union, type alias, or semantic literal).
+	cur_id := sig_id
+	decl := binder.NODE_REF_NONE
+	for _ in 0 ..< 4 {
+		sig := ct.store_signature(&c.store, cur_id)
+		if sig == nil {
 			return false
 		}
-		has_unit := false
-		for m in u.types {
-			mf := ct.store_flags(&c.store, m)
-			if (mf & (ct.TYPE_FLAGS_LITERAL | ct.Type_Flags{.Unique_ES_Symbol, .Template_Literal})) != {} {
-				has_unit = true
-			} else if (mf & ct.TYPE_FLAGS_NULLABLE) == {} {
-				// Union mixes a non-literal general type (e.g. `string | "a"` -> already absorbed, or `number | "a"`).
-				return false
+		if sig.decl != binder.NODE_REF_NONE {
+			decl = sig.decl
+			break
+		}
+		if sig.target == ct.SIG_ID_NONE || sig.target == cur_id {
+			break
+		}
+		cur_id = sig.target
+	}
+	if decl == binder.NODE_REF_NONE || c.pb == nil {
+		return false
+	}
+	f := binder.get_file(c.pb, decl.file)
+	if f == nil || decl.node == syntax.NODE_ID_NONE || int(decl.node) >= len(f.nodes) {
+		return false
+	}
+	formal_params: ^ast.Formal_Parameters = nil
+	#partial switch d in f.nodes[decl.node] {
+	case ^ast.Ts_Function_Type:
+		if d != nil {
+			formal_params = d.params
+		}
+	case ^ast.Ts_Constructor_Type:
+		if d != nil {
+			formal_params = d.params
+		}
+	case ^ast.Ts_Call_Signature_Declaration:
+		if d != nil {
+			formal_params = d.params
+		}
+	case ^ast.Ts_Construct_Signature_Declaration:
+		if d != nil {
+			formal_params = d.params
+		}
+	case ^ast.Ts_Method_Signature:
+		if d != nil {
+			formal_params = d.params
+		}
+	case ^ast.Function_Node:
+		if d != nil {
+			formal_params = d.params
+		}
+	case ^ast.Method_Definition:
+		if d != nil && d.value != nil {
+			formal_params = d.value.params
+		}
+	case ^ast.Arrow_Function_Expr:
+		if d != nil {
+			formal_params = d.params
+		}
+	}
+	if formal_params == nil {
+		return false
+	}
+	for &p in formal_params.items {
+		if p.type_annotation != nil {
+			if _, is_lit := p.type_annotation.(^ast.Ts_Literal_Type); is_lit {
+				return true
 			}
 		}
-		return has_unit
 	}
 	return false
 }
@@ -155,43 +188,178 @@ resolve_call_overloads :: proc(
 				false,
 				synth_first_arg_type,
 			)
-			has_new_err := touched_args && _has_error_diag_since(c.diags, checkpoint)
-			if matched && !has_new_err {
+			// Match `tsgo` (`chooseOverload`): overload selection is determined solely by
+			// signature/argument applicability, NEVER by inner diagnostics emitted inside
+			// callback bodies (preserving real errors and `@ts-expect-error` assertions!).
+			if matched {
 				return ret
 			}
-			// Only rewind diagnostics and invalidate callback AST caches when this candidate
+			// Only rewind diagnostics and invalidate AST caches when this candidate
 			// actually evaluated arguments (pruned arity/literal mismatches never touch args!).
 			if touched_args {
+				had_diags := c.diags != nil && len(c.diags.items) > checkpoint
 				if c.diags != nil {
 					diag.bag_rewind(c.diags, checkpoint)
 				}
-				_invalidate_context_sensitive_arg_caches(c, file_id, args)
+				if had_diags {
+					_invalidate_all_arg_caches(c, file_id, args)
+				} else {
+					_invalidate_context_sensitive_arg_caches(c, file_id, args)
+				}
 			}
 		}
 	}
 
-	// No overload matched in Phase 1 or Phase 2: check arguments once for inner errors, then emit crisp diag.
-	for arg in args {
-		_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
-	}
-	emit_diag(c, file_id, call_span, diag.DIAG_T_NO_OVERLOAD_MATCHES, "no_overload_matches")
-	if sig := ct.store_signature(&c.store, first_sig); sig != nil {
-		return sig.return_type
-	}
-	return ct.TYPE_ERROR
+	// No overload matched in Phase 1 or Phase 2: instantiate the best fallback candidate so
+	// its return type never leaks raw uninstantiated type parameters downstream, check
+	// arguments once for inner errors, and emit `no_overload_matches`.
+	return _resolve_failed_overload_fallback(
+		c,
+		file_id,
+		call_span,
+		ordered,
+		first_sig,
+		ta_node,
+		args,
+		call_ctx,
+		is_construct,
+		synth_first_arg_type,
+	)
 }
 
 @(private = "file", require_results)
-_has_error_diag_since :: proc "contextless" (bag: ^diag.Diag_Bag, checkpoint: int) -> bool {
-	if bag == nil || checkpoint >= len(bag.items) {
-		return false
-	}
-	for i in checkpoint ..< len(bag.items) {
-		if bag.items[i].severity == .Error {
-			return true
+_resolve_failed_overload_fallback :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	call_span: sp.Span,
+	ordered: []ct.Sig_Id,
+	first_sig: ct.Sig_Id,
+	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
+	args: []ast.Argument,
+	call_ctx: ct.Type_Id,
+	is_construct: bool,
+	synth_first_arg_type: ct.Type_Id,
+) -> ct.Type_Id {
+	has_synth_first := synth_first_arg_type != ct.TYPE_NONE
+	arg_offset := 1 if has_synth_first else 0
+	arg_count := len(args) + arg_offset
+	has_spread := false
+	for a in args {
+		if _, is_sp := a.(^ast.Spread_Element); is_sp {
+			has_spread = true
+			break
 		}
 	}
-	return false
+
+	// Prefer the first candidate with matching arity (falling back to `first_sig`).
+	fallback_sid := first_sig
+	if !has_spread {
+		for sid in ordered {
+			if s := ct.store_signature(&c.store, sid); s != nil {
+				sig_copy := s^
+				emin, emax, eunb := _sig_effective_arity(c, &sig_copy)
+				if arg_count >= emin && (eunb || arg_count <= emax) {
+					fallback_sid = sid
+					break
+				}
+			}
+		}
+	}
+
+	inst_sid := fallback_sid
+	orig_has_tparams := false
+	if fsig_ptr := ct.store_signature(&c.store, fallback_sid); fsig_ptr != nil && len(fsig_ptr.type_params) > 0 {
+		orig_has_tparams = true
+		fsig := fsig_ptr^
+		tp_stack: [8]ct.Type_Id = ---
+		tparams, tp_heap := _stack_or_heap_copy(fsig.type_params, tp_stack[:], c.heap_alloc)
+		defer if tp_heap {
+			delete(tparams, c.heap_alloc)
+		}
+		if len(tparams) == len(fsig.type_params) {
+			if ta_node != nil && len(ta_node.params) > 0 {
+				targs, ta_err := make([]ct.Type_Id, len(tparams), c.heap_alloc)
+				if ta_err == nil {
+					defer delete(targs, c.heap_alloc)
+					for i in 0 ..< len(tparams) {
+						if i < len(ta_node.params) {
+							targs[i] = get_type_from_type_node(c, file_id, ta_node.params[i])
+						} else if tpd := ct.store_type_param(&c.store, tparams[i]); tpd != nil && tpd.default_type != ct.TYPE_NONE {
+							targs[i] = tpd.default_type
+						} else if con := get_type_param_constraint(c, tparams[i]); con != ct.TYPE_NONE {
+							targs[i] = con
+						} else {
+							targs[i] = ct.TYPE_UNKNOWN
+						}
+					}
+					mapper, _ := ct.make_array_mapper(&c.store, tparams, targs)
+					inst_sid = instantiate_signature(c, fallback_sid, mapper, true)
+				}
+			} else {
+				inferred, inf_ok := infer_call_type_arguments(c, file_id, fallback_sid, tparams, &fsig, args, call_ctx, false, synth_first_arg_type)
+				defer delete(inferred, c.heap_alloc)
+				if inf_ok && len(inferred) == len(tparams) {
+					mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
+					inst_sid = instantiate_signature(c, fallback_sid, mapper, true)
+				}
+				_invalidate_all_arg_caches(c, file_id, args)
+			}
+		}
+	}
+
+	inst_sig: ct.Signature
+	has_inst_sig := false
+	if s := ct.store_signature(&c.store, inst_sid); s != nil {
+		inst_sig = s^
+		has_inst_sig = true
+	}
+
+	// Check arguments once for inner errors (providing fallback param context to context-sensitive args
+	// so callbacks do not cascade spurious `implicit_any_param` diagnostics).
+	param_idx := arg_offset
+	for arg in args {
+		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
+			if a != nil {
+				_ = check_expr(c, file_id, a.argument)
+			}
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
+			arg_ctx := ct.TYPE_NONE
+			if has_inst_sig && _is_context_sensitive_expr(a) {
+				if pt, ok := _sig_param_type_at(c, &inst_sig, param_idx); ok {
+					arg_ctx = pt
+				}
+			}
+			_ = check_expr(c, file_id, a, arg_ctx)
+			param_idx += 1
+		}
+	}
+
+	emit_diag(c, file_id, call_span, diag.DIAG_T_NO_OVERLOAD_MATCHES, "no_overload_matches")
+	if !has_inst_sig {
+		return ct.TYPE_ERROR
+	}
+	ret_t := inst_sig.return_type
+	if orig_has_tparams && inst_sig.mapper != ct.MAPPER_ID_NONE {
+		ret_t = _rebind_returned_callable_tparams(c, ret_t, inst_sig.mapper)
+	}
+	if is_construct && orig_has_tparams && ct.store_kind(&c.store, ret_t) == .Object {
+		rh := ct.store_header(&c.store, ret_t)
+		if rh != nil && (.Class in rh.object_flags) && (.Reference not_in rh.object_flags) {
+			ro := ct.store_object(&c.store, ret_t)
+			ro_tparams := ct.object_type_params(&c.store, ro)
+			if ro != nil && len(ro_tparams) > 0 && inst_sig.mapper != ct.MAPPER_ID_NONE {
+				inst_args, ia_err := make([]ct.Type_Id, len(ro_tparams), c.heap_alloc)
+				if ia_err == nil {
+					defer delete(inst_args, c.heap_alloc)
+					for tp, i in ro_tparams {
+						inst_args[i] = instantiate_type(c, tp, inst_sig.mapper)
+					}
+					ret_t, _ = ct.make_type_reference(&c.store, ret_t, inst_args)
+				}
+			}
+		}
+	}
+	return ret_t
 }
 
 // =============================================================================
@@ -388,7 +556,7 @@ _check_signature_call :: proc(
 				}
 				if !_is_context_sensitive_expr(a) {
 					touched_args = true
-					arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx)
+					arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx) && _is_valid_const_assertion_arg(a)
 					save_const := c.in_const_context
 					if arg_const {
 						c.in_const_context = true
@@ -458,7 +626,7 @@ _check_signature_call :: proc(
 				param_idx += 1
 				continue
 			}
-			arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx)
+			arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx) && _is_valid_const_assertion_arg(a)
 			save_const := c.in_const_context
 			if arg_const {
 				c.in_const_context = true

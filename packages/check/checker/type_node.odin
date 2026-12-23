@@ -1175,8 +1175,11 @@ _resolve_and_check_type_args_buf :: proc(
 						arg        = args[i],
 						constraint = inst_constraint,
 					})
-				} else if !is_type_assignable_to(c, args[i], inst_constraint) {
-					emit_assign_error(c, file_id, arg_span, diag.DIAG_T_TYPE_ARG_CONSTRAINT, args[i], inst_constraint, "type_arg_constraint")
+				} else {
+					check_con := get_type_with_this_argument(c, inst_constraint, args[i])
+					if !is_type_assignable_to(c, args[i], check_con) {
+						emit_assign_error(c, file_id, arg_span, diag.DIAG_T_TYPE_ARG_CONSTRAINT, args[i], check_con, "type_arg_constraint")
+					}
 				}
 			}
 		}
@@ -2256,6 +2259,7 @@ _check_type_param_default_constraint :: proc(
 			check_con = instantiate_type(c, con, m)
 		}
 	}
+	check_con = get_type_with_this_argument(c, check_con, def)
 	if !is_type_assignable_to(c, def, check_con) {
 		emit_assign_error(c, file_id, ast.ts_type_span(tp.default_type), diag.DIAG_T_TYPE_ARG_CONSTRAINT, def, check_con, "type_arg_constraint")
 	}
@@ -3512,34 +3516,46 @@ _instantiate_type_body :: proc(
 			}
 		}
 
-		// Detect homomorphic source BEFORE expanding `keyof S` constraint so direct `keyof Obj`
-		// mapped types without `as` remapping stay lazy (zero eager 70-key `eval_keyof_type`!).
-		// Covers direct `keyof S`, `Pick<T, K>` (`K extends keyof T`), and `Omit<T, K>` (`Exclude<keyof T, K>`).
+		// Determine homomorphicity STRICTLY from the uninstantiated `origin` mapped type
+		// (matching `tsgo`'s `getModifiersTypeFromMappedType` / `getHomomorphicTypeVariable`):
+		//   - Direct `keyof T` (`{ [P in keyof T]: ... }`): direct homomorphic (`direct_keyof = true`)
+		//   - `P in K` where declared `K` is a Type_Parameter constrained to `keyof T` (`Pick<T, K>`,
+		//     `Omit<T, K>`): indirect homomorphic (`direct_keyof = false`, preserves `?`/`readonly`)
+		//   - Non-homomorphic `Record<K extends keyof any, V>` (`{ [P in K]: V }`): NEVER hijacked
+		//     as homomorphic even when instantiated with `K = keyof Foo` or `K2 extends keyof Foo`!
+		decl_homo_src, decl_direct_keyof := _get_mapped_origin_homomorphic_info(c, origin)
+
 		homomorphic_src := ct.TYPE_NONE
 		direct_keyof := false
 		new_con := ct.TYPE_NONE
-		if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
-			// `data.constraint_type` is already in `data.mapper`'s target space, so `mapper_id`
-			// advances it cleanly without double-applying swap mappers!
-			homomorphic_src = instantiate_type(c, idx_t.target, mapper_id)
+		if decl_direct_keyof {
 			direct_keyof = true
-			if data.name_type == ct.TYPE_NONE {
-				hs := _unwrap_algebra_wrapper_pkg(c, homomorphic_src)
-				if ct.store_kind(&c.store, hs) == .Object {
-					new_con, _ = ct.make_index_type(&c.store, hs)
+			if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
+				// `data.constraint_type` is already in `data.mapper`'s target space, so `mapper_id`
+				// advances it cleanly without double-applying swap mappers!
+				homomorphic_src = instantiate_type(c, idx_t.target, mapper_id)
+			} else if decl_homo_src != ct.TYPE_NONE {
+				s1 := instantiate_type(c, decl_homo_src, data.mapper) if data.mapper != ct.MAPPER_ID_NONE else decl_homo_src
+				homomorphic_src = instantiate_type(c, s1, mapper_id)
+			}
+			if homomorphic_src != ct.TYPE_NONE {
+				if data.name_type == ct.TYPE_NONE {
+					hs := _unwrap_algebra_wrapper_pkg(c, homomorphic_src)
+					if ct.store_kind(&c.store, hs) == .Object {
+						new_con, _ = ct.make_index_type(&c.store, hs)
+					} else {
+						new_con = eval_keyof_type(c, homomorphic_src)
+					}
 				} else {
 					new_con = eval_keyof_type(c, homomorphic_src)
 				}
 			} else {
-				new_con = eval_keyof_type(c, homomorphic_src)
+				new_con = instantiate_type(c, data.constraint_type, mapper_id)
 			}
 		} else {
-			if (ct.store_flags(&c.store, data.constraint_type) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
-				if base_con := get_base_constraint_type(c, data.constraint_type); base_con != ct.TYPE_NONE {
-					if con_idx_t := ct.store_index_type(&c.store, base_con); con_idx_t != nil {
-						homomorphic_src = instantiate_type(c, con_idx_t.target, mapper_id)
-					}
-				}
+			if decl_homo_src != ct.TYPE_NONE {
+				s1 := instantiate_type(c, decl_homo_src, data.mapper) if data.mapper != ct.MAPPER_ID_NONE else decl_homo_src
+				homomorphic_src = instantiate_type(c, s1, mapper_id)
 			}
 			new_con = instantiate_type(c, data.constraint_type, mapper_id)
 		}
@@ -3580,7 +3596,17 @@ _instantiate_type_body :: proc(
 			readonly_mod    = data.readonly_mod,
 			optional_mod    = data.optional_mod,
 		})
-		res := eval_mapped_type_or_defer(c, new_id, homomorphic_src, direct_keyof)
+		// For non-homomorphic mapped types (`Record<K, V>`) whose instantiated constraint is still
+		// an instantiable `Type_Parameter` or `Index` (`keyof T`), keep `new_id` deferred directly
+		// so `eval_mapped_type_or_defer` never records a spurious `mapped_homomorphic_src` entry!
+		new_con_kind := ct.store_kind(&c.store, new_con)
+		res: ct.Type_Id
+		if decl_homo_src == ct.TYPE_NONE && !decl_direct_keyof &&
+			(new_con_kind == .Type_Parameter || new_con_kind == .Index) {
+			res = new_id
+		} else {
+			res = eval_mapped_type_or_defer(c, new_id, homomorphic_src, direct_keyof)
+		}
 		if use_canonical && _can_cache_canonical(c, hits_before) {
 			_canonical_inst_cache_put(&c.mapped_inst_cache, origin, arg_list, res)
 		}
@@ -3656,6 +3682,56 @@ _instantiate_type_body :: proc(
 	return type_id, false
 }
 
+// Determine whether an uninstantiated origin Mapped type is declared homomorphic
+// (`tsgo`'s `getModifiersTypeFromMappedType` / `getHomomorphicTypeVariable`):
+//   1. Direct `keyof T` (`{ [P in keyof T]: ... }` or `origin.constraint_type == Index(T)`):
+//      returns `(T, true)`.
+//   2. Type parameter constrained to `keyof T` (`Pick<T, K extends keyof T>` / `Omit<T, K>`):
+//      returns `(T, false)`.
+//   3. Anything else (including `Record<K extends keyof any, V>`): returns `(TYPE_NONE, false)`.
+@(private = "file", require_results)
+_get_mapped_origin_homomorphic_info :: proc(
+	c: ^Checker,
+	origin_id: ct.Type_Id,
+) -> (declared_src: ct.Type_Id, is_direct_keyof: bool) {
+	omd := ct.store_mapped(&c.store, origin_id)
+	if omd == nil {
+		return ct.TYPE_NONE, false
+	}
+	orig_con := omd.constraint_type
+	if idx_t := ct.store_index_type(&c.store, orig_con); idx_t != nil {
+		return idx_t.target, true
+	}
+	if ct.store_kind(&c.store, orig_con) == .Type_Parameter {
+		if base_con := get_base_constraint_type(c, orig_con); base_con != ct.TYPE_NONE {
+			if con_idx_t := ct.store_index_type(&c.store, base_con); con_idx_t != nil {
+				return con_idx_t.target, false
+			}
+		}
+		return ct.TYPE_NONE, false
+	}
+	// Check syntactic `keyof X` AST constraint in case `orig_con` was eagerly resolved.
+	if _has_real_decl(omd.decl) {
+		if f := binder.get_file(c.pb, omd.decl.file); f != nil && int(omd.decl.node) < len(f.nodes) {
+			if mnode, is_m := f.nodes[omd.decl.node].(^ast.Ts_Mapped_Type); is_m && mnode != nil &&
+				mnode.type_parameter != nil && mnode.type_parameter.constraint != nil {
+				cnode := mnode.type_parameter.constraint
+				for {
+					if par, is_p := cnode.(^ast.Ts_Parenthesized_Type); is_p && par != nil && par.type_annotation != nil {
+						cnode = par.type_annotation
+						continue
+					}
+					break
+				}
+				if op, is_op := cnode.(^ast.Ts_Type_Operator); is_op && op != nil && op.op == .Keyof {
+					return get_type_from_type_node(c, omd.decl.file, op.type_annotation), true
+				}
+			}
+		}
+	}
+	return ct.TYPE_NONE, false
+}
+
 // =============================================================================
 // Wave B Boundary Re-Flattening (`get_outer_type_params` + Conservative Ref Check)
 // =============================================================================
@@ -3691,7 +3767,7 @@ _collect_decl_tparams :: proc(
 
 // Return true iff `decl` points to a real non-root AST declaration (excludes both
 // `NODE_REF_NONE` and zero-initialized `Node_Ref{0, 0}` on synthetic types/signatures).
-@(private = "file", require_results)
+@(private = "package", require_results)
 _has_real_decl :: #force_inline proc "contextless" (decl: binder.Node_Ref) -> bool {
 	return decl.file != binder.FILE_ID_NONE && decl.node != syntax.NODE_ID_NONE && decl.node != 0
 }
@@ -3727,8 +3803,8 @@ get_outer_type_params :: proc(
 					if sym != binder.SYMBOL_ID_NONE {
 						canon := binder.get_canonical_symbol(c.pb, sym)
 						if int(canon) < len(c.declared_types) && c.declared_types[canon] != ct.TYPE_NONE {
-							this_tps: [dynamic; 8]ct.Type_Id
-							_collect_hierarchy_this_types(c, c.declared_types[canon], &this_tps)
+							this_tps: [dynamic; 32]ct.Type_Id
+							_collect_hierarchy_this_types_wide(c, c.declared_types[canon], &this_tps)
 							for ttp in this_tps {
 								_append_unique_tp(out, ttp)
 							}
@@ -3748,8 +3824,8 @@ get_outer_type_params :: proc(
 						if sym != binder.SYMBOL_ID_NONE {
 							canon := binder.get_canonical_symbol(c.pb, sym)
 							if int(canon) < len(c.declared_types) && c.declared_types[canon] != ct.TYPE_NONE {
-								this_tps: [dynamic; 8]ct.Type_Id
-								_collect_hierarchy_this_types(c, c.declared_types[canon], &this_tps)
+								this_tps: [dynamic; 32]ct.Type_Id
+								_collect_hierarchy_this_types_wide(c, c.declared_types[canon], &this_tps)
 								for ttp in this_tps {
 									_append_unique_tp(out, ttp)
 									collected = true

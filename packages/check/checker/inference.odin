@@ -1719,7 +1719,7 @@ infer_call_type_arguments :: proc(
 						}
 					}
 					save_const := c.in_const_context
-					if in_const {
+					if in_const && _is_valid_const_assertion_arg(a) {
 						c.in_const_context = true
 					}
 					at = check_expr(c, file_id, a, pass1_ctx)
@@ -1793,7 +1793,7 @@ infer_call_type_arguments :: proc(
 		// Invalidate stale cached node types inside the context-sensitive argument before checking.
 		_invalidate_expr_node_cache(c, file_id, expr)
 
-		in_const := _param_references_const_param(c, pt, infos, 0)
+		in_const := _param_references_const_param(c, pt, infos, 0) && _is_valid_const_assertion_arg(expr)
 		save_const := c.in_const_context
 		if in_const {
 			c.in_const_context = true
@@ -1987,7 +1987,7 @@ _infer_non_sensitive_subexprs :: proc(
 				continue
 			}
 			if !_is_context_sensitive_expr(op.value) {
-				in_const := _param_references_const_param(c, prop_target, infos, 0)
+				in_const := _param_references_const_param(c, prop_target, infos, 0) && _is_valid_const_assertion_arg(op.value)
 				save_const := c.in_const_context
 				if in_const {
 					c.in_const_context = true
@@ -2327,7 +2327,7 @@ _infer_variadic_rest_args :: proc(
 				at = pre_arg_types[base_arg_idx + offset]
 			} else {
 				save_const := c.in_const_context
-				if in_const {
+				if in_const && _is_valid_const_assertion_arg(a) {
 					c.in_const_context = true
 				}
 				at = check_expr(c, file_id, a)
@@ -4424,20 +4424,42 @@ _infer_from_signature :: proc(
 	// When a generic function (e.g. `identity: <T>(x: T) => T`) is passed as a callback to a
 	// non-generic target signature (e.g. `Array<number>.map<U>`'s `(value: number, ...) => U`),
 	// instantiate `s`'s type params from `t`'s params first so `s.return_type` yields `number` instead of raw `T`!
-	if len(s.type_params) > 0 && len(t.type_params) == 0 {
-		if inst_s_id, ok := instantiate_generic_sig_for_target(c, s_sig_id, &t, false, false); ok {
-			if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
-				s = inst_s^
+	// If `s` still has uninstantiated local type params (e.g. both `s` and `t` are generic, or `s` has
+	// type params not bound by `t`), erase `s` to its base signature (`tsgo` `getBaseSignature`) so
+	// dangling local type parameters never leak into outer inference candidates.
+	if len(s.type_params) > 0 {
+		instantiated := false
+		if len(t.type_params) == 0 {
+			if inst_s_id, ok := instantiate_generic_sig_for_target(c, s_sig_id, &t, false, false); ok {
+				if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
+					s = inst_s^
+					instantiated = true
+				}
+			}
+		}
+		if !instantiated {
+			if base_s_id := _erase_sig_to_base_constraints(c, s_sig_id); base_s_id != s_sig_id {
+				if base_s := ct.store_signature(&c.store, base_s_id); base_s != nil {
+					s = base_s^
+				}
+			}
+		}
+	}
+	if len(t.type_params) > 0 {
+		if erased_t_id := _erase_sig_local_tparams(c, t_sig_id, state.infos); erased_t_id != t_sig_id {
+			if erased_t := ct.store_signature(&c.store, erased_t_id); erased_t != nil {
+				t = erased_t^
 			}
 		}
 	}
 
 	// Parameters are contravariant under `strictFunctionTypes` (bivariant for methods)!
+	// Once `bivariant` is set on a method signature, it persists for nested signatures (`tsgo` `inferFromSignature`).
 	save_c := state.contravariant
 	save_b := state.bivariant
 	if t.is_method {
 		state.bivariant = true
-	} else if c.opts.strict_function_types {
+	} else if !state.bivariant && c.opts.strict_function_types {
 		state.contravariant = !state.contravariant
 	}
 
@@ -5022,6 +5044,17 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -
 			}
 		}
 	}
+	// Flow `pt` into compound arguments containing a `<const T>` type parameter (e.g. `{ tag: T; items: number[] }`
+	// or `T[]`) so `check_expr` activates `in_const_context` ONLY on the exact sub-expressions whose contextual
+	// type is `const T`, without over-propagating `readonly` onto sibling mutable arrays/objects!
+	for tp in tparams {
+		if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.is_const {
+			if _type_contains_const_tparam(c, pt, tparams, 0) {
+				return pt
+			}
+			break
+		}
+	}
 	return ct.TYPE_NONE
 }
 
@@ -5390,6 +5423,11 @@ _could_contain_type_vars_walk :: proc(
 	return false
 }
 
+// Matches `tsgo`'s `isConstTypeVariable`: returns true ONLY when `id` itself is a direct
+// const type variable context (a `const` type param, union/intersection containing one,
+// indexed access into one, conditional constrained to one, substitution of one, homomorphic
+// mapped type over one, or variadic tuple `[...T]`). NEVER recurses into object properties,
+// type reference arguments (`Array<T>`, `Box<T>`), or fixed tuple slots (`[T, number]`).
 @(private = "file", require_results)
 _type_mentions_const_tparam :: proc(
 	c: ^Checker,
@@ -5398,7 +5436,7 @@ _type_mentions_const_tparam :: proc(
 	depth: int,
 	visited: ^_Type_Visit_Set = nil,
 ) -> bool {
-	if depth >= 8 || id < ct.TYPE_FIRST_DYNAMIC {
+	if depth >= 5 || id < ct.TYPE_FIRST_DYNAMIC {
 		return false
 	}
 	if _is_no_infer_type(c, id) {
@@ -5430,7 +5468,7 @@ _type_mentions_const_tparam :: proc(
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil {
 			for m in u.types {
-				if _type_mentions_const_tparam(c, m, tparams, depth + 1, v) {
+				if _type_mentions_const_tparam(c, m, tparams, depth, v) {
 					return true
 				}
 			}
@@ -5438,7 +5476,92 @@ _type_mentions_const_tparam :: proc(
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
-				if _type_mentions_const_tparam(c, m, tparams, depth + 1, v) {
+				if _type_mentions_const_tparam(c, m, tparams, depth, v) {
+					return true
+				}
+			}
+		}
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
+			return _type_mentions_const_tparam(c, ia.object_type, tparams, depth + 1, v)
+		}
+	case .Conditional:
+		if base := get_base_constraint_type(c, id); base != ct.TYPE_NONE && base != id {
+			return _type_mentions_const_tparam(c, base, tparams, depth + 1, v)
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, id); sub != nil && !sub.is_no_infer {
+			return _type_mentions_const_tparam(c, sub.base_type, tparams, depth, v)
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, id); tup != nil {
+			for el, i in tup.elem_types {
+				if i < len(tup.elem_flags) && (.Variadic in tup.elem_flags[i]) {
+					if _type_mentions_const_tparam(c, el, tparams, depth, v) {
+						return true
+					}
+				}
+			}
+		}
+	case .Mapped:
+		if md := ct.store_mapped(&c.store, id); md != nil && md.name_type == ct.TYPE_NONE {
+			if idx := ct.store_index_type(&c.store, md.constraint_type); idx != nil {
+				tgt := instantiate_type(c, idx.target, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else idx.target
+				return _type_mentions_const_tparam(c, tgt, tparams, depth, v)
+			}
+		}
+	}
+	return false
+}
+
+// Structural check used ONLY to decide whether Pass 1 should forward `pt` as contextual
+// type so inner properties/elements whose own contextual type is `const T` receive it.
+@(private = "file", require_results)
+_type_contains_const_tparam :: proc(
+	c: ^Checker,
+	id: ct.Type_Id,
+	tparams: []ct.Type_Id,
+	depth: int,
+	visited: ^_Type_Visit_Set = nil,
+) -> bool {
+	if depth >= 6 || id < ct.TYPE_FIRST_DYNAMIC || _is_no_infer_type(c, id) {
+		return false
+	}
+	for tp in tparams {
+		if id == tp {
+			tpd := ct.store_type_param(&c.store, tp)
+			return tpd != nil && tpd.is_const
+		}
+	}
+	if !could_contain_type_variables(c, id) {
+		return false
+	}
+	local_v: _Type_Visit_Set = ---
+	v := visited
+	if v == nil {
+		local_v.len = 0
+		v = &local_v
+	}
+	if !_type_visit_enter(v, id) {
+		return false
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Union:
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if _type_contains_const_tparam(c, m, tparams, depth + 1, v) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, id); inter != nil {
+			for m in inter.types {
+				if _type_contains_const_tparam(c, m, tparams, depth + 1, v) {
 					return true
 				}
 			}
@@ -5446,7 +5569,7 @@ _type_mentions_const_tparam :: proc(
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
 			for el in tup.elem_types {
-				if _type_mentions_const_tparam(c, el, tparams, depth + 1, v) {
+				if _type_contains_const_tparam(c, el, tparams, depth + 1, v) {
 					return true
 				}
 			}
@@ -5454,13 +5577,13 @@ _type_mentions_const_tparam :: proc(
 	case .Object:
 		if obj := ct.store_object(&c.store, id); obj != nil {
 			for a in ct.object_type_args(&c.store, obj) {
-				if _type_mentions_const_tparam(c, a, tparams, depth + 1, v) {
+				if _type_contains_const_tparam(c, a, tparams, depth + 1, v) {
 					return true
 				}
 			}
 			if .Reference not_in h.object_flags {
 				for p in ct.object_props(&c.store, obj) {
-					if _type_mentions_const_tparam(c, p.type_id, tparams, depth + 1, v) {
+					if _type_contains_const_tparam(c, p.type_id, tparams, depth + 1, v) {
 						return true
 					}
 				}
@@ -5468,7 +5591,13 @@ _type_mentions_const_tparam :: proc(
 		}
 	case .Mapped:
 		if md := ct.store_mapped(&c.store, id); md != nil {
-			if _type_mentions_const_tparam(c, md.template_type, tparams, depth + 1, v) {
+			if idx := ct.store_index_type(&c.store, md.constraint_type); idx != nil {
+				tgt := instantiate_type(c, idx.target, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else idx.target
+				if _type_contains_const_tparam(c, tgt, tparams, depth + 1, v) {
+					return true
+				}
+			}
+			if _type_contains_const_tparam(c, md.template_type, tparams, depth + 1, v) {
 				return true
 			}
 		}
@@ -5484,7 +5613,7 @@ _param_references_const_param :: proc(
 	depth: int,
 	visited: ^_Type_Visit_Set = nil,
 ) -> bool {
-	if depth >= 8 || id < ct.TYPE_FIRST_DYNAMIC || _is_no_infer_type(c, id) {
+	if depth >= 5 || id < ct.TYPE_FIRST_DYNAMIC || _is_no_infer_type(c, id) {
 		return false
 	}
 	if info := _find_inference_info(infos, id); info != nil {
@@ -5510,7 +5639,7 @@ _param_references_const_param :: proc(
 	case .Union:
 		if u := ct.store_union(&c.store, id); u != nil {
 			for m in u.types {
-				if _param_references_const_param(c, m, infos, depth + 1, v) {
+				if _param_references_const_param(c, m, infos, depth, v) {
 					return true
 				}
 			}
@@ -5518,42 +5647,123 @@ _param_references_const_param :: proc(
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, id); inter != nil {
 			for m in inter.types {
-				if _param_references_const_param(c, m, infos, depth + 1, v) {
+				if _param_references_const_param(c, m, infos, depth, v) {
 					return true
 				}
 			}
+		}
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
+			return _param_references_const_param(c, ia.object_type, infos, depth + 1, v)
+		}
+	case .Conditional:
+		if base := get_base_constraint_type(c, id); base != ct.TYPE_NONE && base != id {
+			return _param_references_const_param(c, base, infos, depth + 1, v)
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, id); sub != nil && !sub.is_no_infer {
+			return _param_references_const_param(c, sub.base_type, infos, depth, v)
 		}
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
-			for el in tup.elem_types {
-				if _param_references_const_param(c, el, infos, depth + 1, v) {
-					return true
-				}
-			}
-		}
-	case .Object:
-		if obj := ct.store_object(&c.store, id); obj != nil {
-			for a in ct.object_type_args(&c.store, obj) {
-				if _param_references_const_param(c, a, infos, depth + 1, v) {
-					return true
-				}
-			}
-			if .Reference not_in h.object_flags {
-				for p in ct.object_props(&c.store, obj) {
-					if _param_references_const_param(c, p.type_id, infos, depth + 1, v) {
+			for el, i in tup.elem_types {
+				if i < len(tup.elem_flags) && (.Variadic in tup.elem_flags[i]) {
+					if _param_references_const_param(c, el, infos, depth, v) {
 						return true
 					}
 				}
 			}
 		}
 	case .Mapped:
-		if md := ct.store_mapped(&c.store, id); md != nil {
-			if _param_references_const_param(c, md.template_type, infos, depth + 1, v) {
-				return true
+		if md := ct.store_mapped(&c.store, id); md != nil && md.name_type == ct.TYPE_NONE {
+			if idx := ct.store_index_type(&c.store, md.constraint_type); idx != nil {
+				tgt := instantiate_type(c, idx.target, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else idx.target
+				return _param_references_const_param(c, tgt, infos, depth, v)
 			}
 		}
 	}
 	return false
+}
+
+// Erase a generic source signature's type parameters to their base constraints (or `unknown`),
+// matching `tsgo`'s `getBaseSignature` during `inferFromSignatures`.
+@(private = "file", require_results)
+_erase_sig_to_base_constraints :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig_Id {
+	sig := ct.store_signature(&c.store, sig_id)
+	if sig == nil || len(sig.type_params) == 0 {
+		return sig_id
+	}
+	tp_stack: [8]ct.Type_Id = ---
+	tps, tp_heap := _stack_or_heap_copy(sig.type_params, tp_stack[:], c.heap_alloc)
+	defer if tp_heap {
+		delete(tps, c.heap_alloc)
+	}
+	if len(tps) == 0 {
+		return sig_id
+	}
+	rep_stack: [8]ct.Type_Id = ---
+	reps, rep_heap := _stack_or_heap_alloc(ct.Type_Id, rep_stack[:], len(tps), c.heap_alloc)
+	defer if rep_heap {
+		delete(reps, c.heap_alloc)
+	}
+	if len(reps) != len(tps) {
+		return sig_id
+	}
+	for tp, i in tps {
+		con := get_type_param_constraint(c, tp)
+		reps[i] = con if (con != ct.TYPE_NONE && con != tp) else ct.TYPE_UNKNOWN
+	}
+	mapper, m_err := ct.make_array_mapper(&c.store, tps, reps)
+	if m_err != nil || mapper == ct.MAPPER_ID_NONE {
+		return sig_id
+	}
+	return instantiate_signature(c, sig_id, mapper, true)
+}
+
+// Erase a generic target signature's local type parameters (that are not active inference targets)
+// to `unknown`, matching `tsgo`'s `getErasedSignature` during `inferFromSignatures`.
+@(private = "file", require_results)
+_erase_sig_local_tparams :: proc(c: ^Checker, sig_id: ct.Sig_Id, infos: []Inference_Info) -> ct.Sig_Id {
+	sig := ct.store_signature(&c.store, sig_id)
+	if sig == nil || len(sig.type_params) == 0 {
+		return sig_id
+	}
+	tp_stack: [8]ct.Type_Id = ---
+	tps, tp_heap := _stack_or_heap_copy(sig.type_params, tp_stack[:], c.heap_alloc)
+	defer if tp_heap {
+		delete(tps, c.heap_alloc)
+	}
+	local_stack: [8]ct.Type_Id = ---
+	rep_stack: [8]ct.Type_Id = ---
+	locals, l_heap := _stack_or_heap_alloc(ct.Type_Id, local_stack[:], len(tps), c.heap_alloc)
+	reps, r_heap := _stack_or_heap_alloc(ct.Type_Id, rep_stack[:], len(tps), c.heap_alloc)
+	defer {
+		if l_heap {
+			delete(locals, c.heap_alloc)
+		}
+		if r_heap {
+			delete(reps, c.heap_alloc)
+		}
+	}
+	n := 0
+	for tp in tps {
+		if _find_inference_info(infos, tp) != nil {
+			continue
+		}
+		if n < len(locals) {
+			locals[n] = tp
+			reps[n] = ct.TYPE_UNKNOWN
+			n += 1
+		}
+	}
+	if n == 0 {
+		return sig_id
+	}
+	mapper, m_err := ct.make_array_mapper(&c.store, locals[:n], reps[:n])
+	if m_err != nil || mapper == ct.MAPPER_ID_NONE {
+		return sig_id
+	}
+	return instantiate_signature(c, sig_id, mapper, true)
 }
 
 @(private = "file", require_results)

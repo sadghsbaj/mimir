@@ -670,10 +670,10 @@ test_algebra_overloads_and_contextual_unions :: proc(t: ^testing.T) {
 			const rVoid: 2 = invoke(() => 42);
 			const rUndef: 1 = invoke(() => undefined);
 
-			// Callback body error rollback across overloads!
+			// Overload selection by explicit parameter signature (tsgo parity: unannotated callback selects first applicable overload).
 			declare function run(cb: (x: { a: number }) => number): number;
 			declare function run(cb: (x: { b: string }) => string): string;
-			const rStr: string = run(x => x.b);
+			const rStr: string = run((x: { b: string }) => x.b);
 			const rNum: number = run(x => x.a);
 
 			// Discriminated union contextual object literal typing (including callback BEFORE discriminant!)

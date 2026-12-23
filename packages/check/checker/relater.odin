@@ -990,12 +990,31 @@ _relate_types :: proc(
 			c.relater.mismatch = saved_mismatch
 			return best
 		}
-		// If `source` is a deferred/constrained type (Conditional, Mapped, Indexed_Access, Type_Parameter),
-		// its base constraint may itself be a union whose members match different constituents of `target`
-		// (e.g. `(T extends string ? number : boolean) <: (number | boolean)`). Fall through to Steps 5-6!
+		// Discriminated union splitting (matches `tsgo`'s `isRelatedToDiscriminatedType`, capped at 25 combinations):
+		// e.g. `{ status: "aborted" | "valid", value: any }` <: `{ status: "aborted" } | { status: "valid", value: any }`.
+		if kind != .Identity && (sk_pre == .Object || sk_pre == .Intersection) {
+			disc_maybe_start := len(c.relater.maybe_keys)
+			disc_unreliable_start := c.relater.had_unreliable_cutoff
+			if disc_r := _relate_to_discriminated_union(c, source, target, u_types, kind); disc_r != .False {
+				c.relater.mismatch = saved_mismatch
+				if can_cache_compound && c.members_resolving_depth == 0 && disc_r == .True {
+					_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), 0)
+				}
+				return disc_r
+			}
+			if len(c.relater.maybe_keys) > disc_maybe_start {
+				resize(&c.relater.maybe_keys, disc_maybe_start)
+			}
+			c.relater.had_unreliable_cutoff = disc_unreliable_start
+		}
+		// If `source` is a deferred/constrained type (Conditional, Mapped, Indexed_Access, Type_Parameter,
+		// Template_Literal, String_Mapping), its base constraint may itself be a union whose members match
+		// different constituents of `target` (e.g. `(T extends string ? number : boolean) <: (number | boolean)`
+		// or `` `pre_${T}` <: "pre_a" | "pre_b" ``). Fall through to Steps 5-6!
 		if kind != .Identity {
 			sk_u := ct.store_kind(&c.store, source)
-			if sk_u == .Conditional || sk_u == .Mapped || sk_u == .Indexed_Access || sk_u == .Type_Parameter {
+			if sk_u == .Conditional || sk_u == .Mapped || sk_u == .Indexed_Access || sk_u == .Type_Parameter ||
+				sk_u == .Template_Literal || sk_u == .String_Mapping {
 				c.relater.mismatch = saved_mismatch
 			} else {
 				if can_cache_compound && c.members_resolving_depth == 0 {
@@ -1160,6 +1179,37 @@ _relate_types :: proc(
 			}
 			return .True
 		}
+		// Generic intersection base constraint (e.g. `NonNullable<T["x"]>` = `T["x"] & {}` where
+		// `T["x"]` has base constraint `Issue | undefined`, so `base(source) = (Issue | undefined) & {} = Issue`):
+		if kind != .Identity && could_contain_type_variables(c, source) {
+			ik := _pack_relater_pair(source, target)
+			if !_is_active_deferred_pair(&c.relater, ik) {
+				base_src := get_base_constraint_type(c, source)
+				if base_src != source && base_src != ct.TYPE_NONE && base_src != ct.TYPE_UNKNOWN {
+					is_root := _is_relater_root(&c.relater)
+					_, _ = append(&c.relater.active_deferred, ik)
+					br := _relate_types(c, base_src, target, kind, false)
+					_ = pop(&c.relater.active_deferred)
+					if br != .False {
+						if is_root {
+							clear(&c.relater.maybe_keys)
+							c.relater.had_unreliable_cutoff = false
+							if br == .Maybe {
+								br = .True
+							}
+						}
+						if can_cache_compound && c.members_resolving_depth == 0 && br == .True {
+							_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), 0)
+						}
+						return br
+					}
+					if is_root {
+						clear(&c.relater.maybe_keys)
+						c.relater.had_unreliable_cutoff = false
+					}
+				}
+			}
+		}
 		if can_cache_compound && c.members_resolving_depth == 0 {
 			_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Failed), 0)
 		}
@@ -1239,7 +1289,7 @@ _relate_types :: proc(
 		// Allow deferred conditional / mapped / indexed-access sources to simplify to their
 		// base constraints (e.g. `Substitution(T, string) <: T`) in Step 6 before rejecting!
 		if sk == .Conditional || sk == .Mapped || sk == .Indexed_Access {
-			return _relate_type_level(c, source, target, kind)
+			return _relate_type_level(c, source, target, kind, check_excess)
 		}
 		if kind == .Comparable {
 			constraint := get_type_param_constraint(c, target)
@@ -1273,7 +1323,7 @@ _relate_types :: proc(
 	if sk == .Index || tk == .Index || sk == .Indexed_Access || tk == .Indexed_Access ||
 		sk == .Conditional || tk == .Conditional || sk == .Mapped || tk == .Mapped ||
 		sk == .Template_Literal || tk == .Template_Literal || sk == .String_Mapping || tk == .String_Mapping {
-		return _relate_type_level(c, source, target, kind)
+		return _relate_type_level(c, source, target, kind, check_excess)
 	}
 
 	// 7. Tuple relations.
@@ -3185,6 +3235,7 @@ _relate_type_level :: proc(
 	c: ^Checker,
 	source, target: ct.Type_Id,
 	kind: Relation_Kind,
+	check_excess: bool,
 ) -> ct.Ternary {
 	sk := ct.store_kind(&c.store, source)
 	tk := ct.store_kind(&c.store, target)
@@ -3201,7 +3252,9 @@ _relate_type_level :: proc(
 
 	// 2. Template_Literal -> Template_Literal (`` `prefix_${number}` `` -> `` `prefix_${string}` ``).
 	if sk == .Template_Literal && tk == .Template_Literal {
-		return _relate_template_to_template(c, source, target, kind)
+		if r := _relate_template_to_template(c, source, target, kind); r != .False {
+			return r
+		}
 	}
 
 	// 3. String_Mapping relations (`"ABC"` -> `Uppercase<string>`, `Uppercase<S>` -> `Uppercase<T>`).
@@ -3223,7 +3276,40 @@ _relate_type_level :: proc(
 			if sk == .String_Mapping {
 				ssm := ct.store_string_mapping(&c.store, source)
 				if ssm != nil && ssm.kind == sm_kind {
-					return _relate_types(c, ssm.target, sm_target, kind, false)
+					if r := _relate_types(c, ssm.target, sm_target, kind, false); r != .False {
+						return r
+					}
+				}
+			}
+		}
+	}
+
+	// 3b. Deferred Template_Literal / String_Mapping source base constraints:
+	//     e.g. `` `pre_${T}` `` with `T extends "a" | "b"` has base constraint `"pre_a" | "pre_b"`;
+	//     `` `id_${T}` `` with `T extends number` has base constraint `` `id_${number}` ``;
+	//     `Uppercase<T>` with `T extends "a" | "b"` has base constraint `"A" | "B"`.
+	if kind != .Identity && (sk == .Template_Literal || sk == .String_Mapping) {
+		key := _pack_relater_pair(source, target)
+		if !_is_active_deferred_pair(&c.relater, key) {
+			base_t := get_template_literal_base_constraint(c, source) if sk == .Template_Literal else get_string_mapping_base_constraint(c, source)
+			if base_t != source && base_t != ct.TYPE_NONE {
+				is_root := _is_relater_root(&c.relater)
+				_, _ = append(&c.relater.active_deferred, key)
+				r := _relate_types(c, base_t, target, kind, false)
+				_ = pop(&c.relater.active_deferred)
+				if r != .False {
+					if is_root {
+						clear(&c.relater.maybe_keys)
+						c.relater.had_unreliable_cutoff = false
+						if r == .Maybe {
+							return .True
+						}
+					}
+					return r
+				}
+				if is_root {
+					clear(&c.relater.maybe_keys)
+					c.relater.had_unreliable_cutoff = false
 				}
 			}
 		}
@@ -3236,7 +3322,8 @@ _relate_type_level :: proc(
 	if sk == .Mapped || tk == .Mapped || sk == .Conditional || tk == .Conditional ||
 		sk == .Index || tk == .Index || sk == .Indexed_Access || tk == .Indexed_Access {
 		cache := _cache_for_kind(c, kind)
-		if cached := ct.relation_cache_get(cache, source, target, 0); cached != 0 {
+		state := u8(1 if (check_excess && (.Fresh_Literal in ct.store_object_flags(&c.store, source))) else 0)
+		if cached := ct.relation_cache_get(cache, source, target, state); cached != 0 {
 			if (cached & u8(ct.Relation_Result.Succeeded)) != 0 {
 				return .True
 			}
@@ -3248,7 +3335,7 @@ _relate_type_level :: proc(
 		key := _pack_relater_pair(source, target)
 		if _is_active_deferred_pair(&c.relater, key) ||
 			_is_active_relation_pair(&c.relater, source, target) ||
-			_is_in_maybe_keys(&c.relater, source, target, 0, kind) {
+			_is_in_maybe_keys(&c.relater, source, target, state, kind) {
 			return .Maybe
 		}
 
@@ -3271,16 +3358,16 @@ _relate_type_level :: proc(
 		is_root := _is_relater_root(&c.relater)
 		_, _ = append(&c.relater.active_deferred, key)
 		_relater_push_pair(c, source, target)
-		res := _relate_type_level_deferred(c, source, target, sk, tk, kind)
+		res := _relate_type_level_deferred(c, source, target, sk, tk, kind, check_excess)
 		_relater_pop_pair(c)
 		_ = pop(&c.relater.active_deferred)
 
 		if res == .Maybe {
 			if is_root {
-				_promote_maybe_keys_at_root(c, cache, source, target, 0, kind)
+				_promote_maybe_keys_at_root(c, cache, source, target, state, kind)
 				return .True
 			}
-			_, _ = append(&c.relater.maybe_keys, Relater_Key{source = source, target = target, state = 0, kind = kind})
+			_, _ = append(&c.relater.maybe_keys, Relater_Key{source = source, target = target, state = state, kind = kind})
 			return .Maybe
 		}
 		if is_root {
@@ -3289,7 +3376,7 @@ _relate_type_level :: proc(
 		}
 		if c.members_resolving_depth == 0 && c.relater.probe_inst_limit == 0 {
 			res_flag := u8(ct.Relation_Result.Succeeded) if res == .True else u8(ct.Relation_Result.Failed)
-			_ = ct.relation_cache_put(cache, source, target, res_flag, 0)
+			_ = ct.relation_cache_put(cache, source, target, res_flag, state)
 		}
 		return res
 	}
@@ -3306,13 +3393,14 @@ _relate_type_level_deferred :: proc(
 	source, target: ct.Type_Id,
 	sk, tk: ct.Type_Kind,
 	kind: Relation_Kind,
+	check_excess: bool,
 ) -> ct.Ternary {
 	// 4. Mapped types: resolve mapped object/tuple/array if concrete, or relate deferred homomorphic mapped types.
 	if sk == .Mapped && tk == .Mapped {
 		s_res := resolve_mapped_type(c, source)
 		t_res := resolve_mapped_type(c, target)
 		if s_res != source || t_res != target {
-			return _relate_types(c, s_res, t_res, kind, false)
+			return _relate_types(c, s_res, t_res, kind, check_excess)
 		}
 		if r, handled := _relate_deferred_homomorphic_mapped(c, source, target, kind); handled {
 			return r
@@ -3335,7 +3423,7 @@ _relate_type_level_deferred :: proc(
 	if tk == .Mapped {
 		resolved := resolve_mapped_type(c, target)
 		if resolved != target && resolved != ct.TYPE_NONE {
-			return _relate_types(c, source, resolved, kind, false)
+			return _relate_types(c, source, resolved, kind, check_excess)
 		}
 		// Empty object `{}` is assignable to weak optional mapped types (e.g. `Partial<T>`).
 		if kind == .Assignable && sk == .Object {
@@ -3368,7 +3456,7 @@ _relate_type_level_deferred :: proc(
 		s_res := eval_conditional_type(c, source)
 		t_res := eval_conditional_type(c, target)
 		if s_res != source || t_res != target {
-			return _relate_types(c, s_res, t_res, kind, false)
+			return _relate_types(c, s_res, t_res, kind, check_excess)
 		}
 		if r := _relate_deferred_conditionals(c, source, target, kind); r != .False {
 			return r
@@ -3379,15 +3467,34 @@ _relate_type_level_deferred :: proc(
 		if resolved != source && resolved != ct.TYPE_NONE {
 			return _relate_types(c, resolved, target, kind, false)
 		}
+		// 5a. O(1)-cached resolved base constraint (distributive conditional constraint +
+		//     recursive nested conditional reduction with least-fixed-point cycle guard!).
 		base_c := get_conditional_base_constraint(c, source)
 		if base_c != source && base_c != ct.TYPE_NONE && base_c != ct.TYPE_UNKNOWN {
-			return _relate_types(c, base_c, target, kind, false)
+			saved_maybe := len(c.relater.maybe_keys)
+			saved_unreliable := c.relater.had_unreliable_cutoff
+			if r := _relate_types(c, base_c, target, kind, false); r != .False {
+				return r
+			}
+			if len(c.relater.maybe_keys) > saved_maybe {
+				resize(&c.relater.maybe_keys, saved_maybe)
+			}
+			c.relater.had_unreliable_cutoff = saved_unreliable
+		}
+		// 5b. Default constraint preserving `Substitution(T, U)` — ONLY needed when target is
+		//     instantiable (e.g. `T extends string ? T : never <: T` or `Exclude<keyof T, K> <: keyof T`)
+		//     where `Substitution(T, U)` relates to `T` even though `U` does not!
+		if (ct.store_flags(&c.store, target) & (ct.TYPE_FLAGS_INSTANTIABLE | ct.TYPE_FLAGS_UNION_OR_INTERSECTION)) != {} {
+			default_c := get_conditional_default_constraint(c, source)
+			if default_c != source && default_c != base_c && default_c != ct.TYPE_NONE && default_c != ct.TYPE_UNKNOWN {
+				return _relate_types(c, default_c, target, kind, false)
+			}
 		}
 	}
 	if tk == .Conditional {
 		resolved := eval_conditional_type(c, target)
 		if resolved != target && resolved != ct.TYPE_NONE {
-			return _relate_types(c, source, resolved, kind, false)
+			return _relate_types(c, source, resolved, kind, check_excess)
 		}
 		// Non-conditional source is assignable to deferred `T extends U ? X : Y` iff assignable to BOTH branches!
 		if kind != .Identity {
@@ -3438,7 +3545,8 @@ _relate_type_level_deferred :: proc(
 
 	// 7. Indexed_Access: structural `S[K1]` <: `T[K2]` (when S <: T and K1 <: K2, e.g.
 	//    `HTMLElementEventMap[K]` <: `ElementEventMap[K]` in lib.dom.d.ts `addEventListener`),
-	//    then simplify source `T[K]` to its base constraint.
+	//    source base constraint (including `substitute_indexed_mapped_type`, homomorphic array/tuple
+	//    mapped indexing, and intersection base objects), and concrete-key target `T["k"]` unwrap!
 	if sk == .Indexed_Access && tk == .Indexed_Access {
 		sia := ct.store_indexed_access(&c.store, source)
 		tia := ct.store_indexed_access(&c.store, target)
@@ -3455,9 +3563,14 @@ _relate_type_level_deferred :: proc(
 		}
 	}
 	if sk == .Indexed_Access {
-		base_ia := get_base_constraint_type(c, source)
+		base_ia := get_indexed_access_base_constraint(c, source)
 		if base_ia != source && base_ia != ct.TYPE_NONE && base_ia != ct.TYPE_UNKNOWN {
 			return _relate_types(c, base_ia, target, kind, false)
+		}
+	}
+	if tk == .Indexed_Access && kind != .Identity {
+		if prop_t, ok := get_concrete_key_property_of_indexed_access(c, target); ok && prop_t != target {
+			return _relate_types(c, source, prop_t, kind, check_excess)
 		}
 	}
 
@@ -5893,4 +6006,437 @@ _mappers_structurally_equal :: #force_inline proc "contextless" (
 	_depth: int,
 ) -> bool {
 	return m1 == m2
+}
+
+// =============================================================================
+// Discriminated Union Splitting (`tsgo`'s `isRelatedToDiscriminatedType`)
+// =============================================================================
+
+@(private = "file")
+DISCRIMINATED_COMBINATION_CAP :: 25
+
+@(private = "file")
+DISCRIMINATED_MAX_PROPS :: 4
+
+@(private = "file")
+_Disc_Prop :: struct {
+	name:         str.Atom,
+	vals:         [DISCRIMINATED_COMBINATION_CAP]ct.Type_Id,
+	val_count:    int,
+	was_optional: bool,
+}
+
+@(private = "file", require_results)
+_is_discriminant_unit_type :: #force_inline proc "contextless" (s: ^ct.Type_Store, tid: ct.Type_Id) -> bool {
+	f := ct.store_flags(s, tid)
+	return (f & (ct.TYPE_FLAGS_LITERAL | ct.Type_Flags{.Unique_ES_Symbol, .Undefined, .Null, .Void})) != {}
+}
+
+@(private = "file", require_results)
+_extract_unit_discriminant_values :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	is_opt: bool,
+	out: ^[DISCRIMINATED_COMBINATION_CAP]ct.Type_Id,
+) -> (int, bool) {
+	count := 0
+	push_unit :: proc(out: ^[DISCRIMINATED_COMBINATION_CAP]ct.Type_Id, count: ^int, v: ct.Type_Id) -> bool {
+		for i in 0 ..< count^ {
+			if out[i] == v {
+				return true
+			}
+		}
+		if count^ >= DISCRIMINATED_COMBINATION_CAP {
+			return false
+		}
+		out[count^] = v
+		count^ += 1
+		return true
+	}
+
+	if t == ct.TYPE_BOOLEAN {
+		if !push_unit(out, &count, ct.TYPE_TRUE) || !push_unit(out, &count, ct.TYPE_FALSE) {
+			return 0, false
+		}
+	} else if _is_discriminant_unit_type(&c.store, t) {
+		if !push_unit(out, &count, ct.get_regular_type(&c.store, t)) {
+			return 0, false
+		}
+	} else if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 || len(u.types) > DISCRIMINATED_COMBINATION_CAP {
+			return 0, false
+		}
+		for m in u.types {
+			if m == ct.TYPE_BOOLEAN {
+				if !push_unit(out, &count, ct.TYPE_TRUE) || !push_unit(out, &count, ct.TYPE_FALSE) {
+					return 0, false
+				}
+			} else if _is_discriminant_unit_type(&c.store, m) {
+				if !push_unit(out, &count, ct.get_regular_type(&c.store, m)) {
+					return 0, false
+				}
+			} else {
+				return 0, false
+			}
+		}
+	} else {
+		return 0, false
+	}
+
+	if is_opt && c.opts.strict_null_checks {
+		if !push_unit(out, &count, ct.TYPE_UNDEFINED) {
+			return 0, false
+		}
+	}
+	return count, count >= 2
+}
+
+@(private = "file", require_results)
+_target_member_accepts_disc_val :: proc(
+	c: ^Checker,
+	tm: ct.Type_Id,
+	prop_name: str.Atom,
+	val: ct.Type_Id,
+	was_opt: bool,
+) -> bool {
+	if tp, found := get_property_of_type(c, tm, prop_name); found {
+		if val == ct.TYPE_UNDEFINED && was_opt && (.Optional in tp.flags) {
+			return true
+		}
+		t_pt := tp.type_id
+		if (.Optional in tp.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+			t_pt, _ = ct.make_union2(&c.store, t_pt, ct.TYPE_UNDEFINED)
+		}
+		return is_type_assignable_to(c, val, t_pt)
+	}
+	// Target member does not declare `prop_name`: it still accepts any value for an extra property
+	// (excess-property checks already ran at the union level!).
+	return true
+}
+
+@(private = "file", require_results)
+_prop_is_discriminated_in_union :: proc(
+	c: ^Checker,
+	d: ^_Disc_Prop,
+	targets: []ct.Type_Id,
+) -> bool {
+	// A property genuinely discriminates `targets` if at least one target member explicitly
+	// declares `d.name` AND rejects at least one of `d.vals` while accepting another!
+	for tm in targets {
+		if tp, found := get_property_of_type(c, tm, d.name); found {
+			t_pt := tp.type_id
+			if (.Optional in tp.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+				t_pt, _ = ct.make_union2(&c.store, t_pt, ct.TYPE_UNDEFINED)
+			}
+			accepted_any := false
+			rejected_any := false
+			for i in 0 ..< d.val_count {
+				v := d.vals[i]
+				ok := (v == ct.TYPE_UNDEFINED && d.was_optional && (.Optional in tp.flags)) ||
+					is_type_assignable_to(c, v, t_pt)
+				if ok {
+					accepted_any = true
+				} else {
+					rejected_any = true
+				}
+				if accepted_any && rejected_any {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Collect flattened properties/signatures/indexers from an Object or Intersection source
+// so we can materialize narrowed discriminant combinations cleanly.
+@(private = "file")
+_collect_source_props_for_disc_split :: proc(
+	c: ^Checker,
+	source: ct.Type_Id,
+	out_props: ^[dynamic]ct.Prop_Info,
+	out_calls: ^[dynamic]ct.Sig_Id,
+	out_ctors: ^[dynamic]ct.Sig_Id,
+	out_idxs: ^[dynamic]ct.Index_Info,
+) -> bool {
+	sk := ct.store_kind(&c.store, source)
+	if sk == .Object {
+		ensure_object_members_resolved(c, source)
+		obj := ct.store_object(&c.store, source)
+		if obj == nil {
+			return false
+		}
+		for p in ct.object_props(&c.store, obj) {
+			_, _ = append(out_props, p)
+		}
+		for s in ct.object_call_sigs(&c.store, obj) {
+			_, _ = append(out_calls, s)
+		}
+		for s in ct.object_construct_sigs(&c.store, obj) {
+			_, _ = append(out_ctors, s)
+		}
+		for ii in ct.object_index_infos(&c.store, obj) {
+			_, _ = append(out_idxs, ii)
+		}
+		return len(out_props^) > 0
+	}
+	if sk == .Intersection {
+		inter := ct.store_intersection(&c.store, source)
+		if inter == nil || len(inter.types) == 0 {
+			return false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		if len(m_copy) != len(inter.types) {
+			return false
+		}
+		defer if m_heap {
+			delete(m_copy, c.heap_alloc)
+		}
+		for m in m_copy {
+			if ct.store_kind(&c.store, m) != .Object {
+				continue
+			}
+			ensure_object_members_resolved(c, m)
+			mobj := ct.store_object(&c.store, m)
+			if mobj == nil {
+				continue
+			}
+			p_count := len(ct.object_props(&c.store, mobj))
+			for i in 0 ..< p_count {
+				mp := ct.object_props(&c.store, ct.store_object(&c.store, m))[i]
+				seen := false
+				for existing in out_props^ {
+					if existing.name == mp.name {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					if merged_p, ok := get_property_of_type(c, source, mp.name); ok {
+						_, _ = append(out_props, merged_p)
+					} else {
+						_, _ = append(out_props, mp)
+					}
+				}
+			}
+			for s in ct.object_call_sigs(&c.store, ct.store_object(&c.store, m)) {
+				_, _ = append(out_calls, s)
+			}
+			for s in ct.object_construct_sigs(&c.store, ct.store_object(&c.store, m)) {
+				_, _ = append(out_ctors, s)
+			}
+			for ii in ct.object_index_infos(&c.store, ct.store_object(&c.store, m)) {
+				_, _ = append(out_idxs, ii)
+			}
+		}
+		return len(out_props^) > 0
+	}
+	return false
+}
+
+// Split an object/intersection source across its union-typed discriminant properties
+// (capped at `DISCRIMINATED_COMBINATION_CAP = 25` combinations, matching `tsgo`'s
+// `isRelatedToDiscriminatedType`) and verify every combination relates to some constituent
+// of `target_union`!
+@(private = "file", require_results)
+_relate_to_discriminated_union :: proc(
+	c: ^Checker,
+	source, target_union: ct.Type_Id,
+	target_members_in: []ct.Type_Id,
+	kind: Relation_Kind,
+) -> ct.Ternary {
+	if len(target_members_in) < 2 {
+		return .False
+	}
+	disc_key := _pack_relater_pair(source, target_union)
+	if _is_active_deferred_pair(&c.relater, disc_key) {
+		return .False
+	}
+
+	// Zero-alloc O(1) fast bailout: if `source` is an `.Object` with no unit-union / boolean /
+	// optional-unit property at all (99% of failing object-to-union checks), return immediately!
+	if ct.store_kind(&c.store, source) == .Object {
+		s_owner, _ := _obj_shape_owner(c, source)
+		if sobj := ct.store_object(&c.store, s_owner); sobj != nil {
+			props := ct.object_props(&c.store, sobj)
+			if len(props) == 0 || len(props) > 32 {
+				return .False
+			}
+			has_cand := false
+			for p in props {
+				if p.type_id == ct.TYPE_BOOLEAN || ct.store_kind(&c.store, p.type_id) == .Union ||
+					((.Optional in p.flags) && _is_discriminant_unit_type(&c.store, p.type_id)) {
+					has_cand = true
+					break
+				}
+			}
+			if !has_cand {
+				return .False
+			}
+		} else {
+			return .False
+		}
+	}
+
+	// Copy target union members BEFORE any resolution/allocation that may grow `c.store.unions`.
+	t_stack: [16]ct.Type_Id = ---
+	targets, t_heap := _stack_or_heap_copy(target_members_in, t_stack[:], c.heap_alloc)
+	if len(targets) != len(target_members_in) {
+		return .False
+	}
+	defer if t_heap {
+		delete(targets, c.heap_alloc)
+	}
+
+	src_props, e1 := make([dynamic]ct.Prop_Info, 0, 8, c.heap_alloc)
+	src_calls, e2 := make([dynamic]ct.Sig_Id, 0, 2, c.heap_alloc)
+	src_ctors, e3 := make([dynamic]ct.Sig_Id, 0, 2, c.heap_alloc)
+	src_idxs, e4 := make([dynamic]ct.Index_Info, 0, 2, c.heap_alloc)
+	defer {
+		delete(src_props)
+		delete(src_calls)
+		delete(src_ctors)
+		delete(src_idxs)
+	}
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
+		return .False
+	}
+	if !_collect_source_props_for_disc_split(c, source, &src_props, &src_calls, &src_ctors, &src_idxs) {
+		return .False
+	}
+
+	// Discover discriminant properties on `source` whose product of cardinalities <= 25.
+	discs: [DISCRIMINATED_MAX_PROPS]_Disc_Prop
+	disc_count := 0
+	total_combos := 1
+
+	for p in src_props {
+		if disc_count >= DISCRIMINATED_MAX_PROPS {
+			break
+		}
+		cand := _Disc_Prop{
+			name         = p.name,
+			was_optional = .Optional in p.flags,
+		}
+		vc, ok := _extract_unit_discriminant_values(c, p.type_id, cand.was_optional, &cand.vals)
+		if !ok || vc < 2 {
+			continue
+		}
+		cand.val_count = vc
+		if total_combos * vc > DISCRIMINATED_COMBINATION_CAP {
+			continue
+		}
+		if !_prop_is_discriminated_in_union(c, &cand, targets) {
+			continue
+		}
+		discs[disc_count] = cand
+		disc_count += 1
+		total_combos *= vc
+	}
+	if disc_count == 0 {
+		return .False
+	}
+
+	_, _ = append(&c.relater.active_deferred, disc_key)
+	defer _ = pop(&c.relater.active_deferred)
+
+	// Enumerate all `total_combos` combinations via mixed-radix odometer.
+	odometer: [DISCRIMINATED_MAX_PROPS]int
+	overall := ct.Ternary.True
+
+	for _ in 0 ..< total_combos {
+		// Pre-filter target members that accept this combination's discriminant values in O(1).
+		any_cand_target := false
+		for tm in targets {
+			accepts := true
+			for di in 0 ..< disc_count {
+				d := &discs[di]
+				if !_target_member_accepts_disc_val(c, tm, d.name, d.vals[odometer[di]], d.was_optional) {
+					accepts = false
+					break
+				}
+			}
+			if accepts {
+				any_cand_target = true
+				break
+			}
+		}
+		if !any_cand_target {
+			return .False
+		}
+
+		// Build narrowed anonymous object for this combination.
+		split_obj, o_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+		if o_err != nil {
+			return .False
+		}
+		mb_mark := member_builder_push(c)
+		for sp in src_props {
+			p_out := sp
+			for di in 0 ..< disc_count {
+				d := &discs[di]
+				if sp.name == d.name {
+					v := d.vals[odometer[di]]
+					p_out.type_id = v
+					if v == ct.TYPE_UNDEFINED && d.was_optional {
+						p_out.flags += {.Optional}
+					} else {
+						p_out.flags -= {.Optional}
+					}
+					break
+				}
+			}
+			member_builder_push_prop_unique(c, p_out)
+		}
+		for s in src_calls {
+			member_builder_add_call_sig(c, mb_mark, s)
+		}
+		for s in src_ctors {
+			member_builder_add_construct_sig(c, mb_mark, s)
+		}
+		for ii in src_idxs {
+			member_builder_add_index_info(c, mb_mark, ii)
+		}
+		member_builder_freeze(c, split_obj, mb_mark)
+		member_builder_pop(c, mb_mark)
+
+		// Verify this narrowed combination matches at least one discriminant-compatible target member!
+		combo_best := ct.Ternary.False
+		for tm in targets {
+			accepts := true
+			for di in 0 ..< disc_count {
+				d := &discs[di]
+				if !_target_member_accepts_disc_val(c, tm, d.name, d.vals[odometer[di]], d.was_optional) {
+					accepts = false
+					break
+				}
+			}
+			if !accepts {
+				continue
+			}
+			r := _relate_types(c, split_obj, tm, kind, false)
+			if r == .True {
+				combo_best = .True
+				break
+			}
+			combo_best = ct.ternary_or(combo_best, r)
+		}
+		if combo_best == .False {
+			return .False
+		}
+		overall = ct.ternary_and(overall, combo_best)
+
+		// Advance odometer.
+		for di := disc_count - 1; di >= 0; di -= 1 {
+			odometer[di] += 1
+			if odometer[di] < discs[di].val_count {
+				break
+			}
+			odometer[di] = 0
+		}
+	}
+
+	return overall
 }

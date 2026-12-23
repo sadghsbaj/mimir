@@ -41,8 +41,19 @@ check_expr :: proc(
 	c.instantiation_count = 0
 
 	save_ctx := c.contextual_type
+	save_const := c.in_const_context
 	c.contextual_type = contextual
-	defer c.contextual_type = save_ctx
+	if !save_const && contextual >= ct.TYPE_FIRST_DYNAMIC {
+		if ch := ct.store_header(&c.store, contextual); ch != nil &&
+			ch.kind != .Object && ch.kind != .Literal && ch.kind != .Template_Literal && ch.kind != .Intrinsic &&
+			_is_valid_const_assertion_arg(expr) && _is_const_contextual_type(c, contextual, 0) {
+			c.in_const_context = true
+		}
+	}
+	defer {
+		c.contextual_type = save_ctx
+		c.in_const_context = save_const
+	}
 
 	res := _check_expr_inner(c, file_id, expr, contextual)
 	if res == ct.TYPE_NONE {
@@ -52,6 +63,100 @@ check_expr :: proc(
 		_cache_node_type(c, file_id, id, res)
 	}
 	return res
+}
+
+// Matches `tsgo`'s `isValidConstAssertionArgument`: only literal/compound/unary-literal
+// expressions inherit a `<const T>` contextual const context (never calls, functions, etc.).
+@(private = "package", require_results)
+_is_valid_const_assertion_arg :: proc "contextless" (expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch e in expr {
+	case ^ast.String_Literal, ^ast.Numeric_Literal, ^ast.BigInt_Literal, ^ast.Boolean_Literal,
+	     ^ast.Array_Expr, ^ast.Object_Expr, ^ast.Template_Literal:
+		return true
+	case ^ast.Paren_Expr:
+		return e != nil && _is_valid_const_assertion_arg(e.expression)
+	case ^ast.Unary_Expr:
+		if e == nil {
+			return false
+		}
+		if e.op == .Unary_Negation {
+			inner := ast.expr_without_parens(e.argument)
+			_, is_num := inner.(^ast.Numeric_Literal)
+			_, is_bi := inner.(^ast.BigInt_Literal)
+			return is_num || is_bi
+		}
+		if e.op == .Unary_Plus {
+			_, is_num := ast.expr_without_parens(e.argument).(^ast.Numeric_Literal)
+			return is_num
+		}
+	}
+	return false
+}
+
+// Matches `tsgo`'s `isConstTypeVariable` for contextual `<const T>` activation on a sub-expression.
+@(private = "file", require_results)
+_is_const_contextual_type :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 5 || id < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Type_Parameter:
+		tpd := ct.store_type_param(&c.store, id)
+		return tpd != nil && tpd.is_const
+	case .Union:
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if _is_const_contextual_type(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, id); inter != nil {
+			for m in inter.types {
+				if _is_const_contextual_type(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
+			return _is_const_contextual_type(c, ia.object_type, depth + 1)
+		}
+	case .Conditional:
+		if base := get_base_constraint_type(c, id); base != ct.TYPE_NONE && base != id {
+			return _is_const_contextual_type(c, base, depth + 1)
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, id); sub != nil && !sub.is_no_infer {
+			return _is_const_contextual_type(c, sub.base_type, depth + 1)
+		}
+	case .Mapped:
+		if md := ct.store_mapped(&c.store, id); md != nil && md.name_type == ct.TYPE_NONE {
+			if idx := ct.store_index_type(&c.store, md.constraint_type); idx != nil {
+				tgt := instantiate_type(c, idx.target, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else idx.target
+				return _is_const_contextual_type(c, tgt, depth + 1)
+			}
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, id); tup != nil {
+			for el, i in tup.elem_types {
+				if i < len(tup.elem_flags) && (.Variadic in tup.elem_flags[i]) {
+					if _is_const_contextual_type(c, el, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -123,7 +228,7 @@ _check_expr_inner :: proc(
 		return ct.TYPE_NON_PRIMITIVE_OBJECT
 
 	case ^ast.Template_Literal:
-		return _check_template_literal(c, file_id, e)
+		return _check_template_literal(c, file_id, e, contextual)
 
 	case ^ast.Tagged_Template_Expr:
 		return _check_tagged_template(c, file_id, e)
@@ -473,33 +578,103 @@ _check_ident_ref :: proc(
 	return declared_t
 }
 
+// Matches `tsgo`'s `isTemplateLiteralContextualType` (distributed over unions/intersections).
+@(private = "file", require_results)
+_is_template_literal_contextual_type :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int = 0) -> bool {
+	if ctx == ct.TYPE_NONE || depth >= 6 {
+		return false
+	}
+	f := ct.store_flags(&c.store, ctx)
+	if (f & ct.Type_Flags{.String_Literal, .Template_Literal, .Index}) != {} {
+		return true
+	}
+	k := ct.store_kind(&c.store, ctx)
+	if k == .Union {
+		if u := ct.store_union(&c.store, ctx); u != nil {
+			for m in u.types {
+				if _is_template_literal_contextual_type(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if k == .Intersection {
+		if inter := ct.store_intersection(&c.store, ctx); inter != nil {
+			for m in inter.types {
+				if _is_template_literal_contextual_type(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if (f & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+		base := get_base_constraint_type(c, ctx)
+		if base != ct.TYPE_NONE && base != ctx && _contains_string_like(c, base) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_normalize_template_slot_type :: proc(c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
+	if t == ct.TYPE_NONE || t == ct.TYPE_ERROR {
+		return ct.TYPE_STRING
+	}
+	f := ct.store_flags(&c.store, t)
+	allowed := ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_BIGINT_LIKE |
+		ct.TYPE_FLAGS_BOOLEAN_LIKE | ct.TYPE_FLAGS_NULLABLE | ct.Type_Flags{.Never, .Any} |
+		ct.TYPE_FLAGS_INSTANTIABLE
+	if (f & allowed) != {} {
+		return ct.get_regular_type(&c.store, t)
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		if u := ct.store_union(&c.store, t); u != nil && len(u.types) > 0 {
+			for m in u.types {
+				mf := ct.store_flags(&c.store, m)
+				if (mf & allowed) == {} {
+					return ct.TYPE_STRING
+				}
+			}
+			return t
+		}
+	}
+	return ct.TYPE_STRING
+}
+
 @(private = "file", require_results)
 _check_template_literal :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	e: ^ast.Template_Literal,
+	contextual: ct.Type_Id = ct.TYPE_NONE,
+	is_index_context: bool = false,
 ) -> ct.Type_Id {
 	if e == nil {
 		return ct.TYPE_STRING
 	}
+	// No-substitution template literal (`` `foo` ``) behaves identically to a string literal (`tsgo`).
 	if len(e.expressions) == 0 && len(e.quasis) > 0 {
+		raw := string(e.quasis[0].cooked)
+		atom := intern_str(c, raw)
+		lit, _ := ct.make_string_literal(&c.store, atom, raw)
 		if c.in_const_context {
-			raw := string(e.quasis[0].cooked)
-			atom := intern_str(c, raw)
-			lit, _ := ct.make_string_literal(&c.store, atom, raw)
 			return lit
 		}
-		return ct.TYPE_STRING
+		fresh, _ := ct.make_fresh_literal(&c.store, lit)
+		return fresh
 	}
 
-	if !c.in_const_context {
+	preserve_template := c.in_const_context || is_index_context || _is_template_literal_contextual_type(c, contextual, 0)
+	if !preserve_template {
 		for sub in e.expressions {
 			_ = check_expr(c, file_id, sub)
 		}
 		return ct.TYPE_STRING
 	}
 
-	all_literal := true
 	et_stack: [16]ct.Type_Id = ---
 	expr_types, et_heap := _stack_or_heap_alloc(ct.Type_Id, et_stack[:], len(e.expressions), c.heap_alloc)
 	defer if et_heap {
@@ -511,29 +686,9 @@ _check_template_literal :: proc(
 	}
 	for sub, i in e.expressions {
 		t := check_expr(c, file_id, sub)
-		expr_types[i] = t
-		if ct.store_kind(&c.store, t) != .Literal {
-			all_literal = false
-		}
+		expr_types[i] = _normalize_template_slot_type(c, t)
 	}
 
-	if all_literal {
-		b, err := strings.builder_make(0, 32, arena.allocator(&c.arena))
-		if err == nil {
-			for &q, i in e.quasis {
-				strings.write_string(&b, string(q.cooked))
-				if i < len(expr_types) {
-					if lit := ct.store_literal(&c.store, expr_types[i]); lit != nil {
-						strings.write_string(&b, lit.raw_text)
-					}
-				}
-			}
-			s := strings.to_string(b)
-			atom := intern_str(c, s)
-			lit, _ := ct.make_string_literal(&c.store, atom, s)
-			return lit
-		}
-	}
 	texts_stack: [16]string = ---
 	texts, texts_heap := _stack_or_heap_alloc(string, texts_stack[:], len(e.quasis), c.heap_alloc)
 	defer if texts_heap {
@@ -546,8 +701,7 @@ _check_template_literal :: proc(
 	for &q, i in e.quasis {
 		texts[i] = string(q.cooked)
 	}
-	tpl, _ := ct.make_template_literal_type(&c.store, texts, expr_types)
-	return tpl
+	return eval_template_literal_type(c, texts, expr_types)
 }
 
 @(private = "file", require_results)
@@ -665,10 +819,13 @@ _check_object_expr :: proc(
 	effective_ctx := narrow_contextual_object_type(c, file_id, e, contextual)
 
 	// Apply `ThisType<U>` contextual marker (e.g. `Methods & ThisType<State>`) to `c.cur_this_type`.
+	// Compute `obj_method_this` lazily ONLY if the object literal actually contains a method,
+	// getter, or direct function property (zero overhead on plain data object literals!).
 	ctx_this := _extract_contextual_this_type(c, effective_ctx)
 	if ctx_this == ct.TYPE_NONE && effective_ctx != contextual {
 		ctx_this = _extract_contextual_this_type(c, contextual)
 	}
+	obj_method_this := ct.TYPE_NONE
 	save_this := c.cur_this_type
 	if ctx_this != ct.TYPE_NONE {
 		c.cur_this_type = ctx_this
@@ -676,6 +833,8 @@ _check_object_expr :: proc(
 	defer c.cur_this_type = save_this
 
 	has_spread := false
+	has_any_spread := false
+	spread_acc := ct.TYPE_NONE
 	generic_spreads: [dynamic]ct.Type_Id
 	defer if generic_spreads.allocator.procedure != nil {
 		delete(generic_spreads)
@@ -701,10 +860,11 @@ _check_object_expr :: proc(
 			raw_val_t: ct.Type_Id
 			if fn_val, is_fn := ast.expr_without_parens(pk.value).(^ast.Function_Node); is_fn && fn_val != nil {
 				// Function expressions assigned directly to an object literal property bind `this` to the object.
-				save_prop_this := c.cur_this_type
-				if c.cur_this_type == ct.TYPE_NONE {
-					c.cur_this_type = ct.TYPE_ANY
+				if obj_method_this == ct.TYPE_NONE {
+					obj_method_this = _resolve_obj_literal_method_this(c, ctx_this, effective_ctx)
 				}
+				save_prop_this := c.cur_this_type
+				c.cur_this_type = obj_method_this
 				raw_val_t = _check_function_expr(c, file_id, fn_val, prop_ctx, false, true)
 				c.cur_this_type = save_prop_this
 				_cache_node_type(c, file_id, ast.expr_id(pk.value), raw_val_t)
@@ -752,18 +912,31 @@ _check_object_expr :: proc(
 			key_atom, key_ok := _property_key_atom(c, file_id, pk.key, .Computed in pk.flags)
 			prop_ctx := _get_contextual_property_type(c, effective_ctx, key_atom) if key_ok else ct.TYPE_NONE
 
-			// Object literal methods/getters/setters have a contextual `this` (never implicit-this error!).
-			save_meth_this := c.cur_this_type
-			if c.cur_this_type == ct.TYPE_NONE {
-				c.cur_this_type = ct.TYPE_ANY
+			// Object literal methods/getters/setters bind `this` to `obj_method_this`.
+			if obj_method_this == ct.TYPE_NONE {
+				obj_method_this = _resolve_obj_literal_method_this(c, ctx_this, effective_ctx)
 			}
+			save_meth_this := c.cur_this_type
+			c.cur_this_type = obj_method_this
 
 			if pk.kind == .Get {
 				ret_t := get_type_from_type_annotation(c, file_id, pk.value.return_type)
 				if ret_t == ct.TYPE_NONE {
-					ret_t = _infer_function_body_return_type(c, file_id, pk.value.body, false, false)
+					if prop_ctx != ct.TYPE_NONE && pk.value.body != nil {
+						getter_sig_id := _build_and_check_fn_like(
+							c, file_id, pk.value.id, nil, pk.value.this_param, pk.value.params,
+							nil, pk.value.body, nil, false, false, true, false, ct.SIG_ID_NONE, true,
+						)
+						if gsig := ct.store_signature(&c.store, getter_sig_id); gsig != nil {
+							ret_t = gsig.return_type
+						}
+					} else {
+						ret_t = _infer_function_body_return_type(c, file_id, pk.value.body, false, false)
+						_check_function_body(c, file_id, pk.value, ret_t)
+					}
+				} else {
+					_check_function_body(c, file_id, pk.value, ret_t)
 				}
-				_check_function_body(c, file_id, pk.value, ret_t)
 				c.cur_this_type = save_meth_this
 				if key_ok {
 					pinfo := ct.Prop_Info{
@@ -810,8 +983,43 @@ _check_object_expr :: proc(
 				emit_diag(c, file_id, pk.span, diag.DIAG_T_SPREAD_TYPE, "spread_must_be_object", "object", type_string(c, spread_t))
 				continue
 			}
+			if spread_t == ct.TYPE_ANY {
+				has_any_spread = true
+				continue
+			}
+			if ct.store_kind(&c.store, spread_t) == .Union {
+				collapsed_t, collapsed_opt, can_collapse := _try_collapse_nullable_union_spread(c, spread_t)
+				if can_collapse {
+					if collapsed_t != ct.TYPE_NONE {
+						if collapsed_opt {
+							_merge_optional_spread_props(c, mb_mark, &fresh_diffs, collapsed_t)
+						} else {
+							_merge_spread_props(c, mb_mark, &fresh_diffs, collapsed_t, &generic_spreads)
+						}
+					}
+					continue
+				}
+				// Multi-member union spread (`{ ...aOrB }`): flush accumulated chunk and left-fold!
+				chunk := _flush_object_spread_chunk(c, mb_mark, &fresh_diffs, &generic_spreads)
+				if chunk != ct.TYPE_NONE {
+					spread_acc = _spread_combine_types(c, spread_acc, chunk, 0)
+				}
+				spread_acc = _spread_combine_types(c, spread_acc, spread_t, 0)
+				continue
+			}
 			_merge_spread_props(c, mb_mark, &fresh_diffs, spread_t, &generic_spreads)
 		}
+	}
+
+	if has_any_spread {
+		return ct.TYPE_ANY
+	}
+	if spread_acc != ct.TYPE_NONE {
+		tail := _flush_object_spread_chunk(c, mb_mark, &fresh_diffs, &generic_spreads)
+		if tail != ct.TYPE_NONE {
+			spread_acc = _spread_combine_types(c, spread_acc, tail, 0)
+		}
+		return spread_acc
 	}
 
 	member_builder_freeze(c, obj_id, mb_mark)
@@ -831,6 +1039,29 @@ _check_object_expr :: proc(
 		return inter
 	}
 	return obj_id
+}
+
+@(private = "file", require_results)
+_resolve_obj_literal_method_this :: proc(
+	c: ^Checker,
+	ctx_this, effective_ctx: ct.Type_Id,
+) -> ct.Type_Id {
+	if ctx_this != ct.TYPE_NONE {
+		return ctx_this
+	}
+	if effective_ctx != ct.TYPE_NONE {
+		ek := ct.store_kind(&c.store, effective_ctx)
+		if ek != .Type_Parameter && ek != .Substitution {
+			if effective_ctx == ct.TYPE_UNKNOWN {
+				return ct.TYPE_EMPTY_OBJECT
+			}
+			nn, _ := ct.get_non_nullable_type(&c.store, effective_ctx)
+			if nn != ct.TYPE_NONE && nn != ct.TYPE_NEVER {
+				return nn
+			}
+		}
+	}
+	return ct.TYPE_ANY
 }
 
 @(private = "package")
@@ -947,6 +1178,322 @@ _merge_spread_props :: proc(
 			generic_spreads^, _ = make([dynamic]ct.Type_Id, 0, 2, c.heap_alloc)
 		}
 		_, _ = append(generic_spreads, spread_t)
+	}
+}
+
+@(private = "file", require_results)
+_is_empty_spread_member :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	f := ct.store_flags(&c.store, id)
+	if (f & (ct.TYPE_FLAGS_NULLABLE | ct.TYPE_FLAGS_BOOLEAN_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_BIGINT_LIKE | ct.Type_Flags{.Void, .Never, .Non_Primitive})) != {} {
+		return true
+	}
+	if ct.store_kind(&c.store, id) == .Object {
+		ensure_object_members_resolved(c, id)
+		if obj := ct.store_object(&c.store, id); obj != nil {
+			return len(ct.object_props(&c.store, obj)) == 0 && len(ct.object_index_infos(&c.store, obj)) == 0
+		}
+	}
+	return false
+}
+
+// Collapse `{ ...(cond && { a: 1 }) }` (`false | { a: 1 }`) or `{ ...maybeObj }` (`Obj | undefined | null | {}`)
+// into a single optional spread without creating a union blowup (`tsgo` `tryMergeUnionOfObjectTypeAndEmptyObject`).
+@(private = "file", require_results)
+_try_collapse_nullable_union_spread :: proc(
+	c: ^Checker,
+	union_t: ct.Type_Id,
+) -> (target: ct.Type_Id, make_optional: bool, ok: bool) {
+	u := ct.store_union(&c.store, union_t)
+	if u == nil || len(u.types) == 0 {
+		return ct.TYPE_NONE, false, true
+	}
+	m_stack: [16]ct.Type_Id = ---
+	members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+	defer if m_heap {
+		delete(members, c.heap_alloc)
+	}
+	non_empty := ct.TYPE_NONE
+	saw_empty := false
+	for m in members {
+		if _is_empty_spread_member(c, m) {
+			saw_empty = true
+			continue
+		}
+		if non_empty != ct.TYPE_NONE {
+			return ct.TYPE_NONE, false, false
+		}
+		mk := ct.store_kind(&c.store, m)
+		if mk != .Object && mk != .Intersection {
+			return ct.TYPE_NONE, false, false
+		}
+		non_empty = m
+	}
+	return non_empty, saw_empty, true
+}
+
+@(private = "file")
+_merge_optional_spread_props :: proc(
+	c: ^Checker,
+	mark: Member_Builder_Mark,
+	fresh_diffs: ^_Fresh_Reg_Diff_Buf,
+	spread_t: ct.Type_Id,
+) {
+	sk := ct.store_kind(&c.store, spread_t)
+	if sk == .Object {
+		ensure_object_members_resolved(c, spread_t)
+		sobj := ct.store_object(&c.store, spread_t)
+		if sobj == nil {
+			return
+		}
+		props_stack: [16]ct.Prop_Info = ---
+		props_snap, props_heap := _stack_or_heap_copy(ct.object_props(&c.store, sobj), props_stack[:], c.heap_alloc)
+		defer if props_heap {
+			delete(props_snap, c.heap_alloc)
+		}
+		for p in props_snap {
+			if (.Private in p.flags) || (.Protected in p.flags) {
+				continue
+			}
+			np := p
+			np.flags += {.Optional}
+			if c.in_const_context {
+				np.flags += {.Readonly}
+			}
+			// If an earlier property with the same name exists, union types and keep earlier requiredness!
+			existing_slice := c.member_builder.props[mark.props_base:]
+			merged_existing := false
+			for &ep, rel_idx in existing_slice {
+				if ep.name == np.name {
+					combined_t, _ := ct.make_union2(&c.store, ep.type_id, np.type_id)
+					ep.type_id = combined_t
+					if fresh_diffs != nil && _fresh_reg_diff_nonempty(fresh_diffs) {
+						_fresh_reg_diff_record(fresh_diffs, rel_idx, combined_t, c.heap_alloc)
+					}
+					merged_existing = true
+					break
+				}
+			}
+			if !merged_existing {
+				rel_idx := member_builder_add_prop(c, mark, np)
+				if fresh_diffs != nil && _fresh_reg_diff_nonempty(fresh_diffs) {
+					_fresh_reg_diff_record(fresh_diffs, rel_idx, np.type_id, c.heap_alloc)
+				}
+			}
+		}
+		return
+	}
+	if sk == .Intersection {
+		inter := ct.store_intersection(&c.store, spread_t)
+		if inter == nil {
+			return
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		for m in members {
+			_merge_optional_spread_props(c, mark, fresh_diffs, m)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_flush_object_spread_chunk :: proc(
+	c: ^Checker,
+	mark: Member_Builder_Mark,
+	fresh_diffs: ^_Fresh_Reg_Diff_Buf,
+	generic_spreads: ^[dynamic]ct.Type_Id,
+) -> ct.Type_Id {
+	has_props := len(c.member_builder.props) > mark.props_base
+	has_generics := generic_spreads != nil && len(generic_spreads^) > 0
+	if !has_props && !has_generics {
+		return ct.TYPE_NONE
+	}
+	chunk_t := ct.TYPE_NONE
+	if has_props {
+		_fresh_reg_diff_apply(c, mark, fresh_diffs)
+		_fresh_reg_diff_destroy(fresh_diffs)
+		chunk_obj, err := ct.make_object_type(&c.store, {.Anonymous, .Object_Literal, .Contains_Spread, .Members_Resolved, .Base_Types_Resolved})
+		if err == nil {
+			member_builder_freeze(c, chunk_obj, mark)
+			chunk_t = chunk_obj
+		}
+		member_builder_pop(c, mark)
+	}
+	if has_generics {
+		if chunk_t != ct.TYPE_NONE {
+			_, _ = append(generic_spreads, chunk_t)
+		}
+		inter, _ := ct.make_intersection(&c.store, generic_spreads[:])
+		clear(generic_spreads)
+		return inter
+	}
+	return chunk_t
+}
+
+// Left-fold object spread combining `left` and `right`, distributing over unions
+// (mirroring `tsgo`'s `getSpreadType` with a cross-product guard to prevent blowup).
+@(private = "file", require_results)
+_spread_combine_types :: proc(
+	c: ^Checker,
+	left, right: ct.Type_Id,
+	depth: int,
+) -> ct.Type_Id {
+	if left == ct.TYPE_NONE {
+		return right
+	}
+	if right == ct.TYPE_NONE {
+		return left
+	}
+	if left == ct.TYPE_ANY || right == ct.TYPE_ANY {
+		return ct.TYPE_ANY
+	}
+	if left == ct.TYPE_NEVER {
+		return right
+	}
+	if right == ct.TYPE_NEVER {
+		return left
+	}
+	if depth >= 6 {
+		inter, _ := ct.make_intersection(&c.store, []ct.Type_Id{left, right})
+		return inter
+	}
+	lk := ct.store_kind(&c.store, left)
+	rk := ct.store_kind(&c.store, right)
+	if lk == .Union {
+		if lu := ct.store_union(&c.store, left); lu != nil && len(lu.types) > 0 {
+			r_len := 1
+			if rk == .Union {
+				if ru := ct.store_union(&c.store, right); ru != nil {
+					r_len = len(ru.types)
+				}
+			}
+			if len(lu.types) * r_len <= 64 {
+				l_stack: [16]ct.Type_Id = ---
+				l_copy, l_heap := _stack_or_heap_copy(lu.types, l_stack[:], c.heap_alloc)
+				defer if l_heap {
+					delete(l_copy, c.heap_alloc)
+				}
+				res_stack: [16]ct.Type_Id = ---
+				res_buf, res_heap := _stack_or_heap_alloc(ct.Type_Id, res_stack[:], len(l_copy), c.heap_alloc)
+				defer if res_heap {
+					delete(res_buf, c.heap_alloc)
+				}
+				if len(res_buf) == len(l_copy) {
+					for m, i in l_copy {
+						res_buf[i] = _spread_combine_types(c, m, right, depth + 1)
+					}
+					u, _ := ct.make_union(&c.store, res_buf)
+					return u
+				}
+			}
+		}
+	}
+	if rk == .Union {
+		if ru := ct.store_union(&c.store, right); ru != nil && len(ru.types) > 0 && len(ru.types) <= 64 {
+			r_stack: [16]ct.Type_Id = ---
+			r_copy, r_heap := _stack_or_heap_copy(ru.types, r_stack[:], c.heap_alloc)
+			defer if r_heap {
+				delete(r_copy, c.heap_alloc)
+			}
+			res_stack: [16]ct.Type_Id = ---
+			res_buf, res_heap := _stack_or_heap_alloc(ct.Type_Id, res_stack[:], len(r_copy), c.heap_alloc)
+			defer if res_heap {
+				delete(res_buf, c.heap_alloc)
+			}
+			if len(res_buf) == len(r_copy) {
+				for m, i in r_copy {
+					res_buf[i] = _spread_combine_types(c, left, m, depth + 1)
+				}
+				u, _ := ct.make_union(&c.store, res_buf)
+				return u
+			}
+		}
+	}
+	if _is_empty_spread_member(c, right) {
+		return left
+	}
+	if _is_empty_spread_member(c, left) {
+		return right
+	}
+	if lk == .Type_Parameter || lk == .Substitution || lk == .Indexed_Access || lk == .Conditional || lk == .Mapped ||
+		rk == .Type_Parameter || rk == .Substitution || rk == .Indexed_Access || rk == .Conditional || rk == .Mapped {
+		inter, _ := ct.make_intersection(&c.store, []ct.Type_Id{left, right})
+		return inter
+	}
+
+	// Both `left` and `right` are concrete Object / Intersection types: merge right over left!
+	out_obj, err := ct.make_object_type(&c.store, {.Anonymous, .Object_Literal, .Contains_Spread, .Members_Resolved, .Base_Types_Resolved})
+	if err != nil {
+		return left
+	}
+	mb_mark := member_builder_push(c)
+	defer member_builder_pop(c, mb_mark)
+	_merge_spread_props(c, mb_mark, nil, left, nil)
+	_merge_spread_right_over_left(c, mb_mark, right)
+	member_builder_freeze(c, out_obj, mb_mark)
+	return out_obj
+}
+
+@(private = "file")
+_merge_spread_right_over_left :: proc(
+	c: ^Checker,
+	mark: Member_Builder_Mark,
+	right: ct.Type_Id,
+) {
+	rk := ct.store_kind(&c.store, right)
+	if rk == .Object {
+		ensure_object_members_resolved(c, right)
+		robj := ct.store_object(&c.store, right)
+		if robj == nil {
+			return
+		}
+		props_stack: [16]ct.Prop_Info = ---
+		props_snap, props_heap := _stack_or_heap_copy(ct.object_props(&c.store, robj), props_stack[:], c.heap_alloc)
+		defer if props_heap {
+			delete(props_snap, c.heap_alloc)
+		}
+		for p in props_snap {
+			if (.Private in p.flags) || (.Protected in p.flags) {
+				continue
+			}
+			np := p
+			if c.in_const_context {
+				np.flags += {.Readonly}
+			}
+			if .Optional in np.flags {
+				existing := c.member_builder.props[mark.props_base:]
+				merged := false
+				for &ep in existing {
+					if ep.name == np.name {
+						combined_t, _ := ct.make_union2(&c.store, ep.type_id, np.type_id)
+						ep.type_id = combined_t
+						merged = true
+						break
+					}
+				}
+				if merged {
+					continue
+				}
+			}
+			_ = member_builder_add_prop(c, mark, np)
+		}
+		return
+	}
+	if rk == .Intersection {
+		inter := ct.store_intersection(&c.store, right)
+		if inter == nil {
+			return
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		for m in members {
+			_merge_spread_right_over_left(c, mark, m)
+		}
 	}
 }
 
@@ -1101,30 +1648,39 @@ _get_contextual_property_type :: proc(c: ^Checker, ctx: ct.Type_Id, prop: str.At
 }
 
 @(private = "package", require_results)
-_context_prefers_literal :: proc(c: ^Checker, ctx: ct.Type_Id) -> bool {
-	if ctx == ct.TYPE_NONE {
+_context_prefers_literal :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int = 0) -> bool {
+	if ctx == ct.TYPE_NONE || depth >= 8 {
 		return false
 	}
 	f := ct.store_flags(&c.store, ctx)
-	if (f & (ct.TYPE_FLAGS_UNIT | ct.Type_Flags{.Type_Parameter, .Template_Literal})) != {} {
+	if (f & (ct.TYPE_FLAGS_UNIT | ct.Type_Flags{.Type_Parameter, .Template_Literal, .Index})) != {} {
 		return true
 	}
-	if ct.store_kind(&c.store, ctx) == .Union {
+	k := ct.store_kind(&c.store, ctx)
+	if k == .Union {
 		if u := ct.store_union(&c.store, ctx); u != nil {
 			for m in u.types {
-				if _context_prefers_literal(c, m) {
+				if _context_prefers_literal(c, m, depth + 1) {
 					return true
 				}
 			}
 		}
-	}
-	if ct.store_kind(&c.store, ctx) == .Intersection {
+	} else if k == .Intersection {
 		if inter := ct.store_intersection(&c.store, ctx); inter != nil {
 			for m in inter.types {
-				if _context_prefers_literal(c, m) {
+				if _context_prefers_literal(c, m, depth + 1) {
 					return true
 				}
 			}
+		}
+	} else if k == .Substitution {
+		if sub := ct.store_substitution(&c.store, ctx); sub != nil {
+			return _context_prefers_literal(c, sub.base_type, depth + 1)
+		}
+	} else if k == .Conditional {
+		if _context_prefers_literal(c, get_conditional_true_type(c, ctx), depth + 1) ||
+			_context_prefers_literal(c, get_conditional_false_type(c, ctx), depth + 1) {
+			return true
 		}
 	}
 	return false
@@ -1374,7 +1930,15 @@ _check_computed_member :: proc(
 		return ct.TYPE_ERROR
 	}
 	obj_t := _check_chain_child(c, file_id, e.object, chain_short) if in_chain else check_expr(c, file_id, e.object)
-	idx_t := check_expr(c, file_id, e.expression)
+	idx_t: ct.Type_Id
+	if tpl, is_tpl := ast.expr_without_parens(e.expression).(^ast.Template_Literal); is_tpl && tpl != nil {
+		idx_t = _check_template_literal(c, file_id, tpl, ct.TYPE_NONE, true)
+		if c.flow_state.eval_depth == 0 {
+			_cache_node_type(c, file_id, ast.expr_id(e.expression), idx_t)
+		}
+	} else {
+		idx_t = check_expr(c, file_id, e.expression)
+	}
 	is_opt := e.optional || (in_chain && chain_short == nil && _expr_is_optional_chain(e.object))
 
 	effective_obj, became_opt := _unwrap_nullish_for_access(c, file_id, ast.expr_span(e.object), obj_t, is_opt)
@@ -1596,13 +2160,26 @@ _lookup_element_access_inner :: proc(
 	if idx_t == ct.TYPE_ERROR {
 		return ct.TYPE_ERROR, true
 	}
+	// Indexing any type by `never` cleanly yields `never` without emitting `invalid_index_access`.
+	if idx_t == ct.TYPE_NEVER {
+		return ct.TYPE_NEVER, true
+	}
 
-	// 0. Union object (`middleware[i]` where `middleware: A[] | B[]`, or `headers[k]` where
+	// 0. Union object (`middleware[i]` where `middleware: A[] | B[]`, `([A] | [A, B])[1]`, or
 	// `headers: Record<'Content-Type', Mime> | Record<string, string | string[]>`):
-	// distribute element access across every union constituent; succeeds iff ALL members are indexable.
+	// distribute element access across every union constituent. For non-negative integer literal
+	// indexing over a union of tuples/arrays (`([A] | [A, B])[1]`), out-of-bounds tuple
+	// constituents yield `undefined` cleanly as long as at least one constituent matches (`tsgo`).
 	if ct.store_kind(&c.store, obj_t) == .Union {
 		u := ct.store_union(&c.store, obj_t)
 		if u != nil && len(u.types) > 0 {
+			is_nonneg_int_idx := false
+			if lit := ct.store_literal(&c.store, idx_t); lit != nil && lit.kind == .Number {
+				iv := int(lit.num_val)
+				if iv >= 0 && f64(iv) == lit.num_val {
+					is_nonneg_int_idx = true
+				}
+			}
 			u_stack: [16]ct.Type_Id = ---
 			u_copy, u_heap := _stack_or_heap_copy(u.types, u_stack[:], c.heap_alloc)
 			defer if u_heap {
@@ -1614,15 +2191,20 @@ _lookup_element_access_inner :: proc(
 				delete(parts, c.heap_alloc)
 			}
 			all_ok := true
+			any_matched := false
 			for m, i in u_copy {
 				part, ok := _lookup_element_access_inner(c, file_id, span, m, idx_t, idx_expr, access_node, false)
-				if !ok {
+				if ok {
+					parts[i] = part
+					any_matched = true
+				} else if is_nonneg_int_idx && ct.store_kind(&c.store, m) == .Tuple {
+					parts[i] = ct.TYPE_UNDEFINED if c.opts.strict_null_checks else ct.TYPE_NEVER
+				} else {
 					all_ok = false
 					break
 				}
-				parts[i] = part
 			}
-			if all_ok {
+			if all_ok && any_matched {
 				res, _ := ct.make_union(&c.store, parts)
 				return res, true
 			}
@@ -1837,6 +2419,11 @@ _check_call_expr :: proc(
 	in_chain: bool,
 	chain_short: ^bool = nil,
 ) -> ct.Type_Id {
+	// `as const` / `<const T>` never propagates into nested call expressions (`tsgo` `isConstContext`).
+	save_const := c.in_const_context
+	c.in_const_context = false
+	defer c.in_const_context = save_const
+
 	// Special case: `super(...)` call inside a derived class constructor.
 	if _, is_super := e.callee.(^ast.Super_Expr); is_super {
 		return _check_super_call(c, file_id, e)
@@ -1974,6 +2561,10 @@ _check_super_call :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Call_Exp
 
 @(private = "file", require_results)
 _check_new_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.New_Expr) -> ct.Type_Id {
+	save_const := c.in_const_context
+	c.in_const_context = false
+	defer c.in_const_context = save_const
+
 	callee_t := check_expr(c, file_id, e.callee)
 	effective_callee, _ := _unwrap_nullish_for_access(c, file_id, ast.expr_span(e.callee), callee_t, false)
 	if effective_callee == ct.TYPE_ANY || effective_callee == ct.TYPE_ERROR {
@@ -2098,9 +2689,7 @@ _collect_signatures_buf :: proc(
 			_sig_buf_push(out, sid, c.heap_alloc)
 		}
 	case .Union:
-		if synth_sid, ok := _synthesize_union_signature(c, type_id, construct); ok {
-			_sig_buf_push(out, synth_sid, c.heap_alloc)
-		}
+		_collect_union_signatures_buf(c, type_id, construct, out)
 	case .Intersection:
 		inter := ct.store_intersection(&c.store, type_id)
 		if inter == nil {
@@ -2120,86 +2709,158 @@ _collect_signatures_buf :: proc(
 	}
 }
 
-// TS 3.3+ union-of-callables synthesis: a union `F1 | F2 | ...` is callable iff every
-// constituent has a call/construct signature; the combined signature intersects each
-// parameter position and unions the return types.
+// Check if two signatures have identical type parameters and parameter lists (ignoring return type),
+// used by `_collect_union_signatures_buf` Pass 1 (`tsgo` `getUnionSignatures`).
 @(private = "file", require_results)
-_synthesize_union_signature :: proc(
-	c: ^Checker,
-	union_type_id: ct.Type_Id,
-	construct: bool,
-) -> (ct.Sig_Id, bool) {
-	u := ct.store_union(&c.store, union_type_id)
-	if u == nil || len(u.types) < 2 || len(u.types) > 32 {
-		return ct.SIG_ID_NONE, false
+_sigs_have_identical_params :: proc(c: ^Checker, a_id, b_id: ct.Sig_Id) -> bool {
+	if a_id == b_id {
+		return true
 	}
-	n := len(u.types)
-	members_buf: [32]ct.Type_Id
-	copy(members_buf[:n], u.types[:n])
-	members := members_buf[:n]
-
-	sig_ids_buf: [32]ct.Sig_Id
-	for m, i in members {
-		mbuf: _Sig_Buf
-		defer _sig_buf_destroy(&mbuf)
-		_collect_signatures_buf(c, m, construct, &mbuf)
-		msigs := _sig_buf_slice(&mbuf)
-		if len(msigs) == 0 {
-			if !construct && _is_untyped_function_type(c, m) {
-				cbuf: _Sig_Buf
-				_collect_signatures_buf(c, m, true, &cbuf)
-				has_ctors := len(_sig_buf_slice(&cbuf)) > 0
-				_sig_buf_destroy(&cbuf)
-				if !has_ctors {
-					untyped_sid := _make_untyped_function_call_sig(c)
-					if untyped_sid != ct.SIG_ID_NONE {
-						sig_ids_buf[i] = untyped_sid
-						continue
-					}
+	sa := ct.store_signature(&c.store, a_id)
+	sb := ct.store_signature(&c.store, b_id)
+	if sa == nil || sb == nil {
+		return false
+	}
+	a := sa^
+	b := sb^
+	if len(a.type_params) != len(b.type_params) || len(a.params) != len(b.params) ||
+		a.min_arg_count != b.min_arg_count || a.has_rest != b.has_rest {
+		return false
+	}
+	mapper := ct.MAPPER_ID_NONE
+	if len(a.type_params) > 0 {
+		m, m_err := ct.make_array_mapper(&c.store, b.type_params, a.type_params)
+		if m_err != nil {
+			return false
+		}
+		mapper = m
+		for i in 0 ..< len(a.type_params) {
+			ca := get_type_param_constraint(c, a.type_params[i])
+			cb := get_type_param_constraint(c, b.type_params[i])
+			if (ca == ct.TYPE_NONE) != (cb == ct.TYPE_NONE) {
+				return false
+			}
+			if ca != ct.TYPE_NONE {
+				cb_inst := instantiate_type(c, cb, mapper)
+				if !is_type_identical_to(c, ca, cb_inst) {
+					return false
 				}
 			}
-			return ct.SIG_ID_NONE, false
 		}
-		// Pick the last signature if overloaded (or the single signature in the common case).
-		sid := msigs[len(msigs) - 1]
+	}
+	for i in 0 ..< len(a.params) {
+		pa := a.params[i]
+		pb := b.params[i]
+		if pa.is_optional != pb.is_optional || pa.is_rest != pb.is_rest {
+			return false
+		}
+		pbt := instantiate_type(c, pb.type_id, mapper) if mapper != ct.MAPPER_ID_NONE else pb.type_id
+		if !is_type_identical_to(c, pa.type_id, pbt) {
+			return false
+		}
+	}
+	return true
+}
+
+// Combine `sigs` into a single union (`is_union = true`, params intersected, returns unioned)
+// or intersection (`is_union = false`, params unioned, returns intersected) signature,
+// supporting compatible generic type parameters and padding missing trailing parameters of
+// shorter signatures with `TYPE_UNKNOWN` (`tsgo` `combineUnionOrIntersectionMemberSignatures`).
+@(private = "file", require_results)
+_combine_union_or_inter_signatures :: proc(
+	c: ^Checker,
+	sigs: []ct.Sig_Id,
+	is_union: bool,
+) -> (ct.Sig_Id, bool) {
+	n := len(sigs)
+	if n == 0 || n > 32 {
+		return ct.SIG_ID_NONE, false
+	}
+	if n == 1 {
+		return sigs[0], true
+	}
+
+	// 1. Validate & align generic type parameters across all constituent signatures.
+	base_tparams: []ct.Type_Id = nil
+	tparam_mappers: [32]ct.Mapper_Id
+	for sid, i in sigs {
 		sig := ct.store_signature(&c.store, sid)
-		if sig == nil || len(sig.type_params) > 0 {
+		if sig == nil {
 			return ct.SIG_ID_NONE, false
 		}
-		sig_ids_buf[i] = sid
+		if len(sig.type_params) == 0 {
+			continue
+		}
+		if base_tparams == nil {
+			base_tparams = sig.type_params
+			continue
+		}
+		if len(sig.type_params) != len(base_tparams) {
+			return ct.SIG_ID_NONE, false
+		}
+		m, m_err := ct.make_array_mapper(&c.store, sig.type_params, base_tparams)
+		if m_err != nil {
+			return ct.SIG_ID_NONE, false
+		}
+		// Verify constraints are compatible (identical under alignment).
+		for ti in 0 ..< len(base_tparams) {
+			ca := get_type_param_constraint(c, base_tparams[ti])
+			cb := get_type_param_constraint(c, sig.type_params[ti])
+			if (ca == ct.TYPE_NONE) != (cb == ct.TYPE_NONE) {
+				return ct.SIG_ID_NONE, false
+			}
+			if ca != ct.TYPE_NONE {
+				cb_inst := instantiate_type(c, cb, m)
+				if !is_type_identical_to(c, ca, cb_inst) {
+					return ct.SIG_ID_NONE, false
+				}
+			}
+		}
+		tparam_mappers[i] = m
+	}
+
+	// Snapshot `base_tparams` in case store grows while building union/intersection param types.
+	tp_stack: [8]ct.Type_Id = ---
+	tp_snap, tp_heap := _stack_or_heap_copy(base_tparams, tp_stack[:], c.heap_alloc)
+	defer if tp_heap {
+		delete(tp_snap, c.heap_alloc)
 	}
 
 	ret_buf: [32]ct.Type_Id
-	all_have_rest := true
+	this_buf: [32]ct.Type_Id
+	this_n := 0
+	either_has_rest := false
 	combined_min_args := u32(0)
-	max_fixed_accepted := 64
 	max_declared_fixed := 0
 	for i in 0 ..< n {
-		sig := ct.store_signature(&c.store, sig_ids_buf[i])
-		ret_buf[i] = sig.return_type
+		sig := ct.store_signature(&c.store, sigs[i])
+		rt := sig.return_type
+		if tparam_mappers[i] != ct.MAPPER_ID_NONE && rt != ct.TYPE_NONE {
+			rt = instantiate_type(c, rt, tparam_mappers[i])
+		}
+		ret_buf[i] = rt
+		if sig.this_param != ct.TYPE_NONE {
+			tp := sig.this_param
+			if tparam_mappers[i] != ct.MAPPER_ID_NONE {
+				tp = instantiate_type(c, tp, tparam_mappers[i])
+			}
+			this_buf[this_n] = tp
+			this_n += 1
+		}
 		if sig.min_arg_count > combined_min_args {
 			combined_min_args = sig.min_arg_count
 		}
 		fixed_n := len(sig.params)
 		if sig.has_rest && fixed_n > 0 {
 			fixed_n -= 1
-		} else {
-			all_have_rest = false
-			if fixed_n < max_fixed_accepted {
-				max_fixed_accepted = fixed_n
-			}
+			either_has_rest = true
 		}
 		if fixed_n > max_declared_fixed {
 			max_declared_fixed = fixed_n
 		}
 	}
 
-	if !all_have_rest && int(combined_min_args) > max_fixed_accepted {
-		return ct.SIG_ID_NONE, false
-	}
-
-	fixed_param_count := max_declared_fixed if all_have_rest else min(max_declared_fixed, max_fixed_accepted)
-	total_params := fixed_param_count + (1 if all_have_rest else 0)
+	total_params := max_declared_fixed + (1 if either_has_rest else 0)
 	params_stack: [8]ct.Param_Info = ---
 	params: []ct.Param_Info
 	params_heap := false
@@ -2214,69 +2875,260 @@ _synthesize_union_signature :: proc(
 	}
 
 	p_types_buf: [32]ct.Type_Id
-	for pi in 0 ..< fixed_param_count {
+	for pi in 0 ..< max_declared_fixed {
 		pname := str.ATOM_NONE
+		p_count := 0
 		for i in 0 ..< n {
-			sig := ct.store_signature(&c.store, sig_ids_buf[i])
-			pt := ct.TYPE_ANY
+			sig := ct.store_signature(&c.store, sigs[i])
 			fixed_n := len(sig.params) - (1 if (sig.has_rest && len(sig.params) > 0) else 0)
+			pt := ct.TYPE_UNKNOWN
 			if pi < fixed_n {
 				p := sig.params[pi]
 				if pname == str.ATOM_NONE {
 					pname = p.name
 				}
 				pt = p.type_id
+				if tparam_mappers[i] != ct.MAPPER_ID_NONE {
+					pt = instantiate_type(c, pt, tparam_mappers[i])
+				}
 				if p.is_optional && c.opts.strict_null_checks {
 					pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
 				}
 			} else if sig.has_rest && len(sig.params) > 0 {
 				rest_t := sig.params[len(sig.params) - 1].type_id
+				if tparam_mappers[i] != ct.MAPPER_ID_NONE {
+					rest_t = instantiate_type(c, rest_t, tparam_mappers[i])
+				}
 				if el, _, is_arr := get_array_element_type(c, rest_t); is_arr {
 					pt = el
+				} else if ct.store_kind(&c.store, rest_t) == .Tuple {
+					if tup := ct.store_tuple(&c.store, rest_t); tup != nil {
+						if tup_el, _, ok := _tuple_elem_type_at_index(c, tup, pi - fixed_n); ok {
+							pt = tup_el
+						}
+					}
 				}
+			} else if !is_union {
+				// For intersected contextual signatures (`!is_union`), omit missing trailing params
+				// rather than widening `T | unknown` -> `unknown` on shorter overloads.
+				continue
 			}
-			p_types_buf[i] = pt
+			p_types_buf[p_count] = pt
+			p_count += 1
 		}
-		inter_pt, _ := ct.make_intersection(&c.store, p_types_buf[:n])
+		combined_pt := ct.TYPE_UNKNOWN
+		if p_count == 1 {
+			combined_pt = p_types_buf[0]
+		} else if p_count > 1 {
+			if is_union {
+				combined_pt, _ = ct.make_intersection(&c.store, p_types_buf[:p_count])
+			} else {
+				combined_pt, _ = ct.make_union(&c.store, p_types_buf[:p_count])
+			}
+		}
 		params[pi] = ct.Param_Info{
 			name        = pname,
-			type_id     = inter_pt,
+			type_id     = combined_pt,
 			is_optional = u32(pi) >= combined_min_args,
 		}
 	}
 
-	if all_have_rest {
+	if either_has_rest {
+		r_count := 0
 		for i in 0 ..< n {
-			sig := ct.store_signature(&c.store, sig_ids_buf[i])
-			el_t := ct.TYPE_ANY
-			if len(sig.params) > 0 {
+			sig := ct.store_signature(&c.store, sigs[i])
+			el_t := ct.TYPE_UNKNOWN
+			if sig.has_rest && len(sig.params) > 0 {
 				rest_t := sig.params[len(sig.params) - 1].type_id
+				if tparam_mappers[i] != ct.MAPPER_ID_NONE {
+					rest_t = instantiate_type(c, rest_t, tparam_mappers[i])
+				}
 				if el, _, is_arr := get_array_element_type(c, rest_t); is_arr {
 					el_t = el
+				} else {
+					el_t = ct.TYPE_ANY
 				}
+			} else if !is_union {
+				continue
 			}
-			p_types_buf[i] = el_t
+			p_types_buf[r_count] = el_t
+			r_count += 1
 		}
-		inter_el, _ := ct.make_intersection(&c.store, p_types_buf[:n])
-		rest_arr := make_array_type(c, inter_el, false)
-		params[fixed_param_count] = ct.Param_Info{
+		combined_el := ct.TYPE_UNKNOWN
+		if r_count == 1 {
+			combined_el = p_types_buf[0]
+		} else if r_count > 1 {
+			if is_union {
+				combined_el, _ = ct.make_intersection(&c.store, p_types_buf[:r_count])
+			} else {
+				combined_el, _ = ct.make_union(&c.store, p_types_buf[:r_count])
+			}
+		}
+		rest_arr := make_array_type(c, combined_el, false)
+		params[max_declared_fixed] = ct.Param_Info{
 			name    = intern_str(c, "args"),
 			type_id = rest_arr,
 			is_rest = true,
 		}
 	}
 
-	combined_ret, _ := ct.make_union(&c.store, ret_buf[:n])
+	combined_this := ct.TYPE_NONE
+	if this_n == 1 {
+		combined_this = this_buf[0]
+	} else if this_n > 1 {
+		if is_union {
+			combined_this, _ = ct.make_intersection(&c.store, this_buf[:this_n])
+		} else {
+			combined_this, _ = ct.make_union(&c.store, this_buf[:this_n])
+		}
+	}
+
+	combined_ret: ct.Type_Id
+	if is_union {
+		combined_ret, _ = ct.make_union(&c.store, ret_buf[:n])
+	} else {
+		// For intersected contextual signatures, intersect non-void return types; if disjoint
+		// primitives collapse to `never`, avoid poisoning contextual return typing with `never`.
+		all_same := true
+		for i in 1 ..< n {
+			if ret_buf[i] != ret_buf[0] {
+				all_same = false
+				break
+			}
+		}
+		if all_same {
+			combined_ret = ret_buf[0]
+		} else {
+			inter_ret, _ := ct.make_intersection(&c.store, ret_buf[:n])
+			combined_ret = ct.TYPE_NONE if inter_ret == ct.TYPE_NEVER else inter_ret
+		}
+	}
+
 	synth_sid, add_err := ct.store_add_signature(&c.store, ct.Signature{
+		type_params   = tp_snap,
 		params        = params,
+		this_param    = combined_this,
 		return_type   = combined_ret,
 		min_arg_count = combined_min_args,
-		has_rest      = all_have_rest,
+		has_rest      = either_has_rest,
 	})
 	if add_err != nil {
 		return ct.SIG_ID_NONE, false
 	}
 	return synth_sid, true
+}
+
+// TS 3.3+ union-of-callables synthesis (`tsgo` `getUnionSignatures`):
+// 1. Pass 1: find signatures whose parameter list & type parameters match identically across
+//    every union constituent (e.g. `HTMLElement.addEventListener | SVGElement.addEventListener`).
+// 2. Pass 2: if Pass 1 finds none, combine compatible signatures (including generic ones!)
+//    intersecting parameters (with `TYPE_UNKNOWN` padding for shorter sigs) and unioning returns.
+@(private = "file")
+_collect_union_signatures_buf :: proc(
+	c: ^Checker,
+	union_type_id: ct.Type_Id,
+	construct: bool,
+	out: ^_Sig_Buf,
+) {
+	u := ct.store_union(&c.store, union_type_id)
+	if u == nil || len(u.types) < 2 || len(u.types) > 32 {
+		return
+	}
+	n := len(u.types)
+	members_buf: [32]ct.Type_Id
+	copy(members_buf[:n], u.types[:n])
+	members := members_buf[:n]
+
+	lists: [32]_Sig_Buf
+	defer {
+		for i in 0 ..< n {
+			_sig_buf_destroy(&lists[i])
+		}
+	}
+
+	idx_over_one := 0
+	count_over_one := 0
+	for m, i in members {
+		_collect_signatures_buf(c, m, construct, &lists[i])
+		if len(_sig_buf_slice(&lists[i])) == 0 {
+			if !construct && _is_untyped_function_type(c, m) {
+				cbuf: _Sig_Buf
+				_collect_signatures_buf(c, m, true, &cbuf)
+				has_ctors := len(_sig_buf_slice(&cbuf)) > 0
+				_sig_buf_destroy(&cbuf)
+				if !has_ctors {
+					if untyped_sid := _make_untyped_function_call_sig(c); untyped_sid != ct.SIG_ID_NONE {
+						_sig_buf_push(&lists[i], untyped_sid, c.heap_alloc)
+						continue
+					}
+				}
+			}
+			return
+		}
+		if len(_sig_buf_slice(&lists[i])) > 1 {
+			idx_over_one = i
+			count_over_one += 1
+		}
+	}
+
+	// Pass 1: exact parameter-list matches across all constituents.
+	found_any := false
+	first_list := _sig_buf_slice(&lists[0])
+	match_buf: [32]ct.Sig_Id
+	for cand in first_list {
+		match_buf[0] = cand
+		all_matched := true
+		for i in 1 ..< n {
+			found_m := false
+			for ms in _sig_buf_slice(&lists[i]) {
+				if _sigs_have_identical_params(c, cand, ms) {
+					match_buf[i] = ms
+					found_m = true
+					break
+				}
+			}
+			if !found_m {
+				all_matched = false
+				break
+			}
+		}
+		if all_matched {
+			if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:n], true); ok {
+				_sig_buf_push(out, synth, c.heap_alloc)
+				found_any = true
+			}
+		}
+	}
+	if found_any {
+		return
+	}
+
+	// Pass 2: combine signatures when at most one constituent is overloaded (`tsgo`),
+	// or fall back to combining each constituent's last (most general) signature.
+	if count_over_one <= 1 {
+		master := _sig_buf_slice(&lists[idx_over_one])
+		for msig in master {
+			for i in 0 ..< n {
+				if i == idx_over_one {
+					match_buf[i] = msig
+				} else {
+					match_buf[i] = _sig_buf_slice(&lists[i])[0]
+				}
+			}
+			if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:n], true); ok {
+				_sig_buf_push(out, synth, c.heap_alloc)
+			}
+		}
+		return
+	}
+
+	for i in 0 ..< n {
+		ls := _sig_buf_slice(&lists[i])
+		match_buf[i] = ls[len(ls) - 1]
+	}
+	if synth, ok := _combine_union_or_inter_signatures(c, match_buf[:n], true); ok {
+		_sig_buf_push(out, synth, c.heap_alloc)
+	}
 }
 
 @(private = "package", require_results)
@@ -2316,8 +3168,11 @@ _collect_signatures :: proc(
 			_, _ = append(out, sid)
 		}
 	case .Union:
-		if synth_sid, ok := _synthesize_union_signature(c, type_id, construct); ok {
-			_, _ = append(out, synth_sid)
+		ubuf: _Sig_Buf
+		defer _sig_buf_destroy(&ubuf)
+		_collect_union_signatures_buf(c, type_id, construct, &ubuf)
+		for sid in _sig_buf_slice(&ubuf) {
+			_, _ = append(out, sid)
 		}
 	case .Intersection:
 		inter := ct.store_intersection(&c.store, type_id)
@@ -2439,6 +3294,10 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 	if e == nil {
 		return ct.TYPE_ERROR
 	}
+	save_const := c.in_const_context
+	c.in_const_context = false
+	defer c.in_const_context = save_const
+
 	lt := check_expr(c, file_id, e.left)
 	rt := check_expr(c, file_id, e.right)
 
@@ -2529,33 +3388,20 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 
 	case .Equality, .Inequality, .Strict_Equality, .Strict_Inequality:
 		if !either_any_err {
-			// Check overlap / comparability (TS2367: always-uncomparable types like `number === string`
-			// or assignment-narrowed `let s: 'a' | 'b' = 'a'; if (s === 'b')`).
-			// Only relax against the declared type when comparing with `null` or `undefined`
-			// (e.g. `let x: string | null = "hello"; if (x !== null)`).
-			if !is_type_comparable_to(c, lt, rt) && !is_type_comparable_to(c, rt, lt) {
-				comparing_nullish := (lf & ct.TYPE_FLAGS_NULLABLE) != {} || (rf & ct.TYPE_FLAGS_NULLABLE) != {}
-				allow_narrowed := false
-				if comparing_nullish {
-					decl_lt := _get_equality_declared_type(c, file_id, e.left, lt)
-					decl_rt := _get_equality_declared_type(c, file_id, e.right, rt)
-					if (decl_lt != lt || decl_rt != rt) &&
-						(is_type_comparable_to(c, decl_lt, decl_rt) || is_type_comparable_to(c, decl_rt, decl_lt)) {
-						allow_narrowed = true
-					}
-				}
-				if !allow_narrowed {
-					emit_diag(
-						c,
-						file_id,
-						e.span,
-						diag.DIAG_T_INVALID_OPERATOR,
-						"uncomparable_equality",
-						type_string(c, lt),
-						type_string(c, rt),
-						"no overlap between compared types",
-					)
-				}
+			// In TypeScript (`isTypeEqualityComparableTo`), comparing ANY type with `null` or
+			// `undefined` using `==`/`!=`/`===`/`!==` is always allowed and never emits TS2367.
+			comparing_nullish := (lf & ct.TYPE_FLAGS_NULLABLE) != {} || (rf & ct.TYPE_FLAGS_NULLABLE) != {}
+			if !comparing_nullish && !is_type_comparable_to(c, lt, rt) && !is_type_comparable_to(c, rt, lt) {
+				emit_diag(
+					c,
+					file_id,
+					e.span,
+					diag.DIAG_T_INVALID_OPERATOR,
+					"uncomparable_equality",
+					type_string(c, lt),
+					type_string(c, rt),
+					"no overlap between compared types",
+				)
 			}
 		}
 		return ct.TYPE_BOOLEAN
@@ -2708,6 +3554,34 @@ _is_all_number_or_bigint_like :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 
 }
 
 @(private = "file", require_results)
+_is_all_string_like :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 8 {
+		return false
+	}
+	f := ct.store_flags(&c.store, id)
+	if (f & (ct.TYPE_FLAGS_STRING_LIKE | ct.Type_Flags{.Never})) != {} {
+		return true
+	}
+	k := ct.store_kind(&c.store, id)
+	if k == .Union {
+		if u := ct.store_union(&c.store, id); u != nil && len(u.types) > 0 {
+			for m in u.types {
+				if !_is_all_string_like(c, m, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	if k == .Type_Parameter || k == .Indexed_Access || k == .Substitution {
+		if base := get_base_constraint_type(c, id); base != ct.TYPE_NONE && base != id {
+			return _is_all_string_like(c, base, depth + 1)
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _contains_string_like :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 	return ct.type_contains_flag(&c.store, id, ct.TYPE_FLAGS_STRING_LIKE)
 }
@@ -2783,6 +3657,10 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 	if e == nil {
 		return ct.TYPE_ERROR
 	}
+	save_const := c.in_const_context
+	c.in_const_context = false
+	defer c.in_const_context = save_const
+
 	is_write_only := e.op == .Assign
 	is_logical_assign := syntax.assignment_op_is_logical(e.op)
 	lhs_t := _check_assign_target(c, file_id, e.left, is_write_only || is_logical_assign)
@@ -2796,7 +3674,11 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 
 	// Compound assignment operators (`+=`, `-=`, etc.).
 	if e.op == .Addition {
-		if (ct.store_flags(&c.store, lhs_t) & ct.TYPE_FLAGS_STRING_LIKE) != {} {
+		if _is_all_string_like(c, lhs_t) {
+			return ct.TYPE_STRING
+		}
+		if _is_all_string_like(c, rhs_t) {
+			_ = check_type_assignable_to(c, ct.TYPE_STRING, lhs_t, file_id, e.span)
 			return ct.TYPE_STRING
 		}
 		if (ct.store_flags(&c.store, lhs_t) & ct.Type_Flags{.Any, .Error_Flag}) != {} ||
@@ -3140,6 +4022,21 @@ _is_index_readonly :: proc(c: ^Checker, obj_t, key_t: ct.Type_Id, depth: int = 0
 // =============================================================================
 
 @(private = "file", require_results)
+_count_required_formal_params :: proc "contextless" (formal_params: ^ast.Formal_Parameters) -> int {
+	if formal_params == nil {
+		return 0
+	}
+	count := 0
+	for &p in formal_params.items {
+		if (.Optional in p.flags) || p.initializer != nil {
+			break
+		}
+		count += 1
+	}
+	return count
+}
+
+@(private = "file", require_results)
 _check_function_expr :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -3151,7 +4048,7 @@ _check_function_expr :: proc(
 	if fn == nil {
 		return ct.TYPE_ERROR
 	}
-	ctx_sig := _extract_contextual_call_sig(c, contextual)
+	ctx_sig := _extract_contextual_call_sig(c, contextual, _count_required_formal_params(fn.params))
 	sig_id := _build_and_check_fn_like(
 		c,
 		file_id,
@@ -3185,7 +4082,7 @@ _check_arrow_expr :: proc(
 	if e == nil {
 		return ct.TYPE_ERROR
 	}
-	ctx_sig := _extract_contextual_call_sig(c, contextual)
+	ctx_sig := _extract_contextual_call_sig(c, contextual, _count_required_formal_params(e.params))
 	body_block: ^ast.Function_Body
 	body_expr: ast.Expr
 	switch b in e.body {
@@ -3217,30 +4114,92 @@ _check_arrow_expr :: proc(
 }
 
 @(private = "file", require_results)
-_extract_contextual_call_sig :: proc(c: ^Checker, contextual: ct.Type_Id) -> ct.Sig_Id {
-	if contextual == ct.TYPE_NONE {
-		return ct.SIG_ID_NONE
-	}
+_pick_contextual_call_sig_from_type :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	req_params: int,
+) -> ct.Sig_Id {
 	sbuf: _Sig_Buf
 	defer _sig_buf_destroy(&sbuf)
-	_collect_signatures_buf(c, contextual, false, &sbuf)
-	if sigs := _sig_buf_slice(&sbuf); len(sigs) > 0 {
+	_collect_signatures_buf(c, t, false, &sbuf)
+	sigs := _sig_buf_slice(&sbuf)
+	if len(sigs) == 0 {
+		return ct.SIG_ID_NONE
+	}
+	if len(sigs) == 1 {
 		return sigs[0]
 	}
-	if ct.store_kind(&c.store, contextual) == .Union {
-		if u := ct.store_union(&c.store, contextual); u != nil {
-			u_types := u.types
-			for m in u_types {
-				mbuf: _Sig_Buf
-				defer _sig_buf_destroy(&mbuf)
-				_collect_signatures_buf(c, m, false, &mbuf)
-				if ms := _sig_buf_slice(&mbuf); len(ms) > 0 {
-					return ms[0]
-				}
+
+	// Filter overloads by arity (matching `tsgo`'s `getContextualCallSignature` + `getIntersectedSignatures`):
+	// keep signatures whose parameter count (or rest) can accept `req_params`.
+	app_buf: [32]ct.Sig_Id
+	app_n := 0
+	for sid in sigs {
+		sig := ct.store_signature(&c.store, sid)
+		if sig == nil {
+			continue
+		}
+		if sig.has_rest || len(sig.params) >= req_params {
+			if app_n < len(app_buf) {
+				app_buf[app_n] = sid
+				app_n += 1
 			}
 		}
 	}
-	return ct.SIG_ID_NONE
+	if app_n == 1 {
+		return app_buf[0]
+	}
+	if app_n > 1 {
+		if inter_sig, ok := _combine_union_or_inter_signatures(c, app_buf[:app_n], false); ok {
+			return inter_sig
+		}
+		return app_buf[0]
+	}
+	return sigs[0]
+}
+
+@(private = "file", require_results)
+_extract_contextual_call_sig :: proc(
+	c: ^Checker,
+	contextual: ct.Type_Id,
+	req_params: int = 0,
+) -> ct.Sig_Id {
+	if contextual == ct.TYPE_NONE {
+		return ct.SIG_ID_NONE
+	}
+	if ct.store_kind(&c.store, contextual) == .Union {
+		if u := ct.store_union(&c.store, contextual); u != nil && len(u.types) > 0 {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			sig_buf: [32]ct.Sig_Id
+			sig_n := 0
+			for m in members {
+				mf := ct.store_flags(&c.store, m)
+				if (mf & (ct.TYPE_FLAGS_PRIMITIVE | ct.TYPE_FLAGS_NULLABLE)) != {} {
+					continue
+				}
+				if ms := _pick_contextual_call_sig_from_type(c, m, req_params); ms != ct.SIG_ID_NONE {
+					if sig_n < len(sig_buf) {
+						sig_buf[sig_n] = ms
+						sig_n += 1
+					}
+				}
+			}
+			if sig_n == 1 {
+				return sig_buf[0]
+			}
+			if sig_n > 1 {
+				if synth, ok := _combine_union_or_inter_signatures(c, sig_buf[:sig_n], true); ok {
+					return synth
+				}
+				return sig_buf[0]
+			}
+		}
+	}
+	return _pick_contextual_call_sig_from_type(c, contextual, req_params)
 }
 
 // Extract the contextual type for an unannotated rest parameter starting at position `start_idx`
@@ -3332,8 +4291,13 @@ _build_and_check_fn_like :: proc(
 	has_object_this: bool = false,
 ) -> ct.Sig_Id {
 	save_ctor := c.in_constructor_of_class
+	save_const := c.in_const_context
 	c.in_constructor_of_class = binder.SYMBOL_ID_NONE
-	defer c.in_constructor_of_class = save_ctor
+	c.in_const_context = false
+	defer {
+		c.in_constructor_of_class = save_ctor
+		c.in_const_context = save_const
+	}
 
 	tp_stack: [8]ct.Type_Id = ---
 	tparams, tp_heap := _resolve_type_param_list_buf(c, file_id, tparams_decl, tp_stack[:])
@@ -3521,7 +4485,7 @@ _build_and_check_fn_like :: proc(
 		save_this := c.cur_this_type
 		save_non_arrow := c.in_non_arrow_fn
 
-		c.cur_return_type = explicit_ret
+		c.cur_return_type = expected_ret
 		c.cur_inferred_returns = &returns if explicit_ret == ct.TYPE_NONE else nil
 		c.in_async = is_async
 		c.in_generator = is_gen
@@ -3560,7 +4524,17 @@ _build_and_check_fn_like :: proc(
 			raw := ct.TYPE_VOID
 			if len(returns) > 0 {
 				u, _ := ct.make_union(&c.store, returns[:])
-				raw = widen_fresh_type(c, u)
+				body_ctx := expected_ret
+				if is_gen && body_ctx != ct.TYPE_NONE {
+					body_ctx = _unwrap_generator_type_arg(c, body_ctx, 1, is_async)
+				} else if is_async && body_ctx != ct.TYPE_NONE {
+					body_ctx = unwrap_awaited_type(c, body_ctx)
+				}
+				if !_context_prefers_literal(c, body_ctx) {
+					raw = widen_fresh_type(c, u)
+				} else {
+					raw = u
+				}
 			}
 			actual_ret = make_promise_type(c, unwrap_awaited_type(c, raw)) if is_async else raw
 		}
