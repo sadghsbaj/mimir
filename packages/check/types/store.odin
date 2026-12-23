@@ -893,14 +893,17 @@ make_enum_literal :: proc(
 	s: ^Type_Store,
 	enum_symbol: binder.Symbol_Id,
 	base_lit: Type_Id,
+	enum_parent: binder.Symbol_Id = binder.SYMBOL_ID_NONE,
 ) -> (Type_Id, mem.Allocator_Error) {
 	lit := store_literal(s, base_lit)
 	if lit == nil {
 		return TYPE_ERROR, nil
 	}
+	id: Type_Id
+	err: mem.Allocator_Error
 	#partial switch lit.kind {
 	case .String:
-		return _make_string_literal_internal(
+		id, err = _make_string_literal_internal(
 			s,
 			lit.str_atom,
 			lit.raw_text,
@@ -908,7 +911,7 @@ make_enum_literal :: proc(
 			{.String_Literal, .Enum_Literal},
 		)
 	case .Number:
-		return _make_number_literal_internal(
+		id, err = _make_number_literal_internal(
 			s,
 			lit.num_val,
 			enum_symbol,
@@ -917,6 +920,12 @@ make_enum_literal :: proc(
 	case:
 		return TYPE_ERROR, nil
 	}
+	if err == nil && enum_parent != binder.SYMBOL_ID_NONE {
+		if res_lit := store_literal(s, id); res_lit != nil {
+			res_lit.enum_parent = enum_parent
+		}
+	}
+	return id, err
 }
 
 @(require_results)

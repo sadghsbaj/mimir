@@ -147,7 +147,11 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 				if cs.test != nil {
 					ct_t := check_expr(c, file_id, cs.test)
 					if !is_type_comparable_to(c, ct_t, disc_t) && !is_type_comparable_to(c, disc_t, ct_t) {
-						emit_diag(c, file_id, ast.expr_span(cs.test), diag.DIAG_T_INVALID_OPERATOR, "switch_case_uncomparable", type_string(c, disc_t), type_string(c, ct_t))
+						decl_disc_t := _get_equality_declared_type(c, file_id, s.discriminant, disc_t)
+						if decl_disc_t == disc_t ||
+							(!is_type_comparable_to(c, ct_t, decl_disc_t) && !is_type_comparable_to(c, decl_disc_t, ct_t)) {
+							emit_diag(c, file_id, ast.expr_span(cs.test), diag.DIAG_T_INVALID_OPERATOR, "switch_case_uncomparable", type_string(c, disc_t), type_string(c, ct_t))
+						}
 					}
 				}
 				for sub in cs.consequent {
@@ -2362,6 +2366,12 @@ get_iterable_element_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> (ct.Type_
 	}
 	h := ct.store_header(&c.store, type_id)
 	if h == nil {
+		return ct.TYPE_NONE, false
+	}
+	if h.kind == .Type_Parameter || h.kind == .Substitution || h.kind == .Indexed_Access {
+		if base := get_base_constraint_type(c, type_id); base != ct.TYPE_NONE && base != type_id {
+			return get_iterable_element_type(c, base)
+		}
 		return ct.TYPE_NONE, false
 	}
 	if h.kind == .Tuple {

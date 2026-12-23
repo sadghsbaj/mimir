@@ -1941,3 +1941,75 @@ test_e2e_redteam_generic_props_edge_cases_string_each_and_self_directives :: pro
 		testing.expect(t, saw_att && saw_ref && saw_get && saw_set, "all 4 missing refs in <svelte:self> directives must be reported")
 	}
 }
+
+@(test)
+test_prod_finding_5_generic_svelte_props_no_internal_name_leak :: proc(t: ^testing.T) {
+	comp_iface := `<script lang="ts" generics="T extends { id: string }">
+	interface Props {
+		item: T;
+		onSelect: (item: T) => void;
+	}
+	let { item, onSelect }: Props = $props();
+</script>
+<button onclick={() => onSelect(item)}>{item.id}</button>
+`
+	comp_alias := `<script lang="ts" generics="T extends { id: string }">
+	type Props = {
+		item: T;
+		onSelect: (item: T) => void;
+	};
+	let { item, onSelect }: Props = $props();
+</script>
+<button onclick={() => onSelect(item)}>{item.id}</button>
+`
+	app_ok := `<script lang="ts">
+	import CompIface from "./CompIface.svelte";
+	import CompAlias from "./CompAlias.svelte";
+</script>
+<CompIface item={{ id: "1" }} onSelect={(x) => { const id: string = x.id; void id; }} />
+<CompAlias item={{ id: "2" }} onSelect={(x) => { const id: string = x.id; void id; }} />
+`
+	app_bad := `<script lang="ts">
+	import CompIface from "./CompIface.svelte";
+	import CompAlias from "./CompAlias.svelte";
+</script>
+<CompIface item={{ id: "1" }} onSelect={(x: number) => { void x; }} />
+<CompAlias item={{ id: "2" }} onSelect={(x: number) => { void x; }} />
+`
+	// Positive: valid generic component usage passes cleanly.
+	{
+		files := [?]program.Memory_File{
+			{path = "/f5/CompIface.svelte", content = comp_iface},
+			{path = "/f5/CompAlias.svelte", content = comp_alias},
+			{path = "/f5/AppOk.svelte", content = app_ok},
+		}
+		roots := [1]string{"/f5/AppOk.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, res.ok && !res.has_errors, "valid generic Svelte components must pass")
+	}
+
+	// Negative: prop mismatch emits clean `Props<...>` diagnostic with zero `__Mimir` internal name leaks!
+	{
+		files := [?]program.Memory_File{
+			{path = "/f5/CompIface.svelte", content = comp_iface},
+			{path = "/f5/CompAlias.svelte", content = comp_alias},
+			{path = "/f5/AppBad.svelte", content = app_bad},
+		}
+		roots := [1]string{"/f5/AppBad.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "invalid generic Svelte prop callback must fail")
+
+		saw_clean_props := false
+		for d in res.diags.items {
+			testing.expect(t, !strings.contains(d.expected, "__Mimir"), fmt.tprintf("internal name leaked in expected: %q", d.expected))
+			testing.expect(t, !strings.contains(d.found, "__Mimir"), fmt.tprintf("internal name leaked in found: %q", d.found))
+			testing.expect(t, !strings.contains(d.hint, "__Mimir"), fmt.tprintf("internal name leaked in hint: %q", d.hint))
+			if strings.contains(d.expected, "Props<{ id: string }>") {
+				saw_clean_props = true
+			}
+		}
+		testing.expect(t, saw_clean_props, "expected sanitized Props<{ id: string }> in generic component diagnostic")
+	}
+}
