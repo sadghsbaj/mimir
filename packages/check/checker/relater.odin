@@ -1046,7 +1046,9 @@ _relate_types :: proc(
 		}
 	}
 
-	// 3. Target is Intersection: source must relate to every constituent (for Comparable: any constituent).
+	// 3. Target is Intersection: source must relate to EVERY constituent (including Comparable,
+	//    matching tsgo `unionOrIntersectionRelatedTo`: `target.flags&TypeFlagsIntersection != 0`
+	//    always calls `typeRelatedToEachType`).
 	if tk_pre == .Intersection {
 		inter := ct.store_intersection(&c.store, target)
 		if inter == nil || len(inter.types) == 0 {
@@ -1069,31 +1071,6 @@ _relate_types :: proc(
 				}
 				return .False
 			}
-		}
-		if kind == .Comparable {
-			loop_maybe_start := len(c.relater.maybe_keys)
-			loop_unreliable_start := c.relater.had_unreliable_cutoff
-			best := ct.Ternary.False
-			for m in inter_types {
-				saved_maybe := len(c.relater.maybe_keys)
-				saved_unreliable := c.relater.had_unreliable_cutoff
-				r := _relate_types(c, source, m, kind, false)
-				if r == .True {
-					if len(c.relater.maybe_keys) > loop_maybe_start {
-						resize(&c.relater.maybe_keys, loop_maybe_start)
-					}
-					c.relater.had_unreliable_cutoff = loop_unreliable_start
-					return .True
-				}
-				if r == .False {
-					if len(c.relater.maybe_keys) > saved_maybe {
-						resize(&c.relater.maybe_keys, saved_maybe)
-					}
-					c.relater.had_unreliable_cutoff = saved_unreliable
-				}
-				best = ct.ternary_or(best, r)
-			}
-			return best
 		}
 		// Intersection-level weak-type detection: an intersection target is weak only if ALL
 		// constituents are weak (or empty) AND the source shares no property with ANY constituent.
@@ -1143,10 +1120,51 @@ _relate_types :: proc(
 		}
 		// Copy slice header by value because recursive relation calls may reallocate `c.store.intersections`.
 		inter_types := inter.types
+		// Match tsgo `unionOrIntersectionRelatedTo` (relater.go:2920-2941):
+		// For `.Comparable` against a primitive target, hoist base constraints of instantiable
+		// constituents into a new intersection so `T & number` (where `T extends string | number`)
+		// reduces to `number` and does NOT falsely appear comparable to `"hello"`!
+		if kind == .Comparable && (ct.store_flags(&c.store, target) & ct.TYPE_FLAGS_PRIMITIVE) != {} {
+			has_inst := false
+			for m in inter_types {
+				if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+					has_inst = true
+					break
+				}
+			}
+			if has_inst {
+				c_stack: [16]ct.Type_Id = ---
+				c_buf, c_heap := _stack_or_heap_alloc(ct.Type_Id, c_stack[:], len(inter_types), c.heap_alloc)
+				if len(c_buf) == len(inter_types) {
+					defer if c_heap {
+						delete(c_buf, c.heap_alloc)
+					}
+					for m, i in inter_types {
+						if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+							con := get_base_constraint_type(c, m)
+							c_buf[i] = con if (con != ct.TYPE_NONE && con != ct.TYPE_ERROR) else ct.TYPE_UNKNOWN
+						} else {
+							c_buf[i] = m
+						}
+					}
+					reduced_src, _ := ct.make_intersection(&c.store, c_buf)
+					if reduced_src == ct.TYPE_NEVER {
+						return .False
+					}
+					if reduced_src != source && ct.store_kind(&c.store, reduced_src) != .Intersection {
+						r1 := _relate_types(c, reduced_src, target, .Comparable, false)
+						if r1 != .False {
+							return r1
+						}
+						return _relate_types(c, target, reduced_src, .Comparable, false)
+					}
+				}
+			}
+		}
 		loop_maybe_start := len(c.relater.maybe_keys)
 		loop_unreliable_start := c.relater.had_unreliable_cutoff
 		best := ct.Ternary.False
-		for m in inter_types {
+		for m, m_idx in inter_types {
 			saved_maybe := len(c.relater.maybe_keys)
 			saved_unreliable := c.relater.had_unreliable_cutoff
 			r := _relate_types(c, m, target, kind, false)
@@ -1155,7 +1173,7 @@ _relate_types :: proc(
 				// `{ __typename?: "TypeTwo" } & { a: boolean }` must NOT pass `{ __typename?: "TypeOne" }`
 				// just because `{ a: boolean }` lacks `__typename`.
 				if tk_pre == .Object && target != ct.TYPE_EMPTY_OBJECT && kind != .Comparable &&
-					_intersection_conflicts_with_target_optional_props(c, source, target, kind) {
+					_intersection_conflicts_with_target_optional_props(c, source, inter_types, m_idx, target, kind) {
 					if len(c.relater.maybe_keys) > saved_maybe {
 						resize(&c.relater.maybe_keys, saved_maybe)
 					}
@@ -1686,15 +1704,6 @@ _relate_objects :: proc(
 				return base_res
 			}
 		}
-		if kind == .Comparable && s_has_sym && (t_has_sym || t_is_ref_b) {
-			if base_res, base_ok, base_cacheable := _try_relate_via_base_type(c, target, source, .Assignable); base_ok {
-				if base_cacheable && base_res != .Maybe && c.members_resolving_depth == 0 {
-					res_flag := u8(ct.Relation_Result.Succeeded) if base_res == .True else u8(ct.Relation_Result.Failed)
-					_ = ct.relation_cache_put(cache, source, target, res_flag, state)
-				}
-				return base_res
-			}
-		}
 		// Sibling empty-interface shared-generic-base fast path:
 		// when two distinct named interfaces each have 0 own members and both extend the exact
 		// same single generic base interface/class (`interface A extends Base<X> {}` vs
@@ -1885,6 +1894,8 @@ _relate_object_members :: proc(
 	t_this_mapper_checked := false
 
 	t_prop_count := len(ct.object_props(&c.store, t_obj_init))
+	t_is_global_obj_checked := false
+	t_is_global_obj := false
 	num_passes := 2 if t_prop_count >= 4 else 1
 	has_methods := false
 	for pass in 0 ..< num_passes {
@@ -1949,7 +1960,11 @@ _relate_object_members :: proc(
 				// every non-nullish object/callable/primitive structurally inherits `Object` (and `Function`)
 				// prototype members unless shadowed by an incompatible own property (already checked above).
 				if kind != .Identity {
-					if _is_global_object_type(c, t_owner) {
+					if !t_is_global_obj_checked {
+						t_is_global_obj_checked = true
+						t_is_global_obj = _is_global_object_type(c, t_owner)
+					}
+					if t_is_global_obj {
 						continue
 					}
 					if proto_prop, has_proto := _lookup_apparent_proto_prop(c, s_owner, sobj_shape, tp_shape.name); has_proto {
@@ -2014,8 +2029,9 @@ _relate_object_members :: proc(
 			}
 		}
 
-		// Optional source property cannot satisfy required target property (zero instantiation needed!).
-		if (.Optional in sp_shape.flags) && (.Optional not_in tp_shape.flags) {
+		// Optional source property cannot satisfy required target property (zero instantiation needed!),
+		// except under `.Comparable` (matching tsgo `propertyRelatedTo` `skipOptional`).
+		if kind != .Comparable && (.Optional in sp_shape.flags) && (.Optional not_in tp_shape.flags) {
 			if c.relater.report_errors {
 				_record_prop_mismatch(c, sp_shape.type_id, tp_shape.type_id, tp_shape.name, false, false)
 			}
@@ -2414,62 +2430,114 @@ _relate_signatures :: proc(
 	s := ssig^
 	t := tsig^
 
-	// Alpha-rename matching generic signature type parameters (`<K1>(x: K1)` vs `<K2>(x: K2)`),
-	// or instantiate generic source signature against target when type-parameter counts differ
-	// (e.g. assigning `<T>(x: T) => T` to `(x: number) => number`).
+	// Alpha-rename matching generic signature type parameters (`<K1>(x: K1)` vs `<K2>(x: K2)`)
+	// when constraints are compatible, or instantiate generic source signature against target
+	// (e.g. `<T extends {p:string}>(x: T[]) => void` vs `<S extends {p:string}[]>(x: S) => void`,
+	// or `<T extends 1|2|3>(x: `${T}`) => NMap[T]` vs `<T extends 1|2|3|4>(x: `${T}`) => NMap[T]`).
 	if kind == .Identity && len(s.type_params) != len(t.type_params) {
 		return .False
 	}
-	if len(s.type_params) > 0 && len(s.type_params) == len(t.type_params) {
-		same_tps := true
-		for i in 0 ..< len(s.type_params) {
-			if s.type_params[i] != t.type_params[i] {
-				same_tps = false
-				break
+	if len(s.type_params) > 0 {
+		same_tps := len(s.type_params) == len(t.type_params)
+		if same_tps {
+			for i in 0 ..< len(s.type_params) {
+				if s.type_params[i] != t.type_params[i] {
+					same_tps = false
+					break
+				}
 			}
 		}
 		if !same_tps {
-			s_tp_stack: [8]ct.Type_Id = ---
-			t_tp_stack: [8]ct.Type_Id = ---
-			s_tps, s_heap := _stack_or_heap_copy(s.type_params, s_tp_stack[:], c.heap_alloc)
-			t_tps, t_heap := _stack_or_heap_copy(t.type_params, t_tp_stack[:], c.heap_alloc)
-			defer {
-				if s_heap {
-					delete(s_tps, c.heap_alloc)
+			if len(s.type_params) == len(t.type_params) {
+				s_tp_stack: [8]ct.Type_Id = ---
+				t_tp_stack: [8]ct.Type_Id = ---
+				s_tps, s_heap := _stack_or_heap_copy(s.type_params, s_tp_stack[:], c.heap_alloc)
+				t_tps, t_heap := _stack_or_heap_copy(t.type_params, t_tp_stack[:], c.heap_alloc)
+				defer {
+					if s_heap {
+						delete(s_tps, c.heap_alloc)
+					}
+					if t_heap {
+						delete(t_tps, c.heap_alloc)
+					}
 				}
-				if t_heap {
-					delete(t_tps, c.heap_alloc)
-				}
-			}
-			if len(s_tps) == len(t_tps) {
-				if mapper, m_err := ct.make_array_mapper(&c.store, s_tps, t_tps); m_err == nil && mapper != ct.MAPPER_ID_NONE {
-					inst_s_id := instantiate_signature(c, src_sig_id, mapper, true)
-					if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
-						s = inst_s^
+				if len(s_tps) == len(t_tps) {
+					mapper, m_err := ct.make_array_mapper(&c.store, s_tps, t_tps)
+					if m_err == nil && mapper != ct.MAPPER_ID_NONE {
+						// Verify constraint compatibility before accepting alpha-renaming!
+						constraints_ok := true
+						for i in 0 ..< len(s_tps) {
+							s_con := get_type_param_constraint(c, s_tps[i])
+							t_con := get_type_param_constraint(c, t_tps[i])
+							if kind == .Identity {
+								if (s_con == ct.TYPE_NONE) != (t_con == ct.TYPE_NONE) {
+									constraints_ok = false
+									break
+								}
+								if s_con != ct.TYPE_NONE {
+									inst_s_con := instantiate_type(c, s_con, mapper)
+									if !is_type_identical_to(c, inst_s_con, t_con) {
+										constraints_ok = false
+										break
+									}
+								}
+							} else if s_con != ct.TYPE_NONE {
+								if t_con == ct.TYPE_NONE {
+									constraints_ok = false
+									break
+								}
+								inst_s_con := instantiate_type(c, s_con, mapper)
+								if !is_type_assignable_to(c, t_con, inst_s_con) &&
+									!((s.is_method || t.is_method) && is_type_assignable_to(c, inst_s_con, t_con)) {
+									constraints_ok = false
+									break
+								}
+							}
+						}
+						if kind == .Identity && !constraints_ok {
+							return .False
+						}
+						if constraints_ok {
+							inst_s_id := instantiate_signature(c, src_sig_id, mapper, true)
+							if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
+								res_alpha := _relate_instantiated_signatures(c, inst_s^, t, kind)
+								if res_alpha != .False || kind == .Identity {
+									return res_alpha
+								}
+							}
+						}
 					}
 				}
 			}
-		}
-	} else if len(s.type_params) > 0 && len(s.type_params) != len(t.type_params) {
-		inst_s_id, inst_ok := instantiate_generic_sig_for_target(c, src_sig_id, &t, true, true)
-		if !inst_ok {
-			// Fallback to TS erased signature (replacing each type param with its base constraint
-			// or `unknown`), because return-type structural inference against a wider supertype
-			// (e.g. `BaseValidation<any, any, BaseIssue<unknown>>` vs `Base64Action<TInput extends string, undefined>`)
-			// can infer a supertype candidate (`unknown`) that violates `TInput`'s narrower constraint (`string`)
-			// even though the constraint-erased instantiation is 100% assignable!
-			erased_id, erased_ok := _instantiate_erased_signature(c, src_sig_id)
-			if !erased_ok {
+			// General contextual signature instantiation (handles differing arity, differing
+			// constraints, and structural parameter shapes like `T[]` vs `S extends U[]`).
+			inst_s_id, inst_ok := instantiate_generic_sig_for_target(c, src_sig_id, &t, true, true)
+			if !inst_ok {
+				erased_id, erased_ok := _instantiate_erased_signature(c, src_sig_id)
+				if !erased_ok {
+					return .False
+				}
+				inst_s_id = erased_id
+			}
+			if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
+				s = inst_s^
+			} else {
 				return .False
 			}
-			inst_s_id = erased_id
-		}
-		if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
-			s = inst_s^
-		} else {
-			return .False
 		}
 	}
+
+	return _relate_instantiated_signatures(c, s, t, kind)
+}
+
+@(private = "file", require_results)
+_relate_instantiated_signatures :: proc(
+	c: ^Checker,
+	s_in, t_in: ct.Signature,
+	kind: Relation_Kind,
+) -> ct.Ternary {
+	s := s_in
+	t := t_in
 
 	// Abstract constructor cannot be assigned to non-abstract constructor target.
 	if s.is_abstract && !t.is_abstract && kind != .Comparable {
@@ -3777,6 +3845,22 @@ _relate_type_level_deferred :: proc(
 		if prop_t, ok := get_concrete_key_property_of_indexed_access(c, target); ok && prop_t != target {
 			return _relate_types(c, source, prop_t, kind, check_excess)
 		}
+		// Deferred `{ [P in K]: V }[I]` target (e.g. `Boxified<T>[keyof T]`):
+		// when `I <: K`, `name_type == NONE`, and template `V` is not a bare conditional/mapped,
+		// substitute `P := I` into `V` and relate `source` against `V[P := I]`.
+		if tia := ct.store_indexed_access(&c.store, target); tia != nil && ct.store_kind(&c.store, tia.object_type) == .Mapped {
+			if tmd := ct.store_mapped(&c.store, tia.object_type); tmd != nil && tmd.name_type == ct.TYPE_NONE {
+				tmpl_k := ct.store_kind(&c.store, tmd.template_type)
+				if tmpl_k != .Conditional && tmpl_k != .Mapped &&
+					(tia.index_type == tmd.constraint_type || is_type_assignable_to(c, tia.index_type, tmd.constraint_type)) {
+					if sub_t := substitute_indexed_mapped_type(c, tia.object_type, tia.index_type); sub_t != ct.TYPE_NONE && sub_t != target {
+						if r := _relate_types(c, source, sub_t, kind, check_excess); r != .False {
+							return r
+						}
+					}
+				}
+			}
+		}
 	}
 
 	if kind == .Comparable {
@@ -4813,14 +4897,45 @@ _is_global_object_type :: proc(c: ^Checker, target: ct.Type_Id) -> bool {
 	if .Is_Constructor_Type in th.object_flags {
 		return false
 	}
-	_ensure_globals_cached(c)
-	if c.global_object_sym == binder.SYMBOL_ID_NONE {
+	if !c.globals_cached {
+		_ensure_globals_cached(c)
+	}
+	obj_sym := c.global_object_sym
+	if obj_sym == binder.SYMBOL_ID_NONE {
 		return false
 	}
-	if th.symbol == c.global_object_sym {
+	if th.symbol == obj_sym {
 		return true
 	}
-	return binder.get_canonical_symbol(c.pb, th.symbol) == binder.get_canonical_symbol(c.pb, c.global_object_sym)
+	if c.pb == nil || int(th.symbol) >= len(c.pb.symbols) || c.pb.symbols[th.symbol].merged_into == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	return binder.get_canonical_symbol(c.pb, th.symbol) == obj_sym
+}
+
+@(private = "file", require_results)
+_fast_global_object_data :: proc(c: ^Checker, sym: binder.Symbol_Id, exclude_owner: ct.Type_Id) -> ^ct.Object_Type_Data {
+	if sym == binder.SYMBOL_ID_NONE {
+		return nil
+	}
+	t := ct.TYPE_NONE
+	if int(sym) < len(c.declared_types) {
+		t = c.declared_types[sym]
+	}
+	if t == ct.TYPE_NONE {
+		t = get_declared_type_of_symbol(c, sym)
+	}
+	if t == ct.TYPE_NONE || t == exclude_owner {
+		return nil
+	}
+	h := ct.store_header(&c.store, t)
+	if h == nil || h.kind != .Object {
+		return nil
+	}
+	if .Members_Resolved not_in h.object_flags {
+		ensure_object_members_resolved(c, t)
+	}
+	return ct.store_object(&c.store, t)
 }
 
 @(private = "file", require_results)
@@ -4833,27 +4948,21 @@ _lookup_apparent_proto_prop :: proc(
 	if sobj_shape == nil {
 		return {}, false
 	}
+	if !c.globals_cached {
+		_ensure_globals_cached(c)
+	}
 	has_sigs := len(ct.object_call_sigs(&c.store, sobj_shape)) > 0 || len(ct.object_construct_sigs(&c.store, sobj_shape)) > 0
-	_ensure_globals_cached(c)
 	if has_sigs && c.global_function_sym != binder.SYMBOL_ID_NONE {
-		fn_t := get_declared_type_of_symbol(c, c.global_function_sym)
-		if fn_t != ct.TYPE_NONE && fn_t != s_owner && ct.store_kind(&c.store, fn_t) == .Object {
-			ensure_object_members_resolved(c, fn_t)
-			if fn_o := ct.store_object(&c.store, fn_t); fn_o != nil {
-				if p, ok := ct.object_find_prop(&c.store, fn_o, prop_name); ok {
-					return p^, true
-				}
+		if fn_o := _fast_global_object_data(c, c.global_function_sym, s_owner); fn_o != nil {
+			if p, ok := ct.object_find_prop(&c.store, fn_o, prop_name); ok {
+				return p^, true
 			}
 		}
 	}
 	if c.global_object_sym != binder.SYMBOL_ID_NONE {
-		obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
-		if obj_t != ct.TYPE_NONE && obj_t != s_owner && ct.store_kind(&c.store, obj_t) == .Object {
-			ensure_object_members_resolved(c, obj_t)
-			if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
-				if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
-					return p^, true
-				}
+		if base_o := _fast_global_object_data(c, c.global_object_sym, s_owner); base_o != nil {
+			if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
+				return p^, true
 			}
 		}
 	}
@@ -4897,9 +5006,27 @@ _ctor_visibilities_compatible :: proc(c: ^Checker, src_sig_id, tgt_sig_id: ct.Si
 _intersection_conflicts_with_target_optional_props :: proc(
 	c: ^Checker,
 	source: ct.Type_Id,
+	inter_types: []ct.Type_Id,
+	matched_idx: int,
 	target: ct.Type_Id,
 	kind: Relation_Kind,
 ) -> bool {
+	// Early exit if no OTHER constituent can contribute conflicting object properties.
+	has_other_obj := false
+	for m, j in inter_types {
+		if j == matched_idx {
+			continue
+		}
+		mk := ct.store_kind(&c.store, m)
+		if mk == .Object || mk == .Intersection || mk == .Mapped {
+			has_other_obj = true
+			break
+		}
+	}
+	if !has_other_obj {
+		return false
+	}
+
 	t_owner, t_lazy := _obj_shape_owner(c, target)
 	tobj := ct.store_object(&c.store, t_owner)
 	if tobj == nil {
@@ -4916,11 +5043,26 @@ _intersection_conflicts_with_target_optional_props :: proc(
 	if !has_opt {
 		return false
 	}
+
+	matched_owner := ct.TYPE_NONE
+	if matched_idx >= 0 && matched_idx < len(inter_types) && ct.store_kind(&c.store, inter_types[matched_idx]) == .Object {
+		matched_owner, _ = _obj_shape_owner(c, inter_types[matched_idx])
+	}
+
 	t_count := len(t_props)
 	for i in 0 ..< t_count {
 		tp := ct.object_props(&c.store, ct.store_object(&c.store, t_owner))[i]
 		if .Optional not_in tp.flags {
 			continue
+		}
+		// If the winning constituent already owns `tp.name`, it was already checked against `target`
+		// and intersecting it with other constituents can only narrow its type further.
+		if matched_owner != ct.TYPE_NONE {
+			if mobj := ct.store_object(&c.store, matched_owner); mobj != nil {
+				if _, owned := ct.object_find_prop(&c.store, mobj, tp.name); owned {
+					continue
+				}
+			}
 		}
 		sp_info, found := get_property_of_type(c, source, tp.name)
 		if !found {
@@ -4947,23 +5089,104 @@ _intersection_conflicts_with_target_optional_props :: proc(
 	return false
 }
 
+// Verify ONLY target properties overridden in `source` (or an intermediate subclass) when
+// taking the nominal `extends` shortcut across 2+ inheritance hops (`cur_depth >= 1`).
+// Unchanged inherited methods (`sp.decl == tp.decl && sp.symbol == tp.symbol`) are skipped
+// completely, avoiding full structural re-checking of large generic class hierarchies (e.g. Kysely).
 @(private = "file", require_results)
-_class_overrides_any_target_prop :: proc(c: ^Checker, s_decl, t_decl: ct.Type_Id) -> bool {
+_relate_class_overridden_props :: proc(
+	c: ^Checker,
+	source, s_decl, target, t_decl: ct.Type_Id,
+	kind: Relation_Kind,
+) -> ct.Ternary {
 	ensure_object_members_resolved(c, s_decl)
 	ensure_object_members_resolved(c, t_decl)
-	sobj := ct.store_object(&c.store, s_decl)
-	tobj := ct.store_object(&c.store, t_decl)
-	if sobj == nil || tobj == nil {
-		return false
+	s_owner, s_lazy := _obj_shape_owner(c, source)
+	t_owner, t_lazy := _obj_shape_owner(c, target)
+	sobj0 := ct.store_object(&c.store, s_owner)
+	tobj0 := ct.store_object(&c.store, t_owner)
+	if sobj0 == nil || tobj0 == nil {
+		return .True
 	}
-	for tp in ct.object_props(&c.store, tobj) {
-		if sp, found := ct.object_find_prop(&c.store, sobj, tp.name); found {
-			if sp.decl != tp.decl {
-				return true
+	t_props_len := len(ct.object_props(&c.store, tobj0))
+	if t_props_len == 0 {
+		return .True
+	}
+
+	s_this_t := sobj0.this_type
+	s_may_have_this := !s_lazy && (.Reference not_in ct.store_object_flags(&c.store, source)) &&
+		(s_this_t != ct.TYPE_NONE || len(ct.object_base_types(&c.store, sobj0)) > 0)
+	t_may_have_this := !t_lazy && (.Reference not_in ct.store_object_flags(&c.store, target)) &&
+		(tobj0.this_type != ct.TYPE_NONE || len(ct.object_base_types(&c.store, tobj0)) > 0)
+	s_this_mapper := ct.MAPPER_ID_NONE
+	t_this_mapper := ct.MAPPER_ID_NONE
+	s_this_mapper_checked := false
+	t_this_mapper_checked := false
+
+	result := ct.Ternary.True
+	for i in 0 ..< t_props_len {
+		tp_shape := ct.object_props(&c.store, ct.store_object(&c.store, t_owner))[i]
+		sobj := ct.store_object(&c.store, s_owner)
+		sp_ptr, found := ct.object_find_prop(&c.store, sobj, tp_shape.name)
+		if !found {
+			if .Optional in tp_shape.flags {
+				continue
+			}
+			if (.Private in tp_shape.flags) && _is_es_private_brand_inherited(c, source, tp_shape) {
+				continue
+			}
+			return .False
+		}
+		sp_shape := sp_ptr^
+		if sp_shape.decl == tp_shape.decl && sp_shape.symbol == tp_shape.symbol {
+			continue
+		}
+		if (.Private in tp_shape.flags) || (.Protected in tp_shape.flags) {
+			if (.Private in tp_shape.flags) && sp_shape.symbol != tp_shape.symbol && _is_es_private_brand_inherited(c, source, tp_shape) {
+				continue
+			}
+			if !_is_nominal_member_compatible(c, sp_shape, tp_shape) {
+				return .False
 			}
 		}
+		if (.Optional in sp_shape.flags) && (.Optional not_in tp_shape.flags) {
+			return .False
+		}
+		sp_full := sp_shape
+		if s_lazy {
+			if inst_sp, ok := get_instantiated_property_of_ref(c, source, tp_shape.name); ok {
+				sp_full = inst_sp
+			}
+		}
+		tp_full := tp_shape
+		if t_lazy {
+			if inst_tp, ok := get_instantiated_property_of_ref(c, target, tp_shape.name); ok {
+				tp_full = inst_tp
+			}
+		}
+		s_prop_t := sp_full.type_id
+		t_prop_t := tp_full.type_id
+		if t_may_have_this && t_prop_t >= ct.TYPE_FIRST_DYNAMIC {
+			t_prop_t = _relater_instantiate_this_in_type(c, t_prop_t, target, &t_this_mapper, &t_this_mapper_checked)
+		}
+		if s_may_have_this && s_prop_t >= ct.TYPE_FIRST_DYNAMIC {
+			if t_may_have_this || s_this_t == ct.TYPE_NONE || !_type_mentions_this_type(c, t_prop_t, s_this_t, 0) {
+				s_prop_t = _relater_instantiate_this_in_type(c, s_prop_t, source, &s_this_mapper, &s_this_mapper_checked)
+			}
+		}
+		if (.Optional in tp_full.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+			t_prop_t, _ = ct.make_union2(&c.store, t_prop_t, ct.TYPE_UNDEFINED)
+		}
+		if (.Optional in sp_full.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+			s_prop_t, _ = ct.make_union2(&c.store, s_prop_t, ct.TYPE_UNDEFINED)
+		}
+		r := _relate_types(c, s_prop_t, t_prop_t, kind, false)
+		if r == .False {
+			return .False
+		}
+		result = ct.ternary_and(result, r)
 	}
-	return false
+	return result
 }
 
 @(private = "file", require_results)
@@ -4978,14 +5201,20 @@ _is_global_function_type :: proc(c: ^Checker, target: ct.Type_Id) -> bool {
 	if .Is_Constructor_Type in th.object_flags {
 		return false
 	}
-	_ensure_globals_cached(c)
-	if c.global_function_sym == binder.SYMBOL_ID_NONE {
+	if !c.globals_cached {
+		_ensure_globals_cached(c)
+	}
+	fn_sym := c.global_function_sym
+	if fn_sym == binder.SYMBOL_ID_NONE {
 		return false
 	}
-	if th.symbol == c.global_function_sym {
+	if th.symbol == fn_sym {
 		return true
 	}
-	return binder.get_canonical_symbol(c.pb, th.symbol) == binder.get_canonical_symbol(c.pb, c.global_function_sym)
+	if c.pb == nil || int(th.symbol) >= len(c.pb.symbols) || c.pb.symbols[th.symbol].merged_into == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	return binder.get_canonical_symbol(c.pb, th.symbol) == fn_sym
 }
 
 @(private = "file", require_results)
@@ -5782,16 +6011,45 @@ _try_relate_via_base_type :: proc(
 			}
 
 			if inst_b == target {
-				// Class inheritance is NOT transitive when intermediate classes override members
-				// (e.g. `C.foo(x: number)` <- `D.foo()` <- `E.foo(x?: string)` or `D.x: any` <- `E.x: string`).
-				if s0_is_class && cur_depth >= 1 && _class_overrides_any_target_prop(c, s0_owner, t_decl) {
-					return .Unknown, false, false
-				}
 				if !checked_t_this {
 					checked_t_this = true
 					if _target_decl_blocks_base_shortcut(c, t_decl) {
 						return .Unknown, false, false
 					}
+				}
+				// Class inheritance is NOT transitive when intermediate classes override members
+				// (e.g. `C.foo(x: number)` <- `D.foo()` <- `E.foo(x?: string)` or `D.x: any` <- `E.x: string`).
+				// Relate ONLY overridden target properties under coinductive `(source, target)` guard,
+				// skipping all unchanged inherited methods.
+				if s0_is_class && cur_depth >= 1 {
+					is_root := _is_relater_root(&c.relater)
+					saved_maybe := len(c.relater.maybe_keys)
+					saved_unreliable := c.relater.had_unreliable_cutoff
+					_relater_push_pair(c, source, target)
+					r := _relate_class_overridden_props(c, source, s0_owner, target, t_decl, kind)
+					_relater_pop_pair(c)
+					if r == .False {
+						if is_root {
+							clear(&c.relater.maybe_keys)
+							c.relater.had_unreliable_cutoff = false
+						} else {
+							if len(c.relater.maybe_keys) > saved_maybe {
+								resize(&c.relater.maybe_keys, saved_maybe)
+							}
+							c.relater.had_unreliable_cutoff = saved_unreliable
+						}
+						return .Unknown, false, false
+					}
+					unreliable := c.relater.had_unreliable_cutoff
+					was_maybe := r == .Maybe
+					if is_root {
+						clear(&c.relater.maybe_keys)
+						c.relater.had_unreliable_cutoff = false
+						if r == .Maybe {
+							return .True, true, !unreliable
+						}
+					}
+					return r, true, !(was_maybe && unreliable)
 				}
 				return .True, true, true
 			}
@@ -5800,9 +6058,6 @@ _try_relate_via_base_type :: proc(
 			if bh != nil && bh.kind == .Object && bh.symbol != binder.SYMBOL_ID_NONE {
 				b_can := binder.get_canonical_symbol(c.pb, bh.symbol)
 				if b_can == t_can {
-					if s0_is_class && cur_depth >= 1 && _class_overrides_any_target_prop(c, s0_owner, t_decl) {
-						return .Unknown, false, false
-					}
 					if !checked_t_this {
 						checked_t_this = true
 						if _target_decl_blocks_base_shortcut(c, t_decl) {
@@ -5814,6 +6069,10 @@ _try_relate_via_base_type :: proc(
 					saved_unreliable := c.relater.had_unreliable_cutoff
 					_relater_push_pair(c, source, target)
 					r := _relate_types(c, inst_b, target, kind, false)
+					if r != .False && s0_is_class && cur_depth >= 1 {
+						r_ov := _relate_class_overridden_props(c, source, s0_owner, target, t_decl, kind)
+						r = ct.ternary_and(r, r_ov)
+					}
 					_relater_pop_pair(c)
 					if r != .False {
 						unreliable := c.relater.had_unreliable_cutoff

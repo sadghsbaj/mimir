@@ -2959,7 +2959,7 @@ _infer_from_types :: proc(
 		return
 	}
 
-	// 11. Array<S> / Tuple vs Array<T> / ReadonlyArray<T>.
+	// 11. Array<S> / Tuple / Array-constrained Type_Parameter vs Array<T> / ReadonlyArray<T>.
 	if t_el, _, t_is_arr := get_array_element_type(c, target); t_is_arr {
 		save_top := state.top_level
 		state.top_level = false
@@ -2970,6 +2970,33 @@ _infer_from_types :: proc(
 		}
 		if s_kind == .Tuple {
 			_infer_from_types(c, state, _tuple_element_union(c, source), t_el)
+			return
+		}
+		if s_kind == .Type_Parameter {
+			if s_con := get_base_constraint_type(c, source); s_con != ct.TYPE_NONE && s_con != source {
+				if s_el, _, s_is_arr := get_array_element_type(c, s_con); s_is_arr {
+					_infer_from_types(c, state, s_el, t_el)
+					return
+				}
+				if ct.store_kind(&c.store, s_con) == .Tuple {
+					_infer_from_types(c, state, _tuple_element_union(c, s_con), t_el)
+					return
+				}
+			}
+		}
+	}
+
+	// 11b. Array<S> / Tuple vs Iterable<T>.
+	if t_iter_el, t_is_iter := _direct_iterable_type_arg(c, target); t_is_iter {
+		save_top := state.top_level
+		state.top_level = false
+		defer state.top_level = save_top
+		if s_el, _, s_is_arr := get_array_element_type(c, source); s_is_arr {
+			_infer_from_types(c, state, s_el, t_iter_el)
+			return
+		}
+		if s_kind == .Tuple {
+			_infer_from_types(c, state, _tuple_element_union(c, source), t_iter_el)
 			return
 		}
 	}
@@ -3094,10 +3121,44 @@ _infer_to_union :: proc(
 	}
 
 	// First infer against non-naked structured targets (e.g. `Promise<T>` in `T | Promise<T>`).
+	// When `rem_sources` comes from a single union source (`MyPromise<A> | MyPromise<B>`),
+	// collapse candidates gathered across its union constituents into a single union candidate
+	// per inference parameter so `getCommonSupertype` treats the union source as one candidate.
 	naked_count := 0
 	for t in rem_targets {
 		if _find_inference_info(state.infos, t) != nil {
 			naked_count += 1
+		} else if len(rem_sources) > 1 && !state.contravariant {
+			n_infos := len(state.infos)
+			prev_lens_stack: [8]int
+			prev_prios_stack: [8]u16
+			prev_lens := prev_lens_stack[:n_infos] if n_infos <= len(prev_lens_stack) else nil
+			prev_prios := prev_prios_stack[:n_infos] if n_infos <= len(prev_prios_stack) else nil
+			prev_heap := false
+			if prev_lens == nil {
+				prev_lens, _ = make([]int, n_infos, c.heap_alloc)
+				prev_prios, _ = make([]u16, n_infos, c.heap_alloc)
+				prev_heap = true
+			}
+			defer if prev_heap {
+				delete(prev_lens, c.heap_alloc)
+				delete(prev_prios, c.heap_alloc)
+			}
+			for i in 0 ..< n_infos {
+				prev_lens[i] = len(state.infos[i].candidates)
+				prev_prios[i] = state.infos[i].priority
+			}
+			for s in rem_sources {
+				_infer_from_types(c, state, s, t)
+			}
+			for i in 0 ..< n_infos {
+				start := 0 if state.infos[i].priority < prev_prios[i] else prev_lens[i]
+				if start < len(state.infos[i].candidates) && len(state.infos[i].candidates) - start > 1 {
+					u_cand, _ := ct.make_union(&c.store, state.infos[i].candidates[start:])
+					state.infos[i].candidates[start] = u_cand
+					resize(&state.infos[i].candidates, start + 1)
+				}
+			}
 		} else {
 			for s in rem_sources {
 				_infer_from_types(c, state, s, t)
@@ -3107,16 +3168,21 @@ _infer_to_union :: proc(
 
 	// Then infer against naked type variables at lower `.Naked_Type_Variable` priority when
 	// non-naked targets also existed, or at current priority if only naked variables remain!
+	// Match tsgo (`source = c.getUnionType(sources)`): re-combine `rem_sources` into a single
+	// union candidate so `f1<T>(x: T | string)` with `number | string | boolean` infers
+	// `number | boolean` as ONE candidate rather than competing `[number, boolean]`.
 	if naked_count > 0 {
+		rem_src_union := rem_sources[0]
+		if len(rem_sources) > 1 {
+			rem_src_union, _ = ct.make_union(&c.store, rem_sources)
+		}
 		save_p := state.priority
 		if naked_count < len(rem_targets) {
 			state.priority |= u16(Inference_Priority.Naked_Type_Variable)
 		}
 		for t in rem_targets {
 			if _find_inference_info(state.infos, t) != nil {
-				for s in rem_sources {
-					_infer_from_types(c, state, s, t)
-				}
+				_infer_from_types(c, state, rem_src_union, t)
 			}
 		}
 		state.priority = save_p
@@ -3184,11 +3250,56 @@ _infer_to_mapped_type :: proc(
 			con = instantiate_type(c, con, data.mapper)
 		}
 	}
+	_infer_to_mapped_type_with_constraint(c, state, source, data, con, 0)
+}
 
-	// Case A: Homomorphic `{ [K in keyof T]: Template }` -> reverse-infer T!
-	if ct.store_kind(&c.store, con) == .Index {
+@(private = "file")
+_infer_to_mapped_type_with_constraint :: proc(
+	c: ^Checker,
+	state: ^Inference_State,
+	source: ct.Type_Id,
+	data: ct.Mapped_Data,
+	con: ct.Type_Id,
+	depth: int,
+) {
+	if con == ct.TYPE_NONE || depth > 4 {
+		return
+	}
+	con_kind := ct.store_kind(&c.store, con)
+	if con_kind == .Union {
+		if u := ct.store_union(&c.store, con); u != nil {
+			m_stack: [8]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				_infer_to_mapped_type_with_constraint(c, state, source, data, m, depth + 1)
+			}
+		}
+		return
+	}
+	if con_kind == .Intersection {
+		if inter := ct.store_intersection(&c.store, con); inter != nil {
+			m_stack: [8]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				_infer_to_mapped_type_with_constraint(c, state, source, data, m, depth + 1)
+			}
+		}
+		return
+	}
+
+	// Case A: Homomorphic `{ [K in keyof T]: Template }` (including `Readonly<A & T>`) -> reverse-infer T!
+	if con_kind == .Index {
 		if idx := ct.store_index_type(&c.store, con); idx != nil {
 			t_param := idx.target
+			if data.mapper != ct.MAPPER_ID_NONE {
+				t_param = instantiate_type(c, t_param, data.mapper)
+			}
 			if info := _find_inference_info(state.infos, t_param); info != nil && !info.is_fixed {
 				if rev, ok := _reverse_infer_homomorphic_mapped(c, source, data, t_param); ok {
 					save_p := state.priority
@@ -3201,11 +3312,36 @@ _infer_to_mapped_type :: proc(
 				}
 				return
 			}
+			// Homomorphic mapped type over an intersection containing a free type parameter
+			// (e.g. `Readonly<{ x?: boolean } & T>`): reverse-infer `T` using `({ x?: boolean } & T)[K]`.
+			if ct.store_kind(&c.store, t_param) == .Intersection {
+				if inter := ct.store_intersection(&c.store, t_param); inter != nil {
+					m_stack: [8]ct.Type_Id = ---
+					members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+					defer if m_heap {
+						delete(members, c.heap_alloc)
+					}
+					for m in members {
+						if info := _find_inference_info(state.infos, m); info != nil && !info.is_fixed {
+							if rev, ok := _reverse_infer_homomorphic_mapped(c, source, data, m, t_param); ok {
+								save_p := state.priority
+								save_top := state.top_level
+								state.priority |= u16(Inference_Priority.Homomorphic_Mapped_Type)
+								state.top_level = false
+								_record_candidate(c, state, info, rev)
+								state.priority = save_p
+								state.top_level = save_top
+							}
+						}
+					}
+				}
+				return
+			}
 		}
 	}
 
 	// Case B: `{ [K in KeyParam]: Template }` (e.g. `Record<K, V>` or `Pick<T, K>`).
-	if ct.store_kind(&c.store, con) == .Type_Parameter {
+	if con_kind == .Type_Parameter {
 		if k_info := _find_inference_info(state.infos, con); k_info != nil && !k_info.is_fixed {
 			keys_t := eval_keyof_type(c, source)
 			if keys_t != ct.TYPE_NEVER && keys_t != ct.TYPE_NONE {
@@ -3215,18 +3351,12 @@ _infer_to_mapped_type :: proc(
 				state.priority = save_p
 			}
 		}
-		// Check if `KeyParam` is constrained to `keyof T` (like `Pick<T, K>`).
-		if ext_con := get_type_param_constraint(c, con); ext_con != ct.TYPE_NONE && ct.store_kind(&c.store, ext_con) == .Index {
-			if idx := ct.store_index_type(&c.store, ext_con); idx != nil {
-				if t_info := _find_inference_info(state.infos, idx.target); t_info != nil && !t_info.is_fixed {
-					if rev, ok := _reverse_infer_homomorphic_mapped(c, source, data, idx.target); ok {
-						save_p := state.priority
-						state.priority |= u16(Inference_Priority.Homomorphic_Mapped_Type)
-						_record_candidate(c, state, t_info, rev)
-						state.priority = save_p
-					}
-					return
-				}
+		// Check if `KeyParam` is constrained to `keyof T` or `keyof T | keyof U` (like `Pick<T, K>`).
+		if ext_con := get_type_param_constraint(c, con); ext_con != ct.TYPE_NONE {
+			ext_k := ct.store_kind(&c.store, ext_con)
+			if ext_k == .Index || ext_k == .Union || ext_k == .Intersection {
+				_infer_to_mapped_type_with_constraint(c, state, source, data, ext_con, depth + 1)
+				return
 			}
 		}
 		// Infer value types union against template (e.g. `Record<K, V>` -> infers `V`!).
@@ -3265,9 +3395,26 @@ _reverse_infer_homomorphic_mapped :: proc(
 	source: ct.Type_Id,
 	data: ct.Mapped_Data,
 	t_param: ct.Type_Id,
+	index_owner: ct.Type_Id = ct.TYPE_NONE,
 ) -> (ct.Type_Id, bool) {
-	placeholder, _ := ct.make_indexed_access_type(&c.store, t_param, data.type_param)
+	owner := index_owner if index_owner != ct.TYPE_NONE else t_param
+	placeholder, _ := ct.make_indexed_access_type(&c.store, owner, data.type_param)
 	tmpl := instantiate_type(c, data.template_type, data.mapper)
+	// When `Readonly<A & T>` has `constraint = "x" | keyof T` and `tmpl = (A & T)[K]`,
+	// recognize `(A & T)[K]` as the direct placeholder for `t_param` (`T`)!
+	if tmpl != placeholder && ct.store_kind(&c.store, tmpl) == .Indexed_Access {
+		if tia := ct.store_indexed_access(&c.store, tmpl); tia != nil && tia.index_type == data.type_param &&
+			ct.store_kind(&c.store, tia.object_type) == .Intersection {
+			if inter := ct.store_intersection(&c.store, tia.object_type); inter != nil {
+				for m in inter.types {
+					if m == t_param {
+						placeholder = tmpl
+						break
+					}
+				}
+			}
+		}
+	}
 	is_const_tp := false
 	if tpd := ct.store_type_param(&c.store, t_param); tpd != nil {
 		is_const_tp = tpd.is_const
@@ -4378,6 +4525,13 @@ _infer_to_object :: proc(
 	s_lazy := false
 	if source_kind == .Object {
 		s_owner, s_lazy = _obj_shape_owner(c, source)
+		// Match tsgo `typesDefinitelyUnrelated` (inference.go:715): skip structural inference
+		// between object types with disjoint discriminant properties (e.g. `{ kind: 'b', data: [1, 2] }`
+		// vs `{ kind: 'a', data: T }` in a discriminated union target!).
+		if sobj_d := ct.store_object(&c.store, s_owner); sobj_d != nil &&
+			ct.are_object_props_discriminant_disjoint(&c.store, sobj_d, tobj) {
+			return
+		}
 	}
 	t_ref_mapper := ct.MAPPER_ID_NONE
 	s_ref_mapper := ct.MAPPER_ID_NONE
@@ -4744,10 +4898,23 @@ _infer_from_signature :: proc(
 	if len(s.type_params) > 0 {
 		instantiated := false
 		if len(t.type_params) == 0 {
-			if inst_s_id, ok := instantiate_generic_sig_for_target(c, s_sig_id, &t, false, false); ok {
-				if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
-					s = inst_s^
-					instantiated = true
+			// Only instantiate `s`'s local type params from `t`'s parameter types when `t`'s
+			// parameters do not contain unfixed outer inference targets (otherwise `s`'s generic
+			// parameter gets bound to the outer `T` and feeds `T` back as a candidate for itself,
+			// e.g. `foo7<T>(1, b: { new <T>(x: T): string })`!).
+			t_params_have_unfixed := false
+			for tp in t.params {
+				if _type_mentions_any_info(c, tp.type_id, state.infos, 0) {
+					t_params_have_unfixed = true
+					break
+				}
+			}
+			if !t_params_have_unfixed {
+				if inst_s_id, ok := instantiate_generic_sig_for_target(c, s_sig_id, &t, false, false); ok {
+					if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
+						s = inst_s^
+						instantiated = true
+					}
 				}
 			}
 		}
@@ -4935,23 +5102,217 @@ _get_covariant_inference :: proc(
 		return normalized[0]
 	}
 
-	// Check if one candidate is a common supertype of every other candidate (e.g. `[Sub, Base]` -> `Base`).
-	for cand in normalized {
-		is_super_of_all := true
-		for other in normalized {
-			if other != cand && !is_type_subtype_of(c, other, cand) {
-				is_super_of_all = false
-				break
+	// Match tsgo `getCovariantInference`:
+	// 1. Priorities that imply combination (`Return_Type`, `Mapped_Type_Constraint`, `Literal_Keyof`)
+	//    always produce a union of all candidates.
+	PRIORITY_IMPLIES_COMBINATION :: u16(Inference_Priority.Return_Type) |
+		u16(Inference_Priority.Mapped_Type_Constraint) |
+		u16(Inference_Priority.Literal_Keyof)
+	if (info.priority & PRIORITY_IMPLIES_COMBINATION) != 0 {
+		u, _ := ct.make_union(&c.store, normalized)
+		return u
+	}
+
+	// 2. Union fresh object literal candidates together (`unionObjectAndArrayLiteralCandidates`)
+	//    before finding the common supertype, so `foo({ a: 1 }, { b: 2 })` yields `{ a: number } | { b: number }`.
+	combined, c_err := make([dynamic]ct.Type_Id, 0, n, c.heap_alloc)
+	if c_err != nil {
+		u, _ := ct.make_union(&c.store, normalized)
+		return u
+	}
+	defer delete(combined)
+
+	fresh_lits, f_err := make([dynamic]ct.Type_Id, 0, n, c.heap_alloc)
+	if f_err == nil {
+		defer delete(fresh_lits)
+		for cand, i in normalized {
+			orig := info.candidates[i]
+			if .Fresh_Literal in ct.store_object_flags(&c.store, orig) {
+				_, _ = append(&fresh_lits, cand)
+			} else {
+				_, _ = append(&combined, cand)
 			}
 		}
-		if is_super_of_all {
-			return cand
+		if len(fresh_lits) > 0 {
+			lit_u, _ := ct.make_union(&c.store, fresh_lits[:])
+			_, _ = append(&combined, lit_u)
+		}
+	} else {
+		for cand in normalized {
+			_, _ = append(&combined, cand)
 		}
 	}
 
-	// No single common supertype -> form canonical union!
-	u, _ := ct.make_union(&c.store, normalized)
-	return u
+	if len(combined) == 1 {
+		return combined[0]
+	}
+
+	// 3. Separate null/undefined (when strictNullChecks) so `[string, null]` -> `string | null`,
+	//    while unrelated primary types pick the leftmost common supertype instead of forming a union!
+	primary, p_err := make([dynamic]ct.Type_Id, 0, len(combined), c.heap_alloc)
+	if p_err != nil {
+		return combined[0]
+	}
+	defer delete(primary)
+	has_null := false
+	has_undef := false
+	for cand in combined {
+		if cand == ct.TYPE_NULL {
+			has_null = true
+		} else if cand == ct.TYPE_UNDEFINED {
+			has_undef = true
+		} else {
+			_, _ = append(&primary, cand)
+		}
+	}
+	if len(primary) == 0 {
+		u, _ := ct.make_union(&c.store, combined[:])
+		return u
+	}
+
+	super := primary[0]
+	if len(primary) > 1 {
+		if _literal_types_with_same_base_type(c, primary[:]) {
+			super, _ = ct.make_union(&c.store, primary[:])
+		} else {
+			super = _find_common_supertype(c, primary[:])
+		}
+	}
+	if c.opts.strict_null_checks {
+		if has_null {
+			super, _ = ct.make_union2(&c.store, super, ct.TYPE_NULL)
+		}
+		if has_undef {
+			super, _ = ct.make_union2(&c.store, super, ct.TYPE_UNDEFINED)
+		}
+	}
+	return super
+}
+
+@(private = "file", require_results)
+_literal_types_with_same_base_type :: proc(c: ^Checker, types: []ct.Type_Id) -> bool {
+	common_base := ct.TYPE_NONE
+	common_enum_sym := binder.SYMBOL_ID_NONE
+	is_enum_base := false
+	for t in types {
+		if t == ct.TYPE_NEVER {
+			continue
+		}
+		h := ct.store_header(&c.store, t)
+		if h == nil {
+			return false
+		}
+		if .Enum_Literal in h.flags {
+			// Enum members belong to the same base ONLY if they come from the SAME enum!
+			sym := h.symbol
+			if sym == binder.SYMBOL_ID_NONE {
+				return false
+			}
+			// Parent enum symbol is stored on the enum member's parent; use `enum_parent` if available,
+			// or treat different enum symbols conservatively via `get_base_type_of_literal_type`.
+			enum_base := _enum_member_parent_type(c, t)
+			if enum_base == ct.TYPE_NONE {
+				return false
+			}
+			if common_base == ct.TYPE_NONE {
+				common_base = enum_base
+				is_enum_base = true
+				common_enum_sym = sym
+			} else if !is_enum_base || common_base != enum_base {
+				return false
+			}
+			_ = common_enum_sym
+			continue
+		}
+		base := ct.TYPE_NONE
+		if .String_Literal in h.flags {
+			base = ct.TYPE_STRING
+		} else if .Number_Literal in h.flags {
+			base = ct.TYPE_NUMBER
+		} else if .Boolean_Literal in h.flags {
+			base = ct.TYPE_BOOLEAN
+		} else if .BigInt_Literal in h.flags {
+			base = ct.TYPE_BIGINT
+		} else {
+			return false
+		}
+		if common_base == ct.TYPE_NONE {
+			common_base = base
+		} else if is_enum_base || common_base != base {
+			return false
+		}
+	}
+	return common_base != ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_enum_member_parent_type :: proc(c: ^Checker, lit_id: ct.Type_Id) -> ct.Type_Id {
+	if lit := ct.store_literal(&c.store, lit_id); lit != nil && lit.enum_parent != binder.SYMBOL_ID_NONE {
+		return get_declared_type_of_symbol(c, lit.enum_parent)
+	}
+	h := ct.store_header(&c.store, lit_id)
+	if h == nil || h.symbol == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE
+	}
+	sym := binder.get_symbol(c.pb, h.symbol)
+	if sym == nil || sym.parent == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE
+	}
+	return get_declared_type_of_symbol(c, sym.parent)
+}
+
+@(private = "file", require_results)
+_find_common_supertype :: proc(c: ^Checker, types: []ct.Type_Id) -> ct.Type_Id {
+	// Match tsgo `getSingleCommonSupertype` / `findLeftmostType`:
+	// Return the leftmost type for which no type to its right is a supertype.
+	cand := types[0]
+	for i in 1 ..< len(types) {
+		t := types[i]
+		if t != cand && is_type_subtype_of(c, cand, t) && !is_type_subtype_of(c, t, cand) {
+			cand = t
+		}
+	}
+	// If `cand` is a supertype of all types, return it immediately.
+	all_sub := true
+	for t in types {
+		if t != cand && !is_type_subtype_of(c, t, cand) {
+			all_sub = false
+			break
+		}
+	}
+	if all_sub {
+		return cand
+	}
+	// Fallback: leftmost type for which no type to the right is assignable-supertype (matching `isTypeSubtypeOf`).
+	return cand
+}
+
+@(private = "file", require_results)
+_direct_iterable_type_arg :: proc(c: ^Checker, id: ct.Type_Id) -> (ct.Type_Id, bool) {
+	h := ct.store_header(&c.store, id)
+	if h == nil || h.kind != .Object || (.Reference not_in h.object_flags) {
+		return ct.TYPE_NONE, false
+	}
+	obj := ct.store_object(&c.store, id)
+	if obj == nil || obj.target == ct.TYPE_NONE {
+		return ct.TYPE_NONE, false
+	}
+	args := ct.object_type_args(&c.store, obj)
+	if len(args) == 0 {
+		return ct.TYPE_NONE, false
+	}
+	th := ct.store_header(&c.store, obj.target)
+	if th == nil || th.symbol == binder.SYMBOL_ID_NONE {
+		return ct.TYPE_NONE, false
+	}
+	if !c.globals_cached {
+		_ensure_globals_cached(c)
+	}
+	if c.global_iterable_sym != binder.SYMBOL_ID_NONE &&
+		(th.symbol == c.global_iterable_sym || binder.get_canonical_symbol(c.pb, th.symbol) == c.global_iterable_sym) {
+		return args[0], true
+	}
+	return ct.TYPE_NONE, false
 }
 
 @(private = "file", require_results)
@@ -5328,6 +5689,24 @@ _type_has_tuple_constituent :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 }
 
 @(private = "file", require_results)
+_object_has_unit_literal_prop :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	h := ct.store_header(&c.store, id)
+	if h == nil || h.kind != .Object || (.Members_Resolved not_in h.object_flags) {
+		return false
+	}
+	obj := ct.store_object(&c.store, id)
+	if obj == nil {
+		return false
+	}
+	for p in ct.object_props(&c.store, obj) {
+		if (.Optional not_in p.flags) && (ct.store_flags(&c.store, p.type_id) & ct.TYPE_FLAGS_UNIT) != {} {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _callable_has_literal_preferring_return :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -> bool {
 	if ct.store_kind(&c.store, pt) != .Object {
 		return false
@@ -5376,6 +5755,12 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -
 	if k == .Tuple || k == .Template_Literal || k == .String_Mapping {
 		return pt
 	}
+	if elem, _, is_arr := get_array_element_type(c, pt); is_arr && _type_has_tuple_constituent(c, elem) {
+		return pt
+	}
+	if iter_el, is_iter := _direct_iterable_type_arg(c, pt); is_iter && _type_has_tuple_constituent(c, iter_el) {
+		return pt
+	}
 	if k == .Type_Parameter {
 		if con := get_type_param_constraint(c, pt); con != ct.TYPE_NONE && _type_has_tuple_constituent(c, con) {
 			return con
@@ -5396,11 +5781,27 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -
 	}
 	if k == .Union {
 		if u := ct.store_union(&c.store, pt); u != nil {
+			has_discrim_obj := 0
 			for m in u.types {
 				mk := ct.store_kind(&c.store, m)
 				if mk == .Tuple || mk == .Template_Literal || (mk == .Object && _callable_has_literal_preferring_return(c, m, tparams)) {
 					return pt
 				}
+				if elem, _, is_arr := get_array_element_type(c, m); is_arr && _type_has_tuple_constituent(c, elem) {
+					return pt
+				}
+				if iter_el, is_iter := _direct_iterable_type_arg(c, m); is_iter && _type_has_tuple_constituent(c, iter_el) {
+					return pt
+				}
+				if mk == .Object && _object_has_unit_literal_prop(c, m) {
+					has_discrim_obj += 1
+				}
+			}
+			// Discriminated union parameter (e.g. `{ kind: 'a', data: T } | { kind: 'b', data: T[] }`):
+			// flow `pt` into Pass 1 so object literal discriminant properties keep literal types
+			// instead of widening to `string`!
+			if has_discrim_obj >= 2 {
+				return pt
 			}
 		}
 	}
@@ -5741,8 +6142,13 @@ _could_contain_type_vars_walk :: proc(
 			}
 			return false
 		}
-		if (.Class in h.object_flags) || (.Interface in h.object_flags) {
+		if (.Interface in h.object_flags) {
 			return len(ct.object_type_params(&c.store, obj)) > 0 || obj.outer_type_param_count > 0 || obj.mapper != ct.MAPPER_ID_NONE
+		}
+		if .Class in h.object_flags {
+			if !_is_local_class_object(c, h) {
+				return len(ct.object_type_params(&c.store, obj)) > 0 || obj.outer_type_param_count > 0 || obj.mapper != ct.MAPPER_ID_NONE
+			}
 		}
 		if .Members_Resolved not_in h.object_flags {
 			state.saw_unresolved = true
