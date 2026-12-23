@@ -2147,6 +2147,9 @@ _resolve_non_generic_mapped_alias :: proc(
 	}
 
 	if n.type_annotation != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation) {
+		if md_rec := ct.store_mapped(&c.store, mapped_id); md_rec != nil {
+			md_rec.is_recursive = true
+		}
 		if homomorphic_src != ct.TYPE_NONE && !direct_keyof {
 			_steady_type_map_put(&c.mapped_homomorphic_src, mapped_id, homomorphic_src)
 		}
@@ -2247,6 +2250,7 @@ _type_from_mapped_type :: proc(
 			template_type   = ct.TYPE_NONE,
 			readonly_mod    = ro_mod,
 			optional_mod    = opt_mod,
+			is_recursive    = true,
 		})
 		if homomorphic_src != ct.TYPE_NONE && !direct_keyof {
 			_steady_type_map_put(&c.mapped_homomorphic_src, mapped_id, homomorphic_src)
@@ -4234,6 +4238,7 @@ _instantiate_type_body :: proc(
 			mapper          = flat_mapper,
 			readonly_mod    = data.readonly_mod,
 			optional_mod    = data.optional_mod,
+			is_recursive    = data.is_recursive,
 		})
 		// For non-homomorphic mapped types (`Record<K, V>`) whose instantiated constraint is still
 		// an instantiable `Type_Parameter` or `Index` (`keyof T`), keep `new_id` deferred directly

@@ -425,7 +425,14 @@ _run_check_with_config :: proc(
 			}, allocator)
 			if werr == .None {
 				defer workspace.walk_result_destroy(&wres)
+				ws_tsconfigs, wt_err := make([dynamic]string, 0, 4, allocator)
+				defer if wt_err == .None {
+					delete(ws_tsconfigs)
+				}
 				for entry in wres.entries {
+					if wt_err == .None && _is_tsconfig_filename(entry.rel_path) {
+						_, _ = append(&ws_tsconfigs, entry.abs_path)
+					}
 					if entry.kind != .D_TS && !program.is_declaration_file_path(entry.abs_path) {
 						continue
 					}
@@ -435,6 +442,27 @@ _run_check_with_config :: proc(
 					if cloned, c_err := strings.clone(entry.abs_path, allocator); c_err == .None {
 						if _, a_err := append(&ws_ambient_files, cloned); a_err != .None {
 							delete(cloned, allocator)
+						}
+					}
+				}
+				if wt_err == .None && len(ws_tsconfigs) > 0 {
+					if !ts_arena_inited && arena.init(&ts_arena, arena.Arena_Options{
+						mode         = .Growing_VM,
+						reserve_size = 256 * mem.Kilobyte,
+					}) == nil {
+						ts_arena_inited = true
+					}
+					if ts_arena_inited {
+						type_defs := program.program_resolve_tsconfig_type_defs(&ts_arena, ws_tsconfigs[:], allocator)
+						for td in type_defs {
+							if _, dup := seen[td]; dup {
+								continue
+							}
+							if cloned, c_err := strings.clone(td, allocator); c_err == .None {
+								if _, a_err := append(&ws_ambient_files, cloned); a_err != .None {
+									delete(cloned, allocator)
+								}
+							}
 						}
 					}
 				}
@@ -588,7 +616,15 @@ _run_check_with_config :: proc(
 		}
 		defer delete(root_files)
 
+		ws_tsconfigs, wt_err := make([dynamic]string, 0, 4, allocator)
+		defer if wt_err == .None {
+			delete(ws_tsconfigs)
+		}
+
 		for entry in wres.entries {
+			if wt_err == .None && _is_tsconfig_filename(entry.rel_path) {
+				_, _ = append(&ws_tsconfigs, entry.abs_path)
+			}
 			if !_is_checkable_kind(cfg, entry.rel_path, entry.kind) {
 				continue
 			}
@@ -603,6 +639,25 @@ _run_check_with_config :: proc(
 				return .Ok
 			}
 			return _emit_zero_files_ok(io_ctx.stdout, json_mode)
+		}
+
+		ws_ts_arena: arena.Arena
+		ws_ts_arena_inited := false
+		defer if ws_ts_arena_inited {
+			arena.destroy(&ws_ts_arena)
+		}
+		if wt_err == .None && len(ws_tsconfigs) > 0 {
+			if arena.init(&ws_ts_arena, arena.Arena_Options{
+				mode         = .Growing_VM,
+				reserve_size = 256 * mem.Kilobyte,
+			}) == nil {
+				ws_ts_arena_inited = true
+				load_cfg.extra_ambient_paths = program.program_resolve_tsconfig_type_defs(
+					&ws_ts_arena,
+					ws_tsconfigs[:],
+					allocator,
+				)
+			}
 		}
 
 		load_cfg.options = tsconfig.default_compiler_options()
@@ -1387,4 +1442,16 @@ _run_multi_project_check :: proc(
 	}
 
 	return .Diag_Error if st.final_diags.error_count > 0 else .Ok
+}
+
+@(private = "file", require_results)
+_is_tsconfig_filename :: proc "contextless" (rel_path: string) -> bool {
+	if rel_path == "tsconfig.json" {
+		return true
+	}
+	suffix :: "/tsconfig.json"
+	if len(rel_path) >= len(suffix) && rel_path[len(rel_path) - len(suffix):] == suffix {
+		return true
+	}
+	return false
 }

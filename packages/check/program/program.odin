@@ -587,6 +587,80 @@ program_discover_ambient_dts_from_tsconfig :: proc(
 	return out
 }
 
+// Resolve explicit `compilerOptions.types` entries (e.g. `"vite/client"`, `"svelte"`, `"node"`)
+// from one or more workspace `tsconfig.json` files into concrete `.d.ts` file paths, so
+// workspace-walk mode (`check.tsconfig = ""`) in monorepos honors sub-project ambient types
+// without needing a root `tsconfig.json` or framework prelude pollution.
+@(require_results)
+program_resolve_tsconfig_type_defs :: proc(
+	a: ^arena.Arena,
+	tsconfig_paths: []string,
+	allocator: mem.Allocator = context.allocator,
+) -> []string {
+	if a == nil || len(tsconfig_paths) == 0 {
+		return nil
+	}
+
+	hits, h_err := make([dynamic]string, 0, 8, allocator)
+	if h_err != nil {
+		return nil
+	}
+	defer delete(hits)
+
+	seen, s_err := make(map[string]struct{}, 16, allocator)
+	if s_err != nil {
+		return nil
+	}
+	defer delete(seen)
+
+	fs := resolver.os_fs_hooks()
+	for ts_path in tsconfig_paths {
+		if len(ts_path) == 0 {
+			continue
+		}
+		ts_res := tsconfig.load_tsconfig(a, ts_path)
+		if !tsconfig.has_explicit_types(&ts_res.config.options) || len(ts_res.config.options.types) == 0 {
+			continue
+		}
+		cfg_dir := ts_res.config.config_dir
+		if len(cfg_dir) == 0 {
+			continue
+		}
+		resolve_opts := resolve_options_from_tsconfig(&ts_res.config.options, cfg_dir, nil, arena.allocator(a))
+		res: resolver.Resolver
+		resolver.resolver_init(&res, a, fs, resolve_opts)
+
+		types_anchor := _join_norm_arena(a, cfg_dir, "__tsconfig_types__.ts")
+		for tname in ts_res.config.options.types {
+			if len(tname) == 0 {
+				continue
+			}
+			rm := resolver.resolve_type_reference_directive(&res, tname, types_anchor)
+			if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+				target_path := _norm_owned(a, rm.resolved_path)
+				if _, dup := seen[target_path]; !dup {
+					seen[target_path] = {}
+					_, _ = append(&hits, target_path)
+				}
+			}
+		}
+		resolver.resolver_destroy(&res)
+	}
+
+	if len(hits) == 0 {
+		return nil
+	}
+	if len(hits) > 1 {
+		slice.sort(hits[:])
+	}
+	out, o_err := arena.alloc_slice(a, string, len(hits))
+	if o_err != nil {
+		return nil
+	}
+	copy(out, hits[:])
+	return out
+}
+
 // Discover all declaration files (`.d.ts`, `.d.mts`, `.d.cts`) under `base_dir` on disk,
 // skipping common non-project directories (`node_modules`, `.git`, `dist`, `build`, etc.).
 // Returned normalized paths are allocated in `a` and sorted deterministically.

@@ -175,7 +175,9 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 	if result == ct.TYPE_NONE {
 		result = ct.TYPE_ERROR
 	}
-	c.declared_types[sym_id] = result
+	if result != ct.TYPE_ERROR || c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+		c.declared_types[sym_id] = result
+	}
 
 	if is_type_alias && c.resolving_type_alias_depth == 0 {
 		if len(c.pending_deferred_types) > 0 {

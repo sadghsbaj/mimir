@@ -1494,9 +1494,10 @@ eval_mapped_type_or_defer :: proc(
 				}
 				return res
 			}
-			// Large / unmaterialized `.Object` homomorphic mapped type (`Partial<Big>`,
-			// `Readonly<Big>`, `Required<Big>`): keep lazy for O(1) single-key resolution!
-			if hh.kind == .Object && _should_defer_mapped_object(c, hs) {
+			// Large, unmaterialized, or self-recursive `.Object` homomorphic mapped type
+			// (`Partial<Big>`, `TypedChainableFunction<T, F, C>`, `DeepReadonly<T>`):
+			// keep lazy for O(1) single-key resolution instead of eager exponential expansion!
+			if hh.kind == .Object && (data.is_recursive || _should_defer_mapped_object(c, hs)) {
 				return mapped_id
 			}
 		}
@@ -1504,9 +1505,12 @@ eval_mapped_type_or_defer :: proc(
 	}
 
 	// Non-direct-keyof mapped types (`Pick<T, K>`, `Omit<T, K>`, `Record<K, V>`):
-	// keep lazy when constraint is instantiable OR has > LAZY_MAPPED_PROP_THRESHOLD keys!
+	// keep lazy when recursive, instantiable, OR has > LAZY_MAPPED_PROP_THRESHOLD keys!
 	con := data.constraint_type
 	if con == ct.TYPE_NONE {
+		return mapped_id
+	}
+	if data.is_recursive && data.name_type == ct.TYPE_NONE {
 		return mapped_id
 	}
 	if ct.store_kind(&c.store, con) == .Union {
@@ -2218,6 +2222,12 @@ eval_mapped_type :: proc(
 		return mapped_id
 	}
 	ct.store_object(&c.store, obj_id).decl = data.decl
+	// Pre-bind `resolved_object = obj_id` BEFORE instantiating property templates so
+	// self-recursive mapped types (e.g. `TypedChainableFunction<T, F, C>`, `DeepReadonly<T>`)
+	// resolve coinductively back to `obj_id` in O(1) instead of recursing to depth 100!
+	if md_pre := ct.store_mapped(&c.store, mapped_id); md_pre != nil {
+		md_pre.resolved_object = obj_id
+	}
 	mb_mark := member_builder_push(c)
 	defer member_builder_pop(c, mb_mark)
 
@@ -2245,6 +2255,9 @@ eval_mapped_type :: proc(
 		if data.name_type != ct.TYPE_NONE {
 			out_key = instantiate_type(c, data.name_type, key_mapper)
 			if _is_instantiable_type(c, out_key) {
+				if md_abort := ct.store_mapped(&c.store, mapped_id); md_abort != nil {
+					md_abort.resolved_object = ct.TYPE_NONE
+				}
 				return mapped_id
 			}
 			if out_key == ct.TYPE_NEVER {

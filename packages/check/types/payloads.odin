@@ -270,6 +270,7 @@ Mapped_Data :: struct {
 	resolved_object: Type_Id,
 	readonly_mod:    Mapped_Mod_Kind,
 	optional_mod:    Mapped_Mod_Kind,
+	is_recursive:    bool,
 }
 
 Template_Literal_Data :: struct {

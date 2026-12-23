@@ -423,3 +423,122 @@ test_handoff_prop_used_before_init_field_gate :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(res.diags.items), 1)
 	}
 }
+
+@(test)
+test_bug_0001_deep_eval_depth_does_not_poison_global_alias_cache :: proc(t: ^testing.T) {
+	// Bug #0001 regression: if a file with deeply nested types reaches `MAX_EVAL_DEPTH`
+	// while resolving a global type alias (like `Exclude` used by `Omit`) for the first time,
+	// that transient depth-limit `TYPE_ERROR` MUST NOT be permanently cached in
+	// `c.declared_types[Exclude]` to poison subsequent files checked in the same worker.
+	files := [2]program.Memory_File{
+		{
+			path = "/b0001/deep.d.ts",
+			content = `
+export type Wrap<T> = { v: T };
+// 70 layers of nested generic object types force eval_depth >= MAX_EVAL_DEPTH (64)
+// right when Exclude is resolved at the bottom under skipLibCheck = true!
+export type Deep64 =
+  Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<
+  Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<
+  Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<
+  Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<
+  Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<
+  Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<
+  Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<
+    Exclude<"a" | "b", "b">
+  >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>;
+export declare const deepVal: Deep64;
+`,
+		},
+		{
+			path = "/b0001/main.ts",
+			content = `
+import { deepVal } from "./deep";
+void deepVal;
+
+interface EnvOpts {
+  consumer?: "client" | "server";
+  build?: { minify?: boolean };
+}
+type DefaultEnv = Omit<EnvOpts, "consumer">;
+interface UserCfg extends DefaultEnv {
+  root?: string;
+}
+function defineCfg(c: UserCfg): UserCfg;
+function defineCfg(c: () => UserCfg): UserCfg;
+function defineCfg(c: UserCfg | (() => UserCfg)): UserCfg {
+  return typeof c === "function" ? c() : c;
+}
+export const cfg = defineCfg({ build: {} });
+export const ex: "a" = "a" as Exclude<"a" | "b", "b">;
+`,
+		},
+	}
+	roots := [2]string{"/b0001/deep.d.ts", "/b0001/main.ts"}
+	cfg := program.DEFAULT_LOAD_CONFIG
+	cfg.options.strict = true
+	cfg.options.strict_null_checks = true
+	cfg.options.skip_lib_check = true
+	res := check_memory_files(files[:], roots[:], cfg)
+	defer check_memory_result_destroy(&res)
+	_b13_expect_ok(t, &res)
+}
+
+@(test)
+test_bug_0001_self_recursive_mapped_alias_chainable_function :: proc(t: ^testing.T) {
+	// Bug #0001 real-world root cause (Vitest 5.1.2 TypedChainableFunction):
+	// A self-recursive mapped type `{ [x in keyof T]: TypedChainableFunction<T, F, C> }`
+	// over a small 6-key object must remain lazy / coinductive in O(1) instead of
+	// expanding 6^100 times and exhausting INSTANTIATION_COUNT_BUDGET (poisoning `Exclude`/`Omit`).
+	files := [2]program.Memory_File{
+		{
+			path = "/b0001_chain/vitest_mock.ts",
+			content = `
+type TypedChainableFunction<T, F extends (...args: any[]) => any, C = object> =
+  F & { [x in keyof T]: TypedChainableFunction<T, F, C> } & {
+    fn: (this: Record<keyof T, any>, ...args: Parameters<F>) => ReturnType<F>;
+  } & C;
+
+interface Modifiers {
+  concurrent: boolean;
+  sequential: boolean;
+  only: boolean;
+  skip: boolean;
+  todo: boolean;
+  fails: boolean;
+}
+declare const test: TypedChainableFunction<Modifiers, (name: string, fn: () => void) => void>;
+test("ok", () => {});
+test.only.skip.concurrent("chained", () => {});
+`,
+		},
+		{
+			path = "/b0001_chain/vite_mock.ts",
+			content = `
+interface EnvOpts {
+  consumer?: "client" | "server";
+  resolve?: { alias?: string };
+  build?: { minify?: boolean };
+}
+type DefaultEnv = Omit<EnvOpts, "consumer" | "resolve"> & { resolve?: { alias?: string } };
+interface UserCfg extends DefaultEnv {
+  root?: string;
+}
+function defineCfg(c: UserCfg): UserCfg;
+function defineCfg(c: () => UserCfg): UserCfg;
+function defineCfg(c: UserCfg | (() => UserCfg)): UserCfg {
+  return typeof c === "function" ? c() : c;
+}
+export const cfg = defineCfg({ build: {} });
+export const ex: "a" = "a" as Exclude<"a" | "b", "b">;
+`,
+		},
+	}
+	roots := [2]string{"/b0001_chain/vitest_mock.ts", "/b0001_chain/vite_mock.ts"}
+	cfg := program.DEFAULT_LOAD_CONFIG
+	cfg.options.strict = true
+	cfg.options.strict_null_checks = true
+	res := check_memory_files(files[:], roots[:], cfg)
+	defer check_memory_result_destroy(&res)
+	_b13_expect_ok(t, &res)
+}
