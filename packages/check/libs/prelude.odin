@@ -58,6 +58,15 @@ interface PropertyDescriptorMap {
 	[key: PropertyKey]: PropertyDescriptor;
 }
 
+interface TypedPropertyDescriptor<T> {
+	enumerable?: boolean;
+	configurable?: boolean;
+	writable?: boolean;
+	value?: T;
+	get?: () => T;
+	set?: (value: T) => void;
+}
+
 interface Object {
 	constructor: Function;
 	toString(): string;
@@ -75,19 +84,30 @@ interface ObjectConstructor {
 	readonly prototype: Object;
 	getPrototypeOf(o: any): any;
 	setPrototypeOf(o: any, proto: object | null): any;
+	getOwnPropertyDescriptor(o: any, p: PropertyKey): PropertyDescriptor | undefined;
+	getOwnPropertyNames(o: any): string[];
+	getOwnPropertySymbols(o: any): symbol[];
 	create(o: object | null, properties?: PropertyDescriptorMap & ThisType<any>): any;
 	defineProperty<T>(o: T, p: PropertyKey, attributes: PropertyDescriptor & ThisType<any>): T;
+	defineProperties<T>(o: T, properties: PropertyDescriptorMap & ThisType<any>): T;
+	seal<T>(o: T): T;
+	freeze<T extends Function>(f: T): T;
+	freeze<T extends { [idx: string]: U | null | undefined | object }, U extends string | bigint | number | boolean | symbol>(o: T): Readonly<T>;
+	freeze<T>(o: T): Readonly<T>;
+	preventExtensions<T>(o: T): T;
+	isSealed(o: any): boolean;
+	isFrozen(o: any): boolean;
+	isExtensible(o: any): boolean;
 	keys(o: object): string[];
 	values<T>(o: { [s: string]: T } | ArrayLike<T>): T[];
 	values(o: {}): any[];
 	entries<T>(o: { [s: string]: T } | ArrayLike<T>): [string, T][];
 	entries(o: {}): [string, any][];
 	fromEntries<T = any>(entries: Iterable<readonly [PropertyKey, T]>): { [k: string]: T };
+	fromEntries(entries: Iterable<readonly any[]>): any;
 	assign<T extends {}, U>(target: T, source: U): T & U;
 	assign<T extends {}, U, V>(target: T, source1: U, source2: V): T & U & V;
 	assign(target: object, ...sources: any[]): any;
-	freeze<T extends Function>(f: T): T;
-	freeze<T>(o: T): Readonly<T>;
 	is(value1: any, value2: any): boolean;
 	hasOwn(o: object, v: PropertyKey): boolean;
 }
@@ -152,13 +172,18 @@ interface String {
 	substring(start: number, end?: number): string;
 	split(splitter: string | RegExp, limit?: number): string[];
 	match(matcher: string | RegExp): RegExpMatchArray | null;
+	matchAll(regexp: RegExp): IterableIterator<RegExpExecArray>;
+	normalize(form?: "NFC" | "NFD" | "NFKC" | "NFKD" | (string & {})): string;
 	replace(searchValue: string | RegExp, replaceValue: string): string;
 	replace(searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string;
 	replaceAll(searchValue: string | RegExp, replaceValue: string): string;
 	replaceAll(searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string;
+	replaceAll(searchValue: string | RegExp, replaceValue: string | ((substring: string, ...args: any[]) => string)): string;
 	search(regexp: string | RegExp): number;
 	toLowerCase(): string;
 	toUpperCase(): string;
+	toLocaleLowerCase(locales?: string | string[]): string;
+	toLocaleUpperCase(locales?: string | string[]): string;
 	trim(): string;
 	trimStart(): string;
 	trimEnd(): string;
@@ -166,7 +191,7 @@ interface String {
 	padEnd(maxLength: number, fillString?: string): string;
 	repeat(count: number): string;
 	at(index: number): string | undefined;
-	localeCompare(that: string): number;
+	localeCompare(that: string, locales?: string | string[], options?: any): number;
 	[Symbol.iterator](): IterableIterator<string>;
 }
 
@@ -235,8 +260,16 @@ interface SymbolConstructor {
 	readonly iterator: unique symbol;
 	readonly asyncIterator: unique symbol;
 	readonly hasInstance: unique symbol;
+	readonly isConcatSpreadable: unique symbol;
+	readonly match: unique symbol;
+	readonly matchAll: unique symbol;
+	readonly replace: unique symbol;
+	readonly search: unique symbol;
+	readonly species: unique symbol;
+	readonly split: unique symbol;
 	readonly toPrimitive: unique symbol;
 	readonly toStringTag: unique symbol;
+	readonly unscopables: unique symbol;
 	readonly dispose: unique symbol;
 	readonly asyncDispose: unique symbol;
 }
@@ -276,6 +309,9 @@ interface RegExp {
 	readonly global: boolean;
 	readonly ignoreCase: boolean;
 	readonly multiline: boolean;
+	readonly dotAll: boolean;
+	readonly sticky: boolean;
+	readonly unicode: boolean;
 	readonly flags: string;
 	lastIndex: number;
 }
@@ -328,6 +364,7 @@ interface Error {
 	message: string;
 	stack?: string;
 	cause?: unknown;
+	toString(): string;
 }
 
 interface ErrorConstructor {
@@ -336,10 +373,76 @@ interface ErrorConstructor {
 	readonly prototype: Error;
 }
 declare var Error: ErrorConstructor;
-declare var TypeError: ErrorConstructor;
-declare var RangeError: ErrorConstructor;
-declare var SyntaxError: ErrorConstructor;
-declare var ReferenceError: ErrorConstructor;
+
+interface _SubErrorConstructor<T extends Error> extends ErrorConstructor {
+	new (message?: string, options?: ErrorOptions): T;
+	(message?: string, options?: ErrorOptions): T;
+	readonly prototype: T;
+}
+interface EvalError extends Error {}
+declare var EvalError: _SubErrorConstructor<EvalError>;
+interface RangeError extends Error {}
+declare var RangeError: _SubErrorConstructor<RangeError>;
+interface ReferenceError extends Error {}
+declare var ReferenceError: _SubErrorConstructor<ReferenceError>;
+interface SyntaxError extends Error {}
+declare var SyntaxError: _SubErrorConstructor<SyntaxError>;
+interface TypeError extends Error {}
+declare var TypeError: _SubErrorConstructor<TypeError>;
+interface URIError extends Error {}
+declare var URIError: _SubErrorConstructor<URIError>;
+
+interface AggregateError extends Error {
+	errors: any[];
+}
+declare var AggregateError: {
+	new (errors: Iterable<any>, message?: string, options?: ErrorOptions): AggregateError;
+	(errors: Iterable<any>, message?: string, options?: ErrorOptions): AggregateError;
+	readonly prototype: AggregateError;
+};
+
+// --- Proxy & Reflect ---
+
+interface ProxyHandler<T extends object> {
+	apply?(target: T, thisArg: any, argArray: any[]): any;
+	construct?(target: T, argArray: any[], newTarget: Function): object;
+	defineProperty?(target: T, property: string | symbol, attributes: PropertyDescriptor): boolean;
+	deleteProperty?(target: T, p: string | symbol): boolean;
+	get?(target: T, p: string | symbol, receiver: any): any;
+	getOwnPropertyDescriptor?(target: T, p: string | symbol): PropertyDescriptor | undefined;
+	getPrototypeOf?(target: T): object | null;
+	has?(target: T, p: string | symbol): boolean;
+	isExtensible?(target: T): boolean;
+	ownKeys?(target: T): ArrayLike<string | symbol>;
+	preventExtensions?(target: T): boolean;
+	set?(target: T, p: string | symbol, newValue: any, receiver: any): boolean;
+	setPrototypeOf?(target: T, v: object | null): boolean;
+}
+
+interface ProxyConstructor {
+	revocable<T extends object>(target: T, handler: ProxyHandler<T>): { proxy: T; revoke: () => void };
+	new <T extends object>(target: T, handler: ProxyHandler<T>): T;
+}
+declare var Proxy: ProxyConstructor;
+
+declare namespace Reflect {
+	function apply<T, A extends readonly any[], R>(target: (this: T, ...args: A) => R, thisArgument: T, argumentsList: Readonly<A>): R;
+	function apply(target: Function | ((...args: any[]) => any), thisArgument: any, argumentsList: ArrayLike<any>): any;
+	function construct<A extends readonly any[], R>(target: new (...args: A) => R, argumentsList: Readonly<A>, newTarget?: new (...args: any) => any): R;
+	function construct(target: Function | (new (...args: any[]) => any), argumentsList: ArrayLike<any>, newTarget?: Function | (new (...args: any[]) => any)): any;
+	function defineProperty(target: object, propertyKey: PropertyKey, attributes: PropertyDescriptor & ThisType<any>): boolean;
+	function deleteProperty(target: object, propertyKey: PropertyKey): boolean;
+	function get<T extends object, P extends PropertyKey>(target: T, propertyKey: P, receiver?: unknown): P extends keyof T ? T[P] : any;
+	function getOwnPropertyDescriptor<T extends object, P extends PropertyKey>(target: T, propertyKey: P): TypedPropertyDescriptor<P extends keyof T ? T[P] : any> | undefined;
+	function getPrototypeOf(target: object): object | null;
+	function has(target: object, propertyKey: PropertyKey): boolean;
+	function isExtensible(target: object): boolean;
+	function ownKeys(target: object): (string | symbol)[];
+	function preventExtensions(target: object): boolean;
+	function set<T extends object, P extends PropertyKey>(target: T, propertyKey: P, value: P extends keyof T ? T[P] : any, receiver?: any): boolean;
+	function set(target: object, propertyKey: PropertyKey, value: any, receiver?: any): boolean;
+	function setPrototypeOf(target: object, proto: object | null): boolean;
+}
 
 // --- Iterables, Arrays, Promises, Collections ---
 
@@ -371,11 +474,11 @@ interface Iterable<T> {
 	[Symbol.iterator](): Iterator<T>;
 }
 
-interface IterableIterator<T> extends Iterator<T> {
+interface IterableIterator<T> extends Iterator<T>, Iterable<T> {
 	[Symbol.iterator](): IterableIterator<T>;
 }
 
-interface Generator<T = unknown, TReturn = any, TNext = any> extends Iterator<T, TReturn, TNext> {
+interface Generator<T = unknown, TReturn = any, TNext = any> extends Iterator<T, TReturn, TNext>, Iterable<T> {
 	next(): IteratorResult<T, TReturn>;
 	next(value: TNext): IteratorResult<T, TReturn>;
 	return(value: TReturn): IteratorResult<T, TReturn>;
@@ -394,11 +497,11 @@ interface AsyncIterable<T> {
 	[Symbol.asyncIterator](): AsyncIterator<T>;
 }
 
-interface AsyncIterableIterator<T> extends AsyncIterator<T> {
+interface AsyncIterableIterator<T> extends AsyncIterator<T>, AsyncIterable<T> {
 	[Symbol.asyncIterator](): AsyncIterableIterator<T>;
 }
 
-interface AsyncGenerator<T = unknown, TReturn = any, TNext = any> extends AsyncIterator<T, TReturn, TNext> {
+interface AsyncGenerator<T = unknown, TReturn = any, TNext = any> extends AsyncIterator<T, TReturn, TNext>, AsyncIterable<T> {
 	next(): Promise<IteratorResult<T, TReturn>>;
 	next(value: TNext): Promise<IteratorResult<T, TReturn>>;
 	return(value: TReturn | PromiseLike<TReturn>): Promise<IteratorResult<T, TReturn>>;
@@ -430,6 +533,10 @@ type FlatArray<Arr, Depth extends number> =
 	Arr extends ReadonlyArray<infer InnerArr> ? FlatArray<InnerArr, [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20][Depth]> :
 	Arr;
 
+type _ArrCb<T, A, R> = (value: T, index: number, array: A) => R;
+type _ArrRed<T, A, R> = (previousValue: R, currentValue: T, currentIndex: number, array: A) => R;
+type _ForEachCb<V, K, P> = (value: V, key: K, parent: P) => void;
+
 interface ReadonlyArray<T> {
 	readonly length: number;
 	readonly [n: number]: T;
@@ -442,23 +549,23 @@ interface ReadonlyArray<T> {
 	lastIndexOf(searchElement: T, fromIndex?: number): number;
 	includes(searchElement: T, fromIndex?: number): boolean;
 	every<S extends T>(predicate: (value: T, index: number, array: readonly T[]) => value is S, thisArg?: any): this is readonly S[];
-	every(predicate: (value: T, index: number, array: readonly T[]) => unknown, thisArg?: any): boolean;
-	some(predicate: (value: T, index: number, array: readonly T[]) => unknown, thisArg?: any): boolean;
-	forEach(callbackfn: (value: T, index: number, array: readonly T[]) => void, thisArg?: any): void;
-	map<U>(callbackfn: (value: T, index: number, array: readonly T[]) => U, thisArg?: any): U[];
+	every(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): boolean;
+	some(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): boolean;
+	forEach(callbackfn: _ArrCb<T, readonly T[], void>, thisArg?: any): void;
+	map<U>(callbackfn: _ArrCb<T, readonly T[], U>, thisArg?: any): U[];
 	filter<S extends T>(predicate: (value: T, index: number, array: readonly T[]) => value is S, thisArg?: any): S[];
-	filter(predicate: (value: T, index: number, array: readonly T[]) => unknown, thisArg?: any): T[];
-	reduce(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T): T;
-	reduce(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T, initialValue: T): T;
-	reduce<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: readonly T[]) => U, initialValue: U): U;
-	reduceRight(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T): T;
-	reduceRight(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T, initialValue: T): T;
-	reduceRight<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: readonly T[]) => U, initialValue: U): U;
+	filter(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): T[];
+	reduce(callbackfn: _ArrRed<T, readonly T[], T>): T;
+	reduce(callbackfn: _ArrRed<T, readonly T[], T>, initialValue: T): T;
+	reduce<U>(callbackfn: _ArrRed<T, readonly T[], U>, initialValue: U): U;
+	reduceRight(callbackfn: _ArrRed<T, readonly T[], T>): T;
+	reduceRight(callbackfn: _ArrRed<T, readonly T[], T>, initialValue: T): T;
+	reduceRight<U>(callbackfn: _ArrRed<T, readonly T[], U>, initialValue: U): U;
 	find<S extends T>(predicate: (value: T, index: number, obj: readonly T[]) => value is S, thisArg?: any): S | undefined;
-	find(predicate: (value: T, index: number, obj: readonly T[]) => unknown, thisArg?: any): T | undefined;
-	findIndex(predicate: (value: T, index: number, obj: readonly T[]) => unknown, thisArg?: any): number;
+	find(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): T | undefined;
+	findIndex(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): number;
 	flat<D extends number = 1>(depth?: D): FlatArray<T, D>[];
-	flatMap<U>(callback: (value: T, index: number, array: readonly T[]) => U | readonly U[], thisArg?: any): U[];
+	flatMap<U>(callback: _ArrCb<T, readonly T[], U | readonly U[]>, thisArg?: any): U[];
 	at(index: number): T | undefined;
 	entries(): IterableIterator<[number, T]>;
 	keys(): IterableIterator<number>;
@@ -486,23 +593,23 @@ interface Array<T> {
 	lastIndexOf(searchElement: T, fromIndex?: number): number;
 	includes(searchElement: T, fromIndex?: number): boolean;
 	every<S extends T>(predicate: (value: T, index: number, array: T[]) => value is S, thisArg?: any): this is S[];
-	every(predicate: (value: T, index: number, array: T[]) => unknown, thisArg?: any): boolean;
-	some(predicate: (value: T, index: number, array: T[]) => unknown, thisArg?: any): boolean;
-	forEach(callbackfn: (value: T, index: number, array: T[]) => void, thisArg?: any): void;
-	map<U>(callbackfn: (value: T, index: number, array: T[]) => U, thisArg?: any): U[];
+	every(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): boolean;
+	some(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): boolean;
+	forEach(callbackfn: _ArrCb<T, T[], void>, thisArg?: any): void;
+	map<U>(callbackfn: _ArrCb<T, T[], U>, thisArg?: any): U[];
 	filter<S extends T>(predicate: (value: T, index: number, array: T[]) => value is S, thisArg?: any): S[];
-	filter(predicate: (value: T, index: number, array: T[]) => unknown, thisArg?: any): T[];
-	reduce(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T): T;
-	reduce(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T, initialValue: T): T;
-	reduce<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U, initialValue: U): U;
-	reduceRight(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T): T;
-	reduceRight(callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T, initialValue: T): T;
-	reduceRight<U>(callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U, initialValue: U): U;
+	filter(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): T[];
+	reduce(callbackfn: _ArrRed<T, T[], T>): T;
+	reduce(callbackfn: _ArrRed<T, T[], T>, initialValue: T): T;
+	reduce<U>(callbackfn: _ArrRed<T, T[], U>, initialValue: U): U;
+	reduceRight(callbackfn: _ArrRed<T, T[], T>): T;
+	reduceRight(callbackfn: _ArrRed<T, T[], T>, initialValue: T): T;
+	reduceRight<U>(callbackfn: _ArrRed<T, T[], U>, initialValue: U): U;
 	find<S extends T>(predicate: (value: T, index: number, obj: T[]) => value is S, thisArg?: any): S | undefined;
-	find(predicate: (value: T, index: number, obj: T[]) => unknown, thisArg?: any): T | undefined;
-	findIndex(predicate: (value: T, index: number, obj: T[]) => unknown, thisArg?: any): number;
+	find(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): T | undefined;
+	findIndex(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): number;
 	flat<D extends number = 1>(depth?: D): FlatArray<T, D>[];
-	flatMap<U>(callback: (value: T, index: number, array: T[]) => U | readonly U[], thisArg?: any): U[];
+	flatMap<U>(callback: _ArrCb<T, T[], U | readonly U[]>, thisArg?: any): U[];
 	fill(value: T, start?: number, end?: number): this;
 	at(index: number): T | undefined;
 	entries(): IterableIterator<[number, T]>;
@@ -571,8 +678,8 @@ interface PromiseConstructor {
 }
 declare var Promise: PromiseConstructor;
 
-interface ReadonlyMap<K, V> {
-	forEach(callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: any): void;
+interface ReadonlyMap<K, V> extends Iterable<[K, V]> {
+	forEach(callbackfn: _ForEachCb<V, K, ReadonlyMap<K, V>>, thisArg?: any): void;
 	get(key: K): V | undefined;
 	has(key: K): boolean;
 	readonly size: number;
@@ -582,10 +689,10 @@ interface ReadonlyMap<K, V> {
 	[Symbol.iterator](): IterableIterator<[K, V]>;
 }
 
-interface Map<K, V> {
+interface Map<K, V> extends Iterable<[K, V]> {
 	clear(): void;
 	delete(key: K): boolean;
-	forEach(callbackfn: (value: V, key: K, map: Map<K, V>) => void, thisArg?: any): void;
+	forEach(callbackfn: _ForEachCb<V, K, Map<K, V>>, thisArg?: any): void;
 	get(key: K): V | undefined;
 	has(key: K): boolean;
 	set(key: K, value: V): this;
@@ -604,8 +711,8 @@ interface MapConstructor {
 }
 declare var Map: MapConstructor;
 
-interface ReadonlySet<T> {
-	forEach(callbackfn: (value: T, value2: T, set: ReadonlySet<T>) => void, thisArg?: any): void;
+interface ReadonlySet<T> extends Iterable<T> {
+	forEach(callbackfn: _ForEachCb<T, T, ReadonlySet<T>>, thisArg?: any): void;
 	has(value: T): boolean;
 	readonly size: number;
 	entries(): IterableIterator<[T, T]>;
@@ -614,11 +721,11 @@ interface ReadonlySet<T> {
 	[Symbol.iterator](): IterableIterator<T>;
 }
 
-interface Set<T> {
+interface Set<T> extends Iterable<T> {
 	add(value: T): this;
 	clear(): void;
 	delete(value: T): boolean;
-	forEach(callbackfn: (value: T, value2: T, set: Set<T>) => void, thisArg?: any): void;
+	forEach(callbackfn: _ForEachCb<T, T, Set<T>>, thisArg?: any): void;
 	has(value: T): boolean;
 	readonly size: number;
 	entries(): IterableIterator<[T, T]>;
@@ -657,6 +764,157 @@ interface WeakSetConstructor {
 	readonly prototype: WeakSet<WeakKey>;
 }
 declare var WeakSet: WeakSetConstructor;
+
+// --- Binary & TypedArray Types (ES2022 / TS 5.7+) ---
+
+interface ArrayBuffer {
+	readonly byteLength: number;
+	slice(begin?: number, end?: number): ArrayBuffer;
+	readonly [Symbol.toStringTag]: "ArrayBuffer";
+}
+interface ArrayBufferConstructor {
+	readonly prototype: ArrayBuffer;
+	new (byteLength: number): ArrayBuffer;
+	isView(arg: any): arg is ArrayBufferView;
+}
+declare var ArrayBuffer: ArrayBufferConstructor;
+
+interface SharedArrayBuffer {
+	readonly byteLength: number;
+	slice(begin?: number, end?: number): SharedArrayBuffer;
+	readonly [Symbol.toStringTag]: "SharedArrayBuffer";
+}
+declare var SharedArrayBuffer: {
+	readonly prototype: SharedArrayBuffer;
+	new (byteLength?: number): SharedArrayBuffer;
+};
+
+type ArrayBufferLike = ArrayBuffer | SharedArrayBuffer;
+
+interface ArrayBufferView<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> {
+	readonly buffer: TArrayBuffer;
+	readonly byteLength: number;
+	readonly byteOffset: number;
+}
+
+interface DataView<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends ArrayBufferView<TArrayBuffer> {
+	getFloat32(byteOffset: number, littleEndian?: boolean): number;
+	getFloat64(byteOffset: number, littleEndian?: boolean): number;
+	getInt8(byteOffset: number): number;
+	getInt16(byteOffset: number, littleEndian?: boolean): number;
+	getInt32(byteOffset: number, littleEndian?: boolean): number;
+	getUint8(byteOffset: number): number;
+	getUint16(byteOffset: number, littleEndian?: boolean): number;
+	getUint32(byteOffset: number, littleEndian?: boolean): number;
+	getBigInt64(byteOffset: number, littleEndian?: boolean): bigint;
+	getBigUint64(byteOffset: number, littleEndian?: boolean): bigint;
+	setFloat32(byteOffset: number, value: number, littleEndian?: boolean): void;
+	setFloat64(byteOffset: number, value: number, littleEndian?: boolean): void;
+	setInt8(byteOffset: number, value: number): void;
+	setInt16(byteOffset: number, value: number, littleEndian?: boolean): void;
+	setInt32(byteOffset: number, value: number, littleEndian?: boolean): void;
+	setUint8(byteOffset: number, value: number): void;
+	setUint16(byteOffset: number, value: number, littleEndian?: boolean): void;
+	setUint32(byteOffset: number, value: number, littleEndian?: boolean): void;
+	setBigInt64(byteOffset: number, value: bigint, littleEndian?: boolean): void;
+	setBigUint64(byteOffset: number, value: bigint, littleEndian?: boolean): void;
+}
+declare var DataView: {
+	readonly prototype: DataView<ArrayBufferLike>;
+	new <TArrayBuffer extends ArrayBufferLike = ArrayBuffer>(buffer: TArrayBuffer, byteOffset?: number, byteLength?: number): DataView<TArrayBuffer>;
+};
+
+interface _TypedArray<TSelf, TElem, TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends ArrayBufferView<TArrayBuffer>, Iterable<TElem> {
+	readonly BYTES_PER_ELEMENT: number;
+	readonly length: number;
+	[index: number]: TElem;
+	at(index: number): TElem | undefined;
+	copyWithin(target: number, start: number, end?: number): this;
+	every(predicate: _ArrCb<TElem, this, unknown>, thisArg?: any): boolean;
+	fill(value: TElem, start?: number, end?: number): this;
+	filter(predicate: _ArrCb<TElem, this, any>, thisArg?: any): TSelf;
+	find(predicate: _ArrCb<TElem, this, boolean>, thisArg?: any): TElem | undefined;
+	findIndex(predicate: _ArrCb<TElem, this, boolean>, thisArg?: any): number;
+	forEach(callbackfn: _ArrCb<TElem, this, void>, thisArg?: any): void;
+	includes(searchElement: TElem, fromIndex?: number): boolean;
+	indexOf(searchElement: TElem, fromIndex?: number): number;
+	join(separator?: string): string;
+	lastIndexOf(searchElement: TElem, fromIndex?: number): number;
+	map(callbackfn: _ArrCb<TElem, this, TElem>, thisArg?: any): TSelf;
+	reduce(callbackfn: _ArrRed<TElem, this, TElem>, initialValue?: TElem): TElem;
+	reduce<U>(callbackfn: _ArrRed<TElem, this, U>, initialValue: U): U;
+	reduceRight(callbackfn: _ArrRed<TElem, this, TElem>, initialValue?: TElem): TElem;
+	reduceRight<U>(callbackfn: _ArrRed<TElem, this, U>, initialValue: U): U;
+	reverse(): this;
+	set(array: ArrayLike<TElem>, offset?: number): void;
+	slice(start?: number, end?: number): TSelf;
+	subarray(begin?: number, end?: number): this;
+	some(predicate: _ArrCb<TElem, this, unknown>, thisArg?: any): boolean;
+	sort(compareFn?: (a: TElem, b: TElem) => number | bigint): this;
+	toString(): string;
+	entries(): IterableIterator<[number, TElem]>;
+	keys(): IterableIterator<number>;
+	values(): IterableIterator<TElem>;
+	[Symbol.iterator](): IterableIterator<TElem>;
+}
+
+interface _TypedArrayCtor<TInst, TElem = number> {
+	readonly prototype: TInst;
+	readonly BYTES_PER_ELEMENT: number;
+	new (length?: number): TInst;
+	new (array: ArrayLike<TElem> | Iterable<TElem>): TInst;
+	new (buffer: ArrayBufferLike, byteOffset?: number, length?: number): TInst;
+	of(...items: TElem[]): TInst;
+	from(arrayLike: ArrayLike<TElem> | Iterable<TElem>): TInst;
+	from<T>(arrayLike: ArrayLike<T> | Iterable<T>, mapfn: (v: T, k: number) => TElem, thisArg?: any): TInst;
+}
+
+interface Uint8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint8Array<ArrayBuffer>, number, TArrayBuffer> {}
+interface Uint8ArrayConstructor extends _TypedArrayCtor<Uint8Array<ArrayBuffer>> {
+	new <TArrayBuffer extends ArrayBufferLike = ArrayBuffer>(buffer: TArrayBuffer, byteOffset?: number, length?: number): Uint8Array<TArrayBuffer>;
+}
+declare var Uint8Array: Uint8ArrayConstructor;
+
+interface Int8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Int8Array<ArrayBuffer>, number, TArrayBuffer> {}
+declare var Int8Array: _TypedArrayCtor<Int8Array<ArrayBuffer>>;
+interface Uint8ClampedArray<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint8ClampedArray<ArrayBuffer>, number, TArrayBuffer> {}
+declare var Uint8ClampedArray: _TypedArrayCtor<Uint8ClampedArray<ArrayBuffer>>;
+interface Int16Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Int16Array<ArrayBuffer>, number, TArrayBuffer> {}
+declare var Int16Array: _TypedArrayCtor<Int16Array<ArrayBuffer>>;
+interface Uint16Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint16Array<ArrayBuffer>, number, TArrayBuffer> {}
+declare var Uint16Array: _TypedArrayCtor<Uint16Array<ArrayBuffer>>;
+interface Int32Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Int32Array<ArrayBuffer>, number, TArrayBuffer> {}
+declare var Int32Array: _TypedArrayCtor<Int32Array<ArrayBuffer>>;
+interface Uint32Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint32Array<ArrayBuffer>, number, TArrayBuffer> {}
+declare var Uint32Array: _TypedArrayCtor<Uint32Array<ArrayBuffer>>;
+interface Float32Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Float32Array<ArrayBuffer>, number, TArrayBuffer> {}
+declare var Float32Array: _TypedArrayCtor<Float32Array<ArrayBuffer>>;
+interface Float64Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Float64Array<ArrayBuffer>, number, TArrayBuffer> {}
+declare var Float64Array: _TypedArrayCtor<Float64Array<ArrayBuffer>>;
+interface BigInt64Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<BigInt64Array<ArrayBuffer>, bigint, TArrayBuffer> {}
+declare var BigInt64Array: _TypedArrayCtor<BigInt64Array<ArrayBuffer>, bigint>;
+interface BigUint64Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<BigUint64Array<ArrayBuffer>, bigint, TArrayBuffer> {}
+declare var BigUint64Array: _TypedArrayCtor<BigUint64Array<ArrayBuffer>, bigint>;
+
+type BufferSource = ArrayBufferView | ArrayBuffer;
+
+interface TextEncoder {
+	readonly encoding: string;
+	encode(input?: string): Uint8Array<ArrayBuffer>;
+	encodeInto(source: string, destination: Uint8Array<ArrayBufferLike>): { read: number; written: number };
+}
+declare var TextEncoder: _Ctor<TextEncoder>;
+
+interface TextDecoder {
+	readonly encoding: string;
+	readonly fatal: boolean;
+	readonly ignoreBOM: boolean;
+	decode(input?: BufferSource | SharedArrayBuffer, options?: { stream?: boolean }): string;
+}
+declare var TextDecoder: {
+	prototype: TextDecoder;
+	new (label?: string, options?: { fatal?: boolean; ignoreBOM?: boolean }): TextDecoder;
+};
 
 // --- Global Built-ins & Minimal DOM ---
 
@@ -717,42 +975,136 @@ declare function clearTimeout(id?: number): void;
 declare function setInterval(handler: (...args: any[]) => void, timeout?: number, ...args: any[]): number;
 declare function clearInterval(id?: number): void;
 declare function queueMicrotask(callback: () => void): void;
-declare function structuredClone<T>(value: T): T;
+declare function structuredClone<T>(value: T, options?: { transfer?: any[] }): T;
 
-interface Headers {
+// --- Web Streams, Fetch, Files, URL, Crypto, Performance ---
+
+type _PipeOpts = { preventAbort?: boolean; preventCancel?: boolean; preventClose?: boolean; signal?: AbortSignal };
+type _Strat<T = any> = { highWaterMark?: number; size?(chunk: T): number };
+
+interface ReadableStreamDefaultReader<R = any> {
+	readonly closed: Promise<undefined>;
+	cancel(reason?: any): Promise<void>;
+	read(): Promise<{ done: false; value: R } | { done: true; value?: R }>;
+	releaseLock(): void;
+}
+interface ReadableStreamDefaultController<R = any> {
+	readonly desiredSize: number | null;
+	close(): void;
+	enqueue(chunk?: R): void;
+	error(e?: any): void;
+}
+interface ReadableStream<R = any> extends AsyncIterable<R> {
+	readonly locked: boolean;
+	cancel(reason?: any): Promise<void>;
+	getReader(options?: { mode?: "byob" }): ReadableStreamDefaultReader<R>;
+	pipeThrough<T>(transform: { readable: ReadableStream<T>; writable: WritableStream<R> }, options?: _PipeOpts): ReadableStream<T>;
+	pipeTo(destination: WritableStream<R>, options?: _PipeOpts): Promise<void>;
+	tee(): [ReadableStream<R>, ReadableStream<R>];
+	values(options?: { preventCancel?: boolean }): AsyncIterableIterator<R>;
+	[Symbol.asyncIterator](): AsyncIterableIterator<R>;
+}
+declare var ReadableStream: {
+	prototype: ReadableStream;
+	new <R = any>(underlyingSource?: { start?(c: ReadableStreamDefaultController<R>): any; pull?(c: ReadableStreamDefaultController<R>): any; cancel?(r?: any): any; type?: "bytes" }, strategy?: _Strat<R>): ReadableStream<R>;
+};
+
+interface WritableStreamDefaultWriter<W = any> {
+	readonly closed: Promise<void>;
+	readonly desiredSize: number | null;
+	readonly ready: Promise<void>;
+	abort(reason?: any): Promise<void>;
+	close(): Promise<void>;
+	releaseLock(): void;
+	write(chunk?: W): Promise<void>;
+}
+interface WritableStream<W = any> {
+	readonly locked: boolean;
+	abort(reason?: any): Promise<void>;
+	close(): Promise<void>;
+	getWriter(): WritableStreamDefaultWriter<W>;
+}
+declare var WritableStream: {
+	prototype: WritableStream;
+	new <W = any>(underlyingSink?: { abort?(r?: any): any; close?(): any; start?(c: any): any; write?(chunk: W, c: any): any }, strategy?: _Strat<W>): WritableStream<W>;
+};
+
+interface TransformStreamDefaultController<O = any> {
+	readonly desiredSize: number | null;
+	enqueue(chunk?: O): void;
+	error(reason?: any): void;
+	terminate(): void;
+}
+interface TransformStream<I = any, O = any> {
+	readonly readable: ReadableStream<O>;
+	readonly writable: WritableStream<I>;
+}
+declare var TransformStream: {
+	prototype: TransformStream;
+	new <I = any, O = any>(transformer?: { flush?(c: TransformStreamDefaultController<O>): any; start?(c: TransformStreamDefaultController<O>): any; transform?(chunk: I, c: TransformStreamDefaultController<O>): any }, ws?: _Strat<I>, rs?: _Strat<O>): TransformStream<I, O>;
+};
+
+type HeadersInit = [string, string][] | string[][] | Record<string, string> | Headers;
+type BodyInit = ReadableStream | Blob | BufferSource | FormData | URLSearchParams | string;
+type ReferrerPolicy = "" | "no-referrer" | "no-referrer-when-downgrade" | "origin" | "origin-when-cross-origin" | "same-origin" | "strict-origin" | "strict-origin-when-cross-origin" | "unsafe-url";
+type RequestCache = "default" | "force-cache" | "no-cache" | "no-store" | "only-if-cached" | "reload";
+type RequestCredentials = "include" | "omit" | "same-origin";
+type RequestMode = "cors" | "navigate" | "no-cors" | "same-origin";
+type RequestRedirect = "error" | "follow" | "manual";
+type ResponseType = "basic" | "cors" | "default" | "error" | "opaque" | "opaqueredirect";
+
+interface Headers extends Iterable<[string, string]> {
 	append(name: string, value: string): void;
 	delete(name: string): void;
 	get(name: string): string | null;
+	getSetCookie(): string[];
 	has(name: string): boolean;
 	set(name: string, value: string): void;
-	forEach(callbackfn: (value: string, key: string, parent: Headers) => void, thisArg?: any): void;
+	forEach(callbackfn: _ForEachCb<string, string, Headers>, thisArg?: any): void;
+	entries(): IterableIterator<[string, string]>;
+	keys(): IterableIterator<string>;
+	values(): IterableIterator<string>;
+	[Symbol.iterator](): IterableIterator<[string, string]>;
 }
 declare var Headers: {
 	prototype: Headers;
-	new (init?: Headers | string[][] | Record<string, string>): Headers;
+	new (init?: HeadersInit): Headers;
 };
 
 interface Blob {
 	readonly size: number;
 	readonly type: string;
-	text(): Promise<string>;
+	arrayBuffer(): Promise<ArrayBuffer>;
+	bytes(): Promise<Uint8Array<ArrayBuffer>>;
 	slice(start?: number, end?: number, contentType?: string): Blob;
+	stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
+	text(): Promise<string>;
 }
 declare var Blob: {
 	prototype: Blob;
-	new (blobParts?: (string | Blob)[], options?: { type?: string }): Blob;
+	new (blobParts?: (BufferSource | Blob | string)[], options?: { endings?: "native" | "transparent"; type?: string }): Blob;
 };
 
-type FormDataEntryValue = string | Blob;
+interface File extends Blob {
+	readonly lastModified: number;
+	readonly name: string;
+	readonly webkitRelativePath: string;
+}
+declare var File: {
+	prototype: File;
+	new (fileBits: (BufferSource | Blob | string)[], fileName: string, options?: { endings?: "native" | "transparent"; type?: string; lastModified?: number }): File;
+};
 
-interface FormData {
+type FormDataEntryValue = File | string;
+
+interface FormData extends Iterable<[string, FormDataEntryValue]> {
 	append(name: string, value: string | Blob, fileName?: string): void;
 	delete(name: string): void;
 	get(name: string): FormDataEntryValue | null;
 	getAll(name: string): FormDataEntryValue[];
 	has(name: string): boolean;
 	set(name: string, value: string | Blob, fileName?: string): void;
-	forEach(callbackfn: (value: FormDataEntryValue, key: string, parent: FormData) => void, thisArg?: any): void;
+	forEach(callbackfn: _ForEachCb<FormDataEntryValue, string, FormData>, thisArg?: any): void;
 	entries(): IterableIterator<[string, FormDataEntryValue]>;
 	keys(): IterableIterator<string>;
 	values(): IterableIterator<FormDataEntryValue>;
@@ -764,12 +1116,19 @@ declare var FormData: {
 };
 
 interface RequestInit {
+	body?: BodyInit | null;
+	cache?: RequestCache;
+	credentials?: RequestCredentials;
+	headers?: HeadersInit;
+	integrity?: string;
+	keepalive?: boolean;
 	method?: string;
-	headers?: Headers | string[][] | Record<string, string>;
-	body?: string | FormData | Blob | URLSearchParams | null;
-	mode?: string;
-	credentials?: string;
+	mode?: RequestMode;
+	redirect?: RequestRedirect;
+	referrer?: string;
+	referrerPolicy?: ReferrerPolicy;
 	signal?: AbortSignal | null;
+	window?: null;
 }
 
 interface AbortSignal extends EventTarget {
@@ -782,6 +1141,7 @@ declare var AbortSignal: {
 	prototype: AbortSignal;
 	new (): AbortSignal;
 	abort(reason?: any): AbortSignal;
+	any(signals: AbortSignal[]): AbortSignal;
 	timeout(milliseconds: number): AbortSignal;
 };
 
@@ -789,18 +1149,32 @@ interface AbortController {
 	readonly signal: AbortSignal;
 	abort(reason?: any): void;
 }
-declare var AbortController: {
-	prototype: AbortController;
-	new (): AbortController;
-};
+declare var AbortController: _Ctor<AbortController>;
 
-interface Request {
-	readonly method: string;
-	readonly url: string;
-	readonly headers: Headers;
-	readonly signal: AbortSignal;
+interface Body {
+	readonly body: ReadableStream<Uint8Array<ArrayBuffer>> | null;
+	readonly bodyUsed: boolean;
+	arrayBuffer(): Promise<ArrayBuffer>;
+	blob(): Promise<Blob>;
+	bytes(): Promise<Uint8Array<ArrayBuffer>>;
+	formData(): Promise<FormData>;
 	json(): Promise<any>;
 	text(): Promise<string>;
+}
+
+interface Request extends Body {
+	readonly cache: RequestCache;
+	readonly credentials: RequestCredentials;
+	readonly headers: Headers;
+	readonly integrity: string;
+	readonly keepalive: boolean;
+	readonly method: string;
+	readonly mode: RequestMode;
+	readonly redirect: RequestRedirect;
+	readonly referrer: string;
+	readonly referrerPolicy: ReferrerPolicy;
+	readonly signal: AbortSignal;
+	readonly url: string;
 	clone(): Request;
 }
 declare var Request: {
@@ -809,38 +1183,45 @@ declare var Request: {
 };
 
 interface ResponseInit {
+	headers?: HeadersInit;
 	status?: number;
 	statusText?: string;
-	headers?: Headers | string[][] | Record<string, string>;
 }
 
-interface Response {
+interface Response extends Body {
 	readonly headers: Headers;
 	readonly ok: boolean;
 	readonly redirected: boolean;
 	readonly status: number;
 	readonly statusText: string;
+	readonly type: ResponseType;
 	readonly url: string;
-	json(): Promise<any>;
-	text(): Promise<string>;
 	clone(): Response;
 }
 declare var Response: {
 	prototype: Response;
-	new (body?: string | null, init?: ResponseInit): Response;
+	new (body?: BodyInit | null, init?: ResponseInit): Response;
+	error(): Response;
 	json(data: any, init?: ResponseInit): Response;
+	redirect(url: string | URL, status?: number): Response;
 };
 
 declare function fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;
 
-interface URLSearchParams {
+interface URLSearchParams extends Iterable<[string, string]> {
+	readonly size: number;
 	append(name: string, value: string): void;
 	delete(name: string, value?: string): void;
 	get(name: string): string | null;
 	getAll(name: string): string[];
 	has(name: string, value?: string): boolean;
 	set(name: string, value: string): void;
+	sort(): void;
 	toString(): string;
+	forEach(callbackfn: _ForEachCb<string, string, URLSearchParams>, thisArg?: any): void;
+	entries(): IterableIterator<[string, string]>;
+	keys(): IterableIterator<string>;
+	values(): IterableIterator<string>;
 	[Symbol.iterator](): IterableIterator<[string, string]>;
 }
 declare var URLSearchParams: {
@@ -854,18 +1235,73 @@ interface URL {
 	hostname: string;
 	href: string;
 	readonly origin: string;
+	password: string;
 	pathname: string;
 	port: string;
 	protocol: string;
 	search: string;
 	readonly searchParams: URLSearchParams;
+	username: string;
 	toString(): string;
 	toJSON(): string;
 }
 declare var URL: {
 	prototype: URL;
 	new (url: string | URL, base?: string | URL): URL;
+	canParse(url: string | URL, base?: string | URL): boolean;
+	createObjectURL(obj: Blob): string;
+	parse(url: string | URL, base?: string | URL): URL | null;
+	revokeObjectURL(url: string): void;
 };
+
+type _Alg = string | Record<string, any>;
+interface CryptoKey {
+	readonly algorithm: Record<string, any>;
+	readonly extractable: boolean;
+	readonly type: "private" | "public" | "secret";
+	readonly usages: string[];
+}
+interface SubtleCrypto {
+	decrypt(algorithm: _Alg, key: CryptoKey, data: BufferSource): Promise<ArrayBuffer>;
+	deriveBits(algorithm: _Alg, baseKey: CryptoKey, length?: number | null): Promise<ArrayBuffer>;
+	deriveKey(algorithm: _Alg, baseKey: CryptoKey, derivedKeyType: _Alg, extractable: boolean, keyUsages: readonly string[]): Promise<CryptoKey>;
+	digest(algorithm: _Alg, data: BufferSource): Promise<ArrayBuffer>;
+	encrypt(algorithm: _Alg, key: CryptoKey, data: BufferSource): Promise<ArrayBuffer>;
+	exportKey(format: "jwk", key: CryptoKey): Promise<Record<string, any>>;
+	exportKey(format: string, key: CryptoKey): Promise<ArrayBuffer>;
+	generateKey(algorithm: _Alg, extractable: boolean, keyUsages: readonly string[]): Promise<{ privateKey: CryptoKey; publicKey: CryptoKey } | CryptoKey>;
+	importKey(format: "jwk", keyData: Record<string, any>, algorithm: _Alg, extractable: boolean, keyUsages: readonly string[]): Promise<CryptoKey>;
+	importKey(format: string, keyData: BufferSource, algorithm: _Alg, extractable: boolean, keyUsages: readonly string[]): Promise<CryptoKey>;
+	sign(algorithm: _Alg, key: CryptoKey, data: BufferSource): Promise<ArrayBuffer>;
+	unwrapKey(format: string, wrappedKey: BufferSource, unwrappingKey: CryptoKey, unwrapAlgorithm: _Alg, unwrappedKeyAlgorithm: _Alg, extractable: boolean, keyUsages: readonly string[]): Promise<CryptoKey>;
+	verify(algorithm: _Alg, key: CryptoKey, signature: BufferSource, data: BufferSource): Promise<boolean>;
+	wrapKey(format: string, key: CryptoKey, wrappingKey: CryptoKey, wrapAlgorithm: _Alg): Promise<ArrayBuffer>;
+}
+interface Crypto {
+	readonly subtle: SubtleCrypto;
+	getRandomValues<T extends ArrayBufferView>(array: T): T;
+	randomUUID(): ` + "`${string}-${string}-${string}-${string}-${string}`" + `;
+}
+declare var Crypto: _Ctor<Crypto>;
+declare var crypto: Crypto;
+
+interface Performance extends EventTarget {
+	readonly timeOrigin: number;
+	now(): number;
+	mark(name: string, options?: any): any;
+	measure(name: string, start?: any, end?: string): any;
+	clearMarks(name?: string): void;
+	clearMeasures(name?: string): void;
+	getEntries(): any[];
+	getEntriesByName(name: string, type?: string): any[];
+	getEntriesByType(type: string): any[];
+	toJSON(): any;
+}
+declare var Performance: _Ctor<Performance>;
+declare var performance: Performance;
+
+interface _Ctor<T> { prototype: T; new (): T }
+interface _EventCtor<T> { prototype: T; new (type: string, eventInitDict?: EventInit): T }
 
 interface EventInit {
 	bubbles?: boolean;
@@ -885,10 +1321,7 @@ interface Event {
 	stopImmediatePropagation(): void;
 	stopPropagation(): void;
 }
-declare var Event: {
-	prototype: Event;
-	new (type: string, eventInitDict?: EventInit): Event;
-};
+declare var Event: _EventCtor<Event>;
 
 interface CustomEventInit<T = any> extends EventInit {
 	detail?: T;
@@ -906,10 +1339,7 @@ interface UIEvent extends Event {
 	readonly detail: number;
 	readonly view: Window | null;
 }
-declare var UIEvent: {
-	prototype: UIEvent;
-	new (type: string, eventInitDict?: EventInit): UIEvent;
-};
+declare var UIEvent: _EventCtor<UIEvent>;
 
 interface MouseEvent extends UIEvent {
 	readonly altKey: boolean;
@@ -933,10 +1363,7 @@ interface MouseEvent extends UIEvent {
 	readonly y: number;
 	getModifierState(keyArg: string): boolean;
 }
-declare var MouseEvent: {
-	prototype: MouseEvent;
-	new (type: string, eventInitDict?: EventInit): MouseEvent;
-};
+declare var MouseEvent: _EventCtor<MouseEvent>;
 
 interface PointerEvent extends MouseEvent {
 	readonly height: number;
@@ -948,10 +1375,7 @@ interface PointerEvent extends MouseEvent {
 	readonly tiltY: number;
 	readonly width: number;
 }
-declare var PointerEvent: {
-	prototype: PointerEvent;
-	new (type: string, eventInitDict?: EventInit): PointerEvent;
-};
+declare var PointerEvent: _EventCtor<PointerEvent>;
 
 interface WheelEvent extends MouseEvent {
 	readonly deltaMode: number;
@@ -959,18 +1383,12 @@ interface WheelEvent extends MouseEvent {
 	readonly deltaY: number;
 	readonly deltaZ: number;
 }
-declare var WheelEvent: {
-	prototype: WheelEvent;
-	new (type: string, eventInitDict?: EventInit): WheelEvent;
-};
+declare var WheelEvent: _EventCtor<WheelEvent>;
 
 interface DragEvent extends MouseEvent {
 	readonly dataTransfer: any;
 }
-declare var DragEvent: {
-	prototype: DragEvent;
-	new (type: string, eventInitDict?: EventInit): DragEvent;
-};
+declare var DragEvent: _EventCtor<DragEvent>;
 
 interface KeyboardEvent extends UIEvent {
 	readonly altKey: boolean;
@@ -984,28 +1402,19 @@ interface KeyboardEvent extends UIEvent {
 	readonly shiftKey: boolean;
 	getModifierState(keyArg: string): boolean;
 }
-declare var KeyboardEvent: {
-	prototype: KeyboardEvent;
-	new (type: string, eventInitDict?: EventInit): KeyboardEvent;
-};
+declare var KeyboardEvent: _EventCtor<KeyboardEvent>;
 
 interface FocusEvent extends UIEvent {
 	readonly relatedTarget: EventTarget | null;
 }
-declare var FocusEvent: {
-	prototype: FocusEvent;
-	new (type: string, eventInitDict?: EventInit): FocusEvent;
-};
+declare var FocusEvent: _EventCtor<FocusEvent>;
 
 interface InputEvent extends UIEvent {
 	readonly data: string | null;
 	readonly inputType: string;
 	readonly isComposing: boolean;
 }
-declare var InputEvent: {
-	prototype: InputEvent;
-	new (type: string, eventInitDict?: EventInit): InputEvent;
-};
+declare var InputEvent: _EventCtor<InputEvent>;
 
 interface TouchEvent extends UIEvent {
 	readonly altKey: boolean;
@@ -1013,26 +1422,17 @@ interface TouchEvent extends UIEvent {
 	readonly metaKey: boolean;
 	readonly shiftKey: boolean;
 }
-declare var TouchEvent: {
-	prototype: TouchEvent;
-	new (type: string, eventInitDict?: EventInit): TouchEvent;
-};
+declare var TouchEvent: _EventCtor<TouchEvent>;
 
 interface ClipboardEvent extends Event {
 	readonly clipboardData: any;
 }
-declare var ClipboardEvent: {
-	prototype: ClipboardEvent;
-	new (type: string, eventInitDict?: EventInit): ClipboardEvent;
-};
+declare var ClipboardEvent: _EventCtor<ClipboardEvent>;
 
 interface SubmitEvent extends Event {
 	readonly submitter: HTMLElement | null;
 }
-declare var SubmitEvent: {
-	prototype: SubmitEvent;
-	new (type: string, eventInitDict?: EventInit): SubmitEvent;
-};
+declare var SubmitEvent: _EventCtor<SubmitEvent>;
 
 interface ErrorEvent extends Event {
 	readonly colno: number;
@@ -1041,10 +1441,7 @@ interface ErrorEvent extends Event {
 	readonly lineno: number;
 	readonly message: string;
 }
-declare var ErrorEvent: {
-	prototype: ErrorEvent;
-	new (type: string, eventInitDict?: EventInit): ErrorEvent;
-};
+declare var ErrorEvent: _EventCtor<ErrorEvent>;
 
 interface MessageEvent<T = any> extends Event {
 	readonly data: T;
@@ -1185,16 +1582,13 @@ interface EventTarget {
 	dispatchEvent(event: Event): boolean;
 	removeEventListener(type: string, callback: EventListener | EventListenerObject | null, options?: EventListenerOptions | boolean): void;
 }
-declare var EventTarget: {
-	prototype: EventTarget;
-	new (): EventTarget;
-};
+declare var EventTarget: _Ctor<EventTarget>;
 
 interface NodeList {
 	readonly length: number;
 	readonly [index: number]: Node;
 	item(index: number): Node | null;
-	forEach(callbackfn: (value: Node, key: number, parent: NodeList) => void, thisArg?: any): void;
+	forEach(callbackfn: _ForEachCb<Node, number, NodeList>, thisArg?: any): void;
 	[Symbol.iterator](): IterableIterator<Node>;
 }
 
@@ -1202,7 +1596,7 @@ interface NodeListOf<TNode extends Node> extends NodeList {
 	readonly length: number;
 	readonly [index: number]: TNode;
 	item(index: number): TNode;
-	forEach(callbackfn: (value: TNode, key: number, parent: NodeListOf<TNode>) => void, thisArg?: any): void;
+	forEach(callbackfn: _ForEachCb<TNode, number, NodeListOf<TNode>>, thisArg?: any): void;
 	entries(): IterableIterator<[number, TNode]>;
 	keys(): IterableIterator<number>;
 	values(): IterableIterator<TNode>;
@@ -1263,10 +1657,7 @@ interface CSSStyleDeclaration {
 	fontSize: string;
 	fontWeight: string;
 }
-declare var CSSStyleDeclaration: {
-	prototype: CSSStyleDeclaration;
-	new (): CSSStyleDeclaration;
-};
+declare var CSSStyleDeclaration: _Ctor<CSSStyleDeclaration>;
 
 interface Node extends EventTarget {
 	readonly childNodes: NodeList;
@@ -1282,10 +1673,7 @@ interface Node extends EventTarget {
 	removeChild<T extends Node>(child: T): T;
 	cloneNode(deep?: boolean): Node;
 }
-declare var Node: {
-	prototype: Node;
-	new (): Node;
-};
+declare var Node: _Ctor<Node>;
 
 interface DocumentFragment extends Node {
 	querySelector<K extends keyof HTMLElementTagNameMap>(selectors: K): HTMLElementTagNameMap[K] | null;
@@ -1293,28 +1681,19 @@ interface DocumentFragment extends Node {
 	querySelectorAll<K extends keyof HTMLElementTagNameMap>(selectors: K): NodeListOf<HTMLElementTagNameMap[K]>;
 	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
 }
-declare var DocumentFragment: {
-	prototype: DocumentFragment;
-	new (): DocumentFragment;
-};
+declare var DocumentFragment: _Ctor<DocumentFragment>;
 
 interface ShadowRoot extends DocumentFragment {
 	readonly host: Element;
 	readonly mode: "open" | "closed";
 	innerHTML: string;
 }
-declare var ShadowRoot: {
-	prototype: ShadowRoot;
-	new (): ShadowRoot;
-};
+declare var ShadowRoot: _Ctor<ShadowRoot>;
 
 interface DOMStringMap {
 	[name: string]: string | undefined;
 }
-declare var DOMStringMap: {
-	prototype: DOMStringMap;
-	new (): DOMStringMap;
-};
+declare var DOMStringMap: _Ctor<DOMStringMap>;
 
 interface DOMTokenList {
 	readonly length: number;
@@ -1326,13 +1705,10 @@ interface DOMTokenList {
 	remove(...tokens: string[]): void;
 	replace(token: string, newToken: string): boolean;
 	toggle(token: string, force?: boolean): boolean;
-	forEach(callbackfn: (value: string, key: number, parent: DOMTokenList) => void, thisArg?: any): void;
+	forEach(callbackfn: _ForEachCb<string, number, DOMTokenList>, thisArg?: any): void;
 	[Symbol.iterator](): IterableIterator<string>;
 }
-declare var DOMTokenList: {
-	prototype: DOMTokenList;
-	new (): DOMTokenList;
-};
+declare var DOMTokenList: _Ctor<DOMTokenList>;
 
 interface Element extends Node {
 	id: string;
@@ -1365,10 +1741,7 @@ interface Element extends Node {
 	removeEventListener<K extends keyof ElementEventMap>(type: K, listener: (this: Element, ev: ElementEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
 	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
 }
-declare var Element: {
-	prototype: Element;
-	new (): Element;
-};
+declare var Element: _Ctor<Element>;
 
 interface HTMLElement extends Element {
 	readonly dataset: DOMStringMap;
@@ -1387,10 +1760,7 @@ interface HTMLElement extends Element {
 	removeEventListener<K extends keyof HTMLElementEventMap>(type: K, listener: (this: HTMLElement, ev: HTMLElementEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
 	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
 }
-declare var HTMLElement: {
-	prototype: HTMLElement;
-	new (): HTMLElement;
-};
+declare var HTMLElement: _Ctor<HTMLElement>;
 
 interface HTMLAnchorElement extends HTMLElement {
 	download: string;
@@ -1398,14 +1768,14 @@ interface HTMLAnchorElement extends HTMLElement {
 	rel: string;
 	target: string;
 }
-declare var HTMLAnchorElement: { prototype: HTMLAnchorElement; new (): HTMLAnchorElement };
+declare var HTMLAnchorElement: _Ctor<HTMLAnchorElement>;
 
 interface HTMLAreaElement extends HTMLElement {
 	alt: string;
 	href: string;
 	target: string;
 }
-declare var HTMLAreaElement: { prototype: HTMLAreaElement; new (): HTMLAreaElement };
+declare var HTMLAreaElement: _Ctor<HTMLAreaElement>;
 
 interface HTMLMediaElement extends HTMLElement {
 	autoplay: boolean;
@@ -1421,16 +1791,16 @@ interface HTMLMediaElement extends HTMLElement {
 	pause(): void;
 	play(): Promise<void>;
 }
-declare var HTMLMediaElement: { prototype: HTMLMediaElement; new (): HTMLMediaElement };
+declare var HTMLMediaElement: _Ctor<HTMLMediaElement>;
 
 interface HTMLAudioElement extends HTMLMediaElement {}
-declare var HTMLAudioElement: { prototype: HTMLAudioElement; new (): HTMLAudioElement };
+declare var HTMLAudioElement: _Ctor<HTMLAudioElement>;
 
 interface HTMLBodyElement extends HTMLElement {}
-declare var HTMLBodyElement: { prototype: HTMLBodyElement; new (): HTMLBodyElement };
+declare var HTMLBodyElement: _Ctor<HTMLBodyElement>;
 
 interface HTMLBRElement extends HTMLElement {}
-declare var HTMLBRElement: { prototype: HTMLBRElement; new (): HTMLBRElement };
+declare var HTMLBRElement: _Ctor<HTMLBRElement>;
 
 interface HTMLButtonElement extends HTMLElement {
 	disabled: boolean;
@@ -1439,7 +1809,7 @@ interface HTMLButtonElement extends HTMLElement {
 	type: string;
 	value: string;
 }
-declare var HTMLButtonElement: { prototype: HTMLButtonElement; new (): HTMLButtonElement };
+declare var HTMLButtonElement: _Ctor<HTMLButtonElement>;
 
 interface HTMLCanvasElement extends HTMLElement {
 	height: number;
@@ -1447,12 +1817,12 @@ interface HTMLCanvasElement extends HTMLElement {
 	getContext(contextId: string, options?: any): any;
 	toDataURL(type?: string, quality?: any): string;
 }
-declare var HTMLCanvasElement: { prototype: HTMLCanvasElement; new (): HTMLCanvasElement };
+declare var HTMLCanvasElement: _Ctor<HTMLCanvasElement>;
 
 interface HTMLDetailsElement extends HTMLElement {
 	open: boolean;
 }
-declare var HTMLDetailsElement: { prototype: HTMLDetailsElement; new (): HTMLDetailsElement };
+declare var HTMLDetailsElement: _Ctor<HTMLDetailsElement>;
 
 interface HTMLDialogElement extends HTMLElement {
 	open: boolean;
@@ -1461,16 +1831,16 @@ interface HTMLDialogElement extends HTMLElement {
 	show(): void;
 	showModal(): void;
 }
-declare var HTMLDialogElement: { prototype: HTMLDialogElement; new (): HTMLDialogElement };
+declare var HTMLDialogElement: _Ctor<HTMLDialogElement>;
 
 interface HTMLDivElement extends HTMLElement {}
-declare var HTMLDivElement: { prototype: HTMLDivElement; new (): HTMLDivElement };
+declare var HTMLDivElement: _Ctor<HTMLDivElement>;
 
 interface HTMLFieldSetElement extends HTMLElement {
 	disabled: boolean;
 	name: string;
 }
-declare var HTMLFieldSetElement: { prototype: HTMLFieldSetElement; new (): HTMLFieldSetElement };
+declare var HTMLFieldSetElement: _Ctor<HTMLFieldSetElement>;
 
 interface HTMLFormElement extends HTMLElement {
 	action: string;
@@ -1482,19 +1852,19 @@ interface HTMLFormElement extends HTMLElement {
 	reset(): void;
 	submit(): void;
 }
-declare var HTMLFormElement: { prototype: HTMLFormElement; new (): HTMLFormElement };
+declare var HTMLFormElement: _Ctor<HTMLFormElement>;
 
 interface HTMLHeadElement extends HTMLElement {}
-declare var HTMLHeadElement: { prototype: HTMLHeadElement; new (): HTMLHeadElement };
+declare var HTMLHeadElement: _Ctor<HTMLHeadElement>;
 
 interface HTMLHeadingElement extends HTMLElement {}
-declare var HTMLHeadingElement: { prototype: HTMLHeadingElement; new (): HTMLHeadingElement };
+declare var HTMLHeadingElement: _Ctor<HTMLHeadingElement>;
 
 interface HTMLHRElement extends HTMLElement {}
-declare var HTMLHRElement: { prototype: HTMLHRElement; new (): HTMLHRElement };
+declare var HTMLHRElement: _Ctor<HTMLHRElement>;
 
 interface HTMLHtmlElement extends HTMLElement {}
-declare var HTMLHtmlElement: { prototype: HTMLHtmlElement; new (): HTMLHtmlElement };
+declare var HTMLHtmlElement: _Ctor<HTMLHtmlElement>;
 
 interface HTMLIFrameElement extends HTMLElement {
 	readonly contentDocument: Document | null;
@@ -1505,7 +1875,7 @@ interface HTMLIFrameElement extends HTMLElement {
 	srcdoc: string;
 	width: string;
 }
-declare var HTMLIFrameElement: { prototype: HTMLIFrameElement; new (): HTMLIFrameElement };
+declare var HTMLIFrameElement: _Ctor<HTMLIFrameElement>;
 
 interface HTMLImageElement extends HTMLElement {
 	alt: string;
@@ -1517,7 +1887,7 @@ interface HTMLImageElement extends HTMLElement {
 	src: string;
 	width: number;
 }
-declare var HTMLImageElement: { prototype: HTMLImageElement; new (): HTMLImageElement };
+declare var HTMLImageElement: _Ctor<HTMLImageElement>;
 
 interface HTMLInputElement extends HTMLElement {
 	checked: boolean;
@@ -1539,34 +1909,34 @@ interface HTMLInputElement extends HTMLElement {
 	select(): void;
 	setSelectionRange(start: number | null, end: number | null, direction?: string): void;
 }
-declare var HTMLInputElement: { prototype: HTMLInputElement; new (): HTMLInputElement };
+declare var HTMLInputElement: _Ctor<HTMLInputElement>;
 
 interface HTMLLabelElement extends HTMLElement {
 	readonly control: HTMLElement | null;
 	htmlFor: string;
 }
-declare var HTMLLabelElement: { prototype: HTMLLabelElement; new (): HTMLLabelElement };
+declare var HTMLLabelElement: _Ctor<HTMLLabelElement>;
 
 interface HTMLLegendElement extends HTMLElement {}
-declare var HTMLLegendElement: { prototype: HTMLLegendElement; new (): HTMLLegendElement };
+declare var HTMLLegendElement: _Ctor<HTMLLegendElement>;
 
 interface HTMLLIElement extends HTMLElement {
 	value: number;
 }
-declare var HTMLLIElement: { prototype: HTMLLIElement; new (): HTMLLIElement };
+declare var HTMLLIElement: _Ctor<HTMLLIElement>;
 
 interface HTMLLinkElement extends HTMLElement {
 	href: string;
 	rel: string;
 	type: string;
 }
-declare var HTMLLinkElement: { prototype: HTMLLinkElement; new (): HTMLLinkElement };
+declare var HTMLLinkElement: _Ctor<HTMLLinkElement>;
 
 interface HTMLMetaElement extends HTMLElement {
 	content: string;
 	name: string;
 }
-declare var HTMLMetaElement: { prototype: HTMLMetaElement; new (): HTMLMetaElement };
+declare var HTMLMetaElement: _Ctor<HTMLMetaElement>;
 
 interface HTMLMeterElement extends HTMLElement {
 	high: number;
@@ -1576,13 +1946,13 @@ interface HTMLMeterElement extends HTMLElement {
 	optimum: number;
 	value: number;
 }
-declare var HTMLMeterElement: { prototype: HTMLMeterElement; new (): HTMLMeterElement };
+declare var HTMLMeterElement: _Ctor<HTMLMeterElement>;
 
 interface HTMLOListElement extends HTMLElement {
 	reversed: boolean;
 	start: number;
 }
-declare var HTMLOListElement: { prototype: HTMLOListElement; new (): HTMLOListElement };
+declare var HTMLOListElement: _Ctor<HTMLOListElement>;
 
 interface HTMLOptionElement extends HTMLElement {
 	disabled: boolean;
@@ -1592,25 +1962,25 @@ interface HTMLOptionElement extends HTMLElement {
 	text: string;
 	value: string;
 }
-declare var HTMLOptionElement: { prototype: HTMLOptionElement; new (): HTMLOptionElement };
+declare var HTMLOptionElement: _Ctor<HTMLOptionElement>;
 
 interface HTMLParagraphElement extends HTMLElement {}
-declare var HTMLParagraphElement: { prototype: HTMLParagraphElement; new (): HTMLParagraphElement };
+declare var HTMLParagraphElement: _Ctor<HTMLParagraphElement>;
 
 interface HTMLPreElement extends HTMLElement {}
-declare var HTMLPreElement: { prototype: HTMLPreElement; new (): HTMLPreElement };
+declare var HTMLPreElement: _Ctor<HTMLPreElement>;
 
 interface HTMLProgressElement extends HTMLElement {
 	max: number;
 	readonly position: number;
 	value: number;
 }
-declare var HTMLProgressElement: { prototype: HTMLProgressElement; new (): HTMLProgressElement };
+declare var HTMLProgressElement: _Ctor<HTMLProgressElement>;
 
 interface HTMLQuoteElement extends HTMLElement {
 	cite: string;
 }
-declare var HTMLQuoteElement: { prototype: HTMLQuoteElement; new (): HTMLQuoteElement };
+declare var HTMLQuoteElement: _Ctor<HTMLQuoteElement>;
 
 interface HTMLScriptElement extends HTMLElement {
 	async: boolean;
@@ -1619,7 +1989,7 @@ interface HTMLScriptElement extends HTMLElement {
 	text: string;
 	type: string;
 }
-declare var HTMLScriptElement: { prototype: HTMLScriptElement; new (): HTMLScriptElement };
+declare var HTMLScriptElement: _Ctor<HTMLScriptElement>;
 
 interface HTMLSelectElement extends HTMLElement {
 	disabled: boolean;
@@ -1630,47 +2000,47 @@ interface HTMLSelectElement extends HTMLElement {
 	selectedIndex: number;
 	value: string;
 }
-declare var HTMLSelectElement: { prototype: HTMLSelectElement; new (): HTMLSelectElement };
+declare var HTMLSelectElement: _Ctor<HTMLSelectElement>;
 
 interface HTMLSlotElement extends HTMLElement {
 	name: string;
 	assignedElements(options?: { flatten?: boolean }): Element[];
 	assignedNodes(options?: { flatten?: boolean }): Node[];
 }
-declare var HTMLSlotElement: { prototype: HTMLSlotElement; new (): HTMLSlotElement };
+declare var HTMLSlotElement: _Ctor<HTMLSlotElement>;
 
 interface HTMLSpanElement extends HTMLElement {}
-declare var HTMLSpanElement: { prototype: HTMLSpanElement; new (): HTMLSpanElement };
+declare var HTMLSpanElement: _Ctor<HTMLSpanElement>;
 
 interface HTMLStyleElement extends HTMLElement {
 	disabled: boolean;
 	media: string;
 }
-declare var HTMLStyleElement: { prototype: HTMLStyleElement; new (): HTMLStyleElement };
+declare var HTMLStyleElement: _Ctor<HTMLStyleElement>;
 
 interface HTMLTableElement extends HTMLElement {}
-declare var HTMLTableElement: { prototype: HTMLTableElement; new (): HTMLTableElement };
+declare var HTMLTableElement: _Ctor<HTMLTableElement>;
 
 interface HTMLTableRowElement extends HTMLElement {
 	readonly rowIndex: number;
 	readonly sectionRowIndex: number;
 }
-declare var HTMLTableRowElement: { prototype: HTMLTableRowElement; new (): HTMLTableRowElement };
+declare var HTMLTableRowElement: _Ctor<HTMLTableRowElement>;
 
 interface HTMLTableCellElement extends HTMLElement {
 	readonly cellIndex: number;
 	colSpan: number;
 	rowSpan: number;
 }
-declare var HTMLTableCellElement: { prototype: HTMLTableCellElement; new (): HTMLTableCellElement };
+declare var HTMLTableCellElement: _Ctor<HTMLTableCellElement>;
 
 interface HTMLTableSectionElement extends HTMLElement {}
-declare var HTMLTableSectionElement: { prototype: HTMLTableSectionElement; new (): HTMLTableSectionElement };
+declare var HTMLTableSectionElement: _Ctor<HTMLTableSectionElement>;
 
 interface HTMLTemplateElement extends HTMLElement {
 	readonly content: DocumentFragment;
 }
-declare var HTMLTemplateElement: { prototype: HTMLTemplateElement; new (): HTMLTemplateElement };
+declare var HTMLTemplateElement: _Ctor<HTMLTemplateElement>;
 
 interface HTMLTextAreaElement extends HTMLElement {
 	cols: number;
@@ -1683,15 +2053,15 @@ interface HTMLTextAreaElement extends HTMLElement {
 	value: string;
 	select(): void;
 }
-declare var HTMLTextAreaElement: { prototype: HTMLTextAreaElement; new (): HTMLTextAreaElement };
+declare var HTMLTextAreaElement: _Ctor<HTMLTextAreaElement>;
 
 interface HTMLTitleElement extends HTMLElement {
 	text: string;
 }
-declare var HTMLTitleElement: { prototype: HTMLTitleElement; new (): HTMLTitleElement };
+declare var HTMLTitleElement: _Ctor<HTMLTitleElement>;
 
 interface HTMLUListElement extends HTMLElement {}
-declare var HTMLUListElement: { prototype: HTMLUListElement; new (): HTMLUListElement };
+declare var HTMLUListElement: _Ctor<HTMLUListElement>;
 
 interface HTMLVideoElement extends HTMLMediaElement {
 	height: number;
@@ -1700,7 +2070,7 @@ interface HTMLVideoElement extends HTMLMediaElement {
 	readonly videoWidth: number;
 	width: number;
 }
-declare var HTMLVideoElement: { prototype: HTMLVideoElement; new (): HTMLVideoElement };
+declare var HTMLVideoElement: _Ctor<HTMLVideoElement>;
 
 interface HTMLElementTagNameMap {
 	"a": HTMLAnchorElement;
@@ -1800,10 +2170,7 @@ interface Storage {
 	setItem(key: string, value: string): void;
 	[name: string]: any;
 }
-declare var Storage: {
-	prototype: Storage;
-	new (): Storage;
-};
+declare var Storage: _Ctor<Storage>;
 
 interface Location {
 	hash: string;
@@ -1820,10 +2187,7 @@ interface Location {
 	replace(url: string | URL): void;
 	toString(): string;
 }
-declare var Location: {
-	prototype: Location;
-	new (): Location;
-};
+declare var Location: _Ctor<Location>;
 
 interface History {
 	readonly length: number;
@@ -1834,10 +2198,7 @@ interface History {
 	pushState(data: any, unused: string, url?: string | URL | null): void;
 	replaceState(data: any, unused: string, url?: string | URL | null): void;
 }
-declare var History: {
-	prototype: History;
-	new (): History;
-};
+declare var History: _Ctor<History>;
 
 interface Navigator {
 	readonly hardwareConcurrency: number;
@@ -1847,19 +2208,13 @@ interface Navigator {
 	readonly onLine: boolean;
 	readonly userAgent: string;
 }
-declare var Navigator: {
-	prototype: Navigator;
-	new (): Navigator;
-};
+declare var Navigator: _Ctor<Navigator>;
 
 interface MediaQueryList extends EventTarget {
 	readonly matches: boolean;
 	readonly media: string;
 }
-declare var MediaQueryList: {
-	prototype: MediaQueryList;
-	new (): MediaQueryList;
-};
+declare var MediaQueryList: _Ctor<MediaQueryList>;
 
 interface Document extends Node {
 	readonly activeElement: Element | null;
@@ -1885,10 +2240,7 @@ interface Document extends Node {
 	removeEventListener<K extends keyof DocumentEventMap>(type: K, listener: (this: Document, ev: DocumentEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
 	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
 }
-declare var Document: {
-	prototype: Document;
-	new (): Document;
-};
+declare var Document: _Ctor<Document>;
 
 declare function requestAnimationFrame(callback: (time: number) => void): number;
 declare function cancelAnimationFrame(handle: number): void;
@@ -1899,6 +2251,8 @@ interface Window extends EventTarget {
 	readonly window: Window;
 	readonly self: Window;
 	readonly console: Console;
+	readonly crypto: Crypto;
+	readonly performance: Performance;
 	get location(): Location;
 	set location(href: string);
 	readonly history: History;
@@ -1923,10 +2277,7 @@ interface Window extends EventTarget {
 	removeEventListener<K extends keyof WindowEventMap>(type: K, listener: (this: Window, ev: WindowEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
 	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
 }
-declare var Window: {
-	prototype: Window;
-	new (): Window;
-};
+declare var Window: _Ctor<Window>;
 
 declare var document: Document;
 declare var window: Window;

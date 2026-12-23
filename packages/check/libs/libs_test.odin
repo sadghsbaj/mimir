@@ -5,6 +5,7 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "mimir:ast"
 import "mimir:diag"
 import tsconfig "mimir_check:tsconfig"
 
@@ -573,4 +574,206 @@ test_builtin_prelude_dom_event_maps_and_generator_next :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "next(value: TNext)"))
 	// Confirm key interfaces parsed cleanly into the program AST.
 	testing.expect(t, u.program != nil && len(u.program.body) > 100)
+}
+
+@(private = "file")
+find_interface_decl :: proc(prog: ^ast.Program, name: string) -> ^ast.Ts_Interface_Declaration {
+	for stmt in prog.body {
+		if iface, ok := stmt.(^ast.Ts_Interface_Declaration); ok && iface != nil && iface.name != nil {
+			if iface.name.name == name {
+				return iface
+			}
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+has_type_alias_decl :: proc(prog: ^ast.Program, name: string) -> bool {
+	for stmt in prog.body {
+		if ta, ok := stmt.(^ast.Ts_Type_Alias_Declaration); ok && ta != nil && ta.name != nil {
+			if ta.name.name == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+has_namespace_decl :: proc(prog: ^ast.Program, name: string) -> bool {
+	for stmt in prog.body {
+		if ns, ok := stmt.(^ast.Ts_Module_Declaration); ok && ns != nil {
+			#partial switch n in ns.name {
+			case ^ast.Binding_Ident:
+				if n != nil && n.name == name {
+					return true
+				}
+			case ^ast.Ident_Name:
+				if n != nil && n.name == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+has_var_decl :: proc(prog: ^ast.Program, name: string) -> bool {
+	for stmt in prog.body {
+		if vd, ok := stmt.(^ast.Variable_Declaration); ok && vd != nil {
+			for decl in vd.declarations {
+				if bi, bi_ok := decl.binding.(^ast.Binding_Ident); bi_ok && bi != nil && bi.name == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+interface_has_member :: proc(iface: ^ast.Ts_Interface_Declaration, member_name: string) -> bool {
+	if iface == nil || iface.body == nil {
+		return false
+	}
+	for sig in iface.body.body {
+		#partial switch s in sig {
+		case ^ast.Ts_Method_Signature:
+			if s != nil {
+				if id, ok := s.key.(^ast.Ident_Name); ok && id != nil && id.name == member_name {
+					return true
+				}
+			}
+		case ^ast.Ts_Property_Signature:
+			if s != nil {
+				if s.key == nil {
+					if s.ident_key.name == member_name {
+						return true
+					}
+				} else if id, ok := s.key.(^ast.Ident_Name); ok && id != nil && id.name == member_name {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(test)
+test_builtin_prelude_es2022_and_web_api_declarations :: proc(t: ^testing.T) {
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, {}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	u, ok := cache_load_prelude(&cache, &bag)
+	testing.expect(t, ok && u != nil && !u.has_errors && u.program != nil)
+	testing.expect_value(t, len(bag.items), 0)
+	prog := u.program
+
+	// 1. Function keeps lib.es5.d.ts shape without synthetic call signature.
+	fn_iface := find_interface_decl(prog, "Function")
+	testing.expect(t, fn_iface != nil && fn_iface.body != nil)
+	if fn_iface != nil && fn_iface.body != nil {
+		for sig in fn_iface.body.body {
+			_, is_call := sig.(^ast.Ts_Call_Signature_Declaration)
+			testing.expect(t, !is_call, "Function must not declare a synthetic call signature")
+		}
+	}
+
+	// 2. Error hierarchy + Error.toString().
+	err_iface := find_interface_decl(prog, "Error")
+	testing.expect(t, interface_has_member(err_iface, "name"))
+	testing.expect(t, interface_has_member(err_iface, "message"))
+	testing.expect(t, interface_has_member(err_iface, "stack"))
+	testing.expect(t, interface_has_member(err_iface, "cause"))
+	testing.expect(t, interface_has_member(err_iface, "toString"))
+	for err_name in ([?]string{
+		"ErrorOptions", "ErrorConstructor", "AggregateError", "TypeError",
+		"RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError",
+	}) {
+		testing.expect(t, find_interface_decl(prog, err_name) != nil, err_name)
+	}
+
+	// 3. ObjectConstructor completeness & Map/Set Iterable inheritance.
+	obj_ctor := find_interface_decl(prog, "ObjectConstructor")
+	for m in ([?]string{
+		"isExtensible", "preventExtensions", "seal", "isSealed", "isFrozen",
+		"getPrototypeOf", "setPrototypeOf", "defineProperty", "getOwnPropertyDescriptor",
+		"getOwnPropertyNames", "getOwnPropertySymbols", "hasOwn", "fromEntries", "freeze",
+	}) {
+		testing.expect(t, interface_has_member(obj_ctor, m), m)
+	}
+	map_iface := find_interface_decl(prog, "Map")
+	set_iface := find_interface_decl(prog, "Set")
+	testing.expect(t, map_iface != nil && len(map_iface.extends) >= 1)
+	testing.expect(t, set_iface != nil && len(set_iface.extends) >= 1)
+
+	// 4. String ES2022 methods.
+	str_iface := find_interface_decl(prog, "String")
+	for m in ([?]string{"normalize", "codePointAt", "localeCompare", "matchAll", "replaceAll", "at"}) {
+		testing.expect(t, interface_has_member(str_iface, m), m)
+	}
+
+	// 5. Proxy & Reflect.
+	proxy_handler := find_interface_decl(prog, "ProxyHandler")
+	testing.expect(t, interface_has_member(proxy_handler, "get"))
+	testing.expect(t, interface_has_member(proxy_handler, "apply"))
+	testing.expect(t, find_interface_decl(prog, "ProxyConstructor") != nil)
+	testing.expect(t, has_var_decl(prog, "Proxy"))
+	testing.expect(t, has_namespace_decl(prog, "Reflect"))
+
+	// 6. Binary & TypedArray (TS 5.7 generic with default = ArrayBufferLike) + TextEncoder/Decoder.
+	testing.expect(t, find_interface_decl(prog, "ArrayBuffer") != nil)
+	testing.expect(t, find_interface_decl(prog, "SharedArrayBuffer") != nil)
+	testing.expect(t, has_type_alias_decl(prog, "ArrayBufferLike"))
+	testing.expect(t, find_interface_decl(prog, "ArrayBufferView") != nil)
+	testing.expect(t, find_interface_decl(prog, "DataView") != nil)
+	for ta_name in ([?]string{
+		"Uint8Array", "Int8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
+		"Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
+	}) {
+		ta := find_interface_decl(prog, ta_name)
+		testing.expect(t, ta != nil && ta.type_parameters != nil && len(ta.type_parameters.params) == 1, ta_name)
+		if ta != nil && ta.type_parameters != nil && len(ta.type_parameters.params) == 1 {
+			testing.expect(t, ta.type_parameters.params[0].default_type != nil, ta_name)
+		}
+	}
+	testing.expect(t, find_interface_decl(prog, "TextEncoder") != nil)
+	testing.expect(t, find_interface_decl(prog, "TextDecoder") != nil)
+
+	// 7. Web / Fetch / Streams / Crypto / Performance globals.
+	for ta in ([?]string{
+		"BodyInit", "HeadersInit", "ReferrerPolicy", "RequestCache",
+		"RequestCredentials", "RequestMode", "RequestRedirect", "ResponseType", "FormDataEntryValue",
+	}) {
+		testing.expect(t, has_type_alias_decl(prog, ta), ta)
+	}
+	for iface_name in ([?]string{
+		"RequestInit", "ResponseInit", "ReadableStream", "ReadableStreamDefaultReader",
+		"WritableStream", "TransformStream", "Blob", "File", "FormData", "URLSearchParams",
+		"URL", "Headers", "Body", "Response", "Request", "AbortController", "AbortSignal",
+		"Crypto", "SubtleCrypto", "Performance",
+	}) {
+		testing.expect(t, find_interface_decl(prog, iface_name) != nil, iface_name)
+	}
+	headers_iface := find_interface_decl(prog, "Headers")
+	for m in ([?]string{"getSetCookie", "entries", "keys", "values", "forEach", "append", "delete", "get", "has", "set"}) {
+		testing.expect(t, interface_has_member(headers_iface, m), m)
+	}
+	body_iface := find_interface_decl(prog, "Body")
+	for m in ([?]string{"body", "bodyUsed", "arrayBuffer", "blob", "bytes", "formData", "json", "text"}) {
+		testing.expect(t, interface_has_member(body_iface, m), m)
+	}
+	res_iface := find_interface_decl(prog, "Response")
+	testing.expect(t, res_iface != nil && len(res_iface.extends) >= 1)
+	testing.expect(t, has_var_decl(prog, "crypto"))
+	testing.expect(t, has_var_decl(prog, "performance"))
+	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "canParse(url: string | URL, base?: string | URL): boolean;"))
+	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "readonly body: ReadableStream<Uint8Array<ArrayBuffer>> | null;"))
 }
