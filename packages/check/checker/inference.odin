@@ -1847,7 +1847,7 @@ infer_call_type_arguments :: proc(
 				}
 				resolved = con_inst
 			} else {
-				resolved = ct.TYPE_UNKNOWN
+				resolved = ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
 			}
 		} else {
 			// If inferred solely from low-priority Return_Type and fails constraint, fall back to constraint.
@@ -1945,7 +1945,15 @@ _infer_non_sensitive_subexprs :: proc(
 					if idx := ct.store_index_type(&c.store, con); idx != nil {
 						t_param := idx.target
 						if t_info := _find_inference_info(infos, t_param); t_info != nil && !t_info.is_fixed {
-							if partial_obj, p_ok := _build_non_sensitive_object_type(c, file_id, e, 0); p_ok {
+							save_const := c.in_const_context
+							tmpl_ctx := ct.TYPE_NONE
+							if t_info.is_const_param {
+								c.in_const_context = true
+								tmpl_ctx = instantiate_type(c, data.template_type, data.mapper)
+							}
+							partial_obj, p_ok := _build_non_sensitive_object_type(c, file_id, e, 0, tmpl_ctx)
+							c.in_const_context = save_const
+							if p_ok {
 								if rev, rev_ok := _reverse_infer_homomorphic_mapped(c, partial_obj, data, t_param); rev_ok {
 									state: Inference_State = ---
 									state.infos = infos
@@ -2038,6 +2046,7 @@ _build_non_sensitive_object_type :: proc(
 	file_id: binder.File_Id,
 	e: ^ast.Object_Expr,
 	depth: int,
+	ctx_type: ct.Type_Id = ct.TYPE_NONE,
 ) -> (ct.Type_Id, bool) {
 	if e == nil || depth >= 4 {
 		return ct.TYPE_NONE, false
@@ -2059,11 +2068,20 @@ _build_non_sensitive_object_type :: proc(
 			if !key_ok || key_atom == str.ATOM_NONE {
 				continue
 			}
+			prop_ctx := ct.TYPE_NONE
+			if ctx_type != ct.TYPE_NONE {
+				if depth == 0 {
+					prop_ctx = ctx_type
+				} else if pt, has_pt := _get_inference_target_property(c, ctx_type, key_atom); has_pt {
+					prop_ctx = pt
+				}
+			}
 			val_t := ct.TYPE_NONE
 			if !_is_context_sensitive_expr(p.value) {
-				val_t = widen_fresh_type(c, check_expr(c, file_id, p.value))
+				raw_v := check_expr(c, file_id, p.value, prop_ctx)
+				val_t = ct.get_regular_type(&c.store, raw_v) if c.in_const_context else widen_fresh_type(c, raw_v)
 			} else if sub_obj, is_sub_obj := ast.expr_without_parens(p.value).(^ast.Object_Expr); is_sub_obj && sub_obj != nil {
-				if sub_t, ok := _build_non_sensitive_object_type(c, file_id, sub_obj, depth + 1); ok {
+				if sub_t, ok := _build_non_sensitive_object_type(c, file_id, sub_obj, depth + 1, prop_ctx); ok {
 					val_t = sub_t
 				}
 			}
@@ -2475,7 +2493,7 @@ infer_types_for_jsx :: proc(
 			}
 		}
 		if inferred == ct.TYPE_NONE {
-			inferred = ct.TYPE_UNKNOWN
+			inferred = ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
 		}
 		out[i] = inferred
 	}
@@ -2894,6 +2912,43 @@ _infer_from_types :: proc(
 					return
 				}
 			}
+			// Infer `{ [k]: unknown }` contravariantly for literal / unique symbol keys against `keyof T`
+			// with `Literal_Keyof` priority (e.g. `bar('a', 'b')` -> `{ a: unknown } & { b: unknown }`,
+			// `value?.foo('a')` -> `{ a: unknown }`), never overriding higher-priority `Direct` candidates!
+			key_atom := str.ATOM_NONE
+			has_key := false
+			if lit := ct.store_literal(&c.store, source); lit != nil {
+				if lit.kind == .String {
+					key_atom = lit.str_atom
+					has_key = true
+				} else if lit.kind == .Number {
+					key_atom = intern_str(c, lit.raw_text)
+					has_key = true
+				}
+			} else if s_kind == .Unique_Symbol {
+				key_atom = _unique_symbol_key_atom(c, source)
+				has_key = key_atom != str.ATOM_NONE
+			}
+			if has_key && key_atom != str.ATOM_NONE {
+				synth_obj, obj_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+				if obj_err == nil {
+					single_prop := [1]ct.Prop_Info{{
+						name    = key_atom,
+						type_id = ct.TYPE_UNKNOWN,
+					}}
+					_ = ct.object_freeze_members(&c.store, synth_obj, single_prop[:], nil, nil, nil, nil)
+					save_c := state.contravariant
+					save_p := state.priority
+					save_top := state.top_level
+					state.contravariant = !state.contravariant
+					state.priority |= u16(Inference_Priority.Literal_Keyof)
+					state.top_level = false
+					_infer_from_types(c, state, synth_obj, ti.target)
+					state.contravariant = save_c
+					state.priority = save_p
+					state.top_level = save_top
+				}
+			}
 		}
 		return
 	}
@@ -3213,10 +3268,47 @@ _reverse_infer_homomorphic_mapped :: proc(
 ) -> (ct.Type_Id, bool) {
 	placeholder, _ := ct.make_indexed_access_type(&c.store, t_param, data.type_param)
 	tmpl := instantiate_type(c, data.template_type, data.mapper)
+	is_const_tp := false
+	if tpd := ct.store_type_param(&c.store, t_param); tpd != nil {
+		is_const_tp = tpd.is_const
+	}
+
+	// Intersection source (e.g. `{ a: string } & { b: string }` against `{ [K in keyof T]: T[K] }`):
+	// reverse-infer each constituent and combine as an intersection!
+	if ct.store_kind(&c.store, source) == .Intersection {
+		if inter := ct.store_intersection(&c.store, source); inter != nil && len(inter.types) > 0 {
+			m_stack: [8]ct.Type_Id = ---
+			m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			if len(m_copy) == len(inter.types) {
+				defer if m_heap {
+					delete(m_copy, c.heap_alloc)
+				}
+				rev_stack: [8]ct.Type_Id = ---
+				rev_buf, rev_heap := _stack_or_heap_alloc(ct.Type_Id, rev_stack[:], len(m_copy), c.heap_alloc)
+				if len(rev_buf) == len(m_copy) {
+					defer if rev_heap {
+						delete(rev_buf, c.heap_alloc)
+					}
+					rev_n := 0
+					for m in m_copy {
+						if rm, ok := _reverse_infer_homomorphic_mapped(c, m, data, t_param); ok {
+							rev_buf[rev_n] = rm
+							rev_n += 1
+						}
+					}
+					if rev_n > 0 {
+						res, _ := ct.make_intersection(&c.store, rev_buf[:rev_n])
+						return res, true
+					}
+				}
+			}
+		}
+		return ct.TYPE_NONE, false
+	}
 
 	// Array source: reverse-infer element type.
 	if s_el, s_ro, s_is_arr := get_array_element_type(c, source); s_is_arr {
-		rev_el, ok := _reverse_infer_single_prop(c, s_el, tmpl, placeholder)
+		rev_el, ok := _reverse_infer_single_prop(c, s_el, tmpl, placeholder, is_const_tp)
 		if !ok {
 			return ct.TYPE_NONE, false
 		}
@@ -3255,7 +3347,7 @@ _reverse_infer_homomorphic_mapped :: proc(
 		s_ro := st.is_readonly
 
 		for el, i in s_elems {
-			rev_el, ok := _reverse_infer_single_prop(c, el, tmpl, placeholder)
+			rev_el, ok := _reverse_infer_single_prop(c, el, tmpl, placeholder, is_const_tp)
 			if !ok {
 				return ct.TYPE_NONE, false
 			}
@@ -3307,7 +3399,7 @@ _reverse_infer_homomorphic_mapped :: proc(
 
 	any_resolved := false
 	for p in props_snap {
-		rev_t, ok := _reverse_infer_single_prop(c, p.type_id, tmpl, placeholder)
+		rev_t, ok := _reverse_infer_single_prop(c, p.type_id, tmpl, placeholder, is_const_tp)
 		if ok {
 			any_resolved = true
 		} else {
@@ -3328,7 +3420,7 @@ _reverse_infer_homomorphic_mapped :: proc(
 	}
 
 	for ii in idx_snap {
-		rev_v, ok := _reverse_infer_single_prop(c, ii.value_type, tmpl, placeholder)
+		rev_v, ok := _reverse_infer_single_prop(c, ii.value_type, tmpl, placeholder, is_const_tp)
 		if ok {
 			any_resolved = true
 		} else {
@@ -3352,13 +3444,15 @@ _reverse_infer_homomorphic_mapped :: proc(
 _reverse_infer_single_prop :: proc(
 	c: ^Checker,
 	src_prop_type, template_type, placeholder: ct.Type_Id,
+	is_const_param: bool = false,
 ) -> (ct.Type_Id, bool) {
 	sub_info := [1]Inference_Info{
 		{
-			type_param    = placeholder,
-			priority      = INFERENCE_PRIORITY_MAX,
-			top_level     = true,
-			implied_arity = -1,
+			type_param     = placeholder,
+			priority       = INFERENCE_PRIORITY_MAX,
+			top_level      = true,
+			is_const_param = is_const_param,
+			implied_arity  = -1,
 		},
 	}
 	sub_info[0].candidates, _ = make([dynamic]ct.Type_Id, 0, 2, c.heap_alloc)
@@ -3375,6 +3469,9 @@ _reverse_infer_single_prop :: proc(
 	res := _resolve_inference_info(c, &sub_info[0], nil, sub_info[:])
 	if res == ct.TYPE_NONE {
 		return ct.TYPE_NONE, false
+	}
+	if is_const_param {
+		return ct.get_regular_type(&c.store, res), true
 	}
 	return widen_fresh_type(c, res), true
 }
@@ -4602,7 +4699,7 @@ instantiate_generic_sig_for_target :: proc(
 				}
 				resolved = con_inst
 			} else {
-				resolved = ct.TYPE_UNKNOWN
+				resolved = ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
 			}
 		}
 		inferred[i] = resolved
@@ -5972,9 +6069,10 @@ _erase_sig_to_base_constraints :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig
 	if len(reps) != len(tps) {
 		return sig_id
 	}
+	default_erased := ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
 	for tp, i in tps {
 		con := get_type_param_constraint(c, tp)
-		reps[i] = con if (con != ct.TYPE_NONE && con != tp) else ct.TYPE_UNKNOWN
+		reps[i] = con if (con != ct.TYPE_NONE && con != tp) else default_erased
 	}
 	mapper, m_err := ct.make_array_mapper(&c.store, tps, reps)
 	if m_err != nil || mapper == ct.MAPPER_ID_NONE {
@@ -6008,6 +6106,7 @@ _erase_sig_local_tparams :: proc(c: ^Checker, sig_id: ct.Sig_Id, infos: []Infere
 			delete(reps, c.heap_alloc)
 		}
 	}
+	default_erased := ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
 	n := 0
 	for tp in tps {
 		if _find_inference_info(infos, tp) != nil {
@@ -6015,7 +6114,7 @@ _erase_sig_local_tparams :: proc(c: ^Checker, sig_id: ct.Sig_Id, infos: []Infere
 		}
 		if n < len(locals) {
 			locals[n] = tp
-			reps[n] = ct.TYPE_UNKNOWN
+			reps[n] = default_erased
 			n += 1
 		}
 	}

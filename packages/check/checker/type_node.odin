@@ -86,6 +86,18 @@ get_type_from_type_node :: proc(
 	case ^ast.Ts_Intrinsic_Keyword:
 		return ct.TYPE_ANY
 	case ^ast.Ts_This_Type:
+		if n != nil && !_is_valid_polymorphic_this_type_pos(c, file_id, n.id) {
+			emit_diag(
+				c,
+				file_id,
+				n.span,
+				diag.DIAG_T_THIS_CONTEXT,
+				"this_type_invalid_position",
+				"non-static member of class or interface",
+				"this",
+			)
+			return ct.TYPE_ERROR
+		}
 		if c.cur_this_type != ct.TYPE_NONE {
 			return c.cur_this_type
 		}
@@ -132,6 +144,24 @@ get_type_from_type_node :: proc(
 		}
 		for t, i in n.types {
 			members[i] = get_type_from_type_node(c, file_id, t)
+		}
+		// Ensure resolved object members before intersection reduction so disjoint
+		// discriminant properties (`{ kind: 'a' } & { kind: 'b' }`) reduce to `never`.
+		if len(members) >= 2 && c.resolving_type_alias_depth == 0 && c.members_resolving_depth == 0 {
+			obj_count := 0
+			for m in members {
+				if ct.store_kind(&c.store, m) == .Object {
+					obj_count += 1
+				}
+			}
+			if obj_count >= 2 {
+				for m in members {
+					if mh := ct.store_header(&c.store, m); mh != nil && mh.kind == .Object &&
+						(.Members_Resolved not_in mh.object_flags) && (.Reference not_in mh.object_flags) {
+						ensure_object_members_resolved(c, m)
+					}
+				}
+			}
 		}
 		inter, _ := ct.make_intersection(&c.store, members)
 		return inter
@@ -501,7 +531,7 @@ _type_from_tuple_type :: proc(
 	}
 
 	names_arg := elem_names if has_names else nil
-	return eval_tuple_type(c, elem_types, elem_flags, names_arg, is_readonly)
+	return eval_tuple_type(c, elem_types, elem_flags, names_arg, is_readonly, n.span)
 }
 
 @(private = "file", require_results)
@@ -554,6 +584,11 @@ _populate_ts_signatures :: proc(
 	mb_mark: Member_Builder_Mark,
 	members: []ast.Ts_Signature,
 ) {
+	// Track the slice start for THIS declaration body so duplicates within the same
+	// type literal or interface body report TS2300/TS2374 without false-positiving
+	// across separate merged `interface` declarations.
+	local_props_start := len(c.member_builder.props)
+	local_idx_start := len(c.member_builder.index_infos)
 	for mem_sig in members {
 		switch s in mem_sig {
 		case ^ast.Ts_Property_Signature:
@@ -563,6 +598,14 @@ _populate_ts_signatures :: proc(
 			key_atom, key_ok := _property_key_atom(c, file_id, ast.ts_property_signature_key(s), s.computed)
 			if !key_ok {
 				continue
+			}
+			if c.diags != nil {
+				for &ex in c.member_builder.props[local_props_start:] {
+					if ex.name == key_atom {
+						emit_diag(c, file_id, s.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_property_signature", "", atom_str(c, key_atom))
+						break
+					}
+				}
 			}
 			prop_t := get_type_from_type_annotation(c, file_id, s.type_annotation)
 			if prop_t == ct.TYPE_NONE {
@@ -593,6 +636,14 @@ _populate_ts_signatures :: proc(
 				continue
 			}
 			if s.kind == .Get {
+				if c.diags != nil {
+					for &ex in c.member_builder.props[local_props_start:] {
+						if ex.name == key_atom && ((.Get_Accessor in ex.flags) || (.Set_Accessor not_in ex.flags)) {
+							emit_diag(c, file_id, s.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_property_signature", "", atom_str(c, key_atom))
+							break
+						}
+					}
+				}
 				ret_t := get_type_from_type_annotation(c, file_id, s.return_type)
 				if ret_t == ct.TYPE_NONE {
 					ret_t = ct.TYPE_ANY
@@ -619,6 +670,14 @@ _populate_ts_signatures :: proc(
 				continue
 			}
 			if s.kind == .Set {
+				if c.diags != nil {
+					for &ex in c.member_builder.props[local_props_start:] {
+						if ex.name == key_atom && ((.Set_Accessor in ex.flags) || (.Get_Accessor not_in ex.flags)) {
+							emit_diag(c, file_id, s.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_property_signature", "", atom_str(c, key_atom))
+							break
+						}
+					}
+				}
 				write_t := ct.TYPE_ANY
 				if s.params != nil && len(s.params.items) > 0 {
 					if pt := get_type_from_type_annotation(c, file_id, s.params.items[0].type_annotation); pt != ct.TYPE_NONE {
@@ -644,6 +703,14 @@ _populate_ts_signatures :: proc(
 					})
 				}
 				continue
+			}
+			if c.diags != nil {
+				for &ex in c.member_builder.props[local_props_start:] {
+					if ex.name == key_atom && (.Method not_in ex.flags) {
+						emit_diag(c, file_id, s.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_property_signature", "", atom_str(c, key_atom))
+						break
+					}
+				}
 			}
 
 			sig_id := _build_signature_from_parts(
@@ -728,6 +795,14 @@ _populate_ts_signatures :: proc(
 			val_t := get_type_from_type_annotation(c, file_id, s.type_annotation)
 			if val_t == ct.TYPE_NONE {
 				val_t = ct.TYPE_ANY
+			}
+			if c.diags != nil {
+				for &ex_idx in c.member_builder.index_infos[local_idx_start:] {
+					if ex_idx.key_type == key_t {
+						emit_diag(c, file_id, s.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_index_signature")
+						break
+					}
+				}
 			}
 			member_builder_add_index_info(c, mb_mark, ct.Index_Info{
 				key_type    = key_t,
@@ -1022,11 +1097,9 @@ _type_from_type_reference :: proc(
 		return ct.TYPE_ERROR
 	}
 
-	// Follow import / re-export aliases.
-	if resolved, r_ok := _resolve_alias(c, sym_id); r_ok {
-		sym_id = resolved
-	}
-	sym_id = binder.get_canonical_symbol(c.pb, sym_id)
+	// Follow import / re-export aliases, stopping at any merged symbol that carries a
+	// type meaning (`export type X` merged with `export * as X from "./mod"`).
+	sym_id = _resolve_type_alias_target(c, sym_id)
 	sym := binder.get_symbol(c.pb, sym_id)
 	if sym == nil {
 		return ct.TYPE_ERROR
@@ -2045,9 +2118,7 @@ _resolve_non_generic_mapped_alias :: proc(
 		c.declared_types[sym_id] = mapped_id
 	}
 
-	if n.type_annotation != nil && !direct_keyof && name_t == ct.TYPE_NONE &&
-		!could_contain_type_variables(c, constraint_t) &&
-		_type_node_refs_resolving_alias(c, file_id, n.type_annotation) {
+	if n.type_annotation != nil && _type_node_refs_resolving_alias(c, file_id, n.type_annotation) {
 		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
 			type_id   = mapped_id,
 			file_id   = file_id,
@@ -2109,11 +2180,10 @@ _type_from_mapped_type :: proc(
 	ro_mod := _mapped_mod_from_ast(n.readonly)
 	opt_mod := _mapped_mod_from_ast(n.optional)
 
-	// Defer mapped type template resolution inside recursive alias unions/intersections
-	// (e.g. `type JsonifiableObject = { [K in string]: Jsonifiable | undefined } | { toJSON: ... }`).
+	// Defer mapped type template resolution inside recursive aliases
+	// (e.g. `type DeepReadonly<T> = { readonly [P in keyof T]: DeepReadonly<T[P]> }`,
+	// `type JsonifiableObject = { [K in string]: Jsonifiable | undefined } | { toJSON: ... }`).
 	if c.resolving_type_alias_depth > 0 && n.type_annotation != nil &&
-		!direct_keyof && name_t == ct.TYPE_NONE &&
-		!could_contain_type_variables(c, constraint_t) &&
 		_type_node_refs_resolving_alias(c, file_id, n.type_annotation) {
 		mapped_id, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
 			decl            = binder.Node_Ref{file = file_id, node = n.id},
@@ -2507,20 +2577,45 @@ _resolve_type_param_list_buf :: proc(
 		return nil, false
 	}
 	// First pass: register all type parameter shells so forward/mutual references (`<T, U extends T>`) resolve!
+	any_created := false
 	for &tp, i in decl.params {
-		out[i] = _get_or_make_type_param_shell(c, file_id, &tp)
+		id, created := _get_or_make_type_param_shell(c, file_id, &tp)
+		out[i] = id
+		if created {
+			any_created = true
+		}
 	}
-	// Second pass: resolve constraints & defaults, tracking newly resolved defaults to validate once.
+	if any_created && c.diags != nil && len(decl.params) >= 2 {
+		for i in 1 ..< len(decl.params) {
+			ni := decl.params[i].name
+			if ni == nil || ni.name == "" {
+				continue
+			}
+			for j in 0 ..< i {
+				nj := decl.params[j].name
+				if nj != nil && nj.name == ni.name {
+					emit_diag(c, file_id, ni.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_type_param", "", ni.name)
+					break
+				}
+			}
+		}
+	}
+	// Second pass: resolve constraints & defaults, tracking newly resolved bounds to validate once.
+	con_stack: [8]bool
 	def_stack: [8]bool
+	just_resolved_con: []bool
 	just_resolved_def: []bool
 	def_heap := false
 	if len(decl.params) <= len(def_stack) {
+		just_resolved_con = con_stack[:len(decl.params)]
 		just_resolved_def = def_stack[:len(decl.params)]
 	} else {
+		just_resolved_con, _ = make([]bool, len(decl.params), c.heap_alloc)
 		just_resolved_def, _ = make([]bool, len(decl.params), c.heap_alloc)
 		def_heap = true
 	}
 	defer if def_heap {
+		delete(just_resolved_con, c.heap_alloc)
 		delete(just_resolved_def, c.heap_alloc)
 	}
 
@@ -2528,10 +2623,24 @@ _resolve_type_param_list_buf :: proc(
 		if out[i] == ct.TYPE_ERROR {
 			continue
 		}
-		just_resolved_def[i] = _resolve_type_param_bounds(c, file_id, &tp, out[i])
+		just_resolved_con[i], just_resolved_def[i] = _resolve_type_param_bounds(c, file_id, &tp, out[i])
 	}
 
-	// Third pass: verify TS2344 (`default_type` must satisfy `constraint`) once all constraints are populated.
+	// Third pass: detect direct/indirect circular type-parameter constraints (`T extends T`, `T extends U, U extends T` -> TS2313)
+	// without false-positiving on valid F-bounded polymorphism (`T extends Comparable<T>`).
+	if c.diags != nil {
+		for &tp, i in decl.params {
+			if !just_resolved_con[i] || tp.constraint == nil || out[i] == ct.TYPE_ERROR {
+				continue
+			}
+			if _has_circular_type_param_constraint(c, out[i]) {
+				tp_name := tp.name.name if tp.name != nil else ""
+				emit_diag(c, file_id, tp.span, diag.DIAG_T_CIRCULAR_TYPE, "circular_type_param_constraint", "", tp_name)
+			}
+		}
+	}
+
+	// Fourth pass: verify TS2344 (`default_type` must satisfy `constraint`) once all constraints are populated.
 	if c.diags != nil {
 		for &tp, i in decl.params {
 			if !just_resolved_def[i] || tp.constraint == nil || tp.default_type == nil || out[i] == ct.TYPE_ERROR {
@@ -2559,8 +2668,12 @@ _get_or_make_type_param :: proc(
 	file_id: binder.File_Id,
 	tp: ^ast.Ts_Type_Parameter,
 ) -> ct.Type_Id {
-	id := _get_or_make_type_param_shell(c, file_id, tp)
-	just_def := _resolve_type_param_bounds(c, file_id, tp, id)
+	id, _ := _get_or_make_type_param_shell(c, file_id, tp)
+	just_con, just_def := _resolve_type_param_bounds(c, file_id, tp, id)
+	if just_con && c.diags != nil && tp.constraint != nil && _has_circular_type_param_constraint(c, id) {
+		tp_name := tp.name.name if tp.name != nil else ""
+		emit_diag(c, file_id, tp.span, diag.DIAG_T_CIRCULAR_TYPE, "circular_type_param_constraint", "", tp_name)
+	}
 	if just_def && c.diags != nil && tp.constraint != nil && tp.default_type != nil {
 		_check_type_param_default_constraint(c, file_id, tp, id)
 	}
@@ -2600,11 +2713,11 @@ _get_or_make_type_param_shell :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	tp: ^ast.Ts_Type_Parameter,
-) -> ct.Type_Id {
+) -> (ct.Type_Id, bool) {
 	sym_id := _node_symbol(c, file_id, tp.id)
 	if sym_id != binder.SYMBOL_ID_NONE && int(sym_id) < len(c.declared_types) {
 		if existing := c.declared_types[sym_id]; existing != ct.TYPE_NONE {
-			return existing
+			return existing, false
 		}
 	}
 	name := str.ATOM_NONE
@@ -2616,7 +2729,7 @@ _get_or_make_type_param_shell :: proc(
 	if sym_id != binder.SYMBOL_ID_NONE && int(sym_id) < len(c.declared_types) {
 		c.declared_types[sym_id] = id
 	}
-	return id
+	return id, true
 }
 
 @(private = "file")
@@ -2625,26 +2738,26 @@ _resolve_type_param_bounds :: proc(
 	file_id: binder.File_Id,
 	tp: ^ast.Ts_Type_Parameter,
 	tp_id: ct.Type_Id,
-) -> bool {
+) -> (just_resolved_con: bool, just_resolved_def: bool) {
 	data := ct.store_type_param(&c.store, tp_id)
 	if data == nil {
-		return false
+		return false, false
 	}
 	if tp.constraint != nil && data.constraint == ct.TYPE_NONE {
 		con := get_type_from_type_node(c, file_id, tp.constraint)
 		if d := ct.store_type_param(&c.store, tp_id); d != nil {
 			d.constraint = con
+			just_resolved_con = true
 		}
 	}
-	just_resolved_default := false
 	if tp.default_type != nil && ct.store_type_param(&c.store, tp_id).default_type == ct.TYPE_NONE {
 		def := get_type_from_type_node(c, file_id, tp.default_type)
 		if d := ct.store_type_param(&c.store, tp_id); d != nil {
 			d.default_type = def
-			just_resolved_default = true
+			just_resolved_def = true
 		}
 	}
-	return just_resolved_default
+	return just_resolved_con, just_resolved_def
 }
 
 @(require_results)
@@ -5488,8 +5601,11 @@ _property_key_atom :: proc(
 				}
 			}
 		} else {
-			// Evaluate computed key if it is a string/number literal or unique symbol type.
+			// Evaluate computed key and validate TS2464 / TS1166 / TS1169 / TS1170 / TS2465 / TS2466 / TS2467.
 			kt := check_expr(c, file_id, expr)
+			if c.diags != nil {
+				_validate_computed_property_key(c, file_id, expr, kt)
+			}
 			if lit := ct.store_literal(&c.store, kt); lit != nil {
 				if lit.kind == .String {
 					return lit.str_atom, true
@@ -5504,6 +5620,658 @@ _property_key_atom :: proc(
 		}
 	}
 	return str.ATOM_NONE, false
+}
+
+// =============================================================================
+// Type-Node Validation Helpers (TS2526, TS2313, Merged Export Type, Computed Keys)
+// =============================================================================
+
+@(private = "file", require_results)
+_resolve_type_alias_target :: proc(c: ^Checker, sym_id: binder.Symbol_Id) -> binder.Symbol_Id {
+	cur := binder.get_canonical_symbol(c.pb, sym_id)
+	sym := binder.get_symbol(c.pb, cur)
+	if sym == nil {
+		return cur
+	}
+	// If the symbol itself already has a type meaning (e.g. `export type X` merged with `export * as X`), stop!
+	if (sym.flags & binder.SYMBOL_TYPE_MASK) != {} {
+		return cur
+	}
+	if .Alias not_in sym.flags {
+		return cur
+	}
+	// Fast path: regular alias resolution lands on a symbol with a type meaning.
+	resolved, r_ok := _resolve_alias(c, cur)
+	if r_ok {
+		r_can := binder.get_canonical_symbol(c.pb, resolved)
+		if r_sym := binder.get_symbol(c.pb, r_can); r_sym != nil && (r_sym.flags & binder.SYMBOL_TYPE_MASK) != {} {
+			return r_can
+		}
+	}
+	// Slow path: step one alias hop at a time to stop at any intermediate merged `export type` + `export * as ns`!
+	step := cur
+	for _ in 0 ..< 16 {
+		s := binder.get_symbol(c.pb, step)
+		if s == nil {
+			break
+		}
+		if (s.flags & binder.SYMBOL_TYPE_MASK) != {} {
+			return step
+		}
+		if .Alias not_in s.flags {
+			break
+		}
+		info := binder.symbol_alias_info(c.pb, s)
+		if info == nil {
+			break
+		}
+		if info.kind == .Named_Import || info.kind == .Re_Export {
+			target_file, has_edge := binder.program_binder_get_module_edge(c.pb, info.file, info.specifier)
+			if !has_edge {
+				break
+			}
+			tf := binder.get_file(c.pb, target_file)
+			if tf == nil || tf.module_symbol == binder.SYMBOL_ID_NONE {
+				break
+			}
+			mod_sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, tf.module_symbol))
+			if mod_sym == nil || mod_sym.exports == binder.SYMBOL_TABLE_ID_NONE {
+				break
+			}
+			next_sym, found := binder.symbol_table_pool_get(&c.pb.tables, mod_sym.exports, info.export_name)
+			if !found {
+				break
+			}
+			next_can := binder.get_canonical_symbol(c.pb, next_sym)
+			if next_can == step {
+				break
+			}
+			step = next_can
+			continue
+		}
+		break
+	}
+	if r_ok {
+		return binder.get_canonical_symbol(c.pb, resolved)
+	}
+	return cur
+}
+
+// Match tsgo `getThisType` / `GetThisContainer` (`checker.go:23022-23034`):
+// polymorphic `this` type is valid ONLY inside a non-static member of a class or interface
+// (and inside a constructor body, NOT constructor parameter types).
+@(private = "file", require_results)
+_is_valid_polymorphic_this_type_pos :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	node_id: syntax.Node_Id,
+) -> bool {
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.parents) {
+		return true
+	}
+	prev := node_id
+	cur := f.parents[node_id]
+	in_fn_body := false
+	for _ in 0 ..< 128 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return false
+		}
+		#partial switch n in f.nodes[cur] {
+		case ^ast.Ts_Interface_Body:
+			return true
+		case ^ast.Method_Definition:
+			if n == nil || (.Static in n.flags) {
+				return false
+			}
+			if n.kind == .Constructor {
+				return in_fn_body
+			}
+			return true
+		case ^ast.Property_Definition:
+			return n != nil && (.Static not_in n.flags)
+		case ^ast.Accessor_Property:
+			return n != nil && (.Static not_in n.flags)
+		case ^ast.Static_Block:
+			return false
+		case ^ast.Ts_Index_Signature:
+			if n != nil {
+				parent_id := f.parents[cur]
+				if parent_id != syntax.NODE_ID_NONE && int(parent_id) < len(f.nodes) {
+					if _, in_cls_body := f.nodes[parent_id].(^ast.Class_Body); in_cls_body {
+						return !n.static
+					}
+				}
+			}
+		case ^ast.Object_Method_Property:
+			return false
+		case ^ast.Function_Node:
+			if n != nil {
+				in_fn_body = n.body != nil && prev == n.body.id
+				parent_id := f.parents[cur]
+				if parent_id != syntax.NODE_ID_NONE && int(parent_id) < len(f.nodes) {
+					if _, is_md := f.nodes[parent_id].(^ast.Method_Definition); is_md {
+						prev = cur
+						cur = parent_id
+						continue
+					}
+				}
+			}
+			return false
+		case ^ast.Class_Node, ^ast.Ts_Interface_Declaration, ^ast.Ts_Module_Declaration, ^ast.Program:
+			return false
+		}
+		prev = cur
+		cur = f.parents[cur]
+	}
+	return false
+}
+
+// Detect direct/indirect circular type-parameter constraints (`T extends T`, `T extends U, U extends T`,
+// `T extends U | string, U extends T`) without false-positiving on F-bounded polymorphism (`T extends Comparable<T>`).
+@(private = "file", require_results)
+_has_circular_type_param_constraint :: proc(c: ^Checker, start_tp: ct.Type_Id) -> bool {
+	visited: [16]ct.Type_Id = ---
+	v_len := 0
+	return _has_circular_tp_constraint_rec(c, start_tp, start_tp, &visited, &v_len)
+}
+
+@(private = "file", require_results)
+_has_circular_tp_constraint_rec :: proc(
+	c: ^Checker,
+	start_tp: ct.Type_Id,
+	cur: ct.Type_Id,
+	visited: ^[16]ct.Type_Id,
+	v_len: ^int,
+) -> bool {
+	con := get_type_param_constraint(c, cur)
+	if con == ct.TYPE_NONE || con == ct.TYPE_ERROR {
+		return false
+	}
+	return _constraint_reaches_tp(c, start_tp, con, visited, v_len)
+}
+
+@(private = "file", require_results)
+_constraint_reaches_tp :: proc(
+	c: ^Checker,
+	start_tp: ct.Type_Id,
+	con: ct.Type_Id,
+	visited: ^[16]ct.Type_Id,
+	v_len: ^int,
+) -> bool {
+	if con == start_tp {
+		return true
+	}
+	#partial switch ct.store_kind(&c.store, con) {
+	case .Type_Parameter:
+		for k in 0 ..< v_len^ {
+			if visited[k] == con {
+				return false
+			}
+		}
+		if v_len^ >= len(visited) {
+			return false
+		}
+		visited[v_len^] = con
+		v_len^ += 1
+		return _has_circular_tp_constraint_rec(c, start_tp, con, visited, v_len)
+	case .Union:
+		if u := ct.store_union(&c.store, con); u != nil {
+			for m in u.types {
+				if _constraint_reaches_tp(c, start_tp, m, visited, v_len) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, con); inter != nil {
+			for m in inter.types {
+				if _constraint_reaches_tp(c, start_tp, m, visited, v_len) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_has_diag_at_span :: proc "contextless" (c: ^Checker, file_id: binder.File_Id, span: sp.Span) -> bool {
+	if c == nil || c.diags == nil {
+		return false
+	}
+	sid := source_id_for_file(c, file_id)
+	items := c.diags.items[:]
+	start := max(0, len(items) - 32)
+	for i := len(items) - 1; i >= start; i -= 1 {
+		if items[i].source_id == sid && items[i].span == span {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_entity_name_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := expr
+	for _ in 0 ..< 32 {
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			if e == nil {
+				return false
+			}
+			cur = e.expression
+		case ^ast.Ident_Ref:
+			return e != nil
+		case ^ast.Static_Member_Expr:
+			if e == nil {
+				return false
+			}
+			cur = e.object
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_validate_computed_property_key :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+	kt: ct.Type_Id,
+) {
+	if expr == nil || c.diags == nil || _should_suppress_diags_for_file(c, file_id) {
+		return
+	}
+	expr_span := ast.expr_span(expr)
+	if _has_diag_at_span(c, file_id, expr_span) {
+		return
+	}
+
+	// 1. TS2464: computed property name expression must be assignable to `string | number | symbol | any`,
+	//    and never purely `null` / `undefined` (even under `!strictNullChecks`).
+	kf := ct.store_flags(&c.store, kt)
+	type_valid := true
+	if (.Null in kf) || (.Undefined in kf) {
+		type_valid = false
+	} else if (kf & (ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_ES_SYMBOL_LIKE | ct.Type_Flags{.Any, .Error_Flag, .Never})) == {} {
+		key_types := [3]ct.Type_Id{ct.TYPE_STRING, ct.TYPE_NUMBER, ct.TYPE_ES_SYMBOL}
+		prop_key_union, _ := ct.make_union(&c.store, key_types[:])
+		if !is_type_assignable_to(c, kt, prop_key_union) {
+			type_valid = false
+		}
+	}
+	if !type_valid {
+		emit_diag(
+			c,
+			file_id,
+			expr_span,
+			diag.DIAG_T_INVALID_INDEX,
+			"computed_prop_invalid_type",
+			"string | number | symbol | any",
+			"",
+			"computed property name must be of type 'string', 'number', 'symbol', or 'any'",
+		)
+	}
+
+	// Inspect immediate AST parent to classify declaration context.
+	f := binder.get_file(c.pb, file_id)
+	expr_id := ast.expr_id(expr)
+	if f == nil || expr_id == syntax.NODE_ID_NONE || int(expr_id) >= len(f.parents) {
+		return
+	}
+	parent_id := f.parents[expr_id]
+	if parent_id == syntax.NODE_ID_NONE || int(parent_id) >= len(f.nodes) {
+		return
+	}
+
+	is_interface_member := false
+	is_type_literal_member := false
+	is_class_prop := false
+	is_class_member := false
+	is_ambient_class_member := false
+	is_object_in_arrow := false
+	enclosing_tparams: ^ast.Ts_Type_Parameter_Declaration = nil
+
+	#partial switch pn in f.nodes[parent_id] {
+	case ^ast.Ts_Property_Signature, ^ast.Ts_Method_Signature:
+		gp_id := f.parents[parent_id]
+		if gp_id != syntax.NODE_ID_NONE && int(gp_id) < len(f.nodes) {
+			#partial switch gp in f.nodes[gp_id] {
+			case ^ast.Ts_Interface_Body:
+				is_interface_member = true
+				ggp_id := f.parents[gp_id]
+				if ggp_id != syntax.NODE_ID_NONE && int(ggp_id) < len(f.nodes) {
+					if iface, ok := f.nodes[ggp_id].(^ast.Ts_Interface_Declaration); ok && iface != nil {
+						enclosing_tparams = iface.type_parameters
+					}
+				}
+			case ^ast.Ts_Type_Literal:
+				is_type_literal_member = true
+			}
+		}
+	case ^ast.Property_Definition:
+		is_class_member = true
+		is_class_prop = true
+		is_ambient_class_member, enclosing_tparams = _computed_key_class_context(f, parent_id)
+	case ^ast.Accessor_Property:
+		is_class_member = true
+		is_class_prop = true
+		is_ambient_class_member, enclosing_tparams = _computed_key_class_context(f, parent_id)
+	case ^ast.Method_Definition:
+		is_class_member = true
+		is_ambient_class_member, enclosing_tparams = _computed_key_class_context(f, parent_id)
+		if pn != nil && pn.value != nil && pn.value.body == nil {
+			is_class_prop = true
+		}
+	case ^ast.Object_Property, ^ast.Object_Method_Property:
+		// Check if this object literal is inside an arrow function (where `super` in computed key is TS2466).
+		walk_id := f.parents[parent_id]
+		for _ in 0 ..< 32 {
+			if walk_id == syntax.NODE_ID_NONE || int(walk_id) >= len(f.nodes) {
+				break
+			}
+			#partial switch wn in f.nodes[walk_id] {
+			case ^ast.Arrow_Function_Expr:
+				is_object_in_arrow = true
+				walk_id = syntax.NODE_ID_NONE
+				continue
+			case ^ast.Function_Node, ^ast.Method_Definition, ^ast.Class_Node, ^ast.Program:
+				walk_id = syntax.NODE_ID_NONE
+				continue
+			}
+			walk_id = f.parents[walk_id]
+		}
+	}
+
+	// 2. TS1169 / TS1170 / TS1166: literal or unique symbol requirement.
+	if type_valid {
+		is_simple_lit_or_sym := (kf & ct.Type_Flags{.Error_Flag, .Never, .Unique_ES_Symbol, .String_Literal, .Number_Literal}) != {}
+		if !is_simple_lit_or_sym {
+			if is_interface_member {
+				emit_diag(c, file_id, expr_span, diag.DIAG_T_INVALID_INTERFACE, "computed_prop_interface_literal", "literal or unique symbol")
+			} else if is_type_literal_member {
+				emit_diag(c, file_id, expr_span, diag.DIAG_T_INVALID_TYPE_ANNOTATION, "computed_prop_type_literal", "literal or unique symbol")
+			} else if is_ambient_class_member {
+				emit_diag(c, file_id, expr_span, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, "computed_prop_ambient_literal", "literal or unique symbol")
+			} else if is_class_prop && !_is_entity_name_expr(expr) {
+				emit_diag(c, file_id, expr_span, diag.DIAG_T_INVALID_TYPE_ANNOTATION, "computed_prop_class_literal", "literal or unique symbol")
+			}
+		}
+	}
+
+	// 3. TS2465 (`this`), TS2466 (`super`), TS2467 (enclosing class/interface type parameter).
+	if is_class_member || is_object_in_arrow || (enclosing_tparams != nil && len(enclosing_tparams.params) > 0) {
+		_scan_computed_key_expr(c, file_id, expr, is_class_member, is_class_member, is_object_in_arrow, enclosing_tparams, 0)
+	}
+}
+
+@(private = "file", require_results)
+_computed_key_class_context :: proc "contextless" (
+	f: ^binder.File_Bind_Result,
+	member_id: syntax.Node_Id,
+) -> (is_ambient: bool, tparams: ^ast.Ts_Type_Parameter_Declaration) {
+	if f == nil || member_id == syntax.NODE_ID_NONE || int(member_id) >= len(f.parents) {
+		return false, nil
+	}
+	body_id := f.parents[member_id]
+	if body_id == syntax.NODE_ID_NONE || int(body_id) >= len(f.parents) {
+		return false, nil
+	}
+	cls_id := f.parents[body_id]
+	if cls_id == syntax.NODE_ID_NONE || int(cls_id) >= len(f.nodes) {
+		return false, nil
+	}
+	if cls, ok := f.nodes[cls_id].(^ast.Class_Node); ok && cls != nil {
+		return (.Declare in cls.flags), cls.type_parameters
+	}
+	return false, nil
+}
+
+@(private = "file")
+_scan_computed_key_expr :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+	forbid_this: bool,
+	forbid_super: bool,
+	forbid_super_call: bool,
+	enclosing_tparams: ^ast.Ts_Type_Parameter_Declaration,
+	depth: int,
+) {
+	if expr == nil || depth > 32 {
+		return
+	}
+	#partial switch e in expr {
+	case ^ast.This_Expr:
+		if forbid_this && e != nil {
+			emit_diag(c, file_id, e.span, diag.DIAG_T_THIS_CONTEXT, "computed_prop_this", "", "this")
+		}
+	case ^ast.Super_Expr:
+		if forbid_super && e != nil {
+			emit_diag(c, file_id, e.span, diag.DIAG_T_THIS_CONTEXT, "computed_prop_super", "", "super")
+		}
+	case ^ast.Paren_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.expression, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Unary_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.argument, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Update_Expr:
+		if e != nil {
+			#partial switch arg in e.argument {
+			case ^ast.Static_Member_Expr:
+				if arg != nil {
+					_scan_computed_key_expr(c, file_id, arg.object, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+				}
+			case ^ast.Computed_Member_Expr:
+				if arg != nil {
+					_scan_computed_key_expr(c, file_id, arg.object, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+					_scan_computed_key_expr(c, file_id, arg.expression, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+				}
+			}
+		}
+	case ^ast.Binary_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.left, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			_scan_computed_key_expr(c, file_id, e.right, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Logical_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.left, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			_scan_computed_key_expr(c, file_id, e.right, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Conditional_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.test, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			_scan_computed_key_expr(c, file_id, e.consequent, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			_scan_computed_key_expr(c, file_id, e.alternate, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Sequence_Expr:
+		if e != nil {
+			for sub in e.expressions {
+				_scan_computed_key_expr(c, file_id, sub, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			}
+		}
+	case ^ast.Static_Member_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.object, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Computed_Member_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.object, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			_scan_computed_key_expr(c, file_id, e.expression, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Call_Expr:
+		if e != nil {
+			if forbid_super_call && !forbid_super {
+				if sup, is_sup := e.callee.(^ast.Super_Expr); is_sup && sup != nil {
+					emit_diag(c, file_id, sup.span, diag.DIAG_T_THIS_CONTEXT, "computed_prop_super", "", "super")
+				}
+			}
+			_scan_computed_key_expr(c, file_id, e.callee, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			if e.type_arguments != nil && enclosing_tparams != nil {
+				for ta in e.type_arguments.params {
+					_scan_computed_key_type(c, file_id, ta, enclosing_tparams, depth + 1)
+				}
+			}
+			for arg in e.arguments {
+				if ae, ok := ast.argument_as_expr(arg); ok {
+					_scan_computed_key_expr(c, file_id, ae, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+				} else if se, is_sp := arg.(^ast.Spread_Element); is_sp && se != nil {
+					_scan_computed_key_expr(c, file_id, se.argument, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+				}
+			}
+		}
+	case ^ast.New_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.callee, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			if e.type_arguments != nil && enclosing_tparams != nil {
+				for ta in e.type_arguments.params {
+					_scan_computed_key_type(c, file_id, ta, enclosing_tparams, depth + 1)
+				}
+			}
+			for arg in e.arguments {
+				if ae, ok := ast.argument_as_expr(arg); ok {
+					_scan_computed_key_expr(c, file_id, ae, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+				}
+			}
+		}
+	case ^ast.Template_Literal:
+		if e != nil {
+			for sub in e.expressions {
+				_scan_computed_key_expr(c, file_id, sub, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			}
+		}
+	case ^ast.Tagged_Template_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.tag, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			if e.type_arguments != nil && enclosing_tparams != nil {
+				for ta in e.type_arguments.params {
+					_scan_computed_key_type(c, file_id, ta, enclosing_tparams, depth + 1)
+				}
+			}
+			if e.quasi != nil {
+				for sub in e.quasi.expressions {
+					_scan_computed_key_expr(c, file_id, sub, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+				}
+			}
+		}
+	case ^ast.Ts_As_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.expression, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			if enclosing_tparams != nil {
+				_scan_computed_key_type(c, file_id, e.type_annotation, enclosing_tparams, depth + 1)
+			}
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.expression, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			if enclosing_tparams != nil {
+				_scan_computed_key_type(c, file_id, e.type_annotation, enclosing_tparams, depth + 1)
+			}
+		}
+	case ^ast.Ts_Type_Assertion:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.expression, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			if enclosing_tparams != nil {
+				_scan_computed_key_type(c, file_id, e.type_annotation, enclosing_tparams, depth + 1)
+			}
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.expression, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Ts_Instantiation_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.expression, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+			if e.type_arguments != nil && enclosing_tparams != nil {
+				for ta in e.type_arguments.params {
+					_scan_computed_key_type(c, file_id, ta, enclosing_tparams, depth + 1)
+				}
+			}
+		}
+	case ^ast.Assignment_Expr:
+		if e != nil {
+			_scan_computed_key_expr(c, file_id, e.right, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Array_Expr:
+		if e != nil {
+			for el in e.elements {
+				if ae, ok := ast.array_elem_as_expr(el); ok {
+					_scan_computed_key_expr(c, file_id, ae, forbid_this, forbid_super, forbid_super_call, enclosing_tparams, depth + 1)
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+_scan_computed_key_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	tn: ast.Ts_Type,
+	enclosing_tparams: ^ast.Ts_Type_Parameter_Declaration,
+	depth: int,
+) {
+	if tn == nil || enclosing_tparams == nil || depth > 32 {
+		return
+	}
+	#partial switch n in tn {
+	case ^ast.Ts_Type_Reference:
+		if n == nil {
+			return
+		}
+		if n.qualified == nil {
+			if sym_id, found := _resolve_type_name(c, file_id, n.id, ast.ts_type_ref_name(n)); found {
+				can := binder.get_canonical_symbol(c.pb, sym_id)
+				for &tp in enclosing_tparams.params {
+					if _node_symbol(c, file_id, tp.id) == can {
+						emit_diag(c, file_id, n.span, diag.DIAG_T_INVALID_TYPE_PARAM, "computed_prop_type_param", "", n.ident.name)
+						break
+					}
+				}
+			}
+		}
+		if n.type_arguments != nil {
+			for ta in n.type_arguments.params {
+				_scan_computed_key_type(c, file_id, ta, enclosing_tparams, depth + 1)
+			}
+		}
+	case ^ast.Ts_Parenthesized_Type:
+		if n != nil {
+			_scan_computed_key_type(c, file_id, n.type_annotation, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Ts_Array_Type:
+		if n != nil {
+			_scan_computed_key_type(c, file_id, n.element_type, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Ts_Union_Type:
+		if n != nil {
+			for m in n.types {
+				_scan_computed_key_type(c, file_id, m, enclosing_tparams, depth + 1)
+			}
+		}
+	case ^ast.Ts_Intersection_Type:
+		if n != nil {
+			for m in n.types {
+				_scan_computed_key_type(c, file_id, m, enclosing_tparams, depth + 1)
+			}
+		}
+	case ^ast.Ts_Indexed_Access_Type:
+		if n != nil {
+			_scan_computed_key_type(c, file_id, n.object_type, enclosing_tparams, depth + 1)
+			_scan_computed_key_type(c, file_id, n.index_type, enclosing_tparams, depth + 1)
+		}
+	case ^ast.Ts_Type_Operator:
+		if n != nil {
+			_scan_computed_key_type(c, file_id, n.type_annotation, enclosing_tparams, depth + 1)
+		}
+	}
 }
 
 @(private = "package", require_results)

@@ -903,13 +903,18 @@ eval_tuple_type :: proc(
 	raw_flags: []ct.Tuple_Elem_Flags,
 	raw_names: []str.Atom,
 	is_readonly: bool,
+	span: sp.Span = {},
 ) -> ct.Type_Id {
 	if len(raw_elems) == 0 {
 		t, _ := ct.make_tuple_type(&c.store, nil, nil, nil, is_readonly)
 		return t
 	}
 
-	// Check for `...never` (collapses tuple to `never`) and union variadic spreads (distribute!).
+	// Precompute cumulative variadic union cross-product upfront and check for `...never`.
+	// Rejects >= TEMPLATE_CROSS_PRODUCT_CAP (100,000) with TS2590 and skips distribution > TUPLE_DISTRIBUTION_CAP (256).
+	union_product := u64(1)
+	first_union_idx := -1
+	exceeds_complexity_cap := false
 	for el, i in raw_elems {
 		ef := raw_flags[i] if i < len(raw_flags) else ct.Tuple_Elem_Flags{.Required}
 		if .Variadic not_in ef {
@@ -920,34 +925,64 @@ eval_tuple_type :: proc(
 			return ct.TYPE_NEVER
 		}
 		if ct.store_kind(&c.store, u_el) == .Union {
-			u := ct.store_union(&c.store, u_el)
-			if u != nil && len(u.types) > 0 && len(u.types) <= TUPLE_DISTRIBUTION_CAP {
-				u_copy, u_err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
-				if u_err != nil {
-					return ct.TYPE_ERROR
+			if u := ct.store_union(&c.store, u_el); u != nil && len(u.types) > 0 {
+				if first_union_idx < 0 {
+					first_union_idx = i
 				}
-				defer delete(u_copy, c.heap_alloc)
-				copy(u_copy, u.types)
-
-				work_elems, w_err := make([]ct.Type_Id, len(raw_elems), c.heap_alloc)
-				if w_err != nil {
-					return ct.TYPE_ERROR
+				card := u64(len(u.types))
+				if card > 1 && !exceeds_complexity_cap {
+					if union_product >= (u64(TEMPLATE_CROSS_PRODUCT_CAP) + card - 1) / card {
+						exceeds_complexity_cap = true
+					} else {
+						union_product *= card
+					}
 				}
-				defer delete(work_elems, c.heap_alloc)
-				copy(work_elems, raw_elems)
-
-				results, r_err := make([]ct.Type_Id, len(u_copy), c.heap_alloc)
-				if r_err != nil {
-					return ct.TYPE_ERROR
-				}
-				defer delete(results, c.heap_alloc)
-				for m, mi in u_copy {
-					work_elems[i] = m
-					results[mi] = eval_tuple_type(c, work_elems, raw_flags, raw_names, is_readonly)
-				}
-				res, _ := ct.make_union(&c.store, results)
-				return res
 			}
+		}
+	}
+
+	if exceeds_complexity_cap {
+		emit_diag(
+			c,
+			c.cur_file,
+			span,
+			diag.DIAG_T_TYPE_COMPLEXITY_LIMIT,
+			"tuple_cross_product_limit",
+			"",
+			"",
+			"variadic tuple union expansion exceeds complexity limit (100,000)",
+		)
+		return ct.TYPE_ERROR
+	}
+
+	if first_union_idx >= 0 && union_product <= u64(TUPLE_DISTRIBUTION_CAP) {
+		u_el := _unwrap_algebra_wrapper(c, raw_elems[first_union_idx])
+		if u := ct.store_union(&c.store, u_el); u != nil && len(u.types) > 0 {
+			u_copy, u_err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+			if u_err != nil {
+				return ct.TYPE_ERROR
+			}
+			defer delete(u_copy, c.heap_alloc)
+			copy(u_copy, u.types)
+
+			work_elems, w_err := make([]ct.Type_Id, len(raw_elems), c.heap_alloc)
+			if w_err != nil {
+				return ct.TYPE_ERROR
+			}
+			defer delete(work_elems, c.heap_alloc)
+			copy(work_elems, raw_elems)
+
+			results, r_err := make([]ct.Type_Id, len(u_copy), c.heap_alloc)
+			if r_err != nil {
+				return ct.TYPE_ERROR
+			}
+			defer delete(results, c.heap_alloc)
+			for m, mi in u_copy {
+				work_elems[first_union_idx] = m
+				results[mi] = eval_tuple_type(c, work_elems, raw_flags, raw_names, is_readonly, span)
+			}
+			res, _ := ct.make_union(&c.store, results)
+			return res
 		}
 	}
 
@@ -6790,7 +6825,7 @@ eval_template_literal_type :: proc(
 		}
 
 		if card > 1 {
-			if product > u64(TEMPLATE_CROSS_PRODUCT_CAP) / card {
+			if product >= (u64(TEMPLATE_CROSS_PRODUCT_CAP) + card - 1) / card {
 				emit_diag(
 					c,
 					c.cur_file,
