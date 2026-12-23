@@ -41,6 +41,24 @@ check_jsx_element :: proc(
 
 	// 1. Intrinsic elements (`<div />`, `<svg:path />`, `<my-element />`).
 	if _is_jsx_intrinsic_name(open.name) {
+		// TS2639: React components cannot include JSX namespace names (e.g. `<A:foo />`)
+		// when JSX transform is enabled (`react` / `react-jsx` / `react-jsxdev`).
+		if ns_name, is_ns := open.name.(^ast.Jsx_Namespaced_Name); is_ns && ns_name != nil {
+			if c.opts.jsx == .React || c.opts.jsx == .React_JSX || c.opts.jsx == .React_JSX_Dev {
+				if !_is_intrinsic_jsx_ident(ns_name.namespace.name) {
+					emit_diag(
+						c,
+						file_id,
+						ns_name.span,
+						diag.DIAG_T_JSX_INVALID_COMPONENT,
+						"jsx_namespaced_component",
+						"lowercase intrinsic namespace",
+						ns_name.namespace.name,
+					)
+				}
+			}
+		}
+
 		if open.type_arguments != nil && len(open.type_arguments.params) > 0 {
 			for ta in open.type_arguments.params {
 				_ = get_type_from_type_node(c, file_id, ta)
@@ -184,7 +202,7 @@ check_jsx_element :: proc(
 	// Final attribute check against the chosen signature's props type.
 	if matched_ok {
 		attrs_t := _build_jsx_attributes_type(c, file_id, e, ns_sym, target_props, false)
-		if target_props != ct.TYPE_ANY && target_props != ct.TYPE_ERROR && target_props != ct.TYPE_NONE &&
+		if target_props != ct.TYPE_ANY && target_props != ct.TYPE_ERROR && target_props != ct.TYPE_NONE && target_props != ct.TYPE_UNKNOWN &&
 			attrs_t != ct.TYPE_ANY && attrs_t != ct.TYPE_ERROR {
 			_ = check_type_assignable_to(c, attrs_t, target_props, file_id, tag_span, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
 		}
@@ -223,7 +241,7 @@ check_jsx_fragment :: proc(
 		return ct.TYPE_ERROR
 	}
 	open_id := f.id
-	_check_jsx_preconditions(c, file_id, f.span, open_id)
+	_check_jsx_preconditions(c, file_id, f.span, open_id, true)
 
 	// In classic `.React` mode, setting `jsxFactory` (or `@jsx`) without `jsxFragmentFactory` (or `@jsxFrag`) is an error.
 	if c.opts.jsx == .React {
@@ -265,6 +283,7 @@ _check_jsx_preconditions :: proc(
 	file_id: binder.File_Id,
 	err_span: sp.Span,
 	node_id: syntax.Node_Id,
+	is_fragment: bool = false,
 ) {
 	if c.opts.jsx == .None {
 		emit_diag(
@@ -276,21 +295,78 @@ _check_jsx_preconditions :: proc(
 			"--jsx option",
 			"JSX",
 		)
+		return
 	}
-	if c.opts.no_implicit_any {
-		ns_sym := _resolve_jsx_namespace(c, file_id, node_id)
-		if _get_jsx_type(c, ns_sym, c.atom_jsx_element) == ct.TYPE_NONE {
-			emit_diag(
-				c,
-				file_id,
-				err_span,
-				diag.DIAG_T_JSX_MISSING_ELEMENT_TYPE,
-				"jsx_missing_element_type",
-				"JSX.Element",
-				"any",
-			)
+	// TS2874: In classic `.React` mode (when not using automatic `jsx-runtime`), the JSX factory
+	// root identifier (`@jsx` pragma -> `jsxFactory` -> `"React"`, plus fragment factory for `<>`)
+	// must be in scope as a value!
+	if c.opts.jsx == .React {
+		meta := _get_file_meta(c, file_id)
+		has_auto_runtime := meta != nil && (meta.jsx_runtime_file_id != binder.FILE_ID_NONE || len(meta.jsx_runtime_spec) > 0)
+		if !has_auto_runtime {
+			factory_root := "React"
+			if meta != nil && len(meta.jsx_pragmas.jsx_factory) > 0 {
+				factory_root = _first_dotted_ident(meta.jsx_pragmas.jsx_factory)
+			} else if len(c.opts.jsx_factory) > 0 {
+				factory_root = _first_dotted_ident(c.opts.jsx_factory)
+			}
+			_check_jsx_factory_in_scope(c, file_id, err_span, node_id, factory_root)
+			if is_fragment {
+				frag_factory := ""
+				if meta != nil && len(meta.jsx_pragmas.jsx_fragment_factory) > 0 {
+					frag_factory = _first_dotted_ident(meta.jsx_pragmas.jsx_fragment_factory)
+				} else if len(c.opts.jsx_fragment_factory) > 0 {
+					frag_factory = _first_dotted_ident(c.opts.jsx_fragment_factory)
+				}
+				if len(frag_factory) > 0 && frag_factory != "null" && frag_factory != factory_root {
+					_check_jsx_factory_in_scope(c, file_id, err_span, node_id, frag_factory)
+				}
+			}
 		}
 	}
+}
+
+@(private = "file")
+_check_jsx_factory_in_scope :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	err_span: sp.Span,
+	node_id: syntax.Node_Id,
+	ident_name: string,
+) {
+	if len(ident_name) == 0 || ident_name == "null" {
+		return
+	}
+	if atom, ok := lookup_pb_atom(c, ident_name); ok {
+		sym := binder.resolve_name(
+			c.pb,
+			file_id,
+			node_id,
+			atom,
+			binder.SYMBOL_VALUE_MASK | {.Alias},
+		)
+		if sym != binder.SYMBOL_ID_NONE {
+			return
+		}
+	}
+	emit_diag(
+		c,
+		file_id,
+		err_span,
+		diag.DIAG_T_CANNOT_FIND_NAME,
+		"jsx_factory_not_in_scope",
+		ident_name,
+		ident_name,
+	)
+}
+
+@(private = "file", require_results)
+_is_intrinsic_jsx_ident :: #force_inline proc "contextless" (name: string) -> bool {
+	if len(name) == 0 {
+		return false
+	}
+	ch := name[0]
+	return (ch >= 'a' && ch <= 'z') || ch == '_' || ch == '$'
 }
 
 @(private = "package", require_results)
@@ -645,6 +721,17 @@ _resolve_intrinsic_props_type :: proc(
 ) -> ct.Type_Id {
 	intr_t := _get_jsx_type(c, ns_sym, c.atom_intrinsic_elements)
 	if intr_t == ct.TYPE_NONE || intr_t == ct.TYPE_ERROR {
+		if c.opts.no_implicit_any {
+			emit_diag(
+				c,
+				file_id,
+				tag_span,
+				diag.DIAG_T_JSX_MISSING_ELEMENT_TYPE,
+				"jsx_missing_intrinsic_elements",
+				"JSX.IntrinsicElements",
+				"any",
+			)
+		}
 		return ct.TYPE_ANY
 	}
 	tag_atom := intern_str(c, tag_name)
@@ -736,7 +823,7 @@ _get_jsx_children_prop_name :: proc(c: ^Checker, ns_sym: binder.Symbol_Id) -> (s
 	}
 	container_t := _get_jsx_type(c, ns_sym, c.atom_element_children_attribute)
 	if container_t == ct.TYPE_NONE || container_t == ct.TYPE_ERROR {
-		return c.atom_children, true
+		return str.ATOM_NONE, false
 	}
 	if ct.store_kind(&c.store, container_t) == .Object {
 		ensure_object_members_resolved(c, container_t)
@@ -746,7 +833,7 @@ _get_jsx_children_prop_name :: proc(c: ^Checker, ns_sym: binder.Symbol_Id) -> (s
 			return props[0].name, true
 		}
 	}
-	return c.atom_children, true
+	return str.ATOM_NONE, false
 }
 
 // Returns `(prop_name_atom, has_named_prop, use_instance_directly)` from `JSX.ElementAttributesProperty`.
@@ -819,6 +906,10 @@ _get_effective_props_for_signature :: proc(
 	ctor_t: ct.Type_Id,
 	sig_id: ct.Sig_Id,
 	ref_kind: _Jsx_Ref_Kind,
+	file_id: binder.File_Id = binder.FILE_ID_NONE,
+	err_span: sp.Span = {},
+	has_attrs: bool = false,
+	report: bool = false,
 ) -> ct.Type_Id {
 	sig_ptr := ct.store_signature(&c.store, sig_id)
 	if sig_ptr == nil {
@@ -827,22 +918,36 @@ _get_effective_props_for_signature :: proc(
 	// Copy signature header by value because helper calls below may reallocate `c.store.signatures`.
 	sig := sig_ptr^
 
-	props_t := ct.TYPE_EMPTY_OBJECT
+	props_t := ct.TYPE_UNKNOWN
 	if ref_kind == .Component {
 		prop_atom, has_named, use_instance := _get_jsx_element_attributes_prop_name(c, ns_sym)
 		inst_t := sig.return_type
 		if has_named {
-			if p, ok := get_property_of_type(c, inst_t, prop_atom); ok {
+			if (ct.store_flags(&c.store, inst_t) & {.Any, .Error_Flag}) != {} {
+				props_t = inst_t
+			} else if p, ok := get_property_of_type(c, inst_t, prop_atom); ok {
 				props_t = p.type_id
 			} else {
-				props_t = ct.TYPE_EMPTY_OBJECT
+				// TS2607: JSX element class does not support attributes because it does not have a 'props' property.
+				if has_attrs && report && file_id != binder.FILE_ID_NONE {
+					emit_diag(
+						c,
+						file_id,
+						err_span,
+						diag.DIAG_T_JSX_INVALID_COMPONENT,
+						"jsx_class_no_props_property",
+						atom_str(c, prop_atom),
+						type_string(c, inst_t),
+					)
+				}
+				return ct.TYPE_UNKNOWN
 			}
 		} else if use_instance {
 			props_t = inst_t
 		} else if len(sig.params) > 0 {
 			props_t = sig.params[0].type_id
 		} else {
-			props_t = ct.TYPE_EMPTY_OBJECT
+			props_t = ct.TYPE_UNKNOWN
 		}
 
 		props_t = _apply_library_managed_attributes(c, ns_sym, ctor_t, props_t)
@@ -862,11 +967,12 @@ _get_effective_props_for_signature :: proc(
 		return _intersect_with_intrinsic_attributes(c, ns_sym, props_t)
 	}
 
-	// Function component: 1st parameter type, or `{}` when 0 parameters.
+	// Function component: 1st parameter type, or `unknown` when 0 parameters
+	// (which intersects cleanly with `JSX.IntrinsicAttributes` when present, matching TS).
 	if len(sig.params) > 0 {
 		props_t = sig.params[0].type_id
 	} else {
-		props_t = ct.TYPE_EMPTY_OBJECT
+		props_t = ct.TYPE_UNKNOWN
 	}
 	props_t = _apply_library_managed_attributes(c, ns_sym, ctor_t, props_t)
 	if props_t == ct.TYPE_ANY || props_t == ct.TYPE_ERROR {
@@ -953,6 +1059,8 @@ _instantiate_jsx_signature :: proc(
 	}
 	sig := sig_ptr^
 
+	has_attrs := len(e.opening_element.attributes) > 0
+
 	// Non-generic signature.
 	if len(sig.type_params) == 0 {
 		if ta_node != nil && len(ta_node.params) > 0 {
@@ -962,9 +1070,9 @@ _instantiate_jsx_signature :: proc(
 			if report {
 				emit_diag(c, file_id, ta_node.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic", "0 type arguments", "")
 			}
-			return sig_id_in, _get_effective_props_for_signature(c, ns_sym, tag_t, sig_id_in, ref_kind), false
+			return sig_id_in, _get_effective_props_for_signature(c, ns_sym, tag_t, sig_id_in, ref_kind, file_id, tag_span, has_attrs, report), false
 		}
-		return sig_id_in, _get_effective_props_for_signature(c, ns_sym, tag_t, sig_id_in, ref_kind), true
+		return sig_id_in, _get_effective_props_for_signature(c, ns_sym, tag_t, sig_id_in, ref_kind, file_id, tag_span, has_attrs, report), true
 	}
 
 	tparams, tp_err := make([]ct.Type_Id, len(sig.type_params), c.heap_alloc)
@@ -982,17 +1090,17 @@ _instantiate_jsx_signature :: proc(
 			if !report {
 				return ct.SIG_ID_NONE, ct.TYPE_ERROR, false
 			}
-			return sig_id_in, _get_effective_props_for_signature(c, ns_sym, tag_t, sig_id_in, ref_kind), true
+			return sig_id_in, _get_effective_props_for_signature(c, ns_sym, tag_t, sig_id_in, ref_kind, file_id, tag_span, has_attrs, report), true
 		}
 		mapper, _ := ct.make_array_mapper(&c.store, tparams, targs)
 		inst_id := instantiate_signature(c, sig_id_in, mapper, true)
-		return inst_id, _get_effective_props_for_signature(c, ns_sym, tag_t, inst_id, ref_kind), true
+		return inst_id, _get_effective_props_for_signature(c, ns_sym, tag_t, inst_id, ref_kind, file_id, tag_span, has_attrs, report), true
 	}
 
 	// 2. Generic type argument inference from JSX attributes + children!
 	// Pass 1: Build attributes object skipping context-sensitive callbacks (`x => ...`) so non-sensitive
 	// props like `items={[1, 2]}` establish clean inference candidates for `T`.
-	uninst_props := _get_effective_props_for_signature(c, ns_sym, tag_t, sig_id_in, ref_kind)
+	uninst_props := _get_effective_props_for_signature(c, ns_sym, tag_t, sig_id_in, ref_kind, file_id, tag_span, has_attrs, false)
 
 	diag_cp := len(c.diags.items) if c.diags != nil else 0
 	pass1_attrs := _build_jsx_attributes_type(c, file_id, e, ns_sym, uninst_props, true)
@@ -1000,7 +1108,10 @@ _instantiate_jsx_signature :: proc(
 		diag.bag_rewind(c.diags, diag_cp)
 	}
 
-	inferred := infer_types_for_jsx(c, tparams, pass1_attrs, uninst_props, &sig)
+	// Unwrap homomorphic mapped intersection targets (e.g. `Readonly<{ x?: boolean } & T>`)
+	// so JSX attribute inference matches `{ x?: boolean } & T` cleanly!
+	infer_target := _unwrap_jsx_homomorphic_mapped_target(c, uninst_props)
+	inferred := infer_types_for_jsx(c, tparams, pass1_attrs, infer_target, &sig)
 	defer delete(inferred, c.heap_alloc)
 
 	// Invalidate speculative node caches inside JSX attributes/children so final check runs
@@ -1038,7 +1149,48 @@ _instantiate_jsx_signature :: proc(
 	}
 
 	inst_id := instantiate_signature(c, sig_id_in, mapper, true)
-	return inst_id, _get_effective_props_for_signature(c, ns_sym, tag_t, inst_id, ref_kind), true
+	return inst_id, _get_effective_props_for_signature(c, ns_sym, tag_t, inst_id, ref_kind, file_id, tag_span, has_attrs, report), true
+}
+
+// Unwrap homomorphic mapped types over intersections (e.g. `Readonly<{ x?: boolean } & T>`)
+// for JSX attribute inference so `T` receives direct intersection inference candidates.
+@(private = "file", require_results)
+_unwrap_jsx_homomorphic_mapped_target :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id {
+	if target == ct.TYPE_NONE {
+		return target
+	}
+	if ct.store_kind(&c.store, target) == .Mapped {
+		if md := ct.store_mapped(&c.store, target); md != nil && md.name_type == ct.TYPE_NONE {
+			if idx := ct.store_index_type(&c.store, md.constraint_type); idx != nil {
+				inner := instantiate_type(c, idx.target, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else idx.target
+				if ct.store_kind(&c.store, inner) == .Intersection {
+					return inner
+				}
+			}
+		}
+	}
+	if ct.store_kind(&c.store, target) == .Intersection {
+		if inter := ct.store_intersection(&c.store, target); inter != nil && len(inter.types) > 0 {
+			m_stack: [8]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			changed := false
+			for m, i in members {
+				um := _unwrap_jsx_homomorphic_mapped_target(c, m)
+				if um != m {
+					members[i] = um
+					changed = true
+				}
+			}
+			if changed {
+				res, _ := ct.make_intersection(&c.store, members)
+				return res
+			}
+		}
+	}
+	return target
 }
 
 // Handle union component types (`FC<A> | ClassComp<B>`): extract each member's props and intersect them.
@@ -1228,7 +1380,13 @@ _build_jsx_attributes_type :: proc(
 				continue
 			}
 			has_spread = true
-			spread_t := check_expr(c, file_id, sp_attr.argument)
+			spread_ctx := ct.TYPE_NONE
+			if contextual_props != ct.TYPE_NONE && contextual_props != ct.TYPE_ANY && contextual_props != ct.TYPE_UNKNOWN {
+				if _, is_obj := ast.expr_without_parens(sp_attr.argument).(^ast.Object_Expr); is_obj {
+					spread_ctx = contextual_props
+				}
+			}
+			spread_t := check_expr(c, file_id, sp_attr.argument, spread_ctx)
 			sf := ct.store_flags(&c.store, spread_t)
 			if .Any in sf {
 				has_spread_any = true
