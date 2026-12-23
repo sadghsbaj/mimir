@@ -942,6 +942,7 @@ _walk_sig_for_variance :: proc(
 	sig_id: ct.Sig_Id,
 	pol: _Var_Polarity,
 	depth: int,
+	bivariant_callback: bool = false,
 ) {
 	if sig_id == ct.SIG_ID_NONE || ctx.acc.unmeasurable {
 		return
@@ -961,10 +962,14 @@ _walk_sig_for_variance :: proc(
 
 	// Method signatures (and all functions when `!strictFunctionTypes`) check parameters bivariantly,
 	// EXCEPT callback parameters (single-call-signature function types without type predicates),
-	// which TypeScript relates contravariantly so `Promise<T>.then(cb: (v: T) => R)` is covariant
-	// rather than bivariant (`tsgo` `relater.go:1581`)!
-	use_bivariant_params := is_method || !c.opts.strict_function_types
+	// which TypeScript relates under `SignatureCheckModeBivariantCallback` (`tsgo` `relater.go:1601, 1638-1645`):
+	//   - callback parameters are checked strictly covariantly (`_var_flip(_var_flip(pol)) == pol`), so
+	//     `Promise<T>.then(cb: (v: T) => R)` stays covariant in `T`;
+	//   - callback return types (and predicates) are checked bivariantly (`_var_compose(pol, {})`), so
+	//     `interface Foo<T> { add(cb: () => T): void }` stays covariant in `T` rather than invariant!
+	use_bivariant_params := !bivariant_callback && (is_method || !c.opts.strict_function_types)
 	param_pol := _var_compose(pol, {}) if use_bivariant_params else _var_flip(pol)
+	ret_pol := _var_compose(pol, {}) if bivariant_callback else pol
 
 	if this_param != ct.TYPE_NONE {
 		_walk_type_for_variance(ctx, this_param, param_pol, depth + 1)
@@ -975,19 +980,24 @@ _walk_sig_for_variance :: proc(
 
 	for pi in 0 ..< param_count {
 		pt := ct.store_signature(&c.store, sig_id).params[pi].type_id
-		eff_pol := param_pol
-		if use_bivariant_params && _is_callback_param_type(c, pt) {
-			eff_pol = _var_flip(pol)
+		if use_bivariant_params {
+			if cb_sig, is_cb := _get_callback_param_sig(c, pt); is_cb {
+				_walk_sig_for_variance(ctx, cb_sig, _var_flip(pol), depth + 1, bivariant_callback = true)
+				if ctx.acc.unmeasurable {
+					return
+				}
+				continue
+			}
 		}
-		_walk_type_for_variance(ctx, pt, eff_pol, depth + 1)
+		_walk_type_for_variance(ctx, pt, param_pol, depth + 1)
 		if ctx.acc.unmeasurable {
 			return
 		}
 	}
 
-	_walk_type_for_variance(ctx, ret_type, pol, depth + 1)
+	_walk_type_for_variance(ctx, ret_type, ret_pol, depth + 1)
 	if !ctx.acc.unmeasurable && pred_type != ct.TYPE_NONE {
-		_walk_type_for_variance(ctx, pred_type, pol, depth + 1)
+		_walk_type_for_variance(ctx, pred_type, ret_pol, depth + 1)
 	}
 }
 
@@ -1363,6 +1373,9 @@ _walk_type_for_variance :: proc(
 				if _is_always_true_conditional_ext(c, inst_check, inst_ext, cd.is_distributive) {
 					true_t := _resolve_cond_branch_silent(c, tid, true)
 					if true_t != ct.TYPE_NONE {
+						if cd.is_distributive {
+							ctx.acc.unreliable = true
+						}
 						_walk_type_for_variance(ctx, true_t, pol, depth + 1)
 						return
 					}
@@ -1462,11 +1475,20 @@ _walk_type_for_variance :: proc(
 		}
 		if con_mentions {
 			// Homomorphic `{ [P in keyof X]: ... }` without `as` key remapping is covariant in `X`
-			// for the key set; walk `X` with `pol` and check `template_type` below.
+			// for the key set; optional conditional-keyof mapped types (e.g. `{ [P in allKeys<T>]?: U[] }`)
+			// walk the key-domain conditional contravariantly (`_var_flip(pol)`) with `.Unreliable`;
+			// other non-`keyof` mapped key domains stay `Invariant | Unreliable`.
 			if md.name_type == ct.TYPE_NONE {
 				if idx_t := ct.store_index_type(&c.store, md.constraint_type); idx_t != nil {
 					mapped_idx_tgt := _apply_mapper_if_tp(c, idx_t.target, md.mapper)
 					_walk_type_for_variance(ctx, mapped_idx_tgt, pol, depth + 1)
+					if ctx.acc.unmeasurable {
+						return
+					}
+				} else if md.optional_mod == .Add && ct.store_kind(&c.store, md.constraint_type) == .Conditional {
+					ctx.acc.unreliable = true
+					con_t := instantiate_type(c, md.constraint_type, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else md.constraint_type
+					_walk_type_for_variance(ctx, con_t, _var_flip(pol), depth + 1)
 					if ctx.acc.unmeasurable {
 						return
 					}
@@ -1590,10 +1612,10 @@ _is_always_true_conditional_ext :: proc(
 	inst_check, inst_ext: ct.Type_Id,
 	is_distributive: bool,
 ) -> bool {
-	if !is_distributive && (inst_ext == ct.TYPE_UNKNOWN || inst_ext == ct.TYPE_ANY) {
+	if inst_ext == ct.TYPE_UNKNOWN || inst_ext == ct.TYPE_ANY {
 		return true
 	}
-	if ct.store_kind(&c.store, inst_check) == .Tuple && ct.store_kind(&c.store, inst_ext) == .Tuple {
+	if !is_distributive && ct.store_kind(&c.store, inst_check) == .Tuple && ct.store_kind(&c.store, inst_ext) == .Tuple {
 		chk_tup := ct.store_tuple(&c.store, inst_check)
 		ext_tup := ct.store_tuple(&c.store, inst_ext)
 		if chk_tup != nil && ext_tup != nil && len(chk_tup.elem_types) == 1 && len(ext_tup.elem_types) == 1 {
@@ -1618,22 +1640,38 @@ _resolve_cond_branch_silent :: proc(c: ^Checker, cond_id: ct.Type_Id, is_true: b
 	return res
 }
 
-// Check whether a conditional's false branch is top type (`unknown` or `any`), handling
-// both materialized branches and lazy AST branches without forcing full resolution when unnecessary.
+// Check whether a conditional's false branch is top type (`unknown` or `any`) — including chained
+// nested conditionals ending in `unknown`/`any` (e.g. `ZodFormattedError<T>`) — without forcing
+// full resolution when unnecessary.
 @(private = "file", require_results)
-_is_cond_false_top_type :: proc(c: ^Checker, cond_id: ct.Type_Id, cd: ct.Conditional_Data) -> bool {
+_is_cond_false_top_type :: proc(c: ^Checker, cond_id: ct.Type_Id, cd: ct.Conditional_Data, depth: int = 0) -> bool {
+	if depth >= 4 {
+		return false
+	}
 	if cd.false_type != ct.TYPE_NONE {
 		ft := _apply_mapper_if_tp(c, cd.false_type, cd.mapper)
-		return ft == ct.TYPE_UNKNOWN || ft == ct.TYPE_ANY
+		if ft == ct.TYPE_UNKNOWN || ft == ct.TYPE_ANY {
+			return true
+		}
+		if ct.store_kind(&c.store, ft) == .Conditional {
+			if sub_cd := ct.store_conditional(&c.store, ft); sub_cd != nil {
+				return _is_cond_false_top_type(c, ft, sub_cd^, depth + 1)
+			}
+		}
+		return false
 	}
 	if _has_real_decl(cd.decl) {
 		f := binder.get_file(c.pb, cd.decl.file)
 		if f != nil && int(cd.decl.node) < len(f.nodes) {
 			if cn, is_cn := f.nodes[cd.decl.node].(^ast.Ts_Conditional_Type); is_cn && cn != nil && cn.false_type != nil {
 				fn := cn.false_type
-				for {
+				for step := 0; step < 8; step += 1 {
 					if p, ok := fn.(^ast.Ts_Parenthesized_Type); ok && p != nil && p.type_annotation != nil {
 						fn = p.type_annotation
+						continue
+					}
+					if sub_cn, ok := fn.(^ast.Ts_Conditional_Type); ok && sub_cn != nil && sub_cn.false_type != nil {
+						fn = sub_cn.false_type
 						continue
 					}
 					break
@@ -1648,7 +1686,15 @@ _is_cond_false_top_type :: proc(c: ^Checker, cond_id: ct.Type_Id, cd: ct.Conditi
 		}
 	}
 	ft := _resolve_cond_branch_silent(c, cond_id, false)
-	return ft == ct.TYPE_UNKNOWN || ft == ct.TYPE_ANY
+	if ft == ct.TYPE_UNKNOWN || ft == ct.TYPE_ANY {
+		return true
+	}
+	if ct.store_kind(&c.store, ft) == .Conditional {
+		if sub_cd := ct.store_conditional(&c.store, ft); sub_cd != nil {
+			return _is_cond_false_top_type(c, ft, sub_cd^, depth + 1)
+		}
+	}
+	return false
 }
 
 // Verify `tid` is purely covariant (never contravariant or unmeasurable) in `ctx.target_tp`.
@@ -1677,15 +1723,15 @@ _is_type_covariant_in_tp :: proc(
 }
 
 @(private = "file", require_results)
-_is_callback_param_type :: proc(c: ^Checker, tid: ct.Type_Id) -> bool {
+_get_callback_param_sig :: proc(c: ^Checker, tid: ct.Type_Id) -> (ct.Sig_Id, bool) {
 	if tid < ct.TYPE_FIRST_DYNAMIC {
-		return false
+		return ct.SIG_ID_NONE, false
 	}
 	non_null := tid
 	if ct.store_kind(&c.store, tid) == .Union {
 		u := ct.store_union(&c.store, tid)
 		if u == nil {
-			return false
+			return ct.SIG_ID_NONE, false
 		}
 		found := ct.TYPE_NONE
 		for m in u.types {
@@ -1693,29 +1739,32 @@ _is_callback_param_type :: proc(c: ^Checker, tid: ct.Type_Id) -> bool {
 				continue
 			}
 			if found != ct.TYPE_NONE {
-				return false
+				return ct.SIG_ID_NONE, false
 			}
 			found = m
 		}
 		if found == ct.TYPE_NONE {
-			return false
+			return ct.SIG_ID_NONE, false
 		}
 		non_null = found
 	}
 	h := ct.store_header(&c.store, non_null)
 	if h == nil || h.kind != .Object || (.Class in h.object_flags) || (.Interface in h.object_flags) || (.Reference in h.object_flags) {
-		return false
+		return ct.SIG_ID_NONE, false
 	}
 	obj := ct.store_object(&c.store, non_null)
 	if obj == nil {
-		return false
+		return ct.SIG_ID_NONE, false
 	}
 	calls := ct.object_call_sigs(&c.store, obj)
 	if len(calls) != 1 || len(ct.object_props(&c.store, obj)) > 0 || len(ct.object_construct_sigs(&c.store, obj)) > 0 {
-		return false
+		return ct.SIG_ID_NONE, false
 	}
 	sig := ct.store_signature(&c.store, calls[0])
-	return sig != nil && sig.predicate.kind == .None
+	if sig == nil || sig.predicate.kind != .None {
+		return ct.SIG_ID_NONE, false
+	}
+	return calls[0], true
 }
 
 @(private = "file", require_results)
