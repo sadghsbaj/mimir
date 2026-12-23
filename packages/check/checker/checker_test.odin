@@ -3622,3 +3622,251 @@ test_oss_self_referential_classes_closures_and_subclass_this :: proc(t: ^testing
 		_expect_no_errors(t, &res)
 	}
 }
+
+@(test)
+test_interface_extends_mapped_omit_pick_and_intersection :: proc(t: ^testing.T) {
+	// 1. Concrete `extends Omit<Base, K>`, `Pick<Base, K>`, `Partial<Base>`, `Readonly<Base>`, and `A & B`.
+	{
+		res := _check_single(`
+			interface Base {
+				readonly kind: "base";
+				name: string;
+				count: number;
+				flag: boolean;
+			}
+
+			interface DerivedOmit extends Omit<Base, "count" | "flag"> {
+				count: string;
+				flag: "yes" | "no";
+			}
+
+			interface DerivedPick extends Pick<Base, "kind" | "name"> {
+				extra: number;
+			}
+
+			interface DerivedPartial extends Partial<Base> {}
+			interface DerivedReadonly extends Readonly<Base> {}
+
+			type Pair<T> = { left: T } & { right: string };
+			interface DerivedPair<T> extends Pair<T> {
+				tag: boolean;
+			}
+
+			declare const o: DerivedOmit;
+			const okKind: "base" = o.kind;
+			const okName: string = o.name;
+			const okCount: string = o.count;
+			const okFlag: "yes" | "no" = o.flag;
+
+			declare const p: DerivedPick;
+			const pKind: "base" = p.kind;
+			const pName: string = p.name;
+			const pExtra: number = p.extra;
+
+			const part: DerivedPartial = {};
+			const pair: DerivedPair<number> = { left: 1, right: "hi", tag: true };
+			declare const ro: DerivedReadonly;
+			const roName: string = ro.name;
+			void [okKind, okName, okCount, okFlag, pKind, pName, pExtra, part, pair, roName];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Generic `extends Omit<Base<TInput, TOutput, TIssue>, ...>` with explicit `out` variance annotations
+	//    (Valibot `BaseSchema` / `BaseSchemaAsync` pattern).
+	{
+		res := _check_single(`
+			interface BaseIssue<TInput> {
+				readonly input: TInput;
+				readonly message: string;
+			}
+
+			interface BaseSchema<out TInput, out TOutput, out TIssue extends BaseIssue<unknown>> {
+				readonly kind: "schema";
+				readonly type: string;
+				readonly async: false;
+				readonly reference: (...args: any[]) => BaseSchema<unknown, unknown, BaseIssue<unknown>>;
+				readonly "~types"?: {
+					readonly input: TInput;
+					readonly output: TOutput;
+					readonly issue: TIssue;
+				} | undefined;
+			}
+
+			interface BaseSchemaAsync<out TInput, out TOutput, out TIssue extends BaseIssue<unknown>>
+				extends Omit<BaseSchema<TInput, TOutput, TIssue>, "reference" | "async"> {
+				readonly async: true;
+				readonly reference: (...args: any[]) =>
+					| BaseSchema<unknown, unknown, BaseIssue<unknown>>
+					| BaseSchemaAsync<unknown, unknown, BaseIssue<unknown>>;
+			}
+
+			type InferIssue<T extends BaseSchema<unknown, unknown, BaseIssue<unknown>> | BaseSchemaAsync<unknown, unknown, BaseIssue<unknown>>> =
+				NonNullable<T["~types"]>["issue"];
+
+			interface ArraySchemaAsync<
+				TItem extends BaseSchema<unknown, unknown, BaseIssue<unknown>> | BaseSchemaAsync<unknown, unknown, BaseIssue<unknown>>,
+			> extends BaseSchemaAsync<unknown[], unknown[], InferIssue<TItem>> {
+				readonly type: "array";
+				readonly item: TItem;
+			}
+
+			declare const arr: ArraySchemaAsync<BaseSchemaAsync<string, number, BaseIssue<string>>>;
+			const k: "schema" = arr.kind;
+			const a: true = arr.async;
+			const tp: "array" = arr.type;
+			const iss: BaseIssue<string> | undefined = arr["~types"]?.issue;
+			void [k, a, tp, iss];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 3. Negative: non-picked properties do not exist, readonly from `Readonly<Base>` is enforced,
+	//    and incompatible overrides on non-omitted properties are still caught!
+	{
+		res := _check_single(`
+			interface Base {
+				a: string;
+				b: number;
+			}
+			interface OnlyA extends Pick<Base, "a"> {}
+			declare const onlyA: OnlyA;
+			const missing = onlyA.b;
+
+			interface RoBase extends Readonly<Base> {}
+			declare const ro: RoBase;
+			ro.a = "nope";
+
+			interface BadOverride extends Omit<Base, "b"> {
+				a: number;
+			}
+			void [missing, BadOverride];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 1)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_READONLY_ASSIGN), 1)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CLASS_IMPLEMENTS), 1)
+	}
+}
+
+@(test)
+test_globalthis_qualified_type_reference :: proc(t: ^testing.T) {
+	// 1. Positive: `globalThis.ResponseInit` bypasses local `interface ResponseInit<T>`,
+	//    `globalThis.Record<K, V>` instantiates generic global aliases, chained `globalThis.Ns.Type`,
+	//    and `interface extends globalThis.ResponseInit` all resolve cleanly.
+	{
+		files := [?]program.Memory_File{
+			{
+				path    = "/gt/globals.d.ts",
+				content = `
+					declare namespace GlobalIntl {
+						interface DateFormat {
+							locale: string;
+						}
+					}
+				`,
+			},
+			{
+				path    = "/gt/main.ts",
+				content = `
+					export {};
+					interface ResponseInit<T extends number = 200> {
+						customStatus: T;
+					}
+
+					const makeResp = (body?: string, init?: globalThis.ResponseInit): Response =>
+						new Response(body, init);
+
+					interface ExtendedInit extends globalThis.ResponseInit {
+						extra?: boolean;
+					}
+
+					const rec: globalThis.Record<string, number> = { a: 1 };
+					const fmt: globalThis.GlobalIntl.DateFormat = { locale: "en-US" };
+					const ext: ExtendedInit = { status: 200, statusText: "OK", extra: true };
+					const local: ResponseInit<201> = { customStatus: 201 };
+					void [makeResp, rec, fmt, ext, local];
+				`,
+			},
+		}
+		roots := [?]string{"/gt/globals.d.ts", "/gt/main.ts"}
+		res := check_memory_files(files[:], roots[:], program.default_load_config(), context.allocator)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Negative: non-existent `globalThis.DoesNotExist` errors, and local `namespace globalThis` shadows globals.
+	{
+		res := _check_single(`
+			const bad1: globalThis.DoesNotExist = 1;
+			void bad1;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CANNOT_FIND_NAME), 1)
+	}
+	{
+		res := _check_single(`
+			namespace globalThis {
+				export type OnlyLocal = string;
+			}
+			const ok: globalThis.OnlyLocal = "hi";
+			const shadowed: globalThis.ResponseInit = {};
+			void [ok, shadowed];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CANNOT_FIND_NAME), 1)
+	}
+}
+
+@(test)
+test_generic_class_polymorphic_this_fluent_chaining :: proc(t: ^testing.T) {
+	// 1. Positive: polymorphic `: this` chaining on a generic class and its subclass, plus `asGeneric(): Box<T>`.
+	{
+		res := _check_single(`
+			class Box<T = any> {
+				items: T[] = [];
+
+				self(): this {
+					const again: this = this;
+					return again;
+				}
+
+				asGeneric(): Box<T> {
+					return this;
+				}
+			}
+
+			class SubBox extends Box<string> {
+				tag = "sub";
+			}
+
+			const sub: SubBox = new SubBox().self();
+			const tag: string = sub.tag;
+			const generic: Box<string> = sub.asGeneric();
+			void [sub, tag, generic];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Negative: `this` inside `class Box<T>` is NOT assignable to unrelated concrete `Box<number>`.
+	{
+		res := _check_single(`
+			class Box<T> {
+				value!: T;
+				bad(): Box<number> {
+					return this;
+				}
+			}
+			void Box;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, !res.ok)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+}

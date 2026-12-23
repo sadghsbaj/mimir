@@ -1547,11 +1547,22 @@ _eval_intrinsic_type_alias :: proc(
 	sym: ^binder.Check_Symbol,
 	ref: ^ast.Ts_Type_Reference,
 ) -> ct.Type_Id {
-	if ref.type_arguments == nil || len(ref.type_arguments.params) != 1 {
-		emit_diag(c, file_id, ref.span, diag.DIAG_T_TYPE_ARG_COUNT, "type_arg_count_mismatch")
+	return _eval_intrinsic_type_alias_args(c, file_id, sym, ref.type_arguments, ref.span)
+}
+
+@(private = "file", require_results)
+_eval_intrinsic_type_alias_args :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	sym: ^binder.Check_Symbol,
+	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
+	span: sp.Span,
+) -> ct.Type_Id {
+	if ta_node == nil || len(ta_node.params) != 1 {
+		emit_diag(c, file_id, span, diag.DIAG_T_TYPE_ARG_COUNT, "type_arg_count_mismatch")
 		return ct.TYPE_ERROR
 	}
-	arg := get_type_from_type_node(c, file_id, ref.type_arguments.params[0])
+	arg := get_type_from_type_node(c, file_id, ta_node.params[0])
 	switch sym.name {
 	case c.atom_uppercase:
 		return _eval_string_mapping(c, .Uppercase, arg)
@@ -1611,6 +1622,16 @@ _resolve_type_name :: proc(
 		}
 		left_sym, l_ok := _resolve_type_name(c, file_id, context_node, name.left)
 		if !l_ok || left_sym == binder.SYMBOL_ID_NONE {
+			// In TypeScript, `globalThis.<TypeName>` (when `globalThis` is not shadowed by a local
+			// type/namespace) resolves `<TypeName>` directly in the global scope, bypassing local
+			// declarations of the same name (e.g. `globalThis.ResponseInit`, `globalThis.Intl.DateTimeFormat`).
+			if left_ident, is_id := name.left.(^ast.Ident_Ref); is_id && left_ident != nil && left_ident.name == "globalThis" {
+				if right_atom, r_ok := lookup_pb_atom(c, name.right.name); r_ok {
+					if g_sym, g_found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, right_atom); g_found {
+						return binder.get_canonical_symbol(c.pb, g_sym), true
+					}
+				}
+			}
 			return binder.SYMBOL_ID_NONE, false
 		}
 		if resolved, r_ok := _resolve_alias(c, left_sym); r_ok {
@@ -2018,7 +2039,7 @@ _type_from_import_type :: proc(
 	return base_type
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _instantiate_type_alias_with_args :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -2026,6 +2047,9 @@ _instantiate_type_alias_with_args :: proc(
 	span: sp.Span,
 	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
 ) -> ct.Type_Id {
+	if _is_intrinsic_type_alias(c, sym) {
+		return _eval_intrinsic_type_alias_args(c, file_id, sym, ta_node, span)
+	}
 	decl_node, decl_file := _find_type_alias_decl(c, sym)
 	if decl_node == nil {
 		return get_declared_type_of_symbol(c, sym.id)
@@ -2037,11 +2061,17 @@ _instantiate_type_alias_with_args :: proc(
 		return get_declared_type_of_symbol(c, sym.id)
 	}
 
-	tparams := _resolve_type_param_list(c, decl_file, decl_node.type_parameters)
-	defer delete(tparams, c.heap_alloc)
+	tp_stack: [8]ct.Type_Id = ---
+	tparams, tp_heap := _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+	defer if tp_heap {
+		delete(tparams, c.heap_alloc)
+	}
 
-	args, ok := _resolve_and_check_type_args(c, file_id, span, tparams, ta_node)
-	defer delete(args, c.heap_alloc)
+	args_stack: [8]ct.Type_Id = ---
+	args, args_heap, ok := _resolve_and_check_type_args_buf(c, file_id, span, tparams, ta_node, args_stack[:])
+	defer if args_heap {
+		delete(args, c.heap_alloc)
+	}
 	if !ok {
 		return ct.TYPE_ERROR
 	}
