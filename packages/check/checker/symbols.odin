@@ -1656,6 +1656,11 @@ _resolve_heritage_expr_as_type :: proc(
 				emit_diag(c, file_id, span, diag.DIAG_T_CIRCULAR_BASE, "circular_base", "", atom_str(c, binder.get_symbol(c.pb, derived_sym).name))
 				return ct.TYPE_ERROR
 			}
+			// Instantiate concrete or generic type aliases (e.g. `Omit<Base<T>, K>`, `Pick<Base, K>`,
+			// `Partial<Base>`, `Readonly<Base>`, or intersection aliases `A & B`) directly!
+			if .Type_Alias in bs.flags {
+				return _instantiate_type_alias_with_args(c, file_id, bs, span, type_args)
+			}
 			base_decl := get_declared_type_of_symbol(c, base_sym)
 			if base_decl == ct.TYPE_NONE || base_decl == ct.TYPE_ERROR {
 				return ct.TYPE_ERROR
@@ -1731,22 +1736,30 @@ _resolve_heritage_symbol :: proc(
 			return binder.SYMBOL_ID_NONE
 		}
 		left_sym := _resolve_heritage_symbol(c, file_id, context_node, e.object)
-		if left_sym == binder.SYMBOL_ID_NONE {
-			return binder.SYMBOL_ID_NONE
+		if left_sym != binder.SYMBOL_ID_NONE {
+			if resolved, ok := _resolve_alias(c, left_sym); ok {
+				left_sym = resolved
+			}
+			ls := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, left_sym))
+			if ls != nil && ls.exports != binder.SYMBOL_TABLE_ID_NONE {
+				ratom, ok := lookup_pb_atom(c, e.property.name)
+				if !ok {
+					return binder.SYMBOL_ID_NONE
+				}
+				if mem, found := binder.symbol_table_pool_get(&c.pb.tables, ls.exports, ratom); found {
+					return binder.get_canonical_symbol(c.pb, mem)
+				}
+				return binder.SYMBOL_ID_NONE
+			}
 		}
-		if resolved, ok := _resolve_alias(c, left_sym); ok {
-			left_sym = resolved
-		}
-		ls := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, left_sym))
-		if ls == nil || ls.exports == binder.SYMBOL_TABLE_ID_NONE {
-			return binder.SYMBOL_ID_NONE
-		}
-		ratom, ok := lookup_pb_atom(c, e.property.name)
-		if !ok {
-			return binder.SYMBOL_ID_NONE
-		}
-		if mem, found := binder.symbol_table_pool_get(&c.pb.tables, ls.exports, ratom); found {
-			return binder.get_canonical_symbol(c.pb, mem)
+		// Resolve `extends globalThis.<TypeName>` (e.g. `interface Foo extends globalThis.ResponseInit`)
+		// when `globalThis` is not shadowed by a local namespace/module.
+		if lid, is_id := e.object.(^ast.Ident_Ref); is_id && lid != nil && lid.name == "globalThis" {
+			if ratom, ok := lookup_pb_atom(c, e.property.name); ok {
+				if g_sym, found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, ratom); found {
+					return binder.get_canonical_symbol(c.pb, g_sym)
+				}
+			}
 		}
 	}
 	return binder.SYMBOL_ID_NONE
@@ -1763,11 +1776,38 @@ _is_in_heritage_stack :: proc "contextless" (c: ^Checker, sym: binder.Symbol_Id)
 }
 
 @(private = "file")
-_merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
-	if dst_id == base_id || base_id == ct.TYPE_NONE || base_id == ct.TYPE_ERROR {
+_merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id, depth: int = 0) {
+	if depth >= 16 || dst_id == base_id || base_id == ct.TYPE_NONE || base_id == ct.TYPE_ERROR {
 		return
 	}
-	if ct.store_kind(&c.store, base_id) != .Object {
+	bk := ct.store_kind(&c.store, base_id)
+	if bk == .Substitution {
+		if sub := ct.store_substitution(&c.store, base_id); sub != nil && sub.base_type != ct.TYPE_NONE && sub.base_type != base_id {
+			_merge_base_type_into_object(c, dst_id, sub.base_type, depth + 1)
+		}
+		return
+	}
+	if bk == .Mapped {
+		resolved := eval_mapped_type(c, base_id)
+		if resolved != base_id && resolved != ct.TYPE_NONE && resolved != ct.TYPE_ERROR {
+			_merge_base_type_into_object(c, dst_id, resolved, depth + 1)
+		}
+		return
+	}
+	if bk == .Intersection {
+		if inter := ct.store_intersection(&c.store, base_id); inter != nil && len(inter.types) > 0 {
+			m_stack: [8]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				_merge_base_type_into_object(c, dst_id, m, depth + 1)
+			}
+		}
+		return
+	}
+	if bk != .Object {
 		return
 	}
 	ensure_object_members_resolved(c, base_id)
