@@ -113,6 +113,7 @@ resolve_call_overloads :: proc(
 	if len(sigs) == 0 {
 		return ct.TYPE_ERROR
 	}
+	first_sig := sigs[0]
 	// Capture outer contextual return type BEFORE checking any call arguments!
 	call_ctx := c.contextual_type
 	if len(sigs) == 1 {
@@ -171,7 +172,7 @@ resolve_call_overloads :: proc(
 		_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
 	}
 	emit_diag(c, file_id, call_span, diag.DIAG_T_NO_OVERLOAD_MATCHES, "no_overload_matches")
-	if sig := ct.store_signature(&c.store, sigs[0]); sig != nil {
+	if sig := ct.store_signature(&c.store, first_sig); sig != nil {
 		return sig.return_type
 	}
 	return ct.TYPE_ERROR
@@ -489,10 +490,11 @@ _check_signature_call :: proc(
 		if rh != nil && (.Class in rh.object_flags) && (.Reference not_in rh.object_flags) {
 			ro := ct.store_object(&c.store, ret_t)
 			if ro != nil && len(ro.type_params) > 0 && sig.mapper != ct.MAPPER_ID_NONE {
-				inst_args, ia_err := make([]ct.Type_Id, len(ro.type_params), c.heap_alloc)
+				ro_tparams := ro.type_params
+				inst_args, ia_err := make([]ct.Type_Id, len(ro_tparams), c.heap_alloc)
 				if ia_err == nil {
 					defer delete(inst_args, c.heap_alloc)
-					for tp, i in ro.type_params {
+					for tp, i in ro_tparams {
 						inst_args[i] = instantiate_type(c, tp, sig.mapper)
 					}
 					ret_t, _ = ct.make_type_reference(&c.store, ret_t, inst_args)
@@ -807,6 +809,7 @@ narrow_contextual_object_type :: proc(
 	if u == nil || len(u.types) < 2 {
 		return contextual
 	}
+	u_types := u.types
 
 	Disc_Entry :: struct {
 		key: str.Atom,
@@ -841,12 +844,12 @@ narrow_contextual_object_type :: proc(
 	}
 
 	// Snapshot union members because `get_property_of_type` may grow store arrays.
-	members, m_err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
+	members, m_err := make([]ct.Type_Id, len(u_types), c.heap_alloc)
 	if m_err != nil {
 		return contextual
 	}
 	defer delete(members, c.heap_alloc)
-	copy(members, u.types)
+	copy(members, u_types)
 
 	surviving, s_err := make([dynamic]ct.Type_Id, 0, len(members), c.heap_alloc)
 	if s_err != nil {

@@ -919,14 +919,16 @@ _check_array_expr :: proc(
 				}
 			} else if ct.store_kind(&c.store, st) == .Tuple {
 				if tup := ct.store_tuple(&c.store, st); tup != nil {
+					tup_elems := tup.elem_types
+					tup_flags := tup.elem_flags
 					if want_tuple {
-						for te, ti in tup.elem_types {
+						for te, ti in tup_elems {
 							_, _ = append(&elem_types, te)
-							_, _ = append(&elem_flags, tup.elem_flags[ti])
+							_, _ = append(&elem_flags, tup_flags[ti])
 						}
 					} else {
-						for te, ti in tup.elem_types {
-							tf := tup.elem_flags[ti] if ti < len(tup.elem_flags) else ct.Tuple_Elem_Flags{.Required}
+						for te, ti in tup_elems {
+							tf := tup_flags[ti] if ti < len(tup_flags) else ct.Tuple_Elem_Flags{.Required}
 							if .Variadic in tf {
 								if iter_el, ok := get_iterable_element_type(c, te); ok {
 									_, _ = append(&elem_types, iter_el)
@@ -1396,7 +1398,8 @@ _lookup_element_access :: proc(
 	access_node: syntax.Node_Id = syntax.NODE_ID_NONE,
 ) -> ct.Type_Id {
 	// 1. Literal string/number index -> exact property or tuple element lookup!
-	if lit := ct.store_literal(&c.store, idx_t); lit != nil {
+	if lit_ptr := ct.store_literal(&c.store, idx_t); lit_ptr != nil {
+		lit := lit_ptr^
 		if lit.kind == .Number && ct.store_kind(&c.store, obj_t) == .Tuple {
 			tup := ct.store_tuple(&c.store, obj_t)
 			idx := int(lit.num_val)
@@ -3544,8 +3547,10 @@ _check_delete_operand :: proc(
 		if (ct.store_flags(&c.store, eff_obj) & ct.Type_Flags{.Any, .Unknown, .Error_Flag, .Never}) != {} {
 			return
 		}
-		if lit := ct.store_literal(&c.store, idx_t); lit != nil && lit.kind == .String {
-			if prop, found := get_property_of_type(c, eff_obj, lit.str_atom); found {
+		if lit_ptr := ct.store_literal(&c.store, idx_t); lit_ptr != nil && lit_ptr.kind == .String {
+			lit_atom := lit_ptr.str_atom
+			lit_raw := lit_ptr.raw_text
+			if prop, found := get_property_of_type(c, eff_obj, lit_atom); found {
 				if .Optional not_in prop.flags {
 					emit_diag(
 						c,
@@ -3554,7 +3559,7 @@ _check_delete_operand :: proc(
 						diag.DIAG_T_DELETE_NON_OPTIONAL,
 						"delete_non_optional",
 						"optional property",
-						lit.raw_text,
+						lit_raw,
 						"the operand of a 'delete' operator must be optional",
 					)
 				}

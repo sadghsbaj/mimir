@@ -1595,7 +1595,8 @@ _merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
 			target := ref_obj.target
 			ensure_object_members_resolved(c, target)
 			tobj := ct.store_object(&c.store, target)
-			if tobj != nil {
+			ref_obj = ct.store_object(&c.store, base_id)
+			if tobj != nil && ref_obj != nil {
 				this_tps: [dynamic; 8]ct.Type_Id
 				_collect_hierarchy_this_types(c, target, &this_tps)
 				if len(this_tps) > 0 {
@@ -2221,18 +2222,29 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 					_, _ = append(&ctor_sigs, def_sig)
 				}
 			}
-		} else if ct.store_kind(&c.store, base_ctor_t) == .Object {
+		} else if ct.store_kind(&c.store, base_ctor_t) == .Object && base_ctor_t != ctor_obj_id {
 			ensure_object_members_resolved(c, base_ctor_t)
 			bobj := ct.store_object(&c.store, base_ctor_t)
 			if bobj != nil {
+				// Snapshot props and construct signatures before mutating store pools.
+				bprops_stack: [16]ct.Prop_Info = ---
+				bprops, bprops_heap := _stack_or_heap_copy(bobj.props[:], bprops_stack[:], c.heap_alloc)
+				defer if bprops_heap {
+					delete(bprops, c.heap_alloc)
+				}
+				bsigs_stack: [8]ct.Sig_Id = ---
+				bsigs, bsigs_heap := _stack_or_heap_copy(bobj.construct_sigs[:], bsigs_stack[:], c.heap_alloc)
+				defer if bsigs_heap {
+					delete(bsigs, c.heap_alloc)
+				}
 				// Inherit static props from base constructor.
-				for p in bobj.props {
+				for p in bprops {
 					if _, exists := ct.object_find_prop(ct.store_object(&c.store, ctor_obj_id), p.name); !exists {
 						_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), p, store_alloc)
 					}
 				}
 				if !has_explicit_ctor {
-					for bsig_id in bobj.construct_sigs {
+					for bsig_id in bsigs {
 						if bsig := ct.store_signature(&c.store, bsig_id); bsig != nil {
 							derived_sig := bsig^
 							derived_sig.return_type = inst_type
@@ -3450,8 +3462,9 @@ get_property_of_type :: proc(
 			ref_obj := ct.store_object(&c.store, type_id)
 			has_sigs := false
 			if ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
-				ensure_object_members_resolved(c, ref_obj.target)
-				if tobj := ct.store_object(&c.store, ref_obj.target); tobj != nil {
+				target := ref_obj.target
+				ensure_object_members_resolved(c, target)
+				if tobj := ct.store_object(&c.store, target); tobj != nil {
 					has_sigs = len(tobj.call_sigs) > 0 || len(tobj.construct_sigs) > 0
 				}
 			}
@@ -4152,6 +4165,10 @@ _instantiate_interface_this_for_implements :: proc(
 		return iface_t
 	}
 
+	iobj = ct.store_object(&c.store, iface_t)
+	if iobj == nil {
+		return iface_t
+	}
 	props_snap, _ := make([]ct.Prop_Info, len(iobj.props), c.heap_alloc)
 	defer delete(props_snap, c.heap_alloc)
 	copy(props_snap, iobj.props[:])

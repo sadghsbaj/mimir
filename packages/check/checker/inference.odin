@@ -1427,21 +1427,23 @@ _infer_from_types :: proc(
 	if sh == nil || th == nil {
 		return
 	}
+	s_kind := sh.kind
+	t_kind := th.kind
 
 	// 2. Target is Union (`T | Promise<T>`, `T | undefined`, etc.).
-	if th.kind == .Union {
+	if t_kind == .Union {
 		_infer_to_union(c, state, source, target)
 		return
 	}
 
 	// 3. Target is Intersection (`T & { tag: string }` or `A & B`).
-	if th.kind == .Intersection {
+	if t_kind == .Intersection {
 		_infer_to_intersection(c, state, source, target)
 		return
 	}
 
 	// 4. Source is Union against non-union target: distribute inference over each member!
-	if sh.kind == .Union {
+	if s_kind == .Union {
 		u := ct.store_union(&c.store, source)
 		if u != nil && len(u.types) > 0 {
 			m_copy, err := make([]ct.Type_Id, len(u.types), c.heap_alloc)
@@ -1457,33 +1459,33 @@ _infer_from_types :: proc(
 	}
 
 	// 5. Target is Mapped type (Reverse Homomorphic Mapped Type Inference!).
-	if th.kind == .Mapped {
+	if t_kind == .Mapped {
 		_infer_to_mapped_type(c, state, source, target)
 		return
 	}
 
 	// 6. Target is Template_Literal (`` `${A}/${B}` ``, `` `on${Capitalize<E>}` ``!).
-	if th.kind == .Template_Literal {
+	if t_kind == .Template_Literal {
 		_infer_to_template_literal(c, state, source, target)
 		return
 	}
 
 	// 7. Target is String_Mapping (`Capitalize<E>`, `Uppercase<E>`, `Lowercase<E>`, `Uncapitalize<E>`).
-	if th.kind == .String_Mapping {
+	if t_kind == .String_Mapping {
 		_infer_to_string_mapping(c, state, source, target)
 		return
 	}
 
 	// 8. Target is Conditional type.
-	if th.kind == .Conditional {
+	if t_kind == .Conditional {
 		_infer_to_conditional_type(c, state, source, target)
 		return
 	}
 
 	// 9. Target is Index (`keyof T`): infer `{ [k in source]: unknown }` or direct `keyof S -> keyof T`.
-	if th.kind == .Index {
+	if t_kind == .Index {
 		if ti := ct.store_index_type(&c.store, target); ti != nil {
-			if sh.kind == .Index {
+			if s_kind == .Index {
 				if si := ct.store_index_type(&c.store, source); si != nil {
 					save_c := state.contravariant
 					state.contravariant = !state.contravariant
@@ -1497,7 +1499,7 @@ _infer_from_types :: proc(
 	}
 
 	// 10. Target is Tuple (including variadic tuples `[...T]`, `[A, ...T, Z]`, `[...T, ...U]`).
-	if th.kind == .Tuple {
+	if t_kind == .Tuple {
 		_infer_to_tuple(c, state, source, target)
 		return
 	}
@@ -1511,14 +1513,14 @@ _infer_from_types :: proc(
 			_infer_from_types(c, state, s_el, t_el)
 			return
 		}
-		if sh.kind == .Tuple {
+		if s_kind == .Tuple {
 			_infer_from_types(c, state, _tuple_element_union(c, source), t_el)
 			return
 		}
 	}
 
 	// 12. Object vs Object (Type_Reference with variance, call/construct signatures, properties, indexers).
-	if th.kind == .Object {
+	if t_kind == .Object {
 		_infer_to_object(c, state, source, target)
 		return
 	}
@@ -2292,10 +2294,12 @@ _infer_to_conditional_type :: proc(
 		sc := ct.store_conditional(&c.store, source)
 		tc := ct.store_conditional(&c.store, target)
 		if sc != nil && tc != nil {
-			s_check := instantiate_type(c, sc.check_type, sc.mapper)
-			t_check := instantiate_type(c, tc.check_type, tc.mapper)
-			s_ext := instantiate_type(c, sc.extends_type, sc.mapper)
-			t_ext := instantiate_type(c, tc.extends_type, tc.mapper)
+			s_cond := sc^
+			t_cond := tc^
+			s_check := instantiate_type(c, s_cond.check_type, s_cond.mapper)
+			t_check := instantiate_type(c, t_cond.check_type, t_cond.mapper)
+			s_ext := instantiate_type(c, s_cond.extends_type, s_cond.mapper)
+			t_ext := instantiate_type(c, t_cond.extends_type, t_cond.mapper)
 			_infer_from_types(c, state, s_check, t_check)
 			_infer_from_types(c, state, s_ext, t_ext)
 			_infer_from_types(c, state, get_conditional_true_type(c, source), get_conditional_true_type(c, target))
@@ -3017,7 +3021,12 @@ _callable_has_literal_preferring_return :: proc(c: ^Checker, pt: ct.Type_Id, tpa
 	if obj == nil || len(obj.call_sigs) == 0 {
 		return false
 	}
-	for sid in obj.call_sigs {
+	sigs_stack: [8]ct.Sig_Id = ---
+	call_sigs, sigs_heap := _stack_or_heap_copy(obj.call_sigs[:], sigs_stack[:], c.heap_alloc)
+	defer if sigs_heap {
+		delete(call_sigs, c.heap_alloc)
+	}
+	for sid in call_sigs {
 		sig := ct.store_signature(&c.store, sid)
 		if sig == nil || sig.return_type == ct.TYPE_NONE {
 			continue
