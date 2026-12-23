@@ -4,6 +4,7 @@ package checker
 import "core:mem"
 import "mimir:arena"
 import "mimir:ast"
+import "mimir:diag"
 import binder "mimir_check:binder"
 import ct "mimir_check:types"
 
@@ -262,15 +263,127 @@ _probe_subtype_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> bool {
 	return res
 }
 
+// Validate explicit TS 4.7 `in` / `out` variance annotations on a generic interface or class
+// by empirically probing structural subtyping with `TYPE_MARKER_SUB` / `TYPE_MARKER_SUPER`.
+@(private = "package")
+_check_explicit_variance_annotations :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	obj_id: ct.Type_Id,
+) {
+	if c == nil || c.diags == nil || obj_id == ct.TYPE_NONE {
+		return
+	}
+	h := ct.store_header(&c.store, obj_id)
+	if h == nil || h.kind != .Object || h.symbol == binder.SYMBOL_ID_NONE {
+		return
+	}
+	obj := ct.store_object(&c.store, obj_id)
+	if obj == nil || len(obj.type_params) == 0 {
+		return
+	}
+
+	// Fast exit: 99.9% of generic interfaces have no strict `in` or `out` annotation.
+	n_params := len(obj.type_params)
+	has_checkable := false
+	for tp in obj.type_params {
+		f := _get_type_param_ast_flags(c, tp)
+		if (.Out in f) != (.In in f) {
+			has_checkable = true
+			break
+		}
+	}
+	if !has_checkable {
+		return
+	}
+
+	sym_id := binder.get_canonical_symbol(c.pb, h.symbol)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	for existing in c.variance_cache.stack {
+		if existing == sym_id {
+			return
+		}
+	}
+
+	tp_stack: [8]ct.Type_Id = ---
+	tparams, tp_heap := _stack_or_heap_copy(obj.type_params, tp_stack[:], c.heap_alloc)
+	if len(tparams) != n_params {
+		return
+	}
+	defer if tp_heap {
+		delete(tparams, c.heap_alloc)
+	}
+
+	args_stack: [8]ct.Type_Id = ---
+	args_buf, ab_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], n_params, c.heap_alloc)
+	if len(args_buf) != n_params {
+		return
+	}
+	defer if ab_heap {
+		delete(args_buf, c.heap_alloc)
+	}
+
+	_, _ = append(&c.variance_cache.stack, sym_id)
+	defer _ = pop(&c.variance_cache.stack)
+
+	for tp, i in tparams {
+		node, node_file := _get_type_param_ast_node(c, tp)
+		if node == nil {
+			continue
+		}
+		want_out := .Out in node.flags
+		want_in := .In in node.flags
+		if want_out == want_in {
+			// Neither or `in out` (invariant is always valid).
+			continue
+		}
+
+		copy(args_buf, tparams)
+		args_buf[i] = ct.TYPE_MARKER_SUPER
+		ref_super, _ := ct.make_type_reference(&c.store, obj_id, args_buf)
+		args_buf[i] = ct.TYPE_MARKER_SUB
+		ref_sub, _ := ct.make_type_reference(&c.store, obj_id, args_buf)
+
+		err_file := node_file if node_file != binder.FILE_ID_NONE else file_id
+		if want_out {
+			if !_probe_subtype_isolated(c, ref_sub, ref_super) {
+				emit_diag(
+					c,
+					err_file,
+					node.span,
+					diag.DIAG_T_INVALID_TYPE_PARAM,
+					"invalid_variance_annotation",
+					"covariant",
+					"contravariant",
+				)
+			}
+		} else if want_in {
+			if !_probe_subtype_isolated(c, ref_super, ref_sub) {
+				emit_diag(
+					c,
+					err_file,
+					node.span,
+					diag.DIAG_T_INVALID_TYPE_PARAM,
+					"invalid_variance_annotation",
+					"contravariant",
+					"covariant",
+				)
+			}
+		}
+	}
+}
+
 @(private = "file", require_results)
-_get_type_param_ast_flags :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ast.Ts_Type_Param_Flags {
+_get_type_param_ast_node :: proc(c: ^Checker, tp_id: ct.Type_Id) -> (^ast.Ts_Type_Parameter, binder.File_Id) {
 	tp := ct.store_type_param(&c.store, tp_id)
 	if tp == nil || tp.symbol == binder.SYMBOL_ID_NONE {
-		return {}
+		return nil, binder.FILE_ID_NONE
 	}
 	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, tp.symbol))
 	if sym == nil || len(sym.declarations) == 0 {
-		return {}
+		return nil, binder.FILE_ID_NONE
 	}
 	for ref in sym.declarations {
 		f := binder.get_file(c.pb, ref.file)
@@ -278,10 +391,19 @@ _get_type_param_ast_flags :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ast.Ts_Type
 			continue
 		}
 		if node, ok := f.nodes[ref.node].(^ast.Ts_Type_Parameter); ok && node != nil {
-			return node.flags
+			return node, ref.file
 		}
 	}
-	return {}
+	return nil, binder.FILE_ID_NONE
+}
+
+@(private = "file", require_results)
+_get_type_param_ast_flags :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ast.Ts_Type_Param_Flags {
+	node, _ := _get_type_param_ast_node(c, tp_id)
+	if node == nil {
+		return {}
+	}
+	return node.flags
 }
 
 // =============================================================================

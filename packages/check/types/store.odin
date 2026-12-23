@@ -2926,12 +2926,17 @@ _intersection_is_disjoint :: proc "contextless" (s: ^Type_Store, items: []Type_I
 	seen_domain := _Prim_Domain.None
 	has_void := false
 	has_object := false
+	resolved_obj_count := 0
 	seen_unit := TYPE_NONE
 
 	for t in items {
-		f := s.headers[t].flags
+		h := &s.headers[t]
+		f := h.flags
 		if .Object in f {
 			has_object = true
+			if h.kind == .Object && (.Members_Resolved in h.object_flags) {
+				resolved_obj_count += 1
+			}
 		}
 		if .Void in f {
 			has_void = true
@@ -2963,7 +2968,205 @@ _intersection_is_disjoint :: proc "contextless" (s: ^Type_Store, items: []Type_I
 		return true
 	}
 
+	// TS 3.9+ discriminant reduction: two resolved object types with a common property
+	// where at least one is required and their unit-type values are disjoint reduce to `never`.
+	if resolved_obj_count >= 2 {
+		n := len(items)
+		for i in 0 ..< n {
+			hi := &s.headers[items[i]]
+			if hi.kind != .Object || (.Members_Resolved not_in hi.object_flags) {
+				continue
+			}
+			oi := &s.objects[hi.payload_idx]
+			if len(oi.props) == 0 {
+				continue
+			}
+			for j in i + 1 ..< n {
+				hj := &s.headers[items[j]]
+				if hj.kind != .Object || (.Members_Resolved not_in hj.object_flags) {
+					continue
+				}
+				oj := &s.objects[hj.payload_idx]
+				if len(oj.props) == 0 {
+					continue
+				}
+				if are_object_props_discriminant_disjoint(s, oi, oj) {
+					return true
+				}
+			}
+		}
+	}
+
 	return false
+}
+
+// Return true iff two object types share a property whose values cannot overlap
+// via TS 3.9+ unit-type / discriminant conflict rules (e.g. `{ kind: 'a' } & { kind: 'b' }`).
+@(require_results)
+are_object_props_discriminant_disjoint :: proc "contextless" (
+	s: ^Type_Store,
+	a_obj, b_obj: ^Object_Type_Data,
+) -> bool {
+	if s == nil || a_obj == nil || b_obj == nil {
+		return false
+	}
+	if len(a_obj.props) == 0 || len(b_obj.props) == 0 {
+		return false
+	}
+	// Iterate over the smaller property list for O(min(|A|, |B|)) lookup.
+	small := a_obj
+	large := b_obj
+	if len(b_obj.props) < len(a_obj.props) {
+		small = b_obj
+		large = a_obj
+	}
+	for &p1 in small.props {
+		p2, found := object_find_prop(large, p1.name)
+		if !found {
+			continue
+		}
+		if _are_discriminant_props_disjoint(s, p1, p2^) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_are_discriminant_props_disjoint :: proc "contextless" (
+	s: ^Type_Store,
+	p1, p2: Prop_Info,
+) -> bool {
+	opt1 := .Optional in p1.flags
+	opt2 := .Optional in p2.flags
+	// Both optional -> `{}` (property absent / undefined) inhabits the intersection.
+	if opt1 && opt2 {
+		return false
+	}
+	t1 := p1.type_id
+	t2 := p2.type_id
+	if t1 == t2 || t1 == TYPE_NONE || t2 == TYPE_NONE {
+		return false
+	}
+	if int(t1) >= len(s.headers) || int(t2) >= len(s.headers) {
+		return false
+	}
+	// TS 3.9+ only reduces object intersections when at least one side is a unit type
+	// (or union exclusively of unit types), preserving e.g. `{ x: string } & { x: number }`.
+	if _is_unit_or_unit_union(s, t1) {
+		if !_unit_or_union_overlaps(s, t1, opt1, t2, opt2) {
+			return true
+		}
+	} else if _is_unit_or_unit_union(s, t2) {
+		if !_unit_or_union_overlaps(s, t2, opt2, t1, opt1) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_unit_or_unit_union :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
+	h := &s.headers[id]
+	if (h.flags & TYPE_FLAGS_UNIT) != {} || h.flags == {.Never} {
+		return true
+	}
+	if h.kind == .Union {
+		u := &s.unions[h.payload_idx]
+		if len(u.types) == 0 {
+			return false
+		}
+		for m in u.types {
+			if (s.headers[m].flags & TYPE_FLAGS_UNIT) == {} {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_unit_or_union_overlaps :: proc "contextless" (
+	s: ^Type_Store,
+	unit_side: Type_Id,
+	unit_opt: bool,
+	other: Type_Id,
+	other_opt: bool,
+) -> bool {
+	if unit_opt && _single_unit_overlaps(s, TYPE_UNDEFINED, other, other_opt) {
+		return true
+	}
+	h := &s.headers[unit_side]
+	if h.kind == .Union {
+		u := &s.unions[h.payload_idx]
+		for m in u.types {
+			if _single_unit_overlaps(s, m, other, other_opt) {
+				return true
+			}
+		}
+		return false
+	}
+	if .Never in h.flags {
+		return false
+	}
+	return _single_unit_overlaps(s, unit_side, other, other_opt)
+}
+
+@(private = "file", require_results)
+_single_unit_overlaps :: proc "contextless" (
+	s: ^Type_Store,
+	unit_t: Type_Id,
+	other: Type_Id,
+	other_opt: bool,
+) -> bool {
+	uf := s.headers[unit_t].flags
+	if other_opt && (.Undefined in uf) {
+		return true
+	}
+	oh := &s.headers[other]
+	of := oh.flags
+	if (of & (Type_Flags{.Any, .Unknown, .Error_Flag, .Template_Literal, .String_Mapping, .Intersection} | TYPE_FLAGS_INSTANTIABLE)) != {} {
+		return true
+	}
+	if .Never in of {
+		return false
+	}
+	if oh.kind == .Union {
+		u := &s.unions[oh.payload_idx]
+		for m in u.types {
+			if _single_unit_overlaps(s, unit_t, m, false) {
+				return true
+			}
+		}
+		return false
+	}
+	if (of & TYPE_FLAGS_UNIT) != {} {
+		if get_regular_type(s, unit_t) == get_regular_type(s, other) {
+			return true
+		}
+		// Numeric literal vs numeric enum literal with same value overlap;
+		// two distinct enum literals with different enum parents do NOT overlap.
+		if s.headers[unit_t].kind == .Literal && oh.kind == .Literal {
+			ul := &s.literals[s.headers[unit_t].payload_idx]
+			ol := &s.literals[oh.payload_idx]
+			if ul.kind == .Number && ol.kind == .Number && ul.num_val == ol.num_val {
+				if (.Enum_Literal in uf) && (.Enum_Literal in of) {
+					return ul.enum_parent == ol.enum_parent
+				}
+				return true
+			}
+		}
+		return false
+	}
+	// Unit vs non-unit concrete type: check primitive domain overlap.
+	if .Object in of || .Non_Primitive in of {
+		return false
+	}
+	if .Void in of {
+		return .Undefined in uf
+	}
+	return _prim_domain_of(uf) == _prim_domain_of(of)
 }
 
 @(private = "file", require_results)

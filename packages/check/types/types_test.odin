@@ -827,3 +827,77 @@ test_union_complexity_cap_ts2590 :: proc(t: ^testing.T) {
 	testing.expect_value(t, u_merged, TYPE_ERROR)
 	testing.expect(t, s.union_complexity_exceeded, "merging two 60k unions (120k flattened) must trip TS2590 guard")
 }
+
+@(test)
+test_intersection_discriminant_reduction :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+	arena_alloc := arena.allocator(&a)
+
+	it: str.Interner
+	testing.expect_value(t, str.interner_init(&it, {}, arena_alloc), nil)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, arena_alloc), nil)
+
+	atom_kind, _ := str.interner_intern_slice(&it, "kind")
+	atom_a, _ := str.interner_intern_slice(&it, "a")
+	atom_b, _ := str.interner_intern_slice(&it, "b")
+	atom_c, _ := str.interner_intern_slice(&it, "c")
+
+	lit_a, _ := make_string_literal(&s, atom_a, "a")
+	lit_b, _ := make_string_literal(&s, atom_b, "b")
+	lit_c, _ := make_string_literal(&s, atom_c, "c")
+
+	// 1. Conflicting required unit-type discriminants reduce to `TYPE_NEVER`.
+	obj_a, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_a), Prop_Info{name = atom_kind, type_id = lit_a}, s.alloc)
+	obj_b, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_b), Prop_Info{name = atom_kind, type_id = lit_b}, s.alloc)
+
+	conflict, err1 := make_intersection2(&s, obj_a, obj_b)
+	testing.expect_value(t, err1, nil)
+	testing.expect_value(t, conflict, TYPE_NEVER)
+
+	// 2. Union of unit types (`'a' | 'b'`) disjoint from `'c'` reduces to `TYPE_NEVER`.
+	ab_union, _ := make_union2(&s, lit_a, lit_b)
+	obj_ab, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_ab), Prop_Info{name = atom_kind, type_id = ab_union}, s.alloc)
+	obj_c, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_c), Prop_Info{name = atom_kind, type_id = lit_c}, s.alloc)
+
+	ab_vs_c, err2 := make_intersection2(&s, obj_ab, obj_c)
+	testing.expect_value(t, err2, nil)
+	testing.expect_value(t, ab_vs_c, TYPE_NEVER)
+
+	// 3. Overlapping unit union (`'a' | 'b'` vs `'a'`) does NOT reduce to `TYPE_NEVER`.
+	ab_vs_a, err3 := make_intersection2(&s, obj_ab, obj_a)
+	testing.expect_value(t, err3, nil)
+	testing.expect(t, ab_vs_a != TYPE_NEVER, "overlapping discriminant intersection must not collapse to never")
+
+	// 4. Both optional (`{ kind?: 'a' } & { kind?: 'b' }`) is inhabited by `{}` -> NOT `TYPE_NEVER`.
+	opt_a, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, opt_a), Prop_Info{name = atom_kind, type_id = lit_a, flags = {.Optional}}, s.alloc)
+	opt_b, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, opt_b), Prop_Info{name = atom_kind, type_id = lit_b, flags = {.Optional}}, s.alloc)
+
+	opt_both, err4 := make_intersection2(&s, opt_a, opt_b)
+	testing.expect_value(t, err4, nil)
+	testing.expect(t, opt_both != TYPE_NEVER, "two optional conflicting discriminants are inhabited by {}")
+
+	// 5. Required `'a'` vs optional `'b'` cannot match -> reduces to `TYPE_NEVER`.
+	req_vs_opt, err5 := make_intersection2(&s, obj_a, opt_b)
+	testing.expect_value(t, err5, nil)
+	testing.expect_value(t, req_vs_opt, TYPE_NEVER)
+
+	// 6. TS 3.9+ rule: non-unit `{ kind: string } & { kind: number }` does NOT reduce to `TYPE_NEVER`.
+	obj_str, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_str), Prop_Info{name = atom_kind, type_id = TYPE_STRING}, s.alloc)
+	obj_num, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_num), Prop_Info{name = atom_kind, type_id = TYPE_NUMBER}, s.alloc)
+
+	str_vs_num, err6 := make_intersection2(&s, obj_str, obj_num)
+	testing.expect_value(t, err6, nil)
+	testing.expect(t, str_vs_num != TYPE_NEVER, "non-unit string/number property intersection must not collapse to never")
+}

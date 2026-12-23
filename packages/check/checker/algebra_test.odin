@@ -955,3 +955,248 @@ test_conformance_type_algebra_and_relater_fixes :: proc(t: ^testing.T) {
 		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_ARG_CONSTRAINT)
 	}
 }
+
+@(test)
+test_algebra_extended_conformance_regressions :: proc(t: ^testing.T) {
+	// 1. Recursive template literal infer (`SnakeToCamel` & `Split`) carries implicit `string` constraint
+	//    and masks outer `infer` bindings across recursive steps.
+	{
+		res := _alg_check(
+			"type SnakeToCamel<S extends string> =\n" +
+			"  S extends `${infer Head}_${infer Tail}`\n" +
+			"    ? `${Lowercase<Head>}${Capitalize<SnakeToCamel<Tail>>}`\n" +
+			"    : Lowercase<S>;\n" +
+			"type Split<S extends string, D extends string> =\n" +
+			"  S extends `${infer Head}${D}${infer Tail}` ? [Head, ...Split<Tail, D>] : [S];\n" +
+			"export const camel: SnakeToCamel<'USER_FIRST_NAME'> = 'userFirstName';\n" +
+			"export const parts: Split<'a.b.c', '.'> = ['a', 'b', 'c'];\n",
+		)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+	{
+		res := _alg_check(
+			"type SnakeToCamel<S extends string> =\n" +
+			"  S extends `${infer Head}_${infer Tail}`\n" +
+			"    ? `${Lowercase<Head>}${Capitalize<SnakeToCamel<Tail>>}`\n" +
+			"    : Lowercase<S>;\n" +
+			"export const bad: SnakeToCamel<'USER_FIRST_NAME'> = 'user_first_name';\n",
+		)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// 2. Distributive conditional over `boolean` distributes over `true | false`.
+	{
+		res := _alg_check(`
+			type Flag<B extends boolean> = B extends true ? 'yes' : 'no';
+			export const y: Flag<true> = 'yes';
+			export const n: Flag<false> = 'no';
+			export const both1: Flag<boolean> = 'yes';
+			export const both2: Flag<boolean> = 'no';
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// 3. Generic type parameter default constraint check (TS2344) + contravariant `keyof` default.
+	{
+		res := _alg_check(`
+			export type BadBox<T extends string = number> = { value: T };
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_ARG_CONSTRAINT)
+	}
+	{
+		res := _alg_check(`
+			export interface Comp<Props extends Record<string, any> = {}, Bindings extends keyof Props | '' = string> {
+				props: Props;
+				bindings?: Bindings;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// 4. Explicit `in` / `out` variance annotation validation (TS2636).
+	{
+		res := _alg_check(`
+			interface Producer<out T> { get(): T; }
+			interface Consumer<in T> { accept(x: T): void; }
+			interface Box<in out T> { get(): T; set(v: T): void; }
+			export type P = Producer<string>;
+			export type C = Consumer<string>;
+			export type B = Box<string>;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+	{
+		res := _alg_check(`
+			export interface BrokenOut<out T> { consume: (x: T) => void; }
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_INVALID_TYPE_PARAM)
+	}
+	{
+		res := _alg_check(`
+			export interface BrokenIn<in T> { produce: () => T; }
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_INVALID_TYPE_PARAM)
+	}
+
+	// 5. Tuple double unbounded rest rejected (TS1262), while variadic spreads stay valid.
+	{
+		res := _alg_check(`
+			export type Bad = [...string[], ...number[]];
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_INVALID_TUPLE_ELEMENT)
+	}
+	{
+		res := _alg_check(`
+			export type Concat<T extends readonly unknown[], U extends readonly unknown[]> = [...T, ...U];
+			export type Mid = [string, ...number[], boolean];
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// 6. Template literal `infer N extends number` parses negative numeric literals cleanly.
+	{
+		res := _alg_check(
+			"type ParseNum<S extends string> = S extends `${infer N extends number}` ? N : never;\n" +
+			"type IsNeg7 = ParseNum<'-7'> extends -7 ? (-7 extends ParseNum<'-7'> ? true : false) : false;\n" +
+			"export const ok: IsNeg7 = true;\n" +
+			"export const n2: ParseNum<'-7'> = -7 as const;\n",
+		)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// 7. Recursive tuple `...infer Tail` carries implicit `readonly unknown[]` constraint.
+	{
+		res := _alg_check(`
+			type Reverse<T extends readonly unknown[]> =
+				T extends readonly [infer H, ...infer Tail] ? [...Reverse<Tail>, H] : [];
+			export const r: Reverse<[1, 'a', true]> = [true, 'a', 1];
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// 8 & 9. Mapped `as` key filtering with conditional `T[K] extends V ? K : never`.
+	{
+		res := _alg_check(`
+			type PickByType<T, V> = { [K in keyof T as T[K] extends V ? K : never]: T[K] };
+			interface Mix { a: number; b: string; c: number; d: boolean; }
+			export const ok: PickByType<Mix, number> = { a: 1, c: 2 };
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+	{
+		res := _alg_check(`
+			type PickByType<T, V> = { [K in keyof T as T[K] extends V ? K : never]: T[K] };
+			interface Mix { a: number; b: string; }
+			export const bad: PickByType<Mix, number> = { a: 1, b: 'nope' };
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_EXCESS_PROPERTY)
+	}
+
+	// 10. Mapped type `as` remapping over a discriminated union of non-key object types.
+	{
+		res := _alg_check(`
+			type Ev = { kind: 'click'; x: number; y: number } | { kind: 'key'; code: string };
+			type Handlers = { [E in Ev as E['kind']]: (e: E) => void };
+			export const handlers: Handlers = {
+				click: (e) => { const sum: number = e.x + e.y; void sum; },
+				key: (e) => { const c: string = e.code; void c; },
+			};
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// 11 & 13. Recursive `PathKeys<Tree>` & `OptionalKeys<Config>` (no premature mapped-index collapse).
+	{
+		res := _alg_check(
+			"type PathKeys<T> = T extends object\n" +
+			"  ? { [K in keyof T & string]: T[K] extends object ? K | `${K}.${PathKeys<T[K]>}` : K }[keyof T & string]\n" +
+			"  : never;\n" +
+			"interface Tree { db: { host: string; pool: { max: number } }; debug: boolean; }\n" +
+			"export const k1: PathKeys<Tree> = 'db.pool.max';\n" +
+			"export const k2: PathKeys<Tree> = 'db.host';\n" +
+			"type OptionalKeys<T> = { [K in keyof T]-?: {} extends Pick<T, K> ? K : never }[keyof T];\n" +
+			"type RequiredKeys<T> = Exclude<keyof T, OptionalKeys<T>>;\n" +
+			"interface Config { host: string; port?: number; debug?: boolean; }\n" +
+			"export const o1: OptionalKeys<Config> = 'port';\n" +
+			"export const o2: OptionalKeys<Config> = 'debug';\n" +
+			"export const r1: RequiredKeys<Config> = 'host';\n",
+		)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// 12. Conflicting discriminant object intersection is uninhabited (`never`).
+	{
+		res := _alg_check(`
+			type Conflict = { kind: 'a'; x: number } & { kind: 'b'; y: string };
+			export function absorb(c: Conflict): never { return c; }
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// 14. Non-homomorphic mapped type drops `?` optionality, while `Omit<T, K>` preserves it.
+	{
+		res := _alg_check(`
+			interface User { id: number; bio?: string; }
+			type Keys = keyof User;
+			type NonHomo = { [K in Keys]: User[K] };
+			export const bad: NonHomo = { id: 1 };
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res := _alg_check(`
+			interface User { id: number; bio?: string; extra?: boolean; }
+			export const ok: Omit<User, 'extra'> = { id: 1 };
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// 15. Distinct numeric enums are NOT mutually assignable, while numeric literal matches stay allowed.
+	{
+		res := _alg_check(`
+			enum A { X = 0, Y = 1 }
+			enum B { X = 0, Y = 1 }
+			const a: A = A.X;
+			export const bad: B = a;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res := _alg_check(`
+			enum Small { A = 0, B = 1 }
+			export const ok: Small = 1;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// 16. Tuple rest element indexing under `noUncheckedIndexedAccess: true` includes `| undefined`.
+	{
+		cfg := program.default_load_config()
+		cfg.options.no_unchecked_indexed_access = true
+		cfg.options.present += {.No_Unchecked_Indexed_Access}
+		res := _alg_check(`export function bad(t: [string, ...number[]]): number { return t[2]; }`, cfg)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}

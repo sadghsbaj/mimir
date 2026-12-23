@@ -373,6 +373,10 @@ is_simple_type_related_to :: proc "contextless" (
 			sl := ct.store_literal(&c.store, source)
 			tl := ct.store_literal(&c.store, target)
 			if sl != nil && tl != nil && sl.kind == .Number && tl.kind == .Number && sl.num_val == tl.num_val {
+				// Distinct numeric enums (e.g. `enum A { X = 0 }` vs `enum B { X = 0 }`) are NOT mutually assignable.
+				if (.Enum_Literal in sf) && (.Enum_Literal in tf) && sl.enum_parent != tl.enum_parent {
+					return .False
+				}
 				return .True
 			}
 		}
@@ -724,7 +728,15 @@ _relate_types :: proc(
 		}
 		// Structural check against target using flattened intersection properties/signatures.
 		if ct.store_kind(&c.store, target) == .Object {
-			return _relate_intersection_source_to_object(c, source, inter_types, target, kind)
+			res := _relate_intersection_source_to_object(c, source, inter_types, target, kind)
+			if res != .False {
+				return res
+			}
+		}
+		// TS 3.9+ uninhabited object intersection (conflicting required discriminant properties):
+		// equivalent to `never`, which is assignable/subtype to every target (including `never`).
+		if _is_empty_object_intersection(c, inter_types) {
+			return .True
 		}
 		return .False
 	}
@@ -1951,6 +1963,62 @@ _tuple_element_union :: proc(c: ^Checker, tuple_id: ct.Type_Id) -> ct.Type_Id {
 }
 
 @(private = "file", require_results)
+_is_empty_object_intersection :: proc(c: ^Checker, inter_types: []ct.Type_Id) -> bool {
+	if len(inter_types) < 2 {
+		return false
+	}
+	obj_stack: [8]ct.Type_Id = ---
+	objs: [dynamic]ct.Type_Id
+	obj_len := 0
+	use_heap := false
+	for m in inter_types {
+		if ct.store_kind(&c.store, m) == .Object {
+			if !use_heap {
+				if obj_len < len(obj_stack) {
+					obj_stack[obj_len] = m
+					obj_len += 1
+				} else {
+					objs, _ = make([dynamic]ct.Type_Id, 0, len(inter_types), c.heap_alloc)
+					for k in 0 ..< obj_len {
+						_, _ = append(&objs, obj_stack[k])
+					}
+					_, _ = append(&objs, m)
+					use_heap = true
+				}
+			} else {
+				_, _ = append(&objs, m)
+			}
+		}
+	}
+	defer if use_heap {
+		delete(objs)
+	}
+	list := objs[:] if use_heap else obj_stack[:obj_len]
+	if len(list) < 2 {
+		return false
+	}
+	for id in list {
+		ensure_object_members_resolved(c, id)
+	}
+	for i in 0 ..< len(list) {
+		oi := ct.store_object(&c.store, list[i])
+		if oi == nil || len(oi.props) == 0 {
+			continue
+		}
+		for j in i + 1 ..< len(list) {
+			oj := ct.store_object(&c.store, list[j])
+			if oj == nil || len(oj.props) == 0 {
+				continue
+			}
+			if ct.are_object_props_discriminant_disjoint(&c.store, oi, oj) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _relate_intersection_source_to_object :: proc(
 	c: ^Checker,
 	source: ct.Type_Id,
@@ -2210,7 +2278,7 @@ _relate_type_level :: proc(
 		}
 	}
 
-	// 6. Index (`keyof T`) vs `keyof U` (contravariant in T).
+	// 6. Index (`keyof T`) relations (contravariant in T).
 	if sk == .Index {
 		if tk == .Index {
 			si := ct.store_index_type(&c.store, source)
@@ -2221,6 +2289,21 @@ _relate_type_level :: proc(
 		}
 		if (ct.store_flags(&c.store, target) & ct.Type_Flags{.String, .Number, .ES_Symbol}) != {} {
 			return .False
+		}
+	}
+	if tk == .Index && kind != .Identity {
+		if ti := ct.store_index_type(&c.store, target); ti != nil {
+			// Contravariance of `keyof`: `T <: base(T)` implies `keyof base(T) <: keyof T`,
+			// so e.g. `string <: keyof Props` when `Props extends Record<string, any>`.
+			base_t := get_base_constraint_type(c, ti.target)
+			if base_t != ti.target && base_t != ct.TYPE_NONE {
+				base_keys := eval_keyof_type(c, base_t)
+				if base_keys != ct.TYPE_NONE && base_keys != ct.TYPE_NEVER && base_keys != target {
+					if r := _relate_types(c, source, base_keys, kind, false); r != .False {
+						return r
+					}
+				}
+			}
 		}
 	}
 
