@@ -2568,3 +2568,280 @@ test_cyclic_mapped_conditional_alias_and_covariant_recursive_relation :: proc(t:
 		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
 	}
 }
+
+// =============================================================================
+// Conformance: Generators, Async Return, Overloads, Mixins, Enums, Extends, Super, Strict Flags
+// =============================================================================
+
+@(test)
+test_generator_treturn_and_async_promise_and_overloads :: proc(t: ^testing.T) {
+	// 1. Generator & AsyncGenerator unwrap TReturn (2nd type arg).
+	{
+		res := _check_single(`
+			export function* counter(): Generator<number, string, boolean> {
+				const reset = yield 1;
+				yield reset ? 0 : 2;
+				return "done";
+			}
+			export async function* stream(): AsyncGenerator<string, number, void> {
+				yield await Promise.resolve("a");
+				return 2;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+	{
+		res := _check_single(`
+			export function* badGen(): Generator<number, string, void> {
+				yield 1;
+				return 999;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+
+	// 2. TS1064: async non-generator function with non-Promise return annotation.
+	{
+		res := _check_single(`
+			export async function fetchCount(): number {
+				return 42;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_ASYNC_RETURN_NOT_PROMISE), 1)
+	}
+
+	// 3. TS2394: function overload compatibility against implementation signature.
+	{
+		res := _check_single(`
+			function parse(input: string): number;
+			function parse(input: number): string;
+			function parse(input: string | number): number | string {
+				return typeof input === "string" ? input.length : input.toFixed();
+			}
+			export const a: number = parse("abc");
+			export const b: string = parse(123);
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+	{
+		res := _check_single(`
+			export function convert(x: string): number;
+			export function convert(x: boolean): number;
+			export function convert(x: string): number {
+				return x.length;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_OVERLOAD_INCOMPATIBLE), 1)
+	}
+}
+
+@(test)
+test_generic_mixin_enum_reverse_extends_compat_and_super :: proc(t: ^testing.T) {
+	// 1. Generic class mixin (`class extends Base`) preserves base & mixin members and rejects missing ones.
+	{
+		res := _check_single(`
+			type Ctor<T = {}> = new (...args: any[]) => T;
+			function Timestamped<TBase extends Ctor>(Base: TBase) {
+				return class extends Base {
+					timestamp = 12345;
+					getAge(now: number) { return now - this.timestamp; }
+				};
+			}
+			class User { constructor(public name: string) {} }
+			const TimedUser = Timestamped(User);
+			const u = new TimedUser("Ada");
+			export const summary: string = u.name + ":" + u.getAge(20000);
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+	{
+		res := _check_single(`
+			type Ctor<T = {}> = new (...args: any[]) => T;
+			function Tagged<TBase extends Ctor>(Base: TBase) {
+				return class extends Base { tag = "v1"; };
+			}
+			class User { constructor(public name: string) {} }
+			const TaggedUser = Tagged(User);
+			const u = new TaggedUser("Ada");
+			export const bad = u.missingProp;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 1)
+	}
+
+	// 2. Numeric enum reverse mapping works; const enum and string enum reject reverse indexing.
+	{
+		res := _check_single(`
+			enum Dir { Up = 1, Down, Left, Right }
+			export const name: string = Dir[Dir.Up];
+			export const val: Dir = Dir.Down;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+	{
+		res := _check_single(`
+			const enum CDir { Up = 1, Down = 2 }
+			const d: CDir = CDir.Up;
+			export const bad1 = CDir[d];
+			enum Color { Red = "RED", Blue = "BLUE" }
+			const c: Color = Color.Red;
+			export const bad2 = Color[c];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_INVALID_INDEX), 2)
+	}
+
+	// 3. Class & interface `extends` incompatible member override checks (TS2416 / TS2430).
+	{
+		res := _check_single(`
+			class Base { compute(x: number): string { return x.toFixed(); } }
+			export class Derived extends Base { compute(x: number): number { return x * 2; } }
+			interface IBase { id: string; }
+			export interface IBad extends IBase { id: number; }
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CLASS_IMPLEMENTS), 2)
+	}
+
+	// 4. Derived class constructors require `super()` and forbid `this` before `super()` (TS2377 / TS17009).
+	{
+		res := _check_single(`
+			class Base { constructor(public x: number) {} }
+			export class MissingSuper extends Base {
+				constructor() { const y = 1; void y; }
+			}
+			export class ThisBeforeSuper extends Base {
+				y: number;
+				constructor() {
+					this.y = 1;
+					super(this.y);
+				}
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_SUPER_CALL_REQUIRED), 2)
+	}
+	{
+		res := _check_single(`
+			class Base { constructor(public x: number) {} }
+			export class ValidDerived extends Base {
+				y: number;
+				constructor() {
+					const fn = () => this.y;
+					void fn;
+					super(1);
+					this.y = 2;
+				}
+			}
+			export class ObjReturn extends Base {
+				constructor() { return { x: 1 }; }
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+}
+
+@(test)
+test_strict_flags_returns_fallthrough_verbatim_isolated_erasable :: proc(t: ^testing.T) {
+	// 1. `noImplicitReturns` catches fallthrough in `string | undefined` while skipping `: any` / `: void` / `: undefined`.
+	{
+		cfg := program.default_load_config()
+		cfg.options.no_implicit_returns = true
+		files := [1]program.Memory_File{{
+			path = "/proj/index.ts",
+			content = `
+				export function classify(n: number): string | undefined {
+					if (n > 0) { return "pos"; }
+				}
+				export default function AstroLike(_props: { x: number }): any {}
+				export function okVoid(n: number): void { if (n > 0) return; }
+			`,
+		}}
+		roots := [1]string{"/proj/index.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_RETURN_MISSING), 1)
+	}
+
+	// 2. `noFallthroughCasesInSwitch` flags non-empty fallthrough, allows empty grouped cases.
+	{
+		cfg := program.default_load_config()
+		cfg.options.no_fallthrough_cases_in_switch = true
+		files := [1]program.Memory_File{{
+			path = "/proj/index.ts",
+			content = `
+				export function badSwitch(n: number): string {
+					let out = "";
+					switch (n) {
+						case 1:
+							out = "one";
+						case 2:
+							out = "two";
+							break;
+						default:
+							out = "other";
+					}
+					return out;
+				}
+				export function okSwitch(day: number): boolean {
+					switch (day) {
+						case 0:
+						case 6:
+							return true;
+						default:
+							return false;
+					}
+				}
+			`,
+		}}
+		roots := [1]string{"/proj/index.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_FALLTHROUGH_CASE), 1)
+	}
+
+	// 3. `verbatimModuleSyntax` & `isolatedModules`: flag value-side type-only imports & re-exports.
+	{
+		cfg := program.default_load_config()
+		cfg.options.verbatim_module_syntax = true
+		cfg.options.isolated_modules = true
+		files := [2]program.Memory_File{
+			{path = "/proj/types.ts", content = "export interface User { id: string; }\nexport class Account {}\n"},
+			{path = "/proj/index.ts", content = "import { User, Account } from './types';\nexport { User } from './types';\nexport const a = new Account();\nexport const u: User = { id: '1' };\n"},
+		}
+		roots := [1]string{"/proj/index.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_VERBATIM_TYPE_IMPORT), 2)
+	}
+
+	// 4. `erasableSyntaxOnly`: reject runtime enum, param property, runtime namespace; allow type-only namespace & `__mimir_sc*`.
+	{
+		cfg := program.default_load_config()
+		cfg.options.erasable_syntax_only = true
+		files := [1]program.Memory_File{{
+			path = "/proj/index.ts",
+			content = `
+				export enum Mode { Fast, Safe }
+				export class Box { constructor(public value: number) {} }
+				namespace RuntimeNs { export const x = 1; }
+				namespace TypeOnlyNs { export interface T { a: number; } }
+				namespace __mimir_sc0 { const x = 1; void x; }
+				void RuntimeNs;
+				export type Ok = TypeOnlyNs.T;
+			`,
+		}}
+		roots := [1]string{"/proj/index.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_NON_ERASABLE_SYNTAX), 3)
+	}
+}
