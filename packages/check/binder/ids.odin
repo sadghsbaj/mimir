@@ -173,6 +173,7 @@ Check_Symbol_Flag :: enum u32 {
 	Transient                = 27,
 	Const_Variable           = 28,
 	Type_Only_Alias          = 29,
+	Shorthand_Ambient_Module = 30,
 }
 
 Check_Symbol_Flags :: bit_set[Check_Symbol_Flag; u32]
@@ -188,7 +189,7 @@ SYMBOL_CLASS_MEMBER   :: Check_Symbol_Flags{.Property, .Method} | SYMBOL_ACCESSO
 SYMBOL_VALUE_MASK :: SYMBOL_VARIABLE_MASK |
 	SYMBOL_ENUM_MASK |
 	SYMBOL_ACCESSOR_MASK |
-	Check_Symbol_Flags{.Property, .Enum_Member, .Function, .Class, .Value_Module, .Method}
+	Check_Symbol_Flags{.Property, .Enum_Member, .Function, .Class, .Value_Module, .Method, .Export_Value}
 
 SYMBOL_TYPE_MASK :: SYMBOL_ENUM_MASK |
 	Check_Symbol_Flags{.Class, .Interface, .Enum_Member, .Type_Literal, .Type_Parameter, .Type_Alias}

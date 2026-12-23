@@ -147,6 +147,7 @@ Program_Binder_Options :: struct {
 	reserve_size:      uint,
 	commit_size:       uint,
 	advise_huge_pages: bool,
+	always_strict:     bool,
 }
 
 Program_Binder :: struct {
@@ -159,11 +160,13 @@ Program_Binder :: struct {
 	alias_infos:     [dynamic]Alias_Info,      // index 0 = not-an-alias sentinel (heap_alloc)
 	files:           [dynamic]File_Bind_Result,
 	globals:         Symbol_Table_Id,
+	umd_globals:     Symbol_Table_Id, // lazily allocated for `export as namespace Foo`
 	ambient_modules: Symbol_Table_Id, // interned specifier str.Atom -> Symbol_Id
 	module_edges:    Module_Edge_Map,
 	scratch_fb:      Flow_Builder,
 	scratch_scopes:  [dynamic]Lexical_Scope,
 	has_scratch_fb:  bool,
+	always_strict:         bool,
 	diags:                 ^diag.Diag_Bag,
 	linked:                bool,
 	frozen:                bool,
@@ -180,6 +183,7 @@ program_binder_init :: proc(
 	pb^ = {}
 	pb.heap_alloc = allocator
 	pb.diags = diags
+	pb.always_strict = opts.always_strict
 
 	reserve_size := opts.reserve_size if opts.reserve_size > 0 else 1 * mem.Megabyte
 	if a_err := arena.init(&pb.arena, arena.Arena_Options{
@@ -727,6 +731,35 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 		}
 	}
 
+	// Pass 2b: UMD `export as namespace Foo;` declarations -> pb.umd_globals (lazy).
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		if len(f.umd_exports) == 0 {
+			continue
+		}
+		target_sym := f.export_assignment if f.export_assignment != SYMBOL_ID_NONE else f.module_symbol
+		if target_sym == SYMBOL_ID_NONE {
+			continue
+		}
+		if pb.umd_globals == SYMBOL_TABLE_ID_NONE {
+			utbl, u_err := symbol_table_pool_alloc(&pb.tables)
+			if u_err != nil {
+				return u_err
+			}
+			pb.umd_globals = utbl
+		}
+		for umd in f.umd_exports {
+			if umd.name == str.ATOM_EMPTY {
+				continue
+			}
+			if _, exists := symbol_table_pool_get(&pb.tables, pb.umd_globals, umd.name); !exists {
+				if err := symbol_table_pool_set(&pb.tables, pb.umd_globals, umd.name, target_sym); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
 	// Pass 3a: Non-augmentation ambient module declarations from real project / node_modules files.
 	for i in 0 ..< len(pb.files) {
 		f := &pb.files[i]
@@ -1225,7 +1258,7 @@ _expand_physical_star_exports :: proc(pb: ^Program_Binder) -> mem.Allocator_Erro
 		if item.is_type_only {
 			raw_sym := get_symbol(pb, item.raw_sym)
 			if raw_sym == nil || !symbol_is_type_only_alias(raw_sym) {
-				alias_id, s_err := _pb_alloc_symbol(pb, item.key, {.Alias, .Export_Value}, SYMBOL_ID_NONE, NODE_REF_NONE, false)
+				alias_id, s_err := _pb_alloc_symbol(pb, item.key, {.Alias}, SYMBOL_ID_NONE, NODE_REF_NONE, false)
 				if s_err != nil {
 					return s_err
 				}
@@ -1488,7 +1521,12 @@ _merge_symbols :: proc(pb: ^Program_Binder, target_id_in, source_id_in: Symbol_I
 		_check_cross_file_namespace_merge(pb, target, source)
 	}
 
+	target_was_shorthand := .Shorthand_Ambient_Module in target.flags
+	source_was_shorthand := .Shorthand_Ambient_Module in source.flags
 	target.flags |= source.flags
+	if (target_was_shorthand || source_was_shorthand) && (!target_was_shorthand || !source_was_shorthand) {
+		target.flags -= {.Shorthand_Ambient_Module}
+	}
 	if target.value_declaration == NODE_REF_NONE && source.value_declaration != NODE_REF_NONE {
 		target.value_declaration = source.value_declaration
 	}
@@ -1852,6 +1890,15 @@ resolve_name :: proc "contextless" (
 	// 3. Fallback to merged program globals.
 	if sym_id, ok := _resolve_table_get(tables_ptr, tables_len, pb.globals, name, hash_mul); ok {
 		return _resolve_match_symbol(syms_ptr, syms_len, sym_id, meaning)
+	}
+	// 4. Fallback to UMD `export as namespace` globals (all meanings in scripts; type/namespace in modules).
+	if intrinsics.unlikely(pb.umd_globals != SYMBOL_TABLE_ID_NONE) {
+		is_value_lookup := (meaning & Check_Symbol_Flags{.Function_Scoped_Variable, .Block_Scoped_Variable, .Function, .Export_Value}) != {}
+		if f == nil || !f.is_external_module || !is_value_lookup {
+			if sym_id, ok := _resolve_table_get(tables_ptr, tables_len, pb.umd_globals, name, hash_mul); ok {
+				return _resolve_match_symbol(syms_ptr, syms_len, sym_id, meaning)
+			}
+		}
 	}
 	return SYMBOL_ID_NONE
 }

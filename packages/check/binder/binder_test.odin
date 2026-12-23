@@ -1648,8 +1648,8 @@ test_namespace_merge_order_ts2434 :: proc(t: ^testing.T) {
 			export class AmbientFirst {}
 
 			export function overloaded(x: number): number;
-			export namespace overloaded { export const version = 1; }
 			export function overloaded(x: number): number { return x; }
+			export namespace overloaded { export const version = 1; }
 		`, source.descriptor_ts(.Module))
 		testing.expect(t, program_binder_link(&pb) == nil, "link valid")
 		testing.expect_value(t, bag.error_count, u32(0))
