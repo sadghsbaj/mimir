@@ -2,6 +2,7 @@
 package checker
 
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 import "mimir:arena"
 import "mimir:ast"
@@ -130,6 +131,18 @@ _check_expr_inner :: proc(
 	case ^ast.This_Expr:
 		if c.cur_this_type != ct.TYPE_NONE {
 			return get_flow_type_of_this(c, file_id, e, c.cur_this_type)
+		}
+		if e != nil && c.opts.no_implicit_this && (c.in_non_arrow_fn || _this_in_standalone_non_arrow_fn(c, file_id, e)) {
+			emit_diag(
+				c,
+				file_id,
+				e.span,
+				diag.DIAG_T_IMPLICIT_THIS,
+				"implicit_this",
+				"explicit 'this' type annotation",
+				"any",
+				"'this' implicitly has type 'any' because it does not have a type annotation",
+			)
 		}
 		return ct.TYPE_ANY
 
@@ -464,19 +477,54 @@ _check_tagged_template :: proc(
 		return ct.TYPE_ERROR
 	}
 	tag_t := check_expr(c, file_id, e.tag)
+	effective_tag, _ := _unwrap_nullish_for_access(c, file_id, ast.expr_span(e.tag), tag_t, false)
+	if effective_tag == ct.TYPE_ANY || effective_tag == ct.TYPE_ERROR {
+		if e.quasi != nil {
+			for sub in e.quasi.expressions {
+				_ = check_expr(c, file_id, sub)
+			}
+		}
+		return effective_tag
+	}
+
+	sig_buf: _Sig_Buf
+	_collect_signatures_buf(c, effective_tag, false, &sig_buf)
+	defer _sig_buf_destroy(&sig_buf)
+	sigs := _sig_buf_slice(&sig_buf)
+	if len(sigs) == 0 {
+		if e.quasi != nil {
+			for sub in e.quasi.expressions {
+				_ = check_expr(c, file_id, sub)
+			}
+		}
+		emit_diag(c, file_id, e.span, diag.DIAG_T_NOT_CALLABLE, "not_callable", "callable", type_string(c, effective_tag))
+		return ct.TYPE_ERROR
+	}
+
+	// Resolve `TemplateStringsArray` for synthetic argument 0 (fallback `ReadonlyArray<string>` under `noLib`).
+	tpl_strings_t := ct.TYPE_NONE
+	if tsa_sym := _lookup_global_symbol(c, "TemplateStringsArray"); tsa_sym != binder.SYMBOL_ID_NONE {
+		tpl_strings_t = get_declared_type_of_symbol(c, tsa_sym)
+	}
+	if tpl_strings_t == ct.TYPE_NONE || tpl_strings_t == ct.TYPE_ERROR {
+		tpl_strings_t = make_array_type(c, ct.TYPE_STRING, true)
+	}
+
+	expr_count := len(e.quasi.expressions) if e.quasi != nil else 0
+	arg_stack: [16]ast.Argument = ---
+	interp_args, args_heap := _stack_or_heap_alloc(ast.Argument, arg_stack[:], expr_count, c.heap_alloc)
+	defer if args_heap {
+		delete(interp_args, c.heap_alloc)
+	}
 	if e.quasi != nil {
-		for sub in e.quasi.expressions {
-			_ = check_expr(c, file_id, sub)
+		for sub, i in e.quasi.expressions {
+			if i < len(interp_args) {
+				interp_args[i] = ast.expr_to_argument(sub)
+			}
 		}
 	}
-	sigs := _get_call_signatures(c, tag_t)
-	defer delete(sigs, c.heap_alloc)
-	if len(sigs) > 0 {
-		if sig := ct.store_signature(&c.store, sigs[0]); sig != nil {
-			return sig.return_type
-		}
-	}
-	return ct.TYPE_ANY
+
+	return resolve_call_overloads(c, file_id, e.span, sigs, e.type_arguments, interp_args, false, tpl_strings_t)
 }
 
 @(private = "file", require_results)
@@ -548,8 +596,29 @@ _check_object_expr :: proc(
 				continue
 			}
 			key_atom, key_ok := _property_key_atom(c, file_id, ast.object_property_key(pk), .Computed in pk.flags)
+			if !key_ok && (.Computed in pk.flags) {
+				if key_expr, is_kexpr := ast.property_key_as_expr(ast.object_property_key(pk)); is_kexpr && key_expr != nil {
+					kt := _get_cached_node_type(c, file_id, ast.expr_id(key_expr))
+					if kt != ct.TYPE_NONE && ct.store_kind(&c.store, kt) == .Unique_Symbol {
+						key_atom = _unique_symbol_canonical_atom(c, kt)
+						key_ok = key_atom != str.ATOM_NONE
+					}
+				}
+			}
 			prop_ctx := _get_contextual_property_type(c, effective_ctx, key_atom) if key_ok else ct.TYPE_NONE
-			raw_val_t := check_expr(c, file_id, pk.value, prop_ctx)
+			raw_val_t: ct.Type_Id
+			if fn_val, is_fn := ast.expr_without_parens(pk.value).(^ast.Function_Node); is_fn && fn_val != nil {
+				// Function expressions assigned directly to an object literal property bind `this` to the object.
+				save_prop_this := c.cur_this_type
+				if c.cur_this_type == ct.TYPE_NONE {
+					c.cur_this_type = ct.TYPE_ANY
+				}
+				raw_val_t = _check_function_expr(c, file_id, fn_val, prop_ctx, false, true)
+				c.cur_this_type = save_prop_this
+				_cache_node_type(c, file_id, ast.expr_id(pk.value), raw_val_t)
+			} else {
+				raw_val_t = check_expr(c, file_id, pk.value, prop_ctx)
+			}
 			reg_val_t := raw_val_t
 			if c.in_const_context {
 				reg_val_t = ct.get_regular_type(&c.store, raw_val_t)
@@ -595,12 +664,19 @@ _check_object_expr :: proc(
 			key_atom, key_ok := _property_key_atom(c, file_id, pk.key, .Computed in pk.flags)
 			prop_ctx := _get_contextual_property_type(c, effective_ctx, key_atom) if key_ok else ct.TYPE_NONE
 
+			// Object literal methods/getters/setters have a contextual `this` (never implicit-this error!).
+			save_meth_this := c.cur_this_type
+			if c.cur_this_type == ct.TYPE_NONE {
+				c.cur_this_type = ct.TYPE_ANY
+			}
+
 			if pk.kind == .Get {
 				ret_t := get_type_from_type_annotation(c, file_id, pk.value.return_type)
 				if ret_t == ct.TYPE_NONE {
 					ret_t = _infer_function_body_return_type(c, file_id, pk.value.body, false, false)
 				}
 				_check_function_body(c, file_id, pk.value, ret_t)
+				c.cur_this_type = save_meth_this
 				if key_ok {
 					pinfo := ct.Prop_Info{
 						name    = key_atom,
@@ -614,7 +690,8 @@ _check_object_expr :: proc(
 				continue
 			}
 
-			fn_t := _check_function_expr(c, file_id, pk.value, prop_ctx, true)
+			fn_t := _check_function_expr(c, file_id, pk.value, prop_ctx, true, true)
+			c.cur_this_type = save_meth_this
 			if key_ok {
 				pf := ct.Prop_Flags{.Method}
 				if c.in_const_context {
@@ -840,14 +917,21 @@ _context_prefers_literal :: proc(c: ^Checker, ctx: ct.Type_Id) -> bool {
 }
 
 @(private = "file", require_results)
-_extract_contextual_tuple :: proc(c: ^Checker, ctx: ct.Type_Id) -> ct.Type_Id {
-	if ctx == ct.TYPE_NONE {
+_extract_contextual_tuple :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if ctx == ct.TYPE_NONE || depth >= 4 {
 		return ct.TYPE_NONE
 	}
-	if ct.store_kind(&c.store, ctx) == .Tuple {
+	k := ct.store_kind(&c.store, ctx)
+	if k == .Tuple {
 		return ctx
 	}
-	if ct.store_kind(&c.store, ctx) == .Union {
+	if k == .Type_Parameter {
+		if con := get_type_param_constraint(c, ctx); con != ct.TYPE_NONE {
+			return _extract_contextual_tuple(c, con, depth + 1)
+		}
+		return ct.TYPE_NONE
+	}
+	if k == .Union {
 		if u := ct.store_union(&c.store, ctx); u != nil {
 			for m in u.types {
 				if ct.store_kind(&c.store, m) == .Tuple {
@@ -860,14 +944,21 @@ _extract_contextual_tuple :: proc(c: ^Checker, ctx: ct.Type_Id) -> ct.Type_Id {
 }
 
 @(private = "file", require_results)
-_extract_contextual_array_elem :: proc(c: ^Checker, ctx: ct.Type_Id) -> ct.Type_Id {
-	if ctx == ct.TYPE_NONE {
+_extract_contextual_array_elem :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if ctx == ct.TYPE_NONE || depth >= 4 {
 		return ct.TYPE_NONE
 	}
 	if elem, _, ok := get_array_element_type(c, ctx); ok {
 		return elem
 	}
-	if ct.store_kind(&c.store, ctx) == .Union {
+	k := ct.store_kind(&c.store, ctx)
+	if k == .Type_Parameter {
+		if con := get_type_param_constraint(c, ctx); con != ct.TYPE_NONE {
+			return _extract_contextual_array_elem(c, con, depth + 1)
+		}
+		return ct.TYPE_NONE
+	}
+	if k == .Union {
 		if u := ct.store_union(&c.store, ctx); u != nil {
 			for m in u.types {
 				if elem, _, ok := get_array_element_type(c, m); ok {
@@ -990,7 +1081,7 @@ _check_computed_member :: proc(
 		return ct.TYPE_ANY
 	}
 
-	res_t := _lookup_element_access(c, file_id, e.span, effective_obj, idx_t)
+	res_t := _lookup_element_access(c, file_id, e.span, effective_obj, idx_t, e.expression)
 	if became_opt && c.opts.strict_null_checks {
 		res_t, _ = ct.make_union2(&c.store, res_t, ct.TYPE_UNDEFINED)
 	} else if res_t != ct.TYPE_ERROR && res_t != ct.TYPE_ANY {
@@ -1074,6 +1165,7 @@ _lookup_element_access :: proc(
 	file_id: binder.File_Id,
 	span: sp.Span,
 	obj_t, idx_t: ct.Type_Id,
+	idx_expr: ast.Expr = nil,
 ) -> ct.Type_Id {
 	// 1. Literal string/number index -> exact property or tuple element lookup!
 	if lit := ct.store_literal(&c.store, idx_t); lit != nil {
@@ -1096,6 +1188,21 @@ _lookup_element_access :: proc(
 				pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
 			}
 			return pt
+		}
+	}
+
+	// 1b. Unique symbol index (`obj[TAG]` where `const TAG: unique symbol = Symbol()`).
+	if ct.store_kind(&c.store, idx_t) == .Unique_Symbol {
+		sym_atom := _unique_symbol_prop_atom(c, file_id, idx_t, idx_expr)
+		if sym_atom != str.ATOM_NONE {
+			if prop, ok := get_property_of_type(c, obj_t, sym_atom); ok {
+				_check_member_accessibility(c, file_id, span, obj_t, prop, atom_str(c, sym_atom))
+				pt := prop.type_id
+				if (.Optional in prop.flags) && c.opts.strict_null_checks {
+					pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+				}
+				return pt
+			}
 		}
 	}
 
@@ -1263,7 +1370,13 @@ _check_call_expr :: proc(
 	// Verify explicit `this: Foo` parameter compatibility against call receiver (or `void` for unbound calls).
 	_check_call_this_context(c, file_id, e, sigs)
 
+	// TS2775: Assertion function calls require every name in the call target to have an explicit type annotation.
+	_check_assertion_call_explicit_type(c, file_id, e, sigs)
+
 	ret_t := _resolve_call_against_signatures(c, file_id, e.span, sigs, e.type_arguments, e.arguments, false)
+	if ret_t == ct.TYPE_ES_SYMBOL && _is_symbol_constructor_call(e) {
+		ret_t = _maybe_synthesize_unique_symbol_call(c, file_id, e)
+	}
 	if became_opt && c.opts.strict_null_checks {
 		ret_t, _ = ct.make_union2(&c.store, ret_t, ct.TYPE_UNDEFINED)
 	}
@@ -1687,6 +1800,9 @@ _check_unary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Unary_Ex
 	case .Void:
 		return ct.TYPE_UNDEFINED
 	case .Delete:
+		if c.opts.strict_null_checks {
+			_check_delete_operand(c, file_id, e)
+		}
 		return ct.TYPE_BOOLEAN
 	}
 	return ct.TYPE_ANY
@@ -2184,6 +2300,7 @@ _check_function_expr :: proc(
 	fn: ^ast.Function_Node,
 	contextual: ct.Type_Id,
 	is_method: bool = false,
+	has_object_this: bool = false,
 ) -> ct.Type_Id {
 	if fn == nil {
 		return ct.TYPE_ERROR
@@ -2204,6 +2321,7 @@ _check_function_expr :: proc(
 		is_method,
 		false,
 		ctx_sig,
+		has_object_this,
 	)
 	obj_id, _ := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 	obj := ct.store_object(&c.store, obj_id)
@@ -2297,6 +2415,7 @@ _build_and_check_fn_like :: proc(
 	is_method: bool,
 	is_arrow: bool,
 	ctx_sig_id: ct.Sig_Id,
+	has_object_this: bool = false,
 ) -> ct.Sig_Id {
 	save_ctor := c.in_constructor_of_class
 	c.in_constructor_of_class = binder.SYMBOL_ID_NONE
@@ -2478,15 +2597,27 @@ _build_and_check_fn_like :: proc(
 		save_async := c.in_async
 		save_gen := c.in_generator
 		save_this := c.cur_this_type
+		save_non_arrow := c.in_non_arrow_fn
 
 		c.cur_return_type = explicit_ret
 		c.cur_inferred_returns = &returns if explicit_ret == ct.TYPE_NONE else nil
 		c.in_async = is_async
 		c.in_generator = is_gen
-		if this_t != ct.TYPE_NONE {
+		if !is_arrow {
+			c.in_non_arrow_fn = true
+			if this_t != ct.TYPE_NONE {
+				c.cur_this_type = this_t
+			} else if has_ctx_sig && ctx_sig.this_param != ct.TYPE_NONE {
+				c.cur_this_type = ctx_sig.this_param
+			} else if is_method || has_object_this {
+				if c.cur_this_type == ct.TYPE_NONE {
+					c.cur_this_type = ct.TYPE_ANY
+				}
+			} else {
+				c.cur_this_type = ct.TYPE_NONE
+			}
+		} else if this_t != ct.TYPE_NONE {
 			c.cur_this_type = this_t
-		} else if !is_arrow && has_ctx_sig && ctx_sig.this_param != ct.TYPE_NONE {
-			c.cur_this_type = ctx_sig.this_param
 		}
 
 		for st in body_block.statements {
@@ -2498,6 +2629,7 @@ _build_and_check_fn_like :: proc(
 		c.in_async = save_async
 		c.in_generator = save_gen
 		c.cur_this_type = save_this
+		c.in_non_arrow_fn = save_non_arrow
 
 		if explicit_ret != ct.TYPE_NONE {
 			actual_ret = explicit_ret
@@ -2855,4 +2987,337 @@ _is_receiver_compatible_with_this_param :: proc(
 		return true
 	}
 	return is_type_assignable_to(c, receiver_t, this_param)
+}
+
+// =============================================================================
+// Conformance Expression Helpers (`noImplicitThis`, `delete`, TS2775, `unique symbol`)
+// =============================================================================
+
+// Cold-path fallback for `noImplicitThis` when `c.cur_this_type == ct.TYPE_NONE` and
+// `c.in_non_arrow_fn` is false (covers standalone function declarations and arrows nested
+// inside standalone non-arrow functions, while NEVER triggering at module top-level,
+// inside classes, or inside object literal methods/properties).
+@(private = "file", require_results)
+_this_in_standalone_non_arrow_fn :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.This_Expr,
+) -> bool {
+	if c == nil || c.pb == nil || e == nil || file_id == binder.FILE_ID_NONE {
+		return false
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(e.id) >= len(f.parents) {
+		return false
+	}
+	cur := f.parents[e.id]
+	for _ in 0 ..< 128 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return false
+		}
+		#partial switch n in f.nodes[cur] {
+		case ^ast.Arrow_Function_Expr:
+			// Arrow functions lexically inherit enclosing `this`.
+		case ^ast.Function_Node:
+			if n == nil || n.this_param != nil {
+				return false
+			}
+			// Check whether this Function_Node is a class method or object literal method/property.
+			if int(cur) < len(f.parents) {
+				par_id := f.parents[cur]
+				if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+					#partial switch _ in f.nodes[par_id] {
+					case ^ast.Method_Definition, ^ast.Object_Method_Property, ^ast.Object_Property:
+						return false
+					}
+				}
+			}
+			return true
+		case ^ast.Class_Node, ^ast.Program:
+			return false
+		}
+		if int(cur) >= len(f.parents) {
+			return false
+		}
+		cur = f.parents[cur]
+	}
+	return false
+}
+
+// TS2790: Under `strictNullChecks`, the operand of a `delete` operator must be optional.
+@(private = "file")
+_check_delete_operand :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.Unary_Expr,
+) {
+	if e == nil || e.argument == nil {
+		return
+	}
+	operand := ast.expr_without_parens(e.argument)
+	#partial switch op in operand {
+	case ^ast.Static_Member_Expr:
+		if op == nil {
+			return
+		}
+		obj_t := _get_cached_node_type(c, file_id, ast.expr_id(op.object))
+		if obj_t == ct.TYPE_NONE {
+			return
+		}
+		eff_obj, _ := ct.get_non_nullable_type(&c.store, obj_t)
+		if (ct.store_flags(&c.store, eff_obj) & ct.Type_Flags{.Any, .Unknown, .Error_Flag, .Never}) != {} {
+			return
+		}
+		prop_atom := intern_str(c, op.property.name)
+		if prop, found := get_property_of_type(c, eff_obj, prop_atom); found {
+			if .Optional not_in prop.flags {
+				emit_diag(
+					c,
+					file_id,
+					e.span,
+					diag.DIAG_T_DELETE_NON_OPTIONAL,
+					"delete_non_optional",
+					"optional property",
+					op.property.name,
+					"the operand of a 'delete' operator must be optional",
+				)
+			}
+		}
+
+	case ^ast.Computed_Member_Expr:
+		if op == nil {
+			return
+		}
+		obj_t := _get_cached_node_type(c, file_id, ast.expr_id(op.object))
+		idx_t := _get_cached_node_type(c, file_id, ast.expr_id(op.expression))
+		if obj_t == ct.TYPE_NONE || idx_t == ct.TYPE_NONE {
+			return
+		}
+		eff_obj, _ := ct.get_non_nullable_type(&c.store, obj_t)
+		if (ct.store_flags(&c.store, eff_obj) & ct.Type_Flags{.Any, .Unknown, .Error_Flag, .Never}) != {} {
+			return
+		}
+		if lit := ct.store_literal(&c.store, idx_t); lit != nil && lit.kind == .String {
+			if prop, found := get_property_of_type(c, eff_obj, lit.str_atom); found {
+				if .Optional not_in prop.flags {
+					emit_diag(
+						c,
+						file_id,
+						e.span,
+						diag.DIAG_T_DELETE_NON_OPTIONAL,
+						"delete_non_optional",
+						"optional property",
+						lit.raw_text,
+						"the operand of a 'delete' operator must be optional",
+					)
+				}
+			}
+		}
+	}
+}
+
+// TS2775: Assertions require every name in the call target to be declared with an explicit type annotation.
+@(private = "file")
+_check_assertion_call_explicit_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.Call_Expr,
+	sigs: []ct.Sig_Id,
+) {
+	if c == nil || c.diags == nil || e == nil || len(sigs) == 0 {
+		return
+	}
+	has_asserts := false
+	for sid in sigs {
+		if sig := ct.store_signature(&c.store, sid); sig != nil {
+			if sig.predicate.kind == .Asserts_Identifier || sig.predicate.kind == .Asserts_This {
+				has_asserts = true
+				break
+			}
+		}
+	}
+	if !has_asserts {
+		return
+	}
+	if !_callee_has_explicit_type_annotation(c, file_id, e.callee) {
+		emit_diag(
+			c,
+			file_id,
+			e.span,
+			diag.DIAG_T_TYPE_PREDICATE_ASSIGN,
+			"assertion_requires_explicit_type",
+			"explicit type annotation",
+			"inferred assertion function",
+			"assertions require every name in the call target to be declared with an explicit type annotation",
+		)
+	}
+}
+
+@(private = "file", require_results)
+_callee_has_explicit_type_annotation :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	callee: ast.Expr,
+) -> bool {
+	if callee == nil {
+		return true
+	}
+	cur := ast.expr_without_parens(callee)
+	#partial switch n in cur {
+	case ^ast.Ts_Non_Null_Expr:
+		return n == nil || _callee_has_explicit_type_annotation(c, file_id, n.expression)
+	case ^ast.Static_Member_Expr:
+		if n == nil {
+			return true
+		}
+		return _callee_has_explicit_type_annotation(c, file_id, n.object)
+	case ^ast.Ident_Ref:
+		if n == nil {
+			return true
+		}
+		atom, in_pb := lookup_pb_atom(c, n.name)
+		if !in_pb {
+			return true
+		}
+		sym_id := binder.resolve_name(c.pb, file_id, n.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+		if sym_id == binder.SYMBOL_ID_NONE {
+			return true
+		}
+		if resolved, r_ok := _resolve_alias(c, sym_id); r_ok {
+			sym_id = resolved
+		}
+		sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id))
+		if sym == nil {
+			return true
+		}
+		// Function declarations, classes, namespaces, enums, and methods are inherently explicitly declared.
+		if (sym.flags & {.Function, .Class, .Method, .Value_Module, .Namespace_Module, .Regular_Enum, .Const_Enum}) != {} {
+			return true
+		}
+		decl_ref := sym.value_declaration
+		if decl_ref == binder.NODE_REF_NONE && len(sym.declarations) > 0 {
+			decl_ref = sym.declarations[0]
+		}
+		if decl_ref == binder.NODE_REF_NONE {
+			return true
+		}
+		df := binder.get_file(c.pb, decl_ref.file)
+		if df == nil || int(decl_ref.node) >= len(df.nodes) {
+			return true
+		}
+		#partial switch d in df.nodes[decl_ref.node] {
+		case ^ast.Variable_Declarator:
+			return d == nil || d.type_annotation != nil
+		case ^ast.Formal_Parameter:
+			return d == nil || d.type_annotation != nil
+		case ^ast.Property_Definition:
+			return d == nil || d.type_annotation != nil
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_is_symbol_constructor_call :: proc "contextless" (e: ^ast.Call_Expr) -> bool {
+	if e == nil || e.callee == nil {
+		return false
+	}
+	callee := ast.expr_without_parens(e.callee)
+	#partial switch n in callee {
+	case ^ast.Ident_Ref:
+		return n != nil && n.name == "Symbol"
+	case ^ast.Static_Member_Expr:
+		if n != nil && n.property.name == "for" {
+			if obj, ok := ast.expr_without_parens(n.object).(^ast.Ident_Ref); ok && obj != nil {
+				return obj.name == "Symbol"
+			}
+		}
+	}
+	return false
+}
+
+// Synthesize a `Unique_Symbol` type for `Symbol(...)` / `Symbol.for(...)` calls when:
+//   1. Contextually typed by an explicit `unique symbol` annotation (`const TAG: unique symbol = Symbol('tag')`), OR
+//   2. Directly initializing an unannotated `const` variable or `readonly` class property (`const TAG = Symbol('tag')`).
+@(private = "file", require_results)
+_maybe_synthesize_unique_symbol_call :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.Call_Expr,
+) -> ct.Type_Id {
+	if c.contextual_type != ct.TYPE_NONE {
+		if ct.store_kind(&c.store, c.contextual_type) == .Unique_Symbol {
+			return c.contextual_type
+		}
+		return ct.TYPE_ES_SYMBOL
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(e.id) >= len(f.parents) {
+		return ct.TYPE_ES_SYMBOL
+	}
+	par_id := f.parents[e.id]
+	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+		return ct.TYPE_ES_SYMBOL
+	}
+	#partial switch par in f.nodes[par_id] {
+	case ^ast.Variable_Declarator:
+		if par != nil && par.kind == .Const && par.type_annotation == nil {
+			sym_id := _node_symbol(c, file_id, par.id)
+			name := str.ATOM_NONE
+			if sym := binder.get_symbol(c.pb, sym_id); sym != nil {
+				name = sym.name
+			}
+			if us, err := ct.make_unique_symbol(&c.store, name, sym_id); err == nil {
+				return us
+			}
+		}
+	case ^ast.Property_Definition:
+		if par != nil && (.Readonly in par.flags) && par.type_annotation == nil {
+			sym_id := _node_symbol(c, file_id, par.id)
+			name := str.ATOM_NONE
+			if sym := binder.get_symbol(c.pb, sym_id); sym != nil {
+				name = sym.name
+			}
+			if us, err := ct.make_unique_symbol(&c.store, name, sym_id); err == nil {
+				return us
+			}
+		}
+	}
+	return ct.TYPE_ES_SYMBOL
+}
+
+@(private = "file", require_results)
+_unique_symbol_canonical_atom :: proc(c: ^Checker, tid: ct.Type_Id) -> str.Atom {
+	if ct.store_kind(&c.store, tid) != .Unique_Symbol {
+		return str.ATOM_NONE
+	}
+	buf: [32]u8
+	prefix :: "__@usym#"
+	copy(buf[:len(prefix)], prefix)
+	num := strconv.write_uint(buf[len(prefix):], u64(tid), 10)
+	return intern_str(c, string(buf[:len(prefix) + len(num)]))
+}
+
+@(private = "file", require_results)
+_unique_symbol_prop_atom :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	idx_t: ct.Type_Id,
+	idx_expr: ast.Expr,
+) -> str.Atom {
+	// First check `_property_key_atom` so we automatically match whatever canonical atom
+	// `type_node.odin` emits for computed unique-symbol property signatures.
+	if idx_expr != nil {
+		#partial switch k in ast.expr_without_parens(idx_expr) {
+		case ^ast.Ident_Ref:
+			if atom, ok := _property_key_atom(c, file_id, k, true); ok && atom != str.ATOM_NONE {
+				return atom
+			}
+		case ^ast.Static_Member_Expr:
+			if atom, ok := _property_key_atom(c, file_id, k, true); ok && atom != str.ATOM_NONE {
+				return atom
+			}
+		}
+	}
+	return _unique_symbol_canonical_atom(c, idx_t)
 }

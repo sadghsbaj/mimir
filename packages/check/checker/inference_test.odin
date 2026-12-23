@@ -632,3 +632,305 @@ test_non_termination_guards_and_mismatch_paths :: proc(t: ^testing.T) {
 		testing.expect(t, found_path, "expected nested mismatch path 'user.address.zip' in diagnostic hint")
 	}
 }
+
+// =============================================================================
+// 14. Conformance Regression Tests (Intra-Expr Callbacks, Promise.all Tuples,
+//     Curried Generics, Variadic Partial Apply, Tagged Templates, Unique Symbol,
+//     noImplicitThis, delete Non-Optional, TS2775 Assertion Annotation)
+// =============================================================================
+
+@(test)
+test_intra_expr_zero_param_callback_and_literal_guard :: proc(t: ^testing.T) {
+	// FP-1: 0-param `queryFn` fixes `TData` in Pass 1 before `select: (d) => ...` runs in Pass 2.
+	{
+		res := _inf_check(`
+			interface QueryOpts<TData, TSelect = TData> {
+				queryFn: () => Promise<TData>;
+				select?: (data: TData) => TSelect;
+			}
+			declare function useQuery<TData, TSelect = TData>(opts: QueryOpts<TData, TSelect>): TSelect;
+
+			const names: string[] = useQuery({
+				queryFn: async () => ({ items: ['a', 'b'], count: 2 }),
+				select: (d) => d.items,
+			});
+
+			// Red-Team Regression Guard: 0-param callback inside contextual return type must NOT widen "a" to string!
+			declare function identity<T>(x: T): T;
+			const f: () => "a" | "b" = identity(() => "a");
+			declare function getTag<T extends string>(cb: () => T): T;
+			const tag: "ready" = getTag(() => "ready");
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// Bad property inside `select` still caught.
+	{
+		res := _inf_check(`
+			interface QueryOpts<TData, TSelect = TData> {
+				queryFn: () => Promise<TData>;
+				select?: (data: TData) => TSelect;
+			}
+			declare function useQuery<TData, TSelect = TData>(opts: QueryOpts<TData, TSelect>): TSelect;
+			export const bad = useQuery({
+				queryFn: async () => ({ items: ['a', 'b'] }),
+				select: (d) => d.nonexistent,
+			});
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
+	}
+}
+
+@(test)
+test_promise_all_tuple_and_variadic_partial_apply :: proc(t: ^testing.T) {
+	// FP-2: `Promise.all` and tuple-constrained generic `allSettled` preserve heterogeneous tuples.
+	{
+		res := _inf_check(`
+			async function run() {
+				const [num, str, flag] = await Promise.all([
+					Promise.resolve(42),
+					Promise.resolve('hello'),
+					true,
+				]);
+				const n: number = num + 1;
+				const s: string = str.toUpperCase();
+				const b: boolean = !flag;
+				return { n, s, b };
+			}
+
+			declare function allSettledTuple<T extends readonly unknown[] | []>(
+				values: T,
+			): Promise<{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }>;
+
+			async function checkSettled() {
+				const [r1, r2] = await allSettledTuple([
+					Promise.resolve(123),
+					Promise.resolve('ok'),
+				]);
+				const a: number = r1.status === 'fulfilled' ? r1.value : 0;
+				const b: string = r2.status === 'fulfilled' ? r2.value : '';
+				return a + b.length;
+			}
+
+			// Variadic tuple partial application splits [...T, ...U] using implied_arity of ...head: T.
+			function partial<T extends unknown[], U extends unknown[], R>(
+				fn: (...args: [...T, ...U]) => R,
+				...head: T
+			): (...tail: U) => R {
+				return (...tail) => fn(...head, ...tail);
+			}
+			const add3 = (a: number, b: string, c: boolean) => a + b.length + (c ? 1 : 0);
+			const bound = partial(add3, 10);
+			const out: number = bound('hi', true);
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// Wrong tuple element assignment & wrong trailing partial arg must fail.
+	{
+		res := _inf_check(`
+			async function run() {
+				const [num] = await Promise.all([Promise.resolve(42)]);
+				const bad: string = num;
+				return bad;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
+
+@(test)
+test_curried_higher_order_generic_rebind :: proc(t: ^testing.T) {
+	// Instantiating outer `<T>` must rebind inner `<K extends keyof T>` without mutating original `makePicker`.
+	{
+		res := _inf_check(`
+			function makePicker<T>() {
+				return function pick<K extends keyof T>(obj: T, key: K): T[K] {
+					return obj[key];
+				};
+			}
+			interface User { id: number; name: string; }
+			interface Post { title: string; views: number; }
+			const pickUser = makePicker<User>();
+			const pickPost = makePicker<Post>();
+			const name: string = pickUser({ id: 1, name: 'Ada' }, 'name');
+			const views: number = pickPost({ title: 'Hi', views: 5 }, 'views');
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	{
+		res := _inf_check(`
+			function makePicker<T>() {
+				return function pick<K extends keyof T>(obj: T, key: K): T[K] {
+					return obj[key];
+				};
+			}
+			interface User { id: number; name: string; }
+			const pickUser = makePicker<User>();
+			const bad = pickUser({ id: 1, name: 'Ada' }, 'email');
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+	}
+}
+
+@(test)
+test_tagged_template_generics_overloads_and_errors :: proc(t: ^testing.T) {
+	{
+		res := _inf_check(`
+			interface SqlQuery<T> {
+				sql: string;
+				values: unknown[];
+				_brand?: T;
+			}
+			function sql<T = unknown>(strings: TemplateStringsArray, ...values: (string | number)[]): SqlQuery<T> {
+				return { sql: strings.join('?'), values };
+			}
+			const q: SqlQuery<{ id: number }> = sql<{ id: number }>` + "`SELECT * FROM users WHERE id = ${42} AND name = ${'alice'}`" + `;
+
+			function tag(strings: TemplateStringsArray): number;
+			function tag<T>(strings: TemplateStringsArray, value: T): [string, T];
+			function tag(strings: TemplateStringsArray, value?: unknown): number | [string, unknown] {
+				return value === undefined ? strings.length : [strings[0] ?? '', value];
+			}
+			const a: number = tag` + "`plain`" + `;
+			const b: [string, boolean] = tag` + "`flag=${true}`" + `;
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	{
+		res := _inf_check(`
+			function sql(strings: TemplateStringsArray, ...values: (string | number)[]): string {
+				return strings.join('') + values.length;
+			}
+			const bad = sql` + "`SELECT * FROM users WHERE data = ${{ nested: true }}`" + `;
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_EXCESS_PROPERTY)
+	}
+}
+
+@(test)
+test_unique_symbol_synthesis_and_computed_access :: proc(t: ^testing.T) {
+	{
+		res := _inf_check(`
+			const S1: unique symbol = Symbol('s1');
+			const S2 = Symbol('s2');
+			const obj = { [S1]: 'v1', [S2]: 42 };
+			const a: string = obj[S1];
+			const b: number = obj[S2];
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	{
+		res := _inf_check(`
+			const S1: unique symbol = Symbol('a');
+			const S2: unique symbol = Symbol('b');
+			const bad: typeof S1 = S2;
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
+
+@(test)
+test_no_implicit_this_delete_and_assertion_annotation :: proc(t: ^testing.T) {
+	// Red-Team Guards: object methods/getters/function-props, classes, explicit `this`,
+	// module top-level `this`, optional `delete`, and annotated assertion functions MUST pass!
+	{
+		res := _inf_check(`
+			export function explicitThis(this: { value: number }): number {
+				return this.value;
+			}
+			const obj = {
+				x: 1,
+				m() { return this.x; },
+				get g() { return this.x; },
+				f: function() { return this.x; },
+			};
+			class Counter {
+				n = 0;
+				inc() { return this.n + 1; }
+			}
+			const topThis = this;
+
+			interface User { id: string; bio?: string; }
+			function strip(u: User, dict: Record<string, number>, k: string, anyObj: any) {
+				delete u.bio;
+				delete dict[k];
+				delete anyObj.anything;
+			}
+
+			function assertStrDecl(x: unknown): asserts x is string {
+				if (typeof x !== 'string') throw new Error('no');
+			}
+			const assertStrAnn: (x: unknown) => asserts x is string = (x): asserts x is string => {
+				if (typeof x !== 'string') throw new Error('no');
+			};
+			function useAsserts(a: unknown, b: unknown): number {
+				assertStrDecl(a);
+				assertStrAnn(b);
+				return a.length + b.length;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// Standalone function declaration & function expression using implicit `this` -> DIAG_T_IMPLICIT_THIS.
+	{
+		res := _inf_check(`
+			export function readVal() {
+				return this.value;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_IMPLICIT_THIS)
+	}
+	{
+		res := _inf_check(`
+			const f = function() {
+				return this.value;
+			};
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_IMPLICIT_THIS)
+	}
+
+	// `delete` on non-optional property -> DIAG_T_DELETE_NON_OPTIONAL.
+	{
+		res := _inf_check(`
+			interface User { id: string; bio?: string; }
+			export function strip(u: User) {
+				delete u.id;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_DELETE_NON_OPTIONAL)
+	}
+
+	// Unannotated arrow assertion function -> DIAG_T_TYPE_PREDICATE_ASSIGN (TS2775).
+	{
+		res := _inf_check(`
+			const assertStr = (x: unknown): asserts x is string => {
+				if (typeof x !== 'string') throw new Error('no');
+			};
+			export function len(v: unknown): number {
+				assertStr(v);
+				return v.length;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_PREDICATE_ASSIGN)
+	}
+}

@@ -108,6 +108,7 @@ resolve_call_overloads :: proc(
 	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
 	args: []ast.Argument,
 	is_construct: bool,
+	synth_first_arg_type: ct.Type_Id = ct.TYPE_NONE,
 ) -> ct.Type_Id {
 	if len(sigs) == 0 {
 		return ct.TYPE_ERROR
@@ -126,6 +127,7 @@ resolve_call_overloads :: proc(
 			is_construct,
 			.Assignable,
 			true,
+			synth_first_arg_type,
 		)
 		return ret
 	}
@@ -149,6 +151,7 @@ resolve_call_overloads :: proc(
 				is_construct,
 				phase_kind,
 				false,
+				synth_first_arg_type,
 			)
 			has_new_err := _has_error_diag_since(c.diags, checkpoint)
 			if matched && !has_new_err {
@@ -203,6 +206,7 @@ _check_signature_call :: proc(
 	is_construct: bool,
 	rel_kind: Relation_Kind,
 	report: bool,
+	synth_first_arg_type: ct.Type_Id = ct.TYPE_NONE,
 ) -> (ret_type: ct.Type_Id, ok: bool) {
 	sig_ptr := ct.store_signature(&c.store, sig_id_in)
 	if sig_ptr == nil {
@@ -212,6 +216,9 @@ _check_signature_call :: proc(
 	sig_id := sig_id_in
 	sig := orig_sig
 
+	has_synth_first := synth_first_arg_type != ct.TYPE_NONE
+	arg_offset := 1 if has_synth_first else 0
+
 	// 1. Quick argument count check BEFORE expensive generic instantiation (unless spread is present).
 	has_spread := false
 	for a in args {
@@ -220,7 +227,7 @@ _check_signature_call :: proc(
 			break
 		}
 	}
-	arg_count := len(args)
+	arg_count := len(args) + arg_offset
 	eff_min, eff_max, eff_unbounded := _sig_effective_arity(c, &sig)
 	if !has_spread {
 		if arg_count < eff_min || (!eff_unbounded && arg_count > eff_max) {
@@ -265,7 +272,7 @@ _check_signature_call :: proc(
 				}
 			}
 		} else {
-			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, !report)
+			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, !report, synth_first_arg_type)
 			defer delete(inferred, c.heap_alloc)
 			if !inf_ok {
 				if !report {
@@ -330,6 +337,17 @@ _check_signature_call :: proc(
 	// so literal mismatches (e.g. `"click"` vs `"keydown"`) fail fast without probing callbacks!
 	if !report {
 		param_idx := 0
+		if has_synth_first {
+			param_t, has_param := _sig_param_type_at(c, &sig, 0)
+			if !has_param {
+				if !eff_unbounded {
+					return sig.return_type, false
+				}
+			} else if !_arg_matches_param(c, synth_first_arg_type, param_t, rel_kind) {
+				return sig.return_type, false
+			}
+			param_idx = 1
+		}
 		has_unbounded_spread := false
 		for arg in args {
 			if a, is_spread := arg.(^ast.Spread_Element); is_spread {
@@ -380,6 +398,25 @@ _check_signature_call :: proc(
 	param_idx := 0
 	has_unbounded_spread := false
 	emitted_arity_err := false
+	if has_synth_first {
+		param_t, has_param := _sig_param_type_at(c, &sig, 0)
+		if has_param {
+			if report {
+				if !check_type_assignable_to(c, synth_first_arg_type, param_t, file_id, call_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+					all_ok = false
+				}
+			} else if !_arg_matches_param(c, synth_first_arg_type, param_t, rel_kind) {
+				all_ok = false
+			}
+		} else if !eff_unbounded {
+			all_ok = false
+			if report && !emitted_arity_err {
+				emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
+				emitted_arity_err = true
+			}
+		}
+		param_idx = 1
+	}
 	for arg in args {
 		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil {
@@ -440,6 +477,12 @@ _check_signature_call :: proc(
 	}
 
 	ret_t := sig.return_type
+	// Rebind inner generic signature type parameters whose constraints/defaults reference
+	// the outer call's instantiated type parameters (e.g. `makePicker<User>()` returning
+	// `<K extends keyof T>(obj: T, key: K) => T[K]` -> `<K' extends keyof User>(...) => User[K']`).
+	if len(orig_sig.type_params) > 0 && sig.mapper != ct.MAPPER_ID_NONE {
+		ret_t = _rebind_returned_callable_tparams(c, ret_t, sig.mapper)
+	}
 	// Wrap generic class constructor return type into interned `Type_Reference` `Foo<T>`.
 	if is_construct && len(orig_sig.type_params) > 0 && ct.store_kind(&c.store, ret_t) == .Object {
 		rh := ct.store_header(&c.store, ret_t)
@@ -641,17 +684,28 @@ _is_context_sensitive_expr :: proc "contextless" (expr: ast.Expr) -> bool {
 					return true
 				}
 			}
+			if e.params.rest != nil && e.params.rest.type_annotation == nil {
+				return true
+			}
 		}
-		return e != nil && e.return_type == nil
+		return false
 	case ^ast.Function_Node:
-		if e != nil && e.params != nil {
-			for &p in e.params.items {
-				if p.type_annotation == nil {
+		if e != nil {
+			if e.this_param != nil && e.this_param.type_annotation == nil {
+				return true
+			}
+			if e.params != nil {
+				for &p in e.params.items {
+					if p.type_annotation == nil {
+						return true
+					}
+				}
+				if e.params.rest != nil && e.params.rest.type_annotation == nil {
 					return true
 				}
 			}
 		}
-		return e != nil && e.return_type == nil
+		return false
 	case ^ast.Object_Expr:
 		if e != nil {
 			for pk in e.properties {
@@ -875,4 +929,220 @@ _try_eval_pure_literal_expr :: proc(c: ^Checker, expr: ast.Expr) -> (ct.Type_Id,
 		}
 	}
 	return ct.TYPE_NONE, false
+}
+
+// =============================================================================
+// Curried Higher-Order Generic Return Rebinding
+// =============================================================================
+
+// Rebind inner generic call/construct signature type parameters on a returned anonymous
+// callable object when their constraints or defaults reference outer instantiated type
+// parameters (e.g. `function makePicker<T>() { return <K extends keyof T>(o: T, k: K): T[K] => ... }`).
+// Allocates a fresh anonymous object whenever any signature changes so shared generic
+// return objects are never mutated in place.
+@(private = "file", require_results)
+_rebind_returned_callable_tparams :: proc(
+	c: ^Checker,
+	type_id: ct.Type_Id,
+	outer_mapper: ct.Mapper_Id,
+) -> ct.Type_Id {
+	if outer_mapper == ct.MAPPER_ID_NONE || type_id < ct.TYPE_FIRST_DYNAMIC {
+		return type_id
+	}
+	h := ct.store_header(&c.store, type_id)
+	if h == nil || h.kind != .Object || (.Class in h.object_flags) || (.Interface in h.object_flags) || (.Reference in h.object_flags) {
+		return type_id
+	}
+	obj := ct.store_object(&c.store, type_id)
+	if obj == nil || (len(obj.call_sigs) == 0 && len(obj.construct_sigs) == 0) {
+		return type_id
+	}
+
+	// Fast O(1) scan: skip completely when no signature has its own type parameters.
+	has_generic_sig := false
+	for sid in obj.call_sigs {
+		if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
+			has_generic_sig = true
+			break
+		}
+	}
+	if !has_generic_sig {
+		for sid in obj.construct_sigs {
+			if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
+				has_generic_sig = true
+				break
+			}
+		}
+	}
+	if !has_generic_sig {
+		return type_id
+	}
+
+	call_n := len(obj.call_sigs)
+	ctor_n := len(obj.construct_sigs)
+	call_stack: [8]ct.Sig_Id = ---
+	ctor_stack: [8]ct.Sig_Id = ---
+	new_calls, calls_heap := _stack_or_heap_copy(obj.call_sigs[:], call_stack[:], c.heap_alloc)
+	new_ctors, ctors_heap := _stack_or_heap_copy(obj.construct_sigs[:], ctor_stack[:], c.heap_alloc)
+	defer {
+		if calls_heap {
+			delete(new_calls, c.heap_alloc)
+		}
+		if ctors_heap {
+			delete(new_ctors, c.heap_alloc)
+		}
+	}
+	if len(new_calls) != call_n || len(new_ctors) != ctor_n {
+		return type_id
+	}
+
+	any_changed := false
+	for sid, i in new_calls {
+		rebound := _rebind_returned_sig_tparams(c, sid, outer_mapper)
+		if rebound != sid {
+			new_calls[i] = rebound
+			any_changed = true
+		}
+	}
+	for sid, i in new_ctors {
+		rebound := _rebind_returned_sig_tparams(c, sid, outer_mapper)
+		if rebound != sid {
+			new_ctors[i] = rebound
+			any_changed = true
+		}
+	}
+	if !any_changed {
+		return type_id
+	}
+
+	// Re-fetch source object (store pools may have grown during signature instantiation)
+	// and clone into a fresh anonymous object with the rebound signatures.
+	src_obj := ct.store_object(&c.store, type_id)
+	props_stack: [8]ct.Prop_Info = ---
+	idx_stack: [4]ct.Index_Info = ---
+	props_snap, props_heap := _stack_or_heap_copy(src_obj.props[:], props_stack[:], c.heap_alloc)
+	idx_snap, idx_heap := _stack_or_heap_copy(src_obj.index_infos[:], idx_stack[:], c.heap_alloc)
+	defer {
+		if props_heap {
+			delete(props_snap, c.heap_alloc)
+		}
+		if idx_heap {
+			delete(idx_snap, c.heap_alloc)
+		}
+	}
+
+	new_obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if err != nil {
+		return type_id
+	}
+	nobj := ct.store_object(&c.store, new_obj_id)
+	if len(new_calls) > 0 {
+		nobj.call_sigs = make([dynamic]ct.Sig_Id, 0, len(new_calls), c.store.alloc)
+		for sid in new_calls {
+			_, _ = append(&nobj.call_sigs, sid)
+		}
+	}
+	if len(new_ctors) > 0 {
+		nobj.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(new_ctors), c.store.alloc)
+		for sid in new_ctors {
+			_, _ = append(&nobj.construct_sigs, sid)
+		}
+	}
+	for p in props_snap {
+		_ = ct.object_add_prop(nobj, p, c.store.alloc)
+	}
+	if len(idx_snap) > 0 {
+		nobj.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
+		for ii in idx_snap {
+			_, _ = append(&nobj.index_infos, ii)
+		}
+	}
+	return new_obj_id
+}
+
+@(private = "file", require_results)
+_rebind_returned_sig_tparams :: proc(
+	c: ^Checker,
+	sig_id: ct.Sig_Id,
+	outer_mapper: ct.Mapper_Id,
+) -> ct.Sig_Id {
+	if sig_id == ct.SIG_ID_NONE || outer_mapper == ct.MAPPER_ID_NONE {
+		return sig_id
+	}
+	sig := ct.store_signature(&c.store, sig_id)
+	if sig == nil || len(sig.type_params) == 0 {
+		return sig_id
+	}
+
+	old_stack: [8]ct.Type_Id = ---
+	old_tps, old_heap := _stack_or_heap_copy(sig.type_params, old_stack[:], c.heap_alloc)
+	if len(old_tps) == 0 {
+		return sig_id
+	}
+	defer if old_heap {
+		delete(old_tps, c.heap_alloc)
+	}
+
+	new_stack: [8]ct.Type_Id = ---
+	new_tps, new_heap := _stack_or_heap_alloc(ct.Type_Id, new_stack[:], len(old_tps), c.heap_alloc)
+	if len(new_tps) != len(old_tps) {
+		return sig_id
+	}
+	defer if new_heap {
+		delete(new_tps, c.heap_alloc)
+	}
+
+	any_changed := false
+	for tp, i in old_tps {
+		new_tps[i] = tp
+		tpd := ct.store_type_param(&c.store, tp)
+		if tpd == nil {
+			continue
+		}
+		orig_con := tpd.constraint
+		orig_def := tpd.default_type
+		inst_con := instantiate_type(c, orig_con, outer_mapper) if orig_con != ct.TYPE_NONE else ct.TYPE_NONE
+		inst_def := instantiate_type(c, orig_def, outer_mapper) if orig_def != ct.TYPE_NONE else ct.TYPE_NONE
+		if inst_con != orig_con || inst_def != orig_def {
+			tpd2 := ct.store_type_param(&c.store, tp)
+			if cloned, c_err := ct.make_type_param(&c.store, tpd2.symbol, tpd2.name, inst_con, inst_def, tpd2.is_this_type, tpd2.is_const); c_err == nil {
+				new_tps[i] = cloned
+				any_changed = true
+			}
+		}
+	}
+	if !any_changed {
+		return sig_id
+	}
+
+	rebind_mapper, m_err := ct.make_array_mapper(&c.store, old_tps, new_tps)
+	if m_err != nil || rebind_mapper == ct.MAPPER_ID_NONE {
+		return sig_id
+	}
+	for tp in new_tps {
+		tpd := ct.store_type_param(&c.store, tp)
+		if tpd == nil {
+			continue
+		}
+		con := tpd.constraint
+		def := tpd.default_type
+		if con != ct.TYPE_NONE {
+			nc := instantiate_type(c, con, rebind_mapper)
+			ct.store_type_param(&c.store, tp).constraint = nc
+		}
+		if def != ct.TYPE_NONE {
+			nd := instantiate_type(c, def, rebind_mapper)
+			ct.store_type_param(&c.store, tp).default_type = nd
+		}
+	}
+
+	rebound_sid := instantiate_signature(c, sig_id, rebind_mapper, false)
+	if rsig := ct.store_signature(&c.store, rebound_sid); rsig != nil {
+		tp_store, tp_err := make([]ct.Type_Id, len(new_tps), c.store.alloc)
+		if tp_err == nil {
+			copy(tp_store, new_tps)
+			rsig.type_params = tp_store
+		}
+	}
+	return rebound_sid
 }
