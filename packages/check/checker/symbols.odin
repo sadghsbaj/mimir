@@ -468,9 +468,35 @@ _build_function_node_signature :: proc(
 		false,
 	)
 
+	// Apply JS-only JSDoc `@param {T}` / `@returns {T}` types on unannotated `.js` functions.
+	has_jsdoc_ret := false
+	if _is_js_file_id(c, file_id) {
+		jparams: [16]_Jsdoc_Param
+		jcount, jret := _lookup_jsdoc_fn_types(c, file_id, fn.span.start, jparams[:])
+		if sig := ct.store_signature(&c.store, sig_id); sig != nil {
+			if jcount > 0 {
+				for &sp_p in sig.params {
+					if sp_p.type_id == ct.TYPE_ANY {
+						pname := atom_str(c, sp_p.name)
+						for ji in 0 ..< jcount {
+							if jparams[ji].name == pname {
+								sp_p.type_id = jparams[ji].type_id
+								break
+							}
+						}
+					}
+				}
+			}
+			if fn.return_type == nil && jret != ct.TYPE_NONE {
+				sig.return_type = jret
+				has_jsdoc_ret = true
+			}
+		}
+	}
+
 	// If return type annotation is omitted on a function with a body, infer return type
 	// and (TS 5.5) infer type predicates for single-return narrowing functions!
-	if fn.return_type == nil && fn.body != nil {
+	if fn.return_type == nil && !has_jsdoc_ret && fn.body != nil {
 		is_async := .Async in fn.flags
 		is_gen := .Generator in fn.flags
 		inferred := _infer_function_body_return_type(c, file_id, fn.body, is_async, is_gen)

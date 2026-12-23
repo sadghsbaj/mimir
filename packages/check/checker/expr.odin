@@ -253,10 +253,23 @@ _check_expr_inner :: proc(
 		return unwrap_awaited_type(c, arg_t)
 
 	case ^ast.Yield_Expr:
-		if e != nil && e.argument != nil {
-			_ = check_expr(c, file_id, e.argument)
+		yield_expected := ct.TYPE_NONE
+		next_t := ct.TYPE_ANY
+		if c.in_generator && c.cur_return_type != ct.TYPE_NONE {
+			yield_expected = _unwrap_generator_type_arg(c, c.cur_return_type, 0, c.in_async)
+			if nt := _unwrap_generator_type_arg(c, c.cur_return_type, 2, false); nt != ct.TYPE_NONE && nt != c.cur_return_type {
+				next_t = nt
+			}
 		}
-		return ct.TYPE_ANY
+		if e != nil && e.argument != nil {
+			arg_ctx := yield_expected if !e.delegate else ct.TYPE_NONE
+			arg_t := check_expr(c, file_id, e.argument, arg_ctx)
+			if !e.delegate && yield_expected != ct.TYPE_NONE && yield_expected != ct.TYPE_ANY && yield_expected != ct.TYPE_ERROR && yield_expected != c.cur_return_type {
+				check_t := unwrap_awaited_type(c, arg_t) if c.in_async else arg_t
+				_ = check_type_assignable_to(c, check_t, yield_expected, file_id, ast.expr_span(e.argument))
+			}
+		}
+		return next_t
 
 	case ^ast.Import_Meta:
 		return ct.TYPE_NON_PRIMITIVE_OBJECT

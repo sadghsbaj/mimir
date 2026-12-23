@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package checker
 
+import "core:strings"
 import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
@@ -565,9 +566,26 @@ _check_function_declaration :: proc(
 		tps := _resolve_type_param_list(c, file_id, fn.type_parameters)
 		delete(tps, c.heap_alloc)
 	}
+	jsdoc_params: [16]_Jsdoc_Param
+	jsdoc_param_count := 0
+	jsdoc_ret := ct.TYPE_NONE
+	if _is_js_file_id(c, file_id) {
+		jsdoc_param_count, jsdoc_ret = _lookup_jsdoc_fn_types(c, file_id, fn.span.start, jsdoc_params[:])
+	}
+
 	if fn.params != nil {
 		for &p in fn.params.items {
 			pt := get_type_from_type_annotation(c, file_id, p.type_annotation)
+			if pt == ct.TYPE_NONE && jsdoc_param_count > 0 {
+				if pname, has_pn := _param_ident_name(p.pattern); has_pn {
+					for ji in 0 ..< jsdoc_param_count {
+						if jsdoc_params[ji].name == pname {
+							pt = jsdoc_params[ji].type_id
+							break
+						}
+					}
+				}
+			}
 			if pt == ct.TYPE_NONE {
 				if p.initializer != nil {
 					pt = widen_fresh_type(c, check_expr(c, file_id, p.initializer))
@@ -605,6 +623,9 @@ _check_function_declaration :: proc(
 	}
 
 	explicit_ret := get_type_from_type_annotation(c, file_id, fn.return_type)
+	if explicit_ret == ct.TYPE_NONE && jsdoc_ret != ct.TYPE_NONE {
+		explicit_ret = jsdoc_ret
+	}
 	if fn.return_type != nil {
 		if tp, is_pred := fn.return_type.(^ast.Ts_Type_Predicate); is_pred && tp != nil {
 			_check_type_predicate_assignability(c, file_id, fn, tp)
@@ -731,10 +752,11 @@ _check_return_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.Return_
 	}
 }
 
-@(private = "file", require_results)
-_unwrap_generator_return_type :: proc(
+@(private = "package", require_results)
+_unwrap_generator_type_arg :: proc(
 	c: ^Checker,
 	ret_t: ct.Type_Id,
+	arg_index: int,
 	is_async: bool,
 	depth: int = 0,
 ) -> ct.Type_Id {
@@ -755,8 +777,8 @@ _unwrap_generator_return_type :: proc(
 			name == "Iterator" || name == "AsyncIterator" ||
 			name == "IterableIterator" || name == "AsyncIterableIterator" ||
 			name == "Iterable" || name == "AsyncIterable" {
-			if len(obj.type_args) >= 2 {
-				tr := obj.type_args[1]
+			if arg_index < len(obj.type_args) {
+				tr := obj.type_args[arg_index]
 				return unwrap_awaited_type(c, tr) if is_async else tr
 			}
 			return ct.TYPE_ANY
@@ -766,13 +788,252 @@ _unwrap_generator_return_type :: proc(
 	obj = ct.store_object(&c.store, ret_t)
 	if obj != nil {
 		for bt in obj.base_types {
-			unwrapped := _unwrap_generator_return_type(c, bt, is_async, depth + 1)
+			unwrapped := _unwrap_generator_type_arg(c, bt, arg_index, is_async, depth + 1)
 			if unwrapped != bt {
 				return unwrapped
 			}
 		}
 	}
 	return ret_t
+}
+
+@(private = "file", require_results)
+_unwrap_generator_return_type :: proc(
+	c: ^Checker,
+	ret_t: ct.Type_Id,
+	is_async: bool,
+	depth: int = 0,
+) -> ct.Type_Id {
+	return _unwrap_generator_type_arg(c, ret_t, 1, is_async, depth)
+}
+
+@(private = "package")
+_Jsdoc_Param :: struct {
+	name:    string,
+	type_id: ct.Type_Id,
+}
+
+@(private = "package", require_results)
+_is_js_file_id :: #force_inline proc "contextless" (c: ^Checker, file_id: binder.File_Id) -> bool {
+	if c == nil || c.prog == nil || int(file_id) >= len(c.prog.files) {
+		return false
+	}
+	meta := c.prog.files[file_id]
+	return meta.user_data_host == .None && _is_plain_js_path(meta.path)
+}
+
+@(private = "package", require_results)
+_param_ident_name :: proc "contextless" (pat: ast.Binding_Pattern) -> (string, bool) {
+	#partial switch b in pat {
+	case ^ast.Binding_Ident:
+		if b != nil {
+			return b.name, true
+		}
+	}
+	return "", false
+}
+
+@(private = "file", require_results)
+_resolve_jsdoc_type_expr :: proc(c: ^Checker, file_id: binder.File_Id, raw: string) -> ct.Type_Id {
+	s := strings.trim_space(raw)
+	if len(s) == 0 {
+		return ct.TYPE_NONE
+	}
+	if len(s) >= 2 && s[0] == '(' && s[len(s) - 1] == ')' {
+		s = strings.trim_space(s[1:len(s) - 1])
+	}
+	// Union split at top-level `|`.
+	if bar := strings.index_byte(s, '|'); bar >= 0 {
+		parts: [8]ct.Type_Id
+		n := 0
+		rest := s
+		for len(rest) > 0 && n < len(parts) {
+			idx := strings.index_byte(rest, '|')
+			seg := rest if idx < 0 else rest[:idx]
+			rest = "" if idx < 0 else rest[idx + 1:]
+			t := _resolve_jsdoc_type_expr(c, file_id, seg)
+			if t == ct.TYPE_NONE {
+				return ct.TYPE_NONE
+			}
+			parts[n] = t
+			n += 1
+		}
+		if n > 0 {
+			u, _ := ct.make_union(&c.store, parts[:n])
+			return u
+		}
+	}
+	if strings.has_suffix(s, "[]") {
+		elem := _resolve_jsdoc_type_expr(c, file_id, s[:len(s) - 2])
+		if elem != ct.TYPE_NONE {
+			return make_array_type(c, elem, false)
+		}
+	}
+	switch s {
+	case "string":
+		return ct.TYPE_STRING
+	case "number":
+		return ct.TYPE_NUMBER
+	case "boolean":
+		return ct.TYPE_BOOLEAN
+	case "bigint":
+		return ct.TYPE_BIGINT
+	case "symbol":
+		return ct.TYPE_ES_SYMBOL
+	case "void":
+		return ct.TYPE_VOID
+	case "undefined":
+		return ct.TYPE_UNDEFINED
+	case "null":
+		return ct.TYPE_NULL
+	case "any", "*":
+		return ct.TYPE_ANY
+	case "unknown":
+		return ct.TYPE_UNKNOWN
+	case "never":
+		return ct.TYPE_NEVER
+	case "object":
+		return ct.TYPE_NON_PRIMITIVE_OBJECT
+	}
+	if atom, ok := lookup_pb_atom(c, s); ok {
+		if sym_id, found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, atom); found {
+			return get_declared_type_of_symbol(c, sym_id)
+		}
+	}
+	return ct.TYPE_NONE
+}
+
+// Parse leading JSDoc `@param {Type} name` and `@returns {Type}` immediately preceding `fn_start`
+// in plain `.js` files (never called on `.ts`/`.tsx`/`.svelte`/`.astro`).
+@(private = "package", require_results)
+_lookup_jsdoc_fn_types :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	fn_start: u32,
+	out_params: []_Jsdoc_Param,
+) -> (
+	param_count: int,
+	ret_type: ct.Type_Id,
+) {
+	ret_type = ct.TYPE_NONE
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || f.sf == nil {
+		return 0, ct.TYPE_NONE
+	}
+	src := f.sf.text
+	pos := int(fn_start)
+	if pos > len(src) {
+		pos = len(src)
+	}
+	// Walk back over whitespace and optional `export` / `default` / `async` modifiers.
+	for _ in 0 ..< 4 {
+		for pos > 0 && (src[pos - 1] == ' ' || src[pos - 1] == '\t' || src[pos - 1] == '\n' || src[pos - 1] == '\r') {
+			pos -= 1
+		}
+		if pos >= 7 && src[pos - 7:pos] == "default" {
+			pos -= 7
+			continue
+		}
+		if pos >= 6 && src[pos - 6:pos] == "export" {
+			pos -= 6
+			continue
+		}
+		if pos >= 5 && src[pos - 5:pos] == "async" {
+			pos -= 5
+			continue
+		}
+		break
+	}
+	for pos > 0 && (src[pos - 1] == ' ' || src[pos - 1] == '\t' || src[pos - 1] == '\n' || src[pos - 1] == '\r') {
+		pos -= 1
+	}
+	if pos < 5 || src[pos - 2:pos] != "*/" {
+		return 0, ct.TYPE_NONE
+	}
+	// Find matching opening `/**`.
+	open := pos - 2
+	for open >= 3 {
+		if src[open - 3:open] == "/**" {
+			open -= 3
+			break
+		}
+		if open >= 2 && src[open - 2:open] == "*/" {
+			return 0, ct.TYPE_NONE
+		}
+		open -= 1
+	}
+	if open + 3 > pos || src[open:open + 3] != "/**" {
+		return 0, ct.TYPE_NONE
+	}
+	doc := src[open + 3:pos - 2]
+
+	// Scan `@param {T} name` and `@returns {T}` / `@return {T}` tags.
+	i := 0
+	for i < len(doc) {
+		if doc[i] != '@' {
+			i += 1
+			continue
+		}
+		tag_start := i + 1
+		j := tag_start
+		for j < len(doc) && ((doc[j] >= 'a' && doc[j] <= 'z') || (doc[j] >= 'A' && doc[j] <= 'Z')) {
+			j += 1
+		}
+		tag := doc[tag_start:j]
+		i = j
+		if tag != "param" && tag != "returns" && tag != "return" {
+			continue
+		}
+		for i < len(doc) && (doc[i] == ' ' || doc[i] == '\t') {
+			i += 1
+		}
+		if i >= len(doc) || doc[i] != '{' {
+			continue
+		}
+		depth := 0
+		type_start := i + 1
+		for i < len(doc) {
+			if doc[i] == '{' {
+				depth += 1
+			} else if doc[i] == '}' {
+				depth -= 1
+				if depth == 0 {
+					break
+				}
+			}
+			i += 1
+		}
+		if i >= len(doc) || doc[i] != '}' {
+			break
+		}
+		type_raw := doc[type_start:i]
+		i += 1
+		resolved := _resolve_jsdoc_type_expr(c, file_id, type_raw)
+		if resolved == ct.TYPE_NONE {
+			continue
+		}
+		if tag == "returns" || tag == "return" {
+			ret_type = resolved
+			continue
+		}
+		// `@param`: read identifier (or `[name]`).
+		for i < len(doc) && (doc[i] == ' ' || doc[i] == '\t') {
+			i += 1
+		}
+		if i < len(doc) && doc[i] == '[' {
+			i += 1
+		}
+		nstart := i
+		for i < len(doc) && ((doc[i] >= 'a' && doc[i] <= 'z') || (doc[i] >= 'A' && doc[i] <= 'Z') || (doc[i] >= '0' && doc[i] <= '9') || doc[i] == '_' || doc[i] == '$') {
+			i += 1
+		}
+		pname := doc[nstart:i]
+		if len(pname) > 0 && param_count < len(out_params) {
+			out_params[param_count] = _Jsdoc_Param{name = pname, type_id = resolved}
+			param_count += 1
+		}
+	}
+	return param_count, ret_type
 }
 
 @(private = "package")
