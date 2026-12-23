@@ -1414,3 +1414,232 @@ test_extended_const_enum_strict_flags_and_readonly_record :: proc(t: ^testing.T)
 		_inf_expect_code(t, &res, diag.DIAG_T_ACCESSIBILITY)
 	}
 }
+
+@(test)
+test_oss_expr_assertions_logical_assign_symbols_union_idx_freeze_and_function :: proc(t: ^testing.T) {
+	// 1. Type assertion (`as`) comparability: literal base widening, fresh object literal,
+	//    `Function` <-> callable, `skipOptional` object overlap, and strict negative rejections.
+	{
+		res := _inf_check(`
+			interface Ctx<T> {
+				(props: { value: T }): string;
+				values: T[];
+			}
+			class NodeLike {
+				tag: string | Function = '';
+				props: Record<string, any> = {};
+				key?: string;
+				get type(): string | Function { return this.tag; }
+				get ref(): any { return this.props.ref; }
+			}
+			declare const fn: Function;
+			export const a = 'foo' as 'bar';
+			export const b = 1 as 2;
+			export const c = true as false;
+			export const d = { a: 1, extra: 'ok' } as { a: number };
+			export const ctx = fn as Ctx<number>;
+			export function makeNode(tag: string | Function, props: Record<string, any>, key?: string): NodeLike {
+				return { tag, type: tag, props, key, ref: props.ref } as NodeLike;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			export const bad1 = 'hello' as number;
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_ASSERTION)
+	}
+	{
+		res := _inf_check(`
+			interface UnknownDataset { typed?: false; value: unknown; issues?: undefined; }
+			interface SuccessDataset<T> { typed: true; value: T; issues?: undefined; }
+			export function f(d: UnknownDataset) {
+				return d as SuccessDataset<any>;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_ASSERTION)
+	}
+
+	// 2. Logical assignment narrowing (`||=`, `??=`, `&&=`) + negative checks.
+	{
+		res := _inf_check(`
+			interface Resp { status: number }
+			interface Hdrs { set(k: string, v: string): void }
+			declare function makeResp(h: Hdrs): Resp;
+			declare function makeHdrs(): Hdrs;
+			export class Ctx {
+				#res: Resp | undefined;
+				#headers: Hdrs | undefined;
+				get res(): Resp {
+					return (this.#res ||= makeResp((this.#headers ??= makeHdrs())));
+				}
+			}
+			export function logicalAssigns(
+				a: 0 | '' | false | null | undefined | { ok: true },
+				b: { n: number },
+				c: { n: number } | undefined,
+			): [{ ok: true }, { n: number }, { n: number } | undefined] {
+				const r1: { ok: true } = (a ||= { ok: true });
+				const r2: { n: number } = (b &&= { n: 2 });
+				const r3: { n: number } | undefined = (c &&= { n: 3 });
+				return [r1, r2, r3];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			export function badAndAssign(x: { n: number } | undefined): { n: number } {
+				return (x &&= { n: 1 });
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res := _inf_check(`
+			export function badNullishAssign(x: string | undefined) {
+				x ??= 42;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// 3. `unique symbol` computed property access (reads + writes + object literals) + negative check.
+	{
+		res := _inf_check(`
+			const CLASS_NAME = Symbol();
+			const STYLE_STRING: unique symbol = Symbol();
+			interface CssClassName {
+				[CLASS_NAME]: string;
+				[STYLE_STRING]: string;
+			}
+			export function rewrite(content: CssClassName): CssClassName {
+				const name: string = content[CLASS_NAME];
+				content[CLASS_NAME] = 'global-' + name;
+				content[STYLE_STRING] = content[STYLE_STRING].trim();
+				const fresh: CssClassName = { [CLASS_NAME]: name, [STYLE_STRING]: '' };
+				return fresh;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			const A = Symbol();
+			const B = Symbol();
+			interface Box { [A]: string; }
+			export function badSym(b: Box) {
+				return b[B];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_INDEX)
+	}
+
+	// 4. Union-of-arrays/tuples & union-of-objects element indexing + negative checks.
+	{
+		res := _inf_check(`
+			type HeaderRecord =
+				| Record<'Content-Type', 'text/plain' | 'application/json'>
+				| Record<'Content-Type' | 'Accept', string | string[]>
+				| Record<string, string | string[]>;
+			export function run(
+				middleware: [[Function, unknown], unknown][] | [[Function]][],
+				headers: HeaderRecord,
+				i: number,
+				k: string,
+			): [Function, string | string[]] {
+				const entry = middleware[i];
+				const fn: Function = entry[0][0];
+				const v: string | string[] = headers[k as keyof HeaderRecord];
+				return [fn, v];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			export function badUnionIdx(x: number[] | { a: number }) {
+				return x[0];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_INDEX)
+	}
+	{
+		res := _inf_check(`
+			export function badUnionObjIdx(x: { a: number } | { b: string }) {
+				return x['a'];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_INDEX)
+	}
+
+	// 5. Contextual literal preservation through generic call (`Object.freeze` & `identity`) + negative check.
+	{
+		res := _inf_check(`
+			type INVALID = { status: 'aborted' };
+			export const INVALID: INVALID = Object.freeze({ status: 'aborted' });
+
+			type Outcome = { kind: 'ok'; code: 200 } | { kind: 'err'; code: 500 };
+			export const OUTCOME: Outcome = Object.freeze({ kind: 'ok', code: 200 });
+
+			function identity<T>(x: T): T { return x; }
+			export const MODE: { mode: 'fast'; nested: { level: 1 } } = identity({
+				mode: 'fast',
+				nested: { level: 1 },
+			});
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			type INVALID = { status: 'aborted' };
+			export const BAD_INVALID: INVALID = Object.freeze({ status: 'wrong' });
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// 6. `Function` untyped callability (bare `Function`, `PGlite & Function`, union with callable) + negative check.
+	{
+		res := _inf_check(`
+			interface PGlite { query(sql: string): Promise<void>; }
+			type Opts = { signal?: unknown };
+			export async function callFns(
+				f: Function,
+				inter: PGlite & Function,
+				narrowed: (PGlite & Function) | (((opts?: Opts) => PGlite | Promise<PGlite>) & Function),
+				opts?: Opts,
+			) {
+				const r1 = f(1, 'two');
+				const r2 = inter('arg');
+				const r3 = await narrowed(opts);
+				return [r1, r2, r3];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			interface PGlite { query(sql: string): Promise<void>; }
+			export function badCall(x: PGlite | (() => void)) {
+				return x();
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_NOT_CALLABLE)
+	}
+}

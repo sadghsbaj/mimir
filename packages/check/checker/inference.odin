@@ -301,6 +301,12 @@ infer_call_type_arguments :: proc(
 			break
 		}
 	}
+	has_concrete_return_ctx := contextual_return_type != ct.TYPE_NONE &&
+		contextual_return_type != ct.TYPE_ERROR &&
+		contextual_return_type != ct.TYPE_ANY &&
+		contextual_return_type != ct.TYPE_UNKNOWN
+	return_ctx_checked := false
+	return_ctx_wants_literals := false
 	if can_memo {
 		for arg in args {
 			if _, is_spread := arg.(^ast.Spread_Element); is_spread {
@@ -308,10 +314,21 @@ infer_call_type_arguments :: proc(
 			} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 				if _is_context_sensitive_expr(a) {
 					can_memo = false
-				} else if contextual_return_type != ct.TYPE_NONE && _expr_is_fn_like(a) {
+				} else if has_concrete_return_ctx && _expr_is_fn_like(a) {
 					// Bypass memo pre-pass so Pass 0 contextual return type flows into 0-param
 					// callbacks like `const f: () => "a" | "b" = identity(() => "a")` without widening!
 					can_memo = false
+				} else if has_concrete_return_ctx && _expr_is_compound_literal(a) {
+					if !return_ctx_checked {
+						return_ctx_checked = true
+						return_ctx_wants_literals = _return_context_has_literal_or_tuple(c, contextual_return_type, 0)
+					}
+					if return_ctx_wants_literals {
+						// Bypass memo pre-pass only when the contextual return type expects literals/tuples
+						// (e.g. `const INVALID: { status: "aborted" } = Object.freeze({ status: "aborted" })`),
+						// preserving O(1) infer_memo hits on normal non-literal object/array generic calls.
+						can_memo = false
+					}
 				}
 			}
 			if !can_memo {
@@ -553,15 +570,25 @@ infer_call_type_arguments :: proc(
 				} else {
 					in_const := _param_references_const_param(c, pt, infos, 0)
 					pass1_ctx := _pass1_arg_context(c, pt, tparams)
-					// Red-Team Guard: if Pass 0 inferred a contextual return type (e.g.
-					// `const f: () => "a" | "b" = identity(() => "a")`), flow it into
-					// non-context-sensitive function/arrow literals so return literals do not widen!
-					if pass1_ctx == ct.TYPE_NONE && contextual_return_type != ct.TYPE_NONE && _expr_is_fn_like(a) {
-						p0_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
-						if p0_mapper != ct.MAPPER_ID_NONE {
-							p0_pt := instantiate_type(c, pt, p0_mapper)
-							if p0_pt != pt && p0_pt != ct.TYPE_NONE {
-								pass1_ctx = p0_pt
+					// Flow Pass 0 contextual return type (e.g. `const f: () => "a" | "b" = identity(() => "a")`
+					// or `const INVALID: { status: "aborted" } = Object.freeze({ status: "aborted" })`)
+					// into non-context-sensitive function or literal-expecting object/array arguments so literals do not widen!
+					if pass1_ctx == ct.TYPE_NONE && has_concrete_return_ctx {
+						want_p0 := _expr_is_fn_like(a)
+						if !want_p0 && _expr_is_compound_literal(a) {
+							if !return_ctx_checked {
+								return_ctx_checked = true
+								return_ctx_wants_literals = _return_context_has_literal_or_tuple(c, contextual_return_type, 0)
+							}
+							want_p0 = return_ctx_wants_literals
+						}
+						if want_p0 {
+							p0_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
+							if p0_mapper != ct.MAPPER_ID_NONE {
+								p0_pt := instantiate_type(c, pt, p0_mapper)
+								if p0_pt != pt && p0_pt != ct.TYPE_NONE {
+									pass1_ctx = p0_pt
+								}
 							}
 						}
 					}
@@ -1700,7 +1727,7 @@ _infer_to_mapped_type :: proc(
 				if rev, ok := _reverse_infer_homomorphic_mapped(c, source, data, t_param); ok {
 					save_p := state.priority
 					save_top := state.top_level
-					state.priority = u16(Inference_Priority.Homomorphic_Mapped_Type)
+					state.priority |= u16(Inference_Priority.Homomorphic_Mapped_Type)
 					state.top_level = false
 					_record_candidate(c, state, info, rev)
 					state.priority = save_p
@@ -1717,7 +1744,7 @@ _infer_to_mapped_type :: proc(
 			keys_t := eval_keyof_type(c, source)
 			if keys_t != ct.TYPE_NEVER && keys_t != ct.TYPE_NONE {
 				save_p := state.priority
-				state.priority = u16(Inference_Priority.Mapped_Type_Constraint)
+				state.priority |= u16(Inference_Priority.Mapped_Type_Constraint)
 				_record_candidate(c, state, k_info, keys_t)
 				state.priority = save_p
 			}
@@ -1728,7 +1755,7 @@ _infer_to_mapped_type :: proc(
 				if t_info := _find_inference_info(state.infos, idx.target); t_info != nil && !t_info.is_fixed {
 					if rev, ok := _reverse_infer_homomorphic_mapped(c, source, data, idx.target); ok {
 						save_p := state.priority
-						state.priority = u16(Inference_Priority.Homomorphic_Mapped_Type)
+						state.priority |= u16(Inference_Priority.Homomorphic_Mapped_Type)
 						_record_candidate(c, state, t_info, rev)
 						state.priority = save_p
 					}
@@ -2989,6 +3016,89 @@ _expr_is_fn_like :: proc "contextless" (expr: ast.Expr) -> bool {
 	#partial switch _ in inner {
 	case ^ast.Arrow_Function_Expr, ^ast.Function_Node:
 		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_is_compound_literal :: proc "contextless" (expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	inner := ast.expr_without_parens(expr)
+	#partial switch e in inner {
+	case ^ast.Object_Expr, ^ast.Array_Expr:
+		return true
+	case ^ast.Conditional_Expr:
+		return e != nil && (_expr_is_compound_literal(e.consequent) || _expr_is_compound_literal(e.alternate))
+	case ^ast.Logical_Expr:
+		return e != nil && (_expr_is_compound_literal(e.left) || _expr_is_compound_literal(e.right))
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_return_context_has_literal_or_tuple :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> bool {
+	if id == ct.TYPE_NONE || depth >= 4 {
+		return false
+	}
+	f := ct.store_flags(&c.store, id)
+	if (f & (ct.TYPE_FLAGS_LITERAL | ct.Type_Flags{.Unique_ES_Symbol, .Template_Literal, .String_Mapping})) != {} {
+		return true
+	}
+	#partial switch ct.store_kind(&c.store, id) {
+	case .Tuple, .Mapped:
+		return true
+	case .Object:
+		if elem, _, is_arr := get_array_element_type(c, id); is_arr {
+			return _return_context_has_literal_or_tuple(c, elem, depth + 1)
+		}
+		ensure_object_members_resolved(c, id)
+		obj := ct.store_object(&c.store, id)
+		if obj == nil {
+			return false
+		}
+		prop_n := len(obj.props)
+		if prop_n > 32 {
+			prop_n = 32
+		}
+		for i in 0 ..< prop_n {
+			pt := ct.store_object(&c.store, id).props[i].type_id
+			if _return_context_has_literal_or_tuple(c, pt, depth + 1) {
+				return true
+			}
+		}
+		idx_n := len(ct.store_object(&c.store, id).index_infos)
+		for i in 0 ..< idx_n {
+			vt := ct.store_object(&c.store, id).index_infos[i].value_type
+			if _return_context_has_literal_or_tuple(c, vt, depth + 1) {
+				return true
+			}
+		}
+	case .Union:
+		u := ct.store_union(&c.store, id)
+		if u == nil {
+			return false
+		}
+		n := len(u.types)
+		for i in 0 ..< n {
+			m := ct.store_union(&c.store, id).types[i]
+			if _return_context_has_literal_or_tuple(c, m, depth + 1) {
+				return true
+			}
+		}
+	case .Intersection:
+		inter := ct.store_intersection(&c.store, id)
+		if inter == nil {
+			return false
+		}
+		n := len(inter.types)
+		for i in 0 ..< n {
+			m := ct.store_intersection(&c.store, id).types[i]
+			if _return_context_has_literal_or_tuple(c, m, depth + 1) {
+				return true
+			}
+		}
 	}
 	return false
 }
