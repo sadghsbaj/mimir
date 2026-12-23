@@ -524,6 +524,7 @@ _check_signature_call :: proc(
 
 	// Recompute effective arity after generic instantiation (e.g. `(...args: T)` -> `(...args: [string, number])`).
 	eff_min, eff_max, eff_unbounded = _sig_effective_arity(c, &sig)
+	leading_min := _sig_leading_min_before_rest(c, &sig)
 	if !has_spread {
 		if arg_count < eff_min || (!eff_unbounded && arg_count > eff_max) {
 			if report {
@@ -559,7 +560,7 @@ _check_signature_call :: proc(
 					touched_args = true
 					st := check_expr(c, file_id, a.argument)
 					sp_ok, sp_unbounded := _check_spread_arg(
-						c, file_id, call_span, a.span, st, &sig, eff_min, eff_unbounded, &param_idx, rel_kind, false, nil,
+						c, file_id, call_span, a.span, st, &sig, leading_min, eff_unbounded, &param_idx, rel_kind, false, nil,
 					)
 					if sp_unbounded {
 						has_unbounded_spread = true
@@ -629,7 +630,7 @@ _check_signature_call :: proc(
 			if a != nil {
 				st := check_expr(c, file_id, a.argument)
 				sp_ok, sp_unbounded := _check_spread_arg(
-					c, file_id, call_span, a.span, st, &sig, eff_min, eff_unbounded, &param_idx, rel_kind, report, &emitted_arity_err,
+					c, file_id, call_span, a.span, st, &sig, leading_min, eff_unbounded, &param_idx, rel_kind, report, &emitted_arity_err,
 				)
 				if sp_unbounded {
 					has_unbounded_spread = true
@@ -710,6 +711,31 @@ _check_signature_call :: proc(
 	}
 
 	return ret_t, all_ok, touched_args
+}
+
+// Required parameter count BEFORE the first rest/variadic position in `sig`.
+// Differs from `_sig_effective_arity.min_args` when a rest tuple has trailing required
+// elements after an internal rest/variadic element (e.g. `[number, ...boolean[], string]`).
+@(private = "file", require_results)
+_sig_leading_min_before_rest :: proc(c: ^Checker, sig: ^ct.Signature) -> int {
+	leading := int(sig.min_arg_count)
+	if !sig.has_rest || len(sig.params) == 0 {
+		return leading
+	}
+	rest_t := sig.params[len(sig.params) - 1].type_id
+	if ct.store_kind(&c.store, rest_t) == .Tuple {
+		if tup := ct.store_tuple(&c.store, rest_t); tup != nil {
+			for ef in tup.elem_flags {
+				if (.Rest in ef) || (.Variadic in ef) {
+					break
+				}
+				if .Required in ef {
+					leading += 1
+				}
+			}
+		}
+	}
+	return leading
 }
 
 @(private = "file", require_results)
