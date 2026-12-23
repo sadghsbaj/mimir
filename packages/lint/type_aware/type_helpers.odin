@@ -1063,7 +1063,8 @@ function_returns_thenable :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, fn_t:
 }
 
 // Return true iff `param_t` expects a callback whose return type is strictly `void`
-// (ignoring `null`/`undefined` wrapper union members such as `EventListener | null`).
+// (ignoring non-callable union members such as `null`, `undefined`, or `EventListenerObject`
+// in `EventListener | EventListenerObject | null`).
 @(require_results)
 is_void_returning_callback_param :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, param_t: ct.Type_Id, depth: int = 0) -> bool {
 	if ta == nil || c == nil || depth >= 6 || is_any_or_unknown_or_error(ta, param_t) {
@@ -1089,6 +1090,9 @@ is_void_returning_callback_param :: proc(ta: ^ct.Type_Store, c: ^checker.Checker
 			if is_any_or_unknown_or_error(ta, m) {
 				return false
 			}
+			if _is_non_callable_non_empty_member(ta, c, m) {
+				continue
+			}
 			if !is_void_returning_callback_param(ta, c, m, depth + 1) {
 				return false
 			}
@@ -1109,6 +1113,40 @@ is_void_returning_callback_param :: proc(ta: ^ct.Type_Store, c: ^checker.Checker
 			}
 		}
 		return true
+	}
+	return false
+}
+
+// Return true iff a union member cannot accept a plain function value (e.g. primitives or
+// non-callable objects with required properties such as `EventListenerObject`). Empty object
+// `{}` and `Function`-like objects return false so we stay conservative and avoid false positives.
+@(private = "file", require_results)
+_is_non_callable_non_empty_member :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.Type_Id) -> bool {
+	cur := unwrap_query_type(c, tid)
+	h := ct.store_header(ta, cur)
+	if h == nil {
+		return false
+	}
+	PRIMITIVE_FLAGS :: ct.Type_Flags{
+		.String, .Number, .Boolean, .BigInt, .ES_Symbol, .Unique_ES_Symbol,
+		.String_Literal, .Number_Literal, .BigInt_Literal, .Boolean_Literal,
+		.Enum_Literal, .Enum, .Template_Literal,
+	}
+	if (h.flags & PRIMITIVE_FLAGS) != {} {
+		return true
+	}
+	if h.kind == .Object {
+		checker.ensure_object_members_resolved(c, cur)
+		obj := ct.store_object(ta, cur)
+		if obj == nil || len(obj.call_sigs) > 0 || len(obj.construct_sigs) > 0 {
+			return false
+		}
+		// Require at least one non-optional property so `{}` / `object` stays conservative.
+		for p in obj.props {
+			if .Optional not_in p.flags {
+				return true
+			}
+		}
 	}
 	return false
 }
