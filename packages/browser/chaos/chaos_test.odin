@@ -1945,4 +1945,153 @@ ms = 150
 			}
 		}
 	}
+
+	// 17. P3 Item 3a & 3b: Ephemeral-server repro export omits `base_url`, strips ephemeral origin
+	//     from `goto` URLs, replays cleanly with `base_url_override`, AND `replay_repro` with
+	//     `has_seed = false` preserves the exact stored seed from `# mimir-chaos: seed=0x...`!
+	{
+		srv_e, srv_e_ok := start_fixture_server(alloc)
+		testing.expect(t, srv_e_ok)
+		if srv_e_ok {
+			defer stop_fixture_server(srv_e)
+			testing.expect(t, srv_e.port != srv.port)
+			base_url_e := fmt.aprintf("http://127.0.0.1:%d", srv_e.port, allocator = alloc)
+			defer delete(base_url_e, alloc)
+
+			exp_url := fmt.aprintf("%s/bug-503", base_url, allocator = alloc)
+			defer delete(exp_url, alloc)
+
+			er := run_explorer_chaos(
+				exp_url,
+				Chaos_Options{
+					profiles           = {.Network_503},
+					seed               = 0x0000000000000099,
+					has_seed           = true,
+					network_503_rate   = 1.0,
+					max_steps          = 8,
+					time_budget_ms     = 10_000,
+					workspace_root     = tmp_dir,
+					repro_dir_override = tmp_dir,
+					ephemeral_base_url = true,
+					existing_browser   = br,
+				},
+				alloc,
+			)
+			defer chaos_result_destroy(&er)
+			testing.expect(t, !er.passed)
+			testing.expect_value(t, len(er.findings), 1)
+			if len(er.findings) == 1 {
+				raw_repro, rerr := os.read_entire_file(er.findings[0].repro_path, alloc)
+				testing.expect_value(t, rerr, nil)
+				if rerr == nil {
+					repro_str := string(raw_repro)
+					testing.expectf(t, !strings.contains(repro_str, "base_url ="), "ephemeral repro must omit base_url, got:\n%s", repro_str)
+					testing.expectf(t, !strings.contains(repro_str, base_url), "ephemeral repro must strip ephemeral origin, got:\n%s", repro_str)
+					testing.expectf(t, strings.contains(repro_str, `url = "/bug-503"`), "ephemeral repro must have relative goto url, got:\n%s", repro_str)
+					testing.expectf(t, strings.contains(repro_str, `url = "*/api/flaky503"`), "ephemeral repro must normalize mock url, got:\n%s", repro_str)
+					testing.expectf(t, strings.contains(repro_str, "seed=0x0000000000000099"), "ephemeral repro must keep header seed, got:\n%s", repro_str)
+
+					// Replay with `has_seed = false` against a DIFFERENT ephemeral port:
+					// MUST reproduce X9480 AND report the exact stored seed 0x0000000000000099!
+					rep_e, found_e := replay_repro(
+						er.findings[0].repro_path,
+						Chaos_Options{
+							has_seed           = false,
+							workspace_root     = tmp_dir,
+							repro_dir_override = tmp_dir,
+							base_url_override  = base_url_e,
+							existing_browser   = br,
+						},
+						tmp_dir,
+						alloc,
+					)
+					defer chaos_result_destroy(&rep_e)
+					testing.expect(t, found_e)
+					testing.expect(t, !rep_e.passed)
+					testing.expect_value(t, rep_e.seed, u64(0x0000000000000099))
+					if len(rep_e.findings) == 1 {
+						testing.expect_value(t, rep_e.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
+						testing.expect_value(t, rep_e.findings[0].seed, u64(0x0000000000000099))
+					}
+					delete(raw_repro, alloc)
+				}
+			}
+		}
+	}
+}
+
+@(test)
+test_ephemeral_repro_export_and_seed_extraction :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	steps := [?]Recorded_Step{
+		{action = "mock", url = "http://127.0.0.1:44961/api/items", method = "GET", status = 503, times = 1},
+		{action = "goto", url = "http://127.0.0.1:44961/bug-503"},
+		{action = "goto", url = "http://127.0.0.1:44961"},
+		{action = "goto", url = "http://127.0.0.1:44961?tab=2"},
+		{action = "click", selector = "#load-503"},
+	}
+
+	// 1. Ephemeral export (`omit_base_url = true`) omits `base_url` and strips ephemeral origin.
+	ephemeral_toml := format_repro_toml(
+		"ephemeral-bug",
+		"http://127.0.0.1:44961",
+		"1280x720",
+		0x0000000000000099,
+		"network-503",
+		DIAG_X_CHAOS_EXCEPTION,
+		5,
+		5,
+		steps[:],
+		alloc,
+		nil,
+		nil,
+		omit_base_url = true,
+	)
+	defer delete(ephemeral_toml, alloc)
+
+	testing.expect(t, !strings.contains(ephemeral_toml, "base_url ="))
+	testing.expect(t, !strings.contains(ephemeral_toml, "127.0.0.1:44961"))
+	testing.expect(t, strings.contains(ephemeral_toml, "# mimir-chaos: seed=0x0000000000000099 "))
+	testing.expect(t, strings.contains(ephemeral_toml, `ignore_network_urls = ["*/api/items"]`))
+	testing.expect(t, strings.contains(ephemeral_toml, `url = "*/api/items"`))
+	testing.expect(t, strings.contains(ephemeral_toml, `url = "/bug-503"`))
+	testing.expect(t, strings.contains(ephemeral_toml, `url = "/"`))
+	testing.expect(t, strings.contains(ephemeral_toml, `url = "/?tab=2"`))
+
+	sc, msg, perr := runner.parse_scenario_toml(ephemeral_toml, alloc)
+	defer runner.scenario_destroy(&sc)
+	defer delete(msg, alloc)
+	testing.expect_value(t, perr, runner.Runner_Error.None)
+	testing.expect_value(t, sc.base_url, "")
+	testing.expect_value(t, len(sc.steps), 5)
+
+	// 2. Fixed export (`omit_base_url = false`) preserves `base_url` for standalone replay.
+	fixed_toml := format_repro_toml(
+		"fixed-bug",
+		"http://127.0.0.1:44961",
+		"1280x720",
+		0x0000000000000099,
+		"network-503",
+		DIAG_X_CHAOS_EXCEPTION,
+		5,
+		5,
+		steps[:],
+		alloc,
+	)
+	defer delete(fixed_toml, alloc)
+	testing.expect(t, strings.contains(fixed_toml, `base_url = "http://127.0.0.1:44961"`))
+
+	// 3. `extract_repro_seed`: parses header comment, falls back to 16-hex filename suffix (base 16!).
+	s1, ok1 := extract_repro_seed("repro.e2e.toml", ephemeral_toml)
+	testing.expect(t, ok1)
+	testing.expect_value(t, s1, u64(0x0000000000000099))
+
+	s2, ok2 := extract_repro_seed("/tmp/explore-0000000000000099.e2e.toml", "name = \"no-header\"\n")
+	testing.expect(t, ok2)
+	testing.expect_value(t, s2, u64(0x0000000000000099))
+
+	s3, ok3 := extract_repro_seed("/tmp/custom-repro.e2e.toml", "name = \"no-seed\"\n")
+	testing.expect(t, !ok3)
+	testing.expect_value(t, s3, u64(0))
 }

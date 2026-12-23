@@ -87,7 +87,7 @@ _PERF_INIT_SCRIPT :: `(() => {
 		}
 	};
 	window.__mimirPerf = state;
-})();`
+})();` + driver.MIMIR_CDP_SOURCE_URL_COMMENT
 
 // Expression evaluated after Pass 1 flow completes to read Web Vitals + dev-server markers.
 @(private = "file")
@@ -138,7 +138,7 @@ _PERF_COLLECT_EXPR :: `(() => {
 		tbtMs: s.tbtMs || 0,
 		devHint,
 	};
-})()`
+})()` + driver.MIMIR_CDP_SOURCE_URL_COMMENT
 
 @(private = "file")
 _CDP_Perf_Snapshot :: struct {
@@ -329,7 +329,7 @@ _collect_vitals_and_dev_hint :: proc(
 	// Wait briefly for paint/LCP/CLS PerformanceObserver callbacks to settle.
 	settle_s, _ := driver.eval_string(
 		sess,
-		"new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => r('ok'), 30))))",
+		"new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => r('ok'), 30))))" + driver.MIMIR_CDP_SOURCE_URL_COMMENT,
 		allocator,
 		3000,
 	)

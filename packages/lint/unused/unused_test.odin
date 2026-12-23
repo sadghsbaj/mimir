@@ -1567,3 +1567,105 @@ import * as utils from "../utils";
 		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS), 1)
 	}
 }
+
+@(test)
+test_unused_honors_include_and_skips_nested_mimir_subprojects :: proc(t: ^testing.T) {
+	// 1. `include = ["src/**"]` with sibling `astro/` directory WITHOUT `astro/mimir.toml`:
+	//    `unused/files` MUST report 0 warnings on `astro/**`, while catching `src/dead.ts`.
+	{
+		dir := _make_temp_project(t, "unused_include_sibling_astro_no_mimir")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "package.json", `{
+			"name": "root-app",
+			"private": true,
+			"main": "src/main.ts"
+		}`)
+		_write_project_file(t, dir, "src/main.ts", `import { ok } from "./used"; console.log(ok);`)
+		_write_project_file(t, dir, "src/used.ts", `export const ok = 1;`)
+		_write_project_file(t, dir, "src/dead.ts", `export const dead = 2;`)
+		_write_project_file(t, dir, "astro/astro.config.mjs", `export default {};`)
+		_write_project_file(t, dir, "astro/src/pages/index.astro", `---\nconst title = "Hi";\n---\n<h1>{title}</h1>\n`)
+		_write_project_file(t, dir, "astro/src/orphan.ts", `export const x = 1;`)
+
+		inc := [1]string{"src/**"}
+		res := analyze_unused(Unused_Options{
+			root_dir = dir,
+			include  = inc[:],
+		})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 1)
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/dead.ts"))
+		for d in res.diagnostics {
+			testing.expectf(t, !strings.contains(d.file_path, "/astro/"), "unexpected diagnostic in astro/: %s (%s)", d.file_path, d.diag.found)
+		}
+	}
+
+	// 2. Empty `include` with sibling `astro/` sub-project containing `astro/mimir.toml`:
+	//    Nested sub-project MUST be skipped automatically, while `src/dead.ts` is caught.
+	{
+		dir := _make_temp_project(t, "unused_nested_mimir_subproject")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "mimir.toml", `[workspace]
+[lint]
+`)
+		_write_project_file(t, dir, "package.json", `{
+			"name": "root-app",
+			"private": true,
+			"main": "src/main.ts"
+		}`)
+		_write_project_file(t, dir, "src/main.ts", `import { ok } from "./used"; console.log(ok);`)
+		_write_project_file(t, dir, "src/used.ts", `export const ok = 1;`)
+		_write_project_file(t, dir, "src/dead.ts", `export const dead = 2;`)
+		_write_project_file(t, dir, "astro/mimir.toml", `[workspace]
+include = ["src/**"]
+[lint]
+`)
+		_write_project_file(t, dir, "astro/astro.config.mjs", `export default {};`)
+		_write_project_file(t, dir, "astro/src/pages/index.astro", `---\nconst title = "Hi";\n---\n<h1>{title}</h1>\n`)
+		_write_project_file(t, dir, "astro/src/orphan.ts", `export const x = 1;`)
+
+		res := analyze_unused(Unused_Options{root_dir = dir})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 1)
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/dead.ts"))
+		for d in res.diagnostics {
+			testing.expectf(t, !strings.contains(d.file_path, "/astro/"), "unexpected diagnostic in nested astro/: %s (%s)", d.file_path, d.diag.found)
+		}
+	}
+
+	// 3. `include = ["src/**"]` + nested sub-project inside `src/sub/mimir.toml` (forwarded via INCLUDE_GLOB_PREFIX):
+	//    Both `astro/**` and `src/sub/**` MUST be skipped, while `src/dead.ts` is caught.
+	{
+		dir := _make_temp_project(t, "unused_include_prefix_and_nested_sub")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "package.json", `{
+			"name": "root-app",
+			"private": true,
+			"main": "src/main.ts"
+		}`)
+		_write_project_file(t, dir, "src/main.ts", `console.log("ok");`)
+		_write_project_file(t, dir, "src/dead.ts", `export const dead = 2;`)
+		_write_project_file(t, dir, "src/sub/mimir.toml", `[workspace]
+`)
+		_write_project_file(t, dir, "src/sub/nested_dead.ts", `export const n = 1;`)
+		_write_project_file(t, dir, "astro/astro.config.mjs", `export default {};`)
+
+		ign := [1]string{INCLUDE_GLOB_PREFIX + "src/**"}
+		res := analyze_unused(Unused_Options{
+			root_dir = dir,
+			ignore   = ign[:],
+		})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 1)
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/dead.ts"))
+	}
+}

@@ -1059,9 +1059,10 @@ run_explorer_chaos :: proc(
 	shrunk := shrink_explorer_steps(br, repro_input[:], "", eff.viewport, want_sig, eff, allocator)
 	defer recorded_steps_destroy(shrunk, allocator)
 
+	start_origin := extract_url_origin(start_url)
 	repro_toml := format_repro_toml(
 		"explore-repro",
-		"",
+		start_origin,
 		eff.viewport,
 		eff.seed,
 		"explore",
@@ -1072,6 +1073,7 @@ run_explorer_chaos :: proc(
 		allocator,
 		eff.ignore_console_errors,
 		eff.ignore_network_urls,
+		omit_base_url = eff.ephemeral_base_url,
 	)
 	defer delete(repro_toml, allocator)
 

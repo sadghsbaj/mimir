@@ -563,6 +563,7 @@ _cmd_test_chaos :: proc(
 	defer delete(merged_ignore_selectors, allocator)
 
 	resolved_url := dev_srv.url if dev_srv != nil else eff_url
+	is_ephemeral_base := dev_srv != nil && (eff_url == "auto" || strings.contains(eff_url, "{port}"))
 	chaos_opts := _apply_chaos_config_to_options(
 		chaos.Chaos_Options{
 			seed                  = cli_seed,
@@ -573,6 +574,7 @@ _cmd_test_chaos :: proc(
 			workspace_root        = cfg.project_root,
 			cache_dir             = cache_rel,
 			base_url_override     = dev_srv.url if dev_srv != nil else (cli_url if has_url else ""),
+			ephemeral_base_url    = is_ephemeral_base,
 			browser_opts          = chrome_opts,
 			default_timeout_ms    = e2e_cfg.action_timeout_ms,
 			navigation_timeout_ms = e2e_cfg.navigation_timeout_ms,

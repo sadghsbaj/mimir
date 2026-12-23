@@ -2204,7 +2204,7 @@ inspect_element :: proc(
 	defer cdp.jw_destroy(&cw)
 	cdp.jw_begin_object(&cw)
 	cdp.jw_kv_string(&cw, "objectId", resolved.object_id)
-	cdp.jw_kv_string(&cw, "functionDeclaration", JS_INSPECT_ELEMENT_FN)
+	cdp.jw_kv_string(&cw, "functionDeclaration", JS_INSPECT_ELEMENT_FN + MIMIR_CDP_SOURCE_URL_COMMENT)
 	cdp.jw_key(&cw, "arguments")
 	cdp.jw_begin_array(&cw)
 	cdp.jw_begin_object(&cw)
@@ -2569,7 +2569,7 @@ inspect_element :: proc(
 									defer cdp.jw_destroy(&vw)
 									cdp.jw_begin_object(&vw)
 									cdp.jw_kv_string(&vw, "objectId", resolved.object_id)
-									cdp.jw_kv_string(&vw, "functionDeclaration", JS_RESOLVE_VARS_FN)
+									cdp.jw_kv_string(&vw, "functionDeclaration", JS_RESOLVE_VARS_FN + MIMIR_CDP_SOURCE_URL_COMMENT)
 									cdp.jw_key(&vw, "arguments")
 									cdp.jw_begin_array(&vw)
 									cdp.jw_begin_object(&vw)
@@ -2687,7 +2687,7 @@ audit_layout :: proc(
 		defer cdp.jw_destroy(&cw)
 		cdp.jw_begin_object(&cw)
 		cdp.jw_kv_string(&cw, "objectId", resolved.object_id)
-		cdp.jw_kv_string(&cw, "functionDeclaration", JS_AUDIT_LAYOUT_FN)
+		cdp.jw_kv_string(&cw, "functionDeclaration", JS_AUDIT_LAYOUT_FN + MIMIR_CDP_SOURCE_URL_COMMENT)
 		cdp.jw_key(&cw, "arguments")
 		cdp.jw_begin_array(&cw)
 		cdp.jw_begin_object(&cw)
@@ -2705,7 +2705,7 @@ audit_layout :: proc(
 		}
 		raw_frame = cdp_res.raw_frame
 	} else {
-		expr := fmt.aprintf("(%s).call(document.documentElement, %s)", JS_AUDIT_LAYOUT_FN, cdp.jw_string(&ow), allocator = alloc)
+		expr := fmt.aprintf("(%s).call(document.documentElement, %s)%s", JS_AUDIT_LAYOUT_FN, cdp.jw_string(&ow), MIMIR_CDP_SOURCE_URL_COMMENT, allocator = alloc)
 		defer delete(expr, alloc)
 
 		ew: cdp.JSON_Writer
@@ -2848,7 +2848,7 @@ read_computed_style_prop :: proc(
 	defer cdp.jw_destroy(&cw)
 	cdp.jw_begin_object(&cw)
 	cdp.jw_kv_string(&cw, "objectId", resolved.object_id)
-	cdp.jw_kv_string(&cw, "functionDeclaration", JS_READ_STYLE_PROP_FN)
+	cdp.jw_kv_string(&cw, "functionDeclaration", JS_READ_STYLE_PROP_FN + MIMIR_CDP_SOURCE_URL_COMMENT)
 	cdp.jw_key(&cw, "arguments")
 	cdp.jw_begin_array(&cw)
 	cdp.jw_begin_object(&cw)
@@ -2915,7 +2915,7 @@ check_no_overflow :: proc(
 	is_doc_check := len(strings.trim_space(selector)) == 0
 
 	if is_doc_check {
-		expr := `(function(){var d=document.documentElement;if(!d)return {sw:0,cw:0,sh:0,ch:0};return {sw:d.scrollWidth||0,cw:d.clientWidth||0,sh:d.scrollHeight||0,ch:d.clientHeight||0};})()`
+		expr := `(function(){var d=document.documentElement;if(!d)return {sw:0,cw:0,sh:0,ch:0};return {sw:d.scrollWidth||0,cw:d.clientWidth||0,sh:d.scrollHeight||0,ch:d.clientHeight||0};})()` + MIMIR_CDP_SOURCE_URL_COMMENT
 		ew: cdp.JSON_Writer
 		if cdp.jw_init(&ew, len(expr) + 64, alloc) != .None {
 			return false, "", .Alloc_Failed
@@ -2952,7 +2952,7 @@ check_no_overflow :: proc(
 		defer cdp.jw_destroy(&cw)
 		cdp.jw_begin_object(&cw)
 		cdp.jw_kv_string(&cw, "objectId", resolved.object_id)
-		cdp.jw_kv_string(&cw, "functionDeclaration", JS_MEASURE_OVERFLOW_FN)
+		cdp.jw_kv_string(&cw, "functionDeclaration", JS_MEASURE_OVERFLOW_FN + MIMIR_CDP_SOURCE_URL_COMMENT)
 		cdp.jw_kv_bool(&cw, "returnByValue", true)
 		cdp.jw_end_object(&cw)
 

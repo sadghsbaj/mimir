@@ -843,6 +843,16 @@ _cmd_test_e2e :: proc(
 		cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 
 		if flag_chaos {
+			sc_ephemeral_base := false
+			if dev_srv != nil {
+				if has_url {
+					sc_ephemeral_base = cli_url_is_template
+				} else if len(sc.base_url) > 0 && sc.base_url != "auto" {
+					sc_ephemeral_base = strings.contains(sc.base_url, "{port}")
+				} else {
+					sc_ephemeral_base = eff_url == "auto" || strings.contains(eff_url, "{port}")
+				}
+			}
 			sc_chaos_opts := _apply_chaos_config_to_options(
 				chaos.Chaos_Options{
 					seed                  = cli_seed,
@@ -851,6 +861,7 @@ _cmd_test_e2e :: proc(
 					workspace_root        = cfg.project_root,
 					cache_dir             = cache_rel,
 					base_url_override     = sc_base_url,
+					ephemeral_base_url    = sc_ephemeral_base,
 					existing_browser      = br,
 					default_timeout_ms    = sc_action_to,
 					navigation_timeout_ms = sc_nav_to,

@@ -58,7 +58,8 @@ _is_special_v8_frame :: proc "contextless" (fn_name: string) -> bool {
 _is_profiler_overhead_url :: proc(url: string) -> bool {
 	return url == "node:inspector" ||
 		strings.has_prefix(url, "node:inspector/") ||
-		strings.has_prefix(url, "node:internal/inspector")
+		strings.has_prefix(url, "node:internal/inspector") ||
+		strings.contains(url, "__mimir_cdp__")
 }
 
 @(private = "file", require_results)

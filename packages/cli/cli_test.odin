@@ -8905,3 +8905,62 @@ runner = "node"
 	testing.expectf(t, strings.contains(c.stdout, `"code":"X9422"`), "expected X9422 in JSONL stdout, got:\n%s", c.stdout)
 	testing.expectf(t, strings.contains(c.stdout, "configured runner is 'node'"), "expected actionable message mentioning 'node', got:\n%s", c.stdout)
 }
+
+@(test)
+test_cli_lint_unused_honors_workspace_include_and_nested_subproject :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-unused-include-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	_write_file(t, tmp_root, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", ".mimir/**"]
+respect_gitignore = false
+threads = 1
+
+[lint]
+type_aware = false
+typos = false
+unused = true
+warnings_as_errors = false
+entry_points = []
+ignore_words = []
+plugins = []
+`, alloc)
+
+	_write_file(t, tmp_root, {"package.json"}, `{
+  "name": "cli-unused-include-test",
+  "private": true,
+  "main": "src/index.ts"
+}
+`, alloc)
+
+	_write_file(t, tmp_root, {"src", "index.ts"}, "import { live } from './live';\nconsole.log(live);\n", alloc)
+	_write_file(t, tmp_root, {"src", "live.ts"}, "export const live = 42;\n", alloc)
+	_write_file(t, tmp_root, {"src", "dead.ts"}, "export const dead = 99;\n", alloc)
+
+	// Sibling astro/ directory WITHOUT mimir.toml (outside [workspace].include = ["src/**"]).
+	_write_file(t, tmp_root, {"astro", "astro.config.mjs"}, "export default {};\n", alloc)
+	_write_file(t, tmp_root, {"astro", "src", "pages", "index.astro"}, "---\nconst title = 'Hi';\n---\n<h1>{title}</h1>\n", alloc)
+
+	// 1. Run `mimir lint --only unused`: MUST NOT report astro/**, MUST report src/dead.ts!
+	{
+		c := _run_capture({"lint", "--only", "unused"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, !strings.contains(c.stdout, "astro/"), "expected zero unused warnings on astro/**, got:\n%s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, "src/dead.ts") && strings.contains(c.stdout, "X17001"), "expected X17001 on src/dead.ts, got:\n%s", c.stdout)
+	}
+
+	// 2. Also add `astro/mimir.toml` and verify same clean behavior with nested sub-project!
+	_write_file(t, tmp_root, {"astro", "mimir.toml"}, "[workspace]\ninclude = [\"src/**\"]\n\n[lint]\n", alloc)
+	{
+		c := _run_capture({"lint", "--only", "unused"}, tmp_root, alloc)
+		defer _capture_destroy(&c)
+		testing.expectf(t, !strings.contains(c.stdout, "astro/"), "expected zero unused warnings on nested astro/**, got:\n%s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, "src/dead.ts") && strings.contains(c.stdout, "X17001"), "expected X17001 on src/dead.ts, got:\n%s", c.stdout)
+	}
+}

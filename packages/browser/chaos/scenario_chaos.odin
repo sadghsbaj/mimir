@@ -262,6 +262,7 @@ finalize_scenario_finding :: proc(
 			allocator,
 			sc.ignore_console_errors,
 			sc.ignore_network_urls,
+			omit_base_url = opts.ephemeral_base_url,
 		)
 		defer delete(toml_src, allocator)
 

@@ -4,6 +4,10 @@ package browser_driver
 // Anonymous JS IIFEs executed via Runtime.evaluate / Runtime.callFunctionOn.
 // All dynamic locator parameters are passed strictly as JSON values (zero JS string injection).
 
+// Source URL tag appended to Mimir-internal CDP helper scripts so V8 CPU/heap profiles
+// separate Mimir harness overhead from application code.
+MIMIR_CDP_SOURCE_URL_COMMENT :: "\n//# sourceURL=__mimir_cdp__.js\n"
+
 // Query all matching elements for a parsed locator chain, piercing nested open Shadow DOM
 // and same-origin iframes.
 // Invoked as: (<JS_LOCATOR_RESOLVE_FN>)(<locator_json>, <return_element_bool>, <find_xorigin_split_bool>)
@@ -602,7 +606,7 @@ JS_CHECK_ACTIONABLE_FN :: `async function(needScroll, needStable, forceCenterScr
 		value: el.value != null ? String(el.value) : "",
 		text: String(el.innerText || el.textContent || "").trim()
 	};
-}`
+}` + MIMIR_CDP_SOURCE_URL_COMMENT
 
 // Hit-test verification: checks whether `hitNode` (from DOM.getNodeForLocation with
 // includeUserAgentShadowDOM: true) is the target element, inside it, inside its shadow tree,
@@ -630,7 +634,7 @@ JS_HIT_NODE_MATCHES_FN :: `function(hitNode) {
 		}
 	}
 	return false;
-}`
+}` + MIMIR_CDP_SOURCE_URL_COMMENT
 
 // Pseudo-element / unresolvable CDP hit-test fallback: walks from the top document down through
 // open shadow roots and same-origin iframes via `elementFromPoint(topX, topY)` (which returns
@@ -702,7 +706,7 @@ JS_ELEMENT_FROM_POINT_MATCHES_FN :: `function(topX, topY) {
 		return false;
 	}
 	return false;
-}`
+}` + MIMIR_CDP_SOURCE_URL_COMMENT
 
 // Focus element and select all existing content (for controlled React/Svelte/Vue inputs + contenteditable).
 JS_FOCUS_AND_SELECT_FN :: `function(selectAll) {
@@ -730,7 +734,7 @@ JS_FOCUS_AND_SELECT_FN :: `function(selectAll) {
 		}
 	}
 	return true;
-}`
+}` + MIMIR_CDP_SOURCE_URL_COMMENT
 
 // Dispatch change event after Input.insertText / Backspace fill.
 JS_DISPATCH_CHANGE_FN :: `function() {
@@ -739,7 +743,7 @@ JS_DISPATCH_CHANGE_FN :: `function() {
 		el.dispatchEvent(new Event("change", { bubbles: true }));
 	}
 	return true;
-}`
+}` + MIMIR_CDP_SOURCE_URL_COMMENT
 
 // Set value on special non-text HTML inputs (date/time/color/range) using native prototype setter
 // so React/Svelte/Vue controlled value trackers observe the update!
@@ -757,7 +761,7 @@ JS_SET_SPECIAL_VALUE_FN :: `function(val) {
 	el.dispatchEvent(new Event("input", { bubbles: true }));
 	el.dispatchEvent(new Event("change", { bubbles: true }));
 	return true;
-}`
+}` + MIMIR_CDP_SOURCE_URL_COMMENT
 
 // Select a non-disabled option on a <select> element by value or visible label.
 // Returns "ok", "disabled", "not_select", or "not_found".
@@ -780,7 +784,7 @@ JS_SELECT_OPTION_FN :: `function(targetVal) {
 		}
 	}
 	return matchedDisabled ? "disabled" : "not_found";
-}`
+}` + MIMIR_CDP_SOURCE_URL_COMMENT
 
 // Compute a parent <iframe> element's content-box offset in top-viewport and top-document coordinates,
 // optionally scrolling the parent window/container so `(frame_left + localX, frame_top + localY)` is
@@ -867,7 +871,7 @@ JS_GET_IFRAME_CONTENT_OFFSET_FN :: `function(needScroll, localX, localY, forceCe
 		width: r0.width,
 		height: r0.height
 	};
-}`
+}` + MIMIR_CDP_SOURCE_URL_COMMENT
 
 // Read element state for expect assertions (text, value, visible, checked, enabled, attr).
 JS_READ_ELEMENT_STATE_FN :: `function(attrName) {
@@ -902,4 +906,4 @@ JS_READ_ELEMENT_STATE_FN :: `function(attrName) {
 		attr: attrName ? (el.getAttribute(attrName) != null ? String(el.getAttribute(attrName)) : "") : "",
 		hasAttr: attrName ? el.hasAttribute(attrName) : false
 	};
-}`
+}` + MIMIR_CDP_SOURCE_URL_COMMENT

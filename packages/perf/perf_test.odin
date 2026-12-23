@@ -1452,3 +1452,65 @@ test_live_node_mode_a_missing_and_non_callable_export_clean_x19200 :: proc(t: ^t
 		testing.expect(t, !strings.contains(rep2.results[0].error_message, ".mimir-perf-worker"))
 	}
 }
+
+@(test)
+test_cpu_profile_filters_mimir_cdp_helpers :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// V8 CPUProfile containing Mimir's injected CDP helper functions tagged with
+	// `//# sourceURL=__mimir_cdp__.js` alongside real application code `renderList`.
+	cpu_json := `{
+		"nodes": [
+			{"id": 1, "callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": [2, 3, 6]},
+			{"id": 2, "callFrame": {"functionName": "(anonymous)", "url": "__mimir_cdp__.js", "lineNumber": 0, "columnNumber": 0}, "children": [4, 5]},
+			{"id": 3, "callFrame": {"functionName": "renderList", "url": "http://127.0.0.1:4173/assets/app.js", "lineNumber": 41, "columnNumber": 2}, "children": []},
+			{"id": 4, "callFrame": {"functionName": "querySegment", "url": "__mimir_cdp__.js", "lineNumber": 210, "columnNumber": 4}, "children": [7, 8]},
+			{"id": 5, "callFrame": {"functionName": "getTopViewportRect", "url": "__mimir_cdp__.js", "lineNumber": 410, "columnNumber": 4}, "children": []},
+			{"id": 6, "callFrame": {"functionName": "(garbage collector)", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": []},
+			{"id": 7, "callFrame": {"functionName": "collectAll", "url": "__mimir_cdp__.js", "lineNumber": 25, "columnNumber": 4}, "children": []},
+			{"id": 8, "callFrame": {"functionName": "accessibleName", "url": "__mimir_cdp__.js", "lineNumber": 160, "columnNumber": 4}, "children": []}
+		],
+		"startTime": 1000,
+		"endTime": 11000,
+		"samples": [4, 7, 8, 5, 3, 3, 3, 3],
+		"timeDeltas": [0, 1500, 1500, 1500, 1500, 1000, 1000, 1000]
+	}`
+
+	summary, ok := parse_cpu_profile_json(cpu_json, 5, "", nil, alloc)
+	defer cpu_profile_summary_destroy(&summary)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(summary.hotspots), 1)
+	if len(summary.hotspots) == 1 {
+		testing.expect_value(t, summary.hotspots[0].function_name, "renderList")
+		testing.expect_value(t, summary.hotspots[0].url, "http://127.0.0.1:4173/assets/app.js")
+		testing.expect_value(t, summary.hotspots[0].line, 42)
+	}
+	for h in summary.hotspots {
+		testing.expect(t, !strings.contains(h.url, "__mimir_cdp__"))
+		testing.expect(t, h.function_name != "querySegment")
+		testing.expect(t, h.function_name != "collectAll")
+		testing.expect(t, h.function_name != "getTopViewportRect")
+		testing.expect(t, h.function_name != "accessibleName")
+	}
+	// All 4 `__mimir_cdp__.js` samples (6000us / 10000us = 60%) must be attributed to program overhead.
+	testing.expectf(t, summary.program_pct >= 59.0 && summary.program_pct <= 61.0, "expected ~60%% program overhead, got %.2f%%", summary.program_pct)
+
+	// Heap profile must also exclude `__mimir_cdp__.js` frames.
+	heap_json := `{
+		"head": {
+			"callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1, "columnNumber": -1},
+			"selfSize": 0,
+			"children": [
+				{"callFrame": {"functionName": "collectAll", "url": "__mimir_cdp__.js", "lineNumber": 25, "columnNumber": 0}, "selfSize": 65536, "children": []},
+				{"callFrame": {"functionName": "renderList", "url": "http://127.0.0.1:4173/assets/app.js", "lineNumber": 41, "columnNumber": 2}, "selfSize": 32768, "children": []}
+			]
+		}
+	}`
+	hsum, hok := parse_heap_profile_json(heap_json, 10.0, 1.0, 5, "", nil, alloc)
+	defer heap_profile_summary_destroy(&hsum)
+	testing.expect(t, hok)
+	testing.expect_value(t, len(hsum.hotspots), 1)
+	if len(hsum.hotspots) == 1 {
+		testing.expect_value(t, hsum.hotspots[0].function_name, "renderList")
+	}
+}

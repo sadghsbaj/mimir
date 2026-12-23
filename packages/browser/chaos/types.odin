@@ -557,6 +557,7 @@ Chaos_Options :: struct {
 	cache_dir:                  string,
 	repro_dir_override:         string,
 	base_url_override:          string,
+	ephemeral_base_url:         bool,
 	existing_browser:           ^driver.Browser,
 	browser_opts:               bproc.Chrome_Options,
 	default_timeout_ms:         int,

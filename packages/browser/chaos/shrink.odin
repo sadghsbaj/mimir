@@ -6,6 +6,7 @@ import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 import cdp "mimir_browser:cdp"
@@ -430,6 +431,105 @@ rewrite_scenario_origin :: proc(sc: ^runner.Scenario, new_base_url: string) {
 	}
 }
 
+// Strip a matching `base_origin` from a `goto` URL into a portable root-relative path
+// (e.g. `http://127.0.0.1:44961/bug-503` -> `/bug-503`, `http://127.0.0.1:44961` -> `/`).
+@(require_results)
+strip_same_origin_to_relative :: proc(
+	url: string,
+	base_origin: string,
+	allocator: mem.Allocator,
+) -> (
+	out: string,
+	allocated: bool,
+) {
+	if len(url) == 0 || len(base_origin) == 0 {
+		return url, false
+	}
+	cand_origin := extract_url_origin(url)
+	if len(cand_origin) == 0 || !strings.equal_fold(cand_origin, base_origin) {
+		return url, false
+	}
+	rest := url[len(cand_origin):]
+	if len(rest) == 0 {
+		return "/", false
+	}
+	if rest[0] == '/' {
+		return rest, false
+	}
+	if rest[0] == '?' || rest[0] == '#' {
+		joined, jerr := strings.concatenate({"/", rest}, allocator)
+		if jerr != .None {
+			return url, false
+		}
+		return joined, true
+	}
+	return url, false
+}
+
+// Extract a stored chaos seed from a `.e2e.toml` repro's header comment
+// (`# mimir-chaos: ... seed=0x...`) or fallback to a `-<16-hex>.e2e.toml` filename suffix.
+@(require_results)
+extract_repro_seed :: proc(path: string, content: string) -> (seed: u64, ok: bool) {
+	// 1. Scan leading comment / blank lines for `# mimir-chaos: ... seed=<seed>`.
+	rest := content
+	for len(rest) > 0 {
+		line := rest
+		if nl := strings.index_byte(rest, '\n'); nl >= 0 {
+			line = rest[:nl]
+			rest = rest[nl + 1:]
+		} else {
+			rest = ""
+		}
+		trimmed := strings.trim_space(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if trimmed[0] != '#' {
+			break
+		}
+		if marker := strings.index(trimmed, "mimir-chaos:"); marker >= 0 {
+			after_marker := trimmed[marker + len("mimir-chaos:"):]
+			if sidx := strings.index(after_marker, "seed="); sidx >= 0 {
+				tok := after_marker[sidx + len("seed="):]
+				end := len(tok)
+				for i in 0 ..< len(tok) {
+					if tok[i] == ' ' || tok[i] == '\t' || tok[i] == '\r' || tok[i] == '\n' {
+						end = i
+						break
+					}
+				}
+				if v, pok := parse_seed(tok[:end]); pok {
+					return v, true
+				}
+			}
+		}
+	}
+
+	// 2. Fallback: extract 16-hex-digit `-<seed>.e2e.toml` suffix from filename.
+	base := filepath.base(path)
+	if strings.has_suffix(base, ".e2e.toml") {
+		stem := base[:len(base) - len(".e2e.toml")]
+		if len(stem) >= 17 && stem[len(stem) - 17] == '-' {
+			hex16 := stem[len(stem) - 16:]
+			all_hex := true
+			for i in 0 ..< len(hex16) {
+				ch := hex16[i]
+				is_hex := (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+				if !is_hex {
+					all_hex = false
+					break
+				}
+			}
+			if all_hex {
+				if v, pok := strconv.parse_u64_of_base(hex16, 16); pok {
+					return v, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
 // Export a 100% standard valid `.e2e.toml` repro scenario (round-trip parseable by `runner.parse_scenario_toml`).
 @(require_results)
 format_repro_toml :: proc(
@@ -445,6 +545,7 @@ format_repro_toml :: proc(
 	allocator: mem.Allocator,
 	extra_ignore_console_errors: []string = nil,
 	extra_ignore_network_urls: []string = nil,
+	omit_base_url: bool = false,
 ) -> string {
 	b := strings.builder_make(0, 1024, allocator)
 	defer strings.builder_destroy(&b)
@@ -464,7 +565,7 @@ format_repro_toml :: proc(
 	write_toml_escaped_string(&b, eff_name)
 	strings.write_byte(&b, '\n')
 
-	if len(base_url) > 0 {
+	if !omit_base_url && len(base_url) > 0 {
 		strings.write_string(&b, "base_url = ")
 		write_toml_escaped_string(&b, base_url)
 		strings.write_byte(&b, '\n')
@@ -535,6 +636,8 @@ format_repro_toml :: proc(
 			alloc_eff := false
 			if st.action == "mock" {
 				eff_url, alloc_eff = normalize_same_origin_pattern(st.url, base_origin, allocator)
+			} else if omit_base_url && st.action == "goto" {
+				eff_url, alloc_eff = strip_same_origin_to_relative(st.url, base_origin, allocator)
 			}
 			strings.write_string(&b, "url = ")
 			write_toml_escaped_string(&b, eff_url)
@@ -1376,9 +1479,29 @@ replay_repro :: proc(
 	allocator: mem.Allocator,
 ) -> (res: Chaos_Result, repro_found: bool) {
 	t0 := time.tick_now()
-	eff := effective_options(opts)
 
-	path, found := resolve_repro_path(target, eff.workspace_root, eff.cache_dir, cwd, allocator, eff.repro_dir_override)
+	path, found := resolve_repro_path(target, opts.workspace_root, opts.cache_dir, cwd, allocator, opts.repro_dir_override)
+	resolved_opts := opts
+	if !resolved_opts.has_seed {
+		if found && len(path) > 0 {
+			raw_bytes, rerr := os.read_entire_file(path, allocator)
+			if rerr == nil {
+				if parsed_seed, sok := extract_repro_seed(path, string(raw_bytes)); sok {
+					resolved_opts.seed = parsed_seed
+					resolved_opts.has_seed = true
+				}
+				delete(raw_bytes, allocator)
+			} else if parsed_seed, sok := extract_repro_seed(path, ""); sok {
+				resolved_opts.seed = parsed_seed
+				resolved_opts.has_seed = true
+			}
+		} else if parsed_seed, sok := parse_seed(target); sok {
+			resolved_opts.seed = parsed_seed
+			resolved_opts.has_seed = true
+		}
+	}
+	eff := effective_options(resolved_opts)
+
 	if !found || len(path) == 0 {
 		return Chaos_Result{
 			mode         = clone_str("replay", allocator),

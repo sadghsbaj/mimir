@@ -1782,9 +1782,10 @@ set_storage :: proc(s: ^Session, kind, key, value: string) -> Driver_Error {
 	}
 
 	expr := fmt.aprintf(
-		"(function(a){{ window.%s.setItem(a[0], a[1]); return true; }})(%s)",
+		"(function(a){{ window.%s.setItem(a[0], a[1]); return true; }})(%s)%s",
 		target,
 		cdp.jw_string(&kw),
+		MIMIR_CDP_SOURCE_URL_COMMENT,
 		allocator = s.allocator,
 	)
 	defer delete(expr, s.allocator)
@@ -1819,9 +1820,10 @@ remove_storage :: proc(s: ^Session, kind, key: string) -> Driver_Error {
 	}
 
 	expr := fmt.aprintf(
-		"(function(a){{ window.%s.removeItem(a[0]); return true; }})(%s)",
+		"(function(a){{ window.%s.removeItem(a[0]); return true; }})(%s)%s",
 		target,
 		cdp.jw_string(&kw),
+		MIMIR_CDP_SOURCE_URL_COMMENT,
 		allocator = s.allocator,
 	)
 	defer delete(expr, s.allocator)
@@ -1844,11 +1846,11 @@ clear_storage :: proc(s: ^Session, kind: string = "all") -> Driver_Error {
 		delete(msg, s.allocator)
 		return .Invalid_Argument
 	}
-	expr := "window.localStorage.clear(); window.sessionStorage.clear(); true"
+	expr := "window.localStorage.clear(); window.sessionStorage.clear(); true" + MIMIR_CDP_SOURCE_URL_COMMENT
 	if target == "localStorage" {
-		expr = "window.localStorage.clear(); true"
+		expr = "window.localStorage.clear(); true" + MIMIR_CDP_SOURCE_URL_COMMENT
 	} else if target == "sessionStorage" {
-		expr = "window.sessionStorage.clear(); true"
+		expr = "window.sessionStorage.clear(); true" + MIMIR_CDP_SOURCE_URL_COMMENT
 	}
 	out, err := eval_string(s, expr, s.allocator)
 	delete(out, s.allocator)
@@ -2363,7 +2365,7 @@ wait_popup :: proc(
 		_nsec = min(deadline._nsec, time.tick_now()._nsec + i64(3000) * i64(time.Millisecond)),
 	}
 	for time.tick_now()._nsec < load_deadline._nsec {
-		rs, rerr := eval_string(s, "document.readyState", s.allocator, 1500)
+		rs, rerr := eval_string(s, "document.readyState" + MIMIR_CDP_SOURCE_URL_COMMENT, s.allocator, 1500)
 		if rerr == .None {
 			is_complete := (rs == "complete")
 			delete(rs, s.allocator)
@@ -2419,7 +2421,7 @@ refresh_attached_tabs_metadata :: proc(s: ^Session) {
 		if !tab.attached || len(tab.session_id) == 0 {
 			continue
 		}
-		if u, uerr := eval_string_on(s, tab.session_id, "window.location.href", s.allocator, 1500); uerr == .None {
+		if u, uerr := eval_string_on(s, tab.session_id, "window.location.href" + MIMIR_CDP_SOURCE_URL_COMMENT, s.allocator, 1500); uerr == .None {
 			if len(u) > 0 {
 				delete(tab.url, s.allocator)
 				tab.url = u
@@ -2427,7 +2429,7 @@ refresh_attached_tabs_metadata :: proc(s: ^Session) {
 				delete(u, s.allocator)
 			}
 		}
-		if t, terr := eval_string_on(s, tab.session_id, "document.title", s.allocator, 1500); terr == .None {
+		if t, terr := eval_string_on(s, tab.session_id, "document.title" + MIMIR_CDP_SOURCE_URL_COMMENT, s.allocator, 1500); terr == .None {
 			delete(tab.title, s.allocator)
 			tab.title = t
 		}
@@ -2639,7 +2641,7 @@ wait_for_load_state :: proc(
 				break
 			}
 			if nav_seq > prev_nav_seq {
-				rs, rerr := eval_string(s, "document.readyState", s.allocator)
+				rs, rerr := eval_string(s, "document.readyState" + MIMIR_CDP_SOURCE_URL_COMMENT, s.allocator)
 				if rerr == .None {
 					ready := rs == "complete" || rs == "interactive"
 					delete(rs, s.allocator)
@@ -2669,7 +2671,7 @@ wait_for_load_state :: proc(
 		}
 		// Only consult document.readyState AFTER frameNavigated confirms the new document committed!
 		if nav_seq > prev_nav_seq {
-			rs, rerr := eval_string(s, "document.readyState", s.allocator)
+			rs, rerr := eval_string(s, "document.readyState" + MIMIR_CDP_SOURCE_URL_COMMENT, s.allocator)
 			if rerr == .None {
 				ready := rs == "complete" || (wait_until == .DOM_Content_Loaded && rs == "interactive")
 				delete(rs, s.allocator)
@@ -3041,12 +3043,12 @@ eval_string_on :: proc(
 
 @(require_results)
 current_url :: proc(s: ^Session, allocator: mem.Allocator) -> (string, Driver_Error) {
-	return eval_string(s, "window.location.href", allocator)
+	return eval_string(s, "window.location.href" + MIMIR_CDP_SOURCE_URL_COMMENT, allocator)
 }
 
 @(require_results)
 page_title :: proc(s: ^Session, allocator: mem.Allocator) -> (string, Driver_Error) {
-	return eval_string(s, "document.title", allocator)
+	return eval_string(s, "document.title" + MIMIR_CDP_SOURCE_URL_COMMENT, allocator)
 }
 
 wait_for_url :: proc(
@@ -3083,7 +3085,7 @@ wait_for_text :: proc(s: ^Session, text: string, timeout_ms: int = 0) -> Driver_
 	for {
 		body, err := eval_string(
 			s,
-			"(document.body && (document.body.innerText || document.body.textContent)) || ''",
+			"(document.body && (document.body.innerText || document.body.textContent)) || ''" + MIMIR_CDP_SOURCE_URL_COMMENT,
 			s.allocator,
 		)
 		if err == .None {

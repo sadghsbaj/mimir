@@ -18,12 +18,17 @@ Preparsed_File :: struct {
 	module_record: ^syntax.Module_Record,
 }
 
+// Internal prefix accepted in `Unused_Options.ignore` so orchestrators forwarding through
+// `ignore` can also pass `[workspace].include` globs to whole-project unused/graph discovery.
+INCLUDE_GLOB_PREFIX :: "\x01include:"
+
 // Configuration for whole-project unused-code / Knip analysis.
 Unused_Options :: struct {
 	root_dir:          string,
 	rules:             ^lint_core.Rule_Config,
 	entry_points:      []string,
 	files:             []string,
+	include:           []string,
 	ignore:            []string,
 	preparsed_files:   []Preparsed_File,
 	respect_gitignore: bool,

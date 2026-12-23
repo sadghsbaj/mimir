@@ -58,8 +58,13 @@ discover_workspaces :: proc(
 			slice.sort(cand_rel_dirs[:])
 		}
 
+		nested_mimir_cache := make(map[string]bool, 16, tmp_alloc)
+
 		for rel_d in cand_rel_dirs {
 			if !_matches_workspace_globs(ws_globs[:], rel_d) {
+				continue
+			}
+			if _is_dir_in_nested_mimir_subproject(root_dir, rel_d, &nested_mimir_cache, scratch) {
 				continue
 			}
 			abs_d, c_err := arena.alloc_concat(out_arena, root_dir, "/", rel_d)

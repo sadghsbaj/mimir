@@ -1043,19 +1043,33 @@ _collect_project_files :: proc(
 		return rels[:], srcs[:]
 	}
 
-	// Build ignore list: defaults + caller `opts.ignore`.
+	// Build ignore & include lists: defaults + caller `opts.ignore` / `opts.include`.
 	def_ign := DEFAULT_WALK_IGNORES
 	ignores, _ := make([dynamic]string, 0, len(def_ign) + len(opts.ignore), scratch_alloc)
+	includes, _ := make([dynamic]string, 0, len(opts.include), scratch_alloc)
 	for pat in def_ign {
 		_, _ = append(&ignores, pat)
 	}
+	for pat in opts.include {
+		if len(pat) > 0 {
+			_, _ = append(&includes, pat)
+		}
+	}
 	for pat in opts.ignore {
+		if str_has_prefix(pat, INCLUDE_GLOB_PREFIX) {
+			inc_pat := pat[len(INCLUDE_GLOB_PREFIX):]
+			if len(inc_pat) > 0 {
+				_, _ = append(&includes, inc_pat)
+			}
+			continue
+		}
 		_, _ = append(&ignores, pat)
 	}
 
 	default_skip_dirs := [1]string{".mimir/cache"}
 	walk_res, walk_err := workspace.walk_workspace(workspace.Walk_Options{
 		root_dir          = root_dir,
+		include           = includes[:],
 		ignore            = ignores[:],
 		skip_rel_dirs     = default_skip_dirs[:],
 		respect_gitignore = opts.respect_gitignore,
@@ -1065,7 +1079,13 @@ _collect_project_files :: proc(
 	}
 	defer workspace.walk_result_destroy(&walk_res)
 
+	nested_mimir_cache := make(map[string]bool, 32, scratch_alloc)
+
 	for ent in walk_res.entries {
+		// Skip files inside nested standalone sub-projects that have their own `mimir.toml`.
+		if _is_path_in_nested_mimir_subproject(root_dir, ent.rel_path, &nested_mimir_cache, scratch) {
+			continue
+		}
 		owned_rel_s, rserr := arena.alloc_string(scratch, ent.rel_path)
 		if rserr == nil {
 			_, _ = append(&rels, owned_rel_s)
@@ -1085,6 +1105,64 @@ _collect_project_files :: proc(
 	}
 
 	return rels[:], srcs[:]
+}
+
+@(private = "package", require_results)
+_is_dir_in_nested_mimir_subproject :: proc(
+	root_dir: string,
+	rel_dir: string,
+	dir_cache: ^map[string]bool,
+	scratch: ^arena.Arena,
+) -> bool {
+	if len(rel_dir) == 0 {
+		return false
+	}
+	for i := 0; i <= len(rel_dir); i += 1 {
+		if i < len(rel_dir) && rel_dir[i] != '/' {
+			continue
+		}
+		if i == 0 {
+			continue
+		}
+		prefix := rel_dir[:i]
+		if cached, ok := dir_cache^[prefix]; ok {
+			if cached {
+				return true
+			}
+			continue
+		}
+		tmp := arena.temp_begin(scratch)
+		cand, cerr := arena.alloc_concat(scratch, root_dir, "/", prefix, "/mimir.toml")
+		has_mimir := cerr == nil && os.is_file(cand)
+		arena.temp_end(tmp)
+		if key_owned, kerr := arena.alloc_string(scratch, prefix); kerr == nil {
+			dir_cache^[key_owned] = has_mimir
+		}
+		if has_mimir {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_path_in_nested_mimir_subproject :: proc(
+	root_dir: string,
+	rel_path: string,
+	dir_cache: ^map[string]bool,
+	scratch: ^arena.Arena,
+) -> bool {
+	last_slash := -1
+	for i := len(rel_path) - 1; i >= 0; i -= 1 {
+		if rel_path[i] == '/' {
+			last_slash = i
+			break
+		}
+	}
+	if last_slash <= 0 {
+		return false
+	}
+	return _is_dir_in_nested_mimir_subproject(root_dir, rel_path[:last_slash], dir_cache, scratch)
 }
 
 @(private = "file", require_results)

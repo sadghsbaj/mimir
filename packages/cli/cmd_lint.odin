@@ -13,6 +13,7 @@ import "mimir:source"
 import sp "mimir:span"
 import lint_core "mimir_lint:core"
 import lint_plugin "mimir_lint:plugin"
+import lint_unused "mimir_lint:unused"
 import config "../config"
 import mimir_lint "../lint"
 import workspace "../workspace"
@@ -383,17 +384,40 @@ _run_lint_with_config :: proc(
 	defer if cache_glob_ok {
 		delete(cache_glob, allocator)
 	}
-	eff_ignore_buf, ei_err := make([dynamic]string, 0, len(cfg.workspace.ignore) + 1, allocator)
+	eff_ignore_buf, ei_err := make([dynamic]string, 0, len(cfg.workspace.ignore) + len(cfg.workspace.include) + 1, allocator)
 	if ei_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return .IO_Error
 	}
 	defer delete(eff_ignore_buf)
+	owned_inc_globs, oig_err := make([dynamic]string, 0, len(cfg.workspace.include), allocator)
+	if oig_err != .None {
+		_write_err_line(io_ctx.stderr, "error: out of memory")
+		return .IO_Error
+	}
+	defer {
+		for s in owned_inc_globs {
+			delete(s, allocator)
+		}
+		delete(owned_inc_globs)
+	}
 	for pat in cfg.workspace.ignore {
 		_, _ = append(&eff_ignore_buf, pat)
 	}
 	if cache_glob_ok && len(cache_glob) > 0 {
 		_, _ = append(&eff_ignore_buf, cache_glob)
+	}
+	for inc in cfg.workspace.include {
+		if len(inc) == 0 {
+			continue
+		}
+		tagged, terr := strings.concatenate({lint_unused.INCLUDE_GLOB_PREFIX, inc}, allocator)
+		if terr != .None {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		_, _ = append(&owned_inc_globs, tagged)
+		_, _ = append(&eff_ignore_buf, tagged)
 	}
 
 	ws_res := mimir_lint.lint_workspace(

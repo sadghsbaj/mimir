@@ -629,7 +629,7 @@ is_object_connected :: proc(s: ^Session, target_session_id: string, object_id: s
 	defer cdp.jw_destroy(&cw)
 	cdp.jw_begin_object(&cw)
 	cdp.jw_kv_string(&cw, "objectId", object_id)
-	cdp.jw_kv_string(&cw, "functionDeclaration", "function(){ return Boolean(this && this.isConnected); }")
+	cdp.jw_kv_string(&cw, "functionDeclaration", "function(){ return Boolean(this && this.isConnected); }" + MIMIR_CDP_SOURCE_URL_COMMENT)
 	cdp.jw_kv_bool(&cw, "returnByValue", true)
 	cdp.jw_end_object(&cw)
 
@@ -923,7 +923,7 @@ resolve_frame_context_for_locator :: proc(
 		defer cdp.jw_destroy(&sw)
 		locator_segments_to_json(loc.segments, &sw, s.testid_attr)
 
-		probe_expr := fmt.aprintf("(%s)(%s, false, true)", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), allocator = allocator)
+		probe_expr := fmt.aprintf("(%s)(%s, false, true)%s", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), MIMIR_CDP_SOURCE_URL_COMMENT, allocator = allocator)
 		defer delete(probe_expr, allocator)
 
 		pw: cdp.JSON_Writer
@@ -959,7 +959,7 @@ resolve_frame_context_for_locator :: proc(
 							}
 							if is_xo && int(split_i) > 0 && int(split_i) < len(loc.segments) {
 								// Resolve the <iframe> element RemoteObject to inspect its CDP frameId.
-								el_expr := fmt.aprintf("(%s)(%s, true, true)", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), allocator = allocator)
+								el_expr := fmt.aprintf("(%s)(%s, true, true)%s", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), MIMIR_CDP_SOURCE_URL_COMMENT, allocator = allocator)
 								defer delete(el_expr, allocator)
 								ew: cdp.JSON_Writer
 								if cdp.jw_init(&ew, len(el_expr) + 128, allocator) == .None {
@@ -1064,7 +1064,7 @@ locator_count_on_session :: proc(
 	defer cdp.jw_destroy(&sw)
 	locator_segments_to_json(segments, &sw, s.testid_attr)
 
-	expr := fmt.aprintf("(%s)(%s, false)", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), allocator = allocator)
+	expr := fmt.aprintf("(%s)(%s, false)%s", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), MIMIR_CDP_SOURCE_URL_COMMENT, allocator = allocator)
 	defer delete(expr, allocator)
 
 	pw: cdp.JSON_Writer
@@ -1382,7 +1382,7 @@ resolve_locator_target :: proc(
 	defer cdp.jw_destroy(&sw)
 	locator_segments_to_json(rem_segs, &sw, s.testid_attr)
 
-	expr := fmt.aprintf("(%s)(%s, true)", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), allocator = allocator)
+	expr := fmt.aprintf("(%s)(%s, true)%s", JS_LOCATOR_RESOLVE_FN, cdp.jw_string(&sw), MIMIR_CDP_SOURCE_URL_COMMENT, allocator = allocator)
 	defer delete(expr, allocator)
 
 	pw: cdp.JSON_Writer
