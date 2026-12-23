@@ -2654,6 +2654,9 @@ _extract_in_key :: proc(c: ^Checker, left_t: ct.Type_Id) -> (atom: str.Atom, key
 			return intern_str(c, lit.raw_text), ct.TYPE_NUMBER, true
 		}
 	}
+	if ct.store_kind(&c.store, left_t) == .Unique_Symbol {
+		return _unique_symbol_key_atom(c, left_t), ct.TYPE_ES_SYMBOL, true
+	}
 	return str.ATOM_NONE, ct.TYPE_NONE, false
 }
 
@@ -4918,11 +4921,11 @@ _flow_target_is_prefix :: proc "contextless" (prefix, full: Flow_Target) -> bool
 
 @(private = "file", require_results)
 _discriminant_prop_slice :: proc "contextless" (target, access: Flow_Target) -> (end_idx: u8, ok: bool) {
-	if _flow_target_is_prefix(target, access) {
-		for i in int(target.prop_len) ..< int(access.prop_len) {
-			if access.prop_syms[i] != binder.SYMBOL_ID_NONE {
-				return 0, false
-			}
+	// TypeScript narrows discriminated unions only on a single-level direct property
+	// (`x.prop === lit` narrows `x`, `x.a.b === lit` narrows `x.a` but NOT outer `x`).
+	if _flow_target_is_prefix(target, access) && access.prop_len == target.prop_len + 1 {
+		if access.prop_syms[target.prop_len] != binder.SYMBOL_ID_NONE {
+			return 0, false
 		}
 		return access.prop_len, true
 	}
@@ -6028,8 +6031,9 @@ _lookup_aliased_base_prop_chain :: proc(
 	if !matched {
 		return {}, 0, false
 	}
-	// Both the alias binding and the underlying base object must stay immutable in this file.
-	if .Const_Variable not_in sym.flags && _is_symbol_mutated_in_file(c, file_id, alias_sym) {
+	// TypeScript aliased discriminant narrowing requires a `const` alias binding (never `let`/`var`)
+	// and an unmutated base object in this file.
+	if .Const_Variable not_in sym.flags {
 		return {}, 0, false
 	}
 	if _is_symbol_mutated_in_file(c, file_id, target_base_sym) {

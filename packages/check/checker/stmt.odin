@@ -22,15 +22,13 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 
 	switch s in stmt {
 	case ^ast.Invalid_Stmt, ^ast.Empty_Stmt, ^ast.Debugger_Stmt, ^ast.Break_Stmt, ^ast.Continue_Stmt:
-		return
+		// No type checking required; fall through so top-level post-checks run.
 
 	case ^ast.Block_Stmt:
 		if s == nil {
 			return
 		}
-		for sub in s.body {
-			check_stmt(c, file_id, sub)
-		}
+		_check_stmt_list(c, file_id, s.body)
 
 	case ^ast.Expr_Stmt:
 		if s != nil {
@@ -93,25 +91,24 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 		if s != nil && c.opts.erasable_syntax_only && s.import_kind != .Type && !_is_declaration_file(c, file_id) {
 			emit_diag(c, file_id, s.span, diag.DIAG_T_NON_ERASABLE_SYNTAX, "erasable_syntax_only", "erasable syntax", "import =")
 		}
-		return
 
 	case ^ast.If_Stmt:
 		if s != nil {
-			_ = check_expr(c, file_id, s.test)
+			_check_truthiness_expr(c, file_id, s.test)
 			check_stmt(c, file_id, s.consequent)
 			check_stmt(c, file_id, s.alternate)
 		}
 
 	case ^ast.While_Stmt:
 		if s != nil {
-			_ = check_expr(c, file_id, s.test)
+			_check_truthiness_expr(c, file_id, s.test)
 			check_stmt(c, file_id, s.body)
 		}
 
 	case ^ast.Do_While_Stmt:
 		if s != nil {
 			check_stmt(c, file_id, s.body)
-			_ = check_expr(c, file_id, s.test)
+			_check_truthiness_expr(c, file_id, s.test)
 		}
 
 	case ^ast.For_Stmt:
@@ -123,7 +120,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 				_ = check_expr(c, file_id, init)
 			}
 			if s.test != nil {
-				_ = check_expr(c, file_id, s.test)
+				_check_truthiness_expr(c, file_id, s.test)
 			}
 			if s.update != nil {
 				_ = check_expr(c, file_id, s.update)
@@ -154,9 +151,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 						}
 					}
 				}
-				for sub in cs.consequent {
-					check_stmt(c, file_id, sub)
-				}
+				_check_stmt_list(c, file_id, cs.consequent)
 			}
 			if c.opts.no_fallthrough_cases_in_switch {
 				_check_switch_fallthrough(c, file_id, s)
@@ -171,9 +166,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 	case ^ast.Try_Stmt:
 		if s != nil {
 			if s.block != nil {
-				for sub in s.block.body {
-					check_stmt(c, file_id, sub)
-				}
+				_check_stmt_list(c, file_id, s.block.body)
 			}
 			if s.handler != nil {
 				if s.handler.param != nil {
@@ -184,15 +177,11 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 					_bind_pattern_types(c, file_id, s.handler.param.pattern, catch_t, false, false)
 				}
 				if s.handler.body != nil {
-					for sub in s.handler.body.body {
-						check_stmt(c, file_id, sub)
-					}
+					_check_stmt_list(c, file_id, s.handler.body.body)
 				}
 			}
 			if s.finalizer != nil {
-				for sub in s.finalizer.body {
-					check_stmt(c, file_id, sub)
-				}
+				_check_stmt_list(c, file_id, s.finalizer.body)
 			}
 		}
 
@@ -237,7 +226,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 		}
 
 	case ^ast.Export_All_Declaration:
-		return
+		// No body to type-check.
 
 	case ^ast.Ts_Export_Assignment:
 		if s != nil {
@@ -248,8 +237,72 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 		}
 
 	case ^ast.Ts_Namespace_Export_Declaration:
+		// Ambient UMD namespace export; no body to type-check.
+	}
+
+	if (c.opts.no_unused_locals || c.opts.no_unused_parameters) && !c.in_non_arrow_fn && c.cur_class_sym == binder.SYMBOL_ID_NONE {
+		if f := binder.get_file(c.pb, file_id); f != nil && f.program != nil && len(f.program.body) > 0 {
+			if ast.stmt_id(stmt) == ast.stmt_id(f.program.body[len(f.program.body) - 1]) {
+				_check_file_unused_bindings(c, file_id, f)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_check_truthiness_expr :: proc(c: ^Checker, file_id: binder.File_Id, expr: ast.Expr) {
+	if expr == nil {
 		return
 	}
+	t := check_expr(c, file_id, expr)
+	if t == ct.TYPE_VOID {
+		emit_diag(c, file_id, ast.expr_span(expr), diag.DIAG_T_INVALID_OPERATOR, "void_truthiness_test", "non-void expression", "void")
+	}
+}
+
+@(private = "file")
+_check_stmt_list :: proc(c: ^Checker, file_id: binder.File_Id, stmts: []ast.Stmt) {
+	if c.opts.allow_unreachable_code {
+		for sub in stmts {
+			check_stmt(c, file_id, sub)
+		}
+		return
+	}
+	terminated := false
+	reported_unreachable := false
+	for sub in stmts {
+		if terminated && !reported_unreachable && !_stmt_allowed_when_unreachable(sub) {
+			emit_diag(c, file_id, ast.stmt_span(sub), diag.DIAG_T_UNREACHABLE_CODE, "unreachable_code")
+			reported_unreachable = true
+		}
+		check_stmt(c, file_id, sub)
+		if !terminated && _stmt_terminates_switch_case(c, file_id, sub) {
+			terminated = true
+		}
+	}
+}
+
+@(private = "file", require_results)
+_stmt_allowed_when_unreachable :: proc(stmt: ast.Stmt) -> bool {
+	if stmt == nil {
+		return true
+	}
+	#partial switch s in stmt {
+	case ^ast.Empty_Stmt, ^ast.Invalid_Stmt, ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration:
+		return true
+	case ^ast.Function_Node:
+		return true
+	case ^ast.Variable_Declaration:
+		if s != nil && s.kind == .Var {
+			for &d in s.declarations {
+				if d.init != nil {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // =============================================================================
@@ -266,12 +319,33 @@ _check_variable_declaration :: proc(
 		return
 	}
 	is_const := vd.kind == .Const || vd.kind == .Using || vd.kind == .Await_Using
+	is_using := vd.kind == .Using || vd.kind == .Await_Using
+	is_js := _is_js_file_id(c, file_id)
+	jsdoc_vd_type := ct.TYPE_NONE
+	if is_js && len(vd.declarations) == 1 && vd.declarations[0].type_annotation == nil {
+		jsdoc_vd_type = _lookup_jsdoc_var_type(c, file_id, vd.span.start)
+	}
 
 	for &decl in vd.declarations {
 		ann_t := get_type_from_type_annotation(c, file_id, decl.type_annotation)
+		if ann_t == ct.TYPE_NONE && jsdoc_vd_type != ct.TYPE_NONE {
+			ann_t = jsdoc_vd_type
+		}
 		var_t := ann_t
 
 		if decl.init != nil {
+			if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
+				#partial switch fn_init in ast.expr_without_parens(decl.init) {
+				case ^ast.Arrow_Function_Expr:
+					if fn_init != nil {
+						_check_formal_params_order(c, file_id, fn_init.params)
+					}
+				case ^ast.Function_Node:
+					if fn_init != nil {
+						_check_formal_params_order(c, file_id, fn_init.params)
+					}
+				}
+			}
 			if ann_t == ct.TYPE_NONE && !c.in_const_context && _is_empty_array_literal(decl.init) {
 				if _, is_bi := decl.binding.(^ast.Binding_Ident); is_bi {
 					var_t = make_evolving_array_type(c)
@@ -290,6 +364,9 @@ _check_variable_declaration :: proc(
 				} else {
 					var_t = widen_fresh_type(c, init_t)
 				}
+			}
+			if is_using && !vd.declare && !_is_declaration_file(c, file_id) {
+				_check_using_disposable(c, file_id, decl.span, var_t, vd.kind == .Await_Using)
 			}
 		} else if var_t == ct.TYPE_NONE {
 			var_t = ct.TYPE_ANY
@@ -578,6 +655,9 @@ _check_function_declaration :: proc(
 	}
 
 	if fn.params != nil {
+		if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
+			_check_formal_params_order(c, file_id, fn.params)
+		}
 		for &p in fn.params.items {
 			pt := get_type_from_type_annotation(c, file_id, p.type_annotation)
 			if pt == ct.TYPE_NONE && jsdoc_param_count > 0 {
@@ -695,9 +775,7 @@ _check_function_body :: proc(
 		c.cur_this_type = ct.TYPE_NONE
 	}
 
-	for st in fn.body.statements {
-		check_stmt(c, file_id, st)
-	}
+	_check_stmt_list(c, file_id, fn.body.statements)
 
 	c.cur_return_type = save_ret
 	c.cur_inferred_returns = save_inf
@@ -837,25 +915,399 @@ _param_ident_name :: proc "contextless" (pat: ast.Binding_Pattern) -> (string, b
 	return "", false
 }
 
+@(private = "file")
+_Jsdoc_Template_Binding :: struct {
+	name:    string,
+	type_id: ct.Type_Id,
+}
+
 @(private = "file", require_results)
-_resolve_jsdoc_type_expr :: proc(c: ^Checker, file_id: binder.File_Id, raw: string) -> ct.Type_Id {
+_jsdoc_is_ident_char :: #force_inline proc "contextless" (b: u8) -> bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+@(private = "file", require_results)
+_find_leading_jsdoc_body :: proc "contextless" (src: string, decl_start: u32) -> (string, bool) {
+	pos := int(decl_start)
+	if pos > len(src) {
+		pos = len(src)
+	}
+	// Walk back over whitespace and optional `export` / `default` / `async` / `declare` modifiers.
+	for _ in 0 ..< 5 {
+		for pos > 0 && (src[pos - 1] == ' ' || src[pos - 1] == '\t' || src[pos - 1] == '\n' || src[pos - 1] == '\r') {
+			pos -= 1
+		}
+		if pos >= 7 && src[pos - 7:pos] == "default" && (pos == 7 || !_jsdoc_is_ident_char(src[pos - 8])) {
+			pos -= 7
+			continue
+		}
+		if pos >= 7 && src[pos - 7:pos] == "declare" && (pos == 7 || !_jsdoc_is_ident_char(src[pos - 8])) {
+			pos -= 7
+			continue
+		}
+		if pos >= 6 && src[pos - 6:pos] == "export" && (pos == 6 || !_jsdoc_is_ident_char(src[pos - 7])) {
+			pos -= 6
+			continue
+		}
+		if pos >= 5 && src[pos - 5:pos] == "async" && (pos == 5 || !_jsdoc_is_ident_char(src[pos - 6])) {
+			pos -= 5
+			continue
+		}
+		break
+	}
+	for pos > 0 && (src[pos - 1] == ' ' || src[pos - 1] == '\t' || src[pos - 1] == '\n' || src[pos - 1] == '\r') {
+		pos -= 1
+	}
+	if pos < 5 || src[pos - 2:pos] != "*/" {
+		return "", false
+	}
+	open := pos - 2
+	for open >= 3 {
+		if src[open - 3:open] == "/**" {
+			open -= 3
+			break
+		}
+		if open >= 2 && src[open - 2:open] == "*/" {
+			return "", false
+		}
+		open -= 1
+	}
+	if open + 3 > pos || src[open:open + 3] != "/**" {
+		return "", false
+	}
+	return src[open + 3:pos - 2], true
+}
+
+@(private = "file", require_results)
+_jsdoc_read_braced_type :: proc "contextless" (doc: string, start_idx: int) -> (type_raw: string, next_idx: int, ok: bool) {
+	i := start_idx
+	for i < len(doc) && (doc[i] == ' ' || doc[i] == '\t') {
+		i += 1
+	}
+	if i >= len(doc) || doc[i] != '{' {
+		return "", start_idx, false
+	}
+	depth := 0
+	tstart := i + 1
+	for i < len(doc) {
+		if doc[i] == '{' {
+			depth += 1
+		} else if doc[i] == '}' {
+			depth -= 1
+			if depth == 0 {
+				return doc[tstart:i], i + 1, true
+			}
+		}
+		i += 1
+	}
+	return "", start_idx, false
+}
+
+@(private = "file", require_results)
+_jsdoc_has_matching_outer_delims :: proc "contextless" (s: string, open_ch, close_ch: u8) -> bool {
+	if len(s) < 2 || s[0] != open_ch || s[len(s) - 1] != close_ch {
+		return false
+	}
+	depth := 0
+	for i in 0 ..< len(s) {
+		if s[i] == open_ch {
+			depth += 1
+		} else if s[i] == close_ch {
+			depth -= 1
+			if depth == 0 && i < len(s) - 1 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+@(private = "file", require_results)
+_jsdoc_find_top_level_byte :: proc "contextless" (s: string, needle: u8) -> int {
+	brace, angle, paren, brack := 0, 0, 0, 0
+	in_quote: u8 = 0
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		if in_quote != 0 {
+			if ch == '\\' {
+				continue
+			}
+			if ch == in_quote {
+				in_quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			in_quote = ch
+			continue
+		}
+		if brace == 0 && angle == 0 && paren == 0 && brack == 0 && ch == needle {
+			return i
+		}
+		switch ch {
+		case '{': brace += 1
+		case '}': if brace > 0 { brace -= 1 }
+		case '<': angle += 1
+		case '>': if angle > 0 { angle -= 1 }
+		case '(': paren += 1
+		case ')': if paren > 0 { paren -= 1 }
+		case '[': brack += 1
+		case ']': if brack > 0 { brack -= 1 }
+		}
+	}
+	return -1
+}
+
+@(private = "file", require_results)
+_resolve_jsdoc_object_literal :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	inner: string,
+	tparams: []_Jsdoc_Template_Binding,
+	depth: int,
+) -> ct.Type_Id {
+	obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if err != nil {
+		return ct.TYPE_NONE
+	}
+	pos := 0
+	for pos < len(inner) {
+		// Skip separators, whitespace, and leading JSDoc `*` stars.
+		for pos < len(inner) && (inner[pos] == ' ' || inner[pos] == '\t' || inner[pos] == '\n' || inner[pos] == '\r' || inner[pos] == ',' || inner[pos] == ';' || inner[pos] == '*') {
+			pos += 1
+		}
+		if pos >= len(inner) {
+			break
+		}
+		// Find end of this member at nesting depth 0 (`,` or `;` or newline).
+		brace, angle, paren, brack := 0, 0, 0, 0
+		end := pos
+		for end < len(inner) {
+			ch := inner[end]
+			if brace == 0 && angle == 0 && paren == 0 && brack == 0 && (ch == ',' || ch == ';') {
+				break
+			}
+			switch ch {
+			case '{': brace += 1
+			case '}': if brace > 0 { brace -= 1 }
+			case '<': angle += 1
+			case '>': if angle > 0 { angle -= 1 }
+			case '(': paren += 1
+			case ')': if paren > 0 { paren -= 1 }
+			case '[': brack += 1
+			case ']': if brack > 0 { brack -= 1 }
+			}
+			end += 1
+		}
+		member := strings.trim_space(inner[pos:end])
+		pos = end + 1
+		if len(member) == 0 {
+			continue
+		}
+		colon := _jsdoc_find_top_level_byte(member, ':')
+		if colon < 0 {
+			continue
+		}
+		lhs := strings.trim_space(member[:colon])
+		rhs := strings.trim_space(member[colon + 1:])
+		flags := ct.Prop_Flags{}
+		if strings.has_prefix(lhs, "readonly ") {
+			flags += {.Readonly}
+			lhs = strings.trim_space(lhs[len("readonly "):])
+		}
+		if len(lhs) > 0 && lhs[len(lhs) - 1] == '?' {
+			flags += {.Optional}
+			lhs = strings.trim_space(lhs[:len(lhs) - 1])
+		}
+		if len(lhs) >= 2 && ((lhs[0] == '\'' && lhs[len(lhs) - 1] == '\'') || (lhs[0] == '"' && lhs[len(lhs) - 1] == '"')) {
+			lhs = lhs[1:len(lhs) - 1]
+		}
+		if len(lhs) == 0 {
+			continue
+		}
+		pt := _resolve_jsdoc_type_expr(c, file_id, rhs, tparams, depth + 1)
+		if pt == ct.TYPE_NONE {
+			pt = ct.TYPE_ANY
+		}
+		_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), ct.Prop_Info{
+			name    = intern_str(c, lhs),
+			type_id = pt,
+			flags   = flags,
+		}, c.store.alloc)
+	}
+	return obj_id
+}
+
+// Scan `f.sf.text` for a JSDoc `@typedef {Type} Name` (or `@typedef {Object} Name` with `@property` tags).
+@(private = "file", require_results)
+_lookup_jsdoc_typedef :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	target_name: string,
+	depth: int,
+) -> ct.Type_Id {
+	if depth >= 8 || len(target_name) == 0 {
+		return ct.TYPE_NONE
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || f.sf == nil {
+		return ct.TYPE_NONE
+	}
+	src := f.sf.text
+	scan := 0
+	for scan < len(src) {
+		rel := strings.index(src[scan:], "@typedef")
+		if rel < 0 {
+			break
+		}
+		td_pos := scan + rel
+		scan = td_pos + len("@typedef")
+		// Ensure `@typedef` is followed by whitespace or `{`.
+		if scan < len(src) && _jsdoc_is_ident_char(src[scan]) {
+			continue
+		}
+		// Find enclosing JSDoc `*/` so we only inspect this comment block.
+		close_rel := strings.index(src[scan:], "*/")
+		if close_rel < 0 {
+			break
+		}
+		block := src[scan:scan + close_rel]
+		cur := 0
+		type_raw, next_i, has_braced := _jsdoc_read_braced_type(block, cur)
+		if has_braced {
+			cur = next_i
+		}
+		for cur < len(block) && (block[cur] == ' ' || block[cur] == '\t') {
+			cur += 1
+		}
+		nstart := cur
+		for cur < len(block) && _jsdoc_is_ident_char(block[cur]) {
+			cur += 1
+		}
+		td_name := block[nstart:cur]
+		if td_name != target_name {
+			continue
+		}
+
+		// Check whether this `@typedef` block defines `@property` / `@prop` tags.
+		has_props := strings.contains(block[cur:], "@property") || strings.contains(block[cur:], "@prop")
+		if has_props {
+			obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+			if err != nil {
+				return ct.TYPE_NONE
+			}
+			pi := cur
+			for pi < len(block) {
+				if block[pi] != '@' {
+					pi += 1
+					continue
+				}
+				tstart := pi + 1
+				tj := tstart
+				for tj < len(block) && ((block[tj] >= 'a' && block[tj] <= 'z') || (block[tj] >= 'A' && block[tj] <= 'Z')) {
+					tj += 1
+				}
+				ptag := block[tstart:tj]
+				pi = tj
+				if ptag != "property" && ptag != "prop" {
+					continue
+				}
+				ptype_raw, pnext, p_ok := _jsdoc_read_braced_type(block, pi)
+				if !p_ok {
+					continue
+				}
+				pi = pnext
+				for pi < len(block) && (block[pi] == ' ' || block[pi] == '\t') {
+					pi += 1
+				}
+				pflags := ct.Prop_Flags{}
+				if pi < len(block) && block[pi] == '[' {
+					pflags += {.Optional}
+					pi += 1
+				}
+				pn_start := pi
+				for pi < len(block) && _jsdoc_is_ident_char(block[pi]) {
+					pi += 1
+				}
+				pname := block[pn_start:pi]
+				if len(pname) == 0 {
+					continue
+				}
+				pt := _resolve_jsdoc_type_expr(c, file_id, ptype_raw, nil, depth + 1)
+				if pt == ct.TYPE_NONE {
+					pt = ct.TYPE_ANY
+				}
+				_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), ct.Prop_Info{
+					name    = intern_str(c, pname),
+					type_id = pt,
+					flags   = pflags,
+				}, c.store.alloc)
+			}
+			return obj_id
+		}
+
+		if has_braced {
+			return _resolve_jsdoc_type_expr(c, file_id, type_raw, nil, depth + 1)
+		}
+		return ct.TYPE_ANY
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_resolve_jsdoc_type_expr :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	raw: string,
+	tparams: []_Jsdoc_Template_Binding = nil,
+	depth: int = 0,
+) -> ct.Type_Id {
+	if depth >= 8 {
+		return ct.TYPE_ANY
+	}
 	s := strings.trim_space(raw)
 	if len(s) == 0 {
 		return ct.TYPE_NONE
 	}
-	if len(s) >= 2 && s[0] == '(' && s[len(s) - 1] == ')' {
+	for _jsdoc_has_matching_outer_delims(s, '(', ')') {
 		s = strings.trim_space(s[1:len(s) - 1])
 	}
-	// Union split at top-level `|`.
-	if bar := strings.index_byte(s, '|'); bar >= 0 {
-		parts: [8]ct.Type_Id
+	if len(s) == 0 {
+		return ct.TYPE_NONE
+	}
+
+	// Trailing `=` marks an optional Closure/JSDoc type (`number=` -> `number | undefined`).
+	if s[len(s) - 1] == '=' {
+		inner := _resolve_jsdoc_type_expr(c, file_id, s[:len(s) - 1], tparams, depth + 1)
+		if inner != ct.TYPE_NONE {
+			u, _ := ct.make_union2(&c.store, inner, ct.TYPE_UNDEFINED)
+			return u
+		}
+		return ct.TYPE_NONE
+	}
+	// Leading `?` nullable / `!` non-null Closure modifiers.
+	if s[0] == '?' && len(s) > 1 {
+		inner := _resolve_jsdoc_type_expr(c, file_id, s[1:], tparams, depth + 1)
+		if inner != ct.TYPE_NONE {
+			u, _ := ct.make_union2(&c.store, inner, ct.TYPE_NULL)
+			return u
+		}
+		return ct.TYPE_NONE
+	}
+	if s[0] == '!' && len(s) > 1 {
+		return _resolve_jsdoc_type_expr(c, file_id, s[1:], tparams, depth + 1)
+	}
+
+	// Top-level union split `A | B`.
+	if bar := _jsdoc_find_top_level_byte(s, '|'); bar >= 0 {
+		parts: [16]ct.Type_Id
 		n := 0
 		rest := s
 		for len(rest) > 0 && n < len(parts) {
-			idx := strings.index_byte(rest, '|')
+			idx := _jsdoc_find_top_level_byte(rest, '|')
 			seg := rest if idx < 0 else rest[:idx]
 			rest = "" if idx < 0 else rest[idx + 1:]
-			t := _resolve_jsdoc_type_expr(c, file_id, seg)
+			t := _resolve_jsdoc_type_expr(c, file_id, seg, tparams, depth + 1)
 			if t == ct.TYPE_NONE {
 				return ct.TYPE_NONE
 			}
@@ -867,12 +1319,94 @@ _resolve_jsdoc_type_expr :: proc(c: ^Checker, file_id: binder.File_Id, raw: stri
 			return u
 		}
 	}
+
+	// Top-level intersection split `A & B`.
+	if amp := _jsdoc_find_top_level_byte(s, '&'); amp >= 0 {
+		parts: [16]ct.Type_Id
+		n := 0
+		rest := s
+		for len(rest) > 0 && n < len(parts) {
+			idx := _jsdoc_find_top_level_byte(rest, '&')
+			seg := rest if idx < 0 else rest[:idx]
+			rest = "" if idx < 0 else rest[idx + 1:]
+			t := _resolve_jsdoc_type_expr(c, file_id, seg, tparams, depth + 1)
+			if t == ct.TYPE_NONE {
+				return ct.TYPE_NONE
+			}
+			parts[n] = t
+			n += 1
+		}
+		if n > 0 {
+			inter, _ := ct.make_intersection(&c.store, parts[:n])
+			return inter
+		}
+	}
+
+	// Trailing array shorthand `T[]`.
 	if strings.has_suffix(s, "[]") {
-		elem := _resolve_jsdoc_type_expr(c, file_id, s[:len(s) - 2])
+		elem := _resolve_jsdoc_type_expr(c, file_id, s[:len(s) - 2], tparams, depth + 1)
 		if elem != ct.TYPE_NONE {
 			return make_array_type(c, elem, false)
 		}
 	}
+
+	// Inline object type literal `{ id: number, name: string }`.
+	if _jsdoc_has_matching_outer_delims(s, '{', '}') {
+		return _resolve_jsdoc_object_literal(c, file_id, s[1:len(s) - 1], tparams, depth + 1)
+	}
+
+	// String literal types `'foo'` / `"foo"`.
+	if len(s) >= 2 && ((s[0] == '\'' && s[len(s) - 1] == '\'') || (s[0] == '"' && s[len(s) - 1] == '"')) {
+		inner := s[1:len(s) - 1]
+		lit, _ := ct.make_string_literal(&c.store, intern_str(c, inner), inner)
+		return lit
+	}
+
+	// Generic type reference `Name<A, B>` (e.g. `Array<number>`, `Promise<string>`, `Record<string, number>`).
+	if lt := strings.index_byte(s, '<'); lt > 0 && s[len(s) - 1] == '>' {
+		base_name := strings.trim_space(s[:lt])
+		args_raw := s[lt + 1:len(s) - 1]
+		arg_ids: [8]ct.Type_Id
+		arg_n := 0
+		rest := args_raw
+		for len(rest) > 0 && arg_n < len(arg_ids) {
+			comma := _jsdoc_find_top_level_byte(rest, ',')
+			seg := rest if comma < 0 else rest[:comma]
+			rest = "" if comma < 0 else rest[comma + 1:]
+			at := _resolve_jsdoc_type_expr(c, file_id, seg, tparams, depth + 1)
+			if at == ct.TYPE_NONE {
+				at = ct.TYPE_ANY
+			}
+			arg_ids[arg_n] = at
+			arg_n += 1
+		}
+		if base_name == "Array" && arg_n == 1 {
+			return make_array_type(c, arg_ids[0], false)
+		}
+		if base_name == "ReadonlyArray" && arg_n == 1 {
+			return make_array_type(c, arg_ids[0], true)
+		}
+		if base_name == "Promise" && arg_n == 1 {
+			return make_promise_type(c, arg_ids[0])
+		}
+		if atom, ok := lookup_pb_atom(c, base_name); ok {
+			if sym_id, found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, atom); found {
+				base_t := get_declared_type_of_symbol(c, sym_id)
+				if base_t != ct.TYPE_NONE && arg_n > 0 {
+					inst, _ := ct.make_type_reference(&c.store, base_t, arg_ids[:arg_n])
+					return inst
+				}
+			}
+		}
+	}
+
+	// Active `@template` type parameters on the enclosing JSDoc block.
+	for tp in tparams {
+		if tp.name == s {
+			return tp.type_id
+		}
+	}
+
 	switch s {
 	case "string":
 		return ct.TYPE_STRING
@@ -890,25 +1424,76 @@ _resolve_jsdoc_type_expr :: proc(c: ^Checker, file_id: binder.File_Id, raw: stri
 		return ct.TYPE_UNDEFINED
 	case "null":
 		return ct.TYPE_NULL
-	case "any", "*":
+	case "any", "*", "?":
 		return ct.TYPE_ANY
 	case "unknown":
 		return ct.TYPE_UNKNOWN
 	case "never":
 		return ct.TYPE_NEVER
-	case "object":
+	case "object", "Object":
 		return ct.TYPE_NON_PRIMITIVE_OBJECT
+	case "true":
+		return ct.TYPE_TRUE
+	case "false":
+		return ct.TYPE_FALSE
 	}
+
 	if atom, ok := lookup_pb_atom(c, s); ok {
+		if f := binder.get_file(c.pb, file_id); f != nil && f.program != nil {
+			if local_sym := binder.resolve_name(c.pb, file_id, f.program.id, atom, binder.SYMBOL_TYPE_MASK | {.Class}); local_sym != binder.SYMBOL_ID_NONE {
+				return get_declared_type_of_symbol(c, local_sym)
+			}
+		}
 		if sym_id, found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, atom); found {
 			return get_declared_type_of_symbol(c, sym_id)
+		}
+	}
+
+	// File-local `@typedef` lookup.
+	return _lookup_jsdoc_typedef(c, file_id, s, depth + 1)
+}
+
+// Parse leading JSDoc `/** @type {Type} */` immediately preceding a JS variable declaration.
+@(private = "file", require_results)
+_lookup_jsdoc_var_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	vd_start: u32,
+) -> ct.Type_Id {
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || f.sf == nil {
+		return ct.TYPE_NONE
+	}
+	doc, has_doc := _find_leading_jsdoc_body(f.sf.text, vd_start)
+	if !has_doc {
+		return ct.TYPE_NONE
+	}
+	i := 0
+	for i < len(doc) {
+		if doc[i] != '@' {
+			i += 1
+			continue
+		}
+		tstart := i + 1
+		j := tstart
+		for j < len(doc) && ((doc[j] >= 'a' && doc[j] <= 'z') || (doc[j] >= 'A' && doc[j] <= 'Z')) {
+			j += 1
+		}
+		tag := doc[tstart:j]
+		i = j
+		if tag != "type" {
+			continue
+		}
+		if type_raw, next_i, ok := _jsdoc_read_braced_type(doc, i); ok {
+			i = next_i
+			return _resolve_jsdoc_type_expr(c, file_id, type_raw, nil, 0)
 		}
 	}
 	return ct.TYPE_NONE
 }
 
-// Parse leading JSDoc `@param {Type} name` and `@returns {Type}` immediately preceding `fn_start`
-// in plain `.js` files (never called on `.ts`/`.tsx`/`.svelte`/`.astro`).
+// Parse leading JSDoc `@template`, `@param {Type} name`, and `@returns {Type}` immediately
+// preceding `fn_start` in plain `.js` files (never called on `.ts`/`.tsx`/`.svelte`/`.astro`).
 @(private = "package", require_results)
 _lookup_jsdoc_fn_types :: proc(
 	c: ^Checker,
@@ -924,54 +1509,82 @@ _lookup_jsdoc_fn_types :: proc(
 	if f == nil || f.sf == nil {
 		return 0, ct.TYPE_NONE
 	}
-	src := f.sf.text
-	pos := int(fn_start)
-	if pos > len(src) {
-		pos = len(src)
-	}
-	// Walk back over whitespace and optional `export` / `default` / `async` modifiers.
-	for _ in 0 ..< 4 {
-		for pos > 0 && (src[pos - 1] == ' ' || src[pos - 1] == '\t' || src[pos - 1] == '\n' || src[pos - 1] == '\r') {
-			pos -= 1
-		}
-		if pos >= 7 && src[pos - 7:pos] == "default" {
-			pos -= 7
-			continue
-		}
-		if pos >= 6 && src[pos - 6:pos] == "export" {
-			pos -= 6
-			continue
-		}
-		if pos >= 5 && src[pos - 5:pos] == "async" {
-			pos -= 5
-			continue
-		}
-		break
-	}
-	for pos > 0 && (src[pos - 1] == ' ' || src[pos - 1] == '\t' || src[pos - 1] == '\n' || src[pos - 1] == '\r') {
-		pos -= 1
-	}
-	if pos < 5 || src[pos - 2:pos] != "*/" {
+	doc, has_doc := _find_leading_jsdoc_body(f.sf.text, fn_start)
+	if !has_doc {
 		return 0, ct.TYPE_NONE
 	}
-	// Find matching opening `/**`.
-	open := pos - 2
-	for open >= 3 {
-		if src[open - 3:open] == "/**" {
-			open -= 3
-			break
-		}
-		if open >= 2 && src[open - 2:open] == "*/" {
-			return 0, ct.TYPE_NONE
-		}
-		open -= 1
-	}
-	if open + 3 > pos || src[open:open + 3] != "/**" {
-		return 0, ct.TYPE_NONE
-	}
-	doc := src[open + 3:pos - 2]
 
-	// Scan `@param {T} name` and `@returns {T}` / `@return {T}` tags.
+	// Pass 1: collect `@template [ {Constraint} ] T, U` type parameter declarations.
+	tpl_buf: [8]_Jsdoc_Template_Binding
+	tpl_count := 0
+	{
+		i := 0
+		for i < len(doc) {
+			if doc[i] != '@' {
+				i += 1
+				continue
+			}
+			tstart := i + 1
+			j := tstart
+			for j < len(doc) && ((doc[j] >= 'a' && doc[j] <= 'z') || (doc[j] >= 'A' && doc[j] <= 'Z')) {
+				j += 1
+			}
+			tag := doc[tstart:j]
+			i = j
+			if tag != "template" {
+				continue
+			}
+			constraint_t := ct.TYPE_NONE
+			if c_raw, next_i, has_c := _jsdoc_read_braced_type(doc, i); has_c {
+				i = next_i
+				constraint_t = _resolve_jsdoc_type_expr(c, file_id, c_raw, tpl_buf[:tpl_count], 0)
+			}
+			// Read comma-separated template parameter identifiers up to end-of-line or next `@`.
+			for i < len(doc) && doc[i] != '\n' && doc[i] != '\r' && doc[i] != '@' {
+				for i < len(doc) && (doc[i] == ' ' || doc[i] == '\t' || doc[i] == ',') {
+					i += 1
+				}
+				if i >= len(doc) || doc[i] == '\n' || doc[i] == '\r' || doc[i] == '@' {
+					break
+				}
+				nstart := i
+				for i < len(doc) && _jsdoc_is_ident_char(doc[i]) {
+					i += 1
+				}
+				tp_name := doc[nstart:i]
+				if len(tp_name) == 0 {
+					break
+				}
+				if tpl_count < len(tpl_buf) {
+					if tp_id, tp_err := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, tp_name), constraint_t, ct.TYPE_NONE, false, false); tp_err == nil {
+						tpl_buf[tpl_count] = _Jsdoc_Template_Binding{name = tp_name, type_id = tp_id}
+						tpl_count += 1
+					}
+				}
+			}
+		}
+	}
+
+	// If called immediately after `_build_signature_from_parts` for this JS function (e.g. from
+	// `symbols.odin:_build_function_node_signature`), attach the `@template` type parameters
+	// directly onto that signature so call-site generic inference works end-to-end.
+	if tpl_count > 0 && len(c.store.signatures) > 0 {
+		last_sig := &c.store.signatures[len(c.store.signatures) - 1]
+		if len(last_sig.type_params) == 0 && last_sig.decl.file == file_id &&
+			last_sig.decl.node != syntax.NODE_ID_NONE && int(last_sig.decl.node) < len(f.nodes) {
+			if fn_node, is_fn := f.nodes[last_sig.decl.node].(^ast.Function_Node); is_fn && fn_node != nil && fn_node.span.start == fn_start {
+				if tp_slice, alloc_err := make([]ct.Type_Id, tpl_count, c.store.alloc); alloc_err == nil {
+					for ti in 0 ..< tpl_count {
+						tp_slice[ti] = tpl_buf[ti].type_id
+					}
+					last_sig.type_params = tp_slice
+				}
+			}
+		}
+	}
+
+	// Pass 2: scan `@param {T} name` and `@returns {T}` / `@return {T}` tags.
+	tparams := tpl_buf[:tpl_count]
 	i := 0
 	for i < len(doc) {
 		if doc[i] != '@' {
@@ -988,31 +1601,12 @@ _lookup_jsdoc_fn_types :: proc(
 		if tag != "param" && tag != "returns" && tag != "return" {
 			continue
 		}
-		for i < len(doc) && (doc[i] == ' ' || doc[i] == '\t') {
-			i += 1
-		}
-		if i >= len(doc) || doc[i] != '{' {
+		type_raw, next_i, ok_braced := _jsdoc_read_braced_type(doc, i)
+		if !ok_braced {
 			continue
 		}
-		depth := 0
-		type_start := i + 1
-		for i < len(doc) {
-			if doc[i] == '{' {
-				depth += 1
-			} else if doc[i] == '}' {
-				depth -= 1
-				if depth == 0 {
-					break
-				}
-			}
-			i += 1
-		}
-		if i >= len(doc) || doc[i] != '}' {
-			break
-		}
-		type_raw := doc[type_start:i]
-		i += 1
-		resolved := _resolve_jsdoc_type_expr(c, file_id, type_raw)
+		i = next_i
+		resolved := _resolve_jsdoc_type_expr(c, file_id, type_raw, tparams, 0)
 		if resolved == ct.TYPE_NONE {
 			continue
 		}
@@ -1028,7 +1622,7 @@ _lookup_jsdoc_fn_types :: proc(
 			i += 1
 		}
 		nstart := i
-		for i < len(doc) && ((doc[i] >= 'a' && doc[i] <= 'z') || (doc[i] >= 'A' && doc[i] <= 'Z') || (doc[i] >= '0' && doc[i] <= '9') || doc[i] == '_' || doc[i] == '$') {
+		for i < len(doc) && _jsdoc_is_ident_char(doc[i]) {
 			i += 1
 		}
 		pname := doc[nstart:i]
@@ -1165,18 +1759,10 @@ _check_type_predicate_assignability :: proc(
 	param_t := ct.TYPE_NONE
 	switch pn in tp.parameter_name {
 	case ^ast.Ts_This_Type:
-		if fn.this_param != nil && fn.this_param.type_annotation != nil {
-			param_t = get_type_from_type_annotation(c, file_id, fn.this_param.type_annotation)
-		} else if c.cur_this_type != ct.TYPE_NONE {
-			param_t = c.cur_this_type
-		}
-		if ct.store_kind(&c.store, param_t) == .Type_Parameter {
-			if tp_data := ct.store_type_param(&c.store, param_t); tp_data != nil && tp_data.is_this_type {
-				if con := get_base_constraint_type(c, param_t); con != ct.TYPE_NONE {
-					param_t = con
-				}
-			}
-		}
+		// TypeScript deliberately skips TS2677 assignability checks for `this is X` and
+		// `asserts this is X` (e.g. `hasValue(): this is { value: T }` on `class Box<T>`),
+		// because narrowing intersects `this` with `X` at call sites.
+		return
 	case ^ast.Ident_Name:
 		if pn != nil && fn.params != nil {
 			for &p in fn.params.items {
@@ -1476,9 +2062,7 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 		case ^ast.Static_Block:
 			if el != nil {
 				c.cur_this_type = ctor_t
-				for st in el.body {
-					check_stmt(c, file_id, st)
-				}
+				_check_stmt_list(c, file_id, el.body)
 				c.cur_this_type = inst_this_t
 			}
 
@@ -2225,9 +2809,7 @@ _check_module_declaration :: proc(c: ^Checker, file_id: binder.File_Id, md: ^ast
 		_check_module_declaration(c, file_id, b)
 	case ^ast.Ts_Module_Block:
 		if b != nil {
-			for st in b.body {
-				check_stmt(c, file_id, st)
-			}
+			_check_stmt_list(c, file_id, b.body)
 		}
 	}
 }
@@ -2649,4 +3231,314 @@ _module_export_name_str :: proc "contextless" (n: ast.Module_Export_Name) -> str
 		return string(v.value) if v != nil else ""
 	}
 	return ""
+}
+
+// =============================================================================
+// Parameter Ordering (TS1016), `using` Disposability (TS2850), & Unused Bindings (TS6133)
+// =============================================================================
+
+// TS1016: A required parameter cannot follow an optional parameter.
+@(private = "file")
+_check_formal_params_order :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	params: ^ast.Formal_Parameters,
+) {
+	if params == nil || len(params.items) < 2 {
+		return
+	}
+	seen_optional := false
+	for &p in params.items {
+		if .Optional in p.flags {
+			seen_optional = true
+		} else if p.initializer != nil {
+			// Parameters with default initializers are optional in TypeScript and may follow `?` params
+			// or precede required params without triggering TS1016.
+		} else if seen_optional {
+			emit_diag(
+				c,
+				file_id,
+				p.span,
+				diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE,
+				"required_after_optional",
+				"optional parameter",
+				"required parameter",
+			)
+			return
+		}
+	}
+}
+
+// TS2850 / TS2851: Verify `using` / `await using` resource implements `[Symbol.dispose]` / `[Symbol.asyncDispose]`.
+@(private = "file")
+_check_using_disposable :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	span: sp.Span,
+	val_t: ct.Type_Id,
+	is_async: bool,
+) {
+	if val_t == ct.TYPE_NONE || val_t == ct.TYPE_ANY || val_t == ct.TYPE_NEVER || val_t == ct.TYPE_ERROR {
+		return
+	}
+	if val_t == ct.TYPE_NULL || val_t == ct.TYPE_UNDEFINED {
+		return
+	}
+
+	parts: [4]ct.Type_Id
+	n := 0
+	if disp_atom, ok := lookup_pb_atom(c, "Disposable"); ok {
+		if sym_id, found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, disp_atom); found {
+			if disp_t := get_declared_type_of_symbol(c, sym_id); disp_t != ct.TYPE_NONE && disp_t != ct.TYPE_ERROR {
+				parts[n] = disp_t
+				n += 1
+			}
+		}
+	}
+	if is_async {
+		if async_atom, ok := lookup_pb_atom(c, "AsyncDisposable"); ok {
+			if sym_id, found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, async_atom); found {
+				if async_t := get_declared_type_of_symbol(c, sym_id); async_t != ct.TYPE_NONE && async_t != ct.TYPE_ERROR {
+					parts[n] = async_t
+					n += 1
+				}
+			}
+		}
+	}
+	if n == 0 {
+		return
+	}
+	parts[n] = ct.TYPE_NULL
+	n += 1
+	parts[n] = ct.TYPE_UNDEFINED
+	n += 1
+	target_t, _ := ct.make_union(&c.store, parts[:n])
+	_ = check_type_assignable_to(c, val_t, target_t, file_id, span)
+}
+
+// TS6133: Enforce `noUnusedLocals` and `noUnusedParameters` in a single O(N) pass over `f.nodes`.
+// Never called when both options are false (zero default-path overhead).
+@(private = "file")
+_check_file_unused_bindings :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+) {
+	if c.diags == nil || _should_suppress_diags_for_file(c, file_id) || f.is_declaration_file {
+		return
+	}
+	used_syms, err := make(map[binder.Symbol_Id]struct{}, 64, c.heap_alloc)
+	if err != nil {
+		return
+	}
+	defer delete(used_syms)
+
+	mark_name_used :: proc(
+		c: ^Checker,
+		file_id: binder.File_Id,
+		node_id: syntax.Node_Id,
+		name: string,
+		used_syms: ^map[binder.Symbol_Id]struct{},
+	) {
+		if len(name) == 0 {
+			return
+		}
+		if atom, ok := lookup_pb_atom(c, name); ok {
+			if sym_id := binder.resolve_name(c.pb, file_id, node_id, atom, binder.SYMBOL_ALL_MASK); sym_id != binder.SYMBOL_ID_NONE {
+				used_syms^[binder.get_canonical_symbol(c.pb, sym_id)] = {}
+			}
+		}
+	}
+
+	// Pass 1: collect every canonical symbol referenced anywhere in the file.
+	for node in f.nodes {
+		#partial switch n in node {
+		case ^ast.Ident_Ref:
+			if n != nil {
+				mark_name_used(c, file_id, n.id, n.name, &used_syms)
+			}
+		case ^ast.Ts_Type_Reference:
+			if n != nil && n.qualified == nil {
+				ref_id := n.ident.id if n.ident.id != syntax.NODE_ID_NONE else n.id
+				mark_name_used(c, file_id, ref_id, n.ident.name, &used_syms)
+			}
+		case ^ast.Export_Named_Declaration:
+			if n != nil {
+				for sp_item in n.specifiers {
+					if sp_item != nil {
+						mark_name_used(c, file_id, sp_item.id, _module_export_name_str(sp_item.local), &used_syms)
+					}
+				}
+			}
+		}
+	}
+
+	check_pattern_unused :: proc(
+		c: ^Checker,
+		file_id: binder.File_Id,
+		pat: ast.Binding_Pattern,
+		used_syms: ^map[binder.Symbol_Id]struct{},
+		tag: string,
+		owner_node: syntax.Node_Id = syntax.NODE_ID_NONE,
+	) {
+		if pat == nil {
+			return
+		}
+		switch p in pat {
+		case ^ast.Invalid_Binding:
+			return
+		case ^ast.Binding_Ident:
+			if p == nil || len(p.name) == 0 || p.name[0] == '_' {
+				return
+			}
+			sym_id := _node_symbol(c, file_id, p.id)
+			if sym_id == binder.SYMBOL_ID_NONE && owner_node != syntax.NODE_ID_NONE {
+				sym_id = _node_symbol(c, file_id, owner_node)
+			}
+			if sym_id == binder.SYMBOL_ID_NONE {
+				return
+			}
+			canon := binder.get_canonical_symbol(c.pb, sym_id)
+			if _, is_used := used_syms^[canon]; !is_used {
+				emit_diag(c, file_id, p.span, diag.DIAG_T_UNUSED_BINDING, tag, "used binding", p.name)
+			}
+		case ^ast.Assignment_Pattern:
+			if p != nil {
+				check_pattern_unused(c, file_id, p.left, used_syms, tag, owner_node)
+			}
+		case ^ast.Object_Pattern:
+			if p == nil {
+				return
+			}
+			// Object rest destructuring (`const { omitted, ...rest } = obj`) intentionally ignores omitted keys.
+			if p.rest != nil {
+				check_pattern_unused(c, file_id, p.rest.argument, used_syms, tag)
+				return
+			}
+			for &prop in p.properties {
+				check_pattern_unused(c, file_id, prop.value, used_syms, tag)
+			}
+		case ^ast.Array_Pattern:
+			if p == nil {
+				return
+			}
+			for raw_el in p.elements {
+				if el_pat, ok := raw_el.(ast.Binding_Pattern); ok {
+					check_pattern_unused(c, file_id, el_pat, used_syms, tag)
+				}
+			}
+			if p.rest != nil {
+				check_pattern_unused(c, file_id, p.rest.argument, used_syms, tag)
+			}
+		}
+	}
+
+	check_params_unused :: proc(
+		c: ^Checker,
+		file_id: binder.File_Id,
+		params: ^ast.Formal_Parameters,
+		used_syms: ^map[binder.Symbol_Id]struct{},
+	) {
+		if params == nil {
+			return
+		}
+		for &p in params.items {
+			// Constructor parameter properties (`public x`, `readonly x`, `override x`) are class fields.
+			if p.accessibility != .None || (.Readonly in p.flags) || (.Override in p.flags) {
+				continue
+			}
+			check_pattern_unused(c, file_id, p.pattern, used_syms, "unused_param", p.id)
+		}
+		if params.rest != nil && params.rest.rest != nil {
+			check_pattern_unused(c, file_id, params.rest.rest.argument, used_syms, "unused_param", params.rest.id)
+		}
+	}
+
+	// Pass 2: verify every local declaration and formal parameter against `used_syms`.
+	for node in f.nodes {
+		#partial switch n in node {
+		case ^ast.Variable_Declaration:
+			if !c.opts.no_unused_locals || n == nil || n.declare || n.kind == .Using || n.kind == .Await_Using {
+				continue
+			}
+			if int(n.id) < len(f.parents) {
+				par_id := f.parents[n.id]
+				if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+					#partial switch _ in f.nodes[par_id] {
+					case ^ast.Export_Declaration:
+						continue
+					case ^ast.Program:
+						if !f.is_external_module {
+							continue
+						}
+					}
+				}
+			}
+			for &d in n.declarations {
+				check_pattern_unused(c, file_id, d.binding, &used_syms, "unused_local", d.id)
+			}
+
+		case ^ast.Import_Declaration:
+			if !c.opts.no_unused_locals || n == nil {
+				continue
+			}
+			for sp_item in n.specifiers {
+				local: ^ast.Binding_Ident
+				spec_id: syntax.Node_Id
+				switch s in sp_item {
+				case ^ast.Import_Specifier:
+					if s != nil {
+						local = s.local
+						spec_id = s.id
+					}
+				case ^ast.Import_Default_Specifier:
+					if s != nil {
+						local = s.local
+						spec_id = s.id
+					}
+				case ^ast.Import_Namespace_Specifier:
+					if s != nil {
+						local = s.local
+						spec_id = s.id
+					}
+				}
+				if local != nil {
+					check_pattern_unused(c, file_id, local, &used_syms, "unused_import", spec_id)
+				}
+			}
+
+		case ^ast.Function_Node:
+			if n == nil || n.body == nil || (.Declare in n.flags) {
+				continue
+			}
+			if c.opts.no_unused_locals && n.kind == .Declaration && n.name != nil {
+				is_exported := false
+				is_global_script := false
+				if int(n.id) < len(f.parents) {
+					par_id := f.parents[n.id]
+					if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+						#partial switch _ in f.nodes[par_id] {
+						case ^ast.Export_Declaration, ^ast.Export_Default_Declaration:
+							is_exported = true
+						case ^ast.Program:
+							if !f.is_external_module {
+								is_global_script = true
+							}
+						}
+					}
+				}
+				if !is_exported && !is_global_script {
+					check_pattern_unused(c, file_id, n.name, &used_syms, "unused_local", n.id)
+				}
+			}
+			if c.opts.no_unused_parameters {
+				check_params_unused(c, file_id, n.params, &used_syms)
+			}
+
+		case ^ast.Arrow_Function_Expr:
+			if c.opts.no_unused_parameters && n != nil {
+				check_params_unused(c, file_id, n.params, &used_syms)
+			}
+		}
+	}
 }
