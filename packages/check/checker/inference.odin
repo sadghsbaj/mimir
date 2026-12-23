@@ -281,15 +281,19 @@ infer_call_type_arguments :: proc(
 	args: []ast.Argument,
 	contextual_return_type: ct.Type_Id,
 	strict_constraints: bool,
+	synth_first_arg_type: ct.Type_Id = ct.TYPE_NONE,
 ) -> ([]ct.Type_Id, bool) {
 	n_tp := len(tparams)
 	if n_tp == 0 {
 		return nil, true
 	}
 
+	has_synth_first := synth_first_arg_type != ct.TYPE_NONE
+	arg_offset := 1 if has_synth_first else 0
+
 	// Detect whether this call is eligible for O(1) `infer_memo` fast path:
-	// no context-sensitive args, no spread args, and no strict_constraints probe mismatch.
-	can_memo := sig_id != ct.SIG_ID_NONE
+	// no context-sensitive args, no spread args, no synthetic tagged-template arg, and no strict_constraints probe mismatch.
+	can_memo := sig_id != ct.SIG_ID_NONE && !has_synth_first
 	has_any_const_param := false
 	for tp in tparams {
 		if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.is_const {
@@ -297,16 +301,22 @@ infer_call_type_arguments :: proc(
 			break
 		}
 	}
-	for arg in args {
-		if _, is_spread := arg.(^ast.Spread_Element); is_spread {
-			can_memo = false
-		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
-			if _is_context_sensitive_expr(a) {
+	if can_memo {
+		for arg in args {
+			if _, is_spread := arg.(^ast.Spread_Element); is_spread {
 				can_memo = false
+			} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
+				if _is_context_sensitive_expr(a) {
+					can_memo = false
+				} else if contextual_return_type != ct.TYPE_NONE && _expr_is_fn_like(a) {
+					// Bypass memo pre-pass so Pass 0 contextual return type flows into 0-param
+					// callbacks like `const f: () => "a" | "b" = identity(() => "a")` without widening!
+					can_memo = false
+				}
 			}
-		}
-		if !can_memo {
-			break
+			if !can_memo {
+				break
+			}
 		}
 	}
 
@@ -428,7 +438,31 @@ infer_call_type_arguments :: proc(
 	has_variadic_rest := sig.has_rest && len(sig.params) > 0 &&
 		_is_variadic_rest_param(c, sig.params[len(sig.params) - 1].type_id, tparams)
 
+	// Pre-populate `implied_arity` for a variadic rest type parameter `...head: T`
+	// so earlier arguments like `fn: (...args: [...T, ...U]) => R` know where to split `[...T, ...U]`!
+	if has_variadic_rest {
+		rest_t := sig.params[len(sig.params) - 1].type_id
+		if rest_info := _find_inference_info(infos, rest_t); rest_info != nil {
+			no_spread := true
+			for arg in args {
+				if _, is_sp := arg.(^ast.Spread_Element); is_sp {
+					no_spread = false
+					break
+				}
+			}
+			if no_spread && len(args) + arg_offset >= fixed_param_count {
+				rest_info.implied_arity = len(args) + arg_offset - fixed_param_count
+			}
+		}
+	}
+
 	param_idx := 0
+	if has_synth_first {
+		if pt0, has_p0 := _sig_param_type_at(c, sig, 0); has_p0 && !_is_no_infer_type(c, pt0) {
+			_infer_types_entry(c, infos, synth_first_arg_type, pt0, u16(Inference_Priority.Direct), false)
+		}
+		param_idx = 1
+	}
 	for arg, arg_i in args {
 		// If we've reached a variadic/tuple rest parameter, collect remaining args as a tuple!
 		if has_variadic_rest && param_idx >= fixed_param_count {
@@ -503,6 +537,18 @@ infer_call_type_arguments :: proc(
 				} else {
 					in_const := _param_references_const_param(c, pt, infos, 0)
 					pass1_ctx := _pass1_arg_context(c, pt, tparams)
+					// Red-Team Guard: if Pass 0 inferred a contextual return type (e.g.
+					// `const f: () => "a" | "b" = identity(() => "a")`), flow it into
+					// non-context-sensitive function/arrow literals so return literals do not widen!
+					if pass1_ctx == ct.TYPE_NONE && contextual_return_type != ct.TYPE_NONE && _expr_is_fn_like(a) {
+						p0_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
+						if p0_mapper != ct.MAPPER_ID_NONE {
+							p0_pt := instantiate_type(c, pt, p0_mapper)
+							if p0_pt != pt && p0_pt != ct.TYPE_NONE {
+								pass1_ctx = p0_pt
+							}
+						}
+					}
 					save_const := c.in_const_context
 					if in_const {
 						c.in_const_context = true
@@ -530,7 +576,7 @@ infer_call_type_arguments :: proc(
 	// =========================================================================
 	// Pass 2: Context-Sensitive Arguments (Iterative Left-to-Right Fixing!)
 	// =========================================================================
-	param_idx = 0
+	param_idx = arg_offset
 	for arg in args {
 		if has_variadic_rest && param_idx >= fixed_param_count {
 			break
@@ -2515,6 +2561,45 @@ _infer_from_signature :: proc(
 		if s.has_rest && len(s.params) > 0 && s_fixed <= t_fixed {
 			s_rest := s.params[len(s.params) - 1].type_id
 			_infer_from_types(c, state, s_rest, t_rest)
+		} else {
+			t_rest_k := ct.store_kind(&c.store, t_rest)
+			if t_rest_k == .Tuple || t_rest_k == .Type_Parameter {
+				rem_n := max(len(s.params) - t_fixed, 0)
+				elems_stack: [16]ct.Type_Id = ---
+				flags_stack: [16]ct.Tuple_Elem_Flags = ---
+				elems, e_heap := _stack_or_heap_alloc(ct.Type_Id, elems_stack[:], rem_n, c.heap_alloc)
+				flags, f_heap := _stack_or_heap_alloc(ct.Tuple_Elem_Flags, flags_stack[:], rem_n, c.heap_alloc)
+				defer {
+					if e_heap {
+						delete(elems, c.heap_alloc)
+					}
+					if f_heap {
+						delete(flags, c.heap_alloc)
+					}
+				}
+				if len(elems) == rem_n && len(flags) == rem_n {
+					for i in 0 ..< rem_n {
+						sp_p := s.params[t_fixed + i]
+						if sp_p.is_rest {
+							if arr_el, _, is_arr := get_array_element_type(c, sp_p.type_id); is_arr {
+								elems[i] = arr_el
+								flags[i] = {.Rest}
+							} else {
+								elems[i] = sp_p.type_id
+								flags[i] = {.Variadic}
+							}
+						} else if sp_p.is_optional {
+							elems[i] = sp_p.type_id
+							flags[i] = {.Optional}
+						} else {
+							elems[i] = sp_p.type_id
+							flags[i] = {.Required}
+						}
+					}
+					s_rem_tup := eval_tuple_type(c, elems, flags, nil, false)
+					_infer_from_types(c, state, s_rem_tup, t_rest)
+				}
+			}
 		}
 	}
 
@@ -2717,10 +2802,71 @@ _constraint_prefers_lit :: proc(c: ^Checker, con: ct.Type_Id) -> bool {
 	return false
 }
 
+@(private = "file", require_results)
+_expr_is_fn_like :: proc "contextless" (expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	inner := ast.expr_without_parens(expr)
+	#partial switch _ in inner {
+	case ^ast.Arrow_Function_Expr, ^ast.Function_Node:
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_has_tuple_constituent :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	k := ct.store_kind(&c.store, id)
+	if k == .Tuple {
+		return true
+	}
+	if k == .Union {
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if ct.store_kind(&c.store, m) == .Tuple {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_callable_has_literal_preferring_return :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -> bool {
+	if ct.store_kind(&c.store, pt) != .Object {
+		return false
+	}
+	ensure_object_members_resolved(c, pt)
+	obj := ct.store_object(&c.store, pt)
+	if obj == nil || len(obj.call_sigs) == 0 {
+		return false
+	}
+	for sid in obj.call_sigs {
+		sig := ct.store_signature(&c.store, sid)
+		if sig == nil || sig.return_type == ct.TYPE_NONE {
+			continue
+		}
+		rt := sig.return_type
+		if _context_prefers_literal(c, rt) {
+			return true
+		}
+		for tp in tparams {
+			if rt == tp && _type_param_prefers_literal(c, tp) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Determine contextual type passed to `check_expr` in Pass 1:
-//   - If `pt` is a Tuple (e.g. `[...T]`) or union containing a Tuple, pass `pt` so array literals
-//     like `[1, 2]` evaluate as tuples `[number, number]` instead of `number[]`!
-//   - If `pt` is or directly wraps a literal-preferring type parameter (or Template_Literal), pass `pt`!
+//   - If `pt` is a Tuple (e.g. `[...T]`) or union containing a Tuple, or a Type_Parameter
+//     constrained to a Tuple / union containing a Tuple (e.g. `Promise.all<T extends readonly unknown[] | []>`),
+//     pass the tuple hint so array literals like `[1, 2]` evaluate as tuples instead of arrays!
+//   - If `pt` is or directly wraps a literal-preferring type parameter (or Template_Literal),
+//     or is a callable whose return type prefers literals, pass `pt`!
 @(private = "file", require_results)
 _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -> ct.Type_Id {
 	if pt == ct.TYPE_NONE {
@@ -2729,6 +2875,11 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -
 	k := ct.store_kind(&c.store, pt)
 	if k == .Tuple || k == .Template_Literal || k == .String_Mapping {
 		return pt
+	}
+	if k == .Type_Parameter {
+		if con := get_type_param_constraint(c, pt); con != ct.TYPE_NONE && _type_has_tuple_constituent(c, con) {
+			return con
+		}
 	}
 	for tp in tparams {
 		if _type_param_prefers_literal(c, tp) {
@@ -2740,10 +2891,14 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -
 			}
 		}
 	}
+	if k == .Object && _callable_has_literal_preferring_return(c, pt, tparams) {
+		return pt
+	}
 	if k == .Union {
 		if u := ct.store_union(&c.store, pt); u != nil {
 			for m in u.types {
-				if ct.store_kind(&c.store, m) == .Tuple || ct.store_kind(&c.store, m) == .Template_Literal {
+				mk := ct.store_kind(&c.store, m)
+				if mk == .Tuple || mk == .Template_Literal || (mk == .Object && _callable_has_literal_preferring_return(c, m, tparams)) {
 					return pt
 				}
 			}
