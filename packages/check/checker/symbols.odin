@@ -1130,44 +1130,61 @@ _resolve_heritage_expr_as_type :: proc(
 	derived_sym: binder.Symbol_Id,
 	span: sp.Span,
 ) -> ct.Type_Id {
-	// Fast path: identifier or member chain referencing a named interface/class symbol.
+	// Fast path: identifier or member chain referencing a named interface/class/type symbol.
+	// Value-only symbols (e.g. mixin parameter `Base: TBase` where `TBase extends Constructor`)
+	// fall through to value-expression evaluation below!
 	if base_sym := _resolve_heritage_symbol(c, file_id, context_node, expr); base_sym != binder.SYMBOL_ID_NONE {
 		if resolved, ok := _resolve_alias(c, base_sym); ok {
 			base_sym = resolved
 		}
 		base_sym = binder.get_canonical_symbol(c.pb, base_sym)
-		// Direct or indirect circular base check!
-		if base_sym == derived_sym || _is_in_heritage_stack(c, base_sym) {
-			emit_diag(c, file_id, span, diag.DIAG_T_CIRCULAR_BASE, "circular_base", "", atom_str(c, binder.get_symbol(c.pb, derived_sym).name))
-			return ct.TYPE_ERROR
-		}
-		base_decl := get_declared_type_of_symbol(c, base_sym)
-		if base_decl == ct.TYPE_NONE || base_decl == ct.TYPE_ERROR {
-			return ct.TYPE_ERROR
-		}
-		base_obj := ct.store_object(&c.store, base_decl)
-		if base_obj != nil && len(base_obj.type_params) > 0 {
-			tp_copy, _ := make([]ct.Type_Id, len(base_obj.type_params), c.heap_alloc)
-			defer delete(tp_copy, c.heap_alloc)
-			copy(tp_copy, base_obj.type_params)
-			args, ok := _resolve_and_check_type_args(c, file_id, span, tp_copy, type_args)
-			defer delete(args, c.heap_alloc)
-			if !ok {
+		bs := binder.get_symbol(c.pb, base_sym)
+		if bs != nil && (bs.flags & (binder.SYMBOL_TYPE_MASK | {.Class, .Interface, .Type_Alias})) != {} {
+			// Direct or indirect circular base check!
+			if base_sym == derived_sym || _is_in_heritage_stack(c, base_sym) {
+				emit_diag(c, file_id, span, diag.DIAG_T_CIRCULAR_BASE, "circular_base", "", atom_str(c, binder.get_symbol(c.pb, derived_sym).name))
 				return ct.TYPE_ERROR
 			}
-			inst, _ := ct.make_type_reference(&c.store, base_decl, args)
-			return inst
+			base_decl := get_declared_type_of_symbol(c, base_sym)
+			if base_decl == ct.TYPE_NONE || base_decl == ct.TYPE_ERROR {
+				return ct.TYPE_ERROR
+			}
+			base_obj := ct.store_object(&c.store, base_decl)
+			if base_obj != nil && len(base_obj.type_params) > 0 {
+				tp_copy, _ := make([]ct.Type_Id, len(base_obj.type_params), c.heap_alloc)
+				defer delete(tp_copy, c.heap_alloc)
+				copy(tp_copy, base_obj.type_params)
+				args, ok := _resolve_and_check_type_args(c, file_id, span, tp_copy, type_args)
+				defer delete(args, c.heap_alloc)
+				if !ok {
+					return ct.TYPE_ERROR
+				}
+				inst, _ := ct.make_type_reference(&c.store, base_decl, args)
+				return inst
+			}
+			return base_decl
 		}
-		return base_decl
 	}
 
-	// Fallback: evaluate `extends expr` as a value expression and extract construct signature return type.
+	// Fallback: evaluate `extends expr` as a value expression (including generic mixin `Base: TBase`)
+	// and extract construct signature return type.
 	ctor_t := check_expr(c, file_id, expr)
-	if ct.store_kind(&c.store, ctor_t) == .Object {
-		ensure_object_members_resolved(c, ctor_t)
-		obj := ct.store_object(&c.store, ctor_t)
+	eff_ctor := get_base_constraint_type(c, ctor_t) if ct.store_kind(&c.store, ctor_t) == .Type_Parameter else ctor_t
+	if ct.store_kind(&c.store, eff_ctor) == .Object {
+		ensure_object_members_resolved(c, eff_ctor)
+		obj := ct.store_object(&c.store, eff_ctor)
 		if obj != nil && len(obj.construct_sigs) > 0 {
 			if sig := ct.store_signature(&c.store, obj.construct_sigs[0]); sig != nil {
+				return sig.return_type
+			}
+		}
+	} else {
+		sbuf: _Sig_Buf
+		defer _sig_buf_destroy(&sbuf)
+		_collect_signatures_buf(c, eff_ctor, true, &sbuf)
+		sigs := _sig_buf_slice(&sbuf)
+		if len(sigs) > 0 {
+			if sig := ct.store_signature(&c.store, sigs[0]); sig != nil {
 				return sig.return_type
 			}
 		}
@@ -1827,21 +1844,68 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 		}
 	}
 
-	// Default constructor (inherited from base class or empty `new () => Instance`).
-	if !has_explicit_ctor {
-		inherited_ctor := false
-		if cls.super_class != nil {
-			base_ctor_t := check_expr(c, cls_file, cls.super_class)
-			if ct.store_kind(&c.store, base_ctor_t) == .Object {
-				ensure_object_members_resolved(c, base_ctor_t)
-				bobj := ct.store_object(&c.store, base_ctor_t)
-				if bobj != nil {
-					// Inherit static props from base constructor.
-					for p in bobj.props {
-						if _, exists := ct.object_find_prop(ct.store_object(&c.store, ctor_obj_id), p.name); !exists {
-							_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), p, store_alloc)
-						}
+	// Default constructor (inherited from base class or empty `new () => Instance`),
+	// plus generic mixin support when `extends Base` has a Type_Parameter constructor type `TBase`.
+	mixin_base_tp := ct.TYPE_NONE
+	if cls.super_class != nil {
+		base_ctor_t := check_expr(c, cls_file, cls.super_class)
+		if ct.store_kind(&c.store, base_ctor_t) == .Type_Parameter {
+			mixin_base_tp = base_ctor_t
+			base_inst_t := _make_mixin_instance_type(c, base_ctor_t)
+			ret_inst_t, _ := ct.make_intersection2(&c.store, inst_type, base_inst_t)
+			if has_explicit_ctor {
+				for sid in ctor_sigs {
+					if sig := ct.store_signature(&c.store, sid); sig != nil {
+						sig.return_type = ret_inst_t
 					}
+				}
+			} else {
+				inherited_ctor := false
+				eff_base := get_base_constraint_type(c, base_ctor_t)
+				sbuf: _Sig_Buf
+				defer _sig_buf_destroy(&sbuf)
+				_collect_signatures_buf(c, eff_base, true, &sbuf)
+				for bsig_id in _sig_buf_slice(&sbuf) {
+					if bsig := ct.store_signature(&c.store, bsig_id); bsig != nil {
+						derived_sig := bsig^
+						derived_sig.return_type = ret_inst_t
+						derived_sig.is_abstract = is_abstract
+						if len(cls_tparams) > 0 {
+							derived_sig.type_params = cls_tparams
+						}
+						new_sid, _ := ct.store_add_signature(&c.store, derived_sig)
+						_, _ = append(&ctor_sigs, new_sid)
+						inherited_ctor = true
+					}
+				}
+				if !inherited_ctor {
+					rest_params, _ := make([]ct.Param_Info, 1, store_alloc)
+					rest_params[0] = ct.Param_Info{
+						name    = intern_str(c, "args"),
+						type_id = make_array_type(c, ct.TYPE_ANY, false),
+						is_rest = true,
+					}
+					def_sig, _ := ct.store_add_signature(&c.store, ct.Signature{
+						type_params = cls_tparams,
+						params      = rest_params,
+						return_type = ret_inst_t,
+						has_rest    = true,
+						is_abstract = is_abstract,
+					})
+					_, _ = append(&ctor_sigs, def_sig)
+				}
+			}
+		} else if ct.store_kind(&c.store, base_ctor_t) == .Object {
+			ensure_object_members_resolved(c, base_ctor_t)
+			bobj := ct.store_object(&c.store, base_ctor_t)
+			if bobj != nil {
+				// Inherit static props from base constructor.
+				for p in bobj.props {
+					if _, exists := ct.object_find_prop(ct.store_object(&c.store, ctor_obj_id), p.name); !exists {
+						_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), p, store_alloc)
+					}
+				}
+				if !has_explicit_ctor {
 					for bsig_id in bobj.construct_sigs {
 						if bsig := ct.store_signature(&c.store, bsig_id); bsig != nil {
 							derived_sig := bsig^
@@ -1852,38 +1916,70 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 							}
 							new_sid, _ := ct.store_add_signature(&c.store, derived_sig)
 							_, _ = append(&ctor_sigs, new_sid)
-							inherited_ctor = true
 						}
-					}
-				}
-			}
-		}
-		if !inherited_ctor {
-			def_sig, _ := ct.store_add_signature(&c.store, ct.Signature{
-				type_params = cls_tparams,
-				return_type = inst_type,
-				is_abstract = is_abstract,
-			})
-			_, _ = append(&ctor_sigs, def_sig)
-		}
-	} else if cls.super_class != nil {
-		// Also inherit static properties from base class constructor.
-		base_ctor_t := check_expr(c, cls_file, cls.super_class)
-		if ct.store_kind(&c.store, base_ctor_t) == .Object {
-			ensure_object_members_resolved(c, base_ctor_t)
-			bobj := ct.store_object(&c.store, base_ctor_t)
-			if bobj != nil {
-				for p in bobj.props {
-					if _, exists := ct.object_find_prop(ct.store_object(&c.store, ctor_obj_id), p.name); !exists {
-						_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), p, store_alloc)
 					}
 				}
 			}
 		}
 	}
 
+	if len(ctor_sigs) == 0 {
+		def_sig, _ := ct.store_add_signature(&c.store, ct.Signature{
+			type_params = cls_tparams,
+			return_type = inst_type,
+			is_abstract = is_abstract,
+		})
+		_, _ = append(&ctor_sigs, def_sig)
+	}
+
 	ct.store_object(&c.store, ctor_obj_id).construct_sigs = ctor_sigs
+	if mixin_base_tp != ct.TYPE_NONE {
+		inter, _ := ct.make_intersection2(&c.store, ctor_obj_id, mixin_base_tp)
+		return inter
+	}
 	return ctor_obj_id
+}
+
+// Build a deferred `InstanceType<TBase>` conditional (`TBase extends abstract new (...args: any[]) => infer R ? R : any`)
+// so generic mixins preserve the concrete base class's instance members upon instantiation.
+@(private = "file", require_results)
+_make_mixin_instance_type :: proc(c: ^Checker, base_ctor_t: ct.Type_Id) -> ct.Type_Id {
+	store_alloc := c.store.alloc
+	r_tp, tp_err := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "R"))
+	if tp_err != nil {
+		return ct.TYPE_EMPTY_OBJECT
+	}
+	ext_obj, obj_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if obj_err != nil {
+		return ct.TYPE_EMPTY_OBJECT
+	}
+	rest_params, _ := make([]ct.Param_Info, 1, store_alloc)
+	rest_params[0] = ct.Param_Info{
+		name    = intern_str(c, "args"),
+		type_id = make_array_type(c, ct.TYPE_ANY, false),
+		is_rest = true,
+	}
+	sig_id, _ := ct.store_add_signature(&c.store, ct.Signature{
+		params      = rest_params,
+		return_type = r_tp,
+		has_rest    = true,
+		is_abstract = true,
+	})
+	o := ct.store_object(&c.store, ext_obj)
+	o.construct_sigs = make([dynamic]ct.Sig_Id, 0, 1, store_alloc)
+	_, _ = append(&o.construct_sigs, sig_id)
+
+	inf_params := [1]ct.Type_Id{r_tp}
+	cond_id, _ := ct.make_conditional_type(&c.store, ct.Conditional_Data{
+		infer_params    = inf_params[:],
+		decl            = binder.NODE_REF_NONE,
+		check_type      = base_ctor_t,
+		extends_type    = ext_obj,
+		true_type       = r_tp,
+		false_type      = ct.TYPE_EMPTY_OBJECT,
+		is_distributive = true,
+	})
+	return eval_conditional_type(c, cond_id)
 }
 
 @(private = "file", require_results)
@@ -2053,6 +2149,8 @@ _resolve_enum_member_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.
 _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: ct.Type_Id) {
 	next_num: f64 = 0
 	has_next_num := true
+	has_numeric_member := false
+	is_const_enum := .Const_Enum in sym.flags
 	eval_nums, _ := make(map[str.Atom]f64, 8, c.heap_alloc)
 	defer delete(eval_nums)
 
@@ -2064,6 +2162,9 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 		ed, ok := f.nodes[ref.node].(^ast.Ts_Enum_Declaration)
 		if !ok || ed == nil || ed.body == nil {
 			continue
+		}
+		if ed.is_const {
+			is_const_enum = true
 		}
 		for m in ed.body.members {
 			if m == nil {
@@ -2082,6 +2183,7 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit)
 					eval_nums[m_atom] = next_num
 					next_num += 1
+					has_numeric_member = true
 				} else {
 					emit_diag(c, ref.file, m.span, diag.DIAG_T_ENUM_MEMBER_INITIALIZER, "enum_member_needs_initializer")
 					member_t = ct.TYPE_NUMBER
@@ -2093,6 +2195,7 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 					eval_nums[m_atom] = num_v
 					next_num = num_v + 1
 					has_next_num = true
+					has_numeric_member = true
 				} else if str_v, is_str := _eval_const_enum_str(m.initializer); is_str {
 					s_atom := intern_str(c, str_v)
 					base_lit, _ := ct.make_string_literal(&c.store, s_atom, str_v)
@@ -2102,6 +2205,9 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 					// Computed enum initializer: check expression.
 					expr_t := check_expr(c, ref.file, m.initializer)
 					member_t = widen_fresh_type(c, expr_t)
+					if (ct.store_flags(&c.store, member_t) & ct.TYPE_FLAGS_NUMBER_LIKE) != {} {
+						has_numeric_member = true
+					}
 					has_next_num = false
 				}
 			}
@@ -2117,6 +2223,20 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 				decl    = binder.Node_Ref{file = ref.file, node = m.id},
 				flags   = {.Readonly},
 			}, c.store.alloc)
+		}
+	}
+
+	// Non-const enums with at least one numeric member support reverse mapping (`Enum[Enum.A]: string`).
+	if !is_const_enum && has_numeric_member {
+		obj := ct.store_object(&c.store, obj_id)
+		if obj != nil {
+			if cap(obj.index_infos) == 0 {
+				obj.index_infos = make([dynamic]ct.Index_Info, 0, 1, c.store.alloc)
+			}
+			_, _ = append(&obj.index_infos, ct.Index_Info{
+				key_type   = ct.TYPE_NUMBER,
+				value_type = ct.TYPE_STRING,
+			})
 		}
 	}
 }

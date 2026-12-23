@@ -1104,3 +1104,100 @@ test_flow_mutated_symbols_heap_spill_sort_dedup :: proc(t: ^testing.T) {
 		_flow_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
 	}
 }
+
+@(test)
+test_flow_var_indexed_access_and_private_in_brand_and_predicates :: proc(t: ^testing.T) {
+	// 1. TS 5.5 variable-indexed access `obj[k]` narrowing with unmutated param or const key.
+	{
+		res := _flow_check(`
+			export function upperParam(obj: Record<string, unknown>, key: string): string {
+				if (typeof obj[key] === "string") {
+					return obj[key].toUpperCase();
+				}
+				return "";
+			}
+			export function upperConst(obj: Record<string, unknown>, raw: string): string {
+				const k = raw;
+				if (typeof obj[k] === "string") {
+					return obj[k].toUpperCase();
+				}
+				return "";
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+
+	// 2. Mutable `let` key must NOT narrow `obj[key]`.
+	{
+		res := _flow_check(`
+			export function badLet(obj: Record<string, unknown>, k: string): string {
+				let key = k;
+				if (typeof obj[key] === "string") {
+					key = "other";
+					return obj[key].toUpperCase();
+				}
+				return "";
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_code(t, &res, diag.DIAG_T_POSSIBLY_NULLISH)
+	}
+
+	// 3. Ergonomic `#private in x` class-brand narrowing narrows `unknown` to declaring class.
+	{
+		res := _flow_check(`
+			export class Secret {
+				#token: string;
+				constructor(t: string) { this.#token = t; }
+				static read(x: unknown): string | null {
+					if (typeof x === "object" && x !== null && #token in x) {
+						return x.#token;
+					}
+					return null;
+				}
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+
+	// 4. TS2677: type predicate target must be assignable to parameter type.
+	{
+		res := _flow_check(`
+			export function isNum(x: string): x is number {
+				return typeof x === "number";
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_code(t, &res, diag.DIAG_T_TYPE_PREDICATE_ASSIGN)
+	}
+
+	// 5. TS2775: unannotated arrow assertion function variable must NOT narrow CFA; explicitly annotated DOES narrow.
+	{
+		res := _flow_check(`
+			const assertStr = (x: unknown): asserts x is string => {
+				if (typeof x !== "string") throw new Error("no");
+			};
+			export function badLen(v: unknown): number {
+				assertStr(v);
+				return v.length;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_code(t, &res, diag.DIAG_T_POSSIBLY_NULLISH)
+	}
+	{
+		res := _flow_check(`
+			const assertStr: (x: unknown) => asserts x is string = (x: unknown): asserts x is string => {
+				if (typeof x !== "string") throw new Error("no");
+			};
+			export function goodLen(v: unknown): number {
+				assertStr(v);
+				return v.length;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+}
