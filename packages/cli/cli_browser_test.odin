@@ -2099,11 +2099,14 @@ test_cli_browser_drag_shorthand_and_port_conflict_hint :: proc(t: ^testing.T) {
 	good_cases := [?][]string{
 		{"drag", "#src", "#dst"},
 		{"drag", "#src", "#dst", "button=right", "steps=12"},
+		{"drag", "#src", "#dst", "--steps", "12"},
 		{"drag", "canvas", "120", "-40"},
 		{"drag", "canvas", "120", "-40", "button=right", "steps=15"},
+		{"drag", "canvas", "120", "-40", "--steps", "12"},
+		{"drag", "canvas", "120", "-40", "--steps=14", "--button=middle"},
 		{"drag", "canvas", "dx=120"},
 		{"drag", "canvas", "dy=-80", "button=middle", "steps=8"},
-		{"drag", "canvas", "--dx", "120", "--dy", "-40", "--button", "right"},
+		{"drag", "canvas", "--dx", "120", "--dy", "-40", "--button", "right", "--steps", "10"},
 	}
 	for pos in good_cases {
 		built, emsg, ok := _build_shorthand_step_json(pos, alloc)
@@ -2136,12 +2139,23 @@ test_cli_browser_drag_shorthand_and_port_conflict_hint :: proc(t: ^testing.T) {
 
 	bad_cases := [?][]string{
 		{"drag", "#only-one"},
+		{"drag", "canvas", "150"},
+		{"drag", "canvas", "-50"},
+		{"drag", "canvas", "-50", "button=right"},
 		{"drag", "canvas", "0", "0"},
 		{"drag", "#src", "#dst", "dx=50"},
+		{"drag", "canvas", "150", "-30", "dx=10"},
+		{"drag", "canvas", "150", "-30", "--dy", "10"},
+		{"drag", "canvas", "dx=10", "--dx", "20"},
+		{"drag", "canvas", "150", "-30", "button=left", "--button=right"},
+		{"drag", "canvas", "150", "-30", "steps=5", "--steps", "10"},
 		{"drag", "canvas", "120", "-40", "button=bogus"},
 		{"drag", "canvas", "120", "-40", "steps=0"},
 		{"drag", "canvas", "120", "-40", "steps=-5"},
+		{"drag", "canvas", "120", "-40", "--steps", "0"},
+		{"drag", "canvas", "120", "-40", "--steps"},
 		{"drag", "canvas", "steps=10"},
+		{"drag", "canvas", "--steps", "10"},
 		{"drag", "canvas", "button=right"},
 		{"drag", "canvas", "120", "notanumber"},
 	}
@@ -2222,4 +2236,15 @@ test_cli_browser_drag_shorthand_and_port_conflict_hint :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(c_json.stdout, `"type":"e2e_error"`))
 	testing.expect(t, strings.contains(c_json.stdout, `"code":"X9477"`))
 	testing.expectf(t, strings.contains(c_json.stdout, want_hint), "expected %q in JSON stdout %q", want_hint, c_json.stdout)
+
+	// 3. `mimir test chaos --url` alias validation (rejects empty --url and rejects combining --url with positional URL).
+	c_ch_empty := _hb_run_capture({"test", "chaos", "--url", "", "--json"}, tmp_dir, alloc)
+	defer _hb_capture_destroy(&c_ch_empty)
+	testing.expect_value(t, c_ch_empty.code, Exit_Code.Usage_Or_Config)
+	testing.expect(t, strings.contains(c_ch_empty.stdout, `"type":"chaos_error"`))
+
+	c_ch_dup := _hb_run_capture({"test", "chaos", "--url", busy_url, busy_url, "--json"}, tmp_dir, alloc)
+	defer _hb_capture_destroy(&c_ch_dup)
+	testing.expect_value(t, c_ch_dup.code, Exit_Code.Usage_Or_Config)
+	testing.expect(t, strings.contains(c_ch_dup.stdout, `"type":"chaos_error"`))
 }

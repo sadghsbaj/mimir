@@ -1477,51 +1477,100 @@ test_chrome_args_validation_and_argv_construction :: proc(t: ^testing.T) {
 test_dev_server_port_conflict_detection_and_hint :: proc(t: ^testing.T) {
 	alloc := context.allocator
 
-	// 1. Unit-test output detection across Vite, Node, Python, Go, Bun, ANSI escapes, and unrelated logs.
+	// 1. Unit-test output detection across Vite, Node, Python, Go, Rust, Bun, IPv6, ANSI escapes, and false-positive traps.
 	{
-		c1, p1 := detect_port_in_use_in_output("Error: Port 5173 is already in use\n", alloc)
-		testing.expect(t, c1)
+		c1, p1, v6_1 := detect_port_in_use_in_output("Error: Port 5173 is already in use\n", alloc)
+		testing.expect(t, c1 && !v6_1)
 		testing.expect_value(t, p1, 5173)
 
-		c2, p2 := detect_port_in_use_in_output("\x1b[31mError: Port 5173 is already in use\x1b[39m\n", alloc)
-		testing.expect(t, c2)
+		c2, p2, v6_2 := detect_port_in_use_in_output("\x1b[31mError: Port 5173 is already in use\x1b[39m\n", alloc)
+		testing.expect(t, c2 && !v6_2)
 		testing.expect_value(t, p2, 5173)
 
-		c3, p3 := detect_port_in_use_in_output("Port 5173 is in use, trying another one...\n", alloc)
+		c3, p3, _ := detect_port_in_use_in_output("Port 5173 is in use, trying another one...\n", alloc)
 		testing.expect(t, c3)
 		testing.expect_value(t, p3, 5173)
 
-		c4, p4 := detect_port_in_use_in_output("Error: listen EADDRINUSE: address already in use 127.0.0.1:4173\n", alloc)
-		testing.expect(t, c4)
+		c4, p4, v6_4 := detect_port_in_use_in_output("Error: listen EADDRINUSE: address already in use 127.0.0.1:4173\n", alloc)
+		testing.expect(t, c4 && !v6_4)
 		testing.expect_value(t, p4, 4173)
 
-		c5, p5 := detect_port_in_use_in_output("Error: listen EADDRINUSE: address already in use :::3000\n", alloc)
-		testing.expect(t, c5)
+		c5, p5, v6_5 := detect_port_in_use_in_output("Error: listen EADDRINUSE: address already in use :::3000\n", alloc)
+		testing.expect(t, c5 && !v6_5)
 		testing.expect_value(t, p5, 3000)
 
-		c6, p6 := detect_port_in_use_in_output("OSError: [Errno 98] Address already in use\n", alloc)
+		c6, p6, _ := detect_port_in_use_in_output("OSError: [Errno 98] Address already in use\n", alloc)
 		testing.expect(t, c6)
 		testing.expect_value(t, p6, 0)
 
-		c7, p7 := detect_port_in_use_in_output("listen tcp 127.0.0.1:8080: bind: address already in use\n", alloc)
+		c7, p7, _ := detect_port_in_use_in_output("listen tcp 127.0.0.1:8080: bind: address already in use\n", alloc)
 		testing.expect(t, c7)
 		testing.expect_value(t, p7, 8080)
 
-		c8, p8 := detect_port_in_use_in_output("Failed to start server. Is port 3001 in use?\n", alloc)
+		c8, p8, _ := detect_port_in_use_in_output("Failed to start server. Is port 3001 in use?\n", alloc)
 		testing.expect(t, c8)
 		testing.expect_value(t, p8, 3001)
 
+		// IPv6 loopback `[::1]:5173` and `::1:5173` extract port 5173 (NOT 1) with IPv6 flag!
+		c_v6a, p_v6a, is_v6a := detect_port_in_use_in_output("Error: listen EADDRINUSE: address already in use [::1]:5173\n", alloc)
+		testing.expect(t, c_v6a && is_v6a)
+		testing.expect_value(t, p_v6a, 5173)
+
+		c_v6b, p_v6b, is_v6b := detect_port_in_use_in_output("listen tcp ::1:5174: bind: address already in use\n", alloc)
+		testing.expect(t, c_v6b && is_v6b)
+		testing.expect_value(t, p_v6b, 5174)
+
+		// Optional colon after "port" and multiple "port" tokens on one line.
+		c_col, p_col, _ := detect_port_in_use_in_output("Error: Port: 5173 is already in use\n", alloc)
+		testing.expect(t, c_col)
+		testing.expect_value(t, p_col, 5173)
+
+		c_multi, p_multi, _ := detect_port_in_use_in_output("Error: port check failed: port 5175 is already in use\n", alloc)
+		testing.expect(t, c_multi)
+		testing.expect_value(t, p_multi, 5175)
+
+		// Non-host colons (Rust Os error code, timestamps, source file:line:col, trailing alnum) MUST NOT extract bogus ports!
+		c_rust, p_rust, _ := detect_port_in_use_in_output(`Error: Os { code: 98, kind: AddrInUse, message: "Address already in use" }` + "\n", alloc)
+		testing.expect(t, c_rust)
+		testing.expect_value(t, p_rust, 0)
+
+		c_ts, p_ts, _ := detect_port_in_use_in_output("[12:34] Error: EADDRINUSE address already in use\n", alloc)
+		testing.expect(t, c_ts)
+		testing.expect_value(t, p_ts, 0)
+
+		c_loc, p_loc, _ := detect_port_in_use_in_output("at server.ts:120:5 Error: EADDRINUSE\n", alloc)
+		testing.expect(t, c_loc)
+		testing.expect_value(t, p_loc, 0)
+
+		c_px, p_px, _ := detect_port_in_use_in_output("Error: Port 5173px is already in use\n", alloc)
+		testing.expect(t, c_px)
+		testing.expect_value(t, p_px, 0)
+
+		// Substring words ("import", "export", "report", "support", "transport", "viewport") MUST NOT trigger false conflicts!
+		false_word_lines := [?]string{
+			"import map is in use\n",
+			"export default is already in use\n",
+			"report generator is in use, skipping\n",
+			"support mode is already in use\n",
+			"transport layer is in use\n",
+			"viewport 1280 is in use\n",
+		}
+		for fw in false_word_lines {
+			fc, fp, fv6 := detect_port_in_use_in_output(fw, alloc)
+			testing.expectf(t, !fc && fp == 0 && !fv6, "word-boundary false positive for %q: conflict=%v port=%d", fw, fc, fp)
+		}
+
 		// Unrelated errors MUST NOT trigger false port-conflict hints.
-		u1, up1 := detect_port_in_use_in_output("12:34:56 SyntaxError: Unexpected token at index.ts:10\n", alloc)
+		u1, up1, _ := detect_port_in_use_in_output("12:34:56 SyntaxError: Unexpected token at index.ts:10\n", alloc)
 		testing.expect(t, !u1)
 		testing.expect_value(t, up1, 0)
 
-		u2, up2 := detect_port_in_use_in_output("boom-start\nprocess exited with code 1\n", alloc)
+		u2, up2, _ := detect_port_in_use_in_output("boom-start\nprocess exited with code 1\n", alloc)
 		testing.expect(t, !u2)
 		testing.expect_value(t, up2, 0)
 	}
 
-	// 2. Unit-test hint formatting: concrete static URL, extracted port in auto mode, fallback, and unrelated empty.
+	// 2. Unit-test hint formatting: concrete static URL, extracted IPv4/IPv6 port in auto mode, fallback, and unrelated empty.
 	{
 		h1 := format_port_conflict_hint("http://127.0.0.1:5173", "Error: Port 5173 is already in use", false, false, alloc)
 		defer delete(h1, alloc)
@@ -1531,6 +1580,10 @@ test_dev_server_port_conflict_detection_and_hint :: proc(t: ^testing.T) {
 		h2 := format_port_conflict_hint("auto", "Error: Port 5173 is already in use", false, false, alloc)
 		defer delete(h2, alloc)
 		testing.expect(t, strings.contains(h2, "--url http://127.0.0.1:5173"))
+
+		h_v6 := format_port_conflict_hint("auto", "Error: listen EADDRINUSE: address already in use [::1]:5173", false, false, alloc)
+		defer delete(h_v6, alloc)
+		testing.expectf(t, strings.contains(h_v6, "--url http://[::1]:5173"), "expected IPv6 --url hint, got %q", h_v6)
 
 		h3 := format_port_conflict_hint("auto", "OSError: [Errno 98] Address already in use", false, false, alloc)
 		defer delete(h3, alloc)
@@ -1637,11 +1690,11 @@ test_dev_server_port_conflict_detection_and_hint :: proc(t: ^testing.T) {
 	testing.expect_value(t, err_s, Proc_Error.Premature_Exit)
 	testing.expectf(t, strings.contains(det_s, want_flag_b), "expected output-detected hint %q in detail %q", want_flag_b, det_s)
 
-	// 3c. Auto-detect mode with Vite Port 5173 conflict -> hints --url http://127.0.0.1:5173.
+	// 3c. Auto-detect mode with Vite Port 5173 conflict AND server's own "Hint:" line -> STILL appends Mimir's --url hint!
 	ds_a, det_a, err_a := dev_server_start(
 		Dev_Server_Options{
 			url                = "auto",
-			start_command      = {py, "-u", "-c", "import sys; sys.stderr.write('Error: Port 5173 is already in use\\n'); sys.exit(1)"},
+			start_command      = {py, "-u", "-c", "import sys; sys.stderr.write('Hint: check vite.config.ts\\nError: Port 5173 is already in use\\n'); sys.exit(1)"},
 			startup_timeout_ms = 3000,
 			poll_interval_ms   = 25,
 		},
@@ -1653,7 +1706,7 @@ test_dev_server_port_conflict_detection_and_hint :: proc(t: ^testing.T) {
 	defer delete(det_a, alloc)
 	testing.expect(t, ds_a == nil)
 	testing.expect_value(t, err_a, Proc_Error.Premature_Exit)
-	testing.expectf(t, strings.contains(det_a, "--url http://127.0.0.1:5173"), "expected extracted port hint in detail %q", det_a)
+	testing.expectf(t, strings.contains(det_a, "--url http://127.0.0.1:5173"), "expected extracted port hint even when stderr contains Hint:, got %q", det_a)
 
 	// 3d. Unrelated crash on an unused port -> MUST NOT emit false --url / hint:.
 	unused_port, uperr := reserve_ephemeral_loopback_port()

@@ -456,13 +456,21 @@ prompt_text = "typed-reply"
 action = "media"
 color_scheme = "dark"
 reduced_motion = "reduce"
+
+[[steps]]
+action = "drag"
+selector = "canvas"
+dx = 120
+dy = -40
+button = "right"
+steps = 12
 `
 
 	sc1, msg1, err1 := runner.parse_scenario_toml(src_toml, alloc)
 	defer runner.scenario_destroy(&sc1)
 	defer delete(msg1, alloc)
 	testing.expectf(t, err1 == .None, "source TOML parse failed: %s", msg1)
-	testing.expect_value(t, len(sc1.steps), 11)
+	testing.expect_value(t, len(sc1.steps), 12)
 
 	recs, _ := make([]Recorded_Step, len(sc1.steps), alloc)
 	for &st, i in sc1.steps {
@@ -498,12 +506,22 @@ reduced_motion = "reduce"
 	defer runner.scenario_destroy(&sc2)
 	defer delete(msg2, alloc)
 	testing.expectf(t, err2 == .None, "exported repro TOML failed to round-trip: %s\n%s", msg2, exported)
-	testing.expect_value(t, len(sc2.steps), 11)
+	testing.expect_value(t, len(sc2.steps), 12)
 	testing.expect_value(t, len(sc2.ignore_network_urls), 1)
 	if len(sc2.ignore_network_urls) == 1 {
 		testing.expect_value(t, sc2.ignore_network_urls[0], "*/api/flaky")
 	}
 	testing.expect_value(t, sc2.steps[5].url, "*/api/flaky")
+	if len(sc2.steps) == 12 {
+		dr := sc2.steps[11]
+		testing.expect_value(t, dr.kind, runner.Step_Kind.Drag)
+		testing.expect_value(t, dr.selector, "canvas")
+		testing.expect_value(t, dr.dx, f64(120))
+		testing.expect_value(t, dr.dy, f64(-40))
+		testing.expect_value(t, dr.button, "right")
+		testing.expect(t, dr.has_drag_steps)
+		testing.expect_value(t, dr.drag_steps, 12)
+	}
 
 	// Cross-origin URLs MUST NOT be normalized; query strings on same-origin URLs MUST be preserved.
 	{

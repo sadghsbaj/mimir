@@ -2149,3 +2149,162 @@ test_drag_by_offset_validation_unit :: proc(t: ^testing.T) {
 	testing.expect_value(t, drag_by_offset(&s, "canvas", 50, 0, 0, Drag_Options{steps = MAX_DRAG_STEPS + 1}), Driver_Error.Invalid_Argument)
 	testing.expect_value(t, drag_and_drop(&s, "#a", "#b", 0, Drag_Options{steps = -1}), Driver_Error.Invalid_Argument)
 }
+
+@(private = "file")
+REL_DRAG_HTML :: `<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>
+body { margin: 20px; }
+#c3d { width: 500px; height: 320px; border: 1px solid #333; display: block; }
+</style></head>
+<body>
+<canvas id="c3d" width="500" height="320"></canvas>
+<script>
+window.__drags = [];
+let cur = null;
+const el = document.getElementById("c3d");
+el.addEventListener("contextmenu", e => e.preventDefault());
+el.addEventListener("pointerdown", e => {
+  el.setPointerCapture(e.pointerId);
+  cur = { button: e.button, downButtons: e.buttons, sx: e.clientX, sy: e.clientY, lx: e.clientX, ly: e.clientY, moves: 0, moveButtons: 0, tdx: 0, tdy: 0, up: false, upButtons: -1 };
+});
+el.addEventListener("pointermove", e => {
+  if (!cur) return;
+  cur.moves += 1;
+  cur.moveButtons = e.buttons;
+  cur.tdx += e.clientX - cur.lx;
+  cur.tdy += e.clientY - cur.ly;
+  cur.lx = e.clientX;
+  cur.ly = e.clientY;
+});
+el.addEventListener("pointerup", e => {
+  if (!cur) return;
+  cur.up = true;
+  cur.upButtons = e.buttons;
+  cur.edx = e.clientX - cur.sx;
+  cur.edy = e.clientY - cur.sy;
+  window.__drags.push(cur);
+  cur = null;
+});
+</script>
+</body>
+</html>`
+
+@(private = "file")
+Rel_Drag_Server :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+rel_drag_http_proc :: proc(th: ^thread.Thread) {
+	srv := (^Rel_Drag_Server)(th.data)
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, err := net.accept_tcp(srv.listener)
+		if err != nil {
+			break
+		}
+		_ = net.set_option(sock, .Receive_Timeout, 150 * time.Millisecond)
+		_ = net.set_option(sock, .Send_Timeout, 1 * time.Second)
+		buf: [512]u8
+		_, _ = net.recv_tcp(sock, buf[:])
+		hdr := fmt.aprintf(
+			"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+			len(REL_DRAG_HTML),
+			allocator = context.allocator,
+		)
+		_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+		_, _ = net.send_tcp(sock, transmute([]u8)string(REL_DRAG_HTML))
+		delete(hdr, context.allocator)
+		net.close(sock)
+	}
+}
+
+@(test)
+test_live_chrome_drag_by_offset :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		log.info("Skipping live Chrome drag_by_offset test: no local Chrome/Chromium detected")
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	if lerr != nil {
+		return
+	}
+	ep, _ := net.bound_endpoint(listener)
+
+	srv := Rel_Drag_Server{listener = listener, port = ep.port}
+	th := thread.create(rel_drag_http_proc)
+	th.data = &srv
+	thread.start(th)
+	defer {
+		sync.atomic_store_explicit(&srv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(th)
+		thread.destroy(th)
+	}
+
+	br, detail, berr := browser_launch(
+		bproc.Chrome_Options{
+			browser_path       = disc.path,
+			sandbox            = .Auto,
+			startup_timeout_ms = 15_000,
+		},
+		alloc,
+	)
+	delete(detail, alloc)
+	testing.expect_value(t, berr, Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	defer browser_close(br)
+
+	sess, serr := session_create(
+		br.cdp,
+		Session_Options{
+			viewport_width     = 900,
+			viewport_height    = 600,
+			default_timeout_ms = 10_000,
+		},
+		alloc,
+	)
+	testing.expect_value(t, serr, Driver_Error.None)
+	if serr != .None {
+		return
+	}
+	defer session_close(sess)
+
+	url := fmt.aprintf("http://127.0.0.1:%d/", srv.port, allocator = alloc)
+	defer delete(url, alloc)
+	testing.expect_value(t, goto(sess, url, .Load), Driver_Error.None)
+
+	// 1. Left-button relative drag (dx=120, dy=-40, steps=10).
+	testing.expect_value(t, drag_by_offset(sess, "#c3d", 120, -40, 5000, Drag_Options{button = .Left, steps = 10}), Driver_Error.None)
+	s0, e0 := eval_string(sess, `(() => { const d = window.__drags[0]; return String(!!d && d.button === 0 && d.downButtons === 1 && d.moveButtons === 1 && d.moves === 10 && Math.round(d.tdx) === 120 && Math.round(d.tdy) === -40 && Math.round(d.edx) === 120 && Math.round(d.edy) === -40 && d.up === true && d.upButtons === 0); })()`, alloc)
+	defer delete(s0, alloc)
+	testing.expect_value(t, e0, Driver_Error.None)
+	testing.expect_value(t, s0, "true")
+
+	// 2. Right-button relative drag (dx=-80, dy=50, steps=8).
+	testing.expect_value(t, drag_by_offset(sess, "#c3d", -80, 50, 5000, Drag_Options{button = .Right, steps = 8}), Driver_Error.None)
+	s1, e1 := eval_string(sess, `(() => { const d = window.__drags[1]; return String(!!d && d.button === 2 && d.downButtons === 2 && d.moveButtons === 2 && d.moves === 8 && Math.round(d.tdx) === -80 && Math.round(d.tdy) === 50 && d.up === true && d.upButtons === 0); })()`, alloc)
+	defer delete(s1, alloc)
+	testing.expect_value(t, e1, Driver_Error.None)
+	testing.expect_value(t, s1, "true")
+
+	// 3. Middle-button single-axis drag (dx=0, dy=60, steps=6).
+	testing.expect_value(t, drag_by_offset(sess, "#c3d", 0, 60, 5000, Drag_Options{button = .Middle, steps = 6}), Driver_Error.None)
+	s2, e2 := eval_string(sess, `(() => { const d = window.__drags[2]; return String(!!d && d.button === 1 && d.downButtons === 4 && d.moveButtons === 4 && d.moves === 6 && Math.round(d.tdx) === 0 && Math.round(d.tdy) === 60 && d.up === true && d.upButtons === 0); })()`, alloc)
+	defer delete(s2, alloc)
+	testing.expect_value(t, e2, Driver_Error.None)
+	testing.expect_value(t, s2, "true")
+}

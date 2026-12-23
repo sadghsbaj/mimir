@@ -583,6 +583,22 @@ parse_static_url_port :: proc(raw_url: string) -> int {
 	return 443
 }
 
+@(private = "file")
+PORT_CONFLICT_HINT_PREFIX :: "hint: port already in use;"
+
+@(private = "file")
+LISTENER_ALIVE_HINT_PREFIX :: "hint: a server is already responding at"
+
+@(private = "file", require_results)
+is_ascii_alnum :: proc "contextless" (b: u8) -> bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+@(private = "file", require_results)
+is_ascii_hex :: proc "contextless" (b: u8) -> bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
 @(private = "file", require_results)
 ascii_lower_byte :: proc "contextless" (b: u8) -> u8 {
 	if b >= 'A' && b <= 'Z' {
@@ -613,34 +629,152 @@ contains_ascii_ci :: proc "contextless" (haystack: string, needle_lower: string)
 }
 
 @(private = "file", require_results)
-extract_port_number_at :: proc "contextless" (s: string, start: int) -> (int, bool) {
-	i := start
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == ':') {
-		i += 1
+has_prefix_ascii_ci :: proc "contextless" (s: string, prefix_lower: string) -> bool {
+	if len(prefix_lower) > len(s) {
+		return false
 	}
-	d_start := i
+	for i := 0; i < len(prefix_lower); i += 1 {
+		if ascii_lower_byte(s[i]) != prefix_lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Parse a strict port number starting immediately at `start` (NO whitespace skipped),
+// enforcing a non-alphanumeric trailing boundary and rejecting decimals or `:digits` timestamps/line:col.
+@(private = "file", require_results)
+parse_port_digits_strict :: proc "contextless" (s: string, start: int) -> (int, bool) {
+	i := start
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
 		i += 1
 	}
-	if i == d_start || i - d_start > 5 {
+	if i == start || i - start > 5 {
 		return 0, false
 	}
-	// Reject timestamps like 12:34:56 (colon followed immediately by digit) or decimal fragments.
-	if i < len(s) && s[i] == '.' {
-		return 0, false
+	if i < len(s) {
+		next := s[i]
+		if is_ascii_alnum(next) || next == '.' {
+			return 0, false
+		}
+		if next == ':' && i + 1 < len(s) && s[i + 1] >= '0' && s[i + 1] <= '9' {
+			return 0, false
+		}
 	}
-	if i + 1 < len(s) && s[i] == ':' && s[i + 1] >= '0' && s[i + 1] <= '9' {
-		return 0, false
+	return parse_strict_port(s[start:i])
+}
+
+// Find the next word-bounded ASCII case-insensitive occurrence of "port" at index >= `from`.
+// Rejects substrings inside words like "import", "export", "report", "support", "viewport", "ports".
+@(private = "file", require_results)
+find_word_bounded_port :: proc "contextless" (line: string, from: int) -> int {
+	if from < 0 || from + 4 > len(line) {
+		return -1
 	}
-	return parse_strict_port(s[d_start:i])
+	for i := from; i + 4 <= len(line); i += 1 {
+		if ascii_lower_byte(line[i]) == 'p' &&
+		   ascii_lower_byte(line[i + 1]) == 'o' &&
+		   ascii_lower_byte(line[i + 2]) == 'r' &&
+		   ascii_lower_byte(line[i + 3]) == 't' {
+			left_ok := i == 0 || !is_ascii_alnum(line[i - 1])
+			right_ok := i + 4 == len(line) || !is_ascii_alnum(line[i + 4])
+			if left_ok && right_ok {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// Extract a port number immediately after a word-bounded "port" token, allowing optional ":"
+// and horizontal spaces/tabs (e.g. "Port 5173", "Port: 5173", "port:5173").
+@(private = "file", require_results)
+extract_port_after_word :: proc "contextless" (line: string, word_end: int) -> (int, bool) {
+	i := word_end
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i += 1
+	}
+	if i < len(line) && line[i] == ':' {
+		i += 1
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+			i += 1
+		}
+	}
+	return parse_port_digits_strict(line, i)
+}
+
+// Extract a port number preceded by an explicit bind-host prefix with NO whitespace after `:`:
+//   `[::1]:`, `::1:`, `[::]:`, `:::`, `127.0.0.1:`, `localhost:`, `0.0.0.0:`, `*:`.
+// Never matches non-host colons like `code: 98`, `[12:34]`, or `server.ts:120:5`.
+@(private = "file", require_results)
+extract_bind_host_port :: proc "contextless" (line: string) -> (port: int, is_ipv6_loopback: bool, ok: bool) {
+	for i := 0; i < len(line); i += 1 {
+		rest := line[i:]
+		// Bracketed IPv6 loopback `[::1]:<port>`
+		if has_prefix_ascii_ci(rest, "[::1]:") {
+			if p, pok := parse_port_digits_strict(line, i + 6); pok {
+				return p, true, true
+			}
+		}
+		// Bracketed IPv6 wildcard `[::]:<port>`
+		if has_prefix_ascii_ci(rest, "[::]:") {
+			if p, pok := parse_port_digits_strict(line, i + 5); pok {
+				return p, false, true
+			}
+		}
+		// Node-style IPv6 wildcard `:::<port>` (not preceded by `:`)
+		if has_prefix_ascii_ci(rest, ":::") && (i == 0 || line[i - 1] != ':') {
+			if p, pok := parse_port_digits_strict(line, i + 3); pok {
+				return p, false, true
+			}
+		}
+		// Unbracketed IPv6 loopback `::1:<port>` (not preceded by `:` or hex digit)
+		if has_prefix_ascii_ci(rest, "::1:") && (i == 0 || (line[i - 1] != ':' && !is_ascii_hex(line[i - 1]))) {
+			if p, pok := parse_port_digits_strict(line, i + 4); pok {
+				return p, true, true
+			}
+		}
+		// IPv4 loopback `127.0.0.1:<port>`
+		if has_prefix_ascii_ci(rest, "127.0.0.1:") && (i == 0 || (!is_ascii_alnum(line[i - 1]) && line[i - 1] != '.')) {
+			if p, pok := parse_port_digits_strict(line, i + 10); pok {
+				return p, false, true
+			}
+		}
+		// `localhost:<port>`
+		if has_prefix_ascii_ci(rest, "localhost:") && (i == 0 || (!is_ascii_alnum(line[i - 1]) && line[i - 1] != '.' && line[i - 1] != '-')) {
+			if p, pok := parse_port_digits_strict(line, i + 10); pok {
+				return p, false, true
+			}
+		}
+		// IPv4 wildcard `0.0.0.0:<port>`
+		if has_prefix_ascii_ci(rest, "0.0.0.0:") && (i == 0 || (!is_ascii_alnum(line[i - 1]) && line[i - 1] != '.')) {
+			if p, pok := parse_port_digits_strict(line, i + 8); pok {
+				return p, false, true
+			}
+		}
+		// Wildcard `*:<port>` (bounded on the left by start/whitespace/delimiter)
+		if has_prefix_ascii_ci(rest, "*:") {
+			left_ok := i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t' || line[i - 1] == '\'' || line[i - 1] == '"' || line[i - 1] == '(' || line[i - 1] == '['
+			if left_ok {
+				if p, pok := parse_port_digits_strict(line, i + 2); pok {
+					return p, false, true
+				}
+			}
+		}
+	}
+	return 0, false, false
 }
 
 // Detect port-conflict errors (Vite `--strictPort`, Node `EADDRINUSE`, Python/Go/Rust/Bun/Deno
-// "address already in use", etc.) in captured dev-server output, optionally extracting the port.
+// "address already in use", etc.) in captured dev-server output, optionally extracting the port
+// and whether an IPv6 loopback host (`[::1]` / `::1`) was explicitly reported.
 @(require_results)
-detect_port_in_use_in_output :: proc(raw_output: string, allocator: mem.Allocator) -> (conflict: bool, port: int) {
+detect_port_in_use_in_output :: proc(
+	raw_output: string,
+	allocator: mem.Allocator,
+) -> (conflict: bool, port: int, is_ipv6_loopback: bool) {
 	if len(raw_output) == 0 {
-		return false, 0
+		return false, 0, false
 	}
 	clean, owned := strip_ansi_csi(raw_output, allocator)
 	defer if owned {
@@ -658,47 +792,51 @@ detect_port_in_use_in_output :: proc(raw_output: string, allocator: mem.Allocato
 		   contains_ascii_ci(line, "addrinuse") >= 0 ||
 		   contains_ascii_ci(line, "address already in use") >= 0 {
 			line_conflict = true
-		} else if p_idx := contains_ascii_ci(line, "port "); p_idx >= 0 {
-			after := line[p_idx + 5:]
-			if contains_ascii_ci(after, "already in use") >= 0 ||
-			   contains_ascii_ci(after, "is in use") >= 0 ||
-			   contains_ascii_ci(after, "in use") >= 0 {
-				line_conflict = true
+		} else {
+			for search := 0; search < len(line); {
+				p_idx := find_word_bounded_port(line, search)
+				if p_idx < 0 {
+					break
+				}
+				after := line[p_idx + 4:]
+				if contains_ascii_ci(after, "already in use") >= 0 ||
+				   contains_ascii_ci(after, "is in use") >= 0 ||
+				   contains_ascii_ci(after, "in use?") >= 0 ||
+				   contains_ascii_ci(after, "in use,") >= 0 {
+					line_conflict = true
+					break
+				}
+				search = p_idx + 4
 			}
-		} else if contains_ascii_ci(line, "port is already in use") >= 0 ||
-		          contains_ascii_ci(line, "port already in use") >= 0 {
-			line_conflict = true
 		}
 
 		if line_conflict {
 			conflict = true
-			// 1. Prefer explicit "port <N>" on the matching line.
-			if p_idx := contains_ascii_ci(line, "port "); p_idx >= 0 {
-				if p, pok := extract_port_number_at(line, p_idx + 5); pok {
-					return true, p
-				}
+			// 1. Prefer explicit bind-host:port (captures `[::1]:5173` IPv6 loopback accurately).
+			if bp, bp_v6, bok := extract_bind_host_port(line); bok {
+				return true, bp, bp_v6
 			}
-			// 2. Otherwise look for host:port / :::port on the matching line.
-			for j := 0; j < len(line); j += 1 {
-				if line[j] == ':' {
-					// Skip time-like prefixes where the colon is preceded by a single/double digit + colon.
-					if j >= 3 && line[j - 3] == ':' && line[j - 2] >= '0' && line[j - 2] <= '9' && line[j - 1] >= '0' && line[j - 1] <= '9' {
-						continue
-					}
-					if p, pok := extract_port_number_at(line, j + 1); pok {
-						return true, p
-					}
+			// 2. Otherwise scan ALL word-bounded "port" tokens on the matching line ("Port 5173", "Port: 5173").
+			for search := 0; search < len(line); {
+				p_idx := find_word_bounded_port(line, search)
+				if p_idx < 0 {
+					break
 				}
+				if p, pok := extract_port_after_word(line, p_idx + 4); pok {
+					return true, p, false
+				}
+				search = p_idx + 4
 			}
 		}
 
 		line_start = next_start
 	}
-	return conflict, 0
+	return conflict, 0, false
 }
 
 // Fast loopback probe checking whether ANY HTTP server is currently responding on `base_url`
-// (accepts any parsed HTTP status > 0). Only called AFTER our spawned child has been stopped.
+// (accepts any parsed HTTP status > 0). Only called AFTER our spawned child has been stopped
+// (or pre-spawn when reuse_existing is false).
 @(private = "file", require_results)
 probe_existing_http_listener :: proc(
 	base_url: string,
@@ -731,7 +869,7 @@ format_port_conflict_hint :: proc(
 	is_port_template: bool,
 	allocator: mem.Allocator,
 ) -> string {
-	output_conflict, conflict_port := detect_port_in_use_in_output(output, allocator)
+	output_conflict, conflict_port, conflict_ipv6 := detect_port_in_use_in_output(output, allocator)
 	if !output_conflict && !listener_alive {
 		return ""
 	}
@@ -742,7 +880,11 @@ format_port_conflict_hint :: proc(
 	if len(trimmed) > 0 && trimmed != "auto" && !strings.contains(trimmed, "{port}") {
 		suggested_url = trimmed
 	} else if conflict_port > 0 {
-		suggested_url = fmt.aprintf("http://127.0.0.1:%d", conflict_port, allocator = allocator)
+		if conflict_ipv6 {
+			suggested_url = fmt.aprintf("http://[::1]:%d", conflict_port, allocator = allocator)
+		} else {
+			suggested_url = fmt.aprintf("http://127.0.0.1:%d", conflict_port, allocator = allocator)
+		}
 		suggested_owned = true
 	} else {
 		suggested_url = "<running-url>"
@@ -754,14 +896,16 @@ format_port_conflict_hint :: proc(
 	alt_clause := "ensure [test.e2e].start_command binds '{port}'" if is_port_template else "use '{port}' in [test.e2e].start_command for an isolated port"
 	if output_conflict {
 		return fmt.aprintf(
-			"hint: port already in use; pass --url %s to target the running server directly, or %s",
+			"%s pass --url %s to target the running server directly, or %s",
+			PORT_CONFLICT_HINT_PREFIX,
 			suggested_url,
 			alt_clause,
 			allocator = allocator,
 		)
 	}
 	return fmt.aprintf(
-		"hint: a server is already responding at %s; pass --url %s to target it directly, or %s",
+		"%s %s; pass --url %s to target it directly, or %s",
+		LISTENER_ALIVE_HINT_PREFIX,
 		suggested_url,
 		suggested_url,
 		alt_clause,
@@ -780,13 +924,15 @@ augment_dev_server_error_detail :: proc(
 	is_port_template: bool,
 	allocator: mem.Allocator,
 ) -> string {
-	if contains_ascii_ci(detail, "hint:") >= 0 {
+	// Deduplicate ONLY against Mimir's own emitted hint prefixes (never suppress when server stderr contains "Hint:").
+	if strings.contains(detail, PORT_CONFLICT_HINT_PREFIX) ||
+	   strings.contains(detail, LISTENER_ALIVE_HINT_PREFIX) {
 		return detail
 	}
-	output_conflict, _ := detect_port_in_use_in_output(detail, allocator)
+	output_conflict, _, _ := detect_port_in_use_in_output(detail, allocator)
 	listener_alive := false
 	if !output_conflict && is_static_unreused {
-		listener_alive = probe_existing_http_listener(static_url, ready_path, 250, allocator)
+		listener_alive = probe_existing_http_listener(static_url, ready_path, 500, allocator)
 	}
 	hint := format_port_conflict_hint(static_url, detail, listener_alive, is_port_template, allocator)
 	if len(hint) == 0 {
@@ -1043,7 +1189,7 @@ dev_server_start :: proc(
 		// if a server is already responding on `trimmed_url`. This prevents Phase-2 probe races
 		// against the pre-existing server and immediately surfaces an actionable `--url` hint.
 		if !opts.reuse_existing {
-			if probe_existing_http_listener(trimmed_url, opts.ready_path, 250, allocator) {
+			if probe_existing_http_listener(trimmed_url, opts.ready_path, 500, allocator) {
 				hint := format_port_conflict_hint(trimmed_url, "", true, false, allocator)
 				defer delete(hint, allocator)
 				detail := fmt.aprintf(

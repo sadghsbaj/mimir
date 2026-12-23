@@ -4380,10 +4380,11 @@ _build_shorthand_step_json :: proc(
 			       strings.has_prefix(tok, "dy=") ||
 			       strings.has_prefix(tok, "button=") ||
 			       strings.has_prefix(tok, "steps=") ||
-			       tok == "--dx" || tok == "--dy" || tok == "--button" ||
+			       tok == "--dx" || tok == "--dy" || tok == "--button" || tok == "--steps" ||
 			       strings.has_prefix(tok, "--dx=") ||
 			       strings.has_prefix(tok, "--dy=") ||
-			       strings.has_prefix(tok, "--button=")
+			       strings.has_prefix(tok, "--button=") ||
+			       strings.has_prefix(tok, "--steps=")
 		}
 
 		drag_target := ""
@@ -4409,6 +4410,9 @@ _build_shorthand_step_json :: proc(
 				return "", fmt.aprintf("error: usage: mimir browser run drag <src_selector> (<dst_selector> | <dx> <dy> | dx=<px> [dy=<px>]) [button=left|right|middle] [steps=<N>]", allocator = allocator), false
 			}
 		} else if !is_drag_kv_or_flag(rest[1]) {
+			if _, is_num := parse_finite_f64(rest[1]); is_num {
+				return "", fmt.aprintf("error: drag received single numeric offset %q without dy; use 'drag <sel> <dx> <dy>' or 'drag <sel> dx=%s'", rest[1], rest[1], allocator = allocator), false
+			}
 			drag_target = rest[1]
 			opt_start = 2
 		}
@@ -4416,6 +4420,9 @@ _build_shorthand_step_json :: proc(
 		for j := opt_start; j < len(rest); j += 1 {
 			tok := rest[j]
 			if strings.has_prefix(tok, "dx=") || strings.has_prefix(tok, "--dx=") {
+				if has_dx {
+					return "", fmt.aprintf("error: duplicate drag 'dx' argument", allocator = allocator), false
+				}
 				raw := tok[3:] if strings.has_prefix(tok, "dx=") else tok[5:]
 				v, vok := parse_finite_f64(raw)
 				if !vok {
@@ -4424,6 +4431,9 @@ _build_shorthand_step_json :: proc(
 				drag_dx = v
 				has_dx = true
 			} else if tok == "--dx" {
+				if has_dx {
+					return "", fmt.aprintf("error: duplicate drag 'dx' argument", allocator = allocator), false
+				}
 				if j + 1 >= len(rest) {
 					return "", fmt.aprintf("error: '--dx' requires a numeric pixel offset", allocator = allocator), false
 				}
@@ -4435,6 +4445,9 @@ _build_shorthand_step_json :: proc(
 				drag_dx = v
 				has_dx = true
 			} else if strings.has_prefix(tok, "dy=") || strings.has_prefix(tok, "--dy=") {
+				if has_dy {
+					return "", fmt.aprintf("error: duplicate drag 'dy' argument", allocator = allocator), false
+				}
 				raw := tok[3:] if strings.has_prefix(tok, "dy=") else tok[5:]
 				v, vok := parse_finite_f64(raw)
 				if !vok {
@@ -4443,6 +4456,9 @@ _build_shorthand_step_json :: proc(
 				drag_dy = v
 				has_dy = true
 			} else if tok == "--dy" {
+				if has_dy {
+					return "", fmt.aprintf("error: duplicate drag 'dy' argument", allocator = allocator), false
+				}
 				if j + 1 >= len(rest) {
 					return "", fmt.aprintf("error: '--dy' requires a numeric pixel offset", allocator = allocator), false
 				}
@@ -4454,17 +4470,41 @@ _build_shorthand_step_json :: proc(
 				drag_dy = v
 				has_dy = true
 			} else if strings.has_prefix(tok, "button=") || strings.has_prefix(tok, "--button=") {
+				if len(drag_button) > 0 {
+					return "", fmt.aprintf("error: duplicate drag 'button' argument", allocator = allocator), false
+				}
 				drag_button = tok[7:] if strings.has_prefix(tok, "button=") else tok[9:]
 			} else if tok == "--button" {
+				if len(drag_button) > 0 {
+					return "", fmt.aprintf("error: duplicate drag 'button' argument", allocator = allocator), false
+				}
 				if j + 1 >= len(rest) {
 					return "", fmt.aprintf("error: '--button' requires left|right|middle", allocator = allocator), false
 				}
 				j += 1
 				drag_button = rest[j]
-			} else if strings.has_prefix(tok, "steps=") {
-				iv, iok := strconv.parse_int(tok[6:], 10)
+			} else if strings.has_prefix(tok, "steps=") || strings.has_prefix(tok, "--steps=") {
+				if has_steps {
+					return "", fmt.aprintf("error: duplicate drag 'steps' argument", allocator = allocator), false
+				}
+				raw := tok[6:] if strings.has_prefix(tok, "steps=") else tok[8:]
+				iv, iok := strconv.parse_int(raw, 10)
 				if !iok || iv <= 0 || iv > driver.MAX_DRAG_STEPS {
-					return "", fmt.aprintf("error: invalid drag steps %q (expected 1..200)", tok[6:], allocator = allocator), false
+					return "", fmt.aprintf("error: invalid drag steps %q (expected 1..200)", raw, allocator = allocator), false
+				}
+				drag_steps = iv
+				has_steps = true
+			} else if tok == "--steps" {
+				if has_steps {
+					return "", fmt.aprintf("error: duplicate drag 'steps' argument", allocator = allocator), false
+				}
+				if j + 1 >= len(rest) {
+					return "", fmt.aprintf("error: '--steps' requires an integer in 1..200", allocator = allocator), false
+				}
+				j += 1
+				iv, iok := strconv.parse_int(rest[j], 10)
+				if !iok || iv <= 0 || iv > driver.MAX_DRAG_STEPS {
+					return "", fmt.aprintf("error: invalid drag steps %q (expected 1..200)", rest[j], allocator = allocator), false
 				}
 				drag_steps = iv
 				has_steps = true

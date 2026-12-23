@@ -58,6 +58,7 @@ _write_test_chaos_help :: proc(io_ctx: Run_IO) -> Exit_Code {
 		"usage: mimir test chaos [url] [flags]\n" +
 		"Run coverage-guided autonomous UI chaos exploration (or --replay a saved repro) via native Chrome-CDP.\n" +
 		"flags:\n" +
+		"  --url <url>                  Target URL (alias for positional [url])\n" +
 		"  --seed <u64|0x...>           Deterministic PRNG seed (default: random, always reported)\n" +
 		"  --steps <N>                  Maximum exploration steps (default: 40)\n" +
 		"  --time <dur>                 Exploration time budget, e.g. 30s, 1m, 5000ms (default: 30s)\n" +
@@ -411,6 +412,19 @@ _cmd_test_chaos :: proc(
 				}
 				has_no_sandbox = true
 				cli_no_sandbox = ns
+				continue
+			}
+			if val, matched, ok := _parse_flag_value(args, &i, "--url"); matched {
+				if !ok {
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--url' requires a non-empty URL", allocator)
+					return .Usage_Or_Config
+				}
+				if has_url {
+					_emit_chaos_cli_error(io_ctx, json_mode, driver.DIAG_X_INVALID_ARGUMENT, "error: '--url' cannot be combined with an already-specified target URL", allocator)
+					return .Usage_Or_Config
+				}
+				cli_url = val
+				has_url = true
 				continue
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
