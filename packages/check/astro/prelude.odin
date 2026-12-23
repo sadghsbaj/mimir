@@ -1707,13 +1707,14 @@ workspace_uses_astro :: proc(
 		}
 	}
 
-	// 4. Fallback: top-level `*.astro` file in `project_root` or any `*.astro` under `<project_root>/src`.
+	// 4. Fallback: top-level `*.astro` file in `project_root` or any `*.astro` under `<project_root>/src/pages`
+	//    (Astro's canonical pages directory; avoids walking giant non-Astro `src/` trees).
 	if _dir_has_top_level_astro_file(project_root, allocator) {
 		return true
 	}
-	if src_dir, j_err := os.join_path({project_root, "src"}, allocator); j_err == .None {
-		defer delete(src_dir, allocator)
-		if os.is_directory(src_dir) && _dir_contains_astro_file(src_dir, allocator, 0) {
+	if pages_dir, j_err := os.join_path({project_root, "src", "pages"}, allocator); j_err == .None {
+		defer delete(pages_dir, allocator)
+		if os.is_directory(pages_dir) && _dir_contains_astro_file(pages_dir, allocator, 0) {
 			return true
 		}
 	}
