@@ -361,7 +361,8 @@ interface IteratorReturnResult<TReturn> {
 type IteratorResult<T, TReturn = any> = IteratorYieldResult<T> | IteratorReturnResult<TReturn>;
 
 interface Iterator<T, TReturn = any, TNext = any> {
-	next(...args: [] | [TNext]): IteratorResult<T, TReturn>;
+	next(): IteratorResult<T, TReturn>;
+	next(value: TNext): IteratorResult<T, TReturn>;
 	return?(value?: TReturn): IteratorResult<T, TReturn>;
 	throw?(e?: any): IteratorResult<T, TReturn>;
 }
@@ -375,14 +376,16 @@ interface IterableIterator<T> extends Iterator<T> {
 }
 
 interface Generator<T = unknown, TReturn = any, TNext = any> extends Iterator<T, TReturn, TNext> {
-	next(...[value]: [] | [TNext]): IteratorResult<T, TReturn>;
+	next(): IteratorResult<T, TReturn>;
+	next(value: TNext): IteratorResult<T, TReturn>;
 	return(value: TReturn): IteratorResult<T, TReturn>;
 	throw(e: any): IteratorResult<T, TReturn>;
 	[Symbol.iterator](): Generator<T, TReturn, TNext>;
 }
 
 interface AsyncIterator<T, TReturn = any, TNext = any> {
-	next(...args: [] | [TNext]): Promise<IteratorResult<T, TReturn>>;
+	next(): Promise<IteratorResult<T, TReturn>>;
+	next(value: TNext): Promise<IteratorResult<T, TReturn>>;
 	return?(value?: TReturn | PromiseLike<TReturn>): Promise<IteratorResult<T, TReturn>>;
 	throw?(e?: any): Promise<IteratorResult<T, TReturn>>;
 }
@@ -396,7 +399,8 @@ interface AsyncIterableIterator<T> extends AsyncIterator<T> {
 }
 
 interface AsyncGenerator<T = unknown, TReturn = any, TNext = any> extends AsyncIterator<T, TReturn, TNext> {
-	next(...[value]: [] | [TNext]): Promise<IteratorResult<T, TReturn>>;
+	next(): Promise<IteratorResult<T, TReturn>>;
+	next(value: TNext): Promise<IteratorResult<T, TReturn>>;
 	return(value: TReturn | PromiseLike<TReturn>): Promise<IteratorResult<T, TReturn>>;
 	throw(e: any): Promise<IteratorResult<T, TReturn>>;
 	[Symbol.asyncIterator](): AsyncGenerator<T, TReturn, TNext>;
@@ -898,8 +902,272 @@ declare var CustomEvent: {
 	new <T>(type: string, eventInitDict?: CustomEventInit<T>): CustomEvent<T>;
 };
 
+interface UIEvent extends Event {
+	readonly detail: number;
+	readonly view: Window | null;
+}
+declare var UIEvent: {
+	prototype: UIEvent;
+	new (type: string, eventInitDict?: EventInit): UIEvent;
+};
+
+interface MouseEvent extends UIEvent {
+	readonly altKey: boolean;
+	readonly button: number;
+	readonly buttons: number;
+	readonly clientX: number;
+	readonly clientY: number;
+	readonly ctrlKey: boolean;
+	readonly metaKey: boolean;
+	readonly movementX: number;
+	readonly movementY: number;
+	readonly offsetX: number;
+	readonly offsetY: number;
+	readonly pageX: number;
+	readonly pageY: number;
+	readonly relatedTarget: EventTarget | null;
+	readonly screenX: number;
+	readonly screenY: number;
+	readonly shiftKey: boolean;
+	readonly x: number;
+	readonly y: number;
+	getModifierState(keyArg: string): boolean;
+}
+declare var MouseEvent: {
+	prototype: MouseEvent;
+	new (type: string, eventInitDict?: EventInit): MouseEvent;
+};
+
+interface PointerEvent extends MouseEvent {
+	readonly height: number;
+	readonly isPrimary: boolean;
+	readonly pointerId: number;
+	readonly pointerType: string;
+	readonly pressure: number;
+	readonly tiltX: number;
+	readonly tiltY: number;
+	readonly width: number;
+}
+declare var PointerEvent: {
+	prototype: PointerEvent;
+	new (type: string, eventInitDict?: EventInit): PointerEvent;
+};
+
+interface WheelEvent extends MouseEvent {
+	readonly deltaMode: number;
+	readonly deltaX: number;
+	readonly deltaY: number;
+	readonly deltaZ: number;
+}
+declare var WheelEvent: {
+	prototype: WheelEvent;
+	new (type: string, eventInitDict?: EventInit): WheelEvent;
+};
+
+interface DragEvent extends MouseEvent {
+	readonly dataTransfer: any;
+}
+declare var DragEvent: {
+	prototype: DragEvent;
+	new (type: string, eventInitDict?: EventInit): DragEvent;
+};
+
+interface KeyboardEvent extends UIEvent {
+	readonly altKey: boolean;
+	readonly code: string;
+	readonly ctrlKey: boolean;
+	readonly isComposing: boolean;
+	readonly key: string;
+	readonly location: number;
+	readonly metaKey: boolean;
+	readonly repeat: boolean;
+	readonly shiftKey: boolean;
+	getModifierState(keyArg: string): boolean;
+}
+declare var KeyboardEvent: {
+	prototype: KeyboardEvent;
+	new (type: string, eventInitDict?: EventInit): KeyboardEvent;
+};
+
+interface FocusEvent extends UIEvent {
+	readonly relatedTarget: EventTarget | null;
+}
+declare var FocusEvent: {
+	prototype: FocusEvent;
+	new (type: string, eventInitDict?: EventInit): FocusEvent;
+};
+
+interface InputEvent extends UIEvent {
+	readonly data: string | null;
+	readonly inputType: string;
+	readonly isComposing: boolean;
+}
+declare var InputEvent: {
+	prototype: InputEvent;
+	new (type: string, eventInitDict?: EventInit): InputEvent;
+};
+
+interface TouchEvent extends UIEvent {
+	readonly altKey: boolean;
+	readonly ctrlKey: boolean;
+	readonly metaKey: boolean;
+	readonly shiftKey: boolean;
+}
+declare var TouchEvent: {
+	prototype: TouchEvent;
+	new (type: string, eventInitDict?: EventInit): TouchEvent;
+};
+
+interface ClipboardEvent extends Event {
+	readonly clipboardData: any;
+}
+declare var ClipboardEvent: {
+	prototype: ClipboardEvent;
+	new (type: string, eventInitDict?: EventInit): ClipboardEvent;
+};
+
+interface SubmitEvent extends Event {
+	readonly submitter: HTMLElement | null;
+}
+declare var SubmitEvent: {
+	prototype: SubmitEvent;
+	new (type: string, eventInitDict?: EventInit): SubmitEvent;
+};
+
+interface ErrorEvent extends Event {
+	readonly colno: number;
+	readonly error: any;
+	readonly filename: string;
+	readonly lineno: number;
+	readonly message: string;
+}
+declare var ErrorEvent: {
+	prototype: ErrorEvent;
+	new (type: string, eventInitDict?: EventInit): ErrorEvent;
+};
+
+interface MessageEvent<T = any> extends Event {
+	readonly data: T;
+	readonly lastEventId: string;
+	readonly origin: string;
+}
+declare var MessageEvent: {
+	prototype: MessageEvent;
+	new <T>(type: string, eventInitDict?: EventInit): MessageEvent<T>;
+};
+
+interface HashChangeEvent extends Event {
+	readonly newURL: string;
+	readonly oldURL: string;
+}
+interface PopStateEvent extends Event {
+	readonly state: any;
+}
+interface StorageEvent extends Event {
+	readonly key: string | null;
+	readonly newValue: string | null;
+	readonly oldValue: string | null;
+	readonly storageArea: Storage | null;
+	readonly url: string;
+}
+interface TransitionEvent extends Event {
+	readonly elapsedTime: number;
+	readonly propertyName: string;
+	readonly pseudoElement: string;
+}
+interface AnimationEvent extends Event {
+	readonly animationName: string;
+	readonly elapsedTime: number;
+	readonly pseudoElement: string;
+}
+
+interface GlobalEventHandlersEventMap {
+	"abort": UIEvent;
+	"animationend": AnimationEvent;
+	"animationiteration": AnimationEvent;
+	"animationstart": AnimationEvent;
+	"auxclick": MouseEvent;
+	"beforeinput": InputEvent;
+	"blur": FocusEvent;
+	"change": Event;
+	"click": MouseEvent;
+	"contextmenu": MouseEvent;
+	"copy": ClipboardEvent;
+	"cut": ClipboardEvent;
+	"dblclick": MouseEvent;
+	"drag": DragEvent;
+	"dragend": DragEvent;
+	"dragenter": DragEvent;
+	"dragleave": DragEvent;
+	"dragover": DragEvent;
+	"dragstart": DragEvent;
+	"drop": DragEvent;
+	"error": ErrorEvent;
+	"focus": FocusEvent;
+	"focusin": FocusEvent;
+	"focusout": FocusEvent;
+	"input": Event;
+	"keydown": KeyboardEvent;
+	"keypress": KeyboardEvent;
+	"keyup": KeyboardEvent;
+	"load": Event;
+	"mousedown": MouseEvent;
+	"mouseenter": MouseEvent;
+	"mouseleave": MouseEvent;
+	"mousemove": MouseEvent;
+	"mouseout": MouseEvent;
+	"mouseover": MouseEvent;
+	"mouseup": MouseEvent;
+	"paste": ClipboardEvent;
+	"pointercancel": PointerEvent;
+	"pointerdown": PointerEvent;
+	"pointerenter": PointerEvent;
+	"pointerleave": PointerEvent;
+	"pointermove": PointerEvent;
+	"pointerout": PointerEvent;
+	"pointerover": PointerEvent;
+	"pointerup": PointerEvent;
+	"reset": Event;
+	"resize": UIEvent;
+	"scroll": Event;
+	"select": Event;
+	"submit": SubmitEvent;
+	"touchcancel": TouchEvent;
+	"touchend": TouchEvent;
+	"touchmove": TouchEvent;
+	"touchstart": TouchEvent;
+	"transitionend": TransitionEvent;
+	"transitionstart": TransitionEvent;
+	"wheel": WheelEvent;
+}
+
+interface ElementEventMap {
+	"fullscreenchange": Event;
+	"fullscreenerror": Event;
+}
+interface HTMLElementEventMap extends ElementEventMap, GlobalEventHandlersEventMap {}
+interface DocumentEventMap extends GlobalEventHandlersEventMap {
+	"DOMContentLoaded": Event;
+	"readystatechange": Event;
+	"visibilitychange": Event;
+}
+interface WindowEventMap extends GlobalEventHandlersEventMap {
+	"beforeunload": Event;
+	"hashchange": HashChangeEvent;
+	"message": MessageEvent;
+	"offline": Event;
+	"online": Event;
+	"popstate": PopStateEvent;
+	"storage": StorageEvent;
+	"unload": Event;
+}
+
 interface EventListener {
 	(evt: Event): void;
+}
+
+interface EventListenerObject {
+	handleEvent(object: Event): void;
 }
 
 interface EventListenerOptions {
@@ -913,9 +1181,9 @@ interface AddEventListenerOptions extends EventListenerOptions {
 }
 
 interface EventTarget {
-	addEventListener(type: string, callback: EventListener | null, options?: AddEventListenerOptions | boolean): void;
+	addEventListener(type: string, callback: EventListener | EventListenerObject | null, options?: AddEventListenerOptions | boolean): void;
 	dispatchEvent(event: Event): boolean;
-	removeEventListener(type: string, callback: EventListener | null, options?: EventListenerOptions | boolean): void;
+	removeEventListener(type: string, callback: EventListener | EventListenerObject | null, options?: EventListenerOptions | boolean): void;
 }
 declare var EventTarget: {
 	prototype: EventTarget;
@@ -1092,6 +1360,10 @@ interface Element extends Node {
 	querySelector<E extends Element = Element>(selectors: string): E | null;
 	querySelectorAll<K extends keyof HTMLElementTagNameMap>(selectors: K): NodeListOf<HTMLElementTagNameMap[K]>;
 	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
+	addEventListener<K extends keyof ElementEventMap>(type: K, listener: (this: Element, ev: ElementEventMap[K]) => any, options?: boolean | AddEventListenerOptions): void;
+	addEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | AddEventListenerOptions): void;
+	removeEventListener<K extends keyof ElementEventMap>(type: K, listener: (this: Element, ev: ElementEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
+	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
 }
 declare var Element: {
 	prototype: Element;
@@ -1110,6 +1382,10 @@ interface HTMLElement extends Element {
 	click(): void;
 	focus(): void;
 	blur(): void;
+	addEventListener<K extends keyof HTMLElementEventMap>(type: K, listener: (this: HTMLElement, ev: HTMLElementEventMap[K]) => any, options?: boolean | AddEventListenerOptions): void;
+	addEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | AddEventListenerOptions): void;
+	removeEventListener<K extends keyof HTMLElementEventMap>(type: K, listener: (this: HTMLElement, ev: HTMLElementEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
+	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
 }
 declare var HTMLElement: {
 	prototype: HTMLElement;
@@ -1604,6 +1880,10 @@ interface Document extends Node {
 	querySelector<E extends Element = Element>(selectors: string): E | null;
 	querySelectorAll<K extends keyof HTMLElementTagNameMap>(selectors: K): NodeListOf<HTMLElementTagNameMap[K]>;
 	querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
+	addEventListener<K extends keyof DocumentEventMap>(type: K, listener: (this: Document, ev: DocumentEventMap[K]) => any, options?: boolean | AddEventListenerOptions): void;
+	addEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | AddEventListenerOptions): void;
+	removeEventListener<K extends keyof DocumentEventMap>(type: K, listener: (this: Document, ev: DocumentEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
+	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
 }
 declare var Document: {
 	prototype: Document;
@@ -1638,6 +1918,10 @@ interface Window extends EventTarget {
 	requestAnimationFrame: typeof requestAnimationFrame;
 	cancelAnimationFrame: typeof cancelAnimationFrame;
 	matchMedia: typeof matchMedia;
+	addEventListener<K extends keyof WindowEventMap>(type: K, listener: (this: Window, ev: WindowEventMap[K]) => any, options?: boolean | AddEventListenerOptions): void;
+	addEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | AddEventListenerOptions): void;
+	removeEventListener<K extends keyof WindowEventMap>(type: K, listener: (this: Window, ev: WindowEventMap[K]) => any, options?: boolean | EventListenerOptions): void;
+	removeEventListener(type: string, listener: EventListener | EventListenerObject, options?: boolean | EventListenerOptions): void;
 }
 declare var Window: {
 	prototype: Window;

@@ -3,6 +3,7 @@ package libs
 import "core:log"
 import "core:mem"
 import "core:os"
+import "core:strings"
 import "core:testing"
 import "mimir:diag"
 import tsconfig "mimir_check:tsconfig"
@@ -547,4 +548,29 @@ test_lib_path_traversal_rejected :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(set.units), 1)
 	testing.expect_value(t, vfs.read_count, 1)
 	testing.expect_value(t, len(set.units[0].referenced_libs), 0)
+}
+
+@(test)
+test_builtin_prelude_dom_event_maps_and_generator_next :: proc(t: ^testing.T) {
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, {}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	u, ok := cache_load_prelude(&cache, &bag)
+	testing.expect(t, ok && u != nil && !u.has_errors)
+	testing.expect_value(t, len(bag.items), 0)
+
+	// Verify DOM event maps & specialized event interfaces are present in the prelude source.
+	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "interface HTMLElementEventMap"))
+	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "interface DocumentEventMap"))
+	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "interface WindowEventMap"))
+	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "interface KeyboardEvent"))
+	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "interface MouseEvent"))
+	testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, "next(value: TNext)"))
+	// Confirm key interfaces parsed cleanly into the program AST.
+	testing.expect(t, u.program != nil && len(u.program.body) > 100)
 }
