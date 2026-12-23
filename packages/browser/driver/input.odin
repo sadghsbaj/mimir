@@ -2,6 +2,7 @@
 package browser_driver
 
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
@@ -485,18 +486,109 @@ hover :: proc(s: ^Session, locator_str: string, timeout_ms: int = 0) -> Driver_E
 	return dispatch_mouse(s, "mouseMoved", tgt.x, tgt.y)
 }
 
+DEFAULT_DRAG_STEPS     :: 8
+DEFAULT_REL_DRAG_STEPS :: 10
+MAX_DRAG_STEPS         :: 200
+MAX_DRAG_OFFSET_PX     :: 100_000.0
+
+Drag_Button :: enum u8 {
+	Left   = 0,
+	Right  = 1,
+	Middle = 2,
+}
+
+Drag_Options :: struct {
+	button: Drag_Button,
+	steps:  int, // 0 => default (8 for element drag_and_drop, 10 for relative drag_by_offset)
+}
+
+@(require_results)
+parse_drag_button :: proc "contextless" (s: string) -> (Drag_Button, bool) {
+	switch s {
+	case "", "left":
+		return .Left, true
+	case "right":
+		return .Right, true
+	case "middle":
+		return .Middle, true
+	}
+	return .Left, false
+}
+
+@(private = "file", require_results)
+drag_button_cdp :: proc "contextless" (b: Drag_Button) -> (name: string, mask: i64) {
+	switch b {
+	case .Left:
+		return "left", 1
+	case .Right:
+		return "right", 2
+	case .Middle:
+		return "middle", 4
+	}
+	return "left", 1
+}
+
+// Dispatch smooth real-CDP mouse drag from (sx, sy) to (ex, ey) with guaranteed mouseReleased cleanup.
+@(private = "file")
+dispatch_drag_motion :: proc(
+	s: ^Session,
+	sx, sy, ex, ey: f64,
+	button: Drag_Button,
+	steps: int,
+) -> Driver_Error {
+	btn_name, btn_mask := drag_button_cdp(button)
+	num_steps := steps
+	if num_steps < 1 {
+		num_steps = 1
+	} else if num_steps > MAX_DRAG_STEPS {
+		num_steps = MAX_DRAG_STEPS
+	}
+
+	if e := dispatch_mouse(s, "mouseMoved", sx, sy, "none", 0, 0, 0, 0); e != .None {
+		return e
+	}
+	mouse_down := false
+	last_x, last_y := sx, sy
+	defer if mouse_down {
+		_ = dispatch_mouse(s, "mouseReleased", last_x, last_y, btn_name, 1, 0, 0, 0)
+	}
+	if e := dispatch_mouse(s, "mousePressed", sx, sy, btn_name, 1, 0, 0, btn_mask); e != .None {
+		return e
+	}
+	mouse_down = true
+
+	for step_i in 1 ..= num_steps {
+		frac := f64(step_i) / f64(num_steps)
+		ix := sx + (ex - sx) * frac
+		iy := sy + (ey - sy) * frac
+		time.sleep(15 * time.Millisecond)
+		if e := dispatch_mouse(s, "mouseMoved", ix, iy, btn_name, 0, 0, 0, btn_mask); e != .None {
+			return e
+		}
+		last_x, last_y = ix, iy
+	}
+	time.sleep(15 * time.Millisecond)
+	mouse_down = false
+	return dispatch_mouse(s, "mouseReleased", ex, ey, btn_name, 1, 0, 0, 0)
+}
+
 // Smooth real-CDP Drag & Drop (supports both HTML5 DnD dragstart/dragover/drop AND pointer-event
-// drag libraries like dnd-kit / SortableJS via 8 interpolated mouseMoved steps with buttons=1!).
+// drag libraries like dnd-kit / SortableJS via interpolated mouseMoved steps with button mask!).
 drag_and_drop :: proc(
 	s: ^Session,
 	src_selector: string,
 	dst_selector: string,
 	timeout_ms: int = 0,
+	opts: Drag_Options = {},
 ) -> Driver_Error {
 	if s == nil || len(src_selector) == 0 || len(dst_selector) == 0 {
 		return .Invalid_Argument
 	}
 	clear_session_error(s)
+	if opts.steps < 0 || opts.steps > MAX_DRAG_STEPS {
+		set_session_error(s, "drag steps must be in 1..200")
+		return .Invalid_Argument
+	}
 
 	src_tgt, serr := wait_actionable(
 		s,
@@ -606,33 +698,61 @@ drag_and_drop :: proc(
 		}
 	}
 
-	if e := dispatch_mouse(s, "mouseMoved", sx, sy, "none", 0, 0, 0, 0); e != .None {
-		return e
-	}
-	mouse_down := false
-	last_x, last_y := sx, sy
-	defer if mouse_down {
-		_ = dispatch_mouse(s, "mouseReleased", last_x, last_y, "left", 1, 0, 0, 0)
-	}
-	if e := dispatch_mouse(s, "mousePressed", sx, sy, "left", 1, 0, 0, 1); e != .None {
-		return e
-	}
-	mouse_down = true
+	eff_steps := opts.steps if opts.steps > 0 else DEFAULT_DRAG_STEPS
+	return dispatch_drag_motion(s, sx, sy, dx, dy, opts.button, eff_steps)
+}
 
-	DRAG_STEPS :: 8
-	for step_i in 1 ..= DRAG_STEPS {
-		frac := f64(step_i) / f64(DRAG_STEPS)
-		ix := sx + (dx - sx) * frac
-		iy := sy + (dy - sy) * frac
-		time.sleep(15 * time.Millisecond)
-		if e := dispatch_mouse(s, "mouseMoved", ix, iy, "left", 0, 0, 0, 1); e != .None {
-			return e
-		}
-		last_x, last_y = ix, iy
+// Smooth relative-offset real-CDP Drag starting from an element's actionable center by (dx, dy) CSS px.
+// Ideal for 3D WebGL/Three.js OrbitControls, canvas pans, sliders, and splitters without a drop target.
+drag_by_offset :: proc(
+	s: ^Session,
+	selector: string,
+	dx: f64,
+	dy: f64,
+	timeout_ms: int = 0,
+	opts: Drag_Options = {},
+) -> Driver_Error {
+	if s == nil || len(selector) == 0 {
+		return .Invalid_Argument
 	}
-	time.sleep(15 * time.Millisecond)
-	mouse_down = false
-	return dispatch_mouse(s, "mouseReleased", dx, dy, "left", 1, 0, 0, 0)
+	clear_session_error(s)
+	if math.is_nan(dx) || math.is_inf(dx) || math.is_nan(dy) || math.is_inf(dy) {
+		set_session_error(s, "drag offset dx/dy must be finite numbers")
+		return .Invalid_Argument
+	}
+	if dx == 0 && dy == 0 {
+		set_session_error(s, "drag requires at least one non-zero dx or dy")
+		return .Invalid_Argument
+	}
+	if math.abs(dx) > MAX_DRAG_OFFSET_PX || math.abs(dy) > MAX_DRAG_OFFSET_PX {
+		set_session_error(s, "drag offset dx/dy exceeds maximum range (+/-100000 px)")
+		return .Invalid_Argument
+	}
+	if opts.steps < 0 || opts.steps > MAX_DRAG_STEPS {
+		set_session_error(s, "drag steps must be in 1..200")
+		return .Invalid_Argument
+	}
+
+	src_tgt, serr := wait_actionable(
+		s,
+		selector,
+		Actionability_Req{
+			need_visible  = true,
+			need_scroll   = true,
+			need_stable   = true,
+			need_hit_test = true,
+		},
+		timeout_ms,
+	)
+	sx, sy := src_tgt.x, src_tgt.y
+	release_step_objects_on(s, src_tgt.owner_session_id)
+	action_target_destroy(&src_tgt)
+	if serr != .None {
+		return serr
+	}
+
+	eff_steps := opts.steps if opts.steps > 0 else DEFAULT_REL_DRAG_STEPS
+	return dispatch_drag_motion(s, sx, sy, sx + dx, sy + dy, opts.button, eff_steps)
 }
 
 @(private = "file")

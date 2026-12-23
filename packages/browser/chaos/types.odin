@@ -318,6 +318,7 @@ Recorded_Step :: struct {
 	body_file:         string,
 	fail_reason:       string,
 	expect_assert:     string,
+	button:            string,
 	headers:           [][2]string,
 	files:             []string,
 	width:             int,
@@ -333,6 +334,7 @@ Recorded_Step :: struct {
 	quality:           int,
 	min_bytes:         int,
 	tab_index:         int,
+	drag_steps:        int,
 	dx:                f64,
 	dy:                f64,
 	expires:           f64,
@@ -347,6 +349,7 @@ Recorded_Step :: struct {
 	secure:            bool,
 	has_expires:       bool,
 	has_tab_index:     bool,
+	has_drag_steps:    bool,
 	latest:            bool,
 	passthrough:       bool,
 }
@@ -409,6 +412,7 @@ recorded_step_clone :: proc(src: Recorded_Step, allocator: mem.Allocator) -> Rec
 		body_file         = clone_str(src.body_file, allocator),
 		fail_reason       = clone_str(src.fail_reason, allocator),
 		expect_assert     = clone_str(src.expect_assert, allocator),
+		button            = clone_str(src.button, allocator),
 		headers           = cloned_headers,
 		files             = cloned_files,
 		width             = src.width,
@@ -424,6 +428,7 @@ recorded_step_clone :: proc(src: Recorded_Step, allocator: mem.Allocator) -> Rec
 		quality           = src.quality,
 		min_bytes         = src.min_bytes,
 		tab_index         = src.tab_index,
+		drag_steps        = src.drag_steps,
 		dx                = src.dx,
 		dy                = src.dy,
 		expires           = src.expires,
@@ -438,6 +443,7 @@ recorded_step_clone :: proc(src: Recorded_Step, allocator: mem.Allocator) -> Rec
 		secure            = src.secure,
 		has_expires       = src.has_expires,
 		has_tab_index     = src.has_tab_index,
+		has_drag_steps    = src.has_drag_steps,
 		latest            = src.latest,
 		passthrough       = src.passthrough,
 	}
@@ -484,6 +490,7 @@ recorded_step_destroy :: proc(st: ^Recorded_Step, allocator: mem.Allocator) {
 	delete(st.body_file, allocator)
 	delete(st.fail_reason, allocator)
 	delete(st.expect_assert, allocator)
+	delete(st.button, allocator)
 	for h in st.headers {
 		delete(h[0], allocator)
 		delete(h[1], allocator)

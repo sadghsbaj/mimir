@@ -800,7 +800,7 @@ _cmd_test_e2e :: proc(
 		)
 		if probe_status >= 200 && probe_status <= 399 && body_mismatch {
 			msg := fmt.aprintf(
-				"error: existing server at '%s%s' returned HTTP %d but body did not contain ready_contains=%q; refusing to reuse wrong server",
+				"error: existing server at '%s%s' returned HTTP %d but body did not contain ready_contains=%q; refusing to reuse wrong server (pass --url <url> to target a specific server)",
 				eff_url,
 				e2e_cfg.ready_path,
 				probe_status,

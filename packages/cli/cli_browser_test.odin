@@ -2090,3 +2090,136 @@ chrome_args = []
 		c2.stderr,
 	)
 }
+
+@(test)
+test_cli_browser_drag_shorthand_and_port_conflict_hint :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Relative drag shorthand forms & full JSON roundtrip (`_build_shorthand_step_json` -> parse -> `_serialize_scenario_to_json` -> parse).
+	good_cases := [?][]string{
+		{"drag", "#src", "#dst"},
+		{"drag", "#src", "#dst", "button=right", "steps=12"},
+		{"drag", "canvas", "120", "-40"},
+		{"drag", "canvas", "120", "-40", "button=right", "steps=15"},
+		{"drag", "canvas", "dx=120"},
+		{"drag", "canvas", "dy=-80", "button=middle", "steps=8"},
+		{"drag", "canvas", "--dx", "120", "--dy", "-40", "--button", "right"},
+	}
+	for pos in good_cases {
+		built, emsg, ok := _build_shorthand_step_json(pos, alloc)
+		testing.expectf(t, ok, "drag shorthand %v failed: %s", pos, emsg)
+		delete(emsg, alloc)
+		if ok {
+			sc, pmsg, perr := runner.parse_scenario_json(built, alloc)
+			testing.expectf(t, perr == .None, "parse failed for %v (%s): %s", pos, built, pmsg)
+			delete(pmsg, alloc)
+			if perr == .None {
+				reserialized, sok := _serialize_scenario_to_json(&sc, alloc)
+				testing.expect(t, sok)
+				sc2, pmsg2, perr2 := runner.parse_scenario_json(reserialized, alloc)
+				testing.expectf(t, perr2 == .None, "roundtrip parse failed for %v (%s): %s", pos, reserialized, pmsg2)
+				delete(pmsg2, alloc)
+				if perr2 == .None && len(sc2.steps) == 1 && len(sc.steps) == 1 {
+					testing.expect_value(t, sc2.steps[0].target, sc.steps[0].target)
+					testing.expect_value(t, sc2.steps[0].dx, sc.steps[0].dx)
+					testing.expect_value(t, sc2.steps[0].dy, sc.steps[0].dy)
+					testing.expect_value(t, sc2.steps[0].button, sc.steps[0].button)
+					testing.expect_value(t, sc2.steps[0].drag_steps, sc.steps[0].drag_steps)
+				}
+				runner.scenario_destroy(&sc2)
+				delete(reserialized, alloc)
+				runner.scenario_destroy(&sc)
+			}
+			delete(built, alloc)
+		}
+	}
+
+	bad_cases := [?][]string{
+		{"drag", "#only-one"},
+		{"drag", "canvas", "0", "0"},
+		{"drag", "#src", "#dst", "dx=50"},
+		{"drag", "canvas", "120", "-40", "button=bogus"},
+		{"drag", "canvas", "120", "-40", "steps=0"},
+		{"drag", "canvas", "120", "-40", "steps=-5"},
+		{"drag", "canvas", "steps=10"},
+		{"drag", "canvas", "button=right"},
+		{"drag", "canvas", "120", "notanumber"},
+	}
+	for bad in bad_cases {
+		built, emsg, ok := _build_shorthand_step_json(bad, alloc)
+		testing.expectf(t, !ok, "expected failure for bad drag shorthand %v, got %q", bad, built)
+		delete(built, alloc)
+		delete(emsg, alloc)
+	}
+
+	// 2. CLI `mimir test e2e` against an already-occupied port emits X9477 + `--url <url>` hint in BOTH text and JSON modes.
+	disc, derr := bproc.discover_browser(bproc.Discover_Options{}, alloc)
+	bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	sock, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	if lerr != nil {
+		return
+	}
+	ep, _ := net.bound_endpoint(sock)
+	srv := new(_CLI_SOTA_Srv, alloc)
+	srv^ = _CLI_SOTA_Srv{
+		listener = sock,
+		port     = ep.port,
+	}
+	th := thread.create(_cli_sota_http_proc)
+	th.data = srv
+	thread.start(th)
+	defer {
+		sync.atomic_store_explicit(&srv.stop, true, .Release)
+		_ = net.shutdown(sock, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = ep.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(sock)
+		thread.join(th)
+		thread.destroy(th)
+		free(srv, alloc)
+	}
+
+	tmp_dir, terr := os.make_directory_temp("", "mimir-cli-port-hint-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	busy_url := fmt.aprintf("http://127.0.0.1:%d", ep.port, allocator = alloc)
+	defer delete(busy_url, alloc)
+	want_hint := fmt.aprintf("--url %s", busy_url, allocator = alloc)
+	defer delete(want_hint, alloc)
+
+	cfg_path, _ := os.join_path({tmp_dir, "mimir.toml"}, alloc)
+	defer delete(cfg_path, alloc)
+	cfg_toml := fmt.aprintf(
+		"[workspace]\ninclude = [\"src/**\"]\nignore = [\".git/**\"]\nrespect_gitignore = true\nthreads = 0\n\n" +
+		"[test.e2e]\nurl = \"%s\"\nstart_command = [\"python3\", \"-u\", \"-c\", \"import sys; sys.stderr.write('Error: Port %d is already in use\\\\n'); sys.exit(1)\"]\nready_timeout_ms = 3000\n",
+		busy_url,
+		ep.port,
+		allocator = alloc,
+	)
+	defer delete(cfg_toml, alloc)
+	testing.expect_value(t, os.write_entire_file(cfg_path, cfg_toml), nil)
+
+	// Text mode: stderr contains `--url http://127.0.0.1:<port>`.
+	c_txt := _hb_run_capture({"test", "e2e", "--steps", `[{"action":"goto","url":"/"}]`}, tmp_dir, alloc)
+	defer _hb_capture_destroy(&c_txt)
+	testing.expect_value(t, c_txt.code, Exit_Code.Usage_Or_Config)
+	testing.expectf(t, strings.contains(c_txt.stderr, want_hint), "expected %q in text stderr %q", want_hint, c_txt.stderr)
+
+	// JSON mode: valid e2e_error JSONL with code X9477 and `--url http://127.0.0.1:<port>`.
+	c_json := _hb_run_capture({"test", "e2e", "--steps", `[{"action":"goto","url":"/"}]`, "--json"}, tmp_dir, alloc)
+	defer _hb_capture_destroy(&c_json)
+	testing.expect_value(t, c_json.code, Exit_Code.Usage_Or_Config)
+	testing.expect(t, strings.contains(c_json.stdout, `"type":"e2e_error"`))
+	testing.expect(t, strings.contains(c_json.stdout, `"code":"X9477"`))
+	testing.expectf(t, strings.contains(c_json.stdout, want_hint), "expected %q in JSON stdout %q", want_hint, c_json.stdout)
+}

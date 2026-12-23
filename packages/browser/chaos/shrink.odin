@@ -288,6 +288,7 @@ runner_step_to_recorded :: proc(st: ^runner.Step, allocator: mem.Allocator) -> R
 		body_file         = clone_str(st.body_file, allocator),
 		fail_reason       = clone_str(st.fail_reason, allocator),
 		expect_assert     = clone_str(expect_kind_to_str(st.expect_kind), allocator),
+		button            = clone_str(st.button, allocator),
 		headers           = cloned_headers,
 		files             = cloned_files,
 		width             = st.width,
@@ -303,6 +304,7 @@ runner_step_to_recorded :: proc(st: ^runner.Step, allocator: mem.Allocator) -> R
 		quality           = st.quality,
 		min_bytes         = st.min_bytes,
 		tab_index         = st.tab_index,
+		drag_steps        = st.drag_steps,
 		dx                = st.dx,
 		dy                = st.dy,
 		expires           = st.expires,
@@ -317,6 +319,7 @@ runner_step_to_recorded :: proc(st: ^runner.Step, allocator: mem.Allocator) -> R
 		secure            = st.secure,
 		has_expires       = st.has_expires,
 		has_tab_index     = st.has_tab_index,
+		has_drag_steps    = st.has_drag_steps,
 		latest            = st.latest,
 		passthrough       = st.passthrough,
 	}
@@ -656,6 +659,11 @@ format_repro_toml :: proc(
 			write_toml_escaped_string(&b, st.target)
 			strings.write_byte(&b, '\n')
 		}
+		if len(st.button) > 0 {
+			strings.write_string(&b, "button = ")
+			write_toml_escaped_string(&b, st.button)
+			strings.write_byte(&b, '\n')
+		}
 		if len(st.value) > 0 || st.action == "fill" {
 			strings.write_string(&b, "value = ")
 			write_toml_escaped_string(&b, st.value)
@@ -869,6 +877,9 @@ format_repro_toml :: proc(
 		}
 		if st.has_tab_index {
 			fmt.sbprintf(&b, "index = %d\n", st.tab_index)
+		}
+		if st.has_drag_steps {
+			fmt.sbprintf(&b, "steps = %d\n", st.drag_steps)
 		}
 		if st.dx != 0 {
 			fmt.sbprintf(&b, "dx = %g\n", st.dx)

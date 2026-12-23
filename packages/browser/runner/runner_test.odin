@@ -2088,3 +2088,131 @@ url = "http://127.0.0.1:3000/"
 	def_opts: Run_Options
 	testing.expect(t, def_opts.step_hooks == nil)
 }
+
+@(test)
+test_dsl_drag_relative_and_validation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Valid TOML drag steps: target, to alias, relative dx/dy, single-axis, button & steps options.
+	toml_src := `
+name = "drag-variants"
+
+[[steps]]
+action = "drag"
+selector = "#src"
+target = "#dst"
+
+[[steps]]
+action = "drag"
+selector = "#src2"
+to = "#dst2"
+button = "left"
+steps = 12
+
+[[steps]]
+action = "drag"
+selector = "canvas"
+dx = 120
+dy = -40
+
+[[steps]]
+action = "drag"
+selector = "canvas"
+dx = 80.5
+button = "right"
+steps = 15
+
+[[steps]]
+action = "drag"
+selector = "canvas"
+dy = -60
+button = "middle"
+steps = 1
+`
+	sc, msg, err := parse_scenario_toml(toml_src, alloc)
+	defer scenario_destroy(&sc)
+	defer delete(msg, alloc)
+	testing.expectf(t, err == .None, "expected valid drag TOML, got err=%v msg=%q", err, msg)
+	testing.expect_value(t, len(sc.steps), 5)
+	if len(sc.steps) == 5 {
+		testing.expect_value(t, sc.steps[0].target, "#dst")
+		testing.expect_value(t, sc.steps[1].target, "#dst2")
+		testing.expect_value(t, sc.steps[1].button, "left")
+		testing.expect_value(t, sc.steps[1].drag_steps, 12)
+		testing.expect(t, sc.steps[1].has_drag_steps)
+
+		testing.expect_value(t, sc.steps[2].target, "")
+		testing.expect_value(t, sc.steps[2].dx, f64(120))
+		testing.expect_value(t, sc.steps[2].dy, f64(-40))
+		testing.expect(t, sc.steps[2].has_dx && sc.steps[2].has_dy)
+
+		testing.expect_value(t, sc.steps[3].dx, f64(80.5))
+		testing.expect_value(t, sc.steps[3].dy, f64(0))
+		testing.expect_value(t, sc.steps[3].button, "right")
+		testing.expect_value(t, sc.steps[3].drag_steps, 15)
+
+		testing.expect_value(t, sc.steps[4].dx, f64(0))
+		testing.expect_value(t, sc.steps[4].dy, f64(-60))
+		testing.expect_value(t, sc.steps[4].button, "middle")
+		testing.expect_value(t, sc.steps[4].drag_steps, 1)
+	}
+
+	// 2. Valid JSON drag steps (including `to` alias and relative `dx`/`dy`).
+	json_src := `[
+		{"action":"drag","selector":"#a","to":"#b"},
+		{"action":"drag","selector":"canvas","dx":150,"dy":-25,"button":"right","steps":20}
+	]`
+	scj, msgj, errj := parse_scenario_json(json_src, alloc)
+	defer scenario_destroy(&scj)
+	defer delete(msgj, alloc)
+	testing.expectf(t, errj == .None, "expected valid drag JSON, got err=%v msg=%q", errj, msgj)
+	testing.expect_value(t, len(scj.steps), 2)
+	if len(scj.steps) == 2 {
+		testing.expect_value(t, scj.steps[0].target, "#b")
+		testing.expect_value(t, scj.steps[1].dx, f64(150))
+		testing.expect_value(t, scj.steps[1].dy, f64(-25))
+		testing.expect_value(t, scj.steps[1].button, "right")
+		testing.expect_value(t, scj.steps[1].drag_steps, 20)
+	}
+
+	// 3. Invalid drag cases MUST fail strictly with Validation_Error + X9473 in BOTH JSON & TOML.
+	bad_json_cases := [?]string{
+		`[{"action":"drag","dx":100}]`,                                           // missing selector
+		`[{"action":"drag","selector":"canvas"}]`,                                // neither target/to nor dx/dy
+		`[{"action":"drag","selector":"canvas","target":"#dst","dx":100}]`,       // both target and dx
+		`[{"action":"drag","selector":"canvas","target":"#dst","dx":0}]`,         // both target and dx=0
+		`[{"action":"drag","selector":"canvas","to":"#dst","dy":-20}]`,           // both to and dy
+		`[{"action":"drag","selector":"canvas","target":"#a","to":"#b"}]`,        // both target and to
+		`[{"action":"drag","selector":"canvas","dx":0,"dy":0}]`,                  // zero offset
+		`[{"action":"drag","selector":"canvas","dx":0}]`,                         // zero single-axis offset
+		`[{"action":"drag","selector":"canvas","dx":200000}]`,                    // out of range
+		`[{"action":"drag","selector":"canvas","dx":100,"button":"side"}]`,       // invalid button
+		`[{"action":"drag","selector":"canvas","dx":100,"steps":0}]`,             // zero steps
+		`[{"action":"drag","selector":"canvas","dx":100,"steps":-3}]`,            // negative steps
+		`[{"action":"drag","selector":"canvas","dx":100,"steps":201}]`,           // excessive steps
+		`[{"action":"click","selector":"#btn","to":"#other"}]`,                   // to on non-drag
+		`[{"action":"click","selector":"#btn","button":"right"}]`,                // button on non-drag
+		`[{"action":"click","selector":"#btn","steps":10}]`,                      // steps on non-drag
+	}
+	for bc in bad_json_cases {
+		_, bmsg, berr := parse_scenario_json(bc, alloc)
+		testing.expectf(t, berr == .Validation_Error, "expected Validation_Error for %s, got %v (%q)", bc, berr, bmsg)
+		testing.expectf(t, strings.contains(bmsg, DIAG_X_DSL_VALIDATION), "expected X9473 for %s, got %q", bc, bmsg)
+		delete(bmsg, alloc)
+	}
+
+	bad_toml_cases := [?]string{
+		"[[steps]]\naction = \"drag\"\nselector = \"canvas\"\ntarget = \"#dst\"\ndx = 50\n",
+		"[[steps]]\naction = \"drag\"\nselector = \"canvas\"\nto = \"#dst\"\ntarget = \"#dst2\"\n",
+		"[[steps]]\naction = \"drag\"\nselector = \"canvas\"\ndx = 0\ndy = 0\n",
+		"[[steps]]\naction = \"drag\"\nselector = \"canvas\"\ndx = 100\nbutton = \"extra\"\n",
+		"[[steps]]\naction = \"drag\"\nselector = \"canvas\"\ndx = 100\nsteps = -1\n",
+		"[[steps]]\naction = \"click\"\nselector = \"#x\"\nto = \"#y\"\n",
+	}
+	for bt in bad_toml_cases {
+		_, bmsg, berr := parse_scenario_toml(bt, alloc)
+		testing.expectf(t, berr == .Validation_Error, "expected Validation_Error for TOML %q, got %v (%q)", bt, berr, bmsg)
+		testing.expectf(t, strings.contains(bmsg, DIAG_X_DSL_VALIDATION), "expected X9473 for TOML %q, got %q", bt, bmsg)
+		delete(bmsg, alloc)
+	}
+}

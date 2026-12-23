@@ -4,6 +4,7 @@ package mimir_cli
 import "core:c"
 import "core:fmt"
 import "core:io"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
@@ -824,7 +825,7 @@ _cmd_browser_run :: proc(
 					"Execute steps on the live persistent browser session.\n" +
 					"shorthand actions:\n" +
 					"  goto <url> | reload | back | forward | viewport <preset|WxH>\n" +
-					"  click <sel> | dblclick <sel> | hover <sel> | drag <src> <dst> | check <sel> | uncheck <sel>\n" +
+					"  click <sel> | dblclick <sel> | hover <sel> | drag <src> <dst|dx dy> | check <sel> | uncheck <sel>\n" +
 					"  fill <sel> <value> | type <sel> <text> | press <key> [sel] | select <sel> <val>\n" +
 					"  set_cookie <name> <val> [url] | clear_cookies | get_cookies\n" +
 					"  set_storage <local|session> <key> <val> | remove_storage <local|session> <key> | clear_storage [local|session|all]\n" +
@@ -3908,7 +3909,16 @@ _daemon_exec_single_step :: proc(
 	case .Hover:
 		derr = driver.hover(s, st.selector, timeout)
 	case .Drag:
-		derr = driver.drag_and_drop(s, st.selector, st.target, timeout)
+		btn, _ := driver.parse_drag_button(st.button)
+		dopts := driver.Drag_Options{
+			button = btn,
+			steps  = st.drag_steps,
+		}
+		if len(st.target) > 0 {
+			derr = driver.drag_and_drop(s, st.selector, st.target, timeout, dopts)
+		} else {
+			derr = driver.drag_by_offset(s, st.selector, st.dx, st.dy, timeout, dopts)
+		}
 	case .Fill:
 		val := st.value if len(st.value) > 0 else st.text
 		derr = driver.fill(s, st.selector, val, timeout)
@@ -4352,11 +4362,144 @@ _build_shorthand_step_json :: proc(
 		}
 		cdp.jw_kv_string(&jw, "selector", rest[0])
 	case "drag":
-		if len(rest) != 2 {
-			return "", fmt.aprintf("error: usage: mimir browser run drag <src_selector> <dst_selector>", allocator = allocator), false
+		if len(rest) < 2 {
+			return "", fmt.aprintf("error: usage: mimir browser run drag <src_selector> (<dst_selector> | <dx> <dy> | dx=<px> [dy=<px>]) [button=left|right|middle] [steps=<N>]", allocator = allocator), false
 		}
 		cdp.jw_kv_string(&jw, "selector", rest[0])
-		cdp.jw_kv_string(&jw, "target", rest[1])
+
+		parse_finite_f64 :: proc(raw: string) -> (f64, bool) {
+			v, ok := strconv.parse_f64(raw)
+			if !ok || math.is_nan(v) || math.is_inf(v) {
+				return 0, false
+			}
+			return v, true
+		}
+
+		is_drag_kv_or_flag :: proc(tok: string) -> bool {
+			return strings.has_prefix(tok, "dx=") ||
+			       strings.has_prefix(tok, "dy=") ||
+			       strings.has_prefix(tok, "button=") ||
+			       strings.has_prefix(tok, "steps=") ||
+			       tok == "--dx" || tok == "--dy" || tok == "--button" ||
+			       strings.has_prefix(tok, "--dx=") ||
+			       strings.has_prefix(tok, "--dy=") ||
+			       strings.has_prefix(tok, "--button=")
+		}
+
+		drag_target := ""
+		drag_dx: f64 = 0
+		drag_dy: f64 = 0
+		has_dx := false
+		has_dy := false
+		drag_button := ""
+		drag_steps := 0
+		has_steps := false
+		opt_start := 1
+
+		if len(rest) >= 3 && !is_drag_kv_or_flag(rest[1]) && !is_drag_kv_or_flag(rest[2]) {
+			dx_v, dx_ok := parse_finite_f64(rest[1])
+			dy_v, dy_ok := parse_finite_f64(rest[2])
+			if dx_ok && dy_ok {
+				drag_dx = dx_v
+				drag_dy = dy_v
+				has_dx = true
+				has_dy = true
+				opt_start = 3
+			} else {
+				return "", fmt.aprintf("error: usage: mimir browser run drag <src_selector> (<dst_selector> | <dx> <dy> | dx=<px> [dy=<px>]) [button=left|right|middle] [steps=<N>]", allocator = allocator), false
+			}
+		} else if !is_drag_kv_or_flag(rest[1]) {
+			drag_target = rest[1]
+			opt_start = 2
+		}
+
+		for j := opt_start; j < len(rest); j += 1 {
+			tok := rest[j]
+			if strings.has_prefix(tok, "dx=") || strings.has_prefix(tok, "--dx=") {
+				raw := tok[3:] if strings.has_prefix(tok, "dx=") else tok[5:]
+				v, vok := parse_finite_f64(raw)
+				if !vok {
+					return "", fmt.aprintf("error: invalid drag dx %q", raw, allocator = allocator), false
+				}
+				drag_dx = v
+				has_dx = true
+			} else if tok == "--dx" {
+				if j + 1 >= len(rest) {
+					return "", fmt.aprintf("error: '--dx' requires a numeric pixel offset", allocator = allocator), false
+				}
+				j += 1
+				v, vok := parse_finite_f64(rest[j])
+				if !vok {
+					return "", fmt.aprintf("error: invalid drag dx %q", rest[j], allocator = allocator), false
+				}
+				drag_dx = v
+				has_dx = true
+			} else if strings.has_prefix(tok, "dy=") || strings.has_prefix(tok, "--dy=") {
+				raw := tok[3:] if strings.has_prefix(tok, "dy=") else tok[5:]
+				v, vok := parse_finite_f64(raw)
+				if !vok {
+					return "", fmt.aprintf("error: invalid drag dy %q", raw, allocator = allocator), false
+				}
+				drag_dy = v
+				has_dy = true
+			} else if tok == "--dy" {
+				if j + 1 >= len(rest) {
+					return "", fmt.aprintf("error: '--dy' requires a numeric pixel offset", allocator = allocator), false
+				}
+				j += 1
+				v, vok := parse_finite_f64(rest[j])
+				if !vok {
+					return "", fmt.aprintf("error: invalid drag dy %q", rest[j], allocator = allocator), false
+				}
+				drag_dy = v
+				has_dy = true
+			} else if strings.has_prefix(tok, "button=") || strings.has_prefix(tok, "--button=") {
+				drag_button = tok[7:] if strings.has_prefix(tok, "button=") else tok[9:]
+			} else if tok == "--button" {
+				if j + 1 >= len(rest) {
+					return "", fmt.aprintf("error: '--button' requires left|right|middle", allocator = allocator), false
+				}
+				j += 1
+				drag_button = rest[j]
+			} else if strings.has_prefix(tok, "steps=") {
+				iv, iok := strconv.parse_int(tok[6:], 10)
+				if !iok || iv <= 0 || iv > driver.MAX_DRAG_STEPS {
+					return "", fmt.aprintf("error: invalid drag steps %q (expected 1..200)", tok[6:], allocator = allocator), false
+				}
+				drag_steps = iv
+				has_steps = true
+			} else {
+				return "", fmt.aprintf("error: unexpected drag argument %q; usage: mimir browser run drag <src_selector> (<dst_selector> | <dx> <dy> | dx=<px> [dy=<px>]) [button=left|right|middle] [steps=<N>]", tok, allocator = allocator), false
+			}
+		}
+
+		if len(drag_target) > 0 && (has_dx || has_dy) {
+			return "", fmt.aprintf("error: drag cannot combine destination selector %q with relative dx/dy", drag_target, allocator = allocator), false
+		}
+		if len(drag_target) == 0 && !has_dx && !has_dy {
+			return "", fmt.aprintf("error: usage: mimir browser run drag <src_selector> (<dst_selector> | <dx> <dy> | dx=<px> [dy=<px>]) [button=left|right|middle] [steps=<N>]", allocator = allocator), false
+		}
+		if len(drag_target) == 0 && drag_dx == 0 && drag_dy == 0 {
+			return "", fmt.aprintf("error: drag requires at least one non-zero dx or dy", allocator = allocator), false
+		}
+		if len(drag_button) > 0 {
+			if _, bok := driver.parse_drag_button(drag_button); !bok {
+				return "", fmt.aprintf("error: invalid drag button %q (expected left|right|middle)", drag_button, allocator = allocator), false
+			}
+		}
+
+		if len(drag_target) > 0 {
+			cdp.jw_kv_string(&jw, "target", drag_target)
+		} else {
+			if has_dx { cdp.jw_kv_float(&jw, "dx", drag_dx) }
+			if has_dy { cdp.jw_kv_float(&jw, "dy", drag_dy) }
+		}
+		if len(drag_button) > 0 {
+			cdp.jw_kv_string(&jw, "button", drag_button)
+		}
+		if has_steps {
+			cdp.jw_kv_int(&jw, "steps", i64(drag_steps))
+		}
 	case "set_cookie":
 		if len(rest) < 2 || len(rest) > 3 {
 			return "", fmt.aprintf("error: usage: mimir browser run set_cookie <name> <value> [url]", allocator = allocator), false
@@ -4687,6 +4830,7 @@ _serialize_scenario_to_json :: proc(sc: ^runner.Scenario, allocator: mem.Allocat
 		if len(st.url) > 0 { cdp.jw_kv_string(&jw, "url", st.url) }
 		if len(st.selector) > 0 { cdp.jw_kv_string(&jw, "selector", st.selector) }
 		if len(st.target) > 0 { cdp.jw_kv_string(&jw, "target", st.target) }
+		if len(st.button) > 0 { cdp.jw_kv_string(&jw, "button", st.button) }
 		if len(st.value) > 0 { cdp.jw_kv_string(&jw, "value", st.value) }
 		if len(st.text) > 0 { cdp.jw_kv_string(&jw, "text", st.text) }
 		if len(st.key) > 0 { cdp.jw_kv_string(&jw, "key", st.key) }
@@ -4731,8 +4875,9 @@ _serialize_scenario_to_json :: proc(sc: ^runner.Scenario, allocator: mem.Allocat
 		if st.quality > 0 { cdp.jw_kv_int(&jw, "quality", i64(st.quality)) }
 		if st.min_bytes > 0 { cdp.jw_kv_int(&jw, "min_bytes", i64(st.min_bytes)) }
 		if st.has_tab_index { cdp.jw_kv_int(&jw, "index", i64(st.tab_index)) }
-		if st.dx != 0 { cdp.jw_kv_float(&jw, "dx", st.dx) }
-		if st.dy != 0 { cdp.jw_kv_float(&jw, "dy", st.dy) }
+		if st.has_drag_steps { cdp.jw_kv_int(&jw, "steps", i64(st.drag_steps)) }
+		if st.has_dx || st.dx != 0 { cdp.jw_kv_float(&jw, "dx", st.dx) }
+		if st.has_dy || st.dy != 0 { cdp.jw_kv_float(&jw, "dy", st.dy) }
 		if st.has_expires { cdp.jw_kv_float(&jw, "expires", st.expires) }
 		if st.has_accept { cdp.jw_kv_bool(&jw, "accept", st.accept) }
 		if st.interactive_only { cdp.jw_kv_bool(&jw, "interactive_only", true) }

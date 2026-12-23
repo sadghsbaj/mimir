@@ -584,6 +584,231 @@ parse_static_url_port :: proc(raw_url: string) -> int {
 }
 
 @(private = "file", require_results)
+ascii_lower_byte :: proc "contextless" (b: u8) -> u8 {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+@(private = "file", require_results)
+contains_ascii_ci :: proc "contextless" (haystack: string, needle_lower: string) -> int {
+	if len(needle_lower) == 0 || len(needle_lower) > len(haystack) {
+		return -1
+	}
+	limit := len(haystack) - len(needle_lower)
+	for i := 0; i <= limit; i += 1 {
+		matched := true
+		for j := 0; j < len(needle_lower); j += 1 {
+			if ascii_lower_byte(haystack[i + j]) != needle_lower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+@(private = "file", require_results)
+extract_port_number_at :: proc "contextless" (s: string, start: int) -> (int, bool) {
+	i := start
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == ':') {
+		i += 1
+	}
+	d_start := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i += 1
+	}
+	if i == d_start || i - d_start > 5 {
+		return 0, false
+	}
+	// Reject timestamps like 12:34:56 (colon followed immediately by digit) or decimal fragments.
+	if i < len(s) && s[i] == '.' {
+		return 0, false
+	}
+	if i + 1 < len(s) && s[i] == ':' && s[i + 1] >= '0' && s[i + 1] <= '9' {
+		return 0, false
+	}
+	return parse_strict_port(s[d_start:i])
+}
+
+// Detect port-conflict errors (Vite `--strictPort`, Node `EADDRINUSE`, Python/Go/Rust/Bun/Deno
+// "address already in use", etc.) in captured dev-server output, optionally extracting the port.
+@(require_results)
+detect_port_in_use_in_output :: proc(raw_output: string, allocator: mem.Allocator) -> (conflict: bool, port: int) {
+	if len(raw_output) == 0 {
+		return false, 0
+	}
+	clean, owned := strip_ansi_csi(raw_output, allocator)
+	defer if owned {
+		delete(clean, allocator)
+	}
+
+	line_start := 0
+	for line_start <= len(clean) {
+		rel_end := strings.index_any(clean[line_start:], "\r\n")
+		line := clean[line_start:] if rel_end < 0 else clean[line_start:line_start + rel_end]
+		next_start := len(clean) + 1 if rel_end < 0 else line_start + rel_end + 1
+
+		line_conflict := false
+		if contains_ascii_ci(line, "eaddrinuse") >= 0 ||
+		   contains_ascii_ci(line, "addrinuse") >= 0 ||
+		   contains_ascii_ci(line, "address already in use") >= 0 {
+			line_conflict = true
+		} else if p_idx := contains_ascii_ci(line, "port "); p_idx >= 0 {
+			after := line[p_idx + 5:]
+			if contains_ascii_ci(after, "already in use") >= 0 ||
+			   contains_ascii_ci(after, "is in use") >= 0 ||
+			   contains_ascii_ci(after, "in use") >= 0 {
+				line_conflict = true
+			}
+		} else if contains_ascii_ci(line, "port is already in use") >= 0 ||
+		          contains_ascii_ci(line, "port already in use") >= 0 {
+			line_conflict = true
+		}
+
+		if line_conflict {
+			conflict = true
+			// 1. Prefer explicit "port <N>" on the matching line.
+			if p_idx := contains_ascii_ci(line, "port "); p_idx >= 0 {
+				if p, pok := extract_port_number_at(line, p_idx + 5); pok {
+					return true, p
+				}
+			}
+			// 2. Otherwise look for host:port / :::port on the matching line.
+			for j := 0; j < len(line); j += 1 {
+				if line[j] == ':' {
+					// Skip time-like prefixes where the colon is preceded by a single/double digit + colon.
+					if j >= 3 && line[j - 3] == ':' && line[j - 2] >= '0' && line[j - 2] <= '9' && line[j - 1] >= '0' && line[j - 1] <= '9' {
+						continue
+					}
+					if p, pok := extract_port_number_at(line, j + 1); pok {
+						return true, p
+					}
+				}
+			}
+		}
+
+		line_start = next_start
+	}
+	return conflict, 0
+}
+
+// Fast loopback probe checking whether ANY HTTP server is currently responding on `base_url`
+// (accepts any parsed HTTP status > 0). Only called AFTER our spawned child has been stopped.
+@(private = "file", require_results)
+probe_existing_http_listener :: proc(
+	base_url: string,
+	ready_path: string,
+	timeout_ms: int,
+	allocator: mem.Allocator,
+) -> bool {
+	full_url, err := build_ready_url(base_url, ready_path, allocator)
+	if err != .None {
+		return false
+	}
+	defer delete(full_url, allocator)
+
+	resp, herr := bws.http_get(full_url, timeout_ms, allocator)
+	if herr != .None {
+		return false
+	}
+	status := resp.status_code
+	bws.http_response_destroy(&resp)
+	return status > 0
+}
+
+// Format a concise, AI-agent-first `--url` hint when a dev server fails due to a port conflict
+// or an already-running server on the target URL. Returns "" when unrelated (zero false hints).
+@(require_results)
+format_port_conflict_hint :: proc(
+	static_url: string,
+	output: string,
+	listener_alive: bool,
+	is_port_template: bool,
+	allocator: mem.Allocator,
+) -> string {
+	output_conflict, conflict_port := detect_port_in_use_in_output(output, allocator)
+	if !output_conflict && !listener_alive {
+		return ""
+	}
+
+	suggested_url := ""
+	suggested_owned := false
+	trimmed := strings.trim_space(static_url)
+	if len(trimmed) > 0 && trimmed != "auto" && !strings.contains(trimmed, "{port}") {
+		suggested_url = trimmed
+	} else if conflict_port > 0 {
+		suggested_url = fmt.aprintf("http://127.0.0.1:%d", conflict_port, allocator = allocator)
+		suggested_owned = true
+	} else {
+		suggested_url = "<running-url>"
+	}
+	defer if suggested_owned {
+		delete(suggested_url, allocator)
+	}
+
+	alt_clause := "ensure [test.e2e].start_command binds '{port}'" if is_port_template else "use '{port}' in [test.e2e].start_command for an isolated port"
+	if output_conflict {
+		return fmt.aprintf(
+			"hint: port already in use; pass --url %s to target the running server directly, or %s",
+			suggested_url,
+			alt_clause,
+			allocator = allocator,
+		)
+	}
+	return fmt.aprintf(
+		"hint: a server is already responding at %s; pass --url %s to target it directly, or %s",
+		suggested_url,
+		suggested_url,
+		alt_clause,
+		allocator = allocator,
+	)
+}
+
+// Append a concise port-conflict / already-running `--url` hint to `detail` when applicable.
+// MUST be called AFTER `dev_server_stop(ds)` so any probe checks only external servers.
+@(private = "file", require_results)
+augment_dev_server_error_detail :: proc(
+	detail: string,
+	static_url: string,
+	ready_path: string,
+	is_static_unreused: bool,
+	is_port_template: bool,
+	allocator: mem.Allocator,
+) -> string {
+	if contains_ascii_ci(detail, "hint:") >= 0 {
+		return detail
+	}
+	output_conflict, _ := detect_port_in_use_in_output(detail, allocator)
+	listener_alive := false
+	if !output_conflict && is_static_unreused {
+		listener_alive = probe_existing_http_listener(static_url, ready_path, 250, allocator)
+	}
+	hint := format_port_conflict_hint(static_url, detail, listener_alive, is_port_template, allocator)
+	if len(hint) == 0 {
+		return detail
+	}
+	defer delete(hint, allocator)
+
+	trimmed := strings.trim_right(detail, "\r\n")
+	if len(trimmed) == 0 {
+		delete(detail, allocator)
+		cloned, _ := strings.clone(hint, allocator)
+		return cloned
+	}
+	merged, merr := strings.concatenate({trimmed, "\n", hint}, allocator)
+	if merr != .None {
+		return detail
+	}
+	delete(detail, allocator)
+	return merged
+}
+
+@(private = "file", require_results)
 format_not_ready_detail :: proc(
 	url: string,
 	ready_contains: string,
@@ -814,6 +1039,22 @@ dev_server_start :: proc(
 		if !has_start_cmd {
 			return nil, "", .Invalid_Args
 		}
+		// When reuse_existing is false on a static URL, fail fast BEFORE spawning `start_command`
+		// if a server is already responding on `trimmed_url`. This prevents Phase-2 probe races
+		// against the pre-existing server and immediately surfaces an actionable `--url` hint.
+		if !opts.reuse_existing {
+			if probe_existing_http_listener(trimmed_url, opts.ready_path, 250, allocator) {
+				hint := format_port_conflict_hint(trimmed_url, "", true, false, allocator)
+				defer delete(hint, allocator)
+				detail := fmt.aprintf(
+					"port already in use at %s (reuse_existing_server=false)\n%s",
+					trimmed_url,
+					hint,
+					allocator = allocator,
+				)
+				return nil, detail, .Dev_Server_Not_Ready
+			}
+		}
 		url_copy, uerr := strings.clone(trimmed_url, allocator)
 		if uerr != .None {
 			return nil, "", .Alloc_Failed
@@ -939,6 +1180,8 @@ dev_server_start :: proc(
 		_nsec = time.tick_now()._nsec + i64(timeout_ms) * i64(time.Millisecond),
 	}
 
+	is_static_unreused := !is_port_template && !is_auto_detect && !opts.reuse_existing && len(trimmed_url) > 0
+
 	// Phase 1 (auto-detect mode): synchronously stream combined stdout+stderr line-by-line
 	// BEFORE spawning `drain_thread`, guaranteeing noisy logs never evict the URL from the
 	// 16 KiB ring, zero ring-full aliasing, and sub-millisecond detection on newline-terminated lines.
@@ -977,6 +1220,7 @@ dev_server_start :: proc(
 				}
 				snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 				dev_server_stop(ds)
+				snap = augment_dev_server_error_detail(snap, trimmed_url, opts.ready_path, is_static_unreused, is_port_template, allocator)
 				return nil, snap, .Dev_Server_Not_Ready
 			}
 			rem_ms := int(time.tick_diff(now, deadline) / time.Millisecond)
@@ -990,6 +1234,7 @@ dev_server_start :: proc(
 				if wait_timeout(&ds.child, 200) {
 					snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 					dev_server_stop(ds)
+					snap = augment_dev_server_error_detail(snap, trimmed_url, opts.ready_path, is_static_unreused, is_port_template, allocator)
 					return nil, snap, .Premature_Exit
 				}
 				if len(scan_buf) > 0 {
@@ -1008,6 +1253,7 @@ dev_server_start :: proc(
 				}
 				snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 				dev_server_stop(ds)
+				snap = augment_dev_server_error_detail(snap, trimmed_url, opts.ready_path, is_static_unreused, is_port_template, allocator)
 				return nil, snap, .Dev_Server_Not_Ready
 			}
 			if timed_out || n <= 0 {
@@ -1021,6 +1267,7 @@ dev_server_start :: proc(
 					}
 					snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 					dev_server_stop(ds)
+					snap = augment_dev_server_error_detail(snap, trimmed_url, opts.ready_path, is_static_unreused, is_port_template, allocator)
 					return nil, snap, .Premature_Exit
 				}
 				// Only scan an unterminated tail after a genuine >= 250ms read-idle window.
@@ -1082,6 +1329,7 @@ dev_server_start :: proc(
 		if !found_url {
 			snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 			dev_server_stop(ds)
+			snap = augment_dev_server_error_detail(snap, trimmed_url, opts.ready_path, is_static_unreused, is_port_template, allocator)
 			return nil, snap, .Dev_Server_Not_Ready
 		}
 
@@ -1123,6 +1371,7 @@ dev_server_start :: proc(
 			time.sleep(20 * time.Millisecond)
 			snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 			dev_server_stop(ds)
+			snap = augment_dev_server_error_detail(snap, trimmed_url, opts.ready_path, is_static_unreused, is_port_template, allocator)
 			return nil, snap, .Premature_Exit
 		}
 		now := time.tick_now()
@@ -1137,6 +1386,7 @@ dev_server_start :: proc(
 				allocator,
 			)
 			dev_server_stop(ds)
+			detail = augment_dev_server_error_detail(detail, trimmed_url, opts.ready_path, is_static_unreused, is_port_template, allocator)
 			return nil, detail, .Dev_Server_Not_Ready
 		}
 		rem_ms := int(time.tick_diff(now, deadline) / time.Millisecond)
@@ -1163,6 +1413,7 @@ dev_server_start :: proc(
 			time.sleep(20 * time.Millisecond)
 			snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 			dev_server_stop(ds)
+			snap = augment_dev_server_error_detail(snap, trimmed_url, opts.ready_path, is_static_unreused, is_port_template, allocator)
 			return nil, snap, .Premature_Exit
 		}
 		if time.tick_now()._nsec >= deadline._nsec {
@@ -1176,6 +1427,7 @@ dev_server_start :: proc(
 				allocator,
 			)
 			dev_server_stop(ds)
+			detail = augment_dev_server_error_detail(detail, trimmed_url, opts.ready_path, is_static_unreused, is_port_template, allocator)
 			return nil, detail, .Dev_Server_Not_Ready
 		}
 		time.sleep(time.Duration(poll_ms) * time.Millisecond)

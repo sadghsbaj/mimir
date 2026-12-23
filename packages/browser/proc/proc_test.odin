@@ -1472,3 +1472,210 @@ test_chrome_args_validation_and_argv_construction :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(detail, "remote-debugging-port"))
 	}
 }
+
+@(test)
+test_dev_server_port_conflict_detection_and_hint :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Unit-test output detection across Vite, Node, Python, Go, Bun, ANSI escapes, and unrelated logs.
+	{
+		c1, p1 := detect_port_in_use_in_output("Error: Port 5173 is already in use\n", alloc)
+		testing.expect(t, c1)
+		testing.expect_value(t, p1, 5173)
+
+		c2, p2 := detect_port_in_use_in_output("\x1b[31mError: Port 5173 is already in use\x1b[39m\n", alloc)
+		testing.expect(t, c2)
+		testing.expect_value(t, p2, 5173)
+
+		c3, p3 := detect_port_in_use_in_output("Port 5173 is in use, trying another one...\n", alloc)
+		testing.expect(t, c3)
+		testing.expect_value(t, p3, 5173)
+
+		c4, p4 := detect_port_in_use_in_output("Error: listen EADDRINUSE: address already in use 127.0.0.1:4173\n", alloc)
+		testing.expect(t, c4)
+		testing.expect_value(t, p4, 4173)
+
+		c5, p5 := detect_port_in_use_in_output("Error: listen EADDRINUSE: address already in use :::3000\n", alloc)
+		testing.expect(t, c5)
+		testing.expect_value(t, p5, 3000)
+
+		c6, p6 := detect_port_in_use_in_output("OSError: [Errno 98] Address already in use\n", alloc)
+		testing.expect(t, c6)
+		testing.expect_value(t, p6, 0)
+
+		c7, p7 := detect_port_in_use_in_output("listen tcp 127.0.0.1:8080: bind: address already in use\n", alloc)
+		testing.expect(t, c7)
+		testing.expect_value(t, p7, 8080)
+
+		c8, p8 := detect_port_in_use_in_output("Failed to start server. Is port 3001 in use?\n", alloc)
+		testing.expect(t, c8)
+		testing.expect_value(t, p8, 3001)
+
+		// Unrelated errors MUST NOT trigger false port-conflict hints.
+		u1, up1 := detect_port_in_use_in_output("12:34:56 SyntaxError: Unexpected token at index.ts:10\n", alloc)
+		testing.expect(t, !u1)
+		testing.expect_value(t, up1, 0)
+
+		u2, up2 := detect_port_in_use_in_output("boom-start\nprocess exited with code 1\n", alloc)
+		testing.expect(t, !u2)
+		testing.expect_value(t, up2, 0)
+	}
+
+	// 2. Unit-test hint formatting: concrete static URL, extracted port in auto mode, fallback, and unrelated empty.
+	{
+		h1 := format_port_conflict_hint("http://127.0.0.1:5173", "Error: Port 5173 is already in use", false, false, alloc)
+		defer delete(h1, alloc)
+		testing.expect(t, strings.contains(h1, "--url http://127.0.0.1:5173"))
+		testing.expect(t, strings.contains(h1, "{port}"))
+
+		h2 := format_port_conflict_hint("auto", "Error: Port 5173 is already in use", false, false, alloc)
+		defer delete(h2, alloc)
+		testing.expect(t, strings.contains(h2, "--url http://127.0.0.1:5173"))
+
+		h3 := format_port_conflict_hint("auto", "OSError: [Errno 98] Address already in use", false, false, alloc)
+		defer delete(h3, alloc)
+		testing.expect(t, strings.contains(h3, "--url <running-url>"))
+
+		h4 := format_port_conflict_hint("http://127.0.0.1:5173", "", true, false, alloc)
+		defer delete(h4, alloc)
+		testing.expect(t, strings.contains(h4, "--url http://127.0.0.1:5173"))
+
+		h5 := format_port_conflict_hint("http://127.0.0.1:{port}", "Error: Port 5173 is already in use", false, true, alloc)
+		defer delete(h5, alloc)
+		testing.expect(t, strings.contains(h5, "--url http://127.0.0.1:5173"))
+		testing.expect(t, strings.contains(h5, "binds '{port}'"))
+
+		h_none := format_port_conflict_hint("http://127.0.0.1:5173", "SyntaxError: bad import", false, false, alloc)
+		defer delete(h_none, alloc)
+		testing.expect_value(t, h_none, "")
+	}
+
+	// 3. End-to-end dev_server_start against a real live HTTP listener on a loopback port.
+	py, py_found := find_in_path("python3", alloc)
+	testing.expect(t, py_found)
+	defer delete(py, alloc)
+
+	sock, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	if lerr != nil {
+		return
+	}
+	ep, _ := net.bound_endpoint(sock)
+	statuses := [1]int{200}
+	srv := Probe_Server{
+		listener = sock,
+		port     = ep.port,
+		statuses = statuses[:],
+		body     = "<!doctype html><html><body>Already Running Vite</body></html>",
+	}
+	th := thread.create(probe_server_proc)
+	th.data = &srv
+	thread.start(th)
+	defer {
+		sync.atomic_store_explicit(&srv.stop, true, .Release)
+		_ = net.shutdown(sock, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = ep.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(sock)
+		thread.join(th)
+		thread.destroy(th)
+	}
+
+	busy_url := fmt.aprintf("http://127.0.0.1:%d", ep.port, allocator = alloc)
+	defer delete(busy_url, alloc)
+	want_flag := fmt.aprintf("--url %s", busy_url, allocator = alloc)
+	defer delete(want_flag, alloc)
+
+	// 3a. Static URL with reuse_existing=false when an HTTP server is ALREADY running -> fails fast
+	//     before spawning start_command with `.Dev_Server_Not_Ready` and actionable `--url <busy_url>` hint.
+	vite_msg := fmt.aprintf("import sys; sys.stderr.write('Error: Port %d is already in use\\n'); sys.exit(1)", ep.port, allocator = alloc)
+	defer delete(vite_msg, alloc)
+	ds_v, det_v, err_v := dev_server_start(
+		Dev_Server_Options{
+			url                = busy_url,
+			start_command      = {py, "-u", "-c", vite_msg},
+			startup_timeout_ms = 3000,
+			poll_interval_ms   = 25,
+			reuse_existing     = false,
+		},
+		alloc,
+	)
+	defer if ds_v != nil {
+		dev_server_stop(ds_v)
+	}
+	defer delete(det_v, alloc)
+	testing.expect(t, ds_v == nil)
+	testing.expect_value(t, err_v, Proc_Error.Dev_Server_Not_Ready)
+	testing.expectf(t, strings.contains(det_v, want_flag), "expected %q in detail %q", want_flag, det_v)
+
+	// 3b. Static URL with a non-HTTP port conflict (e.g. raw TCP listener or port-in-use exit) ->
+	//     post-exit output analysis detects Vite/EADDRINUSE error and appends `--url <url>` hint.
+	unused_port_b, upb_err := reserve_ephemeral_loopback_port()
+	testing.expect_value(t, upb_err, Proc_Error.None)
+	unused_url_b := fmt.aprintf("http://127.0.0.1:%d", unused_port_b, allocator = alloc)
+	defer delete(unused_url_b, alloc)
+	want_flag_b := fmt.aprintf("--url %s", unused_url_b, allocator = alloc)
+	defer delete(want_flag_b, alloc)
+	eaddr_script := fmt.aprintf("import sys; sys.stderr.write('Error: Port %d is already in use\\n'); sys.exit(1)", unused_port_b, allocator = alloc)
+	defer delete(eaddr_script, alloc)
+	ds_s, det_s, err_s := dev_server_start(
+		Dev_Server_Options{
+			url                = unused_url_b,
+			start_command      = {py, "-u", "-c", eaddr_script},
+			startup_timeout_ms = 3000,
+			poll_interval_ms   = 25,
+			reuse_existing     = false,
+		},
+		alloc,
+	)
+	defer if ds_s != nil {
+		dev_server_stop(ds_s)
+	}
+	defer delete(det_s, alloc)
+	testing.expect(t, ds_s == nil)
+	testing.expect_value(t, err_s, Proc_Error.Premature_Exit)
+	testing.expectf(t, strings.contains(det_s, want_flag_b), "expected output-detected hint %q in detail %q", want_flag_b, det_s)
+
+	// 3c. Auto-detect mode with Vite Port 5173 conflict -> hints --url http://127.0.0.1:5173.
+	ds_a, det_a, err_a := dev_server_start(
+		Dev_Server_Options{
+			url                = "auto",
+			start_command      = {py, "-u", "-c", "import sys; sys.stderr.write('Error: Port 5173 is already in use\\n'); sys.exit(1)"},
+			startup_timeout_ms = 3000,
+			poll_interval_ms   = 25,
+		},
+		alloc,
+	)
+	defer if ds_a != nil {
+		dev_server_stop(ds_a)
+	}
+	defer delete(det_a, alloc)
+	testing.expect(t, ds_a == nil)
+	testing.expect_value(t, err_a, Proc_Error.Premature_Exit)
+	testing.expectf(t, strings.contains(det_a, "--url http://127.0.0.1:5173"), "expected extracted port hint in detail %q", det_a)
+
+	// 3d. Unrelated crash on an unused port -> MUST NOT emit false --url / hint:.
+	unused_port, uperr := reserve_ephemeral_loopback_port()
+	testing.expect_value(t, uperr, Proc_Error.None)
+	unused_url := fmt.aprintf("http://127.0.0.1:%d", unused_port, allocator = alloc)
+	defer delete(unused_url, alloc)
+	ds_u, det_u, err_u := dev_server_start(
+		Dev_Server_Options{
+			url                = unused_url,
+			start_command      = {py, "-u", "-c", "import sys; sys.stderr.write('ReferenceError: foo is not defined\\n'); sys.exit(1)"},
+			startup_timeout_ms = 3000,
+			poll_interval_ms   = 25,
+			reuse_existing     = false,
+		},
+		alloc,
+	)
+	defer if ds_u != nil {
+		dev_server_stop(ds_u)
+	}
+	defer delete(det_u, alloc)
+	testing.expect(t, ds_u == nil)
+	testing.expect_value(t, err_u, Proc_Error.Premature_Exit)
+	testing.expectf(t, !strings.contains(det_u, "--url"), "must NOT emit false --url hint on unrelated crash: %q", det_u)
+	testing.expectf(t, !strings.contains(det_u, "hint:"), "must NOT emit false hint on unrelated crash: %q", det_u)
+}

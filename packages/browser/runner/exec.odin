@@ -818,7 +818,16 @@ exec_single_step :: proc(
 		derr = driver.hover(s, st.selector, timeout)
 
 	case .Drag:
-		derr = driver.drag_and_drop(s, st.selector, st.target, timeout)
+		btn, _ := driver.parse_drag_button(st.button)
+		dopts := driver.Drag_Options{
+			button = btn,
+			steps  = st.drag_steps,
+		}
+		if len(st.target) > 0 {
+			derr = driver.drag_and_drop(s, st.selector, st.target, timeout, dopts)
+		} else {
+			derr = driver.drag_by_offset(s, st.selector, st.dx, st.dy, timeout, dopts)
+		}
 
 	case .Fill:
 		val := st.value if len(st.value) > 0 else st.text

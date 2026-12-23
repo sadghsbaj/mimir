@@ -108,6 +108,7 @@ Step :: struct {
 	url:               string,
 	selector:          string,
 	target:            string,
+	button:            string,
 	value:             string,
 	text:              string,
 	key:               string,
@@ -160,6 +161,7 @@ Step :: struct {
 	quality:           int,
 	min_bytes:         int,
 	tab_index:         int,
+	drag_steps:        int,
 	dx:                f64,
 	dy:                f64,
 	expires:           f64,
@@ -174,6 +176,9 @@ Step :: struct {
 	secure:            bool,
 	has_expires:       bool,
 	has_tab_index:     bool,
+	has_drag_steps:    bool,
+	has_dx:            bool,
+	has_dy:            bool,
 	latest:            bool,
 	passthrough:       bool,
 }
@@ -199,6 +204,7 @@ step_destroy :: proc(st: ^Step, allocator: mem.Allocator) {
 	delete(st.url, allocator)
 	delete(st.selector, allocator)
 	delete(st.target, allocator)
+	delete(st.button, allocator)
 	delete(st.value, allocator)
 	delete(st.text, allocator)
 	delete(st.key, allocator)
@@ -580,6 +586,15 @@ is_valid_storage_kind :: proc "contextless" (s: string, allow_all: bool) -> bool
 	return false
 }
 
+@(private = "file")
+is_valid_drag_button :: proc "contextless" (s: string) -> bool {
+	switch s {
+	case "", "left", "right", "middle":
+		return true
+	}
+	return false
+}
+
 // B-P1-10: Validate required fields per step & per expect_kind + enum string values cleanly.
 @(private = "file")
 validate_step :: proc(st: ^Step, allocator: mem.Allocator) -> (string, bool) {
@@ -595,6 +610,10 @@ validate_step :: proc(st: ^Step, allocator: mem.Allocator) -> (string, bool) {
 	if st.has_expires && (math.is_nan(st.expires) || math.is_inf(st.expires)) {
 		return fmt.aprintf("E[%s] step[%d] (%s): non-finite 'expires' value", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, allocator = allocator), false
 	}
+	if (st.has_dx && (math.is_nan(st.dx) || math.is_inf(st.dx))) ||
+	   (st.has_dy && (math.is_nan(st.dy) || math.is_inf(st.dy))) {
+		return fmt.aprintf("E[%s] step[%d] (%s): non-finite 'dx'/'dy' value", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, allocator = allocator), false
+	}
 
 	// Preserve `target` as alias for `selector` on non-drag steps, and `path` as alias for `out` on non-cookie steps.
 	if st.kind != .Drag && len(st.selector) == 0 && len(st.target) > 0 {
@@ -607,6 +626,12 @@ validate_step :: proc(st: ^Step, allocator: mem.Allocator) -> (string, bool) {
 	}
 	if st.kind != .Set_Storage && st.kind != .Remove_Storage && st.kind != .Clear_Storage && len(st.storage_kind) > 0 {
 		return fmt.aprintf("E[%s] step[%d] (%s): unexpected 'kind' field %q", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, st.storage_kind, allocator = allocator), false
+	}
+	if st.kind != .Drag && len(st.button) > 0 {
+		return fmt.aprintf("E[%s] step[%d] (%s): unexpected 'button' field %q", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, st.button, allocator = allocator), false
+	}
+	if st.kind != .Drag && st.has_drag_steps {
+		return fmt.aprintf("E[%s] step[%d] (%s): unexpected 'steps' field", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, allocator = allocator), false
 	}
 
 	switch st.kind {
@@ -640,8 +665,30 @@ validate_step :: proc(st: ^Step, allocator: mem.Allocator) -> (string, bool) {
 			return fmt.aprintf("E[%s] step[%d] (clear_storage): invalid kind %q (expected local|session|all)", DIAG_X_DSL_VALIDATION, st.index, st.storage_kind, allocator = allocator), false
 		}
 	case .Drag:
-		if len(st.selector) == 0 || len(st.target) == 0 {
-			return fmt.aprintf("E[%s] step[%d] (drag): requires both 'selector' (source) and 'target' (destination)", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+		if len(st.selector) == 0 {
+			return fmt.aprintf("E[%s] step[%d] (drag): missing required 'selector' (source)", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+		}
+		has_dest := len(st.target) > 0
+		has_offset := st.has_dx || st.has_dy
+		if has_dest && has_offset {
+			return fmt.aprintf("E[%s] step[%d] (drag): cannot combine 'target'/'to' with relative 'dx'/'dy'", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+		}
+		if !has_dest && !has_offset {
+			return fmt.aprintf("E[%s] step[%d] (drag): requires either 'target'/'to' (destination selector) or relative 'dx'/'dy' pixel offset", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+		}
+		if has_offset {
+			if st.dx == 0 && st.dy == 0 {
+				return fmt.aprintf("E[%s] step[%d] (drag): requires at least one non-zero 'dx' or 'dy'", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+			}
+			if math.abs(st.dx) > 100_000.0 || math.abs(st.dy) > 100_000.0 {
+				return fmt.aprintf("E[%s] step[%d] (drag): 'dx'/'dy' exceeds maximum range (+/-100000 px)", DIAG_X_DSL_VALIDATION, st.index, allocator = allocator), false
+			}
+		}
+		if !is_valid_drag_button(st.button) {
+			return fmt.aprintf("E[%s] step[%d] (drag): invalid button %q (expected left|right|middle)", DIAG_X_DSL_VALIDATION, st.index, st.button, allocator = allocator), false
+		}
+		if st.has_drag_steps && (st.drag_steps <= 0 || st.drag_steps > 200) {
+			return fmt.aprintf("E[%s] step[%d] (drag): 'steps' must be in 1..200 (got %d)", DIAG_X_DSL_VALIDATION, st.index, st.drag_steps, allocator = allocator), false
 		}
 	case .Switch_Tab:
 		if st.has_tab_index && st.tab_index < 0 {
@@ -860,6 +907,8 @@ parse_step_from_toml :: proc(
 	explicit_action := ""
 	do_action := ""
 	kind_val := ""
+	seen_target := false
+	seen_to := false
 
 	for ent in tbl.entries {
 		k := ent.key
@@ -894,7 +943,15 @@ parse_step_from_toml :: proc(
 			set_str_field(&st.selector, v.str_val, allocator)
 		case "target":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].target: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			seen_target = true
 			set_str_field(&st.target, v.str_val, allocator)
+		case "to":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].to: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			seen_to = true
+			set_str_field(&st.target, v.str_val, allocator)
+		case "button":
+			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].button: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.button, v.str_val, allocator)
 		case "value":
 			if v.kind != .String { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].value: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			set_str_field(&st.value, v.str_val, allocator)
@@ -1040,14 +1097,18 @@ parse_step_from_toml :: proc(
 			if v.kind != .Integer { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].index: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			st.tab_index = int(v.int_val)
 			st.has_tab_index = true
+		case "steps":
+			if v.kind != .Integer { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].steps: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.drag_steps = int(v.int_val)
+			st.has_drag_steps = true
 
 		case "dx":
-			if v.kind == .Float { st.dx = v.float_val } else if v.kind == .Integer { st.dx = f64(v.int_val) } else {
+			if v.kind == .Float { st.dx = v.float_val; st.has_dx = true } else if v.kind == .Integer { st.dx = f64(v.int_val); st.has_dx = true } else {
 				step_destroy(&st, allocator)
 				return {}, fmt.aprintf("E[%s] step[%d].dx: expected number", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error
 			}
 		case "dy":
-			if v.kind == .Float { st.dy = v.float_val } else if v.kind == .Integer { st.dy = f64(v.int_val) } else {
+			if v.kind == .Float { st.dy = v.float_val; st.has_dy = true } else if v.kind == .Integer { st.dy = f64(v.int_val); st.has_dy = true } else {
 				step_destroy(&st, allocator)
 				return {}, fmt.aprintf("E[%s] step[%d].dy: expected number", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error
 			}
@@ -1176,6 +1237,14 @@ parse_step_from_toml :: proc(
 	}
 	st.kind = kind
 	st.action_raw = clone_opt(action, allocator)
+	if seen_target && seen_to {
+		step_destroy(&st, allocator)
+		return {}, fmt.aprintf("E[%s] step[%d] (%s): cannot specify both 'target' and 'to'", DIAG_X_DSL_VALIDATION, idx, action, allocator = allocator), .Validation_Error
+	}
+	if seen_to && st.kind != .Drag {
+		step_destroy(&st, allocator)
+		return {}, fmt.aprintf("E[%s] step[%d] (%s): 'to' is only valid on 'drag' steps", DIAG_X_DSL_VALIDATION, idx, action, allocator = allocator), .Validation_Error
+	}
 
 	if vmsg, vok := validate_step(&st, allocator); !vok {
 		step_destroy(&st, allocator)
@@ -1298,6 +1367,8 @@ parse_step_from_json :: proc(
 	explicit_action := ""
 	do_action := ""
 	kind_val := ""
+	seen_target := false
+	seen_to := false
 
 	for i in 0 ..< len(obj.members) {
 		m := &obj.members[i]
@@ -1341,7 +1412,17 @@ parse_step_from_json :: proc(
 		case "target":
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].target: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			seen_target = true
 			set_str_field(&st.target, sv, allocator)
+		case "to":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].to: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			seen_to = true
+			set_str_field(&st.target, sv, allocator)
+		case "button":
+			sv, ok := json.value_string(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].button: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			set_str_field(&st.button, sv, allocator)
 		case "value":
 			sv, ok := json.value_string(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].value: expected string", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
@@ -1543,15 +1624,22 @@ parse_step_from_json :: proc(
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].index: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			st.tab_index = int(iv)
 			st.has_tab_index = true
+		case "steps":
+			iv, ok := json.value_int(v)
+			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].steps: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			st.drag_steps = int(iv)
+			st.has_drag_steps = true
 
 		case "dx":
 			nv, ok := json.value_number(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].dx: expected number", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			st.dx = nv
+			st.has_dx = true
 		case "dy":
 			nv, ok := json.value_number(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].dy: expected number", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
 			st.dy = nv
+			st.has_dy = true
 		case "expires":
 			nv, ok := json.value_number(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].expires: expected number", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
@@ -1687,6 +1775,14 @@ parse_step_from_json :: proc(
 	}
 	st.kind = kind
 	st.action_raw = clone_opt(action, allocator)
+	if seen_target && seen_to {
+		step_destroy(&st, allocator)
+		return {}, fmt.aprintf("E[%s] step[%d] (%s): cannot specify both 'target' and 'to'", DIAG_X_DSL_VALIDATION, idx, action, allocator = allocator), .Validation_Error
+	}
+	if seen_to && st.kind != .Drag {
+		step_destroy(&st, allocator)
+		return {}, fmt.aprintf("E[%s] step[%d] (%s): 'to' is only valid on 'drag' steps", DIAG_X_DSL_VALIDATION, idx, action, allocator = allocator), .Validation_Error
+	}
 
 	if vmsg, vok := validate_step(&st, allocator); !vok {
 		step_destroy(&st, allocator)

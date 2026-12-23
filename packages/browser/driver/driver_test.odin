@@ -2119,3 +2119,33 @@ test_mock_passthrough_and_fetch_fallback_hook_unit :: proc(t: ^testing.T) {
 	testing.expect(t, s.fetch_fallback_hook == nil)
 	testing.expect(t, s.fetch_fallback_data == nil)
 }
+
+@(test)
+test_drag_by_offset_validation_unit :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	b_def, ok_def := parse_drag_button("")
+	testing.expect(t, ok_def && b_def == .Left)
+	b_l, ok_l := parse_drag_button("left")
+	testing.expect(t, ok_l && b_l == .Left)
+	b_r, ok_r := parse_drag_button("right")
+	testing.expect(t, ok_r && b_r == .Right)
+	b_m, ok_m := parse_drag_button("middle")
+	testing.expect(t, ok_m && b_m == .Middle)
+	_, ok_bad := parse_drag_button("back")
+	testing.expect(t, !ok_bad)
+
+	testing.expect_value(t, drag_by_offset(nil, "canvas", 50, 0), Driver_Error.Invalid_Argument)
+
+	s := Session{allocator = alloc}
+	defer delete(s.last_error_detail, alloc)
+
+	testing.expect_value(t, drag_by_offset(&s, "", 50, 0), Driver_Error.Invalid_Argument)
+	testing.expect_value(t, drag_by_offset(&s, "canvas", 0, 0), Driver_Error.Invalid_Argument)
+	testing.expect_value(t, drag_by_offset(&s, "canvas", math.nan_f64(), 10), Driver_Error.Invalid_Argument)
+	testing.expect_value(t, drag_by_offset(&s, "canvas", 10, math.inf_f64(1)), Driver_Error.Invalid_Argument)
+	testing.expect_value(t, drag_by_offset(&s, "canvas", 150_000, 0), Driver_Error.Invalid_Argument)
+	testing.expect_value(t, drag_by_offset(&s, "canvas", 50, 0, 0, Drag_Options{steps = -1}), Driver_Error.Invalid_Argument)
+	testing.expect_value(t, drag_by_offset(&s, "canvas", 50, 0, 0, Drag_Options{steps = MAX_DRAG_STEPS + 1}), Driver_Error.Invalid_Argument)
+	testing.expect_value(t, drag_and_drop(&s, "#a", "#b", 0, Drag_Options{steps = -1}), Driver_Error.Invalid_Argument)
+}
