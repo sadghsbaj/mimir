@@ -31,6 +31,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MIMIR_BIN = REPO_ROOT / "bin" / "mimir"
 DEFAULT_BASELINE_PATH = REPO_ROOT / "bench" / "baselines" / "check_modern_baseline.json"
 DEFAULT_TSGO_CACHE = Path("/home/colin/.cache/mimir-bench/bin/tsgo")
+DEFAULT_TSRS_CACHE = Path("/home/colin/.cache/mimir-bench/bin/tsrs")
+DEFAULT_OXLINT_PATHS = (
+    Path.home() / ".bun" / "bin" / "oxlint",
+    Path.home() / ".local" / "bin" / "oxlint",
+)
 
 WALL_REGRESSION_PCT = 5.0
 WALL_FLOOR_MS = 1.5
@@ -860,9 +865,15 @@ def generate_workload(name: str, dest: Path) -> WorkloadStats:
 # ---------------------------------------------------------------------------
 
 
-def _run_once_timed(cmd: list[str], cwd: Path) -> tuple[float, float]:
-    """Run cmd in cwd, assert exit code 0, return (wall_ms, peak_rss_mib)."""
+def _run_once_timed(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    allow_exit_codes: tuple[int, ...] = (0,),
+) -> tuple[float, float]:
+    """Run cmd in cwd, assert exit code in allow_exit_codes, return (wall_ms, peak_rss_mib)."""
     sys_name = platform.system()
+    run_env = env if env is not None else os.environ
     if hasattr(os, "posix_spawnp") and hasattr(os, "wait4"):
         with tempfile.NamedTemporaryFile(prefix="mimir-gate-out-", delete=True) as out_f:
             fd = out_f.fileno()
@@ -873,7 +884,7 @@ def _run_once_timed(cmd: list[str], cwd: Path) -> tuple[float, float]:
                 pid = os.posix_spawnp(
                     cmd[0],
                     cmd,
-                    os.environ,
+                    run_env,
                     file_actions=[
                         (os.POSIX_SPAWN_DUP2, fd, 1),
                         (os.POSIX_SPAWN_DUP2, fd, 2),
@@ -885,7 +896,7 @@ def _run_once_timed(cmd: list[str], cwd: Path) -> tuple[float, float]:
                 os.chdir(prev_cwd)
 
             rc = os.waitstatus_to_exitcode(status)
-            if rc != 0:
+            if rc not in allow_exit_codes:
                 out_f.seek(0)
                 snippet = out_f.read(2048).decode("utf-8", errors="replace")
                 raise RuntimeError(
@@ -902,11 +913,12 @@ def _run_once_timed(cmd: list[str], cwd: Path) -> tuple[float, float]:
         proc = subprocess.run(
             [str(time_bin), "-v", *cmd],
             cwd=cwd,
+            env=run_env,
             capture_output=True,
             text=True,
         )
         t1 = time.perf_counter_ns()
-        if proc.returncode != 0:
+        if proc.returncode not in allow_exit_codes:
             raise RuntimeError(
                 f"command failed (rc={proc.returncode}): {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}"
             )
@@ -915,23 +927,30 @@ def _run_once_timed(cmd: list[str], cwd: Path) -> tuple[float, float]:
         return (t1 - t0) / 1_000_000.0, rss_mib
 
     t0 = time.perf_counter_ns()
-    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=cwd, env=run_env, capture_output=True, text=True)
     t1 = time.perf_counter_ns()
-    if proc.returncode != 0:
+    if proc.returncode not in allow_exit_codes:
         raise RuntimeError(
             f"command failed (rc={proc.returncode}): {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}"
         )
     return (t1 - t0) / 1_000_000.0, 0.0
 
 
-def benchmark_command(cmd: list[str], cwd: Path, warmup: int, runs: int) -> RunMeasurement:
+def benchmark_command(
+    cmd: list[str],
+    cwd: Path,
+    warmup: int,
+    runs: int,
+    env: dict[str, str] | None = None,
+    allow_exit_codes: tuple[int, ...] = (0,),
+) -> RunMeasurement:
     for _ in range(max(0, warmup)):
-        _run_once_timed(cmd, cwd)
+        _run_once_timed(cmd, cwd, env=env, allow_exit_codes=allow_exit_codes)
 
     trial_ms: list[float] = []
     trial_rss: list[float] = []
     for _ in range(runs):
-        ms, rss = _run_once_timed(cmd, cwd)
+        ms, rss = _run_once_timed(cmd, cwd, env=env, allow_exit_codes=allow_exit_codes)
         trial_ms.append(round(ms, 3))
         trial_rss.append(round(rss, 2))
 
@@ -974,6 +993,35 @@ def resolve_tsgo(path_arg: str | None) -> Path:
     if which:
         return Path(which).resolve()
     raise SystemExit(f"error: tsgo binary not found (checked {DEFAULT_TSGO_CACHE} and PATH)")
+
+
+def resolve_tsrs(path_arg: str | None) -> Path:
+    if path_arg:
+        p = Path(path_arg).expanduser().resolve()
+        if not p.is_file() or not os.access(p, os.X_OK):
+            raise SystemExit(f"error: tsrs binary not found or not executable: {p}")
+        return p
+    if DEFAULT_TSRS_CACHE.is_file() and os.access(DEFAULT_TSRS_CACHE, os.X_OK):
+        return DEFAULT_TSRS_CACHE
+    which = shutil.which("tsrs")
+    if which:
+        return Path(which).resolve()
+    raise SystemExit(f"error: tsrs binary not found (checked {DEFAULT_TSRS_CACHE} and PATH)")
+
+
+def resolve_oxlint(path_arg: str | None) -> Path:
+    if path_arg:
+        p = Path(path_arg).expanduser().resolve()
+        if not p.is_file() or not os.access(p, os.X_OK):
+            raise SystemExit(f"error: oxlint binary not found or not executable: {p}")
+        return p
+    which = shutil.which("oxlint")
+    if which:
+        return Path(which).resolve()
+    for c in DEFAULT_OXLINT_PATHS:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c.resolve()
+    raise SystemExit("error: oxlint binary not found (checked PATH and ~/.bun/bin/oxlint)")
 
 
 def detect_host_meta() -> dict[str, Any]:
@@ -1040,6 +1088,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also benchmark tsgo on each workload for speedup comparison",
     )
     p.add_argument("--tsgo", default=None, help="Explicit path to tsgo binary")
+    p.add_argument(
+        "--compare-tsrs",
+        action="store_true",
+        help="Also benchmark tsrs (default Go-compatible and --fast modes) on each workload",
+    )
+    p.add_argument("--tsrs", default=None, help="Explicit path to tsrs binary")
+    p.add_argument(
+        "--compare-oxlint",
+        action="store_true",
+        help="Also benchmark type-aware linting/checking: mimir lint/verify vs oxlint --type-aware [--type-check] backed by tsrs --lint",
+    )
+    p.add_argument("--oxlint", default=None, help="Explicit path to oxlint binary")
+    p.add_argument(
+        "--compare-all",
+        action="store_true",
+        help="Enable --compare-tsgo, --compare-tsrs, and --compare-oxlint",
+    )
     p.add_argument(
         "--gate",
         action="store_true",
@@ -1124,8 +1189,14 @@ def evaluate_gate(
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    compare_tsgo = args.compare_tsgo or args.compare_all
+    compare_tsrs = args.compare_tsrs or args.compare_all
+    compare_oxlint = args.compare_oxlint or args.compare_all
+
     mimir_bin = resolve_mimir(args.mimir)
-    tsgo_bin = resolve_tsgo(args.tsgo) if args.compare_tsgo else None
+    tsgo_bin = resolve_tsgo(args.tsgo) if compare_tsgo else None
+    tsrs_bin = resolve_tsrs(args.tsrs) if (compare_tsrs or compare_oxlint) else None
+    oxlint_bin = resolve_oxlint(args.oxlint) if compare_oxlint else None
     baseline_path = Path(args.baseline)
 
     workloads = [w.strip() for w in args.workloads.split(",") if w.strip()]
@@ -1149,6 +1220,18 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="mimir-modern-ts-gate-") as tmp_root:
         root = Path(tmp_root)
+        oxlint_env: dict[str, str] | None = None
+        if oxlint_bin is not None and tsrs_bin is not None:
+            shim_path = root / "tsgolint"
+            shim_path.write_text(
+                f"#!/usr/bin/env sh\nexec \"{tsrs_bin}\" --lint \"$@\"\n",
+                encoding="utf-8",
+            )
+            shim_path.chmod(0o755)
+            oxlint_env = dict(os.environ)
+            oxlint_env["OXLINT_TSGOLINT_PATH"] = str(shim_path)
+            oxlint_env["PATH"] = f"{root}:{oxlint_env.get('PATH', '')}"
+
         for wl in workloads:
             proj_dir = root / wl
             stats = generate_workload(wl, proj_dir)
@@ -1175,6 +1258,91 @@ def main(argv: list[str] | None = None) -> int:
                 entry["speedup_vs_tsgo_auto"] = (
                     round(m_tsgo.median_ms / m_auto.median_ms, 2) if m_auto.median_ms > 0 else None
                 )
+            if compare_tsrs and tsrs_bin is not None:
+                m_tsrs = benchmark_command(
+                    [str(tsrs_bin), "--project", str(proj_dir / "tsconfig.json"), "--noEmit"],
+                    proj_dir,
+                    args.warmup,
+                    args.runs,
+                )
+                m_tsrs_fast = benchmark_command(
+                    [str(tsrs_bin), "--fast", "--project", str(proj_dir / "tsconfig.json"), "--noEmit"],
+                    proj_dir,
+                    args.warmup,
+                    args.runs,
+                )
+                m_tsrs_fast_t1 = benchmark_command(
+                    [
+                        str(tsrs_bin),
+                        "--fast",
+                        "--singleThreaded",
+                        "--project",
+                        str(proj_dir / "tsconfig.json"),
+                        "--noEmit",
+                    ],
+                    proj_dir,
+                    args.warmup,
+                    args.runs,
+                )
+                entry["tsrs"] = measurement_to_dict(m_tsrs)
+                entry["tsrs_fast"] = measurement_to_dict(m_tsrs_fast)
+                entry["tsrs_fast_t1"] = measurement_to_dict(m_tsrs_fast_t1)
+                entry["speedup_vs_tsrs_auto"] = (
+                    round(m_tsrs.median_ms / m_auto.median_ms, 2) if m_auto.median_ms > 0 else None
+                )
+                entry["speedup_vs_tsrs_fast_auto"] = (
+                    round(m_tsrs_fast.median_ms / m_auto.median_ms, 2) if m_auto.median_ms > 0 else None
+                )
+            if oxlint_bin is not None and oxlint_env is not None:
+                tmpl_path = REPO_ROOT / "templates" / "mimir.toml"
+                lint_toml_txt = tmpl_path.read_text(encoding="utf-8")
+                lint_toml_txt = re.sub(r'include\s*=\s*\[[^\]]*\]', 'include = ["**/*.ts"]', lint_toml_txt, count=1)
+                lint_toml_txt = re.sub(r'respect_gitignore\s*=\s*\w+', 'respect_gitignore = false', lint_toml_txt, count=1)
+                lint_toml_txt = re.sub(r'svelte\s*=\s*\w+', 'svelte = false', lint_toml_txt, count=1)
+                lint_toml_txt = re.sub(r'astro\s*=\s*\w+', 'astro = false', lint_toml_txt, count=1)
+                fmt_dir = proj_dir / ".mimir" / "fmt"
+                fmt_dir.mkdir(parents=True, exist_ok=True)
+                for fn in ("css-order.toml", "import-order.toml"):
+                    src_f = REPO_ROOT / "templates" / "fmt" / fn
+                    if src_f.is_file():
+                        shutil.copyfile(src_f, fmt_dir / fn)
+                lint_toml = proj_dir / "mimir.lint.toml"
+                lint_toml.write_text(lint_toml_txt, encoding="utf-8")
+
+                m_lint = benchmark_command(
+                    [str(mimir_bin), "lint", "--config", str(lint_toml)],
+                    proj_dir,
+                    args.warmup,
+                    args.runs,
+                    allow_exit_codes=(0, 1),
+                )
+                m_verify = benchmark_command(
+                    [str(mimir_bin), "verify", "--config", str(lint_toml)],
+                    proj_dir,
+                    args.warmup,
+                    args.runs,
+                    allow_exit_codes=(0, 1),
+                )
+                m_oxlint_ta = benchmark_command(
+                    [str(oxlint_bin), "--type-aware", "."],
+                    proj_dir,
+                    args.warmup,
+                    args.runs,
+                    env=oxlint_env,
+                    allow_exit_codes=(0, 1),
+                )
+                m_oxlint_tc = benchmark_command(
+                    [str(oxlint_bin), "--type-aware", "--type-check", "."],
+                    proj_dir,
+                    args.warmup,
+                    args.runs,
+                    env=oxlint_env,
+                    allow_exit_codes=(0, 1),
+                )
+                entry["mimir_lint"] = measurement_to_dict(m_lint)
+                entry["mimir_verify"] = measurement_to_dict(m_verify)
+                entry["oxlint_type_aware_tsrs"] = measurement_to_dict(m_oxlint_ta)
+                entry["oxlint_type_check_tsrs"] = measurement_to_dict(m_oxlint_tc)
             report["workloads"][wl] = entry
 
     if args.update_baseline:
@@ -1210,6 +1378,28 @@ def main(argv: list[str] | None = None) -> int:
                 ts = w["tsgo"]
                 sp = w["speedup_vs_tsgo_auto"]
                 line += f" | tsgo: {ts['median_ms']:>6.2f}ms ({ts['median_rss_mib']:>5.1f} MiB) [{sp:.2f}x]"
+            if "tsrs" in w:
+                tr = w["tsrs"]
+                tf = w["tsrs_fast"]
+                tf1 = w["tsrs_fast_t1"]
+                sr = w["speedup_vs_tsrs_auto"]
+                sf = w["speedup_vs_tsrs_fast_auto"]
+                line += (
+                    f"\n{'':18}tsrs: {tr['median_ms']:>6.2f}ms ({tr['median_rss_mib']:>5.1f} MiB) [{sr:.2f}x] | "
+                    f"tsrs --fast: {tf['median_ms']:>6.2f}ms ({tf['median_rss_mib']:>5.1f} MiB) [{sf:.2f}x] | "
+                    f"tsrs --fast -t1: {tf1['median_ms']:>6.2f}ms ({tf1['median_rss_mib']:>5.1f} MiB)"
+                )
+            if "oxlint_type_aware_tsrs" in w:
+                ml = w["mimir_lint"]
+                mv = w["mimir_verify"]
+                oa = w["oxlint_type_aware_tsrs"]
+                oc = w["oxlint_type_check_tsrs"]
+                line += (
+                    f"\n{'':18}mimir lint: {ml['median_ms']:>6.2f}ms ({ml['median_rss_mib']:>5.1f} MiB) | "
+                    f"oxlint+tsrs (--type-aware): {oa['median_ms']:>6.2f}ms ({oa['median_rss_mib']:>5.1f} MiB)"
+                    f"\n{'':18}mimir verify: {mv['median_ms']:>6.2f}ms ({mv['median_rss_mib']:>5.1f} MiB) | "
+                    f"oxlint+tsrs (--type-check): {oc['median_ms']:>6.2f}ms ({oc['median_rss_mib']:>5.1f} MiB)"
+                )
             print(line)
 
         if args.update_baseline:
