@@ -39,16 +39,20 @@ Mismatch_Info :: struct {
 	readonly_mismatch: bool,
 }
 
+MAX_RELATE_CALL_DEPTH :: 128
+
 // Reusable coinductive relater state stored on `Checker` (zero per-call heap allocations).
 Relater_State :: struct {
 	source_stack:    [dynamic]ct.Type_Id,
 	target_stack:    [dynamic]ct.Type_Id,
 	maybe_keys:      [dynamic]Relater_Key,
+	active_deferred: [dynamic]u64, // packed `(u64(source) << 32) | u64(target)` for deferred/non-object cycles
 	prop_path_stack: [16]str.Atom,
 	prop_path_depth: int,
 	relation_count:  int,
 	depth_limit:     int,
 	budget_limit:    int,
+	call_depth:      u32,
 	expanding_flags: u8,
 	mismatch:        Mismatch_Info,
 	report_errors:   bool,
@@ -63,6 +67,7 @@ _relater_state_init :: proc(r: ^Relater_State, allocator: mem.Allocator) {
 	r.source_stack, _ = make([dynamic]ct.Type_Id, 0, 32, allocator)
 	r.target_stack, _ = make([dynamic]ct.Type_Id, 0, 32, allocator)
 	r.maybe_keys, _ = make([dynamic]Relater_Key, 0, 32, allocator)
+	r.active_deferred, _ = make([dynamic]u64, 0, 32, allocator)
 }
 
 @(private = "package")
@@ -73,7 +78,45 @@ _relater_state_destroy :: proc(r: ^Relater_State) {
 	delete(r.source_stack)
 	delete(r.target_stack)
 	delete(r.maybe_keys)
+	delete(r.active_deferred)
 	r^ = {}
+}
+
+@(private = "file", require_results)
+_pack_relater_pair :: #force_inline proc "contextless" (source, target: ct.Type_Id) -> u64 {
+	return (u64(source) << 32) | u64(target)
+}
+
+@(private = "file", require_results)
+_is_relater_root :: #force_inline proc "contextless" (r: ^Relater_State) -> bool {
+	return len(r.source_stack) == 0 && len(r.active_deferred) == 0
+}
+
+@(private = "file", require_results)
+_is_active_relation_pair :: #force_inline proc "contextless" (
+	r: ^Relater_State,
+	source, target: ct.Type_Id,
+) -> bool {
+	n := len(r.source_stack)
+	for i in 0 ..< n {
+		if r.source_stack[i] == source && r.target_stack[i] == target {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_active_deferred_pair :: #force_inline proc "contextless" (
+	r: ^Relater_State,
+	key: u64,
+) -> bool {
+	for k in r.active_deferred {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 // =============================================================================
@@ -201,7 +244,7 @@ _relate_entry :: proc(
 	report: bool,
 ) -> ct.Ternary {
 	// Fast path before touching relater stacks (re-entrant safe).
-	if len(c.relater.source_stack) == 0 {
+	if c.relater.call_depth == 0 && _is_relater_root(&c.relater) {
 		if simple := is_simple_type_related_to(c, source, target, kind); simple != .Unknown {
 			if simple == .False && report {
 				c.relater.mismatch = {}
@@ -214,8 +257,20 @@ _relate_entry :: proc(
 		c.relater.prop_path_depth = 0
 		c.relater.report_errors = report
 		clear(&c.relater.maybe_keys)
+		return _relate_types(c, source, target, kind, true)
 	}
-	return _relate_types(c, source, target, kind, true)
+	// Re-entrant call (e.g. from eval_conditional_type / resolve_mapped_type / variance probe):
+	// take the O(1) simple fast path and preserve outer mismatch/report state when `!report`.
+	if simple := is_simple_type_related_to(c, source, target, kind); simple != .Unknown {
+		return simple
+	}
+	saved_report := c.relater.report_errors
+	if !report {
+		c.relater.report_errors = false
+	}
+	res := _relate_types(c, source, target, kind, true)
+	c.relater.report_errors = saved_report
+	return res
 }
 
 @(private = "file", require_results)
@@ -479,6 +534,15 @@ _relate_types :: proc(
 	kind: Relation_Kind,
 	check_excess: bool,
 ) -> ct.Ternary {
+	// Hard O(1) stack-overflow guard across all mutual recursion paths
+	// (Union, Intersection, Substitution, Conditional, Mapped, Indexed_Access, Objects, Signatures).
+	if c.relater.call_depth >= MAX_RELATE_CALL_DEPTH {
+		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unreliable)
+		return .Maybe
+	}
+	c.relater.call_depth += 1
+	defer c.relater.call_depth -= 1
+
 	source := source_in
 	target := target_in
 
@@ -491,25 +555,45 @@ _relate_types :: proc(
 			s_no_infer := sub.is_no_infer
 			if s_no_infer {
 				source = s_base
-			} else if kind == .Identity {
-				if ct.store_kind(&c.store, target) == .Substitution {
-					if tsub := ct.store_substitution(&c.store, target); tsub != nil && !tsub.is_no_infer {
-						t_base := tsub.base_type
-						t_con := tsub.constraint
-						r1 := _relate_types(c, s_base, t_base, .Identity, false)
-						r2 := _relate_types(c, s_con, t_con, .Identity, false)
-						return ct.ternary_and(r1, r2)
+			} else {
+				sub_key := _pack_relater_pair(source, target)
+				if _is_active_deferred_pair(&c.relater, sub_key) {
+					return .Maybe
+				}
+				is_root := _is_relater_root(&c.relater)
+				_, _ = append(&c.relater.active_deferred, sub_key)
+				sub_res: ct.Ternary
+				if kind == .Identity {
+					if ct.store_kind(&c.store, target) == .Substitution {
+						if tsub := ct.store_substitution(&c.store, target); tsub != nil && !tsub.is_no_infer {
+							t_base := tsub.base_type
+							t_con := tsub.constraint
+							r1 := _relate_types(c, s_base, t_base, .Identity, false)
+							r2 := _relate_types(c, s_con, t_con, .Identity, false)
+							sub_res = ct.ternary_and(r1, r2)
+						} else {
+							sub_res = _relate_types(c, s_base, target, .Identity, false)
+						}
+					} else {
+						sub_res = _relate_types(c, s_base, target, .Identity, false)
+					}
+				} else {
+					if r := _relate_types(c, s_base, target, kind, check_excess); r != .False {
+						sub_res = r
+					} else if s_con != ct.TYPE_NONE && s_con != ct.TYPE_UNKNOWN && s_con != s_base {
+						sub_res = _relate_types(c, s_con, target, kind, false)
+					} else {
+						sub_res = .False
 					}
 				}
-				return _relate_types(c, s_base, target, .Identity, false)
-			} else {
-				if r := _relate_types(c, s_base, target, kind, check_excess); r != .False {
-					return r
+				_ = pop(&c.relater.active_deferred)
+				if is_root {
+					clear(&c.relater.maybe_keys)
+					if sub_res == .Maybe {
+						return .True
+					}
 				}
-				if s_con != ct.TYPE_NONE && s_con != ct.TYPE_UNKNOWN && s_con != s_base {
-					return _relate_types(c, s_con, target, kind, false)
-				}
-				return .False
+				return sub_res
 			}
 		}
 	}
@@ -520,18 +604,35 @@ _relate_types :: proc(
 			t_no_infer := sub.is_no_infer
 			if t_no_infer {
 				target = t_base
-			} else if kind == .Identity {
-				return _relate_types(c, source, t_base, .Identity, false)
 			} else {
-				r1 := _relate_types(c, source, t_base, kind, check_excess)
-				if r1 == .False {
-					return .False
+				sub_key := _pack_relater_pair(source, target)
+				if _is_active_deferred_pair(&c.relater, sub_key) {
+					return .Maybe
 				}
-				if t_con != ct.TYPE_NONE && t_con != ct.TYPE_UNKNOWN && t_con != t_base {
-					r2 := _relate_types(c, source, t_con, kind, false)
-					return ct.ternary_and(r1, r2)
+				is_root := _is_relater_root(&c.relater)
+				_, _ = append(&c.relater.active_deferred, sub_key)
+				sub_res: ct.Ternary
+				if kind == .Identity {
+					sub_res = _relate_types(c, source, t_base, .Identity, false)
+				} else {
+					r1 := _relate_types(c, source, t_base, kind, check_excess)
+					if r1 == .False {
+						sub_res = .False
+					} else if t_con != ct.TYPE_NONE && t_con != ct.TYPE_UNKNOWN && t_con != t_base {
+						r2 := _relate_types(c, source, t_con, kind, false)
+						sub_res = ct.ternary_and(r1, r2)
+					} else {
+						sub_res = r1
+					}
 				}
-				return r1
+				_ = pop(&c.relater.active_deferred)
+				if is_root {
+					clear(&c.relater.maybe_keys)
+					if sub_res == .Maybe {
+						return .True
+					}
+				}
+				return sub_res
 			}
 		}
 	}
@@ -585,6 +686,9 @@ _relate_types :: proc(
 
 	// 2. Target is Union: source must relate to at least one constituent.
 	if ct.store_kind(&c.store, target) == .Union {
+		if len(c.relater.active_deferred) > 0 && _is_active_deferred_pair(&c.relater, _pack_relater_pair(source, target)) {
+			return .Maybe
+		}
 		u := ct.store_union(&c.store, target)
 		if u == nil || len(u.types) == 0 {
 			return .False
@@ -640,8 +744,21 @@ _relate_types :: proc(
 		}
 		if best != .False {
 			c.relater.mismatch = saved_mismatch
+			return best
 		}
-		return best
+		// If `source` is a deferred/constrained type (Conditional, Mapped, Indexed_Access, Type_Parameter),
+		// its base constraint may itself be a union whose members match different constituents of `target`
+		// (e.g. `(T extends string ? number : boolean) <: (number | boolean)`). Fall through to Steps 5-6!
+		if kind != .Identity {
+			sk_u := ct.store_kind(&c.store, source)
+			if sk_u == .Conditional || sk_u == .Mapped || sk_u == .Indexed_Access || sk_u == .Type_Parameter {
+				c.relater.mismatch = saved_mismatch
+			} else {
+				return .False
+			}
+		} else {
+			return .False
+		}
 	}
 
 	// 3. Target is Intersection: source must relate to every constituent (for Comparable: any constituent).
@@ -753,17 +870,54 @@ _relate_types :: proc(
 		// requires `T`'s constraint not to be readonly).
 		if tk == .Tuple {
 			if tt := ct.store_tuple(&c.store, target); tt != nil && len(tt.elem_types) == 1 && (.Variadic in tt.elem_flags[0]) {
-				can_assign_ro := tt.is_readonly || kind == .Comparable || !_is_readonly_array_or_tuple_constraint(c, source)
+				// Copy fields BEFORE `_is_readonly_array_or_tuple_constraint` (which may grow `c.store.tuples`).
+				t_ro := tt.is_readonly
+				t_elem0 := tt.elem_types[0]
+				can_assign_ro := t_ro || kind == .Comparable || !_is_readonly_array_or_tuple_constraint(c, source)
 				if can_assign_ro {
-					if r := _relate_types(c, source, tt.elem_types[0], kind, false); r != .False {
+					tp_key := _pack_relater_pair(source, target)
+					if _is_active_deferred_pair(&c.relater, tp_key) {
+						return .Maybe
+					}
+					is_root := _is_relater_root(&c.relater)
+					_, _ = append(&c.relater.active_deferred, tp_key)
+					r := _relate_types(c, source, t_elem0, kind, false)
+					_ = pop(&c.relater.active_deferred)
+					if r != .False {
+						if is_root {
+							clear(&c.relater.maybe_keys)
+							if r == .Maybe {
+								return .True
+							}
+						}
 						return r
+					}
+					if is_root {
+						clear(&c.relater.maybe_keys)
 					}
 				}
 			}
 		}
 		constraint := get_type_param_constraint(c, source)
 		if constraint != ct.TYPE_NONE && constraint != source {
-			return _relate_types(c, constraint, target, kind, false)
+			if simple := is_simple_type_related_to(c, constraint, target, kind); simple != .Unknown {
+				return simple
+			}
+			tp_key := _pack_relater_pair(source, target)
+			if _is_active_deferred_pair(&c.relater, tp_key) {
+				return .Maybe
+			}
+			is_root := _is_relater_root(&c.relater)
+			_, _ = append(&c.relater.active_deferred, tp_key)
+			res := _relate_types(c, constraint, target, kind, false)
+			_ = pop(&c.relater.active_deferred)
+			if is_root {
+				clear(&c.relater.maybe_keys)
+				if res == .Maybe {
+					return .True
+				}
+			}
+			return res
 		}
 		if target == ct.TYPE_EMPTY_OBJECT {
 			return .False
@@ -779,7 +933,24 @@ _relate_types :: proc(
 		if kind == .Comparable {
 			constraint := get_type_param_constraint(c, target)
 			if constraint != ct.TYPE_NONE && constraint != target {
-				return _relate_types(c, source, constraint, kind, false)
+				if simple := is_simple_type_related_to(c, source, constraint, kind); simple != .Unknown {
+					return simple
+				}
+				tp_key := _pack_relater_pair(source, target)
+				if _is_active_deferred_pair(&c.relater, tp_key) {
+					return .Maybe
+				}
+				is_root := _is_relater_root(&c.relater)
+				_, _ = append(&c.relater.active_deferred, tp_key)
+				res := _relate_types(c, source, constraint, kind, false)
+				_ = pop(&c.relater.active_deferred)
+				if is_root {
+					clear(&c.relater.maybe_keys)
+					if res == .Maybe {
+						return .True
+					}
+				}
+				return res
 			}
 			return .True
 		}
@@ -869,20 +1040,20 @@ _relate_objects :: proc(
 			}
 		}
 		// Coinductive cycle guard for recursive array aliases (e.g. `type A = string | A[]`).
-		for i in 0 ..< len(c.relater.source_stack) {
-			if c.relater.source_stack[i] == source && c.relater.target_stack[i] == target {
-				return .Maybe
-			}
+		if _is_active_relation_pair(&c.relater, source, target) {
+			return .Maybe
 		}
-		is_root := len(c.relater.source_stack) == 0
+		is_root := _is_relater_root(&c.relater)
 		_, _ = append(&c.relater.source_stack, source)
 		_, _ = append(&c.relater.target_stack, target)
 		arr_res := _relate_types(c, s_arr_elem, t_arr_elem, kind, false)
 		_ = pop(&c.relater.source_stack)
 		_ = pop(&c.relater.target_stack)
-		if arr_res == .Maybe && is_root {
+		if is_root {
 			clear(&c.relater.maybe_keys)
-			arr_res = .True
+			if arr_res == .Maybe {
+				arr_res = .True
+			}
 		}
 		if arr_res != .Maybe {
 			res_flag := u8(ct.Relation_Result.Succeeded) if arr_res == .True else u8(ct.Relation_Result.Failed)
@@ -905,10 +1076,8 @@ _relate_objects :: proc(
 	}
 
 	// Coinductive cycle check on active stack.
-	for i in 0 ..< len(c.relater.source_stack) {
-		if c.relater.source_stack[i] == source && c.relater.target_stack[i] == target {
-			return .Maybe
-		}
+	if _is_active_relation_pair(&c.relater, source, target) {
+		return .Maybe
 	}
 
 	// Hard non-termination guard for infinitely expanding generic coinductive types
@@ -937,16 +1106,18 @@ _relate_objects :: proc(
 		if sobj_pre != nil && tobj_pre != nil &&
 			sobj_pre.target != ct.TYPE_NONE && sobj_pre.target == tobj_pre.target &&
 			len(sobj_pre.type_args) > 0 && len(sobj_pre.type_args) == len(tobj_pre.type_args) {
-			is_root := len(c.relater.source_stack) == 0
+			is_root := _is_relater_root(&c.relater)
 			_, _ = append(&c.relater.source_stack, source)
 			_, _ = append(&c.relater.target_stack, target)
 			var_res, decided := _relate_same_target_via_variance(c, source, target, sobj_pre.target, kind)
 			_ = pop(&c.relater.source_stack)
 			_ = pop(&c.relater.target_stack)
 			if decided {
-				if var_res == .Maybe && is_root {
+				if is_root {
 					clear(&c.relater.maybe_keys)
-					var_res = .True
+					if var_res == .Maybe {
+						var_res = .True
+					}
 				}
 				if var_res != .Maybe {
 					res_flag := u8(ct.Relation_Result.Succeeded) if var_res == .True else u8(ct.Relation_Result.Failed)
@@ -970,7 +1141,7 @@ _relate_objects :: proc(
 	// Excess property check for fresh object literals (runs BEFORE empty-object fast exit for Jsx_Attributes).
 	s_obj_flags := ct.store_object_flags(&c.store, source)
 	if check_excess && kind == .Assignable && (.Fresh_Literal in s_obj_flags) {
-		if excess_prop, has_excess := _find_excess_property(c, source, sobj, tobj); has_excess {
+		if excess_prop, has_excess := _find_excess_property(c, source, target); has_excess {
 			if c.relater.report_errors {
 				c.relater.mismatch = Mismatch_Info{
 					has_mismatch = true,
@@ -980,6 +1151,12 @@ _relate_objects :: proc(
 					excess_prop  = true,
 				}
 			}
+			return .False
+		}
+		// Re-fetch because pattern index matching inside `_find_excess_property` may grow `c.store.objects`.
+		sobj = ct.store_object(&c.store, source)
+		tobj = ct.store_object(&c.store, target)
+		if sobj == nil || tobj == nil {
 			return .False
 		}
 	}
@@ -1013,7 +1190,7 @@ _relate_objects :: proc(
 	}
 
 	// Push active coinductive pair onto stack.
-	is_root := len(c.relater.source_stack) == 0
+	is_root := _is_relater_root(&c.relater)
 	_, _ = append(&c.relater.source_stack, source)
 	_, _ = append(&c.relater.target_stack, target)
 	defer {
@@ -1534,12 +1711,10 @@ _relate_tuples :: proc(
 	}
 
 	// Coinductive cycle guard for recursive tuple aliases (e.g. `type T = number | [T, T]`).
-	for i in 0 ..< len(c.relater.source_stack) {
-		if c.relater.source_stack[i] == source && c.relater.target_stack[i] == target {
-			return .Maybe
-		}
+	if _is_active_relation_pair(&c.relater, source, target) {
+		return .Maybe
 	}
-	is_root := len(c.relater.source_stack) == 0
+	is_root := _is_relater_root(&c.relater)
 	_, _ = append(&c.relater.source_stack, source)
 	_, _ = append(&c.relater.target_stack, target)
 	defer {
@@ -1547,9 +1722,11 @@ _relate_tuples :: proc(
 		_ = pop(&c.relater.target_stack)
 	}
 	res := _relate_tuples_body(c, source, target, kind)
-	if res == .Maybe && is_root {
+	if is_root {
 		clear(&c.relater.maybe_keys)
-		return .True
+		if res == .Maybe {
+			return .True
+		}
 	}
 	return res
 }
@@ -1751,12 +1928,17 @@ _relate_tuples_body :: proc(
 		for i in 0 ..< max_pre {
 			st_now := ct.store_tuple(&c.store, source)
 			tt_now := ct.store_tuple(&c.store, target)
-			se := st_now.elem_types[i] if i < s_pre else _unwrap_tuple_rest_elem(c, st_now.elem_types[s_rest_idx], st_now.elem_flags[s_rest_idx], true)
-			te := tt_now.elem_types[i] if i < t_pre else _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx], false)
-			if i < s_pre && (.Optional in st_now.elem_flags[i]) && c.opts.strict_null_checks {
+			// Copy tuple fields BEFORE calling `_unwrap_tuple_rest_elem` or `ct.make_union2` (which may grow `c.store.tuples`).
+			s_et := st_now.elem_types[i] if i < s_pre else st_now.elem_types[s_rest_idx]
+			s_ef := st_now.elem_flags[i] if i < s_pre else st_now.elem_flags[s_rest_idx]
+			t_et := tt_now.elem_types[i] if i < t_pre else tt_now.elem_types[t_rest_idx]
+			t_ef := tt_now.elem_flags[i] if i < t_pre else tt_now.elem_flags[t_rest_idx]
+			se := s_et if i < s_pre else _unwrap_tuple_rest_elem(c, s_et, s_ef, true)
+			te := t_et if i < t_pre else _unwrap_tuple_rest_elem(c, t_et, t_ef, false)
+			if i < s_pre && (.Optional in s_ef) && c.opts.strict_null_checks {
 				se, _ = ct.make_union2(&c.store, se, ct.TYPE_UNDEFINED)
 			}
-			if i < t_pre && (.Optional in tt_now.elem_flags[i]) && c.opts.strict_null_checks {
+			if i < t_pre && (.Optional in t_ef) && c.opts.strict_null_checks {
 				te, _ = ct.make_union2(&c.store, te, ct.TYPE_UNDEFINED)
 			}
 			r := _relate_types(c, se, te, kind, false)
@@ -1792,10 +1974,12 @@ _relate_tuples_body :: proc(
 			} else {
 				// Extra trailing elements in source (including second variadic `...U` in `[...T, ...U]`)
 				// must all be assignable to target's rest element.
+				t_rest_et := tt_now.elem_types[t_rest_idx]
+				t_rest_ef := tt_now.elem_flags[t_rest_idx]
 				if (.Variadic in s_ef) || (.Rest in s_ef) {
 					se = _unwrap_tuple_rest_elem(c, se, s_ef, true)
 				}
-				t_rest_el := _unwrap_tuple_rest_elem(c, tt_now.elem_types[t_rest_idx], tt_now.elem_flags[t_rest_idx], false)
+				t_rest_el := _unwrap_tuple_rest_elem(c, t_rest_et, t_rest_ef, false)
 				r = _relate_types(c, se, t_rest_el, kind, false)
 			}
 			if r == .False {
@@ -1903,14 +2087,22 @@ _relate_tuple_to_object :: proc(
 	if tup == nil {
 		return .False
 	}
+	// Copy scalar fields BEFORE any helper call that may grow `c.store.tuples`.
+	tup_is_readonly := tup.is_readonly
+	n := len(tup.elem_types)
 
 	// Tuple -> Array<T> / ReadonlyArray<T>.
 	if t_elem, t_ro, is_arr := get_array_element_type(c, target); is_arr {
-		if tup.is_readonly && !t_ro && kind != .Comparable {
+		if tup_is_readonly && !t_ro && kind != .Comparable {
 			return .False
 		}
-		// Copy element types to avoid aliasing across store growth.
-		n := len(tup.elem_types)
+		// Coinductive cycle guard for recursive tuple vs recursive array (e.g. `type RT = [RT]; type RA = RA[]`).
+		if _is_active_relation_pair(&c.relater, source, target) {
+			return .Maybe
+		}
+		is_root := _is_relater_root(&c.relater)
+		_, _ = append(&c.relater.source_stack, source)
+		_, _ = append(&c.relater.target_stack, target)
 		result := ct.Ternary.True
 		for i in 0 ..< n {
 			tup_now := ct.store_tuple(&c.store, source)
@@ -1923,9 +2115,18 @@ _relate_tuple_to_object :: proc(
 			}
 			r := _relate_types(c, et, t_elem, kind, false)
 			if r == .False {
-				return .False
+				result = .False
+				break
 			}
 			result = ct.ternary_and(result, r)
+		}
+		_ = pop(&c.relater.source_stack)
+		_ = pop(&c.relater.target_stack)
+		if is_root {
+			clear(&c.relater.maybe_keys)
+			if result == .Maybe {
+				return .True
+			}
 		}
 		return result
 	}
@@ -1933,7 +2134,7 @@ _relate_tuple_to_object :: proc(
 	// Tuple -> general Object (e.g. `{ length: number }`, `Iterable<T>`):
 	// convert tuple to its apparent Array<UnionOfElems> / ReadonlyArray<UnionOfElems>.
 	elem_union := _tuple_element_union(c, source)
-	arr_t := make_array_type(c, elem_union, tup.is_readonly)
+	arr_t := make_array_type(c, elem_union, tup_is_readonly)
 	return _relate_types(c, arr_t, target, kind, false)
 }
 
@@ -1943,13 +2144,16 @@ _tuple_element_union :: proc(c: ^Checker, tuple_id: ct.Type_Id) -> ct.Type_Id {
 	if tup == nil || len(tup.elem_types) == 0 {
 		return ct.TYPE_NEVER
 	}
-	elems, err := make([dynamic]ct.Type_Id, 0, len(tup.elem_types), c.heap_alloc)
+	// Copy arena-backed slice headers before calling helpers that may grow `c.store.tuples`.
+	elem_types := tup.elem_types
+	elem_flags := tup.elem_flags
+	elems, err := make([dynamic]ct.Type_Id, 0, len(elem_types), c.heap_alloc)
 	if err != nil {
 		return ct.TYPE_ANY
 	}
 	defer delete(elems)
-	for et, i in tup.elem_types {
-		ef := tup.elem_flags[i]
+	for et, i in elem_types {
+		ef := elem_flags[i]
 		t := et
 		if .Variadic in ef {
 			t = _unwrap_tuple_rest_elem(c, t, ef, true)
@@ -2035,16 +2239,49 @@ _relate_intersection_source_to_object :: proc(
 		return .True
 	}
 
+	// Coinductive cycle guard for recursive intersection aliases (e.g. `type Node = { a: number; next: Node } & { b: string }`).
+	if _is_active_relation_pair(&c.relater, source, target) {
+		return .Maybe
+	}
+	is_root := _is_relater_root(&c.relater)
+	_, _ = append(&c.relater.source_stack, source)
+	_, _ = append(&c.relater.target_stack, target)
+	defer {
+		_ = pop(&c.relater.source_stack)
+		_ = pop(&c.relater.target_stack)
+	}
+
 	// Copy member list because recursive calls may reallocate store slices.
 	m_stack: [16]ct.Type_Id = ---
 	m_copy, m_heap := _stack_or_heap_copy(members, m_stack[:], c.heap_alloc)
 	if len(m_copy) == 0 && len(members) > 0 {
+		if is_root {
+			clear(&c.relater.maybe_keys)
+		}
 		return .False
 	}
 	defer if m_heap {
 		delete(m_copy, c.heap_alloc)
 	}
 
+	result := _relate_intersection_source_to_object_body(c, source, m_copy, target, kind)
+	if is_root {
+		clear(&c.relater.maybe_keys)
+		if result == .Maybe {
+			return .True
+		}
+	}
+	return result
+}
+
+@(private = "file", require_results)
+_relate_intersection_source_to_object_body :: proc(
+	c: ^Checker,
+	source: ct.Type_Id,
+	m_copy: []ct.Type_Id,
+	target: ct.Type_Id,
+	kind: Relation_Kind,
+) -> ct.Ternary {
 	result := ct.Ternary.True
 
 	// Check every target property against the merged property across intersection constituents.
@@ -2197,6 +2434,41 @@ _relate_type_level :: proc(
 		}
 	}
 
+	// 4..7. Deferred type-level relations (Mapped, Conditional, Index, Indexed_Access):
+	// guard active `(source, target)` pair so recursive conditional/mapped/indexed-access
+	// base constraints (e.g. `C -> A | C`) terminate coinductively in O(1) instead of recursing unboundedly.
+	if sk == .Mapped || tk == .Mapped || sk == .Conditional || tk == .Conditional ||
+		sk == .Index || tk == .Index || sk == .Indexed_Access || tk == .Indexed_Access {
+		key := _pack_relater_pair(source, target)
+		if _is_active_deferred_pair(&c.relater, key) {
+			return .Maybe
+		}
+		is_root := _is_relater_root(&c.relater)
+		_, _ = append(&c.relater.active_deferred, key)
+		res := _relate_type_level_deferred(c, source, target, sk, tk, kind)
+		_ = pop(&c.relater.active_deferred)
+		if is_root {
+			clear(&c.relater.maybe_keys)
+			if res == .Maybe {
+				return .True
+			}
+		}
+		return res
+	}
+
+	if kind == .Comparable {
+		return .True
+	}
+	return .False
+}
+
+@(private = "file", require_results)
+_relate_type_level_deferred :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	sk, tk: ct.Type_Kind,
+	kind: Relation_Kind,
+) -> ct.Ternary {
 	// 4. Mapped types: resolve mapped object/tuple/array if concrete, or relate deferred homomorphic mapped types.
 	if sk == .Mapped && tk == .Mapped {
 		s_res := resolve_mapped_type(c, source)
@@ -2293,10 +2565,12 @@ _relate_type_level :: proc(
 	}
 	if tk == .Index && kind != .Identity {
 		if ti := ct.store_index_type(&c.store, target); ti != nil {
+			// Copy `ti.target` BEFORE `get_base_constraint_type` (which may grow `c.store.index_types`).
+			ti_target := ti.target
 			// Contravariance of `keyof`: `T <: base(T)` implies `keyof base(T) <: keyof T`,
 			// so e.g. `string <: keyof Props` when `Props extends Record<string, any>`.
-			base_t := get_base_constraint_type(c, ti.target)
-			if base_t != ti.target && base_t != ct.TYPE_NONE && base_t != ct.TYPE_ANY {
+			base_t := get_base_constraint_type(c, ti_target)
+			if base_t != ti_target && base_t != ct.TYPE_NONE && base_t != ct.TYPE_ANY {
 				base_keys := eval_keyof_type(c, base_t)
 				if base_keys != ct.TYPE_NONE && base_keys != ct.TYPE_NEVER && base_keys != target {
 					if r := _relate_types(c, source, base_keys, kind, false); r != .False {
@@ -2503,7 +2777,10 @@ _match_string_to_template_segments :: proc(
 }
 
 @(private = "file", require_results)
-_string_matches_template_hole :: proc(c: ^Checker, piece: string, hole: ct.Type_Id) -> bool {
+_string_matches_template_hole :: proc(c: ^Checker, piece: string, hole: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 16 {
+		return false
+	}
 	h := ct.store_header(&c.store, hole)
 	if h == nil {
 		return false
@@ -2553,14 +2830,17 @@ _string_matches_template_hole :: proc(c: ^Checker, piece: string, hole: ct.Type_
 	}
 	if h.kind == .String_Mapping {
 		if sm := ct.store_string_mapping(&c.store, hole); sm != nil {
-			transformed := transform_string_by_mapping(c, sm.kind, piece)
-			return transformed == piece && _string_matches_template_hole(c, piece, sm.target)
+			sm_kind := sm.kind
+			sm_target := sm.target
+			transformed := transform_string_by_mapping(c, sm_kind, piece)
+			return transformed == piece && _string_matches_template_hole(c, piece, sm_target, depth + 1)
 		}
 	}
 	if h.kind == .Union {
 		if u := ct.store_union(&c.store, hole); u != nil {
-			for m in u.types {
-				if _string_matches_template_hole(c, piece, m) {
+			u_types := u.types
+			for m in u_types {
+				if _string_matches_template_hole(c, piece, m, depth + 1) {
 					return true
 				}
 			}
@@ -2735,13 +3015,16 @@ _match_pattern_index_key :: proc(
 		return false
 	case .String_Mapping:
 		if sm := ct.store_string_mapping(&c.store, key_type); sm != nil {
-			transformed := transform_string_by_mapping(c, sm.kind, prop_str)
-			return transformed == prop_str && _match_pattern_index_key(c, sm.target, prop_str, depth + 1)
+			sm_kind := sm.kind
+			sm_target := sm.target
+			transformed := transform_string_by_mapping(c, sm_kind, prop_str)
+			return transformed == prop_str && _match_pattern_index_key(c, sm_target, prop_str, depth + 1)
 		}
 		return false
 	case .Union:
 		if u := ct.store_union(&c.store, key_type); u != nil {
-			for m in u.types {
+			u_types := u.types
+			for m in u_types {
 				if _match_pattern_index_key(c, m, prop_str, depth + 1) {
 					return true
 				}
@@ -2760,10 +3043,17 @@ _match_pattern_index_key :: proc(
 @(private = "file", require_results)
 _matches_any_pattern_index_info :: proc(
 	c: ^Checker,
-	tobj: ^ct.Object_Type_Data,
+	target: ct.Type_Id,
 	prop_str: string,
 ) -> bool {
-	for ii in tobj.index_infos {
+	tobj := ct.store_object(&c.store, target)
+	if tobj == nil {
+		return false
+	}
+	idx_count := len(tobj.index_infos)
+	for i in 0 ..< idx_count {
+		// Re-fetch because `_match_pattern_index_key` -> `get_type_param_constraint` may grow `c.store.objects`.
+		ii := ct.store_object(&c.store, target).index_infos[i]
 		if ii.key_type == ct.TYPE_STRING || ii.key_type == ct.TYPE_NUMBER ||
 			ii.key_type == ct.TYPE_ES_SYMBOL || ii.key_type == ct.TYPE_NONE {
 			continue
@@ -2778,9 +3068,13 @@ _matches_any_pattern_index_info :: proc(
 @(private = "file", require_results)
 _find_excess_property :: proc(
 	c: ^Checker,
-	source: ct.Type_Id,
-	sobj, tobj: ^ct.Object_Type_Data,
+	source, target: ct.Type_Id,
 ) -> (str.Atom, bool) {
+	sobj := ct.store_object(&c.store, source)
+	tobj := ct.store_object(&c.store, target)
+	if sobj == nil || tobj == nil {
+		return str.ATOM_NONE, false
+	}
 	// Target with string index signature allows arbitrary string properties.
 	if _, has_str_idx := _find_index_value_type(tobj, ct.TYPE_STRING); has_str_idx {
 		return str.ATOM_NONE, false
@@ -2804,12 +3098,15 @@ _find_excess_property :: proc(
 			}
 		}
 	}
-	for p in sobj.props {
+	s_prop_count := len(sobj.props)
+	for i in 0 ..< s_prop_count {
+		// Re-fetch because `_matches_any_pattern_index_info` may grow `c.store.objects`.
+		p := ct.store_object(&c.store, source).props[i]
 		prop_str := atom_str(c, p.name)
 		if is_jsx_attrs && _is_hyphenated_jsx_attr_name(prop_str) {
 			continue
 		}
-		if _, exists := ct.object_find_prop(tobj, p.name); exists {
+		if _, exists := ct.object_find_prop(ct.store_object(&c.store, target), p.name); exists {
 			continue
 		}
 		if _is_unique_symbol_key_str(prop_str) {
@@ -2821,7 +3118,7 @@ _find_excess_property :: proc(
 		if has_num_idx && _is_numeric_prop_name(prop_str) {
 			continue
 		}
-		if has_pattern_idx && _matches_any_pattern_index_info(c, tobj, prop_str) {
+		if has_pattern_idx && _matches_any_pattern_index_info(c, target, prop_str) {
 			continue
 		}
 		return p.name, true
@@ -2935,7 +3232,10 @@ _target_member_has_prop :: proc(
 					return true
 				}
 			} else {
-				for ii in tobj.index_infos {
+				idx_count := len(tobj.index_infos)
+				for i in 0 ..< idx_count {
+					// Re-fetch because `_match_pattern_index_key` may grow `c.store.objects`.
+					ii := ct.store_object(&c.store, tm).index_infos[i]
 					if ii.key_type == ct.TYPE_STRING {
 						return true
 					}
@@ -3570,11 +3870,11 @@ _get_homomorphic_mapped_source :: proc(
 @(private = "file", require_results)
 _is_identity_homomorphic_template :: proc(
 	c: ^Checker,
-	md: ^ct.Mapped_Data,
+	md: ct.Mapped_Data,
 	src: ct.Type_Id,
 	orig_target: ct.Type_Id,
 ) -> bool {
-	if md == nil || md.template_type == ct.TYPE_NONE {
+	if md.template_type == ct.TYPE_NONE {
 		return false
 	}
 	if ct.store_kind(&c.store, md.template_type) != .Indexed_Access {
@@ -3609,24 +3909,23 @@ _relate_deferred_homomorphic_mapped :: proc(
 	if smd == nil || tmd == nil {
 		return .False, false
 	}
-	s_opt := smd.optional_mod
-	s_ro := smd.readonly_mod
-	t_opt := tmd.optional_mod
-	t_ro := tmd.readonly_mod
-	if !_is_identity_homomorphic_template(c, smd, s_src, s_orig) || !_is_identity_homomorphic_template(c, tmd, t_src, t_orig) {
+	// Copy by value BEFORE `_is_identity_homomorphic_template` (which calls `instantiate_type` and may grow `c.store.mapped_types`).
+	s_md := smd^
+	t_md := tmd^
+	if !_is_identity_homomorphic_template(c, s_md, s_src, s_orig) || !_is_identity_homomorphic_template(c, t_md, t_src, t_orig) {
 		return .False, false
 	}
 	if kind == .Identity {
-		if s_opt != t_opt || s_ro != t_ro {
+		if s_md.optional_mod != t_md.optional_mod || s_md.readonly_mod != t_md.readonly_mod {
 			return .False, true
 		}
 		return _relate_types(c, s_src, t_src, .Identity, false), true
 	}
 	// Check optionality modifier monotonicity: target `-?` requires source `-?`; target unchanged rejects source `+?`.
-	if t_opt == .Remove && s_opt != .Remove {
+	if t_md.optional_mod == .Remove && s_md.optional_mod != .Remove {
 		return .False, true
 	}
-	if t_opt == .None && s_opt == .Add {
+	if t_md.optional_mod == .None && s_md.optional_mod == .Add {
 		return .False, true
 	}
 	return _relate_types(c, s_src, t_src, kind, false), true

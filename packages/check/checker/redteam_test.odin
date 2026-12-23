@@ -477,3 +477,145 @@ export = Mode;
 		_rt_expect_no_errors(t, &res)
 	}
 }
+
+@(test)
+test_redteam_recursive_conditional_base_constraint_no_stack_overflow :: proc(t: ^testing.T) {
+	// Regression for P0 SIGSEGV stack overflow discovered on Hono and Kysely:
+	// Deferred recursive conditional types whose base constraint (`true | false`) returns a union
+	// containing the conditional itself (or a mutually recursive conditional) previously spun
+	// infinitely between `_relate_types` (union distribution) and `_relate_type_level` (base_c).
+	t0 := time.now()
+	{
+		res := _rt_check_single(
+			t,
+			`
+// 1. Direct self-recursive conditional union (base constraint = number | RecUnion<T> | boolean)
+type RecUnion<T> = T extends string ? RecUnion<T> | number : boolean;
+function okUnion<T>(x: RecUnion<T>): number | boolean {
+	return x;
+}
+
+// 2. Self-recursive conditional returning object referencing itself
+type RecObj<T> = T extends object ? { a: RecObj<T> } : T;
+interface TargetObj { a: TargetObj; }
+function okObj<T extends TargetObj>(x: RecObj<T>): TargetObj {
+	return x;
+}
+
+// 3. Mutually recursive conditional unions (MutualA -> MutualB | number -> MutualA | number)
+type MutualA<T> = T extends string ? MutualB<T> | number : number;
+type MutualB<T> = T extends number ? MutualA<T> | number : number;
+function okMutual<T>(x: MutualA<T>): number {
+	return x;
+}
+
+// 4. Target-side recursive conditional ('source' checked against both branches of 'TargetCond<T>')
+type TargetCond<T> = T extends string ? TargetCond<T> | number : number;
+function okTarget<T>(x: number): TargetCond<T> {
+	return x;
+}
+
+// 5. Hono/Kysely-style deferred conditional chain with infer & union fallback
+type UnwrapDeep<T> = T extends Promise<infer U> ? UnwrapDeep<U> : T extends { value: infer V } ? UnwrapDeep<V> | string : string;
+function okChain<T>(x: UnwrapDeep<T>): string {
+	return x;
+}
+
+void [okUnion, okObj, okMutual, okTarget, okChain];
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_no_errors(t, &res)
+	}
+
+	// Negative soundness checks: recursive conditional cycle breaking must NOT blindly accept
+	// incompatible targets when a non-cyclic branch fails!
+	{
+		res := _rt_check_single(
+			t,
+			`
+type RecUnion<T> = T extends string ? RecUnion<T> | number : boolean;
+function badUnion<T>(x: RecUnion<T>): string {
+	return x;
+}
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res := _rt_check_single(
+			t,
+			`
+type MutualA<T> = T extends string ? MutualB<T> | number : number;
+type MutualB<T> = T extends number ? MutualA<T> | boolean : number;
+function badMutual<T>(x: MutualA<T>): string {
+	return x;
+}
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	elapsed_ms := time.duration_milliseconds(time.since(t0))
+	testing.expectf(t, elapsed_ms < 250.0, "recursive conditional relation took %.1fms (expected <250ms)", elapsed_ms)
+}
+
+@(test)
+test_redteam_recursive_intersection_tuple_and_type_param_cycles :: proc(t: ^testing.T) {
+	// Regression for additional stack-overflow cycles audited in relater.odin:
+	// 1. Recursive intersection source assigned to recursive object target
+	// 2. Recursive tuple assigned to recursive array
+	// 3. Circular type parameter constraints (`T extends U, U extends T`)
+	t0 := time.now()
+	{
+		res := _rt_check_single(
+			t,
+			`
+type RecNode = { a: number; next: RecNode } & { b: string };
+interface TargetNode { a: number; b: string; next: TargetNode; }
+declare const recNode: RecNode;
+const okNode: TargetNode = recNode;
+
+type RecTuple = [RecTuple];
+type RecArr = RecArr[];
+declare const recTuple: RecTuple;
+const okArr: RecArr = recTuple;
+
+void [okNode, okArr];
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_no_errors(t, &res)
+	}
+	{
+		res := _rt_check_single(
+			t,
+			`
+type RecNode = { a: number; next: RecNode } & { b: string };
+interface BadTargetNode { a: string; b: string; next: BadTargetNode; }
+declare const recNode: RecNode;
+const badNode: BadTargetNode = recNode;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res := _rt_check_single(
+			t,
+			`
+function cyclicTParams<T extends U, U extends T>(x: T): string {
+	return x;
+}
+void cyclicTParams;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		// Must terminate cleanly without stack overflow.
+		testing.expect(t, res.checker != nil, "checker must complete without crash")
+	}
+	elapsed_ms := time.duration_milliseconds(time.since(t0))
+	testing.expectf(t, elapsed_ms < 250.0, "recursive intersection/tuple/tparam cycles took %.1fms (expected <250ms)", elapsed_ms)
+}
