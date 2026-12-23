@@ -356,7 +356,11 @@ const bad: MiniContext<{ Variables: { x: string } }> = cNum;
 	_wp2_expect_ok(t, &res_big)
 	if res_big.checker != nil {
 		hv := get_type_param_variances(res_big.checker, _wp2_find_global_sym(res_big.checker, "HugeCond"))
-		testing.expect(t, len(hv) == 1 && (.Unmeasurable in hv[0]), "giant (>48 props) unmeasurable conditional must stay .Unmeasurable")
+		testing.expect(
+			t,
+			len(hv) == 1 && (.Unreliable in hv[0]) && (hv[0] & VARIANCE_MASK_BASE) == {.Covariant, .Contravariant},
+			"giant (>48 props) unmeasurable conditional must be Invariant | Unreliable",
+		)
 	}
 	testing.expectf(t, elapsed_ms < 200.0, "giant conditional guard must stay fast, got %.2fms", elapsed_ms)
 }

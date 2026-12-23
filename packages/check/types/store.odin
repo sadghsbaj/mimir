@@ -335,20 +335,31 @@ store_reserve_for_program :: proc(s: ^Type_Store, file_count: int) {
 	}
 	est_headers := clamp(file_count * 16, 1024, 8192)
 	est_objects := clamp(file_count * 6, 256, 2048)
+	est_members := est_objects / 2
 	est_sigs := clamp(file_count * 6, 256, 2048)
 	est_mappers := clamp(file_count * 3, 128, 1024)
 	est_lits := clamp(file_count * 2, 128, 512)
 	est_unions := clamp(file_count * 2, 128, 512)
 	est_tparams := clamp(file_count, 64, 512)
+	if file_count >= 64 {
+		est_headers = clamp(file_count * 48, 2048, 16384)
+		est_objects = clamp(file_count * 24, 512, 8192)
+		est_members = est_objects
+		est_sigs = clamp(file_count * 16, 512, 8192)
+	}
 
-	_ = reserve(&s.headers, est_headers)
-	_ = reserve(&s.objects, est_objects)
-	_ = reserve(&s.members, est_objects / 2)
-	_ = reserve(&s.signatures, est_sigs)
-	_ = reserve(&s.mappers, est_mappers)
-	_ = reserve(&s.literals, est_lits)
-	_ = reserve(&s.unions, est_unions)
-	_ = reserve(&s.type_params, est_tparams)
+	_ = non_zero_reserve(&s.headers, est_headers)
+	_ = non_zero_reserve(&s.objects, est_objects)
+	_ = non_zero_reserve(&s.members, est_members)
+	_ = non_zero_reserve(&s.signatures, est_sigs)
+	_ = non_zero_reserve(&s.mappers, est_mappers)
+	_ = non_zero_reserve(&s.literals, est_lits)
+	_ = non_zero_reserve(&s.unions, est_unions)
+	_ = non_zero_reserve(&s.intersections, est_unions)
+	_ = non_zero_reserve(&s.type_params, est_tparams)
+	if file_count >= 64 {
+		_ = non_zero_reserve(&s.index_types, clamp(file_count * 2, 64, 512))
+	}
 }
 
 // Estimate total heap-allocated bytes owned by Type_Store's pool_alloc containers & tables.

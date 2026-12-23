@@ -385,19 +385,34 @@ _type_from_tuple_type :: proc(
 		})
 		return tup_id
 	}
-	elem_types, e1 := make([]ct.Type_Id, count, c.heap_alloc)
-	elem_flags, e2 := make([]ct.Tuple_Elem_Flags, count, c.heap_alloc)
-	elem_names, e3 := make([]str.Atom, count, c.heap_alloc)
-	if e1 != nil || e2 != nil || e3 != nil {
-		delete(elem_types, c.heap_alloc)
-		delete(elem_flags, c.heap_alloc)
-		delete(elem_names, c.heap_alloc)
+	et_stack: [8]ct.Type_Id = ---
+	ef_stack: [8]ct.Tuple_Elem_Flags = ---
+	en_stack: [8]str.Atom = ---
+	elem_types, et_heap := _stack_or_heap_alloc(ct.Type_Id, et_stack[:], count, c.heap_alloc)
+	elem_flags, ef_heap := _stack_or_heap_alloc(ct.Tuple_Elem_Flags, ef_stack[:], count, c.heap_alloc)
+	elem_names, en_heap := _stack_or_heap_alloc(str.Atom, en_stack[:], count, c.heap_alloc)
+	if len(elem_types) != count || len(elem_flags) != count || len(elem_names) != count {
+		if et_heap {
+			delete(elem_types, c.heap_alloc)
+		}
+		if ef_heap {
+			delete(elem_flags, c.heap_alloc)
+		}
+		if en_heap {
+			delete(elem_names, c.heap_alloc)
+		}
 		return ct.TYPE_ERROR
 	}
 	defer {
-		delete(elem_types, c.heap_alloc)
-		delete(elem_flags, c.heap_alloc)
-		delete(elem_names, c.heap_alloc)
+		if et_heap {
+			delete(elem_types, c.heap_alloc)
+		}
+		if ef_heap {
+			delete(elem_flags, c.heap_alloc)
+		}
+		if en_heap {
+			delete(elem_names, c.heap_alloc)
+		}
 	}
 
 	has_names := false
@@ -1108,6 +1123,27 @@ _resolve_and_check_type_args_buf :: proc(
 	}
 
 	if provided < min_required || provided > len(tparams) {
+		// In TypeScript, `class Sub extends Map {}` / `class Sub extends Set {}` (an unparameterized
+		// class `extends` heritage expression targeting a generic interface+value constructor whose
+		// value-side construct signature accepts 0 type arguments, e.g. `MapConstructor`, `SetConstructor`,
+		// `ArrayConstructor`) is valid and defaults omitted type arguments to `any` (while `interface Foo extends Map {}`
+		// and `class Sub extends GenericClass {}` still report `T3143 type_arg_count_mismatch`).
+		if provided == 0 && _is_unparameterized_class_extends_ctor(c, file_id, span) {
+			args, on_heap = _stack_or_heap_alloc(ct.Type_Id, stack_buf, len(tparams), c.heap_alloc)
+			if len(args) != len(tparams) {
+				return nil, false, false
+			}
+			for i in 0 ..< len(tparams) {
+				tp := ct.store_type_param(&c.store, tparams[i])
+				def_t := tp.default_type if (tp != nil && tp.default_type != ct.TYPE_NONE) else ct.TYPE_ANY
+				if i > 0 && def_t != ct.TYPE_NONE && def_t != ct.TYPE_ANY {
+					mapper, _ := ct.make_array_mapper(&c.store, tparams[:i], args[:i])
+					def_t = instantiate_type(c, def_t, mapper)
+				}
+				args[i] = def_t
+			}
+			return args, on_heap, true
+		}
 		emit_diag(
 			c,
 			file_id,
@@ -1206,6 +1242,144 @@ _resolve_and_check_type_args :: proc(
 ) -> ([]ct.Type_Id, bool) {
 	args, _, ok := _resolve_and_check_type_args_buf(c, file_id, span, tparams, ta_node, nil)
 	return args, ok
+}
+
+// Resolve a heritage value expression (`Ident_Ref` or `Static_Member_Expr`, including `globalThis.X`)
+// to its canonical symbol for unparameterized `class Sub extends Map` constructor validation.
+@(private = "file", require_results)
+_resolve_class_extends_sym :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	context_node: syntax.Node_Id,
+	expr: ast.Expr,
+) -> binder.Symbol_Id {
+	#partial switch e in expr {
+	case ^ast.Ident_Ref:
+		if e == nil {
+			return binder.SYMBOL_ID_NONE
+		}
+		atom, ok := lookup_pb_atom(c, e.name)
+		if !ok {
+			return binder.SYMBOL_ID_NONE
+		}
+		return binder.resolve_name(
+			c.pb,
+			file_id,
+			context_node,
+			atom,
+			binder.SYMBOL_TYPE_MASK | binder.SYMBOL_VALUE_MASK | binder.SYMBOL_NAMESPACE_MASK | {.Alias},
+		)
+	case ^ast.Static_Member_Expr:
+		if e == nil {
+			return binder.SYMBOL_ID_NONE
+		}
+		left_sym := _resolve_class_extends_sym(c, file_id, context_node, e.object)
+		if left_sym != binder.SYMBOL_ID_NONE {
+			if resolved, ok := _resolve_alias(c, left_sym); ok {
+				left_sym = resolved
+			}
+			ls := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, left_sym))
+			if ls != nil && ls.exports != binder.SYMBOL_TABLE_ID_NONE {
+				ratom, ok := lookup_pb_atom(c, e.property.name)
+				if !ok {
+					return binder.SYMBOL_ID_NONE
+				}
+				if mem, found := binder.symbol_table_pool_get(&c.pb.tables, ls.exports, ratom); found {
+					return binder.get_canonical_symbol(c.pb, mem)
+				}
+				return binder.SYMBOL_ID_NONE
+			}
+		}
+		if lid, is_id := e.object.(^ast.Ident_Ref); is_id && lid != nil && lid.name == "globalThis" {
+			if ratom, ok := lookup_pb_atom(c, e.property.name); ok {
+				if g_sym, found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, ratom); found {
+					return binder.get_canonical_symbol(c.pb, g_sym)
+				}
+			}
+		}
+	}
+	return binder.SYMBOL_ID_NONE
+}
+
+// Return true iff we are currently resolving an unparameterized `class Sub extends Base` heritage
+// expression (never `interface Sub extends Base` or `implements`) whose base is a non-class
+// constructor value (e.g. `interface Map<K, V>` + `declare var Map: MapConstructor`) with at least
+// one construct signature accepting 0 type arguments.
+@(private = "file", require_results)
+_is_unparameterized_class_extends_ctor :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	span: sp.Span,
+) -> bool {
+	if len(c.resolution_stack) == 0 {
+		return false
+	}
+	top := c.resolution_stack[len(c.resolution_stack) - 1]
+	if top.kind != .Heritage {
+		return false
+	}
+	derived_sym := binder.get_symbol(c.pb, top.sym)
+	if derived_sym == nil || (.Class not_in derived_sym.flags) {
+		return false
+	}
+	it := binder.symbol_decl_iter(c.pb, derived_sym)
+	for ref in binder.symbol_decl_next(&it) {
+		if ref.file != file_id {
+			continue
+		}
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		d, is_cls := f.nodes[ref.node].(^ast.Class_Node)
+		if !is_cls || d == nil || d.super_class == nil || d.super_type_arguments != nil {
+			continue
+		}
+		if ast.expr_span(d.super_class) != span {
+			continue
+		}
+		base_sym := _resolve_class_extends_sym(c, file_id, d.id, d.super_class)
+		if base_sym == binder.SYMBOL_ID_NONE {
+			return false
+		}
+		if resolved, ok := _resolve_alias(c, base_sym); ok {
+			base_sym = resolved
+		}
+		base_sym = binder.get_canonical_symbol(c.pb, base_sym)
+		bs := binder.get_symbol(c.pb, base_sym)
+		// True `class Base<T>` still requires explicit type arguments (TS2314).
+		if bs == nil || (.Class in bs.flags) || (bs.flags & binder.SYMBOL_VALUE_MASK) == {} {
+			return false
+		}
+		ctor_t := get_type_of_symbol(c, base_sym)
+		if ctor_t == ct.TYPE_NONE || ctor_t == ct.TYPE_ERROR {
+			return false
+		}
+		if ctor_t == ct.TYPE_ANY {
+			return true
+		}
+		sbuf: _Sig_Buf
+		defer _sig_buf_destroy(&sbuf)
+		_collect_signatures_buf(c, ctor_t, true, &sbuf)
+		for sid in _sig_buf_slice(&sbuf) {
+			sig := ct.store_signature(&c.store, sid)
+			if sig == nil {
+				continue
+			}
+			sig_min := 0
+			for stp_id in sig.type_params {
+				stp := ct.store_type_param(&c.store, stp_id)
+				if stp == nil || stp.default_type == ct.TYPE_NONE {
+					sig_min += 1
+				}
+			}
+			if sig_min == 0 {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -2041,13 +2215,19 @@ _type_from_template_literal_type :: proc(
 	if n == nil || len(n.quasis) == 0 {
 		return ct.TYPE_STRING
 	}
-	texts, _ := make([]string, len(n.quasis), c.heap_alloc)
-	defer delete(texts, c.heap_alloc)
+	texts_stack: [9]string = ---
+	texts, texts_heap := _stack_or_heap_alloc(string, texts_stack[:], len(n.quasis), c.heap_alloc)
+	defer if texts_heap {
+		delete(texts, c.heap_alloc)
+	}
 	for &q, i in n.quasis {
 		texts[i] = string(q.cooked)
 	}
-	types, _ := make([]ct.Type_Id, len(n.types), c.heap_alloc)
-	defer delete(types, c.heap_alloc)
+	types_stack: [8]ct.Type_Id = ---
+	types, types_heap := _stack_or_heap_alloc(ct.Type_Id, types_stack[:], len(n.types), c.heap_alloc)
+	defer if types_heap {
+		delete(types, c.heap_alloc)
+	}
 	for t, i in n.types {
 		types[i] = get_type_from_type_node(c, file_id, t)
 	}
@@ -3781,12 +3961,16 @@ _instantiate_type_body :: proc(
 			return type_id, false
 		}
 		hits_before := c.instantiation_limit_hits
-		t_copy, _ := make([]ct.Type_Id, len(tpl.types), c.heap_alloc)
-		defer delete(t_copy, c.heap_alloc)
-		copy(t_copy, tpl.types)
-		texts_copy, _ := make([]string, len(tpl.texts), c.heap_alloc)
-		defer delete(texts_copy, c.heap_alloc)
-		copy(texts_copy, tpl.texts)
+		t_stack: [8]ct.Type_Id = ---
+		t_copy, t_heap := _stack_or_heap_copy(tpl.types, t_stack[:], c.heap_alloc)
+		defer if t_heap {
+			delete(t_copy, c.heap_alloc)
+		}
+		texts_stack: [9]string = ---
+		texts_copy, texts_heap := _stack_or_heap_copy(tpl.texts, texts_stack[:], c.heap_alloc)
+		defer if texts_heap {
+			delete(texts_copy, c.heap_alloc)
+		}
 		changed := false
 		for t, i in t_copy {
 			it := instantiate_type(c, t, mapper_id)
@@ -4165,11 +4349,15 @@ _node_possibly_refs_param :: proc(
 		tp_name = tp_name,
 		is_this = is_this,
 	}
-	ctx: ast.Walk_Ctx
-	ast.walk_ctx_init(&ctx, c.heap_alloc, &state)
-	defer ast.walk_ctx_destroy(&ctx)
+	wctx := &c.scratch_walk_ctx
+	wctx.user_data = &state
+	clear(&wctx.inline_ancestors)
+	clear(&wctx.overflow_ancestors)
+	wctx.depth = 0
+	wctx.call_depth = 0
+	wctx.stopped = false
 	v := ast.Visitor{enter_node = _tp_ref_enter_node}
-	ast.walk_node(node, &v, &ctx)
+	ast.walk_node(node, &v, wctx)
 	return state.found
 }
 
@@ -4187,11 +4375,15 @@ _ts_type_possibly_refs_param :: proc(
 		tp_name = tp_name,
 		is_this = is_this,
 	}
-	ctx: ast.Walk_Ctx
-	ast.walk_ctx_init(&ctx, c.heap_alloc, &state)
-	defer ast.walk_ctx_destroy(&ctx)
+	wctx := &c.scratch_walk_ctx
+	wctx.user_data = &state
+	clear(&wctx.inline_ancestors)
+	clear(&wctx.overflow_ancestors)
+	wctx.depth = 0
+	wctx.call_depth = 0
+	wctx.stopped = false
 	v := ast.Visitor{enter_node = _tp_ref_enter_node}
-	ast.walk_ts_type(tn, &v, &ctx)
+	ast.walk_ts_type(tn, &v, wctx)
 	return state.found
 }
 

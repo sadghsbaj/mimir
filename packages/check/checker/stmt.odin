@@ -920,7 +920,60 @@ _check_function_declaration :: proc(
 	if !is_method && c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
 		_check_function_overloads_compat(c, file_id, fn)
 	}
+	is_gen := .Generator in fn.flags
+	if explicit_ret == ct.TYPE_NONE && is_gen {
+		returns, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
+		defer delete(returns)
+		_check_function_body(c, file_id, fn, explicit_ret, ctor_class_sym, is_method, &returns)
+		raw_ret := ct.TYPE_VOID
+		if len(returns) > 0 {
+			u, _ := ct.make_union(&c.store, returns[:])
+			raw_ret = widen_fresh_type(c, u)
+		}
+		gen_t := _infer_generator_return_type(c, file_id, fn.body.statements, raw_ret, .Async in fn.flags, ct.TYPE_NONE)
+		_patch_inferred_generator_symbol_return(c, file_id, fn, gen_t, is_method)
+		return
+	}
 	_check_function_body(c, file_id, fn, explicit_ret, ctor_class_sym, is_method)
+}
+
+@(private = "file")
+_patch_inferred_generator_symbol_return :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	fn: ^ast.Function_Node,
+	gen_t: ct.Type_Id,
+	is_method: bool,
+) {
+	if fn == nil || gen_t == ct.TYPE_NONE || gen_t == ct.TYPE_ERROR {
+		return
+	}
+	sym_id := _node_symbol(c, file_id, fn.id)
+	if sym_id == binder.SYMBOL_ID_NONE && is_method {
+		f := binder.get_file(c.pb, file_id)
+		if f != nil && int(fn.id) < len(f.parents) {
+			par_id := f.parents[fn.id]
+			if par_id != syntax.NODE_ID_NONE {
+				sym_id = _node_symbol(c, file_id, par_id)
+			}
+		}
+	}
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	fn_t := get_type_of_symbol(c, sym_id)
+	obj := ct.store_object(&c.store, fn_t)
+	if obj == nil {
+		return
+	}
+	sigs := ct.object_call_sigs(&c.store, obj)
+	for sid in sigs {
+		sig := ct.store_signature(&c.store, sid)
+		if sig != nil && sig.decl.file == file_id && (sig.decl.node == fn.id || len(sigs) == 1) {
+			sig.return_type = gen_t
+			break
+		}
+	}
 }
 
 @(private = "package")
@@ -931,6 +984,7 @@ _check_function_body :: proc(
 	explicit_ret: ct.Type_Id,
 	ctor_class_sym: binder.Symbol_Id = binder.SYMBOL_ID_NONE,
 	preserve_this: bool = true,
+	inferred_returns: ^[dynamic]ct.Type_Id = nil,
 ) {
 	if fn == nil || fn.body == nil {
 		return
@@ -947,7 +1001,7 @@ _check_function_body :: proc(
 	save_ctor := c.in_constructor_of_class
 
 	c.cur_return_type = explicit_ret
-	c.cur_inferred_returns = nil
+	c.cur_inferred_returns = inferred_returns
 	c.in_async = is_async
 	c.in_generator = is_gen
 	c.in_non_arrow_fn = true

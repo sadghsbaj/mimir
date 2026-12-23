@@ -722,6 +722,14 @@ get_flow_type_of_member :: proc(
 	if declared_t == ct.TYPE_NONE || declared_t == ct.TYPE_ERROR {
 		return declared_t
 	}
+	// Pure non-reference callable object types (anonymous functions/methods with no extra
+	// properties) cannot be refined further by control-flow analysis.
+	if h := ct.store_header(&c.store, declared_t); h != nil && h.kind == .Object && .Reference not_in h.object_flags {
+		if obj := ct.store_object(&c.store, declared_t); obj != nil &&
+			len(ct.object_call_sigs(&c.store, obj)) > 0 && len(ct.object_props(&c.store, obj)) == 0 {
+			return declared_t
+		}
+	}
 	node_id := ast.expr_id(expr)
 	f := binder.get_file(c.pb, file_id)
 	if f == nil || node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.node_flow) {
@@ -1316,21 +1324,189 @@ _can_flow_cross_closure :: proc(
 	if sym.value_declaration.file != file_id {
 		return is_const
 	}
-	// If non-const, require zero assignments/updates anywhere in this file.
-	if !is_const {
-		if (sym.flags & binder.SYMBOL_VARIABLE_MASK) == {} {
-			return false
-		}
-		if _is_symbol_mutated_in_file(c, file_id, sym_id) {
-			return false
-		}
-	}
 	// Only cross into enclosing flow if the symbol is NOT declared inside this closure.
 	f := binder.get_file(c.pb, file_id)
 	if f == nil {
 		return false
 	}
-	return !_node_is_descendant_of(f, sym.value_declaration.node, closure_node_id)
+	if _node_is_descendant_of(f, sym.value_declaration.node, closure_node_id) {
+		return false
+	}
+	// If non-const, allow crossing when never mutated in this file OR when every mutation
+	// strictly precedes `closure_node_id` in the same function container (and outside any
+	// loop enclosing `closure_node_id` without enclosing `sym`'s declaration — matching tsgo).
+	if !is_const {
+		if (sym.flags & binder.SYMBOL_VARIABLE_MASK) == {} {
+			return false
+		}
+		if _is_symbol_mutated_in_file(c, file_id, sym_id) {
+			return _is_symbol_safe_after_last_assignment(c, file_id, f, closure_node_id, sym_id, sym)
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_is_formal_param_decl :: proc "contextless" (f: ^binder.File_Bind_Result, node_id: syntax.Node_Id) -> bool {
+	cur := node_id
+	for _ in 0 ..< 16 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return false
+		}
+		#partial switch _ in f.nodes[cur] {
+		case ^ast.Formal_Parameter, ^ast.Formal_Parameter_Rest:
+			return true
+		case ^ast.Variable_Declaration, ^ast.Function_Node, ^ast.Arrow_Function_Expr, ^ast.Block_Stmt, ^ast.Program:
+			return false
+		}
+		if int(cur) >= len(f.parents) {
+			return false
+		}
+		cur = f.parents[cur]
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_flow_node_mutates_sym :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	node_id: syntax.Node_Id,
+	sym_id: binder.Symbol_Id,
+	decl_node: syntax.Node_Id,
+) -> bool {
+	if node_id == syntax.NODE_ID_NONE || node_id == decl_node || int(node_id) >= len(f.nodes) {
+		return false
+	}
+	#partial switch n in f.nodes[node_id] {
+	case ^ast.Ident_Ref:
+		if n != nil {
+			if atom, ok := lookup_pb_atom(c, n.name); ok {
+				sid := binder.resolve_name(c.pb, file_id, n.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+				return sid != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, sid) == sym_id
+			}
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if n != nil {
+			if ir, ok := ast.expr_without_parens(n.expression).(^ast.Ident_Ref); ok && ir != nil {
+				if atom, ok2 := lookup_pb_atom(c, ir.name); ok2 {
+					sid := binder.resolve_name(c.pb, file_id, ir.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+					return sid != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, sid) == sym_id
+				}
+			}
+		}
+	case ^ast.Update_Expr:
+		if n != nil {
+			#partial switch t in n.argument {
+			case ^ast.Ident_Ref:
+				if t != nil {
+					if atom, ok := lookup_pb_atom(c, t.name); ok {
+						sid := binder.resolve_name(c.pb, file_id, t.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+						return sid != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, sid) == sym_id
+					}
+				}
+			case ^ast.Ts_Non_Null_Expr:
+				if t != nil {
+					if ir, ok := ast.expr_without_parens(t.expression).(^ast.Ident_Ref); ok && ir != nil {
+						if atom, ok2 := lookup_pb_atom(c, ir.name); ok2 {
+							sid := binder.resolve_name(c.pb, file_id, ir.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+							return sid != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, sid) == sym_id
+						}
+					}
+				}
+			}
+		}
+	case ^ast.Variable_Declarator:
+		if n != nil {
+			ds := _node_symbol(c, file_id, n.id)
+			return ds != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, ds) == sym_id
+		}
+	case ^ast.Binding_Ident:
+		if n != nil {
+			bs := _node_symbol(c, file_id, n.id)
+			return bs != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, bs) == sym_id
+		}
+	}
+	return false
+}
+
+// Sound effectively-const closure narrowing for deferred single-assignment `let` bindings
+// (`let storage: S | undefined; try { storage = getStorage(); } catch { return; }`) and
+// single-default-normalized formal parameters (`if (!x) x = fallback;`):
+// a closure at `closure_node_id` inherits narrowed enclosing flow when the binding has
+// no initializer (or is a parameter) and its sole mutation in the file occurs strictly
+// before `closure_node_id`, in the same function container as `sym`'s declaration, and
+// not inside a loop enclosing `closure_node_id` that does not also enclose `sym`'s
+// declaration.
+@(private = "file", require_results)
+_is_symbol_safe_after_last_assignment :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	closure_node_id: syntax.Node_Id,
+	sym_id: binder.Symbol_Id,
+	sym: ^binder.Check_Symbol,
+) -> bool {
+	if closure_node_id == syntax.NODE_ID_NONE || int(closure_node_id) >= len(f.nodes) {
+		return false
+	}
+	decl_node := sym.value_declaration.node
+	if decl_node == syntax.NODE_ID_NONE || int(decl_node) >= len(f.nodes) {
+		return false
+	}
+	is_deferred_let := false
+	if .Block_Scoped_Variable in sym.flags {
+		if vd, is_vd := f.nodes[decl_node].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init == nil {
+			is_deferred_let = true
+		}
+	}
+	is_param := !is_deferred_let && _is_formal_param_decl(f, decl_node)
+	if !is_deferred_let && !is_param {
+		return false
+	}
+	closure_span := ast.node_span(f.nodes[closure_node_id])
+	decl_fn := _enclosing_flow_container(f, decl_node)
+
+	assign_count := 0
+	for fn in f.flow_nodes {
+		if .Assignment not_in fn.flags {
+			continue
+		}
+		if !_flow_node_mutates_sym(c, file_id, f, fn.node, sym_id, decl_node) {
+			continue
+		}
+		assign_count += 1
+		if assign_count > 1 {
+			return false
+		}
+		assign_span := ast.node_span(f.nodes[fn.node])
+		if assign_span.end > closure_span.start {
+			return false
+		}
+		if _enclosing_flow_container(f, fn.node) != decl_fn {
+			return false
+		}
+		// Reject if the assignment is inside a loop that encloses the closure without enclosing `decl_node`.
+		cur := fn.node
+		for _ in 0 ..< 128 {
+			if cur == syntax.NODE_ID_NONE || cur == decl_fn || int(cur) >= len(f.parents) {
+				break
+			}
+			par := f.parents[cur]
+			if par == syntax.NODE_ID_NONE || par == decl_fn || int(par) >= len(f.nodes) {
+				break
+			}
+			#partial switch _ in f.nodes[par] {
+			case ^ast.For_Stmt, ^ast.For_In_Stmt, ^ast.For_Of_Stmt, ^ast.While_Stmt, ^ast.Do_While_Stmt:
+				if !_node_is_descendant_of(f, decl_node, par) && _node_is_descendant_of(f, closure_node_id, par) {
+					return false
+				}
+			}
+			cur = par
+		}
+	}
+	return assign_count == 1
 }
 
 @(private = "file", require_results)
@@ -4594,6 +4770,27 @@ _check_definite_assignment :: proc(
 	if _enclosing_flow_container(f, ref_node_id) != _enclosing_flow_container(f, vd.id) {
 		return
 	}
+	// `ident!` (definite-assignment / non-null assertion) suppresses `used_before_assigned`
+	// (matching tsgo, e.g. `let resolve; new Promise(r => { resolve = r }); return resolve!;`).
+	if int(ref_node_id) < len(f.parents) {
+		cur := f.parents[ref_node_id]
+		for _ in 0 ..< 16 {
+			if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+				break
+			}
+			#partial switch _ in f.nodes[cur] {
+			case ^ast.Paren_Expr:
+				if int(cur) >= len(f.parents) {
+					break
+				}
+				cur = f.parents[cur]
+				continue
+			case ^ast.Ts_Non_Null_Expr:
+				return
+			}
+			break
+		}
+	}
 
 	if !is_symbol_definitely_assigned(c, file_id, flow_id, sym_id) && is_flow_reachable(c, file_id, flow_id) {
 		span := ast.node_span(f.nodes[ref_node_id])
@@ -5868,6 +6065,12 @@ _is_symbol_mutated_in_file :: proc(
 		return true
 	}
 	canon := binder.get_canonical_symbol(c.pb, sym_id)
+	// O(1) fast-exit for non-assignable / immutable declarations (avoids scanning file flow nodes).
+	if sym := binder.get_symbol(c.pb, canon); sym != nil {
+		if (sym.flags & {.Function, .Class, .Regular_Enum, .Const_Enum, .Value_Module, .Namespace_Module, .Alias, .Const_Variable}) != {} {
+			return false
+		}
+	}
 	fs := &c.flow_state
 	if len(fs.mutated_by_file) == 0 && len(c.pb.files) > 0 {
 		arr, err := make([]File_Mutated_Symbols, len(c.pb.files), arena.allocator(&c.arena))
@@ -6695,9 +6898,6 @@ infer_type_predicate_from_expr :: proc(
 			continue
 		}
 		canon_sym := binder.get_canonical_symbol(c.pb, p.symbol)
-		if _is_symbol_mutated_in_file(c, file_id, canon_sym) {
-			continue
-		}
 
 		w := _Flow_Walk{
 			c             = c,
@@ -6720,6 +6920,12 @@ infer_type_predicate_from_expr :: proc(
 
 		// Must be strictly narrower than the parameter's declared type.
 		if is_type_assignable_to(c, param_t, narrowed_true) {
+			continue
+		}
+
+		// Check parameter mutation AFTER narrowing succeeds so plain non-narrowing arrows
+		// (e.g. `score => score < 0`) never trigger `_compute_file_mutated_symbols`.
+		if _is_symbol_mutated_in_file(c, file_id, canon_sym) {
 			continue
 		}
 

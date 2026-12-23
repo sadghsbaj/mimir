@@ -2403,13 +2403,17 @@ _invalidate_expr_node_cache :: proc(c: ^Checker, file_id: binder.File_Id, expr: 
 	if len(nt) == 0 {
 		return
 	}
-	wctx: ast.Walk_Ctx
-	ast.walk_ctx_init(&wctx, c.heap_alloc, &nt)
-	defer ast.walk_ctx_destroy(&wctx)
+	wctx := &c.scratch_walk_ctx
+	wctx.user_data = &nt
+	clear(&wctx.inline_ancestors)
+	clear(&wctx.overflow_ancestors)
+	wctx.depth = 0
+	wctx.call_depth = 0
+	wctx.stopped = false
 	v := ast.Visitor{
 		enter_node = _invalidate_node_enter,
 	}
-	ast.walk_expr(expr, &v, &wctx)
+	ast.walk_expr(expr, &v, wctx)
 }
 
 // =============================================================================
@@ -3074,12 +3078,14 @@ _infer_to_intersection :: proc(
 	if inter == nil || len(inter.types) == 0 {
 		return
 	}
-	targets, err := make([]ct.Type_Id, len(inter.types), c.heap_alloc)
-	if err != nil {
+	t_stack: [8]ct.Type_Id = ---
+	targets, t_heap := _stack_or_heap_copy(inter.types, t_stack[:], c.heap_alloc)
+	if len(targets) != len(inter.types) {
 		return
 	}
-	defer delete(targets, c.heap_alloc)
-	copy(targets, inter.types)
+	defer if t_heap {
+		delete(targets, c.heap_alloc)
+	}
 
 	naked_count := 0
 	for t in targets {
@@ -3225,19 +3231,27 @@ _reverse_infer_homomorphic_mapped :: proc(
 			return ct.TYPE_NONE, false
 		}
 		n := len(st.elem_types)
-		s_elems, e1 := make([]ct.Type_Id, n, c.heap_alloc)
-		s_flags, e2 := make([]ct.Tuple_Elem_Flags, n, c.heap_alloc)
-		if e1 != nil || e2 != nil {
-			delete(s_elems, c.heap_alloc)
-			delete(s_flags, c.heap_alloc)
+		se_stack: [8]ct.Type_Id = ---
+		sf_stack: [8]ct.Tuple_Elem_Flags = ---
+		s_elems, se_heap := _stack_or_heap_copy(st.elem_types, se_stack[:], c.heap_alloc)
+		s_flags, sf_heap := _stack_or_heap_copy(st.elem_flags, sf_stack[:], c.heap_alloc)
+		if len(s_elems) != n || len(s_flags) != n {
+			if se_heap {
+				delete(s_elems, c.heap_alloc)
+			}
+			if sf_heap {
+				delete(s_flags, c.heap_alloc)
+			}
 			return ct.TYPE_NONE, false
 		}
 		defer {
-			delete(s_elems, c.heap_alloc)
-			delete(s_flags, c.heap_alloc)
+			if se_heap {
+				delete(s_elems, c.heap_alloc)
+			}
+			if sf_heap {
+				delete(s_flags, c.heap_alloc)
+			}
 		}
-		copy(s_elems, st.elem_types)
-		copy(s_flags, st.elem_flags)
 		s_ro := st.is_readonly
 
 		for el, i in s_elems {
@@ -3266,19 +3280,23 @@ _reverse_infer_homomorphic_mapped :: proc(
 		return ct.TYPE_NONE, false
 	}
 
-	props_snap, p_err := make([]ct.Prop_Info, len(s_props), c.heap_alloc)
-	if p_err != nil {
+	ps_stack: [16]ct.Prop_Info = ---
+	props_snap, ps_heap := _stack_or_heap_copy(s_props, ps_stack[:], c.heap_alloc)
+	if len(props_snap) != len(s_props) {
 		return ct.TYPE_NONE, false
 	}
-	defer delete(props_snap, c.heap_alloc)
-	copy(props_snap, s_props)
+	defer if ps_heap {
+		delete(props_snap, c.heap_alloc)
+	}
 
-	idx_snap, i_err := make([]ct.Index_Info, len(s_idxs), c.heap_alloc)
-	if i_err != nil {
+	is_stack: [4]ct.Index_Info = ---
+	idx_snap, is_heap := _stack_or_heap_copy(s_idxs, is_stack[:], c.heap_alloc)
+	if len(idx_snap) != len(s_idxs) {
 		return ct.TYPE_NONE, false
 	}
-	defer delete(idx_snap, c.heap_alloc)
-	copy(idx_snap, s_idxs)
+	defer if is_heap {
+		delete(idx_snap, c.heap_alloc)
+	}
 
 	rev_id, r_err := ct.make_object_type(&c.store, {.Anonymous, .Reverse_Mapped, .Members_Resolved, .Base_Types_Resolved})
 	if r_err != nil {

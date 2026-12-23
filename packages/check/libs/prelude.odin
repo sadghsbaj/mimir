@@ -156,7 +156,7 @@ interface IArguments {
 	[index: number]: any;
 	length: number;
 	callee: Function;
-	[Symbol.iterator](): IterableIterator<any>;
+	[Symbol.iterator](): ArrayIterator<any>;
 }
 
 type _StrNum = (searchString: string, position?: number) => number;
@@ -183,7 +183,7 @@ interface String {
 	substring(start: number, end?: number): string;
 	split(splitter: string | RegExp, limit?: number): string[];
 	match(matcher: string | RegExp): RegExpMatchArray | null;
-	matchAll(regexp: RegExp): IterableIterator<RegExpExecArray>;
+	matchAll(regexp: RegExp): RegExpStringIterator<RegExpExecArray>;
 	normalize(form?: "NFC" | "NFD" | "NFKC" | "NFKD" | (string & {})): string;
 	replace: _StrRep;
 	replaceAll: _StrRep;
@@ -200,7 +200,7 @@ interface String {
 	repeat(count: number): string;
 	at(index: number): string | undefined;
 	localeCompare(that: string, locales?: string | string[], options?: any): number;
-	[Symbol.iterator](): IterableIterator<string>;
+	[Symbol.iterator](): StringIterator<string>;
 }
 
 interface StringConstructor {
@@ -488,15 +488,43 @@ interface Iterator<T, TReturn = any, TNext = any> {
 	throw?(e?: any): IteratorResult<T, TReturn>;
 }
 
-interface Iterable<T> {
-	[Symbol.iterator](): Iterator<T>;
+interface Iterable<T, TReturn = any, TNext = any> {
+	[Symbol.iterator](): Iterator<T, TReturn, TNext>;
 }
 
-interface IterableIterator<T> extends Iterator<T>, Iterable<T> {
-	[Symbol.iterator](): IterableIterator<T>;
+interface IterableIterator<T, TReturn = any, TNext = any> extends Iterator<T, TReturn, TNext>, Iterable<T, TReturn, TNext> {
+	[Symbol.iterator](): IterableIterator<T, TReturn, TNext>;
 }
 
-interface Generator<T = unknown, TReturn = any, TNext = any> extends Iterator<T, TReturn, TNext>, Iterable<T> {
+interface IteratorObject<T, TReturn = unknown, TNext = unknown> extends Iterator<T, TReturn, TNext>, Iterable<T, TReturn, TNext> {
+	[Symbol.iterator](): IteratorObject<T, TReturn, TNext>;
+}
+
+type BuiltinIteratorReturn = undefined;
+
+interface ArrayIterator<T> extends IteratorObject<T, BuiltinIteratorReturn, unknown> {
+	[Symbol.iterator](): ArrayIterator<T>;
+}
+
+interface MapIterator<T> extends IteratorObject<T, BuiltinIteratorReturn, unknown> {
+	[Symbol.iterator](): MapIterator<T>;
+}
+
+interface SetIterator<T> extends IteratorObject<T, BuiltinIteratorReturn, unknown> {
+	[Symbol.iterator](): SetIterator<T>;
+}
+
+interface StringIterator<T> extends IteratorObject<T, BuiltinIteratorReturn, unknown> {
+	[Symbol.iterator](): StringIterator<T>;
+}
+
+interface RegExpStringIterator<T> extends IteratorObject<T, BuiltinIteratorReturn, unknown> {
+	[Symbol.iterator](): RegExpStringIterator<T>;
+}
+
+interface Generator<T = unknown, TReturn = any, TNext = any> extends IteratorObject<T, TReturn, TNext> {
+	next(): IteratorResult<T, TReturn>;
+	next(value: TNext): IteratorResult<T, TReturn>;
 	return(value: TReturn): IteratorResult<T, TReturn>;
 	throw(e: any): IteratorResult<T, TReturn>;
 	[Symbol.iterator](): Generator<T, TReturn, TNext>;
@@ -509,15 +537,21 @@ interface AsyncIterator<T, TReturn = any, TNext = any> {
 	throw?(e?: any): Promise<IteratorResult<T, TReturn>>;
 }
 
-interface AsyncIterable<T> {
-	[Symbol.asyncIterator](): AsyncIterator<T>;
+interface AsyncIterable<T, TReturn = any, TNext = any> {
+	[Symbol.asyncIterator](): AsyncIterator<T, TReturn, TNext>;
 }
 
-interface AsyncIterableIterator<T> extends AsyncIterator<T>, AsyncIterable<T> {
-	[Symbol.asyncIterator](): AsyncIterableIterator<T>;
+interface AsyncIterableIterator<T, TReturn = any, TNext = any> extends AsyncIterator<T, TReturn, TNext>, AsyncIterable<T, TReturn, TNext> {
+	[Symbol.asyncIterator](): AsyncIterableIterator<T, TReturn, TNext>;
 }
 
-interface AsyncGenerator<T = unknown, TReturn = any, TNext = any> extends AsyncIterator<T, TReturn, TNext>, AsyncIterable<T> {
+interface AsyncIteratorObject<T, TReturn = unknown, TNext = unknown> extends AsyncIterator<T, TReturn, TNext>, AsyncIterable<T, TReturn, TNext> {
+	[Symbol.asyncIterator](): AsyncIteratorObject<T, TReturn, TNext>;
+}
+
+interface AsyncGenerator<T = unknown, TReturn = any, TNext = any> extends AsyncIteratorObject<T, TReturn, TNext> {
+	next(): Promise<IteratorResult<T, TReturn>>;
+	next(value: TNext): Promise<IteratorResult<T, TReturn>>;
 	return(value: TReturn | PromiseLike<TReturn>): Promise<IteratorResult<T, TReturn>>;
 	throw(e: any): Promise<IteratorResult<T, TReturn>>;
 	[Symbol.asyncIterator](): AsyncGenerator<T, TReturn, TNext>;
@@ -589,10 +623,10 @@ interface ReadonlyArray<T> {
 	toSpliced(start: number, deleteCount?: number): T[];
 	toSpliced(start: number, deleteCount: number, ...items: T[]): T[];
 	with(index: number, value: T): T[];
-	entries(): IterableIterator<[number, T]>;
-	keys(): IterableIterator<number>;
-	values(): IterableIterator<T>;
-	[Symbol.iterator](): IterableIterator<T>;
+	entries(): ArrayIterator<[number, T]>;
+	keys(): ArrayIterator<number>;
+	values(): ArrayIterator<T>;
+	[Symbol.iterator](): ArrayIterator<T>;
 }
 
 interface Array<T> {
@@ -642,10 +676,10 @@ interface Array<T> {
 	toSpliced(start: number, deleteCount?: number): T[];
 	toSpliced(start: number, deleteCount: number, ...items: T[]): T[];
 	with(index: number, value: T): T[];
-	entries(): IterableIterator<[number, T]>;
-	keys(): IterableIterator<number>;
-	values(): IterableIterator<T>;
-	[Symbol.iterator](): IterableIterator<T>;
+	entries(): ArrayIterator<[number, T]>;
+	keys(): ArrayIterator<number>;
+	values(): ArrayIterator<T>;
+	[Symbol.iterator](): ArrayIterator<T>;
 }
 
 interface ArrayConstructor {
@@ -715,10 +749,10 @@ interface ReadonlyMap<K, V> extends Iterable<[K, V]> {
 	get(key: K): V | undefined;
 	has(key: K): boolean;
 	readonly size: number;
-	entries(): IterableIterator<[K, V]>;
-	keys(): IterableIterator<K>;
-	values(): IterableIterator<V>;
-	[Symbol.iterator](): IterableIterator<[K, V]>;
+	entries(): MapIterator<[K, V]>;
+	keys(): MapIterator<K>;
+	values(): MapIterator<V>;
+	[Symbol.iterator](): MapIterator<[K, V]>;
 }
 
 interface Map<K, V> extends ReadonlyMap<K, V> {
@@ -740,10 +774,10 @@ interface ReadonlySet<T> extends Iterable<T> {
 	forEach(callbackfn: _ForEachCb<T, T, ReadonlySet<T>>, thisArg?: any): void;
 	has(value: T): boolean;
 	readonly size: number;
-	entries(): IterableIterator<[T, T]>;
-	keys(): IterableIterator<T>;
-	values(): IterableIterator<T>;
-	[Symbol.iterator](): IterableIterator<T>;
+	entries(): SetIterator<[T, T]>;
+	keys(): SetIterator<T>;
+	values(): SetIterator<T>;
+	[Symbol.iterator](): SetIterator<T>;
 }
 
 interface Set<T> extends ReadonlySet<T> {
@@ -917,10 +951,10 @@ interface _TypedArray<TSelf, TElem, TArrayBuffer extends ArrayBufferLike = Array
 	some: _CbCall<_ArrCb<TElem, this, unknown>, boolean>;
 	sort(compareFn?: (a: TElem, b: TElem) => number | bigint): this;
 	toString(): string;
-	entries(): IterableIterator<[number, TElem]>;
-	keys(): IterableIterator<number>;
-	values(): IterableIterator<TElem>;
-	[Symbol.iterator](): IterableIterator<TElem>;
+	entries(): ArrayIterator<[number, TElem]>;
+	keys(): ArrayIterator<number>;
+	values(): ArrayIterator<TElem>;
+	[Symbol.iterator](): ArrayIterator<TElem>;
 }
 
 interface _TypedArrayCtor<TInst, TElem = number> {

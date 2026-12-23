@@ -3844,9 +3844,57 @@ unwrap_awaited_type :: proc(c: ^Checker, type_id: ct.Type_Id, depth: int = 0) ->
 	return type_id
 }
 
-// Map primitive / type-parameter / tuple types to their apparent Object types for property lookup.
+// Resolve the apparent base constraint of a deferred `.Conditional` type for property/index
+// lookup, following TS/tsgo's `getApparentType` / `getConstraintOfConditionalType` rules.
+@(private = "file", require_results)
+_get_conditional_apparent_constraint :: proc(c: ^Checker, type_id: ct.Type_Id) -> ct.Type_Id {
+	if type_id == ct.TYPE_NONE || c.eval_depth >= MAX_EVAL_DEPTH {
+		return ct.TYPE_NONE
+	}
+	c.eval_depth += 1
+	defer c.eval_depth -= 1
+
+	bc := get_conditional_base_constraint(c, type_id)
+	if bc != ct.TYPE_NONE && bc != type_id && bc != ct.TYPE_UNKNOWN && bc != ct.TYPE_NEVER && bc != ct.TYPE_ERROR && bc != ct.TYPE_ANY {
+		return bc
+	}
+
+	// When the memoized base constraint collapsed to `any` (e.g. `InstanceType<T>` /
+	// `ReturnType<F>` whose false branch is `any`, or `T extends X ? Obj : any`),
+	// try distributive constraint substitution first and then 1-step `any`-branch elision,
+	// caching any concrete result in `c.cond_base_constraint_memo` so repeated lookups are O(1).
+	if bc == ct.TYPE_ANY {
+		if cd := ct.store_conditional(&c.store, type_id); cd != nil {
+			resolved := ct.TYPE_NONE
+			if cd.is_distributive && len(cd.infer_params) > 0 {
+				dist_c := get_constraint_of_distributive_conditional_type(c, type_id)
+				if dist_c != ct.TYPE_NONE && dist_c != type_id && dist_c != ct.TYPE_UNKNOWN && dist_c != ct.TYPE_NEVER && dist_c != ct.TYPE_ERROR && dist_c != ct.TYPE_ANY {
+					resolved = dist_c
+				}
+			}
+			if resolved == ct.TYPE_NONE {
+				f_t := get_conditional_false_type(c, type_id)
+				t_t := get_conditional_true_type(c, type_id)
+				if f_t == ct.TYPE_ANY && t_t != ct.TYPE_ANY && t_t != ct.TYPE_NONE && t_t != ct.TYPE_UNKNOWN && t_t != ct.TYPE_NEVER && t_t != ct.TYPE_ERROR && t_t != type_id {
+					resolved = t_t
+				} else if t_t == ct.TYPE_ANY && f_t != ct.TYPE_ANY && f_t != ct.TYPE_NONE && f_t != ct.TYPE_UNKNOWN && f_t != ct.TYPE_NEVER && f_t != ct.TYPE_ERROR && f_t != type_id {
+					resolved = f_t
+				}
+			}
+			if resolved != ct.TYPE_NONE {
+				return resolved
+			}
+		}
+	}
+	return ct.TYPE_NONE
+}
+
+// Map primitive / type-parameter / conditional / tuple types to their apparent Object types for property lookup.
 @(require_results)
-get_apparent_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> ct.Type_Id {
+get_apparent_type :: proc(c: ^Checker, type_id: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if depth >= 16 {
+		return type_id
+	}
 	h := ct.store_header(&c.store, type_id)
 	if h == nil {
 		return type_id
@@ -3855,16 +3903,22 @@ get_apparent_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> ct.Type_Id {
 
 	if h.kind == .Type_Parameter {
 		if con := get_type_param_constraint(c, type_id); con != ct.TYPE_NONE {
-			return get_apparent_type(c, con)
+			return get_apparent_type(c, con, depth + 1)
 		}
 		return ct.TYPE_EMPTY_OBJECT
 	}
 	if h.kind == .Mapped {
 		return resolve_mapped_type(c, type_id)
 	}
+	if h.kind == .Conditional {
+		if bc := _get_conditional_apparent_constraint(c, type_id); bc != ct.TYPE_NONE && bc != type_id {
+			return get_apparent_type(c, bc, depth + 1)
+		}
+		return type_id
+	}
 	if h.kind == .Substitution {
 		if sub := ct.store_substitution(&c.store, type_id); sub != nil {
-			return get_apparent_type(c, sub.base_type)
+			return get_apparent_type(c, sub.base_type, depth + 1)
 		}
 	}
 
@@ -4420,7 +4474,17 @@ get_property_of_type :: proc(
 		}
 		return {}, false
 
-	case .Index, .Indexed_Access, .Conditional:
+	case .Conditional:
+		if c.eval_depth < MAX_EVAL_DEPTH {
+			if bc := _get_conditional_apparent_constraint(c, type_id); bc != ct.TYPE_NONE && bc != type_id {
+				c.eval_depth += 1
+				defer c.eval_depth -= 1
+				return get_property_of_type(c, bc, prop_name)
+			}
+		}
+		return {}, false
+
+	case .Index, .Indexed_Access:
 		return {}, false
 	}
 	return {}, false
@@ -4496,12 +4560,31 @@ get_index_value_of_type :: proc(
 	}
 	if h.kind == .Intersection {
 		inter := ct.store_intersection(&c.store, obj_t)
-		if inter == nil {
+		if inter == nil || len(inter.types) == 0 {
 			return ct.TYPE_NONE, false
 		}
-		for m in inter.types {
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		if len(members) != len(inter.types) {
+			c.oom = true
+			return ct.TYPE_NONE, false
+		}
+		for m in members {
 			if vt, ok := get_index_value_of_type(c, m, key_type); ok {
 				return vt, true
+			}
+		}
+		return ct.TYPE_NONE, false
+	}
+	if h.kind == .Conditional {
+		if c.eval_depth < MAX_EVAL_DEPTH {
+			if bc := _get_conditional_apparent_constraint(c, obj_t); bc != ct.TYPE_NONE && bc != obj_t {
+				c.eval_depth += 1
+				defer c.eval_depth -= 1
+				return get_index_value_of_type(c, bc, key_type)
 			}
 		}
 		return ct.TYPE_NONE, false

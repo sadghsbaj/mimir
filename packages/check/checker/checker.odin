@@ -273,6 +273,7 @@ Checker :: struct {
 	mentions_cache:   []Mentions_Param_Entry, // lazily allocated direct-mapped cache (heap_alloc)
 	template_str_buf: [dynamic]u8,            // reusable re-entrant scratch buffer for template literals (heap_alloc)
 	member_builder:   Member_Builder_Stack,   // reusable re-entrant builder stack for Structured_Members (heap_alloc)
+	scratch_walk_ctx: ast.Walk_Ctx,           // reusable non-reentrant AST walk scratch (avoids 1 KiB stack memset + heap init)
 
 	prog:  ^program.Program,
 	pb:    ^binder.Program_Binder,
@@ -436,7 +437,7 @@ checker_init :: proc(
 	// the frozen shared `pb.interner` (O(1) startup, zero re-hashing across workers!);
 	// only checker-only synthetic strings are interned into `c.interner` (arena-backed!) at offset `pb_atom_count`.
 	pb_count := u32(len(c.pb.interner.entries))
-	intern_cap := u32(256) if len(prog.files) >= 16 else u32(64)
+	intern_cap := u32(1024) if len(prog.files) >= 64 else (u32(256) if len(prog.files) >= 16 else u32(64))
 	if i_err := str.interner_init(&c.interner, str.Interner_Options{
 		initial_cap = intern_cap,
 	}, a_alloc); i_err != nil {
@@ -472,6 +473,7 @@ checker_init :: proc(
 	_alias_inst_cache_init(&c.alias_inst_cache, allocator)
 	_variance_cache_init(&c.variance_cache, allocator)
 	_member_builder_init(&c.member_builder, allocator)
+	ast.walk_ctx_init(&c.scratch_walk_ctx, allocator)
 
 	// Allocate flat direct-indexed caches.
 	file_count := len(c.pb.files)
@@ -610,6 +612,7 @@ checker_destroy :: proc(c: ^Checker) {
 		delete(c.mentions_cache, c.heap_alloc)
 	}
 	_member_builder_destroy(&c.member_builder)
+	ast.walk_ctx_destroy(&c.scratch_walk_ctx)
 	delete(c.template_str_buf)
 	delete(c.resolution_stack)
 	delete(c.pending_heritage_merges)

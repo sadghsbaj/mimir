@@ -326,16 +326,19 @@ _get_type_param_variances_ex :: proc(
 		}
 
 		// 4. Bounded empirical marker-probe fallback ONLY when structural walk produced
-		//    `.Unmeasurable` specifically due to a `.Conditional` (e.g. `IsAny<E>` in Hono
+		//    `.Unreliable` specifically due to a `.Conditional` (e.g. `IsAny<E>` in Hono
 		//    `Context<E>`), never nested (`stack_len == 1`, `probe_inst_limit == 0`), and
 		//    strictly limited to small shapes (`<= 48` props, `<= 4` call/construct sigs).
-		if (.Unmeasurable in vf) && cond_caused_unm {
+		if (.Unmeasurable not_in vf) && (.Unreliable in vf) && cond_caused_unm {
 			if base_now := ct.store_object(&c.store, base_t); base_now != nil &&
 				len(ct.object_props(&c.store, base_now)) <= VARIANCE_PROBE_MAX_PROPS &&
 				len(ct.object_call_sigs(&c.store, base_now)) <= VARIANCE_PROBE_MAX_CALL_SIGS &&
 				len(ct.object_construct_sigs(&c.store, base_now)) <= VARIANCE_PROBE_MAX_CONSTRUCT_SIGS {
 				if len(c.variance_cache.stack) == 1 && c.relater.probe_inst_limit == 0 {
-					vf = _measure_variance_via_marker_probe(c, base_t, tparams, i)
+					probe_vf := _measure_variance_via_marker_probe(c, base_t, tparams, i)
+					if .Unmeasurable not_in probe_vf {
+						vf = probe_vf
+					}
 				} else if len(c.variance_cache.stack) > 1 {
 					deferred_cond_probe = true
 				}
@@ -619,7 +622,7 @@ _check_explicit_variance_annotations :: proc(
 
 		c.variance_cache.active_reliability = 0
 		acc := _measure_structural_variance_of_param(c, sym_id, obj_id, tp, i)
-		if acc.unmeasurable {
+		if acc.unmeasurable || acc.unreliable {
 			continue
 		}
 
@@ -1136,15 +1139,19 @@ _walk_type_for_variance :: proc(
 						continue
 					}
 					if mentions_this && (pol == .Contravariant || pol == .Invariant) {
-						ctx.acc.unmeasurable = true
-						return
+						ctx.acc.seen_cov = true
+						ctx.acc.seen_contra = true
+						ctx.acc.unreliable = true
+						continue
 					}
 					if !mentions_tp {
 						continue
 					}
 					if j != ctx.param_idx {
-						ctx.acc.unmeasurable = true
-						return
+						ctx.acc.seen_cov = true
+						ctx.acc.seen_contra = true
+						ctx.acc.unreliable = true
+						continue
 					}
 					if arg == ctx.target_tp {
 						// Pure identity self-recursion `Self<..., T, ...>`:
@@ -1156,10 +1163,13 @@ _walk_type_for_variance :: proc(
 						continue
 					}
 					if pol != .Covariant {
-						ctx.acc.unmeasurable = true
-						return
+						ctx.acc.seen_cov = true
+						ctx.acc.seen_contra = true
+						ctx.acc.unreliable = true
+						continue
 					}
-					// Compound covariant self-arg (e.g. `SelectQueryBuilder<DB, TB, O & Extra>`):
+					// Compound covariant self-arg (e.g. `SelectQueryBuilder<DB, TB, O & Extra>`,
+					// `QueryCreator<ShadowTableWith<DB, ...>>`):
 					// verify `arg` is purely covariant in `target_tp` (no contravariant flip!).
 					sub_ctx: _Struct_Var_Ctx
 					sub_ctx.c = c
@@ -1172,15 +1182,20 @@ _walk_type_for_variance :: proc(
 					_var_visited_init(&sub_ctx.visited, c.heap_alloc)
 					_walk_type_for_variance(&sub_ctx, arg, .Covariant, depth + 1)
 					_var_visited_destroy(&sub_ctx.visited)
-					if sub_ctx.acc.seen_contra || sub_ctx.acc.unmeasurable {
+					if sub_ctx.acc.unmeasurable {
 						ctx.acc.unmeasurable = true
 						if sub_ctx.acc.unmeasurable_by_cond {
 							ctx.acc.unmeasurable_by_cond = true
 						}
 						return
 					}
-					if sub_ctx.acc.unreliable {
+					if sub_ctx.acc.seen_contra || sub_ctx.acc.unreliable {
+						ctx.acc.seen_cov = true
+						ctx.acc.seen_contra = true
 						ctx.acc.unreliable = true
+						if sub_ctx.acc.unmeasurable_by_cond {
+							ctx.acc.unmeasurable_by_cond = true
+						}
 					}
 					if sub_ctx.acc.hit_cycle_min_depth < ctx.acc.hit_cycle_min_depth {
 						ctx.acc.hit_cycle_min_depth = sub_ctx.acc.hit_cycle_min_depth
@@ -1267,6 +1282,9 @@ _walk_type_for_variance :: proc(
 				}
 				if .Unreliable in sv {
 					ctx.acc.unreliable = true
+					if c.variance_cache.active_unmeasurable_by_cond {
+						ctx.acc.unmeasurable_by_cond = true
+					}
 				}
 				base_v := sv & VARIANCE_MASK_BASE
 				if base_v == {.Independent} {
@@ -1304,7 +1322,9 @@ _walk_type_for_variance :: proc(
 			obj_t := ia.object_type
 			idx_t := ia.index_type
 			if _type_mentions_target_tp(c, idx_t, ctx.target_tp, ct.MAPPER_ID_NONE, 0) {
-				ctx.acc.unmeasurable = true
+				ctx.acc.seen_cov = true
+				ctx.acc.seen_contra = true
+				ctx.acc.unreliable = true
 				return
 			}
 			_walk_type_for_variance(ctx, obj_t, pol, depth + 1)
@@ -1372,7 +1392,9 @@ _walk_type_for_variance :: proc(
 				}
 			}
 
-			ctx.acc.unmeasurable = true
+			ctx.acc.seen_cov = true
+			ctx.acc.seen_contra = true
+			ctx.acc.unreliable = true
 			ctx.acc.unmeasurable_by_cond = true
 			return
 		}
@@ -1392,7 +1414,9 @@ _walk_type_for_variance :: proc(
 						_walk_type_for_variance(ctx, false_t, pol, depth + 1)
 					}
 				} else {
-					ctx.acc.unmeasurable = true
+					ctx.acc.seen_cov = true
+					ctx.acc.seen_contra = true
+					ctx.acc.unreliable = true
 					ctx.acc.unmeasurable_by_cond = true
 				}
 			}
@@ -1408,7 +1432,9 @@ _walk_type_for_variance :: proc(
 						_walk_type_for_variance(ctx, false_t, pol, depth + 1)
 					}
 				} else {
-					ctx.acc.unmeasurable = true
+					ctx.acc.seen_cov = true
+					ctx.acc.seen_contra = true
+					ctx.acc.unreliable = true
 					ctx.acc.unmeasurable_by_cond = true
 				}
 			}
@@ -1420,11 +1446,20 @@ _walk_type_for_variance :: proc(
 			return
 		}
 		md := md_ptr^
-		if md.name_type != ct.TYPE_NONE && _type_mentions_target_tp(c, md.name_type, ctx.target_tp, md.mapper, 0) {
+		name_mentions := md.name_type != ct.TYPE_NONE && _type_mentions_target_tp(c, md.name_type, ctx.target_tp, md.mapper, 0)
+		con_mentions := _type_mentions_target_tp(c, md.constraint_type, ctx.target_tp, md.mapper, 0)
+		// Exact `tsgo` (`relater.go:4010`): `-?` mapped types (`Required<T>`) are the ONLY
+		// mapped types that set `.Unmeasurable`; non-`-?` mapped types fall back to `Invariant | Unreliable`.
+		if md.optional_mod == .Remove && (con_mentions || name_mentions) {
 			ctx.acc.unmeasurable = true
 			return
 		}
-		con_mentions := _type_mentions_target_tp(c, md.constraint_type, ctx.target_tp, md.mapper, 0)
+		if name_mentions {
+			ctx.acc.seen_cov = true
+			ctx.acc.seen_contra = true
+			ctx.acc.unreliable = true
+			return
+		}
 		if con_mentions {
 			// Homomorphic `{ [P in keyof X]: ... }` without `as` key remapping is covariant in `X`
 			// for the key set; walk `X` with `pol` and check `template_type` below.
@@ -1436,11 +1471,15 @@ _walk_type_for_variance :: proc(
 						return
 					}
 				} else {
-					ctx.acc.unmeasurable = true
+					ctx.acc.seen_cov = true
+					ctx.acc.seen_contra = true
+					ctx.acc.unreliable = true
 					return
 				}
 			} else {
-				ctx.acc.unmeasurable = true
+				ctx.acc.seen_cov = true
+				ctx.acc.seen_contra = true
+				ctx.acc.unreliable = true
 				return
 			}
 		}
@@ -1452,7 +1491,9 @@ _walk_type_for_variance :: proc(
 				mapped_obj := _apply_mapper_if_tp(c, ia.object_type, md.mapper)
 				_walk_type_for_variance(ctx, mapped_obj, pol, depth + 1)
 			} else {
-				ctx.acc.unmeasurable = true
+				ctx.acc.seen_cov = true
+				ctx.acc.seen_contra = true
+				ctx.acc.unreliable = true
 			}
 		}
 

@@ -207,7 +207,7 @@ program_binder_init :: proc(
 	}
 	pb.tables.arena_ptr = &pb.arena
 
-	syms, s_err := make([dynamic]Check_Symbol, 1, 256, a_alloc)
+	syms, s_err := make([dynamic]Check_Symbol, 1, 256, allocator)
 	if s_err != nil {
 		str.interner_destroy(&pb.interner)
 		arena.destroy(&pb.arena)
@@ -224,6 +224,7 @@ program_binder_init :: proc(
 
 	extra_decls, ed_err := make([dynamic]Extra_Decl_Node, 1, 32, allocator)
 	if ed_err != nil {
+		delete(pb.symbols)
 		str.interner_destroy(&pb.interner)
 		arena.destroy(&pb.arena)
 		pb^ = {}
@@ -233,6 +234,7 @@ program_binder_init :: proc(
 
 	alias_infos, ai_err := make([dynamic]Alias_Info, 1, 32, allocator)
 	if ai_err != nil {
+		delete(pb.symbols)
 		delete(pb.extra_decls)
 		str.interner_destroy(&pb.interner)
 		arena.destroy(&pb.arena)
@@ -245,8 +247,9 @@ program_binder_init :: proc(
 	}
 	pb.alias_infos = alias_infos
 
-	files, f_err := make([dynamic]File_Bind_Result, 0, 16, a_alloc)
+	files, f_err := make([dynamic]File_Bind_Result, 0, 16, allocator)
 	if f_err != nil {
+		delete(pb.symbols)
 		delete(pb.extra_decls)
 		delete(pb.alias_infos)
 		str.interner_destroy(&pb.interner)
@@ -258,6 +261,8 @@ program_binder_init :: proc(
 
 	g_tbl, g_err := symbol_table_pool_alloc(&pb.tables)
 	if g_err != nil {
+		delete(pb.symbols)
+		delete(pb.files)
 		delete(pb.extra_decls)
 		delete(pb.alias_infos)
 		str.interner_destroy(&pb.interner)
@@ -269,6 +274,8 @@ program_binder_init :: proc(
 
 	am_tbl, am_err := symbol_table_pool_alloc(&pb.tables)
 	if am_err != nil {
+		delete(pb.symbols)
+		delete(pb.files)
 		delete(pb.extra_decls)
 		delete(pb.alias_infos)
 		str.interner_destroy(&pb.interner)
@@ -297,6 +304,12 @@ program_binder_destroy :: proc(pb: ^Program_Binder) {
 	}
 	if pb.alias_infos.allocator.procedure != nil {
 		delete(pb.alias_infos)
+	}
+	if pb.symbols.allocator.procedure != nil {
+		delete(pb.symbols)
+	}
+	if pb.files.allocator.procedure != nil {
+		delete(pb.files)
 	}
 	// Destroy interner before pb.arena since arena-copied string slices live in pb.arena.
 	str.interner_destroy(&pb.interner)
@@ -335,7 +348,7 @@ program_binder_reserve :: proc(
 	if expected_files > 0 {
 		target_files := min(expected_files, 1_000_000)
 		if target_files > cap(pb.files) {
-			if err := reserve(&pb.files, target_files); err != nil {
+			if err := non_zero_reserve(&pb.files, target_files); err != nil {
 				return err
 			}
 		}
@@ -349,13 +362,13 @@ program_binder_reserve :: proc(
 		}
 	}
 	if expected_nodes > 0 {
-		est_syms := clamp(expected_nodes / 8, 256, 2_000_000)
+		est_syms := clamp(expected_nodes / 4, 256, 2_000_000)
 		if est_syms > cap(pb.symbols) {
-			if err := reserve(&pb.symbols, est_syms); err != nil {
+			if err := non_zero_reserve(&pb.symbols, est_syms); err != nil {
 				return err
 			}
 		}
-		est_tables := clamp(expected_nodes / 24, 128, 1_000_000)
+		est_tables := clamp(expected_nodes / 16, 128, 1_000_000)
 		if err := symbol_table_pool_reserve(&pb.tables, est_tables); err != nil {
 			return err
 		}
