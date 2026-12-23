@@ -1,0 +1,409 @@
+{
+  "category": "strict_flags_modules_dom_jsx",
+  "cases": [
+    {
+      "id": "flag_no_implicit_returns_err",
+      "description": "noImplicitReturns catches missing return on fallthrough path (TS7030)",
+      "expect_error": true,
+      "tags": ["strict-flag", "noImplicitReturns", "ts7030"],
+      "tsconfig": {
+        "compilerOptions": { "noImplicitReturns": true }
+      },
+      "files": {
+        "index.ts": "export function classify(n: number): string | undefined {\n  if (n > 0) {\n    return 'pos';\n  }\n}\n"
+      }
+    },
+    {
+      "id": "flag_no_implicit_returns_ok",
+      "description": "noImplicitReturns passes when all code paths return explicitly",
+      "expect_error": false,
+      "tags": ["strict-flag", "noImplicitReturns"],
+      "tsconfig": {
+        "compilerOptions": { "noImplicitReturns": true }
+      },
+      "files": {
+        "index.ts": "export function classify(n: number): string {\n  if (n > 0) return 'pos';\n  if (n < 0) return 'neg';\n  return 'zero';\n}\n"
+      }
+    },
+    {
+      "id": "flag_no_implicit_this_err",
+      "description": "noImplicitThis catches untyped this in standalone function (TS2683)",
+      "expect_error": true,
+      "tags": ["strict-flag", "noImplicitThis", "ts2683"],
+      "tsconfig": {
+        "compilerOptions": { "noImplicitThis": true }
+      },
+      "files": {
+        "index.ts": "export function readVal() {\n  return this.value;\n}\n"
+      }
+    },
+    {
+      "id": "flag_no_implicit_this_explicit_ok",
+      "description": "noImplicitThis passes when function declares explicit this parameter",
+      "expect_error": false,
+      "tags": ["strict-flag", "noImplicitThis"],
+      "tsconfig": {
+        "compilerOptions": { "noImplicitThis": true }
+      },
+      "files": {
+        "index.ts": "export function readVal(this: { value: number }): number {\n  return this.value;\n}\n"
+      }
+    },
+    {
+      "id": "flag_no_fallthrough_switch_err",
+      "description": "noFallthroughCasesInSwitch catches non-empty switch fallthrough (TS7029)",
+      "expect_error": true,
+      "tags": ["strict-flag", "noFallthroughCasesInSwitch", "ts7029"],
+      "tsconfig": {
+        "compilerOptions": { "noFallthroughCasesInSwitch": true }
+      },
+      "files": {
+        "index.ts": "export function label(n: number): string {\n  let out = '';\n  switch (n) {\n    case 1:\n      out = 'one';\n    case 2:\n      out = 'two';\n      break;\n    default:\n      out = 'other';\n  }\n  return out;\n}\n"
+      }
+    },
+    {
+      "id": "flag_no_fallthrough_switch_empty_case_ok",
+      "description": "noFallthroughCasesInSwitch allows empty grouped case clauses",
+      "expect_error": false,
+      "tags": ["strict-flag", "noFallthroughCasesInSwitch"],
+      "tsconfig": {
+        "compilerOptions": { "noFallthroughCasesInSwitch": true }
+      },
+      "files": {
+        "index.ts": "export function isWeekend(day: number): boolean {\n  switch (day) {\n    case 0:\n    case 6:\n      return true;\n    default:\n      return false;\n  }\n}\n"
+      }
+    },
+    {
+      "id": "flag_verbatim_module_syntax_err",
+      "description": "verbatimModuleSyntax rejects value import of type-only symbol (TS1484)",
+      "expect_error": true,
+      "tags": ["strict-flag", "verbatimModuleSyntax", "ts1484"],
+      "tsconfig": {
+        "compilerOptions": { "verbatimModuleSyntax": true }
+      },
+      "files": {
+        "types.ts": "export interface User { id: string; }\n",
+        "index.ts": "import { User } from './types';\nexport const u: User = { id: '1' };\n"
+      }
+    },
+    {
+      "id": "flag_verbatim_module_syntax_ok",
+      "description": "verbatimModuleSyntax accepts import type for type-only symbols",
+      "expect_error": false,
+      "tags": ["strict-flag", "verbatimModuleSyntax"],
+      "tsconfig": {
+        "compilerOptions": { "verbatimModuleSyntax": true }
+      },
+      "files": {
+        "types.ts": "export interface User { id: string; }\nexport const DEFAULT_ID = '0';\n",
+        "index.ts": "import { DEFAULT_ID, type User } from './types';\nexport const u: User = { id: DEFAULT_ID };\n"
+      }
+    },
+    {
+      "id": "flag_isolated_modules_reexport_type_err",
+      "description": "isolatedModules rejects value re-export of type-only symbol (TS1205)",
+      "expect_error": true,
+      "tags": ["strict-flag", "isolatedModules", "ts1205"],
+      "tsconfig": {
+        "compilerOptions": { "isolatedModules": true }
+      },
+      "files": {
+        "types.ts": "export interface Config { debug: boolean; }\n",
+        "index.ts": "export { Config } from './types';\n"
+      }
+    },
+    {
+      "id": "flag_isolated_modules_reexport_type_ok",
+      "description": "isolatedModules accepts export type re-export",
+      "expect_error": false,
+      "tags": ["strict-flag", "isolatedModules"],
+      "tsconfig": {
+        "compilerOptions": { "isolatedModules": true }
+      },
+      "files": {
+        "types.ts": "export interface Config { debug: boolean; }\n",
+        "index.ts": "export type { Config } from './types';\n"
+      }
+    },
+    {
+      "id": "flag_erasable_syntax_only_enum_err",
+      "description": "TS 5.8 erasableSyntaxOnly rejects runtime enum declaration (TS1294)",
+      "expect_error": true,
+      "tags": ["strict-flag", "erasableSyntaxOnly", "ts1294"],
+      "tsconfig": {
+        "compilerOptions": { "erasableSyntaxOnly": true }
+      },
+      "files": {
+        "index.ts": "export enum Mode { Fast, Safe }\n"
+      }
+    },
+    {
+      "id": "flag_erasable_syntax_only_param_prop_err",
+      "description": "TS 5.8 erasableSyntaxOnly rejects constructor parameter properties (TS1294)",
+      "expect_error": true,
+      "tags": ["strict-flag", "erasableSyntaxOnly", "ts1294"],
+      "tsconfig": {
+        "compilerOptions": { "erasableSyntaxOnly": true }
+      },
+      "files": {
+        "index.ts": "export class Box {\n  constructor(public value: number) {}\n}\n"
+      }
+    },
+    {
+      "id": "flag_erasable_syntax_only_clean_ok",
+      "description": "TS 5.8 erasableSyntaxOnly accepts erasable types, as const objects, and standard classes",
+      "expect_error": false,
+      "tags": ["strict-flag", "erasableSyntaxOnly"],
+      "tsconfig": {
+        "compilerOptions": { "erasableSyntaxOnly": true }
+      },
+      "files": {
+        "index.ts": "export const Mode = { Fast: 'fast', Safe: 'safe' } as const;\nexport type Mode = (typeof Mode)[keyof typeof Mode];\nexport class Box {\n  value: number;\n  constructor(value: number) { this.value = value; }\n}\n"
+      }
+    },
+    {
+      "id": "flag_delete_non_optional_err",
+      "description": "delete on non-optional property fails under strictNullChecks (TS2790)",
+      "expect_error": true,
+      "tags": ["strict-flag", "delete", "ts2790"],
+      "files": {
+        "index.ts": "interface User { id: string; bio?: string; }\nexport function strip(u: User) {\n  delete u.id;\n}\n"
+      }
+    },
+    {
+      "id": "flag_delete_optional_ok",
+      "description": "delete on optional property is valid under strictNullChecks",
+      "expect_error": false,
+      "tags": ["strict-flag", "delete"],
+      "files": {
+        "index.ts": "interface User { id: string; bio?: string; }\nexport function strip(u: User) {\n  delete u.bio;\n}\n"
+      }
+    },
+    {
+      "id": "flag_check_js_jsdoc_ok",
+      "description": "checkJs validates JSDoc-annotated JavaScript cleanly",
+      "expect_error": false,
+      "tags": ["strict-flag", "checkJs", "jsdoc"],
+      "tsconfig": {
+        "compilerOptions": { "allowJs": true, "checkJs": true }
+      },
+      "files": {
+        "math.js": "/**\n * @param {number} a\n * @param {number} b\n * @returns {number}\n */\nexport function add(a, b) {\n  return a + b;\n}\nexport const total = add(2, 3);\n"
+      }
+    },
+    {
+      "id": "flag_check_js_jsdoc_mismatch_err",
+      "description": "checkJs catches JSDoc parameter type mismatch in .js file",
+      "expect_error": true,
+      "tags": ["strict-flag", "checkJs", "jsdoc"],
+      "tsconfig": {
+        "compilerOptions": { "allowJs": true, "checkJs": true }
+      },
+      "files": {
+        "math.js": "/**\n * @param {number} a\n * @returns {number}\n */\nexport function double(a) {\n  return a * 2;\n}\nexport const bad = double('oops');\n"
+      }
+    },
+    {
+      "id": "mod_ambient_declare_reexport_ok",
+      "description": "Ambient declare module with export * from another ambient module resolves types",
+      "expect_error": false,
+      "tags": ["modules", "ambient", "dts"],
+      "files": {
+        "ambient.d.ts": "declare module 'core-pkg' {\n  export interface CoreWidget {\n    id: string;\n    size: number;\n  }\n  export function makeWidget(id: string): CoreWidget;\n}\ndeclare module 'facade-pkg' {\n  export * from 'core-pkg';\n}\n",
+        "index.ts": "import { makeWidget, type CoreWidget } from 'facade-pkg';\nexport const w: CoreWidget = makeWidget('w1');\nexport const sz: number = w.size;\n"
+      }
+    },
+    {
+      "id": "mod_ambient_declare_reexport_err",
+      "description": "Ambient declare module export * catches wrong argument type",
+      "expect_error": true,
+      "tags": ["modules", "ambient", "dts"],
+      "files": {
+        "ambient.d.ts": "declare module 'core-pkg' {\n  export function makeWidget(id: string): { id: string };\n}\ndeclare module 'facade-pkg' {\n  export * from 'core-pkg';\n}\n",
+        "index.ts": "import { makeWidget } from 'facade-pkg';\nexport const bad = makeWidget(12345);\n"
+      }
+    },
+    {
+      "id": "mod_scoped_ambient_env_dts_ok",
+      "description": "Scoped file check discovers project ambient env.d.ts globals and wildcard modules",
+      "expect_error": false,
+      "tags": ["modules", "ambient", "scoped", "env-dts"],
+      "check_paths": ["src/app.ts"],
+      "files": {
+        "env.d.ts": "declare const __APP_VERSION__: string;\ndeclare module '*.svg' {\n  const src: string;\n  export default src;\n}\n",
+        "src/app.ts": "import logoUrl from './logo.svg';\nexport const banner: string = `${logoUrl}@${__APP_VERSION__}`;\n"
+      }
+    },
+    {
+      "id": "mod_scoped_ambient_env_dts_err",
+      "description": "Scoped file check enforces types from project ambient env.d.ts",
+      "expect_error": true,
+      "tags": ["modules", "ambient", "scoped", "env-dts"],
+      "check_paths": ["src/app.ts"],
+      "files": {
+        "env.d.ts": "declare const __APP_VERSION__: string;\n",
+        "src/app.ts": "export const bad: number = __APP_VERSION__;\n"
+      }
+    },
+    {
+      "id": "dom_tag_name_map_dataset_ok",
+      "description": "HTMLElementTagNameMap narrows document.querySelector('h1')?.dataset",
+      "expect_error": false,
+      "tags": ["dom", "HTMLElementTagNameMap"],
+      "tsconfig": {
+        "compilerOptions": { "lib": ["ES2022", "DOM"] }
+      },
+      "files": {
+        "index.ts": "export function readTitle(): string | undefined {\n  const heading = document.querySelector('h1');\n  const role: string | undefined = heading?.dataset.role;\n  const input = document.querySelector('input');\n  const val: string | undefined = input?.value;\n  return role ?? val;\n}\n"
+      }
+    },
+    {
+      "id": "dom_tag_name_map_dataset_err",
+      "description": "HTMLElementTagNameMap catches assigning dataset property to number",
+      "expect_error": true,
+      "tags": ["dom", "HTMLElementTagNameMap"],
+      "tsconfig": {
+        "compilerOptions": { "lib": ["ES2022", "DOM"] }
+      },
+      "files": {
+        "index.ts": "export function bad(): number | undefined {\n  const heading = document.querySelector('h1');\n  return heading?.dataset.count;\n}\n"
+      }
+    },
+    {
+      "id": "dom_create_element_tag_ok",
+      "description": "document.createElement('a') returns HTMLAnchorElement with href",
+      "expect_error": false,
+      "tags": ["dom", "HTMLElementTagNameMap"],
+      "tsconfig": {
+        "compilerOptions": { "lib": ["ES2022", "DOM"] }
+      },
+      "files": {
+        "index.ts": "export function makeLink(url: string): HTMLAnchorElement {\n  const a = document.createElement('a');\n  a.href = url;\n  return a;\n}\n"
+      }
+    },
+    {
+      "id": "dom_create_element_wrong_prop_err",
+      "description": "document.createElement('div') rejects nonexistent HTMLInputElement-only property",
+      "expect_error": true,
+      "tags": ["dom", "HTMLElementTagNameMap"],
+      "tsconfig": {
+        "compilerOptions": { "lib": ["ES2022", "DOM"] }
+      },
+      "files": {
+        "index.ts": "export function bad() {\n  const div = document.createElement('div');\n  div.checked = true;\n}\n"
+      }
+    },
+    {
+      "id": "jsx_preserve_ok",
+      "description": "JSX preserve mode typechecks intrinsic elements and typed function components",
+      "expect_error": false,
+      "tags": ["jsx", "preserve"],
+      "tsconfig": {
+        "compilerOptions": { "jsx": "preserve" }
+      },
+      "files": {
+        "jsx.d.ts": "declare namespace JSX {\n  interface Element { type: string; }\n  interface IntrinsicElements {\n    div: { id?: string; children?: unknown };\n    span: { children?: unknown };\n  }\n}\n",
+        "App.tsx": "interface BadgeProps { label: string; count: number; }\nfunction Badge(props: BadgeProps) {\n  return <span>{props.label}:{props.count}</span>;\n}\nexport function App() {\n  return <div id=\"root\"><Badge label=\"ok\" count={3} /></div>;\n}\n"
+      }
+    },
+    {
+      "id": "jsx_preserve_missing_prop_err",
+      "description": "JSX preserve mode catches missing required component prop",
+      "expect_error": true,
+      "tags": ["jsx", "preserve"],
+      "tsconfig": {
+        "compilerOptions": { "jsx": "preserve" }
+      },
+      "files": {
+        "jsx.d.ts": "declare namespace JSX {\n  interface Element { type: string; }\n  interface IntrinsicElements { span: { children?: unknown }; }\n}\n",
+        "App.tsx": "interface BadgeProps { label: string; count: number; }\nfunction Badge(props: BadgeProps) {\n  return <span>{props.label}:{props.count}</span>;\n}\nexport function App() {\n  return <Badge label=\"missing-count\" />;\n}\n"
+      }
+    },
+    {
+      "id": "jsx_react_jsx_ok",
+      "description": "JSX react-jsx automatic runtime mode typechecks without React import",
+      "expect_error": false,
+      "tags": ["jsx", "react-jsx"],
+      "tsconfig": {
+        "compilerOptions": { "jsx": "react-jsx", "jsxImportSource": "mini-jsx" }
+      },
+      "files": {
+        "jsx-runtime.d.ts": "declare module 'mini-jsx/jsx-runtime' {\n  export namespace JSX {\n    interface Element { kind: 'el'; }\n    interface IntrinsicElements {\n      button: { disabled?: boolean; children?: unknown };\n    }\n  }\n}\n",
+        "Button.tsx": "interface BtnProps { title: string; disabled?: boolean; }\nfunction Btn(p: BtnProps) {\n  return <button disabled={p.disabled}>{p.title}</button>;\n}\nexport const view = <Btn title=\"Save\" disabled={false} />;\n"
+      }
+    },
+    {
+      "id": "jsx_react_jsx_wrong_prop_type_err",
+      "description": "JSX react-jsx catches incompatible prop type on component",
+      "expect_error": true,
+      "tags": ["jsx", "react-jsx"],
+      "tsconfig": {
+        "compilerOptions": { "jsx": "react-jsx", "jsxImportSource": "mini-jsx" }
+      },
+      "files": {
+        "jsx-runtime.d.ts": "declare module 'mini-jsx/jsx-runtime' {\n  export namespace JSX {\n    interface Element { kind: 'el'; }\n    interface IntrinsicElements {\n      button: { disabled?: boolean; children?: unknown };\n    }\n  }\n}\n",
+        "Button.tsx": "interface BtnProps { title: string; disabled?: boolean; }\nfunction Btn(p: BtnProps) {\n  return <button disabled={p.disabled}>{p.title}</button>;\n}\nexport const bad = <Btn title={123} />;\n"
+      }
+    },
+    {
+      "id": "flag_no_unchecked_indexed_access_err",
+      "description": "noUncheckedIndexedAccess makes array element T | undefined",
+      "expect_error": true,
+      "tags": ["strict-flag", "noUncheckedIndexedAccess"],
+      "tsconfig": {
+        "compilerOptions": { "noUncheckedIndexedAccess": true }
+      },
+      "files": {
+        "index.ts": "export function firstUpper(items: string[]): string {\n  return items[0].toUpperCase();\n}\n"
+      }
+    },
+    {
+      "id": "flag_no_unchecked_indexed_access_ok",
+      "description": "noUncheckedIndexedAccess passes after undefined guard",
+      "expect_error": false,
+      "tags": ["strict-flag", "noUncheckedIndexedAccess"],
+      "tsconfig": {
+        "compilerOptions": { "noUncheckedIndexedAccess": true }
+      },
+      "files": {
+        "index.ts": "export function firstUpper(items: string[]): string {\n  const first = items[0];\n  return first !== undefined ? first.toUpperCase() : '';\n}\n"
+      }
+    },
+    {
+      "id": "flag_exact_optional_property_types_err",
+      "description": "exactOptionalPropertyTypes rejects explicit undefined for optional property",
+      "expect_error": true,
+      "tags": ["strict-flag", "exactOptionalPropertyTypes"],
+      "tsconfig": {
+        "compilerOptions": { "exactOptionalPropertyTypes": true }
+      },
+      "files": {
+        "index.ts": "interface Opts { host?: string; }\nexport const bad: Opts = { host: undefined };\n"
+      }
+    },
+    {
+      "id": "mod_paths_alias_ok",
+      "description": "tsconfig paths alias resolves multi-file imports cleanly",
+      "expect_error": false,
+      "tags": ["modules", "tsconfig-paths"],
+      "tsconfig": {
+        "compilerOptions": {
+          "paths": { "@lib/*": ["./src/lib/*"] }
+        }
+      },
+      "files": {
+        "src/lib/math.ts": "export function clamp(v: number, lo: number, hi: number): number {\n  return Math.max(lo, Math.min(hi, v));\n}\n",
+        "src/index.ts": "import { clamp } from '@lib/math';\nexport const n: number = clamp(15, 0, 10);\n"
+      }
+    },
+    {
+      "id": "mod_unresolved_import_err",
+      "description": "Importing a non-existent relative module produces an error (TS2307)",
+      "expect_error": true,
+      "tags": ["modules", "ts2307"],
+      "files": {
+        "index.ts": "import { ghost } from './does-not-exist';\nexport const x = ghost;\n"
+      }
+    }
+  ]
+}

@@ -1,0 +1,275 @@
+{
+  "category": "generics_inference",
+  "cases": [
+    {
+      "id": "gen_intra_expr_callback_ok",
+      "description": "Intra-expression 0-param callback inference (useQuery pattern)",
+      "expect_error": false,
+      "tags": ["generics", "bidirectional", "callback"],
+      "files": {
+        "index.ts": "interface QueryOpts<TData, TSelect = TData> {\n  queryFn: () => Promise<TData>;\n  select?: (data: TData) => TSelect;\n}\ndeclare function useQuery<TData, TSelect = TData>(opts: QueryOpts<TData, TSelect>): TSelect;\n\nconst names: string[] = useQuery({\n  queryFn: async () => ({ items: ['a', 'b'], count: 2 }),\n  select: (d) => d.items,\n});\nexport { names };\n"
+      }
+    },
+    {
+      "id": "gen_intra_expr_callback_bad_prop",
+      "description": "Intra-expression 0-param callback catches nonexistent property access",
+      "expect_error": true,
+      "tags": ["generics", "bidirectional", "callback"],
+      "files": {
+        "index.ts": "interface QueryOpts<TData, TSelect = TData> {\n  queryFn: () => Promise<TData>;\n  select?: (data: TData) => TSelect;\n}\ndeclare function useQuery<TData, TSelect = TData>(opts: QueryOpts<TData, TSelect>): TSelect;\n\nexport const bad = useQuery({\n  queryFn: async () => ({ items: ['a', 'b'] }),\n  select: (d) => d.nonexistent,\n});\n"
+      }
+    },
+    {
+      "id": "gen_intra_expr_callback_bad_return",
+      "description": "Intra-expression callback return type mismatch",
+      "expect_error": true,
+      "tags": ["generics", "bidirectional", "callback"],
+      "files": {
+        "index.ts": "interface QueryOpts<TData, TSelect = TData> {\n  queryFn: () => Promise<TData>;\n  select?: (data: TData) => TSelect;\n}\ndeclare function useQuery<TData, TSelect = TData>(opts: QueryOpts<TData, TSelect>): TSelect;\n\nexport const wrong: number[] = useQuery({\n  queryFn: async () => ({ items: ['a', 'b'] }),\n  select: (d) => d.items,\n});\n"
+      }
+    },
+    {
+      "id": "gen_promise_all_tuple_ok",
+      "description": "Promise.all infers heterogeneous tuple types",
+      "expect_error": false,
+      "tags": ["generics", "promise", "tuple"],
+      "files": {
+        "index.ts": "async function run() {\n  const [num, str, flag] = await Promise.all([\n    Promise.resolve(42),\n    Promise.resolve('hello'),\n    true,\n  ]);\n  const n: number = num + 1;\n  const s: string = str.toUpperCase();\n  const b: boolean = !flag;\n  return { n, s, b };\n}\nexport { run };\n"
+      }
+    },
+    {
+      "id": "gen_promise_all_tuple_mismatch",
+      "description": "Promise.all tuple element type mismatch caught",
+      "expect_error": true,
+      "tags": ["generics", "promise", "tuple"],
+      "files": {
+        "index.ts": "async function run() {\n  const [num, str] = await Promise.all([\n    Promise.resolve(42),\n    Promise.resolve('hello'),\n  ]);\n  const bad: string = num;\n  return bad + str;\n}\nexport { run };\n"
+      }
+    },
+    {
+      "id": "gen_promise_all_settled_ok",
+      "description": "Promise.allSettled preserves tuple of PromiseSettledResult",
+      "expect_error": false,
+      "tags": ["generics", "promise", "tuple"],
+      "files": {
+        "index.ts": "export async function check() {\n  const [r1, r2] = await Promise.allSettled([\n    Promise.resolve(123),\n    Promise.resolve('ok'),\n  ]);\n  const a: number = r1.status === 'fulfilled' ? r1.value : 0;\n  const b: string = r2.status === 'fulfilled' ? r2.value : '';\n  return a + b.length;\n}\n"
+      }
+    },
+    {
+      "id": "gen_variadic_tuple_concat_ok",
+      "description": "Variadic tuple spread with readonly tuples",
+      "expect_error": false,
+      "tags": ["generics", "variadic-tuple", "readonly"],
+      "files": {
+        "index.ts": "function concat<T extends readonly unknown[], U extends readonly unknown[]>(\n  a: readonly [...T],\n  b: readonly [...U],\n): [...T, ...U] {\n  return [...a, ...b];\n}\nconst res = concat([1, 'a'] as const, [true] as const);\nconst x: 1 = res[0];\nconst y: 'a' = res[1];\nconst z: true = res[2];\nexport { x, y, z };\n"
+      }
+    },
+    {
+      "id": "gen_variadic_tuple_concat_err",
+      "description": "Variadic tuple spread catches wrong indexed element type",
+      "expect_error": true,
+      "tags": ["generics", "variadic-tuple", "readonly"],
+      "files": {
+        "index.ts": "function concat<T extends readonly unknown[], U extends readonly unknown[]>(\n  a: readonly [...T],\n  b: readonly [...U],\n): [...T, ...U] {\n  return [...a, ...b];\n}\nconst res = concat([1, 'a'] as const, [true] as const);\nexport const bad: number = res[1];\n"
+      }
+    },
+    {
+      "id": "gen_variadic_tuple_partial_apply_ok",
+      "description": "Variadic tuple partial function application preserves trailing params",
+      "expect_error": false,
+      "tags": ["generics", "variadic-tuple", "higher-order"],
+      "files": {
+        "index.ts": "function partial<T extends unknown[], U extends unknown[], R>(\n  fn: (...args: [...T, ...U]) => R,\n  ...head: T\n): (...tail: U) => R {\n  return (...tail) => fn(...head, ...tail);\n}\nconst add3 = (a: number, b: string, c: boolean) => `${a}:${b}:${c}`;\nconst bound = partial(add3, 10);\nexport const out: string = bound('hi', true);\n"
+      }
+    },
+    {
+      "id": "gen_variadic_tuple_partial_apply_err",
+      "description": "Variadic tuple partial function application rejects bad trailing argument",
+      "expect_error": true,
+      "tags": ["generics", "variadic-tuple", "higher-order"],
+      "files": {
+        "index.ts": "function partial<T extends unknown[], U extends unknown[], R>(\n  fn: (...args: [...T, ...U]) => R,\n  ...head: T\n): (...tail: U) => R {\n  return (...tail) => fn(...head, ...tail);\n}\nconst add3 = (a: number, b: string, c: boolean) => `${a}:${b}:${c}`;\nconst bound = partial(add3, 10);\nexport const out = bound(999, true);\n"
+      }
+    },
+    {
+      "id": "gen_tagged_template_generic_ok",
+      "description": "Tagged template literal generic inference & overloads",
+      "expect_error": false,
+      "tags": ["generics", "tagged-template", "overloads"],
+      "files": {
+        "index.ts": "interface SqlQuery<T> {\n  sql: string;\n  values: unknown[];\n  _brand?: T;\n}\nfunction sql<T = unknown>(strings: TemplateStringsArray, ...values: (string | number)[]): SqlQuery<T> {\n  return { sql: strings.join('?'), values };\n}\nconst id = 42;\nconst name = 'alice';\nexport const q: SqlQuery<{ id: number }> = sql<{ id: number }>`SELECT * FROM users WHERE id = ${id} AND name = ${name}`;\n"
+      }
+    },
+    {
+      "id": "gen_tagged_template_bad_interp",
+      "description": "Tagged template literal rejects invalid interpolated argument type",
+      "expect_error": true,
+      "tags": ["generics", "tagged-template"],
+      "files": {
+        "index.ts": "function sql(strings: TemplateStringsArray, ...values: (string | number)[]): string {\n  return strings.join('') + values.length;\n}\nexport const bad = sql`SELECT * FROM users WHERE data = ${{ nested: true }}`;\n"
+      }
+    },
+    {
+      "id": "gen_tagged_template_overload_ok",
+      "description": "Tagged template literal with overloaded tag function",
+      "expect_error": false,
+      "tags": ["generics", "tagged-template", "overloads"],
+      "files": {
+        "index.ts": "function tag(strings: TemplateStringsArray): number;\nfunction tag<T>(strings: TemplateStringsArray, value: T): [string, T];\nfunction tag(strings: TemplateStringsArray, value?: unknown): number | [string, unknown] {\n  return value === undefined ? strings.length : [strings[0] ?? '', value];\n}\nexport const a: number = tag`plain`;\nexport const b: [string, boolean] = tag`flag=${true}`;\n"
+      }
+    },
+    {
+      "id": "gen_contextual_typing_callbacks_ok",
+      "description": "Contextual typing flows into array/object/event callbacks",
+      "expect_error": false,
+      "tags": ["contextual-typing", "callback"],
+      "files": {
+        "index.ts": "interface Handlers {\n  onClick: (x: number, y: number) => void;\n  onRename: (next: string) => number;\n}\nconst h: Handlers = {\n  onClick: (x, y) => {\n    const sum: number = x + y;\n    void sum;\n  },\n  onRename: (next) => next.length,\n};\nconst lengths: number[] = ['a', 'bb'].map((s, idx) => s.length + idx);\nexport { h, lengths };\n"
+      }
+    },
+    {
+      "id": "gen_contextual_typing_return_err",
+      "description": "Contextual typing catches wrong callback return type",
+      "expect_error": true,
+      "tags": ["contextual-typing", "callback"],
+      "files": {
+        "index.ts": "type Mapper = (input: string) => number;\nexport const bad: Mapper = (s) => s.toUpperCase();\n"
+      }
+    },
+    {
+      "id": "gen_higher_order_compose_ok",
+      "description": "Higher-order generic function composition infers intermediate types",
+      "expect_error": false,
+      "tags": ["generics", "higher-order"],
+      "files": {
+        "index.ts": "function pipe<A, B, C>(val: A, f1: (a: A) => B, f2: (b: B) => C): C {\n  return f2(f1(val));\n}\nexport const out: boolean = pipe(\n  '42',\n  (s) => Number(s),\n  (n) => n > 10,\n);\n"
+      }
+    },
+    {
+      "id": "gen_higher_order_compose_err",
+      "description": "Higher-order generic composition catches intermediate type mismatch",
+      "expect_error": true,
+      "tags": ["generics", "higher-order"],
+      "files": {
+        "index.ts": "function pipe<A, B, C>(val: A, f1: (a: A) => B, f2: (b: B) => C): C {\n  return f2(f1(val));\n}\nexport const bad = pipe(\n  '42',\n  (s) => s.length,\n  (n) => n.toUpperCase(),\n);\n"
+      }
+    },
+    {
+      "id": "gen_higher_order_curry_ok",
+      "description": "Generic function returning generic function preserves outer type param",
+      "expect_error": false,
+      "tags": ["generics", "higher-order"],
+      "files": {
+        "index.ts": "function makePicker<T>() {\n  return function pick<K extends keyof T>(obj: T, key: K): T[K] {\n    return obj[key];\n  };\n}\ninterface User { id: number; name: string; }\nconst pickUser = makePicker<User>();\nexport const name: string = pickUser({ id: 1, name: 'Ada' }, 'name');\n"
+      }
+    },
+    {
+      "id": "gen_higher_order_curry_err",
+      "description": "Generic function returning generic function rejects invalid key",
+      "expect_error": true,
+      "tags": ["generics", "higher-order"],
+      "files": {
+        "index.ts": "function makePicker<T>() {\n  return function pick<K extends keyof T>(obj: T, key: K): T[K] {\n    return obj[key];\n  };\n}\ninterface User { id: number; name: string; }\nconst pickUser = makePicker<User>();\nexport const bad = pickUser({ id: 1, name: 'Ada' }, 'email');\n"
+      }
+    },
+    {
+      "id": "gen_const_type_param_ok",
+      "description": "TS 5.0 const type parameter preserves readonly literal tuple and object properties",
+      "expect_error": false,
+      "tags": ["generics", "const-type-param"],
+      "files": {
+        "index.ts": "function defineRoutes<const T extends readonly { path: string; method: 'GET' | 'POST' }[]>(routes: T): T {\n  return routes;\n}\nconst routes = defineRoutes([\n  { path: '/users', method: 'GET' },\n  { path: '/login', method: 'POST' },\n]);\nexport const p0: '/users' = routes[0].path;\nexport const m1: 'POST' = routes[1].method;\n"
+      }
+    },
+    {
+      "id": "gen_const_type_param_readonly_err",
+      "description": "TS 5.0 const type parameter makes inferred tuple/properties readonly",
+      "expect_error": true,
+      "tags": ["generics", "const-type-param", "readonly"],
+      "files": {
+        "index.ts": "function freezeList<const T extends readonly string[]>(items: T): T {\n  return items;\n}\nconst items = freezeList(['a', 'b']);\nitems[0] = 'c';\nexport { items };\n"
+      }
+    },
+    {
+      "id": "gen_const_type_param_literal_mismatch",
+      "description": "TS 5.0 const type parameter narrows literal so wrong literal assignment fails",
+      "expect_error": true,
+      "tags": ["generics", "const-type-param"],
+      "files": {
+        "index.ts": "function identity<const T>(x: T): T { return x; }\nconst obj = identity({ kind: 'alpha', count: 3 });\nexport const wrong: 'beta' = obj.kind;\n"
+      }
+    },
+    {
+      "id": "gen_reverse_mapped_inference_ok",
+      "description": "Reverse-mapped type inference for object of getter/validator functions",
+      "expect_error": false,
+      "tags": ["generics", "reverse-mapped"],
+      "files": {
+        "index.ts": "type Getters<T> = { [K in keyof T]: () => T[K] };\ndeclare function materialize<T>(getters: Getters<T>): T;\n\nconst state = materialize({\n  count: () => 42,\n  label: () => 'ready',\n});\nexport const c: number = state.count;\nexport const l: string = state.label;\n"
+      }
+    },
+    {
+      "id": "gen_reverse_mapped_inference_err",
+      "description": "Reverse-mapped type inference catches property type mismatch",
+      "expect_error": true,
+      "tags": ["generics", "reverse-mapped"],
+      "files": {
+        "index.ts": "type Getters<T> = { [K in keyof T]: () => T[K] };\ndeclare function materialize<T>(getters: Getters<T>): T;\n\nconst state = materialize({\n  count: () => 42,\n  label: () => 'ready',\n});\nexport const bad: string = state.count;\n"
+      }
+    },
+    {
+      "id": "gen_constraint_keyof_ok",
+      "description": "Generic K extends keyof T preserves indexed access T[K]",
+      "expect_error": false,
+      "tags": ["generics", "keyof"],
+      "files": {
+        "index.ts": "function getProp<T, K extends keyof T>(obj: T, key: K): T[K] {\n  return obj[key];\n}\nconst cfg = { port: 8080, host: 'localhost', tls: true };\nexport const port: number = getProp(cfg, 'port');\nexport const tls: boolean = getProp(cfg, 'tls');\n"
+      }
+    },
+    {
+      "id": "gen_constraint_violation_err",
+      "description": "Type argument violating generic constraint produces error",
+      "expect_error": true,
+      "tags": ["generics", "constraint"],
+      "files": {
+        "index.ts": "function withId<T extends { id: string }>(item: T): string {\n  return item.id;\n}\nexport const bad = withId({ id: 123 });\n"
+      }
+    },
+    {
+      "id": "gen_default_type_param_ok",
+      "description": "Generic default type parameter applies when omitted and overrides when provided",
+      "expect_error": false,
+      "tags": ["generics", "default-param"],
+      "files": {
+        "index.ts": "interface ApiResponse<T = string, E = Error> {\n  ok: boolean;\n  data?: T;\n  error?: E;\n}\nexport const r1: ApiResponse = { ok: true, data: 'hello' };\nexport const r2: ApiResponse<number, string> = { ok: false, error: 'boom' };\n"
+      }
+    },
+    {
+      "id": "gen_default_type_param_err",
+      "description": "Generic default type parameter rejects incompatible value",
+      "expect_error": true,
+      "tags": ["generics", "default-param"],
+      "files": {
+        "index.ts": "interface ApiResponse<T = string> {\n  data: T;\n}\nexport const bad: ApiResponse = { data: 123 };\n"
+      }
+    },
+    {
+      "id": "gen_noinfer_ok",
+      "description": "TS 5.4 NoInfer<T> prevents secondary parameter from widening inferred union",
+      "expect_error": false,
+      "tags": ["generics", "noinfer"],
+      "files": {
+        "index.ts": "function createFSM<C extends string>(states: readonly C[], initial: NoInfer<C>): C {\n  return initial;\n}\nexport const s = createFSM(['idle', 'running', 'done'] as const, 'idle');\n"
+      }
+    },
+    {
+      "id": "gen_noinfer_err",
+      "description": "TS 5.4 NoInfer<T> rejects invalid secondary argument instead of widening C",
+      "expect_error": true,
+      "tags": ["generics", "noinfer"],
+      "files": {
+        "index.ts": "function createFSM<C extends string>(states: readonly C[], initial: NoInfer<C>): C {\n  return initial;\n}\nexport const bad = createFSM(['idle', 'running'] as const, 'paused');\n"
+      }
+    }
+  ]
+}

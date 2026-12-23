@@ -1,0 +1,275 @@
+{
+  "category": "control_flow_analysis",
+  "cases": [
+    {
+      "id": "cfa_typeof_primitives_ok",
+      "description": "typeof narrows string, number, boolean, symbol, bigint, function",
+      "expect_error": false,
+      "tags": ["cfa", "typeof"],
+      "files": {
+        "index.ts": "export function handle(v: string | number | boolean | (() => number)): number {\n  if (typeof v === 'string') return v.length;\n  if (typeof v === 'number') return v + 1;\n  if (typeof v === 'boolean') return v ? 1 : 0;\n  return v();\n}\n"
+      }
+    },
+    {
+      "id": "cfa_typeof_object_null_pitfall_err",
+      "description": "typeof v === 'object' does not exclude null under strictNullChecks",
+      "expect_error": true,
+      "tags": ["cfa", "typeof", "null"],
+      "files": {
+        "index.ts": "export function getName(v: { name: string } | null): string {\n  if (typeof v === 'object') {\n    return v.name;\n  }\n  return '';\n}\n"
+      }
+    },
+    {
+      "id": "cfa_instanceof_ok",
+      "description": "instanceof narrows class hierarchy and built-in Error/Date",
+      "expect_error": false,
+      "tags": ["cfa", "instanceof"],
+      "files": {
+        "index.ts": "class CustomErr extends Error {\n  constructor(public code: number, msg: string) { super(msg); }\n}\nexport function format(v: CustomErr | Date | string): string {\n  if (v instanceof CustomErr) return `${v.code}:${v.message}`;\n  if (v instanceof Date) return v.toISOString();\n  return v.trim();\n}\n"
+      }
+    },
+    {
+      "id": "cfa_instanceof_wrong_branch_err",
+      "description": "instanceof negative branch excludes narrowed class",
+      "expect_error": true,
+      "tags": ["cfa", "instanceof"],
+      "files": {
+        "index.ts": "class Dog { bark() { return 'woof'; } }\nclass Cat { meow() { return 'meow'; } }\nexport function speak(p: Dog | Cat): string {\n  if (p instanceof Dog) return p.bark();\n  return p.bark();\n}\n"
+      }
+    },
+    {
+      "id": "cfa_in_operator_ok",
+      "description": "in operator narrows union of object types",
+      "expect_error": false,
+      "tags": ["cfa", "in-operator"],
+      "files": {
+        "index.ts": "interface Fish { swim: () => number; }\ninterface Bird { fly: () => number; }\nexport function move(a: Fish | Bird): number {\n  if ('swim' in a) return a.swim();\n  return a.fly();\n}\n"
+      }
+    },
+    {
+      "id": "cfa_in_operator_optional_prop_err",
+      "description": "in operator with optional property keeps both branches possible when property is optional",
+      "expect_error": true,
+      "tags": ["cfa", "in-operator"],
+      "files": {
+        "index.ts": "interface A { tag: string; extra?: number; }\ninterface B { extra: number; }\nexport function fn(x: A | B): number {\n  if ('extra' in x) {\n    return x.extra;\n  }\n  return 0;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_private_in_brand_ok",
+      "description": "Ergonomic #private in x brand check narrows unknown to declaring class",
+      "expect_error": false,
+      "tags": ["cfa", "private-in"],
+      "files": {
+        "index.ts": "export class Secret {\n  #token: string;\n  constructor(t: string) { this.#token = t; }\n  static read(x: unknown): string | null {\n    if (typeof x === 'object' && x !== null && #token in x) {\n      return x.#token;\n    }\n    return null;\n  }\n}\n"
+      }
+    },
+    {
+      "id": "cfa_private_in_outside_class_err",
+      "description": "#private in x outside declaring class is a compile error",
+      "expect_error": true,
+      "tags": ["cfa", "private-in"],
+      "files": {
+        "index.ts": "class Secret {\n  #token = 'abc';\n  get() { return this.#token; }\n}\nexport function peek(x: unknown): boolean {\n  return typeof x === 'object' && x !== null && #token in x;\n}\nexport { Secret };\n"
+      }
+    },
+    {
+      "id": "cfa_discriminated_union_switch_ok",
+      "description": "Discriminated union switch with exhaustiveness check via never",
+      "expect_error": false,
+      "tags": ["cfa", "discriminated-union", "exhaustiveness"],
+      "files": {
+        "index.ts": "type Shape =\n  | { kind: 'circle'; r: number }\n  | { kind: 'rect'; w: number; h: number }\n  | { kind: 'point' };\n\nexport function area(s: Shape): number {\n  switch (s.kind) {\n    case 'circle': return Math.PI * s.r * s.r;\n    case 'rect': return s.w * s.h;\n    case 'point': return 0;\n    default: {\n      const _exhaustive: never = s;\n      return _exhaustive;\n    }\n  }\n}\n"
+      }
+    },
+    {
+      "id": "cfa_discriminated_union_non_exhaustive_err",
+      "description": "Missing switch case breaks never exhaustiveness check",
+      "expect_error": true,
+      "tags": ["cfa", "discriminated-union", "exhaustiveness"],
+      "files": {
+        "index.ts": "type Shape =\n  | { kind: 'circle'; r: number }\n  | { kind: 'rect'; w: number; h: number }\n  | { kind: 'point' };\n\nexport function area(s: Shape): number {\n  switch (s.kind) {\n    case 'circle': return Math.PI * s.r * s.r;\n    case 'rect': return s.w * s.h;\n    default: {\n      const _exhaustive: never = s;\n      return _exhaustive;\n    }\n  }\n}\n"
+      }
+    },
+    {
+      "id": "cfa_destructured_discriminated_union_ok",
+      "description": "TS 4.6 destructured discriminated union narrows sibling destructured binding",
+      "expect_error": false,
+      "tags": ["cfa", "discriminated-union", "destructuring"],
+      "files": {
+        "index.ts": "type Result =\n  | { ok: true; value: number }\n  | { ok: false; error: string };\n\nexport function unwrap(res: Result): string {\n  const { ok, value } = res.ok ? { ok: true as const, value: res.value } : { ok: false as const, value: res.error };\n  if (ok) {\n    return value.toFixed(2);\n  }\n  return value.toUpperCase();\n}\n"
+      }
+    },
+    {
+      "id": "cfa_destructured_discriminated_direct_ok",
+      "description": "Direct destructuring of discriminated union payload narrows on tag check",
+      "expect_error": false,
+      "tags": ["cfa", "discriminated-union", "destructuring"],
+      "files": {
+        "index.ts": "type Action =\n  | { kind: 'num'; payload: number }\n  | { kind: 'str'; payload: string };\n\nexport function run(action: Action): number {\n  const { kind, payload } = action;\n  if (kind === 'num') {\n    return payload + 1;\n  }\n  return payload.length;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_destructured_discriminated_direct_err",
+      "description": "Direct destructuring of discriminated union catches wrong payload operation",
+      "expect_error": true,
+      "tags": ["cfa", "discriminated-union", "destructuring"],
+      "files": {
+        "index.ts": "type Action =\n  | { kind: 'num'; payload: number }\n  | { kind: 'str'; payload: string };\n\nexport function run(action: Action): number {\n  const { kind, payload } = action;\n  if (kind === 'num') {\n    return payload.length;\n  }\n  return 0;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_aliased_condition_ok",
+      "description": "TS 4.4 aliased const boolean condition narrows original variable",
+      "expect_error": false,
+      "tags": ["cfa", "aliased-condition"],
+      "files": {
+        "index.ts": "export function format(x: string | number): string {\n  const isStr = typeof x === 'string';\n  if (isStr) {\n    return x.toUpperCase();\n  }\n  return x.toFixed(1);\n}\n"
+      }
+    },
+    {
+      "id": "cfa_aliased_discriminant_ok",
+      "description": "TS 4.4 aliased discriminant check narrows union object",
+      "expect_error": false,
+      "tags": ["cfa", "aliased-condition", "discriminated-union"],
+      "files": {
+        "index.ts": "type Ev = { type: 'text'; body: string } | { type: 'num'; val: number };\nexport function read(ev: Ev): string {\n  const isText = ev.type === 'text';\n  if (isText) {\n    return ev.body;\n  }\n  return ev.val.toFixed();\n}\n"
+      }
+    },
+    {
+      "id": "cfa_var_indexed_access_narrowing_ok",
+      "description": "TS 5.5 control flow narrowing for constant indexed accesses obj[k]",
+      "expect_error": false,
+      "tags": ["cfa", "indexed-access"],
+      "files": {
+        "index.ts": "export function upperIfString(obj: Record<string, unknown>, key: string): string {\n  if (typeof obj[key] === 'string') {\n    return obj[key].toUpperCase();\n  }\n  return '';\n}\n"
+      }
+    },
+    {
+      "id": "cfa_var_indexed_access_let_key_err",
+      "description": "Mutable let key is NOT narrowed for obj[k] indexed access",
+      "expect_error": true,
+      "tags": ["cfa", "indexed-access"],
+      "files": {
+        "index.ts": "export function upperIfString(obj: Record<string, unknown>, k: string): string {\n  let key = k;\n  if (typeof obj[key] === 'string') {\n    key = 'other';\n    return obj[key].toUpperCase();\n  }\n  return '';\n}\n"
+      }
+    },
+    {
+      "id": "cfa_type_predicate_ok",
+      "description": "Custom user-defined type predicate x is T narrows in true and false branches",
+      "expect_error": false,
+      "tags": ["cfa", "type-predicate"],
+      "files": {
+        "index.ts": "interface Admin { kind: 'admin'; level: number; }\ninterface Guest { kind: 'guest'; }\nfunction isAdmin(u: Admin | Guest): u is Admin {\n  return u.kind === 'admin';\n}\nexport function score(u: Admin | Guest): number {\n  if (isAdmin(u)) return u.level;\n  const g: Guest = u;\n  return g.kind.length;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_inferred_type_predicate_filter_ok",
+      "description": "TS 5.5 inferred type predicate in Array.prototype.filter",
+      "expect_error": false,
+      "tags": ["cfa", "type-predicate", "ts55"],
+      "files": {
+        "index.ts": "const raw: (string | null | undefined)[] = ['a', null, 'b', undefined];\nexport const clean: string[] = raw.filter((x) => x != null);\n"
+      }
+    },
+    {
+      "id": "cfa_type_predicate_invalid_target_err",
+      "description": "Type predicate target must be assignable to parameter type (TS2677)",
+      "expect_error": true,
+      "tags": ["cfa", "type-predicate"],
+      "files": {
+        "index.ts": "export function isNum(x: string): x is number {\n  return typeof x === 'number';\n}\n"
+      }
+    },
+    {
+      "id": "cfa_assertion_function_ok",
+      "description": "Assertion function asserts x is T narrows subsequent statements",
+      "expect_error": false,
+      "tags": ["cfa", "assertion-function"],
+      "files": {
+        "index.ts": "function assertString(x: unknown): asserts x is string {\n  if (typeof x !== 'string') throw new Error('not string');\n}\nexport function len(v: unknown): number {\n  assertString(v);\n  return v.length;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_assertion_condition_ok",
+      "description": "Assertion function asserts cond narrows condition expression",
+      "expect_error": false,
+      "tags": ["cfa", "assertion-function"],
+      "files": {
+        "index.ts": "function assert(cond: unknown): asserts cond {\n  if (!cond) throw new Error('assertion failed');\n}\nexport function getLen(v: string | null): number {\n  assert(v !== null);\n  return v.length;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_assertion_fn_arrow_needs_annotation_err",
+      "description": "Assertion function variable without explicit type annotation fails CFA (TS2775)",
+      "expect_error": true,
+      "tags": ["cfa", "assertion-function"],
+      "files": {
+        "index.ts": "const assertStr = (x: unknown): asserts x is string => {\n  if (typeof x !== 'string') throw new Error('no');\n};\nexport function len(v: unknown): number {\n  assertStr(v);\n  return v.length;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_closure_const_preserved_ok",
+      "description": "Narrowing of const variable is preserved inside nested arrow closure",
+      "expect_error": false,
+      "tags": ["cfa", "closure"],
+      "files": {
+        "index.ts": "export function makeGreeter(name: string | null): () => string {\n  if (name === null) return () => 'anon';\n  return () => name.toUpperCase();\n}\n"
+      }
+    },
+    {
+      "id": "cfa_closure_mutated_let_reset_err",
+      "description": "Narrowing of reassigned let variable is NOT preserved inside closure",
+      "expect_error": true,
+      "tags": ["cfa", "closure"],
+      "files": {
+        "index.ts": "export function makeBad(initial: string | null): () => string {\n  let name = initial;\n  if (name === null) return () => 'anon';\n  const fn = () => name.toUpperCase();\n  name = null;\n  return fn;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_optional_chaining_nullish_ok",
+      "description": "Optional chaining and nullish coalescing produce exact non-nullish fallback type",
+      "expect_error": false,
+      "tags": ["cfa", "optional-chaining", "nullish-coalescing"],
+      "files": {
+        "index.ts": "interface Profile { user?: { tags?: string[]; getLabel?: () => string }; }\nexport function firstTag(p?: Profile): string {\n  const tag: string = p?.user?.tags?.[0] ?? p?.user?.getLabel?.() ?? 'none';\n  return tag.toUpperCase();\n}\n"
+      }
+    },
+    {
+      "id": "cfa_optional_chaining_still_undefined_err",
+      "description": "Optional chaining result includes undefined and cannot be assigned directly to string",
+      "expect_error": true,
+      "tags": ["cfa", "optional-chaining"],
+      "files": {
+        "index.ts": "interface Box { inner?: { label: string }; }\nexport function read(b: Box): string {\n  return b.inner?.label;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_nullish_assign_narrowing_ok",
+      "description": "Nullish coalescing assignment (??=) narrows variable to non-nullish",
+      "expect_error": false,
+      "tags": ["cfa", "nullish-coalescing"],
+      "files": {
+        "index.ts": "export function ensure(x: string | undefined): number {\n  x ??= 'default';\n  return x.length;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_truthiness_narrowing_ok",
+      "description": "Truthiness check and logical short-circuiting narrow null/undefined",
+      "expect_error": false,
+      "tags": ["cfa", "truthiness"],
+      "files": {
+        "index.ts": "export function combined(a: string | null, b: string | undefined): number {\n  if (a && b) {\n    return a.length + b.length;\n  }\n  return 0;\n}\n"
+      }
+    },
+    {
+      "id": "cfa_never_return_throw_ok",
+      "description": "Function returning never terminates control flow so following code is narrowed",
+      "expect_error": false,
+      "tags": ["cfa", "never"],
+      "files": {
+        "index.ts": "function fail(msg: string): never {\n  throw new Error(msg);\n}\nexport function mustGet(x: string | null): string {\n  if (x === null) fail('missing');\n  return x.toUpperCase();\n}\n"
+      }
+    }
+  ]
+}

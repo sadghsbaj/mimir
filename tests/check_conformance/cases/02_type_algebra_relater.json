@@ -1,0 +1,293 @@
+{
+  "category": "type_algebra_relater",
+  "cases": [
+    {
+      "id": "alg_union_to_intersection_ok",
+      "description": "UnionToIntersection<U> via contravariant infer in function parameter position",
+      "expect_error": false,
+      "tags": ["conditional", "infer", "contravariance"],
+      "files": {
+        "index.ts": "type UnionToIntersection<U> = (U extends unknown ? (k: U) => void : never) extends (k: infer I) => void ? I : never;\ntype Combined = UnionToIntersection<{ a: number } | { b: string }>;\nexport const val: Combined = { a: 1, b: 'ok' };\n"
+      }
+    },
+    {
+      "id": "alg_union_to_intersection_err",
+      "description": "UnionToIntersection<U> requires all union member properties",
+      "expect_error": true,
+      "tags": ["conditional", "infer", "contravariance"],
+      "files": {
+        "index.ts": "type UnionToIntersection<U> = (U extends unknown ? (k: U) => void : never) extends (k: infer I) => void ? I : never;\ntype Combined = UnionToIntersection<{ a: number } | { b: string }>;\nexport const bad: Combined = { a: 1 };\n"
+      }
+    },
+    {
+      "id": "alg_distributive_cond_ok",
+      "description": "Distributive conditional type distributes over naked union parameter",
+      "expect_error": false,
+      "tags": ["conditional", "distributive"],
+      "files": {
+        "index.ts": "type Box<T> = T extends unknown ? { value: T } : never;\ntype Boxed = Box<string | number>;\nexport const a: Boxed = { value: 'hi' };\nexport const b: Boxed = { value: 42 };\n"
+      }
+    },
+    {
+      "id": "alg_nondistributive_cond_ok",
+      "description": "Tuple-wrapped conditional type suppresses distribution over unions",
+      "expect_error": false,
+      "tags": ["conditional", "non-distributive"],
+      "files": {
+        "index.ts": "type NonDist<T> = [T] extends [string] ? 'all-string' : 'mixed';\nexport const a: NonDist<string | number> = 'mixed';\nexport const b: NonDist<'x' | 'y'> = 'all-string';\n"
+      }
+    },
+    {
+      "id": "alg_nondistributive_cond_err",
+      "description": "Tuple-wrapped conditional type rejects distributed branch result",
+      "expect_error": true,
+      "tags": ["conditional", "non-distributive"],
+      "files": {
+        "index.ts": "type NonDist<T> = [T] extends [string] ? 'all-string' : 'mixed';\nexport const bad: NonDist<string | number> = 'all-string';\n"
+      }
+    },
+    {
+      "id": "alg_infer_extends_constraint_ok",
+      "description": "TS 4.7 infer X extends Constraint extracts constrained element and numeric literal",
+      "expect_error": false,
+      "tags": ["conditional", "infer-extends"],
+      "files": {
+        "index.ts": "type FirstString<T> = T extends [infer S extends string, ...unknown[]] ? S : never;\ntype ParseNum<S extends string> = S extends `${infer N extends number}` ? N : never;\nexport const f: FirstString<['hello', 123]> = 'hello';\nexport const n: ParseNum<'42'> = 42;\n"
+      }
+    },
+    {
+      "id": "alg_infer_extends_constraint_err",
+      "description": "TS 4.7 infer X extends Constraint evaluates to never when constraint fails",
+      "expect_error": true,
+      "tags": ["conditional", "infer-extends"],
+      "files": {
+        "index.ts": "type FirstString<T> = T extends [infer S extends string, ...unknown[]] ? S : never;\nexport const bad: FirstString<[123, 'hello']> = 'hello';\n"
+      }
+    },
+    {
+      "id": "alg_mapped_as_remap_ok",
+      "description": "Mapped type with `as` key remapping and template literal key transform",
+      "expect_error": false,
+      "tags": ["mapped-type", "key-remapping", "template-literal"],
+      "files": {
+        "index.ts": "type Getters<T> = {\n  [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K];\n};\ninterface Person { name: string; age: number; }\nexport const g: Getters<Person> = {\n  getName: () => 'Ada',\n  getAge: () => 36,\n};\n"
+      }
+    },
+    {
+      "id": "alg_mapped_as_filter_err",
+      "description": "Mapped type `as` filtering via never drops non-matching keys",
+      "expect_error": true,
+      "tags": ["mapped-type", "key-remapping"],
+      "files": {
+        "index.ts": "type OnlyNumbers<T> = {\n  [K in keyof T as T[K] extends number ? K : never]: T[K];\n};\ninterface Mix { a: number; b: string; c: number; }\nconst m: OnlyNumbers<Mix> = { a: 1, c: 2 };\nexport const bad = m.b;\n"
+      }
+    },
+    {
+      "id": "alg_mapped_modifiers_plus_minus_ok",
+      "description": "Mapped type modifiers -readonly and -? make properties mutable and required",
+      "expect_error": false,
+      "tags": ["mapped-type", "modifiers"],
+      "files": {
+        "index.ts": "type ConcreteMutable<T> = { -readonly [K in keyof T]-?: T[K] };\ninterface FrozenOpt { readonly x?: number; readonly y?: string; }\nconst v: ConcreteMutable<FrozenOpt> = { x: 1, y: 'ok' };\nv.x = 2;\nexport const n: number = v.x;\n"
+      }
+    },
+    {
+      "id": "alg_mapped_modifiers_readonly_err",
+      "description": "Mapped type +readonly prevents property reassignment",
+      "expect_error": true,
+      "tags": ["mapped-type", "modifiers", "readonly"],
+      "files": {
+        "index.ts": "type MyReadonly<T> = { +readonly [K in keyof T]: T[K] };\nconst obj: MyReadonly<{ a: number }> = { a: 1 };\nobj.a = 2;\nexport { obj };\n"
+      }
+    },
+    {
+      "id": "alg_mapped_modifiers_optional_err",
+      "description": "Mapped type -? rejects missing optional property",
+      "expect_error": true,
+      "tags": ["mapped-type", "modifiers"],
+      "files": {
+        "index.ts": "type AllRequired<T> = { [K in keyof T]-?: T[K] };\nexport const bad: AllRequired<{ a?: number; b?: string }> = { a: 1 };\n"
+      }
+    },
+    {
+      "id": "alg_template_literal_union_ok",
+      "description": "Template literal types with union expansion and intrinsic string transforms",
+      "expect_error": false,
+      "tags": ["template-literal"],
+      "files": {
+        "index.ts": "type Dir = 'top' | 'bottom';\ntype Align = 'left' | 'right';\ntype Pos = `${Dir}-${Align}`;\ntype Loud = Uppercase<Pos>;\nexport const p: Pos = 'top-left';\nexport const l: Loud = 'BOTTOM-RIGHT';\n"
+      }
+    },
+    {
+      "id": "alg_template_literal_union_err",
+      "description": "Template literal union rejects invalid combination",
+      "expect_error": true,
+      "tags": ["template-literal"],
+      "files": {
+        "index.ts": "type Dir = 'top' | 'bottom';\ntype Align = 'left' | 'right';\ntype Pos = `${Dir}-${Align}`;\nexport const bad: Pos = 'center-left';\n"
+      }
+    },
+    {
+      "id": "alg_pattern_index_sig_ok",
+      "description": "Template literal pattern index signature accepts matching data-* keys",
+      "expect_error": false,
+      "tags": ["template-literal", "index-signature"],
+      "files": {
+        "index.ts": "interface DataAttrs {\n  id: string;\n  [k: `data-${string}`]: string;\n}\nexport const attrs: DataAttrs = {\n  id: 'btn-1',\n  'data-testid': 'submit',\n  'data-state': 'open',\n};\n"
+      }
+    },
+    {
+      "id": "alg_pattern_index_sig_bad_value",
+      "description": "Template literal pattern index signature rejects wrong value type",
+      "expect_error": true,
+      "tags": ["template-literal", "index-signature"],
+      "files": {
+        "index.ts": "interface DataAttrs {\n  id: string;\n  [k: `data-${string}`]: string;\n}\nexport const bad: DataAttrs = {\n  id: 'btn-1',\n  'data-count': 42,\n};\n"
+      }
+    },
+    {
+      "id": "alg_recursive_json_ok",
+      "description": "Recursive Json type accepts deeply nested primitives, arrays, and objects",
+      "expect_error": false,
+      "tags": ["recursive", "union"],
+      "files": {
+        "index.ts": "type Json = string | number | boolean | null | Json[] | { [key: string]: Json };\nexport const payload: Json = {\n  id: 1,\n  active: true,\n  tags: ['ts', 'odin', null],\n  nested: { meta: { score: 99.5, items: [{ k: 'v' }] } },\n};\n"
+      }
+    },
+    {
+      "id": "alg_recursive_json_err",
+      "description": "Recursive Json type rejects non-JSON nested value (function)",
+      "expect_error": true,
+      "tags": ["recursive", "union"],
+      "files": {
+        "index.ts": "type Json = string | number | boolean | null | Json[] | { [key: string]: Json };\nexport const bad: Json = {\n  nested: { handler: () => 1 },\n};\n"
+      }
+    },
+    {
+      "id": "alg_recursive_discriminated_union_ok",
+      "description": "Recursive discriminated union AST expression evaluates cleanly",
+      "expect_error": false,
+      "tags": ["recursive", "discriminated-union"],
+      "files": {
+        "index.ts": "type Expr =\n  | { kind: 'lit'; value: number }\n  | { kind: 'add'; left: Expr; right: Expr }\n  | { kind: 'neg'; expr: Expr };\n\nexport function evalExpr(e: Expr): number {\n  switch (e.kind) {\n    case 'lit': return e.value;\n    case 'add': return evalExpr(e.left) + evalExpr(e.right);\n    case 'neg': return -evalExpr(e.expr);\n  }\n}\n"
+      }
+    },
+    {
+      "id": "alg_recursive_generic_tree_ok",
+      "description": "Recursive generic Tree<T> with mapped traversal",
+      "expect_error": false,
+      "tags": ["recursive", "generics"],
+      "files": {
+        "index.ts": "interface Tree<T> {\n  value: T;\n  children: Tree<T>[];\n}\nfunction mapTree<A, B>(t: Tree<A>, fn: (a: A) => B): Tree<B> {\n  return { value: fn(t.value), children: t.children.map((c) => mapTree(c, fn)) };\n}\nconst t: Tree<number> = { value: 1, children: [{ value: 2, children: [] }] };\nexport const mapped: Tree<string> = mapTree(t, (n) => n.toFixed());\n"
+      }
+    },
+    {
+      "id": "alg_recursive_generic_tree_err",
+      "description": "Recursive generic Tree<T> rejects mismatched leaf value type",
+      "expect_error": true,
+      "tags": ["recursive", "generics"],
+      "files": {
+        "index.ts": "interface Tree<T> {\n  value: T;\n  children: Tree<T>[];\n}\nexport const bad: Tree<number> = {\n  value: 1,\n  children: [{ value: 'oops', children: [] }],\n};\n"
+      }
+    },
+    {
+      "id": "alg_satisfies_as_const_ok",
+      "description": "satisfies + as const validates shape while preserving literal types",
+      "expect_error": false,
+      "tags": ["satisfies", "as-const"],
+      "files": {
+        "index.ts": "type Color = string | readonly [number, number, number];\nconst palette = {\n  red: [255, 0, 0],\n  green: '#00ff00',\n} as const satisfies Record<string, Color>;\n\nexport const r0: 255 = palette.red[0];\nexport const g: '#00ff00' = palette.green;\n"
+      }
+    },
+    {
+      "id": "alg_satisfies_invalid_shape_err",
+      "description": "satisfies catches invalid property value without widening",
+      "expect_error": true,
+      "tags": ["satisfies"],
+      "files": {
+        "index.ts": "type Color = string | [number, number, number];\nexport const bad = {\n  red: [255, 0],\n  green: '#00ff00',\n} satisfies Record<string, Color>;\n"
+      }
+    },
+    {
+      "id": "alg_satisfies_excess_prop_err",
+      "description": "satisfies triggers excess property check on fresh object literal",
+      "expect_error": true,
+      "tags": ["satisfies", "excess-property"],
+      "files": {
+        "index.ts": "interface Config { host: string; port: number; }\nexport const bad = {\n  host: 'localhost',\n  port: 3000,\n  extra: true,\n} satisfies Config;\n"
+      }
+    },
+    {
+      "id": "alg_excess_prop_fresh_literal_err",
+      "description": "Excess property check rejects unknown property on fresh object literal",
+      "expect_error": true,
+      "tags": ["excess-property"],
+      "files": {
+        "index.ts": "interface Point { x: number; y: number; }\nexport const p: Point = { x: 1, y: 2, z: 3 };\n"
+      }
+    },
+    {
+      "id": "alg_excess_prop_aliased_ok",
+      "description": "Aliased object variable allows structural subtyping without excess property error",
+      "expect_error": false,
+      "tags": ["excess-property", "structural"],
+      "files": {
+        "index.ts": "interface Point { x: number; y: number; }\nconst point3d = { x: 1, y: 2, z: 3 };\nexport const p: Point = point3d;\n"
+      }
+    },
+    {
+      "id": "alg_excess_prop_return_err",
+      "description": "Excess property check applies to fresh object literal in return statement",
+      "expect_error": true,
+      "tags": ["excess-property"],
+      "files": {
+        "index.ts": "interface Opts { timeout?: number; retries?: number; }\nexport function makeOpts(): Opts {\n  return { timeout: 100, unknownFlag: true };\n}\n"
+      }
+    },
+    {
+      "id": "alg_weak_type_err",
+      "description": "Weak type detection rejects object with zero common properties",
+      "expect_error": true,
+      "tags": ["weak-type", "relater"],
+      "files": {
+        "index.ts": "interface Opts { timeout?: number; retries?: number; }\nconst other = { debug: true };\nexport const bad: Opts = other;\n"
+      }
+    },
+    {
+      "id": "alg_unique_symbol_computed_ok",
+      "description": "unique symbol consts as computed property keys in interfaces and objects",
+      "expect_error": false,
+      "tags": ["unique-symbol", "computed-property"],
+      "files": {
+        "index.ts": "const TAG: unique symbol = Symbol('tag');\ninterface Tagged {\n  readonly [TAG]: string;\n}\nconst obj: Tagged = { [TAG]: 'v1' };\nexport const t: string = obj[TAG];\n"
+      }
+    },
+    {
+      "id": "alg_unique_symbol_mismatch_err",
+      "description": "Distinct unique symbols are not mutually assignable",
+      "expect_error": true,
+      "tags": ["unique-symbol"],
+      "files": {
+        "index.ts": "const S1: unique symbol = Symbol('a');\nconst S2: unique symbol = Symbol('b');\nexport const bad: typeof S1 = S2;\n"
+      }
+    },
+    {
+      "id": "alg_unique_symbol_computed_err",
+      "description": "Object keyed by wrong unique symbol fails interface check",
+      "expect_error": true,
+      "tags": ["unique-symbol", "computed-property"],
+      "files": {
+        "index.ts": "const S1: unique symbol = Symbol('s1');\nconst S2: unique symbol = Symbol('s2');\ninterface Box { [S1]: number; }\nexport const bad: Box = { [S2]: 42 };\n"
+      }
+    },
+    {
+      "id": "alg_deep_readonly_recursive_err",
+      "description": "Recursive DeepReadonly prevents nested property mutation",
+      "expect_error": true,
+      "tags": ["recursive", "mapped-type", "readonly"],
+      "files": {
+        "index.ts": "type DeepReadonly<T> = { readonly [K in keyof T]: T[K] extends object ? DeepReadonly<T[K]> : T[K] };\nconst cfg: DeepReadonly<{ db: { port: number } }> = { db: { port: 5432 } };\ncfg.db.port = 3306;\nexport { cfg };\n"
+      }
+    }
+  ]
+}
