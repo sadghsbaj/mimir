@@ -434,6 +434,10 @@ _check_expr_inner :: proc(
 		return next_t
 
 	case ^ast.Import_Meta:
+		_ensure_globals_cached(c)
+		if c.global_import_meta_sym != binder.SYMBOL_ID_NONE {
+			return get_declared_type_of_symbol(c, c.global_import_meta_sym)
+		}
 		return ct.TYPE_NON_PRIMITIVE_OBJECT
 
 	case ^ast.New_Target:
@@ -557,7 +561,7 @@ _check_ident_ref :: proc(
 	atom, in_pb := lookup_pb_atom(c, ref.name)
 	if !in_pb {
 		if ref.name == "globalThis" {
-			return ct.TYPE_ANY
+			return get_global_this_type(c)
 		}
 		if args_t, ok := _resolve_implicit_arguments_type(c, file_id, ref); ok {
 			return args_t
@@ -575,7 +579,7 @@ _check_ident_ref :: proc(
 			return ct.TYPE_ERROR
 		}
 		if ref.name == "globalThis" {
-			return ct.TYPE_ANY
+			return get_global_this_type(c)
 		}
 		if args_t, ok := _resolve_implicit_arguments_type(c, file_id, ref); ok {
 			return args_t
@@ -1117,6 +1121,7 @@ _check_object_expr :: proc(
 
 			if pk.kind == .Get {
 				explicit_ret := get_type_from_type_annotation(c, file_id, pk.value.return_type)
+				is_concrete_getter := pk.value.body != nil && !_expr_is_declaration_file(c, file_id)
 				ret_t := explicit_ret
 				if ret_t == ct.TYPE_NONE {
 					if prop_ctx != ct.TYPE_NONE && pk.value.body != nil {
@@ -1127,16 +1132,16 @@ _check_object_expr :: proc(
 						if gsig := ct.store_signature(&c.store, getter_sig_id); gsig != nil {
 							ret_t = gsig.return_type
 						}
+						// TS2378: A 'get' accessor must return a value.
+						if is_concrete_getter {
+							_check_missing_return(c, file_id, pk.value.span, pk.value.body.statements, ct.TYPE_NONE, false, false, true)
+						}
 					} else {
 						ret_t = _infer_function_body_return_type(c, file_id, pk.value.body, false, false)
-						_check_function_body(c, file_id, pk.value, ret_t)
+						_check_function_body(c, file_id, pk.value, ret_t, is_getter = is_concrete_getter)
 					}
 				} else {
-					_check_function_body(c, file_id, pk.value, ret_t)
-				}
-				// TS2378: A 'get' accessor must return a value.
-				if pk.value.body != nil && explicit_ret == ct.TYPE_NONE && !c.opts.no_implicit_returns {
-					_check_missing_return(c, file_id, pk.value.span, pk.value.body.statements, ct.TYPE_UNKNOWN, false, false)
+					_check_function_body(c, file_id, pk.value, ret_t, is_getter = is_concrete_getter)
 				}
 				c.cur_this_type = save_meth_this
 				if key_ok {
@@ -1438,7 +1443,6 @@ _resolve_obj_literal_method_this :: proc(
 		}
 		self_mark := member_builder_push(c)
 		defer member_builder_pop(c, self_mark)
-		already := c.member_builder.props[mb_mark.props_base:self_mark.props_base]
 		for prop_kind in e.properties {
 			key_atom := str.ATOM_NONE
 			key_ok := false
@@ -1458,7 +1462,8 @@ _resolve_obj_literal_method_this :: proc(
 				continue
 			}
 			prop_t := ct.TYPE_ANY
-			for ap in already {
+			for idx := mb_mark.props_base; idx < self_mark.props_base; idx += 1 {
+				ap := c.member_builder.props[idx]
 				if ap.name == key_atom {
 					prop_t = ap.type_id
 					break
@@ -5934,8 +5939,9 @@ _build_and_check_fn_like :: proc(
 
 		if explicit_ret != ct.TYPE_NONE {
 			expected_body := unwrap_awaited_type(c, explicit_ret) if is_async else explicit_ret
+			check_t := unwrap_awaited_type(c, expr_t) if is_async else expr_t
 			if expected_body != ct.TYPE_VOID {
-				_ = check_type_assignable_to(c, expr_t, expected_body, file_id, ast.expr_span(body_expr))
+				_ = check_type_assignable_to(c, check_t, expected_body, file_id, ast.expr_span(body_expr))
 			}
 			actual_ret = explicit_ret
 		} else {
@@ -10338,6 +10344,10 @@ _check_obj_own_key_no_spread :: proc(
 @(private = "file", require_results)
 _may_be_prop_used_before_init_receiver :: #force_inline proc "contextless" (c: ^Checker, obj_expr: ast.Expr) -> bool {
 	if c.diags == nil || c.in_non_arrow_fn || c.cur_class_sym == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	if !c.in_class_field_init && c.members_resolving_depth == 0 &&
+		(int(c.cur_class_sym) >= len(c.resolving_value) || !c.resolving_value[c.cur_class_sym]) {
 		return false
 	}
 	inner := ast.expr_without_parens(obj_expr)

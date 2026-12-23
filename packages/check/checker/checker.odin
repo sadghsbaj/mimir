@@ -313,6 +313,7 @@ Checker :: struct {
 	global_symbol_sym:         binder.Symbol_Id,
 	global_bigint_sym:         binder.Symbol_Id,
 	global_this_type_sym:      binder.Symbol_Id,
+	global_import_meta_sym:    binder.Symbol_Id,
 
 	// Synthetic fallback array/readonly-array target types used when `noLib` is enabled.
 	fallback_array_target:          ct.Type_Id,
@@ -2159,6 +2160,7 @@ _ensure_globals_cached :: proc(c: ^Checker) {
 	c.global_symbol_sym = _lookup_global_symbol(c, "Symbol")
 	c.global_bigint_sym = _lookup_global_symbol(c, "BigInt")
 	c.global_this_type_sym = _lookup_global_symbol(c, "ThisType")
+	c.global_import_meta_sym = _lookup_global_symbol(c, "ImportMeta")
 }
 
 @(private = "package", require_results)

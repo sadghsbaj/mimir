@@ -1185,6 +1185,7 @@ _resolve_and_check_type_args_buf :: proc(
 	tparams: []ct.Type_Id,
 	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
 	stack_buf: []ct.Type_Id,
+	report: bool = true,
 ) -> (args: []ct.Type_Id, on_heap: bool, ok: bool) {
 	provided := 0
 	if ta_node != nil {
@@ -1199,6 +1200,9 @@ _resolve_and_check_type_args_buf :: proc(
 	}
 
 	if provided < min_required || provided > len(tparams) {
+		if !report {
+			return nil, false, false
+		}
 		// In TypeScript, `class Sub extends Map {}` / `class Sub extends Set {}` (an unparameterized
 		// class `extends` heritage expression targeting a generic interface+value constructor whose
 		// value-side construct signature accepts 0 type arguments, e.g. `MapConstructor`, `SetConstructor`,
@@ -1253,7 +1257,7 @@ _resolve_and_check_type_args_buf :: proc(
 	// Validate constraints on provided concrete arguments (only allocate mapper if any param has a constraint!).
 	has_constraint := false
 	for i in 0 ..< provided {
-		if tp := ct.store_type_param(&c.store, tparams[i]); tp != nil && tp.constraint != ct.TYPE_NONE {
+		if get_type_param_constraint(c, tparams[i]) != ct.TYPE_NONE {
 			if args[i] != ct.TYPE_ERROR && args[i] != ct.TYPE_ANY {
 				has_constraint = true
 				break
@@ -1263,14 +1267,14 @@ _resolve_and_check_type_args_buf :: proc(
 	if has_constraint {
 		mapper, _ := ct.make_array_mapper(&c.store, tparams, args)
 		for i in 0 ..< provided {
-			tp := ct.store_type_param(&c.store, tparams[i])
-			if tp == nil || tp.constraint == ct.TYPE_NONE {
+			raw_con := get_type_param_constraint(c, tparams[i])
+			if raw_con == ct.TYPE_NONE {
 				continue
 			}
 			if args[i] == ct.TYPE_ERROR || args[i] == ct.TYPE_ANY {
 				continue
 			}
-			inst_constraint := instantiate_type(c, tp.constraint, mapper)
+			inst_constraint := instantiate_type(c, raw_con, mapper)
 			// In `Foo<infer U>`, an unconstrained `infer U` pattern variable inherits `Foo`'s
 			// concrete type-parameter constraint instead of triggering a constraint error!
 			if ta_node != nil && i < len(ta_node.params) {
@@ -1286,7 +1290,15 @@ _resolve_and_check_type_args_buf :: proc(
 					}
 				}
 			}
-			if c.diags != nil {
+			if !report {
+				check_con := get_type_with_this_argument(c, inst_constraint, args[i])
+				if !is_type_assignable_to(c, args[i], check_con) {
+					if on_heap {
+						delete(args, c.heap_alloc)
+					}
+					return nil, false, false
+				}
+			} else if c.diags != nil {
 				arg_span := ast.ts_type_span(ta_node.params[i])
 				if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 {
 					_, _ = append(&c.pending_constraint_checks, Pending_Constraint_Check{
@@ -1905,11 +1917,17 @@ _type_from_type_query :: proc(
 		}
 		atom, ok := lookup_pb_atom(c, q.name)
 		if !ok {
+			if q.name == "globalThis" {
+				return get_global_this_type(c)
+			}
 			emit_diag(c, file_id, q.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_name", "value", q.name)
 			return ct.TYPE_ERROR
 		}
 		sym := binder.resolve_name(c.pb, file_id, n.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
 		if sym == binder.SYMBOL_ID_NONE {
+			if q.name == "globalThis" {
+				return get_global_this_type(c)
+			}
 			emit_diag(c, file_id, q.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_name", "value", q.name)
 			return ct.TYPE_ERROR
 		}
@@ -1945,10 +1963,17 @@ _type_from_qualified_value_query :: proc(
 				sym := binder.resolve_name(c.pb, file_id, context_node, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
 				if sym != binder.SYMBOL_ID_NONE {
 					base_t = get_type_of_symbol(c, sym)
+				} else if l.name == "globalThis" {
+					base_t = get_global_this_type(c)
 				} else {
 					emit_diag(c, file_id, l.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_name", "value", l.name)
 					return ct.TYPE_ERROR
 				}
+			} else if l.name == "globalThis" {
+				base_t = get_global_this_type(c)
+			} else {
+				emit_diag(c, file_id, l.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_name", "value", l.name)
+				return ct.TYPE_ERROR
 			}
 		}
 	case ^ast.Ts_Qualified_Name:

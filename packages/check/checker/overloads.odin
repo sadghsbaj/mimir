@@ -273,9 +273,42 @@ _resolve_failed_overload_fallback :: proc(
 		}
 	}
 
-	// Prefer the first candidate with matching arity (falling back to `first_sig`).
+	// Prefer candidates whose type-parameter arity matches explicit type arguments (when provided)
+	// before falling back to value-arity-only candidates (and finally `first_sig`).
 	fallback_sid := first_sig
-	if !has_spread {
+	found_fallback := false
+	ta_count := len(ta_node.params) if ta_node != nil else 0
+	if ta_count > 0 {
+		// Pass 1: matching type-parameter arity AND value arity (when no spread).
+		if !has_spread {
+			for sid in ordered {
+				if s := ct.store_signature(&c.store, sid); s != nil {
+					if _sig_matches_type_arg_arity(c, s.type_params, ta_count) {
+						sig_copy := s^
+						emin, emax, eunb := _sig_effective_arity(c, &sig_copy)
+						if arg_count >= emin && (eunb || arg_count <= emax) {
+							fallback_sid = sid
+							found_fallback = true
+							break
+						}
+					}
+				}
+			}
+		}
+		// Pass 2: matching type-parameter arity.
+		if !found_fallback {
+			for sid in ordered {
+				if s := ct.store_signature(&c.store, sid); s != nil {
+					if _sig_matches_type_arg_arity(c, s.type_params, ta_count) {
+						fallback_sid = sid
+						found_fallback = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if !found_fallback && !has_spread {
 		for sid in ordered {
 			if s := ct.store_signature(&c.store, sid); s != nil {
 				sig_copy := s^
@@ -384,6 +417,21 @@ _resolve_failed_overload_fallback :: proc(
 	return ret_t
 }
 
+@(private = "file", require_results)
+_sig_matches_type_arg_arity :: proc(c: ^Checker, tparams: []ct.Type_Id, provided: int) -> bool {
+	if provided > len(tparams) {
+		return false
+	}
+	min_required := 0
+	for tp_id in tparams {
+		tp := ct.store_type_param(&c.store, tp_id)
+		if tp == nil || tp.default_type == ct.TYPE_NONE {
+			min_required += 1
+		}
+	}
+	return provided >= min_required
+}
+
 // =============================================================================
 // Single-Candidate Call Checking + 2-Pass Generic Inference
 // =============================================================================
@@ -456,13 +504,13 @@ _check_signature_call :: proc(
 
 		if ta_node != nil && len(ta_node.params) > 0 {
 			ta_stack: [8]ct.Type_Id = ---
-			targs, ta_heap, ta_ok := _resolve_and_check_type_args_buf(c, file_id, call_span, tparams, ta_node, ta_stack[:])
+			targs, ta_heap, ta_ok := _resolve_and_check_type_args_buf(c, file_id, call_span, tparams, ta_node, ta_stack[:], report)
 			defer if ta_heap {
 				delete(targs, c.heap_alloc)
 			}
 			if !ta_ok {
 				if !report {
-					return ct.TYPE_ERROR, false, true
+					return ct.TYPE_ERROR, false, false
 				}
 			} else {
 				mapper, _ := ct.make_array_mapper(&c.store, tparams, targs)
