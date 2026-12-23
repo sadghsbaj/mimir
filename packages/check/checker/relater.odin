@@ -834,6 +834,15 @@ _relate_objects :: proc(
 		if s_arr_ro && !t_arr_ro && kind != .Comparable {
 			return .False
 		}
+		arr_cache := _cache_for_kind(c, kind)
+		if cached := ct.relation_cache_get(arr_cache, source, target, 0); cached != 0 {
+			if (cached & u8(ct.Relation_Result.Succeeded)) != 0 {
+				return .True
+			}
+			if (cached & u8(ct.Relation_Result.Failed)) != 0 {
+				return .False
+			}
+		}
 		// Coinductive cycle guard for recursive array aliases (e.g. `type A = string | A[]`).
 		for i in 0 ..< len(c.relater.source_stack) {
 			if c.relater.source_stack[i] == source && c.relater.target_stack[i] == target {
@@ -848,7 +857,11 @@ _relate_objects :: proc(
 		_ = pop(&c.relater.target_stack)
 		if arr_res == .Maybe && is_root {
 			clear(&c.relater.maybe_keys)
-			return .True
+			arr_res = .True
+		}
+		if arr_res != .Maybe {
+			res_flag := u8(ct.Relation_Result.Succeeded) if arr_res == .True else u8(ct.Relation_Result.Failed)
+			_ = ct.relation_cache_put(arr_cache, source, target, res_flag, 0)
 		}
 		return arr_res
 	}
@@ -899,7 +912,17 @@ _relate_objects :: proc(
 		if sobj_pre != nil && tobj_pre != nil &&
 			sobj_pre.target != ct.TYPE_NONE && sobj_pre.target == tobj_pre.target &&
 			len(sobj_pre.type_args) > 0 && len(sobj_pre.type_args) == len(tobj_pre.type_args) {
-			if var_res, decided := _relate_same_target_via_variance(c, source, target, sobj_pre.target, kind); decided {
+			is_root := len(c.relater.source_stack) == 0
+			_, _ = append(&c.relater.source_stack, source)
+			_, _ = append(&c.relater.target_stack, target)
+			var_res, decided := _relate_same_target_via_variance(c, source, target, sobj_pre.target, kind)
+			_ = pop(&c.relater.source_stack)
+			_ = pop(&c.relater.target_stack)
+			if decided {
+				if var_res == .Maybe && is_root {
+					clear(&c.relater.maybe_keys)
+					var_res = .True
+				}
 				if var_res != .Maybe {
 					res_flag := u8(ct.Relation_Result.Succeeded) if var_res == .True else u8(ct.Relation_Result.Failed)
 					_ = ct.relation_cache_put(cache, source, target, res_flag, state)

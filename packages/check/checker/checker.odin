@@ -68,6 +68,42 @@ Instantiating_Object_Entry :: struct {
 	dst:    ct.Type_Id,
 }
 
+Inst_Memo_Entry :: struct {
+	type_id:   ct.Type_Id,
+	mapper_id: ct.Mapper_Id,
+	result:    ct.Type_Id,
+}
+#assert(size_of(Inst_Memo_Entry) == 12 && align_of(Inst_Memo_Entry) == 4)
+
+Inst_Memo_Cache :: struct {
+	entries: []Inst_Memo_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
+Active_Alias_Inst :: struct {
+	sym:         binder.Symbol_Id,
+	dst:         ct.Type_Id,
+	args_inline: [8]ct.Type_Id,
+	args_len:    u32,
+	args_heap:   []ct.Type_Id,
+}
+
+Alias_Inst_Entry :: struct {
+	sym:    binder.Symbol_Id,
+	hash:   u32,
+	result: ct.Type_Id,
+	args:   []ct.Type_Id, // arena-owned slice
+}
+
+Alias_Inst_Cache :: struct {
+	entries: []Alias_Inst_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
 // Per-program / per-worker TypeScript type checker owning its private arena,
 // canonical Type_Store, relation caches, and flat Node_Id / Symbol_Id type caches.
 // Treats `prog` and `pb` as strictly read-only.
@@ -85,8 +121,10 @@ Checker :: struct {
 	relater:        Relater_State,
 	flow_state:     Flow_State,
 	flow_memo:      Flow_Memo_Cache,
-	infer_memo:     Infer_Memo_Cache,
-	variance_cache: Variance_Cache,
+	infer_memo:       Infer_Memo_Cache,
+	inst_memo:        Inst_Memo_Cache,
+	alias_inst_cache: Alias_Inst_Cache,
+	variance_cache:   Variance_Cache,
 
 	prog:  ^program.Program,
 	pb:    ^binder.Program_Binder,
@@ -106,6 +144,7 @@ Checker :: struct {
 	pending_constraint_checks:  [dynamic]Pending_Constraint_Check,
 	pending_deferred_types:     [dynamic]Pending_Deferred_Type,
 	instantiating_objects:      [dynamic]Instantiating_Object_Entry,
+	active_alias_insts:         [dynamic]Active_Alias_Inst,
 
 	// Lazily resolved well-known global symbols (from pb.globals).
 	globals_cached:            bool,
@@ -188,6 +227,8 @@ Checker :: struct {
 	contextual_type:          ct.Type_Id,
 	instantiation_depth:      int,
 	instantiation_count:      int,
+	instantiation_limit_hits: u32,
+	unpopulated_inst_shells:  int,
 	eval_depth:               int,
 	complexity_limit_emitted: bool,
 	oom:                      bool,
@@ -265,6 +306,8 @@ checker_init :: proc(
 	_flow_state_init(&c.flow_state, allocator)
 	_flow_memo_init(&c.flow_memo, a_alloc)
 	_infer_memo_init(&c.infer_memo, allocator)
+	_inst_memo_init(&c.inst_memo, allocator)
+	_alias_inst_cache_init(&c.alias_inst_cache, allocator)
 	_variance_cache_init(&c.variance_cache, allocator)
 
 	// Allocate flat direct-indexed caches.
@@ -317,6 +360,7 @@ checker_init :: proc(
 	c.pending_constraint_checks, _ = make([dynamic]Pending_Constraint_Check, 0, 8, allocator)
 	c.pending_deferred_types, _ = make([dynamic]Pending_Deferred_Type, 0, 8, allocator)
 	c.instantiating_objects, _ = make([dynamic]Instantiating_Object_Entry, 0, 8, allocator)
+	c.active_alias_insts, _ = make([dynamic]Active_Alias_Inst, 0, 8, allocator)
 
 	// Pre-intern well-known atoms on checker interner.
 	c.atom_length = intern_str(c, "length")
@@ -371,6 +415,8 @@ checker_destroy :: proc(c: ^Checker) {
 		return
 	}
 	_variance_cache_destroy(&c.variance_cache)
+	_alias_inst_cache_destroy(&c.alias_inst_cache)
+	_inst_memo_destroy(&c.inst_memo)
 	_infer_memo_destroy(&c.infer_memo)
 	_flow_memo_destroy(&c.flow_memo)
 	_flow_state_destroy(&c.flow_state)
@@ -380,6 +426,7 @@ checker_destroy :: proc(c: ^Checker) {
 	delete(c.pending_constraint_checks)
 	delete(c.pending_deferred_types)
 	delete(c.instantiating_objects)
+	delete(c.active_alias_insts)
 	// c.interner lives inside c.arena, reclaimed in O(1) by arena.destroy.
 	c.interner = {}
 	arena.destroy(&c.arena)

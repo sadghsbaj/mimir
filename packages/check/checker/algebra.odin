@@ -855,6 +855,7 @@ eval_mapped_type :: proc(
 	if o_err != nil {
 		return mapped_id
 	}
+	ct.store_object(&c.store, obj_id).decl = data.decl
 
 	for k in keys {
 		key_mapper, _ := ct.make_simple_mapper(&c.store, data.type_param, k)
@@ -1457,6 +1458,12 @@ _resolve_conditional_branch :: proc(
 	if !ok || branch_ast == nil {
 		return ct.TYPE_ERROR
 	}
+	unwrapped_ast := _unwrap_paren_type_ast(branch_ast)
+	if ref, is_ref := unwrapped_ast.(^ast.Ts_Type_Reference); is_ref && ref != nil && ref.type_arguments != nil {
+		if inst_res, handled := _try_instantiate_alias_ref_with_mapper(c, branch_file, ref, mapper); handled {
+			return inst_res
+		}
+	}
 	raw_t := get_type_from_type_node(c, branch_file, branch_ast)
 	return instantiate_type(c, raw_t, mapper)
 }
@@ -1660,6 +1667,9 @@ _get_permissive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -
 	if depth >= 16 || id == ct.TYPE_NONE {
 		return id
 	}
+	if !could_contain_type_variables(c, id) {
+		return id
+	}
 	h := ct.store_header(&c.store, id)
 	if h == nil {
 		return id
@@ -1798,6 +1808,9 @@ _get_permissive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -
 @(private = "file", require_results)
 _get_restrictive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> ct.Type_Id {
 	if depth >= 16 || id == ct.TYPE_NONE {
+		return id
+	}
+	if !could_contain_type_variables(c, id) {
 		return id
 	}
 	h := ct.store_header(&c.store, id)
