@@ -1161,7 +1161,13 @@ _unwrap_jsx_homomorphic_mapped_target :: proc(c: ^Checker, target: ct.Type_Id) -
 	}
 	if ct.store_kind(&c.store, target) == .Mapped {
 		if md := ct.store_mapped(&c.store, target); md != nil && md.name_type == ct.TYPE_NONE {
-			if idx := ct.store_index_type(&c.store, md.constraint_type); idx != nil {
+			idx := ct.store_index_type(&c.store, md.constraint_type)
+			if idx == nil && md.origin != ct.TYPE_NONE {
+				if orig_md := ct.store_mapped(&c.store, md.origin); orig_md != nil {
+					idx = ct.store_index_type(&c.store, orig_md.constraint_type)
+				}
+			}
+			if idx != nil {
 				inner := instantiate_type(c, idx.target, md.mapper) if md.mapper != ct.MAPPER_ID_NONE else idx.target
 				if ct.store_kind(&c.store, inner) == .Intersection {
 					return inner
