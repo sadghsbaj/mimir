@@ -2324,3 +2324,88 @@ test_wave2_missing_global_types :: proc(t: ^testing.T) {
 		testing.expect(t, found_disp, "expected missing Disposable global type")
 	}
 }
+
+@(test)
+test_allow_arbitrary_extensions_ts6263 :: proc(t: ^testing.T) {
+	// 1. resolve_options_from_tsconfig propagates allow_arbitrary_extensions.
+	{
+		opts := tsconfig.default_compiler_options()
+		opts.allow_arbitrary_extensions = true
+		opts.present += {.Allow_Arbitrary_Extensions}
+		ro := resolve_options_from_tsconfig(&opts, "/arb", nil, context.allocator)
+		testing.expect(t, ro.allow_arbitrary_extensions)
+	}
+
+	// 2. Importing `./component.html` resolved to `component.d.html.ts` fails when allowArbitraryExtensions=false.
+	html_files := [?]Memory_File{
+		{path = "/arb/component.d.html.ts", content = `export const title: string;`},
+		{path = "/arb/file.ts", content = `import { title } from "./component.html"; void title;`},
+		{path = "/arb/ambient.d.ts", content = `import { title } from "./component.html"; export type T = typeof title;`},
+	}
+	{
+		cfg := default_load_config()
+		cfg.base_dir = "/arb"
+		cfg.options.no_lib = true
+		cfg.options.present += {.No_Lib}
+
+		p, ok := program_load_memory(html_files[:], []string{"/arb/file.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && !ok, "arbitrary extension import without flag must emit TS6263")
+		found := false
+		for d in p.diags.items {
+			if d.tag == "program.allow_arbitrary_extensions_required" {
+				found = true
+			}
+		}
+		testing.expect(t, found, "expected program.allow_arbitrary_extensions_required diagnostic")
+	}
+
+	// 3. Succeeds when allowArbitraryExtensions=true.
+	{
+		cfg := default_load_config()
+		cfg.base_dir = "/arb"
+		cfg.options.no_lib = true
+		cfg.options.allow_arbitrary_extensions = true
+		cfg.options.present += {.No_Lib, .Allow_Arbitrary_Extensions}
+
+		p, ok := program_load_memory(html_files[:], []string{"/arb/file.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "arbitrary extension import with allowArbitraryExtensions=true must pass")
+	}
+
+	// 4. Declaration files (`.d.ts`) may import `*.d.<ext>.ts` without `--allowArbitraryExtensions`.
+	{
+		cfg := default_load_config()
+		cfg.base_dir = "/arb"
+		cfg.options.no_lib = true
+		cfg.options.present += {.No_Lib}
+
+		p, ok := program_load_memory(html_files[:], []string{"/arb/ambient.d.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "declaration files importing *.d.<ext>.ts must not emit TS6263")
+	}
+
+	// 5. Importing `./data.json` resolved to `data.d.json.ts` fails when allowArbitraryExtensions=false.
+	json_files := [?]Memory_File{
+		{path = "/arb/data.json", content = `{}`},
+		{path = "/arb/data.d.json.ts", content = `declare var val: string; export default val;`},
+		{path = "/arb/main.ts", content = `import data from "./data.json"; void data;`},
+	}
+	{
+		cfg := default_load_config()
+		cfg.base_dir = "/arb"
+		cfg.options.no_lib = true
+		cfg.options.present += {.No_Lib}
+
+		p, ok := program_load_memory(json_files[:], []string{"/arb/main.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && !ok, "data.d.json.ts import without allowArbitraryExtensions must emit TS6263")
+		found := false
+		for d in p.diags.items {
+			if d.tag == "program.allow_arbitrary_extensions_required" {
+				found = true
+			}
+		}
+		testing.expect(t, found, "expected program.allow_arbitrary_extensions_required for .d.json.ts")
+	}
+}

@@ -88,6 +88,7 @@ interface ObjectConstructor {
 	getPrototypeOf(o: any): any;
 	setPrototypeOf(o: any, proto: object | null): any;
 	getOwnPropertyDescriptor(o: any, p: PropertyKey): PropertyDescriptor | undefined;
+	getOwnPropertyDescriptors<T>(o: T): { [P in keyof T]: TypedPropertyDescriptor<T[P]> } & { [x: string]: PropertyDescriptor };
 	getOwnPropertyNames(o: any): string[];
 	getOwnPropertySymbols(o: any): symbol[];
 	create(o: object | null, properties?: PropertyDescriptorMap & ThisType<any>): any;
@@ -968,31 +969,31 @@ interface _TypedArrayCtor<TInst, TElem = number> {
 	from<T>(arrayLike: ArrayLike<T> | Iterable<T>, mapfn: (v: T, k: number) => TElem, thisArg?: any): TInst;
 }
 
-interface Uint8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint8Array<ArrayBuffer>, number, TArrayBuffer> {}
+interface Uint8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint8Array<ArrayBuffer>, number, TArrayBuffer> { readonly [Symbol.toStringTag]: "Uint8Array"; }
 interface Uint8ArrayConstructor extends _TypedArrayCtor<Uint8Array<ArrayBuffer>> {
 	new <TArrayBuffer extends ArrayBufferLike = ArrayBuffer>(buffer: TArrayBuffer, byteOffset?: number, length?: number): Uint8Array<TArrayBuffer>;
 }
 declare var Uint8Array: Uint8ArrayConstructor;
 
-interface Int8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Int8Array<ArrayBuffer>, number, TArrayBuffer> {}
+interface Int8Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Int8Array<ArrayBuffer>, number, TArrayBuffer> { readonly [Symbol.toStringTag]: "Int8Array"; }
 declare var Int8Array: _TypedArrayCtor<Int8Array<ArrayBuffer>>;
-interface Uint8ClampedArray<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint8ClampedArray<ArrayBuffer>, number, TArrayBuffer> {}
+interface Uint8ClampedArray<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint8ClampedArray<ArrayBuffer>, number, TArrayBuffer> { readonly [Symbol.toStringTag]: "Uint8ClampedArray"; }
 declare var Uint8ClampedArray: _TypedArrayCtor<Uint8ClampedArray<ArrayBuffer>>;
-interface Int16Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Int16Array<ArrayBuffer>, number, TArrayBuffer> {}
+interface Int16Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Int16Array<ArrayBuffer>, number, TArrayBuffer> { readonly [Symbol.toStringTag]: "Int16Array"; }
 declare var Int16Array: _TypedArrayCtor<Int16Array<ArrayBuffer>>;
-interface Uint16Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint16Array<ArrayBuffer>, number, TArrayBuffer> {}
+interface Uint16Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint16Array<ArrayBuffer>, number, TArrayBuffer> { readonly [Symbol.toStringTag]: "Uint16Array"; }
 declare var Uint16Array: _TypedArrayCtor<Uint16Array<ArrayBuffer>>;
-interface Int32Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Int32Array<ArrayBuffer>, number, TArrayBuffer> {}
+interface Int32Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Int32Array<ArrayBuffer>, number, TArrayBuffer> { readonly [Symbol.toStringTag]: "Int32Array"; }
 declare var Int32Array: _TypedArrayCtor<Int32Array<ArrayBuffer>>;
-interface Uint32Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint32Array<ArrayBuffer>, number, TArrayBuffer> {}
+interface Uint32Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Uint32Array<ArrayBuffer>, number, TArrayBuffer> { readonly [Symbol.toStringTag]: "Uint32Array"; }
 declare var Uint32Array: _TypedArrayCtor<Uint32Array<ArrayBuffer>>;
-interface Float32Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Float32Array<ArrayBuffer>, number, TArrayBuffer> {}
+interface Float32Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Float32Array<ArrayBuffer>, number, TArrayBuffer> { readonly [Symbol.toStringTag]: "Float32Array"; }
 declare var Float32Array: _TypedArrayCtor<Float32Array<ArrayBuffer>>;
-interface Float64Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Float64Array<ArrayBuffer>, number, TArrayBuffer> {}
+interface Float64Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<Float64Array<ArrayBuffer>, number, TArrayBuffer> { readonly [Symbol.toStringTag]: "Float64Array"; }
 declare var Float64Array: _TypedArrayCtor<Float64Array<ArrayBuffer>>;
-interface BigInt64Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<BigInt64Array<ArrayBuffer>, bigint, TArrayBuffer> {}
+interface BigInt64Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<BigInt64Array<ArrayBuffer>, bigint, TArrayBuffer> { readonly [Symbol.toStringTag]: "BigInt64Array"; }
 declare var BigInt64Array: _TypedArrayCtor<BigInt64Array<ArrayBuffer>, bigint>;
-interface BigUint64Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<BigUint64Array<ArrayBuffer>, bigint, TArrayBuffer> {}
+interface BigUint64Array<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> extends _TypedArray<BigUint64Array<ArrayBuffer>, bigint, TArrayBuffer> { readonly [Symbol.toStringTag]: "BigUint64Array"; }
 declare var BigUint64Array: _TypedArrayCtor<BigUint64Array<ArrayBuffer>, bigint>;
 
 type BufferSource = ArrayBufferView | ArrayBuffer;

@@ -289,6 +289,9 @@ bind_file :: proc(
 	}
 
 	_bind_stmt_list(&b, program.body, program.id)
+	if is_ext && b.module_symbol != SYMBOL_ID_NONE {
+		_check_merged_export_declaration_spaces(&b)
+	}
 
 	flow_nodes: []Flow_Node
 	flow_edges: []Flow_Id
@@ -2054,21 +2057,26 @@ _bind_function_expr :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Function_
 	if fn == nil {
 		return
 	}
-	save_scope := _push_scope(b, fn.id)
-	_record_node(b, fn.id, fn, parent_id)
-	if (.Generator in fn.flags) && (.Async not_in fn.flags) && fn.body != nil && fn.return_type == nil && !b.is_declaration_file && !b.in_ambient {
-		b.has_untyped_sync_generator = true
-	}
+	save_scope := b.current_scope
 	if fn.name != nil {
+		// ECMA-262 §15.2.5: bind the function expression's own name in a dedicated
+		// intermediate lexical scope wrapping the parameter/body scope so parameters
+		// and body `let`/`const`/`var` cleanly shadow it without duplicate errors.
+		_ = _push_scope(b, fn.name.id)
 		_record_node(b, fn.name.id, fn.name, fn.id)
 		if !b.in_ambient {
 			_check_strict_binding_name(b, fn.name.name, fn.name.span)
 		}
-		tbl := _ensure_locals(b, fn.id)
+		name_tbl := _ensure_locals(b, fn.name.id)
 		atom := _intern_copy(b, fn.name.name)
-		sym_id := _declare_in_table(b, tbl, SYMBOL_ID_NONE, atom, {.Function}, SYMBOL_EXCLUDES_FUNCTION, fn.id)
+		sym_id := _declare_in_table(b, name_tbl, SYMBOL_ID_NONE, atom, {.Function}, SYMBOL_EXCLUDES_FUNCTION, fn.id)
 		_set_node_symbol(b, fn.id, sym_id)
 		_set_node_symbol(b, fn.name.id, sym_id)
+	}
+	_ = _push_scope(b, fn.id)
+	_record_node(b, fn.id, fn, parent_id)
+	if (.Generator in fn.flags) && (.Async not_in fn.flags) && fn.body != nil && fn.return_type == nil && !b.is_declaration_file && !b.in_ambient {
+		b.has_untyped_sync_generator = true
 	}
 	_bind_function_inner(b, fn, true)
 	b.current_scope = save_scope
@@ -4339,8 +4347,9 @@ _bind_assign_target :: proc(b: ^File_Binder, target: ast.Assign_Target, parent_i
 				case ^ast.Assign_Target_With_Default:
 					if el != nil {
 						_record_node(b, el.id, el, t.id)
-						_bind_assign_target(b, el.binding, el.id)
+						// JS/TS evaluation order: default initializer runs before destructuring into target.
 						_bind_expr(b, el.init, el.id)
+						_bind_assign_target(b, el.binding, el.id)
 					}
 				case ast.Assign_Target:
 					_bind_assign_target(b, el, t.id)
@@ -4359,8 +4368,8 @@ _bind_assign_target :: proc(b: ^File_Binder, target: ast.Assign_Target, parent_i
 				case ^ast.Assign_Target_Property_Ident:
 					if pr != nil {
 						_record_node(b, pr.id, pr, t.id)
-						_bind_expr(b, pr.binding, pr.id)
 						_bind_expr(b, pr.init, pr.id)
+						_bind_expr(b, pr.binding, pr.id)
 					}
 				case ^ast.Assign_Target_Property_Property:
 					if pr != nil {
@@ -4370,8 +4379,8 @@ _bind_assign_target :: proc(b: ^File_Binder, target: ast.Assign_Target, parent_i
 						case ^ast.Assign_Target_With_Default:
 							if mb != nil {
 								_record_node(b, mb.id, mb, pr.id)
-								_bind_assign_target(b, mb.binding, mb.id)
 								_bind_expr(b, mb.init, mb.id)
+								_bind_assign_target(b, mb.binding, mb.id)
 							}
 						case ast.Assign_Target:
 							_bind_assign_target(b, mb, pr.id)
@@ -6127,6 +6136,130 @@ _register_default_export_sym :: proc(
 		return
 	}
 	_ = symbol_table_pool_set(&b.pb.tables, exp_tbl, str.ATOM_DEFAULT, local_sym)
+}
+
+@(private = "file")
+_Decl_Space :: enum u8 {
+	Value     = 0,
+	Type      = 1,
+	Namespace = 2,
+}
+
+@(private = "file")
+_Decl_Spaces :: bit_set[_Decl_Space; u8]
+
+@(private = "file", require_results)
+_decl_node_spaces :: proc "contextless" (node: ast.Ast_Node) -> _Decl_Spaces {
+	#partial switch n in node {
+	case ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration:
+		return {.Type}
+	case ^ast.Ts_Module_Declaration:
+		if n == nil || n.kind == .Global {
+			return {}
+		}
+		if _, is_str := n.name.(^ast.String_Literal); is_str {
+			return {}
+		}
+		return {.Namespace, .Value} if _is_namespace_instantiated(n) else {.Namespace}
+	case ^ast.Class_Node, ^ast.Ts_Enum_Declaration:
+		return {.Type, .Value}
+	case ^ast.Function_Node, ^ast.Variable_Declarator, ^ast.Binding_Ident:
+		return {.Value}
+	}
+	return {}
+}
+
+// Check TS2652 (merged declaration cannot include `export default`) and TS2395
+// (individual declarations in a merged declaration must be all exported or all local)
+// for top-level symbols in an external module.
+@(private = "file")
+_check_merged_export_declaration_spaces :: proc(b: ^File_Binder) {
+	if b.program == nil || int(b.program.id) >= len(b.node_locals) {
+		return
+	}
+	locals_tbl := b.node_locals[b.program.id]
+	if locals_tbl == SYMBOL_TABLE_ID_NONE {
+		return
+	}
+	mod_sym := get_symbol(b.pb, b.module_symbol)
+	exp_tbl := mod_sym.exports if mod_sym != nil else SYMBOL_TABLE_ID_NONE
+
+	entries := symbol_table_pool_entries(&b.pb.tables, locals_tbl)
+	for entry in entries {
+		local_sym := get_symbol(b.pb, entry.sym)
+		if local_sym == nil {
+			continue
+		}
+		exp_sym: ^Check_Symbol
+		if exp_tbl != SYMBOL_TABLE_ID_NONE && entry.key != str.ATOM_DEFAULT {
+			if exp_id, has_exp := symbol_table_pool_get(&b.pb.tables, exp_tbl, entry.key); has_exp && exp_id != entry.sym {
+				exp_sym = get_symbol(b.pb, exp_id)
+			}
+		}
+		// Fast path: single-declaration local symbol with no same-named export.
+		if exp_sym == nil && local_sym.extra_decl_head == 0 {
+			continue
+		}
+
+		default_spaces: _Decl_Spaces
+		local_spaces: _Decl_Spaces
+		exported_spaces: _Decl_Spaces
+		default_span := sp.SPAN_EMPTY
+		local_span := sp.SPAN_EMPTY
+
+		it_loc := symbol_decl_iter(b.pb, local_sym)
+		for ref in symbol_decl_next(&it_loc) {
+			if ref.file != b.file_id || int(ref.node) >= len(b.nodes) {
+				continue
+			}
+			node := b.nodes[ref.node]
+			spaces := _decl_node_spaces(node)
+			if spaces == {} {
+				continue
+			}
+			is_default := false
+			if int(ref.node) < len(b.parents) {
+				p := b.parents[ref.node]
+				if p != syntax.NODE_ID_NONE && int(p) < len(b.nodes) {
+					_, is_default = b.nodes[p].(^ast.Export_Default_Declaration)
+				}
+			}
+			if is_default {
+				default_spaces |= spaces
+				if default_span == sp.SPAN_EMPTY {
+					default_span = ast.node_span(node)
+				}
+			} else {
+				local_spaces |= spaces
+				if local_span == sp.SPAN_EMPTY {
+					local_span = ast.node_span(node)
+				}
+			}
+		}
+
+		if exp_sym != nil {
+			it_exp := symbol_decl_iter(b.pb, exp_sym)
+			for ref in symbol_decl_next(&it_exp) {
+				if ref.file != b.file_id || int(ref.node) >= len(b.nodes) {
+					continue
+				}
+				spaces := _decl_node_spaces(b.nodes[ref.node])
+				if spaces != {} {
+					exported_spaces |= spaces
+				}
+			}
+		}
+
+		common_default := default_spaces & (exported_spaces | local_spaces)
+		common_exp_local := exported_spaces & local_spaces
+		if common_default != {} {
+			name_str := str.interner_str(&b.pb.interner, entry.key)
+			_emit_binder_error(b, diag.DIAG_S_DUPLICATE_EXPORT, default_span, "default_export_cannot_merge", name_str)
+		} else if common_exp_local != {} {
+			name_str := str.interner_str(&b.pb.interner, entry.key)
+			_emit_binder_error(b, diag.DIAG_S_DUPLICATE_EXPORT, local_span, "merged_decl_all_exported_or_local", name_str)
+		}
+	}
 }
 
 // Canonicalize numeric literal property keys (e.g. `1`, `1.0`, `1.`, `1.00`, `0x1` -> `"1"`)

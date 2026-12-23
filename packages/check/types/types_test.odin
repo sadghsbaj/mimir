@@ -1256,3 +1256,130 @@ test_intersection_union_distribution_complexity_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, inter_step, TYPE_ERROR)
 	testing.expect(t, s.union_complexity_exceeded, "chained intersection reaching 10^5 must trigger TS2590 cap")
 }
+
+@(test)
+test_fc1_tuple_cap_intersection_cap_unique_sym_dedup_and_boolean_unit_reduction :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+	arena_alloc := arena.allocator(&a)
+
+	s: Type_Store
+	testing.expect_value(t, store_init(&s, arena_alloc, context.allocator), nil)
+	defer store_destroy(&s)
+
+	// 1. P0-2: MAX_TUPLE_ELEMENTS cap.
+	{
+		elems := make([]Type_Id, MAX_TUPLE_ELEMENTS + 1, context.allocator)
+		defer delete(elems, context.allocator)
+		for i in 0 ..< len(elems) {
+			elems[i] = TYPE_NUMBER
+		}
+		ok_tup, ok_err := make_tuple_type(&s, elems[:MAX_TUPLE_ELEMENTS])
+		testing.expect_value(t, ok_err, nil)
+		testing.expect(t, ok_tup != TYPE_ERROR && !s.union_complexity_exceeded, "MAX_TUPLE_ELEMENTS must succeed")
+
+		bad_tup, bad_err := make_tuple_type(&s, elems[:])
+		testing.expect_value(t, bad_err, nil)
+		testing.expect_value(t, bad_tup, TYPE_ERROR)
+		testing.expect(t, s.union_complexity_exceeded, "exceeding MAX_TUPLE_ELEMENTS must set union_complexity_exceeded")
+		s.union_complexity_exceeded = false
+	}
+
+	// 2. P1-3: MAX_INTERSECTION_CONSTITUENTS cap + hash-set dedup when len(items) > 64.
+	{
+		// > 64 items with duplicates: verify order-preserving hash-set dedup.
+		objs := make([]Type_Id, 80, context.allocator)
+		defer delete(objs, context.allocator)
+		for i in 0 ..< len(objs) {
+			oid, oerr := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}, binder.Symbol_Id(5000 + i))
+			testing.expect_value(t, oerr, nil)
+			objs[i] = oid
+		}
+		with_dups := make([]Type_Id, 160, context.allocator)
+		defer delete(with_dups, context.allocator)
+		for i in 0 ..< 80 {
+			with_dups[i] = objs[i]
+			with_dups[80 + i] = objs[i]
+		}
+		dedup_inter, derr := make_intersection(&s, with_dups)
+		testing.expect_value(t, derr, nil)
+		testing.expect(t, !s.union_complexity_exceeded)
+		testing.expect_value(t, store_kind(&s, dedup_inter), Type_Kind.Intersection)
+		idata := store_intersection(&s, dedup_inter)
+		testing.expect(t, idata != nil && len(idata.types) == 80, "hash-set dedup must collapse 160 -> 80")
+		if idata != nil && len(idata.types) == 80 {
+			testing.expect_value(t, idata.types[0], objs[0])
+			testing.expect_value(t, idata.types[79], objs[79])
+		}
+
+		// Exceeding MAX_INTERSECTION_CONSTITUENTS returns TYPE_ERROR and sets complexity flag.
+		huge := make([]Type_Id, MAX_INTERSECTION_CONSTITUENTS + 1, context.allocator)
+		defer delete(huge, context.allocator)
+		for i in 0 ..< len(huge) {
+			oid, oerr := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}, binder.Symbol_Id(10_000 + i))
+			testing.expect_value(t, oerr, nil)
+			huge[i] = oid
+		}
+		cap_inter, cerr := make_intersection(&s, huge)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, cap_inter, TYPE_ERROR)
+		testing.expect(t, s.union_complexity_exceeded, "exceeding MAX_INTERSECTION_CONSTITUENTS must set union_complexity_exceeded")
+		s.union_complexity_exceeded = false
+	}
+
+	// 3. RC-5: unique symbol dedup by declaring Symbol_Id.
+	{
+		u1, e1 := make_unique_symbol(&s, str.Atom(101), binder.Symbol_Id(42))
+		u2, e2 := make_unique_symbol(&s, str.Atom(101), binder.Symbol_Id(42))
+		u3, e3 := make_unique_symbol(&s, str.Atom(101), binder.Symbol_Id(43))
+		u4, e4 := make_unique_symbol(&s, str.Atom(101), binder.SYMBOL_ID_NONE)
+		u5, e5 := make_unique_symbol(&s, str.Atom(101), binder.SYMBOL_ID_NONE)
+		testing.expect_value(t, e1, nil)
+		testing.expect_value(t, e2, nil)
+		testing.expect_value(t, e3, nil)
+		testing.expect_value(t, e4, nil)
+		testing.expect_value(t, e5, nil)
+		testing.expect_value(t, u1, u2)
+		testing.expect(t, u1 != u3, "distinct symbols must produce distinct unique symbols")
+		testing.expect(t, u4 != u5, "SYMBOL_ID_NONE must still mint fresh unique symbols")
+	}
+
+	// 4. Cluster 6: TYPE_BOOLEAN recognized as unit union (`true | false`) in object intersection reduction.
+	{
+		global_atom := str.Atom(777)
+		make_obj_with_prop :: proc(s: ^Type_Store, prop_name: str.Atom, prop_t: Type_Id) -> Type_Id {
+			oid, _ := make_object_type(s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+			_ = object_add_prop(s, oid, Prop_Info{name = prop_name, type_id = prop_t})
+			return oid
+		}
+
+		obj_str := make_obj_with_prop(&s, global_atom, TYPE_STRING)
+		obj_bool := make_obj_with_prop(&s, global_atom, TYPE_BOOLEAN)
+		obj_true := make_obj_with_prop(&s, global_atom, TYPE_TRUE)
+		obj_num := make_obj_with_prop(&s, global_atom, TYPE_NUMBER)
+		lit_a, _ := make_string_literal(&s, str.Atom(888), "a")
+		bool_or_a, _ := make_union2(&s, TYPE_BOOLEAN, lit_a)
+		obj_bool_or_a := make_obj_with_prop(&s, global_atom, bool_or_a)
+
+		// `{ global: string } & { global: boolean }` -> `never`
+		i_disjoint, err1 := make_intersection2(&s, obj_str, obj_bool)
+		testing.expect_value(t, err1, nil)
+		testing.expect_value(t, i_disjoint, TYPE_NEVER)
+
+		// `{ global: boolean } & { global: true }` -> NOT `never` (`true` overlaps `boolean`)
+		i_overlap, err2 := make_intersection2(&s, obj_bool, obj_true)
+		testing.expect_value(t, err2, nil)
+		testing.expect(t, i_overlap != TYPE_NEVER, "{ global: boolean } & { global: true } must NOT reduce to never")
+
+		// `{ global: boolean | "a" } & { global: number }` -> `never`
+		i_u_disjoint, err3 := make_intersection2(&s, obj_bool_or_a, obj_num)
+		testing.expect_value(t, err3, nil)
+		testing.expect_value(t, i_u_disjoint, TYPE_NEVER)
+
+		// `{ global: boolean | "a" } & { global: string }` -> NOT `never` ("a" overlaps string)
+		i_u_overlap, err4 := make_intersection2(&s, obj_bool_or_a, obj_str)
+		testing.expect_value(t, err4, nil)
+		testing.expect(t, i_u_overlap != TYPE_NEVER, "{ global: boolean | \"a\" } & { global: string } must NOT reduce to never")
+	}
+}

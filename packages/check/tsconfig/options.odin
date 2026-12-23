@@ -109,6 +109,7 @@ Option_Flag :: enum u8 {
 	No_Unused_Locals                      = 43,
 	No_Unused_Parameters                  = 44,
 	Allow_Unreachable_Code                = 45,
+	Allow_Arbitrary_Extensions            = 46,
 }
 
 Option_Presence :: bit_set[Option_Flag; u64]
@@ -151,6 +152,7 @@ Compiler_Options :: struct {
 	no_emit:                                 bool,
 	resolve_json_module:                     bool,
 	allow_importing_ts_extensions:           bool,
+	allow_arbitrary_extensions:              bool,
 	allow_js:                                bool,
 	check_js:                                bool,
 
@@ -388,6 +390,9 @@ merge_compiler_options :: proc "contextless" (dst: ^Compiler_Options, child: ^Co
 	}
 	if .Allow_Importing_Ts_Extensions in p {
 		dst.allow_importing_ts_extensions = child.allow_importing_ts_extensions
+	}
+	if .Allow_Arbitrary_Extensions in p {
+		dst.allow_arbitrary_extensions = child.allow_arbitrary_extensions
 	}
 	if .Allow_Js in p {
 		dst.allow_js = child.allow_js

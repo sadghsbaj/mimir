@@ -907,3 +907,43 @@ test_builtin_prelude_import_meta :: proc(t: ^testing.T) {
 	testing.expect(t, interface_has_member(im_iface, "url"), "ImportMeta must declare url: string")
 	testing.expect(t, interface_has_member(im_iface, "resolve"), "ImportMeta must declare resolve(specifier: string): string")
 }
+
+@(test)
+test_builtin_prelude_object_descriptors_and_typed_array_to_string_tag :: proc(t: ^testing.T) {
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, {}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	u, ok := cache_load_prelude(&cache, &bag)
+	testing.expect(t, ok && u != nil && !u.has_errors && u.program != nil)
+	testing.expect_value(t, len(bag.items), 0)
+
+	obj_ctor := find_interface_decl(u.program, "ObjectConstructor")
+	testing.expect(t, obj_ctor != nil, "ObjectConstructor must exist")
+	testing.expect(t, interface_has_member(obj_ctor, "getOwnPropertyDescriptors"), "ObjectConstructor must declare getOwnPropertyDescriptors")
+
+	typed_arrays := [?]string{
+		"Uint8Array",
+		"Int8Array",
+		"Uint8ClampedArray",
+		"Int16Array",
+		"Uint16Array",
+		"Int32Array",
+		"Uint32Array",
+		"Float32Array",
+		"Float64Array",
+		"BigInt64Array",
+		"BigUint64Array",
+	}
+	for name in typed_arrays {
+		iface := find_interface_decl(u.program, name)
+		testing.expect(t, iface != nil && iface.body != nil && len(iface.body.body) >= 1, name)
+		expected_decl := strings.concatenate([]string{`readonly [Symbol.toStringTag]: "`, name, `";`}, context.allocator)
+		defer delete(expected_decl, context.allocator)
+		testing.expect(t, strings.contains(BUILTIN_CORE_PRELUDE_DTS, expected_decl), name)
+	}
+}

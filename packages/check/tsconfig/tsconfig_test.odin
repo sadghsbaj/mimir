@@ -1439,3 +1439,64 @@ test_module_kind_es2015_es6_and_none :: proc(t: ^testing.T) {
 		testing.expect_value(t, res.config.options.module_resolution, Module_Resolution.Node10)
 	}
 }
+
+@(test)
+test_allow_arbitrary_extensions_parsing_and_inheritance :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// 1. Default is false and not present.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, !res.config.options.allow_arbitrary_extensions)
+		testing.expect(t, .Allow_Arbitrary_Extensions not_in res.config.options.present)
+	}
+
+	// 2. Explicit true sets option and presence flag.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": { "allowArbitraryExtensions": true }
+		}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, res.config.options.allow_arbitrary_extensions)
+		testing.expect(t, .Allow_Arbitrary_Extensions in res.config.options.present)
+	}
+
+	// 3. Child extends parent: true -> false override.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/arb/base.json",
+					body = `{ "compilerOptions": { "allowArbitraryExtensions": true } }`,
+				},
+				{
+					path = "/arb/tsconfig.json",
+					body = `{ "extends": "./base.json", "compilerOptions": { "allowArbitraryExtensions": false } }`,
+				},
+			},
+		}
+		res := load_tsconfig(&a, "/arb/tsconfig.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, !res.config.options.allow_arbitrary_extensions)
+		testing.expect(t, .Allow_Arbitrary_Extensions in res.config.options.present)
+	}
+
+	// 4. Non-boolean value emits tsconfig.invalid_option_type.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": { "allowArbitraryExtensions": "yes" }
+		}`, &bag)
+		testing.expect(t, res.has_errors)
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_option_type"))
+	}
+}

@@ -901,6 +901,7 @@ parse_compiler_options :: proc(
 	read_opt_bool(ctx, sid, obj, "noEmit", &out.no_emit, &out.present, .No_Emit)
 	read_opt_bool(ctx, sid, obj, "resolveJsonModule", &out.resolve_json_module, &out.present, .Resolve_Json_Module)
 	read_opt_bool(ctx, sid, obj, "allowImportingTsExtensions", &out.allow_importing_ts_extensions, &out.present, .Allow_Importing_Ts_Extensions)
+	read_opt_bool(ctx, sid, obj, "allowArbitraryExtensions", &out.allow_arbitrary_extensions, &out.present, .Allow_Arbitrary_Extensions)
 	read_opt_bool(ctx, sid, obj, "allowJs", &out.allow_js, &out.present, .Allow_Js)
 	read_opt_bool(ctx, sid, obj, "checkJs", &out.check_js, &out.present, .Check_Js)
 

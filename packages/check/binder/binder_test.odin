@@ -1232,6 +1232,20 @@ _reference_resolve_name_parents :: proc(
 					}
 				}
 			}
+			// Named function expressions bind their own name in an intermediate lexical wrapper
+			// scope on `fn.name.id` between `fn.id` and `f.parents[fn.id]` (ECMA-262 §15.2.5).
+			if fn_node, is_fn := f.nodes[cur].(^ast.Function_Node); is_fn && fn_node != nil && fn_node.name != nil {
+				if int(fn_node.name.id) < len(f.node_locals) {
+					if name_locals := f.node_locals[fn_node.name.id]; name_locals != SYMBOL_TABLE_ID_NONE {
+						if sym_id, ok := symbol_table_pool_get(&pb.tables, name_locals, name); ok {
+							canon := get_canonical_symbol(pb, sym_id)
+							if sym := get_symbol(pb, canon); sym != nil && _ref_matches_meaning(sym, meaning) {
+								return canon
+							}
+						}
+					}
+				}
+			}
 			if cur_sym_id := f.node_symbol[cur]; cur_sym_id != SYMBOL_ID_NONE {
 				#partial switch _ in f.nodes[cur] {
 				case ^ast.Program, ^ast.Ts_Module_Declaration:
@@ -1246,7 +1260,13 @@ _reference_resolve_name_parents :: proc(
 					}
 				}
 			}
-			cur = f.parents[cur]
+			next_parent := f.parents[cur]
+			if next_parent != syntax.NODE_ID_NONE && int(next_parent) < len(f.nodes) {
+				if pfn, is_pfn := f.nodes[next_parent].(^ast.Function_Node); is_pfn && pfn != nil && pfn.name != nil && pfn.name.id == cur && f.node_locals[cur] != SYMBOL_TABLE_ID_NONE {
+					next_parent = f.parents[next_parent]
+				}
+			}
+			cur = next_parent
 		}
 	}
 	if sym_id, ok := symbol_table_pool_get(&pb.tables, pb.globals, name); ok {
@@ -2021,4 +2041,191 @@ test_flow_builder_super_and_assignment_narrowing :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, found_compound, "parsed compound assignment expr")
+}
+
+@(test)
+test_fc1_named_fn_expr_wrapper_scope :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect_value(t, arena.init(&pa), nil)
+	defer arena.destroy(&pa)
+
+	// 1. Body `let`, `var`, and parameter cleanly shadow named function expression's own name (RC-16).
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		pb: Program_Binder
+		testing.expect_value(t, program_binder_init(&pb, &bag, context.allocator), nil)
+		defer program_binder_destroy(&pb)
+
+		src := `
+			const f = async function etag() {
+				let etag = 'abc';
+				return etag;
+			};
+			const g = function selfRef(): unknown {
+				return selfRef;
+			};
+			const h = function shadowed(shadowed: string) {
+				return shadowed;
+			};
+		`
+		tf := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "fn_expr.ts", src, source.descriptor_ts(.Module))
+		testing.expect_value(t, program_binder_link(&pb), nil)
+		testing.expect_value(t, len(bag.items), 0)
+
+		f := get_file(&pb, tf.id)
+		testing.expect(t, f != nil)
+
+		etag_atom, ok_e := str.interner_lookup(&pb.interner, "etag")
+		testing.expect(t, ok_e)
+		etag_refs := make([dynamic]syntax.Node_Id, context.allocator)
+		defer delete(etag_refs)
+		find_ident_ref_nodes(f, "etag", &etag_refs)
+		testing.expect_value(t, len(etag_refs), 1)
+		etag_sym := get_symbol(&pb, resolve_name(&pb, tf.id, etag_refs[0], etag_atom, SYMBOL_VALUE_MASK))
+		testing.expect(t, etag_sym != nil && (.Block_Scoped_Variable in etag_sym.flags), "etag in body must resolve to shadowing let, not fn-expr")
+
+		rec_atom, ok_r := str.interner_lookup(&pb.interner, "selfRef")
+		testing.expect(t, ok_r)
+		rec_refs := make([dynamic]syntax.Node_Id, context.allocator)
+		defer delete(rec_refs)
+		find_ident_ref_nodes(f, "selfRef", &rec_refs)
+		testing.expect_value(t, len(rec_refs), 1)
+		rec_sym := get_symbol(&pb, resolve_name(&pb, tf.id, rec_refs[0], rec_atom, SYMBOL_VALUE_MASK))
+		testing.expect(t, rec_sym != nil && (.Function in rec_sym.flags), "unshadowed fn-expr name must resolve recursively")
+
+		sh_atom, ok_s := str.interner_lookup(&pb.interner, "shadowed")
+		testing.expect(t, ok_s)
+		sh_refs := make([dynamic]syntax.Node_Id, context.allocator)
+		defer delete(sh_refs)
+		find_ident_ref_nodes(f, "shadowed", &sh_refs)
+		testing.expect_value(t, len(sh_refs), 1)
+		sh_sym := get_symbol(&pb, resolve_name(&pb, tf.id, sh_refs[0], sh_atom, SYMBOL_VALUE_MASK))
+		testing.expect(t, sh_sym != nil && (.Function_Scoped_Variable in sh_sym.flags), "param must shadow fn-expr name")
+	}
+
+	// 2. Duplicate `let` inside named function expression still errors.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		pb: Program_Binder
+		testing.expect_value(t, program_binder_init(&pb, &bag, context.allocator), nil)
+		defer program_binder_destroy(&pb)
+
+		_ = parse_and_add(t, &pb, &pa, sp.Source_Id(2), "dup.ts", `const f = function etag() { let etag = 1; let etag = 2; };`, source.descriptor_ts(.Module))
+		testing.expect(t, len(bag.items) > 0, "duplicate let inside named fn-expr must still error")
+	}
+}
+
+@(test)
+test_fc1_assign_pattern_default_eval_order :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect_value(t, arena.init(&pa), nil)
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect_value(t, program_binder_init(&pb, &bag, context.allocator), nil)
+	defer program_binder_destroy(&pb)
+
+	src := `
+		let a: 0 | 1 = 0;
+		let b: 0 | 1 | 9;
+		[{ [(a = 1)]: b } = [9, a] as const] = [];
+	`
+	tf := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "order.ts", src, source.descriptor_ts(.Script))
+	f := get_file(&pb, tf.id)
+	testing.expect(t, f != nil)
+
+	a_refs := make([dynamic]syntax.Node_Id, context.allocator)
+	defer delete(a_refs)
+	find_ident_ref_nodes(f, "a", &a_refs)
+	testing.expect_value(t, len(a_refs), 2)
+	// a_refs[0] is `(a = 1)` in computed property key; a_refs[1] is `a` inside default `[9, a]`.
+	// Because default initializer is evaluated BEFORE destructuring into `{ [(a = 1)]: b }`,
+	// the flow node recorded for `a` in `[9, a]` MUST precede the flow node of `(a = 1)`.
+	flow_key := f.node_flow[a_refs[0]]
+	flow_def := f.node_flow[a_refs[1]]
+	testing.expect(t, flow_def != FLOW_ID_NONE && flow_key != FLOW_ID_NONE, "both refs must have flow nodes")
+	testing.expect(t, flow_def <= flow_key, "default initializer `a` must be bound before computed key `(a = 1)`")
+}
+
+@(test)
+test_fc1_default_export_merged_declaration_spaces :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect_value(t, arena.init(&pa), nil)
+	defer arena.destroy(&pa)
+
+	// 1. defaultExportsCannotMerge04: `export default function Foo` + instantiated `namespace Foo` -> TS2652.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+		pb: Program_Binder
+		testing.expect_value(t, program_binder_init(&pb, &bag, context.allocator), nil)
+		defer program_binder_destroy(&pb)
+
+		_ = parse_and_add(t, &pb, &pa, sp.Source_Id(1), "m1.ts", `
+			export default function Foo() {}
+			namespace Foo { export var x; }
+			interface Foo {}
+			export interface Foo {}
+		`, source.descriptor_ts(.Module))
+		found := false
+		for d in bag.items {
+			if d.tag == "default_export_cannot_merge" {
+				found = true
+			}
+		}
+		testing.expect(t, found, "expected default_export_cannot_merge (TS2652)")
+	}
+
+	// 2. Local + exported interface with same name -> TS2395.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+		pb: Program_Binder
+		testing.expect_value(t, program_binder_init(&pb, &bag, context.allocator), nil)
+		defer program_binder_destroy(&pb)
+
+		_ = parse_and_add(t, &pb, &pa, sp.Source_Id(2), "m2.ts", `
+			interface Bar { a: number; }
+			export interface Bar { b: string; }
+		`, source.descriptor_ts(.Module))
+		found := false
+		for d in bag.items {
+			if d.tag == "merged_decl_all_exported_or_local" {
+				found = true
+			}
+		}
+		testing.expect(t, found, "expected merged_decl_all_exported_or_local (TS2395)")
+	}
+
+	// 3. Valid disjoint declaration spaces must NOT error.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+		pb: Program_Binder
+		testing.expect_value(t, program_binder_init(&pb, &bag, context.allocator), nil)
+		defer program_binder_destroy(&pb)
+
+		_ = parse_and_add(t, &pb, &pa, sp.Source_Id(3), "ok.ts", `
+			export default function Ok() {}
+			interface Ok { x: number; }
+			namespace Ok { export interface Nested {} }
+			export type Baz = number;
+			const Baz = 1;
+			export { Baz };
+		`, source.descriptor_ts(.Module))
+		testing.expect_value(t, len(bag.items), 0)
+	}
 }

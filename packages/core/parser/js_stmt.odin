@@ -1148,6 +1148,11 @@ _parse_for_statement :: #force_no_inline proc "contextless" (p: ^Parser) -> ast.
 		}
 
 		if eat(p, .Of) {
+			if decl_kind == .Using && len(decl.declarations) == 1 {
+				if bi, is_bi := decl.declarations[0].binding.(^ast.Binding_Ident); is_bi && bi != nil && bi.name == "of" {
+					_ = error_at(p, diag.DIAG_P_INVALID_FOR_HEAD, bi.span, "for_of_using_of_binding")
+				}
+			}
 			if len(decl.declarations) > 1 {
 				_ = error_at(p, diag.DIAG_P_INVALID_FOR_HEAD, decl.span, "for_of_multiple_declarators")
 			}

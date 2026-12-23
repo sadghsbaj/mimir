@@ -668,6 +668,8 @@ test_statements_directives_let_for_and_using :: proc(t: ^testing.T) {
 	}
 	_ = _expect_err(t, &env, "export using x = y;", source.descriptor_js(.Module), diag.DIAG_P_INVALID_USING_DECL)
 	_ = _expect_err(t, &env, "for (using x in obj) {}", source.descriptor_js(.Script), diag.DIAG_P_INVALID_FOR_HEAD)
+	_ = _expect_err(t, &env, "for (using of of []) {}", source.descriptor_ts(.Module), diag.DIAG_P_INVALID_FOR_HEAD)
+	_ = _expect_ok(t, &env, "async function f() { for (await using of of []) {} }", source.descriptor_ts(.Module))
 	_ = _expect_err(t, &env, "using x = y;", source.descriptor_js(.Script), diag.DIAG_P_INVALID_USING_DECL)
 
 	// `switch` duplicate `default:` fails; `try` without `catch`/`finally` fails.

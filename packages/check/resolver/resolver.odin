@@ -1643,6 +1643,33 @@ _known_extension :: proc "contextless" (path: string) -> string {
 	return ""
 }
 
+// Return true iff `path` is a TypeScript 5.0 arbitrary-extension declaration file
+// (`*.d.<ext>.ts`, e.g. `component.d.html.ts`, `data.d.json.ts`, `styles.d.css.ts`),
+// excluding standard `.d.ts`, `.d.mts`, and `.d.cts` declaration files.
+@(require_results)
+is_arbitrary_extension_dts :: proc "contextless" (path: string) -> bool {
+	if !_str_has_suffix(path, ".ts") {
+		return false
+	}
+	if _str_has_suffix(path, ".d.ts") ||
+	   _str_has_suffix(path, ".d.mts") ||
+	   _str_has_suffix(path, ".d.cts") {
+		return false
+	}
+	base := basename(path)
+	// Need `<stem>.d.<ext>.ts` where stem >= 1 byte and ext >= 1 byte.
+	if len(base) < 8 {
+		return false
+	}
+	without_ts := base[:len(base) - 3]
+	for i := len(without_ts) - 3; i >= 1; i -= 1 {
+		if without_ts[i] == '.' && without_ts[i + 1] == 'd' && without_ts[i + 2] == '.' {
+			return i + 3 < len(without_ts)
+		}
+	}
+	return false
+}
+
 @(private = "file", require_results)
 _classify_extension :: proc "contextless" (path: string) -> Resolved_Module_Kind {
 	if _str_has_suffix(path, ".d.ts") ||

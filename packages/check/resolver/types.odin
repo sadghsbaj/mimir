@@ -41,6 +41,7 @@ Resolve_Options :: struct {
 	extra_source_extensions:       []string,
 	resolve_json_module:           bool,
 	allow_importing_ts_extensions: bool,
+	allow_arbitrary_extensions:    bool,
 	preserve_symlinks:             bool,
 }
 

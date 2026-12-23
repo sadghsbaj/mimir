@@ -1508,3 +1508,19 @@ test_package_imports_root_wildcard_json_attr_and_esm_helper :: proc(t: ^testing.
 	testing.expect(t, !file_is_esm_module(&r, "/proj/cjs-pkg/index.ts"))
 	testing.expect(t, file_is_esm_module(&r, "/proj/cjs-pkg/esm.mts"))
 }
+
+@(test)
+test_is_arbitrary_extension_dts :: proc(t: ^testing.T) {
+	testing.expect(t, is_arbitrary_extension_dts("/proj/component.d.html.ts"))
+	testing.expect(t, is_arbitrary_extension_dts("/proj/data.d.json.ts"))
+	testing.expect(t, is_arbitrary_extension_dts("/proj/styles.d.css.ts"))
+	testing.expect(t, is_arbitrary_extension_dts("icon.min.d.svg.ts"))
+
+	testing.expect(t, !is_arbitrary_extension_dts("/proj/foo.d.ts"))
+	testing.expect(t, !is_arbitrary_extension_dts("/proj/foo.d.mts"))
+	testing.expect(t, !is_arbitrary_extension_dts("/proj/foo.d.cts"))
+	testing.expect(t, !is_arbitrary_extension_dts("/proj/foo.ts"))
+	testing.expect(t, !is_arbitrary_extension_dts("/proj/.d.html.ts"))
+	testing.expect(t, !is_arbitrary_extension_dts("/proj/foo.d..ts"))
+	testing.expect(t, !is_arbitrary_extension_dts("/proj/foo.d.html.js"))
+}

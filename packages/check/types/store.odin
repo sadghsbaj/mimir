@@ -51,8 +51,10 @@ CANONICAL_NAN_BITS :: u64(0x7FF8_0000_0000_0000)
 @(private = "file")
 MAX_INTERSECTION_DISTRIBUTION :: 1024
 
-// TypeScript TS2590 cap on union constituents (guards against pathological Cartesian products).
+// TypeScript TS2590 / TS2799 caps on union, tuple, and intersection constituents.
 MAX_UNION_CONSTITUENTS :: 100_000
+MAX_TUPLE_ELEMENTS :: 10_000
+MAX_INTERSECTION_CONSTITUENTS :: 10_000
 
 // Flat 8-byte open-addressed interning bucket (zero Type_Info).
 // id == TYPE_NONE (0) indicates an empty slot.
@@ -189,6 +191,9 @@ Type_Store :: struct {
 
 	// Optional Symbol_Id -> display name atom lookup for printing (pool_alloc).
 	symbol_names: Symbol_Name_Table,
+
+	// Deduplicates `unique symbol` types by declaring Symbol_Id (pool_alloc).
+	unique_symbols_by_sym: map[binder.Symbol_Id]Type_Id,
 
 	// Owned string allocations (ONLY populated when arena_supports_free == true!) (pool_alloc).
 	owned_strings: [dynamic]string,
@@ -530,6 +535,7 @@ store_destroy :: proc(s: ^Type_Store) {
 		if s.symbol_names.entries != nil {
 			delete(s.symbol_names.entries, s.pool_alloc)
 		}
+		delete(s.unique_symbols_by_sym)
 	}
 	s^ = {}
 }
@@ -1720,6 +1726,11 @@ make_unique_symbol :: proc(
 	name: str.Atom,
 	symbol: binder.Symbol_Id,
 ) -> (Type_Id, mem.Allocator_Error) {
+	if symbol != binder.SYMBOL_ID_NONE {
+		if existing, ok := s.unique_symbols_by_sym[symbol]; ok {
+			return existing, nil
+		}
+	}
 	payload_idx := u32(paged_pool_len(&s.unique_symbols))
 	id := Type_Id(paged_pool_len(&s.headers))
 	_, err := paged_pool_append(&s.unique_symbols, Unique_Symbol_Data{name = name, symbol = symbol})
@@ -1734,6 +1745,16 @@ make_unique_symbol :: proc(
 	})
 	if h_err != nil {
 		return TYPE_NONE, h_err
+	}
+	if symbol != binder.SYMBOL_ID_NONE {
+		if s.unique_symbols_by_sym == nil {
+			m, m_err := make(map[binder.Symbol_Id]Type_Id, 8, s.pool_alloc)
+			if m_err != nil {
+				return TYPE_NONE, m_err
+			}
+			s.unique_symbols_by_sym = m
+		}
+		s.unique_symbols_by_sym[symbol] = id
 	}
 	return id, nil
 }
@@ -1919,6 +1940,10 @@ make_tuple_type :: proc(
 	is_readonly: bool = false,
 ) -> (Type_Id, mem.Allocator_Error) {
 	n := len(elem_types)
+	if n > MAX_TUPLE_ELEMENTS {
+		s.union_complexity_exceeded = true
+		return TYPE_ERROR, nil
+	}
 	h := _hash_tuple(elem_types, elem_flags, elem_names, is_readonly)
 	if len(s.tuple_intern.buckets) > 0 {
 		buckets := raw_data(s.tuple_intern.buckets)
@@ -2864,6 +2889,7 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 	has_any := false
 	any_id := TYPE_ANY
 	has_union := false
+	exceeded := false
 
 	for input_t in types {
 		if err := _intersection_collect(
@@ -2877,8 +2903,13 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 			&has_any,
 			&any_id,
 			&has_union,
+			&exceeded,
 		); err != nil {
 			return TYPE_NONE, err
+		}
+		if exceeded {
+			s.union_complexity_exceeded = true
+			return TYPE_ERROR, nil
 		}
 		if has_never {
 			return TYPE_NEVER, nil
@@ -2899,18 +2930,34 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 
 	// Preserve left-to-right order while deduplicating exact repeats.
 	unique_len := 0
-	for i in 0 ..< len(items) {
-		t := items[i]
-		dup := false
-		for j in 0 ..< unique_len {
-			if items[j] == t {
-				dup = true
-				break
+	if len(items) > 64 {
+		seen, map_err := make(map[Type_Id]struct{}, len(items), s.pool_alloc)
+		if map_err != nil {
+			return TYPE_NONE, map_err
+		}
+		defer delete(seen)
+		for i in 0 ..< len(items) {
+			t := items[i]
+			if t not_in seen {
+				seen[t] = {}
+				items[unique_len] = t
+				unique_len += 1
 			}
 		}
-		if !dup {
-			items[unique_len] = t
-			unique_len += 1
+	} else {
+		for i in 0 ..< len(items) {
+			t := items[i]
+			dup := false
+			for j in 0 ..< unique_len {
+				if items[j] == t {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				items[unique_len] = t
+				unique_len += 1
+			}
 		}
 	}
 	items = items[:unique_len]
@@ -3635,8 +3682,9 @@ _intersection_collect :: proc(
 	has_any: ^bool,
 	any_id: ^Type_Id,
 	has_union: ^bool,
+	exceeded: ^bool,
 ) -> mem.Allocator_Error {
-	if t == TYPE_NONE || int(t) >= paged_pool_len(&s.headers) {
+	if exceeded^ || t == TYPE_NONE || int(t) >= paged_pool_len(&s.headers) {
 		return nil
 	}
 	h := paged_pool_get(&s.headers, int(t))^
@@ -3653,10 +3701,11 @@ _intersection_collect :: proc(
 				has_any,
 				any_id,
 				has_union,
+				exceeded,
 			); err != nil {
 				return err
 			}
-			if has_never^ {
+			if has_never^ || exceeded^ {
 				return nil
 			}
 		}
@@ -3682,6 +3731,10 @@ _intersection_collect :: proc(
 	}
 	if h.kind == .Union {
 		has_union^ = true
+	}
+	if use_heap^ && len(heap_buf^) >= MAX_INTERSECTION_CONSTITUENTS {
+		exceeded^ = true
+		return nil
 	}
 	return _buf_push(s.pool_alloc, stack_buf, heap_buf, use_heap, t)
 }
@@ -3963,7 +4016,7 @@ _are_discriminant_props_disjoint :: proc "contextless" (
 @(private = "file", require_results)
 _is_unit_or_unit_union :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
 	h := paged_pool_get(&s.headers, int(id))
-	if (h.flags & TYPE_FLAGS_UNIT) != {} || h.flags == {.Never} {
+	if (h.flags & (TYPE_FLAGS_UNIT | {.Boolean})) != {} || h.flags == {.Never} {
 		return true
 	}
 	if h.kind == .Union {
@@ -3972,7 +4025,7 @@ _is_unit_or_unit_union :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bo
 			return false
 		}
 		for m in u.types {
-			if (paged_pool_get(&s.headers, int(m)).flags & TYPE_FLAGS_UNIT) == {} {
+			if (paged_pool_get(&s.headers, int(m)).flags & (TYPE_FLAGS_UNIT | {.Boolean})) == {} {
 				return false
 			}
 		}
@@ -3993,10 +4046,20 @@ _unit_or_union_overlaps :: proc "contextless" (
 		return true
 	}
 	h := paged_pool_get(&s.headers, int(unit_side))
+	if .Boolean in h.flags {
+		return _single_unit_overlaps(s, TYPE_TRUE, other, other_opt) ||
+			_single_unit_overlaps(s, TYPE_FALSE, other, other_opt)
+	}
 	if h.kind == .Union {
 		u := paged_pool_get(&s.unions, int(h.payload_idx))
 		for m in u.types {
-			if _single_unit_overlaps(s, m, other, other_opt) {
+			mh := paged_pool_get(&s.headers, int(m))
+			if .Boolean in mh.flags {
+				if _single_unit_overlaps(s, TYPE_TRUE, other, other_opt) ||
+					_single_unit_overlaps(s, TYPE_FALSE, other, other_opt) {
+					return true
+				}
+			} else if _single_unit_overlaps(s, m, other, other_opt) {
 				return true
 			}
 		}

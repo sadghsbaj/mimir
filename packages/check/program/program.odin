@@ -217,10 +217,12 @@ resolve_options_from_tsconfig :: proc(
 	custom_conds: []string
 	resolve_json := false
 	allow_ts_ext := false
+	allow_arb_ext := false
 	if opts != nil {
 		custom_conds = opts.custom_conditions
 		resolve_json = opts.resolve_json_module
 		allow_ts_ext = opts.allow_importing_ts_extensions
+		allow_arb_ext = opts.allow_arbitrary_extensions
 	}
 
 	return resolver.Resolve_Options{
@@ -234,6 +236,7 @@ resolve_options_from_tsconfig :: proc(
 		ambient_modules               = ambient_modules,
 		resolve_json_module           = resolve_json,
 		allow_importing_ts_extensions = allow_ts_ext,
+		allow_arbitrary_extensions    = allow_arb_ext,
 	}
 }
 
@@ -1754,6 +1757,23 @@ _load_files_internal :: proc(
 		for req in file_reqs {
 			rm := resolver.resolve_module_with_json(&res, cur_path, req.specifier, req.import_kind, req.allow_json)
 			if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+				if cfg.emit_unresolved_module_diags &&
+					!p.options.allow_arbitrary_extensions &&
+					!pending_files[idx].is_declaration_file &&
+					!(p.options.skip_lib_check && pending_files[idx].is_external_lib) &&
+					rm.kind == .Source_DTS &&
+					resolver.is_arbitrary_extension_dts(rm.resolved_path) {
+					diag.bag_push(&p.diags, diag.Diagnostic{
+						span      = req.span,
+						source_id = sid,
+						code      = diag.DIAG_T_CANNOT_FIND_MODULE,
+						severity  = .Error,
+						tag       = "program.allow_arbitrary_extensions_required",
+						expected  = "--allowArbitraryExtensions",
+						found     = req.specifier,
+						hint      = "module was resolved to an arbitrary-extension declaration file, but '--allowArbitraryExtensions' is not set",
+					})
+				}
 				target_path := _norm_owned(&p.arena, rm.resolved_path)
 				target_idx, _ := _enqueue_user_file(
 					&pending_files,
@@ -3679,6 +3699,7 @@ _options_is_zero :: proc "contextless" (opts: ^tsconfig.Compiler_Options) -> boo
 		!opts.no_emit &&
 		!opts.resolve_json_module &&
 		!opts.allow_importing_ts_extensions &&
+		!opts.allow_arbitrary_extensions &&
 		!opts.allow_js &&
 		!opts.check_js &&
 		opts.module_detection == .Auto &&
