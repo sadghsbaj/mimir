@@ -52,11 +52,17 @@ Inference_Info :: struct {
 @(private = "file")
 INFER_STACK_CAP :: 64
 
+@(private = "package")
+INFER_MAX_WALK_STEPS :: 50_000
+
+@(private = "package")
+INFER_VISIT_MAX_CAP :: u32(1) << 18
+
 @(private = "file")
 INFER_VISIT_INLINE_CAP :: 16
 INFER_VISIT_INLINE_MASK :: INFER_VISIT_INLINE_CAP - 1
 
-@(private = "file")
+@(private = "package")
 Inference_State :: struct {
 	infos:              []Inference_Info,
 	priority:           u16,
@@ -69,6 +75,7 @@ Inference_State :: struct {
 	hit_depth_limit:    bool,
 	expanding_flags:    u8,
 	depth:              int,
+	walk_steps:         int,
 	stack_len:          int,
 	// Open-addressed visited table (packed key -> Inference_Priority), inline for small
 	// inferences and spilling to `c.heap_alloc` on growth (0 heap allocs in common case).
@@ -111,19 +118,22 @@ _infer_visit_get :: proc "contextless" (state: ^Inference_State, key: u64) -> (u
 	}
 }
 
-@(private = "file")
-_infer_visit_grow :: proc(state: ^Inference_State, alloc: mem.Allocator) {
+@(private = "package", require_results)
+_infer_visit_grow :: proc(state: ^Inference_State, alloc: mem.Allocator) -> bool {
 	old_keys := state.visit_keys_heap if state.visit_keys_heap != nil else state.visit_keys_inline[:]
 	old_prios := state.visit_prios_heap if state.visit_prios_heap != nil else state.visit_prios_inline[:]
-	new_cap := max(u32(len(old_keys)) * 2, u32(64))
+	if u32(len(old_keys)) >= INFER_VISIT_MAX_CAP {
+		return false
+	}
+	new_cap := min(max(u32(len(old_keys)) * 2, u32(64)), INFER_VISIT_MAX_CAP)
 	new_keys, k_err := make([]u64, int(new_cap), alloc)
 	if k_err != nil {
-		return
+		return false
 	}
 	new_prios, p_err := non_zero_make([]u16, int(new_cap), alloc)
 	if p_err != nil {
 		delete(new_keys, alloc)
-		return
+		return false
 	}
 	new_mask := new_cap - 1
 	for k, i in old_keys {
@@ -146,13 +156,15 @@ _infer_visit_grow :: proc(state: ^Inference_State, alloc: mem.Allocator) {
 	state.visit_keys_heap = new_keys
 	state.visit_prios_heap = new_prios
 	state.visit_mask = new_mask
+	return true
 }
 
-@(private = "file")
+@(private = "package")
 _infer_visit_set :: proc(state: ^Inference_State, key: u64, prio: u16, alloc: mem.Allocator) {
 	cap_now := state.visit_mask + 1
+	can_insert := true
 	if (state.visit_count + 1) * 4 >= cap_now * 3 {
-		_infer_visit_grow(state, alloc)
+		can_insert = _infer_visit_grow(state, alloc)
 	}
 	keys := state.visit_keys_heap if state.visit_keys_heap != nil else state.visit_keys_inline[:]
 	prios := state.visit_prios_heap if state.visit_prios_heap != nil else state.visit_prios_inline[:]
@@ -161,6 +173,9 @@ _infer_visit_set :: proc(state: ^Inference_State, key: u64, prio: u16, alloc: me
 	for {
 		k := keys[slot]
 		if k == 0 {
+			if !can_insert {
+				return
+			}
 			keys[slot] = key
 			prios[slot] = prio
 			state.visit_count += 1
@@ -1490,7 +1505,7 @@ infer_call_type_arguments :: proc(
 					continue
 				}
 				pt, has_p := _sig_param_type_at(c, sig, idx)
-				pass1_ctx := _pass1_arg_context(c, pt, tparams) if has_p else ct.TYPE_NONE
+				pass1_ctx := _pass1_arg_context(c, pt, tparams, expr) if has_p else ct.TYPE_NONE
 				pre_arg_types[idx] = check_expr(c, file_id, expr, pass1_ctx)
 			}
 			arg_hash = _hash_arg_types(pre_arg_types)
@@ -1692,13 +1707,15 @@ infer_call_type_arguments :: proc(
 					at = pre_arg_types[arg_i]
 				} else {
 					in_const := _param_references_const_param(c, pt, infos, 0)
-					pass1_ctx := _pass1_arg_context(c, pt, tparams)
+					pass1_ctx := _pass1_arg_context(c, pt, tparams, a)
 					used_p0_ctx := false
 					// Flow Pass 0 contextual return type (e.g. `const f: () => "a" | "b" = identity(() => "a")`,
 					// `const INVALID: { status: "aborted" } = Object.freeze({ status: "aborted" })`,
+					// `Promise.resolve().then(() => ({ name: "test" }))`,
+					// `seen = new Map([[a, [b, merged]]])`,
 					// or `const out: Item[] = xs.reduce((acc, x) => ..., [])`)
 					// into non-context-sensitive function or literal/empty-container arguments!
-					if pass1_ctx == ct.TYPE_NONE && has_concrete_return_ctx {
+					if has_concrete_return_ctx {
 						want_p0 := _expr_is_fn_like(a) || _expr_is_empty_compound_literal(a)
 						if !want_p0 && _expr_is_compound_literal(a) {
 							if !return_ctx_checked {
@@ -1710,8 +1727,9 @@ infer_call_type_arguments :: proc(
 						if want_p0 {
 							p0_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
 							if p0_mapper != ct.MAPPER_ID_NONE {
-								p0_pt := instantiate_type(c, pt, p0_mapper)
-								if p0_pt != pt && p0_pt != ct.TYPE_NONE {
+								target_to_inst := pass1_ctx if pass1_ctx != ct.TYPE_NONE else pt
+								p0_pt := instantiate_type(c, target_to_inst, p0_mapper)
+								if p0_pt != target_to_inst && p0_pt != ct.TYPE_NONE {
 									pass1_ctx = p0_pt
 									used_p0_ctx = true
 								}
@@ -1749,8 +1767,24 @@ infer_call_type_arguments :: proc(
 	}
 
 	// =========================================================================
-	// Pass 2: Context-Sensitive Arguments (Iterative Left-to-Right Fixing!)
+	// Pass 2: Context-Sensitive Arguments (Two-Phase Left-to-Right Fixing!)
 	// =========================================================================
+	// Collect context-sensitive arguments so Phase 2a checks callbacks whose unannotated
+	// parameters do NOT depend on unfixed type parameters first, and Phase 2b fixes any
+	// remaining referenced type parameters before checking dependent callbacks (matching
+	// TS §4.9.3 / tsgo `fixTypeParameter`: e.g. `foo((x) => 1, (x) => '')` fixes `T` to
+	// `unknown`, while `f((x) => x.toFixed(), (y) => y + 1)` infers `T = number` from arg 1!).
+	_Pass2_Arg :: struct {
+		expr: ast.Expr,
+		pt:   ct.Type_Id,
+		done: bool,
+	}
+	p2_stack: [8]_Pass2_Arg
+	p2_args, p2_heap := _stack_or_heap_alloc(_Pass2_Arg, p2_stack[:], len(args), c.heap_alloc)
+	defer if p2_heap {
+		delete(p2_args, c.heap_alloc)
+	}
+	p2_count := 0
 	param_idx = arg_offset
 	for arg in args {
 		if has_variadic_rest && param_idx >= fixed_param_count {
@@ -1782,36 +1816,69 @@ infer_call_type_arguments :: proc(
 		if expr == nil || !has_p || !_is_context_sensitive_expr(expr) {
 			continue
 		}
-
-		// Build up-to-date partial mapper incorporating all Pass 0 / Pass 1 / earlier Pass 2 inferences!
-		partial_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
-		ctx_pt := instantiate_type(c, pt, partial_mapper)
-		// Materialize deferred mapped targets for object literals so callbacks inside `{ [K in keyof G]: (s: S) => G[K] }`
-		// receive their exact contextual parameter type `S`!
-		ctx_pt = _materialize_contextual_target_for_expr(c, file_id, expr, ctx_pt, 0)
-
-		// Invalidate stale cached node types inside the context-sensitive argument before checking.
-		_invalidate_expr_node_cache(c, file_id, expr)
-
-		in_const := _param_references_const_param(c, pt, infos, 0) && _is_valid_const_assertion_arg(expr)
-		save_const := c.in_const_context
-		if in_const {
-			c.in_const_context = true
+		if p2_count < len(p2_args) {
+			p2_args[p2_count] = _Pass2_Arg{expr = expr, pt = pt}
+			p2_count += 1
 		}
-		at := check_expr(c, file_id, expr, ctx_pt)
-		c.in_const_context = save_const
+	}
 
-		if !_is_no_infer_type(c, pt) {
-			_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
-		}
-
-		// Fix any newly inferred parameters immediately so subsequent chained callbacks
-		// (e.g. `pipe(10, x => x + 1, y => y.toString())`) receive their updated contextual type!
-		for &info in infos {
-			if !info.is_fixed && _info_has_candidates(&info) && info.priority < u16(Inference_Priority.Return_Type) {
-				info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
-				info.is_fixed = true
+	for phase in 0 ..< 2 {
+		any_deferred := false
+		for i in 0 ..< p2_count {
+			if p2_args[i].done {
+				continue
 			}
+			expr := p2_args[i].expr
+			pt := p2_args[i].pt
+
+			// Build up-to-date partial mapper incorporating all Pass 0 / Pass 1 / earlier Pass 2 inferences!
+			partial_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
+			ctx_pt := _instantiate_pass2_contextual_param(c, pt, partial_mapper, tparams)
+			// Materialize deferred mapped targets for object literals so callbacks inside `{ [K in keyof G]: (s: S) => G[K] }`
+			// receive their exact contextual parameter type `S`!
+			ctx_pt = _materialize_contextual_target_for_expr(c, file_id, expr, ctx_pt, 0)
+
+			if phase == 0 {
+				if _fn_expr_params_reference_unfixed_info(c, expr, ctx_pt, infos) {
+					any_deferred = true
+					continue
+				}
+			} else {
+				if _fix_unfixed_infos_referenced_by_fn_params(c, expr, ctx_pt, tparams, infos, sig) {
+					partial_mapper = _build_partial_inference_mapper(c, tparams, infos, sig)
+					ctx_pt = _instantiate_pass2_contextual_param(c, pt, partial_mapper, tparams)
+					ctx_pt = _materialize_contextual_target_for_expr(c, file_id, expr, ctx_pt, 0)
+				}
+			}
+
+			p2_args[i].done = true
+
+			// Invalidate stale cached node types inside the context-sensitive argument before checking.
+			_invalidate_expr_node_cache(c, file_id, expr)
+
+			in_const := _param_references_const_param(c, pt, infos, 0) && _is_valid_const_assertion_arg(expr)
+			save_const := c.in_const_context
+			if in_const {
+				c.in_const_context = true
+			}
+			at := check_expr(c, file_id, expr, ctx_pt)
+			c.in_const_context = save_const
+
+			if !_is_no_infer_type(c, pt) {
+				_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
+			}
+
+			// Fix any newly inferred parameters immediately so subsequent chained callbacks
+			// (e.g. `pipe(10, x => x + 1, y => y.toString())`) receive their updated contextual type!
+			for &info in infos {
+				if !info.is_fixed && _info_has_candidates(&info) && info.priority < u16(Inference_Priority.Return_Type) {
+					info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
+					info.is_fixed = true
+				}
+			}
+		}
+		if !any_deferred {
+			break
 		}
 	}
 
@@ -1967,6 +2034,7 @@ _infer_non_sensitive_subexprs :: proc(
 									state.hit_depth_limit = false
 									state.expanding_flags = 0
 									state.depth = 0
+									state.walk_steps = 0
 									state.stack_len = 0
 									state.visit_count = 0
 									state.visit_mask = INFER_VISIT_INLINE_MASK
@@ -1995,6 +2063,29 @@ _infer_non_sensitive_subexprs :: proc(
 				continue
 			}
 			if !_is_context_sensitive_expr(op.value) {
+				// Do NOT prematurely infer a naked type parameter `SE` from a non-sensitive property
+				// if a context-sensitive sibling property in the same object literal directly targets `SE`
+				// (would lock `SE` and lose `SE`'s constraint before Pass 2 contextualizes the sibling!).
+				if _find_inference_info(infos, prop_target) != nil {
+					sibling_targets_same := false
+					for pk2 in e.properties {
+						op2, is_op2 := pk2.(^ast.Object_Property)
+						if !is_op2 || op2 == nil || op2.value == nil || !_is_context_sensitive_expr(op2.value) {
+							continue
+						}
+						ka2, ok2 := _property_key_atom(c, file_id, ast.object_property_key(op2), .Computed in op2.flags)
+						if !ok2 || ka2 == str.ATOM_NONE {
+							continue
+						}
+						if pt2, has_pt2 := _get_inference_target_property(c, target, ka2); has_pt2 && pt2 == prop_target {
+							sibling_targets_same = true
+							break
+						}
+					}
+					if sibling_targets_same {
+						continue
+					}
+				}
 				in_const := _param_references_const_param(c, prop_target, infos, 0) && _is_valid_const_assertion_arg(op.value)
 				save_const := c.in_const_context
 				if in_const {
@@ -2014,6 +2105,13 @@ _infer_non_sensitive_subexprs :: proc(
 		}
 		is_tup := ct.store_kind(&c.store, target) == .Tuple
 		arr_el, _, is_arr := get_array_element_type(c, target)
+		// For a context-sensitive homogeneous array targeting `readonly SE[]` where `SE` is a naked
+		// inference parameter (e.g. `select(['tables.name', (eb) => ...])`), do NOT prematurely infer
+		// `SE` from non-sensitive string elements before Pass 2 contextualizes the sibling callback
+		// with `SE`'s constraint!
+		if !is_tup && is_arr && _find_inference_info(infos, arr_el) != nil {
+			return
+		}
 		for raw_el, i in e.elements {
 			sub, is_sub := ast.array_elem_as_expr(raw_el)
 			if !is_sub || sub == nil {
@@ -2031,6 +2129,22 @@ _infer_non_sensitive_subexprs :: proc(
 				continue
 			}
 			if !_is_context_sensitive_expr(sub) {
+				if is_tup && _find_inference_info(infos, elem_t) != nil {
+					sibling_targets_same := false
+					for raw_el2, j in e.elements {
+						sub2, is_sub2 := ast.array_elem_as_expr(raw_el2)
+						if !is_sub2 || sub2 == nil || !_is_context_sensitive_expr(sub2) {
+							continue
+						}
+						if el2, _, ok2 := _tuple_elem_type_at_variadic(c, target, j); ok2 && el2 == elem_t {
+							sibling_targets_same = true
+							break
+						}
+					}
+					if sibling_targets_same {
+						continue
+					}
+				}
 				val_t := check_expr(c, file_id, sub)
 				_infer_types_entry(c, infos, val_t, elem_t, u16(Inference_Priority.Direct), false)
 			} else {
@@ -2401,6 +2515,266 @@ _build_partial_inference_mapper :: proc(
 	return m
 }
 
+// Instantiate a Pass 2 contextual parameter type, unwrapping an un-inferred Type_Parameter's
+// dependent constraint (e.g. `FN extends JoinCallbackExpression<DB, TB, TE>` with `TE -> 'a'`)
+// so sibling callbacks see instantiated earlier type parameters!
+@(private = "file", require_results)
+_instantiate_pass2_contextual_param :: proc(
+	c: ^Checker,
+	pt: ct.Type_Id,
+	partial_mapper: ct.Mapper_Id,
+	tparams: []ct.Type_Id,
+) -> ct.Type_Id {
+	ctx_pt := instantiate_type(c, pt, partial_mapper)
+	for _ in 0 ..< 3 {
+		if ct.store_kind(&c.store, ctx_pt) != .Type_Parameter {
+			break
+		}
+		con := get_type_param_constraint(c, ctx_pt)
+		if con == ct.TYPE_NONE || con == ctx_pt {
+			break
+		}
+		inst_con := instantiate_type(c, con, partial_mapper)
+		if inst_con == ct.TYPE_NONE || inst_con == ct.TYPE_ERROR || inst_con == ctx_pt {
+			break
+		}
+		ctx_pt = inst_con
+	}
+	// Also unwrap `readonly SE[]` / `SE[]` when `SE` is an un-inferred call type param with a
+	// constraint (e.g. `select<SE extends SelectExpression<DB, TB>>(selections: readonly SE[])`),
+	// instantiating the constraint through `partial_mapper` so sibling callbacks inside
+	// `['tables.name', (eb) => ...]` receive the union constraint directly for contextual typing!
+	if elem, is_ro, is_arr := get_array_element_type(c, ctx_pt); is_arr && ct.store_kind(&c.store, elem) == .Type_Parameter {
+		if _id_in_slice(tparams, elem) {
+			if con := get_type_param_constraint(c, elem); con != ct.TYPE_NONE && con != elem {
+				inst_con := instantiate_type(c, con, partial_mapper)
+				if inst_con != ct.TYPE_NONE && inst_con != ct.TYPE_ERROR {
+					ctx_pt = make_array_type(c, inst_con, is_ro)
+				}
+			}
+		}
+	}
+	return ctx_pt
+}
+
+@(private = "file", require_results)
+_get_contextual_fn_sig_for_pass2 :: proc(c: ^Checker, ctx_pt: ct.Type_Id) -> ^ct.Signature {
+	if ctx_pt == ct.TYPE_NONE {
+		return nil
+	}
+	k := ct.store_kind(&c.store, ctx_pt)
+	if k == .Object {
+		ensure_object_members_resolved(c, ctx_pt)
+		if obj := ct.store_object(&c.store, ctx_pt); obj != nil {
+			cs := ct.object_call_sigs(&c.store, obj)
+			if len(cs) == 1 {
+				return ct.store_signature(&c.store, cs[0])
+			}
+		}
+	} else if k == .Union {
+		if u := ct.store_union(&c.store, ctx_pt); u != nil {
+			found_sig: ^ct.Signature = nil
+			for m in u.types {
+				if ct.store_kind(&c.store, m) != .Object {
+					continue
+				}
+				ensure_object_members_resolved(c, m)
+				if obj := ct.store_object(&c.store, m); obj != nil {
+					cs := ct.object_call_sigs(&c.store, obj)
+					if len(cs) == 1 {
+						if found_sig != nil {
+							return nil
+						}
+						found_sig = ct.store_signature(&c.store, cs[0])
+					}
+				}
+			}
+			return found_sig
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_fn_expr_has_annotated_param_for_tp :: proc(
+	c: ^Checker,
+	params: ^ast.Formal_Parameters,
+	ctx_sig: ^ct.Signature,
+	tp: ct.Type_Id,
+) -> bool {
+	if params == nil || ctx_sig == nil {
+		return false
+	}
+	for &p, i in params.items {
+		if p.type_annotation == nil {
+			continue
+		}
+		if cp_t, ok := _sig_param_type_at(c, ctx_sig, i); ok && _type_mentions_target_tp(c, cp_t, tp, 0) {
+			return true
+		}
+	}
+	if params.rest != nil && params.rest.type_annotation != nil {
+		if cp_t, ok := _sig_param_type_at(c, ctx_sig, len(params.items)); ok && _type_mentions_target_tp(c, cp_t, tp, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_fn_expr_params_reference_unfixed_info :: proc(
+	c: ^Checker,
+	expr: ast.Expr,
+	ctx_pt: ct.Type_Id,
+	infos: []Inference_Info,
+) -> bool {
+	if expr == nil || ctx_pt == ct.TYPE_NONE {
+		return false
+	}
+	inner := ast.expr_without_parens(expr)
+	params: ^ast.Formal_Parameters = nil
+	#partial switch e in inner {
+	case ^ast.Arrow_Function_Expr:
+		if e != nil {
+			params = e.params
+		}
+	case ^ast.Function_Node:
+		if e != nil {
+			params = e.params
+		}
+	}
+	if params == nil {
+		return false
+	}
+	ctx_sig := _get_contextual_fn_sig_for_pass2(c, ctx_pt)
+	if ctx_sig == nil {
+		return false
+	}
+	for &p, i in params.items {
+		if p.type_annotation != nil {
+			continue
+		}
+		if cp_t, ok := _sig_param_type_at(c, ctx_sig, i); ok {
+			for &info in infos {
+				if !info.is_fixed &&
+					_type_mentions_target_tp(c, cp_t, info.type_param, 0) &&
+					!_fn_expr_has_annotated_param_for_tp(c, params, ctx_sig, info.type_param) {
+					return true
+				}
+			}
+		}
+	}
+	if params.rest != nil && params.rest.type_annotation == nil {
+		if cp_t, ok := _sig_param_type_at(c, ctx_sig, len(params.items)); ok {
+			for &info in infos {
+				if !info.is_fixed &&
+					_type_mentions_target_tp(c, cp_t, info.type_param, 0) &&
+					!_fn_expr_has_annotated_param_for_tp(c, params, ctx_sig, info.type_param) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_fix_unfixed_infos_referenced_by_fn_params :: proc(
+	c: ^Checker,
+	expr: ast.Expr,
+	ctx_pt: ct.Type_Id,
+	tparams: []ct.Type_Id,
+	infos: []Inference_Info,
+	sig: ^ct.Signature,
+) -> bool {
+	if expr == nil || ctx_pt == ct.TYPE_NONE {
+		return false
+	}
+	inner := ast.expr_without_parens(expr)
+	params: ^ast.Formal_Parameters = nil
+	#partial switch e in inner {
+	case ^ast.Arrow_Function_Expr:
+		if e != nil {
+			params = e.params
+		}
+	case ^ast.Function_Node:
+		if e != nil {
+			params = e.params
+		}
+	}
+	if params == nil {
+		return false
+	}
+	ctx_sig := _get_contextual_fn_sig_for_pass2(c, ctx_pt)
+	if ctx_sig == nil {
+		return false
+	}
+	fixed_any := false
+	for &p, i in params.items {
+		if p.type_annotation != nil {
+			continue
+		}
+		if cp_t, ok := _sig_param_type_at(c, ctx_sig, i); ok {
+			for &info, idx in infos {
+				if !info.is_fixed &&
+					_type_mentions_target_tp(c, cp_t, info.type_param, 0) &&
+					!_fn_expr_has_annotated_param_for_tp(c, params, ctx_sig, info.type_param) {
+					_fix_single_info_for_pass2(c, &info, idx, tparams, infos, sig)
+					fixed_any = true
+				}
+			}
+		}
+	}
+	if params.rest != nil && params.rest.type_annotation == nil {
+		if cp_t, ok := _sig_param_type_at(c, ctx_sig, len(params.items)); ok {
+			for &info, idx in infos {
+				if !info.is_fixed &&
+					_type_mentions_target_tp(c, cp_t, info.type_param, 0) &&
+					!_fn_expr_has_annotated_param_for_tp(c, params, ctx_sig, info.type_param) {
+					_fix_single_info_for_pass2(c, &info, idx, tparams, infos, sig)
+					fixed_any = true
+				}
+			}
+		}
+	}
+	return fixed_any
+}
+
+@(private = "file")
+_fix_single_info_for_pass2 :: proc(
+	c: ^Checker,
+	info: ^Inference_Info,
+	idx: int,
+	tparams: []ct.Type_Id,
+	infos: []Inference_Info,
+	sig: ^ct.Signature,
+) {
+	resolved := ct.TYPE_NONE
+	if _info_has_candidates(info) {
+		resolved = _resolve_inference_info(c, info, sig, infos)
+	}
+	if resolved == ct.TYPE_NONE {
+		tp := info.type_param
+		tpd := ct.store_type_param(&c.store, tp)
+		default_unconstrained := ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
+		if tpd != nil && tpd.default_type != ct.TYPE_NONE {
+			resolved = tpd.default_type
+		} else if con := get_type_param_constraint(c, tp); con != ct.TYPE_NONE {
+			resolved = con
+		} else {
+			resolved = default_unconstrained
+		}
+		if idx > 0 && resolved != default_unconstrained {
+			pm := _build_partial_inference_mapper(c, tparams, infos, sig)
+			if pm != ct.MAPPER_ID_NONE {
+				resolved = instantiate_type(c, resolved, pm)
+			}
+		}
+	}
+	info.inferred_type = resolved
+	info.is_fixed = true
+}
+
 @(private = "file")
 _invalidate_node_enter :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
 	nt := (^[]ct.Type_Id)(ctx.user_data)^
@@ -2540,6 +2914,7 @@ _infer_types_entry :: proc(
 		state.hit_depth_limit = false
 		state.expanding_flags = 0
 		state.depth = 0
+		state.walk_steps = 0
 		state.stack_len = 0
 		state.visit_count = 0
 		state.visit_mask = INFER_VISIT_INLINE_MASK
@@ -2622,6 +2997,7 @@ _infer_types_entry :: proc(
 	state.hit_depth_limit = false
 	state.expanding_flags = 0
 	state.depth = 0
+	state.walk_steps = 0
 	state.stack_len = 0
 	state.visit_count = 0
 	state.visit_mask = INFER_VISIT_INLINE_MASK
@@ -2735,7 +3111,12 @@ _infer_from_types :: proc(
 	state: ^Inference_State,
 	source_in, target_in: ct.Type_Id,
 ) {
+	if state.hit_depth_limit || state.walk_steps >= INFER_MAX_WALK_STEPS {
+		state.hit_depth_limit = true
+		return
+	}
 	c.infer_memo.steps += 1
+	state.walk_steps += 1
 	if state.depth >= 24 {
 		state.hit_depth_limit = true
 		return
@@ -2781,9 +3162,19 @@ _infer_from_types :: proc(
 		return
 	}
 
+	sh := ct.store_header(&c.store, source)
+	th := ct.store_header(&c.store, target)
+	if sh == nil || th == nil {
+		return
+	}
+	s_kind := sh.kind
+	t_kind := th.kind
+
 	// Cycle & coinductive expansion protection mirroring tsgo `invokeOnce` (inference.go:335-368):
 	// O(1) open-addressed visited lookup storing `Inference_Priority`, plus bilateral
-	// `expanding_flags == 3` (`Both`) cutoff via `is_deeply_nested_type(..., 2)`.
+	// `expanding_flags == 3` (`Both`) cutoff via `is_deeply_nested_type(..., 2)` ONLY on
+	// structural comparisons (never on Union/Intersection decomposition, which forwards
+	// unchanged `source`/`target` frames and must not trigger false circularity aborts!).
 	vkey := _pack_infer_visit_key(source, target, state.contravariant)
 	if status, ok := _infer_visit_get(state, vkey); ok {
 		if status == u16(Inference_Priority.Circular) {
@@ -2798,27 +3189,30 @@ _infer_from_types :: proc(
 	state.inference_priority = INFERENCE_PRIORITY_MAX
 	save_expanding := state.expanding_flags
 
+	is_compound_dispatch := t_kind == .Union || t_kind == .Intersection || s_kind == .Union
 	pushed := false
-	if state.stack_len < INFER_STACK_CAP {
-		idx := state.stack_len
-		state.source_stack[idx] = source
-		state.target_stack[idx] = target
-		state.source_key_stack[idx] = RELATER_KEY_UNSET
-		state.target_key_stack[idx] = RELATER_KEY_UNSET
-		state.stack_len = idx + 1
-		pushed = true
-		if state.stack_len >= 2 {
-			if (state.expanding_flags & 1) == 0 &&
-				is_deeply_nested_type(c, source, state.source_stack[:state.stack_len], 2, state.source_key_stack[:state.stack_len]) {
-				state.expanding_flags |= 1
+	if !is_compound_dispatch {
+		if state.stack_len < INFER_STACK_CAP {
+			idx := state.stack_len
+			state.source_stack[idx] = source
+			state.target_stack[idx] = target
+			state.source_key_stack[idx] = RELATER_KEY_UNSET
+			state.target_key_stack[idx] = RELATER_KEY_UNSET
+			state.stack_len = idx + 1
+			pushed = true
+			if state.stack_len >= 2 {
+				if (state.expanding_flags & 1) == 0 &&
+					is_deeply_nested_type(c, source, state.source_stack[:state.stack_len], 2, state.source_key_stack[:state.stack_len]) {
+					state.expanding_flags |= 1
+				}
+				if (state.expanding_flags & 2) == 0 &&
+					is_deeply_nested_type(c, target, state.target_stack[:state.stack_len], 2, state.target_key_stack[:state.stack_len]) {
+					state.expanding_flags |= 2
+				}
 			}
-			if (state.expanding_flags & 2) == 0 &&
-				is_deeply_nested_type(c, target, state.target_stack[:state.stack_len], 2, state.target_key_stack[:state.stack_len]) {
-				state.expanding_flags |= 2
-			}
+		} else {
+			state.hit_depth_limit = true
 		}
-	} else {
-		state.hit_depth_limit = true
 	}
 
 	state.depth += 1
@@ -2837,14 +3231,6 @@ _infer_from_types :: proc(
 		state.inference_priority = u16(Inference_Priority.Circular)
 		return
 	}
-
-	sh := ct.store_header(&c.store, source)
-	th := ct.store_header(&c.store, target)
-	if sh == nil || th == nil {
-		return
-	}
-	s_kind := sh.kind
-	t_kind := th.kind
 
 	// 2. Target is Union (`T | Promise<T>`, `T | undefined`, etc.).
 	if t_kind == .Union {
@@ -2869,6 +3255,9 @@ _infer_from_types :: proc(
 					delete(m_copy, c.heap_alloc)
 				}
 				for m in m_copy {
+					if state.hit_depth_limit {
+						break
+					}
 					_infer_from_types(c, state, m, target)
 				}
 			}
@@ -2978,15 +3367,18 @@ _infer_from_types :: proc(
 					_infer_from_types(c, state, s_el, t_el)
 					return
 				}
-				if ct.store_kind(&c.store, s_con) == .Tuple {
-					_infer_from_types(c, state, _tuple_element_union(c, s_con), t_el)
+				if _is_tuple_constraint(c, s_con) {
+					// Preserve `T[number]` for generic tuple `T` (e.g. `ZodEnum<T extends [string, ...string[]]>`
+					// `new Set(this._def.values)` -> `Set<T[number]>`)!
+					elem_ia, _ := ct.make_indexed_access_type(&c.store, source, ct.TYPE_NUMBER)
+					_infer_from_types(c, state, elem_ia, t_el)
 					return
 				}
 			}
 		}
 	}
 
-	// 11b. Array<S> / Tuple vs Iterable<T>.
+	// 11b. Array<S> / Tuple / Array-constrained Type_Parameter vs Iterable<T>.
 	if t_iter_el, t_is_iter := _direct_iterable_type_arg(c, target); t_is_iter {
 		save_top := state.top_level
 		state.top_level = false
@@ -2998,6 +3390,19 @@ _infer_from_types :: proc(
 		if s_kind == .Tuple {
 			_infer_from_types(c, state, _tuple_element_union(c, source), t_iter_el)
 			return
+		}
+		if s_kind == .Type_Parameter {
+			if s_con := get_base_constraint_type(c, source); s_con != ct.TYPE_NONE && s_con != source {
+				if s_el, _, s_is_arr := get_array_element_type(c, s_con); s_is_arr {
+					_infer_from_types(c, state, s_el, t_iter_el)
+					return
+				}
+				if _is_tuple_constraint(c, s_con) {
+					elem_ia, _ := ct.make_indexed_access_type(&c.store, source, ct.TYPE_NUMBER)
+					_infer_from_types(c, state, elem_ia, t_iter_el)
+					return
+				}
+			}
 		}
 	}
 
@@ -3126,6 +3531,9 @@ _infer_to_union :: proc(
 	// per inference parameter so `getCommonSupertype` treats the union source as one candidate.
 	naked_count := 0
 	for t in rem_targets {
+		if state.hit_depth_limit {
+			break
+		}
 		if _find_inference_info(state.infos, t) != nil {
 			naked_count += 1
 		} else if len(rem_sources) > 1 && !state.contravariant {
@@ -3149,6 +3557,9 @@ _infer_to_union :: proc(
 				prev_prios[i] = state.infos[i].priority
 			}
 			for s in rem_sources {
+				if state.hit_depth_limit {
+					break
+				}
 				_infer_from_types(c, state, s, t)
 			}
 			for i in 0 ..< n_infos {
@@ -3161,6 +3572,9 @@ _infer_to_union :: proc(
 			}
 		} else {
 			for s in rem_sources {
+				if state.hit_depth_limit {
+					break
+				}
 				_infer_from_types(c, state, s, t)
 			}
 		}
@@ -3238,7 +3652,7 @@ _infer_to_mapped_type :: proc(
 	state: ^Inference_State,
 	source, target: ct.Type_Id,
 ) {
-	md := ct.store_mapped(&c.store, target)
+	md := _ensure_mapped_template_populated(c, target)
 	if md == nil {
 		return
 	}
@@ -3420,10 +3834,77 @@ _reverse_infer_homomorphic_mapped :: proc(
 		is_const_tp = tpd.is_const
 	}
 
+	src := source
+	// Deferred / lazy `.Mapped` source (e.g. `Readonly<AliasNode>` vs `Readonly<T>`,
+	// or `ProcessedParseJSONResultsPluginOptions` vs `Readonly<T>`):
+	//   1) O(1) Fast Path: matching identity homomorphic mapped type `{ [P in keyof X]: X[P] }`
+	//      with identical modifiers returns `X` directly without materializing `X`!
+	//   2) General Fallback: materialize via `resolve_mapped_type` and reverse-infer its shape.
+	if ct.store_kind(&c.store, src) == .Mapped {
+		if smd := _ensure_mapped_template_populated(c, src); smd != nil {
+			sdata := smd^
+			if tmpl == placeholder &&
+				data.name_type == ct.TYPE_NONE &&
+				sdata.name_type == ct.TYPE_NONE &&
+				sdata.optional_mod == data.optional_mod &&
+				sdata.readonly_mod == data.readonly_mod {
+				if s_idx := ct.store_index_type(&c.store, sdata.constraint_type); s_idx != nil {
+					if ct.store_kind(&c.store, sdata.template_type) == .Indexed_Access {
+						if sia := ct.store_indexed_access(&c.store, sdata.template_type); sia != nil &&
+							sia.object_type == s_idx.target &&
+							sia.index_type == sdata.type_param {
+							s_target := instantiate_type(c, s_idx.target, sdata.mapper) if sdata.mapper != ct.MAPPER_ID_NONE else s_idx.target
+							if s_target != ct.TYPE_NONE && s_target != ct.TYPE_ERROR {
+								return s_target, true
+							}
+						}
+					}
+				}
+			}
+		}
+		resolved_src := resolve_mapped_type(c, src)
+		if resolved_src == src || resolved_src == ct.TYPE_NONE || resolved_src == ct.TYPE_ERROR {
+			return ct.TYPE_NONE, false
+		}
+		src = resolved_src
+	}
+
+	// Union source (e.g. from resolving a distributive homomorphic mapped type over a union):
+	if ct.store_kind(&c.store, src) == .Union {
+		if u := ct.store_union(&c.store, src); u != nil && len(u.types) > 0 {
+			m_stack: [8]ct.Type_Id = ---
+			m_copy, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			if len(m_copy) == len(u.types) {
+				defer if m_heap {
+					delete(m_copy, c.heap_alloc)
+				}
+				rev_stack: [8]ct.Type_Id = ---
+				rev_buf, rev_heap := _stack_or_heap_alloc(ct.Type_Id, rev_stack[:], len(m_copy), c.heap_alloc)
+				if len(rev_buf) == len(m_copy) {
+					defer if rev_heap {
+						delete(rev_buf, c.heap_alloc)
+					}
+					rev_n := 0
+					for m in m_copy {
+						if rm, ok := _reverse_infer_homomorphic_mapped(c, m, data, t_param, index_owner); ok {
+							rev_buf[rev_n] = rm
+							rev_n += 1
+						}
+					}
+					if rev_n > 0 {
+						res, _ := ct.make_union(&c.store, rev_buf[:rev_n])
+						return res, true
+					}
+				}
+			}
+		}
+		return ct.TYPE_NONE, false
+	}
+
 	// Intersection source (e.g. `{ a: string } & { b: string }` against `{ [K in keyof T]: T[K] }`):
 	// reverse-infer each constituent and combine as an intersection!
-	if ct.store_kind(&c.store, source) == .Intersection {
-		if inter := ct.store_intersection(&c.store, source); inter != nil && len(inter.types) > 0 {
+	if ct.store_kind(&c.store, src) == .Intersection {
+		if inter := ct.store_intersection(&c.store, src); inter != nil && len(inter.types) > 0 {
 			m_stack: [8]ct.Type_Id = ---
 			m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
 			if len(m_copy) == len(inter.types) {
@@ -3454,7 +3935,7 @@ _reverse_infer_homomorphic_mapped :: proc(
 	}
 
 	// Array source: reverse-infer element type.
-	if s_el, s_ro, s_is_arr := get_array_element_type(c, source); s_is_arr {
+	if s_el, s_ro, s_is_arr := get_array_element_type(c, src); s_is_arr {
 		rev_el, ok := _reverse_infer_single_prop(c, s_el, tmpl, placeholder, is_const_tp)
 		if !ok {
 			return ct.TYPE_NONE, false
@@ -3464,8 +3945,8 @@ _reverse_infer_homomorphic_mapped :: proc(
 	}
 
 	// Tuple source: reverse-infer each element type.
-	if ct.store_kind(&c.store, source) == .Tuple {
-		st := ct.store_tuple(&c.store, source)
+	if ct.store_kind(&c.store, src) == .Tuple {
+		st := ct.store_tuple(&c.store, src)
 		if st == nil {
 			return ct.TYPE_NONE, false
 		}
@@ -3508,11 +3989,11 @@ _reverse_infer_homomorphic_mapped :: proc(
 	}
 
 	// Object source: reverse-infer each property & string index signature.
-	if ct.store_kind(&c.store, source) != .Object {
+	if ct.store_kind(&c.store, src) != .Object {
 		return ct.TYPE_NONE, false
 	}
-	ensure_object_members_resolved(c, source)
-	sobj := ct.store_object(&c.store, source)
+	ensure_object_members_resolved(c, src)
+	sobj := ct.store_object(&c.store, src)
 	s_props := ct.object_props(&c.store, sobj)
 	s_idxs := ct.object_index_infos(&c.store, sobj)
 	if sobj == nil || (len(s_props) == 0 && len(s_idxs) == 0) {
@@ -4439,59 +4920,23 @@ _infer_to_object :: proc(
 			}
 
 			if same_decl && len(s_raw_args) == t_type_args_len {
-				n := len(s_raw_args)
-				s_stack: [8]ct.Type_Id = ---
-				t_stack: [8]ct.Type_Id = ---
-				s_args, s_heap := _stack_or_heap_copy(s_raw_args, s_stack[:], c.heap_alloc)
-				t_args, t_heap := _stack_or_heap_copy(t_type_args, t_stack[:], c.heap_alloc)
-				if len(s_args) == n && len(t_args) == n {
-					needed_mask: u64 = 0
-					for i in 0 ..< n {
-						if could_contain_type_variables(c, t_args[i]) {
-							if i < 64 {
-								needed_mask |= (u64(1) << uint(i))
-							} else {
-								needed_mask = ~u64(0)
-							}
-						}
-					}
-					if needed_mask != 0 {
-						variances := get_type_param_variances(c, t_sym, needed_mask)
-						for i in 0 ..< n {
-							if i < 64 && (needed_mask & (u64(1) << uint(i))) == 0 {
-								continue
-							}
-							save_c := state.contravariant
-							save_b := state.bivariant
-							if i < len(variances) {
-								vf := variances[i]
-								if (.Unmeasurable not_in vf) && (.Unreliable not_in vf) {
-									base_v := vf & VARIANCE_MASK_BASE
-									if base_v == {.Contravariant} {
-										state.contravariant = !state.contravariant
-									} else if base_v == {} {
-										state.bivariant = true
-									}
-								}
-							}
-							_infer_from_types(c, state, s_args[i], t_args[i])
-							state.contravariant = save_c
-							state.bivariant = save_b
-						}
-					}
-				}
-				if s_heap {
-					delete(s_args, c.heap_alloc)
-				}
-				if t_heap {
-					delete(t_args, c.heap_alloc)
-				}
+				_infer_matching_nominal_type_args(c, state, s_raw_args, t_type_args, t_sym)
 				return
 			}
 
 			// Walk `source`'s `extends`/`implements` chain to find `target` (`Sub<A> -> Super<T>`).
 			if !same_decl {
 				if inst_b := _find_instantiated_base_or_implements(c, source, t_target, t_can, t_type_args_len); inst_b != ct.TYPE_NONE {
+					if ib_obj := ct.store_object(&c.store, inst_b); ib_obj != nil {
+						ib_args := ct.object_type_args(&c.store, ib_obj)
+						if len(ib_args) == 0 && ib_obj.target == ct.TYPE_NONE {
+							ib_args = ct.object_type_params(&c.store, ib_obj)
+						}
+						if len(ib_args) == t_type_args_len {
+							_infer_matching_nominal_type_args(c, state, ib_args, t_type_args, t_sym)
+							return
+						}
+					}
 					_infer_from_types(c, state, inst_b, target)
 					return
 				}
@@ -4501,6 +4946,16 @@ _infer_to_object :: proc(
 				if len(s_raw_args) > 0 {
 					if inst_t_base := _find_instantiated_base_or_implements(c, target, s_target, s_can, len(s_raw_args)); inst_t_base != ct.TYPE_NONE &&
 						could_contain_type_variables(c, inst_t_base) {
+						if it_obj := ct.store_object(&c.store, inst_t_base); it_obj != nil {
+							it_args := ct.object_type_args(&c.store, it_obj)
+							if len(it_args) == 0 && it_obj.target == ct.TYPE_NONE {
+								it_args = ct.object_type_params(&c.store, it_obj)
+							}
+							if len(it_args) == len(s_raw_args) {
+								_infer_matching_nominal_type_args(c, state, s_raw_args, it_args, s_sym)
+								return
+							}
+						}
 						_infer_from_types(c, state, source, inst_t_base)
 						return
 					}
@@ -4677,7 +5132,8 @@ _infer_to_object :: proc(
 		}
 	}
 
-	// 5. Index signatures (`{ [k: string]: T }` against `{ a: number; b: string }` or `{ [k: string]: S }`).
+	// 5. Index signatures (`{ [k: string]: T }` against `{ a: number; b: string }`,
+	//    `Partial<Record<K, V>>`, lazy `.Mapped`, or `{ [k: string]: S }`).
 	t_idx_n := len(ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner)))
 	for i in 0 ..< t_idx_n {
 		t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner))[i]
@@ -4692,29 +5148,164 @@ _infer_to_object :: proc(
 		}
 		if s_val, has_idx := get_index_value_of_type(c, source, t_idx.key_type); has_idx {
 			_infer_from_types(c, state, s_val, t_idx.value_type)
-		} else if source_kind == .Object && t_idx.key_type == ct.TYPE_STRING {
-			s_prop_n := len(ct.object_props(&c.store, ct.store_object(&c.store, s_owner)))
-			if s_prop_n > 0 {
-				vals, v_err := make([]ct.Type_Id, s_prop_n, c.heap_alloc)
-				if v_err == nil {
-					for pi in 0 ..< s_prop_n {
-						sp_shape := ct.object_props(&c.store, ct.store_object(&c.store, s_owner))[pi]
-						if s_lazy {
-							if inst_sp, ok := get_instantiated_property_of_ref(c, source, sp_shape.name); ok {
-								vals[pi] = inst_sp.type_id
-							} else {
-								vals[pi] = sp_shape.type_id
-							}
-						} else {
-							vals[pi] = sp_shape.type_id
-						}
-					}
-					u, _ := ct.make_union(&c.store, vals)
-					delete(vals, c.heap_alloc)
-					_infer_from_types(c, state, u, t_idx.value_type)
+		} else if t_idx.key_type == ct.TYPE_STRING {
+			_infer_object_or_mapped_props_to_string_index(c, state, source, s_owner, s_lazy, t_idx.value_type)
+		}
+	}
+}
+
+@(private = "file")
+_infer_matching_nominal_type_args :: proc(
+	c: ^Checker,
+	state: ^Inference_State,
+	s_raw_args, t_raw_args: []ct.Type_Id,
+	t_sym: binder.Symbol_Id,
+) {
+	n := len(s_raw_args)
+	if n == 0 || n != len(t_raw_args) {
+		return
+	}
+	s_stack: [8]ct.Type_Id = ---
+	t_stack: [8]ct.Type_Id = ---
+	s_args, s_heap := _stack_or_heap_copy(s_raw_args, s_stack[:], c.heap_alloc)
+	t_args, t_heap := _stack_or_heap_copy(t_raw_args, t_stack[:], c.heap_alloc)
+	defer {
+		if s_heap {
+			delete(s_args, c.heap_alloc)
+		}
+		if t_heap {
+			delete(t_args, c.heap_alloc)
+		}
+	}
+	if len(s_args) != n || len(t_args) != n {
+		return
+	}
+	needed_mask: u64 = 0
+	for i in 0 ..< n {
+		if could_contain_type_variables(c, t_args[i]) {
+			if i < 64 {
+				needed_mask |= (u64(1) << uint(i))
+			} else {
+				needed_mask = ~u64(0)
+			}
+		}
+	}
+	if needed_mask == 0 {
+		return
+	}
+	variances := get_type_param_variances(c, t_sym, needed_mask)
+	for i in 0 ..< n {
+		if i < 64 && (needed_mask & (u64(1) << uint(i))) == 0 {
+			continue
+		}
+		save_c := state.contravariant
+		save_b := state.bivariant
+		if i < len(variances) {
+			vf := variances[i]
+			if (.Unmeasurable not_in vf) && (.Unreliable not_in vf) {
+				base_v := vf & VARIANCE_MASK_BASE
+				if base_v == {.Contravariant} {
+					state.contravariant = !state.contravariant
+				} else if base_v == {} {
+					state.bivariant = true
 				}
 			}
 		}
+		_infer_from_types(c, state, s_args[i], t_args[i])
+		state.contravariant = save_c
+		state.bivariant = save_b
+	}
+}
+
+@(private = "file")
+_infer_object_or_mapped_props_to_string_index :: proc(
+	c: ^Checker,
+	state: ^Inference_State,
+	source, s_owner_in: ct.Type_Id,
+	s_lazy_in: bool,
+	target_val: ct.Type_Id,
+) {
+	src := source
+	s_owner := s_owner_in
+	s_lazy := s_lazy_in
+	sk := ct.store_kind(&c.store, src)
+
+	if sk == .Mapped {
+		resolved := resolve_mapped_type(c, src)
+		if resolved != src && resolved != ct.TYPE_NONE && resolved != ct.TYPE_ERROR {
+			if s_val, has_idx := get_index_value_of_type(c, resolved, ct.TYPE_STRING); has_idx {
+				_infer_from_types(c, state, s_val, target_val)
+				return
+			}
+			src = resolved
+			sk = ct.store_kind(&c.store, src)
+			if sk == .Object {
+				s_owner, s_lazy = _obj_shape_owner(c, src)
+			}
+		} else {
+			// Deferred generic mapped type (e.g. `Partial<Record<K, V>>` or `Record<string, V>`):
+			// infer from the mapped type's instantiated template type!
+			if smd := _ensure_mapped_template_populated(c, src); smd != nil && smd.template_type != ct.TYPE_NONE {
+				tmpl := instantiate_type(c, smd.template_type, smd.mapper) if smd.mapper != ct.MAPPER_ID_NONE else smd.template_type
+				if smd.optional_mod == .Add && !c.opts.exact_optional_property_types {
+					tmpl = _strip_undefined_for_infer(c, tmpl)
+				}
+				_infer_from_types(c, state, tmpl, target_val)
+			}
+			return
+		}
+	}
+
+	if sk != .Object {
+		return
+	}
+	sobj := ct.store_object(&c.store, s_owner)
+	if sobj == nil {
+		return
+	}
+	s_prop_n := len(ct.object_props(&c.store, sobj))
+	s_idx_n := len(ct.object_index_infos(&c.store, sobj))
+	if s_prop_n == 0 && s_idx_n == 0 {
+		return
+	}
+	vals, v_err := make([dynamic]ct.Type_Id, 0, s_prop_n + s_idx_n, c.heap_alloc)
+	if v_err != nil {
+		return
+	}
+	defer delete(vals)
+
+	for pi in 0 ..< s_prop_n {
+		sp := ct.object_props(&c.store, ct.store_object(&c.store, s_owner))[pi]
+		if s_lazy {
+			if inst_sp, ok := get_instantiated_property_of_ref(c, src, sp.name); ok {
+				sp = inst_sp
+			}
+		}
+		pt := sp.type_id
+		if (.Optional in sp.flags) && !c.opts.exact_optional_property_types {
+			pt = _strip_undefined_for_infer(c, pt)
+		}
+		_, _ = append(&vals, pt)
+	}
+	s_ref_mapper := ct.MAPPER_ID_NONE
+	for ii in 0 ..< s_idx_n {
+		idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, s_owner))[ii]
+		if s_lazy {
+			if s_ref_mapper == ct.MAPPER_ID_NONE {
+				s_ref_mapper = _build_base_ref_mapper(c, src, s_owner)
+			}
+			if s_ref_mapper != ct.MAPPER_ID_NONE {
+				idx.key_type = instantiate_type(c, idx.key_type, s_ref_mapper)
+				idx.value_type = instantiate_type(c, idx.value_type, s_ref_mapper)
+			}
+		}
+		if idx.key_type == ct.TYPE_STRING || idx.key_type == ct.TYPE_NUMBER {
+			_, _ = append(&vals, idx.value_type)
+		}
+	}
+	if len(vals) > 0 {
+		u, _ := ct.make_union(&c.store, vals[:])
+		_infer_from_types(c, state, u, target_val)
 	}
 }
 
@@ -4909,7 +5500,7 @@ _infer_from_signature :: proc(
 					break
 				}
 			}
-			if !t_params_have_unfixed {
+			if !t_params_have_unfixed && _sig_has_concrete_non_any_param(c, &t) {
 				if inst_s_id, ok := instantiate_generic_sig_for_target(c, s_sig_id, &t, false, false); ok {
 					if inst_s := ct.store_signature(&c.store, inst_s_id); inst_s != nil {
 						s = inst_s^
@@ -5008,12 +5599,55 @@ _infer_from_signature :: proc(
 	state.contravariant = save_c
 	state.bivariant = save_b
 
-	// Type predicate & return type are covariant!
+	// Type predicate & return type are covariant (matching tsgo `applyToReturnTypes`)!
 	if t.predicate.kind != .None && s.predicate.kind != .None &&
+		s.predicate.kind == t.predicate.kind &&
 		t.predicate.type_id != ct.TYPE_NONE && s.predicate.type_id != ct.TYPE_NONE {
 		_infer_from_types(c, state, s.predicate.type_id, t.predicate.type_id)
+		return
 	}
 	_infer_from_types(c, state, s.return_type, t.return_type)
+}
+
+@(private = "file", require_results)
+_sig_has_concrete_non_any_param :: proc(c: ^Checker, sig: ^ct.Signature) -> bool {
+	if sig == nil {
+		return false
+	}
+	if sig.this_param != ct.TYPE_NONE && sig.this_param != ct.TYPE_ANY && sig.this_param != ct.TYPE_NEVER {
+		return true
+	}
+	for p in sig.params {
+		pt := p.type_id
+		if p.is_rest {
+			if el, _, is_arr := get_array_element_type(c, pt); is_arr {
+				pt = el
+			}
+		}
+		if pt != ct.TYPE_NONE && pt != ct.TYPE_ANY && pt != ct.TYPE_NEVER {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_tuple_constraint :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	k := ct.store_kind(&c.store, id)
+	if k == .Tuple {
+		return true
+	}
+	if k == .Union {
+		if u := ct.store_union(&c.store, id); u != nil && len(u.types) > 0 {
+			for m in u.types {
+				if ct.store_kind(&c.store, m) != .Tuple {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // =============================================================================
@@ -5427,19 +6061,59 @@ _type_param_prefers_literal :: proc(c: ^Checker, tp_id: ct.Type_Id) -> bool {
 }
 
 @(private = "file", require_results)
-_constraint_prefers_lit :: proc(c: ^Checker, con: ct.Type_Id) -> bool {
+_constraint_prefers_lit :: proc(c: ^Checker, con: ct.Type_Id, depth: int = 0) -> bool {
+	if con == ct.TYPE_NONE || depth >= 4 {
+		return false
+	}
 	f := ct.store_flags(&c.store, con)
-	if (f & (ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_BIGINT_LIKE |
-		ct.TYPE_FLAGS_BOOLEAN_LIKE | ct.TYPE_FLAGS_ES_SYMBOL_LIKE | ct.TYPE_FLAGS_UNIT)) != {} {
+	lit_mask := ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_BIGINT_LIKE |
+		ct.TYPE_FLAGS_BOOLEAN_LIKE | ct.TYPE_FLAGS_ES_SYMBOL_LIKE | ct.TYPE_FLAGS_LITERAL |
+		ct.Type_Flags{.Enum_Literal, .Unique_ES_Symbol}
+	if (f & lit_mask) != {} {
 		return true
 	}
-	if ct.store_kind(&c.store, con) == .Index {
+	#partial switch ct.store_kind(&c.store, con) {
+	case .Index:
 		return true
-	}
-	if ct.store_kind(&c.store, con) == .Union {
+	case .Union:
 		if u := ct.store_union(&c.store, con); u != nil {
 			for m in u.types {
-				if _constraint_prefers_lit(c, m) {
+				if _constraint_prefers_lit(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, con); inter != nil {
+			for m in inter.types {
+				if _constraint_prefers_lit(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Conditional:
+		if t_br := get_conditional_true_type(c, con); t_br != ct.TYPE_NONE && t_br != con {
+			if _constraint_prefers_lit(c, t_br, depth + 1) {
+				return true
+			}
+		}
+		if f_br := get_conditional_false_type(c, con); f_br != ct.TYPE_NONE && f_br != con {
+			if _constraint_prefers_lit(c, f_br, depth + 1) {
+				return true
+			}
+		}
+	case .Indexed_Access, .Type_Parameter, .Substitution:
+		if base := get_base_constraint_type(c, con); base != ct.TYPE_NONE && base != con {
+			return _constraint_prefers_lit(c, base, depth + 1)
+		}
+	case .Object:
+		if elem, _, is_arr := get_array_element_type(c, con); is_arr {
+			return _constraint_prefers_lit(c, elem, depth + 1)
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, con); tup != nil {
+			for el in tup.elem_types {
+				if _constraint_prefers_lit(c, el, depth + 1) {
 					return true
 				}
 			}
@@ -5548,6 +6222,20 @@ _type_mentions_target_tp :: proc(c: ^Checker, id, target_tp: ct.Type_Id, depth: 
 					return true
 				}
 			}
+			if h := ct.store_header(&c.store, id); h != nil && (.Reference not_in h.object_flags) {
+				for sid in ct.object_call_sigs(&c.store, obj) {
+					if sig := ct.store_signature(&c.store, sid); sig != nil {
+						if _type_mentions_target_tp(c, sig.return_type, target_tp, depth + 1) {
+							return true
+						}
+						for prm in sig.params {
+							if _type_mentions_target_tp(c, prm.type_id, target_tp, depth + 1) {
+								return true
+							}
+						}
+					}
+				}
+			}
 		}
 	case .Substitution:
 		if sub := ct.store_substitution(&c.store, id); sub != nil {
@@ -5564,7 +6252,8 @@ _return_context_has_literal_or_tuple :: proc(c: ^Checker, id: ct.Type_Id, depth:
 		return false
 	}
 	f := ct.store_flags(&c.store, id)
-	if (f & (ct.TYPE_FLAGS_LITERAL | ct.Type_Flags{.Unique_ES_Symbol, .Template_Literal, .String_Mapping})) != {} {
+	if (.Enum_Literal not_in f) &&
+		(f & (ct.TYPE_FLAGS_LITERAL | ct.Type_Flags{.Unique_ES_Symbol, .Template_Literal, .String_Mapping})) != {} {
 		return true
 	}
 	#partial switch ct.store_kind(&c.store, id) {
@@ -5619,6 +6308,17 @@ _return_context_has_literal_or_tuple :: proc(c: ^Checker, id: ct.Type_Id, depth:
 	case .Object:
 		if elem, _, is_arr := get_array_element_type(c, id); is_arr {
 			return _return_context_has_literal_or_tuple(c, elem, depth + 1)
+		}
+		if h := ct.store_header(&c.store, id); h != nil && (.Reference in h.object_flags) {
+			if obj_r := ct.store_object(&c.store, id); obj_r != nil {
+				ta_n := len(ct.object_type_args(&c.store, obj_r))
+				for i in 0 ..< ta_n {
+					ta := ct.object_type_args(&c.store, ct.store_object(&c.store, id))[i]
+					if _return_context_has_literal_or_tuple(c, ta, depth + 1) {
+						return true
+					}
+				}
+			}
 		}
 		ensure_object_members_resolved(c, id)
 		obj := ct.store_object(&c.store, id)
@@ -5747,7 +6447,30 @@ _callable_has_literal_preferring_return :: proc(c: ^Checker, pt: ct.Type_Id, tpa
 //   - If `pt` is or directly wraps a literal-preferring type parameter (or Template_Literal),
 //     or is a callable whose return type prefers literals, pass `pt`!
 @(private = "file", require_results)
-_pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -> ct.Type_Id {
+_extract_lit_array_constituent :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if id == ct.TYPE_NONE || depth >= 4 {
+		return ct.TYPE_NONE
+	}
+	if elem, _, is_arr := get_array_element_type(c, id); is_arr {
+		if _constraint_prefers_lit(c, elem, 0) {
+			return id
+		}
+		return ct.TYPE_NONE
+	}
+	if ct.store_kind(&c.store, id) == .Union {
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if arr := _extract_lit_array_constituent(c, m, depth + 1); arr != ct.TYPE_NONE {
+					return arr
+				}
+			}
+		}
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id, arg_expr: ast.Expr = nil) -> ct.Type_Id {
 	if pt == ct.TYPE_NONE {
 		return ct.TYPE_NONE
 	}
@@ -5762,12 +6485,27 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -
 		return pt
 	}
 	if k == .Type_Parameter {
-		if con := get_type_param_constraint(c, pt); con != ct.TYPE_NONE && _type_has_tuple_constituent(c, con) {
-			return con
+		if con := get_type_param_constraint(c, pt); con != ct.TYPE_NONE {
+			if _type_has_tuple_constituent(c, con) {
+				return con
+			}
+			// For an array literal passed to `TE extends TableExpression | readonly TableExpression[]`,
+			// return the array constituent directly so `check_array_expr` extracts the array element
+			// contextual type (rather than stopping on string literal `[number]: string`) and preserves
+			// string/template/object literals inside the array!
+			if arg_expr != nil {
+				if _, is_arr_lit := ast.expr_without_parens(arg_expr).(^ast.Array_Expr); is_arr_lit {
+					if arr_con := _extract_lit_array_constituent(c, con); arr_con != ct.TYPE_NONE {
+						return arr_con
+					}
+				}
+			}
 		}
 	}
+	has_lit_tp := false
 	for tp in tparams {
 		if _type_param_prefers_literal(c, tp) {
+			has_lit_tp = true
 			if pt == tp {
 				return pt
 			}
@@ -5775,6 +6513,9 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -
 				return pt
 			}
 		}
+	}
+	if has_lit_tp && _type_contains_lit_preferring_tparam(c, pt, tparams, 0) {
+		return pt
 	}
 	if k == .Object && _callable_has_literal_preferring_return(c, pt, tparams) {
 		return pt
@@ -5817,6 +6558,77 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -
 		}
 	}
 	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_type_contains_lit_preferring_tparam :: proc(
+	c: ^Checker,
+	id: ct.Type_Id,
+	tparams: []ct.Type_Id,
+	depth: int,
+) -> bool {
+	if depth >= 4 || id < ct.TYPE_FIRST_DYNAMIC || _is_no_infer_type(c, id) {
+		return false
+	}
+	for tp in tparams {
+		if id == tp {
+			return _type_param_prefers_literal(c, tp)
+		}
+	}
+	if !could_contain_type_variables(c, id) {
+		return false
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Union:
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if _type_contains_lit_preferring_tparam(c, m, tparams, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, id); inter != nil {
+			for m in inter.types {
+				if _type_contains_lit_preferring_tparam(c, m, tparams, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, id); tup != nil {
+			for el in tup.elem_types {
+				if _type_contains_lit_preferring_tparam(c, el, tparams, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Object:
+		if elem, _, is_arr := get_array_element_type(c, id); is_arr {
+			return _type_contains_lit_preferring_tparam(c, elem, tparams, depth + 1)
+		}
+		if obj := ct.store_object(&c.store, id); obj != nil {
+			for a in ct.object_type_args(&c.store, obj) {
+				if _type_contains_lit_preferring_tparam(c, a, tparams, depth + 1) {
+					return true
+				}
+			}
+			if .Reference not_in h.object_flags {
+				props := ct.object_props(&c.store, obj)
+				limit := min(len(props), 32)
+				for i in 0 ..< limit {
+					if _type_contains_lit_preferring_tparam(c, props[i].type_id, tparams, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 @(private = "package", require_results)
@@ -6475,10 +7287,17 @@ _erase_sig_to_base_constraints :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig
 	if len(reps) != len(tps) {
 		return sig_id
 	}
-	default_erased := ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
 	for tp, i in tps {
 		con := get_type_param_constraint(c, tp)
-		reps[i] = con if (con != ct.TYPE_NONE && con != tp) else default_erased
+		if con != ct.TYPE_NONE && con != tp {
+			if i > 0 {
+				pm, _ := ct.make_array_mapper(&c.store, tps[:i], reps[:i])
+				con = instantiate_type(c, con, pm)
+			}
+			reps[i] = con
+		} else {
+			reps[i] = ct.TYPE_UNKNOWN
+		}
 	}
 	mapper, m_err := ct.make_array_mapper(&c.store, tps, reps)
 	if m_err != nil || mapper == ct.MAPPER_ID_NONE {
@@ -6512,7 +7331,6 @@ _erase_sig_local_tparams :: proc(c: ^Checker, sig_id: ct.Sig_Id, infos: []Infere
 			delete(reps, c.heap_alloc)
 		}
 	}
-	default_erased := ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
 	n := 0
 	for tp in tps {
 		if _find_inference_info(infos, tp) != nil {
@@ -6520,7 +7338,7 @@ _erase_sig_local_tparams :: proc(c: ^Checker, sig_id: ct.Sig_Id, infos: []Infere
 		}
 		if n < len(locals) {
 			locals[n] = tp
-			reps[n] = default_erased
+			reps[n] = ct.TYPE_UNKNOWN
 			n += 1
 		}
 	}
@@ -6628,9 +7446,31 @@ _type_mentions_any_info :: proc(
 						return true
 					}
 				}
+				for ii in ct.object_index_infos(&c.store, obj) {
+					if _type_mentions_any_info(c, ii.key_type, infos, depth + 1, v) ||
+						_type_mentions_any_info(c, ii.value_type, infos, depth + 1, v) {
+						return true
+					}
+				}
 				for sid in ct.object_call_sigs(&c.store, obj) {
 					if sig := ct.store_signature(&c.store, sid); sig != nil {
-						if _type_mentions_any_info(c, sig.return_type, infos, depth + 1, v) {
+						if _type_mentions_any_info(c, sig.return_type, infos, depth + 1, v) ||
+							_type_mentions_any_info(c, sig.this_param, infos, depth + 1, v) ||
+							_type_mentions_any_info(c, sig.predicate.type_id, infos, depth + 1, v) {
+							return true
+						}
+						for prm in sig.params {
+							if _type_mentions_any_info(c, prm.type_id, infos, depth + 1, v) {
+								return true
+							}
+						}
+					}
+				}
+				for sid in ct.object_construct_sigs(&c.store, obj) {
+					if sig := ct.store_signature(&c.store, sid); sig != nil {
+						if _type_mentions_any_info(c, sig.return_type, infos, depth + 1, v) ||
+							_type_mentions_any_info(c, sig.this_param, infos, depth + 1, v) ||
+							_type_mentions_any_info(c, sig.predicate.type_id, infos, depth + 1, v) {
 							return true
 						}
 						for prm in sig.params {
