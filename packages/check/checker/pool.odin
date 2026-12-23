@@ -537,6 +537,9 @@ _is_meta_checkable :: #force_inline proc "contextless" (prog: ^program.Program, 
 	if prog.options.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
 		return false
 	}
+	if _is_unchecked_js_file(prog, meta) {
+		return false
+	}
 	return true
 }
 

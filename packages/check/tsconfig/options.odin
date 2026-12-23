@@ -103,6 +103,7 @@ Option_Flag :: enum u8 {
 	Jsx_Factory                           = 39,
 	Jsx_Fragment_Factory                  = 40,
 	Allow_Js                              = 41,
+	Check_Js                              = 42,
 }
 
 Option_Presence :: bit_set[Option_Flag; u64]
@@ -143,6 +144,7 @@ Compiler_Options :: struct {
 	resolve_json_module:                     bool,
 	allow_importing_ts_extensions:           bool,
 	allow_js:                                bool,
+	check_js:                                bool,
 
 	// Enum options.
 	module_detection:                        Module_Detection,
@@ -278,6 +280,9 @@ finalize_compiler_options :: proc "contextless" (opts: ^Compiler_Options) {
 	if .Isolated_Modules not_in opts.present && opts.verbatim_module_syntax {
 		opts.isolated_modules = true
 	}
+	if .Allow_Js not_in opts.present && opts.check_js {
+		opts.allow_js = true
+	}
 }
 
 // Merge `child` onto `base`, overwriting every option present in `child.present`.
@@ -366,6 +371,9 @@ merge_compiler_options :: proc "contextless" (dst: ^Compiler_Options, child: ^Co
 	}
 	if .Allow_Js in p {
 		dst.allow_js = child.allow_js
+	}
+	if .Check_Js in p {
+		dst.check_js = child.check_js
 	}
 	if .Module_Detection in p {
 		dst.module_detection = child.module_detection

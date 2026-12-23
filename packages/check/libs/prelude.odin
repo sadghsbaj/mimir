@@ -374,6 +374,13 @@ interface IterableIterator<T> extends Iterator<T> {
 	[Symbol.iterator](): IterableIterator<T>;
 }
 
+interface Generator<T = unknown, TReturn = any, TNext = any> extends Iterator<T, TReturn, TNext> {
+	next(...[value]: [] | [TNext]): IteratorResult<T, TReturn>;
+	return(value: TReturn): IteratorResult<T, TReturn>;
+	throw(e: any): IteratorResult<T, TReturn>;
+	[Symbol.iterator](): Generator<T, TReturn, TNext>;
+}
+
 interface AsyncIterator<T, TReturn = any, TNext = any> {
 	next(...args: [] | [TNext]): Promise<IteratorResult<T, TReturn>>;
 	return?(value?: TReturn | PromiseLike<TReturn>): Promise<IteratorResult<T, TReturn>>;
@@ -386,6 +393,21 @@ interface AsyncIterable<T> {
 
 interface AsyncIterableIterator<T> extends AsyncIterator<T> {
 	[Symbol.asyncIterator](): AsyncIterableIterator<T>;
+}
+
+interface AsyncGenerator<T = unknown, TReturn = any, TNext = any> extends AsyncIterator<T, TReturn, TNext> {
+	next(...[value]: [] | [TNext]): Promise<IteratorResult<T, TReturn>>;
+	return(value: TReturn | PromiseLike<TReturn>): Promise<IteratorResult<T, TReturn>>;
+	throw(e: any): Promise<IteratorResult<T, TReturn>>;
+	[Symbol.asyncIterator](): AsyncGenerator<T, TReturn, TNext>;
+}
+
+interface Disposable {
+	[Symbol.dispose](): void;
+}
+
+interface AsyncDisposable {
+	[Symbol.asyncDispose](): PromiseLike<void>;
 }
 
 interface ConcatArray<T> {

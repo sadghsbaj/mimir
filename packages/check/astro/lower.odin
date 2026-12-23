@@ -2192,11 +2192,11 @@ _emit_deferred_script_namespace :: proc(e: ^_Emitter, ds: _Deferred_Script) {
 	if ds.sb == nil || ds.plan == nil || e.oom_hit {
 		return
 	}
+	ig := _begin_ignore(e)
 	_emit_str(e, "namespace __mimir_sc")
 	_emit_u32(e, ds.ns_id)
 	_emit_str(e, " {\n")
 
-	ig := _begin_ignore(e)
 	for al in ds.plan.aliases {
 		if al.is_type {
 			_emit_str(e, "import type ")

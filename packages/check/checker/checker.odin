@@ -221,6 +221,7 @@ Checker :: struct {
 	cur_class_sym:           binder.Symbol_Id,
 	in_constructor_of_class: binder.Symbol_Id,
 	cur_this_type:           ct.Type_Id,
+	in_non_arrow_fn:         bool,
 	in_async:             bool,
 	in_generator:         bool,
 	in_const_context:     bool,
@@ -450,6 +451,7 @@ check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
 	save_inf := c.cur_inferred_returns
 	save_cls := c.cur_class_sym
 	save_this := c.cur_this_type
+	save_non_arrow := c.in_non_arrow_fn
 	save_async := c.in_async
 	save_gen := c.in_generator
 	save_const := c.in_const_context
@@ -460,6 +462,7 @@ check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
 	c.cur_inferred_returns = nil
 	c.cur_class_sym = binder.SYMBOL_ID_NONE
 	c.cur_this_type = ct.TYPE_NONE
+	c.in_non_arrow_fn = false
 	c.in_async = false
 	c.in_generator = false
 	c.in_const_context = false
@@ -471,6 +474,7 @@ check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
 		c.cur_inferred_returns = save_inf
 		c.cur_class_sym = save_cls
 		c.cur_this_type = save_this
+		c.in_non_arrow_fn = save_non_arrow
 		c.in_async = save_async
 		c.in_generator = save_gen
 		c.in_const_context = save_const
@@ -514,6 +518,9 @@ check_program :: proc(
 			continue
 		}
 		if prog.options.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
+			continue
+		}
+		if _is_unchecked_js_file(prog, meta) {
 			continue
 		}
 		if meta.prog == nil {
@@ -574,6 +581,9 @@ check_memory_files :: proc(
 			continue
 		}
 		if prog.options.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
+			continue
+		}
+		if _is_unchecked_js_file(prog, meta) {
 			continue
 		}
 		if meta.prog == nil {
@@ -811,8 +821,53 @@ source_id_for_file :: #force_inline proc "contextless" (c: ^Checker, file_id: bi
 	return f.sf.id
 }
 
+@(private = "file", require_results)
+_has_suffix_bytes :: #force_inline proc "contextless" (s: string, suffix: string) -> bool {
+	return len(s) >= len(suffix) && s[len(s) - len(suffix):] == suffix
+}
+
+@(private = "package", require_results)
+_is_plain_js_path :: proc "contextless" (path: string) -> bool {
+	return _has_suffix_bytes(path, ".js") ||
+		_has_suffix_bytes(path, ".jsx") ||
+		_has_suffix_bytes(path, ".mjs") ||
+		_has_suffix_bytes(path, ".cjs")
+}
+
+@(private = "package", require_results)
+_has_ts_check_directive :: proc "contextless" (src: string) -> bool {
+	needle :: "@ts-check"
+	limit := min(len(src), 512)
+	if limit < len(needle) {
+		return false
+	}
+	for i := 0; i <= limit - len(needle); i += 1 {
+		if src[i] == '@' && src[i:i + len(needle)] == needle {
+			return true
+		}
+	}
+	return false
+}
+
+// Return true iff `meta` is a plain JS/JSX file that should NOT be typechecked
+// (i.e. `allowJs` without `checkJs` and without `// @ts-check`).
+@(private = "package", require_results)
+_is_unchecked_js_file :: proc "contextless" (prog: ^program.Program, meta: program.Program_File_Meta) -> bool {
+	if prog == nil || meta.user_data_host != .None || !_is_plain_js_path(meta.path) {
+		return false
+	}
+	if prog.options.check_js {
+		return false
+	}
+	if meta.sf != nil && _has_ts_check_directive(meta.sf.text) {
+		return false
+	}
+	return true
+}
+
 // Return true iff diagnostics emitted for `file_id` should be suppressed
-// (all standard lib files, plus declaration files / external libs under `skipLibCheck`).
+// (all standard lib files, plus declaration files / external libs under `skipLibCheck`,
+// and plain JS files when `checkJs` is disabled).
 @(private = "package", require_results)
 _should_suppress_diags_for_file :: proc "contextless" (c: ^Checker, file_id: binder.File_Id) -> bool {
 	if c == nil || c.prog == nil || file_id == binder.FILE_ID_NONE {
@@ -824,6 +879,9 @@ _should_suppress_diags_for_file :: proc "contextless" (c: ^Checker, file_id: bin
 			return true
 		}
 		if c.opts.skip_lib_check && (meta.is_declaration_file || meta.is_external_lib) {
+			return true
+		}
+		if _is_unchecked_js_file(c.prog, meta) {
 			return true
 		}
 	}
