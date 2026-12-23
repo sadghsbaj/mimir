@@ -133,6 +133,7 @@ Checker :: struct {
 
 	// Flat direct-indexed caches (allocated in c.arena).
 	node_types:         [][]ct.Type_Id, // [file_id][node_id] (lazily allocated per file)
+	file_nocheck_cache: []u8,           // [file_id]: 0 = unknown, 1 = check, 2 = @ts-nocheck
 	symbol_types:       []ct.Type_Id,   // value-side type per Symbol_Id
 	declared_types:     []ct.Type_Id,   // type-side declared type per Symbol_Id
 	resolving_value:    []bool,
@@ -320,6 +321,13 @@ checker_init :: proc(
 			return nt_err
 		}
 		c.node_types = nt
+
+		nc, nc_err := make([]u8, file_count, a_alloc)
+		if nc_err != nil {
+			checker_destroy(c)
+			return nc_err
+		}
+		c.file_nocheck_cache = nc
 	}
 
 	sym_count := max(len(c.pb.symbols), 1)
@@ -443,8 +451,13 @@ check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
 	if f == nil || f.program == nil {
 		return
 	}
+	if _file_has_ts_nocheck(c, file_id) {
+		return
+	}
 
 	_ensure_file_node_cache(c, file_id)
+
+	diag_start := len(c.diags.items) if c.diags != nil else 0
 
 	save_file := c.cur_file
 	save_ret := c.cur_return_type
@@ -485,6 +498,12 @@ check_file :: proc(c: ^Checker, file_id: binder.File_Id) {
 		c.instantiation_count = 0
 		c.complexity_limit_emitted = false
 		check_stmt(c, file_id, stmt)
+	}
+
+	// Post-check per-file `// @ts-ignore` / `// @ts-expect-error` directive pass.
+	// O(1) fast path: SIMD `index_byte('@')` skips 99% of files with ZERO allocations.
+	if c.diags != nil && f.sf != nil && strings.index_byte(f.sf.text, '@') >= 0 && strings.contains(f.sf.text, "@ts-") {
+		_apply_ts_comment_directives(c, file_id, f.sf.text, f.sf.id, f.sf.desc.base_offset, diag_start)
 	}
 }
 
@@ -834,19 +853,495 @@ _is_plain_js_path :: proc "contextless" (path: string) -> bool {
 		_has_suffix_bytes(path, ".cjs")
 }
 
-@(private = "package", require_results)
-_has_ts_check_directive :: proc "contextless" (src: string) -> bool {
-	needle :: "@ts-check"
-	limit := min(len(src), 512)
-	if limit < len(needle) {
-		return false
+@(private = "file")
+_Ts_Check_Pragma :: enum u8 {
+	None     = 0,
+	Check    = 1,
+	No_Check = 2,
+}
+
+@(private = "file", require_results)
+_is_pragma_word_char :: #force_inline proc "contextless" (b: u8) -> bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+// Scan leading trivia at the top of `src` for `// @ts-check` or `// @ts-nocheck` pragmas.
+// Stops immediately at the first non-trivia code token (O(1) on normal files; last pragma wins).
+@(private = "file", require_results)
+_scan_ts_check_pragma :: proc "contextless" (src: string) -> _Ts_Check_Pragma {
+	n := len(src)
+	if n < 10 {
+		return .None
 	}
-	for i := 0; i <= limit - len(needle); i += 1 {
-		if src[i] == '@' && src[i:i + len(needle)] == needle {
-			return true
+	i := 0
+	// Skip UTF-8 BOM.
+	if n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+		i = 3
+	}
+	// Skip optional shebang line.
+	if i + 1 < n && src[i] == '#' && src[i + 1] == '!' {
+		i += 2
+		for i < n && src[i] != '\n' && src[i] != '\r' {
+			i += 1
 		}
 	}
-	return false
+
+	result := _Ts_Check_Pragma.None
+	for i < n {
+		// Skip whitespace & line breaks.
+		for i < n {
+			b := src[i]
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\v' || b == '\f' {
+				i += 1
+			} else {
+				break
+			}
+		}
+		if i + 1 >= n || src[i] != '/' {
+			break
+		}
+		if src[i + 1] == '/' {
+			// Single-line comment `// ...` or `/// ...`.
+			i += 2
+			line_start := i
+			for i < n && src[i] != '\n' && src[i] != '\r' {
+				i += 1
+			}
+			line_end := i
+			p := line_start
+			for p < line_end && src[p] == '/' {
+				p += 1
+			}
+			for p < line_end && (src[p] == ' ' || src[p] == '\t') {
+				p += 1
+			}
+			if p < line_end && src[p] == '@' {
+				rem := src[p + 1:line_end]
+				if len(rem) >= 10 && rem[:10] == "ts-nocheck" && (len(rem) == 10 || !_is_pragma_word_char(rem[10])) {
+					result = .No_Check
+				} else if len(rem) >= 8 && rem[:8] == "ts-check" && (len(rem) == 8 || !_is_pragma_word_char(rem[8])) {
+					result = .Check
+				}
+			}
+			continue
+		}
+		if src[i + 1] == '*' {
+			// Skip leading block comment `/* ... */`.
+			i += 2
+			for i + 1 < n && !(src[i] == '*' && src[i + 1] == '/') {
+				i += 1
+			}
+			if i + 1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+			continue
+		}
+		break
+	}
+	return result
+}
+
+@(private = "package", require_results)
+_has_ts_check_directive :: proc "contextless" (src: string) -> bool {
+	return _scan_ts_check_pragma(src) == .Check
+}
+
+@(private = "package", require_results)
+_has_ts_nocheck_directive :: proc "contextless" (src: string) -> bool {
+	return _scan_ts_check_pragma(src) == .No_Check
+}
+
+@(private = "file")
+_Ts_Directive_Kind :: enum u8 {
+	None         = 0,
+	Ignore       = 1,
+	Expect_Error = 2,
+}
+
+@(private = "file")
+_Ts_Comment_Directive :: struct {
+	line: u32,
+	span: sp.Span,
+	kind: _Ts_Directive_Kind,
+	used: bool,
+}
+
+@(private = "file", require_results)
+_match_ts_comment_directive :: proc "contextless" (
+	src: string,
+	start, end: int,
+	multiline: bool,
+) -> _Ts_Directive_Kind {
+	pos := start
+	if multiline {
+		for pos < end && (src[pos] == ' ' || src[pos] == '\t') {
+			pos += 1
+		}
+		for pos < end && (src[pos] == '/' || src[pos] == '*') {
+			pos += 1
+		}
+	} else {
+		pos += 2
+		for pos < end && src[pos] == '/' {
+			pos += 1
+		}
+	}
+	for pos < end && (src[pos] == ' ' || src[pos] == '\t') {
+		pos += 1
+	}
+	if pos >= end || src[pos] != '@' {
+		return .None
+	}
+	pos += 1
+	rem := src[pos:end]
+	if len(rem) >= 15 && rem[:15] == "ts-expect-error" {
+		return .Expect_Error
+	}
+	if len(rem) >= 9 && rem[:9] == "ts-ignore" {
+		return .Ignore
+	}
+	return .None
+}
+
+@(private = "file", require_results)
+_line_of_local_offset :: proc "contextless" (line_starts: []u32, local_off: u32) -> u32 {
+	lo := u32(0)
+	hi := u32(len(line_starts))
+	for lo + 1 < hi {
+		mid := lo + (hi - lo) / 2
+		if line_starts[mid] <= local_off {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+@(private = "file", require_results)
+_find_directive_on_line :: proc "contextless" (directives: []_Ts_Comment_Directive, line: u32) -> ^_Ts_Comment_Directive {
+	lo := 0
+	hi := len(directives)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if directives[mid].line == line {
+			return &directives[mid]
+		}
+		if directives[mid].line < line {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+_record_ts_directive :: proc(
+	directives: ^[dynamic]_Ts_Comment_Directive,
+	line: u32,
+	base_offset: u32,
+	start, end: int,
+	kind: _Ts_Directive_Kind,
+) {
+	entry := _Ts_Comment_Directive{
+		line = line,
+		span = sp.Span{start = base_offset + u32(start), end = base_offset + u32(end)},
+		kind = kind,
+		used = false,
+	}
+	if len(directives^) > 0 && directives^[len(directives^) - 1].line == line {
+		directives^[len(directives^) - 1] = entry
+		return
+	}
+	_, _ = append(directives, entry)
+}
+
+@(private = "file")
+_apply_ts_comment_directives :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	src: string,
+	src_id: sp.Source_Id,
+	base_offset: u32,
+	diag_start: int,
+) {
+	n := len(src)
+	line_starts, ls_err := make([dynamic]u32, 0, max(16, n / 40), c.heap_alloc)
+	if ls_err != nil {
+		return
+	}
+	defer delete(line_starts)
+
+	line_is_trivia, lt_err := make([dynamic]bool, 0, max(16, n / 40), c.heap_alloc)
+	if lt_err != nil {
+		return
+	}
+	defer delete(line_is_trivia)
+
+	directives, dir_err := make([dynamic]_Ts_Comment_Directive, 0, 8, c.heap_alloc)
+	if dir_err != nil {
+		return
+	}
+	defer delete(directives)
+
+	_, _ = append(&line_starts, u32(0))
+	_, _ = append(&line_is_trivia, true)
+
+	// Single comment- and string-aware scan over `src` collecting line starts,
+	// blank/comment-only line flags, and `@ts-ignore` / `@ts-expect-error` directives.
+	tpl_brace_stack: [dynamic; 16]int
+	in_template := false
+	i := 0
+	for i < n {
+		cur_line := u32(len(line_starts) - 1)
+		b := src[i]
+
+		if in_template {
+			if b == '\\' && i + 1 < n {
+				i += 1
+				if src[i] == '\r' && i + 1 < n && src[i + 1] == '\n' {
+					i += 2
+					_, _ = append(&line_starts, u32(i))
+					_, _ = append(&line_is_trivia, false)
+				} else if src[i] == '\n' || src[i] == '\r' {
+					i += 1
+					_, _ = append(&line_starts, u32(i))
+					_, _ = append(&line_is_trivia, false)
+				} else {
+					i += 1
+				}
+				continue
+			}
+			if b == '`' {
+				in_template = false
+				i += 1
+				continue
+			}
+			if b == '$' && i + 1 < n && src[i + 1] == '{' {
+				in_template = false
+				if len(tpl_brace_stack) < cap(tpl_brace_stack) {
+					append(&tpl_brace_stack, 1)
+				}
+				i += 2
+				continue
+			}
+			if b == '\r' || b == '\n' {
+				if b == '\r' && i + 1 < n && src[i + 1] == '\n' {
+					i += 2
+				} else {
+					i += 1
+				}
+				_, _ = append(&line_starts, u32(i))
+				_, _ = append(&line_is_trivia, false)
+				continue
+			}
+			i += 1
+			continue
+		}
+
+		// Line breaks.
+		if b == '\r' || b == '\n' {
+			if b == '\r' && i + 1 < n && src[i + 1] == '\n' {
+				i += 2
+			} else {
+				i += 1
+			}
+			_, _ = append(&line_starts, u32(i))
+			_, _ = append(&line_is_trivia, true)
+			continue
+		}
+
+		// Horizontal whitespace.
+		if b == ' ' || b == '\t' || b == '\v' || b == '\f' {
+			i += 1
+			continue
+		}
+
+		// Comments (`//` and `/* ... */`).
+		if b == '/' && i + 1 < n {
+			next := src[i + 1]
+			if next == '/' {
+				start := i
+				i += 2
+				for i < n && src[i] != '\n' && src[i] != '\r' {
+					i += 1
+				}
+				if kind := _match_ts_comment_directive(src, start, i, false); kind != .None {
+					_record_ts_directive(&directives, cur_line, base_offset, start, i, kind)
+				}
+				continue
+			}
+			if next == '*' {
+				start := i
+				last_line_start := start
+				i += 2
+				for i < n {
+					if src[i] == '*' && i + 1 < n && src[i + 1] == '/' {
+						i += 2
+						break
+					}
+					if src[i] == '\r' || src[i] == '\n' {
+						if src[i] == '\r' && i + 1 < n && src[i + 1] == '\n' {
+							i += 2
+						} else {
+							i += 1
+						}
+						_, _ = append(&line_starts, u32(i))
+						_, _ = append(&line_is_trivia, true)
+						last_line_start = i
+						continue
+					}
+					i += 1
+				}
+				end_line := u32(len(line_starts) - 1)
+				if kind := _match_ts_comment_directive(src, last_line_start, i, true); kind != .None {
+					_record_ts_directive(&directives, end_line, base_offset, last_line_start, i, kind)
+				}
+				continue
+			}
+		}
+
+		// Single- or double-quoted string literal (terminates at unescaped line break).
+		if b == '\'' || b == '"' {
+			line_is_trivia[cur_line] = false
+			quote := b
+			i += 1
+			for i < n {
+				c_b := src[i]
+				if c_b == '\\' && i + 1 < n {
+					i += 1
+					if src[i] == '\r' && i + 1 < n && src[i + 1] == '\n' {
+						i += 2
+						_, _ = append(&line_starts, u32(i))
+						_, _ = append(&line_is_trivia, false)
+					} else if src[i] == '\n' || src[i] == '\r' {
+						i += 1
+						_, _ = append(&line_starts, u32(i))
+						_, _ = append(&line_is_trivia, false)
+					} else {
+						i += 1
+					}
+					continue
+				}
+				if c_b == quote {
+					i += 1
+					break
+				}
+				if c_b == '\n' || c_b == '\r' {
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+
+		// Template literal start.
+		if b == '`' {
+			line_is_trivia[cur_line] = false
+			in_template = true
+			i += 1
+			continue
+		}
+
+		// Track nested `${ ... }` braces inside template literals.
+		if len(tpl_brace_stack) > 0 {
+			if b == '{' {
+				tpl_brace_stack[len(tpl_brace_stack) - 1] += 1
+			} else if b == '}' {
+				top := tpl_brace_stack[len(tpl_brace_stack) - 1] - 1
+				if top <= 0 {
+					_ = pop(&tpl_brace_stack)
+					in_template = true
+				} else {
+					tpl_brace_stack[len(tpl_brace_stack) - 1] = top
+				}
+			}
+		}
+
+		line_is_trivia[cur_line] = false
+		i += 1
+	}
+
+	if len(directives) == 0 {
+		return
+	}
+
+	// Mark any `@ts-expect-error` satisfied by a read-only parser/binder diagnostic in `c.prog.diags`.
+	if c.prog != nil {
+		for &pd in c.prog.diags.items {
+			if pd.source_id != src_id {
+				continue
+			}
+			local_off := pd.span.start - base_offset if pd.span.start >= base_offset else 0
+			d_line := _line_of_local_offset(line_starts[:], local_off)
+			for line := int(d_line) - 1; line >= 0; line -= 1 {
+				if dir := _find_directive_on_line(directives[:], u32(line)); dir != nil {
+					dir.used = true
+					break
+				}
+				if !line_is_trivia[line] {
+					break
+				}
+			}
+		}
+	}
+
+	// Filter checker diagnostics emitted during this `check_file` call.
+	bag := c.diags
+	write_idx := diag_start
+	for idx := diag_start; idx < len(bag.items); idx += 1 {
+		d := bag.items[idx]
+		if d.source_id != src_id {
+			bag.items[write_idx] = d
+			write_idx += 1
+			continue
+		}
+
+		local_off := d.span.start - base_offset if d.span.start >= base_offset else 0
+		d_line := _line_of_local_offset(line_starts[:], local_off)
+		suppressed := false
+		for line := int(d_line) - 1; line >= 0; line -= 1 {
+			if dir := _find_directive_on_line(directives[:], u32(line)); dir != nil {
+				dir.used = true
+				suppressed = true
+				break
+			}
+			if !line_is_trivia[line] {
+				break
+			}
+		}
+
+		if suppressed {
+			#partial switch d.severity {
+			case .Error:
+				if bag.error_count > 0 {
+					bag.error_count -= 1
+				}
+			case .Warning:
+				if bag.warning_count > 0 {
+					bag.warning_count -= 1
+				}
+			}
+			if bag.owns_cloned_strings {
+				diag.diag_destroy_cloned(&d, bag.allocator)
+			}
+			continue
+		}
+
+		bag.items[write_idx] = d
+		write_idx += 1
+	}
+	resize(&bag.items, write_idx)
+
+	// Emit diagnostic for every unused `@ts-expect-error` directive.
+	for dir in directives {
+		if dir.kind == .Expect_Error && !dir.used {
+			emit_diag(c, file_id, dir.span, diag.DIAG_T_INVALID_ASSERTION, "unused_ts_expect_error", "error", "@ts-expect-error")
+		}
+	}
 }
 
 // Return true iff `meta` is a plain JS/JSX file that should NOT be typechecked
@@ -865,9 +1360,40 @@ _is_unchecked_js_file :: proc "contextless" (prog: ^program.Program, meta: progr
 	return true
 }
 
+@(private = "package", require_results)
+_file_has_ts_nocheck :: proc "contextless" (c: ^Checker, file_id: binder.File_Id) -> bool {
+	if c == nil || file_id == binder.FILE_ID_NONE {
+		return false
+	}
+	if int(file_id) < len(c.file_nocheck_cache) {
+		cached := c.file_nocheck_cache[file_id]
+		if cached != 0 {
+			return cached == 2
+		}
+		is_nocheck := false
+		if c.prog != nil && int(file_id) < len(c.prog.files) {
+			if sf := c.prog.files[file_id].sf; sf != nil {
+				is_nocheck = _has_ts_nocheck_directive(sf.text)
+			}
+		} else if c.pb != nil {
+			if f := binder.get_file(c.pb, file_id); f != nil && f.sf != nil {
+				is_nocheck = _has_ts_nocheck_directive(f.sf.text)
+			}
+		}
+		c.file_nocheck_cache[file_id] = 2 if is_nocheck else 1
+		return is_nocheck
+	}
+	if c.prog != nil && int(file_id) < len(c.prog.files) {
+		if sf := c.prog.files[file_id].sf; sf != nil {
+			return _has_ts_nocheck_directive(sf.text)
+		}
+	}
+	return false
+}
+
 // Return true iff diagnostics emitted for `file_id` should be suppressed
 // (all standard lib files, plus declaration files / external libs under `skipLibCheck`,
-// and plain JS files when `checkJs` is disabled).
+// plain JS files when `checkJs` is disabled, and `// @ts-nocheck` files).
 @(private = "package", require_results)
 _should_suppress_diags_for_file :: proc "contextless" (c: ^Checker, file_id: binder.File_Id) -> bool {
 	if c == nil || c.prog == nil || file_id == binder.FILE_ID_NONE {
@@ -882,6 +1408,9 @@ _should_suppress_diags_for_file :: proc "contextless" (c: ^Checker, file_id: bin
 			return true
 		}
 		if _is_unchecked_js_file(c.prog, meta) {
+			return true
+		}
+		if _file_has_ts_nocheck(c, file_id) {
 			return true
 		}
 	}
