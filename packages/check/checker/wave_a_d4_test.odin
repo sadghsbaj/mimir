@@ -69,7 +69,7 @@ const r4: Promise<string> = h4("async");
 
 // Non-arrow ternary inside parenthesized sequence must still typecheck cleanly.
 declare const cond: boolean;
-const seqVal: string = (r1, cond ? "yes" : "no");
+const seqVal: string = (h1("ok"), cond ? "yes" : "no");
 `,
 		},
 	}
