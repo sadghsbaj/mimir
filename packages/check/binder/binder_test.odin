@@ -1771,6 +1771,128 @@ test_transitive_type_only_export_alias_propagation :: proc(t: ^testing.T) {
 	testing.expect(t, res_ok && resolved_user == model_user, "type-only alias still resolves to target symbol for type positions")
 }
 
+@(test)
+test_physical_star_export_materialization_and_isolation :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	// Multi-hop `export *` chain (leaf -> mid -> core), diamond, ambiguity, shadowing, `export type *`, and cycle.
+	f_leaf := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "schemas.ts", `
+		export interface $ZodStringInternals<T = unknown> { out: T; }
+		export function _coercedString(): string { return ""; }
+		export const shared = 1;
+		export const shadowed = "leaf";
+		export default function hiddenDefault(): void {}
+	`, source.descriptor_ts(.Module))
+
+	f_other := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "other.ts", `
+		export const conflict = "other";
+		export const onlyOther = true;
+	`, source.descriptor_ts(.Module))
+
+	f_other2 := parse_and_add(t, &pb, &pa, sp.Source_Id(3), "other2.ts", `
+		export const conflict = "other2";
+	`, source.descriptor_ts(.Module))
+
+	f_mid := parse_and_add(t, &pb, &pa, sp.Source_Id(4), "mid.ts", `
+		export * from "./schemas";
+		export const shadowed = "mid";
+	`, source.descriptor_ts(.Module))
+
+	f_core := parse_and_add(t, &pb, &pa, sp.Source_Id(5), "core.ts", `
+		export * from "./mid";
+		export * from "./schemas"; // diamond on shared & $ZodStringInternals
+		export * from "./other";
+		export * from "./other2"; // conflict on 'conflict'
+	`, source.descriptor_ts(.Module))
+
+	f_type_star := parse_and_add(t, &pb, &pa, sp.Source_Id(6), "type_star.ts", `
+		export type * from "./schemas";
+	`, source.descriptor_ts(.Module))
+
+	f_cyc_a := parse_and_add(t, &pb, &pa, sp.Source_Id(7), "cyc_a.ts", `
+		export * from "./cyc_b";
+		export const fromA = 1;
+	`, source.descriptor_ts(.Module))
+
+	f_cyc_b := parse_and_add(t, &pb, &pa, sp.Source_Id(8), "cyc_b.ts", `
+		export * from "./cyc_a";
+		export const fromB = 2;
+	`, source.descriptor_ts(.Module))
+
+	testing.expect(t, program_binder_set_module_edge(&pb, f_mid.id, "./schemas", f_leaf.id) == nil, "mid->leaf")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_core.id, "./mid", f_mid.id) == nil, "core->mid")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_core.id, "./schemas", f_leaf.id) == nil, "core->leaf")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_core.id, "./other", f_other.id) == nil, "core->other")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_core.id, "./other2", f_other2.id) == nil, "core->other2")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_type_star.id, "./schemas", f_leaf.id) == nil, "type_star->leaf")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_cyc_a.id, "./cyc_b", f_cyc_b.id) == nil, "cyc_a->cyc_b")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_cyc_b.id, "./cyc_a", f_cyc_a.id) == nil, "cyc_b->cyc_a")
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+
+	core_mod := get_symbol(&pb, get_canonical_symbol(&pb, get_file(&pb, f_core.id).module_symbol))
+	testing.expect(t, core_mod != nil && core_mod.exports != SYMBOL_TABLE_ID_NONE, "core exports table")
+
+	// 1. Multi-hop & diamond star exports are materialized directly on core.exports (both types and values).
+	zsi_atom, _ := str.interner_lookup(&pb.interner, "$ZodStringInternals")
+	cs_atom, _ := str.interner_lookup(&pb.interner, "_coercedString")
+	shared_atom, _ := str.interner_lookup(&pb.interner, "shared")
+	other_atom, _ := str.interner_lookup(&pb.interner, "onlyOther")
+	_, has_zsi := symbol_table_pool_get(&pb.tables, core_mod.exports, zsi_atom)
+	_, has_cs := symbol_table_pool_get(&pb.tables, core_mod.exports, cs_atom)
+	_, has_shared := symbol_table_pool_get(&pb.tables, core_mod.exports, shared_atom)
+	_, has_other := symbol_table_pool_get(&pb.tables, core_mod.exports, other_atom)
+	testing.expect(t, has_zsi, "core.exports materializes multi-hop type $ZodStringInternals")
+	testing.expect(t, has_cs, "core.exports materializes multi-hop value _coercedString")
+	testing.expect(t, has_shared, "core.exports materializes diamond export shared")
+	testing.expect(t, has_other, "core.exports materializes onlyOther")
+
+	// 2. Default export is never materialized via `export *`.
+	_, has_def := symbol_table_pool_get(&pb.tables, core_mod.exports, str.ATOM_DEFAULT)
+	testing.expect(t, !has_def, "export * must not materialize default")
+
+	// 3. Conflicting star export (`conflict`) is NOT materialized and still reports ambiguity via resolve_module_export.
+	conf_atom, _ := str.interner_lookup(&pb.interner, "conflict")
+	_, has_conf := symbol_table_pool_get(&pb.tables, core_mod.exports, conf_atom)
+	testing.expect(t, !has_conf, "ambiguous star export must not be materialized")
+	conf_sym, conf_amb := resolve_module_export(&pb, f_core.id, conf_atom)
+	testing.expect(t, conf_amb && conf_sym == SYMBOL_ID_NONE, "conflicting export * remains ambiguous")
+
+	// 4. `mid` shadows `shadowed` from `./schemas`; core sees mid.shadowed vs schemas.shadowed -> ambiguous on core,
+	//    while `mid` itself keeps its own `shadowed`.
+	shad_atom, _ := str.interner_lookup(&pb.interner, "shadowed")
+	mid_mod := get_symbol(&pb, get_canonical_symbol(&pb, get_file(&pb, f_mid.id).module_symbol))
+	mid_shad, mid_has_shad := symbol_table_pool_get(&pb.tables, mid_mod.exports, shad_atom)
+	testing.expect(t, mid_has_shad && get_symbol(&pb, mid_shad).declarations[0].file == f_mid.id, "mid keeps its own shadowed export")
+
+	// 5. Star-exported symbols MUST NOT leak into the re-exporting file's own lexical scope!
+	leaked_local := resolve_name(&pb, f_mid.id, f_mid.prog.id, cs_atom, SYMBOL_ALL_MASK)
+	testing.expect_value(t, leaked_local, SYMBOL_ID_NONE)
+
+	// 6. `export type *` materializes as a type-only alias symbol so values cannot leak through namespace value access.
+	ts_mod := get_symbol(&pb, get_canonical_symbol(&pb, get_file(&pb, f_type_star.id).module_symbol))
+	ts_cs, has_ts_cs := symbol_table_pool_get(&pb.tables, ts_mod.exports, cs_atom)
+	testing.expect(t, has_ts_cs && get_symbol(&pb, ts_cs).is_type_only_alias, "export type * synthesizes type-only alias")
+
+	// 7. Cyclic physical `export *` terminates cleanly and exposes both files' exports.
+	cyc_a_mod := get_symbol(&pb, get_canonical_symbol(&pb, get_file(&pb, f_cyc_a.id).module_symbol))
+	cyc_b_mod := get_symbol(&pb, get_canonical_symbol(&pb, get_file(&pb, f_cyc_b.id).module_symbol))
+	fa_atom, _ := str.interner_lookup(&pb.interner, "fromA")
+	fb_atom, _ := str.interner_lookup(&pb.interner, "fromB")
+	_, a_has_b := symbol_table_pool_get(&pb.tables, cyc_a_mod.exports, fb_atom)
+	_, b_has_a := symbol_table_pool_get(&pb.tables, cyc_b_mod.exports, fa_atom)
+	testing.expect(t, a_has_b && b_has_a, "cyclic physical export * materializes cleanly")
+}
+
 @(private = "file")
 _join_path :: proc(a, b: string, allocator: mem.Allocator) -> string {
 	buf, _ := make([]u8, len(a) + 1 + len(b), allocator)

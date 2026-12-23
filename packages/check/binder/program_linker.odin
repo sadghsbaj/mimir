@@ -580,8 +580,12 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 	}
 
 	// Pass 5: Materialize `export * from "..."` inside ambient `declare module "..."` blocks
-	// directly into each owner module symbol's exports table (pay-for-what-you-use: skipped when absent).
+	// and unambiguous physical external modules directly into each owner module symbol's exports
+	// table (pay-for-what-you-use: skipped when absent).
 	if err := _expand_ambient_star_exports(pb); err != nil {
+		return err
+	}
+	if err := _expand_physical_star_exports(pb); err != nil {
 		return err
 	}
 
@@ -848,6 +852,344 @@ _materialize_ambient_star_target :: proc(
 		}
 	}
 	return nil
+}
+
+@(private = "file")
+MAX_PHYS_STAR_STEPS :: 2048
+
+@(private = "file")
+_Phys_Star_Cand :: struct {
+	raw_sym:      Symbol_Id,
+	resolved_sym: Symbol_Id,
+	from_file:    File_Id,
+	specifier:    string,
+	is_type_only: bool,
+	ambiguous:    bool,
+}
+
+@(private = "file")
+_Phys_Star_Write :: struct {
+	owner_mod:    Symbol_Id,
+	key:          str.Atom,
+	raw_sym:      Symbol_Id,
+	from_file:    File_Id,
+	specifier:    string,
+	is_type_only: bool,
+}
+
+@(private = "file")
+_Phys_Star_Collect_Ctx :: struct {
+	owner_exports: Symbol_Table_Id,
+	root_file:     File_Id,
+	root_spec:     string,
+	candidates:    ^map[str.Atom]_Phys_Star_Cand,
+	file_state:    []u8, // bit 0: done(value), bit 1: done(type-only), bit 2: on recursion stack
+	shadow_tbls:   [dynamic; 64]Symbol_Table_Id,
+	export_eq:     str.Atom,
+	has_export_eq: bool,
+	steps:         int,
+	depth:         int,
+}
+
+@(private = "file", require_results)
+_expand_physical_star_exports :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
+	// Fast path: zero work & zero allocations when no physical file-level `export *` exists.
+	file_star_count := 0
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		if f.module_symbol == SYMBOL_ID_NONE || len(f.star_exports) == 0 {
+			continue
+		}
+		for se in f.star_exports {
+			if se.owner_sym == SYMBOL_ID_NONE && len(se.specifier) > 0 {
+				file_star_count += 1
+				break
+			}
+		}
+	}
+	if file_star_count == 0 {
+		return nil
+	}
+
+	candidates, c_err := make(map[str.Atom]_Phys_Star_Cand, 32, pb.heap_alloc)
+	if c_err != nil {
+		return c_err
+	}
+	defer delete(candidates)
+
+	file_state, fs_err := make([]u8, len(pb.files), pb.heap_alloc)
+	if fs_err != nil {
+		return fs_err
+	}
+	defer delete(file_state, pb.heap_alloc)
+
+	to_write, w_err := make([dynamic]_Phys_Star_Write, 0, file_star_count * 8, pb.heap_alloc)
+	if w_err != nil {
+		return w_err
+	}
+	defer delete(to_write)
+
+	eq_atom, has_eq := str.interner_lookup(&pb.interner, "export=")
+
+	// Phase 1 (Read-Only): Every physical module's `exports` table currently holds ONLY its direct
+	// exports (plus Pass 4 augmentations), guaranteeing order-independent collection, exact ES
+	// shadowing semantics, and accurate ambiguity detection.
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		if f.module_symbol == SYMBOL_ID_NONE || len(f.star_exports) == 0 {
+			continue
+		}
+		has_file_star := false
+		for se in f.star_exports {
+			if se.owner_sym == SYMBOL_ID_NONE && len(se.specifier) > 0 {
+				has_file_star = true
+				break
+			}
+		}
+		if !has_file_star {
+			continue
+		}
+
+		owner_mod_id := get_canonical_symbol(pb, f.module_symbol)
+		owner_sym := get_symbol(pb, owner_mod_id)
+		if owner_sym == nil {
+			continue
+		}
+
+		clear(&candidates)
+		mem.zero_slice(file_state)
+		file_state[f.file_id] = 4 // mark root file on recursion stack to guard cycles
+
+		ctx := _Phys_Star_Collect_Ctx{
+			owner_exports = owner_sym.exports,
+			root_file     = f.file_id,
+			candidates    = &candidates,
+			file_state    = file_state,
+			export_eq     = eq_atom,
+			has_export_eq = has_eq,
+		}
+
+		for se in f.star_exports {
+			if se.owner_sym != SYMBOL_ID_NONE || len(se.specifier) == 0 {
+				continue
+			}
+			ctx.root_spec = se.specifier
+			_collect_physical_star_target(pb, f.file_id, se.specifier, se.is_type_only, &ctx)
+		}
+
+		for key, cand in candidates {
+			if cand.ambiguous || cand.raw_sym == SYMBOL_ID_NONE {
+				continue
+			}
+			if _, a_err := append(&to_write, _Phys_Star_Write{
+				owner_mod    = owner_mod_id,
+				key          = key,
+				raw_sym      = cand.raw_sym,
+				from_file    = cand.from_file,
+				specifier    = cand.specifier,
+				is_type_only = cand.is_type_only,
+			}); a_err != nil {
+				return a_err
+			}
+		}
+	}
+
+	// Phase 2 (Write): Materialize all unambiguous star-exported symbols into each owner module's
+	// exports table, synthesizing a type-only `.Re_Export` alias whenever `export type *` was crossed.
+	for item in to_write {
+		owner_sym := get_symbol(pb, item.owner_mod)
+		if owner_sym == nil {
+			continue
+		}
+		if owner_sym.exports == SYMBOL_TABLE_ID_NONE {
+			tbl, t_err := symbol_table_pool_alloc(&pb.tables)
+			if t_err != nil {
+				return t_err
+			}
+			pb.symbols[item.owner_mod].exports = tbl
+		}
+		owner_exports := pb.symbols[item.owner_mod].exports
+		if _, exists := symbol_table_pool_get(&pb.tables, owner_exports, item.key); exists {
+			continue
+		}
+
+		sym_to_store := item.raw_sym
+		if item.is_type_only {
+			raw_sym := get_symbol(pb, item.raw_sym)
+			if raw_sym == nil || !raw_sym.is_type_only_alias {
+				alias_id, s_err := _pb_alloc_symbol(pb, item.key, {.Alias, .Export_Value}, SYMBOL_ID_NONE, NODE_REF_NONE, false)
+				if s_err != nil {
+					return s_err
+				}
+				pb.symbols[alias_id].alias_kind = .Re_Export
+				pb.symbols[alias_id].alias_file = item.from_file
+				pb.symbols[alias_id].alias_specifier = item.specifier
+				pb.symbols[alias_id].alias_export_name = item.key
+				pb.symbols[alias_id].is_type_only_alias = true
+				pb.has_type_only_aliases = true
+				sym_to_store = alias_id
+			}
+		}
+		if err := symbol_table_pool_set(&pb.tables, owner_exports, item.key, sym_to_store); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+@(private = "file")
+_record_physical_star_export_table :: proc(
+	pb: ^Program_Binder,
+	src_table: Symbol_Table_Id,
+	is_type_only: bool,
+	ctx: ^_Phys_Star_Collect_Ctx,
+) -> (any_shadowed: bool) {
+	if src_table == SYMBOL_TABLE_ID_NONE {
+		return false
+	}
+	entries := symbol_table_pool_entries(&pb.tables, src_table)
+	for entry in entries {
+		// ES modules spec: `export *` never re-exports `default` or CJS `export=`.
+		if entry.key == str.ATOM_DEFAULT {
+			continue
+		}
+		if ctx.has_export_eq && entry.key == ctx.export_eq {
+			continue
+		}
+		// Direct exports on the root module always shadow `export *`.
+		if ctx.owner_exports != SYMBOL_TABLE_ID_NONE {
+			if _, exists := symbol_table_pool_get(&pb.tables, ctx.owner_exports, entry.key); exists {
+				continue
+			}
+		}
+		// Direct exports on any intermediate re-exporting module shadow its own `export *`.
+		shadowed := false
+		for stbl in ctx.shadow_tbls {
+			if _, exists := symbol_table_pool_get(&pb.tables, stbl, entry.key); exists {
+				shadowed = true
+				break
+			}
+		}
+		if shadowed {
+			any_shadowed = true
+			continue
+		}
+
+		raw_sym_id := get_canonical_symbol(pb, entry.sym)
+		if raw_sym_id == SYMBOL_ID_NONE {
+			continue
+		}
+		raw_sym := get_symbol(pb, raw_sym_id)
+		rstate: _Resolve_State
+		resolved_id, res_ok := _resolve_alias_rec(pb, raw_sym_id, &rstate)
+		eff_resolved := resolved_id if res_ok else raw_sym_id
+		eff_type_only := is_type_only || rstate.crossed_type_only || (raw_sym != nil && raw_sym.is_type_only_alias)
+
+		if prev, exists := ctx.candidates^[entry.key]; exists {
+			if prev.ambiguous {
+				continue
+			}
+			if prev.resolved_sym != eff_resolved {
+				prev.ambiguous = true
+				ctx.candidates^[entry.key] = prev
+			} else if prev.is_type_only && !eff_type_only {
+				// Diamond where one path is a value export and another is `export type *`:
+				// the combined export is NOT type-only.
+				prev.is_type_only = false
+				prev.raw_sym = raw_sym_id
+				ctx.candidates^[entry.key] = prev
+			}
+		} else {
+			ctx.candidates^[entry.key] = _Phys_Star_Cand{
+				raw_sym      = raw_sym_id,
+				resolved_sym = eff_resolved,
+				from_file    = ctx.root_file,
+				specifier    = ctx.root_spec,
+				is_type_only = eff_type_only,
+			}
+		}
+	}
+	return any_shadowed
+}
+
+@(private = "file")
+_collect_physical_star_target :: proc(
+	pb: ^Program_Binder,
+	from_file: File_Id,
+	specifier: string,
+	is_type_only: bool,
+	ctx: ^_Phys_Star_Collect_Ctx,
+) {
+	if ctx.depth >= MAX_LINK_RESOLVE_DEPTH || ctx.steps >= MAX_PHYS_STAR_STEPS {
+		return
+	}
+	ctx.depth += 1
+	defer ctx.depth -= 1
+	ctx.steps += 1
+
+	// 1. Prefer resolved physical target file when it is an external module.
+	if target_file_id, has_edge := program_binder_get_module_edge(pb, from_file, specifier); has_edge {
+		tf := get_file(pb, target_file_id)
+		if tf != nil && tf.module_symbol != SYMBOL_ID_NONE {
+			st := ctx.file_state[target_file_id]
+			if (st & 4) != 0 {
+				return // cycle guard
+			}
+			// Skip already-completed diamond subtrees when no intermediate module shadows keys.
+			if len(ctx.shadow_tbls) == 0 {
+				if is_type_only {
+					if (st & 3) != 0 {
+						return
+					}
+				} else if (st & 1) != 0 {
+					return
+				}
+			}
+
+			ctx.file_state[target_file_id] = st | 4
+			defer ctx.file_state[target_file_id] &= ~u8(4)
+
+			mod_sym := get_symbol(pb, get_canonical_symbol(pb, tf.module_symbol))
+			mod_exports := mod_sym.exports if mod_sym != nil else SYMBOL_TABLE_ID_NONE
+			any_shadowed := false
+			if mod_exports != SYMBOL_TABLE_ID_NONE {
+				any_shadowed = _record_physical_star_export_table(pb, mod_exports, is_type_only, ctx)
+			}
+
+			pushed_shadow := false
+			if mod_exports != SYMBOL_TABLE_ID_NONE && len(symbol_table_pool_entries(&pb.tables, mod_exports)) > 0 && len(ctx.shadow_tbls) < cap(ctx.shadow_tbls) {
+				append(&ctx.shadow_tbls, mod_exports)
+				pushed_shadow = true
+			}
+			defer if pushed_shadow {
+				_ = pop(&ctx.shadow_tbls)
+			}
+
+			for sub_se in tf.star_exports {
+				if sub_se.owner_sym != SYMBOL_ID_NONE || len(sub_se.specifier) == 0 {
+					continue
+				}
+				_collect_physical_star_target(pb, target_file_id, sub_se.specifier, is_type_only || sub_se.is_type_only, ctx)
+			}
+
+			if !any_shadowed && len(ctx.shadow_tbls) == (1 if pushed_shadow else 0) {
+				done_bit := u8(2) if is_type_only else u8(1)
+				ctx.file_state[target_file_id] |= done_bit
+			}
+			return
+		}
+	}
+
+	// 2. Fallback to ambient module target (`declare module "specifier" { ... }`).
+	amb_id := get_ambient_module(pb, specifier)
+	if amb_id == SYMBOL_ID_NONE {
+		return
+	}
+	amb_sym := get_symbol(pb, amb_id)
+	if amb_sym != nil && amb_sym.exports != SYMBOL_TABLE_ID_NONE {
+		_ = _record_physical_star_export_table(pb, amb_sym.exports, is_type_only, ctx)
+	}
 }
 
 @(private = "file", require_results)
@@ -1244,8 +1586,24 @@ resolve_name :: proc "contextless" (
 			if sc.exports_sym != SYMBOL_ID_NONE {
 				if cont := _resolve_canonical_ptr(syms_ptr, syms_len, sc.exports_sym); cont != nil && cont.exports != SYMBOL_TABLE_ID_NONE {
 					if sym_id, ok := _resolve_table_get(tables_ptr, tables_len, cont.exports, name, hash_mul); ok {
-						if matched := _resolve_match_symbol(syms_ptr, syms_len, sym_id, meaning); matched != SYMBOL_ID_NONE {
-							return matched
+						// Do not leak star-exported symbols materialized from OTHER modules into
+						// a file's own lexical scope (`export * from "./a"` only exports externally).
+						is_foreign_star_export := false
+						if intrinsics.unlikely(len(f.star_exports) > 0 && sc.exports_sym == f.module_symbol) {
+							if sym_ptr := _resolve_canonical_ptr(syms_ptr, syms_len, sym_id); sym_ptr != nil {
+								p := sym_ptr.parent
+								if p != SYMBOL_ID_NONE && int(p) < syms_len && syms_ptr[p].merged_into != SYMBOL_ID_NONE {
+									p = _canonicalize_symbol_slow(syms_ptr, syms_len, p)
+								}
+								if p != cont.id {
+									is_foreign_star_export = true
+								}
+							}
+						}
+						if !is_foreign_star_export {
+							if matched := _resolve_match_symbol(syms_ptr, syms_len, sym_id, meaning); matched != SYMBOL_ID_NONE {
+								return matched
+							}
 						}
 					}
 				}
@@ -1542,13 +1900,15 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 				}
 			}
 		}
-		// Fallback to module exports (only if different symbol) and globals.
+		// Fallback to module exports (only own exports, excluding materialized star exports) and globals.
 		if f.module_symbol != SYMBOL_ID_NONE {
 			if mod := get_symbol(pb, get_canonical_symbol(pb, f.module_symbol)); mod != nil && mod.exports != SYMBOL_TABLE_ID_NONE {
 				if found, ok := symbol_table_pool_get(&pb.tables, mod.exports, sym.alias_export_name); ok {
 					canon := get_canonical_symbol(pb, found)
 					if canon != sym.id {
-						return canon
+						if fs := get_symbol(pb, canon); fs != nil && get_canonical_symbol(pb, fs.parent) == mod.id {
+							return canon
+						}
 					}
 				}
 			}

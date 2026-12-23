@@ -3312,3 +3312,313 @@ test_unused_locals_ambient_namespace_and_reexport_mask :: proc(t: ^testing.T) {
 		testing.expect_value(t, _count_code(&res, diag.DIAG_T_UNUSED_BINDING), 1)
 	}
 }
+
+@(test)
+test_oss_namespace_import_star_exports :: proc(t: ^testing.T) {
+	// 1. Zod-style multi-hop `export *` barrel accessed via `import * as core` in BOTH type and value positions.
+	{
+		files := [5]program.Memory_File{
+			{
+				path = "/app/core/schemas.ts",
+				content = `
+					export interface $ZodStringInternals<T = unknown> { output: T; }
+					export interface $ZodStringParams { error?: string; }
+					export function _coercedString<T>(ctor: new () => T, params?: string | $ZodStringParams): T {
+						void params;
+						return new ctor();
+					}
+				`,
+			},
+			{
+				path = "/app/core/mid.ts",
+				content = `export * from "./schemas.js";`,
+			},
+			{
+				path = "/app/core/index.ts",
+				content = `
+					export * from "./mid.js";
+					export * as util from "./util.js";
+				`,
+			},
+			{
+				path = "/app/core/util.ts",
+				content = `
+					export type UtilityFlag = "on" | "off";
+					export const FLAG: UtilityFlag = "on";
+				`,
+			},
+			{
+				path = "/app/classic/coerce.ts",
+				content = `
+					import * as core from "../core/index.js";
+
+					export interface BaseString<I> { internals: I; }
+					export interface ZodCoercedString<T = unknown> extends BaseString<core.$ZodStringInternals<T>> {}
+					export class ZodString { internals: core.$ZodStringInternals<string> = { output: "" }; }
+
+					export function string(params?: string | core.$ZodStringParams): ZodCoercedString<string> {
+						const flag: core.util.UtilityFlag = core.util.FLAG;
+						void flag;
+						return core._coercedString(ZodString, params);
+					}
+				`,
+			},
+		}
+		roots := [1]string{"/app/classic/coerce.ts"}
+		res := check_memory_files(files[:], roots[:])
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. `export type *` exposes types via `ns.Type`, but NOT values via `ns.Value`.
+	{
+		files := [3]program.Memory_File{
+			{path = "/app/a.ts", content = `export class Box { v = 1; }`},
+			{path = "/app/barrel.ts", content = `export type * from "./a";`},
+			{
+				path = "/app/main.ts",
+				content = `
+					import * as ns from "./barrel";
+					export type OkBox = ns.Box;
+					export const bad = new ns.Box();
+				`,
+			},
+		}
+		roots := [1]string{"/app/main.ts"}
+		res := check_memory_files(files[:], roots[:])
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
+	}
+
+	// 3. `export *` must NOT leak exported names into the barrel file's own lexical scope.
+	{
+		files := [2]program.Memory_File{
+			{path = "/app/a.ts", content = `export const secretVal = 123;`},
+			{path = "/app/barrel.ts", content = `export * from "./a"; export const bad = secretVal;`},
+		}
+		roots := [1]string{"/app/barrel.ts"}
+		res := check_memory_files(files[:], roots[:])
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_CANNOT_FIND_NAME)
+	}
+}
+
+@(test)
+test_oss_ts_comment_directives :: proc(t: ^testing.T) {
+	// 1. `// @ts-ignore` and `// @ts-expect-error` suppress errors on the following line (incl. multi-comment gap & block comment).
+	{
+		res := _check_single(`
+			const pathInput: unknown = {};
+			const key = "a";
+			// @ts-expect-error
+			const pathValue: unknown = pathInput[key];
+			// @ts-ignore TS2322
+			const ignored: number = "not a number";
+			/* @ts-expect-error block directive */
+			const blockIgnored: string = 123;
+			// @ts-expect-error with intervening comment
+			// extra comment line
+			const gapIgnored: boolean = "nope";
+			void [pathValue, ignored, blockIgnored, gapIgnored];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Unused `// @ts-expect-error` emits an error diagnostic (`unused_ts_expect_error`).
+	{
+		res := _check_single(`
+			// @ts-expect-error
+			const ok: number = 42;
+			void ok;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_INVALID_ASSERTION)
+		found_tag := false
+		for d in res.diags.items {
+			if d.tag == "unused_ts_expect_error" {
+				found_tag = true
+			}
+		}
+		testing.expect(t, found_tag, "expected unused_ts_expect_error diagnostic")
+	}
+
+	// 3. Unused `// @ts-ignore` does NOT emit an error.
+	{
+		res := _check_single(`
+			// @ts-ignore
+			const ok: number = 42;
+			void ok;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 4. `// @ts-nocheck` suppresses all typechecker diagnostics in the file.
+	{
+		res := _check_single(`
+			// @ts-nocheck
+			const a: number = "bad";
+			const b: string = 123;
+			void [a, b];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 5. `// @ts-nocheck` overridden by subsequent `// @ts-check` still checks the file!
+	{
+		res := _check_single(`
+			// @ts-nocheck
+			// @ts-check
+			const a: number = "bad";
+			void a;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// 6. Directives inside string literals MUST NOT be treated as real directives.
+	{
+		res := _check_single(`
+			const fake = "// @ts-expect-error";
+			const fake2 = "// @ts-nocheck";
+			const real: number = 1;
+			void [fake, fake2, real];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+}
+
+@(test)
+test_oss_self_referential_classes_closures_and_subclass_this :: proc(t: ^testing.T) {
+	// 1. ZodError pattern: `static create = () => new ZodError(...)`, recursive closure `processError`,
+	//    and unannotated `toString()` accessing forward `get message()` / inherited `Error.message` via `this`!
+	{
+		res := _check_single(`
+			interface Issue {
+				code: string;
+				message: string;
+				unionErrors?: ZodError[];
+			}
+
+			export class ZodError<T = any> extends Error {
+				issues: Issue[] = [];
+				_marker?: T;
+
+				constructor(issues: Issue[]) {
+					super();
+					this.issues = issues;
+				}
+
+				format(): string[] {
+					const out: string[] = [];
+					const processError = (error: ZodError) => {
+						for (const issue of error.issues) {
+							if (issue.unionErrors) {
+								issue.unionErrors.map(processError);
+							} else {
+								out.push(issue.message);
+							}
+						}
+					};
+					processError(this);
+					return out;
+				}
+
+				static create = (issues: Issue[]) => {
+					const error = new ZodError(issues);
+					return error;
+				};
+
+				toString() {
+					return this.message;
+				}
+
+				override get message() {
+					return this.issues.map((i) => i.message).join(",");
+				}
+			}
+
+			export const err = ZodError.create([{ code: "custom", message: "boom" }]);
+			export const text: string = err.toString();
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CIRCULAR_TYPE), 0)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 0)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. ZodType / ZodString pattern: generic base class whose methods reference a subclass (`ZodOptional`)
+	//    AND subclass unannotated methods accessing inherited `this._def` and `this.refinement(...)`!
+	{
+		res := _check_single(`
+			interface Def { checks: string[]; }
+			interface StrDef extends Def { coerce: boolean; }
+
+			export abstract class ZodType<Output = any, D extends Def = Def> {
+				readonly _def!: D;
+				readonly _output!: Output;
+
+				constructor(def: D) {
+					this._def = def;
+				}
+
+				optional(): ZodOptional<this> {
+					return new ZodOptional({ checks: [], inner: this });
+				}
+
+				refinement(check: (data: Output) => boolean): this {
+					void check;
+					return this;
+				}
+			}
+
+			export class ZodOptional<T extends ZodType> extends ZodType<T["_output"] | undefined, Def & { inner: T }> {
+				unwrap(): T {
+					return this._def.inner;
+				}
+			}
+
+			export class ZodString extends ZodType<string, StrDef> {
+				protected _regex(re: RegExp) {
+					return this.refinement((data) => re.test(data));
+				}
+
+				_addCheck(check: string) {
+					return new ZodString({
+						...this._def,
+						checks: [...this._def.checks, check],
+					});
+				}
+
+				email() {
+					return this._addCheck("email");
+				}
+			}
+
+			export const s = new ZodString({ checks: [], coerce: false }).email().optional().unwrap();
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CIRCULAR_TYPE), 0)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 0)
+		_expect_no_errors(t, &res)
+	}
+
+	// 3. Direct recursive function declaration & self-referencing callback variable do NOT emit T3157.
+	{
+		res := _check_single(`
+			function countdown(n: number) {
+				if (n <= 0) return 0;
+				return countdown(n - 1);
+			}
+			const makeSelf = (cb: () => unknown) => ({ run: cb });
+			const selfRef = makeSelf(() => selfRef);
+			void [countdown(3), selfRef];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_CIRCULAR_TYPE), 0)
+		_expect_no_errors(t, &res)
+	}
+}

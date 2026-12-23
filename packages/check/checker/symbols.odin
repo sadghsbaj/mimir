@@ -61,6 +61,11 @@ get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_
 
 	// Cycle guard.
 	if c.resolving_value[sym_id] {
+		// In TypeScript, self-referencing variable initializers (e.g. `const codec = new Codec({ cb: () => codec })`)
+		// break the value cycle as `any` rather than emitting `T3157 circular_type` (which is for type aliases).
+		if (sym.flags & binder.SYMBOL_VARIABLE_MASK) != {} {
+			return ct.TYPE_ANY
+		}
 		_emit_circular_symbol_diag(c, sym)
 		return ct.TYPE_ERROR
 	}
@@ -277,6 +282,12 @@ _resolve_variable_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 			if !c.in_const_context && _is_empty_array_literal(d.init) {
 				return make_evolving_array_type(c)
 			}
+			// Pre-cache callable shell for arrow/function-expression initializers before inferring
+			// their bodies so recursive closures (`const processError = (e: ZodError) => { ... processError(...) }`)
+			// never emit a bogus `T3157 circular_type` diagnostic.
+			if fn_t, is_fn_init := _resolve_function_init_variable_type(c, decl_ref.file, sym.id, d.init); is_fn_init {
+				return fn_t
+			}
 			is_const := d.kind == .Const || d.kind == .Using || d.kind == .Await_Using
 			init_t := check_expr(c, decl_ref.file, d.init)
 			if is_const {
@@ -402,6 +413,107 @@ _resolve_destructured_binding_type :: proc(
 // Function Symbol Type (Overloads + Return Type Inference)
 // =============================================================================
 
+// Build a callable type for a variable initialized with an arrow function or function expression,
+// caching its callable shell in `c.symbol_types[sym_id]` BEFORE inferring the body return type
+// so self-referential closures (`const f = (x: T) => { f(x); }`) resolve without false circularity.
+@(private = "file", require_results)
+_resolve_function_init_variable_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	sym_id: binder.Symbol_Id,
+	init: ast.Expr,
+) -> (ct.Type_Id, bool) {
+	unwrapped := ast.expr_without_parens(init)
+	#partial switch fn in unwrapped {
+	case ^ast.Arrow_Function_Expr:
+		if fn == nil {
+			return ct.TYPE_NONE, false
+		}
+		obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+		if err != nil {
+			return ct.TYPE_ERROR, true
+		}
+		sig_id := _build_signature_from_parts(
+			c,
+			file_id,
+			fn.id,
+			fn.type_parameters,
+			nil,
+			fn.params,
+			fn.return_type,
+			false,
+			false,
+		)
+		obj := ct.store_object(&c.store, obj_id)
+		obj.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, c.store.alloc)
+		_, _ = append(&obj.call_sigs, sig_id)
+		// Cache shell BEFORE inferring the body so recursive self-references hit cache cleanly.
+		c.symbol_types[sym_id] = obj_id
+
+		if fn.return_type == nil {
+			is_async := .Async in fn.flags
+			inferred := ct.TYPE_VOID
+			body_block: ^ast.Function_Body
+			body_expr: ast.Expr
+			switch b in fn.body {
+			case ^ast.Function_Body:
+				body_block = b
+				inferred = _infer_function_body_return_type(c, file_id, b, is_async, false)
+			case ast.Expr:
+				body_expr = b
+				save_diags := c.diags
+				save_async := c.in_async
+				c.diags = nil
+				c.in_async = is_async
+				et := check_expr(c, file_id, b)
+				c.diags = save_diags
+				c.in_async = save_async
+				et = widen_fresh_type(c, et)
+				inferred = make_promise_type(c, unwrap_awaited_type(c, et)) if is_async else et
+			}
+			if sig := ct.store_signature(&c.store, sig_id); sig != nil {
+				sig.return_type = inferred
+				if !is_async && sig.predicate.kind == .None && len(sig.params) > 0 {
+					params_snap, _ := make([]ct.Param_Info, len(sig.params), c.heap_alloc)
+					defer delete(params_snap, c.heap_alloc)
+					copy(params_snap, sig.params)
+					if pred := infer_type_predicate_from_expr(c, file_id, params_snap, body_expr, body_block, inferred); pred.kind != .None {
+						ct.store_signature(&c.store, sig_id).predicate = pred
+					}
+				}
+			}
+		}
+		return obj_id, true
+
+	case ^ast.Function_Node:
+		if fn == nil {
+			return ct.TYPE_NONE, false
+		}
+		obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+		if err != nil {
+			return ct.TYPE_ERROR, true
+		}
+		sig_id := _build_signature_from_parts(
+			c,
+			file_id,
+			fn.id,
+			fn.type_parameters,
+			fn.this_param,
+			fn.params,
+			fn.return_type,
+			false,
+			false,
+		)
+		obj := ct.store_object(&c.store, obj_id)
+		obj.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, c.store.alloc)
+		_, _ = append(&obj.call_sigs, sig_id)
+		c.symbol_types[sym_id] = obj_id
+		_finish_function_node_signature_inference(c, file_id, fn, sig_id)
+		return obj_id, true
+	}
+	return ct.TYPE_NONE, false
+}
+
 @(private = "file", require_results)
 _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
 	obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}, sym.id, sym.name)
@@ -422,6 +534,14 @@ _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 		}
 	}
 
+	_Pending_Fn_Sig :: struct {
+		file_id: binder.File_Id,
+		fn:      ^ast.Function_Node,
+		sig_id:  ct.Sig_Id,
+	}
+	pending_buf: [8]_Pending_Fn_Sig = ---
+	pending_len := 0
+
 	for ref in sym.declarations {
 		f := binder.get_file(c.pb, ref.file)
 		if f == nil || int(ref.node) >= len(f.nodes) {
@@ -435,12 +555,38 @@ _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 		if has_overloads && fn.body != nil {
 			continue
 		}
-		sig_id := _build_function_node_signature(c, ref.file, fn, false)
+		sig_id := _build_signature_from_parts(
+			c,
+			ref.file,
+			fn.id,
+			fn.type_parameters,
+			fn.this_param,
+			fn.params,
+			fn.return_type,
+			false,
+			false,
+		)
 		_, _ = append(&sigs, sig_id)
+		if fn.body != nil && (fn.return_type == nil || _is_js_file_id(c, ref.file)) {
+			if pending_len < len(pending_buf) {
+				pending_buf[pending_len] = _Pending_Fn_Sig{file_id = ref.file, fn = fn, sig_id = sig_id}
+				pending_len += 1
+			} else {
+				_finish_function_node_signature_inference(c, ref.file, fn, sig_id)
+			}
+		}
 	}
 
 	obj := ct.store_object(&c.store, obj_id)
 	obj.call_sigs = sigs
+	// Cache callable shell BEFORE inferring unannotated bodies so direct recursive functions
+	// (`function fact(n: number) { return n <= 1 ? 1 : n * fact(n - 1); }`) never emit T3157!
+	c.symbol_types[sym.id] = obj_id
+
+	for i in 0 ..< pending_len {
+		pb_item := pending_buf[i]
+		_finish_function_node_signature_inference(c, pb_item.file_id, pb_item.fn, pb_item.sig_id)
+	}
 
 	// If function is also merged with a namespace, include its exports as static properties!
 	if sym.exports != binder.SYMBOL_TABLE_ID_NONE {
@@ -449,25 +595,13 @@ _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 	return obj_id
 }
 
-@(private = "package", require_results)
-_build_function_node_signature :: proc(
+@(private = "file")
+_finish_function_node_signature_inference :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	fn: ^ast.Function_Node,
-	is_method: bool,
-) -> ct.Sig_Id {
-	sig_id := _build_signature_from_parts(
-		c,
-		file_id,
-		fn.id,
-		fn.type_parameters,
-		fn.this_param,
-		fn.params,
-		fn.return_type,
-		is_method,
-		false,
-	)
-
+	sig_id: ct.Sig_Id,
+) {
 	// Apply JS-only JSDoc `@param {T}` / `@returns {T}` types on unannotated `.js` functions.
 	has_jsdoc_ret := false
 	if _is_js_file_id(c, file_id) {
@@ -512,6 +646,27 @@ _build_function_node_signature :: proc(
 			}
 		}
 	}
+}
+
+@(private = "package", require_results)
+_build_function_node_signature :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	fn: ^ast.Function_Node,
+	is_method: bool,
+) -> ct.Sig_Id {
+	sig_id := _build_signature_from_parts(
+		c,
+		file_id,
+		fn.id,
+		fn.type_parameters,
+		fn.this_param,
+		fn.params,
+		fn.return_type,
+		is_method,
+		false,
+	)
+	_finish_function_node_signature_inference(c, file_id, fn, sig_id)
 	return sig_id
 }
 
@@ -804,7 +959,20 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 
 	if h_done := ct.store_header(&c.store, type_id); h_done != nil {
 		h_done.object_flags -= {.Members_Resolving}
-		h_done.object_flags += {.Members_Resolved}
+		// If `type_id` is a generic `Type_Reference` whose `target` is STILL mid-resolution
+		// on the active stack, leave `.Members_Resolved` unset so a subsequent lookup or
+		// replayed heritage merge completes all remaining members once `target` finishes!
+		target_incomplete := false
+		if .Reference in h_done.object_flags {
+			if ref_obj := ct.store_object(&c.store, type_id); ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
+				if th := ct.store_header(&c.store, ref_obj.target); th != nil && (.Members_Resolving in th.object_flags) {
+					target_incomplete = true
+				}
+			}
+		}
+		if !target_incomplete {
+			h_done.object_flags += {.Members_Resolved}
+		}
 	}
 	c.members_resolving_depth -= 1
 
@@ -842,9 +1010,20 @@ _has_pending_heritage_dst :: proc "contextless" (c: ^Checker, dst_id: ct.Type_Id
 	return false
 }
 
+@(private = "file", require_results)
+_ref_target_of :: proc "contextless" (c: ^Checker, type_id: ct.Type_Id) -> ct.Type_Id {
+	h := ct.store_header(&c.store, type_id)
+	if h == nil || h.kind != .Object || (.Reference not_in h.object_flags) {
+		return ct.TYPE_NONE
+	}
+	obj := ct.store_object(&c.store, type_id)
+	return obj.target if obj != nil else ct.TYPE_NONE
+}
+
 @(private = "file")
 _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) {
-	// Propagate transitively: if `B` waited on `A`, and `C` waited on `B`, replay `B <- A` then `C <- B`.
+	// Propagate transitively: if `B` waited on `A` (or `A<T...>`), and `C` waited on `B`,
+	// replay `B <- entry.base` then `C <- entry.base`.
 	worklist, w_err := make([dynamic]ct.Type_Id, 0, 8, c.heap_alloc)
 	if w_err != nil {
 		return
@@ -852,21 +1031,21 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 	defer delete(worklist)
 	_, _ = append(&worklist, completed_base)
 
-	dsts, d_err := make([dynamic]ct.Type_Id, 0, 8, c.heap_alloc)
+	ready, d_err := make([dynamic]Pending_Heritage_Merge, 0, 8, c.heap_alloc)
 	if d_err != nil {
 		return
 	}
-	defer delete(dsts)
+	defer delete(ready)
 
 	for work_idx := 0; work_idx < len(worklist) && len(c.pending_heritage_merges) > 0; work_idx += 1 {
 		cur_base := worklist[work_idx]
-		clear(&dsts)
+		clear(&ready)
 
 		write_i := 0
 		for i in 0 ..< len(c.pending_heritage_merges) {
 			entry := c.pending_heritage_merges[i]
-			if entry.base == cur_base {
-				_, _ = append(&dsts, entry.dst)
+			if entry.base == cur_base || _ref_target_of(c, entry.base) == cur_base {
+				_, _ = append(&ready, entry)
 			} else {
 				c.pending_heritage_merges[write_i] = entry
 				write_i += 1
@@ -874,17 +1053,17 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 		}
 		resize(&c.pending_heritage_merges, write_i)
 
-		for dst in dsts {
-			_merge_base_type_into_object(c, dst, cur_base)
+		for pair in ready {
+			_merge_base_type_into_object(c, pair.dst, pair.base)
 			already_queued := false
 			for w in worklist {
-				if w == dst {
+				if w == pair.dst {
 					already_queued = true
 					break
 				}
 			}
 			if !already_queued {
-				_, _ = append(&worklist, dst)
+				_, _ = append(&worklist, pair.dst)
 			}
 		}
 	}
@@ -978,18 +1157,36 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		for sid in calls_snap {
 			ns := _rebind_instantiated_sig_tparams(c, instantiate_signature(c, sid, mapper), mapper) if mapper != ct.MAPPER_ID_NONE else sid
 			o := ct.store_object(&c.store, type_id)
-			if cap(o.call_sigs) == 0 {
-				o.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
+			dup_sig := false
+			for existing in o.call_sigs {
+				if existing == ns {
+					dup_sig = true
+					break
+				}
 			}
-			_, _ = append(&o.call_sigs, ns)
+			if !dup_sig {
+				if cap(o.call_sigs) == 0 {
+					o.call_sigs = make([dynamic]ct.Sig_Id, 0, len(calls_snap), c.store.alloc)
+				}
+				_, _ = append(&o.call_sigs, ns)
+			}
 		}
 		for sid in ctors_snap {
 			ns := instantiate_signature(c, sid, mapper) if mapper != ct.MAPPER_ID_NONE else sid
 			o := ct.store_object(&c.store, type_id)
-			if cap(o.construct_sigs) == 0 {
-				o.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
+			dup_sig := false
+			for existing in o.construct_sigs {
+				if existing == ns {
+					dup_sig = true
+					break
+				}
 			}
-			_, _ = append(&o.construct_sigs, ns)
+			if !dup_sig {
+				if cap(o.construct_sigs) == 0 {
+					o.construct_sigs = make([dynamic]ct.Sig_Id, 0, len(ctors_snap), c.store.alloc)
+				}
+				_, _ = append(&o.construct_sigs, ns)
+			}
 		}
 		for ii in idx_snap {
 			nii := ii
@@ -998,10 +1195,12 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 				nii.value_type = instantiate_type(c, ii.value_type, mapper)
 			}
 			o := ct.store_object(&c.store, type_id)
-			if cap(o.index_infos) == 0 {
-				o.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
+			if _, has_same := _find_index_value_type(o, nii.key_type); !has_same {
+				if cap(o.index_infos) == 0 {
+					o.index_infos = make([dynamic]ct.Index_Info, 0, len(idx_snap), c.store.alloc)
+				}
+				_, _ = append(&o.index_infos, nii)
 			}
-			_, _ = append(&o.index_infos, nii)
 		}
 		return
 	}
@@ -1079,29 +1278,50 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 
 	this_t := obj.this_type if obj.this_type != ct.TYPE_NONE else type_id
 	save_this := c.cur_this_type
+	save_cls := c.cur_class_sym
 	c.cur_this_type = this_t
-	defer c.cur_this_type = save_this
+	is_class_sym := .Class in sym.flags
+	if is_class_sym {
+		c.cur_class_sym = sym.id
+	}
+	defer {
+		c.cur_this_type = save_this
+		c.cur_class_sym = save_cls
+	}
+
+	// Defer unannotated class field initializers, getter bodies, and method return-type inference
+	// until AFTER all own class members, merged interfaces, AND `extends` heritage members have
+	// been populated on `type_id`. Zero stack zeroing for interfaces / non-class objects!
+	deferred_class: _Deferred_Class_Inferences = ---
+	if is_class_sym {
+		deferred_class = {}
+	}
+	defer if is_class_sym {
+		_deferred_class_inferences_destroy(&deferred_class)
+	}
 
 	// Populate own members from all declarations (supports interface merging & class+interface merging!).
 	// Class declarations run first in declaration order so concrete method implementations are
 	// never skipped as overload implementations; merged interface declarations run in reverse
 	// declaration order per TypeScript's interface merging rules (later interface declarations
 	// take overload precedence over earlier ones, while order within each block is preserved).
-	for ref in sym.declarations {
-		f := binder.get_file(c.pb, ref.file)
-		if f == nil || int(ref.node) >= len(f.nodes) {
-			continue
+	if is_class_sym {
+		for ref in sym.declarations {
+			f := binder.get_file(c.pb, ref.file)
+			if f == nil || int(ref.node) >= len(f.nodes) {
+				continue
+			}
+			d, is_cls := f.nodes[ref.node].(^ast.Class_Node)
+			if !is_cls || d == nil {
+				continue
+			}
+			save_diags := c.diags
+			if _should_suppress_diags_for_file(c, ref.file) {
+				c.diags = nil
+			}
+			_populate_class_instance_members(c, ref.file, type_id, d, sym.id, &deferred_class)
+			c.diags = save_diags
 		}
-		d, is_cls := f.nodes[ref.node].(^ast.Class_Node)
-		if !is_cls || d == nil {
-			continue
-		}
-		save_diags := c.diags
-		if _should_suppress_diags_for_file(c, ref.file) {
-			c.diags = nil
-		}
-		_populate_class_instance_members(c, ref.file, type_id, d, sym.id)
-		c.diags = save_diags
 	}
 	#reverse for ref in sym.declarations {
 		f := binder.get_file(c.pb, ref.file)
@@ -1120,8 +1340,13 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		c.diags = save_diags
 	}
 
-	// Resolve heritage (`extends`) with circular-base guard.
+	// Resolve heritage (`extends`) with circular-base guard BEFORE inferring unannotated class bodies.
 	_resolve_heritage_for_symbol(c, type_id, sym)
+
+	// Run deferred class property/getter/method body inference now that all own + inherited members exist.
+	if is_class_sym && (len(deferred_class.props) > 0 || len(deferred_class.getters) > 0 || len(deferred_class.methods) > 0) {
+		_run_deferred_class_inferences(c, type_id, &deferred_class)
+	}
 
 	// Validate declaration-merging invariants (TS2428 type-parameter list identity & TS2717 property conflicts).
 	// Fast O(1) skip for single-declaration symbols and when diagnostics are disabled.
@@ -1547,11 +1772,21 @@ _merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
 	}
 	ensure_object_members_resolved(c, base_id)
 
-	// If `base_id` is still mid-resolution on the active stack (or itself awaits a pending base merge),
-	// defer a follow-up merge once `base_id` completes so no properties/inherited bases are ever lost!
+	// If `base_id` (or its generic target for a `Type_Reference`) is still mid-resolution on
+	// the active stack (or awaits a pending base merge), defer a follow-up merge once it completes
+	// so no properties/inherited bases are ever lost!
 	bh_check := ct.store_header(&c.store, base_id)
 	base_incomplete := (bh_check != nil && (.Members_Resolving in bh_check.object_flags)) ||
 		(len(c.pending_heritage_merges) > 0 && _has_pending_heritage_dst(c, base_id))
+	if !base_incomplete && bh_check != nil && (.Reference in bh_check.object_flags) {
+		if ref_target := _ref_target_of(c, base_id); ref_target != ct.TYPE_NONE {
+			if th := ct.store_header(&c.store, ref_target); th != nil && (.Members_Resolving in th.object_flags) {
+				base_incomplete = true
+			} else if len(c.pending_heritage_merges) > 0 && _has_pending_heritage_dst(c, ref_target) {
+				base_incomplete = true
+			}
+		}
+	}
 	if base_incomplete {
 		dup := false
 		for entry in c.pending_heritage_merges {
@@ -1734,12 +1969,94 @@ _merge_base_type_into_object :: proc(c: ^Checker, dst_id, base_id: ct.Type_Id) {
 // =============================================================================
 
 @(private = "file")
+_Deferred_Class_Prop :: struct {
+	file_id:     binder.File_Id,
+	name:        str.Atom,
+	value:       ast.Expr,
+	is_readonly: bool,
+}
+
+@(private = "file")
+_Deferred_Class_Getter :: struct {
+	file_id: binder.File_Id,
+	name:    str.Atom,
+	body:    ^ast.Function_Body,
+}
+
+@(private = "file")
+_Deferred_Class_Method :: struct {
+	file_id: binder.File_Id,
+	sig_id:  ct.Sig_Id,
+	fn:      ^ast.Function_Node,
+}
+
+@(private = "file")
+_Deferred_Class_Inferences :: struct {
+	props:   [dynamic]_Deferred_Class_Prop,
+	getters: [dynamic]_Deferred_Class_Getter,
+	methods: [dynamic]_Deferred_Class_Method,
+}
+
+@(private = "file")
+_deferred_class_inferences_destroy :: proc(d: ^_Deferred_Class_Inferences) {
+	if d.props.allocator.procedure != nil {
+		delete(d.props)
+	}
+	if d.getters.allocator.procedure != nil {
+		delete(d.getters)
+	}
+	if d.methods.allocator.procedure != nil {
+		delete(d.methods)
+	}
+}
+
+@(private = "file")
+_run_deferred_class_inferences :: proc(
+	c: ^Checker,
+	inst_id: ct.Type_Id,
+	d: ^_Deferred_Class_Inferences,
+) {
+	for item in d.props {
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, item.file_id) {
+			c.diags = nil
+		}
+		init_t := check_expr(c, item.file_id, item.value)
+		pt := ct.get_regular_type(&c.store, init_t) if item.is_readonly else widen_fresh_type(c, init_t)
+		if prop, ok := ct.object_find_prop(ct.store_object(&c.store, inst_id), item.name); ok {
+			prop.type_id = pt
+		}
+		c.diags = save_diags
+	}
+	for item in d.getters {
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, item.file_id) {
+			c.diags = nil
+		}
+		ret_t := _infer_function_body_return_type(c, item.file_id, item.body, false, false)
+		if prop, ok := ct.object_find_prop(ct.store_object(&c.store, inst_id), item.name); ok {
+			prop.type_id = ret_t
+		}
+		c.diags = save_diags
+	}
+	for item in d.methods {
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, item.file_id) {
+			c.diags = nil
+		}
+		_finish_function_node_signature_inference(c, item.file_id, item.fn, item.sig_id)
+		c.diags = save_diags
+	}
+}
+
+@(private = "file")
 _populate_class_instance_members :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	inst_id: ct.Type_Id,
 	cls: ^ast.Class_Node,
 	cls_sym: binder.Symbol_Id,
+	deferred: ^_Deferred_Class_Inferences,
 ) {
 	if cls == nil || cls.body == nil {
 		return
@@ -1784,11 +2101,17 @@ _populate_class_instance_members :: proc(
 			}
 			pt := get_type_from_type_annotation(c, file_id, el.type_annotation)
 			if pt == ct.TYPE_NONE {
+				pt = ct.TYPE_ANY
 				if el.value != nil {
-					init_t := check_expr(c, file_id, el.value)
-					pt = ct.get_regular_type(&c.store, init_t) if (.Readonly in el.flags) else widen_fresh_type(c, init_t)
-				} else {
-					pt = ct.TYPE_ANY
+					if deferred.props.allocator.procedure == nil {
+						deferred.props, _ = make([dynamic]_Deferred_Class_Prop, 0, 4, c.heap_alloc)
+					}
+					_, _ = append(&deferred.props, _Deferred_Class_Prop{
+						file_id     = file_id,
+						name        = key_atom,
+						value       = el.value,
+						is_readonly = .Readonly in el.flags,
+					})
 				}
 			}
 			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
@@ -1810,10 +2133,17 @@ _populate_class_instance_members :: proc(
 			}
 			pt := get_type_from_type_annotation(c, file_id, el.type_annotation)
 			if pt == ct.TYPE_NONE {
+				pt = ct.TYPE_ANY
 				if el.value != nil {
-					pt = widen_fresh_type(c, check_expr(c, file_id, el.value))
-				} else {
-					pt = ct.TYPE_ANY
+					if deferred.props.allocator.procedure == nil {
+						deferred.props, _ = make([dynamic]_Deferred_Class_Prop, 0, 4, c.heap_alloc)
+					}
+					_, _ = append(&deferred.props, _Deferred_Class_Prop{
+						file_id     = file_id,
+						name        = key_atom,
+						value       = el.value,
+						is_readonly = false,
+					})
 				}
 			}
 			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
@@ -1896,7 +2226,15 @@ _populate_class_instance_members :: proc(
 			if el.kind == .Get {
 				ret_t := get_type_from_type_annotation(c, file_id, el.value.return_type)
 				if ret_t == ct.TYPE_NONE {
-					ret_t = _infer_function_body_return_type(c, file_id, el.value.body, false, false)
+					ret_t = ct.TYPE_ANY
+					if deferred.getters.allocator.procedure == nil {
+						deferred.getters, _ = make([dynamic]_Deferred_Class_Getter, 0, 4, c.heap_alloc)
+					}
+					_, _ = append(&deferred.getters, _Deferred_Class_Getter{
+						file_id = file_id,
+						name    = key_atom,
+						body    = el.value.body,
+					})
 				}
 				obj := ct.store_object(&c.store, inst_id)
 				if existing, ok := ct.object_find_prop(obj, key_atom); ok {
@@ -1943,15 +2281,49 @@ _populate_class_instance_members :: proc(
 			}
 
 			// Regular / overloaded class method.
-			sig_id := _build_function_node_signature(c, file_id, el.value, true)
+			// Skip implementation body immediately when overload signatures already exist!
 			obj := ct.store_object(&c.store, inst_id)
 			if existing, ok := ct.object_find_prop(obj, key_atom); ok && (.Method in existing.flags) {
-				if el.value.body == nil {
-					if m_obj := ct.store_object(&c.store, existing.type_id); m_obj != nil {
-						_, _ = append(&m_obj.call_sigs, sig_id)
-					}
+				if el.value.body != nil {
+					continue
+				}
+				sig_id := _build_signature_from_parts(
+					c,
+					file_id,
+					el.value.id,
+					el.value.type_parameters,
+					el.value.this_param,
+					el.value.params,
+					el.value.return_type,
+					true,
+					false,
+				)
+				if m_obj := ct.store_object(&c.store, existing.type_id); m_obj != nil {
+					_, _ = append(&m_obj.call_sigs, sig_id)
 				}
 				continue
+			}
+
+			sig_id := _build_signature_from_parts(
+				c,
+				file_id,
+				el.value.id,
+				el.value.type_parameters,
+				el.value.this_param,
+				el.value.params,
+				el.value.return_type,
+				true,
+				false,
+			)
+			if el.value.body != nil && (el.value.return_type == nil || _is_js_file_id(c, file_id)) {
+				if deferred.methods.allocator.procedure == nil {
+					deferred.methods, _ = make([dynamic]_Deferred_Class_Method, 0, 8, c.heap_alloc)
+				}
+				_, _ = append(&deferred.methods, _Deferred_Class_Method{
+					file_id = file_id,
+					sig_id  = sig_id,
+					fn      = el.value,
+				})
 			}
 			fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 			if f_err != nil {
@@ -1969,6 +2341,16 @@ _populate_class_instance_members :: proc(
 			}, store_alloc)
 		}
 	}
+}
+
+@(private = "file")
+_set_or_add_ctor_prop :: proc(c: ^Checker, ctor_obj_id: ct.Type_Id, info: ct.Prop_Info) {
+	obj := ct.store_object(&c.store, ctor_obj_id)
+	if existing, ok := ct.object_find_prop(obj, info.name); ok {
+		existing^ = info
+		return
+	}
+	_ = ct.object_add_prop(obj, info, c.store.alloc)
 }
 
 @(private = "file", require_results)
@@ -2006,173 +2388,47 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 
 	is_abstract := .Abstract in cls.flags
 	inst_obj := ct.store_object(&c.store, inst_type)
+	// `inst_obj.type_params` is an immutable arena-backed slice on `c.store.alloc`; safe to share across ctor sigs.
 	cls_tparams: []ct.Type_Id
 	if inst_obj != nil && len(inst_obj.type_params) > 0 {
-		cls_tparams, _ = make([]ct.Type_Id, len(inst_obj.type_params), c.heap_alloc)
-		copy(cls_tparams, inst_obj.type_params)
+		cls_tparams = inst_obj.type_params
 	}
-	defer delete(cls_tparams, c.heap_alloc)
 
 	has_explicit_ctor := false
 	ctor_sigs, _ := make([dynamic]ct.Sig_Id, 0, 2, store_alloc)
 
+	// Phase 1: Collect explicit `constructor` signatures FIRST (without evaluating static initializers).
 	if cls.body != nil {
 		for elem in cls.body.body {
-			switch el in elem {
-			case ^ast.Static_Block:
-				if el != nil && len(cls_tparams) > 0 {
-					_check_static_block_class_tparams(c, cls_file, el, cls_tparams)
-				}
-
-			case ^ast.Ts_Index_Signature:
-				if el != nil && el.static && len(cls_tparams) > 0 {
-					if len(el.parameters) > 0 && el.parameters[0] != nil && el.parameters[0].type_annotation != nil {
-						kt := get_type_from_type_annotation(c, cls_file, el.parameters[0].type_annotation)
-						if _type_refs_any_type_param(c, kt, cls_tparams, 0) {
-							emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
-						}
-					}
-					if el.type_annotation != nil {
-						vt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
-						if _type_refs_any_type_param(c, vt, cls_tparams, 0) {
-							emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
-						}
-					}
-				}
-
-			case ^ast.Property_Definition:
-				if el == nil || (.Static not_in el.flags) {
-					continue
-				}
-				key_atom, key_ok := _property_key_atom(c, cls_file, el.key, .Computed in el.flags)
-				if !key_ok {
-					continue
-				}
-				pt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
-				if pt == ct.TYPE_NONE {
-					if el.value != nil {
-						init_t := check_expr(c, cls_file, el.value)
-						pt = ct.get_regular_type(&c.store, init_t) if (.Readonly in el.flags) else widen_fresh_type(c, init_t)
-					} else {
-						pt = ct.TYPE_ANY
-					}
-				}
-				if len(cls_tparams) > 0 && _type_refs_any_type_param(c, pt, cls_tparams, 0) {
-					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
-				}
-				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
-				_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
-					name    = key_atom,
-					type_id = pt,
-					symbol  = _node_symbol(c, cls_file, el.id),
-					decl    = binder.Node_Ref{file = cls_file, node = el.id},
-					flags   = pflags,
-				}, store_alloc)
-
-			case ^ast.Accessor_Property:
-				if el == nil || (.Static not_in el.flags) {
-					continue
-				}
-				key_atom, key_ok := _property_key_atom(c, cls_file, el.key, .Computed in el.flags)
-				if !key_ok {
-					continue
-				}
-				pt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
-				if pt == ct.TYPE_NONE {
-					if el.value != nil {
-						pt = widen_fresh_type(c, check_expr(c, cls_file, el.value))
-					} else {
-						pt = ct.TYPE_ANY
-					}
-				}
-				if len(cls_tparams) > 0 && _type_refs_any_type_param(c, pt, cls_tparams, 0) {
-					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
-				}
-				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
-				_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
-					name    = key_atom,
-					type_id = pt,
-					symbol  = _node_symbol(c, cls_file, el.id),
-					decl    = binder.Node_Ref{file = cls_file, node = el.id},
-					flags   = pflags,
-				}, store_alloc)
-
-			case ^ast.Method_Definition:
-				if el == nil || el.value == nil {
-					continue
-				}
-				if el.kind == .Constructor {
-					has_explicit_ctor = true
-					sig_id := _build_signature_from_parts(
-						c,
-						cls_file,
-						el.id,
-						nil,
-						nil,
-						el.value.params,
-						nil,
-						false,
-						is_abstract,
-					)
-					if sig := ct.store_signature(&c.store, sig_id); sig != nil {
-						sig.return_type = inst_type
-						if len(cls_tparams) > 0 {
-							tp_c, _ := make([]ct.Type_Id, len(cls_tparams), store_alloc)
-							copy(tp_c, cls_tparams)
-							sig.type_params = tp_c
-						}
-					}
-					_, _ = append(&ctor_sigs, sig_id)
-					continue
-				}
-				if .Static not_in el.flags {
-					continue
-				}
-				key_atom, key_ok := _property_key_atom(c, cls_file, el.key, .Computed in el.flags)
-				if !key_ok {
-					continue
-				}
-				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
-				if el.kind == .Get {
-					ret_t := get_type_from_type_annotation(c, cls_file, el.value.return_type)
-					if ret_t == ct.TYPE_NONE {
-						ret_t = _infer_function_body_return_type(c, cls_file, el.value.body, false, false)
-					}
-					if len(cls_tparams) > 0 && _type_refs_any_type_param(c, ret_t, cls_tparams, 0) {
-						emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
-					}
-					_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
-						name    = key_atom,
-						type_id = ret_t,
-						symbol  = _node_symbol(c, cls_file, el.id),
-						decl    = binder.Node_Ref{file = cls_file, node = el.id},
-						flags   = pflags | {.Get_Accessor, .Readonly},
-					}, store_alloc)
-					continue
-				}
-				sig_id := _build_function_node_signature(c, cls_file, el.value, true)
-				if len(cls_tparams) > 0 && _sig_refs_any_type_param(c, sig_id, cls_tparams, 0) {
-					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
-				}
-				fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
-				if f_err == nil {
-					fn_data := ct.store_object(&c.store, fn_obj)
-					fn_data.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, store_alloc)
-					_, _ = append(&fn_data.call_sigs, sig_id)
-					_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
-						name    = key_atom,
-						type_id = fn_obj,
-						symbol  = _node_symbol(c, cls_file, el.id),
-						decl    = binder.Node_Ref{file = cls_file, node = el.id},
-						flags   = pflags | {.Method},
-					}, store_alloc)
+			el, is_md := elem.(^ast.Method_Definition)
+			if !is_md || el == nil || el.value == nil || el.kind != .Constructor {
+				continue
+			}
+			has_explicit_ctor = true
+			sig_id := _build_signature_from_parts(
+				c,
+				cls_file,
+				el.id,
+				nil,
+				nil,
+				el.value.params,
+				nil,
+				false,
+				is_abstract,
+			)
+			if sig := ct.store_signature(&c.store, sig_id); sig != nil {
+				sig.return_type = inst_type
+				if len(cls_tparams) > 0 {
+					tp_c, _ := make([]ct.Type_Id, len(cls_tparams), store_alloc)
+					copy(tp_c, cls_tparams)
+					sig.type_params = tp_c
 				}
 			}
+			_, _ = append(&ctor_sigs, sig_id)
 		}
 	}
 
-	// Default constructor (inherited from base class or empty `new () => Instance`),
-	// plus generic mixin support when `extends Base` has a Type_Parameter constructor type `TBase`.
+	// Inherit base class construct signatures & static properties (and generic mixin intersection).
 	mixin_base_tp := ct.TYPE_NONE
 	if cls.super_class != nil {
 		base_ctor_t := check_expr(c, cls_file, cls.super_class)
@@ -2237,21 +2493,79 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 				defer if bsigs_heap {
 					delete(bsigs, c.heap_alloc)
 				}
-				// Inherit static props from base constructor.
+				// Inherit static props from base constructor (own static props overwrite below).
 				for p in bprops {
 					if _, exists := ct.object_find_prop(ct.store_object(&c.store, ctor_obj_id), p.name); !exists {
 						_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), p, store_alloc)
 					}
 				}
 				if !has_explicit_ctor {
+					// Only instantiate inherited constructor parameters when at least one base
+					// construct signature actually has BOTH type parameters AND formal parameters!
+					needs_param_inst := false
+					for bsig_id in bsigs {
+						if bsig := ct.store_signature(&c.store, bsig_id); bsig != nil && len(bsig.type_params) > 0 && len(bsig.params) > 0 {
+							needs_param_inst = true
+							break
+						}
+					}
+
+					super_args_stack: [8]ct.Type_Id = ---
+					super_args: []ct.Type_Id
+					super_args_heap := false
+					if needs_param_inst && cls.super_type_arguments != nil && len(cls.super_type_arguments.params) > 0 {
+						super_args, super_args_heap = _stack_or_heap_alloc(ct.Type_Id, super_args_stack[:], len(cls.super_type_arguments.params), c.heap_alloc)
+						for ta, ti in cls.super_type_arguments.params {
+							super_args[ti] = get_type_from_type_node(c, cls_file, ta)
+						}
+					}
+					defer if super_args_heap {
+						delete(super_args, c.heap_alloc)
+					}
+
 					for bsig_id in bsigs {
 						if bsig := ct.store_signature(&c.store, bsig_id); bsig != nil {
 							derived_sig := bsig^
+							if needs_param_inst && len(bsig.type_params) > 0 && len(bsig.params) > 0 {
+								tp_count := len(bsig.type_params)
+								b_tps_stack: [8]ct.Type_Id = ---
+								b_tps, b_tps_heap := _stack_or_heap_copy(bsig.type_params, b_tps_stack[:], c.heap_alloc)
+								b_args_stack: [8]ct.Type_Id = ---
+								b_args, b_args_heap := _stack_or_heap_alloc(ct.Type_Id, b_args_stack[:], tp_count, c.heap_alloc)
+								if len(b_tps) == tp_count && len(b_args) == tp_count {
+									for i in 0 ..< tp_count {
+										if i < len(super_args) {
+											b_args[i] = super_args[i]
+										} else if tpd := ct.store_type_param(&c.store, b_tps[i]); tpd != nil && tpd.default_type != ct.TYPE_NONE {
+											b_args[i] = tpd.default_type
+										} else {
+											b_args[i] = ct.TYPE_ANY
+										}
+									}
+									if smapper, m_err := ct.make_array_mapper(&c.store, b_tps, b_args); m_err == nil && smapper != ct.MAPPER_ID_NONE {
+										// Instantiate only parameter types (return_type and type_params are overwritten below).
+										orig_params := ct.store_signature(&c.store, bsig_id).params
+										inst_params, ip_err := make([]ct.Param_Info, len(orig_params), store_alloc)
+										if ip_err == nil {
+											for pi in 0 ..< len(orig_params) {
+												pinfo := ct.store_signature(&c.store, bsig_id).params[pi]
+												pinfo.type_id = instantiate_type(c, pinfo.type_id, smapper)
+												inst_params[pi] = pinfo
+											}
+											derived_sig.params = inst_params
+										}
+									}
+								}
+								if b_tps_heap {
+									delete(b_tps, c.heap_alloc)
+								}
+								if b_args_heap {
+									delete(b_args, c.heap_alloc)
+								}
+							}
 							derived_sig.return_type = inst_type
 							derived_sig.is_abstract = is_abstract
-							if len(cls_tparams) > 0 {
-								derived_sig.type_params = cls_tparams
-							}
+							derived_sig.type_params = cls_tparams
 							new_sid, _ := ct.store_add_signature(&c.store, derived_sig)
 							_, _ = append(&ctor_sigs, new_sid)
 						}
@@ -2272,19 +2586,159 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 
 	ct.store_object(&c.store, ctor_obj_id).construct_sigs = ctor_sigs
 
+	// Cache the constructor type BEFORE evaluating static member initializers / methods so
+	// self-referencing factories (`static create = (issues) => new ZodError(issues)`) resolve
+	// cleanly to `ctor_obj_id` with full `construct_sigs` and zero bogus `T3157 circular_type`!
+	final_ctor_t := ctor_obj_id
+	if mixin_base_tp != ct.TYPE_NONE {
+		final_ctor_t, _ = ct.make_intersection2(&c.store, ctor_obj_id, mixin_base_tp)
+	}
+	c.symbol_types[sym.id] = final_ctor_t
+
+	// Phase 2: Populate own static properties, accessors, methods, static blocks, and merged namespace exports.
+	save_cls := c.cur_class_sym
+	save_this := c.cur_this_type
+	c.cur_class_sym = sym.id
+	c.cur_this_type = final_ctor_t
+	defer {
+		c.cur_class_sym = save_cls
+		c.cur_this_type = save_this
+	}
+
+	if cls.body != nil {
+		for elem in cls.body.body {
+			switch el in elem {
+			case ^ast.Static_Block:
+				if el != nil && len(cls_tparams) > 0 {
+					_check_static_block_class_tparams(c, cls_file, el, cls_tparams)
+				}
+
+			case ^ast.Ts_Index_Signature:
+				if el != nil && el.static && len(cls_tparams) > 0 {
+					if len(el.parameters) > 0 && el.parameters[0] != nil && el.parameters[0].type_annotation != nil {
+						kt := get_type_from_type_annotation(c, cls_file, el.parameters[0].type_annotation)
+						if _type_refs_any_type_param(c, kt, cls_tparams, 0) {
+							emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+						}
+					}
+					if el.type_annotation != nil {
+						vt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
+						if _type_refs_any_type_param(c, vt, cls_tparams, 0) {
+							emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+						}
+					}
+				}
+
+			case ^ast.Property_Definition:
+				if el == nil || (.Static not_in el.flags) {
+					continue
+				}
+				key_atom, key_ok := _property_key_atom(c, cls_file, el.key, .Computed in el.flags)
+				if !key_ok {
+					continue
+				}
+				pt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
+				if pt == ct.TYPE_NONE {
+					if el.value != nil {
+						init_t := check_expr(c, cls_file, el.value)
+						pt = ct.get_regular_type(&c.store, init_t) if (.Readonly in el.flags) else widen_fresh_type(c, init_t)
+					} else {
+						pt = ct.TYPE_ANY
+					}
+				}
+				if len(cls_tparams) > 0 && _type_refs_any_type_param(c, pt, cls_tparams, 0) {
+					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+				}
+				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+				_set_or_add_ctor_prop(c, ctor_obj_id, ct.Prop_Info{
+					name    = key_atom,
+					type_id = pt,
+					symbol  = _node_symbol(c, cls_file, el.id),
+					decl    = binder.Node_Ref{file = cls_file, node = el.id},
+					flags   = pflags,
+				})
+
+			case ^ast.Accessor_Property:
+				if el == nil || (.Static not_in el.flags) {
+					continue
+				}
+				key_atom, key_ok := _property_key_atom(c, cls_file, el.key, .Computed in el.flags)
+				if !key_ok {
+					continue
+				}
+				pt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
+				if pt == ct.TYPE_NONE {
+					if el.value != nil {
+						pt = widen_fresh_type(c, check_expr(c, cls_file, el.value))
+					} else {
+						pt = ct.TYPE_ANY
+					}
+				}
+				if len(cls_tparams) > 0 && _type_refs_any_type_param(c, pt, cls_tparams, 0) {
+					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+				}
+				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+				_set_or_add_ctor_prop(c, ctor_obj_id, ct.Prop_Info{
+					name    = key_atom,
+					type_id = pt,
+					symbol  = _node_symbol(c, cls_file, el.id),
+					decl    = binder.Node_Ref{file = cls_file, node = el.id},
+					flags   = pflags,
+				})
+
+			case ^ast.Method_Definition:
+				if el == nil || el.value == nil || el.kind == .Constructor || (.Static not_in el.flags) {
+					continue
+				}
+				key_atom, key_ok := _property_key_atom(c, cls_file, el.key, .Computed in el.flags)
+				if !key_ok {
+					continue
+				}
+				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
+				if el.kind == .Get {
+					ret_t := get_type_from_type_annotation(c, cls_file, el.value.return_type)
+					if ret_t == ct.TYPE_NONE {
+						ret_t = _infer_function_body_return_type(c, cls_file, el.value.body, false, false)
+					}
+					if len(cls_tparams) > 0 && _type_refs_any_type_param(c, ret_t, cls_tparams, 0) {
+						emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+					}
+					_set_or_add_ctor_prop(c, ctor_obj_id, ct.Prop_Info{
+						name    = key_atom,
+						type_id = ret_t,
+						symbol  = _node_symbol(c, cls_file, el.id),
+						decl    = binder.Node_Ref{file = cls_file, node = el.id},
+						flags   = pflags | {.Get_Accessor, .Readonly},
+					})
+					continue
+				}
+				sig_id := _build_function_node_signature(c, cls_file, el.value, true)
+				if len(cls_tparams) > 0 && _sig_refs_any_type_param(c, sig_id, cls_tparams, 0) {
+					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+				}
+				fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+				if f_err == nil {
+					fn_data := ct.store_object(&c.store, fn_obj)
+					fn_data.call_sigs = make([dynamic]ct.Sig_Id, 0, 1, store_alloc)
+					_, _ = append(&fn_data.call_sigs, sig_id)
+					_set_or_add_ctor_prop(c, ctor_obj_id, ct.Prop_Info{
+						name    = key_atom,
+						type_id = fn_obj,
+						symbol  = _node_symbol(c, cls_file, el.id),
+						decl    = binder.Node_Ref{file = cls_file, node = el.id},
+						flags   = pflags | {.Method},
+					})
+				}
+			}
+		}
+	}
+
 	// If class is merged with a namespace, expose the namespace's exported values as static properties!
 	if (sym.flags & binder.SYMBOL_MODULE_MASK) != {} && sym.exports != binder.SYMBOL_TABLE_ID_NONE {
-		if mixin_base_tp == ct.TYPE_NONE {
-			c.symbol_types[sym.id] = ctor_obj_id
-		}
 		_populate_merged_namespace_exports(c, ctor_obj_id, sym.exports, true)
 	}
 
-	if mixin_base_tp != ct.TYPE_NONE {
-		inter, _ := ct.make_intersection2(&c.store, ctor_obj_id, mixin_base_tp)
-		return inter
-	}
-	return ctor_obj_id
+	return final_ctor_t
 }
 
 // Populate exported value members of a namespace merged with a class or enum into `obj_id`,
@@ -3028,8 +3482,10 @@ _build_namespace_value_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 		_populate_exports_into_object(c, obj_id, sym.exports)
 	}
 
-	// Include `export * from "..."` exports for external file module symbols.
-	if len(sym.declarations) > 0 {
+	// Include `export * from "..."` exports for unlinked external file module symbols
+	// (when `c.pb.linked` is true, Pass 5 has already materialized all unambiguous star exports
+	// into `sym.exports` while excluding ambiguous exports and preserving type-only aliases).
+	if !c.pb.linked && len(sym.declarations) > 0 {
 		ref := sym.declarations[0]
 		if f := binder.get_file(c.pb, ref.file); f != nil && f.module_symbol == sym.id {
 			visited_files: [dynamic; 32]binder.File_Id
@@ -3093,7 +3549,7 @@ _populate_star_exports_into_object :: proc(
 		return
 	}
 	for se in f.star_exports {
-		if se.is_type_only {
+		if se.owner_sym != binder.SYMBOL_ID_NONE || se.is_type_only {
 			continue
 		}
 		target_fid, ok := binder.program_binder_get_module_edge(c.pb, file_id, se.specifier)
