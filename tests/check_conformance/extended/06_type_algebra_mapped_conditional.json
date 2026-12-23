@@ -1,0 +1,577 @@
+{
+  "category": "ext_type_algebra_mapped_conditional",
+  "cases": [
+    {
+      "id": "ext06_cond_distributive_never_ok",
+      "description": "Distributive conditional over never yields never, while tuple-wrapped does not distribute",
+      "expect_error": false,
+      "tags": [
+        "conditional",
+        "distributive"
+      ],
+      "files": {
+        "index.ts": "type Dist<T> = T extends unknown ? [T] : never;\ntype NonDist<T> = [T] extends [never] ? true : false;\ntype IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;\n\nexport const a: NonDist<never> = true;\nexport const b: NonDist<string> = false;\nexport const c: IsUnion<string | number> = true;\nexport const d: IsUnion<string> = false;\ntype Empty = Dist<never>;\nexport function acceptEmpty(x: Empty): never { return x; }\n"
+      }
+    },
+    {
+      "id": "ext06_cond_is_union_mismatch_err",
+      "description": "IsUnion<string> evaluates to false and rejects true",
+      "expect_error": true,
+      "tags": [
+        "conditional",
+        "distributive"
+      ],
+      "files": {
+        "index.ts": "type IsUnion<T, U = T> = T extends unknown ? ([U] extends [T] ? false : true) : never;\nexport const bad: IsUnion<string> = true;\n"
+      }
+    },
+    {
+      "id": "ext06_cond_nondist_tuple_ok",
+      "description": "Non-distributive [T] extends [string | number] checks entire union at once",
+      "expect_error": false,
+      "tags": [
+        "conditional",
+        "non-distributive"
+      ],
+      "files": {
+        "index.ts": "type Wrap<T> = [T] extends [string] ? 'all-str' : 'mixed';\nexport const r1: Wrap<'a' | 'b'> = 'all-str';\nexport const r2: Wrap<string | number> = 'mixed';\n"
+      }
+    },
+    {
+      "id": "ext06_cond_nondist_tuple_err",
+      "description": "Non-distributive conditional rejects wrong branch result for union",
+      "expect_error": true,
+      "tags": [
+        "conditional",
+        "non-distributive"
+      ],
+      "files": {
+        "index.ts": "type Wrap<T> = [T] extends [string] ? 'all-str' : 'mixed';\nexport const bad: Wrap<string | number> = 'all-str';\n"
+      }
+    },
+    {
+      "id": "ext06_infer_extends_num_from_str_ok",
+      "description": "TS 4.8 infer N extends number parses numeric literal type from template string",
+      "expect_error": false,
+      "tags": [
+        "conditional",
+        "infer",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "type ParseNum<S extends string> = S extends `${infer N extends number}` ? N : never;\nexport const n1: ParseNum<'42'> = 42;\nexport const n2: ParseNum<'-7'> = -7;\n"
+      }
+    },
+    {
+      "id": "ext06_infer_extends_num_from_str_err",
+      "description": "TS 4.8 infer N extends number yields never for non-numeric string",
+      "expect_error": true,
+      "tags": [
+        "conditional",
+        "infer",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "type ParseNum<S extends string> = S extends `${infer N extends number}` ? N : never;\nexport const bad: ParseNum<'abc'> = 42;\n"
+      }
+    },
+    {
+      "id": "ext06_infer_tuple_ops_ok",
+      "description": "Recursive tuple infer for Head, Last, Init, and Reverse",
+      "expect_error": false,
+      "tags": [
+        "conditional",
+        "infer",
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "type Head<T extends readonly unknown[]> = T extends readonly [infer H, ...unknown[]] ? H : never;\ntype Last<T extends readonly unknown[]> = T extends readonly [...unknown[], infer L] ? L : never;\ntype Reverse<T extends readonly unknown[]> =\n  T extends readonly [infer H, ...infer Tail] ? [...Reverse<Tail>, H] : [];\n\nexport const h: Head<[1, 2, 3]> = 1;\nexport const l: Last<[1, 2, 3]> = 3;\nexport const r: Reverse<[1, 'a', true]> = [true, 'a', 1];\n"
+      }
+    },
+    {
+      "id": "ext06_infer_tuple_reverse_err",
+      "description": "Recursive Reverse<T> catches wrong reversed element order",
+      "expect_error": true,
+      "tags": [
+        "conditional",
+        "infer",
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "type Reverse<T extends readonly unknown[]> =\n  T extends readonly [infer H, ...infer Tail] ? [...Reverse<Tail>, H] : [];\nexport const bad: Reverse<[1, 'a', true]> = [1, 'a', true];\n"
+      }
+    },
+    {
+      "id": "ext06_infer_covariant_union_ok",
+      "description": "Multiple covariant infer positions combine into a union",
+      "expect_error": false,
+      "tags": [
+        "conditional",
+        "infer",
+        "variance"
+      ],
+      "files": {
+        "index.ts": "type ElemUnion<T> = T extends { a: infer U; b: infer U } ? U : never;\nexport const x: ElemUnion<{ a: string; b: number }> = 42;\nexport const y: ElemUnion<{ a: string; b: number }> = 'hi';\n"
+      }
+    },
+    {
+      "id": "ext06_infer_contravariant_intersection_ok",
+      "description": "Multiple contravariant infer positions combine into an intersection",
+      "expect_error": false,
+      "tags": [
+        "conditional",
+        "infer",
+        "variance"
+      ],
+      "files": {
+        "index.ts": "type ParamIntersection<T> =\n  T extends { f: (x: infer U) => void; g: (x: infer U) => void } ? U : never;\ntype Combined = ParamIntersection<{ f: (x: { a: number }) => void; g: (x: { b: string }) => void }>;\nexport const v: Combined = { a: 1, b: 'ok' };\n"
+      }
+    },
+    {
+      "id": "ext06_infer_contravariant_missing_prop_err",
+      "description": "Contravariant infer intersection requires properties from all branches",
+      "expect_error": true,
+      "tags": [
+        "conditional",
+        "infer",
+        "variance"
+      ],
+      "files": {
+        "index.ts": "type ParamIntersection<T> =\n  T extends { f: (x: infer U) => void; g: (x: infer U) => void } ? U : never;\ntype Combined = ParamIntersection<{ f: (x: { a: number }) => void; g: (x: { b: string }) => void }>;\nexport const bad: Combined = { a: 1 };\n"
+      }
+    },
+    {
+      "id": "ext06_infer_template_kv_ok",
+      "description": "Template literal infer extracts key and value separated by colon",
+      "expect_error": false,
+      "tags": [
+        "conditional",
+        "infer",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "type ParsePair<S extends string> = S extends `${infer K}:${infer V}` ? { key: K; val: V } : never;\nexport const p: ParsePair<'host:localhost'> = { key: 'host', val: 'localhost' };\n"
+      }
+    },
+    {
+      "id": "ext06_infer_template_kv_err",
+      "description": "Template literal infer rejects wrong extracted value literal",
+      "expect_error": true,
+      "tags": [
+        "conditional",
+        "infer",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "type ParsePair<S extends string> = S extends `${infer K}:${infer V}` ? { key: K; val: V } : never;\nexport const bad: ParsePair<'host:localhost'> = { key: 'host', val: 'other' };\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_homomorphic_tuple_ok",
+      "description": "Homomorphic mapped type over tuple preserves tuple structure",
+      "expect_error": false,
+      "tags": [
+        "mapped-types",
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "type Boxify<T> = { [K in keyof T]: { value: T[K] } };\nexport const boxed: Boxify<[number, string]> = [{ value: 1 }, { value: 'a' }];\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_homomorphic_preserves_optional_ok",
+      "description": "Homomorphic mapped type preserves readonly and optional modifiers automatically",
+      "expect_error": false,
+      "tags": [
+        "mapped-types"
+      ],
+      "files": {
+        "index.ts": "type Clone<T> = { [K in keyof T]: T[K] };\ninterface User { readonly id: number; bio?: string; }\nexport const u: Clone<User> = { id: 1 };\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_homomorphic_preserves_readonly_err",
+      "description": "Homomorphic mapped type preserves readonly modifier rejecting mutation",
+      "expect_error": true,
+      "tags": [
+        "mapped-types",
+        "readonly"
+      ],
+      "files": {
+        "index.ts": "type Clone<T> = { [K in keyof T]: T[K] };\ninterface User { readonly id: number; }\nconst u: Clone<User> = { id: 1 };\nu.id = 2;\nexport { u };\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_nonhomomorphic_drops_optional_err",
+      "description": "Non-homomorphic mapped type over explicit key union does NOT preserve optionality",
+      "expect_error": true,
+      "tags": [
+        "mapped-types"
+      ],
+      "files": {
+        "index.ts": "interface User { id: number; bio?: string; }\ntype Keys = keyof User;\ntype NonHomo = { [K in Keys]: User[K] };\nexport const bad: NonHomo = { id: 1 };\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_as_getters_ok",
+      "description": "Mapped type key remapping generates typed getter methods with Capitalize",
+      "expect_error": false,
+      "tags": [
+        "mapped-types",
+        "key-remapping"
+      ],
+      "files": {
+        "index.ts": "type Getters<T> = {\n  [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K];\n};\ninterface Person { name: string; age: number; }\nexport const g: Getters<Person> = {\n  getName: () => 'ada',\n  getAge: () => 36,\n};\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_as_filter_by_value_ok",
+      "description": "Mapped type key remapping filters properties by value type using never",
+      "expect_error": false,
+      "tags": [
+        "mapped-types",
+        "key-remapping"
+      ],
+      "files": {
+        "index.ts": "type PickByType<T, V> = {\n  [K in keyof T as T[K] extends V ? K : never]: T[K];\n};\ninterface Mix { a: number; b: string; c: number; d: boolean; }\nexport const onlyNums: PickByType<Mix, number> = { a: 1, c: 2 };\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_as_filter_by_value_err",
+      "description": "Filtered mapped type rejects property whose key was remapped to never",
+      "expect_error": true,
+      "tags": [
+        "mapped-types",
+        "key-remapping"
+      ],
+      "files": {
+        "index.ts": "type PickByType<T, V> = {\n  [K in keyof T as T[K] extends V ? K : never]: T[K];\n};\ninterface Mix { a: number; b: string; }\nexport const bad: PickByType<Mix, number> = { a: 1, b: 'nope' };\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_as_discriminated_union_ok",
+      "description": "Mapped type over discriminated union remaps by discriminant property E['kind']",
+      "expect_error": false,
+      "tags": [
+        "mapped-types",
+        "key-remapping",
+        "discriminated-union"
+      ],
+      "files": {
+        "index.ts": "type Event =\n  | { kind: 'click'; x: number; y: number }\n  | { kind: 'key'; code: string };\ntype Handlers = {\n  [E in Event as E['kind']]: (e: E) => void;\n};\nexport const handlers: Handlers = {\n  click: (e) => { const sum: number = e.x + e.y; void sum; },\n  key: (e) => { const c: string = e.code; void c; },\n};\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_as_discriminated_union_err",
+      "description": "Discriminated union handler map catches wrong property inside handler",
+      "expect_error": true,
+      "tags": [
+        "mapped-types",
+        "key-remapping",
+        "discriminated-union"
+      ],
+      "files": {
+        "index.ts": "type Event =\n  | { kind: 'click'; x: number }\n  | { kind: 'key'; code: string };\ntype Handlers = {\n  [E in Event as E['kind']]: (e: E) => void;\n};\nexport const handlers: Handlers = {\n  click: (e) => { const bad = e.code; void bad; },\n  key: (e) => { void e.code; },\n};\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_minus_readonly_required_ok",
+      "description": "Mapped type -readonly and -? strips readonly and optionality simultaneously",
+      "expect_error": false,
+      "tags": [
+        "mapped-types",
+        "modifiers"
+      ],
+      "files": {
+        "index.ts": "type MutableRequired<T> = { -readonly [K in keyof T]-?: T[K] };\ninterface Opts { readonly host?: string; readonly port?: number; }\nconst o: MutableRequired<Opts> = { host: 'localhost', port: 80 };\no.port = 443;\nexport { o };\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_minus_optional_missing_err",
+      "description": "Mapped type -? rejects object missing previously optional key",
+      "expect_error": true,
+      "tags": [
+        "mapped-types",
+        "modifiers"
+      ],
+      "files": {
+        "index.ts": "type Concrete<T> = { [K in keyof T]-?: T[K] };\ninterface Opts { host?: string; port?: number; }\nexport const bad: Concrete<Opts> = { host: 'localhost' };\n"
+      }
+    },
+    {
+      "id": "ext06_utility_pick_omit_partial_req_ok",
+      "description": "Composed Pick, Omit, Partial, Required, Readonly, Record work together",
+      "expect_error": false,
+      "tags": [
+        "utility-types"
+      ],
+      "files": {
+        "index.ts": "interface User { id: number; name: string; email?: string; role: 'admin' | 'user'; }\ntype UserPatch = Partial<Omit<User, 'id'>> & Pick<User, 'id'>;\ntype UserFull = Required<Readonly<User>>;\nexport const patch: UserPatch = { id: 1, name: 'bob' };\nexport const full: UserFull = { id: 1, name: 'bob', email: 'b@x.io', role: 'user' };\nexport const byRole: Record<User['role'], number> = { admin: 1, user: 5 };\n"
+      }
+    },
+    {
+      "id": "ext06_utility_pick_invalid_key_err",
+      "description": "Pick<T, K> rejects key not in keyof T",
+      "expect_error": true,
+      "tags": [
+        "utility-types"
+      ],
+      "files": {
+        "index.ts": "interface User { id: number; name: string; }\nexport type Bad = Pick<User, 'nonexistent'>;\n"
+      }
+    },
+    {
+      "id": "ext06_utility_extract_exclude_nonnull_ok",
+      "description": "Extract, Exclude, and NonNullable accurately filter union types",
+      "expect_error": false,
+      "tags": [
+        "utility-types"
+      ],
+      "files": {
+        "index.ts": "type All = 'a' | 'b' | 1 | 2 | null | undefined;\ntype Strs = Extract<All, string>;\ntype NoNull = NonNullable<All>;\ntype NonStr = Exclude<NoNull, string>;\nexport const s: Strs = 'a';\nexport const n: NonStr = 2;\n"
+      }
+    },
+    {
+      "id": "ext06_utility_exclude_mismatch_err",
+      "description": "Exclude<Union, Excluded> rejects excluded member",
+      "expect_error": true,
+      "tags": [
+        "utility-types"
+      ],
+      "files": {
+        "index.ts": "type Role = 'admin' | 'editor' | 'viewer';\ntype NonAdmin = Exclude<Role, 'admin'>;\nexport const bad: NonAdmin = 'admin';\n"
+      }
+    },
+    {
+      "id": "ext06_utility_fn_ctor_types_ok",
+      "description": "ReturnType, Parameters, ConstructorParameters, and InstanceType extract exact signatures",
+      "expect_error": false,
+      "tags": [
+        "utility-types"
+      ],
+      "files": {
+        "index.ts": "function build(host: string, port: number) { return { url: `${host}:${port}` }; }\nclass Client { constructor(public url: string, public timeout: number) {} }\n\nexport const ret: ReturnType<typeof build> = { url: 'a:1' };\nexport const params: Parameters<typeof build> = ['a', 80];\nexport const cparams: ConstructorParameters<typeof Client> = ['a:80', 1000];\nexport const inst: InstanceType<typeof Client> = new Client('a:80', 1000);\n"
+      }
+    },
+    {
+      "id": "ext06_utility_returntype_nonfn_err",
+      "description": "ReturnType<number> violates function constraint",
+      "expect_error": true,
+      "tags": [
+        "utility-types"
+      ],
+      "files": {
+        "index.ts": "export type Bad = ReturnType<number>;\n"
+      }
+    },
+    {
+      "id": "ext06_recursive_deep_readonly_ok",
+      "description": "Recursive DeepReadonly<T> handles nested objects, arrays, and primitives cleanly",
+      "expect_error": false,
+      "tags": [
+        "recursive",
+        "mapped-types",
+        "readonly"
+      ],
+      "files": {
+        "index.ts": "type DeepReadonly<T> = T extends (...args: any[]) => any\n  ? T\n  : T extends readonly (infer U)[]\n    ? readonly DeepReadonly<U>[]\n    : T extends object\n      ? { readonly [K in keyof T]: DeepReadonly<T[K]> }\n      : T;\n\ninterface State { user: { name: string; tags: string[] }; count: number; }\nexport const st: DeepReadonly<State> = { user: { name: 'a', tags: ['x'] }, count: 1 };\nexport const t0: string = st.user.tags[0];\n"
+      }
+    },
+    {
+      "id": "ext06_recursive_deep_readonly_mutate_err",
+      "description": "Recursive DeepReadonly<T> prevents mutating deeply nested property",
+      "expect_error": true,
+      "tags": [
+        "recursive",
+        "mapped-types",
+        "readonly"
+      ],
+      "files": {
+        "index.ts": "type DeepReadonly<T> = T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;\ninterface State { a: { b: { c: number } } }\nconst st: DeepReadonly<State> = { a: { b: { c: 1 } } };\nst.a.b.c = 2;\nexport { st };\n"
+      }
+    },
+    {
+      "id": "ext06_recursive_deep_partial_ok",
+      "description": "Recursive DeepPartial<T> allows omitting arbitrarily nested properties",
+      "expect_error": false,
+      "tags": [
+        "recursive",
+        "mapped-types"
+      ],
+      "files": {
+        "index.ts": "type DeepPartial<T> = T extends object ? { [K in keyof T]?: DeepPartial<T[K]> } : T;\ninterface Cfg { server: { host: string; tls: { cert: string; key: string } } }\nexport const patch: DeepPartial<Cfg> = { server: { tls: { cert: 'pem' } } };\n"
+      }
+    },
+    {
+      "id": "ext06_recursive_deep_partial_err",
+      "description": "Recursive DeepPartial<T> still rejects wrong leaf type deeply nested",
+      "expect_error": true,
+      "tags": [
+        "recursive",
+        "mapped-types"
+      ],
+      "files": {
+        "index.ts": "type DeepPartial<T> = T extends object ? { [K in keyof T]?: DeepPartial<T[K]> } : T;\ninterface Cfg { server: { host: string; port: number } }\nexport const bad: DeepPartial<Cfg> = { server: { port: 'not-num' } };\n"
+      }
+    },
+    {
+      "id": "ext06_recursive_path_keys_value_ok",
+      "description": "Recursive PathKeys<T> and PathValue<T, P> resolve dot-separated nested property paths",
+      "expect_error": false,
+      "tags": [
+        "recursive",
+        "template-literal",
+        "conditional"
+      ],
+      "files": {
+        "index.ts": "type PathKeys<T> = T extends object\n  ? { [K in keyof T & string]: T[K] extends object ? K | `${K}.${PathKeys<T[K]>}` : K }[keyof T & string]\n  : never;\n\ntype PathValue<T, P extends string> =\n  P extends `${infer K}.${infer Rest}`\n    ? K extends keyof T ? PathValue<T[K], Rest> : never\n    : P extends keyof T ? T[P] : never;\n\ninterface Tree { db: { host: string; pool: { max: number } }; debug: boolean; }\nexport const k1: PathKeys<Tree> = 'db.pool.max';\nexport const v1: PathValue<Tree, 'db.pool.max'> = 16;\nexport const v2: PathValue<Tree, 'db.host'> = 'localhost';\n"
+      }
+    },
+    {
+      "id": "ext06_recursive_path_keys_invalid_err",
+      "description": "Recursive PathKeys<T> rejects non-existent nested dot path",
+      "expect_error": true,
+      "tags": [
+        "recursive",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "type PathKeys<T> = T extends object\n  ? { [K in keyof T & string]: T[K] extends object ? K | `${K}.${PathKeys<T[K]>}` : K }[keyof T & string]\n  : never;\ninterface Tree { db: { host: string; port: number } }\nexport const bad: PathKeys<Tree> = 'db.timeout';\n"
+      }
+    },
+    {
+      "id": "ext06_recursive_path_value_mismatch_err",
+      "description": "Recursive PathValue<T, P> catches wrong leaf value type for valid path",
+      "expect_error": true,
+      "tags": [
+        "recursive",
+        "template-literal",
+        "conditional"
+      ],
+      "files": {
+        "index.ts": "type PathValue<T, P extends string> =\n  P extends `${infer K}.${infer Rest}`\n    ? K extends keyof T ? PathValue<T[K], Rest> : never\n    : P extends keyof T ? T[P] : never;\ninterface Tree { db: { pool: { max: number } } }\nexport const bad: PathValue<Tree, 'db.pool.max'> = 'sixteen';\n"
+      }
+    },
+    {
+      "id": "ext06_intersection_primitive_never_err",
+      "description": "Disjoint primitive intersection string & number reduces to never",
+      "expect_error": true,
+      "tags": [
+        "intersection",
+        "never"
+      ],
+      "files": {
+        "index.ts": "type Impossible = string & number;\nexport const bad: Impossible = 'nope';\n"
+      }
+    },
+    {
+      "id": "ext06_intersection_discriminant_conflict_err",
+      "description": "Object intersection with conflicting discriminant literals reduces to never",
+      "expect_error": true,
+      "tags": [
+        "intersection",
+        "never"
+      ],
+      "files": {
+        "index.ts": "type Conflict = { kind: 'a'; x: number } & { kind: 'b'; y: string };\nexport function test(c: Conflict) {\n  const n: never = c;\n  return n;\n}\nexport const bad: Conflict = { kind: 'a', x: 1, y: 's' };\n"
+      }
+    },
+    {
+      "id": "ext06_intersection_discriminant_never_assign_ok",
+      "description": "Object intersection with conflicting discriminant literal is assignable to never",
+      "expect_error": false,
+      "tags": [
+        "intersection",
+        "never"
+      ],
+      "files": {
+        "index.ts": "type Conflict = { kind: 'a'; x: number } & { kind: 'b'; y: string };\nexport function absorb(c: Conflict): never {\n  return c;\n}\n"
+      }
+    },
+    {
+      "id": "ext06_intersection_callable_with_props_ok",
+      "description": "Intersection of call signature and object properties creates callable with static fields",
+      "expect_error": false,
+      "tags": [
+        "intersection",
+        "callable"
+      ],
+      "files": {
+        "index.ts": "type CounterFn = ((step: number) => number) & { reset(): void; label: string };\nexport function use(fn: CounterFn): [number, string] {\n  fn.reset();\n  return [fn(1), fn.label];\n}\n"
+      }
+    },
+    {
+      "id": "ext06_intersection_union_distribute_ok",
+      "description": "Intersection distributes across union: (A | B) & C === (A & C) | (B & C)",
+      "expect_error": false,
+      "tags": [
+        "intersection",
+        "union"
+      ],
+      "files": {
+        "index.ts": "type A = { kind: 'a'; a: number };\ntype B = { kind: 'b'; b: string };\ntype C = { id: string };\ntype Dist = (A | B) & C;\nexport const x: Dist = { kind: 'a', a: 1, id: 'u1' };\nexport const y: Dist = { kind: 'b', b: 'hi', id: 'u2' };\n"
+      }
+    },
+    {
+      "id": "ext06_intersection_union_distribute_err",
+      "description": "Distributed intersection (A | B) & C rejects missing C property",
+      "expect_error": true,
+      "tags": [
+        "intersection",
+        "union"
+      ],
+      "files": {
+        "index.ts": "type A = { kind: 'a'; a: number };\ntype B = { kind: 'b'; b: string };\ntype C = { id: string };\ntype Dist = (A | B) & C;\nexport const bad: Dist = { kind: 'a', a: 1 };\n"
+      }
+    },
+    {
+      "id": "ext06_keyof_union_intersection_duality_ok",
+      "description": "keyof (A | B) is intersection of keys while keyof (A & B) is union of keys",
+      "expect_error": false,
+      "tags": [
+        "keyof",
+        "union",
+        "intersection"
+      ],
+      "files": {
+        "index.ts": "interface A { shared: string; onlyA: number; }\ninterface B { shared: string; onlyB: boolean; }\nexport const kUnion: keyof (A | B) = 'shared';\nexport const kInter1: keyof (A & B) = 'onlyA';\nexport const kInter2: keyof (A & B) = 'onlyB';\n"
+      }
+    },
+    {
+      "id": "ext06_keyof_union_nonshared_err",
+      "description": "keyof (A | B) rejects property present in only one branch",
+      "expect_error": true,
+      "tags": [
+        "keyof",
+        "union"
+      ],
+      "files": {
+        "index.ts": "interface A { shared: string; onlyA: number; }\ninterface B { shared: string; onlyB: boolean; }\nexport const bad: keyof (A | B) = 'onlyA';\n"
+      }
+    },
+    {
+      "id": "ext06_mapped_optional_keys_extract_ok",
+      "description": "Extract required vs optional keys using mapped conditional {} extends Pick<T, K>",
+      "expect_error": false,
+      "tags": [
+        "mapped-types",
+        "conditional"
+      ],
+      "files": {
+        "index.ts": "type OptionalKeys<T> = { [K in keyof T]-?: {} extends Pick<T, K> ? K : never }[keyof T];\ntype RequiredKeys<T> = Exclude<keyof T, OptionalKeys<T>>;\ninterface Config { host: string; port?: number; debug?: boolean; }\nexport const opt1: OptionalKeys<Config> = 'port';\nexport const opt2: OptionalKeys<Config> = 'debug';\nexport const req1: RequiredKeys<Config> = 'host';\n"
+      }
+    },
+    {
+      "id": "ext06_tuple_to_union_and_indexed_ok",
+      "description": "Tuple indexed access T[number] and object value union T[keyof T]",
+      "expect_error": false,
+      "tags": [
+        "indexed-access",
+        "as-const"
+      ],
+      "files": {
+        "index.ts": "const STATUSES = ['pending', 'active', 'closed'] as const;\ntype Status = (typeof STATUSES)[number];\nconst CODES = { ok: 200, notFound: 404 } as const;\ntype Code = (typeof CODES)[keyof typeof CODES];\nexport const s: Status = 'active';\nexport const c: Code = 404;\n"
+      }
+    }
+  ]
+}

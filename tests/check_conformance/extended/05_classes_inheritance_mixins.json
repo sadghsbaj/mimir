@@ -1,0 +1,602 @@
+{
+  "category": "ext_classes_inheritance_mixins",
+  "cases": [
+    {
+      "id": "ext05_private_cross_instance_ok",
+      "description": "private and #private members are accessible on another instance of the same class",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "private"
+      ],
+      "files": {
+        "index.ts": "class Secret {\n  private token: string;\n  #code: number;\n  constructor(token: string, code: number) {\n    this.token = token;\n    this.#code = code;\n  }\n  matches(other: Secret): boolean {\n    return this.token === other.token && this.#code === other.#code;\n  }\n}\nexport const ok: boolean = new Secret('a', 1).matches(new Secret('a', 1));\n"
+      }
+    },
+    {
+      "id": "ext05_private_external_err",
+      "description": "Accessing private property from outside declaring class fails (TS2341)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "private",
+        "ts2341"
+      ],
+      "files": {
+        "index.ts": "class Account {\n  private balance = 100;\n}\nexport const bad = new Account().balance;\n"
+      }
+    },
+    {
+      "id": "ext05_protected_subclass_ok",
+      "description": "protected member is accessible from subclass instance",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "protected"
+      ],
+      "files": {
+        "index.ts": "class Base {\n  protected secret = 42;\n}\nclass Sub extends Base {\n  reveal(): number { return this.secret; }\n}\nexport const n: number = new Sub().reveal();\n"
+      }
+    },
+    {
+      "id": "ext05_protected_external_err",
+      "description": "protected member is NOT accessible from outside class hierarchy (TS2445)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "protected",
+        "ts2445"
+      ],
+      "files": {
+        "index.ts": "class Base {\n  protected secret = 42;\n}\nexport const bad = new Base().secret;\n"
+      }
+    },
+    {
+      "id": "ext05_hash_private_nominal_err",
+      "description": "ES #private fields enforce nominal typing between structurally identical classes",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "private-field",
+        "nominal"
+      ],
+      "files": {
+        "index.ts": "class A { #x = 1; value = 0; }\nclass B { #x = 1; value = 0; }\nexport const bad: A = new B();\n"
+      }
+    },
+    {
+      "id": "ext05_static_private_ok",
+      "description": "Static #private field and method accessible inside static method and static block",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "private-field",
+        "static-block"
+      ],
+      "files": {
+        "index.ts": "class Counter {\n  static #next = 0;\n  static #inc(): number { return ++Counter.#next; }\n  static {\n    Counter.#next = 10;\n  }\n  readonly id = Counter.#inc();\n}\nexport const id: number = new Counter().id;\n"
+      }
+    },
+    {
+      "id": "ext05_static_private_external_err",
+      "description": "Static #private field cannot be accessed outside class",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "private-field"
+      ],
+      "files": {
+        "index.ts": "class Counter {\n  static #next = 0;\n}\nexport const bad = Counter.#next;\n"
+      }
+    },
+    {
+      "id": "ext05_protected_ctor_ok",
+      "description": "Class with protected constructor can be subclassed and instantiated via static factory",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "protected"
+      ],
+      "files": {
+        "index.ts": "class Base {\n  protected constructor(public readonly id: number) {}\n  static create(id: number): Base { return new Base(id); }\n}\nclass Derived extends Base {\n  constructor(id: number) { super(id); }\n}\nexport const a = Base.create(1);\nexport const b = new Derived(2);\n"
+      }
+    },
+    {
+      "id": "ext05_protected_ctor_direct_err",
+      "description": "Class with protected constructor cannot be instantiated directly with new (TS2674)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "protected",
+        "ts2674"
+      ],
+      "files": {
+        "index.ts": "class Base {\n  protected constructor(public id: number) {}\n}\nexport const bad = new Base(1);\n"
+      }
+    },
+    {
+      "id": "ext05_readonly_ctor_assign_ok",
+      "description": "readonly field can be assigned inside declaring class constructor",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "readonly"
+      ],
+      "files": {
+        "index.ts": "class Config {\n  readonly host: string;\n  constructor(host: string) {\n    this.host = host;\n  }\n}\nexport const h: string = new Config('local').host;\n"
+      }
+    },
+    {
+      "id": "ext05_readonly_subclass_ctor_err",
+      "description": "readonly field declared on base class CANNOT be assigned in subclass constructor (TS2540)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "readonly",
+        "ts2540"
+      ],
+      "files": {
+        "index.ts": "class Base {\n  readonly host: string = 'default';\n}\nclass Sub extends Base {\n  constructor() {\n    super();\n    this.host = 'override';\n  }\n}\nexport { Sub };\n"
+      }
+    },
+    {
+      "id": "ext05_readonly_method_assign_err",
+      "description": "readonly field cannot be assigned inside a class method (TS2540)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "readonly",
+        "ts2540"
+      ],
+      "files": {
+        "index.ts": "class Config {\n  readonly host = 'local';\n  reset() {\n    this.host = 'other';\n  }\n}\nexport { Config };\n"
+      }
+    },
+    {
+      "id": "ext05_readonly_nested_arrow_in_ctor_err",
+      "description": "readonly field cannot be assigned inside nested arrow function within constructor",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "readonly",
+        "ts2540"
+      ],
+      "files": {
+        "index.ts": "class Config {\n  readonly host: string;\n  constructor() {\n    this.host = 'init';\n    const mutate = () => { this.host = 'later'; };\n    mutate();\n  }\n}\nexport { Config };\n"
+      }
+    },
+    {
+      "id": "ext05_abstract_impl_ok",
+      "description": "Concrete subclass implementing abstract method, property, and getter passes",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "abstract"
+      ],
+      "files": {
+        "index.ts": "abstract class Shape {\n  abstract readonly kind: string;\n  abstract get area(): number;\n  abstract scale(factor: number): void;\n}\nclass Square extends Shape {\n  readonly kind = 'square';\n  constructor(private side: number) { super(); }\n  get area(): number { return this.side * this.side; }\n  scale(factor: number): void { this.side *= factor; }\n}\nexport const sq: Shape = new Square(4);\n"
+      }
+    },
+    {
+      "id": "ext05_abstract_missing_member_err",
+      "description": "Concrete subclass omitting abstract method fails (TS2515)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "abstract",
+        "ts2515"
+      ],
+      "files": {
+        "index.ts": "abstract class Shape {\n  abstract area(): number;\n}\nexport class Broken extends Shape {}\n"
+      }
+    },
+    {
+      "id": "ext05_abstract_new_direct_err",
+      "description": "Cannot instantiate abstract class directly with new (TS2511)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "abstract",
+        "ts2511"
+      ],
+      "files": {
+        "index.ts": "abstract class Shape {\n  abstract area(): number;\n}\nexport const bad = new Shape();\n"
+      }
+    },
+    {
+      "id": "ext05_abstract_construct_sig_ok",
+      "description": "TS 4.2 abstract construct signature accepts abstract class constructor",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "abstract"
+      ],
+      "files": {
+        "index.ts": "abstract class Base { abstract name(): string; }\ntype AbstractCtor<T = object> = abstract new (...args: any[]) => T;\nfunction register(ctor: AbstractCtor<Base>) { return ctor; }\nexport const c = register(Base);\n"
+      }
+    },
+    {
+      "id": "ext05_abstract_to_concrete_ctor_err",
+      "description": "Abstract class constructor is NOT assignable to concrete new () => Base",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "abstract"
+      ],
+      "files": {
+        "index.ts": "abstract class Base { abstract name(): string; }\nfunction make(ctor: new () => Base): Base { return new ctor(); }\nexport const bad = make(Base);\n"
+      }
+    },
+    {
+      "id": "ext05_override_valid_ok",
+      "description": "noImplicitOverride passes when subclass marks overridden method with override",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "override",
+        "noImplicitOverride"
+      ],
+      "files": {
+        "index.ts": "class Base {\n  greet(): string { return 'hi'; }\n}\nclass Sub extends Base {\n  override greet(): string { return 'hello'; }\n}\nexport const s: string = new Sub().greet();\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noImplicitOverride": true
+        }
+      }
+    },
+    {
+      "id": "ext05_override_missing_err",
+      "description": "noImplicitOverride rejects overriding method without override keyword (TS4114)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "override",
+        "noImplicitOverride",
+        "ts4114"
+      ],
+      "files": {
+        "index.ts": "class Base {\n  greet(): string { return 'hi'; }\n}\nexport class Sub extends Base {\n  greet(): string { return 'hello'; }\n}\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "noImplicitOverride": true
+        }
+      }
+    },
+    {
+      "id": "ext05_override_nonexistent_base_err",
+      "description": "override keyword on method not present in base class fails (TS4113)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "override",
+        "ts4113"
+      ],
+      "files": {
+        "index.ts": "class Base {\n  greet(): string { return 'hi'; }\n}\nexport class Sub extends Base {\n  override farewell(): string { return 'bye'; }\n}\n"
+      }
+    },
+    {
+      "id": "ext05_strict_prop_init_ok",
+      "description": "strictPropertyInitialization passes with ctor init, inline init, definite !, and | undefined",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "strictPropertyInitialization"
+      ],
+      "files": {
+        "index.ts": "class Service {\n  a = 1;\n  b: string;\n  c!: boolean;\n  d: number | undefined;\n  constructor(b: string) {\n    this.b = b;\n  }\n}\nexport const s = new Service('ok');\n"
+      }
+    },
+    {
+      "id": "ext05_strict_prop_init_missing_err",
+      "description": "strictPropertyInitialization catches uninitialized property (TS2564)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "strictPropertyInitialization",
+        "ts2564"
+      ],
+      "files": {
+        "index.ts": "export class Service {\n  endpoint: string;\n}\n"
+      }
+    },
+    {
+      "id": "ext05_strict_prop_init_helper_method_err",
+      "description": "strictPropertyInitialization catches property initialized only via helper method (TS2564)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "strictPropertyInitialization",
+        "ts2564"
+      ],
+      "files": {
+        "index.ts": "export class Service {\n  endpoint: string;\n  constructor() {\n    this.init();\n  }\n  private init() {\n    this.endpoint = 'https://example.com';\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext05_generic_class_static_own_tparam_ok",
+      "description": "Generic class static method may declare its own independent type parameter",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "class Container<T> {\n  constructor(public value: T) {}\n  static of<U>(v: U): Container<U> {\n    return new Container(v);\n  }\n}\nexport const c: Container<string> = Container.of('ok');\n"
+      }
+    },
+    {
+      "id": "ext05_generic_class_static_tparam_err",
+      "description": "Static member cannot reference class type parameter (TS2302)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "generics",
+        "ts2302"
+      ],
+      "files": {
+        "index.ts": "export class Container<T> {\n  static defaultValue: T;\n}\n"
+      }
+    },
+    {
+      "id": "ext05_class_expression_anon_ok",
+      "description": "Anonymous class expression assigned to const preserves instance and static types",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "class-expression"
+      ],
+      "files": {
+        "index.ts": "const Pair = class {\n  static tag = 'pair';\n  constructor(public a: number, public b: string) {}\n};\nconst p = new Pair(1, 'x');\nexport const res: [string, number, string] = [Pair.tag, p.a, p.b];\n"
+      }
+    },
+    {
+      "id": "ext05_poly_this_fluent_ok",
+      "description": "Polymorphic this return type preserves derived class across fluent method chains",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "polymorphic-this"
+      ],
+      "files": {
+        "index.ts": "class QueryBuilder {\n  where(_cond: string): this { return this; }\n}\nclass SqlBuilder extends QueryBuilder {\n  limit(_n: number): this { return this; }\n  build(): string { return 'SELECT 1'; }\n}\nexport const sql: string = new SqlBuilder().where('a = 1').limit(10).where('b = 2').build();\n"
+      }
+    },
+    {
+      "id": "ext05_poly_this_param_ok",
+      "description": "Polymorphic this parameter enforces same-type comparison on subclasses",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "polymorphic-this"
+      ],
+      "files": {
+        "index.ts": "class Node {\n  constructor(public id: number) {}\n  sameAs(other: this): boolean { return this.id === other.id; }\n}\nclass NamedNode extends Node {\n  constructor(id: number, public name: string) { super(id); }\n}\nconst n1 = new NamedNode(1, 'a');\nconst n2 = new NamedNode(2, 'b');\nexport const eq: boolean = n1.sameAs(n2);\n"
+      }
+    },
+    {
+      "id": "ext05_poly_this_return_base_err",
+      "description": "Returning new Base() from method returning polymorphic this fails",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "polymorphic-this"
+      ],
+      "files": {
+        "index.ts": "export class Builder {\n  clone(): this {\n    return new Builder();\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext05_poly_this_param_base_mismatch_err",
+      "description": "Passing base class instance to subclass method expecting parameter of type this fails",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "polymorphic-this"
+      ],
+      "files": {
+        "index.ts": "class Node {\n  constructor(public id: number) {}\n  sameAs(other: this): boolean { return this.id === other.id; }\n}\nclass NamedNode extends Node {\n  constructor(id: number, public name: string) { super(id); }\n}\nconst sub = new NamedNode(1, 'a');\nconst base = new Node(1);\nexport const bad = sub.sameAs(base);\n"
+      }
+    },
+    {
+      "id": "ext05_mixin_single_ok",
+      "description": "Single class mixin augments base class with new properties and methods",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "mixins"
+      ],
+      "files": {
+        "index.ts": "type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Timestamped<TBase extends Ctor>(Base: TBase) {\n  return class extends Base {\n    timestamp = Date.now();\n  };\n}\nclass User {\n  constructor(public name: string) {}\n}\nconst TimestampedUser = Timestamped(User);\nconst u = new TimestampedUser('ada');\nexport const name: string = u.name;\nexport const ts: number = u.timestamp;\n"
+      }
+    },
+    {
+      "id": "ext05_mixin_multilevel_ok",
+      "description": "Stacked multi-level mixins compose members from all layers",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "mixins"
+      ],
+      "files": {
+        "index.ts": "type Ctor<T = {}> = new (...args: any[]) => T;\nfunction Tagged<TBase extends Ctor>(Base: TBase) {\n  return class extends Base { tag = 'v1'; };\n}\nfunction Activatable<TBase extends Ctor>(Base: TBase) {\n  return class extends Base {\n    active = false;\n    activate() { this.active = true; }\n  };\n}\nclass Entity {\n  constructor(public id: number) {}\n}\nconst RichEntity = Activatable(Tagged(Entity));\nconst e = new RichEntity(7);\ne.activate();\nexport const out: [number, string, boolean] = [e.id, e.tag, e.active];\n"
+      }
+    },
+    {
+      "id": "ext05_mixin_constrained_ok",
+      "description": "Constrained mixin accesses base class property safely",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "mixins"
+      ],
+      "files": {
+        "index.ts": "type Ctor<T = {}> = new (...args: any[]) => T;\ninterface Identifiable { id: string; }\nfunction Printable<TBase extends Ctor<Identifiable>>(Base: TBase) {\n  return class extends Base {\n    label(): string { return `#${this.id}`; }\n  };\n}\nclass Item { constructor(public id: string) {} }\nconst PItem = Printable(Item);\nexport const s: string = new PItem('abc').label();\n"
+      }
+    },
+    {
+      "id": "ext05_mixin_constrained_err",
+      "description": "Constrained mixin rejects base class missing required interface member",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "mixins"
+      ],
+      "files": {
+        "index.ts": "type Ctor<T = {}> = new (...args: any[]) => T;\ninterface Identifiable { id: string; }\nfunction Printable<TBase extends Ctor<Identifiable>>(Base: TBase) {\n  return class extends Base {\n    label(): string { return `#${this.id}`; }\n  };\n}\nclass NoId { name = 'x'; }\nexport const Bad = Printable(NoId);\n"
+      }
+    },
+    {
+      "id": "ext05_auto_accessor_ok",
+      "description": "TS 4.9 ES2022 auto-accessor property supports reading, writing, and override",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "accessor"
+      ],
+      "files": {
+        "index.ts": "class Base {\n  accessor count: number = 0;\n}\nclass Sub extends Base {\n  override accessor count: number = 10;\n}\nconst s = new Sub();\ns.count = 42;\nexport const n: number = s.count;\n"
+      }
+    },
+    {
+      "id": "ext05_auto_accessor_type_err",
+      "description": "TS 4.9 auto-accessor enforces declared property type on assignment",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "accessor"
+      ],
+      "files": {
+        "index.ts": "class Box {\n  accessor count: number = 0;\n}\nconst b = new Box();\nb.count = 'wrong';\nexport { b };\n"
+      }
+    },
+    {
+      "id": "ext05_static_block_init_ok",
+      "description": "Multiple static initialization blocks can initialize static fields",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "static-block"
+      ],
+      "files": {
+        "index.ts": "class Registry {\n  static items: string[];\n  static ready: boolean;\n  static {\n    Registry.items = ['a', 'b'];\n  }\n  static {\n    Registry.ready = Registry.items.length > 0;\n  }\n}\nexport const ok: boolean = Registry.ready;\n"
+      }
+    },
+    {
+      "id": "ext05_implements_multi_ok",
+      "description": "Class implementing multiple interfaces satisfies all combined contracts",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "implements"
+      ],
+      "files": {
+        "index.ts": "interface Serializable { serialize(): string; }\ninterface Cloneable<T> { clone(): T; }\nclass Doc implements Serializable, Cloneable<Doc> {\n  constructor(public text: string) {}\n  serialize(): string { return this.text; }\n  clone(): Doc { return new Doc(this.text); }\n}\nexport const s: string = new Doc('hi').clone().serialize();\n"
+      }
+    },
+    {
+      "id": "ext05_implements_missing_err",
+      "description": "Class failing to implement member of second interface fails (TS2420)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "implements",
+        "ts2420"
+      ],
+      "files": {
+        "index.ts": "interface A { a(): void; }\ninterface B { b(): number; }\nexport class Impl implements A, B {\n  a() {}\n}\n"
+      }
+    },
+    {
+      "id": "ext05_implements_no_param_inference_err",
+      "description": "implements clause does NOT contextually type untyped method parameter (noImplicitAny)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "implements",
+        "noImplicitAny"
+      ],
+      "files": {
+        "index.ts": "interface Checker { check(s: string): boolean; }\nexport class Impl implements Checker {\n  check(s) {\n    return s.length > 0;\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext05_param_props_ok",
+      "description": "Constructor parameter properties declare public/readonly/private fields cleanly",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "parameter-properties"
+      ],
+      "files": {
+        "index.ts": "class RecordEntry {\n  constructor(\n    public readonly id: string,\n    protected version: number,\n    private hash: string,\n  ) {}\n  summary(): string {\n    return `${this.id}@${this.version}:${this.hash}`;\n  }\n}\nconst e = new RecordEntry('r1', 2, 'abc');\nexport const id: string = e.id;\nexport const s: string = e.summary();\n"
+      }
+    },
+    {
+      "id": "ext05_param_props_readonly_err",
+      "description": "public readonly parameter property cannot be mutated after construction",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "parameter-properties",
+        "readonly"
+      ],
+      "files": {
+        "index.ts": "class Entry {\n  constructor(public readonly id: string) {}\n}\nconst e = new Entry('a');\ne.id = 'b';\nexport { e };\n"
+      }
+    },
+    {
+      "id": "ext05_super_before_this_err",
+      "description": "Derived class constructor accessing this before super() fails (TS17009)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "inheritance",
+        "ts17009"
+      ],
+      "files": {
+        "index.ts": "class Base { x = 1; }\nexport class Sub extends Base {\n  constructor() {\n    this.x = 2;\n    super();\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext05_incompatible_override_sig_err",
+      "description": "Subclass method with incompatible return type fails inheritance check (TS2416)",
+      "expect_error": true,
+      "tags": [
+        "classes",
+        "inheritance",
+        "ts2416"
+      ],
+      "files": {
+        "index.ts": "class Base {\n  getId(): number { return 1; }\n}\nexport class Sub extends Base {\n  getId(): string { return 'one'; }\n}\n"
+      }
+    },
+    {
+      "id": "ext05_covariant_override_return_ok",
+      "description": "Subclass method may return a more specific subtype of base method return type",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "inheritance",
+        "variance"
+      ],
+      "files": {
+        "index.ts": "interface Animal { name: string; }\ninterface Dog extends Animal { bark(): void; }\nclass Shelter {\n  adopt(): Animal { return { name: 'pet' }; }\n}\nclass DogShelter extends Shelter {\n  adopt(): Dog { return { name: 'rex', bark() {} }; }\n}\nexport const d: Dog = new DogShelter().adopt();\n"
+      }
+    },
+    {
+      "id": "ext05_class_implements_class_ok",
+      "description": "Class with only public members can be used as an interface in implements",
+      "expect_error": false,
+      "tags": [
+        "classes",
+        "implements"
+      ],
+      "files": {
+        "index.ts": "class Point {\n  x = 0;\n  y = 0;\n}\nclass Pixel implements Point {\n  constructor(public x: number, public y: number, public color: string) {}\n}\nexport const p: Point = new Pixel(1, 2, '#fff');\n"
+      }
+    }
+  ]
+}

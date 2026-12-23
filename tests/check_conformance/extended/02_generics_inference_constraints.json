@@ -1,0 +1,577 @@
+{
+  "category": "ext_generics_inference_constraints",
+  "cases": [
+    {
+      "id": "ext02_promise_all_4tuple_ok",
+      "description": "Promise.all infers 4-element heterogeneous tuple with mixed sync and async values",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "promise",
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "export async function load() {\n  const [id, name, active, tags] = await Promise.all([\n    Promise.resolve(10),\n    Promise.resolve('ok'),\n    true,\n    Promise.resolve(['a', 'b']),\n  ]);\n  const a: number = id;\n  const b: string = name;\n  const c: boolean = active;\n  const d: string[] = tags;\n  return { a, b, c, d };\n}\n"
+      }
+    },
+    {
+      "id": "ext02_promise_all_array_ok",
+      "description": "Promise.all on homogeneous Promise<number>[] returns Promise<number[]>",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "promise"
+      ],
+      "files": {
+        "index.ts": "export async function fetchAll(ids: number[]): Promise<number[]> {\n  const tasks: Promise<number>[] = ids.map((id) => Promise.resolve(id * 2));\n  const res = await Promise.all(tasks);\n  return res;\n}\n"
+      }
+    },
+    {
+      "id": "ext02_promise_all_tuple_destructure_err",
+      "description": "Promise.all catches wrong type on destructured tuple element",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "promise",
+        "tuple"
+      ],
+      "files": {
+        "index.ts": "export async function bad() {\n  const [n, s] = await Promise.all([Promise.resolve(10), Promise.resolve('ok')]);\n  const wrong: number = s;\n  return n + wrong;\n}\n"
+      }
+    },
+    {
+      "id": "ext02_promise_allsettled_narrow_ok",
+      "description": "Promise.allSettled preserves tuple of settled results and narrows value on fulfilled",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "promise",
+        "narrowing"
+      ],
+      "files": {
+        "index.ts": "export async function run() {\n  const [a, b] = await Promise.allSettled([\n    Promise.resolve({ ok: true as const }),\n    Promise.resolve(99),\n  ]);\n  const x: true | undefined = a.status === 'fulfilled' ? a.value.ok : undefined;\n  const y: number = b.status === 'fulfilled' ? b.value : 0;\n  return { x, y };\n}\n"
+      }
+    },
+    {
+      "id": "ext02_promise_allsettled_unnarrowed_err",
+      "description": "Accessing .value on PromiseSettledResult without status check fails",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "promise"
+      ],
+      "files": {
+        "index.ts": "export async function bad() {\n  const [a] = await Promise.allSettled([Promise.resolve(42)]);\n  return a.value;\n}\n"
+      }
+    },
+    {
+      "id": "ext02_promise_race_union_ok",
+      "description": "Promise.race infers union of resolved types across tuple",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "promise"
+      ],
+      "files": {
+        "index.ts": "export async function raceIt(): Promise<number | string> {\n  const winner = await Promise.race([Promise.resolve(1), Promise.resolve('fast')]);\n  return winner;\n}\n"
+      }
+    },
+    {
+      "id": "ext02_promise_race_narrow_err",
+      "description": "Promise.race union result cannot be assigned directly to single member type",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "promise"
+      ],
+      "files": {
+        "index.ts": "export async function bad(): Promise<number> {\n  const winner = await Promise.race([Promise.resolve(1), Promise.resolve('fast')]);\n  return winner;\n}\n"
+      }
+    },
+    {
+      "id": "ext02_promise_any_union_ok",
+      "description": "Promise.any infers union of resolved element types",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "promise"
+      ],
+      "files": {
+        "index.ts": "export async function anyIt(): Promise<boolean | string> {\n  const first = await Promise.any([Promise.resolve(true), Promise.resolve('ok')]);\n  return first;\n}\n"
+      }
+    },
+    {
+      "id": "ext02_bidir_sibling_methods_ok",
+      "description": "Bidirectional inference flows inferred state from init() into sibling update/select callbacks",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "bidirectional"
+      ],
+      "files": {
+        "index.ts": "interface Machine<S, R> {\n  init: () => S;\n  update: (state: S, delta: number) => S;\n  select: (state: S) => R;\n}\ndeclare function createMachine<S, R>(m: Machine<S, R>): R;\n\nexport const out: string = createMachine({\n  init: () => ({ count: 0, label: 'hits' }),\n  update: (s, d) => ({ count: s.count + d, label: s.label }),\n  select: (s) => `${s.label}:${s.count}`,\n});\n"
+      }
+    },
+    {
+      "id": "ext02_bidir_sibling_bad_return_err",
+      "description": "Bidirectional sibling callback catches incompatible state return in update",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "bidirectional"
+      ],
+      "files": {
+        "index.ts": "interface Machine<S, R> {\n  init: () => S;\n  update: (state: S) => S;\n  select: (state: S) => R;\n}\ndeclare function createMachine<S, R>(m: Machine<S, R>): R;\n\nexport const out = createMachine({\n  init: () => ({ count: 0 }),\n  update: (_s) => ({ count: 'wrong' }),\n  select: (s) => s.count,\n});\n"
+      }
+    },
+    {
+      "id": "ext02_bidir_reverse_order_ok",
+      "description": "Context-sensitive callback before non-context-sensitive property still infers T",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "bidirectional"
+      ],
+      "files": {
+        "index.ts": "declare function handle<T>(opts: { onValue: (v: T) => string; initial: T }): string;\nexport const res: string = handle({\n  onValue: (v) => v.toFixed(2),\n  initial: 3.14,\n});\n"
+      }
+    },
+    {
+      "id": "ext02_bidir_reverse_order_err",
+      "description": "Context-sensitive callback before initial value catches wrong method call",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "bidirectional"
+      ],
+      "files": {
+        "index.ts": "declare function handle<T>(opts: { onValue: (v: T) => string; initial: T }): string;\nexport const res = handle({\n  onValue: (v) => v.toUpperCase(),\n  initial: 42,\n});\n"
+      }
+    },
+    {
+      "id": "ext02_reverse_mapped_store_ok",
+      "description": "Reverse mapped type inference extracts return types of object of getter functions",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "reverse-mapped"
+      ],
+      "files": {
+        "index.ts": "type StoreDef<T> = { [K in keyof T]: () => T[K] };\ndeclare function makeStore<T>(def: StoreDef<T>): T;\n\nconst store = makeStore({ a: () => 1, b: () => 'x', c: () => true });\nexport const a: number = store.a;\nexport const b: string = store.b;\nexport const c: boolean = store.c;\n"
+      }
+    },
+    {
+      "id": "ext02_reverse_mapped_get_set_ok",
+      "description": "Reverse mapped inference across paired get/set descriptors per key",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "reverse-mapped"
+      ],
+      "files": {
+        "index.ts": "type PropMap<T> = {\n  [K in keyof T]: { get: () => T[K]; set: (v: T[K]) => void };\n};\ndeclare function makeReactive<T>(map: PropMap<T>): T;\n\nconst state = makeReactive({\n  count: { get: () => 0, set: (v) => { const n: number = v; void n; } },\n  title: { get: () => 'hi', set: (v) => { const s: string = v; void s; } },\n});\nexport const c: number = state.count;\nexport const t: string = state.title;\n"
+      }
+    },
+    {
+      "id": "ext02_reverse_mapped_mismatch_err",
+      "description": "Reverse mapped type inference catches wrong property assignment on result",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "reverse-mapped"
+      ],
+      "files": {
+        "index.ts": "type StoreDef<T> = { [K in keyof T]: () => T[K] };\ndeclare function makeStore<T>(def: StoreDef<T>): T;\n\nconst store = makeStore({ a: () => 1, b: () => 'x' });\nexport const bad: string = store.a;\n"
+      }
+    },
+    {
+      "id": "ext02_const_tparam_nested_ok",
+      "description": "TS 5.0 <const T> preserves deeply nested object and tuple literals",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "const-type-param"
+      ],
+      "files": {
+        "index.ts": "function defineConfig<const T>(cfg: T): T {\n  return cfg;\n}\nconst c = defineConfig({ name: 'mimir', targets: ['es2022', 'dom'], flags: { strict: true } });\nexport const n: 'mimir' = c.name;\nexport const t0: 'es2022' = c.targets[0];\nexport const s: true = c.flags.strict;\n"
+      }
+    },
+    {
+      "id": "ext02_const_tparam_constrained_ok",
+      "description": "TS 5.0 <const T extends readonly string[]> constrains and preserves element union",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "const-type-param"
+      ],
+      "files": {
+        "index.ts": "function makeEnum<const T extends readonly string[]>(keys: T): T[number] {\n  return keys[0];\n}\nexport const k: 'a' | 'b' | 'c' = makeEnum(['a', 'b', 'c']);\n"
+      }
+    },
+    {
+      "id": "ext02_const_tparam_already_widened_err",
+      "description": "TS 5.0 <const T> does NOT retroactively narrow an already-widened mutable variable",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "const-type-param"
+      ],
+      "files": {
+        "index.ts": "function freeze<const T>(x: T): T { return x; }\nconst arr = ['a', 'b'];\nconst res = freeze(arr);\nexport const bad: 'a' = res[0];\n"
+      }
+    },
+    {
+      "id": "ext02_const_tparam_constraint_err",
+      "description": "TS 5.0 <const T extends readonly number[]> rejects string element",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "const-type-param"
+      ],
+      "files": {
+        "index.ts": "function nums<const T extends readonly number[]>(xs: T): T { return xs; }\nexport const bad = nums([1, 'two', 3]);\n"
+      }
+    },
+    {
+      "id": "ext02_noinfer_fsm_ok",
+      "description": "TS 5.4 NoInfer<T> validates initial state against inferred states list",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "noinfer"
+      ],
+      "files": {
+        "index.ts": "function createFSM<S extends string>(states: readonly S[], initial: NoInfer<S>): S {\n  return initial ?? states[0];\n}\nexport const st: 'idle' | 'loading' | 'done' = createFSM(['idle', 'loading', 'done'], 'idle');\n"
+      }
+    },
+    {
+      "id": "ext02_noinfer_fsm_err",
+      "description": "TS 5.4 NoInfer<T> rejects unknown initial state instead of widening S",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "noinfer"
+      ],
+      "files": {
+        "index.ts": "function createFSM<S extends string>(states: readonly S[], initial: NoInfer<S>): S {\n  return initial ?? states[0];\n}\nexport const st = createFSM(['idle', 'loading'], 'typo');\n"
+      }
+    },
+    {
+      "id": "ext02_noinfer_nested_option_ok",
+      "description": "TS 5.4 NoInfer<T> inside options object still constrains fallback value",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "noinfer"
+      ],
+      "files": {
+        "index.ts": "function pick<T>(items: T[], opts: { fallback: NoInfer<T> }): T {\n  return items[0] ?? opts.fallback;\n}\nexport const x: number = pick([1, 2, 3], { fallback: 0 });\n"
+      }
+    },
+    {
+      "id": "ext02_noinfer_nested_option_err",
+      "description": "TS 5.4 NoInfer<T> inside options object rejects mismatched fallback type",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "noinfer"
+      ],
+      "files": {
+        "index.ts": "function pick<T>(items: T[], opts: { fallback: NoInfer<T> }): T {\n  return items[0] ?? opts.fallback;\n}\nexport const bad = pick([1, 2, 3], { fallback: 'none' });\n"
+      }
+    },
+    {
+      "id": "ext02_generic_dep_default_ok",
+      "description": "Dependent generic constraints and defaults <T, K extends keyof T = keyof T>",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "default-param",
+        "constraints"
+      ],
+      "files": {
+        "index.ts": "type PropEntry<T, K extends keyof T = keyof T> = { key: K; value: T[K] };\ninterface User { id: number; name: string; }\nexport const e1: PropEntry<User> = { key: 'id', value: 1 };\nexport const e2: PropEntry<User, 'name'> = { key: 'name', value: 'ada' };\n"
+      }
+    },
+    {
+      "id": "ext02_generic_dep_default_err",
+      "description": "Dependent generic default rejects mismatched value for explicit K",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "default-param",
+        "constraints"
+      ],
+      "files": {
+        "index.ts": "type PropEntry<T, K extends keyof T = keyof T> = { key: K; value: T[K] };\ninterface User { id: number; name: string; }\nexport const bad: PropEntry<User, 'name'> = { key: 'name', value: 123 };\n"
+      }
+    },
+    {
+      "id": "ext02_generic_invalid_default_err",
+      "description": "Generic default that does not satisfy its own constraint fails (TS2344)",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "default-param",
+        "ts2344"
+      ],
+      "files": {
+        "index.ts": "export type BadBox<T extends string = number> = { value: T };\n"
+      }
+    },
+    {
+      "id": "ext02_generic_chained_constraint_ok",
+      "description": "Three-level dependent generic constraints <T, K extends keyof T, V extends T[K]>",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "constraints"
+      ],
+      "files": {
+        "index.ts": "function setField<T, K extends keyof T, V extends T[K]>(obj: T, key: K, val: V): T {\n  return { ...obj, [key]: val };\n}\nexport const u = setField({ id: 1, role: 'user' as 'user' | 'admin' }, 'role', 'admin');\n"
+      }
+    },
+    {
+      "id": "ext02_generic_chained_constraint_err",
+      "description": "Three-level dependent generic constraint rejects value not assignable to T[K]",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "constraints"
+      ],
+      "files": {
+        "index.ts": "function setField<T, K extends keyof T, V extends T[K]>(obj: T, key: K, val: V): T {\n  return { ...obj, [key]: val };\n}\nexport const bad = setField({ id: 1, role: 'user' as 'user' | 'admin' }, 'role', 'superadmin');\n"
+      }
+    },
+    {
+      "id": "ext02_generic_spread_concat_ok",
+      "description": "Generic tuple concat with [...T, ...U] preserves exact element types",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "variadic-tuple"
+      ],
+      "files": {
+        "index.ts": "function concatTuples<T extends readonly unknown[], U extends readonly unknown[]>(\n  a: T,\n  b: U,\n): [...T, ...U] {\n  return [...a, ...b];\n}\nconst merged = concatTuples([1, 'a'] as [number, string], [true] as [boolean]);\nexport const n: number = merged[0];\nexport const s: string = merged[1];\nexport const f: boolean = merged[2];\n"
+      }
+    },
+    {
+      "id": "ext02_generic_spread_surround_ok",
+      "description": "Generic tuple spread with leading and trailing fixed elements [string, ...T, boolean]",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "variadic-tuple"
+      ],
+      "files": {
+        "index.ts": "function wrap<T extends unknown[]>(...mid: T): [string, ...T, boolean] {\n  return ['start', ...mid, true];\n}\nconst w = wrap(1, 2);\nexport const head: string = w[0];\nexport const m1: number = w[1];\nexport const tail: boolean = w[3];\n"
+      }
+    },
+    {
+      "id": "ext02_generic_spread_return_mismatch_err",
+      "description": "Generic tuple spread catches reversed return order [...U, ...T] vs [...T, ...U]",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "variadic-tuple"
+      ],
+      "files": {
+        "index.ts": "export function badConcat<T extends unknown[], U extends unknown[]>(a: T, b: U): [...T, ...U] {\n  return [...b, ...a];\n}\n"
+      }
+    },
+    {
+      "id": "ext02_hof_generic_returning_generic_ok",
+      "description": "Higher-order generic function returning a second generic function preserves both type params",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "higher-order"
+      ],
+      "files": {
+        "index.ts": "function pairWith<A>(a: A): <B>(b: B) => readonly [A, B] {\n  return <B>(b: B) => [a, b] as const;\n}\nconst pairNum = pairWith(42);\nexport const p1: readonly [number, string] = pairNum('hi');\nexport const p2: readonly [number, boolean] = pairNum(true);\n"
+      }
+    },
+    {
+      "id": "ext02_hof_generic_returning_generic_err",
+      "description": "Higher-order generic function catches mismatched inner tuple type",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "higher-order"
+      ],
+      "files": {
+        "index.ts": "function pairWith<A>(a: A): <B>(b: B) => [A, B] {\n  return <B>(b: B) => [a, b];\n}\nconst pairNum = pairWith(42);\nexport const bad: [string, string] = pairNum('hi');\n"
+      }
+    },
+    {
+      "id": "ext02_hof_generic_pipeline_ok",
+      "description": "Multi-stage generic pipe infers chained types A -> B -> C -> D",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "higher-order"
+      ],
+      "files": {
+        "index.ts": "function pipe3<A, B, C, D>(a: A, f1: (x: A) => B, f2: (x: B) => C, f3: (x: C) => D): D {\n  return f3(f2(f1(a)));\n}\nexport const out: boolean = pipe3(\n  '123',\n  (s) => Number(s),\n  (n) => [n, n * 2],\n  (arr) => arr.length === 2,\n);\n"
+      }
+    },
+    {
+      "id": "ext02_hof_generic_pipeline_err",
+      "description": "Multi-stage generic pipe catches mismatch between stage 2 and stage 3",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "higher-order"
+      ],
+      "files": {
+        "index.ts": "function pipe3<A, B, C, D>(a: A, f1: (x: A) => B, f2: (x: B) => C, f3: (x: C) => D): D {\n  return f3(f2(f1(a)));\n}\nexport const out = pipe3(\n  '123',\n  (s) => Number(s),\n  (n) => n.toFixed(1),\n  (s) => s * 2,\n);\n"
+      }
+    },
+    {
+      "id": "ext02_instantiation_expr_fn_ok",
+      "description": "TS 4.7 instantiation expression specializes generic function without calling it",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "instantiation-expression"
+      ],
+      "files": {
+        "index.ts": "function identity<T>(x: T): T { return x; }\nconst idNum = identity<number>;\nexport const n: number = idNum(42);\n"
+      }
+    },
+    {
+      "id": "ext02_instantiation_expr_fn_err",
+      "description": "Instantiation expression rejects argument incompatible with specialized type arg",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "instantiation-expression"
+      ],
+      "files": {
+        "index.ts": "function identity<T>(x: T): T { return x; }\nconst idNum = identity<number>;\nexport const bad = idNum('nope');\n"
+      }
+    },
+    {
+      "id": "ext02_instantiation_expr_ctor_ok",
+      "description": "TS 4.7 instantiation expression on generic class constructor",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "instantiation-expression"
+      ],
+      "files": {
+        "index.ts": "class Box<T> {\n  constructor(public value: T) {}\n}\nconst StringBox = Box<string>;\nexport const b: Box<string> = new StringBox('hello');\n"
+      }
+    },
+    {
+      "id": "ext02_instantiation_expr_nongeneric_err",
+      "description": "Instantiation expression on non-generic function is rejected",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "instantiation-expression"
+      ],
+      "files": {
+        "index.ts": "function plain(x: number): number { return x; }\nexport const bad = plain<number>;\n"
+      }
+    },
+    {
+      "id": "ext02_variance_out_covariant_ok",
+      "description": "TS 4.7 out T covariant producer allows Producer<Dog> -> Producer<Animal>",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "variance"
+      ],
+      "files": {
+        "index.ts": "interface Animal { name: string; }\ninterface Dog extends Animal { bark(): void; }\ninterface Producer<out T> { get(): T; }\n\ndeclare const dogProd: Producer<Dog>;\nexport const animalProd: Producer<Animal> = dogProd;\n"
+      }
+    },
+    {
+      "id": "ext02_variance_out_reverse_err",
+      "description": "TS 4.7 out T covariant producer rejects Producer<Animal> -> Producer<Dog>",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "variance"
+      ],
+      "files": {
+        "index.ts": "interface Animal { name: string; }\ninterface Dog extends Animal { bark(): void; }\ninterface Producer<out T> { get(): T; }\n\ndeclare const animalProd: Producer<Animal>;\nexport const dogProd: Producer<Dog> = animalProd;\n"
+      }
+    },
+    {
+      "id": "ext02_variance_in_contravariant_ok",
+      "description": "TS 4.7 in T contravariant consumer allows Consumer<Animal> -> Consumer<Dog>",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "variance"
+      ],
+      "files": {
+        "index.ts": "interface Animal { name: string; }\ninterface Dog extends Animal { bark(): void; }\ninterface Consumer<in T> { accept(x: T): void; }\n\ndeclare const animalCons: Consumer<Animal>;\nexport const dogCons: Consumer<Dog> = animalCons;\n"
+      }
+    },
+    {
+      "id": "ext02_variance_in_reverse_err",
+      "description": "TS 4.7 in T contravariant consumer rejects Consumer<Dog> -> Consumer<Animal>",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "variance"
+      ],
+      "files": {
+        "index.ts": "interface Animal { name: string; }\ninterface Dog extends Animal { bark(): void; }\ninterface Consumer<in T> { accept(x: T): void; }\n\ndeclare const dogCons: Consumer<Dog>;\nexport const animalCons: Consumer<Animal> = dogCons;\n"
+      }
+    },
+    {
+      "id": "ext02_variance_inout_invariant_err",
+      "description": "TS 4.7 in out T invariant box rejects Box<Dog> -> Box<Animal>",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "variance"
+      ],
+      "files": {
+        "index.ts": "interface Animal { name: string; }\ninterface Dog extends Animal { bark(): void; }\ninterface InvariantBox<in out T> { get(): T; set(v: T): void; }\n\ndeclare const dogBox: InvariantBox<Dog>;\nexport const animalBox: InvariantBox<Animal> = dogBox;\n"
+      }
+    },
+    {
+      "id": "ext02_variance_invalid_annotation_err",
+      "description": "TS 4.7 declaring out T when T is used in contravariant function-property position fails (TS2636)",
+      "expect_error": true,
+      "tags": [
+        "generics",
+        "variance",
+        "ts2636"
+      ],
+      "files": {
+        "index.ts": "export interface Broken<out T> {\n  consume: (x: T) => void;\n}\n"
+      }
+    },
+    {
+      "id": "ext02_generic_contextual_tuple_return_ok",
+      "description": "Contextual return type preserves tuple literal without as const",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "tuple",
+        "contextual-typing"
+      ],
+      "files": {
+        "index.ts": "function useState<T>(init: T): [T, (next: T) => void] {\n  let cur = init;\n  return [cur, (next) => { cur = next; }];\n}\nconst [count, setCount] = useState(0);\nsetCount(count + 1);\nexport const n: number = count;\n"
+      }
+    },
+    {
+      "id": "ext02_generic_intersection_merge_ok",
+      "description": "Generic merge<A, B> preserves intersection of both input object types",
+      "expect_error": false,
+      "tags": [
+        "generics",
+        "intersection"
+      ],
+      "files": {
+        "index.ts": "function merge<A extends object, B extends object>(a: A, b: B): A & B {\n  return { ...a, ...b };\n}\nconst merged = merge({ id: 1 }, { name: 'ada', active: true });\nexport const out: [number, string, boolean] = [merged.id, merged.name, merged.active];\n"
+      }
+    }
+  ]
+}

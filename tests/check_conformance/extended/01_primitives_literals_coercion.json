@@ -1,0 +1,564 @@
+{
+  "category": "ext_primitives_literals_coercion",
+  "cases": [
+    {
+      "id": "ext01_tpl_nested_cartesian_ok",
+      "description": "Nested template literal union distributes across 3 axes",
+      "expect_error": false,
+      "tags": [
+        "template-literal",
+        "union"
+      ],
+      "files": {
+        "index.ts": "type Axis = 'top' | 'bottom';\ntype Side = 'left' | 'right';\ntype Size = 1 | 2;\ntype Token = `${Axis}-${Side}-${Size}`;\nexport const a: Token = 'top-left-1';\nexport const b: Token = 'bottom-right-2';\n"
+      }
+    },
+    {
+      "id": "ext01_tpl_nested_cartesian_err",
+      "description": "Nested template literal rejects combination outside cartesian product",
+      "expect_error": true,
+      "tags": [
+        "template-literal",
+        "union"
+      ],
+      "files": {
+        "index.ts": "type Axis = 'top' | 'bottom';\ntype Side = 'left' | 'right';\ntype Token = `${Axis}-${Side}`;\nexport const bad: Token = 'left-top';\n"
+      }
+    },
+    {
+      "id": "ext01_tpl_semver_number_ok",
+      "description": "Template literal with ${number} matches numeric segments",
+      "expect_error": false,
+      "tags": [
+        "template-literal",
+        "number"
+      ],
+      "files": {
+        "index.ts": "type Semver = `v${number}.${number}.${number}`;\nexport const ok1: Semver = 'v1.2.3';\nexport const ok2: Semver = 'v0.10.255';\n"
+      }
+    },
+    {
+      "id": "ext01_tpl_semver_number_err",
+      "description": "Template literal with ${number} rejects non-numeric segment",
+      "expect_error": true,
+      "tags": [
+        "template-literal",
+        "number"
+      ],
+      "files": {
+        "index.ts": "type Semver = `v${number}.${number}.${number}`;\nexport const bad: Semver = 'v1.two.3';\n"
+      }
+    },
+    {
+      "id": "ext01_tpl_bool_bigint_ok",
+      "description": "Template literal with ${boolean} and ${bigint} placeholders",
+      "expect_error": false,
+      "tags": [
+        "template-literal",
+        "boolean",
+        "bigint"
+      ],
+      "files": {
+        "index.ts": "type Flag = `enabled=${boolean}`;\ntype BigId = `id_${bigint}`;\nexport const f1: Flag = 'enabled=true';\nexport const f2: Flag = 'enabled=false';\nexport const id1: BigId = 'id_9007199254740993';\n"
+      }
+    },
+    {
+      "id": "ext01_tpl_bool_bigint_err",
+      "description": "Template literal with ${bigint} rejects decimal float",
+      "expect_error": true,
+      "tags": [
+        "template-literal",
+        "bigint"
+      ],
+      "files": {
+        "index.ts": "type BigId = `id_${bigint}`;\nexport const bad: BigId = 'id_3.14';\n"
+      }
+    },
+    {
+      "id": "ext01_tpl_intrinsic_chain_ok",
+      "description": "Chained Uppercase, Lowercase, Capitalize, Uncapitalize intrinsic string types",
+      "expect_error": false,
+      "tags": [
+        "template-literal",
+        "intrinsic"
+      ],
+      "files": {
+        "index.ts": "type Screaming = Uppercase<'helloWorld'>;\ntype Title = Capitalize<Lowercase<Screaming>>;\ntype Camel = Uncapitalize<Title>;\nexport const a: Screaming = 'HELLOWORLD';\nexport const b: Title = 'Helloworld';\nexport const c: Camel = 'helloworld';\n"
+      }
+    },
+    {
+      "id": "ext01_tpl_intrinsic_chain_err",
+      "description": "Capitalize<Lowercase<T>> rejects uncapitalized string",
+      "expect_error": true,
+      "tags": [
+        "template-literal",
+        "intrinsic"
+      ],
+      "files": {
+        "index.ts": "type Title = Capitalize<Lowercase<'FOO'>>;\nexport const bad: Title = 'foo';\n"
+      }
+    },
+    {
+      "id": "ext01_tpl_recursive_split_ok",
+      "description": "Recursive template literal Split and SnakeToCamel parsing",
+      "expect_error": false,
+      "tags": [
+        "template-literal",
+        "recursive"
+      ],
+      "files": {
+        "index.ts": "type SnakeToCamel<S extends string> =\n  S extends `${infer Head}_${infer Tail}`\n    ? `${Lowercase<Head>}${Capitalize<SnakeToCamel<Tail>>}`\n    : Lowercase<S>;\ntype Split<S extends string, D extends string> =\n  S extends `${infer Head}${D}${infer Tail}` ? [Head, ...Split<Tail, D>] : [S];\n\nexport const camel: SnakeToCamel<'USER_FIRST_NAME'> = 'userFirstName';\nexport const parts: Split<'a.b.c', '.'> = ['a', 'b', 'c'];\n"
+      }
+    },
+    {
+      "id": "ext01_tpl_recursive_split_err",
+      "description": "Recursive SnakeToCamel rejects mismatched casing",
+      "expect_error": true,
+      "tags": [
+        "template-literal",
+        "recursive"
+      ],
+      "files": {
+        "index.ts": "type SnakeToCamel<S extends string> =\n  S extends `${infer Head}_${infer Tail}`\n    ? `${Lowercase<Head>}${Capitalize<SnakeToCamel<Tail>>}`\n    : Lowercase<S>;\nexport const bad: SnakeToCamel<'USER_FIRST_NAME'> = 'user_first_name';\n"
+      }
+    },
+    {
+      "id": "ext01_bigint_ops_and_compare_ok",
+      "description": "BigInt arithmetic, bitwise ops, and relational comparison with number",
+      "expect_error": false,
+      "tags": [
+        "bigint"
+      ],
+      "files": {
+        "index.ts": "const a = 100n;\nconst b: bigint = BigInt(42);\nexport const sum: bigint = (a + b) << 1n;\nexport const cmp: boolean = a > 50;\n"
+      }
+    },
+    {
+      "id": "ext01_bigint_add_number_err",
+      "description": "Mixing bigint and number in + operator is rejected (TS2365)",
+      "expect_error": true,
+      "tags": [
+        "bigint"
+      ],
+      "files": {
+        "index.ts": "const a = 10n;\nconst b = 5;\nexport const bad = a + b;\n"
+      }
+    },
+    {
+      "id": "ext01_bigint_unary_plus_err",
+      "description": "Unary + operator cannot be applied to bigint (TS2736)",
+      "expect_error": true,
+      "tags": [
+        "bigint"
+      ],
+      "files": {
+        "index.ts": "const a = 10n;\nexport const bad = +a;\n"
+      }
+    },
+    {
+      "id": "ext01_unique_symbol_ok",
+      "description": "const Symbol() produces unique symbol usable as nominal property key",
+      "expect_error": false,
+      "tags": [
+        "symbol",
+        "unique-symbol"
+      ],
+      "files": {
+        "index.ts": "const TAG = Symbol('tag');\ninterface Tagged {\n  readonly [TAG]: string;\n}\nexport const item: Tagged = { [TAG]: 'v1' };\nexport const s: typeof TAG = TAG;\n"
+      }
+    },
+    {
+      "id": "ext01_unique_symbol_distinct_err",
+      "description": "Two distinct unique symbols are mutually incompatible",
+      "expect_error": true,
+      "tags": [
+        "symbol",
+        "unique-symbol"
+      ],
+      "files": {
+        "index.ts": "const S1 = Symbol('same');\nconst S2 = Symbol('same');\nexport const bad: typeof S1 = S2;\n"
+      }
+    },
+    {
+      "id": "ext01_let_symbol_widens_err",
+      "description": "let Symbol() widens to symbol and cannot be assigned to unique symbol",
+      "expect_error": true,
+      "tags": [
+        "symbol",
+        "unique-symbol"
+      ],
+      "files": {
+        "index.ts": "const UNIQUE = Symbol('u');\nlet wide = Symbol('u');\nexport const bad: typeof UNIQUE = wide;\n"
+      }
+    },
+    {
+      "id": "ext01_never_algebra_ok",
+      "description": "never is assignable to any type, vanishes in unions, and absorbs intersections",
+      "expect_error": false,
+      "tags": [
+        "never"
+      ],
+      "files": {
+        "index.ts": "function fail(msg: string): never {\n  throw new Error(msg);\n}\nexport function getNum(cond: boolean): number {\n  return cond ? 42 : fail('unreachable');\n}\ntype U = string | never;\nexport const s: U = 'ok';\n"
+      }
+    },
+    {
+      "id": "ext01_never_assign_err",
+      "description": "Non-never value cannot be assigned to never",
+      "expect_error": true,
+      "tags": [
+        "never"
+      ],
+      "files": {
+        "index.ts": "declare const x: unknown;\nexport const bad: never = x;\n"
+      }
+    },
+    {
+      "id": "ext01_never_fn_implicit_return_err",
+      "description": "Function returning never must not have a reachable endpoint (TS2534)",
+      "expect_error": true,
+      "tags": [
+        "never"
+      ],
+      "files": {
+        "index.ts": "export function mustThrow(flag: boolean): never {\n  if (flag) {\n    throw new Error('boom');\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext01_unknown_narrow_ok",
+      "description": "unknown accepts any value and becomes usable after narrowing",
+      "expect_error": false,
+      "tags": [
+        "unknown"
+      ],
+      "files": {
+        "index.ts": "export function parse(v: unknown): number {\n  if (typeof v === 'string') return v.length;\n  if (typeof v === 'number') return v;\n  return 0;\n}\nexport const a = parse({ any: 'thing' });\n"
+      }
+    },
+    {
+      "id": "ext01_unknown_prop_access_err",
+      "description": "Property access on unnarrowed unknown is rejected",
+      "expect_error": true,
+      "tags": [
+        "unknown"
+      ],
+      "files": {
+        "index.ts": "export function bad(v: unknown) {\n  return v.toString();\n}\n"
+      }
+    },
+    {
+      "id": "ext01_unknown_call_err",
+      "description": "Calling an unnarrowed unknown value is rejected",
+      "expect_error": true,
+      "tags": [
+        "unknown"
+      ],
+      "files": {
+        "index.ts": "export function bad(v: unknown) {\n  return v();\n}\n"
+      }
+    },
+    {
+      "id": "ext01_void_callback_return_discard_ok",
+      "description": "Contextual () => void callback accepts function returning non-void value",
+      "expect_error": false,
+      "tags": [
+        "void",
+        "contextual-typing"
+      ],
+      "files": {
+        "index.ts": "function forEachItem<T>(items: T[], cb: (item: T) => void): void {\n  for (const x of items) cb(x);\n}\nconst out: number[] = [];\nforEachItem([1, 2, 3], (n) => out.push(n));\nexport { out };\n"
+      }
+    },
+    {
+      "id": "ext01_void_explicit_return_value_err",
+      "description": "Explicitly void-annotated function rejects returning non-undefined value",
+      "expect_error": true,
+      "tags": [
+        "void"
+      ],
+      "files": {
+        "index.ts": "export function logAndFail(): void {\n  return 42;\n}\n"
+      }
+    },
+    {
+      "id": "ext01_void_truthiness_test_err",
+      "description": "Testing void expression for truthiness in if condition is rejected (TS1345)",
+      "expect_error": true,
+      "tags": [
+        "void"
+      ],
+      "files": {
+        "index.ts": "declare function notify(): void;\nexport function run() {\n  if (notify()) {\n    return 1;\n  }\n  return 0;\n}\n"
+      }
+    },
+    {
+      "id": "ext01_void_return_undefined_ok",
+      "description": "Explicitly void-annotated function permits returning undefined",
+      "expect_error": false,
+      "tags": [
+        "void"
+      ],
+      "files": {
+        "index.ts": "export function noop(flag: boolean): void {\n  if (flag) return undefined;\n  return;\n}\n"
+      }
+    },
+    {
+      "id": "ext01_as_const_deep_ok",
+      "description": "as const deeply narrows nested objects, arrays, and template literals",
+      "expect_error": false,
+      "tags": [
+        "as-const",
+        "readonly"
+      ],
+      "files": {
+        "index.ts": "const cfg = {\n  env: 'prod',\n  ports: [80, 443],\n  nested: { tag: `v${2}` },\n} as const;\nexport const e: 'prod' = cfg.env;\nexport const p: 443 = cfg.ports[1];\nexport const t: 'v2' = cfg.nested.tag;\n"
+      }
+    },
+    {
+      "id": "ext01_as_const_nested_mutate_err",
+      "description": "as const prevents mutating deeply nested object property",
+      "expect_error": true,
+      "tags": [
+        "as-const",
+        "readonly"
+      ],
+      "files": {
+        "index.ts": "const cfg = { nested: { retries: 3 } } as const;\ncfg.nested.retries = 5;\nexport { cfg };\n"
+      }
+    },
+    {
+      "id": "ext01_as_const_array_push_err",
+      "description": "as const turns array into readonly tuple rejecting push",
+      "expect_error": true,
+      "tags": [
+        "as-const",
+        "readonly"
+      ],
+      "files": {
+        "index.ts": "const roles = ['admin', 'user'] as const;\nroles.push('guest');\nexport { roles };\n"
+      }
+    },
+    {
+      "id": "ext01_satisfies_preserves_literals_ok",
+      "description": "satisfies validates shape while preserving narrowed member types",
+      "expect_error": false,
+      "tags": [
+        "satisfies"
+      ],
+      "files": {
+        "index.ts": "type Palette = Record<'red' | 'green' | 'blue', string | [number, number, number]>;\nconst palette = {\n  red: [255, 0, 0],\n  green: '#00ff00',\n  blue: [0, 0, 255],\n} satisfies Palette;\n\nexport const hex: string = palette.green.toUpperCase();\nexport const r: number = palette.red[0];\n"
+      }
+    },
+    {
+      "id": "ext01_satisfies_as_const_ok",
+      "description": "Combining as const with satisfies preserves literal tuple while enforcing record constraint",
+      "expect_error": false,
+      "tags": [
+        "satisfies",
+        "as-const"
+      ],
+      "files": {
+        "index.ts": "type Routes = Record<string, { path: `/${string}`; methods: readonly ('GET' | 'POST')[] }>;\nconst routes = {\n  users: { path: '/users', methods: ['GET', 'POST'] },\n} as const satisfies Routes;\nexport const p: '/users' = routes.users.path;\nexport const m: 'GET' = routes.users.methods[0];\n"
+      }
+    },
+    {
+      "id": "ext01_satisfies_excess_prop_err",
+      "description": "satisfies catches excess property on object literal",
+      "expect_error": true,
+      "tags": [
+        "satisfies",
+        "excess-property"
+      ],
+      "files": {
+        "index.ts": "interface Point { x: number; y: number; }\nexport const p = { x: 1, y: 2, z: 3 } satisfies Point;\n"
+      }
+    },
+    {
+      "id": "ext01_satisfies_value_mismatch_err",
+      "description": "satisfies catches incompatible value type in Record",
+      "expect_error": true,
+      "tags": [
+        "satisfies"
+      ],
+      "files": {
+        "index.ts": "export const cfg = {\n  host: 'localhost',\n  port: 'not-a-number',\n} satisfies { host: string; port: number };\n"
+      }
+    },
+    {
+      "id": "ext01_literal_widening_let_vs_const_ok",
+      "description": "const preserves literal type while contextual parameter preserves literal in call",
+      "expect_error": false,
+      "tags": [
+        "literal-widening"
+      ],
+      "files": {
+        "index.ts": "const mode = 'fast';\nfunction setMode(m: 'fast' | 'safe'): 'fast' | 'safe' {\n  return m;\n}\nexport const r1: 'fast' | 'safe' = setMode(mode);\nexport const r2: 'fast' | 'safe' = setMode('safe');\n"
+      }
+    },
+    {
+      "id": "ext01_literal_widening_let_err",
+      "description": "let without annotation widens string literal to string",
+      "expect_error": true,
+      "tags": [
+        "literal-widening"
+      ],
+      "files": {
+        "index.ts": "let mode = 'fast';\nfunction setMode(m: 'fast' | 'safe') { return m; }\nexport const r = setMode(mode);\n"
+      }
+    },
+    {
+      "id": "ext01_literal_widening_obj_prop_err",
+      "description": "Mutable object literal property widens string literal to string",
+      "expect_error": true,
+      "tags": [
+        "literal-widening"
+      ],
+      "files": {
+        "index.ts": "const req = { method: 'GET' };\nfunction fetchUrl(method: 'GET' | 'POST') { return method; }\nexport const r = fetchUrl(req.method);\n"
+      }
+    },
+    {
+      "id": "ext01_literal_fresh_vs_nonfresh_ok",
+      "description": "Non-fresh const literal variable retains literal type across let reassignment when annotated",
+      "expect_error": false,
+      "tags": [
+        "literal-widening"
+      ],
+      "files": {
+        "index.ts": "const status = 200;\nlet code: 200 | 404 = status;\ncode = 404;\nexport { code };\n"
+      }
+    },
+    {
+      "id": "ext01_eq_narrowed_union_null_ok",
+      "description": "Comparing let x: string | null = 'hi' against null is valid",
+      "expect_error": false,
+      "tags": [
+        "equality",
+        "narrowing"
+      ],
+      "files": {
+        "index.ts": "export function check(): number {\n  let x: string | null = 'hi';\n  if (x !== null) {\n    return x.length;\n  }\n  return 0;\n}\n"
+      }
+    },
+    {
+      "id": "ext01_eq_narrowed_union_literal_err",
+      "description": "Assignment-narrowed let s: 'a' | 'b' = 'a' compared against 'b' triggers TS2367",
+      "expect_error": true,
+      "tags": [
+        "equality",
+        "narrowing",
+        "ts2367"
+      ],
+      "files": {
+        "index.ts": "export function check(): boolean {\n  let s: 'a' | 'b' = 'a';\n  if (s === 'b') {\n    return true;\n  }\n  return false;\n}\n"
+      }
+    },
+    {
+      "id": "ext01_eq_reassigned_union_literal_ok",
+      "description": "Union literal variable that may be reassigned compares cleanly against other union member",
+      "expect_error": false,
+      "tags": [
+        "equality",
+        "narrowing"
+      ],
+      "files": {
+        "index.ts": "export function check(flag: boolean): boolean {\n  let s: 'a' | 'b' = 'a';\n  if (flag) s = 'b';\n  return s === 'b';\n}\n"
+      }
+    },
+    {
+      "id": "ext01_tpl_union_prefix_match_ok",
+      "description": "Template literal prefix union narrows via startsWith-like helper and template constraint",
+      "expect_error": false,
+      "tags": [
+        "template-literal",
+        "union"
+      ],
+      "files": {
+        "index.ts": "type HttpUrl = `http://${string}` | `https://${string}`;\nfunction openUrl(u: HttpUrl): string { return u; }\nexport const a = openUrl('https://example.com');\nexport const b = openUrl('http://localhost:3000');\n"
+      }
+    },
+    {
+      "id": "ext01_symbol_for_and_wellknown_ok",
+      "description": "Symbol.for returns symbol and well-known Symbol.iterator works as computed method key",
+      "expect_error": false,
+      "tags": [
+        "symbol",
+        "iterable"
+      ],
+      "files": {
+        "index.ts": "const shared: symbol = Symbol.for('global.key');\nclass NumSeq implements Iterable<number> {\n  *[Symbol.iterator](): Iterator<number> {\n    yield 1;\n    yield 2;\n  }\n}\nexport const xs: number[] = [...new NumSeq()];\nexport { shared };\n"
+      }
+    },
+    {
+      "id": "ext01_eq_loose_null_undefined_ok",
+      "description": "Loose equality == null narrows out both null and undefined",
+      "expect_error": false,
+      "tags": [
+        "equality",
+        "narrowing"
+      ],
+      "files": {
+        "index.ts": "export function len(x: string | null | undefined): number {\n  if (x == null) return 0;\n  return x.length;\n}\n"
+      }
+    },
+    {
+      "id": "ext01_eq_disjoint_primitive_err",
+      "description": "Comparing number === string has no overlap (TS2367)",
+      "expect_error": true,
+      "tags": [
+        "equality",
+        "ts2367"
+      ],
+      "files": {
+        "index.ts": "export function bad(n: number, s: string): boolean {\n  return n === s;\n}\n"
+      }
+    },
+    {
+      "id": "ext01_eq_disjoint_literals_err",
+      "description": "Comparing distinct string literals 'a' === 'b' has no overlap (TS2367)",
+      "expect_error": true,
+      "tags": [
+        "equality",
+        "ts2367"
+      ],
+      "files": {
+        "index.ts": "export function bad(x: 'a' | 'c'): boolean {\n  return x === 'b';\n}\n"
+      }
+    },
+    {
+      "id": "ext01_eq_disjoint_objects_err",
+      "description": "Comparing unrelated object types with incompatible property types fails (TS2367)",
+      "expect_error": true,
+      "tags": [
+        "equality",
+        "ts2367"
+      ],
+      "files": {
+        "index.ts": "interface A { kind: 'a'; x: number; }\ninterface B { kind: 'b'; y: string; }\nexport function bad(a: A, b: B): boolean {\n  return a === b;\n}\n"
+      }
+    },
+    {
+      "id": "ext01_eq_overlapping_objects_ok",
+      "description": "Comparing overlapping structural interfaces with === is allowed",
+      "expect_error": false,
+      "tags": [
+        "equality"
+      ],
+      "files": {
+        "index.ts": "interface Named { name: string; }\ninterface User { name: string; id: number; }\nexport function same(a: Named, b: User): boolean {\n  return a === b;\n}\n"
+      }
+    },
+    {
+      "id": "ext01_boolean_literal_union_ok",
+      "description": "true | false simplifies to boolean and preserves literal branches",
+      "expect_error": false,
+      "tags": [
+        "boolean",
+        "literal"
+      ],
+      "files": {
+        "index.ts": "type Flag<B extends boolean> = B extends true ? 'yes' : 'no';\nexport const y: Flag<true> = 'yes';\nexport const n: Flag<false> = 'no';\nexport const both: Flag<boolean> = Math.random() > 0.5 ? 'yes' : 'no';\n"
+      }
+    }
+  ]
+}

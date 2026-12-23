@@ -1,0 +1,603 @@
+{
+  "category": "ext_enums_namespaces_merging",
+  "cases": [
+    {
+      "id": "ext08_enum_numeric_auto_and_reverse_ok",
+      "description": "Numeric enum auto-increment, custom base, and reverse mapping return string",
+      "expect_error": false,
+      "tags": [
+        "enums",
+        "numeric-enum"
+      ],
+      "files": {
+        "index.ts": "enum HttpStatus {\n  Ok = 200,\n  Created,\n  Accepted,\n}\nexport const code: HttpStatus = HttpStatus.Created;\nexport const num: number = code;\nexport const label: string = HttpStatus[HttpStatus.Ok];\n"
+      }
+    },
+    {
+      "id": "ext08_enum_numeric_computed_bitflags_ok",
+      "description": "Numeric enum with bitflag computed members supports bitwise combination",
+      "expect_error": false,
+      "tags": [
+        "enums",
+        "numeric-enum"
+      ],
+      "files": {
+        "index.ts": "enum Perm {\n  None = 0,\n  Read = 1 << 0,\n  Write = 1 << 1,\n  ReadWrite = Read | Write,\n}\nexport const p: Perm = Perm.ReadWrite;\nexport const mask: number = Perm.Read | Perm.Write;\n"
+      }
+    },
+    {
+      "id": "ext08_enum_numeric_distinct_incompatible_err",
+      "description": "Two distinct numeric enums are NOT mutually assignable",
+      "expect_error": true,
+      "tags": [
+        "enums",
+        "numeric-enum",
+        "nominal"
+      ],
+      "files": {
+        "index.ts": "enum A { X = 0, Y = 1 }\nenum B { X = 0, Y = 1 }\nconst a: A = A.X;\nexport const bad: B = a;\n"
+      }
+    },
+    {
+      "id": "ext08_enum_numeric_invalid_literal_ts5_err",
+      "description": "TS 5.0+ rejects assigning arbitrary out-of-range numeric literal to numeric enum",
+      "expect_error": true,
+      "tags": [
+        "enums",
+        "numeric-enum",
+        "ts5.0"
+      ],
+      "files": {
+        "index.ts": "enum Small { A = 0, B = 1 }\nexport const bad: Small = 999;\n"
+      }
+    },
+    {
+      "id": "ext08_enum_numeric_member_literal_ok",
+      "description": "TS 5.0+ allows assigning matching numeric literal to numeric enum",
+      "expect_error": false,
+      "tags": [
+        "enums",
+        "numeric-enum",
+        "ts5.0"
+      ],
+      "files": {
+        "index.ts": "enum Small { A = 0, B = 1 }\nexport const ok: Small = 1;\n"
+      }
+    },
+    {
+      "id": "ext08_enum_string_nominal_err",
+      "description": "String enum is nominal so plain string literal 'RED' is NOT assignable to Color",
+      "expect_error": true,
+      "tags": [
+        "enums",
+        "string-enum",
+        "nominal"
+      ],
+      "files": {
+        "index.ts": "enum Color { Red = 'RED', Blue = 'BLUE' }\nexport const bad: Color = 'RED';\n"
+      }
+    },
+    {
+      "id": "ext08_enum_string_exhaustive_and_tpl_ok",
+      "description": "String enum supports exhaustive switch and template literal interpolation",
+      "expect_error": false,
+      "tags": [
+        "enums",
+        "string-enum",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "enum Color { Red = 'red', Green = 'green', Blue = 'blue' }\ntype CssClass = `bg-${Color}`;\nexport const cls: CssClass = 'bg-red';\nexport function hex(c: Color): string {\n  switch (c) {\n    case Color.Red: return '#f00';\n    case Color.Green: return '#0f0';\n    case Color.Blue: return '#00f';\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ext08_enum_string_tpl_invalid_err",
+      "description": "Template literal over string enum rejects value not matching enum values",
+      "expect_error": true,
+      "tags": [
+        "enums",
+        "string-enum",
+        "template-literal"
+      ],
+      "files": {
+        "index.ts": "enum Color { Red = 'red', Blue = 'blue' }\ntype CssClass = `bg-${Color}`;\nexport const bad: CssClass = 'bg-yellow';\n"
+      }
+    },
+    {
+      "id": "ext08_enum_string_no_reverse_err",
+      "description": "String enum does NOT generate reverse mapping for string values",
+      "expect_error": true,
+      "tags": [
+        "enums",
+        "string-enum"
+      ],
+      "files": {
+        "index.ts": "enum Color { Red = 'RED', Blue = 'BLUE' }\nexport const bad = Color['RED'];\n"
+      }
+    },
+    {
+      "id": "ext08_enum_heterogeneous_ok",
+      "description": "Heterogeneous enum mixing numeric and string members works cleanly",
+      "expect_error": false,
+      "tags": [
+        "enums",
+        "heterogeneous"
+      ],
+      "files": {
+        "index.ts": "enum Answer { No = 0, Yes = 'YES' }\nexport const a: Answer = Answer.No;\nexport const b: Answer = Answer.Yes;\nexport const s: string | number = a;\n"
+      }
+    },
+    {
+      "id": "ext08_const_enum_usage_ok",
+      "description": "const enum members inline cleanly for property access and switch",
+      "expect_error": false,
+      "tags": [
+        "enums",
+        "const-enum"
+      ],
+      "files": {
+        "index.ts": "const enum Mode { Fast = 1, Safe = 2 }\nexport function cost(m: Mode): number {\n  return m === Mode.Fast ? 1 : 5;\n}\nexport const c = cost(Mode.Safe);\n"
+      }
+    },
+    {
+      "id": "ext08_const_enum_reverse_lookup_err",
+      "description": "const enum cannot be indexed with a dynamic expression (TS2476)",
+      "expect_error": true,
+      "tags": [
+        "enums",
+        "const-enum",
+        "ts2476"
+      ],
+      "files": {
+        "index.ts": "const enum Mode { Fast = 1, Safe = 2 }\nexport function nameOf(m: Mode): string {\n  return Mode[m];\n}\n"
+      }
+    },
+    {
+      "id": "ext08_const_enum_as_value_err",
+      "description": "const enum object cannot be passed as a runtime value (TS2475)",
+      "expect_error": true,
+      "tags": [
+        "enums",
+        "const-enum",
+        "ts2475"
+      ],
+      "files": {
+        "index.ts": "const enum Mode { Fast = 1, Safe = 2 }\nexport const obj = Object.keys(Mode);\n"
+      }
+    },
+    {
+      "id": "ext08_merge_interface_props_ok",
+      "description": "Two interface declarations with same name merge all properties",
+      "expect_error": false,
+      "tags": [
+        "declaration-merging",
+        "interface"
+      ],
+      "files": {
+        "index.ts": "interface Box { width: number; }\ninterface Box { height: number; }\nexport const b: Box = { width: 10, height: 20 };\n"
+      }
+    },
+    {
+      "id": "ext08_merge_interface_missing_merged_prop_err",
+      "description": "Merged interface requires properties from ALL declarations",
+      "expect_error": true,
+      "tags": [
+        "declaration-merging",
+        "interface"
+      ],
+      "files": {
+        "index.ts": "interface Box { width: number; }\ninterface Box { height: number; }\nexport const bad: Box = { width: 10 };\n"
+      }
+    },
+    {
+      "id": "ext08_merge_interface_conflict_prop_err",
+      "description": "Merged interfaces with incompatible property types fail (TS2717)",
+      "expect_error": true,
+      "tags": [
+        "declaration-merging",
+        "interface",
+        "ts2717"
+      ],
+      "files": {
+        "index.ts": "export interface Box { width: number; }\nexport interface Box { width: string; }\n"
+      }
+    },
+    {
+      "id": "ext08_merge_interface_overloads_ok",
+      "description": "Merged interface method declarations form method overloads",
+      "expect_error": false,
+      "tags": [
+        "declaration-merging",
+        "interface",
+        "overloads"
+      ],
+      "files": {
+        "index.ts": "interface Parser { parse(x: string): number; }\ninterface Parser { parse(x: number): string; }\ndeclare const p: Parser;\nexport const a: number = p.parse('42');\nexport const b: string = p.parse(42);\n"
+      }
+    },
+    {
+      "id": "ext08_merge_generic_interface_mismatch_err",
+      "description": "Merged generic interfaces must have identical type parameters (TS2428)",
+      "expect_error": true,
+      "tags": [
+        "declaration-merging",
+        "interface",
+        "ts2428"
+      ],
+      "files": {
+        "index.ts": "export interface Container<T> { value: T; }\nexport interface Container<T, U> { extra: U; }\n"
+      }
+    },
+    {
+      "id": "ext08_merge_namespace_exported_ok",
+      "description": "Two namespaces with same name merge their exported values and types",
+      "expect_error": false,
+      "tags": [
+        "declaration-merging",
+        "namespace"
+      ],
+      "files": {
+        "index.ts": "namespace MathEx {\n  export const PI = 3.14;\n  export interface Vec { x: number; }\n}\nnamespace MathEx {\n  export function doublePi(): number { return MathEx.PI * 2; }\n  export interface Vec { y: number; }\n}\nexport const v: MathEx.Vec = { x: 1, y: 2 };\nexport const d: number = MathEx.doublePi();\n"
+      }
+    },
+    {
+      "id": "ext08_merge_namespace_private_isolated_err",
+      "description": "Non-exported binding in first namespace block is NOT visible in second merged block",
+      "expect_error": true,
+      "tags": [
+        "declaration-merging",
+        "namespace"
+      ],
+      "files": {
+        "index.ts": "namespace Secret {\n  const hidden = 42;\n  export const a = hidden;\n}\nnamespace Secret {\n  export const bad = hidden;\n}\nexport { Secret };\n"
+      }
+    },
+    {
+      "id": "ext08_merge_function_namespace_ok",
+      "description": "Merging function with namespace attaches static properties and nested types",
+      "expect_error": false,
+      "tags": [
+        "declaration-merging",
+        "function",
+        "namespace"
+      ],
+      "files": {
+        "index.ts": "function buildLabel(name: string): string {\n  return buildLabel.prefix + name + buildLabel.suffix;\n}\nnamespace buildLabel {\n  export const prefix = '[';\n  export const suffix = ']';\n  export type Label = string;\n}\nexport const out: buildLabel.Label = buildLabel('ok');\n"
+      }
+    },
+    {
+      "id": "ext08_merge_function_namespace_order_err",
+      "description": "Namespace merging with function must follow the function declaration (TS2434)",
+      "expect_error": true,
+      "tags": [
+        "declaration-merging",
+        "function",
+        "namespace",
+        "ts2434"
+      ],
+      "files": {
+        "index.ts": "export namespace greet {\n  export const prefix = 'Hi ';\n}\nexport function greet(name: string): string {\n  return greet.prefix + name;\n}\n"
+      }
+    },
+    {
+      "id": "ext08_merge_class_namespace_ok",
+      "description": "Merging class with namespace attaches static helpers and inner types to class",
+      "expect_error": false,
+      "tags": [
+        "declaration-merging",
+        "class",
+        "namespace"
+      ],
+      "files": {
+        "index.ts": "class Album {\n  constructor(public label: Album.Label) {}\n}\nnamespace Album {\n  export interface Label { title: string; }\n  export function defaultLabel(): Label { return { title: 'untitled' }; }\n}\nexport const a = new Album(Album.defaultLabel());\n"
+      }
+    },
+    {
+      "id": "ext08_merge_class_namespace_order_err",
+      "description": "Namespace merging with class must follow the class declaration (TS2434)",
+      "expect_error": true,
+      "tags": [
+        "declaration-merging",
+        "class",
+        "namespace",
+        "ts2434"
+      ],
+      "files": {
+        "index.ts": "export namespace Album {\n  export const tag = 'a';\n}\nexport class Album {\n  name = '';\n}\n"
+      }
+    },
+    {
+      "id": "ext08_merge_enum_namespace_ok",
+      "description": "Merging enum with namespace adds helper functions directly onto enum object",
+      "expect_error": false,
+      "tags": [
+        "declaration-merging",
+        "enum",
+        "namespace"
+      ],
+      "files": {
+        "index.ts": "enum Color { Red = 'red', Blue = 'blue' }\nnamespace Color {\n  export function isWarm(c: Color): boolean {\n    return c === Color.Red;\n  }\n}\nexport const warm: boolean = Color.isWarm(Color.Red);\n"
+      }
+    },
+    {
+      "id": "ext08_merge_enum_namespace_bad_arg_err",
+      "description": "Enum-merged namespace helper enforces enum parameter type",
+      "expect_error": true,
+      "tags": [
+        "declaration-merging",
+        "enum",
+        "namespace"
+      ],
+      "files": {
+        "index.ts": "enum Color { Red = 'red', Blue = 'blue' }\nnamespace Color {\n  export function isWarm(c: Color): boolean { return c === Color.Red; }\n}\nexport const bad = Color.isWarm('red');\n"
+      }
+    },
+    {
+      "id": "ext08_module_augmentation_ok",
+      "description": "declare module './registry' augments exported interface with new properties",
+      "expect_error": false,
+      "tags": [
+        "declaration-merging",
+        "module-augmentation"
+      ],
+      "files": {
+        "registry.ts": "export interface Registry {\n  core: string;\n}\nexport function getReg(): Registry { return {} as Registry; }\n",
+        "plugin.ts": "import './registry';\ndeclare module './registry' {\n  interface Registry {\n    pluginCount: number;\n  }\n}\n",
+        "index.ts": "import { getReg } from './registry';\nimport './plugin';\nconst r = getReg();\nexport const c: string = r.core;\nexport const n: number = r.pluginCount;\n"
+      }
+    },
+    {
+      "id": "ext08_module_augmentation_mismatch_err",
+      "description": "Module augmentation catches wrong type usage of augmented property",
+      "expect_error": true,
+      "tags": [
+        "declaration-merging",
+        "module-augmentation"
+      ],
+      "files": {
+        "registry.ts": "export interface Registry { core: string; }\nexport function getReg(): Registry { return {} as Registry; }\n",
+        "plugin.ts": "import './registry';\ndeclare module './registry' {\n  interface Registry { pluginCount: number; }\n}\n",
+        "index.ts": "import { getReg } from './registry';\nimport './plugin';\nconst r = getReg();\nexport const bad: string = r.pluginCount;\n"
+      }
+    },
+    {
+      "id": "ext08_namespace_import_alias_ok",
+      "description": "Namespace alias import Sub = Outer.Inner resolves both types and values",
+      "expect_error": false,
+      "tags": [
+        "namespace",
+        "import-alias"
+      ],
+      "files": {
+        "index.ts": "namespace Outer {\n  export namespace Inner {\n    export interface Point { x: number; y: number; }\n    export function origin(): Point { return { x: 0, y: 0 }; }\n  }\n}\nimport Sub = Outer.Inner;\nexport const p: Sub.Point = Sub.origin();\n"
+      }
+    },
+    {
+      "id": "ext08_export_equals_import_require_ok",
+      "description": "CommonJS export = and import x = require('./calc.cjs') resolve cleanly under NodeNext .cts",
+      "expect_error": false,
+      "tags": [
+        "modules",
+        "export-equals"
+      ],
+      "files": {
+        "calc.cts": "function calc(n: number): number { return n * 2; }\nexport = calc;\n",
+        "index.cts": "import calc = require('./calc.cjs');\nexport const v: number = calc(21);\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "module": "NodeNext",
+          "moduleResolution": "NodeNext"
+        }
+      }
+    },
+    {
+      "id": "ext08_export_equals_import_require_err",
+      "description": "CommonJS export = / import = catches wrong argument type under NodeNext .cts",
+      "expect_error": true,
+      "tags": [
+        "modules",
+        "export-equals"
+      ],
+      "files": {
+        "calc.cts": "function calc(n: number): number { return n * 2; }\nexport = calc;\n",
+        "index.cts": "import calc = require('./calc.cjs');\nexport const bad = calc('nope');\n"
+      },
+      "tsconfig": {
+        "compilerOptions": {
+          "module": "NodeNext",
+          "moduleResolution": "NodeNext"
+        }
+      }
+    },
+    {
+      "id": "ext08_typeof_class_ctor_and_static_ok",
+      "description": "typeof MyClass captures constructor signature and static members",
+      "expect_error": false,
+      "tags": [
+        "typeof",
+        "classes"
+      ],
+      "files": {
+        "index.ts": "class Widget {\n  static version = 3;\n  constructor(public title: string) {}\n}\nfunction instantiate(Ctor: typeof Widget): [Widget, number] {\n  return [new Ctor('hi'), Ctor.version];\n}\nexport const out = instantiate(Widget);\n"
+      }
+    },
+    {
+      "id": "ext08_typeof_class_instance_not_ctor_err",
+      "description": "Instance of class is NOT assignable to typeof Class",
+      "expect_error": true,
+      "tags": [
+        "typeof",
+        "classes"
+      ],
+      "files": {
+        "index.ts": "class Widget { constructor(public title: string) {} }\nexport const bad: typeof Widget = new Widget('hi');\n"
+      }
+    },
+    {
+      "id": "ext08_typeof_enum_keyof_ok",
+      "description": "keyof typeof Enum yields union of enum member names",
+      "expect_error": false,
+      "tags": [
+        "typeof",
+        "enums"
+      ],
+      "files": {
+        "index.ts": "enum LogLevel { Debug, Info, Warn, Error }\ntype LevelName = keyof typeof LogLevel;\nexport const lvl: LevelName = 'Warn';\n"
+      }
+    },
+    {
+      "id": "ext08_typeof_enum_keyof_err",
+      "description": "keyof typeof Enum rejects unknown enum member name",
+      "expect_error": true,
+      "tags": [
+        "typeof",
+        "enums"
+      ],
+      "files": {
+        "index.ts": "enum LogLevel { Debug, Info, Warn, Error }\ntype LevelName = keyof typeof LogLevel;\nexport const bad: LevelName = 'Fatal';\n"
+      }
+    },
+    {
+      "id": "ext08_typeof_namespace_ok",
+      "description": "typeof Namespace captures exported members of namespace",
+      "expect_error": false,
+      "tags": [
+        "typeof",
+        "namespace"
+      ],
+      "files": {
+        "index.ts": "namespace Utils {\n  export function clamp(n: number): number { return n < 0 ? 0 : n; }\n  export const MAX = 100;\n}\nfunction run(u: typeof Utils): number {\n  return u.clamp(u.MAX);\n}\nexport const r = run(Utils);\n"
+      }
+    },
+    {
+      "id": "ext08_typeof_nested_prop_ok",
+      "description": "typeof obj.nested.value queries deeply nested property type",
+      "expect_error": false,
+      "tags": [
+        "typeof"
+      ],
+      "files": {
+        "index.ts": "const cfg = { server: { port: 8080, hosts: ['a', 'b'] } };\ntype Port = typeof cfg.server.port;\ntype Hosts = typeof cfg.server.hosts;\nexport const p: Port = 3000;\nexport const h: Hosts = ['c'];\n"
+      }
+    },
+    {
+      "id": "ext08_typeof_nested_prop_err",
+      "description": "typeof obj.nested.value catches type mismatch on queried nested property",
+      "expect_error": true,
+      "tags": [
+        "typeof"
+      ],
+      "files": {
+        "index.ts": "const cfg = { server: { port: 8080 } };\ntype Port = typeof cfg.server.port;\nexport const bad: Port = '8080';\n"
+      }
+    },
+    {
+      "id": "ext08_namespace_dotted_ok",
+      "description": "Dotted namespace declaration A.B.C creates nested namespaces",
+      "expect_error": false,
+      "tags": [
+        "namespace"
+      ],
+      "files": {
+        "index.ts": "namespace App.Core.V1 {\n  export const version = '1.0.0';\n  export type Id = `v1_${number}`;\n}\nexport const v: string = App.Core.V1.version;\nexport const id: App.Core.V1.Id = 'v1_42';\n"
+      }
+    },
+    {
+      "id": "ext08_namespace_dotted_err",
+      "description": "Dotted namespace catches invalid nested type value",
+      "expect_error": true,
+      "tags": [
+        "namespace"
+      ],
+      "files": {
+        "index.ts": "namespace App.Core.V1 {\n  export type Id = `v1_${number}`;\n}\nexport const bad: App.Core.V1.Id = 'v2_42';\n"
+      }
+    },
+    {
+      "id": "ext08_enum_merge_separate_blocks_ok",
+      "description": "Two enum declarations with same name merge when subsequent block initializes first member",
+      "expect_error": false,
+      "tags": [
+        "enums",
+        "declaration-merging"
+      ],
+      "files": {
+        "index.ts": "enum Flags { A = 1, B = 2 }\nenum Flags { C = 4, D = 8 }\nexport const x: Flags = Flags.A;\nexport const y: Flags = Flags.D;\n"
+      }
+    },
+    {
+      "id": "ext08_enum_merge_missing_init_err",
+      "description": "Merged enum blocks cannot both omit initializer on first member (TS2432)",
+      "expect_error": true,
+      "tags": [
+        "enums",
+        "declaration-merging",
+        "ts2432"
+      ],
+      "files": {
+        "index.ts": "export enum Flags { A }\nexport enum Flags { B }\nexport const x = Flags.B;\n"
+      }
+    },
+    {
+      "id": "ext08_enum_const_member_literal_type_ok",
+      "description": "Enum member acts as its own singleton subtype in discriminated union",
+      "expect_error": false,
+      "tags": [
+        "enums",
+        "discriminated-union"
+      ],
+      "files": {
+        "index.ts": "enum Kind { Circle, Square }\ntype Shape =\n  | { kind: Kind.Circle; r: number }\n  | { kind: Kind.Square; side: number };\nexport function area(s: Shape): number {\n  return s.kind === Kind.Circle ? Math.PI * s.r * s.r : s.side * s.side;\n}\n"
+      }
+    },
+    {
+      "id": "ext08_enum_member_subtype_err",
+      "description": "Specific enum member type Kind.Circle rejects Kind.Square",
+      "expect_error": true,
+      "tags": [
+        "enums"
+      ],
+      "files": {
+        "index.ts": "enum Kind { Circle, Square }\nexport const bad: Kind.Circle = Kind.Square;\n"
+      }
+    },
+    {
+      "id": "ext08_declare_namespace_ambient_ok",
+      "description": "Ambient declare namespace exposes types and function signatures without body",
+      "expect_error": false,
+      "tags": [
+        "namespace",
+        "ambient"
+      ],
+      "files": {
+        "index.ts": "declare namespace NativeLib {\n  interface Handle { readonly fd: number; }\n  function open(path: string): Handle;\n}\nexport function use(fn: typeof NativeLib.open): number {\n  return fn('/tmp').fd;\n}\n"
+      }
+    },
+    {
+      "id": "ext08_merge_generic_interface_same_params_ok",
+      "description": "Merged generic interfaces with identical type parameter names combine cleanly",
+      "expect_error": false,
+      "tags": [
+        "declaration-merging",
+        "interface",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "interface Wrapper<T> { value: T; }\ninterface Wrapper<T> { map<U>(fn: (x: T) => U): Wrapper<U>; }\ndeclare const w: Wrapper<number>;\nexport const s: string = w.map((n) => String(n)).value;\n"
+      }
+    },
+    {
+      "id": "ext08_typeof_generic_fn_ok",
+      "description": "typeof generic function preserves generic call signature",
+      "expect_error": false,
+      "tags": [
+        "typeof",
+        "generics"
+      ],
+      "files": {
+        "index.ts": "function identity<T>(x: T): T { return x; }\nconst copy: typeof identity = identity;\nexport const n: number = copy(42);\nexport const s: string = copy('hi');\n"
+      }
+    }
+  ]
+}

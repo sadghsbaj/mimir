@@ -27,6 +27,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CASES_DIR = Path(__file__).resolve().parent / "cases"
+DEFAULT_EXTENDED_DIR = Path(__file__).resolve().parent / "extended"
 DEFAULT_MIMIR_BIN = REPO_ROOT / "bin" / "mimir"
 DEFAULT_TSGO_CACHE = Path("/home/colin/.cache/mimir-bench/bin/tsgo")
 
@@ -122,59 +123,64 @@ def resolve_tsgo(path_arg: str | None) -> Path:
     )
 
 
-def load_cases(cases_dir: Path, filter_substr: str | None = None) -> list[ConformanceCase]:
-    if not cases_dir.is_dir():
-        raise SystemExit(f"error: cases directory not found: {cases_dir}")
+def load_cases(
+    cases_dirs: Path | list[Path], filter_substr: str | None = None
+) -> list[ConformanceCase]:
+    dirs = [cases_dirs] if isinstance(cases_dirs, Path) else list(cases_dirs)
+    for d in dirs:
+        if not d.is_dir():
+            raise SystemExit(f"error: cases directory not found: {d}")
 
     cases: list[ConformanceCase] = []
     seen_ids: set[str] = set()
     needle = filter_substr.lower() if filter_substr else None
 
-    for path in sorted(cases_dir.glob("*.json")):
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict) and "cases" in raw:
-            default_cat = str(raw.get("category", path.stem))
-            items = raw["cases"]
-        elif isinstance(raw, list):
-            default_cat = path.stem
-            items = raw
-        else:
-            raise SystemExit(f"error: invalid case file schema in {path}")
+    for cases_dir in dirs:
+        for path in sorted(cases_dir.glob("*.json")):
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and "cases" in raw:
+                default_cat = str(raw.get("category", path.stem))
+                items = raw["cases"]
+            elif isinstance(raw, list):
+                default_cat = path.stem
+                items = raw
+            else:
+                raise SystemExit(f"error: invalid case file schema in {path}")
 
-        for idx, item in enumerate(items):
-            cid = str(item.get("id", "")).strip()
-            if not cid:
-                raise SystemExit(f"error: missing case id at {path}[{idx}]")
-            if cid in seen_ids:
-                raise SystemExit(f"error: duplicate case id '{cid}' in {path}")
-            seen_ids.add(cid)
+            for idx, item in enumerate(items):
+                cid = str(item.get("id", "")).strip()
+                if not cid:
+                    raise SystemExit(f"error: missing case id at {path}[{idx}]")
+                if cid in seen_ids:
+                    raise SystemExit(f"error: duplicate case id '{cid}' in {path}")
+                seen_ids.add(cid)
 
-            cat = str(item.get("category", default_cat))
-            tags = [str(t) for t in item.get("tags", [])]
-            files = item.get("files")
-            if not isinstance(files, dict) or not files:
-                raise SystemExit(f"error: case '{cid}' in {path} must define non-empty 'files' map")
+                cat = str(item.get("category", default_cat))
+                tags = [str(t) for t in item.get("tags", [])]
+                files = item.get("files")
+                if not isinstance(files, dict) or not files:
+                    raise SystemExit(f"error: case '{cid}' in {path} must define non-empty 'files' map")
 
-            case = ConformanceCase(
-                id=cid,
-                category=cat,
-                description=str(item.get("description", cid)),
-                expect_error=bool(item["expect_error"]),
-                files={str(k): str(v) for k, v in files.items()},
-                tsconfig=dict(item.get("tsconfig", {})),
-                mimir_config=dict(item.get("mimir_config", {})),
-                check_paths=[str(p) for p in item.get("check_paths", [])],
-                tags=tags,
-                timeout_s=float(item["timeout_s"]) if "timeout_s" in item and item["timeout_s"] is not None else None,
-                source_file=path.name,
-            )
+                case = ConformanceCase(
+                    id=cid,
+                    category=cat,
+                    description=str(item.get("description", cid)),
+                    expect_error=bool(item["expect_error"]),
+                    files={str(k): str(v) for k, v in files.items()},
+                    tsconfig=dict(item.get("tsconfig", {})),
+                    mimir_config=dict(item.get("mimir_config", {})),
+                    check_paths=[str(p) for p in item.get("check_paths", [])],
+                    tags=tags,
+                    timeout_s=float(item["timeout_s"]) if "timeout_s" in item and item["timeout_s"] is not None else None,
+                    source_file=path.name,
+                )
 
-            if needle:
-                haystack = " ".join([case.id, case.category, case.description, *case.tags]).lower()
-                if needle not in haystack:
-                    continue
+                if needle:
+                    haystack = " ".join([case.id, case.category, case.description, *case.tags]).lower()
+                    if needle not in haystack:
+                        continue
 
-            cases.append(case)
+                cases.append(case)
 
     return cases
 
@@ -407,8 +413,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--cases-dir",
-        default=str(DEFAULT_CASES_DIR),
-        help="Directory containing conformance case JSON files",
+        default=None,
+        help="Directory containing conformance case JSON files (default: cases/)",
+    )
+    p.add_argument(
+        "--extended",
+        action="store_true",
+        help="Run ONLY the extended TS 5.x stress suite (tests/check_conformance/extended/*.json)",
+    )
+    p.add_argument(
+        "--all",
+        action="store_true",
+        help="Run BOTH core cases (cases/) and extended TS 5.x stress suite (extended/)",
     )
     p.add_argument(
         "--filter",
@@ -448,9 +464,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.extended and args.all:
+        raise SystemExit("error: --extended and --all are mutually exclusive")
+    if args.cases_dir is not None and (args.extended or args.all):
+        raise SystemExit("error: --cases-dir cannot be combined with --extended or --all")
+
+    if args.all:
+        cases_dirs = [DEFAULT_CASES_DIR, DEFAULT_EXTENDED_DIR]
+    elif args.extended:
+        cases_dirs = [DEFAULT_EXTENDED_DIR]
+    elif args.cases_dir is not None:
+        cases_dirs = [Path(args.cases_dir)]
+    else:
+        cases_dirs = [DEFAULT_CASES_DIR]
+
     mimir_bin = resolve_mimir(args.mimir)
     tsgo_bin = resolve_tsgo(args.tsgo) if args.oracle == "tsgo" else None
-    cases = load_cases(Path(args.cases_dir), args.filter)
+    cases = load_cases(cases_dirs, args.filter)
 
     if not cases:
         raise SystemExit("error: no conformance cases matched")
