@@ -162,9 +162,10 @@ Program_Binder :: struct {
 	scratch_fb:      Flow_Builder,
 	scratch_scopes:  [dynamic]Lexical_Scope,
 	has_scratch_fb:  bool,
-	diags:           ^diag.Diag_Bag,
-	linked:          bool,
-	frozen:          bool,
+	diags:                 ^diag.Diag_Bag,
+	linked:                bool,
+	frozen:                bool,
+	has_type_only_aliases: bool,
 }
 
 @(require_results)
@@ -584,8 +585,64 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 		return err
 	}
 
+	// Pass 6: Propagate transitive type-only alias status (`export type { X }` / `export type *`)
+	// onto downstream import/re-export aliases (O(1) skip when no type-only aliases exist).
+	if pb.has_type_only_aliases {
+		_propagate_type_only_aliases(pb)
+	}
+
 	pb.linked = true
 	return nil
+}
+
+@(private = "file")
+_propagate_type_only_aliases :: proc(pb: ^Program_Binder) {
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		if !f.is_external_module || f.program == nil {
+			continue
+		}
+		if int(f.program.id) < len(f.node_locals) {
+			if locals := f.node_locals[f.program.id]; locals != SYMBOL_TABLE_ID_NONE {
+				_propagate_type_only_in_table(pb, locals)
+			}
+		}
+		if f.module_symbol != SYMBOL_ID_NONE {
+			if mod_sym := get_symbol(pb, get_canonical_symbol(pb, f.module_symbol)); mod_sym != nil && mod_sym.exports != SYMBOL_TABLE_ID_NONE {
+				_propagate_type_only_in_table(pb, mod_sym.exports)
+			}
+		}
+	}
+	if pb.ambient_modules != SYMBOL_TABLE_ID_NONE {
+		amb_entries := symbol_table_pool_entries(&pb.tables, pb.ambient_modules)
+		for entry in amb_entries {
+			if amb_sym := get_symbol(pb, get_canonical_symbol(pb, entry.sym)); amb_sym != nil && amb_sym.exports != SYMBOL_TABLE_ID_NONE {
+				_propagate_type_only_in_table(pb, amb_sym.exports)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_propagate_type_only_in_table :: proc(pb: ^Program_Binder, tbl_id: Symbol_Table_Id) {
+	entries := symbol_table_pool_entries(&pb.tables, tbl_id)
+	for entry in entries {
+		canon := get_canonical_symbol(pb, entry.sym)
+		sym := get_symbol(pb, canon)
+		if sym == nil || (.Alias not_in sym.flags) || sym.alias_kind == .None || sym.is_type_only_alias {
+			continue
+		}
+		if _is_alias_chain_type_only(pb, canon) {
+			sym.is_type_only_alias = true
+		}
+	}
+}
+
+@(private = "file", require_results)
+_is_alias_chain_type_only :: proc(pb: ^Program_Binder, sym_id: Symbol_Id) -> bool {
+	state: _Resolve_State
+	_, _ = _resolve_alias_rec(pb, sym_id, &state)
+	return state.crossed_type_only
 }
 
 @(private = "file")
@@ -870,6 +927,14 @@ _merge_symbols :: proc(pb: ^Program_Binder, target_id_in, source_id_in: Symbol_I
 		return nil
 	}
 
+	// TS2434 cross-file check: non-ambient instantiated namespace cannot merge with a
+	// non-ambient class or function in a different file.
+	if pb.diags != nil &&
+		((.Value_Module in target.flags && (.Class in source.flags || .Function in source.flags)) ||
+			(.Value_Module in source.flags && (.Class in target.flags || .Function in target.flags))) {
+		_check_cross_file_namespace_merge(pb, target, source)
+	}
+
 	target.flags |= source.flags
 	if target.value_declaration == NODE_REF_NONE && source.value_declaration != NODE_REF_NONE {
 		target.value_declaration = source.value_declaration
@@ -905,6 +970,62 @@ _merge_symbols :: proc(pb: ^Program_Binder, target_id_in, source_id_in: Symbol_I
 	}
 
 	return nil
+}
+
+@(private = "file")
+_check_cross_file_namespace_merge :: proc(pb: ^Program_Binder, target, source: ^Check_Symbol) {
+	ns_sym := target if .Value_Module in target.flags else source
+	cf_sym := source if ns_sym == target else target
+
+	has_non_ambient_cf := false
+	cf_file := FILE_ID_NONE
+	for ref in cf_sym.declarations {
+		f := get_file(pb, ref.file)
+		if f == nil || f.is_declaration_file || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		#partial switch d in f.nodes[ref.node] {
+		case ^ast.Class_Node:
+			if d != nil && (.Declare not_in d.flags) {
+				has_non_ambient_cf = true
+				cf_file = ref.file
+			}
+		case ^ast.Function_Node:
+			if d != nil && (.Declare not_in d.flags) {
+				has_non_ambient_cf = true
+				cf_file = ref.file
+			}
+		}
+		if has_non_ambient_cf {
+			break
+		}
+	}
+	if !has_non_ambient_cf {
+		return
+	}
+
+	for ref in ns_sym.declarations {
+		if ref.file == cf_file {
+			continue
+		}
+		f := get_file(pb, ref.file)
+		if f == nil || f.is_declaration_file || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		if md, is_md := f.nodes[ref.node].(^ast.Ts_Module_Declaration); is_md && md != nil {
+			if !md.declare && _is_namespace_instantiated(md) {
+				src_id := f.sf.id if f.sf != nil else sp.SOURCE_ID_NONE
+				diag.bag_push(pb.diags, diag.Diagnostic{
+					span      = md.span,
+					source_id = src_id,
+					code      = diag.DIAG_T_INVALID_NAMESPACE,
+					severity  = .Error,
+					tag       = "namespace_cross_file_merge",
+					found     = str.interner_str(&pb.interner, ns_sym.name),
+				})
+			}
+		}
+	}
 }
 
 @(private = "file")
@@ -1154,6 +1275,7 @@ _Resolve_State :: struct {
 	depth:                   int,
 	steps:                   int,
 	allow_synthetic_default: bool,
+	crossed_type_only:       bool,
 }
 
 // Resolve an exported symbol from `module_file_id` by name, including recursive `export *`
@@ -1224,6 +1346,7 @@ _resolve_module_export_rec :: proc(
 			continue
 		}
 		candidate := SYMBOL_ID_NONE
+		prev_type_only := state.crossed_type_only
 		if target_file_id, has_edge := program_binder_get_module_edge(pb, module_file_id, se.specifier); has_edge {
 			sub_sym, sub_amb := _resolve_module_export_rec(pb, target_file_id, export_name, state, false)
 			if sub_amb {
@@ -1242,7 +1365,11 @@ _resolve_module_export_rec :: proc(
 		}
 
 		if candidate == SYMBOL_ID_NONE {
+			state.crossed_type_only = prev_type_only
 			continue
+		}
+		if se.is_type_only {
+			state.crossed_type_only = true
 		}
 
 		// Compare resolved targets so diamond `export *` pointing to the same original binding is NOT ambiguous.
@@ -1328,6 +1455,9 @@ _resolve_alias_rec :: proc(
 		}
 		if .Alias not_in sym.flags || sym.alias_kind == .None {
 			return cur, true
+		}
+		if sym.is_type_only_alias {
+			state.crossed_type_only = true
 		}
 
 		for v in state.visited_syms {

@@ -1618,6 +1618,159 @@ test_ambient_declare_module_export_star_materialization :: proc(t: ^testing.T) {
 	testing.expect(t, !leaked_amb && leaked == SYMBOL_ID_NONE, "ambient declare module export* must not leak onto file module")
 }
 
+@(test)
+test_namespace_merge_order_ts2434 :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	// 1. Valid orderings, type-only namespaces before class/function, and ambient namespaces emit 0 errors.
+	{
+		bag: diag.Diag_Bag
+		testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+		defer diag.bag_destroy(&bag)
+
+		pb: Program_Binder
+		testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+		defer program_binder_destroy(&pb)
+
+		_ = parse_and_add(t, &pb, &pa, sp.Source_Id(1), "valid.ts", `
+			export function okFn(x: string): string { return x; }
+			export namespace okFn { export const prefix = "["; }
+
+			export class OkCls { name = ""; }
+			export namespace OkCls { export const tag = "v1"; }
+
+			export namespace TypeOnlyFirst { export interface Label { title: string; } }
+			export class TypeOnlyFirst { label?: TypeOnlyFirst.Label; }
+
+			export declare namespace AmbientFirst { export const tag: string; }
+			export class AmbientFirst {}
+
+			export function overloaded(x: number): number;
+			export namespace overloaded { export const version = 1; }
+			export function overloaded(x: number): number { return x; }
+		`, source.descriptor_ts(.Module))
+		testing.expect(t, program_binder_link(&pb) == nil, "link valid")
+		testing.expect_value(t, bag.error_count, u32(0))
+	}
+
+	// 2. Instantiated namespace before merged function or class emits DIAG_T_INVALID_NAMESPACE.
+	{
+		bag: diag.Diag_Bag
+		testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+		defer diag.bag_destroy(&bag)
+
+		pb: Program_Binder
+		testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+		defer program_binder_destroy(&pb)
+
+		_ = parse_and_add(t, &pb, &pa, sp.Source_Id(2), "invalid_order.ts", `
+			export namespace greet { export const prefix = "Hi "; }
+			export function greet(name: string): string { return greet.prefix + name; }
+
+			export namespace Album { export const tag = "a"; }
+			export class Album { name = ""; }
+		`, source.descriptor_ts(.Module))
+		testing.expect(t, program_binder_link(&pb) == nil, "link invalid")
+		invalid_ns_count := 0
+		for d in bag.items {
+			if d.code == diag.DIAG_T_INVALID_NAMESPACE {
+				invalid_ns_count += 1
+			}
+		}
+		testing.expect_value(t, invalid_ns_count, 2)
+	}
+
+	// 3. Cross-file script merge of non-ambient instantiated namespace and class emits DIAG_T_INVALID_NAMESPACE.
+	{
+		bag: diag.Diag_Bag
+		testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+		defer diag.bag_destroy(&bag)
+
+		pb: Program_Binder
+		testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+		defer program_binder_destroy(&pb)
+
+		_ = parse_and_add(t, &pb, &pa, sp.Source_Id(3), "a.ts", `
+			class CrossFile { x = 1; }
+		`, source.descriptor_ts(.Script))
+		_ = parse_and_add(t, &pb, &pa, sp.Source_Id(4), "b.ts", `
+			namespace CrossFile { export const y = 2; }
+		`, source.descriptor_ts(.Script))
+		testing.expect(t, program_binder_link(&pb) == nil, "link cross-file")
+		invalid_ns_count := 0
+		for d in bag.items {
+			if d.code == diag.DIAG_T_INVALID_NAMESPACE {
+				invalid_ns_count += 1
+			}
+		}
+		testing.expect_value(t, invalid_ns_count, 1)
+	}
+}
+
+@(test)
+test_transitive_type_only_export_alias_propagation :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	f_model := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "model.ts", `
+		export class User { name = ""; }
+		export class Admin { role = "root"; }
+	`, source.descriptor_ts(.Module))
+	f_reexp := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "reexp.ts", `
+		export type { User } from "./model";
+		export { Admin } from "./model";
+	`, source.descriptor_ts(.Module))
+	f_mid := parse_and_add(t, &pb, &pa, sp.Source_Id(3), "mid.ts", `
+		export { User, Admin } from "./reexp";
+	`, source.descriptor_ts(.Module))
+	f_star := parse_and_add(t, &pb, &pa, sp.Source_Id(4), "star.ts", `
+		export type * from "./model";
+	`, source.descriptor_ts(.Module))
+	f_idx := parse_and_add(t, &pb, &pa, sp.Source_Id(5), "index.ts", `
+		import { User, Admin } from "./mid";
+		import { Admin as StarAdmin } from "./star";
+		export type Check = [User, Admin, StarAdmin];
+	`, source.descriptor_ts(.Module))
+
+	testing.expect(t, program_binder_set_module_edge(&pb, f_reexp.id, "./model", f_model.id) == nil, "reexp->model")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_mid.id, "./reexp", f_reexp.id) == nil, "mid->reexp")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_star.id, "./model", f_model.id) == nil, "star->model")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_idx.id, "./mid", f_mid.id) == nil, "idx->mid")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_idx.id, "./star", f_star.id) == nil, "idx->star")
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+	testing.expect_value(t, bag.error_count, u32(0))
+
+	user_atom, _ := str.interner_lookup(&pb.interner, "User")
+	admin_atom, _ := str.interner_lookup(&pb.interner, "Admin")
+	star_admin_atom, _ := str.interner_lookup(&pb.interner, "StarAdmin")
+
+	idx_user := resolve_name(&pb, f_idx.id, f_idx.prog.id, user_atom, SYMBOL_ALL_MASK)
+	idx_admin := resolve_name(&pb, f_idx.id, f_idx.prog.id, admin_atom, SYMBOL_ALL_MASK)
+	idx_star_admin := resolve_name(&pb, f_idx.id, f_idx.prog.id, star_admin_atom, SYMBOL_ALL_MASK)
+	testing.expect(t, idx_user != SYMBOL_ID_NONE && idx_admin != SYMBOL_ID_NONE && idx_star_admin != SYMBOL_ID_NONE)
+
+	testing.expect(t, get_symbol(&pb, idx_user).is_type_only_alias, "transitive export type { User } propagates is_type_only_alias")
+	testing.expect(t, !get_symbol(&pb, idx_admin).is_type_only_alias, "value re-export Admin remains non-type-only")
+	testing.expect(t, get_symbol(&pb, idx_star_admin).is_type_only_alias, "export type * propagates is_type_only_alias")
+
+	// Type-side alias resolution must still reach model.ts User class symbol.
+	model_user, amb := resolve_module_export(&pb, f_model.id, user_atom)
+	testing.expect(t, !amb && model_user != SYMBOL_ID_NONE)
+	resolved_user, res_ok := resolve_alias(&pb, idx_user)
+	testing.expect(t, res_ok && resolved_user == model_user, "type-only alias still resolves to target symbol for type positions")
+}
+
 @(private = "file")
 _join_path :: proc(a, b: string, allocator: mem.Allocator) -> string {
 	buf, _ := make([]u8, len(a) + 1 + len(b), allocator)

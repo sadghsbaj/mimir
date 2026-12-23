@@ -567,6 +567,9 @@ _declare_in_table :: proc(
 	}
 
 	// Legal declaration merge!
+	if (.Class in flags || .Function in flags) && (.Ambient not_in flags) && (.Value_Module in existing.flags) {
+		_check_namespace_before_class_or_fn(b, existing)
+	}
 	existing.flags |= flags
 	if decl_node_id != syntax.NODE_ID_NONE {
 		_, app_err := append(&existing.declarations, decl_ref)
@@ -698,6 +701,52 @@ _emit_duplicate_ident :: #force_no_inline proc(
 		found     = str.interner_str(&b.pb.interner, name),
 		labels    = labels,
 	})
+}
+
+// TS2434: A non-ambient instantiated namespace declaration cannot precede the
+// first non-ambient class or function declaration with which it is merged.
+@(private = "file", cold)
+_check_namespace_before_class_or_fn :: #force_no_inline proc(b: ^File_Binder, existing: ^Check_Symbol) {
+	if b.pb.diags == nil || b.is_declaration_file || b.in_ambient {
+		return
+	}
+	// If a non-ambient class or function already appeared earlier (e.g. an earlier
+	// function overload signature), the namespace came AFTER the first class/function.
+	for prev_ref in existing.declarations {
+		if prev_ref.file != b.file_id || prev_ref.node == syntax.NODE_ID_NONE || int(prev_ref.node) >= len(b.nodes) {
+			continue
+		}
+		#partial switch prev in b.nodes[prev_ref.node] {
+		case ^ast.Class_Node:
+			if prev != nil && (.Declare not_in prev.flags) {
+				return
+			}
+		case ^ast.Function_Node:
+			if prev != nil && (.Declare not_in prev.flags) {
+				return
+			}
+		}
+	}
+
+	src_id := b.sf.id if b.sf != nil else sp.SOURCE_ID_NONE
+	sym_name := str.interner_str(&b.pb.interner, existing.name)
+	for prev_ref in existing.declarations {
+		if prev_ref.file != b.file_id || prev_ref.node == syntax.NODE_ID_NONE || int(prev_ref.node) >= len(b.nodes) {
+			continue
+		}
+		if md, is_md := b.nodes[prev_ref.node].(^ast.Ts_Module_Declaration); is_md && md != nil {
+			if !md.declare && _is_namespace_instantiated(md) {
+				diag.bag_push(b.pb.diags, diag.Diagnostic{
+					span      = md.span,
+					source_id = src_id,
+					code      = diag.DIAG_T_INVALID_NAMESPACE,
+					severity  = .Error,
+					tag       = "namespace_before_merged_decl",
+					found     = sym_name,
+				})
+			}
+		}
+	}
 }
 
 @(private = "file")
@@ -2409,7 +2458,7 @@ _bind_module_decl_body :: proc(b: ^File_Binder, body: ast.Ts_Module_Decl_Body, p
 	}
 }
 
-@(private = "file")
+@(private = "package")
 _is_namespace_instantiated :: proc "contextless" (decl: ^ast.Ts_Module_Declaration) -> bool {
 	if decl == nil || decl.body == nil {
 		return false
@@ -2493,6 +2542,9 @@ _bind_import_decl :: proc(b: ^File_Binder, decl: ^ast.Import_Declaration, parent
 					sym.alias_export_name = imp_atom
 					sym.alias_kind = .Named_Import
 					sym.is_type_only_alias = decl_type_only || s.import_kind == .Type
+					if sym.is_type_only_alias {
+						b.pb.has_type_only_aliases = true
+					}
 				}
 				_set_node_symbol(b, s.id, sym_id)
 				_set_node_symbol(b, s.local.id, sym_id)
@@ -2513,6 +2565,9 @@ _bind_import_decl :: proc(b: ^File_Binder, decl: ^ast.Import_Declaration, parent
 					sym.alias_export_name = str.ATOM_DEFAULT
 					sym.alias_kind = .Default_Import
 					sym.is_type_only_alias = decl_type_only
+					if sym.is_type_only_alias {
+						b.pb.has_type_only_aliases = true
+					}
 				}
 				_set_node_symbol(b, s.id, sym_id)
 				_set_node_symbol(b, s.local.id, sym_id)
@@ -2533,6 +2588,9 @@ _bind_import_decl :: proc(b: ^File_Binder, decl: ^ast.Import_Declaration, parent
 					sym.alias_export_name = str.ATOM_NONE
 					sym.alias_kind = .Namespace_Import
 					sym.is_type_only_alias = decl_type_only
+					if sym.is_type_only_alias {
+						b.pb.has_type_only_aliases = true
+					}
 				}
 				_set_node_symbol(b, s.id, sym_id)
 				_set_node_symbol(b, s.local.id, sym_id)
@@ -2581,6 +2639,9 @@ _bind_import_equals_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts
 			sym.alias_export_name = str.ATOM_NONE
 			sym.alias_kind = alias_kind
 			sym.is_type_only_alias = decl.import_kind == .Type
+			if sym.is_type_only_alias {
+				b.pb.has_type_only_aliases = true
+			}
 		}
 		_set_node_symbol(b, decl.id, sym_id)
 		_set_node_symbol(b, decl.name.id, sym_id)
@@ -2627,6 +2688,9 @@ _bind_export_named_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Exp
 				sym.alias_export_name = local_atom
 				sym.alias_kind = .Local_Export
 				sym.is_type_only_alias = decl_type_only || sp_item.export_kind == .Type
+				if sym.is_type_only_alias {
+					b.pb.has_type_only_aliases = true
+				}
 			}
 			_set_node_symbol(b, sp_item.id, sym_id)
 		}
@@ -2668,6 +2732,9 @@ _bind_export_from_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expo
 				sym.alias_export_name = imp_atom
 				sym.alias_kind = .Re_Export
 				sym.is_type_only_alias = decl_type_only || sp_item.export_kind == .Type
+				if sym.is_type_only_alias {
+					b.pb.has_type_only_aliases = true
+				}
 			}
 			_set_node_symbol(b, sp_item.id, sym_id)
 		}
@@ -2784,6 +2851,9 @@ _bind_export_all_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expor
 				sym.alias_export_name = str.ATOM_NONE
 				sym.alias_kind = .Namespace_Export
 				sym.is_type_only_alias = decl.export_kind == .Type
+				if sym.is_type_only_alias {
+					b.pb.has_type_only_aliases = true
+				}
 			}
 			_set_node_symbol(b, decl.id, sym_id)
 		}
@@ -2793,12 +2863,16 @@ _bind_export_all_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expor
 		if b.container_sym != SYMBOL_ID_NONE && b.container_sym != b.module_symbol {
 			owner = b.container_sym
 		}
+		is_type_only_star := decl.export_kind == .Type
+		if is_type_only_star {
+			b.pb.has_type_only_aliases = true
+		}
 		_lazy_append(b, &b.star_exports, Star_Export_Entry{
 			specifier    = spec,
 			span         = decl.span,
 			node_id      = decl.id,
 			owner_sym    = owner,
-			is_type_only = decl.export_kind == .Type,
+			is_type_only = is_type_only_star,
 		})
 	}
 }

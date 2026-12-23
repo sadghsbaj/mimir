@@ -1110,6 +1110,239 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 
 	// Resolve heritage (`extends`) with circular-base guard.
 	_resolve_heritage_for_symbol(c, type_id, sym)
+
+	// Validate declaration-merging invariants (TS2428 type-parameter list identity & TS2717 property conflicts).
+	// Fast O(1) skip for single-declaration symbols and when diagnostics are disabled.
+	if len(sym.declarations) > 1 && c.diags != nil {
+		_check_merged_type_declarations(c, type_id, sym)
+	}
+}
+
+@(private = "file")
+_Seen_Merged_Prop :: struct {
+	type_id:  ct.Type_Id,
+	optional: bool,
+}
+
+@(private = "file", cold)
+_check_merged_type_declarations :: #force_no_inline proc(
+	c: ^Checker,
+	obj_id: ct.Type_Id,
+	sym: ^binder.Check_Symbol,
+) {
+	type_decl_count := 0
+	iface_decl_count := 0
+	has_non_suppressed := false
+
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		#partial switch d in f.nodes[ref.node] {
+		case ^ast.Ts_Interface_Declaration:
+			if d != nil {
+				type_decl_count += 1
+				iface_decl_count += 1
+				if !_should_suppress_diags_for_file(c, ref.file) {
+					has_non_suppressed = true
+				}
+			}
+		case ^ast.Class_Node:
+			if d != nil {
+				type_decl_count += 1
+				if !_should_suppress_diags_for_file(c, ref.file) {
+					has_non_suppressed = true
+				}
+			}
+		}
+	}
+
+	if !has_non_suppressed || type_decl_count <= 1 {
+		return
+	}
+
+	_check_merged_type_param_lists(c, obj_id, sym)
+	if iface_decl_count > 1 {
+		_check_merged_interface_property_conflicts(c, sym)
+	}
+}
+
+// TS2428: All merged declarations of a generic interface/class must have identical type parameters.
+@(private = "file")
+_check_merged_type_param_lists :: proc(
+	c: ^Checker,
+	obj_id: ct.Type_Id,
+	sym: ^binder.Check_Symbol,
+) {
+	obj := ct.store_object(&c.store, obj_id)
+	if obj == nil {
+		return
+	}
+	target_params := obj.type_params
+	max_count := len(target_params)
+	min_count := 0
+	for tp, i in target_params {
+		if tpd := ct.store_type_param(&c.store, tp); tpd == nil || tpd.default_type == ct.TYPE_NONE {
+			min_count = i + 1
+		}
+	}
+
+	identical := true
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		tp_decl: ^ast.Ts_Type_Parameter_Declaration
+		is_type_decl := false
+		#partial switch d in f.nodes[ref.node] {
+		case ^ast.Ts_Interface_Declaration:
+			if d != nil {
+				tp_decl = d.type_parameters
+				is_type_decl = true
+			}
+		case ^ast.Class_Node:
+			if d != nil {
+				tp_decl = d.type_parameters
+				is_type_decl = true
+			}
+		}
+		if !is_type_decl {
+			continue
+		}
+
+		src_count := len(tp_decl.params) if tp_decl != nil else 0
+		if src_count < min_count || src_count > max_count {
+			identical = false
+			break
+		}
+		if tp_decl == nil {
+			continue
+		}
+
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, ref.file) {
+			c.diags = nil
+		}
+		for &param, i in tp_decl.params {
+			target_tp := target_params[i]
+			tpd := ct.store_type_param(&c.store, target_tp)
+			if tpd == nil {
+				continue
+			}
+			if param.name == nil || param.name.name != atom_str(c, tpd.name) {
+				identical = false
+				break
+			}
+			target_con := tpd.constraint
+			if param.constraint != nil && target_con != ct.TYPE_NONE {
+				src_con := get_type_from_type_node(c, ref.file, param.constraint)
+				if src_con != ct.TYPE_ERROR && target_con != ct.TYPE_ERROR && !is_type_identical_to(c, src_con, target_con) {
+					identical = false
+					break
+				}
+			}
+			// Re-fetch tpd in case resolving constraint grew store pools.
+			tpd = ct.store_type_param(&c.store, target_tp)
+			target_def := tpd.default_type if tpd != nil else ct.TYPE_NONE
+			if param.default_type != nil && target_def != ct.TYPE_NONE {
+				src_def := get_type_from_type_node(c, ref.file, param.default_type)
+				if src_def != ct.TYPE_ERROR && target_def != ct.TYPE_ERROR && !is_type_identical_to(c, src_def, target_def) {
+					identical = false
+					break
+				}
+			}
+		}
+		c.diags = save_diags
+		if !identical {
+			break
+		}
+	}
+
+	if !identical {
+		sym_name := atom_str(c, sym.name)
+		for ref in sym.declarations {
+			f := binder.get_file(c.pb, ref.file)
+			if f == nil || int(ref.node) >= len(f.nodes) {
+				continue
+			}
+			span := sp.SPAN_NONE
+			#partial switch d in f.nodes[ref.node] {
+			case ^ast.Ts_Interface_Declaration:
+				if d != nil {
+					span = d.name.span if d.name != nil else d.span
+				}
+			case ^ast.Class_Node:
+				if d != nil {
+					span = d.name.span if d.name != nil else d.span
+				}
+			}
+			if span != sp.SPAN_NONE {
+				emit_diag(c, ref.file, span, diag.DIAG_T_INVALID_INTERFACE, "merged_type_params_mismatch", "", sym_name)
+			}
+		}
+	}
+}
+
+// TS2717: Subsequent property declarations across merged interfaces must have identical types.
+@(private = "file")
+_check_merged_interface_property_conflicts :: proc(c: ^Checker, sym: ^binder.Check_Symbol) {
+	seen, m_err := make(map[str.Atom]_Seen_Merged_Prop, 16, c.heap_alloc)
+	if m_err != nil {
+		return
+	}
+	defer delete(seen)
+
+	for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		d, is_iface := f.nodes[ref.node].(^ast.Ts_Interface_Declaration)
+		if !is_iface || d == nil || d.body == nil {
+			continue
+		}
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, ref.file) {
+			c.diags = nil
+		}
+		for mem_sig in d.body.body {
+			s, is_prop := mem_sig.(^ast.Ts_Property_Signature)
+			if !is_prop || s == nil {
+				continue
+			}
+			key_atom, key_ok := _property_key_atom(c, ref.file, ast.ts_property_signature_key(s), s.computed)
+			if !key_ok {
+				continue
+			}
+			prop_t := get_type_from_type_annotation(c, ref.file, s.type_annotation)
+			if prop_t == ct.TYPE_NONE {
+				prop_t = ct.TYPE_ANY
+			}
+			if prev, exists := seen[key_atom]; exists {
+				if prev.type_id != ct.TYPE_ERROR && prop_t != ct.TYPE_ERROR {
+					if !is_type_identical_to(c, prev.type_id, prop_t) || prev.optional != s.optional {
+						emit_diag(
+							c,
+							ref.file,
+							s.span,
+							diag.DIAG_T_INVALID_INTERFACE,
+							"interface_property_conflict",
+							type_string(c, prev.type_id),
+							type_string(c, prop_t),
+						)
+					}
+				}
+			} else {
+				seen[key_atom] = _Seen_Merged_Prop{
+					type_id  = prop_t,
+					optional = s.optional,
+				}
+			}
+		}
+		c.diags = save_diags
+	}
 }
 
 @(private = "file")
@@ -1752,6 +1985,12 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 		return ctor_obj_id
 	}
 
+	save_diags := c.diags
+	if _should_suppress_diags_for_file(c, cls_file) {
+		c.diags = nil
+	}
+	defer c.diags = save_diags
+
 	is_abstract := .Abstract in cls.flags
 	inst_obj := ct.store_object(&c.store, inst_type)
 	cls_tparams: []ct.Type_Id
@@ -1767,8 +2006,26 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 	if cls.body != nil {
 		for elem in cls.body.body {
 			switch el in elem {
-			case ^ast.Static_Block, ^ast.Ts_Index_Signature:
-				continue
+			case ^ast.Static_Block:
+				if el != nil && len(cls_tparams) > 0 {
+					_check_static_block_class_tparams(c, cls_file, el, cls_tparams)
+				}
+
+			case ^ast.Ts_Index_Signature:
+				if el != nil && el.static && len(cls_tparams) > 0 {
+					if len(el.parameters) > 0 && el.parameters[0] != nil && el.parameters[0].type_annotation != nil {
+						kt := get_type_from_type_annotation(c, cls_file, el.parameters[0].type_annotation)
+						if _type_refs_any_type_param(c, kt, cls_tparams, 0) {
+							emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+						}
+					}
+					if el.type_annotation != nil {
+						vt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
+						if _type_refs_any_type_param(c, vt, cls_tparams, 0) {
+							emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+						}
+					}
+				}
 
 			case ^ast.Property_Definition:
 				if el == nil || (.Static not_in el.flags) {
@@ -1786,6 +2043,9 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 					} else {
 						pt = ct.TYPE_ANY
 					}
+				}
+				if len(cls_tparams) > 0 && _type_refs_any_type_param(c, pt, cls_tparams, 0) {
+					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
 				}
 				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
 				_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
@@ -1806,7 +2066,14 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 				}
 				pt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
 				if pt == ct.TYPE_NONE {
-					pt = ct.TYPE_ANY
+					if el.value != nil {
+						pt = widen_fresh_type(c, check_expr(c, cls_file, el.value))
+					} else {
+						pt = ct.TYPE_ANY
+					}
+				}
+				if len(cls_tparams) > 0 && _type_refs_any_type_param(c, pt, cls_tparams, 0) {
+					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
 				}
 				pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
 				_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
@@ -1858,6 +2125,9 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 					if ret_t == ct.TYPE_NONE {
 						ret_t = _infer_function_body_return_type(c, cls_file, el.value.body, false, false)
 					}
+					if len(cls_tparams) > 0 && _type_refs_any_type_param(c, ret_t, cls_tparams, 0) {
+						emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+					}
 					_ = ct.object_add_prop(ct.store_object(&c.store, ctor_obj_id), ct.Prop_Info{
 						name    = key_atom,
 						type_id = ret_t,
@@ -1868,6 +2138,9 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 					continue
 				}
 				sig_id := _build_function_node_signature(c, cls_file, el.value, true)
+				if len(cls_tparams) > 0 && _sig_refs_any_type_param(c, sig_id, cls_tparams, 0) {
+					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+				}
 				fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 				if f_err == nil {
 					fn_data := ct.store_object(&c.store, fn_obj)
@@ -1974,11 +2247,292 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 	}
 
 	ct.store_object(&c.store, ctor_obj_id).construct_sigs = ctor_sigs
+
+	// If class is merged with a namespace, expose the namespace's exported values as static properties!
+	if (sym.flags & binder.SYMBOL_MODULE_MASK) != {} && sym.exports != binder.SYMBOL_TABLE_ID_NONE {
+		if mixin_base_tp == ct.TYPE_NONE {
+			c.symbol_types[sym.id] = ctor_obj_id
+		}
+		_populate_merged_namespace_exports(c, ctor_obj_id, sym.exports, true)
+	}
+
 	if mixin_base_tp != ct.TYPE_NONE {
 		inter, _ := ct.make_intersection2(&c.store, ctor_obj_id, mixin_base_tp)
 		return inter
 	}
 	return ctor_obj_id
+}
+
+// Populate exported value members of a namespace merged with a class or enum into `obj_id`,
+// skipping already-populated class static members or enum members so they are never overwritten.
+@(private = "file")
+_populate_merged_namespace_exports :: proc(
+	c: ^Checker,
+	obj_id: ct.Type_Id,
+	tbl_id: binder.Symbol_Table_Id,
+	is_class: bool,
+) {
+	entries := binder.symbol_table_pool_entries(&c.pb.tables, tbl_id)
+	for e in entries {
+		if str.interner_str(&c.pb.interner, e.key) == "export=" {
+			continue
+		}
+		if _, exists := ct.object_find_prop(ct.store_object(&c.store, obj_id), e.key); exists {
+			continue
+		}
+		raw_id := binder.get_canonical_symbol(c.pb, e.sym)
+		if raw_sym := binder.get_symbol(c.pb, raw_id); raw_sym != nil {
+			if raw_sym.is_type_only_alias {
+				continue
+			}
+			if is_class && ((.Static in raw_sym.flags) || (raw_sym.flags & binder.SYMBOL_CLASS_MEMBER) != {}) {
+				continue
+			}
+			if !is_class && (.Enum_Member in raw_sym.flags) {
+				continue
+			}
+		}
+		esym_id := raw_id
+		if resolved, ok := _resolve_alias(c, esym_id); ok {
+			esym_id = resolved
+		}
+		esym := binder.get_symbol(c.pb, esym_id)
+		if esym == nil || (esym.flags & binder.SYMBOL_VALUE_MASK) == {} {
+			continue
+		}
+		et := get_type_of_symbol(c, esym_id)
+		_ = ct.object_add_prop(ct.store_object(&c.store, obj_id), ct.Prop_Info{
+			name    = e.key,
+			type_id = et,
+			symbol  = esym_id,
+			flags   = {.Readonly},
+		}, c.store.alloc)
+	}
+}
+
+// TS2302 helpers: check whether a resolved type/signature references any enclosing class type parameter.
+@(private = "file", require_results)
+_type_refs_any_type_param :: proc(
+	c: ^Checker,
+	tid: ct.Type_Id,
+	targets: []ct.Type_Id,
+	depth: int,
+	visited: ^_Type_Visit_Set = nil,
+) -> bool {
+	if tid < ct.TYPE_FIRST_DYNAMIC || depth >= 12 {
+		return false
+	}
+	for t in targets {
+		if tid == t {
+			return true
+		}
+	}
+	local_v: _Type_Visit_Set
+	v := visited if visited != nil else &local_v
+	if !_type_visit_enter(v, tid) {
+		return false
+	}
+	h := ct.store_header(&c.store, tid)
+	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Union:
+		if u := ct.store_union(&c.store, tid); u != nil {
+			for m in u.types {
+				if _type_refs_any_type_param(c, m, targets, depth + 1, v) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, tid); inter != nil {
+			for m in inter.types {
+				if _type_refs_any_type_param(c, m, targets, depth + 1, v) {
+					return true
+				}
+			}
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, tid); tup != nil {
+			for el in tup.elem_types {
+				if _type_refs_any_type_param(c, el, targets, depth + 1, v) {
+					return true
+				}
+			}
+		}
+	case .Index:
+		if idx := ct.store_index_type(&c.store, tid); idx != nil {
+			return _type_refs_any_type_param(c, idx.target, targets, depth + 1, v)
+		}
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, tid); ia != nil {
+			return _type_refs_any_type_param(c, ia.object_type, targets, depth + 1, v) ||
+				_type_refs_any_type_param(c, ia.index_type, targets, depth + 1, v)
+		}
+	case .Conditional:
+		if cond := ct.store_conditional(&c.store, tid); cond != nil {
+			return _type_refs_any_type_param(c, cond.check_type, targets, depth + 1, v) ||
+				_type_refs_any_type_param(c, cond.extends_type, targets, depth + 1, v) ||
+				_type_refs_any_type_param(c, cond.true_type, targets, depth + 1, v) ||
+				_type_refs_any_type_param(c, cond.false_type, targets, depth + 1, v)
+		}
+	case .Mapped:
+		if m := ct.store_mapped(&c.store, tid); m != nil {
+			return _type_refs_any_type_param(c, m.constraint_type, targets, depth + 1, v) ||
+				_type_refs_any_type_param(c, m.name_type, targets, depth + 1, v) ||
+				_type_refs_any_type_param(c, m.template_type, targets, depth + 1, v)
+		}
+	case .Template_Literal:
+		if tl := ct.store_template_literal(&c.store, tid); tl != nil {
+			for sub in tl.types {
+				if _type_refs_any_type_param(c, sub, targets, depth + 1, v) {
+					return true
+				}
+			}
+		}
+	case .String_Mapping:
+		if sm := ct.store_string_mapping(&c.store, tid); sm != nil {
+			return _type_refs_any_type_param(c, sm.target, targets, depth + 1, v)
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, tid); sub != nil {
+			return _type_refs_any_type_param(c, sub.base_type, targets, depth + 1, v) ||
+				_type_refs_any_type_param(c, sub.constraint, targets, depth + 1, v)
+		}
+	case .Object:
+		obj := ct.store_object(&c.store, tid)
+		if obj == nil {
+			return false
+		}
+		if .Reference in h.object_flags {
+			for a in obj.type_args {
+				if _type_refs_any_type_param(c, a, targets, depth + 1, v) {
+					return true
+				}
+			}
+			return false
+		}
+		if (.Class in h.object_flags) || (.Interface in h.object_flags) {
+			return false
+		}
+		for sid in obj.call_sigs {
+			if _sig_refs_any_type_param(c, sid, targets, depth + 1, v) {
+				return true
+			}
+		}
+		for sid in obj.construct_sigs {
+			if _sig_refs_any_type_param(c, sid, targets, depth + 1, v) {
+				return true
+			}
+		}
+		for p in obj.props {
+			if _type_refs_any_type_param(c, p.type_id, targets, depth + 1, v) ||
+				(p.write_type_id != ct.TYPE_NONE && _type_refs_any_type_param(c, p.write_type_id, targets, depth + 1, v)) {
+				return true
+			}
+		}
+		for ii in obj.index_infos {
+			if _type_refs_any_type_param(c, ii.key_type, targets, depth + 1, v) ||
+				_type_refs_any_type_param(c, ii.value_type, targets, depth + 1, v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_sig_refs_any_type_param :: proc(
+	c: ^Checker,
+	sig_id: ct.Sig_Id,
+	targets: []ct.Type_Id,
+	depth: int,
+	visited: ^_Type_Visit_Set = nil,
+) -> bool {
+	if sig_id == ct.SIG_ID_NONE || depth >= 12 {
+		return false
+	}
+	sig := ct.store_signature(&c.store, sig_id)
+	if sig == nil {
+		return false
+	}
+	for tp in sig.type_params {
+		if tpd := ct.store_type_param(&c.store, tp); tpd != nil {
+			if tpd.constraint != ct.TYPE_NONE && _type_refs_any_type_param(c, tpd.constraint, targets, depth + 1, visited) {
+				return true
+			}
+			if tpd.default_type != ct.TYPE_NONE && _type_refs_any_type_param(c, tpd.default_type, targets, depth + 1, visited) {
+				return true
+			}
+		}
+	}
+	if sig.this_param != ct.TYPE_NONE && _type_refs_any_type_param(c, sig.this_param, targets, depth + 1, visited) {
+		return true
+	}
+	if sig.return_type != ct.TYPE_NONE && _type_refs_any_type_param(c, sig.return_type, targets, depth + 1, visited) {
+		return true
+	}
+	if sig.predicate.type_id != ct.TYPE_NONE && _type_refs_any_type_param(c, sig.predicate.type_id, targets, depth + 1, visited) {
+		return true
+	}
+	for p in sig.params {
+		if _type_refs_any_type_param(c, p.type_id, targets, depth + 1, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_check_static_block_class_tparams :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	sb: ^ast.Static_Block,
+	cls_tparams: []ct.Type_Id,
+) {
+	if sb == nil || len(cls_tparams) == 0 {
+		return
+	}
+	for stmt in sb.body {
+		_check_stmt_class_tparams(c, file_id, stmt, cls_tparams)
+	}
+}
+
+@(private = "file")
+_check_stmt_class_tparams :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	stmt: ast.Stmt,
+	cls_tparams: []ct.Type_Id,
+) {
+	if stmt == nil {
+		return
+	}
+	#partial switch s in stmt {
+	case ^ast.Variable_Declaration:
+		if s != nil {
+			for &d in s.declarations {
+				if d.type_annotation != nil {
+					t := get_type_from_type_annotation(c, file_id, d.type_annotation)
+					if _type_refs_any_type_param(c, t, cls_tparams, 0) {
+						emit_diag(c, file_id, d.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
+					}
+				}
+			}
+		}
+	case ^ast.Block_Stmt:
+		if s != nil {
+			for sub in s.body {
+				_check_stmt_class_tparams(c, file_id, sub, cls_tparams)
+			}
+		}
+	case ^ast.If_Stmt:
+		if s != nil {
+			_check_stmt_class_tparams(c, file_id, s.consequent, cls_tparams)
+			_check_stmt_class_tparams(c, file_id, s.alternate, cls_tparams)
+		}
+	}
 }
 
 // Build a deferred `InstanceType<TBase>` conditional (`TBase extends abstract new (...args: any[]) => infer R ? R : any`)
@@ -2155,6 +2709,13 @@ _build_enum_value_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Typ
 		return ct.TYPE_ERROR
 	}
 	_populate_enum_members(c, sym, obj_id)
+
+	// If enum is merged with a namespace, cache early so namespace helpers referencing
+	// `Color` as a type resolve cleanly, then expose exported namespace values on the enum object!
+	if (sym.flags & binder.SYMBOL_MODULE_MASK) != {} && sym.exports != binder.SYMBOL_TABLE_ID_NONE {
+		c.symbol_types[sym.id] = obj_id
+		_populate_merged_namespace_exports(c, obj_id, sym.exports, false)
+	}
 	return obj_id
 }
 
@@ -2166,12 +2727,24 @@ _build_enum_declared_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.
 	if obj == nil || len(obj.props) == 0 {
 		return ct.TYPE_NUMBER
 	}
+	has_merged_ns := (sym.flags & binder.SYMBOL_MODULE_MASK) != {}
 	members, _ := make([]ct.Type_Id, len(obj.props), c.heap_alloc)
 	defer delete(members, c.heap_alloc)
-	for p, i in obj.props {
-		members[i] = p.type_id
+	count := 0
+	for p in obj.props {
+		if has_merged_ns {
+			psym := binder.get_symbol(c.pb, p.symbol)
+			if psym == nil || (.Enum_Member not_in psym.flags) {
+				continue
+			}
+		}
+		members[count] = p.type_id
+		count += 1
 	}
-	u, _ := ct.make_union(&c.store, members)
+	if count == 0 {
+		return ct.TYPE_NUMBER
+	}
+	u, _ := ct.make_union(&c.store, members[:count])
 	return u
 }
 
@@ -2193,6 +2766,7 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 	has_next_num := true
 	has_numeric_member := false
 	is_const_enum := .Const_Enum in sym.flags
+	seen_missing_first_init := false
 	eval_nums, _ := make(map[str.Atom]f64, 8, c.heap_alloc)
 	defer delete(eval_nums)
 
@@ -2208,9 +2782,20 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 		if ed.is_const {
 			is_const_enum = true
 		}
-		for m in ed.body.members {
+		// Each merged enum block starts its auto-increment sequence at 0,
+		// and at most ONE declaration may omit an initializer on its first member (TS2432).
+		next_num = 0
+		has_next_num = true
+		for m, m_idx in ed.body.members {
 			if m == nil {
 				continue
+			}
+			if m_idx == 0 && m.initializer == nil {
+				if seen_missing_first_init {
+					emit_diag(c, ref.file, m.span, diag.DIAG_T_INVALID_ENUM, "enum_merge_missing_initializer")
+				} else {
+					seen_missing_first_init = true
+				}
 			}
 			m_atom := _enum_member_name_atom(c, m.name)
 			if m_atom == str.ATOM_NONE {
@@ -2439,6 +3024,9 @@ _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: b
 			continue
 		}
 		esym_id := binder.get_canonical_symbol(c.pb, e.sym)
+		if raw_sym := binder.get_symbol(c.pb, esym_id); raw_sym != nil && raw_sym.is_type_only_alias {
+			continue
+		}
 		if resolved, ok := _resolve_alias(c, esym_id); ok {
 			esym_id = resolved
 		}
@@ -2503,6 +3091,9 @@ _populate_star_exports_into_object :: proc(
 					continue
 				}
 				esym_id := binder.get_canonical_symbol(c.pb, e.sym)
+				if raw_sym := binder.get_symbol(c.pb, esym_id); raw_sym != nil && raw_sym.is_type_only_alias {
+					continue
+				}
 				if resolved, rok := _resolve_alias(c, esym_id); rok {
 					esym_id = resolved
 				}
