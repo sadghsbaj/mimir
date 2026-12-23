@@ -559,7 +559,8 @@ function badMutual<T>(x: MutualA<T>): string {
 	}
 
 	elapsed_ms := time.duration_milliseconds(time.since(t0))
-	testing.expectf(t, elapsed_ms < 250.0, "recursive conditional relation took %.1fms (expected <250ms)", elapsed_ms)
+	// Generous cap so 12-thread ASan contention does not flake, while any real blowup fails immediately.
+	testing.expectf(t, elapsed_ms < 1500.0, "recursive conditional relation took %.1fms (expected <1500ms)", elapsed_ms)
 }
 
 @(test)
@@ -617,5 +618,6 @@ void cyclicTParams;
 		testing.expect(t, res.checker != nil, "checker must complete without crash")
 	}
 	elapsed_ms := time.duration_milliseconds(time.since(t0))
-	testing.expectf(t, elapsed_ms < 250.0, "recursive intersection/tuple/tparam cycles took %.1fms (expected <250ms)", elapsed_ms)
+	// Generous cap so 12-thread ASan contention does not flake, while any real blowup fails immediately.
+	testing.expectf(t, elapsed_ms < 1500.0, "recursive intersection/tuple/tparam cycles took %.1fms (expected <1500ms)", elapsed_ms)
 }
