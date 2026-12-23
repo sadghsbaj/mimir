@@ -1502,34 +1502,33 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 		if f == nil || f.program == nil {
 			return SYMBOL_ID_NONE
 		}
-		// For `export =` inside ambient modules (`declare module "x" { ... export = foo; }`),
-		// walk enclosing node_locals scopes first (e.g. Ts_Module_Block), then parent module exports.
-		if sym.alias_kind == .Export_Assignment {
-			if len(sym.declarations) > 0 {
-				cur_node := sym.declarations[0].node
-				for steps := 0; steps < 64 && cur_node != syntax.NODE_ID_NONE && int(cur_node) < len(f.parents); steps += 1 {
-					parent_node := f.parents[cur_node]
-					if parent_node == syntax.NODE_ID_NONE || int(parent_node) >= len(f.node_locals) {
-						break
-					}
-					if locals := f.node_locals[parent_node]; locals != SYMBOL_TABLE_ID_NONE {
-						if found, ok := symbol_table_pool_get(&pb.tables, locals, sym.alias_export_name); ok {
-							canon := get_canonical_symbol(pb, found)
-							if canon != sym.id {
-								return canon
-							}
-						}
-					}
-					cur_node = parent_node
+		// Walk enclosing `node_locals` scopes first (covers both ambient modules
+		// `declare module "x" { ... export default/export {}/export = foo; }` and top-level Program locals),
+		// then parent ambient module exports when inside a nested module block.
+		if len(sym.declarations) > 0 {
+			cur_node := sym.declarations[0].node
+			for steps := 0; steps < 64 && cur_node != syntax.NODE_ID_NONE && int(cur_node) < len(f.parents); steps += 1 {
+				parent_node := f.parents[cur_node]
+				if parent_node == syntax.NODE_ID_NONE || int(parent_node) >= len(f.node_locals) {
+					break
 				}
-			}
-			if sym.parent != SYMBOL_ID_NONE {
-				if pmod := get_symbol(pb, get_canonical_symbol(pb, sym.parent)); pmod != nil && pmod.exports != SYMBOL_TABLE_ID_NONE {
-					if found, ok := symbol_table_pool_get(&pb.tables, pmod.exports, sym.alias_export_name); ok {
+				if locals := f.node_locals[parent_node]; locals != SYMBOL_TABLE_ID_NONE {
+					if found, ok := symbol_table_pool_get(&pb.tables, locals, sym.alias_export_name); ok {
 						canon := get_canonical_symbol(pb, found)
 						if canon != sym.id {
 							return canon
 						}
+					}
+				}
+				cur_node = parent_node
+			}
+		}
+		if sym.parent != SYMBOL_ID_NONE && sym.parent != f.module_symbol {
+			if pmod := get_symbol(pb, get_canonical_symbol(pb, sym.parent)); pmod != nil && pmod.exports != SYMBOL_TABLE_ID_NONE {
+				if found, ok := symbol_table_pool_get(&pb.tables, pmod.exports, sym.alias_export_name); ok {
+					canon := get_canonical_symbol(pb, found)
+					if canon != sym.id {
+						return canon
 					}
 				}
 			}

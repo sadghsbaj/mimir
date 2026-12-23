@@ -813,6 +813,18 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		_drain_pending_heritage_merges(c, type_id)
 	}
 
+	// Validate explicit TS 4.7 `in` / `out` variance annotations ONCE per generic interface or class
+	// after `.Members_Resolved` is set and heritage merges are complete.
+	if c.diags != nil {
+		if h_var := ct.store_header(&c.store, type_id); h_var != nil && h_var.kind == .Object &&
+			(.Reference not_in h_var.object_flags) &&
+			((.Interface in h_var.object_flags) || (.Class in h_var.object_flags)) {
+			if obj_var := ct.store_object(&c.store, type_id); obj_var != nil && len(obj_var.type_params) > 0 {
+				_check_explicit_variance_annotations(c, binder.FILE_ID_NONE, type_id)
+			}
+		}
+	}
+
 	// Once all active object member resolutions have unwound, run deferred type-arg constraint checks
 	// so mutually recursive interfaces (`interface Base { f(): Box<Sub>; x: number }`) are 100% complete!
 	if c.members_resolving_depth == 0 && len(c.pending_constraint_checks) > 0 {

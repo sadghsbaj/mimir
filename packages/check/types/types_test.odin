@@ -900,4 +900,44 @@ test_intersection_discriminant_reduction :: proc(t: ^testing.T) {
 	str_vs_num, err6 := make_intersection2(&s, obj_str, obj_num)
 	testing.expect_value(t, err6, nil)
 	testing.expect(t, str_vs_num != TYPE_NEVER, "non-unit string/number property intersection must not collapse to never")
+
+	// 7. Unit literal vs `{}` or branded object type does NOT collapse to `TYPE_NEVER`,
+	//    while `null`/`undefined` vs `{}` and unit literal vs `object` DO collapse to `TYPE_NEVER`.
+	atom_id, _ := str.interner_intern_slice(&it, "id")
+	atom_brand, _ := str.interner_intern_slice(&it, "__brand")
+	lit_home, _ := make_string_literal(&s, atom_a, "home")
+	lit_route, _ := make_string_literal(&s, atom_b, "Route")
+
+	obj_id_home, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_id_home), Prop_Info{name = atom_id, type_id = lit_home}, s.alloc)
+
+	obj_id_empty, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_id_empty), Prop_Info{name = atom_id, type_id = TYPE_EMPTY_OBJECT}, s.alloc)
+
+	brand_obj, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, brand_obj), Prop_Info{name = atom_brand, type_id = lit_route, flags = {.Readonly}}, s.alloc)
+	obj_id_brand, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_id_brand), Prop_Info{name = atom_id, type_id = brand_obj}, s.alloc)
+
+	obj_id_null, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_id_null), Prop_Info{name = atom_id, type_id = TYPE_NULL}, s.alloc)
+
+	obj_id_nonprim, _ := make_object_type(&s, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	_ = object_add_prop(store_object(&s, obj_id_nonprim), Prop_Info{name = atom_id, type_id = TYPE_NON_PRIMITIVE_OBJECT}, s.alloc)
+
+	home_vs_empty, err7 := make_intersection2(&s, obj_id_home, obj_id_empty)
+	testing.expect_value(t, err7, nil)
+	testing.expect(t, home_vs_empty != TYPE_NEVER, "{ id: 'home' } & { id: {} } must not collapse to never")
+
+	home_vs_brand, err8 := make_intersection2(&s, obj_id_home, obj_id_brand)
+	testing.expect_value(t, err8, nil)
+	testing.expect(t, home_vs_brand != TYPE_NEVER, "{ id: 'home' } & { id: Brand } must not collapse to never")
+
+	null_vs_empty, err9 := make_intersection2(&s, obj_id_null, obj_id_empty)
+	testing.expect_value(t, err9, nil)
+	testing.expect_value(t, null_vs_empty, TYPE_NEVER)
+
+	home_vs_nonprim, err10 := make_intersection2(&s, obj_id_home, obj_id_nonprim)
+	testing.expect_value(t, err10, nil)
+	testing.expect_value(t, home_vs_nonprim, TYPE_NEVER)
 }

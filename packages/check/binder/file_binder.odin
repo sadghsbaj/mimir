@@ -792,6 +792,7 @@ _stmts_have_export_decls :: proc "contextless" (stmts: []ast.Stmt) -> bool {
 		#partial switch s in stmt {
 		case ^ast.Export_Named_Declaration,
 		     ^ast.Export_From_Declaration,
+		     ^ast.Export_Default_Declaration,
 		     ^ast.Export_All_Declaration,
 		     ^ast.Ts_Export_Assignment:
 			if s != nil {

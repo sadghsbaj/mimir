@@ -2296,7 +2296,7 @@ _relate_type_level :: proc(
 			// Contravariance of `keyof`: `T <: base(T)` implies `keyof base(T) <: keyof T`,
 			// so e.g. `string <: keyof Props` when `Props extends Record<string, any>`.
 			base_t := get_base_constraint_type(c, ti.target)
-			if base_t != ti.target && base_t != ct.TYPE_NONE {
+			if base_t != ti.target && base_t != ct.TYPE_NONE && base_t != ct.TYPE_ANY {
 				base_keys := eval_keyof_type(c, base_t)
 				if base_keys != ct.TYPE_NONE && base_keys != ct.TYPE_NEVER && base_keys != target {
 					if r := _relate_types(c, source, base_keys, kind, false); r != .False {

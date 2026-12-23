@@ -1177,7 +1177,7 @@ _collect_root_config_files :: proc(
 
 	added := false
 	for ent in entries {
-		if ent.type == .Directory {
+		if ent.type != .Regular {
 			continue
 		}
 		name := ent.name
@@ -1196,9 +1196,6 @@ _collect_root_config_files :: proc(
 		}
 		abs_p := resolver.join_path(scratch, root_dir, name)
 		if abs_p in seen_abs^ {
-			continue
-		}
-		if ent.type != .Regular && !os.is_file(abs_p) {
 			continue
 		}
 		owned_abs, aerr := arena.alloc_string(out_arena, abs_p)

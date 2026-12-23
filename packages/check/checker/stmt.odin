@@ -3399,6 +3399,9 @@ _check_file_unused_bindings :: proc(
 				return
 			}
 			canon := binder.get_canonical_symbol(c.pb, sym_id)
+			if sym := binder.get_symbol(c.pb, canon); sym != nil && (.Ambient in sym.flags) {
+				return
+			}
 			if _, is_used := used_syms^[canon]; !is_used {
 				emit_diag(c, file_id, p.span, diag.DIAG_T_UNUSED_BINDING, tag, "used binding", p.name)
 			}

@@ -11,7 +11,6 @@ import sp "mimir:span"
 import "mimir:str"
 import "mimir:syntax"
 import binder "mimir_check:binder"
-import program "mimir_check:program"
 import ct "mimir_check:types"
 
 // =============================================================================
@@ -450,7 +449,7 @@ _check_ident_ref :: proc(
 				"cannot access ambient const enum when 'isolatedModules' is enabled",
 			)
 		}
-		if !_ident_is_member_access_object(c, file_id, ref) {
+		if !_is_valid_const_enum_ref(c, file_id, ref) {
 			emit_diag(
 				c,
 				file_id,
@@ -465,11 +464,6 @@ _check_ident_ref :: proc(
 	}
 
 	declared_t := get_type_of_symbol(c, sym_id)
-	if declared_t == ct.TYPE_ERROR && sym != nil && (.Alias in sym.flags) {
-		if amb_t := _resolve_ambient_default_export_type_fallback(c, sym); amb_t != ct.TYPE_NONE {
-			declared_t = amb_t
-		}
-	}
 	if narrow && !c.flow_state.in_typeof {
 		return get_flow_type_of_reference(c, file_id, ref.id, sym_id, declared_t)
 	}
@@ -1043,6 +1037,15 @@ _context_prefers_literal :: proc(c: ^Checker, ctx: ct.Type_Id) -> bool {
 			}
 		}
 	}
+	if ct.store_kind(&c.store, ctx) == .Intersection {
+		if inter := ct.store_intersection(&c.store, ctx); inter != nil {
+			for m in inter.types {
+				if _context_prefers_literal(c, m) {
+					return true
+				}
+			}
+		}
+	}
 	return false
 }
 
@@ -1213,6 +1216,18 @@ _check_static_member :: proc(
 	if became_opt && chain_short != nil {
 		chain_short^ = true
 	}
+	return _finish_static_member_lookup(c, file_id, e, effective_obj, became_opt, chain_short)
+}
+
+@(private = "file", require_results)
+_finish_static_member_lookup :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.Static_Member_Expr,
+	effective_obj: ct.Type_Id,
+	became_opt: bool,
+	chain_short: ^bool,
+) -> ct.Type_Id {
 	if effective_obj == ct.TYPE_ANY || effective_obj == ct.TYPE_ERROR {
 		return effective_obj
 	}
@@ -1575,16 +1590,39 @@ _check_call_expr :: proc(
 		return _check_astro_component_call(c, file_id, e)
 	}
 
+	callee_t := ct.TYPE_NONE
+	have_callee := false
 	// Special case: `fn.call(...)`, `fn.apply(...)`, `fn.bind(...)` on callable functions
 	// (implements `strictBindCallApply` typing & avoids spurious `this: Function` mismatch!).
+	// Evaluates `mem.object` ONCE and reuses the resolved member type on fallback to avoid
+	// duplicate diagnostics and O(2^N) re-evaluation on chained `.bind()`/`.call()`/`.apply()`.
 	if mem, is_mem := ast.expr_without_parens(e.callee).(^ast.Static_Member_Expr); is_mem && mem != nil &&
 		(mem.property.name == "call" || mem.property.name == "apply" || mem.property.name == "bind") {
-		if bca_ret, handled := _try_check_fn_bind_call_apply(c, file_id, e, mem, in_chain, chain_short); handled {
+		_, is_direct_mem := e.callee.(^ast.Static_Member_Expr)
+		mem_in_chain := in_chain && is_direct_mem
+		mem_chain_short := chain_short if is_direct_mem else nil
+		bca_ret, fallback_callee, handled := _try_check_fn_bind_call_apply(c, file_id, e, mem, mem_in_chain, mem_chain_short)
+		if handled {
 			return bca_ret
+		}
+		callee_t = fallback_callee
+		have_callee = true
+		if c.flow_state.eval_depth == 0 {
+			cur := e.callee
+			for cur != nil {
+				_cache_node_type(c, file_id, ast.expr_id(cur), callee_t)
+				if pe, is_pe := cur.(^ast.Paren_Expr); is_pe && pe != nil {
+					cur = pe.expression
+				} else {
+					break
+				}
+			}
 		}
 	}
 
-	callee_t := _check_chain_child(c, file_id, e.callee, chain_short) if in_chain else check_expr(c, file_id, e.callee)
+	if !have_callee {
+		callee_t = _check_chain_child(c, file_id, e.callee, chain_short) if in_chain else check_expr(c, file_id, e.callee)
+	}
 	is_opt := e.optional || (in_chain && chain_short == nil && _expr_is_optional_chain(e.callee))
 	effective_callee, became_opt := _unwrap_nullish_for_access(c, file_id, ast.expr_span(e.callee), callee_t, is_opt)
 	if became_opt && chain_short != nil {
@@ -3819,7 +3857,7 @@ _is_ambient_const_enum :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> bool {
 }
 
 @(private = "file", require_results)
-_ident_is_member_access_object :: proc(c: ^Checker, file_id: binder.File_Id, ref: ^ast.Ident_Ref) -> bool {
+_is_valid_const_enum_ref :: proc(c: ^Checker, file_id: binder.File_Id, ref: ^ast.Ident_Ref) -> bool {
 	if c == nil || c.pb == nil || ref == nil || file_id == binder.FILE_ID_NONE {
 		return true
 	}
@@ -3827,15 +3865,29 @@ _ident_is_member_access_object :: proc(c: ^Checker, file_id: binder.File_Id, ref
 	if f == nil || int(ref.id) >= len(f.parents) {
 		return true
 	}
-	par_id := f.parents[ref.id]
-	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
-		return false
+	cur_id := ref.id
+	par_id := f.parents[cur_id]
+	for _ in 0 ..< 32 {
+		if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+			return false
+		}
+		if pe, is_pe := f.nodes[par_id].(^ast.Paren_Expr); is_pe && pe != nil {
+			cur_id = par_id
+			if int(cur_id) >= len(f.parents) {
+				return false
+			}
+			par_id = f.parents[cur_id]
+			continue
+		}
+		break
 	}
 	#partial switch par in f.nodes[par_id] {
 	case ^ast.Static_Member_Expr:
-		return par != nil && ast.expr_id(par.object) == ref.id
+		return par != nil && ast.expr_id(par.object) == cur_id
 	case ^ast.Computed_Member_Expr:
-		return par != nil && ast.expr_id(par.object) == ref.id
+		return par != nil && ast.expr_id(par.object) == cur_id
+	case ^ast.Export_Default_Declaration, ^ast.Ts_Export_Assignment:
+		return true
 	}
 	return false
 }
@@ -4006,7 +4058,7 @@ _try_check_fn_bind_call_apply :: proc(
 	mem: ^ast.Static_Member_Expr,
 	in_chain: bool,
 	chain_short: ^bool,
-) -> (ct.Type_Id, bool) {
+) -> (ret_t: ct.Type_Id, fallback_callee: ct.Type_Id, handled: bool) {
 	recv_t := _check_chain_child(c, file_id, mem.object, chain_short) if in_chain else check_expr(c, file_id, mem.object)
 	is_mem_opt := mem.optional || (in_chain && chain_short == nil && _expr_is_optional_chain(mem.object))
 	eff_recv, mem_became_opt := _unwrap_nullish_for_access(c, file_id, ast.expr_span(mem.object), recv_t, is_mem_opt)
@@ -4014,7 +4066,7 @@ _try_check_fn_bind_call_apply :: proc(
 		chain_short^ = true
 	}
 	if eff_recv == ct.TYPE_ANY || eff_recv == ct.TYPE_ERROR || eff_recv == ct.TYPE_NEVER {
-		return ct.TYPE_NONE, false
+		return ct.TYPE_NONE, _finish_static_member_lookup(c, file_id, mem, eff_recv, mem_became_opt, chain_short), false
 	}
 
 	// Respect explicit user-defined own properties named `call` / `apply` / `bind` (e.g. non-Function APIs).
@@ -4022,7 +4074,7 @@ _try_check_fn_bind_call_apply :: proc(
 		ensure_object_members_resolved(c, eff_recv)
 		if obj := ct.store_object(&c.store, eff_recv); obj != nil {
 			if _, has_own := ct.object_find_prop(obj, intern_str(c, mem.property.name)); has_own {
-				return ct.TYPE_NONE, false
+				return ct.TYPE_NONE, _finish_static_member_lookup(c, file_id, mem, eff_recv, mem_became_opt, chain_short), false
 			}
 		}
 	}
@@ -4032,7 +4084,7 @@ _try_check_fn_bind_call_apply :: proc(
 	defer _sig_buf_destroy(&recv_buf)
 	recv_sigs := _sig_buf_slice(&recv_buf)
 	if len(recv_sigs) == 0 {
-		return ct.TYPE_NONE, false
+		return ct.TYPE_NONE, _finish_static_member_lookup(c, file_id, mem, eff_recv, mem_became_opt, chain_short), false
 	}
 
 	call_opt := e.optional || mem_became_opt
@@ -4048,7 +4100,7 @@ _try_check_fn_bind_call_apply :: proc(
 		if call_opt && chain_short == nil && c.opts.strict_null_checks {
 			ret, _ = ct.make_union2(&c.store, ret, ct.TYPE_UNDEFINED)
 		}
-		return ret, true
+		return ret, ct.TYPE_NONE, true
 	}
 
 	method_name := mem.property.name
@@ -4212,14 +4264,14 @@ _try_check_fn_bind_call_apply :: proc(
 
 	synth_sigs := _sig_buf_slice(&synth_buf)
 	if len(synth_sigs) == 0 {
-		return ct.TYPE_NONE, false
+		return ct.TYPE_NONE, _finish_static_member_lookup(c, file_id, mem, eff_recv, mem_became_opt, chain_short), false
 	}
 
-	ret_t := _resolve_call_against_signatures(c, file_id, e.span, synth_sigs, e.type_arguments, e.arguments, false)
+	ret_t = _resolve_call_against_signatures(c, file_id, e.span, synth_sigs, e.type_arguments, e.arguments, false)
 	if call_opt && chain_short == nil && c.opts.strict_null_checks {
 		ret_t, _ = ct.make_union2(&c.store, ret_t, ct.TYPE_UNDEFINED)
 	}
-	return ret_t, true
+	return ret_t, ct.TYPE_NONE, true
 }
 
 @(private = "file", require_results)
@@ -4429,68 +4481,4 @@ _class_declares_private_member :: proc(
 		return true
 	}
 	return false
-}
-
-// Cold-path fallback when `get_type_of_symbol` returns `TYPE_ERROR` for a default/local
-// export inside a wildcard ambient module (`declare module '*.css' { const x: ...; export default x; }`).
-@(private = "file", require_results)
-_resolve_ambient_default_export_type_fallback :: proc(
-	c: ^Checker,
-	sym: ^binder.Check_Symbol,
-) -> ct.Type_Id {
-	if c == nil || c.prog == nil || sym == nil || len(sym.alias_specifier) == 0 {
-		return ct.TYPE_NONE
-	}
-	if sym.alias_kind != .Default_Import && sym.alias_kind != .Named_Import {
-		return ct.TYPE_NONE
-	}
-	_, amb_sym, ok := program.program_match_ambient_module(c.prog, sym.alias_specifier)
-	if !ok || amb_sym == binder.SYMBOL_ID_NONE {
-		return ct.TYPE_NONE
-	}
-	mod := binder.get_symbol(c.pb, amb_sym)
-	if mod == nil || mod.exports == binder.SYMBOL_TABLE_ID_NONE || sym.alias_export_name == str.ATOM_NONE {
-		return ct.TYPE_NONE
-	}
-	exp_id, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, sym.alias_export_name)
-	if !found {
-		return ct.TYPE_NONE
-	}
-	exp_sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, exp_id))
-	if exp_sym == nil || (exp_sym.alias_kind != .Default_Export_Ident && exp_sym.alias_kind != .Local_Export) {
-		return ct.TYPE_NONE
-	}
-	if len(exp_sym.declarations) == 0 || exp_sym.alias_export_name == str.ATOM_NONE {
-		return ct.TYPE_NONE
-	}
-	f := binder.get_file(c.pb, exp_sym.alias_file)
-	if f == nil {
-		return ct.TYPE_NONE
-	}
-	cur_node := exp_sym.declarations[0].node
-	for _ in 0 ..< 64 {
-		if cur_node == syntax.NODE_ID_NONE || int(cur_node) >= len(f.parents) {
-			break
-		}
-		parent_node := f.parents[cur_node]
-		if parent_node == syntax.NODE_ID_NONE || int(parent_node) >= len(f.node_locals) {
-			break
-		}
-		if locals := f.node_locals[parent_node]; locals != binder.SYMBOL_TABLE_ID_NONE {
-			if target, lok := binder.symbol_table_pool_get(&c.pb.tables, locals, exp_sym.alias_export_name); lok {
-				canon := binder.get_canonical_symbol(c.pb, target)
-				if canon != exp_sym.id {
-					return get_type_of_symbol(c, canon)
-				}
-			}
-		}
-		cur_node = parent_node
-	}
-	if target, eok := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, exp_sym.alias_export_name); eok {
-		canon := binder.get_canonical_symbol(c.pb, target)
-		if canon != exp_sym.id {
-			return get_type_of_symbol(c, canon)
-		}
-	}
-	return ct.TYPE_NONE
 }

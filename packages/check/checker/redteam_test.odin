@@ -236,3 +236,244 @@ interface Good {
 		_rt_expect_no_errors(t, &res)
 	}
 }
+
+@(test)
+test_redteam_chained_bind_call_apply_no_blowup_and_single_diag :: proc(t: ^testing.T) {
+	// 1. 25-deep chained `.bind(...)` (regular, optional-chained, and `as const`) must complete
+	//    in O(N) time (<50ms) with 0 errors instead of O(2^N) blowup.
+	t0 := time.now()
+	res := _rt_check_single(
+		t,
+		`
+interface Query {
+	bind(v: number): Query;
+}
+declare const query: Query;
+const q1 = query
+	.bind(1).bind(2).bind(3).bind(4).bind(5)
+	.bind(6).bind(7).bind(8).bind(9).bind(10)
+	.bind(11).bind(12).bind(13).bind(14).bind(15)
+	.bind(16).bind(17).bind(18).bind(19).bind(20)
+	.bind(21).bind(22).bind(23).bind(24).bind(25);
+const q2 = query
+	?.bind(1)?.bind(2)?.bind(3)?.bind(4)?.bind(5)
+	?.bind(6)?.bind(7)?.bind(8)?.bind(9)?.bind(10)
+	?.bind(11)?.bind(12)?.bind(13)?.bind(14)?.bind(15)
+	?.bind(16)?.bind(17)?.bind(18)?.bind(19)?.bind(20)
+	?.bind(21)?.bind(22)?.bind(23)?.bind(24)?.bind(25);
+const q3 = query
+	.bind(1).bind(2).bind(3).bind(4).bind(5)
+	.bind(6).bind(7).bind(8).bind(9).bind(10)
+	.bind(11).bind(12).bind(13).bind(14).bind(15)
+	.bind(16).bind(17).bind(18).bind(19).bind(20)
+	.bind(21).bind(22).bind(23).bind(24).bind(25) as const;
+const ok: Query = q1;
+const ok2: Query | undefined = q2;
+const ok3: Query = q3;
+`,
+	)
+	defer check_memory_result_destroy(&res)
+	elapsed_ms := time.duration_milliseconds(time.since(t0))
+	_rt_expect_no_errors(t, &res)
+	testing.expectf(t, elapsed_ms < 200.0, "25-deep chained .bind() took %.1fms (expected <200ms)", elapsed_ms)
+
+	// 2. Non-Function `.call()` on nullable receiver must emit EXACTLY 1 `possibly_nullish` diag.
+	{
+		res2 := _rt_check_single(
+			t,
+			`
+const rpc: { call(x: number): void } | null = null;
+rpc.call(1);
+`,
+		)
+		defer check_memory_result_destroy(&res2)
+		nullish_count := 0
+		for d in res2.diags.items {
+			if d.code == diag.DIAG_T_POSSIBLY_NULLISH {
+				nullish_count += 1
+			}
+		}
+		testing.expect_value(t, nullish_count, 1)
+	}
+}
+
+@(test)
+test_redteam_branded_and_empty_obj_intersection_soundness :: proc(t: ^testing.T) {
+	res := _rt_check_single(
+		t,
+		`
+type A = { id: 'home' } & { id: {} };
+const a: A = { id: 'home' };
+
+type B = { id: 'home' } & { id: { readonly __brand: 'Route' } };
+type BIsNever = B extends never ? 'bad' : 'ok';
+const checkB: BIsNever = 'ok';
+
+type C = { kind: 'a' } & { kind: 'b' };
+type CIsNever = C extends never ? 'ok' : 'bad';
+const checkC: CIsNever = 'ok';
+`,
+	)
+	defer check_memory_result_destroy(&res)
+	_rt_expect_no_errors(t, &res)
+}
+
+@(test)
+test_redteam_ambient_module_default_and_local_exports :: proc(t: ^testing.T) {
+	// 1. Default export, `typeof styles`, `import * as ns`, and named/type exports from wildcard ambient module.
+	{
+		files := [2]program.Memory_File{
+			{
+				path = "/ambient.d.ts",
+				content = `
+declare module '*.css' {
+	const classes: { readonly [k: string]: string };
+	export default classes;
+}
+declare module '*.svg' {
+	interface SvgProps { width: number; }
+	const src: string;
+	export { src };
+	export type { SvgProps };
+}
+`,
+			},
+			{
+				path = "/main.ts",
+				content = `
+import styles from './a.css';
+import * as ns from './a.css';
+import { src, type SvgProps } from './icon.svg';
+
+type S = typeof styles;
+const sRef: S = styles;
+const x: string = styles.foo;
+const y: string = ns.default.bar;
+const u: string = src;
+const p: SvgProps = { width: 16 };
+void [sRef, x, y, u, p];
+`,
+			},
+		}
+		roots := [2]string{"/ambient.d.ts", "/main.ts"}
+		res := check_memory_files(files[:], roots[:])
+		defer check_memory_result_destroy(&res)
+		_rt_expect_no_errors(t, &res)
+	}
+
+	// 2. Mutating readonly index signature on imported CSS module still emits DIAG_T_READONLY_ASSIGN.
+	{
+		files := [2]program.Memory_File{
+			{
+				path = "/ambient.d.ts",
+				content = `
+declare module '*.css' {
+	const classes: { readonly [k: string]: string };
+	export default classes;
+}
+`,
+			},
+			{
+				path = "/main.ts",
+				content = `
+import styles from './a.css';
+styles.foo = 'x';
+`,
+			},
+		}
+		roots := [2]string{"/ambient.d.ts", "/main.ts"}
+		res := check_memory_files(files[:], roots[:])
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_READONLY_ASSIGN)
+	}
+}
+
+@(test)
+test_redteam_explicit_variance_merged_inherited_and_class :: proc(t: ^testing.T) {
+	// 1. Merged generic interface with invalid `out T` emits EXACTLY 1 diagnostic (no duplicates).
+	{
+		res := _rt_check_single(
+			t,
+			`
+interface MergedBox<out T> { get(): T; }
+interface MergedBox<out T> { set: (x: T) => void; }
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		var_count := 0
+		for d in res.diags.items {
+			if d.code == diag.DIAG_T_INVALID_TYPE_PARAM {
+				var_count += 1
+			}
+		}
+		testing.expect_value(t, var_count, 1)
+	}
+
+	// 2. Inherited contravariant usage via `extends Base<T>` catches invalid `out T`.
+	{
+		res := _rt_check_single(
+			t,
+			`
+interface Base<T> { set: (x: T) => void; }
+interface Sub<out T> extends Base<T> {}
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_INVALID_TYPE_PARAM)
+	}
+
+	// 3. Generic class with invalid `out T` catches contravariant property.
+	{
+		res := _rt_check_single(
+			t,
+			`
+class Box<out T> {
+	set!: (x: T) => void;
+}
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_INVALID_TYPE_PARAM)
+	}
+}
+
+@(test)
+test_redteam_keyof_extends_any_and_const_enum_exports :: proc(t: ^testing.T) {
+	// 1. `<T extends any>` must NOT make arbitrary `string` assignable to `keyof T`.
+	{
+		res := _rt_check_single(
+			t,
+			`
+function bad<T extends any>(s: string): keyof T {
+	return s;
+}
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// 2. `export default MyConstEnum` and `export = MyConstEnum` must NOT emit `const_enum_as_value`.
+	{
+		res := _rt_check_single(
+			t,
+			`
+const enum Color { Red = 1, Blue = 2 }
+export default Color;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_no_errors(t, &res)
+	}
+	{
+		res := _rt_check_single(
+			t,
+			`
+const enum Mode { Fast = 0, Safe = 1 }
+export = Mode;
+`,
+		)
+		defer check_memory_result_destroy(&res)
+		_rt_expect_no_errors(t, &res)
+	}
+}

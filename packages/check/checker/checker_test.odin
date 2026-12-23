@@ -3278,3 +3278,37 @@ test_strict_flags_unused_and_unreachable_and_using_disposable :: proc(t: ^testin
 		_expect_no_errors(t, &res)
 	}
 }
+
+@(test)
+test_unused_locals_ambient_namespace_and_reexport_mask :: proc(t: ^testing.T) {
+	cfg := program.default_load_config()
+	cfg.options.no_unused_locals = true
+
+	// 1. Declarations inside `declare namespace` / `declare module` must not trigger `noUnusedLocals`.
+	{
+		res := _check_single(`
+			declare namespace MyLib {
+				const version: string;
+				function init(): void;
+			}
+			declare module "ext-mod" {
+				const token: number;
+			}
+			export {};
+		`, cfg)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. Re-exporting `export { foo } from './other'` must NOT mask an unrelated unused local `const foo`.
+	{
+		files := [2]program.Memory_File{
+			{path = "/app/other.ts", content = `export const foo = 42;`},
+			{path = "/app/main.ts", content = `const foo = 1; export { foo } from "./other";`},
+		}
+		roots := [1]string{"/app/main.ts"}
+		res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_UNUSED_BINDING), 1)
+	}
+}

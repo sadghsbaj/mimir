@@ -738,13 +738,6 @@ _populate_ts_signatures :: proc(
 			})
 		}
 	}
-
-	// Validate explicit TS 4.7 `in` / `out` variance annotations once generic interface members are populated.
-	if c.diags != nil && (.Interface in ct.store_object_flags(&c.store, obj_id)) {
-		if obj := ct.store_object(&c.store, obj_id); obj != nil && len(obj.type_params) > 0 {
-			_check_explicit_variance_annotations(c, file_id, obj_id)
-		}
-	}
 }
 
 @(private = "file", require_results)

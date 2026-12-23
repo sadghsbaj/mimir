@@ -340,13 +340,17 @@ _check_explicit_variance_annotations :: proc(
 			continue
 		}
 
+		err_file := node_file if node_file != binder.FILE_ID_NONE else file_id
+		if err_file == binder.FILE_ID_NONE || _should_suppress_diags_for_file(c, err_file) {
+			continue
+		}
+
 		copy(args_buf, tparams)
 		args_buf[i] = ct.TYPE_MARKER_SUPER
 		ref_super, _ := ct.make_type_reference(&c.store, obj_id, args_buf)
 		args_buf[i] = ct.TYPE_MARKER_SUB
 		ref_sub, _ := ct.make_type_reference(&c.store, obj_id, args_buf)
 
-		err_file := node_file if node_file != binder.FILE_ID_NONE else file_id
 		if want_out {
 			if !_probe_subtype_isolated(c, ref_sub, ref_super) {
 				emit_diag(

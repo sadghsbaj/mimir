@@ -3159,9 +3159,14 @@ _single_unit_overlaps :: proc "contextless" (
 		}
 		return false
 	}
-	// Unit vs non-unit concrete type: check primitive domain overlap.
-	if .Object in of || .Non_Primitive in of {
+	// Unit vs non-unit concrete type: match `_intersection_is_disjoint` rules.
+	// `object` (`.Non_Primitive`) never overlaps primitive units, whereas `.Object`
+	// (`{}` or branded object types) overlaps every non-nullish unit type.
+	if .Non_Primitive in of {
 		return false
+	}
+	if .Object in of {
+		return (.Null not_in uf) && (.Undefined not_in uf)
 	}
 	if .Void in of {
 		return .Undefined in uf
