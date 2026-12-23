@@ -1643,3 +1643,176 @@ test_oss_expr_assertions_logical_assign_symbols_union_idx_freeze_and_function ::
 		_inf_expect_code(t, &res, diag.DIAG_T_NOT_CALLABLE)
 	}
 }
+
+@(test)
+test_mixed_number_bigint_arithmetic_and_callback_contextual_typing :: proc(t: ^testing.T) {
+	// 1. Mixed `number | bigint` arithmetic rejection (Valibot `multipleOf.ts:162` & TS2365).
+	{
+		res := _inf_check(`
+			export function badModUnion(a: number | bigint, b: number | bigint) {
+				return a % b;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+	{
+		res := _inf_check(`
+			export function badModUnionAny(a: number | bigint, b: any) {
+				return a % b;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+	{
+		res := _inf_check(`
+			export function badPlusMix(a: number, b: bigint) {
+				return a + b;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+	{
+		res := _inf_check(`
+			export function badBitwiseMix(a: number, b: bigint) {
+				return a | b;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+	{
+		res := _inf_check(`
+			export function badCompoundMix(a: number | bigint, b: any) {
+				a -= b;
+				return a;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+	// Valid bigint arithmetic, string+bigint, any%bigint, and number<->bigint comparisons.
+	{
+		res := _inf_check(`
+			export function validBigIntOps(
+				a: bigint,
+				b: bigint,
+				n: number,
+				u: number | bigint,
+				litA: 1n | 2n,
+				litB: 3n | 4n,
+				dyn: any,
+			) {
+				const sum: bigint = a + b;
+				const litSum: bigint = litA + litB;
+				const rem: bigint = a % b;
+				const dynRem: boolean = dyn % b !== 0n;
+				const cmp1: boolean = n < b;
+				const cmp2: boolean = u < 0;
+				const cmp3: boolean = u <= b;
+				const str1: string = 'val=' + b;
+				const str2: string = b + '!';
+				let acc: bigint = 1n;
+				acc += b;
+				acc %= b;
+				return [sum, litSum, rem, dynRem, cmp1, cmp2, cmp3, str1, str2, acc];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// 2. Contextual typing for `new Promise(async (resolve, reject) => ...)`, `provideConnection`, and `.then`.
+	{
+		res := _inf_check(`
+			interface Conn { query(sql: string): Promise<string>; }
+			interface Provider {
+				provideConnection<T>(cb: (conn: Conn) => Promise<T>): Promise<T>;
+			}
+			export function testAsyncCallbacks(provider: Provider) {
+				const p1 = new Promise(async (resolve, reject) => {
+					try {
+						resolve(42);
+					} catch (e) {
+						reject(e);
+					}
+				});
+				const p2: Promise<number | undefined> = new Promise(async (resolve, reject) => {
+					if (Math.random() > 0.5) {
+						resolve(undefined);
+						return;
+					}
+					resolve(123);
+					reject(new Error('fail'));
+				});
+				const p3 = provider.provideConnection(async (conn) => {
+					return await conn.query('SELECT 1');
+				});
+				const p4 = p3.then((result) => result.toUpperCase());
+				return [p1, p2, p3, p4];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+	{
+		res := _inf_check(`
+			export const badPromise: Promise<number> = new Promise(async (resolve) => {
+				resolve('not-a-number');
+			});
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+	}
+
+	// 3. Array/ReadonlyArray `.filter(({ a }) => ...)`, `.reduce((acc, x) => ..., [])/{}`, and `N[A].map`.
+	{
+		res := _inf_check(`
+			interface RouteData { path: string; isMiddleware: boolean; }
+			interface Op { kind: string; }
+			export function arrayCallbacks<
+				A extends string,
+				N extends { func: string } & { [K in A]: readonly Op[] },
+			>(routes: RouteData[], ro: readonly Op[], node: N, argsKey: A, opts?: { verbose?: boolean }) {
+				const filtered: string[] = routes
+					.filter(({ isMiddleware }) => opts?.verbose || !isMiddleware)
+					.map((r) => r.path);
+
+				const reducedArr: { p: string }[] = routes.reduce((acc, item) => {
+					acc.push({ p: item.path });
+					return acc;
+				}, []);
+
+				const reducedObj: Record<string, boolean> = routes.reduce((acc, { path, isMiddleware }) => {
+					acc[path] = isMiddleware;
+					return acc;
+				}, {});
+
+				const mappedRo: string[] = ro.map((x) => x.kind.toUpperCase());
+				const mappedIndexed: string[] = node[argsKey].map((arg) => arg.kind);
+				return [filtered, reducedArr, reducedObj, mappedRo, mappedIndexed];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// 4. Contextual rest parameter typing in object literal methods (Zod v4 `check(...chks)` pattern).
+	{
+		res := _inf_check(`
+			type CheckItem = { tag: string } | ((v: string) => boolean);
+			interface SchemaMethods {
+				check(...chks: CheckItem[]): string[];
+			}
+			export const methods: SchemaMethods = {
+				check(...chks) {
+					return chks.map((ch) => (typeof ch === 'function' ? 'fn' : ch.tag));
+				},
+			};
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+}

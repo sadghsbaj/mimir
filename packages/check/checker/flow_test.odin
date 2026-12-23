@@ -1282,3 +1282,127 @@ test_flow_unique_symbol_in_this_pred_let_alias_and_nested_discrim :: proc(t: ^te
 		_flow_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
 	}
 }
+
+@(test)
+test_flow_deep_elseif_discriminated_union_and_generic_narrowing :: proc(t: ^testing.T) {
+	// 1. 40-branch `if / else if / ... / else { assertNever(check); }` chain (Zod v3/types.ts pattern).
+	{
+		b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&b)
+		strings.write_string(&b, "function assertNever(x: never): never { throw new Error(String(x)); }\n")
+		strings.write_string(&b, "type Check =\n")
+		for i in 0 ..< 40 {
+			fmt.sbprintf(&b, "\t| {{ kind: 'k%d'; payload%d: number }}\n", i, i)
+		}
+		strings.write_string(&b, ";\nexport function exhaust(check: Check): number {\n")
+		for i in 0 ..< 40 {
+			kw := "if" if i == 0 else "} else if"
+			fmt.sbprintf(&b, "\t%s (check.kind === 'k%d') {{\n\t\treturn check.payload%d;\n", kw, i, i)
+		}
+		strings.write_string(&b, "\t} else {\n\t\treturn assertNever(check);\n\t}\n}\n")
+
+		res := _flow_check(strings.to_string(b))
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+
+	// 2. Negative 40-branch check: omitting the final branch leaves 1 constituent -> `assertNever` must fail!
+	{
+		b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&b)
+		strings.write_string(&b, "function assertNever(x: never): never { throw new Error(String(x)); }\n")
+		strings.write_string(&b, "type Check =\n")
+		for i in 0 ..< 40 {
+			fmt.sbprintf(&b, "\t| {{ kind: 'k%d'; payload%d: number }}\n", i, i)
+		}
+		strings.write_string(&b, ";\nexport function missingLast(check: Check): number {\n")
+		for i in 0 ..< 39 {
+			kw := "if" if i == 0 else "} else if"
+			fmt.sbprintf(&b, "\t%s (check.kind === 'k%d') {{\n\t\treturn check.payload%d;\n", kw, i, i)
+		}
+		strings.write_string(&b, "\t} else {\n\t\treturn assertNever(check);\n\t}\n}\n")
+
+		res := _flow_check(strings.to_string(b))
+		defer check_memory_result_destroy(&res)
+		_flow_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+	}
+
+	// 3. Single-constituent discriminant truthiness & `typeof` exhaustion to `never`.
+	{
+		res := _flow_check(`
+			function assertNever(x: never): never { throw new Error(String(x)); }
+			type Flag = { ok: true; a: number } | { ok: false; b: string };
+			export function byBool(f: Flag): number {
+				if (f.ok) {
+					return f.a;
+				} else if (!f.ok) {
+					return f.b.length;
+				} else {
+					return assertNever(f);
+				}
+			}
+			type Val = { v: string } | { v: number };
+			export function byTypeof(x: Val): number {
+				if (typeof x.v === 'string') {
+					return x.v.length;
+				} else if (typeof x.v === 'number') {
+					return x.v;
+				} else {
+					return assertNever(x);
+				}
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+
+	// 4. Generic type-parameter truthiness narrowing (`T extends ReadonlyArray<Op> | undefined`, Kysely pattern).
+	{
+		res := _flow_check(`
+			interface Op { kind: string; }
+			export function transformList<T extends ReadonlyArray<Op> | undefined>(list: T): T {
+				if (!list) {
+					return list;
+				}
+				return list.map((node) => ({ kind: node.kind.toUpperCase() })) as unknown as T;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+	{
+		res := _flow_check(`
+			interface Op { kind: string; }
+			export function unguarded<T extends ReadonlyArray<Op> | undefined>(list: T) {
+				return list.map((node) => node);
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
+	}
+
+	// 5. `isFunction(x): x is Function` + `isReadonlyArray(x)` narrowing on union (Kysely set-operation-parser pattern).
+	{
+		res := _flow_check(`
+			interface Expr { tag: string; }
+			function isFunction(obj: unknown): obj is Function {
+				return typeof obj === 'function';
+			}
+			function isReadonlyArray(arg: unknown): arg is ReadonlyArray<unknown> {
+				return Array.isArray(arg);
+			}
+			type Operand = Expr | ReadonlyArray<Expr> | (() => Expr | ReadonlyArray<Expr>);
+			export function normalize(expression: Operand): string[] {
+				if (isFunction(expression)) {
+					expression = expression();
+				}
+				if (!isReadonlyArray(expression)) {
+					expression = [expression];
+				}
+				return expression.map((expr) => expr.tag);
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+}

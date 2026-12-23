@@ -2478,7 +2478,18 @@ _narrow_by_discriminant_equality :: proc(
 	val_t: ct.Type_Id,
 	assume_true: bool,
 ) -> ct.Type_Id {
-	if ct.store_kind(&c.store, t) != .Union || len(props) == 0 {
+	if len(props) == 0 {
+		return t
+	}
+	tk := ct.store_kind(&c.store, t)
+	if tk != .Union {
+		if tk == .Object || tk == .Intersection || tk == .Tuple {
+			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
+				if _narrow_type_by_equality_type(c, prop_t, op, val_t, assume_true) == ct.TYPE_NEVER {
+					return ct.TYPE_NEVER
+				}
+			}
+		}
 		return t
 	}
 	u := ct.store_union(&c.store, t)
@@ -2520,7 +2531,18 @@ _narrow_by_discriminant_facts :: proc(
 	props: []str.Atom,
 	facts: _Type_Facts,
 ) -> ct.Type_Id {
-	if ct.store_kind(&c.store, t) != .Union || len(props) == 0 {
+	if len(props) == 0 {
+		return t
+	}
+	tk := ct.store_kind(&c.store, t)
+	if tk != .Union {
+		if tk == .Object || tk == .Intersection || tk == .Tuple {
+			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
+				if _get_adjusted_type_with_facts(c, prop_t, facts) == ct.TYPE_NEVER {
+					return ct.TYPE_NEVER
+				}
+			}
+		}
 		return t
 	}
 	u := ct.store_union(&c.store, t)
@@ -2562,7 +2584,18 @@ _narrow_by_discriminant_typeof :: proc(
 	type_name: string,
 	assume_true: bool,
 ) -> ct.Type_Id {
-	if ct.store_kind(&c.store, t) != .Union || len(props) == 0 {
+	if len(props) == 0 {
+		return t
+	}
+	tk := ct.store_kind(&c.store, t)
+	if tk != .Union {
+		if tk == .Object || tk == .Intersection || tk == .Tuple {
+			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
+				if _narrow_type_by_typeof_name(c, prop_t, type_name, assume_true) == ct.TYPE_NEVER {
+					return ct.TYPE_NEVER
+				}
+			}
+		}
 		return t
 	}
 	u := ct.store_union(&c.store, t)
@@ -3197,7 +3230,9 @@ _narrow_by_type_predicate :: proc(
 		return _get_narrowed_type(c, t, pred.type_id, assume_true, false)
 	}
 	if disc_len, is_disc := _discriminant_prop_slice(w.target, arg_target); is_disc {
-		if ct.store_kind(&c.store, t) == .Union {
+		props := arg_target.prop_chain[w.target.prop_len:disc_len]
+		tk := ct.store_kind(&c.store, t)
+		if tk == .Union {
 			u := ct.store_union(&c.store, t)
 			if u == nil {
 				return t
@@ -3213,7 +3248,6 @@ _narrow_by_type_predicate :: proc(
 				delete(kept_buf, c.heap_alloc)
 			}
 			kept_len := 0
-			props := arg_target.prop_chain[w.target.prop_len:disc_len]
 			for m in snap {
 				prop_t, found := _lookup_prop_chain_on_type(c, m, props)
 				if !found {
@@ -3226,6 +3260,12 @@ _narrow_by_type_predicate :: proc(
 			}
 			res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 			return res
+		} else if tk == .Object || tk == .Intersection || tk == .Tuple {
+			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
+				if _get_narrowed_type(c, prop_t, pred.type_id, assume_true, false) == ct.TYPE_NEVER {
+					return ct.TYPE_NEVER
+				}
+			}
 		}
 	}
 	return t
@@ -3354,7 +3394,21 @@ _is_type_derived_or_subtype :: proc(
 			return _is_class_derived_from(c, sh.symbol, th.symbol)
 		}
 	}
+	// Any callable or constructable object type satisfies a `x is Function` type predicate.
+	if !check_derived && _is_global_function_interface(c, target) && _is_function_object_type(c, source) {
+		return true
+	}
 	return is_type_subtype_of(c, source, target)
+}
+
+@(private = "file", require_results)
+_is_global_function_interface :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	h := ct.store_header(&c.store, t)
+	if h == nil || h.kind != .Object || h.symbol == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	_ensure_globals_cached(c)
+	return c.global_function_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_function_sym
 }
 
 // =============================================================================
@@ -3831,6 +3885,26 @@ _get_adjusted_type_with_facts :: proc(
 		res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 		return res
 	}
+	tk := ct.store_kind(&c.store, t)
+	if tk == .Type_Parameter || tk == .Substitution {
+		base_tp := t
+		if tk == .Substitution {
+			if sub := ct.store_substitution(&c.store, t); sub != nil {
+				base_tp = sub.base_type
+			}
+		}
+		if con := get_base_constraint_type(c, t); con != ct.TYPE_NONE && con != t && con != ct.TYPE_UNKNOWN {
+			narrowed_con := _get_adjusted_type_with_facts(c, con, facts)
+			if narrowed_con == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+			if narrowed_con != con {
+				sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_con, false)
+				return sub_t
+			}
+			return t
+		}
+	}
 	if _has_type_facts(c, t, facts) {
 		return t
 	}
@@ -3854,6 +3928,15 @@ _get_type_facts :: proc(c: ^Checker, t_in: ct.Type_Id) -> _Type_Facts {
 	if h.kind == .Type_Parameter {
 		if con := get_type_param_constraint(c, t); con != ct.TYPE_NONE {
 			return _get_type_facts(c, con)
+		}
+		return _FACTS_ALL
+	}
+	if h.kind == .Substitution {
+		if sub := ct.store_substitution(&c.store, t); sub != nil {
+			if sub.constraint != ct.TYPE_NONE && sub.constraint != ct.TYPE_UNKNOWN {
+				return _get_type_facts(c, sub.constraint)
+			}
+			return _get_type_facts(c, sub.base_type)
 		}
 		return _FACTS_ALL
 	}

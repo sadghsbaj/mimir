@@ -58,13 +58,14 @@ Infer_Visit_Key :: struct {
 
 @(private = "file")
 Inference_State :: struct {
-	infos:         []Inference_Info,
-	priority:      u16,
-	contravariant: bool,
-	bivariant:     bool,
-	top_level:     bool,
-	depth:         int,
-	visited:       [dynamic]Infer_Visit_Key,
+	infos:           []Inference_Info,
+	priority:        u16,
+	contravariant:   bool,
+	bivariant:       bool,
+	top_level:       bool,
+	reject_self_ref: bool,
+	depth:           int,
+	visited:         [dynamic]Infer_Visit_Key,
 }
 
 // =============================================================================
@@ -319,15 +320,21 @@ infer_call_type_arguments :: proc(
 					// callbacks like `const f: () => "a" | "b" = identity(() => "a")` without widening!
 					can_memo = false
 				} else if has_concrete_return_ctx && _expr_is_compound_literal(a) {
-					if !return_ctx_checked {
-						return_ctx_checked = true
-						return_ctx_wants_literals = _return_context_has_literal_or_tuple(c, contextual_return_type, 0)
-					}
-					if return_ctx_wants_literals {
-						// Bypass memo pre-pass only when the contextual return type expects literals/tuples
-						// (e.g. `const INVALID: { status: "aborted" } = Object.freeze({ status: "aborted" })`),
-						// preserving O(1) infer_memo hits on normal non-literal object/array generic calls.
+					if _expr_is_empty_compound_literal(a) {
+						// Always bypass memo for empty `[]` / `{}` under a concrete return context
+						// so Pass 0 contextual typing flows into `reduce((acc, x) => ..., [])`!
 						can_memo = false
+					} else {
+						if !return_ctx_checked {
+							return_ctx_checked = true
+							return_ctx_wants_literals = _return_context_has_literal_or_tuple(c, contextual_return_type, 0)
+						}
+						if return_ctx_wants_literals {
+							// Bypass memo pre-pass only when the contextual return type expects literals/tuples
+							// (e.g. `const INVALID: { status: "aborted" } = Object.freeze({ status: "aborted" })`),
+							// preserving O(1) infer_memo hits on normal non-literal object/array generic calls.
+							can_memo = false
+						}
 					}
 				}
 			}
@@ -570,11 +577,13 @@ infer_call_type_arguments :: proc(
 				} else {
 					in_const := _param_references_const_param(c, pt, infos, 0)
 					pass1_ctx := _pass1_arg_context(c, pt, tparams)
-					// Flow Pass 0 contextual return type (e.g. `const f: () => "a" | "b" = identity(() => "a")`
-					// or `const INVALID: { status: "aborted" } = Object.freeze({ status: "aborted" })`)
-					// into non-context-sensitive function or literal-expecting object/array arguments so literals do not widen!
+					used_p0_ctx := false
+					// Flow Pass 0 contextual return type (e.g. `const f: () => "a" | "b" = identity(() => "a")`,
+					// `const INVALID: { status: "aborted" } = Object.freeze({ status: "aborted" })`,
+					// or `const out: Item[] = xs.reduce((acc, x) => ..., [])`)
+					// into non-context-sensitive function or literal/empty-container arguments!
 					if pass1_ctx == ct.TYPE_NONE && has_concrete_return_ctx {
-						want_p0 := _expr_is_fn_like(a)
+						want_p0 := _expr_is_fn_like(a) || _expr_is_empty_compound_literal(a)
 						if !want_p0 && _expr_is_compound_literal(a) {
 							if !return_ctx_checked {
 								return_ctx_checked = true
@@ -588,6 +597,7 @@ infer_call_type_arguments :: proc(
 								p0_pt := instantiate_type(c, pt, p0_mapper)
 								if p0_pt != pt && p0_pt != ct.TYPE_NONE {
 									pass1_ctx = p0_pt
+									used_p0_ctx = true
 								}
 							}
 						}
@@ -598,6 +608,12 @@ infer_call_type_arguments :: proc(
 					}
 					at = check_expr(c, file_id, a, pass1_ctx)
 					c.in_const_context = save_const
+					// An empty object literal `{}` checked under a compatible Pass 0 return context
+					// (e.g. `const m: Record<string, number> = xs.reduce((acc, x) => ..., {})`)
+					// preserves the contextual type instead of clobbering Pass 0 with `{}`!
+					if used_p0_ctx && _expr_is_empty_object_literal(a) && is_type_assignable_to(c, at, pass1_ctx) {
+						at = pass1_ctx
+					}
 				}
 				_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false)
 			} else {
@@ -670,7 +686,7 @@ infer_call_type_arguments :: proc(
 		c.in_const_context = save_const
 
 		if !_is_no_infer_type(c, pt) {
-			_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false)
+			_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
 		}
 
 		// Fix any newly inferred parameters immediately so subsequent chained callbacks
@@ -1323,15 +1339,17 @@ _infer_types_entry :: proc(
 	source, target: ct.Type_Id,
 	priority: u16,
 	contravariant: bool,
+	reject_self_ref: bool = false,
 ) {
 	visited, _ := make([dynamic]Infer_Visit_Key, 0, 16, c.heap_alloc)
 	defer delete(visited)
 	state := Inference_State{
-		infos         = infos,
-		priority      = priority,
-		contravariant = contravariant,
-		top_level     = true,
-		visited       = visited,
+		infos           = infos,
+		priority        = priority,
+		contravariant   = contravariant,
+		top_level       = true,
+		reject_self_ref = reject_self_ref,
+		visited         = visited,
 	}
 	_infer_from_types(c, &state, source, target)
 	visited = state.visited
@@ -1355,6 +1373,12 @@ _record_candidate :: proc(
 	source: ct.Type_Id,
 ) {
 	if info == nil || info.is_fixed || source == ct.TYPE_NONE || source == ct.TYPE_ERROR {
+		return
+	}
+	// In Pass 2 of call inference, never record a circular self-inference candidate mentioning
+	// the callee's own uninstantiated type parameter (e.g. `new Promise((resolve, reject) => { resolve(42); })`
+	// where Pass 2 contextually typed `resolve` with `(value: T | PromiseLike<T>) => void`!).
+	if state.reject_self_ref && (source == info.type_param || _type_mentions_target_tp(c, source, info.type_param, 0)) {
 		return
 	}
 	p := state.priority
@@ -3033,6 +3057,83 @@ _expr_is_compound_literal :: proc "contextless" (expr: ast.Expr) -> bool {
 		return e != nil && (_expr_is_compound_literal(e.consequent) || _expr_is_compound_literal(e.alternate))
 	case ^ast.Logical_Expr:
 		return e != nil && (_expr_is_compound_literal(e.left) || _expr_is_compound_literal(e.right))
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_is_empty_compound_literal :: proc "contextless" (expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	inner := ast.expr_without_parens(expr)
+	#partial switch e in inner {
+	case ^ast.Array_Expr:
+		return e != nil && len(e.elements) == 0
+	case ^ast.Object_Expr:
+		return e != nil && len(e.properties) == 0
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_is_empty_object_literal :: proc "contextless" (expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	inner := ast.expr_without_parens(expr)
+	if obj, ok := inner.(^ast.Object_Expr); ok && obj != nil {
+		return len(obj.properties) == 0
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_mentions_target_tp :: proc(c: ^Checker, id, target_tp: ct.Type_Id, depth: int) -> bool {
+	if depth >= 6 || id == ct.TYPE_NONE || target_tp == ct.TYPE_NONE {
+		return false
+	}
+	if id == target_tp {
+		return true
+	}
+	#partial switch ct.store_kind(&c.store, id) {
+	case .Union:
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if _type_mentions_target_tp(c, m, target_tp, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, id); inter != nil {
+			for m in inter.types {
+				if _type_mentions_target_tp(c, m, target_tp, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, id); tup != nil {
+			for el in tup.elem_types {
+				if _type_mentions_target_tp(c, el, target_tp, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Object:
+		if obj := ct.store_object(&c.store, id); obj != nil {
+			for ta in obj.type_args {
+				if _type_mentions_target_tp(c, ta, target_tp, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, id); sub != nil {
+			return _type_mentions_target_tp(c, sub.base_type, target_tp, depth + 1) ||
+				_type_mentions_target_tp(c, sub.constraint, target_tp, depth + 1)
+		}
 	}
 	return false
 }

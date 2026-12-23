@@ -1362,6 +1362,33 @@ _lookup_property_access :: proc(
 		return pt
 	}
 
+	// Fallback for deferred Indexed_Access (`N[A]` where `N extends { [K in A]: readonly Op[] }`),
+	// narrowed Substitution (`T` narrowed from `ReadonlyArray<Op> | undefined` to `ReadonlyArray<Op>`),
+	// and Conditional types whose base constraint resolves to a concrete object/array type.
+	if obj_k := ct.store_kind(&c.store, obj_t); obj_k == .Indexed_Access || obj_k == .Conditional || obj_k == .Substitution {
+		if resolved := _resolve_deferred_property_base(c, obj_t); resolved != ct.TYPE_NONE && resolved != obj_t {
+			if prop, ok := get_property_of_type(c, resolved, prop_atom); ok {
+				_check_member_accessibility(c, file_id, span, resolved, prop, prop_str, access_node)
+				pt := prop.type_id
+				if (.Optional in prop.flags) && c.opts.strict_null_checks {
+					pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+				}
+				return pt
+			}
+			if !is_private_syntax {
+				if val_t, has_idx := get_index_value_of_type(c, resolved, ct.TYPE_STRING); has_idx {
+					if c.opts.no_property_access_from_index_signature {
+						emit_diag(c, file_id, span, diag.DIAG_T_PROPERTY_NOT_EXIST, "index_signature_dot_access", "bracket access", prop_str)
+					}
+					if c.opts.no_unchecked_indexed_access && c.opts.strict_null_checks {
+						val_t, _ = ct.make_union2(&c.store, val_t, ct.TYPE_UNDEFINED)
+					}
+					return val_t
+				}
+			}
+		}
+	}
+
 	// Fallback to string index signature.
 	if !is_private_syntax {
 		if val_t, has_idx := get_index_value_of_type(c, obj_t, ct.TYPE_STRING); has_idx {
@@ -1385,6 +1412,79 @@ _lookup_property_access :: proc(
 		prop_str,
 	)
 	return ct.TYPE_ERROR
+}
+
+@(private = "file", require_results)
+_resolve_deferred_property_base :: proc(c: ^Checker, obj_t: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if depth >= 6 || obj_t == ct.TYPE_NONE {
+		return ct.TYPE_NONE
+	}
+	#partial switch ct.store_kind(&c.store, obj_t) {
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, obj_t); ia != nil {
+			ia_obj := ia.object_type
+			ia_idx := ia.index_type
+			base_obj := get_base_constraint_type(c, ia_obj)
+			if base_obj != ct.TYPE_NONE && base_obj != ia_obj {
+				// First try indexing `base_obj` with the original `ia_idx` so mapped intersections
+				// like `({ func: string } & { [K in A]: readonly Op[] })[A]` match `K in A` directly!
+				if ct.store_kind(&c.store, base_obj) == .Intersection {
+					if inter := ct.store_intersection(&c.store, base_obj); inter != nil && len(inter.types) > 0 {
+						m_stack: [16]ct.Type_Id = ---
+						m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+						defer if m_heap {
+							delete(m_copy, c.heap_alloc)
+						}
+						r_stack: [16]ct.Type_Id = ---
+						r_buf, r_heap := _stack_or_heap_alloc(ct.Type_Id, r_stack[:], len(m_copy), c.heap_alloc)
+						defer if r_heap {
+							delete(r_buf, c.heap_alloc)
+						}
+						r_len := 0
+						for m in m_copy {
+							ev := eval_indexed_access_type(c, m, ia_idx)
+							if ev != ct.TYPE_NONE && ev != ct.TYPE_ERROR && ev != ct.TYPE_UNKNOWN &&
+								ct.store_kind(&c.store, ev) != .Indexed_Access && r_len < len(r_buf) {
+								r_buf[r_len] = ev
+								r_len += 1
+							}
+						}
+						if r_len == 1 {
+							return r_buf[0]
+						}
+						if r_len > 1 {
+							res, _ := ct.make_intersection(&c.store, r_buf[:r_len])
+							return res
+						}
+					}
+				}
+				ev := eval_indexed_access_type(c, base_obj, ia_idx)
+				if ev != ct.TYPE_NONE && ev != obj_t && ct.store_kind(&c.store, ev) != .Indexed_Access {
+					return ev
+				}
+			}
+		}
+		base := get_base_constraint_type(c, obj_t)
+		if base != ct.TYPE_NONE && base != obj_t {
+			return base
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, obj_t); sub != nil && !sub.is_no_infer {
+			if sub.constraint != ct.TYPE_NONE && sub.constraint != ct.TYPE_UNKNOWN && sub.constraint != obj_t {
+				return sub.constraint
+			}
+		}
+	case .Conditional:
+		ev := eval_conditional_type(c, obj_t)
+		if ev != ct.TYPE_NONE && ev != obj_t {
+			return ev
+		}
+		base := get_base_constraint_type(c, obj_t)
+		if base != ct.TYPE_NONE && base != obj_t {
+			return base
+		}
+	}
+	return ct.TYPE_NONE
 }
 
 @(private = "file", require_results)
@@ -2275,13 +2375,16 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 		if l_num && r_num {
 			return ct.TYPE_NUMBER
 		}
-		l_bi := (lf & ct.TYPE_FLAGS_BIGINT_LIKE) != {}
-		r_bi := (rf & ct.TYPE_FLAGS_BIGINT_LIKE) != {}
+		l_bi := _is_all_bigint_like(c, lt)
+		r_bi := _is_all_bigint_like(c, rt)
 		if l_bi && r_bi {
 			return ct.TYPE_BIGINT
 		}
 		// Unions containing string + number (e.g. `(string | number) + string` already handled above).
-		if _contains_string_like(c, lt) || _contains_string_like(c, rt) {
+		// Reject mixed `number` + `bigint` even inside unions when neither side is pure string-like!
+		if (_contains_string_like(c, lt) || _contains_string_like(c, rt)) &&
+			!((_contains_bigint_like(c, lt) || _contains_bigint_like(c, rt)) &&
+			  (_contains_number_like(c, lt) || _contains_number_like(c, rt))) {
 			return ct.TYPE_STRING
 		}
 		emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "invalid_plus_operands", type_string(c, lt), type_string(c, rt))
@@ -2290,19 +2393,32 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 	case .Subtraction, .Multiplication, .Division, .Remainder, .Exponential,
 	     .Shift_Left, .Shift_Right, .Shift_Right_Zero_Fill,
 	     .Bitwise_Or, .Bitwise_Xor, .Bitwise_And:
-		if either_any_err {
+		l_num := _is_all_number_like(c, lt)
+		r_num := _is_all_number_like(c, rt)
+		l_bi := _is_all_bigint_like(c, lt)
+		r_bi := _is_all_bigint_like(c, rt)
+		if l_bi && r_bi {
+			if !l_num || !r_num {
+				if e.op == .Shift_Right_Zero_Fill {
+					emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "unsigned_shift_bigint", "number", "bigint")
+				}
+				return ct.TYPE_BIGINT
+			}
+			// Both sides are `any` / `error` / `never`: arithmetic evaluates to `number`.
 			return ct.TYPE_NUMBER
 		}
-		if (lf & ct.TYPE_FLAGS_BIGINT_LIKE) != {} && (rf & ct.TYPE_FLAGS_BIGINT_LIKE) != {} {
-			if e.op == .Shift_Right_Zero_Fill {
-				emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "unsigned_shift_bigint", "number", "bigint")
-			}
-			return ct.TYPE_BIGINT
+		if l_num && r_num {
+			return ct.TYPE_NUMBER
 		}
-		if !_is_all_number_like(c, lt) {
+		// Reject mixing `number` and `bigint` (TS2365), e.g. `number % bigint` or `(number | bigint) % any`.
+		if (l_num && r_bi) || (l_bi && r_num) {
+			emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "invalid_arith_operands", type_string(c, lt), type_string(c, rt))
+			return ct.TYPE_NUMBER
+		}
+		if !l_num && !l_bi {
 			emit_diag(c, file_id, ast.expr_span(e.left), diag.DIAG_T_INVALID_OPERATOR, "invalid_arith_operand", "number", type_string(c, lt))
 		}
-		if !_is_all_number_like(c, rt) {
+		if !r_num && !r_bi {
 			emit_diag(c, file_id, ast.expr_span(e.right), diag.DIAG_T_INVALID_OPERATOR, "invalid_arith_operand", "number", type_string(c, rt))
 		}
 		return ct.TYPE_NUMBER
@@ -2312,9 +2428,8 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 			if c.opts.strict_null_checks && (ct.is_nullable_type(&c.store, lt) || ct.is_nullable_type(&c.store, rt)) {
 				emit_diag(c, file_id, e.span, diag.DIAG_T_POSSIBLY_NULLISH, "relational_nullish")
 			} else if !is_type_comparable_to(c, lt, rt) && !is_type_comparable_to(c, rt, lt) {
-				// Allow number <-> bigint comparison in JS/TS.
-				num_bi := (_is_all_number_like(c, lt) && (rf & ct.TYPE_FLAGS_BIGINT_LIKE) != {}) ||
-					((lf & ct.TYPE_FLAGS_BIGINT_LIKE) != {} && _is_all_number_like(c, rt))
+				// Allow number <-> bigint comparison in JS/TS (including `number | bigint`).
+				num_bi := _is_all_number_or_bigint_like(c, lt) && _is_all_number_or_bigint_like(c, rt)
 				if !num_bi {
 					emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "invalid_relational_operands", type_string(c, lt), type_string(c, rt))
 				}
@@ -2447,8 +2562,74 @@ _is_all_number_like :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool
 }
 
 @(private = "file", require_results)
+_is_all_bigint_like :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 8 {
+		return false
+	}
+	f := ct.store_flags(&c.store, id)
+	if (f & (ct.TYPE_FLAGS_BIGINT_LIKE | ct.Type_Flags{.Any, .Error_Flag, .Never})) != {} {
+		return true
+	}
+	k := ct.store_kind(&c.store, id)
+	if k == .Union {
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if !_is_all_bigint_like(c, m, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	if k == .Type_Parameter || k == .Indexed_Access || k == .Substitution {
+		if base := get_base_constraint_type(c, id); base != ct.TYPE_NONE && base != id {
+			return _is_all_bigint_like(c, base, depth + 1)
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_all_number_or_bigint_like :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 8 {
+		return false
+	}
+	f := ct.store_flags(&c.store, id)
+	if (f & (ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_BIGINT_LIKE | ct.Type_Flags{.Any, .Error_Flag, .Never})) != {} {
+		return true
+	}
+	k := ct.store_kind(&c.store, id)
+	if k == .Union {
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if !_is_all_number_or_bigint_like(c, m, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	if k == .Type_Parameter || k == .Indexed_Access || k == .Substitution {
+		if base := get_base_constraint_type(c, id); base != ct.TYPE_NONE && base != id {
+			return _is_all_number_or_bigint_like(c, base, depth + 1)
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _contains_string_like :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 	return ct.type_contains_flag(&c.store, id, ct.TYPE_FLAGS_STRING_LIKE)
+}
+
+@(private = "file", require_results)
+_contains_number_like :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	return ct.type_contains_flag(&c.store, id, ct.TYPE_FLAGS_NUMBER_LIKE)
+}
+
+@(private = "file", require_results)
+_contains_bigint_like :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	return ct.type_contains_flag(&c.store, id, ct.TYPE_FLAGS_BIGINT_LIKE)
 }
 
 @(private = "file", require_results)
@@ -2528,12 +2709,15 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 		if (ct.store_flags(&c.store, lhs_t) & ct.TYPE_FLAGS_STRING_LIKE) != {} {
 			return ct.TYPE_STRING
 		}
-		if _is_all_number_like(c, lhs_t) && _is_all_number_like(c, rhs_t) {
-			return ct.TYPE_NUMBER
-		}
 		if (ct.store_flags(&c.store, lhs_t) & ct.Type_Flags{.Any, .Error_Flag}) != {} ||
 			(ct.store_flags(&c.store, rhs_t) & ct.Type_Flags{.Any, .Error_Flag}) != {} {
 			return lhs_t
+		}
+		if _is_all_number_like(c, lhs_t) && _is_all_number_like(c, rhs_t) {
+			return ct.TYPE_NUMBER
+		}
+		if _is_all_bigint_like(c, lhs_t) && _is_all_bigint_like(c, rhs_t) {
+			return ct.TYPE_BIGINT
 		}
 		emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "invalid_compound_add", type_string(c, lhs_t), type_string(c, rhs_t))
 		return lhs_t
@@ -2579,13 +2763,18 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 		return res
 	}
 	// Numeric compound assignment (`-=`, `*=`, `/=`, `%=`, etc.).
-	if !_is_all_number_like(c, lhs_t) || !_is_all_number_like(c, rhs_t) {
-		lf := ct.store_flags(&c.store, lhs_t)
-		rf := ct.store_flags(&c.store, rhs_t)
-		if !((lf & ct.TYPE_FLAGS_BIGINT_LIKE) != {} && (rf & ct.TYPE_FLAGS_BIGINT_LIKE) != {}) &&
-			(lf & ct.Type_Flags{.Any, .Error_Flag}) == {} && (rf & ct.Type_Flags{.Any, .Error_Flag}) == {} {
-			emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "invalid_compound_arith", type_string(c, lhs_t), type_string(c, rhs_t))
+	l_num := _is_all_number_like(c, lhs_t)
+	r_num := _is_all_number_like(c, rhs_t)
+	l_bi := _is_all_bigint_like(c, lhs_t)
+	r_bi := _is_all_bigint_like(c, rhs_t)
+	if l_bi && r_bi {
+		if (!l_num || !r_num) && e.op == .Shift_Right_Zero_Fill {
+			emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "unsigned_shift_bigint", "number", "bigint")
 		}
+		return lhs_t
+	}
+	if !(l_num && r_num) {
+		emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "invalid_compound_arith", type_string(c, lhs_t), type_string(c, rhs_t))
 	}
 	return lhs_t
 }
@@ -2963,6 +3152,76 @@ _extract_contextual_call_sig :: proc(c: ^Checker, contextual: ct.Type_Id) -> ct.
 	return ct.SIG_ID_NONE
 }
 
+// Extract the contextual type for an unannotated rest parameter starting at position `start_idx`
+// (e.g. `check(...chks)` under `check(...checks: Check[]): this`, or `(...args) => ...` under `(a: string, b: number) => void`).
+@(private = "file", require_results)
+_extract_contextual_rest_param_type :: proc(
+	c: ^Checker,
+	ctx_sig: ^ct.Signature,
+	start_idx: int,
+) -> ct.Type_Id {
+	if ctx_sig == nil || len(ctx_sig.params) == 0 {
+		return ct.TYPE_NONE
+	}
+	n := len(ctx_sig.params)
+	if ctx_sig.has_rest {
+		rest_idx := n - 1
+		rest_t := ctx_sig.params[rest_idx].type_id
+		if start_idx == rest_idx {
+			return rest_t
+		}
+		if start_idx > rest_idx {
+			if el, is_ro, is_arr := get_array_element_type(c, rest_t); is_arr {
+				return make_array_type(c, el, is_ro)
+			}
+			if ct.store_kind(&c.store, rest_t) == .Tuple {
+				if tup := ct.store_tuple(&c.store, rest_t); tup != nil {
+					skip := start_idx - rest_idx
+					if skip < len(tup.elem_types) {
+						return eval_tuple_type(c, tup.elem_types[skip:], tup.elem_flags[skip:], nil, tup.is_readonly)
+					}
+					if len(tup.elem_types) > 0 && (.Rest in tup.elem_flags[len(tup.elem_types) - 1]) {
+						return make_array_type(c, tup.elem_types[len(tup.elem_types) - 1], tup.is_readonly)
+					}
+					return eval_tuple_type(c, nil, nil, nil, tup.is_readonly)
+				}
+			}
+			return ct.TYPE_NONE
+		}
+	}
+	if start_idx >= n {
+		return eval_tuple_type(c, nil, nil, nil, false)
+	}
+	rem := n - start_idx
+	elem_types, _ := make([dynamic]ct.Type_Id, 0, rem, c.heap_alloc)
+	defer delete(elem_types)
+	elem_flags, _ := make([dynamic]ct.Tuple_Elem_Flags, 0, rem, c.heap_alloc)
+	defer delete(elem_flags)
+	for i in start_idx ..< n {
+		p := ctx_sig.params[i]
+		if p.is_rest {
+			if el, _, is_arr := get_array_element_type(c, p.type_id); is_arr {
+				_, _ = append(&elem_types, el)
+				_, _ = append(&elem_flags, ct.Tuple_Elem_Flags{.Rest})
+			} else if ct.store_kind(&c.store, p.type_id) == .Tuple {
+				if tup := ct.store_tuple(&c.store, p.type_id); tup != nil {
+					for te, ti in tup.elem_types {
+						_, _ = append(&elem_types, te)
+						_, _ = append(&elem_flags, tup.elem_flags[ti] if ti < len(tup.elem_flags) else ct.Tuple_Elem_Flags{.Required})
+					}
+				}
+			} else {
+				_, _ = append(&elem_types, p.type_id)
+				_, _ = append(&elem_flags, ct.Tuple_Elem_Flags{.Variadic})
+			}
+		} else {
+			_, _ = append(&elem_types, p.type_id)
+			_, _ = append(&elem_flags, ct.Tuple_Elem_Flags{.Optional} if p.is_optional else ct.Tuple_Elem_Flags{.Required})
+		}
+	}
+	return eval_tuple_type(c, elem_types[:], elem_flags[:], nil, false)
+}
+
 @(private = "file", require_results)
 _build_and_check_fn_like :: proc(
 	c: ^Checker,
@@ -3077,12 +3336,20 @@ _build_and_check_fn_like :: proc(
 			has_rest = true
 			rt := get_type_from_type_annotation(c, file_id, formal_params.rest.type_annotation)
 			if rt == ct.TYPE_NONE {
-				rt = make_array_type(c, ct.TYPE_ANY, false)
+				if has_ctx_sig {
+					rt = _extract_contextual_rest_param_type(c, &ctx_sig, len(formal_params.items))
+				}
+				if rt == ct.TYPE_NONE {
+					rt = make_array_type(c, ct.TYPE_ANY, false)
+				}
 			}
 			rsym := _node_symbol(c, file_id, formal_params.rest.id)
 			if rsym != binder.SYMBOL_ID_NONE && int(rsym) < len(c.symbol_types) {
 				c.symbol_types[rsym] = rt
+			} else if formal_params.rest.rest != nil {
+				_bind_pattern_types(c, file_id, formal_params.rest.rest.argument, rt, false, false)
 			}
+			_cache_node_type(c, file_id, formal_params.rest.id, rt)
 			if params_len < len(params_slice) {
 				params_slice[params_len] = ct.Param_Info{
 					name    = str.ATOM_NONE,
@@ -3197,7 +3464,7 @@ _build_and_check_fn_like :: proc(
 
 		if explicit_ret != ct.TYPE_NONE {
 			actual_ret = explicit_ret
-			_check_missing_return(c, file_id, body_block.span, body_block.statements, explicit_ret, is_async)
+			_check_missing_return(c, file_id, body_block.span, body_block.statements, explicit_ret, is_async, is_gen)
 		} else {
 			raw := ct.TYPE_VOID
 			if len(returns) > 0 {
