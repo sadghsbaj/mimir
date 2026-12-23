@@ -123,7 +123,7 @@ Two UI chaos stages run on the native Chrome-CDP engine with deterministic Split
   - `X9486` differential horizontal overflow (`x`-axis)
   - `X9487` scenario `expect` assertion race failure
   - `X9488` chaos repro not found or invalid `.e2e.toml`
-- **Optional `[test.e2e.chaos]` config block** (omitted from default `mimir.toml`): `profiles`, `steps`, `hold_ms`, `duplicate_post`, `duplicate_post_window_ms`, `ignore_selectors`, `ignore_duplicate_post_urls` (see [config.md](./config.md)).
+- **`[test.e2e.chaos]` config block** (included explicitly with defaults in `templates/mimir.toml`, optional in validator): `profiles`, `steps`, `hold_ms`, `duplicate_post`, `duplicate_post_window_ms`, `ignore_selectors`, `ignore_duplicate_post_urls` (see [config.md](./config.md)).
 
 ## 3. Output Formats
 

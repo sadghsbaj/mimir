@@ -66,7 +66,7 @@ Required only when running `mimir lint` (except `--list-rules`). Strict-by-defau
 | `plugins` | `string[]` | yes | no | Explicit project-relative `.odin` custom lint plugin paths (`[]` allowed; no absolute paths, no `..`, must end in `.odin`). |
 | `warnings_as_errors` | `bool` | yes | yes | Promote lint warnings to hard errors (exit `1`). |
 | `rules` | `table<string, "off"\|"warn"\|"error">` | **no** | yes | Optional `[lint.rules]` per-rule or domain-glob severity overrides (e.g. `"no-explicit-any" = "off"`, `"perf/*" = "error"`, `"complexity/*" = "warn"`). |
-| `complexity` | `table` | **no** | yes | Optional `[lint.complexity]` (omitted from default `mimir.toml`; overridable via `[overrides.lint.complexity]`). Keys: `cognitive_warn` (`int[1..1000]`, def `15`), `cognitive_error` (`int[1..1000]`, def `25`), `nesting_warn` (`int[1..100]`, def `4`), `nesting_error` (`int[1..100]`, def `6`). |
+| `complexity` | `table` | **no** | yes | Optional `[lint.complexity]` (included explicitly with canonical defaults in `templates/mimir.toml`, optional in validator; overridable via `[overrides.lint.complexity]`). Keys: `cognitive_warn` (`int[1..1000]`, def `15`), `cognitive_error` (`int[1..1000]`, def `25`), `nesting_warn` (`int[1..100]`, def `4`), `nesting_error` (`int[1..100]`, def `6`). |
 
 ### `[map]` (optional in schema; included explicitly in default `templates/mimir.toml`; not overridable)
 
@@ -149,9 +149,9 @@ Unified configuration for test execution, coverage, AST mutation testing (`[test
 | `max_runs` | `int[1..500]` | `20` | Maximum retained E2E artifact run directories. |
 | `idle_timeout_s` | `int[30..86400]` | `900` | Persistent browser daemon idle shutdown timeout in seconds. |
 
-#### `[test.e2e.chaos]` (optional; omitted from default `mimir.toml`)
+#### `[test.e2e.chaos]` (included explicitly in `templates/mimir.toml`; optional in validator)
 
-Optional UI chaos testing defaults for `mimir test e2e --chaos` and `mimir test chaos` (omitted from default `mimir.toml`). Note: `mimir perf` requires **no** `[perf]` config section (it stores baselines under `[workspace].cache_dir` and reuses `[test.e2e]` for `mimir perf e2e`).
+UI chaos testing defaults for `mimir test e2e --chaos` and `mimir test chaos` (included explicitly in `templates/mimir.toml` for discoverability and upgradeable via `mimir config sync --merge`, while remaining optional in the strict validator). Note: `mimir perf` requires **no** `[perf]` config section (it stores baselines under `[workspace].cache_dir` and reuses `[test.e2e]` for `mimir perf e2e`).
 
 | Key | Type | Default | Description |
 |---|---|---|---|

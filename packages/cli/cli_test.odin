@@ -4551,19 +4551,22 @@ test_cli_config_status_diff_and_sync_e2e :: proc(t: ^testing.T) {
 		testing.expectf(t, c_val.code == .Ok, "mimir validate failed after --merge --required-only: out=%s err=%s", c_val.stdout, c_val.stderr)
 	}
 
-	// 3e. Full `--merge` now adds `workspace.cache_dir` plus `[map]` and `[test]` before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
+	// 3e. Full `--merge` now adds `workspace.cache_dir` plus `[lint.complexity]`, `[map]`, and `[test]` (incl. `[test.e2e.chaos]`) before `[[overrides]]`, passes `mimir validate`, and second `--merge` is a no-op!
 	{
 		c_full := _run_capture({"config", "sync", "--merge", "--template", tpl_v2_path}, proj, alloc)
 		defer _capture_destroy(&c_full)
 		testing.expect_value(t, c_full.code, Exit_Code.Ok)
-		testing.expect(t, strings.contains(c_full.stdout, "1 key(s) and 2 section(s)"))
+		testing.expect(t, strings.contains(c_full.stdout, "1 key(s) and 3 section(s)"))
 
 		after_full, r_err := os.read_entire_file(cfg_file, alloc)
 		testing.expect_value(t, r_err, nil)
 		defer delete(after_full, alloc)
 		txt := string(after_full)
+		testing.expect(t, strings.contains(txt, "[lint.complexity]"))
 		testing.expect(t, strings.contains(txt, "[map]"))
 		testing.expect(t, strings.contains(txt, "[test]"))
+		testing.expect(t, strings.contains(txt, "[test.e2e.chaos]"))
+		testing.expect(t, strings.index(txt, "[lint.complexity]") < strings.index(txt, "[map]"))
 		testing.expect(t, strings.index(txt, "[map]") < strings.index(txt, "[test]"))
 		testing.expect(t, strings.index(txt, "[test]") < strings.index(txt, "# Keep this override comment!"))
 

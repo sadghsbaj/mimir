@@ -7,8 +7,10 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
+import toml "../toml"
 
 @(private = "file")
 VALID_WORKSPACE_ONLY :: `[workspace]
@@ -2962,8 +2964,8 @@ foo = "bar"
 
 	// Missing_Required: workspace.threads, fmt.css_order (2)
 	testing.expect_value(t, d.missing_required_count, 2)
-	// Missing_Optional: workspace.cache_dir, [check], [map], [test] (4)
-	testing.expect_value(t, d.missing_optional_count, 4)
+	// Missing_Optional: workspace.cache_dir, [check], [lint.complexity], [map], [test] (5)
+	testing.expect_value(t, d.missing_optional_count, 5)
 	// Unknown_Or_Deprecated: fmt.old_removed_opt, lint.rules.bogus/nonexistent-rule, [legacy_section] (3)
 	testing.expect_value(t, d.unknown_count, 3)
 	// Customized: workspace.include, fmt.line_width, fmt.quotes, lint.rules.no-explicit-any, overrides[0] (5)
@@ -2989,11 +2991,11 @@ foo = "bar"
 			sec_rank = 1
 		case "fmt":
 			sec_rank = 2
-		case "lint", "lint.rules":
+		case "lint", "lint.rules", "lint.complexity":
 			sec_rank = 3
 		case "map":
 			sec_rank = 4
-		case "test", "test.mutate", "test.fuzz", "test.e2e":
+		case "test", "test.mutate", "test.fuzz", "test.e2e", "test.e2e.chaos":
 			sec_rank = 5
 		case "overrides":
 			sec_rank = 6
@@ -3145,7 +3147,7 @@ test_config_merge_preserves_comments_values_and_overrides :: proc(t: ^testing.T)
 
 		testing.expect_value(t, mres.status, Config_Merge_Status.Ok)
 		testing.expect_value(t, mres.added_keys, 4)
-		testing.expect_value(t, mres.added_sections, 3)
+		testing.expect_value(t, mres.added_sections, 4)
 		testing.expect(t, mres.validated_cfg.valid)
 		testing.expect(t, mres.validated_cfg.has_check)
 		testing.expect(t, mres.validated_cfg.has_map)
@@ -5619,4 +5621,125 @@ test_init_project_resolved_embedded_and_central_precedence :: proc(t: ^testing.T
 		testing.expect_value(t, r.status, Init_Status.Ok)
 		testing.expect_value(t, r.template_path, explicit_tpl)
 	}
+}
+
+@(private = "file")
+_assert_template_covers_fields :: proc(
+	t: ^testing.T,
+	section_path: string,
+	tbl: ^toml.Table,
+	fields: []Field_Spec,
+) {
+	for f in fields {
+		if f.kind == .Table && len(f.sub_fields) == 0 {
+			// Dynamic key-value map tables (e.g. [lint.rules]) are intentionally omitted from templates/mimir.toml.
+			continue
+		}
+		if f.kind == .Table && len(f.sub_fields) > 0 {
+			sub_val, sub_found := _find_toml_entry(tbl, f.name)
+			testing.expectf(
+				t,
+				sub_found && sub_val != nil && sub_val.kind == .Table,
+				"AGENTS.md invariant: fixed-schema subtable [%s] MUST be explicitly present with canonical defaults in templates/mimir.toml",
+				f.sub_section,
+			)
+			if sub_found && sub_val != nil && sub_val.kind == .Table {
+				_assert_template_covers_fields(t, f.sub_section, sub_val.table, f.sub_fields)
+			}
+			continue
+		}
+		if section_path == "check" && f.name == "lib_dir" {
+			// Optional path override intentionally omitted from canonical template.
+			continue
+		}
+		_, found := _find_toml_entry(tbl, f.name)
+		testing.expectf(
+			t,
+			found,
+			"AGENTS.md invariant: field '%s' in [%s] MUST be explicitly listed with its canonical default in templates/mimir.toml",
+			f.name,
+			section_path,
+		)
+	}
+}
+
+@(private = "file", require_results)
+_find_toml_entry :: proc(tbl: ^toml.Table, key: string) -> (^toml.Value, bool) {
+	if tbl == nil {
+		return nil, false
+	}
+	for &e in tbl.entries {
+		if e.key == key {
+			return &e.value, true
+		}
+	}
+	return nil, false
+}
+
+@(test)
+test_canonical_template_includes_all_schema_sections_and_subtables :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tpl := default_mimir_config_template()
+
+	// 1. Canonical template must strictly validate with 0 errors and explicit flags set.
+	cfg, st := parse_and_validate_bytes("templates/mimir.toml", transmute([]u8)tpl, alloc)
+	defer config_destroy(&cfg)
+	testing.expect_value(t, st, Load_Status.Ok)
+	testing.expect(t, cfg.valid)
+	testing.expect(t, cfg.lint.has_complexity, "templates/mimir.toml must include [lint.complexity]")
+	testing.expect(t, cfg.test.e2e.has_chaos, "templates/mimir.toml must include [test.e2e.chaos]")
+
+	// 2. Every registered section & fixed-schema subtable (and every non-map key inside)
+	//    must be explicitly present in templates/mimir.toml (enforces AGENTS.md discoverability rule).
+	parse_arena: arena.Arena
+	testing.expect_value(t, arena.init(&parse_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 256 * mem.Kilobyte,
+		commit_size  = 16 * mem.Kilobyte,
+	}), nil)
+	defer arena.destroy(&parse_arena)
+
+	parsed := toml.parse_string(&parse_arena, tpl)
+	testing.expect(t, !parsed.has_errors && parsed.doc != nil && parsed.doc.root != nil)
+
+	for sec in REGISTERED_SECTIONS {
+		sec_val, sec_found := _find_toml_entry(parsed.doc.root, sec.name)
+		testing.expectf(
+			t,
+			sec_found && sec_val != nil && sec_val.kind == .Table,
+			"AGENTS.md invariant: section [%s] MUST be explicitly present in templates/mimir.toml",
+			sec.name,
+		)
+		if sec_found && sec_val != nil && sec_val.kind == .Table {
+			_assert_template_covers_fields(t, sec.name, sec_val.table, sec.fields)
+		}
+	}
+
+	// 3. Existing project mimir.toml without [lint.complexity] or [test.e2e.chaos] upgrades cleanly via config sync --merge.
+	legacy_user := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".mimir/cache"
+respect_gitignore = true
+threads = 0
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[test.e2e]
+url = "http://127.0.0.1:4173"
+`
+	m := merge_config_with_template("mimir.toml", legacy_user, tpl, {}, alloc)
+	defer config_merge_result_destroy(&m)
+	testing.expect_value(t, m.status, Config_Merge_Status.Ok)
+	testing.expect(t, m.validated_cfg.valid)
+	testing.expect(t, m.validated_cfg.lint.has_complexity, "merge must add [lint.complexity] from canonical template")
+	testing.expect(t, m.validated_cfg.test.e2e.has_chaos, "merge must add [test.e2e.chaos] from canonical template")
+	testing.expect_value(t, m.validated_cfg.test.e2e.url, "http://127.0.0.1:4173")
 }

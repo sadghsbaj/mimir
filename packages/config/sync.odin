@@ -1076,19 +1076,30 @@ _append_inline_rules_assignment :: proc(
 	return true
 }
 
-@(private = "file", require_results)
-_append_inline_fixed_subtable_assignment :: proc(
+@(private = "file")
+_write_inline_fixed_subtable_body :: proc(
 	sb: ^strings.Builder,
 	field: ^Field_Spec,
 	tpl_sub: ^toml.Table,
-	additions: ^[dynamic]Config_Merge_Addition,
-	added_sections: ^int,
-) -> bool {
-	_write_toml_key(sb, field.name)
-	strings.write_string(sb, " = { ")
+) {
+	strings.write_string(sb, "{ ")
 	wrote := 0
 	for &sf in field.sub_fields {
 		if sf.kind == .Table {
+			if len(sf.sub_fields) == 0 {
+				continue
+			}
+			tpl_nested, has_nested := toml.table_get_table(tpl_sub, sf.name)
+			if !has_nested || len(tpl_nested.entries) == 0 {
+				continue
+			}
+			if wrote > 0 {
+				strings.write_string(sb, ", ")
+			}
+			_write_toml_key(sb, sf.name)
+			strings.write_string(sb, " = ")
+			_write_inline_fixed_subtable_body(sb, &sf, tpl_nested)
+			wrote += 1
 			continue
 		}
 		entry, found := toml.table_get(tpl_sub, sf.name)
@@ -1104,6 +1115,19 @@ _append_inline_fixed_subtable_assignment :: proc(
 		wrote += 1
 	}
 	strings.write_string(sb, " }")
+}
+
+@(private = "file", require_results)
+_append_inline_fixed_subtable_assignment :: proc(
+	sb: ^strings.Builder,
+	field: ^Field_Spec,
+	tpl_sub: ^toml.Table,
+	additions: ^[dynamic]Config_Merge_Addition,
+	added_sections: ^int,
+) -> bool {
+	_write_toml_key(sb, field.name)
+	strings.write_string(sb, " = ")
+	_write_inline_fixed_subtable_body(sb, field, tpl_sub)
 
 	if _, a_err := append(additions, Config_Merge_Addition{
 		section    = field.sub_section,
@@ -1133,27 +1157,55 @@ _build_missing_fixed_subtable_block :: proc(
 		return "", false
 	}
 
+	wrote_raw := false
 	if tpl_sub != nil && tpl_sub.kind == .Standard {
 		if raw_blk, ok := _extract_template_section_block(tpl_src, tpl_root, tpl_sub); ok {
 			_write_normalized_newlines(&sb, raw_blk, nl)
-			return strings.to_string(sb), true
+			wrote_raw = true
 		}
 	}
 
-	strings.write_byte(&sb, '[')
-	strings.write_string(&sb, field.sub_section)
-	strings.write_byte(&sb, ']')
-	for &sf in field.sub_fields {
-		if sf.kind == .Table {
-			continue
-		}
-		if tpl_sub != nil {
-			if entry, found := toml.table_get(tpl_sub, sf.name); found {
-				strings.write_string(&sb, nl)
-				_write_toml_key(&sb, sf.name)
-				strings.write_string(&sb, " = ")
-				_write_toml_value(&sb, &entry.value)
+	if !wrote_raw {
+		strings.write_byte(&sb, '[')
+		strings.write_string(&sb, field.sub_section)
+		strings.write_byte(&sb, ']')
+		for &sf in field.sub_fields {
+			if sf.kind == .Table {
+				continue
 			}
+			if tpl_sub != nil {
+				if entry, found := toml.table_get(tpl_sub, sf.name); found {
+					strings.write_string(&sb, nl)
+					_write_toml_key(&sb, sf.name)
+					strings.write_string(&sb, " = ")
+					_write_toml_value(&sb, &entry.value)
+				}
+			}
+		}
+	}
+
+	// Recursively include deeper fixed-schema subtables defined in template (e.g. [test.e2e.chaos] under [test.e2e]).
+	if tpl_sub != nil {
+		for &sf in field.sub_fields {
+			if sf.kind != .Table || len(sf.sub_fields) == 0 {
+				continue
+			}
+			tpl_nested, has_nested := toml.table_get_table(tpl_sub, sf.name)
+			if !has_nested || len(tpl_nested.entries) == 0 {
+				continue
+			}
+			if wrote_raw && (tpl_nested.kind == .Inline || tpl_nested.kind == .Implicit_Dotted) {
+				continue
+			}
+			nested_blk, n_ok := _build_missing_fixed_subtable_block(tpl_src, tpl_root, tpl_nested, &sf, nl, allocator)
+			if !n_ok {
+				strings.builder_destroy(&sb)
+				return "", false
+			}
+			strings.write_string(&sb, nl)
+			strings.write_string(&sb, nl)
+			strings.write_string(&sb, nested_blk)
+			delete(nested_blk, allocator)
 		}
 	}
 	return strings.to_string(sb), true
@@ -1384,7 +1436,98 @@ _merge_missing_fixed_subtable :: proc(
 
 	// Recurse into any deeper fixed-schema nested subtables (e.g. [test.e2e.chaos] under [test.e2e])
 	// whenever the template defines them.
-	if proj_sub.kind != .Inline {
+	if proj_sub.kind == .Inline {
+		close_pos, has_close := _find_inline_table_insert_offset(project_content, proj_sub)
+		if has_close {
+			sb: strings.Builder
+			strings.builder_init(&sb, allocator)
+			has_existing := len(proj_sub.entries) > 0 || len(missing_fields) > 0
+			wrote_nested := 0
+			for &sf in field.sub_fields {
+				if sf.kind != .Table || len(sf.sub_fields) == 0 {
+					continue
+				}
+				tpl_nested, has_tpl_nested := toml.table_get_table(tpl_sub, sf.name)
+				if !has_tpl_nested || len(tpl_nested.entries) == 0 {
+					continue
+				}
+				if _, exists := toml.table_get(proj_sub, sf.name); exists {
+					continue
+				}
+				if wrote_nested > 0 || has_existing {
+					strings.write_string(&sb, ", ")
+				} else {
+					strings.write_byte(&sb, ' ')
+				}
+				if !_append_inline_fixed_subtable_assignment(&sb, &sf, tpl_nested, additions, added_sections) {
+					strings.builder_destroy(&sb)
+					return false
+				}
+				wrote_nested += 1
+			}
+			if wrote_nested > 0 {
+				if !has_existing {
+					strings.write_byte(&sb, ' ')
+				}
+				if _, a_err := append(inserts, _Text_Insert{
+					offset = close_pos,
+					order  = order_seq^,
+					text   = strings.to_string(sb),
+				}); a_err != .None {
+					strings.builder_destroy(&sb)
+					return false
+				}
+				order_seq^ += 1
+			} else {
+				strings.builder_destroy(&sb)
+			}
+		}
+	} else if proj_sub.kind == .Implicit_Dotted && proj_parent.kind == .Inline {
+		close_pos, has_close := _find_inline_table_insert_offset(project_content, proj_parent)
+		if has_close {
+			sb: strings.Builder
+			strings.builder_init(&sb, allocator)
+			has_existing := len(proj_parent.entries) > 0 || len(missing_fields) > 0
+			wrote_nested := 0
+			for &sf in field.sub_fields {
+				if sf.kind != .Table || len(sf.sub_fields) == 0 {
+					continue
+				}
+				tpl_nested, has_tpl_nested := toml.table_get_table(tpl_sub, sf.name)
+				if !has_tpl_nested || len(tpl_nested.entries) == 0 {
+					continue
+				}
+				if _, exists := toml.table_get(proj_sub, sf.name); exists {
+					continue
+				}
+				if wrote_nested > 0 || has_existing {
+					strings.write_string(&sb, ", ")
+				} else {
+					strings.write_byte(&sb, ' ')
+				}
+				_write_toml_key(&sb, field.name)
+				strings.write_byte(&sb, '.')
+				if !_append_inline_fixed_subtable_assignment(&sb, &sf, tpl_nested, additions, added_sections) {
+					strings.builder_destroy(&sb)
+					return false
+				}
+				wrote_nested += 1
+			}
+			if wrote_nested > 0 {
+				if _, a_err := append(inserts, _Text_Insert{
+					offset = close_pos,
+					order  = order_seq^,
+					text   = strings.to_string(sb),
+				}); a_err != .None {
+					strings.builder_destroy(&sb)
+					return false
+				}
+				order_seq^ += 1
+			} else {
+				strings.builder_destroy(&sb)
+			}
+		}
+	} else {
 		for &sf in field.sub_fields {
 			if sf.kind != .Table || len(sf.sub_fields) == 0 {
 				continue

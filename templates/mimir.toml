@@ -33,6 +33,12 @@ ignore_words = []
 plugins = []
 warnings_as_errors = false
 
+[lint.complexity]
+cognitive_warn = 15
+cognitive_error = 25
+nesting_warn = 4
+nesting_error = 6
+
 [map]
 include_locals = false
 max_file_size = 4194304
@@ -94,3 +100,12 @@ ignore_network_urls = []
 screenshot_on_failure = true
 max_runs = 20
 idle_timeout_s = 900
+
+[test.e2e.chaos]
+profiles = ["double-click", "network-race", "interrupt", "input-edge"]
+steps = 40
+hold_ms = 600
+duplicate_post = "error"
+duplicate_post_window_ms = 1000
+ignore_selectors = []
+ignore_duplicate_post_urls = []

@@ -1296,34 +1296,54 @@ _append_template_or_schema_subtable_block :: proc(
 	sub_section: string,
 	sub_fields: []Field_Spec,
 ) {
+	wrote_raw := false
 	if tpl_sub != nil {
 		if raw_block, ok := _extract_template_section_block(tpl_src, tpl_root, tpl_sub); ok {
 			strings.write_string(sb, raw_block)
-			return
+			wrote_raw = true
 		}
 	}
 
-	strings.write_byte(sb, '[')
-	strings.write_string(sb, sub_section)
-	strings.write_byte(sb, ']')
-	for &sf in sub_fields {
-		if sf.kind == .Table {
-			continue
-		}
-		if tpl_sub != nil {
-			if entry, found := toml.table_get(tpl_sub, sf.name); found {
-				strings.write_byte(sb, '\n')
-				_write_toml_key(sb, sf.name)
-				strings.write_string(sb, " = ")
-				_write_toml_value(sb, &entry.value)
+	if !wrote_raw {
+		strings.write_byte(sb, '[')
+		strings.write_string(sb, sub_section)
+		strings.write_byte(sb, ']')
+		for &sf in sub_fields {
+			if sf.kind == .Table {
 				continue
 			}
+			if tpl_sub != nil {
+				if entry, found := toml.table_get(tpl_sub, sf.name); found {
+					strings.write_byte(sb, '\n')
+					_write_toml_key(sb, sf.name)
+					strings.write_string(sb, " = ")
+					_write_toml_value(sb, &entry.value)
+					continue
+				}
+			}
+			if def, ok := _schema_default_toml(sub_section, sf.name); ok {
+				strings.write_byte(sb, '\n')
+				strings.write_string(sb, sf.name)
+				strings.write_string(sb, " = ")
+				strings.write_string(sb, def)
+			}
 		}
-		if def, ok := _schema_default_toml(sub_section, sf.name); ok {
-			strings.write_byte(sb, '\n')
-			strings.write_string(sb, sf.name)
-			strings.write_string(sb, " = ")
-			strings.write_string(sb, def)
+	}
+
+	if tpl_sub != nil {
+		for &sf in sub_fields {
+			if sf.kind != .Table || len(sf.sub_fields) == 0 {
+				continue
+			}
+			tpl_nested, has_nested := toml.table_get_table(tpl_sub, sf.name)
+			if !has_nested || len(tpl_nested.entries) == 0 {
+				continue
+			}
+			if wrote_raw && (tpl_nested.kind == .Inline || tpl_nested.kind == .Implicit_Dotted) {
+				continue
+			}
+			strings.write_string(sb, "\n\n")
+			_append_template_or_schema_subtable_block(sb, tpl_src, tpl_root, tpl_nested, sf.sub_section, sf.sub_fields)
 		}
 	}
 }
