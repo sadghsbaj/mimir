@@ -300,6 +300,12 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 	if !_bump_instantiation_budget(c) {
 		return ct.TYPE_ERROR
 	}
+	if c.eval_depth >= MAX_EVAL_DEPTH {
+		ia, _ := ct.make_indexed_access_type(&c.store, obj_in, idx_in)
+		return ia
+	}
+	c.eval_depth += 1
+	defer c.eval_depth -= 1
 
 	obj_t := _unwrap_algebra_wrapper(c, obj_in)
 	idx_t := _unwrap_algebra_wrapper(c, idx_in)
@@ -927,7 +933,8 @@ eval_mapped_type :: proc(
 	} else {
 		for k in keys {
 			kf := ct.store_flags(&c.store, k)
-			if (kf & (ct.Type_Flags{.String_Literal, .Number_Literal, .String, .Number, .ES_Symbol, .Unique_ES_Symbol, .Template_Literal})) == {} {
+			if (kf & (ct.Type_Flags{.String_Literal, .Number_Literal, .String, .Number, .ES_Symbol, .Unique_ES_Symbol, .Template_Literal})) == {} &&
+				_mapped_key_index_signature_kind(c, k) == ct.TYPE_NONE {
 				return mapped_id
 			}
 		}
@@ -985,11 +992,10 @@ eval_mapped_type :: proc(
 		}
 
 		for ok_id in out_keys {
-			okf := ct.store_flags(&c.store, ok_id)
-			if (.String in okf) || (.Number in okf) || (.ES_Symbol in okf) || (.Template_Literal in okf) {
+			if idx_key := _mapped_key_index_signature_kind(c, ok_id); idx_key != ct.TYPE_NONE {
 				is_ro := data.readonly_mod == .Add
 				if data.readonly_mod == .None && homomorphic_src != ct.TYPE_NONE {
-					is_ro = _is_source_index_readonly(c, homomorphic_src, ok_id)
+					is_ro = _is_source_index_readonly(c, homomorphic_src, idx_key)
 				}
 				idx_val := val_t
 				if data.optional_mod == .Add && c.opts.strict_null_checks {
@@ -998,14 +1004,27 @@ eval_mapped_type :: proc(
 					idx_val = _strip_undefined(c, idx_val)
 				}
 				obj := ct.store_object(&c.store, obj_id)
-				if cap(obj.index_infos) == 0 {
-					obj.index_infos = make([dynamic]ct.Index_Info, 0, 2, c.store.alloc)
+				merged_idx := false
+				for &existing in obj.index_infos {
+					if existing.key_type == idx_key {
+						if existing.value_type != idx_val {
+							existing.value_type, _ = ct.make_union2(&c.store, existing.value_type, idx_val)
+						}
+						existing.is_readonly = existing.is_readonly && is_ro
+						merged_idx = true
+						break
+					}
 				}
-				_, _ = append(&obj.index_infos, ct.Index_Info{
-					key_type    = ok_id,
-					value_type  = idx_val,
-					is_readonly = is_ro,
-				})
+				if !merged_idx {
+					if cap(obj.index_infos) == 0 {
+						obj.index_infos = make([dynamic]ct.Index_Info, 0, 2, c.store.alloc)
+					}
+					_, _ = append(&obj.index_infos, ct.Index_Info{
+						key_type    = idx_key,
+						value_type  = idx_val,
+						is_readonly = is_ro,
+					})
+				}
 				continue
 			}
 
@@ -1209,6 +1228,84 @@ _eval_homomorphic_mapped_array :: proc(c: ^Checker, data: ct.Mapped_Data, orig_r
 		new_ro = false
 	}
 	return make_array_type(c, elem, new_ro)
+}
+
+// Return the canonical index-signature key type (`TYPE_STRING`, `TYPE_NUMBER`, `TYPE_ES_SYMBOL`,
+// or a `.Template_Literal`) if `key_id` represents an index-signature key domain, including
+// autocomplete-preserving open-union intersections like `string & {}`, `number & {}`, `symbol & {}`,
+// and `string & NonNullable<unknown>`. Returns `TYPE_NONE` otherwise.
+@(private = "file", require_results)
+_mapped_key_index_signature_kind :: proc(c: ^Checker, key_id: ct.Type_Id) -> ct.Type_Id {
+	if key_id == ct.TYPE_NONE {
+		return ct.TYPE_NONE
+	}
+	kf := ct.store_flags(&c.store, key_id)
+	if .String in kf {
+		return ct.TYPE_STRING
+	}
+	if .Number in kf {
+		return ct.TYPE_NUMBER
+	}
+	if .ES_Symbol in kf {
+		return ct.TYPE_ES_SYMBOL
+	}
+	if .Template_Literal in kf {
+		return key_id
+	}
+	if ct.store_kind(&c.store, key_id) == .Intersection {
+		inter := ct.store_intersection(&c.store, key_id)
+		if inter == nil || len(inter.types) < 2 {
+			return ct.TYPE_NONE
+		}
+		// Copy slice header by value because `ensure_object_members_resolved` may grow store arrays.
+		members := inter.types
+		base_key := ct.TYPE_NONE
+		for m in members {
+			mf := ct.store_flags(&c.store, m)
+			if .String in mf {
+				if base_key != ct.TYPE_NONE && base_key != ct.TYPE_STRING {
+					return ct.TYPE_NONE
+				}
+				base_key = ct.TYPE_STRING
+				continue
+			}
+			if .Number in mf {
+				if base_key != ct.TYPE_NONE && base_key != ct.TYPE_NUMBER {
+					return ct.TYPE_NONE
+				}
+				base_key = ct.TYPE_NUMBER
+				continue
+			}
+			if .ES_Symbol in mf {
+				if base_key != ct.TYPE_NONE && base_key != ct.TYPE_ES_SYMBOL {
+					return ct.TYPE_NONE
+				}
+				base_key = ct.TYPE_ES_SYMBOL
+				continue
+			}
+			if .Template_Literal in mf {
+				if base_key != ct.TYPE_NONE && base_key != m {
+					return ct.TYPE_NONE
+				}
+				base_key = m
+				continue
+			}
+			if m == ct.TYPE_EMPTY_OBJECT || (.Unknown in mf) {
+				continue
+			}
+			if ct.store_kind(&c.store, m) == .Object {
+				ensure_object_members_resolved(c, m)
+				if obj := ct.store_object(&c.store, m); obj != nil &&
+					len(obj.props) == 0 && len(obj.call_sigs) == 0 &&
+					len(obj.construct_sigs) == 0 && len(obj.index_infos) == 0 {
+					continue
+				}
+			}
+			return ct.TYPE_NONE
+		}
+		return base_key
+	}
+	return ct.TYPE_NONE
 }
 
 @(private = "file", require_results)

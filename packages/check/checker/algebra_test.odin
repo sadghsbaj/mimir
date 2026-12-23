@@ -1693,3 +1693,167 @@ test_valibot_guard_and_deep_readonly_anti_explosion :: proc(t: ^testing.T) {
 		"GuardAction + DeepReadonly must not explode Type_Store allocations",
 	)
 }
+
+@(test)
+test_mapped_open_union_index_signatures :: proc(t: ^testing.T) {
+	// Zod v4 locale idiom: `[k in "array" | "bigint" | (string & {})]?: string`
+	// must emit BOTH literal properties AND a string index signature `[x: string]: string | undefined`.
+	{
+		res := _alg_check(`
+			type OpenKey = "array" | "bigint" | (string & {});
+			const TypeDictionary: {
+				[k in OpenKey]?: string;
+			} = {
+				array: "Array",
+				nan: "NaN",
+			};
+			declare const receivedType: OpenKey;
+			export const received: string = TypeDictionary[receivedType] ?? receivedType;
+			export const known: string | undefined = TypeDictionary.array;
+			export const arbitrary: string | undefined = TypeDictionary["custom_key"];
+
+			// Also verify number & {} and symbol & {} index signatures!
+			const NumDict: { [k in 1 | (number & {})]?: boolean } = { 1: true, 42: false };
+			export const nVal: boolean | undefined = NumDict[99];
+
+			declare const symA: unique symbol;
+			const SymDict: { [k in symbol & {}]: number } = { [symA]: 1 };
+			export const sVal: number = SymDict[symA];
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Negative soundness checks: invalid property values must still be rejected.
+	{
+		res_bad_str := _alg_check(`
+			export const bad: { [k in "a" | (string & {})]?: string } = { nan: 42 };
+		`)
+		defer check_memory_result_destroy(&res_bad_str)
+		_alg_expect_code(t, &res_bad_str, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res_bad_num := _alg_check(`
+			export const bad: { [k in 1 | (number & {})]?: boolean } = { 42: "nope" };
+		`)
+		defer check_memory_result_destroy(&res_bad_num)
+		_alg_expect_code(t, &res_bad_num, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
+
+@(test)
+test_callable_and_constructable_assignable_to_global_function :: proc(t: ^testing.T) {
+	// Hono helper/dev/index.ts:29 + jsx/dom/context.ts: any callable or constructable type is assignable to Function.
+	{
+		res := _alg_check(`
+			declare function findTargetHandler(h: Function): Function;
+			declare const handler: ((c: any, next: () => Promise<void>) => any) | (() => void);
+			export const h1: Function = findTargetHandler(handler);
+			export const h2: Function = () => {};
+			export const h3: Function = function <T>(x: T): T { return x; };
+			class Ctor { constructor(public x: number) {} }
+			export const h4: Function = Ctor;
+			interface CallableObj { (x: number): string; tag: string; }
+			declare const cobj: CallableObj;
+			export const h5: Function = cobj;
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Negative soundness checks: non-callable objects and primitives MUST be rejected against Function.
+	{
+		res_obj_lit := _alg_check(`export const bad: Function = { a: 1 };`)
+		defer check_memory_result_destroy(&res_obj_lit)
+		_alg_expect_code(t, &res_obj_lit, diag.DIAG_T_EXCESS_PROPERTY)
+	}
+	{
+		res_obj := _alg_check(`declare const o: { a: number }; export const bad: Function = o;`)
+		defer check_memory_result_destroy(&res_obj)
+		_alg_expect_code(t, &res_obj, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res_empty := _alg_check(`export const bad: Function = {};`)
+		defer check_memory_result_destroy(&res_empty)
+		_alg_expect_code(t, &res_empty, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res_num := _alg_check(`export const bad: Function = 42;`)
+		defer check_memory_result_destroy(&res_num)
+		_alg_expect_code(t, &res_num, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res_str := _alg_check(`export const bad: Function = "fn";`)
+		defer check_memory_result_destroy(&res_str)
+		_alg_expect_code(t, &res_str, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
+
+@(test)
+test_generic_class_private_fields_and_coinductive_simplify_intersection :: proc(t: ^testing.T) {
+	// Hono context.ts:878 + helper/ssg/middleware.ts:29 + ZodError.ts:272:
+	// 1. Generic class with `#private` fields and recursive `Simplify<UnionToIntersection<...>>` method
+	//    must preserve `.Maybe` across intersection sources (`{ [K in keyof T]: T[K] } & {}`) so
+	//    `this` (`Context<E, P, I>`) and `Context<E, string, {}>` assign cleanly to `Context<E, any, {}>`.
+	// 2. Raw generic class shell `this` (`ZodError`) assigns cleanly to `ZodError<any>` via variance fast-path.
+	{
+		res := _alg_check(`
+			type ParamKey<Component> = Component extends ` + "`" + `:${infer NameWithPattern}` + "`" + `
+				? NameWithPattern extends ` + "`" + `${infer Name}{${infer Rest}` + "`" + `
+					? Rest extends ` + "`" + `${infer _Pattern}?` + "`" + ` ? ` + "`" + `${Name}?` + "`" + ` : Name
+					: NameWithPattern
+				: never;
+			type ParamKeys<Path> = Path extends ` + "`" + `${infer Component}/${infer Rest}` + "`" + `
+				? ParamKey<Component> | ParamKeys<Rest>
+				: ParamKey<Path>;
+			type ParamKeyToRecord<T extends string> = T extends ` + "`" + `${infer R}?` + "`" + `
+				? Record<R, string | undefined>
+				: { [K in T]: string };
+			type UnionToIntersection<U> =
+				(U extends any ? (k: U) => void : never) extends (k: infer I) => void ? I : never;
+			type Simplify<T> = { [K in keyof T]: T[K] } & {};
+
+			class HonoRequest<P extends string = "/", I = {}> {
+				param<P2 extends string = P>(): Simplify<UnionToIntersection<ParamKeyToRecord<ParamKeys<P2>>>> {
+					return {} as any;
+				}
+			}
+
+			class Context<E = any, P extends string = any, I = {}> {
+				#req: HonoRequest<P, I> | undefined;
+				#notFoundHandler: ((c: Context<E, any, {}>) => string) | undefined;
+				get notFound(): () => string {
+					return () => {
+						return this.#notFoundHandler ? this.#notFoundHandler(this) : "";
+					};
+				}
+			}
+
+			declare function takeCtx<E>(c: Context<E, any, {}>): void;
+			declare const ctxStr: Context<any, string, {}>;
+			takeCtx(ctxStr);
+
+			// Raw generic class shell 'this' -> 'ZodError<any>' variance fast-path
+			class MyError<out T = any> {
+				issues: T[] = [];
+				process(err: MyError<any>): number { return err.issues.length; }
+				run(): number { return this.process(this); }
+			}
+			export const e = new MyError<string>().run();
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+
+	// Negative soundness check: distinct generic classes with `#private` fields must NOT be assignable.
+	{
+		res_bad := _alg_check(`
+			class BoxA<T> { #val: T; constructor(v: T) { this.#val = v; } }
+			class BoxB<T> { #val: T; constructor(v: T) { this.#val = v; } }
+			declare const b: BoxB<number>;
+			export const a: BoxA<any> = b;
+		`)
+		defer check_memory_result_destroy(&res_bad)
+		_alg_expect_code(t, &res_bad, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
