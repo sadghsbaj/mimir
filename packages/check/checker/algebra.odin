@@ -83,6 +83,18 @@ eval_keyof_type :: proc(c: ^Checker, target_in: ct.Type_Id) -> ct.Type_Id {
 		if resolved != target && resolved != ct.TYPE_NONE {
 			return eval_keyof_type(c, resolved)
 		}
+		// `keyof { [P in C]: V }` (without `as` key remapping) simplifies directly to `C`!
+		if md := ct.store_mapped(&c.store, target); md != nil && md.name_type == ct.TYPE_NONE && md.constraint_type != ct.TYPE_NONE {
+			con := md.constraint_type
+			if con == ct.TYPE_ANY {
+				pk := [3]ct.Type_Id{ct.TYPE_STRING, ct.TYPE_NUMBER, ct.TYPE_ES_SYMBOL}
+				u, _ := ct.make_union(&c.store, pk[:])
+				return u
+			}
+			if con != target {
+				return con
+			}
+		}
 		idx, _ := ct.make_index_type(&c.store, target)
 		return idx
 	}
@@ -411,18 +423,35 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 		}
 	}
 
-	// Defer if either side contains an uninstantiated type parameter / deferred type.
-	if _is_instantiable_type(c, obj_t) || _is_instantiable_type(c, idx_t) {
+	// Defer immediately if `idx_t` is instantiable, OR if `obj_t` itself is an opaque
+	// instantiable kind (`Type_Parameter`, `Substitution`, `Index`, `Indexed_Access`,
+	// `Conditional`, `Mapped`). Concrete containers carrying type arguments (like
+	// `BaseSchema<InferOutput<T>, ...>["~types"]`, `T[][number]`, `[T, U][0]`,
+	// `(Foo<T> & {})["prop"]`) resolve directly against their known structure!
+	obj_kind := ct.store_kind(&c.store, obj_t)
+	if _is_instantiable_type(c, idx_t) ||
+		obj_kind == .Type_Parameter || obj_kind == .Substitution ||
+		obj_kind == .Index || obj_kind == .Indexed_Access ||
+		obj_kind == .Conditional || obj_kind == .Mapped {
 		ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
 		return ia
 	}
+	if obj_kind == .Object && c.resolving_type_alias_depth > 0 {
+		if oh := ct.store_header(&c.store, obj_t); oh != nil && (.Members_Resolved not_in oh.object_flags) && _is_instantiable_type(c, obj_t) {
+			ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
+			return ia
+		}
+	}
 
 	// Tuple indexing: `T[number]`, `T["length"]`, `T[0]`, `T["0"]`, variadic rest, and array methods.
-	if ct.store_kind(&c.store, obj_t) == .Tuple {
+	if obj_kind == .Tuple {
 		tup := ct.store_tuple(&c.store, obj_t)
 		if tup != nil {
+			has_variadic := .Variadic in tup.combined_flags
 			if .Number in ct.store_flags(&c.store, idx_t) {
-				return _tuple_element_union(c, obj_t)
+				if !has_variadic {
+					return _tuple_element_union(c, obj_t)
+				}
 			}
 			if lit_ptr := ct.store_literal(&c.store, idx_t); lit_ptr != nil {
 				lit := lit_ptr^
@@ -433,10 +462,14 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 							return el
 						}
 					}
-					return _tuple_element_union(c, obj_t)
+					if !has_variadic {
+						return _tuple_element_union(c, obj_t)
+					}
 				} else if lit.kind == .String {
 					if lit.str_atom == c.atom_length {
-						return _tuple_length_type(c, obj_t)
+						if !has_variadic {
+							return _tuple_length_type(c, obj_t)
+						}
 					}
 					if parsed, ok := strconv.parse_int(lit.raw_text); ok && parsed >= 0 {
 						if el, _, el_ok := _tuple_elem_type_at_variadic(c, obj_t, parsed); el_ok {
@@ -448,6 +481,10 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 						return prop.type_id
 					}
 				}
+			}
+			if has_variadic {
+				ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
+				return ia
 			}
 		}
 	}
@@ -1312,6 +1349,8 @@ _eval_conditional_loop :: proc(
 			}
 			deferred_data := cur_data
 			deferred_data.mapper = cur_mapper
+			deferred_data.resolved_true = ct.TYPE_NONE
+			deferred_data.resolved_false = ct.TYPE_NONE
 			deferred_id, _ := ct.make_conditional_type(&c.store, deferred_data)
 			return deferred_id
 		}
@@ -1487,6 +1526,8 @@ _eval_conditional_loop :: proc(
 				}
 				deferred_data := cur_data
 				deferred_data.mapper = cur_mapper
+				deferred_data.resolved_true = ct.TYPE_NONE
+				deferred_data.resolved_false = ct.TYPE_NONE
 				deferred_id, _ := ct.make_conditional_type(&c.store, deferred_data)
 				return deferred_id
 			}
@@ -1580,7 +1621,16 @@ _resolve_conditional_branch :: proc(
 			return inst_res
 		}
 	}
+	// When resolving a conditional branch AST strictly to apply a substitution/instantiation
+	// `mapper`, suppress diagnostics on the uninstantiated raw AST so narrowed type parameters
+	// (e.g. `T -> Substitution(T, ZodObject<ZodRawShape>)`) do not trigger false constraint errors
+	// before `mapper` is applied.
+	saved_diags := c.diags
+	if mapper != ct.MAPPER_ID_NONE {
+		c.diags = nil
+	}
 	raw_t := get_type_from_type_node(c, branch_file, branch_ast)
+	c.diags = saved_diags
 	return instantiate_type(c, raw_t, mapper)
 }
 
@@ -1726,6 +1776,89 @@ get_conditional_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_I
 			if inst_check != data.check_type {
 				sm2, _ := ct.make_simple_mapper(&c.store, inst_check, sub_t)
 				branch_mapper, _ = ct.merge_mappers(&c.store, sm2, branch_mapper)
+			}
+		}
+	}
+
+	// Infer implied base constraints for `infer` parameters when `inst_check` has a concrete
+	// base constraint (e.g. `S extends [...infer L, infer R]` with `S extends string[]` implies
+	// `L <: string[]` and `R <: string`, giving deferred conditionals like `ReleaseSavepoint<S, SN>`
+	// an accurate base constraint!).
+	if len(data.infer_params) > 0 {
+		base_check := get_base_constraint_type(c, inst_check)
+		if base_check != ct.TYPE_NONE && base_check != ct.TYPE_UNKNOWN && base_check != ct.TYPE_ANY && base_check != ct.TYPE_ERROR && base_check != inst_check {
+			inf_stack: [8]ct.Type_Id = ---
+			inf_params, inf_heap := _stack_or_heap_copy(data.infer_params, inf_stack[:], c.heap_alloc)
+			if len(inf_params) == len(data.infer_params) {
+				defer if inf_heap {
+					delete(inf_params, c.heap_alloc)
+				}
+				pattern_mapper := data.mapper
+				if pattern_mapper != ct.MAPPER_ID_NONE {
+					id_inf_mapper, _ := ct.make_array_mapper(&c.store, inf_params, inf_params)
+					pattern_mapper, _ = ct.merge_mappers(&c.store, id_inf_mapper, data.mapper)
+				}
+				inst_ext_pattern := instantiate_type(c, data.extends_type, pattern_mapper)
+
+				slots_stack: [8]_Infer_Slot
+				slots: []_Infer_Slot
+				slots_heap := false
+				if len(inf_params) <= len(slots_stack) {
+					slots = slots_stack[:len(inf_params)]
+				} else if s_buf, s_err := make([]_Infer_Slot, len(inf_params), c.heap_alloc); s_err == nil {
+					slots = s_buf
+					slots_heap = true
+				}
+				defer if slots_heap {
+					delete(slots, c.heap_alloc)
+				}
+
+				if len(slots) == len(inf_params) {
+					matched := _match_infer_pattern(c, base_check, inst_ext_pattern, inf_params, slots, 0, false)
+					// Also infer implied base constraints when an array base constraint (e.g. `S extends string[]`)
+					// is destructured against a tuple pattern with fixed/variadic elements (e.g. `[...infer L, infer R]`,
+					// where `L` is guaranteed to be a sub-array `string[]` and `R` an element `string`!).
+					if !matched && ct.store_kind(&c.store, inst_ext_pattern) == .Tuple {
+						if arr_el, _, is_arr := get_array_element_type(c, base_check); is_arr {
+							if tup := ct.store_tuple(&c.store, inst_ext_pattern); tup != nil {
+								e_stack: [8]ct.Type_Id = ---
+								f_stack: [8]ct.Tuple_Elem_Flags = ---
+								t_elems, e_heap := _stack_or_heap_copy(tup.elem_types, e_stack[:], c.heap_alloc)
+								t_flags, f_heap := _stack_or_heap_copy(tup.elem_flags, f_stack[:], c.heap_alloc)
+								defer {
+									if e_heap {
+										delete(t_elems, c.heap_alloc)
+									}
+									if f_heap {
+										delete(t_flags, c.heap_alloc)
+									}
+								}
+								if len(t_elems) == len(tup.elem_types) && len(t_flags) == len(tup.elem_flags) {
+									for el, ei in t_elems {
+										ef := t_flags[ei]
+										cand := base_check if (.Variadic in ef) else arr_el
+										if _match_infer_pattern(c, cand, el, inf_params, slots, 0, false) {
+											matched = true
+										}
+									}
+								}
+							}
+						}
+					}
+					if matched {
+						for ip, idx in inf_params {
+							inferred := slots[idx].covariant
+							if inferred == ct.TYPE_NONE {
+								inferred = slots[idx].contravariant
+							}
+							if inferred != ct.TYPE_NONE && inferred != ct.TYPE_UNKNOWN && inferred != ct.TYPE_ERROR && inferred != ip {
+								sub_ip, _ := ct.make_substitution_type(&c.store, ip, inferred, false)
+								sm_ip, _ := ct.make_simple_mapper(&c.store, ip, sub_ip)
+								branch_mapper, _ = ct.merge_mappers(&c.store, sm_ip, branch_mapper)
+							}
+						}
+					}
+				}
 			}
 		}
 	}
