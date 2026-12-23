@@ -216,18 +216,15 @@ resolve_call_overloads :: proc(
 			if matched {
 				return ret
 			}
-			// Only rewind diagnostics and invalidate AST caches when this candidate
+			// Only rewind diagnostics and invalidate contextual argument caches when this candidate
 			// actually evaluated arguments (pruned arity/literal mismatches never touch args!).
+			// Any expression that emitted diagnostics is already left uncached by `check_expr`,
+			// so we never wipe non-context-sensitive nested `Call_Expr` subtrees (O(2^D) prevention).
 			if touched_args {
-				had_diags := c.diags != nil && len(c.diags.items) > checkpoint
 				if c.diags != nil {
 					diag.bag_rewind(c.diags, checkpoint)
 				}
-				if had_diags {
-					_invalidate_all_arg_caches(c, file_id, args)
-				} else {
-					_invalidate_context_sensitive_arg_caches(c, file_id, args)
-				}
+				_invalidate_contextual_arg_caches(c, file_id, args)
 			}
 		}
 	}
@@ -285,7 +282,7 @@ _resolve_failed_overload_fallback :: proc(
 				if s := ct.store_signature(&c.store, sid); s != nil {
 					if _sig_matches_type_arg_arity(c, s.type_params, ta_count) {
 						sig_copy := s^
-						emin, emax, eunb := _sig_effective_arity(c, &sig_copy)
+						emin, emax, eunb := _sig_call_effective_arity(c, &sig_copy)
 						if arg_count >= emin && (eunb || arg_count <= emax) {
 							fallback_sid = sid
 							found_fallback = true
@@ -312,7 +309,7 @@ _resolve_failed_overload_fallback :: proc(
 		for sid in ordered {
 			if s := ct.store_signature(&c.store, sid); s != nil {
 				sig_copy := s^
-				emin, emax, eunb := _sig_effective_arity(c, &sig_copy)
+				emin, emax, eunb := _sig_call_effective_arity(c, &sig_copy)
 				if arg_count >= emin && (eunb || arg_count <= emax) {
 					fallback_sid = sid
 					break
@@ -357,7 +354,7 @@ _resolve_failed_overload_fallback :: proc(
 					mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
 					inst_sid = instantiate_signature(c, fallback_sid, mapper, true)
 				}
-				_invalidate_all_arg_caches(c, file_id, args)
+				_invalidate_contextual_arg_caches(c, file_id, args)
 			}
 		}
 	}
@@ -389,7 +386,11 @@ _resolve_failed_overload_fallback :: proc(
 		}
 	}
 
-	emit_diag(c, file_id, call_span, diag.DIAG_T_NO_OVERLOAD_MATCHES, "no_overload_matches")
+	err_span := call_span
+	if !has_spread && len(args) > 0 {
+		err_span = _find_common_failing_overload_arg_span(c, file_id, call_span, ordered, ta_count, args, arg_offset)
+	}
+	emit_diag(c, file_id, err_span, diag.DIAG_T_NO_OVERLOAD_MATCHES, "no_overload_matches")
 	if !has_inst_sig {
 		return ct.TYPE_ERROR
 	}
@@ -470,7 +471,7 @@ _check_signature_call :: proc(
 		}
 	}
 	arg_count := len(args) + arg_offset
-	eff_min, eff_max, eff_unbounded := _sig_effective_arity(c, &sig)
+	eff_min, eff_max, eff_unbounded := _sig_call_effective_arity(c, &sig)
 	if !has_spread {
 		if arg_count < eff_min || (!eff_unbounded && arg_count > eff_max) {
 			if report {
@@ -558,9 +559,10 @@ _check_signature_call :: proc(
 				} else {
 					return ct.TYPE_ERROR, false, true
 				}
-				// Clear speculative node_type cache entries inside arguments so Step 3/4 re-checks
-				// all sub-expressions cleanly with final inferred contextual types and emits exact diagnostics!
-				_invalidate_all_arg_caches(c, file_id, args)
+				// Surgically clear speculative node_type cache entries ONLY inside contextualizable
+				// argument shells (objects, arrays, functions, ternaries, etc.) — never wiping already-checked
+				// non-context-sensitive inner `Call_Expr` / `Jsx_Element` subtrees (eliminates O(2^D) hang!).
+				_invalidate_contextual_arg_caches(c, file_id, args)
 			}
 		}
 	} else if ta_node != nil && len(ta_node.params) > 0 {
@@ -571,7 +573,7 @@ _check_signature_call :: proc(
 	}
 
 	// Recompute effective arity after generic instantiation (e.g. `(...args: T)` -> `(...args: [string, number])`).
-	eff_min, eff_max, eff_unbounded = _sig_effective_arity(c, &sig)
+	eff_min, eff_max, eff_unbounded = _sig_call_effective_arity(c, &sig)
 	leading_min := _sig_leading_min_before_rest(c, &sig)
 	if !has_spread {
 		if arg_count < eff_min || (!eff_unbounded && arg_count > eff_max) {
@@ -706,7 +708,7 @@ _check_signature_call :: proc(
 			c.in_const_context = save_const
 			if has_param {
 				if report {
-					if !check_type_assignable_to(c, at, param_t, file_id, ast.expr_span(a), diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+					if !_check_arg_assignable_with_elaboration(c, file_id, a, at, param_t) {
 						all_ok = false
 					}
 				} else if !_arg_matches_param(c, at, param_t, rel_kind) {
@@ -766,7 +768,7 @@ _check_signature_call :: proc(
 // elements after an internal rest/variadic element (e.g. `[number, ...boolean[], string]`).
 @(private = "file", require_results)
 _sig_leading_min_before_rest :: proc(c: ^Checker, sig: ^ct.Signature) -> int {
-	leading := int(sig.min_arg_count)
+	leading := _sig_trimmed_fixed_min(c, sig)
 	if !sig.has_rest || len(sig.params) == 0 {
 		return leading
 	}
@@ -784,6 +786,206 @@ _sig_leading_min_before_rest :: proc(c: ^Checker, sig: ^ct.Signature) -> int {
 		}
 	}
 	return leading
+}
+
+@(private = "file", require_results)
+_sig_type_includes_void :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if t == ct.TYPE_VOID {
+		return true
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		if u := ct.store_union(&c.store, t); u != nil {
+			for m in u.types {
+				if m == ct.TYPE_VOID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_sig_trimmed_fixed_min :: proc(c: ^Checker, sig: ^ct.Signature) -> int {
+	min_args := int(sig.min_arg_count)
+	fixed := len(sig.params) - (1 if sig.has_rest else 0)
+	if min_args > fixed {
+		min_args = fixed
+	}
+	// Trailing required parameters whose type includes `void` (e.g. `resolve(value: void | PromiseLike<void>)`)
+	// are optional at call sites (matching TS `getMinArgumentCount`).
+	for min_args > 0 {
+		if _sig_type_includes_void(c, sig.params[min_args - 1].type_id) {
+			min_args -= 1
+		} else {
+			break
+		}
+	}
+	return min_args
+}
+
+@(private = "file", require_results)
+_sig_call_effective_arity :: proc(c: ^Checker, sig: ^ct.Signature) -> (min_args: int, max_fixed: int, unbounded: bool) {
+	eff_min, eff_max, eff_unbounded := _sig_effective_arity(c, sig)
+	if !sig.has_rest {
+		return _sig_trimmed_fixed_min(c, sig), eff_max, eff_unbounded
+	}
+	// When there is a rest param, only trim trailing `void` fixed params if the rest param adds 0 required elements.
+	if eff_min == int(sig.min_arg_count) {
+		return _sig_trimmed_fixed_min(c, sig), eff_max, eff_unbounded
+	}
+	return eff_min, eff_max, eff_unbounded
+}
+
+// When all arity-compatible non-generic overload candidates fail on the exact same argument
+// index, point `no_overload_matches` at that argument's span (matching TS2769 span placement,
+// so inline `// @ts-expect-error` above a specific argument suppresses cleanly).
+@(private = "file", require_results)
+_find_common_failing_overload_arg_span :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	call_span: sp.Span,
+	ordered: []ct.Sig_Id,
+	ta_count: int,
+	args: []ast.Argument,
+	arg_offset: int,
+) -> sp.Span {
+	if len(ordered) > 16 || len(args) == 0 {
+		return call_span
+	}
+	arg_count := len(args) + arg_offset
+	common_fail := -1
+	checked_any := false
+	for sid in ordered {
+		s_ptr := ct.store_signature(&c.store, sid)
+		if s_ptr == nil {
+			continue
+		}
+		s := s_ptr^
+		if ta_count > 0 && !_sig_matches_type_arg_arity(c, s.type_params, ta_count) {
+			continue
+		}
+		emin, emax, eunb := _sig_call_effective_arity(c, &s)
+		if arg_count < emin || (!eunb && arg_count > emax) {
+			continue
+		}
+		if len(s.type_params) > 0 {
+			// Skip uninstantiated generic candidates when blaming positional arg index.
+			return call_span
+		}
+		fail_idx := -1
+		for arg, i in args {
+			a, is_expr := ast.argument_as_expr(arg)
+			if !is_expr || a == nil {
+				return call_span
+			}
+			pt, has_p := _sig_param_type_at(c, &s, i + arg_offset)
+			if !has_p {
+				fail_idx = i
+				break
+			}
+			at := _get_cached_node_type(c, file_id, ast.expr_id(a))
+			if at == ct.TYPE_NONE {
+				return call_span
+			}
+			if !is_type_assignable_to(c, at, pt) {
+				fail_idx = i
+				break
+			}
+		}
+		if fail_idx < 0 {
+			return call_span
+		}
+		if !checked_any {
+			common_fail = fail_idx
+			checked_any = true
+		} else if fail_idx != common_fail {
+			return call_span
+		}
+	}
+	if checked_any && common_fail >= 0 && common_fail < len(args) {
+		if a, is_expr := ast.argument_as_expr(args[common_fail]); is_expr && a != nil {
+			return ast.expr_span(a)
+		}
+	}
+	return call_span
+}
+
+// Check argument assignability, elaborating object-literal property mismatches onto the
+// offending property's span so diagnostics and inline `// @ts-ignore`/`@ts-expect-error`
+// comments attach to the exact failing property line.
+@(private = "file", require_results)
+_check_arg_assignable_with_elaboration :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	arg_expr: ast.Expr,
+	at, param_t: ct.Type_Id,
+) -> bool {
+	if c == nil {
+		return true
+	}
+	if _relate_entry(c, at, param_t, .Assignable, true) != .False {
+		return true
+	}
+	m := c.relater.mismatch
+	err_span := ast.expr_span(arg_expr)
+	if obj_e, is_obj := ast.expr_without_parens(arg_expr).(^ast.Object_Expr); is_obj && obj_e != nil {
+		// Deterministically scan `obj_e.properties` in source order (never relying on cache-dependent
+		// `c.relater.mismatch` fields) so elaboration spans are 100% invariant across 1 vs N workers!
+		err_span = _find_object_literal_failing_prop_span(c, file_id, obj_e, at, param_t, err_span)
+	}
+	_emit_assign_mismatch(c, at, param_t, m, file_id, err_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+	return false
+}
+
+@(private = "file", require_results)
+_find_object_literal_failing_prop_span :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	obj_e: ^ast.Object_Expr,
+	at, param_t: ct.Type_Id,
+	fallback: sp.Span,
+) -> sp.Span {
+	if ct.store_kind(&c.store, at) != .Object {
+		return fallback
+	}
+	for pk in obj_e.properties {
+		key_atom := str.ATOM_NONE
+		key_ok := false
+		prop_span := fallback
+		switch prop in pk {
+		case ^ast.Object_Property:
+			if prop != nil && (.Computed not_in prop.flags) {
+				key_atom, key_ok = _property_key_atom(c, file_id, ast.object_property_key(prop), false)
+				prop_span = prop.span
+			}
+		case ^ast.Object_Method_Property:
+			if prop != nil && (.Computed not_in prop.flags) {
+				key_atom, key_ok = _property_key_atom(c, file_id, prop.key, false)
+				prop_span = prop.span
+			}
+		case ^ast.Spread_Element:
+			continue
+		}
+		if !key_ok || key_atom == str.ATOM_NONE {
+			continue
+		}
+		src_p, has_src := get_property_of_type(c, at, key_atom)
+		if !has_src {
+			continue
+		}
+		tgt_pt := _get_contextual_property_type(c, param_t, key_atom)
+		if tgt_pt == ct.TYPE_NONE {
+			if .Fresh_Literal in ct.store_object_flags(&c.store, at) {
+				return prop_span
+			}
+			continue
+		}
+		if !is_type_assignable_to(c, src_p.type_id, tgt_pt) {
+			return prop_span
+		}
+	}
+	return fallback
 }
 
 @(private = "file", require_results)
@@ -1235,8 +1437,150 @@ _is_context_sensitive_expr :: proc "contextless" (expr: ast.Expr) -> bool {
 	return false
 }
 
+// Surgically clear cached `node_types` ONLY for contextualizable expression shells
+// (functions, arrows, object/array literals, ternaries, logicals, templates, assertions),
+// NEVER recursively wiping non-context-sensitive `Call_Expr` / `New_Expr` / `Jsx_Element` subtrees!
+@(private = "package")
+_invalidate_contextual_shell_cache :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+) {
+	if expr == nil || file_id == binder.FILE_ID_NONE || int(file_id) >= len(c.node_types) {
+		return
+	}
+	nt := c.node_types[file_id]
+	if len(nt) == 0 {
+		return
+	}
+	#partial switch e in expr {
+	case ^ast.Arrow_Function_Expr, ^ast.Function_Node:
+		_invalidate_expr_node_cache(c, file_id, expr)
+	case ^ast.Paren_Expr:
+		if e != nil {
+			if int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+			_invalidate_contextual_shell_cache(c, file_id, e.expression)
+		}
+	case ^ast.Object_Expr:
+		if e != nil {
+			if int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+			for pk in e.properties {
+				switch prop in pk {
+				case ^ast.Object_Property:
+					if prop != nil {
+						_invalidate_contextual_shell_cache(c, file_id, prop.value)
+					}
+				case ^ast.Object_Method_Property:
+					if prop != nil && prop.value != nil {
+						_invalidate_expr_node_cache(c, file_id, prop.value)
+					}
+				case ^ast.Spread_Element:
+					if prop != nil {
+						_invalidate_contextual_shell_cache(c, file_id, prop.argument)
+					}
+				}
+			}
+		}
+	case ^ast.Array_Expr:
+		if e != nil {
+			if int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+			for el in e.elements {
+				if sp_el, is_sp := el.(^ast.Spread_Element); is_sp && sp_el != nil {
+					_invalidate_contextual_shell_cache(c, file_id, sp_el.argument)
+				} else if sub, ok := ast.array_elem_as_expr(el); ok {
+					_invalidate_contextual_shell_cache(c, file_id, sub)
+				}
+			}
+		}
+	case ^ast.Conditional_Expr:
+		if e != nil {
+			if int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+			_invalidate_contextual_shell_cache(c, file_id, e.consequent)
+			_invalidate_contextual_shell_cache(c, file_id, e.alternate)
+		}
+	case ^ast.Logical_Expr:
+		if e != nil {
+			if int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+			_invalidate_contextual_shell_cache(c, file_id, e.left)
+			_invalidate_contextual_shell_cache(c, file_id, e.right)
+		}
+	case ^ast.Sequence_Expr:
+		if e != nil && len(e.expressions) > 0 {
+			if int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+			_invalidate_contextual_shell_cache(c, file_id, e.expressions[len(e.expressions) - 1])
+		}
+	case ^ast.Template_Literal:
+		if e != nil && int(e.id) < len(nt) {
+			nt[e.id] = ct.TYPE_NONE
+		}
+	case ^ast.Await_Expr:
+		if e != nil {
+			if int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+			_invalidate_contextual_shell_cache(c, file_id, e.argument)
+		}
+	case ^ast.Yield_Expr:
+		if e != nil {
+			if int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+			if e.argument != nil {
+				_invalidate_contextual_shell_cache(c, file_id, e.argument)
+			}
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if e != nil {
+			if int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+			_invalidate_contextual_shell_cache(c, file_id, e.expression)
+		}
+	case ^ast.Call_Expr:
+		// Only invalidate a `Call_Expr` shell if it directly holds a context-sensitive arg
+		// (e.g. `wrap(x => x + 1)`), NEVER recursively wiping non-sensitive inner calls!
+		if e != nil {
+			has_cs := false
+			for arg in e.arguments {
+				if sub, ok := ast.argument_as_expr(arg); ok && _is_context_sensitive_expr(sub) {
+					has_cs = true
+					_invalidate_contextual_shell_cache(c, file_id, sub)
+				}
+			}
+			if has_cs && int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+		}
+	case ^ast.New_Expr:
+		if e != nil {
+			has_cs := false
+			for arg in e.arguments {
+				if sub, ok := ast.argument_as_expr(arg); ok && _is_context_sensitive_expr(sub) {
+					has_cs = true
+					_invalidate_contextual_shell_cache(c, file_id, sub)
+				}
+			}
+			if has_cs && int(e.id) < len(nt) {
+				nt[e.id] = ct.TYPE_NONE
+			}
+		}
+	}
+}
+
 @(private = "file")
-_invalidate_all_arg_caches :: proc(
+_invalidate_contextual_arg_caches :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	args: []ast.Argument,
@@ -1250,36 +1594,13 @@ _invalidate_all_arg_caches :: proc(
 	for arg in args {
 		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil && a.argument != nil {
-				_invalidate_expr_node_cache(c, file_id, a.argument)
+				_invalidate_contextual_shell_cache(c, file_id, a.argument)
 			}
 		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
 			if a != nil {
-				_invalidate_expr_node_cache(c, file_id, a)
+				_invalidate_contextual_shell_cache(c, file_id, a)
 			}
 		}
-	}
-}
-
-// Clear cached `node_types` entries inside context-sensitive arguments when an overload
-// candidate fails and is rolled back, preventing stale callback parameter types from leaking!
-@(private = "file")
-_invalidate_context_sensitive_arg_caches :: proc(
-	c: ^Checker,
-	file_id: binder.File_Id,
-	args: []ast.Argument,
-) {
-	if file_id == binder.FILE_ID_NONE || int(file_id) >= len(c.node_types) {
-		return
-	}
-	if len(c.node_types[file_id]) == 0 {
-		return
-	}
-	for arg in args {
-		expr, is_expr := ast.argument_as_expr(arg)
-		if !is_expr || expr == nil || !_is_context_sensitive_expr(expr) {
-			continue
-		}
-		_invalidate_expr_node_cache(c, file_id, expr)
 	}
 }
 
@@ -1327,7 +1648,7 @@ narrow_contextual_object_type :: proc(
 		if !is_op || op == nil || (.Computed in op.flags) {
 			continue
 		}
-		lit_t, is_lit := _try_eval_pure_literal_expr(c, op.value)
+		lit_t, is_lit := _try_eval_pure_literal_expr(c, file_id, op.value)
 		if !is_lit {
 			continue
 		}
@@ -1394,7 +1715,29 @@ narrow_contextual_object_type :: proc(
 }
 
 @(private = "file", require_results)
-_try_eval_pure_literal_expr :: proc(c: ^Checker, expr: ast.Expr) -> (ct.Type_Id, bool) {
+_is_pure_member_chain :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := ast.expr_without_parens(expr)
+	for _ in 0 ..< 8 {
+		if cur == nil {
+			return false
+		}
+		#partial switch e in cur {
+		case ^ast.Ident_Ref:
+			return e != nil
+		case ^ast.Static_Member_Expr:
+			if e == nil || e.optional {
+				return false
+			}
+			cur = ast.expr_without_parens(e.object)
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_try_eval_pure_literal_expr :: proc(c: ^Checker, file_id: binder.File_Id, expr: ast.Expr) -> (ct.Type_Id, bool) {
 	inner := ast.expr_without_parens(expr)
 	if inner == nil {
 		return ct.TYPE_NONE, false
@@ -1421,6 +1764,35 @@ _try_eval_pure_literal_expr :: proc(c: ^Checker, expr: ast.Expr) -> (ct.Type_Id,
 	case ^ast.Ident_Ref:
 		if e != nil && e.name == "undefined" {
 			return ct.TYPE_UNDEFINED, true
+		}
+		if e != nil && file_id != binder.FILE_ID_NONE {
+			t := _get_cached_node_type(c, file_id, e.id)
+			if t == ct.TYPE_NONE {
+				save_diags := c.diags
+				c.diags = nil
+				c.flow_state.eval_depth += 1
+				t = check_expr(c, file_id, inner)
+				c.flow_state.eval_depth -= 1
+				c.diags = save_diags
+			}
+			if t != ct.TYPE_NONE && (ct.store_flags(&c.store, t) & ct.TYPE_FLAGS_UNIT) != {} {
+				return ct.get_regular_type(&c.store, t), true
+			}
+		}
+	case ^ast.Static_Member_Expr:
+		if e != nil && file_id != binder.FILE_ID_NONE && _is_pure_member_chain(inner) {
+			t := _get_cached_node_type(c, file_id, e.id)
+			if t == ct.TYPE_NONE {
+				save_diags := c.diags
+				c.diags = nil
+				c.flow_state.eval_depth += 1
+				t = check_expr(c, file_id, inner)
+				c.flow_state.eval_depth -= 1
+				c.diags = save_diags
+			}
+			if t != ct.TYPE_NONE && (ct.store_flags(&c.store, t) & ct.TYPE_FLAGS_UNIT) != {} {
+				return ct.get_regular_type(&c.store, t), true
+			}
 		}
 	case ^ast.Unary_Expr:
 		if e != nil && e.op == .Unary_Negation {

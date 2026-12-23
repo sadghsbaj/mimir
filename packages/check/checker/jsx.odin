@@ -32,6 +32,23 @@ check_jsx_element :: proc(
 	if e == nil {
 		return ct.TYPE_ERROR
 	}
+	if cached := _get_cached_node_type(c, file_id, e.id); cached != ct.TYPE_NONE {
+		return cached
+	}
+	diags_before := len(c.diags.items) if c.diags != nil else 0
+	res := _check_jsx_element_inner(c, file_id, e)
+	if c.flow_state.eval_depth == 0 && (c.diags == nil || len(c.diags.items) == diags_before) {
+		_cache_node_type(c, file_id, e.id, res)
+	}
+	return res
+}
+
+@(private = "file", require_results)
+_check_jsx_element_inner :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.Jsx_Element,
+) -> ct.Type_Id {
 	open := &e.opening_element
 	_check_jsx_preconditions(c, file_id, open.span, e.id)
 
@@ -240,6 +257,23 @@ check_jsx_fragment :: proc(
 	if f == nil {
 		return ct.TYPE_ERROR
 	}
+	if cached := _get_cached_node_type(c, file_id, f.id); cached != ct.TYPE_NONE {
+		return cached
+	}
+	diags_before := len(c.diags.items) if c.diags != nil else 0
+	res := _check_jsx_fragment_inner(c, file_id, f)
+	if c.flow_state.eval_depth == 0 && (c.diags == nil || len(c.diags.items) == diags_before) {
+		_cache_node_type(c, file_id, f.id, res)
+	}
+	return res
+}
+
+@(private = "file", require_results)
+_check_jsx_fragment_inner :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^ast.Jsx_Fragment,
+) -> ct.Type_Id {
 	open_id := f.id
 	_check_jsx_preconditions(c, file_id, f.span, open_id, true)
 
@@ -1740,7 +1774,9 @@ _contextual_expects_tuple :: proc(c: ^Checker, ctx: ct.Type_Id) -> bool {
 	return false
 }
 
-// Clear cached node types inside a JSX element's attributes and children between speculative passes.
+// Surgically clear cached node types inside context-sensitive / contextualizable JSX
+// attributes and expression children between speculative passes.
+// NEVER wipes non-context-sensitive nested `<Child />` / `<>...</>` subtrees (prevents O(2^D) hang!).
 @(private = "file")
 _invalidate_jsx_element_caches :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Jsx_Element) {
 	if e == nil {
@@ -1748,36 +1784,28 @@ _invalidate_jsx_element_caches :: proc(c: ^Checker, file_id: binder.File_Id, e: 
 	}
 	for item in e.opening_element.attributes {
 		switch item.kind {
-		case .Boolean, .String:
+		case .Boolean, .String, .Element, .Fragment:
 		case .Expr:
 			if item.value.expr != nil {
-				_invalidate_expr_node_cache(c, file_id, item.value.expr)
+				_invalidate_contextual_shell_cache(c, file_id, item.value.expr)
 			}
-		case .Element:
-			_invalidate_expr_node_cache(c, file_id, item.value.element)
-		case .Fragment:
-			_invalidate_expr_node_cache(c, file_id, item.value.fragment)
 		case .Spread:
 			if item.value.spread != nil {
-				_invalidate_expr_node_cache(c, file_id, item.value.spread.argument)
+				_invalidate_contextual_shell_cache(c, file_id, item.value.spread.argument)
 			}
 		}
 	}
 	for ch in e.children {
 		switch ch.kind {
-		case .Text:
+		case .Text, .Element, .Fragment:
 		case .Expression_Container:
 			if ch.payload.expr != nil {
-				_invalidate_expr_node_cache(c, file_id, ch.payload.expr)
+				_invalidate_contextual_shell_cache(c, file_id, ch.payload.expr)
 			}
 		case .Spread_Child:
 			if ch.payload.spread != nil {
-				_invalidate_expr_node_cache(c, file_id, ch.payload.spread.expression)
+				_invalidate_contextual_shell_cache(c, file_id, ch.payload.spread.expression)
 			}
-		case .Element:
-			_invalidate_expr_node_cache(c, file_id, ch.payload.element)
-		case .Fragment:
-			_invalidate_expr_node_cache(c, file_id, ch.payload.fragment)
 		}
 	}
 }
