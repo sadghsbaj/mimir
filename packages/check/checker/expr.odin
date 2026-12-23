@@ -834,10 +834,34 @@ _check_array_expr :: proc(
 				}
 			} else if ct.store_kind(&c.store, st) == .Tuple {
 				if tup := ct.store_tuple(&c.store, st); tup != nil {
-					for te, ti in tup.elem_types {
-						_, _ = append(&elem_types, te)
-						_, _ = append(&elem_flags, tup.elem_flags[ti])
+					if want_tuple {
+						for te, ti in tup.elem_types {
+							_, _ = append(&elem_types, te)
+							_, _ = append(&elem_flags, tup.elem_flags[ti])
+						}
+					} else {
+						for te, ti in tup.elem_types {
+							tf := tup.elem_flags[ti] if ti < len(tup.elem_flags) else ct.Tuple_Elem_Flags{.Required}
+							if .Variadic in tf {
+								if iter_el, ok := get_iterable_element_type(c, te); ok {
+									_, _ = append(&elem_types, iter_el)
+								} else {
+									_, _ = append(&elem_types, te)
+								}
+							} else {
+								_, _ = append(&elem_types, te)
+							}
+						}
 					}
+				}
+			} else if ct.store_kind(&c.store, st) == .Type_Parameter && _is_array_or_tuple_constrained(c, st) {
+				if want_tuple {
+					_, _ = append(&elem_types, st)
+					_, _ = append(&elem_flags, ct.Tuple_Elem_Flags{.Variadic})
+				} else if iter_el, ok := get_iterable_element_type(c, st); ok {
+					_, _ = append(&elem_types, iter_el)
+				} else {
+					_, _ = append(&elem_types, ct.TYPE_UNKNOWN)
 				}
 			} else if iter_el, ok := get_iterable_element_type(c, st); ok {
 				_, _ = append(&elem_types, iter_el)
@@ -863,8 +887,7 @@ _check_array_expr :: proc(
 
 	if want_tuple {
 		is_ro := c.in_const_context
-		tup_id, _ := ct.make_tuple_type(&c.store, elem_types[:], elem_flags[:], nil, is_ro)
-		return tup_id
+		return eval_tuple_type(c, elem_types[:], elem_flags[:], nil, is_ro)
 	}
 
 	if len(elem_types) == 0 {
@@ -927,6 +950,40 @@ _context_prefers_literal :: proc(c: ^Checker, ctx: ct.Type_Id) -> bool {
 		}
 	}
 	return false
+}
+
+@(private = "file", require_results)
+_is_array_or_tuple_type :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> bool {
+	if id == ct.TYPE_NONE || depth >= 8 {
+		return false
+	}
+	if _, _, is_arr := get_array_element_type(c, id); is_arr {
+		return true
+	}
+	k := ct.store_kind(&c.store, id)
+	if k == .Tuple {
+		return true
+	}
+	if k == .Union {
+		if u := ct.store_union(&c.store, id); u != nil && len(u.types) > 0 {
+			for m in u.types {
+				if !_is_array_or_tuple_type(c, m, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_array_or_tuple_constrained :: proc(c: ^Checker, tp: ct.Type_Id) -> bool {
+	base := get_base_constraint_type(c, tp)
+	if base == ct.TYPE_NONE || base == tp {
+		return false
+	}
+	return _is_array_or_tuple_type(c, base)
 }
 
 @(private = "file", require_results)
@@ -1915,18 +1972,25 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 	case .Equality, .Inequality, .Strict_Equality, .Strict_Inequality:
 		if !either_any_err {
 			// Check overlap / comparability (always-uncomparable types like `number === string`!).
-			// Allow comparison against `null` / `undefined` when either side is nullable or any/unknown.
+			// If CFA narrowed a mutable/union variable (e.g. `let x: string | null = "hello"; if (x !== null)`
+			// or `let status: "a" | "b" = "a"; if (status === "b")`), check overlap against its declared type
+			// before reporting an uncomparable equality error.
 			if !is_type_comparable_to(c, lt, rt) && !is_type_comparable_to(c, rt, lt) {
-				emit_diag(
-					c,
-					file_id,
-					e.span,
-					diag.DIAG_T_INVALID_OPERATOR,
-					"uncomparable_equality",
-					type_string(c, lt),
-					type_string(c, rt),
-					"no overlap between compared types",
-				)
+				decl_lt := _get_equality_declared_type(c, file_id, e.left, lt)
+				decl_rt := _get_equality_declared_type(c, file_id, e.right, rt)
+				if (decl_lt == lt && decl_rt == rt) ||
+					(!is_type_comparable_to(c, decl_lt, decl_rt) && !is_type_comparable_to(c, decl_rt, decl_lt)) {
+					emit_diag(
+						c,
+						file_id,
+						e.span,
+						diag.DIAG_T_INVALID_OPERATOR,
+						"uncomparable_equality",
+						type_string(c, lt),
+						type_string(c, rt),
+						"no overlap between compared types",
+					)
+				}
 			}
 		}
 		return ct.TYPE_BOOLEAN
@@ -1952,6 +2016,46 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 		return ct.TYPE_BOOLEAN
 	}
 	return ct.TYPE_ANY
+}
+
+@(private = "package", require_results)
+_get_equality_declared_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+	fallback: ct.Type_Id,
+) -> ct.Type_Id {
+	cur := expr
+	for {
+		paren, is_paren := cur.(^ast.Paren_Expr)
+		if !is_paren || paren == nil {
+			break
+		}
+		cur = paren.expression
+	}
+	if ref, is_ref := cur.(^ast.Ident_Ref); is_ref && ref != nil {
+		if atom, in_pb := lookup_pb_atom(c, ref.name); in_pb {
+			if sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias}); sym_id != binder.SYMBOL_ID_NONE {
+				decl_t := get_type_of_symbol(c, sym_id)
+				if decl_t != ct.TYPE_NONE && decl_t != ct.TYPE_ERROR {
+					return decl_t
+				}
+			}
+		}
+		return fallback
+	}
+	if mem, is_mem := cur.(^ast.Static_Member_Expr); is_mem && mem != nil {
+		if atom, in_pb := lookup_pb_atom(c, mem.property.name); in_pb {
+			obj_t := _get_cached_node_type(c, file_id, ast.expr_id(mem.object))
+			if obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ERROR {
+				decl_obj_t := _get_equality_declared_type(c, file_id, mem.object, obj_t)
+				if prop, found := get_property_of_type(c, decl_obj_t, atom); found && prop.type_id != ct.TYPE_NONE {
+					return prop.type_id
+				}
+			}
+		}
+	}
+	return fallback
 }
 
 @(private = "file", require_results)

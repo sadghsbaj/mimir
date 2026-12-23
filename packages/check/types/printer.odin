@@ -82,7 +82,7 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 	// Preserve type alias name when registered.
 	if h.alias_symbol != binder.SYMBOL_ID_NONE {
 		if name, ok := _resolve_symbol_str(p, h.alias_symbol); ok {
-			strings.write_string(&p.b, name)
+			strings.write_string(&p.b, _sanitize_synthetic_display_name(name))
 			if h.kind == .Object {
 				obj := &p.store.objects[h.payload_idx]
 				if len(obj.alias_type_args) > 0 && depth < p.max_depth && !_is_visited(p, id) {
@@ -236,6 +236,16 @@ _print_intrinsic :: proc(p: ^_Printer, id: Type_Id) {
 
 @(private = "file")
 _print_literal :: proc(p: ^_Printer, lit: ^Literal_Data) {
+	if lit.enum_symbol != binder.SYMBOL_ID_NONE && lit.enum_parent != binder.SYMBOL_ID_NONE {
+		if parent_name, pok := _resolve_symbol_str(p, lit.enum_parent); pok {
+			strings.write_string(&p.b, parent_name)
+			if member_name, mok := _resolve_symbol_str(p, lit.enum_symbol); mok {
+				strings.write_byte(&p.b, '.')
+				strings.write_string(&p.b, member_name)
+			}
+			return
+		}
+	}
 	switch lit.kind {
 	case .String:
 		strings.write_byte(&p.b, '"')
@@ -312,7 +322,7 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 					return
 				}
 			}
-			strings.write_string(&p.b, name)
+			strings.write_string(&p.b, _sanitize_synthetic_display_name(name))
 			if len(obj.type_args) > 0 {
 				_print_type_args(p, obj.type_args, depth + 1)
 			}
@@ -540,17 +550,125 @@ _print_tuple :: proc(p: ^_Printer, tup: ^Tuple_Data, depth: int) {
 
 @(private = "file")
 _print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
-	limit := min(len(u.types), MAX_UNION_PRINT_MEMBERS)
-	for i in 0 ..< limit {
-		if i > 0 {
-			strings.write_string(&p.b, " | ")
+	has_enum_lit := false
+	has_nullable := false
+	for m in u.types {
+		mf := store_flags(p.store, m)
+		if .Enum_Literal in mf {
+			has_enum_lit = true
 		}
-		m := u.types[i]
-		_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p.store, m))
+		if (mf & TYPE_FLAGS_NULLABLE) != {} {
+			has_nullable = true
+		}
 	}
-	if len(u.types) > MAX_UNION_PRINT_MEMBERS {
+	if !has_enum_lit {
+		if !has_nullable {
+			limit := min(len(u.types), MAX_UNION_PRINT_MEMBERS)
+			for i in 0 ..< limit {
+				if i > 0 {
+					strings.write_string(&p.b, " | ")
+				}
+				m := u.types[i]
+				_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p.store, m))
+			}
+			if len(u.types) > MAX_UNION_PRINT_MEMBERS {
+				strings.write_string(&p.b, " | ... (+")
+				strings.write_int(&p.b, len(u.types) - MAX_UNION_PRINT_MEMBERS)
+				strings.write_string(&p.b, " more)")
+			}
+			return
+		}
+		// Print non-nullable members first, then `null`, then `undefined` (idiomatic TS display).
+		printed := 0
+		omitted := 0
+		for pass in 0 ..< 2 {
+			want_null := pass == 1
+			for m in u.types {
+				is_null := (store_flags(p.store, m) & TYPE_FLAGS_NULLABLE) != {}
+				if is_null != want_null {
+					continue
+				}
+				if printed >= MAX_UNION_PRINT_MEMBERS {
+					omitted += 1
+					continue
+				}
+				if printed > 0 {
+					strings.write_string(&p.b, " | ")
+				}
+				_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p.store, m))
+				printed += 1
+			}
+		}
+		if omitted > 0 {
+			strings.write_string(&p.b, " | ... (+")
+			strings.write_int(&p.b, omitted)
+			strings.write_string(&p.b, " more)")
+		}
+		return
+	}
+
+	// Collapse complete enum member sets (e.g. `Color.Red | Color.Blue` -> `Color`,
+	// `Color.Red | Color.Blue | undefined` -> `Color | undefined`) while keeping
+	// partial subsets printed explicitly (e.g. `Color.Red | undefined`).
+	printed := 0
+	omitted := 0
+	for pass in 0 ..< 2 {
+		want_null := pass == 1
+		if want_null && !has_nullable {
+			break
+		}
+		for m, i in u.types {
+			mf := store_flags(p.store, m)
+			is_null := (mf & TYPE_FLAGS_NULLABLE) != {}
+			if is_null != want_null {
+				continue
+			}
+			collapsed_enum := binder.SYMBOL_ID_NONE
+			if !want_null && (.Enum_Literal in mf) {
+				if lit := store_literal(p.store, m); lit != nil && lit.enum_parent != binder.SYMBOL_ID_NONE && lit.enum_member_count > 0 {
+					ep := lit.enum_parent
+					seen_earlier := false
+					count := 0
+					for other, j in u.types {
+						if .Enum_Literal in store_flags(p.store, other) {
+							if olit := store_literal(p.store, other); olit != nil && olit.enum_parent == ep {
+								count += 1
+								if j < i {
+									seen_earlier = true
+								}
+							}
+						}
+					}
+					if count >= int(lit.enum_member_count) {
+						if seen_earlier {
+							continue
+						}
+						collapsed_enum = ep
+					}
+				}
+			}
+
+			if printed >= MAX_UNION_PRINT_MEMBERS {
+				omitted += 1
+				continue
+			}
+			if printed > 0 {
+				strings.write_string(&p.b, " | ")
+			}
+			if collapsed_enum != binder.SYMBOL_ID_NONE {
+				if ename, ok := _resolve_symbol_str(p, collapsed_enum); ok {
+					strings.write_string(&p.b, ename)
+					printed += 1
+					continue
+				}
+			}
+			_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p.store, m))
+			printed += 1
+		}
+	}
+	if omitted > 0 {
 		strings.write_string(&p.b, " | ... (+")
-		strings.write_int(&p.b, len(u.types) - MAX_UNION_PRINT_MEMBERS)
+		strings.write_int(&p.b, omitted)
 		strings.write_string(&p.b, " more)")
 	}
 }
@@ -771,13 +889,48 @@ _resolve_object_name :: proc "contextless" (p: ^_Printer, id: Type_Id) -> (strin
 }
 
 @(private = "file", require_results)
+_sanitize_synthetic_display_name :: #force_inline proc "contextless" (name: string) -> string {
+	// Fast path: regular user/stdlib identifiers do not start with `__Mimir`.
+	if len(name) < 8 || name[0] != '_' || name[1] != '_' {
+		return name
+	}
+	if name == "__MimirGenericProps" {
+		return "Props"
+	}
+	if len(name) >= len("__MimirGenericHelper") && name[:len("__MimirGenericHelper")] == "__MimirGenericHelper" {
+		return "Helper"
+	}
+	if name == "__MimirSvelteSnippet" {
+		return "Snippet"
+	}
+	if name == "__MimirSvelteSnippetReturn" {
+		return "SnippetReturn"
+	}
+	if name == "__MimirSvelteHTMLAttrs" {
+		return "HTMLAttributes"
+	}
+	if name == "__MimirSvelteSVGAttrs" {
+		return "SVGAttributes"
+	}
+	if name == "__MimirAstroElement" {
+		return "AstroElement"
+	}
+	if len(name) > len("__MimirSvelte") && name[:len("__MimirSvelte")] == "__MimirSvelte" {
+		return name[len("__MimirSvelte"):]
+	}
+	return name
+}
+
+@(private = "file", require_results)
 _resolve_type_display_name :: proc "contextless" (p: ^_Printer, id: Type_Id) -> (string, bool) {
 	h := &p.store.headers[id]
 	if name, ok := _resolve_symbol_str(p, h.alias_symbol); ok {
-		return name, true
+		return _sanitize_synthetic_display_name(name), true
 	}
 	if h.kind == .Object && (h.object_flags & Object_Flags{.Reference, .Class, .Interface}) != {} {
-		return _resolve_object_name(p, id)
+		if name, ok := _resolve_object_name(p, id); ok {
+			return _sanitize_synthetic_display_name(name), true
+		}
 	}
 	return "", false
 }

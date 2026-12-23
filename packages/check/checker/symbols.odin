@@ -1071,25 +1071,40 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 	defer c.cur_this_type = save_this
 
 	// Populate own members from all declarations (supports interface merging & class+interface merging!).
+	// Class declarations run first in declaration order so concrete method implementations are
+	// never skipped as overload implementations; merged interface declarations run in reverse
+	// declaration order per TypeScript's interface merging rules (later interface declarations
+	// take overload precedence over earlier ones, while order within each block is preserved).
 	for ref in sym.declarations {
 		f := binder.get_file(c.pb, ref.file)
 		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		d, is_cls := f.nodes[ref.node].(^ast.Class_Node)
+		if !is_cls || d == nil {
 			continue
 		}
 		save_diags := c.diags
 		if _should_suppress_diags_for_file(c, ref.file) {
 			c.diags = nil
 		}
-		#partial switch d in f.nodes[ref.node] {
-		case ^ast.Ts_Interface_Declaration:
-			if d != nil && d.body != nil {
-				_populate_ts_signatures(c, ref.file, type_id, d.body.body)
-			}
-		case ^ast.Class_Node:
-			if d != nil {
-				_populate_class_instance_members(c, ref.file, type_id, d, sym.id)
-			}
+		_populate_class_instance_members(c, ref.file, type_id, d, sym.id)
+		c.diags = save_diags
+	}
+	#reverse for ref in sym.declarations {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
 		}
+		d, is_iface := f.nodes[ref.node].(^ast.Ts_Interface_Declaration)
+		if !is_iface || d == nil || d.body == nil {
+			continue
+		}
+		save_diags := c.diags
+		if _should_suppress_diags_for_file(c, ref.file) {
+			c.diags = nil
+		}
+		_populate_ts_signatures(c, ref.file, type_id, d.body.body)
 		c.diags = save_diags
 	}
 
@@ -2173,6 +2188,7 @@ _resolve_enum_member_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.
 
 @(private = "file")
 _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: ct.Type_Id) {
+	_register_symbol_display_name(c, sym.id)
 	next_num: f64 = 0
 	has_next_num := true
 	has_numeric_member := false
@@ -2201,12 +2217,15 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 				continue
 			}
 			m_sym := _node_symbol(c, ref.file, m.id)
+			if m_sym != binder.SYMBOL_ID_NONE {
+				_ = ct.store_register_symbol_name(&c.store, m_sym, m_atom)
+			}
 
 			member_t: ct.Type_Id
 			if m.initializer == nil {
 				if has_next_num {
 					base_lit, _ := ct.make_number_literal(&c.store, next_num)
-					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit)
+					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit, sym.id)
 					eval_nums[m_atom] = next_num
 					next_num += 1
 					has_numeric_member = true
@@ -2217,7 +2236,7 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 			} else {
 				if num_v, is_num := _eval_const_enum_num(c, m.initializer, &eval_nums); is_num {
 					base_lit, _ := ct.make_number_literal(&c.store, num_v)
-					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit)
+					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit, sym.id)
 					eval_nums[m_atom] = num_v
 					next_num = num_v + 1
 					has_next_num = true
@@ -2225,7 +2244,7 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 				} else if str_v, is_str := _eval_const_enum_str(m.initializer); is_str {
 					s_atom := intern_str(c, str_v)
 					base_lit, _ := ct.make_string_literal(&c.store, s_atom, str_v)
-					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit)
+					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit, sym.id)
 					has_next_num = false
 				} else {
 					// Computed enum initializer: check expression.
@@ -2249,6 +2268,19 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 				decl    = binder.Node_Ref{file = ref.file, node = m.id},
 				flags   = {.Readonly},
 			}, c.store.alloc)
+		}
+	}
+
+	// Stamp total member count onto every enum member literal so the type printer can collapse
+	// complete enum unions back to the enum's name (e.g. `Color`, `Color | undefined`).
+	if obj := ct.store_object(&c.store, obj_id); obj != nil && len(obj.props) > 0 {
+		total_members := u16(min(len(obj.props), int(max(u16))))
+		for p in obj.props {
+			if .Enum_Literal in ct.store_flags(&c.store, p.type_id) {
+				if lit := ct.store_literal(&c.store, p.type_id); lit != nil && lit.enum_parent == sym.id {
+					lit.enum_member_count = total_members
+				}
+			}
 		}
 	}
 

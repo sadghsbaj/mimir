@@ -934,3 +934,74 @@ test_no_implicit_this_delete_and_assertion_annotation :: proc(t: ^testing.T) {
 		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_PREDICATE_ASSIGN)
 	}
 }
+
+// =============================================================================
+// 15. Prod Finding 1: Merged Interface Overload Precedence & Promise.all Tuples
+// =============================================================================
+
+@(test)
+test_prod_finding_1_merged_interface_promise_all_tuple :: proc(t: ^testing.T) {
+	// Mirrors real TypeScript stdlib loading order: `lib.es2015.iterable.d.ts` declares the
+	// general `Iterable<T | PromiseLike<T>>` overload FIRST, and `lib.es2015.promise.d.ts`
+	// merges the tuple-preserving overload SECOND (higher precedence in TS interface merging!).
+	{
+		res := _inf_check(`
+			interface MergedPromiseCtor {
+				all<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>[]>;
+			}
+			interface MergedPromiseCtor {
+				all<T extends readonly unknown[] | []>(values: T): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }>;
+			}
+			declare const MergedPromise: MergedPromiseCtor;
+			declare function fetchNum(): Promise<number>;
+			declare function fetchStr(): Promise<string>;
+
+			async function testAll() {
+				const [n, s] = await Promise.all([Promise.resolve(10), Promise.resolve("ok")]);
+				const upper: string = s.toUpperCase();
+				const doubled: number = n * 2;
+
+				const [n2, s2] = await MergedPromise.all([Promise.resolve(10), Promise.resolve("ok")]);
+				const u2: string = s2.toUpperCase();
+				const d2: number = n2 * 2;
+
+				const [fn1, fs1] = await MergedPromise.all([fetchNum(), fetchStr()]);
+				const fn1Ok: number = fn1 + 1;
+				const fs1Ok: string = fs1.trim();
+
+				const [m1, m2] = await MergedPromise.all([10, Promise.resolve("ok")]);
+				const m1Ok: number = m1 * 3;
+				const m2Ok: string = m2.toLowerCase();
+
+				const [r1, r2] = await Promise.allSettled([Promise.resolve(10), Promise.resolve("ok")]);
+				const v1: number = r1.status === "fulfilled" ? r1.value : 0;
+				const v2: string = r2.status === "fulfilled" ? r2.value : "";
+
+				return { upper, doubled, u2, d2, fn1Ok, fs1Ok, m1Ok, m2Ok, v1, v2 };
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// Negative: tuple element mismatch on merged `PromiseConstructor.all` must still be caught!
+	{
+		res := _inf_check(`
+			interface MergedPromiseCtor {
+				all<T>(values: Iterable<T | PromiseLike<T>>): Promise<Awaited<T>[]>;
+			}
+			interface MergedPromiseCtor {
+				all<T extends readonly unknown[] | []>(values: T): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }>;
+			}
+			declare const MergedPromise: MergedPromiseCtor;
+
+			async function bad() {
+				const [n, s] = await MergedPromise.all([Promise.resolve(10), Promise.resolve("ok")]);
+				const badNum: number = s;
+				return n + badNum;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}

@@ -2845,3 +2845,203 @@ test_strict_flags_returns_fallthrough_verbatim_isolated_erasable :: proc(t: ^tes
 		testing.expect_value(t, _count_code(&res, diag.DIAG_T_NON_ERASABLE_SYNTAX), 3)
 	}
 }
+
+// =============================================================================
+// Prod Findings 2, 3, 4 Regression Tests
+// =============================================================================
+
+@(test)
+test_prod_finding_2_generic_type_param_spread :: proc(t: ^testing.T) {
+	// Positive: generic type parameters constrained to readonly arrays, arrays, tuples, and Iterables.
+	{
+		res := _check_single(`
+			export function concatTuples<T extends readonly unknown[], U extends readonly unknown[]>(
+				a: T,
+				b: U,
+			): [...T, ...U] {
+				return [...a, ...b];
+			}
+
+			export function concatTuplesNoCtx<T extends readonly unknown[], U extends readonly unknown[]>(
+				a: T,
+				b: U,
+			) {
+				return [...a, ...b];
+			}
+
+			export function cloneStrings<T extends string[]>(a: T): string[] {
+				return [...a];
+			}
+
+			export function collectIterable<T extends Iterable<number>>(a: T): number[] {
+				return [...a];
+			}
+
+			export function joinIterable<T extends Iterable<string>>(a: T): string {
+				let out = "";
+				for (const s of a) {
+					out += s.toUpperCase();
+				}
+				return out;
+			}
+
+			const merged = concatTuples([1, "a"] as const, [true] as const);
+			const x: 1 = merged[0];
+			const y: "a" = merged[1];
+			const z: true = merged[2];
+			void [x, y, z];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Negative: unconstrained generic type parameter MUST still emit DIAG_T_NOT_ITERABLE (E[T3159]).
+	{
+		res := _check_single(`
+			function bad<T>(a: T) {
+				return [...a];
+			}
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_NOT_ITERABLE)
+	}
+
+	// Negative: non-iterable constrained generic type parameter MUST still emit DIAG_T_NOT_ITERABLE.
+	{
+		res := _check_single(`
+			function badNum<T extends number>(a: T) {
+				return [...a];
+			}
+			void badNum;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_NOT_ITERABLE)
+	}
+}
+
+@(test)
+test_prod_finding_3_cfa_narrowed_equality_comparability :: proc(t: ^testing.T) {
+	// Positive: CFA-narrowed union `let` variables remain comparable against their declared union members.
+	{
+		res := _check_single(`
+			function demo(): string {
+				let x: string | null = "hello";
+				if (x !== null) {
+					return x.toUpperCase();
+				}
+				return "";
+			}
+
+			function demoReversed(): string {
+				let x: string | null = "hello";
+				if (null !== x) {
+					return x.toUpperCase();
+				}
+				return "";
+			}
+
+			function demoStatus(): number {
+				let status: "a" | "b" = "a";
+				if (status === "b") {
+					return 1;
+				}
+				switch (status) {
+					case "b":
+						return 2;
+					case "a":
+						return 0;
+				}
+			}
+
+			void [demo, demoReversed, demoStatus];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Negative 1: `const s: string = "a"; s === 123` MUST still fail E[T3141].
+	{
+		res := _check_single(`
+			const s: string = "a";
+			const b = s === 123;
+			void b;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+
+	// Negative 2: `let x: string = "hi"; x === null` MUST still fail E[T3141].
+	{
+		res := _check_single(`
+			let x: string = "hi";
+			const b = x === null;
+			void b;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+
+	// Negative 3: `let status: "a" | "b" = "a"; status === "c"` MUST still fail E[T3141].
+	{
+		res := _check_single(`
+			let status: "a" | "b" = "a";
+			const b = status === "c";
+			void b;
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_INVALID_OPERATOR)
+	}
+}
+
+@(test)
+test_prod_finding_4_string_enum_diagnostic_formatting :: proc(t: ^testing.T) {
+	// Positive: nominal enum members and nullable enum unions work cleanly.
+	{
+		res := _check_single(`
+			enum Color { Red = "red", Blue = "blue" }
+			const c1: Color = Color.Red;
+			const c2: Color | undefined = undefined;
+			const c3: Color | undefined = Color.Blue;
+			void [c1, c2, c3];
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// Negative: string-enum error diagnostics print `Color`, `Color | undefined`, and `Color.Red`
+	// instead of expanding confusing `"blue" | "red"` string literals!
+	{
+		res := _check_single(`
+			enum Color { Red = "red", Blue = "blue" }
+			const c1: Color = "red";
+			const c2: Color | undefined = "red";
+			const c3: Color.Red = "red";
+			const c4: Color.Red | undefined = "red";
+			void [c1, c2, c3, c4];
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 4)
+		saw_color, saw_color_undef, saw_member, saw_member_undef := false, false, false, false
+		for d in res.diags.items {
+			if d.code != diag.DIAG_T_TYPE_NOT_ASSIGNABLE {
+				continue
+			}
+			testing.expect_value(t, d.found, "\"red\"")
+			switch d.expected {
+			case "Color":
+				saw_color = true
+			case "Color | undefined":
+				saw_color_undef = true
+			case "Color.Red":
+				saw_member = true
+			case "Color.Red | undefined":
+				saw_member_undef = true
+			}
+		}
+		testing.expect(t, saw_color, "expected Color in enum mismatch diagnostic")
+		testing.expect(t, saw_color_undef, "expected Color | undefined in nullable enum mismatch diagnostic")
+		testing.expect(t, saw_member, "expected Color.Red in enum member mismatch diagnostic")
+		testing.expect(t, saw_member_undef, "expected Color.Red | undefined in partial enum union mismatch diagnostic")
+	}
+}

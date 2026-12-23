@@ -12,15 +12,18 @@ Literal_Kind :: enum u8 {
 }
 
 Literal_Data :: struct {
-	raw_text:    string,
-	num_val:     f64,
-	str_atom:    str.Atom,
-	fresh_type:  Type_Id,
-	regular_type: Type_Id,
-	enum_symbol: binder.Symbol_Id,
-	kind:        Literal_Kind,
-	bool_val:    bool,
+	raw_text:          string,
+	num_val:           f64,
+	str_atom:          str.Atom,
+	fresh_type:        Type_Id,
+	regular_type:      Type_Id,
+	enum_symbol:       binder.Symbol_Id,
+	enum_parent:       binder.Symbol_Id,
+	enum_member_count: u16,
+	kind:              Literal_Kind,
+	bool_val:          bool,
 }
+#assert(size_of(Literal_Data) == 48 && align_of(Literal_Data) == 8)
 
 Unique_Symbol_Data :: struct {
 	name:   str.Atom,
