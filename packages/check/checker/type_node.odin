@@ -401,6 +401,7 @@ _type_from_tuple_type :: proc(
 	}
 
 	has_names := false
+	seen_unbounded_rest := false
 	for raw_el, i in n.element_types {
 		elem_names[i] = str.ATOM_NONE
 		flags := ct.Tuple_Elem_Flags{.Required}
@@ -451,6 +452,33 @@ _type_from_tuple_type :: proc(
 			}
 		} else if ty, ty_ok := ast.ts_tuple_elem_as_type(raw_el); ty_ok {
 			et = get_type_from_type_node(c, file_id, ty)
+		}
+
+		// TS1262: a tuple type cannot contain more than one unbounded rest element
+		// (e.g. `[...string[], ...number[]]`), while bounded variadics (`[...T, ...U]`) remain valid.
+		is_unbounded_rest := .Rest in flags
+		if !is_unbounded_rest && (.Variadic in flags) {
+			if et == ct.TYPE_ANY {
+				is_unbounded_rest = true
+			} else if ct.store_kind(&c.store, et) == .Tuple {
+				if sub_tup := ct.store_tuple(&c.store, et); sub_tup != nil && (.Rest in sub_tup.combined_flags) {
+					is_unbounded_rest = true
+				}
+			}
+		}
+		if is_unbounded_rest {
+			if seen_unbounded_rest {
+				emit_diag(
+					c,
+					file_id,
+					ast.ts_tuple_elem_span(raw_el),
+					diag.DIAG_T_INVALID_TUPLE_ELEMENT,
+					"multiple_rest_tuple_elements",
+					"single rest element",
+					"rest element",
+				)
+			}
+			seen_unbounded_rest = true
 		}
 
 		elem_types[i] = et
@@ -708,6 +736,13 @@ _populate_ts_signatures :: proc(
 				decl        = binder.Node_Ref{file = file_id, node = s.id},
 				is_readonly = s.readonly,
 			})
+		}
+	}
+
+	// Validate explicit TS 4.7 `in` / `out` variance annotations once generic interface members are populated.
+	if c.diags != nil && (.Interface in ct.store_object_flags(&c.store, obj_id)) {
+		if obj := ct.store_object(&c.store, obj_id); obj != nil && len(obj.type_params) > 0 {
+			_check_explicit_variance_annotations(c, file_id, obj_id)
 		}
 	}
 }
@@ -1455,7 +1490,7 @@ _try_instantiate_alias_ref_with_mapper :: proc(
 	}
 	sym_id = binder.get_canonical_symbol(c.pb, sym_id)
 	sym := binder.get_symbol(c.pb, sym_id)
-	if sym == nil || (.Type_Alias not_in sym.flags) {
+	if sym == nil || (.Type_Alias not_in sym.flags) || _is_intrinsic_type_alias(c, sym) {
 		return ct.TYPE_NONE, false
 	}
 	// Only beta-reduce module/namespace/global type aliases that cannot capture outer local type params.
@@ -1752,6 +1787,9 @@ _tuple_elem_type_at_index :: proc(
 				if arr_el, _, ok := get_array_element_type(c, et); ok {
 					et = arr_el
 				}
+			}
+			if c.opts.no_unchecked_indexed_access && c.opts.strict_null_checks {
+				et, _ = ct.make_union2(&c.store, et, ct.TYPE_UNDEFINED)
 			}
 			return et, true, true
 		}
@@ -2134,12 +2172,35 @@ _resolve_type_param_list_buf :: proc(
 	for &tp, i in decl.params {
 		out[i] = _get_or_make_type_param_shell(c, file_id, &tp)
 	}
-	// Second pass: resolve constraints & defaults.
+	// Second pass: resolve constraints & defaults, tracking newly resolved defaults to validate once.
+	def_stack: [8]bool
+	just_resolved_def: []bool
+	def_heap := false
+	if len(decl.params) <= len(def_stack) {
+		just_resolved_def = def_stack[:len(decl.params)]
+	} else {
+		just_resolved_def, _ = make([]bool, len(decl.params), c.heap_alloc)
+		def_heap = true
+	}
+	defer if def_heap {
+		delete(just_resolved_def, c.heap_alloc)
+	}
+
 	for &tp, i in decl.params {
 		if out[i] == ct.TYPE_ERROR {
 			continue
 		}
-		_resolve_type_param_bounds(c, file_id, &tp, out[i])
+		just_resolved_def[i] = _resolve_type_param_bounds(c, file_id, &tp, out[i])
+	}
+
+	// Third pass: verify TS2344 (`default_type` must satisfy `constraint`) once all constraints are populated.
+	if c.diags != nil {
+		for &tp, i in decl.params {
+			if !just_resolved_def[i] || tp.constraint == nil || tp.default_type == nil || out[i] == ct.TYPE_ERROR {
+				continue
+			}
+			_check_type_param_default_constraint(c, file_id, &tp, out[i])
+		}
 	}
 	return out, on_heap
 }
@@ -2161,8 +2222,38 @@ _get_or_make_type_param :: proc(
 	tp: ^ast.Ts_Type_Parameter,
 ) -> ct.Type_Id {
 	id := _get_or_make_type_param_shell(c, file_id, tp)
-	_resolve_type_param_bounds(c, file_id, tp, id)
+	just_def := _resolve_type_param_bounds(c, file_id, tp, id)
+	if just_def && c.diags != nil && tp.constraint != nil && tp.default_type != nil {
+		_check_type_param_default_constraint(c, file_id, tp, id)
+	}
 	return id
+}
+
+@(private = "file")
+_check_type_param_default_constraint :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	tp: ^ast.Ts_Type_Parameter,
+	tp_id: ct.Type_Id,
+) {
+	data := ct.store_type_param(&c.store, tp_id)
+	if data == nil {
+		return
+	}
+	con := data.constraint
+	def := data.default_type
+	if con == ct.TYPE_NONE || def == ct.TYPE_NONE || con == ct.TYPE_ERROR || def == ct.TYPE_ERROR {
+		return
+	}
+	check_con := con
+	if could_contain_type_variables(c, con) {
+		if m, m_err := ct.make_simple_mapper(&c.store, tp_id, def); m_err == nil && m != ct.MAPPER_ID_NONE {
+			check_con = instantiate_type(c, con, m)
+		}
+	}
+	if !is_type_assignable_to(c, def, check_con) {
+		emit_assign_error(c, file_id, ast.ts_type_span(tp.default_type), diag.DIAG_T_TYPE_ARG_CONSTRAINT, def, check_con, "type_arg_constraint")
+	}
 }
 
 @(private = "file", require_results)
@@ -2195,10 +2286,10 @@ _resolve_type_param_bounds :: proc(
 	file_id: binder.File_Id,
 	tp: ^ast.Ts_Type_Parameter,
 	tp_id: ct.Type_Id,
-) {
+) -> bool {
 	data := ct.store_type_param(&c.store, tp_id)
 	if data == nil {
-		return
+		return false
 	}
 	if tp.constraint != nil && data.constraint == ct.TYPE_NONE {
 		con := get_type_from_type_node(c, file_id, tp.constraint)
@@ -2206,12 +2297,15 @@ _resolve_type_param_bounds :: proc(
 			d.constraint = con
 		}
 	}
+	just_resolved_default := false
 	if tp.default_type != nil && ct.store_type_param(&c.store, tp_id).default_type == ct.TYPE_NONE {
 		def := get_type_from_type_node(c, file_id, tp.default_type)
 		if d := ct.store_type_param(&c.store, tp_id); d != nil {
 			d.default_type = def
+			just_resolved_default = true
 		}
 	}
+	return just_resolved_default
 }
 
 @(require_results)
@@ -2803,14 +2897,15 @@ _instantiate_type_body :: proc(
 		}
 
 		// Detect homomorphic source BEFORE expanding `keyof S` constraint!
+		// Covers direct `keyof S`, `Pick<T, K>` (`K extends keyof T`), and `Omit<T, K>` (`Exclude<keyof T, K>`).
 		homomorphic_src := ct.TYPE_NONE
 		direct_keyof := false
 		if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
 			homomorphic_src = instantiate_type(c, idx_t.target, combined_mapper)
 			direct_keyof = true
-		} else if ct.store_kind(&c.store, data.constraint_type) == .Type_Parameter {
-			if tp_con := get_type_param_constraint(c, data.constraint_type); tp_con != ct.TYPE_NONE {
-				if con_idx_t := ct.store_index_type(&c.store, tp_con); con_idx_t != nil {
+		} else if (ct.store_flags(&c.store, data.constraint_type) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+			if base_con := get_base_constraint_type(c, data.constraint_type); base_con != ct.TYPE_NONE {
+				if con_idx_t := ct.store_index_type(&c.store, base_con); con_idx_t != nil {
 					homomorphic_src = instantiate_type(c, con_idx_t.target, combined_mapper)
 				}
 			}
@@ -3526,6 +3621,7 @@ _populate_deferred_tuple_from_ast :: proc(
 	}
 
 	has_names := false
+	seen_unbounded_rest := false
 	for raw_el, i in n.element_types {
 		elem_names[i] = str.ATOM_NONE
 		flags := ct.Tuple_Elem_Flags{.Required}
@@ -3576,6 +3672,33 @@ _populate_deferred_tuple_from_ast :: proc(
 			}
 		} else if ty, ty_ok := ast.ts_tuple_elem_as_type(raw_el); ty_ok {
 			et = get_type_from_type_node(c, file_id, ty)
+		}
+
+		// TS1262: a tuple type cannot contain more than one unbounded rest element
+		// (e.g. `[...string[], ...number[]]`), while bounded variadics (`[...T, ...U]`) remain valid.
+		is_unbounded_rest := .Rest in flags
+		if !is_unbounded_rest && (.Variadic in flags) {
+			if et == ct.TYPE_ANY {
+				is_unbounded_rest = true
+			} else if ct.store_kind(&c.store, et) == .Tuple {
+				if sub_tup := ct.store_tuple(&c.store, et); sub_tup != nil && (.Rest in sub_tup.combined_flags) {
+					is_unbounded_rest = true
+				}
+			}
+		}
+		if is_unbounded_rest {
+			if seen_unbounded_rest {
+				emit_diag(
+					c,
+					file_id,
+					ast.ts_tuple_elem_span(raw_el),
+					diag.DIAG_T_INVALID_TUPLE_ELEMENT,
+					"multiple_rest_tuple_elements",
+					"single rest element",
+					"rest element",
+				)
+			}
+			seen_unbounded_rest = true
 		}
 
 		elem_types[i] = et
