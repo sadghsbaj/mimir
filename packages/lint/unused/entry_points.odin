@@ -294,15 +294,27 @@ _match_export_wildcard_path :: proc "contextless" (prefix, suffix, rel: string) 
 	return false
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_config_entry :: proc "contextless" (pkg_rel: string) -> bool {
-	// Root-level `*.config.{js,mjs,cjs,ts,mts,cts}` (no `/` in pkg_rel).
+	if len(pkg_rel) == 0 {
+		return false
+	}
+	// Root-level config files only (no `/` in pkg_rel).
 	for i in 0 ..< len(pkg_rel) {
 		if pkg_rel[i] == '/' {
 			return false
 		}
 	}
-	return workspace.glob_match("*.config.{js,mjs,cjs,ts,mts,cts}", pkg_rel)
+	// Never treat TypeScript declaration files (`*.config.d.ts`) as runnable config entries.
+	if workspace.classify_path(pkg_rel) == .D_TS {
+		return false
+	}
+	if pkg_rel[0] == '.' {
+		// Dotfile RC configs such as `.eslintrc.cjs`, `.prettierrc.js`, `.postcssrc.cjs`, `.babelrc.js`.
+		return len(pkg_rel) > 6 && pkg_rel[1] != '.' && workspace.glob_match(".*rc.{js,mjs,cjs,ts,mts,cts}", pkg_rel)
+	}
+	return workspace.glob_match("*.config.{js,mjs,cjs,ts,mts,cts}", pkg_rel) ||
+		workspace.glob_match("*.config.*.{js,mjs,cjs,ts,mts,cts}", pkg_rel)
 }
 
 @(private = "file", require_results)

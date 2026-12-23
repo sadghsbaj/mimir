@@ -8964,3 +8964,71 @@ plugins = []
 		testing.expectf(t, strings.contains(c.stdout, "src/dead.ts") && strings.contains(c.stdout, "X17001"), "expected X17001 on src/dead.ts, got:\n%s", c.stdout)
 	}
 }
+
+@(test)
+test_cli_lint_unused_root_config_consumers_with_workspace_include :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-unused-root-cfg-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	_write_file(t, tmp_root, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", ".mimir/**"]
+respect_gitignore = false
+threads = 1
+
+[lint]
+type_aware = false
+typos = false
+unused = true
+warnings_as_errors = false
+entry_points = []
+ignore_words = []
+plugins = []
+`, alloc)
+
+	_write_file(t, tmp_root, {"package.json"}, `{
+  "name": "cli-unused-root-config-test",
+  "private": true,
+  "main": "src/index.ts",
+  "devDependencies": {
+    "vite": "^6.0.0",
+    "@sveltejs/vite-plugin-svelte": "^5.0.0",
+    "truly-unused-dev-dep": "^1.0.0"
+  }
+}
+`, alloc)
+
+	_write_file(t, tmp_root, {"vite.config.ts"}, `import { defineConfig } from "vite";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
+import { banner } from "./src/vite-helper";
+
+export default defineConfig({
+  define: { __BANNER__: JSON.stringify(banner) },
+  plugins: [svelte()],
+});
+`, alloc)
+
+	_write_file(t, tmp_root, {"src", "index.ts"}, "console.log('ready');\n", alloc)
+	_write_file(t, tmp_root, {"src", "vite-helper.ts"}, "export const banner = 'mimir';\n", alloc)
+	_write_file(t, tmp_root, {"src", "orphan.ts"}, "export const orphan = 42;\n", alloc)
+
+	// Nested sibling astro/ directory (must never be flagged by unused/files or scanned at depth 2).
+	_write_file(t, tmp_root, {"astro", "astro.config.mjs"}, "export default {};\n", alloc)
+	_write_file(t, tmp_root, {"astro", "src", "index.ts"}, "export const astroUnused = 1;\n", alloc)
+
+	c := _run_capture({"lint", "--only", "unused"}, tmp_root, alloc)
+	defer _capture_destroy(&c)
+
+	testing.expectf(t, !strings.contains(c.stdout, "@sveltejs/vite-plugin-svelte"), "expected 0 unused/dependencies FP on @sveltejs/vite-plugin-svelte, got:\n%s", c.stdout)
+	testing.expectf(t, !strings.contains(c.stdout, `"vite"`) && !strings.contains(c.stdout, "'vite'"), "expected 0 unused/dependencies FP on vite, got:\n%s", c.stdout)
+	testing.expectf(t, !strings.contains(c.stdout, "vite.config.ts"), "expected 0 unused/files FP on vite.config.ts, got:\n%s", c.stdout)
+	testing.expectf(t, !strings.contains(c.stdout, "vite-helper.ts"), "expected 0 unused/files FP on src/vite-helper.ts imported by vite.config.ts, got:\n%s", c.stdout)
+	testing.expectf(t, !strings.contains(c.stdout, "astro/"), "expected 0 unused warnings on astro/**, got:\n%s", c.stdout)
+	testing.expectf(t, strings.contains(c.stdout, "truly-unused-dev-dep") && strings.contains(c.stdout, "X17004"), "expected X17004 on truly-unused-dev-dep, got:\n%s", c.stdout)
+	testing.expectf(t, strings.contains(c.stdout, "src/orphan.ts") && strings.contains(c.stdout, "X17001"), "expected X17001 on src/orphan.ts, got:\n%s", c.stdout)
+}

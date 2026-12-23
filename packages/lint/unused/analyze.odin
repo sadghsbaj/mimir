@@ -1080,6 +1080,7 @@ _collect_project_files :: proc(
 	defer workspace.walk_result_destroy(&walk_res)
 
 	nested_mimir_cache := make(map[string]bool, 32, scratch_alloc)
+	seen_abs := make(map[string]struct{}, len(walk_res.entries) + 16, scratch_alloc)
 
 	for ent in walk_res.entries {
 		// Skip files inside nested standalone sub-projects that have their own `mimir.toml`.
@@ -1094,6 +1095,7 @@ _collect_project_files :: proc(
 			owned_abs, aerr := arena.alloc_string(out_arena, ent.abs_path)
 			owned_rel, rerr := arena.alloc_string(out_arena, ent.rel_path)
 			if aerr == nil && rerr == nil {
+				seen_abs[owned_abs] = {}
 				_, _ = append(&srcs, File_Module_Info{
 					abs_path            = owned_abs,
 					rel_path            = owned_rel,
@@ -1101,10 +1103,123 @@ _collect_project_files :: proc(
 					is_declaration_only = ent.kind == .D_TS,
 				})
 			}
+		} else if abs_key, kerr := arena.alloc_string(scratch, ent.abs_path); kerr == nil {
+			seen_abs[abs_key] = {}
+		}
+	}
+
+	// When `[workspace].include` narrows discovery (e.g. `["src/**"]`), still discover top-level
+	// root config files (depth 1 ONLY — never recursing into nested sub-projects like `astro/`)
+	// so their imports mark devDependencies and local helpers as used while being treated as entries.
+	if len(includes) > 0 {
+		if _collect_root_config_files(
+			out_arena,
+			scratch,
+			root_dir,
+			ignores[:],
+			opts.respect_gitignore,
+			&seen_abs,
+			&rels,
+			&srcs,
+		) && len(srcs) > 1 {
+			slice.sort_by(srcs[:], proc(a, b: File_Module_Info) -> bool {
+				return a.abs_path < b.abs_path
+			})
 		}
 	}
 
 	return rels[:], srcs[:]
+}
+
+// Discover top-level root config files directly inside `root_dir` (depth 1 only, non-recursive)
+// when `[workspace].include` excludes the project root. Respects explicit `ignores` and root `.gitignore`.
+@(private = "file")
+_collect_root_config_files :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	root_dir: string,
+	ignores: []string,
+	respect_gitignore: bool,
+	seen_abs: ^map[string]struct{},
+	rels: ^[dynamic]string,
+	srcs: ^[dynamic]File_Module_Info,
+) -> bool {
+	scratch_alloc := arena.allocator(scratch)
+	entries, rd_err := os.read_all_directory_by_path(root_dir, scratch_alloc)
+	if rd_err != nil || len(entries) == 0 {
+		return false
+	}
+
+	ign_set, ign_ok := workspace.glob_set_init(ignores, scratch_alloc)
+	defer if ign_ok {
+		workspace.glob_set_destroy(&ign_set)
+	}
+
+	gi: workspace.Gitignore_Matcher
+	has_gi := false
+	if respect_gitignore {
+		if gi_path, gi_err := arena.alloc_concat(scratch, root_dir, "/.gitignore"); gi_err == nil {
+			if gi_bytes, rerr := os.read_entire_file(gi_path, scratch_alloc); rerr == nil && len(gi_bytes) > 0 {
+				if m, mok := workspace.gitignore_matcher_init(scratch_alloc); mok {
+					if workspace.gitignore_push_level(&m, "", string(gi_bytes)) {
+						gi = m
+						has_gi = true
+					} else {
+						workspace.gitignore_matcher_destroy(&m)
+					}
+				}
+			}
+		}
+	}
+	defer if has_gi {
+		workspace.gitignore_matcher_destroy(&gi)
+	}
+
+	added := false
+	for ent in entries {
+		if ent.type == .Directory {
+			continue
+		}
+		name := ent.name
+		if len(name) == 0 || !_is_config_entry(name) {
+			continue
+		}
+		kind := workspace.classify_path(name)
+		if !_is_analyzable_source_kind(kind) {
+			continue
+		}
+		if ign_ok && workspace.glob_set_matches(&ign_set, name, false) {
+			continue
+		}
+		if has_gi && workspace.gitignore_is_ignored_direct(&gi, name, false) {
+			continue
+		}
+		abs_p := resolver.join_path(scratch, root_dir, name)
+		if abs_p in seen_abs^ {
+			continue
+		}
+		if ent.type != .Regular && !os.is_file(abs_p) {
+			continue
+		}
+		owned_abs, aerr := arena.alloc_string(out_arena, abs_p)
+		owned_rel, rerr := arena.alloc_string(out_arena, name)
+		if aerr != nil || rerr != nil {
+			continue
+		}
+		seen_abs^[owned_abs] = {}
+		if owned_rel_s, rserr := arena.alloc_string(scratch, name); rserr == nil {
+			_, _ = append(rels, owned_rel_s)
+		}
+		_, _ = append(srcs, File_Module_Info{
+			abs_path            = owned_abs,
+			rel_path            = owned_rel,
+			kind                = kind,
+			is_declaration_only = kind == .D_TS,
+		})
+		added = true
+	}
+
+	return added
 }
 
 @(private = "package", require_results)

@@ -1669,3 +1669,144 @@ include = ["src/**"]
 		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/dead.ts"))
 	}
 }
+
+@(test)
+test_unused_include_scans_root_config_dependency_consumers :: proc(t: ^testing.T) {
+	// 1. `[workspace].include = ["src/**"]` + root `vite.config.ts` / `postcss.config.cjs` / `.eslintrc.cjs`
+	//    importing devDependencies and local helpers + sibling `astro/` sub-project:
+	//    - 0 `unused/dependencies` FPs on deps imported by root config files (`@sveltejs/vite-plugin-svelte`, `vite`, `@tailwindcss/vite`, `autoprefixer`, `eslint-plugin-svelte`),
+	//    - 0 `unused/files` FPs on root config files, imported `src/vite-helper.ts`, or `astro/**`,
+	//    - 0 `unused/unresolved-imports` FPs when root config imports `./scripts/config-util`,
+	//    - Nested `astro/astro.config.mjs` is NOT scanned (depth-1 only!), so `astro-only-plugin` is NOT marked used in root `package.json`,
+	//    - Truly unused `unused-dev-dep` (X17004) and `src/orphan.ts` (X17001) ARE still caught!
+	{
+		dir := _make_temp_project(t, "unused_include_root_config_consumers")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "package.json", `{
+			"name": "svelte-vite-app",
+			"private": true,
+			"main": "src/index.ts",
+			"devDependencies": {
+				"vite": "^6.0.0",
+				"@sveltejs/vite-plugin-svelte": "^5.0.0",
+				"@tailwindcss/vite": "^4.0.0",
+				"autoprefixer": "^10.4.0",
+				"eslint-plugin-svelte": "^3.0.0",
+				"astro-only-plugin": "^1.0.0",
+				"unused-dev-dep": "^1.0.0"
+			}
+		}`)
+		_write_project_file(t, dir, "vite.config.ts", `
+import { defineConfig } from "vite";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
+import tailwindcss from "@tailwindcss/vite";
+import { getBuildTitle } from "./src/vite-helper";
+import { extraFlag } from "./scripts/config-util";
+
+export default defineConfig({
+	define: { __TITLE__: JSON.stringify(getBuildTitle()), __FLAG__: extraFlag },
+	plugins: [svelte(), tailwindcss()],
+});
+`)
+		_write_project_file(t, dir, "postcss.config.cjs", `
+const autoprefixer = require("autoprefixer");
+module.exports = { plugins: [autoprefixer()] };
+`)
+		_write_project_file(t, dir, ".eslintrc.cjs", `
+const sveltePlugin = require("eslint-plugin-svelte");
+module.exports = { plugins: [sveltePlugin] };
+`)
+		_write_project_file(t, dir, "scripts/config-util.ts", `export const extraFlag = true;`)
+		_write_project_file(t, dir, "src/index.ts", `import { ok } from "./used"; console.log(ok);`)
+		_write_project_file(t, dir, "src/used.ts", `export const ok = 1;`)
+		_write_project_file(t, dir, "src/vite-helper.ts", `export function getBuildTitle() { return "demo"; }`)
+		_write_project_file(t, dir, "src/orphan.ts", `export const dead = 99;`)
+
+		// Nested sibling `astro/` directory (must NEVER be scanned or reported by root).
+		_write_project_file(t, dir, "astro/astro.config.mjs", `
+import astroPlugin from "astro-only-plugin";
+export default { integrations: [astroPlugin()] };
+`)
+		_write_project_file(t, dir, "astro/src/index.ts", `export const astroDead = 1;`)
+
+		// Test via both `opts.include` AND `INCLUDE_GLOB_PREFIX` forwarding (CLI path).
+		for mode in 0 ..< 2 {
+			inc := [1]string{"src/**"}
+			ign := [1]string{INCLUDE_GLOB_PREFIX + "src/**"}
+			opts := Unused_Options{root_dir = dir}
+			if mode == 0 {
+				opts.include = inc[:]
+			} else {
+				opts.ignore = ign[:]
+			}
+
+			res := analyze_unused(opts)
+			defer unused_result_destroy(&res)
+
+			testing.expect(t, !res.oom_hit)
+			// Root config files + imported src/vite-helper.ts + astro/** must NOT trigger unused/files.
+			testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_FILES), 1)
+			testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/orphan.ts"))
+			// Imports in root config files mark devDependencies as USED.
+			testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@sveltejs/vite-plugin-svelte"))
+			testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "vite"))
+			testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@tailwindcss/vite"))
+			testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "autoprefixer"))
+			testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "eslint-plugin-svelte"))
+			// Truly unused dep AND dep only referenced inside nested astro/astro.config.mjs ARE caught.
+			testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "unused-dev-dep", "package.json"))
+			testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "astro-only-plugin", "package.json"))
+			testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES), 2)
+			// Zero unused/exports on vite.config.ts or src/vite-helper.ts, zero unresolved-imports on ./scripts/config-util.
+			testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS), 0)
+			testing.expect_value(t, _count_diag_code(&res, lint_core.DIAG_X_LINT_UNUSED_UNRESOLVED_IMPORTS), 0)
+			for d in res.diagnostics {
+				testing.expectf(t, !strings.contains(d.file_path, "/astro/"), "unexpected diagnostic in astro/: %s (%s)", d.file_path, d.diag.found)
+			}
+		}
+	}
+
+	// 2. Explicit `opts.entry_points` + `[workspace].include = ["src/**"]` still treats root `vite.config.ts`
+	//    as an entry point and dependency consumer; explicit `opts.ignore = ["vite.config.ts"]` skips it.
+	{
+		dir := _make_temp_project(t, "unused_include_root_config_ignore_and_entries")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "package.json", `{
+			"name": "root-config-ignore-test",
+			"private": true,
+			"devDependencies": {
+				"@sveltejs/vite-plugin-svelte": "^5.0.0"
+			}
+		}`)
+		_write_project_file(t, dir, "vite.config.ts", `
+import { svelte } from "@sveltejs/vite-plugin-svelte";
+export default { plugins: [svelte()] };
+`)
+		_write_project_file(t, dir, "src/app.ts", `console.log("app");`)
+
+		inc := [1]string{"src/**"}
+		entries := [1]string{"src/app.ts"}
+		res1 := analyze_unused(Unused_Options{
+			root_dir     = dir,
+			include      = inc[:],
+			entry_points = entries[:],
+		})
+		defer unused_result_destroy(&res1)
+		testing.expect(t, !res1.oom_hit)
+		testing.expect_value(t, _count_diag_code(&res1, lint_core.DIAG_X_LINT_UNUSED_FILES), 0)
+		testing.expect_value(t, _count_diag_code(&res1, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES), 0)
+
+		ign := [1]string{"vite.config.ts"}
+		res2 := analyze_unused(Unused_Options{
+			root_dir     = dir,
+			include      = inc[:],
+			ignore       = ign[:],
+			entry_points = entries[:],
+		})
+		defer unused_result_destroy(&res2)
+		testing.expect(t, !res2.oom_hit)
+		testing.expect(t, _has_diag(&res2, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@sveltejs/vite-plugin-svelte"))
+	}
+}
