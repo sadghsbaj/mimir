@@ -899,6 +899,7 @@ parse_compiler_options :: proc(
 	read_opt_bool(ctx, sid, obj, "resolveJsonModule", &out.resolve_json_module, &out.present, .Resolve_Json_Module)
 	read_opt_bool(ctx, sid, obj, "allowImportingTsExtensions", &out.allow_importing_ts_extensions, &out.present, .Allow_Importing_Ts_Extensions)
 	read_opt_bool(ctx, sid, obj, "allowJs", &out.allow_js, &out.present, .Allow_Js)
+	read_opt_bool(ctx, sid, obj, "checkJs", &out.check_js, &out.present, .Check_Js)
 
 	// Enum options
 	if m, has := json.object_get(obj, "target"); has {

@@ -578,7 +578,218 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 		}
 	}
 
+	// Pass 5: Materialize `export * from "..."` inside ambient `declare module "..."` blocks
+	// directly into each owner module symbol's exports table (pay-for-what-you-use: skipped when absent).
+	if err := _expand_ambient_star_exports(pb); err != nil {
+		return err
+	}
+
 	pb.linked = true
+	return nil
+}
+
+@(private = "file")
+_Ambient_Star_Ref :: struct {
+	file_id:   File_Id,
+	owner_sym: Symbol_Id,
+	specifier: string,
+}
+
+@(private = "file")
+_Star_Expand_State :: struct {
+	visited_files: [dynamic; 64]File_Id,
+	visited_syms:  [dynamic; 64]Symbol_Id,
+	depth:         int,
+	steps:         int,
+	export_eq:     str.Atom,
+	has_export_eq: bool,
+}
+
+@(private = "file", require_results)
+_expand_ambient_star_exports :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
+	// Fast path: zero work & zero allocations when no ambient `export *` exists.
+	count := 0
+	for i in 0 ..< len(pb.files) {
+		for se in pb.files[i].star_exports {
+			if se.owner_sym != SYMBOL_ID_NONE && len(se.specifier) > 0 {
+				count += 1
+			}
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+
+	refs, r_err := make([dynamic]_Ambient_Star_Ref, 0, count, pb.heap_alloc)
+	if r_err != nil {
+		return r_err
+	}
+	defer delete(refs)
+
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		for se in f.star_exports {
+			if se.owner_sym != SYMBOL_ID_NONE && len(se.specifier) > 0 {
+				canon_owner := get_canonical_symbol(pb, se.owner_sym)
+				if canon_owner != SYMBOL_ID_NONE {
+					_, _ = append(&refs, _Ambient_Star_Ref{
+						file_id   = f.file_id,
+						owner_sym = canon_owner,
+						specifier = se.specifier,
+					})
+				}
+			}
+		}
+	}
+
+	eq_atom, has_eq := str.interner_lookup(&pb.interner, "export=")
+
+	for ref in refs {
+		owner_sym := get_symbol(pb, ref.owner_sym)
+		if owner_sym == nil {
+			continue
+		}
+		if owner_sym.exports == SYMBOL_TABLE_ID_NONE {
+			tbl, t_err := symbol_table_pool_alloc(&pb.tables)
+			if t_err != nil {
+				return t_err
+			}
+			pb.symbols[ref.owner_sym].exports = tbl
+		}
+		owner_exports := pb.symbols[ref.owner_sym].exports
+
+		state := _Star_Expand_State{
+			export_eq     = eq_atom,
+			has_export_eq = has_eq,
+		}
+		append(&state.visited_syms, ref.owner_sym)
+		if err := _materialize_ambient_star_target(pb, owner_exports, ref.file_id, ref.specifier, refs[:], &state); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+@(private = "file", require_results)
+_copy_star_exports_table :: proc(
+	pb: ^Program_Binder,
+	dst_table: Symbol_Table_Id,
+	src_table: Symbol_Table_Id,
+	state: ^_Star_Expand_State,
+) -> mem.Allocator_Error {
+	if dst_table == SYMBOL_TABLE_ID_NONE || src_table == SYMBOL_TABLE_ID_NONE || dst_table == src_table {
+		return nil
+	}
+	src_len := len(symbol_table_pool_entries(&pb.tables, src_table))
+	for idx in 0 ..< src_len {
+		// Re-fetch entry on each iteration in case `pb.tables` grows during insertion.
+		entry := symbol_table_pool_entries(&pb.tables, src_table)[idx]
+		// ES modules spec: `export *` never re-exports `default` or CJS `export=`.
+		if entry.key == str.ATOM_DEFAULT {
+			continue
+		}
+		if state.has_export_eq && entry.key == state.export_eq {
+			continue
+		}
+		// Never overwrite explicit exports (or earlier materialized exports) on the owner module.
+		if _, exists := symbol_table_pool_get(&pb.tables, dst_table, entry.key); exists {
+			continue
+		}
+		src_sym_id := get_canonical_symbol(pb, entry.sym)
+		if src_sym_id == SYMBOL_ID_NONE {
+			continue
+		}
+		if err := symbol_table_pool_set(&pb.tables, dst_table, entry.key, src_sym_id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_materialize_ambient_star_target :: proc(
+	pb: ^Program_Binder,
+	dst_table: Symbol_Table_Id,
+	from_file: File_Id,
+	specifier: string,
+	all_ambient_refs: []_Ambient_Star_Ref,
+	state: ^_Star_Expand_State,
+) -> mem.Allocator_Error {
+	if state.depth >= MAX_LINK_RESOLVE_DEPTH || state.steps >= MAX_LINK_RESOLVE_STEPS {
+		return nil
+	}
+	state.depth += 1
+	defer state.depth -= 1
+	state.steps += 1
+
+	// 1. Prefer resolved physical target file when it is an external module.
+	if target_file_id, has_edge := program_binder_get_module_edge(pb, from_file, specifier); has_edge {
+		tf := get_file(pb, target_file_id)
+		if tf != nil && tf.module_symbol != SYMBOL_ID_NONE {
+			for v in state.visited_files {
+				if v == target_file_id {
+					return nil
+				}
+			}
+			if len(state.visited_files) >= cap(state.visited_files) {
+				return nil
+			}
+			append(&state.visited_files, target_file_id)
+			defer _ = pop(&state.visited_files)
+
+			mod_sym := get_symbol(pb, get_canonical_symbol(pb, tf.module_symbol))
+			if mod_sym != nil && mod_sym.exports != SYMBOL_TABLE_ID_NONE {
+				if err := _copy_star_exports_table(pb, dst_table, mod_sym.exports, state); err != nil {
+					return err
+				}
+			}
+
+			// Recursively materialize any file-level `export *` on the target physical module.
+			for sub_se in tf.star_exports {
+				if sub_se.owner_sym != SYMBOL_ID_NONE || len(sub_se.specifier) == 0 {
+					continue
+				}
+				if err := _materialize_ambient_star_target(pb, dst_table, target_file_id, sub_se.specifier, all_ambient_refs, state); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+
+	// 2. Fallback to ambient module target (`declare module "specifier" { ... }`).
+	amb_id := get_ambient_module(pb, specifier)
+	if amb_id == SYMBOL_ID_NONE {
+		return nil
+	}
+	for v in state.visited_syms {
+		if v == amb_id {
+			return nil
+		}
+	}
+	if len(state.visited_syms) >= cap(state.visited_syms) {
+		return nil
+	}
+	append(&state.visited_syms, amb_id)
+	defer _ = pop(&state.visited_syms)
+
+	amb_sym := get_symbol(pb, amb_id)
+	if amb_sym != nil && amb_sym.exports != SYMBOL_TABLE_ID_NONE {
+		if err := _copy_star_exports_table(pb, dst_table, amb_sym.exports, state); err != nil {
+			return err
+		}
+	}
+
+	// Recursively follow any transitive `export *` declared inside the target ambient module.
+	for sub_ref in all_ambient_refs {
+		if sub_ref.owner_sym != amb_id {
+			continue
+		}
+		if err := _materialize_ambient_star_target(pb, dst_table, sub_ref.file_id, sub_ref.specifier, all_ambient_refs, state); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1009,6 +1220,9 @@ _resolve_module_export_rec :: proc(
 	found_raw := SYMBOL_ID_NONE
 	found_resolved := SYMBOL_ID_NONE
 	for se in f.star_exports {
+		if se.owner_sym != SYMBOL_ID_NONE {
+			continue
+		}
 		candidate := SYMBOL_ID_NONE
 		if target_file_id, has_edge := program_binder_get_module_edge(pb, module_file_id, se.specifier); has_edge {
 			sub_sym, sub_amb := _resolve_module_export_rec(pb, target_file_id, export_name, state, false)

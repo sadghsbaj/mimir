@@ -1481,6 +1481,143 @@ test_cyclic_import_equals_and_export_star_no_stack_overflow :: proc(t: ^testing.
 	testing.expect(t, !leaf_amb && diam_target == leaf_sym, "diamond resolves to exact leaf symbol")
 }
 
+@(test)
+test_ambient_declare_module_export_star_materialization :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect(t, arena.init(&pa) == nil, "parse arena")
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect(t, diag.bag_init(&bag, {}, context.allocator) == nil, "bag init")
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect(t, program_binder_init(&pb, &bag, context.allocator) == nil, "pb init")
+	defer program_binder_destroy(&pb)
+
+	// Physical target modules (including nested file-level `export *` and `export default`).
+	f_leaf := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "leaf.d.ts", `
+		export function sequence(...handlers: unknown[]): unknown;
+		export default function hiddenLeafDefault(): void;
+	`, source.descriptor_dts(.Module))
+	f_virtual := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "virtual.d.ts", `
+		export function defineMiddleware(fn: unknown): unknown;
+		export interface MiddlewareContext { url: string; }
+		export * from "./leaf";
+		export default function hiddenVirtualDefault(): void;
+	`, source.descriptor_dts(.Module))
+	f_impl := parse_and_add(t, &pb, &pa, sp.Source_Id(3), "impl.d.ts", `
+		export const implValue: number;
+		export const overridden: string;
+	`, source.descriptor_dts(.Module))
+
+	// Ambient script declaring ambient->ambient (including reverse declaration order transitive chain),
+	// ambient->physical (`facade-pkg` -> `./impl`, `astro:middleware` -> `./virtual`), explicit override
+	// precedence, and mutual/self cycle guards.
+	f_amb := parse_and_add(t, &pb, &pa, sp.Source_Id(4), "ambient.d.ts", `
+		declare module "chain-top" {
+			export * from "chain-mid";
+		}
+		declare module "chain-mid" {
+			export * from "core-pkg";
+		}
+		declare module "core-pkg" {
+			export interface CoreWidget { id: string; }
+			export function makeWidget(id: string): CoreWidget;
+			export default function coreDefault(): void;
+		}
+		declare module "facade-pkg" {
+			export const overridden: boolean;
+			export * from "./impl";
+		}
+		declare module "astro:middleware" {
+			export * from "./virtual";
+		}
+		declare module "cyc-a" {
+			export const fromA: number;
+			export * from "cyc-b";
+			export * from "cyc-a";
+		}
+		declare module "cyc-b" {
+			export const fromB: string;
+			export * from "cyc-a";
+		}
+	`, source.descriptor_dts(.Script))
+
+	// External module `.d.ts` containing a `declare module` star-export: ambient star-exports MUST NOT
+	// leak into the containing file's own module exports.
+	f_ext := parse_and_add(t, &pb, &pa, sp.Source_Id(5), "ext_holder.d.ts", `
+		export const ownExport: number;
+		declare module "ext-facade" {
+			export * from "core-pkg";
+		}
+	`, source.descriptor_dts(.Module))
+
+	testing.expect(t, program_binder_set_module_edge(&pb, f_virtual.id, "./leaf", f_leaf.id) == nil, "edge virtual->leaf")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_amb.id, "./virtual", f_virtual.id) == nil, "edge amb->virtual")
+	testing.expect(t, program_binder_set_module_edge(&pb, f_amb.id, "./impl", f_impl.id) == nil, "edge amb->impl")
+	testing.expect(t, program_binder_link(&pb) == nil, "link")
+	testing.expect_value(t, bag.error_count, u32(0))
+
+	// 1. Transitive ambient->ambient (`chain-top` -> `chain-mid` -> `core-pkg`), excluding `default`.
+	chain_top := get_ambient_module(&pb, "chain-top")
+	testing.expect(t, chain_top != SYMBOL_ID_NONE, "chain-top ambient module registered")
+	ct_sym := get_symbol(&pb, chain_top)
+	testing.expect(t, ct_sym != nil && ct_sym.exports != SYMBOL_TABLE_ID_NONE)
+	mw_atom, has_mw := str.interner_lookup(&pb.interner, "makeWidget")
+	cw_atom, has_cw := str.interner_lookup(&pb.interner, "CoreWidget")
+	testing.expect(t, has_mw && has_cw)
+	_, got_mw := symbol_table_pool_get(&pb.tables, ct_sym.exports, mw_atom)
+	_, got_cw := symbol_table_pool_get(&pb.tables, ct_sym.exports, cw_atom)
+	_, got_def := symbol_table_pool_get(&pb.tables, ct_sym.exports, str.ATOM_DEFAULT)
+	testing.expect(t, got_mw, "chain-top materializes makeWidget")
+	testing.expect(t, got_cw, "chain-top materializes CoreWidget")
+	testing.expect(t, !got_def, "export * must not materialize default export")
+
+	// 2. Ambient->physical (`facade-pkg` -> `./impl`) with explicit export precedence.
+	facade_id := get_ambient_module(&pb, "facade-pkg")
+	facade_sym := get_symbol(&pb, facade_id)
+	testing.expect(t, facade_sym != nil && facade_sym.exports != SYMBOL_TABLE_ID_NONE)
+	iv_atom, _ := str.interner_lookup(&pb.interner, "implValue")
+	ov_atom, _ := str.interner_lookup(&pb.interner, "overridden")
+	_, has_iv := symbol_table_pool_get(&pb.tables, facade_sym.exports, iv_atom)
+	ov_sym_id, has_ov := symbol_table_pool_get(&pb.tables, facade_sym.exports, ov_atom)
+	testing.expect(t, has_iv, "facade-pkg materializes implValue from ./impl")
+	testing.expect(t, has_ov, "facade-pkg keeps explicit overridden")
+	ov_sym := get_symbol(&pb, get_canonical_symbol(&pb, ov_sym_id))
+	testing.expect(t, ov_sym != nil && len(ov_sym.declarations) > 0 && ov_sym.declarations[0].file == f_amb.id, "explicit export in facade-pkg must not be overwritten by export *")
+
+	// 3. Ambient->physical->physical (`astro:middleware` -> `./virtual` -> `./leaf`), excluding `default`.
+	astro_mw := get_ambient_module(&pb, "astro:middleware")
+	amw_sym := get_symbol(&pb, astro_mw)
+	testing.expect(t, amw_sym != nil && amw_sym.exports != SYMBOL_TABLE_ID_NONE)
+	dm_atom, _ := str.interner_lookup(&pb.interner, "defineMiddleware")
+	mc_atom, _ := str.interner_lookup(&pb.interner, "MiddlewareContext")
+	seq_atom, _ := str.interner_lookup(&pb.interner, "sequence")
+	_, got_dm := symbol_table_pool_get(&pb.tables, amw_sym.exports, dm_atom)
+	_, got_mc := symbol_table_pool_get(&pb.tables, amw_sym.exports, mc_atom)
+	_, got_seq := symbol_table_pool_get(&pb.tables, amw_sym.exports, seq_atom)
+	_, got_amw_def := symbol_table_pool_get(&pb.tables, amw_sym.exports, str.ATOM_DEFAULT)
+	testing.expect(t, got_dm, "astro:middleware materializes defineMiddleware")
+	testing.expect(t, got_mc, "astro:middleware materializes MiddlewareContext")
+	testing.expect(t, got_seq, "astro:middleware materializes transitive sequence from ./leaf")
+	testing.expect(t, !got_amw_def, "astro:middleware must not materialize default")
+
+	// 4. Cyclic ambient star-exports terminate cleanly and expose each other's exports.
+	cyc_a := get_symbol(&pb, get_ambient_module(&pb, "cyc-a"))
+	cyc_b := get_symbol(&pb, get_ambient_module(&pb, "cyc-b"))
+	testing.expect(t, cyc_a != nil && cyc_b != nil)
+	fa_atom, _ := str.interner_lookup(&pb.interner, "fromA")
+	fb_atom, _ := str.interner_lookup(&pb.interner, "fromB")
+	_, a_has_b := symbol_table_pool_get(&pb.tables, cyc_a.exports, fb_atom)
+	_, b_has_a := symbol_table_pool_get(&pb.tables, cyc_b.exports, fa_atom)
+	testing.expect(t, a_has_b && b_has_a, "cyclic ambient modules materialize safely without infinite loop")
+
+	// 5. Ambient star-export inside external module does not leak into containing file's exports.
+	leaked, leaked_amb := resolve_module_export(&pb, f_ext.id, mw_atom)
+	testing.expect(t, !leaked_amb && leaked == SYMBOL_ID_NONE, "ambient declare module export* must not leak onto file module")
+}
+
 @(private = "file")
 _join_path :: proc(a, b: string, allocator: mem.Allocator) -> string {
 	buf, _ := make([]u8, len(a) + 1 + len(b), allocator)

@@ -1786,3 +1786,122 @@ export function init(cfg: GlobalAppConfig): string {
 		testing.expect_value(t, len(program_root_files(mp)), 1)
 	}
 }
+
+@(test)
+test_ambient_declare_module_reexport_loads_physical_targets :: proc(t: ^testing.T) {
+	// 1. `declare module "facade-pkg" { export * from "./impl"; }` and
+	//    `declare module "astro:middleware" { export * from "./virtual"; }`
+	//    both enqueue their physical targets in Phase A and materialize exports during linking.
+	mem_files := []Memory_File{
+		{
+			path    = "/ws/impl.d.ts",
+			content = `
+				export interface ImplConfig { retries: number; }
+				export function runFacade(cfg: ImplConfig): number;
+			`,
+		},
+		{
+			path    = "/ws/virtual.d.ts",
+			content = `
+				export function defineMiddleware(fn: (ctx: unknown, next: () => Promise<Response>) => unknown): unknown;
+				export function sequence(...handlers: unknown[]): unknown;
+			`,
+		},
+		{
+			path    = "/ws/env.d.ts",
+			content = `
+				declare module "facade-pkg" {
+					export * from "./impl";
+				}
+				declare module "astro:middleware" {
+					export * from "./virtual";
+				}
+			`,
+		},
+		{
+			path    = "/ws/index.ts",
+			content = `
+				import { runFacade, type ImplConfig } from "facade-pkg";
+				import { defineMiddleware, sequence } from "astro:middleware";
+				export const cfg: ImplConfig = { retries: 2 };
+				export const out = runFacade(cfg);
+				export const mw = sequence(defineMiddleware((c, n) => n()));
+			`,
+		},
+	}
+
+	cfg := default_load_config()
+	cfg.options.no_lib = true
+	p, ok := program_load_memory(mem_files, []string{"/ws/env.d.ts", "/ws/index.ts"}, cfg, context.allocator)
+	defer program_destroy(p)
+	testing.expect(t, p != nil && ok, "program load with ambient export* to physical targets must succeed")
+	testing.expect_value(t, len(p.diags.items), 0)
+
+	// Both physical targets were discovered & loaded even though neither was listed in roots.
+	_, has_impl := program_file_by_path(p, "/ws/impl.d.ts")
+	_, has_virtual := program_file_by_path(p, "/ws/virtual.d.ts")
+	testing.expect(t, has_impl, "./impl.d.ts must be enqueued from declare module facade-pkg")
+	testing.expect(t, has_virtual, "./virtual.d.ts must be enqueued from declare module astro:middleware")
+
+	// Exports are materialized directly onto both ambient module symbols.
+	facade_sym := binder.get_ambient_module(&p.pb, "facade-pkg")
+	astro_sym := binder.get_ambient_module(&p.pb, "astro:middleware")
+	testing.expect(t, facade_sym != binder.SYMBOL_ID_NONE)
+	testing.expect(t, astro_sym != binder.SYMBOL_ID_NONE)
+
+	rf_atom, has_rf_atom := str.interner_lookup(&p.pb.interner, "runFacade")
+	dm_atom, has_dm_atom := str.interner_lookup(&p.pb.interner, "defineMiddleware")
+	testing.expect(t, has_rf_atom && has_dm_atom)
+
+	fmod := binder.get_symbol(&p.pb, facade_sym)
+	amod := binder.get_symbol(&p.pb, astro_sym)
+	_, got_rf := binder.symbol_table_pool_get(&p.pb.tables, fmod.exports, rf_atom)
+	_, got_dm := binder.symbol_table_pool_get(&p.pb.tables, amod.exports, dm_atom)
+	testing.expect(t, got_rf, "facade-pkg.exports contains runFacade")
+	testing.expect(t, got_dm, "astro:middleware.exports contains defineMiddleware")
+}
+
+@(test)
+test_program_preserves_check_js_option :: proc(t: ^testing.T) {
+	// 1. Direct `Load_Config` with only `check_js = true` must NOT be treated as zero options.
+	{
+		mem_files := []Memory_File{
+			{path = "/jsapp/math.js", content = "export function add(a, b) { return a + b; }\n"},
+		}
+		cfg := Load_Config{
+			use_builtin_prelude          = false,
+			emit_unresolved_module_diags = true,
+		}
+		cfg.options.check_js = true
+		p, ok := program_load_memory(mem_files, []string{"/jsapp/math.js"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok)
+		testing.expect(t, p.options.check_js, "check_js must survive _options_is_zero check")
+	}
+
+	// 2. Loading from tsconfig with `"checkJs": true` discovers `.js` files and preserves `check_js` + `allow_js`.
+	{
+		tmp_dir, mk_err := os.make_directory_temp("", "mimir-prog-checkjs-*", context.allocator)
+		testing.expect_value(t, mk_err, nil)
+		defer {
+			_ = os.remove_all(tmp_dir)
+			delete(tmp_dir, context.allocator)
+		}
+
+		tc_path := fmt.tprintf("%s/tsconfig.json", tmp_dir)
+		js_path := fmt.tprintf("%s/math.js", tmp_dir)
+		testing.expect_value(t, os.write_entire_file(tc_path, `{
+  "compilerOptions": { "checkJs": true, "noLib": true }
+}`), nil)
+		testing.expect_value(t, os.write_entire_file(js_path, "export const x = 1;\n"), nil)
+
+		cfg := default_load_config()
+		p, ok := program_load_from_tsconfig(tc_path, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok)
+		testing.expect(t, p.options.check_js, "tsconfig checkJs:true propagates to program.options.check_js")
+		testing.expect(t, p.options.allow_js, "tsconfig checkJs:true implies allow_js")
+		_, has_js := program_file_by_path(p, js_path)
+		testing.expect(t, has_js, "tsconfig checkJs:true discovers .js files")
+	}
+}

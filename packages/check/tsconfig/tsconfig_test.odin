@@ -1239,3 +1239,77 @@ test_config_dir_inherited_extends_matching_and_pkg_extends :: proc(t: ^testing.T
 		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.extends_cycle"))
 	}
 }
+
+@(test)
+test_check_js_option_parsing_and_inheritance :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// 1. Default: checkJs is false and not present.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, !res.config.options.check_js)
+		testing.expect(t, .Check_Js not_in res.config.options.present)
+		testing.expect(t, !res.config.options.allow_js)
+	}
+
+	// 2. checkJs: true sets Check_Js and implies allowJs: true when allowJs is omitted.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": { "checkJs": true }
+		}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, res.config.options.check_js)
+		testing.expect(t, .Check_Js in res.config.options.present)
+		testing.expect(t, res.config.options.allow_js)
+	}
+
+	// 3. Explicit allowJs: true, checkJs: false keeps allowJs on and checkJs off.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": { "allowJs": true, "checkJs": false }
+		}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, res.config.options.allow_js)
+		testing.expect(t, !res.config.options.check_js)
+		testing.expect(t, .Check_Js in res.config.options.present)
+	}
+
+	// 4. Child extends parent: child overrides checkJs: true -> false.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/inh/base.json",
+					body = `{ "compilerOptions": { "checkJs": true } }`,
+				},
+				{
+					path = "/inh/tsconfig.json",
+					body = `{ "extends": "./base.json", "compilerOptions": { "checkJs": false } }`,
+				},
+			},
+		}
+		res := load_tsconfig(&a, "/inh/tsconfig.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, !res.config.options.check_js)
+		testing.expect(t, .Check_Js in res.config.options.present)
+	}
+
+	// 5. Invalid checkJs type emits tsconfig.invalid_option_type.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": { "checkJs": "yes" }
+		}`, &bag)
+		testing.expect(t, res.has_errors)
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_option_type"))
+	}
+}

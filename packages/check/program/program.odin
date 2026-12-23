@@ -81,6 +81,7 @@ Program_File_Meta :: struct {
 	user_data:           rawptr, // optional opaque arena-owned metadata produced by Load_Config preprocessor
 	jsx_pragmas:         Jsx_File_Pragmas,
 	jsx_runtime_file_id: binder.File_Id, // resolved `<importSource>/jsx-(dev-)runtime` module, or FILE_ID_NONE
+	jsx_runtime_spec:    string,         // implicit `<importSource>/jsx-(dev-)runtime` specifier for ambient fallback
 }
 
 // Single in-memory file entry for `program_load_memory`.
@@ -822,7 +823,8 @@ _Pending_User_File :: struct {
 	edges:               [dynamic]_Pending_Edge,
 	unresolved:          [dynamic]_Pending_Unresolved,
 	jsx_pragmas:         Jsx_File_Pragmas,
-	jsx_runtime_idx:     int, // 1-based index into pending_files (0 = none)
+	jsx_runtime_idx:     int,    // 1-based index into pending_files (0 = none)
+	jsx_runtime_spec:    string, // implicit `<importSource>/jsx-(dev-)runtime` specifier when automatic JSX is active
 }
 
 @(private = "file")
@@ -1686,8 +1688,10 @@ _load_files_internal :: proc(
 			}
 		}
 
-		// 3. Wire physical module augmentations (`declare module "./target" { ... }` inside external modules).
-		if pending_files[idx].has_module_record && pending_files[idx].module_record.has_module_syntax {
+		// 3. Wire physical module augmentations (`declare module "./target" { ... }`) and enqueue
+		//    physical module targets referenced inside ambient `declare module "..." { export * from "..."; }` blocks.
+		if .Ts_Module_Declaration in parsed_prog.present_kinds {
+			is_ext_mod := pending_files[idx].has_module_record && pending_files[idx].module_record.has_module_syntax
 			for stmt in parsed_prog.body {
 				md, is_md := stmt.(^ast.Ts_Module_Declaration)
 				if !is_md || md == nil {
@@ -1697,23 +1701,86 @@ _load_files_internal :: proc(
 				if !is_str || str_lit == nil || len(str_lit.value) == 0 {
 					continue
 				}
-				aug_spec := string(str_lit.value)
-				rm := resolver.resolve_module(&res, cur_path, aug_spec, .Type_Import)
-				if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
-					target_path := _norm_owned(&p.arena, rm.resolved_path)
-					target_idx, _ := _enqueue_user_file(
-						&pending_files,
-						&user_path_to_idx,
-						target_path,
-						.Imported,
-						rm.is_external_library || _is_in_node_modules(target_path),
-						allocator,
-					)
-					if target_idx >= 0 {
-						_, _ = append(&pending_files[idx].edges, _Pending_Edge{
-							specifier       = aug_spec,
-							target_user_idx = target_idx,
-						})
+				if is_ext_mod {
+					aug_spec := string(str_lit.value)
+					rm := resolver.resolve_module(&res, cur_path, aug_spec, .Type_Import)
+					if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+						target_path := _norm_owned(&p.arena, rm.resolved_path)
+						target_idx, _ := _enqueue_user_file(
+							&pending_files,
+							&user_path_to_idx,
+							target_path,
+							.Imported,
+							rm.is_external_library || _is_in_node_modules(target_path),
+							allocator,
+						)
+						if target_idx >= 0 {
+							_, _ = append(&pending_files[idx].edges, _Pending_Edge{
+								specifier       = aug_spec,
+								target_user_idx = target_idx,
+							})
+						}
+					}
+				}
+				// Enqueue physical modules imported/re-exported inside `declare module "..." { ... }`.
+				if mb, is_mb := md.body.(^ast.Ts_Module_Block); is_mb && mb != nil {
+					for inner_stmt in mb.body {
+						inner_spec := ""
+						inner_kind := resolver.Import_Kind.ESM_Import
+						#partial switch is in inner_stmt {
+						case ^ast.Export_All_Declaration:
+							if is != nil && is.source != nil && len(is.source.value) > 0 {
+								inner_spec = string(is.source.value)
+								inner_kind = .Type_Import if is.export_kind == .Type else .ESM_Import
+							}
+						case ^ast.Export_From_Declaration:
+							if is != nil && is.source != nil && len(is.source.value) > 0 {
+								inner_spec = string(is.source.value)
+								inner_kind = .Type_Import if is.export_kind == .Type else .ESM_Import
+							}
+						case ^ast.Import_Declaration:
+							if is != nil && is.source != nil && len(is.source.value) > 0 {
+								inner_spec = string(is.source.value)
+								inner_kind = .Type_Import if is.import_kind == .Type else .ESM_Import
+							}
+						case ^ast.Ts_Import_Equals_Declaration:
+							if is != nil {
+								if ext, is_ext := is.module_reference.(^ast.Ts_External_Module_Reference); is_ext && ext != nil && ext.expression != nil && len(ext.expression.value) > 0 {
+									inner_spec = string(ext.expression.value)
+									inner_kind = .Type_Import if is.import_kind == .Type else .CJS_Require
+								}
+							}
+						}
+						if len(inner_spec) == 0 {
+							continue
+						}
+						rm := resolver.resolve_module(&res, cur_path, inner_spec, inner_kind)
+						if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+							target_path := _norm_owned(&p.arena, rm.resolved_path)
+							target_idx, _ := _enqueue_user_file(
+								&pending_files,
+								&user_path_to_idx,
+								target_path,
+								.Imported,
+								rm.is_external_library || _is_in_node_modules(target_path),
+								allocator,
+							)
+							if target_idx >= 0 {
+								dup_edge := false
+								for existing_edge in pending_files[idx].edges {
+									if existing_edge.specifier == inner_spec && existing_edge.target_user_idx == target_idx {
+										dup_edge = true
+										break
+									}
+								}
+								if !dup_edge {
+									_, _ = append(&pending_files[idx].edges, _Pending_Edge{
+										specifier       = inner_spec,
+										target_user_idx = target_idx,
+									})
+								}
+							}
+						}
 					}
 				}
 			}
@@ -1752,6 +1819,7 @@ _load_files_internal :: proc(
 				suffix := "/jsx-dev-runtime" if is_dev else "/jsx-runtime"
 				rt_spec, _ := arena.alloc_concat(&p.arena, base_src, suffix)
 				if len(rt_spec) > 0 {
+					pending_files[idx].jsx_runtime_spec = rt_spec
 					rm := resolver.resolve_module(&res, cur_path, rt_spec, .ESM_Import)
 					if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
 						target_path := _norm_owned(&p.arena, rm.resolved_path)
@@ -1965,6 +2033,7 @@ _load_files_internal :: proc(
 			user_data           = pf.user_data,
 			jsx_pragmas         = pf.jsx_pragmas,
 			jsx_runtime_file_id = binder.FILE_ID_NONE,
+			jsx_runtime_spec    = pf.jsx_runtime_spec,
 		})
 		p.path_to_file[pf.path] = fid
 	}
@@ -2966,6 +3035,7 @@ _options_is_zero :: proc "contextless" (opts: ^tsconfig.Compiler_Options) -> boo
 		!opts.resolve_json_module &&
 		!opts.allow_importing_ts_extensions &&
 		!opts.allow_js &&
+		!opts.check_js &&
 		opts.module_detection == .Auto &&
 		opts.target == .ES2015 &&
 		opts.module == .ESNext &&

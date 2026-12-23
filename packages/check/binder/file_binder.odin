@@ -22,10 +22,13 @@ Ambient_Module_Entry :: struct {
 }
 
 // Re-export star entry (`export * from "spec"`).
+// `owner_sym` is `SYMBOL_ID_NONE` for top-level file `export *`, or the enclosing ambient
+// module symbol when inside `declare module "spec" { export * from "..."; }`.
 Star_Export_Entry :: struct {
 	specifier:    string,
 	span:         sp.Span,
 	node_id:      syntax.Node_Id,
+	owner_sym:    Symbol_Id,
 	is_type_only: bool,
 }
 
@@ -2786,10 +2789,15 @@ _bind_export_all_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expor
 		}
 	} else {
 		// `export * from "spec"`
+		owner := SYMBOL_ID_NONE
+		if b.container_sym != SYMBOL_ID_NONE && b.container_sym != b.module_symbol {
+			owner = b.container_sym
+		}
 		_lazy_append(b, &b.star_exports, Star_Export_Entry{
 			specifier    = spec,
 			span         = decl.span,
 			node_id      = decl.id,
+			owner_sym    = owner,
 			is_type_only = decl.export_kind == .Type,
 		})
 	}

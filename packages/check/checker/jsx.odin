@@ -318,11 +318,33 @@ _resolve_jsx_namespace :: proc(
 ) -> binder.Symbol_Id {
 	meta := _get_file_meta(c, file_id)
 
-	// 1. Implicit `jsx-runtime` / `jsx-dev-runtime` module's exported `JSX` namespace.
-	if meta != nil && meta.jsx_runtime_file_id != binder.FILE_ID_NONE {
-		if rt_file := binder.get_file(c.pb, meta.jsx_runtime_file_id); rt_file != nil && rt_file.module_symbol != binder.SYMBOL_ID_NONE {
-			if jsx_ns := _lookup_export_symbol(c, rt_file.module_symbol, c.atom_jsx, binder.SYMBOL_NAMESPACE_MASK | {.Alias}); jsx_ns != binder.SYMBOL_ID_NONE {
-				return jsx_ns
+	// 1. Implicit `jsx-runtime` / `jsx-dev-runtime` module's exported `JSX` namespace
+	//    (physical resolved module first, then ambient `declare module "<source>/jsx-(dev-)runtime"`).
+	if meta != nil {
+		if meta.jsx_runtime_file_id != binder.FILE_ID_NONE {
+			if jsx_pb, has_jsx := lookup_pb_atom(c, "JSX"); has_jsx {
+				if exp_sym, amb := binder.resolve_module_export(c.pb, meta.jsx_runtime_file_id, jsx_pb, emit_diag = false); !amb && exp_sym != binder.SYMBOL_ID_NONE {
+					canon := binder.get_canonical_symbol(c.pb, exp_sym)
+					if r_mem, r_ok := _resolve_alias(c, canon); r_ok {
+						canon = binder.get_canonical_symbol(c.pb, r_mem)
+					}
+					if ms := binder.get_symbol(c.pb, canon); ms != nil && (ms.flags & (binder.SYMBOL_NAMESPACE_MASK | {.Alias})) != {} {
+						return canon
+					}
+				}
+			}
+		}
+		if len(meta.jsx_runtime_spec) > 0 {
+			amb_mod := binder.get_ambient_module(c.pb, meta.jsx_runtime_spec)
+			if amb_mod == binder.SYMBOL_ID_NONE && c.prog != nil {
+				if _, matched_sym, ok := program.program_match_ambient_module(c.prog, meta.jsx_runtime_spec); ok {
+					amb_mod = matched_sym
+				}
+			}
+			if amb_mod != binder.SYMBOL_ID_NONE {
+				if jsx_ns := _lookup_export_symbol(c, amb_mod, c.atom_jsx, binder.SYMBOL_NAMESPACE_MASK | {.Alias}); jsx_ns != binder.SYMBOL_ID_NONE {
+					return jsx_ns
+				}
 			}
 		}
 	}

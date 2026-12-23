@@ -603,4 +603,96 @@ test_jsx_fragments_cfa_flags_and_import_source :: proc(t: ^testing.T) {
 		defer check_memory_result_destroy(&res)
 		_jsx_expect_ok(t, &res)
 	}
+
+	// Ambient `declare module "<jsxImportSource>/jsx-runtime"` (no physical node_modules file)
+	// resolves `JSX.Element` and `JSX.IntrinsicElements` cleanly under `jsx: "react-jsx"`.
+	{
+		cfg := _jsx_cfg(.React_JSX)
+		cfg.options.jsx_import_source = "mini-jsx"
+		cfg.options.present += {.Jsx_Import_Source}
+		files_ok := [2]program.Memory_File{
+			{
+				path = "/app/jsx-runtime.d.ts",
+				content = `
+					declare module 'mini-jsx/jsx-runtime' {
+						export namespace JSX {
+							interface Element { kind: 'el'; }
+							interface IntrinsicElements {
+								button: { disabled?: boolean; children?: unknown };
+							}
+						}
+					}
+				`,
+			},
+			{
+				path = "/app/Button.tsx",
+				content = `
+					interface BtnProps { title: string; disabled?: boolean; }
+					function Btn(p: BtnProps) {
+						return <button disabled={p.disabled}>{p.title}</button>;
+					}
+					export const view = <Btn title="Save" disabled={false} />;
+				`,
+			},
+		}
+		roots := [2]string{"/app/jsx-runtime.d.ts", "/app/Button.tsx"}
+		res_ok := check_memory_files(files_ok[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res_ok)
+		_jsx_expect_ok(t, &res_ok)
+
+		files_bad := [2]program.Memory_File{
+			files_ok[0],
+			{
+				path = "/app/Button.tsx",
+				content = `
+					interface BtnProps { title: string; disabled?: boolean; }
+					function Btn(p: BtnProps) {
+						return <button disabled={p.disabled}>{p.title}</button>;
+					}
+					export const bad = <Btn title={123} />;
+				`,
+			},
+		}
+		res_bad := check_memory_files(files_bad[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res_bad)
+		_jsx_expect_code(t, &res_bad, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+		testing.expect(t, !_jsx_has_code(&res_bad, diag.DIAG_T_JSX_MISSING_ELEMENT_TYPE), "ambient jsx-runtime must resolve JSX.Element")
+	}
+
+	// Physical `jsx-runtime.d.ts` re-exporting `JSX` via `export *` + Astro-style `jsx: "preserve"` + `jsxImportSource`.
+	{
+		cfg := _jsx_cfg(.Preserve)
+		cfg.options.jsx_import_source = "astro-react"
+		cfg.options.present += {.Jsx_Import_Source}
+		files := [3]program.Memory_File{
+			{
+				path = "/app/node_modules/astro-react/jsx-impl.d.ts",
+				content = `
+					export namespace JSX {
+						export interface Element { __astroReactEl: true; }
+						export interface IntrinsicElements {
+							section: { className?: string; children?: unknown };
+						}
+					}
+				`,
+			},
+			{
+				path = "/app/node_modules/astro-react/jsx-runtime.d.ts",
+				content = `export * from "./jsx-impl";`,
+			},
+			{
+				path = "/app/StatusWidget.tsx",
+				content = `
+					export function StatusWidget(props: { status: string }) {
+						return <section className="status">{props.status}</section>;
+					}
+					export const el = <StatusWidget status="ok" />;
+				`,
+			},
+		}
+		roots := [1]string{"/app/StatusWidget.tsx"}
+		res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		_jsx_expect_ok(t, &res)
+	}
 }
