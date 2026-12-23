@@ -5743,3 +5743,418 @@ url = "http://127.0.0.1:4173"
 	testing.expect(t, m.validated_cfg.test.e2e.has_chaos, "merge must add [test.e2e.chaos] from canonical template")
 	testing.expect_value(t, m.validated_cfg.test.e2e.url, "http://127.0.0.1:4173")
 }
+
+@(test)
+test_config_merge_logical_section_and_subtable_insertion :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tpl := default_mimir_config_template()
+
+	// Helper assertion: verify clean merge, strict validation, zero actionable diff, zero triple newlines,
+	// and strict 100% idempotency on second merge.
+	assert_clean_idempotent :: proc(t: ^testing.T, label: string, m: ^Config_Merge_Result, tpl_src: string, nl: string, alloc: mem.Allocator) {
+		testing.expectf(t, m.status == .Ok, "%s: expected .Ok, got %v", label, m.status)
+		testing.expectf(t, m.validated_cfg.valid, "%s: merged config must validate cleanly", label)
+		triple_nl := "\r\n\r\n\r\n" if nl == "\r\n" else "\n\n\n"
+		testing.expectf(t, !strings.contains(m.merged, triple_nl), "%s: must not introduce double blank lines", label)
+		if nl == "\r\n" {
+			// Every LF in a CRLF file must be preceded by CR.
+			for i in 0 ..< len(m.merged) {
+				if m.merged[i] == '\n' {
+					testing.expectf(t, i > 0 && m.merged[i - 1] == '\r', "%s: stray bare LF in CRLF config at byte %d", label, i)
+				}
+			}
+		}
+
+		d := compute_config_diff(m.merged, tpl_src, {}, alloc)
+		defer config_diff_destroy(&d)
+		testing.expectf(t, !config_diff_has_actionable(&d), "%s: expected 0 actionable diff items after merge", label)
+
+		m2 := merge_config_with_template("mimir.toml", m.merged, tpl_src, {}, alloc)
+		defer config_merge_result_destroy(&m2)
+		testing.expectf(t, m2.status == .No_Changes, "%s: second merge must be No_Changes, got %v", label, m2.status)
+		testing.expect_value(t, m2.added_keys, 0)
+		testing.expect_value(t, m2.added_sections, 0)
+	}
+
+	// 1a. Missing `[test.e2e.chaos]` when `[test.e2e]` is followed by `# Overrides comment\n[[overrides]]`:
+	//     `[test.e2e.chaos]` lands immediately after `[test.e2e]` and BEFORE `# Overrides comment\n[[overrides]]`.
+	{
+		chaos_pos := strings.index(tpl, "\n\n[test.e2e.chaos]")
+		testing.expect(t, chaos_pos > 0, "canonical template must include [test.e2e.chaos]")
+		proj_ov, cat_err := strings.concatenate({
+			tpl[:chaos_pos],
+			"\n\n# Overrides comment\n[[overrides]]\nfiles = [\"**/*.test.ts\"]\n[overrides.fmt]\nline_width = 80\n",
+		}, alloc)
+		testing.expect_value(t, cat_err, mem.Allocator_Error.None)
+		defer delete(proj_ov, alloc)
+
+		m := merge_config_with_template("mimir.toml", proj_ov, tpl, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		assert_clean_idempotent(t, "chaos_before_overrides", &m, tpl, "\n", alloc)
+
+		idx_e2e := strings.index(m.merged, "[test.e2e]\n")
+		idx_chaos := strings.index(m.merged, "[test.e2e.chaos]\n")
+		idx_ov_cmt := strings.index(m.merged, "# Overrides comment\n[[overrides]]")
+		testing.expect(t, idx_e2e > 0 && idx_chaos > idx_e2e && idx_ov_cmt > idx_chaos,
+			"[test.e2e.chaos] must land immediately after [test.e2e] and before # Overrides comment")
+	}
+
+	// 1b. Missing `[test.e2e.chaos]` when `[test.e2e]` is followed by another section `[map]` in custom user order:
+	//     `[test.e2e.chaos]` lands immediately after `[test.e2e]` and BEFORE `# Custom map section\n[map]`!
+	{
+		proj := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".mimir/cache"
+respect_gitignore = true
+threads = 0
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = true
+astro = true
+jsx = true
+skip_lib_check = true
+warnings_as_errors = false
+
+[fmt]
+line_width = 100
+indent_style = "space"
+indent_width = 2
+quotes = "double"
+semicolons = "always"
+trailing_commas = "all"
+html_whitespace = "css"
+import_order = ".mimir/fmt/import-order.toml"
+css_order = ".mimir/fmt/css-order.toml"
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[lint.complexity]
+cognitive_warn = 15
+cognitive_error = 25
+nesting_warn = 4
+nesting_error = 6
+
+[test]
+runner = "auto"
+runner_cmd = []
+test_patterns = ["**/*.test.*"]
+timeout_ms = 30000
+coverage_provider = "mimir-v8"
+setup_files = []
+
+[test.mutate]
+include = ["src/**"]
+exclude = ["**/*.test.*"]
+mutators = ["all"]
+budget = 0
+timeout_ms = 5000
+timeout_factor = 3
+workers = 0
+type_check = true
+cache = true
+dry_run_timeout_ms = 60000
+
+[test.fuzz]
+patterns = ["**/*.fuzz.*"]
+default_time_ms = 5000
+default_runs = 5000
+timeout_ms = 250
+allow_throws = "custom"
+loader = "auto"
+stub_assets = false
+
+[test.e2e]
+url = "http://127.0.0.1:4173"
+
+# Custom map section
+[map]
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`
+		m := merge_config_with_template("mimir.toml", proj, tpl, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		assert_clean_idempotent(t, "chaos_after_e2e_before_map", &m, tpl, "\n", alloc)
+
+		idx_e2e := strings.index(m.merged, "[test.e2e]\n")
+		idx_chaos := strings.index(m.merged, "[test.e2e.chaos]\n")
+		idx_map_cmt := strings.index(m.merged, "# Custom map section\n[map]")
+		testing.expect(t, idx_e2e > 0 && idx_chaos > idx_e2e && idx_map_cmt > idx_chaos,
+			"[test.e2e.chaos] must land immediately after [test.e2e] and before # Custom map section")
+	}
+
+	// 2a. Missing `[lint.complexity]` with `[lint]`, `[map]`, `[test]` present:
+	//     `[lint.complexity]` lands immediately after `[lint]` and BEFORE `# Map section\n[map]`, NOT at bottom!
+	{
+		proj := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".mimir/cache"
+respect_gitignore = true
+threads = 0
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+# Map section
+[map]
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+
+[test]
+runner = "auto"
+runner_cmd = []
+test_patterns = ["**/*.test.*"]
+timeout_ms = 30000
+coverage_provider = "mimir-v8"
+setup_files = []
+`
+		m := merge_config_with_template("mimir.toml", proj, tpl, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		assert_clean_idempotent(t, "lint_complexity_after_lint", &m, tpl, "\n", alloc)
+
+		idx_ws := strings.index(m.merged, "[workspace]")
+		idx_chk := strings.index(m.merged, "[check]")
+		idx_fmt := strings.index(m.merged, "[fmt]")
+		idx_lint := strings.index(m.merged, "[lint]\n")
+		idx_cplx := strings.index(m.merged, "[lint.complexity]")
+		idx_map_cmt := strings.index(m.merged, "# Map section\n[map]")
+		idx_test := strings.index(m.merged, "[test]\n")
+		idx_mut := strings.index(m.merged, "[test.mutate]")
+		testing.expect(t,
+			idx_ws == 0 && idx_chk > idx_ws && idx_fmt > idx_chk && idx_lint > idx_fmt &&
+				idx_cplx > idx_lint && idx_map_cmt > idx_cplx && idx_test > idx_map_cmt && idx_mut > idx_test,
+			"[lint.complexity] must land directly after [lint] and before # Map section")
+	}
+
+	// 2b. Missing `[lint.complexity]` when `[lint.rules]` directly follows `[lint]`:
+	//     `[lint.complexity]` lands right after `[lint.rules]` and before `[map]`!
+	{
+		proj := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".mimir/cache"
+respect_gitignore = true
+threads = 0
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[lint.rules]
+"no-explicit-any" = "warn"
+
+[map]
+include_locals = false
+max_file_size = 4194304
+test_patterns = ["**/*.test.*"]
+entry_points = []
+`
+		m := merge_config_with_template("mimir.toml", proj, tpl, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		assert_clean_idempotent(t, "lint_complexity_after_lint_rules", &m, tpl, "\n", alloc)
+
+		idx_lint := strings.index(m.merged, "[lint]\n")
+		idx_rules := strings.index(m.merged, "[lint.rules]\n")
+		idx_cplx := strings.index(m.merged, "[lint.complexity]\n")
+		idx_map := strings.index(m.merged, "[map]\n")
+		testing.expect(t, idx_lint > 0 && idx_rules > idx_lint && idx_cplx > idx_rules && idx_map > idx_cplx,
+			"[lint.complexity] must land after [lint.rules] and before [map]")
+	}
+
+	// 3. Missing `[map]` with `[workspace]`, `[lint]`, `# My test block\n[test]`:
+	//    `[map]` lands after `[lint]` (and `[lint.complexity]`) and strictly BEFORE `# My test block`!
+	{
+		proj := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".mimir/cache"
+respect_gitignore = true
+threads = 0
+
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+# My test block
+# Second comment line for test
+[test]
+runner = "auto"
+runner_cmd = []
+test_patterns = ["**/*.test.*"]
+timeout_ms = 30000
+coverage_provider = "mimir-v8"
+setup_files = []
+`
+		m := merge_config_with_template("mimir.toml", proj, tpl, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		assert_clean_idempotent(t, "map_before_commented_test", &m, tpl, "\n", alloc)
+
+		idx_lint := strings.index(m.merged, "[lint]\n")
+		idx_cplx := strings.index(m.merged, "[lint.complexity]\n")
+		idx_map := strings.index(m.merged, "[map]\n")
+		idx_test_cmt := strings.index(m.merged, "# My test block\n# Second comment line for test\n[test]\n")
+		testing.expect(t, idx_lint > 0 && idx_cplx > idx_lint && idx_map > idx_cplx && idx_test_cmt > idx_map,
+			"[map] must land after [lint.complexity] and before # My test block (keeping both comment lines attached to [test])")
+	}
+
+	// 4. Missing `[test.fuzz]` when `[test]`, `[test.mutate]`, `# E2E block\n[test.e2e]` exist:
+	//    `[test.fuzz]` lands cleanly between `[test.mutate]` and `# E2E block\n[test.e2e]`!
+	{
+		proj := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".mimir/cache"
+respect_gitignore = true
+threads = 0
+
+[test]
+runner = "auto"
+runner_cmd = []
+test_patterns = ["**/*.test.*"]
+timeout_ms = 30000
+coverage_provider = "mimir-v8"
+setup_files = []
+
+[test.mutate]
+include = ["src/**"]
+exclude = ["**/*.test.*"]
+mutators = ["all"]
+budget = 0
+timeout_ms = 5000
+timeout_factor = 3
+workers = 0
+type_check = true
+cache = true
+dry_run_timeout_ms = 60000
+
+# E2E block
+[test.e2e]
+url = "http://127.0.0.1:4173"
+`
+		m := merge_config_with_template("mimir.toml", proj, tpl, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		assert_clean_idempotent(t, "test_fuzz_between_mutate_and_e2e", &m, tpl, "\n", alloc)
+
+		idx_test := strings.index(m.merged, "[test]\n")
+		idx_mut := strings.index(m.merged, "[test.mutate]\n")
+		idx_fuzz := strings.index(m.merged, "[test.fuzz]\n")
+		idx_e2e_cmt := strings.index(m.merged, "# E2E block\n[test.e2e]\n")
+		idx_chaos := strings.index(m.merged, "[test.e2e.chaos]\n")
+		testing.expect(t,
+			idx_test > 0 && idx_mut > idx_test && idx_fuzz > idx_mut &&
+				idx_e2e_cmt > idx_fuzz && idx_chaos > idx_e2e_cmt,
+			"[test.fuzz] must land between [test.mutate] and # E2E block\\n[test.e2e], followed by [test.e2e.chaos]")
+	}
+
+	// 5. User-reordered config (`[test]` + `[test.e2e]` BEFORE `[lint]`):
+	//    existing `[test]`, `[test.e2e]`, and `[lint]` are NEVER reordered;
+	//    missing `[test.e2e.chaos]` lands right after `[test.e2e]` (before `[lint]`),
+	//    missing `[lint.complexity]` lands right after `[lint]`!
+	{
+		proj := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+cache_dir = ".mimir/cache"
+respect_gitignore = true
+threads = 0
+
+[test]
+runner = "auto"
+runner_cmd = []
+test_patterns = ["**/*.test.*"]
+timeout_ms = 30000
+coverage_provider = "mimir-v8"
+setup_files = []
+
+[test.e2e]
+url = "http://127.0.0.1:4173"
+
+# User lint section placed last
+[lint]
+type_aware = true
+typos = true
+unused = true
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+`
+		m := merge_config_with_template("mimir.toml", proj, tpl, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		assert_clean_idempotent(t, "user_reordered_test_before_lint", &m, tpl, "\n", alloc)
+
+		idx_ws := strings.index(m.merged, "[workspace]\n")
+		idx_test := strings.index(m.merged, "[test]\n")
+		idx_mut := strings.index(m.merged, "[test.mutate]\n")
+		idx_fuzz := strings.index(m.merged, "[test.fuzz]\n")
+		idx_e2e := strings.index(m.merged, "[test.e2e]\n")
+		idx_chaos := strings.index(m.merged, "[test.e2e.chaos]\n")
+		idx_lint_cmt := strings.index(m.merged, "# User lint section placed last\n[lint]\n")
+		idx_cplx := strings.index(m.merged, "[lint.complexity]\n")
+		testing.expect(t,
+			idx_ws == 0 && idx_test > idx_ws && idx_mut > idx_test && idx_fuzz > idx_mut &&
+				idx_e2e > idx_fuzz && idx_chaos > idx_e2e && idx_lint_cmt > idx_chaos && idx_cplx > idx_lint_cmt,
+			"reordered [test] before [lint] must stay in user order with [test.e2e.chaos] after [test.e2e] and [lint.complexity] after [lint]")
+	}
+
+	// 6. CRLF + adjacent key insert & section insert at the EXACT SAME byte offset (no blank line between sections!):
+	//    verifies key insert stays inside `[lint]`, `[lint.complexity]` + `[map]` follow cleanly with CRLF and no mashed lines!
+	{
+		proj_crlf := "[workspace]\r\n" +
+			"include = [\"src/**\"]\r\n" +
+			"ignore = [\".git/**\"]\r\n" +
+			"cache_dir = \".mimir/cache\"\r\n" +
+			"respect_gitignore = true\r\n" +
+			"threads = 0\r\n" +
+			"\r\n" +
+			"[lint]\r\n" +
+			"type_aware = true\r\n" +
+			"typos = true\r\n" +
+			"unused = true\r\n" +
+			"entry_points = []\r\n" +
+			"ignore_words = []\r\n" +
+			"plugins = []\r\n" +
+			"# Tightly adjacent test section\r\n" +
+			"[test]\r\n" +
+			"runner = \"auto\"\r\n"
+
+		m := merge_config_with_template("mimir.toml", proj_crlf, tpl, {}, alloc)
+		defer config_merge_result_destroy(&m)
+		assert_clean_idempotent(t, "crlf_same_offset_key_and_section", &m, tpl, "\r\n", alloc)
+
+		idx_wae := strings.index(m.merged, "warnings_as_errors = false\r\n\r\n[lint.complexity]\r\n")
+		idx_map := strings.index(m.merged, "[map]\r\n")
+		idx_test_cmt := strings.index(m.merged, "# Tightly adjacent test section\r\n[test]\r\n")
+		testing.expect(t, idx_wae > 0 && idx_map > idx_wae && idx_test_cmt > idx_map,
+			"same-offset key insert must precede [lint.complexity] and [map], all before # Tightly adjacent test section with clean CRLF")
+	}
+}

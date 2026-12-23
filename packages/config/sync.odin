@@ -160,18 +160,25 @@ merge_config_with_template :: proc(
 		delete(additions)
 	}
 
-	missing_sections, ms_err := make([dynamic]string, 0, 4, allocator)
-	if ms_err != .None {
+	headers, hdrs_ok := _collect_doc_headers(&parse_arena, project_content, proj_root, bom_end, allocator)
+	if !hdrs_ok {
+		res.status = .OOM
+		return res
+	}
+	defer delete(headers)
+
+	pending_sections, ps_err := make([dynamic]_Pending_Section, 0, 4, allocator)
+	if ps_err != .None {
 		res.status = .OOM
 		return res
 	}
 	defer {
-		for s in missing_sections {
-			if len(s) > 0 {
-				delete(s, allocator)
+		for ps in pending_sections {
+			if len(ps.text) > 0 {
+				delete(ps.text, allocator)
 			}
 		}
-		delete(missing_sections)
+		delete(pending_sections)
 	}
 
 	order_seq := 0
@@ -242,7 +249,7 @@ merge_config_with_template :: proc(
 			if ws_override_cd != nil {
 				res.migrated_keys += 1
 			}
-			if _, a_err := append(&missing_sections, sec_block); a_err != .None {
+			if !_append_pending_section(project_content, headers[:], &pending_sections, spec.name, sec_block) {
 				delete(sec_block, allocator)
 				res.status = .OOM
 				return res
@@ -310,7 +317,7 @@ merge_config_with_template :: proc(
 			}
 			if added_here > 0 {
 				blk := strings.to_string(sb)
-				if _, a_err := append(&missing_sections, blk); a_err != .None {
+				if !_append_pending_section(project_content, headers[:], &pending_sections, spec.name, blk) {
 					strings.builder_destroy(&sb)
 					res.status = .OOM
 					return res
@@ -586,7 +593,8 @@ merge_config_with_template :: proc(
 					nl,
 					bom_end,
 					&inserts,
-					&missing_sections,
+					headers[:],
+					&pending_sections,
 					&additions,
 					&res.added_keys,
 					&order_seq,
@@ -626,7 +634,8 @@ merge_config_with_template :: proc(
 					nl,
 					bom_end,
 					&inserts,
-					&missing_sections,
+					headers[:],
+					&pending_sections,
 					&additions,
 					&res.added_keys,
 					&res.added_sections,
@@ -642,54 +651,60 @@ merge_config_with_template :: proc(
 		}
 	}
 
-	// 2. Place any completely missing sections cleanly before the first [[overrides]] block (or at EOF).
-	if len(missing_sections) > 0 {
-		ov_pos, has_ov := _find_first_overrides_insert_offset(project_content, proj_root, bom_end)
-		sec_offset := ov_pos if has_ov else len(project_content)
-
-		sb: strings.Builder
-		strings.builder_init(&sb, allocator)
-
-		if sec_offset > bom_end {
-			trailing_nls := _count_trailing_newlines(project_content[:sec_offset])
-			if sec_offset == len(project_content) && eof_key_insert_ends_nl && trailing_nls == 0 {
-				// An earlier key insert at EOF already emitted a trailing newline; add just 1 nl for a single blank line.
-				trailing_nls = 1
+	// 2. Group pending missing sections by their logical insertion offset (ordered by canonical rank)
+	//    and emit one comment-preserving section-block insert per distinct offset.
+	if len(pending_sections) > 0 {
+		for i := 1; i < len(pending_sections); i += 1 {
+			cur := pending_sections[i]
+			j := i - 1
+			for j >= 0 && (pending_sections[j].offset > cur.offset ||
+				(pending_sections[j].offset == cur.offset &&
+					(pending_sections[j].rank > cur.rank ||
+						(pending_sections[j].rank == cur.rank && pending_sections[j].seq > cur.seq)))) {
+				pending_sections[j + 1] = pending_sections[j]
+				j -= 1
 			}
-			if trailing_nls == 0 {
-				strings.write_string(&sb, nl)
-				strings.write_string(&sb, nl)
-			} else if trailing_nls == 1 {
-				strings.write_string(&sb, nl)
+			pending_sections[j + 1] = cur
+		}
+
+		gi := 0
+		for gi < len(pending_sections) {
+			sec_offset := pending_sections[gi].offset
+			ge := gi + 1
+			for ge < len(pending_sections) && pending_sections[ge].offset == sec_offset {
+				ge += 1
 			}
-		}
 
-		for blk, bi in missing_sections {
-			if bi > 0 {
-				strings.write_string(&sb, nl)
-				strings.write_string(&sb, nl)
+			sec_text := ""
+			if ge - gi == 1 {
+				sec_text = pending_sections[gi].text
+				pending_sections[gi].text = ""
+			} else {
+				sb: strings.Builder
+				strings.builder_init(&sb, allocator)
+				for k in gi ..< ge {
+					if k > gi {
+						strings.write_string(&sb, nl)
+						strings.write_string(&sb, nl)
+					}
+					strings.write_string(&sb, pending_sections[k].text)
+				}
+				sec_text = strings.to_string(sb)
 			}
-			strings.write_string(&sb, blk)
-		}
 
-		if has_ov {
-			strings.write_string(&sb, nl)
-			strings.write_string(&sb, nl)
-		} else {
-			strings.write_string(&sb, nl)
+			if _, a_err := append(&inserts, _Text_Insert{
+				offset           = sec_offset,
+				order            = order_seq,
+				text             = sec_text,
+				is_section_block = true,
+			}); a_err != .None {
+				delete(sec_text, allocator)
+				res.status = .OOM
+				return res
+			}
+			order_seq += 1
+			gi = ge
 		}
-
-		sec_text := strings.to_string(sb)
-		if _, a_err := append(&inserts, _Text_Insert{
-			offset = sec_offset,
-			order  = order_seq,
-			text   = sec_text,
-		}); a_err != .None {
-			strings.builder_destroy(&sb)
-			res.status = .OOM
-			return res
-		}
-		order_seq += 1
 	}
 
 	// 3. If nothing to add, still run strict validation so broken configs are caught cleanly.
@@ -718,6 +733,9 @@ merge_config_with_template :: proc(
 	total_cap := len(project_content)
 	for ins in inserts {
 		total_cap += len(ins.text)
+		if ins.is_section_block {
+			total_cap += 4 * len(nl)
+		}
 	}
 	out_sb: strings.Builder
 	if _, b_err := strings.builder_init_len_cap(&out_sb, 0, total_cap, allocator); b_err != .None {
@@ -731,7 +749,39 @@ merge_config_with_template :: proc(
 		if off > cursor {
 			strings.write_string(&out_sb, project_content[cursor:off])
 		}
-		strings.write_string(&out_sb, ins.text)
+		if ins.is_section_block {
+			written := strings.to_string(out_sb)
+			has_prior_content := false
+			for ci in bom_end ..< len(written) {
+				if written[ci] != '\n' && written[ci] != '\r' {
+					has_prior_content = true
+					break
+				}
+			}
+			if has_prior_content {
+				trailing_nls := _count_trailing_newlines(written)
+				if trailing_nls == 0 {
+					strings.write_string(&out_sb, nl)
+					strings.write_string(&out_sb, nl)
+				} else if trailing_nls == 1 {
+					strings.write_string(&out_sb, nl)
+				}
+			}
+			strings.write_string(&out_sb, ins.text)
+			if off < len(project_content) {
+				leading_nls := _count_leading_newlines(project_content[off:])
+				if leading_nls == 0 {
+					strings.write_string(&out_sb, nl)
+					strings.write_string(&out_sb, nl)
+				} else if leading_nls == 1 {
+					strings.write_string(&out_sb, nl)
+				}
+			} else {
+				strings.write_string(&out_sb, nl)
+			}
+		} else {
+			strings.write_string(&out_sb, ins.text)
+		}
 		if ins.delete_end > off {
 			cursor = clamp(ins.delete_end, off, len(project_content))
 		} else {
@@ -940,6 +990,25 @@ _detect_newline :: proc "contextless" (s: string) -> string {
 		}
 	}
 	return "\n"
+}
+
+@(private = "file", require_results)
+_count_leading_newlines :: proc "contextless" (s: string) -> int {
+	count := 0
+	p := 0
+	n := len(s)
+	for p < n {
+		if s[p] == '\r' && p + 1 < n && s[p + 1] == '\n' {
+			count += 1
+			p += 2
+		} else if s[p] == '\n' {
+			count += 1
+			p += 1
+		} else {
+			break
+		}
+	}
+	return count
 }
 
 @(private = "file", require_results)
@@ -1223,7 +1292,8 @@ _merge_missing_fixed_subtable :: proc(
 	nl: string,
 	bom_end: int,
 	inserts: ^[dynamic]_Text_Insert,
-	missing_sections: ^[dynamic]string,
+	headers: []_Doc_Header,
+	pending_sections: ^[dynamic]_Pending_Section,
 	additions: ^[dynamic]Config_Merge_Addition,
 	added_keys: ^int,
 	added_sections: ^int,
@@ -1243,7 +1313,7 @@ _merge_missing_fixed_subtable :: proc(
 		if !blk_ok {
 			return false
 		}
-		if _, a_err := append(missing_sections, blk); a_err != .None {
+		if !_append_pending_section(project_content, headers, pending_sections, field.sub_section, blk) {
 			delete(blk, allocator)
 			return false
 		}
@@ -1398,7 +1468,7 @@ _merge_missing_fixed_subtable :: proc(
 				strings.write_string(&sb, nl)
 				_append_key_assignment_line(&sb, template_content, tpl_sub, field.sub_section, sf.name, nl)
 			}
-			if _, a_err := append(missing_sections, strings.to_string(sb)); a_err != .None {
+			if !_append_pending_section(project_content, headers, pending_sections, field.sub_section, strings.to_string(sb)) {
 				strings.builder_destroy(&sb)
 				return false
 			}
@@ -1547,7 +1617,8 @@ _merge_missing_fixed_subtable :: proc(
 				nl,
 				bom_end,
 				inserts,
-				missing_sections,
+				headers,
+				pending_sections,
 				additions,
 				added_keys,
 				added_sections,
@@ -1573,7 +1644,8 @@ _merge_missing_lint_rules :: proc(
 	nl: string,
 	bom_end: int,
 	inserts: ^[dynamic]_Text_Insert,
-	missing_sections: ^[dynamic]string,
+	headers: []_Doc_Header,
+	pending_sections: ^[dynamic]_Pending_Section,
 	additions: ^[dynamic]Config_Merge_Addition,
 	added_keys: ^int,
 	order_seq: ^int,
@@ -1624,7 +1696,7 @@ _merge_missing_lint_rules :: proc(
 	}
 
 	if !has_proj_rules {
-		// Emit a new `[lint.rules]` block into missing_sections.
+		// Emit a new `[lint.rules]` block into pending_sections right after `[lint]`.
 		sb: strings.Builder
 		strings.builder_init(&sb, allocator)
 		strings.write_string(&sb, "[lint.rules]")
@@ -1633,7 +1705,7 @@ _merge_missing_lint_rules :: proc(
 			strings.write_string(&sb, nl)
 			_append_rule_entry_line(&sb, template_content, tpl_rules, re, nl)
 		}
-		if _, a_err := append(missing_sections, strings.to_string(sb)); a_err != .None {
+		if !_append_pending_section(project_content, headers, pending_sections, "lint.rules", strings.to_string(sb)) {
 			strings.builder_destroy(&sb)
 			return false
 		}
@@ -1743,10 +1815,29 @@ _merge_missing_lint_rules :: proc(
 
 @(private = "file")
 _Text_Insert :: struct {
-	offset:     int,
-	delete_end: int, // when > offset, replaces project_content[offset:delete_end] with text
-	order:      int,
-	text:       string,
+	offset:           int,
+	delete_end:       int, // when > offset, replaces project_content[offset:delete_end] with text
+	order:            int,
+	text:             string,
+	is_section_block: bool, // when true, text holds [section] block(s) without outer blank-line padding
+}
+
+@(private = "file")
+_Pending_Section :: struct {
+	offset: int,
+	rank:   int,
+	seq:    int,
+	text:   string, // raw block text starting with `[...]`, no leading/trailing blank lines
+}
+
+@(private = "file")
+_Doc_Header :: struct {
+	path:       string, // canonical dotted path, e.g. "lint", "lint.rules", "test.e2e", "overrides"
+	rank:       int,
+	hdr_start:  int,
+	attach_pos: int, // comment-preserved line start before this header
+	body_end:   int, // end of this section's direct body (after last direct entry's line)
+	tbl:        ^toml.Table,
 }
 
 @(private = "file", require_results)
@@ -2072,60 +2163,131 @@ _find_inline_table_insert_offset :: proc(
 	return pos, true
 }
 
-// Find the exact byte offset right before the first `[[overrides]]` or `[[boundaries]]` block
-// (keeping any directly attached `# ...` comment lines immediately preceding it attached, while
-// strictly respecting any leading UTF-8 BOM and never detaching line-1 `# mimir-template-sha256:`).
+// True iff `path` is a strict dotted descendant of `ancestor` (e.g. "test.e2e" under "test").
 @(private = "file", require_results)
-_find_first_overrides_insert_offset :: proc(
-	src: string,
-	root: ^toml.Table,
-	bom_end: int,
+_is_section_descendant :: proc "contextless" (path: string, ancestor: string) -> bool {
+	if len(ancestor) == 0 || len(path) <= len(ancestor) + 1 {
+		return false
+	}
+	return path[:len(ancestor)] == ancestor && path[len(ancestor)] == '.'
+}
+
+// Return the immediate dotted parent of `path` (e.g. "test.e2e" for "test.e2e.chaos"), or "" for top-level.
+@(private = "file", require_results)
+_parent_section_path :: proc "contextless" (path: string) -> string {
+	for i := len(path) - 1; i >= 0; i -= 1 {
+		if path[i] == '.' {
+			return path[:i]
+		}
+	}
+	return ""
+}
+
+@(private = "file", require_results)
+_match_dotted_path :: proc "contextless" (path: string, prefix: string, leaf: string) -> bool {
+	if len(prefix) == 0 {
+		return path == leaf
+	}
+	if len(path) != len(prefix) + 1 + len(leaf) {
+		return false
+	}
+	return path[:len(prefix)] == prefix && path[len(prefix)] == '.' && path[len(prefix) + 1:] == leaf
+}
+
+@(private = "file", require_results)
+_find_rank_in_fields :: proc "contextless" (
+	path: string,
+	parent_path: string,
+	fields: []Field_Spec,
+	cur_rank: ^int,
 ) -> (
-	offset: int,
+	rank: int,
 	found: bool,
 ) {
-	min_pos := len(src)
-	has_pos := false
-
-	for arr_key in ([2]string{"overrides", "boundaries"}) {
-		arr_entry, ok := toml.table_get(root, arr_key)
-		if !ok || arr_entry.value.kind != .Array || len(arr_entry.value.array) == 0 {
+	for i in 0 ..< len(fields) {
+		f := &fields[i]
+		if f.kind != .Table {
 			continue
 		}
-		for &elem in arr_entry.value.array {
-			if elem.kind == .Table && elem.table != nil && !sp.is_none(elem.table.header_span) {
-				p := int(elem.table.header_span.start)
-				if !has_pos || p < min_pos {
-					min_pos = p
-					has_pos = true
-				}
+		my_rank := cur_rank^
+		cur_rank^ += 1
+		if len(f.sub_section) > 0 {
+			if path == f.sub_section {
+				return my_rank, true
+			}
+			if r, ok := _find_rank_in_fields(path, f.sub_section, f.sub_fields, cur_rank); ok {
+				return r, true
+			}
+		} else {
+			if _match_dotted_path(path, parent_path, f.name) {
+				return my_rank, true
 			}
 		}
 	}
-	if !has_pos {
-		return len(src), false
-	}
+	return 0, false
+}
 
-	// Move to the beginning of the `[[overrides]]` line without walking into a leading UTF-8 BOM.
-	line_start := max(min_pos, bom_end)
+// Compute canonical schema rank for any section or subtable path directly from REGISTERED_SECTIONS:
+// workspace < check < fmt < lint < lint.rules < lint.complexity < map < test < test.mutate <
+// test.fuzz < test.e2e < test.e2e.chaos < overrides < boundaries < unknown.
+@(private = "file", require_results)
+_canonical_section_rank :: proc "contextless" (path: string) -> int {
+	cur_rank := 0
+	for i in 0 ..< len(REGISTERED_SECTIONS) {
+		spec := &REGISTERED_SECTIONS[i]
+		sec_rank := cur_rank
+		cur_rank += 1
+		if path == spec.name {
+			return sec_rank
+		}
+		if r, ok := _find_rank_in_fields(path, spec.name, spec.fields, &cur_rank); ok {
+			return r
+		}
+	}
+	if path == "overrides" || _is_section_descendant(path, "overrides") {
+		return cur_rank
+	}
+	if path == "boundaries" || _is_section_descendant(path, "boundaries") {
+		return cur_rank + 1
+	}
+	return cur_rank + 2
+}
+
+// Find the comment-preserving insertion offset immediately before a TOML header starting at `hdr_start`:
+// walks backward over immediately attached `# ...` comment lines while strictly respecting `bom_end`,
+// `min_attach` (previous section body or root-level entries), and line-1 `# mimir-template-sha256:`.
+@(private = "file", require_results)
+_find_header_attach_offset :: proc "contextless" (
+	src: string,
+	hdr_start: int,
+	bom_end: int,
+	min_attach: int,
+) -> int {
+	line_start := max(hdr_start, bom_end)
 	for line_start > bom_end && src[line_start - 1] != '\n' {
 		line_start -= 1
 	}
 
-	// Walk backward over immediately attached comment lines (`# ...`) directly above `[[overrides]]`.
+	floor := clamp(min_attach, bom_end, line_start)
 	attach := line_start
-	for attach > bom_end {
+	for attach > floor {
+		if src[attach - 1] != '\n' {
+			break
+		}
 		prev_end := attach - 1 // points at '\n'
-		if prev_end > bom_end && src[prev_end - 1] == '\r' {
+		if prev_end > floor && src[prev_end - 1] == '\r' {
 			prev_end -= 1
 		}
 		prev_start := prev_end
-		for prev_start > bom_end && src[prev_start - 1] != '\n' {
+		for prev_start > floor && src[prev_start - 1] != '\n' {
 			prev_start -= 1
 		}
-		// Never steal a line-1 managed SHA-256 header into the overrides comment block.
-		if prev_start == bom_end && strings.has_prefix(src[prev_start:prev_end], MANAGED_TEMPLATE_HASH_PREFIX) {
-			break
+		// Never steal a line-1 managed SHA-256 header into a section's comment block.
+		if prev_start == bom_end {
+			line := src[prev_start:prev_end]
+			if len(line) >= len(MANAGED_TEMPLATE_HASH_PREFIX) && line[:len(MANAGED_TEMPLATE_HASH_PREFIX)] == MANAGED_TEMPLATE_HASH_PREFIX {
+				break
+			}
 		}
 		p := prev_start
 		for p < prev_end && (src[p] == ' ' || src[p] == '\t') {
@@ -2137,8 +2299,266 @@ _find_first_overrides_insert_offset :: proc(
 		}
 		break
 	}
+	return attach
+}
 
-	return attach, true
+@(private = "file", require_results)
+_collect_doc_headers_walk :: proc(
+	a: ^arena.Arena,
+	tbl: ^toml.Table,
+	parent_path: string,
+	out: ^[dynamic]_Doc_Header,
+) -> bool {
+	if tbl == nil {
+		return true
+	}
+	for &e in tbl.entries {
+		if e.value.kind == .Table && e.value.table != nil {
+			sub := e.value.table
+			if sub.kind == .Inline {
+				continue
+			}
+			cur_path := e.key
+			if len(parent_path) > 0 {
+				p, err := arena.alloc_concat(a, parent_path, ".", e.key)
+				if err != nil {
+					return false
+				}
+				cur_path = p
+			}
+			if !sp.is_none(sub.header_span) {
+				if _, a_err := append(out, _Doc_Header{
+					path      = cur_path,
+					rank      = _canonical_section_rank(cur_path),
+					hdr_start = int(sub.header_span.start),
+					tbl       = sub,
+				}); a_err != .None {
+					return false
+				}
+			}
+			if !_collect_doc_headers_walk(a, sub, cur_path, out) {
+				return false
+			}
+		} else if e.value.kind == .Array {
+			cur_path := ""
+			for &el in e.value.array {
+				if el.kind != .Table || el.table == nil {
+					continue
+				}
+				if len(cur_path) == 0 {
+					cur_path = e.key
+					if len(parent_path) > 0 {
+						p, err := arena.alloc_concat(a, parent_path, ".", e.key)
+						if err != nil {
+							return false
+						}
+						cur_path = p
+					}
+				}
+				if !sp.is_none(el.table.header_span) {
+					if _, a_err := append(out, _Doc_Header{
+						path      = cur_path,
+						rank      = _canonical_section_rank(cur_path),
+						hdr_start = int(el.table.header_span.start),
+						tbl       = el.table,
+					}); a_err != .None {
+						return false
+					}
+				}
+				if !_collect_doc_headers_walk(a, el.table, cur_path, out) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// Collect every explicit TOML table/array-of-tables header in `root` sorted in document order,
+// precomputing each header's comment-preserving `attach_pos` and direct `body_end`.
+@(private = "file", require_results)
+_collect_doc_headers :: proc(
+	a: ^arena.Arena,
+	src: string,
+	root: ^toml.Table,
+	bom_end: int,
+	allocator: mem.Allocator,
+) -> (
+	headers: [dynamic]_Doc_Header,
+	ok: bool,
+) {
+	h_err: mem.Allocator_Error
+	headers, h_err = make([dynamic]_Doc_Header, 0, 16, allocator)
+	if h_err != .None {
+		return nil, false
+	}
+	if !_collect_doc_headers_walk(a, root, "", &headers) {
+		delete(headers)
+		return nil, false
+	}
+
+	// Insertion sort ascending by document header byte offset.
+	for i := 1; i < len(headers); i += 1 {
+		cur := headers[i]
+		j := i - 1
+		for j >= 0 && headers[j].hdr_start > cur.hdr_start {
+			headers[j + 1] = headers[j]
+			j -= 1
+		}
+		headers[j + 1] = cur
+	}
+
+	if len(headers) == 0 {
+		return headers, true
+	}
+
+	// Never let the first header's comment-preserving attach_pos cross above root-scope key-value entries.
+	first_hdr := headers[0].hdr_start
+	max_root_end := bom_end
+	for &e in root.entries {
+		if e.value.kind == .Table && e.value.table != nil &&
+		   (e.value.table.kind == .Standard || e.value.table.kind == .Implicit_Super) {
+			continue
+		}
+		if e.value.kind == .Array {
+			is_aot := false
+			for &el in e.value.array {
+				if el.kind == .Table && el.table != nil && !sp.is_none(el.table.header_span) {
+					is_aot = true
+					break
+				}
+			}
+			if is_aot {
+				continue
+			}
+		}
+		if !sp.is_none(e.span) {
+			e_end := int(e.span.end)
+			if e_end <= first_hdr && e_end > max_root_end {
+				max_root_end = e_end
+			}
+		}
+	}
+	root_entries_end := _line_full_end(src, max_root_end) if max_root_end > bom_end else bom_end
+
+	for i in 0 ..< len(headers) {
+		headers[i].body_end = _find_existing_section_insert_offset(src, root, headers[i].tbl)
+		min_attach := root_entries_end if i == 0 else headers[i - 1].body_end
+		headers[i].attach_pos = _find_header_attach_offset(src, headers[i].hdr_start, bom_end, min_attach)
+	}
+	return headers, true
+}
+
+@(private = "file", require_results)
+_after_header_offset :: proc "contextless" (src: string, headers: []_Doc_Header, idx: int) -> int {
+	if idx + 1 < len(headers) {
+		return headers[idx + 1].attach_pos
+	}
+	return len(src)
+}
+
+// Compute the logical, comment-preserving byte offset for inserting a missing `[section]` or
+// `[parent.subtable]` without ever reordering existing user sections or detaching leading comments.
+@(private = "file", require_results)
+_find_logical_section_insert_offset :: proc "contextless" (
+	src: string,
+	headers: []_Doc_Header,
+	section_path: string,
+	rank: int,
+) -> int {
+	// 1. Synthesized implicit-super header (e.g. `[lint]` when `[lint.rules]` exists, or `[test]`
+	//    when `[test.e2e]` exists): insert directly before its first existing descendant header.
+	for h in headers {
+		if _is_section_descendant(h.path, section_path) {
+			return h.attach_pos
+		}
+	}
+
+	// 2. Nested subtable (e.g. `[test.e2e.chaos]`, `[test.fuzz]`, `[lint.complexity]`, `[lint.rules]`):
+	//    walk up the ancestor chain to stay logically grouped with the parent (and ordered relative to
+	//    contiguous existing sibling subtables), backing up over the next section's attached comments.
+	anc := _parent_section_path(section_path)
+	for len(anc) > 0 {
+		// 2a. Explicit parent header exists in the document.
+		parent_idx := -1
+		for h, idx in headers {
+			if h.path == anc {
+				parent_idx = idx
+				break
+			}
+		}
+		if parent_idx >= 0 {
+			anchor := parent_idx
+			for k := parent_idx + 1; k < len(headers); k += 1 {
+				if !_is_section_descendant(headers[k].path, anc) {
+					break
+				}
+				if headers[k].rank > rank {
+					break
+				}
+				anchor = k
+			}
+			return _after_header_offset(src, headers, anchor)
+		}
+
+		// 2b. Parent is implicit-super (no explicit header, e.g. only `[test.e2e]` exists):
+		//     position relative to its contiguous existing descendant headers in canonical rank order.
+		first_desc := -1
+		for h, idx in headers {
+			if _is_section_descendant(h.path, anc) {
+				first_desc = idx
+				break
+			}
+		}
+		if first_desc >= 0 {
+			last_earlier := -1
+			for k := first_desc; k < len(headers) && _is_section_descendant(headers[k].path, anc); k += 1 {
+				if headers[k].rank > rank {
+					if last_earlier >= 0 {
+						return _after_header_offset(src, headers, last_earlier)
+					}
+					return headers[k].attach_pos
+				}
+				last_earlier = k
+			}
+			if last_earlier >= 0 {
+				return _after_header_offset(src, headers, last_earlier)
+			}
+		}
+
+		anc = _parent_section_path(anc)
+	}
+
+	// 3. Top-level missing section (or subtable with no explicit ancestor headers, e.g. dotted root):
+	//    insert before the first existing header with strictly greater canonical rank (including
+	//    `[[overrides]]` / `[[boundaries]]`), preserving its attached comments, or at EOF.
+	for h in headers {
+		if h.rank > rank {
+			return h.attach_pos
+		}
+	}
+	return len(src)
+}
+
+@(private = "file", require_results)
+_append_pending_section :: proc(
+	src: string,
+	headers: []_Doc_Header,
+	pending: ^[dynamic]_Pending_Section,
+	section_path: string,
+	block_text: string,
+) -> bool {
+	rank := _canonical_section_rank(section_path)
+	offset := _find_logical_section_insert_offset(src, headers, section_path, rank)
+	if _, err := append(pending, _Pending_Section{
+		offset = offset,
+		rank   = rank,
+		seq    = len(pending^),
+		text   = block_text,
+	}); err != .None {
+		return false
+	}
+	return true
 }
 
 // =============================================================================
