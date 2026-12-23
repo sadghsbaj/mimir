@@ -364,13 +364,15 @@ _is_callable_then_method :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: c
 	if h == nil {
 		return false
 	}
+	sym := h.symbol
 	#partial switch h.kind {
 	case .Union:
 		u := ct.store_union(ta, tid)
 		if u == nil {
 			return false
 		}
-		for m in u.types {
+		u_types := u.types
+		for m in u_types {
 			if _is_callable_then_method(ta, c, m, depth + 1) {
 				return true
 			}
@@ -381,7 +383,8 @@ _is_callable_then_method :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: c
 		if inter == nil {
 			return false
 		}
-		for m in inter.types {
+		inter_types := inter.types
+		for m in inter_types {
 			if _is_callable_then_method(ta, c, m, depth + 1) {
 				return true
 			}
@@ -411,7 +414,7 @@ _is_callable_then_method :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: c
 			}
 			return false
 		}
-		if _symbol_name_str(c, h.symbol) == "Function" {
+		if _symbol_name_str(c, sym) == "Function" {
 			return true
 		}
 	}
@@ -430,6 +433,7 @@ _type_can_be_callable :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.T
 	if h == nil {
 		return false
 	}
+	sym := h.symbol
 	#partial switch h.kind {
 	case .Type_Parameter:
 		return true
@@ -438,7 +442,8 @@ _type_can_be_callable :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.T
 		if u == nil {
 			return false
 		}
-		for m in u.types {
+		u_types := u.types
+		for m in u_types {
 			if _type_can_be_callable(ta, c, m, depth + 1) {
 				return true
 			}
@@ -448,7 +453,8 @@ _type_can_be_callable :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.T
 		if inter == nil {
 			return false
 		}
-		for m in inter.types {
+		inter_types := inter.types
+		for m in inter_types {
 			if _type_can_be_callable(ta, c, m, depth + 1) {
 				return true
 			}
@@ -459,7 +465,7 @@ _type_can_be_callable :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.T
 		if obj != nil && len(ct.object_call_sigs(ta, obj)) > 0 {
 			return true
 		}
-		if _symbol_name_str(c, h.symbol) == "Function" {
+		if _symbol_name_str(c, sym) == "Function" {
 			return true
 		}
 	}

@@ -172,10 +172,10 @@ combine_mappers :: proc(s: ^Type_Store, m1, m2: Mapper_Id) -> (Mapper_Id, mem.Al
 // Return pointer to the Type_Mapper for id, or nil for MAPPER_ID_NONE / out-of-bounds.
 @(require_results)
 store_mapper :: #force_inline proc "contextless" (s: ^Type_Store, id: Mapper_Id) -> ^Type_Mapper {
-	if s == nil || id == MAPPER_ID_NONE || int(id) >= len(s.mappers) {
+	if s == nil || id == MAPPER_ID_NONE || int(id) >= paged_pool_len(&s.mappers) {
 		return nil
 	}
-	return &s.mappers[id]
+	return paged_pool_get(&s.mappers, int(id))
 }
 
 // Look up the direct mapping of type parameter `param_id` through `mapper_id`.
@@ -202,11 +202,11 @@ _mapper_lookup_depth :: proc "contextless" (
 	if s == nil || mapper_id == MAPPER_ID_NONE || param_id == TYPE_NONE || depth >= MAX_MAPPER_DEPTH {
 		return TYPE_NONE, false
 	}
-	if int(mapper_id) >= len(s.mappers) {
+	if int(mapper_id) >= paged_pool_len(&s.mappers) {
 		return TYPE_NONE, false
 	}
 
-	m := s.mappers[mapper_id]
+	m := paged_pool_get(&s.mappers, int(mapper_id))^
 	switch m.kind {
 	case .Identity:
 		return TYPE_NONE, false
@@ -276,7 +276,7 @@ _intern_mapper :: proc(
 				break
 			}
 			if bk.hash == h {
-				existing := s.mappers[bk.id]
+				existing := paged_pool_get(&s.mappers, int(bk.id))^
 				if existing.kind == kind && existing.a == a && existing.b == b {
 					return bk.id, nil
 				}
@@ -285,8 +285,8 @@ _intern_mapper :: proc(
 		}
 	}
 
-	id := Mapper_Id(len(s.mappers))
-	_, err := append(&s.mappers, Type_Mapper{
+	id := Mapper_Id(paged_pool_len(&s.mappers))
+	_, err := paged_pool_append(&s.mappers, Type_Mapper{
 		kind = kind,
 		a    = a,
 		b    = b,

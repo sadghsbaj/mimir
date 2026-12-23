@@ -1689,7 +1689,7 @@ test_valibot_guard_and_deep_readonly_anti_explosion :: proc(t: ^testing.T) {
 	_alg_expect_ok(t, &res)
 	testing.expect(
 		t,
-		len(res.checker.store.headers) < 2000,
+		ct.store_type_count(&res.checker.store) < 2000,
 		"GuardAction + DeepReadonly must not explode Type_Store allocations",
 	)
 }

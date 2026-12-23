@@ -3124,11 +3124,12 @@ _collect_signatures_buf :: proc(
 		if inter == nil {
 			return
 		}
-		if construct && len(inter.types) > 1 {
-			_collect_intersection_construct_sigs_buf(c, inter.types, out)
+		inter_types := inter.types
+		if construct && len(inter_types) > 1 {
+			_collect_intersection_construct_sigs_buf(c, inter_types, out)
 			return
 		}
-		for m in inter.types {
+		for m in inter_types {
 			_collect_signatures_buf(c, m, construct, out)
 		}
 	case .Type_Parameter:

@@ -134,39 +134,39 @@ Symbol_Name_Table :: struct {
 // Data-oriented, dual-allocator Type Store owning all canonicalized types, payloads,
 // signatures, composable mappers, and interning tables:
 //   - `arena_alloc`: append-only, never-resized immutable slices, Type_List slabs, and interned strings.
-//   - `pool_alloc`:  all growing [dynamic] pools, rehashing intern tables, and scratch buffers
-//                    (reclaiming old slabs immediately instead of leaking into bump arenas).
+//   - `pool_alloc`:  pointer-stable Paged_Pool value slabs, rehashing intern tables, and scratch buffers
+//                    (reclaiming old slabs immediately while guaranteeing stable element pointers).
 Type_Store :: struct {
 	arena_alloc:         mem.Allocator,
 	pool_alloc:          mem.Allocator,
 	arena_supports_free: bool,
 
-	// Hot 24-byte headers indexed directly by Type_Id (pool_alloc).
-	headers: [dynamic]Type_Header,
+	// Hot 24-byte headers indexed directly by Type_Id (pointer-stable Paged_Pool, 512/chunk = 12 KiB).
+	headers: Paged_Pool(Type_Header, 9),
 
-	// Dense per-kind payload pools indexed by Type_Header.payload_idx (pool_alloc).
-	literals:          [dynamic]Literal_Data,
-	unique_symbols:    [dynamic]Unique_Symbol_Data,
-	objects:           [dynamic]Object_Type_Data,
-	members:           [dynamic]Structured_Members, // index 0 = MEMBERS_ID_NONE sentinel (pool_alloc)
-	object_cold:       Object_Cold_Table,           // sparse cold fields (<2% of objects) (pool_alloc)
-	tuples:            [dynamic]Tuple_Data,
-	unions:            [dynamic]Union_Data,
-	intersections:     [dynamic]Intersection_Data,
-	type_params:       [dynamic]Type_Param_Data,
-	index_types:       [dynamic]Index_Type_Data,
-	indexed_accesses:  [dynamic]Indexed_Access_Data,
-	conditionals:      [dynamic]Conditional_Data,
-	mapped_types:      [dynamic]Mapped_Data,
-	template_literals: [dynamic]Template_Literal_Data,
-	string_mappings:   [dynamic]String_Mapping_Data,
-	substitutions:     [dynamic]Substitution_Data,
+	// Dense per-kind payload pools indexed by Type_Header.payload_idx (pointer-stable Paged_Pools).
+	literals:          Paged_Pool(Literal_Data, 7),
+	unique_symbols:    Paged_Pool(Unique_Symbol_Data, 6),
+	objects:           Paged_Pool(Object_Type_Data, 8),
+	members:           Paged_Pool(Structured_Members, 7), // index 0 = MEMBERS_ID_NONE sentinel
+	object_cold:       Object_Cold_Table,                 // sparse cold fields (<2% of objects) (pool_alloc)
+	tuples:            Paged_Pool(Tuple_Data, 6),
+	unions:            Paged_Pool(Union_Data, 8),
+	intersections:     Paged_Pool(Intersection_Data, 7),
+	type_params:       Paged_Pool(Type_Param_Data, 7),
+	index_types:       Paged_Pool(Index_Type_Data, 6),
+	indexed_accesses:  Paged_Pool(Indexed_Access_Data, 6),
+	conditionals:      Paged_Pool(Conditional_Data, 6),
+	mapped_types:      Paged_Pool(Mapped_Data, 6),
+	template_literals: Paged_Pool(Template_Literal_Data, 6),
+	string_mappings:   Paged_Pool(String_Mapping_Data, 6),
+	substitutions:     Paged_Pool(Substitution_Data, 6),
 
-	// Call/construct signatures (index 0 reserved as SIG_ID_NONE) (pool_alloc).
-	signatures: [dynamic]Signature,
+	// Call/construct signatures (index 0 reserved as SIG_ID_NONE) (pointer-stable Paged_Pool).
+	signatures: Paged_Pool(Signature, 8),
 
-	// Composable value-interned substitution mappers (index 0 reserved as MAPPER_ID_NONE) (pool_alloc).
-	mappers:       [dynamic]Type_Mapper,
+	// Composable value-interned substitution mappers (index 0 reserved as MAPPER_ID_NONE).
+	mappers:       Paged_Pool(Type_Mapper, 8),
 	mapper_intern: Mapper_Intern_Table,
 
 	// Interned immutable []Type_Id pool (index 0 reserved as TYPE_LIST_NONE).
@@ -218,70 +218,60 @@ store_init :: proc(
 	s.pool_alloc = pool_alloc
 	s.arena_supports_free = .Free in mem.query_features(arena_alloc)
 
-	headers, h_err := make([dynamic]Type_Header, int(TYPE_FIRST_DYNAMIC), 128, pool_alloc)
-	if h_err != nil {
-		return h_err
-	}
-	s.headers = headers
-
-	literals, l_err := make([dynamic]Literal_Data, 2, 32, pool_alloc)
-	if l_err != nil {
-		store_destroy(s)
-		return l_err
-	}
-	s.literals = literals
-
-	objects, o_err := make([dynamic]Object_Type_Data, 1, 64, pool_alloc)
-	if o_err != nil {
-		store_destroy(s)
-		return o_err
-	}
-	s.objects = objects
-
-	members, mem_err := make([dynamic]Structured_Members, 1, 32, pool_alloc)
-	if mem_err != nil {
-		store_destroy(s)
-		return mem_err
-	}
-	s.members = members
-
-	sigs, sig_err := make([dynamic]Signature, 1, 32, pool_alloc)
-	if sig_err != nil {
-		store_destroy(s)
-		return sig_err
-	}
-	s.signatures = sigs
-
-	mappers, m_err := make([dynamic]Type_Mapper, 1, 32, pool_alloc)
-	if m_err != nil {
-		store_destroy(s)
-		return m_err
-	}
-	s.mappers = mappers
-
-	// Initialize remaining dynamic arrays with explicit pool_alloc.
-	s.unique_symbols = make([dynamic]Unique_Symbol_Data, 0, 0, pool_alloc)
-	s.tuples = make([dynamic]Tuple_Data, 0, 0, pool_alloc)
-	s.unions = make([dynamic]Union_Data, 0, 0, pool_alloc)
-	s.intersections = make([dynamic]Intersection_Data, 0, 0, pool_alloc)
-	s.type_params = make([dynamic]Type_Param_Data, 0, 0, pool_alloc)
-	s.index_types = make([dynamic]Index_Type_Data, 0, 0, pool_alloc)
-	s.indexed_accesses = make([dynamic]Indexed_Access_Data, 0, 0, pool_alloc)
-	s.conditionals = make([dynamic]Conditional_Data, 0, 0, pool_alloc)
-	s.mapped_types = make([dynamic]Mapped_Data, 0, 0, pool_alloc)
-	s.template_literals = make([dynamic]Template_Literal_Data, 0, 0, pool_alloc)
-	s.string_mappings = make([dynamic]String_Mapping_Data, 0, 0, pool_alloc)
-	s.substitutions = make([dynamic]Substitution_Data, 0, 0, pool_alloc)
+	// Initialize all 18 pointer-stable Paged_Pools with explicit pool_alloc (0 upfront bytes for sparse pools).
+	paged_pool_init(&s.headers, pool_alloc)
+	paged_pool_init(&s.literals, pool_alloc)
+	paged_pool_init(&s.unique_symbols, pool_alloc)
+	paged_pool_init(&s.objects, pool_alloc)
+	paged_pool_init(&s.members, pool_alloc)
+	paged_pool_init(&s.tuples, pool_alloc)
+	paged_pool_init(&s.unions, pool_alloc)
+	paged_pool_init(&s.intersections, pool_alloc)
+	paged_pool_init(&s.type_params, pool_alloc)
+	paged_pool_init(&s.index_types, pool_alloc)
+	paged_pool_init(&s.indexed_accesses, pool_alloc)
+	paged_pool_init(&s.conditionals, pool_alloc)
+	paged_pool_init(&s.mapped_types, pool_alloc)
+	paged_pool_init(&s.template_literals, pool_alloc)
+	paged_pool_init(&s.string_mappings, pool_alloc)
+	paged_pool_init(&s.substitutions, pool_alloc)
+	paged_pool_init(&s.signatures, pool_alloc)
+	paged_pool_init(&s.mappers, pool_alloc)
 	s.owned_strings = make([dynamic]string, 0, 0, pool_alloc)
 
+	if err := paged_pool_resize_zeroed(&s.headers, int(TYPE_FIRST_DYNAMIC)); err != nil {
+		store_destroy(s)
+		return err
+	}
+	if err := paged_pool_resize_zeroed(&s.literals, 2); err != nil {
+		store_destroy(s)
+		return err
+	}
+	if err := paged_pool_resize_zeroed(&s.objects, 1); err != nil {
+		store_destroy(s)
+		return err
+	}
+	if err := paged_pool_resize_zeroed(&s.members, 1); err != nil {
+		store_destroy(s)
+		return err
+	}
+	if err := paged_pool_resize_zeroed(&s.signatures, 1); err != nil {
+		store_destroy(s)
+		return err
+	}
+	if err := paged_pool_resize_zeroed(&s.mappers, 1); err != nil {
+		store_destroy(s)
+		return err
+	}
+
 	// Pre-populate boolean literal payloads at indices 0 (true) and 1 (false).
-	s.literals[0] = Literal_Data{
+	paged_pool_get(&s.literals, 0)^ = Literal_Data{
 		raw_text     = "true",
 		regular_type = TYPE_TRUE,
 		kind         = .Boolean,
 		bool_val     = true,
 	}
-	s.literals[1] = Literal_Data{
+	paged_pool_get(&s.literals, 1)^ = Literal_Data{
 		raw_text     = "false",
 		regular_type = TYPE_FALSE,
 		kind         = .Boolean,
@@ -289,46 +279,46 @@ store_init :: proc(
 	}
 
 	// Pre-populate empty object payload at index 0.
-	s.objects[0] = Object_Type_Data{
+	paged_pool_get(&s.objects, 0)^ = Object_Type_Data{
 		name = str.ATOM_NONE,
 	}
 
 	// Seed reserved intrinsic singleton headers (0..=23).
-	s.headers[TYPE_NONE] = Type_Header{kind = .Intrinsic, flags = {}}
-	s.headers[TYPE_ERROR] = Type_Header{kind = .Intrinsic, flags = {.Any, .Error_Flag}}
-	s.headers[TYPE_ANY] = Type_Header{kind = .Intrinsic, flags = {.Any}}
-	s.headers[TYPE_UNKNOWN] = Type_Header{kind = .Intrinsic, flags = {.Unknown}}
-	s.headers[TYPE_NEVER] = Type_Header{kind = .Intrinsic, flags = {.Never}}
-	s.headers[TYPE_VOID] = Type_Header{kind = .Intrinsic, flags = {.Void}}
-	s.headers[TYPE_UNDEFINED] = Type_Header{kind = .Intrinsic, flags = {.Undefined}}
-	s.headers[TYPE_NULL] = Type_Header{kind = .Intrinsic, flags = {.Null}}
-	s.headers[TYPE_STRING] = Type_Header{kind = .Intrinsic, flags = {.String}}
-	s.headers[TYPE_NUMBER] = Type_Header{kind = .Intrinsic, flags = {.Number}}
-	s.headers[TYPE_BIGINT] = Type_Header{kind = .Intrinsic, flags = {.BigInt}}
-	s.headers[TYPE_BOOLEAN] = Type_Header{kind = .Intrinsic, flags = {.Boolean}}
-	s.headers[TYPE_TRUE] = Type_Header{kind = .Literal, flags = {.Boolean_Literal}, payload_idx = 0}
-	s.headers[TYPE_FALSE] = Type_Header{kind = .Literal, flags = {.Boolean_Literal}, payload_idx = 1}
-	s.headers[TYPE_ES_SYMBOL] = Type_Header{kind = .Intrinsic, flags = {.ES_Symbol}}
-	s.headers[TYPE_NON_PRIMITIVE_OBJECT] = Type_Header{kind = .Intrinsic, flags = {.Non_Primitive}}
-	s.headers[TYPE_EMPTY_OBJECT] = Type_Header{
+	paged_pool_get(&s.headers, int(TYPE_NONE))^ = Type_Header{kind = .Intrinsic, flags = {}}
+	paged_pool_get(&s.headers, int(TYPE_ERROR))^ = Type_Header{kind = .Intrinsic, flags = {.Any, .Error_Flag}}
+	paged_pool_get(&s.headers, int(TYPE_ANY))^ = Type_Header{kind = .Intrinsic, flags = {.Any}}
+	paged_pool_get(&s.headers, int(TYPE_UNKNOWN))^ = Type_Header{kind = .Intrinsic, flags = {.Unknown}}
+	paged_pool_get(&s.headers, int(TYPE_NEVER))^ = Type_Header{kind = .Intrinsic, flags = {.Never}}
+	paged_pool_get(&s.headers, int(TYPE_VOID))^ = Type_Header{kind = .Intrinsic, flags = {.Void}}
+	paged_pool_get(&s.headers, int(TYPE_UNDEFINED))^ = Type_Header{kind = .Intrinsic, flags = {.Undefined}}
+	paged_pool_get(&s.headers, int(TYPE_NULL))^ = Type_Header{kind = .Intrinsic, flags = {.Null}}
+	paged_pool_get(&s.headers, int(TYPE_STRING))^ = Type_Header{kind = .Intrinsic, flags = {.String}}
+	paged_pool_get(&s.headers, int(TYPE_NUMBER))^ = Type_Header{kind = .Intrinsic, flags = {.Number}}
+	paged_pool_get(&s.headers, int(TYPE_BIGINT))^ = Type_Header{kind = .Intrinsic, flags = {.BigInt}}
+	paged_pool_get(&s.headers, int(TYPE_BOOLEAN))^ = Type_Header{kind = .Intrinsic, flags = {.Boolean}}
+	paged_pool_get(&s.headers, int(TYPE_TRUE))^ = Type_Header{kind = .Literal, flags = {.Boolean_Literal}, payload_idx = 0}
+	paged_pool_get(&s.headers, int(TYPE_FALSE))^ = Type_Header{kind = .Literal, flags = {.Boolean_Literal}, payload_idx = 1}
+	paged_pool_get(&s.headers, int(TYPE_ES_SYMBOL))^ = Type_Header{kind = .Intrinsic, flags = {.ES_Symbol}}
+	paged_pool_get(&s.headers, int(TYPE_NON_PRIMITIVE_OBJECT))^ = Type_Header{kind = .Intrinsic, flags = {.Non_Primitive}}
+	paged_pool_get(&s.headers, int(TYPE_EMPTY_OBJECT))^ = Type_Header{
 		kind         = .Object,
 		flags        = {.Object},
 		object_flags = {.Anonymous, .Members_Resolved, .Base_Types_Resolved},
 		payload_idx  = 0,
 	}
-	s.headers[TYPE_SILENT_NEVER] = Type_Header{kind = .Intrinsic, flags = {.Never}}
-	s.headers[TYPE_AUTO] = Type_Header{kind = .Intrinsic, flags = {.Any}}
-	s.headers[TYPE_WILDCARD] = Type_Header{kind = .Intrinsic, flags = {.Any}}
-	s.headers[TYPE_MARKER_SUPER] = Type_Header{kind = .Intrinsic, flags = {}}
-	s.headers[TYPE_MARKER_SUB] = Type_Header{kind = .Intrinsic, flags = {}}
-	s.headers[TYPE_MARKER_OTHER] = Type_Header{kind = .Intrinsic, flags = {}}
-	s.headers[23] = Type_Header{kind = .Intrinsic, flags = {}}
+	paged_pool_get(&s.headers, int(TYPE_SILENT_NEVER))^ = Type_Header{kind = .Intrinsic, flags = {.Never}}
+	paged_pool_get(&s.headers, int(TYPE_AUTO))^ = Type_Header{kind = .Intrinsic, flags = {.Any}}
+	paged_pool_get(&s.headers, int(TYPE_WILDCARD))^ = Type_Header{kind = .Intrinsic, flags = {.Any}}
+	paged_pool_get(&s.headers, int(TYPE_MARKER_SUPER))^ = Type_Header{kind = .Intrinsic, flags = {}}
+	paged_pool_get(&s.headers, int(TYPE_MARKER_SUB))^ = Type_Header{kind = .Intrinsic, flags = {}}
+	paged_pool_get(&s.headers, int(TYPE_MARKER_OTHER))^ = Type_Header{kind = .Intrinsic, flags = {}}
+	paged_pool_get(&s.headers, 23)^ = Type_Header{kind = .Intrinsic, flags = {}}
 
 	return nil
 }
 
-// Pre-reserve Type_Store dynamic pools for multi-file programs so arena-backed stores
-// avoid repeated slab-leaking doubling resizes during checking.
+// Pre-reserve only the tiny outer chunk-pointer arrays for multi-file programs
+// (zero wasted upfront element slabs).
 store_reserve_for_program :: proc(s: ^Type_Store, file_count: int) {
 	if s == nil || file_count < 16 {
 		return
@@ -348,17 +338,17 @@ store_reserve_for_program :: proc(s: ^Type_Store, file_count: int) {
 		est_sigs = clamp(file_count * 16, 512, 8192)
 	}
 
-	_ = non_zero_reserve(&s.headers, est_headers)
-	_ = non_zero_reserve(&s.objects, est_objects)
-	_ = non_zero_reserve(&s.members, est_members)
-	_ = non_zero_reserve(&s.signatures, est_sigs)
-	_ = non_zero_reserve(&s.mappers, est_mappers)
-	_ = non_zero_reserve(&s.literals, est_lits)
-	_ = non_zero_reserve(&s.unions, est_unions)
-	_ = non_zero_reserve(&s.intersections, est_unions)
-	_ = non_zero_reserve(&s.type_params, est_tparams)
+	_ = paged_pool_reserve_chunks(&s.headers, est_headers)
+	_ = paged_pool_reserve_chunks(&s.objects, est_objects)
+	_ = paged_pool_reserve_chunks(&s.members, est_members)
+	_ = paged_pool_reserve_chunks(&s.signatures, est_sigs)
+	_ = paged_pool_reserve_chunks(&s.mappers, est_mappers)
+	_ = paged_pool_reserve_chunks(&s.literals, est_lits)
+	_ = paged_pool_reserve_chunks(&s.unions, est_unions)
+	_ = paged_pool_reserve_chunks(&s.intersections, est_unions)
+	_ = paged_pool_reserve_chunks(&s.type_params, est_tparams)
 	if file_count >= 64 {
-		_ = non_zero_reserve(&s.index_types, clamp(file_count * 2, 64, 512))
+		_ = paged_pool_reserve_chunks(&s.index_types, clamp(file_count * 2, 64, 512))
 	}
 }
 
@@ -370,25 +360,25 @@ store_heap_bytes :: proc "contextless" (s: ^Type_Store) -> uint {
 		return 0
 	}
 	total := s.member_heap_bytes
-	total += uint(cap(s.headers)) * size_of(Type_Header)
-	total += uint(cap(s.literals)) * size_of(Literal_Data)
-	total += uint(cap(s.unique_symbols)) * size_of(Unique_Symbol_Data)
-	total += uint(cap(s.objects)) * size_of(Object_Type_Data)
-	total += uint(cap(s.members)) * size_of(Structured_Members)
+	total += paged_pool_bytes(&s.headers)
+	total += paged_pool_bytes(&s.literals)
+	total += paged_pool_bytes(&s.unique_symbols)
+	total += paged_pool_bytes(&s.objects)
+	total += paged_pool_bytes(&s.members)
 	total += uint(len(s.object_cold.entries)) * size_of(Object_Cold_Data)
-	total += uint(cap(s.tuples)) * size_of(Tuple_Data)
-	total += uint(cap(s.unions)) * size_of(Union_Data)
-	total += uint(cap(s.intersections)) * size_of(Intersection_Data)
-	total += uint(cap(s.type_params)) * size_of(Type_Param_Data)
-	total += uint(cap(s.index_types)) * size_of(Index_Type_Data)
-	total += uint(cap(s.indexed_accesses)) * size_of(Indexed_Access_Data)
-	total += uint(cap(s.conditionals)) * size_of(Conditional_Data)
-	total += uint(cap(s.mapped_types)) * size_of(Mapped_Data)
-	total += uint(cap(s.template_literals)) * size_of(Template_Literal_Data)
-	total += uint(cap(s.string_mappings)) * size_of(String_Mapping_Data)
-	total += uint(cap(s.substitutions)) * size_of(Substitution_Data)
-	total += uint(cap(s.signatures)) * size_of(Signature)
-	total += uint(cap(s.mappers)) * size_of(Type_Mapper)
+	total += paged_pool_bytes(&s.tuples)
+	total += paged_pool_bytes(&s.unions)
+	total += paged_pool_bytes(&s.intersections)
+	total += paged_pool_bytes(&s.type_params)
+	total += paged_pool_bytes(&s.index_types)
+	total += paged_pool_bytes(&s.indexed_accesses)
+	total += paged_pool_bytes(&s.conditionals)
+	total += paged_pool_bytes(&s.mapped_types)
+	total += paged_pool_bytes(&s.template_literals)
+	total += paged_pool_bytes(&s.string_mappings)
+	total += paged_pool_bytes(&s.substitutions)
+	total += paged_pool_bytes(&s.signatures)
+	total += paged_pool_bytes(&s.mappers)
 	total += uint(len(s.mapper_intern.buckets)) * size_of(Mapper_Intern_Bucket)
 	total += uint(cap(s.type_lists.slabs)) * size_of([]Type_Id)
 	total += uint(cap(s.type_lists.singleton_slabs)) * size_of([]Type_Id)
@@ -421,10 +411,11 @@ store_destroy :: proc(s: ^Type_Store) {
 		return
 	}
 	if s.arena_supports_free && s.arena_alloc.procedure != nil {
-		for &m in s.members {
-			_members_free_slices(s, &m, free_arena = true)
+		for i in 0 ..< paged_pool_len(&s.members) {
+			_members_free_slices(s, paged_pool_get(&s.members, i), free_arena = true)
 		}
-		for &tup in s.tuples {
+		for i in 0 ..< paged_pool_len(&s.tuples) {
+			tup := paged_pool_get(&s.tuples, i)
 			if tup.elem_types != nil {
 				delete(tup.elem_types, s.arena_alloc)
 			}
@@ -435,22 +426,26 @@ store_destroy :: proc(s: ^Type_Store) {
 				delete(tup.elem_names, s.arena_alloc)
 			}
 		}
-		for &u in s.unions {
+		for i in 0 ..< paged_pool_len(&s.unions) {
+			u := paged_pool_get(&s.unions, i)
 			if u.types != nil {
 				delete(u.types, s.arena_alloc)
 			}
 		}
-		for &inter in s.intersections {
+		for i in 0 ..< paged_pool_len(&s.intersections) {
+			inter := paged_pool_get(&s.intersections, i)
 			if inter.types != nil {
 				delete(inter.types, s.arena_alloc)
 			}
 		}
-		for &cond in s.conditionals {
+		for i in 0 ..< paged_pool_len(&s.conditionals) {
+			cond := paged_pool_get(&s.conditionals, i)
 			if cond.infer_params != nil {
 				delete(cond.infer_params, s.arena_alloc)
 			}
 		}
-		for &tpl in s.template_literals {
+		for i in 0 ..< paged_pool_len(&s.template_literals) {
+			tpl := paged_pool_get(&s.template_literals, i)
 			if tpl.texts != nil {
 				delete(tpl.texts, s.arena_alloc)
 			}
@@ -458,7 +453,8 @@ store_destroy :: proc(s: ^Type_Store) {
 				delete(tpl.types, s.arena_alloc)
 			}
 		}
-		for &sig in s.signatures {
+		for i in 0 ..< paged_pool_len(&s.signatures) {
+			sig := paged_pool_get(&s.signatures, i)
 			if sig.type_params != nil {
 				delete(sig.type_params, s.arena_alloc)
 			}
@@ -478,36 +474,37 @@ store_destroy :: proc(s: ^Type_Store) {
 			}
 		}
 	} else if s.any_heap_member_slices && s.pool_alloc.procedure != nil {
-		for &m in s.members {
+		for i in 0 ..< paged_pool_len(&s.members) {
+			m := paged_pool_get(&s.members, i)
 			if m.heap_mask != {} {
-				_members_free_slices(s, &m, free_arena = false)
+				_members_free_slices(s, m, free_arena = false)
 			}
 		}
 	}
 
 	if s.pool_alloc.procedure != nil {
 		delete(s.owned_strings)
-		delete(s.headers)
-		delete(s.literals)
-		delete(s.unique_symbols)
-		delete(s.objects)
-		delete(s.members)
+		paged_pool_destroy(&s.headers)
+		paged_pool_destroy(&s.literals)
+		paged_pool_destroy(&s.unique_symbols)
+		paged_pool_destroy(&s.objects)
+		paged_pool_destroy(&s.members)
 		if s.object_cold.entries != nil {
 			delete(s.object_cold.entries, s.pool_alloc)
 		}
-		delete(s.tuples)
-		delete(s.unions)
-		delete(s.intersections)
-		delete(s.type_params)
-		delete(s.index_types)
-		delete(s.indexed_accesses)
-		delete(s.conditionals)
-		delete(s.mapped_types)
-		delete(s.template_literals)
-		delete(s.string_mappings)
-		delete(s.substitutions)
-		delete(s.signatures)
-		delete(s.mappers)
+		paged_pool_destroy(&s.tuples)
+		paged_pool_destroy(&s.unions)
+		paged_pool_destroy(&s.intersections)
+		paged_pool_destroy(&s.type_params)
+		paged_pool_destroy(&s.index_types)
+		paged_pool_destroy(&s.indexed_accesses)
+		paged_pool_destroy(&s.conditionals)
+		paged_pool_destroy(&s.mapped_types)
+		paged_pool_destroy(&s.template_literals)
+		paged_pool_destroy(&s.string_mappings)
+		paged_pool_destroy(&s.substitutions)
+		paged_pool_destroy(&s.signatures)
+		paged_pool_destroy(&s.mappers)
 
 		_mapper_intern_destroy(&s.mapper_intern, s.pool_alloc)
 		_type_list_pool_destroy(&s.type_lists, s.pool_alloc)
@@ -542,169 +539,189 @@ store_destroy :: proc(s: ^Type_Store) {
 // ============================================================================
 
 @(require_results)
+store_type_count :: #force_inline proc "contextless" (s: ^Type_Store) -> int {
+	return paged_pool_len(&s.headers) if s != nil else 0
+}
+
+@(require_results)
+store_sig_count :: #force_inline proc "contextless" (s: ^Type_Store) -> int {
+	return paged_pool_len(&s.signatures) if s != nil else 0
+}
+
+@(require_results)
+store_object_count :: #force_inline proc "contextless" (s: ^Type_Store) -> int {
+	return paged_pool_len(&s.objects) if s != nil else 0
+}
+
+@(require_results)
+store_mapper_count :: #force_inline proc "contextless" (s: ^Type_Store) -> int {
+	return paged_pool_len(&s.mappers) if s != nil else 0
+}
+
+@(require_results)
 store_header :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Type_Header {
-	if s == nil || int(id) >= len(s.headers) {
+	if s == nil || int(id) >= paged_pool_len(&s.headers) {
 		return nil
 	}
-	return &s.headers[id]
+	return paged_pool_get(&s.headers, int(id))
 }
 
 @(require_results)
 store_flags :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> Type_Flags {
-	if s == nil || int(id) >= len(s.headers) {
+	if s == nil || int(id) >= paged_pool_len(&s.headers) {
 		return {}
 	}
-	return s.headers[id].flags
+	return paged_pool_get(&s.headers, int(id)).flags
 }
 
 @(require_results)
 store_object_flags :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> Object_Flags {
-	if s == nil || int(id) >= len(s.headers) {
+	if s == nil || int(id) >= paged_pool_len(&s.headers) {
 		return {}
 	}
-	return s.headers[id].object_flags
+	return paged_pool_get(&s.headers, int(id)).object_flags
 }
 
 @(require_results)
 store_kind :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> Type_Kind {
-	if s == nil || int(id) >= len(s.headers) {
+	if s == nil || int(id) >= paged_pool_len(&s.headers) {
 		return .Intrinsic
 	}
-	return s.headers[id].kind
+	return paged_pool_get(&s.headers, int(id)).kind
 }
 
 @(require_results)
 store_literal :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Literal_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Literal || int(h.payload_idx) >= len(s.literals) {
+	if h == nil || h.kind != .Literal || int(h.payload_idx) >= paged_pool_len(&s.literals) {
 		return nil
 	}
-	return &s.literals[h.payload_idx]
+	return paged_pool_get(&s.literals, int(h.payload_idx))
 }
 
 @(require_results)
 store_unique_symbol :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Unique_Symbol_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Unique_Symbol || int(h.payload_idx) >= len(s.unique_symbols) {
+	if h == nil || h.kind != .Unique_Symbol || int(h.payload_idx) >= paged_pool_len(&s.unique_symbols) {
 		return nil
 	}
-	return &s.unique_symbols[h.payload_idx]
+	return paged_pool_get(&s.unique_symbols, int(h.payload_idx))
 }
 
 @(require_results)
 store_object :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Object_Type_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Object || int(h.payload_idx) >= len(s.objects) {
+	if h == nil || h.kind != .Object || int(h.payload_idx) >= paged_pool_len(&s.objects) {
 		return nil
 	}
-	return &s.objects[h.payload_idx]
+	return paged_pool_get(&s.objects, int(h.payload_idx))
 }
 
 @(require_results)
 store_tuple :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Tuple_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Tuple || int(h.payload_idx) >= len(s.tuples) {
+	if h == nil || h.kind != .Tuple || int(h.payload_idx) >= paged_pool_len(&s.tuples) {
 		return nil
 	}
-	return &s.tuples[h.payload_idx]
+	return paged_pool_get(&s.tuples, int(h.payload_idx))
 }
 
 @(require_results)
 store_union :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Union_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Union || int(h.payload_idx) >= len(s.unions) {
+	if h == nil || h.kind != .Union || int(h.payload_idx) >= paged_pool_len(&s.unions) {
 		return nil
 	}
-	return &s.unions[h.payload_idx]
+	return paged_pool_get(&s.unions, int(h.payload_idx))
 }
 
 @(require_results)
 store_intersection :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Intersection_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Intersection || int(h.payload_idx) >= len(s.intersections) {
+	if h == nil || h.kind != .Intersection || int(h.payload_idx) >= paged_pool_len(&s.intersections) {
 		return nil
 	}
-	return &s.intersections[h.payload_idx]
+	return paged_pool_get(&s.intersections, int(h.payload_idx))
 }
 
 @(require_results)
 store_type_param :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Type_Param_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Type_Parameter || int(h.payload_idx) >= len(s.type_params) {
+	if h == nil || h.kind != .Type_Parameter || int(h.payload_idx) >= paged_pool_len(&s.type_params) {
 		return nil
 	}
-	return &s.type_params[h.payload_idx]
+	return paged_pool_get(&s.type_params, int(h.payload_idx))
 }
 
 @(require_results)
 store_index_type :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Index_Type_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Index || int(h.payload_idx) >= len(s.index_types) {
+	if h == nil || h.kind != .Index || int(h.payload_idx) >= paged_pool_len(&s.index_types) {
 		return nil
 	}
-	return &s.index_types[h.payload_idx]
+	return paged_pool_get(&s.index_types, int(h.payload_idx))
 }
 
 @(require_results)
 store_indexed_access :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Indexed_Access_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Indexed_Access || int(h.payload_idx) >= len(s.indexed_accesses) {
+	if h == nil || h.kind != .Indexed_Access || int(h.payload_idx) >= paged_pool_len(&s.indexed_accesses) {
 		return nil
 	}
-	return &s.indexed_accesses[h.payload_idx]
+	return paged_pool_get(&s.indexed_accesses, int(h.payload_idx))
 }
 
 @(require_results)
 store_conditional :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Conditional_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Conditional || int(h.payload_idx) >= len(s.conditionals) {
+	if h == nil || h.kind != .Conditional || int(h.payload_idx) >= paged_pool_len(&s.conditionals) {
 		return nil
 	}
-	return &s.conditionals[h.payload_idx]
+	return paged_pool_get(&s.conditionals, int(h.payload_idx))
 }
 
 @(require_results)
 store_mapped :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Mapped_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Mapped || int(h.payload_idx) >= len(s.mapped_types) {
+	if h == nil || h.kind != .Mapped || int(h.payload_idx) >= paged_pool_len(&s.mapped_types) {
 		return nil
 	}
-	return &s.mapped_types[h.payload_idx]
+	return paged_pool_get(&s.mapped_types, int(h.payload_idx))
 }
 
 @(require_results)
 store_template_literal :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Template_Literal_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Template_Literal || int(h.payload_idx) >= len(s.template_literals) {
+	if h == nil || h.kind != .Template_Literal || int(h.payload_idx) >= paged_pool_len(&s.template_literals) {
 		return nil
 	}
-	return &s.template_literals[h.payload_idx]
+	return paged_pool_get(&s.template_literals, int(h.payload_idx))
 }
 
 @(require_results)
 store_string_mapping :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^String_Mapping_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .String_Mapping || int(h.payload_idx) >= len(s.string_mappings) {
+	if h == nil || h.kind != .String_Mapping || int(h.payload_idx) >= paged_pool_len(&s.string_mappings) {
 		return nil
 	}
-	return &s.string_mappings[h.payload_idx]
+	return paged_pool_get(&s.string_mappings, int(h.payload_idx))
 }
 
 @(require_results)
 store_substitution :: #force_inline proc "contextless" (s: ^Type_Store, id: Type_Id) -> ^Substitution_Data {
 	h := store_header(s, id)
-	if h == nil || h.kind != .Substitution || int(h.payload_idx) >= len(s.substitutions) {
+	if h == nil || h.kind != .Substitution || int(h.payload_idx) >= paged_pool_len(&s.substitutions) {
 		return nil
 	}
-	return &s.substitutions[h.payload_idx]
+	return paged_pool_get(&s.substitutions, int(h.payload_idx))
 }
 
 @(require_results)
 store_signature :: #force_inline proc "contextless" (s: ^Type_Store, id: Sig_Id) -> ^Signature {
-	if s == nil || id == SIG_ID_NONE || int(id) >= len(s.signatures) {
+	if s == nil || id == SIG_ID_NONE || int(id) >= paged_pool_len(&s.signatures) {
 		return nil
 	}
-	return &s.signatures[id]
+	return paged_pool_get(&s.signatures, int(id))
 }
 
 // Append a Signature to the store (cloning its immutable slices into s.arena_alloc) and return its 1-based Sig_Id.
@@ -741,9 +758,9 @@ store_add_signature :: proc(s: ^Type_Store, sig: Signature) -> (Sig_Id, mem.Allo
 		copy_sig.params = nil
 	}
 
-	id := Sig_Id(len(s.signatures))
+	id := Sig_Id(paged_pool_len(&s.signatures))
 	copy_sig.id = id
-	_, err := append(&s.signatures, copy_sig)
+	_, err := paged_pool_append(&s.signatures, copy_sig)
 	if err != nil {
 		if s.arena_supports_free {
 			if copy_sig.type_params != nil {
@@ -892,10 +909,10 @@ object_set_type_args :: proc(s: ^Type_Store, id: Type_Id, args: []Type_Id) -> me
 
 @(require_results)
 object_members :: #force_inline proc "contextless" (s: ^Type_Store, obj: ^Object_Type_Data) -> ^Structured_Members {
-	if s == nil || obj == nil || obj.members_id == MEMBERS_ID_NONE || int(obj.members_id) >= len(s.members) {
+	if s == nil || obj == nil || obj.members_id == MEMBERS_ID_NONE || int(obj.members_id) >= paged_pool_len(&s.members) {
 		return nil
 	}
-	return &s.members[obj.members_id]
+	return paged_pool_get(&s.members, int(obj.members_id))
 }
 
 @(require_results)
@@ -981,9 +998,10 @@ object_freeze_members :: proc(
 		return .Invalid_Argument
 	}
 	if len(props) == 0 && len(call_sigs) == 0 && len(construct_sigs) == 0 && len(index_infos) == 0 && len(base_types) == 0 {
-		if obj.members_id != MEMBERS_ID_NONE && int(obj.members_id) < len(s.members) {
-			_members_free_slices(s, &s.members[obj.members_id], free_arena = s.arena_supports_free)
-			s.members[obj.members_id] = {}
+		if obj.members_id != MEMBERS_ID_NONE && int(obj.members_id) < paged_pool_len(&s.members) {
+			m_old := paged_pool_get(&s.members, int(obj.members_id))
+			_members_free_slices(s, m_old, free_arena = s.arena_supports_free)
+			m_old^ = {}
 			obj.members_id = MEMBERS_ID_NONE
 		}
 		return nil
@@ -993,7 +1011,7 @@ object_freeze_members :: proc(
 	if m_err != nil {
 		return m_err
 	}
-	m := &s.members[mid]
+	m := paged_pool_get(&s.members, int(mid))
 	if m.props != nil || m.prop_buckets != nil || m.call_sigs != nil || m.construct_sigs != nil || m.index_infos != nil || m.base_types != nil {
 		_members_free_slices(s, m, free_arena = s.arena_supports_free)
 		m^ = {}
@@ -1106,7 +1124,7 @@ object_add_prop :: proc(s: ^Type_Store, id: Type_Id, prop: Prop_Info) -> mem.All
 	if m_err != nil {
 		return m_err
 	}
-	m := &s.members[mid]
+	m := paged_pool_get(&s.members, int(mid))
 
 	if len(m.prop_buckets) == 0 {
 		for &p in m.props {
@@ -1170,7 +1188,7 @@ object_add_call_sig :: proc(s: ^Type_Store, id: Type_Id, sig: Sig_Id, dedup: boo
 	if m_err != nil {
 		return m_err
 	}
-	m := &s.members[mid]
+	m := paged_pool_get(&s.members, int(mid))
 	if dedup {
 		for existing in m.call_sigs {
 			if existing == sig {
@@ -1187,7 +1205,7 @@ object_add_construct_sig :: proc(s: ^Type_Store, id: Type_Id, sig: Sig_Id, dedup
 	if m_err != nil {
 		return m_err
 	}
-	m := &s.members[mid]
+	m := paged_pool_get(&s.members, int(mid))
 	if dedup {
 		for existing in m.construct_sigs {
 			if existing == sig {
@@ -1204,7 +1222,7 @@ object_add_index_info :: proc(s: ^Type_Store, id: Type_Id, info: Index_Info, ded
 	if m_err != nil {
 		return m_err
 	}
-	m := &s.members[mid]
+	m := paged_pool_get(&s.members, int(mid))
 	if dedup_by_key {
 		for existing in m.index_infos {
 			if existing.key_type == info.key_type {
@@ -1221,7 +1239,7 @@ object_add_base_type :: proc(s: ^Type_Store, id: Type_Id, base: Type_Id, dedup: 
 	if m_err != nil {
 		return m_err
 	}
-	m := &s.members[mid]
+	m := paged_pool_get(&s.members, int(mid))
 	if dedup {
 		for existing in m.base_types {
 			if existing == base {
@@ -1321,8 +1339,8 @@ _object_ensure_members :: proc(s: ^Type_Store, id: Type_Id) -> (Members_Id, mem.
 	if obj.members_id != MEMBERS_ID_NONE {
 		return obj.members_id, nil
 	}
-	mid := Members_Id(len(s.members))
-	if _, err := append(&s.members, Structured_Members{}); err != nil {
+	mid := Members_Id(paged_pool_len(&s.members))
+	if _, err := paged_pool_append(&s.members, Structured_Members{}); err != nil {
 		return MEMBERS_ID_NONE, err
 	}
 	obj.members_id = mid
@@ -1617,7 +1635,7 @@ make_bigint_literal :: proc(
 				break
 			}
 			if b.hash == h {
-				lit := &s.literals[s.headers[b.id].payload_idx]
+				lit := paged_pool_get(&s.literals, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				if lit.str_atom == atom && lit.enum_symbol == binder.SYMBOL_ID_NONE {
 					return b.id, nil
 				}
@@ -1630,9 +1648,9 @@ make_bigint_literal :: proc(
 	if text_err != nil {
 		return TYPE_NONE, text_err
 	}
-	payload_idx := u32(len(s.literals))
-	id := Type_Id(len(s.headers))
-	_, l_err := append(&s.literals, Literal_Data{
+	payload_idx := u32(paged_pool_len(&s.literals))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, l_err := paged_pool_append(&s.literals, Literal_Data{
 		raw_text     = owned_text,
 		str_atom     = atom,
 		regular_type = id,
@@ -1641,7 +1659,7 @@ make_bigint_literal :: proc(
 	if l_err != nil {
 		return TYPE_NONE, l_err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.BigInt_Literal},
 		payload_idx = payload_idx,
 		kind        = .Literal,
@@ -1702,13 +1720,13 @@ make_unique_symbol :: proc(
 	name: str.Atom,
 	symbol: binder.Symbol_Id,
 ) -> (Type_Id, mem.Allocator_Error) {
-	payload_idx := u32(len(s.unique_symbols))
-	id := Type_Id(len(s.headers))
-	_, err := append(&s.unique_symbols, Unique_Symbol_Data{name = name, symbol = symbol})
+	payload_idx := u32(paged_pool_len(&s.unique_symbols))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, err := paged_pool_append(&s.unique_symbols, Unique_Symbol_Data{name = name, symbol = symbol})
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.Unique_ES_Symbol},
 		payload_idx = payload_idx,
 		symbol      = symbol,
@@ -1731,31 +1749,32 @@ make_fresh_literal :: proc(s: ^Type_Store, id: Type_Id) -> (Type_Id, mem.Allocat
 		return id, nil
 	}
 	reg_idx := h.payload_idx
-	if s.literals[reg_idx].fresh_type != TYPE_NONE {
-		return s.literals[reg_idx].fresh_type, nil
+	reg_lit_ptr := paged_pool_get(&s.literals, int(reg_idx))
+	if reg_lit_ptr.fresh_type != TYPE_NONE {
+		return reg_lit_ptr.fresh_type, nil
 	}
 
-	reg_lit := s.literals[reg_idx]
+	reg_lit := reg_lit_ptr^
 	reg_header := h^
-	fresh_payload_idx := u32(len(s.literals))
-	fresh_id := Type_Id(len(s.headers))
+	fresh_payload_idx := u32(paged_pool_len(&s.literals))
+	fresh_id := Type_Id(paged_pool_len(&s.headers))
 
 	fresh_lit := reg_lit
 	fresh_lit.fresh_type = fresh_id
 	fresh_lit.regular_type = id
 
-	_, l_err := append(&s.literals, fresh_lit)
+	_, l_err := paged_pool_append(&s.literals, fresh_lit)
 	if l_err != nil {
 		return TYPE_NONE, l_err
 	}
 	fresh_header := reg_header
 	fresh_header.object_flags |= {.Fresh_Literal}
 	fresh_header.payload_idx = fresh_payload_idx
-	_, h_err := append(&s.headers, fresh_header)
+	_, h_err := paged_pool_append(&s.headers, fresh_header)
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	s.literals[reg_idx].fresh_type = fresh_id
+	reg_lit_ptr.fresh_type = fresh_id
 	return fresh_id, nil
 }
 
@@ -1769,20 +1788,20 @@ get_regular_type :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> Type_Id 
 	#partial switch h.kind {
 	case .Literal:
 		if .Fresh_Literal in h.object_flags {
-			reg := s.literals[h.payload_idx].regular_type
+			reg := paged_pool_get(&s.literals, int(h.payload_idx)).regular_type
 			if reg != TYPE_NONE {
 				return reg
 			}
 		}
 	case .Object:
 		if .Fresh_Literal in h.object_flags {
-			reg := s.objects[h.payload_idx].regular_type
+			reg := paged_pool_get(&s.objects, int(h.payload_idx)).regular_type
 			if reg != TYPE_NONE {
 				return reg
 			}
 		}
 	case .Union:
-		reg := s.unions[h.payload_idx].regular_type
+		reg := paged_pool_get(&s.unions, int(h.payload_idx)).regular_type
 		if reg != TYPE_NONE {
 			return reg
 		}
@@ -1801,13 +1820,13 @@ make_object_type :: proc(
 	symbol: binder.Symbol_Id = binder.SYMBOL_ID_NONE,
 	name: str.Atom = str.ATOM_NONE,
 ) -> (Type_Id, mem.Allocator_Error) {
-	payload_idx := u32(len(s.objects))
-	id := Type_Id(len(s.headers))
-	_, o_err := append(&s.objects, Object_Type_Data{name = name})
+	payload_idx := u32(paged_pool_len(&s.objects))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, o_err := paged_pool_append(&s.objects, Object_Type_Data{name = name})
 	if o_err != nil {
 		return TYPE_NONE, o_err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = obj_flags,
 		payload_idx  = payload_idx,
@@ -1843,7 +1862,7 @@ make_type_reference :: proc(
 			if bid == TYPE_NONE {
 				break
 			}
-			obj := &s.objects[s.headers[bid].payload_idx]
+			obj := paged_pool_get(&s.objects, int(paged_pool_get(&s.headers, int(bid)).payload_idx))
 			if obj.target == target && obj.type_args == args_list {
 				return bid, nil
 			}
@@ -1856,7 +1875,7 @@ make_type_reference :: proc(
 	if th := store_header(s, target); th != nil {
 		target_sym = th.symbol
 		if th.kind == .Object {
-			target_name = s.objects[th.payload_idx].name
+			target_name = paged_pool_get(&s.objects, int(th.payload_idx)).name
 		}
 	}
 
@@ -1865,9 +1884,9 @@ make_type_reference :: proc(
 		obj_flags |= {.Instantiated}
 	}
 
-	payload_idx := u32(len(s.objects))
-	id := Type_Id(len(s.headers))
-	_, o_err := append(&s.objects, Object_Type_Data{
+	payload_idx := u32(paged_pool_len(&s.objects))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, o_err := paged_pool_append(&s.objects, Object_Type_Data{
 		name      = target_name,
 		target    = target,
 		type_args = args_list,
@@ -1875,7 +1894,7 @@ make_type_reference :: proc(
 	if o_err != nil {
 		return TYPE_NONE, o_err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = obj_flags,
 		payload_idx  = payload_idx,
@@ -1911,7 +1930,7 @@ make_tuple_type :: proc(
 				break
 			}
 			if b.hash == h {
-				tup := &s.tuples[s.headers[b.id].payload_idx]
+				tup := paged_pool_get(&s.tuples, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				if _tuple_matches(tup, elem_types, elem_flags, elem_names, is_readonly) {
 					return b.id, nil
 				}
@@ -1984,9 +2003,9 @@ make_tuple_type :: proc(
 		obj_flags |= {.Readonly_Tuple}
 	}
 
-	payload_idx := u32(len(s.tuples))
-	id := Type_Id(len(s.headers))
-	_, tup_err := append(&s.tuples, Tuple_Data{
+	payload_idx := u32(paged_pool_len(&s.tuples))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, tup_err := paged_pool_append(&s.tuples, Tuple_Data{
 		elem_types     = types_copy,
 		elem_flags     = flags_copy,
 		elem_names     = names_copy,
@@ -2009,7 +2028,7 @@ make_tuple_type :: proc(
 		}
 		return TYPE_NONE, tup_err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = obj_flags,
 		payload_idx  = payload_idx,
@@ -2037,7 +2056,7 @@ make_deferred_type_reference :: proc(
 	if th := store_header(s, target); th != nil {
 		target_sym = th.symbol
 		if th.kind == .Object {
-			target_name = s.objects[th.payload_idx].name
+			target_name = paged_pool_get(&s.objects, int(th.payload_idx)).name
 		}
 	}
 
@@ -2070,9 +2089,9 @@ make_deferred_type_reference :: proc(
 		}
 	}
 
-	payload_idx := u32(len(s.objects))
-	id := Type_Id(len(s.headers))
-	_, o_err := append(&s.objects, Object_Type_Data{
+	payload_idx := u32(paged_pool_len(&s.objects))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, o_err := paged_pool_append(&s.objects, Object_Type_Data{
 		name      = target_name,
 		target    = target,
 		type_args = type_args_id,
@@ -2080,7 +2099,7 @@ make_deferred_type_reference :: proc(
 	if o_err != nil {
 		return TYPE_NONE, o_err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = obj_flags,
 		payload_idx  = payload_idx,
@@ -2104,15 +2123,15 @@ make_deferred_tuple_shell :: proc(
 	if is_readonly {
 		obj_flags |= {.Readonly_Tuple}
 	}
-	payload_idx := u32(len(s.tuples))
-	id := Type_Id(len(s.headers))
-	_, tup_err := append(&s.tuples, Tuple_Data{
+	payload_idx := u32(paged_pool_len(&s.tuples))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, tup_err := paged_pool_append(&s.tuples, Tuple_Data{
 		is_readonly = is_readonly,
 	})
 	if tup_err != nil {
 		return TYPE_NONE, tup_err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = obj_flags,
 		payload_idx  = payload_idx,
@@ -2226,9 +2245,9 @@ make_type_param :: proc(
 	is_this_type: bool = false,
 	is_const: bool = false,
 ) -> (Type_Id, mem.Allocator_Error) {
-	payload_idx := u32(len(s.type_params))
-	id := Type_Id(len(s.headers))
-	_, err := append(&s.type_params, Type_Param_Data{
+	payload_idx := u32(paged_pool_len(&s.type_params))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, err := paged_pool_append(&s.type_params, Type_Param_Data{
 		name         = name,
 		symbol       = symbol,
 		constraint   = constraint,
@@ -2239,7 +2258,7 @@ make_type_param :: proc(
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.Type_Parameter},
 		payload_idx = payload_idx,
 		symbol      = symbol,
@@ -2271,7 +2290,7 @@ make_index_type :: proc(
 				break
 			}
 			if b.hash == h {
-				idx_t := &s.index_types[s.headers[b.id].payload_idx]
+				idx_t := paged_pool_get(&s.index_types, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				if idx_t.target == target && idx_t.strings_only == strings_only {
 					return b.id, nil
 				}
@@ -2280,13 +2299,13 @@ make_index_type :: proc(
 		}
 	}
 
-	payload_idx := u32(len(s.index_types))
-	id := Type_Id(len(s.headers))
-	_, err := append(&s.index_types, Index_Type_Data{target = target, strings_only = strings_only})
+	payload_idx := u32(paged_pool_len(&s.index_types))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, err := paged_pool_append(&s.index_types, Index_Type_Data{target = target, strings_only = strings_only})
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.Index},
 		payload_idx = payload_idx,
 		kind        = .Index,
@@ -2316,7 +2335,7 @@ make_indexed_access_type :: proc(
 				break
 			}
 			if b.hash == h {
-				ia := &s.indexed_accesses[s.headers[b.id].payload_idx]
+				ia := paged_pool_get(&s.indexed_accesses, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				if ia.object_type == object_type && ia.index_type == index_type {
 					return b.id, nil
 				}
@@ -2325,16 +2344,16 @@ make_indexed_access_type :: proc(
 		}
 	}
 
-	payload_idx := u32(len(s.indexed_accesses))
-	id := Type_Id(len(s.headers))
-	_, err := append(&s.indexed_accesses, Indexed_Access_Data{
+	payload_idx := u32(paged_pool_len(&s.indexed_accesses))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, err := paged_pool_append(&s.indexed_accesses, Indexed_Access_Data{
 		object_type = object_type,
 		index_type  = index_type,
 	})
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.Indexed_Access},
 		payload_idx = payload_idx,
 		kind        = .Indexed_Access,
@@ -2364,19 +2383,19 @@ make_conditional_type :: proc(
 		copy_data.infer_params = nil
 	}
 
-	payload_idx := u32(len(s.conditionals))
-	id := Type_Id(len(s.headers))
+	payload_idx := u32(paged_pool_len(&s.conditionals))
+	id := Type_Id(paged_pool_len(&s.headers))
 	if copy_data.origin == TYPE_NONE {
 		copy_data.origin = id
 	}
-	_, err := append(&s.conditionals, copy_data)
+	_, err := paged_pool_append(&s.conditionals, copy_data)
 	if err != nil {
 		if s.arena_supports_free && copy_data.infer_params != nil {
 			delete(copy_data.infer_params, s.arena_alloc)
 		}
 		return TYPE_NONE, err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.Conditional},
 		payload_idx = payload_idx,
 		kind        = .Conditional,
@@ -2389,17 +2408,17 @@ make_conditional_type :: proc(
 
 @(require_results)
 make_mapped_type :: proc(s: ^Type_Store, data: Mapped_Data) -> (Type_Id, mem.Allocator_Error) {
-	payload_idx := u32(len(s.mapped_types))
-	id := Type_Id(len(s.headers))
+	payload_idx := u32(paged_pool_len(&s.mapped_types))
+	id := Type_Id(paged_pool_len(&s.headers))
 	copy_data := data
 	if copy_data.origin == TYPE_NONE {
 		copy_data.origin = id
 	}
-	_, err := append(&s.mapped_types, copy_data)
+	_, err := paged_pool_append(&s.mapped_types, copy_data)
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = {.Mapped},
 		payload_idx  = payload_idx,
@@ -2428,7 +2447,7 @@ make_template_literal_type :: proc(
 				break
 			}
 			if b.hash == h {
-				tpl := &s.template_literals[s.headers[b.id].payload_idx]
+				tpl := paged_pool_get(&s.template_literals, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				if _string_slices_eq(tpl.texts, texts) && _type_slices_eq(tpl.types, types) {
 					return b.id, nil
 				}
@@ -2467,9 +2486,9 @@ make_template_literal_type :: proc(
 		types_copy = tyc
 	}
 
-	payload_idx := u32(len(s.template_literals))
-	id := Type_Id(len(s.headers))
-	_, err := append(&s.template_literals, Template_Literal_Data{
+	payload_idx := u32(paged_pool_len(&s.template_literals))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, err := paged_pool_append(&s.template_literals, Template_Literal_Data{
 		texts = texts_copy,
 		types = types_copy,
 	})
@@ -2484,7 +2503,7 @@ make_template_literal_type :: proc(
 		}
 		return TYPE_NONE, err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.Template_Literal},
 		payload_idx = payload_idx,
 		kind        = .Template_Literal,
@@ -2515,7 +2534,7 @@ make_string_mapping_type :: proc(
 				break
 			}
 			if b.hash == h {
-				sm := &s.string_mappings[s.headers[b.id].payload_idx]
+				sm := paged_pool_get(&s.string_mappings, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				if sm.kind == kind && sm.target == target {
 					return b.id, nil
 				}
@@ -2524,13 +2543,13 @@ make_string_mapping_type :: proc(
 		}
 	}
 
-	payload_idx := u32(len(s.string_mappings))
-	id := Type_Id(len(s.headers))
-	_, err := append(&s.string_mappings, String_Mapping_Data{target = target, kind = kind})
+	payload_idx := u32(paged_pool_len(&s.string_mappings))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, err := paged_pool_append(&s.string_mappings, String_Mapping_Data{target = target, kind = kind})
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.String_Mapping},
 		payload_idx = payload_idx,
 		kind        = .String_Mapping,
@@ -2561,7 +2580,7 @@ make_substitution_type :: proc(
 				break
 			}
 			if b.hash == h {
-				sub := &s.substitutions[s.headers[b.id].payload_idx]
+				sub := paged_pool_get(&s.substitutions, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				if sub.base_type == base_type && sub.constraint == constraint && sub.is_no_infer == is_no_infer {
 					return b.id, nil
 				}
@@ -2570,9 +2589,9 @@ make_substitution_type :: proc(
 		}
 	}
 
-	payload_idx := u32(len(s.substitutions))
-	id := Type_Id(len(s.headers))
-	_, err := append(&s.substitutions, Substitution_Data{
+	payload_idx := u32(paged_pool_len(&s.substitutions))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, err := paged_pool_append(&s.substitutions, Substitution_Data{
 		base_type   = base_type,
 		constraint  = constraint,
 		is_no_infer = is_no_infer,
@@ -2580,7 +2599,7 @@ make_substitution_type :: proc(
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.Substitution},
 		payload_idx = payload_idx,
 		kind        = .Substitution,
@@ -2732,7 +2751,7 @@ make_union :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.Allocator_
 		// Filter literals/subtypes absorbed by present base primitives.
 		write_idx := 0
 		for t in items {
-			f := s.headers[t].flags
+			f := paged_pool_get(&s.headers, int(t)).flags
 			if has_string && (f & Type_Flags{.String_Literal, .Template_Literal, .String_Mapping}) != {} {
 				continue
 			}
@@ -2767,10 +2786,12 @@ make_union :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.Allocator_
 						continue
 					}
 					// If both regular and fresh of same literal exist, keep the regular one.
+					prev_h := paged_pool_get(&s.headers, int(prev))
+					cur_h := paged_pool_get(&s.headers, int(t))
 					if get_regular_type(s, prev) == get_regular_type(s, t) &&
-						s.headers[prev].kind == .Literal &&
-						s.headers[t].kind == .Literal {
-						if .Fresh_Literal in s.headers[prev].object_flags {
+						prev_h.kind == .Literal &&
+						cur_h.kind == .Literal {
+						if .Fresh_Literal in prev_h.object_flags {
 							items[dedup_idx - 1] = t
 						}
 						continue
@@ -2903,8 +2924,9 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 		product := 1
 		can_distribute := true
 		for t in items {
-			if s.headers[t].kind == .Union {
-				u_len := len(s.unions[s.headers[t].payload_idx].types)
+			th := paged_pool_get(&s.headers, int(t))
+			if th.kind == .Union {
+				u_len := len(paged_pool_get(&s.unions, int(th.payload_idx)).types)
 				if u_len > 0 {
 					if product > MAX_INTERSECTION_DISTRIBUTION / u_len {
 						can_distribute = false
@@ -2932,7 +2954,7 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 	has_sym_sub := false
 	has_undefined := false
 	for t in items {
-		f := s.headers[t].flags
+		f := paged_pool_get(&s.headers, int(t)).flags
 		if (f & Type_Flags{.String_Literal, .Template_Literal, .String_Mapping}) != {} {
 			has_string_sub = true
 		}
@@ -2955,7 +2977,8 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 
 	write_idx := 0
 	for t in items {
-		f := s.headers[t].flags
+		th := paged_pool_get(&s.headers, int(t))
+		f := th.flags
 		if has_string_sub && (.String in f) {
 			continue
 		}
@@ -2975,7 +2998,7 @@ make_intersection :: proc(s: ^Type_Store, types: []Type_Id) -> (Type_Id, mem.All
 			continue
 		}
 		// Collapse fresh literal if its regular counterpart is also present.
-		if s.headers[t].kind == .Literal && (.Fresh_Literal in s.headers[t].object_flags) {
+		if th.kind == .Literal && (.Fresh_Literal in th.object_flags) {
 			reg := get_regular_type(s, t)
 			has_reg := false
 			for other in items {
@@ -3014,8 +3037,8 @@ compare_types :: proc "contextless" (s: ^Type_Store, a, b: Type_Id) -> int {
 	if a == b {
 		return 0
 	}
-	ha := s.headers[a]
-	hb := s.headers[b]
+	ha := paged_pool_get(&s.headers, int(a))^
+	hb := paged_pool_get(&s.headers, int(b))^
 
 	fa := transmute(u32)ha.flags
 	fb := transmute(u32)hb.flags
@@ -3028,8 +3051,8 @@ compare_types :: proc "contextless" (s: ^Type_Store, a, b: Type_Id) -> int {
 	}
 
 	if ha.kind == .Literal {
-		la := s.literals[ha.payload_idx]
-		lb := s.literals[hb.payload_idx]
+		la := paged_pool_get(&s.literals, int(ha.payload_idx))^
+		lb := paged_pool_get(&s.literals, int(hb.payload_idx))^
 		if la.kind != lb.kind {
 			return -1 if la.kind < lb.kind else 1
 		}
@@ -3080,7 +3103,7 @@ is_falsy_type :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
 		return true
 	}
 	if h.kind == .Literal {
-		lit := s.literals[h.payload_idx]
+		lit := paged_pool_get(&s.literals, int(h.payload_idx))^
 		switch lit.kind {
 		case .Boolean:
 			return !lit.bool_val
@@ -3093,7 +3116,7 @@ is_falsy_type :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
 		}
 	}
 	if h.kind == .Union {
-		u := s.unions[h.payload_idx]
+		u := paged_pool_get(&s.unions, int(h.payload_idx))^
 		if len(u.types) == 0 {
 			return true
 		}
@@ -3117,8 +3140,8 @@ is_nullable_type :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
 		return true
 	}
 	if h.kind == .Union {
-		for member in s.unions[h.payload_idx].types {
-			if (s.headers[member].flags & TYPE_FLAGS_NULLABLE) != {} {
+		for member in paged_pool_get(&s.unions, int(h.payload_idx)).types {
+			if (paged_pool_get(&s.headers, int(member)).flags & TYPE_FLAGS_NULLABLE) != {} {
 				return true
 			}
 		}
@@ -3140,10 +3163,10 @@ get_non_nullable_type :: proc(s: ^Type_Store, id: Type_Id) -> (Type_Id, mem.Allo
 		return TYPE_EMPTY_OBJECT, nil
 	}
 	if h.kind == .Union {
-		members := s.unions[h.payload_idx].types
+		members := paged_pool_get(&s.unions, int(h.payload_idx)).types
 		has_null := false
 		for m in members {
-			if (s.headers[m].flags & TYPE_FLAGS_NULLABLE) != {} {
+			if (paged_pool_get(&s.headers, int(m)).flags & TYPE_FLAGS_NULLABLE) != {} {
 				has_null = true
 				break
 			}
@@ -3159,7 +3182,7 @@ get_non_nullable_type :: proc(s: ^Type_Store, id: Type_Id) -> (Type_Id, mem.Allo
 			delete(heap_buf)
 		}
 		for m in members {
-			if (s.headers[m].flags & TYPE_FLAGS_NULLABLE) != {} {
+			if (paged_pool_get(&s.headers, int(m)).flags & TYPE_FLAGS_NULLABLE) != {} {
 				continue
 			}
 			if err := _buf_push(s.pool_alloc, &stack_buf, &heap_buf, &use_heap, m); err != nil {
@@ -3212,13 +3235,13 @@ type_contains_flag :: proc "contextless" (s: ^Type_Store, id: Type_Id, mask: Typ
 	}
 	#partial switch h.kind {
 	case .Union:
-		for m in s.unions[h.payload_idx].types {
+		for m in paged_pool_get(&s.unions, int(h.payload_idx)).types {
 			if type_contains_flag(s, m, mask) {
 				return true
 			}
 		}
 	case .Intersection:
-		for m in s.intersections[h.payload_idx].types {
+		for m in paged_pool_get(&s.intersections, int(h.payload_idx)).types {
 			if type_contains_flag(s, m, mask) {
 				return true
 			}
@@ -3291,7 +3314,7 @@ _make_string_literal_internal :: proc(
 				break
 			}
 			if b.hash == h {
-				lit := &s.literals[s.headers[b.id].payload_idx]
+				lit := paged_pool_get(&s.literals, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				if lit.str_atom == atom && lit.enum_symbol == enum_symbol {
 					return b.id, nil
 				}
@@ -3304,9 +3327,9 @@ _make_string_literal_internal :: proc(
 	if text_err != nil {
 		return TYPE_NONE, text_err
 	}
-	payload_idx := u32(len(s.literals))
-	id := Type_Id(len(s.headers))
-	_, l_err := append(&s.literals, Literal_Data{
+	payload_idx := u32(paged_pool_len(&s.literals))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, l_err := paged_pool_append(&s.literals, Literal_Data{
 		raw_text     = owned_text,
 		str_atom     = atom,
 		regular_type = id,
@@ -3316,7 +3339,7 @@ _make_string_literal_internal :: proc(
 	if l_err != nil {
 		return TYPE_NONE, l_err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = flags,
 		payload_idx = payload_idx,
 		symbol      = enum_symbol,
@@ -3381,7 +3404,7 @@ _make_number_literal_internal :: proc(
 				break
 			}
 			if b.hash == h {
-				lit := &s.literals[s.headers[b.id].payload_idx]
+				lit := paged_pool_get(&s.literals, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				_, existing_bits := _canonical_f64(lit.num_val)
 				if existing_bits == bits && lit.enum_symbol == enum_symbol {
 					return b.id, nil
@@ -3395,9 +3418,9 @@ _make_number_literal_internal :: proc(
 	if text_err != nil {
 		return TYPE_NONE, text_err
 	}
-	payload_idx := u32(len(s.literals))
-	id := Type_Id(len(s.headers))
-	_, l_err := append(&s.literals, Literal_Data{
+	payload_idx := u32(paged_pool_len(&s.literals))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, l_err := paged_pool_append(&s.literals, Literal_Data{
 		raw_text     = raw_text,
 		num_val      = norm_val,
 		regular_type = id,
@@ -3407,7 +3430,7 @@ _make_number_literal_internal :: proc(
 	if l_err != nil {
 		return TYPE_NONE, l_err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = flags,
 		payload_idx = payload_idx,
 		symbol      = enum_symbol,
@@ -3467,12 +3490,12 @@ _union_collect :: proc(
 	has_false: ^bool,
 	exceeded: ^bool,
 ) -> mem.Allocator_Error {
-	if exceeded^ || t == TYPE_NONE || int(t) >= len(s.headers) {
+	if exceeded^ || t == TYPE_NONE || int(t) >= paged_pool_len(&s.headers) {
 		return nil
 	}
-	h := s.headers[t]
+	h := paged_pool_get(&s.headers, int(t))^
 	if h.kind == .Union {
-		for m in s.unions[h.payload_idx].types {
+		for m in paged_pool_get(&s.unions, int(h.payload_idx)).types {
 			if err := _union_collect(
 				s,
 				m,
@@ -3529,7 +3552,7 @@ _union_collect :: proc(
 	} else if .ES_Symbol in h.flags {
 		has_es_symbol^ = true
 	} else if .Boolean_Literal in h.flags && h.kind == .Literal {
-		if s.literals[h.payload_idx].bool_val {
+		if paged_pool_get(&s.literals, int(h.payload_idx)).bool_val {
 			has_true^ = true
 		} else {
 			has_false^ = true
@@ -3555,7 +3578,7 @@ _intern_union_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id, mem.A
 				break
 			}
 			if b.hash == h {
-				u := &s.unions[s.headers[b.id].payload_idx]
+				u := paged_pool_get(&s.unions, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				if _type_slices_eq(u.types, items) {
 					return b.id, nil
 				}
@@ -3568,9 +3591,9 @@ _intern_union_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id, mem.A
 	if c_err != nil {
 		return TYPE_NONE, c_err
 	}
-	payload_idx := u32(len(s.unions))
-	id := Type_Id(len(s.headers))
-	_, u_err := append(&s.unions, Union_Data{
+	payload_idx := u32(paged_pool_len(&s.unions))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, u_err := paged_pool_append(&s.unions, Union_Data{
 		types    = types_copy,
 		key_prop = str.ATOM_NONE,
 	})
@@ -3580,7 +3603,7 @@ _intern_union_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id, mem.A
 		}
 		return TYPE_NONE, u_err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.Union},
 		payload_idx = payload_idx,
 		kind        = .Union,
@@ -3607,12 +3630,12 @@ _intersection_collect :: proc(
 	any_id: ^Type_Id,
 	has_union: ^bool,
 ) -> mem.Allocator_Error {
-	if t == TYPE_NONE || int(t) >= len(s.headers) {
+	if t == TYPE_NONE || int(t) >= paged_pool_len(&s.headers) {
 		return nil
 	}
-	h := s.headers[t]
+	h := paged_pool_get(&s.headers, int(t))^
 	if h.kind == .Intersection {
-		for m in s.intersections[h.payload_idx].types {
+		for m in paged_pool_get(&s.intersections, int(h.payload_idx)).types {
 			if err := _intersection_collect(
 				s,
 				m,
@@ -3665,7 +3688,7 @@ _distribute_intersection_over_unions :: proc(
 	// Find first union constituent and expand recursively (bounded by caller).
 	union_pos := -1
 	for t, i in items {
-		if s.headers[t].kind == .Union {
+		if paged_pool_get(&s.headers, int(t)).kind == .Union {
 			union_pos = i
 			break
 		}
@@ -3674,7 +3697,7 @@ _distribute_intersection_over_unions :: proc(
 		return make_intersection(s, items)
 	}
 
-	u_members := s.unions[s.headers[items[union_pos]].payload_idx].types
+	u_members := paged_pool_get(&s.unions, int(paged_pool_get(&s.headers, int(items[union_pos])).payload_idx)).types
 	res_stack: [16]Type_Id = ---
 	res_len := 0
 	res_heap: [dynamic]Type_Id
@@ -3781,7 +3804,7 @@ _intersection_is_disjoint :: proc "contextless" (s: ^Type_Store, items: []Type_I
 	seen_unit := TYPE_NONE
 
 	for t in items {
-		h := &s.headers[t]
+		h := paged_pool_get(&s.headers, int(t))
 		f := h.flags
 		if .Object in f {
 			has_object = true
@@ -3824,20 +3847,20 @@ _intersection_is_disjoint :: proc "contextless" (s: ^Type_Store, items: []Type_I
 	if resolved_obj_count >= 2 {
 		n := len(items)
 		for i in 0 ..< n {
-			hi := &s.headers[items[i]]
+			hi := paged_pool_get(&s.headers, int(items[i]))
 			if hi.kind != .Object || (.Members_Resolved not_in hi.object_flags) {
 				continue
 			}
-			oi := &s.objects[hi.payload_idx]
+			oi := paged_pool_get(&s.objects, int(hi.payload_idx))
 			if len(object_props(s, oi)) == 0 {
 				continue
 			}
 			for j in i + 1 ..< n {
-				hj := &s.headers[items[j]]
+				hj := paged_pool_get(&s.headers, int(items[j]))
 				if hj.kind != .Object || (.Members_Resolved not_in hj.object_flags) {
 					continue
 				}
-				oj := &s.objects[hj.payload_idx]
+				oj := paged_pool_get(&s.objects, int(hj.payload_idx))
 				if len(object_props(s, oj)) == 0 {
 					continue
 				}
@@ -3901,7 +3924,7 @@ _are_discriminant_props_disjoint :: proc "contextless" (
 	if t1 == t2 || t1 == TYPE_NONE || t2 == TYPE_NONE {
 		return false
 	}
-	if int(t1) >= len(s.headers) || int(t2) >= len(s.headers) {
+	if int(t1) >= paged_pool_len(&s.headers) || int(t2) >= paged_pool_len(&s.headers) {
 		return false
 	}
 	// TS 3.9+ only reduces object intersections when at least one side is a unit type
@@ -3920,17 +3943,17 @@ _are_discriminant_props_disjoint :: proc "contextless" (
 
 @(private = "file", require_results)
 _is_unit_or_unit_union :: proc "contextless" (s: ^Type_Store, id: Type_Id) -> bool {
-	h := &s.headers[id]
+	h := paged_pool_get(&s.headers, int(id))
 	if (h.flags & TYPE_FLAGS_UNIT) != {} || h.flags == {.Never} {
 		return true
 	}
 	if h.kind == .Union {
-		u := &s.unions[h.payload_idx]
+		u := paged_pool_get(&s.unions, int(h.payload_idx))
 		if len(u.types) == 0 {
 			return false
 		}
 		for m in u.types {
-			if (s.headers[m].flags & TYPE_FLAGS_UNIT) == {} {
+			if (paged_pool_get(&s.headers, int(m)).flags & TYPE_FLAGS_UNIT) == {} {
 				return false
 			}
 		}
@@ -3950,9 +3973,9 @@ _unit_or_union_overlaps :: proc "contextless" (
 	if unit_opt && _single_unit_overlaps(s, TYPE_UNDEFINED, other, other_opt) {
 		return true
 	}
-	h := &s.headers[unit_side]
+	h := paged_pool_get(&s.headers, int(unit_side))
 	if h.kind == .Union {
-		u := &s.unions[h.payload_idx]
+		u := paged_pool_get(&s.unions, int(h.payload_idx))
 		for m in u.types {
 			if _single_unit_overlaps(s, m, other, other_opt) {
 				return true
@@ -3973,11 +3996,12 @@ _single_unit_overlaps :: proc "contextless" (
 	other: Type_Id,
 	other_opt: bool,
 ) -> bool {
-	uf := s.headers[unit_t].flags
+	uh := paged_pool_get(&s.headers, int(unit_t))
+	uf := uh.flags
 	if other_opt && (.Undefined in uf) {
 		return true
 	}
-	oh := &s.headers[other]
+	oh := paged_pool_get(&s.headers, int(other))
 	of := oh.flags
 	if (of & (Type_Flags{.Any, .Unknown, .Error_Flag, .Template_Literal, .String_Mapping, .Intersection} | TYPE_FLAGS_INSTANTIABLE)) != {} {
 		return true
@@ -3986,7 +4010,7 @@ _single_unit_overlaps :: proc "contextless" (
 		return false
 	}
 	if oh.kind == .Union {
-		u := &s.unions[oh.payload_idx]
+		u := paged_pool_get(&s.unions, int(oh.payload_idx))
 		for m in u.types {
 			if _single_unit_overlaps(s, unit_t, m, false) {
 				return true
@@ -4000,9 +4024,9 @@ _single_unit_overlaps :: proc "contextless" (
 		}
 		// Numeric literal vs numeric enum literal with same value overlap;
 		// two distinct enum literals with different enum parents do NOT overlap.
-		if s.headers[unit_t].kind == .Literal && oh.kind == .Literal {
-			ul := &s.literals[s.headers[unit_t].payload_idx]
-			ol := &s.literals[oh.payload_idx]
+		if uh.kind == .Literal && oh.kind == .Literal {
+			ul := paged_pool_get(&s.literals, int(uh.payload_idx))
+			ol := paged_pool_get(&s.literals, int(oh.payload_idx))
 			if ul.kind == .Number && ol.kind == .Number && ul.num_val == ol.num_val {
 				if (.Enum_Literal in uf) && (.Enum_Literal in of) {
 					return ul.enum_parent == ol.enum_parent
@@ -4040,7 +4064,7 @@ _intern_intersection_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id
 				break
 			}
 			if b.hash == h {
-				inter := &s.intersections[s.headers[b.id].payload_idx]
+				inter := paged_pool_get(&s.intersections, int(paged_pool_get(&s.headers, int(b.id)).payload_idx))
 				if _type_slices_eq(inter.types, items) {
 					return b.id, nil
 				}
@@ -4053,16 +4077,16 @@ _intern_intersection_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id
 	if c_err != nil {
 		return TYPE_NONE, c_err
 	}
-	payload_idx := u32(len(s.intersections))
-	id := Type_Id(len(s.headers))
-	_, i_err := append(&s.intersections, Intersection_Data{types = types_copy})
+	payload_idx := u32(paged_pool_len(&s.intersections))
+	id := Type_Id(paged_pool_len(&s.headers))
+	_, i_err := paged_pool_append(&s.intersections, Intersection_Data{types = types_copy})
 	if i_err != nil {
 		if s.arena_supports_free {
 			delete(types_copy, s.arena_alloc)
 		}
 		return TYPE_NONE, i_err
 	}
-	_, h_err := append(&s.headers, Type_Header{
+	_, h_err := paged_pool_append(&s.headers, Type_Header{
 		flags       = {.Intersection},
 		payload_idx = payload_idx,
 		kind        = .Intersection,
@@ -4655,7 +4679,7 @@ _ref_inst_grow :: proc(s: ^Type_Store, new_cap: u32) -> mem.Allocator_Error {
 		if bid == TYPE_NONE {
 			continue
 		}
-		obj := &s.objects[s.headers[bid].payload_idx]
+		obj := paged_pool_get(&s.objects, int(paged_pool_get(&s.headers, int(bid)).payload_idx))
 		slot := _hash_u32_pair(u32(obj.target), u32(obj.type_args)) & new_mask
 		for nb[slot] != TYPE_NONE {
 			slot = (slot + 1) & new_mask

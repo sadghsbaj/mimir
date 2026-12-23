@@ -2583,8 +2583,8 @@ _infer_types_entry :: proc(
 		len(c.active_alias_insts) > 0 ||
 		c.resolving_type_alias_depth > 0 ||
 		c.members_resolving_depth > 0
-	types_before := len(c.store.headers)
-	sigs_before := len(c.store.signatures)
+	types_before := ct.store_type_count(&c.store)
+	sigs_before := ct.store_sig_count(&c.store)
 	inst_before := c.instantiation_count
 	limit_hits_before := c.instantiation_limit_hits
 	complexity_before := c.complexity_limit_emitted
@@ -2631,8 +2631,8 @@ _infer_types_entry :: proc(
 		!state.hit_circular &&
 		!state.hit_depth_limit &&
 		steps_delta >= INFER_WALK_MIN_STEPS &&
-		len(c.store.headers) == types_before &&
-		len(c.store.signatures) == sigs_before &&
+		ct.store_type_count(&c.store) == types_before &&
+		ct.store_sig_count(&c.store) == sigs_before &&
 		c.instantiation_count == inst_before &&
 		c.instantiation_limit_hits == limit_hits_before &&
 		c.complexity_limit_emitted == complexity_before &&

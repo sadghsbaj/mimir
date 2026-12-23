@@ -101,8 +101,8 @@ _probe_budget_exceeded :: #force_inline proc "contextless" (c: ^Checker) -> bool
 	return (c.variance_cache.active_reliability & u8(ct.Relation_Result.Reports_Unmeasurable)) != 0 ||
 		c.relater.relation_count > c.relater.budget_limit ||
 		c.instantiation_count > c.relater.probe_inst_limit ||
-		len(c.store.headers) > c.relater.probe_type_limit ||
-		len(c.store.signatures) > c.relater.probe_sig_limit
+		ct.store_type_count(&c.store) > c.relater.probe_type_limit ||
+		ct.store_sig_count(&c.store) > c.relater.probe_sig_limit
 }
 
 @(private = "file", require_results)

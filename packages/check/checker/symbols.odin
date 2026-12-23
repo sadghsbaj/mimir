@@ -1844,11 +1844,13 @@ _merge_base_type_into_object :: proc(
 	// `[type_params -> type_args, target_this_types -> dst.this_type]` WITHOUT eagerly resolving
 	// `base_id` first — eliminates double heritage instantiation!
 	base_h := ct.store_header(&c.store, base_id)
+	base_has_h := base_h != nil
+	base_is_ref := base_has_h && (.Reference in base_h.object_flags)
 	dst_this := ct.store_object(&c.store, dst_id).this_type
 	src_obj_id := base_id
 	inherit_mapper := ct.MAPPER_ID_NONE
 
-	if base_h != nil && (.Reference in base_h.object_flags) && dst_this != ct.TYPE_NONE {
+	if base_is_ref && dst_this != ct.TYPE_NONE {
 		ref_obj := ct.store_object(&c.store, base_id)
 		if ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
 			target := ref_obj.target
@@ -1900,7 +1902,7 @@ _merge_base_type_into_object :: proc(
 		ensure_object_members_resolved(c, base_id)
 		// Also rebind polymorphic `this_type`s inherited from non-generic base classes/interfaces
 		// (`interface ZodUUID extends ZodString`), ONLY when `base_id` actually mentions a `this_type`!
-		if dst_this != ct.TYPE_NONE && base_h != nil && (.Reference not_in base_h.object_flags) &&
+		if dst_this != ct.TYPE_NONE && base_has_h && !base_is_ref &&
 			_object_has_polymorphic_this(c, base_id) {
 			this_tps: [dynamic; 32]ct.Type_Id
 			_collect_hierarchy_this_types_wide(c, base_id, &this_tps)

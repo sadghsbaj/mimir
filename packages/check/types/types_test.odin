@@ -43,7 +43,7 @@ test_layout_intrinsics_and_ternary :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 	defer store_destroy(&s)
 
-	testing.expect_value(t, len(s.headers), int(TYPE_FIRST_DYNAMIC))
+	testing.expect_value(t, store_type_count(&s), int(TYPE_FIRST_DYNAMIC))
 	testing.expect_value(t, store_flags(&s, TYPE_ANY), Type_Flags{.Any})
 	testing.expect_value(t, store_flags(&s, TYPE_ERROR), Type_Flags{.Any, .Error_Flag})
 	testing.expect_value(t, store_flags(&s, TYPE_UNKNOWN), Type_Flags{.Unknown})
@@ -1042,5 +1042,166 @@ test_inline_singleton_type_list_pointer_stability :: proc(t: ^testing.T) {
 		testing.expect_value(t, store_type_list_len(&s, l4), 4)
 		testing.expect_value(t, store_type_list_at(&s, l4, 3), TYPE_BIGINT)
 		testing.expect_value(t, store_type_list_at(&s, l4, 4), TYPE_NONE)
+	}
+}
+
+@(test)
+test_paged_pool_pointer_stability_and_uaf_torture :: proc(t: ^testing.T) {
+	// 1. Direct Paged_Pool stress test across many chunk boundaries (SHIFT = 6 => 64 elements/chunk).
+	{
+		Pool_Item :: struct {
+			idx:   u32,
+			tag:   u64,
+			extra: [3]u32,
+		}
+		p: Paged_Pool(Pool_Item, 6)
+		paged_pool_init(&p, context.allocator)
+		defer paged_pool_destroy(&p)
+
+		// Empty sparse pool allocates 0 bytes!
+		testing.expect_value(t, paged_pool_len(&p), 0)
+		testing.expect_value(t, paged_pool_bytes(&p), uint(0))
+
+		const_count :: 5120 // 80 chunks!
+		ptrs, p_err := make([]^Pool_Item, const_count, context.allocator)
+		testing.expect_value(t, p_err, nil)
+		defer delete(ptrs, context.allocator)
+
+		for i in 0 ..< const_count {
+			idx, err := paged_pool_append(&p, Pool_Item{
+				idx   = u32(i),
+				tag   = u64(i) * 0x9E37_79B9_7F4A_7C15,
+				extra = {u32(i + 1), u32(i + 2), u32(i + 3)},
+			})
+			testing.expect_value(t, err, nil)
+			testing.expect_value(t, idx, i)
+			ptrs[i] = paged_pool_get(&p, i)
+		}
+
+		testing.expect_value(t, paged_pool_len(&p), const_count)
+		testing.expect_value(t, int(p.chunks_len), 80)
+		testing.expect(t, paged_pool_bytes(&p) >= uint(const_count) * size_of(Pool_Item), "paged_pool_bytes must cover live chunks")
+
+		// Every single captured pointer from chunk 0..79 MUST remain identical in address and value!
+		for i in 0 ..< const_count {
+			cur := paged_pool_get(&p, i)
+			testing.expect_value(t, ptrs[i], cur)
+			testing.expect_value(t, ptrs[i].idx, u32(i))
+			testing.expect_value(t, ptrs[i].tag, u64(i) * 0x9E37_79B9_7F4A_7C15)
+			testing.expect_value(t, ptrs[i].extra[2], u32(i + 3))
+		}
+	}
+
+	// 2. Full Type_Store pointer-stability torture test across 5,000+ appends for
+	//    Type_Header, Object_Type_Data, Structured_Members, Intersection_Data, Union_Data, Signature, Type_Mapper.
+	//    Tests BOTH tracking allocator and real bump arena (works cleanly under GLIBC_TUNABLES=glibc.malloc.mmap_threshold=64 + ASan).
+	for use_bump in ([2]bool{false, true}) {
+		a: arena.Arena
+		if use_bump {
+			testing.expect_value(t, arena.init(&a), nil)
+		}
+		defer if use_bump {
+			arena.destroy(&a)
+		}
+		a_alloc := arena.allocator(&a) if use_bump else context.allocator
+
+		s: Type_Store
+		testing.expect_value(t, store_init(&s, a_alloc, context.allocator), nil)
+		defer store_destroy(&s)
+
+		// Capture pointers BEFORE massive growth across dozens of chunk boundaries!
+		obj0_id, o0_err := make_object_type(&s, {.Anonymous, .Members_Resolved}, binder.Symbol_Id(42), str.Atom(7))
+		testing.expect_value(t, o0_err, nil)
+		testing.expect_value(t, object_add_prop(&s, obj0_id, Prop_Info{name = str.Atom(99), type_id = TYPE_STRING}), nil)
+
+		obj1_id, o1_err := make_object_type(&s, {.Interface}, binder.Symbol_Id(43), str.Atom(8))
+		testing.expect_value(t, o1_err, nil)
+
+		inter0_id, i0_err := make_intersection2(&s, obj0_id, obj1_id)
+		testing.expect_value(t, i0_err, nil)
+
+		union0_id, u0_err := make_union2(&s, obj0_id, TYPE_STRING)
+		testing.expect_value(t, u0_err, nil)
+
+		sig0_id, sig0_err := store_add_signature(&s, Signature{
+			return_type = obj0_id,
+			params      = []Param_Info{{name = str.Atom(5), type_id = TYPE_NUMBER}},
+		})
+		testing.expect_value(t, sig0_err, nil)
+
+		tp0_id, tp0_err := make_type_param(&s, binder.Symbol_Id(77), str.Atom(12))
+		testing.expect_value(t, tp0_err, nil)
+		mapper0_id, m0_err := make_simple_mapper(&s, tp0_id, TYPE_BOOLEAN)
+		testing.expect_value(t, m0_err, nil)
+
+		h0_ptr := store_header(&s, obj0_id)
+		obj0_ptr := store_object(&s, obj0_id)
+		mem0_ptr := object_members(&s, obj0_ptr)
+		inter0_ptr := store_intersection(&s, inter0_id)
+		union0_ptr := store_union(&s, union0_id)
+		sig0_ptr := store_signature(&s, sig0_id)
+		mapper0_ptr := store_mapper(&s, mapper0_id)
+
+		testing.expect(
+			t,
+			h0_ptr != nil && obj0_ptr != nil && mem0_ptr != nil && inter0_ptr != nil &&
+			union0_ptr != nil && sig0_ptr != nil && mapper0_ptr != nil,
+			"all initial Type_Store pointers must be non-nil",
+		)
+
+		// Append 5,500+ entries into every major pool (crossing > 10-80 chunk boundaries each!).
+		for i in 0 ..< 5500 {
+			oid, oe := make_object_type(&s, {.Anonymous}, binder.Symbol_Id(1000 + i), str.Atom(200 + i))
+			testing.expect_value(t, oe, nil)
+			if i < 600 {
+				testing.expect_value(t, object_add_prop(&s, oid, Prop_Info{name = str.Atom(300 + i), type_id = TYPE_NUMBER}), nil)
+			}
+			_, ie := make_intersection2(&s, oid, obj1_id)
+			testing.expect_value(t, ie, nil)
+			_, ue := make_union2(&s, oid, TYPE_NUMBER)
+			testing.expect_value(t, ue, nil)
+			_, se := store_add_signature(&s, Signature{return_type = oid})
+			testing.expect_value(t, se, nil)
+			if i < 600 {
+				_, me := make_simple_mapper(&s, tp0_id, oid)
+				testing.expect_value(t, me, nil)
+			}
+		}
+
+		testing.expect(t, store_type_count(&s) > 16_000, "headers pool should grow past 30+ chunks")
+		testing.expect(t, store_object_count(&s) > 5_500, "objects pool should grow past 20+ chunks")
+		testing.expect(t, store_sig_count(&s) > 5_500, "signatures pool should grow past 20+ chunks")
+		testing.expect(t, store_mapper_count(&s) > 600, "mappers pool should grow past 2+ chunks")
+
+		// Assert EVERY captured original pointer still has the EXACT same address AND intact data!
+		testing.expect_value(t, h0_ptr, store_header(&s, obj0_id))
+		testing.expect_value(t, h0_ptr.symbol, binder.Symbol_Id(42))
+		testing.expect_value(t, h0_ptr.kind, Type_Kind.Object)
+
+		testing.expect_value(t, obj0_ptr, store_object(&s, obj0_id))
+		testing.expect_value(t, obj0_ptr.name, str.Atom(7))
+
+		testing.expect_value(t, mem0_ptr, object_members(&s, obj0_ptr))
+		testing.expect_value(t, len(mem0_ptr.props), 1)
+		testing.expect_value(t, mem0_ptr.props[0].name, str.Atom(99))
+		testing.expect_value(t, mem0_ptr.props[0].type_id, TYPE_STRING)
+
+		testing.expect_value(t, inter0_ptr, store_intersection(&s, inter0_id))
+		testing.expect_value(t, len(inter0_ptr.types), 2)
+		testing.expect_value(t, inter0_ptr.types[0], obj0_id)
+		testing.expect_value(t, inter0_ptr.types[1], obj1_id)
+
+		testing.expect_value(t, union0_ptr, store_union(&s, union0_id))
+		testing.expect_value(t, len(union0_ptr.types), 2)
+
+		testing.expect_value(t, sig0_ptr, store_signature(&s, sig0_id))
+		testing.expect_value(t, sig0_ptr.return_type, obj0_id)
+		testing.expect_value(t, len(sig0_ptr.params), 1)
+		testing.expect_value(t, sig0_ptr.params[0].type_id, TYPE_NUMBER)
+
+		testing.expect_value(t, mapper0_ptr, store_mapper(&s, mapper0_id))
+		testing.expect_value(t, mapper0_ptr.kind, Mapper_Kind.Simple)
+		testing.expect_value(t, Type_Id(mapper0_ptr.a), tp0_id)
+		testing.expect_value(t, Type_Id(mapper0_ptr.b), TYPE_BOOLEAN)
 	}
 }

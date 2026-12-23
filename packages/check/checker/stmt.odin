@@ -1812,9 +1812,9 @@ _lookup_jsdoc_fn_types :: proc(
 	// If called immediately after `_build_signature_from_parts` for this JS function (e.g. from
 	// `symbols.odin:_build_function_node_signature`), attach the `@template` type parameters
 	// directly onto that signature so call-site generic inference works end-to-end.
-	if tpl_count > 0 && len(c.store.signatures) > 0 {
-		last_sig := &c.store.signatures[len(c.store.signatures) - 1]
-		if len(last_sig.type_params) == 0 && last_sig.decl.file == file_id &&
+	if tpl_count > 0 && ct.store_sig_count(&c.store) > 1 {
+		last_sig := ct.store_signature(&c.store, ct.Sig_Id(ct.store_sig_count(&c.store) - 1))
+		if last_sig != nil && len(last_sig.type_params) == 0 && last_sig.decl.file == file_id &&
 			last_sig.decl.node != syntax.NODE_ID_NONE && int(last_sig.decl.node) < len(f.nodes) {
 			if fn_node, is_fn := f.nodes[last_sig.decl.node].(^ast.Function_Node); is_fn && fn_node != nil && fn_node.span.start == fn_start {
 				if tp_slice, alloc_err := make([]ct.Type_Id, tpl_count, c.store.arena_alloc); alloc_err == nil {

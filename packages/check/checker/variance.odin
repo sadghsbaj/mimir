@@ -398,8 +398,8 @@ _probe_subtype_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> (ok: bool,
 	c.relater.budget_limit = VARIANCE_PROBE_BUDGET_LIMIT
 	c.relater.depth_limit = VARIANCE_PROBE_DEPTH_LIMIT
 	c.relater.probe_inst_limit = saved_inst + VARIANCE_PROBE_INST_DELTA
-	c.relater.probe_type_limit = len(c.store.headers) + VARIANCE_PROBE_TYPE_DELTA
-	c.relater.probe_sig_limit = len(c.store.signatures) + VARIANCE_PROBE_SIG_DELTA
+	c.relater.probe_type_limit = ct.store_type_count(&c.store) + VARIANCE_PROBE_TYPE_DELTA
+	c.relater.probe_sig_limit = ct.store_sig_count(&c.store) + VARIANCE_PROBE_SIG_DELTA
 
 	res := is_type_subtype_of(c, src, tgt)
 
@@ -433,8 +433,8 @@ _check_assignable_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> bool {
 	c.relater.budget_limit = VARIANCE_PROBE_BUDGET_LIMIT
 	c.relater.depth_limit = VARIANCE_PROBE_DEPTH_LIMIT
 	c.relater.probe_inst_limit = saved_inst + VARIANCE_PROBE_INST_DELTA
-	c.relater.probe_type_limit = len(c.store.headers) + VARIANCE_PROBE_TYPE_DELTA
-	c.relater.probe_sig_limit = len(c.store.signatures) + VARIANCE_PROBE_SIG_DELTA
+	c.relater.probe_type_limit = ct.store_type_count(&c.store) + VARIANCE_PROBE_TYPE_DELTA
+	c.relater.probe_sig_limit = ct.store_sig_count(&c.store) + VARIANCE_PROBE_SIG_DELTA
 
 	res := is_type_assignable_to(c, src, tgt)
 	hit_budget := _probe_budget_exceeded(c)
