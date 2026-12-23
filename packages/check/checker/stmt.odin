@@ -5599,13 +5599,20 @@ _sig_param_type_at :: proc(c: ^Checker, s: ct.Signature, idx: int) -> ct.Type_Id
 }
 
 @(private = "file", require_results)
-_overload_return_compatible :: proc(c: ^Checker, s_ret, t_ret: ct.Type_Id) -> bool {
+_overload_return_compatible :: proc(
+	c: ^Checker,
+	s_ret, t_ret: ct.Type_Id,
+	allow_reverse_return: bool = true,
+) -> bool {
 	if s_ret == ct.TYPE_NONE || t_ret == ct.TYPE_NONE ||
 		t_ret == ct.TYPE_VOID || t_ret == ct.TYPE_ANY || s_ret == ct.TYPE_ANY || s_ret == t_ret {
 		return true
 	}
 	if is_type_assignable_to(c, s_ret, t_ret) {
 		return true
+	}
+	if !allow_reverse_return {
+		return false
 	}
 	if !_type_has_required_prop_missing_in(c, t_ret, s_ret) && is_type_assignable_to(c, t_ret, s_ret) {
 		return true
@@ -5632,6 +5639,7 @@ _check_sig_compat_pair :: proc(
 	is_method_or_ctor: bool,
 	is_ctor: bool,
 	s_all_params_any: bool,
+	allow_reverse_return: bool = true,
 ) -> bool {
 	// 1. O(1) arity check: implementation cannot require more arguments than overload accepts.
 	if !t.has_rest && int(s.min_arg_count) > len(t.params) {
@@ -5645,11 +5653,11 @@ _check_sig_compat_pair :: proc(
 			s.return_type == t.return_type {
 			return true
 		}
-		return _overload_return_compatible(c, s.return_type, t.return_type)
+		return _overload_return_compatible(c, s.return_type, t.return_type, allow_reverse_return)
 	}
 
 	// 3. Return type compatibility (either direction, or target is `void`).
-	if !is_ctor && !_overload_return_compatible(c, s.return_type, t.return_type) {
+	if !is_ctor && !_overload_return_compatible(c, s.return_type, t.return_type, allow_reverse_return) {
 		return false
 	}
 
@@ -5715,7 +5723,11 @@ _is_impl_compatible_with_overload :: proc(
 	s_all_any := _sig_all_params_are_any(c, s_raw)
 	if len(s_raw.type_params) == 0 {
 		// Try raw overload first — avoids calling `instantiate_signature` on 99% of overloads!
-		if _check_sig_compat_pair(c, s_raw, t_raw, is_method_or_ctor, is_ctor, s_all_any) {
+		// When `t_raw` is generic, only accept sound forward return assignability (`s_ret -> t_ret`)
+		// on the un-erased signature; reverse return assignability (`t_ret -> s_ret`) MUST run on
+		// the erased overload (`T -> any`) so constrained `Omit<T, K> & { cfg: undefined }` does not
+		// falsely match a wider implementation return (`Omit<Base, K> & { cfg: number | undefined }`).
+		if _check_sig_compat_pair(c, s_raw, t_raw, is_method_or_ctor, is_ctor, s_all_any, len(t_raw.type_params) == 0) {
 			return true
 		}
 		if len(t_raw.type_params) == 0 {
@@ -5726,7 +5738,7 @@ _is_impl_compatible_with_overload :: proc(
 		if et_ptr == nil {
 			return true
 		}
-		return _check_sig_compat_pair(c, s_raw, et_ptr^, is_method_or_ctor, is_ctor, s_all_any)
+		return _check_sig_compat_pair(c, s_raw, et_ptr^, is_method_or_ctor, is_ctor, s_all_any, true)
 	}
 
 	// Generic implementation signature (e.g. Kysely `selectNoFrom<SE>(...): SelectQueryBuilder<...>`):

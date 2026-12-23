@@ -2005,7 +2005,7 @@ interface DOMTokenList {
 }
 declare var DOMTokenList: _Ctor<DOMTokenList>;
 
-interface Element extends Node, ChildNode, ParentNode, _TypedEventTarget<Element, ElementEventMap> {
+interface Element extends Node, ChildNode, ParentNode {
 	readonly attributes: NamedNodeMap;
 	id: string;
 	className: string;
@@ -2027,6 +2027,10 @@ interface Element extends Node, ChildNode, ParentNode, _TypedEventTarget<Element
 	closest<K extends keyof HTMLElementTagNameMap>(selector: K): HTMLElementTagNameMap[K] | null;
 	closest<E extends Element = Element>(selectors: string): E | null;
 	getBoundingClientRect(): DOMRect;
+	addEventListener<K extends keyof ElementEventMap>(type: K, listener: _EvtFn<Element, ElementEventMap[K]>, options?: _AddEvt): void;
+	addEventListener(type: string, listener: _EvtListener, options?: _AddEvt): void;
+	removeEventListener<K extends keyof ElementEventMap>(type: K, listener: _EvtFn<Element, ElementEventMap[K]>, options?: _RmEvt): void;
+	removeEventListener(type: string, listener: _EvtListener, options?: _RmEvt): void;
 }
 declare var Element: _Ctor<Element>;
 
@@ -2600,7 +2604,7 @@ declare var MessagePort: _Ctor<MessagePort>;
 interface MessageChannel { readonly port1: MessagePort; readonly port2: MessagePort }
 declare var MessageChannel: _Ctor<MessageChannel>;
 
-interface Document extends Node, ParentNode, _TypedEventTarget<Document, DocumentEventMap> {
+interface Document extends Node, ParentNode {
 	readonly activeElement: Element | null;
 	adoptedStyleSheets: CSSStyleSheet[];
 	readonly body: HTMLElement;
@@ -2619,6 +2623,10 @@ interface Document extends Node, ParentNode, _TypedEventTarget<Document, Documen
 	createElementNS(namespaceURI: string | null, qualifiedName: string): Element;
 	createTextNode: _StrOp<Text>;
 	getElementById: _StrOp<HTMLElement | null>;
+	addEventListener<K extends keyof DocumentEventMap>(type: K, listener: _EvtFn<Document, DocumentEventMap[K]>, options?: _AddEvt): void;
+	addEventListener(type: string, listener: _EvtListener, options?: _AddEvt): void;
+	removeEventListener<K extends keyof DocumentEventMap>(type: K, listener: _EvtFn<Document, DocumentEventMap[K]>, options?: _RmEvt): void;
+	removeEventListener(type: string, listener: _EvtListener, options?: _RmEvt): void;
 }
 declare var Document: _Ctor<Document>;
 

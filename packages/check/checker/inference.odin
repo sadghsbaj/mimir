@@ -4529,7 +4529,7 @@ _infer_to_object :: proc(
 		// between object types with disjoint discriminant properties (e.g. `{ kind: 'b', data: [1, 2] }`
 		// vs `{ kind: 'a', data: T }` in a discriminated union target!).
 		if sobj_d := ct.store_object(&c.store, s_owner); sobj_d != nil &&
-			ct.are_object_props_discriminant_disjoint(&c.store, sobj_d, tobj) {
+			ct.are_object_props_discriminant_disjoint(&c.store, sobj_d, tobj, true) {
 			return
 		}
 	}

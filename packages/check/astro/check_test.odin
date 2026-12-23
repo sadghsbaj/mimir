@@ -1718,8 +1718,9 @@ const UI = { Counter };
 			if strings.contains(snip, "badSpread") {
 				bad_spread_blames += 1
 			}
-			if snip == "initialCount" {
-				// Only `UI.Counter`'s `initialCount="bad_member"` should be blamed, NOT `initialCount={1}` before `{...badSpread}`!
+			if snip == "initialCount" && d.tag != "spread_overwrites_property" {
+				// Only `UI.Counter`'s `initialCount="bad_member"` should be blamed for type mismatch,
+				// NOT `initialCount={1}` before `{...badSpread}` (TS2783 `spread_overwrites_property` is expected there).
 				line_ctx := orig[d.span.start:min(int(d.span.end) + 15, len(orig))]
 				if strings.contains(line_ctx, "bad_member") {
 					saw_member_bad = true

@@ -154,19 +154,72 @@ lower_svelte_to_ts :: proc(
 		_emit_str(&e, ">;\n")
 	}
 
-	// 4. Instance `<script>` body statements (stripping `export`, recording props/exports/bindables).
+	// 4. Instance `<script>` body statements (stripping `export`, recording props/exports/bindables)
+	//    interleaved with `$store` auto-subscriptions:
+	//    - Stores declared outside instance `<script>` (imports, `<script module>`, globals) are
+	//      emitted BEFORE `<script>` statements so `$store` reads in `<script>` never hit TDZ (TS2448).
+	//    - Stores declared by an instance `<script>` statement are emitted IMMEDIATELY AFTER their
+	//      declaring statement so both `store` and `$store` are initialized in declaration order.
+	pending_subs := make([dynamic]_Pending_Store_Sub, 0, 4, scratch_alloc)
+	defer delete(pending_subs)
+	script_declared_names := make(map[string]struct{}, 0, scratch_alloc)
+	defer delete(script_declared_names)
+	stmt_declared_names := make(map[string]struct{}, 0, scratch_alloc)
+	defer delete(stmt_declared_names)
+
+	if sem != nil && len(sem.store_subscriptions) > 0 && !e.oom_hit {
+		_collect_unique_store_subscriptions(&e, sem.store_subscriptions, &pending_subs)
+		if inst != nil && inst.parsed && inst.parse.program != nil && len(pending_subs) > 0 {
+			for stmt in inst.parse.program.body {
+				if !_is_hoisted_module_stmt(stmt) {
+					_collect_stmt_declared_names(stmt, &script_declared_names)
+				}
+			}
+		}
+		for &ps in pending_subs {
+			if e.oom_hit {
+				break
+			}
+			if _, in_script := script_declared_names[ps.sub.store_name]; !in_script {
+				_emit_single_store_subscription(&e, ps.sub)
+				ps.emitted = true
+			}
+		}
+	}
+
 	if inst != nil && inst.parsed && inst.parse.program != nil {
 		for stmt in inst.parse.program.body {
 			if e.oom_hit {
 				break
 			}
 			_lower_instance_stmt(&e, stmt, &meta)
+			if len(pending_subs) > 0 && !_is_hoisted_module_stmt(stmt) && !e.oom_hit {
+				clear(&stmt_declared_names)
+				_collect_stmt_declared_names(stmt, &stmt_declared_names)
+				if len(stmt_declared_names) > 0 {
+					for &ps in pending_subs {
+						if ps.emitted || e.oom_hit {
+							continue
+						}
+						if _, declared_here := stmt_declared_names[ps.sub.store_name]; declared_here {
+							_emit_single_store_subscription(&e, ps.sub)
+							ps.emitted = true
+						}
+					}
+				}
+			}
 		}
 	}
 
-	// 5. `$store` auto-subscriptions from `sem.store_subscriptions` (deduplicated).
-	if sem != nil && len(sem.store_subscriptions) > 0 && !e.oom_hit {
-		_emit_store_subscriptions(&e, sem.store_subscriptions)
+	// 5. Fallback: emit any remaining unemitted `$store` auto-subscriptions.
+	if len(pending_subs) > 0 && !e.oom_hit {
+		for &ps in pending_subs {
+			if ps.emitted || e.oom_hit {
+				continue
+			}
+			_emit_single_store_subscription(&e, ps.sub)
+			ps.emitted = true
+		}
 	}
 
 	// 6. Hoist top-level `{#snippet ...}` blocks so `<script>` / earlier template code can invoke them.
@@ -1962,10 +2015,17 @@ _emit_generic_component_export :: proc(e: ^_Emitter, inst: ^svelte.Script_Block,
 // =============================================================================
 
 @(private = "file")
-_emit_store_subscriptions :: proc(e: ^_Emitter, subs: []svelte.Store_Sub) {
-	seen := make([dynamic]string, 0, min(len(subs), 16), e.scratch_alloc)
-	defer delete(seen)
+_Pending_Store_Sub :: struct {
+	sub:     svelte.Store_Sub,
+	emitted: bool,
+}
 
+@(private = "file")
+_collect_unique_store_subscriptions :: proc(
+	e: ^_Emitter,
+	subs: []svelte.Store_Sub,
+	out: ^[dynamic]_Pending_Store_Sub,
+) {
 	for sub in subs {
 		if e.oom_hit {
 			return
@@ -1975,8 +2035,8 @@ _emit_store_subscriptions :: proc(e: ^_Emitter, subs: []svelte.Store_Sub) {
 			continue
 		}
 		dup := false
-		for prev in seen {
-			if prev == name {
+		for prev in out^ {
+			if prev.sub.store_name == name {
 				dup = true
 				break
 			}
@@ -1984,15 +2044,65 @@ _emit_store_subscriptions :: proc(e: ^_Emitter, subs: []svelte.Store_Sub) {
 		if dup {
 			continue
 		}
-		if _, err := append(&seen, name); err != nil {
+		if _, err := append(out, _Pending_Store_Sub{sub = sub}); err != nil {
 			e.oom_hit = true
 			return
 		}
-		_emit_str(e, "let $")
-		_emit_str(e, name)
-		_emit_str(e, " = __mimir_svelte_store_get(")
-		_emit_mapped_str(e, name, sub.span)
-		_emit_str(e, ");\n")
+	}
+}
+
+@(private = "file")
+_emit_single_store_subscription :: proc(e: ^_Emitter, sub: svelte.Store_Sub) {
+	if e.oom_hit {
+		return
+	}
+	name := sub.store_name
+	_emit_str(e, "let $")
+	_emit_str(e, name)
+	_emit_str(e, " = __mimir_svelte_store_get(")
+	_emit_mapped_str(e, name, sub.span)
+	_emit_str(e, ");\n")
+}
+
+@(private = "file")
+_collect_stmt_declared_names :: proc(stmt: ast.Stmt, out: ^map[string]struct{}) {
+	if stmt == nil || out == nil {
+		return
+	}
+	#partial switch s in stmt {
+	case ^ast.Variable_Declaration:
+		if s != nil {
+			for &d in s.declarations {
+				_collect_binding_names(d.binding, out)
+			}
+		}
+	case ^ast.Function_Node:
+		if s != nil && s.name != nil && len(s.name.name) > 0 {
+			out^[s.name.name] = {}
+		}
+	case ^ast.Class_Node:
+		if s != nil && s.name != nil && len(s.name.name) > 0 {
+			out^[s.name.name] = {}
+		}
+	case ^ast.Export_Declaration:
+		if s != nil && s.declaration != nil {
+			#partial switch d in s.declaration {
+			case ^ast.Variable_Declaration:
+				if d != nil {
+					for &vd in d.declarations {
+						_collect_binding_names(vd.binding, out)
+					}
+				}
+			case ^ast.Function_Node:
+				if d != nil && d.name != nil && len(d.name.name) > 0 {
+					out^[d.name.name] = {}
+				}
+			case ^ast.Class_Node:
+				if d != nil && d.name != nil && len(d.name.name) > 0 {
+					out^[d.name.name] = {}
+				}
+			}
+		}
 	}
 }
 

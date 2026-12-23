@@ -2909,7 +2909,7 @@ _lower_node_expr :: proc(e: ^_Emitter, node: astro.Node, depth: u32) {
 			return
 		}
 		if n.expr != nil {
-			_emit_byte(e, '(')
+			_emit_str(e, "void (")
 			_emit_js_expr_with_host_subst(e, n.expr, n.expr_span, depth + 1)
 			_emit_byte(e, ')')
 		} else {
@@ -3099,7 +3099,7 @@ _emit_post_attrs_comma_expr :: proc(
 			}
 			if (a.is_duplicate || (!check_slot_attr && _is_html_passthrough_attr(a.name, a.name_lower))) &&
 			   (a.value_kind == .Expression || a.value_kind == .Template_Literal) {
-				_emit_str(e, ", (")
+				_emit_str(e, ", void (")
 				_emit_attr_value(e, a, depth)
 				_emit_byte(e, ')')
 			}

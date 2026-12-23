@@ -3882,10 +3882,14 @@ _intersection_is_disjoint :: proc "contextless" (s: ^Type_Store, items: []Type_I
 
 // Return true iff two object types share a property whose values cannot overlap
 // via TS 3.9+ unit-type / discriminant conflict rules (e.g. `{ kind: 'a' } & { kind: 'b' }`).
+// When `source_never_compatible` is true (directional type inference `a_obj -> b_obj`),
+// a `never` property on `a_obj` (source) is compatible with every target property type
+// (including type parameters like `{ bindings: B }`) and is NOT treated as a conflict.
 @(require_results)
 are_object_props_discriminant_disjoint :: proc "contextless" (
 	s: ^Type_Store,
 	a_obj, b_obj: ^Object_Type_Data,
+	source_never_compatible: bool = false,
 ) -> bool {
 	if s == nil || a_obj == nil || b_obj == nil {
 		return false
@@ -3898,14 +3902,23 @@ are_object_props_discriminant_disjoint :: proc "contextless" (
 	// Iterate over the smaller property list for O(min(|A|, |B|)) lookup.
 	small_props := a_props
 	large := b_obj
+	swapped := false
 	if len(b_props) < len(a_props) {
 		small_props = b_props
 		large = a_obj
+		swapped = true
 	}
 	for &p1 in small_props {
 		p2, found := object_find_prop(s, large, p1.name)
 		if !found {
 			continue
+		}
+		if source_never_compatible {
+			src_t := p2.type_id if swapped else p1.type_id
+			if src_t == TYPE_NEVER ||
+				(int(src_t) < paged_pool_len(&s.headers) && (.Never in paged_pool_get(&s.headers, int(src_t)).flags)) {
+				continue
+			}
 		}
 		if _are_discriminant_props_disjoint(s, p1, p2^) {
 			return true
