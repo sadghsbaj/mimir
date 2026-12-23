@@ -1170,9 +1170,12 @@ _resolve_and_check_type_args_buf :: proc(
 			// concrete type-parameter constraint instead of triggering a constraint error!
 			if ta_node != nil && i < len(ta_node.params) {
 				if _, is_infer := ta_node.params[i].(^ast.Ts_Infer_Type); is_infer {
-					if infer_tp := ct.store_type_param(&c.store, args[i]); infer_tp != nil && infer_tp.constraint == ct.TYPE_NONE {
+					infer_tp_check := ct.store_type_param(&c.store, args[i])
+					if infer_tp_check != nil && infer_tp_check.constraint == ct.TYPE_NONE {
 						if inst_constraint != ct.TYPE_NONE && inst_constraint != args[i] && !could_contain_type_variables(c, inst_constraint) {
-							infer_tp.constraint = inst_constraint
+							if infer_tp := ct.store_type_param(&c.store, args[i]); infer_tp != nil {
+								infer_tp.constraint = inst_constraint
+							}
 						}
 						continue
 					}
@@ -1299,21 +1302,22 @@ _instantiate_type_alias_body :: proc(
 	}
 
 	// Coinductive cycle guard for recursive generic type aliases (e.g. `VitestAssertion<Chai.Deep, void, T>`).
-	for &entry in c.active_alias_insts {
+	for i in 0 ..< len(c.active_alias_insts) {
+		entry := &c.active_alias_insts[i]
 		entry_args := entry.args_heap if len(entry.args_heap) > 0 else entry.args_inline[:entry.args_len]
 		if entry.sym == sym_id && _type_slices_equal(entry_args, args) {
 			body_preview := get_declared_type_of_symbol(c, sym_id)
 			bk := ct.store_kind(&c.store, body_preview)
 			if bk == .Object || bk == .Mapped || bk == .Intersection {
-				if entry.dst == ct.TYPE_NONE {
+				if c.active_alias_insts[i].dst == ct.TYPE_NONE {
 					shell, s_err := ct.make_object_type(&c.store, {.Anonymous, .Base_Types_Resolved})
 					if s_err != nil {
 						return ct.TYPE_ERROR
 					}
-					entry.dst = shell
+					c.active_alias_insts[i].dst = shell
 					c.unpopulated_inst_shells += 1
 				}
-				return entry.dst
+				return c.active_alias_insts[i].dst
 			}
 			c.instantiation_limit_hits += 1
 			return ct.TYPE_ANY
@@ -2311,9 +2315,11 @@ get_type_param_constraint :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ct.Type_Id 
 		return tp.constraint
 	}
 	if tp.target != ct.TYPE_NONE && tp.mapper != ct.MAPPER_ID_NONE {
-		target_con := get_type_param_constraint(c, tp.target)
+		target := tp.target
+		mapper := tp.mapper
+		target_con := get_type_param_constraint(c, target)
 		if target_con != ct.TYPE_NONE {
-			inst := instantiate_type(c, target_con, tp.mapper)
+			inst := instantiate_type(c, target_con, mapper)
 			if d := ct.store_type_param(&c.store, tp_id); d != nil {
 				d.constraint = inst
 			}
@@ -2845,8 +2851,9 @@ _instantiate_type_body :: proc(
 		if idx == nil {
 			return type_id, false
 		}
-		it := instantiate_type(c, idx.target, mapper_id)
-		if it == idx.target {
+		orig_target := idx.target
+		it := instantiate_type(c, orig_target, mapper_id)
+		if it == orig_target {
 			return type_id, false
 		}
 		return get_index_type_of(c, it), false
@@ -2856,9 +2863,11 @@ _instantiate_type_body :: proc(
 		if ia == nil {
 			return type_id, false
 		}
-		io := instantiate_type(c, ia.object_type, mapper_id)
-		ii := instantiate_type(c, ia.index_type, mapper_id)
-		if io == ia.object_type && ii == ia.index_type {
+		orig_obj := ia.object_type
+		orig_idx := ia.index_type
+		io := instantiate_type(c, orig_obj, mapper_id)
+		ii := instantiate_type(c, orig_idx, mapper_id)
+		if io == orig_obj && ii == orig_idx {
 			return type_id, false
 		}
 		return get_indexed_access_type(c, io, ii), false
@@ -2947,8 +2956,9 @@ _instantiate_type_body :: proc(
 			return type_id, false
 		}
 		kind_sm := sm.kind
-		it := instantiate_type(c, sm.target, mapper_id)
-		if it == sm.target {
+		orig_target := sm.target
+		it := instantiate_type(c, orig_target, mapper_id)
+		if it == orig_target {
 			return type_id, false
 		}
 		return _eval_string_mapping(c, kind_sm, it), false
@@ -2958,13 +2968,15 @@ _instantiate_type_body :: proc(
 		if sub == nil {
 			return type_id, false
 		}
+		orig_base := sub.base_type
+		orig_con := sub.constraint
 		is_ni := sub.is_no_infer
-		ib := instantiate_type(c, sub.base_type, mapper_id)
-		ic := instantiate_type(c, sub.constraint, mapper_id)
+		ib := instantiate_type(c, orig_base, mapper_id)
+		ic := instantiate_type(c, orig_con, mapper_id)
 		if is_ni && !could_contain_type_variables(c, ib) {
 			return ib, false
 		}
-		if ib == sub.base_type && ic == sub.constraint {
+		if ib == orig_base && ic == orig_con {
 			return type_id, false
 		}
 		res, _ := ct.make_substitution_type(&c.store, ib, ic, is_ni)

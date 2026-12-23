@@ -5095,19 +5095,20 @@ _get_call_effects_signature :: proc(
 		if sp_ptr == nil {
 			continue
 		}
-		has_effect := sp_ptr.predicate.kind != .None || (.Never in ct.store_flags(&c.store, sp_ptr.return_type))
+		sp_val := sp_ptr^
+		has_effect := sp_val.predicate.kind != .None || (.Never in ct.store_flags(&c.store, sp_val.return_type))
 		if !has_effect {
 			continue
 		}
-		if arg_count >= int(sp_ptr.min_arg_count) && (sp_ptr.has_rest || arg_count <= len(sp_ptr.params)) {
+		if arg_count >= int(sp_val.min_arg_count) && (sp_val.has_rest || arg_count <= len(sp_val.params)) {
 			// Instantiate generic predicate signature if explicit type arguments are provided.
-			if len(sp_ptr.type_params) > 0 && call.type_arguments != nil && len(call.type_arguments.params) == len(sp_ptr.type_params) {
+			if len(sp_val.type_params) > 0 && call.type_arguments != nil && len(call.type_arguments.params) == len(sp_val.type_params) {
 				tparams_stack: [8]ct.Type_Id = ---
-				tparams_copy, tp_heap := _stack_or_heap_copy(sp_ptr.type_params, tparams_stack[:], c.heap_alloc)
+				tparams_copy, tp_heap := _stack_or_heap_copy(sp_val.type_params, tparams_stack[:], c.heap_alloc)
 				defer if tp_heap {
 					delete(tparams_copy, c.heap_alloc)
 				}
-				if len(tparams_copy) != len(sp_ptr.type_params) {
+				if len(tparams_copy) != len(sp_val.type_params) {
 					c.oom = true
 					return {}, false
 				}
@@ -5129,7 +5130,7 @@ _get_call_effects_signature :: proc(
 					return inst_sp^, true
 				}
 			}
-			return sp_ptr^, true
+			return sp_val, true
 		}
 	}
 	return {}, false

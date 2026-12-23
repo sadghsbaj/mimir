@@ -868,8 +868,13 @@ _unwrap_generator_type_arg :: proc(
 	}
 	ensure_object_members_resolved(c, ret_t)
 	obj = ct.store_object(&c.store, ret_t)
-	if obj != nil {
-		for bt in obj.base_types {
+	if obj != nil && len(obj.base_types) > 0 {
+		bases_stack: [8]ct.Type_Id = ---
+		bases, bases_heap := _stack_or_heap_copy(obj.base_types[:], bases_stack[:], c.heap_alloc)
+		defer if bases_heap {
+			delete(bases, c.heap_alloc)
+		}
+		for bt in bases {
 			unwrapped := _unwrap_generator_type_arg(c, bt, arg_index, is_async, depth + 1)
 			if unwrapped != bt {
 				return unwrapped
@@ -1805,8 +1810,13 @@ _is_valid_async_return_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) 
 			return true
 		}
 		ensure_object_members_resolved(c, t)
-		if obj := ct.store_object(&c.store, t); obj != nil {
-			for bt in obj.base_types {
+		if obj := ct.store_object(&c.store, t); obj != nil && len(obj.base_types) > 0 {
+			bases_stack: [8]ct.Type_Id = ---
+			bases, bases_heap := _stack_or_heap_copy(obj.base_types[:], bases_stack[:], c.heap_alloc)
+			defer if bases_heap {
+				delete(bases, c.heap_alloc)
+			}
+			for bt in bases {
 				if _is_valid_async_return_type(c, bt, depth + 1) {
 					return true
 				}
@@ -3002,8 +3012,13 @@ get_iterable_element_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> (ct.Type_
 		// Check base types for `extends Iterable<T>`.
 		ensure_object_members_resolved(c, type_id)
 		obj = ct.store_object(&c.store, type_id)
-		if obj != nil {
-			for bt in obj.base_types {
+		if obj != nil && len(obj.base_types) > 0 {
+			bases_stack: [8]ct.Type_Id = ---
+			bases, bases_heap := _stack_or_heap_copy(obj.base_types[:], bases_stack[:], c.heap_alloc)
+			defer if bases_heap {
+				delete(bases, c.heap_alloc)
+			}
+			for bt in bases {
 				if el, ok := get_iterable_element_type(c, bt); ok {
 					return el, true
 				}

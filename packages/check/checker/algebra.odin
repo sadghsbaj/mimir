@@ -310,9 +310,9 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 		// non-distributive templates (like `{} extends Pick<T, K> ? K : never` or `T[K] extends object ? ... : K`)
 		// MUST stay deferred until instantiated per key so `keyof T` distributes over individual keys!
 		if md := ct.store_mapped(&c.store, obj_t); md != nil {
-			if md.name_type == ct.TYPE_NONE &&
-				(idx_t == md.constraint_type || is_type_assignable_to(c, idx_t, md.constraint_type)) {
-				data := md^
+			data := md^
+			if data.name_type == ct.TYPE_NONE &&
+				(idx_t == data.constraint_type || is_type_assignable_to(c, idx_t, data.constraint_type)) {
 				tk := ct.store_kind(&c.store, data.template_type)
 				can_simplify := false
 				if data.template_type == data.type_param {
@@ -424,7 +424,8 @@ eval_indexed_access_type :: proc(c: ^Checker, obj_in, idx_in: ct.Type_Id) -> ct.
 			if .Number in ct.store_flags(&c.store, idx_t) {
 				return _tuple_element_union(c, obj_t)
 			}
-			if lit := ct.store_literal(&c.store, idx_t); lit != nil {
+			if lit_ptr := ct.store_literal(&c.store, idx_t); lit_ptr != nil {
+				lit := lit_ptr^
 				if lit.kind == .Number {
 					idx := int(lit.num_val)
 					if idx >= 0 && f64(idx) == lit.num_val {
@@ -2743,15 +2744,19 @@ _match_infer_object :: proc(
 	if sh == nil || th == nil {
 		return false
 	}
+	s_kind := sh.kind
+	s_sym := sh.symbol
+	t_obj_flags := th.object_flags
+	t_sym := th.symbol
 
 	// 1. Generic Type_Reference matching (`Promise<number>` vs `Promise<infer V>`, `Map<K, V>` vs `Map<infer K, infer V>`,
 	// `Array<string>` vs `Array<infer E>`, `Tuple` vs `Array<infer E>`).
-	if (.Reference in th.object_flags) {
+	if (.Reference in t_obj_flags) {
 		tobj := ct.store_object(&c.store, target)
 		if tobj != nil && len(tobj.type_args) > 0 {
 			// Tuple vs Array<infer E> / ReadonlyArray<infer E>.
 			if t_arr_el, _, t_is_arr := get_array_element_type(c, target); t_is_arr {
-				if sh.kind == .Tuple {
+				if s_kind == .Tuple {
 					return _match_infer_pattern(c, _tuple_element_union(c, source), t_arr_el, infer_params, slots, depth + 1, contravariant)
 				}
 				if s_arr_el, _, s_is_arr := get_array_element_type(c, source); s_is_arr {
@@ -2760,11 +2765,11 @@ _match_infer_object :: proc(
 			}
 
 			// Direct same-target or same-symbol Type_Reference match.
-			if sh.kind == .Object {
+			if s_kind == .Object {
 				sobj := ct.store_object(&c.store, source)
 				if sobj != nil && len(sobj.type_args) == len(tobj.type_args) &&
 					((sobj.target != ct.TYPE_NONE && sobj.target == tobj.target) ||
-						(sh.symbol != binder.SYMBOL_ID_NONE && sh.symbol == th.symbol)) {
+						(s_sym != binder.SYMBOL_ID_NONE && s_sym == t_sym)) {
 					s_args, sa_err := make([]ct.Type_Id, len(sobj.type_args), c.heap_alloc)
 					t_args, ta_err := make([]ct.Type_Id, len(tobj.type_args), c.heap_alloc)
 					if sa_err == nil && ta_err == nil {
@@ -2787,7 +2792,7 @@ _match_infer_object :: proc(
 			}
 
 			// Check base types of `source` (e.g. `RegExpMatchArray extends Array<string>` vs `Array<infer E>`).
-			if sh.kind == .Object {
+			if s_kind == .Object {
 				ensure_object_members_resolved(c, source)
 				if sobj_now := ct.store_object(&c.store, source); sobj_now != nil && len(sobj_now.base_types) > 0 {
 					bases, b_err := make([]ct.Type_Id, len(sobj_now.base_types), c.heap_alloc)
@@ -2795,7 +2800,7 @@ _match_infer_object :: proc(
 						copy(bases, sobj_now.base_types[:])
 						for b in bases {
 							bh := ct.store_header(&c.store, b)
-							if bh != nil && bh.symbol == th.symbol && th.symbol != binder.SYMBOL_ID_NONE {
+							if bh != nil && bh.symbol == t_sym && t_sym != binder.SYMBOL_ID_NONE {
 								ok := _match_infer_object(c, b, target, infer_params, slots, depth + 1, contravariant)
 								delete(bases, c.heap_alloc)
 								return ok
@@ -2871,7 +2876,7 @@ _match_infer_object :: proc(
 			if !_match_infer_pattern(c, s_val, t_idx.value_type, infer_params, slots, depth + 1, contravariant) {
 				return false
 			}
-		} else if sh.kind == .Object {
+		} else if s_kind == .Object {
 			// Anonymous object literal props against index sig value type.
 			ensure_object_members_resolved(c, source)
 			sobj := ct.store_object(&c.store, source)

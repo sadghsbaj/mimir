@@ -1200,3 +1200,227 @@ test_algebra_extended_conformance_regressions :: proc(t: ^testing.T) {
 		_alg_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
 	}
 }
+
+// =============================================================================
+// 11. ASan Regression Stress Test: Type_Store [dynamic] Pool Reallocation Safety
+// =============================================================================
+
+@(test)
+test_store_pool_reallocation_asan_stress :: proc(t: ^testing.T) {
+	// Part A: Direct Type_Store stress forcing multiple [dynamic] reallocations inside
+	// `_instantiate_type_body` and `get_type_param_constraint` for EVERY payload pool
+	// (Index, Indexed_Access, String_Mapping, Substitution, Conditional, Mapped,
+	// Template_Literal, Tuple, Union, Intersection, Object, Type_Parameter).
+	{
+		res := _alg_check(`export const seed = 1;`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+
+		c := res.checker
+		testing.expect(t, c != nil, "checker should be initialized")
+
+		// Allocate distinct free type parameters so nothing hits interning caches early.
+		tp_t, _ := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "T"))
+		tp_k, _ := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "K"))
+		tp_u, _ := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "U"))
+
+		// Build a 16-element union of distinct nested Indexed_Access / Index / String_Mapping /
+		// Substitution types referencing `tp_t`, so instantiating `tp_t -> tp_u` appends >16
+		// new entries to each pool in a single recursive `instantiate_type` call (forcing
+		// repeated [dynamic] reallocations from cap 0 -> 8 -> 16 -> 32 -> 64+).
+		N_BRANCHES :: 24
+		ia_branches: [N_BRANCHES]ct.Type_Id
+		idx_branches: [N_BRANCHES]ct.Type_Id
+		sm_branches: [N_BRANCHES]ct.Type_Id
+		sub_branches: [N_BRANCHES]ct.Type_Id
+
+		for i in 0 ..< N_BRANCHES {
+			key_lit, _ := ct.make_number_literal(&c.store, f64(i))
+			ia_i, _ := ct.make_indexed_access_type(&c.store, tp_t, key_lit)
+			ia_branches[i] = ia_i
+
+			obj_i, _ := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+			prop_name := intern_str(c, "p")
+			_ = ct.object_add_prop(ct.store_object(&c.store, obj_i), ct.Prop_Info{name = prop_name, type_id = ia_i}, c.store.alloc)
+			idx_i, _ := ct.make_index_type(&c.store, obj_i)
+			idx_branches[i] = idx_i
+
+			sm_kind := ct.String_Mapping_Kind(i % 4)
+			sm_inner, _ := ct.make_string_mapping_type(&c.store, sm_kind, tp_k)
+			sm_outer, _ := ct.make_string_mapping_type(&c.store, ct.String_Mapping_Kind((i + 1) % 4), sm_inner)
+			sm_branches[i] = sm_outer
+
+			sub_i, _ := ct.make_substitution_type(&c.store, tp_t, ia_i, (i % 2) == 0)
+			sub_branches[i] = sub_i
+		}
+
+		ia_union, _ := ct.make_union(&c.store, ia_branches[:])
+		idx_union, _ := ct.make_union(&c.store, idx_branches[:])
+		sm_union, _ := ct.make_union(&c.store, sm_branches[:])
+		sub_union, _ := ct.make_union(&c.store, sub_branches[:])
+
+		// Outer wrapper nodes whose child instantiation triggers pool reallocations in the
+		// EXACT same pool as the outer node!
+		outer_ia, _ := ct.make_indexed_access_type(&c.store, ia_union, tp_k)
+		outer_idx, _ := ct.make_index_type(&c.store, idx_union)
+		outer_sm, _ := ct.make_string_mapping_type(&c.store, .Uppercase, sm_union)
+		outer_sub, _ := ct.make_substitution_type(&c.store, sub_union, tp_k, false)
+
+		// Also build Tuple, Template_Literal, Conditional, Mapped, Intersection, and Object wrappers.
+		tup_elems := [3]ct.Type_Id{outer_ia, outer_idx, outer_sm}
+		outer_tup, _ := ct.make_tuple_type(&c.store, tup_elems[:])
+
+		tpl_texts := [3]string{"pre_", "_mid_", "_post"}
+		tpl_types := [2]ct.Type_Id{outer_sm, tp_k}
+		outer_tpl, _ := ct.make_template_literal_type(&c.store, tpl_texts[:], tpl_types[:])
+
+		outer_cond, _ := ct.make_conditional_type(&c.store, ct.Conditional_Data{
+			check_type      = outer_ia,
+			extends_type    = ct.TYPE_STRING,
+			true_type       = outer_sm,
+			false_type      = outer_sub,
+			is_distributive = true,
+		})
+
+		map_p, _ := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "P"))
+		outer_mapped, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
+			type_param      = map_p,
+			constraint_type = outer_idx,
+			template_type   = outer_ia,
+		})
+
+		inter_parts := [2]ct.Type_Id{outer_ia, outer_mapped}
+		outer_inter, _ := ct.make_intersection(&c.store, inter_parts[:])
+
+		// Run 20 rounds with fresh target type params to force multiple pool doublings
+		// (0 -> 8 -> 16 -> 32 -> 64 -> 128 -> 256+) under ASan!
+		for round in 0 ..< 20 {
+			r_tp_t, _ := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "RT"))
+			r_tp_k, _ := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "RK"))
+			srcs := [2]ct.Type_Id{tp_t, tp_k}
+			tgts := [2]ct.Type_Id{r_tp_t, r_tp_k}
+			mapper, _ := ct.make_array_mapper(&c.store, srcs[:], tgts[:])
+
+			inst_ia := instantiate_type(c, outer_ia, mapper)
+			inst_idx := instantiate_type(c, outer_idx, mapper)
+			inst_sm := instantiate_type(c, outer_sm, mapper)
+			inst_sub := instantiate_type(c, outer_sub, mapper)
+			inst_tup := instantiate_type(c, outer_tup, mapper)
+			inst_tpl := instantiate_type(c, outer_tpl, mapper)
+			inst_cond := instantiate_type(c, outer_cond, mapper)
+			inst_mapped := instantiate_type(c, outer_mapped, mapper)
+			inst_inter := instantiate_type(c, outer_inter, mapper)
+
+			testing.expect(t, inst_ia != ct.TYPE_NONE && inst_ia != ct.TYPE_ERROR, "instantiated indexed access must be valid")
+			testing.expect(t, inst_idx != ct.TYPE_NONE && inst_idx != ct.TYPE_ERROR, "instantiated index type must be valid")
+			testing.expect(t, inst_sm != ct.TYPE_NONE && inst_sm != ct.TYPE_ERROR, "instantiated string mapping must be valid")
+			testing.expect(t, inst_sub != ct.TYPE_NONE && inst_sub != ct.TYPE_ERROR, "instantiated substitution must be valid")
+			testing.expect(t, inst_tup != ct.TYPE_NONE && inst_tup != ct.TYPE_ERROR, "instantiated tuple must be valid")
+			testing.expect(t, inst_tpl != ct.TYPE_NONE && inst_tpl != ct.TYPE_ERROR, "instantiated template literal must be valid")
+			testing.expect(t, inst_cond != ct.TYPE_NONE && inst_cond != ct.TYPE_ERROR, "instantiated conditional must be valid")
+			testing.expect(t, inst_mapped != ct.TYPE_NONE && inst_mapped != ct.TYPE_ERROR, "instantiated mapped type must be valid")
+			testing.expect(t, inst_inter != ct.TYPE_NONE && inst_inter != ct.TYPE_ERROR, "instantiated intersection must be valid")
+
+			// Exercise `get_type_param_constraint` with a target whose constraint instantiation allocates new type params.
+			base_tp, _ := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "BaseTP"), outer_ia)
+			derived_tp, _ := ct.make_type_param(&c.store, binder.SYMBOL_ID_NONE, intern_str(c, "DerivedTP"))
+			if dtpd := ct.store_type_param(&c.store, derived_tp); dtpd != nil {
+				dtpd.target = base_tp
+				dtpd.mapper = mapper
+			}
+			con := get_type_param_constraint(c, derived_tp)
+			testing.expect(t, con != ct.TYPE_NONE && con != ct.TYPE_ERROR, "instantiated type param constraint must be valid")
+			_ = round
+		}
+
+		// Verify concrete evaluation after pool growth: `Uppercase<"hello">` == `"HELLO"`,
+		// `{ a: number }["a"]` == `number`, `NoInfer<string>` == `string`.
+		hello_lit, _ := ct.make_string_literal(&c.store, intern_str(c, "hello"), "hello")
+		sm_concrete, _ := ct.make_string_mapping_type(&c.store, .Uppercase, tp_k)
+		m_hello, _ := ct.make_simple_mapper(&c.store, tp_k, hello_lit)
+		upper_res := instantiate_type(c, sm_concrete, m_hello)
+		upper_lit := ct.store_literal(&c.store, upper_res)
+		testing.expect(t, upper_lit != nil && upper_lit.raw_text == "HELLO", "Uppercase<'hello'> should instantiate to 'HELLO'")
+
+		ni_concrete, _ := ct.make_substitution_type(&c.store, tp_u, ct.TYPE_UNKNOWN, true)
+		m_str, _ := ct.make_simple_mapper(&c.store, tp_u, ct.TYPE_STRING)
+		testing.expect_value(t, instantiate_type(c, ni_concrete, m_str), ct.TYPE_STRING)
+	}
+
+	// Part B: End-to-end Valibot-style schema combinator stress covering mapped indexing,
+	// conditional `infer`, fluent `this` heritage, tuple variadic spreads, element access,
+	// and generic type predicate calls.
+	{
+		res := _alg_check(`
+			interface BaseSchema<TIn, TOut> {
+				readonly _types?: { readonly input: TIn; readonly output: TOut };
+				readonly kind: "schema";
+			}
+			type InferInput<T extends BaseSchema<any, any>> = NonNullable<T["_types"]>["input"];
+			type InferOutput<T extends BaseSchema<any, any>> = NonNullable<T["_types"]>["output"];
+
+			type ObjectEntries = Record<string, BaseSchema<any, any>>;
+			type ObjectOutput<E extends ObjectEntries> = { [K in keyof E]: InferOutput<E[K]> };
+			type ObjectInput<E extends ObjectEntries> = { [K in keyof E]: InferInput<E[K]> };
+
+			interface ObjectSchema<E extends ObjectEntries> extends BaseSchema<ObjectInput<E>, ObjectOutput<E>> {
+				readonly entries: E;
+			}
+			type TupleOutput<T extends readonly BaseSchema<any, any>[]> = {
+				[K in keyof T]: T[K] extends BaseSchema<any, any> ? InferOutput<T[K]> : never;
+			};
+
+			declare function str(): BaseSchema<string, string>;
+			declare function num(): BaseSchema<number, number>;
+			declare function bool(): BaseSchema<boolean, boolean>;
+			declare function obj<const E extends ObjectEntries>(entries: E): ObjectSchema<E>;
+			declare function isSchema<T extends BaseSchema<any, any>>(x: unknown): x is T;
+
+			const s1 = obj({ a: str(), b: num(), c: bool() });
+			const s2 = obj({ u: s1, v: obj({ x: str(), y: num() }), z: bool() });
+			const s3 = obj({ p: s2, q: s1, r: obj({ k1: str(), k2: num(), k3: bool() }) });
+
+			type Out3 = InferOutput<typeof s3>;
+			export const checkOut: Out3 = {
+				p: { u: { a: "hi", b: 1, c: true }, v: { x: "ok", y: 2 }, z: false },
+				q: { a: "q", b: 3, c: false },
+				r: { k1: "1", k2: 2, k3: true },
+			};
+
+			type UpperKeys<T> = { [K in keyof T & string as Uppercase<K>]: T[K] };
+			export const up: UpperKeys<{ foo: number; bar: string }> = { FOO: 1, BAR: "ok" };
+
+			type DeepPick<T, K extends keyof T> = { [P in K]: T[P] }[K];
+			export const dp: DeepPick<{ a: number; b: string }, "a"> = 42;
+
+			type TupOut = TupleOutput<[BaseSchema<string, string>, BaseSchema<number, number>]>;
+			export const tupVal: TupOut = ["x", 7];
+
+			class FluentBase<T> {
+				self(): this { return this; }
+				value!: T;
+			}
+			class FluentSub extends FluentBase<number> {
+				extra!: string;
+			}
+			export const fs: FluentSub = new FluentSub().self();
+
+			export function narrowCheck(x: unknown): number {
+				if (isSchema<typeof s1>(x)) {
+					return x.entries.b.kind.length;
+				}
+				return 0;
+			}
+
+			export function spreadVariadic<T extends number[]>(a: [string, ...T]): (string | number)[] {
+				return [...a];
+			}
+
+			export function deleteOpt(o: { opt?: number; req: string }) {
+				delete o["opt"];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_alg_expect_ok(t, &res)
+	}
+}
