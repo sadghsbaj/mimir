@@ -885,6 +885,9 @@ parse_compiler_options :: proc(
 	read_opt_bool(ctx, sid, obj, "noImplicitReturns", &out.no_implicit_returns, &out.present, .No_Implicit_Returns)
 	read_opt_bool(ctx, sid, obj, "noFallthroughCasesInSwitch", &out.no_fallthrough_cases_in_switch, &out.present, .No_Fallthrough_Cases_In_Switch)
 	read_opt_bool(ctx, sid, obj, "noPropertyAccessFromIndexSignature", &out.no_property_access_from_index_signature, &out.present, .No_Property_Access_From_Index_Signature)
+	read_opt_bool(ctx, sid, obj, "noUnusedLocals", &out.no_unused_locals, &out.present, .No_Unused_Locals)
+	read_opt_bool(ctx, sid, obj, "noUnusedParameters", &out.no_unused_parameters, &out.present, .No_Unused_Parameters)
+	read_opt_bool(ctx, sid, obj, "allowUnreachableCode", &out.allow_unreachable_code, &out.present, .Allow_Unreachable_Code)
 
 	// Module / interop / emit flags
 	read_opt_bool(ctx, sid, obj, "verbatimModuleSyntax", &out.verbatim_module_syntax, &out.present, .Verbatim_Module_Syntax)

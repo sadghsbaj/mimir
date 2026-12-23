@@ -104,6 +104,9 @@ Option_Flag :: enum u8 {
 	Jsx_Fragment_Factory                  = 40,
 	Allow_Js                              = 41,
 	Check_Js                              = 42,
+	No_Unused_Locals                      = 43,
+	No_Unused_Parameters                  = 44,
+	Allow_Unreachable_Code                = 45,
 }
 
 Option_Presence :: bit_set[Option_Flag; u64]
@@ -130,6 +133,9 @@ Compiler_Options :: struct {
 	no_implicit_returns:                     bool,
 	no_fallthrough_cases_in_switch:          bool,
 	no_property_access_from_index_signature: bool,
+	no_unused_locals:                        bool,
+	no_unused_parameters:                    bool,
+	allow_unreachable_code:                  bool,
 
 	// Module, interop, and emit flags.
 	verbatim_module_syntax:                  bool,
@@ -283,6 +289,9 @@ finalize_compiler_options :: proc "contextless" (opts: ^Compiler_Options) {
 	if .Allow_Js not_in opts.present && opts.check_js {
 		opts.allow_js = true
 	}
+	if .Allow_Unreachable_Code not_in opts.present {
+		opts.allow_unreachable_code = true
+	}
 }
 
 // Merge `child` onto `base`, overwriting every option present in `child.present`.
@@ -335,6 +344,15 @@ merge_compiler_options :: proc "contextless" (dst: ^Compiler_Options, child: ^Co
 	}
 	if .No_Property_Access_From_Index_Signature in p {
 		dst.no_property_access_from_index_signature = child.no_property_access_from_index_signature
+	}
+	if .No_Unused_Locals in p {
+		dst.no_unused_locals = child.no_unused_locals
+	}
+	if .No_Unused_Parameters in p {
+		dst.no_unused_parameters = child.no_unused_parameters
+	}
+	if .Allow_Unreachable_Code in p {
+		dst.allow_unreachable_code = child.allow_unreachable_code
 	}
 	if .Verbatim_Module_Syntax in p {
 		dst.verbatim_module_syntax = child.verbatim_module_syntax

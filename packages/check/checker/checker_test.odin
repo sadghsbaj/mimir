@@ -2941,8 +2941,11 @@ test_prod_finding_3_cfa_narrowed_equality_comparability :: proc(t: ^testing.T) {
 				return "";
 			}
 
-			function demoStatus(): number {
+			function demoStatus(flag: boolean): number {
 				let status: "a" | "b" = "a";
+				if (flag) {
+					status = "b";
+				}
 				if (status === "b") {
 					return 1;
 				}
@@ -3043,5 +3046,235 @@ test_prod_finding_4_string_enum_diagnostic_formatting :: proc(t: ^testing.T) {
 		testing.expect(t, saw_color_undef, "expected Color | undefined in nullable enum mismatch diagnostic")
 		testing.expect(t, saw_member, "expected Color.Red in enum member mismatch diagnostic")
 		testing.expect(t, saw_member_undef, "expected Color.Red | undefined in partial enum union mismatch diagnostic")
+	}
+}
+
+@(test)
+test_void_truthiness_and_optional_before_required :: proc(t: ^testing.T) {
+	// 1. Testing void expression for truthiness in if/while/do-while/for emits DIAG_T_INVALID_OPERATOR (TS1345).
+	{
+		res := _check_single(`
+			declare function notify(): void;
+			export function run(): number {
+				if (notify()) { return 1; }
+				while (notify()) { break; }
+				do { break; } while (notify());
+				for (; notify(); ) { break; }
+				return 0;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_INVALID_OPERATOR), 4)
+	}
+
+	// 2. Non-void boolean / union truthiness tests remain valid.
+	{
+		res := _check_single(`
+			declare function maybe(): string | undefined;
+			export function run(): number {
+				if (maybe()) { return 1; }
+				return 0;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 3. Required parameter after optional parameter emits TS1016 (DIAG_T_INVALID_OPTIONAL_OR_DEFINITE).
+	{
+		res := _check_single(`
+			export function bad(a?: number, b: string) {
+				return String(a) + b;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE)
+	}
+
+	// 4. Default initializer or rest parameter after optional parameter is allowed.
+	{
+		res := _check_single(`
+			export function ok1(a?: number, b = 1, ...rest: string[]) {
+				return String(a) + String(b) + String(rest.length);
+			}
+			export function ok2(a = 1, b: string) {
+				return String(a) + b;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+}
+
+@(test)
+test_checkjs_jsdoc_typedef_template_and_type :: proc(t: ^testing.T) {
+	cfg := program.default_load_config()
+	cfg.options.allow_js = true
+	cfg.options.check_js = true
+
+	// 1. @typedef inline object + @typedef/@property + @param + @returns.
+	{
+		files := [1]program.Memory_File{{
+			path = "/app/index.js",
+			content = `/**
+ * @typedef {{ id: number, name: string }} User
+ */
+
+/**
+ * @typedef {Object} Profile
+ * @property {string} bio
+ * @property {number} [age]
+ */
+
+/**
+ * @param {User} u
+ * @param {Profile} p
+ * @returns {string}
+ */
+export function formatUser(u, p) {
+  return String(u.id) + ':' + u.name.toUpperCase() + ':' + p.bio;
+}
+
+export const out = formatUser({ id: 1, name: 'ada' }, { bio: 'eng' });
+`,
+		}}
+		roots := [1]string{"/app/index.js"}
+		res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 2. @template T generic function + @type {number[]}.
+	{
+		files := [1]program.Memory_File{{
+			path = "/app/index.js",
+			content = `/**
+ * @template T
+ * @param {T} val
+ * @returns {T[]}
+ */
+export function wrap(val) {
+  return [val];
+}
+/** @type {number[]} */
+export const xs = wrap(10);
+`,
+		}}
+		roots := [1]string{"/app/index.js"}
+		res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
+	}
+
+	// 3. @type {number} mismatch emits DIAG_T_TYPE_NOT_ASSIGNABLE.
+	{
+		files := [1]program.Memory_File{{
+			path = "/app/index.js",
+			content = `/** @type {number} */
+export const count = 'forty-two';
+`,
+		}}
+		roots := [1]string{"/app/index.js"}
+		res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}
+
+@(test)
+test_strict_flags_unused_and_unreachable_and_using_disposable :: proc(t: ^testing.T) {
+	// 1. noUnusedLocals catches unused local variable, ignores `_` prefix and exported bindings.
+	{
+		cfg := program.default_load_config()
+		cfg.options.no_unused_locals = true
+		res := _check_single(`
+			export const exported = 1;
+			export function run(): number {
+				const _ignored = 0;
+				const unused = 123;
+				const { omitted, ...kept } = { omitted: 1, a: 2 };
+				void kept;
+				return 1;
+			}
+		`, cfg)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_UNUSED_BINDING), 1)
+	}
+
+	// 2. noUnusedParameters catches unused param, ignores `_` prefix, `this`, overload/declare/abstract, ctor param props.
+	{
+		cfg := program.default_load_config()
+		cfg.options.no_unused_parameters = true
+		res := _check_single(`
+			declare function ext(unusedOk: number): void;
+			export class C {
+				constructor(public keptProp: number) {}
+				method(this: C, _ignored: string, used: number): number {
+					return used + this.keptProp;
+				}
+			}
+			export function run(ignored: string, used: number): number {
+				return used * 2;
+			}
+			void ext;
+		`, cfg)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_UNUSED_BINDING), 1)
+	}
+
+	// 3. allowUnreachableCode: false catches dead code after return, allows hoisted function declaration.
+	{
+		cfg := program.default_load_config()
+		cfg.options.allow_unreachable_code = false
+		res := _check_single(`
+			export function run(): number {
+				return 1;
+				const dead = 2;
+				return dead;
+			}
+			export function hoistedOk(): number {
+				return helper();
+				function helper() { return 42; }
+			}
+		`, cfg)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _count_code(&res, diag.DIAG_T_UNREACHABLE_CODE), 1)
+	}
+
+	// 4. `using` rejects non-disposable and AsyncDisposable-only; accepts Disposable | null and `await using` accepts AsyncDisposable.
+	{
+		res := _check_single(`
+			export function bad(): void {
+				using x = { close() {} };
+				void x;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res := _check_single(`
+			declare function openAsync(): AsyncDisposable;
+			export function bad(): void {
+				using conn = openAsync();
+				void conn;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+	{
+		res := _check_single(`
+			declare function openSync(): Disposable | null;
+			declare function openAsync(): AsyncDisposable;
+			export async function ok(): Promise<void> {
+				using a = openSync();
+				await using b = openAsync();
+				await using c = openSync();
+				void [a, b, c];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_expect_no_errors(t, &res)
 	}
 }

@@ -1201,3 +1201,84 @@ test_flow_var_indexed_access_and_private_in_brand_and_predicates :: proc(t: ^tes
 		_flow_expect_ok(t, &res)
 	}
 }
+
+@(test)
+test_flow_unique_symbol_in_this_pred_let_alias_and_nested_discrim :: proc(t: ^testing.T) {
+	// 1. Unique symbol `TAG_A in c` narrows discriminated union cleanly.
+	{
+		res := _flow_check(`
+			const TAG_A = Symbol('a');
+			const TAG_B = Symbol('b');
+			type SymDU = { [TAG_A]: true; v: number } | { [TAG_B]: true; s: string };
+			export function use(c: SymDU): number {
+				return TAG_A in c ? c.v : c.s.length;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+
+	// 2. `this is { value: T }` on generic class narrows receiver without false TS2677.
+	{
+		res := _flow_check(`
+			class Box<T> {
+				value?: T;
+				hasValue(): this is { value: T } {
+					return this.value !== undefined;
+				}
+			}
+			export function read(b: Box<string>): string {
+				return b.hasValue() ? b.value.toUpperCase() : '';
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+
+	// 3. Mutable `let` alias must NOT narrow discriminated union; `const` alias DOES narrow.
+	{
+		res := _flow_check(`
+			type Res = { ok: true; value: string } | { ok: false; code: number };
+			export function bad(r: Res): string {
+				let isOk = r.ok;
+				if (isOk) {
+					return r.value;
+				}
+				return '';
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
+	}
+	{
+		res := _flow_check(`
+			type Res = { ok: true; value: string } | { ok: false; code: number };
+			export function good(r: Res): string {
+				const isOk = r.ok;
+				if (isOk) {
+					return r.value;
+				}
+				return '';
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_ok(t, &res)
+	}
+
+	// 4. Deeply nested discriminant `w.meta.type === 'a'` must NOT narrow outer union `w`.
+	{
+		res := _flow_check(`
+			type Wrapper =
+				| { meta: { type: 'a' }; aVal: number }
+				| { meta: { type: 'b' }; bVal: string };
+			export function read(w: Wrapper): number {
+				if (w.meta.type === 'a') {
+					return w.aVal + 1;
+				}
+				return 0;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_flow_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
+	}
+}

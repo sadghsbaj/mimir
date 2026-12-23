@@ -1313,3 +1313,81 @@ test_check_js_option_parsing_and_inheritance :: proc(t: ^testing.T) {
 		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_option_type"))
 	}
 }
+
+@(test)
+test_unused_and_unreachable_strict_flags :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// 1. Defaults: noUnusedLocals=false, noUnusedParameters=false, allowUnreachableCode=true.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, !res.config.options.no_unused_locals)
+		testing.expect(t, !res.config.options.no_unused_parameters)
+		testing.expect(t, res.config.options.allow_unreachable_code)
+		testing.expect(t, .No_Unused_Locals not_in res.config.options.present)
+		testing.expect(t, .No_Unused_Parameters not_in res.config.options.present)
+		testing.expect(t, .Allow_Unreachable_Code not_in res.config.options.present)
+	}
+
+	// 2. Explicit overrides.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": {
+				"noUnusedLocals": true,
+				"noUnusedParameters": true,
+				"allowUnreachableCode": false
+			}
+		}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, res.config.options.no_unused_locals)
+		testing.expect(t, res.config.options.no_unused_parameters)
+		testing.expect(t, !res.config.options.allow_unreachable_code)
+		testing.expect(t, .No_Unused_Locals in res.config.options.present)
+		testing.expect(t, .No_Unused_Parameters in res.config.options.present)
+		testing.expect(t, .Allow_Unreachable_Code in res.config.options.present)
+	}
+
+	// 3. Inheritance across `extends`.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/inh/base.json",
+					body = `{ "compilerOptions": { "noUnusedLocals": true, "noUnusedParameters": true, "allowUnreachableCode": false } }`,
+				},
+				{
+					path = "/inh/tsconfig.json",
+					body = `{ "extends": "./base.json", "compilerOptions": { "noUnusedParameters": false, "allowUnreachableCode": true } }`,
+				},
+			},
+		}
+		res := load_tsconfig(&a, "/inh/tsconfig.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, res.config.options.no_unused_locals)
+		testing.expect(t, !res.config.options.no_unused_parameters)
+		testing.expect(t, res.config.options.allow_unreachable_code)
+	}
+
+	// 4. Invalid option types emit tsconfig.invalid_option_type.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": {
+				"noUnusedLocals": "true",
+				"noUnusedParameters": 1,
+				"allowUnreachableCode": "false"
+			}
+		}`, &bag)
+		testing.expect(t, res.has_errors)
+		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_option_type"))
+	}
+}
