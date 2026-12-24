@@ -637,7 +637,6 @@ _populate_ts_signatures :: proc(
 					_synthesize_late_bound_index_sig(
 						c,
 						mb_mark,
-						local_idx_start,
 						key_type,
 						prop_t,
 						s.optional,
@@ -690,7 +689,6 @@ _populate_ts_signatures :: proc(
 						_synthesize_late_bound_index_sig(
 							c,
 							mb_mark,
-							local_idx_start,
 							key_type,
 							ret_t,
 							s.optional,
@@ -707,7 +705,6 @@ _populate_ts_signatures :: proc(
 						_synthesize_late_bound_index_sig(
 							c,
 							mb_mark,
-							local_idx_start,
 							key_type,
 							write_t,
 							s.optional,
@@ -734,7 +731,6 @@ _populate_ts_signatures :: proc(
 							_synthesize_late_bound_index_sig(
 								c,
 								mb_mark,
-								local_idx_start,
 								key_type,
 								fn_obj,
 								s.optional,
@@ -911,15 +907,22 @@ _populate_ts_signatures :: proc(
 			if val_t == ct.TYPE_NONE {
 				val_t = ct.TYPE_ANY
 			}
-			replaced_synth := false
+			dup_explicit := false
 			for &ex_idx in c.member_builder.index_infos[local_idx_start:] {
-				if ex_idx.key_type == key_t {
-					if _is_explicit_index_sig_decl(c, ex_idx.decl) {
-						if c.diags != nil {
-							emit_diag(c, file_id, s.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_index_signature")
-						}
-					} else {
-						// Explicit index signature takes priority over synthesized late-bound computed key index info.
+				if ex_idx.key_type == key_t && _is_explicit_index_sig_decl(c, ex_idx.decl) {
+					if c.diags != nil {
+						emit_diag(c, file_id, s.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_index_signature")
+					}
+					dup_explicit = true
+					break
+				}
+			}
+			replaced_synth := false
+			if !dup_explicit {
+				// Explicit index signature takes priority over synthesized late-bound computed key index info,
+				// including across merged interface declarations (`mb_mark.indexes_base:`).
+				for &ex_idx in c.member_builder.index_infos[mb_mark.indexes_base:] {
+					if ex_idx.key_type == key_t && !_is_explicit_index_sig_decl(c, ex_idx.decl) {
 						ex_idx = ct.Index_Info{
 							key_type    = key_t,
 							value_type  = val_t,
@@ -927,8 +930,8 @@ _populate_ts_signatures :: proc(
 							is_readonly = s.readonly,
 						}
 						replaced_synth = true
+						break
 					}
-					break
 				}
 			}
 			if !replaced_synth {
@@ -2000,9 +2003,9 @@ _eval_intrinsic_type_alias_args :: proc(
 					if tp.constraint == ct.TYPE_NONE {
 						tp.constraint = ct.TYPE_STRING
 					} else if tp.constraint != ct.TYPE_STRING {
-						widened, _ := ct.make_union2(&c.store, tp.constraint, ct.TYPE_STRING)
+						narrowed, _ := ct.make_intersection2(&c.store, tp.constraint, ct.TYPE_STRING)
 						if tp2 := ct.store_type_param(&c.store, arg); tp2 != nil {
-							tp2.constraint = widened
+							tp2.constraint = narrowed
 						}
 					}
 				}
@@ -3503,6 +3506,16 @@ _resolve_type_param_bounds :: proc(
 	data := ct.store_type_param(&c.store, tp_id)
 	if data == nil {
 		return false, false
+	}
+	// Resolving type-parameter bounds must never bake an outer conditional branch's
+	// flow-narrowing `Substitution` permanently into `Type_Param_Data.constraint`.
+	saved_cond_flow_len := c.cond_flow_active_len
+	saved_cond_flow_contra := c.cond_flow_contravariant
+	c.cond_flow_active_len = 0
+	c.cond_flow_contravariant = false
+	defer {
+		c.cond_flow_active_len = saved_cond_flow_len
+		c.cond_flow_contravariant = saved_cond_flow_contra
 	}
 	if tp.constraint != nil && data.constraint == ct.TYPE_NONE {
 		con := get_type_from_type_node(c, file_id, tp.constraint)
@@ -9208,7 +9221,6 @@ _is_explicit_index_sig_decl :: proc "contextless" (c: ^Checker, decl: binder.Nod
 _synthesize_late_bound_index_sig :: proc(
 	c: ^Checker,
 	mb_mark: Member_Builder_Mark,
-	local_idx_start: int,
 	key_type: ct.Type_Id,
 	val_t: ct.Type_Id,
 	is_optional: bool,
@@ -9233,7 +9245,7 @@ _synthesize_late_bound_index_sig :: proc(
 	if is_optional && c.opts.strict_null_checks {
 		eff_val, _ = ct.make_union2(&c.store, eff_val, ct.TYPE_UNDEFINED)
 	}
-	for &ex_idx in c.member_builder.index_infos[local_idx_start:] {
+	for &ex_idx in c.member_builder.index_infos[mb_mark.indexes_base:] {
 		if ex_idx.key_type == idx_key {
 			// Explicit index signature takes priority; multiple late-bound computed members merge.
 			if _is_explicit_index_sig_decl(c, ex_idx.decl) {
@@ -9266,9 +9278,25 @@ _check_string_mapping_arg_constraint :: proc(
 	if ah == nil {
 		return
 	}
-	if (ah.flags & ct.Type_Flags{.Any, .Error_Flag, .Never, .String, .String_Literal}) != {} ||
+	VALID_STR_MAP_FLAGS :: ct.Type_Flags{.Any, .Error_Flag, .Never, .String, .String_Literal}
+	if (ah.flags & VALID_STR_MAP_FLAGS) != {} ||
 		ah.kind == .Template_Literal || ah.kind == .String_Mapping {
 		return
+	}
+	if ah.kind == .Union {
+		if u := ct.store_union(&c.store, arg); u != nil && len(u.types) > 0 {
+			all_ok := true
+			for m in u.types {
+				mh := ct.store_header(&c.store, m)
+				if mh == nil || ((mh.flags & VALID_STR_MAP_FLAGS) == {} && mh.kind != .Template_Literal && mh.kind != .String_Mapping) {
+					all_ok = false
+					break
+				}
+			}
+			if all_ok {
+				return
+			}
+		}
 	}
 	if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 {
 		_, _ = append(&c.pending_constraint_checks, Pending_Constraint_Check{
@@ -9316,15 +9344,31 @@ _check_template_literal_placeholder :: proc(
 	if th == nil {
 		return
 	}
-	if (th.flags & ct.Type_Flags{
-			.Any, .Error_Flag, .Never,
-			.String, .String_Literal,
-			.Number, .Number_Literal,
-			.BigInt, .BigInt_Literal,
-			.Boolean, .Boolean_Literal,
-			.Null, .Undefined,
-		}) != {} || th.kind == .Template_Literal || th.kind == .String_Mapping {
+	VALID_TMPL_FLAGS :: ct.Type_Flags{
+		.Any, .Error_Flag, .Never,
+		.String, .String_Literal,
+		.Number, .Number_Literal,
+		.BigInt, .BigInt_Literal,
+		.Boolean, .Boolean_Literal,
+		.Null, .Undefined,
+	}
+	if (th.flags & VALID_TMPL_FLAGS) != {} || th.kind == .Template_Literal || th.kind == .String_Mapping {
 		return
+	}
+	if th.kind == .Union {
+		if u := ct.store_union(&c.store, ty); u != nil && len(u.types) > 0 {
+			all_ok := true
+			for m in u.types {
+				mh := ct.store_header(&c.store, m)
+				if mh == nil || ((mh.flags & VALID_TMPL_FLAGS) == {} && mh.kind != .Template_Literal && mh.kind != .String_Mapping) {
+					all_ok = false
+					break
+				}
+			}
+			if all_ok {
+				return
+			}
+		}
 	}
 	tmpl_con := _get_template_constraint_type(c)
 	if c.members_resolving_depth > 0 || c.resolving_type_alias_depth > 0 {
@@ -9473,6 +9517,17 @@ _apply_cond_flow_substs :: proc(c: ^Checker, res: ct.Type_Id) -> ct.Type_Id {
 	}
 
 	if combined_con != ct.TYPE_NONE && combined_con != ct.TYPE_ANY && combined_con != ct.TYPE_UNKNOWN && combined_con != res {
+		if rk == .Substitution {
+			if existing_sub := ct.store_substitution(&c.store, res); existing_sub != nil && !existing_sub.is_no_infer {
+				if existing_sub.constraint == combined_con {
+					return res
+				}
+				existing_base := existing_sub.base_type
+				merged_con, _ := ct.make_intersection2(&c.store, existing_sub.constraint, combined_con)
+				sub, _ := ct.make_substitution_type(&c.store, existing_base, merged_con, false)
+				return sub
+			}
+		}
 		sub, _ := ct.make_substitution_type(&c.store, res, combined_con, false)
 		return sub
 	}
@@ -9640,14 +9695,17 @@ _check_conditional_type_node :: proc(
 	}
 	// Ensure `infer` parameters in `extends_type` are registered with their constraints
 	// (including implied constraints from templates, rest tuples, and rest formal params).
-	infer_buf, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
+	// Zero initial capacity avoids malloc/free when a conditional has no `infer` params, and
+	// `c.diags = nil` unconditionally avoids duplicate `infer U extends ...` diagnostics.
+	infer_buf: [dynamic]ct.Type_Id
+	infer_buf.allocator = c.heap_alloc
 	defer delete(infer_buf)
-	saved_diags := c.diags
-	if !in_branch {
+	{
+		saved_diags := c.diags
 		c.diags = nil
+		defer c.diags = saved_diags
+		_collect_infer_params_from_ast(c, file_id, n.extends_type, &infer_buf)
 	}
-	_collect_infer_params_from_ast(c, file_id, n.extends_type, &infer_buf)
-	c.diags = saved_diags
 
 	if in_branch {
 		_check_branch_type_node(c, file_id, n.check_type)
@@ -9658,52 +9716,311 @@ _check_conditional_type_node :: proc(
 	}
 
 	// Push conditional-branch flow narrowing entry for `true_type` (skipping `extends unknown`/`any`).
-	pushed := false
-	chk_node, ext_node := _unwrap_cond_flow_pair(n.check_type, n.extends_type)
-	if chk_node != nil && ext_node != nil {
-		_, ext_is_unknown := ext_node.(^ast.Ts_Unknown_Keyword)
-		_, ext_is_any := ext_node.(^ast.Ts_Any_Keyword)
-		if !ext_is_unknown && !ext_is_any {
-			entry := Cond_Flow_Entry{
-				file_id      = file_id,
-				check_node   = chk_node,
-				extends_node = ext_node,
-				check_kind   = .Other,
-			}
-			#partial switch cn in chk_node {
-			case ^ast.Ts_Type_Reference:
-				if cn != nil && cn.type_arguments == nil {
-					if sym_id, found := _resolve_type_name(c, file_id, cn.id, ast.ts_type_ref_name(cn)); found && sym_id != binder.SYMBOL_ID_NONE {
-						sym_id = _resolve_type_alias_target(c, sym_id)
-						if sym := binder.get_symbol(c.pb, sym_id); sym != nil && (.Type_Parameter in sym.flags) {
-							entry.check_kind = .Type_Parameter
-							entry.check_type = get_declared_type_of_symbol(c, sym_id)
-							entry.check_done = true
+	{
+		pushed := false
+		saved_active := c.cond_flow_active_len
+		defer if pushed {
+			_ = pop(&c.cond_flow_substs)
+			c.cond_flow_active_len = saved_active
+		}
+		chk_node, ext_node := _unwrap_cond_flow_pair(n.check_type, n.extends_type)
+		if chk_node != nil && ext_node != nil {
+			_, ext_is_unknown := ext_node.(^ast.Ts_Unknown_Keyword)
+			_, ext_is_any := ext_node.(^ast.Ts_Any_Keyword)
+			if !ext_is_unknown && !ext_is_any {
+				entry := Cond_Flow_Entry{
+					file_id      = file_id,
+					check_node   = chk_node,
+					extends_node = ext_node,
+					check_kind   = .Other,
+				}
+				#partial switch cn in chk_node {
+				case ^ast.Ts_Type_Reference:
+					if cn != nil && cn.type_arguments == nil {
+						if sym_id, found := _resolve_type_name(c, file_id, cn.id, ast.ts_type_ref_name(cn)); found && sym_id != binder.SYMBOL_ID_NONE {
+							sym_id = _resolve_type_alias_target(c, sym_id)
+							if sym := binder.get_symbol(c.pb, sym_id); sym != nil && (.Type_Parameter in sym.flags) {
+								entry.check_kind = .Type_Parameter
+								entry.check_type = get_declared_type_of_symbol(c, sym_id)
+								entry.check_done = true
+							}
 						}
 					}
+				case ^ast.Ts_Indexed_Access_Type:
+					entry.check_kind = .Indexed_Access
+				case ^ast.Ts_Type_Operator:
+					if cn != nil && cn.op == .Keyof {
+						entry.check_kind = .Index
+					}
 				}
-			case ^ast.Ts_Indexed_Access_Type:
-				entry.check_kind = .Indexed_Access
-			case ^ast.Ts_Type_Operator:
-				if cn != nil && cn.op == .Keyof {
-					entry.check_kind = .Index
+				if _, a_err := append(&c.cond_flow_substs, entry); a_err == nil {
+					c.cond_flow_active_len = len(c.cond_flow_substs)
+					pushed = true
 				}
-			}
-			if _, a_err := append(&c.cond_flow_substs, entry); a_err == nil {
-				c.cond_flow_active_len = len(c.cond_flow_substs)
-				pushed = true
 			}
 		}
-	}
 
-	_check_branch_type_node(c, file_id, n.true_type)
-
-	if pushed {
-		_ = pop(&c.cond_flow_substs)
-		c.cond_flow_active_len = len(c.cond_flow_substs)
+		_check_branch_type_node(c, file_id, n.true_type)
 	}
 
 	_check_branch_type_node(c, file_id, n.false_type)
+}
+
+// Zero-alloc AST fast-path predicates to avoid calling `get_type_from_type_node` & Cartesian
+// template expansion on nested template literals / primitive keywords inside conditional branches.
+@(private = "file", require_results)
+_is_trivially_string_ast :: proc "contextless" (tn: ast.Ts_Type, depth: int = 0) -> bool {
+	if tn == nil || depth >= 4 {
+		return false
+	}
+	cur := _unwrap_paren_type_ast_tn(tn)
+	#partial switch n in cur {
+	case ^ast.Ts_String_Keyword, ^ast.Ts_Never_Keyword, ^ast.Ts_Any_Keyword, ^ast.Ts_Template_Literal_Type:
+		return true
+	case ^ast.Ts_Literal_Type:
+		if n != nil {
+			#partial switch _ in n.literal {
+			case ^ast.String_Literal, ^ast.Template_Literal:
+				return true
+			}
+		}
+	case ^ast.Ts_Union_Type:
+		if n != nil && len(n.types) > 0 {
+			for sub in n.types {
+				if !_is_trivially_string_ast(sub, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_trivially_valid_template_ast :: proc "contextless" (tn: ast.Ts_Type, depth: int = 0) -> bool {
+	if tn == nil || depth >= 4 {
+		return false
+	}
+	cur := _unwrap_paren_type_ast_tn(tn)
+	#partial switch n in cur {
+	case ^ast.Ts_String_Keyword,
+		^ast.Ts_Number_Keyword,
+		^ast.Ts_BigInt_Keyword,
+		^ast.Ts_Boolean_Keyword,
+		^ast.Ts_Null_Keyword,
+		^ast.Ts_Undefined_Keyword,
+		^ast.Ts_Never_Keyword,
+		^ast.Ts_Any_Keyword,
+		^ast.Ts_Template_Literal_Type:
+		return true
+	case ^ast.Ts_Literal_Type:
+		if n != nil {
+			#partial switch _ in n.literal {
+			case ^ast.String_Literal, ^ast.Numeric_Literal, ^ast.BigInt_Literal, ^ast.Boolean_Literal, ^ast.Template_Literal, ^ast.Unary_Expr:
+				return true
+			}
+		}
+	case ^ast.Ts_Union_Type:
+		if n != nil && len(n.types) > 0 {
+			for sub in n.types {
+				if !_is_trivially_valid_template_ast(sub, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// Zero-alloc AST predicate: true iff `tn` contains a `^ast.Ts_Conditional_Type` anywhere inside.
+@(private = "file", require_results)
+_type_node_contains_conditional :: proc "contextless" (tn: ast.Ts_Type, depth: int = 0) -> bool {
+	if tn == nil || depth >= 64 {
+		return false
+	}
+	#partial switch n in tn {
+	case ^ast.Ts_Conditional_Type:
+		return true
+	case ^ast.Ts_Parenthesized_Type:
+		return n != nil && _type_node_contains_conditional(n.type_annotation, depth + 1)
+	case ^ast.Ts_Array_Type:
+		return n != nil && _type_node_contains_conditional(n.element_type, depth + 1)
+	case ^ast.Ts_Type_Operator:
+		return n != nil && _type_node_contains_conditional(n.type_annotation, depth + 1)
+	case ^ast.Ts_Union_Type:
+		if n != nil {
+			for sub in n.types {
+				if _type_node_contains_conditional(sub, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Intersection_Type:
+		if n != nil {
+			for sub in n.types {
+				if _type_node_contains_conditional(sub, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Tuple_Type:
+		if n != nil {
+			for el in n.element_types {
+				if _tuple_elem_contains_conditional(el, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Named_Tuple_Member:
+		return n != nil && _tuple_elem_contains_conditional(n.element_type, depth + 1)
+	case ^ast.Ts_Type_Reference:
+		if n != nil && n.type_arguments != nil {
+			for arg in n.type_arguments.params {
+				if _type_node_contains_conditional(arg, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Type_Query:
+		if n != nil && n.type_arguments != nil {
+			for arg in n.type_arguments.params {
+				if _type_node_contains_conditional(arg, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Import_Type:
+		if n != nil && n.type_arguments != nil {
+			for arg in n.type_arguments.params {
+				if _type_node_contains_conditional(arg, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Indexed_Access_Type:
+		return n != nil && (_type_node_contains_conditional(n.object_type, depth + 1) ||
+			_type_node_contains_conditional(n.index_type, depth + 1))
+	case ^ast.Ts_Template_Literal_Type:
+		if n != nil {
+			for sub in n.types {
+				if _type_node_contains_conditional(sub, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Mapped_Type:
+		if n != nil {
+			if n.type_parameter != nil && _type_node_contains_conditional(n.type_parameter.constraint, depth + 1) {
+				return true
+			}
+			if _type_node_contains_conditional(n.name_type, depth + 1) {
+				return true
+			}
+			return _type_node_contains_conditional(n.type_annotation, depth + 1)
+		}
+	case ^ast.Ts_Function_Type:
+		if n != nil {
+			return _fn_parts_contain_conditional(n.type_parameters, n.this_param, n.params, n.return_type, depth + 1)
+		}
+	case ^ast.Ts_Constructor_Type:
+		if n != nil {
+			return _fn_parts_contain_conditional(n.type_parameters, nil, n.params, n.return_type, depth + 1)
+		}
+	case ^ast.Ts_Type_Literal:
+		if n != nil {
+			for mem_sig in n.members {
+				switch s in mem_sig {
+				case ^ast.Ts_Property_Signature:
+					if s != nil && _type_node_contains_conditional(s.type_annotation, depth + 1) {
+						return true
+					}
+				case ^ast.Ts_Method_Signature:
+					if s != nil && _fn_parts_contain_conditional(s.type_parameters, s.this_param, s.params, s.return_type, depth + 1) {
+						return true
+					}
+				case ^ast.Ts_Call_Signature_Declaration:
+					if s != nil && _fn_parts_contain_conditional(s.type_parameters, s.this_param, s.params, s.return_type, depth + 1) {
+						return true
+					}
+				case ^ast.Ts_Construct_Signature_Declaration:
+					if s != nil && _fn_parts_contain_conditional(s.type_parameters, nil, s.params, s.return_type, depth + 1) {
+						return true
+					}
+				case ^ast.Ts_Index_Signature:
+					if s != nil {
+						for p in s.parameters {
+							if p != nil && _type_node_contains_conditional(p.type_annotation, depth + 1) {
+								return true
+							}
+						}
+						if _type_node_contains_conditional(s.type_annotation, depth + 1) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	case ^ast.Ts_Infer_Type:
+		return n != nil && n.type_parameter != nil && _type_node_contains_conditional(n.type_parameter.constraint, depth + 1)
+	case ^ast.Ts_Type_Predicate:
+		return n != nil && _type_node_contains_conditional(n.type_annotation, depth + 1)
+	case ^ast.Jsdoc_Nullable_Type:
+		return n != nil && _type_node_contains_conditional(n.type_annotation, depth + 1)
+	case ^ast.Jsdoc_Non_Nullable_Type:
+		return n != nil && _type_node_contains_conditional(n.type_annotation, depth + 1)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_tuple_elem_contains_conditional :: proc "contextless" (el: ast.Ts_Tuple_Elem, depth: int) -> bool {
+	if v, is_opt := el.(^ast.Ts_Optional_Type); is_opt {
+		return v != nil && _type_node_contains_conditional(v.type_annotation, depth + 1)
+	}
+	if v, is_rest := el.(^ast.Ts_Rest_Type); is_rest {
+		return v != nil && _type_node_contains_conditional(v.type_annotation, depth + 1)
+	}
+	if named, is_named := el.(^ast.Ts_Named_Tuple_Member); is_named {
+		return named != nil && _tuple_elem_contains_conditional(named.element_type, depth + 1)
+	}
+	if ty, ok := ast.ts_tuple_elem_as_type(el); ok {
+		return _type_node_contains_conditional(ty, depth + 1)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_fn_parts_contain_conditional :: proc "contextless" (
+	tparams: ^ast.Ts_Type_Parameter_Declaration,
+	this_param: ^ast.Ts_This_Parameter,
+	params: ^ast.Formal_Parameters,
+	return_type: ast.Ts_Type,
+	depth: int,
+) -> bool {
+	if tparams != nil {
+		for &tp in tparams.params {
+			if _type_node_contains_conditional(tp.constraint, depth) ||
+				_type_node_contains_conditional(tp.default_type, depth) {
+				return true
+			}
+		}
+	}
+	if this_param != nil && _type_node_contains_conditional(this_param.type_annotation, depth) {
+		return true
+	}
+	if params != nil {
+		for &p in params.items {
+			if _type_node_contains_conditional(p.type_annotation, depth) {
+				return true
+			}
+		}
+		if params.rest != nil && _type_node_contains_conditional(params.rest.type_annotation, depth) {
+			return true
+		}
+	}
+	return _type_node_contains_conditional(return_type, depth)
 }
 
 // Non-instantiating checker for AST nodes inside conditional `true_type` / `false_type` branches.
@@ -9729,6 +10046,9 @@ _check_branch_type_node :: proc(
 		if n != nil {
 			for sub in n.types {
 				_check_branch_type_node(c, file_id, sub)
+				if _is_trivially_valid_template_ast(sub) {
+					continue
+				}
 				saved_diags := c.diags
 				c.diags = nil
 				sub_t := get_type_from_type_node(c, file_id, sub)
@@ -9914,34 +10234,36 @@ _check_branch_fn_parts :: proc(
 			}
 		}
 	}
-	saved_contra := c.cond_flow_contravariant
-	c.cond_flow_contravariant = !saved_contra
-	if this_param != nil && this_param.type_annotation != nil {
-		if in_branch {
-			_check_branch_type_node(c, file_id, this_param.type_annotation)
-		} else {
-			_check_deferred_conditional_branches(c, file_id, this_param.type_annotation)
+	if this_param != nil || params != nil {
+		saved_contra := c.cond_flow_contravariant
+		c.cond_flow_contravariant = !saved_contra
+		defer c.cond_flow_contravariant = saved_contra
+		if this_param != nil && this_param.type_annotation != nil {
+			if in_branch {
+				_check_branch_type_node(c, file_id, this_param.type_annotation)
+			} else {
+				_check_deferred_conditional_branches(c, file_id, this_param.type_annotation)
+			}
 		}
-	}
-	if params != nil {
-		for &p in params.items {
-			if p.type_annotation != nil {
+		if params != nil {
+			for &p in params.items {
+				if p.type_annotation != nil {
+					if in_branch {
+						_check_branch_type_node(c, file_id, p.type_annotation)
+					} else {
+						_check_deferred_conditional_branches(c, file_id, p.type_annotation)
+					}
+				}
+			}
+			if params.rest != nil && params.rest.type_annotation != nil {
 				if in_branch {
-					_check_branch_type_node(c, file_id, p.type_annotation)
+					_check_branch_type_node(c, file_id, params.rest.type_annotation)
 				} else {
-					_check_deferred_conditional_branches(c, file_id, p.type_annotation)
+					_check_deferred_conditional_branches(c, file_id, params.rest.type_annotation)
 				}
 			}
 		}
-		if params.rest != nil && params.rest.type_annotation != nil {
-			if in_branch {
-				_check_branch_type_node(c, file_id, params.rest.type_annotation)
-			} else {
-				_check_deferred_conditional_branches(c, file_id, params.rest.type_annotation)
-			}
-		}
 	}
-	c.cond_flow_contravariant = saved_contra
 	if return_type != nil {
 		if in_branch {
 			_check_branch_type_node(c, file_id, return_type)
@@ -10030,11 +10352,19 @@ _check_branch_mapped_type :: proc(
 	if n.type_annotation == nil {
 		return
 	}
+	// Outside a conditional branch, skip all type-store work if `type_annotation` contains no conditional.
+	if !in_branch && !_type_node_contains_conditional(n.type_annotation) {
+		return
+	}
 
-	// Tighten local mapped key `K` constraint inside `type_annotation` when narrowed by outer
-	// conditional flow OR when `T` in `keyof T` is constrained to an array/tuple type, then restore.
-	tightened_tp := ct.TYPE_NONE
-	saved_tp_con := ct.TYPE_NONE
+	// Tighten local mapped key `K` inside `type_annotation` via a scoped `Cond_Flow_Entry`
+	// (`Substitution(K, new_con)`) — NEVER mutating `Type_Param_Data.constraint` in place!
+	pushed_flow := false
+	saved_active := c.cond_flow_active_len
+	defer if pushed_flow {
+		_ = pop(&c.cond_flow_substs)
+		c.cond_flow_active_len = saved_active
+	}
 	if n.type_parameter != nil && n.type_parameter.constraint != nil {
 		saved_d := c.diags
 		c.diags = nil
@@ -10081,11 +10411,18 @@ _check_branch_mapped_type :: proc(
 				}
 			}
 
-			if new_con != orig_con {
-				if tpd2 := ct.store_type_param(&c.store, tp_id); tpd2 != nil {
-					saved_tp_con = orig_con
-					tpd2.constraint = new_con
-					tightened_tp = tp_id
+			if new_con != orig_con && new_con != ct.TYPE_NONE {
+				entry := Cond_Flow_Entry{
+					file_id      = file_id,
+					check_kind   = .Type_Parameter,
+					check_type   = tp_id,
+					check_done   = true,
+					extends_type = new_con,
+					extends_done = true,
+				}
+				if _, a_err := append(&c.cond_flow_substs, entry); a_err == nil {
+					c.cond_flow_active_len = len(c.cond_flow_substs)
+					pushed_flow = true
 				}
 			}
 		}
@@ -10095,12 +10432,6 @@ _check_branch_mapped_type :: proc(
 		_check_branch_type_node(c, file_id, n.type_annotation)
 	} else {
 		_check_deferred_conditional_branches(c, file_id, n.type_annotation)
-	}
-
-	if tightened_tp != ct.TYPE_NONE {
-		if tpd := ct.store_type_param(&c.store, tightened_tp); tpd != nil {
-			tpd.constraint = saved_tp_con
-		}
 	}
 }
 
@@ -10160,6 +10491,9 @@ _check_branch_type_ref :: proc(
 		if sym.name == c.atom_uppercase || sym.name == c.atom_lowercase ||
 			sym.name == c.atom_capitalize || sym.name == c.atom_uncapitalize {
 			arg_node := ref.type_arguments.params[0]
+			if _is_trivially_string_ast(arg_node) {
+				return
+			}
 			saved_diags := c.diags
 			c.diags = nil
 			arg0 := get_type_from_type_node(c, file_id, arg_node)
@@ -10170,9 +10504,9 @@ _check_branch_type_ref :: proc(
 						if tp.constraint == ct.TYPE_NONE {
 							tp.constraint = ct.TYPE_STRING
 						} else if tp.constraint != ct.TYPE_STRING {
-							widened, _ := ct.make_union2(&c.store, tp.constraint, ct.TYPE_STRING)
+							narrowed, _ := ct.make_intersection2(&c.store, tp.constraint, ct.TYPE_STRING)
 							if tp2 := ct.store_type_param(&c.store, arg0); tp2 != nil {
-								tp2.constraint = widened
+								tp2.constraint = narrowed
 							}
 						}
 					}
@@ -10196,17 +10530,23 @@ _check_branch_type_ref :: proc(
 			}
 			return
 		}
-		saved_diags := c.diags
-		saved_active := c.cond_flow_active_len
-		saved_contra := c.cond_flow_contravariant
-		c.diags = nil
-		c.cond_flow_active_len = 0
-		c.cond_flow_contravariant = false
 		tp_stack: [8]ct.Type_Id = ---
-		tparams, tp_heap := _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
-		c.diags = saved_diags
-		c.cond_flow_active_len = saved_active
-		c.cond_flow_contravariant = saved_contra
+		tparams: []ct.Type_Id
+		tp_heap: bool
+		{
+			saved_diags := c.diags
+			saved_active := c.cond_flow_active_len
+			saved_contra := c.cond_flow_contravariant
+			c.diags = nil
+			c.cond_flow_active_len = 0
+			c.cond_flow_contravariant = false
+			defer {
+				c.diags = saved_diags
+				c.cond_flow_active_len = saved_active
+				c.cond_flow_contravariant = saved_contra
+			}
+			tparams, tp_heap = _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+		}
 		defer if tp_heap {
 			delete(tparams, c.heap_alloc)
 		}
@@ -10262,12 +10602,12 @@ _check_branch_type_arg_constraints :: proc(
 		return
 	}
 
-	// Fast exit: if NO provided type parameter has a constraint -> 0 evals, 0 instantiations!
+	// Fast exit: if NO provided type parameter has a non-trivial constraint -> 0 evals, 0 instantiations!
 	any_con := false
 	any_dep_con := false
 	for i in 0 ..< provided {
 		raw_con := get_type_param_constraint(c, tparams[i])
-		if raw_con != ct.TYPE_NONE {
+		if raw_con != ct.TYPE_NONE && raw_con != ct.TYPE_ANY && raw_con != ct.TYPE_UNKNOWN {
 			any_con = true
 			if could_contain_type_variables(c, raw_con) {
 				any_dep_con = true
@@ -10282,14 +10622,17 @@ _check_branch_type_arg_constraints :: proc(
 	if !any_dep_con {
 		for i in 0 ..< provided {
 			raw_con := get_type_param_constraint(c, tparams[i])
-			if raw_con == ct.TYPE_NONE {
+			if raw_con == ct.TYPE_NONE || raw_con == ct.TYPE_ANY || raw_con == ct.TYPE_UNKNOWN {
 				continue
 			}
 			arg_node := ta_node.params[i]
-			saved_diags := c.diags
-			c.diags = nil
-			arg_t := get_type_from_type_node(c, file_id, arg_node)
-			c.diags = saved_diags
+			arg_t: ct.Type_Id
+			{
+				saved_diags := c.diags
+				c.diags = nil
+				defer c.diags = saved_diags
+				arg_t = get_type_from_type_node(c, file_id, arg_node)
+			}
 			if arg_t == ct.TYPE_ERROR || arg_t == ct.TYPE_ANY {
 				continue
 			}
@@ -10317,7 +10660,7 @@ _check_branch_type_arg_constraints :: proc(
 		return
 	}
 
-	// Dependent constraints (e.g. `K extends keyof T`): evaluate args with `c.diags = nil` and instantiate constraints.
+	// Dependent constraints (e.g. `K extends keyof T`): evaluate ONLY args & defaults referenced by constraints.
 	args_stack: [8]ct.Type_Id = ---
 	args, args_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], len(tparams), c.heap_alloc)
 	if len(args) != len(tparams) {
@@ -10327,34 +10670,66 @@ _check_branch_type_arg_constraints :: proc(
 		delete(args, c.heap_alloc)
 	}
 
-	hits_before := c.instantiation_limit_hits
-	saved_diags := c.diags
-	c.diags = nil
-	for i in 0 ..< provided {
-		if _should_abort_instantiation(c, hits_before) {
-			for j in i ..< len(tparams) {
-				args[j] = ct.TYPE_ERROR
+	// Compute needed parameter bitmask in a single pass over constrained parameters (O(1) bit ops for <= 64 params).
+	needed_mask: u64 = 0
+	all_needed := len(tparams) > 64
+	if !all_needed {
+		for i in 0 ..< provided {
+			rc := get_type_param_constraint(c, tparams[i])
+			if rc != ct.TYPE_NONE && rc != ct.TYPE_ANY && rc != ct.TYPE_UNKNOWN {
+				needed_mask |= u64(1) << u64(i)
+				if could_contain_type_variables(c, rc) {
+					needed_mask |= _collect_mentioned_tparam_mask_tn(c, rc, tparams, 0)
+				}
 			}
-			c.diags = saved_diags
-			return
 		}
-		args[i] = get_type_from_type_node(c, file_id, ta_node.params[i])
 	}
-	for i in provided ..< len(tparams) {
-		tp := ct.store_type_param(&c.store, tparams[i])
-		def_t := tp.default_type if tp != nil else ct.TYPE_ANY
-		if i > 0 && def_t != ct.TYPE_NONE {
-			dm, _ := ct.make_array_mapper(&c.store, tparams[:i], args[:i])
-			def_t = instantiate_type(c, def_t, dm)
+	need_defaults := provided < len(tparams) && (all_needed || (needed_mask & ~((u64(1) << u64(provided)) - 1)) != 0)
+
+	hits_before := c.instantiation_limit_hits
+	aborted := false
+	{
+		saved_diags := c.diags
+		c.diags = nil
+		defer c.diags = saved_diags
+		for j in 0 ..< provided {
+			if _should_abort_instantiation(c, hits_before) {
+				aborted = true
+				break
+			}
+			if !all_needed && !need_defaults && (needed_mask & (u64(1) << u64(j))) == 0 {
+				args[j] = tparams[j]
+				continue
+			}
+			args[j] = get_type_from_type_node(c, file_id, ta_node.params[j])
 		}
-		args[i] = def_t
+		if !aborted {
+			if need_defaults {
+				for i in provided ..< len(tparams) {
+					tp := ct.store_type_param(&c.store, tparams[i])
+					def_t := tp.default_type if tp != nil else ct.TYPE_ANY
+					if i > 0 && def_t != ct.TYPE_NONE {
+						dm, _ := ct.make_array_mapper(&c.store, tparams[:i], args[:i])
+						def_t = instantiate_type(c, def_t, dm)
+					}
+					args[i] = def_t
+				}
+			} else {
+				for i in provided ..< len(tparams) {
+					args[i] = tparams[i]
+				}
+			}
+		}
 	}
-	c.diags = saved_diags
+	if aborted {
+		return
+	}
 
 	mapper, _ := ct.make_array_mapper(&c.store, tparams, args)
 	for i in 0 ..< provided {
 		raw_con := get_type_param_constraint(c, tparams[i])
-		if raw_con == ct.TYPE_NONE || args[i] == ct.TYPE_ERROR || args[i] == ct.TYPE_ANY {
+		if raw_con == ct.TYPE_NONE || raw_con == ct.TYPE_ANY || raw_con == ct.TYPE_UNKNOWN ||
+			args[i] == ct.TYPE_ERROR || args[i] == ct.TYPE_ANY {
 			continue
 		}
 		inst_con := instantiate_type(c, raw_con, mapper)
@@ -10391,26 +10766,105 @@ _constraint_mentions_any_infer_arg :: proc(
 	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
 	args: []ct.Type_Id,
 ) -> bool {
-	if ta_node == nil || con == ct.TYPE_NONE {
+	if ta_node == nil || con == ct.TYPE_NONE || len(ta_node.params) == 0 {
 		return false
 	}
-	inf_buf: [8]ct.Type_Id = ---
+	inf_stack: [16]ct.Type_Id = ---
+	inf_buf, inf_heap := _stack_or_heap_alloc(ct.Type_Id, inf_stack[:], len(ta_node.params), c.heap_alloc)
+	defer if inf_heap {
+		delete(inf_buf, c.heap_alloc)
+	}
+	if len(inf_buf) != len(ta_node.params) {
+		return false
+	}
 	inf_n := 0
 	for p, idx in ta_node.params {
 		if idx >= len(args) {
 			break
 		}
 		if _, is_inf := _unwrap_paren_type_ast_tn(p).(^ast.Ts_Infer_Type); is_inf {
-			if inf_n < len(inf_buf) {
-				inf_buf[inf_n] = args[idx]
-				inf_n += 1
-			}
+			inf_buf[inf_n] = args[idx]
+			inf_n += 1
 		}
 	}
 	if inf_n == 0 {
 		return false
 	}
 	return _type_mentions_any_in_slice_tn(c, con, inf_buf[:inf_n], 0)
+}
+
+@(private = "file", require_results)
+_collect_mentioned_tparam_mask_tn :: proc(c: ^Checker, id: ct.Type_Id, targets: []ct.Type_Id, depth: int) -> u64 {
+	if id == ct.TYPE_NONE || depth >= 10 {
+		return 0
+	}
+	mask: u64 = 0
+	for t, idx in targets {
+		if id == t {
+			return u64(1) << u64(idx)
+		}
+	}
+	#partial switch ct.store_kind(&c.store, id) {
+	case .Union:
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				mask |= _collect_mentioned_tparam_mask_tn(c, m, targets, depth + 1)
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, id); inter != nil {
+			for m in inter.types {
+				mask |= _collect_mentioned_tparam_mask_tn(c, m, targets, depth + 1)
+			}
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, id); tup != nil {
+			for el in tup.elem_types {
+				mask |= _collect_mentioned_tparam_mask_tn(c, el, targets, depth + 1)
+			}
+		}
+	case .Object:
+		if obj := ct.store_object(&c.store, id); obj != nil {
+			for a in ct.object_type_args(&c.store, obj) {
+				mask |= _collect_mentioned_tparam_mask_tn(c, a, targets, depth + 1)
+			}
+		}
+	case .Index:
+		if ix := ct.store_index_type(&c.store, id); ix != nil {
+			mask |= _collect_mentioned_tparam_mask_tn(c, ix.target, targets, depth + 1)
+		}
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
+			mask |= _collect_mentioned_tparam_mask_tn(c, ia.object_type, targets, depth + 1)
+			mask |= _collect_mentioned_tparam_mask_tn(c, ia.index_type, targets, depth + 1)
+		}
+	case .Template_Literal:
+		if tpl := ct.store_template_literal(&c.store, id); tpl != nil {
+			for t in tpl.types {
+				mask |= _collect_mentioned_tparam_mask_tn(c, t, targets, depth + 1)
+			}
+		}
+	case .String_Mapping:
+		if sm := ct.store_string_mapping(&c.store, id); sm != nil {
+			mask |= _collect_mentioned_tparam_mask_tn(c, sm.target, targets, depth + 1)
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, id); sub != nil {
+			mask |= _collect_mentioned_tparam_mask_tn(c, sub.base_type, targets, depth + 1)
+			mask |= _collect_mentioned_tparam_mask_tn(c, sub.constraint, targets, depth + 1)
+		}
+	case .Mapped:
+		if md := ct.store_mapped(&c.store, id); md != nil {
+			mask |= _collect_mentioned_tparam_mask_tn(c, md.constraint_type, targets, depth + 1)
+			mask |= _collect_mentioned_tparam_mask_tn(c, md.template_type, targets, depth + 1)
+		}
+	case .Conditional:
+		if cd := ct.store_conditional(&c.store, id); cd != nil {
+			mask |= _collect_mentioned_tparam_mask_tn(c, cd.check_type, targets, depth + 1)
+			mask |= _collect_mentioned_tparam_mask_tn(c, cd.extends_type, targets, depth + 1)
+		}
+	}
+	return mask
 }
 
 @(private = "file", require_results)

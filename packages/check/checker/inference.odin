@@ -2016,25 +2016,31 @@ infer_call_type_arguments :: proc(
 	// Subsequent argument checking in `_check_signature_call` verifies arguments against
 	// the clamped instantiated signature and cleanly rejects incompatible overloads.
 	{
-		clamp_mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
+		clamp_mapper := ct.MAPPER_ID_NONE
 		for tp, i in tparams {
 			inf_t := inferred[i]
 			if inf_t == ct.TYPE_ANY || inf_t == ct.TYPE_ERROR || inf_t == ct.TYPE_NEVER {
 				continue
 			}
 			con := get_type_param_constraint(c, tp)
-			if con == ct.TYPE_NONE {
+			if con == ct.TYPE_NONE || con == ct.TYPE_ANY || con == ct.TYPE_UNKNOWN {
 				continue
 			}
-			inst_con := instantiate_type(c, con, clamp_mapper)
-			if inst_con == ct.TYPE_ANY || inst_con == ct.TYPE_ERROR {
-				continue
+			inst_con := con
+			if could_contain_type_variables(c, con) {
+				if clamp_mapper == ct.MAPPER_ID_NONE {
+					clamp_mapper, _ = ct.make_array_mapper(&c.store, tparams, inferred)
+				}
+				inst_con = instantiate_type(c, con, clamp_mapper)
+				if inst_con == ct.TYPE_ANY || inst_con == ct.TYPE_ERROR || inst_con == ct.TYPE_UNKNOWN {
+					continue
+				}
 			}
 			reg_inf := ct.get_regular_type(&c.store, inf_t)
 			if !is_type_assignable_to(c, reg_inf, inst_con) {
 				inferred[i] = inst_con
 				infos[i].inferred_type = inst_con
-				clamp_mapper, _ = ct.make_array_mapper(&c.store, tparams, inferred)
+				clamp_mapper = ct.MAPPER_ID_NONE
 			}
 		}
 	}

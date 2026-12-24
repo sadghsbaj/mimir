@@ -1468,6 +1468,10 @@ _relate_types :: proc(
 		if kind == .Identity {
 			return .True if source == target else .False
 		}
+		// O(1) direct constraint hit (`K <: keyof T` when `K extends keyof T`).
+		if con := get_type_param_constraint(c, source); con != ct.TYPE_NONE && con == target {
+			return .True
+		}
 		// Try deferred type-level target rules BEFORE widening `source` to its constraint!
 		// Otherwise `T <: Omit<T, K>`, `T <: Partial<Omit<T, K>>`, `T <: { [K in keyof T]: unknown }`,
 		// and `T <: Record<K, T>[K]` would prematurely replace `T` with its base constraint and fail!
@@ -4876,12 +4880,14 @@ _relate_type_level_deferred :: proc(
 			}
 			// Fallback: contravariance via full base constraint `keyof base(T) <: keyof T`,
 			// e.g. `string <: keyof Props` when `Props extends Record<string, any>`.
-			base_t := get_base_constraint_type(c, ti_target)
-			if base_t != ti_target && base_t != imm_con && base_t != ct.TYPE_NONE && base_t != ct.TYPE_ANY {
-				base_keys := eval_keyof_type(c, base_t)
-				if base_keys != ct.TYPE_NONE && base_keys != ct.TYPE_NEVER && base_keys != target {
-					if r := _relate_types(c, source, base_keys, kind, false); r != .False {
-						return r
+			if !(ti_k == .Type_Parameter && imm_con != ct.TYPE_NONE && !could_contain_type_variables(c, imm_con)) {
+				base_t := get_base_constraint_type(c, ti_target)
+				if base_t != ti_target && base_t != imm_con && base_t != ct.TYPE_NONE && base_t != ct.TYPE_ANY {
+					base_keys := eval_keyof_type(c, base_t)
+					if base_keys != ct.TYPE_NONE && base_keys != ct.TYPE_NEVER && base_keys != target {
+						if r := _relate_types(c, source, base_keys, kind, false); r != .False {
+							return r
+						}
 					}
 				}
 			}
@@ -5876,7 +5882,7 @@ _is_generic_object_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> b
 	if h.kind == .Mapped {
 		if md := ct.store_mapped(&c.store, t); md != nil {
 			data := md^
-			con := instantiate_type(c, data.constraint_type, data.mapper)
+			con := data.constraint_type
 			if _is_generic_index_type(c, con, depth + 1) {
 				return true
 			}
@@ -6266,12 +6272,31 @@ _intersection_conflicts_with_target_optional_props :: proc(
 	target: ct.Type_Id,
 	kind: Relation_Kind,
 ) -> bool {
+	// Only enable required-property verification when the winning constituent could have
+	// bypassed structural required-property verification via same-alias variance
+	// (e.g. `Omit<any, K> & { ... } <: Omit<Obj, K>`).
+	same_alias_match := false
+	if matched_idx >= 0 && matched_idx < len(inter_types) && c.variance_cache.alias_origins.count > 0 {
+		m_win := inter_types[matched_idx]
+		if m_win != target {
+			if t_asym, _, t_aok := _alias_origin_get(&c.variance_cache, target); t_aok {
+				if s_asym, _, s_aok := _alias_origin_get(&c.variance_cache, m_win); s_aok && s_asym == t_asym {
+					same_alias_match = true
+				} else if ct.store_kind(&c.store, m_win) == .Mapped {
+					if md := ct.store_mapped(&c.store, m_win); md != nil && md.resolved_object != ct.TYPE_NONE {
+						if s_asym2, _, s_aok2 := _alias_origin_get(&c.variance_cache, md.resolved_object); s_aok2 && s_asym2 == t_asym {
+							same_alias_match = true
+						}
+					}
+				}
+			}
+		}
+	}
+
 	// Early exit if no OTHER constituent can contribute conflicting object properties,
-	// while also tracking whether every constituent is concrete (for `tsgo` `relater.go:3276`+`4266`
-	// unmatched required-property verification when a constituent matched via alias variance, e.g.
-	// `Omit<any, K> & { ... } <: Omit<Obj, K>`).
+	// while also tracking whether every constituent is concrete when `same_alias_match` holds.
 	has_other_obj := false
-	source_all_concrete := matched_idx >= 0 && matched_idx < len(inter_types) && inter_types[matched_idx] != target
+	source_all_concrete := same_alias_match
 	for m, j in inter_types {
 		mk := ct.store_kind(&c.store, m)
 		if j != matched_idx && (mk == .Object || mk == .Intersection || mk == .Mapped) {
@@ -6298,29 +6323,53 @@ _intersection_conflicts_with_target_optional_props :: proc(
 		return false
 	}
 	t_props := ct.object_props(&c.store, tobj)
-	has_opt := false
-	has_req := false
-	for tp in t_props {
-		if .Optional in tp.flags {
-			has_opt = true
-		} else {
-			has_req = true
-		}
-	}
-	check_required := false
-	if source_all_concrete && has_req {
+	want_req_check := false
+	if source_all_concrete {
 		_, _, target_is_arr := get_array_element_type(c, target)
 		if !target_is_arr && !_is_global_object_type(c, t_owner) && !_is_generic_object_type(c, target) {
-			check_required = true
+			want_req_check = true
 		}
 	}
+	has_opt := false
+	has_req := false
+	if !want_req_check {
+		for tp in t_props {
+			if .Optional in tp.flags {
+				has_opt = true
+				break
+			}
+		}
+	} else {
+		for tp in t_props {
+			if .Optional in tp.flags {
+				has_opt = true
+				if has_req {
+					break
+				}
+			} else {
+				has_req = true
+				if has_opt || !has_other_obj {
+					break
+				}
+			}
+		}
+	}
+	check_required := want_req_check && has_req
 	if (!has_other_obj || !has_opt) && !check_required {
 		return false
 	}
 
 	matched_owner := ct.TYPE_NONE
-	if matched_idx >= 0 && matched_idx < len(inter_types) && ct.store_kind(&c.store, inter_types[matched_idx]) == .Object {
-		matched_owner, _ = _obj_shape_owner(c, inter_types[matched_idx])
+	if matched_idx >= 0 && matched_idx < len(inter_types) {
+		m_win := inter_types[matched_idx]
+		mwk := ct.store_kind(&c.store, m_win)
+		if mwk == .Object {
+			matched_owner, _ = _obj_shape_owner(c, m_win)
+		} else if mwk == .Mapped {
+			if md := ct.store_mapped(&c.store, m_win); md != nil && md.resolved_object != ct.TYPE_NONE {
+				matched_owner, _ = _obj_shape_owner(c, md.resolved_object)
+			}
+		}
 	}
 
 	t_count := len(t_props)
@@ -7903,7 +7952,7 @@ _relate_deferred_conditionals :: proc(
 	c: ^Checker,
 	source, target: ct.Type_Id,
 	kind: Relation_Kind,
-) -> ct.Ternary {
+) -> (result: ct.Ternary) {
 	sc := ct.store_conditional(&c.store, source)
 	tc := ct.store_conditional(&c.store, target)
 	if sc == nil || tc == nil {
@@ -7921,8 +7970,41 @@ _relate_deferred_conditionals :: proc(
 		return .False
 	}
 
-	// Mirrors `tsgo` `relater.go:3755-3776`:
-	// 1. Instantiate `extends` types; if `source` has `infer` params, infer them from `t_ext`
+	// Roll back coinductive `maybe_keys` and `had_unreliable_cutoff` on EVERY `.False` return
+	// so failed speculative deferred-conditional probes never poison subsequent relation checks.
+	saved_maybe := len(c.relater.maybe_keys)
+	saved_unreliable := c.relater.had_unreliable_cutoff
+	defer if result == .False {
+		if len(c.relater.maybe_keys) > saved_maybe {
+			resize(&c.relater.maybe_keys, saved_maybe)
+		}
+		c.relater.had_unreliable_cutoff = saved_unreliable
+	}
+
+	res := ct.Ternary.True
+
+	// 1. Bidirectional checkType relation BEFORE expensive `infer` inference on `extends`.
+	s_check := instantiate_type(c, s_data.check_type, s_data.mapper)
+	t_check := instantiate_type(c, t_data.check_type, t_data.mapper)
+	if s_check != t_check {
+		chk_maybe := len(c.relater.maybe_keys)
+		chk_unreliable := c.relater.had_unreliable_cutoff
+		r_chk := _relate_types(c, s_check, t_check, kind, false)
+		if r_chk == .False {
+			if len(c.relater.maybe_keys) > chk_maybe {
+				resize(&c.relater.maybe_keys, chk_maybe)
+			}
+			c.relater.had_unreliable_cutoff = chk_unreliable
+			r_chk = _relate_types(c, t_check, s_check, kind, false)
+			if r_chk == .False {
+				return .False
+			}
+		}
+		res = ct.ternary_and(res, r_chk)
+	}
+
+	// 2. Mirrors `tsgo` `relater.go:3755-3776`:
+	//    Instantiate `extends` types; if `source` has `infer` params, infer them from `t_ext`
 	//    against `s_ext` and instantiate `s_ext` (and later `s_true`) with the inferred mapper.
 	t_ext := instantiate_type(c, t_data.extends_type, t_data.mapper)
 	s_ext: ct.Type_Id
@@ -8009,10 +8091,17 @@ _relate_deferred_conditionals :: proc(
 			} else if (ct.store_flags(&c.store, cov_t) & ct.Type_Flags{.Never, .Any}) == {} {
 				matches_contra := false
 				for cc in info.contra_candidates {
-					if is_type_assignable_to(c, cov_t, cc) {
+					p_maybe := len(c.relater.maybe_keys)
+					p_unrel := c.relater.had_unreliable_cutoff
+					pr := _relate_types(c, cov_t, cc, .Assignable, false)
+					if pr != .False {
 						matches_contra = true
 						break
 					}
+					if len(c.relater.maybe_keys) > p_maybe {
+						resize(&c.relater.maybe_keys, p_maybe)
+					}
+					c.relater.had_unreliable_cutoff = p_unrel
 				}
 				resolved = cov_t if matches_contra else contra_t
 			} else {
@@ -8022,9 +8111,18 @@ _relate_deferred_conditionals :: proc(
 				resolved = ct.TYPE_UNKNOWN
 			} else if tpd := ct.store_type_param(&c.store, info.type_param); tpd != nil && tpd.constraint != ct.TYPE_NONE {
 				con := instantiate_type(c, tpd.constraint, pat_mapper)
-				if con != ct.TYPE_NONE && con != ct.TYPE_ANY && con != ct.TYPE_UNKNOWN &&
-					!is_type_assignable_to(c, resolved, con) {
-					return .False
+				if con != ct.TYPE_NONE && con != ct.TYPE_ANY && con != ct.TYPE_UNKNOWN {
+					p_maybe := len(c.relater.maybe_keys)
+					p_unrel := c.relater.had_unreliable_cutoff
+					pr := _relate_types(c, resolved, con, .Assignable, false)
+					if pr == .False {
+						if len(c.relater.maybe_keys) > p_maybe {
+							resize(&c.relater.maybe_keys, p_maybe)
+						}
+						c.relater.had_unreliable_cutoff = p_unrel
+						return .False
+					}
+					res = ct.ternary_and(res, pr)
 				}
 			}
 			inferred_vals[i] = resolved
@@ -8037,30 +8135,11 @@ _relate_deferred_conditionals :: proc(
 		s_ext = instantiate_type(c, s_data.extends_type, s_data.mapper)
 	}
 
-	if _relate_types(c, s_ext, t_ext, .Identity, false) == .False {
+	r_ext := _relate_types(c, s_ext, t_ext, .Identity, false)
+	if r_ext == .False {
 		return .False
 	}
-
-	// 2. Bidirectional checkType relation (rollback coinductive state if first direction fails).
-	s_check := instantiate_type(c, s_data.check_type, s_data.mapper)
-	t_check := instantiate_type(c, t_data.check_type, t_data.mapper)
-	if s_check != t_check {
-		saved_maybe := len(c.relater.maybe_keys)
-		saved_unreliable := c.relater.had_unreliable_cutoff
-		if _relate_types(c, s_check, t_check, kind, false) == .False {
-			if len(c.relater.maybe_keys) > saved_maybe {
-				resize(&c.relater.maybe_keys, saved_maybe)
-			}
-			c.relater.had_unreliable_cutoff = saved_unreliable
-			if _relate_types(c, t_check, s_check, kind, false) == .False {
-				if len(c.relater.maybe_keys) > saved_maybe {
-					resize(&c.relater.maybe_keys, saved_maybe)
-				}
-				c.relater.had_unreliable_cutoff = saved_unreliable
-				return .False
-			}
-		}
-	}
+	res = ct.ternary_and(res, r_ext)
 
 	// 3. Relate instantiated true and false branches under `kind`.
 	s_true := get_conditional_true_type(c, source)
@@ -8072,6 +8151,7 @@ _relate_deferred_conditionals :: proc(
 	if rt == .False {
 		return .False
 	}
+	res = ct.ternary_and(res, rt)
 
 	s_false := get_conditional_false_type(c, source)
 	t_false := get_conditional_false_type(c, target)
@@ -8079,7 +8159,7 @@ _relate_deferred_conditionals :: proc(
 	if rf == .False {
 		return .False
 	}
-	return ct.ternary_and(rt, rf)
+	return ct.ternary_and(res, rf)
 }
 
 @(private = "file")

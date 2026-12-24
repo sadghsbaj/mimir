@@ -1511,12 +1511,24 @@ _walk_type_for_variance :: proc(
 					}
 				}
 
-				if _is_cond_false_top_type(c, tid, cd) && _is_type_covariant_in_tp(c, ctx, inst_check, depth + 1) {
-					true_t := _resolve_cond_branch_silent(c, tid, true)
-					if true_t != ct.TYPE_NONE {
-						_var_record(&ctx.acc, pol)
-						_walk_type_for_variance(ctx, true_t, pol, depth + 1)
-						return
+				// Compute `(is_cov, is_monotone)` for `inst_check` at most ONCE across rules (c), (d), (f)
+				// to prevent exponential branching on nested `check_type` conditionals.
+				check_var_done := false
+				check_is_cov := false
+				check_is_monotone := false
+
+				if _is_cond_false_top_type(c, tid, cd) {
+					if !check_var_done {
+						check_is_cov, check_is_monotone = _measure_check_variance_in_tp(c, ctx, inst_check, depth + 1)
+						check_var_done = true
+					}
+					if check_is_cov {
+						true_t := _resolve_cond_branch_silent(c, tid, true)
+						if true_t != ct.TYPE_NONE {
+							_var_record(&ctx.acc, pol)
+							_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+							return
+						}
 					}
 				}
 
@@ -1528,18 +1540,23 @@ _walk_type_for_variance :: proc(
 				//     variance equals `True(T)`'s variance!
 				if cd.is_distributive && c.opts.strict_null_checks &&
 					base_chk != ct.TYPE_NONE && ct.store_kind(&c.store, base_chk) == .Union &&
-					!_type_accepts_nullish(c, inst_ext) &&
-					_is_type_covariant_in_tp(c, ctx, inst_check, depth + 1) {
-					non_null_base, had_null := _strip_nullish_from_union(c, base_chk)
-					if had_null && non_null_base != ct.TYPE_NONE && non_null_base != ct.TYPE_NEVER &&
-						_check_assignable_isolated(c, non_null_base, inst_ext) {
-						false_t := _resolve_cond_branch_silent(c, tid, false)
-						if false_t != ct.TYPE_NONE && !_type_mentions_target_tp(c, false_t, ctx.target_tp, ct.MAPPER_ID_NONE, 0) {
-							true_t := _resolve_cond_branch_silent(c, tid, true)
-							if true_t != ct.TYPE_NONE {
-								_var_record(&ctx.acc, pol)
-								_walk_type_for_variance(ctx, true_t, pol, depth + 1)
-								return
+					!_type_accepts_nullish(c, inst_ext) {
+					if !check_var_done {
+						check_is_cov, check_is_monotone = _measure_check_variance_in_tp(c, ctx, inst_check, depth + 1)
+						check_var_done = true
+					}
+					if check_is_cov {
+						non_null_base, had_null := _strip_nullish_from_union(c, base_chk)
+						if had_null && non_null_base != ct.TYPE_NONE && non_null_base != ct.TYPE_NEVER &&
+							_check_assignable_isolated(c, non_null_base, inst_ext) {
+							false_t := _resolve_cond_branch_silent(c, tid, false)
+							if false_t != ct.TYPE_NONE && !_type_mentions_target_tp(c, false_t, ctx.target_tp, ct.MAPPER_ID_NONE, 0) {
+								true_t := _resolve_cond_branch_silent(c, tid, true)
+								if true_t != ct.TYPE_NONE {
+									_var_record(&ctx.acc, pol)
+									_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+									return
+								}
 							}
 						}
 					}
@@ -1561,20 +1578,26 @@ _walk_type_for_variance :: proc(
 				//     `target_tp`; record `.Bivariant` for `Check` and walk both branches at `pol`.
 				//     When both branches are identical (`true_t == false_t`), the conditional is
 				//     independent of `Check` (matching `tsgo`'s `markerOtherType` check).
-				if check_mentions && _is_type_monotone_in_tp(c, ctx, inst_check, depth + 1) {
-					true_t := _resolve_cond_branch_silent(c, tid, true)
-					false_t := _resolve_cond_branch_silent(c, tid, false)
-					if true_t != ct.TYPE_NONE && false_t != ct.TYPE_NONE {
-						if true_t == false_t {
-							_walk_type_for_variance(ctx, true_t, pol, depth + 1)
-						} else {
-							_var_record(&ctx.acc, .Bivariant)
-							_walk_type_for_variance(ctx, true_t, pol, depth + 1)
-							if !ctx.acc.unmeasurable {
-								_walk_type_for_variance(ctx, false_t, pol, depth + 1)
+				if check_mentions {
+					if !check_var_done {
+						check_is_cov, check_is_monotone = _measure_check_variance_in_tp(c, ctx, inst_check, depth + 1)
+						check_var_done = true
+					}
+					if check_is_monotone {
+						true_t := _resolve_cond_branch_silent(c, tid, true)
+						false_t := _resolve_cond_branch_silent(c, tid, false)
+						if true_t != ct.TYPE_NONE && false_t != ct.TYPE_NONE {
+							if true_t == false_t {
+								_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+							} else {
+								_var_record(&ctx.acc, .Bivariant)
+								_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+								if !ctx.acc.unmeasurable {
+									_walk_type_for_variance(ctx, false_t, pol, depth + 1)
+								}
 							}
+							return
 						}
-						return
 					}
 				}
 			}
@@ -1984,45 +2007,16 @@ _is_cond_false_top_type :: proc(c: ^Checker, cond_id: ct.Type_Id, cd: ct.Conditi
 	return false
 }
 
-// Verify `tid` is purely covariant (never contravariant or unmeasurable) in `ctx.target_tp`.
+// Measure both pure covariance and monotonicity of `tid` in `ctx.target_tp` in a single sub-walk.
 @(private = "file", require_results)
-_is_type_covariant_in_tp :: proc(
+_measure_check_variance_in_tp :: proc(
 	c: ^Checker,
 	ctx: ^_Struct_Var_Ctx,
 	tid: ct.Type_Id,
 	depth: int,
-) -> bool {
+) -> (is_cov: bool, is_monotone: bool) {
 	if tid == ctx.target_tp {
-		return true
-	}
-	sub_ctx: _Struct_Var_Ctx
-	sub_ctx.c = c
-	sub_ctx.root_sym = ctx.root_sym
-	sub_ctx.root_obj = ctx.root_obj
-	sub_ctx.root_this_tp = ctx.root_this_tp
-	sub_ctx.target_tp = ctx.target_tp
-	sub_ctx.param_idx = ctx.param_idx
-	sub_ctx.strict_self_rec = ctx.strict_self_rec
-	sub_ctx.active_cond_decls = ctx.active_cond_decls
-	sub_ctx.active_cond_len = ctx.active_cond_len
-	sub_ctx.acc.hit_cycle_min_depth = max(int)
-	_var_visited_init(&sub_ctx.visited, c.heap_alloc)
-	_walk_type_for_variance(&sub_ctx, tid, .Covariant, depth)
-	_var_visited_destroy(&sub_ctx.visited)
-	return !sub_ctx.acc.seen_contra && !sub_ctx.acc.unmeasurable
-}
-
-// Verify `tid` is monotone (not invariant and not unmeasurable) in `ctx.target_tp`,
-// matching `tsgo`'s bivariant conditional check rule (`relater.go:3763-3776`).
-@(private = "file", require_results)
-_is_type_monotone_in_tp :: proc(
-	c: ^Checker,
-	ctx: ^_Struct_Var_Ctx,
-	tid: ct.Type_Id,
-	depth: int,
-) -> bool {
-	if tid == ctx.target_tp {
-		return true
+		return true, true
 	}
 	sub_ctx: _Struct_Var_Ctx
 	sub_ctx.c = c
@@ -2039,15 +2033,29 @@ _is_type_monotone_in_tp :: proc(
 	_walk_type_for_variance(&sub_ctx, tid, .Covariant, depth)
 	_var_visited_destroy(&sub_ctx.visited)
 	if sub_ctx.acc.unmeasurable {
-		return false
+		return false, false
 	}
+	is_cov = !sub_ctx.acc.seen_contra
 	seen_cov := sub_ctx.acc.seen_cov
 	seen_contra := sub_ctx.acc.seen_contra
 	if sub_ctx.acc.has_contra_self_rec && (seen_cov || seen_contra) {
 		seen_cov = true
 		seen_contra = true
 	}
-	return !(seen_cov && seen_contra)
+	is_monotone = !(seen_cov && seen_contra)
+	return is_cov, is_monotone
+}
+
+// Verify `tid` is purely covariant (never contravariant or unmeasurable) in `ctx.target_tp`.
+@(private = "file", require_results)
+_is_type_covariant_in_tp :: proc(
+	c: ^Checker,
+	ctx: ^_Struct_Var_Ctx,
+	tid: ct.Type_Id,
+	depth: int,
+) -> bool {
+	is_cov, _ := _measure_check_variance_in_tp(c, ctx, tid, depth)
+	return is_cov
 }
 
 @(private = "file", require_results)

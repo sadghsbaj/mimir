@@ -3126,15 +3126,21 @@ _extract_contextual_array_elem :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int 
 		defer if m_heap {
 			delete(members, c.heap_alloc)
 		}
-		arr_stack: [8]ct.Type_Id = ---
+		if len(members) != len(u.types) {
+			return ct.TYPE_NONE
+		}
+		arr_stack: [16]ct.Type_Id = ---
 		arr_elems, arr_heap := _stack_or_heap_alloc(ct.Type_Id, arr_stack[:], len(members), c.heap_alloc)
 		defer if arr_heap {
 			delete(arr_elems, c.heap_alloc)
 		}
-		idx_stack: [8]ct.Type_Id = ---
+		idx_stack: [16]ct.Type_Id = ---
 		idx_elems, idx_heap := _stack_or_heap_alloc(ct.Type_Id, idx_stack[:], len(members), c.heap_alloc)
 		defer if idx_heap {
 			delete(idx_elems, c.heap_alloc)
+		}
+		if len(arr_elems) != len(members) || len(idx_elems) != len(members) {
+			return ct.TYPE_NONE
 		}
 		arr_n := 0
 		idx_n := 0
@@ -3156,10 +3162,12 @@ _extract_contextual_array_elem :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int 
 						}
 					}
 				}
-			} else if idx_v, has_idx := get_index_value_of_type(c, m, ct.TYPE_NUMBER); has_idx {
-				if idx_n < len(idx_elems) {
-					idx_elems[idx_n] = idx_v
-					idx_n += 1
+			} else if arr_n == 0 {
+				if idx_v, has_idx := get_index_value_of_type(c, m, ct.TYPE_NUMBER); has_idx {
+					if idx_n < len(idx_elems) {
+						idx_elems[idx_n] = idx_v
+						idx_n += 1
+					}
 				}
 			}
 		}
@@ -4118,7 +4126,7 @@ _check_indexed_access_index_type :: proc(c: ^Checker, ia_type: ct.Type_Id) -> bo
 	if ct.store_kind(&c.store, obj_t) == .Mapped {
 		if md := ct.store_mapped(&c.store, obj_t); md != nil && md.name_type != ct.TYPE_NONE {
 			data := md^
-			con := instantiate_type(c, data.constraint_type, data.mapper)
+			con := data.constraint_type
 			if con != ct.TYPE_NONE {
 				key_m: ct.Mapper_Id
 				if data.mapper != ct.MAPPER_ID_NONE {
@@ -4135,7 +4143,8 @@ _check_indexed_access_index_type :: proc(c: ^Checker, ia_type: ct.Type_Id) -> bo
 		obj_keyof = eval_keyof_type(c, obj_t)
 	}
 
-	_, has_explicit_num_idx := get_index_value_of_type(c, obj_t, ct.TYPE_NUMBER, allow_string_fallback = false)
+	num_idx_checked := false
+	has_explicit_num_idx := false
 
 	if ct.store_kind(&c.store, idx_t) == .Union {
 		if u := ct.store_union(&c.store, idx_t); u != nil && len(u.types) > 0 {
@@ -4144,17 +4153,28 @@ _check_indexed_access_index_type :: proc(c: ^Checker, ia_type: ct.Type_Id) -> bo
 			defer if m_heap {
 				delete(members, c.heap_alloc)
 			}
+			if len(members) != len(u.types) {
+				return true
+			}
 			for m in members {
-				if !is_type_assignable_to(c, m, obj_keyof) &&
-					!(has_explicit_num_idx && _is_applicable_number_index(c, m)) {
-					return false
+				if !is_type_assignable_to(c, m, obj_keyof) {
+					if !num_idx_checked {
+						_, has_explicit_num_idx = get_index_value_of_type(c, obj_t, ct.TYPE_NUMBER, allow_string_fallback = false)
+						num_idx_checked = true
+					}
+					if !(has_explicit_num_idx && _is_applicable_number_index(c, m)) {
+						return false
+					}
 				}
 			}
 			return true
 		}
 	}
-	return is_type_assignable_to(c, idx_t, obj_keyof) ||
-		(has_explicit_num_idx && _is_applicable_number_index(c, idx_t))
+	if is_type_assignable_to(c, idx_t, obj_keyof) {
+		return true
+	}
+	_, has_explicit_num_idx = get_index_value_of_type(c, obj_t, ct.TYPE_NUMBER, allow_string_fallback = false)
+	return has_explicit_num_idx && _is_applicable_number_index(c, idx_t)
 }
 
 @(private = "file", require_results)

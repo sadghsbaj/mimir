@@ -1137,6 +1137,9 @@ _is_array_like_for_spread :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) ->
 		defer if m_heap {
 			delete(members, c.heap_alloc)
 		}
+		if len(members) != len(u.types) {
+			return false
+		}
 		for m in members {
 			if m == ct.TYPE_NEVER {
 				continue
@@ -1173,6 +1176,9 @@ _get_mutable_array_or_tuple_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int 
 		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
 		defer if m_heap {
 			delete(members, c.heap_alloc)
+		}
+		if len(members) != len(u.types) {
+			return t
 		}
 		changed := false
 		for m, i in members {
@@ -1215,6 +1221,9 @@ _get_mutable_array_or_tuple_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int 
 			if tn_heap {
 				delete(tn_snap, c.heap_alloc)
 			}
+		}
+		if len(te_snap) != len(tup.elem_types) || len(tf_snap) != len(tup.elem_flags) || len(tn_snap) != len(tup.elem_names) {
+			return t
 		}
 		res, err := ct.make_tuple_type(&c.store, te_snap, tf_snap, tn_snap if len(tn_snap) > 0 else nil, false)
 		return res if err == nil else t
@@ -1422,6 +1431,10 @@ _get_spread_argument_type :: proc(
 		if fl_heap {
 			delete(flags, c.heap_alloc)
 		}
+	}
+	if len(elems) != len(rest_args) || len(flags) != len(rest_args) {
+		c.oom = true
+		return ct.TYPE_ERROR, false
 	}
 	out_n := 0
 	all_ok := true

@@ -3485,7 +3485,7 @@ _eval_conditional_loop :: proc(
 		// params matched directly at root/union/intersection of `extends_type` and falling back to
 		// each uninferred param's instantiated constraint (or `unknown`) per `tsgo`.
 		if inst_check == ct.TYPE_ANY && cur_data.is_distributive {
-			if c.instantiation_depth >= 24 || step >= 8 {
+			if c.instantiation_depth >= 24 || (step - start_step) >= 8 {
 				return ct.TYPE_ANY
 			}
 			t_mapper := cur_mapper
@@ -5134,6 +5134,15 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 		base_check == ct.TYPE_ERROR {
 		return ct.TYPE_NONE
 	}
+	force_dist := true
+	if ct.store_kind(&c.store, base_check) == .Union {
+		if u := ct.store_union(&c.store, base_check); u != nil && len(u.types) > 32 {
+			if len(data.infer_params) > 0 {
+				return ct.TYPE_NONE
+			}
+			force_dist = false
+		}
+	}
 
 	c.eval_depth += 1
 	defer c.eval_depth -= 1
@@ -5162,7 +5171,7 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 	// conditionals (`T extends string ? number : boolean`, `T extends "a" | "b" ? ...`) finish in 1-2 steps.
 	saved_diags := c.diags
 	c.diags = nil
-	res := _eval_conditional_loop(c, ct.TYPE_NONE, data, dist_mapper, TAIL_RECURSION_CAP - 8, force_dist_union = true)
+	res := _eval_conditional_loop(c, ct.TYPE_NONE, data, dist_mapper, TAIL_RECURSION_CAP - 8, force_dist_union = force_dist)
 	c.diags = saved_diags
 	if res == cond_id || res == ct.TYPE_NONE || res == ct.TYPE_ERROR || res == ct.TYPE_NEVER {
 		return ct.TYPE_NONE

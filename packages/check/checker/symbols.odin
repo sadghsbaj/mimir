@@ -51,6 +51,17 @@ get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_
 		return cached
 	}
 
+	// Resolving another symbol's value type must not inherit an outer conditional branch's
+	// flow-narrowing stack (otherwise cached symbol types could be polluted by caller context).
+	saved_cond_flow_len := c.cond_flow_active_len
+	saved_cond_flow_contra := c.cond_flow_contravariant
+	c.cond_flow_active_len = 0
+	c.cond_flow_contravariant = false
+	defer {
+		c.cond_flow_active_len = saved_cond_flow_len
+		c.cond_flow_contravariant = saved_cond_flow_contra
+	}
+
 	sym := binder.get_symbol(c.pb, sym_id)
 	if sym == nil {
 		return ct.TYPE_ERROR
@@ -2741,7 +2752,6 @@ _populate_class_instance_members :: proc(
 	is_ambient_cls := (.Declare in cls.flags) || _is_ambient_symbol(c, cls_sym)
 	has_ctor_body := !is_ambient_cls && _class_has_constructor_body(cls)
 	is_js := _is_js_file_id(c, file_id)
-	local_idx_start := len(c.member_builder.index_infos)
 
 	for elem in cls.body.body {
 		switch el in elem {
@@ -2761,7 +2771,7 @@ _populate_class_instance_members :: proc(
 				vt = ct.TYPE_ANY
 			}
 			replaced_synth := false
-			for &ex_idx in c.member_builder.index_infos[local_idx_start:] {
+			for &ex_idx in c.member_builder.index_infos[mb_mark.indexes_base:] {
 				if ex_idx.key_type == kt && !_is_explicit_index_sig_decl(c, ex_idx.decl) {
 					ex_idx = ct.Index_Info{
 						key_type    = kt,
@@ -2805,7 +2815,6 @@ _populate_class_instance_members :: proc(
 					_synthesize_late_bound_index_sig(
 						c,
 						mb_mark,
-						local_idx_start,
 						key_type,
 						pt,
 						.Optional in el.flags,
@@ -2869,7 +2878,6 @@ _populate_class_instance_members :: proc(
 					_synthesize_late_bound_index_sig(
 						c,
 						mb_mark,
-						local_idx_start,
 						key_type,
 						pt,
 						.Optional in el.flags,
@@ -2999,7 +3007,6 @@ _populate_class_instance_members :: proc(
 						_synthesize_late_bound_index_sig(
 							c,
 							mb_mark,
-							local_idx_start,
 							key_type,
 							ret_t,
 							.Optional in el.flags,
@@ -3016,7 +3023,6 @@ _populate_class_instance_members :: proc(
 						_synthesize_late_bound_index_sig(
 							c,
 							mb_mark,
-							local_idx_start,
 							key_type,
 							write_t,
 							.Optional in el.flags,
@@ -3053,7 +3059,6 @@ _populate_class_instance_members :: proc(
 							_synthesize_late_bound_index_sig(
 								c,
 								mb_mark,
-								local_idx_start,
 								key_type,
 								fn_obj,
 								.Optional in el.flags,
@@ -6108,13 +6113,37 @@ get_index_value_of_type :: proc(
 		is_num_key := (ct.store_flags(&c.store, key_type) & ct.TYPE_FLAGS_NUMBER_LIKE) != {}
 		val_len := 0
 		first_allow_fallback := allow_string_fallback && !is_num_key
+		any_has_index_info := false
 		for m in members {
 			if vt, ok := get_index_value_of_type(c, m, key_type, first_allow_fallback); ok {
 				vals[val_len] = vt
 				val_len += 1
+			} else if is_num_key && allow_string_fallback && !any_has_index_info {
+				mh := ct.store_header(&c.store, m)
+				if mh != nil && mh.kind == .Object {
+					if mobj := ct.store_object(&c.store, m); mobj != nil {
+						if (.Reference in mh.object_flags) && (.Members_Resolved not_in mh.object_flags) && mobj.target != ct.TYPE_NONE {
+							if tobj := ct.store_object(&c.store, mobj.target); tobj != nil {
+								is_live := (.Members_Resolving in ct.store_object_flags(&c.store, mobj.target)) && tobj.members_id == ct.MEMBERS_ID_NONE
+								idxs := member_builder_live_index_infos(c, mobj.target) if is_live else ct.object_index_infos(&c.store, tobj)
+								if len(idxs) > 0 {
+									any_has_index_info = true
+								}
+							}
+						} else {
+							is_live := (.Members_Resolving in ct.store_object_flags(&c.store, m)) && mobj.members_id == ct.MEMBERS_ID_NONE
+							idxs := member_builder_live_index_infos(c, m) if is_live else ct.object_index_infos(&c.store, mobj)
+							if len(idxs) > 0 {
+								any_has_index_info = true
+							}
+						}
+					}
+				} else {
+					any_has_index_info = true
+				}
 			}
 		}
-		if val_len == 0 && is_num_key && allow_string_fallback {
+		if val_len == 0 && any_has_index_info && is_num_key && allow_string_fallback {
 			for m in members {
 				if vt, ok := get_index_value_of_type(c, m, key_type, true); ok {
 					vals[val_len] = vt
