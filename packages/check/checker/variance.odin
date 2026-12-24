@@ -391,6 +391,7 @@ _get_type_param_variances_ex :: proc(
 _probe_subtype_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> (ok: bool, exceeded: bool) {
 	saved := c.relater
 	saved_inst := c.instantiation_count
+	saved_hits := c.instantiation_limit_hits
 	saved_diags := c.diags
 	c.diags = nil
 
@@ -408,6 +409,7 @@ _probe_subtype_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> (ok: bool,
 	_relater_state_destroy(&c.relater)
 	c.relater = saved
 	c.instantiation_count = saved_inst
+	c.instantiation_limit_hits = saved_hits
 	c.diags = saved_diags
 
 	if hit_budget {
@@ -425,6 +427,7 @@ _check_assignable_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> bool {
 	}
 	saved := c.relater
 	saved_inst := c.instantiation_count
+	saved_hits := c.instantiation_limit_hits
 	saved_diags := c.diags
 	saved_rel := c.variance_cache.active_reliability
 	c.diags = nil
@@ -442,6 +445,7 @@ _check_assignable_isolated :: proc(c: ^Checker, src, tgt: ct.Type_Id) -> bool {
 	_relater_state_destroy(&c.relater)
 	c.relater = saved
 	c.instantiation_count = saved_inst
+	c.instantiation_limit_hits = saved_hits
 	c.diags = saved_diags
 	c.variance_cache.active_reliability = saved_rel
 

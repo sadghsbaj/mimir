@@ -826,6 +826,14 @@ _relate_types :: proc(
 	skip_simple: bool = false,
 	in_target_intersection: bool = false,
 ) -> ct.Ternary {
+	if source_in == target_in {
+		return .True
+	}
+	if source_in < ct.TYPE_FIRST_DYNAMIC && target_in < ct.TYPE_FIRST_DYNAMIC {
+		if simple := is_simple_type_related_to(c, source_in, target_in, kind); simple != .Unknown {
+			return simple
+		}
+	}
 	// Hard O(1) stack-overflow guard across all mutual recursion paths
 	// (Union, Intersection, Substitution, Conditional, Mapped, Indexed_Access, Objects, Signatures).
 	if c.relater.call_depth >= MAX_RELATE_CALL_DEPTH {
@@ -1979,7 +1987,9 @@ _relate_objects :: proc(
 		// when two distinct named interfaces each have 0 own members and both extend the exact
 		// same single generic base interface/class (`interface A extends Base<X> {}` vs
 		// `interface B extends Base<Y> {}`), relate `Base<X>` vs `Base<Y>` directly in O(1)!
-		if !source_is_primitive && (s_has_sym || s_is_ref_b) && (t_has_sym || t_is_ref_b) {
+		if !source_is_primitive && (s_has_sym || s_is_ref_b) && (t_has_sym || t_is_ref_b) &&
+			((.Interface in sh_base.object_flags) || s_is_ref_b) &&
+			((.Interface in th_base.object_flags) || t_is_ref_b) {
 			if sib_res, sib_ok, sib_cacheable := _try_relate_sibling_empty_interfaces(c, source, target, kind); sib_ok {
 				if sib_cacheable && sib_res != .Maybe && _can_cache_relation(c, hits_before) {
 					res_flag := u8(ct.Relation_Result.Succeeded) if sib_res == .True else u8(ct.Relation_Result.Failed)
@@ -3202,8 +3212,23 @@ _sig_effective_arity :: proc(c: ^Checker, sig: ^ct.Signature) -> (min_args: int,
 	// Exact `tsgo` `getMinArgumentCount` (`relater.go:1770-1775`): trailing required parameters whose
 	// type includes `void` (e.g. `resolve: (value: void | PromiseLike<void>) => void`) are optional!
 	for i := min_args - 1; i >= 0; i -= 1 {
-		pt, ok := _sig_param_type_at(c, sig, i)
-		if !ok || !_type_includes_void(c, pt) {
+		pt: ct.Type_Id
+		if i < fixed {
+			pt = sig.params[i].type_id
+			if pt != ct.TYPE_VOID {
+				pk := ct.store_kind(&c.store, pt)
+				if pk != .Union && pk != .Type_Parameter && pk != .Conditional && pk != .Substitution {
+					break
+				}
+			}
+		} else {
+			ok: bool
+			pt, ok = _sig_param_type_at(c, sig, i)
+			if !ok {
+				break
+			}
+		}
+		if !_type_includes_void(c, pt) {
 			break
 		}
 		min_args = i
@@ -3222,6 +3247,12 @@ _relate_param_types :: proc(
 		return _relate_types(c, src_param, tgt_param, .Identity, false)
 	}
 	if contravariant {
+		// In `.Subtype` (BCT / subtype reduction), a target signature parameter of `any`
+		// accepts any non-`never` source parameter (so `(x: string) => string <: (x: any) => any`
+		// while `(x: any) => any <: (x: string) => string` remains false via return type!).
+		if kind == .Subtype && tgt_param == ct.TYPE_ANY && src_param != ct.TYPE_NEVER {
+			return .True
+		}
 		return _relate_types(c, tgt_param, src_param, kind, false)
 	}
 	// Bivariant check: target -> source OR source -> target.
@@ -4497,8 +4528,23 @@ _relate_type_level_deferred :: proc(
 		if resolved != target && resolved != ct.TYPE_NONE {
 			return _relate_types(c, source, resolved, kind, check_excess)
 		}
-		// Non-conditional source is assignable to deferred `T extends U ? X : Y` iff assignable to BOTH branches!
-		if kind != .Identity {
+		// In `.Comparable` (`as` casts), matching `tsgo`: `source` is comparable to deferred
+		// `T extends U ? X : Y` iff comparable to EITHER branch (`X | Y`).
+		if kind == .Comparable {
+			t_true := get_conditional_true_type(c, target)
+			if t_true != ct.TYPE_NONE && t_true != target {
+				if rt := _relate_types(c, source, t_true, .Comparable, false); rt != .False {
+					return rt
+				}
+			}
+			t_false := get_conditional_false_type(c, target)
+			if t_false != ct.TYPE_NONE && t_false != target {
+				if rf := _relate_types(c, source, t_false, .Comparable, false); rf != .False {
+					return rf
+				}
+			}
+		} else if kind != .Identity {
+			// Non-conditional source is assignable to deferred `T extends U ? X : Y` iff assignable to BOTH branches!
 			t_true := get_conditional_true_type(c, target)
 			t_false := get_conditional_false_type(c, target)
 			if t_true != ct.TYPE_NONE && t_false != ct.TYPE_NONE && t_true != target && t_false != target {
@@ -8406,10 +8452,14 @@ _unwrap_concrete_key_ia_fallback :: proc(
 			}
 		}
 
-		// Recursive step: concrete literal key on a nested `.Indexed_Access` / `.Intersection` / `.Union`.
+		// Recursive step: concrete literal key on a nested `.Indexed_Access` / `.Intersection` / `.Union`
+		// rooted in a tuple/array element (Base cases 1 & 2) or nested deferred conditional (`depth > 0`,
+		// e.g. `LastTupleItem<...>["~types"] & {}` indexed by `"output"`). Never unwrap bare `T["k"]`
+		// at `depth == 0` on a non-tuple type parameter (e.g. `T extends Record<string, number>`) —
+		// explicit named properties are already handled by `get_concrete_key_property_of_indexed_access`.
 		if _, is_lit := _literal_key_to_atom(c, ia_idx); is_lit {
 			inner, ok := _unwrap_concrete_key_ia_fallback(c, ia_obj, depth + 1)
-			if !ok {
+			if !ok && depth > 0 {
 				base_o := get_base_constraint_type(c, ia_obj)
 				if base_o != ct.TYPE_NONE && base_o != ct.TYPE_ERROR && base_o != ct.TYPE_UNKNOWN && base_o != ia_obj {
 					inner = base_o

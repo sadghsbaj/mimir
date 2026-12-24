@@ -825,3 +825,82 @@ test_fc2_r2_variance_hono_and_zod :: proc(t: ^testing.T) {
 		_fc2_expect_ok(t, &res, "zod_v4_preprocess_assignable_to_pipe")
 	}
 }
+
+@(test)
+test_r3a_relater_and_prelude_regressions :: proc(t: ^testing.T) {
+	// 1. ReadableStreamDefaultReader.closed must be `readonly closed: Promise<void>`.
+	{
+		res := _fc2_check(`
+			declare const reader: ReadableStreamDefaultReader<Uint8Array>;
+			const closed: Promise<void> = reader.closed;
+			const wrapped: Promise<void> = reader.closed.then(() => undefined);
+			void closed; void wrapped;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "r3a_readable_stream_default_reader_closed_promise_void")
+	}
+	{
+		res := _fc2_check(`
+			declare const reader: ReadableStreamDefaultReader<Uint8Array>;
+			reader.closed = Promise.resolve();
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "r3a_readable_stream_default_reader_closed_is_readonly")
+	}
+
+	// 2. Concrete key indexed access on index-signature-only constrained T must NOT unwrap.
+	{
+		res := _fc2_check(`
+			function bad<T extends Record<string, number>>(): T["a"] {
+				return 1;
+			}
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "r3a_record_index_sig_no_concrete_key_unwrap")
+	}
+
+	// 3. Overloaded BCT in `.Subtype`: `(x: string) => string <: (x: any) => any` picks `c`.
+	{
+		res := _fc2_check(`
+			declare const a: { (x: number): number; (x: string): string };
+			declare const b: { (x: number): number; (x: string): string };
+			declare const c: { (x: number): number; (x: any): any };
+			const z = [a, b, c];
+			const r1: number = z[0](1);
+			const r2 = z[0]("");
+			void r1; void r2;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "r3a_overload_bct_subtype_any_param")
+	}
+
+	// 4. `.Comparable` (`as`) against deferred conditional succeeds when comparable to EITHER branch,
+	//    while plain assignment still requires BOTH branches.
+	{
+		res := _fc2_check(`
+			class Builder<A, B> {
+				readonly a!: A;
+				readonly b!: B;
+			}
+			type Choose<T, K> = [K] extends [keyof T] ? Builder<T, K> : Builder<T, string>;
+			function make<T, K>(b: Builder<T, K>): Choose<T, K> {
+				return b as Choose<T, K>;
+			}
+			void make;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "r3a_comparable_deferred_conditional_either_branch")
+	}
+	{
+		res := _fc2_check(`
+			type Choose<T> = T extends string ? { a: number } : { b: boolean };
+			function bad<T>(x: { a: number }): Choose<T> {
+				return x;
+			}
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "r3a_assignable_deferred_conditional_requires_both_branches")
+	}
+}

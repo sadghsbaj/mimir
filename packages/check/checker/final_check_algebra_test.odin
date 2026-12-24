@@ -854,3 +854,37 @@ test_r2a_a7_circular_indexed_access_diagnostics :: proc(t: ^testing.T) {
 		_fc3_expect_ok(t, &res, "r2a_a7_valid_recursive_no_fp")
 	}
 }
+
+@(test)
+test_r3a_conditional_base_constraint_and_intrinsic_check :: proc(t: ^testing.T) {
+	// Deep recursive conditional alias must terminate cleanly without false positives.
+	{
+		res := _fc3_check(
+			"type DeepPick<T, Path extends string> = Path extends `${infer Head}.${infer Rest}`\n" +
+			"  ? Head extends keyof T ? { [K in Head]: DeepPick<T[K], Rest> } : never\n" +
+			"  : Path extends keyof T ? { [K in Path]: T[K] } : never;\n" +
+			"type Sample = { a: { b: { c: number } } };\n" +
+			"const ok: DeepPick<Sample, 'a.b.c'> = { a: { b: { c: 42 } } };\n" +
+			"void ok;\n",
+		)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r3a_recursive_deep_pick_ok")
+	}
+
+	// Intrinsic check type `string extends A | keyof DB` must not corrupt `string` substitution
+	// while inferred numeric key constraints (`infer N extends number`) remain sound.
+	{
+		res := _fc3_check(
+			"type Shadow<DB, A extends keyof any, R> = string extends A | keyof DB\n" +
+			"  ? DB & { [C in A]: R }\n" +
+			"  : { [C in keyof DB | A]: C extends A ? R : C extends keyof DB ? DB[C] : never };\n" +
+			"type DB1 = { users: { id: number } };\n" +
+			"const row: Shadow<DB1, 'u', { name: string }>['u'] = { name: 'ok' };\n" +
+			"type NumKeys<O> = { [K in keyof O]: K extends `${infer N extends number}` ? N : never }[keyof O];\n" +
+			"const nk: NumKeys<{ 0: string; 1: number; a: boolean }> = 0;\n" +
+			"void row; void nk;\n",
+		)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r3a_intrinsic_check_and_inferred_num_keys_ok")
+	}
+}

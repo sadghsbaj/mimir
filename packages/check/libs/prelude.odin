@@ -1111,7 +1111,7 @@ interface _KVIter<V, P> extends Iterable<[string, V]> {
 }
 
 interface ReadableStreamDefaultReader<R = any> {
-	readonly closed: Promise<undefined>;
+	readonly closed: Promise<void>;
 	cancel: _ReasonFn;
 	read(): Promise<{ done: false; value: R } | { done: true; value?: R }>;
 	releaseLock(): void;
