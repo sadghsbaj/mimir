@@ -3290,11 +3290,46 @@ _sig_effective_arity :: proc(c: ^Checker, sig: ^ct.Signature) -> (min_args: int,
 	unbounded = false
 	if sig.has_rest && len(sig.params) > 0 {
 		rest_t := sig.params[len(sig.params) - 1].type_id
-		if ct.store_kind(&c.store, rest_t) == .Tuple {
+		rk := ct.store_kind(&c.store, rest_t)
+		if rk == .Tuple {
 			if tup := ct.store_tuple(&c.store, rest_t); tup != nil {
 				min_args += int(tup.min_length)
 				max_fixed += len(tup.elem_types)
 				unbounded = (.Rest in tup.combined_flags) || (.Variadic in tup.combined_flags)
+			} else {
+				unbounded = true
+			}
+		} else if rk == .Union {
+			if u := ct.store_union(&c.store, rest_t); u != nil && len(u.types) > 0 {
+				all_tuples := true
+				u_min := max(int)
+				u_max := 0
+				u_unbounded := false
+				for m in u.types {
+					if ct.store_kind(&c.store, m) == .Tuple {
+						if tup := ct.store_tuple(&c.store, m); tup != nil {
+							if int(tup.min_length) < u_min {
+								u_min = int(tup.min_length)
+							}
+							if len(tup.elem_types) > u_max {
+								u_max = len(tup.elem_types)
+							}
+							if (.Rest in tup.combined_flags) || (.Variadic in tup.combined_flags) {
+								u_unbounded = true
+							}
+							continue
+						}
+					}
+					all_tuples = false
+					break
+				}
+				if all_tuples {
+					min_args += u_min
+					max_fixed += u_max
+					unbounded = u_unbounded
+				} else {
+					unbounded = true
+				}
 			} else {
 				unbounded = true
 			}
@@ -3375,9 +3410,52 @@ _sig_param_type_at :: proc(c: ^Checker, sig: ^ct.Signature, idx: int) -> (ct.Typ
 	}
 	if sig.has_rest && len(sig.params) > 0 {
 		rest_t := sig.params[len(sig.params) - 1].type_id
-		if ct.store_kind(&c.store, rest_t) == .Tuple {
+		rk := ct.store_kind(&c.store, rest_t)
+		if rk == .Tuple {
 			el, _, ok := _tuple_elem_type_at_variadic(c, rest_t, idx - fixed)
 			return el, ok
+		}
+		if rk == .Union {
+			if u := ct.store_union(&c.store, rest_t); u != nil && len(u.types) > 0 {
+				m_stack: [8]ct.Type_Id = ---
+				members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+				defer if m_heap {
+					delete(members, c.heap_alloc)
+				}
+				elem_stack: [8]ct.Type_Id = ---
+				elems, e_heap := _stack_or_heap_alloc(ct.Type_Id, elem_stack[:], len(members), c.heap_alloc)
+				defer if e_heap {
+					delete(elems, c.heap_alloc)
+				}
+				if len(elems) == len(members) {
+					n_elems := 0
+					all_structured := true
+					for m in members {
+						if ct.store_kind(&c.store, m) == .Tuple {
+							if el, _, ok := _tuple_elem_type_at_variadic(c, m, idx - fixed); ok {
+								elems[n_elems] = el
+								n_elems += 1
+							}
+						} else if el, _, is_arr := get_array_element_type(c, m); is_arr {
+							elems[n_elems] = el
+							n_elems += 1
+						} else {
+							all_structured = false
+							break
+						}
+					}
+					if all_structured {
+						if n_elems == 0 {
+							return ct.TYPE_NONE, false
+						}
+						if n_elems == 1 {
+							return elems[0], true
+						}
+						u_el, _ := ct.make_union(&c.store, elems[:n_elems])
+						return u_el, true
+					}
+				}
+			}
 		}
 		return _rest_param_elem_type(c, rest_t), true
 	}

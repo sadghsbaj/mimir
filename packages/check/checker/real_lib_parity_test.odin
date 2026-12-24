@@ -294,3 +294,51 @@ test_real_lib_this_param_overload_selection :: proc(t: ^testing.T) {
 		_rlp_expect_code(t, &res, diag.DIAG_T_THIS_CONTEXT)
 	}
 }
+
+// =============================================================================
+// 4. Union-of-Tuples Rest Parameter (Microsoft `lib.es2015.generator.d.ts` `Generator.next`)
+// =============================================================================
+
+@(test)
+test_real_lib_union_tuple_rest_param :: proc(t: ^testing.T) {
+	// Positive: 0 args and matching `TNext` arg pass `next(...[value]: [] | [TNext])`.
+	{
+		res := _rlp_check(`
+			interface Gen<TNext> {
+				next(...[value]: [] | [TNext]): number;
+			}
+			declare const g: Gen<boolean>;
+			const a: number = g.next();
+			const b: number = g.next(true);
+			void [a, b];
+		`, _rlp_strict_cfg())
+		defer check_memory_result_destroy(&res)
+		_rlp_expect_ok(t, &res, "union_tuple_rest_param_positive")
+	}
+
+	// Negative: wrong arg type rejected (`arg_not_assignable`).
+	{
+		res := _rlp_check(`
+			interface Gen<TNext> {
+				next(...[value]: [] | [TNext]): number;
+			}
+			declare const g: Gen<boolean>;
+			g.next("not-bool");
+		`, _rlp_strict_cfg())
+		defer check_memory_result_destroy(&res)
+		_rlp_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+	}
+
+	// Negative: excess args beyond max tuple length rejected (`arg_count_mismatch`).
+	{
+		res := _rlp_check(`
+			interface Gen<TNext> {
+				next(...[value]: [] | [TNext]): number;
+			}
+			declare const g: Gen<boolean>;
+			g.next(true, false);
+		`, _rlp_strict_cfg())
+		defer check_memory_result_destroy(&res)
+		_rlp_expect_code(t, &res, diag.DIAG_T_ARG_COUNT_MISMATCH)
+	}
+}
