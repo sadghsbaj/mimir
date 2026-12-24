@@ -418,7 +418,7 @@ const count = 5;
 	low := _lower_and_verify(t, &a, src, "Widget.astro")
 	testing.expect(t, strings.contains(low.ts_text, "import { initWidget } from \"./widget\";"), "non-colliding script import hoisted verbatim")
 	testing.expect(t, strings.contains(low.ts_text, "as __mimir_si0_"), "colliding script import hoisted with unique alias")
-	testing.expect(t, strings.contains(low.ts_text, "let secret: never;"), "frontmatter local shadowed in client script")
+	testing.expect(t, strings.contains(low.ts_text, "let secret: any = undefined;"), "frontmatter local shadowed in client script")
 	testing.expect(t, strings.contains(low.ts_text, "const count = __mimir_dv"), "define:vars key re-bound with frontmatter type")
 	testing.expect(t, !strings.contains(low.ts_text, "schema.org"), "JSON script skipped")
 	testing.expect(t, !strings.contains(low.ts_text, "not even valid JS"), "is:raw script skipped")
@@ -606,10 +606,10 @@ const secret = "server-only";
 </script>
 `
 	low_glob := _lower_and_verify(t, &a, src_glob, "Globals.astro")
-	testing.expect(t, !strings.contains(low_glob.ts_text, "let document: never;"), "must not shadow browser document")
-	testing.expect(t, !strings.contains(low_glob.ts_text, "let history: never;"), "must not shadow browser history")
-	testing.expect(t, !strings.contains(low_glob.ts_text, "let location: never;"), "must not shadow browser location")
-	testing.expect(t, strings.contains(low_glob.ts_text, "let secret: never;"), "server-only frontmatter local must still be shadowed")
+	testing.expect(t, !strings.contains(low_glob.ts_text, "let document: any = undefined;"), "must not shadow browser document")
+	testing.expect(t, !strings.contains(low_glob.ts_text, "let history: any = undefined;"), "must not shadow browser history")
+	testing.expect(t, !strings.contains(low_glob.ts_text, "let location: any = undefined;"), "must not shadow browser location")
+	testing.expect(t, strings.contains(low_glob.ts_text, "let secret: any = undefined;"), "server-only frontmatter local must still be shadowed")
 
 	// 3. Colliding hoisted `<script>` value import must emit a deferred `namespace` with TS `import X = __mimir_si...;`.
 	src_alias := `---

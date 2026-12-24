@@ -2995,6 +2995,7 @@ _lower_element :: proc(
 	_emit_js_string_lit_mapped(e, tag_name, tag_span)
 	_emit_str(e, ", {")
 
+	is_standard_html := _is_standard_html_element_tag(tag_name)
 	first_attr := true
 	for item in attrs {
 		switch a in item {
@@ -3011,7 +3012,11 @@ _lower_element :: proc(
 				_emit_str(e, ", ")
 			}
 			first_attr = false
-			_emit_attr_prop_entry(e, a)
+			if is_standard_html {
+				_emit_html_attr_prop_entry(e, a)
+			} else {
+				_emit_attr_prop_entry(e, a)
+			}
 
 		case ^svelte.Spread_Attr:
 			if a == nil || sp.is_empty(a.expr_span) {
@@ -3345,6 +3350,150 @@ _lower_svelte_element :: proc(e: ^_Emitter, n: ^svelte.Svelte_Element, depth: u3
 // =============================================================================
 // Attribute & Directive Value Helpers
 // =============================================================================
+
+// Return true for standard HTML elements whose attribute names are case-insensitive in DOM/Svelte
+// (excludes custom elements containing `-`, `svelte:*` special tags, and SVG tags).
+@(private = "file", require_results)
+_is_standard_html_element_tag :: proc "contextless" (tag: string) -> bool {
+	if len(tag) == 0 {
+		return false
+	}
+	for i := 0; i < len(tag); i += 1 {
+		if tag[i] == '-' || tag[i] == ':' {
+			return false
+		}
+	}
+	switch tag {
+	case "svg", "path", "circle", "rect", "g", "line", "polyline", "polygon",
+	     "ellipse", "text", "tspan", "defs", "use", "symbol", "clipPath",
+	     "linearGradient", "radialGradient", "stop", "mask", "filter", "pattern",
+	     "foreignObject", "marker", "image", "animate", "animateMotion",
+	     "animateTransform", "feBlend", "feColorMatrix", "feComponentTransfer",
+	     "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
+	     "feDropShadow", "feFlood", "feGaussianBlur", "feImage", "feMerge",
+	     "feMergeNode", "feMorphology", "feOffset", "feSpecularLighting", "feTile",
+	     "feTurbulence", "metadata", "desc", "switch", "view":
+		return false
+	}
+	return true
+}
+
+// HTML attributes typed strictly as `number | null | undefined` in Svelte's intrinsic element typings,
+// matching svelte2tsx's `numberOnlyAttributes` so static numeric strings (e.g. `rows="3"`, `colspan="2"`)
+// lower as numeric literals while non-numeric strings (`rows="abc"`) remain strings and error.
+@(private = "file", require_results)
+_is_html_number_only_attr :: proc "contextless" (lower_name: string) -> bool {
+	switch lower_name {
+	case "cols", "rows", "colspan", "rowspan", "maxlength", "minlength", "size",
+	     "span", "start", "border", "high", "low", "optimum", "results",
+	     "marginheight", "marginwidth", "tabindex",
+	     "aria-colcount", "aria-colindex", "aria-colspan", "aria-level",
+	     "aria-posinset", "aria-rowcount", "aria-rowindex", "aria-rowspan",
+	     "aria-setsize", "aria-valuemax", "aria-valuemin", "aria-valuenow":
+		return true
+	}
+	return false
+}
+
+// Return the trimmed numeric literal slice iff `raw` parses as a finite decimal JS number literal
+// (e.g. "3", " 42 ", "-1", "0.5", "1e2"); returns ("", false) for empty or non-numeric strings.
+@(private = "file", require_results)
+_trim_html_numeric_attr :: proc "contextless" (raw: string) -> (num: string, ok: bool) {
+	s := 0
+	end := len(raw)
+	for s < end && (raw[s] == ' ' || raw[s] == '\t' || raw[s] == '\n' || raw[s] == '\r' || raw[s] == '\f') {
+		s += 1
+	}
+	for end > s && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\n' || raw[end - 1] == '\r' || raw[end - 1] == '\f') {
+		end -= 1
+	}
+	if s >= end {
+		return "", false
+	}
+	trimmed := raw[s:end]
+	i := 0
+	if trimmed[i] == '+' || trimmed[i] == '-' {
+		i += 1
+	}
+	if i >= len(trimmed) {
+		return "", false
+	}
+	digits_before := 0
+	for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+		digits_before += 1
+		i += 1
+	}
+	digits_after := 0
+	if i < len(trimmed) && trimmed[i] == '.' {
+		i += 1
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			digits_after += 1
+			i += 1
+		}
+	}
+	if digits_before == 0 && digits_after == 0 {
+		return "", false
+	}
+	if i < len(trimmed) && (trimmed[i] == 'e' || trimmed[i] == 'E') {
+		i += 1
+		if i < len(trimmed) && (trimmed[i] == '+' || trimmed[i] == '-') {
+			i += 1
+		}
+		exp_digits := 0
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			exp_digits += 1
+			i += 1
+		}
+		if exp_digits == 0 {
+			return "", false
+		}
+	}
+	if i != len(trimmed) {
+		return "", false
+	}
+	return trimmed, true
+}
+
+@(private = "file")
+_emit_html_attr_prop_entry :: proc(e: ^_Emitter, attr: ^svelte.Attribute) {
+	// Svelte 5 event handlers (`on*`) keep exact case; other HTML attributes normalize to lowercase
+	// (matching svelte2tsx's `transformAttributeCase`, e.g. `colSpan={3}` -> `colspan: 3`).
+	keep_case := len(attr.name) >= 2 && attr.name[0] == 'o' && attr.name[1] == 'n'
+	key_name := attr.name if (keep_case || len(attr.lower_name) == 0) else attr.lower_name
+
+	if attr.is_shorthand {
+		if !sp.is_empty(attr.name_span) && _is_valid_js_ident(attr.name) {
+			if key_name == attr.name {
+				_emit_verbatim_span(e, attr.name_span)
+			} else {
+				_emit_prop_key(e, key_name, attr.name_span)
+				_emit_str(e, ": ")
+				_emit_verbatim_span(e, attr.name_span)
+			}
+		} else if len(attr.name) > 0 {
+			_emit_prop_key(e, key_name, attr.name_span)
+			_emit_str(e, ": ")
+			_emit_attr_value(e, attr)
+		}
+		return
+	}
+
+	_emit_prop_key(e, key_name, attr.name_span)
+	_emit_str(e, ": ")
+	if !attr.has_value {
+		_emit_str(e, "true")
+		return
+	}
+	if len(attr.parts) == 1 && _is_html_number_only_attr(attr.lower_name) {
+		if txt, ok := attr.parts[0].(^svelte.Text); ok && txt != nil {
+			if num_lit, is_num := _trim_html_numeric_attr(txt.value); is_num {
+				_emit_mapped_str(e, num_lit, attr.value_span)
+				return
+			}
+		}
+	}
+	_emit_attr_value(e, attr)
+}
 
 @(private = "file")
 _emit_attr_prop_entry :: proc(e: ^_Emitter, attr: ^svelte.Attribute) {

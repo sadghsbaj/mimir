@@ -2013,3 +2013,280 @@ test_prod_finding_5_generic_svelte_props_no_internal_name_leak :: proc(t: ^testi
 		testing.expect(t, saw_clean_props, "expected sanitized Props<{ id: string }> in generic component diagnostic")
 	}
 }
+
+// =============================================================================
+// W2 Fix 1: Svelte 5 `{#snippet}` Brand Parity With Real `node_modules/svelte`
+// =============================================================================
+
+@(test)
+test_svelte5_snippet_brand_compat_with_and_without_node_modules :: proc(t: ^testing.T) {
+	child_svelte := `<script lang="ts">
+	import type { Snippet } from "svelte";
+	let { child }: { child: Snippet<[number]> } = $props();
+</script>
+{@render child(1)}
+`
+	parent_ok := `<script lang="ts">
+	import Child from "./Child.svelte";
+</script>
+{#snippet num(x: number)}
+	<span>{x}</span>
+{/snippet}
+<Child child={num} />
+`
+	parent_bad_param := `<script lang="ts">
+	import Child from "./Child.svelte";
+</script>
+{#snippet str(x: string)}
+	<span>{x}</span>
+{/snippet}
+<Child child={str} />
+`
+	parent_bad_fn := `<script lang="ts">
+	import Child from "./Child.svelte";
+	const notASnippet = (x: number) => String(x);
+</script>
+<Child child={notASnippet} />
+`
+	// 1. Without `node_modules/svelte` (embedded prelude `declare module "svelte"`).
+	{
+		files := [?]program.Memory_File{
+			{path = "/sn1/Child.svelte", content = child_svelte},
+			{path = "/sn1/Parent.svelte", content = parent_ok},
+		}
+		roots := [1]string{"/sn1/Parent.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("no-nm snippet diag: code=%v tag=%s exp=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "top-level {#snippet} passed to Snippet<[number]> must pass without node_modules/svelte")
+	}
+	{
+		files := [?]program.Memory_File{
+			{path = "/sn1/Child.svelte", content = child_svelte},
+			{path = "/sn1/ParentBadParam.svelte", content = parent_bad_param},
+		}
+		roots := [1]string{"/sn1/ParentBadParam.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "Snippet<[string]> passed to Snippet<[number]> must fail")
+	}
+	{
+		files := [?]program.Memory_File{
+			{path = "/sn1/Child.svelte", content = child_svelte},
+			{path = "/sn1/ParentBadFn.svelte", content = parent_bad_fn},
+		}
+		roots := [1]string{"/sn1/ParentBadFn.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "plain function passed to Snippet<[number]> must fail")
+	}
+
+	// 2. With real Svelte 5 `node_modules/svelte/types/index.d.ts` (`declare module 'svelte'` + `unique symbol SnippetReturn`).
+	pkg_json := `{
+  "name": "svelte",
+  "version": "5.63.0",
+  "types": "./types/index.d.ts",
+  "exports": { ".": { "types": "./types/index.d.ts" } }
+}`
+	real_svelte_dts := `declare module 'svelte' {
+	const SnippetReturn: unique symbol;
+	export interface Snippet<Parameters extends unknown[] = []> {
+		(
+			this: void,
+			...args: number extends Parameters['length'] ? never : Parameters
+		): {
+			'{@render ...} must be called with a Snippet': "import type { Snippet } from 'svelte'";
+		} & typeof SnippetReturn;
+	}
+}
+`
+	boundary_with_real_snippet := `<script lang="ts">
+	import type { Snippet } from "svelte";
+	let { pending, failed }: {
+		pending?: Snippet<[]>;
+		failed?: Snippet<[error: unknown, reset: () => void]>;
+	} = $props();
+</script>
+<svelte:boundary {pending} {failed}>
+	<p>ok</p>
+</svelte:boundary>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/sn2/node_modules/svelte/package.json", content = pkg_json},
+			{path = "/sn2/node_modules/svelte/types/index.d.ts", content = real_svelte_dts},
+			{path = "/sn2/src/Child.svelte", content = child_svelte},
+			{path = "/sn2/src/Parent.svelte", content = parent_ok},
+			{path = "/sn2/src/Boundary.svelte", content = boundary_with_real_snippet},
+		}
+		roots := [2]string{"/sn2/src/Parent.svelte", "/sn2/src/Boundary.svelte"}
+		opts := default_svelte_check_options()
+		opts.load.options.skip_lib_check = true
+		res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("real-nm snippet diag: code=%v tag=%s exp=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "top-level {#snippet} + boundary must pass with real Svelte 5 SnippetReturn brand")
+	}
+
+	// 3. With ES-module `node_modules/svelte/types/index.d.ts` (`export type Snippet = ...` brand object).
+	esm_svelte_dts := `export type Snippet<Parameters extends unknown[] = []> = {
+	(this: void, ...args: Parameters): {
+		"{@render ...} must be called with a Snippet": "import type { Snippet } from 'svelte'";
+	};
+};
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/sn3/node_modules/svelte/package.json", content = pkg_json},
+			{path = "/sn3/node_modules/svelte/types/index.d.ts", content = esm_svelte_dts},
+			{path = "/sn3/src/Child.svelte", content = child_svelte},
+			{path = "/sn3/src/Parent.svelte", content = parent_ok},
+		}
+		roots := [1]string{"/sn3/src/Parent.svelte"}
+		opts := default_svelte_check_options()
+		opts.load.options.skip_lib_check = true
+		res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("esm-nm snippet diag: code=%v tag=%s exp=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "top-level {#snippet} must pass with ES-module Snippet brand")
+	}
+}
+
+// =============================================================================
+// W2 Fix 2: HTML Intrinsic Elements (`<td>`, `<th>`, `<dialog>`, `<textarea>`)
+// =============================================================================
+
+@(test)
+test_svelte5_html_table_dialog_and_numeric_attr_typings :: proc(t: ^testing.T) {
+	ok_src := `<script lang="ts">
+	let val = $state("");
+	let dialogEl = $state<HTMLDialogElement | null>(null);
+	let open = $state(false);
+</script>
+<textarea rows={3} bind:value={val}></textarea>
+<textarea rows="3" cols="40" maxlength="200"></textarea>
+<textarea bind:value={val}></textarea>
+<table>
+	<thead>
+		<tr>
+			<th scope="col" colspan={2} abbr="Name" headers="h1">H</th>
+			<th scope="colgroup" colspan="2">H2</th>
+		</tr>
+	</thead>
+	<tbody>
+		<tr>
+			<td colspan={3} rowspan={2} headers="h1" abbr="Cell">x</td>
+			<td colSpan={3} rowSpan="2">y</td>
+		</tr>
+	</tbody>
+</table>
+<dialog
+	bind:this={dialogEl}
+	{open}
+	closedby="closerequest"
+	class={{ open }}
+	oncancel={(e) => { e.preventDefault(); const dlg: HTMLDialogElement = e.currentTarget; void dlg; }}
+	onclose={(e) => { const ty: string = e.type; void ty; }}
+	ontoggle={(e) => { const st: string = e.newState; void st; }}
+	onbeforetoggle={(e) => { const prev: string = e.oldState; void prev; }}
+></dialog>
+<details {open} name="acc" ontoggle={(e) => { const ns: string = e.newState; void ns; }}>
+	<summary>More</summary>
+</details>
+<button type="button" popovertarget="pop" popovertargetaction="toggle">Open</button>
+`
+	{
+		files := [1]program.Memory_File{{path = "/html/Ok.svelte", content = ok_src}}
+		roots := [1]string{"/html/Ok.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected html diag: code=%v tag=%s exp=%q found=%q hint=%q", d.code, d.tag, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "table/dialog/textarea/details/popover HTML attrs & events must typecheck with 0 errors")
+	}
+
+	// Negative: non-numeric string on numeric HTML attribute (`rows="abc"`) MUST still fail!
+	bad_src := `<textarea rows="abc"></textarea>`
+	{
+		files := [1]program.Memory_File{{path = "/html/Bad.svelte", content = bad_src}}
+		roots := [1]string{"/html/Bad.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "non-numeric rows=\"abc\" must still produce a type error")
+	}
+}
+
+// =============================================================================
+// W2 Fix 3: `H5250 svelte.css_unused_selector` Parity With Svelte 5 Compiler
+// =============================================================================
+
+@(test)
+test_svelte5_css_unused_selector_dynamic_vs_static_class_array :: proc(t: ^testing.T) {
+	// 1. Static clsx array (`class={["used-box", cond && "active"]}`): `.never-used` MUST emit H5250.
+	static_src := `<script lang="ts">
+	let { cond = false }: { cond?: boolean } = $props();
+</script>
+<div class={["used-box", cond && "active"]}>Hello</div>
+<style>
+	.used-box { color: white; }
+	.active { color: blue; }
+	.never-used { color: red; }
+</style>
+`
+	{
+		files := [1]program.Memory_File{{path = "/css/Static.svelte", content = static_src}}
+		roots := [1]string{"/css/Static.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, res.ok, "H5250 is a warning, not an error")
+		testing.expect(t, _has_diag_code(&res.diags, svelte.DIAG_H_SVELTE_CSS_UNUSED_SELECTOR), "static clsx array must warn H5250 on .never-used")
+	}
+
+	// 2. Dynamic clsx array (`class={["used-box", extra]}`): per Svelte 5.63 compiler (`css-prune.js`),
+	//    `extra` may hold any runtime class on `<div>` so `.may-be-passed` is NOT flagged (0 false positives),
+	//    while `span.never-used` (wrong element tag) IS flagged with H5250!
+	dyn_src := `<script lang="ts">
+	let { extra = "" }: { extra?: string } = $props();
+</script>
+<div class={["used-box", extra]}>Hello</div>
+<style>
+	.used-box { color: white; }
+	.may-be-passed { color: green; }
+	span.never-used { color: red; }
+</style>
+`
+	{
+		files := [1]program.Memory_File{{path = "/css/Dyn.svelte", content = dyn_src}}
+		roots := [1]string{"/css/Dyn.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, res.ok, "H5250 is a warning, not an error")
+		unused_count := 0
+		saw_span_unused := false
+		for d in res.diags.items {
+			if d.code == svelte.DIAG_H_SVELTE_CSS_UNUSED_SELECTOR {
+				unused_count += 1
+				if strings.contains(d.found, "span.never-used") {
+					saw_span_unused = true
+				}
+			}
+		}
+		testing.expect_value(t, unused_count, 1)
+		testing.expect(t, saw_span_unused, "span.never-used must be flagged while .may-be-passed on dynamic <div> is preserved")
+	}
+}

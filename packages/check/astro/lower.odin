@@ -6,7 +6,10 @@ import "core:slice"
 import "core:strings"
 import "mimir:arena"
 import js_ast "mimir:ast"
+import "mimir:diag"
+import js_sem "mimir:semantic"
 import sp "mimir:span"
+import "mimir:syntax"
 import astro "../../astro"
 
 // Output of lowering a parsed Astro component into pure TypeScript (no JSX).
@@ -29,6 +32,9 @@ lower_astro_to_ts :: proc(
 	raw_text: string,
 	file_path: string = "",
 	scratch_alloc: mem.Allocator = context.allocator,
+	sem: ^astro.Semantic_Model = nil,
+	diags: ^diag.Diag_Bag = nil,
+	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 ) -> Lower_Result {
 	if a == nil {
 		return Lower_Result{oom_hit = true}
@@ -77,6 +83,9 @@ lower_astro_to_ts :: proc(
 		ignore_ranges    = ignore_ranges,
 		host_scratch     = host_scratch,
 		deferred_scripts = deferred_scripts,
+		sem              = sem,
+		diags            = diags,
+		source_id        = source_id,
 	}
 	defer {
 		buf = e.buf
@@ -323,6 +332,7 @@ _Frontmatter_Meta :: struct {
 _Deferred_Script :: struct {
 	sb:         ^astro.Script_Block,
 	plan:       ^_Script_Plan,
+	script_idx: int,
 	ns_id:      u32,
 	dv_id:      u32,
 	has_dv_var: bool,
@@ -342,6 +352,9 @@ _Emitter :: struct {
 	fm_value_names:   []string,
 	script_plans:     []_Script_Plan,
 	script_index_map: ^map[^astro.Script_Block]int,
+	sem:              ^astro.Semantic_Model,
+	diags:            ^diag.Diag_Bag,
+	source_id:        sp.Source_Id,
 	tmp_counter:      u32,
 	ignore_depth:     u32,
 	oom_hit:          bool,
@@ -2152,9 +2165,11 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 	}
 
 	plan: ^_Script_Plan
+	script_idx := -1
 	if e.script_index_map != nil {
 		if sidx, ok := e.script_index_map^[sb]; ok && sidx >= 0 && sidx < len(e.script_plans) {
 			plan = &e.script_plans[sidx]
+			script_idx = sidx
 		}
 	}
 
@@ -2174,6 +2189,7 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 		if _, derr := append(&e.deferred_scripts, _Deferred_Script{
 			sb         = sb,
 			plan       = plan,
+			script_idx = script_idx,
 			ns_id      = ns_id,
 			dv_id      = dv_id,
 			has_dv_var = has_dv_var,
@@ -2184,7 +2200,7 @@ _lower_script_block_stmt :: proc(e: ^_Emitter, sb: ^astro.Script_Block, depth: u
 		return
 	}
 
-	_emit_script_body_iife(e, sb, plan, has_dv_var, dv_id, dv_dir, emit_as_run_export = false)
+	_emit_script_body_iife(e, sb, plan, script_idx, has_dv_var, dv_id, dv_dir, emit_as_run_export = false)
 }
 
 @(private = "file")
@@ -2210,8 +2226,82 @@ _emit_deferred_script_namespace :: proc(e: ^_Emitter, ds: _Deferred_Script) {
 	}
 	_end_ignore(e, ig)
 
-	_emit_script_body_iife(e, ds.sb, ds.plan, ds.has_dv_var, ds.dv_id, ds.dv_dir, emit_as_run_export = ds.has_dv_var)
+	_emit_script_body_iife(e, ds.sb, ds.plan, ds.script_idx, ds.has_dv_var, ds.dv_id, ds.dv_dir, emit_as_run_export = ds.has_dv_var)
 	_emit_str(e, "}\n")
+}
+
+@(private = "file")
+_Script_Leak_Walk :: struct {
+	e:          ^_Emitter,
+	script_sem: ^js_sem.Semantic,
+	shadowed:   ^map[string]struct{},
+}
+
+@(private = "file")
+_emit_script_frontmatter_leak_diags :: proc(
+	e: ^_Emitter,
+	prog: ^js_ast.Program,
+	script_sem: ^js_sem.Semantic,
+	shadowed: ^map[string]struct{},
+) {
+	if e == nil || e.diags == nil || prog == nil || script_sem == nil || shadowed == nil || len(shadowed^) == 0 {
+		return
+	}
+
+	state := _Script_Leak_Walk{
+		e          = e,
+		script_sem = script_sem,
+		shadowed   = shadowed,
+	}
+	wctx: js_ast.Walk_Ctx
+	js_ast.walk_ctx_init(&wctx, e.scratch_alloc, &state)
+	defer js_ast.walk_ctx_destroy(&wctx)
+
+	v := js_ast.Visitor{
+		kind_filter = {.Ident_Ref},
+		enter_node = proc(ctx: ^js_ast.Walk_Ctx, node: js_ast.Ast_Node) -> js_ast.Walk_Control {
+			st := (^_Script_Leak_Walk)(ctx.user_data)
+			ident, ok := node.(^js_ast.Ident_Ref)
+			if !ok || ident == nil || sp.is_empty(ident.span) {
+				return .Continue
+			}
+			if _, is_shadowed := st.shadowed^[ident.name]; !is_shadowed {
+				return .Continue
+			}
+			if syntax.reference_id_is_none(ident.reference_id) {
+				return .Continue
+			}
+			// Only unresolved references escape all inner script scopes (params, block locals, hoisted var, define:vars).
+			if js_sem.scoping_reference_symbol(&st.script_sem.scoping, ident.reference_id) != syntax.SYMBOL_ID_NONE {
+				return .Continue
+			}
+			flags := js_sem.scoping_reference_flags(&st.script_sem.scoping, ident.reference_id)
+			if (flags & {.Read, .Write, .Value_As_Type}) == {} {
+				return .Continue
+			}
+			// Runtime `typeof undeclared` is valid in JS/TS (returns "undefined"); type query `type T = typeof x`
+			// has parent `^js_ast.Ts_Type_Query` and IS flagged.
+			if parent, has_parent := js_ast.walk_ctx_parent(ctx); has_parent {
+				if un, is_un := parent.(^js_ast.Unary_Expr); is_un && un != nil && un.op == .Typeof {
+					return .Continue
+				}
+			}
+			hint := "server-only Astro binding is not available in client <script>" if (ident.name == "Astro" || ident.name == "Fragment") else "frontmatter binding is not accessible in client <script>; pass via define:vars"
+			diag.bag_push(st.e.diags, diag.Diagnostic{
+				span      = ident.span,
+				source_id = st.e.source_id,
+				code      = diag.DIAG_T_CANNOT_FIND_NAME,
+				severity  = .Error,
+				flags     = {.Host_Span_Adjusted},
+				tag       = "cannot_find_name",
+				found     = ident.name,
+				hint      = hint,
+			})
+			return .Continue
+		},
+	}
+
+	js_ast.walk_program(prog, &v, &wctx)
 }
 
 @(private = "file")
@@ -2219,6 +2309,7 @@ _emit_script_body_iife :: proc(
 	e: ^_Emitter,
 	sb: ^astro.Script_Block,
 	plan: ^_Script_Plan,
+	script_idx: int,
 	has_dv_var: bool,
 	dv_id: u32,
 	dv_dir: ^astro.Directive,
@@ -2231,6 +2322,11 @@ _emit_script_body_iife :: proc(
 	defer delete(dv_key_set)
 	if has_dv_var && dv_dir != nil && dv_dir.expr != nil {
 		_extract_define_vars_keys(dv_dir.expr, &dv_keys, &dv_key_set)
+	}
+
+	script_sem: ^js_sem.Semantic
+	if e.sem != nil && script_idx >= 0 && script_idx < len(e.sem.script_sems) {
+		script_sem = e.sem.script_sems[script_idx]
 	}
 
 	// 3. Emit isolated script IIFE (async for ES module scripts to allow top-level await).
@@ -2249,13 +2345,18 @@ _emit_script_body_iife :: proc(
 		_emit_str(e, "void (() => {\n")
 	}
 
-	// 3a. Shadow frontmatter value bindings with an uninitialized `let <name>: never;` so client
-	//     scripts CANNOT access frontmatter locals (triggers `DIAG_T_DEFINITE_ASSIGNMENT` on any
-	//     read of a frontmatter variable in client `<script>`!), unless explicitly passed via
-	//     `define:vars` or redeclared locally inside the script.
-	//     For standard browser/JS globals (e.g. `const document = await getEntry(...)` in frontmatter),
-	//     re-bind from `globalThis` instead of shadowing with `never` or leaking the frontmatter local.
+	// 3a. Isolate client `<script>` from frontmatter value bindings:
+	//     - Emit `let <name>: any = undefined;` inside the ignored preamble so frontmatter types never
+	//       leak into client `<script>` and TS never emits internal `used_before_assigned exp="never"`
+	//       or cascading `never` diagnostics.
+	//     - Report any unresolved client `<script>` reference to a shadowed frontmatter name as a clean
+	//       `E[T3116] cannot_find_name` using `script_sem.scoping` (zero-alloc O(K) fast path when clean).
+	//     - For standard browser/JS globals (e.g. `const document = await getEntry(...)` in frontmatter),
+	//       re-bind from `globalThis` instead of shadowing or leaking the frontmatter local.
 	if len(e.fm_value_names) > 0 {
+		leaked_shadowed: map[string]struct{}
+		defer delete(leaked_shadowed)
+
 		ig := _begin_ignore(e)
 		for name in e.fm_value_names {
 			if _, in_dv := dv_key_set[name]; in_dv {
@@ -2263,6 +2364,11 @@ _emit_script_body_iife :: proc(
 			}
 			if plan != nil {
 				if _, in_local := plan.local_names[name]; in_local {
+					continue
+				}
+			}
+			if script_sem != nil {
+				if _, has_root := js_sem.find_binding_str(&script_sem.scoping, syntax.SCOPE_ID_ROOT, name); has_root {
 					continue
 				}
 			}
@@ -2288,9 +2394,28 @@ _emit_script_body_iife :: proc(
 			}
 			_emit_str(e, "let ")
 			_emit_str(e, name)
-			_emit_str(e, ": never;\n")
+			_emit_str(e, ": any = undefined;\n")
+
+			if script_sem != nil && e.diags != nil {
+				if len(js_sem.scoping_root_unresolved_str(&script_sem.scoping, name)) > 0 {
+					if leaked_shadowed == nil {
+						if m, merr := make(map[string]struct{}, 4, e.scratch_alloc); merr == .None {
+							leaked_shadowed = m
+						} else {
+							e.oom_hit = true
+						}
+					}
+					if leaked_shadowed != nil {
+						leaked_shadowed[name] = {}
+					}
+				}
+			}
 		}
 		_end_ignore(e, ig)
+
+		if len(leaked_shadowed) > 0 && !e.oom_hit {
+			_emit_script_frontmatter_leak_diags(e, sb.program, script_sem, &leaked_shadowed)
+		}
 	}
 
 	// 3b. Re-bind `define:vars` keys with their exact frontmatter types.

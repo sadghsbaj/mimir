@@ -2570,3 +2570,122 @@ test_workspace_uses_astro_heuristic :: proc(t: ^testing.T) {
 	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/src/pages/index.astro", src_only_dir), "---\n---\n<h1>Hi</h1>\n"), nil)
 	testing.expect(t, workspace_uses_astro(src_only_dir, nil, alloc), "src/**/*.astro must return true")
 }
+
+// =============================================================================
+// W2 Fix 4: Client `<script>` Isolation Emits Clean T3116 (Never `T3147`/`never`)
+// =============================================================================
+
+@(test)
+test_e2e_client_script_isolation_emits_cannot_find_name_no_never_leak :: proc(t: ^testing.T) {
+	// 1. Exact Lab 3 Bug 3 repro: `serverSecret` in client `<script>` emits E[T3116] cannot_find_name
+	//    (ZERO E[T3147] used_before_assigned / `exp="never"` leaks), while `define:vars` keeps exact type.
+	repro := `---
+const serverSecret = "top-secret";
+const countFromServer = 42;
+---
+<p>Scope isolation test</p>
+<script>
+	console.warn(serverSecret);
+</script>
+<script define:vars={{ countFromServer }}>
+	const wrongType: string = countFromServer;
+	console.warn(wrongType);
+</script>
+`
+	{
+		files := [1]program.Memory_File{{path = "/iso/Bug3.astro", content = repro}}
+		roots := [1]string{"/iso/Bug3.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors)
+		saw_cannot_find := false
+		saw_count_err := false
+		for d in res.diags.items {
+			testing.expect(t, d.code != diag.DIAG_T_DEFINITE_ASSIGNMENT, fmt.tprintf("must not emit T3147 used_before_assigned: tag=%s exp=%q found=%q", d.tag, d.expected, d.found))
+			testing.expect(t, d.expected != "never", fmt.tprintf("must not leak exp=\"never\": code=%v tag=%s found=%q", d.code, d.tag, d.found))
+			if d.code == diag.DIAG_T_CANNOT_FIND_NAME && d.found == "serverSecret" {
+				saw_cannot_find = true
+				_, orig, ok := astro_original_source(res.prog, d.source_id)
+				testing.expect(t, ok && _diag_slice(orig, d.span) == "serverSecret", "span must point exactly to serverSecret in <script>")
+			}
+			if d.code == diag.DIAG_T_TYPE_NOT_ASSIGNABLE {
+				saw_count_err = true
+			}
+		}
+		testing.expect(t, saw_cannot_find, "must emit E[T3116] cannot_find_name for serverSecret")
+		testing.expect(t, saw_count_err, "define:vars countFromServer type mismatch must still emit E[T3131]")
+	}
+
+	// 2. Write to frontmatter var, property access on frontmatter var, and `Astro` access in `<script>`
+	//    all emit clean E[T3116] without cascading `never` or `cannot_assign_to_const` errors.
+	multi_leak := `---
+const serverSecret = "top-secret";
+---
+<p>{serverSecret}</p>
+<script>
+	serverSecret = "mutated";
+	console.log(serverSecret.length, Astro.url);
+</script>
+`
+	{
+		files := [1]program.Memory_File{{path = "/iso/Multi.astro", content = multi_leak}}
+		roots := [1]string{"/iso/Multi.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors)
+		t3116_secret := 0
+		t3116_astro := 0
+		for d in res.diags.items {
+			testing.expect(t, d.code != diag.DIAG_T_DEFINITE_ASSIGNMENT, "must not emit T3147")
+			testing.expect(t, d.expected != "never", "must not leak never")
+			if d.code == diag.DIAG_T_CANNOT_FIND_NAME && d.found == "serverSecret" {
+				t3116_secret += 1
+			}
+			if d.code == diag.DIAG_T_CANNOT_FIND_NAME && d.found == "Astro" {
+				t3116_astro += 1
+			}
+		}
+		testing.expect_value(t, t3116_secret, 2)
+		testing.expect_value(t, t3116_astro, 1)
+	}
+
+	// 3. Zero false positives when frontmatter name is shadowed locally in `<script>` (param, block const,
+	//    hoisted var, object property name, member access, or runtime `typeof`).
+	no_fp := `---
+const item = "server";
+---
+<p>{item}</p>
+<script>
+	function log(item: string) {
+		console.log(item);
+	}
+	{
+		const item = 123;
+		console.log(item);
+	}
+	const obj = { item: "ok" };
+	console.log(obj.item, typeof item);
+	log("hi");
+</script>
+<script>
+	if (Math.random() > 0.5) {
+		var item = "hoisted";
+	}
+	console.log(item);
+</script>
+`
+	{
+		files := [1]program.Memory_File{{path = "/iso/NoFp.astro", content = no_fp}}
+		roots := [1]string{"/iso/NoFp.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in no-fp script test: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "locally shadowed/property/typeof references must produce 0 errors")
+	}
+}

@@ -484,7 +484,7 @@ _astro_preprocess_file :: proc(
 
 	// 3. Lower Astro AST into pure TypeScript + sorted byte-span map.
 	scratch := ctx.scratch_alloc if ctx.scratch_alloc.procedure != nil else arena.allocator(worker_arena)
-	lres := lower_astro_to_ts(worker_arena, pres.doc, raw_text, path, scratch)
+	lres := lower_astro_to_ts(worker_arena, pres.doc, raw_text, path, scratch, sres.model, diags, source_id)
 	if lres.oom_hit {
 		return program.Preprocess_File_Result{desc = astro_desc, handled = true, failed = true}
 	}
