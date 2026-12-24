@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package program
 
+import "core:encoding/json"
 import "core:mem"
 import "core:os"
 import "core:slice"
@@ -1046,6 +1047,21 @@ _wave_parse_worker :: proc(data: rawptr) {
 		pf.sf = sf_ptr
 		pf.is_declaration_file = source.descriptor_is_dts(desc)
 		if is_json {
+			if synth_text, synth_ok := _synthesize_json_module_dts(text, slot.arena, slot.alloc); synth_ok {
+				synth_desc := source.descriptor_dts(.Module)
+				if synth_sf_val, synth_sf_err := source.from_string(pf.assigned_sid, pf.path, synth_text, synth_desc); synth_sf_err == nil {
+					if synth_sf_ptr, alloc_err := arena.alloc_clone(slot.arena, synth_sf_val); alloc_err == nil && synth_sf_ptr != nil {
+						parse_res := parser.parse(slot.arena, synth_sf_ptr, nil, parser.Parse_Options{
+							recovery_mode = .Sync_Statements,
+						})
+						pf.sf = synth_sf_ptr
+						pf.prog = parse_res.program
+						pf.module_record = parse_res.module_record
+						pf.has_module_record = parse_res.has_module_record
+						pf.is_declaration_file = true
+					}
+				}
+			}
 			continue
 		}
 
@@ -1056,6 +1072,253 @@ _wave_parse_worker :: proc(data: rawptr) {
 		pf.module_record = parse_res.module_record
 		pf.has_module_record = parse_res.has_module_record
 	}
+}
+
+@(private = "file")
+_JSON_TYPE_MAX_DEPTH :: 64
+
+@(private = "file", require_results)
+_is_valid_ts_export_ident :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 || s == "default" || s == "__mimir_json_default" {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == '$') {
+		return false
+	}
+	for i in 1 ..< len(s) {
+		ch := s[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '$') {
+			return false
+		}
+	}
+	switch s {
+	case "break", "case", "catch", "class", "const", "continue", "debugger", "delete",
+	     "do", "else", "enum", "export", "extends", "false", "finally", "for", "function",
+	     "if", "import", "in", "instanceof", "new", "null", "return", "super", "switch",
+	     "this", "throw", "true", "try", "typeof", "var", "void", "while", "with",
+	     "yield", "let", "static", "implements", "interface", "package", "private",
+	     "protected", "public", "await":
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+_write_ts_quoted_key :: proc(b: ^strings.Builder, s: string) {
+	strings.write_byte(b, '"')
+	for i in 0 ..< len(s) {
+		ch := s[i]
+		switch ch {
+		case '"':
+			strings.write_string(b, "\\\"")
+		case '\\':
+			strings.write_string(b, "\\\\")
+		case '\n':
+			strings.write_string(b, "\\n")
+		case '\r':
+			strings.write_string(b, "\\r")
+		case '\t':
+			strings.write_string(b, "\\t")
+		case:
+			strings.write_byte(b, ch)
+		}
+	}
+	strings.write_byte(b, '"')
+}
+
+// Emit widened TypeScript type syntax for a JSON value (matching `tsgo` `getTypeOfJsonValue`).
+@(private = "file")
+_write_json_value_type :: proc(b: ^strings.Builder, v: json.Value, tmp_alloc: mem.Allocator, depth: int) {
+	if depth >= _JSON_TYPE_MAX_DEPTH {
+		strings.write_string(b, "any")
+		return
+	}
+	switch val in v {
+	case nil, json.Null:
+		strings.write_string(b, "null")
+	case json.Integer, json.Float:
+		strings.write_string(b, "number")
+	case json.Boolean:
+		strings.write_string(b, "boolean")
+	case json.String:
+		strings.write_string(b, "string")
+	case json.Array:
+		if len(val) == 0 {
+			strings.write_string(b, "never[]")
+			return
+		}
+		seen_null := false
+		seen_num := false
+		seen_bool := false
+		seen_str := false
+		complex_types, ct_err := make([dynamic]string, 0, 4, tmp_alloc)
+		defer if ct_err == nil {
+			for ct_s in complex_types {
+				delete(ct_s, tmp_alloc)
+			}
+			delete(complex_types)
+		}
+		for elem in val {
+			switch _ in elem {
+			case nil, json.Null:
+				seen_null = true
+			case json.Integer, json.Float:
+				seen_num = true
+			case json.Boolean:
+				seen_bool = true
+			case json.String:
+				seen_str = true
+			case json.Array, json.Object:
+				if ct_err == nil && len(complex_types) < 32 {
+					eb, eb_err := strings.builder_make(0, 64, tmp_alloc)
+					if eb_err == nil {
+						_write_json_value_type(&eb, elem, tmp_alloc, depth + 1)
+						es := strings.to_string(eb)
+						dup := false
+						for prev in complex_types {
+							if prev == es {
+								dup = true
+								break
+							}
+						}
+						if dup {
+							strings.builder_destroy(&eb)
+						} else {
+							_, _ = append(&complex_types, es)
+						}
+					}
+				}
+			}
+		}
+		total_parts := (1 if seen_str else 0) + (1 if seen_num else 0) + (1 if seen_bool else 0) + (1 if seen_null else 0) + len(complex_types)
+		if total_parts == 0 {
+			strings.write_string(b, "never[]")
+			return
+		}
+		need_parens := total_parts > 1
+		if need_parens {
+			strings.write_byte(b, '(')
+		}
+		wrote := false
+		if seen_str {
+			strings.write_string(b, "string")
+			wrote = true
+		}
+		if seen_num {
+			if wrote {
+				strings.write_string(b, " | ")
+			}
+			strings.write_string(b, "number")
+			wrote = true
+		}
+		if seen_bool {
+			if wrote {
+				strings.write_string(b, " | ")
+			}
+			strings.write_string(b, "boolean")
+			wrote = true
+		}
+		if seen_null {
+			if wrote {
+				strings.write_string(b, " | ")
+			}
+			strings.write_string(b, "null")
+			wrote = true
+		}
+		for cs in complex_types {
+			if wrote {
+				strings.write_string(b, " | ")
+			}
+			strings.write_string(b, cs)
+			wrote = true
+		}
+		if need_parens {
+			strings.write_byte(b, ')')
+		}
+		strings.write_string(b, "[]")
+	case json.Object:
+		if len(val) == 0 {
+			strings.write_string(b, "{}")
+			return
+		}
+		keys, k_err := make([]string, len(val), tmp_alloc)
+		if k_err != nil {
+			strings.write_string(b, "{}")
+			return
+		}
+		defer delete(keys, tmp_alloc)
+		ki := 0
+		for k in val {
+			keys[ki] = k
+			ki += 1
+		}
+		slice.sort(keys)
+		strings.write_string(b, "{ ")
+		for k, idx in keys {
+			if idx > 0 {
+				strings.write_string(b, "; ")
+			}
+			_write_ts_quoted_key(b, k)
+			strings.write_string(b, ": ")
+			_write_json_value_type(b, val[k], tmp_alloc, depth + 1)
+		}
+		strings.write_string(b, " }")
+	}
+}
+
+// Synthesize a structural `.d.ts` module declaration for a `.json` file (`resolveJsonModule`).
+@(private = "file", require_results)
+_synthesize_json_module_dts :: proc(
+	raw_json: string,
+	out_arena: ^arena.Arena,
+	tmp_alloc: mem.Allocator,
+) -> (string, bool) {
+	val, jerr := json.parse_string(raw_json, .JSON, false, tmp_alloc)
+	if jerr != nil {
+		return "", false
+	}
+	defer json.destroy_value(val, tmp_alloc)
+
+	b, b_err := strings.builder_make(0, 256, tmp_alloc)
+	if b_err != nil {
+		return "", false
+	}
+	defer strings.builder_destroy(&b)
+
+	strings.write_string(&b, "declare const __mimir_json_default: ")
+	_write_json_value_type(&b, val, tmp_alloc, 0)
+	strings.write_string(&b, ";\nexport default __mimir_json_default;\n")
+
+	if obj, is_obj := val.(json.Object); is_obj && len(obj) > 0 {
+		keys, k_err := make([]string, len(obj), tmp_alloc)
+		if k_err == nil {
+			defer delete(keys, tmp_alloc)
+			ki := 0
+			for k in obj {
+				keys[ki] = k
+				ki += 1
+			}
+			slice.sort(keys)
+			for k in keys {
+				if !_is_valid_ts_export_ident(k) {
+					continue
+				}
+				strings.write_string(&b, "export declare const ")
+				strings.write_string(&b, k)
+				strings.write_string(&b, ": ")
+				_write_json_value_type(&b, obj[k], tmp_alloc, 1)
+				strings.write_string(&b, ";\n")
+			}
+		}
+	}
+
+	s := strings.to_string(b)
+	cloned, a_err := arena.alloc_string(out_arena, s)
+	if a_err != nil {
+		return "", false
+	}
+	return cloned, true
 }
 
 @(private = "file")
@@ -1584,8 +1847,23 @@ _load_files_internal :: proc(
 					_snapshot_cache_record_file(&snap_cache, cur_path)
 				}
 
-				// JSON modules are tracked in the file table without JS/TS parsing.
+				// JSON modules are synthesized into structural `.d.ts` declarations matching TS `getTypeOfJsonValue`.
 				if is_json {
+					if synth_text, synth_ok := _synthesize_json_module_dts(text, &p.arena, allocator); synth_ok {
+						synth_desc := source.descriptor_dts(.Module)
+						if synth_sf_val, synth_sf_err := source.from_string(sid, cur_path, synth_text, synth_desc); synth_sf_err == nil {
+							if synth_sf_ptr, alloc_err := arena.alloc_clone(&p.arena, synth_sf_val); alloc_err == nil && synth_sf_ptr != nil {
+								parse_res := parser.parse(&p.arena, synth_sf_ptr, nil, parser.Parse_Options{
+									recovery_mode = .Sync_Statements,
+								})
+								pending_files[idx].sf = synth_sf_ptr
+								pending_files[idx].prog = parse_res.program
+								pending_files[idx].module_record = parse_res.module_record
+								pending_files[idx].has_module_record = parse_res.has_module_record
+								pending_files[idx].is_declaration_file = true
+							}
+						}
+					}
 					continue
 				}
 

@@ -1294,7 +1294,36 @@ _type_from_type_reference :: proc(
 			delete(tparams, c.heap_alloc)
 		}
 
-		if c.resolving_type_alias_depth > 0 && ref.type_arguments != nil && _type_args_ref_resolving_alias(c, file_id, ref.type_arguments) {
+		need_defer_ref := false
+		if c.resolving_type_alias_depth > 0 {
+			if ref.type_arguments != nil && _type_args_ref_resolving_alias(c, file_id, ref.type_arguments) {
+				need_defer_ref = true
+			} else {
+				provided_n := len(ref.type_arguments.params) if ref.type_arguments != nil else 0
+				if provided_n < len(tparams) {
+					for i in provided_n ..< len(tparams) {
+						tp_d := ct.store_type_param(&c.store, tparams[i])
+						if tp_d != nil && tp_d.has_default {
+							if tp_d.default_type == ct.TYPE_NONE {
+								need_defer_ref = true
+								break
+							}
+							if _has_real_decl(tp_d.decl) {
+								if df := binder.get_file(c.pb, tp_d.decl.file); df != nil && int(tp_d.decl.node) < len(df.nodes) {
+									if tp_ast, ok := df.nodes[tp_d.decl.node].(^ast.Ts_Type_Parameter); ok && tp_ast != nil && tp_ast.default_type != nil {
+										if _type_node_refs_resolving_alias(c, tp_d.decl.file, tp_ast.default_type) {
+											need_defer_ref = true
+											break
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if need_defer_ref {
 			ref_id, r_err := ct.make_deferred_type_reference(&c.store, base_type, len(tparams))
 			if r_err != nil {
 				return ct.TYPE_ERROR
@@ -1344,7 +1373,7 @@ _resolve_and_check_type_args_buf :: proc(
 	min_required := 0
 	for tp_id in tparams {
 		tp := ct.store_type_param(&c.store, tp_id)
-		if tp == nil || tp.default_type == ct.TYPE_NONE {
+		if tp == nil || (tp.default_type == ct.TYPE_NONE && !tp.has_default) {
 			min_required += 1
 		}
 	}
@@ -1402,8 +1431,10 @@ _resolve_and_check_type_args_buf :: proc(
 	}
 	// Fill defaulted type arguments (instantiating previous type params in defaults!).
 	for i in provided ..< len(tparams) {
-		tp := ct.store_type_param(&c.store, tparams[i])
-		def_t := tp.default_type if tp != nil else ct.TYPE_ANY
+		def_t := get_type_param_default(c, tparams[i])
+		if def_t == ct.TYPE_NONE {
+			def_t = ct.TYPE_ANY
+		}
 		if i > 0 && def_t != ct.TYPE_NONE {
 			mapper, _ := ct.make_array_mapper(&c.store, tparams[:i], args[:i])
 			def_t = instantiate_type(c, def_t, mapper)
@@ -2540,6 +2571,18 @@ _type_from_type_operator :: proc(
 		name := str.ATOM_NONE
 		if sym := binder.get_symbol(c.pb, sym_id); sym != nil {
 			name = sym.name
+			if sym.parent != binder.SYMBOL_ID_NONE {
+				if parent_sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym.parent)); parent_sym != nil &&
+					atom_str(c, parent_sym.name) == "SymbolConstructor" {
+					prop_s := atom_str(c, sym.name)
+					if len(prop_s) > 0 && len(prop_s) < 56 {
+						qbuf: [64]u8 = ---
+						copy(qbuf[:7], "Symbol.")
+						copy(qbuf[7:7 + len(prop_s)], prop_s)
+						name = intern_str(c, string(qbuf[:7 + len(prop_s)]))
+					}
+				}
+			}
 		}
 		us, _ := ct.make_unique_symbol(&c.store, name, sym_id)
 		_cache_node_type(c, file_id, n.id, us)
@@ -3489,11 +3532,54 @@ _get_or_make_type_param_shell :: proc(
 		name = intern_str(c, tp.name.name)
 	}
 	_register_symbol_display_name(c, sym_id)
-	id, _ := ct.make_type_param(&c.store, sym_id, name, ct.TYPE_NONE, ct.TYPE_NONE, false, .Const in tp.flags)
+	tp_decl_ref := binder.Node_Ref{file = file_id, node = tp.id}
+	id, _ := ct.make_type_param(&c.store, sym_id, name, ct.TYPE_NONE, ct.TYPE_NONE, false, .Const in tp.flags, tp_decl_ref, tp.default_type != nil)
 	if sym_id != binder.SYMBOL_ID_NONE && int(sym_id) < len(c.declared_types) {
 		c.declared_types[sym_id] = id
 	}
 	return id, true
+}
+
+@(require_results)
+get_type_param_default :: proc(c: ^Checker, tp_id: ct.Type_Id) -> ct.Type_Id {
+	tp := ct.store_type_param(&c.store, tp_id)
+	if tp == nil {
+		return ct.TYPE_NONE
+	}
+	if tp.default_type != ct.TYPE_NONE {
+		return tp.default_type
+	}
+	if tp.has_default && _has_real_decl(tp.decl) {
+		decl_ref := tp.decl
+		if f := binder.get_file(c.pb, decl_ref.file); f != nil && int(decl_ref.node) < len(f.nodes) {
+			if tp_ast, ok := f.nodes[decl_ref.node].(^ast.Ts_Type_Parameter); ok && tp_ast != nil && tp_ast.default_type != nil {
+				// Guard against self-recursion while resolving the default.
+				tp.default_type = ct.TYPE_ANY
+				def := get_type_from_type_node(c, decl_ref.file, tp_ast.default_type)
+				if d := ct.store_type_param(&c.store, tp_id); d != nil {
+					d.default_type = def
+				}
+				return def
+			}
+		}
+	}
+	if tp.target != ct.TYPE_NONE && tp.mapper != ct.MAPPER_ID_NONE {
+		target := tp.target
+		mapper := tp.mapper
+		tp.default_type = ct.TYPE_ANY
+		target_def := get_type_param_default(c, target)
+		if target_def != ct.TYPE_NONE {
+			inst := instantiate_type(c, target_def, mapper)
+			if d := ct.store_type_param(&c.store, tp_id); d != nil {
+				d.default_type = inst
+			}
+			return inst
+		}
+		if d := ct.store_type_param(&c.store, tp_id); d != nil {
+			d.default_type = ct.TYPE_NONE
+		}
+	}
+	return ct.TYPE_NONE
 }
 
 @(private = "file")
@@ -7831,6 +7917,26 @@ _node_symbol :: #force_inline proc "contextless" (
 // Deferred Recursive Type Alias Resolution
 // =============================================================================
 
+@(private = "package", require_results)
+_tp_decl_refs_resolving_alias :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	tp_decl: ^ast.Ts_Type_Parameter_Declaration,
+) -> bool {
+	if tp_decl == nil {
+		return false
+	}
+	for &tp in tp_decl.params {
+		if tp.constraint != nil && _type_node_refs_resolving_alias(c, file_id, tp.constraint) {
+			return true
+		}
+		if tp.default_type != nil && _type_node_refs_resolving_alias(c, file_id, tp.default_type) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "file", require_results)
 _type_args_ref_resolving_alias :: proc(
 	c: ^Checker,
@@ -8224,6 +8330,16 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 					}
 				}
 
+			case .Object_Type_Param_Bounds:
+				if f := binder.get_file(c.pb, entry.file_id); f != nil && int(entry.node) < len(f.nodes) {
+					if tp_decl, ok := f.nodes[entry.node].(^ast.Ts_Type_Parameter_Declaration); ok && tp_decl != nil {
+						c.members_resolving_depth += 1
+						tparams := _resolve_type_param_list(c, entry.file_id, tp_decl)
+						delete(tparams, c.heap_alloc)
+						c.members_resolving_depth -= 1
+					}
+				}
+
 			case .Type_Ref_Args:
 				if f := binder.get_file(c.pb, entry.file_id); f != nil && int(entry.node) < len(f.nodes) {
 					if ref, ok := f.nodes[entry.node].(^ast.Ts_Type_Reference); ok && ref != nil {
@@ -8358,6 +8474,55 @@ _validate_indexed_access_type :: proc(
 		emit_diag(c, file_id, idx_span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
 		return
 	}
+	if okind == .Type_Parameter || okind == .Substitution {
+		// TS2536: In `T[K]` where `T` is a type parameter (or narrowed substitution),
+		// `K` must be assignable to `keyof T` unless `T`'s base constraint is `any`/`error`/`never`
+		// or `T`'s constraint object is currently mid-member-resolution (`interface T3<T extends T3<T>> { x: T["x"] }`,
+		// `class C { fn: () => this["fn"] }`).
+		base_con := get_base_constraint_type(c, obj_t)
+		if base_con == ct.TYPE_ANY || base_con == ct.TYPE_ERROR || base_con == ct.TYPE_NEVER {
+			return
+		}
+		if base_con != ct.TYPE_NONE && ct.store_kind(&c.store, base_con) == .Object {
+			bh := ct.store_header(&c.store, base_con)
+			if bh != nil && (.Members_Resolving in bh.object_flags) {
+				return
+			}
+			if bobj := ct.store_object(&c.store, base_con); bobj != nil && bobj.target != ct.TYPE_NONE {
+				if th := ct.store_header(&c.store, bobj.target); th != nil && (.Members_Resolving in th.object_flags) {
+					return
+				}
+			}
+		}
+		key_t := get_index_type_of(c, obj_t)
+		if key_t == ct.TYPE_NONE || key_t == ct.TYPE_ERROR || key_t == ct.TYPE_ANY {
+			return
+		}
+		if is_type_assignable_to(c, idx_t, key_t) {
+			return
+		}
+		// Contravariance of `keyof`: `T <: base_con` implies `keyof base_con <: keyof T`.
+		if base_con != ct.TYPE_NONE && base_con != ct.TYPE_UNKNOWN && base_con != obj_t {
+			base_keys := eval_keyof_type(c, base_con)
+			if base_keys != ct.TYPE_NONE && base_keys != ct.TYPE_ERROR && base_keys != ct.TYPE_NEVER &&
+				is_type_assignable_to(c, idx_t, base_keys) {
+				return
+			}
+		}
+		// Key-remapped homomorphic mapped types (`keyof { [P in keyof T as Filter ? P : never]: V } <: keyof T`).
+		if _is_remapped_key_subset(c, idx_t, key_t, 0) {
+			return
+		}
+		// Active conditional-branch narrowing on non-type-param check types (e.g.
+		// `` `${SC}.${T}` extends TB ? DB[`${SC}.${T}`] : never `` or
+		// `MethodNameAll extends keyof S ? S[MethodNameAll] : S`).
+		if c.cond_flow_active_len > 0 && !c.cond_flow_contravariant &&
+			_cond_flow_narrows_index_to_keyof(c, idx_t, key_t) {
+			return
+		}
+		emit_diag(c, file_id, idx_span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
+		return
+	}
 	if okind == .Object {
 		// Validate generic index `T3[K]` against materialized mapped-type objects (`mappedTypeErrors2.ts`).
 		oh := ct.store_header(&c.store, obj_t)
@@ -8383,6 +8548,155 @@ _validate_indexed_access_type :: proc(
 		}
 		emit_diag(c, file_id, idx_span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
 	}
+}
+
+// Check if `name_type` of a key-remapped mapped type (`[P in C as N]`) only produces
+// `never` or types assignable to `P` (a key filter like `Cond ? P : never`).
+@(private = "file", require_results)
+_mapped_name_type_is_subset_of_param :: proc(
+	c: ^Checker,
+	name_t: ct.Type_Id,
+	param_t: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if depth >= 6 || name_t == ct.TYPE_NONE || name_t == ct.TYPE_NEVER {
+		return true
+	}
+	if name_t == param_t {
+		return true
+	}
+	#partial switch ct.store_kind(&c.store, name_t) {
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, name_t); sub != nil {
+			return _mapped_name_type_is_subset_of_param(c, sub.base_type, param_t, depth + 1)
+		}
+	case .Conditional:
+		t_br := get_conditional_true_type(c, name_t)
+		f_br := get_conditional_false_type(c, name_t)
+		return _mapped_name_type_is_subset_of_param(c, t_br, param_t, depth + 1) &&
+			_mapped_name_type_is_subset_of_param(c, f_br, param_t, depth + 1)
+	case .Union:
+		if u := ct.store_union(&c.store, name_t); u != nil && len(u.types) > 0 {
+			for m in u.types {
+				if !_mapped_name_type_is_subset_of_param(c, m, param_t, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// Check if `idx_t` is derived from a key-filtered mapped type over `key_t` (e.g.
+// `K in keyof OmitSymbolKeys<T>` or `keyof { [P in keyof T as Cond ? P : never]: V }`).
+@(private = "file", require_results)
+_is_remapped_key_subset :: proc(
+	c: ^Checker,
+	idx_t: ct.Type_Id,
+	key_t: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if depth >= 4 || idx_t == ct.TYPE_NONE || idx_t == ct.TYPE_ERROR {
+		return false
+	}
+	if is_type_assignable_to(c, idx_t, key_t) {
+		return true
+	}
+	#partial switch ct.store_kind(&c.store, idx_t) {
+	case .Type_Parameter:
+		if con := get_type_param_constraint(c, idx_t); con != ct.TYPE_NONE && con != idx_t {
+			return _is_remapped_key_subset(c, con, key_t, depth + 1)
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, idx_t); sub != nil {
+			if sub.constraint != ct.TYPE_NONE && sub.constraint != idx_t &&
+				_is_remapped_key_subset(c, sub.constraint, key_t, depth + 1) {
+				return true
+			}
+			return _is_remapped_key_subset(c, sub.base_type, key_t, depth + 1)
+		}
+	case .Index:
+		if it := ct.store_index_type(&c.store, idx_t); it != nil && ct.store_kind(&c.store, it.target) == .Mapped {
+			if md := ct.store_mapped(&c.store, it.target); md != nil && md.name_type != ct.TYPE_NONE {
+				con := md.constraint_type
+				name_t := md.name_type
+				param_t := md.type_param
+				if md.mapper != ct.MAPPER_ID_NONE {
+					name_t = instantiate_type(c, name_t, md.mapper)
+				}
+				if _mapped_name_type_is_subset_of_param(c, name_t, param_t, 0) {
+					return _is_remapped_key_subset(c, con, key_t, depth + 1)
+				}
+			}
+		}
+	case .Union:
+		if u := ct.store_union(&c.store, idx_t); u != nil && len(u.types) > 0 {
+			for m in u.types {
+				if !_is_remapped_key_subset(c, m, key_t, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// Check if an active conditional true-branch condition (`Check extends Extends`) narrows `idx_t`
+// to a type assignable to `key_t` (handles non-type-parameter `Check` such as template literals
+// or string literals like `` `${SC}.${T}` extends TB `` or `MethodNameAll extends keyof S`).
+@(private = "file", require_results)
+_cond_flow_narrows_index_to_keyof :: proc(
+	c: ^Checker,
+	idx_t: ct.Type_Id,
+	key_t: ct.Type_Id,
+) -> bool {
+	limit := min(c.cond_flow_active_len, len(c.cond_flow_substs))
+	base_idx := _get_actual_type_variable(c, idx_t)
+	for i in 0 ..< limit {
+		entry := &c.cond_flow_substs[i]
+		if !entry.check_done {
+			saved_active := c.cond_flow_active_len
+			saved_contra := c.cond_flow_contravariant
+			saved_diags := c.diags
+			c.cond_flow_active_len = i
+			c.cond_flow_contravariant = false
+			c.diags = nil
+			chk_t := get_type_from_type_node(c, entry.file_id, entry.check_node)
+			c.diags = saved_diags
+			c.cond_flow_active_len = saved_active
+			c.cond_flow_contravariant = saved_contra
+			entry = &c.cond_flow_substs[i]
+			entry.check_type = _get_actual_type_variable(c, chk_t)
+			entry.check_done = true
+		}
+		if entry.check_type != base_idx && entry.check_type != idx_t &&
+			!is_type_identical_to(c, base_idx, entry.check_type) {
+			continue
+		}
+		if !entry.extends_done {
+			saved_active := c.cond_flow_active_len
+			saved_contra := c.cond_flow_contravariant
+			saved_diags := c.diags
+			c.cond_flow_active_len = i
+			c.cond_flow_contravariant = false
+			c.diags = nil
+			ext_t := get_type_from_type_node(c, entry.file_id, entry.extends_node)
+			c.diags = saved_diags
+			c.cond_flow_active_len = saved_active
+			c.cond_flow_contravariant = saved_contra
+			entry = &c.cond_flow_substs[i]
+			entry.extends_type = ext_t
+			entry.extends_done = true
+		}
+		ext_t := entry.extends_type
+		if ext_t != ct.TYPE_NONE && ext_t != ct.TYPE_ERROR && ext_t != ct.TYPE_ANY &&
+			is_type_assignable_to(c, ext_t, key_t) {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -10593,7 +10907,7 @@ _check_branch_type_arg_constraints :: proc(
 	min_required := 0
 	for tp_id in tparams {
 		tp := ct.store_type_param(&c.store, tp_id)
-		if tp == nil || tp.default_type == ct.TYPE_NONE {
+		if tp == nil || (tp.default_type == ct.TYPE_NONE && !tp.has_default) {
 			min_required += 1
 		}
 	}

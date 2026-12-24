@@ -393,7 +393,7 @@ _emit_assign_mismatch :: proc(
 	diag_code: diag.Diag_Code = diag.DIAG_T_TYPE_NOT_ASSIGNABLE,
 ) {
 	if m.has_mismatch && m.excess_prop {
-		prop_str := atom_str(c, m.prop_name)
+		prop_str := prop_display_name(c, m.prop_name)
 		emit_diag(
 			c,
 			file_id,
@@ -1084,15 +1084,29 @@ _relate_types :: proc(
 				return .True
 			}
 		}
-		// Check excess properties across the whole target union if source is a fresh literal.
+		// Check excess properties across the discriminant-matched subset of the target union
+		// (matching `tsgo` `relater.go` `hasExcessProperties` + `findMatchingDiscriminantType`).
 		if check_excess && kind == .Assignable && (.Fresh_Literal in ct.store_object_flags(&c.store, source)) &&
 			ct.store_kind(&c.store, source) == .Object {
-			if excess_prop, has_excess := _find_excess_property_in_union(c, source, u_types); has_excess {
+			disc_stack: [16]ct.Type_Id = ---
+			excess_targets, disc_heap := _filter_union_by_discriminant_props(c, source, u_types, disc_stack[:])
+			defer if disc_heap {
+				delete(excess_targets, c.heap_alloc)
+			}
+			if excess_prop, has_excess := _find_excess_property_in_union(c, source, excess_targets); has_excess {
 				if c.relater.report_errors {
+					err_target := target
+					if len(excess_targets) == 1 {
+						err_target = excess_targets[0]
+					} else if len(excess_targets) > 1 && len(excess_targets) < len(u_types) {
+						if narrowed_u, u_err := ct.make_union(&c.store, excess_targets); u_err == nil {
+							err_target = narrowed_u
+						}
+					}
 					c.relater.mismatch = Mismatch_Info{
 						has_mismatch = true,
 						source       = source,
-						target       = target,
+						target       = err_target,
 						prop_name    = excess_prop,
 						excess_prop  = true,
 					}
@@ -5646,6 +5660,109 @@ _target_member_has_prop :: proc(
 	return false
 }
 
+// Return true iff `t` is a unit literal type (string/number/bigint/boolean/enum/null/undefined/unique-symbol)
+// or a union composed exclusively of unit literal types — eligible to act as a discriminant property type.
+@(private = "file", require_results)
+_is_excess_discriminant_type :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if t == ct.TYPE_NONE || t == ct.TYPE_ERROR || t == ct.TYPE_ANY || t == ct.TYPE_NEVER {
+		return false
+	}
+	f := ct.store_flags(&c.store, t)
+	if (f & (ct.TYPE_FLAGS_UNIT | ct.TYPE_FLAGS_NULLABLE | ct.Type_Flags{.Unique_ES_Symbol})) != {} {
+		return true
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		if u := ct.store_union(&c.store, t); u != nil && len(u.types) > 0 {
+			for m in u.types {
+				mf := ct.store_flags(&c.store, m)
+				if (mf & (ct.TYPE_FLAGS_UNIT | ct.TYPE_FLAGS_NULLABLE | ct.Type_Flags{.Unique_ES_Symbol})) == {} {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// Narrow `target_members` to the constituents whose discriminant property values match
+// unit-typed properties on the fresh object literal `source` (matching `tsgo` `hasExcessProperties`).
+// Non-discriminated unions (e.g. `{ a: number } | { b: string }`) are returned unchanged.
+@(private = "file", require_results)
+_filter_union_by_discriminant_props :: proc(
+	c: ^Checker,
+	source: ct.Type_Id,
+	target_members: []ct.Type_Id,
+	stack_buf: []ct.Type_Id,
+) -> (filtered: []ct.Type_Id, on_heap: bool) {
+	if len(target_members) < 2 {
+		return target_members, false
+	}
+	ensure_object_members_resolved(c, source)
+	sobj := ct.store_object(&c.store, source)
+	if sobj == nil || len(ct.object_props(&c.store, sobj)) == 0 {
+		return target_members, false
+	}
+
+	cands, cands_heap := _stack_or_heap_copy(target_members, stack_buf, c.heap_alloc)
+	cur_len := len(cands)
+	if cur_len < 2 {
+		return cands, cands_heap
+	}
+
+	s_prop_count := len(ct.object_props(&c.store, ct.store_object(&c.store, source)))
+	for i in 0 ..< s_prop_count {
+		if cur_len <= 1 {
+			break
+		}
+		p := ct.object_props(&c.store, ct.store_object(&c.store, source))[i]
+		s_pt := ct.get_regular_type(&c.store, p.type_id)
+		if !_is_excess_discriminant_type(c, s_pt) {
+			continue
+		}
+
+		// Check whether `p.name` discriminates the current candidate set:
+		// at least one candidate must have `p.name` with a unit/unit-union type matching `s_pt`,
+		// AND at least one candidate must have a conflicting unit/unit-union type (or fail to match).
+		has_unit_disc := false
+		match_count := 0
+		for j in 0 ..< cur_len {
+			tm := cands[j]
+			if tp, ok := get_property_of_type(c, tm, p.name); ok {
+				t_pt := tp.type_id
+				if (.Optional in tp.flags) && c.opts.strict_null_checks {
+					t_pt, _ = ct.make_union2(&c.store, t_pt, ct.TYPE_UNDEFINED)
+				}
+				if _is_excess_discriminant_type(c, t_pt) {
+					has_unit_disc = true
+				}
+				if is_type_assignable_to(c, s_pt, t_pt) {
+					match_count += 1
+				}
+			}
+		}
+		if has_unit_disc && match_count > 0 && match_count < cur_len {
+			w := 0
+			for j in 0 ..< cur_len {
+				tm := cands[j]
+				if tp, ok := get_property_of_type(c, tm, p.name); ok {
+					t_pt := tp.type_id
+					if (.Optional in tp.flags) && c.opts.strict_null_checks {
+						t_pt, _ = ct.make_union2(&c.store, t_pt, ct.TYPE_UNDEFINED)
+					}
+					if is_type_assignable_to(c, s_pt, t_pt) {
+						cands[w] = tm
+						w += 1
+					}
+				}
+			}
+			cur_len = w
+		}
+	}
+
+	return cands[:cur_len], cands_heap
+}
+
 @(private = "file", require_results)
 _find_excess_property_in_union :: proc(
 	c: ^Checker,
@@ -8229,24 +8346,24 @@ _fmt_mismatch_path :: proc(c: ^Checker, m: ^Mismatch_Info) -> string {
 		if m.prop_name == str.ATOM_NONE {
 			return ""
 		}
-		return atom_str(c, m.prop_name)
+		return prop_display_name(c, m.prop_name)
 	}
 	if m.prop_path_len == 1 {
-		return atom_str(c, m.prop_path[0])
+		return prop_display_name(c, m.prop_path[0])
 	}
 	total_len := int(m.prop_path_len) - 1
 	for i in 0 ..< int(m.prop_path_len) {
-		total_len += len(atom_str(c, m.prop_path[i]))
+		total_len += len(prop_display_name(c, m.prop_path[i]))
 	}
 	b, err := strings.builder_make(0, total_len, arena.allocator(&c.arena))
 	if err != nil {
-		return atom_str(c, m.prop_name)
+		return prop_display_name(c, m.prop_name)
 	}
 	for i in 0 ..< int(m.prop_path_len) {
 		if i > 0 {
 			strings.write_byte(&b, '.')
 		}
-		strings.write_string(&b, atom_str(c, m.prop_path[i]))
+		strings.write_string(&b, prop_display_name(c, m.prop_path[i]))
 	}
 	return strings.to_string(b)
 }

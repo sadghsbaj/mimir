@@ -2270,16 +2270,20 @@ make_type_param :: proc(
 	default_type: Type_Id = TYPE_NONE,
 	is_this_type: bool = false,
 	is_const: bool = false,
+	decl: binder.Node_Ref = binder.NODE_REF_NONE,
+	has_default: bool = false,
 ) -> (Type_Id, mem.Allocator_Error) {
 	payload_idx := u32(paged_pool_len(&s.type_params))
 	id := Type_Id(paged_pool_len(&s.headers))
 	_, err := paged_pool_append(&s.type_params, Type_Param_Data{
 		name         = name,
 		symbol       = symbol,
+		decl         = decl,
 		constraint   = constraint,
 		default_type = default_type,
 		is_this_type = is_this_type,
 		is_const     = is_const,
+		has_default  = has_default || default_type != TYPE_NONE,
 	})
 	if err != nil {
 		return TYPE_NONE, err

@@ -1444,6 +1444,10 @@ infer_call_type_arguments :: proc(
 					// Bypass memo pre-pass so Pass 0 contextual return type flows into 0-param
 					// callbacks like `const f: () => "a" | "b" = identity(() => "a")` without widening!
 					can_memo = false
+				} else if has_concrete_return_ctx && _expr_is_unparameterized_call_or_new(a) {
+					// Bypass memo pre-pass so Pass 0 contextual return type flows into nested
+					// unparameterized generic calls like `andFilter<Row>(notFilter(fieldFilter("id", "u1")))`!
+					can_memo = false
 				} else if has_concrete_return_ctx && (_expr_is_compound_literal(a) || _expr_is_call_with_contextual_arg(a)) {
 					if _expr_is_empty_compound_literal(a) {
 						// Always bypass memo for empty `[]` / `{}` under a concrete return context
@@ -1724,7 +1728,7 @@ infer_call_type_arguments :: proc(
 					// or `const out: Item[] = xs.reduce((acc, x) => ..., [])`)
 					// into non-context-sensitive function or literal/empty-container arguments!
 					if has_concrete_return_ctx {
-						want_p0 := _expr_is_fn_like(a) || _expr_is_empty_compound_literal(a)
+						want_p0 := _expr_is_fn_like(a) || _expr_is_empty_compound_literal(a) || _expr_is_unparameterized_call_or_new(a)
 						if !want_p0 && (_expr_is_compound_literal(a) || _expr_is_call_with_contextual_arg(a)) {
 							if !return_ctx_checked {
 								return_ctx_checked = true
@@ -6511,6 +6515,27 @@ _expr_is_fn_like :: proc "contextless" (expr: ast.Expr) -> bool {
 	#partial switch _ in inner {
 	case ^ast.Arrow_Function_Expr, ^ast.Function_Node:
 		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_is_unparameterized_call_or_new :: proc "contextless" (expr: ast.Expr, depth: int = 0) -> bool {
+	if expr == nil || depth >= 4 {
+		return false
+	}
+	inner := ast.expr_without_parens(expr)
+	#partial switch e in inner {
+	case ^ast.Call_Expr:
+		return e != nil && (e.type_arguments == nil || len(e.type_arguments.params) == 0)
+	case ^ast.New_Expr:
+		return e != nil && (e.type_arguments == nil || len(e.type_arguments.params) == 0)
+	case ^ast.Await_Expr:
+		return e != nil && _expr_is_unparameterized_call_or_new(e.argument, depth + 1)
+	case ^ast.Conditional_Expr:
+		return e != nil && (_expr_is_unparameterized_call_or_new(e.consequent, depth + 1) || _expr_is_unparameterized_call_or_new(e.alternate, depth + 1))
+	case ^ast.Logical_Expr:
+		return e != nil && (_expr_is_unparameterized_call_or_new(e.left, depth + 1) || _expr_is_unparameterized_call_or_new(e.right, depth + 1))
 	}
 	return false
 }

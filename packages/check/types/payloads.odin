@@ -219,12 +219,14 @@ Intersection_Data :: struct {
 Type_Param_Data :: struct {
 	name:         str.Atom,
 	symbol:       binder.Symbol_Id,
+	decl:         binder.Node_Ref,
 	constraint:   Type_Id,
 	default_type: Type_Id,
 	target:       Type_Id,
 	mapper:       Mapper_Id,
 	is_this_type: bool,
 	is_const:     bool,
+	has_default:  bool,
 }
 
 Index_Type_Data :: struct {

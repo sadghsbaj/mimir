@@ -340,7 +340,7 @@ _check_switch_case_excess_props :: proc(
 	}
 	for cp in ct.object_props(&c.store, cobj) {
 		if _, found := get_property_of_type(c, disc_t, cp.name); !found {
-			emit_diag(c, file_id, span, diag.DIAG_T_EXCESS_PROPERTY, "excess_property", type_string(c, disc_t), atom_str(c, cp.name))
+			emit_diag(c, file_id, span, diag.DIAG_T_EXCESS_PROPERTY, "excess_property", type_string(c, disc_t), prop_display_name(c, cp.name))
 			return
 		}
 	}
@@ -556,7 +556,7 @@ _check_variable_declaration :: proc(
 					_cache_node_type(c, file_id, ast.expr_id(decl.init), var_t)
 				} else {
 					init_t := check_expr(c, file_id, decl.init, ann_t)
-					var_t = ct.get_regular_type(&c.store, init_t) if is_const else widen_fresh_type(c, init_t)
+					var_t = _strip_fresh_objects_only(c, init_t) if is_const else widen_fresh_type(c, init_t)
 				}
 			} else {
 				ctx_t := ann_t
@@ -608,7 +608,7 @@ _check_variable_declaration :: proc(
 					if _maybe_refine_never_fn_init(c, file_id, decl.init, init_t) {
 						var_t = init_t
 					} else {
-						var_t = ct.get_regular_type(&c.store, init_t)
+						var_t = _strip_fresh_objects_only(c, init_t)
 					}
 					if len(expando_props) > 0 {
 						var_t = _combine_callable_with_expando_props(c, var_t, expando_props[:])
@@ -695,7 +695,7 @@ _bind_pattern_types :: proc(
 		if p == nil {
 			return
 		}
-		t := ct.get_regular_type(&c.store, src_type) if is_const else widen_fresh_type(c, src_type)
+		t := _strip_fresh_objects_only(c, src_type) if is_const else widen_fresh_type(c, src_type)
 		if sym_id := _node_symbol(c, file_id, p.id); sym_id != binder.SYMBOL_ID_NONE {
 			canon_sym := binder.get_canonical_symbol(c.pb, sym_id)
 			t = _record_and_check_var_redecl(c, file_id, is_var_decl, canon_sym, p.id, p.span, t, true)
@@ -706,21 +706,22 @@ _bind_pattern_types :: proc(
 		if p == nil {
 			return
 		}
-		nn_src, _ := ct.get_non_nullable_type(&c.store, src_type)
-		ctx_def := nn_src if (src_type != ct.TYPE_UNDEFINED && src_type != ct.TYPE_NONE && nn_src != ct.TYPE_NEVER) else ct.TYPE_NONE
+		// Destructuring defaults trigger ONLY on `undefined`, NEVER on `null` (matching JS/TS).
+		nu_src := _strip_undefined_for_default(c, src_type)
+		ctx_def := nu_src if (src_type != ct.TYPE_UNDEFINED && src_type != ct.TYPE_NONE && nu_src != ct.TYPE_NEVER) else ct.TYPE_NONE
 		def_t := check_expr(c, file_id, p.right, ctx_def)
 		if report_errors && has_type_ann && src_type != ct.TYPE_UNDEFINED && src_type != ct.TYPE_NONE &&
-			src_type != ct.TYPE_ANY && src_type != ct.TYPE_ERROR && nn_src != ct.TYPE_NEVER {
-			_ = check_type_assignable_to(c, def_t, nn_src, file_id, ast.expr_span(p.right))
+			src_type != ct.TYPE_ANY && src_type != ct.TYPE_ERROR && nu_src != ct.TYPE_NEVER {
+			_ = check_type_assignable_to(c, def_t, nu_src, file_id, ast.expr_span(p.right))
 		}
 		eff_t := def_t
-		if src_type != ct.TYPE_UNDEFINED && nn_src != ct.TYPE_NEVER {
+		if src_type != ct.TYPE_UNDEFINED && nu_src != ct.TYPE_NEVER {
 			if src_type == ct.TYPE_ANY {
 				eff_t = ct.TYPE_ANY
-			} else if is_type_assignable_to(c, def_t, nn_src) {
-				eff_t = nn_src
+			} else if is_type_assignable_to(c, def_t, nu_src) {
+				eff_t = nu_src
 			} else {
-				eff_t, _ = ct.make_union2(&c.store, nn_src, widen_fresh_type(c, def_t))
+				eff_t, _ = ct.make_union2(&c.store, nu_src, widen_fresh_type(c, def_t))
 			}
 		}
 		_bind_pattern_types(c, file_id, p.left, eff_t, is_const, report_errors, is_var_decl, false, has_type_ann)
@@ -3997,10 +3998,10 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 				case ^ast.Assign_Target_With_Default:
 					if el != nil {
 						def_t := check_expr(c, file_id, el.init)
-						nn_el, _ := ct.get_non_nullable_type(&c.store, el_t)
-						eff_el := def_t if (el_t == ct.TYPE_UNDEFINED || nn_el == ct.TYPE_NEVER) else nn_el
-						if el_t != ct.TYPE_UNDEFINED && nn_el != ct.TYPE_NEVER && !is_type_assignable_to(c, def_t, nn_el) {
-							eff_el, _ = ct.make_union2(&c.store, nn_el, widen_fresh_type(c, def_t))
+						nu_el := _strip_undefined_for_default(c, el_t)
+						eff_el := def_t if (el_t == ct.TYPE_UNDEFINED || nu_el == ct.TYPE_NEVER) else nu_el
+						if el_t != ct.TYPE_UNDEFINED && nu_el != ct.TYPE_NEVER && !is_type_assignable_to(c, def_t, nu_el) {
+							eff_el, _ = ct.make_union2(&c.store, nu_el, widen_fresh_type(c, def_t))
 						}
 						_ = _check_assign_target_stmt(c, file_id, el.binding, eff_el)
 					}
@@ -4036,13 +4037,13 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 					prop_t := _lookup_object_destr_prop(c, file_id, eff_src, key_atom, p.span, p.init != nil)
 					if p.init != nil {
 						def_t := check_expr(c, file_id, p.init)
-						nn_pt, _ := ct.get_non_nullable_type(&c.store, prop_t)
-						if prop_t == ct.TYPE_UNDEFINED || nn_pt == ct.TYPE_NEVER {
+						nu_pt := _strip_undefined_for_default(c, prop_t)
+						if prop_t == ct.TYPE_UNDEFINED || nu_pt == ct.TYPE_NEVER {
 							prop_t = def_t
-						} else if !is_type_assignable_to(c, def_t, nn_pt) {
-							prop_t, _ = ct.make_union2(&c.store, nn_pt, widen_fresh_type(c, def_t))
+						} else if !is_type_assignable_to(c, def_t, nu_pt) {
+							prop_t, _ = ct.make_union2(&c.store, nu_pt, widen_fresh_type(c, def_t))
 						} else {
-							prop_t = nn_pt
+							prop_t = nu_pt
 						}
 					}
 					_ = _check_assign_target_stmt(c, file_id, p.binding, prop_t)
@@ -4061,10 +4062,10 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 					case ^ast.Assign_Target_With_Default:
 						if b != nil {
 							def_t := check_expr(c, file_id, b.init)
-							nn_pt, _ := ct.get_non_nullable_type(&c.store, prop_t)
-							eff_pt := def_t if (prop_t == ct.TYPE_UNDEFINED || nn_pt == ct.TYPE_NEVER) else nn_pt
-							if prop_t != ct.TYPE_UNDEFINED && nn_pt != ct.TYPE_NEVER && !is_type_assignable_to(c, def_t, nn_pt) {
-								eff_pt, _ = ct.make_union2(&c.store, nn_pt, widen_fresh_type(c, def_t))
+							nu_pt := _strip_undefined_for_default(c, prop_t)
+							eff_pt := def_t if (prop_t == ct.TYPE_UNDEFINED || nu_pt == ct.TYPE_NEVER) else nu_pt
+							if prop_t != ct.TYPE_UNDEFINED && nu_pt != ct.TYPE_NEVER && !is_type_assignable_to(c, def_t, nu_pt) {
+								eff_pt, _ = ct.make_union2(&c.store, nu_pt, widen_fresh_type(c, def_t))
 							}
 							_ = _check_assign_target_stmt(c, file_id, b.binding, eff_pt)
 						}
@@ -4325,18 +4326,15 @@ _check_import_declaration :: proc(c: ^Checker, file_id: binder.File_Id, imp: ^as
 			if c.opts.allow_synthetic_default_imports || c.opts.es_module_interop {
 				if has_edge {
 					tf := binder.get_file(c.pb, target_file)
-					// Allow default import if target has `export =` under allowSyntheticDefaultImports/esModuleInterop.
-					if tf != nil && tf.export_assignment != binder.SYMBOL_ID_NONE {
+					// Allow synthetic default import for `export =`, `.d.ts`, or CJS targets
+					// (matching `tsgo` under `allowSyntheticDefaultImports` / `esModuleInterop` / `moduleResolution: "bundler"`).
+					if tf != nil && (tf.export_assignment != binder.SYMBOL_ID_NONE ||
+						_is_declaration_file(c, target_file) ||
+						_is_cjs_module_file(c, target_file)) {
 						continue
 					}
 				} else if amb_mod != binder.SYMBOL_ID_NONE {
-					if eq_atom, ok := lookup_pb_atom(c, "export="); ok {
-						if mod := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, amb_mod)); mod != nil && mod.exports != binder.SYMBOL_TABLE_ID_NONE {
-							if _, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, eq_atom); found {
-								continue
-							}
-						}
-					}
+					continue
 				}
 			}
 			exp_sym := _verify_module_has_export(c, file_id, s.span, target_file, has_edge, amb_mod, spec, "default")
@@ -7957,6 +7955,47 @@ _type_includes_undefined :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
 		}
 	}
 	return false
+}
+
+@(private = "package", require_results)
+_strip_undefined_for_default :: proc(c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
+	if t == ct.TYPE_UNDEFINED {
+		return ct.TYPE_NEVER
+	}
+	if ct.store_kind(&c.store, t) != .Union {
+		return t
+	}
+	u := ct.store_union(&c.store, t)
+	if u == nil || len(u.types) == 0 {
+		return t
+	}
+	has_undef := false
+	for m in u.types {
+		if m == ct.TYPE_UNDEFINED {
+			has_undef = true
+			break
+		}
+	}
+	if !has_undef {
+		return t
+	}
+	kept_stack: [16]ct.Type_Id = ---
+	kept, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(u.types), c.heap_alloc)
+	defer if kept_heap {
+		delete(kept, c.heap_alloc)
+	}
+	n := 0
+	for m in u.types {
+		if m != ct.TYPE_UNDEFINED && n < len(kept) {
+			kept[n] = m
+			n += 1
+		}
+	}
+	if n == 0 {
+		return ct.TYPE_NEVER
+	}
+	res, _ := ct.make_union(&c.store, kept[:n])
+	return res
 }
 
 @(private = "file", require_results)

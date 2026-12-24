@@ -3153,6 +3153,11 @@ _extract_contextual_array_elem :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int 
 					arr_elems[arr_n] = elem
 					arr_n += 1
 				}
+			} else if iter_el, is_iter := get_iterable_element_type(c, m); is_iter {
+				if arr_n < len(arr_elems) {
+					arr_elems[arr_n] = iter_el
+					arr_n += 1
+				}
 			} else if ct.store_kind(&c.store, m) == .Type_Parameter {
 				if con := get_type_param_constraint(c, m); con != ct.TYPE_NONE {
 					if sub := _extract_contextual_array_elem(c, con, depth + 1); sub != ct.TYPE_NONE {
@@ -3186,6 +3191,9 @@ _extract_contextual_array_elem :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int 
 			return res
 		}
 		return ct.TYPE_NONE
+	}
+	if iter_el, ok := get_iterable_element_type(c, ctx); ok {
+		return iter_el
 	}
 	if idx_v, ok := get_index_value_of_type(c, ctx, ct.TYPE_NUMBER); ok {
 		return idx_v
@@ -6612,10 +6620,13 @@ _expr_needs_contextual_type :: proc "contextless" (expr: ast.Expr, depth: int = 
 	case ^ast.Sequence_Expr:
 		return e != nil && len(e.expressions) > 0 && _expr_needs_contextual_type(e.expressions[len(e.expressions) - 1], depth + 1)
 	case ^ast.New_Expr:
-		return e != nil && len(e.arguments) > 0
+		return e != nil && (len(e.arguments) > 0 || e.type_arguments == nil || len(e.type_arguments.params) == 0)
 	case ^ast.Call_Expr:
 		if e == nil {
 			return false
+		}
+		if len(e.arguments) == 0 && (e.type_arguments == nil || len(e.type_arguments.params) == 0) {
+			return true
 		}
 		callee := ast.expr_without_parens(e.callee)
 		_, is_arrow := callee.(^ast.Arrow_Function_Expr)
@@ -9235,6 +9246,15 @@ _try_check_fn_bind_call_apply :: proc(
 
 		case "apply":
 			args_tup := _build_params_tuple_type(c, &orig)
+			// Match `CallableFunction.apply<T, A extends any[], R>(this: (this: T, ...args: A) => R, thisArg: T, args: A): R`:
+			// `A` is constrained to mutable `any[]`, so a readonly tuple/array parameter list
+			// (e.g. `Args extends readonly unknown[]` or `readonly number[]`) clamps to mutable `any[]`!
+			if args_tup != ct.TYPE_ANY && args_tup != ct.TYPE_ERROR {
+				any_arr := make_array_type(c, ct.TYPE_ANY, false)
+				if !is_type_assignable_to(c, args_tup, any_arr) {
+					args_tup = any_arr
+				}
+			}
 			args_optional := orig.min_arg_count == 0
 			params := [2]ct.Param_Info{
 				{
@@ -11685,14 +11705,14 @@ _combine_destructure_default :: proc(c: ^Checker, src_t, def_t: ct.Type_Id) -> c
 	if src_t == ct.TYPE_UNDEFINED {
 		return def_t
 	}
-	nn_src, _ := ct.get_non_nullable_type(&c.store, src_t)
-	if nn_src == ct.TYPE_NEVER {
+	nu_src := _strip_undefined_for_default(c, src_t)
+	if nu_src == ct.TYPE_NEVER {
 		return def_t
 	}
-	if is_type_assignable_to(c, def_t, nn_src) {
-		return nn_src
+	if is_type_assignable_to(c, def_t, nu_src) {
+		return nu_src
 	}
-	res, _ := ct.make_union2(&c.store, nn_src, def_t)
+	res, _ := ct.make_union2(&c.store, nu_src, def_t)
 	return res
 }
 

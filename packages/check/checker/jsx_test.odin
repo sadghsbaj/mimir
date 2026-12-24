@@ -33,6 +33,7 @@ declare namespace JSX {
 	}
 	interface IntrinsicElements {
 		div: {
+			key?: string | number;
 			id?: string;
 			className?: string;
 			onClick?: (e: { target: string; preventDefault(): void }) => void;

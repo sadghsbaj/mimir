@@ -434,7 +434,7 @@ _sig_matches_type_arg_arity :: proc(c: ^Checker, tparams: []ct.Type_Id, provided
 	min_required := 0
 	for tp_id in tparams {
 		tp := ct.store_type_param(&c.store, tp_id)
-		if tp == nil || tp.default_type == ct.TYPE_NONE {
+		if tp == nil || (tp.default_type == ct.TYPE_NONE && !tp.has_default) {
 			min_required += 1
 		}
 	}

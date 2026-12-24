@@ -112,11 +112,6 @@ _check_jsx_element_inner :: proc(
 			}
 		}
 
-		// Intersect intrinsic props with `JSX.IntrinsicAttributes`.
-		if target_props != ct.TYPE_ANY && target_props != ct.TYPE_ERROR {
-			target_props = _intersect_with_intrinsic_attributes(c, ns_sym, target_props)
-		}
-
 		attrs_t := _build_jsx_attributes_type(c, file_id, e, ns_sym, target_props, false)
 		if target_props != ct.TYPE_ANY && target_props != ct.TYPE_ERROR &&
 			attrs_t != ct.TYPE_ANY && attrs_t != ct.TYPE_ERROR {
@@ -150,9 +145,6 @@ _check_jsx_element_inner :: proc(
 		lit := ct.store_literal(&c.store, tag_t)
 		lit_name := lit.raw_text if lit != nil else ""
 		target_props := _resolve_intrinsic_props_type(c, file_id, ns_sym, lit_name, tag_span)
-		if target_props != ct.TYPE_ANY && target_props != ct.TYPE_ERROR {
-			target_props = _intersect_with_intrinsic_attributes(c, ns_sym, target_props)
-		}
 		attrs_t := _build_jsx_attributes_type(c, file_id, e, ns_sym, target_props, false)
 		if target_props != ct.TYPE_ANY && target_props != ct.TYPE_ERROR &&
 			attrs_t != ct.TYPE_ANY && attrs_t != ct.TYPE_ERROR {

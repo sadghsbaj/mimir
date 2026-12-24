@@ -70,6 +70,90 @@ type_to_string_layered :: proc(
 	return strings.to_string(p.b)
 }
 
+// Format a property key atom for diagnostics, translating internal `\x00__sym#<id>`
+// unique-symbol keys into readable `[BRAND]` / `[Symbol.iterator]` display names.
+@(require_results)
+format_prop_name_layered :: proc(
+	store: ^Type_Store,
+	base_interner: ^str.Interner,
+	extra_interner: ^str.Interner,
+	base_count: u32,
+	prop_atom: str.Atom,
+	alloc: mem.Allocator,
+) -> string {
+	p := _Printer{
+		store          = store,
+		interner       = base_interner,
+		extra_interner = extra_interner,
+		base_count     = base_count,
+	}
+	raw, ok := _resolve_atom_str(&p, prop_atom)
+	if !ok {
+		return ""
+	}
+	if !_is_unique_sym_key(raw) {
+		return raw
+	}
+	b, err := strings.builder_make(0, 32, alloc)
+	if err != nil {
+		return "[unique symbol]"
+	}
+	p.b = b
+	_write_display_prop_name(&p, raw)
+	return strings.to_string(p.b)
+}
+
+@(private = "file")
+_UNIQUE_SYM_KEY_PREFIX :: "\x00__sym#"
+
+@(private = "file", require_results)
+_is_unique_sym_key :: #force_inline proc "contextless" (s: string) -> bool {
+	return len(s) > len(_UNIQUE_SYM_KEY_PREFIX) &&
+		s[0] == 0 &&
+		s[:len(_UNIQUE_SYM_KEY_PREFIX)] == _UNIQUE_SYM_KEY_PREFIX
+}
+
+@(private = "file")
+_write_display_prop_name :: proc(p: ^_Printer, raw: string) {
+	if !_is_unique_sym_key(raw) {
+		strings.write_string(&p.b, raw)
+		return
+	}
+	rest := raw[len(_UNIQUE_SYM_KEY_PREFIX):]
+	val: u64 = 0
+	valid := len(rest) > 0
+	for i in 0 ..< len(rest) {
+		ch := rest[i]
+		if ch < '0' || ch > '9' {
+			valid = false
+			break
+		}
+		val = val * 10 + u64(ch - '0')
+		if val > u64(max(u32)) {
+			valid = false
+			break
+		}
+	}
+	if valid && val > 0 && p.store != nil {
+		tid := Type_Id(val)
+		if us := store_unique_symbol(p.store, tid); us != nil {
+			if uname, ok := _resolve_atom_str(p, us.name); ok {
+				strings.write_byte(&p.b, '[')
+				strings.write_string(&p.b, uname)
+				strings.write_byte(&p.b, ']')
+				return
+			}
+			if sname, ok := _resolve_symbol_str(p, us.symbol); ok {
+				strings.write_byte(&p.b, '[')
+				strings.write_string(&p.b, sname)
+				strings.write_byte(&p.b, ']')
+				return
+			}
+		}
+	}
+	strings.write_string(&p.b, "[unique symbol]")
+}
+
 @(private = "file")
 _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 	if p.store == nil || id == TYPE_NONE || int(id) >= paged_pool_len(&p.store.headers) {
@@ -415,7 +499,7 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 			strings.write_string(&p.b, "readonly ")
 		}
 		if name, ok := _resolve_atom_str(p, prop.name); ok {
-			strings.write_string(&p.b, name)
+			_write_display_prop_name(p, name)
 		} else {
 			strings.write_string(&p.b, "<prop>")
 		}

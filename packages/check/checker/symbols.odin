@@ -20,9 +20,37 @@ import ct "mimir_check:types"
 // Compute (and cache) the value-side type of `sym_id` (variables, functions,
 // Resolve an alias symbol respecting `esModuleInterop` / `allowSyntheticDefaultImports`.
 @(private = "package", require_results)
-_resolve_alias :: #force_inline proc(c: ^Checker, sym_id: binder.Symbol_Id) -> (binder.Symbol_Id, bool) {
+_resolve_alias :: proc(c: ^Checker, sym_id: binder.Symbol_Id) -> (binder.Symbol_Id, bool) {
 	allow_synth := c.opts.es_module_interop || c.opts.allow_synthetic_default_imports
-	return binder.resolve_alias(c.pb, sym_id, allow_synth)
+	if resolved, ok := binder.resolve_alias(c.pb, sym_id, allow_synth); ok {
+		return resolved, true
+	}
+	if !allow_synth {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	// Under `allowSyntheticDefaultImports` / `esModuleInterop`, a default import targeting
+	// a named-only ambient module (e.g. `declare module "node:assert/strict"`) or a `.d.ts`/CJS
+	// module synthesizes the module namespace symbol as its default export (matching `tsgo`).
+	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id))
+	if sym == nil || .Alias not_in sym.flags {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	ainfo := binder.symbol_alias_info(c.pb, sym)
+	if ainfo == nil || ainfo.kind != .Default_Import || len(ainfo.specifier) == 0 {
+		return binder.SYMBOL_ID_NONE, false
+	}
+	if target_file, has_edge := binder.program_binder_get_module_edge(c.pb, ainfo.file, ainfo.specifier); has_edge {
+		if tf := binder.get_file(c.pb, target_file); tf != nil && tf.module_symbol != binder.SYMBOL_ID_NONE {
+			if _is_declaration_file(c, target_file) || _is_cjs_module_file(c, target_file) {
+				return binder.get_canonical_symbol(c.pb, tf.module_symbol), true
+			}
+		}
+		return binder.SYMBOL_ID_NONE, false
+	}
+	if amb := binder.get_ambient_module(c.pb, ainfo.specifier); amb != binder.SYMBOL_ID_NONE {
+		return binder.get_canonical_symbol(c.pb, amb), true
+	}
+	return binder.SYMBOL_ID_NONE, false
 }
 
 @(private = "file", require_results)
@@ -369,7 +397,7 @@ _resolve_variable_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 			is_const := d.kind == .Const || d.kind == .Using || d.kind == .Await_Using
 			init_t := check_expr(c, decl_ref.file, d.init)
 			if is_const {
-				return ct.get_regular_type(&c.store, init_t)
+				return _strip_fresh_objects_only(c, init_t)
 			}
 			return widen_fresh_type(c, init_t)
 		}
@@ -1214,7 +1242,8 @@ _register_and_resolve_object_type_params :: proc(
 		}
 		pname := intern_str(c, tp.name.name) if tp.name != nil else str.ATOM_NONE
 		_register_symbol_display_name(c, psym)
-		tid, _ := ct.make_type_param(&c.store, psym, pname, ct.TYPE_NONE, ct.TYPE_NONE, false, .Const in tp.flags)
+		tp_decl_ref := binder.Node_Ref{file = file_id, node = tp.id}
+		tid, _ := ct.make_type_param(&c.store, psym, pname, ct.TYPE_NONE, ct.TYPE_NONE, false, .Const in tp.flags, tp_decl_ref, tp.default_type != nil)
 		if psym != binder.SYMBOL_ID_NONE && int(psym) < len(c.declared_types) {
 			c.declared_types[psym] = tid
 		}
@@ -1228,6 +1257,20 @@ _register_and_resolve_object_type_params :: proc(
 	_unify_merged_type_params(c, sym, shells[outer_n:])
 
 	// Pass 2: resolve constraints, defaults, and default-vs-constraint checks with shells live.
+	// When inside an active type-alias resolution AND a constraint/default actually references
+	// a currently-resolving type alias (e.g. `type SchemaNode = StringSchema | ArraySchema<SchemaNode>`
+	// where `interface ArraySchema<Item extends SchemaNode>`), defer Pass 2 until the enclosing
+	// type alias finishes resolving so constraints/defaults do not trigger false `T3157 circular_type`!
+	if c.resolving_type_alias_depth > 0 && _tp_decl_refs_resolving_alias(c, file_id, tp_decl) {
+		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+			type_id   = obj_id,
+			file_id   = file_id,
+			node      = tp_decl.id,
+			kind      = .Object_Type_Param_Bounds,
+			this_type = c.cur_this_type,
+		})
+		return
+	}
 	// Increment `members_resolving_depth` so self-referential type-param constraints
 	// (`interface Foo<T extends Foo<T>>`, `interface Bar<T extends Bar<T>> extends Foo<T>`)
 	// defer constraint checks until `T`'s own constraint is populated!
@@ -6249,6 +6292,62 @@ get_index_value_of_type :: proc(
 	return ct.TYPE_NONE, false
 }
 
+// Strip `.Fresh_Literal` from object literals (so `const obj = { a: 1 }` does not trigger
+// excess-property checks when passed around) while PRESERVING `.Fresh_Literal` on primitive
+// literals (so `const C = 123; let x = C;` widens `x` to `number`, matching TS `getWidenedLiteralType`).
+@(private = "package", require_results)
+_strip_fresh_objects_only :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return id
+	}
+	if h.kind == .Object {
+		if .Fresh_Literal in h.object_flags {
+			return ct.get_regular_type(&c.store, id)
+		}
+		return id
+	}
+	if h.kind == .Union {
+		u := ct.store_union(&c.store, id)
+		if u == nil || len(u.types) == 0 {
+			return id
+		}
+		has_fresh_lit := false
+		has_fresh_obj := false
+		for m in u.types {
+			mh := ct.store_header(&c.store, m)
+			if mh == nil || (.Fresh_Literal not_in mh.object_flags) {
+				continue
+			}
+			if mh.kind == .Literal {
+				has_fresh_lit = true
+			} else if mh.kind == .Object {
+				has_fresh_obj = true
+			}
+		}
+		if !has_fresh_lit {
+			return ct.get_regular_type(&c.store, id)
+		}
+		if !has_fresh_obj {
+			return id
+		}
+		parts_stack: [16]ct.Type_Id = ---
+		parts, parts_heap := _stack_or_heap_copy(u.types, parts_stack[:], c.heap_alloc)
+		defer if parts_heap {
+			delete(parts, c.heap_alloc)
+		}
+		for m, i in parts {
+			mh := ct.store_header(&c.store, m)
+			if mh != nil && mh.kind == .Object && (.Fresh_Literal in mh.object_flags) {
+				parts[i] = ct.get_regular_type(&c.store, m)
+			}
+		}
+		res, _ := ct.make_union(&c.store, parts)
+		return res
+	}
+	return id
+}
+
 // Widen fresh literals (and unions of fresh literals) to their base primitives.
 @(require_results)
 widen_fresh_type :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
@@ -7275,6 +7374,7 @@ _resolve_wildcard_ambient_alias :: proc(
 						return binder.get_canonical_symbol(c.pb, eq_sym), true
 					}
 				}
+				return binder.get_canonical_symbol(c.pb, amb_sym), true
 			}
 		}
 	}

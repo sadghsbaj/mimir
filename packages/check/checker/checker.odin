@@ -64,13 +64,14 @@ Cond_Flow_Entry :: struct {
 }
 
 Deferred_Alias_Node_Kind :: enum u8 {
-	Type_Literal      = 0,
-	Function_Type     = 1,
-	Constructor_Type  = 2,
-	Array_Type        = 3,
-	Tuple_Type        = 4,
-	Type_Ref_Args     = 5,
-	Generic_Alias_Obj = 6,
+	Type_Literal           = 0,
+	Function_Type          = 1,
+	Constructor_Type       = 2,
+	Array_Type             = 3,
+	Tuple_Type             = 4,
+	Type_Ref_Args          = 5,
+	Generic_Alias_Obj      = 6,
+	Object_Type_Param_Bounds = 7,
 }
 
 Pending_Deferred_Type :: struct {
@@ -1441,6 +1442,20 @@ type_string :: proc(c: ^Checker, id: ct.Type_Id, max_depth: int = 8) -> string {
 		return ""
 	}
 	return ct.type_to_string_layered(&c.store, &c.pb.interner, &c.interner, c.pb_atom_count, id, arena.allocator(&c.arena), max_depth)
+}
+
+// Format a property key atom for user-facing diagnostics, translating internal
+// `\x00__sym#<id>` keys into readable `[BRAND]` / `[Symbol.iterator]` names.
+@(private = "package", require_results)
+prop_display_name :: proc(c: ^Checker, atom: str.Atom) -> string {
+	if c == nil || atom == str.ATOM_NONE {
+		return ""
+	}
+	raw := atom_str(c, atom)
+	if len(raw) == 0 || raw[0] != 0 {
+		return raw
+	}
+	return ct.format_prop_name_layered(&c.store, &c.pb.interner, &c.interner, c.pb_atom_count, atom, arena.allocator(&c.arena))
 }
 
 // =============================================================================
