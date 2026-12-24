@@ -1582,7 +1582,8 @@ infer_call_type_arguments :: proc(
 		if _return_type_names_no_type_param(c, sig_id, sig, tparams) {
 			c.infer_memo.deadreturn_skips += 1
 		} else {
-			_infer_types_entry(c, infos, contextual_return_type, sig.return_type, u16(Inference_Priority.Return_Type), false, false, false, &any_infer_tainted)
+			p0_src := _unwrap_generic_contextual_return_for_pass0(c, contextual_return_type, sig.return_type)
+			_infer_types_entry(c, infos, p0_src, sig.return_type, u16(Inference_Priority.Return_Type), false, false, false, &any_infer_tainted)
 			// Preserve literal types in Pass 1 when the contextual return type expects a literal
 			// (or union of literals) for this type parameter (e.g. `const parse = (): Result<number, 'nan'> => err('nan')`).
 			for &info in infos {
@@ -1749,6 +1750,14 @@ infer_call_type_arguments :: proc(
 						at = pass1_ctx
 					}
 				}
+				// Instantiate a passed generic function (e.g. `list`, `box`, `zip` in
+				// `const f: <A>(x: A) => A[] = wrap(list)` or `compose(list, box)`) against the partial
+				// Pass-0/Pass-1 contextual parameter type so chained higher-order generics preserve `<A>`!
+				if has_concrete_return_ctx {
+					if inst_at, ok := _try_instantiate_generic_fn_arg_with_partial_ctx(c, at, pt, tparams, infos, sig); ok {
+						at = inst_at
+					}
+				}
 				_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, false, false, &any_infer_tainted)
 			} else {
 				// Intra-expression Pass 1: infer from non-context-sensitive properties/elements
@@ -1822,63 +1831,99 @@ infer_call_type_arguments :: proc(
 		}
 	}
 
-	for phase in 0 ..< 2 {
-		any_deferred := false
-		for i in 0 ..< p2_count {
-			if p2_args[i].done {
-				continue
-			}
-			expr := p2_args[i].expr
-			pt := p2_args[i].pt
-
-			// Build up-to-date partial mapper incorporating all Pass 0 / Pass 1 / earlier Pass 2 inferences!
-			partial_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
-			ctx_pt := _instantiate_pass2_contextual_param(c, pt, partial_mapper, tparams)
-			// Materialize deferred mapped targets for object literals so callbacks inside `{ [K in keyof G]: (s: S) => G[K] }`
-			// receive their exact contextual parameter type `S`!
+	if p2_count == 1 {
+		expr := p2_args[0].expr
+		pt := p2_args[0].pt
+		partial_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
+		ctx_pt := _instantiate_pass2_contextual_param(c, pt, partial_mapper, tparams)
+		ctx_pt = _materialize_contextual_target_for_expr(c, file_id, expr, ctx_pt, 0)
+		if could_contain_type_variables(c, ctx_pt) &&
+			_fix_unfixed_infos_referenced_by_fn_params(c, expr, ctx_pt, tparams, infos, sig) {
+			partial_mapper = _build_partial_inference_mapper(c, tparams, infos, sig)
+			ctx_pt = _instantiate_pass2_contextual_param(c, pt, partial_mapper, tparams)
 			ctx_pt = _materialize_contextual_target_for_expr(c, file_id, expr, ctx_pt, 0)
+		}
 
-			if phase == 0 {
-				if _fn_expr_params_reference_unfixed_info(c, expr, ctx_pt, infos) {
-					any_deferred = true
-					continue
-				}
-			} else {
-				if _fix_unfixed_infos_referenced_by_fn_params(c, expr, ctx_pt, tparams, infos, sig) {
-					partial_mapper = _build_partial_inference_mapper(c, tparams, infos, sig)
-					ctx_pt = _instantiate_pass2_contextual_param(c, pt, partial_mapper, tparams)
-					ctx_pt = _materialize_contextual_target_for_expr(c, file_id, expr, ctx_pt, 0)
-				}
-			}
+		_invalidate_expr_node_cache(c, file_id, expr)
 
-			p2_args[i].done = true
+		in_const := _param_references_const_param(c, pt, infos, 0) && _is_valid_const_assertion_arg(expr)
+		save_const := c.in_const_context
+		if in_const {
+			c.in_const_context = true
+		}
+		at := check_expr(c, file_id, expr, ctx_pt)
+		c.in_const_context = save_const
 
-			// Invalidate stale cached node types inside the context-sensitive argument before checking.
-			_invalidate_expr_node_cache(c, file_id, expr)
+		if !_is_no_infer_type(c, pt) {
+			_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
+		}
 
-			in_const := _param_references_const_param(c, pt, infos, 0) && _is_valid_const_assertion_arg(expr)
-			save_const := c.in_const_context
-			if in_const {
-				c.in_const_context = true
-			}
-			at := check_expr(c, file_id, expr, ctx_pt)
-			c.in_const_context = save_const
-
-			if !_is_no_infer_type(c, pt) {
-				_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
-			}
-
-			// Fix any newly inferred parameters immediately so subsequent chained callbacks
-			// (e.g. `pipe(10, x => x + 1, y => y.toString())`) receive their updated contextual type!
-			for &info in infos {
-				if !info.is_fixed && _info_has_candidates(&info) && info.priority < u16(Inference_Priority.Return_Type) {
-					info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
-					info.is_fixed = true
-				}
+		for &info in infos {
+			if !info.is_fixed && _info_has_candidates(&info) && info.priority < u16(Inference_Priority.Return_Type) {
+				info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
+				info.is_fixed = true
 			}
 		}
-		if !any_deferred {
-			break
+	} else if p2_count > 1 {
+		for phase in 0 ..< 2 {
+			any_deferred := false
+			for i in 0 ..< p2_count {
+				if p2_args[i].done {
+					continue
+				}
+				expr := p2_args[i].expr
+				pt := p2_args[i].pt
+
+				// Build up-to-date partial mapper incorporating all Pass 0 / Pass 1 / earlier Pass 2 inferences!
+				partial_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
+				ctx_pt := _instantiate_pass2_contextual_param(c, pt, partial_mapper, tparams)
+				// Materialize deferred mapped targets for object literals so callbacks inside `{ [K in keyof G]: (s: S) => G[K] }`
+				// receive their exact contextual parameter type `S`!
+				ctx_pt = _materialize_contextual_target_for_expr(c, file_id, expr, ctx_pt, 0)
+
+				if phase == 0 {
+					if _fn_expr_params_reference_unfixed_info(c, expr, ctx_pt, infos) {
+						any_deferred = true
+						continue
+					}
+				} else {
+					if could_contain_type_variables(c, ctx_pt) &&
+						_fix_unfixed_infos_referenced_by_fn_params(c, expr, ctx_pt, tparams, infos, sig) {
+						partial_mapper = _build_partial_inference_mapper(c, tparams, infos, sig)
+						ctx_pt = _instantiate_pass2_contextual_param(c, pt, partial_mapper, tparams)
+						ctx_pt = _materialize_contextual_target_for_expr(c, file_id, expr, ctx_pt, 0)
+					}
+				}
+
+				p2_args[i].done = true
+
+				// Invalidate stale cached node types inside the context-sensitive argument before checking.
+				_invalidate_expr_node_cache(c, file_id, expr)
+
+				in_const := _param_references_const_param(c, pt, infos, 0) && _is_valid_const_assertion_arg(expr)
+				save_const := c.in_const_context
+				if in_const {
+					c.in_const_context = true
+				}
+				at := check_expr(c, file_id, expr, ctx_pt)
+				c.in_const_context = save_const
+
+				if !_is_no_infer_type(c, pt) {
+					_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
+				}
+
+				// Fix any newly inferred parameters immediately so subsequent chained callbacks
+				// (e.g. `pipe(10, x => x + 1, y => y.toString())`) receive their updated contextual type!
+				for &info in infos {
+					if !info.is_fixed && _info_has_candidates(&info) && info.priority < u16(Inference_Priority.Return_Type) {
+						info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
+						info.is_fixed = true
+					}
+				}
+			}
+			if !any_deferred {
+				break
+			}
 		}
 	}
 
@@ -1914,7 +1959,7 @@ infer_call_type_arguments :: proc(
 				}
 				resolved = con_inst
 			} else {
-				resolved = ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
+				resolved = ct.TYPE_UNKNOWN
 			}
 		} else {
 			// If inferred solely from low-priority Return_Type and fails constraint, fall back to constraint.
@@ -2628,7 +2673,7 @@ _fn_expr_params_reference_unfixed_info :: proc(
 	ctx_pt: ct.Type_Id,
 	infos: []Inference_Info,
 ) -> bool {
-	if expr == nil || ctx_pt == ct.TYPE_NONE {
+	if expr == nil || ctx_pt == ct.TYPE_NONE || !could_contain_type_variables(c, ctx_pt) {
 		return false
 	}
 	inner := ast.expr_without_parens(expr)
@@ -2687,7 +2732,7 @@ _fix_unfixed_infos_referenced_by_fn_params :: proc(
 	infos: []Inference_Info,
 	sig: ^ct.Signature,
 ) -> bool {
-	if expr == nil || ctx_pt == ct.TYPE_NONE {
+	if expr == nil || ctx_pt == ct.TYPE_NONE || !could_contain_type_variables(c, ctx_pt) {
 		return false
 	}
 	inner := ast.expr_without_parens(expr)
@@ -2756,7 +2801,7 @@ _fix_single_info_for_pass2 :: proc(
 	if resolved == ct.TYPE_NONE {
 		tp := info.type_param
 		tpd := ct.store_type_param(&c.store, tp)
-		default_unconstrained := ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
+		default_unconstrained := ct.TYPE_UNKNOWN
 		if tpd != nil && tpd.default_type != ct.TYPE_NONE {
 			resolved = tpd.default_type
 		} else if con := get_type_param_constraint(c, tp); con != ct.TYPE_NONE {
@@ -2867,7 +2912,7 @@ infer_types_for_jsx :: proc(
 			}
 		}
 		if inferred == ct.TYPE_NONE {
-			inferred = ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
+			inferred = ct.TYPE_UNKNOWN
 		}
 		out[i] = inferred
 	}
@@ -3062,7 +3107,29 @@ _record_candidate :: proc(
 	// In Pass 2 of call inference, never record a circular self-inference candidate mentioning
 	// the callee's own uninstantiated type parameter (e.g. `new Promise((resolve, reject) => { resolve(42); })`
 	// where Pass 2 contextually typed `resolve` with `(value: T | PromiseLike<T>) => void`!).
+	// If `source` is a union mixing concrete types with a leaked self-reference (e.g. `string | TResult1`
+	// from nested `Promise.then`), strip the self-referential constituents instead of dropping the whole union!
 	if state.reject_self_ref && (source == info.type_param || _type_mentions_target_tp(c, source, info.type_param, 0)) {
+		if ct.store_kind(&c.store, source) == .Union {
+			if su := ct.store_union(&c.store, source); su != nil && len(su.types) > 1 {
+				kept_stack: [16]ct.Type_Id = ---
+				kept, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(su.types), c.heap_alloc)
+				defer if kept_heap {
+					delete(kept, c.heap_alloc)
+				}
+				kn := 0
+				for m in su.types {
+					if m != info.type_param && !_type_mentions_target_tp(c, m, info.type_param, 0) {
+						kept[kn] = m
+						kn += 1
+					}
+				}
+				if kn > 0 {
+					filtered, _ := ct.make_union(&c.store, kept[:kn])
+					_record_candidate(c, state, info, filtered)
+				}
+			}
+		}
 		return
 	}
 	p := state.priority
@@ -4074,6 +4141,35 @@ _reverse_infer_single_prop :: proc(
 	src_prop_type, template_type, placeholder: ct.Type_Id,
 	is_const_param: bool = false,
 ) -> (ct.Type_Id, bool) {
+	if template_type != placeholder && ct.store_kind(&c.store, src_prop_type) == .Union {
+		if u := ct.store_union(&c.store, src_prop_type); u != nil && len(u.types) > 1 {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			res_stack: [16]ct.Type_Id = ---
+			res_buf, res_heap := _stack_or_heap_alloc(ct.Type_Id, res_stack[:], len(members), c.heap_alloc)
+			defer if res_heap {
+				delete(res_buf, c.heap_alloc)
+			}
+			res_n := 0
+			for m in members {
+				if r, ok := _reverse_infer_single_prop(c, m, template_type, placeholder, is_const_param); ok {
+					res_buf[res_n] = r
+					res_n += 1
+				}
+			}
+			if res_n > 0 {
+				if res_n == 1 {
+					return res_buf[0], true
+				}
+				combined, _ := ct.make_union(&c.store, res_buf[:res_n])
+				return combined, true
+			}
+		}
+	}
+
 	sub_info := [1]Inference_Info{
 		{
 			type_param     = placeholder,
@@ -4926,6 +5022,21 @@ _infer_to_object :: proc(
 
 			// Walk `source`'s `extends`/`implements` chain to find `target` (`Sub<A> -> Super<T>`).
 			if !same_decl {
+				// Fast-skip `PromiseLike<X>` -> unrelated target that is neither `Promise`/`PromiseLike`
+				// nor has a `then` property (avoids walking base chains and all target members on async returns).
+				if c.global_promise_like_sym != binder.SYMBOL_ID_NONE &&
+					s_sym == c.global_promise_like_sym &&
+					t_sym != c.global_promise_sym && t_sym != c.global_promise_like_sym {
+					t_base_owner, _ := _obj_shape_owner(c, target)
+					if tb_obj := ct.store_object(&c.store, t_base_owner); tb_obj != nil &&
+						len(ct.object_call_sigs(&c.store, tb_obj)) == 0 &&
+						len(ct.object_construct_sigs(&c.store, tb_obj)) == 0 &&
+						len(ct.object_index_infos(&c.store, tb_obj)) == 0 {
+						if _, has_then := ct.object_find_prop(&c.store, tb_obj, c.atom_then); !has_then {
+							return
+						}
+					}
+				}
 				if inst_b := _find_instantiated_base_or_implements(c, source, t_target, t_can, t_type_args_len); inst_b != ct.TYPE_NONE {
 					if ib_obj := ct.store_object(&c.store, inst_b); ib_obj != nil {
 						ib_args := ct.object_type_args(&c.store, ib_obj)
@@ -4980,6 +5091,20 @@ _infer_to_object :: proc(
 	s_lazy := false
 	if source_kind == .Object {
 		s_owner, s_lazy = _obj_shape_owner(c, source)
+		// Fast-skip `PromiseLike<X>` -> unrelated anonymous/concrete target with no `then`, call/construct, or index sigs.
+		if c.global_promise_like_sym != binder.SYMBOL_ID_NONE {
+			s_oh := ct.store_header(&c.store, s_owner)
+			t_oh := ct.store_header(&c.store, t_owner)
+			if s_oh != nil && s_oh.symbol == c.global_promise_like_sym &&
+				(t_oh == nil || (t_oh.symbol != c.global_promise_sym && t_oh.symbol != c.global_promise_like_sym)) &&
+				len(ct.object_call_sigs(&c.store, tobj)) == 0 &&
+				len(ct.object_construct_sigs(&c.store, tobj)) == 0 &&
+				len(ct.object_index_infos(&c.store, tobj)) == 0 {
+				if _, has_then := ct.object_find_prop(&c.store, tobj, c.atom_then); !has_then {
+					return
+				}
+			}
+		}
 		// Match tsgo `typesDefinitelyUnrelated` (inference.go:715): skip structural inference
 		// between object types with disjoint discriminant properties (e.g. `{ kind: 'b', data: [1, 2] }`
 		// vs `{ kind: 'a', data: T }` in a discriminated union target!).
@@ -5444,7 +5569,7 @@ instantiate_generic_sig_for_target :: proc(
 				}
 				resolved = con_inst
 			} else {
-				resolved = ct.TYPE_UNKNOWN if c.opts.strict_null_checks else ct.TYPE_EMPTY_OBJECT
+				resolved = ct.TYPE_UNKNOWN
 			}
 		}
 		inferred[i] = resolved
@@ -5711,15 +5836,29 @@ _get_covariant_inference :: proc(
 	if n == 0 {
 		return ct.TYPE_NONE
 	}
-	normalized, err := make([]ct.Type_Id, n, c.heap_alloc)
-	if err != nil {
-		return info.candidates[0]
-	}
-	defer delete(normalized, c.heap_alloc)
-
 	preserve_lit := info.is_const_param || info.prefer_literal
 	widen_lit := !preserve_lit && info.top_level &&
 		(info.is_fixed || sig == nil || !_is_type_param_top_level_in_return(c, sig, info.type_param))
+
+	if n == 1 {
+		cand := info.candidates[0]
+		if preserve_lit {
+			return ct.get_regular_type(&c.store, cand)
+		}
+		if widen_lit {
+			return widen_fresh_type(c, cand)
+		}
+		return cand
+	}
+
+	norm_stack: [8]ct.Type_Id = ---
+	normalized, norm_heap := _stack_or_heap_alloc(ct.Type_Id, norm_stack[:], n, c.heap_alloc)
+	if len(normalized) != n {
+		return info.candidates[0]
+	}
+	defer if norm_heap {
+		delete(normalized, c.heap_alloc)
+	}
 
 	for cand, i in info.candidates {
 		if preserve_lit {
@@ -5727,13 +5866,9 @@ _get_covariant_inference :: proc(
 		} else if widen_lit {
 			normalized[i] = widen_fresh_type(c, cand)
 		} else {
-			// Still widen fresh literals inside non-const arrays/objects if not constrained to primitives.
-			normalized[i] = widen_fresh_type(c, cand)
+			// Preserve non-widened literals / enum-literal candidates (e.g. `E.A` in `f<T>(x: T): NonNullable<T>`).
+			normalized[i] = cand
 		}
-	}
-
-	if n == 1 {
-		return normalized[0]
 	}
 
 	// Match tsgo `getCovariantInference`:
@@ -6179,7 +6314,7 @@ _expr_is_empty_object_literal :: proc "contextless" (expr: ast.Expr) -> bool {
 	return false
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _type_mentions_target_tp :: proc(c: ^Checker, id, target_tp: ct.Type_Id, depth: int) -> bool {
 	if depth >= 6 || id < ct.TYPE_FIRST_DYNAMIC || target_tp == ct.TYPE_NONE {
 		return false
@@ -6408,8 +6543,17 @@ _object_has_unit_literal_prop :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
 
 @(private = "file", require_results)
 _callable_has_literal_preferring_return :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id) -> bool {
-	if ct.store_kind(&c.store, pt) != .Object {
+	h := ct.store_header(&c.store, pt)
+	if h == nil || h.kind != .Object {
 		return false
+	}
+	if (.Reference in h.object_flags) && (.Members_Resolved not_in h.object_flags) {
+		if ref_obj := ct.store_object(&c.store, pt); ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
+			ensure_object_members_resolved(c, ref_obj.target)
+			if tobj := ct.store_object(&c.store, ref_obj.target); tobj != nil && len(ct.object_call_sigs(&c.store, tobj)) == 0 {
+				return false
+			}
+		}
 	}
 	ensure_object_members_resolved(c, pt)
 	obj := ct.store_object(&c.store, pt)
@@ -6474,6 +6618,14 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id, a
 	if pt == ct.TYPE_NONE {
 		return ct.TYPE_NONE
 	}
+	inner_arg: ast.Expr = nil
+	if arg_expr != nil {
+		inner_arg = ast.expr_without_parens(arg_expr)
+		#partial switch _ in inner_arg {
+		case ^ast.Ident_Ref, ^ast.Static_Member_Expr, ^ast.This_Expr, ^ast.Binary_Expr:
+			return ct.TYPE_NONE
+		}
+	}
 	k := ct.store_kind(&c.store, pt)
 	if k == .Tuple || k == .Template_Literal || k == .String_Mapping {
 		return pt
@@ -6493,8 +6645,8 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id, a
 			// return the array constituent directly so `check_array_expr` extracts the array element
 			// contextual type (rather than stopping on string literal `[number]: string`) and preserves
 			// string/template/object literals inside the array!
-			if arg_expr != nil {
-				if _, is_arr_lit := ast.expr_without_parens(arg_expr).(^ast.Array_Expr); is_arr_lit {
+			if inner_arg != nil {
+				if _, is_arr_lit := inner_arg.(^ast.Array_Expr); is_arr_lit {
 					if arr_con := _extract_lit_array_constituent(c, con); arr_con != ct.TYPE_NONE {
 						return arr_con
 					}
@@ -6522,6 +6674,13 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id, a
 	}
 	if k == .Union {
 		if u := ct.store_union(&c.store, pt); u != nil {
+			check_discrim := arg_expr == nil
+			if !check_discrim && inner_arg != nil {
+				#partial switch _ in inner_arg {
+				case ^ast.Object_Expr, ^ast.Conditional_Expr, ^ast.Logical_Expr, ^ast.Paren_Expr:
+					check_discrim = true
+				}
+			}
 			has_discrim_obj := 0
 			for m in u.types {
 				mk := ct.store_kind(&c.store, m)
@@ -6534,7 +6693,7 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id, a
 				if iter_el, is_iter := _direct_iterable_type_arg(c, m); is_iter && _type_has_tuple_constituent(c, iter_el) {
 					return pt
 				}
-				if mk == .Object && _object_has_unit_literal_prop(c, m) {
+				if check_discrim && mk == .Object && _object_has_unit_literal_prop(c, m) {
 					has_discrim_obj += 1
 				}
 			}
@@ -7526,8 +7685,135 @@ _is_tp_top_level_in_type :: proc(c: ^Checker, t, tp: ct.Type_Id, depth: int) -> 
 				}
 			}
 		}
+	} else if k == .Conditional {
+		if cd := ct.store_conditional(&c.store, t); cd != nil {
+			return _is_tp_top_level_in_type(c, cd.true_type, tp, depth + 1) ||
+				_is_tp_top_level_in_type(c, cd.false_type, tp, depth + 1)
+		}
 	}
 	return false
+}
+
+// Unwrap a single generic call signature on `contextual_return_type` (`<A...>(...) => ...`)
+// into a non-generic signature with the same parameter/return types so Pass 0 infers
+// outer type parameters to the rigid `<A...>` type parameters instead of erasing `<A...>` to `unknown`
+// (matching tsgo `checker.go:9519-9524`, e.g. `const f: <A>(x: A) => A[] = wrap(x => [x])`).
+@(private = "file", require_results)
+_unwrap_generic_contextual_return_for_pass0 :: proc(
+	c: ^Checker,
+	ctx_ret: ct.Type_Id,
+	sig_ret: ct.Type_Id,
+) -> ct.Type_Id {
+	if ctx_ret < ct.TYPE_FIRST_DYNAMIC || sig_ret < ct.TYPE_FIRST_DYNAMIC {
+		return ctx_ret
+	}
+	if ct.store_kind(&c.store, ctx_ret) != .Object || ct.store_kind(&c.store, sig_ret) != .Object {
+		return ctx_ret
+	}
+	ensure_object_members_resolved(c, ctx_ret)
+	ensure_object_members_resolved(c, sig_ret)
+	cobj := ct.store_object(&c.store, ctx_ret)
+	sobj := ct.store_object(&c.store, sig_ret)
+	if cobj == nil || sobj == nil {
+		return ctx_ret
+	}
+	ccalls := ct.object_call_sigs(&c.store, cobj)
+	scalls := ct.object_call_sigs(&c.store, sobj)
+	if len(ccalls) != 1 || len(scalls) != 1 {
+		return ctx_ret
+	}
+	csig_ptr := ct.store_signature(&c.store, ccalls[0])
+	ssig_ptr := ct.store_signature(&c.store, scalls[0])
+	if csig_ptr == nil || ssig_ptr == nil || len(csig_ptr.type_params) == 0 || len(ssig_ptr.type_params) > 0 {
+		return ctx_ret
+	}
+	unwrapped := csig_ptr^
+	unwrapped.type_params = nil
+	unwrapped.target = ct.SIG_ID_NONE
+	unwrapped.mapper = ct.MAPPER_ID_NONE
+	sid, err := ct.store_add_signature(&c.store, unwrapped)
+	if err != nil {
+		return ctx_ret
+	}
+	obj_id, oerr := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if oerr != nil {
+		return ctx_ret
+	}
+	sigs := [1]ct.Sig_Id{sid}
+	_ = ct.object_freeze_members(&c.store, obj_id, nil, sigs[:])
+	return obj_id
+}
+
+// When passing a generic function value (e.g. `list: <T>(a: T) => T[]`, `box`, `zip`) to a
+// higher-order generic call whose Pass 0 / Pass 1 already supplied concrete/rigid types for
+// the callback's parameter types (e.g. `compose(list, box)` under `<T>(x: T) => Box<T[]>`),
+// instantiate the generic function argument against the partial contextual target signature!
+@(private = "file", require_results)
+_try_instantiate_generic_fn_arg_with_partial_ctx :: proc(
+	c: ^Checker,
+	arg_t: ct.Type_Id,
+	pt: ct.Type_Id,
+	tparams: []ct.Type_Id,
+	infos: []Inference_Info,
+	sig: ^ct.Signature,
+) -> (ct.Type_Id, bool) {
+	if arg_t < ct.TYPE_FIRST_DYNAMIC || pt < ct.TYPE_FIRST_DYNAMIC {
+		return ct.TYPE_NONE, false
+	}
+	if ct.store_kind(&c.store, arg_t) != .Object || ct.store_kind(&c.store, pt) != .Object {
+		return ct.TYPE_NONE, false
+	}
+	ensure_object_members_resolved(c, arg_t)
+	aobj := ct.store_object(&c.store, arg_t)
+	if aobj == nil {
+		return ct.TYPE_NONE, false
+	}
+	acalls := ct.object_call_sigs(&c.store, aobj)
+	if len(acalls) != 1 {
+		return ct.TYPE_NONE, false
+	}
+	asig := ct.store_signature(&c.store, acalls[0])
+	if asig == nil || len(asig.type_params) == 0 {
+		return ct.TYPE_NONE, false
+	}
+	pm := _build_partial_inference_mapper(c, tparams, infos, sig)
+	if pm == ct.MAPPER_ID_NONE {
+		return ct.TYPE_NONE, false
+	}
+	inst_pt := instantiate_type(c, pt, pm)
+	if inst_pt == ct.TYPE_NONE || ct.store_kind(&c.store, inst_pt) != .Object {
+		return ct.TYPE_NONE, false
+	}
+	ensure_object_members_resolved(c, inst_pt)
+	pobj := ct.store_object(&c.store, inst_pt)
+	if pobj == nil {
+		return ct.TYPE_NONE, false
+	}
+	pcalls := ct.object_call_sigs(&c.store, pobj)
+	if len(pcalls) != 1 {
+		return ct.TYPE_NONE, false
+	}
+	psig := ct.store_signature(&c.store, pcalls[0])
+	if psig == nil || len(psig.type_params) > 0 || !_sig_has_concrete_non_any_param(c, psig) {
+		return ct.TYPE_NONE, false
+	}
+	// Require all target params to be free of unfixed outer inference variables.
+	for p in psig.params {
+		if _type_mentions_any_info(c, p.type_id, infos, 0) {
+			return ct.TYPE_NONE, false
+		}
+	}
+	inst_sid, ok := instantiate_generic_sig_for_target(c, acalls[0], psig, false, false)
+	if !ok {
+		return ct.TYPE_NONE, false
+	}
+	new_obj, oerr := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if oerr != nil {
+		return ct.TYPE_NONE, false
+	}
+	sigs := [1]ct.Sig_Id{inst_sid}
+	_ = ct.object_freeze_members(&c.store, new_obj, nil, sigs[:])
+	return new_obj, true
 }
 
 @(private = "file", require_results)

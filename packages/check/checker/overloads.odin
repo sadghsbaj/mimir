@@ -740,6 +740,9 @@ _check_signature_call :: proc(
 	// `<K extends keyof T>(obj: T, key: K) => T[K]` -> `<K' extends keyof User>(...) => User[K']`).
 	if len(orig_sig.type_params) > 0 && sig.mapper != ct.MAPPER_ID_NONE {
 		ret_t = _rebind_returned_callable_tparams(c, ret_t, sig.mapper)
+		if !is_construct && call_ctx != ct.TYPE_NONE && (ta_node == nil || len(ta_node.params) == 0) {
+			ret_t = _propagate_generic_contextual_sig_to_return(c, ret_t, call_ctx)
+		}
 	}
 	// Wrap generic class constructor return type into interned `Type_Reference` `Foo<T>`.
 	if is_construct && len(orig_sig.type_params) > 0 && ct.store_kind(&c.store, ret_t) == .Object {
@@ -826,15 +829,7 @@ _sig_trimmed_fixed_min :: proc(c: ^Checker, sig: ^ct.Signature) -> int {
 
 @(private = "file", require_results)
 _sig_call_effective_arity :: proc(c: ^Checker, sig: ^ct.Signature) -> (min_args: int, max_fixed: int, unbounded: bool) {
-	eff_min, eff_max, eff_unbounded := _sig_effective_arity(c, sig)
-	if !sig.has_rest {
-		return _sig_trimmed_fixed_min(c, sig), eff_max, eff_unbounded
-	}
-	// When there is a rest param, only trim trailing `void` fixed params if the rest param adds 0 required elements.
-	if eff_min == int(sig.min_arg_count) {
-		return _sig_trimmed_fixed_min(c, sig), eff_max, eff_unbounded
-	}
-	return eff_min, eff_max, eff_unbounded
+	return _sig_effective_arity(c, sig)
 }
 
 // When all arity-compatible non-generic overload candidates fail on the exact same argument
@@ -946,9 +941,11 @@ _find_object_literal_failing_prop_span :: proc(
 	at, param_t: ct.Type_Id,
 	fallback: sp.Span,
 ) -> sp.Span {
-	if ct.store_kind(&c.store, at) != .Object {
+	ak := ct.store_kind(&c.store, at)
+	if ak != .Object && ak != .Intersection {
 		return fallback
 	}
+	is_fresh := ak == .Object && (.Fresh_Literal in ct.store_object_flags(&c.store, at))
 	for pk in obj_e.properties {
 		key_atom := str.ATOM_NONE
 		key_ok := false
@@ -976,7 +973,7 @@ _find_object_literal_failing_prop_span :: proc(
 		}
 		tgt_pt := _get_contextual_property_type(c, param_t, key_atom)
 		if tgt_pt == ct.TYPE_NONE {
-			if .Fresh_Literal in ct.store_object_flags(&c.store, at) {
+			if is_fresh {
 				return prop_span
 			}
 			continue
@@ -1141,12 +1138,57 @@ _check_spread_arg :: proc(
 }
 
 @(private = "file", require_results)
+_param_is_void_returning_callable :: proc(c: ^Checker, param_t: ct.Type_Id) -> bool {
+	if param_t == ct.TYPE_NONE {
+		return false
+	}
+	t := param_t
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil {
+			return false
+		}
+		found := ct.TYPE_NONE
+		for m in u.types {
+			if m == ct.TYPE_UNDEFINED || m == ct.TYPE_NULL {
+				continue
+			}
+			if found != ct.TYPE_NONE {
+				return false
+			}
+			found = m
+		}
+		if found == ct.TYPE_NONE {
+			return false
+		}
+		t = found
+	}
+	if ct.store_kind(&c.store, t) != .Object {
+		return false
+	}
+	ensure_object_members_resolved(c, t)
+	obj := ct.store_object(&c.store, t)
+	if obj == nil {
+		return false
+	}
+	cs := ct.object_call_sigs(&c.store, obj)
+	if len(cs) != 1 {
+		return false
+	}
+	sig := ct.store_signature(&c.store, cs[0])
+	return sig != nil && sig.return_type == ct.TYPE_VOID
+}
+
+@(private = "file", require_results)
 _arg_matches_param :: proc(
 	c: ^Checker,
 	arg_t, param_t: ct.Type_Id,
 	rel_kind: Relation_Kind,
 ) -> bool {
 	if !is_type_related_to(c, arg_t, param_t, rel_kind) {
+		if rel_kind == .Subtype && _param_is_void_returning_callable(c, param_t) && is_type_assignable_to(c, arg_t, param_t) {
+			return true
+		}
 		return false
 	}
 	// In Phase 1 (`.Subtype`), also enforce excess property checking on fresh object literals
@@ -1612,6 +1654,38 @@ _invalidate_contextual_arg_caches :: proc(
 // (e.g. `type Action = { kind: "a"; handler: (x: number) => void } | { kind: "b"; handler: (y: string) => void }`),
 // narrow the contextual union using any literal discriminant fields written in the object literal
 // BEFORE checking callbacks and remaining properties!
+@(private = "file", require_results)
+_type_is_unit_discriminant :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	if id == ct.TYPE_NONE {
+		return false
+	}
+	if (ct.store_flags(&c.store, id) & ct.TYPE_FLAGS_UNIT) != {} {
+		return true
+	}
+	if ct.store_kind(&c.store, id) == .Union {
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_UNIT) != {} {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_union_has_unit_discriminant_prop :: proc(c: ^Checker, members: []ct.Type_Id, key_atom: str.Atom) -> bool {
+	for m in members {
+		if prop, found := get_property_of_type(c, m, key_atom); found {
+			if _type_is_unit_discriminant(c, prop.type_id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 @(require_results)
 narrow_contextual_object_type :: proc(
 	c: ^Checker,
@@ -1619,7 +1693,7 @@ narrow_contextual_object_type :: proc(
 	e: ^ast.Object_Expr,
 	contextual: ct.Type_Id,
 ) -> ct.Type_Id {
-	if c == nil || e == nil || contextual == ct.TYPE_NONE {
+	if c == nil || e == nil || contextual == ct.TYPE_NONE || len(e.properties) == 0 {
 		return contextual
 	}
 	if ct.store_kind(&c.store, contextual) != .Union {
@@ -1629,58 +1703,83 @@ narrow_contextual_object_type :: proc(
 	if u == nil || len(u.types) < 2 {
 		return contextual
 	}
-	u_types := u.types
+
+	// Snapshot union members onto stack/heap BEFORE property lookups (store arrays may grow).
+	members_stack: [16]ct.Type_Id = ---
+	members, members_heap := _stack_or_heap_copy(u.types, members_stack[:], c.heap_alloc)
+	if len(members) != len(u.types) {
+		return contextual
+	}
+	defer if members_heap {
+		delete(members, c.heap_alloc)
+	}
 
 	Disc_Entry :: struct {
 		key: str.Atom,
 		val: ct.Type_Id,
 	}
 
-	// Pre-scan pure literal properties in `e.properties` (zero side effects, no recursive callback checks).
-	discs, d_err := make([dynamic]Disc_Entry, 0, 4, c.heap_alloc)
-	if d_err != nil {
+	discs_stack: [8]Disc_Entry = ---
+	discs_buf, discs_heap := _stack_or_heap_alloc(Disc_Entry, discs_stack[:], len(e.properties), c.heap_alloc)
+	if len(discs_buf) != len(e.properties) {
 		return contextual
 	}
-	defer delete(discs)
+	defer if discs_heap {
+		delete(discs_buf, c.heap_alloc)
+	}
+	discs_len := 0
 
+	// Pre-scan pure literal properties in `e.properties` (zero side effects, no recursive callback checks).
 	for pk in e.properties {
 		op, is_op := pk.(^ast.Object_Property)
 		if !is_op || op == nil || (.Computed in op.flags) {
-			continue
-		}
-		lit_t, is_lit := _try_eval_pure_literal_expr(c, file_id, op.value)
-		if !is_lit {
 			continue
 		}
 		key_atom, key_ok := _property_key_atom(c, file_id, ast.object_property_key(op), false)
 		if !key_ok || key_atom == str.ATOM_NONE {
 			continue
 		}
-		_, _ = append(&discs, Disc_Entry{key = key_atom, val = lit_t})
+		inner_val := ast.expr_without_parens(op.value)
+		if inner_val == nil {
+			continue
+		}
+		// Only evaluate Ident_Ref / Static_Member_Expr property values when `key_atom` is
+		// actually a unit-typed discriminant property on at least one union member
+		// (skips non-discriminant properties like `user` / `at` in O(1)!).
+		#partial switch _ in inner_val {
+		case ^ast.Ident_Ref, ^ast.Static_Member_Expr:
+			if !_union_has_unit_discriminant_prop(c, members, key_atom) {
+				continue
+			}
+		}
+		lit_t, is_lit := _try_eval_pure_literal_expr(c, file_id, inner_val)
+		if !is_lit {
+			continue
+		}
+		discs_buf[discs_len] = Disc_Entry{key = key_atom, val = lit_t}
+		discs_len += 1
 	}
 
-	if len(discs) == 0 {
+	if discs_len == 0 {
 		return contextual
 	}
+	discs := discs_buf[:discs_len]
 
-	// Snapshot union members because `get_property_of_type` may grow store arrays.
-	members, m_err := make([]ct.Type_Id, len(u_types), c.heap_alloc)
-	if m_err != nil {
+	surviving_stack: [16]ct.Type_Id = ---
+	surviving_buf, surviving_heap := _stack_or_heap_alloc(ct.Type_Id, surviving_stack[:], len(members), c.heap_alloc)
+	if len(surviving_buf) != len(members) {
 		return contextual
 	}
-	defer delete(members, c.heap_alloc)
-	copy(members, u_types)
-
-	surviving, s_err := make([dynamic]ct.Type_Id, 0, len(members), c.heap_alloc)
-	if s_err != nil {
-		return contextual
+	defer if surviving_heap {
+		delete(surviving_buf, c.heap_alloc)
 	}
-	defer delete(surviving)
+	surviving_len := 0
 
 	for m in members {
 		mf := ct.store_flags(&c.store, m)
 		if (mf & ct.Type_Flags{.Any, .Unknown, .Error_Flag}) != {} {
-			_, _ = append(&surviving, m)
+			surviving_buf[surviving_len] = m
+			surviving_len += 1
 			continue
 		}
 		matches_all := true
@@ -1697,20 +1796,29 @@ narrow_contextual_object_type :: proc(
 				matches_all = false
 				break
 			}
-			if !is_type_assignable_to(c, d.val, prop.type_id) {
+			prop_check_t := prop.type_id
+			if could_contain_type_variables(c, prop_check_t) {
+				if base_c := get_base_constraint_type(c, prop_check_t); base_c != ct.TYPE_NONE && base_c != ct.TYPE_ERROR {
+					prop_check_t = base_c
+				} else {
+					continue
+				}
+			}
+			if !is_type_assignable_to(c, d.val, prop_check_t) {
 				matches_all = false
 				break
 			}
 		}
 		if matches_all {
-			_, _ = append(&surviving, m)
+			surviving_buf[surviving_len] = m
+			surviving_len += 1
 		}
 	}
 
-	if len(surviving) == 0 || len(surviving) == len(members) {
+	if surviving_len == 0 || surviving_len == len(members) {
 		return contextual
 	}
-	narrowed, _ := ct.make_union(&c.store, surviving[:])
+	narrowed, _ := ct.make_union(&c.store, surviving_buf[:surviving_len])
 	return narrowed
 }
 
@@ -1768,6 +1876,23 @@ _try_eval_pure_literal_expr :: proc(c: ^Checker, file_id: binder.File_Id, expr: 
 		if e != nil && file_id != binder.FILE_ID_NONE {
 			t := _get_cached_node_type(c, file_id, e.id)
 			if t == ct.TYPE_NONE {
+				// Fast-bail before running uncached `check_expr` + CFA if the resolved symbol's
+				// cached type is a concrete `.Object` or non-unit primitive (cannot yield a unit discriminant).
+				if atom, ok := lookup_pb_atom(c, e.name); ok {
+					sym := binder.resolve_name(c.pb, file_id, e.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+					if sym != binder.SYMBOL_ID_NONE && int(sym) < len(c.symbol_types) {
+						if st := c.symbol_types[sym]; st != ct.TYPE_NONE {
+							sh := ct.store_header(&c.store, st)
+							if sh != nil && (sh.kind == .Object ||
+								((sh.flags & ct.TYPE_FLAGS_UNIT) == {} &&
+									sh.kind != .Union && sh.kind != .Type_Parameter &&
+									sh.kind != .Indexed_Access && sh.kind != .Conditional &&
+									sh.kind != .Substitution && st != ct.TYPE_BOOLEAN)) {
+								return ct.TYPE_NONE, false
+							}
+						}
+					}
+				}
 				save_diags := c.diags
 				c.diags = nil
 				c.flow_state.eval_depth += 1
@@ -1803,6 +1928,83 @@ _try_eval_pure_literal_expr :: proc(c: ^Checker, file_id: binder.File_Id, expr: 
 		}
 	}
 	return ct.TYPE_NONE, false
+}
+
+// Re-attach generic contextual signature type parameters `<A...>` onto an instantiated
+// non-generic callable return type when Pass 0 inferred outer type parameters from `<A...>`
+// (e.g. `const f: <A>(x: A) => A[] = wrap(list)` or `const g: <A, B>(b: B, a: A) => [A, B] = flip(zip)`).
+@(private = "file", require_results)
+_propagate_generic_contextual_sig_to_return :: proc(
+	c: ^Checker,
+	ret_t: ct.Type_Id,
+	call_ctx: ct.Type_Id,
+) -> ct.Type_Id {
+	if ret_t < ct.TYPE_FIRST_DYNAMIC || call_ctx < ct.TYPE_FIRST_DYNAMIC {
+		return ret_t
+	}
+	ch := ct.store_header(&c.store, call_ctx)
+	rh := ct.store_header(&c.store, ret_t)
+	if ch == nil || ch.kind != .Object || rh == nil || rh.kind != .Object ||
+		(.Class in rh.object_flags) || (.Interface in rh.object_flags) || (.Reference in rh.object_flags) {
+		return ret_t
+	}
+	ensure_object_members_resolved(c, call_ctx)
+	cobj := ct.store_object(&c.store, call_ctx)
+	robj := ct.store_object(&c.store, ret_t)
+	if cobj == nil || robj == nil {
+		return ret_t
+	}
+	ccalls := ct.object_call_sigs(&c.store, cobj)
+	rcalls := ct.object_call_sigs(&c.store, robj)
+	if len(ccalls) != 1 || len(rcalls) != 1 {
+		return ret_t
+	}
+	csig_ptr := ct.store_signature(&c.store, ccalls[0])
+	rsig_ptr := ct.store_signature(&c.store, rcalls[0])
+	if csig_ptr == nil || rsig_ptr == nil || len(csig_ptr.type_params) == 0 || len(rsig_ptr.type_params) > 0 {
+		return ret_t
+	}
+	csig_tps := csig_ptr.type_params
+	rsig := rsig_ptr^
+	mentions_any := false
+	for tp in csig_tps {
+		if _type_mentions_target_tp(c, rsig.return_type, tp, 0) {
+			mentions_any = true
+			break
+		}
+		for p in rsig.params {
+			if _type_mentions_target_tp(c, p.type_id, tp, 0) {
+				mentions_any = true
+				break
+			}
+		}
+		if mentions_any {
+			break
+		}
+	}
+	if !mentions_any {
+		return ret_t
+	}
+	tp_stack: [8]ct.Type_Id = ---
+	tp_snap, tp_heap := _stack_or_heap_copy(csig_tps, tp_stack[:], c.heap_alloc)
+	defer if tp_heap {
+		delete(tp_snap, c.heap_alloc)
+	}
+	new_sig := rsig
+	new_sig.type_params = tp_snap
+	new_sig.target = ct.SIG_ID_NONE
+	new_sig.mapper = ct.MAPPER_ID_NONE
+	new_sid, add_err := ct.store_add_signature(&c.store, new_sig)
+	if add_err != nil {
+		return ret_t
+	}
+	new_obj, obj_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if obj_err != nil {
+		return ret_t
+	}
+	sigs := [1]ct.Sig_Id{new_sid}
+	_ = ct.object_freeze_members(&c.store, new_obj, nil, sigs[:])
+	return new_obj
 }
 
 // =============================================================================

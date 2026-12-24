@@ -436,3 +436,105 @@ test_fc4_official_ts_inference_cases :: proc(t: ^testing.T) {
 	defer check_memory_result_destroy(&res2)
 	_fc4_expect_ok(t, &res2, "official_generic_sig_and_predicate_inference")
 }
+
+// =============================================================================
+// 7. R2-C Inference Parity Regressions (C4, C5, C6, C9, C11)
+// =============================================================================
+
+@(test)
+test_r2c_inference_parity_fixes :: proc(t: ^testing.T) {
+	// C4: Unconstrained type-param fallback is `unknown` even under `!strictNullChecks`
+	// (`objectLiteralContextualTyping.ts`), while `.toString()` still works under `!strictNullChecks`.
+	{
+		cfg := program.DEFAULT_LOAD_CONFIG
+		cfg.options.strict_null_checks = false
+		cfg.options.present = {.Strict_Null_Checks}
+		res_err := _fc4_check(`
+			declare function bar<T>(param: { x?: T }): T;
+			var b = bar({});
+			var b: {};
+		`, cfg)
+		defer check_memory_result_destroy(&res_err)
+		_fc4_expect_code(t, &res_err, diag.DIAG_T_TYPE_NOT_ASSIGNABLE, "c4_unconstrained_unknown_ts2403")
+
+		res_ok := _fc4_check(`
+			declare var a: { <T>(): T };
+			var r: string = a().toString();
+			void r;
+		`, cfg)
+		defer check_memory_result_destroy(&res_ok)
+		_fc4_expect_ok(t, &res_ok, "c4_nonstrict_unknown_tostring")
+	}
+
+	// C5: Reverse homomorphic mapped inference over union property types (`isomorphicMappedTypeInference.ts`).
+	{
+		res := _fc4_check(`
+			type Box<T> = { value: T };
+			type Boxified<T> = { [P in keyof T]: Box<T[P]> };
+			declare function box<T>(x: T): Box<T>;
+			declare function unboxify<T extends object>(obj: Boxified<T>): T;
+			declare function makeRecord<T, K extends string>(obj: { [P in K]: T }): { [P in K]: T };
+			const b = makeRecord({ a: box(42), b: box("hello"), c: box(true) });
+			const v = unboxify(b);
+			const x: string | number | boolean = v.a;
+			void x;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc4_expect_ok(t, &res, "c5_reverse_homomorphic_union_prop")
+	}
+
+	// C6: Preserve non-widened enum literal when `widen_lit == false` (`literalTypeWidening.ts`).
+	{
+		res := _fc4_check(`
+			declare function f<T>(x: T): NonNullable<T>;
+			enum E { A, B }
+			const a = f(E.A);
+			const b: E.A = a;
+			void b;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc4_expect_ok(t, &res, "c6_preserve_non_widened_enum_literal")
+	}
+
+	// C9: Higher-order generic contextual signature propagation (`genericContextualTypes1.ts`).
+	{
+		res := _fc4_check(`
+			type Box<T> = { value: T };
+			declare function wrap<A, B>(f: (a: A) => B): (a: A) => B;
+			declare function compose<A, B, C>(f: (a: A) => B, g: (b: B) => C): (a: A) => C;
+			declare function list<T>(a: T): T[];
+			declare function box<V>(x: V): Box<V>;
+			declare function identity<T>(x: T): T;
+			declare function zip<A, B>(a: A, b: B): [A, B];
+			declare function flip<X, Y, Z>(f: (x: X, y: Y) => Z): (y: Y, x: X) => Z;
+			const arrayMap = <T, U>(f: (x: T) => U) => (a: T[]) => a.map(f);
+			const arrayFilter = <T>(f: (x: T) => boolean) => (a: T[]) => a.filter(f);
+
+			const f01: <A>(x: A) => A[] = x => [x];
+			const f02: <A>(x: A) => A[] = wrap(list);
+			const f03: <A>(x: A) => A[] = wrap(x => [x]);
+			const f10: <T>(x: T) => Box<T[]> = compose(a => list(a), b => box(b));
+			const f11: <T>(x: T) => Box<T[]> = compose(list, box);
+			const f21: <A>(a: A[]) => A[][] = arrayMap(x => [x]);
+			const f22: <A>(a: A[]) => A[] = arrayMap(identity);
+			const f23: <A>(a: A[]) => Box<A>[] = arrayMap(value => ({ value }));
+			const f31: <T extends Box<number>>(a: T[]) => T[] = arrayFilter(x => x.value > 10);
+			const f40: <A, B>(b: B, a: A) => [A, B] = flip(zip);
+			void [f01, f02, f03, f10, f11, f21, f22, f23, f31, f40];
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc4_expect_ok(t, &res, "c9_generic_contextual_types")
+	}
+
+	// C11: Nested `Promise.then` self-referential union stripping (`hono/src/utils/html.ts:188`).
+	{
+		res := _fc4_check(`
+			declare const p1: Promise<(string | undefined)[]>;
+			declare const p2: Promise<string>;
+			const resStr: Promise<string> = p1.then((_res) => p2.then(() => "ok"));
+			void resStr;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc4_expect_ok(t, &res, "c11_nested_promise_then_self_ref_strip")
+	}
+}

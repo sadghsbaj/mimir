@@ -463,3 +463,278 @@ test_fc5_official_ts_mixins_never_accessors_generators :: proc(t: ^testing.T) {
 		_fc5_expect_code(t, &res, diag.DIAG_T_IMPLICIT_ANY)
 	}
 }
+
+// =============================================================================
+// 6. R2-C Parity Regressions (C1, C2, C3, C7, C8, C10, C11)
+// =============================================================================
+
+@(test)
+test_r2c_terminating_fn_expr_never_and_async_ctx :: proc(t: ^testing.T) {
+	// C1: Arrow / function expression with terminating body infers `never`;
+	// async terminating arrow infers `Promise<never>`; object method stays `void`.
+	{
+		res := _fc5_check(`
+			const fail = () => { throw new Error("boom"); };
+			const r1: never = fail();
+			const failFn = function () { throw new Error("boom"); };
+			const r2: never = failFn();
+			const failAsync = async () => { throw new Error("boom"); };
+			const r3: Promise<never> = failAsync();
+			const obj = { m() { throw new Error("boom"); } };
+			const r4: void = obj.m();
+			void [r1, r2, r3, r4];
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+
+	// C8: Async contextual `void` return typing + `await` contextual `PromiseLike<T>`.
+	{
+		res := _fc5_check(`
+			interface Obj { key: "value"; }
+			async function fn4(): Promise<Obj> {
+				return await new Promise((resolve) => {
+					resolve({ key: "value" });
+				});
+			}
+			type Func = (done: () => void) => void;
+			type AsyncFunc = () => PromiseLike<any>;
+			interface TestFn {
+				(title: string, fn?: Func): void;
+				(title: string, fn?: AsyncFunc): void;
+			}
+			declare const test: TestFn;
+			test("async-void", async () => {
+				return new Promise((resolve, reject) => {
+					if (Math.random() > 0.5) {
+						resolve();
+					} else {
+						reject(new Error("fail"));
+					}
+				});
+			});
+			void fn4;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+}
+
+@(test)
+test_r2c_c2_implicit_any_and_c3_private_assert_and_c7_array_widening :: proc(t: ^testing.T) {
+	non_strict_nia := program.DEFAULT_LOAD_CONFIG
+	non_strict_nia.options = tsconfig.Compiler_Options{
+		strict_null_checks = false,
+		no_implicit_any    = true,
+		present            = {.Strict_Null_Checks, .No_Implicit_Any},
+	}
+
+	// C2a: wideningTuples7.ts (TS7010) emits implicit_any_return; wideningTuples2.ts (contextual return) does NOT.
+	{
+		res := _fc5_check(`
+			var foo = function bar() {
+				let intermediate: [string];
+				return intermediate = [undefined];
+			};
+			void foo;
+		`, non_strict_nia)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_code(t, &res, diag.DIAG_T_IMPLICIT_ANY)
+	}
+	{
+		res := _fc5_check(`
+			var foo: () => [any] = function bar() {
+				let intermediate = bar();
+				intermediate = [""];
+				return [undefined];
+			};
+			void foo;
+		`, non_strict_nia)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+
+	// C2b: generatorTypeCheck48.ts (TS7055): bare `yield;` emits; `yield undefined;` does NOT.
+	{
+		res := _fc5_check(`
+			function* g() { yield; }
+			void g;
+		`, non_strict_nia)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_code(t, &res, diag.DIAG_T_IMPLICIT_ANY)
+	}
+	{
+		res := _fc5_check(`
+			function* h() { yield undefined; }
+			void h;
+		`, non_strict_nia)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+
+	// C2c: usingDeclarationsWithObjectLiterals2.ts (TS7018): uncontextualized `value: null` emits.
+	{
+		res := _fc5_check(`
+			const o = { value: null };
+			void o;
+		`, non_strict_nia)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_code(t, &res, diag.DIAG_T_IMPLICIT_ANY)
+	}
+
+	// C3: Private property one-way assignability in type assertions (`objectTypesIdentityWithPrivates3.ts`).
+	{
+		res := _fc5_check(`
+			interface T1 {}
+			interface T2 { z: number }
+			class C1<T> { private x: any; }
+			class C2 extends C1<T1> { y: any; }
+			declare var c1: C1<T2>;
+			const okCast = <C2>c1;
+			void okCast;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+	{
+		res := _fc5_check(`
+			interface T1 {}
+			interface T2 { z: number }
+			class C3<T> { private x!: T; }
+			class C4 extends C3<T1> { y: any; }
+			declare var c3: C3<T2>;
+			const badCast = <C4>c3;
+			void badCast;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_code(t, &res, diag.DIAG_T_INVALID_ASSERTION)
+	}
+
+	// C7: Nested array literal widening order under `!strictNullChecks` (`arrayLiteralWidened.ts`).
+	{
+		non_strict := program.DEFAULT_LOAD_CONFIG
+		non_strict.options = tsconfig.Compiler_Options{
+			strict_null_checks = false,
+			no_implicit_any    = false,
+			present            = {.Strict_Null_Checks, .No_Implicit_Any},
+		}
+		res := _fc5_check(`
+			var a = [];
+			var a = [null, null];
+			var a = [undefined, undefined];
+			var b = [[], [null, null]];
+			var b = [[], []];
+			var c = [[[]]];
+			var c = [[[null]], [undefined]];
+			void [a, b, c];
+		`, non_strict)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+}
+
+@(test)
+test_r2c_c10_and_c11_oss_parity_fixes :: proc(t: ^testing.T) {
+	// C10: Overloaded contextual signatures (generic + disjoint params), arity-filtered union
+	// contextual signatures, and default-init contextual parameter `undefined` stripping.
+	{
+		res := _fc5_check(`
+			// Generic overloaded contextual signature (Hono SSGParamsMiddleware)
+			interface Env { Variables: Record<string, unknown> }
+			interface Ctx<E extends Env = Env> { env: E }
+			type MW<E extends Env = Env> = (c: Ctx<E>, next: () => Promise<void>) => Promise<void>;
+			interface SSG {
+				<E extends Env = Env>(gen: (c: Ctx<E>) => string[]): MW<E>;
+				<E extends Env = Env>(params: string[]): MW<E>;
+			}
+			const ssg: SSG = (params) => async (c, next) => {
+				const xs: string[] = Array.isArray(params) ? params : params(c);
+				await next();
+				void xs;
+			};
+
+			// Disjoint overloaded contextual signature (Kysely AddIndexNodeFactory)
+			interface Node { kind: "N"; a?: number; b?: string }
+			interface Factory {
+				clone(n: Node, p: { a: number }): Node;
+				clone(n: Node, p: { b: string }): Node;
+			}
+			const f: Factory = {
+				clone(n, p) { return { ...n, ...p }; },
+			};
+
+			// Arity-filtered union contextual signature (Hono UpgradeWebSocket)
+			type UpgradeResult = ((c: Ctx, next: () => Promise<void>) => Promise<void>) | (() => Promise<void>);
+			function makeUpgrade(flag: boolean): UpgradeResult {
+				if (flag) {
+					return async function up(c, next) {
+						await next();
+						void c;
+					};
+				}
+				return async () => {};
+			}
+
+			// Default-init contextual param strips 'undefined' (Kysely AggregateFunctionNode/MatchedNode)
+			interface AggFactory {
+				create(name: string, items?: readonly string[]): { name: string; items: readonly string[] };
+			}
+			const agg: AggFactory = {
+				create(name, items = []) {
+					return { name, items };
+				},
+			};
+
+			void [ssg, f, makeUpgrade, agg];
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+
+	// C11: Non-null assertion `!` on instantiable indexed access (`zod/v4/core/util.ts:1228`),
+	// object-literal spread mismatch span (`kysely/mssql-driver.ts:66`), and union literal prop
+	// preservation in overloaded generic call (`hono/ip-restriction/index.ts:233`).
+	{
+		res := _fc5_check(`
+			// 1. Non-null assertion on instantiable mapped indexed access
+			function derived<T>(computes: { [K in keyof T]?: (inst: T) => T[K] }, inst: T) {
+				for (const key in computes) {
+					const compute = computes[key]!;
+					const v = compute(inst);
+					void v;
+				}
+			}
+
+			// 2. Object literal with spread elaborates mismatch onto failing property (for @ts-ignore)
+			interface PoolOpts {
+				min?: number;
+				create: () => Promise<number>;
+				validate: (n: number) => boolean;
+			}
+			declare class Pool { constructor(opts: PoolOpts); }
+			declare const baseOpts: Partial<PoolOpts>;
+			const pool = new Pool({
+				...baseOpts,
+				create: async () => 1,
+				// @ts-ignore async validate intentionally returns Promise<boolean>
+				validate: async (n) => n > 0,
+			});
+
+			// 3. Overloaded generic union literal prop preservation (Hono TextRespond)
+			type Status = 200 | 403 | 404;
+			interface Init<T extends Status = Status> { status?: T; }
+			interface Resp { status: number; headers: Record<string, string>; }
+			type RespOrInit<T extends Status = Status> = Init<T> | Resp;
+			interface TextRespond {
+				<T extends string, U extends Status = Status>(text: T, status?: U): Resp;
+				<T extends string, U extends Status = Status>(text: T, init?: RespOrInit<U>): Resp;
+			}
+			declare const text: TextRespond;
+			const resp: Resp = text("Forbidden", { status: 403 });
+
+			void [derived, pool, resp];
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+}
