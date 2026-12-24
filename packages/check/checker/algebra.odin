@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package checker
 
+import "core:math"
 import "core:mem"
 import "core:strconv"
 import "core:strings"
@@ -18,10 +19,16 @@ INSTANTIATION_DEPTH_LIMIT :: 100
 TAIL_RECURSION_CAP :: 1000
 TEMPLATE_CROSS_PRODUCT_CAP :: 100_000
 TUPLE_DISTRIBUTION_CAP :: 256
+MAX_TUPLE_ELEMENTS :: 10_000
+MAX_TEMPLATE_STRING_BYTES :: 262_144
+MAX_MAPPED_EVAL_DEPTH :: 16
+MAX_RECURSIVE_MAPPED_EVAL_DEPTH :: 2
+MAX_CHECKER_TYPES :: 1_000_000
+MAX_CHECKER_BYTES :: uint(512 * mem.Megabyte)
 
 @(private = "package")
 _emit_complexity_limit_once :: proc(c: ^Checker, span: sp.Span, tag: string) {
-	if c == nil || c.complexity_limit_emitted {
+	if c == nil || c.diags == nil || c.complexity_limit_emitted {
 		return
 	}
 	c.complexity_limit_emitted = true
@@ -42,10 +49,20 @@ _bump_instantiation_budget :: proc(c: ^Checker, span: sp.Span = {}) -> bool {
 	if c == nil {
 		return true
 	}
+	if c.oom {
+		return false
+	}
 	c.instantiation_count += 1
 	if c.instantiation_count > INSTANTIATION_COUNT_BUDGET {
 		_emit_complexity_limit_once(c, span, "instantiation_budget_limit")
 		return false
+	}
+	if (c.instantiation_count & 4095) == 0 {
+		if ct.store_type_count(&c.store) > MAX_CHECKER_TYPES || checker_estimated_bytes(c) > MAX_CHECKER_BYTES {
+			c.oom = true
+			_emit_complexity_limit_once(c, span, "checker_memory_limit")
+			return false
+		}
 	}
 	return true
 }
@@ -104,13 +121,15 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 	}
 
 	if h.kind == .Mapped {
-		// Lazy `keyof` on concrete non-remapped Mapped types (`Partial<Big>`, `Pick<Big, K>`,
-		// `Omit<Big, K>`, `Record<K, V>`) without materializing all `N` mapped property types!
-		if md := ct.store_mapped(&c.store, target); md != nil && md.resolved_object == ct.TYPE_NONE && md.name_type == ct.TYPE_NONE && md.constraint_type != ct.TYPE_NONE {
+		// Per TypeScript (`getIndexTypeForMappedType`): `keyof { [P in C]: V }` (without `as` remapping)
+		// simplifies directly via `C` even if `resolved_object` was already materialized — preserving
+		// `keyof Record<string, V> == string` and `keyof Readonly<Record<string, V>> == string`!
+		if md := ct.store_mapped(&c.store, target); md != nil && md.name_type == ct.TYPE_NONE && md.constraint_type != ct.TYPE_NONE {
 			data := md^
 			if idx := ct.store_index_type(&c.store, data.constraint_type); idx != nil {
 				hs := _unwrap_algebra_wrapper(c, _mapped_resolve_index_target(c, data, idx.target))
-				if ct.store_kind(&c.store, hs) == .Object && !_is_instantiable_type(c, hs) {
+				hk := ct.store_kind(&c.store, hs)
+				if (hk == .Object || hk == .Mapped) && !_is_instantiable_type(c, hs) {
 					return eval_keyof_type(c, hs)
 				}
 			} else if con_keys, ok := _keyof_concrete_mapped_constraint(c, data.constraint_type); ok {
@@ -122,6 +141,9 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 			return eval_keyof_type(c, resolved)
 		}
 		// `keyof { [P in C]: V }` (without `as` key remapping) simplifies directly to `C`!
+		// With `as NameType` remapping, defer `Index(target)` so generic instantiations
+		// evaluate `as NameType` per-key (`RequiredKeysOf<PartialObj> == "b"`), while
+		// `_get_base_constraint_type_depth(.Index)` computes the upper-bound constraint `N[P := C]`!
 		if md := ct.store_mapped(&c.store, target); md != nil && md.name_type == ct.TYPE_NONE && md.constraint_type != ct.TYPE_NONE {
 			con := md.constraint_type
 			if con == ct.TYPE_ANY {
@@ -346,11 +368,21 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 			lit, _ := ct.make_string_literal(&c.store, p.name, kstr)
 			_, _ = append(&keys, lit)
 		}
+		is_mapped_obj := false
+		if _has_real_decl(obj.decl) {
+			if df := binder.get_file(c.pb, obj.decl.file); df != nil && int(obj.decl.node) < len(df.nodes) {
+				if mt, is_mt := df.nodes[obj.decl.node].(^ast.Ts_Mapped_Type); is_mt && mt != nil && mt.name_type == nil {
+					is_mapped_obj = true
+				}
+			}
+		}
 		for i in 0 ..< idx_count {
 			idx_info := member_builder_live_index_infos(c, target)[i] if is_live_resolving else ct.object_index_infos(&c.store, ct.store_object(&c.store, target))[i]
 			if idx_info.key_type == ct.TYPE_STRING {
 				_, _ = append(&keys, ct.TYPE_STRING)
-				_, _ = append(&keys, ct.TYPE_NUMBER)
+				if !is_mapped_obj {
+					_, _ = append(&keys, ct.TYPE_NUMBER)
+				}
 			} else {
 				_, _ = append(&keys, idx_info.key_type)
 			}
@@ -517,18 +549,29 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 		// MUST stay deferred until instantiated per key so `keyof T` distributes over individual keys!
 		if md := ct.store_mapped(&c.store, obj_t); md != nil {
 			data := md^
+			con := data.constraint_type
+			if data.mapper != ct.MAPPER_ID_NONE && con != ct.TYPE_NONE {
+				con = instantiate_type(c, con, data.mapper)
+			}
 			if data.name_type == ct.TYPE_NONE &&
-				(idx_t == data.constraint_type || is_type_assignable_to(c, idx_t, data.constraint_type)) {
+				(idx_t == con || is_type_assignable_to(c, idx_t, con)) {
 				tk := ct.store_kind(&c.store, data.template_type)
-				can_simplify := false
-				if data.template_type == data.type_param {
-					can_simplify = true
-				} else if tk == .Indexed_Access {
-					if ia := ct.store_indexed_access(&c.store, data.template_type); ia != nil && ia.index_type == data.type_param {
-						can_simplify = !_type_mentions_any_param(c, ia.object_type, {data.type_param}, 0)
+				// A single concrete unit key (e.g. `"tables"` on `{ [T in "tables" | Deferred]: ... }`)
+				// has cardinality 1, so substituting `P := idx_t` into any template is sound even when
+				// other union members of `con` remain deferred!
+				is_unit_key := (ct.store_flags(&c.store, idx_t) & ct.TYPE_FLAGS_UNIT) != {} &&
+					!_is_instantiable_type(c, idx_t)
+				can_simplify := is_unit_key
+				if !can_simplify {
+					if data.template_type == data.type_param {
+						can_simplify = true
+					} else if tk == .Indexed_Access {
+						if ia := ct.store_indexed_access(&c.store, data.template_type); ia != nil && ia.index_type == data.type_param {
+							can_simplify = !_type_mentions_any_param(c, ia.object_type, {data.type_param}, 0)
+						}
+					} else if tk != .Conditional && tk != .Mapped && !could_contain_type_variables(c, data.template_type) {
+						can_simplify = true
 					}
-				} else if tk != .Conditional && tk != .Mapped && !could_contain_type_variables(c, data.template_type) {
-					can_simplify = true
 				}
 				if can_simplify {
 					sub_m: ct.Mapper_Id
@@ -911,6 +954,10 @@ eval_tuple_type :: proc(
 		t, _ := ct.make_tuple_type(&c.store, nil, nil, nil, is_readonly)
 		return t
 	}
+	if len(raw_elems) > MAX_TUPLE_ELEMENTS {
+		_emit_complexity_limit_once(c, span, "tuple_element_limit")
+		return ct.TYPE_ERROR
+	}
 
 	// Precompute cumulative variadic union cross-product upfront and check for `...never`.
 	// Rejects >= TEMPLATE_CROSS_PRODUCT_CAP (100,000) with TS2590 and skips distribution > TUPLE_DISTRIBUTION_CAP (256).
@@ -1004,6 +1051,7 @@ eval_tuple_type :: proc(
 	}
 
 	has_any_name := false
+	merged_adjacent_rest := false
 	for el, i in raw_elems {
 		ef := raw_flags[i] if i < len(raw_flags) else ct.Tuple_Elem_Flags{.Required}
 		en := raw_names[i] if i < len(raw_names) else str.ATOM_NONE
@@ -1014,9 +1062,20 @@ eval_tuple_type :: proc(
 			if ct.store_kind(&c.store, u_el) == .Tuple {
 				sub := ct.store_tuple(&c.store, u_el)
 				if sub != nil {
+					if len(out_elems) + len(sub.elem_types) > MAX_TUPLE_ELEMENTS {
+						_emit_complexity_limit_once(c, span, "tuple_element_limit")
+						return ct.TYPE_ERROR
+					}
 					for se, si in sub.elem_types {
 						sf := sub.elem_flags[si] if si < len(sub.elem_flags) else ct.Tuple_Elem_Flags{.Required}
 						sn := sub.elem_names[si] if si < len(sub.elem_names) else str.ATOM_NONE
+						if (.Rest in sf) && len(out_flags) > 0 && (.Rest in out_flags[len(out_flags) - 1]) {
+							// Merge adjacent `.Rest` elements: `[...A[], ...B[]]` -> `[...(A | B)[]]`.
+							merged_el, _ := ct.make_union2(&c.store, out_elems[len(out_elems) - 1], se)
+							out_elems[len(out_elems) - 1] = merged_el
+							merged_adjacent_rest = true
+							continue
+						}
 						if sn != str.ATOM_NONE {
 							has_any_name = true
 						}
@@ -1027,8 +1086,18 @@ eval_tuple_type :: proc(
 					continue
 				}
 			}
-			// Convert concrete array spreads (`...number[]`) to `.Rest(number)`.
+			// Convert concrete array spreads (`...number[]`) to `.Rest(number)`, merging adjacent `.Rest`s.
 			if arr_el, _, is_arr := get_array_element_type(c, u_el); is_arr {
+				if len(out_flags) > 0 && (.Rest in out_flags[len(out_flags) - 1]) {
+					merged_el, _ := ct.make_union2(&c.store, out_elems[len(out_elems) - 1], arr_el)
+					out_elems[len(out_elems) - 1] = merged_el
+					merged_adjacent_rest = true
+					continue
+				}
+				if len(out_elems) >= MAX_TUPLE_ELEMENTS {
+					_emit_complexity_limit_once(c, span, "tuple_element_limit")
+					return ct.TYPE_ERROR
+				}
 				if en != str.ATOM_NONE {
 					has_any_name = true
 				}
@@ -1038,6 +1107,15 @@ eval_tuple_type :: proc(
 				continue
 			}
 			if u_el == ct.TYPE_ANY {
+				if len(out_flags) > 0 && (.Rest in out_flags[len(out_flags) - 1]) {
+					out_elems[len(out_elems) - 1] = ct.TYPE_ANY
+					merged_adjacent_rest = true
+					continue
+				}
+				if len(out_elems) >= MAX_TUPLE_ELEMENTS {
+					_emit_complexity_limit_once(c, span, "tuple_element_limit")
+					return ct.TYPE_ERROR
+				}
 				if en != str.ATOM_NONE {
 					has_any_name = true
 				}
@@ -1048,12 +1126,28 @@ eval_tuple_type :: proc(
 			}
 		}
 
+		if (.Rest in ef) && len(out_flags) > 0 && (.Rest in out_flags[len(out_flags) - 1]) {
+			merged_el, _ := ct.make_union2(&c.store, out_elems[len(out_elems) - 1], el)
+			out_elems[len(out_elems) - 1] = merged_el
+			merged_adjacent_rest = true
+			continue
+		}
+		if len(out_elems) >= MAX_TUPLE_ELEMENTS {
+			_emit_complexity_limit_once(c, span, "tuple_element_limit")
+			return ct.TYPE_ERROR
+		}
 		if en != str.ATOM_NONE {
 			has_any_name = true
 		}
 		_, _ = append(&out_elems, el)
 		_, _ = append(&out_flags, ef)
 		_, _ = append(&out_names, en)
+	}
+
+	// Collapse merged adjacent unbounded variadic array spreads `[...A[], ...B[]]` -> `(A | B)[]`
+	// (while preserving single `[...T[]]` tuple contextualization in destructuring).
+	if merged_adjacent_rest && len(out_elems) == 1 && (.Rest in out_flags[0]) && !has_any_name {
+		return make_array_type(c, out_elems[0], is_readonly)
 	}
 
 	names_arg := out_names[:] if has_any_name else nil
@@ -1211,29 +1305,17 @@ _keyof_concrete_mapped_constraint :: proc(c: ^Checker, con_in: ct.Type_Id) -> (c
 		if u == nil {
 			return ct.TYPE_NONE, false
 		}
-		has_string := false
 		for m in u.types {
 			mf := ct.store_flags(&c.store, m)
 			if (mf & ct.Type_Flags{.String_Literal, .Number_Literal, .String, .Number, .ES_Symbol, .Unique_ES_Symbol, .Template_Literal}) == {} {
 				return ct.TYPE_NONE, false
 			}
-			if m == ct.TYPE_STRING {
-				has_string = true
-			}
-		}
-		if has_string {
-			res, _ := ct.make_union2(&c.store, con, ct.TYPE_NUMBER)
-			return res, true
 		}
 		return con, true
 	}
 	cf := ct.store_flags(&c.store, con)
 	if (cf & ct.Type_Flags{.String_Literal, .Number_Literal, .String, .Number, .ES_Symbol, .Unique_ES_Symbol, .Template_Literal}) == {} {
 		return ct.TYPE_NONE, false
-	}
-	if con == ct.TYPE_STRING {
-		res, _ := ct.make_union2(&c.store, ct.TYPE_STRING, ct.TYPE_NUMBER)
-		return res, true
 	}
 	return con, true
 }
@@ -1403,15 +1485,21 @@ eval_mapped_type_or_defer :: proc(
 	}
 
 	data := md^
+	hits_before := c.instantiation_limit_hits
 
 	// Preserve homomorphic source for non-direct-keyof mapped types (`Pick<T, K>`, `Omit<T, K>`)
+	// AND direct-keyof mapped types whose constraint was simplified out of `.Index`
 	// so lazy lookup and deferred full materialization never lose `Optional`/`Readonly` modifiers!
-	if homomorphic_src_hint != ct.TYPE_NONE && !is_direct_keyof {
+	if homomorphic_src_hint != ct.TYPE_NONE && ct.store_kind(&c.store, data.constraint_type) != .Index {
 		_steady_type_map_put(&c.mapped_homomorphic_src, mapped_id, homomorphic_src_hint)
 	}
 
-	// Soundness Gate 1: `as NameType` remapping MUST fall back to full evaluation!
+	// Soundness Gate 1: `as NameType` remapping MUST fall back to full evaluation
+	// (capped tightly for recursive mapped types so `6^100` pathologies abort in O(36) steps!).
 	if data.name_type != ct.TYPE_NONE {
+		if data.is_recursive && c.mapped_eval_depth >= MAX_RECURSIVE_MAPPED_EVAL_DEPTH {
+			return mapped_id
+		}
 		return eval_mapped_type(c, mapped_id, homomorphic_src_hint, is_direct_keyof)
 	}
 
@@ -1462,8 +1550,10 @@ eval_mapped_type_or_defer :: proc(
 						parts[i] = _eval_homomorphic_mapped_for_source(c, data, m, defer_objects = true)
 					}
 					res, _ := ct.make_union(&c.store, parts)
-					if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-						md_now.resolved_object = res
+					if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+						if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
+							md_now.resolved_object = res
+						}
 					}
 					return res
 				}
@@ -1482,15 +1572,19 @@ eval_mapped_type_or_defer :: proc(
 			}
 			if hh.kind == .Tuple {
 				res := _eval_homomorphic_mapped_tuple(c, data, hs)
-				if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-					md_now.resolved_object = res
+				if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+					if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
+						md_now.resolved_object = res
+					}
 				}
 				return res
 			}
 			if _, is_ro, is_arr := get_array_element_type(c, hs); is_arr {
 				res := _eval_homomorphic_mapped_array(c, data, is_ro)
-				if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-					md_now.resolved_object = res
+				if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+					if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
+						md_now.resolved_object = res
+					}
 				}
 				return res
 			}
@@ -1500,12 +1594,15 @@ eval_mapped_type_or_defer :: proc(
 			if hh.kind == .Object && (data.is_recursive || _should_defer_mapped_object(c, hs)) {
 				return mapped_id
 			}
+			if hh.kind == .Mapped && data.is_recursive {
+				return mapped_id
+			}
 		}
 		return eval_mapped_type(c, mapped_id, homomorphic_src, true)
 	}
 
 	// Non-direct-keyof mapped types (`Pick<T, K>`, `Omit<T, K>`, `Record<K, V>`):
-	// keep lazy when recursive, instantiable, OR has > LAZY_MAPPED_PROP_THRESHOLD keys!
+	// keep lazy when recursive, instantiable, OR > LAZY_MAPPED_PROP_THRESHOLD keys!
 	con := data.constraint_type
 	if con == ct.TYPE_NONE {
 		return mapped_id
@@ -1570,6 +1667,7 @@ get_property_of_mapped_type :: proc(
 	if c.lazy_mapped_depth >= 16 {
 		return {}, false, false, false
 	}
+	hits_before := c.instantiation_limit_hits
 	c.lazy_mapped_depth += 1
 	defer c.lazy_mapped_depth -= 1
 
@@ -1607,7 +1705,9 @@ get_property_of_mapped_type :: proc(
 
 		orig_prop, has_orig := _find_own_keyof_prop_of_object(c, hs, key_atom)
 		if !has_orig {
-			_lazy_mapped_put(&c.lazy_mapped_props, mapped_id, key_atom, {}, .Missing)
+			if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+				_lazy_mapped_put(&c.lazy_mapped_props, mapped_id, key_atom, {}, .Missing)
+			}
 			return {}, false, true, true
 		}
 
@@ -1652,7 +1752,9 @@ get_property_of_mapped_type :: proc(
 			type_id = val_t,
 			flags   = pflags,
 		}
-		_lazy_mapped_put(&c.lazy_mapped_props, mapped_id, key_atom, res, .Found)
+		if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+			_lazy_mapped_put(&c.lazy_mapped_props, mapped_id, key_atom, res, .Found)
+		}
 		return res, true, true, true
 	}
 
@@ -1742,7 +1844,9 @@ get_property_of_mapped_type :: proc(
 		return {}, false, false, false
 	}
 	if !key_in_con {
-		_lazy_mapped_put(&c.lazy_mapped_props, mapped_id, key_atom, {}, .Missing)
+		if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+			_lazy_mapped_put(&c.lazy_mapped_props, mapped_id, key_atom, {}, .Missing)
+		}
 		return {}, false, true, true
 	}
 
@@ -1786,7 +1890,9 @@ get_property_of_mapped_type :: proc(
 		type_id = val_t,
 		flags   = pflags,
 	}
-	_lazy_mapped_put(&c.lazy_mapped_props, mapped_id, key_atom, res, .Found)
+	if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+		_lazy_mapped_put(&c.lazy_mapped_props, mapped_id, key_atom, res, .Found)
+	}
 	return res, true, true, true
 }
 
@@ -2043,8 +2149,19 @@ eval_mapped_type :: proc(
 	if !_bump_instantiation_budget(c) {
 		return ct.TYPE_ERROR
 	}
+	if c.mapped_eval_depth >= MAX_MAPPED_EVAL_DEPTH || (md.is_recursive && c.mapped_eval_depth >= MAX_RECURSIVE_MAPPED_EVAL_DEPTH) {
+		return mapped_id
+	}
+	c.mapped_eval_depth += 1
+	defer c.mapped_eval_depth -= 1
 
+	hits_before := c.instantiation_limit_hits
 	data := md^
+
+	// Preserve homomorphic source when constraint was simplified out of `.Index`.
+	if homomorphic_src_hint != ct.TYPE_NONE && ct.store_kind(&c.store, data.constraint_type) != .Index {
+		_steady_type_map_put(&c.mapped_homomorphic_src, mapped_id, homomorphic_src_hint)
+	}
 
 	// Detect homomorphic source strictly from direct `keyof S` or an instantiable constraint
 	// whose base constraint is `keyof S` (e.g. `Pick<T, K>` and `Omit<T, K>`).
@@ -2097,8 +2214,10 @@ eval_mapped_type :: proc(
 						parts[i] = _eval_homomorphic_mapped_for_source(c, data, m)
 					}
 					res, _ := ct.make_union(&c.store, parts)
-					if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-						md_now.resolved_object = res
+					if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+						if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
+							md_now.resolved_object = res
+						}
 					}
 					return res
 				}
@@ -2123,8 +2242,10 @@ eval_mapped_type :: proc(
 			// `Boxify<[string, number]>` -> `[Box<string>, Box<number>]`)!
 			if hh.kind == .Tuple {
 				res := _eval_homomorphic_mapped_tuple(c, data, hs)
-				if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-					md_now.resolved_object = res
+				if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+					if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
+						md_now.resolved_object = res
+					}
 				}
 				return res
 			}
@@ -2133,8 +2254,10 @@ eval_mapped_type :: proc(
 			// `Boxify<string[]>` -> `Box<string>[]`)!
 			if _, is_ro, is_arr := get_array_element_type(c, hs); is_arr {
 				res := _eval_homomorphic_mapped_array(c, data, is_ro)
-				if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-					md_now.resolved_object = res
+				if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+					if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
+						md_now.resolved_object = res
+					}
 				}
 				return res
 			}
@@ -2217,19 +2340,22 @@ eval_mapped_type :: proc(
 		}
 	}
 
-	obj_id, o_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	obj_id, o_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolving, .Base_Types_Resolved})
 	if o_err != nil {
 		return mapped_id
 	}
 	ct.store_object(&c.store, obj_id).decl = data.decl
 	// Pre-bind `resolved_object = obj_id` BEFORE instantiating property templates so
 	// self-recursive mapped types (e.g. `TypedChainableFunction<T, F, C>`, `DeepReadonly<T>`)
-	// resolve coinductively back to `obj_id` in O(1) instead of recursing to depth 100!
+	// resolve coinductively back to `obj_id` in O(1) while `.Members_Resolving` prevents
+	// re-entrant `keyof`/relation queries from caching an empty shell!
 	if md_pre := ct.store_mapped(&c.store, mapped_id); md_pre != nil {
 		md_pre.resolved_object = obj_id
 	}
-	mb_mark := member_builder_push(c)
+	mb_mark := member_builder_push(c, obj_id)
 	defer member_builder_pop(c, mb_mark)
+	c.members_resolving_depth += 1
+	defer c.members_resolving_depth -= 1
 
 	// Merge overlapping string/number literal keys (e.g. two distinct string enums sharing
 	// value `"cat"` in `{ [V in EnumA | EnumB]: Extract<..., { type: V }>[] }`) into a single
@@ -2400,8 +2526,16 @@ eval_mapped_type :: proc(
 	}
 
 	member_builder_freeze(c, obj_id, mb_mark)
+	if oh := ct.store_header(&c.store, obj_id); oh != nil {
+		oh.object_flags -= {.Members_Resolving}
+		oh.object_flags += {.Members_Resolved}
+	}
 	if md_now := ct.store_mapped(&c.store, mapped_id); md_now != nil {
-		md_now.resolved_object = obj_id
+		if c.instantiation_limit_hits != hits_before || c.oom || c.instantiation_count > INSTANTIATION_COUNT_BUDGET {
+			md_now.resolved_object = ct.TYPE_NONE
+		} else {
+			md_now.resolved_object = obj_id
+		}
 	}
 	return obj_id
 }
@@ -2413,6 +2547,12 @@ _eval_homomorphic_mapped_for_source :: proc(
 	src: ct.Type_Id,
 	defer_objects: bool = false,
 ) -> ct.Type_Id {
+	if c.mapped_eval_depth >= MAX_MAPPED_EVAL_DEPTH || (data.is_recursive && c.mapped_eval_depth >= MAX_RECURSIVE_MAPPED_EVAL_DEPTH) {
+		return ct.TYPE_ERROR
+	}
+	c.mapped_eval_depth += 1
+	defer c.mapped_eval_depth -= 1
+
 	sub_con: ct.Type_Id
 	if defer_objects && data.name_type == ct.TYPE_NONE && ct.store_kind(&c.store, _unwrap_algebra_wrapper(c, src)) == .Object {
 		sub_con, _ = ct.make_index_type(&c.store, _unwrap_algebra_wrapper(c, src))
@@ -2451,6 +2591,12 @@ _eval_homomorphic_mapped_for_source :: proc(
 
 @(private = "file", require_results)
 _eval_homomorphic_mapped_tuple :: proc(c: ^Checker, data: ct.Mapped_Data, tuple_id: ct.Type_Id) -> ct.Type_Id {
+	if c.mapped_eval_depth >= MAX_MAPPED_EVAL_DEPTH || (data.is_recursive && c.mapped_eval_depth >= MAX_RECURSIVE_MAPPED_EVAL_DEPTH) {
+		return ct.TYPE_ERROR
+	}
+	c.mapped_eval_depth += 1
+	defer c.mapped_eval_depth -= 1
+
 	tup := ct.store_tuple(&c.store, tuple_id)
 	if tup == nil {
 		return tuple_id
@@ -2900,16 +3046,28 @@ _collect_homomorphic_mapped_keys :: proc(
 				_append_unique_key(keys, lit)
 			}
 		}
+		is_mapped_src := false
+		if _has_real_decl(obj.decl) {
+			if df := binder.get_file(c.pb, obj.decl.file); df != nil && int(obj.decl.node) < len(df.nodes) {
+				if mt, is_mt := df.nodes[obj.decl.node].(^ast.Ts_Mapped_Type); is_mt && mt != nil && mt.name_type == nil {
+					is_mapped_src = true
+				}
+			}
+		}
 		idx_base := len(keys^)
 		for i in 0 ..< idx_count {
 			ii := member_builder_live_index_infos(c, src)[i] if is_live else ct.object_index_infos(&c.store, ct.store_object(&c.store, src))[i]
 			if ii.key_type == ct.TYPE_STRING {
 				if skip_dedup {
 					_append_unique_key_from(keys, idx_base, ct.TYPE_STRING)
-					_append_unique_key_from(keys, idx_base, ct.TYPE_NUMBER)
+					if !is_mapped_src {
+						_append_unique_key_from(keys, idx_base, ct.TYPE_NUMBER)
+					}
 				} else {
 					_append_unique_key(keys, ct.TYPE_STRING)
-					_append_unique_key(keys, ct.TYPE_NUMBER)
+					if !is_mapped_src {
+						_append_unique_key(keys, ct.TYPE_NUMBER)
+					}
 				}
 			} else if skip_dedup && (ii.key_type == ct.TYPE_NUMBER || ii.key_type == ct.TYPE_ES_SYMBOL) {
 				_append_unique_key_from(keys, idx_base, ii.key_type)
@@ -3022,6 +3180,10 @@ _eval_conditional_loop :: proc(
 	cur_mapper := start_mapper
 
 	for step := start_step; step < TAIL_RECURSION_CAP; step += 1 {
+		if c.oom || (c.complexity_limit_emitted && (step >= 4 || c.instantiation_depth >= 4)) {
+			c.instantiation_limit_hits += 1
+			return ct.TYPE_ERROR
+		}
 		if !_bump_instantiation_budget(c) {
 			return ct.TYPE_ERROR
 		}
@@ -3405,10 +3567,15 @@ _eval_conditional_loop :: proc(
 
 			// Tail Case A: Branch is directly another Conditional type!
 			if next_cond_ast, is_cond := unwrapped.(^ast.Ts_Conditional_Type); is_cond && next_cond_ast != nil {
+				saved_diags := c.diags
+				if branch_mapper != ct.MAPPER_ID_NONE {
+					c.diags = nil
+				}
 				next_check := get_type_from_type_node(c, branch_file, next_cond_ast.check_type)
 				next_inf, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
 				_collect_infer_params_from_ast(c, branch_file, next_cond_ast.extends_type, &next_inf)
 				next_ext := get_type_from_type_node(c, branch_file, next_cond_ast.extends_type)
+				c.diags = saved_diags
 				next_dist := ct.store_kind(&c.store, next_check) == .Type_Parameter &&
 					_is_naked_type_param_ast(next_cond_ast.check_type)
 
@@ -3451,6 +3618,7 @@ _eval_conditional_loop :: proc(
 			err_span = ast.node_span(f.nodes[cur_data.decl.node])
 		}
 	}
+	c.complexity_limit_emitted = true
 	emit_diag(
 		c,
 		err_file,
@@ -3718,12 +3886,17 @@ _resolve_conditional_branch :: proc(
 	// `mapper`, suppress diagnostics on the uninstantiated raw AST so narrowed type parameters
 	// (e.g. `T -> Substitution(T, ZodObject<ZodRawShape>)`) do not trigger false constraint errors
 	// before `mapper` is applied.
+	hits_raw := c.instantiation_limit_hits
 	saved_diags := c.diags
 	if mapper != ct.MAPPER_ID_NONE {
 		c.diags = nil
 	}
 	raw_t := get_type_from_type_node(c, branch_file, branch_ast)
 	c.diags = saved_diags
+	if c.instantiation_limit_hits != hits_raw && raw_t == ct.TYPE_ERROR {
+		_emit_complexity_limit_once(c, {}, "instantiation_depth_limit")
+		return ct.TYPE_ERROR
+	}
 	return instantiate_type(c, raw_t, mapper)
 }
 
@@ -3810,8 +3983,13 @@ _try_prepare_tail_alias_step :: proc(
 	}
 	defer delete(args, c.heap_alloc)
 
+	saved_diags := c.diags
 	for i in 0 ..< provided {
+		if branch_mapper != ct.MAPPER_ID_NONE {
+			c.diags = nil
+		}
 		raw_arg := get_type_from_type_node(c, file_id, ref.type_arguments.params[i])
+		c.diags = saved_diags
 		args[i] = instantiate_type(c, raw_arg, branch_mapper)
 	}
 	for i in provided ..< len(tparams) {
@@ -3851,6 +4029,7 @@ get_conditional_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_I
 	if c.eval_depth >= MAX_EVAL_DEPTH {
 		return ct.TYPE_UNKNOWN
 	}
+	hits_before := c.instantiation_limit_hits
 	c.eval_depth += 1
 	defer c.eval_depth -= 1
 
@@ -3859,10 +4038,12 @@ get_conditional_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_I
 
 	// Narrow `check_type` to `Substitution(inst_check, inst_ext)` inside the true branch!
 	// Handles naked `Type_Parameter` (`T`), nested `Substitution` (`Substitution(T, U1)`),
+	// 1-tuple non-distributive `[X] extends [C]` (`Substitution(X, C)`),
 	// AND general instantiable expressions (`Expr extends U ? Expr : never`, `T["k"] extends U ? T["k"] : never`).
 	inst_check := instantiate_type(c, data.check_type, data.mapper)
 	inst_ext := instantiate_type(c, data.extends_type, data.mapper)
 	expr_sub := ct.TYPE_NONE
+	expr_sub_from := inst_check
 	check_k := ct.store_kind(&c.store, inst_check)
 	if check_k == .Type_Parameter {
 		if inst_ext != ct.TYPE_NONE && inst_ext != ct.TYPE_ERROR && inst_ext != inst_check {
@@ -3893,10 +4074,64 @@ get_conditional_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_I
 				branch_mapper, _ = ct.merge_mappers(&c.store, sm2, branch_mapper)
 			}
 		}
+	} else if check_k == .Tuple && ct.store_kind(&c.store, inst_ext) == .Tuple && len(data.infer_params) == 0 {
+		// 1-tuple non-distributive conditional `[X] extends [C] ? True : False` narrows `X` to `Substitution(X, C)`!
+		c_tup := ct.store_tuple(&c.store, inst_check)
+		e_tup := ct.store_tuple(&c.store, inst_ext)
+		if c_tup != nil && e_tup != nil &&
+			len(c_tup.elem_types) == 1 && len(c_tup.elem_flags) == 1 &&
+			(c_tup.elem_flags[0] & {.Optional, .Rest, .Variadic}) == {} &&
+			len(e_tup.elem_types) == 1 && len(e_tup.elem_flags) == 1 &&
+			(e_tup.elem_flags[0] & {.Optional, .Rest, .Variadic}) == {} {
+			c_el := c_tup.elem_types[0]
+			e_el := e_tup.elem_types[0]
+			if e_el != ct.TYPE_NONE && e_el != ct.TYPE_ERROR && e_el != ct.TYPE_UNKNOWN && e_el != ct.TYPE_ANY && e_el != c_el {
+				c_el_k := ct.store_kind(&c.store, c_el)
+				orig_c_el := ct.TYPE_NONE
+				if ct.store_kind(&c.store, data.check_type) == .Tuple {
+					if orig_tup := ct.store_tuple(&c.store, data.check_type); orig_tup != nil && len(orig_tup.elem_types) == 1 {
+						orig_c_el = orig_tup.elem_types[0]
+					}
+				}
+				if c_el_k == .Type_Parameter {
+					sub_t, _ := ct.make_substitution_type(&c.store, c_el, e_el, false)
+					sm, _ := ct.make_shadow_simple_mapper(&c.store, c_el, sub_t)
+					branch_mapper, _ = ct.merge_mappers(&c.store, sm, branch_mapper)
+					if orig_c_el != ct.TYPE_NONE && orig_c_el != c_el && ct.store_kind(&c.store, orig_c_el) == .Type_Parameter {
+						sm2, _ := ct.make_shadow_simple_mapper(&c.store, orig_c_el, sub_t)
+						branch_mapper, _ = ct.merge_mappers(&c.store, sm2, branch_mapper)
+					}
+				} else if c_el_k == .Substitution {
+					if ps := ct.store_substitution(&c.store, c_el); ps != nil {
+						narrowed := e_el
+						if !ps.is_no_infer && ps.constraint != ct.TYPE_NONE && ps.constraint != ct.TYPE_UNKNOWN {
+							narrowed, _ = ct.make_intersection2(&c.store, ps.constraint, e_el)
+						}
+						sub_t, _ := ct.make_substitution_type(&c.store, ps.base_type, narrowed, false)
+						if ct.store_kind(&c.store, ps.base_type) == .Type_Parameter {
+							sm, _ := ct.make_shadow_simple_mapper(&c.store, ps.base_type, sub_t)
+							branch_mapper, _ = ct.merge_mappers(&c.store, sm, branch_mapper)
+						}
+						if orig_c_el != ct.TYPE_NONE && orig_c_el != ps.base_type && ct.store_kind(&c.store, orig_c_el) == .Type_Parameter {
+							sm2, _ := ct.make_shadow_simple_mapper(&c.store, orig_c_el, sub_t)
+							branch_mapper, _ = ct.merge_mappers(&c.store, sm2, branch_mapper)
+						}
+					}
+				} else if _is_instantiable_type(c, c_el) {
+					expr_sub, _ = ct.make_substitution_type(&c.store, c_el, e_el, false)
+					expr_sub_from = c_el
+					if orig_c_el != ct.TYPE_NONE && ct.store_kind(&c.store, orig_c_el) == .Type_Parameter {
+						sm, _ := ct.make_shadow_simple_mapper(&c.store, orig_c_el, expr_sub)
+						branch_mapper, _ = ct.merge_mappers(&c.store, sm, branch_mapper)
+					}
+				}
+			}
+		}
 	} else if len(data.infer_params) == 0 && inst_ext != ct.TYPE_NONE && inst_ext != ct.TYPE_ERROR &&
 		inst_ext != ct.TYPE_UNKNOWN && inst_ext != ct.TYPE_ANY && inst_ext != inst_check &&
 		_is_instantiable_type(c, inst_check) {
 		expr_sub, _ = ct.make_substitution_type(&c.store, inst_check, inst_ext, false)
+		expr_sub_from = inst_check
 		// Also shadow-bind `data.check_type` when it is a Type_Parameter mapped to `inst_check`
 		// (e.g. `type EPlusFallback<C> = C extends Keys ? EMap[C] : ...` instantiated with `C = Lowercase<T>`).
 		if ct.store_kind(&c.store, data.check_type) == .Type_Parameter {
@@ -3990,10 +4225,12 @@ get_conditional_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_I
 
 	res := _resolve_conditional_branch(c, data, branch_mapper, true)
 	if expr_sub != ct.TYPE_NONE {
-		res = _substitute_expr_in_type(c, res, inst_check, expr_sub, 0)
+		res = _substitute_expr_in_type(c, res, expr_sub_from, expr_sub, 0)
 	}
-	if cd_now := ct.store_conditional(&c.store, cond_id); cd_now != nil {
-		cd_now.resolved_true = res
+	if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+		if cd_now := ct.store_conditional(&c.store, cond_id); cd_now != nil {
+			cd_now.resolved_true = res
+		}
 	}
 	return res
 }
@@ -4011,13 +4248,16 @@ get_conditional_false_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_
 	if c.eval_depth >= MAX_EVAL_DEPTH {
 		return ct.TYPE_UNKNOWN
 	}
+	hits_before := c.instantiation_limit_hits
 	c.eval_depth += 1
 	defer c.eval_depth -= 1
 
 	data := cd^
 	res := _resolve_conditional_branch(c, data, data.mapper, false)
-	if cd_now := ct.store_conditional(&c.store, cond_id); cd_now != nil {
-		cd_now.resolved_false = res
+	if c.instantiation_limit_hits == hits_before && !c.oom && c.instantiation_count <= INSTANTIATION_COUNT_BUDGET {
+		if cd_now := ct.store_conditional(&c.store, cond_id); cd_now != nil {
+			cd_now.resolved_false = res
+		}
 	}
 	return res
 }
@@ -4046,38 +4286,7 @@ _get_conditional_inferred_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) ->
 	data := cd^
 	branch_mapper := data.mapper
 
-	// Narrow `check_type` to `Substitution(inst_check, inst_ext)` when it is a type parameter or substitution.
 	inst_check := instantiate_type(c, data.check_type, data.mapper)
-	inst_ext_narrow := instantiate_type(c, data.extends_type, data.mapper)
-	if ct.store_kind(&c.store, inst_check) == .Type_Parameter {
-		if inst_ext_narrow != ct.TYPE_NONE && inst_ext_narrow != ct.TYPE_ERROR && inst_ext_narrow != inst_check {
-			sub_t, _ := ct.make_substitution_type(&c.store, inst_check, inst_ext_narrow, false)
-			sm, _ := ct.make_simple_mapper(&c.store, data.check_type, sub_t)
-			branch_mapper, _ = ct.merge_mappers(&c.store, sm, branch_mapper)
-			if inst_check != data.check_type {
-				sm2, _ := ct.make_simple_mapper(&c.store, inst_check, sub_t)
-				branch_mapper, _ = ct.merge_mappers(&c.store, sm2, branch_mapper)
-			}
-		}
-	} else if ct.store_kind(&c.store, inst_check) == .Substitution {
-		if prev_sub := ct.store_substitution(&c.store, inst_check); prev_sub != nil &&
-			inst_ext_narrow != ct.TYPE_NONE && inst_ext_narrow != ct.TYPE_ERROR && inst_ext_narrow != inst_check {
-			base_t := prev_sub.base_type
-			narrowed_con := inst_ext_narrow
-			if !prev_sub.is_no_infer && prev_sub.constraint != ct.TYPE_NONE && prev_sub.constraint != ct.TYPE_UNKNOWN {
-				narrowed_con, _ = ct.make_intersection2(&c.store, prev_sub.constraint, inst_ext_narrow)
-			}
-			sub_t, _ := ct.make_substitution_type(&c.store, base_t, narrowed_con, false)
-			if ct.store_kind(&c.store, data.check_type) == .Type_Parameter {
-				sm, _ := ct.make_simple_mapper(&c.store, data.check_type, sub_t)
-				branch_mapper, _ = ct.merge_mappers(&c.store, sm, branch_mapper)
-			}
-			if ct.store_kind(&c.store, base_t) == .Type_Parameter && base_t != data.check_type {
-				sm2, _ := ct.make_simple_mapper(&c.store, base_t, sub_t)
-				branch_mapper, _ = ct.merge_mappers(&c.store, sm2, branch_mapper)
-			}
-		}
-	}
 
 	inf_stack: [8]ct.Type_Id = ---
 	inf_params, inf_heap := _stack_or_heap_copy(data.infer_params, inf_stack[:], c.heap_alloc)
@@ -4211,6 +4420,40 @@ _get_conditional_inferred_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) ->
 		branch_mapper, _ = ct.merge_mappers(&c.store, inf_m, branch_mapper)
 	}
 
+	// Narrow `check_type` to `Substitution(inst_check, inst_ext_narrow)` AFTER instantiating
+	// `infer` params in `extends_type` so raw unbound `infer` params (e.g. `[...infer L, infer R]`)
+	// do not weaken `check_type`'s own base constraint (e.g. `S extends string[]`).
+	inst_ext_narrow := instantiate_type(c, data.extends_type, branch_mapper)
+	if ct.store_kind(&c.store, inst_check) == .Type_Parameter {
+		if inst_ext_narrow != ct.TYPE_NONE && inst_ext_narrow != ct.TYPE_ERROR && inst_ext_narrow != inst_check {
+			sub_t, _ := ct.make_substitution_type(&c.store, inst_check, inst_ext_narrow, false)
+			sm, _ := ct.make_shadow_simple_mapper(&c.store, data.check_type, sub_t)
+			branch_mapper, _ = ct.merge_mappers(&c.store, sm, branch_mapper)
+			if inst_check != data.check_type {
+				sm2, _ := ct.make_shadow_simple_mapper(&c.store, inst_check, sub_t)
+				branch_mapper, _ = ct.merge_mappers(&c.store, sm2, branch_mapper)
+			}
+		}
+	} else if ct.store_kind(&c.store, inst_check) == .Substitution {
+		if prev_sub := ct.store_substitution(&c.store, inst_check); prev_sub != nil &&
+			inst_ext_narrow != ct.TYPE_NONE && inst_ext_narrow != ct.TYPE_ERROR && inst_ext_narrow != inst_check {
+			base_t := prev_sub.base_type
+			narrowed_con := inst_ext_narrow
+			if !prev_sub.is_no_infer && prev_sub.constraint != ct.TYPE_NONE && prev_sub.constraint != ct.TYPE_UNKNOWN {
+				narrowed_con, _ = ct.make_intersection2(&c.store, prev_sub.constraint, inst_ext_narrow)
+			}
+			sub_t, _ := ct.make_substitution_type(&c.store, base_t, narrowed_con, false)
+			if ct.store_kind(&c.store, data.check_type) == .Type_Parameter {
+				sm, _ := ct.make_shadow_simple_mapper(&c.store, data.check_type, sub_t)
+				branch_mapper, _ = ct.merge_mappers(&c.store, sm, branch_mapper)
+			}
+			if ct.store_kind(&c.store, base_t) == .Type_Parameter && base_t != data.check_type {
+				sm2, _ := ct.make_shadow_simple_mapper(&c.store, base_t, sub_t)
+				branch_mapper, _ = ct.merge_mappers(&c.store, sm2, branch_mapper)
+			}
+		}
+	}
+
 	return _resolve_conditional_branch(c, data, branch_mapper, true)
 }
 
@@ -4279,6 +4522,28 @@ _substitute_expr_in_type :: proc(
 			si := _substitute_expr_in_type(c, ia.index_type, from_t, to_t, depth + 1)
 			if so != ia.object_type || si != ia.index_type {
 				return eval_indexed_access_type(c, so, si)
+			}
+		}
+	case .Index:
+		if idx := ct.store_index_type(&c.store, t); idx != nil {
+			st := _substitute_expr_in_type(c, idx.target, from_t, to_t, depth + 1)
+			if st != idx.target {
+				return eval_keyof_type(c, st)
+			}
+		}
+	case .Mapped:
+		if md := ct.store_mapped(&c.store, t); md != nil && md.resolved_object == ct.TYPE_NONE {
+			data := md^
+			new_con := _substitute_expr_in_type(c, data.constraint_type, from_t, to_t, depth + 1)
+			new_tmpl := _substitute_expr_in_type(c, data.template_type, from_t, to_t, depth + 1) if data.template_type != ct.TYPE_NONE else ct.TYPE_NONE
+			new_name := _substitute_expr_in_type(c, data.name_type, from_t, to_t, depth + 1) if data.name_type != ct.TYPE_NONE else ct.TYPE_NONE
+			if new_con != data.constraint_type || new_tmpl != data.template_type || new_name != data.name_type {
+				new_md := data
+				new_md.constraint_type = new_con
+				new_md.template_type = new_tmpl
+				new_md.name_type = new_name
+				new_id, _ := ct.make_mapped_type(&c.store, new_md)
+				return new_id
 			}
 		}
 	case .Tuple:
@@ -4390,6 +4655,18 @@ get_constraint_of_distributive_conditional_type :: proc(c: ^Checker, cond_id: ct
 		base_check = get_conditional_base_constraint(c, inst_check)
 	case .Indexed_Access:
 		base_check = get_indexed_access_base_constraint(c, inst_check)
+	case .Index:
+		// If `keyof MappedWithAsNameType`, compute its remapped key constraint (`N[P := C]`);
+		// otherwise `keyof T` has upper bound `string | number | symbol` (`PropertyKey`), so
+		// `Exclude<keyof T, symbol>` reduces cleanly to `string | number`!
+		if idx := ct.store_index_type(&c.store, inst_check); idx != nil && ct.store_kind(&c.store, idx.target) == .Mapped {
+			if remapped := get_index_of_remapped_mapped_constraint(c, idx.target); remapped != ct.TYPE_NONE && remapped != inst_check {
+				base_check = remapped
+			}
+		}
+		if base_check == ct.TYPE_NONE {
+			base_check = _make_property_key_union(c)
+		}
 	case:
 		return ct.TYPE_NONE
 	}
@@ -4704,13 +4981,33 @@ _resolve_branch_base_constraint :: proc(
 		}
 		return ct.TYPE_UNKNOWN
 	case .Index:
-		return _make_property_key_union(c)
+		if idx := ct.store_index_type(&c.store, id); idx != nil && ct.store_kind(&c.store, idx.target) == .Mapped {
+			if remapped := get_index_of_remapped_mapped_constraint(c, idx.target); remapped != ct.TYPE_NONE && remapped != id {
+				return _resolve_branch_base_constraint(c, remapped, act, depth + 1)
+			}
+		}
+		return id
 	case .Substitution:
 		if sub := ct.store_substitution(&c.store, id); sub != nil {
+			base_c := _resolve_branch_base_constraint(c, sub.base_type, act, depth + 1)
 			if !sub.is_no_infer && sub.constraint != ct.TYPE_NONE && sub.constraint != ct.TYPE_UNKNOWN && sub.constraint != id {
-				return _resolve_branch_base_constraint(c, sub.constraint, act, depth + 1)
+				con_c := _resolve_branch_base_constraint(c, sub.constraint, act, depth + 1)
+				if base_c == ct.TYPE_NONE || base_c == ct.TYPE_UNKNOWN || base_c == sub.base_type {
+					return con_c
+				}
+				if con_c == ct.TYPE_NONE || con_c == ct.TYPE_UNKNOWN {
+					return base_c
+				}
+				if is_type_assignable_to(c, base_c, con_c) {
+					return base_c
+				}
+				if is_type_assignable_to(c, con_c, base_c) {
+					return con_c
+				}
+				inter, _ := ct.make_intersection2(&c.store, base_c, con_c)
+				return inter
 			}
-			return _resolve_branch_base_constraint(c, sub.base_type, act, depth + 1)
+			return base_c
 		}
 	case .Conditional:
 		// Do not double-increment `depth` (`_get_conditional_base_constraint_rec` already received `depth + 1`).
@@ -4980,6 +5277,21 @@ substitute_indexed_mapped_type :: proc(
 //      and `Index extends keyof Chunks` -> `UnknownArray`)
 //   3. Intersection base constraints `(A & B)[I]`
 //   4. Concrete-key `T["k"]` and index-signature fallbacks.
+@(private = "file", require_results)
+_index_assignable_to_mapped_constraint :: proc(c: ^Checker, ia_idx, con: ct.Type_Id) -> bool {
+	if ia_idx == con || con == ct.TYPE_ANY {
+		return true
+	}
+	if ct.store_kind(&c.store, ia_idx) == .Index && ct.store_kind(&c.store, con) == .Index {
+		i1 := ct.store_index_type(&c.store, ia_idx)
+		i2 := ct.store_index_type(&c.store, con)
+		if i1 != nil && i2 != nil && i1.target == i2.target && (!i2.strings_only || i1.strings_only) {
+			return true
+		}
+	}
+	return is_type_assignable_to(c, ia_idx, con)
+}
+
 @(private = "package", require_results)
 get_indexed_access_base_constraint :: proc(c: ^Checker, ia_id: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
 	if depth >= 8 || ia_id == ct.TYPE_NONE || c.eval_depth >= MAX_EVAL_DEPTH {
@@ -5001,7 +5313,10 @@ get_indexed_access_base_constraint :: proc(c: ^Checker, ia_id: ct.Type_Id, depth
 	if ct.store_kind(&c.store, ia_obj) == .Mapped {
 		if md := ct.store_mapped(&c.store, ia_obj); md != nil && md.name_type == ct.TYPE_NONE {
 			con := md.constraint_type
-			if ia_idx == con || con == ct.TYPE_ANY || is_type_assignable_to(c, ia_idx, con) {
+			if md.mapper != ct.MAPPER_ID_NONE && con != ct.TYPE_NONE {
+				con = instantiate_type(c, con, md.mapper)
+			}
+			if _index_assignable_to_mapped_constraint(c, ia_idx, con) {
 				if sub := substitute_indexed_mapped_type(c, ia_obj, ia_idx); sub != ct.TYPE_NONE && sub != ia_id {
 					return _reduce_indexed_access_sub_constraint(c, sub, depth + 1)
 				}
@@ -5018,7 +5333,10 @@ get_indexed_access_base_constraint :: proc(c: ^Checker, ia_id: ct.Type_Id, depth
 			base_obj = resolved
 		} else if md := ct.store_mapped(&c.store, base_obj); md != nil && md.name_type == ct.TYPE_NONE {
 			con := md.constraint_type
-			if ia_idx == con || con == ct.TYPE_ANY || is_type_assignable_to(c, ia_idx, con) {
+			if md.mapper != ct.MAPPER_ID_NONE && con != ct.TYPE_NONE {
+				con = instantiate_type(c, con, md.mapper)
+			}
+			if _index_assignable_to_mapped_constraint(c, ia_idx, con) {
 				if sub := substitute_indexed_mapped_type(c, base_obj, ia_idx); sub != ct.TYPE_NONE && sub != ia_id {
 					return _reduce_indexed_access_sub_constraint(c, sub, depth + 1)
 				}
@@ -5039,7 +5357,35 @@ get_indexed_access_base_constraint :: proc(c: ^Checker, ia_id: ct.Type_Id, depth
 			return _tuple_element_union(c, base_obj)
 		}
 	}
-	if ct.store_kind(&c.store, base_idx) == .Index {
+	base_idx_has_index := ct.store_kind(&c.store, base_idx) == .Index
+	base_idx_has_number := false
+	if !base_idx_has_index && ct.store_kind(&c.store, base_idx) == .Intersection {
+		if bi_inter := ct.store_intersection(&c.store, base_idx); bi_inter != nil {
+			for m in bi_inter.types {
+				mk := ct.store_kind(&c.store, m)
+				if mk == .Index {
+					base_idx_has_index = true
+				} else if m == ct.TYPE_NUMBER {
+					base_idx_has_number = true
+				} else if mk == .Template_Literal {
+					if tl := ct.store_template_literal(&c.store, m); tl != nil &&
+						len(tl.types) == 1 && tl.types[0] == ct.TYPE_NUMBER &&
+						len(tl.texts) == 2 && len(tl.texts[0]) == 0 && len(tl.texts[1]) == 0 {
+						base_idx_has_number = true
+					}
+				}
+			}
+		}
+	}
+	if base_idx_has_number {
+		if arr_el, _, is_arr := get_array_element_type(c, base_obj); is_arr {
+			return arr_el
+		}
+		if ct.store_kind(&c.store, base_obj) == .Tuple {
+			return _tuple_element_union(c, base_obj)
+		}
+	}
+	if base_idx_has_index {
 		if str_val, has_str := get_index_value_of_type(c, base_obj, ct.TYPE_STRING); has_str {
 			if sym_val, has_sym := get_index_value_of_type(c, base_obj, ct.TYPE_ES_SYMBOL); has_sym {
 				u, _ := ct.make_union2(&c.store, str_val, sym_val)
@@ -5150,7 +5496,10 @@ get_concrete_key_property_of_indexed_access :: proc(
 	} else {
 		base_obj = get_base_constraint_type(c, ia_obj)
 	}
-	if base_obj == ct.TYPE_NONE || base_obj == ct.TYPE_UNKNOWN || base_obj == ct.TYPE_ANY || base_obj == ct.TYPE_ERROR {
+	if base_obj == ct.TYPE_ANY {
+		return ct.TYPE_ANY, true
+	}
+	if base_obj == ct.TYPE_NONE || base_obj == ct.TYPE_UNKNOWN || base_obj == ct.TYPE_ERROR {
 		return ct.TYPE_NONE, false
 	}
 	if ct.store_kind(&c.store, base_obj) == .Mapped {
@@ -5168,6 +5517,202 @@ get_concrete_key_property_of_indexed_access :: proc(
 		return pt, true
 	}
 	return ct.TYPE_NONE, false
+}
+
+// Compute a concrete base constraint for a deferred `.Mapped` type (`Omit<T, K>`, `Pick<T, K>`,
+// `{ [k in keyof T]?: true }`) by substituting constrained free type parameters with their
+// base constraints (guarded by `eval_depth` and `mapped_eval_depth`, skipping recursive mapped types).
+@(private = "package", require_results)
+get_mapped_base_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Type_Id {
+	if c == nil || mapped_id == ct.TYPE_NONE || c.eval_depth >= MAX_EVAL_DEPTH || c.mapped_eval_depth >= MAX_MAPPED_EVAL_DEPTH {
+		return mapped_id
+	}
+	md := _ensure_mapped_template_populated(c, mapped_id)
+	if md == nil || md.template_type == ct.TYPE_NONE {
+		return mapped_id
+	}
+	if md.resolved_object != ct.TYPE_NONE {
+		return md.resolved_object
+	}
+	data := md^
+	if data.is_recursive || data.name_type != ct.TYPE_NONE {
+		return mapped_id
+	}
+
+	c.eval_depth += 1
+	defer c.eval_depth -= 1
+
+	// Case A: Homomorphic direct `keyof S` (`{ [k in keyof T]?: true }` where `T extends ZodRawShape`).
+	if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
+		hs := _unwrap_algebra_wrapper(c, _mapped_resolve_index_target(c, data, idx_t.target))
+		if (ct.store_flags(&c.store, hs) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+			base_hs := get_base_constraint_type(c, hs)
+			if base_hs != hs && base_hs != ct.TYPE_NONE && base_hs != ct.TYPE_UNKNOWN &&
+				base_hs != ct.TYPE_ANY && base_hs != ct.TYPE_ERROR &&
+				(ct.store_flags(&c.store, base_hs) & ct.TYPE_FLAGS_INSTANTIABLE) == {} {
+				res := _eval_homomorphic_mapped_for_source(c, data, base_hs, defer_objects = true)
+				if res != ct.TYPE_NONE && res != ct.TYPE_ERROR && res != mapped_id {
+					return res
+				}
+			}
+		}
+		return mapped_id
+	}
+
+	// Case B: Non-direct-`keyof` deferred mapped types (`Omit<TSchema, '~standard'>`,
+	// `Omit<InferIssue<T>, 'input' | 'received'>`, `Pick<T, K>`):
+	// resolve guaranteed keys via `_resolve_mapped_constraint_known_keys` and substitute
+	// constrained mapper targets with their base constraints.
+	con := data.constraint_type
+	if con == ct.TYPE_NONE {
+		return mapped_id
+	}
+	if ct.store_kind(&c.store, con) == .Conditional {
+		con = eval_conditional_type(c, con)
+	}
+	if (ct.store_flags(&c.store, con) & ct.TYPE_FLAGS_INSTANTIABLE) == {} && ct.store_kind(&c.store, con) != .Intersection {
+		return mapped_id
+	}
+	base_con := _resolve_mapped_constraint_known_keys(c, con, 0)
+	if base_con == ct.TYPE_NONE || base_con == con || base_con == ct.TYPE_NEVER || base_con == ct.TYPE_ERROR ||
+		(ct.store_flags(&c.store, base_con) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+		return mapped_id
+	}
+
+	// Widen instantiable targets inside `data.mapper` to their base constraints so `T[P]` resolves cleanly.
+	base_mapper := data.mapper
+	if data.mapper != ct.MAPPER_ID_NONE {
+		if m := ct.store_mapper(&c.store, data.mapper); m != nil {
+			#partial switch m.kind {
+			case .Simple:
+				m_src := ct.Type_Id(m.a)
+				m_tgt := ct.Type_Id(m.b)
+				if (ct.store_flags(&c.store, m_tgt) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+					bt := get_base_constraint_type(c, m_tgt)
+					if bt != ct.TYPE_NONE && bt != m_tgt && bt != ct.TYPE_UNKNOWN && bt != ct.TYPE_ERROR {
+						base_mapper, _ = ct.make_simple_mapper(&c.store, m_src, bt)
+					}
+				}
+			case .Array:
+				m_srcs := ct.store_type_list(&c.store, ct.Type_List_Id(m.a))
+				m_tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
+				if len(m_srcs) > 0 && len(m_srcs) == len(m_tgts) {
+					s_stack: [8]ct.Type_Id = ---
+					t_stack: [8]ct.Type_Id = ---
+					srcs, s_heap := _stack_or_heap_copy(m_srcs, s_stack[:], c.heap_alloc)
+					tgts, t_heap := _stack_or_heap_copy(m_tgts, t_stack[:], c.heap_alloc)
+					defer {
+						if s_heap {
+							delete(srcs, c.heap_alloc)
+						}
+						if t_heap {
+							delete(tgts, c.heap_alloc)
+						}
+					}
+					if len(srcs) == len(m_srcs) && len(tgts) == len(m_tgts) {
+						changed := false
+						for tgt, ti in tgts {
+							if (ct.store_flags(&c.store, tgt) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+								bt := get_base_constraint_type(c, tgt)
+								if bt != ct.TYPE_NONE && bt != tgt && bt != ct.TYPE_UNKNOWN && bt != ct.TYPE_ERROR {
+									tgts[ti] = bt
+									changed = true
+								}
+							}
+						}
+						if changed {
+							base_mapper, _ = ct.make_array_mapper(&c.store, srcs, tgts)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	base_homo := ct.TYPE_NONE
+	if hs, ok := _steady_type_map_get(&c.mapped_homomorphic_src, mapped_id); ok && hs != ct.TYPE_NONE {
+		bh := get_base_constraint_type(c, hs)
+		if bh != ct.TYPE_NONE && bh != ct.TYPE_UNKNOWN && bh != ct.TYPE_ERROR {
+			base_homo = bh
+		} else {
+			base_homo = hs
+		}
+	}
+	sub_id, _ := ct.make_mapped_type(&c.store, ct.Mapped_Data{
+		decl            = data.decl,
+		type_param      = data.type_param,
+		constraint_type = base_con,
+		name_type       = ct.TYPE_NONE,
+		template_type   = data.template_type,
+		mapper          = base_mapper,
+		readonly_mod    = data.readonly_mod,
+		optional_mod    = data.optional_mod,
+	})
+	return eval_mapped_type_or_defer(c, sub_id, base_homo, false)
+}
+
+// Compute the base constraint of a deferred `keyof { [P in C as N]: V }` index type
+// (`N[P := C]` reduced to its base constraint, e.g. `keyof OmitIndexSignature<FirstType>` <: `keyof FirstType`).
+@(private = "package", require_results)
+get_index_of_remapped_mapped_constraint :: proc(c: ^Checker, mapped_id: ct.Type_Id) -> ct.Type_Id {
+	if c == nil || mapped_id == ct.TYPE_NONE || c.eval_depth >= MAX_EVAL_DEPTH {
+		return ct.TYPE_NONE
+	}
+	md := ct.store_mapped(&c.store, mapped_id)
+	if md == nil || md.name_type == ct.TYPE_NONE || md.constraint_type == ct.TYPE_NONE || md.is_recursive {
+		return ct.TYPE_NONE
+	}
+	data := md^
+	con := data.constraint_type
+	c.eval_depth += 1
+	defer c.eval_depth -= 1
+
+	if ct.store_kind(&c.store, con) == .Union {
+		if u := ct.store_union(&c.store, con); u != nil && len(u.types) > 0 {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			if len(members) == len(u.types) {
+				defer if m_heap {
+					delete(members, c.heap_alloc)
+				}
+				r_stack: [16]ct.Type_Id = ---
+				remapped, r_heap := _stack_or_heap_alloc(ct.Type_Id, r_stack[:], len(members), c.heap_alloc)
+				if len(remapped) == len(members) {
+					defer if r_heap {
+						delete(remapped, c.heap_alloc)
+					}
+					for m, mi in members {
+						km: ct.Mapper_Id
+						if data.mapper != ct.MAPPER_ID_NONE {
+							km, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, m)
+							km, _ = ct.merge_mappers(&c.store, km, data.mapper)
+						} else {
+							km, _ = ct.make_simple_mapper(&c.store, data.type_param, m)
+						}
+						remapped[mi] = instantiate_type(c, data.name_type, km)
+					}
+					u_res, _ := ct.make_union(&c.store, remapped)
+					if u_res != ct.TYPE_NONE && u_res != ct.TYPE_ERROR && u_res != mapped_id {
+						return get_base_constraint_type(c, u_res)
+					}
+				}
+			}
+		}
+		return ct.TYPE_NONE
+	}
+
+	km: ct.Mapper_Id
+	if data.mapper != ct.MAPPER_ID_NONE {
+		km, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, con)
+		km, _ = ct.merge_mappers(&c.store, km, data.mapper)
+	} else {
+		km, _ = ct.make_simple_mapper(&c.store, data.type_param, con)
+	}
+	remapped := instantiate_type(c, data.name_type, km)
+	if remapped != ct.TYPE_NONE && remapped != ct.TYPE_ERROR && remapped != mapped_id {
+		return get_base_constraint_type(c, remapped)
+	}
+	return ct.TYPE_NONE
 }
 
 @(private = "file", require_results)
@@ -5193,6 +5738,11 @@ _template_placeholder_base_constraint :: proc(c: ^Checker, ty: ct.Type_Id, depth
 	case .String_Mapping:
 		return get_string_mapping_base_constraint(c, ty)
 	case .Index:
+		if idx := ct.store_index_type(&c.store, ty); idx != nil && ct.store_kind(&c.store, idx.target) == .Mapped {
+			if remapped := get_index_of_remapped_mapped_constraint(c, idx.target); remapped != ct.TYPE_NONE && remapped != ty {
+				return remapped
+			}
+		}
 		return _make_property_key_union(c)
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, ty); inter != nil && len(inter.types) > 0 {
@@ -6623,6 +7173,46 @@ _match_infer_signature :: proc(
 	if ssig == nil || tsig == nil {
 		return false
 	}
+	// When matching a generic source signature `<T extends C>(...) => R` against a non-generic
+	// conditional `infer` target `(...args: infer A) => infer R`, erase source type parameters
+	// to their constraints (or `unknown` if unconstrained) so unbound `T` never leaks!
+	if len(ssig.type_params) > 0 && len(tsig.type_params) == 0 {
+		tp_stack: [8]ct.Type_Id = ---
+		tps, tp_heap := _stack_or_heap_copy(ssig.type_params, tp_stack[:], c.heap_alloc)
+		defer if tp_heap {
+			delete(tps, c.heap_alloc)
+		}
+		if len(tps) == len(ssig.type_params) {
+			val_stack: [8]ct.Type_Id = ---
+			vals, val_heap := _stack_or_heap_alloc(ct.Type_Id, val_stack[:], len(tps), c.heap_alloc)
+			defer if val_heap {
+				delete(vals, c.heap_alloc)
+			}
+			if len(vals) == len(tps) {
+				for tp, i in tps {
+					con := get_type_param_constraint(c, tp)
+					if con != ct.TYPE_NONE && con != ct.TYPE_ERROR && con != tp {
+						if i > 0 {
+							prev_m, _ := ct.make_array_mapper(&c.store, tps[:i], vals[:i])
+							con = instantiate_type(c, con, prev_m)
+						}
+						vals[i] = con
+					} else {
+						vals[i] = ct.TYPE_UNKNOWN
+					}
+				}
+				erase_m, _ := ct.make_array_mapper(&c.store, tps, vals)
+				erased_s := instantiate_signature(c, s_sig_id, erase_m, true)
+				if esig := ct.store_signature(&c.store, erased_s); esig != nil {
+					ssig = esig
+				}
+				tsig = ct.store_signature(&c.store, t_sig_id)
+				if tsig == nil {
+					return false
+				}
+			}
+		}
+	}
 	s := ssig^
 	t := tsig^
 	param_contra := !contravariant
@@ -7000,7 +7590,7 @@ eval_template_literal_type :: proc(
 
 	// Fast path: single combination (no unions or booleans).
 	if product <= 1 {
-		return _eval_single_template_literal(c, texts, unwrapped)
+		return _eval_single_template_literal(c, texts, unwrapped, span)
 	}
 
 	// Snapshot per-slot option slices so store growth cannot invalidate pointers.
@@ -7053,7 +7643,11 @@ eval_template_literal_type :: proc(
 		for s in 0 ..< n_slots {
 			combo[s] = slot_opts[s][indices[s]]
 		}
-		results[out_i] = _eval_single_template_literal(c, texts, combo)
+		res_i := _eval_single_template_literal(c, texts, combo, span)
+		if res_i == ct.TYPE_ERROR {
+			return ct.TYPE_ERROR
+		}
+		results[out_i] = res_i
 
 		// Increment mixed-radix odometer from right to left.
 		for s := n_slots - 1; s >= 0; s -= 1 {
@@ -7074,6 +7668,7 @@ _eval_single_template_literal :: proc(
 	c: ^Checker,
 	texts: []string,
 	types: []ct.Type_Id,
+	span: sp.Span = {},
 ) -> ct.Type_Id {
 	Text_Span :: struct {
 		off: int,
@@ -7137,24 +7732,41 @@ _eval_single_template_literal :: proc(
 		_, _ = append(heap, t_val)
 	}
 
+	append_bounded :: #force_inline proc(c: ^Checker, base: int, s: string, span: sp.Span) -> bool {
+		if (len(c.template_str_buf) - base) + len(s) > MAX_TEMPLATE_STRING_BYTES {
+			_emit_complexity_limit_once(c, span, "template_string_byte_limit")
+			return false
+		}
+		_, _ = append_string(&c.template_str_buf, s)
+		return true
+	}
+
 	chunk_start := len(c.template_str_buf)
-	_, _ = append_string(&c.template_str_buf, texts[0])
+	if !append_bounded(c, base, texts[0], span) {
+		return ct.TYPE_ERROR
+	}
 
 	for i in 0 ..< len(types) {
 		t := types[i]
 		if lit_str, is_const := _template_const_text(c, t); is_const {
-			_, _ = append_string(&c.template_str_buf, lit_str)
+			if !append_bounded(c, base, lit_str, span) {
+				return ct.TYPE_ERROR
+			}
 		} else if ct.store_kind(&c.store, t) == .Template_Literal {
 			// Splice nested template literal directly!
 			sub := ct.store_template_literal(&c.store, t)
 			if sub != nil && len(sub.texts) > 0 {
-				_, _ = append_string(&c.template_str_buf, sub.texts[0])
+				if !append_bounded(c, base, sub.texts[0], span) {
+					return ct.TYPE_ERROR
+				}
 				for si in 0 ..< len(sub.types) {
 					push_span(Text_Span{off = chunk_start, len = len(c.template_str_buf) - chunk_start}, &spans_stack, &spans_len, &spans_heap, c.heap_alloc)
 					push_type(sub.types[si], &types_stack, &types_len, &types_heap, c.heap_alloc)
 					chunk_start = len(c.template_str_buf)
 					if si + 1 < len(sub.texts) {
-						_, _ = append_string(&c.template_str_buf, sub.texts[si + 1])
+						if !append_bounded(c, base, sub.texts[si + 1], span) {
+							return ct.TYPE_ERROR
+						}
 					}
 				}
 			}
@@ -7176,7 +7788,9 @@ _eval_single_template_literal :: proc(
 		}
 
 		if i + 1 < len(texts) {
-			_, _ = append_string(&c.template_str_buf, texts[i + 1])
+			if !append_bounded(c, base, texts[i + 1], span) {
+				return ct.TYPE_ERROR
+			}
 		}
 	}
 	push_span(Text_Span{off = chunk_start, len = len(c.template_str_buf) - chunk_start}, &spans_stack, &spans_len, &spans_heap, c.heap_alloc)
@@ -8102,15 +8716,57 @@ _parse_ts_number_str :: proc(s: string) -> (f64, bool) {
 	if len(s) == 0 {
 		return 0, false
 	}
-	// Reject leading/trailing whitespace (TS template `${number}` requires trimmed canonical form).
-	if s[0] == ' ' || s[len(s) - 1] == ' ' || s[0] == '+' {
+	// Reject leading/trailing whitespace and leading '+' (TS template `${number}` requires trimmed finite numeric syntax).
+	if s[0] <= ' ' || s[len(s) - 1] <= ' ' || s[0] == '+' {
 		return 0, false
 	}
-	if !_is_numeric_prop_name(s) {
+	// Validate strict JS finite decimal / scientific notation (e.g. `42`, `-0.5`, `.5`, `-12.3E-4`, `123E-4`, `567E8`).
+	// Rejects underscores (`1_000`), `NaN`, `Infinity`, hex floats, and trailing garbage.
+	i := 0
+	if s[i] == '-' {
+		i += 1
+		if i >= len(s) {
+			return 0, false
+		}
+	}
+	has_int_digits := false
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		has_int_digits = true
+		i += 1
+	}
+	has_frac_digits := false
+	if i < len(s) && s[i] == '.' {
+		i += 1
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			has_frac_digits = true
+			i += 1
+		}
+	}
+	if !has_int_digits && !has_frac_digits {
+		return 0, false
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i += 1
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i += 1
+		}
+		has_exp_digits := false
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			has_exp_digits = true
+			i += 1
+		}
+		if !has_exp_digits {
+			return 0, false
+		}
+	}
+	if i != len(s) {
 		return 0, false
 	}
 	val, ok := strconv.parse_f64(s)
-	return val, ok
+	if !ok || math.is_nan(val) || math.is_inf(val, 0) {
+		return 0, false
+	}
+	return val, true
 }
 
 @(private = "package", require_results)
