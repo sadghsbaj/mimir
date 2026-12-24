@@ -2295,6 +2295,7 @@ _merge_base_type_into_object :: proc(
 	dst_id, base_id: ct.Type_Id,
 	depth: int = 0,
 	mb_mark: ^Member_Builder_Mark = nil,
+	intersect_inherited: bool = false,
 ) {
 	if depth >= 16 || dst_id == base_id || base_id == ct.TYPE_NONE || base_id == ct.TYPE_ERROR {
 		return
@@ -2302,14 +2303,14 @@ _merge_base_type_into_object :: proc(
 	bk := ct.store_kind(&c.store, base_id)
 	if bk == .Substitution {
 		if sub := ct.store_substitution(&c.store, base_id); sub != nil && sub.base_type != ct.TYPE_NONE && sub.base_type != base_id {
-			_merge_base_type_into_object(c, dst_id, sub.base_type, depth + 1, mb_mark)
+			_merge_base_type_into_object(c, dst_id, sub.base_type, depth + 1, mb_mark, intersect_inherited)
 		}
 		return
 	}
 	if bk == .Mapped {
 		resolved := eval_mapped_type(c, base_id)
 		if resolved != base_id && resolved != ct.TYPE_NONE && resolved != ct.TYPE_ERROR {
-			_merge_base_type_into_object(c, dst_id, resolved, depth + 1, mb_mark)
+			_merge_base_type_into_object(c, dst_id, resolved, depth + 1, mb_mark, intersect_inherited)
 		}
 		return
 	}
@@ -2321,7 +2322,7 @@ _merge_base_type_into_object :: proc(
 				delete(members, c.heap_alloc)
 			}
 			for m in members {
-				_merge_base_type_into_object(c, dst_id, m, depth + 1, mb_mark)
+				_merge_base_type_into_object(c, dst_id, m, depth + 1, mb_mark, true)
 			}
 		}
 		return
@@ -2473,7 +2474,7 @@ _merge_base_type_into_object :: proc(
 
 	if mb_mark != nil {
 		for p in props_snap {
-			if _, exists := member_builder_find_prop(c, mb_mark^, p.name); !exists {
+			if existing, exists := member_builder_find_prop(c, mb_mark^, p.name); !exists {
 				inherited := p
 				inherited.flags += {.Inherited}
 				if inherit_mapper != ct.MAPPER_ID_NONE {
@@ -2483,6 +2484,24 @@ _merge_base_type_into_object :: proc(
 					}
 				}
 				member_builder_push_prop_unique(c, inherited)
+			} else if intersect_inherited && existing != nil && (.Inherited in existing.flags) {
+				prev_t := existing.type_id
+				inst_t := p.type_id
+				if inherit_mapper != ct.MAPPER_ID_NONE {
+					inst_t = _rebind_instantiated_callable_tparams(c, instantiate_type(c, p.type_id, inherit_mapper), inherit_mapper)
+				}
+				merged_t := prev_t
+				if inst_t != prev_t {
+					pair := [2]ct.Type_Id{prev_t, inst_t}
+					merged_t = make_reduced_intersection(c, pair[:])
+				}
+				// Re-lookup after instantiation/intersection so pointer cannot be stale.
+				if cur, cur_ok := member_builder_find_prop(c, mb_mark^, p.name); cur_ok && cur != nil {
+					if .Optional not_in p.flags {
+						cur.flags -= {.Optional}
+					}
+					cur.type_id = merged_t
+				}
 			}
 		}
 		for sid in calls_snap {
@@ -2512,7 +2531,7 @@ _merge_base_type_into_object :: proc(
 
 	for p in props_snap {
 		dst := ct.store_object(&c.store, dst_id)
-		if _, exists := ct.object_find_prop(&c.store, dst, p.name); !exists {
+		if existing, exists := ct.object_find_prop(&c.store, dst, p.name); !exists {
 			inherited := p
 			inherited.flags += {.Inherited}
 			if inherit_mapper != ct.MAPPER_ID_NONE {
@@ -2522,6 +2541,25 @@ _merge_base_type_into_object :: proc(
 				}
 			}
 			_ = ct.object_add_prop(&c.store, dst_id, inherited)
+		} else if intersect_inherited && existing != nil && (.Inherited in existing.flags) {
+			prev_t := existing.type_id
+			inst_t := p.type_id
+			if inherit_mapper != ct.MAPPER_ID_NONE {
+				inst_t = _rebind_instantiated_callable_tparams(c, instantiate_type(c, p.type_id, inherit_mapper), inherit_mapper)
+			}
+			merged_t := prev_t
+			if inst_t != prev_t {
+				pair := [2]ct.Type_Id{prev_t, inst_t}
+				merged_t = make_reduced_intersection(c, pair[:])
+			}
+			// Re-lookup after instantiation/intersection so pointer cannot be stale.
+			dst_after := ct.store_object(&c.store, dst_id)
+			if cur, cur_ok := ct.object_find_prop(&c.store, dst_after, p.name); cur_ok && cur != nil {
+				if .Optional not_in p.flags {
+					cur.flags -= {.Optional}
+				}
+				cur.type_id = merged_t
+			}
 		}
 	}
 	for sid in calls_snap {

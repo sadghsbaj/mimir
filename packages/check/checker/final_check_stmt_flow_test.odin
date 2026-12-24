@@ -1011,3 +1011,45 @@ void [serializeObj, arrReadonly, Box, optChainEq, exhaustiveTypeof, deepFreezeOb
 		_fc6_expect_ok(t, &res)
 	}
 }
+
+@(test)
+test_bh_implements_alias_and_intersection_extends :: proc(t: ^testing.T) {
+	// 1. Class `implements Omit<Provider, 'name'>` instantiates generic type alias cleanly.
+	{
+		res := _fc6_check(t, `
+interface Provider<T = number> {
+  name: string;
+  set(fn: () => void, ms: number): T;
+  clear(id: T): void;
+}
+class Impl implements Omit<Provider, "name"> {
+  set(_fn: () => void, _ms: number): number { return 1; }
+  clear(_id: number): void {}
+}
+void Impl;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// 2. Interface extending `WithRequired<Opts, 'key'>` intersects inherited props & clears optionality.
+	{
+		res := _fc6_check(t, `
+type WithReq<T, K extends keyof T> = T & { [P in K]: {} };
+interface Opts<TKey extends readonly unknown[] = readonly unknown[]> {
+  key?: TKey;
+  hash?: string;
+}
+interface SubOpts<TKey extends readonly unknown[] = readonly unknown[]> extends WithReq<Opts<TKey>, "key"> {
+  extra?: boolean;
+}
+function useKey(k: readonly unknown[]) { void k; }
+function check<K extends readonly unknown[]>(o: SubOpts<K>) {
+  useKey(o.key);
+}
+void check;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+}

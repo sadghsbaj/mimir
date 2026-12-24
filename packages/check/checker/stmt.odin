@@ -3685,6 +3685,9 @@ _resolve_implements_clause :: proc(
 	if resolved, r_ok := _resolve_alias(c, sym_id); r_ok {
 		sym_id = resolved
 	}
+	if sym := binder.get_symbol(c.pb, sym_id); sym != nil && (.Type_Alias in sym.flags) {
+		return _instantiate_type_alias_with_args(c, file_id, sym, impl.span, impl.type_arguments)
+	}
 	base_t := get_declared_type_of_symbol(c, sym_id)
 	if base_obj := ct.store_object(&c.store, base_t); base_obj != nil {
 		base_tparams := ct.object_type_params(&c.store, base_obj)
