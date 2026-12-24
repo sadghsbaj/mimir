@@ -118,7 +118,8 @@ Option_Presence :: bit_set[Option_Flag; u64]
 
 // Strict-mode-first modern TypeScript compiler options.
 Compiler_Options :: struct {
-	// Strict family (strict defaults to true in Mimir strict-first mode; sub-flags inherit strict unless explicitly set).
+	// Strict family (strict defaults to true in Mimir strict-first mode; sub-flags inherit strict unless explicitly set,
+	// except always_strict which defaults to true per TS 6/7 unless explicitly disabled).
 	strict:                                  bool,
 	strict_null_checks:                      bool,
 	no_implicit_any:                         bool,
@@ -246,8 +247,9 @@ finalize_compiler_options :: proc "contextless" (opts: ^Compiler_Options) {
 	if .Use_Unknown_In_Catch_Variables not_in opts.present {
 		opts.use_unknown_in_catch_variables = opts.strict
 	}
+	// TypeScript 6/7 default: alwaysStrict defaults to true unless explicitly set to false.
 	if .Always_Strict not_in opts.present {
-		opts.always_strict = opts.strict
+		opts.always_strict = true
 	}
 
 	// Modern target & module defaults.

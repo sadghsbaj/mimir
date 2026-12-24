@@ -88,14 +88,37 @@ test_wave_f2_implicit_arguments :: proc(t: ^testing.T) {
 				},
 			};
 
-			function shadowed(arguments: string): string {
-				return arguments.toUpperCase();
-			}
-
-			void [declFn, exprFn, Box, obj, shadowed];
+			void [declFn, exprFn, Box, obj];
 		`)
 		defer check_memory_result_destroy(&res)
 		_wf2_expect_ok(t, &res)
+	}
+
+	// Positive: explicit `alwaysStrict: false` permits shadowing `arguments` parameter in non-strict scripts.
+	{
+		cfg := program.default_load_config()
+		cfg.options.always_strict = false
+		cfg.options.present += {.Always_Strict}
+		res := _wf2_check(`
+			function shadowed(arguments: string): string {
+				return arguments.toUpperCase();
+			}
+			void shadowed;
+		`, cfg)
+		defer check_memory_result_destroy(&res)
+		_wf2_expect_ok(t, &res)
+	}
+
+	// Negative: default TS 6/7 `alwaysStrict: true` rejects `arguments` as a parameter name in scripts.
+	{
+		res := _wf2_check(`
+			function shadowed(arguments: string): string {
+				return arguments.toUpperCase();
+			}
+			void shadowed;
+		`)
+		defer check_memory_result_destroy(&res)
+		_wf2_expect_code(t, &res, diag.DIAG_S_STRICT_MODE_ASSIGN)
 	}
 
 	// Positive: `noLib` fallback still resolves implicit `arguments` inside non-arrow functions.

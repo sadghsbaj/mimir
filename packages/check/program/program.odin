@@ -1129,15 +1129,14 @@ _load_files_internal :: proc(
 
 	// Copy/default compiler options into p.arena so Program is self-contained.
 	cfg_opts := cfg.options
-	options_were_zero := _options_is_zero(&cfg_opts)
-	if options_were_zero {
+	if _options_is_zero(&cfg_opts) {
 		p.options = tsconfig.default_compiler_options()
 	} else {
 		p.options = _clone_compiler_options(&p.arena, &cfg_opts)
 	}
 
 	binder_opts := binder.Program_Binder_Options{
-		always_strict = p.options.always_strict && !options_were_zero,
+		always_strict = p.options.always_strict,
 	}
 	if use_huge_pages {
 		binder_opts.reserve_size = 32 * mem.Megabyte

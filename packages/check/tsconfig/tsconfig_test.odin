@@ -245,7 +245,8 @@ test_strict_inheritance_and_child_overrides :: proc(t: ^testing.T) {
 		testing.expect(t, !o.strict_property_initialization)
 		testing.expect(t, !o.no_implicit_this)
 		testing.expect(t, !o.use_unknown_in_catch_variables)
-		testing.expect(t, !o.always_strict)
+		// TS 6/7 default: alwaysStrict defaults to true even when strict is false unless explicitly disabled.
+		testing.expect(t, o.always_strict)
 	}
 
 	// 2. Parent sets strict=true + noImplicitAny=false; child overrides strictNullChecks=false.
@@ -1498,5 +1499,83 @@ test_allow_arbitrary_extensions_parsing_and_inheritance :: proc(t: ^testing.T) {
 		}`, &bag)
 		testing.expect(t, res.has_errors)
 		testing.expect(t, has_diag_code(&bag, diag.DIAG_T_TSCONFIG_ERROR, "tsconfig.invalid_option_type"))
+	}
+}
+
+@(test)
+test_always_strict_ts6_default_and_explicit_override :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// 1. Default empty tsconfig: alwaysStrict defaults to true.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, res.config.options.always_strict)
+		testing.expect(t, .Always_Strict not_in res.config.options.present)
+	}
+
+	// 2. strict=false without explicit alwaysStrict: TS 6/7 default keeps alwaysStrict=true.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": { "strict": false }
+		}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, !res.config.options.strict)
+		testing.expect(t, res.config.options.always_strict)
+		testing.expect(t, .Always_Strict not_in res.config.options.present)
+	}
+
+	// 3. Explicit alwaysStrict=false disables alwaysStrict regardless of strict=false or strict=true.
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": { "strict": false, "alwaysStrict": false }
+		}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, !res.config.options.always_strict)
+		testing.expect(t, .Always_Strict in res.config.options.present)
+	}
+	{
+		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{
+			"compilerOptions": { "strict": true, "alwaysStrict": false }
+		}`)
+		testing.expect(t, !res.has_errors)
+		testing.expect(t, res.config.options.strict)
+		testing.expect(t, !res.config.options.always_strict)
+		testing.expect(t, .Always_Strict in res.config.options.present)
+	}
+
+	// 4. Extends chain inheritance and child override for alwaysStrict.
+	{
+		vfs := Vfs{
+			entries = []Vfs_Entry{
+				{
+					path = "/as/base_off.json",
+					body = `{ "compilerOptions": { "strict": false, "alwaysStrict": false } }`,
+				},
+				{
+					path = "/as/child_inherit.json",
+					body = `{ "extends": "./base_off.json" }`,
+				},
+				{
+					path = "/as/child_on.json",
+					body = `{ "extends": "./base_off.json", "compilerOptions": { "alwaysStrict": true } }`,
+				},
+			},
+		}
+		r_inh := load_tsconfig(&a, "/as/child_inherit.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !r_inh.has_errors)
+		testing.expect(t, !r_inh.config.options.always_strict)
+
+		r_on := load_tsconfig(&a, "/as/child_on.json", nil, Load_Options{
+			reader    = vfs_reader,
+			user_data = &vfs,
+		})
+		testing.expect(t, !r_on.has_errors)
+		testing.expect(t, r_on.config.options.always_strict)
 	}
 }

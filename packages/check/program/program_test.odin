@@ -2409,3 +2409,124 @@ test_allow_arbitrary_extensions_ts6263 :: proc(t: ^testing.T) {
 		testing.expect(t, found, "expected program.allow_arbitrary_extensions_required for .d.json.ts")
 	}
 }
+
+@(test)
+test_always_strict_ts6_default_and_non_regression :: proc(t: ^testing.T) {
+	// 1. Default TS 6/7 `alwaysStrict: true` (even when `strict: false` in tsconfig) catches
+	//    strict-mode reserved words (`yield`, `let`, `interface`) and `arguments` bindings/assignments.
+	{
+		tc_arena: arena.Arena
+		testing.expect_value(t, arena.init(&tc_arena), nil)
+		defer arena.destroy(&tc_arena)
+
+		tc_res := tsconfig.parse_tsconfig_source(&tc_arena, "/ts6/tsconfig.json", `{
+			"compilerOptions": { "strict": false, "noLib": true }
+		}`)
+		testing.expect(t, !tc_res.has_errors)
+		testing.expect(t, tc_res.config.options.always_strict, "TS 6/7 alwaysStrict must default to true even when strict=false")
+
+		cases := [?]struct {
+			name: string,
+			src:  string,
+			code: diag.Diag_Code,
+		}{
+			{"function_yield", `function yield() {}`, diag.DIAG_S_RESERVED_KEYWORD},
+			{"generator_yield", `function* yield() {}`, diag.DIAG_S_RESERVED_KEYWORD},
+			{"let_element_access", "var let: any = {};\n(let[0] = 100);", diag.DIAG_S_RESERVED_KEYWORD},
+			{"asi_interface", "var interface: number, I: string;\ninterface\nI\n{}", diag.DIAG_S_RESERVED_KEYWORD},
+			{"function_arguments", `function arguments() {}`, diag.DIAG_S_STRICT_MODE_ASSIGN},
+			{"assign_arguments", `function f() { arguments = 1 as any; }`, diag.DIAG_S_STRICT_MODE_ASSIGN},
+		}
+
+		for tc in cases {
+			files := [?]Memory_File{{path = "/ts6/a.ts", content = tc.src}}
+			cfg := Load_Config{
+				base_dir            = "/ts6",
+				options             = tc_res.config.options,
+				use_builtin_prelude = false,
+			}
+			p, ok := program_load_memory(files[:], []string{"/ts6/a.ts"}, cfg, context.allocator)
+			testing.expectf(t, p != nil && !ok, "case %s must fail under default alwaysStrict=true", tc.name)
+			if p != nil {
+				testing.expectf(t, _has_prog_diag_code(&p.diags, tc.code), "case %s expected diagnostic code %v", tc.name, tc.code)
+				program_destroy(p)
+			}
+		}
+	}
+
+	// 2. Explicit `"alwaysStrict": false` allows strict-reserved identifiers and `arguments` bindings cleanly.
+	{
+		tc_arena: arena.Arena
+		testing.expect_value(t, arena.init(&tc_arena), nil)
+		defer arena.destroy(&tc_arena)
+
+		tc_res := tsconfig.parse_tsconfig_source(&tc_arena, "/sloppy/tsconfig.json", `{
+			"compilerOptions": { "strict": false, "alwaysStrict": false, "noLib": true }
+		}`)
+		testing.expect(t, !tc_res.has_errors)
+		testing.expect(t, !tc_res.config.options.always_strict)
+
+		sloppy_sources := [?]string{
+			`function yield() {}`,
+			`function* yield() {}`,
+			"var let: any = {};\n(let[0] = 100);",
+			"var interface: number, I: string;\ninterface\nI\n{}",
+			`function arguments() {}`,
+			`function f() { arguments = 1 as any; }`,
+		}
+
+		for src, idx in sloppy_sources {
+			files := [?]Memory_File{{path = "/sloppy/a.ts", content = src}}
+			cfg := Load_Config{
+				base_dir            = "/sloppy",
+				options             = tc_res.config.options,
+				use_builtin_prelude = false,
+			}
+			p, ok := program_load_memory(files[:], []string{"/sloppy/a.ts"}, cfg, context.allocator)
+			testing.expectf(t, p != nil && ok, "sloppy case %d must pass when alwaysStrict=false", idx)
+			if p != nil {
+				program_destroy(p)
+			}
+		}
+	}
+
+	// 3. Non-regression under default `alwaysStrict: true`: ambient `.d.ts`, ambient `declare` statements,
+	//    valid `interface`, `let`, generator `yield`, and `eval`/`arguments` reads must all pass cleanly.
+	{
+		files := [?]Memory_File{
+			{
+				path = "/ok/ambient.d.ts",
+				content = `
+					declare var let: number;
+					declare var interface: string;
+					declare function yield(): void;
+					declare function arguments(): void;
+				`,
+			},
+			{
+				path = "/ok/app.ts",
+				content = `
+					declare var package: number;
+					declare function yield(): void;
+					interface Foo { a: number; }
+					let x: Foo = { a: 1 };
+					function* gen() { yield x.a; }
+					function reader() {
+						const a = arguments[0];
+						const b = eval("1");
+						return [a, b];
+					}
+					void [gen, reader];
+				`,
+			},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/ok"
+		cfg.options.no_lib = true
+		cfg.options.present += {.No_Lib}
+
+		p, ok := program_load_memory(files[:], []string{"/ok/ambient.d.ts", "/ok/app.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "ambient declarations and valid strict-mode code must pass under alwaysStrict=true")
+	}
+}
