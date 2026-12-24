@@ -850,66 +850,74 @@ _relate_types :: proc(
 	tk_pre := ct.store_kind(&c.store, target)
 
 	// Substitution types (`NoInfer<T>` vs narrowed conditional `Substitution(base, constraint)`):
-	// `NoInfer<T>` is transparent to assignability; narrowed substitutions behave semantically like
-	// intersections `base & constraint`, so TARGET substitution MUST decompose BEFORE SOURCE substitution
-	// (otherwise `Substitution(T, U) <: Substitution(T, U)` with distinct Type_Ids would fail!).
-	if sk_pre == .Substitution {
+	// `NoInfer<T>` is transparent to assignability; unwrap ALL nested `is_no_infer` wrappers FIRST
+	// so `NoInfer<Substitution(T, U)>` (e.g. `DistributiveNoInfer<T>`) still reaches the narrowed
+	// substitution handler below! Narrowed substitutions behave semantically like intersections
+	// `base & constraint`, so TARGET substitution MUST decompose BEFORE SOURCE substitution.
+	for sk_pre == .Substitution {
 		if sub := ct.store_substitution(&c.store, source); sub != nil && sub.is_no_infer {
 			source = sub.base_type
 			sk_pre = ct.store_kind(&c.store, source)
+			continue
 		}
+		break
+	}
+	for tk_pre == .Substitution {
+		if sub := ct.store_substitution(&c.store, target); sub != nil && sub.is_no_infer {
+			target = sub.base_type
+			tk_pre = ct.store_kind(&c.store, target)
+			continue
+		}
+		break
+	}
+	if source == target {
+		return .True
 	}
 	if tk_pre == .Substitution {
 		if sub := ct.store_substitution(&c.store, target); sub != nil {
 			t_base := sub.base_type
 			t_con := sub.constraint
-			t_no_infer := sub.is_no_infer
-			if t_no_infer {
-				target = t_base
-				tk_pre = ct.store_kind(&c.store, target)
-			} else {
-				sub_key := _pack_relater_pair(source, target)
-				if _is_active_deferred_pair(&c.relater, sub_key) {
-					return .Maybe
-				}
-				is_root := _is_relater_root(&c.relater)
-				_, _ = append(&c.relater.active_deferred, sub_key)
-				sub_res: ct.Ternary
-				if kind == .Identity {
-					if sk_pre == .Substitution {
-						if ssub := ct.store_substitution(&c.store, source); ssub != nil && !ssub.is_no_infer {
-							s_base := ssub.base_type
-							s_con := ssub.constraint
-							r1 := _relate_types(c, s_base, t_base, .Identity, false)
-							r2 := _relate_types(c, s_con, t_con, .Identity, false)
-							sub_res = ct.ternary_and(r1, r2)
-						} else {
-							sub_res = _relate_types(c, source, t_base, .Identity, false)
-						}
+			sub_key := _pack_relater_pair(source, target)
+			if _is_active_deferred_pair(&c.relater, sub_key) {
+				return .Maybe
+			}
+			is_root := _is_relater_root(&c.relater)
+			_, _ = append(&c.relater.active_deferred, sub_key)
+			sub_res: ct.Ternary
+			if kind == .Identity {
+				if sk_pre == .Substitution {
+					if ssub := ct.store_substitution(&c.store, source); ssub != nil && !ssub.is_no_infer {
+						s_base := ssub.base_type
+						s_con := ssub.constraint
+						r1 := _relate_types(c, s_base, t_base, .Identity, false)
+						r2 := _relate_types(c, s_con, t_con, .Identity, false)
+						sub_res = ct.ternary_and(r1, r2)
 					} else {
 						sub_res = _relate_types(c, source, t_base, .Identity, false)
 					}
 				} else {
-					r1 := _relate_types(c, source, t_base, kind, check_excess)
-					if r1 == .False {
-						sub_res = .False
-					} else if t_con != ct.TYPE_NONE && t_con != ct.TYPE_UNKNOWN && t_con != t_base {
-						r2 := _relate_types(c, source, t_con, kind, false)
-						sub_res = ct.ternary_and(r1, r2)
-					} else {
-						sub_res = r1
-					}
+					sub_res = _relate_types(c, source, t_base, .Identity, false)
 				}
-				_ = pop(&c.relater.active_deferred)
-				if is_root {
-					clear(&c.relater.maybe_keys)
-					c.relater.had_unreliable_cutoff = false
-					if sub_res == .Maybe {
-						return .True
-					}
+			} else {
+				r1 := _relate_types(c, source, t_base, kind, check_excess)
+				if r1 == .False {
+					sub_res = .False
+				} else if t_con != ct.TYPE_NONE && t_con != ct.TYPE_UNKNOWN && t_con != t_base {
+					r2 := _relate_types(c, source, t_con, kind, false)
+					sub_res = ct.ternary_and(r1, r2)
+				} else {
+					sub_res = r1
 				}
-				return sub_res
 			}
+			_ = pop(&c.relater.active_deferred)
+			if is_root {
+				clear(&c.relater.maybe_keys)
+				c.relater.had_unreliable_cutoff = false
+				if sub_res == .Maybe {
+					return .True
+				}
+			}
+			return sub_res
 		}
 	}
 	if sk_pre == .Substitution {
@@ -1686,7 +1694,74 @@ _relate_types :: proc(
 		return .False
 	}
 
+	// 5b. Same generic type-alias variance fast-path (e.g. `QueryFunction<T, K, TPageParam>` <:
+	//     `QueryFunction<T, K, never>` via contravariant `TPageParam`). Empirical alias variances
+	//     carry `.Unreliable`, so passing checks succeed in O(1) while failing checks safely fall
+	//     back to structural comparison!
+	if kind != .Identity && kind != .Comparable &&
+		source >= ct.TYPE_FIRST_DYNAMIC && target >= ct.TYPE_FIRST_DYNAMIC &&
+		c.variance_cache.alias_origins.count > 0 &&
+		len(c.variance_cache.stack) == 0 && c.relater.probe_inst_limit == 0 {
+		if s_asym, s_aargs, s_aok := _alias_origin_get(&c.variance_cache, source); s_aok {
+			if t_asym, t_aargs, t_aok := _alias_origin_get(&c.variance_cache, target); t_aok &&
+				s_asym == t_asym && len(s_aargs) == len(t_aargs) && len(s_aargs) > 0 &&
+				!_is_active_relation_pair(&c.relater, source, target) {
+				is_root := _is_relater_root(&c.relater)
+				_relater_push_pair(c, source, target)
+				var_res, decided := _relate_same_alias_via_variance(c, s_asym, s_aargs, t_aargs, kind)
+				_relater_pop_pair(c)
+				if decided {
+					if is_root {
+						clear(&c.relater.maybe_keys)
+						c.relater.had_unreliable_cutoff = false
+						if var_res == .Maybe {
+							var_res = .True
+						}
+					}
+					return var_res
+				}
+			}
+		}
+	}
+
 	// 6. Index (`keyof T`) / Indexed_Access / Conditional / Mapped / Template_Literal / String_Mapping.
+	// Before delegating to type-level base-constraint widening, check single-element variadic tuple
+	// target `[...X]` (e.g. `Parameters<T> <: [...Parameters<T>]` in `memoize.ts:166`)!
+	if tk == .Tuple && (sk == .Conditional || sk == .Mapped || sk == .Indexed_Access) {
+		if tt := ct.store_tuple(&c.store, target); tt != nil && len(tt.elem_types) == 1 && (.Variadic in tt.elem_flags[0]) {
+			t_ro := tt.is_readonly
+			t_elem0 := tt.elem_types[0]
+			is_src_ro := false
+			if !t_ro && kind != .Comparable {
+				if is_arr_tup, ro := _is_array_or_tuple_base_for_mapped(c, source); is_arr_tup && ro {
+					is_src_ro = true
+				}
+			}
+			if !is_src_ro {
+				v_key := _pack_relater_pair(source, target)
+				if !_is_active_deferred_pair(&c.relater, v_key) {
+					is_root := _is_relater_root(&c.relater)
+					_, _ = append(&c.relater.active_deferred, v_key)
+					vr := _relate_types(c, source, t_elem0, kind, false)
+					_ = pop(&c.relater.active_deferred)
+					if vr != .False {
+						if is_root {
+							clear(&c.relater.maybe_keys)
+							c.relater.had_unreliable_cutoff = false
+							if vr == .Maybe {
+								return .True
+							}
+						}
+						return vr
+					}
+					if is_root {
+						clear(&c.relater.maybe_keys)
+						c.relater.had_unreliable_cutoff = false
+					}
+				}
+			}
+		}
+	}
 	if sk == .Index || tk == .Index || sk == .Indexed_Access || tk == .Indexed_Access ||
 		sk == .Conditional || tk == .Conditional || sk == .Mapped || tk == .Mapped ||
 		sk == .Template_Literal || tk == .Template_Literal || sk == .String_Mapping || tk == .String_Mapping {
@@ -1701,6 +1776,24 @@ _relate_types :: proc(
 		return _relate_tuple_to_object(c, source, target, kind)
 	}
 	if sk == .Object && tk == .Tuple {
+		// An array type `S[]` / `readonly S[]` is structurally equivalent to a single-element
+		// unbounded rest tuple `[...T[]]` / `readonly [...T[]]` (`len == 1 && .Rest in elem_flags[0]`).
+		if tt := ct.store_tuple(&c.store, target); tt != nil && len(tt.elem_types) == 1 && (.Rest in tt.elem_flags[0]) {
+			t_ro := tt.is_readonly
+			t_elem := tt.elem_types[0]
+			if s_elem, s_ro, is_arr := get_array_element_type(c, source); is_arr {
+				if kind == .Identity {
+					if s_ro != t_ro {
+						return .False
+					}
+					return _relate_types(c, s_elem, t_elem, .Identity, false)
+				}
+				if s_ro && !t_ro && kind != .Comparable {
+					return .False
+				}
+				return _relate_types(c, s_elem, t_elem, kind, false)
+			}
+		}
 		if kind == .Comparable {
 			return _relate_tuple_to_object(c, target, source, .Comparable)
 		}
@@ -4258,6 +4351,19 @@ _relate_type_level_deferred :: proc(
 ) -> ct.Ternary {
 	// 4. Mapped types: resolve mapped object/tuple/array if concrete, or relate deferred homomorphic mapped types.
 	if sk == .Mapped && tk == .Mapped {
+		// O(1) structural-identity short-circuit for identical lazy/deferred mapped types with distinct Type_Ids.
+		if smd := ct.store_mapped(&c.store, source); smd != nil {
+			if tmd := ct.store_mapped(&c.store, target); tmd != nil &&
+				smd.decl != binder.NODE_REF_NONE && smd.decl == tmd.decl &&
+				smd.constraint_type == tmd.constraint_type &&
+				smd.template_type == tmd.template_type &&
+				smd.name_type == tmd.name_type &&
+				smd.optional_mod == tmd.optional_mod &&
+				smd.readonly_mod == tmd.readonly_mod &&
+				(smd.mapper == tmd.mapper || _mappers_structurally_equal(c, smd.mapper, tmd.mapper, 0)) {
+				return .True
+			}
+		}
 		s_res := resolve_mapped_type(c, source)
 		t_res := resolve_mapped_type(c, target)
 		if s_res != source || t_res != target {
@@ -4547,12 +4653,38 @@ _relate_type_level_deferred :: proc(
 			// Non-conditional source is assignable to deferred `T extends U ? X : Y` iff assignable to BOTH branches!
 			t_true := get_conditional_true_type(c, target)
 			t_false := get_conditional_false_type(c, target)
-			if t_true != ct.TYPE_NONE && t_false != ct.TYPE_NONE && t_true != target && t_false != target {
+			if t_true != ct.TYPE_NONE && t_true != target {
 				rt := _relate_types(c, source, t_true, kind, false)
 				if rt != .False {
-					rf := _relate_types(c, source, t_false, kind, false)
-					if rf != .False {
-						return ct.ternary_and(rt, rf)
+					if t_false != ct.TYPE_NONE && t_false != target {
+						rf := _relate_types(c, source, t_false, kind, false)
+						if rf != .False {
+							return ct.ternary_and(rt, rf)
+						}
+					}
+					// Exact TypeScript distributive conditional target rule (e.g. `DistributiveNoInfer<TData>`
+					// = `TData extends unknown ? NoInfer<TData> : never`): when `target` is distributive
+					// with no `infer` params, `base(C) <: E` (so every non-`never` instantiation takes
+					// the true branch), `source <: C` (so `C = never` implies `source = never`), and
+					// `source <: True` (already proven above!), accept!
+					if tc := ct.store_conditional(&c.store, target); tc != nil && tc.is_distributive && len(tc.infer_params) == 0 {
+						t_data := tc^
+						t_check := instantiate_type(c, t_data.check_type, t_data.mapper)
+						t_ext := instantiate_type(c, t_data.extends_type, t_data.mapper)
+						ext_flags := ct.store_flags(&c.store, t_ext)
+						check_fits_ext := (ext_flags & ct.Type_Flags{.Any, .Unknown}) != {}
+						if !check_fits_ext && t_check != ct.TYPE_NONE && t_ext != ct.TYPE_NONE {
+							base_chk := get_base_constraint_type(c, t_check)
+							if base_chk != ct.TYPE_NONE && base_chk != ct.TYPE_UNKNOWN &&
+								_relate_types(c, base_chk, t_ext, kind, false) != .False {
+								check_fits_ext = true
+							}
+						}
+						if check_fits_ext && t_check != ct.TYPE_NONE {
+							if rc := _relate_types(c, source, t_check, kind, false); rc != .False {
+								return ct.ternary_and(rc, rt)
+							}
+						}
 					}
 				}
 			}
@@ -4635,7 +4767,8 @@ _relate_type_level_deferred :: proc(
 			if tmd := ct.store_mapped(&c.store, t_obj); tmd != nil && tmd.name_type == ct.TYPE_NONE {
 				tmpl_k := ct.store_kind(&c.store, tmd.template_type)
 				t_con := instantiate_type(c, tmd.constraint_type, tmd.mapper)
-				if tmpl_k != .Conditional && tmpl_k != .Mapped &&
+				if (tmpl_k != .Conditional || _is_distributive_cond_mapped_template(c, tmd.template_type, tmd.type_param)) &&
+					tmpl_k != .Mapped &&
 					(t_idx == t_con || is_type_assignable_to(c, t_idx, t_con)) {
 					if sub_t := substitute_indexed_mapped_type(c, t_obj, t_idx); sub_t != ct.TYPE_NONE && sub_t != target {
 						if r := _relate_types(c, source, sub_t, kind, check_excess); r != .False {
@@ -7281,6 +7414,110 @@ _relate_same_target_via_variance :: proc(
 }
 
 @(private = "file", require_results)
+_relate_same_alias_via_variance :: proc(
+	c: ^Checker,
+	alias_sym: binder.Symbol_Id,
+	src_args_in, tgt_args_in: []ct.Type_Id,
+	kind: Relation_Kind,
+) -> (ct.Ternary, bool) {
+	n_raw := min(len(src_args_in), len(tgt_args_in))
+	if n_raw == 0 || len(src_args_in) != len(tgt_args_in) {
+		return .Unknown, false
+	}
+	needed_mask: u64 = 0
+	all_equal := true
+	for i in 0 ..< n_raw {
+		if src_args_in[i] != tgt_args_in[i] {
+			all_equal = false
+			if i < 64 {
+				needed_mask |= (u64(1) << uint(i))
+			} else {
+				needed_mask = ~u64(0)
+			}
+		}
+	}
+	if all_equal {
+		return .True, true
+	}
+
+	s_stack: [8]ct.Type_Id = ---
+	t_stack: [8]ct.Type_Id = ---
+	s_args, s_heap := _stack_or_heap_copy(src_args_in[:n_raw], s_stack[:], c.heap_alloc)
+	t_args, t_heap := _stack_or_heap_copy(tgt_args_in[:n_raw], t_stack[:], c.heap_alloc)
+	if len(s_args) != n_raw || len(t_args) != n_raw {
+		if s_heap {
+			delete(s_args, c.heap_alloc)
+		}
+		if t_heap {
+			delete(t_args, c.heap_alloc)
+		}
+		return .Unknown, false
+	}
+	defer {
+		if s_heap {
+			delete(s_args, c.heap_alloc)
+		}
+		if t_heap {
+			delete(t_args, c.heap_alloc)
+		}
+	}
+
+	variances, has_explicit := _get_alias_type_param_variances_ex(c, alias_sym, needed_mask)
+	if len(variances) == 0 {
+		return .Unknown, false
+	}
+	n := min(n_raw, len(variances))
+	if n == 0 {
+		return .Unknown, false
+	}
+
+	result := ct.Ternary.True
+	for i in 0 ..< n {
+		if s_args[i] == t_args[i] {
+			continue
+		}
+		vf := variances[i]
+		base_v := vf & VARIANCE_MASK_BASE
+		s_arg := s_args[i]
+		t_arg := t_args[i]
+		arg_r := ct.Ternary.False
+
+		if .Unmeasurable in vf {
+			arg_r = _relate_types(c, s_arg, t_arg, .Identity, false)
+		} else if base_v == {.Independent} {
+			continue
+		} else if base_v == {.Covariant} {
+			arg_r = _relate_types(c, s_arg, t_arg, kind, false)
+		} else if base_v == {.Contravariant} {
+			arg_r = _relate_types(c, t_arg, s_arg, kind, false)
+		} else if base_v == {.Covariant, .Contravariant} {
+			r1 := _relate_types(c, s_arg, t_arg, kind, false)
+			if r1 != .False {
+				r2 := _relate_types(c, t_arg, s_arg, kind, false)
+				arg_r = ct.ternary_and(r1, r2)
+			}
+		} else {
+			r1 := _relate_types(c, s_arg, t_arg, kind, false)
+			if r1 != .False {
+				arg_r = r1
+			} else {
+				arg_r = _relate_types(c, t_arg, s_arg, kind, false)
+			}
+		}
+
+		if arg_r == .False {
+			if has_explicit {
+				return .False, true
+			}
+			// Non-explicit alias variance is `.Unreliable`: fall back cleanly to structural comparison!
+			return .Unknown, false
+		}
+		result = ct.ternary_and(result, arg_r)
+	}
+	return result, true
+}
+
+@(private = "file", require_results)
 _relate_deferred_conditionals :: proc(
 	c: ^Checker,
 	source, target: ct.Type_Id,
@@ -7931,12 +8168,15 @@ _relate_deferred_mapped_structural :: proc(
 		return .False
 	}
 
-	// Constraint relation: target key domain must be covered by source key domain (identical for Identity).
+	// Constraint relation: instantiate both constraints through their mappers before comparing
+	// (e.g. two distinct `type Unzip<K> = { [I in keyof K]: K[I][] }` aliases instantiated with `T`).
+	s_con := instantiate_type(c, s_md.constraint_type, s_md.mapper)
+	t_con := instantiate_type(c, t_md.constraint_type, t_md.mapper)
 	con_r: ct.Ternary
 	if kind == .Identity {
-		con_r = _relate_types(c, s_md.constraint_type, t_md.constraint_type, .Identity, false)
+		con_r = _relate_types(c, s_con, t_con, .Identity, false)
 	} else {
-		con_r = _relate_types(c, t_md.constraint_type, s_md.constraint_type, kind, false)
+		con_r = _relate_types(c, t_con, s_con, kind, false)
 	}
 	if con_r == .False {
 		return .False

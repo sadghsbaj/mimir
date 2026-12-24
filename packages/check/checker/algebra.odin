@@ -199,7 +199,50 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 		for m, i in members {
 			parts[i] = eval_keyof_type(c, m)
 		}
-		inter, _ := ct.make_intersection(&c.store, parts)
+		// Boolean absorption law (`A & (A | B) == A`): drop superset union parts
+		// (prevents `keyof ((T & object) | (T & object & any[]))` from exploding
+		// `keyof T & (keyof T | number | "at" | ...)` into 40 redundant intersections!).
+		kept_len := 0
+		for i in 0 ..< len(parts) {
+			pi := parts[i]
+			if pi == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+			absorbed := false
+			if ct.store_kind(&c.store, pi) == .Union {
+				if pu := ct.store_union(&c.store, pi); pu != nil {
+					for j in 0 ..< len(parts) {
+						if i == j {
+							continue
+						}
+						pj := parts[j]
+						if ct.store_kind(&c.store, pj) == .Union {
+							continue
+						}
+						for um in pu.types {
+							if um == pj {
+								absorbed = true
+								break
+							}
+						}
+						if absorbed {
+							break
+						}
+					}
+				}
+			}
+			if !absorbed {
+				parts[kept_len] = pi
+				kept_len += 1
+			}
+		}
+		if kept_len == 0 {
+			return ct.TYPE_NEVER
+		}
+		if kept_len == 1 {
+			return parts[0]
+		}
+		inter, _ := ct.make_intersection(&c.store, parts[:kept_len])
 		return inter
 	}
 
@@ -569,7 +612,9 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 						if ia := ct.store_indexed_access(&c.store, data.template_type); ia != nil && ia.index_type == data.type_param {
 							can_simplify = !_type_mentions_any_param(c, ia.object_type, {data.type_param}, 0)
 						}
-					} else if tk != .Conditional && tk != .Mapped && !could_contain_type_variables(c, data.template_type) {
+					} else if tk == .Conditional {
+						can_simplify = _is_distributive_cond_mapped_template(c, data.template_type, data.type_param)
+					} else if tk != .Mapped && !could_contain_type_variables(c, data.template_type) {
 						can_simplify = true
 					}
 				}
@@ -1148,6 +1193,27 @@ eval_tuple_type :: proc(
 	// (while preserving single `[...T[]]` tuple contextualization in destructuring).
 	if merged_adjacent_rest && len(out_elems) == 1 && (.Rest in out_flags[0]) && !has_any_name {
 		return make_array_type(c, out_elems[0], is_readonly)
+	}
+	// Collapse single variadic spread over a homomorphic tuple/array mapped type (`[...{ [I in keyof T]: F<T[I]> }]`)
+	// when its effective mutability matches `is_readonly` (e.g. `Unzip<[...T]>` -> `Unzip<T>`).
+	if len(out_elems) == 1 && (.Variadic in out_flags[0]) && !has_any_name && ct.store_kind(&c.store, out_elems[0]) == .Mapped {
+		if m_src, _, m_ok := _get_homomorphic_mapped_source(c, out_elems[0]); m_ok {
+			if is_arr_tup, src_ro := _is_array_or_tuple_base_for_mapped(c, m_src); is_arr_tup {
+				if md := ct.store_mapped(&c.store, out_elems[0]); md != nil {
+					mapped_ro := src_ro
+					switch md.readonly_mod {
+					case .None:
+					case .Add:
+						mapped_ro = true
+					case .Remove:
+						mapped_ro = false
+					}
+					if mapped_ro == is_readonly {
+						return out_elems[0]
+					}
+				}
+			}
+		}
 	}
 
 	names_arg := out_names[:] if has_any_name else nil
@@ -1947,6 +2013,28 @@ get_index_value_of_mapped_type :: proc(
 			return ct.TYPE_NONE, false, false
 		}
 		if (hh.flags & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+			// Homomorphic array/tuple mapped type (`{ [I in keyof K]: F<K[I]> }` where `K extends unknown[]`):
+			// numeric indexing resolves by substituting `I := number` into the template!
+			kf := ct.store_flags(&c.store, key_type)
+			if ((kf & ct.TYPE_FLAGS_NUMBER_LIKE) != {}) || _is_numeric_string_template_type(c, key_type) {
+				base_hs := get_base_constraint_type(c, hs)
+				if is_arr_tup, _ := _is_array_or_tuple_like(c, base_hs); is_arr_tup {
+					key_m: ct.Mapper_Id
+					if data.mapper != ct.MAPPER_ID_NONE {
+						key_m, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, ct.TYPE_NUMBER)
+						key_m, _ = ct.merge_mappers(&c.store, key_m, data.mapper)
+					} else {
+						key_m, _ = ct.make_simple_mapper(&c.store, data.type_param, ct.TYPE_NUMBER)
+					}
+					val_t := instantiate_type(c, data.template_type, key_m)
+					if data.optional_mod == .Add && c.opts.strict_null_checks {
+						val_t, _ = ct.make_union2(&c.store, val_t, ct.TYPE_UNDEFINED)
+					} else if data.optional_mod == .Remove {
+						val_t = _strip_undefined(c, val_t)
+					}
+					return val_t, true, true
+				}
+			}
 			return ct.TYPE_NONE, false, true
 		}
 		if hh.kind != .Object {
@@ -2585,6 +2673,14 @@ _eval_homomorphic_mapped_for_source :: proc(
 			sm, _ := ct.make_simple_mapper(&c.store, ia.object_type, src)
 			new_mapper, _ = ct.merge_mappers(&c.store, sm, data.mapper)
 		}
+	} else if data.origin != ct.TYPE_NONE {
+		if omd := ct.store_mapped(&c.store, data.origin); omd != nil {
+			if oidx := ct.store_index_type(&c.store, omd.constraint_type); oidx != nil &&
+				ct.store_kind(&c.store, oidx.target) == .Type_Parameter {
+				sm, _ := ct.make_shadow_simple_mapper(&c.store, oidx.target, src)
+				new_mapper, _ = ct.merge_mappers(&c.store, sm, data.mapper)
+			}
+		}
 	}
 
 	if sub_con == data.constraint_type && new_mapper == data.mapper {
@@ -2934,6 +3030,9 @@ _is_decl_homomorphic_constraint :: proc(c: ^Checker, decl: binder.Node_Ref) -> b
 		if sym_id, found := _resolve_type_name(c, decl.file, ref.id, ast.ts_type_ref_name(ref)); found && sym_id != binder.SYMBOL_ID_NONE {
 			sym_id = binder.get_canonical_symbol(c.pb, sym_id)
 			if sym := binder.get_symbol(c.pb, sym_id); sym != nil && (.Type_Parameter in sym.flags) {
+				if !_is_mapped_direct_rhs_of_alias_declaring_tparam(c, decl, sym_id) {
+					return false
+				}
 				tp_t := get_declared_type_of_symbol(c, sym_id)
 				if tp_con := get_type_param_constraint(c, tp_t); tp_con != ct.TYPE_NONE {
 					if idx_t := ct.store_index_type(&c.store, tp_con); idx_t != nil {
@@ -2972,6 +3071,73 @@ _append_unique_key_from :: proc(keys: ^[dynamic]ct.Type_Id, start_idx: int, k: c
 		}
 	}
 	_, _ = append(keys, k)
+}
+
+// Return true iff `tmpl_t` is a distributive conditional type (`F<T[P]>` or `F<P>`, e.g.
+// `Awaited<T[K]>`) whose result distributes linearly over unions substituted for mapped type
+// parameter `mapped_tp`, making `{ [P in K]: F<T[P]> }[I]` mathematically identical to `F<T[I]>`.
+@(private = "package", require_results)
+_is_distributive_cond_mapped_template :: proc(c: ^Checker, tmpl_t, mapped_tp: ct.Type_Id) -> bool {
+	if tmpl_t == ct.TYPE_NONE || mapped_tp == ct.TYPE_NONE || ct.store_kind(&c.store, tmpl_t) != .Conditional {
+		return false
+	}
+	cd := ct.store_conditional(&c.store, tmpl_t)
+	if cd == nil || !cd.is_distributive || cd.mapper == ct.MAPPER_ID_NONE {
+		return false
+	}
+	data := cd^
+	inst_check := instantiate_type(c, data.check_type, data.mapper)
+	check_ok := false
+	if inst_check == mapped_tp {
+		check_ok = true
+	} else if ct.store_kind(&c.store, inst_check) == .Indexed_Access {
+		if ia := ct.store_indexed_access(&c.store, inst_check); ia != nil && ia.index_type == mapped_tp {
+			check_ok = !_type_mentions_any_param(c, ia.object_type, {mapped_tp}, 0)
+		}
+	}
+	if !check_ok {
+		return false
+	}
+	// Ensure `mapped_tp` does not appear directly in `extends_type` or the uninstantiated branches
+	// (only via `data.check_type` bound through `data.mapper`).
+	if _type_mentions_any_param(c, data.extends_type, {mapped_tp}, 0) {
+		return false
+	}
+	if data.true_type != ct.TYPE_NONE && _type_mentions_any_param(c, data.true_type, {mapped_tp}, 0) {
+		return false
+	}
+	if data.false_type != ct.TYPE_NONE && _type_mentions_any_param(c, data.false_type, {mapped_tp}, 0) {
+		return false
+	}
+	return true
+}
+
+// Return true iff `infer_tp` appears directly as the type of a rest parameter (`...args: infer P`)
+// in a call or construct signature of `extends_t`.
+@(private = "file", require_results)
+_is_infer_param_rest_param :: proc(c: ^Checker, extends_t, infer_tp: ct.Type_Id) -> bool {
+	if extends_t == ct.TYPE_NONE || infer_tp == ct.TYPE_NONE || ct.store_kind(&c.store, extends_t) != .Object {
+		return false
+	}
+	obj := ct.store_object(&c.store, extends_t)
+	if obj == nil {
+		return false
+	}
+	for sid in ct.object_call_sigs(&c.store, obj) {
+		if sig := ct.store_signature(&c.store, sid); sig != nil && sig.has_rest && len(sig.params) > 0 {
+			if sig.params[len(sig.params) - 1].type_id == infer_tp {
+				return true
+			}
+		}
+	}
+	for sid in ct.object_construct_sigs(&c.store, obj) {
+		if sig := ct.store_signature(&c.store, sid); sig != nil && sig.has_rest && len(sig.params) > 0 {
+			if sig.params[len(sig.params) - 1].type_id == infer_tp {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Collect ALL named property keys and ALL index signature keys from a homomorphic mapped-type
@@ -4523,6 +4689,9 @@ _get_conditional_inferred_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) ->
 			if target_t == ct.TYPE_UNKNOWN || is_type_assignable_to(c, imp, target_t) {
 				target_t = imp
 			}
+		} else if target_t == ct.TYPE_UNKNOWN && _is_infer_param_rest_param(c, data.extends_type, ip) {
+			// A bare `infer P` in rest-parameter position (`(...args: infer P) => any`) has implied constraint `any[]`.
+			target_t = make_array_type(c, ct.TYPE_ANY, false)
 		}
 		inferred_targets[idx] = target_t
 		if target_t != ip {
@@ -6808,6 +6977,12 @@ _match_infer_pattern :: proc(
 		}
 	}
 
+	// 1b. Identical non-infer source & target (e.g. default type args `any == any` in
+	//     `Iterator<T, any, any>` vs `Iterator<infer V, any, any>`) always match!
+	if source == target && !_type_mentions_any_param(c, target, infer_params, 0) {
+		return true
+	}
+
 	sh := ct.store_header(&c.store, source)
 	th := ct.store_header(&c.store, target)
 	if sh == nil || th == nil {
@@ -7649,8 +7824,12 @@ _build_params_tuple :: proc(c: ^Checker, sig: ^ct.Signature, start_idx: int) -> 
 		empty, _ := ct.make_tuple_type(&c.store, nil, nil, nil, false)
 		return empty
 	}
-	// If remaining is a single rest parameter, preserve its exact array/tuple type directly!
+	// If remaining is a single rest parameter, preserve its exact array/tuple type directly
+	// (normalizing bare `...args: any` to `any[]` so `Parameters<(...args: any) => any>` is `any[]`).
 	if start_idx == len(sig.params) - 1 && sig.params[start_idx].is_rest {
+		if sig.params[start_idx].type_id == ct.TYPE_ANY {
+			return make_array_type(c, ct.TYPE_ANY, false)
+		}
 		return sig.params[start_idx].type_id
 	}
 

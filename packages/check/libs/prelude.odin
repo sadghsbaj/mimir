@@ -417,21 +417,18 @@ declare var AggregateError: {
 
 // --- Proxy & Reflect ---
 
-type _TrapObj<T, R = boolean> = (target: T) => R;
-type _TrapKey<T, R = boolean> = (target: T, p: string | symbol) => R;
-
 interface ProxyHandler<T extends object> {
 	apply?(target: T, thisArg: any, argArray: any[]): any;
 	construct?(target: T, argArray: any[], newTarget: Function): object;
 	defineProperty?(target: T, property: string | symbol, attributes: PropertyDescriptor): boolean;
-	deleteProperty?: _TrapKey<T>;
+	deleteProperty?(target: T, p: string | symbol): boolean;
 	get?(target: T, p: string | symbol, receiver: any): any;
-	getOwnPropertyDescriptor?: _TrapKey<T, PropertyDescriptor | undefined>;
-	getPrototypeOf?: _TrapObj<T, object | null>;
-	has?: _TrapKey<T>;
-	isExtensible?: _TrapObj<T>;
-	ownKeys?: _TrapObj<T, ArrayLike<string | symbol>>;
-	preventExtensions?: _TrapObj<T>;
+	getOwnPropertyDescriptor?(target: T, p: string | symbol): PropertyDescriptor | undefined;
+	getPrototypeOf?(target: T): object | null;
+	has?(target: T, p: string | symbol): boolean;
+	isExtensible?(target: T): boolean;
+	ownKeys?(target: T): ArrayLike<string | symbol>;
+	preventExtensions?(target: T): boolean;
 	set?(target: T, p: string | symbol, newValue: any, receiver: any): boolean;
 	setPrototypeOf?(target: T, v: object | null): boolean;
 }
@@ -578,8 +575,8 @@ interface TemplateStringsArray extends ReadonlyArray<string> {
 }
 
 type FlatArray<Arr, Depth extends number> =
-	Depth extends 0 ? Arr :
-	Arr extends ReadonlyArray<infer InnerArr> ? FlatArray<InnerArr, [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20][Depth]> :
+	Depth extends -1 ? Arr :
+	Arr extends ReadonlyArray<infer InnerArr> ? FlatArray<InnerArr, [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20][Depth]> :
 	Arr;
 
 type _ArrCb<T, A, R> = (value: T, index: number, array: A) => R;
@@ -616,7 +613,7 @@ interface ReadonlyArray<T> {
 	findLast<S extends T>(predicate: (value: T, index: number, array: readonly T[]) => value is S, thisArg?: any): S | undefined;
 	findLast(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): T | undefined;
 	findLastIndex(predicate: _ArrCb<T, readonly T[], unknown>, thisArg?: any): number;
-	flat<D extends number = 1>(depth?: D): FlatArray<T, D>[];
+	flat<D extends number = 1>(depth?: D): FlatArray<readonly T[], D>[];
 	flatMap<U>(callback: _ArrCb<T, readonly T[], U | readonly U[]>, thisArg?: any): U[];
 	at(index: number): T | undefined;
 	toReversed(): T[];
@@ -668,7 +665,7 @@ interface Array<T> {
 	findLast<S extends T>(predicate: (value: T, index: number, array: T[]) => value is S, thisArg?: any): S | undefined;
 	findLast(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): T | undefined;
 	findLastIndex(predicate: _ArrCb<T, T[], unknown>, thisArg?: any): number;
-	flat<D extends number = 1>(depth?: D): FlatArray<T, D>[];
+	flat<D extends number = 1>(depth?: D): FlatArray<T[], D>[];
 	flatMap<U>(callback: _ArrCb<T, T[], U | readonly U[]>, thisArg?: any): U[];
 	fill(value: T, start?: number, end?: number): this;
 	at(index: number): T | undefined;
@@ -2678,6 +2675,7 @@ declare var Window: _Ctor<Window>;
 
 declare var document: Document;
 declare var window: Window;
+declare var self: Window & typeof globalThis;
 declare var location: Location;
 declare var history: History;
 declare var navigator: Navigator;

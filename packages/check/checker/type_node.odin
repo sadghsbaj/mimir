@@ -1582,7 +1582,7 @@ _instantiate_type_alias_ref :: proc(
 	return _instantiate_type_alias_body(c, sym.id, tparams, args, file_id, ref.span)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _instantiate_type_alias_body :: proc(
 	c: ^Checker,
 	sym_id: binder.Symbol_Id,
@@ -1692,6 +1692,7 @@ _instantiate_type_alias_body :: proc(
 		c.resolving_type_alias_depth == 0 &&
 		len(c.pending_deferred_types) == 0 {
 		_alias_inst_cache_put(&c.alias_inst_cache, c.store.arena_alloc, sym_id, args, res)
+		_record_alias_origin(c, res, sym_id, args)
 	}
 	return res
 }
@@ -4376,6 +4377,29 @@ instantiate_type :: proc(
 		_inst_front_put(c, type_id, mapper_id, res)
 		_inst_memo_put(&c.inst_memo, type_id, mapper_id, res)
 	}
+
+	// Propagate generic type-alias origin (`(alias_sym, args)`) across subsequent instantiations
+	// AFTER caching `(type_id, mapper_id) -> res` and under `structural_inst_depth` guard so
+	// recursive aliases can never re-enter infinitely!
+	if !hit_cycle && res != type_id && res >= ct.TYPE_FIRST_DYNAMIC &&
+		c.variance_cache.alias_origins.count > 0 && c.relater.probe_inst_limit == 0 &&
+		c.structural_inst_depth < 64 && c.instantiation_depth < INSTANTIATION_DEPTH_LIMIT - 4 {
+		if orig_sym, orig_args, has_orig := _alias_origin_get(&c.variance_cache, type_id); has_orig && len(orig_args) > 0 {
+			args_stack: [8]ct.Type_Id = ---
+			new_args, na_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], len(orig_args), c.heap_alloc)
+			if len(new_args) == len(orig_args) {
+				defer if na_heap {
+					delete(new_args, c.heap_alloc)
+				}
+				c.structural_inst_depth += 1
+				for a, i in orig_args {
+					new_args[i] = res if a == type_id else instantiate_type(c, a, mapper_id)
+				}
+				c.structural_inst_depth -= 1
+				_record_alias_origin(c, res, orig_sym, new_args)
+			}
+		}
+	}
 	return res
 }
 
@@ -4926,9 +4950,13 @@ _get_mapped_origin_homomorphic_info :: proc(
 		return idx_t.target, true
 	}
 	if ct.store_kind(&c.store, orig_con) == .Type_Parameter {
-		if base_con := get_base_constraint_type(c, orig_con); base_con != ct.TYPE_NONE {
-			if con_idx_t := ct.store_index_type(&c.store, base_con); con_idx_t != nil {
-				return con_idx_t.target, false
+		tp_h := ct.store_header(&c.store, orig_con)
+		tp_sym := binder.get_canonical_symbol(c.pb, tp_h.symbol) if (tp_h != nil && tp_h.symbol != binder.SYMBOL_ID_NONE) else binder.SYMBOL_ID_NONE
+		if _is_mapped_direct_rhs_of_alias_declaring_tparam(c, omd.decl, tp_sym) {
+			if base_con := get_base_constraint_type(c, orig_con); base_con != ct.TYPE_NONE {
+				if con_idx_t := ct.store_index_type(&c.store, base_con); con_idx_t != nil {
+					return con_idx_t.target, false
+				}
 			}
 		}
 		return ct.TYPE_NONE, false
@@ -4957,6 +4985,50 @@ _get_mapped_origin_homomorphic_info :: proc(
 		}
 	}
 	return ct.TYPE_NONE, false
+}
+
+// Return true iff `decl` (`Ts_Mapped_Type`) is the direct RHS (unwrapping parentheses) of a
+// `Ts_Type_Alias_Declaration` that declares type parameter `tp_sym_id`.
+// Matches TypeScript's `getModifiersTypeFromMappedType`: `{ [P in K]: ... }` where `K extends keyof T`
+// is ONLY homomorphic when it is the direct body of the type alias declaring `K` (`Pick<T, K>`),
+// NOT when nested inside an intersection or other type (`WithRequired<T, K> = T & { [_ in K]: {} }`).
+@(private = "package", require_results)
+_is_mapped_direct_rhs_of_alias_declaring_tparam :: proc(
+	c: ^Checker,
+	decl: binder.Node_Ref,
+	tp_sym_id: binder.Symbol_Id,
+) -> bool {
+	if c == nil || c.pb == nil || decl == binder.NODE_REF_NONE || tp_sym_id == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	f := binder.get_file(c.pb, decl.file)
+	if f == nil || int(decl.node) >= len(f.parents) {
+		return false
+	}
+	cur := f.parents[decl.node]
+	for steps := 0; cur != syntax.NODE_ID_NONE && int(cur) < len(f.nodes) && steps < 16; steps += 1 {
+		#partial switch p in f.nodes[cur] {
+		case ^ast.Ts_Parenthesized_Type:
+			if int(cur) >= len(f.parents) {
+				return false
+			}
+			cur = f.parents[cur]
+			continue
+		case ^ast.Ts_Type_Alias_Declaration:
+			if p == nil || p.type_parameters == nil {
+				return false
+			}
+			for &tp in p.type_parameters.params {
+				if binder.get_canonical_symbol(c.pb, _node_symbol(c, decl.file, tp.id)) == tp_sym_id {
+					return true
+				}
+			}
+			return false
+		case:
+			return false
+		}
+	}
+	return false
 }
 
 // =============================================================================

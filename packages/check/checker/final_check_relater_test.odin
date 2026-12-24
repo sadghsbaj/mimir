@@ -904,3 +904,134 @@ test_r3a_relater_and_prelude_regressions :: proc(t: ^testing.T) {
 		_fc2_expect_err(t, &res, "r3a_assignable_deferred_conditional_requires_both_branches")
 	}
 }
+
+@(test)
+test_bha_prelude_and_relater_structural_fixes :: proc(t: ^testing.T) {
+	// 1. ProxyHandler<T> method signatures are bivariant (lib.es2015.proxy.d.ts).
+	{
+		res := _fc2_check(`
+			interface State { kind: number; }
+			declare const objTraps: ProxyHandler<State>;
+			declare const arrTraps: ProxyHandler<[State]>;
+			let traps: ProxyHandler<object | Array<any>> = objTraps;
+			traps = arrTraps;
+			void traps;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "bha_proxy_handler_bivariant_methods")
+	}
+
+	// 2. FlatArray<Arr, Depth> ES2019 semantics + global `self`.
+	{
+		res := _fc2_check(`
+			type F0 = FlatArray<number[][], 0>;
+			type F1 = FlatArray<number[][], 1>;
+			type F2 = FlatArray<readonly (readonly string[])[], 1>;
+			const a0: F0 = [1, 2];
+			const a1: F1 = 42;
+			const a2: F2 = "ok";
+			const fl0: number[][] = [[1]].flat(0);
+			const fl1: number[] = [[1]].flat();
+			const fl2: number[] = [[[1]]].flat(2);
+			const g: typeof globalThis = self;
+			const w: Window = self;
+			void a0; void a1; void a2; void fl0; void fl1; void fl2; void g; void w;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "bha_flat_array_and_global_self")
+	}
+
+	// 3. Generic type-alias variance (`QueryFunction` contravariant `TPageParam` + `QueryPersister` structural fallback).
+	{
+		res := _fc2_check(`
+			type QCtx<TKey, TPageParam = never> = [TPageParam] extends [never]
+				? { queryKey: TKey; pageParam?: unknown }
+				: { queryKey: TKey; pageParam: TPageParam };
+			type QFn<T, TKey, TPageParam = never> = (ctx: QCtx<TKey, TPageParam>) => T | Promise<T>;
+			type QPersister<T, TKey, TPageParam = never> = [TPageParam] extends [never]
+				? (fn: QFn<T, TKey, never>) => T | Promise<T>
+				: (fn: QFn<T, TKey, TPageParam>) => T | Promise<T>;
+			interface QOpts<T, TKey, TPageParam = never> {
+				queryFn?: QFn<T, TKey, TPageParam>;
+				persister?: QPersister<T, TKey, TPageParam>;
+			}
+			function pass<T, TKey, TPageParam>(opts: QOpts<T, TKey, TPageParam>): QOpts<T, TKey, never> {
+				return opts;
+			}
+			void pass;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "bha_generic_alias_variance_and_cond_fallback")
+	}
+	{
+		// Negative: incompatible return type in generic alias MUST still be rejected!
+		res := _fc2_check(`
+			type QFn<T, TPageParam = never> = (p: TPageParam) => T;
+			function bad<TPageParam>(fn: QFn<string, TPageParam>): QFn<number, never> {
+				return fn;
+			}
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "bha_generic_alias_variance_rejects_bad_return")
+	}
+
+	// 4. Deferred distributive conditional target with nested `NoInfer` (`DistributiveNoInfer<T>`).
+	{
+		res := _fc2_check(`
+			type DistributiveNoInfer<T> = T extends unknown ? NoInfer<T> : never;
+			type Updater<TInput, TOutput> = TOutput | ((input: TInput) => TOutput);
+			declare function setData<T>(updater: Updater<NoInfer<T> | undefined, DistributiveNoInfer<T> | undefined>): void;
+			function run<TData>(val: TData, up: Updater<NoInfer<TData> | undefined, NoInfer<TData> | undefined>) {
+				setData<TData>(val);
+				setData<TData>((prev) => (prev === undefined ? val : prev));
+				setData<TData>(up);
+			}
+			void run;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "bha_distributive_no_infer_target")
+	}
+	{
+		// Negative: unrelated concrete `string` must NOT be assignable to `DistributiveNoInfer<TData>`!
+		res := _fc2_check(`
+			type DistributiveNoInfer<T> = T extends unknown ? NoInfer<T> : never;
+			declare function setData<T>(v: DistributiveNoInfer<T>): void;
+			function bad<TData>() {
+				setData<TData>("wrong");
+			}
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "bha_distributive_no_infer_rejects_unrelated")
+	}
+
+	// 5. `Array<S> <: [...T]` (1-element rest tuple) and `Parameters<F> <: [...Parameters<F>]`.
+	{
+		res := _fc2_check(`
+			function callApply<F extends (...args: any[]) => any>(fn: F, ...args: Parameters<F>) {
+				return fn.apply(null, args);
+			}
+			function callAny(fn: (...args: any[]) => any, ...args: any[]) {
+				return fn.apply(null, args);
+			}
+			function spreadArr<T>(xs: T[]): [...T[]] {
+				return xs;
+			}
+			void callApply; void callAny; void spreadArr;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "bha_array_and_parameters_to_rest_tuple")
+	}
+	{
+		// Negative: `readonly T[]` is NOT assignable to mutable `[...T[]]`.
+		res := _fc2_check(`
+			function bad<T>(xs: readonly T[]): [...T[]] {
+				return xs;
+			}
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "bha_readonly_array_rejected_for_mutable_rest_tuple")
+	}
+}

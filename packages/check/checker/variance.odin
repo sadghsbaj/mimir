@@ -60,6 +60,21 @@ Variance_Cache_Entry :: struct {
 	has_explicit:  bool,
 }
 
+// Origin of a generic type-alias instantiation (`Type_Id -> (alias_sym, args)`),
+// enabling O(1) generic alias variance checks without touching `Type_Header` size.
+Alias_Origin_Entry :: struct {
+	type_id: ct.Type_Id,
+	sym:     binder.Symbol_Id,
+	args:    []ct.Type_Id, // arena-owned slice
+}
+
+Alias_Origin_Table :: struct {
+	entries: []Alias_Origin_Entry,
+	count:   u32,
+	mask:    u32,
+	alloc:   mem.Allocator,
+}
+
 // Per-checker variance table + active cycle-detection stack + interned `this`-arg view cache.
 Variance_Cache :: struct {
 	entries:                     []Variance_Cache_Entry,
@@ -72,6 +87,7 @@ Variance_Cache :: struct {
 	active_cycle_min_depth:      int,
 	alloc:                       mem.Allocator,
 	this_arg_cache:              Steady_Pair_Map, // (type_id, this_arg) -> view Type_Id
+	alias_origins:               Alias_Origin_Table,
 }
 
 @(private = "package")
@@ -81,6 +97,7 @@ _variance_cache_init :: proc(vc: ^Variance_Cache, allocator: mem.Allocator) {
 	vc.active_cycle_min_depth = max(int)
 	vc.stack, _ = make([dynamic]binder.Symbol_Id, 0, 16, allocator)
 	vc.this_arg_cache.alloc = allocator
+	vc.alias_origins.alloc = allocator
 }
 
 @(private = "package")
@@ -93,6 +110,9 @@ _variance_cache_destroy :: proc(vc: ^Variance_Cache) {
 	}
 	delete(vc.stack)
 	_steady_pair_map_destroy(&vc.this_arg_cache)
+	if vc.alias_origins.entries != nil && vc.alias_origins.alloc.procedure != nil {
+		delete(vc.alias_origins.entries, vc.alias_origins.alloc)
+	}
 	vc^ = {}
 }
 
@@ -2327,4 +2347,347 @@ _variance_cache_grow :: proc(vc: ^Variance_Cache, new_cap: u32) -> bool {
 	vc.entries = new_entries
 	vc.mask = new_mask
 	return true
+}
+
+// =============================================================================
+// Generic Type-Alias Origin Table & Variance Measurement
+// =============================================================================
+
+@(private = "file")
+ALIAS_ORIGIN_INIT_CAP :: u32(64)
+
+@(private = "file", require_results)
+_alias_origin_slot :: #force_inline proc "contextless" (tid: ct.Type_Id, mask: u32) -> u32 {
+	h := u32(tid) * VARIANCE_FIB_HASH_32
+	return (h ~ (h >> 16)) & mask
+}
+
+@(private = "package", require_results)
+_alias_origin_get :: proc "contextless" (
+	vc: ^Variance_Cache,
+	tid: ct.Type_Id,
+) -> (sym: binder.Symbol_Id, args: []ct.Type_Id, ok: bool) {
+	if vc == nil || len(vc.alias_origins.entries) == 0 || tid < ct.TYPE_FIRST_DYNAMIC {
+		return binder.SYMBOL_ID_NONE, nil, false
+	}
+	tbl := &vc.alias_origins
+	mask := tbl.mask
+	slot := _alias_origin_slot(tid, mask)
+	for {
+		e := &tbl.entries[slot]
+		if e.type_id == ct.TYPE_NONE {
+			return binder.SYMBOL_ID_NONE, nil, false
+		}
+		if e.type_id == tid {
+			return e.sym, e.args, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+@(private = "file", require_results)
+_alias_origin_grow :: proc(tbl: ^Alias_Origin_Table, new_cap: u32) -> bool {
+	new_entries, err := make([]Alias_Origin_Entry, int(new_cap), tbl.alloc)
+	if err != nil {
+		return false
+	}
+	new_mask := new_cap - 1
+	for e in tbl.entries {
+		if e.type_id == ct.TYPE_NONE {
+			continue
+		}
+		slot := _alias_origin_slot(e.type_id, new_mask)
+		for new_entries[slot].type_id != ct.TYPE_NONE {
+			slot = (slot + 1) & new_mask
+		}
+		new_entries[slot] = e
+	}
+	if tbl.entries != nil {
+		delete(tbl.entries, tbl.alloc)
+	}
+	tbl.entries = new_entries
+	tbl.mask = new_mask
+	return true
+}
+
+@(private = "package")
+_record_alias_origin :: proc(
+	c: ^Checker,
+	res: ct.Type_Id,
+	sym_id: binder.Symbol_Id,
+	args: []ct.Type_Id,
+) {
+	if c == nil || res < ct.TYPE_FIRST_DYNAMIC || sym_id == binder.SYMBOL_ID_NONE || len(args) == 0 {
+		return
+	}
+	if c.relater.probe_inst_limit > 0 {
+		return
+	}
+	for a in args {
+		if _is_variance_marker(a) {
+			return
+		}
+	}
+	// Only tag top-level/module/namespace generic aliases whose instantiation depends solely on `args`.
+	can_sym := binder.get_canonical_symbol(c.pb, sym_id)
+	sym := binder.get_symbol(c.pb, can_sym)
+	if sym == nil || (.Type_Alias not_in sym.flags) {
+		return
+	}
+	if sym.parent != binder.SYMBOL_ID_NONE {
+		psym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym.parent))
+		if psym == nil || (psym.flags & {.Value_Module, .Namespace_Module}) == {} {
+			return
+		}
+	}
+	h := ct.store_header(&c.store, res)
+	if h == nil || h.symbol != binder.SYMBOL_ID_NONE {
+		return
+	}
+	#partial switch h.kind {
+	case .Object, .Conditional, .Union, .Intersection, .Tuple, .Mapped:
+	case:
+		return
+	}
+
+	tbl := &c.variance_cache.alias_origins
+	if len(tbl.entries) == 0 {
+		if !_alias_origin_grow(tbl, ALIAS_ORIGIN_INIT_CAP) {
+			return
+		}
+	} else if (u64(tbl.count) + 1) * 10 > u64(len(tbl.entries)) * 7 {
+		if !_alias_origin_grow(tbl, u32(len(tbl.entries)) << 1) {
+			return
+		}
+	}
+	mask := tbl.mask
+	slot := _alias_origin_slot(res, mask)
+	for {
+		e := &tbl.entries[slot]
+		if e.type_id == res {
+			return // First-writer wins: never overwrite existing origin.
+		}
+		if e.type_id == ct.TYPE_NONE {
+			args_copy, err := make([]ct.Type_Id, len(args), arena.allocator(&c.arena))
+			if err != nil {
+				return
+			}
+			copy(args_copy, args)
+			e^ = Alias_Origin_Entry{
+				type_id = res,
+				sym     = can_sym,
+				args    = args_copy,
+			}
+			tbl.count += 1
+			return
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+// Measure (and cache) variance flags for type parameters of a generic `Type_Alias` symbol
+// using explicit `in`/`out` annotations or bounded isolated `MarkerSub`/`MarkerSuper` probes.
+// Empirically measured non-explicit variances always carry `.Unreliable` so passing checks
+// succeed in O(1) while failing checks safely fall back to structural comparison.
+@(private = "package", require_results)
+_get_alias_type_param_variances_ex :: proc(
+	c: ^Checker,
+	sym_id_in: binder.Symbol_Id,
+	needed_mask: u64 = ~u64(0),
+) -> (variances: []ct.Variance_Flags, has_explicit: bool) {
+	if c == nil || c.pb == nil || sym_id_in == binder.SYMBOL_ID_NONE || needed_mask == 0 {
+		return nil, false
+	}
+	sym_id := binder.get_canonical_symbol(c.pb, sym_id_in)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return nil, false
+	}
+
+	cached_entry := _variance_cache_get_ptr(&c.variance_cache, sym_id)
+	existing_out: []ct.Variance_Flags
+	existing_mask: u64 = 0
+	any_explicit := false
+	if cached_entry != nil {
+		n_cached := len(cached_entry.variances)
+		all_cached_mask := (u64(1) << uint(n_cached)) - 1 if n_cached < 64 else ~u64(0)
+		req_cached := needed_mask & all_cached_mask
+		if (cached_entry.measured_mask & req_cached) == req_cached {
+			return cached_entry.variances, cached_entry.has_explicit
+		}
+		existing_out = cached_entry.variances
+		existing_mask = cached_entry.measured_mask
+		any_explicit = cached_entry.has_explicit
+	}
+
+	// Never run empirical alias probes nested inside another variance walk or probe.
+	if len(c.variance_cache.stack) > 0 || c.relater.probe_inst_limit > 0 {
+		return nil, false
+	}
+
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil || (.Type_Alias not_in sym.flags) {
+		return nil, false
+	}
+	decl_node, decl_file := _find_type_alias_decl(c, sym)
+	if decl_node == nil || decl_node.type_parameters == nil || len(decl_node.type_parameters.params) == 0 {
+		return nil, false
+	}
+
+	tp_stack: [8]ct.Type_Id = ---
+	tparams, tp_heap := _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+	if len(tparams) == 0 {
+		return nil, false
+	}
+	defer if tp_heap {
+		delete(tparams, c.heap_alloc)
+	}
+
+	n_params := len(tparams)
+	all_mask := (u64(1) << uint(n_params)) - 1 if n_params < 64 else ~u64(0)
+	req_mask := needed_mask & all_mask
+	missing_mask := req_mask & ~existing_mask
+	if missing_mask == 0 && len(existing_out) == n_params {
+		return existing_out, any_explicit
+	}
+
+	out := existing_out
+	if len(out) != n_params {
+		var_buf, out_err := make([]ct.Variance_Flags, n_params, arena.allocator(&c.arena))
+		if out_err != nil {
+			return nil, false
+		}
+		out = var_buf
+		existing_mask = 0
+		missing_mask = req_mask
+	}
+
+	_, _ = append(&c.variance_cache.stack, sym_id)
+	defer _ = pop(&c.variance_cache.stack)
+
+	newly_measured: u64 = 0
+	for tp, i in tparams {
+		bit := u64(1) << uint(i) if i < 64 else u64(0)
+		if i < 64 && (missing_mask & bit) == 0 {
+			continue
+		}
+
+		ast_flags := _get_type_param_ast_flags(c, tp)
+		if (.In in ast_flags) && (.Out in ast_flags) {
+			out[i] = {.Covariant, .Contravariant}
+			any_explicit = true
+			newly_measured |= bit
+			continue
+		}
+		if .Out in ast_flags {
+			out[i] = {.Covariant}
+			any_explicit = true
+			newly_measured |= bit
+			continue
+		}
+		if .In in ast_flags {
+			out[i] = {.Contravariant}
+			any_explicit = true
+			newly_measured |= bit
+			continue
+		}
+
+		vf := _measure_alias_variance_via_marker_probe(c, sym_id, decl_file, tparams, i)
+		if .Unmeasurable not_in vf {
+			vf += {.Unreliable}
+		}
+		out[i] = vf
+		newly_measured |= bit
+	}
+
+	if newly_measured != 0 {
+		final_mask := (existing_mask | newly_measured) if n_params <= 64 else ~u64(0)
+		_variance_cache_put(&c.variance_cache, sym_id, out, final_mask, any_explicit)
+	}
+	return out, any_explicit
+}
+
+@(private = "file", require_results)
+_measure_alias_variance_via_marker_probe :: proc(
+	c: ^Checker,
+	sym_id: binder.Symbol_Id,
+	decl_file: binder.File_Id,
+	tparams: []ct.Type_Id,
+	param_idx: int,
+) -> ct.Variance_Flags {
+	n_params := len(tparams)
+	args_stack: [8]ct.Type_Id = ---
+	args_buf, ab_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], n_params, c.heap_alloc)
+	if len(args_buf) != n_params {
+		return {.Unmeasurable}
+	}
+	defer if ab_heap {
+		delete(args_buf, c.heap_alloc)
+	}
+
+	saved_diags := c.diags
+	saved_inst := c.instantiation_count
+	saved_hits := c.instantiation_limit_hits
+	saved_rel := c.variance_cache.active_reliability
+	c.diags = nil
+	c.variance_cache.active_reliability = 0
+	defer {
+		c.diags = saved_diags
+		c.instantiation_count = saved_inst
+		c.instantiation_limit_hits = saved_hits
+		c.variance_cache.active_reliability = saved_rel
+	}
+
+	copy(args_buf, tparams)
+	args_buf[param_idx] = ct.TYPE_MARKER_SUPER
+	inst_super := _instantiate_type_alias_body(c, sym_id, tparams, args_buf, decl_file, {})
+	if inst_super == ct.TYPE_NONE || inst_super == ct.TYPE_ERROR || c.instantiation_limit_hits != saved_hits {
+		return {.Unmeasurable}
+	}
+
+	args_buf[param_idx] = ct.TYPE_MARKER_SUB
+	inst_sub := _instantiate_type_alias_body(c, sym_id, tparams, args_buf, decl_file, {})
+	if inst_sub == ct.TYPE_NONE || inst_sub == ct.TYPE_ERROR || c.instantiation_limit_hits != saved_hits {
+		return {.Unmeasurable}
+	}
+
+	if inst_sub == inst_super {
+		return {.Independent}
+	}
+
+	is_cov, cov_exceeded := _probe_subtype_isolated(c, inst_sub, inst_super)
+	if cov_exceeded {
+		return {.Unmeasurable}
+	}
+	is_contra, contra_exceeded := _probe_subtype_isolated(c, inst_super, inst_sub)
+	if contra_exceeded {
+		return {.Unmeasurable}
+	}
+
+	vf: ct.Variance_Flags
+	if is_cov && is_contra {
+		args_buf[param_idx] = ct.TYPE_MARKER_OTHER
+		inst_other := _instantiate_type_alias_body(c, sym_id, tparams, args_buf, decl_file, {})
+		if inst_other == ct.TYPE_NONE || inst_other == ct.TYPE_ERROR || c.instantiation_limit_hits != saved_hits {
+			return {.Unmeasurable}
+		}
+		is_indep, other_exceeded := _probe_subtype_isolated(c, inst_other, inst_super)
+		if other_exceeded {
+			return {.Unmeasurable}
+		} else if is_indep {
+			vf = {.Independent}
+		} else {
+			vf = {} // Bivariant
+		}
+	} else if is_cov {
+		vf = {.Covariant}
+	} else if is_contra {
+		vf = {.Contravariant}
+	} else {
+		vf = {.Covariant, .Contravariant}
+	}
+
+	if (c.variance_cache.active_reliability & u8(ct.Relation_Result.Reports_Unmeasurable)) != 0 {
+		vf += {.Unmeasurable}
+	}
+	return vf
 }

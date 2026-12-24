@@ -888,3 +888,119 @@ test_r3a_conditional_base_constraint_and_intrinsic_check :: proc(t: ^testing.T) 
 		_fc3_expect_ok(t, &res, "r3a_intrinsic_check_and_inferred_num_keys_ok")
 	}
 }
+
+@(test)
+test_bha_algebra_homomorphic_infer_and_mapped_fixes :: proc(t: ^testing.T) {
+	// 1. `WithRequired<T, K>` = `T & { [_ in K]: {} }` must NOT inherit `?` optionality,
+	//    while direct `Pick<T, K>` stays homomorphic and preserves `?`.
+	{
+		res := _fc3_check(`
+			type WithRequired<T, K extends keyof T> = T & { [_ in K]: {} };
+			interface Opts {
+				queryHash?: string;
+				retry?: number;
+			}
+			declare const reqOpts: WithRequired<Opts, "queryHash">;
+			const h: string = reqOpts.queryHash;
+			const picked: Pick<Opts, "queryHash"> = {};
+			void h; void picked;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "bha_with_required_non_homomorphic_and_pick_homomorphic")
+	}
+	{
+		// Negative: `WithRequired<Opts, "queryHash">` MUST reject missing `queryHash`.
+		res := _fc3_check(`
+			type WithRequired<T, K extends keyof T> = T & { [_ in K]: {} };
+			interface Opts { queryHash?: string; }
+			const bad: WithRequired<Opts, "queryHash"> = {};
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE, "bha_with_required_rejects_missing_prop")
+	}
+
+	// 2. Rest-`infer` conditional base constraint (`Parameters<T>` where `T extends (...args: any) => any`).
+	{
+		res := _fc3_check(`
+			function wrap<T extends (...args: any) => any>(fn: T, resolver?: (...args: Parameters<T>) => any) {
+				return function (this: unknown, ...args: Parameters<T>) {
+					const k = resolver ? resolver.apply(this, args) : args[0];
+					void k;
+					return fn.apply(this, args);
+				};
+			}
+			void wrap;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "bha_rest_infer_parameters_base_constraint")
+	}
+
+	// 3. Early `infer` on generic `.Reference` with default type args (`Iterator<T>` vs `Iterator<infer V>`).
+	{
+		res := _fc3_check(`
+			type IteratorValue<T> = T extends Iterator<infer V> ? V : never;
+			declare function zipIter<T extends Array<Iterator<unknown>>>(
+				...sources: T
+			): IteratorObject<{ [K in keyof T]: IteratorValue<T[K]> }, undefined>;
+			function pair<T, U>(a: Iterator<T>, b: Iterator<U>): IteratorObject<[T, U], undefined> {
+				return zipIter(a, b);
+			}
+			void pair;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "bha_early_infer_reference_default_args")
+	}
+
+	// 4. Homomorphic tuple-mapped `number` indexing + single-spread collapse + cross-alias structural equality.
+	{
+		res := _fc3_check(`
+			type UnzipA<K extends unknown[]> = { [I in keyof K]: Array<K[I]> };
+			type UnzipB<K extends unknown[]> = { [I in keyof K]: Array<K[I]> };
+			function unzipImpl<T extends unknown[]>(zipped: ReadonlyArray<[...T]>): UnzipA<T> {
+				const out = new Array(0) as UnzipA<T>;
+				for (let i = 0; i < 1; i++) {
+					out[i] = new Array(zipped.length);
+					for (let j = 0; j < zipped.length; j++) {
+						out[i][j] = zipped[j][i];
+					}
+				}
+				return out;
+			}
+			function unzipFp<T extends unknown[]>(zipped: ReadonlyArray<[...T]>): UnzipB<T> {
+				return unzipImpl(zipped);
+			}
+			void unzipFp;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "bha_tuple_mapped_number_index_and_spread_collapse")
+	}
+
+	// 5. `keyof (A | B)` absorption (`keyof ((T & object) | (T & object & any[]))` -> `keyof T`).
+	{
+		res := _fc3_check(`
+			function access<T>(obj: (T & object) | (T & object & any[]), k: keyof typeof obj) {
+				return obj[k];
+			}
+			void access;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "bha_keyof_union_absorption")
+	}
+
+	// 6. Distributive conditional mapped indexed access (`{ [K in keyof T]: Awaited<T[K]> }[keyof T]`).
+	{
+		res := _fc3_check(`
+			function fill<T extends Record<string, unknown>>(keys: Array<keyof T>, vals: unknown[]) {
+				const result = {} as { [K in keyof T]: Awaited<T[K]> };
+				for (let i = 0; i < keys.length; i++) {
+					result[keys[i]] = vals[i] as Awaited<T[(typeof keys)[number]]>;
+				}
+				return result;
+			}
+			void fill;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "bha_distributive_cond_mapped_indexed_access")
+	}
+}
