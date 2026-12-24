@@ -1444,9 +1444,11 @@ _resolve_and_check_type_args_buf :: proc(
 									infer_tp.constraint = inst_constraint
 								}
 							} else if infer_tp_check.constraint != inst_constraint {
-								widened, _ := ct.make_union2(&c.store, infer_tp_check.constraint, inst_constraint)
+								// Match `tsgo` `getInferredTypeParameterConstraint` (`checker.go:17212-17277`):
+								// multiple `infer T` occurrences intersect their implied constraints.
+								narrowed, _ := ct.make_intersection2(&c.store, infer_tp_check.constraint, inst_constraint)
 								if infer_tp := ct.store_type_param(&c.store, args[i]); infer_tp != nil {
-									infer_tp.constraint = widened
+									infer_tp.constraint = narrowed
 								}
 							}
 						}
@@ -10298,9 +10300,9 @@ _check_branch_type_arg_constraints :: proc(
 						if infer_tp.constraint == ct.TYPE_NONE {
 							infer_tp.constraint = raw_con
 						} else if infer_tp.constraint != raw_con {
-							widened, _ := ct.make_union2(&c.store, infer_tp.constraint, raw_con)
+							narrowed, _ := ct.make_intersection2(&c.store, infer_tp.constraint, raw_con)
 							if infer_tp2 := ct.store_type_param(&c.store, arg_t); infer_tp2 != nil {
-								infer_tp2.constraint = widened
+								infer_tp2.constraint = narrowed
 							}
 						}
 					}
@@ -10366,9 +10368,9 @@ _check_branch_type_arg_constraints :: proc(
 					if infer_tp.constraint == ct.TYPE_NONE {
 						infer_tp.constraint = inst_con
 					} else if infer_tp.constraint != inst_con {
-						widened, _ := ct.make_union2(&c.store, infer_tp.constraint, inst_con)
+						narrowed, _ := ct.make_intersection2(&c.store, infer_tp.constraint, inst_con)
 						if infer_tp2 := ct.store_type_param(&c.store, args[i]); infer_tp2 != nil {
-							infer_tp2.constraint = widened
+							infer_tp2.constraint = narrowed
 						}
 					}
 				}

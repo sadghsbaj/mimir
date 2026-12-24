@@ -899,15 +899,9 @@ _relate_types :: proc(
 					sub_res = _relate_types(c, source, t_base, .Identity, false)
 				}
 			} else {
-				r1 := _relate_types(c, source, t_base, kind, check_excess)
-				if r1 == .False {
-					sub_res = .False
-				} else if t_con != ct.TYPE_NONE && t_con != ct.TYPE_UNKNOWN && t_con != t_base {
-					r2 := _relate_types(c, source, t_con, kind, false)
-					sub_res = ct.ternary_and(r1, r2)
-				} else {
-					sub_res = r1
-				}
+				// Match `tsgo` `getNormalizedType(target, writing = true)` (`checker.go:28007-28009`):
+				// on the target side, `Substitution(base, constraint)` resolves to `base` (the type variable).
+				sub_res = _relate_types(c, source, t_base, kind, check_excess, in_target_intersection = in_target_intersection)
 			}
 			_ = pop(&c.relater.active_deferred)
 			if is_root {
@@ -936,7 +930,7 @@ _relate_types :: proc(
 			} else {
 				saved_maybe := len(c.relater.maybe_keys)
 				saved_unreliable := c.relater.had_unreliable_cutoff
-				if r := _relate_types(c, s_base, target, kind, check_excess); r != .False {
+				if r := _relate_types(c, s_base, target, kind, check_excess, in_target_intersection = in_target_intersection); r != .False {
 					sub_res = r
 				} else {
 					if len(c.relater.maybe_keys) > saved_maybe {
@@ -944,7 +938,7 @@ _relate_types :: proc(
 					}
 					c.relater.had_unreliable_cutoff = saved_unreliable
 					if s_con != ct.TYPE_NONE && s_con != ct.TYPE_UNKNOWN && s_con != s_base {
-						sub_res = _relate_types(c, s_con, target, kind, false)
+						sub_res = _relate_types(c, s_con, target, kind, false, in_target_intersection = in_target_intersection)
 					} else {
 						sub_res = .False
 					}
@@ -1424,7 +1418,7 @@ _relate_types :: proc(
 				if base_src != source && base_src != ct.TYPE_NONE && base_src != ct.TYPE_UNKNOWN {
 					is_root := _is_relater_root(&c.relater)
 					_, _ = append(&c.relater.active_deferred, ik)
-					br := _relate_types(c, base_src, target, kind, false)
+					br := _relate_types(c, base_src, target, kind, false, in_target_intersection = in_target_intersection)
 					_ = pop(&c.relater.active_deferred)
 					if br != .False {
 						if is_root {
@@ -1477,7 +1471,7 @@ _relate_types :: proc(
 		// Try deferred type-level target rules BEFORE widening `source` to its constraint!
 		// Otherwise `T <: Omit<T, K>`, `T <: Partial<Omit<T, K>>`, `T <: { [K in keyof T]: unknown }`,
 		// and `T <: Record<K, T>[K]` would prematurely replace `T` with its base constraint and fail!
-		if tk == .Mapped || tk == .Indexed_Access || tk == .Conditional {
+		if tk == .Mapped || tk == .Indexed_Access || tk == .Conditional || tk == .Index {
 			saved_maybe := len(c.relater.maybe_keys)
 			saved_unreliable := c.relater.had_unreliable_cutoff
 			if r := _relate_type_level(c, source, target, kind, check_excess); r != .False {
@@ -1620,7 +1614,7 @@ _relate_types :: proc(
 			}
 			is_root := _is_relater_root(&c.relater)
 			_, _ = append(&c.relater.active_deferred, tp_key)
-			res := _relate_types(c, constraint, target, kind, false)
+			res := _relate_types(c, constraint, target, kind, false, in_target_intersection = in_target_intersection)
 			_ = pop(&c.relater.active_deferred)
 			if is_root {
 				clear(&c.relater.maybe_keys)
@@ -3851,6 +3845,98 @@ _relate_variadic_tuple_elems :: proc(
 }
 
 @(private = "file", require_results)
+_extract_variadic_elem_type :: proc(
+	c: ^Checker,
+	ty: ct.Type_Id,
+	depth: int = 0,
+) -> (ct.Type_Id, bool) {
+	if depth >= 8 || ty == ct.TYPE_NONE || c.eval_depth >= MAX_EVAL_DEPTH {
+		return ct.TYPE_NONE, false
+	}
+	if arr_el, _, is_arr := get_array_element_type(c, ty); is_arr {
+		return arr_el, true
+	}
+	k := ct.store_kind(&c.store, ty)
+	if k == .Tuple {
+		c.eval_depth += 1
+		defer c.eval_depth -= 1
+		return _tuple_element_union(c, ty), true
+	}
+	if k == .Union {
+		u := ct.store_union(&c.store, ty)
+		if u == nil || len(u.types) == 0 {
+			return ct.TYPE_NONE, false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		if len(members) != len(u.types) {
+			return ct.TYPE_NONE, false
+		}
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		p_stack: [16]ct.Type_Id = ---
+		parts, p_heap := _stack_or_heap_alloc(ct.Type_Id, p_stack[:], len(members), c.heap_alloc)
+		if len(parts) != len(members) {
+			return ct.TYPE_NONE, false
+		}
+		defer if p_heap {
+			delete(parts, c.heap_alloc)
+		}
+		for m, i in members {
+			if m == ct.TYPE_NEVER {
+				parts[i] = ct.TYPE_NEVER
+				continue
+			}
+			el, ok := _extract_variadic_elem_type(c, m, depth + 1)
+			if !ok {
+				return ct.TYPE_NONE, false
+			}
+			parts[i] = el
+		}
+		res, _ := ct.make_union(&c.store, parts)
+		return res, true
+	}
+	if k == .Intersection {
+		inter := ct.store_intersection(&c.store, ty)
+		if inter == nil || len(inter.types) == 0 {
+			return ct.TYPE_NONE, false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		if len(members) != len(inter.types) {
+			return ct.TYPE_NONE, false
+		}
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		p_stack: [16]ct.Type_Id = ---
+		parts, p_heap := _stack_or_heap_alloc(ct.Type_Id, p_stack[:], len(members), c.heap_alloc)
+		if len(parts) != len(members) {
+			return ct.TYPE_NONE, false
+		}
+		defer if p_heap {
+			delete(parts, c.heap_alloc)
+		}
+		n := 0
+		for m in members {
+			if el, ok := _extract_variadic_elem_type(c, m, depth + 1); ok {
+				parts[n] = el
+				n += 1
+			}
+		}
+		if n == 1 {
+			return parts[0], true
+		}
+		if n > 1 {
+			res, _ := ct.make_intersection(&c.store, parts[:n])
+			return res, true
+		}
+	}
+	return ct.TYPE_NONE, false
+}
+
+@(private = "file", require_results)
 _unwrap_tuple_rest_elem :: proc(
 	c: ^Checker,
 	et: ct.Type_Id,
@@ -3858,19 +3944,13 @@ _unwrap_tuple_rest_elem :: proc(
 	unwrap_tparam: bool,
 ) -> ct.Type_Id {
 	if .Variadic in ef {
-		if arr_el, _, is_arr := get_array_element_type(c, et); is_arr {
-			return arr_el
-		}
-		if ct.store_kind(&c.store, et) == .Tuple {
-			return _tuple_element_union(c, et)
+		if el, ok := _extract_variadic_elem_type(c, et); ok {
+			return el
 		}
 		if unwrap_tparam {
-			if con := get_type_param_constraint(c, et); con != ct.TYPE_NONE {
-				if arr_el, _, is_arr := get_array_element_type(c, con); is_arr {
-					return arr_el
-				}
-				if ct.store_kind(&c.store, con) == .Tuple {
-					return _tuple_element_union(c, con)
+			if con := get_base_constraint_type(c, et); con != ct.TYPE_NONE && con != et {
+				if el, ok := _extract_variadic_elem_type(c, con); ok {
+					return el
 				}
 			}
 		}
@@ -4752,7 +4832,9 @@ _relate_type_level_deferred :: proc(
 			si := ct.store_index_type(&c.store, source)
 			ti := ct.store_index_type(&c.store, target)
 			if si != nil && ti != nil {
-				return _relate_types(c, ti.target, si.target, kind, false)
+				if r := _relate_types(c, ti.target, si.target, kind, false); r != .False || kind == .Identity {
+					return r
+				}
 			}
 		}
 		if (ct.store_flags(&c.store, target) & ct.Type_Flags{.String, .Number, .ES_Symbol}) != {} {
@@ -4761,12 +4843,41 @@ _relate_type_level_deferred :: proc(
 	}
 	if tk == .Index && kind != .Identity {
 		if ti := ct.store_index_type(&c.store, target); ti != nil {
-			// Copy `ti.target` BEFORE `get_base_constraint_type` (which may grow `c.store.index_types`).
+			// Copy `ti.target` BEFORE any helper call (which may grow `c.store.index_types`).
 			ti_target := ti.target
-			// Contravariance of `keyof`: `T <: base(T)` implies `keyof base(T) <: keyof T`,
-			// so e.g. `string <: keyof Props` when `Props extends Record<string, any>`.
+			// Match `tsgo` `relater.go:3542` (`getSimplifiedTypeOrConstraint` -> `getConstraintOfType`):
+			// check the immediate un-widened constraint first so `TObject extends InferEntriesInput<TEntries>`
+			// preserves `keyof TEntries` (without over-widening `TEntries`) and deferred `C ? T : F` yields
+			// `keyof (T | F) == keyof T & keyof F`. Require `.True` (not `.Maybe`) to prevent circular
+			// constraints (`T extends { [K in keyof T]: string }`) from falsely succeeding.
+			imm_con := ct.TYPE_NONE
+			ti_k := ct.store_kind(&c.store, ti_target)
+			if ti_k == .Type_Parameter {
+				imm_con = get_type_param_constraint(c, ti_target)
+			} else if ti_k == .Conditional {
+				saved_diags := c.diags
+				c.diags = nil
+				imm_con = get_conditional_default_constraint(c, ti_target)
+				c.diags = saved_diags
+			}
+			if imm_con != ct.TYPE_NONE && imm_con != ti_target && imm_con != ct.TYPE_ANY && imm_con != ct.TYPE_UNKNOWN {
+				imm_keys := eval_keyof_type(c, imm_con)
+				if imm_keys != ct.TYPE_NONE && imm_keys != ct.TYPE_NEVER && imm_keys != target {
+					saved_maybe := len(c.relater.maybe_keys)
+					saved_unreliable := c.relater.had_unreliable_cutoff
+					if r := _relate_types(c, source, imm_keys, kind, false); r == .True {
+						return .True
+					}
+					if len(c.relater.maybe_keys) > saved_maybe {
+						resize(&c.relater.maybe_keys, saved_maybe)
+					}
+					c.relater.had_unreliable_cutoff = saved_unreliable
+				}
+			}
+			// Fallback: contravariance via full base constraint `keyof base(T) <: keyof T`,
+			// e.g. `string <: keyof Props` when `Props extends Record<string, any>`.
 			base_t := get_base_constraint_type(c, ti_target)
-			if base_t != ti_target && base_t != ct.TYPE_NONE && base_t != ct.TYPE_ANY {
+			if base_t != ti_target && base_t != imm_con && base_t != ct.TYPE_NONE && base_t != ct.TYPE_ANY {
 				base_keys := eval_keyof_type(c, base_t)
 				if base_keys != ct.TYPE_NONE && base_keys != ct.TYPE_NEVER && base_keys != target {
 					if r := _relate_types(c, source, base_keys, kind, false); r != .False {
@@ -6155,19 +6266,29 @@ _intersection_conflicts_with_target_optional_props :: proc(
 	target: ct.Type_Id,
 	kind: Relation_Kind,
 ) -> bool {
-	// Early exit if no OTHER constituent can contribute conflicting object properties.
+	// Early exit if no OTHER constituent can contribute conflicting object properties,
+	// while also tracking whether every constituent is concrete (for `tsgo` `relater.go:3276`+`4266`
+	// unmatched required-property verification when a constituent matched via alias variance, e.g.
+	// `Omit<any, K> & { ... } <: Omit<Obj, K>`).
 	has_other_obj := false
+	source_all_concrete := matched_idx >= 0 && matched_idx < len(inter_types) && inter_types[matched_idx] != target
 	for m, j in inter_types {
-		if j == matched_idx {
-			continue
-		}
 		mk := ct.store_kind(&c.store, m)
-		if mk == .Object || mk == .Intersection || mk == .Mapped {
+		if j != matched_idx && (mk == .Object || mk == .Intersection || mk == .Mapped) {
 			has_other_obj = true
-			break
+		}
+		if source_all_concrete {
+			mf := ct.store_flags(&c.store, m)
+			if (mf & (ct.TYPE_FLAGS_INSTANTIABLE | ct.Type_Flags{.Any, .Never, .Unknown, .Error_Flag})) != {} {
+				source_all_concrete = false
+			} else if mk == .Mapped {
+				if md := ct.store_mapped(&c.store, m); md == nil || md.resolved_object == ct.TYPE_NONE {
+					source_all_concrete = false
+				}
+			}
 		}
 	}
-	if !has_other_obj {
+	if !has_other_obj && !source_all_concrete {
 		return false
 	}
 
@@ -6178,13 +6299,22 @@ _intersection_conflicts_with_target_optional_props :: proc(
 	}
 	t_props := ct.object_props(&c.store, tobj)
 	has_opt := false
+	has_req := false
 	for tp in t_props {
 		if .Optional in tp.flags {
 			has_opt = true
-			break
+		} else {
+			has_req = true
 		}
 	}
-	if !has_opt {
+	check_required := false
+	if source_all_concrete && has_req {
+		_, _, target_is_arr := get_array_element_type(c, target)
+		if !target_is_arr && !_is_global_object_type(c, t_owner) && !_is_generic_object_type(c, target) {
+			check_required = true
+		}
+	}
+	if (!has_other_obj || !has_opt) && !check_required {
 		return false
 	}
 
@@ -6197,6 +6327,22 @@ _intersection_conflicts_with_target_optional_props :: proc(
 	for i in 0 ..< t_count {
 		tp := ct.object_props(&c.store, ct.store_object(&c.store, t_owner))[i]
 		if .Optional not_in tp.flags {
+			if !check_required || (.Private in tp.flags) || (.Protected in tp.flags) {
+				continue
+			}
+			if matched_owner != ct.TYPE_NONE {
+				if mobj := ct.store_object(&c.store, matched_owner); mobj != nil {
+					if _, owned := ct.object_find_prop(&c.store, mobj, tp.name); owned {
+						continue
+					}
+				}
+			}
+			if _, found := get_property_of_type(c, source, tp.name); !found {
+				return true
+			}
+			continue
+		}
+		if !has_other_obj {
 			continue
 		}
 		// If the winning constituent already owns `tp.name`, it was already checked against `target`
@@ -9160,7 +9306,7 @@ _relate_omit_complement_intersection :: proc(
 			continue
 		}
 		md := md_ptr^
-		if md.name_type != ct.TYPE_NONE || md.optional_mod == .Add ||
+		if md.resolved_object != ct.TYPE_NONE || md.name_type != ct.TYPE_NONE || md.optional_mod == .Add ||
 			(kind == .Strict_Subtype && md.readonly_mod == .Add) {
 			continue
 		}
@@ -9173,7 +9319,7 @@ _relate_omit_complement_intersection :: proc(
 			continue
 		}
 		x_type := sia.object_type
-		if x_type == ct.TYPE_NONE || x_type == source {
+		if x_type == ct.TYPE_NONE || x_type == source || x_type == ct.TYPE_ANY || x_type == ct.TYPE_NEVER || x_type == ct.TYPE_UNKNOWN {
 			continue
 		}
 		s_con := instantiate_type(c, md.constraint_type, md.mapper)

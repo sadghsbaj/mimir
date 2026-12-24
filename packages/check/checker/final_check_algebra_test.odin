@@ -284,17 +284,21 @@ test_fc3_mapped_conditional_indexed_access_parity :: proc(t: ^testing.T) {
 	}
 
 	// RC-7: Duplicate bare `infer U` across union in conditional `extends` + tail conditional diag suppression.
+	// Per `tsgo` `getInferredTypeParameterConstraint`, multiple `infer U` occurrences intersect their
+	// implied constraints (`number[] & [number, ...number[]]`), so `A<[number, ...number[]]>` matches
+	// while `A<number[]>` evaluates to `never` without emitting any T3144 on `ExtractT`.
 	{
 		res := _fc3_check(`
 			type A<T extends number[]> = { a: T };
 			type B<T extends [number, ...number[]]> = { b: T };
 			type ExtractT<X> = X extends A<infer U> | B<infer U> ? U : never;
-			const v1: ExtractT<A<number[]>> = [1, 2];
+			const v1: ExtractT<A<[number, ...number[]]>> = [1, 2];
+			const v1Never: ExtractT<A<number[]>> = null as never;
 
 			type IsStrLit<S> = S extends string ? ({} extends Record<S, never> ? false : true) : false;
 			const v2: IsStrLit<"hi"> = true;
 			const v3: IsStrLit<string> = false;
-			void v1; void v2; void v3;
+			void v1; void v1Never; void v2; void v3;
 		`)
 		defer check_memory_result_destroy(&res)
 		_fc3_expect_ok(t, &res, "rc7_bare_infer_and_tail_diags")

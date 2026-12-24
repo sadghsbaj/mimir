@@ -81,7 +81,9 @@ eval_keyof_type :: proc(c: ^Checker, target_in: ct.Type_Id) -> ct.Type_Id {
 	if !_bump_instantiation_budget(c) {
 		return ct.TYPE_ERROR
 	}
-	target := _unwrap_algebra_wrapper(c, target_in)
+	// Preserve narrowing `Substitution(X, C)` constraints on instantiable operands so
+	// deferred `keyof Substitution(T, readonly unknown[])` keeps its narrowed constraint!
+	target := _unwrap_indexed_access_operand(c, target_in)
 	if cached, hit := _steady_type_map_get(&c.index_type_memo, target); hit {
 		return cached
 	}
@@ -5777,6 +5779,11 @@ _reduce_indexed_access_sub_constraint :: proc(c: ^Checker, id: ct.Type_Id, depth
 		return id
 	}
 	#partial switch ct.store_kind(&c.store, id) {
+	case .Conditional:
+		next := _get_conditional_base_constraint_rec(c, id, act, depth + 1) if act != nil else get_conditional_base_constraint(c, id)
+		if next != id && next != ct.TYPE_NONE && next != ct.TYPE_UNKNOWN {
+			return next
+		}
 	case .Indexed_Access:
 		if next := get_indexed_access_base_constraint(c, id, depth + 1, act); next != id && next != ct.TYPE_NONE {
 			return next
