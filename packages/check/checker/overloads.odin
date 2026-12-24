@@ -165,6 +165,8 @@ resolve_call_overloads :: proc(
 	args: []ast.Argument,
 	is_construct: bool,
 	synth_first_arg_type: ct.Type_Id = ct.TYPE_NONE,
+	this_arg_type: ct.Type_Id = ct.TYPE_NONE,
+	check_this_in_overload: bool = true,
 ) -> ct.Type_Id {
 	if len(sigs) == 0 {
 		return ct.TYPE_ERROR
@@ -185,6 +187,8 @@ resolve_call_overloads :: proc(
 			.Assignable,
 			true,
 			synth_first_arg_type,
+			this_arg_type,
+			check_this_in_overload,
 		)
 		return ret
 	}
@@ -209,6 +213,8 @@ resolve_call_overloads :: proc(
 				phase_kind,
 				false,
 				synth_first_arg_type,
+				this_arg_type,
+				check_this_in_overload,
 			)
 			// Match `tsgo` (`chooseOverload`): overload selection is determined solely by
 			// signature/argument applicability, NEVER by inner diagnostics emitted inside
@@ -243,6 +249,7 @@ resolve_call_overloads :: proc(
 		call_ctx,
 		is_construct,
 		synth_first_arg_type,
+		this_arg_type,
 	)
 }
 
@@ -258,6 +265,7 @@ _resolve_failed_overload_fallback :: proc(
 	call_ctx: ct.Type_Id,
 	is_construct: bool,
 	synth_first_arg_type: ct.Type_Id,
+	this_arg_type: ct.Type_Id = ct.TYPE_NONE,
 ) -> ct.Type_Id {
 	has_synth_first := synth_first_arg_type != ct.TYPE_NONE
 	arg_offset := 1 if has_synth_first else 0
@@ -348,7 +356,7 @@ _resolve_failed_overload_fallback :: proc(
 					inst_sid = instantiate_signature(c, fallback_sid, mapper, true)
 				}
 			} else {
-				inferred, inf_ok := infer_call_type_arguments(c, file_id, fallback_sid, tparams, &fsig, args, call_ctx, false, synth_first_arg_type)
+				inferred, inf_ok := infer_call_type_arguments(c, file_id, fallback_sid, tparams, &fsig, args, call_ctx, false, synth_first_arg_type, this_arg_type)
 				defer delete(inferred, c.heap_alloc)
 				if inf_ok && len(inferred) == len(tparams) {
 					mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
@@ -450,6 +458,8 @@ _check_signature_call :: proc(
 	rel_kind: Relation_Kind,
 	report: bool,
 	synth_first_arg_type: ct.Type_Id = ct.TYPE_NONE,
+	this_arg_type: ct.Type_Id = ct.TYPE_NONE,
+	check_this_in_overload: bool = true,
 ) -> (ret_type: ct.Type_Id, ok: bool, touched_args: bool) {
 	sig_ptr := ct.store_signature(&c.store, sig_id_in)
 	if sig_ptr == nil {
@@ -531,7 +541,7 @@ _check_signature_call :: proc(
 			}
 		} else {
 			touched_args = true
-			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, !report, synth_first_arg_type)
+			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, !report, synth_first_arg_type, this_arg_type)
 			defer delete(inferred, c.heap_alloc)
 			if !inf_ok {
 				if !report {
@@ -578,6 +588,14 @@ _check_signature_call :: proc(
 			emit_diag(c, file_id, call_span, diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic", "0 type arguments", "")
 		}
 		return sig.return_type, false, false
+	}
+
+	// 2b. During multi-overload probing, reject candidates whose instantiated `this` parameter
+	// is incompatible with the call receiver so `this`-overloaded methods select the right branch.
+	if !report && check_this_in_overload && sig.this_param != ct.TYPE_NONE && this_arg_type != ct.TYPE_NONE {
+		if !_is_receiver_compatible_with_this_param(c, this_arg_type, sig.this_param) {
+			return sig.return_type, false, touched_args
+		}
 	}
 
 	// Recompute effective arity after generic instantiation (e.g. `(...args: T)` -> `(...args: [string, number])`).

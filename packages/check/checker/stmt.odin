@@ -3720,6 +3720,9 @@ _check_override_flag :: proc(
 	is_ambient_member: bool = false,
 	is_abstract_member: bool = false,
 ) {
+	if !has_override && !c.opts.no_implicit_override {
+		return
+	}
 	key_atom, key_ok := _property_key_atom(c, file_id, key, computed)
 	if !key_ok {
 		// TS4127: `override` cannot be used on a member whose computed name is dynamic.
@@ -3746,6 +3749,20 @@ _check_override_flag :: proc(
 			if bp, found := ct.object_find_prop(&c.store, bobj, key_atom); found && bp != nil {
 				exists_on_base = true
 				base_is_abstract = .Abstract in bp.flags
+			} else {
+				_ensure_globals_cached(c)
+				if c.global_object_sym != binder.SYMBOL_ID_NONE {
+					// Every class extending a non-null base implicitly inherits `Object.prototype`
+					// members (`toString`, `valueOf`, `hasOwnProperty`, etc.), even when the base
+					// interface (e.g. `interface Error` in `lib.es5.d.ts`) omits `extends Object`.
+					obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
+					ensure_object_members_resolved(c, obj_t)
+					if gobj := ct.store_object(&c.store, obj_t); gobj != nil {
+						if gbp, gfound := ct.object_find_prop(&c.store, gobj, key_atom); gfound && gbp != nil {
+							exists_on_base = true
+						}
+					}
+				}
 			}
 		}
 	}

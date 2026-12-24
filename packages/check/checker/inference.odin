@@ -1406,6 +1406,7 @@ infer_call_type_arguments :: proc(
 	contextual_return_type: ct.Type_Id,
 	strict_constraints: bool,
 	synth_first_arg_type: ct.Type_Id = ct.TYPE_NONE,
+	this_arg_type: ct.Type_Id = ct.TYPE_NONE,
 ) -> ([]ct.Type_Id, bool) {
 	n_tp := len(tparams)
 	if n_tp == 0 {
@@ -1416,8 +1417,9 @@ infer_call_type_arguments :: proc(
 	arg_offset := 1 if has_synth_first else 0
 
 	// Detect whether this call is eligible for O(1) `infer_memo` fast path:
-	// no context-sensitive args, no spread args, no synthetic tagged-template arg, and no strict_constraints probe mismatch.
-	can_memo := sig_id != ct.SIG_ID_NONE && !has_synth_first
+	// no context-sensitive args, no spread args, no synthetic tagged-template arg, no explicit `this` param
+	// (memo key does not include receiver type), and no strict_constraints probe mismatch.
+	can_memo := sig_id != ct.SIG_ID_NONE && !has_synth_first && sig.this_param == ct.TYPE_NONE
 	has_any_const_param := false
 	for tp in tparams {
 		if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.is_const {
@@ -1630,6 +1632,10 @@ infer_call_type_arguments :: proc(
 	}
 
 	param_idx := 0
+	// Infer from explicit `this: T` parameter using the call receiver type (e.g. `Array.prototype.flat<A, D>(this: A, depth?: D)`).
+	if sig.this_param != ct.TYPE_NONE && this_arg_type != ct.TYPE_NONE && !_is_no_infer_type(c, sig.this_param) {
+		_infer_types_entry(c, infos, this_arg_type, sig.this_param, u16(Inference_Priority.Direct), false)
+	}
 	if has_synth_first {
 		if pt0, has_p0 := _sig_param_type_at(c, sig, 0); has_p0 && !_is_no_infer_type(c, pt0) {
 			_infer_types_entry(c, infos, synth_first_arg_type, pt0, u16(Inference_Priority.Direct), false)

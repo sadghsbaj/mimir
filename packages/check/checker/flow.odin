@@ -7024,7 +7024,8 @@ _get_call_effects_signature :: proc(
 					c.flow_state.eval_depth += 1
 					save_diags := c.diags
 					c.diags = nil
-					inferred, inf_ok := infer_call_type_arguments(c, file_id, sid, tparams_copy, &sp_val, call.arguments, ct.TYPE_NONE, false)
+					this_arg_t := _extract_call_receiver_type(c, file_id, call.callee) if sp_val.this_param != ct.TYPE_NONE else ct.TYPE_NONE
+					inferred, inf_ok := infer_call_type_arguments(c, file_id, sid, tparams_copy, &sp_val, call.arguments, ct.TYPE_NONE, false, ct.TYPE_NONE, this_arg_t)
 					c.diags = save_diags
 					c.flow_state.eval_depth -= 1
 					if inf_ok && len(inferred) == len(tparams_copy) {

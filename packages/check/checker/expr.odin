@@ -1016,7 +1016,15 @@ _check_tagged_template :: proc(
 		}
 	}
 
-	return resolve_call_overloads(c, file_id, e.span, sigs, e.type_arguments, interp_args, false, tpl_strings_t)
+	tag_this_t := ct.TYPE_NONE
+	for sid in sigs {
+		if sig := ct.store_signature(&c.store, sid); sig != nil && sig.this_param != ct.TYPE_NONE {
+			tag_this_t = _extract_call_receiver_type(c, file_id, e.tag)
+			break
+		}
+	}
+
+	return resolve_call_overloads(c, file_id, e.span, sigs, e.type_arguments, interp_args, false, tpl_strings_t, tag_this_t)
 }
 
 @(private = "file", require_results)
@@ -4359,13 +4367,14 @@ _check_call_expr :: proc(
 		return ct.TYPE_ERROR
 	}
 
-	// Verify explicit `this: Foo` parameter compatibility against call receiver (or `void` for unbound calls).
-	_check_call_this_context(c, file_id, e, sigs)
+	// Verify explicit `this: Foo` parameter compatibility against call receiver (or `void` for unbound calls)
+	// and extract `receiver_t` for generic `this: A` type-argument inference (e.g. `Array.prototype.flat`).
+	receiver_t, this_ok := _check_call_this_context(c, file_id, e, sigs)
 
 	// TS2775: Assertion function calls require every name in the call target to have an explicit type annotation.
 	_check_assertion_call_explicit_type(c, file_id, e, sigs)
 
-	ret_t := _resolve_call_against_signatures(c, file_id, e.span, sigs, e.type_arguments, e.arguments, false)
+	ret_t := _resolve_call_against_signatures(c, file_id, e.span, sigs, e.type_arguments, e.arguments, false, receiver_t, this_ok)
 	if ret_t == ct.TYPE_ES_SYMBOL && _is_symbol_constructor_call(e) {
 		ret_t = _maybe_synthesize_unique_symbol_call(c, file_id, e)
 	}
@@ -4566,8 +4575,10 @@ _resolve_call_against_signatures :: proc(
 	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
 	args: []ast.Argument,
 	is_construct: bool,
+	this_arg_type: ct.Type_Id = ct.TYPE_NONE,
+	check_this_in_overload: bool = true,
 ) -> ct.Type_Id {
-	return resolve_call_overloads(c, file_id, call_span, sigs, ta_node, args, is_construct)
+	return resolve_call_overloads(c, file_id, call_span, sigs, ta_node, args, is_construct, ct.TYPE_NONE, this_arg_type, check_this_in_overload)
 }
 
 @(private = "package")
@@ -7836,15 +7847,15 @@ _extract_contextual_this_type :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int =
 	return ct.TYPE_NONE
 }
 
-@(private = "file")
+@(private = "file", require_results)
 _check_call_this_context :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	e: ^ast.Call_Expr,
 	sigs: []ct.Sig_Id,
-) {
-	if len(sigs) == 0 || c.diags == nil {
-		return
+) -> (receiver_t: ct.Type_Id, this_ok: bool) {
+	if len(sigs) == 0 {
+		return ct.TYPE_NONE, true
 	}
 	any_has_this := false
 	all_have_this := true
@@ -7856,16 +7867,20 @@ _check_call_this_context :: proc(
 			all_have_this = false
 		}
 	}
-	if !any_has_this || !all_have_this {
-		return
+	if !any_has_this {
+		return ct.TYPE_NONE, true
 	}
 
-	receiver_t := _extract_call_receiver_type(c, file_id, e.callee)
+	receiver_t = _extract_call_receiver_type(c, file_id, e.callee)
+	if !all_have_this || c.diags == nil {
+		return receiver_t, true
+	}
+
 	first_this := ct.TYPE_NONE
 	for sid in sigs {
 		sig := ct.store_signature(&c.store, sid)
 		if sig == nil || sig.this_param == ct.TYPE_NONE {
-			return
+			return receiver_t, true
 		}
 		eff_this := sig.this_param
 		if len(sig.type_params) > 0 {
@@ -7891,7 +7906,7 @@ _check_call_this_context :: proc(
 			first_this = eff_this
 		}
 		if _is_receiver_compatible_with_this_param(c, receiver_t, eff_this) {
-			return
+			return receiver_t, true
 		}
 	}
 
@@ -7906,10 +7921,12 @@ _check_call_this_context :: proc(
 			"this_context_mismatch",
 			"the 'this' context of call is not assignable to signature's 'this' parameter",
 		)
+		return receiver_t, false
 	}
+	return receiver_t, true
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _extract_call_receiver_type :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
@@ -7986,7 +8003,7 @@ _receiver_obj_type :: proc(
 	return t
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_receiver_compatible_with_this_param :: proc(
 	c: ^Checker,
 	receiver_t, this_param: ct.Type_Id,
