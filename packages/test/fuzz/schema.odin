@@ -61,7 +61,8 @@ _JSDoc_Hints :: struct {
 // Check whether a normalized path belongs to workspace runtime code (NOT node_modules, NOT .d.ts).
 @(require_results)
 is_workspace_runtime_file :: proc(meta: program.Program_File_Meta) -> bool {
-	if meta.kind == .Lib || meta.is_declaration_file || meta.is_external_lib {
+	is_json := strings.has_suffix(meta.path, ".json")
+	if meta.kind == .Lib || (!is_json && meta.is_declaration_file) || meta.is_external_lib {
 		return false
 	}
 	if len(meta.path) == 0 {
@@ -2343,7 +2344,7 @@ _build_resolve_map_and_dict :: proc(
 			format    = fmt_str,
 		})
 
-		if meta.prog == nil {
+		if meta.prog == nil || strings.has_suffix(meta.path, ".json") {
 			continue
 		}
 		clear(&spec_buf)
@@ -2389,15 +2390,13 @@ _build_resolve_map_and_dict :: proc(
 			continue
 		}
 		fmeta := prog.files[fid]
-		if fmeta.prog != nil {
-			fuzz_dict_extract_program(&spec.dict, fmeta.prog)
-		} else if strings.has_suffix(fmeta.path, ".json") {
+		if strings.has_suffix(fmeta.path, ".json") {
 			seen_json[fmeta.path] = {}
-			if fmeta.sf != nil && len(fmeta.sf.text) > 0 {
-				fuzz_dict_extract_json(&spec.dict, fmeta.sf.text)
-			} else {
-				fuzz_dict_extract_json_file(&spec.dict, fmeta.path, allocator)
-			}
+			// Note: `program` synthesizes a `.d.ts` declaration into `fmeta.sf.text` for `resolveJsonModule`,
+			// so always read the raw `.json` text on disk to extract literal dictionary tokens.
+			fuzz_dict_extract_json_file(&spec.dict, fmeta.path, allocator)
+		} else if fmeta.prog != nil {
+			fuzz_dict_extract_program(&spec.dict, fmeta.prog)
 		}
 	}
 
@@ -2411,13 +2410,6 @@ _build_resolve_map_and_dict :: proc(
 			continue
 		}
 		seen_json[edge.target_file] = {}
-		if jfid, found := prog.path_to_file[edge.target_file]; found && int(jfid) < len(prog.files) {
-			jmeta := prog.files[jfid]
-			if jmeta.sf != nil && len(jmeta.sf.text) > 0 {
-				fuzz_dict_extract_json(&spec.dict, jmeta.sf.text)
-				continue
-			}
-		}
 		fuzz_dict_extract_json_file(&spec.dict, edge.target_file, allocator)
 	}
 
