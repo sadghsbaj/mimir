@@ -8,6 +8,7 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:time"
+import bproc "mimir_browser:proc"
 
 // P1-7: Serializes POSIX pipe()+FD_CLOEXEC+fork() across threads so a sibling thread's
 // fork() cannot inherit an exec-error pipe FD before FD_CLOEXEC is applied.
@@ -329,6 +330,12 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 	// Parent process.
 	_ = posix.close(err_pipe[1])
 	_ = posix.setpgid(pid, pid)
+	if i32(pid) > 1 {
+		_ = bproc.register_active_pgid(i32(pid))
+	}
+	defer if i32(pid) > 1 {
+		bproc.unregister_active_pgid(i32(pid))
+	}
 
 	err_buf: [4]u8
 	err_read := 0

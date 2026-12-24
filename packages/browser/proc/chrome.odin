@@ -733,7 +733,7 @@ chrome_launch :: proc(
 
 		n, eof, timed_out, rfail := poll_fd_read(child.stderr_fd, tmp[:], wait_ms)
 		if rfail || eof {
-			_ = wait_timeout(&child, 200)
+			_ = wait_timeout_nowait(&child, 200)
 			stderr_snap := stderr_ring_snapshot(ring, allocator)
 			free(ring, allocator)
 			terminate_child_pgid(&child, 300, allocator)
@@ -744,7 +744,7 @@ chrome_launch :: proc(
 			return nil, stderr_snap, .Premature_Exit
 		}
 		if timed_out || n <= 0 {
-			if try_wait(&child) {
+			if try_wait_nowait(&child) {
 				stderr_snap := stderr_ring_snapshot(ring, allocator)
 				free(ring, allocator)
 				terminate_child_pgid(&child, 300, allocator)
@@ -819,53 +819,75 @@ chrome_launch :: proc(
 	return proc_obj, "", .None
 }
 
+// Race-free PGID termination protocol:
+//   1. Poll leader exit ONLY via `waitid(NOWAIT)` so `child.pid` stays reserved (unreaped)
+//      in the OS process table — preventing any PID-recycling race while signaling `-pgid`.
+//   2. Send SIGTERM -> wait (NOWAIT) -> escalate to SIGKILL and sweep any lingering live
+//      helper/crashpad grandchildren in `-pgid` BEFORE reaping `child.pid`.
+//   3. Synchronously reap `child.pid` via `reap_child` LAST and unregister `child.pgid`.
+//   4. NEVER signal `-pgid` after `child.pid` has been reaped!
 @(private)
 terminate_child_pgid :: proc(child: ^Child_Process, term_wait_ms: int, allocator: mem.Allocator) {
 	if child == nil {
 		return
 	}
-	if !try_wait(child) {
+	if !child.alive || child.pid <= 0 {
+		unregister_active_pgid(child.pgid)
+		return
+	}
+
+	if !try_wait_nowait(child) {
 		if child.pgid > 1 {
 			_ = signal_process_group(child.pgid, .Term)
 		} else {
 			_ = signal_pid(child.pid, .Term)
 		}
-		if !wait_timeout(child, term_wait_ms) {
+		if !wait_timeout_nowait(child, term_wait_ms) {
 			if child.pgid > 1 {
 				_ = signal_process_group(child.pgid, .Kill)
 			} else {
 				_ = signal_pid(child.pid, .Kill)
 			}
-			_ = wait_timeout(child, 2000)
+			_ = wait_timeout_nowait(child, 2000)
 		}
 	}
-	// Sweep any lingering live helper/crashpad processes in -pgid.
-	if child.pgid > 1 && allocator.procedure != nil && has_live_process_in_pgid(child.pgid, allocator) {
-		_ = signal_process_group(child.pgid, .Term)
-		term_polls := 40 when ODIN_OS == .Linux else 10
-		for _ in 0 ..< term_polls {
-			if !has_live_process_in_pgid(child.pgid, allocator) {
-				break
-			}
-			time.sleep(10 * time.Millisecond)
-		}
-		if has_live_process_in_pgid(child.pgid, allocator) {
-			_ = signal_process_group(child.pgid, .Kill)
-			kill_polls := 50 when ODIN_OS == .Linux else 5
-			for _ in 0 ..< kill_polls {
-				if !has_live_process_in_pgid(child.pgid, allocator) {
-					break
+
+	// Sweep any lingering live helper/crashpad processes in `-pgid` while leader `child.pid`
+	// is STILL unreaped (kernel cannot recycle `child.pid` -> `child.pgid`).
+	if child.alive && child.pgid > 1 {
+		when ODIN_OS == .Linux {
+			if allocator.procedure != nil && has_live_process_in_pgid(child.pgid, allocator) {
+				_ = signal_process_group(child.pgid, .Term)
+				for _ in 0 ..< 40 {
+					if !has_live_process_in_pgid(child.pgid, allocator) {
+						break
+					}
+					time.sleep(10 * time.Millisecond)
 				}
-				time.sleep(10 * time.Millisecond)
+				if has_live_process_in_pgid(child.pgid, allocator) {
+					for _ in 0 ..< 50 {
+						if !has_live_process_in_pgid(child.pgid, allocator) {
+							break
+						}
+						_ = signal_process_group(child.pgid, .Kill)
+						time.sleep(10 * time.Millisecond)
+					}
+				}
 			}
+		} else {
+			_ = allocator
+			_ = signal_process_group(child.pgid, .Kill)
 		}
 	}
+
+	// Reap leader synchronously LAST (also unregisters `child.pgid`).
+	_ = reap_child(child)
 }
 
 // Clean teardown:
-//   1. Optional graceful Browser.close callback -> wait 300ms
-//   2. SIGTERM to -pgid -> wait 1000ms
-//   3. SIGKILL to -pgid -> reap & sweep live PGID members
+//   1. Optional graceful Browser.close callback -> non-reaping wait 300ms
+//   2. SIGTERM to -pgid -> non-reaping wait 1000ms
+//   3. SIGKILL to -pgid -> sweep live PGID members -> reap leader LAST
 //   4. Stop & join stderr drain thread, close fd
 //   5. os.remove_all(profile_dir)
 chrome_close :: proc(
@@ -879,7 +901,7 @@ chrome_close :: proc(
 
 	if cp.child.alive && graceful_close_cb != nil {
 		graceful_close_cb(graceful_ctx)
-		_ = wait_timeout(&cp.child, 300)
+		_ = wait_timeout_nowait(&cp.child, 300)
 	}
 
 	terminate_child_pgid(&cp.child, 1000, cp.allocator)

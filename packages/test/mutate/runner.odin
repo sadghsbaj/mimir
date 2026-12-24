@@ -1410,7 +1410,7 @@ _run_mutant_on_warm_worker :: proc(
 	_, _ = io.write_string(w, "]}\n")
 
 	start_tick := time.tick_now()
-	if !warm_worker_write_line(warm, strings.to_string(b)) {
+	if !warm_worker_write_line(warm, strings.to_string(b), timeout_ms) {
 		warm_worker_kill_pgid(warm)
 		warm_worker_close(warm)
 		return false

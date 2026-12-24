@@ -11,6 +11,9 @@ import "mimir:arena"
 import "mimir:diag"
 import json "../../json"
 
+// Hard cap on vitest-report.json size (64 MiB) to prevent unbounded RAM allocation.
+MAX_VITEST_REPORT_BYTES :: 64 * 1024 * 1024
+
 // Normalizes a target path (`\` -> `/`, collapses `//`, strips leading `./`).
 // CRITICAL (Refinement 1): NEVER regex-escape `[slug]`, `(group)`, `$`, `+`, etc.
 // Vitest CLI positional filters are literal substring matches, NOT regex patterns.
@@ -341,6 +344,23 @@ run_vitest :: proc(opts: Run_Options, alloc: mem.Allocator) -> Test_Run_Result {
 	}
 
 	if os.is_file(sb.report_path) {
+		report_too_large := false
+		if fi, st_err := os.stat(sb.report_path, alloc); st_err == nil {
+			report_too_large = fi.size > i64(MAX_VITEST_REPORT_BYTES)
+			os.file_info_delete(fi, alloc)
+		}
+		if report_too_large {
+			_attach_stdio_tails(&res, sb.stdout_log, sb.stderr_log, alloc)
+			res.status = .Runner_Error
+			_append_diag(
+				&res,
+				DIAG_X_TEST_REPORT_INVALID,
+				"vitest-report.json exceeds 64 MiB size cap (X9405)",
+				"reduce verbose console/error payloads or split test suites",
+				sb.report_path,
+			)
+			return res
+		}
 		raw_json, rerr := os.read_entire_file(sb.report_path, alloc)
 		if rerr == nil {
 			defer delete(raw_json, alloc)

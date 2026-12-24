@@ -10,6 +10,7 @@ import "core:strconv"
 import "core:strings"
 import "mimir:arena"
 import "mimir:diag"
+import bproc "mimir_browser:proc"
 import mimir_map "mimir_map:."
 import test_core "mimir_test:core"
 import test_coverage "mimir_test:coverage"
@@ -104,6 +105,9 @@ _cmd_test :: proc(
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
+	sig_guard := bproc.install_pgid_cleanup_signal_handlers()
+	defer bproc.restore_pgid_cleanup_signal_handlers(&sig_guard)
+
 	for arg in args {
 		if _str_has_nul(arg) {
 			_write_err_line(io_ctx.stderr, "error: argument must not contain NUL bytes")
@@ -1182,6 +1186,10 @@ _run_non_vitest_runner :: proc(
 	return .Ok if res.status == .Pass else .Diag_Error
 }
 
+// Hard caps on V8 coverage JSON reads (64 MiB per file, 256 MiB aggregate) to prevent OOM.
+MAX_V8_COV_FILE_BYTES :: 64 * 1024 * 1024
+MAX_V8_COV_TOTAL_BYTES :: 256 * 1024 * 1024
+
 @(private = "file")
 _emit_node_v8_coverage :: proc(
 	cfg: ^config.Config,
@@ -1210,6 +1218,8 @@ _emit_node_v8_coverage :: proc(
 		delete(blobs)
 	}
 
+	total_bytes := i64(0)
+	cap_exceeded := false
 	for fi in entries {
 		if fi.type != .Regular || !strings.has_suffix(fi.name, ".json") {
 			continue
@@ -1218,18 +1228,40 @@ _emit_node_v8_coverage :: proc(
 		if jerr != .None {
 			continue
 		}
+		file_size := fi.size
+		if st, st_err := os.stat(full, allocator); st_err == nil {
+			file_size = st.size
+			os.file_info_delete(st, allocator)
+		}
+		if file_size > i64(MAX_V8_COV_FILE_BYTES) || total_bytes + file_size > i64(MAX_V8_COV_TOTAL_BYTES) {
+			delete(full, allocator)
+			cap_exceeded = true
+			continue
+		}
 		data, rerr := os.read_entire_file(full, allocator)
 		delete(full, allocator)
 		if rerr != nil {
 			continue
 		}
+		if len(data) > MAX_V8_COV_FILE_BYTES || total_bytes + i64(len(data)) > i64(MAX_V8_COV_TOTAL_BYTES) {
+			delete(data, allocator)
+			cap_exceeded = true
+			continue
+		}
+		total_bytes += i64(len(data))
 		if _, aerr := append(&blobs, string(data)); aerr != .None {
 			delete(data, allocator)
 		}
 	}
 
+	if cap_exceeded {
+		_write_err_line(io_ctx.stderr, "warning: X9405: coverage output exceeded size cap (64 MiB/file, 256 MiB total); skipping oversized blobs")
+	}
+
 	if len(blobs) == 0 {
-		_write_err_line(io_ctx.stderr, "warning: X9405: informative coverage report unavailable (provider=mimir-v8)")
+		if !cap_exceeded {
+			_write_err_line(io_ctx.stderr, "warning: X9405: informative coverage report unavailable (provider=mimir-v8)")
+		}
 		return
 	}
 

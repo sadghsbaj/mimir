@@ -54,13 +54,15 @@ warm_worker_start :: proc(
 	return _warm_worker_start_platform(opts, alloc)
 }
 
-// Writes a single `\n`-terminated line to the worker's stdin pipe.
+// Writes a single `\n`-terminated line to the worker's stdin pipe using non-blocking
+// multiplexed poll(stdin POLLOUT | stdout POLLIN) under `timeout_ms` while draining stdout
+// into bounded `w.read_buf` to prevent pipe-buffer deadlocks. Returns false on timeout/error.
 @(require_results)
-warm_worker_write_line :: proc(w: ^Warm_Worker_Proc, line: string) -> bool {
+warm_worker_write_line :: proc(w: ^Warm_Worker_Proc, line: string, timeout_ms: i64 = 5_000) -> bool {
 	if w == nil || !w.alive || !w.stdin_open || w.stdin_fd < 0 {
 		return false
 	}
-	return _warm_worker_write_all_platform(w.stdin_fd, line)
+	return _warm_worker_write_all_platform(w, line, timeout_ms)
 }
 
 // Drains worker stdout until a complete line starting with `WARM_PROTO_PREFIX` arrives
@@ -105,6 +107,54 @@ warm_worker_close :: proc(w: ^Warm_Worker_Proc) {
 // =============================================================================
 // Shared Buffer & Environment Helpers
 // =============================================================================
+
+WARM_READ_BUF_MAX_BYTES :: 256 * 1024
+
+// Discards complete leading non-protocol lines from `buf` so draining noisy worker stdout
+// during `warm_worker_write_line` keeps memory bounded while preserving any protocol line.
+@(private = "package")
+_trim_non_proto_lines_bounded :: proc(buf: ^[dynamic]u8) {
+	pos := 0
+	for pos < len(buf^) {
+		nl := -1
+		for i in pos ..< len(buf^) {
+			if buf^[i] == '\n' {
+				nl = i
+				break
+			}
+		}
+		if nl < 0 {
+			tail_len := len(buf^) - pos
+			if tail_len > WARM_READ_BUF_MAX_BYTES {
+				tail := string(buf^[pos:])
+				is_proto := len(tail) >= len(WARM_PROTO_PREFIX) && tail[:len(WARM_PROTO_PREFIX)] == WARM_PROTO_PREFIX
+				if !is_proto {
+					resize(buf, pos)
+				}
+			}
+			break
+		}
+
+		line_end := nl
+		if line_end > pos && buf^[line_end - 1] == '\r' {
+			line_end -= 1
+		}
+		line := string(buf^[pos:line_end])
+		if len(line) >= len(WARM_PROTO_PREFIX) && line[:len(WARM_PROTO_PREFIX)] == WARM_PROTO_PREFIX {
+			// Preserve protocol line for subsequent `warm_worker_read_proto_line`.
+			break
+		}
+		pos = nl + 1
+	}
+
+	if pos > 0 {
+		rem := len(buf^) - pos
+		if rem > 0 {
+			copy(buf^[:rem], buf^[pos:])
+		}
+		resize(buf, rem)
+	}
+}
 
 // Consumes buffered complete lines from `w.read_buf`, discarding non-protocol lines and
 // returning the first line matching `WARM_PROTO_PREFIX` (with prefix and `\r\n` stripped).

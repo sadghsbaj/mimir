@@ -27,10 +27,23 @@ Mock_Rule :: struct {
 	passthrough:  bool,
 }
 
+// Hard cap on concurrent delayed mock requests queued on the single shared timer thread.
+MAX_DELAYED_MOCK_REQUESTS :: 256
+MAX_MOCK_DELAY_MS :: 300_000
+
+Delayed_Mock_Entry :: struct {
+	client:        ^cdp.Client,
+	session_id:    string,
+	request_id:    string,
+	rule:          Mock_Rule,
+	release_at_ns: i64,
+}
+
 Mock_State :: struct {
 	mu:            sync.Mutex,
 	rules:         [dynamic]Mock_Rule,
-	delay_threads: [dynamic]^thread.Thread,
+	delayed_queue: [dynamic]Delayed_Mock_Entry,
+	timer_thread:  ^thread.Thread,
 	fetch_active:  bool,
 	stopping:      bool,
 	session_id:    string,
@@ -265,16 +278,6 @@ fulfill_mock_now :: proc(
 }
 
 @(private = "file")
-Delayed_Mock_Task :: struct {
-	client:     ^cdp.Client,
-	st:         ^Mock_State,
-	session_id: string,
-	request_id: string,
-	rule:       Mock_Rule,
-	alloc:      mem.Allocator,
-}
-
-@(private = "file")
 continue_request_now :: proc(
 	client: ^cdp.Client,
 	session_id: string,
@@ -291,40 +294,80 @@ continue_request_now :: proc(
 	}
 }
 
-@(private = "file")
-delayed_mock_thread_proc :: proc(t: ^thread.Thread) {
-	task := (^Delayed_Mock_Task)(t.data)
-	defer {
-		delete(task.session_id, task.alloc)
-		delete(task.request_id, task.alloc)
-		destroy_mock_rule(&task.rule, task.alloc)
-		free(task, task.alloc)
+delayed_mock_entry_destroy :: proc(e: ^Delayed_Mock_Entry, alloc: mem.Allocator) {
+	if e == nil {
+		return
 	}
+	delete(e.session_id, alloc)
+	delete(e.request_id, alloc)
+	destroy_mock_rule(&e.rule, alloc)
+	e^ = {}
+}
 
-	// Sleep in 10ms slices checking `st.stopping` so session teardown never hangs!
-	deadline := time.Tick{
-		_nsec = time.tick_now()._nsec + i64(task.rule.delay_ms) * i64(time.Millisecond),
+// Pure bounded queue insertion (enforces MAX_DELAYED_MOCK_REQUESTS; unit-testable without Chrome).
+@(require_results)
+enqueue_delayed_mock :: proc(queue: ^[dynamic]Delayed_Mock_Entry, entry: Delayed_Mock_Entry) -> bool {
+	if queue == nil || len(queue^) >= MAX_DELAYED_MOCK_REQUESTS {
+		return false
 	}
-	for {
-		if sync.atomic_load_explicit(&task.st.stopping, .Acquire) {
-			return
+	_, err := append(queue, entry)
+	return err == .None
+}
+
+// Pure deadline pop helper (moves all entries with `now_ns >= release_at_ns` to `out_due`).
+@(require_results)
+pop_due_delayed_mocks :: proc(
+	queue: ^[dynamic]Delayed_Mock_Entry,
+	now_ns: i64,
+	out_due: ^[dynamic]Delayed_Mock_Entry,
+) -> int {
+	if queue == nil || out_due == nil {
+		return 0
+	}
+	popped := 0
+	i := 0
+	for i < len(queue^) {
+		if now_ns >= queue^[i].release_at_ns {
+			_, _ = append(out_due, queue^[i])
+			ordered_remove(queue, i)
+			popped += 1
+		} else {
+			i += 1
 		}
-		if time.tick_now()._nsec >= deadline._nsec {
-			break
+	}
+	return popped
+}
+
+// Single lazily started timer thread per Mock_State (replaces unbounded per-request OS threads).
+@(private = "file")
+delayed_mock_timer_thread_proc :: proc(t: ^thread.Thread) {
+	st := (^Mock_State)(t.data)
+	due, _ := make([dynamic]Delayed_Mock_Entry, 0, 8, st.allocator)
+	defer delete(due)
+
+	for !sync.atomic_load_explicit(&st.stopping, .Acquire) {
+		now_ns := time.tick_now()._nsec
+		clear(&due)
+		sync.mutex_lock(&st.mu)
+		_ = pop_due_delayed_mocks(&st.delayed_queue, now_ns, &due)
+		sync.mutex_unlock(&st.mu)
+
+		for &item in due {
+			if !sync.atomic_load_explicit(&st.stopping, .Acquire) {
+				if item.rule.passthrough {
+					continue_request_now(item.client, item.session_id, item.request_id, st.allocator)
+				} else {
+					fulfill_mock_now(item.client, item.session_id, item.request_id, &item.rule, st.allocator)
+				}
+			}
+			delayed_mock_entry_destroy(&item, st.allocator)
 		}
 		time.sleep(10 * time.Millisecond)
-	}
-	if !sync.atomic_load_explicit(&task.st.stopping, .Acquire) {
-		if task.rule.passthrough {
-			continue_request_now(task.client, task.session_id, task.request_id, task.alloc)
-		} else {
-			fulfill_mock_now(task.client, task.session_id, task.request_id, &task.rule, task.alloc)
-		}
 	}
 }
 
 // Executed on CDP client's dedicated async dispatch worker thread (NEVER blocks reader/main thread).
-// Delayed mocks run on tracked worker threads so dialogs & concurrent requests are never blocked!
+// Delayed mocks are scheduled on a single lazy timer thread with a bounded deadline queue!
 @(private = "file")
 fetch_paused_callback :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Event, user_data: rawptr) {
 	st := (^Mock_State)(user_data)
@@ -366,41 +409,41 @@ fetch_paused_callback :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Event, 
 	}
 
 	if rule_copy.delay_ms > 0 {
-		task, terr := new(Delayed_Mock_Task, alloc)
-		if terr == .None {
-			sid_c, _ := strings.clone(ev.session_id, alloc)
-			rid_c, _ := strings.clone(ev.request_id, alloc)
-			task^ = Delayed_Mock_Task{
-				client     = client,
-				st         = st,
-				session_id = sid_c,
-				request_id = rid_c,
-				rule       = rule_copy,
-				alloc      = alloc,
+		clamped_delay := min(rule_copy.delay_ms, MAX_MOCK_DELAY_MS)
+		release_at := time.tick_now()._nsec + i64(clamped_delay) * i64(time.Millisecond)
+		sid_c, sid_err := strings.clone(ev.session_id, alloc)
+		rid_c, rid_err := strings.clone(ev.request_id, alloc)
+		if sid_err == .None && rid_err == .None {
+			entry := Delayed_Mock_Entry{
+				client        = client,
+				session_id    = sid_c,
+				request_id    = rid_c,
+				rule          = rule_copy,
+				release_at_ns = release_at,
 			}
-			th := thread.create(delayed_mock_thread_proc)
-			if th != nil {
-				th.data = task
-				sync.mutex_lock(&st.mu)
-				// Reap any already-completed delay threads to keep slice bounded.
-				i := 0
-				for i < len(st.delay_threads) {
-					if thread.is_done(st.delay_threads[i]) {
-						thread.join(st.delay_threads[i])
-						thread.destroy(st.delay_threads[i])
-						ordered_remove(&st.delay_threads, i)
-					} else {
-						i += 1
+			enqueued := false
+			sync.mutex_lock(&st.mu)
+			if !sync.atomic_load_explicit(&st.stopping, .Acquire) {
+				if st.timer_thread == nil {
+					if th := thread.create(delayed_mock_timer_thread_proc); th != nil {
+						th.data = st
+						st.timer_thread = th
+						thread.start(th)
 					}
 				}
-				_, _ = append(&st.delay_threads, th)
-				sync.mutex_unlock(&st.mu)
-				thread.start(th)
+				if st.timer_thread != nil {
+					enqueued = enqueue_delayed_mock(&st.delayed_queue, entry)
+				}
+			}
+			sync.mutex_unlock(&st.mu)
+			if enqueued {
 				return
 			}
 			delete(sid_c, alloc)
 			delete(rid_c, alloc)
-			free(task, alloc)
+		} else {
+			delete(sid_c, alloc)
+			delete(rid_c, alloc)
 		}
 	}
 
@@ -484,7 +527,7 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 			free(st, s.allocator)
 			return .Alloc_Failed
 		}
-		dthreads, derr := make([dynamic]^thread.Thread, 0, 4, s.allocator)
+		dqueue, derr := make([dynamic]Delayed_Mock_Entry, 0, 8, s.allocator)
 		if derr != .None {
 			delete(rules)
 			free(st, s.allocator)
@@ -492,7 +535,7 @@ mock_add :: proc(s: ^Session, rule: Mock_Rule) -> Driver_Error {
 		}
 		sid_c, _ := strings.clone(s.session_id, s.allocator)
 		st.rules = rules
-		st.delay_threads = dthreads
+		st.delayed_queue = dqueue
 		st.session_id = sid_c
 		st.session = s
 		st.allocator = s.allocator
@@ -627,15 +670,22 @@ mock_state_destroy :: proc(s: ^Session) {
 	}
 	cdp.set_fetch_handler(s.cdp, nil, nil, sid)
 
-	// Join all delayed-mock worker threads before freeing st.
-	for th in st.delay_threads {
-		thread.join(th)
-		thread.destroy(th)
+	// Stop and join the single lazy timer thread before draining/freeing the delayed queue.
+	sync.mutex_lock(&st.mu)
+	timer_th := st.timer_thread
+	st.timer_thread = nil
+	sync.mutex_unlock(&st.mu)
+	if timer_th != nil {
+		thread.join(timer_th)
+		thread.destroy(timer_th)
 	}
-	delete(st.delay_threads)
 
 	s.mock_state = nil
 	a := st.allocator
+	for &item in st.delayed_queue {
+		delayed_mock_entry_destroy(&item, a)
+	}
+	delete(st.delayed_queue)
 	delete(st.rules)
 	delete(st.session_id, a)
 	free(st, a)

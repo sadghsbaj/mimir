@@ -300,6 +300,9 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 
 	if opts.new_process_group {
 		_ = linux.setpgid(pid, pid)
+		if i32(pid) > 1 {
+			_ = register_active_pgid(i32(pid))
+		}
 	}
 
 	// Read from exec_pipe[0]: EOF (0 bytes) means execve succeeded; 4 bytes means child failed.
@@ -325,6 +328,9 @@ spawn_process :: proc(opts: Spawn_Options, allocator: mem.Allocator) -> (Child_P
 			if werr != .EINTR {
 				break
 			}
+		}
+		if opts.new_process_group && i32(pid) > 1 {
+			unregister_active_pgid(i32(pid))
 		}
 		if stderr_pipe[0] >= 0 {
 			_ = linux.close(stderr_pipe[0])
@@ -440,6 +446,7 @@ try_wait :: proc(child: ^Child_Process) -> bool {
 		}
 		if werr == .ECHILD {
 			child.alive = false
+			unregister_active_pgid(child.pgid)
 			return true
 		}
 		if werr != .NONE || wpid == 0 {
@@ -454,6 +461,85 @@ try_wait :: proc(child: ^Child_Process) -> bool {
 			child.signal = i32(status & 0x7f)
 			child.exit_code = 128 + child.signal
 		}
+		unregister_active_pgid(child.pgid)
+		return true
+	}
+}
+
+// Non-reaping leader exit check via waitid(WEXITED | WNOHANG | WNOWAIT).
+// Leaves `child.pid` reserved in the kernel process table so `-pgid` can be safely
+// signaled with SIGTERM/SIGKILL without any PID-recycling race before final `reap_child`.
+try_wait_nowait :: proc(child: ^Child_Process) -> bool {
+	if child == nil || !child.alive || child.pid <= 0 {
+		return true
+	}
+	for {
+		sig_info: linux.Sig_Info
+		wi_err := linux.waitid(.PID, linux.Id(child.pid), &sig_info, {.WEXITED, .WNOHANG, .WNOWAIT}, nil)
+		if wi_err == .EINTR {
+			continue
+		}
+		if wi_err == .ECHILD {
+			child.alive = false
+			unregister_active_pgid(child.pgid)
+			return true
+		}
+		if wi_err != .NONE {
+			return false
+		}
+		return sig_info.signo == .SIGCHLD
+	}
+}
+
+// Poll `try_wait_nowait` up to `timeout_ms` without reaping the child leader.
+wait_timeout_nowait :: proc(child: ^Child_Process, timeout_ms: int) -> bool {
+	if try_wait_nowait(child) {
+		return true
+	}
+	if timeout_ms <= 0 {
+		return false
+	}
+	deadline := time.Tick{
+		_nsec = time.tick_now()._nsec + i64(timeout_ms) * i64(time.Millisecond),
+	}
+	for {
+		if try_wait_nowait(child) {
+			return true
+		}
+		if time.tick_now()._nsec >= deadline._nsec {
+			return false
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+}
+
+// Synchronously reap `child.pid` (blocking wait4 with EINTR retry) and unregister its PGID.
+// MUST be called LAST after all `-pgid` signaling has finished.
+reap_child :: proc(child: ^Child_Process) -> bool {
+	if child == nil || !child.alive || child.pid <= 0 {
+		if child != nil {
+			unregister_active_pgid(child.pgid)
+		}
+		return true
+	}
+	status: u32
+	for {
+		wpid, werr := linux.wait4(linux.Pid(child.pid), &status, {}, nil)
+		if werr == .EINTR {
+			continue
+		}
+		child.alive = false
+		if werr == .NONE && wpid == linux.Pid(child.pid) {
+			if linux.WIFEXITED(status) {
+				child.exit_code = i32(linux.WEXITSTATUS(status))
+				child.signaled = false
+			} else if linux.WIFSIGNALED(status) {
+				child.signaled = true
+				child.signal = i32(status & 0x7f)
+				child.exit_code = 128 + child.signal
+			}
+		}
+		unregister_active_pgid(child.pgid)
 		return true
 	}
 }

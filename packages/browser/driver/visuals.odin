@@ -45,14 +45,39 @@ Screencast_Frame_Meta :: struct {
 	timestamp: f64,
 }
 
+// Hard bounds on screencast frames & disk bytes to prevent unbounded disk/RAM growth.
+MAX_SCREENCAST_FRAMES :: 3600
+MAX_SCREENCAST_TOTAL_BYTES :: 256 * 1024 * 1024
+
 Screencast_State :: struct {
-	mu:         sync.Mutex,
-	frames_dir: string,
-	session_id: string,
-	frames:     [dynamic]Screencast_Frame_Meta,
-	next_seq:   int,
-	active:     bool,
-	allocator:  mem.Allocator,
+	mu:          sync.Mutex,
+	frames_dir:  string,
+	session_id:  string,
+	frames:      [dynamic]Screencast_Frame_Meta,
+	next_seq:    int,
+	total_bytes: i64,
+	cap_reached: bool,
+	active:      bool,
+	allocator:   mem.Allocator,
+}
+
+// Pure cap predicate for screencast frames & total bytes (unit-testable without Chrome).
+@(require_results)
+screencast_should_accept_frame :: proc "contextless" (
+	recorded_frames: int,
+	total_bytes: i64,
+	next_frame_bytes: int,
+) -> bool {
+	if next_frame_bytes <= 0 {
+		return false
+	}
+	if recorded_frames < 0 || recorded_frames >= MAX_SCREENCAST_FRAMES {
+		return false
+	}
+	if total_bytes < 0 || i64(next_frame_bytes) > i64(MAX_SCREENCAST_TOTAL_BYTES) - total_bytes {
+		return false
+	}
+	return true
 }
 
 Recording_Result :: struct {
@@ -251,7 +276,12 @@ screencast_frame_callback :: proc(
 	alloc := st.allocator
 
 	sync.mutex_lock(&st.mu)
-	if !st.active || ev.session_id != st.session_id {
+	if !st.active || st.cap_reached || ev.session_id != st.session_id {
+		sync.mutex_unlock(&st.mu)
+		return
+	}
+	if len(st.frames) >= MAX_SCREENCAST_FRAMES || st.next_seq >= MAX_SCREENCAST_FRAMES || st.total_bytes >= i64(MAX_SCREENCAST_TOTAL_BYTES) {
+		st.cap_reached = true
 		sync.mutex_unlock(&st.mu)
 		return
 	}
@@ -277,16 +307,34 @@ screencast_frame_callback :: proc(
 		delete(fname, alloc)
 		return
 	}
+	jpg_len := len(raw_jpg)
+
+	// Enforce frame-count & aggregate-byte caps BEFORE writing to disk.
+	sync.mutex_lock(&st.mu)
+	if !st.active || st.cap_reached || !screencast_should_accept_frame(len(st.frames), st.total_bytes, jpg_len) {
+		st.cap_reached = true
+		sync.mutex_unlock(&st.mu)
+		delete(raw_jpg, alloc)
+		delete(fname, alloc)
+		return
+	}
+	st.total_bytes += i64(jpg_len)
+	sync.mutex_unlock(&st.mu)
+
 	werr := os.write_entire_file(fpath, raw_jpg)
 	delete(raw_jpg, alloc)
 	if werr != nil {
+		sync.mutex_lock(&st.mu)
+		st.total_bytes -= i64(jpg_len)
+		sync.mutex_unlock(&st.mu)
 		delete(fname, alloc)
 		return
 	}
 
 	// Only record frame in `st.frames` AFTER write succeeded!
 	sync.mutex_lock(&st.mu)
-	if !st.active {
+	if !st.active || len(st.frames) >= MAX_SCREENCAST_FRAMES {
+		st.cap_reached = true
 		sync.mutex_unlock(&st.mu)
 		delete(fname, alloc)
 		return

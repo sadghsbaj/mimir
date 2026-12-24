@@ -747,16 +747,27 @@ atomic_write_file :: proc(dest_path: string, data: []u8, allocator: mem.Allocato
 	return .Exist
 }
 
+// Hard disk & memory caps for persisted fuzz corpus seeds.
+MAX_CORPUS_DISK_FILES :: 1024
+MAX_CORPUS_LOAD_TOTAL_BYTES :: 64 * 1024 * 1024
+
 // Persist a newly discovered corpus wire payload to `<cache_dir>/corpus/<target-key>/<hash>.bin`.
+// Stops writing once the target corpus directory reaches `MAX_CORPUS_DISK_FILES` `.bin` files.
 persist_corpus_seed :: proc(cache_dir: string, target_key: string, wire: []u8, allocator: mem.Allocator) {
-	if len(cache_dir) == 0 || len(target_key) == 0 || len(wire) == 0 {
+	if len(cache_dir) == 0 || len(target_key) == 0 || len(wire) == 0 || len(wire) > MAX_WIRE_BYTES {
 		return
 	}
 	h := xxhash.XXH3_64(wire)
 	fname := fmt.aprintf("%016x.bin", h, allocator = allocator)
 	defer delete(fname, allocator)
 
-	path, err := os.join_path({cache_dir, "corpus", target_key, fname}, allocator)
+	dir, derr := os.join_path({cache_dir, "corpus", target_key}, allocator)
+	if derr != .None {
+		return
+	}
+	defer delete(dir, allocator)
+
+	path, err := os.join_path({dir, fname}, allocator)
 	if err != .None {
 		return
 	}
@@ -765,10 +776,25 @@ persist_corpus_seed :: proc(cache_dir: string, target_key: string, wire: []u8, a
 	if os.exists(path) {
 		return
 	}
+	if os.is_directory(dir) {
+		if infos, rerr := os.read_all_directory_by_path(dir, allocator); rerr == nil {
+			bin_count := 0
+			for fi in infos {
+				if fi.type == .Regular && strings.has_suffix(fi.name, ".bin") {
+					bin_count += 1
+				}
+			}
+			os.file_info_slice_delete(infos, allocator)
+			if bin_count >= MAX_CORPUS_DISK_FILES {
+				return
+			}
+		}
+	}
 	_ = atomic_write_file(path, wire, allocator)
 }
 
 // Load persisted raw wire seeds from `<cache_dir>/corpus/<target-key>/*.bin`.
+// Enforces both `MAX_CORPUS_DISK_FILES` and `MAX_CORPUS_LOAD_TOTAL_BYTES` caps to bound RAM usage.
 @(require_results)
 load_persisted_corpus :: proc(
 	cache_dir: string,
@@ -796,21 +822,36 @@ load_persisted_corpus :: proc(
 	}
 	defer os.file_info_slice_delete(infos, allocator)
 
+	loaded_bytes := i64(0)
 	for fi in infos {
+		if len(out) >= MAX_CORPUS_DISK_FILES {
+			break
+		}
 		if fi.type != .Regular || !strings.has_suffix(fi.name, ".bin") {
 			continue
 		}
 		if fi.size <= 0 || fi.size > MAX_WIRE_BYTES {
 			continue
 		}
+		if loaded_bytes + fi.size > i64(MAX_CORPUS_LOAD_TOTAL_BYTES) {
+			break
+		}
 		raw, ferr := os.read_entire_file(fi.fullpath, allocator)
 		if ferr != nil {
+			continue
+		}
+		if len(raw) == 0 || len(raw) > MAX_WIRE_BYTES || loaded_bytes + i64(len(raw)) > i64(MAX_CORPUS_LOAD_TOTAL_BYTES) {
+			delete(raw, allocator)
+			if loaded_bytes + i64(len(raw)) > i64(MAX_CORPUS_LOAD_TOTAL_BYTES) {
+				break
+			}
 			continue
 		}
 		if _, aerr := append(&out, raw); aerr != .None {
 			delete(raw, allocator)
 			break
 		}
+		loaded_bytes += i64(len(raw))
 	}
 	return out
 }

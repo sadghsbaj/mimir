@@ -969,9 +969,10 @@ _resolve_symlink_target :: proc(
 }
 
 // Atomically write `content` to `dst_path` using a sibling temporary file + os.rename.
-// Resolves symlinks first so symlinked mimir.toml files keep their symlink and update the target.
-// Preserves existing file permissions and cleans up temp files on any failure (including OOM).
-@(private = "file", require_results)
+// Resolves symlinks first so symlinked files keep their symlink and update the target.
+// Preserves existing file permissions, cleans up temp files on any failure, and NEVER falls
+// back to a non-atomic truncating write (so ENOSPC/temp-creation failures never corrupt target).
+@(private = "package", require_results)
 _atomic_write_file :: proc(
 	dst_path: string,
 	content: string,
@@ -989,6 +990,12 @@ _atomic_write_file :: proc(
 	if fi, st_err := os.stat(real_dst, allocator); st_err == nil {
 		perm = fi.mode
 		os.file_info_delete(fi, allocator)
+		// Respect existing file's write permissions: POSIX rename() would otherwise overwrite 0444 files.
+		chk_f, chk_err := os.open(real_dst, {.Write})
+		if chk_err != nil {
+			return chk_err
+		}
+		_ = os.close(chk_f)
 	}
 
 	parent := os.dir(real_dst)
@@ -996,17 +1003,16 @@ _atomic_write_file :: proc(
 		parent = "."
 	}
 
-	tmp_file, create_err := os.create_temp_file(parent, ".mimir-toml-sync-*.tmp")
+	tmp_file, create_err := os.create_temp_file(parent, ".mimir-atomic-*.tmp")
 	if create_err != nil {
-		// Fallback to direct write if sibling temp creation is disallowed.
-		return os.write_entire_file(real_dst, content, perm)
+		return create_err
 	}
 
 	tmp_path, clone_err := strings.clone(os.name(tmp_file), allocator)
 	if clone_err != .None {
 		_ = os.remove(os.name(tmp_file))
 		_ = os.close(tmp_file)
-		return os.write_entire_file(real_dst, content, perm)
+		return clone_err
 	}
 	defer delete(tmp_path, allocator)
 

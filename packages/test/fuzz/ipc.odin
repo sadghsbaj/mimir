@@ -11,6 +11,7 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:time"
+import bproc "mimir_browser:proc"
 
 // Binary IPC frame magic and header size ("MMFZ" + u8 type + 3B pad + u32 LE payload_len).
 IPC_MAGIC_0 :: u8('M')
@@ -444,6 +445,9 @@ worker_spawn :: proc(
 
 	// Parent process: close child ends and configure non-blocking I/O.
 	_ = posix.setpgid(pid, pid)
+	if i32(pid) > 1 {
+		_ = bproc.register_active_pgid(i32(pid))
+	}
 	_ = posix.close(cmd_pipe[0])
 	_ = posix.close(rep_pipe[1])
 	_ = posix.close(out_pipe[1])
@@ -476,6 +480,7 @@ worker_kill_and_reap :: proc(w: ^Worker_Process) {
 	_close_fd(&w.err_read)
 
 	if w.pid > 0 {
+		pgid := w.pid
 		// NEVER call kill(-1, SIGKILL)! Only signal process group when pid > 1.
 		if w.pid > 1 {
 			_ = posix.kill(-w.pid, .SIGKILL)
@@ -491,6 +496,9 @@ worker_kill_and_reap :: proc(w: ^Worker_Process) {
 				break
 			}
 		}
+		if i32(pgid) > 1 {
+			bproc.unregister_active_pgid(i32(pgid))
+		}
 		w.pid = -1
 	}
 	delete(w.stdout_tail)
@@ -502,31 +510,34 @@ worker_kill_and_reap :: proc(w: ^Worker_Process) {
 }
 
 // Gracefully shut down the worker (sending MSG_SHUTDOWN, draining stdout/stderr while waiting,
-// killing any surviving grandchildren in the PGID, and freeing all buffers). Safe on zero-value or double-destroy.
+// sweeping any surviving grandchildren in the PGID BEFORE reaping the leader via waitid(NOWAIT)
+// to prevent any PID-recycling kill race, and freeing all buffers). Safe on zero-value or double-destroy.
 worker_destroy :: proc(w: ^Worker_Process) {
 	if w == nil || !w.initialized {
 		return
 	}
 	pgid := w.pid
-	if w.alive && w.cmd_write >= 0 {
+	if w.alive && w.cmd_write >= 0 && w.pid > 0 {
 		_ = worker_send_frame(w, .Shutdown, nil, 150)
 		_close_fd(&w.cmd_write)
 
 		deadline := time.tick_add(time.tick_now(), 150 * time.Millisecond)
-		reaped := false
+		exited := false
+		already_gone := false
 		for w.pid > 0 {
 			_drain_pipe_nonblock(&w.out_read, &w.stdout_tail)
 			_drain_pipe_nonblock(&w.err_read, &w.stderr_tail)
-			status: c.int = 0
-			r := posix.waitpid(w.pid, &status, {.NOHANG})
-			if r > 0 {
-				w.pid = -1
-				reaped = true
+			sig_info: posix.siginfo_t
+			wres := posix.waitid(.P_PID, posix.id_t(w.pid), &sig_info, {.EXITED, .NOHANG, .NOWAIT})
+			if wres < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				already_gone = true
 				break
 			}
-			if r < 0 && posix.errno() != .EINTR {
-				w.pid = -1
-				reaped = true
+			if sig_info.si_signo == .SIGCHLD {
+				exited = true
 				break
 			}
 			if time.tick_diff(time.tick_now(), deadline) <= 0 {
@@ -534,13 +545,29 @@ worker_destroy :: proc(w: ^Worker_Process) {
 			}
 			time.sleep(2 * time.Millisecond)
 		}
-		if !reaped {
-			worker_kill_and_reap(w)
-			return
+
+		// Sweep the worker's process group while leader `w.pid` is STILL unreaped (kernel cannot
+		// recycle `w.pid` -> `pgid`), then synchronously reap `w.pid` LAST!
+		if !already_gone {
+			if pgid > 1 {
+				_ = posix.kill(-pgid, .SIGKILL)
+			}
+			if !exited {
+				_ = posix.kill(w.pid, .SIGKILL)
+			}
+			status: c.int = 0
+			for {
+				r := posix.waitpid(w.pid, &status, {})
+				if r >= 0 {
+					break
+				}
+				if posix.errno() != .EINTR {
+					break
+				}
+			}
 		}
-		// Always sweep the worker's process group to eliminate any surviving grandchildren.
-		if pgid > 1 {
-			_ = posix.kill(-pgid, .SIGKILL)
+		if i32(pgid) > 1 {
+			bproc.unregister_active_pgid(i32(pgid))
 		}
 		_close_fd(&w.rep_read)
 		_close_fd(&w.out_read)

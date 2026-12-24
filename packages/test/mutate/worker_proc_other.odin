@@ -30,9 +30,10 @@ _warm_worker_start_platform :: proc(
 }
 
 @(private = "package", require_results)
-_warm_worker_write_all_platform :: proc(fd_raw: i32, data: string) -> bool {
-	_ = fd_raw
+_warm_worker_write_all_platform :: proc(w: ^Warm_Worker_Proc, data: string, timeout_ms: i64) -> bool {
+	_ = w
 	_ = data
+	_ = timeout_ms
 	return false
 }
 

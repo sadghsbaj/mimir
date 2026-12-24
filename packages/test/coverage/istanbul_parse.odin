@@ -8,6 +8,9 @@ import "core:strings"
 import "mimir:arena"
 import json "../../json"
 
+// Hard per-file cap on Istanbul JSON coverage reports (64 MiB) to prevent unbounded RAM allocation.
+MAX_COVERAGE_FILE_BYTES :: 64 * 1024 * 1024
+
 // Path A: Reads and parses an Istanbul `coverage-final.json` file produced by
 // `@vitest/coverage-v8` or `@vitest/coverage-istanbul`.
 @(require_results)
@@ -21,6 +24,15 @@ parse_istanbul_coverage_file :: proc(
 	err: Coverage_Error,
 ) {
 	if len(path) == 0 || !os.is_file(path) {
+		return {}, .IO_Error
+	}
+	fi, st_err := os.stat(path, alloc)
+	if st_err != nil {
+		return {}, .IO_Error
+	}
+	fsize := fi.size
+	os.file_info_delete(fi, alloc)
+	if fsize > i64(MAX_COVERAGE_FILE_BYTES) {
 		return {}, .IO_Error
 	}
 	data, rerr := os.read_entire_file(path, alloc)

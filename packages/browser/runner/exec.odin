@@ -869,7 +869,8 @@ exec_single_step :: proc(
 		} else if len(st.text) > 0 {
 			derr = driver.wait_for_text(s, st.text, timeout)
 		} else if st.ms > 0 {
-			time.sleep(time.Duration(st.ms) * time.Millisecond)
+			clamped_ms := min(st.ms, MAX_WAIT_MS)
+			time.sleep(time.Duration(clamped_ms) * time.Millisecond)
 		}
 
 	case .Wait_Download:

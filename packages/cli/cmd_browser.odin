@@ -3847,6 +3847,41 @@ _exec_daemon_steps_and_reply :: proc(
 	_ = daemon.ipc_write_line(client_fd, cdp.jw_string(&jw), 10_000)
 }
 
+// Interruptible sleep for daemon `wait` steps: polls `d.wake_r` up to `ms` (capped at MAX_WAIT_MS)
+// so SIGTERM/SIGINT or daemon stop wakes immediately without freezing the daemon.
+// Returns true if full duration elapsed, false if interrupted by stop/signal.
+@(private = "package", require_results)
+_daemon_interruptible_sleep_ms :: proc(d: ^_Browser_Daemon, ms: int) -> bool {
+	if ms <= 0 {
+		return true
+	}
+	clamped := min(ms, runner.MAX_WAIT_MS)
+	deadline := time.tick_add(time.tick_now(), time.Duration(clamped) * time.Millisecond)
+	for {
+		if d != nil && sync.atomic_load_explicit(&d.stop, .Acquire) {
+			return false
+		}
+		rem_ns := time.tick_diff(time.tick_now(), deadline)
+		if rem_ns <= 0 {
+			return true
+		}
+		wait_ms := c.int(min(max(i64(1), i64(rem_ns / time.Millisecond)), i64(250)))
+		if d != nil && d.wake_r >= 0 {
+			pfd := posix.pollfd{fd = d.wake_r, events = {.IN}}
+			rc := posix.poll(&pfd, 1, wait_ms)
+			if rc > 0 {
+				sync.atomic_store_explicit(&d.stop, true, .Release)
+				return false
+			}
+			if rc < 0 && posix.errno() != .EINTR {
+				return false
+			}
+		} else {
+			time.sleep(time.Duration(wait_ms) * time.Millisecond)
+		}
+	}
+}
+
 @(private = "file", require_results)
 _daemon_exec_single_step :: proc(
 	d: ^_Browser_Daemon,
@@ -3950,7 +3985,11 @@ _daemon_exec_single_step :: proc(
 		} else if len(st.text) > 0 {
 			derr = driver.wait_for_text(s, st.text, timeout)
 		} else if st.ms > 0 {
-			time.sleep(time.Duration(st.ms) * time.Millisecond)
+			if !_daemon_interruptible_sleep_ms(d, st.ms) {
+				derr = .Timeout
+				custom_code = "E_BROWSER_INTERRUPTED"
+				custom_err = "wait interrupted by daemon shutdown signal"
+			}
 		}
 	case .Wait_Download:
 		dl, dl_err := driver.wait_download(s, st.filename_contains, i64(st.min_bytes), timeout, allocator)

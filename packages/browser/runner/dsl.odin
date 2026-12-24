@@ -595,11 +595,21 @@ is_valid_drag_button :: proc "contextless" (s: string) -> bool {
 	return false
 }
 
+// Hard upper bound on DSL wait/delay durations (5 minutes) to prevent i64 Duration overflow
+// and uninterruptible daemon freezes.
+MAX_WAIT_MS :: 300_000
+
 // B-P1-10: Validate required fields per step & per expect_kind + enum string values cleanly.
 @(private = "file")
 validate_step :: proc(st: ^Step, allocator: mem.Allocator) -> (string, bool) {
 	if st.timeout_ms < 0 || st.delay_ms < 0 || st.ms < 0 || st.min_bytes < 0 {
 		return fmt.aprintf("E[%s] step[%d] (%s): negative timeout/delay/min_bytes", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, allocator = allocator), false
+	}
+	if st.ms > MAX_WAIT_MS {
+		return fmt.aprintf("E[%s] step[%d] (%s): ms=%d exceeds MAX_WAIT_MS (%d)", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, st.ms, MAX_WAIT_MS, allocator = allocator), false
+	}
+	if st.delay_ms > MAX_WAIT_MS {
+		return fmt.aprintf("E[%s] step[%d] (%s): delay_ms=%d exceeds MAX_WAIT_MS (%d)", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, st.delay_ms, MAX_WAIT_MS, allocator = allocator), false
 	}
 	if !is_valid_wait_until(st.wait_until) {
 		return fmt.aprintf("E[%s] step[%d] (%s): invalid wait_until %q", DIAG_X_DSL_VALIDATION, st.index, st.action_raw, st.wait_until, allocator = allocator), false
@@ -1067,9 +1077,11 @@ parse_step_from_toml :: proc(
 			st.timeout_ms = int(v.int_val)
 		case "delay_ms":
 			if v.kind != .Integer { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].delay_ms: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			if v.int_val > i64(MAX_WAIT_MS) { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].delay_ms: %d exceeds MAX_WAIT_MS (%d)", DIAG_X_DSL_VALIDATION, idx, v.int_val, MAX_WAIT_MS, allocator = allocator), .Validation_Error }
 			st.delay_ms = int(v.int_val)
 		case "ms":
 			if v.kind != .Integer { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].ms: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			if v.int_val > i64(MAX_WAIT_MS) { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].ms: %d exceeds MAX_WAIT_MS (%d)", DIAG_X_DSL_VALIDATION, idx, v.int_val, MAX_WAIT_MS, allocator = allocator), .Validation_Error }
 			st.ms = int(v.int_val)
 		case "status":
 			if v.kind != .Integer { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].status: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
@@ -1585,10 +1597,12 @@ parse_step_from_json :: proc(
 		case "delay_ms":
 			iv, ok := json.value_int(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].delay_ms: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			if iv > i64(MAX_WAIT_MS) { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].delay_ms: %d exceeds MAX_WAIT_MS (%d)", DIAG_X_DSL_VALIDATION, idx, iv, MAX_WAIT_MS, allocator = allocator), .Validation_Error }
 			st.delay_ms = int(iv)
 		case "ms":
 			iv, ok := json.value_int(v)
 			if !ok { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].ms: expected integer", DIAG_X_DSL_TYPE_MISMATCH, idx, allocator = allocator), .Validation_Error }
+			if iv > i64(MAX_WAIT_MS) { step_destroy(&st, allocator); return {}, fmt.aprintf("E[%s] step[%d].ms: %d exceeds MAX_WAIT_MS (%d)", DIAG_X_DSL_VALIDATION, idx, iv, MAX_WAIT_MS, allocator = allocator), .Validation_Error }
 			st.ms = int(iv)
 		case "status":
 			iv, ok := json.value_int(v)

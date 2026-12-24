@@ -17,6 +17,7 @@ import "core:time"
 import "mimir:arena"
 import "mimir:source"
 import cdp "mimir_browser:cdp"
+import bproc "mimir_browser:proc"
 import json "../json"
 
 // =============================================================================
@@ -403,6 +404,9 @@ _worker_spawn :: proc(
 	}
 
 	_ = posix.setpgid(pid, pid)
+	if i32(pid) > 1 {
+		_ = bproc.register_active_pgid(i32(pid))
+	}
 	_ = posix.close(cmd_pipe[0])
 	_ = posix.close(rep_pipe[1])
 	_ = posix.close(out_pipe[1])
@@ -484,6 +488,7 @@ _worker_kill_and_reap :: proc(w: ^_Worker_Proc) {
 	_close_fd(&w.err_read)
 
 	if w.pid > 0 {
+		pgid := w.pid
 		if w.pid > 1 {
 			_ = posix.kill(-w.pid, .SIGKILL)
 		}
@@ -497,6 +502,9 @@ _worker_kill_and_reap :: proc(w: ^_Worker_Proc) {
 			if posix.errno() != .EINTR {
 				break
 			}
+		}
+		if i32(pgid) > 1 {
+			bproc.unregister_active_pgid(i32(pgid))
 		}
 		w.pid = -1
 	}
@@ -712,25 +720,27 @@ _worker_destroy :: proc(w: ^_Worker_Proc) {
 		return
 	}
 	pgid := w.pid
-	if w.alive && w.cmd_write >= 0 {
+	if w.alive && w.cmd_write >= 0 && w.pid > 0 {
 		_ = _worker_send_frame(w, .Shutdown, nil, 150)
 		_close_fd(&w.cmd_write)
 
 		deadline := time.tick_add(time.tick_now(), 150 * time.Millisecond)
-		reaped := false
+		exited := false
+		already_gone := false
 		for w.pid > 0 {
 			_drain_pipe_nonblock(&w.out_read, &w.stdout_tail)
 			_drain_pipe_nonblock(&w.err_read, &w.stderr_tail)
-			status: c.int = 0
-			r := posix.waitpid(w.pid, &status, {.NOHANG})
-			if r > 0 {
-				w.pid = -1
-				reaped = true
+			sig_info: posix.siginfo_t
+			wres := posix.waitid(.P_PID, posix.id_t(w.pid), &sig_info, {.EXITED, .NOHANG, .NOWAIT})
+			if wres < 0 {
+				if posix.errno() == .EINTR {
+					continue
+				}
+				already_gone = true
 				break
 			}
-			if r < 0 && posix.errno() != .EINTR {
-				w.pid = -1
-				reaped = true
+			if sig_info.si_signo == .SIGCHLD {
+				exited = true
 				break
 			}
 			if time.tick_diff(time.tick_now(), deadline) <= 0 {
@@ -738,12 +748,29 @@ _worker_destroy :: proc(w: ^_Worker_Proc) {
 			}
 			time.sleep(2 * time.Millisecond)
 		}
-		if !reaped {
-			_worker_kill_and_reap(w)
-			return
+
+		// Sweep worker PGID while leader `w.pid` is STILL unreaped (zero PID-recycling race),
+		// then synchronously reap `w.pid` LAST!
+		if !already_gone {
+			if pgid > 1 {
+				_ = posix.kill(-pgid, .SIGKILL)
+			}
+			if !exited {
+				_ = posix.kill(w.pid, .SIGKILL)
+			}
+			status: c.int = 0
+			for {
+				r := posix.waitpid(w.pid, &status, {})
+				if r >= 0 {
+					break
+				}
+				if posix.errno() != .EINTR {
+					break
+				}
+			}
 		}
-		if pgid > 1 {
-			_ = posix.kill(-pgid, .SIGKILL)
+		if i32(pgid) > 1 {
+			bproc.unregister_active_pgid(i32(pgid))
 		}
 		_close_fd(&w.rep_read)
 		_close_fd(&w.out_read)

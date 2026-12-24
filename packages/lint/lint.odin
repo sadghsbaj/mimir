@@ -1197,6 +1197,145 @@ _resolve_worker_count :: proc(requested_threads: int, file_count: int) -> int {
 	return min(file_count, max(requested_threads, 1))
 }
 
+// Hard cap on input source file size (32 MiB) for `mimir lint` to prevent unbounded RAM allocation.
+MAX_FMT_LINT_FILE_BYTES :: 32 * 1024 * 1024
+
+@(private = "file")
+_LINT_MAX_SYMLINK_HOPS :: 40
+
+@(private = "file", require_results)
+_lint_resolve_symlink_target :: proc(
+	path: string,
+	allocator: mem.Allocator,
+) -> (resolved: string, owned: bool, err: os.Error) {
+	cur := path
+	cur_owned := false
+	for _ in 0 ..< _LINT_MAX_SYMLINK_HOPS {
+		fi, st_err := os.stat_do_not_follow_links(cur, allocator)
+		if st_err != nil {
+			if st_err == .Not_Exist {
+				return cur, cur_owned, nil
+			}
+			if cur_owned {
+				delete(cur, allocator)
+			}
+			return "", false, st_err
+		}
+		is_link := fi.type == .Symlink
+		os.file_info_delete(fi, allocator)
+		if !is_link {
+			return cur, cur_owned, nil
+		}
+		target, rl_err := os.read_link(cur, allocator)
+		if rl_err != nil {
+			if cur_owned {
+				delete(cur, allocator)
+			}
+			return "", false, rl_err
+		}
+		next := target
+		if !os.is_absolute_path(target) {
+			parent := os.dir(cur)
+			if len(parent) > 0 {
+				joined, j_err := os.join_path({parent, target}, allocator)
+				delete(target, allocator)
+				if j_err != .None {
+					if cur_owned {
+						delete(cur, allocator)
+					}
+					return "", false, .Unknown
+				}
+				next = joined
+			}
+		}
+		if cur_owned {
+			delete(cur, allocator)
+		}
+		cur = next
+		cur_owned = true
+	}
+	if cur_owned {
+		delete(cur, allocator)
+	}
+	return "", false, .Unknown
+}
+
+@(private = "file", require_results)
+_lint_write_all :: proc(f: ^os.File, data: []u8) -> bool {
+	off := 0
+	for off < len(data) {
+		n, werr := os.write(f, data[off:])
+		if werr != nil || n <= 0 {
+			return false
+		}
+		off += n
+	}
+	return true
+}
+
+// Atomically write `content` to `dst_path` via sibling temp file + permission preservation + rename.
+// Cleans up the temporary file on any error and NEVER truncates `dst_path` in place.
+@(private = "package", require_results)
+_lint_atomic_write_file :: proc(
+	dst_path: string,
+	content: string,
+	allocator: mem.Allocator,
+) -> os.Error {
+	real_dst, dst_owned, link_err := _lint_resolve_symlink_target(dst_path, allocator)
+	if link_err != nil {
+		return link_err
+	}
+	defer if dst_owned {
+		delete(real_dst, allocator)
+	}
+
+	perm := os.Permissions_Read_All + {.Write_User}
+	if fi, st_err := os.stat(real_dst, allocator); st_err == nil {
+		perm = fi.mode
+		os.file_info_delete(fi, allocator)
+		// Respect existing file's write permissions: POSIX rename() would otherwise overwrite 0444 files.
+		chk_f, chk_err := os.open(real_dst, {.Write})
+		if chk_err != nil {
+			return chk_err
+		}
+		_ = os.close(chk_f)
+	}
+
+	parent := os.dir(real_dst)
+	if len(parent) == 0 {
+		parent = "."
+	}
+
+	tmp_file, create_err := os.create_temp_file(parent, ".mimir-lint-fix-*.tmp")
+	if create_err != nil {
+		return create_err
+	}
+
+	tmp_path, clone_err := strings.clone(os.name(tmp_file), allocator)
+	if clone_err != .None {
+		_ = os.remove(os.name(tmp_file))
+		_ = os.close(tmp_file)
+		return clone_err
+	}
+	defer delete(tmp_path, allocator)
+
+	write_ok := _lint_write_all(tmp_file, transmute([]u8)content)
+	if write_ok {
+		_ = os.fchange_mode(tmp_file, perm)
+	}
+	close_err := os.close(tmp_file)
+	if !write_ok || close_err != nil {
+		_ = os.remove(tmp_path)
+		return close_err if close_err != nil else .Unknown
+	}
+
+	if ren_err := os.rename(tmp_path, real_dst); ren_err != nil {
+		_ = os.remove(tmp_path)
+		return ren_err
+	}
+	return nil
+}
+
 @(private = "file")
 _lint_worker_entry :: proc(data: rawptr) {
 	w := (^_Lint_Worker)(data)
@@ -1233,6 +1372,17 @@ _lint_worker_entry :: proc(data: rawptr) {
 
 		target := &shared.targets[idx]
 		slot := &shared.results[idx]
+
+		file_too_large := false
+		if fi, st_err := os.stat(target.abs_path, alloc); st_err == nil {
+			file_too_large = fi.size > i64(MAX_FMT_LINT_FILE_BYTES)
+			os.file_info_delete(fi, alloc)
+		}
+		if file_too_large {
+			slot.has_io_error = true
+			slot.read_err, _ = strings.clone("file exceeds maximum supported size (32 MiB)", alloc)
+			continue
+		}
 
 		raw_bytes, r_err := os.read_entire_file(target.abs_path, alloc)
 		if r_err != nil {
@@ -1271,7 +1421,7 @@ _lint_worker_entry :: proc(data: rawptr) {
 			)
 			if fix_res.changed {
 				if shared.write_fixes {
-					if w_err := os.write_entire_file(target.abs_path, fix_res.output); w_err != nil {
+					if w_err := _lint_atomic_write_file(target.abs_path, fix_res.output, alloc); w_err != nil {
 						if len(fix_res.output) > 0 {
 							delete(fix_res.output, alloc)
 						}
@@ -1647,7 +1797,7 @@ _run_type_aware_pass :: proc(
 			if !st.dirty || files[tidx].has_io_error {
 				continue
 			}
-			if w_err := os.write_entire_file(opts.targets[tidx].abs_path, files[tidx].source_text); w_err != nil {
+			if w_err := _lint_atomic_write_file(opts.targets[tidx].abs_path, files[tidx].source_text, alloc); w_err != nil {
 				files[tidx].has_io_error = true
 				files[tidx].write_err, _ = strings.clone(os.error_string(w_err), alloc)
 			}

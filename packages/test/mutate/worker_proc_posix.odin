@@ -8,6 +8,7 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:time"
+import bproc "mimir_browser:proc"
 import test_core "mimir_test:core"
 
 @(private = "file")
@@ -334,6 +335,18 @@ _warm_worker_start_platform :: proc(
 	_ = posix.close(out_pipe[1])
 	_ = posix.close(err_pipe[1])
 	_ = posix.setpgid(pid, pid)
+	if i32(pid) > 1 {
+		_ = bproc.register_active_pgid(i32(pid))
+	}
+
+	// Set non-blocking mode on parent pipe ends so writes can multiplex poll(POLLOUT|POLLIN)
+	// without deadlocking when worker fills stdout before reading stdin.
+	if fl := posix.fcntl(in_pipe[1], .GETFL); fl >= 0 {
+		_ = posix.fcntl(in_pipe[1], .SETFL, fl | c.int(posix.O_NONBLOCK))
+	}
+	if fl := posix.fcntl(out_pipe[0], .GETFL); fl >= 0 {
+		_ = posix.fcntl(out_pipe[0], .SETFL, fl | c.int(posix.O_NONBLOCK))
+	}
 
 	err_buf: [4]u8
 	err_read := 0
@@ -363,6 +376,9 @@ _warm_worker_start_platform :: proc(
 			}
 			break
 		}
+		if i32(pid) > 1 {
+			bproc.unregister_active_pgid(i32(pid))
+		}
 		return {}, false
 	}
 
@@ -381,6 +397,9 @@ _warm_worker_start_platform :: proc(
 			}
 			break
 		}
+		if i32(pid) > 1 {
+			bproc.unregister_active_pgid(i32(pid))
+		}
 		return {}, false
 	}
 
@@ -397,27 +416,118 @@ _warm_worker_start_platform :: proc(
 	}, true
 }
 
+@(private = "file")
+_drain_stdout_nonblock :: proc(w: ^Warm_Worker_Proc) -> (eof: bool, ok: bool) {
+	if !w.stdout_open || w.stdout_fd < 0 {
+		return true, true
+	}
+	tmp: [4096]u8 = ---
+	for _ in 0 ..< 16 {
+		n := posix.read(posix.FD(w.stdout_fd), &tmp[0], uint(len(tmp)))
+		if n < 0 {
+			e := posix.errno()
+			if e == .EINTR {
+				continue
+			}
+			if e == .EAGAIN || e == .EWOULDBLOCK {
+				return false, true
+			}
+			return false, false
+		}
+		if n == 0 {
+			return true, true
+		}
+		if len(w.read_buf) + int(n) <= WARM_READ_BUF_MAX_BYTES * 2 {
+			if _, aerr := append(&w.read_buf, ..tmp[:int(n)]); aerr != .None {
+				return false, false
+			}
+		}
+		_trim_non_proto_lines_bounded(&w.read_buf)
+	}
+	return false, true
+}
+
 @(private = "package", require_results)
-_warm_worker_write_all_platform :: proc(fd_raw: i32, data: string) -> bool {
-	if fd_raw < 0 {
+_warm_worker_write_all_platform :: proc(w: ^Warm_Worker_Proc, data: string, timeout_ms: i64) -> bool {
+	if w == nil || !w.stdin_open || w.stdin_fd < 0 {
 		return false
 	}
-	fd := posix.FD(fd_raw)
+	fd := posix.FD(w.stdin_fd)
 	bytes := transmute([]u8)data
 	off := 0
+	start_tick := time.tick_now()
+	has_timeout := timeout_ms > 0
+	timeout_dur := time.Duration(timeout_ms) * time.Millisecond
+	stdout_eof := !w.stdout_open || w.stdout_fd < 0
+
 	for off < len(bytes) {
 		remaining := len(bytes) - off
 		n := posix.write(fd, &bytes[off], uint(remaining))
-		if n < 0 {
+		if n > 0 {
+			off += int(n)
+			continue
+		}
+		if n == 0 {
+			return false
+		}
+		e := posix.errno()
+		if e == .EINTR {
+			continue
+		}
+		if e != .EAGAIN && e != .EWOULDBLOCK {
+			return false
+		}
+
+		poll_ms: c.int = 50
+		if has_timeout {
+			elapsed := time.tick_since(start_tick)
+			if elapsed >= timeout_dur {
+				return false
+			}
+			rem := i64(time.duration_milliseconds(timeout_dur - elapsed))
+			if rem <= 0 {
+				return false
+			}
+			poll_ms = c.int(min(rem, 50))
+		}
+
+		pfds: [2]posix.pollfd
+		nfds := posix.nfds_t(1)
+		pfds[0] = posix.pollfd{
+			fd     = fd,
+			events = {.OUT},
+		}
+		if !stdout_eof && w.stdout_open && w.stdout_fd >= 0 {
+			pfds[1] = posix.pollfd{
+				fd     = posix.FD(w.stdout_fd),
+				events = {.IN},
+			}
+			nfds = 2
+		}
+
+		ready := posix.poll(&pfds[0], nfds, poll_ms)
+		if ready < 0 {
 			if posix.errno() == .EINTR {
 				continue
 			}
 			return false
 		}
-		if n == 0 {
+		if ready == 0 {
+			continue
+		}
+		if .ERR in pfds[0].revents || .HUP in pfds[0].revents || .NVAL in pfds[0].revents {
 			return false
 		}
-		off += int(n)
+		if nfds == 2 && pfds[1].revents != {} {
+			if .NVAL in pfds[1].revents {
+				stdout_eof = true
+			} else if .IN in pfds[1].revents || .HUP in pfds[1].revents || .ERR in pfds[1].revents {
+				eof, ok := _drain_stdout_nonblock(w)
+				if !ok || eof {
+					stdout_eof = true
+				}
+			}
+		}
 	}
 	return true
 }
@@ -480,7 +590,8 @@ _warm_worker_read_proto_platform :: proc(
 		if .IN in pfd.revents || .HUP in pfd.revents || .ERR in pfd.revents {
 			n := posix.read(posix.FD(w.stdout_fd), &tmp[0], uint(len(tmp)))
 			if n < 0 {
-				if posix.errno() == .EINTR {
+				e := posix.errno()
+				if e == .EINTR || e == .EAGAIN || e == .EWOULDBLOCK {
 					continue
 				}
 				return "", .Error
@@ -582,6 +693,7 @@ _warm_worker_kill_platform :: proc(w: ^Warm_Worker_Proc, grace_ms: i64) {
 	}
 	if has_pgid {
 		_reap_pgid_children(w.pgid)
+		bproc.unregister_active_pgid(i32(w.pgid))
 	}
 	w.alive = false
 	w.pid = 0
@@ -642,6 +754,7 @@ _warm_worker_close_platform :: proc(w: ^Warm_Worker_Proc) {
 			}
 			if w.pgid > 1 {
 				_reap_pgid_children(w.pgid)
+				bproc.unregister_active_pgid(i32(w.pgid))
 			}
 			_close_worker_pipes(w)
 			w.alive = false

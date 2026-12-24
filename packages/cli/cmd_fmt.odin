@@ -560,6 +560,50 @@ _run_fmt_with_config :: proc(
 // Stdin Mode
 // =============================================================================
 
+// Hard cap on input file / stdin size (32 MiB) for `mimir fmt` to prevent unbounded RAM allocation.
+MAX_FMT_LINT_FILE_BYTES :: 32 * 1024 * 1024
+
+// Bounded chunked read from an OS file handle (e.g. os.stdin) capped at `max_bytes`.
+@(private = "package", require_results)
+_read_bounded_handle :: proc(
+	f: ^os.File,
+	max_bytes: int,
+	allocator: mem.Allocator,
+) -> (data: []u8, too_large: bool, err: os.Error) {
+	if f == nil || max_bytes <= 0 {
+		return nil, false, .Invalid_File
+	}
+	buf, berr := make([dynamic]u8, 0, min(64 * 1024, max_bytes), allocator)
+	if berr != .None {
+		return nil, false, berr
+	}
+	chunk: [64 * 1024]u8 = ---
+	for {
+		n, rerr := os.read(f, chunk[:])
+		if n > 0 {
+			if len(buf) + n > max_bytes {
+				delete(buf)
+				return nil, true, nil
+			}
+			if _, aerr := append(&buf, ..chunk[:n]); aerr != .None {
+				delete(buf)
+				return nil, false, aerr
+			}
+		}
+		if rerr != nil {
+			if rerr == .EOF {
+				break
+			}
+			delete(buf)
+			return nil, false, rerr
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return buf[:], false, nil
+}
+
 @(private = "file", require_results)
 _run_fmt_stdin :: proc(
 	stdin_filename: string,
@@ -583,9 +627,17 @@ _run_fmt_stdin :: proc(
 	stdin_buf: []u8
 	stdin_owned := false
 	if io_ctx.has_stdin_data {
+		if len(io_ctx.stdin_data) > MAX_FMT_LINT_FILE_BYTES {
+			_write_err_line(io_ctx.stderr, "error: stdin exceeds maximum supported file size (32 MiB)")
+			return .IO_Error
+		}
 		src = io_ctx.stdin_data
 	} else {
-		raw, read_err := os.read_entire_file(os.stdin, allocator)
+		raw, too_large, read_err := _read_bounded_handle(os.stdin, MAX_FMT_LINT_FILE_BYTES, allocator)
+		if too_large {
+			_write_err_line(io_ctx.stderr, "error: stdin exceeds maximum supported file size (32 MiB)")
+			return .IO_Error
+		}
 		if read_err != nil {
 			_write_err_line(io_ctx.stderr, "error: failed to read stdin: ", os.error_string(read_err))
 			return .IO_Error
@@ -960,6 +1012,21 @@ _fmt_worker_entry :: proc(data: rawptr) {
 		target := shared.targets[idx]
 		slot := &shared.results[idx]
 
+		file_too_large := false
+		if fi, st_err := os.stat(target.abs_path, scratch_alloc); st_err == nil {
+			file_too_large = fi.size > i64(MAX_FMT_LINT_FILE_BYTES)
+			os.file_info_delete(fi, scratch_alloc)
+		}
+		if file_too_large {
+			slot.status = .Read_Error
+			if _worker_ensure_persist(w) {
+				if msg, err := arena.alloc_string(&w.persist_arena, "file exceeds maximum supported size (32 MiB)"); err == nil {
+					slot.err_msg = msg
+				}
+			}
+			continue
+		}
+
 		raw_bytes, r_err := os.read_entire_file(target.abs_path, scratch_alloc)
 		if r_err != nil {
 			slot.status = .Read_Error
@@ -1036,7 +1103,7 @@ _fmt_worker_entry :: proc(data: rawptr) {
 
 		switch shared.mode {
 		case .Write:
-			if w_err := os.write_entire_file(target.abs_path, res.output); w_err != nil {
+			if w_err := _atomic_write_file(target.abs_path, res.output, scratch_alloc); w_err != nil {
 				slot.status = .Write_Error
 				if _worker_ensure_persist(w) {
 					if msg, err := arena.alloc_string(&w.persist_arena, os.error_string(w_err)); err == nil {
@@ -2196,7 +2263,7 @@ _cmd_fmt_order_sync :: proc(
 					return .IO_Error
 				}
 			} else {
-				if w_err := os.write_entire_file(it.abs_path, stamped); w_err != nil {
+				if w_err := _atomic_write_file(it.abs_path, stamped, allocator); w_err != nil {
 					_write_err_line(io_ctx.stderr, "error: failed to write '", it.rel_path, "': ", os.error_string(w_err))
 					return .IO_Error
 				}
@@ -2263,7 +2330,7 @@ _reset_single_order_template :: proc(
 		}
 	}
 
-	if w_err := os.write_entire_file(abs_path, stamped); w_err != nil {
+	if w_err := _atomic_write_file(abs_path, stamped, allocator); w_err != nil {
 		_write_err_line(io_ctx.stderr, "error: failed to write '", rel_path, "': ", os.error_string(w_err))
 		return .IO_Error
 	}
@@ -2349,7 +2416,7 @@ _merge_css_order_file :: proc(
 	}
 
 	if !dry_run {
-		if w_err := os.write_entire_file(abs_path, merged); w_err != nil {
+		if w_err := _atomic_write_file(abs_path, merged, allocator); w_err != nil {
 			_write_err_line(io_ctx.stderr, "error: failed to write '", rel_path, "': ", os.error_string(w_err))
 			return .IO_Error
 		}

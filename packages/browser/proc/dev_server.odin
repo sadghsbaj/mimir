@@ -1403,7 +1403,7 @@ dev_server_start :: proc(
 				return nil, snap, .Dev_Server_Not_Ready
 			}
 			if timed_out || n <= 0 {
-				if try_wait(&ds.child) {
+				if try_wait_nowait(&ds.child) {
 					for {
 						dn, deof, dtimed, drfail := poll_fd_read(ds.child.stderr_fd, tmp[:], 0)
 						if drfail || deof || dtimed || dn <= 0 {
@@ -1512,8 +1512,8 @@ dev_server_start :: proc(
 	last_body_mismatch := false
 	last_status_code := 0
 	for {
-		// Check premature exit BEFORE probing.
-		if try_wait(&ds.child) {
+		// Check premature exit BEFORE probing (non-reaping so dev_server_stop sweeps -pgid race-free).
+		if try_wait_nowait(&ds.child) {
 			time.sleep(20 * time.Millisecond)
 			snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 			dev_server_stop(ds)
@@ -1554,8 +1554,8 @@ dev_server_start :: proc(
 			last_body_mismatch = true
 			last_status_code = status_code
 		}
-		// Check premature exit AFTER probing as well.
-		if try_wait(&ds.child) {
+		// Check premature exit AFTER probing as well (non-reaping so dev_server_stop sweeps -pgid race-free).
+		if try_wait_nowait(&ds.child) {
 			time.sleep(20 * time.Millisecond)
 			snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 			dev_server_stop(ds)

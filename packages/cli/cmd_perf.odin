@@ -21,6 +21,9 @@ _cmd_perf :: proc(
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
+	sig_guard := bproc.install_pgid_cleanup_signal_handlers()
+	defer bproc.restore_pgid_cleanup_signal_handlers(&sig_guard)
+
 	if len(args) == 0 {
 		return _cmd_perf_run(nil, io_ctx, allocator)
 	}

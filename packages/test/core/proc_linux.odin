@@ -6,6 +6,7 @@ import "core:mem"
 import "core:strings"
 import "core:sys/linux"
 import "core:time"
+import bproc "mimir_browser:proc"
 
 @(private = "file")
 _PR_SET_PDEATHSIG :: i32(1)
@@ -495,6 +496,12 @@ _run_command_pgid_platform :: proc(opts: Proc_Options, alloc: mem.Allocator) -> 
 	_ = linux.close(err_pipe[1])
 	// Best-effort setpgid on parent side too to close any race before timeout kill.
 	_ = linux.setpgid(pid, pid)
+	if i32(pid) > 1 {
+		_ = bproc.register_active_pgid(i32(pid))
+	}
+	defer if i32(pid) > 1 {
+		bproc.unregister_active_pgid(i32(pid))
+	}
 
 	err_buf: [4]u8
 	err_read := 0

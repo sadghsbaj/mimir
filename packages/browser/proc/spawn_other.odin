@@ -45,8 +45,22 @@ signal_pid :: proc(pid: i32, sig: Process_Signal) -> bool {
 try_wait :: proc(child: ^Child_Process) -> bool {
 	if child != nil {
 		child.alive = false
+		unregister_active_pgid(child.pgid)
 	}
 	return true
+}
+
+try_wait_nowait :: proc(child: ^Child_Process) -> bool {
+	return try_wait(child)
+}
+
+wait_timeout_nowait :: proc(child: ^Child_Process, timeout_ms: int) -> bool {
+	_ = timeout_ms
+	return try_wait_nowait(child)
+}
+
+reap_child :: proc(child: ^Child_Process) -> bool {
+	return try_wait(child)
 }
 
 wait_timeout :: proc(child: ^Child_Process, timeout_ms: int) -> bool {
