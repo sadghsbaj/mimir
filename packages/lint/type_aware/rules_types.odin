@@ -208,9 +208,10 @@ _eval_unnarrowed_static_member :: proc(
 		if u == nil {
 			return ct.TYPE_UNKNOWN, eff_opt_u, true
 		}
+		u_types := u.types
 		found_t := ct.TYPE_NONE
 		found_count := 0
-		for m in u.types {
+		for m in u_types {
 			if is_nullish(ta, m) {
 				continue
 			}
@@ -219,6 +220,9 @@ _eval_unnarrowed_static_member :: proc(
 				return ct.TYPE_UNKNOWN, eff_opt_u, true
 			}
 			pt := unwrap_query_type(ctx.chk, prop.type_id)
+			if (.Optional in prop.flags) && ctx.chk.opts.strict_null_checks {
+				pt, _ = ct.make_union2(ta, pt, ct.TYPE_UNDEFINED)
+			}
 			if found_count == 0 {
 				found_t = pt
 			} else if pt != found_t {
@@ -241,7 +245,11 @@ _eval_unnarrowed_static_member :: proc(
 	if !found || prop.type_id == ct.TYPE_NONE {
 		return ct.TYPE_UNKNOWN, eff_opt_u, true
 	}
-	return unwrap_query_type(ctx.chk, prop.type_id), eff_opt_u, true
+	pt := unwrap_query_type(ctx.chk, prop.type_id)
+	if (.Optional in prop.flags) && ctx.chk.opts.strict_null_checks {
+		pt, _ = ct.make_union2(ta, pt, ct.TYPE_UNDEFINED)
+	}
+	return pt, eff_opt_u, true
 }
 
 // Compositionally evaluate sound truthiness & nullishness facts for `raw_expr`, substituting

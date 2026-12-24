@@ -1935,3 +1935,239 @@ function testRealBad(b: boolean, obj: { a: number }) {
 	// ca (1) + ca&&cb (2) + unmutated (3) + unmutated&&true (4) + air&&false (5) + air||true (6) + alwaysObj (7) + obj (8)
 	testing.expect_value(t, _count_code(&tsbag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 8)
 }
+
+// Regression test for Bug #0006: optional object properties (`impact?: { time: number }`)
+// assigned to locals, accessed directly, chained, on classes, or mutated inside closures
+// must preserve `| undefined` under strictNullChecks and never fire X15004 / X15008 false positives,
+// while required object properties must still trigger X15004.
+@(test)
+test_no_unnecessary_condition_optional_properties_bug_0006 :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Condition)
+	rules.severities[.Ts_No_Unnecessary_Type_Assertion] = lint_core.ALL_RULES[.Ts_No_Unnecessary_Type_Assertion].default_severity
+
+	// 1. Positive / clean cases: ALL optional property patterns must produce 0 warnings.
+	clean_src := `
+interface Path { impact?: { time: number } }
+interface Nested { b?: { c?: { d: number } } }
+interface Outer { req: { opt?: { val: number } } }
+type MaybePath = { impact?: { time: number } } | { impact: { time: number } };
+
+// Exact Bug #0006 repro: local const from optional property in logical &&
+export function elapsed(path: Path, seconds: number): number {
+	const impact = path.impact;
+	if (impact && seconds > impact.time)
+		return seconds - impact.time;
+	return seconds;
+}
+
+// Local const from optional property in direct if, negated if, ternary, ?., ??, and !
+export function localPatterns(path: Path): number {
+	const impact = path.impact;
+	const t1 = impact ? impact.time : 0;
+	const t2 = impact?.time ?? 0;
+	const t3 = (impact ?? { time: 0 }).time;
+	if (!impact) {
+		return t1 + t2 + t3;
+	}
+	return impact.time;
+}
+
+export function localNonNull(path: Path): number {
+	const impact = path.impact;
+	return impact!.time;
+}
+
+// Direct optional property conditions
+export function directPatterns(path: Path, seconds: number): number {
+	if (path.impact && seconds > path.impact.time) {
+		return seconds - path.impact.time;
+	}
+	const a = path.impact ? path.impact.time : 0;
+	const b = path.impact?.time ?? 0;
+	const c = (path.impact ?? { time: 0 }).time;
+	if (!path.impact) {
+		return a + b + c;
+	}
+	return path.impact.time;
+}
+
+// Deep optional chains & nested optional properties
+export function nestedPatterns(a: Nested, o: Outer): number {
+	const b = a.b;
+	const c = a.b?.c;
+	if (b && c) {
+		return c.d;
+	}
+	if (a.b?.c) {
+		return a.b.c.d;
+	}
+	const inner = o.req.opt;
+	if (inner) {
+		return inner.val;
+	}
+	return 0;
+}
+
+// Class optional field (public & private)
+export class Foo {
+	item?: { id: number };
+	#secret?: { id: number };
+	f(): number {
+		const i = this.item;
+		if (i) {
+			return i.id;
+		}
+		if (this.item) {
+			return this.item.id;
+		}
+		const s = this.#secret;
+		if (s) {
+			return s.id;
+		}
+		return 0;
+	}
+}
+
+// Destructuring & let reassignment from optional property
+export function destrAndLet(path: Path): number {
+	const { impact } = path;
+	if (impact) {
+		return impact.time;
+	}
+	let reassigned: { time: number } | undefined;
+	reassigned = path.impact;
+	if (reassigned) {
+		return reassigned.time;
+	}
+	return 0;
+}
+
+// Union where property is optional on at least one constituent
+export function unionOptional(mp: MaybePath): number {
+	const impact = mp.impact;
+	if (impact) {
+		return impact.time;
+	}
+	return 0;
+}
+
+// Closure-mutated objects with optional properties (exercises _eval_unnarrowed_static_member)
+export function closureMutatedOptional(): number {
+	const state: Path = {};
+	const set = () => { state.impact = { time: 42 }; };
+	set();
+	if (state.impact) {
+		return state.impact.time;
+	}
+	const nested: Nested = {};
+	const setNested = () => { nested.b = { c: { d: 7 } }; };
+	setNested();
+	if (nested.b?.c) {
+		return nested.b.c.d;
+	}
+	let unionState: Path | { impact: { time: number } } = {};
+	const setUnion = () => { unionState = { impact: { time: 1 } }; };
+	setUnion();
+	if (unionState.impact) {
+		return unionState.impact.time;
+	}
+	return 0;
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 0)
+
+	// 2. Index signature under `noUncheckedIndexedAccess: true` must also produce 0 warnings.
+	{
+		idx_src := `
+interface Dict { [k: string]: { time: number } }
+export function readDict(d: Dict, key: string): number {
+	const a = d.foo;
+	if (a) {
+		return a.time;
+	}
+	const b = d[key];
+	if (b) {
+		return b.time;
+	}
+	if (d.bar) {
+		return d.bar.time;
+	}
+	return 0;
+}
+`
+		files := [1]program.Memory_File{{path = "/idx.ts", content = idx_src}}
+		roots := [1]string{"/idx.ts"}
+		cfg := program.default_load_config()
+		cfg.emit_unresolved_module_diags = false
+		cfg.options.no_unchecked_indexed_access = true
+		prog, _ := program.program_load_memory(files[:], roots[:], cfg, alloc)
+		testing.expect(t, prog != nil)
+		defer program.program_destroy(prog)
+
+		idx_bag: diag.Diag_Bag
+		_ = diag.bag_init(&idx_bag, diag.Bag_Options{unlimited = true}, alloc)
+		defer diag.bag_destroy(&idx_bag)
+		lint_checked_program(prog, Type_Aware_Options{rules = &rules}, &idx_bag, nil, alloc)
+		testing.expect_value(t, _count_code(&idx_bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+	}
+
+	// 3. Negative cases: required object properties & already-narrowed optional properties MUST still fire X15004!
+	bad_src := `
+interface Req { impact: { time: number } }
+interface Path { impact?: { time: number } }
+
+export function reqLocal(r: Req): number {
+	const x = r.impact;
+	if (x) {
+		return x.time;
+	}
+	return 0;
+}
+
+export function reqDirect(r: Req): number {
+	if (r.impact) {
+		return r.impact.time;
+	}
+	return 0;
+}
+
+export class Bar {
+	item: { id: number } = { id: 1 };
+	f(): number {
+		const i = this.item;
+		if (i) {
+			return i.id;
+		}
+		return 0;
+	}
+}
+
+export function narrowedOptional(path: Path): number {
+	if (path.impact) {
+		const x = path.impact;
+		if (x) {
+			return x.time;
+		}
+	}
+	return 0;
+}
+
+export function closureMutatedRequired(): number {
+	const reqState: Req = { impact: { time: 1 } };
+	const mutate = () => { reqState.impact = { time: 2 }; };
+	mutate();
+	if (reqState.impact) {
+		return reqState.impact.time;
+	}
+	return 0;
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	// Exact 5 genuine X15004 diagnostics: reqLocal(x), reqDirect(r.impact), Bar.f(i), narrowedOptional(x), closureMutatedRequired(reqState.impact).
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 5)
+}

@@ -6918,11 +6918,15 @@ _eval_flow_expr_type :: proc(
 			return ct.TYPE_ANY
 		}
 	case ^ast.Static_Member_Expr:
-		if e != nil {
+		if e != nil && !e.optional {
 			obj_t := _eval_flow_expr_type(c, file_id, e.object)
 			if obj_t != ct.TYPE_NONE && obj_t != ct.TYPE_ANY && obj_t != ct.TYPE_ERROR {
 				if prop, ok := get_property_of_type(c, obj_t, intern_str(c, e.property.name)); ok {
-					return prop.type_id
+					pt := prop.type_id
+					if (.Optional in prop.flags) && c.opts.strict_null_checks {
+						pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+					}
+					return pt
 				}
 			}
 		}
