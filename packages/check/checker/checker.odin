@@ -41,6 +41,26 @@ Pending_Constraint_Check :: struct {
 	span:       sp.Span,
 	arg:        ct.Type_Id,
 	constraint: ct.Type_Id,
+	code:       diag.Diag_Code,
+	tag:        string,
+}
+
+Cond_Flow_Check_Kind :: enum u8 {
+	Type_Parameter = 0,
+	Indexed_Access = 1,
+	Index          = 2,
+	Other          = 3,
+}
+
+Cond_Flow_Entry :: struct {
+	file_id:      binder.File_Id,
+	check_node:   ast.Ts_Type,
+	extends_node: ast.Ts_Type,
+	check_type:   ct.Type_Id,
+	extends_type: ct.Type_Id,
+	check_kind:   Cond_Flow_Check_Kind,
+	check_done:   bool,
+	extends_done: bool,
 }
 
 Deferred_Alias_Node_Kind :: enum u8 {
@@ -391,6 +411,13 @@ Checker :: struct {
 	in_array_literal_depth:   int,
 	complexity_limit_emitted: bool,
 	oom:                      bool,
+
+	// Cached template literal placeholder constraint (`string | number | bigint | boolean | null | undefined`)
+	// and lightweight conditional-branch flow narrowing stack.
+	template_constraint_type: ct.Type_Id,
+	cond_flow_substs:         [dynamic]Cond_Flow_Entry,
+	cond_flow_active_len:     int,
+	cond_flow_contravariant:  bool,
 }
 
 // Result returned by `check_memory_files`. Caller MUST call `check_memory_result_destroy`.
@@ -541,6 +568,7 @@ checker_init :: proc(
 	c.instantiating_objects, _ = make([dynamic]Instantiating_Object_Entry, 0, 8, allocator)
 	c.active_alias_insts, _ = make([dynamic]Active_Alias_Inst, 0, 8, allocator)
 	c.template_str_buf, _ = make([dynamic]u8, 0, 0, allocator)
+	c.cond_flow_substs, _ = make([dynamic]Cond_Flow_Entry, 0, 0, allocator)
 
 	// Pre-intern well-known atoms on checker interner.
 	c.atom_length = intern_str(c, "length")
@@ -627,6 +655,7 @@ checker_destroy :: proc(c: ^Checker) {
 	delete(c.pending_deferred_types)
 	delete(c.instantiating_objects)
 	delete(c.active_alias_insts)
+	delete(c.cond_flow_substs)
 	// CRITICAL: destroy pool_alloc-backed Type_Store & Relation_Caches BEFORE arena.destroy(&c.arena)!
 	ct.relation_caches_destroy(&c.relations)
 	ct.store_destroy(&c.store)

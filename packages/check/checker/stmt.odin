@@ -80,6 +80,9 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 		if s != nil {
 			if sym_id := _node_symbol(c, file_id, s.id); sym_id != binder.SYMBOL_ID_NONE {
 				_ = get_declared_type_of_symbol(c, sym_id)
+				if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) && s.type_annotation != nil {
+					_check_deferred_conditional_branches(c, file_id, s.type_annotation)
+				}
 			}
 		}
 

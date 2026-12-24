@@ -137,6 +137,17 @@ get_declared_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) ->
 		return cached
 	}
 
+	// Resolving another symbol's declared type must not inherit an outer conditional branch's
+	// flow-narrowing stack (otherwise cached symbol types could be polluted by caller context).
+	saved_cond_flow_len := c.cond_flow_active_len
+	saved_cond_flow_contra := c.cond_flow_contravariant
+	c.cond_flow_active_len = 0
+	c.cond_flow_contravariant = false
+	defer {
+		c.cond_flow_active_len = saved_cond_flow_len
+		c.cond_flow_contravariant = saved_cond_flow_contra
+	}
+
 	sym := binder.get_symbol(c.pb, sym_id)
 	if sym == nil {
 		return ct.TYPE_ERROR
@@ -1420,14 +1431,16 @@ _drain_pending_constraint_checks :: proc(c: ^Checker) {
 			}
 			check_con := get_type_with_this_argument(c, chk.constraint, chk.arg)
 			if !is_type_assignable_to(c, chk.arg, check_con) {
+				err_code := chk.code if chk.code != 0 else diag.DIAG_T_TYPE_ARG_CONSTRAINT
+				err_tag := chk.tag if len(chk.tag) > 0 else "type_arg_constraint"
 				emit_assign_error(
 					c,
 					chk.file_id,
 					chk.span,
-					diag.DIAG_T_TYPE_ARG_CONSTRAINT,
+					err_code,
 					chk.arg,
 					check_con,
-					"type_arg_constraint",
+					err_tag,
 				)
 			}
 		}
@@ -2728,6 +2741,7 @@ _populate_class_instance_members :: proc(
 	is_ambient_cls := (.Declare in cls.flags) || _is_ambient_symbol(c, cls_sym)
 	has_ctor_body := !is_ambient_cls && _class_has_constructor_body(cls)
 	is_js := _is_js_file_id(c, file_id)
+	local_idx_start := len(c.member_builder.index_infos)
 
 	for elem in cls.body.body {
 		switch el in elem {
@@ -2746,12 +2760,27 @@ _populate_class_instance_members :: proc(
 			if vt == ct.TYPE_NONE {
 				vt = ct.TYPE_ANY
 			}
-			member_builder_add_index_info(c, mb_mark, ct.Index_Info{
-				key_type    = kt,
-				value_type  = vt,
-				decl        = binder.Node_Ref{file = file_id, node = el.id},
-				is_readonly = el.readonly,
-			})
+			replaced_synth := false
+			for &ex_idx in c.member_builder.index_infos[local_idx_start:] {
+				if ex_idx.key_type == kt && !_is_explicit_index_sig_decl(c, ex_idx.decl) {
+					ex_idx = ct.Index_Info{
+						key_type    = kt,
+						value_type  = vt,
+						decl        = binder.Node_Ref{file = file_id, node = el.id},
+						is_readonly = el.readonly,
+					}
+					replaced_synth = true
+					break
+				}
+			}
+			if !replaced_synth {
+				member_builder_add_index_info(c, mb_mark, ct.Index_Info{
+					key_type    = kt,
+					value_type  = vt,
+					decl        = binder.Node_Ref{file = file_id, node = el.id},
+					is_readonly = el.readonly,
+				})
+			}
 
 		case ^ast.Property_Definition:
 			if el == nil || (.Static in el.flags) {
@@ -2760,8 +2789,30 @@ _populate_class_instance_members :: proc(
 			if (.Computed in el.flags) && c.diags != nil {
 				_check_computed_class_key_restrictions(c, file_id, el.key, cls_sym)
 			}
-			key_atom, key_ok := _property_key_atom(c, file_id, el.key, .Computed in el.flags)
+			key_atom, key_ok, key_type := _property_key_atom_or_type(c, file_id, el.key, .Computed in el.flags)
 			if !key_ok {
+				if (.Computed in el.flags) && key_type != ct.TYPE_NONE && _is_entity_name_property_key(el.key) {
+					pt := get_type_from_type_annotation(c, file_id, el.type_annotation)
+					if pt == ct.TYPE_NONE {
+						if synth_t, synth_ok := _try_synthesize_explicit_fn_field_type(c, file_id, el.value); synth_ok {
+							pt = synth_t
+						} else if el.value != nil {
+							pt = widen_fresh_type(c, check_expr(c, file_id, el.value))
+						} else {
+							pt = ct.TYPE_ANY
+						}
+					}
+					_synthesize_late_bound_index_sig(
+						c,
+						mb_mark,
+						local_idx_start,
+						key_type,
+						pt,
+						.Optional in el.flags,
+						.Readonly in el.flags,
+						binder.Node_Ref{file = file_id, node = el.id},
+					)
+				}
 				continue
 			}
 			pt := get_type_from_type_annotation(c, file_id, el.type_annotation)
@@ -2804,8 +2855,28 @@ _populate_class_instance_members :: proc(
 			if (.Computed in el.flags) && c.diags != nil {
 				_check_computed_class_key_restrictions(c, file_id, el.key, cls_sym)
 			}
-			key_atom, key_ok := _property_key_atom(c, file_id, el.key, .Computed in el.flags)
+			key_atom, key_ok, key_type := _property_key_atom_or_type(c, file_id, el.key, .Computed in el.flags)
 			if !key_ok {
+				if (.Computed in el.flags) && key_type != ct.TYPE_NONE && _is_entity_name_property_key(el.key) {
+					pt := get_type_from_type_annotation(c, file_id, el.type_annotation)
+					if pt == ct.TYPE_NONE {
+						if el.value != nil {
+							pt = widen_fresh_type(c, check_expr(c, file_id, el.value))
+						} else {
+							pt = ct.TYPE_ANY
+						}
+					}
+					_synthesize_late_bound_index_sig(
+						c,
+						mb_mark,
+						local_idx_start,
+						key_type,
+						pt,
+						.Optional in el.flags,
+						false,
+						binder.Node_Ref{file = file_id, node = el.id},
+					)
+				}
 				continue
 			}
 			pt := get_type_from_type_annotation(c, file_id, el.type_annotation)
@@ -2917,8 +2988,81 @@ _populate_class_instance_members :: proc(
 					_check_signature_params_no_initializers(c, file_id, el.value.params)
 				}
 			}
-			key_atom, key_ok := _property_key_atom(c, file_id, el.key, .Computed in el.flags)
+			key_atom, key_ok, key_type := _property_key_atom_or_type(c, file_id, el.key, .Computed in el.flags)
 			if !key_ok || el.value == nil {
+				if !key_ok && el.value != nil && (.Computed in el.flags) && key_type != ct.TYPE_NONE && _is_entity_name_property_key(el.key) {
+					if el.kind == .Get {
+						ret_t := get_type_from_type_annotation(c, file_id, el.value.return_type)
+						if ret_t == ct.TYPE_NONE {
+							ret_t = ct.TYPE_ANY
+						}
+						_synthesize_late_bound_index_sig(
+							c,
+							mb_mark,
+							local_idx_start,
+							key_type,
+							ret_t,
+							.Optional in el.flags,
+							true,
+							binder.Node_Ref{file = file_id, node = el.id},
+						)
+					} else if el.kind == .Set {
+						write_t := ct.TYPE_ANY
+						if el.value.params != nil && len(el.value.params.items) > 0 {
+							if pt := get_type_from_type_annotation(c, file_id, el.value.params.items[0].type_annotation); pt != ct.TYPE_NONE {
+								write_t = pt
+							}
+						}
+						_synthesize_late_bound_index_sig(
+							c,
+							mb_mark,
+							local_idx_start,
+							key_type,
+							write_t,
+							.Optional in el.flags,
+							false,
+							binder.Node_Ref{file = file_id, node = el.id},
+						)
+					} else {
+						sig_id := _build_signature_from_parts(
+							c,
+							file_id,
+							el.value.id,
+							el.value.type_parameters,
+							el.value.this_param,
+							el.value.params,
+							el.value.return_type,
+							true,
+							false,
+							el.value.body == nil,
+						)
+						if el.value.body != nil && (el.value.return_type == nil || is_js) {
+							if deferred.methods.allocator.procedure == nil {
+								deferred.methods, _ = make([dynamic]_Deferred_Class_Method, 0, 8, c.heap_alloc)
+							}
+							_, _ = append(&deferred.methods, _Deferred_Class_Method{
+								file_id     = file_id,
+								sig_id      = sig_id,
+								fn          = el.value,
+								is_iterator = false,
+							})
+						}
+						if fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}); f_err == nil {
+							single_sig := [1]ct.Sig_Id{sig_id}
+							_ = ct.object_freeze_members(&c.store, fn_obj, nil, single_sig[:], nil, nil, nil)
+							_synthesize_late_bound_index_sig(
+								c,
+								mb_mark,
+								local_idx_start,
+								key_type,
+								fn_obj,
+								.Optional in el.flags,
+								false,
+								binder.Node_Ref{file = file_id, node = el.id},
+							)
+						}
+					}
+				}
 				continue
 			}
 			pflags := _class_member_prop_flags(el.accessibility, el.flags, el.key)
