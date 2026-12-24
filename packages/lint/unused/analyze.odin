@@ -6,6 +6,7 @@ import "core:os"
 import "core:slice"
 import "mimir:arena"
 import "mimir:diag"
+import "mimir:source"
 import sp "mimir:span"
 import "mimir_check:resolver"
 import lint_core "mimir_lint:core"
@@ -1164,7 +1165,7 @@ _collect_root_config_files :: proc(
 	has_gi := false
 	if respect_gitignore {
 		if gi_path, gi_err := arena.alloc_concat(scratch, root_dir, "/.gitignore"); gi_err == nil {
-			if gi_bytes, rerr := os.read_entire_file(gi_path, scratch_alloc); rerr == nil && len(gi_bytes) > 0 {
+			if gi_bytes, rerr := source.read_file_bounded(gi_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, scratch_alloc); rerr == .None && len(gi_bytes) > 0 {
 				if m, mok := workspace.gitignore_matcher_init(scratch_alloc); mok {
 					if workspace.gitignore_push_level(&m, "", string(gi_bytes)) {
 						gi = m

@@ -48,7 +48,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 		return
 	}
 
-	for len(work) > 0 && !ctx.oom {
+	for len(work) > 0 && !ctx.oom && !ctx.entry_limit_reached {
 		frame := pop(&work)
 
 		if frame.is_exit {
@@ -59,6 +59,14 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 				_ = pop(&ctx.ancestors)
 			}
 			continue
+		}
+
+		// Bound total directory expansions when following symlinks to defeat exponential DAG bombs.
+		if ctx.follow_symlinks && frame.depth > 0 {
+			if _followed_dir_visit_capped(ctx, frame.dev_ino) {
+				ctx.skipped_dir_visit_limit += 1
+				continue
+			}
 		}
 
 		open_flags := linux.Open_Flags{.DIRECTORY, .CLOEXEC}
@@ -91,12 +99,19 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 					ctx.skipped_symlink_cycles += 1
 					continue
 				}
+				if frame.depth > 0 && !_try_record_followed_dir_visit(ctx, dir_id) {
+					_ = linux.close(fd)
+					continue
+				}
 				if _, anc_err := append(&ctx.ancestors, dir_id); anc_err != .None {
 					_ = linux.close(fd)
 					ctx.oom = true
 					return
 				}
 				pushed_ino = true
+			} else if frame.depth > 0 && !_try_record_followed_dir_visit(ctx, {}) {
+				_ = linux.close(fd)
+				continue
 			}
 		}
 
@@ -134,7 +149,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 
 		clear(&subdirs)
 
-		for !ctx.oom {
+		for !ctx.oom && !ctx.entry_limit_reached {
 			written, gerr := linux.getdents(fd, scratch.dent_buf[:])
 			if gerr == .EINTR {
 				continue
@@ -148,7 +163,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 			probe_statx_mask := file_statx_mask if ctx.collect_stat else linux.Statx_Mask{.TYPE, .INO}
 
 			for d in linux.dirent_iterate_buf(scratch.dent_buf[:written], &offset) {
-				if ctx.oom {
+				if ctx.oom || ctx.entry_limit_reached {
 					break
 				}
 				name := linux.dirent_name(d)
@@ -233,11 +248,19 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 				}
 
 				if is_dir {
+					// Always hard-skip `.git` subdirectories (unless `.git` itself was targeted as root_dir).
+					if name == ".git" {
+						continue
+					}
 					if _should_prune_dir(ctx, child_rel) {
 						continue
 					}
 					if frame.depth + 1 > ctx.max_depth {
 						ctx.skipped_depth_limit += 1
+						continue
+					}
+					if ctx.follow_symlinks && _followed_dir_visit_capped(ctx, child_dev_ino) {
+						ctx.skipped_dir_visit_limit += 1
 						continue
 					}
 					if ctx.follow_symlinks && child_dev_ino.ino != 0 && _ancestors_contains(ctx.ancestors[:], child_dev_ino) {
@@ -285,7 +308,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 		// Close FD BEFORE descending to keep open FD count O(1) regardless of tree depth.
 		_ = linux.close(fd)
 
-		if ctx.oom || len(subdirs) == 0 {
+		if ctx.oom || ctx.entry_limit_reached || len(subdirs) == 0 {
 			continue
 		}
 

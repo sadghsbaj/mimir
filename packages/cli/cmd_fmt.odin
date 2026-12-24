@@ -936,19 +936,23 @@ _collect_fmt_targets :: proc(
 // Parallel Worker Pool
 // =============================================================================
 
+@(private = "file")
+_FMT_MAX_WORKERS_CAP :: 32
+
 @(private = "file", require_results)
 _resolve_fmt_worker_count :: proc(effective_threads: int, file_count: int) -> int {
 	if file_count <= 1 {
 		return 1
 	}
-	if effective_threads == 0 {
-		cores := os.get_processor_core_count()
-		if cores <= 0 {
-			cores = _FMT_FALLBACK_CORES
-		}
+	cores := os.get_processor_core_count()
+	if cores <= 0 {
+		cores = _FMT_FALLBACK_CORES
+	}
+	if effective_threads <= 0 {
 		return min(file_count, clamp(cores, 1, _FMT_AUTO_MAX_WORKERS))
 	}
-	return min(file_count, max(effective_threads, 1))
+	hard_cap := min(max(cores * 2, 16), _FMT_MAX_WORKERS_CAP)
+	return min(file_count, clamp(effective_threads, 1, hard_cap))
 }
 
 @(private = "file")
@@ -1012,26 +1016,12 @@ _fmt_worker_entry :: proc(data: rawptr) {
 		target := shared.targets[idx]
 		slot := &shared.results[idx]
 
-		file_too_large := false
-		if fi, st_err := os.stat(target.abs_path, scratch_alloc); st_err == nil {
-			file_too_large = fi.size > i64(MAX_FMT_LINT_FILE_BYTES)
-			os.file_info_delete(fi, scratch_alloc)
-		}
-		if file_too_large {
+		raw_bytes, r_err := source.read_file_bounded(target.abs_path, MAX_FMT_LINT_FILE_BYTES, scratch_alloc)
+		if r_err != .None {
 			slot.status = .Read_Error
 			if _worker_ensure_persist(w) {
-				if msg, err := arena.alloc_string(&w.persist_arena, "file exceeds maximum supported size (32 MiB)"); err == nil {
-					slot.err_msg = msg
-				}
-			}
-			continue
-		}
-
-		raw_bytes, r_err := os.read_entire_file(target.abs_path, scratch_alloc)
-		if r_err != nil {
-			slot.status = .Read_Error
-			if _worker_ensure_persist(w) {
-				if msg, err := arena.alloc_string(&w.persist_arena, os.error_string(r_err)); err == nil {
+				err_str := "file exceeds maximum supported size (32 MiB)" if r_err == .Too_Large else source.bounded_read_error_string(r_err)
+				if msg, err := arena.alloc_string(&w.persist_arena, err_str); err == nil {
 					slot.err_msg = msg
 				}
 			}
@@ -1414,8 +1404,8 @@ _maybe_emit_css_order_notice :: proc(
 	if !os.is_file(abs_path) {
 		return
 	}
-	raw, r_err := os.read_entire_file(abs_path, allocator)
-	if r_err != nil {
+	raw, r_err := source.read_file_bounded(abs_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, allocator)
+	if r_err != .None {
 		return
 	}
 	defer delete(raw, allocator)
@@ -1548,9 +1538,9 @@ _load_and_validate_fmt_orders :: proc(
 			return reg, .Usage_Or_Config
 		}
 
-		raw, r_err := os.read_entire_file(abs_path, allocator)
-		if r_err != nil {
-			_write_err_line(io_ctx.stderr, "error: failed to read css_order file '", rel, "': ", os.error_string(r_err))
+		raw, r_err := source.read_file_bounded(abs_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, allocator)
+		if r_err != .None {
+			_write_err_line(io_ctx.stderr, "error: failed to read css_order file '", rel, "': ", source.bounded_read_error_string(r_err))
 			return reg, .IO_Error
 		}
 		defer delete(raw, allocator)
@@ -1611,9 +1601,9 @@ _load_and_validate_fmt_orders :: proc(
 			return reg, .Usage_Or_Config
 		}
 
-		raw, r_err := os.read_entire_file(abs_path, allocator)
-		if r_err != nil {
-			_write_err_line(io_ctx.stderr, "error: failed to read import_order file '", rel, "': ", os.error_string(r_err))
+		raw, r_err := source.read_file_bounded(abs_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, allocator)
+		if r_err != .None {
+			_write_err_line(io_ctx.stderr, "error: failed to read import_order file '", rel, "': ", source.bounded_read_error_string(r_err))
 			return reg, .IO_Error
 		}
 		defer delete(raw, allocator)
@@ -1814,9 +1804,9 @@ _cmd_fmt_order_diff :: proc(
 		return .Usage_Or_Config
 	}
 
-	raw, r_err := os.read_entire_file(abs_path, allocator)
-	if r_err != nil {
-		_write_err_line(io_ctx.stderr, "error: failed to read css_order file '", rel_path, "': ", os.error_string(r_err))
+	raw, r_err := source.read_file_bounded(abs_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, allocator)
+	if r_err != .None {
+		_write_err_line(io_ctx.stderr, "error: failed to read css_order file '", rel_path, "': ", source.bounded_read_error_string(r_err))
 		return .IO_Error
 	}
 	defer delete(raw, allocator)
@@ -2149,12 +2139,12 @@ _cmd_fmt_order_sync :: proc(
 			return .Usage_Or_Config
 		}
 
-		proj_raw, r_err := os.read_entire_file(abs_path, allocator)
-		if r_err != nil {
+		proj_raw, r_err := source.read_file_bounded(abs_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, allocator)
+		if r_err != .None {
 			if abs_owned {
 				delete(abs_path, allocator)
 			}
-			_write_err_line(io_ctx.stderr, "error: failed to read '", spec.rel_path, "': ", os.error_string(r_err))
+			_write_err_line(io_ctx.stderr, "error: failed to read '", spec.rel_path, "': ", source.bounded_read_error_string(r_err))
 			return .IO_Error
 		}
 
@@ -2365,9 +2355,9 @@ _merge_css_order_file :: proc(
 		return .Usage_Or_Config
 	}
 
-	raw, r_err := os.read_entire_file(abs_path, allocator)
-	if r_err != nil {
-		_write_err_line(io_ctx.stderr, "error: failed to read '", rel_path, "': ", os.error_string(r_err))
+	raw, r_err := source.read_file_bounded(abs_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, allocator)
+	if r_err != .None {
+		_write_err_line(io_ctx.stderr, "error: failed to read '", rel_path, "': ", source.bounded_read_error_string(r_err))
 		return .IO_Error
 	}
 	defer delete(raw, allocator)

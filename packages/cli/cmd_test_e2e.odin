@@ -1220,6 +1220,9 @@ _discover_e2e_dir_scenarios :: proc(
 	return .Ok
 }
 
+MAX_E2E_WALK_DEPTH :: 64
+MAX_E2E_FILES :: 10_000
+
 @(private = "file", require_results)
 _walk_e2e_dir :: proc(
 	base_dir: string,
@@ -1228,7 +1231,11 @@ _walk_e2e_dir :: proc(
 	seen: ^map[string]struct{},
 	out_files: ^[dynamic]string,
 	allocator: mem.Allocator,
+	depth: int = 0,
 ) -> bool {
+	if depth > MAX_E2E_WALK_DEPTH || len(out_files^) >= MAX_E2E_FILES {
+		return true
+	}
 	entries, err := os.read_all_directory_by_path(cur_dir, allocator)
 	if err != nil {
 		return false
@@ -1236,6 +1243,9 @@ _walk_e2e_dir :: proc(
 	defer os.file_info_slice_delete(entries, allocator)
 
 	for fi in entries {
+		if len(out_files^) >= MAX_E2E_FILES {
+			break
+		}
 		if len(fi.name) == 0 || fi.name == "." || fi.name == ".." {
 			continue
 		}
@@ -1243,11 +1253,14 @@ _walk_e2e_dir :: proc(
 			if fi.name == "node_modules" || fi.name == ".git" || fi.name == ".mimir" {
 				continue
 			}
+			if depth + 1 > MAX_E2E_WALK_DEPTH {
+				continue
+			}
 			child, jerr := os.join_path({cur_dir, fi.name}, allocator)
 			if jerr != .None {
 				return false
 			}
-			ok := _walk_e2e_dir(base_dir, child, glob_set, seen, out_files, allocator)
+			ok := _walk_e2e_dir(base_dir, child, glob_set, seen, out_files, allocator, depth + 1)
 			delete(child, allocator)
 			if !ok {
 				return false

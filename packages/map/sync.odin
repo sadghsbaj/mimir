@@ -1008,6 +1008,81 @@ _run_parallel_extraction :: proc(
 	thread.pool_finish(&pool)
 }
 
+// Chunk size for cold-build parallel extraction so worker output arenas stay bounded
+// and `vm.max_map_count` stays O(workers) instead of O(N files).
+MAP_EXTRACT_BATCH_SIZE :: 512
+
+@(private = "file")
+_run_parallel_extraction_batched :: proc(
+	jobs: []_Extract_Job,
+	worker_out_arenas: []arena.Arena,
+	worker_scratch_arenas: []arena.Arena,
+	max_file_size: i64,
+	include_locals: bool,
+	heap_alloc: mem.Allocator,
+) {
+	if len(jobs) == 0 || len(worker_out_arenas) == 0 {
+		return
+	}
+
+	worker_count := min(len(worker_out_arenas), len(jobs))
+	if worker_count <= 1 || len(jobs) < 4 {
+		for &job in jobs {
+			_extract_one_job_into(&job, &worker_out_arenas[0], &worker_scratch_arenas[0], max_file_size, include_locals, heap_alloc)
+			arena.reset(&worker_scratch_arenas[0])
+		}
+		return
+	}
+
+	shared_next := int(0)
+
+	Batch_Task_Ctx :: struct {
+		jobs:                  []_Extract_Job,
+		worker_out_arenas:     []arena.Arena,
+		worker_scratch_arenas: []arena.Arena,
+		next_idx:              ^int,
+		max_file_size:         i64,
+		include_locals:        bool,
+		heap_alloc:            mem.Allocator,
+	}
+
+	tctx := Batch_Task_Ctx{
+		jobs                  = jobs,
+		worker_out_arenas     = worker_out_arenas,
+		worker_scratch_arenas = worker_scratch_arenas,
+		next_idx              = &shared_next,
+		max_file_size         = max_file_size,
+		include_locals        = include_locals,
+		heap_alloc            = heap_alloc,
+	}
+
+	pool: thread.Pool
+	thread.pool_init(&pool, heap_alloc, worker_count)
+	defer thread.pool_destroy(&pool)
+
+	batch_worker_proc :: proc(task: thread.Task) {
+		tc := (^Batch_Task_Ctx)(task.data)
+		wid := task.user_index
+		out_a := &tc.worker_out_arenas[wid]
+		scr_a := &tc.worker_scratch_arenas[wid]
+
+		for {
+			idx := sync.atomic_add(tc.next_idx, 1)
+			if idx >= len(tc.jobs) {
+				break
+			}
+			_extract_one_job_into(&tc.jobs[idx], out_a, scr_a, tc.max_file_size, tc.include_locals, tc.heap_alloc)
+			arena.reset(scr_a)
+		}
+	}
+
+	for w in 0 ..< worker_count {
+		thread.pool_add_task(&pool, heap_alloc, batch_worker_proc, &tctx, w)
+	}
+	thread.pool_start(&pool)
+	thread.pool_finish(&pool)
+}
+
 @(private = "file")
 _extract_one_job :: proc(
 	job: ^_Extract_Job,
@@ -1020,7 +1095,18 @@ _extract_one_job :: proc(
 		job.skipped_vanish = true
 		return
 	}
+	_extract_one_job_into(job, &job.out_arena, scratch, max_file_size, include_locals, heap_alloc)
+}
 
+@(private = "file")
+_extract_one_job_into :: proc(
+	job: ^_Extract_Job,
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	max_file_size: i64,
+	include_locals: bool,
+	heap_alloc: mem.Allocator,
+) {
 	data, st, _, skip := _read_file_verified(job.abs_path, max_file_size, heap_alloc)
 	if skip == .Not_Found || skip == .Not_Regular || skip == .IO_Error {
 		job.skipped_vanish = true
@@ -1035,9 +1121,9 @@ _extract_one_job :: proc(
 			return
 		}
 		job.extracted = Extracted_File{
-			rel_path       = _clone_arena_str(&job.out_arena, job.rel_path),
-			abs_path       = _clone_arena_str(&job.out_arena, job.abs_path),
-			dir_path       = _clone_arena_str(&job.out_arena, _rel_dir_of(job.rel_path)),
+			rel_path       = _clone_arena_str(out_arena, job.rel_path),
+			abs_path       = _clone_arena_str(out_arena, job.abs_path),
+			dir_path       = _clone_arena_str(out_arena, _rel_dir_of(job.rel_path)),
 			language       = workspace.file_kind_name(job.file_kind),
 			file_kind      = job.file_kind,
 			size_bytes     = st.size_bytes,
@@ -1064,9 +1150,9 @@ _extract_one_job :: proc(
 	text := string(data)
 	ef: Extracted_File
 	if idxr, ok := find_indexer(job.file_kind); ok {
-		ef = idxr.extract(&job.out_arena, scratch, job.abs_path, job.rel_path, text, job.file_kind, include_locals)
+		ef = idxr.extract(out_arena, scratch, job.abs_path, job.rel_path, text, job.file_kind, include_locals)
 	} else {
-		ef = _make_empty_extracted_file(&job.out_arena, job.abs_path, job.rel_path, text, job.file_kind, 0)
+		ef = _make_empty_extracted_file(out_arena, job.abs_path, job.rel_path, text, job.file_kind, 0)
 	}
 	ef.size_bytes = st.size_bytes
 	ef.mtime_ns = st.mtime_ns
@@ -1112,27 +1198,7 @@ _atomic_cold_build :: proc(
 	walk_entries: []workspace.Walk_Entry,
 	alloc: mem.Allocator,
 ) -> (Sync_Result, Map_Error) {
-	// 1. Extract all files in parallel into per-job arenas BEFORE opening tmp_db.
-	jobs, mk_err := make([]_Extract_Job, len(walk_entries), alloc)
-	if mk_err != .None {
-		return {}, .OOM
-	}
-	defer {
-		_destroy_extract_jobs(jobs)
-		delete(jobs, alloc)
-	}
-
-	for ent, i in walk_entries {
-		jobs[i] = _Extract_Job{
-			walk_idx  = i,
-			abs_path  = ent.abs_path,
-			rel_path  = ent.rel_path,
-			file_kind = ent.kind,
-		}
-	}
-	_run_parallel_extraction(jobs, eo.max_file_size, eo.include_locals, eo.threads, alloc)
-
-	// 2. Build into temp DB in DELETE journal mode so rename is clean and atomic!
+	// 1. Build into temp DB in DELETE journal mode so rename is clean and atomic!
 	tmp_name := fmt.aprintf("index.v1.tmp.%d.sqlite", _current_pid(), allocator = alloc)
 	defer delete(tmp_name, alloc)
 	tmp_path, tp_ok := _join_path_alloc(eo.map_dir_abs, tmp_name, alloc)
@@ -1173,12 +1239,13 @@ _atomic_cold_build :: proc(
 	}
 	defer arena.destroy(&tx_scratch)
 
-	tx_ok := _populate_cold_db(&db, &tx_scratch, eo, env, jobs, alloc)
-	if !tx_ok {
+	// 2. Populate DB in bounded batches of `MAP_EXTRACT_BATCH_SIZE` reusing 1 output arena per worker.
+	added, tx_err := _populate_cold_db_chunked(&db, &tx_scratch, eo, env, walk_entries, alloc)
+	if tx_err != .None {
 		_ = sqlite.exec(&db, "ROLLBACK;", alloc)
 		_ = sqlite.close(&db)
 		_ = os.remove(tmp_path)
-		return {}, .DB_Error
+		return {}, tx_err
 	}
 
 	if sqlite.exec(&db, "COMMIT;", alloc) != .OK {
@@ -1214,12 +1281,6 @@ _atomic_cold_build :: proc(
 	_ = sqlite.exec(&wal_db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;", alloc)
 	_ = sqlite.close(&wal_db)
 
-	added := i64(0)
-	for &j in jobs {
-		if !j.skipped_vanish {
-			added += 1
-		}
-	}
 	return Sync_Result{
 		total_files = added,
 		added_files = added,
@@ -1229,49 +1290,156 @@ _atomic_cold_build :: proc(
 }
 
 @(private = "file", require_results)
-_populate_cold_db :: proc(
+_populate_cold_db_chunked :: proc(
 	db: ^sqlite.DB,
 	scratch: ^arena.Arena,
 	eo: ^_Effective_Opts,
 	env: ^Workspace_Graph_Env,
-	jobs: []_Extract_Job,
+	walk_entries: []workspace.Walk_Entry,
 	alloc: mem.Allocator,
-) -> bool {
+) -> (total_added: i64, err: Map_Error) {
 	salloc := arena.allocator(scratch)
 
-	// Pass 1: Insert all files and their symbols (preserving symbol_id maps per file).
-	file_ids := make([]i64, len(jobs), salloc)
-	file_id_by_abs := make(map[string]i64, len(jobs) + 8, salloc)
-	all_file_entries := make([dynamic]_DB_File_Path_Entry, 0, len(jobs), salloc)
+	// Pass 1: Pre-insert lightweight file rows for all walked paths so cross-file edge
+	// resolution has the complete `file_id_by_abs` table BEFORE chunked extraction starts.
+	file_ids := make([]i64, len(walk_entries), salloc)
+	is_entry_flags := make([]bool, len(walk_entries), salloc)
+	is_test_flags := make([]bool, len(walk_entries), salloc)
+	file_id_by_abs := make(map[string]i64, len(walk_entries) + 8, salloc)
+	all_file_entries := make([dynamic]_DB_File_Path_Entry, 0, len(walk_entries), salloc)
 
-	for &job, ji in jobs {
-		if job.skipped_vanish {
-			continue
+	for ent, wi in walk_entries {
+		is_test := _classify_file_test(ent.rel_path, eo.test_patterns)
+		is_entry := _classify_file_entry(scratch, env, ent.rel_path, ent.abs_path, is_test, eo.entry_points)
+		is_test_flags[wi] = is_test
+		is_entry_flags[wi] = is_entry
+
+		placeholder := Extracted_File{
+			rel_path   = ent.rel_path,
+			abs_path   = ent.abs_path,
+			dir_path   = _rel_dir_of(ent.rel_path),
+			language   = workspace.file_kind_name(ent.kind),
+			file_kind  = ent.kind,
+			size_bytes = ent.size_bytes,
+			mtime_ns   = ent.mtime_ns,
+			ctime_ns   = ent.ctime_ns,
+			dev        = ent.dev,
+			ino        = ent.ino,
 		}
-		is_test := _classify_file_test(job.extracted.rel_path, eo.test_patterns)
-		is_entry := _classify_file_entry(scratch, env, job.extracted.rel_path, job.extracted.abs_path, is_test, eo.entry_points)
-
-		fid, ok := _upsert_file_row(db, &job.extracted, is_entry, is_test)
+		fid, ok := _upsert_file_row(db, &placeholder, is_entry, is_test)
 		if !ok {
-			return false
+			return 0, .DB_Error
 		}
-		file_ids[ji] = fid
-		file_id_by_abs[job.extracted.abs_path] = fid
+		file_ids[wi] = fid
+		file_id_by_abs[ent.abs_path] = fid
 		_, _ = append(&all_file_entries, _DB_File_Path_Entry{
 			id       = fid,
-			rel_path = job.extracted.rel_path,
-			abs_path = job.extracted.abs_path,
+			rel_path = ent.rel_path,
+			abs_path = ent.abs_path,
 		})
 	}
 
-	// Pass 2: Upsert symbols, insert resolved edges, and insert refs for every file.
-	for &job, ji in jobs {
-		fid := file_ids[ji]
-		if fid <= 0 || job.skipped_vanish {
-			continue
+	// Pass 2: Extract & insert files in bounded batches (`MAP_EXTRACT_BATCH_SIZE = 512`),
+	// reusing 1 persistent output arena + 1 scratch arena per worker thread across all batches!
+	if len(walk_entries) > 0 {
+		batch_cap := min(len(walk_entries), MAP_EXTRACT_BATCH_SIZE)
+		worker_count := _resolve_worker_count(eo.threads, batch_cap)
+
+		worker_out_arenas, oa_err := make([]arena.Arena, worker_count, alloc)
+		if oa_err != .None {
+			return 0, .OOM
 		}
-		if !_write_file_symbols_edges_refs(db, scratch, env, fid, &job.extracted, file_id_by_abs, all_file_entries[:], alloc) {
-			return false
+		defer {
+			for &a in worker_out_arenas {
+				arena.destroy(&a)
+			}
+			delete(worker_out_arenas, alloc)
+		}
+
+		worker_scratch_arenas, sa_err := make([]arena.Arena, worker_count, alloc)
+		if sa_err != .None {
+			return 0, .OOM
+		}
+		defer {
+			for &a in worker_scratch_arenas {
+				arena.destroy(&a)
+			}
+			delete(worker_scratch_arenas, alloc)
+		}
+
+		for w in 0 ..< worker_count {
+			if aerr := arena.init(&worker_out_arenas[w], {mode = .Growing_VM, reserve_size = 4 * mem.Megabyte}); aerr != nil {
+				return 0, .OOM
+			}
+			if aerr := arena.init(&worker_scratch_arenas[w], {mode = .Growing_VM, reserve_size = 4 * mem.Megabyte}); aerr != nil {
+				return 0, .OOM
+			}
+		}
+
+		batch_jobs, bj_err := make([]_Extract_Job, batch_cap, alloc)
+		if bj_err != .None {
+			return 0, .OOM
+		}
+		defer delete(batch_jobs, alloc)
+
+		for batch_start := 0; batch_start < len(walk_entries); batch_start += MAP_EXTRACT_BATCH_SIZE {
+			batch_end := min(batch_start + MAP_EXTRACT_BATCH_SIZE, len(walk_entries))
+			batch_len := batch_end - batch_start
+
+			for &a in worker_out_arenas {
+				arena.reset(&a)
+			}
+			for &a in worker_scratch_arenas {
+				arena.reset(&a)
+			}
+
+			for i in 0 ..< batch_len {
+				wi := batch_start + i
+				ent := walk_entries[wi]
+				batch_jobs[i] = _Extract_Job{
+					walk_idx  = wi,
+					abs_path  = ent.abs_path,
+					rel_path  = ent.rel_path,
+					file_kind = ent.kind,
+				}
+			}
+
+			_run_parallel_extraction_batched(
+				batch_jobs[:batch_len],
+				worker_out_arenas,
+				worker_scratch_arenas,
+				eo.max_file_size,
+				eo.include_locals,
+				alloc,
+			)
+
+			for i in 0 ..< batch_len {
+				job := &batch_jobs[i]
+				wi := job.walk_idx
+				fid := file_ids[wi]
+				if job.skipped_vanish {
+					if fid > 0 {
+						del_stmt, _, drc := sqlite.prepare(db, "DELETE FROM files WHERE id = ?;")
+						if drc != .OK {
+							return 0, .DB_Error
+						}
+						_ = sqlite.bind_int64(&del_stmt, 1, fid)
+						_ = sqlite.step(&del_stmt)
+						_ = sqlite.finalize(&del_stmt)
+						file_ids[wi] = 0
+					}
+					continue
+				}
+
+				updated_fid, ok := _upsert_file_row(db, &job.extracted, is_entry_flags[wi], is_test_flags[wi])
+				if !ok {
+					return 0, .DB_Error
+				}
+				if !_write_file_symbols_edges_refs(db, scratch, env, updated_fid, &job.extracted, file_id_by_abs, all_file_entries[:], alloc) {
+					return 0, .DB_Error
+				}
+				total_added += 1
+			}
 		}
 	}
 
@@ -1279,12 +1447,12 @@ _populate_cold_db :: proc(
 	empty_set: map[i64]struct{}
 	amb_cnt, link_ok := _relink_canonical_and_refs(db, scratch, empty_set, true)
 	if !link_ok {
-		return false
+		return 0, .DB_Error
 	}
 
 	// Pass 4: Write `manifests` and `meta`.
 	if !_replace_manifests_table(db, env.manifests) {
-		return false
+		return 0, .DB_Error
 	}
 	if !_write_meta_i64(db, "schema_version", SCHEMA_VERSION) ||
 	   !_write_meta_i64(db, "generation", 1) ||
@@ -1292,9 +1460,9 @@ _populate_cold_db :: proc(
 	   !_write_meta_i64(db, "include_locals", 1 if eo.include_locals else 0) ||
 	   !_write_meta_i64(db, "ambiguous_reexports", amb_cnt) ||
 	   !_write_cached_caveats(db) {
-		return false
+		return 0, .DB_Error
 	}
-	return true
+	return total_added, .None
 }
 
 // =============================================================================

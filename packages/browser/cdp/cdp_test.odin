@@ -1087,3 +1087,93 @@ test_navigated_within_document_event_tracking :: proc(t: ^testing.T) {
 	emit_event(&c, sid, "Page.navigatedWithinDocument", `{"frameId":"F_MAIN","url":"http://127.0.0.1/"}`, &a)
 	testing.expect_value(t, session_within_doc_seq(&c, sid), u64(2))
 }
+
+@(test)
+test_cdp_daemon_map_caps_2048_eviction_zero_leaks :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	c := Client{
+		allocator        = alloc,
+		sessions         = make(map[string]^Session_Telemetry, 8, alloc),
+		removed_sessions = make(map[string]struct{}, 8, alloc),
+		targets          = make(map[string]Target_Info, 8, alloc),
+		child_frames     = make(map[string]Child_Frame_Session, 8, alloc),
+	}
+	defer {
+		for k, v in c.sessions {
+			delete(k, alloc)
+			session_telemetry_destroy(v)
+		}
+		delete(c.sessions)
+		for k in c.removed_sessions {
+			delete(k, alloc)
+		}
+		delete(c.removed_sessions)
+		for k, ti in c.targets {
+			delete(k, alloc)
+			delete(ti.target_id, alloc)
+			delete(ti.target_type, alloc)
+			delete(ti.title, alloc)
+			delete(ti.url, alloc)
+			delete(ti.browser_context_id, alloc)
+			delete(ti.opener_id, alloc)
+		}
+		delete(c.targets)
+		for k, cf in c.child_frames {
+			delete(k, alloc)
+			delete(cf.parent_session_id, alloc)
+			delete(cf.session_id, alloc)
+			delete(cf.target_id, alloc)
+			delete(cf.url, alloc)
+			delete(cf.title, alloc)
+		}
+		delete(c.child_frames)
+		for i in 0 ..< c.async_count {
+			idx := (c.async_head + i) % ASYNC_QUEUE_CAP
+			async_event_destroy(&c.async_ring[idx])
+		}
+	}
+
+	a: arena.Arena
+	testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) == nil)
+	defer arena.destroy(&a)
+
+	emit_event :: proc(c: ^Client, sid, method, params_json: string, a: ^arena.Arena) {
+		arena.reset(a)
+		sf := source.Source_File{text = params_json}
+		pr := json.parse(a, &sf, nil, CDP_JSON_PARSE_OPTIONS)
+		obj, ok := json.value_object(&pr.doc.root)
+		if ok {
+			handle_cdp_event(c, sid, method, obj)
+		}
+	}
+
+	TOTAL :: 2100
+	for i in 0 ..< TOTAL {
+		sid := fmt.aprintf("rm-%d", i, allocator = alloc)
+		session_telemetry_remove(&c, sid)
+		delete(sid, alloc)
+
+		t_json := fmt.aprintf(`{{"targetInfo":{{"targetId":"t-%d","type":"page","title":"P","url":"http://127.0.0.1/%d"}}}}`, i, i, allocator = alloc)
+		emit_event(&c, "", "Target.targetCreated", t_json, &a)
+		delete(t_json, alloc)
+
+		cf_json := fmt.aprintf(`{{"sessionId":"cf-%d","targetInfo":{{"targetId":"f-%d","type":"iframe","title":"F","url":"http://127.0.0.1/f/%d"}}}}`, i, i, i, allocator = alloc)
+		emit_event(&c, "parent-s", "Target.attachedToTarget", cf_json, &a)
+		delete(cf_json, alloc)
+	}
+
+	testing.expect_value(t, len(c.removed_sessions), 2048)
+	testing.expect_value(t, len(c.targets), 2048)
+	testing.expect_value(t, len(c.child_frames), 2048)
+
+	// Verify FIFO eviction evicted earliest entries (0..51) and retained newest entries!
+	_, has_t0 := c.targets["t-0"]
+	_, has_t_last := c.targets["t-2099"]
+	testing.expect(t, !has_t0, "oldest target t-0 must be evicted")
+	testing.expect(t, has_t_last, "newest target t-2099 must be retained")
+
+	_, has_cf0 := c.child_frames["cf-0"]
+	_, has_cf_last := c.child_frames["cf-2099"]
+	testing.expect(t, !has_cf0, "oldest child_frame cf-0 must be evicted")
+	testing.expect(t, has_cf_last, "newest child_frame cf-2099 must be retained")
+}

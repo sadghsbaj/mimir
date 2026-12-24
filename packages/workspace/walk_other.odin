@@ -40,7 +40,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 		return
 	}
 
-	for len(work) > 0 && !ctx.oom {
+	for len(work) > 0 && !ctx.oom && !ctx.entry_limit_reached {
 		frame := pop(&work)
 
 		if frame.is_exit {
@@ -53,6 +53,14 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 			continue
 		}
 
+		// Bound total directory expansions when following symlinks to defeat exponential DAG bombs.
+		if ctx.follow_symlinks && frame.depth > 0 {
+			if _followed_dir_visit_capped(ctx, frame.dev_ino) {
+				ctx.skipped_dir_visit_limit += 1
+				continue
+			}
+		}
+
 		dir_entries, read_err := os.read_all_directory_by_path(frame.abs_dir, ctx.scratch_alloc)
 		if read_err != nil {
 			if frame.depth == 0 {
@@ -63,18 +71,24 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 		}
 
 		pushed_ino := false
-		if ctx.follow_symlinks && frame.dev_ino.ino != 0 {
-			if _ancestors_contains(ctx.ancestors[:], frame.dev_ino) {
+		if ctx.follow_symlinks {
+			if frame.dev_ino.ino != 0 && _ancestors_contains(ctx.ancestors[:], frame.dev_ino) {
 				os.file_info_slice_delete(dir_entries, ctx.scratch_alloc)
 				ctx.skipped_symlink_cycles += 1
 				continue
 			}
-			if _, anc_err := append(&ctx.ancestors, frame.dev_ino); anc_err != .None {
+			if frame.depth > 0 && !_try_record_followed_dir_visit(ctx, frame.dev_ino) {
 				os.file_info_slice_delete(dir_entries, ctx.scratch_alloc)
-				ctx.oom = true
-				return
+				continue
 			}
-			pushed_ino = true
+			if frame.dev_ino.ino != 0 {
+				if _, anc_err := append(&ctx.ancestors, frame.dev_ino); anc_err != .None {
+					os.file_info_slice_delete(dir_entries, ctx.scratch_alloc)
+					ctx.oom = true
+					return
+				}
+				pushed_ino = true
+			}
 		}
 
 		pushed_gi := false
@@ -110,7 +124,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 		clear(&subdirs)
 
 		for fi in dir_entries {
-			if ctx.oom {
+			if ctx.oom || ctx.entry_limit_reached {
 				break
 			}
 			name := fi.name
@@ -163,11 +177,19 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 			}
 
 			if is_dir {
+				// Always hard-skip `.git` subdirectories (unless `.git` itself was targeted as root_dir).
+				if name == ".git" {
+					continue
+				}
 				if _should_prune_dir(ctx, child_rel) {
 					continue
 				}
 				if frame.depth + 1 > ctx.max_depth {
 					ctx.skipped_depth_limit += 1
+					continue
+				}
+				if ctx.follow_symlinks && _followed_dir_visit_capped(ctx, child_dev_ino) {
+					ctx.skipped_dir_visit_limit += 1
 					continue
 				}
 				if ctx.follow_symlinks && child_dev_ino.ino != 0 && _ancestors_contains(ctx.ancestors[:], child_dev_ino) {
@@ -208,7 +230,7 @@ _walk_dir_tree :: proc(ctx: ^_Walk_Context, root_abs: string, initial_rel_dir: s
 
 		os.file_info_slice_delete(dir_entries, ctx.scratch_alloc)
 
-		if ctx.oom || len(subdirs) == 0 {
+		if ctx.oom || ctx.entry_limit_reached || len(subdirs) == 0 {
 			continue
 		}
 

@@ -130,9 +130,10 @@ Workspace_File_Result :: struct {
 	syntax_errors: int,
 	edits_applied: int,
 	source_id:     sp.Source_Id,
-	fixed:         bool,
-	has_io_error:  bool,
-	_owns_paths:   bool,
+	fixed:            bool,
+	has_io_error:     bool,
+	_owns_paths:      bool,
+	_source_released: bool,
 }
 
 // Aggregated workspace lint results; release via `workspace_lint_result_destroy`.
@@ -1127,19 +1128,24 @@ lint_workspace :: proc(
 		if has_coord_scratch {
 			arena.reset(&coord_scratch)
 		}
-		sf, sf_err := source.from_string(slot.source_id, slot.rel_path, slot.source_text, {})
-		if sf_err == nil {
-			rules_local := t.opts.rules
-			_ = lint_core.apply_suppressions(
-				slot.source_text,
-				&sf,
-				&slot.diags,
-				t.opts.parts,
-				&rules_local,
-				scratch_ptr,
-				alloc,
-				_dialect_to_suppression_mode(t.dialect),
-			)
+		if slot._source_released && len(slot.diags.items) > 0 {
+			_ensure_slot_source_text(&slot, t.abs_path, alloc)
+		}
+		if !slot._source_released {
+			sf, sf_err := source.from_string(slot.source_id, slot.rel_path, slot.source_text, {})
+			if sf_err == nil {
+				rules_local := t.opts.rules
+				_ = lint_core.apply_suppressions(
+					slot.source_text,
+					&sf,
+					&slot.diags,
+					t.opts.parts,
+					&rules_local,
+					scratch_ptr,
+					alloc,
+					_dialect_to_suppression_mode(t.dialect),
+				)
+			}
 		}
 
 		if t.opts.warnings_as_errors {
@@ -1187,19 +1193,47 @@ lint_workspace :: proc(
 // Internal Worker Pool & Pass Orchestration
 // =============================================================================
 
+@(private = "file")
+_LINT_MAX_WORKERS_CAP :: 32
+
 @(private = "file", require_results)
 _resolve_worker_count :: proc(requested_threads: int, file_count: int) -> int {
 	if file_count <= 1 {
 		return 1
 	}
+	cores := os.get_processor_core_count()
+	if cores <= 0 {
+		cores = _LINT_FALLBACK_CORES
+	}
 	if requested_threads <= 0 {
-		cores := os.get_processor_core_count()
-		if cores <= 0 {
-			cores = _LINT_FALLBACK_CORES
-		}
 		return min(file_count, clamp(cores, 1, _LINT_AUTO_MAX_WORKERS))
 	}
-	return min(file_count, max(requested_threads, 1))
+	hard_cap := min(max(cores * 2, 16), _LINT_MAX_WORKERS_CAP)
+	return min(file_count, clamp(requested_threads, 1, hard_cap))
+}
+
+@(private = "file", require_results)
+_has_suppression_directive :: proc(src: string) -> bool {
+	return strings.contains(src, "mimir-lint-disable") || strings.contains(src, "mimir-lint-enable")
+}
+
+@(private = "file")
+_ensure_slot_source_text :: proc(slot: ^Workspace_File_Result, abs_path: string, alloc: mem.Allocator) {
+	if slot == nil || !slot._source_released || slot.has_io_error {
+		return
+	}
+	raw, r_err := source.read_file_bounded(abs_path, MAX_FMT_LINT_FILE_BYTES, alloc)
+	if r_err != .None {
+		return
+	}
+	if !utf8.valid_string(string(raw)) {
+		if len(raw) > 0 {
+			delete(raw, alloc)
+		}
+		return
+	}
+	slot.source_text = string(raw)
+	slot._source_released = false
 }
 
 // Hard cap on input source file size (32 MiB) for `mimir lint` to prevent unbounded RAM allocation.
@@ -1378,21 +1412,14 @@ _lint_worker_entry :: proc(data: rawptr) {
 		target := &shared.targets[idx]
 		slot := &shared.results[idx]
 
-		file_too_large := false
-		if fi, st_err := os.stat(target.abs_path, alloc); st_err == nil {
-			file_too_large = fi.size > i64(MAX_FMT_LINT_FILE_BYTES)
-			os.file_info_delete(fi, alloc)
-		}
-		if file_too_large {
+		raw_bytes, r_err := source.read_file_bounded(target.abs_path, MAX_FMT_LINT_FILE_BYTES, alloc)
+		if r_err != .None {
 			slot.has_io_error = true
-			slot.read_err, _ = strings.clone("file exceeds maximum supported size (32 MiB)", alloc)
-			continue
-		}
-
-		raw_bytes, r_err := os.read_entire_file(target.abs_path, alloc)
-		if r_err != nil {
-			slot.has_io_error = true
-			slot.read_err, _ = strings.clone(os.error_string(r_err), alloc)
+			if r_err == .Too_Large {
+				slot.read_err, _ = strings.clone("file exceeds maximum supported size (32 MiB)", alloc)
+			} else {
+				slot.read_err, _ = strings.clone(source.bounded_read_error_string(r_err), alloc)
+			}
 			continue
 		}
 
@@ -1461,6 +1488,16 @@ _lint_worker_entry :: proc(data: rawptr) {
 			alloc,
 			slot.source_id,
 		)
+
+		// Release source buffer on clean files with no fixes, diagnostics, or suppression directives
+		// to keep workspace peak RSS bounded; later passes re-read lazily only if they emit a diag.
+		if !slot.fixed && len(slot.diags.items) == 0 && !_has_suppression_directive(src) {
+			if len(slot.source_text) > 0 {
+				delete(slot.source_text, alloc)
+				slot.source_text = ""
+			}
+			slot._source_released = true
+		}
 	}
 }
 
@@ -1494,7 +1531,7 @@ _ta_overlay_read_file :: proc(ud: rawptr, path: string, a: ^arena.Arena) -> (str
 		norm := resolver.normalize_path(a, path)
 		tidx, found := ctx.abs_to_target^[norm]
 		arena.temp_end(tmp)
-		if found && tidx >= 0 && tidx < len(ctx.files) && !ctx.files[tidx].has_io_error {
+		if found && tidx >= 0 && tidx < len(ctx.files) && !ctx.files[tidx].has_io_error && !ctx.files[tidx]._source_released {
 			if len(ctx.files[tidx].source_text) == 0 {
 				return "", true
 			}
@@ -1927,6 +1964,7 @@ _run_type_aware_pass :: proc(
 
 					slot := &files[tidx]
 					target := &opts.targets[tidx]
+					_ensure_slot_source_text(slot, target.abs_path, alloc)
 
 					diag.bag_reset(&check_bag)
 					for j in i ..< run_end {
@@ -2185,10 +2223,10 @@ _route_project_diag :: proc(
 		owned_rel, _ := strings.clone(rel, alloc)
 
 		src_text := ""
-		if raw, r_err := os.read_entire_file(owned_abs, alloc); r_err == nil {
+		if raw, r_err := source.read_file_bounded(owned_abs, MAX_FMT_LINT_FILE_BYTES, alloc); r_err == .None {
 			if utf8.valid_string(string(raw)) {
 				src_text = string(raw)
-			} else {
+			} else if len(raw) > 0 {
 				delete(raw, alloc)
 			}
 		}
@@ -2237,7 +2275,7 @@ _run_graph_passes :: proc(
 	preparsed, pp_err := make([dynamic]lint_unused.Preparsed_File, 0, len(files), alloc)
 	if pp_err == .None {
 		for &f in files {
-			if f.has_io_error || len(f.source_text) == 0 {
+			if f.has_io_error || f._source_released || len(f.source_text) == 0 {
 				continue
 			}
 			_, _ = append(&preparsed, lint_unused.Preparsed_File{

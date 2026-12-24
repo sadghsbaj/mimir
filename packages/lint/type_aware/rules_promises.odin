@@ -835,7 +835,7 @@ _check_await_thenable :: proc(ctx: ^_Lint_Ctx, wctx: ^ast.Walk_Ctx, aw: ^ast.Awa
 	if arg_t == ct.TYPE_NEVER || arg_t == ct.TYPE_SILENT_NEVER {
 		return
 	}
-	if contains_thenable(ta, ctx.chk, arg_t) {
+	if contains_thenable(ta, ctx.chk, arg_t) || _is_awaitable_thenable(ctx, ta, arg_t) {
 		return
 	}
 
@@ -894,6 +894,227 @@ _check_await_thenable :: proc(ctx: ^_Lint_Ctx, wctx: ^ast.Walk_Ctx, aw: ^ast.Awa
 		fix_edit = fix_edit,
 		fix_safety = .Suggestion,
 	)
+}
+
+@(private = "file")
+_AWAIT_THENABLE_MAX_DEPTH :: 12
+
+@(private = "file", require_results)
+_is_promise_symbol :: proc "contextless" (c: ^checker.Checker, sym_id: binder.Symbol_Id) -> bool {
+	if c == nil || sym_id == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	if (c.global_promise_sym != binder.SYMBOL_ID_NONE && sym_id == c.global_promise_sym) ||
+		(c.global_promise_like_sym != binder.SYMBOL_ID_NONE && sym_id == c.global_promise_like_sym) {
+		return true
+	}
+	name := _symbol_name_str(c, sym_id)
+	return name == "Promise" || name == "PromiseLike"
+}
+
+// Recognize interfaces/classes extending `Promise<T>` or `PromiseLike<T>` (including instantiated
+// generic references like `Task<V> extends Promise<V>`) and structural `PromiseLike<T>` types
+// having a callable `.then` property.
+@(private = "file", require_results)
+_is_awaitable_thenable :: proc(
+	ctx: ^_Lint_Ctx,
+	ta: ^ct.Type_Store,
+	tid: ct.Type_Id,
+	depth: int = 0,
+) -> bool {
+	if ctx == nil || ta == nil || depth >= _AWAIT_THENABLE_MAX_DEPTH || is_any_or_unknown_or_error(ta, tid) {
+		return false
+	}
+	c := ctx.chk
+	cur := unwrap_query_type(c, tid)
+	if is_any_or_unknown_or_error(ta, cur) {
+		return false
+	}
+	h := ct.store_header(ta, cur)
+	if h == nil {
+		return false
+	}
+
+	#partial switch h.kind {
+	case .Union:
+		u := ct.store_union(ta, cur)
+		if u == nil {
+			return false
+		}
+		u_types := u.types
+		for m in u_types {
+			if _is_awaitable_thenable(ctx, ta, m, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case .Intersection:
+		inter := ct.store_intersection(ta, cur)
+		if inter == nil {
+			return false
+		}
+		inter_types := inter.types
+		for m in inter_types {
+			if _is_awaitable_thenable(ctx, ta, m, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case .Type_Parameter:
+		con := checker.get_type_param_constraint(c, cur)
+		if con != ct.TYPE_NONE && con != cur {
+			return _is_awaitable_thenable(ctx, ta, con, depth + 1)
+		}
+		return false
+
+	case .Object:
+		if _is_promise_symbol(c, h.symbol) {
+			return true
+		}
+
+		// Generic type references (`Task<number>`): check target (`Task<V>`) and its heritage chain.
+		obj := ct.store_object(ta, cur)
+		if obj != nil && obj.target != ct.TYPE_NONE && obj.target != cur {
+			if _is_awaitable_thenable(ctx, ta, obj.target, depth + 1) {
+				return true
+			}
+		}
+
+		// Resolve members & explicit base types (`interface Task<V> extends Promise<V>`,
+		// `interface CustomThenable extends PromiseLike<T>`, `class Sub extends Promise<T>`).
+		checker.ensure_object_members_resolved(c, cur)
+		obj = ct.store_object(ta, cur)
+		if obj != nil {
+			bases := ct.object_base_types(ta, obj)
+			for base in bases {
+				if base != ct.TYPE_NONE && base != cur {
+					if _is_awaitable_thenable(ctx, ta, base, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+
+		// Structural `PromiseLike<T>`: callable `.then` property.
+		if prop, ok := checker.get_property_of_type(c, cur, c.atom_then); ok {
+			if _then_prop_is_callable(ctx, ta, prop.type_id) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_then_prop_is_callable :: proc(
+	ctx: ^_Lint_Ctx,
+	ta: ^ct.Type_Store,
+	prop_t: ct.Type_Id,
+	depth: int = 0,
+) -> bool {
+	if ctx == nil || ta == nil || prop_t == ct.TYPE_NONE || depth >= 6 {
+		return false
+	}
+	if prop_t == ct.TYPE_UNDEFINED || prop_t == ct.TYPE_NULL {
+		return false
+	}
+	c := ctx.chk
+	cur := unwrap_query_type(c, prop_t)
+	if is_any_or_unknown_or_error(ta, cur) {
+		return true
+	}
+	h := ct.store_header(ta, cur)
+	if h == nil {
+		return false
+	}
+	if h.kind == .Object && _symbol_name_str(c, h.symbol) == "Function" {
+		return true
+	}
+	sigs, serr := make([dynamic]ct.Sig_Id, 0, 4, ctx.work_alloc)
+	if serr != .None {
+		return false
+	}
+	defer delete(sigs)
+
+	collect_callee_signatures(c, cur, &sigs)
+	for sid in sigs {
+		sig := ct.store_signature(ta, sid)
+		if sig == nil {
+			continue
+		}
+		if len(sig.params) == 0 {
+			return true
+		}
+		p0 := sig.params[0].type_id
+		if is_any_or_unknown_or_error(ta, p0) || _then_param_is_callable(c, ta, p0, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_then_param_is_callable :: proc(
+	c: ^checker.Checker,
+	ta: ^ct.Type_Store,
+	tid: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if c == nil || ta == nil || tid == ct.TYPE_NONE || depth >= 6 {
+		return false
+	}
+	cur := unwrap_query_type(c, tid)
+	if is_any_or_unknown_or_error(ta, cur) {
+		return true
+	}
+	h := ct.store_header(ta, cur)
+	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Type_Parameter:
+		return true
+	case .Union:
+		u := ct.store_union(ta, cur)
+		if u == nil {
+			return false
+		}
+		u_types := u.types
+		for m in u_types {
+			if _then_param_is_callable(c, ta, m, depth + 1) {
+				return true
+			}
+		}
+	case .Intersection:
+		inter := ct.store_intersection(ta, cur)
+		if inter == nil {
+			return false
+		}
+		inter_types := inter.types
+		for m in inter_types {
+			if _then_param_is_callable(c, ta, m, depth + 1) {
+				return true
+			}
+		}
+	case .Object:
+		if _symbol_name_str(c, h.symbol) == "Function" {
+			return true
+		}
+		checker.ensure_object_members_resolved(c, cur)
+		obj := ct.store_object(ta, cur)
+		if obj != nil {
+			if len(ct.object_call_sigs(ta, obj)) > 0 {
+				return true
+			}
+			if obj.target != ct.TYPE_NONE && obj.target != cur {
+				return _then_param_is_callable(c, ta, obj.target, depth + 1)
+			}
+		}
+	}
+	return false
 }
 
 // =============================================================================

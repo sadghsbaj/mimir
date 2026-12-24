@@ -155,8 +155,8 @@ _parse_package_json :: proc(
 	tmp := arena.temp_begin(scratch)
 	defer arena.temp_end(tmp)
 
-	raw_bytes, read_err := os.read_entire_file(pkg_json_path, arena.allocator(scratch))
-	if read_err != nil || len(raw_bytes) == 0 {
+	raw_bytes, read_err := source.read_file_bounded(pkg_json_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, arena.allocator(scratch))
+	if read_err != .None || len(raw_bytes) == 0 {
 		return
 	}
 	text := string(raw_bytes)
@@ -428,8 +428,8 @@ _load_mimir_test_and_fuzz_patterns :: proc(
 	tmp := arena.temp_begin(scratch)
 	defer arena.temp_end(tmp)
 
-	raw_bytes, read_err := os.read_entire_file(mimir_toml_path, arena.allocator(scratch))
-	if read_err != nil || len(raw_bytes) == 0 {
+	raw_bytes, read_err := source.read_file_bounded(mimir_toml_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, arena.allocator(scratch))
+	if read_err != .None || len(raw_bytes) == 0 {
 		return
 	}
 	res := toml.parse_string(scratch, string(raw_bytes))
@@ -481,8 +481,8 @@ _collect_pnpm_workspace_globs :: proc(
 	tmp := arena.temp_begin(scratch)
 	defer arena.temp_end(tmp)
 
-	raw_bytes, read_err := os.read_entire_file(pnpm_path, arena.allocator(scratch))
-	if read_err != nil || len(raw_bytes) == 0 {
+	raw_bytes, read_err := source.read_file_bounded(pnpm_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, arena.allocator(scratch))
+	if read_err != .None || len(raw_bytes) == 0 {
 		return
 	}
 	res := yaml.parse_string(scratch, string(raw_bytes))
@@ -625,7 +625,7 @@ _visit_tsconfig :: proc(acc: ^_Tsconfig_Accum, raw_path: string, depth: int) {
 
 	// 1. Parse raw JSONC to capture `extends` (string or string[]), `references[].path`,
 	// and `compilerOptions.types` directly (even if an extended npm package isn't installed locally).
-	if raw_bytes, rerr := os.read_entire_file(resolved_path, scratch_alloc); rerr == nil && len(raw_bytes) > 0 {
+	if raw_bytes, rerr := source.read_file_bounded(resolved_path, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, scratch_alloc); rerr == .None && len(raw_bytes) > 0 {
 		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, resolved_path, string(raw_bytes), {})
 		if sf_err == nil {
 			jres := json.parse(acc.scratch, &sf, nil, json.JSON_OPTIONS_JSONC)
@@ -783,8 +783,8 @@ read_installed_pkg_bins :: proc(
 	for _ in 0 ..< 16 {
 		cand, c_err := arena.alloc_concat(scratch, cur, "/node_modules/", pkg_name, "/package.json")
 		if c_err == nil && os.exists(cand) {
-			raw_bytes, rerr := os.read_entire_file(cand, arena.allocator(scratch))
-			if rerr != nil || len(raw_bytes) == 0 {
+			raw_bytes, rerr := source.read_file_bounded(cand, source.DEFAULT_MAX_MANIFEST_FILE_BYTES, arena.allocator(scratch))
+			if rerr != .None || len(raw_bytes) == 0 {
 				return nil
 			}
 			sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, cand, string(raw_bytes), {})

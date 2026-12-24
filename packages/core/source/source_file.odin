@@ -3,6 +3,7 @@ package source
 
 import "base:intrinsics"
 import "core:hash/xxhash"
+import "core:io"
 import "core:mem"
 import "core:os"
 import "core:simd"
@@ -11,8 +12,9 @@ import "mimir:span"
 
 // Source size limit errors.
 Source_Limit_Error :: enum u8 {
-	None           = 0,
-	File_Too_Large = 1,
+	None             = 0,
+	File_Too_Large   = 1,
+	Not_Regular_File = 2,
 }
 
 // Unified source file loading / validation error.
@@ -61,16 +63,19 @@ from_string :: proc "contextless" (
 }
 
 // Read a source file from disk into allocator, cloning path and inferring Source_Descriptor unless overridden.
+// Enforces regular-file check (`O_NONBLOCK` + `S_IFREG`) and `max_bytes` cap (defaults to 32 MiB).
 @(require_results)
 load_file :: proc(
 	id: span.Source_Id,
 	path: string,
 	allocator: mem.Allocator,
 	desc_override: Maybe(Source_Descriptor) = nil,
+	max_bytes: int = DEFAULT_MAX_SOURCE_FILE_BYTES,
 ) -> (Source_File, Source_Error) {
-	raw_bytes, read_err := os.read_entire_file(path, allocator)
-	if read_err != nil {
-		return {}, read_err
+	effective_max := min(max_bytes, int(span.MAX_SOURCE_LEN))
+	raw_bytes, read_err := read_file_bounded(path, effective_max, allocator)
+	if read_err != .None {
+		return {}, _bounded_read_to_source_error(read_err)
 	}
 
 	if uint(len(raw_bytes)) > uint(span.MAX_SOURCE_LEN) {
@@ -102,6 +107,29 @@ load_file :: proc(
 		owns_text = true,
 		owns_path = true,
 	}, nil
+}
+
+@(private = "file", require_results)
+_bounded_read_to_source_error :: proc "contextless" (err: Bounded_Read_Error) -> Source_Error {
+	switch err {
+	case .None:
+		return nil
+	case .Invalid_Path:
+		return os.Error(os.General_Error.Invalid_Path)
+	case .Not_Found:
+		return os.Error(os.General_Error.Not_Exist)
+	case .Permission_Denied:
+		return os.Error(io.Error.Permission_Denied)
+	case .Not_Regular_File:
+		return Source_Limit_Error.Not_Regular_File
+	case .Too_Large:
+		return Source_Limit_Error.File_Too_Large
+	case .IO_Error:
+		return os.Error(io.Error.Unknown)
+	case .OOM:
+		return mem.Allocator_Error.Out_Of_Memory
+	}
+	return os.Error(io.Error.Unknown)
 }
 
 // Destroy line_index and release owned text/path buffers, zeroing sf.

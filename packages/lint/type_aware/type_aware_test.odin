@@ -2458,3 +2458,59 @@ export function unnecessaryFixedTuple(a: Touch, b: Touch): number {
 	defer diag.bag_destroy(&bag_bad)
 	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 8)
 }
+
+@(test)
+test_await_thenable_interface_extends_promise_and_promise_like :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_Await_Thenable)
+
+	// 1. Valid thenables: interfaces/classes extending Promise<T> or PromiseLike<T> and structural thenables -> 0 X15003!
+	valid_src := `
+interface Task<V> extends Promise<V> {
+	cancel(): void;
+}
+
+interface SubTask<V> extends Task<V> {
+	priority: number;
+}
+
+interface CustomThenable<T> extends PromiseLike<T> {
+	id: string;
+}
+
+interface StructuralThenable<T> {
+	then(onfulfilled?: (value: T) => void): void;
+}
+
+declare function startTask(): Task<number>;
+declare function startSubTask(): SubTask<string>;
+declare function getThenable(): CustomThenable<boolean>;
+declare function getStructural(): StructuralThenable<number>;
+
+export async function runAll(): Promise<void> {
+	const a = await startTask();
+	const b = await startSubTask();
+	const c = await getThenable();
+	const d = await getStructural();
+	void a; void b; void c; void d;
+}
+`
+	bag_ok := _lint_ts(valid_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_ok)
+	testing.expect_value(t, _count_code(&bag_ok, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 0)
+
+	// 2. Non-thenable values (plain primitive and object with non-callable `.then`) MUST still emit X15003!
+	bad_src := `
+interface FakeThenable {
+	then: number;
+}
+
+export async function runBad(n: number, fake: FakeThenable): Promise<void> {
+	await n;
+	await fake;
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 2)
+}

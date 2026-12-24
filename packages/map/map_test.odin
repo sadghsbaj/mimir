@@ -4523,6 +4523,75 @@ test_map_outline_signature_balanced_default_object_params :: proc(t: ^testing.T)
 	)
 }
 
+@(test)
+test_cold_build_chunked_batches_cross_batch_resolution :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-chunked-cold-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// Create > MAP_EXTRACT_BATCH_SIZE (512) files so cold build executes across 2 chunks
+	// reusing persistent worker output arenas, and verify cross-batch imports resolve cleanly.
+	TOTAL :: MAP_EXTRACT_BATCH_SIZE + 40
+	_write_project_file(
+		t,
+		root,
+		"src/f0000.ts",
+		"import { tailHelper } from \"./f0551\";\nexport function headHelper(): number { return tailHelper() + 1; }\n",
+	)
+	for i in 1 ..< TOTAL - 1 {
+		rel := fmt.aprintf("src/f%04d.ts", i, allocator = context.allocator)
+		body := fmt.aprintf("export const val_%04d = %d;\n", i, i, allocator = context.allocator)
+		_write_project_file(t, root, rel, body)
+		delete(rel, context.allocator)
+		delete(body, context.allocator)
+	}
+	_write_project_file(
+		t,
+		root,
+		"src/f0551.ts",
+		"import { headHelper } from \"./f0000\";\nexport function tailHelper(): number { return 41; }\nexport function callHead(): number { return headHelper(); }\n",
+	)
+
+	opts := Map_Options{project_root = root, threads = 4}
+	res, err := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err, Map_Error.None)
+	testing.expect_value(t, res.total_files, i64(TOTAL))
+	testing.expect_value(t, res.added_files, i64(TOTAL))
+	testing.expect_value(t, res.caveats.unresolved_edges, i64(0))
+	testing.expect(t, res.rebuilt)
+
+	// Verify batch 1 -> batch 2 edge & ref (`headHelper` calls `tailHelper`).
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		cerr := run_callers(strings.to_writer(&b), opts, Callers_Options{
+			target    = "tailHelper",
+			direction = .In,
+			depth     = 1,
+			format    = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, cerr, Map_Error.None)
+		testing.expectf(t, strings.contains(strings.to_string(b), "headHelper"), "expected cross-batch caller headHelper, got:\n%s", strings.to_string(b))
+	}
+	// Verify batch 2 -> batch 1 edge & ref (`callHead` calls `headHelper`).
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		cerr := run_callers(strings.to_writer(&b), opts, Callers_Options{
+			target    = "headHelper",
+			direction = .In,
+			depth     = 1,
+			format    = .Compact,
+		}, context.allocator)
+		testing.expect_value(t, cerr, Map_Error.None)
+		testing.expectf(t, strings.contains(strings.to_string(b), "callHead"), "expected cross-batch caller callHead, got:\n%s", strings.to_string(b))
+	}
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {

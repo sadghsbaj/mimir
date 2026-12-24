@@ -20,8 +20,14 @@ Type_Aware_Options :: struct {
 	rules: ^lint_core.Rule_Config,
 }
 
+// Memory budget watermark per checker instance during whole-program type-aware linting.
+// When exceeded between files, the checker is destroyed and re-initialized to cap RSS.
+TYPE_AWARE_CHECKER_BUDGET_BYTES :: uint(256 * mem.Megabyte)
+
 // Run all enabled type-aware `ts/*` rules over every eligible user source file in `prog`.
 // Skips lib files, `.d.ts` declaration files, external libs, and `node_modules`.
+// Type-checks and lints each file immediately, resetting `&chk` whenever estimated memory
+// exceeds `TYPE_AWARE_CHECKER_BUDGET_BYTES` (256 MiB) so large repos stay memory-bounded.
 // Maps diagnostics from preprocessed `.svelte` and `.astro` virtual TS back to host file spans.
 lint_checked_program :: proc(
 	prog: ^program.Program,
@@ -39,22 +45,88 @@ lint_checked_program :: proc(
 	if !_has_eligible_files(prog) {
 		return
 	}
+	if bag.allocator.procedure == nil && cap(bag.items) == 0 {
+		bag.truncated = true
+		return
+	}
+
+	// P11 aliasing guard: only bracket scratch_arena with temp_begin/temp_end when it does
+	// not alias `bag.allocator` or `alloc`.
+	use_scratch :=
+		scratch_arena != nil &&
+		bag.allocator.data != rawptr(scratch_arena) &&
+		alloc.data != rawptr(scratch_arena)
+
+	tmp: arena.Temp
+	work_alloc := alloc
+	if use_scratch {
+		tmp = arena.temp_begin(scratch_arena)
+		work_alloc = arena.allocator(scratch_arena)
+	}
+	defer if use_scratch {
+		arena.temp_end(tmp)
+	}
+
+	local_bag: diag.Diag_Bag
+	if init_err := diag.bag_init(&local_bag, diag.Bag_Options{unlimited = true}, work_alloc); init_err != .None {
+		bag.truncated = true
+		return
+	}
+	local_bag.owns_cloned_strings = true
+	defer if !use_scratch {
+		diag.bag_destroy(&local_bag)
+	}
+
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, work_alloc)
+	defer if !use_scratch {
+		ast.walk_ctx_destroy(&wctx)
+	}
 
 	chk: checker.Checker
 	if err := checker.checker_init(&chk, prog, nil, alloc); err != nil {
 		return
 	}
-	defer checker.checker_destroy(&chk)
+	checker_alive := true
+	defer if checker_alive {
+		checker.checker_destroy(&chk)
+	}
 
-	// Type-check every eligible user file to populate `chk.node_types` and symbol/flow caches.
+	files_in_chk := 0
 	for meta in prog.files {
 		if !_is_eligible_user_file(meta) {
 			continue
 		}
+
+		// Reset checker BEFORE starting the next file if memory budget was exceeded.
+		if files_in_chk > 0 && checker.checker_estimated_bytes(&chk) > TYPE_AWARE_CHECKER_BUDGET_BYTES {
+			checker.checker_destroy(&chk)
+			checker_alive = false
+			if err := checker.checker_init(&chk, prog, nil, alloc); err != nil {
+				break
+			}
+			checker_alive = true
+			files_in_chk = 0
+		}
+
 		checker.check_file(&chk, meta.file_id)
+		files_in_chk += 1
+
+		// Suppress any stray checker diagnostics during ad-hoc type queries while linting.
+		save_diags := chk.diags
+		chk.diags = nil
+		_lint_single_file(prog, &chk, meta, opts.rules, &local_bag, &wctx, work_alloc)
+		chk.diags = save_diags
 	}
 
-	lint_checked_program_with_checker(prog, &chk, opts, bag, scratch_arena, alloc)
+	if len(local_bag.items) > 0 {
+		if merge_err := diag.bag_merge_cloned(bag, &local_bag); merge_err != .None {
+			bag.truncated = true
+		}
+	}
+	if local_bag.truncated {
+		bag.truncated = true
+	}
 }
 
 // Run all enabled type-aware `ts/*` rules reusing an already-checked `Checker` on `prog`.

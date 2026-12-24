@@ -8,6 +8,9 @@ import "core:strings"
 import "mimir:arena"
 import json "../../json"
 
+// Hard cap on sourcemap JSON size (32 MiB) for inline base64/percent-encoded and external `.map` files.
+MAX_SOURCEMAP_BYTES :: 32 * mem.Megabyte
+
 // Single decoded SourceMap v3 mapping segment (0-based coordinates).
 Source_Map_Segment :: struct {
 	gen_col:    u32,
@@ -415,7 +418,7 @@ parse_sourcemap_json :: proc(
 	sm: Source_Map,
 	ok: bool,
 ) {
-	if a == nil || len(json_text) == 0 {
+	if a == nil || len(json_text) == 0 || len(json_text) > MAX_SOURCEMAP_BYTES {
 		return {}, false
 	}
 	local_scratch: arena.Arena
@@ -513,8 +516,13 @@ decode_inline_sourcemap_json :: proc(url: string, alloc: mem.Allocator) -> (json
 
 	is_base64 := strings.has_suffix(meta, ";base64") || strings.contains(meta, ";base64;")
 	if is_base64 {
+		// Base64 expands 3 bytes to 4 chars; reject oversized payloads before decoding.
+		max_b64_len :: (MAX_SOURCEMAP_BYTES / 3 + 1) * 4 + 4
+		if len(payload) > max_b64_len {
+			return "", false
+		}
 		decoded, derr := base64.decode(payload, allocator = alloc)
-		if derr != nil || len(decoded) == 0 {
+		if derr != nil || len(decoded) == 0 || len(decoded) > MAX_SOURCEMAP_BYTES {
 			if len(decoded) > 0 {
 				delete(decoded, alloc)
 			}
@@ -523,14 +531,21 @@ decode_inline_sourcemap_json :: proc(url: string, alloc: mem.Allocator) -> (json
 		return string(decoded), true
 	}
 
-	// Non-base64 URL percent-encoded JSON payload.
-	buf, berr := make([]u8, len(payload), alloc)
+	// Non-base64 URL percent-encoded JSON payload (each output byte is at most 3 input chars).
+	if len(payload) > MAX_SOURCEMAP_BYTES * 3 {
+		return "", false
+	}
+	buf, berr := make([]u8, min(len(payload), MAX_SOURCEMAP_BYTES), alloc)
 	if berr != .None {
 		return "", false
 	}
 	w := 0
 	i := 0
 	for i < len(payload) {
+		if w >= MAX_SOURCEMAP_BYTES {
+			delete(buf, alloc)
+			return "", false
+		}
 		ch := payload[i]
 		if ch == '%' && i + 2 < len(payload) {
 			hi := _sm_hex_val(payload[i + 1])

@@ -7,6 +7,7 @@ import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
 import "mimir:arena"
+import "mimir:source"
 import json "../../json"
 
 // Metadata recorded per script in `<run_dir>/sourcemaps*.ndjson` (or passed directly in tests).
@@ -331,6 +332,8 @@ _append_sourcemaps_ndjson :: proc(
 }
 
 // Parses all `v8-*.json` files and `sourcemaps*.ndjson` files in `run_dir` into a `Coverage_Report`.
+// Stream-parses `v8-*.json` files one-by-one (freeing each raw JSON blob immediately after parsing)
+// and enforces `MAX_COVERAGE_FILE_BYTES` (64 MiB) + regular-file checks on every read.
 // P1-9: Tolerates individual corrupt/truncated `v8-*.json` files instead of aborting the whole directory.
 @(require_results)
 parse_v8_coverage_dir :: proc(
@@ -378,17 +381,7 @@ parse_v8_coverage_dir :: proc(
 	}
 	defer delete(transforms_dyn)
 
-	blobs, berr := make([dynamic]string, 0, len(entries), alloc)
-	if berr != .None {
-		return {}, .OOM
-	}
-	defer {
-		for s in blobs {
-			delete(s, alloc)
-		}
-		delete(blobs)
-	}
-
+	// Pass 1: Load `sourcemaps*.ndjson` records one file at a time.
 	for fi in entries {
 		if fi.type != .Regular {
 			continue
@@ -399,11 +392,31 @@ parse_v8_coverage_dir :: proc(
 			if !jok {
 				continue
 			}
-			if data, rerr := os.read_entire_file(fp, alloc); rerr == nil {
-				_append_sourcemaps_ndjson(string(data), &sm_arena, &transforms_dyn)
-				delete(data, alloc)
+			if data, rerr := source.read_file_bounded(fp, MAX_COVERAGE_FILE_BYTES, alloc); rerr == .None {
+				if len(data) > 0 {
+					_append_sourcemaps_ndjson(string(data), &sm_arena, &transforms_dyn)
+					delete(data, alloc)
+				}
 			}
 			delete(fp, alloc)
+		}
+	}
+
+	opts := V8_Parse_Options{
+		project_root  = project_root,
+		transforms    = transforms_dyn[:],
+		include_tests = include_tests,
+	}
+
+	st: _V8_Stream_State
+	if init_err := _v8_stream_init(&st, opts, alloc); init_err != .None {
+		return {}, init_err
+	}
+	defer _v8_stream_destroy(&st)
+
+	// Pass 2: Stream-parse each `v8-*.json` file one-by-one, freeing its raw bytes immediately.
+	for fi in entries {
+		if fi.type != .Regular {
 			continue
 		}
 		if strings.has_prefix(fi.name, "v8-") && strings.has_suffix(fi.name, ".json") {
@@ -411,20 +424,324 @@ parse_v8_coverage_dir :: proc(
 			if !jok {
 				continue
 			}
-			data, rerr := os.read_entire_file(fp, alloc)
+			data, rerr := source.read_file_bounded(fp, MAX_COVERAGE_FILE_BYTES, alloc)
 			delete(fp, alloc)
-			if rerr != nil {
+			if rerr != .None {
 				continue
 			}
-			_, _ = append(&blobs, string(data))
+			if len(data) > 0 {
+				_v8_stream_feed_blob(&st, string(data))
+				delete(data, alloc)
+			}
 		}
 	}
 
-	return parse_v8_coverage(blobs[:], V8_Parse_Options{
-		project_root  = project_root,
-		transforms    = transforms_dyn[:],
-		include_tests = include_tests,
-	}, alloc)
+	return _v8_stream_finish(&st)
+}
+
+@(private = "file")
+_V8_Stream_State :: struct {
+	rep:               Coverage_Report,
+	canon_root:        string,
+	has_canon_root:    bool,
+	opts:              V8_Parse_Options,
+	sm_arena:          arena.Arena,
+	parse_scratch:     arena.Arena,
+	snap_arena:        arena.Arena,
+	parsed_transforms: []_Compiled_Transform,
+	script_groups:     map[string]^_Script_Group,
+	v8_sm_cache:       map[string]_V8_Source_Map_Cache_Entry,
+	non_empty_blobs:   int,
+	valid_blobs:       int,
+	bad_format_blobs:  int,
+	alloc:             mem.Allocator,
+	has_sm_arena:      bool,
+	has_parse_scratch: bool,
+	has_snap_arena:    bool,
+	has_groups:        bool,
+	has_sm_cache:      bool,
+}
+
+@(private = "file", require_results)
+_v8_stream_init :: proc(
+	st: ^_V8_Stream_State,
+	opts: V8_Parse_Options,
+	alloc: mem.Allocator,
+) -> Coverage_Error {
+	st^ = _V8_Stream_State{
+		opts  = opts,
+		alloc = alloc,
+	}
+	if !_coverage_report_init_arena(&st.rep, alloc) {
+		return .OOM
+	}
+	st.rep.provider = .Mimir_V8
+
+	canon_root, cr_ok := _canonicalize_path_alloc(opts.project_root, alloc)
+	st.canon_root = canon_root
+	st.has_canon_root = cr_ok
+
+	if len(opts.project_root) > 0 {
+		pr, perr := arena.alloc_string(st.rep._arena, canon_root if (cr_ok && len(canon_root) > 0) else opts.project_root)
+		if perr != nil {
+			_v8_stream_destroy(st)
+			return .OOM
+		}
+		st.rep.project_root = pr
+	}
+
+	if aerr := arena.init(&st.sm_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+		commit_size  = 128 * mem.Kilobyte,
+	}); aerr != nil {
+		_v8_stream_destroy(st)
+		return .OOM
+	}
+	st.has_sm_arena = true
+
+	// P2-5: Single resettable scratch arena reused across Stage 0 (sourcemap JSON),
+	// Stage 1 (V8 JSON), and Stage 2 (inline/external sourcemaps + AST parsing) to
+	// eliminate per-file VM arena mmap/munmap syscalls.
+	if aerr := arena.init(&st.parse_scratch, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+		commit_size  = 256 * mem.Kilobyte,
+	}); aerr != nil {
+		_v8_stream_destroy(st)
+		return .OOM
+	}
+	st.has_parse_scratch = true
+
+	parsed_transforms, pt_err := make([]_Compiled_Transform, len(opts.transforms), alloc)
+	if pt_err != .None {
+		_v8_stream_destroy(st)
+		return .OOM
+	}
+	st.parsed_transforms = parsed_transforms
+
+	for tr, i in opts.transforms {
+		ct := _Compiled_Transform{rec = tr}
+		if len(tr.map_json) > 0 {
+			sm, sm_ok := parse_sourcemap_json(&st.sm_arena, tr.map_json, alloc, &st.parse_scratch)
+			if sm_ok {
+				ct.sm = sm
+				ct.has_sm = true
+			}
+		}
+		st.parsed_transforms[i] = ct
+	}
+
+	if aerr := arena.init(&st.snap_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+		commit_size  = 128 * mem.Kilobyte,
+	}); aerr != nil {
+		_v8_stream_destroy(st)
+		return .OOM
+	}
+	st.has_snap_arena = true
+
+	script_groups, sg_err := make(map[string]^_Script_Group, 32, alloc)
+	if sg_err != .None {
+		_v8_stream_destroy(st)
+		return .OOM
+	}
+	st.script_groups = script_groups
+	st.has_groups = true
+
+	v8_sm_cache, smc_err := make(map[string]_V8_Source_Map_Cache_Entry, 32, alloc)
+	if smc_err != .None {
+		_v8_stream_destroy(st)
+		return .OOM
+	}
+	st.v8_sm_cache = v8_sm_cache
+	st.has_sm_cache = true
+
+	return .None
+}
+
+@(private = "file")
+_v8_stream_destroy :: proc(st: ^_V8_Stream_State) {
+	if st == nil {
+		return
+	}
+	alloc := st.alloc
+	if st.has_sm_cache {
+		delete(st.v8_sm_cache)
+	}
+	if st.has_groups {
+		for _, grp in st.script_groups {
+			_script_group_destroy(grp, alloc)
+		}
+		delete(st.script_groups)
+	}
+	if st.has_snap_arena {
+		arena.destroy(&st.snap_arena)
+	}
+	if st.parsed_transforms != nil {
+		delete(st.parsed_transforms, alloc)
+	}
+	if st.has_parse_scratch {
+		arena.destroy(&st.parse_scratch)
+	}
+	if st.has_sm_arena {
+		arena.destroy(&st.sm_arena)
+	}
+	if st.has_canon_root && len(st.canon_root) > 0 {
+		delete(st.canon_root, alloc)
+	}
+	if st.rep._arena != nil {
+		coverage_report_destroy(&st.rep)
+	}
+	st^ = {}
+}
+
+@(private = "file")
+_v8_stream_feed_blob :: proc(st: ^_V8_Stream_State, blob: string) {
+	if st == nil || len(strings.trim_space(blob)) == 0 {
+		return
+	}
+	st.non_empty_blobs += 1
+	arena.reset(&st.parse_scratch)
+
+	parsed := json.parse_string(&st.parse_scratch, blob, nil, json.Parse_Options{
+		allow_lone_surrogates = true,
+		max_depth             = 256,
+	})
+	if parsed.has_errors || parsed.doc == nil || !parsed.doc.has_root {
+		return
+	}
+	root_obj, root_ok := json.value_object(&parsed.doc.root)
+	if !root_ok {
+		st.bad_format_blobs += 1
+		return
+	}
+	scripts, has_res := json.object_get_array(root_obj, "result")
+	if !has_res {
+		st.bad_format_blobs += 1
+		return
+	}
+	st.valid_blobs += 1
+
+	if sm_cache_obj, has_smc := json.object_get_object(root_obj, "source-map-cache"); has_smc && sm_cache_obj != nil {
+		_collect_v8_source_map_cache(sm_cache_obj, &st.sm_arena, &st.v8_sm_cache, st.alloc)
+	}
+
+	for &script_val in scripts {
+		script_obj, sok := json.value_object(&script_val)
+		if !sok {
+			continue
+		}
+		_collect_v8_script_snapshot(script_obj, &st.snap_arena, &st.script_groups, st.alloc)
+	}
+}
+
+@(private = "file", require_results)
+_v8_stream_finish :: proc(st: ^_V8_Stream_State) -> (rep: Coverage_Report, err: Coverage_Error) {
+	if st.non_empty_blobs > 0 && st.valid_blobs == 0 {
+		return {}, .Invalid_Format if st.bad_format_blobs > 0 else .Invalid_JSON
+	}
+	if st.valid_blobs == 0 {
+		out := st.rep
+		st.rep = {}
+		return out, .None
+	}
+
+	alloc := st.alloc
+
+	// Stage 2: Merge each script's snapshots via true V8 range-tree merging (P0-4) and
+	// attribute to native Odin AST sites (`ast_accs`, primary path) or legacy line-based
+	// accumulators (`file_accs`, graceful fallback when original source is unavailable/unparseable).
+	ast_arena: arena.Arena
+	if aerr := arena.init(&ast_arena, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 4 * mem.Megabyte,
+		commit_size  = 128 * mem.Kilobyte,
+	}); aerr != nil {
+		return {}, .OOM
+	}
+	defer arena.destroy(&ast_arena)
+
+	ast_cache, ac_err := make(map[string]_Ast_Cache_Entry, 32, alloc)
+	if ac_err != .None {
+		return {}, .OOM
+	}
+	defer delete(ast_cache)
+
+	ast_accs, aa_err := make(map[string]^_Ast_File_Acc, 32, alloc)
+	if aa_err != .None {
+		return {}, .OOM
+	}
+	defer {
+		for _, acc in ast_accs {
+			_ast_file_acc_destroy(acc, alloc)
+		}
+		delete(ast_accs)
+	}
+
+	file_accs, fa_err := make(map[string]^_File_Acc, 32, alloc)
+	if fa_err != .None {
+		return {}, .OOM
+	}
+	defer {
+		for _, acc in file_accs {
+			_file_acc_destroy(acc, alloc)
+		}
+		delete(file_accs)
+	}
+
+	for _, grp in st.script_groups {
+		_merge_and_process_script_group(
+			grp,
+			st.parsed_transforms,
+			&st.v8_sm_cache,
+			st.opts.project_root,
+			st.canon_root,
+			st.opts.include_tests,
+			&st.sm_arena,
+			&ast_arena,
+			&st.parse_scratch,
+			st.rep._arena,
+			&ast_cache,
+			&ast_accs,
+			&file_accs,
+			alloc,
+		)
+	}
+
+	// Stage 3: Materialize sorted `File_Coverage` slice into `st.rep._arena`.
+	files_dyn, fd_err := make([dynamic]File_Coverage, 0, len(ast_accs) + len(file_accs), alloc)
+	if fd_err != .None {
+		return {}, .OOM
+	}
+	defer delete(files_dyn)
+
+	for rel_path, acc in ast_accs {
+		fc := _finalize_ast_file_acc(st.rep._arena, rel_path, acc, alloc)
+		_, _ = append(&files_dyn, fc)
+	}
+	for rel_path, acc in file_accs {
+		if _, has_ast := ast_accs[rel_path]; has_ast {
+			continue
+		}
+		fc := _finalize_file_acc(st.rep._arena, rel_path, acc, alloc)
+		_, _ = append(&files_dyn, fc)
+	}
+
+	if len(files_dyn) > 0 {
+		sort_coverage_files(files_dyn[:])
+		cloned, cerr := arena.alloc_slice_clone(st.rep._arena, files_dyn[:])
+		if cerr != nil {
+			return {}, .OOM
+		}
+		st.rep.files = cloned
+	}
+	st.rep.totals = compute_coverage_totals(st.rep.files)
+
+	out := st.rep
+	st.rep = {}
+	return out, .None
 }
 
 // Path B: Parses and merges one or more V8 `ScriptCoverage` JSON blobs (`{"result":[...]}`)
@@ -440,251 +757,36 @@ parse_v8_coverage :: proc(
 	rep: Coverage_Report,
 	err: Coverage_Error,
 ) {
-	if !_coverage_report_init_arena(&rep, alloc) {
-		return {}, .OOM
-	}
-	rep.provider = .Mimir_V8
-
-	canon_root, cr_ok := _canonicalize_path_alloc(opts.project_root, alloc)
-	defer if cr_ok && len(canon_root) > 0 {
-		delete(canon_root, alloc)
-	}
-
-	if len(opts.project_root) > 0 {
-		pr, perr := arena.alloc_string(rep._arena, canon_root if (cr_ok && len(canon_root) > 0) else opts.project_root)
-		if perr != nil {
-			coverage_report_destroy(&rep)
+	if len(v8_json_blobs) == 0 {
+		if !_coverage_report_init_arena(&rep, alloc) {
 			return {}, .OOM
 		}
-		rep.project_root = pr
-	}
-
-	if len(v8_json_blobs) == 0 {
+		rep.provider = .Mimir_V8
+		canon_root, cr_ok := _canonicalize_path_alloc(opts.project_root, alloc)
+		defer if cr_ok && len(canon_root) > 0 {
+			delete(canon_root, alloc)
+		}
+		if len(opts.project_root) > 0 {
+			pr, perr := arena.alloc_string(rep._arena, canon_root if (cr_ok && len(canon_root) > 0) else opts.project_root)
+			if perr != nil {
+				coverage_report_destroy(&rep)
+				return {}, .OOM
+			}
+			rep.project_root = pr
+		}
 		return rep, .None
 	}
 
-	sm_arena: arena.Arena
-	if aerr := arena.init(&sm_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 4 * mem.Megabyte,
-		commit_size  = 128 * mem.Kilobyte,
-	}); aerr != nil {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
+	st: _V8_Stream_State
+	if init_err := _v8_stream_init(&st, opts, alloc); init_err != .None {
+		return {}, init_err
 	}
-	defer arena.destroy(&sm_arena)
-
-	// P2-5: Single resettable scratch arena reused across Stage 0 (sourcemap JSON),
-	// Stage 1 (V8 JSON), and Stage 2 (inline/external sourcemaps + AST parsing) to
-	// eliminate per-file VM arena mmap/munmap syscalls.
-	parse_scratch: arena.Arena
-	if aerr := arena.init(&parse_scratch, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 4 * mem.Megabyte,
-		commit_size  = 256 * mem.Kilobyte,
-	}); aerr != nil {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer arena.destroy(&parse_scratch)
-
-	parsed_transforms, pt_err := make([]_Compiled_Transform, len(opts.transforms), alloc)
-	if pt_err != .None {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer delete(parsed_transforms, alloc)
-
-	for tr, i in opts.transforms {
-		ct := _Compiled_Transform{rec = tr}
-		if len(tr.map_json) > 0 {
-			sm, sm_ok := parse_sourcemap_json(&sm_arena, tr.map_json, alloc, &parse_scratch)
-			if sm_ok {
-				ct.sm = sm
-				ct.has_sm = true
-			}
-		}
-		parsed_transforms[i] = ct
-	}
-
-	// Stage 1: Parse all non-corrupt V8 JSON blobs into normalized per-script snapshot groups.
-	// P1-9: Tolerate individual truncated/corrupt `v8-*.json` blobs when multiple blobs exist.
-	snap_arena: arena.Arena
-	if aerr := arena.init(&snap_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 4 * mem.Megabyte,
-		commit_size  = 128 * mem.Kilobyte,
-	}); aerr != nil {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer arena.destroy(&snap_arena)
-
-	script_groups, sg_err := make(map[string]^_Script_Group, 32, alloc)
-	if sg_err != .None {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer {
-		for _, grp in script_groups {
-			_script_group_destroy(grp, alloc)
-		}
-		delete(script_groups)
-	}
-
-	v8_sm_cache, smc_err := make(map[string]_V8_Source_Map_Cache_Entry, 32, alloc)
-	if smc_err != .None {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer delete(v8_sm_cache)
-
-	non_empty_blobs := 0
-	valid_blobs := 0
-	bad_format_blobs := 0
+	defer _v8_stream_destroy(&st)
 
 	for blob in v8_json_blobs {
-		if len(strings.trim_space(blob)) == 0 {
-			continue
-		}
-		non_empty_blobs += 1
-		arena.reset(&parse_scratch)
-
-		parsed := json.parse_string(&parse_scratch, blob, nil, json.Parse_Options{
-			allow_lone_surrogates = true,
-			max_depth             = 256,
-		})
-		if parsed.has_errors || parsed.doc == nil || !parsed.doc.has_root {
-			continue
-		}
-		root_obj, root_ok := json.value_object(&parsed.doc.root)
-		if !root_ok {
-			bad_format_blobs += 1
-			continue
-		}
-		scripts, has_res := json.object_get_array(root_obj, "result")
-		if !has_res {
-			bad_format_blobs += 1
-			continue
-		}
-		valid_blobs += 1
-
-		if sm_cache_obj, has_smc := json.object_get_object(root_obj, "source-map-cache"); has_smc && sm_cache_obj != nil {
-			_collect_v8_source_map_cache(sm_cache_obj, &sm_arena, &v8_sm_cache, alloc)
-		}
-
-		for &script_val in scripts {
-			script_obj, sok := json.value_object(&script_val)
-			if !sok {
-				continue
-			}
-			_collect_v8_script_snapshot(script_obj, &snap_arena, &script_groups, alloc)
-		}
+		_v8_stream_feed_blob(&st, blob)
 	}
-
-	if non_empty_blobs > 0 && valid_blobs == 0 {
-		coverage_report_destroy(&rep)
-		return {}, .Invalid_Format if bad_format_blobs > 0 else .Invalid_JSON
-	}
-	if valid_blobs == 0 {
-		return rep, .None
-	}
-
-	// Stage 2: Merge each script's snapshots via true V8 range-tree merging (P0-4) and
-	// attribute to native Odin AST sites (`ast_accs`, primary path) or legacy line-based
-	// accumulators (`file_accs`, graceful fallback when original source is unavailable/unparseable).
-	ast_arena: arena.Arena
-	if aerr := arena.init(&ast_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 4 * mem.Megabyte,
-		commit_size  = 128 * mem.Kilobyte,
-	}); aerr != nil {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer arena.destroy(&ast_arena)
-
-	ast_cache, ac_err := make(map[string]_Ast_Cache_Entry, 32, alloc)
-	if ac_err != .None {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer delete(ast_cache)
-
-	ast_accs, aa_err := make(map[string]^_Ast_File_Acc, 32, alloc)
-	if aa_err != .None {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer {
-		for _, acc in ast_accs {
-			_ast_file_acc_destroy(acc, alloc)
-		}
-		delete(ast_accs)
-	}
-
-	file_accs, fa_err := make(map[string]^_File_Acc, 32, alloc)
-	if fa_err != .None {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer {
-		for _, acc in file_accs {
-			_file_acc_destroy(acc, alloc)
-		}
-		delete(file_accs)
-	}
-
-	for _, grp in script_groups {
-		_merge_and_process_script_group(
-			grp,
-			parsed_transforms,
-			&v8_sm_cache,
-			opts.project_root,
-			canon_root,
-			opts.include_tests,
-			&sm_arena,
-			&ast_arena,
-			&parse_scratch,
-			rep._arena,
-			&ast_cache,
-			&ast_accs,
-			&file_accs,
-			alloc,
-		)
-	}
-
-	// Stage 3: Materialize sorted `File_Coverage` slice into `rep._arena`.
-	files_dyn, fd_err := make([dynamic]File_Coverage, 0, len(ast_accs) + len(file_accs), alloc)
-	if fd_err != .None {
-		coverage_report_destroy(&rep)
-		return {}, .OOM
-	}
-	defer delete(files_dyn)
-
-	for rel_path, acc in ast_accs {
-		fc := _finalize_ast_file_acc(rep._arena, rel_path, acc, alloc)
-		_, _ = append(&files_dyn, fc)
-	}
-	for rel_path, acc in file_accs {
-		if _, has_ast := ast_accs[rel_path]; has_ast {
-			continue
-		}
-		fc := _finalize_file_acc(rep._arena, rel_path, acc, alloc)
-		_, _ = append(&files_dyn, fc)
-	}
-
-	if len(files_dyn) > 0 {
-		sort_coverage_files(files_dyn[:])
-		cloned, cerr := arena.alloc_slice_clone(rep._arena, files_dyn[:])
-		if cerr != nil {
-			coverage_report_destroy(&rep)
-			return {}, .OOM
-		}
-		rep.files = cloned
-	}
-	rep.totals = compute_coverage_totals(rep.files)
-	return rep, .None
+	return _v8_stream_finish(&st)
 }
 
 // =============================================================================
@@ -1298,8 +1400,8 @@ _merge_and_process_script_group :: proc(
 		code = tr.rec.code
 	} else if !has_v8_cache {
 		disk_path := _strip_url_scheme_and_query(raw_file)
-		if os.is_file(disk_path) {
-			if data, rerr := os.read_entire_file(disk_path, alloc); rerr == nil {
+		if len(disk_path) > 0 {
+			if data, rerr := source.read_file_bounded(disk_path, MAX_COVERAGE_FILE_BYTES, alloc); rerr == .None && len(data) > 0 {
 				owned_code = data
 				code = string(data)
 			}
@@ -1353,8 +1455,8 @@ _merge_and_process_script_group :: proc(
 			} else {
 				ext_map_path := resolve_sourcemap_source_path(sm_arena, "", sm_url, script_dir, alloc)
 				ext_clean := _strip_url_scheme_and_query(ext_map_path)
-				if len(ext_clean) > 0 && os.is_file(ext_clean) {
-					if mbytes, merr := os.read_entire_file(ext_clean, alloc); merr == nil {
+				if len(ext_clean) > 0 {
+					if mbytes, merr := source.read_file_bounded(ext_clean, MAX_SOURCEMAP_BYTES, alloc); merr == .None && len(mbytes) > 0 {
 						owned_sm_json = string(mbytes)
 						sm_json_str = owned_sm_json
 						map_dir = _dir_of_path(ext_clean)
@@ -2458,8 +2560,8 @@ _get_or_parse_ast_sites :: proc(
 	// 1. For sourcemapped sources (or when inline_source is empty), read workspace source from disk.
 	if len(orig_text) == 0 {
 		clean_raw := _strip_url_scheme_and_query(raw_orig_path)
-		if len(clean_raw) > 0 && os.is_file(clean_raw) {
-			if data, rerr := os.read_entire_file(clean_raw, alloc); rerr == nil {
+		if len(clean_raw) > 0 {
+			if data, rerr := source.read_file_bounded(clean_raw, MAX_COVERAGE_FILE_BYTES, alloc); rerr == .None && len(data) > 0 {
 				disk_bytes = data
 				orig_text = string(data)
 			}
@@ -2467,22 +2569,18 @@ _get_or_parse_ast_sites :: proc(
 	}
 	if len(orig_text) == 0 && len(project_root) > 0 {
 		if joined, jok := _join_path_alloc(project_root, rel_path, alloc); jok {
-			if os.is_file(joined) {
-				if data, rerr := os.read_entire_file(joined, alloc); rerr == nil {
-					disk_bytes = data
-					orig_text = string(data)
-				}
+			if data, rerr := source.read_file_bounded(joined, MAX_COVERAGE_FILE_BYTES, alloc); rerr == .None && len(data) > 0 {
+				disk_bytes = data
+				orig_text = string(data)
 			}
 			delete(joined, alloc)
 		}
 	}
 	if len(orig_text) == 0 && len(canon_root) > 0 && canon_root != project_root {
 		if joined, jok := _join_path_alloc(canon_root, rel_path, alloc); jok {
-			if os.is_file(joined) {
-				if data, rerr := os.read_entire_file(joined, alloc); rerr == nil {
-					disk_bytes = data
-					orig_text = string(data)
-				}
+			if data, rerr := source.read_file_bounded(joined, MAX_COVERAGE_FILE_BYTES, alloc); rerr == .None && len(data) > 0 {
+				disk_bytes = data
+				orig_text = string(data)
 			}
 			delete(joined, alloc)
 		}

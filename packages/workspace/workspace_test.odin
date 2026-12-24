@@ -1217,3 +1217,114 @@ test_walk_workspace_collect_stat :: proc(t: ^testing.T) {
 		)
 	}
 }
+
+@(test)
+test_walk_workspace_symlink_dag_bomb_max_entries_and_git_skip :: proc(t: ^testing.T) {
+	// 1. Defeat an exponential 2^18 symlink DAG bomb when `follow_symlinks = true`!
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin {
+		dag_root := _make_temp_workspace(t, "mimir-ws-dag-bomb-")
+		defer {
+			_ = os.remove_all(dag_root)
+			delete(dag_root, context.allocator)
+		}
+
+		// Build 18-level DAG: level_i has two symlinks `a` and `b` pointing to `level_{i+1}`.
+		// Zero cycles, 2^18 = 262,144 logical paths to the empty leaf directory!
+		LEVELS :: 18
+		level_dirs: [LEVELS + 1]string
+		defer {
+			for d in level_dirs {
+				delete(d, context.allocator)
+			}
+		}
+		for i in 0 ..= LEVELS {
+			name_buf: [32]u8
+			b := strings.builder_from_bytes(name_buf[:])
+			strings.write_string(&b, "l")
+			strings.write_int(&b, i)
+			sub, jerr := os.join_path({dag_root, strings.to_string(b)}, context.allocator)
+			testing.expect_value(t, jerr, nil)
+			testing.expect_value(t, os.make_directory_all(sub), nil)
+			level_dirs[i] = sub
+		}
+		for i in 0 ..< LEVELS {
+			link_a, e1 := os.join_path({level_dirs[i], "a"}, context.allocator)
+			link_b, e2 := os.join_path({level_dirs[i], "b"}, context.allocator)
+			testing.expect_value(t, e1, nil)
+			testing.expect_value(t, e2, nil)
+			testing.expect_value(t, os.symlink(level_dirs[i + 1], link_a), nil)
+			testing.expect_value(t, os.symlink(level_dirs[i + 1], link_b), nil)
+			delete(link_a, context.allocator)
+			delete(link_b, context.allocator)
+		}
+
+		t0 := time.tick_now()
+		dag_res, dag_err := walk_workspace(Walk_Options{
+			root_dir        = level_dirs[0],
+			follow_symlinks = true,
+			max_depth       = 64,
+		}, context.allocator)
+		elapsed_ms := time.duration_milliseconds(time.tick_since(t0))
+		testing.expect_value(t, dag_err, Walk_Error.None)
+		defer walk_result_destroy(&dag_res)
+		testing.expect(t, dag_res.skipped_dir_visit_limit > 0, "symlink DAG bomb must trip MAX_FOLLOWED_DIR_VISITS cap")
+		testing.expectf(t, elapsed_ms < 5000.0, "symlink DAG bomb must terminate quickly, took %.1fms", elapsed_ms)
+	}
+
+	// 2. Enforce `max_entries` cap AND always hard-skip `.git` subdirectories unless targeted as root_dir!
+	cap_root := _make_temp_workspace(t, "mimir-ws-caps-git-")
+	defer {
+		_ = os.remove_all(cap_root)
+		delete(cap_root, context.allocator)
+	}
+
+	_write_temp_file(t, cap_root, ".git/HEAD", "ref: refs/heads/main\n")
+	_write_temp_file(t, cap_root, "nested/.git/config", "[core]\n")
+	for i in 0 ..< 12 {
+		nb: [32]u8
+		b := strings.builder_from_bytes(nb[:])
+		strings.write_string(&b, "src/file_")
+		if i < 10 {
+			strings.write_byte(&b, '0')
+		}
+		strings.write_int(&b, i)
+		strings.write_string(&b, ".ts")
+		_write_temp_file(t, cap_root, strings.to_string(b), "export const x = 1;\n")
+	}
+
+	// Walk with no ignore globs and respect_gitignore=false: `.git` MUST still be hard-skipped!
+	res_all, err_all := walk_workspace(Walk_Options{
+		root_dir          = cap_root,
+		respect_gitignore = false,
+	}, context.allocator)
+	testing.expect_value(t, err_all, Walk_Error.None)
+	defer walk_result_destroy(&res_all)
+	testing.expect_value(t, len(res_all.entries), 12)
+	for ent in res_all.entries {
+		testing.expectf(t, !strings.contains(ent.rel_path, ".git"), "must hard-skip .git, found %q", ent.rel_path)
+	}
+
+	// Explicitly targeting `<cap_root>/.git` as `root_dir` still walks its files.
+	git_dir, gerr := os.join_path({cap_root, ".git"}, context.allocator)
+	testing.expect_value(t, gerr, nil)
+	defer delete(git_dir, context.allocator)
+	res_git, err_git := walk_workspace(Walk_Options{
+		root_dir          = git_dir,
+		respect_gitignore = false,
+	}, context.allocator)
+	testing.expect_value(t, err_git, Walk_Error.None)
+	defer walk_result_destroy(&res_git)
+	testing.expect_value(t, len(res_git.entries), 1)
+	testing.expect_value(t, res_git.entries[0].rel_path, "HEAD")
+
+	// Walk with `max_entries = 5`: strictly caps returned entries at 5 and reports skipped_entry_limit > 0.
+	res_cap, err_cap := walk_workspace(Walk_Options{
+		root_dir          = cap_root,
+		respect_gitignore = false,
+		max_entries       = 5,
+	}, context.allocator)
+	testing.expect_value(t, err_cap, Walk_Error.None)
+	defer walk_result_destroy(&res_cap)
+	testing.expect_value(t, len(res_cap.entries), 5)
+	testing.expect(t, res_cap.skipped_entry_limit > 0, "expected skipped_entry_limit > 0 when max_entries is exceeded")
+}

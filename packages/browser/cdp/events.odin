@@ -219,6 +219,66 @@ session_telemetry_register :: proc(c: ^Client, session_id: string) {
 	sync.mutex_unlock(&c.sessions_mu)
 }
 
+@(private = "file")
+CDP_MAP_CAP :: 2048
+
+@(private = "file")
+evict_oldest_target_locked :: proc(c: ^Client) {
+	if len(c.targets) < CDP_MAP_CAP {
+		return
+	}
+	oldest_k := ""
+	oldest_seq: u64 = max(u64)
+	found := false
+	for k, v in c.targets {
+		if !found || v.seq < oldest_seq {
+			oldest_k = k
+			oldest_seq = v.seq
+			found = true
+		}
+	}
+	if found {
+		if ti, ok := c.targets[oldest_k]; ok {
+			delete_key(&c.targets, oldest_k)
+			delete(oldest_k, c.allocator)
+			delete(ti.target_id, c.allocator)
+			delete(ti.target_type, c.allocator)
+			delete(ti.title, c.allocator)
+			delete(ti.url, c.allocator)
+			delete(ti.browser_context_id, c.allocator)
+			delete(ti.opener_id, c.allocator)
+		}
+	}
+}
+
+@(private = "file")
+evict_oldest_child_frame_locked :: proc(c: ^Client) {
+	if len(c.child_frames) < CDP_MAP_CAP {
+		return
+	}
+	oldest_k := ""
+	oldest_seq: u64 = max(u64)
+	found := false
+	for k, v in c.child_frames {
+		if !found || v.seq < oldest_seq {
+			oldest_k = k
+			oldest_seq = v.seq
+			found = true
+		}
+	}
+	if found {
+		if cf, ok := c.child_frames[oldest_k]; ok {
+			delete_key(&c.child_frames, oldest_k)
+			delete(oldest_k, c.allocator)
+			delete(cf.parent_session_id, c.allocator)
+			delete(cf.session_id, c.allocator)
+			delete(cf.target_id, c.allocator)
+			delete(cf.url, c.allocator)
+			delete(cf.title, c.allocator)
+		}
+	}
+}
+
 // Safely remove a session's telemetry without risking UAF against concurrent reader_loop events!
 session_telemetry_remove :: proc(c: ^Client, session_id: string) {
 	if c == nil {
@@ -229,6 +289,20 @@ session_telemetry_remove :: proc(c: ^Client, session_id: string) {
 
 	sync.mutex_lock(&c.sessions_mu)
 	if _, already := c.removed_sessions[session_id]; !already {
+		for len(c.removed_sessions) >= CDP_MAP_CAP {
+			evict_k := ""
+			has_evict := false
+			for k in c.removed_sessions {
+				evict_k = k
+				has_evict = true
+				break
+			}
+			if !has_evict {
+				break
+			}
+			delete_key(&c.removed_sessions, evict_k)
+			delete(evict_k, c.allocator)
+		}
 		if rk, err := strings.clone(session_id, c.allocator); err == .None {
 			c.removed_sessions[rk] = {}
 		}
@@ -1731,6 +1805,7 @@ upsert_target_info :: proc(
 		return
 	}
 
+	evict_oldest_target_locked(c)
 	c.targets_seq += 1
 	k_c, kerr := strings.clone(target_id, c.allocator)
 	if kerr != .None {
@@ -1871,6 +1946,7 @@ register_child_frame :: proc(
 		prev.title, _ = strings.clone(title, c.allocator)
 		return
 	}
+	evict_oldest_child_frame_locked(c)
 	k_c, kerr := strings.clone(child_session_id, c.allocator)
 	if kerr != .None {
 		return

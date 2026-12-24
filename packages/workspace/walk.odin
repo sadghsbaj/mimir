@@ -10,6 +10,9 @@ import "mimir:arena"
 
 DEFAULT_MAX_WALK_DEPTH :: 64
 MAX_ALLOWED_WALK_DEPTH :: 256
+DEFAULT_MAX_WALK_ENTRIES :: 200_000
+MAX_FOLLOWED_DIR_VISITS :: 50_000
+MAX_FOLLOWED_PER_INO_VISITS :: 16
 
 @(private = "package")
 _MAX_GITIGNORE_FILE_BYTES :: 4 * 1024 * 1024
@@ -28,6 +31,7 @@ Walk_Options :: struct {
 	skip_rel_dirs:     []string,
 	respect_gitignore: bool,
 	max_depth:         int,
+	max_entries:       int,
 	follow_symlinks:   bool,
 	// When true, populate stat metadata (`size_bytes`, `mtime_ns`, `ctime_ns`,
 	// `dev`, `ino`, `has_stat`) on every emitted `Walk_Entry`. Defaults to
@@ -58,11 +62,13 @@ Walk_Error :: enum u8 {
 }
 
 Walk_Result :: struct {
-	entries:                []Walk_Entry,
-	skipped_symlink_cycles: u32,
-	skipped_depth_limit:    u32,
-	allocator:              mem.Allocator,
-	_arena:                 arena.Arena,
+	entries:                 []Walk_Entry,
+	skipped_symlink_cycles:  u32,
+	skipped_depth_limit:     u32,
+	skipped_entry_limit:     u32,
+	skipped_dir_visit_limit: u32,
+	allocator:               mem.Allocator,
+	_arena:                  arena.Arena,
 }
 
 // Walks `opts.root_dir` deterministically, applying `opts.ignore`, optional `.gitignore`
@@ -89,6 +95,11 @@ walk_workspace :: proc(
 		effective_max_depth = DEFAULT_MAX_WALK_DEPTH
 	} else if effective_max_depth < 0 || effective_max_depth > MAX_ALLOWED_WALK_DEPTH {
 		return {}, .Depth_Limit
+	}
+
+	effective_max_entries := opts.max_entries
+	if effective_max_entries <= 0 {
+		effective_max_entries = DEFAULT_MAX_WALK_ENTRIES
 	}
 
 	// Validate globs upfront so invalid globs report `.Invalid_Glob` distinctly from `.OOM`.
@@ -197,6 +208,16 @@ walk_workspace :: proc(
 	}
 	defer delete(ancestors)
 
+	visited_dirs: map[_Dev_Ino]u32
+	if opts.follow_symlinks {
+		vd, vd_err := make(map[_Dev_Ino]u32, 64, allocator)
+		if vd_err != .None {
+			return {}, .OOM
+		}
+		visited_dirs = vd
+	}
+	defer delete(visited_dirs)
+
 	entries, ent_err := make([dynamic]Walk_Entry, 0, 64, allocator)
 	if ent_err != .None {
 		return {}, .OOM
@@ -204,24 +225,28 @@ walk_workspace :: proc(
 	defer delete(entries)
 
 	ctx := _Walk_Context{
-		arena             = &res._arena,
-		include_set       = include_set,
-		ignore_set        = ignore_set,
-		skip_rel_dirs     = skip_dirs[:],
-		has_include       = len(opts.include) > 0,
-		respect_gitignore = opts.respect_gitignore,
-		follow_symlinks   = opts.follow_symlinks,
-		collect_stat      = opts.collect_stat,
-		max_depth         = effective_max_depth,
-		gitignore         = gi_matcher,
-		ancestors         = ancestors,
-		entries           = entries,
-		scratch_alloc     = allocator,
+		arena                   = &res._arena,
+		include_set             = include_set,
+		ignore_set              = ignore_set,
+		skip_rel_dirs           = skip_dirs[:],
+		has_include             = len(opts.include) > 0,
+		respect_gitignore       = opts.respect_gitignore,
+		follow_symlinks         = opts.follow_symlinks,
+		collect_stat            = opts.collect_stat,
+		max_depth               = effective_max_depth,
+		max_entries             = effective_max_entries,
+		max_followed_dir_visits = MAX_FOLLOWED_DIR_VISITS,
+		gitignore               = gi_matcher,
+		ancestors               = ancestors,
+		visited_dirs            = visited_dirs,
+		entries                 = entries,
+		scratch_alloc           = allocator,
 	}
 	defer {
-		// Sync dynamic array headers back for outer defers in case they reallocated.
+		// Sync dynamic array / map headers back for outer defers in case they reallocated.
 		gi_matcher = ctx.gitignore
 		ancestors = ctx.ancestors
+		visited_dirs = ctx.visited_dirs
 		entries = ctx.entries
 	}
 
@@ -254,6 +279,8 @@ walk_workspace :: proc(
 	res.entries = final_entries
 	res.skipped_symlink_cycles = ctx.skipped_symlink_cycles
 	res.skipped_depth_limit = ctx.skipped_depth_limit
+	res.skipped_entry_limit = ctx.skipped_entry_limit
+	res.skipped_dir_visit_limit = ctx.skipped_dir_visit_limit
 	success = true
 	return res, .None
 }
@@ -306,23 +333,30 @@ _File_Stat :: struct {
 
 @(private = "package")
 _Walk_Context :: struct {
-	arena:                  ^arena.Arena,
-	include_set:            Glob_Set,
-	ignore_set:             Glob_Set,
-	skip_rel_dirs:          []string,
-	has_include:            bool,
-	respect_gitignore:      bool,
-	follow_symlinks:        bool,
-	collect_stat:           bool,
-	max_depth:              int,
-	gitignore:              Gitignore_Matcher,
-	ancestors:              [dynamic]_Dev_Ino,
-	entries:                [dynamic]Walk_Entry,
-	skipped_symlink_cycles: u32,
-	skipped_depth_limit:    u32,
-	oom:                    bool,
-	root_io_error:          bool,
-	scratch_alloc:          mem.Allocator,
+	arena:                   ^arena.Arena,
+	include_set:             Glob_Set,
+	ignore_set:              Glob_Set,
+	skip_rel_dirs:           []string,
+	has_include:             bool,
+	respect_gitignore:       bool,
+	follow_symlinks:         bool,
+	collect_stat:            bool,
+	max_depth:               int,
+	max_entries:             int,
+	max_followed_dir_visits: int,
+	followed_dir_visits:     int,
+	gitignore:               Gitignore_Matcher,
+	ancestors:               [dynamic]_Dev_Ino,
+	visited_dirs:            map[_Dev_Ino]u32,
+	entries:                 [dynamic]Walk_Entry,
+	skipped_symlink_cycles:  u32,
+	skipped_depth_limit:     u32,
+	skipped_entry_limit:     u32,
+	skipped_dir_visit_limit: u32,
+	entry_limit_reached:     bool,
+	oom:                     bool,
+	root_io_error:           bool,
+	scratch_alloc:           mem.Allocator,
 }
 
 @(private = "package", require_results)
@@ -332,6 +366,41 @@ _ancestors_contains :: proc "contextless" (ancestors: []_Dev_Ino, id: _Dev_Ino) 
 	}
 	for a in ancestors {
 		if a.ino == id.ino && a.dev == id.dev {
+			return true
+		}
+	}
+	return false
+}
+
+// Track `(dev, ino)` directory expansion counts when `follow_symlinks = true`.
+// Returns false (and increments `skipped_dir_visit_limit`) when either the global visit cap
+// (`MAX_FOLLOWED_DIR_VISITS`) or the per-directory DAG expansion cap (`MAX_FOLLOWED_PER_INO_VISITS`)
+// is exceeded, defeating exponential 2^N symlink DAG bombs in milliseconds.
+@(private = "package", require_results)
+_try_record_followed_dir_visit :: proc(ctx: ^_Walk_Context, id: _Dev_Ino) -> bool {
+	if ctx.followed_dir_visits >= ctx.max_followed_dir_visits {
+		ctx.skipped_dir_visit_limit += 1
+		return false
+	}
+	if id.ino != 0 {
+		prev := ctx.visited_dirs[id]
+		if prev >= MAX_FOLLOWED_PER_INO_VISITS {
+			ctx.skipped_dir_visit_limit += 1
+			return false
+		}
+		ctx.visited_dirs[id] = prev + 1
+	}
+	ctx.followed_dir_visits += 1
+	return true
+}
+
+@(private = "package", require_results)
+_followed_dir_visit_capped :: proc "contextless" (ctx: ^_Walk_Context, id: _Dev_Ino) -> bool {
+	if ctx.followed_dir_visits >= ctx.max_followed_dir_visits {
+		return true
+	}
+	if id.ino != 0 {
+		if cnt, ok := ctx.visited_dirs[id]; ok && cnt >= MAX_FOLLOWED_PER_INO_VISITS {
 			return true
 		}
 	}
@@ -375,6 +444,11 @@ _should_include_file :: proc "contextless" (ctx: ^_Walk_Context, rel_path: strin
 
 @(private = "package")
 _record_file :: proc(ctx: ^_Walk_Context, abs_path: string, rel_path: string, stat: _File_Stat = {}) {
+	if ctx.max_entries > 0 && len(ctx.entries) >= ctx.max_entries {
+		ctx.skipped_entry_limit += 1
+		ctx.entry_limit_reached = true
+		return
+	}
 	owned_abs, abs_err := arena.alloc_string(ctx.arena, abs_path)
 	if abs_err != nil {
 		ctx.oom = true

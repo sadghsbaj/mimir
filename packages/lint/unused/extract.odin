@@ -1,7 +1,6 @@
 #+vet explicit-allocators
 package lint_unused
 
-import "core:os"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:parser"
@@ -66,8 +65,8 @@ extract_file_module_info :: proc(
 	if preparsed != nil && len(preparsed.text) > 0 {
 		text = preparsed.text
 	} else {
-		raw_bytes, read_err := os.read_entire_file(info.abs_path, scratch_alloc)
-		if read_err != nil || len(raw_bytes) == 0 {
+		raw_bytes, read_err := source.read_file_bounded(info.abs_path, source.DEFAULT_MAX_SOURCE_FILE_BYTES, scratch_alloc)
+		if read_err != .None || len(raw_bytes) == 0 {
 			return
 		}
 		text = string(raw_bytes)
