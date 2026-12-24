@@ -1068,7 +1068,7 @@ _extract_class_symbol :: proc(
 			mqual := _make_qualname(ctx, mname)
 			msl, msc, mel, mec := _span_to_1based(ctx.st.sf, m.span)
 			mdoc := _extract_leading_doc(ctx, rawptr(m), m.span.start)
-			msig := _extract_header_before_brace(ctx.st.scratch, ctx.st.sf, m.span)
+			msig := _extract_method_signature(ctx.st.scratch, ctx.st.sf, m)
 			m_async := m.value != nil && (.Async in m.value.flags)
 			mcm := complexity.compute_function_metrics(m.value, raw_mname if len(raw_mname) > 0 else mname, true)
 
@@ -1264,7 +1264,7 @@ _emit_var_binding_symbol :: proc(
 
 	use_span := d_span if sp.is_valid(d_span) else decl_span
 	sl, sc, el, ec := _span_to_1based(ctx.st.sf, use_span)
-	sig := _extract_var_signature(ctx.st.scratch, ctx.st.sf, use_span, is_callable)
+	sig := _extract_var_signature(ctx.st.scratch, ctx.st.sf, use_span, init, is_callable)
 
 	kind := Symbol_Kind.Variable
 	ns_tag := "var"
@@ -3889,23 +3889,137 @@ _extract_func_signature :: proc(a: ^arena.Arena, sf: ^source.Source_File, fn: ^a
 }
 
 @(private = "file", require_results)
+_extract_method_signature :: proc(a: ^arena.Arena, sf: ^source.Source_File, m: ^ast.Method_Definition) -> string {
+	if m == nil || sf == nil {
+		return ""
+	}
+	if m.value != nil && m.value.body != nil && sp.is_valid(m.value.body.span) && m.value.body.span.start > m.span.start {
+		return _normalize_compact_text(a, sf, sp.from_bounds(m.span.start, m.value.body.span.start), MAX_SIGNATURE_BYTES)
+	}
+	return _extract_header_before_brace(a, sf, m.span)
+}
+
+// Scans `raw` for the top-level body-opening `{`, skipping `{}` inside balanced
+// `()`/`[]`/`<>`/strings/comments so parameter default objects (`= {}`) and inline
+// object type annotations (`opts: { a: number } = {}`) never truncate signatures.
+@(private = "file", require_results)
+_find_top_level_body_brace :: proc "contextless" (raw: string) -> int {
+	paren_depth := 0
+	bracket_depth := 0
+	brace_depth := 0
+	angle_depth := 0
+	n := len(raw)
+	i := 0
+	for i < n {
+		ch := raw[i]
+		// Skip single/double/template string literals.
+		if ch == '\'' || ch == '"' || ch == '`' {
+			quote := ch
+			i += 1
+			for i < n {
+				c := raw[i]
+				if c == '\\' {
+					i += 2
+					continue
+				}
+				if c == quote {
+					i += 1
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		// Skip line and block comments.
+		if ch == '/' && i + 1 < n {
+			nxt := raw[i + 1]
+			if nxt == '/' {
+				i += 2
+				for i < n && raw[i] != '\n' {
+					i += 1
+				}
+				continue
+			}
+			if nxt == '*' {
+				i += 2
+				for i + 1 < n {
+					if raw[i] == '*' && raw[i + 1] == '/' {
+						i += 2
+						break
+					}
+					i += 1
+				}
+				continue
+			}
+		}
+		// Never treat arrow `=>` as closing a generic `<...>`.
+		if ch == '=' && i + 1 < n && raw[i + 1] == '>' {
+			i += 2
+			continue
+		}
+		switch ch {
+		case '(':
+			paren_depth += 1
+		case ')':
+			if paren_depth > 0 {
+				paren_depth -= 1
+			}
+		case '[':
+			bracket_depth += 1
+		case ']':
+			if bracket_depth > 0 {
+				bracket_depth -= 1
+			}
+		case '<':
+			if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+				angle_depth += 1
+			}
+		case '>':
+			if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 && angle_depth > 0 {
+				angle_depth -= 1
+			}
+		case '{':
+			if paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 && brace_depth == 0 {
+				return i
+			}
+			brace_depth += 1
+		case '}':
+			if brace_depth > 0 {
+				brace_depth -= 1
+			}
+		}
+		i += 1
+	}
+	return n
+}
+
+@(private = "file", require_results)
 _extract_header_before_brace :: proc(a: ^arena.Arena, sf: ^source.Source_File, s: sp.Span) -> string {
 	raw, ok := source.slice(sf, s)
 	if !ok || len(raw) == 0 {
 		return ""
 	}
-	cut := len(raw)
-	for i in 0 ..< len(raw) {
-		if raw[i] == '{' {
-			cut = i
-			break
-		}
-	}
+	cut := _find_top_level_body_brace(raw)
 	return _normalize_compact_slice(a, raw[:cut], MAX_SIGNATURE_BYTES)
 }
 
 @(private = "file", require_results)
-_extract_var_signature :: proc(a: ^arena.Arena, sf: ^source.Source_File, s: sp.Span, is_callable: bool) -> string {
+_extract_var_signature :: proc(a: ^arena.Arena, sf: ^source.Source_File, s: sp.Span, init: ast.Expr, is_callable: bool) -> string {
+	if is_callable && init != nil && sf != nil {
+		unwrapped := _unwrap_ts_expr(init)
+		#partial switch fn_e in unwrapped {
+		case ^ast.Function_Node:
+			if fn_e != nil && fn_e.body != nil && sp.is_valid(fn_e.body.span) && fn_e.body.span.start > s.start {
+				return _normalize_compact_text(a, sf, sp.from_bounds(s.start, fn_e.body.span.start), MAX_SIGNATURE_BYTES)
+			}
+		case ^ast.Arrow_Function_Expr:
+			if fn_e != nil {
+				if fb, is_blk := fn_e.body.(^ast.Function_Body); is_blk && fb != nil && sp.is_valid(fb.span) && fb.span.start > s.start {
+					return _normalize_compact_text(a, sf, sp.from_bounds(s.start, fb.span.start), MAX_SIGNATURE_BYTES)
+				}
+			}
+		}
+	}
 	raw, ok := source.slice(sf, s)
 	if !ok || len(raw) == 0 {
 		return ""
@@ -3913,12 +4027,7 @@ _extract_var_signature :: proc(a: ^arena.Arena, sf: ^source.Source_File, s: sp.S
 	cut := len(raw)
 	if is_callable {
 		// Trim arrow/function body after `=> {` or `) {` for concise signature.
-		for i := 0; i < len(raw); i += 1 {
-			if raw[i] == '{' {
-				cut = i
-				break
-			}
-		}
+		cut = _find_top_level_body_brace(raw)
 	} else {
 		for i := 0; i < len(raw); i += 1 {
 			if raw[i] == '\n' || raw[i] == '\r' {

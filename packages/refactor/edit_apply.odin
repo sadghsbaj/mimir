@@ -12,8 +12,12 @@ import "mimir:parser"
 import "mimir:source"
 import sp "mimir:span"
 import css_parser "mimir_css:parser"
+import mimir_fmt "mimir_fmt:."
 import ir "mimir_fmt:ir"
+import fmt_js "mimir_fmt:js"
+import fmt_order "mimir_fmt:order"
 import astro "../astro"
+import config "../config"
 import svelte "../svelte"
 import workspace "../workspace"
 
@@ -321,6 +325,247 @@ _count_syntax_errors :: proc(
 		}
 	}
 	return cnt, owned_first, true
+}
+
+// =============================================================================
+// In-Process Post-Edit Workspace Formatting (`[fmt]` + Overrides + Order Files)
+// =============================================================================
+
+@(private = "file")
+_Refactor_Css_Order_Entry :: struct {
+	rel_path: string,
+	cfg:      fmt_order.Css_Order_Config,
+}
+
+@(private = "file")
+_Refactor_Import_Order_Entry :: struct {
+	rel_path: string,
+	cfg:      fmt_js.Import_Order_Config,
+}
+
+@(private = "package")
+_Refactor_Fmt_Session :: struct {
+	enabled:       bool,
+	cfg:           ^config.Config,
+	base_opts:     ir.Format_Options,
+	css_orders:    [dynamic]_Refactor_Css_Order_Entry,
+	import_orders: [dynamic]_Refactor_Import_Order_Entry,
+	alloc:         mem.Allocator,
+}
+
+@(private = "file", require_results)
+_refactor_str_in_slice :: proc "contextless" (list: []string, target: string) -> bool {
+	for s in list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+// Initializes an in-process formatter session bound to the workspace's `mimir.toml` `[fmt]`
+// configuration (including `[overrides.fmt]`, `css_order`, and `import_order`).
+// No-op (zero allocations) when `cfg == nil || !cfg.has_fmt`.
+@(private = "package", require_results)
+_refactor_fmt_session_init :: proc(cfg: ^config.Config, alloc: mem.Allocator) -> _Refactor_Fmt_Session {
+	if cfg == nil || !cfg.has_fmt {
+		return {}
+	}
+	sess := _Refactor_Fmt_Session{
+		enabled   = true,
+		cfg       = cfg,
+		base_opts = mimir_fmt.options_from_config(cfg.fmt),
+		alloc     = alloc,
+	}
+
+	if len(cfg.project_root) == 0 {
+		return sess
+	}
+
+	css_paths := make([dynamic]string, 0, 2, alloc)
+	defer delete(css_paths)
+	imp_paths := make([dynamic]string, 0, 2, alloc)
+	defer delete(imp_paths)
+
+	if len(cfg.fmt.css_order) > 0 {
+		_, _ = append(&css_paths, cfg.fmt.css_order)
+	}
+	if len(cfg.fmt.import_order) > 0 {
+		_, _ = append(&imp_paths, cfg.fmt.import_order)
+	}
+	for rule in cfg.overrides {
+		if !rule.has_fmt {
+			continue
+		}
+		if rule.fmt.has_css_order && len(rule.fmt.css_order) > 0 && !_refactor_str_in_slice(css_paths[:], rule.fmt.css_order) {
+			_, _ = append(&css_paths, rule.fmt.css_order)
+		}
+		if rule.fmt.has_import_order && len(rule.fmt.import_order) > 0 && !_refactor_str_in_slice(imp_paths[:], rule.fmt.import_order) {
+			_, _ = append(&imp_paths, rule.fmt.import_order)
+		}
+	}
+
+	if len(css_paths) > 0 {
+		if list, err := make([dynamic]_Refactor_Css_Order_Entry, 0, len(css_paths), alloc); err == .None {
+			sess.css_orders = list
+			for rel in css_paths {
+				abs_p, j_err := os.join_path({cfg.project_root, rel}, alloc)
+				if j_err != nil {
+					continue
+				}
+				raw, r_err := os.read_entire_file(abs_p, alloc)
+				delete(abs_p, alloc)
+				if r_err != nil {
+					continue
+				}
+				css_cfg, bag, sf, ok := fmt_order.parse_css_order(rel, string(raw), alloc)
+				diag.bag_destroy(&bag)
+				source.destroy(&sf)
+				delete(raw, alloc)
+				if !ok {
+					fmt_order.css_order_destroy(&css_cfg)
+					continue
+				}
+				if _, a_err := append(&sess.css_orders, _Refactor_Css_Order_Entry{rel_path = rel, cfg = css_cfg}); a_err != .None {
+					fmt_order.css_order_destroy(&css_cfg)
+				}
+			}
+		}
+	}
+
+	if len(imp_paths) > 0 {
+		if list, err := make([dynamic]_Refactor_Import_Order_Entry, 0, len(imp_paths), alloc); err == .None {
+			sess.import_orders = list
+			for rel in imp_paths {
+				abs_p, j_err := os.join_path({cfg.project_root, rel}, alloc)
+				if j_err != nil {
+					continue
+				}
+				raw, r_err := os.read_entire_file(abs_p, alloc)
+				delete(abs_p, alloc)
+				if r_err != nil {
+					continue
+				}
+				imp_cfg, bag, sf, ok := fmt_js.parse_import_order(rel, string(raw), alloc)
+				diag.bag_destroy(&bag)
+				source.destroy(&sf)
+				delete(raw, alloc)
+				if !ok {
+					fmt_js.import_order_destroy(&imp_cfg)
+					continue
+				}
+				if _, a_err := append(&sess.import_orders, _Refactor_Import_Order_Entry{rel_path = rel, cfg = imp_cfg}); a_err != .None {
+					fmt_js.import_order_destroy(&imp_cfg)
+				}
+			}
+		}
+	}
+
+	return sess
+}
+
+@(private = "package")
+_refactor_fmt_session_destroy :: proc(sess: ^_Refactor_Fmt_Session) {
+	if sess == nil {
+		return
+	}
+	for &e in sess.css_orders {
+		fmt_order.css_order_destroy(&e.cfg)
+	}
+	delete(sess.css_orders)
+	for &e in sess.import_orders {
+		fmt_js.import_order_destroy(&e.cfg)
+	}
+	delete(sess.import_orders)
+	sess^ = {}
+}
+
+@(private = "file", require_results)
+_refactor_fmt_lookup_css_order :: proc(sess: ^_Refactor_Fmt_Session, rel: string) -> ^fmt_order.Css_Order_Config {
+	if sess == nil || len(rel) == 0 {
+		return nil
+	}
+	for i in 0 ..< len(sess.css_orders) {
+		if sess.css_orders[i].rel_path == rel {
+			return &sess.css_orders[i].cfg
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_refactor_fmt_lookup_import_order :: proc(sess: ^_Refactor_Fmt_Session, rel: string) -> ^fmt_js.Import_Order_Config {
+	if sess == nil || len(rel) == 0 {
+		return nil
+	}
+	for i in 0 ..< len(sess.import_orders) {
+		if sess.import_orders[i].rel_path == rel {
+			return &sess.import_orders[i].cfg
+		}
+	}
+	return nil
+}
+
+// Formats an in-memory modified buffer with Mimir's formatter using the workspace `[fmt]`
+// configuration. Returns `(formatted, true)` (caller owns `formatted` on `alloc`) only when
+// formatting succeeded, changed the buffer, and introduces zero syntax errors; otherwise
+// returns `(text, false)` without leaking.
+@(private = "package", require_results)
+_refactor_format_buffer_if_enabled :: proc(
+	sess: ^_Refactor_Fmt_Session,
+	rel_path: string,
+	text: string,
+	kind: workspace.File_Kind,
+	alloc: mem.Allocator,
+) -> (
+	formatted: string,
+	did_format: bool,
+) {
+	if sess == nil || !sess.enabled || sess.cfg == nil || !mimir_fmt.is_formattable_kind(kind) {
+		return text, false
+	}
+
+	eff_opts := mimir_fmt.apply_config_overrides(sess.base_opts, rel_path, sess.cfg.overrides)
+	css_path, imp_path := mimir_fmt.resolve_order_paths(sess.cfg.fmt, rel_path, sess.cfg.overrides)
+	css_ord := _refactor_fmt_lookup_css_order(sess, css_path)
+	imp_ord := _refactor_fmt_lookup_import_order(sess, imp_path)
+
+	fres := mimir_fmt.format_source(
+		text,
+		kind,
+		eff_opts,
+		nil,
+		nil,
+		sp.SOURCE_ID_FIRST,
+		alloc,
+		nil,
+		css_ord,
+		imp_ord,
+	)
+	if !fres.ok || len(fres.output) == 0 {
+		if len(fres.output) > 0 {
+			delete(fres.output, alloc)
+		}
+		return text, false
+	}
+	if fres.output == text {
+		delete(fres.output, alloc)
+		return text, false
+	}
+
+	// Guard cleanly: never keep formatted output if formatting introduced a syntax error.
+	if _kind_supports_parse_verify(kind) {
+		errs, first_msg, v_ok := _count_syntax_errors(rel_path, fres.output, kind, alloc)
+		if len(first_msg) > 0 {
+			delete(first_msg, alloc)
+		}
+		if !v_ok || errs > 0 {
+			delete(fres.output, alloc)
+			return text, false
+		}
+	}
+
+	return fres.output, true
 }
 
 // =============================================================================

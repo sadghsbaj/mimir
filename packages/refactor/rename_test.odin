@@ -1,10 +1,16 @@
 package mimir_refactor
 
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "mimir:arena"
+import sp "mimir:span"
+import mimir_fmt "mimir_fmt:."
+import config "../config"
+import workspace "../workspace"
 
 // =============================================================================
 // Test Fixture Helpers (Zero Leaks under ODIN_TEST_FAIL_ON_BAD_MEMORY=true)
@@ -1286,4 +1292,204 @@ test_rename_qa_local_file_line_col_css_import_heuristics_and_ro_cache :: proc(t:
 		defer delete(still, context.allocator)
 		testing.expect_value(t, still, orig)
 	}
+}
+
+// =============================================================================
+// 15. Astro `define:vars` Rename, Pre-Write Verification, Auto-Format & Synthetic Component Guard
+// =============================================================================
+
+@(test)
+test_rename_astro_define_vars_and_prewrite_verify :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "astro-define-vars")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(t, root, "src/theme.ts", "export const importedColor = \"#10b981\";\n")
+	_write_ws_file(
+		t,
+		root,
+		"src/Card.astro",
+		"---\n" +
+		"import { importedColor } from \"./theme\";\n" +
+		"const accentColor = \"#2563eb\";\n" +
+		"const scriptToken = \"abc\";\n" +
+		"---\n" +
+		"<div class=\"box\">hi</div>\n" +
+		"<script define:vars={{ scriptToken }}>\n" +
+		"  console.warn(scriptToken);\n" +
+		"</script>\n" +
+		"<style define:vars={{ accentColor, importedColor }}>\n" +
+		"  .box { color: var(--accentColor); border-color: var(--importedColor); }\n" +
+		"</style>\n",
+	)
+
+	// 1. Rename frontmatter const used in `<style define:vars={{ accentColor }}>`.
+	{
+		res, err := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/Card.astro#accentColor",
+			new_name     = "brandColor",
+		}, context.allocator)
+		defer rename_result_destroy(&res)
+		testing.expect_value(t, err, Rename_Error.None)
+		testing.expect(t, res.verified, "rename must pass pre-write verification")
+
+		got := _read_ws_file(t, root, "src/Card.astro")
+		defer delete(got, context.allocator)
+		testing.expect(t, strings.contains(got, "const brandColor = \"#2563eb\";"), "frontmatter binding must be renamed")
+		testing.expect(t, strings.contains(got, "<style define:vars={{ accentColor: brandColor, importedColor }}>"), "shorthand define:vars must expand to preserve CSS var name")
+		testing.expect(t, strings.contains(got, "var(--accentColor)"), "CSS var(--accentColor) must remain intact")
+	}
+
+	// 2. Rename frontmatter const used in `<script define:vars={{ scriptToken }}>`.
+	{
+		res, err := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/Card.astro#scriptToken",
+			new_name     = "clientToken",
+		}, context.allocator)
+		defer rename_result_destroy(&res)
+		testing.expect_value(t, err, Rename_Error.None)
+
+		got := _read_ws_file(t, root, "src/Card.astro")
+		defer delete(got, context.allocator)
+		testing.expect(t, strings.contains(got, "const clientToken = \"abc\";"), "frontmatter scriptToken must be renamed")
+		testing.expect(t, strings.contains(got, "<script define:vars={{ scriptToken: clientToken }}>"), "shorthand script define:vars must expand to preserve injected global")
+		testing.expect(t, strings.contains(got, "console.warn(scriptToken);"), "script body global reference must remain intact")
+	}
+
+	// 3. Cross-file rename of imported symbol referenced ONLY inside `<style define:vars={{ importedColor }}>`.
+	{
+		res, err := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/theme.ts#importedColor",
+			new_name     = "surfaceColor",
+		}, context.allocator)
+		defer rename_result_destroy(&res)
+		testing.expect_value(t, err, Rename_Error.None)
+
+		got := _read_ws_file(t, root, "src/Card.astro")
+		defer delete(got, context.allocator)
+		testing.expect(t, strings.contains(got, "import { surfaceColor } from \"./theme\";"), "Astro frontmatter import must be updated")
+		testing.expect(t, strings.contains(got, "importedColor: surfaceColor"), "Astro define:vars imported shorthand must expand cleanly")
+	}
+
+	// 4. Pre-write verification MUST catch broken/unresolved `define:vars` references!
+	{
+		scratch: arena.Arena
+		testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM, reserve_size = 2 * mem.Megabyte}), nil)
+		defer arena.destroy(&scratch)
+
+		old_astro := "---\nconst accentColor = \"#2563eb\";\n---\n<style define:vars={{ accentColor, pi: Math.PI }}>.box { color: var(--accentColor); }</style>\n"
+		broken_astro := "---\nconst brandColor = \"#2563eb\";\n---\n<style define:vars={{ accentColor, pi: Math.PI }}>.box { color: var(--accentColor); }</style>\n"
+		fixed_astro := "---\nconst brandColor = \"#2563eb\";\n---\n<style define:vars={{ accentColor: brandColor, pi: Math.PI }}>.box { color: var(--accentColor); }</style>\n"
+
+		broken_errs := _rename_verify_modified_buffer(&scratch, "/tmp/Card.astro", broken_astro, workspace.File_Kind.Astro, old_astro)
+		testing.expect(t, broken_errs > 0, "pre-write verification must catch newly broken define:vars reference")
+
+		arena.reset(&scratch)
+		fixed_errs := _rename_verify_modified_buffer(&scratch, "/tmp/Card.astro", fixed_astro, workspace.File_Kind.Astro, old_astro)
+		testing.expect_value(t, fixed_errs, u32(0))
+	}
+}
+
+@(test)
+test_rename_refuses_synthetic_astro_and_svelte_default_components :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "synthetic-comp-guard")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(t, root, "src/components/Callout.astro", "---\nconst ok = true;\n---\n<div>{ok}</div>\n")
+	_write_ws_file(t, root, "src/components/Badge.svelte", "<script lang=\"ts\">\nconst label = \"hi\";\n</script>\n<span>{label}</span>\n")
+
+	{
+		res, err := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/components/Callout.astro#Callout",
+			new_name     = "AlertBox",
+		}, context.allocator)
+		defer rename_result_destroy(&res)
+		testing.expect_value(t, err, Rename_Error.Unsupported_Kind)
+		testing.expectf(
+			t,
+			strings.contains(res.error_detail, "component name is derived from filename; use 'mimir refactor move' instead"),
+			"expected actionable move hint for Astro component, got: %s",
+			res.error_detail,
+		)
+	}
+
+	{
+		res, err := run_rename(Rename_Options{
+			project_root = root,
+			target       = "src/components/Badge.svelte#Badge",
+			new_name     = "Pill",
+		}, context.allocator)
+		defer rename_result_destroy(&res)
+		testing.expect_value(t, err, Rename_Error.Unsupported_Kind)
+		testing.expectf(
+			t,
+			strings.contains(res.error_detail, "component name is derived from filename; use 'mimir refactor move' instead"),
+			"expected actionable move hint for Svelte component, got: %s",
+			res.error_detail,
+		)
+	}
+}
+
+@(test)
+test_rename_auto_formats_with_workspace_fmt_config :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "rename-autofmt")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"mimir.toml",
+		"[workspace]\n" +
+		"include = [\"src/**/*\"]\n" +
+		"ignore = [\"node_modules/**\", \".mimir/**\"]\n" +
+		"respect_gitignore = true\n" +
+		"threads = 1\n" +
+		"[fmt]\n" +
+		"line_width = 60\n" +
+		"indent_width = 2\n" +
+		"indent_style = \"space\"\n" +
+		"quotes = \"double\"\n" +
+		"semicolons = \"always\"\n" +
+		"trailing_commas = \"all\"\n" +
+		"html_whitespace = \"css\"\n" +
+		"import_order = \"\"\n" +
+		"css_order = \"\"\n",
+	)
+	_write_ws_file(t, root, "src/lib.ts", "export function alpha() { return 1; }\nexport function beta() { return 2; }\n")
+	_write_ws_file(
+		t,
+		root,
+		"src/consumer.ts",
+		"import { alpha, beta } from \"./lib\";\n\nexport const sum = alpha() + beta();\n",
+	)
+
+	cfg, st := config.load_config_discover(root, "", context.allocator)
+	testing.expect_value(t, st, config.Load_Status.Ok)
+	defer config.config_destroy(&cfg)
+
+	// Renaming `alpha` -> a long identifier pushes the single-line import over `line_width = 60`!
+	res, err := run_rename(Rename_Options{
+		project_root = root,
+		cfg          = &cfg,
+		target       = "src/lib.ts#alpha",
+		new_name     = "veryLongRenamedAlphaHelperFunctionName",
+		threads      = 1,
+	}, context.allocator)
+	defer rename_result_destroy(&res)
+	testing.expect_value(t, err, Rename_Error.None)
+
+	got := _read_ws_file(t, root, "src/consumer.ts")
+	defer delete(got, context.allocator)
+
+	// Re-formatting with the exact workspace fmt options must produce ZERO diff!
+	fmt_opts := mimir_fmt.options_from_config(cfg.fmt)
+	fres := mimir_fmt.format_source(got, workspace.File_Kind.TS, fmt_opts, nil, nil, sp.SOURCE_ID_FIRST, context.allocator)
+	defer if len(fres.output) > 0 {
+		delete(fres.output, context.allocator)
+	}
+	testing.expect(t, fres.ok, "formatter must succeed on renamed output")
+	testing.expect_value(t, got, fres.output)
 }

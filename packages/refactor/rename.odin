@@ -153,6 +153,19 @@ run_rename :: proc(
 		return res, .Unsupported_Kind
 	}
 
+	// Synthetic filename-derived default `.astro` / `.svelte` component symbols cannot be renamed
+	// in-place without moving/renaming the file itself.
+	canonical_fkind := workspace.classify_path(canonical.rel_path)
+	if canonical.kind == "component" && canonical.is_default && (canonical_fkind == .Astro || canonical_fkind == .Svelte) {
+		res.error_detail = _rename_arena_fmt(
+			&res.arena_mem,
+			"cannot rename '%s#%s': component name is derived from filename; use 'mimir refactor move' instead",
+			canonical.rel_path,
+			canonical.qualname,
+		)
+		return res, .Unsupported_Kind
+	}
+
 	// 7. Kind-aware strict validation of `<newName>` against resolved target symbol.
 	if v_ok, v_reason := validate_rename_identifier(canonical.kind, canonical.name, opts.new_name); !v_ok {
 		res.error_detail = _rename_arena_clone(&res.arena_mem, v_reason)
@@ -184,6 +197,9 @@ run_rename :: proc(
 	db_open = false
 
 	// 10. Plan AST-exact edits + scope collision checks + in-memory edit application + pre-write parse verification.
+	fmt_sess := _refactor_fmt_session_init(opts.cfg, alloc)
+	defer _refactor_fmt_session_destroy(&fmt_sess)
+
 	out_alloc := arena.allocator(&res.arena_mem)
 	planned_files := make([dynamic]Rename_File_Plan, 0, len(tasks), out_alloc)
 
@@ -252,7 +268,7 @@ run_rename :: proc(
 		// Mandatory in-memory pre-write verification (unless `--no-verify`):
 		// Re-parse modified file buffer with Mimir's real parser + semantic early-syntax checks and assert ZERO errors!
 		if !opts.no_verify {
-			new_errs := _rename_verify_modified_buffer(&scratch, task.abs_path, new_src, task.file_kind)
+			new_errs := _rename_verify_modified_buffer(&scratch, task.abs_path, new_src, task.file_kind, old_src)
 			if new_errs > 0 {
 				res.error_detail = _rename_arena_fmt(
 					&res.arena_mem,
@@ -262,6 +278,22 @@ run_rename :: proc(
 				)
 				return res, .Verification_Failed
 			}
+		}
+
+		// Format modified file in-process using the workspace `[fmt]` configuration so
+		// an immediate `mimir verify` passes with zero `fmt.not_formatted` errors.
+		if formatted, did_fmt := _refactor_format_buffer_if_enabled(&fmt_sess, task.rel_path, new_src, task.file_kind, alloc); did_fmt {
+			keep_fmt := true
+			if !opts.no_verify {
+				fmt_errs := _rename_verify_modified_buffer(&scratch, task.abs_path, formatted, task.file_kind, old_src)
+				if fmt_errs > 0 {
+					keep_fmt = false
+				}
+			}
+			if keep_fmt {
+				new_src = _rename_arena_clone(&res.arena_mem, formatted)
+			}
+			delete(formatted, alloc)
 		}
 
 		_, _ = append(&planned_files, Rename_File_Plan{

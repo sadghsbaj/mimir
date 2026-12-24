@@ -205,6 +205,7 @@ _rename_verify_modified_buffer :: proc(
 	abs_path: string,
 	text: string,
 	kind: workspace.File_Kind,
+	old_text: string = "",
 ) -> u32 {
 	tmp := arena.temp_begin(scratch)
 	defer arena.temp_end(tmp)
@@ -264,7 +265,15 @@ _rename_verify_modified_buffer :: proc(
 			check_directives = false,
 			check_unused_css = false,
 		})
-		return _count_bag_errors(&bag, sem_res.has_errors)
+		sem_errs := _count_bag_errors(&bag, sem_res.has_errors)
+		if sem_errs > 0 {
+			return sem_errs
+		}
+		fm_sem: ^semantic.Semantic = nil
+		if sem_res.model != nil && sem_res.model.frontmatter_has_sem {
+			fm_sem = sem_res.model.frontmatter_sem
+		}
+		return _astro_define_vars_broken_ref_count(scratch, abs_path, ares.doc, fm_sem, old_text)
 
 	case .CSS:
 		bag: diag.Diag_Bag
@@ -274,6 +283,160 @@ _rename_verify_modified_buffer :: proc(
 	}
 
 	return 0
+}
+
+@(private = "file")
+_collect_astro_define_vars_unresolved :: proc(
+	scratch: ^arena.Arena,
+	doc: ^astro.Document,
+	fm_sem: ^semantic.Semantic,
+	out: ^[dynamic]string,
+) {
+	if doc == nil {
+		return
+	}
+	Walk_State :: struct {
+		scratch: ^arena.Arena,
+		fm_sem:  ^semantic.Semantic,
+		out:     ^[dynamic]string,
+	}
+	wst := Walk_State{
+		scratch = scratch,
+		fm_sem  = fm_sem,
+		out     = out,
+	}
+
+	collect_expr_unresolved :: proc(st: ^Walk_State, expr: ast.Expr) {
+		if expr == nil {
+			return
+		}
+		wctx: ast.Walk_Ctx
+		ast.walk_ctx_init(&wctx, arena.allocator(st.scratch), st)
+		defer ast.walk_ctx_destroy(&wctx)
+		v := ast.Visitor{
+			kind_filter = {.Ident_Ref},
+			enter_node = proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+				s := (^Walk_State)(ctx.user_data)
+				id, ok := node.(^ast.Ident_Ref)
+				if !ok || id == nil || len(id.name) == 0 {
+					return .Continue
+				}
+				resolved := false
+				if s.fm_sem != nil && !syntax.reference_id_is_none(id.reference_id) && int(id.reference_id) < len(s.fm_sem.scoping.references) {
+					sym_id := s.fm_sem.scoping.references.symbol_id[id.reference_id]
+					if !syntax.symbol_id_is_none(sym_id) {
+						resolved = true
+					}
+				}
+				if !resolved {
+					_, _ = append(s.out, id.name)
+				}
+				return .Continue
+			},
+		}
+		ast.walk_expr(expr, &v, &wctx)
+	}
+
+	check_attrs :: proc(st: ^Walk_State, attrs: []astro.Attr_Item) {
+		for item in attrs {
+			d, ok := item.(^astro.Directive)
+			if !ok || d == nil || d.prefix != .Define_Vars || d.expr == nil {
+				continue
+			}
+			collect_expr_unresolved(st, d.expr)
+		}
+	}
+
+	av := astro.Visitor{
+		user_data = &wst,
+		enter = proc(v: ^astro.Visitor, node: astro.Node, depth: u32) -> astro.Walk_Action {
+			_ = depth
+			st := (^Walk_State)(v.user_data)
+			#partial switch n in node {
+			case ^astro.Script_Block:
+				if n != nil {
+					check_attrs(st, n.attrs)
+				}
+			case ^astro.Style_Block:
+				if n != nil {
+					check_attrs(st, n.attrs)
+				}
+			}
+			return .Continue
+		},
+	}
+	astro.walk_document(doc, &av)
+}
+
+@(private = "file", require_results)
+_is_astro_define_vars_known_global :: proc "contextless" (name: string) -> bool {
+	switch name {
+	case "Astro", "Math", "Date", "JSON", "Object", "Array", "Number", "String", "Boolean",
+	     "Symbol", "BigInt", "Map", "Set", "RegExp", "Error", "Promise", "URL", "URLSearchParams",
+	     "console", "globalThis", "process", "undefined", "NaN", "Infinity":
+		return true
+	}
+	return false
+}
+
+// Verifies that no Astro `define:vars={...}` expression on `<script>` or `<style>` has
+// broken/newly-unresolved identifier references after an edit.
+@(private = "file", require_results)
+_astro_define_vars_broken_ref_count :: proc(
+	scratch: ^arena.Arena,
+	abs_path: string,
+	new_doc: ^astro.Document,
+	new_fm_sem: ^semantic.Semantic,
+	old_text: string,
+) -> u32 {
+	salloc := arena.allocator(scratch)
+	new_unres := make([dynamic]string, 0, 4, salloc)
+	_collect_astro_define_vars_unresolved(scratch, new_doc, new_fm_sem, &new_unres)
+	if len(new_unres) == 0 {
+		return 0
+	}
+
+	if len(old_text) == 0 {
+		broken := u32(0)
+		for name in new_unres {
+			if !_is_astro_define_vars_known_global(name) {
+				broken += 1
+			}
+		}
+		return broken
+	}
+
+	old_sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, abs_path, old_text, {})
+	if sf_err != nil {
+		return u32(len(new_unres))
+	}
+	old_ares := astro.parse(scratch, &old_sf, nil, astro.ASTRO_OPTIONS_LOOSE)
+	if old_ares.doc == nil {
+		return u32(len(new_unres))
+	}
+	old_sem_res := astro.analyze(scratch, old_ares.doc, &old_sf, nil, astro.Semantic_Options{
+		check_directives = false,
+		check_unused_css = false,
+	})
+	old_fm_sem: ^semantic.Semantic = nil
+	if old_sem_res.model != nil && old_sem_res.model.frontmatter_has_sem {
+		old_fm_sem = old_sem_res.model.frontmatter_sem
+	}
+	old_unres_list := make([dynamic]string, 0, 4, salloc)
+	_collect_astro_define_vars_unresolved(scratch, old_ares.doc, old_fm_sem, &old_unres_list)
+
+	old_set := make(map[string]struct{}, max(len(old_unres_list), 4), salloc)
+	for name in old_unres_list {
+		old_set[name] = {}
+	}
+
+	broken := u32(0)
+	for name in new_unres {
+		if name not_in old_set {
+			broken += 1
+		}
+	}
+	return broken
 }
 
 // Inspect a barrel file's AST to determine whether renaming `imported_name` from `specifier`
@@ -2348,6 +2511,16 @@ _rename_plan_astro_file :: proc(
 							_rename_walk_astro_attrs(jctx, st.template_scope, n.attrs)
 						}
 
+					case ^astro.Script_Block:
+						if n != nil {
+							_rename_walk_astro_attrs(jctx, st.template_scope, n.attrs)
+						}
+
+					case ^astro.Style_Block:
+						if n != nil {
+							_rename_walk_astro_attrs(jctx, st.template_scope, n.attrs)
+						}
+
 					case ^astro.Expression:
 						if n != nil && n.expr != nil {
 							_rename_walk_js_expr(jctx, n.expr)
@@ -4124,7 +4297,18 @@ _rename_find_loc_targets :: proc(
 			check_unused_css = false,
 		})
 		if doc.frontmatter != nil && doc.frontmatter.program != nil && sem_res.model != nil && sem_res.model.frontmatter_has_sem && sem_res.model.frontmatter_sem != nil {
-			_loc_collect_js_node(out_arena, scratch, &sf, doc.frontmatter.program, sem_res.model.frontmatter_sem, has_col, target_off, target_line, &hits)
+			fm_sem := sem_res.model.frontmatter_sem
+			_loc_collect_js_node(out_arena, scratch, &sf, doc.frontmatter.program, fm_sem, has_col, target_off, target_line, &hits)
+			for sb in doc.scripts {
+				if sb != nil {
+					_loc_collect_astro_attrs(out_arena, scratch, &sf, sb.attrs, fm_sem, has_col, target_off, target_line, &hits)
+				}
+			}
+			for st in doc.styles {
+				if st != nil {
+					_loc_collect_astro_attrs(out_arena, scratch, &sf, st.attrs, fm_sem, has_col, target_off, target_line, &hits)
+				}
+			}
 		}
 		for sb, idx in doc.scripts {
 			if sb == nil || sb.program == nil {
@@ -4170,6 +4354,41 @@ _Loc_JS_Walk_Ctx :: struct {
 	export_stack:   [dynamic]sp.Span,
 	var_decl_stack: [dynamic]sp.Span,
 	hits:           ^[dynamic]_Rename_Loc_Hit,
+}
+
+@(private = "file")
+_loc_collect_astro_attrs :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	sf: ^source.Source_File,
+	attrs: []astro.Attr_Item,
+	sem: ^semantic.Semantic,
+	has_col: bool,
+	target_off: u32,
+	target_line: u32,
+	hits: ^[dynamic]_Rename_Loc_Hit,
+) {
+	for item in attrs {
+		switch a in item {
+		case ^astro.Attribute:
+			if a != nil && a.expr != nil {
+				_loc_collect_js_node(out_arena, scratch, sf, ast.expr_to_node(a.expr), sem, has_col, target_off, target_line, hits)
+			}
+		case ^astro.Directive:
+			if a != nil && a.expr != nil {
+				_loc_collect_js_node(out_arena, scratch, sf, ast.expr_to_node(a.expr), sem, has_col, target_off, target_line, hits)
+			}
+		case ^astro.Spread_Attribute:
+			if a != nil && a.expr != nil {
+				_loc_collect_js_node(out_arena, scratch, sf, ast.expr_to_node(a.expr), sem, has_col, target_off, target_line, hits)
+			}
+		case ^astro.Shorthand_Attribute:
+			if a != nil && a.expr != nil {
+				_loc_collect_js_node(out_arena, scratch, sf, ast.expr_to_node(a.expr), sem, has_col, target_off, target_line, hits)
+			}
+		case ^astro.Tag_Comment:
+		}
+	}
 }
 
 @(private = "file")

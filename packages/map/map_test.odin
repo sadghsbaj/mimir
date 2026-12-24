@@ -4331,6 +4331,198 @@ test_outline_and_find_reexport_no_duplicate_tag :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_map_runtime_mjs_cjs_not_shadowed_by_sibling_dts :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-mjs-dts-shadow-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/env.mjs", "export function readEnvDefaults() { return { port: 3000 }; }\n")
+	_write_project_file(t, root, "src/env.d.mts", "export interface EnvDefaults { readonly port: number; }\nexport function readEnvDefaults(): EnvDefaults;\n")
+	_write_project_file(t, root, "src/legacy-hash.cjs", "function hash(s) { return s.length; }\nmodule.exports = { hash };\n")
+	_write_project_file(t, root, "src/legacy-hash.d.cts", "export function hash(s: string): number;\n")
+	_write_project_file(t, root, "src/util.js", "export function helper() { return 42; }\n")
+	_write_project_file(t, root, "src/util.d.ts", "export function helper(): number;\n")
+	_write_project_file(
+		t,
+		root,
+		"src/config.ts",
+		"import { readEnvDefaults } from \"./env.mjs\";\n" +
+		"import type { EnvDefaults } from \"./env.mjs\";\n" +
+		"import { hash } from \"./legacy-hash.cjs\";\n" +
+		"import { helper } from \"./util.js\";\n" +
+		"export function load(): EnvDefaults { return { port: readEnvDefaults().port + hash(\"a\") + helper() }; }\n",
+	)
+	_write_project_file(
+		t,
+		root,
+		"tests/config.test.ts",
+		"import { load } from \"../src/config\";\nexport const x = load();\n",
+	)
+
+	opts := Map_Options{project_root = root, threads = 1}
+
+	// Runtime `.mjs` must NOT be shadowed by sibling `.d.mts`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_impact(strings.to_writer(&b), opts, Impact_Options{
+			target = "src/env.mjs",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "src/config.ts"), "expected src/config.ts in env.mjs impact, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "tests/config.test.ts"), "expected tests/config.test.ts in env.mjs impact, got:\n%s", out)
+	}
+
+	// Runtime `.cjs` must NOT be shadowed by sibling `.d.cts`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_impact(strings.to_writer(&b), opts, Impact_Options{
+			target = "src/legacy-hash.cjs",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "src/config.ts"), "expected src/config.ts in legacy-hash.cjs impact, got:\n%s", out)
+		testing.expectf(t, strings.contains(out, "tests/config.test.ts"), "expected tests/config.test.ts in legacy-hash.cjs impact, got:\n%s", out)
+	}
+
+	// Runtime `.js` must NOT be shadowed by sibling `.d.ts`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_impact(strings.to_writer(&b), opts, Impact_Options{
+			target = "src/util.js",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "src/config.ts"), "expected src/config.ts in util.js impact, got:\n%s", out)
+	}
+
+	// `import type { EnvDefaults } from "./env.mjs"` still resolves to sibling `.d.mts`!
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_impact(strings.to_writer(&b), opts, Impact_Options{
+			target = "src/env.d.mts",
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "src/config.ts"), "expected type-only import to link env.d.mts, got:\n%s", out)
+	}
+}
+
+@(test)
+test_map_astro_define_vars_refs :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-astro-define-vars-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(t, root, "src/theme.ts", "export const sharedColor = \"#10b981\";\n")
+	_write_project_file(
+		t,
+		root,
+		"src/Card.astro",
+		"---\n" +
+		"import { sharedColor } from \"./theme\";\n" +
+		"const accentColor = \"#2563eb\";\n" +
+		"const scriptToken = \"abc\";\n" +
+		"---\n" +
+		"<div class=\"box\">hi</div>\n" +
+		"<script define:vars={{ scriptToken }}>\n" +
+		"  console.warn(scriptToken);\n" +
+		"</script>\n" +
+		"<style define:vars={{ accentColor, themeColor: sharedColor }}>\n" +
+		"  .box { color: var(--accentColor); border-color: var(--themeColor); }\n" +
+		"</style>\n",
+	)
+
+	opts := Map_Options{project_root = root, threads = 1}
+
+	for tgt in ([?]string{"src/Card.astro#accentColor", "src/Card.astro#scriptToken", "src/theme.ts#sharedColor"}) {
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+		testing.expect_value(t, run_refs(strings.to_writer(&b), opts, Refs_Options{
+			target = tgt,
+			format = .Compact,
+		}, context.allocator), Map_Error.None)
+		out := strings.to_string(b)
+		testing.expectf(t, strings.contains(out, "src/Card.astro:"), "expected define:vars ref for %s in src/Card.astro, got:\n%s", tgt, out)
+	}
+}
+
+@(test)
+test_map_outline_signature_balanced_default_object_params :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-outline-sig-balanced-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_project_file(
+		t,
+		root,
+		"src/client.ts",
+		"export interface EngineClientOptions { readonly concurrency?: number; }\n" +
+		"export class EngineClient<T extends { id: string } = { id: string }> {\n" +
+		"  constructor(options: EngineClientOptions = {}) {\n" +
+		"    void options;\n" +
+		"  }\n" +
+		"  configure(opts: { a: number; nested?: { b: string } } = { a: 1 }): { ok: boolean } {\n" +
+		"    return { ok: opts.a > 0 };\n" +
+		"  }\n" +
+		"}\n" +
+		"export const handler = (opts: { cb: () => void } = { cb: () => {} }): { done: boolean } => {\n" +
+		"  opts.cb();\n" +
+		"  return { done: true };\n" +
+		"};\n",
+	)
+
+	opts := Map_Options{project_root = root, threads = 1}
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	defer strings.builder_destroy(&b)
+	testing.expect_value(t, run_outline(strings.to_writer(&b), opts, Outline_Options{
+		target = "src/client.ts",
+		format = .Compact,
+	}, context.allocator), Map_Error.None)
+	out := strings.to_string(b)
+	testing.expectf(
+		t,
+		strings.contains(out, "constructor(options: EngineClientOptions = {})"),
+		"expected complete constructor signature with `= {}`, got:\n%s",
+		out,
+	)
+	testing.expectf(
+		t,
+		strings.contains(out, "configure(opts: { a: number; nested?: { b: string } } = { a: 1 }): { ok: boolean }"),
+		"expected complete method signature with inline object types & default object, got:\n%s",
+		out,
+	)
+	testing.expectf(
+		t,
+		strings.contains(out, "class EngineClient<T extends { id: string } = { id: string }>"),
+		"expected complete class signature with generic object constraint/default, got:\n%s",
+		out,
+	)
+	testing.expectf(
+		t,
+		strings.contains(out, "handler = (opts: { cb: () => void } = { cb: () => {} }): { done: boolean } =>"),
+		"expected complete arrow signature with nested default object & return type, got:\n%s",
+		out,
+	)
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {

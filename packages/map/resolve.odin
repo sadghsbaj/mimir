@@ -936,6 +936,7 @@ _resolve_edge_target :: proc(
 	src_rel_path: string,
 	raw_spec: string,
 	is_dynamic: bool,
+	is_type_only: bool,
 	file_id_by_abs: map[string]i64,
 ) -> (dst_file_id: i64, target_kind: Target_Kind) {
 	if is_dynamic {
@@ -962,13 +963,13 @@ _resolve_edge_target :: proc(
 		lib_base, lerr := arena.alloc_concat(scratch, pkg.dir, "/src/lib")
 		if lerr == nil {
 			cand := lib_base if len(sub) == 0 else resolver.join_path(scratch, lib_base, sub)
-			if fid, ok := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); ok {
+			if fid, ok := _probe_file_id_with_exts(scratch, cand, is_type_only, file_id_by_abs); ok {
 				return fid, .Workspace_File
 			}
 		}
 		rm := resolver.resolve_module(res_inst, src_abs_path, clean, .ESM_Import)
 		if resolver.resolved_is_found(rm) {
-			if fid, ok := file_id_by_abs[rm.resolved_path]; ok {
+			if fid, ok := _resolve_found_file_id(scratch, rm.resolved_path, clean, is_type_only, file_id_by_abs); ok {
 				return fid, .Workspace_File
 			}
 			return 0, .Asset
@@ -985,7 +986,7 @@ _resolve_edge_target :: proc(
 	if clean_spec[0] == '#' {
 		rm := resolver.resolve_module(res_inst, src_abs_path, clean_spec, .ESM_Import)
 		if resolver.resolved_is_found(rm) {
-			if fid, ok := file_id_by_abs[rm.resolved_path]; ok {
+			if fid, ok := _resolve_found_file_id(scratch, rm.resolved_path, clean_spec, is_type_only, file_id_by_abs); ok {
 				return fid, .Workspace_File
 			}
 			return 0, .Asset
@@ -995,7 +996,7 @@ _resolve_edge_target :: proc(
 				for tgt in rule.targets {
 					mapped := _subst_star(scratch, tgt, matched)
 					cand := resolver.join_path(scratch, pkg.dir, mapped)
-					if fid, found := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); found {
+					if fid, found := _probe_file_id_with_exts(scratch, cand, is_type_only, file_id_by_abs); found {
 						return fid, .Workspace_File
 					}
 					if os.exists(cand) && !os.is_directory(cand) {
@@ -1011,7 +1012,7 @@ _resolve_edge_target :: proc(
 	if _is_relative_spec(clean_spec) {
 		if clean_spec[0] == '/' {
 			cand := resolver.join_path(scratch, pkg.dir, clean_spec[1:])
-			if fid, ok := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); ok {
+			if fid, ok := _probe_file_id_with_exts(scratch, cand, is_type_only, file_id_by_abs); ok {
 				return fid, .Workspace_File
 			}
 			if os.exists(cand) && !os.is_directory(cand) {
@@ -1028,14 +1029,14 @@ _resolve_edge_target :: proc(
 
 		rm := resolver.resolve_module(res_inst, src_abs_path, clean_spec, .ESM_Import)
 		if resolver.resolved_is_found(rm) && len(rm.resolved_path) > 0 {
-			if fid, ok := file_id_by_abs[rm.resolved_path]; ok {
+			if fid, ok := _resolve_found_file_id(scratch, rm.resolved_path, clean_spec, is_type_only, file_id_by_abs); ok {
 				return fid, .Workspace_File
 			}
 			return 0, .Asset
 		}
 		dir := resolver.dirname(src_abs_path)
 		cand := resolver.join_path(scratch, dir, clean_spec)
-		if fid, ok := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); ok {
+		if fid, ok := _probe_file_id_with_exts(scratch, cand, is_type_only, file_id_by_abs); ok {
 			return fid, .Workspace_File
 		}
 		if os.exists(cand) && !os.is_directory(cand) {
@@ -1050,7 +1051,7 @@ _resolve_edge_target :: proc(
 	if matched_any, matched_specific := _classify_tsconfig_path_match(pkg.tsconfig_paths, clean_spec); matched_any {
 		rm := resolver.resolve_module(res_inst, src_abs_path, clean_spec, .ESM_Import)
 		if resolver.resolved_is_found(rm) && len(rm.resolved_path) > 0 {
-			if fid, ok := file_id_by_abs[rm.resolved_path]; ok {
+			if fid, ok := _resolve_found_file_id(scratch, rm.resolved_path, clean_spec, is_type_only, file_id_by_abs); ok {
 				return fid, .Workspace_File
 			}
 			return 0, .Asset
@@ -1068,7 +1069,7 @@ _resolve_edge_target :: proc(
 					for tgt in rule.targets {
 						mapped := _subst_star(scratch, tgt, matched)
 						cand := resolver.join_path(scratch, base, mapped)
-						if fid, found := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); found {
+						if fid, found := _probe_file_id_with_exts(scratch, cand, is_type_only, file_id_by_abs); found {
 							return fid, .Workspace_File
 						}
 						if os.exists(cand) && !os.is_directory(cand) {
@@ -1086,7 +1087,7 @@ _resolve_edge_target :: proc(
 	// `tsconfig.json` `baseUrl` implicit relative lookup
 	if pkg.has_tsconfig_base_url && len(pkg.tsconfig_base_dir) > 0 {
 		bu_cand := resolver.join_path(scratch, pkg.tsconfig_base_dir, clean_spec)
-		if fid, ok := _probe_file_id_with_exts(scratch, bu_cand, file_id_by_abs); ok {
+		if fid, ok := _probe_file_id_with_exts(scratch, bu_cand, is_type_only, file_id_by_abs); ok {
 			return fid, .Workspace_File
 		}
 		if os.exists(bu_cand) && !os.is_directory(bu_cand) {
@@ -1097,13 +1098,13 @@ _resolve_edge_target :: proc(
 	// Bare specifier: check self/workspace monorepo package first, else classify cleanly as `.External_Pkg`!
 	if bare_pkg, is_bare := _extract_bare_pkg_name(clean_spec); is_bare {
 		if len(pkg.name) > 0 && bare_pkg == pkg.name {
-			if fid, ok := _resolve_ws_pkg_target(scratch, res_inst, src_abs_path, pkg, clean_spec, bare_pkg, file_id_by_abs); ok {
+			if fid, ok := _resolve_ws_pkg_target(scratch, res_inst, src_abs_path, pkg, clean_spec, bare_pkg, is_type_only, file_id_by_abs); ok {
 				return fid, .Workspace_File
 			}
 		}
 		if ws_idx, is_ws := env.ws_by_name[bare_pkg]; is_ws {
 			target_ws := &env.pkgs[ws_idx]
-			if fid, ok := _resolve_ws_pkg_target(scratch, res_inst, src_abs_path, target_ws, clean_spec, bare_pkg, file_id_by_abs); ok {
+			if fid, ok := _resolve_ws_pkg_target(scratch, res_inst, src_abs_path, target_ws, clean_spec, bare_pkg, is_type_only, file_id_by_abs); ok {
 				return fid, .Workspace_File
 			}
 		}
@@ -1740,49 +1741,130 @@ _count_global_ambiguous_reexports :: proc(
 // =============================================================================
 
 @(private = "file", require_results)
+_resolve_found_file_id :: proc(
+	scratch: ^arena.Arena,
+	resolved_path: string,
+	clean_spec: string,
+	is_type_only: bool,
+	file_id_by_abs: map[string]i64,
+) -> (i64, bool) {
+	// For runtime (non-`import type`) imports, prevent sibling `.d.mts`/`.d.cts`/`.d.ts`
+	// type declarations from shadowing existing runtime `.mjs`/`.cjs`/`.js`/`.ts` files!
+	if !is_type_only {
+		if _str_has_suffix(resolved_path, ".d.mts") {
+			stem := resolved_path[:len(resolved_path) - 6]
+			exts := [2]string{".mjs", ".mts"} if _str_has_suffix(clean_spec, ".mjs") else [2]string{".mts", ".mjs"}
+			for ext in exts {
+				if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+					if fid, ok := file_id_by_abs[p]; ok {
+						return fid, true
+					}
+				}
+			}
+		} else if _str_has_suffix(resolved_path, ".d.cts") {
+			stem := resolved_path[:len(resolved_path) - 6]
+			exts := [2]string{".cjs", ".cts"} if _str_has_suffix(clean_spec, ".cjs") else [2]string{".cts", ".cjs"}
+			for ext in exts {
+				if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+					if fid, ok := file_id_by_abs[p]; ok {
+						return fid, true
+					}
+				}
+			}
+		} else if _str_has_suffix(resolved_path, ".d.ts") {
+			stem := resolved_path[:len(resolved_path) - 5]
+			for ext in ([?]string{".ts", ".tsx", ".js", ".jsx"}) {
+				if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+					if fid, ok := file_id_by_abs[p]; ok {
+						return fid, true
+					}
+				}
+			}
+		}
+	}
+	if fid, ok := file_id_by_abs[resolved_path]; ok {
+		return fid, true
+	}
+	return 0, false
+}
+
+@(private = "file", require_results)
 _probe_file_id_with_exts :: proc(
 	scratch: ^arena.Arena,
 	cand: string,
+	is_type_only: bool,
 	file_id_by_abs: map[string]i64,
 ) -> (i64, bool) {
-	if fid, ok := file_id_by_abs[cand]; ok {
-		return fid, true
-	}
-
-	// TS ESM `.js` -> `.ts`/`.tsx`/`.d.ts`/`.jsx`, `.mjs` -> `.mts`, `.cjs` -> `.cts`.
+	// TS ESM `.js` -> `.ts`/`.tsx`/`.jsx`/`.d.ts`, `.mjs` -> `.mjs`/`.mts`/`.d.mts`, `.cjs` -> `.cjs`/`.cts`/`.d.cts`.
+	// For runtime (non-`import type`) imports, prioritize runtime files over sibling `.d.*` declarations;
+	// for `import type`, prefer declaration/TS files first.
 	if _str_has_suffix(cand, ".js") {
 		stem := cand[:len(cand) - 3]
-		for ext in ([?]string{".ts", ".tsx", ".d.ts", ".jsx"}) {
-			if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
-				if fid, ok := file_id_by_abs[p]; ok {
-					return fid, true
+		if is_type_only {
+			for ext in ([?]string{".ts", ".tsx", ".d.ts", ".js", ".jsx"}) {
+				if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+					if fid, ok := file_id_by_abs[p]; ok {
+						return fid, true
+					}
+				}
+			}
+		} else {
+			for ext in ([?]string{".ts", ".tsx", ".js", ".jsx", ".d.ts"}) {
+				if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+					if fid, ok := file_id_by_abs[p]; ok {
+						return fid, true
+					}
 				}
 			}
 		}
 	} else if _str_has_suffix(cand, ".mjs") {
 		stem := cand[:len(cand) - 4]
-		for ext in ([?]string{".mts", ".d.mts"}) {
-			if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
-				if fid, ok := file_id_by_abs[p]; ok {
-					return fid, true
+		if is_type_only {
+			for ext in ([?]string{".mts", ".d.mts", ".mjs"}) {
+				if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+					if fid, ok := file_id_by_abs[p]; ok {
+						return fid, true
+					}
+				}
+			}
+		} else {
+			for ext in ([?]string{".mjs", ".mts", ".d.mts"}) {
+				if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+					if fid, ok := file_id_by_abs[p]; ok {
+						return fid, true
+					}
 				}
 			}
 		}
 	} else if _str_has_suffix(cand, ".cjs") {
 		stem := cand[:len(cand) - 4]
-		for ext in ([?]string{".cts", ".d.cts"}) {
-			if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
-				if fid, ok := file_id_by_abs[p]; ok {
-					return fid, true
+		if is_type_only {
+			for ext in ([?]string{".cts", ".d.cts", ".cjs"}) {
+				if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+					if fid, ok := file_id_by_abs[p]; ok {
+						return fid, true
+					}
+				}
+			}
+		} else {
+			for ext in ([?]string{".cjs", ".cts", ".d.cts"}) {
+				if p, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+					if fid, ok := file_id_by_abs[p]; ok {
+						return fid, true
+					}
 				}
 			}
 		}
 	}
 
+	if fid, ok := file_id_by_abs[cand]; ok {
+		return fid, true
+	}
+
 	EXTS :: [?]string{
 		".ts", ".tsx", ".mts", ".cts",
 		".js", ".jsx", ".mjs", ".cjs",
-		".svelte", ".astro", ".css", ".d.ts", ".json", ".md",
+		".svelte", ".astro", ".css", ".d.ts", ".d.mts", ".d.cts", ".json", ".md",
 	}
 	for ext in EXTS {
 		if p, err := arena.alloc_concat(scratch, cand, ext); err == nil {
@@ -1809,6 +1891,7 @@ _resolve_ws_pkg_target :: proc(
 	target_ws: ^Workspace_Pkg_Info,
 	spec: string,
 	bare_pkg: string,
+	is_type_only: bool,
 	file_id_by_abs: map[string]i64,
 ) -> (i64, bool) {
 	subpath_key := "."
@@ -1825,7 +1908,7 @@ _resolve_ws_pkg_target :: proc(
 					clean = clean[2:]
 				}
 				cand := resolver.join_path(scratch, target_ws.dir, clean)
-				if fid, ok := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); ok {
+				if fid, ok := _probe_file_id_with_exts(scratch, cand, is_type_only, file_id_by_abs); ok {
 					return fid, true
 				}
 			}
@@ -1839,7 +1922,7 @@ _resolve_ws_pkg_target :: proc(
 					mapped = mapped[2:]
 				}
 				cand := resolver.join_path(scratch, target_ws.dir, mapped)
-				if fid, ok2 := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); ok2 {
+				if fid, ok2 := _probe_file_id_with_exts(scratch, cand, is_type_only, file_id_by_abs); ok2 {
 					return fid, true
 				}
 			}
@@ -1848,11 +1931,11 @@ _resolve_ws_pkg_target :: proc(
 	if len(spec) > len(bare_pkg) + 1 && spec[len(bare_pkg)] == '/' {
 		sub := spec[len(bare_pkg) + 1:]
 		cand := resolver.join_path(scratch, target_ws.dir, sub)
-		if fid, ok := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); ok {
+		if fid, ok := _probe_file_id_with_exts(scratch, cand, is_type_only, file_id_by_abs); ok {
 			return fid, true
 		}
 		if src_c, serr := arena.alloc_concat(scratch, target_ws.dir, "/src/", sub); serr == nil {
-			if fid, ok := _probe_file_id_with_exts(scratch, src_c, file_id_by_abs); ok {
+			if fid, ok := _probe_file_id_with_exts(scratch, src_c, is_type_only, file_id_by_abs); ok {
 				return fid, true
 			}
 		}
@@ -1863,19 +1946,19 @@ _resolve_ws_pkg_target :: proc(
 			clean = clean[2:]
 		}
 		cand := resolver.join_path(scratch, target_ws.dir, clean)
-		if fid, ok := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); ok {
+		if fid, ok := _probe_file_id_with_exts(scratch, cand, is_type_only, file_id_by_abs); ok {
 			return fid, true
 		}
 	}
 	for fallback in ([?]string{"src/index", "index"}) {
 		cand := resolver.join_path(scratch, target_ws.dir, fallback)
-		if fid, ok := _probe_file_id_with_exts(scratch, cand, file_id_by_abs); ok {
+		if fid, ok := _probe_file_id_with_exts(scratch, cand, is_type_only, file_id_by_abs); ok {
 			return fid, true
 		}
 	}
 	rm := resolver.resolve_module(res_inst, src_abs, spec, .ESM_Import)
 	if resolver.resolved_is_found(rm) {
-		if fid, ok := file_id_by_abs[rm.resolved_path]; ok {
+		if fid, ok := _resolve_found_file_id(scratch, rm.resolved_path, spec, is_type_only, file_id_by_abs); ok {
 			return fid, true
 		}
 	}

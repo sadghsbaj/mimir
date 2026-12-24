@@ -124,6 +124,9 @@ refactor_move :: proc(
 		delete(plans_dyn)
 	}
 
+	fmt_sess := _refactor_fmt_session_init(opts.cfg, alloc)
+	defer _refactor_fmt_session_destroy(&fmt_sess)
+
 	out_edits, out_err := _plan_outgoing_edits(
 		&rcache,
 		paths.canon_root,
@@ -144,6 +147,12 @@ refactor_move :: proc(
 		_destroy_text_edits(out_edits, alloc)
 		res.error_detail, _ = strings.clone("failed to apply outgoing import edits to moved file", alloc)
 		return res, apply_out_err
+	}
+	if len(out_edits) > 0 {
+		if formatted, did_fmt := _refactor_format_buffer_if_enabled(&fmt_sess, paths.dst_rel, moved_new_text, paths.dst_kind, alloc); did_fmt {
+			delete(moved_new_text, alloc)
+			moved_new_text = formatted
+		}
 	}
 	res.moved_new_text = moved_new_text
 
@@ -242,6 +251,10 @@ refactor_move :: proc(
 			delete(imp_bytes, alloc)
 			res.error_detail, _ = strings.concatenate({"failed to apply edits to '", imp_rel, "'"}, alloc)
 			return res, app_err
+		}
+		if formatted, did_fmt := _refactor_format_buffer_if_enabled(&fmt_sess, imp_rel, imp_new, imp_kind, alloc); did_fmt {
+			delete(imp_new, alloc)
+			imp_new = formatted
 		}
 
 		imp_rel_c, c_err := strings.clone(imp_rel, alloc)

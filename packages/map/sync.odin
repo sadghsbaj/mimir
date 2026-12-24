@@ -2188,7 +2188,7 @@ _write_file_symbols_edges_refs :: proc(
 				continue
 			}
 
-			dst_fid, tkind := _resolve_edge_target(scratch, env, ef.abs_path, ef.rel_path, e.specifier, e.is_dynamic, file_id_by_abs)
+			dst_fid, tkind := _resolve_edge_target(scratch, env, ef.abs_path, ef.rel_path, e.specifier, e.is_dynamic, e.is_type_only, file_id_by_abs)
 			_ = sqlite.reset(&estmt)
 			_ = sqlite.bind_int64(&estmt, 1, file_id)
 			if dst_fid > 0 {
@@ -2277,28 +2277,29 @@ _reresolve_db_edges :: proc(
 	Edge_Row :: struct {
 		edge_id:     i64,
 		src_file_id: i64,
-		src_rel:     string,
-		old_dst_id:  i64,
-		old_tkind:   string,
-		specifier:   string,
-		is_dynamic:  bool,
+		src_rel:      string,
+		old_dst_id:   i64,
+		old_tkind:    string,
+		specifier:    string,
+		is_dynamic:   bool,
+		is_type_only: bool,
 	}
 
 	rows := make([dynamic]Edge_Row, 0, 64, salloc)
-	sql := `SELECT e.id, e.src_file_id, f.rel_path, COALESCE(dst.dir_path, ''), COALESCE(e.dst_file_id, 0), e.target_kind, e.specifier
+	sql := `SELECT e.id, e.src_file_id, f.rel_path, COALESCE(dst.dir_path, ''), COALESCE(e.dst_file_id, 0), e.target_kind, e.specifier, e.is_type_only
 		FROM edges e
 		JOIN files f ON f.id = e.src_file_id
 		LEFT JOIN files dst ON dst.id = e.dst_file_id
 		WHERE e.kind != 'glob_import';`
 	if !reresolve_all {
 		if len(added_dirs) > 0 {
-			sql = `SELECT e.id, e.src_file_id, f.rel_path, COALESCE(dst.dir_path, ''), COALESCE(e.dst_file_id, 0), e.target_kind, e.specifier
+			sql = `SELECT e.id, e.src_file_id, f.rel_path, COALESCE(dst.dir_path, ''), COALESCE(e.dst_file_id, 0), e.target_kind, e.specifier, e.is_type_only
 				FROM edges e
 				JOIN files f ON f.id = e.src_file_id
 				LEFT JOIN files dst ON dst.id = e.dst_file_id
 				WHERE e.kind != 'glob_import' AND (e.dst_file_id IS NULL OR e.target_kind = 'workspace_file');`
 		} else {
-			sql = `SELECT e.id, e.src_file_id, f.rel_path, '', COALESCE(e.dst_file_id, 0), e.target_kind, e.specifier
+			sql = `SELECT e.id, e.src_file_id, f.rel_path, '', COALESCE(e.dst_file_id, 0), e.target_kind, e.specifier, e.is_type_only
 				FROM edges e
 				JOIN files f ON f.id = e.src_file_id
 				WHERE e.kind != 'glob_import' AND e.dst_file_id IS NULL;`
@@ -2322,13 +2323,14 @@ _reresolve_db_edges :: proc(
 		}
 		tkind := _clone_arena_str(scratch, sqlite.column_text(&qstmt, 5))
 		_, _ = append(&rows, Edge_Row{
-			edge_id     = sqlite.column_int64(&qstmt, 0),
-			src_file_id = sqlite.column_int64(&qstmt, 1),
-			src_rel     = _clone_arena_str(scratch, sqlite.column_text(&qstmt, 2)),
-			old_dst_id  = old_dst,
-			old_tkind   = tkind,
-			specifier   = _clone_arena_str(scratch, sqlite.column_text(&qstmt, 6)),
-			is_dynamic  = tkind == "dynamic",
+			edge_id      = sqlite.column_int64(&qstmt, 0),
+			src_file_id  = sqlite.column_int64(&qstmt, 1),
+			src_rel      = _clone_arena_str(scratch, sqlite.column_text(&qstmt, 2)),
+			old_dst_id   = old_dst,
+			old_tkind    = tkind,
+			specifier    = _clone_arena_str(scratch, sqlite.column_text(&qstmt, 6)),
+			is_dynamic   = tkind == "dynamic",
+			is_type_only = sqlite.column_int64(&qstmt, 7) != 0,
 		})
 	}
 	_ = sqlite.finalize(&qstmt)
@@ -2348,7 +2350,7 @@ _reresolve_db_edges :: proc(
 		if aerr != nil {
 			continue
 		}
-		new_dst, new_tkind := _resolve_edge_target(scratch, env, src_abs, row.src_rel, row.specifier, row.is_dynamic, file_id_by_abs)
+		new_dst, new_tkind := _resolve_edge_target(scratch, env, src_abs, row.src_rel, row.specifier, row.is_dynamic, row.is_type_only, file_id_by_abs)
 		new_tkind_str := target_kind_name(new_tkind)
 		if new_dst == row.old_dst_id && new_tkind_str == row.old_tkind {
 			continue
@@ -2384,7 +2386,7 @@ _reresolve_specific_edges :: proc(
 	}
 	qstmt, _, qrc := sqlite.prepare(
 		db,
-		`SELECT e.src_file_id, f.rel_path, COALESCE(e.dst_file_id, 0), e.target_kind, e.specifier
+		`SELECT e.src_file_id, f.rel_path, COALESCE(e.dst_file_id, 0), e.target_kind, e.specifier, e.is_type_only
 		FROM edges e JOIN files f ON f.id = e.src_file_id WHERE e.id = ?;`,
 	)
 	if qrc != .OK {
@@ -2409,13 +2411,14 @@ _reresolve_specific_edges :: proc(
 		old_dst := sqlite.column_int64(&qstmt, 2)
 		old_tkind := _clone_arena_str(scratch, sqlite.column_text(&qstmt, 3))
 		specifier := _clone_arena_str(scratch, sqlite.column_text(&qstmt, 4))
+		is_type_only := sqlite.column_int64(&qstmt, 5) != 0
 		is_dyn := old_tkind == "dynamic"
 
 		src_abs, aerr := arena.alloc_concat(scratch, eo.project_root, "/", src_rel)
 		if aerr != nil {
 			continue
 		}
-		new_dst, new_tkind := _resolve_edge_target(scratch, env, src_abs, src_rel, specifier, is_dyn, file_id_by_abs)
+		new_dst, new_tkind := _resolve_edge_target(scratch, env, src_abs, src_rel, specifier, is_dyn, is_type_only, file_id_by_abs)
 		new_tkind_str := target_kind_name(new_tkind)
 		if new_dst == old_dst && new_tkind_str == old_tkind {
 			continue

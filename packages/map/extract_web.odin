@@ -549,6 +549,14 @@ _walk_astro_node_refs :: proc(
 				_walk_astro_node_refs(st, sf, expr_ctx, owner_idx, child, depth + 1)
 			}
 		}
+	case ^astro.Script_Block:
+		if n != nil {
+			_walk_astro_attrs_refs(expr_ctx, n.attrs)
+		}
+	case ^astro.Style_Block:
+		if n != nil {
+			_walk_astro_attrs_refs(expr_ctx, n.attrs)
+		}
 	case ^astro.Expression:
 		if n != nil {
 			for child in n.implicit_children {

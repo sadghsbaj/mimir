@@ -3,7 +3,10 @@ package mimir_refactor
 import "core:os"
 import "core:strings"
 import "core:testing"
+import sp "mimir:span"
+import mimir_fmt "mimir_fmt:."
 import config "../config"
+import workspace "../workspace"
 
 @(private = "file")
 _write_test_file :: proc(t: ^testing.T, root: string, parts: []string, content: string) {
@@ -1110,5 +1113,84 @@ test_move_import_meta_glob_ts_cast_warning :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, has_glob_warn, "expected import_meta_glob warning for `(import.meta as GlobMeta).glob(...)`")
+}
+
+@(test)
+test_move_auto_formats_with_workspace_fmt_config :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	proj, terr := os.make_directory_temp("", "mimir-move-autofmt-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(proj)
+		delete(proj, alloc)
+	}
+
+	cfg := _make_workspace_cfg(
+		t,
+		proj,
+		"[workspace]\n" +
+		"include = [\"src/**/*\"]\n" +
+		"ignore = [\"node_modules/**\", \".mimir/**\"]\n" +
+		"respect_gitignore = true\n" +
+		"threads = 1\n" +
+		"[fmt]\n" +
+		"line_width = 60\n" +
+		"indent_width = 2\n" +
+		"indent_style = \"space\"\n" +
+		"quotes = \"double\"\n" +
+		"semicolons = \"always\"\n" +
+		"trailing_commas = \"all\"\n" +
+		"html_whitespace = \"css\"\n" +
+		"import_order = \"\"\n" +
+		"css_order = \"\"\n",
+	)
+	defer config.config_destroy(&cfg)
+
+	_write_test_file(t, proj, {"src", "types.ts"}, "export interface Item { id: number; }\n")
+	_write_test_file(
+		t,
+		proj,
+		{"src", "util.ts"},
+		"import type { Item } from \"./types\";\n\nexport function makeItem(id: number): Item {\n  return { id };\n}\n",
+	)
+	_write_test_file(
+		t,
+		proj,
+		{"src", "app.ts"},
+		"import { makeItem } from \"./util\";\n\nexport const created = makeItem(1);\n",
+	)
+
+	res, err := refactor_move(Move_Options{
+		project_root = proj,
+		cwd          = proj,
+		src          = "src/util.ts",
+		dst          = "src/deeply/nested/domain/helpers/item_factory_util.ts",
+		cfg          = &cfg,
+		threads      = 1,
+	}, alloc)
+	defer move_result_destroy(&res)
+	testing.expect_value(t, err, Refactor_Error.None)
+	testing.expect(t, res.verified, "move must pass pre-write verification")
+
+	fmt_opts := mimir_fmt.options_from_config(cfg.fmt)
+
+	// Both moved file (rewrote outgoing import) and importer (import line pushed past line_width = 60)
+	// must already match Mimir's formatter byte-for-byte!
+	for rel in ([?]string{"src/deeply/nested/domain/helpers/item_factory_util.ts", "src/app.ts"}) {
+		abs_p, j_err := os.join_path({proj, rel}, alloc)
+		testing.expect_value(t, j_err, nil)
+		defer delete(abs_p, alloc)
+		raw, r_err := os.read_entire_file(abs_p, alloc)
+		testing.expect_value(t, r_err, nil)
+		defer delete(raw, alloc)
+
+		got := string(raw)
+		fres := mimir_fmt.format_source(got, workspace.File_Kind.TS, fmt_opts, nil, nil, sp.SOURCE_ID_FIRST, alloc)
+		defer if len(fres.output) > 0 {
+			delete(fres.output, alloc)
+		}
+		testing.expect(t, fres.ok, "formatter must succeed on moved/updated file")
+		testing.expect_value(t, got, fres.output)
+	}
 }
 
