@@ -2382,3 +2382,79 @@ export function fpGuards(stack: string[], rec: Record<string, string>, getP: () 
 	// Exact 6 diagnostics: name !== null, name !== undefined, s === null, s != null, sn === undefined, n === null.
 	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 6)
 }
+
+@(test)
+test_bug0010_unchecked_index_optional_chain_and_coalesce :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Condition)
+
+	// 1. Safe unchecked array/record/tuple-oob index reads & optional chains when !noUncheckedIndexedAccess -> 0 X15004!
+	safe_src := `
+interface Touch {
+	point: { x: number; sub?: { y: number } };
+	getPoint(): { x: number };
+}
+
+export function first(hits: Touch[]): number {
+	return hits[0]?.point.x ?? 0;
+}
+
+export function second(hits: Touch[]): Touch | undefined {
+	if (hits[0]) return hits[0];
+	return undefined;
+}
+
+export function third(rec: Record<string, Touch>, k: string): number {
+	return rec[k]?.point.x ?? 0;
+}
+
+export function fourth(hits: Touch[], rec: Record<string, Touch>, pair: [Touch, Touch], i: number): number {
+	const a = hits[0] ? hits[0].point.x : 0;
+	const b = hits[0] && hits[0].point.x;
+	const c = hits[0]?.getPoint().x ?? 0;
+	const d = rec["missing"]?.point.x ?? 0;
+	const e = rec.dynamicKey?.point.x ?? 0;
+	const f = hits[0]?.point?.x ?? 0;
+	const g = pair[i]?.point.x ?? 0; // dynamic index on tuple may be OOB
+	const h = pair[2]?.point.x ?? 0; // out-of-bounds literal index on 2-tuple
+	const firstHit = hits[0];
+	const j = firstHit?.point.x ?? 0;
+	if (firstHit) {
+		return a + (b || 0) + c + d + e + f + g + h + j + firstHit.point.x;
+	}
+	return 0;
+}
+`
+	bag_safe := _lint_ts(safe_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_safe)
+	testing.expect_value(t, _count_code(&bag_safe, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+
+	// 2. Truly unnecessary conditions MUST STILL emit W[X15004]:
+	//    - non-indexed non-nullable object optional chain (`t?.point.x`)
+	//    - non-indexed non-nullable number coalesce (`n ?? 0`)
+	//    - fixed-length tuple with known in-bounds required literal index (`pair[0]?.point.x`, `if (pair[0])`, `pair[0] ?? fallback`)
+	//    - known required named property via string literal (`t["point"]?.x`)
+	bad_src := `
+interface Touch { point: { x: number } }
+
+export function unnecessaryNonIndexed(t: Touch, n: number): number {
+	const a = t?.point.x;          // flagged (1): t is non-nullish
+	const b = n ?? 0;              // flagged (2): n is never nullish
+	const c = t["point"]?.x;       // flagged (3): "point" is a required named property
+	return (a ?? 0) + b + (c ?? 0); // +2 flagged (4, 5): a and c are typed number (non-nullish)
+}
+
+export function unnecessaryFixedTuple(a: Touch, b: Touch): number {
+	const pair: [Touch, Touch] = [a, b];
+	const x = pair[0]?.point.x;    // flagged (6): pair[0] is guaranteed required tuple element
+	if (pair[1]) {                 // flagged (7): pair[1] is always truthy Touch
+		return x;
+	}
+	const fallback = pair[0] ?? b; // flagged (8): pair[0] is never nullish
+	return fallback.point.x;
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 8)
+}

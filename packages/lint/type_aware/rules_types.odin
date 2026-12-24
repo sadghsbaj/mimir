@@ -1,10 +1,12 @@
 #+vet explicit-allocators
 package lint_type_aware
 
+import "core:math"
 import "core:strings"
 import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
+import "mimir:str"
 import binder "mimir_check:binder"
 import checker "mimir_check:checker"
 import ct "mimir_check:types"
@@ -268,8 +270,9 @@ _eval_cond_facts :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr, depth: int = 0) ->
 		return {.Opaque}
 	}
 
-	// Without `noUncheckedIndexedAccess`, indexed reads (`arr[i]`, `rec[k]`) can be undefined at runtime.
-	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(inner) {
+	// Without `noUncheckedIndexedAccess`, indexed reads (`arr[i]`, `rec[k]`, `hits[0]?.point.x`) can be undefined at runtime.
+	if !ctx.chk.opts.no_unchecked_indexed_access &&
+		_expr_is_unchecked_index_read(ctx.chk, ctx.file_id, inner, ctx.unchecked_index_syms[:]) {
 		return {.Opaque}
 	}
 
@@ -479,9 +482,10 @@ _check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_te
 		}
 	}
 
-	// FP GUARD: Without `noUncheckedIndexedAccess`, TS types `arr[i]` / `record[k]` as `T` even
+	// FP GUARD: Without `noUncheckedIndexedAccess`, TS types `arr[i]` / `record[k]` / `hits[0]?.point` as `T` even
 	// though runtime lookup may yield `undefined`.
-	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(inner) {
+	if !ctx.chk.opts.no_unchecked_indexed_access &&
+		_expr_is_unchecked_index_read(ctx.chk, ctx.file_id, inner, ctx.unchecked_index_syms[:]) {
 		return
 	}
 
@@ -533,7 +537,8 @@ _check_unnecessary_nullish_coalesce :: proc(ctx: ^_Lint_Ctx, expr: ^ast.Logical_
 	if inner == nil {
 		return
 	}
-	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(inner) {
+	if !ctx.chk.opts.no_unchecked_indexed_access &&
+		_expr_is_unchecked_index_read(ctx.chk, ctx.file_id, inner, ctx.unchecked_index_syms[:]) {
 		return
 	}
 
@@ -576,7 +581,9 @@ _check_unnecessary_optional_chain :: proc(ctx: ^_Lint_Ctx, base: ast.Expr, chain
 	if inner == nil {
 		return
 	}
-	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(inner) {
+	if !ctx.chk.opts.no_unchecked_indexed_access &&
+		(_expr_is_unchecked_index_read(ctx.chk, ctx.file_id, inner, ctx.unchecked_index_syms[:]) ||
+			_chain_short_circuits_unchecked_index(ctx.chk, ctx.file_id, ctx.unchecked_index_syms[:], base)) {
 		return
 	}
 
@@ -804,33 +811,191 @@ _resolve_nullish_cmp_operand_type :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -
 	return unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, inner))
 }
 
-// Return true iff `raw_expr` reads through an array/record index (`arr[i]`, `rec[k]`) OR
-// accesses a dynamic key via an object's string index signature (`record.foo` on `Record<string, string>`),
-// which may yield `undefined` at runtime when `noUncheckedIndexedAccess` is disabled.
-@(private = "package", require_results)
-_expr_is_unchecked_index_read :: proc(c: ^checker.Checker, file_id: binder.File_Id, raw_expr: ast.Expr) -> bool {
-	if raw_expr == nil || c == nil {
-		return false
+// Parse a canonical JS non-negative array index string (`"0"` or `[1-9][0-9]*` <= 1_000_000).
+@(private = "file", require_results)
+_parse_nonneg_int_str :: proc "contextless" (s: string) -> (int, bool) {
+	if len(s) == 0 || len(s) > 7 {
+		return 0, false
 	}
+	if len(s) > 1 && s[0] == '0' {
+		return 0, false
+	}
+	val := 0
+	for i in 0 ..< len(s) {
+		b := s[i]
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		val = val * 10 + int(b - '0')
+	}
+	if val > 1_000_000 {
+		return 0, false
+	}
+	return val, true
+}
+
+// Extract a statically known non-negative integer index and/or string literal key from `raw_expr`.
+@(private = "file", require_results)
+_extract_const_index_key :: proc(
+	c: ^checker.Checker,
+	file_id: binder.File_Id,
+	raw_expr: ast.Expr,
+) -> (
+	has_int: bool,
+	int_idx: int,
+	has_str: bool,
+	str_key: string,
+) {
 	inner := ast.expr_without_parens(raw_expr)
 	if inner == nil {
-		return false
+		return false, 0, false, ""
 	}
-	if _is_indexed_access_expr(inner) {
-		return true
-	}
-	sm: ^ast.Static_Member_Expr = nil
 	#partial switch e in inner {
-	case ^ast.Static_Member_Expr:
-		sm = e
-	case ^ast.Chain_Expr:
+	case ^ast.Numeric_Literal:
 		if e != nil {
-			if ce_sm, ok := e.expression.(^ast.Static_Member_Expr); ok {
-				sm = ce_sm
+			v := e.value
+			if v >= 0 && !math.is_nan(v) && !math.is_inf(v, 0) && v == math.trunc(v) && v <= 1_000_000 {
+				return true, int(v), false, ""
+			}
+		}
+	case ^ast.String_Literal:
+		if e != nil && (.Has_Lone_Surrogate not_in e.flags) {
+			if s, ok := str.js_str_as_utf8(e.value); ok {
+				if parsed, p_ok := _parse_nonneg_int_str(s); p_ok {
+					return true, parsed, true, s
+				}
+				return false, 0, true, s
 			}
 		}
 	}
-	if sm == nil || sm.object == nil {
+	if c != nil {
+		tid := unwrap_query_type(c, query_expr_type(c, file_id, inner))
+		if h := ct.store_header(&c.store, tid); h != nil && h.kind == .Literal {
+			if lit := ct.store_literal(&c.store, tid); lit != nil {
+				#partial switch lit.kind {
+				case .Number:
+					v := lit.num_val
+					if v >= 0 && !math.is_nan(v) && !math.is_inf(v, 0) && v == math.trunc(v) && v <= 1_000_000 {
+						return true, int(v), false, ""
+					}
+				case .String:
+					if parsed, p_ok := _parse_nonneg_int_str(lit.raw_text); p_ok {
+						return true, parsed, true, lit.raw_text
+					}
+					return false, 0, true, lit.raw_text
+				}
+			}
+		}
+	}
+	return false, 0, false, ""
+}
+
+// Return true ONLY when `tid` statically guarantees the indexed slot is present at runtime:
+// - Fixed-length tuple with a known in-bounds required literal index (`pair[0]` on `[Touch, Touch]`).
+// - Object/interface with a known required named property (`obj["point"]` on `{ point: Point }`).
+// Arrays (`T[]`), `Record<K, V>` index signatures, out-of-bounds/optional/rest tuple slots,
+// and dynamic indices return false (meaning the access is unchecked when `!noUncheckedIndexedAccess`).
+@(private = "file", require_results)
+_type_guarantees_index_present :: proc(
+	c: ^checker.Checker,
+	tid: ct.Type_Id,
+	has_int: bool,
+	int_idx: int,
+	has_str: bool,
+	str_key: string,
+	depth: int = 0,
+) -> bool {
+	if c == nil || depth >= 12 {
+		return false
+	}
+	cur := unwrap_query_type(c, tid)
+	ta := &c.store
+	if is_opaque_or_unresolved(ta, cur) {
+		return false
+	}
+	h := ct.store_header(ta, cur)
+	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Tuple:
+		tup := ct.store_tuple(ta, cur)
+		if tup == nil {
+			return false
+		}
+		if has_int && int_idx >= 0 && u32(int_idx) < tup.fixed_length && int_idx < len(tup.elem_flags) {
+			return .Required in tup.elem_flags[int_idx]
+		}
+		if has_str && !has_int {
+			if atom, ok_atom := _lookup_atom(c, str_key); ok_atom {
+				if prop, found := checker.get_property_of_type(c, cur, atom); found && (.Optional not_in prop.flags) {
+					return true
+				}
+			}
+		}
+		return false
+
+	case .Object:
+		if has_str {
+			if atom, ok_atom := _lookup_atom(c, str_key); ok_atom {
+				if prop, found := checker.get_property_of_type(c, cur, atom); found && (.Optional not_in prop.flags) {
+					return true
+				}
+			}
+		}
+		return false
+
+	case .Union:
+		u := ct.store_union(ta, cur)
+		if u == nil || len(u.types) == 0 {
+			return false
+		}
+		for m in u.types {
+			if !_type_guarantees_index_present(c, m, has_int, int_idx, has_str, str_key, depth + 1) {
+				return false
+			}
+		}
+		return true
+
+	case .Intersection:
+		inter := ct.store_intersection(ta, cur)
+		if inter == nil || len(inter.types) == 0 {
+			return false
+		}
+		for m in inter.types {
+			if _type_guarantees_index_present(c, m, has_int, int_idx, has_str, str_key, depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_computed_member_is_unchecked_index :: proc(
+	c: ^checker.Checker,
+	file_id: binder.File_Id,
+	cm: ^ast.Computed_Member_Expr,
+) -> bool {
+	if c == nil || cm == nil || cm.object == nil {
+		return false
+	}
+	obj_t := unwrap_query_type(c, query_expr_type(c, file_id, cm.object))
+	has_int, int_idx, has_str, str_key := _extract_const_index_key(c, file_id, cm.expression)
+	if _type_guarantees_index_present(c, obj_t, has_int, int_idx, has_str, str_key) {
+		return false
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_static_member_is_index_sig_read :: proc(
+	c: ^checker.Checker,
+	file_id: binder.File_Id,
+	sm: ^ast.Static_Member_Expr,
+) -> bool {
+	if c == nil || sm == nil || sm.object == nil {
 		return false
 	}
 	ta := &c.store
@@ -838,16 +1003,292 @@ _expr_is_unchecked_index_read :: proc(c: ^checker.Checker, file_id: binder.File_
 	if is_opaque_or_unresolved(ta, obj_t) {
 		return false
 	}
-	if h := ct.store_header(ta, obj_t); h != nil && h.kind == .Object {
-		checker.ensure_object_members_resolved(c, obj_t)
-		if obj := ct.store_object(ta, obj_t); obj != nil && len(ct.object_index_infos(ta, obj)) > 0 {
-			if atom, ok := _lookup_atom(c, sm.property.name); ok {
-				if _, has_named := ct.object_find_prop(ta, obj, atom); !has_named {
+	return _type_static_prop_via_index_sig(c, obj_t, sm.property.name, 0)
+}
+
+@(private = "file", require_results)
+_type_static_prop_via_index_sig :: proc(
+	c: ^checker.Checker,
+	tid: ct.Type_Id,
+	prop_name: string,
+	depth: int,
+) -> bool {
+	if c == nil || depth >= 8 {
+		return false
+	}
+	ta := &c.store
+	cur := unwrap_query_type(c, tid)
+	if is_opaque_or_unresolved(ta, cur) {
+		return false
+	}
+	h := ct.store_header(ta, cur)
+	if h == nil {
+		return false
+	}
+	if h.kind == .Union {
+		u := ct.store_union(ta, cur)
+		if u == nil {
+			return false
+		}
+		for m in u.types {
+			if _type_static_prop_via_index_sig(c, m, prop_name, depth + 1) {
+				return true
+			}
+		}
+		return false
+	}
+	if h.kind == .Object {
+		checker.ensure_object_members_resolved(c, cur)
+		if obj := ct.store_object(ta, cur); obj != nil && len(ct.object_index_infos(ta, obj)) > 0 {
+			if atom, ok := _lookup_atom(c, prop_name); ok {
+				if _, has_named := checker.get_property_of_type(c, cur, atom); !has_named {
 					return true
 				}
 			} else {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ident_is_unchecked_index_sym :: proc(
+	c: ^checker.Checker,
+	file_id: binder.File_Id,
+	unchecked_syms: []binder.Symbol_Id,
+	id: ^ast.Ident_Ref,
+) -> bool {
+	if len(unchecked_syms) == 0 || c == nil || c.pb == nil || id == nil || len(id.name) == 0 {
+		return false
+	}
+	atom, ok := _lookup_atom(c, id.name)
+	if !ok {
+		return false
+	}
+	sym_id := binder.resolve_name(c.pb, file_id, id.id, atom, binder.SYMBOL_VALUE_MASK)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	canon := binder.get_canonical_symbol(c.pb, sym_id)
+	for m in unchecked_syms {
+		if m == canon {
+			return true
+		}
+	}
+	return false
+}
+
+// Return true iff `raw_expr` sits inside an unparenthesized optional chain whose optional step
+// short-circuits on an unchecked index read (e.g. `hits[0]?.point.x`, `rec[k]?.point.sub`,
+// `hits[0]?.getPoint().x`). Does NOT unwrap `Paren_Expr` because parentheses end JS chain
+// short-circuiting (`(a?.b).c` does not short-circuit `.c`).
+@(private = "file", require_results)
+_chain_short_circuits_unchecked_index :: proc(
+	c: ^checker.Checker,
+	file_id: binder.File_Id,
+	unchecked_syms: []binder.Symbol_Id,
+	raw_expr: ast.Expr,
+	depth: int = 0,
+) -> bool {
+	if raw_expr == nil || c == nil || depth >= 16 {
+		return false
+	}
+	#partial switch e in raw_expr {
+	case ^ast.Static_Member_Expr:
+		if e == nil {
+			return false
+		}
+		if e.optional && _expr_is_unchecked_index_read(c, file_id, e.object, unchecked_syms, depth + 1) {
+			return true
+		}
+		return _chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.object, depth + 1)
+	case ^ast.Computed_Member_Expr:
+		if e == nil {
+			return false
+		}
+		if e.optional && _expr_is_unchecked_index_read(c, file_id, e.object, unchecked_syms, depth + 1) {
+			return true
+		}
+		return _chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.object, depth + 1)
+	case ^ast.Private_Field_Expr:
+		if e == nil {
+			return false
+		}
+		if e.optional && _expr_is_unchecked_index_read(c, file_id, e.object, unchecked_syms, depth + 1) {
+			return true
+		}
+		return _chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.object, depth + 1)
+	case ^ast.Call_Expr:
+		if e == nil {
+			return false
+		}
+		if e.optional && _expr_is_unchecked_index_read(c, file_id, e.callee, unchecked_syms, depth + 1) {
+			return true
+		}
+		return _chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.callee, depth + 1)
+	case ^ast.Ts_Non_Null_Expr:
+		if e == nil {
+			return false
+		}
+		return _chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.expression, depth + 1)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_chain_elem_is_unchecked_index :: proc(
+	c: ^checker.Checker,
+	file_id: binder.File_Id,
+	unchecked_syms: []binder.Symbol_Id,
+	elem: ast.Chain_Elem,
+	depth: int,
+) -> bool {
+	if c == nil || depth >= 16 {
+		return false
+	}
+	switch e in elem {
+	case ^ast.Static_Member_Expr:
+		if e == nil {
+			return false
+		}
+		if _static_member_is_index_sig_read(c, file_id, e) {
+			return true
+		}
+		if e.optional && _expr_is_unchecked_index_read(c, file_id, e.object, unchecked_syms, depth + 1) {
+			return true
+		}
+		return _chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.object, depth + 1)
+	case ^ast.Computed_Member_Expr:
+		if e == nil {
+			return false
+		}
+		if _computed_member_is_unchecked_index(c, file_id, e) {
+			return true
+		}
+		if e.optional && _expr_is_unchecked_index_read(c, file_id, e.object, unchecked_syms, depth + 1) {
+			return true
+		}
+		return _chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.object, depth + 1)
+	case ^ast.Private_Field_Expr:
+		if e == nil {
+			return false
+		}
+		if e.optional && _expr_is_unchecked_index_read(c, file_id, e.object, unchecked_syms, depth + 1) {
+			return true
+		}
+		return _chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.object, depth + 1)
+	case ^ast.Call_Expr:
+		if e == nil {
+			return false
+		}
+		if e.optional && _expr_is_unchecked_index_read(c, file_id, e.callee, unchecked_syms, depth + 1) {
+			return true
+		}
+		return _chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.callee, depth + 1)
+	case ^ast.Ts_Non_Null_Expr:
+		if e == nil {
+			return false
+		}
+		return _chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.expression, depth + 1)
+	}
+	return false
+}
+
+// Return true iff `raw_expr` may evaluate to `undefined` at runtime when `noUncheckedIndexedAccess`
+// is disabled:
+// - Array / record / index-signature / out-of-bounds tuple indexed reads (`hits[0]`, `rec[k]`, `rec.foo`),
+//   EXCLUDING fixed-length tuples with known in-bounds required literal indices (`pair[0]` on `[A, B]`)
+//   and objects indexed with a known required named property (`obj["prop"]`).
+// - Optional chains rooted in an unchecked index read (`hits[0]?.point.x`, `rec[k]?.point.x`).
+// - Local bindings previously initialized from an unchecked index read (`unchecked_syms`).
+// - Chained fallback expressions (`m[1] ?? m[2]`, `cond ? hits[0] : other`).
+@(private = "package", require_results)
+_expr_is_unchecked_index_read :: proc(
+	c: ^checker.Checker,
+	file_id: binder.File_Id,
+	raw_expr: ast.Expr,
+	unchecked_syms: []binder.Symbol_Id = nil,
+	depth: int = 0,
+) -> bool {
+	if raw_expr == nil || c == nil || depth >= 16 {
+		return false
+	}
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return false
+	}
+	#partial switch e in inner {
+	case ^ast.Ident_Ref:
+		return _ident_is_unchecked_index_sym(c, file_id, unchecked_syms, e)
+	case ^ast.Computed_Member_Expr:
+		if e == nil {
+			return false
+		}
+		if e.optional &&
+			(_expr_is_unchecked_index_read(c, file_id, e.object, unchecked_syms, depth + 1) ||
+				_chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.object, depth + 1)) {
+			return true
+		}
+		return _computed_member_is_unchecked_index(c, file_id, e)
+	case ^ast.Static_Member_Expr:
+		if e == nil {
+			return false
+		}
+		if _static_member_is_index_sig_read(c, file_id, e) {
+			return true
+		}
+		if e.optional &&
+			(_expr_is_unchecked_index_read(c, file_id, e.object, unchecked_syms, depth + 1) ||
+				_chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.object, depth + 1)) {
+			return true
+		}
+		return false
+	case ^ast.Private_Field_Expr:
+		if e == nil {
+			return false
+		}
+		if e.optional &&
+			(_expr_is_unchecked_index_read(c, file_id, e.object, unchecked_syms, depth + 1) ||
+				_chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.object, depth + 1)) {
+			return true
+		}
+		return false
+	case ^ast.Call_Expr:
+		if e == nil {
+			return false
+		}
+		if e.optional &&
+			(_expr_is_unchecked_index_read(c, file_id, e.callee, unchecked_syms, depth + 1) ||
+				_chain_short_circuits_unchecked_index(c, file_id, unchecked_syms, e.callee, depth + 1)) {
+			return true
+		}
+		return false
+	case ^ast.Chain_Expr:
+		if e == nil {
+			return false
+		}
+		return _chain_elem_is_unchecked_index(c, file_id, unchecked_syms, e.expression, depth + 1)
+	case ^ast.Logical_Expr:
+		if e != nil {
+			if e.op == .Coalesce || e.op == .Or {
+				// Chained indexed fallbacks like `match[1] ?? match[2] ?? match[3]` or
+				// `hits[0]?.point.x ?? hits[1]?.point.x` can still yield undefined.
+				return _expr_is_unchecked_index_read(c, file_id, e.left, unchecked_syms, depth + 1) &&
+					_expr_is_unchecked_index_read(c, file_id, e.right, unchecked_syms, depth + 1)
+			}
+			if e.op == .And {
+				return _expr_is_unchecked_index_read(c, file_id, e.right, unchecked_syms, depth + 1)
+			}
+		}
+	case ^ast.Conditional_Expr:
+		if e != nil {
+			return _expr_is_unchecked_index_read(c, file_id, e.consequent, unchecked_syms, depth + 1) ||
+				_expr_is_unchecked_index_read(c, file_id, e.alternate, unchecked_syms, depth + 1)
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if e != nil {
+			return _expr_is_unchecked_index_read(c, file_id, e.expression, unchecked_syms, depth + 1)
 		}
 	}
 	return false
@@ -897,9 +1338,10 @@ _check_unnecessary_binary_nullish_cmp :: proc(ctx: ^_Lint_Ctx, bin: ^ast.Binary_
 	if _is_trivial_constant_literal_cond(other_inner) {
 		return
 	}
-	// FP GUARD: Without `noUncheckedIndexedAccess`, indexed reads (`arr[i] !== undefined`, `rec.k !== undefined`)
-	// may be undefined at runtime.
-	if !ctx.chk.opts.no_unchecked_indexed_access && _expr_is_unchecked_index_read(ctx.chk, ctx.file_id, other_inner) {
+	// FP GUARD: Without `noUncheckedIndexedAccess`, indexed reads (`arr[i] !== undefined`, `rec.k !== undefined`,
+	// `hits[0]?.point.x !== undefined`) may be undefined at runtime.
+	if !ctx.chk.opts.no_unchecked_indexed_access &&
+		_expr_is_unchecked_index_read(ctx.chk, ctx.file_id, other_inner, ctx.unchecked_index_syms[:]) {
 		return
 	}
 
@@ -975,41 +1417,6 @@ _is_trivial_constant_literal_cond :: proc "contextless" (raw_expr: ast.Expr, dep
 			if num, is_num := ast.expr_without_parens(e.argument).(^ast.Numeric_Literal); is_num && num != nil {
 				return true
 			}
-		}
-	}
-	return false
-}
-
-@(private = "file", require_results)
-_is_indexed_access_expr :: proc "contextless" (raw_expr: ast.Expr, depth: int = 0) -> bool {
-	if depth >= 16 {
-		return false
-	}
-	inner := ast.expr_without_parens(raw_expr)
-	if inner == nil {
-		return false
-	}
-	#partial switch e in inner {
-	case ^ast.Computed_Member_Expr:
-		return true
-	case ^ast.Chain_Expr:
-		if e != nil {
-			_, is_comp := e.expression.(^ast.Computed_Member_Expr)
-			return is_comp
-		}
-	case ^ast.Logical_Expr:
-		if e != nil {
-			if e.op == .Coalesce || e.op == .Or {
-				// Chained indexed fallbacks like `match[1] ?? match[2] ?? match[3]` can still yield undefined.
-				return _is_indexed_access_expr(e.left, depth + 1) && _is_indexed_access_expr(e.right, depth + 1)
-			}
-			if e.op == .And {
-				return _is_indexed_access_expr(e.right, depth + 1)
-			}
-		}
-	case ^ast.Conditional_Expr:
-		if e != nil {
-			return _is_indexed_access_expr(e.consequent, depth + 1) || _is_indexed_access_expr(e.alternate, depth + 1)
 		}
 	}
 	return false
@@ -1250,7 +1657,8 @@ _check_unnecessary_non_null :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_Non_Null_Expr) {
 		return
 	}
 	// FP GUARD: Without `noUncheckedIndexedAccess`, `arr[i]!` asserts the lookup is defined at runtime.
-	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(e.expression) {
+	if !ctx.chk.opts.no_unchecked_indexed_access &&
+		_expr_is_unchecked_index_read(ctx.chk, ctx.file_id, e.expression, ctx.unchecked_index_syms[:]) {
 		return
 	}
 	inner_t := query_expr_type(ctx.chk, ctx.file_id, e.expression)

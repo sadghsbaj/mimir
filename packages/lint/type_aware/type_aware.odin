@@ -1364,7 +1364,8 @@ _closure_scan_record_var_fp_guards :: proc(s: ^_Closure_Scan_Ctx, vd: ^ast.Varia
 	}
 	// Record variables initialized from unchecked indexed / index-signature reads when
 	// `noUncheckedIndexedAccess` is disabled (e.g. `const fn = stack[i]; if (fn === undefined)`).
-	need_index_check := !s.chk.opts.no_unchecked_indexed_access && _expr_is_unchecked_index_read(s.chk, s.file_id, vd.init)
+	existing_unchecked: []binder.Symbol_Id = s.unchecked_index_syms^[:] if s.unchecked_index_syms != nil else nil
+	need_index_check := !s.chk.opts.no_unchecked_indexed_access && _expr_is_unchecked_index_read(s.chk, s.file_id, vd.init, existing_unchecked)
 	// Record variables with an explicit nullable type annotation (`const req: Promise<void> | undefined = fn()`)
 	// whose initializer type is narrower than the annotation so CFA narrowing doesn't flag the intended check.
 	need_annot_check := vd.type_annotation != nil

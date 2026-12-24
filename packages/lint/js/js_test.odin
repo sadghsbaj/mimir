@@ -117,11 +117,23 @@ test_sorted_tables :: proc(t: ^testing.T) {
 			NODE_BUILTIN_MODULES[i],
 		)
 	}
+	for g in BUILTIN_GLOBALS {
+		testing.expectf(t, is_builtin_global(g), "is_builtin_global(%q) returned false (index mismatch)", g)
+	}
 	testing.expect(t, is_builtin_global("globalThis"))
 	testing.expect(t, is_builtin_global("fetch"))
 	testing.expect(t, is_builtin_global("$state"))
 	testing.expect(t, is_builtin_global("Astro"))
+	testing.expect(t, is_builtin_global("AudioContext"))
+	testing.expect(t, is_builtin_global("OfflineAudioContext"))
+	testing.expect(t, is_builtin_global("WebGL2RenderingContext"))
+	testing.expect(t, is_builtin_global("GPUDevice"))
+	testing.expect(t, is_builtin_global("SVGSVGElement"))
+	testing.expect(t, is_builtin_global("HTMLCanvasElement"))
+	testing.expect(t, is_builtin_global("ResizeObserver"))
+	testing.expect(t, is_builtin_global("Temporal"))
 	testing.expect(t, !is_builtin_global("totallyUnknownIdentifier"))
+	testing.expect(t, !is_builtin_global("definitelyNotDeclared"))
 
 	testing.expect(t, is_bare_node_builtin("fs"))
 	testing.expect(t, is_bare_node_builtin("fs/promises"))
@@ -2742,5 +2754,76 @@ test_bug7_perf_no_delete_skips_dom_dataset :: proc(t: ^testing.T) {
 	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_PERF_NO_DELETE), 1)
 	if len(bag_bad.items) == 1 {
 		testing.expect_value(t, diag.diag_fix_count(&bag_bad.items[0]), 1)
+	}
+}
+
+@(test)
+test_bug0009_no_undef_web_audio_dom_webgl_observers :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.No_Undef)
+
+	// Positive FP guards: Web Audio, DOM/HTML/SVG/MathML instanceof, WebGL/WebGPU, Observers,
+	// Canvas/OffscreenCanvas, Streams, Events, Temporal, safe browser globals (TS & JS).
+	web_src := `
+const direct = new AudioContext();
+const qualified = new window.AudioContext();
+const offline = new OfflineAudioContext(2, 44100, 44100);
+void direct.close();
+void qualified.close();
+void offline.startRendering();
+
+function inspectElement(el: unknown, ctx: unknown, ev: unknown) {
+	const isCanvas = el instanceof HTMLCanvasElement;
+	const isSvg = el instanceof SVGSVGElement || el instanceof SVGPathElement;
+	const isMath = el instanceof MathMLElement;
+	const isGl = ctx instanceof WebGLRenderingContext || ctx instanceof WebGL2RenderingContext;
+	const isAudio = ctx instanceof BaseAudioContext || ctx instanceof GainNode || ctx instanceof OscillatorNode;
+	const isEv = ev instanceof PointerEvent || ev instanceof ToggleEvent || ev instanceof AnimationEvent;
+	const ro = new ResizeObserver(() => {});
+	const io = new IntersectionObserver(() => {});
+	const mo = new MutationObserver(() => {});
+	const po = new PerformanceObserver(() => {});
+	const oc = new OffscreenCanvas(1, 1);
+	const mat = new DOMMatrix();
+	const rect = new DOMRectReadOnly(0, 0, 10, 10);
+	const utt = new SpeechSynthesisUtterance("hi");
+	return [
+		isCanvas, isSvg, isMath, isGl, isAudio, isEv,
+		ro, io, mo, po, oc, mat, rect, utt,
+		indexedDB, visualViewport, speechSynthesis, createImageBitmap,
+		GPU, GPUBuffer, GPUDevice, Temporal,
+	];
+}
+export { inspectElement };
+`
+	bag_ts := _run_lint(t, web_src, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag_ts)
+	testing.expect_value(t, _count_code(&bag_ts, lint_core.DIAG_X_LINT_NO_UNDEF), 0)
+
+	// Same globals must also pass cleanly in plain JS files.
+	js_src := `
+const ac = new AudioContext();
+const oc = new OffscreenCanvas(1, 1);
+const ro = new ResizeObserver(() => {});
+const ok = ac instanceof BaseAudioContext && oc instanceof OffscreenCanvas && ro instanceof ResizeObserver;
+console.log(ok, indexedDB, speechSynthesis);
+`
+	bag_js := _run_lint(t, js_src, source.descriptor_js(.Module), {rules = &cfg}, path = "test.js")
+	defer diag.bag_destroy(&bag_js)
+	testing.expect_value(t, _count_code(&bag_js, lint_core.DIAG_X_LINT_NO_UNDEF), 0)
+
+	// Negative test: genuinely undeclared identifiers MUST still emit E[X10001] no-undef!
+	bad_src := `
+const direct = new AudioContext();
+void direct.close();
+definitelyNotDeclared();
+const x = new NotARealBrowserApi();
+console.log(x);
+`
+	bag_bad := _run_lint(t, bad_src, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_NO_UNDEF), 2)
+	if len(bag_bad.items) == 2 {
+		testing.expect_value(t, bag_bad.items[0].found, "definitelyNotDeclared")
+		testing.expect_value(t, bag_bad.items[1].found, "NotARealBrowserApi")
 	}
 }
