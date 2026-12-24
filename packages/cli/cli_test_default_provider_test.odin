@@ -822,3 +822,110 @@ describe('passing sibling suite', () => {
 		testing.expectf(t, strings.contains(c.stdout, `"type":"coverage_summary"`), "expected coverage_summary even on failing test, got: %s", c.stdout)
 	}
 }
+
+// Regression test for Lab 5 #4, Lab 5 #8, Lab 1 #7, Lab 1 #8:
+// 1. `mimir test --runner node` honors `[test] setup_files` via `--import ./<file>`.
+// 2. Automatically enables `--experimental-transform-types` so TS `enum` / `const enum` run cleanly.
+// 3. `--coverage` applies V8 `source-map-cache` on transformed TS files (zero line shift on executed functions!).
+// 4. Module-load failure attaches real Node stderr message + file/line/frames instead of opaque `"test failed"`.
+@(test)
+test_cli_test_node_runner_setup_files_ts_enum_and_stderr :: proc(t: ^testing.T) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin {
+		return
+	}
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-node-ts-setup-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_cov_prov_write_file(t, tmp_dir, {".git", "HEAD"}, "ref: refs/heads/main\n", alloc)
+	_cov_prov_write_file(t, tmp_dir, {"package.json"}, `{"type":"module"}`, alloc)
+	_cov_prov_write_file(t, tmp_dir, {"mimir.toml"}, `[workspace]
+include = ["src/**", "scripts/**", "tests/**"]
+ignore = [".git/**", "node_modules/**", ".mimir/**"]
+respect_gitignore = true
+threads = 1
+
+[test]
+runner = "node"
+coverage_provider = "mimir-v8"
+setup_files = ["scripts/alias-hook.mjs"]
+`, alloc)
+
+	// Setup hook resolving `@app/events` -> `src/events.ts`.
+	_cov_prov_write_file(t, tmp_dir, {"scripts", "alias-hook.mjs"}, `import { registerHooks } from "node:module";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "@app/events") {
+      return { url: pathToFileURL(resolve(root, "src", "events.ts")).href, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+`, alloc)
+
+	// TS file containing `enum`, `const enum`, one executed function, and one unexecuted function!
+	_cov_prov_write_file(t, tmp_dir, {"src", "events.ts"}, `export enum Priority {
+  Low = 1,
+  High = 2,
+}
+
+export const enum Outcome {
+  Ok = 0,
+  Fail = 1,
+}
+
+export function describePriority(p: Priority): string {
+  return p === Priority.High ? "high" : "low";
+}
+
+export function neverCalledOutcome(o: Outcome): string {
+  return o === Outcome.Ok ? "ok" : "fail";
+}
+`, alloc)
+
+	_cov_prov_write_file(t, tmp_dir, {"tests", "events.test.ts"}, `import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { Priority, Outcome, describePriority } from "@app/events";
+
+describe("events", () => {
+  it("resolves alias hook and executes TS enum", () => {
+    assert.equal(describePriority(Priority.High), "high");
+    assert.equal(Outcome.Ok, 0);
+  });
+});
+`, alloc)
+
+	// 1. Run with `--runner node --coverage --json`: MUST pass via setup_files + transform-types,
+	//    and coverage MUST mark `describePriority` covered & `neverCalledOutcome@L15` uncovered!
+	{
+		c := _cov_prov_run_capture({"test", "--runner", "node", "--coverage", "--json", "tests/events.test.ts"}, tmp_dir, alloc)
+		defer _cov_prov_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "node setup_files + enum test failed: out=%s err=%s", c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, `"passed":1`), "expected passed=1, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"type":"coverage_summary"`), "expected coverage_summary, got: %s", c.stdout)
+		testing.expectf(t, !strings.contains(c.stdout, `"describePriority"`), "executed describePriority must NOT be reported uncovered, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, `"name":"neverCalledOutcome","line":15`), "expected exact neverCalledOutcome@L15, got: %s", c.stdout)
+	}
+
+	// 2. Module-load failure test (missing import): MUST surface real ERR_MODULE_NOT_FOUND instead of opaque "test failed"!
+	_cov_prov_write_file(t, tmp_dir, {"tests", "broken.test.ts"}, `import { missing } from "./does-not-exist.ts";
+console.log(missing);
+`, alloc)
+	{
+		c := _cov_prov_run_capture({"test", "--runner", "node", "--json", "tests/broken.test.ts"}, tmp_dir, alloc)
+		defer _cov_prov_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expectf(t, strings.contains(c.stdout, `"type":"test_failure"`), "expected test_failure JSONL, got: %s", c.stdout)
+		testing.expectf(t, strings.contains(c.stdout, "ERR_MODULE_NOT_FOUND"), "expected real Node ERR_MODULE_NOT_FOUND in failure message, got: %s", c.stdout)
+		testing.expectf(t, !strings.contains(c.stdout, `"message":"test failed"`), "must NOT emit opaque 'test failed', got: %s", c.stdout)
+	}
+}

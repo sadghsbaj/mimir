@@ -2990,3 +2990,95 @@ test_default_random_seed_safe_json_integer :: proc(t: ^testing.T) {
 	testing.expect(t, ok_explicit && r_explicit.passed)
 	testing.expect_value(t, r_explicit.seed, explicit_u64)
 }
+
+// Regression test for Lab 6 #4:
+// 1. Standard TS files use `mode: "strip"` so crash stack traces report the EXACT original TS line:col!
+// 2. TS files with `enum` cleanly fall back to `mode: "transform", sourceMap: true` without failing!
+@(test)
+test_e2e_ts_strip_mode_exact_stack_line_and_enum_fallback :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	dir := _make_temp_test_dir("ts_strip_line", alloc)
+	defer {
+		_ = os.remove_all(dir)
+		delete(dir, alloc)
+	}
+
+	// 1. Standard TS file with leading comments & type annotations -> throw is on exact line 9!
+	strip_path := _write_file_in_dir(dir, "src/strip-target.ts",
+		"// Line 1 comment\n" +
+		"// Line 2 comment\n" +
+		"// Line 3 comment\n" +
+		"type Marker = string;\n" +
+		"\n" +
+		"export function crashExact(input: Marker): string {\n" +
+		"  if (input.length >= 2 && input[0] === \"X\") {\n" +
+		"    if (input[1] === \"!\") {\n" +
+		"      throw new TypeError(\"exact line crash\");\n" +
+		"    }\n" +
+		"  }\n" +
+		"  return input;\n" +
+		"}\n",
+		alloc,
+	)
+	defer delete(strip_path, alloc)
+
+	spec1 := fmt.aprintf("%s#crashExact", strip_path, allocator = alloc)
+	defer delete(spec1, alloc)
+	t1 := [1]string{spec1}
+	rep1, ok1 := run_fuzz(Fuzz_Options{
+		targets      = t1[:],
+		project_root = dir,
+		time_ms      = 3000,
+		runs         = 2000,
+		seed         = 42,
+		has_seed     = true,
+		timeout_ms   = 250,
+	}, alloc)
+	defer fuzz_report_destroy(&rep1)
+
+	testing.expect(t, !ok1 && !rep1.passed, "crashExact should trigger finding")
+	testing.expect_value(t, len(rep1.findings), 1)
+	if len(rep1.findings) == 1 {
+		f := &rep1.findings[0]
+		testing.expectf(t, strings.contains(f.stack, "strip-target.ts:9:"), "expected exact TS line :9: in stack, got: %s", f.stack)
+	}
+
+	// 2. Transform-only TS file (`enum`) falls back seamlessly to `mode: "transform", sourceMap: true`!
+	enum_path := _write_file_in_dir(dir, "src/enum-target.ts",
+		"export enum Mode {\n" +
+		"  Safe = 1,\n" +
+		"  Boom = 2,\n" +
+		"}\n" +
+		"\n" +
+		"export function crashEnum(n: number): Mode {\n" +
+		"  if (n === 7) {\n" +
+		"    throw new TypeError(\"enum boom\");\n" +
+		"  }\n" +
+		"  return Mode.Safe;\n" +
+		"}\n",
+		alloc,
+	)
+	defer delete(enum_path, alloc)
+
+	spec2 := fmt.aprintf("%s#crashEnum", enum_path, allocator = alloc)
+	defer delete(spec2, alloc)
+	t2 := [1]string{spec2}
+	rep2, ok2 := run_fuzz(Fuzz_Options{
+		targets      = t2[:],
+		project_root = dir,
+		time_ms      = 3000,
+		runs         = 2000,
+		seed         = 42,
+		has_seed     = true,
+		timeout_ms   = 250,
+	}, alloc)
+	defer fuzz_report_destroy(&rep2)
+
+	testing.expect(t, !ok2 && !rep2.passed, "crashEnum should trigger finding via transform fallback")
+	testing.expect_value(t, len(rep2.findings), 1)
+	if len(rep2.findings) == 1 {
+		f := &rep2.findings[0]
+		testing.expect_value(t, f.error_name, "TypeError")
+		testing.expectf(t, strings.contains(f.stack, "enum-target.ts:8:"), "expected mapped TS line :8: in enum stack, got: %s", f.stack)
+	}
+}

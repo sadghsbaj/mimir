@@ -2308,3 +2308,216 @@ test_live_chrome_drag_by_offset :: proc(t: ^testing.T) {
 	testing.expect_value(t, e2, Driver_Error.None)
 	testing.expect_value(t, s2, "true")
 }
+
+@(private = "file")
+SAME_ORIGIN_IFRAME_MAIN_HTML :: `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>SameOriginIframeAndSPA</title>
+<style>
+  body { margin: 0; padding: 20px; font-family: sans-serif; }
+  #widget-frame { width: 420px; height: 220px; border: 2px solid #333; padding: 8px; display: block; }
+  #parent-cover { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 999; }
+</style>
+</head>
+<body>
+  <nav>
+    <a id="nav-canvas" href="/?view=canvas">Canvas</a>
+  </nav>
+  <div id="view-label">home</div>
+  <iframe id="widget-frame" src="/iframe"></iframe>
+  <div id="parent-cover">Parent Modal</div>
+  <script>
+    function syncView() {
+      const q = new URLSearchParams(location.search).get("view") || "home";
+      document.getElementById("view-label").textContent = q;
+    }
+    document.getElementById("nav-canvas").addEventListener("click", (e) => {
+      e.preventDefault();
+      history.pushState({ view: "canvas" }, "", "/?view=canvas");
+      syncView();
+    });
+    window.addEventListener("popstate", syncView);
+    syncView();
+  </script>
+</body>
+</html>`
+
+@(private = "file")
+SAME_ORIGIN_IFRAME_CHILD_HTML :: `<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>
+  body { margin: 0; padding: 12px; }
+  #iframe-note { width: 240px; height: 32px; font-size: 14px; }
+  #iframe-btn { padding: 8px 14px; margin-top: 8px; }
+  #child-cover { display: none; position: fixed; inset: 0; background: rgba(255,0,0,0.4); z-index: 999; }
+</style></head>
+<body>
+  <input id="iframe-note" type="text" placeholder="Type inside iframe" />
+  <button id="iframe-btn" type="button"><span id="iframe-btn-lbl">Nested Save</span></button>
+  <div id="iframe-clicks">0</div>
+  <div id="child-cover">Child Modal</div>
+  <script>
+    let clicks = 0;
+    document.getElementById("iframe-btn").addEventListener("click", () => {
+      clicks += 1;
+      document.getElementById("iframe-clicks").textContent = String(clicks);
+    });
+  </script>
+</body>
+</html>`
+
+@(private = "file")
+Same_Origin_Spa_Server :: struct {
+	listener: net.TCP_Socket,
+	port:     int,
+	stop:     bool,
+}
+
+@(private = "file")
+same_origin_spa_http_proc :: proc(th: ^thread.Thread) {
+	srv := (^Same_Origin_Spa_Server)(th.data)
+	buf: [4096]u8
+	for !sync.atomic_load_explicit(&srv.stop, .Acquire) {
+		sock, _, aerr := net.accept_tcp(srv.listener)
+		if aerr != nil {
+			break
+		}
+		if sync.atomic_load_explicit(&srv.stop, .Acquire) {
+			net.close(sock)
+			break
+		}
+		n, _ := net.recv_tcp(sock, buf[:])
+		req := string(buf[:n]) if n > 0 else ""
+		body := SAME_ORIGIN_IFRAME_CHILD_HTML if strings.contains(req, "GET /iframe") else SAME_ORIGIN_IFRAME_MAIN_HTML
+		hdr := fmt.aprintf(
+			"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+			len(body),
+			allocator = context.allocator,
+		)
+		_, _ = net.send_tcp(sock, transmute([]u8)hdr)
+		_, _ = net.send_tcp(sock, transmute([]u8)body)
+		delete(hdr, context.allocator)
+		net.close(sock)
+	}
+}
+
+// Regression test for Lab 6 #1 (false-positive X9461 obscured on same-origin iframe <input> &
+// nested <button><span> via CSS >> piercing) AND Lab 6 #2 (SPA history.pushState back/forward hang).
+@(test)
+test_live_chrome_same_origin_iframe_input_and_spa_history :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		log.info("Skipping live Chrome same-origin iframe & SPA history test: no local Chrome/Chromium detected")
+		return
+	}
+
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, lerr == nil)
+	if lerr != nil {
+		return
+	}
+	ep, _ := net.bound_endpoint(listener)
+
+	srv := Same_Origin_Spa_Server{listener = listener, port = ep.port}
+	th := thread.create(same_origin_spa_http_proc)
+	th.data = &srv
+	thread.start(th)
+	defer {
+		sync.atomic_store_explicit(&srv.stop, true, .Release)
+		_ = net.shutdown(listener, .Both)
+		if ws, werr := net.dial_tcp_from_endpoint(net.Endpoint{address = net.IP4_Loopback, port = srv.port}); werr == nil {
+			net.close(ws)
+		}
+		net.close(listener)
+		thread.join(th)
+		thread.destroy(th)
+	}
+
+	br, detail, berr := browser_launch(
+		bproc.Chrome_Options{
+			browser_path       = disc.path,
+			sandbox            = .Auto,
+			startup_timeout_ms = 15_000,
+			viewport_width     = 1440,
+			viewport_height    = 1600,
+		},
+		alloc,
+	)
+	delete(detail, alloc)
+	testing.expect_value(t, berr, Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	defer browser_close(br)
+
+	sess, serr := session_create(
+		br.cdp,
+		Session_Options{
+			viewport_width     = 1440,
+			viewport_height    = 1600,
+			default_timeout_ms = 3_000,
+		},
+		alloc,
+	)
+	testing.expect_value(t, serr, Driver_Error.None)
+	if serr != .None {
+		return
+	}
+	defer session_close(sess)
+
+	url := fmt.aprintf("http://127.0.0.1:%d/", srv.port, allocator = alloc)
+	defer delete(url, alloc)
+	testing.expect_value(t, goto(sess, url, .Network_Idle), Driver_Error.None)
+
+	// 1a. Lab 6 #1: Unobscured <input> inside same-origin iframe via CSS >> piercing MUST succeed (no false X9461!).
+	testing.expect_value(t, fill(sess, `iframe#widget-frame >> #iframe-note`, "NoScrollOk", 2000), Driver_Error.None)
+	val, verr := eval_string(sess, `document.getElementById('widget-frame').contentDocument.getElementById('iframe-note').value`, alloc)
+	defer delete(val, alloc)
+	testing.expect_value(t, verr, Driver_Error.None)
+	testing.expect_value(t, val, "NoScrollOk")
+
+	// 1b. Nested <button><span> inside same-origin iframe (cross-world hit child) MUST ALSO succeed!
+	testing.expect_value(t, click(sess, `iframe#widget-frame >> #iframe-btn`, 2000), Driver_Error.None)
+	clk, cerr := eval_string(sess, `document.getElementById('widget-frame').contentDocument.getElementById('iframe-clicks').textContent`, alloc)
+	defer delete(clk, alloc)
+	testing.expect_value(t, cerr, Driver_Error.None)
+	testing.expect_value(t, clk, "1")
+
+	// 1c. Real iframe-internal overlay covering #iframe-note MUST STILL reject with .Obscured (X9461)!
+	s_cov1, _ := eval_string(sess, `(() => { document.getElementById('widget-frame').contentDocument.getElementById('child-cover').style.display = 'block'; return 'ok'; })()`, alloc)
+	delete(s_cov1, alloc)
+	testing.expect_value(t, fill(sess, `iframe#widget-frame >> #iframe-note`, "Blocked", 250), Driver_Error.Obscured)
+	s_cov1_off, _ := eval_string(sess, `(() => { document.getElementById('widget-frame').contentDocument.getElementById('child-cover').style.display = 'none'; return 'ok'; })()`, alloc)
+	delete(s_cov1_off, alloc)
+
+	// 1d. Real parent-document overlay covering iframe#widget-frame MUST STILL reject with .Obscured (X9461)!
+	s_cov2, _ := eval_string(sess, `(() => { document.getElementById('parent-cover').style.display = 'block'; return 'ok'; })()`, alloc)
+	delete(s_cov2, alloc)
+	testing.expect_value(t, fill(sess, `iframe#widget-frame >> #iframe-note`, "Blocked2", 250), Driver_Error.Obscured)
+	s_cov2_off, _ := eval_string(sess, `(() => { document.getElementById('parent-cover').style.display = 'none'; return 'ok'; })()`, alloc)
+	delete(s_cov2_off, alloc)
+
+	// 2. Lab 6 #2: SPA history.pushState + back() + forward() MUST complete immediately (not hang until 3000ms timeout!).
+	testing.expect_value(t, click(sess, `#nav-canvas`, 2000), Driver_Error.None)
+	u1, _ := current_url(sess, alloc)
+	defer delete(u1, alloc)
+	testing.expect(t, strings.contains(u1, "view=canvas"))
+
+	t0 := time.tick_now()
+	testing.expect_value(t, back(sess, 3000), Driver_Error.None)
+	back_ms := time.tick_diff(t0, time.tick_now()) / time.Millisecond
+	testing.expectf(t, back_ms < 1500, "SPA back() should finish promptly via navigatedWithinDocument, took %dms", back_ms)
+	u2, _ := current_url(sess, alloc)
+	defer delete(u2, alloc)
+	testing.expect(t, !strings.contains(u2, "view=canvas"))
+
+	t1 := time.tick_now()
+	testing.expect_value(t, forward(sess, 3000), Driver_Error.None)
+	fwd_ms := time.tick_diff(t1, time.tick_now()) / time.Millisecond
+	testing.expectf(t, fwd_ms < 1500, "SPA forward() should finish promptly via navigatedWithinDocument, took %dms", fwd_ms)
+	u3, _ := current_url(sess, alloc)
+	defer delete(u3, alloc)
+	testing.expect(t, strings.contains(u3, "view=canvas"))
+}

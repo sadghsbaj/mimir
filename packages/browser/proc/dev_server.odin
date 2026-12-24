@@ -1309,14 +1309,15 @@ dev_server_start :: proc(
 	}
 
 	ds^ = Dev_Server{
-		child       = child,
-		url         = resolved_url,
-		ready_url   = ready_url,
-		port        = resolved_port,
-		stderr_ring = ring,
-		reused      = false,
-		started     = true,
-		allocator   = allocator,
+		child          = child,
+		url            = resolved_url,
+		ready_url      = ready_url,
+		port           = resolved_port,
+		stderr_ring    = ring,
+		reused         = false,
+		started        = true,
+		ephemeral_port = is_port_template || is_auto_detect,
+		allocator      = allocator,
 	}
 	transferred = true
 

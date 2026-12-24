@@ -179,6 +179,7 @@ Session_Telemetry :: struct {
 
 	main_frame_id:          string,
 	frame_navigated_seq:    u64,
+	within_doc_seq:         u64,
 	load_event_fired:       bool,
 	dom_content_loaded:     bool,
 	lifecycle_network_idle: bool,

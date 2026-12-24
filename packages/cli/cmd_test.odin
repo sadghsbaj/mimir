@@ -1023,45 +1023,72 @@ _run_non_vitest_runner :: proc(
 	}
 	defer test_core.destroy_run_sandbox(&sb)
 
-	argv, a_err := make([dynamic]string, 0, len(spec.argv) + len(targets) + 4, allocator)
+	argv, a_err := make([dynamic]string, 0, len(spec.argv) + len(cfg.test.setup_files) * 2 + len(targets) + 8, allocator)
 	if a_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return .IO_Error
 	}
 	defer delete(argv)
 
-	owned_targets, ot_err := make([dynamic]string, 0, len(targets), allocator)
+	owned_args, ot_err := make([dynamic]string, 0, len(targets) + len(cfg.test.setup_files) + 4, allocator)
 	if ot_err != .None {
 		_write_err_line(io_ctx.stderr, "error: out of memory")
 		return .IO_Error
 	}
 	defer {
-		for s in owned_targets {
+		for s in owned_args {
 			delete(s, allocator)
 		}
-		delete(owned_targets)
+		delete(owned_args)
 	}
 
-	for a in spec.argv {
-		_, _ = append(&argv, a)
-	}
 	if runner_kind == .Node {
-		_, _ = append(&argv, "--test-reporter=tap")
-	}
-	if runner_kind == .Node && len(filter_pattern) > 0 {
-		_, _ = append(&argv, "--test-name-pattern", filter_pattern)
-	}
-	for t in targets {
-		if len(t) > 0 && t[0] == '-' {
-			prefixed, p_err := strings.concatenate({"./", t}, allocator)
-			if p_err != .None {
-				_write_err_line(io_ctx.stderr, "error: out of memory")
-				return .IO_Error
+		node_opts_env, has_node_opts := os.lookup_env("NODE_OPTIONS", allocator)
+		defer if has_node_opts {
+			delete(node_opts_env, allocator)
+		}
+		want_transform := test_core.should_enable_node_transform_types(
+			targets,
+			cfg.test.setup_files,
+			node_opts_env if has_node_opts else "",
+		)
+		node_bin := spec.argv[0] if len(spec.argv) > 0 else "node"
+		enable_transform := want_transform && test_core.node_supports_transform_types(node_bin, allocator)
+		node_argv, nav_ok := test_core.build_node_test_args(
+			test_core.Node_Test_Arg_Options{
+				node_bin               = node_bin,
+				setup_files            = cfg.test.setup_files,
+				targets                = targets,
+				filter_pattern         = filter_pattern,
+				enable_transform_types = enable_transform,
+			},
+			allocator,
+		)
+		if !nav_ok {
+			_write_err_line(io_ctx.stderr, "error: out of memory")
+			return .IO_Error
+		}
+		for s in node_argv {
+			_, _ = append(&owned_args, s)
+			_, _ = append(&argv, s)
+		}
+		delete(node_argv, allocator)
+	} else {
+		for a in spec.argv {
+			_, _ = append(&argv, a)
+		}
+		for t in targets {
+			if len(t) > 0 && t[0] == '-' {
+				prefixed, p_err := strings.concatenate({"./", t}, allocator)
+				if p_err != .None {
+					_write_err_line(io_ctx.stderr, "error: out of memory")
+					return .IO_Error
+				}
+				_, _ = append(&owned_args, prefixed)
+				_, _ = append(&argv, prefixed)
+			} else {
+				_, _ = append(&argv, t)
 			}
-			_, _ = append(&owned_targets, prefixed)
-			_, _ = append(&argv, prefixed)
-		} else {
-			_, _ = append(&argv, t)
 		}
 	}
 
@@ -1154,15 +1181,40 @@ _run_non_vitest_runner :: proc(
 	}
 
 	if runner_kind == .Node {
-		if raw_tap, tap_ok := _read_bounded_clean_file(sb.stdout_log, _MAX_NODE_TAP_BYTES, allocator); tap_ok {
-			defer delete(raw_tap, allocator)
-			if len(raw_tap) > 0 && arena.init(&tap_arena, arena.Arena_Options{
-				mode         = .Growing_VM,
-				reserve_size = 512 * mem.Kilobyte,
-				commit_size  = 32 * mem.Kilobyte,
-			}) == nil {
-				has_tap_arena = true
-				_parse_node_tap_report(&tap_arena, raw_tap, cfg.project_root, &res, allocator)
+		if arena.init(&tap_arena, arena.Arena_Options{
+			mode         = .Growing_VM,
+			reserve_size = 512 * mem.Kilobyte,
+			commit_size  = 32 * mem.Kilobyte,
+		}) == nil {
+			has_tap_arena = true
+			if raw_tap, tap_ok := _read_bounded_clean_file(sb.stdout_log, _MAX_NODE_TAP_BYTES, allocator); tap_ok {
+				defer delete(raw_tap, allocator)
+				if len(raw_tap) > 0 {
+					_parse_node_tap_report(&tap_arena, raw_tap, cfg.project_root, &res, allocator, stderr_tail)
+				}
+			}
+			// If Node exited non-zero without producing any parsed TAP failure (e.g. broken `--import`
+			// setup file or CLI startup error), parse `stderr_tail` into a structured `Test_Failure`!
+			if proc_res.exit_code != 0 && len(res.failures) == 0 && len(stderr_tail) > 0 {
+				se := test_core.extract_node_stderr_error_from_text(&tap_arena, stderr_tail, cfg.project_root, allocator)
+				if se.found {
+					if f_slice, ferr := arena.alloc_slice(&tap_arena, test_core.Test_Failure, 1); ferr == nil {
+						suite_lbl, _ := arena.alloc_string(&tap_arena, "(node)")
+						f_slice[0] = test_core.Test_Failure{
+							file    = se.file,
+							line    = se.line,
+							col     = se.col,
+							name    = suite_lbl,
+							kind    = se.kind,
+							message = se.message,
+							frames  = se.frames,
+						}
+						res.failures = f_slice
+						if res.failed == 0 {
+							res.failed = 1
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1361,6 +1413,7 @@ _parse_node_tap_report :: proc(
 	project_root: string,
 	res: ^test_core.Test_Run_Result,
 	alloc: mem.Allocator,
+	stderr_tail: string = "",
 ) {
 	if a == nil || res == nil || len(tap_text) == 0 {
 		return
@@ -1400,6 +1453,12 @@ _parse_node_tap_report :: proc(
 		return
 	}
 	defer delete(failures)
+
+	pending_diag, pd_err := make([dynamic]string, 0, 32, alloc)
+	if pd_err != .None {
+		return
+	}
+	defer delete(pending_diag)
 
 	saw_tap := false
 	has_summary := false
@@ -1480,6 +1539,16 @@ _parse_node_tap_report :: proc(
 				saw_tap = true
 				continue
 			}
+			if strings.has_prefix(trimmed, "# duration_ms ") {
+				continue
+			}
+			if !strings.has_prefix(trimmed, "# Subtest:") {
+				diag_body := strings.trim_space(trimmed[len("# "):])
+				if !test_core.is_node_warning_noise_line(diag_body) {
+					_, _ = append(&pending_diag, diag_body)
+				}
+				continue
+			}
 		}
 
 		// Subtest header (`# Subtest: <name>` at any nesting level).
@@ -1540,13 +1609,16 @@ _parse_node_tap_report :: proc(
 			parsed_suites_total += 1
 			if is_ok || is_skip || is_todo {
 				parsed_suites_passed += 1
+				clear(&pending_diag)
 			} else {
 				parsed_suites_failed += 1
 				// Only record suite-level failure when it's NOT merely rolling up child `subtestsFailed`.
 				if yaml_info.failure_type != "subtestsFailed" {
 					f := _tap_build_test_failure(a, stack[:], desc, &yaml_info, true, alloc)
+					_tap_enrich_opaque_failure(a, &f, pending_diag[:], stderr_tail, project_root, alloc)
 					_, _ = append(&failures, f)
 				}
+				clear(&pending_diag)
 			}
 			continue
 		}
@@ -1555,16 +1627,21 @@ _parse_node_tap_report :: proc(
 		fb_total += 1
 		if is_skip {
 			fb_skipped += 1
+			clear(&pending_diag)
 		} else if is_todo {
 			fb_todo += 1
+			clear(&pending_diag)
 		} else if is_ok {
 			fb_passed += 1
+			clear(&pending_diag)
 		} else {
 			fb_failed += 1
 			if yaml_info.failure_type != "subtestsFailed" {
 				f := _tap_build_test_failure(a, stack[:], desc, &yaml_info, false, alloc)
+				_tap_enrich_opaque_failure(a, &f, pending_diag[:], stderr_tail, project_root, alloc)
 				_, _ = append(&failures, f)
 			}
+			clear(&pending_diag)
 		}
 	}
 
@@ -1928,6 +2005,48 @@ _tap_build_test_failure :: proc(
 		expected = yaml.expected,
 		got      = yaml.actual,
 		frames   = yaml.frames,
+	}
+}
+
+// When Node's TAP reporter emits an opaque `error: 'test failed'` with empty stack frames
+// (e.g. child test file crashed at module load time), enrich `f` with the real error message,
+// source location, and stack frames captured from TAP `# ` child stderr lines or `stderr_tail`.
+@(private = "file")
+_tap_enrich_opaque_failure :: proc(
+	a: ^arena.Arena,
+	f: ^test_core.Test_Failure,
+	pending_diag: []string,
+	stderr_tail: string,
+	project_root: string,
+	alloc: mem.Allocator,
+) {
+	if a == nil || f == nil {
+		return
+	}
+	is_opaque := len(f.message) == 0 || f.message == "test failed" || f.message == "ERR_TEST_FAILURE"
+	if !is_opaque && len(f.frames) > 0 {
+		return
+	}
+	se := test_core.extract_node_stderr_error(a, pending_diag, project_root, alloc)
+	if !se.found && len(stderr_tail) > 0 {
+		se = test_core.extract_node_stderr_error_from_text(a, stderr_tail, project_root, alloc)
+	}
+	if !se.found {
+		return
+	}
+	if is_opaque && len(se.message) > 0 {
+		f.message = se.message
+		if se.kind == .Transform_Error || se.kind == .Suite_Error {
+			f.kind = se.kind
+		}
+	}
+	if len(f.frames) == 0 && len(se.frames) > 0 {
+		f.frames = se.frames
+	}
+	if (len(f.file) == 0 || (f.line <= 1 && f.col <= 1)) && len(se.file) > 0 && se.line > 0 {
+		f.file = se.file
+		f.line = se.line
+		f.col = se.col
 	}
 }
 

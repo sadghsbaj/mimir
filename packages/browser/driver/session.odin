@@ -2619,6 +2619,8 @@ wait_for_load_state :: proc(
 	wait_until: Wait_Until,
 	prev_nav_seq: u64,
 	timeout_ms: int,
+	allow_within_doc: bool = false,
+	prev_within_doc_seq: u64 = 0,
 ) -> Driver_Error {
 	if wait_until == .Commit {
 		return .None
@@ -2633,6 +2635,9 @@ wait_for_load_state :: proc(
 	// then wait for the 500ms idle window!
 	if wait_until == .Network_Idle {
 		for {
+			if allow_within_doc && cdp.session_within_doc_seq(s.cdp, s.session_id) > prev_within_doc_seq {
+				return .None
+			}
 			nav_seq, load_fired, dcl_fired, life_idle := cdp.session_nav_state(s.cdp, s.session_id)
 			if life_idle && nav_seq > prev_nav_seq && (dcl_fired || load_fired) && cdp.session_is_network_idle(s.cdp, s.session_id, 0) {
 				return .None
@@ -2664,6 +2669,9 @@ wait_for_load_state :: proc(
 	}
 
 	for {
+		if allow_within_doc && cdp.session_within_doc_seq(s.cdp, s.session_id) > prev_within_doc_seq {
+			return .None
+		}
 		nav_seq, load_fired, dcl_fired, _ := cdp.session_nav_state(s.cdp, s.session_id)
 		done := load_fired if wait_until == .Load else (dcl_fired || load_fired)
 		if done {
@@ -2811,6 +2819,7 @@ navigate_history_delta :: proc(s: ^Session, delta: int, timeout_ms: int) -> Driv
 	}
 
 	prev_seq := cdp.session_nav_seq(s.cdp, s.session_id)
+	prev_within_doc_seq := cdp.session_within_doc_seq(s.cdp, s.session_id)
 	cdp.session_reset_navigation_state(s.cdp, s.session_id)
 	clear_ref_table(s)
 
@@ -2835,7 +2844,14 @@ navigate_history_delta :: proc(s: ^Session, delta: int, timeout_ms: int) -> Driv
 	if nerr != .None || !nres.ok {
 		return .CDP_Failed
 	}
-	return wait_for_load_state(s, .Load, prev_seq, eff)
+	return wait_for_load_state(
+		s,
+		.Load,
+		prev_seq,
+		eff,
+		allow_within_doc = true,
+		prev_within_doc_seq = prev_within_doc_seq,
+	)
 }
 
 wait_for_network_idle :: proc(s: ^Session, idle_ms: int = 500, timeout_ms: int = 0) -> Driver_Error {

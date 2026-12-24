@@ -492,3 +492,87 @@ steps = 999
 	defer _chaos_cli_capture_destroy(&c_bad_e2e)
 	testing.expect_value(t, c_bad_e2e.code, Exit_Code.Diag_Error)
 }
+
+// Regression test for Lab 6 #3: `{port}` only in `start_command` (with static `[test.e2e].url`)
+// MUST still mark the chaos repro base_url as ephemeral so repros omit hard-coded ephemeral ports!
+@(test)
+test_cli_chaos_ephemeral_base_url_detection :: proc(t: ^testing.T) {
+	cmd_with_port := [4]string{"node", "server.mjs", "--port", "{port}"}
+	cmd_static := [2]string{"node", "server.mjs"}
+
+	// 1. Lab 6 #3 exact config: static url + `{port}` only in start_command -> ephemeral = true!
+	testing.expect(t, _is_chaos_base_url_ephemeral(
+		has_dev_srv = true,
+		dev_srv_ephemeral = true,
+		has_cli_url = false,
+		cli_url_is_template = false,
+		scenario_base_url = "",
+		eff_url = "http://127.0.0.1:4173",
+		start_command = cmd_with_port[:],
+	))
+	// Even if dev_srv_ephemeral were false, `{port}` in start_command marks it ephemeral.
+	testing.expect(t, _is_chaos_base_url_ephemeral(
+		has_dev_srv = true,
+		dev_srv_ephemeral = false,
+		has_cli_url = false,
+		cli_url_is_template = false,
+		scenario_base_url = "",
+		eff_url = "http://127.0.0.1:4173",
+		start_command = cmd_with_port[:],
+	))
+
+	// 2. Auto-detect dev server (`url = "auto"`) -> ephemeral = true!
+	testing.expect(t, _is_chaos_base_url_ephemeral(
+		has_dev_srv = true,
+		dev_srv_ephemeral = true,
+		has_cli_url = false,
+		cli_url_is_template = false,
+		scenario_base_url = "",
+		eff_url = "auto",
+		start_command = cmd_static[:],
+	))
+
+	// 3. Static dev server (no `{port}`, static url) -> ephemeral = false (keeps static base_url).
+	testing.expect(t, !_is_chaos_base_url_ephemeral(
+		has_dev_srv = true,
+		dev_srv_ephemeral = false,
+		has_cli_url = false,
+		cli_url_is_template = false,
+		scenario_base_url = "",
+		eff_url = "http://127.0.0.1:4173",
+		start_command = cmd_static[:],
+	))
+
+	// 4. Scenario with explicit static base_url overrides dev server -> ephemeral = false.
+	testing.expect(t, !_is_chaos_base_url_ephemeral(
+		has_dev_srv = true,
+		dev_srv_ephemeral = true,
+		has_cli_url = false,
+		cli_url_is_template = false,
+		scenario_base_url = "http://127.0.0.1:9000",
+		eff_url = "http://127.0.0.1:4173",
+		start_command = cmd_with_port[:],
+	))
+
+	// 5. Scenario with `{port}` template -> ephemeral = true.
+	testing.expect(t, _is_chaos_base_url_ephemeral(
+		has_dev_srv = true,
+		dev_srv_ephemeral = true,
+		has_cli_url = false,
+		cli_url_is_template = false,
+		scenario_base_url = "http://127.0.0.1:{port}",
+		eff_url = "http://127.0.0.1:4173",
+		start_command = cmd_with_port[:],
+	))
+
+	// 6. External server (no managed dev_srv) -> ephemeral = false.
+	testing.expect(t, !_is_chaos_base_url_ephemeral(
+		has_dev_srv = false,
+		dev_srv_ephemeral = false,
+		has_cli_url = true,
+		cli_url_is_template = false,
+		scenario_base_url = "",
+		eff_url = "http://127.0.0.1:4173",
+		start_command = cmd_with_port[:],
+	))
+}

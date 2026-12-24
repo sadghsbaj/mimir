@@ -81,6 +81,37 @@ build_utf16_line_table :: proc(code: string, alloc: mem.Allocator) -> (tbl: Utf1
 	}, true
 }
 
+// Builds a `Utf16_Line_Table` directly from V8 `source-map-cache[url].lineLengths`
+// (each entry is the UTF-16 length of one generated line excluding `\n`).
+@(require_results)
+build_utf16_line_table_from_line_lengths :: proc(
+	line_lengths: []u32,
+	alloc: mem.Allocator,
+) -> (
+	tbl: Utf16_Line_Table,
+	ok: bool,
+) {
+	if len(line_lengths) == 0 {
+		return {}, false
+	}
+	u16_starts, err := make([]u32, len(line_lengths), alloc)
+	if err != .None {
+		return {}, false
+	}
+	cur: u32 = 0
+	for ll, i in line_lengths {
+		u16_starts[i] = cur
+		cur += ll + 1
+	}
+	return Utf16_Line_Table{
+		line_u16_starts  = u16_starts,
+		line_byte_starts = nil,
+		total_u16_len    = cur - 1,
+		total_byte_len   = 0,
+		_alloc           = alloc,
+	}, true
+}
+
 utf16_line_table_destroy :: proc(tbl: ^Utf16_Line_Table) {
 	if tbl == nil {
 		return
@@ -127,7 +158,7 @@ utf16_offset_to_byte_offset :: proc "contextless" (
 	tbl: ^Utf16_Line_Table,
 	u16_off: u32,
 ) -> u32 {
-	if tbl == nil || len(tbl.line_u16_starts) == 0 {
+	if tbl == nil || len(code) == 0 || len(tbl.line_u16_starts) == 0 || len(tbl.line_byte_starts) == 0 {
 		return 0
 	}
 	off := min(u16_off, tbl.total_u16_len)
@@ -501,6 +532,13 @@ parse_v8_coverage :: proc(
 		delete(script_groups)
 	}
 
+	v8_sm_cache, smc_err := make(map[string]_V8_Source_Map_Cache_Entry, 32, alloc)
+	if smc_err != .None {
+		coverage_report_destroy(&rep)
+		return {}, .OOM
+	}
+	defer delete(v8_sm_cache)
+
 	non_empty_blobs := 0
 	valid_blobs := 0
 	bad_format_blobs := 0
@@ -530,6 +568,10 @@ parse_v8_coverage :: proc(
 			continue
 		}
 		valid_blobs += 1
+
+		if sm_cache_obj, has_smc := json.object_get_object(root_obj, "source-map-cache"); has_smc && sm_cache_obj != nil {
+			_collect_v8_source_map_cache(sm_cache_obj, &sm_arena, &v8_sm_cache, alloc)
+		}
 
 		for &script_val in scripts {
 			script_obj, sok := json.value_object(&script_val)
@@ -597,6 +639,7 @@ parse_v8_coverage :: proc(
 		_merge_and_process_script_group(
 			grp,
 			parsed_transforms,
+			&v8_sm_cache,
 			opts.project_root,
 			canon_root,
 			opts.include_tests,
@@ -653,6 +696,87 @@ _Compiled_Transform :: struct {
 	rec:    V8_Transform_Record,
 	sm:     Source_Map,
 	has_sm: bool,
+}
+
+@(private = "file")
+_V8_Source_Map_Cache_Entry :: struct {
+	sm:           Source_Map,
+	has_sm:       bool,
+	line_lengths: []u32,
+	map_url:      string,
+}
+
+@(private = "file")
+_collect_v8_source_map_cache :: proc(
+	sm_cache_obj: ^json.Object,
+	sm_arena: ^arena.Arena,
+	cache: ^map[string]_V8_Source_Map_Cache_Entry,
+	alloc: mem.Allocator,
+) {
+	if sm_cache_obj == nil || sm_arena == nil || cache == nil {
+		return
+	}
+	for &member in sm_cache_obj.members {
+		if _should_skip_v8_url(member.key) {
+			continue
+		}
+		entry_obj, ok := json.value_object(&member.value)
+		if !ok || entry_obj == nil {
+			continue
+		}
+		norm_key := _strip_url_scheme_and_query(member.key)
+		if len(norm_key) == 0 {
+			continue
+		}
+		if existing, exists := cache^[norm_key]; exists && existing.has_sm && len(existing.line_lengths) > 0 {
+			continue
+		}
+
+		ll_arr, has_ll := json.object_get_array(entry_obj, "lineLengths")
+		if !has_ll || len(ll_arr) == 0 {
+			continue
+		}
+		line_lens, ll_err := arena.alloc_slice(sm_arena, u32, len(ll_arr))
+		if ll_err != nil {
+			continue
+		}
+		valid_ll := true
+		for &lv, li in ll_arr {
+			if iv, iok := json.value_int(&lv); iok && iv >= 0 && iv <= i64(max(u32)) {
+				line_lens[li] = u32(iv)
+			} else if fv, fok := json.value_float(&lv); fok && fv >= 0 && fv <= f64(max(u32)) {
+				line_lens[li] = u32(fv)
+			} else {
+				valid_ll = false
+				break
+			}
+		}
+		if !valid_ll {
+			continue
+		}
+
+		entry := _V8_Source_Map_Cache_Entry{
+			line_lengths = line_lens,
+		}
+		if data_obj, has_data := json.object_get_object(entry_obj, "data"); has_data && data_obj != nil {
+			if sm, sm_ok := parse_sourcemap_object(sm_arena, data_obj, alloc); sm_ok && sm.valid && len(sm.segments) > 0 {
+				entry.sm = sm
+				entry.has_sm = true
+			}
+		}
+		if url_s, has_u := json.object_get_string(entry_obj, "url"); has_u && len(url_s) > 0 {
+			entry.map_url, _ = arena.alloc_string(sm_arena, url_s)
+		}
+		if !entry.has_sm && len(entry.map_url) == 0 {
+			continue
+		}
+
+		key_a, kerr := arena.alloc_string(sm_arena, norm_key)
+		if kerr != nil {
+			continue
+		}
+		cache^[key_a] = entry
+	}
 }
 
 @(private = "file")
@@ -1127,6 +1251,7 @@ _collect_v8_script_snapshot :: proc(
 _merge_and_process_script_group :: proc(
 	grp: ^_Script_Group,
 	transforms: []_Compiled_Transform,
+	v8_sm_cache: ^map[string]_V8_Source_Map_Cache_Entry,
 	project_root: string,
 	canon_root: string,
 	include_tests: bool,
@@ -1149,7 +1274,21 @@ _merge_and_process_script_group :: proc(
 		return
 	}
 
+	// Check Node.js V8 `source-map-cache` (emitted by `--experimental-transform-types` /
+	// `--experimental-strip-types` when running TS directly on Node without a Vitest wrapper).
+	v8_cache_entry: _V8_Source_Map_Cache_Entry
+	has_v8_cache := false
+	if !(has_tr && tr.has_sm) && v8_sm_cache != nil && len(v8_sm_cache^) > 0 {
+		norm_url := _strip_url_scheme_and_query(grp.url)
+		if ce, found := v8_sm_cache^[norm_url]; found && len(ce.line_lengths) > 0 {
+			v8_cache_entry = ce
+			has_v8_cache = ce.has_sm
+		}
+	}
+
 	// Obtain exact script text (post-ssrTransform code from Debugger.getScriptSource or disk fallback).
+	// When V8 `source-map-cache` supplies generated `lineLengths` + VLQ sourcemap for a transformed
+	// script, do NOT load raw `.ts` disk source as generated `code` (its offsets differ from V8!).
 	code := ""
 	owned_code: []u8 = nil
 	defer if owned_code != nil {
@@ -1157,7 +1296,7 @@ _merge_and_process_script_group :: proc(
 	}
 	if has_tr && len(tr.rec.code) > 0 {
 		code = tr.rec.code
-	} else {
+	} else if !has_v8_cache {
 		disk_path := _strip_url_scheme_and_query(raw_file)
 		if os.is_file(disk_path) {
 			if data, rerr := os.read_entire_file(disk_path, alloc); rerr == nil {
@@ -1166,7 +1305,7 @@ _merge_and_process_script_group :: proc(
 			}
 		}
 	}
-	if len(code) == 0 {
+	if len(code) == 0 && !has_v8_cache {
 		return
 	}
 
@@ -1185,13 +1324,16 @@ _merge_and_process_script_group :: proc(
 		code = code[MIMIR_COV_ANCHOR_LEN:]
 	}
 
-	// P1-4: Resolve sourcemap from transform record, inline `//# sourceMappingURL=data:...`, or external `.map` file!
+	// P1-4: Resolve sourcemap from transform record, V8 `source-map-cache`, inline `//# sourceMappingURL=data:...`, or external `.map` file!
 	script_dir := _dir_of_path(_strip_url_scheme_and_query(raw_file))
 	sm_ptr: ^Source_Map = nil
 	local_sm: Source_Map
 	map_dir := script_dir
 	if has_tr && tr.has_sm {
 		sm_ptr = &tr.sm
+	} else if has_v8_cache && v8_cache_entry.has_sm {
+		local_sm = v8_cache_entry.sm
+		sm_ptr = &local_sm
 	} else {
 		sm_url := tr.rec.source_map_url if (has_tr && len(tr.rec.source_map_url) > 0) else ""
 		if len(sm_url) == 0 {
@@ -1232,7 +1374,7 @@ _merge_and_process_script_group :: proc(
 	// so `code` line 1 col 0 and V8 offsets align 1:1 with SourceMap line 0 col 0 (and raw JS)!
 	wrapper_u16_strip: u32 = 0
 	wrapper_double_brace := false
-	if !any_anchor {
+	if !any_anchor && len(code) > 0 {
 		if has_tr && tr.rec.wrapper_offset > 0 {
 			wrapper_u16_strip = tr.rec.wrapper_offset
 		} else if sm_ptr != nil && sm_ptr.valid && len(sm_ptr.segments) > 0 {
@@ -1248,7 +1390,13 @@ _merge_and_process_script_group :: proc(
 		}
 	}
 
-	tbl, tbl_ok := build_utf16_line_table(code, alloc)
+	tbl: Utf16_Line_Table
+	tbl_ok := false
+	if has_v8_cache && len(code) == 0 {
+		tbl, tbl_ok = build_utf16_line_table_from_line_lengths(v8_cache_entry.line_lengths, alloc)
+	} else {
+		tbl, tbl_ok = build_utf16_line_table(code, alloc)
+	}
 	if !tbl_ok {
 		return
 	}
@@ -1566,7 +1714,7 @@ _merge_and_process_script_group :: proc(
 		l1, c1 := utf16_offset_to_line_col(&tbl, seg_s)
 		l2, c2 := utf16_offset_to_line_col(&tbl, seg_e - 1)
 		for ln := l1; ln <= l2; ln += 1 {
-			if has_sm {
+			if has_sm && len(code) > 0 && len(tbl.line_byte_starts) > 0 {
 				lb_s := tbl.line_byte_starts[ln - 1]
 				lb_e := tbl.line_byte_starts[ln] if int(ln) < len(tbl.line_byte_starts) else tbl.total_byte_len
 				if _is_vite_ssr_synthetic_line(code[lb_s:lb_e]) {
@@ -1815,6 +1963,9 @@ _find_executable_u16_col :: proc(
 	col_0based: u32,
 	has_exec: bool,
 ) {
+	if len(code) == 0 || len(tbl.line_byte_starts) == 0 {
+		return col_start, true
+	}
 	idx := int(line_1based) - 1
 	if idx < 0 || idx >= len(tbl.line_byte_starts) {
 		return 0, false
@@ -2073,6 +2224,12 @@ _utf16_line_content_end :: proc "contextless" (
 	idx := int(line_1based) - 1
 	u16_start := tbl.line_u16_starts[idx]
 	u16_end := tbl.line_u16_starts[idx + 1] if idx + 1 < len(tbl.line_u16_starts) else tbl.total_u16_len
+	if len(code) == 0 || len(tbl.line_byte_starts) == 0 {
+		if idx + 1 < len(tbl.line_u16_starts) && u16_end > u16_start {
+			return u16_end - 1
+		}
+		return u16_end
+	}
 	byte_start := tbl.line_byte_starts[idx]
 	byte_end := tbl.line_byte_starts[idx + 1] if idx + 1 < len(tbl.line_byte_starts) else tbl.total_byte_len
 
@@ -2137,106 +2294,108 @@ _map_sub_segment_to_orig_bytes :: proc "contextless" (
 	}
 
 	// Tier 2: Mismatched width (stripped TS types / transformed syntax inside a coarse segment).
-	gb_s := utf16_offset_to_byte_offset(code, tbl, g_start)
-	gb_e := utf16_offset_to_byte_offset(code, tbl, g_end)
-	ov_bs := utf16_offset_to_byte_offset(code, tbl, ov_s)
-	ov_be := utf16_offset_to_byte_offset(code, tbl, ov_e)
+	if len(code) > 0 && len(tbl.line_byte_starts) > 0 {
+		gb_s := utf16_offset_to_byte_offset(code, tbl, g_start)
+		gb_e := utf16_offset_to_byte_offset(code, tbl, g_end)
+		ov_bs := utf16_offset_to_byte_offset(code, tbl, ov_s)
+		ov_be := utf16_offset_to_byte_offset(code, tbl, ov_e)
 
-	if gb_e > gb_s && orig_end_b > orig_start_b &&
-	   int(gb_e) <= len(code) && int(orig_end_b) <= len(sites.source_text) &&
-	   ov_bs >= gb_s && ov_be <= gb_e && ov_be > ov_bs {
-		gen_seg := code[gb_s:gb_e]
-		orig_seg := sites.source_text[orig_start_b:orig_end_b]
-		gen_len := u32(len(gen_seg))
-		orig_len := u32(len(orig_seg))
-		min_len := min(gen_len, orig_len)
+		if gb_e > gb_s && orig_end_b > orig_start_b &&
+		   int(gb_e) <= len(code) && int(orig_end_b) <= len(sites.source_text) &&
+		   ov_bs >= gb_s && ov_be <= gb_e && ov_be > ov_bs {
+			gen_seg := code[gb_s:gb_e]
+			orig_seg := sites.source_text[orig_start_b:orig_end_b]
+			gen_len := u32(len(gen_seg))
+			orig_len := u32(len(orig_seg))
+			min_len := min(gen_len, orig_len)
 
-		cp: u32 = 0
-		for cp < min_len && gen_seg[cp] == orig_seg[cp] {
-			cp += 1
-		}
-		cs: u32 = 0
-		for cs < min_len - cp && gen_seg[gen_len - 1 - cs] == orig_seg[orig_len - 1 - cs] {
-			cs += 1
-		}
+			cp: u32 = 0
+			for cp < min_len && gen_seg[cp] == orig_seg[cp] {
+				cp += 1
+			}
+			cs: u32 = 0
+			for cs < min_len - cp && gen_seg[gen_len - 1 - cs] == orig_seg[orig_len - 1 - cs] {
+				cs += 1
+			}
 
-		rel_s := ov_bs - gb_s
-		rel_e := ov_be - gb_s
-		tail_s := gen_len - rel_s
-		tail_e := gen_len - rel_e
+			rel_s := ov_bs - gb_s
+			rel_e := ov_be - gb_s
+			tail_s := gen_len - rel_s
+			tail_e := gen_len - rel_e
 
-		s_anchored := false
-		e_anchored := false
-		cand_s: u32 = orig_start_b
-		cand_e: u32 = orig_end_b
+			s_anchored := false
+			e_anchored := false
+			cand_s: u32 = orig_start_b
+			cand_e: u32 = orig_end_b
 
-		if rel_s <= cp {
-			cand_s = orig_start_b + rel_s
-			s_anchored = true
-		} else if tail_s <= cs {
-			cand_s = orig_end_b - tail_s
-			s_anchored = true
-		}
+			if rel_s <= cp {
+				cand_s = orig_start_b + rel_s
+				s_anchored = true
+			} else if tail_s <= cs {
+				cand_s = orig_end_b - tail_s
+				s_anchored = true
+			}
 
-		if rel_e <= cp {
-			cand_e = orig_start_b + rel_e
-			e_anchored = true
-		} else if tail_e <= cs {
-			cand_e = orig_end_b - tail_e
-			e_anchored = true
-		}
+			if rel_e <= cp {
+				cand_e = orig_start_b + rel_e
+				e_anchored = true
+			} else if tail_e <= cs {
+				cand_e = orig_end_b - tail_e
+				e_anchored = true
+			}
 
-		if s_anchored && e_anchored && cand_e > cand_s {
-			return cand_s, cand_e
-		}
+			if s_anchored && e_anchored && cand_e > cand_s {
+				return cand_s, cand_e
+			}
 
-		// Anchor 2: Exact verbatim substring match inside the unmatched middle of `orig_seg`!
-		gen_sub := code[ov_bs:ov_be]
-		if len(gen_sub) >= 2 && !_is_all_ascii_ws(gen_sub) {
-			mid_lo := cp
-			mid_hi := orig_len - cs
-			if mid_hi > mid_lo && int(mid_hi - mid_lo) >= len(gen_sub) {
-				prop_off := u32((u64(rel_s) * u64(orig_len)) / u64(gen_len))
-				best_pos := -1
-				best_dist := max(u32)
-				hay := orig_seg[mid_lo:mid_hi]
-				scan := 0
-				for scan + len(gen_sub) <= len(hay) {
-					idx := strings.index(hay[scan:], gen_sub)
-					if idx < 0 {
-						break
+			// Anchor 2: Exact verbatim substring match inside the unmatched middle of `orig_seg`!
+			gen_sub := code[ov_bs:ov_be]
+			if len(gen_sub) >= 2 && !_is_all_ascii_ws(gen_sub) {
+				mid_lo := cp
+				mid_hi := orig_len - cs
+				if mid_hi > mid_lo && int(mid_hi - mid_lo) >= len(gen_sub) {
+					prop_off := u32((u64(rel_s) * u64(orig_len)) / u64(gen_len))
+					best_pos := -1
+					best_dist := max(u32)
+					hay := orig_seg[mid_lo:mid_hi]
+					scan := 0
+					for scan + len(gen_sub) <= len(hay) {
+						idx := strings.index(hay[scan:], gen_sub)
+						if idx < 0 {
+							break
+						}
+						abs_rel := mid_lo + u32(scan + idx)
+						dist := abs_rel - prop_off if abs_rel >= prop_off else prop_off - abs_rel
+						if dist < best_dist {
+							best_dist = dist
+							best_pos = int(abs_rel)
+						}
+						scan += idx + 1
 					}
-					abs_rel := mid_lo + u32(scan + idx)
-					dist := abs_rel - prop_off if abs_rel >= prop_off else prop_off - abs_rel
-					if dist < best_dist {
-						best_dist = dist
-						best_pos = int(abs_rel)
-					}
-					scan += idx + 1
-				}
-				if best_pos >= 0 {
-					ms := orig_start_b + u32(best_pos)
-					me := min(ms + u32(len(gen_sub)), orig_end_b)
-					if me > ms {
-						return ms, me
+					if best_pos >= 0 {
+						ms := orig_start_b + u32(best_pos)
+						me := min(ms + u32(len(gen_sub)), orig_end_b)
+						if me > ms {
+							return ms, me
+						}
 					}
 				}
 			}
-		}
 
-		// Partial anchor + proportional fallback: combine whichever endpoint anchored cleanly.
-		if !s_anchored && g_len > 0 && orig_u16_len > 0 {
-			p_col := seg.orig_col + u32((u64(ov_s - g_start) * u64(orig_u16_len)) / u64(g_len))
-			cand_s = clamp(orig_line_col_to_byte(sites, seg.orig_line, p_col), orig_start_b, orig_end_b)
+			// Partial anchor + proportional fallback: combine whichever endpoint anchored cleanly.
+			if !s_anchored && g_len > 0 && orig_u16_len > 0 {
+				p_col := seg.orig_col + u32((u64(ov_s - g_start) * u64(orig_u16_len)) / u64(g_len))
+				cand_s = clamp(orig_line_col_to_byte(sites, seg.orig_line, p_col), orig_start_b, orig_end_b)
+			}
+			if !e_anchored && g_len > 0 && orig_u16_len > 0 {
+				p_col := seg.orig_col + u32((u64(ov_e - g_start) * u64(orig_u16_len)) / u64(g_len))
+				cand_e = clamp(orig_line_col_to_byte(sites, seg.orig_line, p_col), cand_s, orig_end_b)
+			}
+			if cand_e <= cand_s && cand_s < orig_end_b {
+				cand_e = min(cand_s + 1, orig_end_b)
+			}
+			return cand_s, cand_e
 		}
-		if !e_anchored && g_len > 0 && orig_u16_len > 0 {
-			p_col := seg.orig_col + u32((u64(ov_e - g_start) * u64(orig_u16_len)) / u64(g_len))
-			cand_e = clamp(orig_line_col_to_byte(sites, seg.orig_line, p_col), cand_s, orig_end_b)
-		}
-		if cand_e <= cand_s && cand_s < orig_end_b {
-			cand_e = min(cand_s + 1, orig_end_b)
-		}
-		return cand_s, cand_e
 	}
 
 	// Final proportional UTF-16 fallback (when byte bounds unavailable).
@@ -2511,10 +2670,12 @@ _project_sourcemap_and_attribute_ast :: proc(
 	gen_line_count := u32(len(tbl.line_u16_starts))
 
 	for gen_line := u32(1); gen_line <= gen_line_count; gen_line += 1 {
-		lb_s := tbl.line_byte_starts[gen_line - 1]
-		lb_e := tbl.line_byte_starts[gen_line] if int(gen_line) < len(tbl.line_byte_starts) else tbl.total_byte_len
-		if _is_vite_ssr_synthetic_line(code[lb_s:lb_e]) {
-			continue
+		if len(code) > 0 && len(tbl.line_byte_starts) > 0 {
+			lb_s := tbl.line_byte_starts[gen_line - 1]
+			lb_e := tbl.line_byte_starts[gen_line] if int(gen_line) < len(tbl.line_byte_starts) else tbl.total_byte_len
+			if _is_vite_ssr_synthetic_line(code[lb_s:lb_e]) {
+				continue
+			}
 		}
 		sm_line_idx := int(gen_line + anchor_line_shift) - 1
 		if sm_line_idx < 0 || sm_line_idx >= len(sm.lines) {

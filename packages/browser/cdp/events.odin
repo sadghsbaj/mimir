@@ -338,6 +338,17 @@ session_nav_seq :: proc(c: ^Client, session_id: string) -> u64 {
 	return seq
 }
 
+session_within_doc_seq :: proc(c: ^Client, session_id: string) -> u64 {
+	tel := session_telemetry_acquire(c, session_id)
+	if tel == nil {
+		return 0
+	}
+	defer session_telemetry_release(c, tel)
+	sync.mutex_lock(&tel.mu)
+	defer sync.mutex_unlock(&tel.mu)
+	return tel.within_doc_seq
+}
+
 session_touch_network_activity :: proc(c: ^Client, session_id: string) {
 	tel := session_telemetry_acquire(c, session_id)
 	if tel == nil {
@@ -1254,6 +1265,20 @@ handle_cdp_event :: proc(
 		}
 		if fid, ok := json.object_get_string(params, "frameId"); ok && len(fid) > 0 {
 			evict_inflight_for_frame(c, session_id, fid)
+		}
+
+	case "Page.navigatedWithinDocument":
+		fid := ""
+		if params != nil {
+			fid, _ = json.object_get_string(params, "frameId")
+		}
+		if tel := session_telemetry_acquire(c, session_id); tel != nil {
+			defer session_telemetry_release(c, tel)
+			sync.mutex_lock(&tel.mu)
+			if len(tel.main_frame_id) == 0 || len(fid) == 0 || fid == tel.main_frame_id {
+				tel.within_doc_seq += 1
+			}
+			sync.mutex_unlock(&tel.mu)
 		}
 
 	case "Page.frameNavigated":

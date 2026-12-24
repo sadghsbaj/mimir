@@ -374,7 +374,8 @@ worker_spawn :: proc(
 	defer delete(c_script, allocator)
 
 	c_flag: cstring = "--disable-warning=ExperimentalWarning"
-	argv := [4]cstring{c_bin, c_flag, c_script, nil}
+	c_sm_flag: cstring = "--enable-source-maps"
+	argv := [5]cstring{c_bin, c_flag, c_sm_flag, c_script, nil}
 
 	parent_pid := posix.getpid()
 	pid := posix.fork()

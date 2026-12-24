@@ -193,10 +193,178 @@ verify_hit_test_js_element_from_point :: proc(
 	return matched
 }
 
+// Query `DOM.getNodeForLocation` at `(ix, iy)` and return the hit `backendNodeId`.
+@(private = "file")
+get_node_for_location_backend_id :: proc(
+	s: ^Session,
+	target_session_id: string,
+	ix, iy: i64,
+	include_ua_shadow: bool,
+	allocator: mem.Allocator,
+) -> (bid: i64, ok: bool, retryable: bool) {
+	lw: cdp.JSON_Writer
+	if cdp.jw_init(&lw, 128, allocator) != .None {
+		return 0, false, false
+	}
+	defer cdp.jw_destroy(&lw)
+	cdp.jw_begin_object(&lw)
+	cdp.jw_kv_int(&lw, "x", ix)
+	cdp.jw_kv_int(&lw, "y", iy)
+	cdp.jw_kv_bool(&lw, "includeUserAgentShadowDOM", include_ua_shadow)
+	cdp.jw_end_object(&lw)
+
+	loc_res, lerr := cdp.call(
+		s.cdp,
+		target_session_id,
+		"DOM.getNodeForLocation",
+		cdp.jw_string(&lw),
+		3000,
+		allocator,
+	)
+	defer cdp.call_result_destroy(&loc_res)
+	if lerr != .None || !loc_res.ok {
+		return 0, false, is_transient_nav_race(loc_res.remote_error_msg)
+	}
+
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
+		return 0, false, false
+	}
+	defer arena.destroy(&a)
+
+	loc_obj, lok := cdp.parse_result_object(&a, loc_res.raw_frame)
+	if !lok {
+		return 0, false, true
+	}
+	hit_bid, has_bid := json.object_get_int(loc_obj, "backendNodeId")
+	if !has_bid || hit_bid == 0 {
+		return 0, false, true
+	}
+	return hit_bid, true, false
+}
+
+// Resolve a `backendNodeId` into a RemoteObject `objectId` in `STEP_OBJECT_GROUP`.
+// Caller owns the returned string and must free it with `allocator`.
+@(private = "file")
+resolve_backend_node_object_id :: proc(
+	s: ^Session,
+	target_session_id: string,
+	backend_node_id: i64,
+	context_id: i64,
+	allocator: mem.Allocator,
+) -> (oid: string, ok: bool, retryable: bool) {
+	rw: cdp.JSON_Writer
+	if cdp.jw_init(&rw, 128, allocator) != .None {
+		return "", false, false
+	}
+	defer cdp.jw_destroy(&rw)
+	cdp.jw_begin_object(&rw)
+	cdp.jw_kv_int(&rw, "backendNodeId", backend_node_id)
+	cdp.jw_kv_string(&rw, "objectGroup", STEP_OBJECT_GROUP)
+	if context_id > 0 {
+		cdp.jw_kv_int(&rw, "executionContextId", context_id)
+	}
+	cdp.jw_end_object(&rw)
+
+	res_node, rerr := cdp.call(s.cdp, target_session_id, "DOM.resolveNode", cdp.jw_string(&rw), 3000, allocator)
+	defer cdp.call_result_destroy(&res_node)
+	if rerr != .None || !res_node.ok {
+		return "", false, is_transient_nav_race(res_node.remote_error_msg)
+	}
+
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
+		return "", false, false
+	}
+	defer arena.destroy(&a)
+
+	rn_obj, rn_ok := cdp.parse_result_object(&a, res_node.raw_frame)
+	if !rn_ok {
+		return "", false, true
+	}
+	obj_wrap, ow_ok := json.object_get_object(rn_obj, "object")
+	if !ow_ok {
+		return "", false, true
+	}
+	raw_oid, has_oid := json.object_get_string(obj_wrap, "objectId")
+	if !has_oid || len(raw_oid) == 0 {
+		return "", false, true
+	}
+	cloned, cerr := strings.clone(raw_oid, allocator)
+	if cerr != .None {
+		return "", false, false
+	}
+	return cloned, true, false
+}
+
+@(private = "file")
+is_cross_world_call_error :: proc(msg: string) -> bool {
+	return strings.contains(msg, "same JavaScript world") ||
+		strings.contains(msg, "belong to the same")
+}
+
+// Run `JS_HIT_NODE_MATCHES_FN` comparing `target_oid` against `hit_oid`.
+@(private = "file")
+call_hit_node_matches :: proc(
+	s: ^Session,
+	target_session_id: string,
+	target_oid: string,
+	hit_oid: string,
+	allocator: mem.Allocator,
+) -> (matched: bool, call_ok: bool, cross_world: bool, retryable: bool) {
+	cw: cdp.JSON_Writer
+	if cdp.jw_init(&cw, 512, allocator) != .None {
+		return false, false, false, false
+	}
+	defer cdp.jw_destroy(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_string(&cw, "objectId", target_oid)
+	cdp.jw_kv_string(&cw, "functionDeclaration", JS_HIT_NODE_MATCHES_FN)
+	cdp.jw_key(&cw, "arguments")
+	cdp.jw_begin_array(&cw)
+	cdp.jw_begin_object(&cw)
+	cdp.jw_kv_string(&cw, "objectId", hit_oid)
+	cdp.jw_end_object(&cw)
+	cdp.jw_end_array(&cw)
+	cdp.jw_kv_bool(&cw, "returnByValue", true)
+	cdp.jw_end_object(&cw)
+
+	cmp_res, cerr := cdp.call(
+		s.cdp,
+		target_session_id,
+		"Runtime.callFunctionOn",
+		cdp.jw_string(&cw),
+		3000,
+		allocator,
+	)
+	defer cdp.call_result_destroy(&cmp_res)
+	if cerr != .None || !cmp_res.ok {
+		return false, false, is_cross_world_call_error(cmp_res.remote_error_msg), is_transient_nav_race(cmp_res.remote_error_msg)
+	}
+
+	a: arena.Arena
+	if arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) != nil {
+		return false, false, false, false
+	}
+	defer arena.destroy(&a)
+
+	co, cok := cdp.parse_result_object(&a, cmp_res.raw_frame)
+	if !cok {
+		return false, false, false, false
+	}
+	ro, rok := json.object_get_object(co, "result")
+	if !rok {
+		return false, false, false, false
+	}
+	m, _ := json.object_get_bool(ro, "value")
+	return m, true, false, false
+}
+
 // B-P0-2: Verify hit-test at document coordinates `(doc_x, doc_y)` on `target_session_id` using
 // `DOM.getNodeForLocation({x, y, includeUserAgentShadowDOM: true})`.
 // Handles scrolled pages, open/closed Shadow DOM (Concept B7), wrapping <label>,
-// same-origin iframes, cross-origin OOPIFs, and CSS ::before/::after pseudo-elements!
+// same-origin iframes (including UA Shadow DOM <input> internals and cross-world iframe children),
+// cross-origin OOPIFs, and CSS ::before/::after pseudo-elements!
 @(private = "file")
 verify_hit_test :: proc(
 	s: ^Session,
@@ -219,43 +387,16 @@ verify_hit_test :: proc(
 		iy = 0
 	}
 
-	lw: cdp.JSON_Writer
-	if cdp.jw_init(&lw, 128, allocator) != .None {
-		return false, false
-	}
-	defer cdp.jw_destroy(&lw)
-	cdp.jw_begin_object(&lw)
-	cdp.jw_kv_int(&lw, "x", ix)
-	cdp.jw_kv_int(&lw, "y", iy)
-	cdp.jw_kv_bool(&lw, "includeUserAgentShadowDOM", true)
-	cdp.jw_end_object(&lw)
-
-	loc_res, lerr := cdp.call(
-		s.cdp,
+	hit_backend_id, has_bid, loc_retry := get_node_for_location_backend_id(
+		s,
 		target_session_id,
-		"DOM.getNodeForLocation",
-		cdp.jw_string(&lw),
-		3000,
+		ix,
+		iy,
+		true,
 		allocator,
 	)
-	defer cdp.call_result_destroy(&loc_res)
-	if lerr != .None || !loc_res.ok {
-		return false, is_transient_nav_race(loc_res.remote_error_msg)
-	}
-
-	a: arena.Arena
-	if arena.init(&a, {mode = .Growing_VM, reserve_size = 512 * 1024}) != nil {
-		return false, false
-	}
-	defer arena.destroy(&a)
-
-	loc_obj, lok := cdp.parse_result_object(&a, loc_res.raw_frame)
-	if !lok {
-		return false, true
-	}
-	hit_backend_id, has_bid := json.object_get_int(loc_obj, "backendNodeId")
-	if !has_bid || hit_backend_id == 0 {
-		return false, true
+	if !has_bid {
+		return false, loc_retry
 	}
 
 	// Fast-path exact backendNodeId match (works seamlessly across shadow roots & iframes!).
@@ -263,107 +404,114 @@ verify_hit_test :: proc(
 		return true, false
 	}
 
+	// Fast-path for UA Shadow DOM internals (e.g. <input>/<textarea> inside same-origin iframes):
+	// querying without includeUserAgentShadowDOM resolves internal UA nodes directly to their host
+	// while still strictly returning any real occluding overlay/modal/sibling!
+	if target_backend_id > 0 {
+		if non_ua_bid, non_ua_ok, _ := get_node_for_location_backend_id(
+			s,
+			target_session_id,
+			ix,
+			iy,
+			false,
+			allocator,
+		); non_ua_ok && non_ua_bid == target_backend_id {
+			return true, false
+		}
+	}
+
 	// Resolve hit backendNodeId in STEP_OBJECT_GROUP (cleaned up by release_step_objects_on).
-	rw: cdp.JSON_Writer
-	if cdp.jw_init(&rw, 128, allocator) != .None {
-		return false, false
-	}
-	defer cdp.jw_destroy(&rw)
-	cdp.jw_begin_object(&rw)
-	cdp.jw_kv_int(&rw, "backendNodeId", hit_backend_id)
-	cdp.jw_kv_string(&rw, "objectGroup", STEP_OBJECT_GROUP)
-	if context_id > 0 {
-		cdp.jw_kv_int(&rw, "executionContextId", context_id)
-	}
-	cdp.jw_end_object(&rw)
-
-	res_node, rerr := cdp.call(s.cdp, target_session_id, "DOM.resolveNode", cdp.jw_string(&rw), 3000, allocator)
-	defer cdp.call_result_destroy(&res_node)
-	if rerr != .None || !res_node.ok {
+	hit_oid, has_hit_oid, res_retry := resolve_backend_node_object_id(
+		s,
+		target_session_id,
+		hit_backend_id,
+		context_id,
+		allocator,
+	)
+	defer delete(hit_oid, allocator)
+	if !has_hit_oid {
 		if allow_js_fallback && verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
 			return true, false
 		}
-		return false, is_transient_nav_race(res_node.remote_error_msg)
-	}
-
-	arena.reset(&a)
-	rn_obj, rn_ok := cdp.parse_result_object(&a, res_node.raw_frame)
-	if !rn_ok {
-		return false, true
-	}
-	obj_wrap, ow_ok := json.object_get_object(rn_obj, "object")
-	if !ow_ok {
-		if allow_js_fallback && verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
-			return true, false
-		}
-		return false, true
-	}
-	hit_oid, has_hit_oid := json.object_get_string(obj_wrap, "objectId")
-	if !has_hit_oid || len(hit_oid) == 0 {
-		if allow_js_fallback && verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
-			return true, false
-		}
-		return false, true
+		return false, res_retry
 	}
 
 	// Call JS_HIT_NODE_MATCHES_FN on `target_object_id` passing `hit_oid`.
-	cw: cdp.JSON_Writer
-	if cdp.jw_init(&cw, 512, allocator) != .None {
-		return false, false
-	}
-	defer cdp.jw_destroy(&cw)
-	cdp.jw_begin_object(&cw)
-	cdp.jw_kv_string(&cw, "objectId", target_object_id)
-	cdp.jw_kv_string(&cw, "functionDeclaration", JS_HIT_NODE_MATCHES_FN)
-	cdp.jw_key(&cw, "arguments")
-	cdp.jw_begin_array(&cw)
-	cdp.jw_begin_object(&cw)
-	cdp.jw_kv_string(&cw, "objectId", hit_oid)
-	cdp.jw_end_object(&cw)
-	cdp.jw_end_array(&cw)
-	cdp.jw_kv_bool(&cw, "returnByValue", true)
-	cdp.jw_end_object(&cw)
-
-	cmp_res, cerr := cdp.call(
-		s.cdp,
+	matched, call_ok, cross_world, cmp_retry := call_hit_node_matches(
+		s,
 		target_session_id,
-		"Runtime.callFunctionOn",
-		cdp.jw_string(&cw),
-		3000,
+		target_object_id,
+		hit_oid,
 		allocator,
 	)
-	defer cdp.call_result_destroy(&cmp_res)
-	if cerr != .None || !cmp_res.ok {
-		t_bid := target_backend_id
-		if t_bid == 0 {
-			t_bid = describe_object_backend_id(s, target_session_id, target_object_id, allocator)
-		}
-		if t_bid > 0 && t_bid == hit_backend_id {
-			return true, false
-		}
-		if allow_js_fallback &&
-		   describe_backend_node_is_pseudo(s, target_session_id, hit_backend_id, allocator) &&
-		   verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator) {
-			return true, false
-		}
-		return false, is_transient_nav_race(cmp_res.remote_error_msg)
-	}
-
-	arena.reset(&a)
-	co, cok := cdp.parse_result_object(&a, cmp_res.raw_frame)
-	if !cok {
-		return false, false
-	}
-	ro, rok := json.object_get_object(co, "result")
-	if !rok {
-		return false, false
-	}
-	matched, _ := json.object_get_bool(ro, "value")
-	if matched {
+	if call_ok && matched {
 		return true, false
 	}
+
+	// Resolve `target_backend_id` lazily when not provided (e.g. non-@e CSS/role locators)
+	// so UA Shadow DOM host matching and same-origin iframe world re-resolution work cleanly!
+	t_bid := target_backend_id
+	if t_bid == 0 {
+		t_bid = describe_object_backend_id(s, target_session_id, target_object_id, allocator)
+	}
+	if t_bid > 0 {
+		if t_bid == hit_backend_id {
+			return true, false
+		}
+		// UA Shadow DOM check (e.g. <input> -> <div id="editing-view-port"> inside main frame or
+		// same-origin iframe): `includeUserAgentShadowDOM: false` returns the host `<input>` iff
+		// unobstructed; any real overlay/modal returns the overlay's backendNodeId instead!
+		if non_ua_bid, non_ua_ok, _ := get_node_for_location_backend_id(
+			s,
+			target_session_id,
+			ix,
+			iy,
+			false,
+			allocator,
+		); non_ua_ok && non_ua_bid == t_bid {
+			return true, false
+		}
+	}
+
+	// For CSS-pierced same-origin iframe elements (`context_id == 0`), `target_object_id` belongs
+	// to the main-frame JS world while `DOM.resolveNode(hit_backend_id)` resolves into the iframe's
+	// own JS world -> `Runtime.callFunctionOn` fails with a cross-world error. Re-resolve `t_bid`
+	// into the target's own document world so same-document children (`<button><span>`) match,
+	// while cross-document obscurers (main-frame overlay over iframe) still remain cross-world and fail!
+	if !call_ok && cross_world && t_bid > 0 {
+		own_target_oid, own_ok, _ := resolve_backend_node_object_id(
+			s,
+			target_session_id,
+			t_bid,
+			context_id,
+			allocator,
+		)
+		defer delete(own_target_oid, allocator)
+		if own_ok {
+			m2, ok2, _, _ := call_hit_node_matches(
+				s,
+				target_session_id,
+				own_target_oid,
+				hit_oid,
+				allocator,
+			)
+			if ok2 && m2 {
+				return true, false
+			}
+			if ok2 {
+				if allow_js_fallback && describe_backend_node_is_pseudo(s, target_session_id, hit_backend_id, allocator) {
+					return verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator), false
+				}
+				return false, false
+			}
+		}
+	}
+
 	if allow_js_fallback && describe_backend_node_is_pseudo(s, target_session_id, hit_backend_id, allocator) {
 		return verify_hit_test_js_element_from_point(s, target_session_id, target_object_id, viewport_x, viewport_y, allocator), false
+	}
+	if !call_ok {
+		return false, cmp_retry
 	}
 	return false, false
 }

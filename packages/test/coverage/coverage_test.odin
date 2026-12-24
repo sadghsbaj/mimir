@@ -3547,3 +3547,113 @@ test_vitest5_vite8_sourcemap_root_relative_source_fallback :: proc(t: ^testing.T
 		}
 	}
 }
+
+// Regression test for Lab 1 #8: V8 `source-map-cache` on Node `--experimental-transform-types`
+// transformed TypeScript files (where V8 byte offsets index transformed JS with shifted lines
+// and NO `sourcemaps.ndjson` sidecar exists).
+@(test)
+test_v8_source_map_cache_transformed_ts :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	root, ok := _make_temp_cov_dir("mimir-tcov-v8-sm-cache", alloc)
+	testing.expect(t, ok, "create temp root")
+	if !ok {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, alloc)
+	}
+
+	src_dir, _ := _join_path_alloc(root, "src", alloc)
+	defer delete(src_dir, alloc)
+	_ = os.make_directory_all(src_dir)
+
+	// Original TS file: lines 1-4 are a type alias & enum; `usedFn` is on line 6; `unusedFn` is on line 10.
+	orig_ts := strings.join({
+		"export type Kind = 'a' | 'b';",                     // L1 (orig 0)
+		"export enum Level {",                               // L2 (orig 1)
+		"  Low = 1,",                                        // L3 (orig 2)
+		"  High = 2,",                                       // L4 (orig 3)
+		"}",                                                 // L5 (orig 4)
+		"export function usedFn(x: number): number {",       // L6 (orig 5)
+		"  return x + Level.High;",                          // L7 (orig 6)
+		"}",                                                 // L8 (orig 7)
+		"",                                                  // L9 (orig 8)
+		"export function unusedFn(x: number): number {",     // L10 (orig 9)
+		"  return x - Level.Low;",                           // L11 (orig 10)
+		"}",                                                 // L12 (orig 11)
+	}, "\n", alloc)
+	defer delete(orig_ts, alloc)
+
+	ts_path, _ := _join_path_alloc(src_dir, "shifted.ts", alloc)
+	defer delete(ts_path, alloc)
+	testing.expect(t, os.write_entire_file(ts_path, orig_ts) == nil, "write shifted.ts")
+
+	// Simulate Node `--experimental-transform-types` generated JS layout:
+	//   gen L1 (len 40): /* enum IIFE header */     -> orig L2 (0-based 1)
+	//   gen L2 (len 36):   Level[Level.Low=1]="Low" -> orig L3 (0-based 2)
+	//   gen L3 (len 38):   Level[Level.High=2]=...  -> orig L4 (0-based 3)
+	//   gen L4 (len 20): }(Level || {});            -> orig L5 (0-based 4)
+	//   gen L5 (len 26): export function usedFn(x){ -> orig L6 (0-based 5)
+	//   gen L6 (len 24):   return x + Level.High;   -> orig L7 (0-based 6)
+	//   gen L7 (len 1):  }                          -> orig L8 (0-based 7)
+	//   gen L8 (len 28): export function unusedFn(){ -> orig L10 (0-based 9)
+	//   gen L9 (len 23):   return x - Level.Low;    -> orig L11 (0-based 10)
+	//   gen L10 (len 1): }                          -> orig L12 (0-based 11)
+	line_lens := [?]u32{40, 36, 38, 20, 26, 24, 1, 28, 23, 1}
+	tbl, tok := build_utf16_line_table_from_line_lengths(line_lens[:], alloc)
+	testing.expect(t, tok)
+	defer utf16_line_table_destroy(&tbl)
+	testing.expect_value(t, len(tbl.line_u16_starts), len(line_lens))
+	testing.expect_value(t, tbl.line_u16_starts[0], u32(0))
+	testing.expect_value(t, tbl.line_u16_starts[1], u32(41))
+	testing.expect_value(t, tbl.line_u16_starts[4], u32(41 + 37 + 39 + 21))
+
+	unused_s := tbl.line_u16_starts[7] // gen L8 start
+	unused_e := tbl.total_u16_len      // gen L10 end
+
+	// VLQ mappings:
+	// gen L1 -> orig L2 (delta +1: AACA)
+	// gen L2 -> orig L3 (delta +1: AACA)
+	// gen L3 -> orig L4 (delta +1: AACA)
+	// gen L4 -> orig L5 (delta +1: AACA)
+	// gen L5 -> orig L6 (delta +1: AACA)
+	// gen L6 -> orig L7 (delta +1: AACA)
+	// gen L7 -> orig L8 (delta +1: AACA)
+	// gen L8 -> orig L10 (delta +2: AAEA)
+	// gen L9 -> orig L11 (delta +1: AACA)
+	// gen L10 -> orig L12 (delta +1: AACA)
+	file_url := fmt.aprintf("file://%s", ts_path, allocator = alloc)
+	defer delete(file_url, alloc)
+
+	v8_blob := fmt.aprintf(
+		`{{"result":[{{"scriptId":"1","url":%q,"functions":[` +
+		`{{"functionName":"","isBlockCoverage":true,"ranges":[{{"startOffset":0,"endOffset":%d,"count":1}}]}},` +
+		`{{"functionName":"usedFn","isBlockCoverage":true,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":3}}]}},` +
+		`{{"functionName":"unusedFn","isBlockCoverage":false,"ranges":[{{"startOffset":%d,"endOffset":%d,"count":0}}]}}` +
+		`]}}],"source-map-cache":{{%q:{{"lineLengths":[40,36,38,20,26,24,1,28,23,1],"data":{{"version":3,"sources":[%q],"names":[],"mappings":"AACA;AACA;AACA;AACA;AACA;AACA;AACA;AAEA;AACA;AACA","sourceRoot":""}},"url":null}}}}}}`,
+		file_url, tbl.total_u16_len,
+		tbl.line_u16_starts[4], tbl.line_u16_starts[7] - 1,
+		unused_s, unused_e,
+		file_url, file_url,
+		allocator = alloc,
+	)
+	defer delete(v8_blob, alloc)
+
+	blobs := [1]string{v8_blob}
+	rep, cerr := parse_v8_coverage(blobs[:], V8_Parse_Options{project_root = root}, alloc)
+	defer coverage_report_destroy(&rep)
+	testing.expect_value(t, cerr, Coverage_Error.None)
+	testing.expect_value(t, len(rep.files), 1)
+	if len(rep.files) == 1 {
+		f := rep.files[0]
+		testing.expect_value(t, f.rel_path, "src/shifted.ts")
+		testing.expect_value(t, f.funcs_total, u32(2))
+		testing.expect_value(t, f.funcs_hit, u32(1))
+		testing.expect_value(t, len(f.uncovered_funcs), 1)
+		if len(f.uncovered_funcs) == 1 {
+			testing.expect_value(t, f.uncovered_funcs[0].name, "unusedFn")
+			testing.expect_value(t, f.uncovered_funcs[0].line, u32(10))
+		}
+	}
+}

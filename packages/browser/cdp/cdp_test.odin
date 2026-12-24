@@ -1025,3 +1025,65 @@ test_chaos_telemetry_fnv1a_and_fetch_network_id :: proc(t: ^testing.T) {
 	testing.expect(t, e_on[1].post_data_hash != e_on[3].post_data_hash)
 	testing.expect(t, e_on[2].timestamp_ms > e_on[1].timestamp_ms)
 }
+
+@(test)
+test_navigated_within_document_event_tracking :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	c := Client{
+		allocator        = alloc,
+		sessions         = make(map[string]^Session_Telemetry, 4, alloc),
+		removed_sessions = make(map[string]struct{}, 4, alloc),
+		child_frames     = make(map[string]Child_Frame_Session, 4, alloc),
+	}
+	defer {
+		for k, v in c.sessions {
+			delete(k, alloc)
+			session_telemetry_destroy(v)
+		}
+		delete(c.sessions)
+		for k in c.removed_sessions {
+			delete(k, alloc)
+		}
+		delete(c.removed_sessions)
+		delete(c.child_frames)
+	}
+
+	a: arena.Arena
+	testing.expect(t, arena.init(&a, {mode = .Growing_VM, reserve_size = 256 * 1024}) == nil)
+	defer arena.destroy(&a)
+
+	emit_event :: proc(c: ^Client, sid, method, params_json: string, a: ^arena.Arena) {
+		arena.reset(a)
+		sf := source.Source_File{text = params_json}
+		pr := json.parse(a, &sf, nil, CDP_JSON_PARSE_OPTIONS)
+		obj, ok := json.value_object(&pr.doc.root)
+		if ok {
+			handle_cdp_event(c, sid, method, obj)
+		}
+	}
+
+	sid := "s-spa"
+	session_telemetry_register(&c, sid)
+	testing.expect_value(t, session_within_doc_seq(&c, sid), u64(0))
+
+	// Register main frame via Page.frameNavigated.
+	emit_event(&c, sid, "Page.frameNavigated", `{"frame":{"id":"F_MAIN","url":"http://127.0.0.1/"}}`, &a)
+	testing.expect_value(t, session_nav_seq(&c, sid), u64(1))
+	testing.expect_value(t, session_within_doc_seq(&c, sid), u64(0))
+
+	// Main-frame Page.navigatedWithinDocument increments within_doc_seq.
+	emit_event(&c, sid, "Page.navigatedWithinDocument", `{"frameId":"F_MAIN","url":"http://127.0.0.1/?view=canvas"}`, &a)
+	testing.expect_value(t, session_within_doc_seq(&c, sid), u64(1))
+
+	// Subframe Page.navigatedWithinDocument MUST NOT advance main-frame within_doc_seq!
+	emit_event(&c, sid, "Page.navigatedWithinDocument", `{"frameId":"F_SUB","url":"http://127.0.0.1/iframe#hash"}`, &a)
+	testing.expect_value(t, session_within_doc_seq(&c, sid), u64(1))
+
+	// session_reset_navigation_state MUST preserve monotonic within_doc_seq (just like frame_navigated_seq).
+	session_reset_navigation_state(&c, sid)
+	testing.expect_value(t, session_within_doc_seq(&c, sid), u64(1))
+
+	// Subsequent popstate back navigation advances within_doc_seq to 2.
+	emit_event(&c, sid, "Page.navigatedWithinDocument", `{"frameId":"F_MAIN","url":"http://127.0.0.1/"}`, &a)
+	testing.expect_value(t, session_within_doc_seq(&c, sid), u64(2))
+}

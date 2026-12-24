@@ -902,16 +902,15 @@ _cmd_test_e2e :: proc(
 		cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
 
 		if flag_chaos {
-			sc_ephemeral_base := false
-			if dev_srv != nil {
-				if has_url {
-					sc_ephemeral_base = cli_url_is_template
-				} else if len(sc.base_url) > 0 && sc.base_url != "auto" {
-					sc_ephemeral_base = strings.contains(sc.base_url, "{port}")
-				} else {
-					sc_ephemeral_base = eff_url == "auto" || strings.contains(eff_url, "{port}")
-				}
-			}
+			sc_ephemeral_base := _is_chaos_base_url_ephemeral(
+				dev_srv != nil,
+				dev_srv.ephemeral_port if dev_srv != nil else false,
+				has_url,
+				cli_url_is_template,
+				sc.base_url,
+				eff_url,
+				e2e_cfg.start_command,
+			)
 			sc_chaos_opts := _apply_chaos_config_to_options(
 				chaos.Chaos_Options{
 					seed                  = cli_seed,
@@ -1334,4 +1333,33 @@ _wrap_scenario_with_video :: proc(sc: ^runner.Scenario) -> bool {
 	delete(sc.steps, a)
 	sc.steps = new_steps
 	return true
+}
+
+@(private = "package", require_results)
+_is_chaos_base_url_ephemeral :: proc(
+	has_dev_srv: bool,
+	dev_srv_ephemeral: bool,
+	has_cli_url: bool,
+	cli_url_is_template: bool,
+	scenario_base_url: string,
+	eff_url: string,
+	start_command: []string,
+) -> bool {
+	if !has_dev_srv {
+		return false
+	}
+	cmd_has_port := false
+	for arg in start_command {
+		if strings.contains(arg, "{port}") {
+			cmd_has_port = true
+			break
+		}
+	}
+	if has_cli_url {
+		return cli_url_is_template || dev_srv_ephemeral || cmd_has_port
+	}
+	if len(scenario_base_url) > 0 && scenario_base_url != "auto" {
+		return strings.contains(scenario_base_url, "{port}")
+	}
+	return dev_srv_ephemeral || cmd_has_port || eff_url == "auto" || strings.contains(eff_url, "{port}")
 }

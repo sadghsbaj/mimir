@@ -192,16 +192,17 @@ Dev_Server_Options :: struct {
 }
 
 Dev_Server :: struct {
-	child:        Child_Process,
-	url:          string,
-	ready_url:    string,
-	port:         int,
-	stderr_ring:  ^Stderr_Ring,
-	drain_thread: ^thread.Thread,
-	stop_drain:   bool,
-	reused:       bool,
-	started:      bool,
-	allocator:    mem.Allocator,
+	child:          Child_Process,
+	url:            string,
+	ready_url:      string,
+	port:           int,
+	stderr_ring:    ^Stderr_Ring,
+	drain_thread:   ^thread.Thread,
+	stop_drain:     bool,
+	reused:         bool,
+	started:        bool,
+	ephemeral_port: bool,
+	allocator:      mem.Allocator,
 }
 
 @(require_results)

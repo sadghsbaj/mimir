@@ -1013,10 +1013,23 @@ async function main() {
 							throw new Error("Node runtime lacks module.stripTypeScriptTypes");
 						}
 						const raw = fs.readFileSync(filePath, "utf8");
-						const stripped = module.stripTypeScriptTypes(raw, {
-							mode: "transform",
-							sourceUrl: url,
-						});
+						let stripped;
+						try {
+							stripped = module.stripTypeScriptTypes(raw, {
+								mode: "strip",
+								sourceUrl: url,
+							});
+						} catch (stripErr) {
+							if (stripErr && stripErr.code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") {
+								stripped = module.stripTypeScriptTypes(raw, {
+									mode: "transform",
+									sourceMap: true,
+									sourceUrl: url,
+								});
+							} else {
+								throw stripErr;
+							}
+						}
 						return {
 							shortCircuit: true,
 							format: inferFormat(filePath),
