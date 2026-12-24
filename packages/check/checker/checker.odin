@@ -282,7 +282,8 @@ Checker :: struct {
 	// Flat direct-indexed caches (allocated in c.arena).
 	node_types:         [][]ct.Type_Id, // [file_id][node_id] (lazily allocated per file)
 	file_nocheck_cache: []u8,           // [file_id]: 0 = unknown, 1 = check, 2 = @ts-nocheck
-	symbol_types:       []ct.Type_Id,   // value-side type per Symbol_Id
+	symbol_types:        []ct.Type_Id,   // value-side type per Symbol_Id
+	global_this_type_id: ct.Type_Id,     // singleton `typeof globalThis` object type id
 	declared_types:     []ct.Type_Id,   // type-side declared type per Symbol_Id
 	resolving_value:    []bool,
 	resolving_declared:        []bool,

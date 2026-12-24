@@ -5850,6 +5850,7 @@ _get_property_of_type_with_receiver :: proc(
 get_index_value_of_type :: proc(
 	c: ^Checker,
 	obj_t, key_type: ct.Type_Id,
+	allow_string_fallback: bool = true,
 ) -> (ct.Type_Id, bool) {
 	if obj_t == ct.TYPE_NONE || key_type == ct.TYPE_NONE {
 		return ct.TYPE_NONE, false
@@ -5863,12 +5864,36 @@ get_index_value_of_type :: proc(
 		if md := ct.store_mapped(&c.store, obj_t); md != nil && md.template_type == ct.TYPE_NONE && md.decl != binder.NODE_REF_NONE {
 			_populate_deferred_mapped_template(c, md.decl.file, obj_t, md.decl.node)
 		}
-		if vt, found, handled := get_index_value_of_mapped_type(c, obj_t, key_type); handled {
-			return vt, found
+		if key_type == ct.TYPE_ANY {
+			if vt, found, handled := get_index_value_of_mapped_type(c, obj_t, ct.TYPE_STRING); handled && found {
+				return vt, true
+			}
+			if vt, found, handled := get_index_value_of_mapped_type(c, obj_t, ct.TYPE_NUMBER); handled && found {
+				return vt, true
+			}
+			if vt, found, handled := get_index_value_of_mapped_type(c, obj_t, ct.TYPE_ES_SYMBOL); handled && found {
+				return vt, true
+			}
+			if vt, found, handled := get_index_value_of_mapped_type(c, obj_t, ct.TYPE_ANY); handled {
+				return vt, found
+			}
+		} else if allow_string_fallback {
+			if vt, found, handled := get_index_value_of_mapped_type(c, obj_t, key_type); handled {
+				return vt, found
+			}
 		}
 		res := resolve_mapped_type(c, obj_t)
 		if res != obj_t {
-			return get_index_value_of_type(c, res, key_type)
+			return get_index_value_of_type(c, res, key_type, allow_string_fallback)
+		}
+		if !allow_string_fallback {
+			// Preserve homomorphic array/tuple mapped types (e.g. `{ [I in keyof K]: F<K[I]> }`)
+			// which legitimately expose an explicit numeric index signature.
+			if md := ct.store_mapped(&c.store, obj_t); md != nil && ct.store_kind(&c.store, md.constraint_type) == .Index {
+				if vt, found, handled := get_index_value_of_mapped_type(c, obj_t, key_type); handled {
+					return vt, found
+				}
+			}
 		}
 		return ct.TYPE_NONE, false
 	}
@@ -5900,7 +5925,7 @@ get_index_value_of_type :: proc(
 			if m == ct.TYPE_NEVER {
 				continue
 			}
-			vt, ok := get_index_value_of_type(c, m, key_type)
+			vt, ok := get_index_value_of_type(c, m, key_type, allow_string_fallback)
 			if !ok {
 				return ct.TYPE_NONE, false
 			}
@@ -5927,19 +5952,47 @@ get_index_value_of_type :: proc(
 			c.oom = true
 			return ct.TYPE_NONE, false
 		}
+		v_stack: [16]ct.Type_Id = ---
+		vals, v_heap := _stack_or_heap_alloc(ct.Type_Id, v_stack[:], len(members), c.heap_alloc)
+		defer if v_heap {
+			delete(vals, c.heap_alloc)
+		}
+		if len(vals) != len(members) {
+			c.oom = true
+			return ct.TYPE_NONE, false
+		}
+		is_num_key := (ct.store_flags(&c.store, key_type) & ct.TYPE_FLAGS_NUMBER_LIKE) != {}
+		val_len := 0
+		first_allow_fallback := allow_string_fallback && !is_num_key
 		for m in members {
-			if vt, ok := get_index_value_of_type(c, m, key_type); ok {
-				return vt, true
+			if vt, ok := get_index_value_of_type(c, m, key_type, first_allow_fallback); ok {
+				vals[val_len] = vt
+				val_len += 1
 			}
 		}
-		return ct.TYPE_NONE, false
+		if val_len == 0 && is_num_key && allow_string_fallback {
+			for m in members {
+				if vt, ok := get_index_value_of_type(c, m, key_type, true); ok {
+					vals[val_len] = vt
+					val_len += 1
+				}
+			}
+		}
+		if val_len == 0 {
+			return ct.TYPE_NONE, false
+		}
+		if val_len == 1 {
+			return vals[0], true
+		}
+		res, _ := ct.make_intersection(&c.store, vals[:val_len])
+		return res, true
 	}
 	if h.kind == .Conditional {
 		if c.eval_depth < MAX_EVAL_DEPTH {
 			if bc := _get_conditional_apparent_constraint(c, obj_t); bc != ct.TYPE_NONE && bc != obj_t {
 				c.eval_depth += 1
 				defer c.eval_depth -= 1
-				return get_index_value_of_type(c, bc, key_type)
+				return get_index_value_of_type(c, bc, key_type, allow_string_fallback)
 			}
 		}
 		return ct.TYPE_NONE, false
@@ -5947,7 +6000,7 @@ get_index_value_of_type :: proc(
 	if h.kind != .Object {
 		apparent := get_apparent_type(c, obj_t)
 		if apparent != obj_t && apparent != ct.TYPE_NONE {
-			return get_index_value_of_type(c, apparent, key_type)
+			return get_index_value_of_type(c, apparent, key_type, allow_string_fallback)
 		}
 		return ct.TYPE_NONE, false
 	}
@@ -5957,7 +6010,7 @@ get_index_value_of_type :: proc(
 		if ref_obj := ct.store_object(&c.store, obj_t); ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
 			target := ref_obj.target
 			ensure_object_members_resolved(c, target)
-			if raw_val, ok := get_index_value_of_type(c, target, key_type); ok {
+			if raw_val, ok := get_index_value_of_type(c, target, key_type, allow_string_fallback); ok {
 				mapper := _get_or_create_ref_mapper(c, obj_t, target)
 				if mapper != ct.MAPPER_ID_NONE {
 					return instantiate_type(c, raw_val, mapper), true
@@ -5978,7 +6031,7 @@ get_index_value_of_type :: proc(
 
 	kf := ct.store_flags(&c.store, key_type)
 	want_num := (kf & ct.TYPE_FLAGS_NUMBER_LIKE) != {}
-	want_str := (kf & ct.TYPE_FLAGS_STRING_LIKE) != {}
+	want_str := (kf & (ct.TYPE_FLAGS_STRING_LIKE | ct.Type_Flags{.Any})) != {}
 	want_sym := (kf & ct.TYPE_FLAGS_ES_SYMBOL_LIKE) != {}
 
 	if want_num {
@@ -5987,9 +6040,11 @@ get_index_value_of_type :: proc(
 				return ii.value_type, true
 			}
 		}
-		for ii in obj_idxs {
-			if ii.key_type == ct.TYPE_STRING {
-				return ii.value_type, true
+		if allow_string_fallback {
+			for ii in obj_idxs {
+				if ii.key_type == ct.TYPE_STRING {
+					return ii.value_type, true
+				}
 			}
 		}
 	}
@@ -6011,6 +6066,9 @@ get_index_value_of_type :: proc(
 	idx_count := len(obj_idxs)
 	for i in 0 ..< idx_count {
 		idx := member_builder_live_index_infos(c, obj_t)[i] if is_live_resolving else ct.object_index_infos(&c.store, ct.store_object(&c.store, obj_t))[i]
+		if !allow_string_fallback && want_num && idx.key_type == ct.TYPE_STRING {
+			continue
+		}
 		if is_type_assignable_to(c, key_type, idx.key_type) {
 			return idx.value_type, true
 		}
@@ -7958,12 +8016,19 @@ _rebind_instantiated_sig_tparams :: proc(
 // Wave 2 Symbol, Class, Enum, GlobalThis & Signature Helpers
 // =============================================================================
 
-// Build (lazily, O(1)) the `typeof globalThis` object type with a readonly `globalThis`
-// self-reference; all other global properties are resolved on demand in `get_property_of_type`.
+// Build (lazily, O(1)) the singleton `typeof globalThis` object type with a readonly `globalThis`
+// self-reference; all other global properties are resolved on demand via `lookup_global_this_property`.
 @(require_results)
 get_global_this_type :: proc(c: ^Checker, sym_id: binder.Symbol_Id = binder.SYMBOL_ID_NONE) -> ct.Type_Id {
+	if c.global_this_type_id != ct.TYPE_NONE {
+		if sym_id != binder.SYMBOL_ID_NONE && int(sym_id) < len(c.symbol_types) && c.symbol_types[sym_id] == ct.TYPE_NONE {
+			c.symbol_types[sym_id] = c.global_this_type_id
+		}
+		return c.global_this_type_id
+	}
 	if sym_id != binder.SYMBOL_ID_NONE && int(sym_id) < len(c.symbol_types) && c.symbol_types[sym_id] != ct.TYPE_NONE {
-		return c.symbol_types[sym_id]
+		c.global_this_type_id = c.symbol_types[sym_id]
+		return c.global_this_type_id
 	}
 	obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}, sym_id, c.atom_globalthis)
 	if err != nil {
@@ -7976,7 +8041,16 @@ get_global_this_type :: proc(c: ^Checker, sym_id: binder.Symbol_Id = binder.SYMB
 		flags   = {.Readonly},
 	}}
 	_ = ct.object_freeze_members(&c.store, obj_id, self_prop[:], nil, nil, nil, nil)
+	c.global_this_type_id = obj_id
+	if sym_id != binder.SYMBOL_ID_NONE && int(sym_id) < len(c.symbol_types) {
+		c.symbol_types[sym_id] = obj_id
+	}
 	return obj_id
+}
+
+@(private = "package", require_results)
+is_global_this_type :: #force_inline proc "contextless" (c: ^Checker, type_id: ct.Type_Id) -> bool {
+	return type_id != ct.TYPE_NONE && type_id == c.global_this_type_id
 }
 
 @(private = "file", require_results)
@@ -7986,6 +8060,11 @@ _is_global_this_symbol :: proc(c: ^Checker, sym_id: binder.Symbol_Id) -> bool {
 	}
 	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id))
 	return sym != nil && sym.name == c.atom_globalthis && sym.parent == binder.SYMBOL_ID_NONE && (.Ambient in sym.flags)
+}
+
+@(private = "package", require_results)
+lookup_global_this_property :: proc(c: ^Checker, prop_name: str.Atom) -> (ct.Prop_Info, bool) {
+	return _lookup_global_this_property(c, prop_name)
 }
 
 @(private = "file", require_results)

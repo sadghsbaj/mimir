@@ -3895,9 +3895,12 @@ _intersection_is_disjoint :: proc "contextless" (s: ^Type_Store, items: []Type_I
 		}
 	}
 
-	// `null` / `undefined` / `void` cannot intersect with any object or `object`.
+	// `null` / `undefined` cannot intersect with any object or `object`.
+	// Note: `void & ObjectType` (e.g. `PropsWithChildren<void>`) must NOT collapse to `never`
+	// (matching `tsgo` `checker.go:26200-26208` & `types.go:470,485,488`). `void & object`
+	// is still caught below via `seen_domain == .Non_Primitive`.
 	if (has_object || seen_domain == .Non_Primitive) &&
-		(seen_domain == .Null || seen_domain == .Undefined || has_void) {
+		(seen_domain == .Null || seen_domain == .Undefined) {
 		return true
 	}
 

@@ -1426,6 +1426,9 @@ _find_own_keyof_prop_of_object :: proc(
 		}
 		return p^, true
 	}
+	if is_global_this_type(c, obj_id) {
+		return lookup_global_this_property(c, prop_name)
+	}
 	return {}, false
 }
 

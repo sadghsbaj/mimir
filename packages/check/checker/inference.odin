@@ -5383,7 +5383,7 @@ _infer_to_object :: proc(
 	t_prop_n := len(ct.object_props(&c.store, ct.store_object(&c.store, t_owner)))
 	if t_prop_n > 0 {
 		s_prop_n := len(ct.object_props(&c.store, ct.store_object(&c.store, s_owner))) if source_kind == .Object else -1
-		if source_kind == .Object && s_prop_n >= 0 && t_prop_n > 8 && s_prop_n < t_prop_n {
+		if source_kind == .Object && s_prop_n >= 0 && t_prop_n > 8 && s_prop_n < t_prop_n && !is_global_this_type(c, s_owner) {
 			for i in 0 ..< s_prop_n {
 				sp_shape := ct.object_props(&c.store, ct.store_object(&c.store, s_owner))[i]
 				tp_ptr, has_t := ct.object_find_prop(&c.store, ct.store_object(&c.store, t_owner), sp_shape.name)

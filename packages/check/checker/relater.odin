@@ -1230,7 +1230,7 @@ _relate_types :: proc(
 			if sobj != nil && _has_non_exempt_props_for_weak_check(c, source, sobj) && _is_weak_intersection(c, inter_types) {
 				// Re-fetch `sobj` because `_is_weak_intersection` resolves members and may grow `c.store.objects`.
 				sobj = ct.store_object(&c.store, source)
-				if sobj != nil && !_has_common_properties_with_any(c, sobj, inter_types) {
+				if sobj != nil && !_has_common_properties_with_any(c, source, sobj, inter_types) {
 					if c.relater.report_errors {
 						c.relater.mismatch = Mismatch_Info{
 							has_mismatch = true,
@@ -2160,7 +2160,9 @@ _relate_objects :: proc(
 	// `relater.go:2708-2713`), skipped ONLY when checking individual constituents of an intersection
 	// target (`in_target_intersection == true`), where intersection-level weak-type detection runs instead.
 	if !in_target_intersection && !source_is_primitive && kind != .Comparable && kind != .Identity && _is_weak_object_type(&c.store, tobj) {
-		if _has_non_exempt_props_for_weak_check(c, source, sobj) && !_has_common_properties(&c.store, sobj, tobj) {
+		if _has_non_exempt_props_for_weak_check(c, source, sobj) &&
+			!_has_common_properties(&c.store, sobj, tobj) &&
+			(!is_global_this_type(c, source) || !_global_this_has_common_property(c, tobj)) {
 			if c.relater.report_errors {
 				c.relater.mismatch = Mismatch_Info{
 					has_mismatch = true,
@@ -2296,6 +2298,15 @@ _relate_object_members :: proc(
 		}
 		sobj_shape := ct.store_object(&c.store, s_owner)
 		sp_shape_ptr, found := ct.object_find_prop(&c.store, sobj_shape, tp_shape.name)
+		sp_shape: ct.Prop_Info
+		if found {
+			sp_shape = sp_shape_ptr^
+		} else if is_global_this_type(c, s_owner) {
+			if gp, gok := lookup_global_this_property(c, tp_shape.name); gok {
+				sp_shape = gp
+				found = true
+			}
+		}
 
 		if !found {
 			if .Optional in tp_shape.flags {
@@ -2306,77 +2317,54 @@ _relate_object_members :: proc(
 			if (.Private in tp_shape.flags) && _is_es_private_brand_inherited(c, source, tp_shape) {
 				continue
 			}
-			// Check if source has a compatible string index signature (only for non-private/protected props).
-			if (.Private not_in tp_shape.flags) && (.Protected not_in tp_shape.flags) {
-				if _, has_shape_idx := _find_index_value_type(&c.store, sobj_shape, ct.TYPE_STRING); has_shape_idx {
-					idx_val, has_idx := get_index_value_of_type(c, source, ct.TYPE_STRING)
-					if has_idx {
-						tp_full := tp_shape
-						if t_lazy {
-							if inst_tp, ok := get_instantiated_property_of_ref(c, target, tp_shape.name); ok {
-								tp_full = inst_tp
-							}
-						}
-						_push_mismatch_prop(c, tp_full.name)
-						r := _relate_types(c, idx_val, tp_full.type_id, kind, false)
-						_pop_mismatch_prop(c)
-						if r == .False {
-							if c.relater.report_errors {
-								_record_prop_mismatch(c, idx_val, tp_full.type_id, tp_full.name, false, false)
-							}
-							return .False
-						}
-						result = ct.ternary_and(result, r)
-						continue
-					}
+			// Apparent `Function` / `Object` prototype member fallback (matching `get_property_of_type`):
+			// every non-nullish object/callable/primitive structurally inherits `Object` (and `Function`)
+			// prototype members unless shadowed by an incompatible own property (already checked above).
+			// Note: per `tsgo` `relater.go:978-988`, a source string index signature does NOT satisfy
+			// missing required named properties on `target`.
+			if (.Private not_in tp_shape.flags) && (.Protected not_in tp_shape.flags) && kind != .Identity {
+				if !t_is_global_obj_checked {
+					t_is_global_obj_checked = true
+					t_is_global_obj = _is_global_object_type(c, t_owner)
 				}
-				// Apparent `Function` / `Object` prototype member fallback (matching `get_property_of_type`):
-				// every non-nullish object/callable/primitive structurally inherits `Object` (and `Function`)
-				// prototype members unless shadowed by an incompatible own property (already checked above).
-				if kind != .Identity {
-					if !t_is_global_obj_checked {
-						t_is_global_obj_checked = true
-						t_is_global_obj = _is_global_object_type(c, t_owner)
+				if t_is_global_obj {
+					continue
+				}
+				if proto_prop, has_proto := _lookup_apparent_proto_prop(c, s_owner, sobj_shape, tp_shape.name); has_proto {
+					if (.Optional in proto_prop.flags) && (.Optional not_in tp_shape.flags) {
+						if c.relater.report_errors {
+							_record_prop_mismatch(c, proto_prop.type_id, tp_shape.type_id, tp_shape.name, false, false)
+						}
+						return .False
 					}
-					if t_is_global_obj {
-						continue
+					tp_full := tp_shape
+					if t_lazy {
+						if inst_tp, ok := get_instantiated_property_of_ref(c, target, tp_shape.name); ok {
+							tp_full = inst_tp
+						}
 					}
-					if proto_prop, has_proto := _lookup_apparent_proto_prop(c, s_owner, sobj_shape, tp_shape.name); has_proto {
-						if (.Optional in proto_prop.flags) && (.Optional not_in tp_shape.flags) {
-							if c.relater.report_errors {
-								_record_prop_mismatch(c, proto_prop.type_id, tp_shape.type_id, tp_shape.name, false, false)
-							}
-							return .False
-						}
-						tp_full := tp_shape
-						if t_lazy {
-							if inst_tp, ok := get_instantiated_property_of_ref(c, target, tp_shape.name); ok {
-								tp_full = inst_tp
-							}
-						}
-						t_prop_t := tp_full.type_id
-						if t_may_have_this && t_prop_t >= ct.TYPE_FIRST_DYNAMIC {
-							t_prop_t = _relater_instantiate_this_in_type(c, t_prop_t, target, &t_this_mapper, &t_this_mapper_checked)
-						}
-						if (.Optional in tp_full.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
-							t_prop_t, _ = ct.make_union2(&c.store, t_prop_t, ct.TYPE_UNDEFINED)
-						}
-						s_prop_t := proto_prop.type_id
-						if (.Optional in proto_prop.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
-							s_prop_t, _ = ct.make_union2(&c.store, s_prop_t, ct.TYPE_UNDEFINED)
-						}
-						_push_mismatch_prop(c, tp_full.name)
-						r := _relate_types(c, s_prop_t, t_prop_t, kind, false)
-						_pop_mismatch_prop(c)
-						if r == .False {
-							if c.relater.report_errors {
-								_record_prop_mismatch(c, s_prop_t, t_prop_t, tp_full.name, false, false)
-							}
-							return .False
-						}
-						result = ct.ternary_and(result, r)
-						continue
+					t_prop_t := tp_full.type_id
+					if t_may_have_this && t_prop_t >= ct.TYPE_FIRST_DYNAMIC {
+						t_prop_t = _relater_instantiate_this_in_type(c, t_prop_t, target, &t_this_mapper, &t_this_mapper_checked)
 					}
+					if (.Optional in tp_full.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+						t_prop_t, _ = ct.make_union2(&c.store, t_prop_t, ct.TYPE_UNDEFINED)
+					}
+					s_prop_t := proto_prop.type_id
+					if (.Optional in proto_prop.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+						s_prop_t, _ = ct.make_union2(&c.store, s_prop_t, ct.TYPE_UNDEFINED)
+					}
+					_push_mismatch_prop(c, tp_full.name)
+					r := _relate_types(c, s_prop_t, t_prop_t, kind, false)
+					_pop_mismatch_prop(c)
+					if r == .False {
+						if c.relater.report_errors {
+							_record_prop_mismatch(c, s_prop_t, t_prop_t, tp_full.name, false, false)
+						}
+						return .False
+					}
+					result = ct.ternary_and(result, r)
+					continue
 				}
 			}
 			if c.relater.report_errors {
@@ -2384,8 +2372,6 @@ _relate_object_members :: proc(
 			}
 			return .False
 		}
-
-		sp_shape := sp_shape_ptr^
 
 		// Nominal origin check for private/protected members (zero instantiation needed!).
 		if (.Private in tp_shape.flags) || (.Protected in tp_shape.flags) {
@@ -4740,24 +4726,15 @@ _relate_type_level_deferred :: proc(
 							return ct.ternary_and(rt, rf)
 						}
 					}
-					// Exact TypeScript distributive conditional target rule (e.g. `DistributiveNoInfer<TData>`
-					// = `TData extends unknown ? NoInfer<TData> : never`): when `target` is distributive
-					// with no `infer` params, `base(C) <: E` (so every non-`never` instantiation takes
-					// the true branch), `source <: C` (so `C = never` implies `source = never`), and
-					// `source <: True` (already proven above!), accept!
+					// Exact `tsgo` distributive conditional target rule (`relater.go:3583-3595, 5024`):
+					// only accept when `extends_type` is `any` or `unknown` (e.g. `DistributiveNoInfer<TData>`
+					// = `TData extends unknown ? NoInfer<TData> : never`), NOT arbitrary `base(C) <: E`.
 					if tc := ct.store_conditional(&c.store, target); tc != nil && tc.is_distributive && len(tc.infer_params) == 0 {
 						t_data := tc^
 						t_check := instantiate_type(c, t_data.check_type, t_data.mapper)
 						t_ext := instantiate_type(c, t_data.extends_type, t_data.mapper)
 						ext_flags := ct.store_flags(&c.store, t_ext)
 						check_fits_ext := (ext_flags & ct.Type_Flags{.Any, .Unknown}) != {}
-						if !check_fits_ext && t_check != ct.TYPE_NONE && t_ext != ct.TYPE_NONE {
-							base_chk := get_base_constraint_type(c, t_check)
-							if base_chk != ct.TYPE_NONE && base_chk != ct.TYPE_UNKNOWN &&
-								_relate_types(c, base_chk, t_ext, kind, false) != .False {
-								check_fits_ext = true
-							}
-						}
 						if check_fits_ext && t_check != ct.TYPE_NONE {
 							if rc := _relate_types(c, source, t_check, kind, false); rc != .False {
 								return ct.ternary_and(rc, rt)
@@ -4835,6 +4812,19 @@ _relate_type_level_deferred :: proc(
 			}
 			if prop_t, ok := _unwrap_concrete_key_ia_fallback(c, target, 0); ok && prop_t != target {
 				return _relate_types(c, source, prop_t, kind, check_excess)
+			}
+			// Any type is assignable to `Obj[any]` when `Obj`'s base constraint is not a generic
+			// object type (matching `tsgo` `relater.go:3500` + `checker.go:25005-25025`), while still
+			// rejecting unconstrained `<T>(x: unknown): T[any]`.
+			if tia := ct.store_indexed_access(&c.store, target); tia != nil {
+				t_obj := tia.object_type
+				t_idx := tia.index_type
+				if get_base_constraint_type(c, t_idx) == ct.TYPE_ANY {
+					base_obj := get_indexed_access_base_constraint(c, t_obj) if ct.store_kind(&c.store, t_obj) == .Indexed_Access else get_base_constraint_type(c, t_obj)
+					if base_obj != ct.TYPE_NONE && base_obj != ct.TYPE_UNKNOWN && !_is_generic_object_type(c, base_obj) {
+						return .True
+					}
+				}
 			}
 		}
 		// Deferred `{ [P in K]: V }[I]` target (e.g. `Boxified<T>[keyof T]`, `{ [P in TList[number]]: T }[TList[number]]`):
@@ -5630,7 +5620,8 @@ _is_weak_intersection :: proc(c: ^Checker, members: []ct.Type_Id) -> bool {
 }
 
 @(private = "file", require_results)
-_has_common_properties_with_any :: proc(c: ^Checker, sobj: ^ct.Object_Type_Data, members: []ct.Type_Id) -> bool {
+_has_common_properties_with_any :: proc(c: ^Checker, source: ct.Type_Id, sobj: ^ct.Object_Type_Data, members: []ct.Type_Id) -> bool {
+	is_gt := is_global_this_type(c, source)
 	for m in members {
 		if ct.store_kind(&c.store, m) != .Object {
 			continue
@@ -5639,7 +5630,160 @@ _has_common_properties_with_any :: proc(c: ^Checker, sobj: ^ct.Object_Type_Data,
 			if _has_common_properties(&c.store, sobj, tobj) {
 				return true
 			}
+			if is_gt && _global_this_has_common_property(c, tobj) {
+				return true
+			}
 		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_global_this_has_common_property :: proc(c: ^Checker, tobj: ^ct.Object_Type_Data) -> bool {
+	tprops := ct.object_props(&c.store, tobj)
+	n := len(tprops)
+	if n == 0 {
+		return false
+	}
+	names_stack: [16]str.Atom = ---
+	names, names_heap := _stack_or_heap_alloc(str.Atom, names_stack[:], n, c.heap_alloc)
+	defer if names_heap {
+		delete(names, c.heap_alloc)
+	}
+	if len(names) != n {
+		return false
+	}
+	for tp, i in tprops {
+		names[i] = tp.name
+	}
+	for name in names {
+		if _, ok := lookup_global_this_property(c, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_generic_index_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> bool {
+	if t == ct.TYPE_NONE || depth >= 16 {
+		return false
+	}
+	h := ct.store_header(&c.store, t)
+	if h == nil {
+		return false
+	}
+	if h.kind == .Union {
+		if u := ct.store_union(&c.store, t); u != nil {
+			for m in u.types {
+				if _is_generic_index_type(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if h.kind == .Intersection {
+		if inter := ct.store_intersection(&c.store, t); inter != nil {
+			for m in inter.types {
+				if _is_generic_index_type(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if h.kind == .Substitution {
+		if sub := ct.store_substitution(&c.store, t); sub != nil {
+			return _is_generic_index_type(c, sub.base_type, depth + 1) ||
+				_is_generic_index_type(c, sub.constraint, depth + 1)
+		}
+		return false
+	}
+	return (h.flags & ct.TYPE_FLAGS_INSTANTIABLE) != {}
+}
+
+// Mirrors `tsgo` `isGenericObjectType` (`checker.go:25005-25045`).
+@(private = "file", require_results)
+_is_generic_object_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> bool {
+	if t == ct.TYPE_NONE || depth >= 16 {
+		return false
+	}
+	h := ct.store_header(&c.store, t)
+	if h == nil {
+		return false
+	}
+	if h.kind == .Union {
+		if u := ct.store_union(&c.store, t); u != nil {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				if _is_generic_object_type(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if h.kind == .Intersection {
+		if inter := ct.store_intersection(&c.store, t); inter != nil {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				if _is_generic_object_type(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if h.kind == .Substitution {
+		if sub := ct.store_substitution(&c.store, t); sub != nil {
+			base_t := sub.base_type
+			con_t := sub.constraint
+			return _is_generic_object_type(c, base_t, depth + 1) ||
+				_is_generic_object_type(c, con_t, depth + 1)
+		}
+		return false
+	}
+	INSTANTIABLE_NON_PRIM :: ct.Type_Flags{.Type_Parameter, .Substitution, .Indexed_Access, .Conditional}
+	if (h.flags & INSTANTIABLE_NON_PRIM) != {} {
+		return true
+	}
+	if h.kind == .Tuple {
+		if tup := ct.store_tuple(&c.store, t); tup != nil {
+			return .Variadic in tup.combined_flags
+		}
+		return false
+	}
+	if h.kind == .Mapped {
+		if md := ct.store_mapped(&c.store, t); md != nil {
+			data := md^
+			con := instantiate_type(c, data.constraint_type, data.mapper)
+			if _is_generic_index_type(c, con, depth + 1) {
+				return true
+			}
+			if data.name_type != ct.TYPE_NONE {
+				name_m: ct.Mapper_Id
+				if data.mapper != ct.MAPPER_ID_NONE {
+					name_m, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, con)
+					name_m, _ = ct.merge_mappers(&c.store, name_m, data.mapper)
+				} else {
+					name_m, _ = ct.make_simple_mapper(&c.store, data.type_param, con)
+				}
+				inst_name := instantiate_type(c, data.name_type, name_m)
+				if _is_generic_index_type(c, inst_name, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -6128,6 +6272,15 @@ _relate_class_overridden_props :: proc(
 		tp_shape := ct.object_props(&c.store, ct.store_object(&c.store, t_owner))[i]
 		sobj := ct.store_object(&c.store, s_owner)
 		sp_ptr, found := ct.object_find_prop(&c.store, sobj, tp_shape.name)
+		sp_shape: ct.Prop_Info
+		if found {
+			sp_shape = sp_ptr^
+		} else if is_global_this_type(c, s_owner) {
+			if gp, gok := lookup_global_this_property(c, tp_shape.name); gok {
+				sp_shape = gp
+				found = true
+			}
+		}
 		if !found {
 			if .Optional in tp_shape.flags {
 				continue
@@ -6137,7 +6290,6 @@ _relate_class_overridden_props :: proc(
 			}
 			return .False
 		}
-		sp_shape := sp_ptr^
 		if sp_shape.decl == tp_shape.decl && sp_shape.symbol == tp_shape.symbol {
 			continue
 		}
@@ -7622,18 +7774,153 @@ _relate_deferred_conditionals :: proc(
 	if s_data.is_distributive != t_data.is_distributive {
 		return .False
 	}
-	s_check := instantiate_type(c, s_data.check_type, s_data.mapper)
-	t_check := instantiate_type(c, t_data.check_type, t_data.mapper)
-	if _relate_types(c, s_check, t_check, .Identity, false) == .False {
-		return .False
-	}
-	s_ext := instantiate_type(c, s_data.extends_type, s_data.mapper)
+
+	// Mirrors `tsgo` `relater.go:3755-3776`:
+	// 1. Instantiate `extends` types; if `source` has `infer` params, infer them from `t_ext`
+	//    against `s_ext` and instantiate `s_ext` (and later `s_true`) with the inferred mapper.
 	t_ext := instantiate_type(c, t_data.extends_type, t_data.mapper)
+	s_ext: ct.Type_Id
+	infer_mapper := ct.MAPPER_ID_NONE
+	if len(s_data.infer_params) > 0 {
+		inf_stack: [8]ct.Type_Id = ---
+		inf_params, inf_heap := _stack_or_heap_copy(s_data.infer_params, inf_stack[:], c.heap_alloc)
+		defer if inf_heap {
+			delete(inf_params, c.heap_alloc)
+		}
+		if len(inf_params) != len(s_data.infer_params) {
+			return .False
+		}
+		pat_mapper := s_data.mapper
+		if pat_mapper != ct.MAPPER_ID_NONE {
+			id_inf_mapper, _ := ct.make_shadow_array_mapper(&c.store, inf_params, inf_params)
+			pat_mapper, _ = ct.merge_mappers(&c.store, id_inf_mapper, s_data.mapper)
+		}
+		s_ext = instantiate_type(c, s_data.extends_type, pat_mapper)
+
+		n_inf := len(inf_params)
+		infos_stack: [8]Inference_Info
+		infos: []Inference_Info
+		infos_heap := false
+		if n_inf <= len(infos_stack) {
+			infos = infos_stack[:n_inf]
+		} else {
+			ib, i_err := make([]Inference_Info, n_inf, c.heap_alloc)
+			if i_err != nil {
+				return .False
+			}
+			infos = ib
+			infos_heap = true
+		}
+		defer {
+			for &info in infos {
+				delete(info.candidates)
+				delete(info.contra_candidates)
+			}
+			if infos_heap {
+				delete(infos, c.heap_alloc)
+			}
+		}
+		for tp, i in inf_params {
+			tpd := ct.store_type_param(&c.store, tp)
+			is_const := tpd != nil && tpd.is_const
+			infos[i] = Inference_Info{
+				type_param     = tp,
+				priority       = INFERENCE_PRIORITY_MAX,
+				top_level      = true,
+				is_const_param = is_const,
+				prefer_literal = is_const,
+				implied_arity  = -1,
+			}
+		}
+		_infer_types_entry(c, infos, t_ext, s_ext, u16(Inference_Priority.Direct), false)
+
+		vals_stack: [8]ct.Type_Id = ---
+		inferred_vals, vals_heap := _stack_or_heap_alloc(ct.Type_Id, vals_stack[:], n_inf, c.heap_alloc)
+		defer if vals_heap {
+			delete(inferred_vals, c.heap_alloc)
+		}
+		if len(inferred_vals) != n_inf {
+			return .False
+		}
+		for &info, i in infos {
+			cov_t := ct.TYPE_NONE
+			if len(info.candidates) == 1 {
+				cov_t = info.candidates[0]
+			} else if len(info.candidates) > 1 {
+				cov_t, _ = ct.make_union(&c.store, info.candidates[:])
+			}
+			contra_t := ct.TYPE_NONE
+			if len(info.contra_candidates) == 1 {
+				contra_t = info.contra_candidates[0]
+			} else if len(info.contra_candidates) > 1 {
+				contra_t, _ = ct.make_intersection(&c.store, info.contra_candidates[:])
+			}
+			resolved := ct.TYPE_NONE
+			if cov_t == ct.TYPE_NONE {
+				resolved = contra_t
+			} else if contra_t == ct.TYPE_NONE {
+				resolved = cov_t
+			} else if (ct.store_flags(&c.store, cov_t) & ct.Type_Flags{.Never, .Any}) == {} {
+				matches_contra := false
+				for cc in info.contra_candidates {
+					if is_type_assignable_to(c, cov_t, cc) {
+						matches_contra = true
+						break
+					}
+				}
+				resolved = cov_t if matches_contra else contra_t
+			} else {
+				resolved = contra_t
+			}
+			if resolved == ct.TYPE_NONE {
+				resolved = ct.TYPE_UNKNOWN
+			} else if tpd := ct.store_type_param(&c.store, info.type_param); tpd != nil && tpd.constraint != ct.TYPE_NONE {
+				con := instantiate_type(c, tpd.constraint, pat_mapper)
+				if con != ct.TYPE_NONE && con != ct.TYPE_ANY && con != ct.TYPE_UNKNOWN &&
+					!is_type_assignable_to(c, resolved, con) {
+					return .False
+				}
+			}
+			inferred_vals[i] = resolved
+		}
+		if m, m_err := ct.make_array_mapper(&c.store, inf_params, inferred_vals); m_err == nil {
+			infer_mapper = m
+			s_ext = instantiate_type(c, s_ext, infer_mapper)
+		}
+	} else {
+		s_ext = instantiate_type(c, s_data.extends_type, s_data.mapper)
+	}
+
 	if _relate_types(c, s_ext, t_ext, .Identity, false) == .False {
 		return .False
 	}
 
+	// 2. Bidirectional checkType relation (rollback coinductive state if first direction fails).
+	s_check := instantiate_type(c, s_data.check_type, s_data.mapper)
+	t_check := instantiate_type(c, t_data.check_type, t_data.mapper)
+	if s_check != t_check {
+		saved_maybe := len(c.relater.maybe_keys)
+		saved_unreliable := c.relater.had_unreliable_cutoff
+		if _relate_types(c, s_check, t_check, kind, false) == .False {
+			if len(c.relater.maybe_keys) > saved_maybe {
+				resize(&c.relater.maybe_keys, saved_maybe)
+			}
+			c.relater.had_unreliable_cutoff = saved_unreliable
+			if _relate_types(c, t_check, s_check, kind, false) == .False {
+				if len(c.relater.maybe_keys) > saved_maybe {
+					resize(&c.relater.maybe_keys, saved_maybe)
+				}
+				c.relater.had_unreliable_cutoff = saved_unreliable
+				return .False
+			}
+		}
+	}
+
+	// 3. Relate instantiated true and false branches under `kind`.
 	s_true := get_conditional_true_type(c, source)
+	if infer_mapper != ct.MAPPER_ID_NONE {
+		s_true = instantiate_type(c, s_true, infer_mapper)
+	}
 	t_true := get_conditional_true_type(c, target)
 	rt := _relate_types(c, s_true, t_true, kind, false)
 	if rt == .False {

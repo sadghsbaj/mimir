@@ -3324,7 +3324,12 @@ _check_computed_member :: proc(
 	if effective_obj == ct.TYPE_ANY || effective_obj == ct.TYPE_ERROR {
 		return effective_obj
 	}
-	if idx_t == ct.TYPE_ANY || idx_t == ct.TYPE_ERROR {
+	// TS2476: A `const enum` member can only be accessed using a string literal (even when index is `any`).
+	if _is_const_enum_object_type(c, effective_obj) && !_is_string_literal_like_expr(e.expression) {
+		emit_diag(c, file_id, ast.expr_span(e.expression), diag.DIAG_T_INVALID_INDEX, "const_enum_non_literal_index", type_string(c, effective_obj), type_string(c, idx_t))
+		return ct.TYPE_ERROR
+	}
+	if idx_t == ct.TYPE_ERROR {
 		return ct.TYPE_ANY
 	}
 
@@ -3823,8 +3828,9 @@ _lookup_element_access_inner :: proc(
 		}
 	}
 
-	// 2. Tuple indexed by `number`.
-	if ct.store_kind(&c.store, obj_t) == .Tuple && (ct.store_flags(&c.store, idx_t) & ct.TYPE_FLAGS_NUMBER_LIKE) != {} {
+	// 2. Tuple indexed by `number` or `any`.
+	if ct.store_kind(&c.store, obj_t) == .Tuple &&
+		(idx_t == ct.TYPE_ANY || (ct.store_flags(&c.store, idx_t) & ct.TYPE_FLAGS_NUMBER_LIKE) != {}) {
 		el := _tuple_element_union(c, obj_t)
 		if c.opts.no_unchecked_indexed_access && c.opts.strict_null_checks {
 			el, _ = ct.make_union2(&c.store, el, ct.TYPE_UNDEFINED)
@@ -3832,9 +3838,9 @@ _lookup_element_access_inner :: proc(
 		return el, true
 	}
 
-	// 3. Array / ReadonlyArray indexed by `number`.
+	// 3. Array / ReadonlyArray indexed by `number` or `any`.
 	if arr_el, _, is_arr := get_array_element_type(c, obj_t); is_arr &&
-		(ct.store_flags(&c.store, idx_t) & ct.TYPE_FLAGS_NUMBER_LIKE) != {} {
+		(idx_t == ct.TYPE_ANY || (ct.store_flags(&c.store, idx_t) & ct.TYPE_FLAGS_NUMBER_LIKE) != {}) {
 		res := arr_el
 		if c.opts.no_unchecked_indexed_access && c.opts.strict_null_checks {
 			res, _ = ct.make_union2(&c.store, res, ct.TYPE_UNDEFINED)
@@ -3932,7 +3938,16 @@ _lookup_element_access_inner :: proc(
 			}
 			return ct.TYPE_ERROR, false
 		}
-		return get_indexed_access_type(c, obj_t, idx_t), true
+		ia_res := get_indexed_access_type(c, obj_t, idx_t)
+		if ct.store_kind(&c.store, ia_res) == .Indexed_Access {
+			if !_check_indexed_access_index_type(c, ia_res) {
+				if report_errors {
+					emit_diag(c, file_id, span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
+				}
+				return ct.TYPE_ERROR, false
+			}
+		}
+		return ia_res, true
 	}
 
 	// 6b. Fresh object literal indexed by `string` or `number` (`({ _: '/', '-': '+' })[m]`):
@@ -3989,6 +4004,103 @@ _lookup_element_access_inner :: proc(
 		emit_diag(c, file_id, span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
 	}
 	return ct.TYPE_ERROR, false
+}
+
+@(private = "file", require_results)
+_is_const_enum_object_type :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	h := ct.store_header(&c.store, t)
+	if h == nil || h.kind != .Object || h.symbol == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, h.symbol))
+	return sym != nil && (.Const_Enum in sym.flags)
+}
+
+@(private = "file", require_results)
+_is_string_literal_like_expr :: proc(e: ast.Expr) -> bool {
+	if e == nil {
+		return false
+	}
+	inner := ast.expr_without_parens(e)
+	#partial switch n in inner {
+	case ^ast.String_Literal:
+		return n != nil
+	case ^ast.Template_Literal:
+		return n != nil && len(n.expressions) == 0
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_applicable_number_index :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if is_type_assignable_to(c, t, ct.TYPE_NUMBER) {
+		return true
+	}
+	if ct.store_kind(&c.store, t) == .Template_Literal {
+		if tl := ct.store_template_literal(&c.store, t); tl != nil && len(tl.types) == 1 && len(tl.texts) == 2 &&
+			tl.texts[0] == "" && tl.texts[1] == "" && tl.types[0] == ct.TYPE_NUMBER {
+			return true
+		}
+	}
+	if lit := ct.store_literal(&c.store, t); lit != nil && lit.kind == .String {
+		return _is_numeric_prop_name(atom_str(c, lit.str_atom))
+	}
+	return false
+}
+
+// Mirrors `tsgo` `checkIndexedAccessIndexType` (`checker.go:8310-8345`):
+// validate that a deferred `obj_t[idx_t]` has `idx_t` assignable to `keyof obj_t`
+// (or applicable to an explicit numeric index signature).
+@(private = "file", require_results)
+_check_indexed_access_index_type :: proc(c: ^Checker, ia_type: ct.Type_Id) -> bool {
+	ia := ct.store_indexed_access(&c.store, ia_type)
+	if ia == nil {
+		return true
+	}
+	obj_t := ia.object_type
+	idx_t := ia.index_type
+
+	obj_keyof := ct.TYPE_NONE
+	if ct.store_kind(&c.store, obj_t) == .Mapped {
+		if md := ct.store_mapped(&c.store, obj_t); md != nil && md.name_type != ct.TYPE_NONE {
+			data := md^
+			con := instantiate_type(c, data.constraint_type, data.mapper)
+			if con != ct.TYPE_NONE {
+				key_m: ct.Mapper_Id
+				if data.mapper != ct.MAPPER_ID_NONE {
+					key_m, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, con)
+					key_m, _ = ct.merge_mappers(&c.store, key_m, data.mapper)
+				} else {
+					key_m, _ = ct.make_simple_mapper(&c.store, data.type_param, con)
+				}
+				obj_keyof = instantiate_type(c, data.name_type, key_m)
+			}
+		}
+	}
+	if obj_keyof == ct.TYPE_NONE {
+		obj_keyof = eval_keyof_type(c, obj_t)
+	}
+
+	_, has_explicit_num_idx := get_index_value_of_type(c, obj_t, ct.TYPE_NUMBER, allow_string_fallback = false)
+
+	if ct.store_kind(&c.store, idx_t) == .Union {
+		if u := ct.store_union(&c.store, idx_t); u != nil && len(u.types) > 0 {
+			m_stack: [16]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				if !is_type_assignable_to(c, m, obj_keyof) &&
+					!(has_explicit_num_idx && _is_applicable_number_index(c, m)) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return is_type_assignable_to(c, idx_t, obj_keyof) ||
+		(has_explicit_num_idx && _is_applicable_number_index(c, idx_t))
 }
 
 @(private = "file", require_results)

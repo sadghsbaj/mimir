@@ -2522,82 +2522,6 @@ _is_valid_async_return_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) 
 	return false
 }
 
-// Check whether a type `tgt_t` has at least one required concrete property that cannot be
-// satisfied by a bare index-signature-only object (`Omit<any, K>`).
-@(private = "file", require_results)
-_type_has_required_prop_missing_in :: proc(
-	c: ^Checker,
-	src_t, tgt_t: ct.Type_Id,
-	depth: int = 0,
-) -> bool {
-	if depth >= 4 || src_t == ct.TYPE_NONE || tgt_t == ct.TYPE_NONE {
-		return false
-	}
-	if depth == 0 {
-		sk := ct.store_kind(&c.store, src_t)
-		if sk != .Mapped && sk != .Intersection {
-			if sk != .Object {
-				return false
-			}
-			sh := ct.store_header(&c.store, src_t)
-			if sh == nil || (.Reference in sh.object_flags) || sh.symbol != binder.SYMBOL_ID_NONE {
-				return false
-			}
-			sobj := ct.store_object(&c.store, src_t)
-			if sobj == nil || len(ct.object_props(&c.store, sobj)) > 0 || len(ct.object_index_infos(&c.store, sobj)) == 0 {
-				return false
-			}
-		}
-	}
-	if ct.store_kind(&c.store, tgt_t) == .Intersection {
-		if inter := ct.store_intersection(&c.store, tgt_t); inter != nil {
-			m_stack: [8]ct.Type_Id = ---
-			m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
-			defer if m_heap {
-				delete(m_copy, c.heap_alloc)
-			}
-			for m in m_copy {
-				if _type_has_required_prop_missing_in(c, src_t, m, depth + 1) {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	if ct.store_kind(&c.store, tgt_t) == .Mapped {
-		if res := resolve_mapped_type(c, tgt_t); res != ct.TYPE_NONE && res != tgt_t {
-			return _type_has_required_prop_missing_in(c, src_t, res, depth + 1)
-		}
-		return false
-	}
-	if ct.store_kind(&c.store, tgt_t) != .Object {
-		return false
-	}
-	ensure_object_members_resolved(c, tgt_t)
-	tobj := ct.store_object(&c.store, tgt_t)
-	if tobj == nil {
-		return false
-	}
-	tprops := ct.object_props(&c.store, tobj)
-	if len(tprops) == 0 {
-		return false
-	}
-	p_stack: [32]ct.Prop_Info = ---
-	p_copy, p_heap := _stack_or_heap_copy(tprops, p_stack[:], c.heap_alloc)
-	defer if p_heap {
-		delete(p_copy, c.heap_alloc)
-	}
-	for tp in p_copy {
-		if .Optional in tp.flags {
-			continue
-		}
-		if _, has_p := get_property_of_type(c, src_t, tp.name); !has_p {
-			return true
-		}
-	}
-	return false
-}
-
 @(private = "file", require_results)
 _erase_sig_type_params_to_any :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig_Id {
 	sig := ct.store_signature(&c.store, sig_id)
@@ -2683,6 +2607,7 @@ _check_function_overloads_compat :: proc(c: ^Checker, file_id: binder.File_Id, f
 		if !_is_impl_compatible_with_overload(c, impl_sig, ov_sig, false, false, &erased_impl) {
 			err_span := ov.span if ref.file == file_id else fn.span
 			emit_diag(c, file_id, err_span, diag.DIAG_T_OVERLOAD_INCOMPATIBLE, "overload_incompatible")
+			break
 		}
 	}
 }
@@ -6006,7 +5931,7 @@ _overload_return_compatible :: proc(
 	if !allow_reverse_return {
 		return false
 	}
-	if !_type_has_required_prop_missing_in(c, t_ret, s_ret) && is_type_assignable_to(c, t_ret, s_ret) {
+	if is_type_assignable_to(c, t_ret, s_ret) {
 		return true
 	}
 	// Same-symbol generic references (e.g. `ZodTuple<any, null>` vs `ZodTuple<$ZodType[], $ZodType | null>`,
@@ -6184,7 +6109,9 @@ _check_class_method_overloads_compat :: proc(
 	prebuilt_sigs: []ct.Sig_Id
 	prebuilt_loaded := false
 
-	// Scan adjacently backwards over immediately preceding overload signatures (O(K), not O(M^2)).
+	// Scan adjacently backwards to find the start of immediately preceding overload signatures (O(K)),
+	// then check in declaration order and break on the first TS2394 (matching `tsgo` `checker.go:3702`).
+	first_ov := impl_idx
 	for j := impl_idx - 1; j >= 0; j -= 1 {
 		ov_el, is_md := cls.body.body[j].(^ast.Method_Definition)
 		if !is_md || ov_el == nil || ov_el.value == nil || ov_el.value.body != nil {
@@ -6199,7 +6126,14 @@ _check_class_method_overloads_compat :: proc(
 				break
 			}
 		}
+		first_ov = j
+	}
+	if first_ov == impl_idx {
+		return
+	}
 
+	for j in first_ov ..< impl_idx {
+		ov_el := cls.body.body[j].(^ast.Method_Definition)
 		if impl_sig == ct.SIG_ID_NONE {
 			impl_sig = _build_function_node_signature(c, file_id, impl_el.value, impl_is_ctor)
 			if _is_catchall_impl_sig(c, impl_sig) {
@@ -6229,6 +6163,7 @@ _check_class_method_overloads_compat :: proc(
 		}
 		if !_is_impl_compatible_with_overload(c, impl_sig, ov_sig, true, impl_is_ctor, &erased_impl) {
 			emit_diag(c, file_id, ov_el.span, diag.DIAG_T_OVERLOAD_INCOMPATIBLE, "overload_incompatible")
+			break
 		}
 	}
 }
