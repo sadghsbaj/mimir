@@ -153,7 +153,10 @@ void toAny;
 	qc_v := get_type_param_variances(c, _wf1_find_global_sym(c, "MiniQueryCreator"))
 	testing.expect_value(t, len(qc_v), 1)
 	testing.expect(t, .Unmeasurable not_in qc_v[0], "self-recursive QueryCreator<ShadowTable<DB, ...>> must NOT be .Unmeasurable")
-	testing.expect_value(t, qc_v[0], ct.Variance_Flags{.Covariant, .Contravariant, .Unreliable})
+	// Match `tsgo` (`relater.go:3854-3869`): non-marker self-recursive instantiations
+	// (`MiniQueryCreator<ShadowTable<DB, ...>>`) return `TernaryUnknown` during `getVariances`
+	// without setting `seen_contra`, so `MiniQueryCreator<DB>` is `{.Covariant, .Unreliable}`.
+	testing.expect_value(t, qc_v[0], ct.Variance_Flags{.Covariant, .Unreliable})
 
 	// Verify incompatible concrete instantiations STILL fail properly (zero unsoundness).
 	res_neg := _wf1_check(`

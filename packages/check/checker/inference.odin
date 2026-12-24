@@ -2010,6 +2010,35 @@ infer_call_type_arguments :: proc(
 		info.inferred_type = resolved
 	}
 
+	// Clamp any inferred type parameter (except `any`/`error`/`never`) that fails its
+	// instantiated constraint to the instantiated constraint unconditionally (matching `tsgo`
+	// `getInferredType` at `inference.go:1375-1399`), BEFORE caching in `infer_memo`.
+	// Subsequent argument checking in `_check_signature_call` verifies arguments against
+	// the clamped instantiated signature and cleanly rejects incompatible overloads.
+	{
+		clamp_mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
+		for tp, i in tparams {
+			inf_t := inferred[i]
+			if inf_t == ct.TYPE_ANY || inf_t == ct.TYPE_ERROR || inf_t == ct.TYPE_NEVER {
+				continue
+			}
+			con := get_type_param_constraint(c, tp)
+			if con == ct.TYPE_NONE {
+				continue
+			}
+			inst_con := instantiate_type(c, con, clamp_mapper)
+			if inst_con == ct.TYPE_ANY || inst_con == ct.TYPE_ERROR {
+				continue
+			}
+			reg_inf := ct.get_regular_type(&c.store, inf_t)
+			if !is_type_assignable_to(c, reg_inf, inst_con) {
+				inferred[i] = inst_con
+				infos[i].inferred_type = inst_con
+				clamp_mapper, _ = ct.make_array_mapper(&c.store, tparams, inferred)
+			}
+		}
+	}
+
 	// Store in O(1) `infer_memo` cache for non-context-sensitive calls, strictly excluding
 	// circular, depth-capped, or budget-aborted inference probes.
 	if can_memo &&
@@ -2019,11 +2048,6 @@ infer_call_type_arguments :: proc(
 		c.complexity_limit_emitted == call_complexity_before &&
 		!c.oom {
 		_infer_memo_put(c, &c.infer_memo, sig_id, contextual_return_type, arg_hash, pre_arg_types, inferred)
-	}
-
-	if strict_constraints && !_verify_inferred_constraints(c, tparams, inferred) {
-		delete(inferred, c.heap_alloc)
-		return nil, false
 	}
 
 	return inferred, true

@@ -541,7 +541,7 @@ _check_signature_call :: proc(
 			}
 		} else {
 			touched_args = true
-			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, !report, synth_first_arg_type, this_arg_type)
+			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, false, synth_first_arg_type, this_arg_type)
 			defer delete(inferred, c.heap_alloc)
 			if !inf_ok {
 				if !report {
@@ -549,28 +549,6 @@ _check_signature_call :: proc(
 				}
 			} else {
 				mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
-				if report {
-					clamped := false
-					for tp, ti in tparams {
-						if ti >= len(inferred) {
-							break
-						}
-						if inferred[ti] == ct.TYPE_ANY || inferred[ti] == ct.TYPE_ERROR || inferred[ti] == ct.TYPE_NEVER {
-							continue
-						}
-						if con := get_type_param_constraint(c, tp); con != ct.TYPE_NONE {
-							inst_con := instantiate_type(c, con, mapper)
-							reg_inf := ct.get_regular_type(&c.store, inferred[ti])
-							if inst_con != ct.TYPE_ANY && inst_con != ct.TYPE_ERROR && !is_type_assignable_to(c, reg_inf, inst_con) {
-								inferred[ti] = inst_con
-								clamped = true
-							}
-						}
-					}
-					if clamped {
-						mapper, _ = ct.make_array_mapper(&c.store, tparams, inferred)
-					}
-				}
 				sig_id = instantiate_signature(c, sig_id_in, mapper, true)
 				if inst_sig := ct.store_signature(&c.store, sig_id); inst_sig != nil {
 					sig = inst_sig^
@@ -621,8 +599,29 @@ _check_signature_call :: proc(
 		}
 	}
 
+	// Detect non-array rest parameter (union of tuples, generic type parameter, variadic tuple tail, etc.)
+	// matching `tsgo` (`relater.go:1891-1914`, `checker.go:9370-9415`).
+	non_arr_rest, non_arr_fixed := _get_non_array_rest_type(c, &sig)
+	use_non_arr_rest := false
+	fixed_arg_count := len(args)
+	if non_arr_rest != ct.TYPE_NONE && non_arr_fixed >= arg_offset {
+		cand_fixed := min(non_arr_fixed - arg_offset, len(args))
+		spread_in_fixed := false
+		for fi in 0 ..< cand_fixed {
+			if _, is_sp := args[fi].(^ast.Spread_Element); is_sp {
+				spread_in_fixed = true
+				break
+			}
+		}
+		if !spread_in_fixed {
+			use_non_arr_rest = true
+			fixed_arg_count = cand_fixed
+		}
+	}
+
 	// 3. When probing overload candidates (`!report`), check non-context-sensitive arguments FIRST
 	// so literal mismatches (e.g. `"click"` vs `"keydown"`) fail fast without probing callbacks!
+	rest_checked_in_prepass := false
 	if !report {
 		param_idx := 0
 		if has_synth_first {
@@ -637,7 +636,8 @@ _check_signature_call :: proc(
 			param_idx = 1
 		}
 		has_unbounded_spread := false
-		for arg in args {
+		pre_args := args[:fixed_arg_count] if use_non_arr_rest else args
+		for arg in pre_args {
 			if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 				if a != nil {
 					touched_args = true
@@ -676,7 +676,19 @@ _check_signature_call :: proc(
 				param_idx += 1
 			}
 		}
-		if has_spread && !has_unbounded_spread {
+		if use_non_arr_rest {
+			rest_args := args[fixed_arg_count:]
+			if !_rest_args_has_context_sensitive(rest_args) {
+				touched_args = true
+				spread_t, spread_ok := _get_spread_argument_type(
+					c, file_id, call_span, rest_args, non_arr_rest, &orig_sig, non_arr_fixed, false,
+				)
+				if !spread_ok || !_arg_matches_param(c, spread_t, non_arr_rest, rel_kind) {
+					return sig.return_type, false, true
+				}
+				rest_checked_in_prepass = true
+			}
+		} else if has_spread && !has_unbounded_spread {
 			if param_idx < eff_min || (!eff_unbounded && param_idx > eff_max) {
 				return sig.return_type, false, touched_args
 			}
@@ -708,7 +720,8 @@ _check_signature_call :: proc(
 		}
 		param_idx = 1
 	}
-	for arg in args {
+	full_args := args[:fixed_arg_count] if use_non_arr_rest else args
+	for arg in full_args {
 		if a, is_spread := arg.(^ast.Spread_Element); is_spread {
 			if a != nil {
 				st := check_expr(c, file_id, a.argument)
@@ -758,7 +771,31 @@ _check_signature_call :: proc(
 		}
 	}
 
-	if has_spread && !has_unbounded_spread {
+	if use_non_arr_rest {
+		if report || !rest_checked_in_prepass {
+			rest_args := args[fixed_arg_count:]
+			spread_t, spread_ok := _get_spread_argument_type(
+				c, file_id, call_span, rest_args, non_arr_rest, &orig_sig, non_arr_fixed, report,
+			)
+			if !spread_ok {
+				all_ok = false
+			} else if report {
+				err_span := call_span
+				if len(rest_args) == 1 {
+					err_span = ast.argument_span(rest_args[0])
+				} else if len(rest_args) > 1 {
+					first_sp := ast.argument_span(rest_args[0])
+					last_sp := ast.argument_span(rest_args[len(rest_args) - 1])
+					err_span = sp.Span{start = first_sp.start, end = last_sp.end}
+				}
+				if !check_type_assignable_to(c, spread_t, non_arr_rest, file_id, err_span, diag.DIAG_T_ARG_NOT_ASSIGNABLE) {
+					all_ok = false
+				}
+			} else if !_arg_matches_param(c, spread_t, non_arr_rest, rel_kind) {
+				all_ok = false
+			}
+		}
+	} else if has_spread && !has_unbounded_spread {
 		if param_idx < eff_min || (!eff_unbounded && param_idx > eff_max) {
 			all_ok = false
 			if report && !emitted_arity_err {
@@ -1018,6 +1055,433 @@ _find_object_literal_failing_prop_span :: proc(
 	return fallback
 }
 
+// Exact `tsgo` (`relater.go:1891-1914`): returns the effective non-array rest type
+// for `sig` (union of tuples, generic type parameter, variadic tuple tail, etc.), or
+// `TYPE_NONE` when `sig` has no rest param, has an `Array`/`ReadonlyArray`/`any`/`error`
+// rest param, or has a pure fixed/optional tuple rest param.
+// Also returns `fixed_param_count`: the number of fixed leading parameters before the
+// non-array rest slice (matching `tsgo` `getParameterCount(sig) - 1`).
+@(private = "file", require_results)
+_get_non_array_rest_type :: proc(c: ^Checker, sig: ^ct.Signature) -> (rest_t: ct.Type_Id, fixed_param_count: int) {
+	if !sig.has_rest || len(sig.params) == 0 {
+		return ct.TYPE_NONE, len(sig.params)
+	}
+	raw_rest := sig.params[len(sig.params) - 1].type_id
+	if raw_rest == ct.TYPE_NONE || raw_rest == ct.TYPE_ANY || raw_rest == ct.TYPE_ERROR {
+		return ct.TYPE_NONE, len(sig.params) - 1
+	}
+	if _, _, is_arr := get_array_element_type(c, raw_rest); is_arr {
+		return ct.TYPE_NONE, len(sig.params) - 1
+	}
+	if ct.store_kind(&c.store, raw_rest) == .Tuple {
+		tup := ct.store_tuple(&c.store, raw_rest)
+		if tup == nil || ((.Rest not_in tup.combined_flags) && (.Variadic not_in tup.combined_flags)) {
+			return ct.TYPE_NONE, len(sig.params) - 1
+		}
+		fixed_len := int(tup.fixed_length)
+		if fixed_len >= len(tup.elem_types) {
+			return ct.TYPE_NONE, len(sig.params) - 1
+		}
+		tail_elems := tup.elem_types[fixed_len:]
+		tail_flags := tup.elem_flags[fixed_len:]
+		// `[...X[]]` (single `.Rest` element) is equivalent to plain `X[]` (array rest).
+		if len(tail_elems) == 1 && (.Rest in tail_flags[0]) {
+			return ct.TYPE_NONE, len(sig.params) - 1 + fixed_len
+		}
+		te_stack: [16]ct.Type_Id = ---
+		tf_stack: [16]ct.Tuple_Elem_Flags = ---
+		te_snap, te_heap := _stack_or_heap_copy(tail_elems, te_stack[:], c.heap_alloc)
+		tf_snap, tf_heap := _stack_or_heap_copy(tail_flags, tf_stack[:], c.heap_alloc)
+		defer {
+			if te_heap {
+				delete(te_snap, c.heap_alloc)
+			}
+			if tf_heap {
+				delete(tf_snap, c.heap_alloc)
+			}
+		}
+		tail_t, err := ct.make_tuple_type(&c.store, te_snap, tf_snap, nil, false)
+		if err != nil {
+			return ct.TYPE_NONE, len(sig.params) - 1
+		}
+		return tail_t, len(sig.params) - 1 + fixed_len
+	}
+	return raw_rest, len(sig.params) - 1
+}
+
+@(private = "file", require_results)
+_is_array_like_for_spread :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> bool {
+	if t == ct.TYPE_NONE || depth >= 8 {
+		return false
+	}
+	if t == ct.TYPE_ANY || t == ct.TYPE_ERROR || t == ct.TYPE_NEVER {
+		return true
+	}
+	if (ct.store_flags(&c.store, t) & ct.TYPE_FLAGS_NULLABLE) != {} {
+		return false
+	}
+	k := ct.store_kind(&c.store, t)
+	if k == .Tuple {
+		return true
+	}
+	if _, _, is_arr := get_array_element_type(c, t); is_arr {
+		return true
+	}
+	if k == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		for m in members {
+			if m == ct.TYPE_NEVER {
+				continue
+			}
+			if !_is_array_like_for_spread(c, m, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	if k == .Type_Parameter {
+		if con := get_base_constraint_type(c, t); con != ct.TYPE_NONE && con != t {
+			return _is_array_like_for_spread(c, con, depth + 1)
+		}
+		return false
+	}
+	return is_type_assignable_to(c, t, make_array_type(c, ct.TYPE_ANY, true))
+}
+
+// Match `tsgo` (`checker.go:29688-29699`): `...x` copies spread elements into a fresh
+// mutable rest array at runtime, so strip `readonly` on arrays/tuples (mapping over unions).
+@(private = "file", require_results)
+_get_mutable_array_or_tuple_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if t == ct.TYPE_NONE || t == ct.TYPE_ANY || t == ct.TYPE_ERROR || t == ct.TYPE_NEVER || depth >= 8 {
+		return t
+	}
+	k := ct.store_kind(&c.store, t)
+	if k == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return t
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		changed := false
+		for m, i in members {
+			nm := _get_mutable_array_or_tuple_type(c, m, depth + 1)
+			if nm != m {
+				members[i] = nm
+				changed = true
+			}
+		}
+		if !changed {
+			return t
+		}
+		res, err := ct.make_union(&c.store, members)
+		return res if err == nil else t
+	}
+	if elem, is_ro, is_arr := get_array_element_type(c, t); is_arr {
+		if !is_ro {
+			return t
+		}
+		return make_array_type(c, elem, false)
+	}
+	if k == .Tuple {
+		tup := ct.store_tuple(&c.store, t)
+		if tup == nil || !tup.is_readonly {
+			return t
+		}
+		te_stack: [16]ct.Type_Id = ---
+		tf_stack: [16]ct.Tuple_Elem_Flags = ---
+		tn_stack: [16]str.Atom = ---
+		te_snap, te_heap := _stack_or_heap_copy(tup.elem_types, te_stack[:], c.heap_alloc)
+		tf_snap, tf_heap := _stack_or_heap_copy(tup.elem_flags, tf_stack[:], c.heap_alloc)
+		tn_snap, tn_heap := _stack_or_heap_copy(tup.elem_names, tn_stack[:], c.heap_alloc)
+		defer {
+			if te_heap {
+				delete(te_snap, c.heap_alloc)
+			}
+			if tf_heap {
+				delete(tf_snap, c.heap_alloc)
+			}
+			if tn_heap {
+				delete(tn_snap, c.heap_alloc)
+			}
+		}
+		res, err := ct.make_tuple_type(&c.store, te_snap, tf_snap, tn_snap if len(tn_snap) > 0 else nil, false)
+		return res if err == nil else t
+	}
+	base := get_base_constraint_type(c, t)
+	if base == ct.TYPE_NONE {
+		base = t
+	}
+	if _, is_ro, is_arr := get_array_element_type(c, base); is_arr && !is_ro {
+		return t
+	}
+	if ct.store_kind(&c.store, base) == .Tuple {
+		if bt := ct.store_tuple(&c.store, base); bt != nil && !bt.is_readonly {
+			return t
+		}
+	}
+	elems := [1]ct.Type_Id{t}
+	flags := [1]ct.Tuple_Elem_Flags{{.Variadic}}
+	res, err := ct.make_tuple_type(&c.store, elems[:], flags[:], nil, false)
+	return res if err == nil else t
+}
+
+@(private = "file", require_results)
+_get_contextual_rest_elem_type :: proc(
+	c: ^Checker,
+	rest_t: ct.Type_Id,
+	elem_idx: int,
+	rest_len: int,
+	first_spread_idx: int,
+	last_spread_idx: int,
+	depth: int = 0,
+) -> ct.Type_Id {
+	if rest_t == ct.TYPE_NONE || rest_t == ct.TYPE_ANY || rest_t == ct.TYPE_ERROR || depth >= 4 {
+		return ct.TYPE_NONE
+	}
+	k := ct.store_kind(&c.store, rest_t)
+	if k == .Union {
+		u := ct.store_union(&c.store, rest_t)
+		if u == nil || len(u.types) == 0 {
+			return ct.TYPE_NONE
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		p_stack: [16]ct.Type_Id = ---
+		parts, p_heap := _stack_or_heap_alloc(ct.Type_Id, p_stack[:], len(members), c.heap_alloc)
+		defer if p_heap {
+			delete(parts, c.heap_alloc)
+		}
+		pn := 0
+		for m in members {
+			sub := _get_contextual_rest_elem_type(c, m, elem_idx, rest_len, first_spread_idx, last_spread_idx, depth + 1)
+			if sub != ct.TYPE_NONE && sub != ct.TYPE_NEVER && sub != ct.TYPE_ERROR && pn < len(parts) {
+				parts[pn] = sub
+				pn += 1
+			}
+		}
+		if pn == 0 {
+			return ct.TYPE_NONE
+		}
+		if pn == 1 {
+			return parts[0]
+		}
+		res, _ := ct.make_union(&c.store, parts[:pn])
+		return res
+	}
+	if k == .Tuple {
+		tup := ct.store_tuple(&c.store, rest_t)
+		if tup == nil || len(tup.elem_types) == 0 {
+			return ct.TYPE_NONE
+		}
+		fixed_len := int(tup.fixed_length)
+		if (first_spread_idx < 0 || elem_idx < first_spread_idx) && elem_idx < fixed_len {
+			return tup.elem_types[elem_idx]
+		}
+		if rest_len >= 0 && (last_spread_idx < 0 || elem_idx > last_spread_idx) &&
+			((.Rest in tup.combined_flags) || (.Variadic in tup.combined_flags)) {
+			fixed_end_len := 0
+			for i := len(tup.elem_flags) - 1; i >= 0; i -= 1 {
+				ef := tup.elem_flags[i]
+				if (.Rest in ef) || (.Variadic in ef) {
+					break
+				}
+				fixed_end_len += 1
+			}
+			offset := rest_len - elem_idx
+			if offset > 0 && offset <= fixed_end_len {
+				return tup.elem_types[len(tup.elem_types) - offset]
+			}
+		}
+		if el, _, ok := _tuple_elem_type_at_variadic(c, rest_t, elem_idx); ok {
+			return el
+		}
+		return ct.TYPE_NONE
+	}
+	if elem, _, is_arr := get_array_element_type(c, rest_t); is_arr {
+		return elem
+	}
+	num_lit, n_err := ct.make_number_literal(&c.store, f64(elem_idx))
+	if n_err != nil {
+		return ct.TYPE_NONE
+	}
+	save_diags := c.diags
+	c.diags = nil
+	ia := get_indexed_access_type(c, rest_t, num_lit)
+	c.diags = save_diags
+	if ia == ct.TYPE_ERROR || ia == ct.TYPE_NEVER {
+		return ct.TYPE_NONE
+	}
+	return ia
+}
+
+@(private = "file", require_results)
+_rest_args_has_context_sensitive :: proc "contextless" (rest_args: []ast.Argument) -> bool {
+	for arg in rest_args {
+		if sp_el, is_sp := arg.(^ast.Spread_Element); is_sp {
+			if sp_el != nil && _is_context_sensitive_expr(sp_el.argument) {
+				return true
+			}
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
+			if _is_context_sensitive_expr(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Match `tsgo` (`checker.go:29623-29686`): assemble the spread argument tuple/array type
+// for the trailing arguments corresponding to a non-array rest parameter `rest_t`.
+@(private = "file", require_results)
+_get_spread_argument_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	call_span: sp.Span,
+	rest_args: []ast.Argument,
+	rest_t: ct.Type_Id,
+	orig_sig: ^ct.Signature,
+	fixed_param_count: int,
+	report: bool,
+) -> (spread_t: ct.Type_Id, ok: bool) {
+	if len(rest_args) == 0 {
+		empty, _ := ct.make_tuple_type(&c.store, nil, nil, nil, false)
+		return empty, true
+	}
+
+	in_const := _sig_arg_is_const_context(c, orig_sig, fixed_param_count)
+
+	// Single trailing `...x`: check `x` directly with contextual type `rest_t`.
+	if len(rest_args) == 1 {
+		if sp_el, is_sp := rest_args[0].(^ast.Spread_Element); is_sp {
+			if sp_el == nil {
+				empty, _ := ct.make_tuple_type(&c.store, nil, nil, nil, false)
+				return empty, true
+			}
+			save_const := c.in_const_context
+			if in_const && _is_valid_const_assertion_arg(sp_el.argument) {
+				c.in_const_context = true
+			}
+			st := check_expr(c, file_id, sp_el.argument, rest_t)
+			c.in_const_context = save_const
+			if _is_array_like_for_spread(c, st) {
+				return _get_mutable_array_or_tuple_type(c, st), true
+			}
+			iter_el := ct.TYPE_NONE
+			is_iter := false
+			if it_el, ok_it := get_iterable_element_type(c, st); ok_it {
+				iter_el = it_el
+				is_iter = true
+			} else if sym_el, ok_sym := _get_symbol_iterator_element_type(c, st, false); ok_sym {
+				iter_el = sym_el
+				is_iter = true
+			}
+			if !is_iter {
+				if report {
+					emit_diag(c, file_id, sp_el.span, diag.DIAG_T_NOT_ITERABLE, "spread_not_iterable", "Iterable", type_string(c, st))
+				}
+				return ct.TYPE_ERROR, false
+			}
+			return make_array_type(c, iter_el, in_const), true
+		}
+	}
+
+	first_spread_idx := -1
+	last_spread_idx := -1
+	for arg, ri in rest_args {
+		if _, is_sp := arg.(^ast.Spread_Element); is_sp {
+			if first_spread_idx < 0 {
+				first_spread_idx = ri
+			}
+			last_spread_idx = ri
+		}
+	}
+
+	el_stack: [16]ct.Type_Id = ---
+	fl_stack: [16]ct.Tuple_Elem_Flags = ---
+	elems, el_heap := _stack_or_heap_alloc(ct.Type_Id, el_stack[:], len(rest_args), c.heap_alloc)
+	flags, fl_heap := _stack_or_heap_alloc(ct.Tuple_Elem_Flags, fl_stack[:], len(rest_args), c.heap_alloc)
+	defer {
+		if el_heap {
+			delete(elems, c.heap_alloc)
+		}
+		if fl_heap {
+			delete(flags, c.heap_alloc)
+		}
+	}
+	out_n := 0
+	all_ok := true
+	for arg, ri in rest_args {
+		if sp_el, is_sp := arg.(^ast.Spread_Element); is_sp {
+			if sp_el == nil {
+				continue
+			}
+			st := check_expr(c, file_id, sp_el.argument)
+			if _is_array_like_for_spread(c, st) {
+				elems[out_n] = _get_mutable_array_or_tuple_type(c, st)
+				flags[out_n] = {.Variadic}
+				out_n += 1
+			} else {
+				iter_el := ct.TYPE_NONE
+				is_iter := false
+				if it_el, ok_it := get_iterable_element_type(c, st); ok_it {
+					iter_el = it_el
+					is_iter = true
+				} else if sym_el, ok_sym := _get_symbol_iterator_element_type(c, st, false); ok_sym {
+					iter_el = sym_el
+					is_iter = true
+				}
+				if !is_iter {
+					all_ok = false
+					if report {
+						emit_diag(c, file_id, sp_el.span, diag.DIAG_T_NOT_ITERABLE, "spread_not_iterable", "Iterable", type_string(c, st))
+					} else {
+						return ct.TYPE_ERROR, false
+					}
+					elems[out_n] = ct.TYPE_ANY
+					flags[out_n] = {.Rest}
+					out_n += 1
+				} else {
+					elems[out_n] = iter_el
+					flags[out_n] = {.Rest}
+					out_n += 1
+				}
+			}
+		} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
+			ctx_el := _get_contextual_rest_elem_type(c, rest_t, ri, len(rest_args), first_spread_idx, last_spread_idx)
+			save_const := c.in_const_context
+			if in_const && _is_valid_const_assertion_arg(a) {
+				c.in_const_context = true
+			}
+			at := check_expr(c, file_id, a, ctx_el)
+			c.in_const_context = save_const
+			elems[out_n] = at
+			flags[out_n] = {.Required}
+			out_n += 1
+		}
+	}
+
+	if !all_ok {
+		return ct.TYPE_ERROR, false
+	}
+	tup := eval_tuple_type(c, elems[:out_n], flags[:out_n], nil, false, call_span)
+	return tup, true
+}
+
 @(private = "file", require_results)
 _check_spread_arg :: proc(
 	c: ^Checker,
@@ -1034,6 +1498,59 @@ _check_spread_arg :: proc(
 	emitted_arity_err: ^bool,
 ) -> (ok: bool, is_unbounded: bool) {
 	ok = true
+	if ct.store_kind(&c.store, spread_type) == .Union {
+		u := ct.store_union(&c.store, spread_type)
+		// Match `tsgo` (`checker.go:9237, 30210`): a union-of-tuples spread is NOT expanded
+		// into positional args ahead of unsatisfied required parameters (`TS2556`, e.g.
+		// `callWithSpread5.ts`). Once `param_idx^ >= eff_min` (e.g. all-optional params or
+		// rest position), validate each union constituent independently.
+		if u != nil && len(u.types) > 0 && param_idx^ >= eff_min {
+			has_tuple_member := false
+			for m in u.types {
+				if ct.store_kind(&c.store, m) == .Tuple {
+					has_tuple_member = true
+					break
+				}
+			}
+			if has_tuple_member {
+				m_stack: [16]ct.Type_Id = ---
+				members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+				defer if m_heap {
+					delete(members, c.heap_alloc)
+				}
+				start_idx := param_idx^
+				min_end_idx := max(int)
+				saw_member := false
+				for m in members {
+					if m == ct.TYPE_NEVER || m == spread_type {
+						continue
+					}
+					saw_member = true
+					m_idx := start_idx
+					m_ok, m_unb := _check_spread_arg(
+						c, file_id, call_span, spread_span, m, sig, eff_min, eff_unbounded, &m_idx, rel_kind, report, emitted_arity_err,
+					)
+					if m_unb {
+						is_unbounded = true
+					}
+					if m_idx < min_end_idx {
+						min_end_idx = m_idx
+					}
+					if !m_ok {
+						ok = false
+						if !report {
+							return false, is_unbounded
+						}
+						break
+					}
+				}
+				if saw_member && min_end_idx != max(int) {
+					param_idx^ = min_end_idx
+				}
+				return ok, is_unbounded
+			}
+		}
+	}
 	if ct.store_kind(&c.store, spread_type) == .Tuple {
 		tup := ct.store_tuple(&c.store, spread_type)
 		if tup == nil {

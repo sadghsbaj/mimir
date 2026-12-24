@@ -645,7 +645,7 @@ _check_explicit_variance_annotations :: proc(
 		}
 
 		c.variance_cache.active_reliability = 0
-		acc := _measure_structural_variance_of_param(c, sym_id, obj_id, tp, i)
+		acc := _measure_structural_variance_of_param(c, sym_id, obj_id, tp, i, strict_self_rec = true)
 		if acc.unmeasurable || acc.unreliable {
 			continue
 		}
@@ -869,6 +869,7 @@ _Struct_Var_Ctx :: struct {
 	root_this_tp:      ct.Type_Id,
 	target_tp:         ct.Type_Id,
 	param_idx:         int,
+	strict_self_rec:   bool,
 	visited:           _Var_Visited_Set,
 	acc:               _Struct_Var_Acc,
 	active_cond_decls: [8]binder.Node_Ref,
@@ -882,6 +883,7 @@ _measure_structural_variance_of_param :: proc(
 	root_obj_id: ct.Type_Id,
 	target_tp: ct.Type_Id,
 	param_idx: int,
+	strict_self_rec: bool = false,
 ) -> _Struct_Var_Acc {
 	obj := ct.store_object(&c.store, root_obj_id)
 	if obj == nil {
@@ -895,6 +897,7 @@ _measure_structural_variance_of_param :: proc(
 	ctx.root_this_tp = obj.this_type
 	ctx.target_tp = target_tp
 	ctx.param_idx = param_idx
+	ctx.strict_self_rec = strict_self_rec
 	ctx.acc.hit_cycle_min_depth = max(int)
 	_var_visited_init(&ctx.visited, c.heap_alloc)
 	defer _var_visited_destroy(&ctx.visited)
@@ -1180,6 +1183,19 @@ _walk_type_for_variance :: proc(
 			// Subcase A1: Direct self-recursion (`Tree<T> { children: Tree<T>[] }`,
 			// `SelectQueryBuilder<DB, TB, O & Extra>`).
 			if target_sym != binder.SYMBOL_ID_NONE && target_sym == ctx.root_sym {
+				if !ctx.strict_self_rec {
+					// Match `tsgo` (`relater.go:3854-3869`): during `getVariances`, non-marker
+					// recursive references to `Self<...>` return `TernaryUnknown` without setting
+					// `seen_contra`. Only exact same-slot `arg == ctx.target_tp && j == ctx.param_idx`
+					// matches `c.markerTypes` (`Self<..., MarkerSub, ...>`), flipping variance when
+					// in contravariant/invariant polarity.
+					if ctx.param_idx < len(targs) && targs[ctx.param_idx] == ctx.target_tp {
+						if pol == .Contravariant || pol == .Invariant {
+							ctx.acc.has_contra_self_rec = true
+						}
+					}
+					return
+				}
 				for arg, j in targs {
 					mentions_tp := arg == ctx.target_tp ||
 						(could_contain_type_variables(c, arg) && _type_mentions_target_tp(c, arg, ctx.target_tp, ct.MAPPER_ID_NONE, 0))
@@ -1229,6 +1245,7 @@ _walk_type_for_variance :: proc(
 					sub_ctx.root_this_tp = ctx.root_this_tp
 					sub_ctx.target_tp = ctx.target_tp
 					sub_ctx.param_idx = ctx.param_idx
+					sub_ctx.strict_self_rec = ctx.strict_self_rec
 					sub_ctx.acc.hit_cycle_min_depth = max(int)
 					_var_visited_init(&sub_ctx.visited, c.heap_alloc)
 					_walk_type_for_variance(&sub_ctx, arg, .Covariant, depth + 1)
@@ -1240,7 +1257,11 @@ _walk_type_for_variance :: proc(
 						}
 						return
 					}
-					if sub_ctx.acc.seen_contra || sub_ctx.acc.unreliable {
+					if sub_ctx.acc.seen_contra {
+						ctx.acc.seen_cov = true
+						ctx.acc.seen_contra = true
+					}
+					if sub_ctx.acc.unreliable {
 						ctx.acc.seen_cov = true
 						ctx.acc.seen_contra = true
 						ctx.acc.unreliable = true
@@ -1530,6 +1551,29 @@ _walk_type_for_variance :: proc(
 				//     `.Unreliable` (matching `tsgo` alias variance without marker probing).
 				if !cd.is_distributive && _is_never_guard_conditional(c, inst_check, inst_ext) {
 					if _walk_never_guard_conditional(ctx, tid, pol, depth) {
+						return
+					}
+				}
+
+				// (f) General `tsgo` conditional check rule (`relater.go:3763-3776`): when `Ext` does not
+				//     mention `target_tp` and there are no `infer` params, `Check(S) <: Check(T) ||
+				//     Check(T) <: Check(S)` holds whenever `Check` is monotone (not invariant) in
+				//     `target_tp`; record `.Bivariant` for `Check` and walk both branches at `pol`.
+				//     When both branches are identical (`true_t == false_t`), the conditional is
+				//     independent of `Check` (matching `tsgo`'s `markerOtherType` check).
+				if check_mentions && _is_type_monotone_in_tp(c, ctx, inst_check, depth + 1) {
+					true_t := _resolve_cond_branch_silent(c, tid, true)
+					false_t := _resolve_cond_branch_silent(c, tid, false)
+					if true_t != ct.TYPE_NONE && false_t != ct.TYPE_NONE {
+						if true_t == false_t {
+							_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+						} else {
+							_var_record(&ctx.acc, .Bivariant)
+							_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+							if !ctx.acc.unmeasurable {
+								_walk_type_for_variance(ctx, false_t, pol, depth + 1)
+							}
+						}
 						return
 					}
 				}
@@ -1958,11 +2002,52 @@ _is_type_covariant_in_tp :: proc(
 	sub_ctx.root_this_tp = ctx.root_this_tp
 	sub_ctx.target_tp = ctx.target_tp
 	sub_ctx.param_idx = ctx.param_idx
+	sub_ctx.strict_self_rec = ctx.strict_self_rec
+	sub_ctx.active_cond_decls = ctx.active_cond_decls
+	sub_ctx.active_cond_len = ctx.active_cond_len
 	sub_ctx.acc.hit_cycle_min_depth = max(int)
 	_var_visited_init(&sub_ctx.visited, c.heap_alloc)
 	_walk_type_for_variance(&sub_ctx, tid, .Covariant, depth)
 	_var_visited_destroy(&sub_ctx.visited)
 	return !sub_ctx.acc.seen_contra && !sub_ctx.acc.unmeasurable
+}
+
+// Verify `tid` is monotone (not invariant and not unmeasurable) in `ctx.target_tp`,
+// matching `tsgo`'s bivariant conditional check rule (`relater.go:3763-3776`).
+@(private = "file", require_results)
+_is_type_monotone_in_tp :: proc(
+	c: ^Checker,
+	ctx: ^_Struct_Var_Ctx,
+	tid: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if tid == ctx.target_tp {
+		return true
+	}
+	sub_ctx: _Struct_Var_Ctx
+	sub_ctx.c = c
+	sub_ctx.root_sym = ctx.root_sym
+	sub_ctx.root_obj = ctx.root_obj
+	sub_ctx.root_this_tp = ctx.root_this_tp
+	sub_ctx.target_tp = ctx.target_tp
+	sub_ctx.param_idx = ctx.param_idx
+	sub_ctx.strict_self_rec = ctx.strict_self_rec
+	sub_ctx.active_cond_decls = ctx.active_cond_decls
+	sub_ctx.active_cond_len = ctx.active_cond_len
+	sub_ctx.acc.hit_cycle_min_depth = max(int)
+	_var_visited_init(&sub_ctx.visited, c.heap_alloc)
+	_walk_type_for_variance(&sub_ctx, tid, .Covariant, depth)
+	_var_visited_destroy(&sub_ctx.visited)
+	if sub_ctx.acc.unmeasurable {
+		return false
+	}
+	seen_cov := sub_ctx.acc.seen_cov
+	seen_contra := sub_ctx.acc.seen_contra
+	if sub_ctx.acc.has_contra_self_rec && (seen_cov || seen_contra) {
+		seen_cov = true
+		seen_contra = true
+	}
+	return !(seen_cov && seen_contra)
 }
 
 @(private = "file", require_results)

@@ -3103,11 +3103,11 @@ _extract_contextual_array_elem :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int 
 	if ctx == ct.TYPE_NONE || depth >= 4 {
 		return ct.TYPE_NONE
 	}
+	if (ct.store_flags(&c.store, ctx) & ct.TYPE_FLAGS_STRING_LIKE) != {} {
+		return ct.TYPE_NONE
+	}
 	if elem, _, ok := get_array_element_type(c, ctx); ok {
 		return elem
-	}
-	if idx_v, ok := get_index_value_of_type(c, ctx, ct.TYPE_NUMBER); ok {
-		return idx_v
 	}
 	k := ct.store_kind(&c.store, ctx)
 	if k == .Type_Parameter {
@@ -3117,16 +3117,70 @@ _extract_contextual_array_elem :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int 
 		return ct.TYPE_NONE
 	}
 	if k == .Union {
-		if u := ct.store_union(&c.store, ctx); u != nil {
-			for m in u.types {
-				if elem, _, ok := get_array_element_type(c, m); ok {
-					return elem
+		u := ct.store_union(&c.store, ctx)
+		if u == nil || len(u.types) == 0 {
+			return ct.TYPE_NONE
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		arr_stack: [8]ct.Type_Id = ---
+		arr_elems, arr_heap := _stack_or_heap_alloc(ct.Type_Id, arr_stack[:], len(members), c.heap_alloc)
+		defer if arr_heap {
+			delete(arr_elems, c.heap_alloc)
+		}
+		idx_stack: [8]ct.Type_Id = ---
+		idx_elems, idx_heap := _stack_or_heap_alloc(ct.Type_Id, idx_stack[:], len(members), c.heap_alloc)
+		defer if idx_heap {
+			delete(idx_elems, c.heap_alloc)
+		}
+		arr_n := 0
+		idx_n := 0
+		for m in members {
+			if (ct.store_flags(&c.store, m) & ct.TYPE_FLAGS_STRING_LIKE) != {} {
+				continue
+			}
+			if elem, _, is_arr := get_array_element_type(c, m); is_arr {
+				if arr_n < len(arr_elems) {
+					arr_elems[arr_n] = elem
+					arr_n += 1
 				}
-				if idx_v, ok := get_index_value_of_type(c, m, ct.TYPE_NUMBER); ok {
-					return idx_v
+			} else if ct.store_kind(&c.store, m) == .Type_Parameter {
+				if con := get_type_param_constraint(c, m); con != ct.TYPE_NONE {
+					if sub := _extract_contextual_array_elem(c, con, depth + 1); sub != ct.TYPE_NONE {
+						if arr_n < len(arr_elems) {
+							arr_elems[arr_n] = sub
+							arr_n += 1
+						}
+					}
+				}
+			} else if idx_v, has_idx := get_index_value_of_type(c, m, ct.TYPE_NUMBER); has_idx {
+				if idx_n < len(idx_elems) {
+					idx_elems[idx_n] = idx_v
+					idx_n += 1
 				}
 			}
 		}
+		if arr_n > 0 {
+			if arr_n == 1 {
+				return arr_elems[0]
+			}
+			res, _ := ct.make_union(&c.store, arr_elems[:arr_n])
+			return res
+		}
+		if idx_n > 0 {
+			if idx_n == 1 {
+				return idx_elems[0]
+			}
+			res, _ := ct.make_union(&c.store, idx_elems[:idx_n])
+			return res
+		}
+		return ct.TYPE_NONE
+	}
+	if idx_v, ok := get_index_value_of_type(c, ctx, ct.TYPE_NUMBER); ok {
+		return idx_v
 	}
 	return ct.TYPE_NONE
 }
