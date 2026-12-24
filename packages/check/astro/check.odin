@@ -164,7 +164,7 @@ astro_remap_diag :: proc "contextless" (
 	if afd == nil {
 		return d, true
 	}
-	return _remap_single_astro_diag(afd, d)
+	return _remap_single_astro_diag(afd, d, prog.options.check_js)
 }
 
 // Load a `tsconfig.json` project (discovering `.ts`/`.tsx`/`.mts`/`.cts` AND `.astro` files),
@@ -571,20 +571,55 @@ _is_suppressed_astro_ts_diag :: proc "contextless" (d: diag.Diagnostic) -> bool 
 }
 
 @(private = "file", require_results)
+_is_parse_diag_code :: proc "contextless" (code: diag.Diag_Code) -> bool {
+	return u16(code) >= 1000 && u16(code) < 2000
+}
+
+// Return true iff `span` lies within the body of an explicit `<script is:inline>` block.
+// Matching `@astrojs/astro2tsx`, `<script is:inline>` bodies are plain inline JS and are not
+// strict-TS-checked unless `checkJs: true` (while `define:vars` on the opening tag IS always checked).
+@(private = "file", require_results)
+_span_in_explicit_inline_script_body :: proc "contextless" (doc: ^astro.Document, span: sp.Span) -> bool {
+	if doc == nil || !sp.is_valid(span) {
+		return false
+	}
+	for sb in doc.scripts {
+		if sb == nil || !sb.is_inline_explicit || !sp.is_valid(sb.body_span) || sp.is_empty(sb.body_span) {
+			continue
+		}
+		if span.start >= sb.body_span.start && span.end <= sb.body_span.end {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _remap_single_astro_diag :: proc "contextless" (
 	afd: ^Astro_File_Data,
 	d: diag.Diagnostic,
+	check_js: bool = false,
 ) -> (
 	remapped: diag.Diagnostic,
 	keep: bool,
 ) {
-	// Native Astro parse/semantic/CSS diagnostics (H5600..H5899) and embedded JS/TS/CSS
-	// parse diagnostics emitted during `astro.parse` (`.Host_Span_Adjusted`) already use `.astro` offsets.
-	if astro.is_astro_diag_code(d.code) || .Host_Span_Adjusted in d.flags {
+	// Native Astro parse/semantic/CSS diagnostics (H5600..H5899) already use `.astro` offsets.
+	if astro.is_astro_diag_code(d.code) {
 		return d, true
 	}
 
-	// Program-level module resolution / lib diagnostics are never dropped even if span is empty.
+	// Embedded JS/TS/CSS diagnostics emitted during `astro.parse` or lowering (`.Host_Span_Adjusted`)
+	// already use `.astro` offsets; suppress TS type/check errors inside `<script is:inline>` bodies
+	// when `!check_js` (preserving JS syntax errors).
+	if .Host_Span_Adjusted in d.flags {
+		if !check_js && !_is_parse_diag_code(d.code) && _span_in_explicit_inline_script_body(afd.doc, d.span) {
+			return {}, false
+		}
+		return d, true
+	}
+
+	// Program-level module resolution / lib diagnostics are never dropped even if span is empty
+	// (except imports inside unchecked `<script is:inline>` bodies when `!check_js`).
 	is_program_diag := d.code == diag.DIAG_T_CANNOT_FIND_MODULE ||
 		d.code == diag.DIAG_T_CANNOT_FIND_TYPE_DEF ||
 		d.code == diag.DIAG_T_CANNOT_FIND_LIB
@@ -593,6 +628,9 @@ _remap_single_astro_diag :: proc "contextless" (
 	if is_program_diag {
 		if sp.is_valid(d.span) && !sp.is_empty(d.span) {
 			if orig, mapped := span_map_to_original(&afd.span_map, d.span); mapped {
+				if !check_js && _span_in_explicit_inline_script_body(afd.doc, orig) {
+					return {}, false
+				}
 				remapped.span = orig
 			}
 		}
@@ -607,6 +645,9 @@ _remap_single_astro_diag :: proc "contextless" (
 	}
 	orig, mapped := span_map_to_original(&afd.span_map, d.span)
 	if !mapped {
+		return {}, false
+	}
+	if !check_js && !_is_parse_diag_code(d.code) && _span_in_explicit_inline_script_body(afd.doc, orig) {
 		return {}, false
 	}
 	remapped.span = orig
@@ -647,7 +688,7 @@ _remap_and_filter_diags :: proc(
 			continue
 		}
 
-		remapped, keep := _remap_single_astro_diag(afd, d)
+		remapped, keep := _remap_single_astro_diag(afd, d, prog.options.check_js)
 		if !keep {
 			continue
 		}

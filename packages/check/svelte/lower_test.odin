@@ -517,7 +517,7 @@ let setVal = (v: number) => { void v; };
 	testing.expect(t, strings.contains(low.ts_text, "...spread"), "spread attr lowered")
 	testing.expect(t, strings.contains(low.ts_text, "val: x"), "bind:val prop lowered")
 	testing.expect(t, strings.contains(low.ts_text, "pair: __mimir_svelte_get_set(getVal, setVal)"), "get/set bind lowered")
-	testing.expect(t, strings.contains(low.ts_text, "MyComp.__checkBinding?.(\"val\")"), "binding check emitted")
+	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_check_binding(MyComp, \"val\")"), "binding check emitted")
 	testing.expect(t, strings.contains(low.ts_text, "() => { ref = __mimir_c0; };"), "bind:this wired in deferred closure to component return exports")
 
 	// Verify CFA widening for `bind:val={x}` is enclosed in an Ignore_Range.

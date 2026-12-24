@@ -5,6 +5,7 @@ import "core:mem"
 import "core:slice"
 import "mimir:arena"
 import "mimir:ast"
+import "mimir:diag"
 import sp "mimir:span"
 import svelte "../../svelte"
 
@@ -28,6 +29,8 @@ lower_svelte_to_ts :: proc(
 	raw_text: string,
 	sem: ^svelte.Semantic_Model = nil,
 	scratch_alloc: mem.Allocator = context.allocator,
+	diags: ^diag.Diag_Bag = nil,
+	source_id: sp.Source_Id = sp.SOURCE_ID_NONE,
 ) -> Lower_Result {
 	if a == nil {
 		return Lower_Result{oom_hit = true}
@@ -62,6 +65,8 @@ lower_svelte_to_ts :: proc(
 		buf           = buf,
 		entries       = entries,
 		ignore_ranges = ignore_ranges,
+		diags         = diags,
+		source_id     = source_id if source_id != sp.SOURCE_ID_NONE else doc.source_id,
 	}
 	// Transfer ownership back to defer-deleted locals on return.
 	defer {
@@ -293,7 +298,8 @@ lower_svelte_to_ts :: proc(
 	if has_generics {
 		_emit_generic_component_export(&e, inst, &meta)
 	} else {
-		_emit_str(&e, "const __mimir_component = __mimir_svelte_fn_component(__mimir_render());\n")
+		_emit_str(&e, "const __mimir_r = __mimir_render();\n")
+		_emit_str(&e, "declare const __mimir_component: import(\"svelte\").Component<typeof __mimir_r[\"props\"], typeof __mimir_r[\"exports\"], typeof __mimir_r[\"bindings\"]>;\n")
 		_emit_str(&e, "export default __mimir_component;\n")
 	}
 
@@ -348,6 +354,8 @@ _Emitter :: struct {
 	buf:           [dynamic]u8,
 	entries:       [dynamic]Span_Map_Entry,
 	ignore_ranges: [dynamic]Ignore_Range,
+	diags:         ^diag.Diag_Bag,
+	source_id:     sp.Source_Id,
 	tmp_counter:   u32,
 	ignore_depth:  u32,
 	oom_hit:       bool,
@@ -1980,7 +1988,7 @@ _emit_generic_component_export :: proc(e: ^_Emitter, inst: ^svelte.Script_Block,
 	params := inst.generics.params
 	_emit_str(e, "declare const __mimir_component: {\n\t<")
 	_emit_verbatim_span(e, inst.generics_span)
-	_emit_str(e, ">(internals: unknown, props: ")
+	_emit_str(e, ">(this: void, internals: any, props: ")
 	if meta.has_hoisted_generic_props {
 		_emit_str(e, "__MimirGenericProps<")
 		_emit_generic_param_names(e, params)
@@ -1993,10 +2001,21 @@ _emit_generic_component_export :: proc(e: ^_Emitter, inst: ^svelte.Script_Block,
 		_emit_props_type(e, meta)
 	}
 	if len(meta.exports^) == 0 {
-		_emit_str(e, "): {};\n\treadonly __checkBinding?: (name: ")
+		_emit_str(e, "): __MimirSvelteComponentExports;\n\telement?: typeof HTMLElement;\n\tz_$$bindings?: ")
 	} else {
-		_emit_str(e, "): ReturnType<typeof __mimir_render>;\n\treadonly __checkBinding?: (name: ")
+		_emit_str(e, "): __MimirSvelteComponentExports<any, ReturnType<typeof __mimir_render>>;\n\telement?: typeof HTMLElement;\n\tz_$$bindings?: ")
 	}
+	if len(meta.bindables^) == 0 {
+		_emit_str(e, "never")
+	} else {
+		for b, idx in meta.bindables^ {
+			if idx > 0 {
+				_emit_str(e, " | ")
+			}
+			_emit_js_string_lit_mapped(e, b.name, b.span)
+		}
+	}
+	_emit_str(e, ";\n\treadonly __checkBinding?: (name: ")
 	if len(meta.bindables^) == 0 {
 		_emit_str(e, "never")
 	} else {
@@ -2917,8 +2936,9 @@ _lower_component :: proc(
 					}
 				} else if len(a.name) > 0 {
 					if !sp.is_empty(comp_expr_span) {
+						_emit_str(e, "__mimir_svelte_check_binding(")
 						_emit_verbatim_span(e, comp_expr_span)
-						_emit_str(e, ".__checkBinding?.(")
+						_emit_str(e, ", ")
 						_emit_js_string_lit_mapped(e, a.name, a.span)
 						_emit_str(e, ");\n")
 					}
@@ -2953,6 +2973,55 @@ _lower_component :: proc(
 		_lower_node(e, ch, depth + 1)
 	}
 	_emit_str(e, "}\n")
+}
+
+@(private = "file", require_results)
+_is_custom_element_tag :: proc "contextless" (tag: string) -> bool {
+	for i := 0; i < len(tag); i += 1 {
+		if tag[i] == '-' {
+			return true
+		}
+	}
+	return false
+}
+
+// Validate `bind:<prop>` on native HTML/SVG/MathML/`<svelte:window>`/`<svelte:document>` elements
+// against Svelte 5's real set of valid DOM bindings (never called for custom components).
+@(private = "file", require_results)
+_is_valid_dom_bind_for_tag :: proc "contextless" (tag_name: string, bind_name: string) -> bool {
+	if len(bind_name) == 0 {
+		return true
+	}
+	if bind_name == "this" || bind_name == "focused" {
+		return true
+	}
+	switch tag_name {
+	case "svelte:window":
+		switch bind_name {
+		case "innerWidth", "innerHeight", "outerWidth", "outerHeight",
+		     "scrollX", "scrollY", "online", "devicePixelRatio":
+			return true
+		}
+		return false
+	case "svelte:document":
+		switch bind_name {
+		case "activeElement", "fullscreenElement", "pointerLockElement", "visibilityState":
+			return true
+		}
+		return false
+	}
+	switch bind_name {
+	case "value", "checked", "group", "files", "indeterminate", "open",
+	     "innerHTML", "innerText", "textContent",
+	     "clientWidth", "clientHeight", "offsetWidth", "offsetHeight",
+	     "contentRect", "contentBoxSize", "borderBoxSize", "devicePixelContentBoxSize",
+	     "naturalWidth", "naturalHeight",
+	     "currentTime", "duration", "paused", "buffered", "seekable", "played",
+	     "volume", "muted", "playbackRate", "seeking", "ended", "readyState",
+	     "videoWidth", "videoHeight":
+		return true
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -3146,6 +3215,20 @@ _lower_element :: proc(
 				}
 
 			case .Bind:
+				if len(a.name) > 0 && !_is_custom_element_tag(tag_name) && !_is_valid_dom_bind_for_tag(tag_name, a.name) {
+					if e.diags != nil {
+						diag.bag_push(e.diags, diag.Diagnostic{
+							span      = a.span,
+							source_id = e.source_id,
+							code      = svelte.DIAG_H_SVELTE_INVALID_BIND_NAME,
+							severity  = .Error,
+							tag       = "svelte.bind_invalid_name",
+							expected  = "valid Svelte DOM binding",
+							found     = a.name,
+							hint      = "invalid DOM `bind:` property on native element",
+						})
+					}
+				}
 				if a.name == "this" {
 					_emit_str(e, "() => { ")
 					if _emit_bind_target(e, a) {

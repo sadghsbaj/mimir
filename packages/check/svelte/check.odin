@@ -429,7 +429,7 @@ _svelte_preprocess_file :: proc(
 	}
 
 	// 3. Lower Svelte 5 AST into pure TypeScript + sorted byte-span map.
-	lres := lower_svelte_to_ts(worker_arena, pres.doc, raw_text, sres.model, scratch)
+	lres := lower_svelte_to_ts(worker_arena, pres.doc, raw_text, sres.model, scratch, diags, source_id)
 	if lres.oom_hit {
 		return program.Preprocess_File_Result{handled = true, failed = true}
 	}

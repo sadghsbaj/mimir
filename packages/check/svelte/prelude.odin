@@ -50,6 +50,10 @@ interface FocusEvent extends UIEvent {
 	readonly relatedTarget: EventTarget | null;
 }
 
+interface CompositionEvent extends UIEvent {
+	readonly data: string;
+}
+
 interface InputEvent extends UIEvent {
 	readonly data: string | null;
 	readonly inputType: string;
@@ -345,6 +349,14 @@ interface HTMLIFrameElement extends HTMLElement {
 	src: string;
 	name: string;
 }
+interface HTMLTrackElement extends HTMLElement {
+	kind: string;
+	src: string;
+	srclang: string;
+	label: string;
+	default: boolean;
+}
+interface MathMLElement extends Element {}
 
 // =============================================================================
 // Svelte 5 Ambient Runes
@@ -398,25 +410,26 @@ declare type __MimirSvelteSnippet<Params extends unknown[] = []> = (
 	...args: Params
 ) => __MimirSvelteSnippetReturn;
 
-declare interface __MimirSvelteComponent<
-	Props = {},
-	Exports = {},
-	Bindings extends string = string,
-> {
-	(internals: unknown, props: Props): Exports;
-	readonly __props?: Props;
-	readonly __exports?: Exports;
-	readonly __bindings?: Bindings;
-	__checkBinding?(name: Bindings): void;
-}
+declare type __MimirSvelteNonUndefined<T> = T extends undefined ? never : T;
 
-declare const __mimir_svelte_internals: unknown;
+declare type __MimirSvelteComponentExports<Props = {}, Exports = {}> = {
+	$on?(type: string, callback: (e: any) => void): () => void;
+	$set?(props: { [K in keyof Props]?: Props[K] }): void;
+} & Exports;
+
+declare type __MimirSvelteComponent<
+	Props extends { [key: string]: any } = {},
+	Exports extends { [key: string]: any } = {},
+	Bindings extends string | number | symbol = string,
+> = import("svelte").Component<Props, Exports, Bindings>;
+
+declare const __mimir_svelte_internals: any;
 declare function __mimir_svelte_any(x?: any): any;
 declare function __mimir_svelte_bindings(): never;
 declare function __mimir_svelte_bindings<T extends string>(...names: T[]): T;
 declare function __mimir_svelte_fn_component<
-	P,
-	E,
+	P extends { [key: string]: any },
+	E extends { [key: string]: any },
 	B extends string,
 >(render: { props: P; exports: E; bindings: B }): __MimirSvelteComponent<P, E, B>;
 declare function __mimir_svelte_ensure_snippet(
@@ -447,11 +460,16 @@ declare function __mimir_svelte_store_get<T>(store: {
 }): T;
 declare function __mimir_svelte_get_set<T>(get: () => T, set: (v: T) => void): T;
 declare function __mimir_svelte_comp<
-	P,
-	E,
+	P extends { [key: string]: any },
+	E extends { [key: string]: any },
 	B extends string,
 >(comp: __MimirSvelteComponent<P, E, B>, props: P): { exports: E; bindings: B };
-declare function __mimir_svelte_check_binding<B extends string>(comp: { bindings: B }, name: B): void;
+declare function __mimir_svelte_check_binding<Comp>(
+	comp: Comp,
+	name: "z_$$bindings" extends keyof Comp
+		? __MimirSvelteNonUndefined<Comp["z_$$bindings"]>
+		: string | number | symbol,
+): void;
 declare function __mimir_svelte_attach<El extends Element>(
 	el: El,
 	fn: (el: NoInfer<El>) => void | (() => void),
@@ -492,11 +510,37 @@ declare interface __MimirSvelteHTMLAttrs<T extends EventTarget = HTMLElement> {
 	inert?: boolean | null | undefined;
 	popover?: boolean | string | null | undefined;
 	spellcheck?: boolean | "true" | "false" | null | undefined;
-	translate?: "yes" | "no" | null | undefined;
+	translate?: "yes" | "no" | "" | null | undefined;
 	inputmode?: "none" | "text" | "tel" | "url" | "email" | "numeric" | "decimal" | "search" | null | undefined;
 	enterkeyhint?: "enter" | "done" | "go" | "next" | "previous" | "search" | "send" | null | undefined;
 	autocapitalize?: string | null | undefined;
+	autocorrect?: "on" | "off" | "" | null | undefined;
 	accesskey?: string | null | undefined;
+	contextmenu?: string | null | undefined;
+	elementtiming?: string | null | undefined;
+	placeholder?: string | null | undefined;
+	writingsuggestions?: boolean | "true" | "false" | null | undefined;
+	radiogroup?: string | null | undefined;
+	about?: string | null | undefined;
+	datatype?: string | null | undefined;
+	inlist?: any;
+	prefix?: string | null | undefined;
+	property?: string | null | undefined;
+	resource?: string | null | undefined;
+	typeof?: string | null | undefined;
+	vocab?: string | null | undefined;
+	autosave?: string | null | undefined;
+	color?: string | null | undefined;
+	itemprop?: string | null | undefined;
+	itemscope?: boolean | null | undefined;
+	itemtype?: string | null | undefined;
+	itemid?: string | null | undefined;
+	itemref?: string | null | undefined;
+	results?: number | null | undefined;
+	security?: string | null | undefined;
+	unselectable?: "on" | "off" | null | undefined;
+	xmlns?: string | null | undefined;
+	children?: any;
 	part?: string | null | undefined;
 	is?: string | null | undefined;
 
@@ -564,7 +608,7 @@ declare interface __MimirSvelteHTMLAttrs<T extends EventTarget = HTMLElement> {
 	onpointerdown?: __MimirSvelteEventHandler<PointerEvent, T> | null | undefined;
 	onpointerup?: __MimirSvelteEventHandler<PointerEvent, T> | null | undefined;
 	onpointermove?: __MimirSvelteEventHandler<PointerEvent, T> | null | undefined;
-	onscroll?: __MimirSvelteEventHandler<Event, T> | null | undefined;
+	onscroll?: __MimirSvelteEventHandler<UIEvent, T> | null | undefined;
 	onwheel?: __MimirSvelteEventHandler<WheelEvent, T> | null | undefined;
 	onerror?: __MimirSvelteEventHandler<Event, T> | null | undefined;
 	onload?: __MimirSvelteEventHandler<Event, T> | null | undefined;
@@ -600,9 +644,9 @@ declare interface __MimirSvelteHTMLAttrs<T extends EventTarget = HTMLElement> {
 	onpointerleave?: __MimirSvelteEventHandler<PointerEvent, T> | null | undefined;
 	onpointercancel?: __MimirSvelteEventHandler<PointerEvent, T> | null | undefined;
 	onbeforeinput?: __MimirSvelteEventHandler<InputEvent, T> | null | undefined;
-	oncompositionstart?: __MimirSvelteEventHandler<Event, T> | null | undefined;
-	oncompositionupdate?: __MimirSvelteEventHandler<Event, T> | null | undefined;
-	oncompositionend?: __MimirSvelteEventHandler<Event, T> | null | undefined;
+	oncompositionstart?: __MimirSvelteEventHandler<CompositionEvent, T> | null | undefined;
+	oncompositionupdate?: __MimirSvelteEventHandler<CompositionEvent, T> | null | undefined;
+	oncompositionend?: __MimirSvelteEventHandler<CompositionEvent, T> | null | undefined;
 	ondragenter?: __MimirSvelteEventHandler<DragEvent, T> | null | undefined;
 	ondragleave?: __MimirSvelteEventHandler<DragEvent, T> | null | undefined;
 	ontouchmove?: __MimirSvelteEventHandler<TouchEvent, T> | null | undefined;
@@ -617,11 +661,11 @@ declare interface __MimirSvelteHTMLAttrs<T extends EventTarget = HTMLElement> {
 	onloadedmetadata?: __MimirSvelteEventHandler<Event, T> | null | undefined;
 	onloadeddata?: __MimirSvelteEventHandler<Event, T> | null | undefined;
 	onvolumechange?: __MimirSvelteEventHandler<Event, T> | null | undefined;
-	onscrollend?: __MimirSvelteEventHandler<Event, T> | null | undefined;
+	onscrollend?: __MimirSvelteEventHandler<UIEvent, T> | null | undefined;
 }
 
 declare interface __MimirSvelteInputAttrs extends __MimirSvelteHTMLAttrs<HTMLInputElement> {
-	value?: string | number | null | undefined;
+	value?: any;
 	checked?: boolean | null | undefined;
 	disabled?: boolean | null | undefined;
 	type?: string | null | undefined;
@@ -636,6 +680,7 @@ declare interface __MimirSvelteInputAttrs extends __MimirSvelteHTMLAttrs<HTMLInp
 	files?: FileList | null | undefined;
 	indeterminate?: boolean | null | undefined;
 	accept?: string | null | undefined;
+	alt?: string | null | undefined;
 	autocomplete?: string | null | undefined;
 	pattern?: string | null | undefined;
 	maxlength?: number | null | undefined;
@@ -643,6 +688,20 @@ declare interface __MimirSvelteInputAttrs extends __MimirSvelteHTMLAttrs<HTMLInp
 	size?: number | null | undefined;
 	list?: string | null | undefined;
 	form?: string | null | undefined;
+	formaction?: string | null | undefined;
+	formenctype?: string | null | undefined;
+	formmethod?: string | null | undefined;
+	formnovalidate?: boolean | null | undefined;
+	formtarget?: string | null | undefined;
+	group?: any;
+	height?: number | string | null | undefined;
+	width?: number | string | null | undefined;
+	src?: string | null | undefined;
+	webkitdirectory?: boolean | null | undefined;
+	defaultValue?: any;
+	defaultvalue?: any;
+	defaultChecked?: boolean | null | undefined;
+	defaultchecked?: boolean | null | undefined;
 	capture?: boolean | "user" | "environment" | null | undefined;
 	dirname?: string | null | undefined;
 	popovertarget?: string | null | undefined;
@@ -650,7 +709,9 @@ declare interface __MimirSvelteInputAttrs extends __MimirSvelteHTMLAttrs<HTMLInp
 }
 
 declare interface __MimirSvelteTextareaAttrs extends __MimirSvelteHTMLAttrs<HTMLTextAreaElement> {
-	value?: string | null | undefined;
+	value?: string | string[] | number | null | undefined;
+	defaultValue?: string | string[] | number | null | undefined;
+	defaultvalue?: string | string[] | number | null | undefined;
 	disabled?: boolean | null | undefined;
 	name?: string | null | undefined;
 	placeholder?: string | null | undefined;
@@ -668,6 +729,8 @@ declare interface __MimirSvelteTextareaAttrs extends __MimirSvelteHTMLAttrs<HTML
 
 declare interface __MimirSvelteSelectAttrs extends __MimirSvelteHTMLAttrs<HTMLSelectElement> {
 	value?: any;
+	defaultValue?: any;
+	defaultvalue?: any;
 	disabled?: boolean | null | undefined;
 	name?: string | null | undefined;
 	required?: boolean | null | undefined;
@@ -688,7 +751,7 @@ declare interface __MimirSvelteButtonAttrs extends __MimirSvelteHTMLAttrs<HTMLBu
 	disabled?: boolean | null | undefined;
 	name?: string | null | undefined;
 	type?: "submit" | "reset" | "button" | null | undefined;
-	value?: string | number | null | undefined;
+	value?: string | string[] | number | null | undefined;
 	form?: string | null | undefined;
 	formaction?: string | null | undefined;
 	formenctype?: string | null | undefined;
@@ -697,6 +760,8 @@ declare interface __MimirSvelteButtonAttrs extends __MimirSvelteHTMLAttrs<HTMLBu
 	formtarget?: string | null | undefined;
 	popovertarget?: string | null | undefined;
 	popovertargetaction?: "hide" | "show" | "toggle" | null | undefined;
+	command?: string | null | undefined;
+	commandfor?: string | null | undefined;
 }
 
 declare interface __MimirSvelteAnchorAttrs extends __MimirSvelteHTMLAttrs<HTMLAnchorElement> {
@@ -705,6 +770,8 @@ declare interface __MimirSvelteAnchorAttrs extends __MimirSvelteHTMLAttrs<HTMLAn
 	rel?: string | null | undefined;
 	download?: any;
 	hreflang?: string | null | undefined;
+	media?: string | null | undefined;
+	ping?: string | null | undefined;
 	type?: string | null | undefined;
 	referrerpolicy?: string | null | undefined;
 }
@@ -716,6 +783,9 @@ declare interface __MimirSvelteImgAttrs extends __MimirSvelteHTMLAttrs<HTMLImage
 	height?: number | string | null | undefined;
 	loading?: "eager" | "lazy" | null | undefined;
 	decoding?: "async" | "auto" | "sync" | null | undefined;
+	fetchpriority?: "auto" | "high" | "low" | null | undefined;
+	ismap?: boolean | null | undefined;
+	usemap?: string | null | undefined;
 	srcset?: string | null | undefined;
 	sizes?: string | null | undefined;
 	crossorigin?: string | null | undefined;
@@ -723,6 +793,7 @@ declare interface __MimirSvelteImgAttrs extends __MimirSvelteHTMLAttrs<HTMLImage
 }
 
 declare interface __MimirSvelteFormAttrs extends __MimirSvelteHTMLAttrs<HTMLFormElement> {
+	"accept-charset"?: string | null | undefined;
 	action?: string | null | undefined;
 	method?: string | null | undefined;
 	name?: string | null | undefined;
@@ -730,6 +801,7 @@ declare interface __MimirSvelteFormAttrs extends __MimirSvelteHTMLAttrs<HTMLForm
 	novalidate?: boolean | null | undefined;
 	target?: string | null | undefined;
 	autocomplete?: string | null | undefined;
+	rel?: string | null | undefined;
 }
 
 declare interface __MimirSvelteLabelAttrs extends __MimirSvelteHTMLAttrs<HTMLLabelElement> {
@@ -788,12 +860,12 @@ declare interface __MimirSvelteOlAttrs extends __MimirSvelteHTMLAttrs<HTMLOListE
 }
 
 declare interface __MimirSvelteLiAttrs extends __MimirSvelteHTMLAttrs<HTMLLIElement> {
-	value?: number | string | null | undefined;
+	value?: string | string[] | number | null | undefined;
 }
 
 declare interface __MimirSvelteProgressAttrs extends __MimirSvelteHTMLAttrs<HTMLProgressElement> {
 	max?: number | string | null | undefined;
-	value?: number | string | null | undefined;
+	value?: string | string[] | number | null | undefined;
 }
 
 declare interface __MimirSvelteMeterAttrs extends __MimirSvelteHTMLAttrs<HTMLMeterElement> {
@@ -803,7 +875,7 @@ declare interface __MimirSvelteMeterAttrs extends __MimirSvelteHTMLAttrs<HTMLMet
 	max?: number | string | null | undefined;
 	min?: number | string | null | undefined;
 	optimum?: number | null | undefined;
-	value?: number | string | null | undefined;
+	value?: string | string[] | number | null | undefined;
 }
 
 declare interface __MimirSvelteTimeAttrs extends __MimirSvelteHTMLAttrs<HTMLTimeElement> {
@@ -829,6 +901,62 @@ declare interface __MimirSvelteSourceAttrs extends __MimirSvelteHTMLAttrs<HTMLSo
 	type?: string | null | undefined;
 	width?: number | string | null | undefined;
 	height?: number | string | null | undefined;
+}
+
+declare interface __MimirSvelteTrackAttrs extends __MimirSvelteHTMLAttrs<HTMLTrackElement> {
+	default?: boolean | null | undefined;
+	kind?: "captions" | "chapters" | "descriptions" | "metadata" | "subtitles" | null | undefined;
+	label?: string | null | undefined;
+	src?: string | null | undefined;
+	srclang?: string | null | undefined;
+}
+
+declare interface __MimirSvelteMathMLAttrs<T extends EventTarget = MathMLElement> extends __MimirSvelteHTMLAttrs<T> {
+	display?: "block" | "inline" | null | undefined;
+	displaystyle?: boolean | "true" | "false" | null | undefined;
+	mathbackground?: string | null | undefined;
+	mathcolor?: string | null | undefined;
+	mathsize?: string | null | undefined;
+	mathvariant?: string | null | undefined;
+	scriptlevel?: number | string | null | undefined;
+	lspace?: number | string | null | undefined;
+	rspace?: number | string | null | undefined;
+	stretchy?: boolean | "true" | "false" | null | undefined;
+	symmetric?: boolean | "true" | "false" | null | undefined;
+	maxsize?: number | string | null | undefined;
+	minsize?: number | string | null | undefined;
+	largeop?: boolean | "true" | "false" | null | undefined;
+	movablelimits?: boolean | "true" | "false" | null | undefined;
+	accent?: boolean | "true" | "false" | null | undefined;
+	accentunder?: boolean | "true" | "false" | null | undefined;
+	fence?: boolean | "true" | "false" | null | undefined;
+	separator?: boolean | "true" | "false" | null | undefined;
+	linethickness?: number | string | null | undefined;
+	columnalign?: string | null | undefined;
+	rowalign?: string | null | undefined;
+	columnspacing?: string | null | undefined;
+	rowspacing?: string | null | undefined;
+	columnlines?: string | null | undefined;
+	rowlines?: string | null | undefined;
+	frame?: string | null | undefined;
+	framespacing?: string | null | undefined;
+	equalrows?: boolean | "true" | "false" | null | undefined;
+	equalcolumns?: boolean | "true" | "false" | null | undefined;
+	columnspan?: number | string | null | undefined;
+	rowspan?: number | string | null | undefined;
+	width?: number | string | null | undefined;
+	height?: number | string | null | undefined;
+	depth?: number | string | null | undefined;
+	voffset?: number | string | null | undefined;
+	encoding?: string | null | undefined;
+	src?: string | null | undefined;
+	href?: string | null | undefined;
+	alttext?: string | null | undefined;
+	form?: "prefix" | "infix" | "postfix" | null | undefined;
+	open?: string | null | undefined;
+	close?: string | null | undefined;
+	separators?: string | null | undefined;
+	notation?: string | null | undefined;
 }
 
 declare interface __MimirSvelteCanvasAttrs extends __MimirSvelteHTMLAttrs<HTMLCanvasElement> {
@@ -876,17 +1004,17 @@ declare interface __MimirSvelteSVGAttrs<T extends EventTarget = SVGElement> exte
 	"xml:lang"?: string | null | undefined;
 	"xml:space"?: string | null | undefined;
 	version?: number | string | null | undefined;
-	baseProfile?: string | null | undefined;
+	baseProfile?: number | string | null | undefined;
 	viewBox?: string | null | undefined;
 	preserveAspectRatio?: string | null | undefined;
 	zoomAndPan?: string | null | undefined;
-	contentScriptType?: string | null | undefined;
-	contentStyleType?: string | null | undefined;
-	externalResourcesRequired?: boolean | "true" | "false" | null | undefined;
-	requiredExtensions?: string | null | undefined;
-	requiredFeatures?: string | null | undefined;
-	systemLanguage?: string | null | undefined;
-	focusable?: boolean | "true" | "false" | "auto" | null | undefined;
+	contentScriptType?: number | string | null | undefined;
+	contentStyleType?: number | string | null | undefined;
+	externalResourcesRequired?: boolean | number | string | null | undefined;
+	requiredExtensions?: number | string | null | undefined;
+	requiredFeatures?: number | string | null | undefined;
+	systemLanguage?: number | string | null | undefined;
+	focusable?: boolean | number | string | null | undefined;
 	href?: string | null | undefined;
 	"xlink:actuate"?: string | null | undefined;
 	"xlink:arcrole"?: string | null | undefined;
@@ -929,7 +1057,7 @@ declare interface __MimirSvelteSVGAttrs<T extends EventTarget = SVGElement> exte
 	rotate?: number | string | null | undefined;
 	startOffset?: number | string | null | undefined;
 	textLength?: number | string | null | undefined;
-	lengthAdjust?: string | null | undefined;
+	lengthAdjust?: number | string | null | undefined;
 	method?: string | null | undefined;
 	spacing?: number | string | null | undefined;
 	side?: string | null | undefined;
@@ -937,7 +1065,7 @@ declare interface __MimirSvelteSVGAttrs<T extends EventTarget = SVGElement> exte
 
 	// Presentation: fill, stroke, paint, color & opacity
 	color?: string | null | undefined;
-	"color-interpolation"?: string | null | undefined;
+	"color-interpolation"?: number | string | null | undefined;
 	"color-interpolation-filters"?: "auto" | "sRGB" | "linearRGB" | "inherit" | null | undefined;
 	"color-profile"?: number | string | null | undefined;
 	"color-rendering"?: number | string | null | undefined;
@@ -953,15 +1081,15 @@ declare interface __MimirSvelteSVGAttrs<T extends EventTarget = SVGElement> exte
 	"stroke-opacity"?: number | string | null | undefined;
 	"stroke-width"?: number | string | null | undefined;
 	opacity?: number | string | null | undefined;
-	"paint-order"?: string | null | undefined;
+	"paint-order"?: number | string | null | undefined;
 	"vector-effect"?: number | string | null | undefined;
 	"solid-color"?: string | null | undefined;
 	"solid-opacity"?: number | string | null | undefined;
 	"stop-color"?: string | null | undefined;
 	"stop-opacity"?: number | string | null | undefined;
-	"flood-color"?: string | null | undefined;
+	"flood-color"?: number | string | null | undefined;
 	"flood-opacity"?: number | string | null | undefined;
-	"lighting-color"?: string | null | undefined;
+	"lighting-color"?: number | string | null | undefined;
 
 	// Transform, clip, mask, filter, rendering & interaction
 	transform?: string | null | undefined;
@@ -1028,13 +1156,13 @@ declare interface __MimirSvelteSVGAttrs<T extends EventTarget = SVGElement> exte
 	spreadMethod?: string | null | undefined;
 	patternUnits?: string | null | undefined;
 	patternContentUnits?: string | null | undefined;
-	patternTransform?: string | null | undefined;
-	clipPathUnits?: string | null | undefined;
-	maskUnits?: string | null | undefined;
-	maskContentUnits?: string | null | undefined;
-	filterUnits?: string | null | undefined;
-	primitiveUnits?: string | null | undefined;
-	markerUnits?: string | null | undefined;
+	patternTransform?: number | string | null | undefined;
+	clipPathUnits?: number | string | null | undefined;
+	maskUnits?: number | string | null | undefined;
+	maskContentUnits?: number | string | null | undefined;
+	filterUnits?: number | string | null | undefined;
+	primitiveUnits?: number | string | null | undefined;
+	markerUnits?: number | string | null | undefined;
 	markerWidth?: number | string | null | undefined;
 	markerHeight?: number | string | null | undefined;
 	refX?: number | string | null | undefined;
@@ -1046,7 +1174,7 @@ declare interface __MimirSvelteSVGAttrs<T extends EventTarget = SVGElement> exte
 
 	// Filter primitives (<fe*>)
 	in?: string | null | undefined;
-	in2?: string | null | undefined;
+	in2?: number | string | null | undefined;
 	result?: string | null | undefined;
 	mode?: number | string | null | undefined;
 	operator?: number | string | null | undefined;
@@ -1065,19 +1193,19 @@ declare interface __MimirSvelteSVGAttrs<T extends EventTarget = SVGElement> exte
 	diffuseConstant?: number | string | null | undefined;
 	specularConstant?: number | string | null | undefined;
 	specularExponent?: number | string | null | undefined;
-	kernelMatrix?: string | null | undefined;
+	kernelMatrix?: number | string | null | undefined;
 	kernelUnitLength?: number | string | null | undefined;
 	order?: number | string | null | undefined;
 	divisor?: number | string | null | undefined;
 	bias?: number | string | null | undefined;
 	targetX?: number | string | null | undefined;
 	targetY?: number | string | null | undefined;
-	preserveAlpha?: boolean | "true" | "false" | null | undefined;
+	preserveAlpha?: boolean | number | string | null | undefined;
 	k1?: number | string | null | undefined;
 	k2?: number | string | null | undefined;
 	k3?: number | string | null | undefined;
 	k4?: number | string | null | undefined;
-	tableValues?: string | null | undefined;
+	tableValues?: number | string | null | undefined;
 	slope?: number | string | null | undefined;
 	intercept?: number | string | null | undefined;
 	amplitude?: number | string | null | undefined;
@@ -1104,16 +1232,16 @@ declare interface __MimirSvelteSVGAttrs<T extends EventTarget = SVGElement> exte
 	from?: number | string | null | undefined;
 	to?: number | string | null | undefined;
 	keyPoints?: number | string | null | undefined;
-	keySplines?: string | null | undefined;
-	keyTimes?: string | null | undefined;
+	keySplines?: number | string | null | undefined;
+	keyTimes?: number | string | null | undefined;
 	max?: number | string | null | undefined;
 	min?: number | string | null | undefined;
-	origin?: string | null | undefined;
+	origin?: number | string | null | undefined;
 	path?: string | null | undefined;
 	repeatCount?: number | string | null | undefined;
 	repeatDur?: number | string | null | undefined;
 	restart?: number | string | null | undefined;
-	autoReverse?: boolean | "true" | "false" | null | undefined;
+	autoReverse?: boolean | number | string | null | undefined;
 	accelerate?: number | string | null | undefined;
 	decelerate?: number | string | null | undefined;
 	speed?: number | string | null | undefined;
@@ -1243,6 +1371,7 @@ declare interface __MimirSvelteElements {
 	time: __MimirSvelteTimeAttrs;
 	title: __MimirSvelteHTMLAttrs<HTMLElement>;
 	tr: __MimirSvelteHTMLAttrs<HTMLTableRowElement>;
+	track: __MimirSvelteTrackAttrs;
 	u: __MimirSvelteHTMLAttrs<HTMLElement>;
 	ul: __MimirSvelteHTMLAttrs<HTMLUListElement>;
 	var: __MimirSvelteHTMLAttrs<HTMLElement>;
@@ -1309,6 +1438,37 @@ declare interface __MimirSvelteElements {
 	switch: __MimirSvelteSVGAttrs<SVGSwitchElement>;
 	view: __MimirSvelteSVGAttrs<SVGViewElement>;
 	discard: __MimirSvelteSVGAttrs<SVGElement>;
+	// MathML elements
+	math: __MimirSvelteMathMLAttrs;
+	mrow: __MimirSvelteMathMLAttrs;
+	mi: __MimirSvelteMathMLAttrs;
+	mn: __MimirSvelteMathMLAttrs;
+	mo: __MimirSvelteMathMLAttrs;
+	mfrac: __MimirSvelteMathMLAttrs;
+	msup: __MimirSvelteMathMLAttrs;
+	msub: __MimirSvelteMathMLAttrs;
+	msubsup: __MimirSvelteMathMLAttrs;
+	msqrt: __MimirSvelteMathMLAttrs;
+	mroot: __MimirSvelteMathMLAttrs;
+	mtext: __MimirSvelteMathMLAttrs;
+	mtable: __MimirSvelteMathMLAttrs;
+	mtr: __MimirSvelteMathMLAttrs;
+	mtd: __MimirSvelteMathMLAttrs;
+	mspace: __MimirSvelteMathMLAttrs;
+	mstyle: __MimirSvelteMathMLAttrs;
+	mover: __MimirSvelteMathMLAttrs;
+	munder: __MimirSvelteMathMLAttrs;
+	munderover: __MimirSvelteMathMLAttrs;
+	semantics: __MimirSvelteMathMLAttrs;
+	annotation: __MimirSvelteMathMLAttrs;
+	"annotation-xml": __MimirSvelteMathMLAttrs;
+	mpadded: __MimirSvelteMathMLAttrs;
+	mphantom: __MimirSvelteMathMLAttrs;
+	ms: __MimirSvelteMathMLAttrs;
+	merror: __MimirSvelteMathMLAttrs;
+	mmultiscripts: __MimirSvelteMathMLAttrs;
+	mprescripts: __MimirSvelteMathMLAttrs;
+	none: __MimirSvelteMathMLAttrs;
 	"svelte:window": __MimirSvelteWindowAttrs;
 	"svelte:document": __MimirSvelteDocumentAttrs;
 	"svelte:body": __MimirSvelteHTMLAttrs<HTMLElement>;
@@ -1358,6 +1518,7 @@ declare interface __MimirSvelteElementInstance {
 	thead: HTMLTableSectionElement;
 	time: HTMLTimeElement;
 	tr: HTMLTableRowElement;
+	track: HTMLTrackElement;
 	ul: HTMLUListElement;
 	video: HTMLVideoElement;
 	svg: SVGSVGElement;
@@ -1420,6 +1581,36 @@ declare interface __MimirSvelteElementInstance {
 	switch: SVGSwitchElement;
 	view: SVGViewElement;
 	discard: SVGElement;
+	math: MathMLElement;
+	mrow: MathMLElement;
+	mi: MathMLElement;
+	mn: MathMLElement;
+	mo: MathMLElement;
+	mfrac: MathMLElement;
+	msup: MathMLElement;
+	msub: MathMLElement;
+	msubsup: MathMLElement;
+	msqrt: MathMLElement;
+	mroot: MathMLElement;
+	mtext: MathMLElement;
+	mtable: MathMLElement;
+	mtr: MathMLElement;
+	mtd: MathMLElement;
+	mspace: MathMLElement;
+	mstyle: MathMLElement;
+	mover: MathMLElement;
+	munder: MathMLElement;
+	munderover: MathMLElement;
+	semantics: MathMLElement;
+	annotation: MathMLElement;
+	"annotation-xml": MathMLElement;
+	mpadded: MathMLElement;
+	mphantom: MathMLElement;
+	ms: MathMLElement;
+	merror: MathMLElement;
+	mmultiscripts: MathMLElement;
+	mprescripts: MathMLElement;
+	none: MathMLElement;
 	"svelte:window": Window;
 	"svelte:document": Document;
 	"svelte:body": HTMLElement;
@@ -1455,12 +1646,23 @@ declare module "svelte" {
 		};
 	}
 
+	export interface ComponentInternals {}
+
 	export interface Component<
-		Props extends Record<string, any> = {},
-		Exports extends Record<string, any> = {},
-		Bindings extends PropertyKey = string,
+		Props extends { [key: string]: any } = {},
+		Exports extends { [key: string]: any } = {},
+		Bindings extends string | number | symbol = string,
 	> {
-		(internals: unknown, props: Props): Exports;
+		(
+			this: void,
+			internals: ComponentInternals,
+			props: Props,
+		): {
+			$on?(type: string, callback: (e: any) => void): () => void;
+			$set?(props: { [K in keyof Props]?: Props[K] }): void;
+		} & Exports;
+		element?: typeof HTMLElement;
+		z_$$bindings?: Bindings;
 		readonly __props?: Props;
 		readonly __exports?: Exports;
 		readonly __bindings?: Bindings;
@@ -1613,6 +1815,33 @@ declare module "svelte/elements" {
 	export type ChangeEventHandler<T extends EventTarget> = EventHandler<Event, T>;
 	export type ToggleEventHandler<T extends EventTarget> = EventHandler<ToggleEvent, T>;
 	export type HTMLAttributes<T extends EventTarget> = __MimirSvelteHTMLAttrs<T>;
+	export type HTMLAnchorAttributes = __MimirSvelteAnchorAttrs;
+	export type HTMLAudioAttributes = __MimirSvelteAudioAttrs;
+	export type HTMLButtonAttributes = __MimirSvelteButtonAttrs;
+	export type HTMLCanvasAttributes = __MimirSvelteCanvasAttrs;
+	export type HTMLColAttributes = __MimirSvelteColAttrs;
+	export type HTMLDetailsAttributes = __MimirSvelteDetailsAttrs;
+	export type HTMLDialogAttributes = __MimirSvelteDialogAttrs;
+	export type HTMLFieldsetAttributes = __MimirSvelteFieldsetAttrs;
+	export type HTMLFormAttributes = __MimirSvelteFormAttrs;
+	export type HTMLImgAttributes = __MimirSvelteImgAttrs;
+	export type HTMLInputAttributes = __MimirSvelteInputAttrs;
+	export type HTMLLabelAttributes = __MimirSvelteLabelAttrs;
+	export type HTMLLiAttributes = __MimirSvelteLiAttrs;
+	export type HTMLMeterAttributes = __MimirSvelteMeterAttrs;
+	export type HTMLOlAttributes = __MimirSvelteOlAttrs;
+	export type HTMLOptgroupAttributes = __MimirSvelteOptgroupAttrs;
+	export type HTMLOptionAttributes = __MimirSvelteOptionAttrs;
+	export type HTMLOutputAttributes = __MimirSvelteOutputAttrs;
+	export type HTMLProgressAttributes = __MimirSvelteProgressAttrs;
+	export type HTMLSelectAttributes = __MimirSvelteSelectAttrs;
+	export type HTMLSourceAttributes = __MimirSvelteSourceAttrs;
+	export type HTMLTdAttributes = __MimirSvelteTdAttrs;
+	export type HTMLTextareaAttributes = __MimirSvelteTextareaAttrs;
+	export type HTMLThAttributes = __MimirSvelteThAttrs;
+	export type HTMLTimeAttributes = __MimirSvelteTimeAttrs;
+	export type HTMLTrackAttributes = __MimirSvelteTrackAttrs;
+	export type HTMLVideoAttributes = __MimirSvelteVideoAttrs;
 	export type SVGAttributes<T extends EventTarget> = __MimirSvelteSVGAttrs<T>;
 	export type SvelteHTMLElements = __MimirSvelteElements;
 }

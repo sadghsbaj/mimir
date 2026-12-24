@@ -17,6 +17,7 @@ import "mimir:syntax"
 
 DIAG_H_SVELTE_LEGACY_EXPORT_IN_RUNES_MODE        :: diag.Diag_Code(5153)
 DIAG_H_SVELTE_LEGACY_REACTIVE_STMT_IN_RUNES_MODE :: diag.Diag_Code(5154)
+DIAG_H_SVELTE_INVALID_BIND_NAME                  :: diag.Diag_Code(5155)
 
 // =============================================================================
 // Svelte 5.61.1 Runes Catalog (18 Compiler-Recognized Forms)
@@ -399,7 +400,7 @@ _emit_rune_diag :: proc(
 	})
 }
 
-// Unwrap transparent TypeScript type assertions / parentheses around an expression.
+// Unwrap transparent TypeScript type assertions / non-null assertions / parentheses around an expression.
 @(private = "file", require_results)
 _unwrap_transparent_expr :: proc "contextless" (e: js_ast.Expr) -> js_ast.Expr {
 	cur := e
@@ -425,6 +426,11 @@ _unwrap_transparent_expr :: proc "contextless" (e: js_ast.Expr) -> js_ast.Expr {
 				return nil
 			}
 			cur = v.expression
+		case ^js_ast.Ts_Non_Null_Expr:
+			if v == nil {
+				return nil
+			}
+			cur = v.expression
 		case:
 			return cur
 		}
@@ -432,7 +438,7 @@ _unwrap_transparent_expr :: proc "contextless" (e: js_ast.Expr) -> js_ast.Expr {
 	return nil
 }
 
-// Skip transparent TypeScript wrapper ancestors (`Paren_Expr`, `Ts_As_Expr`, `Ts_Satisfies_Expr`, `Ts_Type_Assertion`)
+// Skip transparent TypeScript wrapper ancestors (`Paren_Expr`, `Ts_As_Expr`, `Ts_Satisfies_Expr`, `Ts_Type_Assertion`, `Ts_Non_Null_Expr`)
 // starting at `start_level` (0 = immediate parent) and return `(ancestor, level, ok)`.
 @(private = "file", require_results)
 _effective_ancestor :: proc "contextless" (
@@ -446,7 +452,7 @@ _effective_ancestor :: proc "contextless" (
 			return nil, lvl, false
 		}
 		#partial switch _ in anc {
-		case ^js_ast.Paren_Expr, ^js_ast.Ts_As_Expr, ^js_ast.Ts_Satisfies_Expr, ^js_ast.Ts_Type_Assertion:
+		case ^js_ast.Paren_Expr, ^js_ast.Ts_As_Expr, ^js_ast.Ts_Satisfies_Expr, ^js_ast.Ts_Type_Assertion, ^js_ast.Ts_Non_Null_Expr:
 			lvl += 1
 			continue
 		}

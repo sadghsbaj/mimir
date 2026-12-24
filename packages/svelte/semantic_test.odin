@@ -1134,3 +1134,88 @@ test_destructured_reactive_bindings_and_template_default_runes :: proc(t: ^testi
 	testing.expect_value(t, len(tracks), 1)
 	testing.expect_value(t, tracks[0].in_template, true)
 }
+
+@(test)
+test_rune_placement_allows_ts_non_null_and_type_assertions :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), runtime.Allocator_Error.None)
+	defer arena.destroy(&a)
+
+	prev_alloc := context.allocator
+	context.allocator = runtime.panic_allocator()
+	defer context.allocator = prev_alloc
+
+	// 1. Standalone `.svelte.ts` class fields & variables with `$state()!` / `$state.raw()!` / `as` / `satisfies` / parens.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), runtime.Allocator_Error.None)
+
+		src := `export class Debounced<T> {
+	#current: T = $state()!;
+	#raw: T = $state.raw()!;
+	#paren: T = ($state()!);
+	#asVal = $state() as T;
+	#satVal = $state(0) satisfies number;
+	computed = $derived(this.#current)!;
+	constructor(init: T) {
+		this.#current = init;
+		this.#raw = init;
+		this.#paren = init;
+		this.#asVal = init;
+	}
+}
+export function makeLocal<T>(init: T) {
+	let v: T = $state()!;
+	let r: T = $state.raw()!;
+	v = init;
+	r = init;
+	return { v, r };
+}
+`
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "debounced.svelte.ts", src, source.descriptor_ts(.Module))
+		testing.expect_value(t, sf_err, nil)
+
+		mres := analyze_svelte_module(&a, &sf, &bag)
+		testing.expect_value(t, mres.oom_hit, false)
+		testing.expect_value(t, mres.has_errors, false)
+		testing.expect_value(t, len(bag.items), 0)
+		testing.expect_value(t, len(mres.runes), 8)
+	}
+
+	// 2. Inside `.svelte` component `<script lang="ts">`, `$state()!` on class field & variable passes.
+	{
+		src := `<script lang="ts">
+	class Box<T> {
+		#val: T = $state()!;
+		constructor(x: T) { this.#val = x; }
+		get val(): T { return this.#val; }
+	}
+	let item: string = $state()!;
+	item = "ok";
+	const box = new Box(item);
+</script>
+<p>{box.val}</p>
+`
+		res, bag, _ := _parse_and_analyze_sfc(t, &a, src, "NonNullRune.svelte")
+		testing.expect_value(t, res.oom_hit, false)
+		testing.expect_value(t, res.has_errors, false)
+		testing.expect_value(t, len(bag.items), 0)
+	}
+
+	// 3. Invalid placement with `!` (e.g. `return $state()!;` or `fn($state()!)`) MUST STILL emit H5150!
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, arena.allocator(&a)), runtime.Allocator_Error.None)
+
+		src := `export function bad<T>(): T {
+	return $state()!;
+}
+`
+		sf, sf_err := source.from_string(sp.SOURCE_ID_FIRST, "bad_nonnull.svelte.ts", src, source.descriptor_ts(.Module))
+		testing.expect_value(t, sf_err, nil)
+
+		mres := analyze_svelte_module(&a, &sf, &bag)
+		testing.expect_value(t, mres.has_errors, true)
+		testing.expect(t, _has_diag_code(&bag, DIAG_H_SVELTE_RUNE_INVALID_USAGE), "return $state()! must still fail H5150")
+	}
+}

@@ -2543,3 +2543,347 @@ interface SVGLineElement extends SVGGeometryElement {}
 		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), fmt.tprintf("negative SVG test %q must produce a type error", tc.name))
 	}
 }
+
+// =============================================================================
+// Eco-W4: Real-Ecosystem Svelte 5 Fixes (ComponentProps, $state()!, HTML/SVG Spreads,
+//         <track>, MathML, and Invalid DOM bind:<prop> Detection)
+// =============================================================================
+
+@(test)
+test_e2e_component_props_and_dynamic_component_with_and_without_node_modules :: proc(t: ^testing.T) {
+	btn_src := `<script lang="ts">
+	import type { Snippet } from "svelte";
+	interface Props {
+		variant?: "primary" | "ghost";
+		title?: string;
+		pressed?: boolean;
+		children?: Snippet;
+	}
+	let { variant = "primary", title, pressed = $bindable(false), children }: Props = $props();
+	export function clickButton(): void {
+		pressed = !pressed;
+	}
+</script>
+<button type="button" {title} data-variant={variant}>
+	{#if children}{@render children()}{/if}
+</button>
+`
+	host_src := `<script lang="ts">
+	import type { Component, ComponentProps } from "svelte";
+	import ActionButton from "./ActionButton.svelte";
+
+	type ActionButtonProps = ComponentProps<typeof ActionButton>;
+	const primaryBtnProps: ActionButtonProps = {
+		variant: "primary",
+		title: "Select first item",
+	};
+
+	const DynamicButton: Component<ActionButtonProps, { clickButton(): void }> = ActionButton;
+	let actionBtnRef = $state<ReturnType<typeof ActionButton> | null>(null);
+	let pressed = $state(false);
+</script>
+<DynamicButton bind:this={actionBtnRef} bind:pressed {...primaryBtnProps}>
+	Click
+</DynamicButton>
+<button type="button" onclick={() => actionBtnRef?.clickButton()}>Trigger</button>
+`
+	bad_host_src := `<script lang="ts">
+	import type { ComponentProps } from "svelte";
+	import ActionButton from "./ActionButton.svelte";
+	type ActionButtonProps = ComponentProps<typeof ActionButton>;
+	const bad: ActionButtonProps = { variant: "invalid-variant" };
+	void bad;
+</script>
+`
+	// 1. Without node_modules/svelte (embedded ambient prelude).
+	{
+		files := [?]program.Memory_File{
+			{path = "/cp1/ActionButton.svelte", content = btn_src},
+			{path = "/cp1/Host.svelte", content = host_src},
+		}
+		roots := [2]string{"/cp1/ActionButton.svelte", "/cp1/Host.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag (no-nm ComponentProps): code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "ComponentProps<typeof Comp> + DynamicButton must pass without node_modules/svelte")
+	}
+
+	// 2. With real svelte@5.63.0-shaped node_modules/svelte/types/index.d.ts!
+	real_svelte_pkg := `{
+  "name": "svelte",
+  "version": "5.63.0",
+  "types": "./types/index.d.ts"
+}`
+	real_svelte_dts := `declare const __brand: unique symbol;
+export type ComponentInternals = { readonly [__brand]: "ComponentInternals" };
+export interface Snippet<Parameters extends unknown[] = []> {
+	(this: void, ...args: Parameters): { "{@render ...} must be called with a Snippet": "import type { Snippet } from 'svelte'" };
+}
+export class SvelteComponent<Props extends Record<string, any> = Record<string, any>> {
+	$$prop_def: Props;
+	constructor(options: { target: Element; props?: Props });
+}
+export interface Component<
+	Props extends Record<string, any> = {},
+	Exports extends Record<string, any> = {},
+	Bindings extends PropertyKey = string,
+> {
+	(
+		this: void,
+		internals: ComponentInternals,
+		props: Props,
+	): {
+		$on?(type: string, callback: (e: any) => void): () => void;
+		$set?(props: Partial<Props>): void;
+	} & Exports;
+	element?: typeof HTMLElement;
+	z_$$bindings?: Bindings;
+}
+export type ComponentProps<Comp extends SvelteComponent | Component<any, any>> =
+	Comp extends SvelteComponent<infer Props>
+		? Props
+		: Comp extends Component<infer Props, any>
+			? Props
+			: never;
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/cp2/node_modules/svelte/package.json", content = real_svelte_pkg},
+			{path = "/cp2/node_modules/svelte/types/index.d.ts", content = real_svelte_dts},
+			{path = "/cp2/src/ActionButton.svelte", content = btn_src},
+			{path = "/cp2/src/Host.svelte", content = host_src},
+		}
+		roots := [2]string{"/cp2/src/ActionButton.svelte", "/cp2/src/Host.svelte"}
+		opts := default_svelte_check_options()
+		opts.load.options.skip_lib_check = true
+		res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag (with-nm ComponentProps): code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "ComponentProps<typeof Comp> must match real svelte@5.63.0 Component<infer Props, any>")
+	}
+
+	// 3. Negative check: invalid prop value against `ComponentProps<typeof ActionButton>` MUST fail!
+	{
+		files := [?]program.Memory_File{
+			{path = "/cp3/node_modules/svelte/package.json", content = real_svelte_pkg},
+			{path = "/cp3/node_modules/svelte/types/index.d.ts", content = real_svelte_dts},
+			{path = "/cp3/src/ActionButton.svelte", content = btn_src},
+			{path = "/cp3/src/BadHost.svelte", content = bad_host_src},
+		}
+		roots := [2]string{"/cp3/src/ActionButton.svelte", "/cp3/src/BadHost.svelte"}
+		opts := default_svelte_check_options()
+		opts.load.options.skip_lib_check = true
+		res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "wrong variant on ComponentProps<typeof ActionButton> must fail")
+	}
+}
+
+@(test)
+test_e2e_svelte_elements_spread_track_mathml_and_state_nonnull :: proc(t: ^testing.T) {
+	// 1. Spreading real svelte/elements HTMLButtonAttributes/HTMLInputAttributes/HTMLAnchorAttributes/SVGAttributes
+	//    + <track> + MathML (<math>, <mrow>, <mfrac>, <mi>, <mn>, <mo>, <msup>) + $state()! class field.
+	pkg_json := `{
+  "name": "svelte",
+  "version": "5.63.0",
+  "exports": {
+    "./elements": { "types": "./elements.d.ts" }
+  }
+}`
+	elements_dts := `type Booleanish = boolean | "true" | "false";
+type EventHandler<E extends Event = Event, T extends EventTarget = Element> = (
+	event: E & { currentTarget: EventTarget & T },
+) => any;
+export interface DOMAttributes<T extends EventTarget> {
+	children?: any;
+	onscroll?: EventHandler<UIEvent, T> | undefined | null;
+	onscrollend?: EventHandler<UIEvent, T> | undefined | null;
+	oncompositionstart?: EventHandler<CompositionEvent, T> | undefined | null;
+	oncompositionupdate?: EventHandler<CompositionEvent, T> | undefined | null;
+	oncompositionend?: EventHandler<CompositionEvent, T> | undefined | null;
+	onclick?: EventHandler<MouseEvent, T> | undefined | null;
+}
+export interface HTMLAttributes<T extends EventTarget> extends DOMAttributes<T> {
+	id?: string | undefined | null;
+	class?: any;
+	title?: string | undefined | null;
+	translate?: "yes" | "no" | "" | undefined | null;
+}
+export interface HTMLButtonAttributes extends HTMLAttributes<HTMLButtonElement> {
+	disabled?: boolean | undefined | null;
+	form?: string | undefined | null;
+	formaction?: string | undefined | null;
+	formenctype?: "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain" | undefined | null;
+	formmethod?: "dialog" | "get" | "post" | "DIALOG" | "GET" | "POST" | undefined | null;
+	formnovalidate?: boolean | undefined | null;
+	formtarget?: string | undefined | null;
+	name?: string | undefined | null;
+	type?: "submit" | "reset" | "button" | undefined | null;
+	value?: string | string[] | number | undefined | null;
+	popovertarget?: string | undefined | null;
+	popovertargetaction?: "toggle" | "show" | "hide" | undefined | null;
+	command?: string | undefined | null;
+	commandfor?: string | undefined | null;
+}
+export interface HTMLInputAttributes extends HTMLAttributes<HTMLInputElement> {
+	type?: string | undefined | null;
+	value?: any;
+	formaction?: string | undefined | null;
+	formmethod?: "dialog" | "get" | "post" | undefined | null;
+}
+export interface HTMLAnchorAttributes extends HTMLAttributes<HTMLAnchorElement> {
+	href?: string | undefined | null;
+	media?: string | undefined | null;
+	ping?: string | undefined | null;
+}
+export interface SVGAttributes<T extends EventTarget> extends DOMAttributes<T> {
+	viewBox?: string | undefined | null;
+	baseProfile?: number | string | undefined | null;
+	autoReverse?: number | string | undefined | null;
+	focusable?: number | string | undefined | null;
+	preserveAlpha?: number | string | undefined | null;
+	"color-interpolation"?: number | string | undefined | null;
+	"flood-color"?: number | string | undefined | null;
+	"lighting-color"?: number | string | undefined | null;
+	"paint-order"?: number | string | undefined | null;
+}
+`
+	comp_src := `<script lang="ts">
+	import type { HTMLAnchorAttributes, HTMLButtonAttributes, HTMLInputAttributes, SVGAttributes } from "svelte/elements";
+	interface Props {
+		btnProps?: HTMLButtonAttributes;
+		inputProps?: HTMLInputAttributes;
+		anchorProps?: HTMLAnchorAttributes;
+		svgProps?: SVGAttributes<SVGSVGElement>;
+	}
+	let { btnProps, inputProps, anchorProps, svgProps }: Props = $props();
+</script>
+<button type="submit" {...btnProps}>Go</button>
+<input {...inputProps} />
+<a {...anchorProps}>Link</a>
+<svg viewBox="0 0 100 50" {...svgProps}>
+	<foreignObject x={0} y={0} width={80} height={40}>
+		<math display="inline">
+			<mrow>
+				<mfrac><mi>p</mi><mn>100</mn></mfrac>
+				<mo>=</mo>
+				<msup><mi>x</mi><mn>2</mn></msup>
+			</mrow>
+		</math>
+	</foreignObject>
+</svg>
+<video controls>
+	<track kind="captions" src="/captions.vtt" srclang="en" label="English" default />
+</video>
+`
+	debounced_ts := `export class Debounced<T> {
+	#current: T = $state()!;
+	#raw: T = $state.raw()!;
+	constructor(init: T) {
+		this.#current = init;
+		this.#raw = init;
+	}
+	get current(): T { return this.#current; }
+	get raw(): T { return this.#raw; }
+}
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/eco/node_modules/svelte/package.json", content = pkg_json},
+			{path = "/eco/node_modules/svelte/elements.d.ts", content = elements_dts},
+			{path = "/eco/src/Matrix.svelte", content = comp_src},
+			{path = "/eco/src/debounced.svelte.ts", content = debounced_ts},
+		}
+		roots := [2]string{"/eco/src/Matrix.svelte", "/eco/src/debounced.svelte.ts"}
+		opts := default_svelte_check_options()
+		opts.load.options.skip_lib_check = true
+		res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in eco matrix test: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "svelte/elements spreads, <track>, MathML, and $state()! must pass with 0 errors")
+	}
+}
+
+@(test)
+test_e2e_invalid_dom_bind_name_rejected_while_valid_and_component_binds_pass :: proc(t: ^testing.T) {
+	// 1. Invalid DOM bindings on native elements MUST emit E[H5155] svelte.bind_invalid_name.
+	bad_dom := `<script lang="ts">
+	let scrollH = $state(0);
+	let winW = $state(0);
+	let elW = $state(0);
+</script>
+<div bind:scrollHeight={scrollH}></div>
+<div bind:innerWidth={winW}></div>
+<svelte:window bind:clientWidth={elW} />
+`
+	{
+		files := [1]program.Memory_File{{path = "/bind1/BadDom.svelte", content = bad_dom}}
+		roots := [1]string{"/bind1/BadDom.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+
+		testing.expect(t, !res.ok && res.has_errors, "invalid DOM bindings must fail")
+		invalid_count := 0
+		saw_scroll_height := false
+		for d in res.diags.items {
+			if d.code == svelte.DIAG_H_SVELTE_INVALID_BIND_NAME {
+				invalid_count += 1
+				if d.found == "scrollHeight" {
+					saw_scroll_height = true
+				}
+			}
+		}
+		testing.expect_value(t, invalid_count, 3)
+		testing.expect(t, saw_scroll_height, "bind:scrollHeight must report svelte.bind_invalid_name")
+	}
+
+	// 2. Valid DOM bindings + custom component `bind:customProp` + custom element `<my-el bind:foo>` MUST pass!
+	child_src := `<script lang="ts">
+	let { customProp = $bindable("a") }: { customProp?: string } = $props();
+</script>
+<span>{customProp}</span>
+`
+	good_src := `<script lang="ts">
+	import Child from "./Child.svelte";
+	let val = $state("hello");
+	let boxW = $state(0);
+	let winW = $state(0);
+	let vis = $state("");
+	let custom = $state("ok");
+	let ceVal = $state("ce");
+</script>
+<svelte:window bind:innerWidth={winW} />
+<svelte:document bind:visibilityState={vis} />
+<div bind:clientWidth={boxW} contenteditable="true" bind:innerHTML={val}></div>
+<input bind:value={val} />
+<Child bind:customProp={custom} />
+<my-widget bind:customProp={ceVal}></my-widget>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/bind2/Child.svelte", content = child_src},
+			{path = "/bind2/Good.svelte", content = good_src},
+		}
+		roots := [2]string{"/bind2/Child.svelte", "/bind2/Good.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in valid bind test: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "valid DOM bindings, custom component bind:, and custom element bind: must pass")
+	}
+}

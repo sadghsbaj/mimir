@@ -2689,3 +2689,145 @@ const item = "server";
 		testing.expect(t, res.ok && !res.has_errors, "locally shadowed/property/typeof references must produce 0 errors")
 	}
 }
+
+// =============================================================================
+// Eco-W4: Real-Ecosystem Astro 7 Fixes (3-Param AstroComponentFactory & <script is:inline>)
+// =============================================================================
+
+@(test)
+test_e2e_astro7_3param_component_factory_and_script_is_inline :: proc(t: ^testing.T) {
+	// 1. Real Astro 7 3-parameter `AstroComponentFactory` (`(result, props, slots) => ...` + `isAstroComponentFactory`)
+	//    must render `<Content />` cleanly, typed 3-param factory must check props, and arbitrary 3-arg functions must fail!
+	factory_dts := `export interface AstroComponentFactory {
+	(result: any, props: any, slots: any): any;
+	isAstroComponentFactory?: boolean;
+	moduleId?: string | undefined;
+}
+export interface TypedAstroFactory {
+	(result: any, props: { heading: string }, slots: any): any;
+	isAstroComponentFactory?: boolean;
+}
+export declare function renderEntry(): Promise<{ Content: AstroComponentFactory; Typed: TypedAstroFactory }>;
+export declare function NotAComponent(a: string, b: number, c: boolean): void;
+`
+	ok_page := `---
+import { renderEntry } from "./factory";
+const { Content, Typed } = await renderEntry();
+---
+<article>
+	<Content />
+	<Content components={{ h1: Content }} />
+	<Typed heading="Guide" />
+</article>
+`
+	bad_page := `---
+import { renderEntry, NotAComponent } from "./factory";
+const { Typed } = await renderEntry();
+---
+<Typed heading={123} />
+<NotAComponent />
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/a7/factory.d.ts", content = factory_dts},
+			{path = "/a7/Ok.astro", content = ok_page},
+		}
+		roots := [1]string{"/a7/Ok.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in AstroComponentFactory ok test: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "3-param AstroComponentFactory (<Content />) must pass cleanly")
+	}
+
+	{
+		files := [?]program.Memory_File{
+			{path = "/a7b/factory.d.ts", content = factory_dts},
+			{path = "/a7b/Bad.astro", content = bad_page},
+		}
+		roots := [1]string{"/a7b/Bad.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && res.has_errors, "wrong prop type on typed factory and arbitrary 3-arg function must fail")
+		saw_prop_err := false
+		saw_arg_count := false
+		for d in res.diags.items {
+			if d.code == diag.DIAG_T_ARG_COUNT_MISMATCH {
+				saw_arg_count = true
+			}
+			if d.code == diag.DIAG_T_TYPE_NOT_ASSIGNABLE || d.code == diag.DIAG_T_ARG_NOT_ASSIGNABLE {
+				saw_prop_err = true
+			}
+		}
+		testing.expect(t, saw_prop_err, "typed 3-param AstroComponentFactory must still type-check props[1]")
+		testing.expect(t, saw_arg_count, "arbitrary 3-param non-component function must still fail with arg_count_mismatch")
+	}
+
+	// 2. `<script is:inline>` bodies are NOT strict-TS-checked when `!checkJs`, while `define:vars` IS checked;
+	//    when `checkJs: true`, `<script is:inline>` bodies ARE checked!
+	inline_ok := `---
+const siteOrigin = "https://example.com";
+---
+<script is:inline define:vars={{ siteOrigin }}>
+	window.__ASTRO_ORIGIN__ = siteOrigin;
+</script>
+`
+	inline_bad_dv := `---
+const siteOrigin = "https://example.com";
+---
+<p>{siteOrigin}</p>
+<script is:inline define:vars={{ missingFrontmatterVar }}>
+	window.__ASTRO_ORIGIN__ = missingFrontmatterVar;
+</script>
+`
+	// 2a. Default (`checkJs = false`): `<script is:inline>` body passes!
+	{
+		files := [1]program.Memory_File{{path = "/inl/Layout.astro", content = inline_ok}}
+		roots := [1]string{"/inl/Layout.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in <script is:inline> (!checkJs): code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "<script is:inline> body must not be strict-TS-checked when !checkJs")
+	}
+
+	// 2b. Default (`checkJs = false`): `define:vars={{ missingFrontmatterVar }}` MUST STILL fail!
+	{
+		files := [1]program.Memory_File{{path = "/inl/BadDv.astro", content = inline_bad_dv}}
+		roots := [1]string{"/inl/BadDv.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && res.has_errors, "define:vars expression on <script is:inline> must still be checked against frontmatter")
+		saw_missing := false
+		for d in res.diags.items {
+			if d.code == diag.DIAG_T_CANNOT_FIND_NAME && d.found == "missingFrontmatterVar" {
+				saw_missing = true
+			}
+		}
+		testing.expect(t, saw_missing, "missing define:vars identifier must emit cannot_find_name")
+	}
+
+	// 2c. Explicit `checkJs = true`: `<script is:inline>` body IS type-checked and flags `window.__ASTRO_ORIGIN__`!
+	{
+		files := [1]program.Memory_File{{path = "/inl/CheckJs.astro", content = inline_ok}}
+		roots := [1]string{"/inl/CheckJs.astro"}
+		opts := default_astro_check_options()
+		opts.load.options.check_js = true
+		res := check_astro_memory(files[:], roots[:], opts, context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && res.has_errors, "<script is:inline> body must be checked when checkJs: true")
+		saw_prop_err := false
+		for d in res.diags.items {
+			if d.code == diag.DIAG_T_PROPERTY_NOT_EXIST && d.found == "__ASTRO_ORIGIN__" {
+				saw_prop_err = true
+			}
+		}
+		testing.expect(t, saw_prop_err, "checkJs: true must report property_not_exist on window.__ASTRO_ORIGIN__")
+	}
+}

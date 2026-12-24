@@ -286,8 +286,69 @@ _is_astro_dynamic_tag_type :: proc(c: ^Checker, type_id: ct.Type_Id) -> bool {
 }
 
 // =============================================================================
-// Svelte 5 / Multi-Framework Component Signature Detection & Normalization
+// Svelte 5 / Astro 7 / Multi-Framework Component Signature Detection & Normalization
 // =============================================================================
+
+// Detect whether a 3-parameter call signature follows Astro 7's `AstroComponentFactory`:
+// `(result: any, props: any, slots: any) => AstroFactoryReturnValue | Promise<AstroFactoryReturnValue>`
+// (used by `const { Content } = await render(entry)` and `@astrojs/runtime` `AstroComponentFactory`).
+@(private = "file", require_results)
+_is_astro_component_factory_signature :: proc(
+	c: ^Checker,
+	comp_t: ct.Type_Id,
+	sig: ^ct.Signature,
+) -> bool {
+	if sig == nil || sig.has_rest || len(sig.params) != 3 {
+		return false
+	}
+
+	// 1. Structural Astro `AstroComponentFactory` marker (`isAstroComponentFactory` property)
+	//    or interface symbol named `AstroComponentFactory`.
+	if _has_astro_component_factory_marker(c, comp_t) || _type_symbol_is_named(c, comp_t, "AstroComponentFactory") {
+		return true
+	}
+
+	// 2. Canonical 3-param Astro factory parameter names `(result, props, slots)`.
+	p0 := sig.params[0]
+	p1 := sig.params[1]
+	p2 := sig.params[2]
+	if p0.name != str.ATOM_NONE && p1.name != str.ATOM_NONE && p2.name != str.ATOM_NONE {
+		if atom_str(c, p0.name) == "result" && atom_str(c, p1.name) == "props" && atom_str(c, p2.name) == "slots" {
+			return true
+		}
+	}
+
+	return false
+}
+
+@(private = "file", require_results)
+_has_astro_component_factory_marker :: proc(c: ^Checker, comp_t: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 4 || comp_t == ct.TYPE_NONE || comp_t == ct.TYPE_ERROR {
+		return false
+	}
+	#partial switch ct.store_kind(&c.store, comp_t) {
+	case .Object:
+		ensure_object_members_resolved(c, comp_t)
+		obj := ct.store_object(&c.store, comp_t)
+		if obj == nil {
+			return false
+		}
+		for p in ct.object_props(&c.store, obj) {
+			if atom_str(c, p.name) == "isAstroComponentFactory" {
+				return true
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, comp_t); inter != nil {
+			for m in inter.types {
+				if _has_astro_component_factory_marker(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // Detect whether a 2-parameter call signature follows Svelte 5's `(internals, props) => Exports`
 // convention (as opposed to React's `(props, ctx?) => ReactNode`, Vue's `(props, ctx) => VNode`,
@@ -452,7 +513,10 @@ _astro_extract_props_from_sig :: proc(
 	if _is_svelte5_component_signature(c, comp_t, sig) {
 		return sig.params[1].type_id, true
 	}
-	// Reject arbitrary multi-argument functions that are not Svelte 5 components.
+	if _is_astro_component_factory_signature(c, comp_t, sig) {
+		return sig.params[1].type_id, true
+	}
+	// Reject arbitrary multi-argument functions that are not Svelte 5 or AstroComponentFactory components.
 	if sig.min_arg_count > 1 {
 		return ct.TYPE_NONE, false
 	}
