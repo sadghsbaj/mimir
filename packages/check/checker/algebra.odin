@@ -21,15 +21,40 @@ TEMPLATE_CROSS_PRODUCT_CAP :: 100_000
 TUPLE_DISTRIBUTION_CAP :: 256
 MAX_TUPLE_ELEMENTS :: 10_000
 MAX_TEMPLATE_STRING_BYTES :: 262_144
+MAX_TEMPLATE_EXPANSION_BYTES :: 4 * 1024 * 1024
 MAX_TEMPLATE_LITERAL_PLACEHOLDERS :: 512
+MAX_MAPPED_OBJECT_PROPS :: 16_384
 MAX_MAPPED_EVAL_DEPTH :: 16
 MAX_RECURSIVE_MAPPED_EVAL_DEPTH :: 2
 MAX_CHECKER_TYPES :: 1_000_000
 MAX_CHECKER_BYTES :: uint(512 * mem.Megabyte)
 
 @(private = "package")
+_abort_file_complexity :: proc(c: ^Checker, span: sp.Span, tag: string) {
+	if c == nil {
+		return
+	}
+	c.file_aborted = true
+	if c.diags == nil || c.file_abort_diag_emitted {
+		return
+	}
+	c.file_abort_diag_emitted = true
+	c.complexity_limit_emitted = true
+	emit_diag(
+		c,
+		c.cur_file,
+		span,
+		diag.DIAG_T_TYPE_COMPLEXITY_LIMIT,
+		tag,
+		"",
+		"",
+		"type instantiation is excessively deep and possibly infinite",
+	)
+}
+
+@(private = "package")
 _emit_complexity_limit_once :: proc(c: ^Checker, span: sp.Span, tag: string) {
-	if c == nil || c.diags == nil || c.complexity_limit_emitted {
+	if c == nil || c.diags == nil || c.complexity_limit_emitted || c.file_abort_diag_emitted {
 		return
 	}
 	c.complexity_limit_emitted = true
@@ -50,17 +75,29 @@ _bump_instantiation_budget :: proc(c: ^Checker, span: sp.Span = {}) -> bool {
 	if c == nil {
 		return true
 	}
-	if c.oom {
+	if c.oom || c.file_aborted || c.store.budget_exceeded {
+		if c.store.budget_exceeded && !c.oom {
+			c.oom = true
+			_emit_complexity_limit_once(c, span, "checker_memory_limit")
+		}
 		return false
 	}
 	c.instantiation_count += 1
+	c.file_instantiation_count += 1
+	if c.file_instantiation_count > FILE_INSTANTIATION_BUDGET {
+		_abort_file_complexity(c, span, "file_instantiation_budget_limit")
+		return false
+	}
 	if c.instantiation_count > INSTANTIATION_COUNT_BUDGET {
 		_emit_complexity_limit_once(c, span, "instantiation_budget_limit")
 		return false
 	}
-	if (c.instantiation_count & 4095) == 0 {
-		if ct.store_type_count(&c.store) > MAX_CHECKER_TYPES || checker_estimated_bytes(c) > MAX_CHECKER_BYTES {
+	if (c.file_instantiation_count & 4095) == 0 {
+		max_types := int(c.store.max_types) if c.store.max_types > 0 else MAX_CHECKER_TYPES
+		max_bytes := c.store.max_bytes if c.store.max_bytes > 0 else MAX_CHECKER_BYTES
+		if ct.store_type_count(&c.store) > max_types || checker_estimated_bytes(c) > max_bytes {
 			c.oom = true
+			c.store.budget_exceeded = true
 			_emit_complexity_limit_once(c, span, "checker_memory_limit")
 			return false
 		}
@@ -1234,7 +1271,7 @@ eval_tuple_type :: proc(
 LAZY_MAPPED_INIT_CAP :: u32(32)
 
 @(private = "file")
-LAZY_MAPPED_MAX_CAP :: u32(1) << 22
+LAZY_MAPPED_MAX_CAP :: u32(1) << 19
 
 @(private = "package")
 _lazy_mapped_table_destroy :: proc(tbl: ^Lazy_Mapped_Table) {
@@ -2509,10 +2546,17 @@ eval_mapped_type :: proc(
 	}
 
 	for k in keys {
-		if _should_abort_instantiation(c, hits_before) {
+		if !_bump_instantiation_budget(c) || _should_abort_instantiation(c, hits_before) {
 			if md_abort := ct.store_mapped(&c.store, mapped_id); md_abort != nil {
 				md_abort.resolved_object = ct.TYPE_NONE
 			}
+			return ct.TYPE_ERROR
+		}
+		if len(c.member_builder.props) - mb_mark.props_base >= MAX_MAPPED_OBJECT_PROPS {
+			if md_abort := ct.store_mapped(&c.store, mapped_id); md_abort != nil {
+				md_abort.resolved_object = ct.TYPE_NONE
+			}
+			_emit_complexity_limit_once(c, {}, "mapped_object_prop_limit")
 			return ct.TYPE_ERROR
 		}
 		bind_key := ct.TYPE_ANY if is_any_constraint else k
@@ -2582,6 +2626,25 @@ eval_mapped_type :: proc(
 		}
 
 		for ok_id in out_keys {
+			if !_bump_instantiation_budget(c) {
+				if len(out_keys_buf) > 0 {
+					delete(out_keys_buf, c.heap_alloc)
+				}
+				if md_abort := ct.store_mapped(&c.store, mapped_id); md_abort != nil {
+					md_abort.resolved_object = ct.TYPE_NONE
+				}
+				return ct.TYPE_ERROR
+			}
+			if len(c.member_builder.props) - mb_mark.props_base >= MAX_MAPPED_OBJECT_PROPS {
+				if len(out_keys_buf) > 0 {
+					delete(out_keys_buf, c.heap_alloc)
+				}
+				if md_abort := ct.store_mapped(&c.store, mapped_id); md_abort != nil {
+					md_abort.resolved_object = ct.TYPE_NONE
+				}
+				_emit_complexity_limit_once(c, {}, "mapped_object_prop_limit")
+				return ct.TYPE_ERROR
+			}
 			if idx_key := _mapped_key_index_signature_kind(c, ok_id); idx_key != ct.TYPE_NONE {
 				is_ro := data.readonly_mod == .Add
 				if data.readonly_mod == .None && homomorphic_src != ct.TYPE_NONE {
@@ -8612,12 +8675,36 @@ eval_template_literal_type :: proc(
 		delete(results, c.heap_alloc)
 	}
 
+	cumulative_bytes := 0
 	for out_i in 0 ..< int(product) {
+		if (out_i & 63) == 0 && !_bump_instantiation_budget(c, span) {
+			return ct.TYPE_ERROR
+		}
 		for s in 0 ..< n_slots {
 			combo[s] = slot_opts[s][indices[s]]
 		}
 		res_i := _eval_single_template_literal(c, texts, combo, span)
 		if res_i == ct.TYPE_ERROR {
+			return ct.TYPE_ERROR
+		}
+		if lit := ct.store_literal(&c.store, res_i); lit != nil {
+			cumulative_bytes += len(lit.raw_text)
+		} else if tpl := ct.store_template_literal(&c.store, res_i); tpl != nil {
+			for seg in tpl.texts {
+				cumulative_bytes += len(seg)
+			}
+		}
+		if cumulative_bytes > MAX_TEMPLATE_EXPANSION_BYTES {
+			emit_diag(
+				c,
+				c.cur_file,
+				span,
+				diag.DIAG_T_TYPE_COMPLEXITY_LIMIT,
+				"template_expansion_bytes_limit",
+				"",
+				"",
+				"template literal union expansion exceeds byte limit",
+			)
 			return ct.TYPE_ERROR
 		}
 		results[out_i] = res_i

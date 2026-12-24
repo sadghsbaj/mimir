@@ -2159,7 +2159,50 @@ _infer_non_sensitive_subexprs :: proc(
 				}
 			}
 		}
+		// Pre-scan once in O(P) to avoid O(P^2) sibling scans on large object literals (> 32 props).
+		has_any_ctx_prop := false
+		for pk2 in e.properties {
+			if op2, is_op2 := pk2.(^ast.Object_Property); is_op2 && op2 != nil && op2.value != nil && _is_context_sensitive_expr(op2.value) {
+				has_any_ctx_prop = true
+				break
+			}
+		}
+		ctx_prop_targets: [32]ct.Type_Id = ---
+		ctx_prop_targets_n := 0
+		ctx_prop_targets_precomputed := false
+		if has_any_ctx_prop && len(e.properties) > 32 {
+			ctx_prop_targets_precomputed = true
+			for pk2 in e.properties {
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				op2, is_op2 := pk2.(^ast.Object_Property)
+				if !is_op2 || op2 == nil || op2.value == nil || !_is_context_sensitive_expr(op2.value) {
+					continue
+				}
+				ka2, ok2 := _property_key_atom(c, file_id, ast.object_property_key(op2), .Computed in op2.flags)
+				if !ok2 || ka2 == str.ATOM_NONE {
+					continue
+				}
+				if pt2, has_pt2 := _get_inference_target_property(c, target, ka2); has_pt2 && _find_inference_info(infos, pt2) != nil {
+					seen := false
+					for idx in 0 ..< ctx_prop_targets_n {
+						if ctx_prop_targets[idx] == pt2 {
+							seen = true
+							break
+						}
+					}
+					if !seen && ctx_prop_targets_n < len(ctx_prop_targets) {
+						ctx_prop_targets[ctx_prop_targets_n] = pt2
+						ctx_prop_targets_n += 1
+					}
+				}
+			}
+		}
 		for pk in e.properties {
+			if c.oom || c.file_aborted || c.store.budget_exceeded {
+				return
+			}
 			op, is_op := pk.(^ast.Object_Property)
 			if !is_op || op == nil || op.value == nil {
 				continue
@@ -2176,20 +2219,29 @@ _infer_non_sensitive_subexprs :: proc(
 				// Do NOT prematurely infer a naked type parameter `SE` from a non-sensitive property
 				// if a context-sensitive sibling property in the same object literal directly targets `SE`
 				// (would lock `SE` and lose `SE`'s constraint before Pass 2 contextualizes the sibling!).
-				if _find_inference_info(infos, prop_target) != nil {
+				if has_any_ctx_prop && _find_inference_info(infos, prop_target) != nil {
 					sibling_targets_same := false
-					for pk2 in e.properties {
-						op2, is_op2 := pk2.(^ast.Object_Property)
-						if !is_op2 || op2 == nil || op2.value == nil || !_is_context_sensitive_expr(op2.value) {
-							continue
+					if ctx_prop_targets_precomputed {
+						for idx in 0 ..< ctx_prop_targets_n {
+							if ctx_prop_targets[idx] == prop_target {
+								sibling_targets_same = true
+								break
+							}
 						}
-						ka2, ok2 := _property_key_atom(c, file_id, ast.object_property_key(op2), .Computed in op2.flags)
-						if !ok2 || ka2 == str.ATOM_NONE {
-							continue
-						}
-						if pt2, has_pt2 := _get_inference_target_property(c, target, ka2); has_pt2 && pt2 == prop_target {
-							sibling_targets_same = true
-							break
+					} else {
+						for pk2 in e.properties {
+							op2, is_op2 := pk2.(^ast.Object_Property)
+							if !is_op2 || op2 == nil || op2.value == nil || !_is_context_sensitive_expr(op2.value) {
+								continue
+							}
+							ka2, ok2 := _property_key_atom(c, file_id, ast.object_property_key(op2), .Computed in op2.flags)
+							if !ok2 || ka2 == str.ATOM_NONE {
+								continue
+							}
+							if pt2, has_pt2 := _get_inference_target_property(c, target, ka2); has_pt2 && pt2 == prop_target {
+								sibling_targets_same = true
+								break
+							}
 						}
 					}
 					if sibling_targets_same {

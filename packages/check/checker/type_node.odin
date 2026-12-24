@@ -1785,7 +1785,7 @@ _instantiate_type_alias_body :: proc(
 	}
 
 	// Runaway recursive generic alias depth limit (silent inside non-reporting relater probes).
-	if c.oom {
+	if c.oom || c.file_aborted || c.store.budget_exceeded {
 		c.instantiation_limit_hits += 1
 		return ct.TYPE_ERROR
 	}
@@ -3798,7 +3798,7 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int)
 INST_MEMO_INIT_CAP :: u32(64)
 
 @(private = "file")
-INST_MEMO_MAX_CAP :: u32(1) << 24
+INST_MEMO_MAX_CAP :: u32(1) << 21
 
 @(private = "package")
 _inst_memo_init :: proc(m: ^Inst_Memo_Cache, allocator: mem.Allocator) {
@@ -3826,6 +3826,8 @@ _inst_memo_destroy :: proc(m: ^Inst_Memo_Cache) {
 _can_cache_canonical :: #force_inline proc "contextless" (c: ^Checker, hits_before: u32) -> bool {
 	return c.instantiation_limit_hits == hits_before &&
 		!c.oom &&
+		!c.file_aborted &&
+		!c.store.budget_exceeded &&
 		c.instantiation_count <= INSTANTIATION_COUNT_BUDGET &&
 		c.resolving_type_alias_depth == 0 &&
 		len(c.pending_deferred_types) == 0 &&
@@ -3836,6 +3838,8 @@ _can_cache_canonical :: #force_inline proc "contextless" (c: ^Checker, hits_befo
 _can_steady_cache :: #force_inline proc "contextless" (c: ^Checker, hits_before: u32) -> bool {
 	return c.instantiation_limit_hits == hits_before &&
 		!c.oom &&
+		!c.file_aborted &&
+		!c.store.budget_exceeded &&
 		c.instantiation_count <= INSTANTIATION_COUNT_BUDGET &&
 		len(c.pending_deferred_types) == 0 &&
 		c.unpopulated_inst_shells == 0 &&
@@ -4496,7 +4500,7 @@ _alias_inst_cache_put :: proc(
 
 @(private = "package", require_results)
 _should_abort_instantiation :: #force_inline proc "contextless" (c: ^Checker, hits_before: u32) -> bool {
-	if c.oom {
+	if c.oom || c.file_aborted || c.store.budget_exceeded {
 		return true
 	}
 	delta := c.instantiation_limit_hits - hits_before
@@ -4527,7 +4531,7 @@ instantiate_type :: proc(
 	case .Intrinsic, .Literal, .Unique_Symbol:
 		return type_id
 	case .Type_Parameter:
-		if c.oom {
+		if c.oom || c.file_aborted || c.store.budget_exceeded {
 			c.instantiation_limit_hits += 1
 			return ct.TYPE_ERROR
 		}
@@ -4597,7 +4601,7 @@ instantiate_type :: proc(
 		is_generative = (.Reference in h.object_flags) || h.alias_symbol != binder.SYMBOL_ID_NONE
 	}
 
-	if c.oom {
+	if c.oom || c.file_aborted || c.store.budget_exceeded {
 		c.instantiation_limit_hits += 1
 		return ct.TYPE_ERROR
 	}
@@ -6503,6 +6507,9 @@ _instantiate_object_type :: proc(
 			}
 			eff_mapper = combined
 		}
+		if cached, hit := _inst_memo_get(&c.inst_memo, base_target, eff_mapper); hit {
+			return cached, false
+		}
 		new_flags := (orig_flags - {.Fresh_Literal, .Members_Resolved, .Members_Resolving, .Contains_Type_Variables_Computed, .Contains_Type_Variables}) | {.Instantiated, .Base_Types_Resolved}
 		new_id, err := ct.make_object_type(&c.store, new_flags, orig_sym, orig_name)
 		if err != nil {
@@ -6512,6 +6519,10 @@ _instantiate_object_type :: proc(
 		nobj.decl = orig_decl
 		nobj.target = base_target
 		nobj.mapper = eff_mapper
+		if base_target != type_id && !c.oom && !c.file_aborted && !c.store.budget_exceeded &&
+			c.resolving_type_alias_depth == 0 && len(c.pending_deferred_types) == 0 && c.unpopulated_inst_shells == 0 {
+			_inst_memo_put(&c.inst_memo, base_target, eff_mapper, new_id)
+		}
 		return new_id, false
 	}
 	for &entry in c.instantiating_objects {
@@ -9011,6 +9022,9 @@ _mapped_name_type_is_subset_of_param :: proc(
 	param_t: ct.Type_Id,
 	depth: int,
 ) -> bool {
+	if c == nil || c.oom || c.file_aborted || c.store.budget_exceeded {
+		return false
+	}
 	if depth >= 6 || name_t == ct.TYPE_NONE || name_t == ct.TYPE_NEVER {
 		return true
 	}
@@ -9029,7 +9043,13 @@ _mapped_name_type_is_subset_of_param :: proc(
 			_mapped_name_type_is_subset_of_param(c, f_br, param_t, depth + 1)
 	case .Union:
 		if u := ct.store_union(&c.store, name_t); u != nil && len(u.types) > 0 {
+			if len(u.types) > 256 {
+				return false
+			}
 			for m in u.types {
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return false
+				}
 				if !_mapped_name_type_is_subset_of_param(c, m, param_t, depth + 1) {
 					return false
 				}
@@ -9049,7 +9069,7 @@ _is_remapped_key_subset :: proc(
 	key_t: ct.Type_Id,
 	depth: int,
 ) -> bool {
-	if depth >= 4 || idx_t == ct.TYPE_NONE || idx_t == ct.TYPE_ERROR {
+	if c == nil || c.oom || c.file_aborted || c.store.budget_exceeded || depth >= 4 || idx_t == ct.TYPE_NONE || idx_t == ct.TYPE_ERROR {
 		return false
 	}
 	if is_type_assignable_to(c, idx_t, key_t) {
@@ -9084,7 +9104,13 @@ _is_remapped_key_subset :: proc(
 		}
 	case .Union:
 		if u := ct.store_union(&c.store, idx_t); u != nil && len(u.types) > 0 {
+			if len(u.types) > 256 {
+				return false
+			}
 			for m in u.types {
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return false
+				}
 				if !_is_remapped_key_subset(c, m, key_t, depth + 1) {
 					return false
 				}
@@ -10346,105 +10372,127 @@ _check_deferred_conditional_branches :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	tn: ast.Ts_Type,
+	depth: int = 0,
 ) {
-	if c == nil || c.diags == nil || tn == nil {
+	if c == nil || c.diags == nil || tn == nil || c.oom || c.file_aborted || c.store.budget_exceeded || depth >= MAX_EVAL_DEPTH {
 		return
 	}
 	#partial switch n in tn {
 	case ^ast.Ts_Conditional_Type:
-		_check_conditional_type_node(c, file_id, n, in_branch = false)
+		_check_conditional_type_node(c, file_id, n, in_branch = false, depth = depth + 1)
 	case ^ast.Ts_Parenthesized_Type:
 		if n != nil {
-			_check_deferred_conditional_branches(c, file_id, n.type_annotation)
+			_check_deferred_conditional_branches(c, file_id, n.type_annotation, depth + 1)
 		}
 	case ^ast.Ts_Array_Type:
 		if n != nil {
-			_check_deferred_conditional_branches(c, file_id, n.element_type)
+			_check_deferred_conditional_branches(c, file_id, n.element_type, depth + 1)
 		}
 	case ^ast.Ts_Type_Operator:
 		if n != nil {
-			_check_deferred_conditional_branches(c, file_id, n.type_annotation)
+			_check_deferred_conditional_branches(c, file_id, n.type_annotation, depth + 1)
 		}
 	case ^ast.Ts_Union_Type:
 		if n != nil {
 			for sub in n.types {
-				_check_deferred_conditional_branches(c, file_id, sub)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_deferred_conditional_branches(c, file_id, sub, depth + 1)
 			}
 		}
 	case ^ast.Ts_Intersection_Type:
 		if n != nil {
 			for sub in n.types {
-				_check_deferred_conditional_branches(c, file_id, sub)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_deferred_conditional_branches(c, file_id, sub, depth + 1)
 			}
 		}
 	case ^ast.Ts_Tuple_Type:
 		if n != nil {
 			for el in n.element_types {
-				_check_branch_tuple_elem(c, file_id, el, in_branch = false)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_branch_tuple_elem(c, file_id, el, in_branch = false, depth = depth + 1)
 			}
 		}
 	case ^ast.Ts_Named_Tuple_Member:
 		if n != nil {
-			_check_branch_tuple_elem(c, file_id, n.element_type, in_branch = false)
+			_check_branch_tuple_elem(c, file_id, n.element_type, in_branch = false, depth = depth + 1)
 		}
 	case ^ast.Ts_Type_Reference:
 		if n != nil && n.type_arguments != nil {
 			for arg in n.type_arguments.params {
-				_check_deferred_conditional_branches(c, file_id, arg)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_deferred_conditional_branches(c, file_id, arg, depth + 1)
 			}
 		}
 	case ^ast.Ts_Type_Query:
 		if n != nil && n.type_arguments != nil {
 			for arg in n.type_arguments.params {
-				_check_deferred_conditional_branches(c, file_id, arg)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_deferred_conditional_branches(c, file_id, arg, depth + 1)
 			}
 		}
 	case ^ast.Ts_Import_Type:
 		if n != nil && n.type_arguments != nil {
 			for arg in n.type_arguments.params {
-				_check_deferred_conditional_branches(c, file_id, arg)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_deferred_conditional_branches(c, file_id, arg, depth + 1)
 			}
 		}
 	case ^ast.Ts_Indexed_Access_Type:
 		if n != nil {
-			_check_deferred_conditional_branches(c, file_id, n.object_type)
-			_check_deferred_conditional_branches(c, file_id, n.index_type)
+			_check_deferred_conditional_branches(c, file_id, n.object_type, depth + 1)
+			_check_deferred_conditional_branches(c, file_id, n.index_type, depth + 1)
 		}
 	case ^ast.Ts_Template_Literal_Type:
 		if n != nil {
 			for sub in n.types {
-				_check_deferred_conditional_branches(c, file_id, sub)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_deferred_conditional_branches(c, file_id, sub, depth + 1)
 			}
 		}
 	case ^ast.Ts_Mapped_Type:
-		_check_branch_mapped_type(c, file_id, n, in_branch = false)
+		_check_branch_mapped_type(c, file_id, n, in_branch = false, depth = depth + 1)
 	case ^ast.Ts_Function_Type:
 		if n != nil {
-			_check_branch_fn_parts(c, file_id, n.type_parameters, n.this_param, n.params, n.return_type, in_branch = false)
+			_check_branch_fn_parts(c, file_id, n.type_parameters, n.this_param, n.params, n.return_type, in_branch = false, depth = depth + 1)
 		}
 	case ^ast.Ts_Constructor_Type:
 		if n != nil {
-			_check_branch_fn_parts(c, file_id, n.type_parameters, nil, n.params, n.return_type, in_branch = false)
+			_check_branch_fn_parts(c, file_id, n.type_parameters, nil, n.params, n.return_type, in_branch = false, depth = depth + 1)
 		}
 	case ^ast.Ts_Type_Literal:
 		if n != nil {
-			_check_branch_type_literal(c, file_id, n, in_branch = false)
+			_check_branch_type_literal(c, file_id, n, in_branch = false, depth = depth + 1)
 		}
 	case ^ast.Ts_Infer_Type:
 		if n != nil && n.type_parameter != nil && n.type_parameter.constraint != nil {
-			_check_deferred_conditional_branches(c, file_id, n.type_parameter.constraint)
+			_check_deferred_conditional_branches(c, file_id, n.type_parameter.constraint, depth + 1)
 		}
 	case ^ast.Ts_Type_Predicate:
 		if n != nil && n.type_annotation != nil {
-			_check_deferred_conditional_branches(c, file_id, n.type_annotation)
+			_check_deferred_conditional_branches(c, file_id, n.type_annotation, depth + 1)
 		}
 	case ^ast.Jsdoc_Nullable_Type:
 		if n != nil {
-			_check_deferred_conditional_branches(c, file_id, n.type_annotation)
+			_check_deferred_conditional_branches(c, file_id, n.type_annotation, depth + 1)
 		}
 	case ^ast.Jsdoc_Non_Nullable_Type:
 		if n != nil {
-			_check_deferred_conditional_branches(c, file_id, n.type_annotation)
+			_check_deferred_conditional_branches(c, file_id, n.type_annotation, depth + 1)
 		}
 	}
 }
@@ -10455,8 +10503,9 @@ _check_conditional_type_node :: proc(
 	file_id: binder.File_Id,
 	n: ^ast.Ts_Conditional_Type,
 	in_branch: bool,
+	depth: int = 0,
 ) {
-	if n == nil {
+	if n == nil || c.oom || c.file_aborted || c.store.budget_exceeded || depth >= MAX_EVAL_DEPTH {
 		return
 	}
 	// Ensure `infer` parameters in `extends_type` are registered with their constraints
@@ -10474,11 +10523,11 @@ _check_conditional_type_node :: proc(
 	}
 
 	if in_branch {
-		_check_branch_type_node(c, file_id, n.check_type)
-		_check_branch_type_node(c, file_id, n.extends_type)
+		_check_branch_type_node(c, file_id, n.check_type, depth + 1)
+		_check_branch_type_node(c, file_id, n.extends_type, depth + 1)
 	} else {
-		_check_deferred_conditional_branches(c, file_id, n.check_type)
-		_check_deferred_conditional_branches(c, file_id, n.extends_type)
+		_check_deferred_conditional_branches(c, file_id, n.check_type, depth + 1)
+		_check_deferred_conditional_branches(c, file_id, n.extends_type, depth + 1)
 	}
 
 	// Push conditional-branch flow narrowing entry for `true_type` (skipping `extends unknown`/`any`).
@@ -10526,10 +10575,10 @@ _check_conditional_type_node :: proc(
 			}
 		}
 
-		_check_branch_type_node(c, file_id, n.true_type)
+		_check_branch_type_node(c, file_id, n.true_type, depth + 1)
 	}
 
-	_check_branch_type_node(c, file_id, n.false_type)
+	_check_branch_type_node(c, file_id, n.false_type, depth + 1)
 }
 
 // Zero-alloc AST fast-path predicates to avoid calling `get_type_from_type_node` & Cartesian
@@ -10797,21 +10846,25 @@ _check_branch_type_node :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	tn: ast.Ts_Type,
+	depth: int = 0,
 ) {
-	if c == nil || c.diags == nil || tn == nil {
+	if c == nil || c.diags == nil || tn == nil || c.oom || c.file_aborted || c.store.budget_exceeded || depth >= MAX_EVAL_DEPTH {
 		return
 	}
 	#partial switch n in tn {
 	case ^ast.Ts_Conditional_Type:
-		_check_conditional_type_node(c, file_id, n, in_branch = true)
+		_check_conditional_type_node(c, file_id, n, in_branch = true, depth = depth + 1)
 
 	case ^ast.Ts_Type_Reference:
-		_check_branch_type_ref(c, file_id, n)
+		_check_branch_type_ref(c, file_id, n, depth + 1)
 
 	case ^ast.Ts_Template_Literal_Type:
 		if n != nil {
 			for sub in n.types {
-				_check_branch_type_node(c, file_id, sub)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_branch_type_node(c, file_id, sub, depth + 1)
 				if _is_trivially_valid_template_ast(sub) {
 					continue
 				}
@@ -10824,12 +10877,15 @@ _check_branch_type_node :: proc(
 		}
 
 	case ^ast.Ts_Mapped_Type:
-		_check_branch_mapped_type(c, file_id, n, in_branch = true)
+		_check_branch_mapped_type(c, file_id, n, in_branch = true, depth = depth + 1)
 
 	case ^ast.Ts_Indexed_Access_Type:
 		if n != nil {
-			_check_branch_type_node(c, file_id, n.object_type)
-			_check_branch_type_node(c, file_id, n.index_type)
+			_check_branch_type_node(c, file_id, n.object_type, depth + 1)
+			_check_branch_type_node(c, file_id, n.index_type, depth + 1)
+			if c.oom || c.file_aborted || c.store.budget_exceeded {
+				return
+			}
 			saved_diags := c.diags
 			c.diags = nil
 			obj_t := get_type_from_type_node(c, file_id, n.object_type)
@@ -10840,92 +10896,107 @@ _check_branch_type_node :: proc(
 
 	case ^ast.Ts_Function_Type:
 		if n != nil {
-			_check_branch_fn_parts(c, file_id, n.type_parameters, n.this_param, n.params, n.return_type, in_branch = true)
+			_check_branch_fn_parts(c, file_id, n.type_parameters, n.this_param, n.params, n.return_type, in_branch = true, depth = depth + 1)
 		}
 
 	case ^ast.Ts_Constructor_Type:
 		if n != nil {
-			_check_branch_fn_parts(c, file_id, n.type_parameters, nil, n.params, n.return_type, in_branch = true)
+			_check_branch_fn_parts(c, file_id, n.type_parameters, nil, n.params, n.return_type, in_branch = true, depth = depth + 1)
 		}
 
 	case ^ast.Ts_Type_Literal:
 		if n != nil {
-			_check_branch_type_literal(c, file_id, n, in_branch = true)
+			_check_branch_type_literal(c, file_id, n, in_branch = true, depth = depth + 1)
 		}
 
 	case ^ast.Ts_Parenthesized_Type:
 		if n != nil {
-			_check_branch_type_node(c, file_id, n.type_annotation)
+			_check_branch_type_node(c, file_id, n.type_annotation, depth + 1)
 		}
 
 	case ^ast.Ts_Array_Type:
 		if n != nil {
-			_check_branch_type_node(c, file_id, n.element_type)
+			_check_branch_type_node(c, file_id, n.element_type, depth + 1)
 		}
 
 	case ^ast.Ts_Type_Operator:
 		if n != nil {
-			_check_branch_type_node(c, file_id, n.type_annotation)
+			_check_branch_type_node(c, file_id, n.type_annotation, depth + 1)
 		}
 
 	case ^ast.Ts_Union_Type:
 		if n != nil {
 			for sub in n.types {
-				_check_branch_type_node(c, file_id, sub)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_branch_type_node(c, file_id, sub, depth + 1)
 			}
 		}
 
 	case ^ast.Ts_Intersection_Type:
 		if n != nil {
 			for sub in n.types {
-				_check_branch_type_node(c, file_id, sub)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_branch_type_node(c, file_id, sub, depth + 1)
 			}
 		}
 
 	case ^ast.Ts_Tuple_Type:
 		if n != nil {
 			for el in n.element_types {
-				_check_branch_tuple_elem(c, file_id, el, in_branch = true)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_branch_tuple_elem(c, file_id, el, in_branch = true, depth = depth + 1)
 			}
 		}
 
 	case ^ast.Ts_Named_Tuple_Member:
 		if n != nil {
-			_check_branch_tuple_elem(c, file_id, n.element_type, in_branch = true)
+			_check_branch_tuple_elem(c, file_id, n.element_type, in_branch = true, depth = depth + 1)
 		}
 
 	case ^ast.Ts_Type_Query:
 		if n != nil && n.type_arguments != nil {
 			for arg in n.type_arguments.params {
-				_check_branch_type_node(c, file_id, arg)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_branch_type_node(c, file_id, arg, depth + 1)
 			}
 		}
 
 	case ^ast.Ts_Import_Type:
 		if n != nil && n.type_arguments != nil {
 			for arg in n.type_arguments.params {
-				_check_branch_type_node(c, file_id, arg)
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
+				_check_branch_type_node(c, file_id, arg, depth + 1)
 			}
 		}
 
 	case ^ast.Ts_Infer_Type:
 		if n != nil && n.type_parameter != nil && n.type_parameter.constraint != nil {
-			_check_branch_type_node(c, file_id, n.type_parameter.constraint)
+			_check_branch_type_node(c, file_id, n.type_parameter.constraint, depth + 1)
 		}
 
 	case ^ast.Ts_Type_Predicate:
 		if n != nil && n.type_annotation != nil {
-			_check_branch_type_node(c, file_id, n.type_annotation)
+			_check_branch_type_node(c, file_id, n.type_annotation, depth + 1)
 		}
 
 	case ^ast.Jsdoc_Nullable_Type:
 		if n != nil {
-			_check_branch_type_node(c, file_id, n.type_annotation)
+			_check_branch_type_node(c, file_id, n.type_annotation, depth + 1)
 		}
 
 	case ^ast.Jsdoc_Non_Nullable_Type:
 		if n != nil {
-			_check_branch_type_node(c, file_id, n.type_annotation)
+			_check_branch_type_node(c, file_id, n.type_annotation, depth + 1)
 		}
 	}
 }
@@ -10936,13 +11007,17 @@ _check_branch_tuple_elem :: proc(
 	file_id: binder.File_Id,
 	el: ast.Ts_Tuple_Elem,
 	in_branch: bool,
+	depth: int = 0,
 ) {
+	if c.oom || c.file_aborted || c.store.budget_exceeded || depth >= MAX_EVAL_DEPTH {
+		return
+	}
 	if v, is_opt := el.(^ast.Ts_Optional_Type); is_opt {
 		if v != nil {
 			if in_branch {
-				_check_branch_type_node(c, file_id, v.type_annotation)
+				_check_branch_type_node(c, file_id, v.type_annotation, depth + 1)
 			} else {
-				_check_deferred_conditional_branches(c, file_id, v.type_annotation)
+				_check_deferred_conditional_branches(c, file_id, v.type_annotation, depth + 1)
 			}
 		}
 		return
@@ -10950,24 +11025,24 @@ _check_branch_tuple_elem :: proc(
 	if v, is_rest := el.(^ast.Ts_Rest_Type); is_rest {
 		if v != nil {
 			if in_branch {
-				_check_branch_type_node(c, file_id, v.type_annotation)
+				_check_branch_type_node(c, file_id, v.type_annotation, depth + 1)
 			} else {
-				_check_deferred_conditional_branches(c, file_id, v.type_annotation)
+				_check_deferred_conditional_branches(c, file_id, v.type_annotation, depth + 1)
 			}
 		}
 		return
 	}
 	if named, is_named := el.(^ast.Ts_Named_Tuple_Member); is_named {
 		if named != nil {
-			_check_branch_tuple_elem(c, file_id, named.element_type, in_branch)
+			_check_branch_tuple_elem(c, file_id, named.element_type, in_branch, depth + 1)
 		}
 		return
 	}
 	if ty, ok := ast.ts_tuple_elem_as_type(el); ok {
 		if in_branch {
-			_check_branch_type_node(c, file_id, ty)
+			_check_branch_type_node(c, file_id, ty, depth + 1)
 		} else {
-			_check_deferred_conditional_branches(c, file_id, ty)
+			_check_deferred_conditional_branches(c, file_id, ty, depth + 1)
 		}
 	}
 }
@@ -10981,21 +11056,28 @@ _check_branch_fn_parts :: proc(
 	params: ^ast.Formal_Parameters,
 	return_type: ast.Ts_Type,
 	in_branch: bool,
+	depth: int = 0,
 ) {
+	if c.oom || c.file_aborted || c.store.budget_exceeded || depth >= MAX_EVAL_DEPTH {
+		return
+	}
 	if tparams != nil {
 		for &tp in tparams.params {
+			if c.oom || c.file_aborted || c.store.budget_exceeded {
+				return
+			}
 			if tp.constraint != nil {
 				if in_branch {
-					_check_branch_type_node(c, file_id, tp.constraint)
+					_check_branch_type_node(c, file_id, tp.constraint, depth + 1)
 				} else {
-					_check_deferred_conditional_branches(c, file_id, tp.constraint)
+					_check_deferred_conditional_branches(c, file_id, tp.constraint, depth + 1)
 				}
 			}
 			if tp.default_type != nil {
 				if in_branch {
-					_check_branch_type_node(c, file_id, tp.default_type)
+					_check_branch_type_node(c, file_id, tp.default_type, depth + 1)
 				} else {
-					_check_deferred_conditional_branches(c, file_id, tp.default_type)
+					_check_deferred_conditional_branches(c, file_id, tp.default_type, depth + 1)
 				}
 			}
 		}
@@ -11006,35 +11088,38 @@ _check_branch_fn_parts :: proc(
 		defer c.cond_flow_contravariant = saved_contra
 		if this_param != nil && this_param.type_annotation != nil {
 			if in_branch {
-				_check_branch_type_node(c, file_id, this_param.type_annotation)
+				_check_branch_type_node(c, file_id, this_param.type_annotation, depth + 1)
 			} else {
-				_check_deferred_conditional_branches(c, file_id, this_param.type_annotation)
+				_check_deferred_conditional_branches(c, file_id, this_param.type_annotation, depth + 1)
 			}
 		}
 		if params != nil {
 			for &p in params.items {
+				if c.oom || c.file_aborted || c.store.budget_exceeded {
+					return
+				}
 				if p.type_annotation != nil {
 					if in_branch {
-						_check_branch_type_node(c, file_id, p.type_annotation)
+						_check_branch_type_node(c, file_id, p.type_annotation, depth + 1)
 					} else {
-						_check_deferred_conditional_branches(c, file_id, p.type_annotation)
+						_check_deferred_conditional_branches(c, file_id, p.type_annotation, depth + 1)
 					}
 				}
 			}
 			if params.rest != nil && params.rest.type_annotation != nil {
 				if in_branch {
-					_check_branch_type_node(c, file_id, params.rest.type_annotation)
+					_check_branch_type_node(c, file_id, params.rest.type_annotation, depth + 1)
 				} else {
-					_check_deferred_conditional_branches(c, file_id, params.rest.type_annotation)
+					_check_deferred_conditional_branches(c, file_id, params.rest.type_annotation, depth + 1)
 				}
 			}
 		}
 	}
 	if return_type != nil {
 		if in_branch {
-			_check_branch_type_node(c, file_id, return_type)
+			_check_branch_type_node(c, file_id, return_type, depth + 1)
 		} else {
-			_check_deferred_conditional_branches(c, file_id, return_type)
+			_check_deferred_conditional_branches(c, file_id, return_type, depth + 1)
 		}
 	}
 }
@@ -11045,45 +11130,52 @@ _check_branch_type_literal :: proc(
 	file_id: binder.File_Id,
 	n: ^ast.Ts_Type_Literal,
 	in_branch: bool,
+	depth: int = 0,
 ) {
+	if c.oom || c.file_aborted || c.store.budget_exceeded || depth >= MAX_EVAL_DEPTH {
+		return
+	}
 	for mem_sig in n.members {
+		if c.oom || c.file_aborted || c.store.budget_exceeded {
+			return
+		}
 		switch s in mem_sig {
 		case ^ast.Ts_Property_Signature:
 			if s != nil && s.type_annotation != nil {
 				if in_branch {
-					_check_branch_type_node(c, file_id, s.type_annotation)
+					_check_branch_type_node(c, file_id, s.type_annotation, depth + 1)
 				} else {
-					_check_deferred_conditional_branches(c, file_id, s.type_annotation)
+					_check_deferred_conditional_branches(c, file_id, s.type_annotation, depth + 1)
 				}
 			}
 		case ^ast.Ts_Method_Signature:
 			if s != nil {
-				_check_branch_fn_parts(c, file_id, s.type_parameters, s.this_param, s.params, s.return_type, in_branch)
+				_check_branch_fn_parts(c, file_id, s.type_parameters, s.this_param, s.params, s.return_type, in_branch, depth + 1)
 			}
 		case ^ast.Ts_Call_Signature_Declaration:
 			if s != nil {
-				_check_branch_fn_parts(c, file_id, s.type_parameters, s.this_param, s.params, s.return_type, in_branch)
+				_check_branch_fn_parts(c, file_id, s.type_parameters, s.this_param, s.params, s.return_type, in_branch, depth + 1)
 			}
 		case ^ast.Ts_Construct_Signature_Declaration:
 			if s != nil {
-				_check_branch_fn_parts(c, file_id, s.type_parameters, nil, s.params, s.return_type, in_branch)
+				_check_branch_fn_parts(c, file_id, s.type_parameters, nil, s.params, s.return_type, in_branch, depth + 1)
 			}
 		case ^ast.Ts_Index_Signature:
 			if s != nil {
 				for p in s.parameters {
 					if p != nil && p.type_annotation != nil {
 						if in_branch {
-							_check_branch_type_node(c, file_id, p.type_annotation)
+							_check_branch_type_node(c, file_id, p.type_annotation, depth + 1)
 						} else {
-							_check_deferred_conditional_branches(c, file_id, p.type_annotation)
+							_check_deferred_conditional_branches(c, file_id, p.type_annotation, depth + 1)
 						}
 					}
 				}
 				if s.type_annotation != nil {
 					if in_branch {
-						_check_branch_type_node(c, file_id, s.type_annotation)
+						_check_branch_type_node(c, file_id, s.type_annotation, depth + 1)
 					} else {
-						_check_deferred_conditional_branches(c, file_id, s.type_annotation)
+						_check_deferred_conditional_branches(c, file_id, s.type_annotation, depth + 1)
 					}
 				}
 			}
@@ -11097,22 +11189,23 @@ _check_branch_mapped_type :: proc(
 	file_id: binder.File_Id,
 	n: ^ast.Ts_Mapped_Type,
 	in_branch: bool,
+	depth: int = 0,
 ) {
-	if n == nil {
+	if n == nil || c.oom || c.file_aborted || c.store.budget_exceeded || depth >= MAX_EVAL_DEPTH {
 		return
 	}
 	if n.type_parameter != nil && n.type_parameter.constraint != nil {
 		if in_branch {
-			_check_branch_type_node(c, file_id, n.type_parameter.constraint)
+			_check_branch_type_node(c, file_id, n.type_parameter.constraint, depth + 1)
 		} else {
-			_check_deferred_conditional_branches(c, file_id, n.type_parameter.constraint)
+			_check_deferred_conditional_branches(c, file_id, n.type_parameter.constraint, depth + 1)
 		}
 	}
 	if n.name_type != nil {
 		if in_branch {
-			_check_branch_type_node(c, file_id, n.name_type)
+			_check_branch_type_node(c, file_id, n.name_type, depth + 1)
 		} else {
-			_check_deferred_conditional_branches(c, file_id, n.name_type)
+			_check_deferred_conditional_branches(c, file_id, n.name_type, depth + 1)
 		}
 	}
 	if n.type_annotation == nil {
@@ -11195,9 +11288,9 @@ _check_branch_mapped_type :: proc(
 	}
 
 	if in_branch {
-		_check_branch_type_node(c, file_id, n.type_annotation)
+		_check_branch_type_node(c, file_id, n.type_annotation, depth + 1)
 	} else {
-		_check_deferred_conditional_branches(c, file_id, n.type_annotation)
+		_check_deferred_conditional_branches(c, file_id, n.type_annotation, depth + 1)
 	}
 }
 
@@ -11206,14 +11299,18 @@ _check_branch_type_ref :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	ref: ^ast.Ts_Type_Reference,
+	depth: int = 0,
 ) {
-	if ref == nil {
+	if ref == nil || c.oom || c.file_aborted || c.store.budget_exceeded || depth >= MAX_EVAL_DEPTH {
 		return
 	}
 	// Recursively check all type arguments first (bottom-up).
 	if ref.type_arguments != nil {
 		for arg in ref.type_arguments.params {
-			_check_branch_type_node(c, file_id, arg)
+			if c.oom || c.file_aborted || c.store.budget_exceeded {
+				return
+			}
+			_check_branch_type_node(c, file_id, arg, depth + 1)
 		}
 	}
 
@@ -11355,6 +11452,9 @@ _check_branch_type_arg_constraints :: proc(
 	tparams: []ct.Type_Id,
 	ta_node: ^ast.Ts_Type_Parameter_Instantiation,
 ) {
+	if c == nil || c.oom || c.file_aborted || c.store.budget_exceeded {
+		return
+	}
 	provided := len(ta_node.params) if ta_node != nil else 0
 	min_required := 0
 	for tp_id in tparams {
@@ -11387,6 +11487,9 @@ _check_branch_type_arg_constraints :: proc(
 	// Independent constraints fast path: evaluate ONLY the constrained arguments!
 	if !any_dep_con {
 		for i in 0 ..< provided {
+			if c.oom || c.file_aborted || c.store.budget_exceeded {
+				return
+			}
 			raw_con := get_type_param_constraint(c, tparams[i])
 			if raw_con == ct.TYPE_NONE || raw_con == ct.TYPE_ANY || raw_con == ct.TYPE_UNKNOWN {
 				continue

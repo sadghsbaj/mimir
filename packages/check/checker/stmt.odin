@@ -17,12 +17,15 @@ import ct "mimir_check:types"
 // =============================================================================
 
 check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
-	if c == nil || stmt == nil {
+	if c == nil || stmt == nil || c.oom || c.file_aborted || c.store.budget_exceeded {
 		return
 	}
 	// Reset per-statement instantiation budget & complexity emission gate on entry ONLY
 	// (matching tsgo checkSourceElement — NEVER reset on exit!).
 	c.instantiation_count = 0
+	if c.overload_probe_depth == 0 {
+		c.stmt_overload_probes = 0
+	}
 	c.complexity_limit_emitted = false
 
 	// Check parameter initializer / binding pattern forward references (TS2373) for

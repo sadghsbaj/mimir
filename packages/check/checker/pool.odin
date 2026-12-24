@@ -14,7 +14,10 @@ import program "mimir_check:program"
 
 MAX_CHECK_WORKERS :: 16
 DEFAULT_CHECK_FALLBACK_WORKERS :: 4
-DEFAULT_WORKER_MEMORY_BUDGET :: uint(512 * mem.Megabyte)
+DEFAULT_GLOBAL_CHECK_MEMORY_BUDGET :: uint(768 * mem.Megabyte)
+MIN_WORKER_MEMORY_BUDGET :: uint(128 * mem.Megabyte)
+MAX_WORKER_MEMORY_BUDGET :: uint(512 * mem.Megabyte)
+DEFAULT_WORKER_MEMORY_BUDGET :: MAX_WORKER_MEMORY_BUDGET
 
 // Gate-safe auto-scaling thresholds (Red-Team P1-2):
 // - Flat projects below `AUTO_SCALE_MIN_FILES` (e.g. `modern_200`) stay capped at <= 4 workers
@@ -876,7 +879,7 @@ check_program_parallel :: proc(
 		slot.prog = prog
 		slot.files = check_files
 		slot.allocator = allocator
-		slot.budget_bytes = opts.memory_budget_bytes
+		slot.budget_bytes = _compute_per_worker_budget(opts.memory_budget_bytes, 1)
 		sync.atomic_store_explicit(&slot.cursor, partition_cursor_pack(0, u32(len(check_files))), .Release)
 
 		_check_worker_entry(&slot)
@@ -906,6 +909,7 @@ check_program_parallel :: proc(
 	defer file_partitions_destroy(&parts, allocator)
 
 	actual_workers := parts.count
+	per_worker_budget := _compute_per_worker_budget(opts.memory_budget_bytes, actual_workers)
 	slots, s_err := make([]_Check_Worker_Slot, actual_workers, allocator)
 	if s_err != nil {
 		return false, {}
@@ -924,7 +928,7 @@ check_program_parallel :: proc(
 		slots[i].slot_idx = i
 		slots[i].thief_cap = parts.thief_cap
 		slots[i].allocator = allocator
-		slots[i].budget_bytes = opts.memory_budget_bytes
+		slots[i].budget_bytes = per_worker_budget
 		sync.atomic_store_explicit(&slots[i].cursor, partition_cursor_pack(0, u32(len(slice_files))), .Release)
 		stats.partition_counts[i] = len(slice_files)
 	}
@@ -1317,6 +1321,25 @@ _sort_partition_lpt :: proc(
 	return .None
 }
 
+@(private = "package", require_results)
+_compute_per_worker_budget :: #force_inline proc "contextless" (requested: uint, actual_workers: int) -> uint {
+	if requested == 0 {
+		return 0
+	}
+	if requested == DEFAULT_WORKER_MEMORY_BUDGET {
+		w := uint(max(actual_workers, 1))
+		return clamp(DEFAULT_GLOBAL_CHECK_MEMORY_BUDGET / w, MIN_WORKER_MEMORY_BUDGET, MAX_WORKER_MEMORY_BUDGET)
+	}
+	return requested
+}
+
+@(private = "file")
+_apply_worker_store_budget :: #force_inline proc "contextless" (c: ^Checker, budget_bytes: uint) {
+	if budget_bytes > 0 {
+		c.store.max_bytes = max(budget_bytes, MIN_WORKER_MEMORY_BUDGET)
+	}
+}
+
 @(private = "file")
 _check_worker_entry :: proc(data: rawptr) {
 	slot := (^_Check_Worker_Slot)(data)
@@ -1339,6 +1362,7 @@ _check_worker_entry :: proc(data: rawptr) {
 		slot.failed = true
 		return
 	}
+	_apply_worker_store_budget(&c, slot.budget_bytes)
 	checker_alive := true
 	defer if checker_alive {
 		// Clone diagnostics owning arena strings BEFORE destroying checker arena!
@@ -1388,8 +1412,13 @@ _worker_check_one :: proc(
 	checker_alive: ^bool,
 	fid: binder.File_Id,
 ) {
-	// Check memory budget BEFORE starting the next file (never wastes a re-init after the last file!).
-	if slot.budget_bytes > 0 && slot.files_checked > 0 && checker_estimated_bytes(c) > slot.budget_bytes {
+	// Check memory budget & OOM state BEFORE starting the next file (never wastes a re-init after the last file!).
+	need_reset := slot.files_checked > 0 && (
+		c.oom ||
+		c.store.budget_exceeded ||
+		(slot.budget_bytes > 0 && checker_estimated_bytes(c) > slot.budget_bytes)
+	)
+	if need_reset {
 		if len(local_bag.items) > 0 {
 			_ = diag.bag_merge_cloned(&slot.collected_diags, local_bag)
 			diag.bag_rewind(local_bag, 0)
@@ -1402,6 +1431,7 @@ _worker_check_one :: proc(
 			slot.failed = true
 			return
 		}
+		_apply_worker_store_budget(c, slot.budget_bytes)
 		checker_alive^ = true
 	}
 

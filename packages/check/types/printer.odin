@@ -19,6 +19,18 @@ MAX_OBJECT_PRINT_PROPS :: 16
 MAX_TUPLE_PRINT_ELEMS :: 16
 
 @(private = "file")
+DEFAULT_MAX_PRINT_BYTES :: 512
+
+@(private = "file")
+HARD_MAX_PRINT_BYTES :: 1024
+
+@(private = "file")
+MAX_LITERAL_PRINT_BYTES :: 128
+
+@(private = "file")
+MAX_ENUM_COLLAPSE_UNION_LEN :: 64
+
+@(private = "file")
 _Printer :: struct {
 	store:          ^Type_Store,
 	interner:       ^str.Interner,
@@ -26,7 +38,22 @@ _Printer :: struct {
 	base_count:     u32,
 	b:              strings.Builder,
 	max_depth:      int,
+	max_bytes:      int,
+	truncated:      bool,
 	visited:        [dynamic; 32]Type_Id,
+}
+
+@(private = "file", require_results)
+_printer_check_budget :: #force_inline proc(p: ^_Printer) -> bool {
+	if p.truncated {
+		return true
+	}
+	if p.max_bytes > 0 && len(p.b.buf) >= p.max_bytes {
+		p.truncated = true
+		strings.write_string(&p.b, "...")
+		return true
+	}
+	return false
 }
 
 // Format a Type_Id into a compact, deterministic, cycle-safe TypeScript type string.
@@ -38,8 +65,9 @@ type_to_string :: proc(
 	type_id: Type_Id,
 	alloc: mem.Allocator,
 	max_depth: int = 8,
+	max_bytes: int = DEFAULT_MAX_PRINT_BYTES,
 ) -> string {
-	return type_to_string_layered(store, interner, nil, max(u32), type_id, alloc, max_depth)
+	return type_to_string_layered(store, interner, nil, max(u32), type_id, alloc, max_depth, max_bytes)
 }
 
 // Format a Type_Id using a frozen shared base interner (atoms 0..<base_count) plus a
@@ -53,6 +81,7 @@ type_to_string_layered :: proc(
 	type_id: Type_Id,
 	alloc: mem.Allocator,
 	max_depth: int = 8,
+	max_bytes: int = DEFAULT_MAX_PRINT_BYTES,
 ) -> string {
 	b, err := strings.builder_make(0, 64, alloc)
 	if err != nil {
@@ -65,6 +94,7 @@ type_to_string_layered :: proc(
 		base_count     = base_count,
 		b              = b,
 		max_depth      = max(max_depth, 1),
+		max_bytes      = clamp(max_bytes, 32, HARD_MAX_PRINT_BYTES),
 	}
 	_print_type(&p, type_id, 0)
 	return strings.to_string(p.b)
@@ -156,6 +186,9 @@ _write_display_prop_name :: proc(p: ^_Printer, raw: string) {
 
 @(private = "file")
 _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
+	if _printer_check_budget(p) {
+		return
+	}
 	if p.store == nil || id == TYPE_NONE || int(id) >= paged_pool_len(&p.store.headers) {
 		strings.write_string(&p.b, "<none>")
 		return
@@ -232,20 +265,34 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 	case .Indexed_Access:
 		ia := paged_pool_get(&p.store.indexed_accesses, int(h.payload_idx))
 		_print_maybe_paren(p, ia.object_type, depth + 1, _needs_parens_in_prefix_or_access(p.store, ia.object_type))
+		if _printer_check_budget(p) {
+			return
+		}
 		strings.write_byte(&p.b, '[')
 		_print_type(p, ia.index_type, depth + 1)
-		strings.write_byte(&p.b, ']')
+		if !p.truncated {
+			strings.write_byte(&p.b, ']')
+		}
 	case .Conditional:
 		cond := paged_pool_get(&p.store.conditionals, int(h.payload_idx))
 		_print_type(p, cond.check_type, depth + 1)
+		if _printer_check_budget(p) {
+			return
+		}
 		strings.write_string(&p.b, " extends ")
 		_print_type(p, cond.extends_type, depth + 1)
+		if _printer_check_budget(p) {
+			return
+		}
 		strings.write_string(&p.b, " ? ")
 		t_branch := cond.resolved_true if cond.resolved_true != TYPE_NONE else cond.true_type
 		if t_branch != TYPE_NONE {
 			_print_type(p, t_branch, depth + 1)
 		} else {
 			strings.write_string(&p.b, "...")
+		}
+		if _printer_check_budget(p) {
+			return
 		}
 		strings.write_string(&p.b, " : ")
 		f_branch := cond.resolved_false if cond.resolved_false != TYPE_NONE else cond.false_type
@@ -271,13 +318,17 @@ _print_type :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 			strings.write_string(&p.b, "Uncapitalize<")
 		}
 		_print_type(p, sm.target, depth + 1)
-		strings.write_byte(&p.b, '>')
+		if !p.truncated {
+			strings.write_byte(&p.b, '>')
+		}
 	case .Substitution:
 		sub := paged_pool_get(&p.store.substitutions, int(h.payload_idx))
 		if sub.is_no_infer {
 			strings.write_string(&p.b, "NoInfer<")
 			_print_type(p, sub.base_type, depth + 1)
-			strings.write_byte(&p.b, '>')
+			if !p.truncated {
+				strings.write_byte(&p.b, '>')
+			}
 		} else {
 			_print_type(p, sub.base_type, depth + 1)
 		}
@@ -343,7 +394,11 @@ _print_literal :: proc(p: ^_Printer, lit: ^Literal_Data) {
 	switch lit.kind {
 	case .String:
 		strings.write_byte(&p.b, '"')
-		for i in 0 ..< len(lit.raw_text) {
+		limit := min(len(lit.raw_text), MAX_LITERAL_PRINT_BYTES)
+		for i in 0 ..< limit {
+			if _printer_check_budget(p) {
+				return
+			}
 			ch := lit.raw_text[i]
 			switch ch {
 			case '"':
@@ -359,6 +414,9 @@ _print_literal :: proc(p: ^_Printer, lit: ^Literal_Data) {
 			case:
 				strings.write_byte(&p.b, ch)
 			}
+		}
+		if len(lit.raw_text) > MAX_LITERAL_PRINT_BYTES {
+			strings.write_string(&p.b, "...")
 		}
 		strings.write_byte(&p.b, '"')
 	case .Number:
@@ -455,6 +513,9 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 	need_sep := false
 
 	for idx_info in index_infos {
+		if _printer_check_budget(p) {
+			return
+		}
 		if need_sep {
 			strings.write_string(&p.b, "; ")
 		}
@@ -464,11 +525,17 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		}
 		strings.write_string(&p.b, "[key: ")
 		_print_type(p, idx_info.key_type, depth + 1)
+		if _printer_check_budget(p) {
+			return
+		}
 		strings.write_string(&p.b, "]: ")
 		_print_type(p, idx_info.value_type, depth + 1)
 	}
 
 	for sig_id in call_sigs {
+		if _printer_check_budget(p) {
+			return
+		}
 		if sig := store_signature(p.store, sig_id); sig != nil {
 			if need_sep {
 				strings.write_string(&p.b, "; ")
@@ -479,6 +546,9 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 	}
 
 	for sig_id in construct_sigs {
+		if _printer_check_budget(p) {
+			return
+		}
 		if sig := store_signature(p.store, sig_id); sig != nil {
 			if need_sep {
 				strings.write_string(&p.b, "; ")
@@ -490,6 +560,9 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 
 	limit := min(len(props), MAX_OBJECT_PRINT_PROPS)
 	for i in 0 ..< limit {
+		if _printer_check_budget(p) {
+			return
+		}
 		prop := props[i]
 		if need_sep {
 			strings.write_string(&p.b, "; ")
@@ -508,6 +581,9 @@ _print_object :: proc(p: ^_Printer, id: Type_Id, depth: int) {
 		}
 		strings.write_string(&p.b, ": ")
 		_print_type(p, prop.type_id, depth + 1)
+	}
+	if p.truncated {
+		return
 	}
 	if len(props) > MAX_OBJECT_PRINT_PROPS {
 		if need_sep {
@@ -543,6 +619,9 @@ _print_signature :: proc(
 		need_comma = true
 	}
 	for param, i in sig.params {
+		if _printer_check_budget(p) {
+			return
+		}
 		if need_comma {
 			strings.write_string(&p.b, ", ")
 		}
@@ -561,6 +640,9 @@ _print_signature :: proc(
 		}
 		strings.write_string(&p.b, ": ")
 		_print_type(p, param.type_id, depth)
+	}
+	if _printer_check_budget(p) {
+		return
 	}
 	strings.write_byte(&p.b, ')')
 	strings.write_string(&p.b, " => " if arrow else ": ")
@@ -607,6 +689,9 @@ _print_tuple :: proc(p: ^_Printer, tup: ^Tuple_Data, depth: int) {
 	strings.write_byte(&p.b, '[')
 	limit := min(len(tup.elem_types), MAX_TUPLE_PRINT_ELEMS)
 	for i in 0 ..< limit {
+		if _printer_check_budget(p) {
+			return
+		}
 		if i > 0 {
 			strings.write_string(&p.b, ", ")
 		}
@@ -635,10 +720,15 @@ _print_tuple :: proc(p: ^_Printer, tup: ^Tuple_Data, depth: int) {
 		elem := tup.elem_types[i]
 		if !has_label && is_opt {
 			_print_maybe_paren(p, elem, depth + 1, _needs_parens_in_array(p.store, elem))
-			strings.write_byte(&p.b, '?')
+			if !p.truncated {
+				strings.write_byte(&p.b, '?')
+			}
 		} else {
 			_print_type(p, elem, depth + 1)
 		}
+	}
+	if p.truncated {
+		return
 	}
 	if len(tup.elem_types) > MAX_TUPLE_PRINT_ELEMS {
 		strings.write_string(&p.b, ", ... (+")
@@ -652,24 +742,33 @@ _print_tuple :: proc(p: ^_Printer, tup: ^Tuple_Data, depth: int) {
 _print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
 	has_enum_lit := false
 	has_nullable := false
-	for m in u.types {
-		mf := store_flags(p.store, m)
-		if .Enum_Literal in mf {
-			has_enum_lit = true
-		}
-		if (mf & TYPE_FLAGS_NULLABLE) != {} {
-			has_nullable = true
+	// Skip the O(N^2) enum-collapse inner scan and full-union scan when the union exceeds 64 members.
+	if len(u.types) <= MAX_ENUM_COLLAPSE_UNION_LEN {
+		for m in u.types {
+			mf := store_flags(p.store, m)
+			if .Enum_Literal in mf {
+				has_enum_lit = true
+			}
+			if (mf & TYPE_FLAGS_NULLABLE) != {} {
+				has_nullable = true
+			}
 		}
 	}
 	if !has_enum_lit {
 		if !has_nullable {
 			limit := min(len(u.types), MAX_UNION_PRINT_MEMBERS)
 			for i in 0 ..< limit {
+				if _printer_check_budget(p) {
+					return
+				}
 				if i > 0 {
 					strings.write_string(&p.b, " | ")
 				}
 				m := u.types[i]
 				_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p.store, m))
+			}
+			if p.truncated {
+				return
 			}
 			if len(u.types) > MAX_UNION_PRINT_MEMBERS {
 				strings.write_string(&p.b, " | ... (+")
@@ -684,6 +783,9 @@ _print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
 		for pass in 0 ..< 2 {
 			want_null := pass == 1
 			for m in u.types {
+				if _printer_check_budget(p) {
+					return
+				}
 				is_null := (store_flags(p.store, m) & TYPE_FLAGS_NULLABLE) != {}
 				if is_null != want_null {
 					continue
@@ -698,6 +800,9 @@ _print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
 				_print_maybe_paren(p, m, depth + 1, _needs_parens_in_union(p.store, m))
 				printed += 1
 			}
+		}
+		if p.truncated {
+			return
 		}
 		if omitted > 0 {
 			strings.write_string(&p.b, " | ... (+")
@@ -718,6 +823,9 @@ _print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
 			break
 		}
 		for m, i in u.types {
+			if _printer_check_budget(p) {
+				return
+			}
 			mf := store_flags(p.store, m)
 			is_null := (mf & TYPE_FLAGS_NULLABLE) != {}
 			if is_null != want_null {
@@ -766,6 +874,9 @@ _print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
 			printed += 1
 		}
 	}
+	if p.truncated {
+		return
+	}
 	if omitted > 0 {
 		strings.write_string(&p.b, " | ... (+")
 		strings.write_int(&p.b, omitted)
@@ -777,11 +888,17 @@ _print_union :: proc(p: ^_Printer, u: ^Union_Data, depth: int) {
 _print_intersection :: proc(p: ^_Printer, inter: ^Intersection_Data, depth: int) {
 	limit := min(len(inter.types), MAX_INTERSECTION_PRINT_MEMBERS)
 	for i in 0 ..< limit {
+		if _printer_check_budget(p) {
+			return
+		}
 		if i > 0 {
 			strings.write_string(&p.b, " & ")
 		}
 		m := inter.types[i]
 		_print_maybe_paren(p, m, depth + 1, _needs_parens_in_intersection(p.store, m))
+	}
+	if p.truncated {
+		return
 	}
 	if len(inter.types) > MAX_INTERSECTION_PRINT_MEMBERS {
 		strings.write_string(&p.b, " & ... (+")
@@ -802,11 +919,20 @@ _print_mapped :: proc(p: ^_Printer, m: ^Mapped_Data, depth: int) {
 	}
 	strings.write_byte(&p.b, '[')
 	_print_type(p, m.type_param, depth + 1)
+	if _printer_check_budget(p) {
+		return
+	}
 	strings.write_string(&p.b, " in ")
 	_print_type(p, m.constraint_type, depth + 1)
+	if _printer_check_budget(p) {
+		return
+	}
 	if m.name_type != TYPE_NONE {
 		strings.write_string(&p.b, " as ")
 		_print_type(p, m.name_type, depth + 1)
+		if _printer_check_budget(p) {
+			return
+		}
 	}
 	strings.write_byte(&p.b, ']')
 	switch m.optional_mod {
@@ -818,41 +944,70 @@ _print_mapped :: proc(p: ^_Printer, m: ^Mapped_Data, depth: int) {
 	}
 	strings.write_string(&p.b, ": ")
 	_print_type(p, m.template_type, depth + 1)
-	strings.write_string(&p.b, " }")
+	if !p.truncated {
+		strings.write_string(&p.b, " }")
+	}
 }
 
 @(private = "file")
 _print_template_literal :: proc(p: ^_Printer, tpl: ^Template_Literal_Data, depth: int) {
 	strings.write_byte(&p.b, '`')
 	for i in 0 ..< len(tpl.texts) {
-		strings.write_string(&p.b, tpl.texts[i])
+		if _printer_check_budget(p) {
+			return
+		}
+		txt := tpl.texts[i]
+		if len(txt) > MAX_LITERAL_PRINT_BYTES {
+			strings.write_string(&p.b, txt[:MAX_LITERAL_PRINT_BYTES])
+			strings.write_string(&p.b, "...")
+		} else {
+			strings.write_string(&p.b, txt)
+		}
 		if i < len(tpl.types) {
+			if _printer_check_budget(p) {
+				return
+			}
 			strings.write_string(&p.b, "${")
 			_print_type(p, tpl.types[i], depth + 1)
+			if _printer_check_budget(p) {
+				return
+			}
 			strings.write_byte(&p.b, '}')
 		}
 	}
-	strings.write_byte(&p.b, '`')
+	if !p.truncated {
+		strings.write_byte(&p.b, '`')
+	}
 }
 
 @(private = "file")
 _print_type_args :: proc(p: ^_Printer, args: []Type_Id, depth: int) {
 	strings.write_byte(&p.b, '<')
 	for arg, i in args {
+		if _printer_check_budget(p) {
+			return
+		}
 		if i > 0 {
 			strings.write_string(&p.b, ", ")
 		}
 		_print_type(p, arg, depth)
 	}
-	strings.write_byte(&p.b, '>')
+	if !p.truncated {
+		strings.write_byte(&p.b, '>')
+	}
 }
 
 @(private = "file")
 _print_maybe_paren :: proc(p: ^_Printer, id: Type_Id, depth: int, need_parens: bool) {
+	if _printer_check_budget(p) {
+		return
+	}
 	if need_parens {
 		strings.write_byte(&p.b, '(')
 		_print_type(p, id, depth)
-		strings.write_byte(&p.b, ')')
+		if !p.truncated {
+			strings.write_byte(&p.b, ')')
+		}
 	} else {
 		_print_type(p, id, depth)
 	}

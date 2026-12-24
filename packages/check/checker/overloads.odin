@@ -168,7 +168,7 @@ resolve_call_overloads :: proc(
 	this_arg_type: ct.Type_Id = ct.TYPE_NONE,
 	check_this_in_overload: bool = true,
 ) -> ct.Type_Id {
-	if len(sigs) == 0 {
+	if c == nil || len(sigs) == 0 || c.oom || c.file_aborted || c.store.budget_exceeded {
 		return ct.TYPE_ERROR
 	}
 	first_sig := sigs[0]
@@ -193,6 +193,9 @@ resolve_call_overloads :: proc(
 		return ret
 	}
 
+	c.overload_probe_depth += 1
+	defer c.overload_probe_depth -= 1
+
 	ordered := reorder_overload_candidates(c, sigs, c.heap_alloc)
 	defer delete(ordered, c.heap_alloc)
 
@@ -201,6 +204,22 @@ resolve_call_overloads :: proc(
 
 	for phase_kind in phases {
 		for sid in ordered {
+			c.stmt_overload_probes += 1
+			c.file_overload_probes += 1
+			if c.file_overload_probes > FILE_OVERLOAD_PROBE_BUDGET {
+				if c.diags != nil {
+					diag.bag_rewind(c.diags, checkpoint)
+				}
+				_abort_file_complexity(c, call_span, "file_overload_probe_limit")
+				return ct.TYPE_ERROR
+			}
+			if c.stmt_overload_probes > STMT_OVERLOAD_PROBE_BUDGET || c.oom || c.file_aborted || c.store.budget_exceeded {
+				if c.diags != nil {
+					diag.bag_rewind(c.diags, checkpoint)
+				}
+				_emit_complexity_limit_once(c, call_span, "overload_probe_limit")
+				return ct.TYPE_ERROR
+			}
 			ret, matched, touched_args := _check_signature_call(
 				c,
 				file_id,
@@ -231,6 +250,13 @@ resolve_call_overloads :: proc(
 					diag.bag_rewind(c.diags, checkpoint)
 				}
 				_invalidate_contextual_arg_caches(c, file_id, args)
+			}
+			if c.oom || c.file_aborted || c.store.budget_exceeded || c.stmt_overload_probes > STMT_OVERLOAD_PROBE_BUDGET {
+				if c.diags != nil {
+					diag.bag_rewind(c.diags, checkpoint)
+				}
+				_emit_complexity_limit_once(c, call_span, "overload_probe_limit")
+				return ct.TYPE_ERROR
 			}
 		}
 	}
@@ -1256,13 +1282,14 @@ _get_contextual_rest_elem_type :: proc(
 	last_spread_idx: int,
 	depth: int = 0,
 ) -> ct.Type_Id {
-	if rest_t == ct.TYPE_NONE || rest_t == ct.TYPE_ANY || rest_t == ct.TYPE_ERROR || depth >= 4 {
+	if c == nil || c.oom || c.file_aborted || c.store.budget_exceeded ||
+		rest_t == ct.TYPE_NONE || rest_t == ct.TYPE_ANY || rest_t == ct.TYPE_ERROR || depth >= 4 {
 		return ct.TYPE_NONE
 	}
 	k := ct.store_kind(&c.store, rest_t)
 	if k == .Union {
 		u := ct.store_union(&c.store, rest_t)
-		if u == nil || len(u.types) == 0 {
+		if u == nil || len(u.types) == 0 || len(u.types) > 64 {
 			return ct.TYPE_NONE
 		}
 		m_stack: [16]ct.Type_Id = ---
@@ -1277,6 +1304,9 @@ _get_contextual_rest_elem_type :: proc(
 		}
 		pn := 0
 		for m in members {
+			if c.oom || c.file_aborted || c.store.budget_exceeded {
+				return ct.TYPE_NONE
+			}
 			sub := _get_contextual_rest_elem_type(c, m, elem_idx, rest_len, first_spread_idx, last_spread_idx, depth + 1)
 			if sub != ct.TYPE_NONE && sub != ct.TYPE_NEVER && sub != ct.TYPE_ERROR && pn < len(parts) {
 				parts[pn] = sub

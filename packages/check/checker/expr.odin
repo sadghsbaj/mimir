@@ -26,7 +26,7 @@ check_expr :: proc(
 	expr: ast.Expr,
 	contextual: ct.Type_Id = ct.TYPE_NONE,
 ) -> ct.Type_Id {
-	if c == nil || expr == nil {
+	if c == nil || expr == nil || c.oom || c.file_aborted || c.store.budget_exceeded {
 		return ct.TYPE_ERROR
 	}
 	id := ast.expr_id(expr)
@@ -51,6 +51,9 @@ check_expr :: proc(
 	// NEVER reset mid-instantiation or inside an active probe budget, nor on exit!).
 	if c.instantiation_depth == 0 && c.relater.probe_inst_limit == 0 {
 		c.instantiation_count = 0
+		if c.overload_probe_depth == 0 {
+			c.stmt_overload_probes = 0
+		}
 	}
 
 	save_ctx := c.contextual_type

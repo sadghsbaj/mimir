@@ -13,7 +13,11 @@ import binder "mimir_check:binder"
 INTERN_INIT_CAP :: u32(32)
 
 @(private = "file")
-INTERN_MAX_CAP :: u32(1) << 28
+INTERN_MAX_CAP :: u32(1) << 21
+
+// Cold-path hard ceilings on Type_Store growth (checked ONLY on chunk / hash-table growth).
+DEFAULT_STORE_MAX_TYPES :: u32(1_000_000)
+DEFAULT_STORE_MAX_BYTES :: uint(512 * mem.Megabyte)
 
 @(private = "file")
 UNION_FRONT_CACHE_SIZE :: 1024
@@ -210,6 +214,44 @@ Type_Store :: struct {
 
 	// True iff any `const` type parameter (`<const T>`) has been created in this store.
 	has_const_type_param: bool,
+
+	// Cold-path ceilings enforced ONLY on chunk/table growth (0 = unlimited).
+	max_types:       u32,
+	max_bytes:       uint,
+	budget_exceeded: bool,
+}
+
+@(private = "package", require_results)
+_store_check_budget_cold :: #force_no_inline proc(s: ^Type_Store, extra_bytes: uint = 0) -> mem.Allocator_Error {
+	if s == nil {
+		return nil
+	}
+	if s.budget_exceeded {
+		return .Out_Of_Memory
+	}
+	if s.max_types > 0 && u32(paged_pool_len(&s.headers)) >= s.max_types {
+		s.budget_exceeded = true
+		return .Out_Of_Memory
+	}
+	if s.max_bytes > 0 && store_heap_bytes(s) + extra_bytes > s.max_bytes {
+		s.budget_exceeded = true
+		return .Out_Of_Memory
+	}
+	return nil
+}
+
+@(private = "package", require_results)
+_store_pool_append :: #force_inline proc(
+	s: ^Type_Store,
+	p: ^Paged_Pool($T, $SHIFT),
+	val: T,
+) -> (int, mem.Allocator_Error) {
+	if u32(uint(p.len) >> SHIFT) >= p.chunks_len {
+		if err := _store_check_budget_cold(s, uint(1 << SHIFT) * size_of(T)); err != nil {
+			return 0, err
+		}
+	}
+	return paged_pool_append(p, val)
 }
 
 // Initialize a dual-allocator Type_Store with all 24 reserved intrinsic singleton slots populated.
@@ -223,6 +265,8 @@ store_init :: proc(
 	s.arena_alloc = arena_alloc
 	s.pool_alloc = pool_alloc
 	s.arena_supports_free = .Free in mem.query_features(arena_alloc)
+	s.max_types = DEFAULT_STORE_MAX_TYPES
+	s.max_bytes = DEFAULT_STORE_MAX_BYTES
 
 	// Initialize all 18 pointer-stable Paged_Pools with explicit pool_alloc (0 upfront bytes for sparse pools).
 	paged_pool_init(&s.headers, pool_alloc)
@@ -767,7 +811,7 @@ store_add_signature :: proc(s: ^Type_Store, sig: Signature) -> (Sig_Id, mem.Allo
 
 	id := Sig_Id(paged_pool_len(&s.signatures))
 	copy_sig.id = id
-	_, err := paged_pool_append(&s.signatures, copy_sig)
+	_, err := _store_pool_append(s, &s.signatures, copy_sig)
 	if err != nil {
 		if s.arena_supports_free {
 			if copy_sig.type_params != nil {
@@ -819,7 +863,7 @@ store_register_symbol_name :: proc(
 	}
 	tbl := &s.symbol_names
 	if len(tbl.entries) == 0 {
-		if err := _symbol_name_grow(tbl, 32, s.pool_alloc); err != nil {
+		if err := _symbol_name_grow(s, tbl, 32, s.pool_alloc); err != nil {
 			return err
 		}
 	} else if (u64(tbl.count) + 1) * 10 > u64(len(tbl.entries)) * 7 {
@@ -827,7 +871,7 @@ store_register_symbol_name :: proc(
 		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
 			return .Out_Of_Memory
 		}
-		if err := _symbol_name_grow(tbl, new_cap, s.pool_alloc); err != nil {
+		if err := _symbol_name_grow(s, tbl, new_cap, s.pool_alloc); err != nil {
 			return err
 		}
 	}
@@ -1347,7 +1391,7 @@ _object_ensure_members :: proc(s: ^Type_Store, id: Type_Id) -> (Members_Id, mem.
 		return obj.members_id, nil
 	}
 	mid := Members_Id(paged_pool_len(&s.members))
-	if _, err := paged_pool_append(&s.members, Structured_Members{}); err != nil {
+	if _, err := _store_pool_append(s, &s.members, Structured_Members{}); err != nil {
 		return MEMBERS_ID_NONE, err
 	}
 	obj.members_id = mid
@@ -1548,7 +1592,7 @@ _object_ensure_cold :: proc(s: ^Type_Store, id: Type_Id) -> (^Object_Cold_Data, 
 	}
 	tbl := &s.object_cold
 	if len(tbl.entries) == 0 {
-		if err := _object_cold_grow(tbl, 16, s.pool_alloc); err != nil {
+		if err := _object_cold_grow(s, tbl, 16, s.pool_alloc); err != nil {
 			return nil, err
 		}
 	} else if (u64(tbl.count) + 1) * 10 > u64(len(tbl.entries)) * 7 {
@@ -1556,7 +1600,7 @@ _object_ensure_cold :: proc(s: ^Type_Store, id: Type_Id) -> (^Object_Cold_Data, 
 		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
 			return nil, .Out_Of_Memory
 		}
-		if err := _object_cold_grow(tbl, new_cap, s.pool_alloc); err != nil {
+		if err := _object_cold_grow(s, tbl, new_cap, s.pool_alloc); err != nil {
 			return nil, err
 		}
 	}
@@ -1579,10 +1623,14 @@ _object_ensure_cold :: proc(s: ^Type_Store, id: Type_Id) -> (^Object_Cold_Data, 
 
 @(private = "file", require_results)
 _object_cold_grow :: proc(
+	s: ^Type_Store,
 	tbl: ^Object_Cold_Table,
 	new_cap: u32,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
+	if b_err := _store_check_budget_cold(s, uint(new_cap) * size_of(Object_Cold_Data)); b_err != nil {
+		return b_err
+	}
 	new_entries, err := make([]Object_Cold_Data, int(new_cap), alloc)
 	if err != nil {
 		return err
@@ -1657,7 +1705,7 @@ make_bigint_literal :: proc(
 	}
 	payload_idx := u32(paged_pool_len(&s.literals))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, l_err := paged_pool_append(&s.literals, Literal_Data{
+	_, l_err := _store_pool_append(s, &s.literals, Literal_Data{
 		raw_text     = owned_text,
 		str_atom     = atom,
 		regular_type = id,
@@ -1666,7 +1714,7 @@ make_bigint_literal :: proc(
 	if l_err != nil {
 		return TYPE_NONE, l_err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.BigInt_Literal},
 		payload_idx = payload_idx,
 		kind        = .Literal,
@@ -1674,7 +1722,7 @@ make_bigint_literal :: proc(
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.bigint_lit_intern, h, id, s.pool_alloc); i_err != nil {
+	if i_err := _intern_put(s, &s.bigint_lit_intern, h, id, s.pool_alloc); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -1734,11 +1782,11 @@ make_unique_symbol :: proc(
 	}
 	payload_idx := u32(paged_pool_len(&s.unique_symbols))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, err := paged_pool_append(&s.unique_symbols, Unique_Symbol_Data{name = name, symbol = symbol})
+	_, err := _store_pool_append(s, &s.unique_symbols, Unique_Symbol_Data{name = name, symbol = symbol})
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.Unique_ES_Symbol},
 		payload_idx = payload_idx,
 		symbol      = symbol,
@@ -1785,14 +1833,14 @@ make_fresh_literal :: proc(s: ^Type_Store, id: Type_Id) -> (Type_Id, mem.Allocat
 	fresh_lit.fresh_type = fresh_id
 	fresh_lit.regular_type = id
 
-	_, l_err := paged_pool_append(&s.literals, fresh_lit)
+	_, l_err := _store_pool_append(s, &s.literals, fresh_lit)
 	if l_err != nil {
 		return TYPE_NONE, l_err
 	}
 	fresh_header := reg_header
 	fresh_header.object_flags |= {.Fresh_Literal}
 	fresh_header.payload_idx = fresh_payload_idx
-	_, h_err := paged_pool_append(&s.headers, fresh_header)
+	_, h_err := _store_pool_append(s, &s.headers, fresh_header)
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
@@ -1844,11 +1892,11 @@ make_object_type :: proc(
 ) -> (Type_Id, mem.Allocator_Error) {
 	payload_idx := u32(paged_pool_len(&s.objects))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, o_err := paged_pool_append(&s.objects, Object_Type_Data{name = name})
+	_, o_err := _store_pool_append(s, &s.objects, Object_Type_Data{name = name})
 	if o_err != nil {
 		return TYPE_NONE, o_err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = obj_flags,
 		payload_idx  = payload_idx,
@@ -1908,7 +1956,7 @@ make_type_reference :: proc(
 
 	payload_idx := u32(paged_pool_len(&s.objects))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, o_err := paged_pool_append(&s.objects, Object_Type_Data{
+	_, o_err := _store_pool_append(s, &s.objects, Object_Type_Data{
 		name      = target_name,
 		target    = target,
 		type_args = args_list,
@@ -1916,7 +1964,7 @@ make_type_reference :: proc(
 	if o_err != nil {
 		return TYPE_NONE, o_err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = obj_flags,
 		payload_idx  = payload_idx,
@@ -2031,7 +2079,7 @@ make_tuple_type :: proc(
 
 	payload_idx := u32(paged_pool_len(&s.tuples))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, tup_err := paged_pool_append(&s.tuples, Tuple_Data{
+	_, tup_err := _store_pool_append(s, &s.tuples, Tuple_Data{
 		elem_types     = types_copy,
 		elem_flags     = flags_copy,
 		elem_names     = names_copy,
@@ -2054,7 +2102,7 @@ make_tuple_type :: proc(
 		}
 		return TYPE_NONE, tup_err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = obj_flags,
 		payload_idx  = payload_idx,
@@ -2063,7 +2111,7 @@ make_tuple_type :: proc(
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.tuple_intern, h, id, s.pool_alloc); i_err != nil {
+	if i_err := _intern_put(s, &s.tuple_intern, h, id, s.pool_alloc); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -2117,7 +2165,7 @@ make_deferred_type_reference :: proc(
 
 	payload_idx := u32(paged_pool_len(&s.objects))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, o_err := paged_pool_append(&s.objects, Object_Type_Data{
+	_, o_err := _store_pool_append(s, &s.objects, Object_Type_Data{
 		name      = target_name,
 		target    = target,
 		type_args = type_args_id,
@@ -2125,7 +2173,7 @@ make_deferred_type_reference :: proc(
 	if o_err != nil {
 		return TYPE_NONE, o_err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = obj_flags,
 		payload_idx  = payload_idx,
@@ -2151,13 +2199,13 @@ make_deferred_tuple_shell :: proc(
 	}
 	payload_idx := u32(paged_pool_len(&s.tuples))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, tup_err := paged_pool_append(&s.tuples, Tuple_Data{
+	_, tup_err := _store_pool_append(s, &s.tuples, Tuple_Data{
 		is_readonly = is_readonly,
 	})
 	if tup_err != nil {
 		return TYPE_NONE, tup_err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = obj_flags,
 		payload_idx  = payload_idx,
@@ -2275,7 +2323,7 @@ make_type_param :: proc(
 ) -> (Type_Id, mem.Allocator_Error) {
 	payload_idx := u32(paged_pool_len(&s.type_params))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, err := paged_pool_append(&s.type_params, Type_Param_Data{
+	_, err := _store_pool_append(s, &s.type_params, Type_Param_Data{
 		name         = name,
 		symbol       = symbol,
 		decl         = decl,
@@ -2288,7 +2336,7 @@ make_type_param :: proc(
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.Type_Parameter},
 		payload_idx = payload_idx,
 		symbol      = symbol,
@@ -2331,11 +2379,11 @@ make_index_type :: proc(
 
 	payload_idx := u32(paged_pool_len(&s.index_types))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, err := paged_pool_append(&s.index_types, Index_Type_Data{target = target, strings_only = strings_only})
+	_, err := _store_pool_append(s, &s.index_types, Index_Type_Data{target = target, strings_only = strings_only})
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.Index},
 		payload_idx = payload_idx,
 		kind        = .Index,
@@ -2343,7 +2391,7 @@ make_index_type :: proc(
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.index_intern, h, id, s.pool_alloc); i_err != nil {
+	if i_err := _intern_put(s, &s.index_intern, h, id, s.pool_alloc); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -2376,14 +2424,14 @@ make_indexed_access_type :: proc(
 
 	payload_idx := u32(paged_pool_len(&s.indexed_accesses))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, err := paged_pool_append(&s.indexed_accesses, Indexed_Access_Data{
+	_, err := _store_pool_append(s, &s.indexed_accesses, Indexed_Access_Data{
 		object_type = object_type,
 		index_type  = index_type,
 	})
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.Indexed_Access},
 		payload_idx = payload_idx,
 		kind        = .Indexed_Access,
@@ -2391,7 +2439,7 @@ make_indexed_access_type :: proc(
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.indexed_access_intern, h, id, s.pool_alloc); i_err != nil {
+	if i_err := _intern_put(s, &s.indexed_access_intern, h, id, s.pool_alloc); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -2418,14 +2466,14 @@ make_conditional_type :: proc(
 	if copy_data.origin == TYPE_NONE {
 		copy_data.origin = id
 	}
-	_, err := paged_pool_append(&s.conditionals, copy_data)
+	_, err := _store_pool_append(s, &s.conditionals, copy_data)
 	if err != nil {
 		if s.arena_supports_free && copy_data.infer_params != nil {
 			delete(copy_data.infer_params, s.arena_alloc)
 		}
 		return TYPE_NONE, err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.Conditional},
 		payload_idx = payload_idx,
 		kind        = .Conditional,
@@ -2444,11 +2492,11 @@ make_mapped_type :: proc(s: ^Type_Store, data: Mapped_Data) -> (Type_Id, mem.All
 	if copy_data.origin == TYPE_NONE {
 		copy_data.origin = id
 	}
-	_, err := paged_pool_append(&s.mapped_types, copy_data)
+	_, err := _store_pool_append(s, &s.mapped_types, copy_data)
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags        = {.Object},
 		object_flags = {.Mapped},
 		payload_idx  = payload_idx,
@@ -2522,7 +2570,7 @@ make_template_literal_type :: proc(
 
 	payload_idx := u32(paged_pool_len(&s.template_literals))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, err := paged_pool_append(&s.template_literals, Template_Literal_Data{
+	_, err := _store_pool_append(s, &s.template_literals, Template_Literal_Data{
 		texts = texts_copy,
 		types = types_copy,
 	})
@@ -2537,7 +2585,7 @@ make_template_literal_type :: proc(
 		}
 		return TYPE_NONE, err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.Template_Literal},
 		payload_idx = payload_idx,
 		kind        = .Template_Literal,
@@ -2545,7 +2593,7 @@ make_template_literal_type :: proc(
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.template_lit_intern, h, id, s.pool_alloc); i_err != nil {
+	if i_err := _intern_put(s, &s.template_lit_intern, h, id, s.pool_alloc); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -2579,11 +2627,11 @@ make_string_mapping_type :: proc(
 
 	payload_idx := u32(paged_pool_len(&s.string_mappings))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, err := paged_pool_append(&s.string_mappings, String_Mapping_Data{target = target, kind = kind})
+	_, err := _store_pool_append(s, &s.string_mappings, String_Mapping_Data{target = target, kind = kind})
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.String_Mapping},
 		payload_idx = payload_idx,
 		kind        = .String_Mapping,
@@ -2591,7 +2639,7 @@ make_string_mapping_type :: proc(
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.string_mapping_intern, h, id, s.pool_alloc); i_err != nil {
+	if i_err := _intern_put(s, &s.string_mapping_intern, h, id, s.pool_alloc); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -2625,7 +2673,7 @@ make_substitution_type :: proc(
 
 	payload_idx := u32(paged_pool_len(&s.substitutions))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, err := paged_pool_append(&s.substitutions, Substitution_Data{
+	_, err := _store_pool_append(s, &s.substitutions, Substitution_Data{
 		base_type   = base_type,
 		constraint  = constraint,
 		is_no_infer = is_no_infer,
@@ -2633,7 +2681,7 @@ make_substitution_type :: proc(
 	if err != nil {
 		return TYPE_NONE, err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.Substitution},
 		payload_idx = payload_idx,
 		kind        = .Substitution,
@@ -2641,7 +2689,7 @@ make_substitution_type :: proc(
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.substitution_intern, h, id, s.pool_alloc); i_err != nil {
+	if i_err := _intern_put(s, &s.substitution_intern, h, id, s.pool_alloc); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -3391,7 +3439,7 @@ _make_string_literal_internal :: proc(
 	}
 	payload_idx := u32(paged_pool_len(&s.literals))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, l_err := paged_pool_append(&s.literals, Literal_Data{
+	_, l_err := _store_pool_append(s, &s.literals, Literal_Data{
 		raw_text     = owned_text,
 		str_atom     = atom,
 		regular_type = id,
@@ -3401,7 +3449,7 @@ _make_string_literal_internal :: proc(
 	if l_err != nil {
 		return TYPE_NONE, l_err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = flags,
 		payload_idx = payload_idx,
 		symbol      = enum_symbol,
@@ -3410,7 +3458,7 @@ _make_string_literal_internal :: proc(
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.str_lit_intern, h, id, s.pool_alloc); i_err != nil {
+	if i_err := _intern_put(s, &s.str_lit_intern, h, id, s.pool_alloc); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -3482,7 +3530,7 @@ _make_number_literal_internal :: proc(
 	}
 	payload_idx := u32(paged_pool_len(&s.literals))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, l_err := paged_pool_append(&s.literals, Literal_Data{
+	_, l_err := _store_pool_append(s, &s.literals, Literal_Data{
 		raw_text     = raw_text,
 		num_val      = norm_val,
 		regular_type = id,
@@ -3492,7 +3540,7 @@ _make_number_literal_internal :: proc(
 	if l_err != nil {
 		return TYPE_NONE, l_err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = flags,
 		payload_idx = payload_idx,
 		symbol      = enum_symbol,
@@ -3501,7 +3549,7 @@ _make_number_literal_internal :: proc(
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.num_lit_intern, h, id, s.pool_alloc); i_err != nil {
+	if i_err := _intern_put(s, &s.num_lit_intern, h, id, s.pool_alloc); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -3655,7 +3703,7 @@ _intern_union_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id, mem.A
 	}
 	payload_idx := u32(paged_pool_len(&s.unions))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, u_err := paged_pool_append(&s.unions, Union_Data{
+	_, u_err := _store_pool_append(s, &s.unions, Union_Data{
 		types    = types_copy,
 		key_prop = str.ATOM_NONE,
 	})
@@ -3665,7 +3713,7 @@ _intern_union_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id, mem.A
 		}
 		return TYPE_NONE, u_err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.Union},
 		payload_idx = payload_idx,
 		kind        = .Union,
@@ -3673,7 +3721,7 @@ _intern_union_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id, mem.A
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if i_err := _intern_put(&s.union_intern, h, id, s.pool_alloc); i_err != nil {
+	if i_err := _intern_put(s, &s.union_intern, h, id, s.pool_alloc); i_err != nil {
 		return TYPE_NONE, i_err
 	}
 	return id, nil
@@ -4173,14 +4221,14 @@ _intern_intersection_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id
 	}
 	payload_idx := u32(paged_pool_len(&s.intersections))
 	id := Type_Id(paged_pool_len(&s.headers))
-	_, i_err := paged_pool_append(&s.intersections, Intersection_Data{types = types_copy})
+	_, i_err := _store_pool_append(s, &s.intersections, Intersection_Data{types = types_copy})
 	if i_err != nil {
 		if s.arena_supports_free {
 			delete(types_copy, s.arena_alloc)
 		}
 		return TYPE_NONE, i_err
 	}
-	_, h_err := paged_pool_append(&s.headers, Type_Header{
+	_, h_err := _store_pool_append(s, &s.headers, Type_Header{
 		flags       = {.Intersection},
 		payload_idx = payload_idx,
 		kind        = .Intersection,
@@ -4188,7 +4236,7 @@ _intern_intersection_slice :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_Id
 	if h_err != nil {
 		return TYPE_NONE, h_err
 	}
-	if put_err := _intern_put(&s.intersection_intern, h, id, s.pool_alloc); put_err != nil {
+	if put_err := _intern_put(s, &s.intersection_intern, h, id, s.pool_alloc); put_err != nil {
 		return TYPE_NONE, put_err
 	}
 	return id, nil
@@ -4273,13 +4321,14 @@ _intern_destroy :: proc(tbl: ^Intern_Table, alloc: mem.Allocator) {
 
 @(private = "file", require_results)
 _intern_put :: proc(
+	s: ^Type_Store,
 	tbl: ^Intern_Table,
 	h: u32,
 	id: Type_Id,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
 	if len(tbl.buckets) == 0 {
-		if err := _intern_grow(tbl, INTERN_INIT_CAP, alloc); err != nil {
+		if err := _intern_grow(s, tbl, INTERN_INIT_CAP, alloc); err != nil {
 			return err
 		}
 	} else if (u64(tbl.count) + 1) * 10 > u64(len(tbl.buckets)) * 7 {
@@ -4287,7 +4336,7 @@ _intern_put :: proc(
 		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
 			return .Out_Of_Memory
 		}
-		if err := _intern_grow(tbl, new_cap, alloc); err != nil {
+		if err := _intern_grow(s, tbl, new_cap, alloc); err != nil {
 			return err
 		}
 	}
@@ -4305,10 +4354,14 @@ _intern_put :: proc(
 
 @(private = "file", require_results)
 _intern_grow :: proc(
+	s: ^Type_Store,
 	tbl: ^Intern_Table,
 	new_cap: u32,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
+	if b_err := _store_check_budget_cold(s, uint(new_cap) * size_of(Intern_Bucket)); b_err != nil {
+		return b_err
+	}
 	new_buckets, err := make([]Intern_Bucket, int(new_cap), alloc)
 	if err != nil {
 		return err
@@ -4442,7 +4495,7 @@ intern_type_list :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_List_Id, mem
 		if a_err != nil {
 			return TYPE_LIST_NONE, a_err
 		}
-		if p_err := _type_list_short_put(pool, h, u32(n), t0, t1, t2, id, s.pool_alloc); p_err != nil {
+		if p_err := _type_list_short_put(s, pool, h, u32(n), t0, t1, t2, id, s.pool_alloc); p_err != nil {
 			return TYPE_LIST_NONE, p_err
 		}
 		return id, nil
@@ -4473,7 +4526,7 @@ intern_type_list :: proc(s: ^Type_Store, items: []Type_Id) -> (Type_List_Id, mem
 	if a_err != nil {
 		return TYPE_LIST_NONE, a_err
 	}
-	if p_err := _type_list_long_put(pool, h, id, s.pool_alloc); p_err != nil {
+	if p_err := _type_list_long_put(s, pool, h, id, s.pool_alloc); p_err != nil {
 		return TYPE_LIST_NONE, p_err
 	}
 	return id, nil
@@ -4601,6 +4654,7 @@ _type_list_append_slab :: proc(
 
 @(private = "file", require_results)
 _type_list_short_put :: proc(
+	s: ^Type_Store,
 	pool: ^Type_List_Pool,
 	h: u32,
 	n: u32,
@@ -4609,7 +4663,7 @@ _type_list_short_put :: proc(
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
 	if len(pool.short_table) == 0 {
-		if err := _type_list_short_grow(pool, TYPE_LIST_INIT_CAP, alloc); err != nil {
+		if err := _type_list_short_grow(s, pool, TYPE_LIST_INIT_CAP, alloc); err != nil {
 			return err
 		}
 	} else if (u64(pool.short_count) + 1) * 10 > u64(len(pool.short_table)) * 7 {
@@ -4617,7 +4671,7 @@ _type_list_short_put :: proc(
 		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
 			return .Out_Of_Memory
 		}
-		if err := _type_list_short_grow(pool, new_cap, alloc); err != nil {
+		if err := _type_list_short_grow(s, pool, new_cap, alloc); err != nil {
 			return err
 		}
 	}
@@ -4639,10 +4693,14 @@ _type_list_short_put :: proc(
 
 @(private = "file", require_results)
 _type_list_short_grow :: proc(
+	s: ^Type_Store,
 	pool: ^Type_List_Pool,
 	new_cap: u32,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
+	if b_err := _store_check_budget_cold(s, uint(new_cap) * size_of(Type_List_Short_Entry)); b_err != nil {
+		return b_err
+	}
 	new_entries, err := make([]Type_List_Short_Entry, int(new_cap), alloc)
 	if err != nil {
 		return err
@@ -4670,13 +4728,14 @@ _type_list_short_grow :: proc(
 
 @(private = "file", require_results)
 _type_list_long_put :: proc(
+	s: ^Type_Store,
 	pool: ^Type_List_Pool,
 	h: u32,
 	id: Type_List_Id,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
 	if len(pool.long_table) == 0 {
-		if err := _type_list_long_grow(pool, TYPE_LIST_INIT_CAP, alloc); err != nil {
+		if err := _type_list_long_grow(s, pool, TYPE_LIST_INIT_CAP, alloc); err != nil {
 			return err
 		}
 	} else if (u64(pool.long_count) + 1) * 10 > u64(len(pool.long_table)) * 7 {
@@ -4684,7 +4743,7 @@ _type_list_long_put :: proc(
 		if new_cap == 0 || new_cap > INTERN_MAX_CAP {
 			return .Out_Of_Memory
 		}
-		if err := _type_list_long_grow(pool, new_cap, alloc); err != nil {
+		if err := _type_list_long_grow(s, pool, new_cap, alloc); err != nil {
 			return err
 		}
 	}
@@ -4701,10 +4760,14 @@ _type_list_long_put :: proc(
 
 @(private = "file", require_results)
 _type_list_long_grow :: proc(
+	s: ^Type_Store,
 	pool: ^Type_List_Pool,
 	new_cap: u32,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
+	if b_err := _store_check_budget_cold(s, uint(new_cap) * size_of(Type_List_Long_Bucket)); b_err != nil {
+		return b_err
+	}
 	new_buckets, err := make([]Type_List_Long_Bucket, int(new_cap), alloc)
 	if err != nil {
 		return err
@@ -4762,6 +4825,9 @@ _ref_inst_put :: proc(s: ^Type_Store, h: u32, id: Type_Id) -> mem.Allocator_Erro
 
 @(private = "file", require_results)
 _ref_inst_grow :: proc(s: ^Type_Store, new_cap: u32) -> mem.Allocator_Error {
+	if b_err := _store_check_budget_cold(s, uint(new_cap) * size_of(Type_Id)); b_err != nil {
+		return b_err
+	}
 	tbl := &s.ref_inst_cache
 	new_buckets, err := make([]Type_Id, int(new_cap), s.pool_alloc)
 	if err != nil {
@@ -4790,10 +4856,14 @@ _ref_inst_grow :: proc(s: ^Type_Store, new_cap: u32) -> mem.Allocator_Error {
 
 @(private = "file", require_results)
 _symbol_name_grow :: proc(
+	s: ^Type_Store,
 	tbl: ^Symbol_Name_Table,
 	new_cap: u32,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
+	if b_err := _store_check_budget_cold(s, uint(new_cap) * size_of(Symbol_Name_Entry)); b_err != nil {
+		return b_err
+	}
 	new_entries, err := make([]Symbol_Name_Entry, int(new_cap), alloc)
 	if err != nil {
 		return err

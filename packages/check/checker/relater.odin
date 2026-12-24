@@ -96,13 +96,21 @@ Relater_State :: struct {
 _relater_state_init :: proc(r: ^Relater_State, allocator: mem.Allocator) {
 	r^ = Relater_State{
 		depth_limit  = 100,
-		budget_limit = 2_000_000,
+		budget_limit = 250_000,
 		erased_sigs  = _Erased_Sig_Cache{alloc = allocator},
 	}
 	r.source_stack, _ = make([dynamic]ct.Type_Id, 0, 32, allocator)
 	r.target_stack, _ = make([dynamic]ct.Type_Id, 0, 32, allocator)
 	r.maybe_keys, _ = make([dynamic]Relater_Key, 0, 32, allocator)
 	r.active_deferred, _ = make([dynamic]u64, 0, 32, allocator)
+}
+
+@(private = "package", require_results)
+_relater_heap_bytes :: proc "contextless" (r: ^Relater_State) -> uint {
+	if r == nil {
+		return 0
+	}
+	return uint(len(r.erased_sigs.entries)) * size_of(_Erased_Sig_Entry)
 }
 
 @(private = "package")
@@ -126,7 +134,18 @@ _can_cache_relation :: #force_inline proc "contextless" (c: ^Checker, hits_befor
 		c.relater.probe_inst_limit == 0 &&
 		c.instantiation_limit_hits == hits_before &&
 		c.instantiation_count <= INSTANTIATION_COUNT_BUDGET &&
-		!c.oom
+		!c.oom &&
+		!c.file_aborted &&
+		!c.store.budget_exceeded
+}
+
+@(private = "file", require_results)
+_relater_should_abort :: #force_inline proc "contextless" (c: ^Checker) -> bool {
+	return c.oom ||
+		c.file_aborted ||
+		c.store.budget_exceeded ||
+		c.relater.relation_count > c.relater.budget_limit ||
+		c.file_relation_steps > FILE_RELATION_BUDGET
 }
 
 @(private = "file", require_results)
@@ -963,9 +982,19 @@ _relate_types :: proc(
 	}
 
 	// Hard complexity, budget & depth guards.
+	if c.oom || c.file_aborted || c.store.budget_exceeded {
+		c.relater.had_unreliable_cutoff = true
+		return .Maybe
+	}
 	c.relater.relation_count += 1
+	c.file_relation_steps += 1
 	if _probe_budget_exceeded(c) {
 		c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
+		c.relater.had_unreliable_cutoff = true
+		return .Maybe
+	}
+	if c.file_relation_steps > FILE_RELATION_BUDGET {
+		_abort_file_complexity(c, sp.SPAN_EMPTY, "file_relation_budget_limit")
 		c.relater.had_unreliable_cutoff = true
 		return .Maybe
 	}
@@ -1011,6 +1040,10 @@ _relate_types :: proc(
 		if kind == .Comparable {
 			best := ct.Ternary.False
 			for m in u_types {
+				if _relater_should_abort(c) {
+					c.relater.had_unreliable_cutoff = true
+					return .Maybe
+				}
 				saved_maybe := len(c.relater.maybe_keys)
 				saved_unreliable := c.relater.had_unreliable_cutoff
 				r := _relate_types(c, m, target, kind, false, in_target_intersection = in_target_intersection)
@@ -1034,6 +1067,10 @@ _relate_types :: proc(
 		} else {
 			acc := ct.Ternary.True
 			for m in u_types {
+				if _relater_should_abort(c) {
+					c.relater.had_unreliable_cutoff = true
+					return .Maybe
+				}
 				r := _relate_types(c, m, target, kind, check_excess, in_target_intersection = in_target_intersection)
 				if r == .False {
 					if len(c.relater.maybe_keys) > loop_maybe_start {
@@ -1121,6 +1158,11 @@ _relate_types :: proc(
 		loop_unreliable_start := c.relater.had_unreliable_cutoff
 		best := ct.Ternary.False
 		for m in u_types {
+			if _relater_should_abort(c) {
+				c.relater.had_unreliable_cutoff = true
+				c.relater.mismatch = saved_mismatch
+				return .Maybe
+			}
 			saved_maybe := len(c.relater.maybe_keys)
 			saved_unreliable := c.relater.had_unreliable_cutoff
 			r := _relate_types(c, source, m, kind, false)
@@ -1255,6 +1297,10 @@ _relate_types :: proc(
 		loop_unreliable_start := c.relater.had_unreliable_cutoff
 		acc := ct.Ternary.True
 		for m in inter_types {
+			if _relater_should_abort(c) {
+				c.relater.had_unreliable_cutoff = true
+				return .Maybe
+			}
 			r := _relate_types(c, source, m, kind, false, in_target_intersection = true)
 			if r == .False {
 				if len(c.relater.maybe_keys) > loop_maybe_start {
@@ -1328,6 +1374,11 @@ _relate_types :: proc(
 		loop_unreliable_start := c.relater.had_unreliable_cutoff
 		best := ct.Ternary.False
 		for m, m_idx in inter_types {
+			if _relater_should_abort(c) {
+				c.relater.had_unreliable_cutoff = true
+				c.relater.mismatch = saved_mismatch
+				return .Maybe
+			}
 			saved_maybe := len(c.relater.maybe_keys)
 			saved_unreliable := c.relater.had_unreliable_cutoff
 			r := _relate_types(c, m, target, kind, false, in_target_intersection = in_target_intersection)
@@ -2291,6 +2342,10 @@ _relate_object_members :: proc(
 		break
 	}
 	for i in 0 ..< t_prop_count {
+		if _relater_should_abort(c) {
+			c.relater.had_unreliable_cutoff = true
+			return .Maybe
+		}
 		if _probe_budget_exceeded(c) {
 			c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
 			c.relater.had_unreliable_cutoff = true
@@ -2465,6 +2520,10 @@ _relate_object_members :: proc(
 		seen_t_idx_keys: [4]ct.Type_Id = ---
 		seen_t_idx_n := 0
 		for i in 0 ..< t_idx_count {
+			if _relater_should_abort(c) {
+				c.relater.had_unreliable_cutoff = true
+				return .Maybe
+			}
 			t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, t_owner))[i]
 			if t_lazy {
 				if t_ref_mapper == ct.MAPPER_ID_NONE {
@@ -2569,6 +2628,10 @@ _relate_object_members :: proc(
 			t_idx_flags := ct.store_flags(&c.store, t_idx.key_type)
 			s_prop_count := len(ct.object_props(&c.store, ct.store_object(&c.store, s_owner)))
 			for j in 0 ..< s_prop_count {
+				if _relater_should_abort(c) {
+					c.relater.had_unreliable_cutoff = true
+					return .Maybe
+				}
 				sp_shape := ct.object_props(&c.store, ct.store_object(&c.store, s_owner))[j]
 				prop_str := atom_str(c, sp_shape.name)
 				is_sym_prop := _is_unique_symbol_key_str(prop_str)
@@ -2637,6 +2700,10 @@ _relate_object_members :: proc(
 		same_call_owner := s_owner == t_owner && s_call_count == t_call_count && s_call_count > 1 && kind != .Identity
 		call_erase := (kind == .Comparable) if (s_call_count == 1 && t_call_count == 1) else (kind != .Identity)
 		for i in 0 ..< t_call_count {
+			if _relater_should_abort(c) {
+				c.relater.had_unreliable_cutoff = true
+				return .Maybe
+			}
 			if _probe_budget_exceeded(c) {
 				c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
 				c.relater.had_unreliable_cutoff = true
@@ -2736,6 +2803,10 @@ _relate_object_members :: proc(
 				loop_unreliable_start := c.relater.had_unreliable_cutoff
 				matched := ct.Ternary.False
 				for j in 0 ..< s_call_count {
+					if _relater_should_abort(c) {
+						c.relater.had_unreliable_cutoff = true
+						return .Maybe
+					}
 					raw_ssig := ct.object_call_sigs(&c.store, ct.store_object(&c.store, s_owner))[j]
 					if t_fixed_arity >= 0 && _raw_sig_exceeds_fixed_arity(&c.store, raw_ssig, t_fixed_arity) {
 						continue
@@ -2791,6 +2862,10 @@ _relate_object_members :: proc(
 			loop_unreliable_start := c.relater.had_unreliable_cutoff
 			matched := ct.Ternary.False
 			for j in 0 ..< s_call_count {
+				if _relater_should_abort(c) {
+					c.relater.had_unreliable_cutoff = true
+					return .Maybe
+				}
 				if s_lazy && t_fixed_arity >= 0 && (j >= len(s_inst_sigs) || s_inst_sigs[j] == ct.SIG_ID_NONE) {
 					raw_ssig := ct.object_call_sigs(&c.store, ct.store_object(&c.store, s_owner))[j]
 					if _raw_sig_exceeds_fixed_arity(&c.store, raw_ssig, t_fixed_arity) {
@@ -2863,6 +2938,10 @@ _relate_object_members :: proc(
 		same_ctor_owner := s_owner == t_owner && s_ctor_count == t_ctor_count && s_ctor_count > 1 && kind != .Identity
 		ctor_erase := (kind == .Comparable) if (s_ctor_count == 1 && t_ctor_count == 1) else (kind != .Identity)
 		for i in 0 ..< t_ctor_count {
+			if _relater_should_abort(c) {
+				c.relater.had_unreliable_cutoff = true
+				return .Maybe
+			}
 			if _probe_budget_exceeded(c) {
 				c.variance_cache.active_reliability |= u8(ct.Relation_Result.Reports_Unmeasurable)
 				c.relater.had_unreliable_cutoff = true
@@ -2915,6 +2994,10 @@ _relate_object_members :: proc(
 			loop_unreliable_start := c.relater.had_unreliable_cutoff
 			matched := ct.Ternary.False
 			for j in 0 ..< s_ctor_count {
+				if _relater_should_abort(c) {
+					c.relater.had_unreliable_cutoff = true
+					return .Maybe
+				}
 				saved_maybe := len(c.relater.maybe_keys)
 				saved_unreliable := c.relater.had_unreliable_cutoff
 				ssig_id: ct.Sig_Id

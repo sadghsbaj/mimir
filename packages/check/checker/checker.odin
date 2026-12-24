@@ -16,7 +16,11 @@ import tsconfig "mimir_check:tsconfig"
 import ct "mimir_check:types"
 
 MAX_EVAL_DEPTH             :: 64
-INSTANTIATION_COUNT_BUDGET :: 500_000
+INSTANTIATION_COUNT_BUDGET :: 400_000
+FILE_INSTANTIATION_BUDGET  :: 2_000_000
+FILE_RELATION_BUDGET       :: 5_000_000
+STMT_OVERLOAD_PROBE_BUDGET :: 10_000
+FILE_OVERLOAD_PROBE_BUDGET :: 200_000
 
 Resolution_Kind :: enum u8 {
 	Symbol_Value        = 0,
@@ -402,6 +406,11 @@ Checker :: struct {
 	instantiation_depth:      int,
 	structural_inst_depth:    int,
 	instantiation_count:      int,
+	file_instantiation_count: int,
+	file_relation_steps:      int,
+	stmt_overload_probes:     int,
+	file_overload_probes:     int,
+	overload_probe_depth:     int,
 	instantiation_limit_hits: u32,
 	unpopulated_inst_shells:  int,
 	eval_depth:               int,
@@ -412,6 +421,8 @@ Checker :: struct {
 	in_array_literal_depth:   int,
 	has_diag_bag:             bool,
 	complexity_limit_emitted: bool,
+	file_aborted:             bool,
+	file_abort_diag_emitted:  bool,
 	oom:                      bool,
 
 	// Cached template literal placeholder constraint (`string | number | bigint | boolean | null | undefined`)
@@ -678,6 +689,8 @@ checker_estimated_bytes :: proc "contextless" (c: ^Checker) -> uint {
 	total := arena.total_used(&c.arena)
 	total += ct.store_heap_bytes(&c.store)
 	total += ct.relation_caches_heap_bytes(&c.relations)
+	total += _relater_heap_bytes(&c.relater)
+	total += uint(len(c.flow_memo.slots)) * size_of(Flow_Memo_Slot) + uint(len(c.flow_memo.tags))
 	total += uint(len(c.inst_memo.entries)) * size_of(Inst_Memo_Entry)
 	total += uint(len(c.inst_front_cache)) * size_of(Inst_Memo_Entry)
 	total += uint(len(c.cond_inst_cache.entries)) * size_of(Canonical_Inst_Entry)
@@ -693,9 +706,12 @@ checker_estimated_bytes :: proc "contextless" (c: ^Checker) -> uint {
 	total += uint(len(c.outer_params_cache.entries)) * size_of(Steady_Pair_Entry)
 	total += uint(len(c.alias_inst_cache.entries)) * size_of(Alias_Inst_Entry)
 	total += uint(len(c.variance_cache.entries)) * size_of(Variance_Cache_Entry)
+	total += uint(len(c.variance_cache.alias_origins.entries)) * size_of(Alias_Origin_Entry)
+	total += uint(len(c.variance_cache.this_arg_cache.entries)) * size_of(Steady_Pair_Entry)
 	total += uint(len(c.infer_memo.entries)) * size_of(Infer_Memo_Entry)
 	total += uint(len(c.infer_memo.long_targets)) * size_of(ct.Type_Id)
 	total += uint(len(c.infer_memo.walk_entries)) * size_of(Infer_Walk_Entry)
+	total += uint(len(c.infer_memo.deadreturn_entries)) * size_of(u32)
 	total += uint(len(c.mentions_cache)) * size_of(Mentions_Param_Entry)
 	total += uint(cap(c.template_str_buf))
 	total += uint(cap(c.member_builder.props)) * size_of(ct.Prop_Info)
@@ -1008,11 +1024,19 @@ _check_file_raw :: proc(c: ^Checker, file_id: binder.File_Id) {
 		c.contextual_type = save_ctx
 	}
 
+	// Reset monotonic per-file complexity budgets ONCE per file (NEVER per stmt/expr).
+	c.file_instantiation_count = 0
+	c.file_relation_steps = 0
+	c.file_overload_probes = 0
+	c.file_aborted = false
+	c.file_abort_diag_emitted = false
+
 	for stmt in f.program.body {
-		if c.oom {
+		if c.oom || c.file_aborted || c.store.budget_exceeded {
 			break
 		}
 		c.instantiation_count = 0
+		c.stmt_overload_probes = 0
 		c.mapped_eval_depth = 0
 		c.complexity_limit_emitted = false
 		check_stmt(c, file_id, stmt)

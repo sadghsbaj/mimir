@@ -256,7 +256,7 @@ _mapper_lookup_depth :: proc "contextless" (
 MAPPER_INTERN_INIT_CAP :: u32(32)
 
 @(private = "file")
-MAPPER_INTERN_MAX_CAP :: u32(1) << 26
+MAPPER_INTERN_MAX_CAP :: u32(1) << 21
 
 @(private = "file", require_results)
 _intern_mapper :: proc(
@@ -286,7 +286,7 @@ _intern_mapper :: proc(
 	}
 
 	id := Mapper_Id(paged_pool_len(&s.mappers))
-	_, err := paged_pool_append(&s.mappers, Type_Mapper{
+	_, err := _store_pool_append(s, &s.mappers, Type_Mapper{
 		kind = kind,
 		a    = a,
 		b    = b,
@@ -295,7 +295,7 @@ _intern_mapper :: proc(
 	if err != nil {
 		return MAPPER_ID_NONE, err
 	}
-	if put_err := _mapper_intern_put(tbl, h, id, s.pool_alloc); put_err != nil {
+	if put_err := _mapper_intern_put(s, tbl, h, id, s.pool_alloc); put_err != nil {
 		return MAPPER_ID_NONE, put_err
 	}
 	return id, nil
@@ -303,13 +303,14 @@ _intern_mapper :: proc(
 
 @(private = "file", require_results)
 _mapper_intern_put :: proc(
+	s: ^Type_Store,
 	tbl: ^Mapper_Intern_Table,
 	h: u32,
 	id: Mapper_Id,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
 	if len(tbl.buckets) == 0 {
-		if err := _mapper_intern_grow(tbl, MAPPER_INTERN_INIT_CAP, alloc); err != nil {
+		if err := _mapper_intern_grow(s, tbl, MAPPER_INTERN_INIT_CAP, alloc); err != nil {
 			return err
 		}
 	} else if (u64(tbl.count) + 1) * 10 > u64(len(tbl.buckets)) * 7 {
@@ -317,7 +318,7 @@ _mapper_intern_put :: proc(
 		if new_cap == 0 || new_cap > MAPPER_INTERN_MAX_CAP {
 			return .Out_Of_Memory
 		}
-		if err := _mapper_intern_grow(tbl, new_cap, alloc); err != nil {
+		if err := _mapper_intern_grow(s, tbl, new_cap, alloc); err != nil {
 			return err
 		}
 	}
@@ -335,10 +336,14 @@ _mapper_intern_put :: proc(
 
 @(private = "file", require_results)
 _mapper_intern_grow :: proc(
+	s: ^Type_Store,
 	tbl: ^Mapper_Intern_Table,
 	new_cap: u32,
 	alloc: mem.Allocator,
 ) -> mem.Allocator_Error {
+	if b_err := _store_check_budget_cold(s, uint(new_cap) * size_of(Mapper_Intern_Bucket)); b_err != nil {
+		return b_err
+	}
 	new_buckets, err := make([]Mapper_Intern_Bucket, int(new_cap), alloc)
 	if err != nil {
 		return err

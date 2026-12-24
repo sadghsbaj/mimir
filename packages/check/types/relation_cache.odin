@@ -24,7 +24,10 @@ RELATION_STATE_LIMIT :: u8(4)
 RELATION_INIT_CAP :: u32(64)
 
 @(private = "file")
-RELATION_MAX_CAP :: u32(1) << 28
+RELATION_MAX_CAP :: u32(1) << 21
+
+@(private = "file")
+RELATION_OVERFLOW_MAX_CAP :: u32(1) << 20
 
 @(private = "file")
 RELATION_OVERFLOW_INIT_CAP :: u32(16)
@@ -227,7 +230,7 @@ relation_cache_put_128 :: proc(
 		}
 	} else if (u64(c.overflow_count) + 1) * 10 > u64(len(c.overflow_slots)) * 7 {
 		new_cap := u32(len(c.overflow_slots)) << 1
-		if new_cap == 0 || new_cap > RELATION_MAX_CAP {
+		if new_cap == 0 || new_cap > RELATION_OVERFLOW_MAX_CAP {
 			return .Out_Of_Memory
 		}
 		if err := _relation_overflow_grow(c, new_cap); err != nil {
