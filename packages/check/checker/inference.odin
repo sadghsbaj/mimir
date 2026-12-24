@@ -3550,6 +3550,12 @@ _infer_from_types :: proc(
 
 	// 12. Object vs Object (Type_Reference with variance, call/construct signatures, properties, indexers).
 	if t_kind == .Object {
+		if s_kind == .Conditional {
+			if con := get_conditional_base_constraint(c, source); con != ct.TYPE_NONE && con != source && con != ct.TYPE_UNKNOWN && con != ct.TYPE_ANY && con != ct.TYPE_ERROR && con != ct.TYPE_NEVER {
+				_infer_from_types(c, state, con, target)
+				return
+			}
+		}
 		_infer_to_object(c, state, source, target)
 		return
 	}
