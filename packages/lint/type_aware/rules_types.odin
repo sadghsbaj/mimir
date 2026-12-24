@@ -12,6 +12,423 @@ import ct "mimir_check:types"
 // Rule 4: ts/no-unnecessary-condition (X15004)
 // =============================================================================
 
+@(private = "file")
+_Cond_Fact :: enum u8 {
+	Can_Be_Truthy,
+	Can_Be_Falsy,
+	Can_Be_Nullish,
+	Can_Be_Non_Nullish,
+	Can_Be_Falsy_Non_Nullish,
+	Is_Never,
+	Opaque,
+}
+
+@(private = "file")
+_Cond_Facts :: bit_set[_Cond_Fact]
+
+@(private = "file", require_results)
+_facts_from_type :: proc(ta: ^ct.Type_Store, chk: ^checker.Checker, tid: ct.Type_Id) -> _Cond_Facts {
+	cur := unwrap_query_type(chk, tid)
+	if is_opaque_or_unresolved(ta, cur) {
+		return {.Opaque}
+	}
+	if cur == ct.TYPE_NEVER || cur == ct.TYPE_SILENT_NEVER {
+		return {.Can_Be_Falsy, .Is_Never}
+	}
+	facts: _Cond_Facts
+	if !is_always_falsy(ta, cur) {
+		facts += {.Can_Be_Truthy}
+	}
+	if !is_always_truthy(ta, chk, cur) {
+		facts += {.Can_Be_Falsy}
+	}
+	if contains_nullish(ta, cur) {
+		facts += {.Can_Be_Nullish}
+	}
+	if !is_nullish(ta, cur) {
+		facts += {.Can_Be_Non_Nullish}
+	}
+	if can_be_falsy_non_nullish(ta, chk, cur) {
+		facts += {.Can_Be_Falsy_Non_Nullish}
+	}
+	return facts
+}
+
+// Compute the un-narrowed type of an expression rooted in closure-mutated variables or
+// closure-mutated property roots (for member accesses & optional chains like `item?.name`
+// or `state.open`). Returns `changed = false` when no closure-mutated symbol participates.
+@(private = "file", require_results)
+_eval_unnarrowed_member_type :: proc(
+	ctx: ^_Lint_Ctx,
+	raw_expr: ast.Expr,
+	depth: int = 0,
+) -> (
+	tid: ct.Type_Id,
+	has_optional_undef: bool,
+	changed: bool,
+) {
+	if raw_expr == nil || depth >= 16 {
+		return ct.TYPE_NONE, false, false
+	}
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return ct.TYPE_NONE, false, false
+	}
+
+	#partial switch e in inner {
+	case ^ast.Ident_Ref:
+		canon := _resolve_ident_canon_sym(ctx, e)
+		if _is_closure_mutated_sym(ctx, canon) {
+			decl_t := unwrap_query_type(ctx.chk, checker.get_type_of_symbol(ctx.chk, canon))
+			if decl_t == ct.TYPE_NONE || decl_t == ct.TYPE_ERROR {
+				return ct.TYPE_UNKNOWN, false, true
+			}
+			return decl_t, false, true
+		}
+		return unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, e)), false, false
+
+	case ^ast.Chain_Expr:
+		if e == nil {
+			return ct.TYPE_NONE, false, false
+		}
+		#partial switch ce in e.expression {
+		case ^ast.Static_Member_Expr:
+			return _eval_unnarrowed_static_member(ctx, ce, depth + 1)
+		case ^ast.Computed_Member_Expr:
+			if ce != nil {
+				_, opt_u, obj_changed := _eval_unnarrowed_member_type(ctx, ce.object, depth + 1)
+				if obj_changed || ce.optional && _base_is_closure_mutated_prop_root(ctx, ce.object) {
+					return ct.TYPE_UNKNOWN, opt_u || ce.optional, true
+				}
+			}
+		case ^ast.Private_Field_Expr:
+			if ce != nil {
+				_, opt_u, obj_changed := _eval_unnarrowed_member_type(ctx, ce.object, depth + 1)
+				if obj_changed || _base_is_closure_mutated_prop_root(ctx, ce.object) {
+					return ct.TYPE_UNKNOWN, opt_u || ce.optional, true
+				}
+			}
+		case ^ast.Call_Expr:
+			if ce != nil {
+				_, opt_u, callee_changed := _eval_unnarrowed_member_type(ctx, ce.callee, depth + 1)
+				if callee_changed || (ce.optional && _base_is_closure_mutated_prop_root(ctx, ce.callee)) {
+					return ct.TYPE_UNKNOWN, opt_u || ce.optional, true
+				}
+			}
+		case ^ast.Ts_Non_Null_Expr:
+			if ce != nil {
+				return _eval_unnarrowed_member_type(ctx, ce.expression, depth + 1)
+			}
+		}
+
+	case ^ast.Static_Member_Expr:
+		return _eval_unnarrowed_static_member(ctx, e, depth + 1)
+
+	case ^ast.Computed_Member_Expr:
+		if e != nil {
+			_, opt_u, obj_changed := _eval_unnarrowed_member_type(ctx, e.object, depth + 1)
+			if obj_changed || _base_is_closure_mutated_prop_root(ctx, e.object) {
+				return ct.TYPE_UNKNOWN, opt_u || e.optional, true
+			}
+		}
+
+	case ^ast.Private_Field_Expr:
+		if e != nil {
+			_, opt_u, obj_changed := _eval_unnarrowed_member_type(ctx, e.object, depth + 1)
+			if obj_changed || _base_is_closure_mutated_prop_root(ctx, e.object) {
+				return ct.TYPE_UNKNOWN, opt_u || e.optional, true
+			}
+		}
+
+	case ^ast.Ts_Non_Null_Expr:
+		if e != nil {
+			inner_t, _, inner_changed := _eval_unnarrowed_member_type(ctx, e.expression, depth + 1)
+			if inner_changed {
+				if is_opaque_or_unresolved(&ctx.chk.store, inner_t) {
+					return ct.TYPE_UNKNOWN, false, true
+				}
+				nn, _ := ct.get_non_nullable_type(&ctx.chk.store, inner_t)
+				return nn, false, true
+			}
+		}
+	}
+
+	return unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, inner)), false, false
+}
+
+@(private = "file", require_results)
+_base_is_closure_mutated_prop_root :: proc(ctx: ^_Lint_Ctx, expr: ast.Expr) -> bool {
+	if len(ctx.closure_mutated_prop_roots) == 0 {
+		return false
+	}
+	root := _expr_member_root_ident(expr)
+	if root == nil {
+		return false
+	}
+	return _is_closure_mutated_prop_root_sym(ctx, _resolve_ident_canon_sym(ctx, root))
+}
+
+@(private = "file", require_results)
+_eval_unnarrowed_static_member :: proc(
+	ctx: ^_Lint_Ctx,
+	e: ^ast.Static_Member_Expr,
+	depth: int,
+) -> (
+	tid: ct.Type_Id,
+	has_optional_undef: bool,
+	changed: bool,
+) {
+	if e == nil {
+		return ct.TYPE_NONE, false, false
+	}
+	obj_t, opt_u, obj_changed := _eval_unnarrowed_member_type(ctx, e.object, depth + 1)
+	prop_mut := _base_is_closure_mutated_prop_root(ctx, e.object)
+	if !obj_changed && !prop_mut {
+		return unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, e)), false, false
+	}
+
+	ta := &ctx.chk.store
+	if is_opaque_or_unresolved(ta, obj_t) {
+		return ct.TYPE_UNKNOWN, opt_u || e.optional, true
+	}
+
+	eff_opt_u := opt_u || (e.optional && contains_nullish(ta, obj_t))
+	prop_atom, ok_atom := _lookup_atom(ctx.chk, e.property.name)
+	if !ok_atom {
+		return ct.TYPE_UNKNOWN, eff_opt_u, true
+	}
+
+	// Look up the un-narrowed declared property type across non-nullish constituent(s) of `obj_t`.
+	h := ct.store_header(ta, obj_t)
+	if h == nil {
+		return ct.TYPE_UNKNOWN, eff_opt_u, true
+	}
+	if h.kind == .Union {
+		u := ct.store_union(ta, obj_t)
+		if u == nil {
+			return ct.TYPE_UNKNOWN, eff_opt_u, true
+		}
+		found_t := ct.TYPE_NONE
+		found_count := 0
+		for m in u.types {
+			if is_nullish(ta, m) {
+				continue
+			}
+			prop, found := checker.get_property_of_type(ctx.chk, m, prop_atom)
+			if !found || prop.type_id == ct.TYPE_NONE {
+				return ct.TYPE_UNKNOWN, eff_opt_u, true
+			}
+			pt := unwrap_query_type(ctx.chk, prop.type_id)
+			if found_count == 0 {
+				found_t = pt
+			} else if pt != found_t {
+				// Distinct property types across union members -> combine via union.
+				u2, _ := ct.make_union2(ta, found_t, pt)
+				found_t = u2
+			}
+			found_count += 1
+		}
+		if found_count == 0 {
+			return ct.TYPE_UNDEFINED if eff_opt_u else ct.TYPE_UNKNOWN, eff_opt_u, true
+		}
+		return found_t, eff_opt_u, true
+	}
+
+	if is_nullish(ta, obj_t) {
+		return ct.TYPE_UNDEFINED if eff_opt_u else obj_t, eff_opt_u, true
+	}
+	prop, found := checker.get_property_of_type(ctx.chk, obj_t, prop_atom)
+	if !found || prop.type_id == ct.TYPE_NONE {
+		return ct.TYPE_UNKNOWN, eff_opt_u, true
+	}
+	return unwrap_query_type(ctx.chk, prop.type_id), eff_opt_u, true
+}
+
+// Compositionally evaluate sound truthiness & nullishness facts for `raw_expr`, substituting
+// declared (un-narrowed) types for closure-mutated variables, closure-mutated property roots,
+// and Svelte `$derived(expr)` bindings so compound expressions like `air && shot`, `flag || air`,
+// `item?.name ?? "x"`, and `state.open && state.ready` never suffer unsound CFA false positives,
+// while genuine always-truthy / always-falsy / never-nullish conditions still trigger X15004.
+@(private = "file", require_results)
+_eval_cond_facts :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr, depth: int = 0) -> _Cond_Facts {
+	if raw_expr == nil || depth >= 16 {
+		return {.Opaque}
+	}
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return {.Opaque}
+	}
+
+	// Without `noUncheckedIndexedAccess`, indexed reads (`arr[i]`, `rec[k]`) can be undefined at runtime.
+	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(inner) {
+		return {.Opaque}
+	}
+
+	ta := &ctx.chk.store
+
+	#partial switch e in inner {
+	case ^ast.Ident_Ref:
+		canon := _resolve_ident_canon_sym(ctx, e)
+		if _is_closure_mutated_sym(ctx, canon) {
+			decl_t := unwrap_query_type(ctx.chk, checker.get_type_of_symbol(ctx.chk, canon))
+			if decl_t == ct.TYPE_NONE || decl_t == ct.TYPE_ERROR {
+				return {.Opaque}
+			}
+			return _facts_from_type(ta, ctx.chk, decl_t)
+		}
+		if derived_expr, is_derived := _lookup_svelte_derived_expr(ctx, canon); is_derived {
+			return _eval_cond_facts(ctx, derived_expr, depth + 1)
+		}
+		return _facts_from_type(ta, ctx.chk, query_expr_type(ctx.chk, ctx.file_id, e))
+
+	case ^ast.Logical_Expr:
+		if e == nil {
+			return {.Opaque}
+		}
+		lf := _eval_cond_facts(ctx, e.left, depth + 1)
+		if .Opaque in lf {
+			return {.Opaque}
+		}
+		switch e.op {
+		case .And:
+			if .Can_Be_Truthy not_in lf {
+				return lf
+			}
+			rf := _eval_cond_facts(ctx, e.right, depth + 1)
+			if .Can_Be_Falsy not_in lf {
+				return rf
+			}
+			if .Opaque in rf {
+				return {.Opaque}
+			}
+			out := _Cond_Facts{.Can_Be_Falsy}
+			if .Can_Be_Truthy in rf {
+				out += {.Can_Be_Truthy}
+			}
+			if (.Can_Be_Nullish in lf) || (.Can_Be_Nullish in rf) {
+				out += {.Can_Be_Nullish}
+			}
+			if (.Can_Be_Falsy_Non_Nullish in lf) || (.Can_Be_Non_Nullish in rf) {
+				out += {.Can_Be_Non_Nullish}
+			}
+			if (.Can_Be_Falsy_Non_Nullish in lf) || (.Can_Be_Falsy_Non_Nullish in rf) {
+				out += {.Can_Be_Falsy_Non_Nullish}
+			}
+			return out
+
+		case .Or:
+			if .Can_Be_Falsy not_in lf {
+				return lf
+			}
+			rf := _eval_cond_facts(ctx, e.right, depth + 1)
+			if .Can_Be_Truthy not_in lf {
+				return rf
+			}
+			if .Opaque in rf {
+				return {.Opaque}
+			}
+			out := _Cond_Facts{.Can_Be_Truthy, .Can_Be_Non_Nullish}
+			if .Can_Be_Falsy in rf {
+				out += {.Can_Be_Falsy}
+			}
+			if .Can_Be_Nullish in rf {
+				out += {.Can_Be_Nullish}
+			}
+			if .Can_Be_Falsy_Non_Nullish in rf {
+				out += {.Can_Be_Falsy_Non_Nullish}
+			}
+			return out
+
+		case .Coalesce:
+			if .Can_Be_Non_Nullish not_in lf {
+				return _eval_cond_facts(ctx, e.right, depth + 1)
+			}
+			if .Can_Be_Nullish not_in lf {
+				return lf
+			}
+			rf := _eval_cond_facts(ctx, e.right, depth + 1)
+			if .Opaque in rf {
+				return {.Opaque}
+			}
+			out := _Cond_Facts{.Can_Be_Non_Nullish}
+			if (.Can_Be_Truthy in lf) || (.Can_Be_Truthy in rf) {
+				out += {.Can_Be_Truthy}
+			}
+			if (.Can_Be_Falsy_Non_Nullish in lf) || (.Can_Be_Falsy in rf) {
+				out += {.Can_Be_Falsy}
+			}
+			if .Can_Be_Nullish in rf {
+				out += {.Can_Be_Nullish}
+			}
+			if (.Can_Be_Falsy_Non_Nullish in lf) || (.Can_Be_Falsy_Non_Nullish in rf) {
+				out += {.Can_Be_Falsy_Non_Nullish}
+			}
+			return out
+		}
+
+	case ^ast.Conditional_Expr:
+		if e == nil {
+			return {.Opaque}
+		}
+		cf := _eval_cond_facts(ctx, e.test, depth + 1)
+		if .Opaque not_in cf {
+			if .Can_Be_Truthy not_in cf {
+				return _eval_cond_facts(ctx, e.alternate, depth + 1)
+			}
+			if .Can_Be_Falsy not_in cf {
+				return _eval_cond_facts(ctx, e.consequent, depth + 1)
+			}
+		}
+		af := _eval_cond_facts(ctx, e.consequent, depth + 1)
+		bf := _eval_cond_facts(ctx, e.alternate, depth + 1)
+		if (.Opaque in af) || (.Opaque in bf) {
+			return {.Opaque}
+		}
+		return (af | bf) - {.Is_Never}
+
+	case ^ast.Sequence_Expr:
+		if e != nil && len(e.expressions) > 0 {
+			return _eval_cond_facts(ctx, e.expressions[len(e.expressions) - 1], depth + 1)
+		}
+
+	case ^ast.Ts_Satisfies_Expr:
+		if e != nil {
+			return _eval_cond_facts(ctx, e.expression, depth + 1)
+		}
+
+	case ^ast.Ts_Non_Null_Expr:
+		if e != nil {
+			f := _eval_cond_facts(ctx, e.expression, depth + 1)
+			if .Opaque in f {
+				return {.Opaque}
+			}
+			out := f - {.Can_Be_Nullish}
+			if .Can_Be_Falsy_Non_Nullish not_in out {
+				out -= {.Can_Be_Falsy}
+			}
+			return out
+		}
+
+	case ^ast.Chain_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
+		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 {
+			mt, opt_u, changed := _eval_unnarrowed_member_type(ctx, inner, depth + 1)
+			if changed {
+				facts := _facts_from_type(ta, ctx.chk, mt)
+				if .Opaque in facts {
+					return {.Opaque}
+				}
+				if opt_u {
+					facts += {.Can_Be_Falsy, .Can_Be_Nullish}
+					facts -= {.Is_Never}
+				}
+				return facts
+			}
+		}
+	}
+
+	return _facts_from_type(ta, ctx.chk, query_expr_type(ctx.chk, ctx.file_id, inner))
+}
+
 @(private = "package")
 _check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_test: bool, is_logical_lhs: bool = false) {
 	if cond == nil || !ctx.chk.opts.strict_null_checks {
@@ -41,12 +458,12 @@ _check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_te
 	// `left` itself already triggers `_check_unnecessary_cond_expr` inside the `Logical_Expr` visit.
 	if log_e, is_log := inner.(^ast.Logical_Expr); is_log && log_e != nil {
 		if log_e.op == .And || log_e.op == .Or {
-			left_t := unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, log_e.left))
-			if !is_opaque_or_unresolved(&ctx.chk.store, left_t) {
-				if log_e.op == .And && is_always_falsy(&ctx.chk.store, left_t) {
+			left_f := _eval_cond_facts(ctx, log_e.left)
+			if .Opaque not_in left_f {
+				if log_e.op == .And && (.Can_Be_Truthy not_in left_f) {
 					return
 				}
-				if log_e.op == .Or && is_always_truthy(&ctx.chk.store, ctx.chk, left_t) {
+				if log_e.op == .Or && (.Can_Be_Falsy not_in left_f) {
 					return
 				}
 			}
@@ -59,28 +476,21 @@ _check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_te
 		return
 	}
 
-	tid := query_expr_type(ctx.chk, ctx.file_id, cond)
-	ta := &ctx.chk.store
-	cur := unwrap_query_type(ctx.chk, tid)
-
-	// CRITICAL FP GUARDS: never flag `any`, `unknown`, `error`, generic/opaque types.
-	if is_opaque_or_unresolved(ta, cur) {
-		return
-	}
-
-	// FP GUARD: Mutable `let`/`var` variables mutated inside nested closures/callbacks (e.g.,
-	// `let found = false; items.forEach(() => { found = true; }); if (found)`, or `let mask = 0;`,
-	// or `let item: T | undefined = undefined;`) have unsound intraprocedural CFA narrowings.
-	if id, is_id := inner.(^ast.Ident_Ref); is_id && _is_closure_mutated_ident(ctx, id) {
-		return
-	}
-
 	// Avoid duplicate noise on `if (promise)` when `ts/no-misused-promises` already reports it.
-	if ctx.en_misused_promises && is_promise_like_all(ta, ctx.chk, cur) {
+	if ctx.en_misused_promises {
+		ta := &ctx.chk.store
+		raw_cur := unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, cond))
+		if !is_opaque_or_unresolved(ta, raw_cur) && is_promise_like_all(ta, ctx.chk, raw_cur) {
+			return
+		}
+	}
+
+	facts := _eval_cond_facts(ctx, inner)
+	if .Opaque in facts {
 		return
 	}
 
-	if is_always_falsy(ta, cur) {
+	if .Can_Be_Truthy not_in facts {
 		_emit_rule_diag(
 			ctx,
 			.Ts_No_Unnecessary_Condition,
@@ -92,7 +502,7 @@ _check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_te
 		return
 	}
 
-	if is_always_truthy(ta, ctx.chk, cur) {
+	if .Can_Be_Falsy not_in facts {
 		_emit_rule_diag(
 			ctx,
 			.Ts_No_Unnecessary_Condition,
@@ -117,18 +527,13 @@ _check_unnecessary_nullish_coalesce :: proc(ctx: ^_Lint_Ctx, expr: ^ast.Logical_
 	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(inner) {
 		return
 	}
-	if id, is_id := inner.(^ast.Ident_Ref); is_id && _is_closure_mutated_ident(ctx, id) {
+
+	facts := _eval_cond_facts(ctx, inner)
+	if .Opaque in facts || .Is_Never in facts {
 		return
 	}
 
-	tid := query_expr_type(ctx.chk, ctx.file_id, expr.left)
-	ta := &ctx.chk.store
-	cur := unwrap_query_type(ctx.chk, tid)
-	if is_opaque_or_unresolved(ta, cur) || cur == ct.TYPE_NEVER || cur == ct.TYPE_SILENT_NEVER {
-		return
-	}
-
-	if is_nullish(ta, cur) {
+	if .Can_Be_Non_Nullish not_in facts {
 		_emit_rule_diag(
 			ctx,
 			.Ts_No_Unnecessary_Condition,
@@ -140,7 +545,7 @@ _check_unnecessary_nullish_coalesce :: proc(ctx: ^_Lint_Ctx, expr: ^ast.Logical_
 		return
 	}
 
-	if !contains_nullish(ta, cur) {
+	if .Can_Be_Nullish not_in facts {
 		_emit_rule_diag(
 			ctx,
 			.Ts_No_Unnecessary_Condition,
@@ -165,18 +570,13 @@ _check_unnecessary_optional_chain :: proc(ctx: ^_Lint_Ctx, base: ast.Expr, chain
 	if !ctx.chk.opts.no_unchecked_indexed_access && _is_indexed_access_expr(inner) {
 		return
 	}
-	if id, is_id := inner.(^ast.Ident_Ref); is_id && _is_closure_mutated_ident(ctx, id) {
+
+	facts := _eval_cond_facts(ctx, inner)
+	if .Opaque in facts || .Is_Never in facts {
 		return
 	}
 
-	tid := query_expr_type(ctx.chk, ctx.file_id, base)
-	ta := &ctx.chk.store
-	cur := unwrap_query_type(ctx.chk, tid)
-	if is_opaque_or_unresolved(ta, cur) || cur == ct.TYPE_NEVER || cur == ct.TYPE_SILENT_NEVER {
-		return
-	}
-
-	if !contains_nullish(ta, cur) {
+	if .Can_Be_Nullish not_in facts {
 		_emit_rule_diag(
 			ctx,
 			.Ts_No_Unnecessary_Condition,

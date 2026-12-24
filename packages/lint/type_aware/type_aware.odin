@@ -179,6 +179,12 @@ _Fn_Frame :: struct {
 }
 
 @(private = "package")
+_Derived_Binding :: struct {
+	sym:  binder.Symbol_Id,
+	expr: ast.Expr,
+}
+
+@(private = "package")
 _Lint_Ctx :: struct {
 	prog:        ^program.Program,
 	chk:         ^checker.Checker,
@@ -196,8 +202,12 @@ _Lint_Ctx :: struct {
 	fn_overflow: [dynamic]_Fn_Frame,
 	has_overflow: bool,
 
-	// Symbols mutated inside a nested closure/function (FP guard for CFA-narrowed `let` booleans).
-	closure_mutated_syms: [dynamic]binder.Symbol_Id,
+	// Symbols mutated inside a nested closure/function (FP guard for CFA-narrowed `let` booleans),
+	// binding roots whose properties are mutated in closures (e.g. `state.open = false`), and
+	// Svelte `$derived(expr)` bindings whose reactivity depends on closure-mutated state.
+	closure_mutated_syms:       [dynamic]binder.Symbol_Id,
+	closure_mutated_prop_roots: [dynamic]binder.Symbol_Id,
+	svelte_derived_bindings:    [dynamic]_Derived_Binding,
 
 	// Precomputed rule enablement flags for O(1) hot-path checks.
 	en_floating_promises:  bool,
@@ -296,12 +306,14 @@ _lint_single_file :: proc(
 	defer if ctx.has_overflow {
 		delete(ctx.fn_overflow)
 	}
-	defer if len(ctx.closure_mutated_syms) > 0 || cap(ctx.closure_mutated_syms) > 0 {
+	defer if cap(ctx.closure_mutated_syms) > 0 {
 		delete(ctx.closure_mutated_syms)
 	}
-
-	if ctx.en_unnecessary_cond {
-		_collect_closure_mutated_syms(&ctx, meta.prog, wctx)
+	defer if cap(ctx.closure_mutated_prop_roots) > 0 {
+		delete(ctx.closure_mutated_prop_roots)
+	}
+	defer if cap(ctx.svelte_derived_bindings) > 0 {
+		delete(ctx.svelte_derived_bindings)
 	}
 
 	if meta.user_data != nil {
@@ -310,6 +322,10 @@ _lint_single_file :: proc(
 		} else if meta.user_data_host == .Astro {
 			ctx.astro_data = (^astro_check.Astro_File_Data)(meta.user_data)
 		}
+	}
+
+	if ctx.en_unnecessary_cond {
+		_collect_closure_mutated_syms(&ctx, meta.prog, wctx)
 	}
 
 	// Ensure `chk.cur_file` points at this file for any lazy type queries.
@@ -762,13 +778,45 @@ _emit_rule_diag_edits :: proc(
 // =============================================================================
 
 @(private = "file")
+_Closure_Decl_Info :: struct {
+	fn_id:    u32,
+	is_const: bool,
+}
+
+@(private = "file")
+_Closure_Write :: struct {
+	sym:         binder.Symbol_Id,
+	fn_id:       u32,
+	is_prop_mut: bool,
+}
+
+@(private = "file")
 _Closure_Scan_Ctx :: struct {
-	chk:          ^checker.Checker,
-	file_id:      binder.File_Id,
-	fn_id_stack:  [dynamic; 64]u32,
-	next_fn_id:   u32,
-	decl_fn_map:  map[binder.Symbol_Id]u32,
-	mutated_syms: ^[dynamic]binder.Symbol_Id,
+	chk:              ^checker.Checker,
+	file_id:          binder.File_Id,
+	alloc:            mem.Allocator,
+	is_svelte:        bool,
+	fn_id_stack:      [dynamic; 64]u32,
+	next_fn_id:       u32,
+	decl_fn_map:      map[binder.Symbol_Id]_Closure_Decl_Info,
+	pending_writes:   [dynamic]_Closure_Write,
+	derived_bindings: ^[dynamic]_Derived_Binding,
+}
+
+@(private = "file")
+_append_unique_sym :: proc(arr: ^[dynamic]binder.Symbol_Id, sym: binder.Symbol_Id, alloc: mem.Allocator) {
+	if arr == nil || sym == binder.SYMBOL_ID_NONE {
+		return
+	}
+	for existing in arr^ {
+		if existing == sym {
+			return
+		}
+	}
+	if arr.allocator.procedure == nil {
+		arr^ = make([dynamic]binder.Symbol_Id, 0, 8, alloc)
+	}
+	_, _ = append(arr, sym)
 }
 
 @(private = "file")
@@ -776,18 +824,31 @@ _collect_closure_mutated_syms :: proc(ctx: ^_Lint_Ctx, prog: ^ast.Program, wctx:
 	if prog == nil || ctx.chk == nil || ctx.chk.pb == nil {
 		return
 	}
-	decl_map, merr := make(map[binder.Symbol_Id]u32, 32, ctx.work_alloc)
+	decl_map, merr := make(map[binder.Symbol_Id]_Closure_Decl_Info, 32, ctx.work_alloc)
 	if merr != .None {
 		return
 	}
 	defer delete(decl_map)
 
+	pending_writes, werr := make([dynamic]_Closure_Write, 0, 16, ctx.work_alloc)
+	if werr != .None {
+		return
+	}
+	defer delete(pending_writes)
+
 	scan := _Closure_Scan_Ctx{
-		chk          = ctx.chk,
-		file_id      = ctx.file_id,
-		next_fn_id   = 1,
-		decl_fn_map  = decl_map,
-		mutated_syms = &ctx.closure_mutated_syms,
+		chk              = ctx.chk,
+		file_id          = ctx.file_id,
+		alloc            = ctx.work_alloc,
+		is_svelte        = ctx.svelte_data != nil,
+		next_fn_id       = 1,
+		decl_fn_map      = decl_map,
+		pending_writes   = pending_writes,
+		derived_bindings = &ctx.svelte_derived_bindings,
+	}
+	defer {
+		decl_map = scan.decl_fn_map
+		pending_writes = scan.pending_writes
 	}
 	append(&scan.fn_id_stack, u32(0)) // top-level module scope = 0
 
@@ -797,6 +858,20 @@ _collect_closure_mutated_syms :: proc(ctx: ^_Lint_Ctx, prog: ^ast.Program, wctx:
 		leave_node = _closure_scan_leave,
 	}
 	ast.walk_program(prog, &visitor, wctx)
+
+	// Resolve all recorded writes against the complete declaration table so hoisted functions
+	// and forward-referenced `let` bindings are handled accurately in a single AST pass.
+	for w in scan.pending_writes {
+		decl, has_decl := scan.decl_fn_map[w.sym]
+		if !has_decl || decl.fn_id == w.fn_id {
+			continue
+		}
+		if w.is_prop_mut {
+			_append_unique_sym(&ctx.closure_mutated_prop_roots, w.sym, ctx.work_alloc)
+		} else if !decl.is_const {
+			_append_unique_sym(&ctx.closure_mutated_syms, w.sym, ctx.work_alloc)
+		}
+	}
 }
 
 @(private = "file", require_results)
@@ -808,7 +883,7 @@ _closure_scan_cur_fn :: #force_inline proc "contextless" (s: ^_Closure_Scan_Ctx)
 }
 
 @(private = "file")
-_closure_scan_record_pattern :: proc(s: ^_Closure_Scan_Ctx, pat: ast.Binding_Pattern, fn_id: u32) {
+_closure_scan_record_pattern :: proc(s: ^_Closure_Scan_Ctx, pat: ast.Binding_Pattern, fn_id: u32, is_const: bool) {
 	if pat == nil {
 		return
 	}
@@ -818,40 +893,43 @@ _closure_scan_record_pattern :: proc(s: ^_Closure_Scan_Ctx, pat: ast.Binding_Pat
 			if atom, ok := _lookup_atom(s.chk, p.name); ok {
 				sym_id := binder.resolve_name(s.chk.pb, s.file_id, p.id, atom, binder.SYMBOL_VALUE_MASK)
 				if sym_id != binder.SYMBOL_ID_NONE {
-					s.decl_fn_map[binder.get_canonical_symbol(s.chk.pb, sym_id)] = fn_id
+					s.decl_fn_map[binder.get_canonical_symbol(s.chk.pb, sym_id)] = _Closure_Decl_Info{
+						fn_id    = fn_id,
+						is_const = is_const,
+					}
 				}
 			}
 		}
 	case ^ast.Object_Pattern:
 		if p != nil {
 			for &prop in p.properties {
-				_closure_scan_record_pattern(s, prop.value, fn_id)
+				_closure_scan_record_pattern(s, prop.value, fn_id, is_const)
 			}
 			if p.rest != nil {
-				_closure_scan_record_pattern(s, p.rest.argument, fn_id)
+				_closure_scan_record_pattern(s, p.rest.argument, fn_id, is_const)
 			}
 		}
 	case ^ast.Array_Pattern:
 		if p != nil {
 			for elem in p.elements {
 				if bp, ok := elem.(ast.Binding_Pattern); ok {
-					_closure_scan_record_pattern(s, bp, fn_id)
+					_closure_scan_record_pattern(s, bp, fn_id, is_const)
 				}
 			}
 			if p.rest != nil {
-				_closure_scan_record_pattern(s, p.rest.argument, fn_id)
+				_closure_scan_record_pattern(s, p.rest.argument, fn_id, is_const)
 			}
 		}
 	case ^ast.Assignment_Pattern:
 		if p != nil {
-			_closure_scan_record_pattern(s, p.left, fn_id)
+			_closure_scan_record_pattern(s, p.left, fn_id, is_const)
 		}
 	case ^ast.Invalid_Binding:
 	}
 }
 
 @(private = "file")
-_closure_scan_mark_write :: proc(s: ^_Closure_Scan_Ctx, id: ^ast.Ident_Ref) {
+_closure_scan_record_write :: proc(s: ^_Closure_Scan_Ctx, id: ^ast.Ident_Ref, is_prop_mut: bool) {
 	if id == nil || len(id.name) == 0 {
 		return
 	}
@@ -868,14 +946,271 @@ _closure_scan_mark_write :: proc(s: ^_Closure_Scan_Ctx, id: ^ast.Ident_Ref) {
 		return
 	}
 	canon := binder.get_canonical_symbol(s.chk.pb, sym_id)
-	if decl_fn, has_decl := s.decl_fn_map[canon]; has_decl && decl_fn != cur_fn {
-		for existing in s.mutated_syms^ {
-			if existing == canon {
-				return
+	_, _ = append(&s.pending_writes, _Closure_Write{
+		sym         = canon,
+		fn_id       = cur_fn,
+		is_prop_mut = is_prop_mut,
+	})
+}
+
+// Unwrap member chains and TS assertion wrappers to find the root `Ident_Ref` of a property mutation.
+@(private = "file", require_results)
+_member_root_ident :: proc "contextless" (raw_expr: ast.Expr, depth: int = 0) -> ^ast.Ident_Ref {
+	if raw_expr == nil || depth >= 16 {
+		return nil
+	}
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return nil
+	}
+	#partial switch e in inner {
+	case ^ast.Ident_Ref:
+		return e
+	case ^ast.Static_Member_Expr:
+		return _member_root_ident(e.object, depth + 1) if e != nil else nil
+	case ^ast.Computed_Member_Expr:
+		return _member_root_ident(e.object, depth + 1) if e != nil else nil
+	case ^ast.Private_Field_Expr:
+		return _member_root_ident(e.object, depth + 1) if e != nil else nil
+	case ^ast.Ts_Non_Null_Expr:
+		return _member_root_ident(e.expression, depth + 1) if e != nil else nil
+	case ^ast.Ts_As_Expr:
+		return _member_root_ident(e.expression, depth + 1) if e != nil else nil
+	case ^ast.Ts_Satisfies_Expr:
+		return _member_root_ident(e.expression, depth + 1) if e != nil else nil
+	case ^ast.Ts_Type_Assertion:
+		return _member_root_ident(e.expression, depth + 1) if e != nil else nil
+	case ^ast.Chain_Expr:
+		if e != nil {
+			#partial switch ce in e.expression {
+			case ^ast.Static_Member_Expr:
+				return _member_root_ident(ce.object, depth + 1) if ce != nil else nil
+			case ^ast.Computed_Member_Expr:
+				return _member_root_ident(ce.object, depth + 1) if ce != nil else nil
+			case ^ast.Private_Field_Expr:
+				return _member_root_ident(ce.object, depth + 1) if ce != nil else nil
+			case ^ast.Ts_Non_Null_Expr:
+				return _member_root_ident(ce.expression, depth + 1) if ce != nil else nil
 			}
 		}
-		_, _ = append(s.mutated_syms, canon)
 	}
+	return nil
+}
+
+@(private = "file")
+_closure_scan_record_expr_write :: proc(s: ^_Closure_Scan_Ctx, raw_expr: ast.Expr, depth: int = 0) {
+	if raw_expr == nil || depth >= 16 {
+		return
+	}
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return
+	}
+	#partial switch e in inner {
+	case ^ast.Ident_Ref:
+		_closure_scan_record_write(s, e, is_prop_mut = false)
+	case ^ast.Static_Member_Expr:
+		if e != nil {
+			if root := _member_root_ident(e.object); root != nil {
+				_closure_scan_record_write(s, root, is_prop_mut = true)
+			}
+		}
+	case ^ast.Computed_Member_Expr:
+		if e != nil {
+			if root := _member_root_ident(e.object); root != nil {
+				_closure_scan_record_write(s, root, is_prop_mut = true)
+			}
+		}
+	case ^ast.Private_Field_Expr:
+		if e != nil {
+			if root := _member_root_ident(e.object); root != nil {
+				_closure_scan_record_write(s, root, is_prop_mut = true)
+			}
+		}
+	case ^ast.Ts_As_Expr:
+		if e != nil {
+			_closure_scan_record_expr_write(s, e.expression, depth + 1)
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if e != nil {
+			_closure_scan_record_expr_write(s, e.expression, depth + 1)
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if e != nil {
+			_closure_scan_record_expr_write(s, e.expression, depth + 1)
+		}
+	case ^ast.Ts_Type_Assertion:
+		if e != nil {
+			_closure_scan_record_expr_write(s, e.expression, depth + 1)
+		}
+	}
+}
+
+@(private = "file")
+_closure_scan_record_simple_target :: proc(s: ^_Closure_Scan_Ctx, target: ast.Simple_Assign_Target) {
+	switch t in target {
+	case ^ast.Ident_Ref:
+		_closure_scan_record_write(s, t, is_prop_mut = false)
+	case ^ast.Static_Member_Expr:
+		if t != nil {
+			if root := _member_root_ident(t.object); root != nil {
+				_closure_scan_record_write(s, root, is_prop_mut = true)
+			}
+		}
+	case ^ast.Computed_Member_Expr:
+		if t != nil {
+			if root := _member_root_ident(t.object); root != nil {
+				_closure_scan_record_write(s, root, is_prop_mut = true)
+			}
+		}
+	case ^ast.Private_Field_Expr:
+		if t != nil {
+			if root := _member_root_ident(t.object); root != nil {
+				_closure_scan_record_write(s, root, is_prop_mut = true)
+			}
+		}
+	case ^ast.Ts_As_Expr:
+		if t != nil {
+			_closure_scan_record_expr_write(s, t.expression)
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if t != nil {
+			_closure_scan_record_expr_write(s, t.expression)
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			_closure_scan_record_expr_write(s, t.expression)
+		}
+	case ^ast.Ts_Type_Assertion:
+		if t != nil {
+			_closure_scan_record_expr_write(s, t.expression)
+		}
+	case ^ast.Invalid_Expr:
+	}
+}
+
+@(private = "file")
+_closure_scan_record_assign_target :: proc(s: ^_Closure_Scan_Ctx, target: ast.Assign_Target, depth: int = 0) {
+	if depth >= 16 {
+		return
+	}
+	switch t in target {
+	case ^ast.Ident_Ref:
+		_closure_scan_record_write(s, t, is_prop_mut = false)
+	case ^ast.Static_Member_Expr:
+		if t != nil {
+			if root := _member_root_ident(t.object); root != nil {
+				_closure_scan_record_write(s, root, is_prop_mut = true)
+			}
+		}
+	case ^ast.Computed_Member_Expr:
+		if t != nil {
+			if root := _member_root_ident(t.object); root != nil {
+				_closure_scan_record_write(s, root, is_prop_mut = true)
+			}
+		}
+	case ^ast.Private_Field_Expr:
+		if t != nil {
+			if root := _member_root_ident(t.object); root != nil {
+				_closure_scan_record_write(s, root, is_prop_mut = true)
+			}
+		}
+	case ^ast.Ts_As_Expr:
+		if t != nil {
+			_closure_scan_record_expr_write(s, t.expression)
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if t != nil {
+			_closure_scan_record_expr_write(s, t.expression)
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			_closure_scan_record_expr_write(s, t.expression)
+		}
+	case ^ast.Ts_Type_Assertion:
+		if t != nil {
+			_closure_scan_record_expr_write(s, t.expression)
+		}
+	case ^ast.Object_Assign_Target:
+		if t != nil {
+			for prop in t.properties {
+				switch pp in prop {
+				case ^ast.Assign_Target_Property_Ident:
+					if pp != nil {
+						_closure_scan_record_write(s, pp.binding, is_prop_mut = false)
+					}
+				case ^ast.Assign_Target_Property_Property:
+					if pp != nil {
+						switch b in pp.binding {
+						case ^ast.Assign_Target_With_Default:
+							if b != nil {
+								_closure_scan_record_assign_target(s, b.binding, depth + 1)
+							}
+						case ast.Assign_Target:
+							_closure_scan_record_assign_target(s, b, depth + 1)
+						}
+					}
+				}
+			}
+			if t.rest != nil {
+				_closure_scan_record_assign_target(s, t.rest.target, depth + 1)
+			}
+		}
+	case ^ast.Array_Assign_Target:
+		if t != nil {
+			for elem in t.elements {
+				#partial switch el in elem {
+				case ^ast.Assign_Target_With_Default:
+					if el != nil {
+						_closure_scan_record_assign_target(s, el.binding, depth + 1)
+					}
+				case ast.Assign_Target:
+					_closure_scan_record_assign_target(s, el, depth + 1)
+				}
+			}
+			if t.rest != nil {
+				_closure_scan_record_assign_target(s, t.rest.target, depth + 1)
+			}
+		}
+	case ^ast.Invalid_Expr:
+	}
+}
+
+@(private = "file")
+_closure_scan_record_svelte_derived :: proc(s: ^_Closure_Scan_Ctx, vd: ^ast.Variable_Declarator) {
+	if !s.is_svelte || vd == nil || vd.init == nil || s.derived_bindings == nil {
+		return
+	}
+	bi, is_bi := vd.binding.(^ast.Binding_Ident)
+	if !is_bi || bi == nil || len(bi.name) == 0 {
+		return
+	}
+	init_inner := ast.expr_without_parens(vd.init)
+	call, is_call := init_inner.(^ast.Call_Expr)
+	if !is_call || call == nil || len(call.arguments) != 1 {
+		return
+	}
+	callee_id, is_id := ast.expr_without_parens(call.callee).(^ast.Ident_Ref)
+	if !is_id || callee_id == nil || callee_id.name != "$derived" {
+		return
+	}
+	arg_expr, ok_arg := ast.argument_as_expr(call.arguments[0])
+	if !ok_arg || arg_expr == nil {
+		return
+	}
+	atom, ok_atom := _lookup_atom(s.chk, bi.name)
+	if !ok_atom {
+		return
+	}
+	sym_id := binder.resolve_name(s.chk.pb, s.file_id, bi.id, atom, binder.SYMBOL_VALUE_MASK)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	canon := binder.get_canonical_symbol(s.chk.pb, sym_id)
+	if s.derived_bindings.allocator.procedure == nil {
+		s.derived_bindings^ = make([dynamic]_Derived_Binding, 0, 8, s.alloc)
+	}
+	_, _ = append(s.derived_bindings, _Derived_Binding{sym = canon, expr = arg_expr})
 }
 
 @(private = "file")
@@ -899,7 +1234,7 @@ _closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk
 		if n.params != nil {
 			fid := _closure_scan_cur_fn(s)
 			for &item in n.params.items {
-				_closure_scan_record_pattern(s, item.pattern, fid)
+				_closure_scan_record_pattern(s, item.pattern, fid, is_const = false)
 			}
 		}
 	case ^ast.Arrow_Function_Expr:
@@ -914,26 +1249,48 @@ _closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk
 		if n.params != nil {
 			fid := _closure_scan_cur_fn(s)
 			for &item in n.params.items {
-				_closure_scan_record_pattern(s, item.pattern, fid)
+				_closure_scan_record_pattern(s, item.pattern, fid, is_const = false)
 			}
 		}
+	case ^ast.Catch_Clause:
+		if n != nil && n.param != nil {
+			_closure_scan_record_pattern(s, n.param.pattern, _closure_scan_cur_fn(s), is_const = false)
+		}
 	case ^ast.Variable_Declaration:
-		if n != nil && !n.declare && n.kind != .Const {
+		if n != nil && !n.declare {
 			fid := _closure_scan_cur_fn(s)
+			is_const := n.kind == .Const
 			for &vd in n.declarations {
-				_closure_scan_record_pattern(s, vd.binding, fid)
+				_closure_scan_record_pattern(s, vd.binding, fid, is_const)
+				if s.is_svelte {
+					_closure_scan_record_svelte_derived(s, &vd)
+				}
 			}
 		}
 	case ^ast.Assignment_Expr:
 		if n != nil {
-			if id, ok := n.left.(^ast.Ident_Ref); ok {
-				_closure_scan_mark_write(s, id)
-			}
+			_closure_scan_record_assign_target(s, n.left)
 		}
 	case ^ast.Update_Expr:
 		if n != nil {
-			if id, ok := n.argument.(^ast.Ident_Ref); ok {
-				_closure_scan_mark_write(s, id)
+			_closure_scan_record_simple_target(s, n.argument)
+		}
+	case ^ast.Unary_Expr:
+		if n != nil && n.op == .Delete {
+			if root := _member_root_ident(n.argument); root != nil {
+				_closure_scan_record_write(s, root, is_prop_mut = true)
+			}
+		}
+	case ^ast.For_In_Stmt:
+		if n != nil {
+			if target, is_target := n.left.(ast.Assign_Target); is_target {
+				_closure_scan_record_assign_target(s, target)
+			}
+		}
+	case ^ast.For_Of_Stmt:
+		if n != nil {
+			if target, is_target := n.left.(ast.Assign_Target); is_target {
+				_closure_scan_record_assign_target(s, target)
 			}
 		}
 	}
@@ -959,25 +1316,63 @@ _closure_scan_leave :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) {
 }
 
 @(private = "package", require_results)
-_is_closure_mutated_ident :: proc(ctx: ^_Lint_Ctx, id: ^ast.Ident_Ref) -> bool {
-	if ctx == nil || id == nil || len(ctx.closure_mutated_syms) == 0 || ctx.chk == nil || ctx.chk.pb == nil {
-		return false
+_resolve_ident_canon_sym :: proc(ctx: ^_Lint_Ctx, id: ^ast.Ident_Ref) -> binder.Symbol_Id {
+	if ctx == nil || id == nil || ctx.chk == nil || ctx.chk.pb == nil || len(id.name) == 0 {
+		return binder.SYMBOL_ID_NONE
 	}
 	atom, ok := _lookup_atom(ctx.chk, id.name)
 	if !ok {
-		return false
+		return binder.SYMBOL_ID_NONE
 	}
 	sym_id := binder.resolve_name(ctx.chk.pb, ctx.file_id, id.id, atom, binder.SYMBOL_VALUE_MASK)
 	if sym_id == binder.SYMBOL_ID_NONE {
+		return binder.SYMBOL_ID_NONE
+	}
+	return binder.get_canonical_symbol(ctx.chk.pb, sym_id)
+}
+
+@(private = "package", require_results)
+_is_closure_mutated_sym :: proc "contextless" (ctx: ^_Lint_Ctx, canon: binder.Symbol_Id) -> bool {
+	if ctx == nil || canon == binder.SYMBOL_ID_NONE || len(ctx.closure_mutated_syms) == 0 {
 		return false
 	}
-	canon := binder.get_canonical_symbol(ctx.chk.pb, sym_id)
 	for m in ctx.closure_mutated_syms {
 		if m == canon {
 			return true
 		}
 	}
 	return false
+}
+
+@(private = "package", require_results)
+_is_closure_mutated_prop_root_sym :: proc "contextless" (ctx: ^_Lint_Ctx, canon: binder.Symbol_Id) -> bool {
+	if ctx == nil || canon == binder.SYMBOL_ID_NONE || len(ctx.closure_mutated_prop_roots) == 0 {
+		return false
+	}
+	for m in ctx.closure_mutated_prop_roots {
+		if m == canon {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "package", require_results)
+_lookup_svelte_derived_expr :: proc "contextless" (ctx: ^_Lint_Ctx, canon: binder.Symbol_Id) -> (ast.Expr, bool) {
+	if ctx == nil || canon == binder.SYMBOL_ID_NONE || len(ctx.svelte_derived_bindings) == 0 {
+		return nil, false
+	}
+	for db in ctx.svelte_derived_bindings {
+		if db.sym == canon {
+			return db.expr, true
+		}
+	}
+	return nil, false
+}
+
+@(private = "package", require_results)
+_expr_member_root_ident :: proc "contextless" (raw_expr: ast.Expr) -> ^ast.Ident_Ref {
+	return _member_root_ident(raw_expr)
 }
 
 // =============================================================================

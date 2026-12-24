@@ -1721,3 +1721,217 @@ void [f, stmtForms];
 		_expect_1pass_fix(t, src_url, &rules, .Safe_Only, expected_url[:], "template literal URL without comments still autofixes", alloc)
 	}
 }
+
+@(private = "file", require_results)
+_lint_svelte :: proc(
+	svelte_src: string,
+	rules: ^lint_core.Rule_Config,
+	alloc: mem.Allocator,
+) -> diag.Diag_Bag {
+	bag: diag.Diag_Bag
+	_ = diag.bag_init(&bag, diag.Bag_Options{unlimited = true}, alloc)
+
+	files := [1]program.Memory_File{{path = "/app/App.svelte", content = svelte_src}}
+	roots := [1]string{"/app/App.svelte"}
+	pre_ctx := svelte_check.Svelte_Preprocess_Context{
+		check_svelte_runes = true,
+		check_unused_css   = false,
+		scratch_alloc      = alloc,
+	}
+	hooks := [1]program.Preprocess_Hook{svelte_check.svelte_preprocess_hook(&pre_ctx)}
+	exts := [1]string{".svelte"}
+	ambient := [1]program.Memory_File{
+		{path = svelte_check.SVELTE5_PRELUDE_PATH, content = svelte_check.SVELTE5_PRELUDE_DTS},
+	}
+
+	cfg := program.default_load_config()
+	cfg.base_dir = "/app"
+	cfg.extra_source_extensions = exts[:]
+	cfg.extra_ambient_sources = ambient[:]
+	cfg.preprocessors = hooks[:]
+
+	prog, _ := program.program_load_memory(files[:], roots[:], cfg, alloc)
+	if prog != nil {
+		defer program.program_destroy(prog)
+		lint_checked_program(prog, Type_Aware_Options{rules = rules}, &bag, nil, alloc)
+	}
+	return bag
+}
+
+@(test)
+test_bug_0004_svelte_state_and_closure_mutated_compound_conditions :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Condition)
+
+	// 1. Exact Bug #0004 Svelte 5 reproduction + all reactive variants MUST produce 0 warnings!
+	svelte_clean := `<script lang="ts">
+  let air = $state(true);
+  let shot = $state(true);
+  let flag = $state(false);
+  let flag2 = $state(false);
+  let count = $state(0);
+  let item = $state<{ name: string } | null>(null);
+  let checked = $state(false);
+  let el: HTMLInputElement | undefined = $state(undefined);
+  const both = $derived(air && shot);
+  const either = $derived(flag || air);
+</script>
+<button onclick={() => air = !air}>Air</button>
+<button onclick={() => shot = !shot}>Shot</button>
+<button onclick={() => flag = !flag}>Flag</button>
+<button onclick={() => flag2 = !flag2}>Flag2</button>
+<button onclick={() => count++}>Count</button>
+<button onclick={() => item = { name: "ok" }}>Item</button>
+<input type="checkbox" bind:checked={checked} bind:this={el} />
+{#if air && shot}<p>Spin</p>{/if}
+{#if air || shot}<p>Or</p>{/if}
+{#if !air}<p>Not</p>{/if}
+{#if air}<p>Single</p>{/if}
+{#if flag}<p>Flag</p>{/if}
+{#if !flag}<p>Not flag</p>{/if}
+{#if flag || air}<p>Flag or air</p>{/if}
+{#if flag || flag2}<p>Flag or flag2</p>{/if}
+{#if flag && shot}<p>Flag and shot</p>{/if}
+{#if count && air}<p>Count and air</p>{/if}
+{#if item && item.name}<p>Item</p>{/if}
+{#if both}<p>Derived both</p>{/if}
+{#if either}<p>Derived either</p>{/if}
+{#if checked && el}<p>Bound</p>{/if}
+<p>{air && shot ? "yes" : "no"}</p>
+<p>{flag || air ? "yes" : "no"}</p>
+<p>{item?.name ?? "none"}</p>
+<p>{(item ?? { name: "default" }).name}</p>
+`
+	sbag_clean := _lint_svelte(svelte_clean, &rules, alloc)
+	defer diag.bag_destroy(&sbag_clean)
+	testing.expect_value(t, _count_code(&sbag_clean, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+
+	// 2. Svelte 5 genuine unnecessary conditions MUST STILL trigger X15004!
+	svelte_bad := `<script lang="ts">
+  let air = $state(true);
+  let neverMutated = $state(true);
+  const alwaysTrue = true;
+  const obj: { a: number } = { a: 1 };
+  const alwaysDerived = $derived(true);
+</script>
+<button onclick={() => air = !air}>Air</button>
+{#if alwaysTrue && air}<p>1: alwaysTrue</p>{/if}
+{#if true && air}<p>2: true</p>{/if}
+{#if air && false}<p>3: air && false</p>{/if}
+{#if air || true}<p>4: air || true</p>{/if}
+{#if neverMutated}<p>5: neverMutated</p>{/if}
+{#if obj}<p>6: obj</p>{/if}
+{#if alwaysDerived}<p>7: alwaysDerived</p>{/if}
+`
+	sbag_bad := _lint_svelte(svelte_bad, &rules, alloc)
+	defer diag.bag_destroy(&sbag_bad)
+	// Exact 7 genuine diagnostics (note: `alwaysTrue && air` emits 1 on `alwaysTrue` only, NOT 2!).
+	testing.expect_value(t, _count_code(&sbag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 7)
+
+	// 3. Plain TS closures, hoisted functions, destructuring, for-of, property mutations, and `&&`
+	//    with falsy-capable LHS + always-truthy RHS MUST produce 0 warnings!
+	ts_clean := `
+declare function register(cb: () => void): void;
+
+function testClosuresAndLogical<T>(
+	count: number,
+	s: string,
+	b: boolean,
+	obj: { a: number },
+	gen: T,
+	emptyObj: {},
+	list: ({ name: string } | null)[],
+) {
+	let a = true;
+	let c = true;
+	let flag = false;
+	let flag2 = false;
+	let maybe: { x: number; sub?: { y: number } } | undefined = undefined;
+	register(() => { a = false; });
+	register(() => { c = false; });
+	register(() => { flag = true; });
+	register(() => { flag2 = true; });
+	register(() => { maybe = { x: 1, sub: { y: 2 } }; });
+
+	if (a && c) {}
+	if (a || c) {}
+	if (!a) {}
+	if (flag) {}
+	if (flag || a) {}
+	if (flag || flag2) {}
+	if (maybe && maybe.x) {}
+	const t1 = a && c ? 1 : 2;
+	const t2 = maybe?.x ?? 0;
+	const t3 = maybe?.sub?.y ?? 0;
+
+	// Hoisted function mutating a 'let' declared after it.
+	function toggleHoisted() { hoisted = !hoisted; }
+	let hoisted = true;
+	toggleHoisted();
+	if (hoisted && a) {}
+
+	// Destructuring & for-of mutation inside closure.
+	let destrObj = true;
+	let destrArr = false;
+	let loopVar: { name: string } | null = null;
+	register(() => {
+		({ destrObj } = { destrObj: false });
+		[destrArr] = [true];
+		for (loopVar of list) {}
+	});
+	if (destrObj && destrArr) {}
+	if (loopVar && loopVar.name) {}
+
+	// Object property narrowed then mutated in closure.
+	const state: { open: boolean; ready: boolean } = { open: true, ready: true };
+	state.open = true;
+	state.ready = true;
+	register(() => { state.open = false; state.ready = false; });
+	if (state.open) {}
+	if (state.open && state.ready) {}
+
+	// Logical && with falsy-capable LHS and always-truthy RHS.
+	if (count && obj) {}
+	if (s && obj) {}
+	if (b && obj) {}
+	if (b && true) {}
+	if (count && true) {}
+	if (gen && obj) {}
+	if (emptyObj && obj) {}
+
+	return [t1, t2, t3];
+}
+`
+	tsbag_clean := _lint_ts(ts_clean, &rules, alloc)
+	defer diag.bag_destroy(&tsbag_clean)
+	testing.expect_value(t, _count_code(&tsbag_clean, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+
+	// 4. Plain TS genuine unnecessary conditions MUST STILL trigger X15004!
+	ts_bad := `
+declare function register(cb: () => void): void;
+
+function testRealBad(b: boolean, obj: { a: number }) {
+	const ca = true;
+	const cb = true;
+	if (ca && cb) {}
+
+	let unmutated = true;
+	if (unmutated && true) {}
+
+	let air = true;
+	register(() => { air = false; });
+	if (air && false) {}
+	if (air || true) {}
+
+	let alwaysObj: { a: number } = { a: 1 };
+	register(() => { alwaysObj = { a: 2 }; });
+	if (alwaysObj) {}
+
+	if (obj && b) {}
+}
+`
+	tsbag_bad := _lint_ts(ts_bad, &rules, alloc)
+	defer diag.bag_destroy(&tsbag_bad)
+	// ca (1) + ca&&cb (2) + unmutated (3) + unmutated&&true (4) + air&&false (5) + air||true (6) + alwaysObj (7) + obj (8)
+	testing.expect_value(t, _count_code(&tsbag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 8)
+}

@@ -683,6 +683,45 @@ is_always_truthy :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.Type_I
 	return false
 }
 
+// Return true iff `tid` can hold a runtime value that is falsy AND non-nullish
+// (`false`, `0`, `NaN`, `""`, `0n`, `{}`/`Object`, branded primitives, or a union containing one).
+@(require_results)
+can_be_falsy_non_nullish :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.Type_Id, depth: int = 0) -> bool {
+	if ta == nil || depth >= MAX_TYPE_WALK_DEPTH || is_opaque_or_unresolved(ta, tid) {
+		return true
+	}
+	h := ct.store_header(ta, tid)
+	if h == nil {
+		return true
+	}
+	if (h.flags & ct.Type_Flags{.Undefined, .Null, .Void, .Never}) != {} {
+		return false
+	}
+	if (h.flags & ct.Type_Flags{.Boolean, .Number, .String, .BigInt, .Template_Literal, .String_Mapping}) != {} {
+		return true
+	}
+	#partial switch h.kind {
+	case .Literal:
+		return is_always_falsy(ta, tid, depth + 1)
+	case .Object:
+		return !is_always_truthy(ta, c, tid, depth + 1)
+	case .Union:
+		u := ct.store_union(ta, tid)
+		if u == nil {
+			return false
+		}
+		for m in u.types {
+			if can_be_falsy_non_nullish(ta, c, m, depth + 1) {
+				return true
+			}
+		}
+		return false
+	case .Intersection:
+		return !is_always_truthy(ta, c, tid, depth + 1)
+	}
+	return false
+}
+
 // =============================================================================
 // Finite Union Enumeration (for `ts/switch-exhaustiveness`)
 // =============================================================================

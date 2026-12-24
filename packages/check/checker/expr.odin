@@ -5858,6 +5858,16 @@ _check_logical_expr :: proc(
 		if ct.is_falsy_type(&c.store, lt) {
 			return lt
 		}
+		// Match `tsgo` `checkBinaryLikeExpression`: under `strictNullChecks`, `lt && rt`
+		// can short-circuit to any definitely-falsy part of `lt` (`false`, `0`, `""`, `0n`,
+		// `null`, `undefined`, `void`, `any`, `unknown`) or evaluate to `rt`.
+		if c.opts.strict_null_checks {
+			falsy_l := _extract_definitely_falsy_types(c, lt)
+			if falsy_l != ct.TYPE_NEVER {
+				u, _ := ct.make_union2(&c.store, falsy_l, rt)
+				return u
+			}
+		}
 		return rt
 	case .Or:
 		if ct.is_falsy_type(&c.store, lt) {

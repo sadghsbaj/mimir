@@ -2906,10 +2906,13 @@ _lower_component :: proc(
 			#partial switch a.kind {
 			case .Bind:
 				if a.name == "this" {
+					_emit_str(e, "() => { ")
 					if _emit_bind_target(e, a) {
 						_emit_str(e, " = __mimir_c")
 						_emit_u32(e, cid)
-						_emit_str(e, ";\n")
+						_emit_str(e, "; };\n")
+					} else {
+						_emit_str(e, "};\n")
 					}
 				} else if len(a.name) > 0 {
 					if !sp.is_empty(comp_expr_span) {
@@ -3138,10 +3141,13 @@ _lower_element :: proc(
 
 			case .Bind:
 				if a.name == "this" {
+					_emit_str(e, "() => { ")
 					if _emit_bind_target(e, a) {
 						_emit_str(e, " = __mimir_e")
 						_emit_u32(e, eid)
-						_emit_str(e, ";\n")
+						_emit_str(e, "; };\n")
+					} else {
+						_emit_str(e, "};\n")
 					}
 				} else if _is_el_attr_checked_bind(a.name) {
 					// Already typechecked via `__mimir_svelte_el` attrs; emit ignored widening.
@@ -3261,8 +3267,11 @@ _lower_svelte_element :: proc(e: ^_Emitter, n: ^svelte.Svelte_Element, depth: u3
 				switch a.kind {
 				case .Bind:
 					if a.name == "this" {
+						_emit_str(e, "() => { ")
 						if _emit_bind_target(e, a) {
-							_emit_str(e, " = __mimir_svelte_any();\n")
+							_emit_str(e, " = __mimir_svelte_any(); };\n")
+						} else {
+							_emit_str(e, "};\n")
 						}
 					} else {
 						_emit_str(e, "void (")

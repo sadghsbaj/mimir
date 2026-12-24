@@ -250,6 +250,15 @@ test_fc5_rc5_logical_optional_conditional :: proc(t: ^testing.T) {
 		declare const flag: boolean;
 		const tOr2: true | 2 = flag || 2;
 
+		// Falsy part of LHS preserved on && under strictNullChecks
+		declare const numVal: number;
+		declare const strVal: string;
+		declare const objVal: { x: number };
+		const bAndObj: false | { x: number } = flag && objVal;
+		const nAndObj: 0 | { x: number } = numVal && objVal;
+		const sAndObj: "" | { x: number } = strVal && objVal;
+		const bAndTrue: boolean = flag && true;
+
 		// Non-nullish ?. does not add undefined
 		class C {
 			m(): number { return 1; }
@@ -266,10 +275,20 @@ test_fc5_rc5_logical_optional_conditional :: proc(t: ^testing.T) {
 		const maybeObj = flag ? { a: 1 } : {};
 		const maybeA: number | undefined = maybeObj.a;
 
-		void [eff2, tOr2, C, chk, maybeA];
+		void [eff2, tOr2, bAndObj, nAndObj, sAndObj, bAndTrue, C, chk, maybeA];
 	`)
 	defer check_memory_result_destroy(&res)
 	_fc5_expect_ok(t, &res)
+
+	// Negative check: `boolean && { x: number }` is `false | { x: number }`, NOT `{ x: number }`.
+	bad_and := _fc5_check(`
+		declare const flag: boolean;
+		declare const objVal: { x: number };
+		const bad: { x: number } = flag && objVal;
+		void bad;
+	`)
+	defer check_memory_result_destroy(&bad_and)
+	testing.expect(t, !bad_and.ok, "boolean && obj must not be assignable to obj under strictNullChecks")
 }
 
 // =============================================================================

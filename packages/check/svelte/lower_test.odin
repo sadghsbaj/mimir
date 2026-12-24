@@ -518,7 +518,7 @@ let setVal = (v: number) => { void v; };
 	testing.expect(t, strings.contains(low.ts_text, "val: x"), "bind:val prop lowered")
 	testing.expect(t, strings.contains(low.ts_text, "pair: __mimir_svelte_get_set(getVal, setVal)"), "get/set bind lowered")
 	testing.expect(t, strings.contains(low.ts_text, "MyComp.__checkBinding?.(\"val\")"), "binding check emitted")
-	testing.expect(t, strings.contains(low.ts_text, "ref = __mimir_c0;"), "bind:this wired to component return exports")
+	testing.expect(t, strings.contains(low.ts_text, "() => { ref = __mimir_c0; };"), "bind:this wired in deferred closure to component return exports")
 
 	// Verify CFA widening for `bind:val={x}` is enclosed in an Ignore_Range.
 	widen := "() => { x = __mimir_svelte_any(); };"
@@ -596,7 +596,7 @@ function tooltip(node: HTMLElement, text?: string) {
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_style_val(color);"), "shorthand style: lowered")
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_style_val(\"14px\");"), "static style: lowered")
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_action_param(__mimir_e"), "use:action lowered")
-	testing.expect(t, strings.contains(low.ts_text, "inputEl = __mimir_e"), "bind:this on element lowered")
+	testing.expect(t, strings.contains(low.ts_text, "() => { inputEl = __mimir_e"), "bind:this on element lowered in deferred closure")
 	testing.expect(t, strings.contains(low.ts_text, "DynComp(__mimir_svelte_internals, {"), "svelte:component lowered")
 	testing.expect(t, strings.contains(low.ts_text, "__mimir_svelte_el(\"svelte:boundary\""), "svelte:boundary lowered")
 	testing.expect(t, strings.contains(low.ts_text, "failed: (error, reset) =>"), "boundary failed snippet wired")
