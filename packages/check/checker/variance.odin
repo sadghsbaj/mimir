@@ -839,14 +839,16 @@ _var_visited_enter :: proc(vs: ^_Var_Visited_Set, tid: ct.Type_Id, pol: _Var_Pol
 
 @(private = "file")
 _Struct_Var_Ctx :: struct {
-	c:             ^Checker,
-	root_sym:      binder.Symbol_Id,
-	root_obj:      ct.Type_Id,
-	root_this_tp:  ct.Type_Id,
-	target_tp:     ct.Type_Id,
-	param_idx:     int,
-	visited:       _Var_Visited_Set,
-	acc:           _Struct_Var_Acc,
+	c:                 ^Checker,
+	root_sym:          binder.Symbol_Id,
+	root_obj:          ct.Type_Id,
+	root_this_tp:      ct.Type_Id,
+	target_tp:         ct.Type_Id,
+	param_idx:         int,
+	visited:           _Var_Visited_Set,
+	acc:               _Struct_Var_Acc,
+	active_cond_decls: [8]binder.Node_Ref,
+	active_cond_len:   int,
 }
 
 @(private = "file", require_results)
@@ -959,6 +961,21 @@ _walk_sig_for_variance :: proc(
 	ret_type := sig.return_type
 	pred_type := sig.predicate.type_id
 	param_count := len(sig.params)
+
+	// If any generic signature type parameter's constraint mentions `target_tp`
+	// (e.g. `interface Set<E> { <Key extends keyof E['Variables']>(key: Key, val: E['Variables'][Key]): void }`),
+	// signature erasure on multi-overload interfaces can make unrelated instantiations
+	// structurally compatible — mark `.Unreliable` so variance fast-path falls back structurally on failure.
+	tp_count := len(sig.type_params)
+	for ti in 0 ..< tp_count {
+		stp := ct.store_signature(&c.store, sig_id).type_params[ti]
+		if con := get_type_param_constraint(c, stp); con != ct.TYPE_NONE {
+			if _type_mentions_target_tp(c, con, ctx.target_tp, ct.MAPPER_ID_NONE, 0) {
+				ctx.acc.unreliable = true
+				break
+			}
+		}
+	}
 
 	// Method signatures (and all functions when `!strictFunctionTypes`) check parameters bivariantly,
 	// EXCEPT callback parameters (single-call-signature function types without type predicates),
@@ -1337,6 +1354,14 @@ _walk_type_for_variance :: proc(
 				ctx.acc.unreliable = true
 				return
 			}
+			// Indexed access `T["k"]` in a contravariant/invariant position (e.g.
+			// `$ZodPipeDef<A, B>.transform?: (v: A["_zod"]["output"]) => ...`) is a projection:
+			// `Sub <: Base` can still satisfy `Base["k"] <: Sub["k"]` structurally when `Sub["k"] == Base["k"]`,
+			// so mark `.Unreliable` so variance fast-path failure falls back to structural comparison.
+			if (pol == .Contravariant || pol == .Invariant) &&
+				_type_mentions_target_tp(c, obj_t, ctx.target_tp, ct.MAPPER_ID_NONE, 0) {
+				ctx.acc.unreliable = true
+			}
 			_walk_type_for_variance(ctx, obj_t, pol, depth + 1)
 		}
 
@@ -1349,6 +1374,34 @@ _walk_type_for_variance :: proc(
 		check_mentions := _type_mentions_target_tp(c, cd.check_type, ctx.target_tp, cd.mapper, 0)
 		extends_mentions := _type_mentions_target_tp(c, cd.extends_type, ctx.target_tp, cd.mapper, 0)
 		if check_mentions || extends_mentions {
+			// Coinductive fixed-point guard for self-recursive conditional type aliases
+			// (e.g. `recursiveZodFormattedError<T>` expanding `{ [K in keyof T]?: ZodFormattedError<T[K]> }`).
+			if _has_real_decl(cd.decl) {
+				for ci in 0 ..< ctx.active_cond_len {
+					if ctx.active_cond_decls[ci] == cd.decl {
+						if !extends_mentions && len(cd.infer_params) == 0 && pol == .Covariant {
+							inst_check := instantiate_type(c, cd.check_type, cd.mapper) if cd.mapper != ct.MAPPER_ID_NONE else cd.check_type
+							if _is_cond_false_top_type(c, tid, cd) && _is_type_covariant_in_tp(c, ctx, inst_check, depth + 1) {
+								_var_record(&ctx.acc, pol)
+								ctx.acc.unreliable = true
+								return
+							}
+						}
+						ctx.acc.seen_cov = true
+						ctx.acc.seen_contra = true
+						ctx.acc.unreliable = true
+						ctx.acc.unmeasurable_by_cond = true
+						return
+					}
+				}
+			}
+			saved_cond_len := ctx.active_cond_len
+			if _has_real_decl(cd.decl) && ctx.active_cond_len < len(ctx.active_cond_decls) {
+				ctx.active_cond_decls[ctx.active_cond_len] = cd.decl
+				ctx.active_cond_len += 1
+			}
+			defer ctx.active_cond_len = saved_cond_len
+
 			// 1. Exact sound recognition for distributive `Exclude<T, U>` / `NonNullable<T>` / `noUndefined<T>`
 			// (`T extends U ? never : T` where `U` does not mention `target_tp`): strictly monotone/covariant!
 			if cd.is_distributive && check_mentions && !extends_mentions && _is_exclude_conditional(c, cd) {
@@ -1381,6 +1434,24 @@ _walk_type_for_variance :: proc(
 					}
 				}
 
+				// O(1) homomorphic tuple/array mapped check (`AssertArray<{ [k in keyof T]: ... }>`
+				// where `T extends Tuple | Array` and `inst_ext` is `any[]` / `readonly unknown[]`).
+				if ct.store_kind(&c.store, inst_check) == .Mapped {
+					if arr_el, arr_ro, is_arr := get_array_element_type(c, inst_ext); is_arr && (arr_el == ct.TYPE_ANY || arr_el == ct.TYPE_UNKNOWN) {
+						if hm_src, _, hm_ok := _get_homomorphic_mapped_source(c, inst_check); hm_ok {
+							if is_at, at_ro := _is_array_or_tuple_base_for_mapped(c, hm_src); is_at && (arr_ro || !at_ro) {
+								if hmd := ct.store_mapped(&c.store, inst_check); hmd != nil && (arr_ro || hmd.readonly_mod != .Add) {
+									true_t := _resolve_cond_branch_silent(c, tid, true)
+									if true_t != ct.TYPE_NONE {
+										_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+										return
+									}
+								}
+							}
+						}
+					}
+				}
+
 				base_chk := get_base_constraint_type(c, inst_check)
 				if base_chk != ct.TYPE_NONE &&
 					base_chk != ct.TYPE_UNKNOWN &&
@@ -1401,6 +1472,31 @@ _walk_type_for_variance :: proc(
 						_var_record(&ctx.acc, pol)
 						_walk_type_for_variance(ctx, true_t, pol, depth + 1)
 						return
+					}
+				}
+
+				// (d) Distributive nullable-partitioned conditional (`T extends E ? True(T) : False`,
+				//     e.g. `OutputTypeOfTupleWithRest<T, Rest>` where `Rest extends ZodTypeAny | null`):
+				//     when `strictNullChecks` is on, `base_chk` is a union containing `null`/`undefined`,
+				//     `non_null(base_chk) <: E`, `E` does NOT include `null`/`undefined`, and `False` does
+				//     NOT mention `target_tp`, branch membership is partitioned cleanly by nullability so
+				//     variance equals `True(T)`'s variance!
+				if cd.is_distributive && c.opts.strict_null_checks &&
+					base_chk != ct.TYPE_NONE && ct.store_kind(&c.store, base_chk) == .Union &&
+					!_type_accepts_nullish(c, inst_ext) &&
+					_is_type_covariant_in_tp(c, ctx, inst_check, depth + 1) {
+					non_null_base, had_null := _strip_nullish_from_union(c, base_chk)
+					if had_null && non_null_base != ct.TYPE_NONE && non_null_base != ct.TYPE_NEVER &&
+						_check_assignable_isolated(c, non_null_base, inst_ext) {
+						false_t := _resolve_cond_branch_silent(c, tid, false)
+						if false_t != ct.TYPE_NONE && !_type_mentions_target_tp(c, false_t, ctx.target_tp, ct.MAPPER_ID_NONE, 0) {
+							true_t := _resolve_cond_branch_silent(c, tid, true)
+							if true_t != ct.TYPE_NONE {
+								_var_record(&ctx.acc, pol)
+								_walk_type_for_variance(ctx, true_t, pol, depth + 1)
+								return
+							}
+						}
 					}
 				}
 			}
@@ -1473,6 +1569,7 @@ _walk_type_for_variance :: proc(
 			ctx.acc.unreliable = true
 			return
 		}
+		hom_array_base := false
 		if con_mentions {
 			// Homomorphic `{ [P in keyof X]: ... }` without `as` key remapping is covariant in `X`
 			// for the key set; optional conditional-keyof mapped types (e.g. `{ [P in allKeys<T>]?: U[] }`)
@@ -1481,6 +1578,7 @@ _walk_type_for_variance :: proc(
 			if md.name_type == ct.TYPE_NONE {
 				if idx_t := ct.store_index_type(&c.store, md.constraint_type); idx_t != nil {
 					mapped_idx_tgt := _apply_mapper_if_tp(c, idx_t.target, md.mapper)
+					hom_array_base, _ = _is_array_or_tuple_base_for_mapped(c, mapped_idx_tgt)
 					_walk_type_for_variance(ctx, mapped_idx_tgt, pol, depth + 1)
 					if ctx.acc.unmeasurable {
 						return
@@ -1505,13 +1603,50 @@ _walk_type_for_variance :: proc(
 				return
 			}
 		}
+		// Homomorphic mapped types over arrays/tuples (`{ [k in keyof T]: Template(T[k]) }`) only apply
+		// `Template` to numeric element keys (`T[number]`), NOT array method names — substitute
+		// `md.type_param -> number` so inner conditionals like `T[k] extends ZodTypeAny ? T[k]["_output"] : never`
+		// see `base(T[number]) = ZodTypeAny`!
+		if hom_array_base && md.type_param != ct.TYPE_NONE && depth < VARIANCE_WALK_MAX_DEPTH - 2 {
+			num_m, nm_err := ct.make_simple_mapper(&c.store, md.type_param, ct.TYPE_NUMBER)
+			if nm_err == nil && num_m != ct.MAPPER_ID_NONE {
+				eff_m := num_m
+				if md.mapper != ct.MAPPER_ID_NONE {
+					if merged, m_err := ct.merge_mappers(&c.store, num_m, md.mapper); m_err == nil && merged != ct.MAPPER_ID_NONE {
+						eff_m = merged
+					}
+				}
+				saved_diags := c.diags
+				c.diags = nil
+				inst_tmpl := instantiate_type(c, md.template_type, eff_m)
+				c.diags = saved_diags
+				if inst_tmpl != ct.TYPE_NONE {
+					_walk_type_for_variance(ctx, inst_tmpl, pol, depth + 1)
+					return
+				}
+			}
+		}
 		if md.mapper == ct.MAPPER_ID_NONE {
 			_walk_type_for_variance(ctx, md.template_type, pol, depth + 1)
 		} else if _type_mentions_target_tp(c, md.template_type, ctx.target_tp, md.mapper, 0) {
-			// Resolve simple `template_type` mapped directly (e.g. `T[P]` under `T -> target_tp` is covariant!).
+			// Resolve simple `template_type` mapped directly (e.g. `T[P]` under `T -> target_tp` is covariant!),
+			// or instantiate mapped templates (e.g. `ZodFormattedError<T[K]>`, `OutputTypeOfTuple<T>`)
+			// silently under `md.mapper` so monotone/recursive templates measure exact variance.
 			if ia := ct.store_indexed_access(&c.store, md.template_type); ia != nil && ia.index_type == md.type_param {
 				mapped_obj := _apply_mapper_if_tp(c, ia.object_type, md.mapper)
 				_walk_type_for_variance(ctx, mapped_obj, pol, depth + 1)
+			} else if depth < VARIANCE_WALK_MAX_DEPTH - 2 {
+				saved_diags := c.diags
+				c.diags = nil
+				inst_tmpl := instantiate_type(c, md.template_type, md.mapper)
+				c.diags = saved_diags
+				if inst_tmpl != ct.TYPE_NONE && inst_tmpl != md.template_type {
+					_walk_type_for_variance(ctx, inst_tmpl, pol, depth + 1)
+				} else {
+					ctx.acc.seen_cov = true
+					ctx.acc.seen_contra = true
+					ctx.acc.unreliable = true
+				}
 			} else {
 				ctx.acc.seen_cov = true
 				ctx.acc.seen_contra = true
@@ -1552,7 +1687,7 @@ _walk_type_for_variance :: proc(
 
 // Recognize `T extends U ? never : T` (`Exclude`, `NonNullable`, `noUndefined`), handling
 // both materialized branches and lazy `true_type == TYPE_NONE` / `false_type == TYPE_NONE` AST branches.
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_exclude_conditional :: proc(c: ^Checker, cd: ct.Conditional_Data) -> bool {
 	if cd.true_type != ct.TYPE_NONE && cd.false_type != ct.TYPE_NONE {
 		return cd.true_type == ct.TYPE_NEVER && cd.false_type == cd.check_type
@@ -1720,6 +1855,60 @@ _is_type_covariant_in_tp :: proc(
 	_walk_type_for_variance(&sub_ctx, tid, .Covariant, depth)
 	_var_visited_destroy(&sub_ctx.visited)
 	return !sub_ctx.acc.seen_contra && !sub_ctx.acc.unmeasurable
+}
+
+@(private = "file", require_results)
+_type_accepts_nullish :: proc "contextless" (c: ^Checker, tid: ct.Type_Id) -> bool {
+	if tid == ct.TYPE_NONE {
+		return false
+	}
+	f := ct.store_flags(&c.store, tid)
+	if (f & (ct.TYPE_FLAGS_NULLABLE | ct.Type_Flags{.Any, .Unknown, .Void})) != {} {
+		return true
+	}
+	if ct.store_kind(&c.store, tid) == .Union {
+		if u := ct.store_union(&c.store, tid); u != nil {
+			for m in u.types {
+				mf := ct.store_flags(&c.store, m)
+				if (mf & (ct.TYPE_FLAGS_NULLABLE | ct.Type_Flags{.Any, .Unknown, .Void})) != {} {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_strip_nullish_from_union :: proc(c: ^Checker, tid: ct.Type_Id) -> (non_null: ct.Type_Id, had_null: bool) {
+	u := ct.store_union(&c.store, tid)
+	if u == nil || len(u.types) == 0 {
+		return ct.TYPE_NONE, false
+	}
+	m_stack: [16]ct.Type_Id = ---
+	kept_n := 0
+	if len(u.types) > len(m_stack) {
+		return ct.TYPE_NONE, false
+	}
+	for m in u.types {
+		if m == ct.TYPE_NULL || m == ct.TYPE_UNDEFINED {
+			had_null = true
+			continue
+		}
+		m_stack[kept_n] = m
+		kept_n += 1
+	}
+	if !had_null || kept_n == 0 {
+		return ct.TYPE_NONE, had_null
+	}
+	if kept_n == 1 {
+		return m_stack[0], true
+	}
+	res, err := ct.make_union(&c.store, m_stack[:kept_n])
+	if err != nil {
+		return ct.TYPE_NONE, false
+	}
+	return res, true
 }
 
 @(private = "file", require_results)

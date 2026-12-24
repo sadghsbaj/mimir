@@ -454,3 +454,374 @@ test_fc2_official_ts_spec_alignment :: proc(t: ^testing.T) {
 		_fc2_expect_err(t, &res, "non_async_rejects_awaited_t")
 	}
 }
+
+@(test)
+test_fc2_r2_compound_cache_and_erased_ref_sigs :: proc(t: ^testing.T) {
+	// 1. Compound cache isolation for `in_target_intersection`:
+	//    Assigning `{ a: 1 }` to `{ a: number } & { b?: string }` must succeed, while
+	//    assigning `{ a: 1 }` to standalone `{ b?: string }` must STILL fail (weak type) in both orders.
+	{
+		res := _fc2_check(`
+			interface Weak { b?: string; }
+			interface HasA { a: number; }
+			declare const v: { a: number };
+			const ok: HasA & Weak = v;
+			void ok;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "weak_in_target_intersection_ok")
+	}
+	{
+		res := _fc2_check(`
+			interface Weak { b?: string; }
+			interface HasA { a: number; }
+			declare const v: { a: number };
+			const ok: HasA & Weak = v;
+			const bad: Weak = v;
+			void ok; void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "weak_standalone_not_poisoned_by_intersection")
+	}
+
+	// 2. Lazy erased-ref same-owner overloaded generic interface with outer-dependent type-param constraints
+	//    (Hono HandlerInterface pattern): positive assignability + negative return-type mismatch.
+	{
+		res := _fc2_check(`
+			type MergePath<A extends string, B extends string> = A extends "/" ? B : A;
+			interface Router<E, BasePath extends string = "/"> {
+				<P extends string, MP extends MergePath<BasePath, P>>(path: P, h: (c: E, p: MP) => void): Router<E, BasePath>;
+				<P extends string, MP extends MergePath<BasePath, P>>(path: P, h1: (c: E, p: MP) => void, h2: (c: E, p: MP) => void): Router<E, BasePath>;
+			}
+			declare const r1: Router<{ a: string; b: number }, "/api">;
+			const r2: Router<{ a: string }, "/api"> = r1;
+			void r2;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "erased_ref_same_owner_overloads_ok")
+	}
+	{
+		res := _fc2_check(`
+			interface Overloaded<R> {
+				<T extends string>(x: T): R;
+				<T extends number>(x: T, y: T): R;
+			}
+			declare const s: Overloaded<string>;
+			const bad: Overloaded<number> = s;
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "erased_ref_return_mismatch_still_rejected")
+	}
+}
+
+@(test)
+test_fc2_r2_exact_index_signature_preference :: proc(t: ^testing.T) {
+	// B1: Prefer exact numeric index signature over string index fallback (TS getApplicableIndexInfo).
+	{
+		res := _fc2_check(`
+			interface Base { a: number; }
+			interface Derived extends Base { b: string; }
+			interface DualIndex {
+				[x: string]: Base;
+				[x: number]: Derived;
+			}
+			interface NumOnly {
+				[x: number]: Derived;
+			}
+			declare const d: DualIndex;
+			const ok: NumOnly = d;
+			void ok;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "exact_number_index_beats_string_fallback")
+	}
+	// Negative: without an exact number index signature, string index fallback still rejects Base -> Derived.
+	{
+		res := _fc2_check(`
+			interface Base { a: number; }
+			interface Derived extends Base { b: string; }
+			interface StrOnly { [x: string]: Base; }
+			interface NumOnly { [x: number]: Derived; }
+			declare const s: StrOnly;
+			const bad: NumOnly = s;
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "string_fallback_rejects_incompatible_value")
+	}
+	// Negative: exact number index signature with incompatible value is rejected even if string index matches.
+	{
+		res := _fc2_check(`
+			interface Base { a: number; }
+			interface Derived extends Base { b: string; }
+			interface BadDual {
+				[x: string]: Derived;
+				[x: number]: Base;
+			}
+			interface NumOnly { [x: number]: Derived; }
+			declare const d: BadDual;
+			const bad: NumOnly = d;
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "exact_number_index_incompatible_rejected")
+	}
+}
+
+@(test)
+test_fc2_r2_omit_complement_and_omitted_intersection :: proc(t: ^testing.T) {
+	// B2-a: Omit<X, K> & { k1: ...; k2: ... } assignable to X (Valibot expectActionIssue pattern).
+	{
+		res := _fc2_check(`
+			interface BaseIssue<TInput> {
+				readonly kind: string;
+				readonly input: TInput;
+				readonly received: string;
+			}
+			interface Action<TInput, TIssue extends BaseIssue<unknown>> {
+				readonly "~types"?: { readonly input: TInput; readonly issue: TIssue };
+			}
+			type InferInput<T extends Action<any, any>> = NonNullable<T["~types"]>["input"];
+			type InferIssue<T extends Action<any, any>> = NonNullable<T["~types"]>["issue"];
+			function checkIssue<TAction extends Action<any, BaseIssue<unknown>>>(
+				baseIssue: Omit<InferIssue<TAction>, "input" | "received">,
+				value: InferInput<TAction>,
+			): InferIssue<TAction> {
+				return {
+					input: value,
+					received: "str",
+					...baseIssue,
+				};
+			}
+			void checkIssue;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "omit_complement_intersection_positive")
+	}
+	// Negative: missing one omitted key must still be rejected.
+	{
+		res := _fc2_check(`
+			interface BaseIssue { kind: string; input: unknown; received: string; }
+			function bad<T extends BaseIssue>(base: Omit<T, "input" | "received">): T {
+				return { input: 1, ...base };
+			}
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "omit_complement_missing_key_rejected")
+	}
+	// Negative: wrong type for an omitted key must still be rejected.
+	{
+		res := _fc2_check(`
+			interface BaseIssue { kind: string; received: string; }
+			function bad<T extends BaseIssue>(base: Omit<T, "received">): T {
+				return { received: 123, ...base };
+			}
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "omit_complement_wrong_prop_type_rejected")
+	}
+	// B2-b: Intersection source assignable to Omit<Intersection, K> (Valibot fallback & pipe patterns).
+	{
+		res := _fc2_check(`
+			interface Schema { readonly kind: "schema"; readonly std: { version: 1 }; readonly run: (x: unknown) => unknown; }
+			declare function wrap<T extends Schema>(s: Omit<T, "std"> & ThisType<T>): T;
+			function withFallback<const S extends Schema, const F>(schema: S, fallback: F): S & { readonly fallback: F } {
+				return wrap({
+					...schema,
+					fallback,
+					run(x: unknown) { return schema.run(x); },
+				});
+			}
+			type LastItem<TTuple extends readonly [unknown, ...unknown[]]> =
+				TTuple[TTuple extends readonly [unknown, ...infer TRest] ? TRest["length"] : never];
+			interface SchemaWithMeta { readonly "~types"?: { readonly output: unknown }; readonly std: { tag: string }; readonly run: () => unknown; }
+			type Piped<TPipe extends readonly [SchemaWithMeta, ...SchemaWithMeta[]]> =
+				Omit<TPipe[0], "pipe" | "std" | "run"> & {
+					readonly pipe: TPipe;
+					readonly std: { tag: "special" };
+					readonly run: () => NonNullable<LastItem<TPipe>["~types"]>["output"];
+				};
+			declare function wrapMeta<T extends SchemaWithMeta>(s: Omit<T, "std">): T;
+			function makePipe<const S extends SchemaWithMeta, const Items extends readonly SchemaWithMeta[]>(
+				...pipe: [S, ...Items]
+			): Piped<readonly [S, ...Items]> {
+				return wrapMeta({
+					...pipe[0],
+					pipe,
+					run() { return 0 as unknown; },
+				});
+			}
+			void withFallback; void makePipe;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "intersection_to_omit_intersection_positive")
+	}
+}
+
+@(test)
+test_fc2_r2_tuple_param_to_array_and_iterable :: proc(t: ^testing.T) {
+	// B3: Tuple-constrained T assignable to readonly T[number][] / T[number][] / Iterable<T[number]>.
+	{
+		res := _fc2_check(`
+			function useTuple<T extends [string, ...string[]]>(vals: T) {
+				const ro: readonly T[number][] = vals;
+				const mut: T[number][] = vals;
+				const it: Iterable<T[number]> = vals;
+				const s = new Set<T[number]>(vals);
+				void ro; void mut; void it; void s;
+			}
+			function useRoTuple<T extends readonly [string, ...string[]]>(vals: T) {
+				const ro: readonly T[number][] = vals;
+				const it: Iterable<T[number]> = vals;
+				void ro; void it;
+			}
+			void useTuple; void useRoTuple;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "tuple_param_to_array_and_iterable_ok")
+	}
+	// Negative: readonly tuple-constrained T must NOT be assignable to mutable T[number][].
+	{
+		res := _fc2_check(`
+			function bad<T extends readonly [string, ...string[]]>(vals: T) {
+				const mut: T[number][] = vals;
+				void mut;
+			}
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "readonly_tuple_param_rejected_for_mutable_array")
+	}
+	// Negative: string tuple-constrained T must NOT be assignable to readonly number[].
+	{
+		res := _fc2_check(`
+			function bad<T extends [string, ...string[]]>(vals: T) {
+				const nums: readonly number[] = vals;
+				void nums;
+			}
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "string_tuple_param_rejected_for_number_array")
+	}
+}
+
+@(test)
+test_fc2_r2_variance_hono_and_zod :: proc(t: ^testing.T) {
+	// B4-1: Hono Set<E> with generic signature constraint `<Key extends keyof E['Variables']>`.
+	{
+		res := _fc2_check(`
+			type Env = { Variables?: Record<string, any> };
+			interface VarMap {}
+			type IsAny<T> = boolean extends (T extends never ? true : false) ? true : false;
+			interface VarSet<E extends Env> {
+				<Key extends keyof E["Variables"]>(key: Key, value: E["Variables"][Key]): void;
+				<Key extends keyof VarMap>(key: Key, value: VarMap[Key]): void;
+			}
+			class Ctx<E extends Env = any> {
+				get set(): VarSet<IsAny<E> extends true ? { Variables: VarMap & Record<PropertyKey, any> } : E> {
+					return (() => {}) as any;
+				}
+			}
+			function toGeneric<E extends Env>(c: Ctx<any>): Ctx<E> {
+				return c;
+			}
+			function toAny<E extends Env>(c: Ctx<E>): Ctx<any> {
+				return c;
+			}
+			void toGeneric; void toAny;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "hono_set_variance_unreliable_structural_fallback")
+	}
+
+	// B4-2: Zod v3 ZodError (recursive mapped conditional), ZodType (ZodNever/ZodUnknown <: ZodType<any, any, any>),
+	//       and ZodTuple (AssertArray + distributive nullable Rest conditional).
+	{
+		res := _fc2_check(`
+			type RecFmt<T> = T extends [any, ...any[]]
+				? { [K in keyof T]?: FmtErr<T[K]> }
+				: T extends any[]
+					? { [k: number]: FmtErr<T[number]> }
+					: T extends object
+						? { [K in keyof T]?: FmtErr<T[K]> }
+						: unknown;
+			type FmtErr<T> = { _errors: string[] } & RecFmt<NonNullable<T>>;
+			class ZErr<T = any> {
+				format(): FmtErr<T> { return null as any; }
+			}
+			class ZType<Out = any, Def = any, In = Out> {
+				readonly _output!: Out;
+				readonly _input!: In;
+				readonly _def!: Def;
+				safeParse(): { ok: true; data: Out } | { ok: false; error: ZErr<In> } { return null as any; }
+			}
+			type ZAny = ZType<any, any, any>;
+			class ZNever extends ZType<never, { kind: "never" }, never> {}
+			class ZUnknown extends ZType<unknown, { kind: "unknown" }, unknown> {}
+
+			type TupleItems = [ZAny, ...ZAny[]];
+			type AssertArr<T> = T extends any[] ? T : never;
+			type TupleOut<T extends TupleItems | []> = AssertArr<{
+				[K in keyof T]: T[K] extends ZType<any, any, any> ? T[K]["_output"] : never;
+			}>;
+			type TupleOutRest<T extends TupleItems | [], Rest extends ZAny | null = null> =
+				Rest extends ZAny ? [...TupleOut<T>, ...Rest["_output"][]] : TupleOut<T>;
+			class ZTuple<T extends TupleItems | [] = TupleItems, Rest extends ZAny | null = null>
+				extends ZType<TupleOutRest<T, Rest>, { items: T; rest: Rest }, TupleOutRest<T, Rest>> {
+				get items(): T { return this._def.items; }
+			}
+			type AnyZTuple = ZTuple<TupleItems | [], ZAny | null>;
+
+			const a: ZAny = new ZNever();
+			const b: ZAny = new ZUnknown();
+			const c: AnyZTuple = new ZTuple<[], ZUnknown>();
+			void a; void b; void c;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "zod_v3_error_type_tuple_covariance")
+	}
+
+	// Negative: genuinely invariant class STILL rejects `Inv<never>` -> `Inv<any>`.
+	{
+		res := _fc2_check(`
+			class Inv<T> {
+				val!: T;
+				consume!: (x: T) => void;
+			}
+			declare const n: Inv<never>;
+			const bad: Inv<any> = n;
+			void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_err(t, &res, "invariant_class_rejects_never_to_any")
+	}
+
+	// B4-3: Zod v4 ZodPreprocess <: ZodPipe (contravariant indexed-access projection falls back structurally).
+	{
+		res := _fc2_check(`
+			interface Internals<out O = unknown, out I = unknown> { output: O; input: I; }
+			interface ZBase<O = unknown, I = unknown, Int extends Internals<O, I> = Internals<O, I>> { _zod: Int; }
+			interface ZTransform<O = unknown, I = unknown> extends ZBase<O, I> { kind: "transform"; }
+			interface PipeDef<A extends ZBase = ZBase, B extends ZBase = ZBase> {
+				in: A;
+				out: B;
+				transform?: (v: A["_zod"]["output"]) => B["_zod"]["input"];
+			}
+			interface ZPipe<A extends ZBase = ZBase, B extends ZBase = ZBase> {
+				def: PipeDef<A, B>;
+				in: A;
+				out: B;
+			}
+			interface ZPreprocess<B extends ZBase = ZBase, I = unknown> extends ZPipe<ZTransform<unknown, I>, B> {}
+			declare const pre: ZPreprocess<ZBase<unknown, unknown>, unknown>;
+			const pipe: ZPipe<ZBase<unknown, unknown>, ZBase<unknown, unknown>> = pre;
+			void pipe;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc2_expect_ok(t, &res, "zod_v4_preprocess_assignable_to_pipe")
+	}
+}
