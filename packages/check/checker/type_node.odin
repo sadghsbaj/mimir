@@ -175,8 +175,7 @@ get_type_from_type_node :: proc(
 				}
 			}
 		}
-		inter, _ := ct.make_intersection(&c.store, members)
-		return inter
+		return make_reduced_intersection(c, members)
 
 	case ^ast.Ts_Array_Type:
 		if n == nil {
@@ -219,6 +218,7 @@ get_type_from_type_node :: proc(
 		idx_t := get_type_from_type_node(c, file_id, n.index_type)
 		if c.diags != nil {
 			_validate_indexed_access_type(c, file_id, ast.ts_type_span(n.index_type), obj_t, idx_t)
+			_check_circular_indexed_access(c, file_id, n, obj_t, idx_t)
 		}
 		return get_indexed_access_type(c, obj_t, idx_t)
 
@@ -462,7 +462,11 @@ _type_from_tuple_type :: proc(
 
 	has_names := false
 	seen_unbounded_rest := false
+	hits_before := c.instantiation_limit_hits
 	for raw_el, i in n.element_types {
+		if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+			return ct.TYPE_ERROR
+		}
 		elem_names[i] = str.ATOM_NONE
 		flags := ct.Tuple_Elem_Flags{.Required}
 		et: ct.Type_Id = ct.TYPE_ERROR
@@ -1272,7 +1276,14 @@ _resolve_and_check_type_args_buf :: proc(
 	if len(args) != len(tparams) {
 		return nil, false, false
 	}
+	hits_before := c.instantiation_limit_hits
 	for i in 0 ..< provided {
+		if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+			for j in i ..< len(tparams) {
+				args[j] = ct.TYPE_ERROR
+			}
+			return args, on_heap, true
+		}
 		args[i] = get_type_from_type_node(c, file_id, ta_node.params[i])
 	}
 	// Fill defaulted type arguments (instantiating previous type params in defaults!).
@@ -1623,14 +1634,16 @@ _instantiate_type_alias_body :: proc(
 		}
 	}
 
-	// Fast-unwind guard + runaway recursive generic alias depth limit.
-	if c.oom || (c.complexity_limit_emitted && c.instantiation_depth >= 4) {
+	// Runaway recursive generic alias depth limit (silent inside non-reporting relater probes).
+	if c.oom {
 		c.instantiation_limit_hits += 1
 		return ct.TYPE_ERROR
 	}
 	if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
 		c.instantiation_limit_hits += 1
-		_emit_complexity_limit_once(c, span, "instantiation_depth_limit")
+		if !(c.relater.call_depth > 0 && !c.relater.report_errors) {
+			_emit_complexity_limit_once(c, span, "instantiation_depth_limit")
+		}
 		return ct.TYPE_ERROR
 	}
 
@@ -3356,9 +3369,27 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int)
 			return base_c
 		}
 	case .Index:
-		if idx := ct.store_index_type(&c.store, id); idx != nil && ct.store_kind(&c.store, idx.target) == .Mapped {
-			if remapped_con := get_index_of_remapped_mapped_constraint(c, idx.target); remapped_con != ct.TYPE_NONE && remapped_con != id {
-				return remapped_con
+		if idx := ct.store_index_type(&c.store, id); idx != nil {
+			tk := ct.store_kind(&c.store, idx.target)
+			if tk == .Mapped {
+				if remapped_con := get_index_of_remapped_mapped_constraint(c, idx.target); remapped_con != ct.TYPE_NONE && remapped_con != id {
+					return remapped_con
+				}
+			} else if tk == .Indexed_Access || tk == .Substitution {
+				// Pure template-literal index-signature target (e.g. `SubSchema[P]` constrained to
+				// `{ [Method: `$${Lowercase<string>}`]: Endpoint }`): expose the template key constraint
+				// so nested homomorphic mapped types (`{ [M in keyof SubSchema[P]]: ... }`) satisfy template indexers.
+				base_tgt := _get_base_constraint_type_depth(c, idx.target, depth + 1)
+				if base_tgt != idx.target && base_tgt != ct.TYPE_NONE && ct.store_kind(&c.store, base_tgt) == .Object {
+					ensure_object_members_resolved(c, base_tgt)
+					if bobj := ct.store_object(&c.store, base_tgt); bobj != nil &&
+						len(ct.object_props(&c.store, bobj)) == 0 {
+						bidxs := ct.object_index_infos(&c.store, bobj)
+						if len(bidxs) == 1 && ct.store_kind(&c.store, bidxs[0].key_type) == .Template_Literal {
+							return bidxs[0].key_type
+						}
+					}
+				}
 			}
 		}
 	case .String_Mapping:
@@ -4180,14 +4211,38 @@ instantiate_type :: proc(
 		return cached
 	}
 
-	if c.oom || (c.complexity_limit_emitted && c.instantiation_depth >= 4) {
+	// Separate structural vs generative instantiation depth:
+	// - Pure structural kinds (`.Union`, `.Intersection`, `.Tuple`, `.Type_Parameter`,
+	//   `.Substitution`, `.Index`, plain anonymous `.Object`) use `c.structural_inst_depth`
+	//   capped at 256, returning `TYPE_ANY` silently without emitting T3156.
+	// - Generative kinds (`.Conditional`, `.Mapped`, `.Indexed_Access`, `.Template_Literal`,
+	//   `.String_Mapping`, generic `.Reference` / alias `.Object`) use `c.instantiation_depth`
+	//   capped at `INSTANTIATION_DEPTH_LIMIT`, suppressing T3156 during silent relater probes.
+	is_generative := false
+	#partial switch kind {
+	case .Conditional, .Mapped, .Indexed_Access, .Template_Literal, .String_Mapping:
+		is_generative = true
+	case .Object:
+		is_generative = (.Reference in h.object_flags) || h.alias_symbol != binder.SYMBOL_ID_NONE
+	}
+
+	if c.oom {
 		c.instantiation_limit_hits += 1
 		return ct.TYPE_ERROR
 	}
-	if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
-		c.instantiation_limit_hits += 1
-		_emit_complexity_limit_once(c, {}, "instantiation_depth_limit")
-		return ct.TYPE_ERROR
+	if is_generative {
+		if c.instantiation_depth >= INSTANTIATION_DEPTH_LIMIT {
+			c.instantiation_limit_hits += 1
+			if !(c.relater.call_depth > 0 && !c.relater.report_errors) {
+				_emit_complexity_limit_once(c, {}, "instantiation_depth_limit")
+			}
+			return ct.TYPE_ERROR
+		}
+	} else {
+		if c.structural_inst_depth >= 256 {
+			c.instantiation_limit_hits += 1
+			return ct.TYPE_ANY
+		}
 	}
 	if !_bump_instantiation_budget(c) {
 		c.instantiation_limit_hits += 1
@@ -4195,9 +4250,17 @@ instantiate_type :: proc(
 	}
 
 	hits_before := c.instantiation_limit_hits
-	c.instantiation_depth += 1
+	if is_generative {
+		c.instantiation_depth += 1
+	} else {
+		c.structural_inst_depth += 1
+	}
 	res, hit_cycle := _instantiate_type_body(c, type_id, kind, mapper_id)
-	c.instantiation_depth -= 1
+	if is_generative {
+		c.instantiation_depth -= 1
+	} else {
+		c.structural_inst_depth -= 1
+	}
 
 	// Strict cache-poisoning invariant: never persist while a cycle hit, deferred types
 	// are pending, or unpopulated instantiation shells are live on the stack.
@@ -4278,8 +4341,7 @@ _instantiate_type_body :: proc(
 		if !changed {
 			return type_id, false
 		}
-		res, _ := ct.make_intersection(&c.store, orig)
-		return res, false
+		return make_reduced_intersection(c, orig), false
 
 	case .Tuple:
 		tup := ct.store_tuple(&c.store, type_id)
@@ -4319,7 +4381,13 @@ _instantiate_type_body :: proc(
 
 		_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = ct.TYPE_NONE})
 		changed := false
+		hits_before := c.instantiation_limit_hits
+		aborted := false
 		for et, i in elems {
+			if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+				aborted = true
+				break
+			}
 			iet := instantiate_type(c, et, mapper_id)
 			if iet != et {
 				changed = true
@@ -4327,6 +4395,12 @@ _instantiate_type_body :: proc(
 			elems[i] = iet
 		}
 		popped := pop(&c.instantiating_objects)
+		if aborted {
+			if popped.dst != ct.TYPE_NONE {
+				c.unpopulated_inst_shells -= 1
+			}
+			return ct.TYPE_ERROR, false
+		}
 		if popped.dst != ct.TYPE_NONE {
 			_ = ct.populate_deferred_tuple_shell(&c.store, popped.dst, elems, flags, names)
 			c.unpopulated_inst_shells -= 1
@@ -4535,13 +4609,28 @@ _instantiate_type_body :: proc(
 		new_con := ct.TYPE_NONE
 		if decl_direct_keyof {
 			direct_keyof = true
-			if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
-				// `data.constraint_type` is already in `data.mapper`'s target space, so `mapper_id`
-				// advances it cleanly without double-applying swap mappers!
-				homomorphic_src = instantiate_type(c, idx_t.target, mapper_id)
-			} else if decl_homo_src != ct.TYPE_NONE {
-				s1 := instantiate_type(c, decl_homo_src, data.mapper) if data.mapper != ct.MAPPER_ID_NONE else decl_homo_src
-				homomorphic_src = instantiate_type(c, s1, mapper_id)
+			// When a homomorphic mapped type wraps another mapped type (e.g. `Flatten<Partial<...>>`
+			// or `{ [k in keyof Omit<T, ...>]: T[k] }`), `eval_keyof_type` may have simplified
+			// `data.constraint_type` to `Index(inner)` stripping the outer `Partial`/`Omit` modifier
+			// wrapper. Prefer instantiating `decl_homo_src` through `data.mapper` when it yields a
+			// `.Mapped` source so `.Optional` / `.Readonly` modifiers are never lost!
+			used_mapped_decl_src := false
+			if decl_homo_src != ct.TYPE_NONE && data.mapper != ct.MAPPER_ID_NONE {
+				s1 := instantiate_type(c, decl_homo_src, data.mapper)
+				if ct.store_kind(&c.store, _unwrap_algebra_wrapper_pkg(c, s1)) == .Mapped {
+					homomorphic_src = instantiate_type(c, s1, mapper_id)
+					used_mapped_decl_src = true
+				}
+			}
+			if !used_mapped_decl_src {
+				if idx_t := ct.store_index_type(&c.store, data.constraint_type); idx_t != nil {
+					// `data.constraint_type` is already in `data.mapper`'s target space, so `mapper_id`
+					// advances it cleanly without double-applying swap mappers!
+					homomorphic_src = instantiate_type(c, idx_t.target, mapper_id)
+				} else if decl_homo_src != ct.TYPE_NONE {
+					s1 := instantiate_type(c, decl_homo_src, data.mapper) if data.mapper != ct.MAPPER_ID_NONE else decl_homo_src
+					homomorphic_src = instantiate_type(c, s1, mapper_id)
+				}
 			}
 			if homomorphic_src != ct.TYPE_NONE {
 				if data.name_type == ct.TYPE_NONE {
@@ -4739,7 +4828,11 @@ _get_mapped_origin_homomorphic_info :: proc(
 					break
 				}
 				if op, is_op := cnode.(^ast.Ts_Type_Operator); is_op && op != nil && op.op == .Keyof {
-					return get_type_from_type_node(c, omd.decl.file, op.type_annotation), true
+					saved_diags := c.diags
+					c.diags = nil
+					src_t := get_type_from_type_node(c, omd.decl.file, op.type_annotation)
+					c.diags = saved_diags
+					return src_t, true
 				}
 			}
 		}
@@ -5776,7 +5869,13 @@ _instantiate_object_type :: proc(
 
 			_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = ct.TYPE_NONE})
 			changed := false
+			hits_before := c.instantiation_limit_hits
+			aborted := false
 			for a, i in args {
+				if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+					aborted = true
+					break
+				}
 				ia := instantiate_type(c, a, mapper_id)
 				if ia != a {
 					changed = true
@@ -5784,6 +5883,12 @@ _instantiate_object_type :: proc(
 				args[i] = ia
 			}
 			popped := pop(&c.instantiating_objects)
+			if aborted {
+				if popped.dst != ct.TYPE_NONE {
+					c.unpopulated_inst_shells -= 1
+				}
+				return ct.TYPE_ERROR, false
+			}
 			if popped.dst != ct.TYPE_NONE {
 				_ = ct.object_set_type_args(&c.store, popped.dst, args)
 				c.unpopulated_inst_shells -= 1
@@ -5902,13 +6007,23 @@ _instantiate_object_type :: proc(
 	_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{src = type_id, mapper = mapper_id, dst = ct.TYPE_NONE})
 
 	changed := false
+	hits_before := c.instantiation_limit_hits
+	aborted := false
 	for &p in props_snap {
+		if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+			aborted = true
+			break
+		}
 		nt := instantiate_type(c, p.type_id, mapper_id)
 		if nt != p.type_id {
 			p.type_id = nt
 			changed = true
 		}
 		if p.write_type_id != ct.TYPE_NONE {
+			if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+				aborted = true
+				break
+			}
 			nw := instantiate_type(c, p.write_type_id, mapper_id)
 			if nw != p.write_type_id {
 				p.write_type_id = nw
@@ -5916,31 +6031,55 @@ _instantiate_object_type :: proc(
 			}
 		}
 	}
-	for &sid in calls_snap {
-		nsig := instantiate_signature(c, sid, mapper_id)
-		if nsig != sid {
-			sid = nsig
-			changed = true
+	if !aborted {
+		for &sid in calls_snap {
+			if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+				aborted = true
+				break
+			}
+			nsig := instantiate_signature(c, sid, mapper_id)
+			if nsig != sid {
+				sid = nsig
+				changed = true
+			}
 		}
 	}
-	for &sid in ctors_snap {
-		nsig := instantiate_signature(c, sid, mapper_id)
-		if nsig != sid {
-			sid = nsig
-			changed = true
+	if !aborted {
+		for &sid in ctors_snap {
+			if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+				aborted = true
+				break
+			}
+			nsig := instantiate_signature(c, sid, mapper_id)
+			if nsig != sid {
+				sid = nsig
+				changed = true
+			}
 		}
 	}
-	for &ii in idx_snap {
-		nk := instantiate_type(c, ii.key_type, mapper_id)
-		nv := instantiate_type(c, ii.value_type, mapper_id)
-		if nk != ii.key_type || nv != ii.value_type {
-			ii.key_type = nk
-			ii.value_type = nv
-			changed = true
+	if !aborted {
+		for &ii in idx_snap {
+			if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+				aborted = true
+				break
+			}
+			nk := instantiate_type(c, ii.key_type, mapper_id)
+			nv := instantiate_type(c, ii.value_type, mapper_id)
+			if nk != ii.key_type || nv != ii.value_type {
+				ii.key_type = nk
+				ii.value_type = nv
+				changed = true
+			}
 		}
 	}
 
 	popped := pop(&c.instantiating_objects)
+	if aborted {
+		if popped.dst != ct.TYPE_NONE {
+			c.unpopulated_inst_shells -= 1
+		}
+		return ct.TYPE_ERROR, false
+	}
 	if popped.dst == ct.TYPE_NONE && !changed {
 		return type_id, false
 	}
@@ -6062,49 +6201,60 @@ instantiate_signature :: proc(
 		new_tparams = nil
 		changed = true
 	} else if !erase_type_params && len(s.type_params) > 0 {
-		tp_stack: [8]ct.Type_Id = ---
-		orig_tps, orig_tp_heap := _stack_or_heap_copy(s.type_params, tp_stack[:], c.heap_alloc)
-		defer if orig_tp_heap {
-			delete(orig_tps, c.heap_alloc)
-		}
-		tp_needs_clone := false
-		for tp in orig_tps {
-			con := get_type_param_constraint(c, tp)
-			if con != ct.TYPE_NONE && instantiate_type(c, con, mapper_id) != con {
-				tp_needs_clone = true
+		// Fast-skip copying `s.type_params` when no type parameter has a constraint or target!
+		has_tp_con_or_target := false
+		for tp in s.type_params {
+			if tpd := ct.store_type_param(&c.store, tp); tpd != nil &&
+				(tpd.constraint != ct.TYPE_NONE || tpd.target != ct.TYPE_NONE) {
+				has_tp_con_or_target = true
 				break
 			}
 		}
-		if tp_needs_clone {
-			new_tp_stack: [8]ct.Type_Id = ---
-			cloned_tparams, cloned_tparams_heap = _stack_or_heap_alloc(ct.Type_Id, new_tp_stack[:], len(orig_tps), c.heap_alloc)
-			if len(cloned_tparams) == len(orig_tps) {
-				for tp, i in orig_tps {
-					tpd := ct.store_type_param(&c.store, tp)
-					tname := tpd.name if tpd != nil else str.ATOM_NONE
-					tsym := tpd.symbol if tpd != nil else binder.SYMBOL_ID_NONE
-					tconst := tpd.is_const if tpd != nil else false
-					tthis := tpd.is_this_type if tpd != nil else false
-					nt, _ := ct.make_type_param(&c.store, tsym, tname, ct.TYPE_NONE, ct.TYPE_NONE, tthis, tconst)
-					cloned_tparams[i] = nt
+		if has_tp_con_or_target {
+			tp_stack: [8]ct.Type_Id = ---
+			orig_tps, orig_tp_heap := _stack_or_heap_copy(s.type_params, tp_stack[:], c.heap_alloc)
+			defer if orig_tp_heap {
+				delete(orig_tps, c.heap_alloc)
+			}
+			tp_needs_clone := false
+			for tp in orig_tps {
+				con := get_type_param_constraint(c, tp)
+				if con != ct.TYPE_NONE && instantiate_type(c, con, mapper_id) != con {
+					tp_needs_clone = true
+					break
 				}
-				if shadow_m, sm_err := ct.make_shadow_array_mapper(&c.store, orig_tps, cloned_tparams); sm_err == nil && shadow_m != ct.MAPPER_ID_NONE {
-					sig_mapper, _ = ct.merge_mappers(&c.store, shadow_m, mapper_id)
-				}
-				for tp, i in orig_tps {
-					con := get_type_param_constraint(c, tp)
-					inst_con := instantiate_type(c, con, sig_mapper) if con != ct.TYPE_NONE else ct.TYPE_NONE
-					inst_def := ct.TYPE_NONE
-					if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.default_type != ct.TYPE_NONE {
-						inst_def = instantiate_type(c, tpd.default_type, sig_mapper)
+			}
+			if tp_needs_clone {
+				new_tp_stack: [8]ct.Type_Id = ---
+				cloned_tparams, cloned_tparams_heap = _stack_or_heap_alloc(ct.Type_Id, new_tp_stack[:], len(orig_tps), c.heap_alloc)
+				if len(cloned_tparams) == len(orig_tps) {
+					for tp, i in orig_tps {
+						tpd := ct.store_type_param(&c.store, tp)
+						tname := tpd.name if tpd != nil else str.ATOM_NONE
+						tsym := tpd.symbol if tpd != nil else binder.SYMBOL_ID_NONE
+						tconst := tpd.is_const if tpd != nil else false
+						tthis := tpd.is_this_type if tpd != nil else false
+						nt, _ := ct.make_type_param(&c.store, tsym, tname, ct.TYPE_NONE, ct.TYPE_NONE, tthis, tconst)
+						cloned_tparams[i] = nt
 					}
-					if ntpd := ct.store_type_param(&c.store, cloned_tparams[i]); ntpd != nil {
-						ntpd.constraint = inst_con
-						ntpd.default_type = inst_def
+					if shadow_m, sm_err := ct.make_shadow_array_mapper(&c.store, orig_tps, cloned_tparams); sm_err == nil && shadow_m != ct.MAPPER_ID_NONE {
+						sig_mapper, _ = ct.merge_mappers(&c.store, shadow_m, mapper_id)
 					}
+					for tp, i in orig_tps {
+						con := get_type_param_constraint(c, tp)
+						inst_con := instantiate_type(c, con, sig_mapper) if con != ct.TYPE_NONE else ct.TYPE_NONE
+						inst_def := ct.TYPE_NONE
+						if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.default_type != ct.TYPE_NONE {
+							inst_def = instantiate_type(c, tpd.default_type, sig_mapper)
+						}
+						if ntpd := ct.store_type_param(&c.store, cloned_tparams[i]); ntpd != nil {
+							ntpd.constraint = inst_con
+							ntpd.default_type = inst_def
+						}
+					}
+					new_tparams = cloned_tparams
+					changed = true
 				}
-				new_tparams = cloned_tparams
-				changed = true
 			}
 		}
 	}
@@ -6115,6 +6265,9 @@ instantiate_signature :: proc(
 		delete(params_copy, c.heap_alloc)
 	}
 	for &p in params_copy {
+		if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+			return sig_id
+		}
 		nt := instantiate_type(c, p.type_id, sig_mapper)
 		if nt != p.type_id {
 			p.type_id = nt
@@ -6525,6 +6678,13 @@ _constraint_reaches_tp :: proc(
 				if _constraint_reaches_tp(c, start_tp, m, visited, v_len) {
 					return true
 				}
+			}
+		}
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, con); ia != nil {
+			if _constraint_reaches_tp(c, start_tp, ia.object_type, visited, v_len) ||
+				_constraint_reaches_tp(c, start_tp, ia.index_type, visited, v_len) {
+				return true
 			}
 		}
 	}
@@ -7461,7 +7621,11 @@ _populate_deferred_tuple_from_ast :: proc(
 
 	has_names := false
 	seen_unbounded_rest := false
+	hits_before := c.instantiation_limit_hits
 	for raw_el, i in n.element_types {
+		if c.oom || c.instantiation_limit_hits - hits_before >= 4 {
+			return
+		}
 		elem_names[i] = str.ATOM_NONE
 		flags := ct.Tuple_Elem_Flags{.Required}
 		et: ct.Type_Id = ct.TYPE_ERROR
@@ -7757,6 +7921,372 @@ _validate_indexed_access_type :: proc(
 	}
 }
 
+@(private = "file", require_results)
+_ts_type_contains_prop_idx_name :: proc(
+	c: ^Checker,
+	idx_t: ct.Type_Id,
+	target_atom: str.Atom,
+	depth: int = 0,
+) -> bool {
+	if depth >= 4 || idx_t == ct.TYPE_NONE || target_atom == str.ATOM_NONE {
+		return false
+	}
+	if lit := ct.store_literal(&c.store, idx_t); lit != nil {
+		if lit.kind == .String {
+			return lit.str_atom == target_atom
+		}
+		if lit.kind == .Number {
+			return intern_str(c, lit.raw_text) == target_atom
+		}
+		return false
+	}
+	#partial switch ct.store_kind(&c.store, idx_t) {
+	case .Union:
+		if u := ct.store_union(&c.store, idx_t); u != nil {
+			for m in u.types {
+				if _ts_type_contains_prop_idx_name(c, m, target_atom, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Type_Parameter:
+		if con := get_type_param_constraint(c, idx_t); con != ct.TYPE_NONE && con != idx_t {
+			return _ts_type_contains_prop_idx_name(c, con, target_atom, depth + 1)
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_extract_owner_member_ann :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	owner_body_id: syntax.Node_Id,
+	prop_atom: str.Atom,
+) -> ast.Ts_Type {
+	if owner_body_id == syntax.NODE_ID_NONE || int(owner_body_id) >= len(f.nodes) {
+		return nil
+	}
+	#partial switch b in f.nodes[owner_body_id] {
+	case ^ast.Ts_Type_Literal:
+		if b == nil {
+			return nil
+		}
+		for mem_sig in b.members {
+			if ps, ok := mem_sig.(^ast.Ts_Property_Signature); ok && ps != nil {
+				ka, kok := _property_key_atom(c, file_id, ast.ts_property_signature_key(ps), ps.computed)
+				if kok && ka == prop_atom {
+					return ps.type_annotation
+				}
+			}
+		}
+	case ^ast.Ts_Interface_Body:
+		if b == nil {
+			return nil
+		}
+		for mem_sig in b.body {
+			if ps, ok := mem_sig.(^ast.Ts_Property_Signature); ok && ps != nil {
+				ka, kok := _property_key_atom(c, file_id, ast.ts_property_signature_key(ps), ps.computed)
+				if kok && ka == prop_atom {
+					return ps.type_annotation
+				}
+			}
+		}
+	case ^ast.Class_Body:
+		if b == nil {
+			return nil
+		}
+		for el in b.body {
+			if pd, ok := el.(^ast.Property_Definition); ok && pd != nil && (.Static not_in pd.flags) {
+				ka, kok := _property_key_atom(c, file_id, pd.key, .Computed in pd.flags)
+				if kok && ka == prop_atom {
+					return pd.type_annotation
+				}
+			}
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_ast_indexed_access_targets_same_owner :: proc(
+	n: ^ast.Ts_Indexed_Access_Type,
+	owner_name: string,
+	allow_this: bool,
+) -> bool {
+	if n == nil {
+		return false
+	}
+	cur := n.object_type
+	for _ in 0 ..< 8 {
+		if p, ok := cur.(^ast.Ts_Parenthesized_Type); ok && p != nil {
+			cur = p.type_annotation
+			continue
+		}
+		break
+	}
+	#partial switch o in cur {
+	case ^ast.Ts_This_Type:
+		return allow_this
+	case ^ast.Ts_Type_Reference:
+		if o != nil && owner_name != "" {
+			if ident, ok := ast.ts_type_ref_name(o).(^ast.Ident_Ref); ok && ident != nil {
+				return ident.name == owner_name
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_ast_type_reaches_prop_cycle :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	owner_body_id: syntax.Node_Id,
+	owner_name: string,
+	allow_this: bool,
+	tn: ast.Ts_Type,
+	target_prop: str.Atom,
+	visited: ^[16]str.Atom,
+	v_len: ^int,
+	depth: int,
+) -> bool {
+	if tn == nil || depth >= 16 {
+		return false
+	}
+	#partial switch t in tn {
+	case ^ast.Ts_Parenthesized_Type:
+		if t != nil {
+			return _ast_type_reaches_prop_cycle(c, file_id, f, owner_body_id, owner_name, allow_this, t.type_annotation, target_prop, visited, v_len, depth + 1)
+		}
+	case ^ast.Ts_Union_Type:
+		if t != nil {
+			for sub in t.types {
+				if _ast_type_reaches_prop_cycle(c, file_id, f, owner_body_id, owner_name, allow_this, sub, target_prop, visited, v_len, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Intersection_Type:
+		if t != nil {
+			for sub in t.types {
+				if _ast_type_reaches_prop_cycle(c, file_id, f, owner_body_id, owner_name, allow_this, sub, target_prop, visited, v_len, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Indexed_Access_Type:
+		if t == nil || !_ast_indexed_access_targets_same_owner(t, owner_name, allow_this) {
+			return false
+		}
+		// Extract literal property key from `t.index_type` (unwrapping parens).
+		idx_node := t.index_type
+		for _ in 0 ..< 8 {
+			if p, ok := idx_node.(^ast.Ts_Parenthesized_Type); ok && p != nil {
+				idx_node = p.type_annotation
+				continue
+			}
+			break
+		}
+		lit_node, is_lit := idx_node.(^ast.Ts_Literal_Type)
+		if !is_lit || lit_node == nil {
+			return false
+		}
+		next_atom := str.ATOM_NONE
+		#partial switch lv in lit_node.literal {
+		case ^ast.String_Literal:
+			if lv != nil {
+				next_atom = intern_str(c, string(lv.value))
+			}
+		case ^ast.Numeric_Literal:
+			if lv != nil {
+				next_atom = intern_str(c, lv.raw)
+			}
+		}
+		if next_atom == str.ATOM_NONE {
+			return false
+		}
+		if next_atom == target_prop {
+			return true
+		}
+		for i in 0 ..< v_len^ {
+			if visited[i] == next_atom {
+				return false
+			}
+		}
+		if v_len^ >= len(visited) {
+			return false
+		}
+		visited[v_len^] = next_atom
+		v_len^ += 1
+		next_ann := _extract_owner_member_ann(c, file_id, f, owner_body_id, next_atom)
+		return _ast_type_reaches_prop_cycle(c, file_id, f, owner_body_id, owner_name, allow_this, next_ann, target_prop, visited, v_len, depth + 1)
+	}
+	return false
+}
+
+// Detect direct & indirect circular property indexed access (`type T1 = { x: T1["x"] }`,
+// `type T2<K extends "x"|"y"> = { x: T2<K>[K]; y: number }`, `interface T4<T extends T4<T>> { x: T4<T>["x"] }`,
+// `class C1 { x: C1["x"] }`, `class C2 { x: this["y"]; y: this["z"]; z: this["x"] }`),
+// strictly guarded so normal recursive interfaces/aliases (`interface Node { next?: Node }`,
+// `type Json = string | Json[]`, `interface T3<T extends T3<T>> { x: T["x"] }`) never false-positive.
+@(private = "file")
+_check_circular_indexed_access :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	n: ^ast.Ts_Indexed_Access_Type,
+	obj_t, idx_t: ct.Type_Id,
+) {
+	if c == nil || c.diags == nil || n == nil || obj_t == ct.TYPE_NONE || idx_t == ct.TYPE_NONE {
+		return
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(n.id) >= len(f.parents) {
+		return
+	}
+
+	// Walk directly enclosing structural combinators up to a property declaration.
+	// Stop immediately on functions, arrays, tuples, type references, or nested object literals.
+	cur_id := f.parents[n.id]
+	prop_atom := str.ATOM_NONE
+	owner_body_id := syntax.NODE_ID_NONE
+	prop_span := n.span
+	for _ in 0 ..< 16 {
+		if cur_id == syntax.NODE_ID_NONE || int(cur_id) >= len(f.nodes) {
+			return
+		}
+		#partial switch pn in f.nodes[cur_id] {
+		case ^ast.Ts_Parenthesized_Type, ^ast.Ts_Union_Type, ^ast.Ts_Intersection_Type, ^ast.Ts_Indexed_Access_Type:
+			cur_id = f.parents[cur_id]
+			continue
+		case ^ast.Ts_Property_Signature:
+			if pn == nil {
+				return
+			}
+			ka, kok := _property_key_atom(c, file_id, ast.ts_property_signature_key(pn), pn.computed)
+			if !kok {
+				return
+			}
+			prop_atom = ka
+			prop_span = pn.span
+			owner_body_id = f.parents[cur_id]
+		case ^ast.Property_Definition:
+			if pn == nil || (.Static in pn.flags) {
+				return
+			}
+			ka, kok := _property_key_atom(c, file_id, pn.key, .Computed in pn.flags)
+			if !kok {
+				return
+			}
+			prop_atom = ka
+			prop_span = pn.span
+			owner_body_id = f.parents[cur_id]
+		case:
+			return
+		}
+		break
+	}
+	if prop_atom == str.ATOM_NONE || owner_body_id == syntax.NODE_ID_NONE || int(owner_body_id) >= len(f.nodes) {
+		return
+	}
+
+	// Identify the enclosing owner symbol/name and whether `this` refers to it.
+	owner_sym := binder.SYMBOL_ID_NONE
+	owner_name := ""
+	allow_this := false
+	#partial switch ob in f.nodes[owner_body_id] {
+	case ^ast.Ts_Type_Literal:
+		if ob == nil {
+			return
+		}
+		p_id := f.parents[owner_body_id]
+		for _ in 0 ..< 4 {
+			if p_id == syntax.NODE_ID_NONE || int(p_id) >= len(f.nodes) {
+				break
+			}
+			if par, is_p := f.nodes[p_id].(^ast.Ts_Parenthesized_Type); is_p && par != nil {
+				p_id = f.parents[p_id]
+				continue
+			}
+			if ta, is_ta := f.nodes[p_id].(^ast.Ts_Type_Alias_Declaration); is_ta && ta != nil && ta.name != nil {
+				owner_sym = _node_symbol(c, file_id, ta.id)
+				owner_name = ta.name.name
+			}
+			break
+		}
+	case ^ast.Ts_Interface_Body:
+		p_id := f.parents[owner_body_id]
+		if p_id != syntax.NODE_ID_NONE && int(p_id) < len(f.nodes) {
+			if iface, ok := f.nodes[p_id].(^ast.Ts_Interface_Declaration); ok && iface != nil && iface.name != nil {
+				owner_sym = _node_symbol(c, file_id, iface.id)
+				owner_name = iface.name.name
+				allow_this = true
+			}
+		}
+	case ^ast.Class_Body:
+		p_id := f.parents[owner_body_id]
+		if p_id != syntax.NODE_ID_NONE && int(p_id) < len(f.nodes) {
+			if cls, ok := f.nodes[p_id].(^ast.Class_Node); ok && cls != nil {
+				owner_sym = _node_symbol(c, file_id, cls.id)
+				if cls.name != nil {
+					owner_name = cls.name.name
+				}
+				allow_this = true
+			}
+		}
+	case:
+		return
+	}
+
+	// Confirm `obj_t` (or the AST object reference) targets this exact enclosing owner (NOT an arbitrary type param `T`).
+	same_owner := false
+	if ct.store_kind(&c.store, obj_t) == .Type_Parameter {
+		if tpd := ct.store_type_param(&c.store, obj_t); tpd != nil && tpd.is_this_type && allow_this && c.cur_this_type == obj_t {
+			same_owner = true
+		}
+	} else {
+		o_target := obj_t
+		if oh := ct.store_header(&c.store, obj_t); oh != nil && oh.kind == .Object && (.Reference in oh.object_flags) {
+			if oobj := ct.store_object(&c.store, obj_t); oobj != nil && oobj.target != ct.TYPE_NONE {
+				o_target = oobj.target
+			}
+		}
+		if oh := ct.store_header(&c.store, o_target); oh != nil && oh.kind == .Object {
+			if owner_sym != binder.SYMBOL_ID_NONE && oh.symbol == owner_sym {
+				same_owner = true
+			} else if oobj := ct.store_object(&c.store, o_target); oobj != nil && oobj.decl.file == file_id && oobj.decl.node == owner_body_id {
+				same_owner = true
+			}
+		}
+		if !same_owner && owner_name != "" && _ast_indexed_access_targets_same_owner(n, owner_name, false) {
+			// Handles recursive generic type alias shells (`type T2<K> = { x: T2<K>[K] }`).
+			same_owner = true
+		}
+	}
+	if !same_owner {
+		return
+	}
+
+	// 1. Direct self-cycle: `idx_t` (or its constraint/union members) contains `prop_atom` (e.g. `T1["x"]`, `T2<K>[K]`).
+	if _ts_type_contains_prop_idx_name(c, idx_t, prop_atom) {
+		if !_has_diag_at_span(c, file_id, prop_span) {
+			emit_diag(c, file_id, prop_span, diag.DIAG_T_CIRCULAR_TYPE, "circular_indexed_access", "", atom_str(c, prop_atom))
+		}
+		return
+	}
+
+	// 2. Indirect member cycle within the same owner (`x: this["y"]; y: this["z"]; z: this["x"]`).
+	visited: [16]str.Atom = ---
+	v_len := 0
+	if _ast_type_reaches_prop_cycle(c, file_id, f, owner_body_id, owner_name, allow_this, n, prop_atom, &visited, &v_len, 0) {
+		if !_has_diag_at_span(c, file_id, prop_span) {
+			emit_diag(c, file_id, prop_span, diag.DIAG_T_CIRCULAR_TYPE, "circular_indexed_access", "", atom_str(c, prop_atom))
+		}
+	}
+}
+
 // Synthesize the structural type of an unannotated destructuring parameter pattern
 // (`Array_Pattern` -> tuple `[any, ...]`, `Object_Pattern` -> `{ prop: ... }`, merging optional
 // default initializers with any parameter-level `init_type`). Matches `tsgo` `getTypeFromBindingPattern`.
@@ -7786,11 +8316,26 @@ get_type_from_binding_pattern :: proc(
 		if p == nil {
 			return ct.TYPE_ANY
 		}
-		if init_type != ct.TYPE_NONE {
-			return init_type
+		init_is_tup := init_type != ct.TYPE_NONE && ct.store_kind(&c.store, init_type) == .Tuple
+		init_is_arr := false
+		init_arr_el := ct.TYPE_NONE
+		if init_type != ct.TYPE_NONE && !init_is_tup {
+			if arr_el, _, is_arr := get_array_element_type(c, init_type); is_arr {
+				init_is_arr = true
+				if arr_el != ct.TYPE_NONE && arr_el != ct.TYPE_NEVER {
+					init_arr_el = arr_el
+				}
+			} else {
+				// Non-array/non-tuple iterable initializer (e.g. `function fun([a, b] = new FooIterator)`):
+				// preserve `init_type` directly instead of narrowing it to `[any, any]`!
+				return init_type
+			}
 		}
 		total := len(p.elements) + (1 if p.rest != nil else 0)
 		if total == 0 {
+			if init_type != ct.TYPE_NONE && (!init_is_arr || init_arr_el != ct.TYPE_NONE) {
+				return init_type
+			}
 			empty, _ := ct.make_tuple_type(&c.store, nil, nil, nil, false)
 			return empty
 		}
@@ -7817,23 +8362,35 @@ get_type_from_binding_pattern :: proc(
 			last_req = i
 		}
 		for el, i in p.elements {
-			et := ct.TYPE_ANY
+			init_el_t := init_arr_el
+			if init_is_tup {
+				if tup := ct.store_tuple(&c.store, init_type); tup != nil {
+					if tup_el, _, ok := _tuple_elem_type_at_index(c, tup, i); ok && tup_el != ct.TYPE_NONE && tup_el != ct.TYPE_NEVER {
+						init_el_t = tup_el
+					}
+				}
+			}
+			et := init_el_t if init_el_t != ct.TYPE_NONE else ct.TYPE_ANY
 			ef := ct.Tuple_Elem_Flags{.Required}
 			if bp, ok := el.(ast.Binding_Pattern); ok && bp != nil {
 				if ap, is_ap := bp.(^ast.Assignment_Pattern); is_ap && ap != nil {
-					et = get_type_from_binding_pattern(c, file_id, bp, ct.TYPE_NONE, depth + 1)
+					def_t := widen_fresh_type(c, check_expr(c, file_id, ap.right)) if ap.right != nil else ct.TYPE_NONE
+					et = get_type_from_binding_pattern(c, file_id, ap.left, def_t, depth + 1)
+					if init_el_t != ct.TYPE_NONE && init_el_t != et {
+						et, _ = ct.make_union2(&c.store, et, init_el_t)
+					}
 					if i > last_req && p.rest == nil {
 						ef = {.Optional}
 					}
 				} else {
-					et = get_type_from_binding_pattern(c, file_id, bp, ct.TYPE_NONE, depth + 1)
+					et = get_type_from_binding_pattern(c, file_id, bp, init_el_t, depth + 1)
 				}
 			}
 			elems[i] = et
 			flags[i] = ef
 		}
 		if p.rest != nil {
-			rest_t := ct.TYPE_ANY
+			rest_t := init_arr_el if init_arr_el != ct.TYPE_NONE else ct.TYPE_ANY
 			if p.rest.argument != nil {
 				#partial switch _ in p.rest.argument {
 				case ^ast.Array_Pattern, ^ast.Object_Pattern:

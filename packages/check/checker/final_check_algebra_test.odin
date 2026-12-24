@@ -497,3 +497,360 @@ test_fc3_official_ts_conformance_parity :: proc(t: ^testing.T) {
 		_fc3_expect_ok(t, &res, "import_type_unique_symbol_key")
 	}
 }
+
+// =============================================================================
+// 7. R2-A: Perf Hardening & Structural Parity (A1-A7 + Depth Separation)
+// =============================================================================
+
+@(test)
+test_r2a_depth_separation_and_no_global_clamp :: proc(t: ^testing.T) {
+	// Isolated generative depth hit in one declaration must NOT clamp unrelated subsequent types
+	// in the same file to depth 4, while P0-3 2^100 branching still fast-unwinds in < 1s.
+	{
+		start := time.now()
+		res := _fc3_check(`
+			type BranchCond<T> = T extends [string] ? never : [BranchCond<[T]>, BranchCond<[T]>][0];
+			export type Boom = BranchCond<number>;
+
+			type Wrap1<T> = { v1: T };
+			type Wrap2<T> = { v2: Wrap1<T> };
+			type Wrap3<T> = { v3: Wrap2<T> };
+			type Wrap4<T> = { v4: Wrap3<T> };
+			type Wrap5<T> = { v5: Wrap4<T> };
+			type Wrap6<T> = { v6: Wrap5<T> };
+			export const deepOk: Wrap6<number> = { v6: { v5: { v4: { v3: { v2: { v1: 42 } } } } } };
+			export const deepBad: Wrap6<number> = { v6: { v5: { v4: { v3: { v2: { v1: "wrong" } } } } } };
+		`)
+		defer check_memory_result_destroy(&res)
+		elapsed_ms := time.duration_milliseconds(time.since(start))
+		_fc3_expect_code(t, &res, diag.DIAG_T_TYPE_COMPLEXITY_LIMIT, "r2a_branch_bomb_limit")
+		_fc3_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE, "r2a_unrelated_subsequent_type_not_clamped")
+		testing.expect(t, elapsed_ms < 1000.0, "2^100 branching bomb must fast-unwind in < 1s")
+	}
+}
+
+@(test)
+test_r2a_a1_distributive_any_infer_and_a4_small_union_tp :: proc(t: ^testing.T) {
+	// A1: Distributive `any extends ... infer U` binds `U -> any` (eliminates Kysely FPs)
+	// and recursive `any` conditionals terminate cleanly without emitting T3156.
+	{
+		res := _fc3_check(`
+			type SelectType<T> = T extends { readonly __select__: infer S } ? S : T;
+			declare const a: SelectType<any>;
+			export const ok1: number = a;
+			export const ok2: string = a;
+
+			type RecInf<T> = T extends { inner: infer U } ? RecInf<U> : T;
+			declare const r: RecInf<any>;
+			export const ok3: boolean = r;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r2a_a1_distributive_any_infer")
+	}
+
+	// A4: Distributive conditional over small unions containing a bare Type_Parameter
+	// (e.g. `Unwrap<T | typeof ABORTED>` -> `Unwrap<T> | typeof ABORTED`).
+	{
+		res := _fc3_check(`
+			declare const ABORTED: unique symbol;
+			type Unwrap<T> = T extends { value: infer V } ? V : T;
+			export function testSmallUnion<T>(x: Unwrap<T | typeof ABORTED>): Unwrap<T> | undefined {
+				if (x !== ABORTED) {
+					return x;
+				}
+				return undefined;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r2a_a4_small_union_bare_tp")
+	}
+}
+
+@(test)
+test_r2a_a2_array_pattern_with_init_type :: proc(t: ^testing.T) {
+	// A2: `[x = 0, y = 0] = []` synthesizes `[number?, number?]` instead of `never[]`.
+	{
+		cfg := _fc3_strict_cfg()
+		cfg.options.strict = false
+		cfg.options.no_implicit_any = false
+		cfg.options.strict_null_checks = false
+		files := [1]program.Memory_File{
+			{
+				path = "/index.ts",
+				content = `
+					function g3([x, y] = [0, 0]) { void x; void y; }
+					g3();
+					g3([1, 1]);
+
+					function g4([x, y = 0] = [0]) { void x; void y; }
+					g4();
+					g4([1]);
+					g4([1, 1]);
+
+					function g5([x = 0, y = 0] = []) { void x; void y; }
+					g5();
+					g5([]);
+					g5([1, 1]);
+				`,
+			},
+		}
+		roots := [1]string{"/index.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r2a_a2_array_pattern_defaults")
+	}
+
+	// Non-array custom iterable initializer preserves custom class type (`iterableArrayPattern11/12.ts`).
+	{
+		cfg := _fc3_strict_cfg()
+		cfg.options.strict = false
+		cfg.options.no_implicit_any = false
+		cfg.options.strict_null_checks = false
+		files := [1]program.Memory_File{
+			{
+				path = "/index.ts",
+				content = `
+					class FooIterator {
+						next() { return { value: 1, done: false }; }
+						[Symbol.iterator]() { return this; }
+					}
+					function fun([a, b] = new FooIterator()) { void a; void b; }
+					fun(new FooIterator());
+					function funRest([a, ...b] = new FooIterator()) { void a; void b; }
+					funRest(new FooIterator());
+				`,
+			},
+		}
+		roots := [1]string{"/index.ts"}
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r2a_a2_array_pattern_custom_iterable")
+	}
+
+	// Negative check: wrong element type is still rejected!
+	{
+		res := _fc3_check(`
+			function g5([x = 0, y = 0] = []) { void x; void y; }
+			g5(["bad", "bad"]);
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE, "r2a_a2_array_pattern_rejects_wrong_type")
+	}
+}
+
+@(test)
+test_r2a_a3_conditional_narrowing_and_homomorphic_optionality :: proc(t: ^testing.T) {
+	// A3a: Generic `Flatten<Partial<EmptyToNever<Omit<Def, K> & ...>>>` preserves `.Optional`
+	// modifiers from `Partial<...>` (Zod Params / Normalize).
+	{
+		res := _fc3_check(`
+			type MyPick<T, K extends keyof T> = { [P in K]: T[P] };
+			type MyExclude<T, U> = T extends U ? never : T;
+			type MyOmit<T, K extends keyof any> = MyPick<T, MyExclude<keyof T, K>>;
+			type MyPartial<T> = { [P in keyof T]?: T[P] };
+			type Identity<T> = T;
+			type Flatten<T> = Identity<{ [k in keyof T]: T[k] }>;
+			type EmptyToNever<T> = keyof T extends never ? never : T;
+			type StrictOmit<T, K extends keyof T> = MyPick<T, MyExclude<keyof T, K>>;
+
+			interface Def {
+				type: "string";
+				abort?: boolean;
+				local: boolean;
+				offset: boolean;
+				precision: number | null;
+			}
+
+			type Params<T extends { def: any }, OmitKeys extends keyof T["def"] = never> = Flatten<
+				MyPartial<EmptyToNever<MyOmit<T["def"], OmitKeys> & { error?: string; message?: string }>>
+			>;
+			type P = Params<{ def: Def }, "type">;
+			export const ok: P = { offset: true };
+
+			// T extends Record<any, any> narrows T so StrictOmit<T, "error"> sees keyof T.
+			type Norm<T> = T extends { [k: string]: any }
+				? Flatten<{ [k in keyof StrictOmit<T, "error">]: T[k] }>
+				: never;
+			export const okNorm: Norm<P> = { offset: true };
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r2a_a3_zod_params_and_normalize")
+	}
+
+	// A3b: Hono `MergeSchemaPath` `[OrigSchema[P]] extends [Record<string, Endpoint>]` + template index signature.
+	{
+		res := _fc3_check(`
+			type Endpoint = { input: any; output: any; status: number };
+			type Schema = { [Path: string]: { [Method: ` + "`$${Lowercase<string>}`" + `]: Endpoint } };
+			type MergePath<A extends string, B extends string> = ` + "`${A}${B}`" + `;
+			type MergeEndpoint<T extends Endpoint, SubPath extends string> = T extends unknown
+				? { input: T["input"]; output: T["output"]; status: T["status"] }
+				: never;
+			type MergeSchemaPath<OrigSchema extends Schema, SubPath extends string> = {
+				[P in keyof OrigSchema as MergePath<SubPath, P & string>]: [OrigSchema[P]] extends [{ [k: string]: Endpoint }]
+					? { [M in keyof OrigSchema[P]]: MergeEndpoint<OrigSchema[P][M], SubPath> }
+					: never;
+			};
+			interface Hono<S extends Schema> { s: S }
+			export function route<SubSchema extends Schema, SubPath extends string, S extends Schema>(
+				x: Hono<MergeSchemaPath<SubSchema, SubPath> | S>
+			) {
+				return x;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r2a_a3_hono_merge_schema_path")
+	}
+
+	// A3c: Concrete `check_type` extending instantiable `keyof ObjectType` (`MatchingKeyOf` pattern).
+	{
+		res := _fc3_check(`
+			type KeyToString<Key> = Key extends string | number ? ` + "`${Key}`" + ` : never;
+			type MatchingKey<ObjectType extends object, Key extends string | number | symbol> =
+				Key extends keyof ObjectType
+					? Key
+					: KeyToString<Key> extends keyof ObjectType
+						? KeyToString<Key>
+						: Key extends ` + "`${infer NumberKey extends number}`" + `
+							? NumberKey extends keyof ObjectType
+								? NumberKey
+								: never
+							: never;
+			type UseKey<O extends object, K extends keyof O> = O[K];
+			export type Checked<O extends object, K extends string | number> = UseKey<O, MatchingKey<O, K>>;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r2a_a3_matching_key_constraint")
+	}
+}
+
+@(test)
+test_r2a_a5_cyclic_conditional_base_constraint :: proc(t: ^testing.T) {
+	// A5: Self-recursive distributive conditional (`ValidPath` / `LazyPath`) must yield an iterable
+	// tuple/array base constraint instead of collapsing to `never` or `unknown`.
+	{
+		res := _fc3_check(`
+			type Path = readonly (string | number)[];
+			type RequiredPath = readonly [string | number, ...Path];
+			type LazyPath<TValue, TPathToCheck extends Path, TValidPath extends Path = readonly []> =
+				TPathToCheck extends readonly []
+					? TValidPath
+					: TPathToCheck extends readonly [infer H extends string | number, ...infer R extends Path]
+						? LazyPath<TValue, R, readonly [...TValidPath, H]>
+						: TValidPath;
+			type ValidPath<TValue, TPath extends RequiredPath> =
+				TPath extends LazyPath<TValue, TPath> ? TPath : LazyPath<TValue, TPath>;
+
+			export function forward<TInput, TPath extends RequiredPath>(path: ValidPath<TInput, TPath>): (string | number)[] {
+				const out: (string | number)[] = [];
+				for (const key of path) {
+					out.push(key);
+				}
+				return out;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r2a_a5_valid_path_iterable")
+	}
+}
+
+@(test)
+test_r2a_a6_literal_empty_obj_and_disjoint_object_intersection :: proc(t: ^testing.T) {
+	// A6a: Non-null/undefined `.Literal` (including `.Enum_Literal`) `& {}` simplifies to `.Literal`,
+	// while `string & {}` remains preserved.
+	{
+		res := _fc3_check(`
+			enum E { A, B }
+			type NonNull<T> = T & {};
+			type EA = NonNull<E.A>;
+			export const a: EA = E.A;
+			export const b: E.A = a;
+
+			type Lit = NonNull<"hello">;
+			export const s: "hello" = "hello" as Lit;
+
+			type Loose = "a" | "b" | (string & {});
+			export const l: Loose = "anything";
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r2a_a6_literal_and_empty_obj")
+	}
+
+	// A6b: Concrete non-generic object intersection with disjoint required property reduces to `never`.
+	{
+		res := _fc3_check(`
+			interface I { global: string; }
+			interface FakeRegExp { readonly global: boolean; source: string; }
+			type Impossible = I & FakeRegExp;
+			declare const x: Impossible;
+			export const g = x.global;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST, "r2a_a6_disjoint_obj_intersection_never")
+	}
+}
+
+@(test)
+test_r2a_a7_circular_indexed_access_diagnostics :: proc(t: ^testing.T) {
+	// Direct alias property cycle: `type T1 = { x: T1["x"] }`
+	{
+		res := _fc3_check(`type T1 = { x: T1["x"] };`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_code(t, &res, diag.DIAG_T_CIRCULAR_TYPE, "r2a_a7_t1_direct")
+	}
+
+	// Generic alias property cycle: `type T2<K extends "x" | "y"> = { x: T2<K>[K]; y: number }`
+	{
+		res := _fc3_check(`type T2<K extends "x" | "y"> = { x: T2<K>[K]; y: number };`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_code(t, &res, diag.DIAG_T_CIRCULAR_TYPE, "r2a_a7_t2_generic_union")
+	}
+
+	// Direct class property cycle: `class C1 { x!: C1["x"] }`
+	{
+		res := _fc3_check(`class C1 { x!: C1["x"]; }`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_code(t, &res, diag.DIAG_T_CIRCULAR_TYPE, "r2a_a7_c1_class")
+	}
+
+	// Indirect 3-hop `this[...]` cycle: `class C2 { x!: this["y"]; y!: this["z"]; z!: this["x"] }`
+	{
+		res := _fc3_check(`
+			class C2 {
+				x!: this["y"];
+				y!: this["z"];
+				z!: this["x"];
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_code(t, &res, diag.DIAG_T_CIRCULAR_TYPE, "r2a_a7_c2_indirect_this_cycle")
+	}
+
+	// Circular type parameter constraint through indexed access: `function foo<T extends Foo | T["hello"]>()`
+	{
+		res := _fc3_check(`
+			interface Foo { hello: boolean; }
+			function foo<T extends Foo | T["hello"]>() { void 0; }
+			void foo;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_code(t, &res, diag.DIAG_T_CIRCULAR_TYPE, "r2a_a7_tp_constraint_indexed_access")
+	}
+
+	// Non-circular & valid recursive types MUST NOT false-positive!
+	{
+		res := _fc3_check(`
+			interface Node { value: number; next?: Node; }
+			type Json = string | number | boolean | null | Json[] | { [k: string]: Json };
+			interface T3<T extends T3<T>> { x: T["x"]; }
+			class NonCyclic {
+				a: number = 1;
+				b: this["a"] = 2;
+				fn: () => this["fn"] = () => this.fn;
+			}
+			export type OkAll = Node | Json | NonCyclic;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "r2a_a7_valid_recursive_no_fp")
+	}
+}
