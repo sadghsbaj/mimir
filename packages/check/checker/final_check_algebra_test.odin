@@ -41,6 +41,17 @@ _fc3_error_count :: proc(res: ^Check_Memory_Result) -> int {
 }
 
 @(private = "file")
+_fc3_count_code :: proc(res: ^Check_Memory_Result, code: diag.Diag_Code) -> int {
+	n := 0
+	for d in res.diags.items {
+		if d.code == code {
+			n += 1
+		}
+	}
+	return n
+}
+
+@(private = "file")
 _fc3_has_code :: proc(res: ^Check_Memory_Result, code: diag.Diag_Code) -> bool {
 	for d in res.diags.items {
 		if d.code == code {
@@ -1119,4 +1130,163 @@ test_rt1_large_mapped_key_union_linear_time :: proc(t: ^testing.T) {
 	elapsed_ms := time.duration_milliseconds(time.since(start))
 	_fc3_expect_ok(t, &res, "rt1_large_mapped_key_union")
 	testing.expectf(t, elapsed_ms < 2000.0, "large mapped key union took %.2f ms (expected < 2000 ms)", elapsed_ms)
+}
+
+@(test)
+test_unused_binding_rename_ts2842_body_vs_bodyless_signatures :: proc(t: ^testing.T) {
+	// Positive: functions, arrows, function expressions, class methods, constructors,
+	// static methods, nested/array/rest/default destructuring with implementation bodies
+	// MUST NEVER emit TS2842 (`unused_binding_rename`), even when called!
+	{
+		res := _fc3_check(`
+			interface Pair { velocity: number }
+			interface Deep { a: { b: number } }
+			interface OptPair { velocity?: number }
+
+			function read({ velocity: v }: Pair): number {
+				return v;
+			}
+			export function run(ball: Pair): number {
+				return read(ball);
+			}
+
+			function deep({ a: { b: c } }: Deep): number {
+				return c;
+			}
+			const arrow = ({ velocity: v }: Pair): number => v;
+			const fnExpr = function ({ velocity: v }: Pair): number {
+				return v;
+			};
+			function withDef({ velocity: v = 1 }: OptPair): number {
+				return v;
+			}
+			function arrObj([{ velocity: v }]: Pair[]): number {
+				return v;
+			}
+			function restObj(...[{ velocity: v }]: Pair[]): number {
+				return v;
+			}
+
+			class Cls {
+				val: number;
+				constructor({ velocity: v }: Pair) {
+					this.val = v;
+				}
+				m({ velocity: v }: Pair): number {
+					return v + this.val;
+				}
+				static sm({ velocity: v }: Pair): number {
+					return v;
+				}
+				fieldFn = ({ velocity: v }: Pair): number => v;
+			}
+
+			function ov(p: Pair): number;
+			function ov({ velocity: v }: Pair): number {
+				return v;
+			}
+
+			// Body-less signatures where the renamed binding IS referenced via typeof, or shorthand:
+			type FRef = ({ velocity: v }: Pair) => typeof v;
+			type FShorthand = ({ velocity }: Pair) => number;
+			declare function dfRef({ velocity: v }: Pair, other: typeof v): number;
+
+			declare const p: Pair;
+			declare const d: Deep;
+			const inst = new Cls(p);
+			const total: number =
+				run(p) +
+				deep(d) +
+				arrow(p) +
+				fnExpr(p) +
+				withDef({}) +
+				arrObj([p]) +
+				restObj(p) +
+				inst.m(p) +
+				Cls.sm(p) +
+				inst.fieldFn(p) +
+				ov(p) +
+				dfRef(p, 1);
+			void total;
+			type _Keep = FRef | FShorthand;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc3_expect_ok(t, &res, "ts2842_impl_bodies_and_referenced_renames")
+	}
+
+	// Negative 1: Ts_Function_Type & Ts_Constructor_Type.
+	{
+		res := _fc3_check(`
+			interface Pair { velocity: number }
+			type F = ({ velocity: v }: Pair) => number;
+			type C = new ({ velocity: v }: Pair) => Pair;
+			type _Keep = F | C;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _fc3_count_code(&res, diag.DIAG_T_UNUSED_BINDING), 2)
+	}
+
+	// Negative 2: Interface call / construct / method signatures.
+	{
+		res := _fc3_check(`
+			interface Pair { velocity: number }
+			interface I {
+				({ velocity: v }: Pair): number;
+				new ({ velocity: v }: Pair): Pair;
+				m({ velocity: v }: Pair): number;
+			}
+			type _Keep = I;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _fc3_count_code(&res, diag.DIAG_T_UNUSED_BINDING), 3)
+	}
+
+	// Negative 3: declare function (uncalled and called) and overload signature (only overload errors, NOT impl!).
+	{
+		res := _fc3_check(`
+			interface Pair { velocity: number }
+			declare function dfUncalled({ velocity: v }: Pair): number;
+			declare function dfCalled({ velocity: v }: Pair): number;
+			function ov({ velocity: v }: Pair): number;
+			function ov({ velocity: v }: Pair): number {
+				return v;
+			}
+			declare const p: Pair;
+			const x = dfCalled(p) + ov(p);
+			void x;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _fc3_count_code(&res, diag.DIAG_T_UNUSED_BINDING), 3)
+	}
+
+	// Negative 4: abstract method & declare class constructor/method.
+	{
+		res := _fc3_check(`
+			interface Pair { velocity: number }
+			abstract class Abs {
+				abstract am({ velocity: v }: Pair): number;
+			}
+			declare class DCls {
+				constructor({ velocity: v }: Pair);
+				dm({ velocity: v }: Pair): number;
+			}
+			type _Keep = Abs | DCls;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _fc3_count_code(&res, diag.DIAG_T_UNUSED_BINDING), 3)
+	}
+
+	// Negative 5: nested destructuring, rest destructuring, and default value in body-less function types.
+	{
+		res := _fc3_check(`
+			interface Pair { velocity: number }
+			interface Deep { a: { b: number } }
+			type FNested = ({ a: { b: c } }: Deep) => number;
+			type FRest = (...[{ velocity: v }]: Pair[]) => number;
+			type FDef = ({ velocity: v = 1 }: Pair) => number;
+			type _Keep = FNested | FRest | FDef;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _fc3_count_code(&res, diag.DIAG_T_UNUSED_BINDING), 3)
+	}
 }

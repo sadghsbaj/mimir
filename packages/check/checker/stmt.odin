@@ -1136,6 +1136,8 @@ _check_function_declaration :: proc(
 			_check_formal_params_order(c, file_id, fn.params)
 			if fn.body != nil {
 				_check_param_initializer_refs(c, file_id, fn.params, fn.body)
+			} else {
+				_check_bodyless_sig_binding_pattern_renames(c, file_id, fn.params, fn.return_type)
 			}
 		}
 		for &p in fn.params.items {

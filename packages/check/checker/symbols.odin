@@ -654,6 +654,7 @@ _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 			fn.return_type,
 			false,
 			false,
+			fn.body == nil,
 		)
 		if c.diags != nil && !_should_suppress_diags_for_file(c, ref.file) && !_is_js_file_id(c, ref.file) {
 			_check_fn_explicit_return_rules(c, ref.file, fn, sig_id)
@@ -906,6 +907,7 @@ _build_function_node_signature :: proc(
 		fn.return_type,
 		is_method,
 		false,
+		fn.body == nil,
 	)
 	_finish_function_node_signature_inference(c, file_id, fn, sig_id)
 	return sig_id
@@ -1584,6 +1586,7 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 					d.return_type,
 					false,
 					false,
+					true,
 				)
 				single_sig := [1]ct.Sig_Id{sig_id}
 				_ = ct.object_freeze_members(&c.store, type_id, nil, single_sig[:], nil, nil, nil)
@@ -1603,6 +1606,7 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 					d.return_type,
 					false,
 					d.is_abstract,
+					true,
 				)
 				single_sig := [1]ct.Sig_Id{sig_id}
 				_ = ct.object_freeze_members(&c.store, type_id, nil, nil, single_sig[:], nil, nil)
@@ -2992,6 +2996,7 @@ _populate_class_instance_members :: proc(
 					el.value.return_type,
 					true,
 					false,
+					true,
 				)
 				if ct.store_object(&c.store, existing_type_id) != nil {
 					_ = ct.object_add_call_sig(&c.store, existing_type_id, sig_id)
@@ -3009,6 +3014,7 @@ _populate_class_instance_members :: proc(
 				el.value.return_type,
 				true,
 				false,
+				el.value.body == nil,
 			)
 			if c.diags != nil && !is_js {
 				_check_fn_explicit_return_rules(c, file_id, el.value, sig_id)
@@ -3247,6 +3253,7 @@ _populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol,
 				nil,
 				false,
 				is_abstract,
+				el.value.body == nil,
 			)
 			if sig := ct.store_signature(&c.store, sig_id); sig != nil {
 				sig.return_type = inst_type
@@ -3779,6 +3786,7 @@ _populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol,
 						el.value.return_type,
 						true,
 						false,
+						true,
 					)
 					if len(cls_tparams) > 0 && _sig_refs_any_type_param(c, sig_id, cls_tparams, 0) {
 						emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
@@ -3799,6 +3807,7 @@ _populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol,
 					el.value.return_type,
 					true,
 					false,
+					el.value.body == nil,
 				)
 				if el.value.body != nil && (el.value.return_type == nil || _is_js_file_id(c, cls_file)) {
 					if def_methods.allocator.procedure == nil {

@@ -702,6 +702,7 @@ _populate_ts_signatures :: proc(
 					if pt := get_type_from_type_annotation(c, file_id, s.params.items[0].type_annotation); pt != ct.TYPE_NONE {
 						write_t = pt
 					}
+					_check_bodyless_sig_binding_pattern_renames(c, file_id, s.params, nil)
 				}
 				if existing, ok := member_builder_find_prop(c, mb_mark, key_atom); ok {
 					existing.write_type_id = write_t
@@ -742,6 +743,7 @@ _populate_ts_signatures :: proc(
 				s.return_type,
 				true,
 				false,
+				true,
 			)
 			// Support overloaded method signatures on interfaces/type literals!
 			if existing, ok := member_builder_find_prop(c, mb_mark, key_atom); ok && (.Method in existing.flags) {
@@ -783,6 +785,7 @@ _populate_ts_signatures :: proc(
 				s.return_type,
 				false,
 				false,
+				true,
 			)
 			member_builder_add_call_sig(c, mb_mark, sig_id)
 
@@ -800,6 +803,7 @@ _populate_ts_signatures :: proc(
 				s.return_type,
 				false,
 				false,
+				true,
 			)
 			member_builder_add_construct_sig(c, mb_mark, sig_id)
 
@@ -869,6 +873,7 @@ _type_from_function_type :: proc(
 		n.return_type,
 		false,
 		false,
+		true,
 	)
 	obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 	if err != nil {
@@ -917,6 +922,7 @@ _type_from_constructor_type :: proc(
 		n.return_type,
 		false,
 		n.is_abstract,
+		true,
 	)
 	obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 	if err != nil {
@@ -940,6 +946,7 @@ _build_signature_from_parts :: proc(
 	return_type_ann: ast.Ts_Type,
 	is_method: bool,
 	is_abstract: bool,
+	is_bodyless_sig: bool = false,
 ) -> ct.Sig_Id {
 	tp_stack: [8]ct.Type_Id = ---
 	tparams, tp_heap := _resolve_type_param_list_buf(c, file_id, type_params_decl, tp_stack[:])
@@ -997,8 +1004,6 @@ _build_signature_from_parts :: proc(
 			pname := str.ATOM_NONE
 			if bi, ok := p.pattern.(^ast.Binding_Ident); ok && bi != nil {
 				pname = intern_str(c, bi.name)
-			} else if c.diags != nil && p.pattern != nil {
-				_check_type_sig_binding_pattern_renames(c, file_id, p.pattern)
 			}
 			if params_len < len(params_slice) {
 				params_slice[params_len] = ct.Param_Info{
@@ -1023,9 +1028,6 @@ _build_signature_from_parts :: proc(
 			if rt == ct.TYPE_NONE {
 				rt = make_array_type(c, ct.TYPE_ANY, false)
 			}
-			if c.diags != nil && formal_params.rest.rest != nil && formal_params.rest.rest.argument != nil {
-				_check_type_sig_binding_pattern_renames(c, file_id, formal_params.rest.rest.argument)
-			}
 			rname := str.ATOM_NONE
 			if formal_params.rest.rest != nil {
 				if bi, ok := formal_params.rest.rest.argument.(^ast.Binding_Ident); ok && bi != nil {
@@ -1043,6 +1045,10 @@ _build_signature_from_parts :: proc(
 				params_len += 1
 			}
 		}
+	}
+
+	if is_bodyless_sig {
+		_check_bodyless_sig_binding_pattern_renames(c, file_id, formal_params, return_type_ann)
 	}
 
 	params_view := params_slice[:params_len]
@@ -8766,14 +8772,142 @@ get_type_from_binding_pattern :: proc(
 	return ct.TYPE_ANY
 }
 
-// Emit TS2842 (`unused_binding_rename`) for `{ a: b }` inside type-level signatures
+_Sig_Binding_Ref_Walk_State :: struct {
+	name:  string,
+	found: bool,
+}
+
+@(private = "file")
+_sig_binding_ref_enter_node :: proc(ctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+	st := (^_Sig_Binding_Ref_Walk_State)(ctx.user_data)
+	if st.found {
+		return .Stop
+	}
+	#partial switch n in node {
+	case ^ast.Ts_Type_Query:
+		if n != nil {
+			#partial switch q in n.expr_name {
+			case ^ast.Ident_Ref:
+				if q != nil && q.name == st.name {
+					st.found = true
+					return .Stop
+				}
+			case ^ast.Ts_Qualified_Name:
+				cur := q
+				for cur != nil {
+					#partial switch l in cur.left {
+					case ^ast.Ident_Ref:
+						if l != nil && l.name == st.name {
+							st.found = true
+							return .Stop
+						}
+						cur = nil
+					case ^ast.Ts_Qualified_Name:
+						cur = l
+					case:
+						cur = nil
+					}
+				}
+			}
+		}
+	}
+	return .Continue
+}
+
+@(private = "file", require_results)
+_sig_references_binding_name :: proc(
+	c: ^Checker,
+	formal_params: ^ast.Formal_Parameters,
+	return_type_ann: ast.Ts_Type,
+	name: string,
+) -> bool {
+	if c == nil || len(name) == 0 {
+		return false
+	}
+	state := _Sig_Binding_Ref_Walk_State{
+		name = name,
+	}
+	wctx := &c.scratch_walk_ctx
+	wctx.user_data = &state
+	v := ast.Visitor{enter_node = _sig_binding_ref_enter_node}
+	if formal_params != nil {
+		for &p in formal_params.items {
+			if p.type_annotation != nil {
+				clear(&wctx.inline_ancestors)
+				clear(&wctx.overflow_ancestors)
+				wctx.depth = 0
+				wctx.call_depth = 0
+				wctx.stopped = false
+				ast.walk_ts_type(p.type_annotation, &v, wctx)
+				if state.found {
+					return true
+				}
+			}
+		}
+		if formal_params.rest != nil && formal_params.rest.type_annotation != nil {
+			clear(&wctx.inline_ancestors)
+			clear(&wctx.overflow_ancestors)
+			wctx.depth = 0
+			wctx.call_depth = 0
+			wctx.stopped = false
+			ast.walk_ts_type(formal_params.rest.type_annotation, &v, wctx)
+			if state.found {
+				return true
+			}
+		}
+	}
+	if return_type_ann != nil {
+		clear(&wctx.inline_ancestors)
+		clear(&wctx.overflow_ancestors)
+		wctx.depth = 0
+		wctx.call_depth = 0
+		wctx.stopped = false
+		ast.walk_ts_type(return_type_ann, &v, wctx)
+		if state.found {
+			return true
+		}
+	}
+	return false
+}
+
+// Emit TS2842 (`unused_binding_rename`) for `{ a: b }` inside body-less signatures
 // (`Ts_Function_Type`, `Ts_Constructor_Type`, `Ts_Call_Signature`, `Ts_Construct_Signature`,
-// `Ts_Method_Signature`) where `b` is an unused binding rename rather than a type annotation.
+// `Ts_Method_Signature`, ambient/abstract/overload declarations with `body == nil`) where `b`
+// is an unused binding rename rather than a type annotation.
+@(private = "package")
+_check_bodyless_sig_binding_pattern_renames :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	formal_params: ^ast.Formal_Parameters,
+	return_type_ann: ast.Ts_Type,
+) {
+	if c == nil || c.diags == nil || formal_params == nil || _should_suppress_diags_for_file(c, file_id) || _is_js_file_id(c, file_id) {
+		return
+	}
+	for &p in formal_params.items {
+		if p.pattern == nil {
+			continue
+		}
+		if _, is_bi := p.pattern.(^ast.Binding_Ident); is_bi {
+			continue
+		}
+		_check_type_sig_binding_pattern_renames(c, file_id, p.pattern, formal_params, return_type_ann)
+	}
+	if formal_params.rest != nil && formal_params.rest.rest != nil && formal_params.rest.rest.argument != nil {
+		arg := formal_params.rest.rest.argument
+		if _, is_bi := arg.(^ast.Binding_Ident); !is_bi {
+			_check_type_sig_binding_pattern_renames(c, file_id, arg, formal_params, return_type_ann)
+		}
+	}
+}
+
 @(private = "file")
 _check_type_sig_binding_pattern_renames :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	pat: ast.Binding_Pattern,
+	formal_params: ^ast.Formal_Parameters,
+	return_type_ann: ast.Ts_Type,
 	depth: int = 0,
 ) {
 	if c == nil || c.diags == nil || pat == nil || depth >= 16 {
@@ -8782,38 +8916,44 @@ _check_type_sig_binding_pattern_renames :: proc(
 	#partial switch p in pat {
 	case ^ast.Assignment_Pattern:
 		if p != nil {
-			_check_type_sig_binding_pattern_renames(c, file_id, p.left, depth + 1)
+			_check_type_sig_binding_pattern_renames(c, file_id, p.left, formal_params, return_type_ann, depth + 1)
 		}
 	case ^ast.Array_Pattern:
 		if p != nil {
 			for el in p.elements {
 				if bp, ok := el.(ast.Binding_Pattern); ok && bp != nil {
-					_check_type_sig_binding_pattern_renames(c, file_id, bp, depth + 1)
+					_check_type_sig_binding_pattern_renames(c, file_id, bp, formal_params, return_type_ann, depth + 1)
 				}
 			}
 			if p.rest != nil && p.rest.argument != nil {
-				_check_type_sig_binding_pattern_renames(c, file_id, p.rest.argument, depth + 1)
+				_check_type_sig_binding_pattern_renames(c, file_id, p.rest.argument, formal_params, return_type_ann, depth + 1)
 			}
 		}
 	case ^ast.Object_Pattern:
 		if p != nil {
 			for &prop in p.properties {
 				if !prop.shorthand {
-					if bi, is_bi := prop.value.(^ast.Binding_Ident); is_bi && bi != nil {
-						emit_diag(
-							c,
-							file_id,
-							bi.span,
-							diag.DIAG_T_UNUSED_BINDING,
-							"unused_binding_rename",
-							"type annotation",
-							bi.name,
-							"unused binding rename in function type signature",
-						)
+					target := prop.value
+					if ap, is_ap := target.(^ast.Assignment_Pattern); is_ap && ap != nil {
+						target = ap.left
+					}
+					if bi, is_bi := target.(^ast.Binding_Ident); is_bi && bi != nil {
+						if !_sig_references_binding_name(c, formal_params, return_type_ann, bi.name) {
+							emit_diag(
+								c,
+								file_id,
+								bi.span,
+								diag.DIAG_T_UNUSED_BINDING,
+								"unused_binding_rename",
+								"type annotation",
+								bi.name,
+								"unused binding rename in function type signature",
+							)
+						}
 						continue
 					}
 				}
-				_check_type_sig_binding_pattern_renames(c, file_id, prop.value, depth + 1)
+				_check_type_sig_binding_pattern_renames(c, file_id, prop.value, formal_params, return_type_ann, depth + 1)
 			}
 		}
 	}
