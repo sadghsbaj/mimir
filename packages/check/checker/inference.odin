@@ -2462,6 +2462,7 @@ _materialize_contextual_target_for_expr :: proc(
 			return ctx_pt
 		}
 
+		ensure_object_members_resolved(c, ctx_pt)
 		orig_obj := ct.store_object(&c.store, ctx_pt)
 		if orig_obj == nil {
 			return ctx_pt
@@ -6653,14 +6654,24 @@ _type_mentions_target_tp :: proc(c: ^Checker, id, target_tp: ct.Type_Id, depth: 
 				}
 			}
 			if h := ct.store_header(&c.store, id); h != nil && (.Reference not_in h.object_flags) {
-				for sid in ct.object_call_sigs(&c.store, obj) {
-					if sig := ct.store_signature(&c.store, sid); sig != nil {
-						if _type_mentions_target_tp(c, sig.return_type, target_tp, depth + 1) {
-							return true
-						}
-						for prm in sig.params {
-							if _type_mentions_target_tp(c, prm.type_id, target_tp, depth + 1) {
+				if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) && obj.target != ct.TYPE_NONE {
+					target := obj.target
+					ensure_object_members_resolved(c, target)
+					if tobj := ct.store_object(&c.store, target); tobj != nil && len(ct.object_call_sigs(&c.store, tobj)) > 0 {
+						ensure_object_members_resolved(c, id)
+						obj = ct.store_object(&c.store, id)
+					}
+				}
+				if obj != nil {
+					for sid in ct.object_call_sigs(&c.store, obj) {
+						if sig := ct.store_signature(&c.store, sid); sig != nil {
+							if _type_mentions_target_tp(c, sig.return_type, target_tp, depth + 1) {
 								return true
+							}
+							for prm in sig.params {
+								if _type_mentions_target_tp(c, prm.type_id, target_tp, depth + 1) {
+									return true
+								}
 							}
 						}
 					}
@@ -7072,6 +7083,13 @@ _type_contains_lit_preferring_tparam :: proc(
 				}
 			}
 			if .Reference not_in h.object_flags {
+				if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) && obj.target != ct.TYPE_NONE {
+					if _type_contains_lit_preferring_tparam(c, obj.target, tparams, depth + 1) ||
+						_mapper_contains_lit_preferring_tparam(c, obj.mapper, tparams, depth + 1) {
+						return true
+					}
+					return false
+				}
 				props := ct.object_props(&c.store, obj)
 				limit := min(len(props), 32)
 				for i in 0 ..< limit {
@@ -7081,6 +7099,39 @@ _type_contains_lit_preferring_tparam :: proc(
 				}
 			}
 		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_mapper_contains_lit_preferring_tparam :: proc(
+	c: ^Checker,
+	mapper_id: ct.Mapper_Id,
+	tparams: []ct.Type_Id,
+	depth: int,
+) -> bool {
+	if mapper_id == ct.MAPPER_ID_NONE || depth >= 10 {
+		return false
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return false
+	}
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return _type_contains_lit_preferring_tparam(c, ct.Type_Id(m.b), tparams, depth + 1)
+	case .Array:
+		for tgt in ct.store_type_list(&c.store, ct.Type_List_Id(m.b)) {
+			if _type_contains_lit_preferring_tparam(c, tgt, tparams, depth + 1) {
+				return true
+			}
+		}
+		return false
+	case .Composite, .Merged:
+		return _mapper_contains_lit_preferring_tparam(c, ct.Mapper_Id(m.a), tparams, depth + 1) ||
+			_mapper_contains_lit_preferring_tparam(c, ct.Mapper_Id(m.b), tparams, depth + 1)
 	}
 	return false
 }
@@ -7614,6 +7665,13 @@ _type_contains_const_tparam :: proc(
 				}
 			}
 			if .Reference not_in h.object_flags {
+				if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) && obj.target != ct.TYPE_NONE {
+					if _type_contains_const_tparam(c, obj.target, tparams, depth + 1, v) ||
+						_mapper_contains_const_tparam(c, obj.mapper, tparams, depth + 1, v) {
+						return true
+					}
+					return false
+				}
 				for p in ct.object_props(&c.store, obj) {
 					if _type_contains_const_tparam(c, p.type_id, tparams, depth + 1, v) {
 						return true
@@ -7807,6 +7865,74 @@ _erase_sig_local_tparams :: proc(c: ^Checker, sig_id: ct.Sig_Id, infos: []Infere
 }
 
 @(private = "file", require_results)
+_mapper_contains_const_tparam :: proc(
+	c: ^Checker,
+	mapper_id: ct.Mapper_Id,
+	tparams: []ct.Type_Id,
+	depth: int,
+	visited: ^_Type_Visit_Set,
+) -> bool {
+	if mapper_id == ct.MAPPER_ID_NONE || depth >= 10 {
+		return false
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return false
+	}
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return _type_contains_const_tparam(c, ct.Type_Id(m.b), tparams, depth + 1, visited)
+	case .Array:
+		for tgt in ct.store_type_list(&c.store, ct.Type_List_Id(m.b)) {
+			if _type_contains_const_tparam(c, tgt, tparams, depth + 1, visited) {
+				return true
+			}
+		}
+		return false
+	case .Composite, .Merged:
+		return _mapper_contains_const_tparam(c, ct.Mapper_Id(m.a), tparams, depth + 1, visited) ||
+			_mapper_contains_const_tparam(c, ct.Mapper_Id(m.b), tparams, depth + 1, visited)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_mapper_targets_mention_any_info :: proc(
+	c: ^Checker,
+	mapper_id: ct.Mapper_Id,
+	infos: []Inference_Info,
+	depth: int,
+	visited: ^_Type_Visit_Set,
+) -> bool {
+	if mapper_id == ct.MAPPER_ID_NONE || depth >= 10 {
+		return false
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return false
+	}
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return _type_mentions_any_info(c, ct.Type_Id(m.b), infos, depth + 1, visited)
+	case .Array:
+		for tgt in ct.store_type_list(&c.store, ct.Type_List_Id(m.b)) {
+			if _type_mentions_any_info(c, tgt, infos, depth + 1, visited) {
+				return true
+			}
+		}
+		return false
+	case .Composite, .Merged:
+		return _mapper_targets_mention_any_info(c, ct.Mapper_Id(m.a), infos, depth + 1, visited) ||
+			_mapper_targets_mention_any_info(c, ct.Mapper_Id(m.b), infos, depth + 1, visited)
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _type_mentions_any_info :: proc(
 	c: ^Checker,
 	id: ct.Type_Id,
@@ -7895,6 +8021,30 @@ _type_mentions_any_info :: proc(
 				}
 			}
 			if .Reference not_in h.object_flags {
+				if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) && obj.target != ct.TYPE_NONE {
+					has_placeholder := false
+					for &info in infos {
+						if ct.store_kind(&c.store, info.type_param) != .Type_Parameter {
+							has_placeholder = true
+							break
+						}
+					}
+					if has_placeholder {
+						// Reverse-mapped inference looks for a synthesized `T[K]` `.Indexed_Access`
+						// placeholder that only appears after applying `obj.mapper` to `obj.target`.
+						ensure_object_members_resolved(c, id)
+						obj = ct.store_object(&c.store, id)
+						if obj == nil {
+							return false
+						}
+					} else {
+						if _type_mentions_any_info(c, obj.target, infos, depth + 1, v) ||
+							_mapper_targets_mention_any_info(c, obj.mapper, infos, depth + 1, v) {
+							return true
+						}
+						return false
+					}
+				}
 				for p in ct.object_props(&c.store, obj) {
 					if _type_mentions_any_info(c, p.type_id, infos, depth + 1, v) {
 						return true

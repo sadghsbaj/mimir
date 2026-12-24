@@ -6915,7 +6915,7 @@ _rebind_ref_sig_tparams :: proc(
 		}
 	}
 
-	rebound_sid := instantiate_signature(c, sig_id, rebind_mapper, false)
+	rebound_sid := instantiate_signature(c, sig_id, rebind_mapper, true)
 	_ = ct.store_signature_set_type_params(&c.store, rebound_sid, new_tps)
 	return rebound_sid
 }
@@ -6970,6 +6970,24 @@ _type_mentions_this_type :: proc(c: ^Checker, t, this_t: ct.Type_Id, depth: int)
 			// Only inspect members of anonymous/inline objects (`h.symbol == SYMBOL_ID_NONE`),
 			// never unrelated named class/interface declarations (whose own `this` is distinct).
 			if h != nil && (.Reference not_in h.object_flags) && h.symbol == binder.SYMBOL_ID_NONE {
+				if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) && obj.target != ct.TYPE_NONE {
+					if _mapper_mentions_this_type(c, obj.mapper, this_t, depth + 1) {
+						return true
+					}
+					if this_t != ct.TYPE_NONE {
+						return _type_mentions_this_type(c, obj.target, this_t, depth + 1)
+					}
+					// If `obj.target` mentions any `this_type`, resolve `t` to check whether `obj.mapper`
+					// substituted it to a concrete type or left an unmapped `this_type` intact.
+					if !_type_mentions_this_type(c, obj.target, ct.TYPE_NONE, depth + 1) {
+						return false
+					}
+					ensure_object_members_resolved(c, t)
+					obj = ct.store_object(&c.store, t)
+					if obj == nil {
+						return false
+					}
+				}
 				o_props := ct.object_props(&c.store, obj)
 				if len(o_props) <= 16 {
 					for p in o_props {

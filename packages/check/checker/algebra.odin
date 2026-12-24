@@ -326,13 +326,14 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 
 	// Objects / Interfaces / Classes / Generic References / Arrays.
 	if h.kind == .Object {
-		// Lazy `keyof` on unmaterialized generic `Type_Reference` (e.g. `keyof Array<T>`,
-		// `keyof BigGeneric<A, B>`): collect property names directly from `ref_target`
-		// WITHOUT instantiating all 70+ property types, while STILL instantiating generic
-		// `index_infos[i].key_type` through the reference's mapper!
-		if (.Reference in h.object_flags) && (.Members_Resolved not_in h.object_flags) {
-			if ref_obj := ct.store_object(&c.store, target); ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
+		// Lazy `keyof` on unmaterialized generic `Type_Reference` and lazy instantiated anonymous
+		// objects: collect property names directly from `ref_target` WITHOUT instantiating all
+		// property types, while STILL instantiating generic `index_infos[i].key_type`!
+		if ((.Reference in h.object_flags) || (.Instantiated in h.object_flags)) && (.Members_Resolved not_in h.object_flags) {
+			is_ref := .Reference in h.object_flags
+			if ref_obj := ct.store_object(&c.store, target); ref_obj != nil && ref_obj.target != ct.TYPE_NONE && (is_ref || ref_obj.mapper != ct.MAPPER_ID_NONE) {
 				ref_target := ref_obj.target
+				anon_mapper := ref_obj.mapper
 				ensure_object_members_resolved(c, ref_target)
 				tobj := ct.store_object(&c.store, ref_target)
 				if tobj == nil {
@@ -364,7 +365,7 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 					_, _ = append(&keys, lit)
 				}
 				if idx_count > 0 {
-					mapper := _get_or_create_ref_mapper(c, target, ref_target)
+					mapper := _get_or_create_ref_mapper(c, target, ref_target) if is_ref else anon_mapper
 					for i in 0 ..< idx_count {
 						idx_info := member_builder_live_index_infos(c, ref_target)[i] if t_live else ct.object_index_infos(&c.store, ct.store_object(&c.store, ref_target))[i]
 						kt := idx_info.key_type
@@ -725,7 +726,8 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 		return ia
 	}
 	if obj_kind == .Object && c.resolving_type_alias_depth > 0 {
-		if oh := ct.store_header(&c.store, obj_t); oh != nil && (.Members_Resolved not_in oh.object_flags) && _is_instantiable_type(c, obj_t) {
+		if oh := ct.store_header(&c.store, obj_t); oh != nil && (.Members_Resolved not_in oh.object_flags) &&
+			(.Instantiated not_in oh.object_flags) && _is_instantiable_type(c, obj_t) {
 			ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
 			return ia
 		}
@@ -1407,6 +1409,15 @@ _find_own_keyof_prop_of_object :: proc(
 			return {}, false
 		}
 		return p, true
+	}
+	if (.Instantiated in h.object_flags) && (.Reference not_in h.object_flags) && (.Members_Resolved not_in h.object_flags) {
+		if aobj := ct.store_object(&c.store, obj_id); aobj != nil && aobj.target != ct.TYPE_NONE && aobj.mapper != ct.MAPPER_ID_NONE {
+			p, ok := get_instantiated_property_of_anon(c, obj_id, prop_name)
+			if !ok || (.Private in p.flags) || (.Protected in p.flags) {
+				return {}, false
+			}
+			return p, true
+		}
 	}
 	ensure_object_members_resolved(c, obj_id)
 	obj := ct.store_object(&c.store, obj_id)
@@ -8252,6 +8263,41 @@ _mentions_cache_slot :: #force_inline proc "contextless" (id: ct.Type_Id, params
 	return u32(h >> 32) & MENTIONS_CACHE_MASK
 }
 
+@(private = "file", require_results)
+_mapper_targets_mention_any_param :: proc(
+	c: ^Checker,
+	mapper_id: ct.Mapper_Id,
+	params: []ct.Type_Id,
+	depth: int,
+	visited: ^_Type_Visit_Set,
+	saw_unresolved: ^bool,
+) -> bool {
+	if mapper_id == ct.MAPPER_ID_NONE || depth >= 12 {
+		return false
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return false
+	}
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return _type_mentions_any_param(c, ct.Type_Id(m.b), params, depth + 1, visited, saw_unresolved)
+	case .Array:
+		for tgt in ct.store_type_list(&c.store, ct.Type_List_Id(m.b)) {
+			if _type_mentions_any_param(c, tgt, params, depth + 1, visited, saw_unresolved) {
+				return true
+			}
+		}
+		return false
+	case .Composite, .Merged:
+		return _mapper_targets_mention_any_param(c, ct.Mapper_Id(m.a), params, depth + 1, visited, saw_unresolved) ||
+			_mapper_targets_mention_any_param(c, ct.Mapper_Id(m.b), params, depth + 1, visited, saw_unresolved)
+	}
+	return false
+}
+
 @(private = "package", require_results)
 _type_mentions_any_param :: proc(
 	c: ^Checker,
@@ -8389,11 +8435,17 @@ _type_mentions_any_param :: proc(
 				if !res && (.Reference not_in h.object_flags) {
 					if .Members_Resolved not_in h.object_flags {
 						unres_ptr^ = true
+						if (.Instantiated in h.object_flags) && obj.target != ct.TYPE_NONE {
+							res = _type_mentions_any_param(c, obj.target, params, depth + 1, v, unres_ptr) ||
+								_mapper_targets_mention_any_param(c, obj.mapper, params, depth + 1, v, unres_ptr)
+						}
 					}
-					for prop in ct.object_props(&c.store, obj) {
-						if _type_mentions_any_param(c, prop.type_id, params, depth + 1, v, unres_ptr) {
-							res = true
-							break
+					if !res {
+						for prop in ct.object_props(&c.store, obj) {
+							if _type_mentions_any_param(c, prop.type_id, params, depth + 1, v, unres_ptr) {
+								res = true
+								break
+							}
 						}
 					}
 					if !res {

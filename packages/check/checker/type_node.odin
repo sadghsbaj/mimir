@@ -182,7 +182,9 @@ _get_type_from_type_node_raw :: proc(
 				for m in members {
 					if mh := ct.store_header(&c.store, m); mh != nil && mh.kind == .Object &&
 						(.Anonymous in mh.object_flags) &&
-						(.Members_Resolved not_in mh.object_flags) && (.Reference not_in mh.object_flags) {
+						(.Members_Resolved not_in mh.object_flags) &&
+						(.Reference not_in mh.object_flags) &&
+						(.Instantiated not_in mh.object_flags) {
 						ensure_object_members_resolved(c, m)
 					}
 				}
@@ -6462,10 +6464,55 @@ _instantiate_object_type :: proc(
 		}
 	}
 
-	// Anonymous object / function / type literal: lazy deferred shell on cycle detection
-	// and zero-allocation identity return when no member actually changes under `mapper_id`.
+	// Anonymous object / function / type literal: lazy deferred shell matching `tsgo`
+	// `instantiateAnonymousType` (`checker.go:22572-22595`), deferring member & signature
+	// instantiation until accessed so recursive generic type aliases with generic fluent
+	// overloads (e.g. Vitest `TestAPI<ExtraContext>.extend` / `.override`) never eagerly
+	// blow up exponentially or observe half-populated cyclic targets!
 	if type_id == ct.TYPE_EMPTY_OBJECT {
 		return type_id, false
+	}
+	if (.Anonymous in h.object_flags) && (.Class not_in h.object_flags) && (.Interface not_in h.object_flags) &&
+		(.Reference not_in h.object_flags) && (.Is_Constructor_Type not_in h.object_flags) {
+		if (.Members_Resolved in h.object_flags) &&
+			len(ct.object_props(&c.store, obj)) == 0 &&
+			len(ct.object_call_sigs(&c.store, obj)) == 0 &&
+			len(ct.object_construct_sigs(&c.store, obj)) == 0 &&
+			len(ct.object_index_infos(&c.store, obj)) == 0 {
+			return type_id, false
+		}
+		orig_flags := h.object_flags
+		orig_sym := h.symbol
+		orig_name := obj.name
+		orig_decl := obj.decl
+		// Fast identity skip: if `type_id` does not mention ANY source type parameter of
+		// `mapper_id` (e.g. generic method constraint `BodyData<Options>` under outer class
+		// mapper `[P -> any, I -> {}]`), return `type_id` unchanged without allocating a
+		// redundant lazy shell!
+		if !_mapper_affects_type(c, type_id, mapper_id) {
+			return type_id, false
+		}
+		base_target := type_id
+		eff_mapper := mapper_id
+		if (.Instantiated in orig_flags) && (.Members_Resolved not_in orig_flags) &&
+			obj.target != ct.TYPE_NONE && obj.mapper != ct.MAPPER_ID_NONE {
+			base_target = obj.target
+			combined, c_err := ct.combine_mappers(&c.store, obj.mapper, mapper_id)
+			if c_err != nil || combined == ct.MAPPER_ID_NONE {
+				return ct.TYPE_ERROR, false
+			}
+			eff_mapper = combined
+		}
+		new_flags := (orig_flags - {.Fresh_Literal, .Members_Resolved, .Members_Resolving, .Contains_Type_Variables_Computed, .Contains_Type_Variables}) | {.Instantiated, .Base_Types_Resolved}
+		new_id, err := ct.make_object_type(&c.store, new_flags, orig_sym, orig_name)
+		if err != nil {
+			return type_id, false
+		}
+		nobj := ct.store_object(&c.store, new_id)
+		nobj.decl = orig_decl
+		nobj.target = base_target
+		nobj.mapper = eff_mapper
+		return new_id, false
 	}
 	for &entry in c.instantiating_objects {
 		if entry.src == type_id && entry.mapper == mapper_id {
@@ -6629,6 +6676,401 @@ _instantiate_object_type :: proc(
 	return out_id, false
 }
 
+// Collect all non-identity source type parameters bound by `mapper_id` into `out`.
+// Returns `false` if the mapper exceeds `cap(out)` (caller must assume affected).
+@(private = "file", require_results)
+_collect_mapper_sources :: proc(
+	c: ^Checker,
+	mapper_id: ct.Mapper_Id,
+	out: []ct.Type_Id,
+	n: ^int,
+	depth: int = 0,
+) -> bool {
+	if mapper_id == ct.MAPPER_ID_NONE {
+		return true
+	}
+	if depth >= 16 {
+		return false
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return true
+	}
+	switch m.kind {
+	case .Identity:
+		return true
+	case .Simple:
+		src := ct.Type_Id(m.a)
+		tgt := ct.Type_Id(m.b)
+		if src == tgt {
+			return true
+		}
+		for i in 0 ..< n^ {
+			if out[i] == src {
+				return true
+			}
+		}
+		if n^ >= len(out) {
+			return false
+		}
+		out[n^] = src
+		n^ += 1
+		return true
+	case .Array:
+		srcs := ct.store_type_list(&c.store, ct.Type_List_Id(m.a))
+		tgts := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
+		for src, idx in srcs {
+			if idx < len(tgts) && src == tgts[idx] {
+				continue
+			}
+			dup := false
+			for i in 0 ..< n^ {
+				if out[i] == src {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			if n^ >= len(out) {
+				return false
+			}
+			out[n^] = src
+			n^ += 1
+		}
+		return true
+	case .Composite, .Merged:
+		if !_collect_mapper_sources(c, ct.Mapper_Id(m.a), out, n, depth + 1) {
+			return false
+		}
+		return _collect_mapper_sources(c, ct.Mapper_Id(m.b), out, n, depth + 1)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_mapper_affects_type :: proc(c: ^Checker, tid: ct.Type_Id, mapper_id: ct.Mapper_Id) -> bool {
+	srcs_buf: [16]ct.Type_Id = ---
+	n := 0
+	if !_collect_mapper_sources(c, mapper_id, srcs_buf[:], &n) {
+		return true
+	}
+	if n == 0 {
+		return false
+	}
+	return _type_mentions_any_tp(c, tid, srcs_buf[:n])
+}
+
+// Fast read-only check whether `tid` mentions any type parameter in `tps` (used by
+// `instantiate_signature` so outer-only parts like `TestAPI<ExtraContext>` keep `mapper_id`
+// directly instead of wrapping a dead `[K -> K']` shadow mapper around recursive types!).
+@(private = "file", require_results)
+_type_mentions_any_tp :: proc(c: ^Checker, tid: ct.Type_Id, tps: []ct.Type_Id) -> bool {
+	if tid < ct.TYPE_FIRST_DYNAMIC || len(tps) == 0 {
+		return false
+	}
+	if !could_contain_type_variables(c, tid) {
+		return false
+	}
+	for tp in tps {
+		if tid == tp {
+			return true
+		}
+	}
+	visited: _Type_Visit_Set = ---
+	visited.len = 0
+	return _type_mentions_any_tp_walk(c, tid, tps, 0, &visited)
+}
+
+@(private = "file", require_results)
+_type_mentions_any_tp_walk :: proc(
+	c: ^Checker,
+	tid: ct.Type_Id,
+	tps: []ct.Type_Id,
+	depth: int,
+	visited: ^_Type_Visit_Set,
+) -> bool {
+	if tid < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	for tp in tps {
+		if tid == tp {
+			return true
+		}
+	}
+	if depth >= 16 {
+		return true
+	}
+	h := ct.store_header(&c.store, tid)
+	if h == nil {
+		return false
+	}
+	kind := h.kind
+	#partial switch kind {
+	case .Intrinsic, .Literal, .Unique_Symbol, .Type_Parameter:
+		return false
+	}
+	if !could_contain_type_variables(c, tid) {
+		return false
+	}
+	if !_type_visit_enter(visited, tid) {
+		return false
+	}
+	#partial switch kind {
+	case .Union:
+		if u := ct.store_union(&c.store, tid); u != nil {
+			for m in u.types {
+				if _type_mentions_any_tp_walk(c, m, tps, depth + 1, visited) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, tid); inter != nil {
+			for m in inter.types {
+				if _type_mentions_any_tp_walk(c, m, tps, depth + 1, visited) {
+					return true
+				}
+			}
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, tid); tup != nil {
+			for el in tup.elem_types {
+				if _type_mentions_any_tp_walk(c, el, tps, depth + 1, visited) {
+					return true
+				}
+			}
+		}
+	case .Object:
+		obj := ct.store_object(&c.store, tid)
+		if obj == nil {
+			return false
+		}
+		if .Reference in h.object_flags {
+			for a in ct.object_type_args(&c.store, obj) {
+				if _type_mentions_any_tp_walk(c, a, tps, depth + 1, visited) {
+					return true
+				}
+			}
+			return false
+		}
+		if (.Class in h.object_flags) || (.Interface in h.object_flags) {
+			return false
+		}
+		if (.Members_Resolved not_in h.object_flags) {
+			if (.Instantiated in h.object_flags) && obj.target != ct.TYPE_NONE {
+				return _type_mentions_any_tp_walk(c, obj.target, tps, depth + 1, visited) ||
+					_mapper_targets_mention_any_tp(c, obj.mapper, tps, depth + 1, visited)
+			}
+			return true
+		}
+		for p in ct.object_props(&c.store, obj) {
+			if _type_mentions_any_tp_walk(c, p.type_id, tps, depth + 1, visited) {
+				return true
+			}
+			if p.write_type_id != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, p.write_type_id, tps, depth + 1, visited) {
+				return true
+			}
+		}
+		for sid in ct.object_call_sigs(&c.store, obj) {
+			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				for tp_id in sig.type_params {
+					if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
+						if tp.constraint != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, tp.constraint, tps, depth + 1, visited) {
+							return true
+						}
+						if tp.default_type != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, tp.default_type, tps, depth + 1, visited) {
+							return true
+						}
+					}
+				}
+				if _type_mentions_any_tp_walk(c, sig.return_type, tps, depth + 1, visited) {
+					return true
+				}
+				if sig.this_param != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, sig.this_param, tps, depth + 1, visited) {
+					return true
+				}
+				if sig.predicate.type_id != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, sig.predicate.type_id, tps, depth + 1, visited) {
+					return true
+				}
+				for prm in sig.params {
+					if _type_mentions_any_tp_walk(c, prm.type_id, tps, depth + 1, visited) {
+						return true
+					}
+				}
+			}
+		}
+		for sid in ct.object_construct_sigs(&c.store, obj) {
+			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				for tp_id in sig.type_params {
+					if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
+						if tp.constraint != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, tp.constraint, tps, depth + 1, visited) {
+							return true
+						}
+						if tp.default_type != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, tp.default_type, tps, depth + 1, visited) {
+							return true
+						}
+					}
+				}
+				if _type_mentions_any_tp_walk(c, sig.return_type, tps, depth + 1, visited) {
+					return true
+				}
+				if sig.predicate.type_id != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, sig.predicate.type_id, tps, depth + 1, visited) {
+					return true
+				}
+				for prm in sig.params {
+					if _type_mentions_any_tp_walk(c, prm.type_id, tps, depth + 1, visited) {
+						return true
+					}
+				}
+			}
+		}
+		for ii in ct.object_index_infos(&c.store, obj) {
+			if _type_mentions_any_tp_walk(c, ii.key_type, tps, depth + 1, visited) ||
+				_type_mentions_any_tp_walk(c, ii.value_type, tps, depth + 1, visited) {
+				return true
+			}
+		}
+	case .Index:
+		if idx := ct.store_index_type(&c.store, tid); idx != nil {
+			return _type_mentions_any_tp_walk(c, idx.target, tps, depth + 1, visited)
+		}
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, tid); ia != nil {
+			return _type_mentions_any_tp_walk(c, ia.object_type, tps, depth + 1, visited) ||
+				_type_mentions_any_tp_walk(c, ia.index_type, tps, depth + 1, visited)
+		}
+	case .Conditional:
+		if cd := ct.store_conditional(&c.store, tid); cd != nil {
+			cd_copy := cd^
+			if cd_copy.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_any_tp(c, cd_copy.mapper, tps, depth + 1, visited) {
+				return true
+			}
+			// Use cached outer-param analysis when available to determine EXACT free type params
+			// of a lazy conditional without false-positiving on unrelated outer mappers!
+			if _has_real_decl(cd_copy.decl) {
+				if outer_list, outer_ok := _get_cached_referenced_outer_params(c, cd_copy.decl); outer_ok {
+					for otp in ct.store_type_list(&c.store, outer_list) {
+						if cd_copy.mapper != ct.MAPPER_ID_NONE {
+							if _, bound := ct.mapper_lookup(&c.store, cd_copy.mapper, otp); bound {
+								continue
+							}
+						}
+						for tp in tps {
+							if otp == tp {
+								return true
+							}
+						}
+					}
+					return false
+				}
+			}
+			if _type_mentions_any_tp_walk(c, cd_copy.check_type, tps, depth + 1, visited) ||
+				_type_mentions_any_tp_walk(c, cd_copy.extends_type, tps, depth + 1, visited) {
+				return true
+			}
+			if cd_copy.true_type != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, cd_copy.true_type, tps, depth + 1, visited) {
+				return true
+			}
+			if cd_copy.false_type != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, cd_copy.false_type, tps, depth + 1, visited) {
+				return true
+			}
+			if cd_copy.true_type == ct.TYPE_NONE || cd_copy.false_type == ct.TYPE_NONE {
+				return true
+			}
+		}
+	case .Mapped:
+		if md := ct.store_mapped(&c.store, tid); md != nil {
+			md_copy := md^
+			if md_copy.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_any_tp(c, md_copy.mapper, tps, depth + 1, visited) {
+				return true
+			}
+			if _has_real_decl(md_copy.decl) {
+				if outer_list, outer_ok := _get_cached_referenced_outer_params(c, md_copy.decl); outer_ok {
+					for otp in ct.store_type_list(&c.store, outer_list) {
+						if md_copy.mapper != ct.MAPPER_ID_NONE {
+							if _, bound := ct.mapper_lookup(&c.store, md_copy.mapper, otp); bound {
+								continue
+							}
+						}
+						for tp in tps {
+							if otp == tp {
+								return true
+							}
+						}
+					}
+					return false
+				}
+			}
+			if _type_mentions_any_tp_walk(c, md_copy.constraint_type, tps, depth + 1, visited) {
+				return true
+			}
+			if md_copy.name_type != ct.TYPE_NONE && _type_mentions_any_tp_walk(c, md_copy.name_type, tps, depth + 1, visited) {
+				return true
+			}
+			if md_copy.template_type == ct.TYPE_NONE || _type_mentions_any_tp_walk(c, md_copy.template_type, tps, depth + 1, visited) {
+				return true
+			}
+		}
+	case .Template_Literal:
+		if tl := ct.store_template_literal(&c.store, tid); tl != nil {
+			for sub in tl.types {
+				if _type_mentions_any_tp_walk(c, sub, tps, depth + 1, visited) {
+					return true
+				}
+			}
+		}
+	case .String_Mapping:
+		if sm := ct.store_string_mapping(&c.store, tid); sm != nil {
+			return _type_mentions_any_tp_walk(c, sm.target, tps, depth + 1, visited)
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, tid); sub != nil {
+			return _type_mentions_any_tp_walk(c, sub.base_type, tps, depth + 1, visited) ||
+				_type_mentions_any_tp_walk(c, sub.constraint, tps, depth + 1, visited)
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_mapper_targets_mention_any_tp :: proc(
+	c: ^Checker,
+	mapper_id: ct.Mapper_Id,
+	tps: []ct.Type_Id,
+	depth: int,
+	visited: ^_Type_Visit_Set,
+) -> bool {
+	if mapper_id == ct.MAPPER_ID_NONE {
+		return false
+	}
+	if depth >= 16 {
+		return true
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return false
+	}
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return _type_mentions_any_tp_walk(c, ct.Type_Id(m.b), tps, depth + 1, visited)
+	case .Array:
+		for tgt in ct.store_type_list(&c.store, ct.Type_List_Id(m.b)) {
+			if _type_mentions_any_tp_walk(c, tgt, tps, depth + 1, visited) {
+				return true
+			}
+		}
+		return false
+	case .Composite, .Merged:
+		return _mapper_targets_mention_any_tp(c, ct.Mapper_Id(m.a), tps, depth + 1, visited) ||
+			_mapper_targets_mention_any_tp(c, ct.Mapper_Id(m.b), tps, depth + 1, visited)
+	}
+	return true
+}
+
 @(require_results)
 instantiate_signature :: proc(
 	c: ^Checker,
@@ -6737,11 +7179,11 @@ instantiate_signature :: proc(
 		new_tparams = nil
 		changed = true
 	} else if !erase_type_params && len(s.type_params) > 0 {
-		// Fast-skip copying `s.type_params` when no type parameter has a constraint or target!
+		// Fast-skip copying `s.type_params` when no type parameter has a constraint, default, or target!
 		has_tp_con_or_target := false
 		for tp in s.type_params {
 			if tpd := ct.store_type_param(&c.store, tp); tpd != nil &&
-				(tpd.constraint != ct.TYPE_NONE || tpd.target != ct.TYPE_NONE) {
+				(tpd.constraint != ct.TYPE_NONE || tpd.default_type != ct.TYPE_NONE || tpd.target != ct.TYPE_NONE) {
 				has_tp_con_or_target = true
 				break
 			}
@@ -6753,6 +7195,11 @@ instantiate_signature :: proc(
 			for tp in orig_tps {
 				con := get_type_param_constraint(c, tp)
 				if con != ct.TYPE_NONE && instantiate_type(c, con, mapper_id) != con {
+					tp_needs_clone = true
+					break
+				}
+				if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.default_type != ct.TYPE_NONE &&
+					instantiate_type(c, tpd.default_type, mapper_id) != tpd.default_type {
 					tp_needs_clone = true
 					break
 				}
@@ -6798,28 +7245,33 @@ instantiate_signature :: proc(
 	defer if params_heap {
 		delete(params_copy, c.heap_alloc)
 	}
+	has_cloned_tps := len(cloned_tparams) > 0 && sig_mapper != mapper_id
 	for &p in params_copy {
 		if _should_abort_instantiation(c, hits_before) {
 			return sig_id
 		}
-		nt := instantiate_type(c, p.type_id, sig_mapper)
+		pm := sig_mapper if (!has_cloned_tps || _type_mentions_any_tp(c, p.type_id, orig_tps_for_sig)) else mapper_id
+		nt := instantiate_type(c, p.type_id, pm)
 		if nt != p.type_id {
 			p.type_id = nt
 			changed = true
 		}
 	}
 
-	new_this := instantiate_type(c, s.this_param, sig_mapper) if s.this_param != ct.TYPE_NONE else ct.TYPE_NONE
+	this_m := sig_mapper if (!has_cloned_tps || _type_mentions_any_tp(c, s.this_param, orig_tps_for_sig)) else mapper_id
+	new_this := instantiate_type(c, s.this_param, this_m) if s.this_param != ct.TYPE_NONE else ct.TYPE_NONE
 	if new_this != s.this_param {
 		changed = true
 	}
-	new_ret := instantiate_type(c, s.return_type, sig_mapper)
+	ret_m := sig_mapper if (!has_cloned_tps || _type_mentions_any_tp(c, s.return_type, orig_tps_for_sig)) else mapper_id
+	new_ret := instantiate_type(c, s.return_type, ret_m)
 	if new_ret != s.return_type {
 		changed = true
 	}
 	new_pred := s.predicate
 	if new_pred.type_id != ct.TYPE_NONE {
-		nt := instantiate_type(c, new_pred.type_id, sig_mapper)
+		pred_m := sig_mapper if (!has_cloned_tps || _type_mentions_any_tp(c, new_pred.type_id, orig_tps_for_sig)) else mapper_id
+		nt := instantiate_type(c, new_pred.type_id, pred_m)
 		if nt != new_pred.type_id {
 			new_pred.type_id = nt
 			changed = true

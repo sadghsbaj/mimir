@@ -1435,12 +1435,55 @@ get_type_at_node :: proc(
 	return ct.TYPE_NONE
 }
 
+@(private = "file")
+_resolve_lazy_anon_for_print :: proc(c: ^Checker, id: ct.Type_Id, depth: int) {
+	if c == nil || id < ct.TYPE_FIRST_DYNAMIC || depth <= 0 {
+		return
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return
+	}
+	#partial switch h.kind {
+	case .Object:
+		if (.Instantiated in h.object_flags) && (.Reference not_in h.object_flags) && (.Members_Resolved not_in h.object_flags) {
+			ensure_object_members_resolved(c, id)
+		}
+		if depth > 1 {
+			if obj := ct.store_object(&c.store, id); obj != nil {
+				n := min(len(ct.object_props(&c.store, obj)), 8)
+				for i in 0 ..< n {
+					pt := ct.object_props(&c.store, ct.store_object(&c.store, id))[i].type_id
+					_resolve_lazy_anon_for_print(c, pt, depth - 1)
+				}
+			}
+		}
+	case .Union:
+		if u := ct.store_union(&c.store, id); u != nil {
+			n := min(len(u.types), 8)
+			for i in 0 ..< n {
+				mt := ct.store_union(&c.store, id).types[i]
+				_resolve_lazy_anon_for_print(c, mt, depth - 1)
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, id); inter != nil {
+			n := min(len(inter.types), 8)
+			for i in 0 ..< n {
+				mt := ct.store_intersection(&c.store, id).types[i]
+				_resolve_lazy_anon_for_print(c, mt, depth - 1)
+			}
+		}
+	}
+}
+
 // Format a Type_Id into a compact string allocated on `c.arena`.
 @(require_results)
 type_string :: proc(c: ^Checker, id: ct.Type_Id, max_depth: int = 8) -> string {
 	if c == nil {
 		return ""
 	}
+	_resolve_lazy_anon_for_print(c, id, min(max_depth, 2))
 	return ct.type_to_string_layered(&c.store, &c.pb.interner, &c.interner, c.pb_atom_count, id, arena.allocator(&c.arena), max_depth)
 }
 

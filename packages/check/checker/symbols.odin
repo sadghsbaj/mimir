@@ -1349,11 +1349,11 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 
 	if h_done := ct.store_header(&c.store, type_id); h_done != nil {
 		h_done.object_flags -= {.Members_Resolving}
-		// If `type_id` is a generic `Type_Reference` whose `target` is STILL mid-resolution
-		// on the active stack, leave `.Members_Resolved` unset so a subsequent lookup or
-		// replayed heritage merge completes all remaining members once `target` finishes!
+		// If `type_id` is a generic `Type_Reference` or lazy `.Instantiated` anonymous object
+		// whose `target` is STILL mid-resolution on the active stack, leave `.Members_Resolved`
+		// unset so a subsequent lookup or replayed heritage merge completes all remaining members!
 		target_incomplete := false
-		if .Reference in h_done.object_flags {
+		if (.Reference in h_done.object_flags) || (.Instantiated in h_done.object_flags) {
 			if ref_obj := ct.store_object(&c.store, type_id); ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
 				if th := ct.store_header(&c.store, ref_obj.target); th != nil && (.Members_Resolving in th.object_flags) {
 					target_incomplete = true
@@ -1362,6 +1362,9 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		}
 		if !target_incomplete {
 			h_done.object_flags += {.Members_Resolved}
+			if (.Instantiated in h_done.object_flags) && (.Reference not_in h_done.object_flags) {
+				h_done.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+			}
 		}
 	}
 	c.members_resolving_depth -= 1
@@ -1602,6 +1605,107 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		if cur_obj := ct.store_object(&c.store, type_id); cur_obj != nil && cur_obj.members_id != ct.MEMBERS_ID_NONE {
 			for bt in ct.object_base_types(&c.store, cur_obj) {
 				member_builder_add_base_type(c, mb_mark, bt, true)
+			}
+		}
+		member_builder_freeze(c, type_id, mb_mark)
+		return
+	}
+
+	// Case 1b: Lazy instantiated anonymous object (`tsgo` `resolveAnonymousTypeMembers`).
+	if (.Instantiated in h.object_flags) && (.Reference not_in h.object_flags) &&
+		obj.target != ct.TYPE_NONE && obj.mapper != ct.MAPPER_ID_NONE {
+		target := obj.target
+		mapper := obj.mapper
+		ensure_object_members_resolved(c, target)
+		tobj := ct.store_object(&c.store, target)
+		if tobj == nil {
+			return
+		}
+
+		t_props := ct.object_props(&c.store, tobj)
+		t_calls := ct.object_call_sigs(&c.store, tobj)
+		t_ctors := ct.object_construct_sigs(&c.store, tobj)
+		t_idxs := ct.object_index_infos(&c.store, tobj)
+
+		props_stack: [16]ct.Prop_Info = ---
+		props_snap, props_heap := _stack_or_heap_copy(t_props, props_stack[:], c.heap_alloc)
+		defer if props_heap {
+			delete(props_snap, c.heap_alloc)
+		}
+
+		calls_stack: [8]ct.Sig_Id = ---
+		calls_snap, calls_heap := _stack_or_heap_copy(t_calls, calls_stack[:], c.heap_alloc)
+		defer if calls_heap {
+			delete(calls_snap, c.heap_alloc)
+		}
+
+		ctors_stack: [8]ct.Sig_Id = ---
+		ctors_snap, ctors_heap := _stack_or_heap_copy(t_ctors, ctors_stack[:], c.heap_alloc)
+		defer if ctors_heap {
+			delete(ctors_snap, c.heap_alloc)
+		}
+
+		idx_stack: [4]ct.Index_Info = ---
+		idx_snap, idx_heap := _stack_or_heap_copy(t_idxs, idx_stack[:], c.heap_alloc)
+		defer if idx_heap {
+			delete(idx_snap, c.heap_alloc)
+		}
+
+		mb_mark := member_builder_push(c, type_id)
+		defer member_builder_pop(c, mb_mark)
+		hits_before := c.instantiation_limit_hits
+		aborted := false
+
+		for p in props_snap {
+			if existing, already := ct.object_find_prop(&c.store, ct.store_object(&c.store, type_id), p.name); already {
+				member_builder_add_prop(c, mb_mark, existing^)
+				continue
+			}
+			if _should_abort_instantiation(c, hits_before) {
+				aborted = true
+				break
+			}
+			np := p
+			np.type_id = instantiate_type(c, p.type_id, mapper)
+			if p.write_type_id != ct.TYPE_NONE {
+				if _should_abort_instantiation(c, hits_before) {
+					aborted = true
+					break
+				}
+				np.write_type_id = instantiate_type(c, p.write_type_id, mapper)
+			}
+			member_builder_add_prop(c, mb_mark, np)
+		}
+		if !aborted {
+			for sid in calls_snap {
+				if _should_abort_instantiation(c, hits_before) {
+					aborted = true
+					break
+				}
+				ns := instantiate_signature(c, sid, mapper)
+				member_builder_add_call_sig(c, mb_mark, ns, true)
+			}
+		}
+		if !aborted {
+			for sid in ctors_snap {
+				if _should_abort_instantiation(c, hits_before) {
+					aborted = true
+					break
+				}
+				ns := instantiate_signature(c, sid, mapper)
+				member_builder_add_construct_sig(c, mb_mark, ns, true)
+			}
+		}
+		if !aborted {
+			for ii in idx_snap {
+				if _should_abort_instantiation(c, hits_before) {
+					aborted = true
+					break
+				}
+				nii := ii
+				nii.key_type = instantiate_type(c, ii.key_type, mapper)
+				nii.value_type = instantiate_type(c, ii.value_type, mapper)
+				member_builder_add_index_info(c, mb_mark, nii, true)
 			}
 		}
 		member_builder_freeze(c, type_id, mb_mark)
@@ -5550,6 +5654,57 @@ _get_instantiated_property_of_ref_with_receiver :: proc(
 	return inst_prop, true
 }
 
+// Lazy on-demand single-property lookup for unmaterialized instantiated anonymous objects
+// (matching `tsgo` `resolveAnonymousTypeMembers` without expanding unrelated sibling properties!).
+@(private = "package", require_results)
+get_instantiated_property_of_anon :: proc(
+	c: ^Checker,
+	anon_id: ct.Type_Id,
+	prop_name: str.Atom,
+) -> (ct.Prop_Info, bool) {
+	if c == nil || anon_id == ct.TYPE_NONE || prop_name == str.ATOM_NONE {
+		return {}, false
+	}
+	h := ct.store_header(&c.store, anon_id)
+	if h == nil || h.kind != .Object || (.Instantiated not_in h.object_flags) || (.Reference in h.object_flags) {
+		return {}, false
+	}
+	obj := ct.store_object(&c.store, anon_id)
+	if obj == nil || obj.target == ct.TYPE_NONE || obj.mapper == ct.MAPPER_ID_NONE {
+		return {}, false
+	}
+	if cached, hit := ct.object_find_prop(&c.store, obj, prop_name); hit {
+		return cached^, true
+	}
+	if .Members_Resolved in h.object_flags {
+		return {}, false
+	}
+	target := obj.target
+	mapper := obj.mapper
+	ensure_object_members_resolved(c, target)
+	tobj := ct.store_object(&c.store, target)
+	if tobj == nil {
+		return {}, false
+	}
+	raw_ptr, found := ct.object_find_prop(&c.store, tobj, prop_name)
+	if !found {
+		return {}, false
+	}
+	raw_prop := raw_ptr^
+
+	hits_before := c.instantiation_limit_hits
+	inst_prop := raw_prop
+	inst_prop.type_id = instantiate_type(c, raw_prop.type_id, mapper)
+	if raw_prop.write_type_id != ct.TYPE_NONE {
+		inst_prop.write_type_id = instantiate_type(c, raw_prop.write_type_id, mapper)
+	}
+	if _can_cache_symbol_result(c, hits_before, inst_prop.type_id) &&
+		(inst_prop.write_type_id == ct.TYPE_NONE || _can_cache_symbol_result(c, hits_before, inst_prop.write_type_id)) {
+		_ = ct.object_add_prop(&c.store, anon_id, inst_prop)
+	}
+	return inst_prop, true
+}
+
 @(private = "file", require_results)
 _get_property_of_type_with_receiver :: proc(
 	c: ^Checker,
@@ -5609,6 +5764,44 @@ _get_property_of_type_with_receiver :: proc(
 				}
 			}
 			return {}, false
+		}
+		// Lazy on-demand property lookup for unmaterialized instantiated anonymous objects!
+		if (.Instantiated in obj_flags) && (.Reference not_in obj_flags) && (.Members_Resolved not_in obj_flags) {
+			if anon_obj := ct.store_object(&c.store, type_id); anon_obj != nil && anon_obj.target != ct.TYPE_NONE && anon_obj.mapper != ct.MAPPER_ID_NONE {
+				if p, ok := get_instantiated_property_of_anon(c, type_id, prop_name); ok {
+					return p, true
+				}
+				has_sigs := false
+				target := anon_obj.target
+				ensure_object_members_resolved(c, target)
+				if tobj := ct.store_object(&c.store, target); tobj != nil {
+					has_sigs = len(ct.object_call_sigs(&c.store, tobj)) > 0 || len(ct.object_construct_sigs(&c.store, tobj)) > 0
+				}
+				if has_sigs {
+					_ensure_globals_cached(c)
+					if c.global_function_sym != binder.SYMBOL_ID_NONE && sym != c.global_function_sym {
+						fn_t := get_declared_type_of_symbol(c, c.global_function_sym)
+						if fn_t != type_id {
+							if p, ok := get_property_of_type(c, fn_t, prop_name); ok {
+								return p, true
+							}
+						}
+					}
+				}
+				_ensure_globals_cached(c)
+				if c.global_object_sym != binder.SYMBOL_ID_NONE && sym != c.global_object_sym {
+					obj_t := get_declared_type_of_symbol(c, c.global_object_sym)
+					if obj_t != type_id {
+						ensure_object_members_resolved(c, obj_t)
+						if base_o := ct.store_object(&c.store, obj_t); base_o != nil {
+							if p, ok := ct.object_find_prop(&c.store, base_o, prop_name); ok {
+								return p^, true
+							}
+						}
+					}
+				}
+				return {}, false
+			}
 		}
 
 		ensure_object_members_resolved(c, type_id)
@@ -6221,13 +6414,15 @@ get_index_value_of_type :: proc(
 		return ct.TYPE_NONE, false
 	}
 
-	// Lazy index-signature lookup for unmaterialized generic `Type_Reference`s!
-	if (.Reference in h.object_flags) && (.Members_Resolved not_in h.object_flags) {
-		if ref_obj := ct.store_object(&c.store, obj_t); ref_obj != nil && ref_obj.target != ct.TYPE_NONE {
+	// Lazy index-signature lookup for unmaterialized generic `Type_Reference`s and lazy instantiated anonymous objects!
+	if ((.Reference in h.object_flags) || (.Instantiated in h.object_flags)) && (.Members_Resolved not_in h.object_flags) {
+		is_ref := .Reference in h.object_flags
+		if ref_obj := ct.store_object(&c.store, obj_t); ref_obj != nil && ref_obj.target != ct.TYPE_NONE && (is_ref || ref_obj.mapper != ct.MAPPER_ID_NONE) {
 			target := ref_obj.target
+			anon_mapper := ref_obj.mapper
 			ensure_object_members_resolved(c, target)
 			if raw_val, ok := get_index_value_of_type(c, target, key_type, allow_string_fallback); ok {
-				mapper := _get_or_create_ref_mapper(c, obj_t, target)
+				mapper := _get_or_create_ref_mapper(c, obj_t, target) if is_ref else anon_mapper
 				if mapper != ct.MAPPER_ID_NONE {
 					return instantiate_type(c, raw_val, mapper), true
 				}
@@ -6829,6 +7024,10 @@ _type_contains_any_target :: proc(
 		// Only inspect anonymous objects / callable method wrappers (not nominal classes/interfaces).
 		if (.Class in h.object_flags) || (.Interface in h.object_flags) {
 			return false
+		}
+		if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) && obj.target != ct.TYPE_NONE {
+			return _type_contains_any_target(c, obj.target, targets, depth + 1, v) ||
+				_mapper_targets_contain_any_target(c, obj.mapper, targets, depth + 1, v)
 		}
 		for sid in ct.object_call_sigs(&c.store, obj) {
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
@@ -8117,6 +8316,40 @@ _rebind_instantiated_callable_tparams :: proc(
 	if obj == nil {
 		return type_id
 	}
+	if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) && obj.target != ct.TYPE_NONE {
+		if _mapper_ends_with(c, obj.mapper, outer_mapper) {
+			return type_id
+		}
+		target := obj.target
+		ensure_object_members_resolved(c, target)
+		tobj := ct.store_object(&c.store, target)
+		if tobj == nil {
+			return type_id
+		}
+		has_target_generic := false
+		for sid in ct.object_call_sigs(&c.store, tobj) {
+			if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
+				has_target_generic = true
+				break
+			}
+		}
+		if !has_target_generic {
+			for sid in ct.object_construct_sigs(&c.store, tobj) {
+				if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
+					has_target_generic = true
+					break
+				}
+			}
+		}
+		if !has_target_generic {
+			return type_id
+		}
+		ensure_object_members_resolved(c, type_id)
+		obj = ct.store_object(&c.store, type_id)
+		if obj == nil {
+			return type_id
+		}
+	}
 	obj_calls := ct.object_call_sigs(&c.store, obj)
 	obj_ctors := ct.object_construct_sigs(&c.store, obj)
 	if len(obj_calls) == 0 && len(obj_ctors) == 0 {
@@ -8280,9 +8513,31 @@ _rebind_instantiated_sig_tparams :: proc(
 		}
 	}
 
-	rebound_sid := instantiate_signature(c, sig_id, rebind_mapper, false)
+	rebound_sid := instantiate_signature(c, sig_id, rebind_mapper, true)
 	_ = ct.store_signature_set_type_params(&c.store, rebound_sid, new_tps)
 	return rebound_sid
+}
+
+@(private = "package", require_results)
+_mapper_ends_with :: proc(c: ^Checker, mapper_id, tail: ct.Mapper_Id) -> bool {
+	if mapper_id == tail {
+		return true
+	}
+	cur := mapper_id
+	for _ in 0 ..< 16 {
+		if cur == ct.MAPPER_ID_NONE {
+			return false
+		}
+		if cur == tail {
+			return true
+		}
+		m := ct.store_mapper(&c.store, cur)
+		if m == nil || m.kind != .Composite {
+			return false
+		}
+		cur = ct.Mapper_Id(m.b)
+	}
+	return false
 }
 
 // =============================================================================

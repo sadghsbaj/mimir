@@ -2146,6 +2146,21 @@ _get_callback_param_sig :: proc(c: ^Checker, tid: ct.Type_Id) -> (ct.Sig_Id, boo
 	if obj == nil {
 		return ct.SIG_ID_NONE, false
 	}
+	if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) && obj.target != ct.TYPE_NONE {
+		target := obj.target
+		ensure_object_members_resolved(c, target)
+		if tobj := ct.store_object(&c.store, target); tobj == nil ||
+			len(ct.object_call_sigs(&c.store, tobj)) != 1 ||
+			len(ct.object_props(&c.store, tobj)) > 0 ||
+			len(ct.object_construct_sigs(&c.store, tobj)) > 0 {
+			return ct.SIG_ID_NONE, false
+		}
+		ensure_object_members_resolved(c, non_null)
+		obj = ct.store_object(&c.store, non_null)
+		if obj == nil {
+			return ct.SIG_ID_NONE, false
+		}
+	}
 	calls := ct.object_call_sigs(&c.store, obj)
 	if len(calls) != 1 || len(ct.object_props(&c.store, obj)) > 0 || len(ct.object_construct_sigs(&c.store, obj)) > 0 {
 		return ct.SIG_ID_NONE, false
@@ -2260,6 +2275,14 @@ _type_mentions_target_tp :: proc(
 		}
 		if (.Class in h.object_flags) || (.Interface in h.object_flags) {
 			return false
+		}
+		if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) &&
+			obj.target != ct.TYPE_NONE && obj.mapper != ct.MAPPER_ID_NONE {
+			next_m := obj.mapper
+			if mapper_id != ct.MAPPER_ID_NONE {
+				next_m, _ = ct.combine_mappers(&c.store, obj.mapper, mapper_id)
+			}
+			return _type_mentions_target_tp(c, obj.target, target_tp, next_m, depth + 1, v)
 		}
 		for sid in ct.object_call_sigs(&c.store, obj) {
 			if sig := ct.store_signature(&c.store, sid); sig != nil {

@@ -2519,6 +2519,15 @@ _propagate_generic_contextual_sig_to_return :: proc(
 		return ret_t
 	}
 	ensure_object_members_resolved(c, call_ctx)
+	if (.Instantiated in rh.object_flags) && (.Members_Resolved not_in rh.object_flags) {
+		if robj0 := ct.store_object(&c.store, ret_t); robj0 != nil && robj0.target != ct.TYPE_NONE {
+			ensure_object_members_resolved(c, robj0.target)
+			if tobj := ct.store_object(&c.store, robj0.target); tobj == nil || len(ct.object_call_sigs(&c.store, tobj)) != 1 {
+				return ret_t
+			}
+		}
+		ensure_object_members_resolved(c, ret_t)
+	}
 	cobj := ct.store_object(&c.store, call_ctx)
 	robj := ct.store_object(&c.store, ret_t)
 	if cobj == nil || robj == nil {
@@ -2600,9 +2609,46 @@ _rebind_returned_callable_tparams :: proc(
 		return type_id
 	}
 	obj := ct.store_object(&c.store, type_id)
+	if obj == nil {
+		return type_id
+	}
+	if (.Instantiated in h.object_flags) && (.Members_Resolved not_in h.object_flags) && obj.target != ct.TYPE_NONE {
+		if _mapper_ends_with(c, obj.mapper, outer_mapper) {
+			return type_id
+		}
+		target := obj.target
+		ensure_object_members_resolved(c, target)
+		tobj := ct.store_object(&c.store, target)
+		if tobj == nil {
+			return type_id
+		}
+		has_target_generic := false
+		for sid in ct.object_call_sigs(&c.store, tobj) {
+			if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
+				has_target_generic = true
+				break
+			}
+		}
+		if !has_target_generic {
+			for sid in ct.object_construct_sigs(&c.store, tobj) {
+				if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
+					has_target_generic = true
+					break
+				}
+			}
+		}
+		if !has_target_generic {
+			return type_id
+		}
+		ensure_object_members_resolved(c, type_id)
+		obj = ct.store_object(&c.store, type_id)
+		if obj == nil {
+			return type_id
+		}
+	}
 	obj_calls := ct.object_call_sigs(&c.store, obj)
 	obj_ctors := ct.object_construct_sigs(&c.store, obj)
-	if obj == nil || (len(obj_calls) == 0 && len(obj_ctors) == 0) {
+	if len(obj_calls) == 0 && len(obj_ctors) == 0 {
 		return type_id
 	}
 

@@ -148,22 +148,28 @@ const bad: B = a;
 
 @(test)
 test_wave_a_inference_invoke_once_and_raw_generic_shell :: proc(t: ^testing.T) {
-	// (a) Coinductive expanding inference (`Deep<Deep<T>>` vs `Loop<U>`) must terminate cleanly.
+	// (a) Coinductive expanding inference (`Deep<Deep<T>>` vs `Loop<U>`) must terminate cleanly:
+	//     `tsc`/`tsgo` infers `U = number` (so `const checkNum: number = out` succeeds!) AND
+	//     soundly rejects `extract(d)` with TS2345 on `next.val` (`Deep<number>` is not `number`),
+	//     while `Wide<U> = { next: Wide<unknown>; val: U }` accepts `Deep<number>` with 0 errors!
 	src_circ := `
 type Deep<T> = { next: Deep<Deep<T>>; val: T };
 type Loop<U> = { next: Loop<U>; val: U };
+type Wide<U> = { next: Wide<unknown>; val: U };
 
 declare function extract<U>(x: Loop<U>): U;
+declare function extractWide<U>(x: Wide<U>): U;
 declare const d: Deep<number>;
 const out = extract(d);
 const checkNum: number = out;
+const okOut = extractWide(d);
+const checkWide: number = okOut;
+void checkNum; void checkWide;
 `
 	res_circ := _wa_check(src_circ)
 	defer check_memory_result_destroy(&res_circ)
-	if res_circ.has_errors {
-		_wa_log_diags(&res_circ)
-	}
-	testing.expect(t, res_circ.ok, "coinductive expanding inference must terminate and infer U = number")
+	testing.expect(t, _wa_has_code(&res_circ, diag.DIAG_T_ARG_NOT_ASSIGNABLE), "Deep<number> must fail Loop<number> on next.val (tsc TS2345)")
+	testing.expect(t, !_wa_has_code(&res_circ, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), "coinductive expanding inference must terminate and infer U = number")
 
 	// (b) Raw generic class/interface shell (`this` inside generic class) + subclass base-chain
 	//     inheritance (`SubBox<number>` extends `BaseBox<number, string>`) must infer accurately.
