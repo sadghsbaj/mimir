@@ -1579,3 +1579,87 @@ test_always_strict_ts6_default_and_explicit_override :: proc(t: ^testing.T) {
 		testing.expect(t, r_on.config.options.always_strict)
 	}
 }
+
+// Regression test for Astro-style `"include": [".astro/types.d.ts", "**/*"], "exclude": ["dist"]`:
+// wildcard `include` patterns MUST ALWAYS exclude `node_modules`, `bower_components`,
+// `jspm_packages`, and `.git` even when `exclude` is explicitly set without `"node_modules"`,
+// unless explicitly named as a literal segment in `include` (matching TypeScript `vfsmatch`).
+@(test)
+test_wildcard_include_always_excludes_package_and_git_dirs_even_with_explicit_exclude :: proc(t: ^testing.T) {
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a), nil)
+	defer arena.destroy(&a)
+
+	// 1. Astro-style config: explicit `"exclude": ["dist"]` + `"include": [".astro/types.d.ts", "**/*"]`.
+	{
+		res := parse_tsconfig_source(&a, "/astro/tsconfig.json", `{
+			"include": [".astro/types.d.ts", "**/*"],
+			"exclude": ["dist"]
+		}`)
+		testing.expect(t, !res.has_errors)
+
+		extra := [1]string{".astro"}
+		testing.expect(t, tsconfig_matches_file(&res.config, ".astro/types.d.ts"))
+		testing.expect(t, tsconfig_matches_file(&res.config, "src/index.ts"))
+		testing.expect(t, tsconfig_matches_file_with_extensions(&res.config, "src/pages/index.astro", extra[:]))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "dist/entry.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "node_modules/pkg/index.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "node_modules/pkg/index.d.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "NODE_MODULES/pkg/index.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "packages/a/node_modules/x.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "bower_components/lib/a.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "jspm_packages/lib/a.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, ".git/hooks/check.ts"))
+
+		// Directory pruning MUST skip package/VCS dirs and dist, while keeping .astro and src.
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "node_modules"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "NODE_MODULES"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "packages/a/node_modules"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "bower_components"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "jspm_packages"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, ".git"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "dist"))
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, ".astro"))
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, "src"))
+	}
+
+	// 2. Explicit literal `include: ["node_modules/foo/**"]` with `"exclude": ["dist"]`:
+	//    allows `node_modules/foo/**`, still prunes sibling `node_modules/bar` and nested `node_modules`.
+	{
+		res := parse_tsconfig_source(&a, "/explicit-nm/tsconfig.json", `{
+			"include": ["node_modules/foo/**"],
+			"exclude": ["dist"]
+		}`)
+		testing.expect(t, !res.has_errors)
+
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, "node_modules"))
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, "node_modules/foo"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "node_modules/bar"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "node_modules/foo/node_modules"))
+		testing.expect(t, tsconfig_matches_file(&res.config, "node_modules/foo/index.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "node_modules/bar/index.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "node_modules/foo/node_modules/dep/index.ts"))
+	}
+
+	// 3. Omitted `include` (implicit `**/*`) with explicit `"exclude": ["dist"]`:
+	//    MUST still exclude `node_modules`, `bower_components`, `jspm_packages`, `.git`.
+	{
+		res := parse_tsconfig_source(&a, "/implicit-inc/tsconfig.json", `{
+			"exclude": ["dist"]
+		}`)
+		testing.expect(t, !res.has_errors)
+
+		testing.expect(t, tsconfig_matches_file(&res.config, "src/app.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "dist/app.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "node_modules/pkg/index.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "bower_components/pkg/index.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, "jspm_packages/pkg/index.ts"))
+		testing.expect(t, !tsconfig_matches_file(&res.config, ".git/a.ts"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "node_modules"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "bower_components"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "jspm_packages"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, ".git"))
+		testing.expect(t, tsconfig_is_dir_excluded(&res.config, "dist"))
+		testing.expect(t, !tsconfig_is_dir_excluded(&res.config, "src"))
+	}
+}

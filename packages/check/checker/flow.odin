@@ -146,6 +146,12 @@ Flow_Shared_Index_Slot :: struct {
 }
 #assert(size_of(Flow_Shared_Index_Slot) == 12 && align_of(Flow_Shared_Index_Slot) == 4)
 
+Flow_Call_Key :: struct {
+	file_id:      binder.File_Id,
+	node_id:      syntax.Node_Id,
+	is_flow_call: bool,
+}
+
 // Reusable per-Checker CFA scratch state (zero per-lookup heap churn).
 Flow_State :: struct {
 	allocator:          mem.Allocator,
@@ -156,6 +162,7 @@ Flow_State :: struct {
 	shared_index_start: int,
 	shared_index_len:   int,
 	target_cache:       []Flow_Target_Cache_Entry, // lazy direct-mapped cache keyed by (file_id, expr_node_id)
+	call_effects_cache: map[Flow_Call_Key]ct.Sig_Id, // lazy memoized Call_Expr effects sig (SIG_ID_NONE = no effect)
 	active_loops:       [dynamic]Flow_Loop_Entry,
 	reduce_labels:      [dynamic]u32, // indices into File_Bind_Result.reduce_labels
 	bool_memo:          [dynamic]Flow_Bool_Entry,
@@ -270,6 +277,7 @@ _flow_state_destroy :: proc(fs: ^Flow_State) {
 			delete(fs.target_cache, fs.allocator)
 		}
 	}
+	delete(fs.call_effects_cache)
 	delete(fs.shared_flows)
 	delete(fs.active_loops)
 	delete(fs.reduce_labels)
@@ -2566,7 +2574,7 @@ _get_type_at_flow_call :: proc(
 		return {}, false
 	}
 
-	sig, has_sig := _get_call_effects_signature(c, w.file_id, call)
+	sig, has_sig := _get_call_effects_signature(c, w.file_id, call, is_flow_call = true)
 	if !has_sig {
 		return {}, false
 	}
@@ -4261,7 +4269,7 @@ _narrow_by_call :: proc(
 	}
 
 	// 2. User-defined type predicate calls (`isFoo(x)` or `obj.isFoo()`).
-	sig, has_sig := _get_call_effects_signature(c, w.file_id, call)
+	sig, has_sig := _get_call_effects_signature(c, w.file_id, call, is_flow_call = true)
 	if !has_sig {
 		return cur_t
 	}
@@ -5620,7 +5628,7 @@ _is_flow_reachable_walk :: proc(
 		} else if .Call in flags {
 			if fn.node != syntax.NODE_ID_NONE && int(fn.node) < len(f.nodes) {
 				if call, is_call := f.nodes[fn.node].(^ast.Call_Expr); is_call && call != nil {
-					if sig, has_sig := _get_call_effects_signature(c, file_id, call); has_sig {
+					if sig, has_sig := _get_call_effects_signature(c, file_id, call, is_flow_call = true); has_sig {
 						if .Never in ct.store_flags(&c.store, sig.return_type) {
 							res = false
 							done = true
@@ -5990,7 +5998,7 @@ _is_da_walk :: proc(
 		} else if .Call in flags {
 			if fn.node != syntax.NODE_ID_NONE && int(fn.node) < len(f.nodes) {
 				if call, is_call := f.nodes[fn.node].(^ast.Call_Expr); is_call && call != nil {
-					if sig, has_sig := _get_call_effects_signature(c, file_id, call); has_sig {
+					if sig, has_sig := _get_call_effects_signature(c, file_id, call, is_flow_call = true); has_sig {
 						if .Never in ct.store_flags(&c.store, sig.return_type) {
 							res = true
 							done = true
@@ -6326,7 +6334,7 @@ _expr_terminates_control_flow :: proc(
 	}
 	unwrapped := ast.expr_without_parens(expr)
 	if call, is_call := unwrapped.(^ast.Call_Expr); is_call && call != nil {
-		if sig, has_sig := _get_call_effects_signature(c, file_id, call); has_sig {
+		if sig, has_sig := _get_call_effects_signature(c, file_id, call, is_flow_call = true); has_sig {
 			if .Never in ct.store_flags(&c.store, sig.return_type) {
 				return true
 			}
@@ -6944,16 +6952,139 @@ _eval_flow_expr_type :: proc(
 	return res
 }
 
+// Resolve the declared type of a dotted-name call target (`ident`, `a.b.c`, `this.a`, `super.a`)
+// WITHOUT invoking `check_expr` or triggering CFA circularities. Matches TypeScript's
+// `getTypeOfDottedName` for expression-statement `Flow_Call` nodes (assertions / `never` calls):
+// arbitrary expressions such as `expect(x).toHaveBeenCalledTimes` or `createStore()(...)` return
+// `TYPE_NONE` immediately in O(1) instead of re-entering CFA exponentially.
+@(private = "file", require_results)
+_eval_flow_dotted_name_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+	depth: int = 0,
+) -> ct.Type_Id {
+	if expr == nil || depth >= 16 {
+		return ct.TYPE_NONE
+	}
+	unwrapped := ast.expr_without_parens(expr)
+	if unwrapped == nil {
+		return ct.TYPE_NONE
+	}
+	#partial switch e in unwrapped {
+	case ^ast.Ident_Ref:
+		if e == nil {
+			return ct.TYPE_NONE
+		}
+		if atom, ok := lookup_pb_atom(c, e.name); ok {
+			sym_id := binder.resolve_name(c.pb, file_id, e.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+			if sym_id != binder.SYMBOL_ID_NONE {
+				return get_type_of_symbol(c, sym_id)
+			}
+		}
+		return ct.TYPE_NONE
+	case ^ast.This_Expr:
+		return c.cur_this_type
+	case ^ast.Super_Expr:
+		if c.cur_class_sym != binder.SYMBOL_ID_NONE {
+			cls_t := get_declared_type_of_symbol(c, c.cur_class_sym)
+			if obj := ct.store_object(&c.store, cls_t); obj != nil {
+				bases := ct.object_base_types(&c.store, obj)
+				if len(bases) > 0 {
+					return bases[0]
+				}
+			}
+		}
+		return ct.TYPE_NONE
+	case ^ast.Static_Member_Expr:
+		if e == nil || e.optional {
+			return ct.TYPE_NONE
+		}
+		obj_t := _eval_flow_dotted_name_type(c, file_id, e.object, depth + 1)
+		if obj_t == ct.TYPE_NONE || obj_t == ct.TYPE_ANY || obj_t == ct.TYPE_ERROR {
+			return ct.TYPE_NONE
+		}
+		if prop, ok := get_property_of_type(c, obj_t, intern_str(c, e.property.name)); ok {
+			return prop.type_id
+		}
+		return ct.TYPE_NONE
+	case ^ast.Private_Field_Expr:
+		if e == nil || e.optional || e.field == nil {
+			return ct.TYPE_NONE
+		}
+		obj_t := _eval_flow_dotted_name_type(c, file_id, e.object, depth + 1)
+		if obj_t == ct.TYPE_NONE || obj_t == ct.TYPE_ANY || obj_t == ct.TYPE_ERROR {
+			return ct.TYPE_NONE
+		}
+		priv_buf: [128]u8 = ---
+		priv_name: string
+		if len(e.field.name) + 1 <= len(priv_buf) {
+			priv_buf[0] = '#'
+			copy(priv_buf[1:], e.field.name)
+			priv_name = string(priv_buf[:len(e.field.name) + 1])
+		} else {
+			pb_str, _ := arena.alloc_concat(&c.arena, "#", e.field.name)
+			priv_name = pb_str
+		}
+		if prop, ok := get_property_of_type(c, obj_t, intern_str(c, priv_name)); ok {
+			return prop.type_id
+		}
+		return ct.TYPE_NONE
+	}
+	return ct.TYPE_NONE
+}
+
 @(private = "file", require_results)
 _get_call_effects_signature :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	call: ^ast.Call_Expr,
+	is_flow_call: bool = false,
 ) -> (sig: ct.Signature, ok: bool) {
 	if call == nil {
 		return {}, false
 	}
-	callee_t := _eval_flow_expr_type(c, file_id, call.callee)
+
+	// Memoized lookup & cycle-breaking guard (mirrors tsgo's `signatureLinks.effectsSignature`).
+	key := Flow_Call_Key{file_id = file_id, node_id = call.id, is_flow_call = is_flow_call}
+	can_memo := call.id != syntax.NODE_ID_NONE && c.flow_state.allocator.procedure != nil
+	if can_memo {
+		if cached_sid, found := c.flow_state.call_effects_cache[key]; found {
+			if cached_sid == ct.SIG_ID_NONE {
+				return {}, false
+			}
+			if sp_cached := ct.store_signature(&c.store, cached_sid); sp_cached != nil {
+				return sp_cached^, true
+			}
+			return {}, false
+		}
+		if c.flow_state.call_effects_cache.allocator.procedure == nil {
+			c.flow_state.call_effects_cache = make(map[Flow_Call_Key]ct.Sig_Id, 32, c.flow_state.allocator)
+		}
+		// Insert `SIG_ID_NONE` sentinel before evaluating so any re-entrant CFA cycle breaks in O(1).
+		c.flow_state.call_effects_cache[key] = ct.SIG_ID_NONE
+	}
+
+	callee_t: ct.Type_Id
+	if is_flow_call {
+		callee_t = _eval_flow_dotted_name_type(c, file_id, call.callee)
+	} else {
+		callee_t = _eval_flow_expr_type(c, file_id, call.callee)
+	}
+
+	// For non-Flow_Call condition predicates (e.g. `if (fn && fn(x))`), only retain a negative
+	// memo entry if `callee_t` is concrete/non-nullable so a pre-narrowing check cannot poison
+	// a later narrowed call check.
+	keep_negative_memo := is_flow_call || (callee_t != ct.TYPE_NONE && callee_t != ct.TYPE_UNKNOWN && (ct.store_flags(&c.store, callee_t) & {.Null, .Undefined}) == {} && ct.store_kind(&c.store, callee_t) != .Union)
+	resolved_sid := ct.SIG_ID_NONE
+	defer if can_memo {
+		if resolved_sid != ct.SIG_ID_NONE {
+			c.flow_state.call_effects_cache[key] = resolved_sid
+		} else if !keep_negative_memo {
+			delete_key(&c.flow_state.call_effects_cache, key)
+		}
+	}
+
 	if callee_t == ct.TYPE_NONE || callee_t == ct.TYPE_ANY || callee_t == ct.TYPE_ERROR {
 		return {}, false
 	}
@@ -6990,6 +7121,7 @@ _get_call_effects_signature :: proc(
 		if arg_count >= int(sp_val.min_arg_count) && (sp_val.has_rest || arg_count <= len(sp_val.params)) {
 			// Instantiate generic predicate signature using explicit or inferred type arguments.
 			cand_sig := sp_val
+			cand_sid := sid
 			if len(sp_val.type_params) > 0 {
 				tparams_stack: [8]ct.Type_Id = ---
 				tparams_copy, tp_heap := _stack_or_heap_copy(sp_val.type_params, tparams_stack[:], c.heap_alloc)
@@ -7022,6 +7154,7 @@ _get_call_effects_signature :: proc(
 						inst_sid := instantiate_signature(c, sid, mapper, true)
 						if inst_sp := ct.store_signature(&c.store, inst_sid); inst_sp != nil {
 							cand_sig = inst_sp^
+							cand_sid = inst_sid
 						}
 					}
 				} else if c.flow_state.eval_depth < MAX_FLOW_EVAL_DEPTH {
@@ -7038,6 +7171,7 @@ _get_call_effects_signature :: proc(
 						inst_sid := instantiate_signature(c, sid, mapper, true)
 						if inst_sp := ct.store_signature(&c.store, inst_sid); inst_sp != nil {
 							cand_sig = inst_sp^
+							cand_sid = inst_sid
 						}
 					} else {
 						if inferred != nil {
@@ -7057,6 +7191,7 @@ _get_call_effects_signature :: proc(
 			if is_overloaded && !_validate_call_effects_args(c, file_id, cand_sig, call.arguments) {
 				continue
 			}
+			resolved_sid = cand_sid
 			return cand_sig, true
 		}
 	}
@@ -7697,45 +7832,40 @@ _is_const_alias_valid_at_flow :: proc(w: ^_Flow_Walk, vd: ^ast.Variable_Declarat
 		}
 		return false
 	}
-	// For mutable member targets (`this.#db.inTransaction`, `obj.prop`), do NOT propagate a saved
-	// boolean alias across `try/catch`, branches, loops, calls, or intervening assignments.
+	// Match TypeScript's `isConstantReference`: const-alias narrowing for member targets
+	// (`obj.prop`, `this.prop`) ONLY applies when the base is a constant reference (`this`,
+	// `const`, or non-mutated local/param) AND every traversed property is `readonly`.
 	if w.target.prop_len > 0 {
-		f := w.f
-		if w.cur_flow == binder.FLOW_ID_NONE || int(vd.id) >= len(f.node_flow) {
+		cur_t := ct.TYPE_NONE
+		if _flow_target_is_this(w.target) {
+			cur_t = w.c.cur_this_type
+		} else if _flow_target_is_symbol(w.target) {
+			base_sym := binder.get_symbol(w.c.pb, w.target.base_sym)
+			if base_sym == nil {
+				return false
+			}
+			if (.Const_Variable not_in base_sym.flags) && _is_symbol_mutated_in_file(w.c, w.file_id, w.target.base_sym) {
+				return false
+			}
+			cur_t = get_type_of_symbol(w.c, w.target.base_sym)
+		} else {
 			return false
 		}
-		vd_flow := f.node_flow[vd.id]
-		cur := w.cur_flow
-		for _ in 0 ..< 64 {
-			if cur == binder.FLOW_ID_NONE || int(cur) >= len(f.flow_nodes) {
-				return false
-			}
-			if cur == vd_flow {
-				return true
-			}
-			fn := f.flow_nodes[cur]
-			if .Assignment in fn.flags {
-				if fn.node == vd.id {
-					return true
-				}
-				if fn.node != syntax.NODE_ID_NONE && int(fn.node) < len(f.nodes) {
-					if expr, is_e := _ast_node_to_expr(f.nodes[fn.node]); is_e {
-						lt := _extract_flow_target(w.c, w.file_id, expr)
-						if _flow_target_eq(w.target, lt) || _flow_target_is_prefix(lt, w.target) {
-							return false
-						}
-					}
-				}
-				cur = binder.flow_node_antecedent(fn)
-				continue
-			}
-			if .Call in fn.flags || .Start in fn.flags || .Unreachable in fn.flags ||
-				.Loop_Label in fn.flags || .Branch_Label in fn.flags || .Reduce_Label in fn.flags {
-				return false
-			}
-			cur = binder.flow_node_antecedent(fn)
+		if cur_t == ct.TYPE_NONE || cur_t == ct.TYPE_ANY || cur_t == ct.TYPE_ERROR {
+			return false
 		}
-		return false
+		for i in 0 ..< int(w.target.prop_len) {
+			if w.target.prop_syms[i] != binder.SYMBOL_ID_NONE {
+				return false
+			}
+			nn, _ := ct.get_non_nullable_type(&w.c.store, cur_t)
+			prop, found := get_property_of_type(w.c, nn, w.target.prop_chain[i])
+			if !found || (.Readonly not_in prop.flags) {
+				return false
+			}
+			cur_t = prop.type_id
+		}
+		return true
 	}
 	return true
 }

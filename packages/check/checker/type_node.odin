@@ -2682,7 +2682,7 @@ _type_from_conditional_type :: proc(
 	if n == nil {
 		return ct.TYPE_ERROR
 	}
-	can_cache := (c.diags != nil || file_id != c.cur_file) &&
+	can_cache := (c.diags != nil || !c.has_diag_bag || file_id != c.cur_file) &&
 		c.cond_flow_active_len == 0 &&
 		(c.cur_this_type == ct.TYPE_NONE || _is_top_level_type_alias_node(c, file_id, n.id))
 	if can_cache {
@@ -2821,7 +2821,7 @@ _type_from_mapped_type :: proc(
 	if n == nil || n.type_parameter == nil {
 		return ct.TYPE_ERROR
 	}
-	can_cache := (c.diags != nil || file_id != c.cur_file) && c.resolving_type_alias_depth == 0 &&
+	can_cache := (c.diags != nil || !c.has_diag_bag || file_id != c.cur_file) && c.resolving_type_alias_depth == 0 &&
 		c.cond_flow_active_len == 0 &&
 		(c.cur_this_type == ct.TYPE_NONE || _is_top_level_type_alias_node(c, file_id, n.id))
 	if can_cache {

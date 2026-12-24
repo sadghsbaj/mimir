@@ -2650,3 +2650,66 @@ test_program_embedded_libs_dom_isolation_reference_lib_and_bg_preload :: proc(t:
 		testing.expect_value(t, len(p.root_file_ids), 5)
 	}
 }
+
+// Regression test for P0 #1 (Astro-Eco OOM): `"include": [".astro/types.d.ts", "**/*"], "exclude": ["dist"]`
+// with a `node_modules/` tree AND symlink loops inside both `node_modules/` and `src/`.
+// Both native Linux and portable walkers MUST prune `node_modules/` & `dist/`, avoid symlink loops,
+// and discover ONLY `.astro/types.d.ts` and `src/index.ts`.
+@(test)
+test_walk_tsconfig_dir_excludes_node_modules_with_explicit_exclude_and_symlink_loop :: proc(t: ^testing.T) {
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-prog-astro-oom-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove_all(tmp_dir)
+
+	src_dir := fmt.tprintf("%s/src", tmp_dir)
+	astro_dir := fmt.tprintf("%s/.astro", tmp_dir)
+	dist_dir := fmt.tprintf("%s/dist", tmp_dir)
+	nm_pkg_dir := fmt.tprintf("%s/node_modules/pkg", tmp_dir)
+	testing.expect_value(t, os.make_directory_all(src_dir), nil)
+	testing.expect_value(t, os.make_directory_all(astro_dir), nil)
+	testing.expect_value(t, os.make_directory_all(dist_dir), nil)
+	testing.expect_value(t, os.make_directory_all(nm_pkg_dir), nil)
+
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/index.ts", src_dir), "export const x = 1;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/types.d.ts", astro_dir), "declare const __ASTRO__: boolean;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/out.ts", dist_dir), "export const d = 2;\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/index.ts", nm_pkg_dir), "export const nm = 3;\n"), nil)
+	// Symlink loops inside both `src/` and `node_modules/pkg/` (must never loop or enter).
+	testing.expect_value(t, os.symlink(tmp_dir, fmt.tprintf("%s/self_loop", src_dir)), nil)
+	testing.expect_value(t, os.symlink(tmp_dir, fmt.tprintf("%s/nm_loop", nm_pkg_dir)), nil)
+
+	tc_path := fmt.tprintf("%s/tsconfig.json", tmp_dir)
+	testing.expect_value(t, os.write_entire_file(tc_path, `{
+		"include": [".astro/types.d.ts", "**/*"],
+		"exclude": ["dist"]
+	}`), nil)
+
+	ts_arena: arena.Arena
+	testing.expect_value(t, arena.init(&ts_arena), nil)
+	defer arena.destroy(&ts_arena)
+
+	ts_res := tsconfig.load_tsconfig(&ts_arena, tc_path, nil)
+	testing.expect(t, !ts_res.has_errors)
+
+	hits_native, err_n := make([dynamic]string, 0, 8, context.allocator)
+	testing.expect_value(t, err_n, nil)
+	defer delete(hits_native)
+	_walk_tsconfig_dir(&ts_arena, &ts_res.config, tmp_dir, "", nil, &hits_native, context.allocator)
+
+	hits_portable, err_p := make([dynamic]string, 0, 8, context.allocator)
+	testing.expect_value(t, err_p, nil)
+	defer delete(hits_portable)
+	_walk_tsconfig_dir_portable(&ts_arena, &ts_res.config, tmp_dir, "", nil, &hits_portable, context.allocator)
+
+	testing.expect_value(t, len(hits_native), 2)
+	testing.expect_value(t, len(hits_portable), 2)
+	for h in hits_native {
+		testing.expect(t, !strings.contains(h, "node_modules"), "native walker must skip node_modules")
+		testing.expect(t, !strings.contains(h, "/dist/"), "native walker must skip dist")
+	}
+	for h in hits_portable {
+		testing.expect(t, !strings.contains(h, "node_modules"), "portable walker must skip node_modules")
+		testing.expect(t, !strings.contains(h, "/dist/"), "portable walker must skip dist")
+	}
+}

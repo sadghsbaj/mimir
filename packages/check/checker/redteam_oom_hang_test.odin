@@ -581,3 +581,107 @@ test_redteam_rt2_p1_check_expr_preserves_active_instantiation_budget :: proc(t: 
 	c.flow_state.eval_depth = 0
 	testing.expect_value(t, c.instantiation_count, 0)
 }
+
+// P0 #2 Regression (Zustand `tests/devtools.test.tsx` exponential CFA/Flow_Call OOM & hang):
+// Sequential chained/curried calls referencing shared bindings (`createStore(wrap(...))` +
+// `expect(connector.connect).toHaveBeenCalledWith(...)`) previously triggered exponential
+// `_get_call_effects_signature` -> `_eval_flow_expr_type` -> `check_expr` -> CFA recursion,
+// especially when `Checker` was initialized with `diags == nil` (as in type-aware linting)
+// or when an earlier call emitted an overload diagnostic (leaving `node_types` uncached).
+// Must stay strictly O(N) (< 250ms, < 32 MiB, zero OOM) in BOTH `diags != nil` and `diags == nil` modes,
+// while preserving assertion and `never`-returning dotted-name call effects!
+@(test)
+test_redteam_p0_sequential_flow_calls_and_nil_diags_cache_no_hang :: proc(t: ^testing.T) {
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	defer strings.builder_destroy(&b)
+
+	strings.write_string(&b, `
+interface Box<T> { get(): T; set(v: T): void; }
+declare function wrap<T>(fn: () => T, opts?: { enabled?: boolean; name?: string; store?: string; foo?: string }): () => T;
+declare function createStore<T>(init: () => T): Box<T>;
+declare function createStore<T>(): (init: () => T) => Box<T>;
+declare function expect<T>(v: T): {
+  toHaveBeenCalledTimes(n: number): void;
+  toHaveBeenNthCalledWith(n: number, ...args: unknown[]): void;
+};
+declare function assertDefined<T>(v: T | undefined): asserts v is T;
+declare function failNever(): never;
+
+const connector = { connect: (opts: unknown) => opts };
+
+function testSequentialCalls() {
+  const name1 = "g1";
+  const name2 = "g2";
+  const opt1 = { name: name1, store: "s1", foo: "b1" };
+  const opt2 = { name: name2, store: "s2", foo: "b2" };
+  const init1 = { count: 0 };
+  const init2 = { count: 1 };
+`)
+	for i in 0 ..< 24 {
+		fmt.sbprintf(&b, "  createStore(wrap(() => init%d, {{ enabled: true, ...opt%d }}));\n", (i % 2) + 1, (i % 2) + 1)
+		fmt.sbprintf(&b, "  createStore<{{ count: number }}>()(wrap(() => init%d, {{ enabled: true, ...opt%d }}));\n", (i % 2) + 1, (i % 2) + 1)
+		fmt.sbprintf(&b, "  expect(connector.connect).toHaveBeenCalledTimes(%d);\n", i + 1)
+		fmt.sbprintf(&b, "  expect(connector.connect).toHaveBeenNthCalledWith(%d, {{ foo: opt%d.foo, name: name%d }});\n", i + 1, (i % 2) + 1, (i % 2) + 1)
+	}
+	strings.write_string(&b, `
+  let maybeNum: number | undefined = 42;
+  assertDefined(maybeNum);
+  const definiteNum: number = maybeNum;
+  void definiteNum;
+}
+
+function testNeverReturn(flag: boolean): number {
+  if (flag) {
+    failNever();
+  }
+  return 1;
+}
+void testSequentialCalls;
+void testNeverReturn;
+`)
+	src := strings.to_string(b)
+
+	// 1. Standard mode (`diags != nil`): fast, bounded, zero errors (assertion & never still work!).
+	{
+		t0 := time.now()
+		res := _rtoh_check_single(t, src)
+		defer check_memory_result_destroy(&res)
+		elapsed_ms := time.duration_milliseconds(time.since(t0))
+		est_bytes := checker_estimated_bytes(res.checker)
+
+		_rtoh_expect_no_errors(t, &res)
+		testing.expectf(t, elapsed_ms < 250.0, "sequential flow calls (diags != nil) took %.1fms (expected <250ms)", elapsed_ms)
+		testing.expectf(t, est_bytes < uint(32 * mem.Megabyte), "sequential flow calls (diags != nil) used %d bytes (expected <32 MiB)", est_bytes)
+		testing.expect(t, !res.checker.oom, "must not OOM")
+	}
+
+	// 2. Diagnostics-disabled mode (`diags == nil`, as used by `lint_checked_program`):
+	//    MUST cache `node_types` and stay equally fast and bounded!
+	{
+		files := [1]program.Memory_File{{path = "/redteam_nil_diags.ts", content = src}}
+		roots := [1]string{"/redteam_nil_diags.ts"}
+		prog, _ := program.program_load_memory(files[:], roots[:], program.default_load_config(), context.allocator)
+		testing.expect(t, prog != nil, "program_load_memory failed")
+		if prog != nil {
+			defer program.program_destroy(prog)
+			chk: Checker
+			init_err := checker_init(&chk, prog, nil, context.allocator)
+			testing.expect_value(t, init_err, nil)
+			if init_err == nil {
+				defer checker_destroy(&chk)
+				t0 := time.now()
+				for meta in prog.files {
+					if meta.kind == .Root {
+						check_file(&chk, meta.file_id)
+					}
+				}
+				elapsed_ms := time.duration_milliseconds(time.since(t0))
+				est_bytes := checker_estimated_bytes(&chk)
+				testing.expectf(t, elapsed_ms < 250.0, "sequential flow calls (diags == nil) took %.1fms (expected <250ms)", elapsed_ms)
+				testing.expectf(t, est_bytes < uint(32 * mem.Megabyte), "sequential flow calls (diags == nil) used %d bytes (expected <32 MiB)", est_bytes)
+				testing.expect(t, !chk.oom, "diags == nil mode must not OOM")
+			}
+		}
+	}
+}

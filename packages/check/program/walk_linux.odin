@@ -87,6 +87,13 @@ _Walk_Work_Item :: struct {
 	depth:   int,
 }
 
+@(private = "file")
+_Walk_Dev_Ino :: struct {
+	dev_major: u32,
+	dev_minor: u32,
+	ino:       u64,
+}
+
 // Fast Linux directory discovery using `getdents64` + `d_type`, avoiding per-entry `statx` /
 // `readlink` syscalls for regular files and subdirectories while falling back to `statx` for
 // `DT_UNKNOWN` and `DT_LNK` entries to preserve exact OS and symlink semantics.
@@ -120,6 +127,12 @@ _walk_tsconfig_dir :: proc(
 	}
 	defer delete(subdirs)
 
+	visited_dirs, vd_err := make(map[_Walk_Dev_Ino]struct{}, 64, scratch_alloc)
+	if vd_err != .None {
+		return
+	}
+	defer delete(visited_dirs)
+
 	if _, app_err := append(&work, _Walk_Work_Item{
 		abs_dir = abs_dir,
 		rel_dir = rel_dir,
@@ -140,9 +153,28 @@ _walk_tsconfig_dir :: proc(
 			continue
 		}
 
-		fd, open_err := linux.open(dir_cstr, {.DIRECTORY, .CLOEXEC})
+		open_flags := linux.Open_Flags{.DIRECTORY, .CLOEXEC}
+		if item.depth > 0 {
+			open_flags += {.NOFOLLOW}
+		}
+		fd, open_err := linux.open(dir_cstr, open_flags)
 		if open_err != .NONE {
 			continue
+		}
+
+		// Track visited `(dev, ino)` directories so symlink/bind-mount loops can never cycle.
+		dir_st: linux.Statx = ---
+		if linux.statx(fd, "", {.EMPTY_PATH}, {.INO}, &dir_st) == .NONE && dir_st.ino != 0 {
+			dir_key := _Walk_Dev_Ino{
+				dev_major = dir_st.dev_major,
+				dev_minor = dir_st.dev_minor,
+				ino       = u64(dir_st.ino),
+			}
+			if dir_key in visited_dirs {
+				_ = linux.close(fd)
+				continue
+			}
+			visited_dirs[dir_key] = {}
 		}
 
 		clear(&subdirs)

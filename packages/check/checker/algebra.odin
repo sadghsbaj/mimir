@@ -3964,7 +3964,7 @@ _eval_conditional_loop :: proc(
 			// it under `mapper = NONE`) so nested conditionals allocate ZERO per-step nodes and
 			// preserve canonical `origin` for `cond_inst_cache`!
 			if next_cond_ast, is_cond := unwrapped.(^ast.Ts_Conditional_Type); is_cond && next_cond_ast != nil {
-				can_cache_root := (c.diags != nil || branch_file != c.cur_file) &&
+				can_cache_root := (c.diags != nil || !c.has_diag_bag || branch_file != c.cur_file) &&
 					c.cond_flow_active_len == 0 &&
 					(c.cur_this_type == ct.TYPE_NONE || _is_top_level_type_alias_node(c, branch_file, next_cond_ast.id))
 				if can_cache_root {

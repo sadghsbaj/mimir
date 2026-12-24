@@ -3480,6 +3480,12 @@ _fs_hooks_as_file_reader :: proc(path: string, alloc: mem.Allocator, ud: rawptr)
 @(private = "package")
 MAX_WALK_DEPTH :: 256
 
+@(private = "file")
+_Portable_Dir_Id :: struct {
+	dev: u64,
+	ino: u128,
+}
+
 @(private = "package")
 _walk_tsconfig_dir_portable :: proc(
 	a: ^arena.Arena,
@@ -3491,8 +3497,38 @@ _walk_tsconfig_dir_portable :: proc(
 	scratch_alloc: mem.Allocator,
 	depth: int = 0,
 ) {
+	visited, v_err := make(map[_Portable_Dir_Id]struct{}, 32, scratch_alloc)
+	if v_err != .None {
+		return
+	}
+	defer delete(visited)
+	_walk_tsconfig_dir_portable_inner(a, cfg, abs_dir, rel_dir, extra_exts, out, &visited, scratch_alloc, depth)
+}
+
+@(private = "file")
+_walk_tsconfig_dir_portable_inner :: proc(
+	a: ^arena.Arena,
+	cfg: ^tsconfig.Tsconfig,
+	abs_dir: string,
+	rel_dir: string,
+	extra_exts: []string,
+	out: ^[dynamic]string,
+	visited: ^map[_Portable_Dir_Id]struct{},
+	scratch_alloc: mem.Allocator,
+	depth: int,
+) {
 	if depth >= MAX_WALK_DEPTH {
 		return
+	}
+	if dir_fi, stat_err := os.stat(abs_dir, scratch_alloc); stat_err == nil {
+		dir_id := _Portable_Dir_Id{dev = dir_fi.device, ino = dir_fi.inode}
+		os.file_info_delete(dir_fi, scratch_alloc)
+		if dir_id.ino != 0 {
+			if dir_id in visited^ {
+				return
+			}
+			visited^[dir_id] = {}
+		}
 	}
 	entries, err := os.read_all_directory_by_path(abs_dir, scratch_alloc)
 	if err != nil {
@@ -3527,7 +3563,7 @@ _walk_tsconfig_dir_portable :: proc(
 			if tsconfig.tsconfig_is_dir_excluded(cfg, child_rel) {
 				continue
 			}
-			_walk_tsconfig_dir_portable(a, cfg, child_abs, child_rel, extra_exts, out, scratch_alloc, depth + 1)
+			_walk_tsconfig_dir_portable_inner(a, cfg, child_abs, child_rel, extra_exts, out, visited, scratch_alloc, depth + 1)
 		} else if fi.type == .Regular || (fi.type == .Symlink && os.is_file(child_abs)) {
 			if tsconfig.tsconfig_matches_file_with_extensions(cfg, child_rel, extra_exts) {
 				_, _ = append(out, child_abs)

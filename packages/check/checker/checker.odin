@@ -410,6 +410,7 @@ Checker :: struct {
 	reverse_infer_depth:      int,
 	reverse_infer_steps:      int,
 	in_array_literal_depth:   int,
+	has_diag_bag:             bool,
 	complexity_limit_emitted: bool,
 	oom:                      bool,
 
@@ -451,6 +452,7 @@ checker_init :: proc(
 	c.pb = &prog.pb
 	c.opts = prog.options
 	c.diags = diags
+	c.has_diag_bag = diags != nil
 	c.cur_file = binder.FILE_ID_NONE
 
 	checker_arena_opts := arena.Arena_Options{

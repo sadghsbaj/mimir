@@ -1,7 +1,9 @@
 #+vet explicit-allocators
 package tsconfig
 
-// Default excluded directory segments applied when tsconfig has no explicit `exclude`.
+// Default excluded directory segments applied when tsconfig has no explicit `exclude`,
+// and always excluded from wildcard (`*`, `?`, `**`) `include` expansion (matching TypeScript's
+// `vfsmatch` `IS_PACKAGE_FOLDER` rules).
 @(rodata)
 DEFAULT_EXCLUDE_DIRS := [3]string{
 	"node_modules",
@@ -72,7 +74,27 @@ is_dts_file :: proc "contextless" (path: string) -> bool {
 	return false
 }
 
-// Return true iff any path segment of `path` is `node_modules`, `bower_components`, or `jspm_packages`.
+// Return true iff single path segment `seg` is a default-excluded package folder
+// (`node_modules`, `bower_components`, `jspm_packages`, ASCII case-insensitive).
+@(private = "file", require_results)
+is_default_excluded_segment :: proc "contextless" (seg: string) -> bool {
+	for ex in DEFAULT_EXCLUDE_DIRS {
+		if len(seg) == len(ex) && ascii_eq_fold(seg, ex) {
+			return true
+		}
+	}
+	return false
+}
+
+// Return true iff single path segment `seg` is excluded from wildcard `include` expansion
+// (`node_modules`, `bower_components`, `jspm_packages` case-insensitive, or `.git`).
+@(private = "file", require_results)
+is_wildcard_excluded_dir_segment :: proc "contextless" (seg: string) -> bool {
+	return is_default_excluded_segment(seg) || seg == ".git"
+}
+
+// Return true iff any path segment of `path` is `node_modules`, `bower_components`, or `jspm_packages`
+// (ASCII case-insensitive).
 @(require_results)
 is_default_excluded :: proc "contextless" (path: string) -> bool {
 	i := 0
@@ -88,11 +110,32 @@ is_default_excluded :: proc "contextless" (path: string) -> bool {
 		for i < n && !is_path_sep(path[i]) {
 			i += 1
 		}
-		seg := path[start:i]
-		for ex in DEFAULT_EXCLUDE_DIRS {
-			if seg == ex {
-				return true
-			}
+		if is_default_excluded_segment(path[start:i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// Return true iff any path segment of `path` is excluded from wildcard `include` expansion
+// (`node_modules`, `bower_components`, `jspm_packages`, or `.git`).
+@(private = "file", require_results)
+has_wildcard_excluded_dir_segment :: proc "contextless" (path: string) -> bool {
+	i := 0
+	n := len(path)
+	for i < n {
+		for i < n && is_path_sep(path[i]) {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && !is_path_sep(path[i]) {
+			i += 1
+		}
+		if is_wildcard_excluded_dir_segment(path[start:i]) {
+			return true
 		}
 	}
 	return false
@@ -145,19 +188,40 @@ glob_match_with_base :: proc "contextless" (base_dir: string, pattern: string, p
 
 // Return true iff every possible file inside project-relative directory `rel_dir` is excluded
 // by `cfg` (safe to prune during directory traversal without skipping any non-excluded files).
+// Matches TypeScript `vfsmatch` rules: package/VCS folders (`node_modules`, `bower_components`,
+// `jspm_packages`, `.git`) are ALWAYS pruned unless explicitly named by a literal segment in
+// `cfg.include`, even when `cfg.exclude` is explicitly set (e.g. `"exclude": ["dist"]`).
 @(require_results)
 tsconfig_is_dir_excluded :: proc "contextless" (cfg: ^Tsconfig, rel_dir: string) -> bool {
 	if cfg == nil || len(rel_dir) == 0 {
 		return false
 	}
-	if !cfg.has_exclude {
-		return is_default_excluded(rel_dir)
-	}
-	for ex in cfg.exclude {
-		if exclude_pattern_prunes_dir(cfg.config_dir, ex, rel_dir) {
+	if cfg.has_exclude {
+		for ex in cfg.exclude {
+			if exclude_pattern_prunes_dir(cfg.config_dir, ex, rel_dir) {
+				return true
+			}
+		}
+	} else {
+		if is_default_excluded(rel_dir) {
 			return true
 		}
 	}
+
+	// Wildcard `include` patterns (including implicit `**/*`) never descend into package/VCS dirs
+	// unless an `include` pattern explicitly names the directory as a literal segment.
+	if has_wildcard_excluded_dir_segment(rel_dir) {
+		if !cfg.has_include {
+			return true
+		}
+		for inc in cfg.include {
+			if glob_match_include_dir_prefix(cfg.config_dir, inc, rel_dir) {
+				return false
+			}
+		}
+		return true
+	}
+
 	return false
 }
 
@@ -217,11 +281,14 @@ tsconfig_matches_file_with_extensions :: proc "contextless" (
 	}
 
 	// 4. Check inclusions (default `**/*` when neither `files` nor `include` is set).
+	//    Per TypeScript `vfsmatch`, wildcard `include` segments (`*`, `?`, `**`) NEVER match
+	//    package/VCS folders (`node_modules`, `bower_components`, `jspm_packages`, `.git`)
+	//    even when `exclude` is explicitly specified without `"node_modules"`.
 	if !cfg.has_include {
-		return true
+		return !has_wildcard_excluded_dir_segment(rel_path)
 	}
 	for inc in cfg.include {
-		if glob_match_with_base(cfg.config_dir, inc, rel_path) {
+		if glob_match_include_with_base(cfg.config_dir, inc, rel_path) {
 			return true
 		}
 	}
@@ -483,6 +550,129 @@ segment_has_file_ext :: proc "contextless" (seg: string) -> bool {
 		}
 	}
 	return false
+}
+
+// Include-mode glob matcher implementing TypeScript `vfsmatch` package/VCS folder rules:
+// wildcard segments (`*`, `?`, `**`) reject `node_modules`, `bower_components`, `jspm_packages`,
+// and `.git`, while literal segments match them explicitly (e.g. `"node_modules/foo/**"`).
+@(private = "file", require_results)
+glob_match_include_with_base :: proc "contextless" (base_dir: string, pattern: string, path: string) -> bool {
+	if len(pattern) == 0 || len(path) == 0 {
+		return false
+	}
+
+	MAX_SEGS :: 64
+	pat_segs: [MAX_SEGS]string = ---
+	path_segs: [MAX_SEGS]string = ---
+
+	pn, pat_is_abs, implicit_dir := resolve_pattern_segments(base_dir, pattern, pat_segs[:])
+	sn, path_is_abs := resolve_path_segments(base_dir, path, path_segs[:])
+
+	if pn == 0 || sn == 0 || pat_is_abs != path_is_abs {
+		return false
+	}
+
+	if implicit_dir {
+		if pn + 2 <= MAX_SEGS {
+			pat_segs[pn] = "**"
+			pat_segs[pn + 1] = "*"
+			pn += 2
+		} else if pn < MAX_SEGS {
+			pat_segs[pn] = "**"
+			pn += 1
+		}
+	}
+
+	return match_include_segments(pat_segs[:pn], path_segs[:sn], prefix_only = false)
+}
+
+// Prefix-only variant of `glob_match_include_with_base` used by `tsconfig_is_dir_excluded`
+// to test whether an include pattern can match any descendant inside `rel_dir`.
+@(private = "file", require_results)
+glob_match_include_dir_prefix :: proc "contextless" (base_dir: string, pattern: string, rel_dir: string) -> bool {
+	if len(pattern) == 0 || len(rel_dir) == 0 {
+		return false
+	}
+
+	MAX_SEGS :: 64
+	pat_segs: [MAX_SEGS]string = ---
+	dir_segs: [MAX_SEGS]string = ---
+
+	pn, pat_is_abs, implicit_dir := resolve_pattern_segments(base_dir, pattern, pat_segs[:])
+	dn, dir_is_abs := resolve_path_segments(base_dir, rel_dir, dir_segs[:])
+
+	if pn == 0 || dn == 0 || pat_is_abs != dir_is_abs {
+		return false
+	}
+
+	if implicit_dir {
+		if pn + 2 <= MAX_SEGS {
+			pat_segs[pn] = "**"
+			pat_segs[pn + 1] = "*"
+			pn += 2
+		} else if pn < MAX_SEGS {
+			pat_segs[pn] = "**"
+			pn += 1
+		}
+	}
+
+	return match_include_segments(pat_segs[:pn], dir_segs[:dn], prefix_only = true)
+}
+
+// Iterative O(P*S) segment matcher for `include` patterns that enforces TypeScript's rule
+// that `**` and wildcard (`*`/`?`) segments never match package/VCS folders while literal
+// segments do.
+@(private = "file", require_results)
+match_include_segments :: proc "contextless" (pat: []string, path: []string, prefix_only: bool) -> bool {
+	pi := 0
+	si := 0
+	dstar_pi := -1
+	dstar_si := -1
+
+	for si < len(path) {
+		if pi < len(pat) && pat[pi] == "**" {
+			dstar_pi = pi
+			dstar_si = si
+			pi += 1
+		} else if pi < len(pat) {
+			pseg := pat[pi]
+			sseg := path[si]
+			matched := false
+			if seg_has_wildcard(pseg) {
+				if !is_wildcard_excluded_dir_segment(sseg) {
+					matched = match_single_segment(pseg, sseg)
+				}
+			} else {
+				matched = (pseg == sseg)
+			}
+			if matched {
+				pi += 1
+				si += 1
+				continue
+			}
+			if dstar_pi != -1 && !is_wildcard_excluded_dir_segment(path[dstar_si]) {
+				dstar_si += 1
+				si = dstar_si
+				pi = dstar_pi + 1
+			} else {
+				return false
+			}
+		} else if dstar_pi != -1 && !is_wildcard_excluded_dir_segment(path[dstar_si]) {
+			dstar_si += 1
+			si = dstar_si
+			pi = dstar_pi + 1
+		} else {
+			return false
+		}
+	}
+
+	if prefix_only {
+		return true
+	}
+	for pi < len(pat) && pat[pi] == "**" {
+		pi += 1
+	}
+	return pi == len(pat)
 }
 
 // Iterative O(P*S) worst-case segment sequence matcher supporting `**` segments.
