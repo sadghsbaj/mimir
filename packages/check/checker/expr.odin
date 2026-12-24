@@ -780,11 +780,7 @@ _check_ident_ref :: proc(
 
 	declared_t := get_type_of_symbol(c, sym_id)
 	if narrow && !c.flow_state.in_typeof {
-		flow_t := get_flow_type_of_reference(c, file_id, ref.id, sym_id, declared_t)
-		if flow_t == ct.TYPE_NEVER && declared_t != ct.TYPE_NEVER {
-			return ct.TYPE_SILENT_NEVER
-		}
-		return flow_t
+		return get_flow_type_of_reference(c, file_id, ref.id, sym_id, declared_t)
 	}
 	return declared_t
 }
@@ -2389,8 +2385,11 @@ _check_array_expr :: proc(
 		if ctx_arr_elem != ct.TYPE_NONE && !_is_multi_array_union_context(c, contextual) {
 			return make_array_type(c, ctx_arr_elem, false)
 		}
-		if !c.opts.strict_null_checks && c.in_array_literal_depth == 1 {
-			return make_array_type(c, ct.TYPE_ANY, false)
+		if !c.opts.strict_null_checks {
+			if c.in_array_literal_depth == 1 {
+				return make_array_type(c, ct.TYPE_ANY, false)
+			}
+			return make_array_type(c, ct.TYPE_UNDEFINED, false)
 		}
 		return make_array_type(c, ct.TYPE_NEVER, false)
 	}
@@ -5640,8 +5639,17 @@ _check_logical_expr :: proc(
 		_check_expr_truthiness(c, file_id, e.left, lt)
 	}
 	rhs_ctx := contextual
-	if rhs_ctx == ct.TYPE_NONE && (e.op == .Or || e.op == .Coalesce) && _expr_can_receive_logical_context(e.right) {
-		if e.op == .Coalesce || !ct.is_falsy_type(&c.store, lt) {
+	if (e.op == .Or || e.op == .Coalesce) && _expr_can_receive_logical_context(e.right) {
+		use_lhs_ctx := rhs_ctx == ct.TYPE_NONE
+		if !use_lhs_ctx {
+			if fn_e, is_fn := ast.expr_without_parens(e.right).(^ast.Arrow_Function_Expr); is_fn && fn_e != nil {
+				req_n := len(fn_e.params.items) if fn_e.params != nil else 0
+				if _extract_contextual_call_sig(c, rhs_ctx, req_n) == ct.SIG_ID_NONE {
+					use_lhs_ctx = true
+				}
+			}
+		}
+		if use_lhs_ctx && (e.op == .Coalesce || !ct.is_falsy_type(&c.store, lt)) {
 			nn_l, _ := ct.get_non_nullable_type(&c.store, lt)
 			nf := ct.store_flags(&c.store, nn_l)
 			if nn_l != ct.TYPE_NONE && (nf & ct.Type_Flags{.Any, .Unknown, .Never, .Error_Flag}) == {} {

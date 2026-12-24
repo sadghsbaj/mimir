@@ -738,3 +738,127 @@ test_r2c_c10_and_c11_oss_parity_fixes :: proc(t: ^testing.T) {
 		_fc5_expect_ok(t, &res)
 	}
 }
+
+@(test)
+test_r3b_official_ts_and_oss_expr_inference_fixes :: proc(t: ^testing.T) {
+	// FP 1: `contextuallyTypeAsyncFunctionReturnType.ts:79` — `await Promise.all(xs.filter(...).map(async e => [e, await f(e)]))`
+	// propagates tuple contextual return type through `PromiseLike` -> `Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }>`!
+	{
+		non_strict_nia := program.DEFAULT_LOAD_CONFIG
+		non_strict_nia.options = tsconfig.Compiler_Options{
+			strict_null_checks = false,
+			no_implicit_any    = true,
+			present            = {.Strict_Null_Checks, .No_Implicit_Any},
+		}
+		res := _fc5_check(`
+			interface ILocalExtension {
+				isApplicationScoped: boolean;
+				publisherId: string | null;
+			}
+			type Metadata = { updated: boolean };
+			declare function scanMetadata(local: ILocalExtension): Promise<Metadata | undefined>;
+			async function copyExtensions(fromExtensions: ILocalExtension[]): Promise<void> {
+				const extensions: [ILocalExtension, Metadata | undefined][] =
+					await Promise.all(
+						fromExtensions
+							.filter((e) => !e.isApplicationScoped)
+							.map(async (e) => [e, await scanMetadata(e)])
+					);
+				void extensions;
+			}
+			void copyExtensions;
+		`, non_strict_nia)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+
+	// FP 2 (`literalTypes2.ts:163`) & FP 3 (`unionAndIntersectionInference1.ts:16`):
+	// Fixing Pass-1 type params for Pass 2 sets `is_fixed = true` BEFORE resolving (widening `1` -> `number`
+	// in `g8(1, x => x + 1)`), while unfixed calls (`g1(1)`, `f(E.A)`) preserve literals and multi-callback
+	// calls (`destructure(value, text => 'string', y => 'other one')`) do not prematurely lock return param `r`!
+	{
+		res := _fc5_check(`
+			declare function g1<T>(x: T): T;
+			declare function g8<T>(x: T, f: (p: T) => T): T;
+			const x1: 1 = g1(1);
+			const x10: number = g8(1, x => x);
+			const x11: number = g8(1, x => x + 1);
+
+			interface Y { marker: Y }
+			declare var yVal: Y;
+			function destructure<a, r>(
+				something: a | Y,
+				haveValue: (value: a) => r,
+				haveY: (value: Y) => r
+			): r {
+				return something === yVal ? haveY(yVal) : haveValue(something as a);
+			}
+			declare var val: string | Y;
+			const res = destructure(val, text => "string", y => "other one");
+			const resStr: string = res;
+			void [x1, x10, x11, resStr];
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+
+	// FP 4 (`typeParameterAsTypeParameterConstraint.ts:19`):
+	// Regularize inferred type argument before checking `U extends T` so `foo({ x: 1 }, { x: 2, y: 3 })`
+	// succeeds without false excess-property clamping, while `foo({ x: 1 }, { y: 3 })` still fails!
+	{
+		res := _fc5_check(`
+			function foo<T, U extends T>(x: T, y: U): U { return y; }
+			const r3 = foo({ x: 1 }, { x: 2, y: 3 });
+			const yNum: number = r3.y;
+			void yNum;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+
+		bad := _fc5_check(`
+			function foo<T, U extends T>(x: T, y: U): U { return y; }
+			const rBad = foo({ x: 1 }, { y: 3 });
+			void rBad;
+		`)
+		defer check_memory_result_destroy(&bad)
+		_fc5_expect_code(t, &bad, diag.DIAG_T_EXCESS_PROPERTY)
+	}
+
+	// Bonus OSS polish:
+	// 1) Kysely `parse-json-results-plugin.ts:102`: logical `||` fallback arrow inside generic `freeze({...})`
+	// 2) Zod `v3/types.ts:3451,3457`: narrowed `.Substitution` (`Rest` narrowed from `Schema | null`) property access
+	{
+		res := _fc5_check(`
+			interface Opts {
+				objectStrategy?: "in-place" | "create";
+				reviver?: (key: string, value: unknown, context?: any) => unknown;
+			}
+			type ProcessedOpts = {
+				readonly [K in keyof Opts]-?: K extends "skipKeys" ? Record<string, true> : Opts[K];
+			};
+			declare function freeze<T>(obj: T): Readonly<T>;
+			function makeOpts(options: Opts = {}): ProcessedOpts {
+				return freeze({
+					objectStrategy: options.objectStrategy || "in-place",
+					reviver: options.reviver || ((_, value) => value),
+				});
+			}
+
+			interface Schema { _parse(input: string): { ok: boolean }; }
+			class TupleSchema<T extends [Schema, ...Schema[]] | [], Rest extends Schema | null = null> {
+				items!: T;
+				rest!: Rest;
+				parseAll(xs: string[]) {
+					return xs.map((x, idx) => {
+						const schema = this.items[idx] || this.rest;
+						if (!schema) return null;
+						return schema._parse(x);
+					});
+				}
+			}
+			void [makeOpts, TupleSchema];
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+}

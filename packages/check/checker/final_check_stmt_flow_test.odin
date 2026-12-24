@@ -770,3 +770,85 @@ void wrap;
 		_fc6_expect_ok(t, &res)
 	}
 }
+
+@(test)
+test_r3b_official_ts_flow_and_for_of_fixes :: proc(t: ^testing.T) {
+	// FN 1 (`typeGuardsWithInstanceOf.ts:8`): `I & RegExp` reduces to real `never` (not silent never),
+	// so `result.global` emits TS2339 (`property_not_exist` on `never`).
+	{
+		res := _fc6_check(t, `
+interface I { global: string; }
+declare var result: I;
+declare var result2: I;
+if (!(result instanceof RegExp)) {
+  result = result2;
+} else if (!result.global) {
+}
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
+	}
+
+	// Intersection of optional property with `undefined` (`intersectionOfUnionNarrowing.ts`):
+	// `({ a?: { aProp: string } } & { a: undefined }).a` must be `undefined` (not `never`)!
+	{
+		res := _fc6_check(t, `
+interface X {
+  a?: { aProp: string };
+  b?: { bProp: string };
+}
+type AorB = { a: object; b: undefined } | { a: undefined; b: object };
+declare const q: X & AorB;
+if (q.a !== undefined) {
+  const s: string = q.a.aProp;
+  void s;
+} else {
+  const s: string = q.b.bProp;
+  void s;
+}
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// FN 2 (`ES5For-of31.ts:3`): direct `[]` on `for-of` RHS under `!strictNullChecks` has
+	// element type `undefined` (not `any`), so destructuring `{ a: b = 1, b: a = "" }` emits TS2339,
+	// while `for (var x of [])` and `var arr = []; for ({ a: b = 1 } of arr)` stay valid.
+	{
+		cfg := program.DEFAULT_LOAD_CONFIG
+		cfg.options = tsconfig.Compiler_Options{
+			strict             = false,
+			strict_null_checks = false,
+			no_implicit_any    = false,
+			present            = {.Strict, .Strict_Null_Checks, .No_Implicit_Any},
+		}
+		files_err := [1]program.Memory_File{{path = "/fc6_forof_err.ts", content = `
+var a: string, b: number;
+for ({ a: b = 1, b: a = "" } of []) {
+  void a;
+  void b;
+}
+`}}
+		roots_err := [1]string{"/fc6_forof_err.ts"}
+		res_err := check_memory_files(files_err[:], roots_err[:], cfg)
+		defer check_memory_result_destroy(&res_err)
+		_fc6_expect_code(t, &res_err, diag.DIAG_T_PROPERTY_NOT_EXIST)
+
+		files_ok := [1]program.Memory_File{{path = "/fc6_forof_ok.ts", content = `
+var a: string, b: number;
+var arr = [];
+for ({ a: b = 1, b: a = "" } of arr) {
+  void a;
+  void b;
+}
+for (var x of []) {
+  var n: number = x;
+  void n;
+}
+`}}
+		roots_ok := [1]string{"/fc6_forof_ok.ts"}
+		res_ok := check_memory_files(files_ok[:], roots_ok[:], cfg)
+		defer check_memory_result_destroy(&res_ok)
+		_fc6_expect_ok(t, &res_ok)
+	}
+}

@@ -184,6 +184,7 @@ _Flow_Walk :: struct {
 	is_evolving:     bool,
 	is_evolving_any: bool,
 	bailed:          bool,
+	hard_never:      bool,
 }
 
 // Bitset of runtime JS facts used for typeof, nullish, and truthiness narrowing.
@@ -1073,6 +1074,12 @@ _run_flow_walk :: proc(
 	if res.type_id == ct.TYPE_SILENT_NEVER {
 		return declared_t
 	}
+	// Preserve real `TYPE_NEVER` when `instanceof` produces a disjoint-property `never`
+	// intersection (e.g. `I & RegExp` -> `TS2339: Property 'global' does not exist on type 'never'`),
+	// while keeping other CFA-narrowed `never` silent for downstream template/Svelte compatibility.
+	if res.type_id == ct.TYPE_NEVER && declared_t != ct.TYPE_NEVER && !w.hard_never {
+		return ct.TYPE_SILENT_NEVER
+	}
 	return res.type_id
 }
 
@@ -1109,6 +1116,9 @@ _run_evolving_array_walk :: proc(
 	elem_t := res.type_id
 	if w.bailed || elem_t == ct.TYPE_NONE || elem_t == ct.TYPE_SILENT_NEVER {
 		elem_t = ct.TYPE_NEVER
+	}
+	if !c.opts.strict_null_checks && elem_t == ct.TYPE_NEVER {
+		elem_t = ct.TYPE_ANY
 	}
 	return make_array_type(c, elem_t, false)
 }
@@ -4023,7 +4033,11 @@ _narrow_by_instanceof :: proc(
 			return ct.TYPE_NEVER
 		}
 	}
-	return _get_narrowed_type(c, cur_t, inst_t, assume_true, true)
+	res := _get_narrowed_type(c, cur_t, inst_t, assume_true, true)
+	if assume_true && res == ct.TYPE_NEVER && cur_t != ct.TYPE_NEVER {
+		w.hard_never = true
+	}
+	return res
 }
 
 @(private = "file", require_results)

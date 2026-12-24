@@ -1442,7 +1442,7 @@ infer_call_type_arguments :: proc(
 					// Bypass memo pre-pass so Pass 0 contextual return type flows into 0-param
 					// callbacks like `const f: () => "a" | "b" = identity(() => "a")` without widening!
 					can_memo = false
-				} else if has_concrete_return_ctx && _expr_is_compound_literal(a) {
+				} else if has_concrete_return_ctx && (_expr_is_compound_literal(a) || _expr_is_call_with_contextual_arg(a)) {
 					if _expr_is_empty_compound_literal(a) {
 						// Always bypass memo for empty `[]` / `{}` under a concrete return context
 						// so Pass 0 contextual typing flows into `reduce((acc, x) => ..., [])`!
@@ -1454,7 +1454,8 @@ infer_call_type_arguments :: proc(
 						}
 						if return_ctx_wants_literals {
 							// Bypass memo pre-pass only when the contextual return type expects literals/tuples
-							// (e.g. `const INVALID: { status: "aborted" } = Object.freeze({ status: "aborted" })`),
+							// (e.g. `const INVALID: { status: "aborted" } = Object.freeze({ status: "aborted" })`
+							// or `await Promise.all(xs.map(async e => [e, await f(e)]))`),
 							// preserving O(1) infer_memo hits on normal non-literal object/array generic calls.
 							can_memo = false
 						}
@@ -1718,7 +1719,7 @@ infer_call_type_arguments :: proc(
 					// into non-context-sensitive function or literal/empty-container arguments!
 					if has_concrete_return_ctx {
 						want_p0 := _expr_is_fn_like(a) || _expr_is_empty_compound_literal(a)
-						if !want_p0 && _expr_is_compound_literal(a) {
+						if !want_p0 && (_expr_is_compound_literal(a) || _expr_is_call_with_contextual_arg(a)) {
 							if !return_ctx_checked {
 								return_ctx_checked = true
 								return_ctx_wants_literals = _return_context_has_literal_or_tuple(c, contextual_return_type, 0)
@@ -1728,11 +1729,19 @@ infer_call_type_arguments :: proc(
 						if want_p0 {
 							p0_mapper := _build_partial_inference_mapper(c, tparams, infos, sig)
 							if p0_mapper != ct.MAPPER_ID_NONE {
-								target_to_inst := pass1_ctx if pass1_ctx != ct.TYPE_NONE else pt
-								p0_pt := instantiate_type(c, target_to_inst, p0_mapper)
-								if p0_pt != target_to_inst && p0_pt != ct.TYPE_NONE {
+								// Instantiate `pt` directly first so a Pass-0 inference for a naked type parameter
+								// (e.g. `Promise.all<T extends readonly unknown[] | []>(values: T)`) is NOT shadowed
+								// by `_pass1_arg_context` replacing `T` with its bare constraint `readonly unknown[] | []`!
+								p0_pt := instantiate_type(c, pt, p0_mapper)
+								if p0_pt != pt && p0_pt != ct.TYPE_NONE {
 									pass1_ctx = p0_pt
 									used_p0_ctx = true
+								} else if pass1_ctx != ct.TYPE_NONE {
+									p0_from_ctx := instantiate_type(c, pass1_ctx, p0_mapper)
+									if p0_from_ctx != pass1_ctx && p0_from_ctx != ct.TYPE_NONE {
+										pass1_ctx = p0_from_ctx
+										used_p0_ctx = true
+									}
 								}
 							}
 						}
@@ -1767,22 +1776,13 @@ infer_call_type_arguments :: proc(
 		}
 	}
 
-	// Fix all parameters that obtained direct/mapped candidates in Pass 1!
-	for &info in infos {
-		if _info_has_candidates(&info) && info.priority < u16(Inference_Priority.Return_Type) {
-			info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
-			info.is_fixed = true
-		}
-	}
-
 	// =========================================================================
 	// Pass 2: Context-Sensitive Arguments (Two-Phase Left-to-Right Fixing!)
 	// =========================================================================
-	// Collect context-sensitive arguments so Phase 2a checks callbacks whose unannotated
-	// parameters do NOT depend on unfixed type parameters first, and Phase 2b fixes any
-	// remaining referenced type parameters before checking dependent callbacks (matching
-	// TS §4.9.3 / tsgo `fixTypeParameter`: e.g. `foo((x) => 1, (x) => '')` fixes `T` to
-	// `unknown`, while `f((x) => x.toFixed(), (y) => y + 1)` infers `T = number` from arg 1!).
+	// Collect context-sensitive arguments first so Pass 1 candidates are ONLY fixed
+	// when a Pass 2 argument actually references them (matching `tsgo` `mapper.go:315`:
+	// `g1(1)` / `f(E.A)` stay unfixed & preserve literals, whereas `g8(1, x => x + 1)`
+	// sets `is_fixed = true` BEFORE resolving so `T` widens `1` -> `number`!).
 	_Pass2_Arg :: struct {
 		expr: ast.Expr,
 		pt:   ct.Type_Id,
@@ -1831,6 +1831,27 @@ infer_call_type_arguments :: proc(
 		}
 	}
 
+	// Fix Pass-1 parameters that are referenced by a Pass-2 argument's contextual parameter type!
+	// Set `is_fixed = true` BEFORE `_resolve_inference_info` (matching `tsgo` `mapper.go:320-322`)
+	// so fixed top-level literals widen (e.g. `g8(1, x => x + 1)` widens `T` from `1` to `number`).
+	if p2_count > 0 {
+		for &info in infos {
+			if _info_has_candidates(&info) && info.priority < u16(Inference_Priority.Return_Type) {
+				used_in_p2 := false
+				for j in 0 ..< p2_count {
+					if _type_mentions_target_tp(c, p2_args[j].pt, info.type_param, 0) {
+						used_in_p2 = true
+						break
+					}
+				}
+				if used_in_p2 {
+					info.is_fixed = true
+					info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
+				}
+			}
+		}
+	}
+
 	if p2_count == 1 {
 		expr := p2_args[0].expr
 		pt := p2_args[0].pt
@@ -1856,13 +1877,6 @@ infer_call_type_arguments :: proc(
 
 		if !_is_no_infer_type(c, pt) {
 			_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
-		}
-
-		for &info in infos {
-			if !info.is_fixed && _info_has_candidates(&info) && info.priority < u16(Inference_Priority.Return_Type) {
-				info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
-				info.is_fixed = true
-			}
 		}
 	} else if p2_count > 1 {
 		for phase in 0 ..< 2 {
@@ -1912,12 +1926,23 @@ infer_call_type_arguments :: proc(
 					_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
 				}
 
-				// Fix any newly inferred parameters immediately so subsequent chained callbacks
-				// (e.g. `pipe(10, x => x + 1, y => y.toString())`) receive their updated contextual type!
+				// Only fix newly inferred parameters that are actually referenced in a remaining
+				// callback's parameter types (e.g. `pipe(10, x => x + 1, y => y.toString())` fixes `B`,
+				// while `destructure(v, x => "string", y => "other one")` keeps `r` unfixed so both
+				// callbacks contribute candidates without premature literal locking!).
 				for &info in infos {
 					if !info.is_fixed && _info_has_candidates(&info) && info.priority < u16(Inference_Priority.Return_Type) {
-						info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
-						info.is_fixed = true
+						needed_by_later_param := false
+						for j in 0 ..< p2_count {
+							if !p2_args[j].done && _p2_arg_params_mention_tp(c, p2_args[j].expr, p2_args[j].pt, info.type_param) {
+								needed_by_later_param = true
+								break
+							}
+						}
+						if needed_by_later_param {
+							info.is_fixed = true
+							info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
+						}
 					}
 				}
 			}
@@ -1969,7 +1994,7 @@ infer_call_type_arguments :: proc(
 					cm, _ := ct.make_array_mapper(&c.store, tparams[:i], inferred[:i])
 					con_inst = instantiate_type(c, con, cm)
 				}
-				if !is_type_assignable_to(c, resolved, con_inst) {
+				if !is_type_assignable_to(c, ct.get_regular_type(&c.store, resolved), con_inst) {
 					resolved = con_inst
 				}
 			}
@@ -2008,7 +2033,7 @@ _verify_inferred_constraints :: proc(
 	for tp, i in tparams {
 		if con := get_type_param_constraint(c, tp); con != ct.TYPE_NONE {
 			inst_con := instantiate_type(c, con, full_mapper)
-			if !is_type_assignable_to(c, inferred[i], inst_con) {
+			if !is_type_assignable_to(c, ct.get_regular_type(&c.store, inferred[i]), inst_con) {
 				return false
 			}
 		}
@@ -2785,6 +2810,54 @@ _fix_unfixed_infos_referenced_by_fn_params :: proc(
 	return fixed_any
 }
 
+@(private = "file", require_results)
+_p2_arg_params_mention_tp :: proc(
+	c: ^Checker,
+	expr: ast.Expr,
+	pt: ct.Type_Id,
+	tp: ct.Type_Id,
+) -> bool {
+	if expr == nil || pt == ct.TYPE_NONE || tp == ct.TYPE_NONE || !could_contain_type_variables(c, pt) {
+		return false
+	}
+	inner := ast.expr_without_parens(expr)
+	params: ^ast.Formal_Parameters = nil
+	#partial switch e in inner {
+	case ^ast.Arrow_Function_Expr:
+		if e != nil {
+			params = e.params
+		}
+	case ^ast.Function_Node:
+		if e != nil {
+			params = e.params
+		}
+	case:
+		// Non-function context-sensitive containers (objects/arrays/ternaries) may reference `tp` anywhere.
+		return _type_mentions_target_tp(c, pt, tp, 0)
+	}
+	if params == nil {
+		return false
+	}
+	ctx_sig := _get_contextual_fn_sig_for_pass2(c, pt)
+	if ctx_sig == nil {
+		return false
+	}
+	for &p, i in params.items {
+		if p.type_annotation != nil {
+			continue
+		}
+		if cp_t, ok := _sig_param_type_at(c, ctx_sig, i); ok && _type_mentions_target_tp(c, cp_t, tp, 0) {
+			return true
+		}
+	}
+	if params.rest != nil && params.rest.type_annotation == nil {
+		if cp_t, ok := _sig_param_type_at(c, ctx_sig, len(params.items)); ok && _type_mentions_target_tp(c, cp_t, tp, 0) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "file")
 _fix_single_info_for_pass2 :: proc(
 	c: ^Checker,
@@ -2794,6 +2867,9 @@ _fix_single_info_for_pass2 :: proc(
 	infos: []Inference_Info,
 	sig: ^ct.Signature,
 ) {
+	// Set `is_fixed = true` BEFORE resolving (matching `tsgo` `mapper.go:320-322`)
+	// so fixed top-level literals widen (e.g. `g8(1, x => x + 1)` widens `1` -> `number`).
+	info.is_fixed = true
 	resolved := ct.TYPE_NONE
 	if _info_has_candidates(info) {
 		resolved = _resolve_inference_info(c, info, sig, infos)
@@ -2817,7 +2893,6 @@ _fix_single_info_for_pass2 :: proc(
 		}
 	}
 	info.inferred_type = resolved
-	info.is_fixed = true
 }
 
 @(private = "file")
@@ -5022,6 +5097,16 @@ _infer_to_object :: proc(
 
 			// Walk `source`'s `extends`/`implements` chain to find `target` (`Sub<A> -> Super<T>`).
 			if !same_decl {
+				// `PromiseLike<S>` <-> `Promise<T>`: `interface Promise<T>` in `lib.es5.d.ts` does not
+				// nominally `extends PromiseLike<T>`, so match their single type argument directly
+				// (essential for `await Promise.all(...)` Pass 0 contextual return inference!).
+				if c.global_promise_sym != binder.SYMBOL_ID_NONE && c.global_promise_like_sym != binder.SYMBOL_ID_NONE &&
+					len(s_raw_args) == 1 && t_type_args_len == 1 &&
+					((s_sym == c.global_promise_like_sym && t_sym == c.global_promise_sym) ||
+						(s_sym == c.global_promise_sym && t_sym == c.global_promise_like_sym)) {
+					_infer_from_types(c, state, s_raw_args[0], t_type_args[0])
+					return
+				}
 				// Fast-skip `PromiseLike<X>` -> unrelated target that is neither `Promise`/`PromiseLike`
 				// nor has a `then` property (avoids walking base chains and all target members on async returns).
 				if c.global_promise_like_sym != binder.SYMBOL_ID_NONE &&
@@ -6266,6 +6351,31 @@ _expr_is_fn_like :: proc "contextless" (expr: ast.Expr) -> bool {
 	#partial switch _ in inner {
 	case ^ast.Arrow_Function_Expr, ^ast.Function_Node:
 		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_is_call_with_contextual_arg :: proc "contextless" (expr: ast.Expr, depth: int = 0) -> bool {
+	if expr == nil || depth >= 4 {
+		return false
+	}
+	inner := ast.expr_without_parens(expr)
+	#partial switch e in inner {
+	case ^ast.Await_Expr:
+		return e != nil && _expr_is_call_with_contextual_arg(e.argument, depth + 1)
+	case ^ast.Call_Expr:
+		if e == nil {
+			return false
+		}
+		for arg in e.arguments {
+			if sub, ok := ast.argument_as_expr(arg); ok && sub != nil {
+				if _is_context_sensitive_expr(sub) || _expr_is_fn_like(sub) || _expr_is_compound_literal(sub) ||
+					_expr_is_call_with_contextual_arg(sub, depth + 1) {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }

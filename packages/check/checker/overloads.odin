@@ -543,7 +543,8 @@ _check_signature_call :: proc(
 						}
 						if con := get_type_param_constraint(c, tp); con != ct.TYPE_NONE {
 							inst_con := instantiate_type(c, con, mapper)
-							if inst_con != ct.TYPE_ANY && inst_con != ct.TYPE_ERROR && !is_type_assignable_to(c, inferred[ti], inst_con) {
+							reg_inf := ct.get_regular_type(&c.store, inferred[ti])
+							if inst_con != ct.TYPE_ANY && inst_con != ct.TYPE_ERROR && !is_type_assignable_to(c, reg_inf, inst_con) {
 								inferred[ti] = inst_con
 								clamped = true
 							}
@@ -1475,6 +1476,10 @@ _is_context_sensitive_expr :: proc "contextless" (expr: ast.Expr) -> bool {
 				}
 			}
 		}
+	case ^ast.Conditional_Expr:
+		return e != nil && (_is_context_sensitive_expr(e.consequent) || _is_context_sensitive_expr(e.alternate))
+	case ^ast.Logical_Expr:
+		return e != nil && (e.op == .Or || e.op == .Coalesce) && (_is_context_sensitive_expr(e.left) || _is_context_sensitive_expr(e.right))
 	}
 	return false
 }

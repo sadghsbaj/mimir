@@ -3931,6 +3931,9 @@ _check_for_of_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.For_Of_
 						sym_id = _node_symbol(c, file_id, bi.id)
 					}
 					t := ct.get_regular_type(&c.store, elem_t) if l.kind == .Const else widen_fresh_type(c, elem_t)
+					if !c.opts.strict_null_checks && (t == ct.TYPE_UNDEFINED || t == ct.TYPE_NULL) {
+						t = ct.TYPE_ANY
+					}
 					if sym_id != binder.SYMBOL_ID_NONE {
 						canon := binder.get_canonical_symbol(c.pb, sym_id)
 						t = _record_and_check_var_redecl(c, file_id, l.kind == .Var, canon, d.id, bi.span, t, true)
@@ -3981,6 +3984,9 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 				emit_diag(c, file_id, t.span, diag.DIAG_T_POSSIBLY_NULLISH, "destructure_nullish", "iterable", type_string(c, val_t))
 			}
 			eff_src, _ := ct.get_non_nullable_type(&c.store, val_t)
+			if eff_src == ct.TYPE_NEVER && (val_t == ct.TYPE_UNDEFINED || val_t == ct.TYPE_NULL) {
+				eff_src = val_t
+			}
 			iter_elem, is_iter := get_iterable_element_type(c, eff_src)
 			if !is_iter && eff_src != ct.TYPE_ANY && eff_src != ct.TYPE_ERROR {
 				emit_diag(c, file_id, t.span, diag.DIAG_T_NOT_ITERABLE, "destructure_not_iterable", "Iterable", type_string(c, eff_src))
@@ -4028,6 +4034,9 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 				emit_diag(c, file_id, t.span, diag.DIAG_T_POSSIBLY_NULLISH, "destructure_nullish", "non-nullish object", type_string(c, val_t))
 			}
 			eff_src, _ := ct.get_non_nullable_type(&c.store, val_t)
+			if eff_src == ct.TYPE_NEVER && (val_t == ct.TYPE_UNDEFINED || val_t == ct.TYPE_NULL) {
+				eff_src = val_t
+			}
 			omitted_keys, _ := make([dynamic]str.Atom, 0, len(t.properties), c.heap_alloc)
 			defer delete(omitted_keys)
 			for prop in t.properties {
@@ -4090,7 +4099,14 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 
 @(private = "package", require_results)
 get_for_of_element_type :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.For_Of_Stmt) -> ct.Type_Id {
+	_, is_arr_rhs := ast.expr_without_parens(s.right).(^ast.Array_Expr)
+	if is_arr_rhs {
+		c.in_array_literal_depth += 1
+	}
 	rt := check_expr(c, file_id, s.right)
+	if is_arr_rhs {
+		c.in_array_literal_depth -= 1
+	}
 	if rt == ct.TYPE_ANY || rt == ct.TYPE_ERROR {
 		return rt
 	}

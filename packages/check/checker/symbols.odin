@@ -5593,6 +5593,11 @@ _get_property_of_type_with_receiver :: proc(
 		defer if found_heap {
 			delete(found_buf, c.heap_alloc)
 		}
+		opt_stack: [16]bool = ---
+		opt_buf, opt_heap := _stack_or_heap_alloc(bool, opt_stack[:], len(members_copy), c.heap_alloc)
+		defer if opt_heap {
+			delete(opt_buf, c.heap_alloc)
+		}
 		found_len := 0
 		first_prop: ct.Prop_Info
 		all_opt := true
@@ -5602,7 +5607,8 @@ _get_property_of_type_with_receiver :: proc(
 				if found_len == 0 {
 					first_prop = p
 				}
-				if .Optional not_in p.flags {
+				is_opt := .Optional in p.flags
+				if !is_opt {
 					all_opt = false
 				}
 				if .Readonly not_in p.flags {
@@ -5610,12 +5616,20 @@ _get_property_of_type_with_receiver :: proc(
 				}
 				if found_len < len(found_buf) {
 					found_buf[found_len] = p.type_id
+					opt_buf[found_len] = is_opt
 					found_len += 1
 				}
 			}
 		}
 		if found_len == 0 {
 			return {}, false
+		}
+		if found_len >= 2 && c.opts.strict_null_checks {
+			for fi in 0 ..< found_len {
+				if opt_buf[fi] {
+					found_buf[fi], _ = ct.make_union2(&c.store, found_buf[fi], ct.TYPE_UNDEFINED)
+				}
+			}
 		}
 		res_t, _ := ct.make_intersection(&c.store, found_buf[:found_len])
 		pf := first_prop.flags - {.Optional, .Readonly}
@@ -5664,9 +5678,19 @@ _get_property_of_type_with_receiver :: proc(
 		}
 		return {}, false
 
-	case .Type_Parameter:
-		// Polymorphic `this` type parameter OR any constrained type parameter (`U extends T extends A`):
-		// resolve property on base constraint with polymorphic `this` bound to `receiver_t`!
+	case .Type_Parameter, .Substitution:
+		// Polymorphic `this` type parameter, constrained type parameter (`U extends T extends A`),
+		// or narrowed substitution type (`Rest` narrowed from `ZodTypeAny | null` -> `Substitution(Rest, ZodTypeAny)`):
+		// resolve property on narrowed/base constraint with polymorphic `this` bound to `receiver_t`!
+		if kind == .Substitution {
+			if sub := ct.store_substitution(&c.store, type_id); sub != nil && !sub.is_no_infer {
+				if sub.constraint != ct.TYPE_NONE && sub.constraint != ct.TYPE_UNKNOWN && sub.constraint != type_id {
+					if p, ok := _get_property_of_type_with_receiver(c, sub.constraint, prop_name, receiver_t); ok {
+						return p, true
+					}
+				}
+			}
+		}
 		if con := get_base_constraint_type(c, type_id); con != ct.TYPE_NONE && con != type_id {
 			if p, ok := _get_property_of_type_with_receiver(c, con, prop_name, receiver_t); ok {
 				return p, true
@@ -5678,7 +5702,7 @@ _get_property_of_type_with_receiver :: proc(
 		}
 		return {}, false
 
-	case .Intrinsic, .Literal, .Unique_Symbol, .Template_Literal, .String_Mapping, .Substitution:
+	case .Intrinsic, .Literal, .Unique_Symbol, .Template_Literal, .String_Mapping:
 		// Fast unit-type skip: null/undefined/void/never/unknown/any have no properties.
 		if kind == .Intrinsic {
 			if (h.flags & ct.Type_Flags{.Undefined, .Null, .Void, .Never, .Unknown, .Any}) != {} {
@@ -5965,7 +5989,20 @@ widen_fresh_type :: proc(c: ^Checker, id: ct.Type_Id) -> ct.Type_Id {
 		defer if parts_heap {
 			delete(parts, c.heap_alloc)
 		}
+		all_nullish := true
+		for m in parts {
+			if m != ct.TYPE_NULL && m != ct.TYPE_UNDEFINED {
+				all_nullish = false
+				break
+			}
+		}
+		if !c.opts.strict_null_checks && all_nullish {
+			return ct.TYPE_ANY
+		}
 		for m, i in parts {
+			if !c.opts.strict_null_checks && (m == ct.TYPE_NULL || m == ct.TYPE_UNDEFINED) {
+				continue
+			}
 			wm := widen_fresh_type(c, m)
 			if wm != m {
 				changed = true
