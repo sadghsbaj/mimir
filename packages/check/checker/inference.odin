@@ -3906,7 +3906,8 @@ _infer_to_mapped_type_with_constraint :: proc(
 	if con_kind == .Type_Parameter {
 		if k_info := _find_inference_info(state.infos, con); k_info != nil && !k_info.is_fixed {
 			keys_t := eval_keyof_type(c, source)
-			if keys_t != ct.TYPE_NEVER && keys_t != ct.TYPE_NONE {
+			if (keys_t != ct.TYPE_NEVER && keys_t != ct.TYPE_NONE) ||
+				(keys_t == ct.TYPE_NEVER && source == ct.TYPE_NON_PRIMITIVE_OBJECT) {
 				save_p := state.priority
 				state.priority |= u16(Inference_Priority.Mapped_Type_Constraint)
 				_record_candidate(c, state, k_info, keys_t)
@@ -3922,7 +3923,13 @@ _infer_to_mapped_type_with_constraint :: proc(
 			}
 		}
 		// Infer value types union against template (e.g. `Record<K, V>` -> infers `V`!).
-		if ct.store_kind(&c.store, source) == .Object {
+		if source == ct.TYPE_ANY {
+			tmpl := instantiate_type(c, data.template_type, data.mapper)
+			save_top := state.top_level
+			state.top_level = false
+			_infer_from_types(c, state, ct.TYPE_ANY, tmpl)
+			state.top_level = save_top
+		} else if ct.store_kind(&c.store, source) == .Object {
 			ensure_object_members_resolved(c, source)
 			sobj := ct.store_object(&c.store, source)
 			s_props := ct.object_props(&c.store, sobj)
@@ -3944,6 +3951,29 @@ _infer_to_mapped_type_with_constraint :: proc(
 					_infer_from_types(c, state, val_union, tmpl)
 					state.top_level = save_top
 				}
+			}
+		}
+		return
+	}
+
+	// Case C: Concrete index-key mapped type `{ [P in string]: T }` / `Record<number, T>` / `Record<symbol, T>`.
+	if con == ct.TYPE_STRING || con == ct.TYPE_NUMBER || con == ct.TYPE_ES_SYMBOL {
+		tmpl := instantiate_type(c, data.template_type, data.mapper)
+		save_top := state.top_level
+		state.top_level = false
+		defer state.top_level = save_top
+		if source == ct.TYPE_ANY {
+			_infer_from_types(c, state, ct.TYPE_ANY, tmpl)
+			return
+		}
+		if s_val, has_idx := get_index_value_of_type(c, source, con); has_idx {
+			_infer_from_types(c, state, s_val, tmpl)
+			return
+		}
+		if con == ct.TYPE_STRING && ct.store_kind(&c.store, source) == .Object {
+			s_owner, s_lazy := _obj_shape_owner(c, source)
+			if !_is_named_interface_object(c, s_owner) {
+				_infer_object_or_mapped_props_to_string_index(c, state, source, s_owner, s_lazy, tmpl)
 			}
 		}
 	}
@@ -4587,8 +4617,8 @@ _infer_to_tuple :: proc(
 		}
 	}
 
-	mid_start := start_fixed
-	mid_end := max(mid_start, s_len - end_fixed)
+	mid_start := min(start_fixed, s_len)
+	mid_end := min(s_len, max(mid_start, s_len - end_fixed))
 	mid_count := t_len - start_fixed - end_fixed
 
 	// Case 2: Single variadic/rest element in middle (`[...T]`, `[A, ...T]`, `[...T, Z]`, `[A, ...T, Z]`).
@@ -4596,12 +4626,16 @@ _infer_to_tuple :: proc(
 		mid_t := t_elems[start_fixed]
 		mid_f := t_flags[start_fixed]
 		if .Variadic in mid_f {
-			slice_tup := eval_tuple_type(c, s_elems[mid_start:mid_end], s_flags[mid_start:mid_end], nil, s_ro)
 			save_p := state.priority
 			if end_fixed > 0 && (.Optional in t_flags[t_len - 1]) {
 				state.priority |= u16(Inference_Priority.Speculative_Tuple)
 			}
-			_infer_from_types(c, state, slice_tup, mid_t)
+			if mid_end - mid_start == 1 && (.Variadic in s_flags[mid_start]) {
+				_infer_from_types(c, state, s_elems[mid_start], mid_t)
+			} else {
+				slice_tup := eval_tuple_type(c, s_elems[mid_start:mid_end], s_flags[mid_start:mid_end], nil, s_ro)
+				_infer_from_types(c, state, slice_tup, mid_t)
+			}
 			state.priority = save_p
 		} else if .Rest in mid_f {
 			if mid_end > mid_start {
@@ -5362,12 +5396,35 @@ _infer_to_object :: proc(
 				t_idx.value_type = instantiate_type(c, t_idx.value_type, t_ref_mapper)
 			}
 		}
-		if s_val, has_idx := get_index_value_of_type(c, source, t_idx.key_type); has_idx {
+		if source == ct.TYPE_ANY {
+			_infer_from_types(c, state, ct.TYPE_ANY, t_idx.value_type)
+		} else if s_val, has_idx := get_index_value_of_type(c, source, t_idx.key_type); has_idx {
 			_infer_from_types(c, state, s_val, t_idx.value_type)
 		} else if t_idx.key_type == ct.TYPE_STRING {
-			_infer_object_or_mapped_props_to_string_index(c, state, source, s_owner, s_lazy, t_idx.value_type)
+			// Named interfaces (e.g. `ArrayLike<T>`) have NO implicit string index signature in TS;
+			// do NOT infer their properties (like `length: number`) into `{ [k: string]: T }`!
+			if !_is_named_interface_object(c, s_owner) {
+				_infer_object_or_mapped_props_to_string_index(c, state, source, s_owner, s_lazy, t_idx.value_type)
+			}
 		}
 	}
+}
+
+@(private = "file", require_results)
+_is_named_interface_object :: proc(c: ^Checker, obj_t: ct.Type_Id) -> bool {
+	if obj_t == ct.TYPE_NONE || ct.store_kind(&c.store, obj_t) != .Object {
+		return false
+	}
+	of := ct.store_object_flags(&c.store, obj_t)
+	if .Interface in of {
+		return true
+	}
+	if .Reference in of {
+		if obj := ct.store_object(&c.store, obj_t); obj != nil && obj.target != ct.TYPE_NONE {
+			return .Interface in ct.store_object_flags(&c.store, obj.target)
+		}
+	}
+	return false
 }
 
 @(private = "file")

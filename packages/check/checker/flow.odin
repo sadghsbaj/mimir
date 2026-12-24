@@ -1151,6 +1151,20 @@ _is_evolving_any_local :: proc(
 	if _, is_bi := vd.binding.(^ast.Binding_Ident); !is_bi {
 		return ct.TYPE_ANY, false
 	}
+	// A `for (let k of iterable)` or `for (let k in obj)` loop binding has `vd.init == nil`
+	// but is initialized by the loop, NOT an uninitialized evolving `any` local!
+	if vd.init == nil && int(decl_node) < len(f.parents) {
+		vdecl_id := f.parents[decl_node]
+		if vdecl_id != syntax.NODE_ID_NONE && int(vdecl_id) < len(f.parents) {
+			gp_id := f.parents[vdecl_id]
+			if gp_id != syntax.NODE_ID_NONE && int(gp_id) < len(f.nodes) {
+				#partial switch _ in f.nodes[gp_id] {
+				case ^ast.For_Of_Stmt, ^ast.For_In_Stmt:
+					return ct.TYPE_ANY, false
+				}
+			}
+		}
+	}
 	init_t := ct.TYPE_UNDEFINED
 	if vd.init != nil {
 		unw := ast.expr_without_parens(vd.init)
@@ -1640,14 +1654,14 @@ _is_symbol_safe_after_last_assignment :: proc(
 	if decl_node == syntax.NODE_ID_NONE || int(decl_node) >= len(f.nodes) {
 		return false
 	}
-	is_deferred_let := false
+	is_let_var := false
 	if .Block_Scoped_Variable in sym.flags {
-		if vd, is_vd := f.nodes[decl_node].(^ast.Variable_Declarator); is_vd && vd != nil && vd.init == nil {
-			is_deferred_let = true
+		if vd, is_vd := f.nodes[decl_node].(^ast.Variable_Declarator); is_vd && vd != nil {
+			is_let_var = true
 		}
 	}
-	is_param := !is_deferred_let && _is_formal_param_decl(f, decl_node)
-	if !is_deferred_let && !is_param {
+	is_param := !is_let_var && _is_formal_param_decl(f, decl_node)
+	if !is_let_var && !is_param {
 		return false
 	}
 	closure_span := ast.node_span(f.nodes[closure_node_id])
@@ -2491,6 +2505,13 @@ _get_assignment_reduced_type :: proc(
 				return fresh_b
 			}
 		}
+		// Preserve non-nullish Substitution narrowing (`error = this.#selectError` where
+		// `declared_t = TError | null` and `assigned_t = Substitution(TError, {})`)!
+		if ct.store_kind(&c.store, assigned_t) == .Substitution {
+			if sub := ct.store_substitution(&c.store, assigned_t); sub != nil && sub.base_type == reduced {
+				return assigned_t
+			}
+		}
 		return reduced
 	}
 	return declared_t
@@ -2927,17 +2948,17 @@ _narrow_by_binary :: proc(
 			return _narrow_type_by_equality_type(c, t, e.op, val_t, assume_true)
 		}
 
-		// 2b. Optional-chain containment (`a?.b === "x"` or `a?.b !== undefined` narrows `a` non-nullish).
+		// 2b. Optional-chain containment (`a?.b === "x"`, `a?.b === nonNullish`, or `a?.b !== undefined` narrows `a` non-nullish).
 		cur_t := t
 		if c.opts.strict_null_checks {
 			if _optional_chain_contains_target(c, w.file_id, e.left, w.target) {
 				val_t := _eval_flow_expr_type(c, w.file_id, right)
-				if _narrow_type_by_equality_type(c, ct.TYPE_UNDEFINED, e.op, val_t, assume_true) == ct.TYPE_NEVER {
+				if _optional_chain_eq_excludes_undefined(c, e.op, val_t, assume_true) {
 					cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
 				}
 			} else if _optional_chain_contains_target(c, w.file_id, e.right, w.target) {
 				val_t := _eval_flow_expr_type(c, w.file_id, left)
-				if _narrow_type_by_equality_type(c, ct.TYPE_UNDEFINED, e.op, val_t, assume_true) == ct.TYPE_NEVER {
+				if _optional_chain_eq_excludes_undefined(c, e.op, val_t, assume_true) {
 					cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
 				}
 			}
@@ -3184,10 +3205,41 @@ _narrow_single_by_type_facts_and_implied :: proc(
 		return implied_t
 	}
 	if _has_type_facts(c, m, facts) {
-		inter, _ := ct.make_intersection2(&c.store, m, implied_t)
+		base_m := m
+		if ct.store_kind(&c.store, m) == .Substitution {
+			if sub := ct.store_substitution(&c.store, m); sub != nil && !sub.is_no_infer && sub.constraint != ct.TYPE_NONE {
+				if is_type_subtype_of(c, implied_t, sub.constraint) {
+					base_m = sub.base_type
+				}
+			}
+		}
+		inter, _ := ct.make_intersection2(&c.store, base_m, implied_t)
 		return inter
 	}
 	return ct.TYPE_NEVER
+}
+
+@(private = "file", require_results)
+_optional_chain_eq_excludes_undefined :: proc(
+	c: ^Checker,
+	op: syntax.Binary_Op,
+	val_t: ct.Type_Id,
+	assume_true: bool,
+) -> bool {
+	if _narrow_type_by_equality_type(c, ct.TYPE_UNDEFINED, op, val_t, assume_true) == ct.TYPE_NEVER {
+		return true
+	}
+	if val_t == ct.TYPE_NONE || val_t == ct.TYPE_ERROR || (.Any in ct.store_flags(&c.store, val_t)) {
+		return false
+	}
+	eff_eq := (op == .Equality || op == .Strict_Equality) == assume_true
+	if !eff_eq {
+		return false
+	}
+	if op == .Strict_Equality || op == .Strict_Inequality {
+		return !_has_type_facts(c, val_t, {.EQ_Undefined})
+	}
+	return !_has_type_facts(c, val_t, {.EQ_Undefined_Or_Null})
 }
 
 // =============================================================================
@@ -4233,6 +4285,19 @@ _is_array_is_array_call :: proc "contextless" (call: ^ast.Call_Expr) -> bool {
 }
 
 @(private = "file", require_results)
+_is_array_or_tuple_with_readonly :: proc(c: ^Checker, t: ct.Type_Id) -> (is_arr_or_tup: bool, is_readonly: bool) {
+	if _, is_ro, is_arr := get_array_element_type(c, t); is_arr {
+		return true, is_ro
+	}
+	if ct.store_kind(&c.store, t) == .Tuple {
+		if tup := ct.store_tuple(&c.store, t); tup != nil {
+			return true, tup.is_readonly
+		}
+	}
+	return false, false
+}
+
+@(private = "file", require_results)
 _narrow_by_array_is_array :: proc(
 	c: ^Checker,
 	t: ct.Type_Id,
@@ -4264,8 +4329,8 @@ _narrow_by_array_is_array :: proc(
 			res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 			return res
 		}
-		if _is_array_or_tuple_type(c, t) {
-			return ct.TYPE_NEVER
+		if is_at, is_ro := _is_array_or_tuple_with_readonly(c, t); is_at {
+			return t if is_ro else ct.TYPE_NEVER
 		}
 		tk_f := ct.store_kind(&c.store, t)
 		if tk_f == .Type_Parameter || tk_f == .Substitution {
@@ -4278,7 +4343,8 @@ _narrow_by_array_is_array :: proc(
 		return t
 	}
 
-	// `assume_true == true`: keep array/tuple constituents, or narrow `any`/`unknown`/`object`/`{}` to `any[]`.
+	// `assume_true == true`: keep mutable array/tuple constituents, narrow `readonly T[]`/`readonly [...]`
+	// and `any`/`unknown`/`object`/`{}` to `any[]` (matching TS `Array.isArray(x): x is any[]`).
 	tf := ct.store_flags(&c.store, t)
 	if .Any in tf || .Unknown in tf {
 		return make_array_type(c, ct.TYPE_ANY, false)
@@ -4309,8 +4375,8 @@ _narrow_by_array_is_array :: proc(
 		res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 		return res
 	}
-	if _is_array_or_tuple_type(c, t) {
-		return t
+	if is_at, is_ro := _is_array_or_tuple_with_readonly(c, t); is_at {
+		return make_array_type(c, ct.TYPE_ANY, false) if is_ro else t
 	}
 	any_arr := make_array_type(c, ct.TYPE_ANY, false)
 	tk_t := ct.store_kind(&c.store, t)
@@ -4517,7 +4583,7 @@ _get_narrowed_type :: proc(
 			}
 			kept_len := 0
 			for m in snap {
-				excluded := (.Any not_in ct.store_flags(&c.store, m)) && _is_type_derived_or_subtype(c, m, candidate, check_derived)
+				excluded := (.Any not_in ct.store_flags(&c.store, m)) && _is_excluded_in_false_branch(c, m, candidate, check_derived)
 				if !excluded && kept_len < len(kept_buf) {
 					kept_buf[kept_len] = m
 					kept_len += 1
@@ -4526,7 +4592,7 @@ _get_narrowed_type :: proc(
 			res, _ := ct.make_union(&c.store, kept_buf[:kept_len])
 			return res
 		}
-		if _is_type_derived_or_subtype(c, t, candidate, check_derived) {
+		if _is_excluded_in_false_branch(c, t, candidate, check_derived) {
 			return ct.TYPE_NEVER
 		}
 		return t
@@ -4597,6 +4663,35 @@ _get_narrowed_type :: proc(
 	}
 	inter, _ := ct.make_intersection2(&c.store, t, candidate)
 	return inter
+}
+
+@(private = "file", require_results)
+_is_excluded_in_false_branch :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	check_derived: bool,
+) -> bool {
+	if source == target {
+		return true
+	}
+	// Do NOT exclude `object` (`TYPE_NON_PRIMITIVE_OBJECT`) against a permissive-`any` index-signature
+	// type such as `Record<PropertyKey, any>` (`{ [k: string]: any }`): `object` is only assignable
+	// to such types via `any`, NOT a strict subtype!
+	if .Non_Primitive in ct.store_flags(&c.store, source) {
+		eff_t := target
+		if ct.store_kind(&c.store, eff_t) == .Mapped && !could_contain_type_variables(c, eff_t) {
+			if resolved := resolve_mapped_type(c, eff_t); resolved != ct.TYPE_NONE {
+				eff_t = resolved
+			}
+		}
+		if ct.store_kind(&c.store, eff_t) == .Object {
+			ensure_object_members_resolved(c, eff_t)
+			if tobj := ct.store_object(&c.store, eff_t); tobj != nil && len(ct.object_index_infos(&c.store, tobj)) > 0 {
+				return false
+			}
+		}
+	}
+	return _is_type_derived_or_subtype(c, source, target, check_derived)
 }
 
 @(private = "file", require_results)
@@ -5037,6 +5132,7 @@ _is_exhaustive_switch :: proc(
 		if op_t == ct.TYPE_NONE || op_t == ct.TYPE_ANY || op_t == ct.TYPE_ERROR {
 			return false
 		}
+		seen_typeof_mask: u8 = 0
 		rem := op_t
 		for cs in sw.cases {
 			if cs == nil || cs.test == nil {
@@ -5046,7 +5142,28 @@ _is_exhaustive_switch :: proc(
 			if !ok {
 				return false
 			}
+			switch lit_str {
+			case "string":
+				seen_typeof_mask |= 1 << 0
+			case "number":
+				seen_typeof_mask |= 1 << 1
+			case "bigint":
+				seen_typeof_mask |= 1 << 2
+			case "boolean":
+				seen_typeof_mask |= 1 << 3
+			case "symbol":
+				seen_typeof_mask |= 1 << 4
+			case "undefined":
+				seen_typeof_mask |= 1 << 5
+			case "object":
+				seen_typeof_mask |= 1 << 6
+			case "function":
+				seen_typeof_mask |= 1 << 7
+			}
 			rem = _narrow_type_by_typeof_name(c, rem, lit_str, false)
+		}
+		if seen_typeof_mask == 0xFF {
+			return true
 		}
 		return rem == ct.TYPE_NEVER
 	}
@@ -5158,6 +5275,18 @@ _get_adjusted_type_with_facts :: proc(
 		return res
 	}
 	tk := ct.store_kind(&c.store, t)
+	if tk == .Index {
+		key_con, _ := ct.make_union(&c.store, []ct.Type_Id{ct.TYPE_STRING, ct.TYPE_NUMBER, ct.TYPE_ES_SYMBOL})
+		narrowed_con := _get_adjusted_type_with_facts(c, key_con, facts)
+		if narrowed_con == ct.TYPE_NEVER {
+			return ct.TYPE_NEVER
+		}
+		if narrowed_con != key_con {
+			sub_t, _ := ct.make_substitution_type(&c.store, t, narrowed_con, false)
+			return sub_t
+		}
+		return t
+	}
 	if tk == .Type_Parameter || tk == .Substitution || tk == .Indexed_Access {
 		base_tp := t
 		if tk == .Substitution {
@@ -5165,7 +5294,8 @@ _get_adjusted_type_with_facts :: proc(
 				base_tp = sub.base_type
 			}
 		}
-		if con := get_base_constraint_type(c, t); con != ct.TYPE_NONE && con != t && con != ct.TYPE_UNKNOWN {
+		con := get_base_constraint_type(c, t)
+		if con != ct.TYPE_NONE && con != t && con != ct.TYPE_UNKNOWN {
 			narrowed_con := _get_adjusted_type_with_facts(c, con, facts)
 			if narrowed_con == ct.TYPE_NEVER {
 				return ct.TYPE_NEVER
@@ -5175,6 +5305,13 @@ _get_adjusted_type_with_facts :: proc(
 				return sub_t
 			}
 			return t
+		}
+		if tk == .Type_Parameter && c.opts.strict_null_checks {
+			narrowed_unk := _get_adjusted_type_with_facts(c, ct.TYPE_UNKNOWN, facts)
+			if narrowed_unk != ct.TYPE_UNKNOWN && narrowed_unk != ct.TYPE_NEVER {
+				sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_unk, false)
+				return sub_t
+			}
 		}
 	}
 	if _has_type_facts(c, t, facts) {
@@ -5197,6 +5334,10 @@ _get_type_facts :: proc(c: ^Checker, t_in: ct.Type_Id) -> _Type_Facts {
 	}
 	strict := c.opts.strict_null_checks
 
+	if h.kind == .Index {
+		key_con, _ := ct.make_union(&c.store, []ct.Type_Id{ct.TYPE_STRING, ct.TYPE_NUMBER, ct.TYPE_ES_SYMBOL})
+		return _get_type_facts(c, key_con)
+	}
 	if h.kind == .Type_Parameter {
 		if con := get_type_param_constraint(c, t); con != ct.TYPE_NONE {
 			return _get_type_facts(c, con)
@@ -6086,6 +6227,21 @@ _expr_assigns_this_prop :: proc(
 				if _flow_target_is_this(ft) && ft.prop_len == 1 && ft.prop_syms[0] == binder.SYMBOL_ID_NONE && ft.prop_chain[0] == prop_atom {
 					return true
 				}
+				if cm, is_cm := ast.expr_without_parens(left_expr).(^ast.Computed_Member_Expr); is_cm && cm != nil && _flow_target_is_this(ft) {
+					kt := _eval_flow_expr_type(c, file_id, cm.expression)
+					if ct.store_kind(&c.store, kt) == .Unique_Symbol {
+						if _unique_symbol_key_atom(c, kt) == prop_atom {
+							return true
+						}
+					} else if lit := ct.store_literal(&c.store, kt); lit != nil {
+						if lit.kind == .String && lit.str_atom == prop_atom {
+							return true
+						}
+						if lit.kind == .Number && len(lit.raw_text) > 0 && intern_str(c, lit.raw_text) == prop_atom {
+							return true
+						}
+					}
+				}
 			}
 		}
 		return _expr_assigns_this_prop(c, file_id, e.right, prop_atom)
@@ -6815,6 +6971,16 @@ _get_call_effects_signature :: proc(
 		sp_val := sp_ptr^
 		has_effect := sp_val.predicate.kind != .None || (.Never in ct.store_flags(&c.store, sp_val.return_type))
 		if !has_effect {
+			// If an earlier non-predicate overload matches an `any` argument (e.g. Lodash's
+			// `<T extends { __lodashAnyHack: any }>(value: T): boolean` guard before predicate
+			// overloads), TypeScript selects that overload and does NOT apply later predicates!
+			if is_overloaded && arg_count == 1 && len(sp_val.params) == 1 && len(sp_val.type_params) > 0 {
+				if arg0, ok0 := ast.argument_as_expr(call.arguments[0]); ok0 && arg0 != nil {
+					if _eval_flow_expr_type(c, file_id, arg0) == ct.TYPE_ANY {
+						return {}, false
+					}
+				}
+			}
 			continue
 		}
 		if arg_count >= int(sp_val.min_arg_count) && (sp_val.has_rest || arg_count <= len(sp_val.params)) {

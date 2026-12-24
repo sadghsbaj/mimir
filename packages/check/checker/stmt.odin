@@ -72,7 +72,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 				t := get_declared_type_of_symbol(c, sym_id)
 				ensure_object_members_resolved(c, t)
 				_check_object_index_signature_compat(c, file_id, t, s.span)
-				_check_extends_member_compat(c, file_id, t, s.span, false)
+				_check_extends_member_compat(c, file_id, t, s.span, false, sym_id)
 			}
 		}
 
@@ -251,7 +251,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 						t := get_declared_type_of_symbol(c, sym_id)
 						ensure_object_members_resolved(c, t)
 						_check_object_index_signature_compat(c, file_id, t, d.span)
-						_check_extends_member_compat(c, file_id, t, d.span, false)
+						_check_extends_member_compat(c, file_id, t, d.span, false, sym_id)
 					}
 				}
 			case ast.Expr:
@@ -560,13 +560,44 @@ _check_variable_declaration :: proc(
 				if ctx_t == ct.TYPE_NONE && _pattern_has_array_pattern(decl.binding) {
 					ctx_t = _synthesize_destructuring_tuple_hint(c, file_id, decl.binding)
 				}
+				expando_props: [dynamic; 16]ct.Prop_Info
+				pre_sym := binder.SYMBOL_ID_NONE
+				prev_sym_t := ct.TYPE_NONE
+				has_pre_sym := false
+				if vd.kind == .Const {
+					if bi, is_bi := decl.binding.(^ast.Binding_Ident); is_bi && bi != nil && _is_expando_candidate_fn(c, decl.init, ann_t) {
+						raw_sym := _node_symbol(c, file_id, decl.id)
+						if raw_sym == binder.SYMBOL_ID_NONE {
+							raw_sym = _node_symbol(c, file_id, bi.id)
+						}
+						if raw_sym != binder.SYMBOL_ID_NONE {
+							canon := binder.get_canonical_symbol(c.pb, raw_sym)
+							if int(canon) < len(c.symbol_types) {
+								pre_sym = canon
+								prev_sym_t = c.symbol_types[canon]
+								has_pre_sym = true
+								c.symbol_types[canon] = ct.TYPE_ANY
+							}
+						}
+						_collect_expando_fn_props(c, file_id, vd, bi.name, ann_t, &expando_props)
+						if has_pre_sym {
+							if len(expando_props) > 0 {
+								c.symbol_types[pre_sym] = _make_prelim_expando_fn_type(c, file_id, decl.init, expando_props[:])
+							} else {
+								c.symbol_types[pre_sym] = prev_sym_t
+								has_pre_sym = false
+							}
+						}
+					}
+				}
 				init_t := check_expr(c, file_id, decl.init, ctx_t)
+				if has_pre_sym {
+					c.symbol_types[pre_sym] = prev_sym_t
+				}
 				if ann_t != ct.TYPE_NONE {
 					eff_init_t := init_t
-					if vd.kind == .Const {
-						if bi, is_bi := decl.binding.(^ast.Binding_Ident); is_bi && bi != nil {
-							eff_init_t = _maybe_augment_expando_fn_init(c, file_id, vd, bi.name, decl.init, init_t, ann_t)
-						}
+					if len(expando_props) > 0 {
+						eff_init_t = _combine_callable_with_expando_props(c, init_t, expando_props[:])
 					}
 					_ = check_type_assignable_to(c, eff_init_t, ann_t, file_id, decl.span)
 					var_t = ann_t
@@ -575,6 +606,9 @@ _check_variable_declaration :: proc(
 						var_t = init_t
 					} else {
 						var_t = ct.get_regular_type(&c.store, init_t)
+					}
+					if len(expando_props) > 0 {
+						var_t = _combine_callable_with_expando_props(c, var_t, expando_props[:])
 					}
 				} else {
 					_ = _maybe_refine_never_fn_init(c, file_id, decl.init, init_t)
@@ -2981,6 +3015,7 @@ _check_extends_member_compat :: proc(
 	derived_t: ct.Type_Id,
 	fallback_span: sp.Span,
 	is_class_check: bool = false,
+	iface_sym: binder.Symbol_Id = binder.SYMBOL_ID_NONE,
 ) {
 	if c.diags == nil || _should_suppress_diags_for_file(c, file_id) {
 		return
@@ -3000,8 +3035,9 @@ _check_extends_member_compat :: proc(
 		delete(bases, c.heap_alloc)
 	}
 
-	// TS2320: Interface extending multiple bases must not inherit conflicting members from distinct bases.
-	if !is_class_check && len(bases) >= 2 {
+	// TS2320: Interface extending multiple bases must not inherit conflicting members from distinct
+	// `extends` heritage clauses (do NOT flag constituents of a single intersection type alias).
+	if !is_class_check && len(bases) >= 2 && _interface_extends_clause_count(c, iface_sym) >= 2 {
 		_check_interface_multi_base_conflicts(c, file_id, dobj, derived_this_t, bases, fallback_span)
 	}
 
@@ -3880,7 +3916,7 @@ _check_for_in_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.For_In_
 		c.symbol_types[self_var_sym] = ct.TYPE_NONE
 	}
 	rf := ct.store_flags(&c.store, rt)
-	if (rf & (ct.Type_Flags{.Any, .Error_Flag, .Object, .Non_Primitive, .Union, .Intersection, .Type_Parameter})) == {} {
+	if (rf & (ct.Type_Flags{.Any, .Error_Flag, .Object, .Non_Primitive, .Union, .Intersection, .Type_Parameter, .Substitution})) == {} {
 		emit_diag(c, file_id, ast.expr_span(s.right), diag.DIAG_T_INVALID_OPERATOR, "for_in_rhs_not_object", "object", type_string(c, rt))
 	}
 
@@ -6433,6 +6469,29 @@ _check_interface_multi_base_conflicts :: proc(
 }
 
 @(private = "file", require_results)
+_interface_extends_clause_count :: proc(c: ^Checker, iface_sym: binder.Symbol_Id) -> int {
+	if iface_sym == binder.SYMBOL_ID_NONE {
+		return 2
+	}
+	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, iface_sym))
+	if sym == nil {
+		return 2
+	}
+	count := 0
+	it := binder.symbol_decl_iter(c.pb, sym)
+	for dref in binder.symbol_decl_next(&it) {
+		f := binder.get_file(c.pb, dref.file)
+		if f == nil || dref.node == syntax.NODE_ID_NONE || int(dref.node) >= len(f.nodes) {
+			continue
+		}
+		if iface, is_if := f.nodes[dref.node].(^ast.Ts_Interface_Declaration); is_if && iface != nil {
+			count += len(iface.extends)
+		}
+	}
+	return count
+}
+
+@(private = "file", require_results)
 _lookup_base_prop_lazy :: proc(c: ^Checker, base_t: ct.Type_Id, prop_name: str.Atom) -> (ct.Prop_Info, bool) {
 	bf := ct.store_object_flags(&c.store, base_t)
 	if (.Reference in bf) && (.Members_Resolved not_in bf) {
@@ -6489,9 +6548,12 @@ _get_for_in_key_type :: proc(c: ^Checker, rt: ct.Type_Id) -> ct.Type_Id {
 					return ct.TYPE_STRING
 				}
 			}
-			if (ct.store_flags(&c.store, keyof_t) & ct.TYPE_FLAGS_INSTANTIABLE) != {} ||
-				is_type_assignable_to(c, keyof_t, ct.TYPE_STRING) {
+			if is_type_assignable_to(c, keyof_t, ct.TYPE_STRING) {
 				return keyof_t
+			}
+			if (ct.store_flags(&c.store, keyof_t) & ct.TYPE_FLAGS_INSTANTIABLE) != {} {
+				inter, _ := ct.make_intersection2(&c.store, keyof_t, ct.TYPE_STRING)
+				return inter
 			}
 		}
 	}
@@ -7526,17 +7588,9 @@ _scan_for_rhs_tdz :: proc(
 // =============================================================================
 
 @(private = "file", require_results)
-_maybe_augment_expando_fn_init :: proc(
-	c: ^Checker,
-	file_id: binder.File_Id,
-	vd: ^ast.Variable_Declaration,
-	var_name: string,
-	init_expr: ast.Expr,
-	init_t: ct.Type_Id,
-	ann_t: ct.Type_Id,
-) -> ct.Type_Id {
-	if init_expr == nil || init_t == ct.TYPE_NONE || init_t == ct.TYPE_ERROR || init_t == ct.TYPE_ANY {
-		return init_t
+_is_expando_candidate_fn :: proc(c: ^Checker, init_expr: ast.Expr, ann_t: ct.Type_Id) -> bool {
+	if init_expr == nil {
+		return false
 	}
 	unw := ast.expr_without_parens(init_expr)
 	is_fn_lit := false
@@ -7545,30 +7599,34 @@ _maybe_augment_expando_fn_init :: proc(
 		is_fn_lit = true
 	}
 	if !is_fn_lit {
-		return init_t
+		return false
 	}
-	// Only trigger when `init_t` is a callable object and `ann_t` expects at least one property.
-	if ct.store_kind(&c.store, init_t) != .Object {
-		return init_t
-	}
-	init_obj := ct.store_object(&c.store, init_t)
-	if init_obj == nil || len(ct.object_call_sigs(&c.store, init_obj)) == 0 {
-		return init_t
-	}
-	if ct.store_kind(&c.store, ann_t) == .Object {
+	// If explicitly annotated as a callable object with zero properties, do NOT allow expando augmentation.
+	if ann_t != ct.TYPE_NONE && ct.store_kind(&c.store, ann_t) == .Object {
 		ensure_object_members_resolved(c, ann_t)
 		if aobj := ct.store_object(&c.store, ann_t); aobj != nil && len(ct.object_props(&c.store, aobj)) == 0 {
-			return init_t
+			return false
 		}
 	}
+	return true
+}
 
+@(private = "file")
+_collect_expando_fn_props :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	vd: ^ast.Variable_Declaration,
+	var_name: string,
+	ann_t: ct.Type_Id,
+	expando_props: ^[dynamic; 16]ct.Prop_Info,
+) {
 	f := binder.get_file(c.pb, file_id)
 	if f == nil || vd.id == syntax.NODE_ID_NONE || int(vd.id) >= len(f.parents) {
-		return init_t
+		return
 	}
 	par_id := f.parents[vd.id]
 	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
-		return init_t
+		return
 	}
 	sib_stmts: []ast.Stmt
 	#partial switch par in f.nodes[par_id] {
@@ -7590,7 +7648,7 @@ _maybe_augment_expando_fn_init :: proc(
 		}
 	}
 	if len(sib_stmts) < 2 {
-		return init_t
+		return
 	}
 	my_idx := -1
 	for st, idx in sib_stmts {
@@ -7600,18 +7658,21 @@ _maybe_augment_expando_fn_init :: proc(
 		}
 	}
 	if my_idx < 0 || my_idx + 1 >= len(sib_stmts) {
-		return init_t
+		return
 	}
 
-	expando_props: [dynamic; 16]ct.Prop_Info
-	for i in my_idx + 1 ..< len(sib_stmts) {
+	stmt_loop: for i in my_idx + 1 ..< len(sib_stmts) {
+		#partial switch _ in sib_stmts[i] {
+		case ^ast.Return_Stmt, ^ast.Throw_Stmt:
+			break stmt_loop
+		}
 		es, is_es := sib_stmts[i].(^ast.Expr_Stmt)
 		if !is_es || es == nil {
-			break
+			continue
 		}
 		ae, is_ae := ast.expr_without_parens(es.expression).(^ast.Assignment_Expr)
 		if !is_ae || ae == nil || ae.op != .Assign {
-			break
+			continue
 		}
 		prop_name := ""
 		obj_ir: ^ast.Ident_Ref
@@ -7634,12 +7695,14 @@ _maybe_augment_expando_fn_init :: proc(
 			}
 		}
 		if obj_ir == nil || obj_ir.name != var_name || len(prop_name) == 0 {
-			break
+			continue
 		}
 		prop_atom := intern_str(c, prop_name)
 		prop_ctx := ct.TYPE_NONE
-		if ap, found := get_property_of_type(c, ann_t, prop_atom); found {
-			prop_ctx = ap.type_id
+		if ann_t != ct.TYPE_NONE {
+			if ap, found := get_property_of_type(c, ann_t, prop_atom); found {
+				prop_ctx = ap.type_id
+			}
 		}
 		save_diags := c.diags
 		c.diags = nil
@@ -7657,16 +7720,70 @@ _maybe_augment_expando_fn_init :: proc(
 			}
 		}
 		if !replaced && len(expando_props) < cap(expando_props) {
-			append(&expando_props, ct.Prop_Info{
+			append(expando_props, ct.Prop_Info{
 				name    = prop_atom,
 				type_id = rhs_t,
 			})
 		}
 	}
-	if len(expando_props) == 0 {
+}
+
+@(private = "file", require_results)
+_make_prelim_expando_fn_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	init_expr: ast.Expr,
+	expando_props: []ct.Prop_Info,
+) -> ct.Type_Id {
+	prelim_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+	if err != nil {
+		return ct.TYPE_ANY
+	}
+	mb := member_builder_push(c)
+	defer member_builder_pop(c, mb)
+	unw := ast.expr_without_parens(init_expr)
+	#partial switch fn in unw {
+	case ^ast.Function_Node:
+		if fn != nil {
+			sig_id := _build_signature_from_parts(c, file_id, fn.id, fn.type_parameters, fn.this_param, fn.params, fn.return_type, false, false)
+			if sig := ct.store_signature(&c.store, sig_id); sig != nil && fn.return_type == nil {
+				sig.return_type = ct.TYPE_ANY
+			}
+			member_builder_add_call_sig(c, mb, sig_id)
+		}
+	case ^ast.Arrow_Function_Expr:
+		if fn != nil {
+			sig_id := _build_signature_from_parts(c, file_id, fn.id, fn.type_parameters, nil, fn.params, fn.return_type, false, false)
+			if sig := ct.store_signature(&c.store, sig_id); sig != nil && fn.return_type == nil {
+				sig.return_type = ct.TYPE_ANY
+			}
+			member_builder_add_call_sig(c, mb, sig_id)
+		}
+	}
+	for ep in expando_props {
+		member_builder_add_prop(c, mb, ep)
+	}
+	member_builder_freeze(c, prelim_id, mb)
+	return prelim_id
+}
+
+@(private = "file", require_results)
+_combine_callable_with_expando_props :: proc(
+	c: ^Checker,
+	init_t: ct.Type_Id,
+	expando_props: []ct.Prop_Info,
+) -> ct.Type_Id {
+	if init_t == ct.TYPE_NONE || init_t == ct.TYPE_ERROR || init_t == ct.TYPE_ANY || len(expando_props) == 0 {
 		return init_t
 	}
-	// Construct combined callable+expando-properties anonymous object for assignability check.
+	if ct.store_kind(&c.store, init_t) != .Object {
+		return init_t
+	}
+	init_obj := ct.store_object(&c.store, init_t)
+	if init_obj == nil || len(ct.object_call_sigs(&c.store, init_obj)) == 0 {
+		return init_t
+	}
+	// Construct combined callable+expando-properties anonymous object.
 	comb_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 	if err != nil {
 		return init_t

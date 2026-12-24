@@ -862,3 +862,155 @@ test_r3b_official_ts_and_oss_expr_inference_fixes :: proc(t: ^testing.T) {
 		_fc5_expect_ok(t, &res)
 	}
 }
+
+@(test)
+test_bh_b_expr_overloads_inference_structural_fixes :: proc(t: ^testing.T) {
+	// 1. `.apply()` with rest-only signature (`...args: any[]` and `...args: Parameters<F>`).
+	{
+		res := _fc5_check(`
+			function callApply<F extends (...args: any[]) => any>(fn: F, thisArg: unknown, args: Parameters<F>): ReturnType<F> {
+				return fn.apply(thisArg, args);
+			}
+			function callAny(fn: (...args: any[]) => any, args: any[]) {
+				return fn.apply(null, args);
+			}
+			void [callApply, callAny];
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+
+	// 2. Object method terminating with `never` + assignment RHS `Function_Node` contextual `this` + spread into all-optional params.
+	{
+		res := _fc5_check(`
+			function die(code: number): never { throw new Error(String(code)); }
+			interface Handler {
+				defineProperty?: () => boolean;
+				set?: (x: number) => boolean;
+			}
+			const h: Handler = {
+				defineProperty() { die(11); },
+			};
+			h.set = function (x) {
+				const self = this;
+				return Boolean(self) && x > 0;
+			};
+			const dyn: any = {};
+			dyn["m"] = function (a: any) { return this === a; };
+
+			declare function optOnly(cmp?: (a: number, b: number) => number): number[];
+			declare const anyArgs: any[];
+			declare const numCmpArgs: Array<(a: number, b: number) => number>;
+			optOnly(...anyArgs);
+			optOnly(...numCmpArgs);
+			void h;
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+
+		// Negative: spread into required-parameter function still errors with TS2556.
+		bad := _fc5_check(`
+			declare function reqOne(x: number): void;
+			declare const anyArgs: any[];
+			reqOne(...anyArgs);
+		`)
+		defer check_memory_result_destroy(&bad)
+		_fc5_expect_code(t, &bad, diag.DIAG_T_ARG_COUNT_MISMATCH)
+	}
+
+	// 3. Excess argument span anchored on first excess arg (allows `@ts-expect-error` before args).
+	{
+		res := _fc5_check(`
+			export const strictArgs = (function () {
+				return 1;
+				// @ts-expect-error
+			})(1, 2, 3);
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+
+	// 4. `export { local as exported }` alias is not a local TDZ binding + optional chaining on `unknown`.
+	{
+		res := _fc5_check(`
+			const globalThis_: typeof globalThis =
+				(typeof globalThis === "object" && globalThis) || ({} as typeof globalThis);
+			export { globalThis_ as globalThis };
+
+			export function toKey(value: unknown): string | symbol {
+				if (typeof value === "string" || typeof value === "symbol") return value;
+				if (Object.is(value?.valueOf?.(), -0)) return "-0";
+				return String(value);
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+
+		bad := _fc5_check(`
+			export function badUnknown(v: unknown) {
+				return v?.nonExistentProp;
+			}
+		`)
+		defer check_memory_result_destroy(&bad)
+		_fc5_expect_code(t, &bad, diag.DIAG_T_PROPERTY_NOT_EXIST)
+	}
+
+	// 5. Member access & `new` on `.Index` (`keyof T`) and `.Indexed_Access` (`T[K]`) + object spread of intersection `A & B`.
+	{
+		res := _fc5_check(`
+			function keysToStr<T>(keys: Array<keyof T>): string[] {
+				return keys.map(k => k.toString());
+			}
+			function invokeKey<T extends Record<PropertyKey, any>, K extends keyof T>(obj: T, key: K, args: any[], asNew: boolean) {
+				if (asNew) return new obj[key](...args);
+				return obj[key].apply(obj, args);
+			}
+			interface Filters { exact?: boolean; queryKey?: readonly unknown[]; }
+			type WithRequired<T, K extends keyof T> = T & { [_ in K]: {} };
+			declare function matchQuery(f: Filters): boolean;
+			function find(filters: WithRequired<Filters, "queryKey">): boolean {
+				const defaulted = { exact: true, ...filters };
+				return matchQuery(defaulted);
+			}
+			void [keysToStr, invokeKey, find];
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+
+	// 6. Inference: `ArrayLike<T>` -> `Record<number, T>`, `any` -> `Record<string, T>`, `[...T]` -> `[...U]`,
+	//    unconstrained fresh literal widening in `Map` entries, `object` -> `Record<K, V>` (`K = never`),
+	//    and contextual tuple return propagation through `batch(() => items.map(... => [a, b]))`.
+	{
+		res := _fc5_check(`
+			declare function toArray<T>(value: Record<string, T> | Record<number, T> | null | undefined): T[];
+			declare function toArray<T>(value: T): Array<T[keyof T]>;
+			function useToArray<T>(arr: ArrayLike<T>, dyn: any): [T[], any[]] {
+				const a: T[] = toArray(arr);
+				const b: any[] = toArray(dyn);
+				return [a, b];
+			}
+
+			type Unzip<K extends unknown[]> = { [I in keyof K]: Array<K[I]> };
+			declare function unzipCore<T extends unknown[]>(zipped: ReadonlyArray<[...T]>): Unzip<T>;
+			function unzipWrap<T extends unknown[]>(zipped: ReadonlyArray<[...T]>): Unzip<T> {
+				return unzipCore(zipped);
+			}
+
+			declare function makeMap<K, V>(entries: readonly (readonly [K, V])[]): { get(k: K): V | undefined };
+			const esc = makeMap([["a", "b"], ["c", "d"]]);
+			function lookupEsc(k: string): string | undefined { return esc.get(k); }
+
+			declare function invertCore<K extends PropertyKey, V extends PropertyKey>(obj: Record<K, V>): Record<V, K>;
+			function invertObj(obj: object): Record<string, string> { return invertCore(obj); }
+
+			declare function batch<T>(cb: () => T): T;
+			function setAll<D>(items: Array<{ key: readonly unknown[] }>, getVal: (k: readonly unknown[]) => D | undefined): Array<[readonly unknown[], D | undefined]> {
+				return batch(() => items.map(({ key }) => [key, getVal(key)]));
+			}
+			void [useToArray, unzipWrap, lookupEsc, invertObj, setAll];
+		`)
+		defer check_memory_result_destroy(&res)
+		_fc5_expect_ok(t, &res)
+	}
+}

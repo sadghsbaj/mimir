@@ -852,3 +852,162 @@ for (var x of []) {
 		_fc6_expect_ok(t, &res_ok)
 	}
 }
+
+@(test)
+test_bh_b_stmt_flow_symbols_structural_fixes :: proc(t: ^testing.T) {
+	// 1. Expando properties on unannotated `const fn = function/arrow`, across non-interfering
+	//    sibling statements, and pre-attached for self-references inside `fn`'s own body.
+	{
+		res := _fc6_check(t, `
+interface Cache { has(k: string): boolean; get(k: string): number; set(k: string, v: number): this; }
+interface MemoFn { (x: string): number; cache: Cache; }
+
+function makeMemo(fn: (x: string) => number, mkCache: () => Cache): MemoFn {
+  const memoized = function (x: string) {
+    const cache = memoized.cache;
+    if (cache.has(x)) return cache.get(x);
+    const v = fn(x);
+    memoized.cache = cache.set(x, v) || cache;
+    return v;
+  };
+  const c = mkCache();
+  memoized.cache = c;
+  return memoized;
+}
+void makeMemo;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// 2. Single-intersection `interface extends WithRequired<Base, 'key'>` has no conflict,
+	//    while two distinct conflicting heritage clauses still emit `interface_base_conflict`.
+	{
+		res := _fc6_check(t, `
+interface BaseOpts<K> { key?: K; retries?: number; }
+type WithRequired<T, K extends keyof T> = T & { [_ in K]: {} };
+interface SubOpts<K = readonly unknown[]> extends WithRequired<BaseOpts<K>, "key"> {
+  enabled?: boolean;
+}
+declare const s: SubOpts;
+void s;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+
+		bad := _fc6_check(t, `
+interface A { x: string; }
+interface B { x: number; }
+interface C extends A, B {}
+declare const c: C;
+void c;
+`)
+		defer check_memory_result_destroy(&bad)
+		_fc6_expect_code(t, &bad, diag.DIAG_T_CLASS_IMPLEMENTS)
+	}
+
+	// 3. `for..in` key on generic `T` is `Extract<keyof T, string>` (assignable to `string` AND indexable on `T`),
+	//    plus `implicit_this` during return-type inference for unannotated fn exprs with `this: unknown`.
+	{
+		res := _fc6_check(t, `
+function forInGeneric<T>(obj: T | null | undefined, cb: (v: T[keyof T], k: string) => void) {
+  if (obj == null) return obj;
+  for (const key in obj) {
+    cb(obj[key], key);
+  }
+  return obj;
+}
+
+function makeCurry(args: any[], thisArg?: unknown) {
+  if (args.length > 2) return args;
+  const next = function (this: unknown, arg: any) {
+    return makeCurry([...args, arg], this);
+  };
+  return next;
+}
+void [forInGeneric, makeCurry];
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// 4. Flow: `object` not excluded by `x is Record<PropertyKey, any>`; `Array.isArray` on `readonly T[]`;
+	//    `this[SYM] = ...` definite assignment; optional-chain narrowing (`a?.b === 'none'` & `a?.b === nonNullish`);
+	//    8-case exhaustive `switch (typeof x)`, `!(obj === null || typeof obj !== 'object')`, and closure `let`.
+	{
+		res := _fc6_check(t, `
+declare function isPlainObj(v: unknown): v is Record<PropertyKey, any>;
+declare function isDate(v: unknown): v is Date;
+function serializeObj(v: object): string {
+  if (isPlainObj(v)) return "{}";
+  if (isDate(v)) return v.toISOString();
+  return v.toString();
+}
+
+function arrReadonly(x: readonly number[]): number[] {
+  if (Array.isArray(x)) {
+    return x;
+  } else {
+    // @ts-expect-error
+    const bad: number[] = x;
+    return bad;
+  }
+}
+
+const SYM: unique symbol = Symbol("state");
+class Box {
+  [SYM]: { ok: boolean };
+  constructor() {
+    this[SYM] = { ok: true };
+  }
+}
+
+function optChainEq(
+  filters?: { refetchType?: "active" | "all" | "none" },
+  prev?: { err: unknown; ts: number },
+  selErr?: string | null,
+): "active" | "all" | number {
+  if (filters?.refetchType === "none") return "active";
+  const t: "active" | "all" = filters?.refetchType ?? "active";
+  let err: string | null = null;
+  if (selErr) {
+    err = selErr;
+    return prev?.err === err ? prev.ts : 0;
+  }
+  return t;
+}
+
+function exhaustiveTypeof(v: unknown): string {
+  switch (typeof v) {
+    case "string": return v;
+    case "number": return String(v);
+    case "bigint": return String(v);
+    case "boolean": return String(v);
+    case "symbol": return String(v);
+    case "undefined": return "undefined";
+    case "object": return "object";
+    case "function": return "function";
+  }
+}
+
+function deepFreezeObj<T>(obj: T): T {
+  if (obj === null || typeof obj !== "object") return obj;
+  Object.keys(obj);
+  return obj;
+}
+
+function closureLet(items: Array<number[]>, fn?: ((...xs: number[]) => number) | number): number[] {
+  let iteratee: ((...xs: number[]) => number) | number | undefined = fn;
+  if (typeof iteratee !== "function") {
+    iteratee = undefined;
+  }
+  if (iteratee == null) return [];
+  return items.map(g => iteratee(...g));
+}
+
+void [serializeObj, arrReadonly, Box, optChainEq, exhaustiveTypeof, deepFreezeObj, closureLet];
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+}

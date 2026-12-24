@@ -858,7 +858,15 @@ _finish_function_node_signature_inference :: proc(
 		is_async := .Async in fn.flags
 		is_gen := .Generator in fn.flags
 		widened_tuple := false
+		save_this := c.cur_this_type
+		save_non_arrow := c.in_non_arrow_fn
+		c.in_non_arrow_fn = true
+		if sig := ct.store_signature(&c.store, sig_id); sig != nil && sig.this_param != ct.TYPE_NONE {
+			c.cur_this_type = sig.this_param
+		}
 		inferred := _infer_function_body_return_type(c, file_id, fn.body, is_async, is_gen, ct.TYPE_NONE, &widened_tuple, fn.kind == .Expression)
+		c.cur_this_type = save_this
+		c.in_non_arrow_fn = save_non_arrow
 		if widened_tuple && c.opts.no_implicit_any && !c.opts.strict_null_checks && !_is_js_file_id(c, file_id) && c.diags != nil {
 			fn_name := fn.name.name if fn.name != nil else ""
 			emit_diag(c, file_id, fn.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_return", "type annotation", fn_name)

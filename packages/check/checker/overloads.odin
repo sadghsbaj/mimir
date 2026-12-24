@@ -478,7 +478,14 @@ _check_signature_call :: proc(
 				for arg in args {
 					_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
 				}
-				emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
+				err_span := call_span
+				if !eff_unbounded && arg_count > eff_max {
+					excess_i := eff_max - arg_offset
+					if excess_i >= 0 && excess_i < len(args) {
+						err_span = ast.argument_span(args[excess_i])
+					}
+				}
+				emit_diag(c, file_id, err_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
 				return sig.return_type, false, true
 			}
 			return sig.return_type, false, false
@@ -582,7 +589,14 @@ _check_signature_call :: proc(
 				for arg in args {
 					_check_argument_expr(c, file_id, arg, ct.TYPE_NONE)
 				}
-				emit_diag(c, file_id, call_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
+				err_span := call_span
+				if !eff_unbounded && arg_count > eff_max {
+					excess_i := eff_max - arg_offset
+					if excess_i >= 0 && excess_i < len(args) {
+						err_span = ast.argument_span(args[excess_i])
+					}
+				}
+				emit_diag(c, file_id, err_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
 				return sig.return_type, false, true
 			}
 			return sig.return_type, false, touched_args
@@ -1026,8 +1040,10 @@ _check_spread_arg :: proc(
 			if (.Rest in tf) || (.Variadic in tf) {
 				is_unbounded = true
 				// TS2556: An unbounded spread segment (e.g. `...number[]`) is only sound if the
-				// callee accepts an unbounded rest parameter and all required fixed params are already satisfied.
-				if !eff_unbounded || param_idx^ < eff_min {
+				// callee accepts an unbounded rest parameter (or has all-optional parameters with
+				// `eff_min == 0 && len(sig.params) > 0`) and all required fixed params are satisfied.
+				allows_unbounded := eff_unbounded || (eff_min == 0 && len(sig.params) > 0 && param_idx^ < len(sig.params))
+				if !allows_unbounded || param_idx^ < eff_min {
 					ok = false
 					if !report {
 						return false, true
@@ -1092,7 +1108,8 @@ _check_spread_arg :: proc(
 	if spread_type == ct.TYPE_ANY || spread_type == ct.TYPE_ERROR || spread_type == ct.TYPE_NEVER {
 		return true, true
 	}
-	if !eff_unbounded || param_idx^ < eff_min {
+	allows_unbounded := eff_unbounded || (eff_min == 0 && len(sig.params) > 0 && param_idx^ < len(sig.params))
+	if !allows_unbounded || param_idx^ < eff_min {
 		if !report {
 			return false, true
 		}
