@@ -152,7 +152,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 					continue
 				}
 				if cs.test != nil {
-					ct_t := check_expr(c, file_id, cs.test)
+					ct_t := check_expr(c, file_id, cs.test, disc_t)
 					if const_case_t := _eval_const_template_literal_type(c, file_id, cs.test); const_case_t != ct.TYPE_NONE {
 						ct_t = const_case_t
 					}
@@ -297,7 +297,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 		}
 
 	case ^ast.Ts_Namespace_Export_Declaration:
-		// Ambient UMD namespace export; no body to type-check.
+		_check_ts_namespace_export_declaration(c, file_id, s)
 	}
 
 	if (c.opts.no_unused_locals || c.opts.no_unused_parameters) && !c.in_non_arrow_fn && c.cur_class_sym == binder.SYMBOL_ID_NONE {
@@ -1356,7 +1356,8 @@ _check_return_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.Return_
 	}
 
 	ctx_expected := expected
-	if c.in_async && !c.in_generator && expected != ct.TYPE_NONE && expected != ct.TYPE_ANY && expected != ct.TYPE_ERROR {
+	if c.in_async && !c.in_generator && expected != ct.TYPE_NONE && expected != ct.TYPE_ANY && expected != ct.TYPE_ERROR &&
+		_expr_can_use_promise_like_context(s.argument) {
 		// In `async (): Promise<R>`, `return expr` has contextual type `R | PromiseLike<R>`
 		// so `return new Promise((resolve) => ...)` infers `T = R` cleanly.
 		if pl_t := _make_promise_like_type(c, expected); pl_t != ct.TYPE_NONE {
@@ -1389,6 +1390,29 @@ _check_return_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.Return_
 		}
 		_ = _check_assignable_with_obj_elaboration(c, file_id, s.argument, check_t, expected, ast.expr_span(s.argument))
 	}
+}
+
+@(private = "file", require_results)
+_expr_can_use_promise_like_context :: proc "contextless" (expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	#partial switch _ in expr {
+	case ^ast.New_Expr,
+	     ^ast.Call_Expr,
+	     ^ast.Object_Expr,
+	     ^ast.Paren_Expr,
+	     ^ast.Conditional_Expr,
+	     ^ast.Logical_Expr,
+	     ^ast.Sequence_Expr,
+	     ^ast.Await_Expr,
+	     ^ast.Yield_Expr,
+	     ^ast.Ts_As_Expr,
+	     ^ast.Ts_Type_Assertion,
+	     ^ast.Ts_Non_Null_Expr:
+		return true
+	}
+	return false
 }
 
 @(private = "package", require_results)
@@ -2742,8 +2766,8 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 	}
 	cls_sym := _node_symbol(c, file_id, cls.id)
 	inst_t := get_declared_type_of_symbol(c, cls_sym) if cls_sym != binder.SYMBOL_ID_NONE else ct.TYPE_ANY
-	ctor_t := get_type_of_symbol(c, cls_sym) if cls_sym != binder.SYMBOL_ID_NONE else ct.TYPE_ANY
 	ensure_object_members_resolved(c, inst_t)
+	ctor_t := get_type_of_symbol(c, cls_sym) if cls_sym != binder.SYMBOL_ID_NONE else ct.TYPE_ANY
 	_check_object_index_signature_compat(c, file_id, inst_t, cls.span)
 	if ctor_t != ct.TYPE_NONE && ctor_t != ct.TYPE_ANY && ctor_t != ct.TYPE_ERROR {
 		ensure_object_members_resolved(c, ctor_t)
@@ -3031,6 +3055,12 @@ _check_extends_member_compat :: proc(
 	props, props_heap := _stack_or_heap_copy(dprops, props_stack[:], c.heap_alloc)
 	defer if props_heap {
 		delete(props, c.heap_alloc)
+	}
+
+	// A class can only have a single `extends` clause, so `len(bases) >= 2` means the base
+	// was a flattened intersection mixin (e.g. `mixin(BaseClass)` -> `MixinClass & BaseClass`).
+	if is_class_check && !_is_declaration_file(c, file_id) && len(bases) >= 2 {
+		_check_intersection_base_accessor_compat_members(c, file_id, bases, props, fallback_span)
 	}
 
 	for base_t in bases {
@@ -5963,6 +5993,7 @@ _check_sig_compat_pair :: proc(
 	}
 
 	// 5. Parameter-by-parameter assignability (ignoring return types).
+	// Overload-vs-implementation compatibility relates parameters bivariantly (matching TS).
 	param_count := max(len(s.params), len(t.params))
 	for i in 0 ..< param_count {
 		sp_t := _sig_param_type_at(c, s, i)
@@ -5973,10 +6004,8 @@ _check_sig_compat_pair :: proc(
 		if tp_t == ct.TYPE_NONE || tp_t == ct.TYPE_ANY || sp_t == tp_t {
 			continue
 		}
-		if !is_type_assignable_to(c, tp_t, sp_t) {
-			if strict_var || !is_type_assignable_to(c, sp_t, tp_t) {
-				return false
-			}
+		if !is_type_assignable_to(c, tp_t, sp_t) && !is_type_assignable_to(c, sp_t, tp_t) {
+			return false
 		}
 	}
 	return true
@@ -6511,6 +6540,25 @@ _get_structural_iterator_element_type :: proc(
 		return el, true
 	}
 
+	// TS2767: If an iterator defines a non-undefined `return` property, it must be callable.
+	if ret_prop, has_ret := get_property_of_type(c, ret_t, intern_str(c, "return")); has_ret {
+		eff_ret := ret_prop.type_id
+		if eff_ret != ct.TYPE_NONE && eff_ret != ct.TYPE_ANY && eff_ret != ct.TYPE_ERROR && eff_ret != ct.TYPE_UNDEFINED {
+			if ct.store_kind(&c.store, eff_ret) == .Union {
+				eff_ret, _ = ct.get_non_nullable_type(&c.store, eff_ret)
+			}
+			if eff_ret != ct.TYPE_NONE && eff_ret != ct.TYPE_ANY && eff_ret != ct.TYPE_ERROR && eff_ret != ct.TYPE_NEVER && eff_ret != ct.TYPE_UNDEFINED {
+				rsbuf: _Sig_Buf
+				_collect_signatures_buf(c, eff_ret, false, &rsbuf)
+				has_ret_call := len(_sig_buf_slice(&rsbuf)) > 0
+				_sig_buf_destroy(&rsbuf)
+				if !has_ret_call {
+					return ct.TYPE_NONE, false
+				}
+			}
+		}
+	}
+
 	// Inspect `ret_t.next()` -> IteratorResult -> `.value`.
 	next_prop, has_next := get_property_of_type(c, ret_t, intern_str(c, "next"))
 	if !has_next {
@@ -6572,7 +6620,8 @@ _get_structural_iterator_element_type :: proc(
 	if vp, has_v := get_property_of_type(c, next_ret, val_atom); has_v {
 		return vp.type_id, true
 	}
-	return ct.TYPE_ANY, true
+	// TS2490: The type returned by the `next()` method of an iterator must have a `value` property.
+	return ct.TYPE_NONE, false
 }
 
 // =============================================================================
@@ -7193,6 +7242,17 @@ _check_intersection_base_accessor_compat :: proc(
 	defer if m_heap {
 		delete(members, c.heap_alloc)
 	}
+	_check_intersection_base_accessor_compat_members(c, file_id, members, props, fallback_span)
+}
+
+@(private = "file")
+_check_intersection_base_accessor_compat_members :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	members: []ct.Type_Id,
+	props: []ct.Prop_Info,
+	fallback_span: sp.Span,
+) {
 	for dp in props {
 		if .Inherited in dp.flags {
 			continue
@@ -7204,7 +7264,11 @@ _check_intersection_base_accessor_compat :: proc(
 		der_is_method := .Method in dp.flags
 		hit_count := 0
 		has_concrete_prop := false
-		has_base_accessor := false
+		has_abstract_or_interface := false
+		// Bitwise intersection of constituent accessor kinds (`{.Get_Accessor, .Set_Accessor}`):
+		// matching TS `createUnionOrIntersectionProperty`, an intersection of `get` + `get` stays
+		// an accessor, whereas `get` + `set` intersects to `{}` and synthesizes a property (TS2611)!
+		common_acc_mask := ct.Prop_Flags{.Get_Accessor, .Set_Accessor}
 		for m in members {
 			if ct.store_kind(&c.store, m) != .Object {
 				continue
@@ -7219,23 +7283,96 @@ _check_intersection_base_accessor_compat :: proc(
 				continue
 			}
 			hit_count += 1
-			if _prop_is_concrete_class_member(c, bp_ptr^) {
-				if _prop_is_accessor(c, bp_ptr^) {
-					has_base_accessor = true
-				} else if (.Method not_in bp_ptr.flags) && (.Abstract not_in bp_ptr.flags) {
-					has_concrete_prop = true
+			bp := bp_ptr^
+			if (.Abstract in bp.flags) || !_prop_is_concrete_class_member(c, bp) {
+				has_abstract_or_interface = true
+				break
+			}
+			if _prop_is_accessor(c, bp) {
+				bp_acc := bp.flags & {.Get_Accessor, .Set_Accessor}
+				// ES `accessor x = ...` declarations act as both getter and setter.
+				if bp_acc == {} {
+					bp_acc = {.Get_Accessor, .Set_Accessor}
 				}
+				common_acc_mask &= bp_acc
+			} else if .Method not_in bp.flags {
+				has_concrete_prop = true
+				common_acc_mask = {}
+			} else {
+				common_acc_mask = {}
 			}
 		}
+		if hit_count == 0 || has_abstract_or_interface {
+			continue
+		}
+		base_is_accessor := !has_concrete_prop && common_acc_mask != {}
+		base_is_property := has_concrete_prop || (hit_count >= 2 && common_acc_mask == {})
 		if der_is_acc {
-			if has_concrete_prop || hit_count >= 2 {
+			if base_is_property {
 				err_span := _decl_span_or_fallback(c, dp.decl, file_id, fallback_span)
 				emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "accessor_overrides_property", "property", atom_str(c, dp.name))
 			}
-		} else if !der_is_method && (.Abstract not_in dp.flags) && has_base_accessor {
+		} else if !der_is_method && (.Abstract not_in dp.flags) && base_is_accessor {
 			err_span := _decl_span_or_fallback(c, dp.decl, file_id, fallback_span)
 			emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "property_overrides_accessor", "accessor", atom_str(c, dp.name))
 		}
+	}
+}
+
+// TS1314..TS1319 / UMD `export as namespace` validation:
+// - Not allowed in implementation files (non-`.d.ts`)
+// - Must appear at top level of a file (not inside ambient modules or namespaces)
+// - Only valid in an external module file (must have another import/export statement)
+@(private = "file")
+_check_ts_namespace_export_declaration :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	s: ^ast.Ts_Namespace_Export_Declaration,
+) {
+	if s == nil {
+		return
+	}
+	if !_is_declaration_file(c, file_id) {
+		emit_diag(c, file_id, s.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "umd_export_in_impl_file", "declaration file (.d.ts)", "export as namespace")
+		return
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || f.program == nil {
+		return
+	}
+	if s.id != syntax.NODE_ID_NONE && int(s.id) < len(f.parents) {
+		par_id := f.parents[s.id]
+		if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+			if _, is_prog := f.nodes[par_id].(^ast.Program); !is_prog {
+				emit_diag(c, file_id, s.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "umd_export_not_top_level", "top-level declaration", "export as namespace")
+				return
+			}
+		}
+	}
+	has_other_module_syntax := false
+	for st in f.program.body {
+		#partial switch m in st {
+		case ^ast.Import_Declaration,
+		     ^ast.Export_Declaration,
+		     ^ast.Export_Named_Declaration,
+		     ^ast.Export_From_Declaration,
+		     ^ast.Export_Default_Declaration,
+		     ^ast.Export_All_Declaration,
+		     ^ast.Ts_Export_Assignment:
+			has_other_module_syntax = true
+		case ^ast.Ts_Import_Equals_Declaration:
+			if m != nil {
+				if _, is_ext := m.module_reference.(^ast.Ts_External_Module_Reference); is_ext {
+					has_other_module_syntax = true
+				}
+			}
+		}
+		if has_other_module_syntax {
+			break
+		}
+	}
+	if !has_other_module_syntax {
+		emit_diag(c, file_id, s.span, diag.DIAG_T_INVALID_IMPORT_EXPORT, "umd_export_in_script", "external module", "export as namespace")
 	}
 }
 

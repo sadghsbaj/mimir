@@ -2043,7 +2043,21 @@ _get_type_at_flow_assignment :: proc(
 				}
 			}
 		}
-		// Destructuring assignment or for-in / for-of target -> reset to declared type.
+		// Destructuring assignment (`[{ [(a = 1)]: b } = [9, a] as const] = []`) -> extract
+		// assigned element/property type from enclosing pattern & RHS instead of resetting!
+		if w.is_evolving_any || _type_can_be_assignment_narrowed(c, w.declared_type) {
+			if destr_t, ok := _eval_destructuring_assign_target_type(w, node_id); ok {
+				if w.is_evolving_any {
+					wt := widen_fresh_type(c, destr_t)
+					if wt == ct.TYPE_NONE || wt == ct.TYPE_ERROR {
+						return Flow_Result{type_id = ct.TYPE_ANY}, true
+					}
+					return Flow_Result{type_id = wt}, true
+				}
+				return Flow_Result{type_id = _get_assignment_reduced_type(c, w.declared_type, destr_t)}, true
+			}
+		}
+		// Fallback for unsupported destructuring or for-in / for-of target -> reset to declared type.
 		_ = flow_id
 		return Flow_Result{type_id = w.declared_type}, true
 	}
@@ -2056,6 +2070,331 @@ _get_type_at_flow_assignment :: proc(
 	}
 
 	return {}, false
+}
+
+@(private = "file")
+_Destr_Assign_Step_Kind :: enum u8 {
+	Array_Elem,
+	Array_Rest,
+	Object_Prop_Ident,
+	Object_Prop_Key,
+	Default_Init,
+}
+
+@(private = "file")
+_Destr_Assign_Step :: struct {
+	kind:     _Destr_Assign_Step_Kind,
+	index:    int,
+	name:     string,
+	key:      ast.Property_Key,
+	computed: bool,
+	init:     ast.Expr,
+}
+
+@(private = "file", require_results)
+_eval_destructuring_assign_target_type :: proc(
+	w: ^_Flow_Walk,
+	lhs_id: syntax.Node_Id,
+) -> (ct.Type_Id, bool) {
+	c := w.c
+	f := w.f
+	if lhs_id == syntax.NODE_ID_NONE || int(lhs_id) >= len(f.parents) {
+		return ct.TYPE_NONE, false
+	}
+
+	steps: [16]_Destr_Assign_Step
+	step_len := 0
+	cur_id := lhs_id
+	root_expr: ast.Expr
+	root_for_of: ^ast.For_Of_Stmt
+
+	for hop := 0; hop < 32; hop += 1 {
+		if cur_id == syntax.NODE_ID_NONE || int(cur_id) >= len(f.parents) {
+			return ct.TYPE_NONE, false
+		}
+		par_id := f.parents[cur_id]
+		if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+			return ct.TYPE_NONE, false
+		}
+		#partial switch par in f.nodes[par_id] {
+		case ^ast.Assignment_Expr:
+			if par == nil || par.op != .Assign {
+				return ct.TYPE_NONE, false
+			}
+			root_expr = par.right
+			hop = 32
+		case ^ast.For_Of_Stmt:
+			if par == nil {
+				return ct.TYPE_NONE, false
+			}
+			root_for_of = par
+			hop = 32
+		case ^ast.Assign_Target_With_Default:
+			if par == nil || step_len >= len(steps) {
+				return ct.TYPE_NONE, false
+			}
+			steps[step_len] = _Destr_Assign_Step{kind = .Default_Init, init = par.init}
+			step_len += 1
+			cur_id = par_id
+		case ^ast.Assign_Target_Rest:
+			cur_id = par_id
+		case ^ast.Array_Assign_Target:
+			if par == nil || step_len >= len(steps) {
+				return ct.TYPE_NONE, false
+			}
+			matched := false
+			for elem, idx in par.elements {
+				eid := syntax.NODE_ID_NONE
+				switch el in elem {
+				case ^ast.Elision:
+					continue
+				case ^ast.Assign_Target_With_Default:
+					if el != nil {
+						eid = el.id
+					}
+				case ast.Assign_Target:
+					eid = ast.node_id(ast.assign_target_to_node(el))
+				}
+				if eid == cur_id {
+					steps[step_len] = _Destr_Assign_Step{kind = .Array_Elem, index = idx}
+					step_len += 1
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				if par.rest != nil && (par.rest.id == cur_id || ast.node_id(ast.assign_target_to_node(par.rest.target)) == cur_id) {
+					steps[step_len] = _Destr_Assign_Step{kind = .Array_Rest, index = len(par.elements)}
+					step_len += 1
+				} else {
+					return ct.TYPE_NONE, false
+				}
+			}
+			cur_id = par_id
+		case ^ast.Assign_Target_Property_Ident:
+			if par == nil || par.binding == nil || step_len >= len(steps) {
+				return ct.TYPE_NONE, false
+			}
+			steps[step_len] = _Destr_Assign_Step{
+				kind = .Object_Prop_Ident,
+				name = par.binding.name,
+				init = par.init,
+			}
+			step_len += 1
+			cur_id = par_id
+		case ^ast.Assign_Target_Property_Property:
+			if par == nil || step_len >= len(steps) {
+				return ct.TYPE_NONE, false
+			}
+			steps[step_len] = _Destr_Assign_Step{
+				kind     = .Object_Prop_Key,
+				key      = par.name,
+				computed = par.computed,
+			}
+			step_len += 1
+			cur_id = par_id
+		case ^ast.Object_Assign_Target:
+			if par == nil {
+				return ct.TYPE_NONE, false
+			}
+			if par.rest != nil && (par.rest.id == cur_id || ast.node_id(ast.assign_target_to_node(par.rest.target)) == cur_id) {
+				return ct.TYPE_NONE, false
+			}
+			cur_id = par_id
+		case:
+			return ct.TYPE_NONE, false
+		}
+	}
+
+	if step_len == 0 {
+		return ct.TYPE_NONE, false
+	}
+
+	cur_t := ct.TYPE_NONE
+	if root_expr != nil {
+		cur_t = _eval_flow_expr_type(c, w.file_id, root_expr)
+	} else if root_for_of != nil {
+		rt := _eval_flow_expr_type(c, w.file_id, root_for_of.right)
+		if rt != ct.TYPE_NONE && rt != ct.TYPE_ANY && rt != ct.TYPE_ERROR {
+			if el, ok := get_iterable_element_type(c, rt); ok {
+				cur_t = unwrap_awaited_type(c, el) if root_for_of.await else el
+			} else if el2, ok2 := _get_symbol_iterator_element_type(c, rt, root_for_of.await); ok2 {
+				cur_t = unwrap_awaited_type(c, el2) if root_for_of.await else el2
+			}
+		}
+	}
+	if cur_t == ct.TYPE_NONE || cur_t == ct.TYPE_ERROR {
+		return ct.TYPE_NONE, false
+	}
+
+	// Walk top-down from root RHS down to `lhs_id`.
+	for i := step_len - 1; i >= 0; i -= 1 {
+		step := steps[i]
+		switch step.kind {
+		case .Array_Elem:
+			if i == step_len - 1 && root_expr != nil {
+				if arr_lit, is_arr := ast.expr_without_parens(root_expr).(^ast.Array_Expr); is_arr && arr_lit != nil {
+					has_spread := false
+					for raw_el in arr_lit.elements {
+						if _, is_sp := raw_el.(^ast.Spread_Element); is_sp {
+							has_spread = true
+							break
+						}
+					}
+					if !has_spread {
+						if step.index < len(arr_lit.elements) {
+							if el_expr, ok := ast.array_elem_as_expr(arr_lit.elements[step.index]); ok && el_expr != nil {
+								cur_t = _eval_flow_expr_type(c, w.file_id, el_expr)
+							} else {
+								cur_t = ct.TYPE_UNDEFINED
+							}
+						} else {
+							cur_t = ct.TYPE_UNDEFINED
+						}
+						continue
+					}
+				}
+			}
+			cur_t = _destr_array_elem_type(c, cur_t, step.index)
+		case .Array_Rest:
+			if elem_t, ok := get_iterable_element_type(c, cur_t); ok {
+				cur_t = make_array_type(c, elem_t, false)
+			} else {
+				return ct.TYPE_NONE, false
+			}
+		case .Default_Init:
+			def_t := _eval_destr_expr_flow_aware(c, w.file_id, step.init)
+			nn_cur := _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined})
+			if cur_t == ct.TYPE_UNDEFINED || nn_cur == ct.TYPE_NEVER {
+				cur_t = def_t
+			} else if def_t != ct.TYPE_NONE && def_t != ct.TYPE_ERROR {
+				cur_t, _ = ct.make_union2(&c.store, nn_cur, def_t)
+			} else {
+				cur_t = nn_cur
+			}
+		case .Object_Prop_Ident:
+			prop_t := ct.TYPE_ANY
+			if prop, ok := get_property_of_type(c, cur_t, intern_str(c, step.name)); ok {
+				prop_t = prop.type_id
+				if (.Optional in prop.flags) && c.opts.strict_null_checks {
+					prop_t, _ = ct.make_union2(&c.store, prop_t, ct.TYPE_UNDEFINED)
+				}
+			} else {
+				return ct.TYPE_NONE, false
+			}
+			cur_t = prop_t
+			if step.init != nil {
+				def_t := _eval_destr_expr_flow_aware(c, w.file_id, step.init)
+				nn_cur := _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined})
+				if cur_t == ct.TYPE_UNDEFINED || nn_cur == ct.TYPE_NEVER {
+					cur_t = def_t
+				} else if def_t != ct.TYPE_NONE && def_t != ct.TYPE_ERROR {
+					cur_t, _ = ct.make_union2(&c.store, nn_cur, def_t)
+				} else {
+					cur_t = nn_cur
+				}
+			}
+		case .Object_Prop_Key:
+			if step.computed {
+				if key_expr, ok := ast.property_key_as_expr(step.key); ok && key_expr != nil {
+					kt := _eval_destr_expr_flow_aware(c, w.file_id, key_expr)
+					if kt == ct.TYPE_NONE || kt == ct.TYPE_ERROR {
+						return ct.TYPE_NONE, false
+					}
+					cur_t = get_indexed_access_type(c, cur_t, kt)
+				} else {
+					return ct.TYPE_NONE, false
+				}
+			} else {
+				if key_atom, ok := _property_key_atom(c, w.file_id, step.key, false); ok {
+					if prop, has_p := get_property_of_type(c, cur_t, key_atom); has_p {
+						pt := prop.type_id
+						if (.Optional in prop.flags) && c.opts.strict_null_checks {
+							pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
+						}
+						cur_t = pt
+					} else {
+						return ct.TYPE_NONE, false
+					}
+				} else {
+					return ct.TYPE_NONE, false
+				}
+			}
+		}
+		if cur_t == ct.TYPE_NONE || cur_t == ct.TYPE_ERROR {
+			return ct.TYPE_NONE, false
+		}
+	}
+
+	return cur_t, true
+}
+
+@(private = "file", require_results)
+_destr_array_elem_type :: proc(c: ^Checker, t: ct.Type_Id, idx: int) -> ct.Type_Id {
+	if t == ct.TYPE_NONE || t == ct.TYPE_ANY || t == ct.TYPE_ERROR {
+		return t
+	}
+	if ct.store_kind(&c.store, t) == .Tuple {
+		if tup := ct.store_tuple(&c.store, t); tup != nil {
+			if te, _, ok := _tuple_elem_type_at_index(c, tup, idx); ok {
+				return te
+			}
+			return ct.TYPE_UNDEFINED
+		}
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		if u := ct.store_union(&c.store, t); u != nil && len(u.types) > 0 {
+			m_stack: [8]ct.Type_Id = ---
+			m_snap, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(m_snap, c.heap_alloc)
+			}
+			r_stack: [8]ct.Type_Id = ---
+			r_buf, r_heap := _stack_or_heap_alloc(ct.Type_Id, r_stack[:], len(m_snap), c.heap_alloc)
+			defer if r_heap {
+				delete(r_buf, c.heap_alloc)
+			}
+			rn := 0
+			for m in m_snap {
+				et := _destr_array_elem_type(c, m, idx)
+				if et != ct.TYPE_NONE && rn < len(r_buf) {
+					r_buf[rn] = et
+					rn += 1
+				}
+			}
+			if rn > 0 {
+				res, _ := ct.make_union(&c.store, r_buf[:rn])
+				return res
+			}
+		}
+	}
+	if el, ok := get_iterable_element_type(c, t); ok {
+		return el
+	}
+	return ct.TYPE_NONE
+}
+
+// Evaluate an expression inside a destructuring pattern (default init or computed key)
+// honoring cached flow-narrowed types and falling back to full flow-aware `check_expr`.
+@(private = "file", require_results)
+_eval_destr_expr_flow_aware :: proc(c: ^Checker, file_id: binder.File_Id, expr: ast.Expr) -> ct.Type_Id {
+	if expr == nil {
+		return ct.TYPE_NONE
+	}
+	id := ast.expr_id(expr)
+	if cached := _get_cached_node_type(c, file_id, id); cached != ct.TYPE_NONE {
+		return cached
+	}
+	if c.flow_state.eval_depth >= MAX_FLOW_EVAL_DEPTH {
+		return _eval_flow_expr_type(c, file_id, expr)
+	}
+	c.flow_state.eval_depth += 1
+	save_diags := c.diags
+	c.diags = nil
+	res := check_expr(c, file_id, expr)
+	c.diags = save_diags
+	c.flow_state.eval_depth -= 1
+	return res
 }
 
 @(private = "file", require_results)
@@ -2502,7 +2841,7 @@ _narrow_by_truthiness :: proc(
 
 	// Check optional chain root narrowing (e.g. `if (obj?.prop)` narrows `obj` to non-nullish).
 	cur_t := t
-	if c.opts.strict_null_checks && assume_true && _optional_chain_contains_target(c, w.file_id, expr, w.target) {
+	if c.opts.strict_null_checks && assume_true && _optional_chain_contains_target(c, w.file_id, expr, w.target, _node_parent_is_chain_expr(w.f, ast.expr_id(expr))) {
 		cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
 	}
 
@@ -2581,12 +2920,12 @@ _narrow_by_binary :: proc(
 		// 2b. Optional-chain containment (`a?.b === "x"` or `a?.b !== undefined` narrows `a` non-nullish).
 		cur_t := t
 		if c.opts.strict_null_checks {
-			if _optional_chain_contains_target(c, w.file_id, left, w.target) {
+			if _optional_chain_contains_target(c, w.file_id, e.left, w.target) {
 				val_t := _eval_flow_expr_type(c, w.file_id, right)
 				if _narrow_type_by_equality_type(c, ct.TYPE_UNDEFINED, e.op, val_t, assume_true) == ct.TYPE_NEVER {
 					cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
 				}
-			} else if _optional_chain_contains_target(c, w.file_id, right, w.target) {
+			} else if _optional_chain_contains_target(c, w.file_id, e.right, w.target) {
 				val_t := _eval_flow_expr_type(c, w.file_id, left)
 				if _narrow_type_by_equality_type(c, ct.TYPE_UNDEFINED, e.op, val_t, assume_true) == ct.TYPE_NEVER {
 					cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
@@ -2651,7 +2990,7 @@ _narrow_by_typeof :: proc(
 	cand := _unwrap_reference_candidate(operand)
 	cur_t := t
 	if c.opts.strict_null_checks && ((assume_true && type_name != "undefined") || (!assume_true && type_name == "undefined")) {
-		if _optional_chain_contains_target(c, w.file_id, cand, w.target) {
+		if _optional_chain_contains_target(c, w.file_id, operand, w.target) {
 			cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
 		}
 	}
@@ -3657,7 +3996,7 @@ _narrow_by_instanceof :: proc(
 	lhs := _unwrap_reference_candidate(e.left)
 	lhs_target := _extract_flow_target(c, w.file_id, lhs)
 	if !lhs_target.valid || !_flow_target_eq(w.target, lhs_target) {
-		if assume_true && c.opts.strict_null_checks && _optional_chain_contains_target(c, w.file_id, lhs, w.target) {
+		if assume_true && c.opts.strict_null_checks && _optional_chain_contains_target(c, w.file_id, e.left, w.target) {
 			return _get_adjusted_type_with_facts(c, t, {.NE_Undefined_Or_Null})
 		}
 		return t
@@ -3832,7 +4171,7 @@ _narrow_by_call :: proc(
 ) -> ct.Type_Id {
 	c := w.c
 	cur_t := t
-	if c.opts.strict_null_checks && assume_true && _optional_chain_contains_target(c, w.file_id, call, w.target) {
+	if c.opts.strict_null_checks && assume_true && _optional_chain_contains_target(c, w.file_id, call, w.target, _node_parent_is_chain_expr(w.f, call.id)) {
 		cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
 	}
 
@@ -3840,7 +4179,7 @@ _narrow_by_call :: proc(
 	if _is_array_is_array_call(call) && len(call.arguments) >= 1 {
 		if arg_expr, ok := ast.argument_as_expr(call.arguments[0]); ok && arg_expr != nil {
 			cand := _unwrap_reference_candidate(arg_expr)
-			if c.opts.strict_null_checks && assume_true && _optional_chain_contains_target(c, w.file_id, cand, w.target) {
+			if c.opts.strict_null_checks && assume_true && _optional_chain_contains_target(c, w.file_id, arg_expr, w.target) {
 				cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
 			}
 			arg_target := _extract_flow_target_for_walk(w, cand)
@@ -4081,7 +4420,7 @@ _narrow_by_type_predicate :: proc(
 	if arg_target.valid && _flow_target_eq(w.target, arg_target) {
 		return _get_narrowed_type(c, cur_t, pred.type_id, assume_true, false)
 	}
-	if c.opts.strict_null_checks && _optional_chain_contains_target(c, w.file_id, cand, w.target) {
+	if c.opts.strict_null_checks && _optional_chain_contains_target(c, w.file_id, arg_expr, w.target) {
 		if (assume_true && !_has_type_facts(c, pred.type_id, {.EQ_Undefined})) ||
 			(!assume_true && _is_all_nullable(c, pred.type_id)) {
 			cur_t = _get_adjusted_type_with_facts(c, cur_t, {.NE_Undefined_Or_Null})
@@ -6220,60 +6559,86 @@ _discriminant_prop_slice :: proc "contextless" (target, access: Flow_Target) -> 
 }
 
 @(private = "file", require_results)
+_node_parent_is_chain_expr :: proc "contextless" (f: ^binder.File_Bind_Result, id: syntax.Node_Id) -> bool {
+	if f == nil || id == syntax.NODE_ID_NONE || int(id) >= len(f.parents) {
+		return false
+	}
+	par_id := f.parents[id]
+	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+		return false
+	}
+	_, is_chain := f.nodes[par_id].(^ast.Chain_Expr)
+	return is_chain
+}
+
+@(private = "file", require_results)
 _optional_chain_contains_target :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
 	expr: ast.Expr,
 	target: Flow_Target,
+	in_chain: bool = false,
 ) -> bool {
 	if expr == nil {
 		return false
 	}
 	#partial switch e in expr {
 	case ^ast.Paren_Expr:
-		return _optional_chain_contains_target(c, file_id, e.expression, target) if e != nil else false
+		return _optional_chain_contains_target(c, file_id, e.expression, target, in_chain) if e != nil else false
 	case ^ast.Ts_Non_Null_Expr:
-		return _optional_chain_contains_target(c, file_id, e.expression, target) if e != nil else false
+		return _optional_chain_contains_target(c, file_id, e.expression, target, in_chain) if e != nil else false
 	case ^ast.Chain_Expr:
 		if e != nil {
 			#partial switch ce in e.expression {
 			case ^ast.Static_Member_Expr:
-				return _optional_chain_contains_target(c, file_id, ce, target)
+				return _optional_chain_contains_target(c, file_id, ce, target, true)
 			case ^ast.Computed_Member_Expr:
-				return _optional_chain_contains_target(c, file_id, ce, target)
+				return _optional_chain_contains_target(c, file_id, ce, target, true)
 			case ^ast.Private_Field_Expr:
-				return _optional_chain_contains_target(c, file_id, ce, target)
+				return _optional_chain_contains_target(c, file_id, ce, target, true)
 			case ^ast.Call_Expr:
-				return _optional_chain_contains_target(c, file_id, ce, target)
+				return _optional_chain_contains_target(c, file_id, ce, target, true)
 			}
 		}
 	case ^ast.Static_Member_Expr:
 		if e != nil {
+			if !in_chain && !e.optional {
+				return false
+			}
 			if e.optional && _flow_target_eq(target, _extract_flow_target(c, file_id, e.object)) {
 				return true
 			}
-			return _optional_chain_contains_target(c, file_id, e.object, target)
+			return _optional_chain_contains_target(c, file_id, e.object, target, true)
 		}
 	case ^ast.Computed_Member_Expr:
 		if e != nil {
+			if !in_chain && !e.optional {
+				return false
+			}
 			if e.optional && _flow_target_eq(target, _extract_flow_target(c, file_id, e.object)) {
 				return true
 			}
-			return _optional_chain_contains_target(c, file_id, e.object, target)
+			return _optional_chain_contains_target(c, file_id, e.object, target, true)
 		}
 	case ^ast.Private_Field_Expr:
 		if e != nil {
+			if !in_chain && !e.optional {
+				return false
+			}
 			if e.optional && _flow_target_eq(target, _extract_flow_target(c, file_id, e.object)) {
 				return true
 			}
-			return _optional_chain_contains_target(c, file_id, e.object, target)
+			return _optional_chain_contains_target(c, file_id, e.object, target, true)
 		}
 	case ^ast.Call_Expr:
 		if e != nil {
+			if !in_chain && !e.optional {
+				return false
+			}
 			if e.optional && _flow_target_eq(target, _extract_flow_target(c, file_id, e.callee)) {
 				return true
 			}
-			return _optional_chain_contains_target(c, file_id, e.callee, target)
+			return _optional_chain_contains_target(c, file_id, e.callee, target, true)
 		}
 	}
 	return false
@@ -6313,10 +6678,45 @@ _eval_flow_expr_type :: proc(
 			return lit
 		}
 	case ^ast.Template_Literal:
-		if e != nil && len(e.expressions) == 0 && len(e.quasis) == 1 {
-			raw := string(e.quasis[0].cooked)
-			lit, _ := ct.make_string_literal(&c.store, intern_str(c, raw), raw)
-			return lit
+		if e != nil && len(e.quasis) > 0 {
+			if len(e.expressions) == 0 && len(e.quasis) == 1 {
+				raw := string(e.quasis[0].cooked)
+				lit, _ := ct.make_string_literal(&c.store, intern_str(c, raw), raw)
+				return lit
+			}
+			if len(e.expressions) > 0 && len(e.quasis) == len(e.expressions) + 1 {
+				texts_stack: [8]string = ---
+				types_stack: [8]ct.Type_Id = ---
+				texts, t_heap := _stack_or_heap_alloc(string, texts_stack[:], len(e.quasis), c.heap_alloc)
+				expr_types, e_heap := _stack_or_heap_alloc(ct.Type_Id, types_stack[:], len(e.expressions), c.heap_alloc)
+				defer {
+					if t_heap {
+						delete(texts, c.heap_alloc)
+					}
+					if e_heap {
+						delete(expr_types, c.heap_alloc)
+					}
+				}
+				if len(texts) == len(e.quasis) && len(expr_types) == len(e.expressions) {
+					ok_all := true
+					for q, i in e.quasis {
+						texts[i] = string(q.cooked)
+					}
+					for sub, i in e.expressions {
+						et := _eval_flow_expr_type(c, file_id, sub)
+						if et == ct.TYPE_NONE || et == ct.TYPE_ANY || et == ct.TYPE_ERROR {
+							ok_all = false
+							break
+						}
+						expr_types[i] = et
+					}
+					if ok_all {
+						if tpl_t := eval_template_literal_type(c, texts, expr_types); tpl_t != ct.TYPE_NONE && tpl_t != ct.TYPE_ERROR {
+							return tpl_t
+						}
+					}
+				}
+			}
 		}
 	case ^ast.BigInt_Literal:
 		if e != nil {
@@ -6392,6 +6792,7 @@ _get_call_effects_signature :: proc(
 	}
 
 	arg_count := len(call.arguments)
+	is_overloaded := len(sigs) > 1
 	for sid in sigs {
 		sp_ptr := ct.store_signature(&c.store, sid)
 		if sp_ptr == nil {
@@ -6404,6 +6805,7 @@ _get_call_effects_signature :: proc(
 		}
 		if arg_count >= int(sp_val.min_arg_count) && (sp_val.has_rest || arg_count <= len(sp_val.params)) {
 			// Instantiate generic predicate signature using explicit or inferred type arguments.
+			cand_sig := sp_val
 			if len(sp_val.type_params) > 0 {
 				tparams_stack: [8]ct.Type_Id = ---
 				tparams_copy, tp_heap := _stack_or_heap_copy(sp_val.type_params, tparams_stack[:], c.heap_alloc)
@@ -6414,25 +6816,31 @@ _get_call_effects_signature :: proc(
 					c.oom = true
 					return {}, false
 				}
-				if call.type_arguments != nil && len(call.type_arguments.params) == len(tparams_copy) {
-					targs_stack: [8]ct.Type_Id = ---
-					targs, ta_heap := _stack_or_heap_alloc(ct.Type_Id, targs_stack[:], len(tparams_copy), c.heap_alloc)
-					defer if ta_heap {
-						delete(targs, c.heap_alloc)
+				if call.type_arguments != nil {
+					if len(call.type_arguments.params) != len(tparams_copy) {
+						if is_overloaded {
+							continue
+						}
+					} else {
+						targs_stack: [8]ct.Type_Id = ---
+						targs, ta_heap := _stack_or_heap_alloc(ct.Type_Id, targs_stack[:], len(tparams_copy), c.heap_alloc)
+						defer if ta_heap {
+							delete(targs, c.heap_alloc)
+						}
+						if len(targs) != len(tparams_copy) {
+							c.oom = true
+							return {}, false
+						}
+						for ta, i in call.type_arguments.params {
+							targs[i] = get_type_from_type_node(c, file_id, ta)
+						}
+						mapper, _ := ct.make_array_mapper(&c.store, tparams_copy, targs)
+						inst_sid := instantiate_signature(c, sid, mapper, true)
+						if inst_sp := ct.store_signature(&c.store, inst_sid); inst_sp != nil {
+							cand_sig = inst_sp^
+						}
 					}
-					if len(targs) != len(tparams_copy) {
-						c.oom = true
-						return {}, false
-					}
-					for ta, i in call.type_arguments.params {
-						targs[i] = get_type_from_type_node(c, file_id, ta)
-					}
-					mapper, _ := ct.make_array_mapper(&c.store, tparams_copy, targs)
-					inst_sid := instantiate_signature(c, sid, mapper, true)
-					if inst_sp := ct.store_signature(&c.store, inst_sid); inst_sp != nil {
-						return inst_sp^, true
-					}
-				} else if call.type_arguments == nil && c.flow_state.eval_depth < MAX_FLOW_EVAL_DEPTH {
+				} else if c.flow_state.eval_depth < MAX_FLOW_EVAL_DEPTH {
 					c.flow_state.eval_depth += 1
 					save_diags := c.diags
 					c.diags = nil
@@ -6444,17 +6852,85 @@ _get_call_effects_signature :: proc(
 						delete(inferred, c.heap_alloc)
 						inst_sid := instantiate_signature(c, sid, mapper, true)
 						if inst_sp := ct.store_signature(&c.store, inst_sid); inst_sp != nil {
-							return inst_sp^, true
+							cand_sig = inst_sp^
 						}
-					} else if inferred != nil {
-						delete(inferred, c.heap_alloc)
+					} else {
+						if inferred != nil {
+							delete(inferred, c.heap_alloc)
+						}
+						if is_overloaded {
+							continue
+						}
 					}
+				} else if is_overloaded {
+					continue
 				}
 			}
-			return sp_val, true
+			// When the callee is overloaded (e.g. `Array.prototype.every` predicate overload vs
+			// boolean overload), verify that all call arguments actually satisfy this candidate's
+			// parameter types (rejecting plain boolean callbacks against `x => x is S` params).
+			if is_overloaded && !_validate_call_effects_args(c, file_id, cand_sig, call.arguments) {
+				continue
+			}
+			return cand_sig, true
 		}
 	}
 	return {}, false
+}
+
+@(private = "file", require_results)
+_validate_call_effects_args :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	sig: ct.Signature,
+	args: []ast.Argument,
+) -> bool {
+	if c.flow_state.eval_depth >= MAX_FLOW_EVAL_DEPTH {
+		return false
+	}
+	c.flow_state.eval_depth += 1
+	save_diags := c.diags
+	c.diags = nil
+	defer {
+		c.diags = save_diags
+		c.flow_state.eval_depth -= 1
+	}
+
+	for a, i in args {
+		if _, is_spread := a.(^ast.Spread_Element); is_spread {
+			return true
+		}
+		arg_expr, ok := ast.argument_as_expr(a)
+		if !ok || arg_expr == nil {
+			continue
+		}
+		param_t := ct.TYPE_NONE
+		if sig.has_rest && len(sig.params) > 0 && i >= len(sig.params) - 1 {
+			rest_t := sig.params[len(sig.params) - 1].type_id
+			if elem_t, has_el := get_iterable_element_type(c, rest_t); has_el {
+				param_t = elem_t
+			} else {
+				param_t = ct.TYPE_ANY
+			}
+		} else if i < len(sig.params) {
+			p := sig.params[i]
+			param_t = p.type_id
+			if p.is_optional && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+				param_t, _ = ct.make_union2(&c.store, param_t, ct.TYPE_UNDEFINED)
+			}
+		}
+		if param_t == ct.TYPE_NONE || param_t == ct.TYPE_ANY || param_t == ct.TYPE_UNKNOWN || param_t == ct.TYPE_ERROR {
+			continue
+		}
+		arg_t := check_expr(c, file_id, arg_expr, param_t)
+		if arg_t == ct.TYPE_NONE || arg_t == ct.TYPE_ERROR {
+			continue
+		}
+		if !is_type_assignable_to(c, arg_t, param_t) {
+			return false
+		}
+	}
+	return true
 }
 
 @(private = "file", require_results)

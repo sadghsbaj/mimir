@@ -1820,3 +1820,38 @@ test_oom_unwind_sink_cover_and_small_buf_truncation :: proc(t: ^testing.T) {
 		arena.destroy(&tight)
 	}
 }
+
+@(test)
+test_ts_namespace_export_rejects_modifiers :: proc(t: ^testing.T) {
+	// `export as namespace X` cannot be preceded by modifiers (`static`, `declare`, `public`, `const`).
+	cases := [?]struct {
+		code:     string,
+		want_err: bool,
+	}{
+		{"export var p;\nexport as namespace Good;\n", false},
+		{"export var p;\ndeclare export as namespace BadDeclare;\n", true},
+		{"export var p;\nstatic export as namespace BadStatic;\n", true},
+		{"export var p;\npublic export as namespace BadPublic;\n", true},
+		{"export var p;\nconst export as namespace BadConst;\n", true},
+	}
+
+	a: arena.Arena
+	testing.expect_value(t, arena.init(&a, {}), nil)
+	defer arena.destroy(&a)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), nil)
+	defer diag.bag_destroy(&bag)
+
+	desc, _ := source.descriptor_from_path("umd.d.ts")
+	for tc, idx in cases {
+		arena.reset(&a)
+		diag.bag_reset(&bag)
+
+		sf, sf_err := source.from_string(sp.Source_Id(idx + 1), "umd.d.ts", tc.code, desc)
+		testing.expect_value(t, sf_err, nil)
+
+		res := parse(&a, &sf, &bag)
+		testing.expectf(t, res.has_errors == tc.want_err, "case %d (%q): has_errors got %v, want %v", idx, tc.code, res.has_errors, tc.want_err)
+	}
+}

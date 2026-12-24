@@ -681,7 +681,142 @@ _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 	if sym.exports != binder.SYMBOL_TABLE_ID_NONE {
 		_populate_exports_into_object(c, obj_id, sym.exports)
 	}
+
+	// Scan sibling expando property assignments (`function f() {}; f.marked = true;`) and attach
+	// them onto `obj_id` so `f.marked` and `new.target.marked` resolve cleanly.
+	_populate_function_expando_props(c, sym, obj_id)
 	return obj_id
+}
+
+@(private = "file")
+_populate_function_expando_props :: proc(
+	c: ^Checker,
+	sym: ^binder.Check_Symbol,
+	obj_id: ct.Type_Id,
+) {
+	fn_name := atom_str(c, sym.name)
+	if len(fn_name) == 0 {
+		return
+	}
+	it := binder.symbol_decl_iter(c.pb, sym)
+	for ref in binder.symbol_decl_next(&it) {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) || _is_declaration_file(c, ref.file) {
+			continue
+		}
+		fn, ok := f.nodes[ref.node].(^ast.Function_Node)
+		if !ok || fn == nil || fn.body == nil {
+			continue
+		}
+		cur_id := fn.id
+		if cur_id == syntax.NODE_ID_NONE || int(cur_id) >= len(f.parents) {
+			continue
+		}
+		par_id := f.parents[cur_id]
+		if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+			continue
+		}
+		// Unwrap `export function f() {}` / `export default function f() {}`.
+		#partial switch _ in f.nodes[par_id] {
+		case ^ast.Export_Declaration, ^ast.Export_Default_Declaration:
+			cur_id = par_id
+			if int(cur_id) < len(f.parents) {
+				par_id = f.parents[cur_id]
+			}
+		}
+		if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
+			continue
+		}
+		sib_stmts: []ast.Stmt
+		#partial switch par in f.nodes[par_id] {
+		case ^ast.Program:
+			if par != nil {
+				sib_stmts = par.body
+			}
+		case ^ast.Block_Stmt:
+			if par != nil {
+				sib_stmts = par.body
+			}
+		case ^ast.Function_Body:
+			if par != nil {
+				sib_stmts = par.statements
+			}
+		case ^ast.Switch_Case:
+			if par != nil {
+				sib_stmts = par.consequent
+			}
+		case ^ast.Ts_Module_Block:
+			if par != nil {
+				sib_stmts = par.body
+			}
+		}
+		if len(sib_stmts) < 2 {
+			continue
+		}
+
+		expando_props: [dynamic; 16]ct.Prop_Info
+		for st in sib_stmts {
+			es, is_es := st.(^ast.Expr_Stmt)
+			if !is_es || es == nil {
+				continue
+			}
+			ae, is_ae := ast.expr_without_parens(es.expression).(^ast.Assignment_Expr)
+			if !is_ae || ae == nil || ae.op != .Assign {
+				continue
+			}
+			prop_name := ""
+			obj_ir: ^ast.Ident_Ref
+			#partial switch lhs in ae.left {
+			case ^ast.Static_Member_Expr:
+				if lhs != nil && !lhs.optional {
+					if ir, is_ir := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); is_ir {
+						obj_ir = ir
+						prop_name = lhs.property.name
+					}
+				}
+			case ^ast.Computed_Member_Expr:
+				if lhs != nil && !lhs.optional {
+					if ir, is_ir := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); is_ir {
+						if sl, is_sl := ast.expr_without_parens(lhs.expression).(^ast.String_Literal); is_sl && sl != nil {
+							obj_ir = ir
+							prop_name = string(sl.value)
+						}
+					}
+				}
+			}
+			if obj_ir == nil || obj_ir.name != fn_name || len(prop_name) == 0 {
+				continue
+			}
+			prop_atom := intern_str(c, prop_name)
+			if _, exists := ct.object_find_prop(&c.store, ct.store_object(&c.store, obj_id), prop_atom); exists {
+				continue
+			}
+			save_diags := c.diags
+			c.diags = nil
+			rhs_t := check_expr(c, ref.file, ae.right)
+			c.diags = save_diags
+			rhs_t = widen_fresh_type(c, rhs_t)
+			replaced := false
+			for &ep in expando_props {
+				if ep.name == prop_atom {
+					ep.type_id, _ = ct.make_union2(&c.store, ep.type_id, rhs_t)
+					replaced = true
+					break
+				}
+			}
+			if !replaced && len(expando_props) < cap(expando_props) {
+				append(&expando_props, ct.Prop_Info{
+					name    = prop_atom,
+					type_id = rhs_t,
+					decl    = binder.Node_Ref{file = ref.file, node = ae.id},
+				})
+			}
+		}
+		for ep in expando_props {
+			_ = ct.object_add_prop(&c.store, obj_id, ep)
+		}
+		break
+	}
 }
 
 @(private = "file")
@@ -1120,6 +1255,12 @@ ensure_object_members_resolved :: proc(c: ^Checker, type_id: ct.Type_Id) {
 	if (.Members_Resolved in h.object_flags) || (.Members_Resolving in h.object_flags) {
 		return
 	}
+	// Keep deferred class constructor shells empty while the class is still mid-heritage-resolution
+	// so circular mixin bases (`class Base extends Doc<typeof Sub>; class Sub extends Mixin(Base)`)
+	// observe no construct signatures during the cycle instead of looping or fabricating one.
+	if (.Is_Constructor_Type in h.object_flags) && h.symbol != binder.SYMBOL_ID_NONE && _is_in_heritage_stack(c, h.symbol) {
+		return
+	}
 	// Mark resolving (NOT yet resolved) up-front so recursive cycles do not loop infinitely
 	// while re-entrant heritage merges detect that `type_id` is still incomplete!
 	h.object_flags += {.Members_Resolving}
@@ -1285,6 +1426,16 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 	h := ct.store_header(&c.store, type_id)
 	obj := ct.store_object(&c.store, type_id)
 	if h == nil || obj == nil {
+		return
+	}
+
+	// Case 0: Deferred class constructor shell created while the class was mid-heritage-resolution.
+	if .Is_Constructor_Type in h.object_flags {
+		if h.symbol != binder.SYMBOL_ID_NONE {
+			if sym := binder.get_symbol(c.pb, h.symbol); sym != nil {
+				_ = _populate_class_constructor_type(c, sym, type_id)
+			}
+		}
 		return
 	}
 
@@ -2561,21 +2712,25 @@ _populate_class_instance_members :: proc(
 			}
 			pt := get_type_from_type_annotation(c, file_id, el.type_annotation)
 			if pt == ct.TYPE_NONE {
-				pt = ct.TYPE_ANY
-				if el.value != nil {
-					if deferred.props.allocator.procedure == nil {
-						deferred.props, _ = make([dynamic]_Deferred_Class_Prop, 0, 4, c.heap_alloc)
-					}
-					_, _ = append(&deferred.props, _Deferred_Class_Prop{
-						file_id     = file_id,
-						name        = key_atom,
-						span        = el.span,
-						value       = el.value,
-						is_readonly = .Readonly in el.flags,
-					})
-				} else if c.opts.no_implicit_any && !is_js && (is_ambient_cls || (.Declare in el.flags) || (.Abstract in el.flags) || !has_ctor_body) {
-					if !((is_ambient_cls || (.Declare in el.flags)) && el.accessibility == .Private) {
-						emit_diag(c, file_id, el.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_member", "type annotation", atom_str(c, key_atom))
+				if synth_t, synth_ok := _try_synthesize_explicit_fn_field_type(c, file_id, el.value); synth_ok {
+					pt = synth_t
+				} else {
+					pt = ct.TYPE_ANY
+					if el.value != nil {
+						if deferred.props.allocator.procedure == nil {
+							deferred.props, _ = make([dynamic]_Deferred_Class_Prop, 0, 4, c.heap_alloc)
+						}
+						_, _ = append(&deferred.props, _Deferred_Class_Prop{
+							file_id     = file_id,
+							name        = key_atom,
+							span        = el.span,
+							value       = el.value,
+							is_readonly = .Readonly in el.flags,
+						})
+					} else if c.opts.no_implicit_any && !is_js && (is_ambient_cls || (.Declare in el.flags) || (.Abstract in el.flags) || !has_ctor_body) {
+						if !((is_ambient_cls || (.Declare in el.flags)) && el.accessibility == .Private) {
+							emit_diag(c, file_id, el.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_member", "type annotation", atom_str(c, key_atom))
+						}
 					}
 				}
 			}
@@ -2846,12 +3001,133 @@ _set_or_add_ctor_prop :: proc(c: ^Checker, ctor_obj_id: ct.Type_Id, info: ct.Pro
 }
 
 @(private = "file", require_results)
+_try_synthesize_explicit_fn_field_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	init: ast.Expr,
+) -> (ct.Type_Id, bool) {
+	if init == nil {
+		return ct.TYPE_NONE, false
+	}
+	unw := ast.expr_without_parens(init)
+	#partial switch fn in unw {
+	case ^ast.Arrow_Function_Expr:
+		if fn == nil || fn.return_type == nil {
+			return ct.TYPE_NONE, false
+		}
+		if fn.params != nil {
+			for &p in fn.params.items {
+				if p.type_annotation == nil && p.initializer == nil {
+					return ct.TYPE_NONE, false
+				}
+			}
+			if fn.params.rest != nil && fn.params.rest.type_annotation == nil {
+				return ct.TYPE_NONE, false
+			}
+		}
+		obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+		if err != nil {
+			return ct.TYPE_NONE, false
+		}
+		sig_id := _build_signature_from_parts(
+			c,
+			file_id,
+			fn.id,
+			fn.type_parameters,
+			nil,
+			fn.params,
+			fn.return_type,
+			false,
+			false,
+		)
+		single_sig := [1]ct.Sig_Id{sig_id}
+		_ = ct.object_freeze_members(&c.store, obj_id, nil, single_sig[:], nil, nil, nil)
+		return obj_id, true
+
+	case ^ast.Function_Node:
+		if fn == nil || fn.return_type == nil {
+			return ct.TYPE_NONE, false
+		}
+		if fn.params != nil {
+			for &p in fn.params.items {
+				if p.type_annotation == nil && p.initializer == nil {
+					return ct.TYPE_NONE, false
+				}
+			}
+			if fn.params.rest != nil && fn.params.rest.type_annotation == nil {
+				return ct.TYPE_NONE, false
+			}
+		}
+		obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+		if err != nil {
+			return ct.TYPE_NONE, false
+		}
+		sig_id := _build_signature_from_parts(
+			c,
+			file_id,
+			fn.id,
+			fn.type_parameters,
+			fn.this_param,
+			fn.params,
+			fn.return_type,
+			false,
+			false,
+		)
+		single_sig := [1]ct.Sig_Id{sig_id}
+		_ = ct.object_freeze_members(&c.store, obj_id, nil, single_sig[:], nil, nil, nil)
+		return obj_id, true
+	}
+	return ct.TYPE_NONE, false
+}
+
+@(private = "file", require_results)
+_class_has_explicit_ctor :: proc "contextless" (cls: ^ast.Class_Node) -> bool {
+	if cls == nil || cls.body == nil {
+		return false
+	}
+	for elem in cls.body.body {
+		if md, is_md := elem.(^ast.Method_Definition); is_md && md != nil && md.kind == .Constructor {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.Type_Id {
-	inst_type := get_declared_type_of_symbol(c, sym.id)
+	// Find primary Class_Node declaration first so circular heritage cycles with inherited
+	// constructors can return a deferred (lazy) constructor shell until heritage unwinds.
+	cls: ^ast.Class_Node
+	cls_it := binder.symbol_decl_iter(c.pb, sym)
+	for ref in binder.symbol_decl_next(&cls_it) {
+		f := binder.get_file(c.pb, ref.file)
+		if f == nil || int(ref.node) >= len(f.nodes) {
+			continue
+		}
+		if cn, ok := f.nodes[ref.node].(^ast.Class_Node); ok && cn != nil {
+			cls = cn
+			break
+		}
+	}
+	if cls != nil && cls.super_class != nil && !_class_has_explicit_ctor(cls) && _is_in_heritage_stack(c, sym.id) {
+		ctor_obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Is_Constructor_Type, .Base_Types_Resolved}, sym.id, sym.name)
+		if err != nil {
+			return ct.TYPE_ERROR
+		}
+		c.symbol_types[sym.id] = ctor_obj_id
+		return ctor_obj_id
+	}
+
 	ctor_obj_id, err := ct.make_object_type(&c.store, {.Anonymous, .Is_Constructor_Type, .Members_Resolved, .Base_Types_Resolved}, sym.id, sym.name)
 	if err != nil {
 		return ct.TYPE_ERROR
 	}
+	return _populate_class_constructor_type(c, sym, ctor_obj_id)
+}
+
+@(private = "file", require_results)
+_populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol, ctor_obj_id: ct.Type_Id) -> ct.Type_Id {
+	inst_type := get_declared_type_of_symbol(c, sym.id)
 
 	// Find primary Class_Node declaration.
 	cls: ^ast.Class_Node
@@ -3276,17 +3552,24 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 				}
 				pt := get_type_from_type_annotation(c, cls_file, el.type_annotation)
 				if pt == ct.TYPE_NONE {
-					pt = ct.TYPE_ANY
-					if el.value != nil {
-						if def_props.allocator.procedure == nil {
-							def_props, _ = make([dynamic]_Deferred_Static_Prop, 0, 4, c.heap_alloc)
+					if synth_t, synth_ok := _try_synthesize_explicit_fn_field_type(c, cls_file, el.value); synth_ok {
+						pt = synth_t
+						if len(cls_tparams) > 0 && _type_refs_any_type_param(c, pt, cls_tparams, 0) {
+							emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
 						}
-						_, _ = append(&def_props, _Deferred_Static_Prop{
-							name        = key_atom,
-							span        = el.span,
-							value       = el.value,
-							is_readonly = .Readonly in el.flags,
-						})
+					} else {
+						pt = ct.TYPE_ANY
+						if el.value != nil {
+							if def_props.allocator.procedure == nil {
+								def_props, _ = make([dynamic]_Deferred_Static_Prop, 0, 4, c.heap_alloc)
+							}
+							_, _ = append(&def_props, _Deferred_Static_Prop{
+								name        = key_atom,
+								span        = el.span,
+								value       = el.value,
+								is_readonly = .Readonly in el.flags,
+							})
+						}
 					}
 				} else if len(cls_tparams) > 0 && _type_refs_any_type_param(c, pt, cls_tparams, 0) {
 					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
@@ -5197,6 +5480,9 @@ _get_property_of_type_with_receiver :: proc(
 			// unit types with no properties fail immediately; repeated literals of the same
 			// primitive family share the identical apparent prototype property!
 			mf := ct.store_flags(&c.store, m)
+			if !c.opts.strict_null_checks && (mf & ct.TYPE_FLAGS_NULLABLE) != {} {
+				continue
+			}
 			prim_bit: u8 = 0
 			if (mf & ct.Type_Flags{.Undefined, .Null, .Void, .Never, .Unknown, .Any, .Non_Primitive}) != {} {
 				return {}, false
@@ -5878,8 +6164,9 @@ _instantiate_prop_this_types :: proc(
 	// O(1)-cached skip: `this_type` is a Type_Parameter, so any property type without free
 	// type variables (primitives, literals, string[], non-generic objects/methods) can NEVER
 	// mention a hierarchy `this_type` — skip scanning `owner_obj_id` completely!
-	has_r_tv := could_contain_type_variables(c, prop.type_id)
-	has_w_tv := prop.write_type_id != ct.TYPE_NONE && could_contain_type_variables(c, prop.write_type_id)
+	// Also check generic method call/construct signature type-parameter constraints (`<T extends this>`).
+	has_r_tv := _type_may_mention_free_this_type(c, prop.type_id)
+	has_w_tv := prop.write_type_id != ct.TYPE_NONE && _type_may_mention_free_this_type(c, prop.write_type_id)
 	if !has_r_tv && !has_w_tv {
 		return prop
 	}
@@ -5912,12 +6199,67 @@ _instantiate_prop_this_types :: proc(
 	}
 	out := prop
 	if needs_r {
+		if rh := ct.store_header(&c.store, prop.type_id); rh != nil {
+			rh.object_flags += {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+		}
 		out.type_id = instantiate_type(c, prop.type_id, mapper)
 	}
 	if needs_w {
+		if wh := ct.store_header(&c.store, prop.write_type_id); wh != nil {
+			wh.object_flags += {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+		}
 		out.write_type_id = instantiate_type(c, prop.write_type_id, mapper)
 	}
 	return out
+}
+
+// Fast check for whether `tid` could contain a free `this_type` — either directly via
+// `could_contain_type_variables` OR inside a generic method's `sig.type_params` constraint/default
+// (e.g. `check<TProp extends this>(prop: TProp): boolean`).
+@(private = "file", require_results)
+_type_may_mention_free_this_type :: proc(c: ^Checker, tid: ct.Type_Id) -> bool {
+	if tid < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	if could_contain_type_variables(c, tid) {
+		return true
+	}
+	h := ct.store_header(&c.store, tid)
+	if h == nil || h.kind != .Object || (.Reference in h.object_flags) || (.Class in h.object_flags) || (.Interface in h.object_flags) {
+		return false
+	}
+	obj := ct.store_object(&c.store, tid)
+	if obj == nil {
+		return false
+	}
+	for sid in ct.object_call_sigs(&c.store, obj) {
+		if _sig_tparams_have_type_vars(c, sid) {
+			return true
+		}
+	}
+	for sid in ct.object_construct_sigs(&c.store, obj) {
+		if _sig_tparams_have_type_vars(c, sid) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_sig_tparams_have_type_vars :: proc(c: ^Checker, sid: ct.Sig_Id) -> bool {
+	sig := ct.store_signature(&c.store, sid)
+	if sig == nil || len(sig.type_params) == 0 {
+		return false
+	}
+	for tp_id in sig.type_params {
+		if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
+			if (tp.constraint != ct.TYPE_NONE && could_contain_type_variables(c, tp.constraint)) ||
+				(tp.default_type != ct.TYPE_NONE && could_contain_type_variables(c, tp.default_type)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -6033,6 +6375,16 @@ _type_contains_any_target :: proc(
 		}
 		for sid in ct.object_call_sigs(&c.store, obj) {
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				for tp_id in sig.type_params {
+					if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
+						if tp.constraint != ct.TYPE_NONE && _type_contains_any_target(c, tp.constraint, targets, depth + 1, v) {
+							return true
+						}
+						if tp.default_type != ct.TYPE_NONE && _type_contains_any_target(c, tp.default_type, targets, depth + 1, v) {
+							return true
+						}
+					}
+				}
 				if _type_contains_any_target(c, sig.return_type, targets, depth + 1, v) {
 					return true
 				}
@@ -6051,6 +6403,16 @@ _type_contains_any_target :: proc(
 		}
 		for sid in ct.object_construct_sigs(&c.store, obj) {
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				for tp_id in sig.type_params {
+					if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
+						if tp.constraint != ct.TYPE_NONE && _type_contains_any_target(c, tp.constraint, targets, depth + 1, v) {
+							return true
+						}
+						if tp.default_type != ct.TYPE_NONE && _type_contains_any_target(c, tp.default_type, targets, depth + 1, v) {
+							return true
+						}
+					}
+				}
 				if _type_contains_any_target(c, sig.return_type, targets, depth + 1, v) {
 					return true
 				}
@@ -6188,14 +6550,18 @@ _object_mentions_hierarchy_this :: proc(c: ^Checker, target: ct.Type_Id) -> bool
 	// interfaces/classes (`Entity`, `User`) have zero members containing any type variables!
 	has_any_tv := false
 	for p in ct.object_props(&c.store, tobj) {
-		if could_contain_type_variables(c, p.type_id) ||
-			(p.write_type_id != ct.TYPE_NONE && p.write_type_id != p.type_id && could_contain_type_variables(c, p.write_type_id)) {
+		if _type_may_mention_free_this_type(c, p.type_id) ||
+			(p.write_type_id != ct.TYPE_NONE && p.write_type_id != p.type_id && _type_may_mention_free_this_type(c, p.write_type_id)) {
 			has_any_tv = true
 			break
 		}
 	}
 	if !has_any_tv {
 		for sid in ct.object_call_sigs(&c.store, tobj) {
+			if _sig_tparams_have_type_vars(c, sid) {
+				has_any_tv = true
+				break
+			}
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
 				if (sig.this_param != ct.TYPE_NONE && could_contain_type_variables(c, sig.this_param)) ||
 					could_contain_type_variables(c, sig.return_type) ||
@@ -6217,6 +6583,10 @@ _object_mentions_hierarchy_this :: proc(c: ^Checker, target: ct.Type_Id) -> bool
 	}
 	if !has_any_tv {
 		for sid in ct.object_construct_sigs(&c.store, tobj) {
+			if _sig_tparams_have_type_vars(c, sid) {
+				has_any_tv = true
+				break
+			}
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
 				if could_contain_type_variables(c, sig.return_type) {
 					has_any_tv = true
@@ -6263,12 +6633,12 @@ _object_mentions_hierarchy_this :: proc(c: ^Checker, target: ct.Type_Id) -> bool
 	}
 	found := false
 	for p in ct.object_props(&c.store, tobj) {
-		if could_contain_type_variables(c, p.type_id) && _type_contains_any_target(c, p.type_id, this_tps[:], 0) {
+		if _type_may_mention_free_this_type(c, p.type_id) && _type_contains_any_target(c, p.type_id, this_tps[:], 0) {
 			found = true
 			break
 		}
 		if p.write_type_id != ct.TYPE_NONE && p.write_type_id != p.type_id &&
-			could_contain_type_variables(c, p.write_type_id) &&
+			_type_may_mention_free_this_type(c, p.write_type_id) &&
 			_type_contains_any_target(c, p.write_type_id, this_tps[:], 0) {
 			found = true
 			break
@@ -6277,6 +6647,18 @@ _object_mentions_hierarchy_this :: proc(c: ^Checker, target: ct.Type_Id) -> bool
 	if !found {
 		for sid in ct.object_call_sigs(&c.store, tobj) {
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				for tp_id in sig.type_params {
+					if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
+						if (tp.constraint != ct.TYPE_NONE && could_contain_type_variables(c, tp.constraint) && _type_contains_any_target(c, tp.constraint, this_tps[:], 0)) ||
+							(tp.default_type != ct.TYPE_NONE && could_contain_type_variables(c, tp.default_type) && _type_contains_any_target(c, tp.default_type, this_tps[:], 0)) {
+							found = true
+							break
+						}
+					}
+				}
+				if found {
+					break
+				}
 				if (sig.this_param != ct.TYPE_NONE && could_contain_type_variables(c, sig.this_param) && _type_contains_any_target(c, sig.this_param, this_tps[:], 0)) ||
 					(could_contain_type_variables(c, sig.return_type) && _type_contains_any_target(c, sig.return_type, this_tps[:], 0)) ||
 					(sig.predicate.type_id != ct.TYPE_NONE && could_contain_type_variables(c, sig.predicate.type_id) && _type_contains_any_target(c, sig.predicate.type_id, this_tps[:], 0)) {
@@ -6298,6 +6680,18 @@ _object_mentions_hierarchy_this :: proc(c: ^Checker, target: ct.Type_Id) -> bool
 	if !found {
 		for sid in ct.object_construct_sigs(&c.store, tobj) {
 			if sig := ct.store_signature(&c.store, sid); sig != nil {
+				for tp_id in sig.type_params {
+					if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
+						if (tp.constraint != ct.TYPE_NONE && could_contain_type_variables(c, tp.constraint) && _type_contains_any_target(c, tp.constraint, this_tps[:], 0)) ||
+							(tp.default_type != ct.TYPE_NONE && could_contain_type_variables(c, tp.default_type) && _type_contains_any_target(c, tp.default_type, this_tps[:], 0)) {
+							found = true
+							break
+						}
+					}
+				}
+				if found {
+					break
+				}
 				if could_contain_type_variables(c, sig.return_type) && _type_contains_any_target(c, sig.return_type, this_tps[:], 0) {
 					found = true
 					break

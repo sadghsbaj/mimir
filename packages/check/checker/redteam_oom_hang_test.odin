@@ -220,43 +220,228 @@ void u;
 	testing.expect(t, len(res.checker.pending_constraint_checks) == 0, "pending_constraint_checks must be fully drained/cleared")
 }
 
-// P0-1 / P0-2 / P0-3 / P1-3 / P1-4 smoke tests (standalone-safe bounds in FC-6;
-// post-merge with FC-1/FC-3/FC-4/FC-5 these bounds can be escalated to full red-team depth:
-//   - P0-1: nested `id(id(...))` depth 30 + 12-overload depth 10 + JSX depth 25
-//   - P0-2: tuple doubling 28 steps (`GrowT<[]>`) + template string doubling 30 steps (`GrowS<[]>`)
-//   - P0-3: branching recursive depth-100 (`Branch<number>`) + 4 mapped-type recursion bypasses
-//   - P1-3/P1-4: 15-step intersection doubler + 200x200 union-union inference).
+@(private = "file", require_results)
+_rtoh_check_single_tsx :: proc(t: ^testing.T, src: string) -> Check_Memory_Result {
+	opts := tsconfig.default_compiler_options()
+	opts.strict = true
+	opts.strict_null_checks = true
+	opts.no_implicit_any = true
+	opts.jsx = .React_JSX
+	cfg := program.default_load_config()
+	cfg.options = opts
+	files := [1]program.Memory_File{{path = "/redteam_oom.tsx", content = src}}
+	roots := [1]string{"/redteam_oom.tsx"}
+	res := check_memory_files(files[:], roots[:], cfg)
+	testing.expect(t, res.prog != nil && res.checker != nil, "check_memory_files failed to allocate/load tsx")
+	return res
+}
+
+// P0-1: Nested generic `id(id(...(1)...))` depth 30, 12-overload generic depth 10,
+// and nested generic `<Box><Box>...</Box></Box>` TSX depth 25 (must stay O(D), < 500ms, < 64 MiB).
 @(test)
-test_redteam_nested_generic_and_algebra_smoke :: proc(t: ^testing.T) {
+test_redteam_p0_1_nested_generic_calls_overloads_and_tsx :: proc(t: ^testing.T) {
+	// 1a. Depth-30 nested generic call + depth-10 12-overload generic call
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+
+		strings.write_string(&b, "declare function id<T>(x: T): T;\nconst nested30 = ")
+		for _ in 0 ..< 30 {
+			strings.write_string(&b, "id(")
+		}
+		strings.write_string(&b, "1")
+		for _ in 0 ..< 30 {
+			strings.write_string(&b, ")")
+		}
+		strings.write_string(&b, ";\nconst ok30: number = nested30;\n")
+
+		for i in 0 ..< 11 {
+			fmt.sbprintf(&b, "declare function ov<T extends {{ k%d: number }}>(x: T): T;\n", i)
+		}
+		strings.write_string(&b, "declare function ov<T>(x: T): T;\nconst nestedOv = ")
+		for _ in 0 ..< 10 {
+			strings.write_string(&b, "ov(")
+		}
+		strings.write_string(&b, "1")
+		for _ in 0 ..< 10 {
+			strings.write_string(&b, ")")
+		}
+		strings.write_string(&b, ";\nconst okOv: number = nestedOv;\nvoid ok30; void okOv;\n")
+
+		t0 := time.now()
+		res := _rtoh_check_single(t, strings.to_string(b))
+		defer check_memory_result_destroy(&res)
+		elapsed_ms := time.duration_milliseconds(time.since(t0))
+		est_bytes := checker_estimated_bytes(res.checker)
+
+		_rtoh_expect_no_errors(t, &res)
+		testing.expectf(t, elapsed_ms < 500.0, "P0-1 nested calls/overloads took %.1fms (expected <500ms)", elapsed_ms)
+		testing.expectf(t, est_bytes < uint(64 * mem.Megabyte), "P0-1 calls/overloads used %d bytes (expected <64 MiB)", est_bytes)
+		testing.expect(t, !res.checker.oom, "P0-1 calls/overloads must not OOM")
+	}
+
+	// 1b. Depth-25 nested generic TSX `<Box><Box>...</Box></Box>`
+	{
+		b: strings.Builder
+		strings.builder_init(&b, context.allocator)
+		defer strings.builder_destroy(&b)
+
+		strings.write_string(&b, "declare namespace JSX { interface Element { kind: 'el'; } }\n")
+		strings.write_string(&b, "declare function Box<T = unknown>(props: { children?: T }): JSX.Element;\n")
+		strings.write_string(&b, "const tree = ")
+		for _ in 0 ..< 25 {
+			strings.write_string(&b, "<Box>")
+		}
+		strings.write_string(&b, "{1}")
+		for _ in 0 ..< 25 {
+			strings.write_string(&b, "</Box>")
+		}
+		strings.write_string(&b, ";\nconst okTree: JSX.Element = tree;\nvoid okTree;\n")
+
+		t0 := time.now()
+		res := _rtoh_check_single_tsx(t, strings.to_string(b))
+		defer check_memory_result_destroy(&res)
+		elapsed_ms := time.duration_milliseconds(time.since(t0))
+		est_bytes := checker_estimated_bytes(res.checker)
+
+		_rtoh_expect_no_errors(t, &res)
+		testing.expectf(t, elapsed_ms < 500.0, "P0-1 TSX depth-25 took %.1fms (expected <500ms)", elapsed_ms)
+		testing.expectf(t, est_bytes < uint(64 * mem.Megabyte), "P0-1 TSX depth-25 used %d bytes (expected <64 MiB)", est_bytes)
+		testing.expect(t, !res.checker.oom, "P0-1 TSX depth-25 must not OOM")
+	}
+}
+
+// P0-2: Tuple doubling 28 steps (`GrowT<[]>`) + template string doubling 30 steps (`GrowS<[]>`).
+// Exponential algebra growth must hit clean bounded caps without OOM or hang (< 500ms, < 64 MiB).
+@(test)
+test_redteam_p0_2_tuple_and_template_doubling_bounded :: proc(t: ^testing.T) {
 	src := `
-// P0-1 smoke: nested generic calls (bump to depth 30 post-merge with FC-5)
-declare function id<T>(x: T): T;
-const nested = id(id(id(id(id(id(id(id(1))))))));
-const okNum: number = nested;
+type GrowT<N extends unknown[], Acc extends unknown[] = [1]> =
+  N["length"] extends 28 ? Acc : GrowT<[...N, 1], [...Acc, ...Acc]>;
+type BigT = GrowT<[]>;
+declare const bt: BigT;
 
-// P0-2 smoke: bounded tuple & template doubling (bump to 28/30 post-merge with FC-1/FC-3)
-type DblT<T extends unknown[]> = [...T, ...T];
-type T8 = DblT<DblT<DblT<[1]>>>;
-const t8len: 8 = (0 as unknown as T8).length;
+type GrowS<N extends unknown[], Acc extends string = "a"> =
+  N["length"] extends 30 ? Acc : GrowS<[...N, 1], ` + "`${Acc}${Acc}`" + `>;
+type BigS = GrowS<[]>;
+declare const bs: BigS;
 
-type DblS<S extends string> = ` + "`${S}${S}`" + `;
-type S8 = DblS<DblS<DblS<"a">>>;
-const s8: "aaaaaaaa" = "aaaaaaaa" as S8;
-
-// P1-3/P1-4 smoke: bounded intersection & union inference
-type U = "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h";
-declare function pickUnion<T extends U>(x: T, y: T): T;
-const pu: U = pickUnion("a", "b");
-
-void okNum; void t8len; void s8; void pu;
+void bt; void bs;
 `
 	t0 := time.now()
 	res := _rtoh_check_single(t, src)
 	defer check_memory_result_destroy(&res)
 	elapsed_ms := time.duration_milliseconds(time.since(t0))
+	est_bytes := checker_estimated_bytes(res.checker)
+
+	testing.expectf(t, elapsed_ms < 500.0, "P0-2 tuple/template doubling took %.1fms (expected <500ms)", elapsed_ms)
+	testing.expectf(t, est_bytes < uint(64 * mem.Megabyte), "P0-2 tuple/template doubling used %d bytes (expected <64 MiB)", est_bytes)
+	testing.expect(t, !res.checker.oom, "P0-2 must not OOM")
+}
+
+// P0-3: Branching recursive depth-100 (`Branch<number>`) + all 4 `#0001` mapped-recursion bypasses
+// (mutual generic, fn/lit-wrapped, `as`-remapped, tuple/union) must stay bounded (< 500ms, < 64 MiB).
+@(test)
+test_redteam_p0_3_branching_recursive_and_mapped_bypasses :: proc(t: ^testing.T) {
+	src := `
+// Branching recursive depth-100
+type Branch<T, D extends unknown[] = []> =
+  D["length"] extends 100 ? T : [Branch<T, [...D, 1]>, Branch<T, [...D, 1]>];
+declare const br: Branch<number>;
+
+// Bypass 1: mutual generic mapped recursion
+type MA<T> = { [K in keyof T]: MB<T[K]> };
+type MB<T> = { [K in keyof T]: MA<T[K]> };
+declare const m1: MA<{ a: number }>;
+
+// Bypass 2: fn/lit-wrapped mapped recursion
+type WrapFn<T> = { [K in keyof T]: () => WrapFn<T> };
+declare const m2: WrapFn<{ a: number }>;
+
+// Bypass 3: as-remapped mapped recursion
+type Remap<T> = { [K in keyof T as ` + "`p_${string & K}`" + `]: Remap<T> };
+declare const m3: Remap<{ a: number }>;
+
+// Bypass 4: tuple/union mapped recursion
+type TupMap<T> = { [K in keyof T]: [TupMap<T>] | null };
+declare const m4: TupMap<{ a: number }>;
+
+const check1: typeof m1 = m1;
+const check2: typeof m2 = m2;
+const check3: typeof m3 = m3;
+const check4: typeof m4 = m4;
+void br; void check1; void check2; void check3; void check4;
+`
+	t0 := time.now()
+	res := _rtoh_check_single(t, src)
+	defer check_memory_result_destroy(&res)
+	elapsed_ms := time.duration_milliseconds(time.since(t0))
+	est_bytes := checker_estimated_bytes(res.checker)
+
+	testing.expectf(t, elapsed_ms < 500.0, "P0-3 branching/mapped bypasses took %.1fms (expected <500ms)", elapsed_ms)
+	testing.expectf(t, est_bytes < uint(64 * mem.Megabyte), "P0-3 used %d bytes (expected <64 MiB)", est_bytes)
+	testing.expect(t, !res.checker.oom, "P0-3 must not OOM")
+}
+
+// P1-3: 15-step intersection doubler must stay cleanly bounded (< 500ms, < 64 MiB).
+@(test)
+test_redteam_p1_3_intersection_doubler_15_steps :: proc(t: ^testing.T) {
+	src := `
+type GrowI<N extends unknown[], A = { a: 1 }> =
+  N["length"] extends 15 ? A : GrowI<[...N, 1], { left: A } & { right: A }>;
+type BigI = GrowI<[]>;
+declare const bi: BigI;
+const okBi: BigI = bi;
+void okBi;
+`
+	t0 := time.now()
+	res := _rtoh_check_single(t, src)
+	defer check_memory_result_destroy(&res)
+	elapsed_ms := time.duration_milliseconds(time.since(t0))
+	est_bytes := checker_estimated_bytes(res.checker)
+
+	testing.expectf(t, elapsed_ms < 500.0, "P1-3 intersection doubler took %.1fms (expected <500ms)", elapsed_ms)
+	testing.expectf(t, est_bytes < uint(64 * mem.Megabyte), "P1-3 used %d bytes (expected <64 MiB)", est_bytes)
+	testing.expect(t, !res.checker.oom, "P1-3 must not OOM")
+}
+
+// P1-4: 200x200 union-union inference must stay fast & bounded (< 500ms, < 64 MiB).
+@(test)
+test_redteam_p1_4_union_union_inference_200x200 :: proc(t: ^testing.T) {
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	defer strings.builder_destroy(&b)
+
+	strings.write_string(&b, "type U200 = ")
+	for i in 0 ..< 200 {
+		if i > 0 {
+			strings.write_string(&b, " | ")
+		}
+		fmt.sbprintf(&b, "\"u%d\"", i)
+	}
+	strings.write_string(&b, ";\ntype V200 = ")
+	for i in 0 ..< 200 {
+		if i > 0 {
+			strings.write_string(&b, " | ")
+		}
+		fmt.sbprintf(&b, "\"u%d\"", (i * 7) % 200)
+	}
+	strings.write_string(&b, ";\n")
+	strings.write_string(&b, "declare function inferUnion<T>(a: T, b: T): T;\n")
+	strings.write_string(&b, "declare const uVal: U200;\n")
+	strings.write_string(&b, "declare const vVal: V200;\n")
+	strings.write_string(&b, "const resUnion: U200 = inferUnion(uVal, vVal);\n")
+	strings.write_string(&b, "void resUnion;\n")
+
+	t0 := time.now()
+	res := _rtoh_check_single(t, strings.to_string(b))
+	defer check_memory_result_destroy(&res)
+	elapsed_ms := time.duration_milliseconds(time.since(t0))
+	est_bytes := checker_estimated_bytes(res.checker)
 
 	_rtoh_expect_no_errors(t, &res)
-	testing.expectf(t, elapsed_ms < 300.0, "smoke stress suite took %.1fms (expected <300ms)", elapsed_ms)
-	est_bytes := checker_estimated_bytes(res.checker)
-	testing.expectf(t, est_bytes < uint(64 * mem.Megabyte), "smoke stress suite used %d bytes", est_bytes)
+	testing.expectf(t, elapsed_ms < 500.0, "P1-4 200x200 union inference took %.1fms (expected <500ms)", elapsed_ms)
+	testing.expectf(t, est_bytes < uint(64 * mem.Megabyte), "P1-4 used %d bytes (expected <64 MiB)", est_bytes)
+	testing.expect(t, !res.checker.oom, "P1-4 must not OOM")
 }

@@ -498,3 +498,275 @@ void ns;
 		_fc6_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
 	}
 }
+
+// 9. Round-2 D1..D10 parity tests (overloaded predicate arg validation, polymorphic `this` in
+// generic method constraints, non-strict union property lookup, interpolated template literal
+// switch discriminants, function declaration expando props, destructuring assignment flow order,
+// structural iterator TS2490/TS2767, UMD `export as namespace`, mixin accessor TS2611 & circular
+// mixin base, self-recursive arrow class fields, overload-vs-impl bivariance).
+@(test)
+test_r2d_stmt_flow_symbols_parity :: proc(t: ^testing.T) {
+	// D1: Overloaded `.every` with plain boolean callback MUST NOT narrow array to `never`!
+	{
+		res := _fc6_check(t, `
+function isOk(x: { flag: boolean }): boolean { return x.flag; }
+function process(items: { flag: boolean; name: string }[]): string[] {
+  if (items.every(isOk)) {
+    return items.map((it) => it.name);
+  }
+  if (items.every((it) => it.flag)) {
+    return [];
+  }
+  return items.map((it) => it.name);
+}
+void process;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// D2: Polymorphic `this` in generic method type-parameter constraint (`<TProp extends this>`)
+	{
+		res := _fc6_check(t, `
+declare class Base {
+  check<TProp extends this>(prop: TProp): boolean;
+}
+class Test extends Base {
+  m() {
+    this.check(this);
+  }
+}
+void Test;
+`, false)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// D3: Non-strict property lookup skips null/undefined union members
+	{
+		res := _fc6_check(t, `
+let mappedObject: { [K in "foo"]: null | { x: string } } = { foo: { x: "hello" } };
+declare function foo<T>(x: T): null | T;
+function bar<K extends "foo">(key: K) {
+  const element = foo(mappedObject[key]);
+  if (element == null) return;
+  const x: string = element.x;
+  void x;
+}
+void bar;
+`, false)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// D4: Interpolated template literals in switch discriminant narrowing
+	{
+		res := _fc6_check(t, `
+enum AnimalType { cat = "cat", dog = "dog" }
+type Animal = { type: ` + "`${AnimalType.cat}`" + `; meow: string } | { type: ` + "`${AnimalType.dog}`" + `; bark: string };
+function check(p: never): never { throw new Error(String(p)); }
+function act(animal: Animal): string {
+  switch (animal.type) {
+    case ` + "`${AnimalType.cat}`" + `: return animal.meow;
+    case ` + "`${AnimalType.dog}`" + `: return animal.bark;
+    default: return check(animal);
+  }
+}
+void act;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// D5: Expando properties on Function_Node declarations (`new.target.marked`)
+	{
+		res := _fc6_check(t, `
+function wantTrue(x: true) { void x; }
+function f() {
+  if (new.target.marked === true) {
+    wantTrue(new.target.marked);
+  }
+}
+f.marked = true;
+void f;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// D6: Destructuring assignment pattern narrowing & evaluation order
+	{
+		res := _fc6_check(t, `
+{
+  let a: 0 | 1 = 0;
+  let b: 0 | 1 | 9;
+  [{ [(a = 1)]: b } = [9, a] as const] = [];
+  const bb: 0 = b;
+  void bb;
+}
+{
+  let a: 0 | 1 = 1;
+  let b: 0 | 1 | 9;
+  [{ [a]: b } = [9, a = 0] as const] = [];
+  const bb: 9 = b;
+  void bb;
+}
+{
+  let a: 0 | 1 = 0;
+  let b: 0 | 1 | 8 | 9;
+  [{ [(a = 1)]: b } = [9, a] as const] = [[9, 8] as const];
+  const bb: 0 | 8 = b;
+  void bb;
+}
+{
+  let a: 0 | 1 = 1;
+  let b: 0 | 1 | 8 | 9;
+  [{ [a]: b } = [a = 0, 9] as const] = [[8, 9] as const];
+  const bb: 0 | 8 = b;
+  void bb;
+}
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// D7: Structural iterator TS2490 (missing `value`) & TS2767 (non-callable `return`)
+	{
+		res := _fc6_check(t, `
+class BadNext {
+  next() { return ""; }
+  [Symbol.iterator]() { return this; }
+}
+for (const v of new BadNext()) { void v; }
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_NOT_ITERABLE)
+	}
+	{
+		res := _fc6_check(t, `
+class BadReturn {
+  next() { return { done: false, value: "" }; }
+  return = 0;
+  [Symbol.iterator]() { return this; }
+}
+for (const v of new BadReturn()) { void v; }
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_NOT_ITERABLE)
+	}
+
+	// D8: UMD `export as namespace` validation (non-.d.ts, script .d.ts, nested in ambient module)
+	{
+		res := _fc6_check(t, `export var v = 1; export as namespace ImplBad;`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_INVALID_IMPORT_EXPORT)
+	}
+	{
+		opts := tsconfig.default_compiler_options()
+		opts.skip_lib_check = false
+		files := [1]program.Memory_File{{path = "/script.d.ts", content = `export as namespace ScriptBad;`}}
+		roots := [1]string{"/script.d.ts"}
+		cfg := program.default_load_config()
+		cfg.options = opts
+		res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_INVALID_IMPORT_EXPORT)
+	}
+	{
+		opts := tsconfig.default_compiler_options()
+		opts.skip_lib_check = false
+		files := [1]program.Memory_File{{path = "/amb.d.ts", content = `declare module "Foo" { export as namespace AmbBad; }`}}
+		roots := [1]string{"/amb.d.ts"}
+		cfg := program.default_load_config()
+		cfg.options = opts
+		res := check_memory_files(files[:], roots[:], cfg)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_INVALID_IMPORT_EXPORT)
+	}
+
+	// D9a: Mixin accessor override TS2611 (mismatched get+set -> error; matching get+get / accessor+accessor -> ok)
+	{
+		res := _fc6_check(t, `
+function mixin<T extends { new (...args: any[]): {} }>(superclass: T) {
+  return class extends superclass {
+    get name() { return ""; }
+  };
+}
+class BaseClass {
+  set name(v: string) { void v; }
+}
+class MyClass extends mixin(BaseClass) {
+  get name() { return ""; }
+}
+void MyClass;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_CLASS_IMPLEMENTS)
+	}
+	{
+		res := _fc6_check(t, `
+function mixinGet<T extends { new (...args: any[]): {} }>(superclass: T) {
+  return class extends superclass {
+    get name() { return ""; }
+    accessor tag = "";
+  };
+}
+class BaseGet {
+  get name() { return ""; }
+  accessor tag = "";
+}
+class SubGet extends mixinGet(BaseGet) {
+  get name() { return ""; }
+  accessor tag = "";
+}
+void SubGet;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// D9b: Circular mixin base depending on self emits TS2345 (no crash)
+	{
+		res := _fc6_check(t, `
+declare class Document<Parent> {}
+declare class BaseItem extends Document<typeof Item> {}
+declare function ClientDocumentMixin<BaseClass extends new (...args: any[]) => any>(Base: BaseClass): any;
+declare class Item extends ClientDocumentMixin(BaseItem) {}
+export {};
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+	}
+
+	// D10a: Self-recursive class arrow field with explicit param/return annotations
+	{
+		res := _fc6_check(t, `
+interface BodyMap { text: string; bytes: Uint8Array; }
+class Req {
+  #cached = <K extends keyof BodyMap>(key: K): Promise<BodyMap[K]> => {
+    if (key === "text") {
+      return this.#cached("bytes").then((buf) => String(buf.byteLength)) as Promise<BodyMap[K]>;
+    }
+    return Promise.resolve(new Uint8Array()) as Promise<BodyMap[K]>;
+  };
+  read() { return this.#cached("text"); }
+}
+void Req;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+
+	// D10b: Overload-vs-impl bivariant parameter compatibility (`ReadonlyArray` vs `Array`)
+	{
+		res := _fc6_check(t, `
+function wrap<const In extends ReadonlyArray<number>>(params: { input: In }): number;
+function wrap(params?: { input?: Array<number> }): number {
+  return params?.input?.length ?? 0;
+}
+void wrap;
+`)
+		defer check_memory_result_destroy(&res)
+		_fc6_expect_ok(t, &res)
+	}
+}

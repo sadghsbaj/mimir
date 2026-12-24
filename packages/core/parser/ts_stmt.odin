@@ -234,6 +234,15 @@ parse_ts_declaration_statement :: proc "contextless" (
 		p.ctx += {.Await}
 	}
 
+	// Reject modifiers (e.g. `declare export as namespace X`, `static export as namespace X`)
+	// cleanly with a single diagnostic and consume the UMD namespace export without cascading errors.
+	if modifiers_contains(&mods, .Export) && at(p, .As) && !lexer.token_is_escaped(p.cur_tok) && peek_token(p).kind == .Namespace {
+		verify_modifiers(p, &mods, {.Export}, "invalid_export_modifier")
+		ns_export := parse_ts_namespace_export_declaration(p, start)
+		p.ctx = prev_ctx
+		return ns_export
+	}
+
 	decl := parse_declaration_with_modifiers(p, start, &mods, decorators)
 	p.ctx = prev_ctx
 
