@@ -98,7 +98,8 @@ Load_Config :: struct {
 	base_dir:                     string,
 	fs:                           resolver.FS_Hooks, // defaults to OS hooks if nil
 	lib_cache:                    ^libs.Lib_Cache,   // optional borrowed cache; if nil, owns internal cache
-	use_builtin_prelude:          bool,              // default true when lib_dir == "" and !options.no_lib
+	use_builtin_prelude:          bool,              // default true when lib_dir == "" and !use_embedded_libs and !options.no_lib
+	use_embedded_libs:            bool,              // when true (and lib_dir == ""), load official embedded Microsoft lib.*.d.ts bundle
 	lib_dir:                      string,            // optional disk/VFS directory for real lib.*.d.ts files
 	emit_unresolved_module_diags: bool,              // default true
 	extra_source_extensions:      []string,          // e.g. {".svelte"} discovered by tsconfig walk & resolved as TS modules
@@ -1320,15 +1321,17 @@ _load_files_internal :: proc(
 	// Safe parallel FS detection: OS default hooks (`user_data == nil`) or our read-only Memory VFS.
 	can_parallel_fs := (fs.user_data == nil) || (fs.read_file == _mem_vfs_read_file)
 
-	// Overlap cold `lib.*.d.ts` disk read+parse on a background thread while parsing user files!
+	// Overlap cold `lib.*.d.ts` disk/embedded read+parse on a background thread while parsing user files!
+	use_embedded := cfg.use_embedded_libs && len(cfg.lib_dir) == 0 && vfs_lib_reader == nil
 	bg_lib_task: _Bg_Lib_Task
 	bg_lib_thread: ^thread.Thread
 	bg_lib_started := false
-	if cfg.lib_cache == nil && !p.options.no_lib && len(cfg.lib_dir) > 0 && can_parallel_fs && len(pending_files) >= 4 {
+	if cfg.lib_cache == nil && !p.options.no_lib && (len(cfg.lib_dir) > 0 || use_embedded) && can_parallel_fs && len(pending_files) >= 4 {
 		cache_opts := libs.Lib_Cache_Options{
-			lib_dir   = cfg.lib_dir,
-			reader    = vfs_lib_reader,
-			user_data = vfs_lib_ud,
+			lib_dir           = cfg.lib_dir,
+			reader            = vfs_lib_reader,
+			user_data         = vfs_lib_ud,
+			use_embedded_libs = use_embedded,
 		}
 		if c_err := libs.cache_init(&p.owned_lib_cache, cache_opts, allocator); c_err == nil {
 			p.has_owned_lib_cache = true
@@ -1998,9 +2001,10 @@ _load_files_internal :: proc(
 		active_cache = &p.owned_lib_cache
 	} else {
 		cache_opts := libs.Lib_Cache_Options{
-			lib_dir   = cfg.lib_dir,
-			reader    = vfs_lib_reader,
-			user_data = vfs_lib_ud,
+			lib_dir           = cfg.lib_dir,
+			reader            = vfs_lib_reader,
+			user_data         = vfs_lib_ud,
+			use_embedded_libs = use_embedded,
 		}
 		if c_err := libs.cache_init(&p.owned_lib_cache, cache_opts, allocator); c_err != nil {
 			program_destroy(p)
@@ -2775,7 +2779,7 @@ _load_program_libs :: proc(
 		return libs.Lib_Set{}
 	}
 
-	has_external_source := len(cache.lib_dir) > 0 || cache.reader != nil
+	has_external_source := len(cache.lib_dir) > 0 || cache.reader != nil || cache.use_embedded
 
 	if has_external_source {
 		roots, r_err := make([dynamic]string, 0, 8 + len(extra_ref_libs), allocator)

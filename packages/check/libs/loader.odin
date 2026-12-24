@@ -22,21 +22,25 @@ LIB_SOURCE_ID_BASE :: u32(0x8000_0000)
 Lib_Reader :: tsconfig.File_Reader
 
 // Configuration for a Lib_Cache instance.
-// When both `lib_dir` is empty and `reader` is nil, `cache_load_for_options` uses the fast built-in prelude.
+// When `lib_dir` is empty, `reader` is nil, and `use_embedded_libs` is false,
+// `cache_load_for_options` uses the fast built-in prelude.
 Lib_Cache_Options :: struct {
-	lib_dir:      string,
-	reader:       Lib_Reader,
-	user_data:    rawptr,
-	reserve_size: uint, // Initial growing arena reserve size (defaults to 16 MiB).
+	lib_dir:           string,
+	reader:            Lib_Reader,
+	user_data:         rawptr,
+	use_embedded_libs: bool, // Load official embedded Microsoft `lib.*.d.ts` bundle when lib_dir == "" and reader == nil.
+	reserve_size:      uint, // Initial growing arena reserve size (defaults to 16 MiB).
 }
 
 // Single parsed standard library `.d.ts` unit owned by a Lib_Cache.
 Lib_Unit :: struct {
-	canonical_name:  string,
-	sf:              source.Source_File,
-	program:         ^ast.Program,
-	referenced_libs: []string,
-	has_errors:      bool,
+	canonical_name:        string,
+	sf:                    source.Source_File,
+	program:               ^ast.Program,
+	referenced_libs:       []string,
+	has_errors:            bool,
+	_pending_embedded_idx: i32, // >= 0 when awaiting parallel worker decompression from embedded bundle
+	_pending_raw_len:      u32, // uncompressed byte size for largest-first worker scheduling
 }
 
 // Deterministic, deduplicated, topologically ordered set of parsed standard library units
@@ -64,6 +68,7 @@ Lib_Cache :: struct {
 	lib_dir:        string,
 	reader:         Lib_Reader,
 	user_data:      rawptr,
+	use_embedded:   bool,
 	next_source_id: u32,
 	initialized:    bool,
 }
@@ -82,12 +87,13 @@ cache_init :: proc(
 		cache_destroy(c)
 	}
 
+	use_embedded := opts.use_embedded_libs && len(opts.lib_dir) == 0 && opts.reader == nil
 	reserve := opts.reserve_size if opts.reserve_size > 0 else 16 * mem.Megabyte
 	arena_opts := arena.Arena_Options{
 		mode         = .Growing_VM,
 		reserve_size = reserve,
 	}
-	if len(opts.lib_dir) > 0 {
+	if len(opts.lib_dir) > 0 || use_embedded {
 		arena_opts.commit_size = 256 * mem.Kilobyte
 		arena_opts.advise_huge_pages = true
 	}
@@ -116,8 +122,9 @@ cache_init :: proc(
 	c.allocator = allocator
 	c.units = units_map
 	c.lib_dir = cloned_dir
-	c.reader = opts.reader
-	c.user_data = opts.user_data
+	c.use_embedded = use_embedded
+	c.reader = embedded_lib_reader if use_embedded else opts.reader
+	c.user_data = nil if use_embedded else opts.user_data
 	c.next_source_id = LIB_SOURCE_ID_BASE
 	c.initialized = true
 	return nil
@@ -327,8 +334,8 @@ cache_load_for_options :: proc(
 		return Lib_Set{}
 	}
 
-	// Fast built-in prelude mode when no external lib directory or custom VFS reader is configured.
-	if len(c.lib_dir) == 0 && c.reader == nil {
+	// Fast built-in prelude mode when no external lib directory, embedded bundle, or custom VFS reader is configured.
+	if len(c.lib_dir) == 0 && c.reader == nil && !c.use_embedded {
 		unit, ok := cache_load_prelude(c, bag)
 		if unit == nil {
 			return Lib_Set{has_errors = true}
@@ -375,6 +382,46 @@ _Lib_Parse_Slot :: struct {
 	has_err: bool,
 }
 
+@(private = "file", require_results)
+_materialize_and_parse_unit :: proc(
+	unit: ^Lib_Unit,
+	target_arena: ^arena.Arena,
+	bag: ^diag.Diag_Bag,
+) -> bool {
+	if unit == nil {
+		return false
+	}
+	if unit._pending_embedded_idx >= 0 {
+		entry, entry_ok := embedded_lib_entry(int(unit._pending_embedded_idx))
+		if !entry_ok {
+			unit.has_errors = true
+			unit._pending_embedded_idx = -1
+			return true
+		}
+		text, dec_ok := embedded_lib_decompress_entry(entry, arena.allocator(target_arena))
+		if !dec_ok {
+			unit.has_errors = true
+			unit._pending_embedded_idx = -1
+			return true
+		}
+		sf, sf_err := source.from_string(unit.sf.id, unit.sf.path, text, source.descriptor_dts(.Script))
+		if sf_err != nil {
+			unit.has_errors = true
+			unit._pending_embedded_idx = -1
+			return true
+		}
+		unit.sf = sf
+		unit._pending_embedded_idx = -1
+	}
+
+	parse_res := parser.parse(target_arena, &unit.sf, bag, parser.Parse_Options{
+		skip_module_record = true,
+	})
+	unit.program = parse_res.program
+	unit.has_errors = parse_res.has_errors
+	return parse_res.has_errors
+}
+
 @(private = "file")
 _lib_parse_worker :: proc(raw: rawptr) {
 	slot := (^_Lib_Parse_Slot)(raw)
@@ -386,15 +433,7 @@ _lib_parse_worker :: proc(raw: rawptr) {
 			break
 		}
 		unit := sh.units[idx]
-		if unit == nil {
-			continue
-		}
-		parse_res := parser.parse(slot.arena, &unit.sf, &slot.diags, parser.Parse_Options{
-			skip_module_record = true,
-		})
-		unit.program = parse_res.program
-		unit.has_errors = parse_res.has_errors
-		if parse_res.has_errors {
+		if _materialize_and_parse_unit(unit, slot.arena, &slot.diags) {
 			slot.has_err = true
 		}
 	}
@@ -440,6 +479,51 @@ discover_lib_dag :: proc(
 	if existing, hit := c.units[key]; hit {
 		unit = existing
 		ok = !existing.has_errors
+	} else if c.use_embedded {
+		// Fast zero-decompression DAG discovery from embedded bundle header;
+		// workers decompress & parse each needed file concurrently in `parse_pending_lib_units`.
+		entry, entry_ok := embedded_lib_lookup(key)
+		if !entry_ok {
+			if bag != nil {
+				diag.bag_push(bag, diag.Diagnostic{
+					span      = sp.SPAN_EMPTY,
+					source_id = sp.SOURCE_ID_NONE,
+					code      = diag.DIAG_T_CANNOT_FIND_LIB,
+					severity  = .Error,
+					tag       = "libs.not_found",
+					expected  = "lib.*.d.ts",
+					found     = key,
+					hint      = "cannot find standard library declaration file",
+				})
+			}
+			visited[key] = VISIT_DONE
+			return false
+		}
+
+		key_owned := entry.name
+		sid := sp.Source_Id(c.next_source_id)
+		c.next_source_id += 1
+
+		vpath := join_dir_file(&c.arena, EMBEDDED_LIB_DIR_PREFIX, entry.name)
+		refs := embedded_lib_dep_names(entry, &c.arena)
+		u_ptr, alloc_err := arena.alloc_clone(&c.arena, Lib_Unit{
+			canonical_name = key_owned,
+			sf = source.Source_File{
+				id   = sid,
+				path = vpath,
+				desc = source.descriptor_dts(.Script),
+			},
+			referenced_libs       = refs,
+			_pending_embedded_idx = i32(entry.index),
+			_pending_raw_len      = entry.raw_len,
+		})
+		if alloc_err != nil || u_ptr == nil {
+			visited[key] = VISIT_DONE
+			return false
+		}
+		c.units[key_owned] = u_ptr
+		unit = u_ptr
+		_, _ = append(pending, u_ptr)
 	} else {
 		path, text, read_ok := read_lib_file(c, key)
 		if !read_ok {
@@ -476,9 +560,10 @@ discover_lib_dag :: proc(
 
 		refs := extract_reference_libs_from_text(text, &c.arena)
 		u_ptr, alloc_err := arena.alloc_clone(&c.arena, Lib_Unit{
-			canonical_name  = key_owned,
-			sf              = sf,
-			referenced_libs = refs,
+			canonical_name        = key_owned,
+			sf                    = sf,
+			referenced_libs       = refs,
+			_pending_embedded_idx = -1,
 		})
 		if alloc_err != nil || u_ptr == nil {
 			visited[key] = VISIT_DONE
@@ -525,35 +610,19 @@ parse_pending_lib_units :: proc(
 	if len(pending) < 4 || w_count < 2 {
 		any_err := false
 		for unit in pending {
-			if unit == nil {
-				continue
-			}
-			parse_res := parser.parse(&c.arena, &unit.sf, bag, parser.Parse_Options{
-				skip_module_record = true,
-			})
-			unit.program = parse_res.program
-			unit.has_errors = parse_res.has_errors
-			if parse_res.has_errors {
+			if _materialize_and_parse_unit(unit, &c.arena, bag) {
 				any_err = true
 			}
 		}
 		return any_err
 	}
 
-	// Dispatch largest `.d.ts` files first (e.g. `lib.es5.d.ts`, `lib.dom.d.ts`) to eliminate straggler tail.
+	// Dispatch largest `.d.ts` files first (e.g. `lib.dom.d.ts`, `lib.es5.d.ts`) to eliminate straggler tail.
 	ordered, o_err := make([]^Lib_Unit, len(pending), c.allocator)
 	if o_err != .None {
 		any_err := false
 		for unit in pending {
-			if unit == nil {
-				continue
-			}
-			parse_res := parser.parse(&c.arena, &unit.sf, bag, parser.Parse_Options{
-				skip_module_record = true,
-			})
-			unit.program = parse_res.program
-			unit.has_errors = parse_res.has_errors
-			if parse_res.has_errors {
+			if _materialize_and_parse_unit(unit, &c.arena, bag) {
 				any_err = true
 			}
 		}
@@ -562,7 +631,9 @@ parse_pending_lib_units :: proc(
 	defer delete(ordered, c.allocator)
 	copy(ordered, pending)
 	slice.sort_by(ordered, proc(a, b: ^Lib_Unit) -> bool {
-		return len(a.sf.text) > len(b.sf.text)
+		sa := max(len(a.sf.text), int(a._pending_raw_len))
+		sb := max(len(b.sf.text), int(b._pending_raw_len))
+		return sa > sb
 	})
 
 	if c.worker_arenas.allocator.procedure == nil {
@@ -574,7 +645,7 @@ parse_pending_lib_units :: proc(
 			mode         = .Growing_VM,
 			reserve_size = 4 * mem.Megabyte,
 		}
-		if len(c.lib_dir) > 0 {
+		if len(c.lib_dir) > 0 || c.use_embedded {
 			wa_opts.reserve_size = 8 * mem.Megabyte
 			wa_opts.commit_size = 256 * mem.Kilobyte
 			wa_opts.advise_huge_pages = true
@@ -589,12 +660,7 @@ parse_pending_lib_units :: proc(
 	if actual_w < 2 {
 		any_err := false
 		for unit in ordered {
-			parse_res := parser.parse(&c.arena, &unit.sf, bag, parser.Parse_Options{
-				skip_module_record = true,
-			})
-			unit.program = parse_res.program
-			unit.has_errors = parse_res.has_errors
-			if parse_res.has_errors {
+			if _materialize_and_parse_unit(unit, &c.arena, bag) {
 				any_err = true
 			}
 		}
@@ -667,11 +733,12 @@ parse_and_cache_unit :: proc(
 	refs := extract_reference_libs(&sf, parse_res.program, &c.arena)
 
 	unit, alloc_err := arena.alloc_clone(&c.arena, Lib_Unit{
-		canonical_name  = canonical_key,
-		sf              = sf,
-		program         = parse_res.program,
-		referenced_libs = refs,
-		has_errors      = parse_res.has_errors,
+		canonical_name        = canonical_key,
+		sf                    = sf,
+		program               = parse_res.program,
+		referenced_libs       = refs,
+		has_errors            = parse_res.has_errors,
+		_pending_embedded_idx = -1,
 	})
 	if alloc_err != nil || unit == nil {
 		return nil, false
@@ -700,8 +767,9 @@ read_lib_file :: proc(
 	}
 	alloc := arena.allocator(&c.arena)
 
-	// 1. Try `<lib_dir>/<canonical_filename>` (or bare `<canonical_filename>` if lib_dir is empty).
-	cand1 := join_dir_file(&c.arena, c.lib_dir, canonical_filename)
+	// 1. Try `<lib_dir>/<canonical_filename>` (or `<mimir:lib>/<canonical_filename>` when embedded).
+	dir_prefix := EMBEDDED_LIB_DIR_PREFIX if (c.use_embedded && len(c.lib_dir) == 0) else c.lib_dir
+	cand1 := join_dir_file(&c.arena, dir_prefix, canonical_filename)
 	if data, hit := reader(cand1, alloc, c.user_data); hit {
 		return cand1, data, true
 	}

@@ -160,7 +160,7 @@ _run_check_with_config :: proc(
 ) -> Exit_Code {
 	effective_threads := threads_override if has_threads_override else cfg.workspace.threads
 
-	// 2. Resolve TypeScript standard lib directory (explicit check.lib_dir > node_modules/typescript/lib > builtin prelude).
+	// 2. Resolve TypeScript standard lib directory (explicit check.lib_dir > node_modules/typescript/lib > embedded official TS libs).
 	lib_dir := ""
 	lib_dir_owned := false
 	defer if lib_dir_owned {
@@ -229,7 +229,8 @@ _run_check_with_config :: proc(
 	load_cfg := program.Load_Config{
 		base_dir                     = cfg.project_root,
 		lib_dir                      = lib_dir,
-		use_builtin_prelude          = len(lib_dir) == 0,
+		use_builtin_prelude          = false,
+		use_embedded_libs            = len(lib_dir) == 0,
 		emit_unresolved_module_diags = true,
 		extra_source_extensions      = extra_exts_buf[:extra_exts_len],
 		extra_ambient_sources        = ambient_buf[:ambient_len],
@@ -1394,8 +1395,11 @@ _run_multi_project_check :: proc(
 	// Share one Lib_Cache across all referenced projects to avoid re-parsing lib.*.d.ts.
 	shared_lib_cache: libs.Lib_Cache
 	shared_cache_ptr: ^libs.Lib_Cache = nil
-	if len(project_configs) > 1 && (len(base_load_cfg.lib_dir) > 0 || base_load_cfg.use_builtin_prelude) {
-		if libs.cache_init(&shared_lib_cache, libs.Lib_Cache_Options{lib_dir = base_load_cfg.lib_dir}, allocator) == nil {
+	if len(project_configs) > 1 && (len(base_load_cfg.lib_dir) > 0 || base_load_cfg.use_embedded_libs || base_load_cfg.use_builtin_prelude) {
+		if libs.cache_init(&shared_lib_cache, libs.Lib_Cache_Options{
+			lib_dir           = base_load_cfg.lib_dir,
+			use_embedded_libs = base_load_cfg.use_embedded_libs && len(base_load_cfg.lib_dir) == 0,
+		}, allocator) == nil {
 			shared_cache_ptr = &shared_lib_cache
 		}
 	}

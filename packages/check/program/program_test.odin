@@ -2530,3 +2530,123 @@ test_always_strict_ts6_default_and_non_regression :: proc(t: ^testing.T) {
 		testing.expect(t, p != nil && ok, "ambient declarations and valid strict-mode code must pass under alwaysStrict=true")
 	}
 }
+
+@(test)
+test_program_embedded_libs_dom_isolation_reference_lib_and_bg_preload :: proc(t: ^testing.T) {
+	// 1. Embedded ES2022 + DOM + ES2023.Array binds full DOM & ES global types (including WebGL2, AudioContext, Array.toReversed).
+	{
+		files := [?]Memory_File{
+			{path = "/emb/app.ts", content = "export const ok = true;\n"},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/emb"
+		cfg.use_builtin_prelude = false
+		cfg.use_embedded_libs = true
+		lib_list := [3]string{"ES2022", "DOM", "ES2023.Array"}
+		cfg.options.lib = lib_list[:]
+		cfg.options.present += {.Lib}
+
+		p, ok := program_load_memory(files[:], []string{"/emb/app.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "program with embedded ES2022+DOM+ES2023.Array must load cleanly")
+		_, has_webgl2 := lookup_global(p, "WebGL2RenderingContext")
+		_, has_audio := lookup_global(p, "AudioContext")
+		_, has_window_iface := lookup_global(p, "Window")
+		_, has_html_elem := lookup_global(p, "HTMLElement")
+		_, has_window_val := lookup_global(p, "window")
+		_, has_doc_val := lookup_global(p, "document")
+		testing.expect(t, has_webgl2)
+		testing.expect(t, has_audio)
+		testing.expect(t, has_window_iface)
+		testing.expect(t, has_html_elem)
+		testing.expect(t, has_window_val)
+		testing.expect(t, has_doc_val)
+	}
+
+	// 2. Embedded ES2022 without DOM must NOT expose `window` or `document`.
+	{
+		files := [?]Memory_File{
+			{path = "/nodom/app.ts", content = "export const n = 1;\n"},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/nodom"
+		cfg.use_builtin_prelude = false
+		cfg.use_embedded_libs = true
+		lib_list := [1]string{"ES2022"}
+		cfg.options.lib = lib_list[:]
+		cfg.options.present += {.Lib}
+
+		p, ok := program_load_memory(files[:], []string{"/nodom/app.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "program with embedded ES2022-only must load cleanly")
+		_, has_promise := lookup_global(p, "Promise")
+		_, has_window := lookup_global(p, "window")
+		_, has_document := lookup_global(p, "document")
+		_, has_webgl2 := lookup_global(p, "WebGL2RenderingContext")
+		testing.expect(t, has_promise)
+		testing.expect(t, !has_window)
+		testing.expect(t, !has_document)
+		testing.expect(t, !has_webgl2)
+	}
+
+	// 3. `/// <reference lib="..." />` in project `.d.ts` pulls in extra embedded stdlib units
+	//    even when tsconfig only specifies `["ES2022"]` (matching tsgo/@types/node behavior).
+	{
+		files := [?]Memory_File{
+			{
+				path = "/reflib/node_env.d.ts",
+				content = "/// <reference lib=\"esnext.float16\" />\n/// <reference lib=\"es2023.array\" />\ndeclare const __NODE_FLAG__: boolean;\n",
+			},
+			{
+				path = "/reflib/app.ts",
+				content = "export const flag: boolean = __NODE_FLAG__;\n",
+			},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/reflib"
+		cfg.use_builtin_prelude = false
+		cfg.use_embedded_libs = true
+		cfg.extra_ambient_paths = []string{"/reflib/node_env.d.ts"}
+		lib_list := [1]string{"ES2022"}
+		cfg.options.lib = lib_list[:]
+		cfg.options.present += {.Lib}
+
+		p, ok := program_load_memory(files[:], []string{"/reflib/app.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "triple-slash reference lib in .d.ts must load extra embedded libs cleanly")
+		_, has_f16 := lookup_global(p, "Float16Array")
+		testing.expect(t, has_f16, "Float16Array must load via /// <reference lib=\"esnext.float16\" />")
+		_, has_es2023_array := program_file_by_path(p, "<mimir:lib>/lib.es2023.array.d.ts")
+		testing.expect(t, has_es2023_array, "lib.es2023.array.d.ts must be loaded via /// <reference lib=\"es2023.array\" />")
+	}
+
+	// 4. >= 4 root files triggers background lib pre-loader thread with `use_embedded_libs = true` (0 races, 0 leaks).
+	{
+		files := [?]Memory_File{
+			{path = "/bg/a.ts", content = "export const a = 1;\n"},
+			{path = "/bg/b.ts", content = "export const b = 2;\n"},
+			{path = "/bg/c.ts", content = "export const c = 3;\n"},
+			{path = "/bg/d.ts", content = "export const d = 4;\n"},
+			{path = "/bg/e.ts", content = "export const e = 5;\n"},
+		}
+		cfg := default_load_config()
+		cfg.base_dir = "/bg"
+		cfg.use_builtin_prelude = false
+		cfg.use_embedded_libs = true
+		lib_list := [1]string{"ES2022"}
+		cfg.options.lib = lib_list[:]
+		cfg.options.present += {.Lib}
+
+		p, ok := program_load_memory(
+			files[:],
+			[]string{"/bg/a.ts", "/bg/b.ts", "/bg/c.ts", "/bg/d.ts", "/bg/e.ts"},
+			cfg,
+			context.allocator,
+		)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "background embedded lib preload with >= 4 roots must succeed cleanly")
+		_, has_promise := lookup_global(p, "Promise")
+		testing.expect(t, has_promise)
+		testing.expect_value(t, len(p.root_file_ids), 5)
+	}
+}
