@@ -2507,7 +2507,8 @@ _lower_node :: proc(e: ^_Emitter, node: svelte.Node, depth: u32) {
 			if len(n.tag_name) >= 2 && n.tag_name[0] == '$' && n.tag_name[1] != '$' {
 				_lower_component(e, n.open_name_span, n.attrs, n.children, skip_this_attr = false, depth = depth)
 			} else {
-				_lower_element(e, n.lower_tag_name, n.open_name_span, n.attrs, n.children, is_boundary = false, skip_this_attr = false, depth = depth)
+				el_tag := n.tag_name if (n.namespace == .Svg || !_is_standard_html_element_tag(n.tag_name)) else n.lower_tag_name
+				_lower_element(e, el_tag, n.open_name_span, n.attrs, n.children, is_boundary = false, skip_this_attr = false, depth = depth)
 			}
 		}
 
@@ -3365,14 +3366,17 @@ _is_standard_html_element_tag :: proc "contextless" (tag: string) -> bool {
 	}
 	switch tag {
 	case "svg", "path", "circle", "rect", "g", "line", "polyline", "polygon",
-	     "ellipse", "text", "tspan", "defs", "use", "symbol", "clipPath",
-	     "linearGradient", "radialGradient", "stop", "mask", "filter", "pattern",
-	     "foreignObject", "marker", "image", "animate", "animateMotion",
-	     "animateTransform", "feBlend", "feColorMatrix", "feComponentTransfer",
-	     "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
-	     "feDropShadow", "feFlood", "feGaussianBlur", "feImage", "feMerge",
-	     "feMergeNode", "feMorphology", "feOffset", "feSpecularLighting", "feTile",
-	     "feTurbulence", "metadata", "desc", "switch", "view":
+	     "ellipse", "text", "tspan", "textPath", "defs", "use", "symbol",
+	     "clipPath", "linearGradient", "radialGradient", "stop", "mask",
+	     "filter", "pattern", "foreignObject", "marker", "image", "animate",
+	     "animateMotion", "animateTransform", "mpath", "set", "discard",
+	     "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite",
+	     "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
+	     "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB",
+	     "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge",
+	     "feMergeNode", "feMorphology", "feOffset", "fePointLight",
+	     "feSpecularLighting", "feSpotLight", "feTile", "feTurbulence",
+	     "metadata", "desc", "switch", "view":
 		return false
 	}
 	return true

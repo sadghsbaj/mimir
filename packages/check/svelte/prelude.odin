@@ -97,6 +97,65 @@ interface FileList {
 }
 
 interface SVGElement extends Element {}
+interface SVGSVGElement extends SVGElement {}
+interface SVGGElement extends SVGElement {}
+interface SVGDefsElement extends SVGElement {}
+interface SVGSymbolElement extends SVGElement {}
+interface SVGUseElement extends SVGElement {}
+interface SVGPathElement extends SVGElement {}
+interface SVGLineElement extends SVGElement {}
+interface SVGRectElement extends SVGElement {}
+interface SVGCircleElement extends SVGElement {}
+interface SVGEllipseElement extends SVGElement {}
+interface SVGPolygonElement extends SVGElement {}
+interface SVGPolylineElement extends SVGElement {}
+interface SVGTextElement extends SVGElement {}
+interface SVGTSpanElement extends SVGElement {}
+interface SVGTextPathElement extends SVGElement {}
+interface SVGImageElement extends SVGElement {}
+interface SVGForeignObjectElement extends SVGElement {}
+interface SVGClipPathElement extends SVGElement {}
+interface SVGMaskElement extends SVGElement {}
+interface SVGPatternElement extends SVGElement {}
+interface SVGMarkerElement extends SVGElement {}
+interface SVGLinearGradientElement extends SVGElement {}
+interface SVGRadialGradientElement extends SVGElement {}
+interface SVGStopElement extends SVGElement {}
+interface SVGFilterElement extends SVGElement {}
+interface SVGDescElement extends SVGElement {}
+interface SVGMetadataElement extends SVGElement {}
+interface SVGSwitchElement extends SVGElement {}
+interface SVGViewElement extends SVGElement {}
+interface SVGAnimateElement extends SVGElement {}
+interface SVGAnimateMotionElement extends SVGElement {}
+interface SVGAnimateTransformElement extends SVGElement {}
+interface SVGMPathElement extends SVGElement {}
+interface SVGSetElement extends SVGElement {}
+interface SVGFEBlendElement extends SVGElement {}
+interface SVGFEColorMatrixElement extends SVGElement {}
+interface SVGFEComponentTransferElement extends SVGElement {}
+interface SVGFECompositeElement extends SVGElement {}
+interface SVGFEConvolveMatrixElement extends SVGElement {}
+interface SVGFEDiffuseLightingElement extends SVGElement {}
+interface SVGFEDisplacementMapElement extends SVGElement {}
+interface SVGFEDistantLightElement extends SVGElement {}
+interface SVGFEDropShadowElement extends SVGElement {}
+interface SVGFEFloodElement extends SVGElement {}
+interface SVGFEFuncAElement extends SVGElement {}
+interface SVGFEFuncBElement extends SVGElement {}
+interface SVGFEFuncGElement extends SVGElement {}
+interface SVGFEFuncRElement extends SVGElement {}
+interface SVGFEGaussianBlurElement extends SVGElement {}
+interface SVGFEImageElement extends SVGElement {}
+interface SVGFEMergeElement extends SVGElement {}
+interface SVGFEMergeNodeElement extends SVGElement {}
+interface SVGFEMorphologyElement extends SVGElement {}
+interface SVGFEOffsetElement extends SVGElement {}
+interface SVGFEPointLightElement extends SVGElement {}
+interface SVGFESpecularLightingElement extends SVGElement {}
+interface SVGFESpotLightElement extends SVGElement {}
+interface SVGFETileElement extends SVGElement {}
+interface SVGFETurbulenceElement extends SVGElement {}
 
 interface HTMLInputElement extends HTMLElement {
 	value: string;
@@ -810,20 +869,254 @@ declare interface __MimirSvelteAudioAttrs extends __MimirSvelteHTMLAttrs<HTMLAud
 }
 
 declare interface __MimirSvelteSVGAttrs<T extends EventTarget = SVGElement> extends __MimirSvelteHTMLAttrs<T> {
-	viewBox?: string | null | undefined;
+	// Root, namespace, linking & conditional processing
 	xmlns?: string | null | undefined;
-	width?: number | string | null | undefined;
-	height?: number | string | null | undefined;
-	fill?: string | null | undefined;
-	stroke?: string | null | undefined;
-	d?: string | null | undefined;
+	"xmlns:xlink"?: string | null | undefined;
+	"xml:base"?: string | null | undefined;
+	"xml:lang"?: string | null | undefined;
+	"xml:space"?: string | null | undefined;
+	version?: number | string | null | undefined;
+	baseProfile?: string | null | undefined;
+	viewBox?: string | null | undefined;
+	preserveAspectRatio?: string | null | undefined;
+	zoomAndPan?: string | null | undefined;
+	contentScriptType?: string | null | undefined;
+	contentStyleType?: string | null | undefined;
+	externalResourcesRequired?: boolean | "true" | "false" | null | undefined;
+	requiredExtensions?: string | null | undefined;
+	requiredFeatures?: string | null | undefined;
+	systemLanguage?: string | null | undefined;
+	focusable?: boolean | "true" | "false" | "auto" | null | undefined;
+	href?: string | null | undefined;
+	"xlink:actuate"?: string | null | undefined;
+	"xlink:arcrole"?: string | null | undefined;
+	"xlink:href"?: string | null | undefined;
+	"xlink:role"?: string | null | undefined;
+	"xlink:show"?: string | null | undefined;
+	"xlink:title"?: string | null | undefined;
+	"xlink:type"?: string | null | undefined;
+	target?: string | null | undefined;
+	crossorigin?: "anonymous" | "use-credentials" | "" | null | undefined;
+	decoding?: "async" | "auto" | "sync" | null | undefined;
+	fetchpriority?: "high" | "low" | "auto" | null | undefined;
+	media?: string | null | undefined;
+	type?: string | null | undefined;
+	name?: string | null | undefined;
+	value?: number | string | null | undefined;
+
+	// Geometry, coordinates & dimensions
+	x?: number | string | null | undefined;
+	y?: number | string | null | undefined;
+	x1?: number | string | null | undefined;
+	y1?: number | string | null | undefined;
+	x2?: number | string | null | undefined;
+	y2?: number | string | null | undefined;
 	cx?: number | string | null | undefined;
 	cy?: number | string | null | undefined;
 	r?: number | string | null | undefined;
-	x?: number | string | null | undefined;
-	y?: number | string | null | undefined;
+	rx?: number | string | null | undefined;
+	ry?: number | string | null | undefined;
+	fx?: number | string | null | undefined;
+	fy?: number | string | null | undefined;
+	fr?: number | string | null | undefined;
+	dx?: number | string | null | undefined;
+	dy?: number | string | null | undefined;
+	width?: number | string | null | undefined;
+	height?: number | string | null | undefined;
+	d?: string | null | undefined;
+	points?: string | null | undefined;
+	pathLength?: number | string | null | undefined;
+	rotate?: number | string | null | undefined;
+	startOffset?: number | string | null | undefined;
+	textLength?: number | string | null | undefined;
+	lengthAdjust?: string | null | undefined;
+	method?: string | null | undefined;
+	spacing?: number | string | null | undefined;
+	side?: string | null | undefined;
+	viewTarget?: number | string | null | undefined;
+
+	// Presentation: fill, stroke, paint, color & opacity
+	color?: string | null | undefined;
+	"color-interpolation"?: string | null | undefined;
+	"color-interpolation-filters"?: "auto" | "sRGB" | "linearRGB" | "inherit" | null | undefined;
+	"color-profile"?: number | string | null | undefined;
+	"color-rendering"?: number | string | null | undefined;
+	fill?: string | null | undefined;
+	"fill-opacity"?: number | string | null | undefined;
+	"fill-rule"?: "nonzero" | "evenodd" | "inherit" | null | undefined;
+	stroke?: string | null | undefined;
+	"stroke-dasharray"?: number | string | null | undefined;
+	"stroke-dashoffset"?: number | string | null | undefined;
+	"stroke-linecap"?: "butt" | "round" | "square" | "inherit" | null | undefined;
+	"stroke-linejoin"?: "miter" | "round" | "bevel" | "arcs" | "miter-clip" | "inherit" | null | undefined;
+	"stroke-miterlimit"?: number | string | null | undefined;
+	"stroke-opacity"?: number | string | null | undefined;
+	"stroke-width"?: number | string | null | undefined;
+	opacity?: number | string | null | undefined;
+	"paint-order"?: string | null | undefined;
+	"vector-effect"?: number | string | null | undefined;
+	"solid-color"?: string | null | undefined;
+	"solid-opacity"?: number | string | null | undefined;
+	"stop-color"?: string | null | undefined;
+	"stop-opacity"?: number | string | null | undefined;
+	"flood-color"?: string | null | undefined;
+	"flood-opacity"?: number | string | null | undefined;
+	"lighting-color"?: string | null | undefined;
+
+	// Transform, clip, mask, filter, rendering & interaction
 	transform?: string | null | undefined;
-	[key: string]: any;
+	"transform-origin"?: string | null | undefined;
+	clip?: number | string | null | undefined;
+	"clip-path"?: string | null | undefined;
+	"clip-rule"?: number | string | null | undefined;
+	mask?: string | null | undefined;
+	"mask-type"?: string | null | undefined;
+	filter?: string | null | undefined;
+	cursor?: number | string | null | undefined;
+	display?: number | string | null | undefined;
+	visibility?: number | string | null | undefined;
+	overflow?: number | string | null | undefined;
+	"pointer-events"?: number | string | null | undefined;
+	"image-rendering"?: number | string | null | undefined;
+	"shape-rendering"?: number | string | null | undefined;
+	"text-rendering"?: number | string | null | undefined;
+	"buffered-rendering"?: number | string | null | undefined;
+	"enable-background"?: number | string | null | undefined;
+	"rendering-intent"?: number | string | null | undefined;
+	direction?: number | string | null | undefined;
+	"unicode-bidi"?: number | string | null | undefined;
+	"writing-mode"?: number | string | null | undefined;
+
+	// Typography & text layout
+	"alignment-baseline"?:
+		| "auto"
+		| "baseline"
+		| "before-edge"
+		| "text-before-edge"
+		| "middle"
+		| "central"
+		| "after-edge"
+		| "text-after-edge"
+		| "ideographic"
+		| "alphabetic"
+		| "hanging"
+		| "mathematical"
+		| "inherit"
+		| null
+		| undefined;
+	"baseline-shift"?: number | string | null | undefined;
+	"dominant-baseline"?: number | string | null | undefined;
+	"font-family"?: string | null | undefined;
+	"font-size"?: number | string | null | undefined;
+	"font-size-adjust"?: number | string | null | undefined;
+	"font-stretch"?: number | string | null | undefined;
+	"font-style"?: number | string | null | undefined;
+	"font-variant"?: number | string | null | undefined;
+	"font-weight"?: number | string | null | undefined;
+	"glyph-orientation-horizontal"?: number | string | null | undefined;
+	"glyph-orientation-vertical"?: number | string | null | undefined;
+	kerning?: number | string | null | undefined;
+	"letter-spacing"?: number | string | null | undefined;
+	"text-anchor"?: string | null | undefined;
+	"text-decoration"?: number | string | null | undefined;
+	"word-spacing"?: number | string | null | undefined;
+
+	// Gradients, patterns, markers, clipPath & mask units
+	offset?: number | string | null | undefined;
+	gradientUnits?: string | null | undefined;
+	gradientTransform?: string | null | undefined;
+	spreadMethod?: string | null | undefined;
+	patternUnits?: string | null | undefined;
+	patternContentUnits?: string | null | undefined;
+	patternTransform?: string | null | undefined;
+	clipPathUnits?: string | null | undefined;
+	maskUnits?: string | null | undefined;
+	maskContentUnits?: string | null | undefined;
+	filterUnits?: string | null | undefined;
+	primitiveUnits?: string | null | undefined;
+	markerUnits?: string | null | undefined;
+	markerWidth?: number | string | null | undefined;
+	markerHeight?: number | string | null | undefined;
+	refX?: number | string | null | undefined;
+	refY?: number | string | null | undefined;
+	orient?: number | string | null | undefined;
+	"marker-start"?: string | null | undefined;
+	"marker-mid"?: string | null | undefined;
+	"marker-end"?: string | null | undefined;
+
+	// Filter primitives (<fe*>)
+	in?: string | null | undefined;
+	in2?: string | null | undefined;
+	result?: string | null | undefined;
+	mode?: number | string | null | undefined;
+	operator?: number | string | null | undefined;
+	values?: string | null | undefined;
+	stdDeviation?: number | string | null | undefined;
+	edgeMode?: number | string | null | undefined;
+	baseFrequency?: number | string | null | undefined;
+	numOctaves?: number | string | null | undefined;
+	seed?: number | string | null | undefined;
+	stitchTiles?: number | string | null | undefined;
+	radius?: number | string | null | undefined;
+	scale?: number | string | null | undefined;
+	xChannelSelector?: string | null | undefined;
+	yChannelSelector?: string | null | undefined;
+	surfaceScale?: number | string | null | undefined;
+	diffuseConstant?: number | string | null | undefined;
+	specularConstant?: number | string | null | undefined;
+	specularExponent?: number | string | null | undefined;
+	kernelMatrix?: string | null | undefined;
+	kernelUnitLength?: number | string | null | undefined;
+	order?: number | string | null | undefined;
+	divisor?: number | string | null | undefined;
+	bias?: number | string | null | undefined;
+	targetX?: number | string | null | undefined;
+	targetY?: number | string | null | undefined;
+	preserveAlpha?: boolean | "true" | "false" | null | undefined;
+	k1?: number | string | null | undefined;
+	k2?: number | string | null | undefined;
+	k3?: number | string | null | undefined;
+	k4?: number | string | null | undefined;
+	tableValues?: string | null | undefined;
+	slope?: number | string | null | undefined;
+	intercept?: number | string | null | undefined;
+	amplitude?: number | string | null | undefined;
+	exponent?: number | string | null | undefined;
+	azimuth?: number | string | null | undefined;
+	elevation?: number | string | null | undefined;
+	pointsAtX?: number | string | null | undefined;
+	pointsAtY?: number | string | null | undefined;
+	pointsAtZ?: number | string | null | undefined;
+	limitingConeAngle?: number | string | null | undefined;
+	z?: number | string | null | undefined;
+	filterRes?: number | string | null | undefined;
+
+	// SMIL animation (<animate>, <animateMotion>, <animateTransform>, <set>)
+	accumulate?: "none" | "sum" | null | undefined;
+	additive?: "replace" | "sum" | null | undefined;
+	attributeName?: string | null | undefined;
+	attributeType?: string | null | undefined;
+	begin?: number | string | null | undefined;
+	by?: number | string | null | undefined;
+	calcMode?: number | string | null | undefined;
+	dur?: number | string | null | undefined;
+	end?: number | string | null | undefined;
+	from?: number | string | null | undefined;
+	to?: number | string | null | undefined;
+	keyPoints?: number | string | null | undefined;
+	keySplines?: string | null | undefined;
+	keyTimes?: string | null | undefined;
+	max?: number | string | null | undefined;
+	min?: number | string | null | undefined;
+	origin?: string | null | undefined;
+	path?: string | null | undefined;
+	repeatCount?: number | string | null | undefined;
+	repeatDur?: number | string | null | undefined;
+	restart?: number | string | null | undefined;
+	autoReverse?: boolean | "true" | "false" | null | undefined;
+	accelerate?: number | string | null | undefined;
+	decelerate?: number | string | null | undefined;
+	speed?: number | string | null | undefined;
 }
 
 declare interface __MimirSvelteWindowAttrs extends __MimirSvelteHTMLAttrs<Window> {
@@ -948,17 +1241,74 @@ declare interface __MimirSvelteElements {
 	th: __MimirSvelteThAttrs;
 	thead: __MimirSvelteHTMLAttrs<HTMLTableSectionElement>;
 	time: __MimirSvelteTimeAttrs;
+	title: __MimirSvelteHTMLAttrs<HTMLElement>;
 	tr: __MimirSvelteHTMLAttrs<HTMLTableRowElement>;
 	u: __MimirSvelteHTMLAttrs<HTMLElement>;
 	ul: __MimirSvelteHTMLAttrs<HTMLUListElement>;
 	var: __MimirSvelteHTMLAttrs<HTMLElement>;
 	video: __MimirSvelteVideoAttrs;
 	wbr: __MimirSvelteHTMLAttrs<HTMLElement>;
-	svg: __MimirSvelteSVGAttrs<SVGElement>;
-	path: __MimirSvelteSVGAttrs<SVGElement>;
-	circle: __MimirSvelteSVGAttrs<SVGElement>;
-	rect: __MimirSvelteSVGAttrs<SVGElement>;
-	g: __MimirSvelteSVGAttrs<SVGElement>;
+	// SVG elements
+	svg: __MimirSvelteSVGAttrs<SVGSVGElement>;
+	g: __MimirSvelteSVGAttrs<SVGGElement>;
+	defs: __MimirSvelteSVGAttrs<SVGDefsElement>;
+	symbol: __MimirSvelteSVGAttrs<SVGSymbolElement>;
+	use: __MimirSvelteSVGAttrs<SVGUseElement>;
+	path: __MimirSvelteSVGAttrs<SVGPathElement>;
+	line: __MimirSvelteSVGAttrs<SVGLineElement>;
+	rect: __MimirSvelteSVGAttrs<SVGRectElement>;
+	circle: __MimirSvelteSVGAttrs<SVGCircleElement>;
+	ellipse: __MimirSvelteSVGAttrs<SVGEllipseElement>;
+	polygon: __MimirSvelteSVGAttrs<SVGPolygonElement>;
+	polyline: __MimirSvelteSVGAttrs<SVGPolylineElement>;
+	text: __MimirSvelteSVGAttrs<SVGTextElement>;
+	tspan: __MimirSvelteSVGAttrs<SVGTSpanElement>;
+	textPath: __MimirSvelteSVGAttrs<SVGTextPathElement>;
+	image: __MimirSvelteSVGAttrs<SVGImageElement>;
+	foreignObject: __MimirSvelteSVGAttrs<SVGForeignObjectElement>;
+	clipPath: __MimirSvelteSVGAttrs<SVGClipPathElement>;
+	mask: __MimirSvelteSVGAttrs<SVGMaskElement>;
+	pattern: __MimirSvelteSVGAttrs<SVGPatternElement>;
+	marker: __MimirSvelteSVGAttrs<SVGMarkerElement>;
+	linearGradient: __MimirSvelteSVGAttrs<SVGLinearGradientElement>;
+	radialGradient: __MimirSvelteSVGAttrs<SVGRadialGradientElement>;
+	stop: __MimirSvelteSVGAttrs<SVGStopElement>;
+	filter: __MimirSvelteSVGAttrs<SVGFilterElement>;
+	feBlend: __MimirSvelteSVGAttrs<SVGFEBlendElement>;
+	feColorMatrix: __MimirSvelteSVGAttrs<SVGFEColorMatrixElement>;
+	feComponentTransfer: __MimirSvelteSVGAttrs<SVGFEComponentTransferElement>;
+	feComposite: __MimirSvelteSVGAttrs<SVGFECompositeElement>;
+	feConvolveMatrix: __MimirSvelteSVGAttrs<SVGFEConvolveMatrixElement>;
+	feDiffuseLighting: __MimirSvelteSVGAttrs<SVGFEDiffuseLightingElement>;
+	feDisplacementMap: __MimirSvelteSVGAttrs<SVGFEDisplacementMapElement>;
+	feDistantLight: __MimirSvelteSVGAttrs<SVGFEDistantLightElement>;
+	feDropShadow: __MimirSvelteSVGAttrs<SVGFEDropShadowElement>;
+	feFlood: __MimirSvelteSVGAttrs<SVGFEFloodElement>;
+	feFuncA: __MimirSvelteSVGAttrs<SVGFEFuncAElement>;
+	feFuncB: __MimirSvelteSVGAttrs<SVGFEFuncBElement>;
+	feFuncG: __MimirSvelteSVGAttrs<SVGFEFuncGElement>;
+	feFuncR: __MimirSvelteSVGAttrs<SVGFEFuncRElement>;
+	feGaussianBlur: __MimirSvelteSVGAttrs<SVGFEGaussianBlurElement>;
+	feImage: __MimirSvelteSVGAttrs<SVGFEImageElement>;
+	feMerge: __MimirSvelteSVGAttrs<SVGFEMergeElement>;
+	feMergeNode: __MimirSvelteSVGAttrs<SVGFEMergeNodeElement>;
+	feMorphology: __MimirSvelteSVGAttrs<SVGFEMorphologyElement>;
+	feOffset: __MimirSvelteSVGAttrs<SVGFEOffsetElement>;
+	fePointLight: __MimirSvelteSVGAttrs<SVGFEPointLightElement>;
+	feSpecularLighting: __MimirSvelteSVGAttrs<SVGFESpecularLightingElement>;
+	feSpotLight: __MimirSvelteSVGAttrs<SVGFESpotLightElement>;
+	feTile: __MimirSvelteSVGAttrs<SVGFETileElement>;
+	feTurbulence: __MimirSvelteSVGAttrs<SVGFETurbulenceElement>;
+	desc: __MimirSvelteSVGAttrs<SVGDescElement>;
+	metadata: __MimirSvelteSVGAttrs<SVGMetadataElement>;
+	animate: __MimirSvelteSVGAttrs<SVGAnimateElement>;
+	animateMotion: __MimirSvelteSVGAttrs<SVGAnimateMotionElement>;
+	animateTransform: __MimirSvelteSVGAttrs<SVGAnimateTransformElement>;
+	mpath: __MimirSvelteSVGAttrs<SVGMPathElement>;
+	set: __MimirSvelteSVGAttrs<SVGSetElement>;
+	switch: __MimirSvelteSVGAttrs<SVGSwitchElement>;
+	view: __MimirSvelteSVGAttrs<SVGViewElement>;
+	discard: __MimirSvelteSVGAttrs<SVGElement>;
 	"svelte:window": __MimirSvelteWindowAttrs;
 	"svelte:document": __MimirSvelteDocumentAttrs;
 	"svelte:body": __MimirSvelteHTMLAttrs<HTMLElement>;
@@ -1010,11 +1360,66 @@ declare interface __MimirSvelteElementInstance {
 	tr: HTMLTableRowElement;
 	ul: HTMLUListElement;
 	video: HTMLVideoElement;
-	svg: SVGElement;
-	path: SVGElement;
-	circle: SVGElement;
-	rect: SVGElement;
-	g: SVGElement;
+	svg: SVGSVGElement;
+	g: SVGGElement;
+	defs: SVGDefsElement;
+	symbol: SVGSymbolElement;
+	use: SVGUseElement;
+	path: SVGPathElement;
+	line: SVGLineElement;
+	rect: SVGRectElement;
+	circle: SVGCircleElement;
+	ellipse: SVGEllipseElement;
+	polygon: SVGPolygonElement;
+	polyline: SVGPolylineElement;
+	text: SVGTextElement;
+	tspan: SVGTSpanElement;
+	textPath: SVGTextPathElement;
+	image: SVGImageElement;
+	foreignObject: SVGForeignObjectElement;
+	clipPath: SVGClipPathElement;
+	mask: SVGMaskElement;
+	pattern: SVGPatternElement;
+	marker: SVGMarkerElement;
+	linearGradient: SVGLinearGradientElement;
+	radialGradient: SVGRadialGradientElement;
+	stop: SVGStopElement;
+	filter: SVGFilterElement;
+	feBlend: SVGFEBlendElement;
+	feColorMatrix: SVGFEColorMatrixElement;
+	feComponentTransfer: SVGFEComponentTransferElement;
+	feComposite: SVGFECompositeElement;
+	feConvolveMatrix: SVGFEConvolveMatrixElement;
+	feDiffuseLighting: SVGFEDiffuseLightingElement;
+	feDisplacementMap: SVGFEDisplacementMapElement;
+	feDistantLight: SVGFEDistantLightElement;
+	feDropShadow: SVGFEDropShadowElement;
+	feFlood: SVGFEFloodElement;
+	feFuncA: SVGFEFuncAElement;
+	feFuncB: SVGFEFuncBElement;
+	feFuncG: SVGFEFuncGElement;
+	feFuncR: SVGFEFuncRElement;
+	feGaussianBlur: SVGFEGaussianBlurElement;
+	feImage: SVGFEImageElement;
+	feMerge: SVGFEMergeElement;
+	feMergeNode: SVGFEMergeNodeElement;
+	feMorphology: SVGFEMorphologyElement;
+	feOffset: SVGFEOffsetElement;
+	fePointLight: SVGFEPointLightElement;
+	feSpecularLighting: SVGFESpecularLightingElement;
+	feSpotLight: SVGFESpotLightElement;
+	feTile: SVGFETileElement;
+	feTurbulence: SVGFETurbulenceElement;
+	desc: SVGDescElement;
+	metadata: SVGMetadataElement;
+	animate: SVGAnimateElement;
+	animateMotion: SVGAnimateMotionElement;
+	animateTransform: SVGAnimateTransformElement;
+	mpath: SVGMPathElement;
+	set: SVGSetElement;
+	switch: SVGSwitchElement;
+	view: SVGViewElement;
+	discard: SVGElement;
 	"svelte:window": Window;
 	"svelte:document": Document;
 	"svelte:body": HTMLElement;

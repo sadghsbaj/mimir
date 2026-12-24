@@ -2290,3 +2290,256 @@ test_svelte5_css_unused_selector_dynamic_vs_static_class_array :: proc(t: ^testi
 		testing.expect(t, saw_span_unused, "span.never-used must be flagged while .may-be-passed on dynamic <div> is preserved")
 	}
 }
+
+// =============================================================================
+// Bug #0007: Svelte SVG Elements & Attributes (String + Numeric, With & Without node_modules)
+// =============================================================================
+
+@(test)
+test_svelte5_svg_elements_and_attributes_comprehensive :: proc(t: ^testing.T) {
+	// 1. Exact Bug #0007 reproduction + comprehensive SVG 1.1/2 element & attribute coverage.
+	ok_src := `<script lang="ts">
+	let svgEl = $state<SVGSVGElement | null>(null);
+	let lineEl = $state<SVGLineElement | null>(null);
+	let genericSvgEl = $state<SVGElement | null>(null);
+	const x1 = 0;
+	const y1 = 0;
+	const x2 = 10;
+	const y2 = 20;
+	const width = 200;
+	const height = 100;
+</script>
+
+<svg
+	bind:this={svgEl}
+	xmlns="http://www.w3.org/2000/svg"
+	xmlns:xlink="http://www.w3.org/1999/xlink"
+	viewBox="0 0 {width} {height}"
+	preserveAspectRatio="xMidYMid meet"
+	width={width}
+	height="100"
+	role="img"
+	aria-label="Chart"
+	data-testid="chart-svg"
+	--chart-accent="#0af"
+	onclick={(e) => {
+		const target: SVGSVGElement = e.currentTarget;
+		void target;
+	}}
+>
+	<title>Chart Title</title>
+	<desc>Chart Description</desc>
+	<defs>
+		<linearGradient id="lg" x1="0%" y1="0%" x2="100%" y2="0%" gradientUnits="objectBoundingBox" gradientTransform="rotate(45)" spreadMethod="pad">
+			<stop offset="0%" stop-color="#ff0" stop-opacity="1" />
+			<stop offset={1} stop-color="#f00" stop-opacity={0.5} />
+		</linearGradient>
+		<radialGradient id="rg" cx="50%" cy="50%" r="50%" fx={0.5} fy={0.5} fr={0.1}>
+			<stop offset="0" stop-color="white" />
+			<stop offset="1" stop-color="black" />
+		</radialGradient>
+		<marker id="arrow" markerWidth={10} markerHeight="10" refX={5} refY="5" orient="auto" markerUnits="strokeWidth" viewBox="0 0 10 10">
+			<path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" />
+		</marker>
+		<clipPath id="cp" clipPathUnits="userSpaceOnUse">
+			<rect x={0} y={0} width={200} height={100} />
+		</clipPath>
+		<mask id="mk" maskUnits="objectBoundingBox">
+			<rect x="0" y="0" width="200" height="100" fill="white" />
+		</mask>
+		<pattern id="pat" patternUnits="userSpaceOnUse" width={10} height={10}>
+			<circle cx={5} cy={5} r={2} fill="gray" />
+		</pattern>
+		<filter id="flt" filterUnits="objectBoundingBox">
+			<feGaussianBlur in="SourceGraphic" stdDeviation={2} result="blur" />
+			<feOffset in="blur" dx={1} dy="2" result="off" />
+			<feDropShadow dx={0} dy={2} stdDeviation={3} flood-color="#000" flood-opacity={0.3} />
+			<feColorMatrix type="saturate" values="0.5" in="off" result="cm" />
+			<feBlend in="SourceGraphic" in2="cm" mode="normal" result="blended" />
+			<feComposite in="blended" in2="SourceAlpha" operator="in" />
+			<feFlood flood-color="blue" flood-opacity="0.2" result="fl" />
+			<feMerge>
+				<feMergeNode in="fl" />
+				<feMergeNode in="SourceGraphic" />
+			</feMerge>
+		</filter>
+		<symbol id="dot" viewBox="0 0 10 10">
+			<circle cx="5" cy="5" r="4" />
+		</symbol>
+	</defs>
+
+	<g
+		transform="translate(10, 10)"
+		transform-origin="center"
+		opacity={0.95}
+		clip-path="url(#cp)"
+		mask="url(#mk)"
+		filter="url(#flt)"
+		shape-rendering="geometricPrecision"
+		pointer-events="none"
+	>
+		<!-- Exact Bug #0007 repro (string & numeric & shorthand coords) -->
+		<line x1="0" />
+		<line x1="0" x2="1" y1="0" y2="2" />
+		<line
+			bind:this={lineEl}
+			x1={0}
+			x2={1}
+			y1={0}
+			y2={2}
+			stroke="currentColor"
+			stroke-width={2}
+			stroke-linecap="round"
+			stroke-dasharray="4 2"
+			stroke-dashoffset={1}
+			stroke-opacity={0.8}
+			vector-effect="non-scaling-stroke"
+			marker-start="url(#arrow)"
+			marker-mid="url(#arrow)"
+			marker-end="url(#arrow)"
+			pathLength={100}
+		/>
+		<line {x1} {y1} {x2} {y2} stroke-width="1.5" />
+
+		<path
+			bind:this={genericSvgEl}
+			d="M0 0L1 2"
+			fill="url(#lg)"
+			fill-opacity={0.7}
+			fill-rule="evenodd"
+			clip-rule="nonzero"
+			stroke="black"
+			stroke-linejoin="round"
+			stroke-miterlimit={4}
+			paint-order="stroke fill"
+		/>
+		<circle cx="50" cy="50" r="20" fill="url(#rg)" />
+		<circle cx={50} cy={50} r={20} stroke="red" stroke-width={1} />
+		<rect x="10" y="10" width="40" height="30" rx="4" ry={4} fill="url(#pat)" />
+		<ellipse cx={80} cy={40} rx="15" ry={10} fill="none" stroke="green" />
+		<polygon points="0,0 10,0 5,10" fill="blue" />
+		<polyline points="0,10 10,20 20,10" fill="none" stroke="purple" />
+
+		<text
+			x={20}
+			y="30"
+			dx={1}
+			dy="2"
+			text-anchor="middle"
+			dominant-baseline="central"
+			alignment-baseline="middle"
+			font-size={12}
+			font-family="sans-serif"
+			font-weight={600}
+			letter-spacing="0.05em"
+		>
+			Hello <tspan dx="2" dy={0}>SVG</tspan>
+			<textPath href="#p" startOffset="50%" textLength={40} lengthAdjust="spacing">Path</textPath>
+		</text>
+
+		<use href="#dot" x={5} y={5} width={10} height={10} />
+		<use xlink:href="#dot" x="15" y="5" />
+		<image href="/icon.png" x={0} y={0} width={16} height={16} preserveAspectRatio="none" />
+		<foreignObject x={0} y={0} width={50} height={20}>
+			<span>HTML</span>
+		</foreignObject>
+		<circle cx={10} cy={10} r={5}>
+			<animate attributeName="r" from={5} to={10} dur="1s" repeatCount="indefinite" />
+			<animateTransform attributeName="transform" type="rotate" from="0 10 10" to="360 10 10" dur="2s" repeatCount="indefinite" />
+		</circle>
+	</g>
+</svg>
+`
+	// 1a. Without `node_modules/svelte` (embedded prelude only).
+	{
+		files := [1]program.Memory_File{{path = "/svg1/Chart.svelte", content = ok_src}}
+		roots := [1]string{"/svg1/Chart.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected svg diag (no-nm): code=%v tag=%s span=%v..%v exp=%q found=%q hint=%q", d.code, d.tag, d.span.start, d.span.end, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "comprehensive SVG elements & attributes must pass without node_modules/svelte")
+	}
+
+	// 1b. With simulated real `node_modules/svelte/elements.d.ts` + DOM SVG hierarchy + SVGAttributes spread.
+	pkg_json := `{
+  "name": "svelte",
+  "version": "5.63.0",
+  "exports": {
+    "./elements": { "types": "./elements.d.ts" }
+  }
+}`
+	real_elements_dts := `export interface SVGAttributes<T extends EventTarget> {
+	viewBox?: string | null | undefined;
+	fill?: string | null | undefined;
+	stroke?: string | null | undefined;
+	"stroke-width"?: number | string | null | undefined;
+	"stroke-linecap"?: "butt" | "round" | "square" | "inherit" | null | undefined;
+	"stroke-linejoin"?: "miter" | "round" | "bevel" | "inherit" | null | undefined;
+	"fill-rule"?: "nonzero" | "evenodd" | "inherit" | null | undefined;
+	x1?: number | string | null | undefined;
+	y1?: number | string | null | undefined;
+	x2?: number | string | null | undefined;
+	y2?: number | string | null | undefined;
+}
+`
+	dom_svg_dts := `interface SVGGraphicsElement extends SVGElement {}
+interface SVGGeometryElement extends SVGGraphicsElement {}
+interface SVGSVGElement extends SVGGraphicsElement {}
+interface SVGLineElement extends SVGGeometryElement {}
+`
+	spread_src := `<script lang="ts">
+	import type { SVGAttributes } from "svelte/elements";
+	let { ...rest }: SVGAttributes<SVGSVGElement> = $props();
+</script>
+<svg {...rest}>
+	<line x1="0" />
+	<line x1="0" x2="1" y1="0" y2="2" />
+	<line x1={0} x2={1} y1={0} y2={2} />
+	<path d="M0 0L1 2" />
+</svg>
+`
+	{
+		files := [?]program.Memory_File{
+			{path = "/svg2/node_modules/svelte/package.json", content = pkg_json},
+			{path = "/svg2/node_modules/svelte/elements.d.ts", content = real_elements_dts},
+			{path = "/svg2/src/dom_svg.d.ts", content = dom_svg_dts},
+			{path = "/svg2/src/Chart.svelte", content = ok_src},
+			{path = "/svg2/src/Spread.svelte", content = spread_src},
+		}
+		roots := [2]string{"/svg2/src/Chart.svelte", "/svg2/src/Spread.svelte"}
+		opts := default_svelte_check_options()
+		opts.load.options.skip_lib_check = true
+		res := check_svelte_memory(files[:], roots[:], opts, context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected svg diag (with-nm): code=%v tag=%s span=%v..%v exp=%q found=%q hint=%q", d.code, d.tag, d.span.start, d.span.end, d.expected, d.found, d.hint))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "SVG elements + SVGAttributes spread must pass with real node_modules/svelte")
+	}
+
+	// 2. Negative tests: truly invalid SVG attributes and invalid value types MUST still be rejected!
+	neg_cases := [?]struct {
+		name: string,
+		src:  string,
+	}{
+		{name = "unknown attr on <line>", src = `<svg><line notAnSvgAttr="1" /></svg>`},
+		{name = "unknown attr on <svg>", src = `<svg bogusAttr={123}></svg>`},
+		{name = "unknown attr on <circle>", src = `<svg><circle cx={10} cy={10} r={5} fooBar="baz" /></svg>`},
+		{name = "object value for numeric/string x1", src = `<svg><line x1={{ bad: true }} /></svg>`},
+		{name = "number value for string-only viewBox", src = `<svg viewBox={123}></svg>`},
+		{name = "invalid fill-rule literal", src = `<svg><path d="M0 0" fill-rule="diagonal" /></svg>`},
+	}
+	for tc in neg_cases {
+		files := [1]program.Memory_File{{path = "/svg-neg/Bad.svelte", content = tc.src}}
+		roots := [1]string{"/svg-neg/Bad.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), fmt.tprintf("negative SVG test %q must produce a type error", tc.name))
+	}
+}
