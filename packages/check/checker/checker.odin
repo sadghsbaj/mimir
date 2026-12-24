@@ -385,6 +385,8 @@ Checker :: struct {
 	eval_depth:               int,
 	lazy_mapped_depth:        int,
 	mapped_eval_depth:        int,
+	reverse_infer_depth:      int,
+	reverse_infer_steps:      int,
 	in_array_literal_depth:   int,
 	complexity_limit_emitted: bool,
 	oom:                      bool,

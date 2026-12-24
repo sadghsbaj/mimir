@@ -3189,6 +3189,13 @@ _record_candidate :: proc(
 			if su := ct.store_union(&c.store, source); su != nil && len(su.types) > 1 {
 				kept_stack: [16]ct.Type_Id = ---
 				kept, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(su.types), c.heap_alloc)
+				if len(kept) != len(su.types) {
+					if kept_heap {
+						delete(kept, c.heap_alloc)
+					}
+					c.oom = true
+					return
+				}
 				defer if kept_heap {
 					delete(kept, c.heap_alloc)
 				}
@@ -3989,6 +3996,22 @@ _reverse_infer_homomorphic_mapped :: proc(
 	t_param: ct.Type_Id,
 	index_owner: ct.Type_Id = ct.TYPE_NONE,
 ) -> (ct.Type_Id, bool) {
+	if c.reverse_infer_depth >= 8 || (c.reverse_infer_depth > 0 && c.reverse_infer_steps >= 256) || c.oom || _probe_budget_exceeded(c) {
+		return ct.TYPE_NONE, false
+	}
+	is_root := c.reverse_infer_depth == 0
+	if is_root {
+		c.reverse_infer_steps = 0
+	}
+	c.reverse_infer_depth += 1
+	c.reverse_infer_steps += 1
+	defer {
+		c.reverse_infer_depth -= 1
+		if is_root {
+			c.reverse_infer_steps = 0
+		}
+	}
+
 	owner := index_owner if index_owner != ct.TYPE_NONE else t_param
 	placeholder, _ := ct.make_indexed_access_type(&c.store, owner, data.type_param)
 	tmpl := instantiate_type(c, data.template_type, data.mapper)
@@ -4064,6 +4087,10 @@ _reverse_infer_homomorphic_mapped :: proc(
 					}
 					rev_n := 0
 					for m in m_copy {
+						if c.reverse_infer_steps >= 256 || c.oom || _probe_budget_exceeded(c) {
+							break
+						}
+						c.reverse_infer_steps += 1
 						if rm, ok := _reverse_infer_homomorphic_mapped(c, m, data, t_param, index_owner); ok {
 							rev_buf[rev_n] = rm
 							rev_n += 1
@@ -4097,6 +4124,10 @@ _reverse_infer_homomorphic_mapped :: proc(
 					}
 					rev_n := 0
 					for m in m_copy {
+						if c.reverse_infer_steps >= 256 || c.oom || _probe_budget_exceeded(c) {
+							break
+						}
+						c.reverse_infer_steps += 1
 						if rm, ok := _reverse_infer_homomorphic_mapped(c, m, data, t_param); ok {
 							rev_buf[rev_n] = rm
 							rev_n += 1
@@ -4153,6 +4184,10 @@ _reverse_infer_homomorphic_mapped :: proc(
 		s_ro := st.is_readonly
 
 		for el, i in s_elems {
+			if c.reverse_infer_steps >= 256 || c.oom || _probe_budget_exceeded(c) {
+				return ct.TYPE_NONE, false
+			}
+			c.reverse_infer_steps += 1
 			rev_el, ok := _reverse_infer_single_prop(c, el, tmpl, placeholder, is_const_tp)
 			if !ok {
 				return ct.TYPE_NONE, false
@@ -4205,6 +4240,10 @@ _reverse_infer_homomorphic_mapped :: proc(
 
 	any_resolved := false
 	for p in props_snap {
+		if c.reverse_infer_steps >= 256 || c.oom || _probe_budget_exceeded(c) {
+			break
+		}
+		c.reverse_infer_steps += 1
 		rev_t, ok := _reverse_infer_single_prop(c, p.type_id, tmpl, placeholder, is_const_tp)
 		if ok {
 			any_resolved = true
@@ -4226,6 +4265,10 @@ _reverse_infer_homomorphic_mapped :: proc(
 	}
 
 	for ii in idx_snap {
+		if c.reverse_infer_steps >= 256 || c.oom || _probe_budget_exceeded(c) {
+			break
+		}
+		c.reverse_infer_steps += 1
 		rev_v, ok := _reverse_infer_single_prop(c, ii.value_type, tmpl, placeholder, is_const_tp)
 		if ok {
 			any_resolved = true
@@ -4256,16 +4299,34 @@ _reverse_infer_single_prop :: proc(
 		if u := ct.store_union(&c.store, src_prop_type); u != nil && len(u.types) > 1 {
 			m_stack: [16]ct.Type_Id = ---
 			members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+			if len(members) != len(u.types) {
+				if m_heap {
+					delete(members, c.heap_alloc)
+				}
+				c.oom = true
+				return ct.TYPE_NONE, false
+			}
 			defer if m_heap {
 				delete(members, c.heap_alloc)
 			}
 			res_stack: [16]ct.Type_Id = ---
 			res_buf, res_heap := _stack_or_heap_alloc(ct.Type_Id, res_stack[:], len(members), c.heap_alloc)
+			if len(res_buf) != len(members) {
+				if res_heap {
+					delete(res_buf, c.heap_alloc)
+				}
+				c.oom = true
+				return ct.TYPE_NONE, false
+			}
 			defer if res_heap {
 				delete(res_buf, c.heap_alloc)
 			}
 			res_n := 0
 			for m in members {
+				if c.reverse_infer_steps >= 256 || c.oom || _probe_budget_exceeded(c) {
+					break
+				}
+				c.reverse_infer_steps += 1
 				if r, ok := _reverse_infer_single_prop(c, m, template_type, placeholder, is_const_param); ok {
 					res_buf[res_n] = r
 					res_n += 1

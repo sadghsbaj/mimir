@@ -47,9 +47,11 @@ check_expr :: proc(
 		}
 	}
 
-	// Reset per-expression instantiation budget on entry ONLY (matching tsgo checkExpressionEx —
-	// NEVER reset on exit, which would zero an outer recursive expression's counter!).
-	c.instantiation_count = 0
+	// Reset per-expression instantiation budget on top-level entry ONLY (matching tsgo checkExpressionEx —
+	// NEVER reset mid-instantiation or inside an active probe budget, nor on exit!).
+	if c.instantiation_depth == 0 && c.relater.probe_inst_limit == 0 {
+		c.instantiation_count = 0
+	}
 
 	save_ctx := c.contextual_type
 	save_const := c.in_const_context
@@ -74,7 +76,7 @@ check_expr :: proc(
 	if res == ct.TYPE_NONE {
 		res = ct.TYPE_ANY
 	}
-	if c.flow_state.eval_depth == 0 && (c.diags == nil || len(c.diags.items) == diags_before) {
+	if c.flow_state.eval_depth == 0 && ((c.diags != nil && len(c.diags.items) == diags_before) || (c.diags == nil && file_id != c.cur_file)) {
 		_cache_node_type(c, file_id, id, res)
 	}
 	return res
@@ -3935,7 +3937,15 @@ _lookup_element_access_inner :: proc(
 				props := ct.object_props(&c.store, obj)
 				if len(props) > 0 {
 					vals_stack: [16]ct.Type_Id = ---
-					vals, v_heap := _stack_or_heap_alloc(ct.Type_Id, vals_stack[:], len(props) + 1, c.heap_alloc)
+					needed := len(props) + 1
+					vals, v_heap := _stack_or_heap_alloc(ct.Type_Id, vals_stack[:], needed, c.heap_alloc)
+					if len(vals) != needed {
+						if v_heap {
+							delete(vals, c.heap_alloc)
+						}
+						c.oom = true
+						return ct.TYPE_ERROR, false
+					}
 					defer if v_heap {
 						delete(vals, c.heap_alloc)
 					}
@@ -4820,6 +4830,13 @@ _combine_union_or_inter_signatures :: proc(
 	// fresh type parameters with intersected constraints (`C1 & C2`)!
 	tp_stack: [8]ct.Type_Id = ---
 	tp_snap, tp_heap := _stack_or_heap_copy(base_tparams, tp_stack[:], c.heap_alloc)
+	if len(tp_snap) != len(base_tparams) {
+		if tp_heap {
+			delete(tp_snap, c.heap_alloc)
+		}
+		c.oom = true
+		return ct.SIG_ID_NONE, false
+	}
 	defer if tp_heap {
 		delete(tp_snap, c.heap_alloc)
 	}
@@ -4845,7 +4862,11 @@ _combine_union_or_inter_signatures :: proc(
 			}
 		}
 		if constraints_differ {
-			orig_base := make([]ct.Type_Id, len(tp_snap), c.heap_alloc)
+			orig_base, ob_err := make([]ct.Type_Id, len(tp_snap), c.heap_alloc)
+			if ob_err != nil {
+				c.oom = true
+				return ct.SIG_ID_NONE, false
+			}
 			defer delete(orig_base, c.heap_alloc)
 			copy(orig_base, tp_snap)
 			for ti in 0 ..< len(tp_snap) {

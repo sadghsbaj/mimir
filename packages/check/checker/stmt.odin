@@ -7709,7 +7709,9 @@ _collect_expando_fn_props :: proc(
 		}
 		save_diags := c.diags
 		c.diags = nil
+		c.flow_state.eval_depth += 1
 		rhs_t := check_expr(c, file_id, ae.right, prop_ctx)
+		c.flow_state.eval_depth -= 1
 		c.diags = save_diags
 		if prop_ctx == ct.TYPE_NONE {
 			rhs_t = widen_fresh_type(c, rhs_t)

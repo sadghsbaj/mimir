@@ -533,7 +533,9 @@ _resolve_function_init_variable_type :: proc(
 				save_async := c.in_async
 				c.diags = nil
 				c.in_async = is_async
+				c.flow_state.eval_depth += 1
 				et := check_expr(c, file_id, b)
+				c.flow_state.eval_depth -= 1
 				c.diags = save_diags
 				c.in_async = save_async
 				et = widen_fresh_type(c, et)
@@ -793,7 +795,9 @@ _populate_function_expando_props :: proc(
 			}
 			save_diags := c.diags
 			c.diags = nil
+			c.flow_state.eval_depth += 1
 			rhs_t := check_expr(c, ref.file, ae.right)
+			c.flow_state.eval_depth -= 1
 			c.diags = save_diags
 			rhs_t = widen_fresh_type(c, rhs_t)
 			replaced := false
@@ -3352,9 +3356,19 @@ _populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol,
 					super_args: []ct.Type_Id
 					super_args_heap := false
 					if needs_param_inst && cls.super_type_arguments != nil && len(cls.super_type_arguments.params) > 0 {
-						super_args, super_args_heap = _stack_or_heap_alloc(ct.Type_Id, super_args_stack[:], len(cls.super_type_arguments.params), c.heap_alloc)
-						for ta, ti in cls.super_type_arguments.params {
-							super_args[ti] = get_type_from_type_node(c, cls_file, ta)
+						n_super := len(cls.super_type_arguments.params)
+						super_args, super_args_heap = _stack_or_heap_alloc(ct.Type_Id, super_args_stack[:], n_super, c.heap_alloc)
+						if len(super_args) != n_super {
+							if super_args_heap {
+								delete(super_args, c.heap_alloc)
+								super_args_heap = false
+							}
+							super_args = nil
+							c.oom = true
+						} else {
+							for ta, ti in cls.super_type_arguments.params {
+								super_args[ti] = get_type_from_type_node(c, cls_file, ta)
+							}
 						}
 					}
 					defer if super_args_heap {
@@ -5630,17 +5644,38 @@ _get_property_of_type_with_receiver :: proc(
 		}
 		members_stack: [16]ct.Type_Id = ---
 		members_copy, members_heap := _stack_or_heap_copy(inter.types, members_stack[:], c.heap_alloc)
+		if len(members_copy) != len(inter.types) {
+			if members_heap {
+				delete(members_copy, c.heap_alloc)
+			}
+			c.oom = true
+			return {}, false
+		}
 		defer if members_heap {
 			delete(members_copy, c.heap_alloc)
 		}
 
 		found_stack: [16]ct.Type_Id = ---
 		found_buf, found_heap := _stack_or_heap_alloc(ct.Type_Id, found_stack[:], len(members_copy), c.heap_alloc)
+		if len(found_buf) != len(members_copy) {
+			if found_heap {
+				delete(found_buf, c.heap_alloc)
+			}
+			c.oom = true
+			return {}, false
+		}
 		defer if found_heap {
 			delete(found_buf, c.heap_alloc)
 		}
 		opt_stack: [16]bool = ---
 		opt_buf, opt_heap := _stack_or_heap_alloc(bool, opt_stack[:], len(members_copy), c.heap_alloc)
+		if len(opt_buf) != len(members_copy) {
+			if opt_heap {
+				delete(opt_buf, c.heap_alloc)
+			}
+			c.oom = true
+			return {}, false
+		}
 		defer if opt_heap {
 			delete(opt_buf, c.heap_alloc)
 		}
@@ -5660,7 +5695,7 @@ _get_property_of_type_with_receiver :: proc(
 				if .Readonly not_in p.flags {
 					all_ro = false
 				}
-				if found_len < len(found_buf) {
+				if found_len < len(found_buf) && found_len < len(opt_buf) {
 					found_buf[found_len] = p.type_id
 					opt_buf[found_len] = is_opt
 					found_len += 1

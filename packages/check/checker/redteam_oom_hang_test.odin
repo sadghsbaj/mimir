@@ -5,7 +5,9 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "mimir:ast"
 import "mimir:diag"
+import binder "mimir_check:binder"
 import program "mimir_check:program"
 import tsconfig "mimir_check:tsconfig"
 
@@ -444,4 +446,138 @@ test_redteam_p1_4_union_union_inference_200x200 :: proc(t: ^testing.T) {
 	testing.expectf(t, elapsed_ms < 500.0, "P1-4 200x200 union inference took %.1fms (expected <500ms)", elapsed_ms)
 	testing.expectf(t, est_bytes < uint(64 * mem.Megabyte), "P1-4 used %d bytes (expected <64 MiB)", est_bytes)
 	testing.expect(t, !res.checker.oom, "P1-4 must not OOM")
+}
+
+// RT-2 P0: Recursive homomorphic mapped type `Deep<T>` reverse-inferred against a cyclic
+// multi-branch interface `Node { next: Node; left: Node; right: Node; }`.
+// Previously caused unbounded mutual recursion -> SIGSEGV stack overflow; must now stay bounded
+// (< 100ms, < 32 MiB, zero crash) and leave subsequent reverse inference working cleanly!
+@(test)
+test_redteam_rt2_p0_cyclic_homomorphic_reverse_infer_no_overflow :: proc(t: ^testing.T) {
+	src := `
+type Deep<T> = { [K in keyof T]: Deep<T[K]> };
+interface Node { next: Node; left: Node; right: Node; }
+declare function unwrap<T>(x: Deep<T>): T;
+declare const n: Node;
+const u = unwrap(n);
+void u;
+
+// Subsequent valid reverse inference must still succeed cleanly after cyclic cap!
+type Boxed<T> = { [K in keyof T]: { v: T[K] } };
+declare function unbox<T>(x: Boxed<T>): T;
+const ok = unbox({ a: { v: 42 }, b: { v: "hi" } });
+const okA: number = ok.a;
+const okB: string = ok.b;
+void okA;
+void okB;
+`
+	t0 := time.now()
+	res := _rtoh_check_single(t, src)
+	defer check_memory_result_destroy(&res)
+	elapsed_ms := time.duration_milliseconds(time.since(t0))
+	est_bytes := checker_estimated_bytes(res.checker)
+
+	_rtoh_expect_no_errors(t, &res)
+	testing.expectf(t, elapsed_ms < 100.0, "RT-2 P0 cyclic reverse infer took %.1fms (expected <100ms)", elapsed_ms)
+	testing.expectf(t, est_bytes < uint(32 * mem.Megabyte), "RT-2 P0 cyclic reverse infer used %d bytes (expected <32 MiB)", est_bytes)
+	testing.expect(t, !res.checker.oom, "RT-2 P0 cyclic reverse infer must not OOM")
+	testing.expect_value(t, res.checker.reverse_infer_depth, 0)
+	testing.expect_value(t, res.checker.reverse_infer_steps, 0)
+}
+
+// RT-2 P1: `node_types` cache poisoning in expando functions (`f.x = ...`, `g.y = ...`)
+// and hoisted arrow expression bodies must NEVER silence `cannot_find_name` diagnostics!
+@(test)
+test_redteam_rt2_p1_expando_and_hoisted_arrow_not_silenced :: proc(t: ^testing.T) {
+	src := `
+function f() {}
+f.x = doesNotExist + 1;
+const g = () => {};
+g.y = doesNotExist2 + 1;
+const useH = () => h();
+const h = () => doesNotExist3 + 1;
+void f;
+void g;
+void useH;
+`
+	res := _rtoh_check_single(t, src)
+	defer check_memory_result_destroy(&res)
+
+	found_1 := false
+	found_2 := false
+	found_3 := false
+	for d in res.diags.items {
+		if d.code == diag.DIAG_T_CANNOT_FIND_NAME && d.tag == "cannot_find_name" {
+			switch d.found {
+			case "doesNotExist":
+				found_1 = true
+			case "doesNotExist2":
+				found_2 = true
+			case "doesNotExist3":
+				found_3 = true
+			}
+		}
+	}
+	testing.expect(t, found_1, "expando `f.x = doesNotExist + 1` must report cannot_find_name for doesNotExist")
+	testing.expect(t, found_2, "expando `g.y = doesNotExist2 + 1` must report cannot_find_name for doesNotExist2")
+	testing.expect(t, found_3, "hoisted arrow `const h = () => doesNotExist3 + 1` must report cannot_find_name for doesNotExist3")
+}
+
+// RT-2 P1: Nested `check_expr` mid-instantiation or inside an active probe budget must NOT
+// reset `c.instantiation_count` to 0, while top-level `check_expr` still resets cleanly.
+@(test)
+test_redteam_rt2_p1_check_expr_preserves_active_instantiation_budget :: proc(t: ^testing.T) {
+	src := `const x = 1 + 2; void x;`
+	res := _rtoh_check_single(t, src)
+	defer check_memory_result_destroy(&res)
+	_rtoh_expect_no_errors(t, &res)
+
+	c := res.checker
+	fid := binder.FILE_ID_NONE
+	for meta, i in res.prog.files {
+		if meta.path == "/redteam_oom.ts" {
+			fid = binder.File_Id(i)
+			break
+		}
+	}
+	f := binder.get_file(c.pb, fid)
+	testing.expect(t, f != nil && f.program != nil && len(f.program.body) > 0, "expected parsed program")
+	if f == nil || f.program == nil || len(f.program.body) == 0 {
+		return
+	}
+	vd, is_vd := f.program.body[0].(^ast.Variable_Declaration)
+	testing.expect(t, is_vd && vd != nil && len(vd.declarations) > 0, "expected Variable_Declaration")
+	if !is_vd || vd == nil || len(vd.declarations) == 0 {
+		return
+	}
+	expr := vd.declarations[0].init
+	expr_id := ast.expr_id(expr)
+
+	// Clear cached type for `expr` so `check_expr` executes its entry reset logic.
+	if int(fid) < len(c.node_types) && int(expr_id) < len(c.node_types[fid]) {
+		c.node_types[fid][expr_id] = 0
+	}
+
+	// 1. Mid-instantiation (`instantiation_depth > 0`): must preserve `instantiation_count`.
+	c.instantiation_depth = 1
+	c.relater.probe_inst_limit = 0
+	c.instantiation_count = 1234
+	c.flow_state.eval_depth = 1
+	_ = check_expr(c, fid, expr)
+	testing.expectf(t, c.instantiation_count >= 1234, "expected instantiation_count >= 1234 mid-instantiation, got %d", c.instantiation_count)
+
+	// 2. Active probe budget (`relater.probe_inst_limit > 0`): must preserve `instantiation_count`.
+	c.instantiation_depth = 0
+	c.relater.probe_inst_limit = 5000
+	c.instantiation_count = 777
+	_ = check_expr(c, fid, expr)
+	testing.expectf(t, c.instantiation_count >= 777, "expected instantiation_count >= 777 under probe budget, got %d", c.instantiation_count)
+
+	// 3. Top-level (`instantiation_depth == 0 && probe_inst_limit == 0`): resets `instantiation_count` to 0.
+	c.instantiation_depth = 0
+	c.relater.probe_inst_limit = 0
+	c.instantiation_count = 999
+	_ = check_expr(c, fid, expr)
+	c.flow_state.eval_depth = 0
+	testing.expect_value(t, c.instantiation_count, 0)
 }
