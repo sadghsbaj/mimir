@@ -1036,17 +1036,47 @@ _classify_non_serializable_expr :: proc "contextless" (
 
 	case ^js_ast.Call_Expr:
 		if v != nil {
-			if id, is_id := _unwrap_js_expr(v.callee).(^js_ast.Ident_Ref); is_id && id != nil && id.name == "Symbol" {
+			callee := _unwrap_js_expr(v.callee)
+			if id, is_id := callee.(^js_ast.Ident_Ref); is_id && id != nil && id.name == "Symbol" {
 				return "Symbol()", true
+			}
+			if sm, is_sm := callee.(^js_ast.Static_Member_Expr); is_sm && sm != nil {
+				if obj_id, ok := _unwrap_js_expr(sm.object).(^js_ast.Ident_Ref); ok && obj_id != nil && obj_id.name == "Promise" {
+					switch sm.property.name {
+					case "resolve":
+						return "Promise.resolve()", true
+					case "reject":
+						return "Promise.reject()", true
+					case "all":
+						return "Promise.all()", true
+					case "allSettled":
+						return "Promise.allSettled()", true
+					case "race":
+						return "Promise.race()", true
+					case "any":
+						return "Promise.any()", true
+					case "try":
+						return "Promise.try()", true
+					}
+				}
 			}
 		}
 
 	case ^js_ast.New_Expr:
 		if v != nil {
-			if id, is_id := _unwrap_js_expr(v.callee).(^js_ast.Ident_Ref); is_id && id != nil {
-				// Note: Astro's `serializeProps` natively serializes Map, Set, Date, RegExp, BigInt, URL,
-				// and Uint8Array across the server/client boundary; only non-serializable types are flagged.
+			callee := _unwrap_js_expr(v.callee)
+			if id, is_id := callee.(^js_ast.Ident_Ref); is_id && id != nil {
+				// Astro's `serializeProps` natively serializes Map, Set, Date, RegExp, URL,
+				// URLSearchParams, plain built-in wrappers, and TypedArrays across the server/client boundary.
+				// Promises, Errors, Weak* refs, Function, and custom class instances are NOT serializable.
 				switch id.name {
+				case "Map", "Set", "Date", "RegExp", "URL", "URLSearchParams",
+				     "Object", "Array", "String", "Number", "Boolean",
+				     "Int8Array", "Uint8Array", "Uint8ClampedArray",
+				     "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+				     "Float16Array", "Float32Array", "Float64Array",
+				     "BigInt64Array", "BigUint64Array":
+					return "", false
 				case "WeakMap":
 					return "new WeakMap()", true
 				case "WeakSet":
@@ -1055,7 +1085,15 @@ _classify_non_serializable_expr :: proc "contextless" (
 					return "new WeakRef()", true
 				case "Function":
 					return "new Function()", true
+				case "Promise":
+					return "new Promise()", true
+				case "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError":
+					return "new Error()", true
+				case:
+					return "class instance", true
 				}
+			} else if _, is_sm := callee.(^js_ast.Static_Member_Expr); is_sm {
+				return "class instance", true
 			}
 		}
 

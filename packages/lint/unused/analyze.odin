@@ -126,8 +126,13 @@ analyze_unused :: proc(
 			pkgs[pi].has_svelte_files = true
 		case .Astro:
 			pkgs[pi].has_astro_files = true
-		case .TS, .MTS, .CTS, .TSX:
+		case .JSX:
+			pkgs[pi].has_jsx_files = true
+		case .TS, .MTS, .CTS:
 			pkgs[pi].has_ts_files = true
+		case .TSX:
+			pkgs[pi].has_ts_files = true
+			pkgs[pi].has_jsx_files = true
 		}
 		if _is_sveltekit_route_path(f.pkg_rel_path) {
 			pkgs[pi].has_sveltekit_files = true

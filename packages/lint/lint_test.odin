@@ -1307,8 +1307,8 @@ test_svelte_module_instance_cross_rules :: proc(t: ^testing.T) {
 	}
 
 	// 2. `no-unused-vars` (X12001):
-	//    - Unused locals inside functions in BOTH scripts reported exactly once (2 total, no duplicates).
-	//    - Top-level bindings in BOTH scripts produce 0 false positives.
+	//    - Unused locals inside functions AND genuinely unused top-level bindings in BOTH scripts reported once (4 total).
+	//    - Template-used top-level bindings in BOTH scripts produce 0 false positives.
 	//    - TS overload signatures and object rest siblings inside functions in BOTH scripts produce 0 false positives.
 	{
 		bag: diag.Diag_Bag
@@ -1317,6 +1317,7 @@ test_svelte_module_instance_cross_rules :: proc(t: ^testing.T) {
 		src :=
 			"<script module lang=\"ts\">\n" +
 			"  const topModuleUnused = 1;\n" +
+			"  const topModuleUsed = \"mod\";\n" +
 			"  export function modFn(v: string): string;\n" +
 			"  export function modFn(v: number): number;\n" +
 			"  export function modFn(v: string | number): string | number {\n" +
@@ -1328,6 +1329,7 @@ test_svelte_module_instance_cross_rules :: proc(t: ^testing.T) {
 			"</script>\n" +
 			"<script lang=\"ts\">\n" +
 			"  const topInstUnused = 2;\n" +
+			"  const topInstUsed = \"inst\";\n" +
 			"  function instFn(x: string): string;\n" +
 			"  function instFn(x: number): number;\n" +
 			"  function instFn(x: string | number): string | number {\n" +
@@ -1337,23 +1339,33 @@ test_svelte_module_instance_cross_rules :: proc(t: ^testing.T) {
 			"    return modFn(x as string);\n" +
 			"  }\n" +
 			"  void instFn;\n" +
-			"</script>\n"
+			"</script>\n" +
+			"<div>{topModuleUsed} {topInstUsed}</div>\n"
 		se := lint_file_source(src, "UnusedVars.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
 		testing.expect_value(t, se, 0)
-		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 2)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 4)
 		found_mod := false
 		found_inst := false
+		found_top_mod := false
+		found_top_inst := false
 		for &d in bag.items {
 			if d.code == lint_core.DIAG_X_LINT_NO_UNUSED_VARS {
-				if d.found == "unusedInModFn" {
+				switch d.found {
+				case "unusedInModFn":
 					found_mod = true
-				} else if d.found == "unusedInInstFn" {
+				case "unusedInInstFn":
 					found_inst = true
+				case "topModuleUnused":
+					found_top_mod = true
+				case "topInstUnused":
+					found_top_inst = true
 				}
 			}
 		}
 		testing.expect(t, found_mod, "expected unusedInModFn diagnostic")
 		testing.expect(t, found_inst, "expected unusedInInstFn diagnostic")
+		testing.expect(t, found_top_mod, "expected topModuleUnused diagnostic")
+		testing.expect(t, found_top_inst, "expected topInstUnused diagnostic")
 	}
 
 	// 3. Module shadowing of `console` / `Error` / `document` suppresses respective rules in `<script>`,
@@ -2648,4 +2660,98 @@ export async function run(): Promise<string> {
 		}
 	}
 	testing.expect(t, saw_await_thenable, "eager Vite ImportMeta.glob result is string (non-thenable), so ts/await-thenable must fire without ASTRO_PRELUDE_DTS shadowing")
+}
+
+@(test)
+test_bug4_svelte_and_astro_top_level_no_unused_vars :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM}), nil)
+	defer arena.destroy(&scratch)
+
+	opts := default_file_lint_options()
+	opts.parts = {.Rules}
+	for id in lint_core.Rule_Id {
+		opts.rules.severities[id] = .Off
+	}
+	opts.rules.severities[.No_Unused_Vars] = .Warning
+
+	// 1. Svelte `<script>`: flags genuinely unused top-level import/var/const/function,
+	//    while respecting template expressions, components, directives, `$store`, `export let`, and `$$Props`.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		svelte_src := `<script lang="ts">
+  import { unusedImport } from "svelte";
+  import Card from "./Card.svelte";
+  import * as Icons from "./icons";
+  import { fade } from "svelte/transition";
+  import { countStore } from "./stores";
+
+  interface $$Props { id?: string; }
+  export let legacyProp = "old";
+  let unusedVar = 42;
+  const unusedConst = 99;
+  let boundVal = "";
+  let active = true;
+  function tooltip(_node: HTMLElement) {}
+  function unusedHelper(unusedParam: number): number {
+    const innerUnused = 7;
+    return 1;
+  }
+</script>
+<Card>
+  <Icons.Check />
+  <div use:tooltip transition:fade class:active>{legacyProp} {$countStore}</div>
+  <input bind:value={boundVal} />
+</Card>
+`
+		se := lint_file_source(svelte_src, "Bug4.svelte", .Svelte, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		// Exact 6 unused bindings: unusedImport, unusedVar, unusedConst, unusedHelper, unusedParam, innerUnused.
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 6)
+	}
+
+	// 2. Astro frontmatter: flags unused top-level imports/consts/functions (even if a client `<script>`
+	//    body happens to mention the same identifier!), while respecting template markup, components,
+	//    `define:vars`, `interface Props`, and `export const prerender`.
+	{
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		astro_src := `---
+import { unusedNav } from "../lib/navigation";
+import Card from "../components/Card.astro";
+
+interface Props {
+  title: string;
+}
+export const prerender = true;
+
+const unusedTopConst = 123;
+const onlyInClientScript = "not-shared-with-client";
+const sharedViaDefineVars = 7;
+function helper(): number {
+  const unusedInsideFn = 42;
+  return 1;
+}
+const usedConst = helper();
+const { title } = Astro.props;
+---
+
+<Card {title}><p>{usedConst}</p></Card>
+<script define:vars={{ sharedViaDefineVars }}>
+  console.log(sharedViaDefineVars);
+</script>
+<script>
+  const onlyInClientScript = "client-local";
+  console.log(onlyInClientScript);
+</script>
+`
+		se := lint_file_source(astro_src, "Bug4.astro", .Astro, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		// Exact 4 unused bindings: unusedNav, unusedTopConst, onlyInClientScript, unusedInsideFn.
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 4)
+	}
 }

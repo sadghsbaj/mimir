@@ -60,6 +60,25 @@ _check_unused_vars :: proc(l: ^_Linter) {
 			if _slice_contains_str(l.opts.template_used_names, name) {
 				continue
 			}
+			// Astro frontmatter: `interface Props` / `type Props` is implicitly consumed by the Astro compiler.
+			if l.opts.is_astro_frontmatter && name == "Props" {
+				continue
+			}
+			// Svelte components: magic type interfaces (`$$Props`, `$$Events`, `$$Slots`, `$$Generic`)
+			// and `$store` auto-subscriptions inside `<script>` (`$myStore` references `myStore`).
+			if l.opts.is_svelte_component {
+				if name == "$$Props" || name == "$$Events" || name == "$$Slots" || name == "$$Generic" {
+					continue
+				}
+				if len(name) < 127 && name[0] != '$' {
+					sub_buf: [128]u8 = ---
+					sub_buf[0] = '$'
+					copy(sub_buf[1:], name)
+					if len(semantic.scoping_root_unresolved_str(sc, string(sub_buf[:len(name) + 1]))) > 0 {
+						continue
+					}
+				}
+			}
 		}
 
 		// Check resolved references: any Read, Type, Value_As_Type, or Namespace reference marks it used.
@@ -490,8 +509,8 @@ _leave_label_check_unused :: proc(l: ^_Linter, pushed: bool) {
 	if !(.No_Unused_Labels in l.enabled) || frame.label_used {
 		return
 	}
-	// FP GUARD: Svelte 4 `$:` reactive label in embedded scripts.
-	if l.opts.is_embedded && frame.label_name == "$" {
+	// FP GUARD: Svelte 4 `$:` reactive label in embedded/component scripts.
+	if (l.opts.is_embedded || l.opts.is_svelte_component) && frame.label_name == "$" {
 		return
 	}
 	_emit_diag(
@@ -748,8 +767,8 @@ _check_prefer_const :: proc(
 	if decl.declare || l.ambient_depth > 0 || l.is_dts {
 		return
 	}
-	// FP GUARD: Svelte 4 `export let prop` in embedded component scripts MUST stay `let`.
-	if is_exported && l.opts.is_embedded {
+	// FP GUARD: Svelte 4 `export let prop` in embedded/component scripts MUST stay `let`.
+	if is_exported && (l.opts.is_embedded || l.opts.is_svelte_component) {
 		return
 	}
 	if len(decl.declarations) == 0 {

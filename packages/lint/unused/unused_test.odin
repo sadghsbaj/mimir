@@ -1810,3 +1810,115 @@ export default { plugins: [svelte()] };
 		testing.expect(t, _has_diag(&res2, lint_core.DIAG_X_LINT_UNUSED_DEPENDENCIES, "@sveltejs/vite-plugin-svelte"))
 	}
 }
+
+@(test)
+test_bug3_bug5_bug8_bug10a_monorepo_runtime_siblings_jsx_runtime_and_fuzz :: proc(t: ^testing.T) {
+	// 1. Bug 3 + Bug 5: Monorepo child packages importing `@mono/core` via root `tsconfig.json` `paths`
+	//    and `package.json` `"workspaces"` (without duplicating `@mono/core` in child `dependencies`),
+	//    plus sibling `.d.mts`/`.d.cts` alongside `.mjs`/`.cjs` runtime files!
+	{
+		dir := _make_temp_project(t, "bug3-bug5-mono")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "package.json", `{
+			"name": "mono-root",
+			"private": true,
+			"workspaces": ["packages/*"]
+		}`)
+		_write_project_file(t, dir, "tsconfig.json", `{
+			"compilerOptions": {
+				"paths": { "@mono/*": ["./packages/*/src/index.ts"] }
+			}
+		}`)
+		_write_project_file(t, dir, "packages/core/package.json", `{
+			"name": "@mono/core",
+			"main": "./src/index.ts"
+		}`)
+		_write_project_file(t, dir, "packages/core/src/env.mjs", `export function readEnv() { return "ok"; }`)
+		_write_project_file(t, dir, "packages/core/src/env.d.mts", `export declare function readEnv(): string;`)
+		_write_project_file(t, dir, "packages/core/src/hash.cjs", `module.exports = { hash: (s) => s };`)
+		_write_project_file(t, dir, "packages/core/src/hash.d.cts", `export declare function hash(s: string): string;`)
+		_write_project_file(t, dir, "packages/core/src/index.ts", `
+			import { readEnv } from "./env.mjs";
+			import { hash } from "./hash.cjs";
+			export function getVal() { return hash(readEnv()); }
+		`)
+		_write_project_file(t, dir, "packages/api/package.json", `{
+			"name": "@mono/api",
+			"main": "./src/index.ts"
+		}`)
+		_write_project_file(t, dir, "packages/api/src/index.ts", `
+			import { getVal } from "@mono/core";
+			import { missing } from "truly-unlisted-pkg";
+			export function run() { return getVal() + String(missing); }
+		`)
+
+		res := analyze_unused(Unused_Options{root_dir = dir})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_UNLISTED_DEPENDENCIES, "@mono/core"), "workspace/paths package must NOT trigger X17005")
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_UNLISTED_DEPENDENCIES, "truly-unlisted-pkg"), "truly unlisted external package MUST still trigger X17005")
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "packages/core/src/env.mjs"), "env.mjs with sibling env.d.mts must NOT trigger X17001")
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "packages/core/src/hash.cjs"), "hash.cjs with sibling hash.d.cts must NOT trigger X17001")
+	}
+
+	// 2. Bug 8: Custom `jsxImportSource` runtime (`jsx`, `jsxs`, `jsxDEV`, `Fragment`) must NOT trigger X17002,
+	//    while genuinely unused exports in the same file MUST still be flagged.
+	{
+		dir := _make_temp_project(t, "bug8-jsx-runtime")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "package.json", `{"name":"jsx-app","main":"./src/main.tsx"}`)
+		_write_project_file(t, dir, "tsconfig.json", `{
+			"compilerOptions": {
+				"jsx": "react-jsx",
+				"jsxImportSource": "@jsx",
+				"paths": { "@jsx/*": ["./src/*"] }
+			}
+		}`)
+		_write_project_file(t, dir, "src/jsx-runtime.ts", `
+			export function Fragment() { return null; }
+			export function jsx() { return null; }
+			export const jsxs = jsx;
+			export const jsxDEV = jsx;
+			export function deadRuntimeHelper() { return 0; }
+		`)
+		_write_project_file(t, dir, "src/main.tsx", `export function App() { return <div />; }`)
+
+		res := analyze_unused(Unused_Options{root_dir = dir})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/jsx-runtime.ts"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "jsx"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "jsxs"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "jsxDEV"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "Fragment"))
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_EXPORTS, "deadRuntimeHelper"))
+	}
+
+	// 3. Bug 10a: `unused/files` auto-includes default `*.prop.*` / `*.fuzz.*` AND `[test.fuzz].patterns` from `mimir.toml`.
+	{
+		dir := _make_temp_project(t, "bug10a-fuzz-entries")
+		defer _cleanup_temp_project(dir)
+
+		_write_project_file(t, dir, "mimir.toml", `[test.fuzz]
+patterns = ["fuzz/**/*.ts", "**/*.prop.*", "**/*.fuzz.*"]
+`)
+		_write_project_file(t, dir, "src/index.ts", `export const main = 1;`)
+		_write_project_file(t, dir, "tests/core.prop.ts", `export function propRoundtrip(x: number) { return x; }`)
+		_write_project_file(t, dir, "src/parser.fuzz.ts", `export function fuzzParse(s: string) { return s.length; }`)
+		_write_project_file(t, dir, "fuzz/custom_target.ts", `export function fuzzCustom(s: string) { return s; }`)
+		_write_project_file(t, dir, "src/dead.ts", `export const unused = 42;`)
+
+		res := analyze_unused(Unused_Options{root_dir = dir})
+		defer unused_result_destroy(&res)
+
+		testing.expect(t, !res.oom_hit)
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "tests/core.prop.ts"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/parser.fuzz.ts"))
+		testing.expect(t, !_has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "fuzz/custom_target.ts"))
+		testing.expect(t, _has_diag(&res, lint_core.DIAG_X_LINT_UNUSED_FILES, "src/dead.ts"))
+	}
+}

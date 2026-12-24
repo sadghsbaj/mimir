@@ -152,6 +152,8 @@ Workspace_Pkg :: struct {
 	tsconfig_types:           []string,
 	tsconfig_extends:         []string,
 	tsconfig_jsx_import_src:  string,
+	mimir_test_patterns:      []string,
+	mimir_fuzz_patterns:      []string,
 	is_root:                  bool,
 	has_pkg_json:             bool,
 	has_tsconfig:             bool,
@@ -163,6 +165,7 @@ Workspace_Pkg :: struct {
 	has_sveltekit_files:      bool,
 	has_astro_files:          bool,
 	has_ts_files:             bool,
+	has_jsx_files:            bool,
 }
 
 @(private = "package")

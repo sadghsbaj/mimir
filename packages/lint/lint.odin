@@ -680,6 +680,10 @@ _lint_file_source_with_arena :: proc(
 			// Lint frontmatter TS program (already in host coordinates from parse_section -> base_offset = 0).
 			if parse_res.doc.frontmatter != nil && parse_res.doc.frontmatter.program != nil {
 				fm := parse_res.doc.frontmatter
+				fm_used_names: []string
+				if lint_core.rule_enabled(&rules_local, .No_Unused_Vars) {
+					fm_used_names = _collect_astro_template_used_names(parse_res.doc, work_arena)
+				}
 				lint_js.lint_program(
 					fm.program,
 					nil,
@@ -689,8 +693,9 @@ _lint_file_source_with_arena :: proc(
 						rules                = &rules_local,
 						complexity           = js_complexity,
 						extra_globals        = ASTRO_FRONTMATTER_GLOBALS[:],
+						template_used_names  = fm_used_names,
 						base_offset          = 0,
-						is_embedded          = true,
+						is_embedded          = false,
 						is_astro_frontmatter = true,
 						is_ts                = true,
 					},
@@ -2397,6 +2402,10 @@ _lint_svelte_scripts :: proc(
 	if len(doc.children) > 0 && lint_core.rule_enabled(rules, .Prefer_Const) {
 		mutated_names = _collect_svelte_template_mutated_names(doc, work_arena)
 	}
+	used_names: []string
+	if len(doc.children) > 0 && lint_core.rule_enabled(rules, .No_Unused_Vars) {
+		used_names = _collect_svelte_template_used_names(doc, work_arena)
+	}
 
 	if has_mod && has_inst && lint_js.needs_semantic(rules, true) {
 		mod_prog := mod_blk.parse.program
@@ -2446,6 +2455,7 @@ _lint_svelte_scripts :: proc(
 				alloc,
 				sem                    = &sem_res.semantic,
 				extra_globals          = inst_globals,
+				template_used_names    = used_names,
 				template_mutated_names = mutated_names,
 				scope_start            = hook_state.inst_scope,
 				scope_end              = total_scopes,
@@ -2461,21 +2471,22 @@ _lint_svelte_scripts :: proc(
 				alloc,
 				sem                    = &sem_res.semantic,
 				extra_globals          = SVELTE_EXTRA_GLOBALS[:],
+				template_used_names    = used_names,
 				template_mutated_names = mutated_names,
 				scope_start            = syntax.SCOPE_ID_ROOT,
 				scope_end              = hook_state.inst_scope,
 			)
 		} else {
-			_lint_svelte_script_block(inst_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_mutated_names = mutated_names)
-			_lint_svelte_script_block(mod_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_mutated_names = mutated_names)
+			_lint_svelte_script_block(inst_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_used_names = used_names, template_mutated_names = mutated_names)
+			_lint_svelte_script_block(mod_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_used_names = used_names, template_mutated_names = mutated_names)
 		}
 	} else {
-		_lint_svelte_script_block(inst_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_mutated_names = mutated_names)
-		_lint_svelte_script_block(mod_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_mutated_names = mutated_names)
+		_lint_svelte_script_block(inst_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_used_names = used_names, template_mutated_names = mutated_names)
+		_lint_svelte_script_block(mod_blk, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_used_names = used_names, template_mutated_names = mutated_names)
 	}
 
 	for extra in doc.extra_scripts {
-		_lint_svelte_script_block(extra, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_mutated_names = mutated_names)
+		_lint_svelte_script_block(extra, host_src, sf, rules, js_complexity, bag, work_arena, alloc, template_used_names = used_names, template_mutated_names = mutated_names)
 	}
 }
 
@@ -2846,6 +2857,499 @@ _svelte_instance_extra_globals :: proc(
 }
 
 @(private = "file")
+_Template_Used_Ctx :: struct {
+	names:      [dynamic]string,
+	seen:       map[string]struct{},
+	work_alloc: mem.Allocator,
+	is_svelte:  bool,
+}
+
+@(private = "file")
+_record_used_name :: proc(ctx: ^_Template_Used_Ctx, name: string) {
+	if len(name) == 0 {
+		return
+	}
+	if name not_in ctx.seen {
+		ctx.seen[name] = {}
+		_, _ = append(&ctx.names, name)
+	}
+	// Svelte `$store` auto-subscription: `$count` references `count`.
+	if ctx.is_svelte && len(name) > 1 && name[0] == '$' && name[1] != '$' {
+		sub := name[1:]
+		if sub not_in ctx.seen {
+			ctx.seen[sub] = {}
+			_, _ = append(&ctx.names, sub)
+		}
+	}
+}
+
+@(private = "file")
+_record_root_ident :: proc(ctx: ^_Template_Used_Ctx, dotted: string) {
+	if len(dotted) == 0 {
+		return
+	}
+	dot := strings.index_byte(dotted, '.')
+	root := dotted[:dot] if dot > 0 else dotted
+	_record_used_name(ctx, root)
+}
+
+@(private = "file")
+_collect_js_node_used_names :: proc(ctx: ^_Template_Used_Ctx, expr: ast.Expr) {
+	if expr == nil {
+		return
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, ctx.work_alloc, ctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := ast.Visitor{
+		enter_node = _collect_js_used_enter,
+	}
+	ast.walk_expr(expr, &v, &wctx)
+}
+
+@(private = "file")
+_collect_js_type_used_names :: proc(ctx: ^_Template_Used_Ctx, tn: ast.Ts_Type) {
+	if tn == nil {
+		return
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, ctx.work_alloc, ctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := ast.Visitor{
+		enter_node = _collect_js_used_enter,
+	}
+	ast.walk_ts_type(tn, &v, &wctx)
+}
+
+@(private = "file")
+_collect_js_stmt_used_names :: proc(ctx: ^_Template_Used_Ctx, stmt: ast.Stmt) {
+	if stmt == nil {
+		return
+	}
+	wctx: ast.Walk_Ctx
+	ast.walk_ctx_init(&wctx, ctx.work_alloc, ctx)
+	defer ast.walk_ctx_destroy(&wctx)
+
+	v := ast.Visitor{
+		enter_node = _collect_js_used_enter,
+	}
+	ast.walk_stmt(stmt, &v, &wctx)
+}
+
+@(private = "file")
+_collect_js_used_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control {
+	c := (^_Template_Used_Ctx)(wctx.user_data)
+	#partial switch n in node {
+	case ^ast.Ident_Ref:
+		if n != nil {
+			_record_used_name(c, n.name)
+		}
+	case ^ast.Ts_Type_Reference:
+		if n != nil {
+			if n.qualified != nil {
+				_collect_ts_type_name_root(c, n.qualified)
+			} else if len(n.ident.name) > 0 {
+				_record_used_name(c, n.ident.name)
+			}
+		}
+	case ^ast.Ts_Type_Query:
+		if n != nil {
+			#partial switch en in n.expr_name {
+			case ^ast.Ident_Ref:
+				if en != nil {
+					_record_used_name(c, en.name)
+				}
+			case ^ast.Ts_Qualified_Name:
+				if en != nil {
+					_collect_ts_type_name_root(c, en)
+				}
+			}
+		}
+	case ^ast.Host_Expr:
+		if !c.is_svelte && n != nil {
+			if child, ok := astro.host_expr_to_node(n); ok {
+				_walk_astro_used_single_node(c, child, 0)
+			}
+		}
+	}
+	return .Continue
+}
+
+@(private = "file")
+_collect_ts_type_name_root :: proc(ctx: ^_Template_Used_Ctx, tn: ast.Ts_Type_Name, depth: int = 0) {
+	if tn == nil || depth >= 16 {
+		return
+	}
+	switch t in tn {
+	case ^ast.Ident_Ref:
+		if t != nil {
+			_record_used_name(ctx, t.name)
+		}
+	case ^ast.Ts_Qualified_Name:
+		if t != nil {
+			_collect_ts_type_name_root(ctx, t.left, depth + 1)
+		}
+	case ^ast.This_Expr:
+	}
+}
+
+@(private = "file")
+_collect_svelte_attrs_used_names :: proc(ctx: ^_Template_Used_Ctx, attrs: []svelte.Attr_Item) {
+	for item in attrs {
+		switch it in item {
+		case ^svelte.Attribute:
+			if it == nil {
+				continue
+			}
+			if it.is_shorthand {
+				_record_used_name(ctx, it.name)
+			}
+			for part in it.parts {
+				if et, ok := part.(^svelte.Expression_Tag); ok && et != nil && et.expr != nil {
+					_collect_js_node_used_names(ctx, et.expr)
+				}
+			}
+		case ^svelte.Directive:
+			if it == nil {
+				continue
+			}
+			#partial switch it.kind {
+			case .Use, .Transition, .In, .Out, .Animate:
+				// Directive name itself references a JS action/transition/animation function (or member root).
+				_record_root_ident(ctx, it.name)
+			case .Bind, .Class, .Style:
+				if it.is_shorthand || !it.has_value {
+					_record_used_name(ctx, it.name)
+				}
+			}
+			if it.expr != nil {
+				_collect_js_node_used_names(ctx, it.expr)
+			}
+			for part in it.parts {
+				if et, ok := part.(^svelte.Expression_Tag); ok && et != nil && et.expr != nil {
+					_collect_js_node_used_names(ctx, et.expr)
+				}
+			}
+		case ^svelte.Spread_Attr:
+			if it != nil && it.expr != nil {
+				_collect_js_node_used_names(ctx, it.expr)
+			}
+		case ^svelte.Attach_Tag:
+			// Walked once via `svelte.walk_node` -> `case ^svelte.Attach_Tag:`.
+		}
+	}
+}
+
+@(private = "file")
+_collect_svelte_binding_pattern_exprs :: proc(ctx: ^_Template_Used_Ctx, pat: ast.Binding_Pattern) {
+	if pat == nil {
+		return
+	}
+	switch p in pat {
+	case ^ast.Binding_Ident, ^ast.Invalid_Binding:
+	case ^ast.Object_Pattern:
+		if p != nil {
+			for &prop in p.properties {
+				if prop.computed {
+					if k_expr, ok := ast.property_key_as_expr(ast.binding_property_key(&prop)); ok {
+						_collect_js_node_used_names(ctx, k_expr)
+					}
+				}
+				_collect_svelte_binding_pattern_exprs(ctx, prop.value)
+			}
+			if p.rest != nil {
+				_collect_svelte_binding_pattern_exprs(ctx, p.rest.argument)
+			}
+		}
+	case ^ast.Array_Pattern:
+		if p != nil {
+			for elem in p.elements {
+				if bp, ok := elem.(ast.Binding_Pattern); ok {
+					_collect_svelte_binding_pattern_exprs(ctx, bp)
+				}
+			}
+			if p.rest != nil {
+				_collect_svelte_binding_pattern_exprs(ctx, p.rest.argument)
+			}
+		}
+	case ^ast.Assignment_Pattern:
+		if p != nil {
+			_collect_svelte_binding_pattern_exprs(ctx, p.left)
+			if p.right != nil {
+				_collect_js_node_used_names(ctx, p.right)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_collect_svelte_template_used_names :: proc(
+	doc: ^svelte.Document,
+	work_arena: ^arena.Arena,
+) -> []string {
+	if doc == nil || len(doc.children) == 0 {
+		return nil
+	}
+	work_alloc := arena.allocator(work_arena)
+	uctx := _Template_Used_Ctx{
+		names      = make([dynamic]string, 0, 16, work_alloc),
+		seen       = make(map[string]struct{}, 32, work_alloc),
+		work_alloc = work_alloc,
+		is_svelte  = true,
+	}
+
+	v := svelte.Visitor{
+		user_data = &uctx,
+		enter = proc(v: ^svelte.Visitor, node: svelte.Node, depth: u32) -> svelte.Walk_Action {
+			_ = depth
+			c := (^_Template_Used_Ctx)(v.user_data)
+			#partial switch n in node {
+			case ^svelte.Element:
+				if n != nil {
+					_collect_svelte_attrs_used_names(c, n.attrs)
+				}
+			case ^svelte.Component:
+				if n != nil {
+					if len(n.name_parts) > 0 {
+						_record_used_name(c, n.name_parts[0])
+					} else {
+						_record_root_ident(c, n.name)
+					}
+					_collect_svelte_attrs_used_names(c, n.attrs)
+				}
+			case ^svelte.Svelte_Element:
+				if n != nil {
+					_collect_svelte_attrs_used_names(c, n.attrs)
+					if n.tag_expr != nil {
+						_collect_js_node_used_names(c, n.tag_expr)
+					}
+				}
+			case ^svelte.Slot_Element:
+				if n != nil {
+					_collect_svelte_attrs_used_names(c, n.attrs)
+				}
+			case ^svelte.Expression_Tag:
+				if n != nil && n.expr != nil {
+					_collect_js_node_used_names(c, n.expr)
+				}
+			case ^svelte.Html_Tag:
+				if n != nil && n.expr != nil {
+					_collect_js_node_used_names(c, n.expr)
+				}
+			case ^svelte.Render_Tag:
+				if n != nil && n.expr != nil {
+					_collect_js_node_used_names(c, n.expr)
+				}
+			case ^svelte.Attach_Tag:
+				if n != nil && n.expr != nil {
+					_collect_js_node_used_names(c, n.expr)
+				}
+			case ^svelte.Debug_Tag:
+				if n != nil {
+					for id in n.identifiers {
+						_record_used_name(c, id.name)
+					}
+				}
+			case ^svelte.If_Block:
+				if n != nil && n.test != nil {
+					_collect_js_node_used_names(c, n.test)
+				}
+			case ^svelte.Each_Block:
+				if n != nil {
+					if n.expr != nil {
+						_collect_js_node_used_names(c, n.expr)
+					}
+					if n.binding != nil {
+						_collect_svelte_binding_pattern_exprs(c, n.binding)
+					}
+					if n.binding_type != nil {
+						_collect_js_type_used_names(c, n.binding_type)
+					}
+					if n.key_expr != nil {
+						_collect_js_node_used_names(c, n.key_expr)
+					}
+				}
+			case ^svelte.Await_Block:
+				if n != nil {
+					if n.expr != nil {
+						_collect_js_node_used_names(c, n.expr)
+					}
+					if n.value_pattern != nil {
+						_collect_svelte_binding_pattern_exprs(c, n.value_pattern)
+					}
+					if n.value_type != nil {
+						_collect_js_type_used_names(c, n.value_type)
+					}
+					if n.error_pattern != nil {
+						_collect_svelte_binding_pattern_exprs(c, n.error_pattern)
+					}
+					if n.error_type != nil {
+						_collect_js_type_used_names(c, n.error_type)
+					}
+				}
+			case ^svelte.Key_Block:
+				if n != nil && n.expr != nil {
+					_collect_js_node_used_names(c, n.expr)
+				}
+			case ^svelte.Snippet_Block:
+				if n != nil && n.params != nil {
+					for &item in n.params.items {
+						_collect_svelte_binding_pattern_exprs(c, item.pattern)
+						if item.type_annotation != nil {
+							_collect_js_type_used_names(c, item.type_annotation)
+						}
+						if item.initializer != nil {
+							_collect_js_node_used_names(c, item.initializer)
+						}
+					}
+					if n.params.rest != nil && n.params.rest.type_annotation != nil {
+						_collect_js_type_used_names(c, n.params.rest.type_annotation)
+					}
+				}
+			case ^svelte.Const_Tag:
+				if n != nil && n.decl != nil {
+					_collect_js_stmt_used_names(c, n.decl)
+				}
+			case ^svelte.Let_Tag:
+				if n != nil && n.decl != nil {
+					_collect_js_stmt_used_names(c, n.decl)
+				}
+			}
+			return .Continue
+		},
+	}
+
+	for child in doc.children {
+		_ = svelte.walk_node(child, &v, 0)
+	}
+	return uctx.names[:]
+}
+
+@(private = "file")
+_collect_astro_attrs_used_names :: proc(ctx: ^_Template_Used_Ctx, attrs: []astro.Attr_Item) {
+	for item in attrs {
+		switch it in item {
+		case ^astro.Attribute:
+			if it != nil && it.expr != nil {
+				_collect_js_node_used_names(ctx, it.expr)
+			}
+		case ^astro.Directive:
+			if it != nil && it.expr != nil {
+				_collect_js_node_used_names(ctx, it.expr)
+			}
+		case ^astro.Spread_Attribute:
+			if it != nil && it.expr != nil {
+				_collect_js_node_used_names(ctx, it.expr)
+			}
+		case ^astro.Shorthand_Attribute:
+			if it != nil {
+				_record_used_name(ctx, it.name)
+				if it.expr != nil {
+					_collect_js_node_used_names(ctx, it.expr)
+				}
+			}
+		case ^astro.Tag_Comment:
+		}
+	}
+}
+
+@(private = "file")
+_walk_astro_used_nodes :: proc(ctx: ^_Template_Used_Ctx, nodes: []astro.Node, depth: int) {
+	if depth > 512 {
+		return
+	}
+	for node in nodes {
+		_walk_astro_used_single_node(ctx, node, depth)
+	}
+}
+
+@(private = "file")
+_walk_astro_used_single_node :: proc(ctx: ^_Template_Used_Ctx, node: astro.Node, depth: int) {
+	if depth > 512 {
+		return
+	}
+	#partial switch n in node {
+	case ^astro.Element:
+		if n != nil {
+			_collect_astro_attrs_used_names(ctx, n.attrs)
+			if len(n.children) > 0 {
+				_walk_astro_used_nodes(ctx, n.children, depth + 1)
+			}
+		}
+	case ^astro.Component:
+		if n != nil {
+			_record_root_ident(ctx, n.name)
+			_collect_astro_attrs_used_names(ctx, n.attrs)
+			if len(n.children) > 0 {
+				_walk_astro_used_nodes(ctx, n.children, depth + 1)
+			}
+		}
+	case ^astro.Fragment:
+		if n != nil && len(n.children) > 0 {
+			_walk_astro_used_nodes(ctx, n.children, depth + 1)
+		}
+	case ^astro.Slot:
+		if n != nil {
+			_collect_astro_attrs_used_names(ctx, n.attrs)
+			if len(n.children) > 0 {
+				_walk_astro_used_nodes(ctx, n.children, depth + 1)
+			}
+		}
+	case ^astro.Script_Block:
+		// Collect ONLY attributes (e.g. `define:vars={{ ... }}`, `set:html={...}`), NEVER client script body!
+		if n != nil {
+			_collect_astro_attrs_used_names(ctx, n.attrs)
+		}
+	case ^astro.Style_Block:
+		// Collect ONLY attributes (e.g. `define:vars={{ ... }}`), NEVER CSS body.
+		if n != nil {
+			_collect_astro_attrs_used_names(ctx, n.attrs)
+		}
+	case ^astro.Expression:
+		if n != nil {
+			if len(n.implicit_children) > 0 {
+				_walk_astro_used_nodes(ctx, n.implicit_children, depth + 1)
+			}
+			if n.expr != nil {
+				_collect_js_node_used_names(ctx, n.expr)
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_collect_astro_template_used_names :: proc(
+	doc: ^astro.Document,
+	work_arena: ^arena.Arena,
+) -> []string {
+	if doc == nil {
+		return nil
+	}
+	work_alloc := arena.allocator(work_arena)
+	uctx := _Template_Used_Ctx{
+		names      = make([dynamic]string, 0, 16, work_alloc),
+		seen       = make(map[string]struct{}, 32, work_alloc),
+		work_alloc = work_alloc,
+		is_svelte  = false,
+	}
+	_walk_astro_used_nodes(&uctx, doc.children, 0)
+	// Also walk `doc.scripts` / `doc.styles` attributes (e.g. `define:vars`) in case any are hoisted outside children.
+	for sc in doc.scripts {
+		if sc != nil {
+			_collect_astro_attrs_used_names(&uctx, sc.attrs)
+		}
+	}
+	for st in doc.styles {
+		if st != nil {
+			_collect_astro_attrs_used_names(&uctx, st.attrs)
+		}
+	}
+	return uctx.names[:]
+}
+
+@(private = "file")
 _lint_svelte_script_block :: proc(
 	blk: ^svelte.Script_Block,
 	host_src: string,
@@ -2857,6 +3361,7 @@ _lint_svelte_script_block :: proc(
 	alloc: mem.Allocator,
 	sem: ^semantic.Semantic = nil,
 	extra_globals: []string = nil,
+	template_used_names: []string = nil,
 	template_mutated_names: []string = nil,
 	scope_start: syntax.Scope_Id = syntax.SCOPE_ID_ROOT,
 	scope_end: syntax.Scope_Id = syntax.Scope_Id(0),
@@ -2875,11 +3380,12 @@ _lint_svelte_script_block :: proc(
 			rules                  = rules,
 			complexity             = js_complexity,
 			extra_globals          = eff_globals,
+			template_used_names    = template_used_names,
 			template_mutated_names = template_mutated_names,
 			base_offset            = 0,
 			scope_start            = scope_start,
 			scope_end              = scope_end,
-			is_embedded            = true,
+			is_embedded            = false,
 			is_svelte_component    = true,
 			is_ts                  = blk.is_ts,
 		},

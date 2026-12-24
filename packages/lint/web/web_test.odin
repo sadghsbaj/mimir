@@ -1257,3 +1257,57 @@ var redeclVar = "safe" as unknown as () => void;
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 1)
 	}
 }
+
+@(test)
+test_bug10b_astro_non_serializable_promises_errors_and_custom_classes :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+
+	src := `---
+import CounterIsland from "./CounterIsland.svelte";
+
+class CustomBox {
+  value = 1;
+}
+
+const p = Promise.resolve(1);
+const err = new Error("boom");
+const box = new CustomBox();
+
+const okMap = new Map();
+const okSet = new Set([1]);
+const okDate = new Date();
+const okReg = /abc/;
+const okUrl = new URL("https://example.com");
+const okBytes = new Uint8Array(4);
+---
+<!-- Flagged (6): new Promise, Promise.resolve, new Error, frontmatter err, new CustomBox, frontmatter box -->
+<CounterIsland client:load a={new Promise(() => {})} />
+<CounterIsland client:load a={p} />
+<CounterIsland client:load a={new Error("x")} />
+<CounterIsland client:load a={err} />
+<CounterIsland client:load a={new CustomBox()} />
+<CounterIsland client:load a={box} />
+
+<!-- Allowed: Astro natively serializable built-in instances -->
+<CounterIsland
+  client:load
+  m={okMap}
+  s={okSet}
+  d={okDate}
+  r={okReg}
+  u={okUrl}
+  b={okBytes}
+  im={new Map()}
+  is={new Set()}
+  id={new Date()}
+  ir={new RegExp("x")}
+  iu={new URL("https://example.com")}
+  ib={new Int32Array(2)}
+/>
+`
+	lint_astro_source(src, nil, {}, &bag, nil, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_ASTRO_NO_NON_SERIALIZABLE_CLIENT_PROP), 6)
+}

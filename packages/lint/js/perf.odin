@@ -216,6 +216,11 @@ _check_no_delete :: proc(l: ^_Linter, u: ^ast.Unary_Expr, is_stmt_expr: bool) {
 	if !(.Perf_No_Delete in l.enabled) || u == nil || u.op != .Delete {
 		return
 	}
+	// FP GUARD: `delete el.dataset.foo` / `delete el.dataset[k]` is the standard DOM API for
+	// removing `data-*` attributes on `DOMStringMap` (setting `= undefined` writes literal `"undefined"`).
+	if _is_dataset_member_expr(u.argument) {
+		return
+	}
 	has_fix := false
 	repl := ""
 	if is_stmt_expr && _is_safe_delete_assign_target(u.argument) && !_delete_span_has_comment(l, u.span) {
@@ -238,6 +243,72 @@ _check_no_delete :: proc(l: ^_Linter, u: ^ast.Unary_Expr, is_stmt_expr: bool) {
 		fix_replacement = repl,
 		fix_safety      = .Suggestion,
 	)
+}
+
+@(private = "file", require_results)
+_is_dataset_member_expr :: proc "contextless" (raw_expr: ast.Expr) -> bool {
+	u := ast.expr_without_parens(raw_expr)
+	if ch, is_ch := u.(^ast.Chain_Expr); is_ch && ch != nil {
+		#partial switch ce in ch.expression {
+		case ^ast.Static_Member_Expr:
+			u = ce
+		case ^ast.Computed_Member_Expr:
+			u = ce
+		}
+	}
+	obj: ast.Expr = nil
+	#partial switch m in u {
+	case ^ast.Static_Member_Expr:
+		if m != nil {
+			obj = m.object
+		}
+	case ^ast.Computed_Member_Expr:
+		if m != nil {
+			obj = m.object
+		}
+	case:
+		return false
+	}
+
+	cur := obj
+	for depth := 0; cur != nil && depth < 16; depth += 1 {
+		cur = ast.expr_without_parens(cur)
+		#partial switch v in cur {
+		case ^ast.Chain_Expr:
+			if v == nil {
+				return false
+			}
+			#partial switch ce in v.expression {
+			case ^ast.Static_Member_Expr:
+				cur = ce
+			case ^ast.Computed_Member_Expr:
+				cur = ce
+			case ^ast.Ts_Non_Null_Expr:
+				cur = ce.expression if ce != nil else nil
+			case:
+				return false
+			}
+		case ^ast.Ts_Non_Null_Expr:
+			cur = v.expression if v != nil else nil
+		case ^ast.Ts_As_Expr:
+			cur = v.expression if v != nil else nil
+		case ^ast.Ts_Satisfies_Expr:
+			cur = v.expression if v != nil else nil
+		case ^ast.Static_Member_Expr:
+			return v != nil && v.property.name == "dataset"
+		case ^ast.Computed_Member_Expr:
+			if v == nil {
+				return false
+			}
+			s, ok := _static_string_expr(v.expression)
+			return ok && s == "dataset"
+		case ^ast.Ident_Ref:
+			return v != nil && v.name == "dataset"
+		case:
+			return false
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)

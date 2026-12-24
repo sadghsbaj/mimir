@@ -150,8 +150,22 @@ build_and_propagate_graph :: proc(
 			}
 
 			// `tsconfig.json` `paths` alias check (must run before bare npm package check!).
+			// In monorepos, child packages without their own `paths` inherit root `tsconfig.json` `paths`.
 			if _matches_tsconfig_paths(pkg.tsconfig_paths, clean_spec) {
 				tgt, resolved_on_disk := _resolve_tsconfig_alias(scratch, res_inst, f.abs_path, pkg, clean_spec, file_index_by_abs)
+				if tgt >= 0 {
+					imp.target_file = tgt
+				} else if !resolved_on_disk {
+					_, _ = append(&out.unresolved_imports, Unresolved_Import_Hit{
+						file_idx  = fi,
+						specifier = raw_spec,
+						span      = imp.span,
+					})
+				}
+				continue
+			}
+			if pi != 0 && _matches_tsconfig_paths(pkgs[0].tsconfig_paths, clean_spec) {
+				tgt, resolved_on_disk := _resolve_tsconfig_alias(scratch, &resolvers[0], f.abs_path, &pkgs[0], clean_spec, file_index_by_abs)
 				if tgt >= 0 {
 					imp.target_file = tgt
 				} else if !resolved_on_disk {
@@ -167,6 +181,17 @@ build_and_propagate_graph :: proc(
 			// `tsconfig.json` `baseUrl` implicit relative resolution (e.g. `baseUrl: "src"` -> `import "hello/world"`).
 			if pkg.has_tsconfig_base_url && len(pkg.tsconfig_base_dir) > 0 {
 				bu_cand := resolver.join_path(scratch, pkg.tsconfig_base_dir, clean_spec)
+				if tgt, found := _probe_file_with_exts(scratch, bu_cand, file_index_by_abs); found {
+					imp.target_file = tgt
+					imp.resolved_via_baseurl = true
+					continue
+				}
+				if os.exists(bu_cand) && !os.is_directory(bu_cand) {
+					imp.resolved_via_baseurl = true
+					continue
+				}
+			} else if pi != 0 && pkgs[0].has_tsconfig_base_url && len(pkgs[0].tsconfig_base_dir) > 0 {
+				bu_cand := resolver.join_path(scratch, pkgs[0].tsconfig_base_dir, clean_spec)
 				if tgt, found := _probe_file_with_exts(scratch, bu_cand, file_index_by_abs); found {
 					imp.target_file = tgt
 					imp.resolved_via_baseurl = true
@@ -192,12 +217,14 @@ build_and_propagate_graph :: proc(
 				continue
 			}
 
-			// Cross-workspace monorepo package reference.
+			// Cross-workspace monorepo package reference (`package.json` `"workspaces"` / `pnpm-workspace.yaml`):
+			// local workspace packages are never unlisted external npm dependencies.
 			if ws_idx, is_ws := ws_by_name[bare_pkg]; is_ws {
 				target_ws := &pkgs[ws_idx]
 				if tgt, ok := _resolve_workspace_pkg_import(scratch, res_inst, f.abs_path, target_ws, clean_spec, bare_pkg, file_index_by_abs); ok {
 					imp.target_file = tgt
 				}
+				continue
 			}
 
 			// Check if declared in owning workspace or root workspace `package.json`.
@@ -216,12 +243,23 @@ build_and_propagate_graph :: proc(
 		return out
 	}
 
-	// Pass 2: Reachability BFS starting from all entry-point files.
+	// Resolve implicit custom `jsxImportSource` runtime modules (`<src>/jsx-runtime`, `<src>/jsx-dev-runtime`)
+	// when `.jsx`/`.tsx` files exist in a workspace.
+	jsx_runtime_files, _ := make([dynamic]int, 0, 2, alloc)
+	_collect_jsx_runtime_files(scratch, pkgs, resolvers, ws_by_name, files, file_index_by_abs, &jsx_runtime_files)
+
+	// Pass 2: Reachability BFS starting from all entry-point files (and implicit JSX runtime files).
 	queue, _ := make([dynamic]int, 0, len(files), alloc)
 	for &f, fi in files {
 		if f.is_entry {
 			f.is_reachable = true
 			_, _ = append(&queue, fi)
+		}
+	}
+	for tgt in jsx_runtime_files {
+		if tgt >= 0 && tgt < len(files) && !files[tgt].is_reachable {
+			files[tgt].is_reachable = true
+			_, _ = append(&queue, tgt)
 		}
 	}
 
@@ -274,7 +312,16 @@ build_and_propagate_graph :: proc(
 			if len(clean) == 0 || clean[0] == '#' || is_relative_specifier(clean) {
 				continue
 			}
-			if _matches_tsconfig_paths(pkg.tsconfig_paths, clean) {
+			if _matches_tsconfig_paths(pkg.tsconfig_paths, clean) || (pi != 0 && _matches_tsconfig_paths(pkgs[0].tsconfig_paths, clean)) {
+				// If a path alias also matches a declared workspace dep (e.g. `@mono/core`), still mark it used.
+				if bare_pkg, is_bare := extract_bare_package_name(clean); is_bare {
+					if bare_pkg in declared_per_ws[pi] {
+						out.used_pkgs_per_ws[pi][bare_pkg] = {}
+					}
+					if pi != 0 && (bare_pkg in declared_per_ws[0]) {
+						out.used_pkgs_per_ws[0][bare_pkg] = {}
+					}
+				}
 				continue
 			}
 			if bare_pkg, is_bare := extract_bare_package_name(clean); is_bare {
@@ -343,7 +390,99 @@ build_and_propagate_graph :: proc(
 		}
 	}
 
+	// Mark implicit JSX automatic runtime exports (`jsx`, `jsxs`, `jsxDEV`, `Fragment`, `JSX`) as consumed.
+	for tgt in jsx_runtime_files {
+		if tgt < 0 || tgt >= len(files) {
+			continue
+		}
+		for sym in ([?]string{"jsx", "jsxs", "jsxDEV", "Fragment", "JSX"}) {
+			_propagate_symbol_used(files, tgt, sym, false, &visited)
+		}
+	}
+
 	return out
+}
+
+// Resolve `<jsxImportSource>/jsx-runtime` and `<jsxImportSource>/jsx-dev-runtime` to local project files
+// whenever a workspace contains `.jsx`/`.tsx` files so custom JSX runtimes are reachable and their
+// compiler-consumed runtime exports (`jsx`, `jsxs`, `jsxDEV`, `Fragment`) are never falsely flagged.
+@(private = "file")
+_collect_jsx_runtime_files :: proc(
+	scratch: ^arena.Arena,
+	pkgs: []Workspace_Pkg,
+	resolvers: []resolver.Resolver,
+	ws_by_name: map[string]int,
+	files: []File_Module_Info,
+	file_index_by_abs: map[string]int,
+	out: ^[dynamic]int,
+) {
+	if len(pkgs) == 0 || len(files) == 0 {
+		return
+	}
+	any_jsx := false
+	for &pkg in pkgs {
+		if pkg.has_jsx_files {
+			any_jsx = true
+			break
+		}
+	}
+	if !any_jsx {
+		return
+	}
+
+	for &pkg, pi in pkgs {
+		if !pkg.has_jsx_files && !(pkg.is_root && any_jsx) {
+			continue
+		}
+		jsx_src := pkg.tsconfig_jsx_import_src
+		owner_pi := pi
+		if len(jsx_src) == 0 && pi != 0 {
+			jsx_src = pkgs[0].tsconfig_jsx_import_src
+			owner_pi = 0
+		}
+		if len(jsx_src) == 0 {
+			continue
+		}
+		owner_pkg := &pkgs[owner_pi]
+		owner_res := &resolvers[owner_pi]
+		dummy_from, derr := arena.alloc_concat(scratch, owner_pkg.dir, "/__jsx_entry__.tsx")
+		if derr != nil {
+			continue
+		}
+
+		for suffix in ([?]string{"/jsx-runtime", "/jsx-dev-runtime"}) {
+			spec, serr := arena.alloc_concat(scratch, jsx_src, suffix)
+			if serr != nil {
+				continue
+			}
+			tgt := -1
+			if is_relative_specifier(spec) {
+				tgt, _ = _resolve_local_specifier(scratch, owner_res, dummy_from, owner_pkg.dir, spec, file_index_by_abs)
+			} else if _matches_tsconfig_paths(owner_pkg.tsconfig_paths, spec) {
+				tgt, _ = _resolve_tsconfig_alias(scratch, owner_res, dummy_from, owner_pkg, spec, file_index_by_abs)
+			} else if owner_pi != 0 && _matches_tsconfig_paths(pkgs[0].tsconfig_paths, spec) {
+				tgt, _ = _resolve_tsconfig_alias(scratch, &resolvers[0], dummy_from, &pkgs[0], spec, file_index_by_abs)
+			} else if bare_pkg, is_bare := extract_bare_package_name(spec); is_bare {
+				if ws_idx, is_ws := ws_by_name[bare_pkg]; is_ws {
+					if w_tgt, ok := _resolve_workspace_pkg_import(scratch, owner_res, dummy_from, &pkgs[ws_idx], spec, bare_pkg, file_index_by_abs); ok {
+						tgt = w_tgt
+					}
+				}
+			}
+			if tgt >= 0 && tgt < len(files) {
+				already := false
+				for existing in out^ {
+					if existing == tgt {
+						already = true
+						break
+					}
+				}
+				if !already {
+					_, _ = append(out, tgt)
+				}
+			}
+		}
+	}
 }
 
 @(private = "file")
@@ -479,7 +618,7 @@ _resolve_local_specifier :: proc(
 	// Primary: use `mimir_check:resolver` (handles `.js`->`.ts` ESM mapping, `index.*`, etc.).
 	rm := resolver.resolve_module(res_inst, containing_file, spec, .ESM_Import)
 	if resolver.resolved_is_found(rm) && len(rm.resolved_path) > 0 {
-		if idx, ok := file_index_by_abs[rm.resolved_path]; ok {
+		if idx, ok := _resolve_index_preferring_runtime(scratch, rm.resolved_path, file_index_by_abs); ok {
 			return idx, true
 		}
 		return -1, true
@@ -522,7 +661,7 @@ _resolve_sveltekit_lib :: proc(
 	// Fallback to resolver in case `tsconfig.json` maps `$lib/*` elsewhere.
 	rm := resolver.resolve_module(res_inst, containing_file, clean, .ESM_Import)
 	if resolver.resolved_is_found(rm) {
-		if idx, ok := file_index_by_abs[rm.resolved_path]; ok {
+		if idx, ok := _resolve_index_preferring_runtime(scratch, rm.resolved_path, file_index_by_abs); ok {
 			return idx, true
 		}
 	}
@@ -540,7 +679,7 @@ _resolve_subpath_import :: proc(
 ) -> (int, bool) {
 	rm := resolver.resolve_module(res_inst, containing_file, spec, .ESM_Import)
 	if resolver.resolved_is_found(rm) {
-		if idx, ok := file_index_by_abs[rm.resolved_path]; ok {
+		if idx, ok := _resolve_index_preferring_runtime(scratch, rm.resolved_path, file_index_by_abs); ok {
 			return idx, true
 		}
 	}
@@ -597,7 +736,7 @@ _resolve_tsconfig_alias :: proc(
 ) -> (target_idx: int, exists_on_disk: bool) {
 	rm := resolver.resolve_module(res_inst, containing_file, spec, .ESM_Import)
 	if resolver.resolved_is_found(rm) && len(rm.resolved_path) > 0 {
-		if idx, ok := file_index_by_abs[rm.resolved_path]; ok {
+		if idx, ok := _resolve_index_preferring_runtime(scratch, rm.resolved_path, file_index_by_abs); ok {
 			return idx, true
 		}
 		return -1, true
@@ -709,9 +848,48 @@ _resolve_workspace_pkg_import :: proc(
 
 	rm := resolver.resolve_module(res_inst, containing_file, spec, .ESM_Import)
 	if resolver.resolved_is_found(rm) {
-		if idx, ok := file_index_by_abs[rm.resolved_path]; ok {
+		if idx, ok := _resolve_index_preferring_runtime(scratch, rm.resolved_path, file_index_by_abs); ok {
 			return idx, true
 		}
+	}
+	return -1, false
+}
+
+// When TS module resolution selects a sibling declaration file (`.d.mts`, `.d.cts`, `.d.ts`)
+// over a co-located runtime JS file (`.mjs`, `.cjs`, `.js`), prefer the runtime file in the
+// module graph so `unused/files` and `unused/exports` mark the runtime module reachable & used.
+@(private = "file", require_results)
+_resolve_index_preferring_runtime :: proc(
+	scratch: ^arena.Arena,
+	resolved_path: string,
+	file_index_by_abs: map[string]int,
+) -> (int, bool) {
+	if str_has_suffix(resolved_path, ".d.mts") {
+		stem := resolved_path[:len(resolved_path) - len(".d.mts")]
+		if rt, err := arena.alloc_concat(scratch, stem, ".mjs"); err == nil {
+			if idx, ok := file_index_by_abs[rt]; ok {
+				return idx, true
+			}
+		}
+	} else if str_has_suffix(resolved_path, ".d.cts") {
+		stem := resolved_path[:len(resolved_path) - len(".d.cts")]
+		if rt, err := arena.alloc_concat(scratch, stem, ".cjs"); err == nil {
+			if idx, ok := file_index_by_abs[rt]; ok {
+				return idx, true
+			}
+		}
+	} else if str_has_suffix(resolved_path, ".d.ts") {
+		stem := resolved_path[:len(resolved_path) - len(".d.ts")]
+		for ext in ([?]string{".js", ".mjs", ".cjs"}) {
+			if rt, err := arena.alloc_concat(scratch, stem, ext); err == nil {
+				if idx, ok := file_index_by_abs[rt]; ok {
+					return idx, true
+				}
+			}
+		}
+	}
+	if idx, ok := file_index_by_abs[resolved_path]; ok {
+		return idx, true
 	}
 	return -1, false
 }

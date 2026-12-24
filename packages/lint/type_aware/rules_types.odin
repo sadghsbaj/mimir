@@ -5,6 +5,7 @@ import "core:strings"
 import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
+import binder "mimir_check:binder"
 import checker "mimir_check:checker"
 import ct "mimir_check:types"
 
@@ -596,6 +597,359 @@ _check_unnecessary_optional_chain :: proc(ctx: ^_Lint_Ctx, base: ast.Expr, chain
 	}
 }
 
+@(private = "file")
+_Nullish_Lit_Kind :: enum u8 {
+	None,
+	Null,
+	Undefined,
+}
+
+@(private = "file", require_results)
+_classify_nullish_literal :: proc "contextless" (raw_expr: ast.Expr) -> _Nullish_Lit_Kind {
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return .None
+	}
+	#partial switch e in inner {
+	case ^ast.Null_Literal:
+		if e != nil {
+			return .Null
+		}
+	case ^ast.Ident_Ref:
+		if e != nil && e.name == "undefined" {
+			return .Undefined
+		}
+	}
+	return .None
+}
+
+@(private = "file", require_results)
+_type_can_be_null :: proc "contextless" (ta: ^ct.Type_Store, tid: ct.Type_Id, depth: int = 0) -> bool {
+	if ta == nil || depth >= 12 {
+		return true
+	}
+	h := ct.store_header(ta, tid)
+	if h == nil {
+		return true
+	}
+	if .Null in h.flags {
+		return true
+	}
+	if h.kind == .Union {
+		u := ct.store_union(ta, tid)
+		if u == nil {
+			return true
+		}
+		for m in u.types {
+			if _type_can_be_null(ta, m, depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_can_be_undefined :: proc "contextless" (ta: ^ct.Type_Store, tid: ct.Type_Id, depth: int = 0) -> bool {
+	if ta == nil || depth >= 12 {
+		return true
+	}
+	h := ct.store_header(ta, tid)
+	if h == nil {
+		return true
+	}
+	if (h.flags & ct.Type_Flags{.Undefined, .Void}) != {} {
+		return true
+	}
+	if h.kind == .Union {
+		u := ct.store_union(ta, tid)
+		if u == nil {
+			return true
+		}
+		for m in u.types {
+			if _type_can_be_undefined(ta, m, depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_is_only_null :: proc "contextless" (ta: ^ct.Type_Store, tid: ct.Type_Id, depth: int = 0) -> bool {
+	if ta == nil || depth >= 12 || is_any_or_unknown_or_error(ta, tid) {
+		return false
+	}
+	h := ct.store_header(ta, tid)
+	if h == nil {
+		return false
+	}
+	if .Null in h.flags {
+		return true
+	}
+	if h.kind == .Union {
+		u := ct.store_union(ta, tid)
+		if u == nil || len(u.types) == 0 {
+			return false
+		}
+		for m in u.types {
+			if !_type_is_only_null(ta, m, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_is_only_undefined :: proc "contextless" (ta: ^ct.Type_Store, tid: ct.Type_Id, depth: int = 0) -> bool {
+	if ta == nil || depth >= 12 || is_any_or_unknown_or_error(ta, tid) {
+		return false
+	}
+	h := ct.store_header(ta, tid)
+	if h == nil {
+		return false
+	}
+	if .Undefined in h.flags {
+		return true
+	}
+	if h.kind == .Union {
+		u := ct.store_union(ta, tid)
+		if u == nil || len(u.types) == 0 {
+			return false
+		}
+		for m in u.types {
+			if !_type_is_only_undefined(ta, m, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_is_strictly_null_or_undefined :: proc "contextless" (ta: ^ct.Type_Store, tid: ct.Type_Id, depth: int = 0) -> bool {
+	if ta == nil || depth >= 12 || is_any_or_unknown_or_error(ta, tid) {
+		return false
+	}
+	h := ct.store_header(ta, tid)
+	if h == nil {
+		return false
+	}
+	if (h.flags & ct.Type_Flags{.Null, .Undefined}) != {} {
+		return true
+	}
+	if h.kind == .Union {
+		u := ct.store_union(ta, tid)
+		if u == nil || len(u.types) == 0 {
+			return false
+		}
+		for m in u.types {
+			if !_type_is_strictly_null_or_undefined(ta, m, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+	// Resolve the un-narrowed type of an operand in a `===`/`!==`/`==`/`!=` nullish comparison,
+	// honoring closure-mutated variables, closure-mutated property roots, explicitly nullable
+	// annotated variables, unchecked indexed reads, and Svelte `$derived`.
+@(private = "file", require_results)
+_resolve_nullish_cmp_operand_type :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -> ct.Type_Id {
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return ct.TYPE_UNKNOWN
+	}
+	ta := &ctx.chk.store
+	#partial switch e in inner {
+	case ^ast.Ident_Ref:
+		canon := _resolve_ident_canon_sym(ctx, e)
+		if _is_unchecked_index_sym(ctx, canon) {
+			return ct.TYPE_UNKNOWN
+		}
+		if _is_closure_mutated_sym(ctx, canon) || _is_annotated_nullable_sym(ctx, canon) {
+			decl_t := unwrap_query_type(ctx.chk, checker.get_type_of_symbol(ctx.chk, canon))
+			if decl_t == ct.TYPE_NONE || decl_t == ct.TYPE_ERROR {
+				return ct.TYPE_UNKNOWN
+			}
+			return decl_t
+		}
+		if derived_expr, is_derived := _lookup_svelte_derived_expr(ctx, canon); is_derived {
+			// Be conservative when `$derived(...)` may reactively change nullability.
+			df := _eval_cond_facts(ctx, derived_expr)
+			if .Opaque in df || ((.Can_Be_Nullish in df) && (.Can_Be_Non_Nullish in df)) {
+				return ct.TYPE_UNKNOWN
+			}
+		}
+	case ^ast.Chain_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
+		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 {
+			mt, opt_u, changed := _eval_unnarrowed_member_type(ctx, inner)
+			if changed {
+				if is_opaque_or_unresolved(ta, mt) {
+					return ct.TYPE_UNKNOWN
+				}
+				if opt_u {
+					u, _ := ct.make_union2(ta, mt, ct.TYPE_UNDEFINED)
+					return u
+				}
+				return mt
+			}
+		}
+	}
+	return unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, inner))
+}
+
+// Return true iff `raw_expr` reads through an array/record index (`arr[i]`, `rec[k]`) OR
+// accesses a dynamic key via an object's string index signature (`record.foo` on `Record<string, string>`),
+// which may yield `undefined` at runtime when `noUncheckedIndexedAccess` is disabled.
+@(private = "package", require_results)
+_expr_is_unchecked_index_read :: proc(c: ^checker.Checker, file_id: binder.File_Id, raw_expr: ast.Expr) -> bool {
+	if raw_expr == nil || c == nil {
+		return false
+	}
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return false
+	}
+	if _is_indexed_access_expr(inner) {
+		return true
+	}
+	sm: ^ast.Static_Member_Expr = nil
+	#partial switch e in inner {
+	case ^ast.Static_Member_Expr:
+		sm = e
+	case ^ast.Chain_Expr:
+		if e != nil {
+			if ce_sm, ok := e.expression.(^ast.Static_Member_Expr); ok {
+				sm = ce_sm
+			}
+		}
+	}
+	if sm == nil || sm.object == nil {
+		return false
+	}
+	ta := &c.store
+	obj_t := unwrap_query_type(c, query_expr_type(c, file_id, sm.object))
+	if is_opaque_or_unresolved(ta, obj_t) {
+		return false
+	}
+	if h := ct.store_header(ta, obj_t); h != nil && h.kind == .Object {
+		checker.ensure_object_members_resolved(c, obj_t)
+		if obj := ct.store_object(ta, obj_t); obj != nil && len(ct.object_index_infos(ta, obj)) > 0 {
+			if atom, ok := _lookup_atom(c, sm.property.name); ok {
+				if _, has_named := ct.object_find_prop(ta, obj, atom); !has_named {
+					return true
+				}
+			} else {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Flag always-true / always-false nullish comparisons (`x !== null`, `x === undefined`, `x != null`)
+// against non-nullable (or strictly nullish) types.
+@(private = "package")
+_check_unnecessary_binary_nullish_cmp :: proc(ctx: ^_Lint_Ctx, bin: ^ast.Binary_Expr) {
+	if bin == nil || !ctx.chk.opts.strict_null_checks {
+		return
+	}
+	is_strict := false
+	is_negated := false
+	#partial switch bin.op {
+	case .Strict_Equality:
+		is_strict = true
+		is_negated = false
+	case .Strict_Inequality:
+		is_strict = true
+		is_negated = true
+	case .Equality:
+		is_strict = false
+		is_negated = false
+	case .Inequality:
+		is_strict = false
+		is_negated = true
+	case:
+		return
+	}
+
+	left_lit := _classify_nullish_literal(bin.left)
+	right_lit := _classify_nullish_literal(bin.right)
+	if (left_lit == .None) == (right_lit == .None) {
+		// Neither side is null/undefined, OR both sides are null/undefined literals (handled by other rules).
+		return
+	}
+
+	lit_kind := right_lit if right_lit != .None else left_lit
+	other := bin.left if right_lit != .None else bin.right
+	other_inner := ast.expr_without_parens(other)
+	if other_inner == nil {
+		return
+	}
+
+	// Skip trivial constant-literal comparisons (`"a" !== null`, `0 === undefined`) handled by `no-constant-condition`.
+	if _is_trivial_constant_literal_cond(other_inner) {
+		return
+	}
+	// FP GUARD: Without `noUncheckedIndexedAccess`, indexed reads (`arr[i] !== undefined`, `rec.k !== undefined`)
+	// may be undefined at runtime.
+	if !ctx.chk.opts.no_unchecked_indexed_access && _expr_is_unchecked_index_read(ctx.chk, ctx.file_id, other_inner) {
+		return
+	}
+
+	ta := &ctx.chk.store
+	other_t := _resolve_nullish_cmp_operand_type(ctx, other_inner)
+	if is_opaque_or_unresolved(ta, other_t) || other_t == ct.TYPE_NEVER || other_t == ct.TYPE_SILENT_NEVER {
+		return
+	}
+
+	can_match := false
+	must_match := false
+	if is_strict {
+		if lit_kind == .Null {
+			can_match = _type_can_be_null(ta, other_t)
+			must_match = _type_is_only_null(ta, other_t)
+		} else {
+			can_match = _type_can_be_undefined(ta, other_t)
+			must_match = _type_is_only_undefined(ta, other_t)
+		}
+	} else {
+		can_match = _type_can_be_null(ta, other_t) || _type_can_be_undefined(ta, other_t)
+		must_match = _type_is_strictly_null_or_undefined(ta, other_t)
+	}
+
+	if can_match && !must_match {
+		return
+	}
+
+	always_true := (!can_match && is_negated) || (must_match && !is_negated)
+	if always_true {
+		_emit_rule_diag(
+			ctx,
+			.Ts_No_Unnecessary_Condition,
+			bin.span,
+			"condition that can be truthy or falsy",
+			"always truthy condition",
+			"comparison is always true given the operand's type; condition is unnecessary",
+		)
+	} else {
+		_emit_rule_diag(
+			ctx,
+			.Ts_No_Unnecessary_Condition,
+			bin.span,
+			"condition that can be truthy or falsy",
+			"always falsy condition",
+			"comparison is always false given the operand's type; condition is redundant or dead code",
+		)
+	}
+}
+
 @(private = "file", require_results)
 _is_trivial_constant_literal_cond :: proc "contextless" (raw_expr: ast.Expr, depth: int = 0) -> bool {
 	if depth >= 8 {
@@ -1075,26 +1429,14 @@ _is_redundant_assertion_types :: proc(
 		return false
 	}
 
-	// FP GUARD: Structural mutual assignability (`is_type_identical_to`) considers `{}` and
-	// `Record<string, unknown>` (`{ [key: string]: unknown }`) mutually assignable, yet removing
-	// `as Record<string, unknown>` breaks element indexing `[k]`! Require index-signature parity
-	// and never equate `TYPE_EMPTY_OBJECT` (`{}`) with a non-empty object/index-signature target.
+	// FP GUARD: Structural identity in the checker can treat `{}` and `{ readonly minLength?: number }`
+	// (or `{ a: number }` and `{ a: number; b?: string }`, or `{}` and `Record<string, unknown>`) as
+	// mutually assignable because missing optional properties are satisfied structurally, yet deleting
+	// `as { readonly minLength?: number }` breaks `opts.minLength` compilation! Require identical
+	// visible property/signature surface recursively whenever `expr_reg != target_reg`.
 	if expr_reg != target_reg {
-		eh := ct.store_header(ta, expr_reg)
-		th := ct.store_header(ta, target_reg)
-		if eh != nil && th != nil && eh.kind == .Object && th.kind == .Object {
-			checker.ensure_object_members_resolved(ctx.chk, expr_reg)
-			checker.ensure_object_members_resolved(ctx.chk, target_reg)
-			eobj := ct.store_object(ta, expr_reg)
-			tobj := ct.store_object(ta, target_reg)
-			if eobj != nil && tobj != nil {
-				if (len(ct.object_index_infos(ta, eobj)) == 0) != (len(ct.object_index_infos(ta, tobj)) == 0) {
-					return false
-				}
-				if expr_reg == ct.TYPE_EMPTY_OBJECT && (len(ct.object_props(ta, tobj)) > 0 || len(ct.object_index_infos(ta, tobj)) > 0 || len(ct.object_call_sigs(ta, tobj)) > 0) {
-					return false
-				}
-			}
+		if !_types_have_identical_surface(ctx.chk, expr_reg, target_reg, 0) {
+			return false
 		}
 	}
 
@@ -1103,6 +1445,178 @@ _is_redundant_assertion_types :: proc(
 	defer ctx.chk.diags = save_diags
 
 	return checker.is_type_identical_to(ctx.chk, expr_reg, target_reg)
+}
+
+@(private = "file", require_results)
+_types_have_identical_surface :: proc(
+	c: ^checker.Checker,
+	a_in: ct.Type_Id,
+	b_in: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if a_in == b_in {
+		return true
+	}
+	if c == nil || depth >= 8 {
+		return false
+	}
+	ta := &c.store
+	a := ct.get_regular_type(ta, unwrap_query_type(c, a_in))
+	b := ct.get_regular_type(ta, unwrap_query_type(c, b_in))
+	if a == b {
+		return true
+	}
+	ha := ct.store_header(ta, a)
+	hb := ct.store_header(ta, b)
+	if ha == nil || hb == nil {
+		return false
+	}
+	if ha.kind != hb.kind {
+		// Allow `boolean` vs `true | false`, otherwise reject cross-kind assertions
+		// (e.g. `{ a: number } | {}` as `{ a?: number }` changes property access legality!).
+		if (a == ct.TYPE_BOOLEAN && hb.kind == .Union) || (b == ct.TYPE_BOOLEAN && ha.kind == .Union) {
+			return true
+		}
+		return false
+	}
+
+	#partial switch ha.kind {
+	case .Object:
+		checker.ensure_object_members_resolved(c, a)
+		checker.ensure_object_members_resolved(c, b)
+		ao := ct.store_object(ta, a)
+		bo := ct.store_object(ta, b)
+		if ao == nil || bo == nil {
+			return false
+		}
+
+		// Compare generic type references (`Array<T>` vs `ReadonlyArray<T>`, `Map<K, V>` vs `Map<K, V>`).
+		a_is_ref := .Reference in ha.object_flags
+		b_is_ref := .Reference in hb.object_flags
+		if a_is_ref && b_is_ref && ao.target != ct.TYPE_NONE && ao.target == bo.target {
+			a_args := ct.object_type_args(ta, ao)
+			b_args := ct.object_type_args(ta, bo)
+			if len(a_args) != len(b_args) {
+				return false
+			}
+			for i in 0 ..< len(a_args) {
+				if !_types_have_identical_surface(c, a_args[i], b_args[i], depth + 1) {
+					return false
+				}
+			}
+		}
+
+		// Compare exact property set: every property name, optionality, readonly modifier, and value surface must match!
+		a_props := ct.object_props(ta, ao)
+		b_props := ct.object_props(ta, bo)
+		if len(a_props) != len(b_props) {
+			return false
+		}
+		for &ap in a_props {
+			bp, found := ct.object_find_prop(ta, bo, ap.name)
+			if !found || bp == nil {
+				return false
+			}
+			if (.Optional in ap.flags) != (.Optional in bp.flags) {
+				return false
+			}
+			if (.Readonly in ap.flags) != (.Readonly in bp.flags) {
+				return false
+			}
+			if !_types_have_identical_surface(c, ap.type_id, bp.type_id, depth + 1) {
+				return false
+			}
+		}
+
+		// Compare index signatures (presence, key type, readonly modifier, and value surface).
+		a_idxs := ct.object_index_infos(ta, ao)
+		b_idxs := ct.object_index_infos(ta, bo)
+		if len(a_idxs) != len(b_idxs) {
+			return false
+		}
+		for &ai in a_idxs {
+			matched := false
+			for &bi in b_idxs {
+				if ai.key_type == bi.key_type {
+					if ai.is_readonly != bi.is_readonly {
+						return false
+					}
+					if !_types_have_identical_surface(c, ai.value_type, bi.value_type, depth + 1) {
+						return false
+					}
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+
+		// Compare call & construct signature counts.
+		if len(ct.object_call_sigs(ta, ao)) != len(ct.object_call_sigs(ta, bo)) {
+			return false
+		}
+		if len(ct.object_construct_sigs(ta, ao)) != len(ct.object_construct_sigs(ta, bo)) {
+			return false
+		}
+		return true
+
+	case .Union:
+		au := ct.store_union(ta, a)
+		bu := ct.store_union(ta, b)
+		if au == nil || bu == nil || len(au.types) != len(bu.types) {
+			return false
+		}
+		for am in au.types {
+			matched := false
+			for bm in bu.types {
+				if _types_have_identical_surface(c, am, bm, depth + 1) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
+
+	case .Tuple:
+		at := ct.store_tuple(ta, a)
+		bt := ct.store_tuple(ta, b)
+		if at == nil || bt == nil || len(at.elem_types) != len(bt.elem_types) || at.is_readonly != bt.is_readonly {
+			return false
+		}
+		for i in 0 ..< len(at.elem_types) {
+			if !_types_have_identical_surface(c, at.elem_types[i], bt.elem_types[i], depth + 1) {
+				return false
+			}
+		}
+		return true
+
+	case .Intersection:
+		ai := ct.store_intersection(ta, a)
+		bi := ct.store_intersection(ta, b)
+		if ai == nil || bi == nil || len(ai.types) != len(bi.types) {
+			return false
+		}
+		for am in ai.types {
+			matched := false
+			for bm in bi.types {
+				if _types_have_identical_surface(c, am, bm, depth + 1) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
+	}
+
+	return true
 }
 
 @(private = "file", require_results)

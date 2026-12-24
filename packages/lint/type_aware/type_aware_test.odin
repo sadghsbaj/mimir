@@ -2171,3 +2171,214 @@ export function closureMutatedRequired(): number {
 	// Exact 5 genuine X15004 diagnostics: reqLocal(x), reqDirect(r.impact), Bar.f(i), narrowedOptional(x), closureMutatedRequired(reqState.impact).
 	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 5)
 }
+
+@(test)
+test_bug1_unnecessary_as_optional_property_surface :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+
+	// MUST NOT flag assertions that widen/introduce optional properties or readonly modifiers
+	// absent from the expression's surface (deleting `as ...` breaks compilation!).
+	safe_src := `
+export function getMin(arg?: unknown): number | undefined {
+	const opts = (arg ?? {}) as { readonly minLength?: number };
+	return opts.minLength;
+}
+
+export function addOptionalProp(base: { a: number }): string | undefined {
+	const widened = base as { a: number; b?: string };
+	return widened.b;
+}
+
+export function addReadonly(base: { a: number }): { readonly a: number } {
+	return base as { readonly a: number };
+}
+`
+	bag_safe := _lint_ts(safe_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_safe)
+	testing.expect_value(t, _count_code(&bag_safe, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 0)
+
+	// True redundant assertions with identical surface MUST still trigger X15008 with safe fix.
+	redundant_src := `
+export function redundant(s: string, obj: { readonly minLength?: number }): string {
+	const a = s as string;
+	const b = obj as { readonly minLength?: number };
+	return a + String(b.minLength ?? 0);
+}
+`
+	bag_red := _lint_ts(redundant_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_red)
+	testing.expect_value(t, _count_code(&bag_red, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 2)
+}
+
+@(test)
+test_bug2_misused_promises_var_assign_and_jsx_handlers :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Misused_Promises)
+
+	files := [2]program.Memory_File{
+		{
+			path = "/src/jsx-runtime.ts",
+			content = `
+export namespace JSX {
+	export interface Element { readonly type: string; }
+	export interface IntrinsicElements {
+		button: {
+			readonly type?: "button" | "submit";
+			readonly onClick?: () => void;
+			readonly onAsync?: () => Promise<void>;
+			readonly children?: unknown;
+		};
+	}
+}
+export function jsx(): JSX.Element { return { type: "x" }; }
+export const jsxs = jsx;
+export const Fragment = jsx;
+`,
+		},
+		{
+			path = "/src/App.tsx",
+			content = `
+import type { JSX } from "./jsx-runtime";
+
+async function save(): Promise<void> {
+	await Promise.resolve();
+}
+
+interface Holder {
+	onClick: () => void;
+	onFlexible: (() => void) | (() => Promise<void>);
+}
+
+function MyButton(_props: { onPress: () => void }): JSX.Element {
+	return <button type="button">ok</button>;
+}
+
+export class Widget {
+	onTap: () => void = async () => { await save(); };
+}
+
+export function App(h: Holder): JSX.Element {
+	// Flagged (1): async arrow assigned to () => void variable declaration.
+	const handler: () => void = async () => { await save(); };
+	handler();
+
+	// Flagged (2): async arrow assigned via '=' to () => void property.
+	h.onClick = async () => { await save(); };
+
+	// Allowed (FP guards): inferred async arrow, union accepting Promise, sync wrapper.
+	const inferred = async () => { await save(); };
+	void inferred;
+	h.onFlexible = async () => { await save(); };
+
+	// Flagged (3): async arrow passed to void-returning intrinsic JSX event handler.
+	// Flagged (4): async arrow passed to void-returning custom component prop.
+	return (
+		<button type="button" onClick={async () => { await save(); }} onAsync={async () => { await save(); }}>
+			<MyButton onPress={async () => { await save(); }} />
+		</button>
+	);
+}
+`,
+		},
+	}
+	roots := [2]string{"/src/jsx-runtime.ts", "/src/App.tsx"}
+	cfg := program.default_load_config()
+	cfg.options.jsx = .React_JSX
+	cfg.options.present += {.Jsx}
+	cfg.emit_unresolved_module_diags = false
+
+	prog, _ := program.program_load_memory(files[:], roots[:], cfg, alloc)
+	testing.expect(t, prog != nil)
+	if prog == nil {
+		return
+	}
+	defer program.program_destroy(prog)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), nil)
+	defer diag.bag_destroy(&bag)
+	bag.owns_cloned_strings = true
+
+	lint_checked_program(prog, {rules = &rules}, &bag, nil, alloc)
+	// Exact 5 diagnostics: Widget.onTap, const handler, h.onClick, <button onClick>, <MyButton onPress>.
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 5)
+}
+
+@(test)
+test_bug6_floating_promises_finally_chain :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Floating_Promises)
+
+	src := `
+export function handled(p: Promise<number>): void {
+	p.then((v) => v + 1)
+		.catch(() => 0)
+		.finally(() => {});
+	p.then((v) => v + 1, () => 0).finally(() => {});
+	p.catch(() => 0).finally(() => {}).finally(() => {});
+}
+
+export function unhandled(p: Promise<number>): void {
+	p.finally(() => {});
+	p.then((v) => v + 1).finally(() => {});
+}
+`
+	bag := _lint_ts(src, &rules, alloc)
+	defer diag.bag_destroy(&bag)
+	// Only the 2 genuinely unhandled calls in `unhandled()` should fire.
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 2)
+}
+
+@(test)
+test_bug9_unnecessary_binary_nullish_comparisons :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Condition)
+
+	src := `
+export function unnecessaryNullCheck(name: string): number {
+	if (name !== null && name !== undefined) {
+		return name.length;
+	}
+	return 0;
+}
+
+export function extraCases(s: string, sn: string | null, su: string | undefined, n: null): number {
+	let out = 0;
+	if (s === null) out += 1;       // flagged (3)
+	if (s != null) out += 1;        // flagged (4)
+	if (sn === undefined) out += 1; // flagged (5)
+	if (n === null) out += 1;       // flagged (6)
+	// Allowed: valid nullish checks
+	if (sn !== null) out += 1;
+	if (sn == null) out += 1;
+	if (su !== undefined) out += 1;
+	if (su == null) out += 1;
+	return out;
+}
+
+export function fpGuards(stack: string[], rec: Record<string, string>, getP: () => Promise<void>): number {
+	// Unchecked indexed reads when !noUncheckedIndexedAccess -> allowed!
+	const fn = stack[0];
+	if (fn === undefined) return 0;
+	const cat = rec.category;
+	if (cat !== undefined) return cat.length;
+
+	// Explicitly nullable annotation widening non-nullish initializer -> allowed!
+	const req: Promise<void> | undefined = getP();
+	if (req === undefined) return 1;
+
+	// Closure-mutated variable -> allowed!
+	let found: string | null = null;
+	const setFound = () => { found = "ok"; };
+	setFound();
+	if (found !== null) return found.length;
+
+	return 2;
+}
+`
+	bag := _lint_ts(src, &rules, alloc)
+	defer diag.bag_destroy(&bag)
+	// Exact 6 diagnostics: name !== null, name !== undefined, s === null, s != null, sn === undefined, n === null.
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 6)
+}

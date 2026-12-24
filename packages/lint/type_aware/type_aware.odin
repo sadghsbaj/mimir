@@ -203,11 +203,15 @@ _Lint_Ctx :: struct {
 	has_overflow: bool,
 
 	// Symbols mutated inside a nested closure/function (FP guard for CFA-narrowed `let` booleans),
-	// binding roots whose properties are mutated in closures (e.g. `state.open = false`), and
-	// Svelte `$derived(expr)` bindings whose reactivity depends on closure-mutated state.
+	// binding roots whose properties are mutated in closures (e.g. `state.open = false`),
+	// Svelte `$derived(expr)` bindings whose reactivity depends on closure-mutated state,
+	// bindings initialized from unchecked indexed/index-signature reads (when !noUncheckedIndexedAccess),
+	// and bindings whose explicit type annotation widens the initializer to include null/undefined.
 	closure_mutated_syms:       [dynamic]binder.Symbol_Id,
 	closure_mutated_prop_roots: [dynamic]binder.Symbol_Id,
 	svelte_derived_bindings:    [dynamic]_Derived_Binding,
+	unchecked_index_syms:       [dynamic]binder.Symbol_Id,
+	annotated_nullable_syms:    [dynamic]binder.Symbol_Id,
 
 	// Precomputed rule enablement flags for O(1) hot-path checks.
 	en_floating_promises:  bool,
@@ -314,6 +318,12 @@ _lint_single_file :: proc(
 	}
 	defer if cap(ctx.svelte_derived_bindings) > 0 {
 		delete(ctx.svelte_derived_bindings)
+	}
+	defer if cap(ctx.unchecked_index_syms) > 0 {
+		delete(ctx.unchecked_index_syms)
+	}
+	defer if cap(ctx.annotated_nullable_syms) > 0 {
+		delete(ctx.annotated_nullable_syms)
 	}
 
 	if meta.user_data != nil {
@@ -431,6 +441,19 @@ _enter_node :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control
 	case ^ast.Variable_Declaration:
 		if n != nil && n.declare {
 			return .Skip_Children
+		}
+		if n != nil && ctx.en_misused_promises {
+			_check_misused_promise_var_decl(ctx, n)
+		}
+
+	case ^ast.Property_Definition:
+		if n != nil && ctx.en_misused_promises {
+			_check_misused_promise_prop_def(ctx, n)
+		}
+
+	case ^ast.Jsx_Element:
+		if n != nil && ctx.en_misused_promises {
+			_check_misused_promise_jsx_element(ctx, n)
 		}
 
 	case ^ast.Class_Node:
@@ -589,13 +612,23 @@ _enter_node :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control
 		}
 
 	case ^ast.Binary_Expr:
-		if n != nil && n.op == .Addition && ctx.en_base_to_string {
-			_check_base_to_string_binary(ctx, n)
+		if n != nil {
+			if n.op == .Addition && ctx.en_base_to_string {
+				_check_base_to_string_binary(ctx, n)
+			}
+			if ctx.en_unnecessary_cond {
+				_check_unnecessary_binary_nullish_cmp(ctx, n)
+			}
 		}
 
 	case ^ast.Assignment_Expr:
-		if n != nil && n.op == .Addition && ctx.en_base_to_string {
-			_check_base_to_string_assign(ctx, n)
+		if n != nil {
+			if n.op == .Addition && ctx.en_base_to_string {
+				_check_base_to_string_assign(ctx, n)
+			}
+			if n.op == .Assign && ctx.en_misused_promises {
+				_check_misused_promise_assign(ctx, n)
+			}
 		}
 
 	case ^ast.Ts_Non_Null_Expr:
@@ -798,9 +831,11 @@ _Closure_Scan_Ctx :: struct {
 	is_svelte:        bool,
 	fn_id_stack:      [dynamic; 64]u32,
 	next_fn_id:       u32,
-	decl_fn_map:      map[binder.Symbol_Id]_Closure_Decl_Info,
-	pending_writes:   [dynamic]_Closure_Write,
-	derived_bindings: ^[dynamic]_Derived_Binding,
+	decl_fn_map:            map[binder.Symbol_Id]_Closure_Decl_Info,
+	pending_writes:         [dynamic]_Closure_Write,
+	derived_bindings:       ^[dynamic]_Derived_Binding,
+	unchecked_index_syms:   ^[dynamic]binder.Symbol_Id,
+	annotated_nullable_syms: ^[dynamic]binder.Symbol_Id,
 }
 
 @(private = "file")
@@ -837,14 +872,16 @@ _collect_closure_mutated_syms :: proc(ctx: ^_Lint_Ctx, prog: ^ast.Program, wctx:
 	defer delete(pending_writes)
 
 	scan := _Closure_Scan_Ctx{
-		chk              = ctx.chk,
-		file_id          = ctx.file_id,
-		alloc            = ctx.work_alloc,
-		is_svelte        = ctx.svelte_data != nil,
-		next_fn_id       = 1,
-		decl_fn_map      = decl_map,
-		pending_writes   = pending_writes,
-		derived_bindings = &ctx.svelte_derived_bindings,
+		chk                     = ctx.chk,
+		file_id                 = ctx.file_id,
+		alloc                   = ctx.work_alloc,
+		is_svelte               = ctx.svelte_data != nil,
+		next_fn_id              = 1,
+		decl_fn_map             = decl_map,
+		pending_writes          = pending_writes,
+		derived_bindings        = &ctx.svelte_derived_bindings,
+		unchecked_index_syms    = &ctx.unchecked_index_syms,
+		annotated_nullable_syms = &ctx.annotated_nullable_syms,
 	}
 	defer {
 		decl_map = scan.decl_fn_map
@@ -1265,6 +1302,7 @@ _closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk
 				if s.is_svelte {
 					_closure_scan_record_svelte_derived(s, &vd)
 				}
+				_closure_scan_record_var_fp_guards(s, &vd)
 			}
 		}
 	case ^ast.Assignment_Expr:
@@ -1313,6 +1351,74 @@ _closure_scan_leave :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) {
 			pop(&s.fn_id_stack)
 		}
 	}
+}
+
+@(private = "file")
+_closure_scan_record_var_fp_guards :: proc(s: ^_Closure_Scan_Ctx, vd: ^ast.Variable_Declarator) {
+	if vd == nil || vd.init == nil {
+		return
+	}
+	bi, is_bi := vd.binding.(^ast.Binding_Ident)
+	if !is_bi || bi == nil || len(bi.name) == 0 {
+		return
+	}
+	// Record variables initialized from unchecked indexed / index-signature reads when
+	// `noUncheckedIndexedAccess` is disabled (e.g. `const fn = stack[i]; if (fn === undefined)`).
+	need_index_check := !s.chk.opts.no_unchecked_indexed_access && _expr_is_unchecked_index_read(s.chk, s.file_id, vd.init)
+	// Record variables with an explicit nullable type annotation (`const req: Promise<void> | undefined = fn()`)
+	// whose initializer type is narrower than the annotation so CFA narrowing doesn't flag the intended check.
+	need_annot_check := vd.type_annotation != nil
+	if !need_index_check && !need_annot_check {
+		return
+	}
+	atom, ok_atom := _lookup_atom(s.chk, bi.name)
+	if !ok_atom {
+		return
+	}
+	sym_id := binder.resolve_name(s.chk.pb, s.file_id, bi.id, atom, binder.SYMBOL_VALUE_MASK)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	canon := binder.get_canonical_symbol(s.chk.pb, sym_id)
+	if need_index_check {
+		_append_unique_sym(s.unchecked_index_syms, canon, s.alloc)
+	}
+	if need_annot_check {
+		ta := &s.chk.store
+		annot_t := unwrap_query_type(s.chk, query_type_node(s.chk, s.file_id, vd.type_annotation))
+		if !is_opaque_or_unresolved(ta, annot_t) && contains_nullish(ta, annot_t) {
+			init_t := unwrap_query_type(s.chk, query_expr_type(s.chk, s.file_id, vd.init))
+			if !is_opaque_or_unresolved(ta, init_t) && !contains_nullish(ta, init_t) {
+				_append_unique_sym(s.annotated_nullable_syms, canon, s.alloc)
+			}
+		}
+	}
+}
+
+@(private = "package", require_results)
+_is_unchecked_index_sym :: proc "contextless" (ctx: ^_Lint_Ctx, canon: binder.Symbol_Id) -> bool {
+	if ctx == nil || canon == binder.SYMBOL_ID_NONE || len(ctx.unchecked_index_syms) == 0 {
+		return false
+	}
+	for m in ctx.unchecked_index_syms {
+		if m == canon {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "package", require_results)
+_is_annotated_nullable_sym :: proc "contextless" (ctx: ^_Lint_Ctx, canon: binder.Symbol_Id) -> bool {
+	if ctx == nil || canon == binder.SYMBOL_ID_NONE || len(ctx.annotated_nullable_syms) == 0 {
+		return false
+	}
+	for m in ctx.annotated_nullable_syms {
+		if m == canon {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "package", require_results)

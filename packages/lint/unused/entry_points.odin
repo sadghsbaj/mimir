@@ -90,8 +90,9 @@ resolve_entry_points :: proc(
 			pkg_rel = f.rel_path
 		}
 
-		// Config files (`*.config.{js,mjs,cjs,ts,mts,cts}`) and test/spec files are always entry points.
-		if _is_config_entry(pkg_rel) || _is_test_entry(pkg_rel) {
+		// Config files (`*.config.{js,mjs,cjs,ts,mts,cts}`), test/spec/fuzz/prop files,
+		// and configured `[test].test_patterns` / `[test.fuzz].patterns` are always entry points.
+		if _is_config_entry(pkg_rel) || _is_test_entry(pkg_rel) || _matches_mimir_test_or_fuzz_patterns(pkgs, f.rel_path, pkg_rel) {
 			f.is_entry = true
 			continue
 		}
@@ -322,7 +323,34 @@ _is_test_entry :: proc "contextless" (pkg_rel: string) -> bool {
 	return workspace.glob_match("**/*.test.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
 		workspace.glob_match("*.test.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
 		workspace.glob_match("**/*.spec.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
-		workspace.glob_match("*.spec.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel)
+		workspace.glob_match("*.spec.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
+		workspace.glob_match("**/*.fuzz.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
+		workspace.glob_match("*.fuzz.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
+		workspace.glob_match("**/*.prop.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel) ||
+		workspace.glob_match("*.prop.{js,mjs,cjs,jsx,ts,mts,cts,tsx}", pkg_rel)
+}
+
+@(private = "file", require_results)
+_matches_mimir_test_or_fuzz_patterns :: proc "contextless" (
+	pkgs: []Workspace_Pkg,
+	rel_path: string,
+	pkg_rel: string,
+) -> bool {
+	if len(pkgs) == 0 {
+		return false
+	}
+	root := &pkgs[0]
+	for pat in root.mimir_test_patterns {
+		if workspace.glob_match(pat, rel_path) || (len(pkg_rel) > 0 && workspace.glob_match(pat, pkg_rel)) {
+			return true
+		}
+	}
+	for pat in root.mimir_fuzz_patterns {
+		if workspace.glob_match(pat, rel_path) || (len(pkg_rel) > 0 && workspace.glob_match(pat, pkg_rel)) {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "package", require_results)

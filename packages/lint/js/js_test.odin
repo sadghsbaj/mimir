@@ -2718,3 +2718,29 @@ test_complexity_hardening_recursion_bdd_overrides_and_targets :: proc(t: ^testin
 		}
 	}
 }
+
+@(test)
+test_bug7_perf_no_delete_skips_dom_dataset :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.Perf_No_Delete)
+
+	// DOMStringMap (`*.dataset.*`): `delete` is the standard DOM API (`= undefined` writes literal "undefined"!).
+	safe_src := `
+		delete node.dataset.blocked;
+		delete node.dataset["blocked"];
+		delete node?.dataset?.blocked;
+		delete node!.dataset.blocked;
+		delete dataset.blocked;
+	`
+	bag_safe := _run_lint(t, safe_src, source.descriptor_ts(), {rules = &cfg})
+	defer diag.bag_destroy(&bag_safe)
+	testing.expect_value(t, _count_code(&bag_safe, lint_core.DIAG_X_LINT_PERF_NO_DELETE), 0)
+
+	// Non-dataset property deletion MUST still emit X13004 with its suggestion fix.
+	bad_src := "delete obj.blocked;\n"
+	bag_bad := _run_lint(t, bad_src, source.descriptor_ts(), {rules = &cfg})
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_PERF_NO_DELETE), 1)
+	if len(bag_bad.items) == 1 {
+		testing.expect_value(t, diag.diag_fix_count(&bag_bad.items[0]), 1)
+	}
+}

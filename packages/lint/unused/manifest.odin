@@ -9,6 +9,7 @@ import sp "mimir:span"
 import "mimir_check:resolver"
 import "mimir_check:tsconfig"
 import json "../../json"
+import toml "../../toml"
 import workspace "../../workspace"
 import yaml "../../yaml"
 
@@ -118,6 +119,13 @@ _load_workspace_pkg :: proc(
 	if tc_err == nil && os.exists(tsconfig_path) {
 		pkg.has_tsconfig = true
 		_load_workspace_tsconfig(out_arena, scratch, tsconfig_path, &pkg)
+	}
+
+	if is_root {
+		mimir_toml_path, mt_err := arena.alloc_concat(scratch, dir, "/mimir.toml")
+		if mt_err == nil && os.exists(mimir_toml_path) {
+			_load_mimir_test_and_fuzz_patterns(out_arena, scratch, mimir_toml_path, &pkg)
+		}
 	}
 
 	// Infer declared framework dependencies (used for entry-point discovery, NOT implicit dep usage).
@@ -404,6 +412,57 @@ _collect_json_string_leaves :: proc(
 			for &m in obj.members {
 				_collect_json_string_leaves(out_arena, &m.value, out, depth + 1)
 			}
+		}
+	}
+}
+
+// Parse `[test].test_patterns` and `[test.fuzz].patterns` from `<dir>/mimir.toml` (when present)
+// so `unused/files` automatically treats configured test & fuzz/property files as implicit entry points.
+@(private = "file")
+_load_mimir_test_and_fuzz_patterns :: proc(
+	out_arena: ^arena.Arena,
+	scratch: ^arena.Arena,
+	mimir_toml_path: string,
+	pkg: ^Workspace_Pkg,
+) {
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+
+	raw_bytes, read_err := os.read_entire_file(mimir_toml_path, arena.allocator(scratch))
+	if read_err != nil || len(raw_bytes) == 0 {
+		return
+	}
+	res := toml.parse_string(scratch, string(raw_bytes))
+	if res.doc == nil || res.doc.root == nil {
+		return
+	}
+	test_tbl, has_test := toml.table_get_table(res.doc.root, "test")
+	if !has_test || test_tbl == nil {
+		return
+	}
+	out_alloc := arena.allocator(out_arena)
+	if tp_arr, has_tp := toml.table_get_array(test_tbl, "test_patterns"); has_tp && len(tp_arr) > 0 {
+		pats, _ := make([dynamic]string, 0, len(tp_arr), out_alloc)
+		for &el in tp_arr {
+			if el.kind == .String && len(el.str_val) > 0 {
+				if cloned, cerr := arena.alloc_string(out_arena, el.str_val); cerr == nil {
+					_, _ = append(&pats, cloned)
+				}
+			}
+		}
+		pkg.mimir_test_patterns = pats[:]
+	}
+	if fuzz_tbl, has_fuzz := toml.table_get_table(test_tbl, "fuzz"); has_fuzz && fuzz_tbl != nil {
+		if fp_arr, has_fp := toml.table_get_array(fuzz_tbl, "patterns"); has_fp && len(fp_arr) > 0 {
+			pats, _ := make([dynamic]string, 0, len(fp_arr), out_alloc)
+			for &el in fp_arr {
+				if el.kind == .String && len(el.str_val) > 0 {
+					if cloned, cerr := arena.alloc_string(out_arena, el.str_val); cerr == nil {
+						_, _ = append(&pats, cloned)
+					}
+				}
+			}
+			pkg.mimir_fuzz_patterns = pats[:]
 		}
 	}
 }
