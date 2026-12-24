@@ -28,7 +28,7 @@ Lib_Cache_Options :: struct {
 	lib_dir:           string,
 	reader:            Lib_Reader,
 	user_data:         rawptr,
-	use_embedded_libs: bool, // Load official embedded Microsoft `lib.*.d.ts` bundle when lib_dir == "" and reader == nil.
+	use_embedded_libs: bool, // Load official embedded Microsoft `lib.*.d.ts` bundle when lib_dir == "" and reader == nil, or as per-file fallback when a lib file is missing in `lib_dir`.
 	reserve_size:      uint, // Initial growing arena reserve size (defaults to 16 MiB).
 }
 
@@ -61,16 +61,107 @@ MAX_LIB_PARSE_WORKERS :: 4
 // Owns a growing VM arena holding all lib source buffers, AST nodes, and metadata so multiple
 // typecheck runs share parsed stdlib ASTs with zero re-parsing.
 Lib_Cache :: struct {
-	arena:          arena.Arena,
-	worker_arenas:  [dynamic]_Lib_Worker_Arena,
-	allocator:      mem.Allocator,
-	units:          map[string]^Lib_Unit,
-	lib_dir:        string,
-	reader:         Lib_Reader,
-	user_data:      rawptr,
-	use_embedded:   bool,
-	next_source_id: u32,
-	initialized:    bool,
+	arena:             arena.Arena,
+	worker_arenas:     [dynamic]_Lib_Worker_Arena,
+	allocator:         mem.Allocator,
+	units:             map[string]^Lib_Unit,
+	lib_dir:           string,
+	reader:            Lib_Reader,
+	user_data:         rawptr,
+	use_embedded:      bool, // true when embedded bundle is the primary lib source (no disk lib_dir / reader)
+	embedded_fallback: bool, // true when missing files in disk lib_dir fall back per-file to embedded bundle
+	next_source_id:    u32,
+	initialized:       bool,
+}
+
+// Return true iff `dir` is an existing directory containing `lib.es5.d.ts` (or TS source-tree `es5.d.ts`).
+@(require_results)
+dir_has_ts_libs :: proc(dir: string, allocator: mem.Allocator = context.allocator) -> bool {
+	if len(dir) == 0 || !os.is_directory(dir) {
+		return false
+	}
+	clean_dir := strip_trailing_seps(dir)
+	if p, err := os.join_path({clean_dir, "lib.es5.d.ts"}, allocator); err == .None {
+		found := os.is_file(p)
+		delete(p, allocator)
+		if found {
+			return true
+		}
+	}
+	if p, err := os.join_path({clean_dir, "es5.d.ts"}, allocator); err == .None {
+		found := os.is_file(p)
+		delete(p, allocator)
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+// Auto-detect a valid TypeScript `lib` directory under `<project_root>/node_modules`.
+// Validates that `lib.es5.d.ts` actually exists (TypeScript 7.x keeps only `tsc.js`/`getExePath.js`
+// in `node_modules/typescript/lib/` and moves `lib.*.d.ts` into `@typescript/typescript-<os>-<arch>/lib/`).
+// Returns `(owned_path, true)` on hit (caller must `delete` with `allocator`), or `("", false)` to fall back to embedded libs.
+@(require_results)
+detect_node_modules_lib_dir :: proc(
+	project_root: string,
+	allocator: mem.Allocator = context.allocator,
+) -> (
+	dir: string,
+	ok: bool,
+) {
+	if len(project_root) == 0 {
+		return "", false
+	}
+	// 1. Classic TypeScript 4.x / 5.x / 6.x layout: `node_modules/typescript/lib/lib.es5.d.ts`.
+	if nm_lib, err := os.join_path({project_root, "node_modules", "typescript", "lib"}, allocator); err == .None {
+		if dir_has_ts_libs(nm_lib, allocator) {
+			return nm_lib, true
+		}
+		delete(nm_lib, allocator)
+	}
+	// 2. TypeScript 7.x hoisted platform package layout: `node_modules/@typescript/typescript-<os>-<arch>/lib/lib.es5.d.ts`.
+	PLATFORM_PKGS := [?]string{
+		"typescript-linux-x64",
+		"typescript-linux-arm64",
+		"typescript-darwin-arm64",
+		"typescript-darwin-x64",
+		"typescript-win32-x64",
+	}
+	for pkg in PLATFORM_PKGS {
+		if plat_lib, err := os.join_path({project_root, "node_modules", "@typescript", pkg, "lib"}, allocator); err == .None {
+			if dir_has_ts_libs(plat_lib, allocator) {
+				return plat_lib, true
+			}
+			delete(plat_lib, allocator)
+		}
+	}
+	return "", false
+}
+
+// Detect TypeScript 7.x `node_modules/typescript/lib/` shim directories that contain `getExePath.js`
+// or `tsc.js` without any `lib.*.d.ts` files.
+@(private = "file", require_results)
+_is_ts7_shim_lib_dir :: proc(dir: string, allocator: mem.Allocator) -> bool {
+	if len(dir) == 0 || !os.is_directory(dir) || dir_has_ts_libs(dir, allocator) {
+		return false
+	}
+	clean_dir := strip_trailing_seps(dir)
+	if p, err := os.join_path({clean_dir, "getExePath.js"}, allocator); err == .None {
+		found := os.is_file(p)
+		delete(p, allocator)
+		if found {
+			return true
+		}
+	}
+	if p, err := os.join_path({clean_dir, "tsc.js"}, allocator); err == .None {
+		found := os.is_file(p)
+		delete(p, allocator)
+		if found {
+			return true
+		}
+	}
+	return false
 }
 
 // Initialize `c` with an owned growing VM arena and map allocator.
@@ -87,13 +178,19 @@ cache_init :: proc(
 		cache_destroy(c)
 	}
 
-	use_embedded := opts.use_embedded_libs && len(opts.lib_dir) == 0 && opts.reader == nil
+	effective_lib_dir := opts.lib_dir
+	is_ts7_shim := opts.reader == nil && len(effective_lib_dir) > 0 && _is_ts7_shim_lib_dir(effective_lib_dir, allocator)
+	if is_ts7_shim {
+		effective_lib_dir = ""
+	}
+	use_embedded := (opts.use_embedded_libs || is_ts7_shim) && len(effective_lib_dir) == 0 && opts.reader == nil
+	embedded_fallback := (opts.use_embedded_libs || is_ts7_shim) && opts.reader == nil
 	reserve := opts.reserve_size if opts.reserve_size > 0 else 16 * mem.Megabyte
 	arena_opts := arena.Arena_Options{
 		mode         = .Growing_VM,
 		reserve_size = reserve,
 	}
-	if len(opts.lib_dir) > 0 || use_embedded {
+	if len(effective_lib_dir) > 0 || use_embedded {
 		arena_opts.commit_size = 256 * mem.Kilobyte
 		arena_opts.advise_huge_pages = true
 	}
@@ -109,8 +206,8 @@ cache_init :: proc(
 	}
 
 	cloned_dir := ""
-	if len(opts.lib_dir) > 0 {
-		dir_copy, dir_err := arena.alloc_string(&c.arena, strip_trailing_seps(opts.lib_dir))
+	if len(effective_lib_dir) > 0 {
+		dir_copy, dir_err := arena.alloc_string(&c.arena, strip_trailing_seps(effective_lib_dir))
 		if dir_err != nil {
 			delete(units_map)
 			arena.destroy(&c.arena)
@@ -123,6 +220,7 @@ cache_init :: proc(
 	c.units = units_map
 	c.lib_dir = cloned_dir
 	c.use_embedded = use_embedded
+	c.embedded_fallback = embedded_fallback
 	c.reader = embedded_lib_reader if use_embedded else opts.reader
 	c.user_data = nil if use_embedded else opts.user_data
 	c.next_source_id = LIB_SOURCE_ID_BASE
@@ -222,8 +320,18 @@ cache_load_lib :: proc(
 		return existing, !existing.has_errors
 	}
 
-	// Attempt to read from configured lib_dir / reader (canonical filename first, then TS src/lib fallback).
+	// Attempt to read from configured lib_dir / reader (canonical filename first, then TS src/lib fallback),
+	// falling back per-file to the embedded bundle when enabled.
 	path, text, read_ok := read_lib_file(c, key)
+	if !read_ok && c.embedded_fallback {
+		if entry, emb_ok := embedded_lib_lookup(key); emb_ok {
+			if dec_text, dec_ok := embedded_lib_decompress_entry(entry, arena.allocator(&c.arena)); dec_ok {
+				path = join_dir_file(&c.arena, EMBEDDED_LIB_DIR_PREFIX, entry.name)
+				text = dec_text
+				read_ok = true
+			}
+		}
+	}
 	if !read_ok {
 		if bag != nil {
 			diag.bag_push(bag, diag.Diagnostic{
@@ -440,6 +548,40 @@ _lib_parse_worker :: proc(raw: rawptr) {
 }
 
 @(private = "file", require_results)
+_enqueue_embedded_lib_unit :: proc(
+	c: ^Lib_Cache,
+	entry: Embedded_Lib_Entry,
+	pending: ^[dynamic]^Lib_Unit,
+) -> (
+	^Lib_Unit,
+	bool,
+) {
+	key_owned := entry.name
+	sid := sp.Source_Id(c.next_source_id)
+	c.next_source_id += 1
+
+	vpath := join_dir_file(&c.arena, EMBEDDED_LIB_DIR_PREFIX, entry.name)
+	refs := embedded_lib_dep_names(entry, &c.arena)
+	u_ptr, alloc_err := arena.alloc_clone(&c.arena, Lib_Unit{
+		canonical_name = key_owned,
+		sf = source.Source_File{
+			id   = sid,
+			path = vpath,
+			desc = source.descriptor_dts(.Script),
+		},
+		referenced_libs       = refs,
+		_pending_embedded_idx = i32(entry.index),
+		_pending_raw_len      = entry.raw_len,
+	})
+	if alloc_err != nil || u_ptr == nil {
+		return nil, false
+	}
+	c.units[key_owned] = u_ptr
+	_, _ = append(pending, u_ptr)
+	return u_ptr, true
+}
+
+@(private = "file", require_results)
 discover_lib_dag :: proc(
 	c: ^Lib_Cache,
 	name: string,
@@ -500,78 +642,69 @@ discover_lib_dag :: proc(
 			return false
 		}
 
-		key_owned := entry.name
-		sid := sp.Source_Id(c.next_source_id)
-		c.next_source_id += 1
-
-		vpath := join_dir_file(&c.arena, EMBEDDED_LIB_DIR_PREFIX, entry.name)
-		refs := embedded_lib_dep_names(entry, &c.arena)
-		u_ptr, alloc_err := arena.alloc_clone(&c.arena, Lib_Unit{
-			canonical_name = key_owned,
-			sf = source.Source_File{
-				id   = sid,
-				path = vpath,
-				desc = source.descriptor_dts(.Script),
-			},
-			referenced_libs       = refs,
-			_pending_embedded_idx = i32(entry.index),
-			_pending_raw_len      = entry.raw_len,
-		})
-		if alloc_err != nil || u_ptr == nil {
+		u_ptr, enq_ok := _enqueue_embedded_lib_unit(c, entry, pending)
+		if !enq_ok {
 			visited[key] = VISIT_DONE
 			return false
 		}
-		c.units[key_owned] = u_ptr
 		unit = u_ptr
-		_, _ = append(pending, u_ptr)
 	} else {
 		path, text, read_ok := read_lib_file(c, key)
 		if !read_ok {
-			if bag != nil {
-				diag.bag_push(bag, diag.Diagnostic{
-					span      = sp.SPAN_EMPTY,
-					source_id = sp.SOURCE_ID_NONE,
-					code      = diag.DIAG_T_CANNOT_FIND_LIB,
-					severity  = .Error,
-					tag       = "libs.not_found",
-					expected  = "lib.*.d.ts",
-					found     = key,
-					hint      = "cannot find standard library declaration file",
-				})
+			if c.embedded_fallback {
+				if entry, entry_ok := embedded_lib_lookup(key); entry_ok {
+					if u_ptr, enq_ok := _enqueue_embedded_lib_unit(c, entry, pending); enq_ok {
+						unit = u_ptr
+					}
+				}
 			}
-			visited[key] = VISIT_DONE
-			return false
-		}
+			if unit == nil {
+				if bag != nil {
+					diag.bag_push(bag, diag.Diagnostic{
+						span      = sp.SPAN_EMPTY,
+						source_id = sp.SOURCE_ID_NONE,
+						code      = diag.DIAG_T_CANNOT_FIND_LIB,
+						severity  = .Error,
+						tag       = "libs.not_found",
+						expected  = "lib.*.d.ts",
+						found     = key,
+						hint      = "cannot find standard library declaration file",
+					})
+				}
+				visited[key] = VISIT_DONE
+				return false
+			}
+		} else {
+			key_owned := key
+			if !is_known {
+				cloned, _ := arena.alloc_string(&c.arena, key)
+				key_owned = cloned
+			}
 
-		key_owned := key
-		if !is_known {
-			cloned, _ := arena.alloc_string(&c.arena, key)
-			key_owned = cloned
-		}
+			sid := sp.Source_Id(c.next_source_id)
+			c.next_source_id += 1
 
-		sid := sp.Source_Id(c.next_source_id)
-		c.next_source_id += 1
+			sf, sf_err := source.from_string(sid, path, text, source.descriptor_dts(.Script))
+			if sf_err != nil {
+				visited[key] = VISIT_DONE
+				return false
+			}
 
-		sf, sf_err := source.from_string(sid, path, text, source.descriptor_dts(.Script))
-		if sf_err != nil {
-			visited[key] = VISIT_DONE
-			return false
+			refs := extract_reference_libs_from_text(text, &c.arena)
+			u_ptr, alloc_err := arena.alloc_clone(&c.arena, Lib_Unit{
+				canonical_name        = key_owned,
+				sf                    = sf,
+				referenced_libs       = refs,
+				_pending_embedded_idx = -1,
+			})
+			if alloc_err != nil || u_ptr == nil {
+				visited[key] = VISIT_DONE
+				return false
+			}
+			c.units[key_owned] = u_ptr
+			unit = u_ptr
+			_, _ = append(pending, u_ptr)
 		}
-
-		refs := extract_reference_libs_from_text(text, &c.arena)
-		u_ptr, alloc_err := arena.alloc_clone(&c.arena, Lib_Unit{
-			canonical_name        = key_owned,
-			sf                    = sf,
-			referenced_libs       = refs,
-			_pending_embedded_idx = -1,
-		})
-		if alloc_err != nil || u_ptr == nil {
-			visited[key] = VISIT_DONE
-			return false
-		}
-		c.units[key_owned] = u_ptr
-		unit = u_ptr
-		_, _ = append(pending, u_ptr)
 	}
 
 	all_ok := ok

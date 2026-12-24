@@ -2713,3 +2713,144 @@ test_walk_tsconfig_dir_excludes_node_modules_with_explicit_exclude_and_symlink_l
 		testing.expect(t, !strings.contains(h, "/dist/"), "portable walker must skip dist")
 	}
 }
+
+@(test)
+test_program_tsconfig_types_subpath_reference_and_augmentation_merge :: proc(t: ^testing.T) {
+	files := [?]Memory_File{
+		{
+			path = "/proj/node_modules/@testing-library/jest-dom/package.json",
+			content = `{"name":"@testing-library/jest-dom","exports":{"./vitest":{"types":"./types/vitest.d.ts"}}}`,
+		},
+		{
+			path = "/proj/node_modules/@testing-library/jest-dom/vitest.d.ts",
+			content = "/// <reference path=\"types/vitest.d.ts\" />\n",
+		},
+		{
+			path = "/proj/node_modules/@testing-library/jest-dom/types/vitest.d.ts",
+			content = `
+import 'vitest';
+declare module 'vitest' {
+	interface Assertion<R, T> {
+		toBeInTheDocument(): R;
+	}
+}
+`,
+		},
+		{
+			path = "/proj/node_modules/vitest/package.json",
+			content = `{"name":"vitest","types":"./dist/index.d.ts"}`,
+		},
+		{
+			path = "/proj/node_modules/vitest/dist/chunks/config.d.ts",
+			content = `
+interface Assertion<R, T> {
+	toBe(expected: T): R;
+}
+export type { Assertion as a4 };
+`,
+		},
+		{
+			path = "/proj/node_modules/vitest/dist/index.d.ts",
+			content = `export { a4 as Assertion } from './chunks/config.js';` + "\n",
+		},
+		{
+			path = "/proj/src/app.test.ts",
+			content = `
+import type { Assertion } from 'vitest';
+export type A = Assertion<void, string>;
+`,
+		},
+	}
+
+	cfg := default_load_config()
+	cfg.base_dir = "/proj"
+	types_list := [1]string{"@testing-library/jest-dom/vitest"}
+	cfg.options.types = types_list[:]
+	cfg.options.present += {.Types}
+
+	p, ok := program_load_memory(files[:], []string{"/proj/src/app.test.ts"}, cfg, context.allocator)
+	defer program_destroy(p)
+	testing.expect(t, p != nil && ok, "tsconfig types subpath with /// <reference path> must load cleanly")
+
+	_, has_jest_types := program_file_by_path(p, "/proj/node_modules/@testing-library/jest-dom/types/vitest.d.ts")
+	testing.expect(t, has_jest_types, "/// <reference path=\"types/vitest.d.ts\" /> must be loaded into Program")
+
+	cfg_meta, has_cfg := program_file_by_path(p, "/proj/node_modules/vitest/dist/chunks/config.d.ts")
+	testing.expect(t, has_cfg && cfg_meta != nil)
+	cfg_file := binder.get_file(&p.pb, cfg_meta.file_id)
+	assert_atom, has_atom := str.interner_lookup(&p.pb.interner, "Assertion")
+	testing.expect(t, has_atom)
+	orig_id, found := binder.symbol_table_pool_get(&p.pb.tables, cfg_file.node_locals[cfg_file.program.id], assert_atom)
+	testing.expect(t, found)
+	orig_sym := binder.get_symbol(&p.pb, binder.get_canonical_symbol(&p.pb, orig_id))
+	testing.expect_value(t, binder.symbol_decl_count(&p.pb, orig_sym), 2)
+}
+
+@(test)
+test_program_export_equals_react_jsx_runtime_integration :: proc(t: ^testing.T) {
+	files := [?]Memory_File{
+		{
+			path = "/rproj/node_modules/@types/react/package.json",
+			content = `{"name":"@types/react","types":"index.d.ts"}`,
+		},
+		{
+			path = "/rproj/node_modules/@types/react/index.d.ts",
+			content = `
+export = React;
+declare namespace React {
+	function useState<T>(init: T): [T, (v: T) => void];
+	const Fragment: unique symbol;
+	namespace JSX {
+		interface IntrinsicElements {
+			div: { id?: string };
+		}
+	}
+}
+`,
+		},
+		{
+			path = "/rproj/node_modules/@types/react/jsx-runtime.d.ts",
+			content = `
+import * as React from "./";
+export { Fragment, JSX } from "./";
+export function jsx(type: string, props: unknown): unknown;
+`,
+		},
+		{
+			path = "/rproj/src/App.tsx",
+			content = `
+import { useState } from "react";
+export function App() {
+	const [n] = useState(0);
+	return <div id={String(n)} />;
+}
+`,
+		},
+	}
+
+	cfg := default_load_config()
+	cfg.base_dir = "/rproj"
+	cfg.options.jsx = .React_JSX
+	cfg.options.present += {.Jsx}
+
+	p, ok := program_load_memory(files[:], []string{"/rproj/src/App.tsx"}, cfg, context.allocator)
+	defer program_destroy(p)
+	testing.expect(t, p != nil && ok, "react-jsx Program with export = React must load cleanly")
+
+	app_meta, has_app := program_file_by_path(p, "/rproj/src/App.tsx")
+	testing.expect(t, has_app && app_meta != nil)
+	testing.expect(t, app_meta.jsx_runtime_file_id != binder.FILE_ID_NONE, "jsx_runtime_file_id must resolve to react/jsx-runtime.d.ts")
+
+	jsx_atom, has_jsx := str.interner_lookup(&p.pb.interner, "JSX")
+	ie_atom, has_ie := str.interner_lookup(&p.pb.interner, "IntrinsicElements")
+	testing.expect(t, has_jsx && has_ie)
+
+	jsx_exp, jsx_amb := binder.resolve_module_export(&p.pb, app_meta.jsx_runtime_file_id, jsx_atom, emit_diag = false)
+	testing.expect(t, !jsx_amb && jsx_exp != binder.SYMBOL_ID_NONE)
+	jsx_resolved, res_ok := binder.resolve_alias(&p.pb, jsx_exp)
+	testing.expect(t, res_ok && jsx_resolved != binder.SYMBOL_ID_NONE)
+	jsx_sym := binder.get_symbol(&p.pb, jsx_resolved)
+	testing.expect(t, jsx_sym != nil && jsx_sym.exports != binder.SYMBOL_TABLE_ID_NONE)
+	_, has_ie_sym := binder.symbol_table_pool_get(&p.pb.tables, jsx_sym.exports, ie_atom)
+	testing.expect(t, has_ie_sym, "resolved JSX namespace from react/jsx-runtime must expose IntrinsicElements")
+}

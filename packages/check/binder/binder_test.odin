@@ -2229,3 +2229,284 @@ test_fc1_default_export_merged_declaration_spaces :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(bag.items), 0)
 	}
 }
+
+@(test)
+test_export_equals_namespace_named_imports_and_reexports :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect_value(t, arena.init(&pa), nil)
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect_value(t, program_binder_init(&pb, &bag, context.allocator), nil)
+	defer program_binder_destroy(&pb)
+
+	// 1. Physical `@types/react` pattern: `export = React` appears BEFORE `declare namespace React`,
+	//    plus `jsx-runtime.d.ts` re-exporting `export { Fragment, JSX } from "./"`.
+	f_react := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "node_modules/@types/react/index.d.ts", `
+		export = React;
+		declare namespace React {
+			function useState<T>(init: T): [T, (v: T) => void];
+			interface ReactElement { type: string; }
+			const Fragment: unique symbol;
+			namespace JSX {
+				interface IntrinsicElements {
+					div: { id?: string };
+				}
+			}
+		}
+		declare const topCheck: typeof useState;
+	`, source.descriptor_dts(.Module))
+
+	f_jsx := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "node_modules/@types/react/jsx-runtime.d.ts", `
+		import * as React from "./";
+		export { Fragment, JSX } from "./";
+		export function jsx(type: string): React.ReactElement;
+	`, source.descriptor_dts(.Module))
+
+	f_app := parse_and_add(t, &pb, &pa, sp.Source_Id(3), "src/App.tsx", `
+		import { useState, type ReactElement } from "react";
+		export const s = useState(0);
+		export type El = ReactElement;
+	`, source.descriptor_ts(.Module))
+
+	// 2. Ambient `@types/node` pattern: `function + namespace + export =`, plus re-exporting ambient module.
+	_ = parse_and_add(t, &pb, &pa, sp.Source_Id(4), "node_modules/@types/node/assert.d.ts", `
+		declare module "node:assert" {
+			function assert(val: unknown): void;
+			namespace assert {
+				function strictEqual(a: unknown, b: unknown): void;
+				interface AssertionError { message: string; }
+			}
+			export = assert;
+		}
+		declare module "assert" {
+			import assert = require("node:assert");
+			export = assert;
+		}
+		declare module "node:test" {
+			function test(name: string): void;
+			namespace test {
+				export { test };
+				export { suite as describe };
+			}
+			namespace test {
+				function suite(name: string): void;
+			}
+			export = test;
+		}
+	`, source.descriptor_dts(.Script))
+
+	f_node_user := parse_and_add(t, &pb, &pa, sp.Source_Id(5), "test/suite.ts", `
+		import { strictEqual, type AssertionError } from "node:assert";
+		import { strictEqual as eq } from "assert";
+		import { describe, test } from "node:test";
+		export { strictEqual, eq, describe, test };
+		export type AE = AssertionError;
+	`, source.descriptor_ts(.Module))
+
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_jsx.id, "./", f_react.id), nil)
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_app.id, "react", f_react.id), nil)
+	testing.expect_value(t, program_binder_link(&pb), nil)
+	testing.expect_value(t, len(bag.items), 0)
+
+	// Verify `react/index.d.ts` exports synthesize `useState`, `ReactElement`, `Fragment`, `JSX`, NOT `default`.
+	use_state_atom, _ := str.interner_lookup(&pb.interner, "useState")
+	react_el_atom, _ := str.interner_lookup(&pb.interner, "ReactElement")
+	frag_atom, _ := str.interner_lookup(&pb.interner, "Fragment")
+	jsx_atom, _ := str.interner_lookup(&pb.interner, "JSX")
+	ie_atom, _ := str.interner_lookup(&pb.interner, "IntrinsicElements")
+
+	us_exp, us_amb := resolve_module_export(&pb, f_react.id, use_state_atom)
+	testing.expect(t, !us_amb && us_exp != SYMBOL_ID_NONE, "useState must resolve via export = React")
+	testing.expect(t, .Function in get_symbol(&pb, us_exp).flags)
+
+	el_exp, el_amb := resolve_module_export(&pb, f_react.id, react_el_atom)
+	testing.expect(t, !el_amb && el_exp != SYMBOL_ID_NONE, "ReactElement must resolve via export = React")
+	testing.expect(t, .Interface in get_symbol(&pb, el_exp).flags)
+
+	def_exp, def_amb := resolve_module_export(&pb, f_react.id, str.ATOM_DEFAULT)
+	testing.expect(t, !def_amb && def_exp == SYMBOL_ID_NONE, "default must NOT be synthesized from export = React")
+
+	// Verify `jsx-runtime.d.ts` `export { Fragment, JSX } from "./"` resolves through to `React.JSX.IntrinsicElements`.
+	jsx_reexp, jsx_amb := resolve_module_export(&pb, f_jsx.id, jsx_atom)
+	testing.expect(t, !jsx_amb && jsx_reexp != SYMBOL_ID_NONE, "JSX re-export from react/jsx-runtime must resolve")
+	jsx_target, jsx_ok := resolve_alias(&pb, jsx_reexp)
+	testing.expect(t, jsx_ok && jsx_target != SYMBOL_ID_NONE)
+	jsx_sym := get_symbol(&pb, jsx_target)
+	testing.expect(t, jsx_sym != nil && jsx_sym.exports != SYMBOL_TABLE_ID_NONE)
+	ie_sym, has_ie := symbol_table_pool_get(&pb.tables, jsx_sym.exports, ie_atom)
+	testing.expect(t, has_ie && ie_sym != SYMBOL_ID_NONE, "JSX.IntrinsicElements must exist on resolved JSX namespace")
+
+	frag_reexp, frag_amb := resolve_module_export(&pb, f_jsx.id, frag_atom)
+	testing.expect(t, !frag_amb && frag_reexp != SYMBOL_ID_NONE)
+	frag_target, frag_ok := resolve_alias(&pb, frag_reexp)
+	testing.expect(t, frag_ok && frag_target != SYMBOL_ID_NONE)
+
+	// Verify `app.tsx` named imports resolve via `resolve_alias`.
+	app_file := get_file(&pb, f_app.id)
+	app_locals := app_file.node_locals[app_file.program.id]
+	app_us_alias, has_app_us := symbol_table_pool_get(&pb.tables, app_locals, use_state_atom)
+	testing.expect(t, has_app_us)
+	app_us_res, app_us_ok := resolve_alias(&pb, app_us_alias)
+	testing.expect(t, app_us_ok && app_us_res == us_exp)
+
+	// Verify zero lexical leakage: `useState` inside `react/index.d.ts` outside `namespace React` must NOT resolve.
+	react_file := get_file(&pb, f_react.id)
+	us_refs := make([dynamic]syntax.Node_Id, context.allocator)
+	defer delete(us_refs)
+	find_ident_ref_nodes(react_file, "useState", &us_refs)
+	testing.expect_value(t, len(us_refs), 1)
+	testing.expect_value(t, resolve_name(&pb, f_react.id, us_refs[0], use_state_atom, SYMBOL_ALL_MASK), SYMBOL_ID_NONE)
+
+	// Verify ambient `node:assert`, `assert`, and `node:test` named imports all materialize & resolve.
+	se_atom, _ := str.interner_lookup(&pb.interner, "strictEqual")
+	eq_atom, _ := str.interner_lookup(&pb.interner, "eq")
+	desc_atom, _ := str.interner_lookup(&pb.interner, "describe")
+	test_atom, _ := str.interner_lookup(&pb.interner, "test")
+
+	node_assert_sym := get_symbol(&pb, get_ambient_module(&pb, "node:assert"))
+	assert_sym := get_symbol(&pb, get_ambient_module(&pb, "assert"))
+	node_test_sym := get_symbol(&pb, get_ambient_module(&pb, "node:test"))
+	testing.expect(t, node_assert_sym != nil && assert_sym != nil && node_test_sym != nil)
+
+	_, has_na_se := symbol_table_pool_get(&pb.tables, node_assert_sym.exports, se_atom)
+	_, has_a_se := symbol_table_pool_get(&pb.tables, assert_sym.exports, se_atom)
+	_, has_nt_desc := symbol_table_pool_get(&pb.tables, node_test_sym.exports, desc_atom)
+	_, has_nt_test := symbol_table_pool_get(&pb.tables, node_test_sym.exports, test_atom)
+	testing.expect(t, has_na_se, "node:assert must expose strictEqual from export = assert")
+	testing.expect(t, has_a_se, "assert must expose strictEqual through require(node:assert) + export = assert")
+	testing.expect(t, has_nt_desc, "node:test must expose describe from export = test")
+	testing.expect(t, has_nt_test, "node:test must expose test from export = test")
+
+	nu_file := get_file(&pb, f_node_user.id)
+	nu_locals := nu_file.node_locals[nu_file.program.id]
+	eq_alias, has_eq_alias := symbol_table_pool_get(&pb.tables, nu_locals, eq_atom)
+	testing.expect(t, has_eq_alias)
+	eq_res, eq_ok := resolve_alias(&pb, eq_alias)
+	testing.expect(t, eq_ok && eq_res != SYMBOL_ID_NONE && (.Function in get_symbol(&pb, eq_res).flags))
+
+	desc_alias, has_desc_alias := symbol_table_pool_get(&pb.tables, nu_locals, desc_atom)
+	testing.expect(t, has_desc_alias)
+	desc_res, desc_ok := resolve_alias(&pb, desc_alias)
+	testing.expect(t, desc_ok && desc_res != SYMBOL_ID_NONE && (.Function in get_symbol(&pb, desc_res).flags))
+}
+
+@(test)
+test_declare_module_augmentation_reexport_and_star_chains :: proc(t: ^testing.T) {
+	pa: arena.Arena
+	testing.expect_value(t, arena.init(&pa), nil)
+	defer arena.destroy(&pa)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {}, context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	pb: Program_Binder
+	testing.expect_value(t, program_binder_init(&pb, &bag, context.allocator), nil)
+	defer program_binder_destroy(&pb)
+
+	// Pattern A (Zustand): relative `declare module '../vanilla'` merging into `src/vanilla.ts`.
+	f_vanilla := parse_and_add(t, &pb, &pa, sp.Source_Id(1), "src/vanilla.ts", `
+		export interface StoreMutators<S, A> {}
+	`, source.descriptor_ts(.Module))
+	f_immer := parse_and_add(t, &pb, &pa, sp.Source_Id(2), "src/middleware/immer.ts", `
+		import type {} from '../vanilla.ts';
+		declare module '../vanilla' {
+			interface StoreMutators<S, A> {
+				['zustand/immer']: S;
+			}
+		}
+	`, source.descriptor_ts(.Module))
+
+	// Pattern B (Astro): `export type * from '@astrojs/runtime/types'` re-exporting `AstroGlobalExtensions`.
+	f_astro_rt := parse_and_add(t, &pb, &pa, sp.Source_Id(3), "node_modules/@astrojs/runtime/dist/types.d.ts", `
+		export interface AstroGlobalExtensions<P> {}
+		export interface AstroGlobal<P> extends AstroGlobalExtensions<P> { props: P; }
+	`, source.descriptor_dts(.Module))
+	f_astro_vite := parse_and_add(t, &pb, &pa, sp.Source_Id(4), "node_modules/@astrojs/vite-plugin-astro/dist/index.d.ts", `
+		export type * from '@astrojs/runtime/types';
+	`, source.descriptor_dts(.Module))
+	f_astro_ctx := parse_and_add(t, &pb, &pa, sp.Source_Id(5), "node_modules/astro/dist/types/public/context.d.ts", `
+		export type { AstroGlobal } from '@astrojs/vite-plugin-astro';
+		declare module '@astrojs/vite-plugin-astro' {
+			interface AstroGlobalExtensions<P> {
+				url: string;
+				site: string | undefined;
+			}
+		}
+	`, source.descriptor_dts(.Module))
+
+	// Pattern C (Vitest + jest-dom): named re-export alias `export { a4 as Assertion } from './chunks/config'`.
+	f_vitest_cfg := parse_and_add(t, &pb, &pa, sp.Source_Id(6), "node_modules/vitest/dist/chunks/config.d.ts", `
+		interface Assertion<R, T> { toBe(x: T): R; }
+		export type { Assertion as a4 };
+	`, source.descriptor_dts(.Module))
+	f_vitest_idx := parse_and_add(t, &pb, &pa, sp.Source_Id(7), "node_modules/vitest/dist/index.d.ts", `
+		export { a4 as Assertion } from './chunks/config.js';
+	`, source.descriptor_dts(.Module))
+	f_jest_dom := parse_and_add(t, &pb, &pa, sp.Source_Id(8), "node_modules/@testing-library/jest-dom/types/vitest.d.ts", `
+		import 'vitest';
+		declare module 'vitest' {
+			interface Assertion<R, T> {
+				toBeInTheDocument(): R;
+			}
+		}
+	`, source.descriptor_dts(.Module))
+
+	// Pattern D: cyclic `export *` + augmentation must terminate cleanly without infinite recursion.
+	f_cyc_a := parse_and_add(t, &pb, &pa, sp.Source_Id(9), "src/cyc_a.ts", `
+		export * from './cyc_b';
+	`, source.descriptor_ts(.Module))
+	f_cyc_b := parse_and_add(t, &pb, &pa, sp.Source_Id(10), "src/cyc_b.ts", `
+		export * from './cyc_a';
+	`, source.descriptor_ts(.Module))
+	f_cyc_aug := parse_and_add(t, &pb, &pa, sp.Source_Id(11), "src/cyc_aug.ts", `
+		import './cyc_a';
+		declare module './cyc_a' {
+			interface AddedOnCycle { ok: boolean; }
+		}
+	`, source.descriptor_ts(.Module))
+
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_immer.id, "../vanilla.ts", f_vanilla.id), nil)
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_immer.id, "../vanilla", f_vanilla.id), nil)
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_astro_vite.id, "@astrojs/runtime/types", f_astro_rt.id), nil)
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_astro_ctx.id, "@astrojs/vite-plugin-astro", f_astro_vite.id), nil)
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_vitest_idx.id, "./chunks/config.js", f_vitest_cfg.id), nil)
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_jest_dom.id, "vitest", f_vitest_idx.id), nil)
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_cyc_a.id, "./cyc_b", f_cyc_b.id), nil)
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_cyc_b.id, "./cyc_a", f_cyc_a.id), nil)
+	testing.expect_value(t, program_binder_set_module_edge(&pb, f_cyc_aug.id, "./cyc_a", f_cyc_a.id), nil)
+
+	testing.expect_value(t, program_binder_link(&pb), nil)
+	testing.expect_value(t, len(bag.items), 0)
+
+	// Verify A: `StoreMutators` in `vanilla.ts` merged both declarations.
+	sm_atom, _ := str.interner_lookup(&pb.interner, "StoreMutators")
+	sm_sym_id, sm_amb := resolve_module_export(&pb, f_vanilla.id, sm_atom)
+	testing.expect(t, !sm_amb && sm_sym_id != SYMBOL_ID_NONE)
+	testing.expect_value(t, symbol_decl_count(&pb, get_symbol(&pb, sm_sym_id)), 2)
+
+	// Verify B: `AstroGlobalExtensions` in `@astrojs/runtime` merged the augmentation from `astro/context.d.ts`!
+	age_atom, _ := str.interner_lookup(&pb.interner, "AstroGlobalExtensions")
+	age_rt_id, age_amb := resolve_module_export(&pb, f_astro_rt.id, age_atom)
+	testing.expect(t, !age_amb && age_rt_id != SYMBOL_ID_NONE)
+	testing.expect_value(t, symbol_decl_count(&pb, get_symbol(&pb, age_rt_id)), 2)
+
+	// Verify C: `Assertion` in `vitest/dist/chunks/config.d.ts` merged `toBeInTheDocument` from `jest-dom`!
+	assert_atom, _ := str.interner_lookup(&pb.interner, "Assertion")
+	cfg_file := get_file(&pb, f_vitest_cfg.id)
+	cfg_locals := cfg_file.node_locals[cfg_file.program.id]
+	orig_assert_id, has_orig_assert := symbol_table_pool_get(&pb.tables, cfg_locals, assert_atom)
+	testing.expect(t, has_orig_assert)
+	orig_assert_sym := get_symbol(&pb, get_canonical_symbol(&pb, orig_assert_id))
+	testing.expect_value(t, symbol_decl_count(&pb, orig_assert_sym), 2)
+
+	// Verify D: `AddedOnCycle` was cleanly attached to `cyc_a`.
+	added_atom, _ := str.interner_lookup(&pb.interner, "AddedOnCycle")
+	added_id, added_amb := resolve_module_export(&pb, f_cyc_a.id, added_atom)
+	testing.expect(t, !added_amb && added_id != SYMBOL_ID_NONE)
+}

@@ -796,37 +796,65 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 		}
 	}
 
-	// Pass 4: Module augmentations (`declare module "spec" {}` inside external modules).
+	// Pass 4a: Materialize `export * from "..."` inside ambient `declare module "..."` blocks
+	// before module augmentations so augmentations targeting re-exported ambient symbols merge
+	// into the original declaration symbol.
+	if err := _expand_ambient_star_exports(pb); err != nil {
+		return err
+	}
+
+	// Pass 4b: Module augmentations (`declare module "spec" {}` inside external modules).
+	// Follows direct exports, `export *` / `export type *` chains, `export = <Namespace>`, and
+	// re-export aliases (`export { a4 as Assertion } from './chunk'`) to merge into the original
+	// declaration symbol (e.g. vitest `Assertion`, Astro `AstroGlobalExtensions`, React `CSSProperties`).
+	has_augmentations := false
 	for i in 0 ..< len(pb.files) {
 		f := &pb.files[i]
 		for entry in f.ambient_modules {
 			if !entry.is_augmentation {
 				continue
 			}
+			has_augmentations = true
 			// Prefer resolved physical target file module symbol.
 			if target_file_id, has_edge := program_binder_get_module_edge(pb, f.file_id, entry.specifier); has_edge {
 				target_file := get_file(pb, target_file_id)
 				if target_file != nil && target_file.module_symbol != SYMBOL_ID_NONE {
-					if err := _merge_symbols(pb, target_file.module_symbol, entry.symbol_id); err != nil {
+					if err := _merge_module_augmentation(pb, target_file_id, target_file.module_symbol, entry.symbol_id); err != nil {
 						return err
 					}
 					continue
 				}
 			}
-			// Fallback: merge into existing or new ambient module entry.
+			// Fallback: merge into existing ambient module (following re-export aliases) or register new ambient module.
+			if existing_amb := get_ambient_module(pb, entry.specifier); existing_amb != SYMBOL_ID_NONE {
+				if err := _merge_module_augmentation(pb, FILE_ID_NONE, existing_amb, entry.symbol_id); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := _register_ambient_module(pb, entry.specifier, entry.symbol_id); err != nil {
 				return err
 			}
 		}
 	}
 
-	// Pass 5: Materialize `export * from "..."` inside ambient `declare module "..."` blocks
-	// and unambiguous physical external modules directly into each owner module symbol's exports
-	// table (pay-for-what-you-use: skipped when absent).
-	if err := _expand_ambient_star_exports(pb); err != nil {
+	// Pass 5a: Re-run ambient star expansion only if augmentations may have added new ambient exports.
+	if has_augmentations {
+		if err := _expand_ambient_star_exports(pb); err != nil {
+			return err
+		}
+	}
+
+	// Pass 5b: Materialize unambiguous physical `export *` / `export type *` into each owner module's exports table.
+	if err := _expand_physical_star_exports(pb); err != nil {
 		return err
 	}
-	if err := _expand_physical_star_exports(pb); err != nil {
+
+	// Pass 5c: Materialize `export = <Namespace>` / `export = <Fn & Namespace>` members into
+	// module export tables (for both physical files like `@types/react/index.d.ts` and ambient
+	// modules like `node:assert`, `node:test`) so ESM named imports, namespace imports, and
+	// re-exports (`export { Fragment, JSX } from "./"`) resolve cleanly.
+	if err := _expand_export_assignment_exports(pb); err != nil {
 		return err
 	}
 
@@ -837,6 +865,229 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 	}
 
 	pb.linked = true
+	return nil
+}
+
+@(private = "file")
+_EXPORT_EQ_NAMESPACE_FLAGS :: Check_Symbol_Flags{
+	.Value_Module,
+	.Namespace_Module,
+	.Regular_Enum,
+	.Const_Enum,
+}
+
+@(private = "file", require_results)
+_resolve_export_assignment_target :: proc(
+	pb: ^Program_Binder,
+	eq_sym_id: Symbol_Id,
+	state: ^_Resolve_State,
+) -> Symbol_Id {
+	if eq_sym_id == SYMBOL_ID_NONE {
+		return SYMBOL_ID_NONE
+	}
+	resolved_id, ok := _resolve_alias_rec(pb, eq_sym_id, state)
+	if !ok || resolved_id == SYMBOL_ID_NONE {
+		return SYMBOL_ID_NONE
+	}
+	canon := get_canonical_symbol(pb, resolved_id)
+	target := get_symbol(pb, canon)
+	if target == nil || target.exports == SYMBOL_TABLE_ID_NONE || (target.flags & _EXPORT_EQ_NAMESPACE_FLAGS) == {} {
+		return SYMBOL_ID_NONE
+	}
+	return canon
+}
+
+@(private = "file", require_results)
+_merge_module_augmentation :: proc(
+	pb: ^Program_Binder,
+	target_file_id: File_Id,
+	target_mod_id_in: Symbol_Id,
+	aug_sym_id_in: Symbol_Id,
+) -> mem.Allocator_Error {
+	target_mod_id := get_canonical_symbol(pb, target_mod_id_in)
+	aug_sym_id := get_canonical_symbol(pb, aug_sym_id_in)
+	if target_mod_id == SYMBOL_ID_NONE || aug_sym_id == SYMBOL_ID_NONE || target_mod_id == aug_sym_id {
+		return nil
+	}
+
+	target_mod := get_symbol(pb, target_mod_id)
+	aug_sym := get_symbol(pb, aug_sym_id)
+	if target_mod == nil || aug_sym == nil {
+		return nil
+	}
+
+	aug_exports := aug_sym.exports
+	if aug_exports != SYMBOL_TABLE_ID_NONE {
+		if target_mod.exports == SYMBOL_TABLE_ID_NONE {
+			tbl, t_err := symbol_table_pool_alloc(&pb.tables)
+			if t_err != nil {
+				return t_err
+			}
+			pb.symbols[target_mod_id].exports = tbl
+		}
+
+		eq_atom, has_eq := str.interner_lookup(&pb.interner, "export=")
+		aug_count := len(symbol_table_pool_entries(&pb.tables, aug_exports))
+		for idx in 0 ..< aug_count {
+			// Re-fetch entry on each iteration in case `pb.tables` grows during merge.
+			entry := symbol_table_pool_entries(&pb.tables, aug_exports)[idx]
+			src_sym_id := get_canonical_symbol(pb, entry.sym)
+			if src_sym_id == SYMBOL_ID_NONE {
+				continue
+			}
+
+			existing_id := SYMBOL_ID_NONE
+			if target_file_id != FILE_ID_NONE {
+				rstate: _Resolve_State
+				exp_sym, amb := _resolve_module_export_rec(pb, target_file_id, entry.key, &rstate, false)
+				if !amb {
+					existing_id = exp_sym
+				}
+			} else {
+				target_exports := pb.symbols[target_mod_id].exports
+				if target_exports != SYMBOL_TABLE_ID_NONE {
+					if direct, ok := symbol_table_pool_get(&pb.tables, target_exports, entry.key); ok {
+						existing_id = get_canonical_symbol(pb, direct)
+					} else if has_eq && entry.key != str.ATOM_DEFAULT && entry.key != eq_atom {
+						if eq_sym, has_eq_sym := symbol_table_pool_get(&pb.tables, target_exports, eq_atom); has_eq_sym {
+							rstate: _Resolve_State
+							if eq_target_id := _resolve_export_assignment_target(pb, eq_sym, &rstate); eq_target_id != SYMBOL_ID_NONE {
+								if eq_target := get_symbol(pb, eq_target_id); eq_target != nil && eq_target.exports != SYMBOL_TABLE_ID_NONE {
+									if exp_id, found := symbol_table_pool_get(&pb.tables, eq_target.exports, entry.key); found {
+										existing_id = get_canonical_symbol(pb, exp_id)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			if existing_id != SYMBOL_ID_NONE {
+				// Follow re-export / local-export alias chains (e.g. `export { a4 as Assertion } from './chunk'`)
+				// so the augmentation merges directly into the canonical original declaration symbol.
+				astate: _Resolve_State
+				if resolved, ok := _resolve_alias_rec(pb, existing_id, &astate); ok && resolved != SYMBOL_ID_NONE {
+					existing_id = get_canonical_symbol(pb, resolved)
+				}
+				if err := _merge_symbols(pb, existing_id, src_sym_id); err != nil {
+					return err
+				}
+			} else {
+				target_exports := pb.symbols[target_mod_id].exports
+				if err := symbol_table_pool_set(&pb.tables, target_exports, entry.key, src_sym_id); err != nil {
+					return err
+				}
+				if sym := get_symbol(pb, src_sym_id); sym != nil && sym.parent == SYMBOL_ID_NONE {
+					sym.parent = target_mod_id
+				}
+			}
+		}
+	}
+
+	pb.symbols[aug_sym_id].merged_into = target_mod_id
+	return nil
+}
+
+@(private = "file", require_results)
+_copy_export_assignment_members :: proc(
+	pb: ^Program_Binder,
+	mod_sym_id: Symbol_Id,
+	target_sym_id: Symbol_Id,
+	eq_atom: str.Atom,
+	has_eq: bool,
+) -> mem.Allocator_Error {
+	mod_sym := get_symbol(pb, mod_sym_id)
+	target_sym := get_symbol(pb, target_sym_id)
+	if mod_sym == nil || target_sym == nil || target_sym.exports == SYMBOL_TABLE_ID_NONE {
+		return nil
+	}
+	if mod_sym.exports == SYMBOL_TABLE_ID_NONE {
+		tbl, t_err := symbol_table_pool_alloc(&pb.tables)
+		if t_err != nil {
+			return t_err
+		}
+		pb.symbols[mod_sym_id].exports = tbl
+	}
+	dst_table := pb.symbols[mod_sym_id].exports
+	src_table := target_sym.exports
+	if dst_table == src_table {
+		return nil
+	}
+
+	src_len := len(symbol_table_pool_entries(&pb.tables, src_table))
+	for idx in 0 ..< src_len {
+		// Re-fetch entry on each iteration in case `pb.tables` grows during insertion.
+		entry := symbol_table_pool_entries(&pb.tables, src_table)[idx]
+		if entry.key == str.ATOM_DEFAULT {
+			continue
+		}
+		if has_eq && entry.key == eq_atom {
+			continue
+		}
+		if _, exists := symbol_table_pool_get(&pb.tables, dst_table, entry.key); exists {
+			continue
+		}
+		src_sym_id := get_canonical_symbol(pb, entry.sym)
+		if src_sym_id == SYMBOL_ID_NONE {
+			continue
+		}
+		if err := symbol_table_pool_set(&pb.tables, dst_table, entry.key, src_sym_id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_expand_export_assignment_exports :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
+	eq_atom, has_eq := str.interner_lookup(&pb.interner, "export=")
+	if !has_eq {
+		return nil
+	}
+
+	// 1. Physical external modules with top-level `export = <Namespace>`.
+	for i in 0 ..< len(pb.files) {
+		f := &pb.files[i]
+		if f.export_assignment == SYMBOL_ID_NONE || f.module_symbol == SYMBOL_ID_NONE {
+			continue
+		}
+		state: _Resolve_State
+		target_id := _resolve_export_assignment_target(pb, f.export_assignment, &state)
+		if target_id == SYMBOL_ID_NONE {
+			continue
+		}
+		mod_id := get_canonical_symbol(pb, f.module_symbol)
+		if err := _copy_export_assignment_members(pb, mod_id, target_id, eq_atom, has_eq); err != nil {
+			return err
+		}
+	}
+
+	// 2. Ambient modules (`declare module "node:assert" { ... export = assert; }`).
+	if pb.ambient_modules != SYMBOL_TABLE_ID_NONE {
+		amb_count := len(symbol_table_pool_entries(&pb.tables, pb.ambient_modules))
+		for idx in 0 ..< amb_count {
+			entry := symbol_table_pool_entries(&pb.tables, pb.ambient_modules)[idx]
+			amb_id := get_canonical_symbol(pb, entry.sym)
+			amb_sym := get_symbol(pb, amb_id)
+			if amb_sym == nil || amb_sym.exports == SYMBOL_TABLE_ID_NONE {
+				continue
+			}
+			eq_sym, found_eq := symbol_table_pool_get(&pb.tables, amb_sym.exports, eq_atom)
+			if !found_eq {
+				continue
+			}
+			state: _Resolve_State
+			target_id := _resolve_export_assignment_target(pb, eq_sym, &state)
+			if target_id == SYMBOL_ID_NONE {
+				continue
+			}
+			if err := _copy_export_assignment_members(pb, amb_id, target_id, eq_atom, has_eq); err != nil {
+				return err
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -1860,16 +2111,23 @@ resolve_name :: proc "contextless" (
 			if sc.exports_sym != SYMBOL_ID_NONE {
 				if cont := _resolve_canonical_ptr(syms_ptr, syms_len, sc.exports_sym); cont != nil && cont.exports != SYMBOL_TABLE_ID_NONE {
 					if sym_id, ok := _resolve_table_get(tables_ptr, tables_len, cont.exports, name, hash_mul); ok {
-						// Do not leak star-exported symbols materialized from OTHER modules into
-						// a file's own lexical scope (`export * from "./a"` only exports externally).
+						// Do not leak star-exported or `export = <Namespace>` materialized symbols
+						// into a module's own lexical scope (`export *` / `export =` only export externally).
 						is_foreign_star_export := false
-						if intrinsics.unlikely(len(f.star_exports) > 0 && sc.exports_sym == f.module_symbol) {
+						if intrinsics.unlikely(
+							(sc.exports_sym == f.module_symbol && (len(f.star_exports) > 0 || f.export_assignment != SYMBOL_ID_NONE)) ||
+							(len(f.ambient_modules) > 0 && sc.exports_sym != f.module_symbol),
+						) {
 							if sym_ptr := _resolve_canonical_ptr(syms_ptr, syms_len, sym_id); sym_ptr != nil {
 								p := sym_ptr.parent
 								if p != SYMBOL_ID_NONE && int(p) < syms_len && syms_ptr[p].merged_into != SYMBOL_ID_NONE {
 									p = _canonicalize_symbol_slow(syms_ptr, syms_len, p)
 								}
-								if p != cont.id {
+								if sc.exports_sym == f.module_symbol {
+									if p != cont.id {
+										is_foreign_star_export = true
+									}
+								} else if p != SYMBOL_ID_NONE && p != cont.id {
 									is_foreign_star_export = true
 								}
 							}
@@ -1971,6 +2229,18 @@ _resolve_module_export_rec :: proc(
 	if mod_sym != nil && mod_sym.exports != SYMBOL_TABLE_ID_NONE {
 		if direct, ok := symbol_table_pool_get(&pb.tables, mod_sym.exports, export_name); ok {
 			return get_canonical_symbol(pb, direct), false
+		}
+	}
+
+	// 1b. Named export synthesis from `export = <Namespace>` / `export = <Fn & Namespace>`
+	// (e.g. `@types/react/index.d.ts`: `export = React; declare namespace React { ... }`).
+	if export_name != str.ATOM_DEFAULT && f.export_assignment != SYMBOL_ID_NONE {
+		if eq_target_id := _resolve_export_assignment_target(pb, f.export_assignment, state); eq_target_id != SYMBOL_ID_NONE {
+			if eq_target := get_symbol(pb, eq_target_id); eq_target != nil && eq_target.exports != SYMBOL_TABLE_ID_NONE {
+				if exp_id, ok := symbol_table_pool_get(&pb.tables, eq_target.exports, export_name); ok {
+					return get_canonical_symbol(pb, exp_id), false
+				}
+			}
 		}
 	}
 
@@ -2248,10 +2518,19 @@ _lookup_external_export :: proc(
 			if exp_id, ok := symbol_table_pool_get(&pb.tables, mod.exports, export_name); ok {
 				return get_canonical_symbol(pb, exp_id)
 			}
-			if fallback_export_assignment {
-				if eq_atom, ok := str.interner_lookup(&pb.interner, "export="); ok {
-					if eq_sym, found := symbol_table_pool_get(&pb.tables, mod.exports, eq_atom); found {
+			if eq_atom, ok := str.interner_lookup(&pb.interner, "export="); ok {
+				if eq_sym, found := symbol_table_pool_get(&pb.tables, mod.exports, eq_atom); found {
+					if fallback_export_assignment {
 						return get_canonical_symbol(pb, eq_sym)
+					}
+					if export_name != str.ATOM_DEFAULT && export_name != eq_atom {
+						if eq_target_id := _resolve_export_assignment_target(pb, eq_sym, state); eq_target_id != SYMBOL_ID_NONE {
+							if eq_target := get_symbol(pb, eq_target_id); eq_target != nil && eq_target.exports != SYMBOL_TABLE_ID_NONE {
+								if exp_id, exp_ok := symbol_table_pool_get(&pb.tables, eq_target.exports, export_name); exp_ok {
+									return get_canonical_symbol(pb, exp_id)
+								}
+							}
+						}
 					}
 				}
 			}

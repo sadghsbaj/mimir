@@ -11,6 +11,7 @@ import "mimir:arena"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
+import libs "mimir_check:libs"
 import lint_core "mimir_lint:core"
 import lint_plugin "mimir_lint:plugin"
 import lint_unused "mimir_lint:unused"
@@ -372,6 +373,11 @@ _run_lint_with_config :: proc(
 			if p, owned, ok := _resolve_path_from_dir(cfg.project_root, cfg.check.lib_dir, allocator); ok {
 				lib_dir = p
 				lib_dir_owned = owned
+			}
+		} else if len(cfg.project_root) > 0 {
+			if nm_lib, ok := libs.detect_node_modules_lib_dir(cfg.project_root, allocator); ok {
+				lib_dir = nm_lib
+				lib_dir_owned = true
 			}
 		}
 	}

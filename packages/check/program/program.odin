@@ -21,6 +21,9 @@ import libs "mimir_check:libs"
 import resolver "mimir_check:resolver"
 import tsconfig "mimir_check:tsconfig"
 
+// Hard cap on discovered user/imported/type-def files in a single Program BFS pass to prevent OOM on runaway graphs.
+MAX_PROGRAM_FILES :: 50_000
+
 // Role of a loaded file within a frozen Program graph.
 Program_File_Kind :: enum u8 {
 	Root     = 0,
@@ -641,6 +644,9 @@ program_resolve_tsconfig_type_defs :: proc(
 				continue
 			}
 			rm := resolver.resolve_type_reference_directive(&res, tname, types_anchor)
+			if !resolver.resolved_is_found(rm) && strings.index_byte(tname, '/') >= 0 {
+				rm = resolver.resolve_module(&res, types_anchor, tname, .Type_Import)
+			}
 			if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
 				target_path := _norm_owned(a, rm.resolved_path)
 				if _, dup := seen[target_path]; !dup {
@@ -1545,6 +1551,9 @@ _load_files_internal :: proc(
 				continue
 			}
 			rm := resolver.resolve_type_reference_directive(&res, tname, types_anchor)
+			if !resolver.resolved_is_found(rm) && strings.index_byte(tname, '/') >= 0 {
+				rm = resolver.resolve_module(&res, types_anchor, tname, .Type_Import)
+			}
 			if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
 				target_path := _norm_owned(&p.arena, rm.resolved_path)
 				_, _ = _enqueue_user_file(
@@ -1585,7 +1594,7 @@ _load_files_internal :: proc(
 	can_parallel_fs := (fs.user_data == nil) || (fs.read_file == _mem_vfs_read_file)
 
 	// Overlap cold `lib.*.d.ts` disk/embedded read+parse on a background thread while parsing user files!
-	use_embedded := cfg.use_embedded_libs && len(cfg.lib_dir) == 0 && vfs_lib_reader == nil
+	use_embedded := cfg.use_embedded_libs && vfs_lib_reader == nil
 	bg_lib_task: _Bg_Lib_Task
 	bg_lib_thread: ^thread.Thread
 	bg_lib_started := false
@@ -3590,6 +3599,9 @@ _enqueue_user_file :: proc(
 ) {
 	if existing, ok := path_to_idx[norm_path]; ok {
 		return existing, false
+	}
+	if len(pending) >= MAX_PROGRAM_FILES {
+		return -1, false
 	}
 
 	edges, e_err := make([dynamic]_Pending_Edge, 0, 4, allocator)

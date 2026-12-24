@@ -1,7 +1,9 @@
 package libs
 
 import "base:runtime"
+import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:thread"
@@ -272,4 +274,131 @@ test_embedded_libs_all_entries_decompress_and_parse_zero_errors :: proc(t: ^test
 	testing.expect_value(t, len(bag.items), 0)
 	testing.expect_value(t, len(set.units), n)
 	testing.expect_value(t, cache_count(&cache), n)
+}
+
+@(test)
+test_ts7_empty_lib_dir_detection_and_shim_fallback :: proc(t: ^testing.T) {
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-ts7-lib-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove_all(tmp_dir)
+
+	// 1. TypeScript 7.x layout: `node_modules/typescript/lib/` exists with `tsc.js` + `getExePath.js`,
+	//    but ZERO `lib.*.d.ts` files.
+	ts7_lib := fmt.tprintf("%s/node_modules/typescript/lib", tmp_dir)
+	testing.expect_value(t, os.make_directory_all(ts7_lib), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/tsc.js", ts7_lib), "// ts7 shim\n"), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/getExePath.js", ts7_lib), "export default function(){}\n"), nil)
+
+	testing.expect(t, !dir_has_ts_libs(ts7_lib, context.allocator), "TS 7.x shim dir without lib.es5.d.ts must not be treated as valid lib_dir")
+
+	det0, ok0 := detect_node_modules_lib_dir(tmp_dir, context.allocator)
+	defer if ok0 { delete(det0, context.allocator) }
+	testing.expect(t, !ok0, "TS 7.x without hoisted platform package must fall back cleanly to embedded libs")
+
+	// Even when a caller passes the TS 7.x shim dir directly (e.g. `packages/lint`), `cache_init`
+	// detects the TS 7.x shim and transparently loads the embedded official lib bundle.
+	cache: Lib_Cache
+	testing.expect_value(t, cache_init(&cache, Lib_Cache_Options{
+		lib_dir           = ts7_lib,
+		use_embedded_libs = false,
+	}, context.allocator), nil)
+	defer cache_destroy(&cache)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+	defer diag.bag_destroy(&bag)
+
+	roots := [1]string{"ES2022"}
+	set := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+	defer lib_set_destroy(&set, context.allocator)
+	testing.expect(t, !set.has_errors, "TS 7.x shim fallback must load embedded ES2022 with zero errors")
+	testing.expect_value(t, len(bag.items), 0)
+	testing.expect(t, _embedded_index_of_unit(&set, "lib.es5.d.ts") >= 0)
+
+	// 2. Hoisted TS 7.x platform package (`node_modules/@typescript/typescript-linux-x64/lib/lib.es5.d.ts`).
+	plat_lib := fmt.tprintf("%s/node_modules/@typescript/typescript-linux-x64/lib", tmp_dir)
+	testing.expect_value(t, os.make_directory_all(plat_lib), nil)
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/lib.es5.d.ts", plat_lib), "interface Object {}\n"), nil)
+
+	det1, ok1 := detect_node_modules_lib_dir(tmp_dir, context.allocator)
+	defer if ok1 { delete(det1, context.allocator) }
+	testing.expect(t, ok1, "hoisted @typescript/typescript-linux-x64/lib must be detected")
+	testing.expect(t, strings.has_suffix(det1, "typescript-linux-x64/lib"))
+
+	// 3. Classic TS 5.x/6.x layout (`node_modules/typescript/lib/lib.es5.d.ts`) takes precedence.
+	testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/lib.es5.d.ts", ts7_lib), "interface Object {}\n"), nil)
+	det2, ok2 := detect_node_modules_lib_dir(tmp_dir, context.allocator)
+	defer if ok2 { delete(det2, context.allocator) }
+	testing.expect(t, ok2, "classic node_modules/typescript/lib with lib.es5.d.ts must be detected")
+	testing.expect(t, strings.has_suffix(det2, "typescript/lib"))
+}
+
+@(test)
+test_per_file_embedded_fallback_for_missing_disk_libs :: proc(t: ^testing.T) {
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-partial-lib-*", context.allocator)
+	testing.expect_value(t, tmp_err, nil)
+	defer delete(tmp_dir, context.allocator)
+	defer _ = os.remove_all(tmp_dir)
+
+	// Partial disk lib_dir mimicking TS 5.9 (has lib.es5.d.ts + lib.esnext.d.ts referencing es2025.iterator,
+	// but lacks lib.es2025.iterator.d.ts on disk).
+	testing.expect_value(t, os.write_entire_file(
+		fmt.tprintf("%s/lib.es5.d.ts", tmp_dir),
+		"interface CustomDiskMarker { diskFlag: boolean; }\ninterface Object {}\n",
+	), nil)
+	testing.expect_value(t, os.write_entire_file(
+		fmt.tprintf("%s/lib.esnext.d.ts", tmp_dir),
+		"/// <reference lib=\"es5\" />\n/// <reference lib=\"es2025.iterator\" />\n",
+	), nil)
+
+	// 1. Strict disk-only mode (`use_embedded_libs = false`) still reports missing lib.es2025.iterator.d.ts.
+	{
+		cache: Lib_Cache
+		testing.expect_value(t, cache_init(&cache, Lib_Cache_Options{
+			lib_dir           = tmp_dir,
+			use_embedded_libs = false,
+		}, context.allocator), nil)
+		defer cache_destroy(&cache)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		roots := [1]string{"esnext"}
+		set := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+		defer lib_set_destroy(&set, context.allocator)
+		testing.expect(t, set.has_errors, "disk-only mode must report missing lib.es2025.iterator.d.ts")
+		testing.expect(t, len(bag.items) > 0)
+	}
+
+	// 2. Per-file fallback mode (`use_embedded_libs = true` with `lib_dir != ""`) reads lib.es5.d.ts
+	//    from disk AND falls back to the embedded bundle for missing lib.es2025.iterator.d.ts!
+	{
+		cache: Lib_Cache
+		testing.expect_value(t, cache_init(&cache, Lib_Cache_Options{
+			lib_dir           = tmp_dir,
+			use_embedded_libs = true,
+		}, context.allocator), nil)
+		defer cache_destroy(&cache)
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
+		defer diag.bag_destroy(&bag)
+
+		roots := [1]string{"esnext"}
+		set := cache_load_libs(&cache, roots[:], context.allocator, &bag)
+		defer lib_set_destroy(&set, context.allocator)
+
+		testing.expect(t, !set.has_errors, "per-file embedded fallback must resolve missing lib.es2025.iterator.d.ts cleanly")
+		testing.expect_value(t, len(bag.items), 0)
+		testing.expect(t, _set_declares_interface_member(&set, "CustomDiskMarker", "diskFlag"), "disk lib.es5.d.ts must still take priority")
+		testing.expect(t, _embedded_index_of_unit(&set, "lib.es2025.iterator.d.ts") >= 0, "missing lib.es2025.iterator.d.ts must load from embedded bundle")
+		testing.expect(t, _set_declares_interface_member(&set, "IteratorObject", ""), "IteratorObject from embedded lib.es2025.iterator.d.ts must be parsed")
+
+		// Direct single-file `cache_load_lib` also falls back per-file to embedded bundle.
+		f16_unit, f16_ok := cache_load_lib(&cache, "es2025.float16", &bag)
+		testing.expect(t, f16_ok && f16_unit != nil)
+		testing.expect(t, _unit_declares_interface_member(f16_unit, "Float16Array", ""))
+	}
 }

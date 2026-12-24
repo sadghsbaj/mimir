@@ -179,13 +179,9 @@ _run_check_with_config :: proc(
 			return .Usage_Or_Config
 		}
 	} else if len(cfg.project_root) > 0 {
-		if nm_lib, join_err := os.join_path({cfg.project_root, "node_modules", "typescript", "lib"}, allocator); join_err == .None {
-			if os.is_directory(nm_lib) {
-				lib_dir = nm_lib
-				lib_dir_owned = true
-			} else {
-				delete(nm_lib, allocator)
-			}
+		if nm_lib, ok := libs.detect_node_modules_lib_dir(cfg.project_root, allocator); ok {
+			lib_dir = nm_lib
+			lib_dir_owned = true
 		}
 	}
 
@@ -230,7 +226,7 @@ _run_check_with_config :: proc(
 		base_dir                     = cfg.project_root,
 		lib_dir                      = lib_dir,
 		use_builtin_prelude          = false,
-		use_embedded_libs            = len(lib_dir) == 0,
+		use_embedded_libs            = len(cfg.check.lib_dir) == 0,
 		emit_unresolved_module_diags = true,
 		extra_source_extensions      = extra_exts_buf[:extra_exts_len],
 		extra_ambient_sources        = ambient_buf[:ambient_len],
@@ -1398,7 +1394,7 @@ _run_multi_project_check :: proc(
 	if len(project_configs) > 1 && (len(base_load_cfg.lib_dir) > 0 || base_load_cfg.use_embedded_libs || base_load_cfg.use_builtin_prelude) {
 		if libs.cache_init(&shared_lib_cache, libs.Lib_Cache_Options{
 			lib_dir           = base_load_cfg.lib_dir,
-			use_embedded_libs = base_load_cfg.use_embedded_libs && len(base_load_cfg.lib_dir) == 0,
+			use_embedded_libs = base_load_cfg.use_embedded_libs,
 		}, allocator) == nil {
 			shared_cache_ptr = &shared_lib_cache
 		}
