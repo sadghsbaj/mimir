@@ -21,6 +21,7 @@ TEMPLATE_CROSS_PRODUCT_CAP :: 100_000
 TUPLE_DISTRIBUTION_CAP :: 256
 MAX_TUPLE_ELEMENTS :: 10_000
 MAX_TEMPLATE_STRING_BYTES :: 262_144
+MAX_TEMPLATE_LITERAL_PLACEHOLDERS :: 512
 MAX_MAPPED_EVAL_DEPTH :: 16
 MAX_RECURSIVE_MAPPED_EVAL_DEPTH :: 2
 MAX_CHECKER_TYPES :: 1_000_000
@@ -2461,6 +2462,16 @@ eval_mapped_type :: proc(
 		_merge_overlapping_literal_mapped_keys(c, &keys)
 	}
 
+	remapped_prop_idx: map[str.Atom]int
+	if data.name_type != ct.TYPE_NONE && len(keys) > 32 {
+		if m, m_err := make(map[str.Atom]int, len(keys), c.heap_alloc); m_err == nil {
+			remapped_prop_idx = m
+		}
+	}
+	defer if remapped_prop_idx.allocator.procedure != nil {
+		delete(remapped_prop_idx)
+	}
+
 	for k in keys {
 		if _should_abort_instantiation(c, hits_before) {
 			if md_abort := ct.store_mapped(&c.store, mapped_id); md_abort != nil {
@@ -2599,9 +2610,30 @@ eval_mapped_type :: proc(
 					prop_val = _strip_undefined(c, prop_val)
 				}
 			}
-			// Without `as NameType` key remapping, keys are already unique -> skip O(N^2) linear scan!
+			// Without `as NameType` key remapping, keys are already unique -> O(1) push!
+			// With `as NameType`, use O(1) hash map when > 32 keys to avoid O(N^2) scans.
 			if data.name_type != ct.TYPE_NONE {
-				if existing, exists := member_builder_find_prop(c, mb_mark, prop_atom); exists {
+				if remapped_prop_idx.allocator.procedure == nil &&
+					(len(c.member_builder.props) - mb_mark.props_base) >= 32 {
+					cur_props := c.member_builder.props[mb_mark.props_base:]
+					if m, m_err := make(map[str.Atom]int, max(64, len(cur_props) * 2), c.heap_alloc); m_err == nil {
+						for ep, idx in cur_props {
+							m[ep.name] = idx
+						}
+						remapped_prop_idx = m
+					}
+				}
+				existing: ^ct.Prop_Info
+				exists := false
+				if remapped_prop_idx.allocator.procedure != nil {
+					if rel_idx, ok := remapped_prop_idx[prop_atom]; ok {
+						existing = &c.member_builder.props[mb_mark.props_base + rel_idx]
+						exists = true
+					}
+				} else {
+					existing, exists = member_builder_find_prop(c, mb_mark, prop_atom)
+				}
+				if exists {
 					// Colliding `as`-remapped keys union their value types and combine Optional/Readonly
 					// modifiers with OR (matching `tsgo`).
 					if existing.type_id != prop_val {
@@ -2615,8 +2647,11 @@ eval_mapped_type :: proc(
 					}
 					continue
 				}
+				if remapped_prop_idx.allocator.procedure != nil {
+					remapped_prop_idx[prop_atom] = len(c.member_builder.props) - mb_mark.props_base
+				}
 			}
-			member_builder_add_prop(c, mb_mark, ct.Prop_Info{
+			member_builder_push_prop_unique(c, ct.Prop_Info{
 				name    = prop_atom,
 				type_id = prop_val,
 				flags   = pflags,
@@ -3851,8 +3886,17 @@ _eval_conditional_loop :: proc(
 					_cache_node_type(c, branch_file, next_cond_ast.id, root_id)
 				}
 
+				if root_id == ct.TYPE_NONE {
+					c.oom = true
+					return ct.TYPE_ERROR
+				}
+				next_cd := ct.store_conditional(&c.store, root_id)
+				if next_cd == nil {
+					c.oom = true
+					return ct.TYPE_ERROR
+				}
 				cur_cond_id = ct.TYPE_NONE
-				cur_data = ct.store_conditional(&c.store, root_id)^
+				cur_data = next_cd^
 				cur_mapper = branch_mapper
 				continue
 			}
@@ -8313,6 +8357,11 @@ _eval_single_template_literal :: proc(
 					return ct.TYPE_ERROR
 				}
 				for si in 0 ..< len(sub.types) {
+					cur_types_n := len(types_heap) if types_heap.allocator.procedure != nil else types_len
+					if cur_types_n >= MAX_TEMPLATE_LITERAL_PLACEHOLDERS {
+						_emit_complexity_limit_once(c, span, "template_placeholder_limit")
+						return ct.TYPE_ERROR
+					}
 					push_span(Text_Span{off = chunk_start, len = len(c.template_str_buf) - chunk_start}, &spans_stack, &spans_len, &spans_heap, c.heap_alloc)
 					push_type(sub.types[si], &types_stack, &types_len, &types_heap, c.heap_alloc)
 					chunk_start = len(c.template_str_buf)
@@ -8334,6 +8383,10 @@ _eval_single_template_literal :: proc(
 				t == ct.TYPE_STRING && len(c.template_str_buf) == chunk_start {
 				// Already covered by previous `${string}`.
 			} else {
+				if cur_types_n >= MAX_TEMPLATE_LITERAL_PLACEHOLDERS {
+					_emit_complexity_limit_once(c, span, "template_placeholder_limit")
+					return ct.TYPE_ERROR
+				}
 				push_span(Text_Span{off = chunk_start, len = len(c.template_str_buf) - chunk_start}, &spans_stack, &spans_len, &spans_heap, c.heap_alloc)
 				push_type(t, &types_stack, &types_len, &types_heap, c.heap_alloc)
 				chunk_start = len(c.template_str_buf)
@@ -8576,7 +8629,52 @@ _merge_overlapping_literal_mapped_keys :: proc(c: ^Checker, keys: ^[dynamic]ct.T
 	if n < 2 {
 		return
 	}
-	// Fast check: only allocate if at least two distinct literal keys share the same property name.
+	// O(N) pre-scan: plain interned `.String_Literal`s are already unique by `str_atom`, so
+	// overlapping property atoms can ONLY occur when at least one key is `.Enum_Literal` or `.Number_Literal`.
+	has_overlap_candidate := false
+	for k in keys^ {
+		kf := ct.store_flags(&c.store, k)
+		if (.Enum_Literal in kf) || (.Number_Literal in kf) {
+			has_overlap_candidate = true
+			break
+		}
+	}
+	if !has_overlap_candidate {
+		return
+	}
+
+	// O(N) hash-map merge for large key sets (> 32) containing enum or number literals.
+	if n > 32 {
+		seen, m_err := make(map[str.Atom]int, n, c.heap_alloc)
+		if m_err != nil {
+			return
+		}
+		defer delete(seen)
+
+		write_idx := 0
+		for i in 0 ..< n {
+			k := keys^[i]
+			ai := _mapped_literal_key_atom(c, k)
+			if ai == str.ATOM_NONE {
+				keys^[write_idx] = k
+				write_idx += 1
+				continue
+			}
+			if prev_idx, exists := seen[ai]; exists {
+				if keys^[prev_idx] != k {
+					keys^[prev_idx], _ = ct.make_union2(&c.store, keys^[prev_idx], k)
+				}
+			} else {
+				seen[ai] = write_idx
+				keys^[write_idx] = k
+				write_idx += 1
+			}
+		}
+		resize(keys, write_idx)
+		return
+	}
+
+	// Small key set (<= 32): zero-alloc check before merging.
 	has_dup := false
 	for i in 0 ..< n {
 		ai := _mapped_literal_key_atom(c, keys^[i])

@@ -1523,6 +1523,16 @@ _walk_type_for_variance :: proc(
 						}
 					}
 				}
+
+				// (e) Non-distributive `[X] extends [never] ? Fallback : Body(X)` guard (e.g. TanStack
+				//     Query `QueryFunctionContext<TKey, TPageParam = never>`): when `Fallback` does NOT
+				//     mention `target_tp` and `Body(X)` DOES mention `target_tp`, walk `Body(X)` with
+				//     `.Unreliable` (matching `tsgo` alias variance without marker probing).
+				if !cd.is_distributive && _is_never_guard_conditional(c, inst_check, inst_ext) {
+					if _walk_never_guard_conditional(ctx, tid, pol, depth) {
+						return
+					}
+				}
 			}
 
 			ctx.acc.seen_cov = true
@@ -1787,6 +1797,80 @@ _is_always_true_conditional_ext :: proc(
 		}
 	}
 	return false
+}
+
+// Recognize non-distributive `[X] extends [never]` guard tuple heads.
+@(private = "file", require_results)
+_is_never_guard_conditional :: proc(
+	c: ^Checker,
+	inst_check, inst_ext: ct.Type_Id,
+) -> bool {
+	if ct.store_kind(&c.store, inst_check) != .Tuple || ct.store_kind(&c.store, inst_ext) != .Tuple {
+		return false
+	}
+	chk_tup := ct.store_tuple(&c.store, inst_check)
+	ext_tup := ct.store_tuple(&c.store, inst_ext)
+	if chk_tup == nil || ext_tup == nil || len(chk_tup.elem_types) != 1 || len(ext_tup.elem_types) != 1 {
+		return false
+	}
+	chk_flags := chk_tup.elem_flags[0] if len(chk_tup.elem_flags) == 1 else ct.Tuple_Elem_Flags{}
+	ext_flags := ext_tup.elem_flags[0] if len(ext_tup.elem_flags) == 1 else ct.Tuple_Elem_Flags{}
+	return (chk_flags & {.Optional, .Rest, .Variadic}) == {} &&
+		(ext_flags & {.Optional, .Rest, .Variadic}) == {} &&
+		ext_tup.elem_types[0] == ct.TYPE_NEVER
+}
+
+// Cold helper for non-distributive `[X] extends [never] ? Fallback : Body(X)` guards so
+// `_walk_type_for_variance` does not allocate/zero two `_Struct_Var_Ctx` structs on its hot stack frame.
+@(private = "file", require_results)
+_walk_never_guard_conditional :: proc(
+	ctx: ^_Struct_Var_Ctx,
+	tid: ct.Type_Id,
+	pol: _Var_Polarity,
+	depth: int,
+) -> bool {
+	c := ctx.c
+	true_t := _resolve_cond_branch_silent(c, tid, true)
+	false_t := _resolve_cond_branch_silent(c, tid, false)
+	if true_t == ct.TYPE_NONE || false_t == ct.TYPE_NONE {
+		return false
+	}
+
+	sub_ctx: _Struct_Var_Ctx
+	sub_ctx.c = c
+	sub_ctx.root_sym = ctx.root_sym
+	sub_ctx.root_obj = ctx.root_obj
+	sub_ctx.root_this_tp = ctx.root_this_tp
+	sub_ctx.target_tp = ctx.target_tp
+	sub_ctx.param_idx = ctx.param_idx
+	sub_ctx.acc.hit_cycle_min_depth = max(int)
+	_var_visited_init(&sub_ctx.visited, c.heap_alloc)
+	defer _var_visited_destroy(&sub_ctx.visited)
+
+	_walk_type_for_variance(&sub_ctx, true_t, pol, depth + 1)
+	if sub_ctx.acc.seen_cov || sub_ctx.acc.seen_contra ||
+		sub_ctx.acc.seen_bivariant || sub_ctx.acc.unmeasurable || sub_ctx.acc.unreliable {
+		return false
+	}
+
+	_var_visited_destroy(&sub_ctx.visited)
+	sub_ctx.acc = _Struct_Var_Acc{hit_cycle_min_depth = max(int)}
+	_var_visited_init(&sub_ctx.visited, c.heap_alloc)
+	_walk_type_for_variance(&sub_ctx, false_t, pol, depth + 1)
+
+	false_uses_tp := sub_ctx.acc.seen_cov || sub_ctx.acc.seen_contra || sub_ctx.acc.seen_bivariant
+	if !false_uses_tp || sub_ctx.acc.unmeasurable {
+		return false
+	}
+	ctx.acc.seen_cov = ctx.acc.seen_cov || sub_ctx.acc.seen_cov
+	ctx.acc.seen_contra = ctx.acc.seen_contra || sub_ctx.acc.seen_contra
+	ctx.acc.seen_bivariant = ctx.acc.seen_bivariant || sub_ctx.acc.seen_bivariant
+	ctx.acc.has_contra_self_rec = ctx.acc.has_contra_self_rec || sub_ctx.acc.has_contra_self_rec
+	ctx.acc.unreliable = true
+	if sub_ctx.acc.hit_cycle_min_depth < ctx.acc.hit_cycle_min_depth {
+		ctx.acc.hit_cycle_min_depth = sub_ctx.acc.hit_cycle_min_depth
+	}
+	return true
 }
 
 // Resolve a conditional branch silently (no speculative diagnostics emitted during variance walk).
@@ -2441,11 +2525,13 @@ _record_alias_origin :: proc(
 		}
 	}
 	h := ct.store_header(&c.store, res)
-	if h == nil || h.symbol != binder.SYMBOL_ID_NONE {
+	if h == nil || h.symbol != binder.SYMBOL_ID_NONE || (.Reference in h.object_flags) {
 		return
 	}
+	// Never tag structurally interned compound singletons (`.Tuple`, `.Union`, `.Intersection`),
+	// which can alias unrelated types across files!
 	#partial switch h.kind {
-	case .Object, .Conditional, .Union, .Intersection, .Tuple, .Mapped:
+	case .Object, .Mapped, .Conditional:
 	case:
 		return
 	}
@@ -2486,9 +2572,8 @@ _record_alias_origin :: proc(
 }
 
 // Measure (and cache) variance flags for type parameters of a generic `Type_Alias` symbol
-// using explicit `in`/`out` annotations or bounded isolated `MarkerSub`/`MarkerSuper` probes.
-// Empirically measured non-explicit variances always carry `.Unreliable` so passing checks
-// succeed in O(1) while failing checks safely fall back to structural comparison.
+// using explicit `in`/`out` annotations or the pure read-only structural variance walker
+// on the uninstantiated alias body (zero marker probing, zero live `Relater_State` mutation).
 @(private = "package", require_results)
 _get_alias_type_param_variances_ex :: proc(
 	c: ^Checker,
@@ -2519,7 +2604,7 @@ _get_alias_type_param_variances_ex :: proc(
 		any_explicit = cached_entry.has_explicit
 	}
 
-	// Never run empirical alias probes nested inside another variance walk or probe.
+	// Never run nested inside another variance walk or probe.
 	if len(c.variance_cache.stack) > 0 || c.relater.probe_inst_limit > 0 {
 		return nil, false
 	}
@@ -2530,6 +2615,11 @@ _get_alias_type_param_variances_ex :: proc(
 	}
 	decl_node, decl_file := _find_type_alias_decl(c, sym)
 	if decl_node == nil || decl_node.type_parameters == nil || len(decl_node.type_parameters.params) == 0 {
+		return nil, false
+	}
+
+	body_t := get_declared_type_of_symbol(c, sym_id)
+	if body_t == ct.TYPE_NONE || body_t == ct.TYPE_ERROR {
 		return nil, false
 	}
 
@@ -2591,10 +2681,27 @@ _get_alias_type_param_variances_ex :: proc(
 			continue
 		}
 
-		vf := _measure_alias_variance_via_marker_probe(c, sym_id, decl_file, tparams, i)
-		if .Unmeasurable not_in vf {
+		save_rel := c.variance_cache.active_reliability
+		save_cond_unm := c.variance_cache.active_unmeasurable_by_cond
+		save_cycle_min := c.variance_cache.active_cycle_min_depth
+		c.variance_cache.active_reliability = 0
+		c.variance_cache.active_unmeasurable_by_cond = false
+		c.variance_cache.active_cycle_min_depth = max(int)
+
+		acc := _measure_alias_structural_variance_of_param(c, sym_id, body_t, tp, i)
+		vf := _acc_to_variance_flags(acc)
+
+		if (c.variance_cache.active_reliability & u8(ct.Relation_Result.Reports_Unmeasurable)) != 0 {
+			vf += {.Unmeasurable}
+		}
+		if (c.variance_cache.active_reliability & u8(ct.Relation_Result.Reports_Unreliable)) != 0 {
 			vf += {.Unreliable}
 		}
+
+		c.variance_cache.active_reliability = save_rel
+		c.variance_cache.active_unmeasurable_by_cond = save_cond_unm
+		c.variance_cache.active_cycle_min_depth = save_cycle_min
+
 		out[i] = vf
 		newly_measured |= bit
 	}
@@ -2607,87 +2714,27 @@ _get_alias_type_param_variances_ex :: proc(
 }
 
 @(private = "file", require_results)
-_measure_alias_variance_via_marker_probe :: proc(
+_measure_alias_structural_variance_of_param :: proc(
 	c: ^Checker,
-	sym_id: binder.Symbol_Id,
-	decl_file: binder.File_Id,
-	tparams: []ct.Type_Id,
+	root_sym: binder.Symbol_Id,
+	body_t: ct.Type_Id,
+	target_tp: ct.Type_Id,
 	param_idx: int,
-) -> ct.Variance_Flags {
-	n_params := len(tparams)
-	args_stack: [8]ct.Type_Id = ---
-	args_buf, ab_heap := _stack_or_heap_alloc(ct.Type_Id, args_stack[:], n_params, c.heap_alloc)
-	if len(args_buf) != n_params {
-		return {.Unmeasurable}
+) -> _Struct_Var_Acc {
+	if body_t == ct.TYPE_NONE || body_t == ct.TYPE_ERROR {
+		return _Struct_Var_Acc{unmeasurable = true}
 	}
-	defer if ab_heap {
-		delete(args_buf, c.heap_alloc)
-	}
+	ctx: _Struct_Var_Ctx
+	ctx.c = c
+	ctx.root_sym = root_sym
+	ctx.root_obj = ct.TYPE_NONE
+	ctx.root_this_tp = ct.TYPE_NONE
+	ctx.target_tp = target_tp
+	ctx.param_idx = param_idx
+	ctx.acc.hit_cycle_min_depth = max(int)
+	_var_visited_init(&ctx.visited, c.heap_alloc)
+	defer _var_visited_destroy(&ctx.visited)
 
-	saved_diags := c.diags
-	saved_inst := c.instantiation_count
-	saved_hits := c.instantiation_limit_hits
-	saved_rel := c.variance_cache.active_reliability
-	c.diags = nil
-	c.variance_cache.active_reliability = 0
-	defer {
-		c.diags = saved_diags
-		c.instantiation_count = saved_inst
-		c.instantiation_limit_hits = saved_hits
-		c.variance_cache.active_reliability = saved_rel
-	}
-
-	copy(args_buf, tparams)
-	args_buf[param_idx] = ct.TYPE_MARKER_SUPER
-	inst_super := _instantiate_type_alias_body(c, sym_id, tparams, args_buf, decl_file, {})
-	if inst_super == ct.TYPE_NONE || inst_super == ct.TYPE_ERROR || c.instantiation_limit_hits != saved_hits {
-		return {.Unmeasurable}
-	}
-
-	args_buf[param_idx] = ct.TYPE_MARKER_SUB
-	inst_sub := _instantiate_type_alias_body(c, sym_id, tparams, args_buf, decl_file, {})
-	if inst_sub == ct.TYPE_NONE || inst_sub == ct.TYPE_ERROR || c.instantiation_limit_hits != saved_hits {
-		return {.Unmeasurable}
-	}
-
-	if inst_sub == inst_super {
-		return {.Independent}
-	}
-
-	is_cov, cov_exceeded := _probe_subtype_isolated(c, inst_sub, inst_super)
-	if cov_exceeded {
-		return {.Unmeasurable}
-	}
-	is_contra, contra_exceeded := _probe_subtype_isolated(c, inst_super, inst_sub)
-	if contra_exceeded {
-		return {.Unmeasurable}
-	}
-
-	vf: ct.Variance_Flags
-	if is_cov && is_contra {
-		args_buf[param_idx] = ct.TYPE_MARKER_OTHER
-		inst_other := _instantiate_type_alias_body(c, sym_id, tparams, args_buf, decl_file, {})
-		if inst_other == ct.TYPE_NONE || inst_other == ct.TYPE_ERROR || c.instantiation_limit_hits != saved_hits {
-			return {.Unmeasurable}
-		}
-		is_indep, other_exceeded := _probe_subtype_isolated(c, inst_other, inst_super)
-		if other_exceeded {
-			return {.Unmeasurable}
-		} else if is_indep {
-			vf = {.Independent}
-		} else {
-			vf = {} // Bivariant
-		}
-	} else if is_cov {
-		vf = {.Covariant}
-	} else if is_contra {
-		vf = {.Contravariant}
-	} else {
-		vf = {.Covariant, .Contravariant}
-	}
-
-	if (c.variance_cache.active_reliability & u8(ct.Relation_Result.Reports_Unmeasurable)) != 0 {
-		vf += {.Unmeasurable}
-	}
-	return vf
+	_walk_type_for_variance(&ctx, body_t, .Covariant, 0)
+	return ctx.acc
 }

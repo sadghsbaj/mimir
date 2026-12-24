@@ -1695,9 +1695,9 @@ _relate_types :: proc(
 	}
 
 	// 5b. Same generic type-alias variance fast-path (e.g. `QueryFunction<T, K, TPageParam>` <:
-	//     `QueryFunction<T, K, never>` via contravariant `TPageParam`). Empirical alias variances
-	//     carry `.Unreliable`, so passing checks succeed in O(1) while failing checks safely fall
-	//     back to structural comparison!
+	//     `QueryFunction<T, K, never>` via contravariant `TPageParam`). Alias variances are
+	//     measured by the pure read-only structural walker (zero marker probing); failing
+	//     non-explicit checks safely fall back to structural comparison.
 	if kind != .Identity && kind != .Comparable &&
 		source >= ct.TYPE_FIRST_DYNAMIC && target >= ct.TYPE_FIRST_DYNAMIC &&
 		c.variance_cache.alias_origins.count > 0 &&
@@ -7485,6 +7485,11 @@ _relate_same_alias_via_variance :: proc(
 		if .Unmeasurable in vf {
 			arg_r = _relate_types(c, s_arg, t_arg, .Identity, false)
 		} else if base_v == {.Independent} {
+			// Never treat an `.Unreliable` `.Independent` result as `.True` without structural
+			// verification (only verified zero-usage in the structural walk skips the argument).
+			if .Unreliable in vf {
+				return .Unknown, false
+			}
 			continue
 		} else if base_v == {.Covariant} {
 			arg_r = _relate_types(c, s_arg, t_arg, kind, false)

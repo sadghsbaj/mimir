@@ -1659,12 +1659,23 @@ _instantiate_type_alias_body :: proc(
 			active_entry.args_inline[i] = a
 		}
 	} else {
-		if hb, h_err := make([]ct.Type_Id, len(args), c.heap_alloc); h_err == nil {
-			copy(hb, args)
-			active_entry.args_heap = hb
+		hb, h_err := make([]ct.Type_Id, len(args), c.heap_alloc)
+		if h_err != nil {
+			c.oom = true
+			c.instantiation_depth -= 1
+			return ct.TYPE_ERROR
 		}
+		copy(hb, args)
+		active_entry.args_heap = hb
 	}
-	_, _ = append(&c.active_alias_insts, active_entry)
+	if _, a_err := append(&c.active_alias_insts, active_entry); a_err != nil {
+		if active_entry.args_heap != nil {
+			delete(active_entry.args_heap, c.heap_alloc)
+		}
+		c.oom = true
+		c.instantiation_depth -= 1
+		return ct.TYPE_ERROR
+	}
 	mapper, _ := ct.make_array_mapper(&c.store, tparams, args)
 	res := instantiate_type(c, body_t, mapper)
 	popped := pop(&c.active_alias_insts)
@@ -4567,7 +4578,7 @@ _instantiate_type_body :: proc(
 		if _should_abort_instantiation(c, hits_before) {
 			return ct.TYPE_ERROR, false
 		}
-		ii := instantiate_type(c, orig_idx, mapper_id)
+		ii := io if orig_idx == orig_obj else instantiate_type(c, orig_idx, mapper_id)
 		if _should_abort_instantiation(c, hits_before) {
 			return ct.TYPE_ERROR, false
 		}
@@ -6462,6 +6473,7 @@ instantiate_signature :: proc(
 	defer if orig_tp_heap {
 		delete(orig_tps_for_sig, c.heap_alloc)
 	}
+	new_tp_stack: [8]ct.Type_Id = ---
 	cloned_tparams_heap := false
 	cloned_tparams: []ct.Type_Id
 	defer if cloned_tparams_heap {
@@ -6494,7 +6506,6 @@ instantiate_signature :: proc(
 				}
 			}
 			if tp_needs_clone {
-				new_tp_stack: [8]ct.Type_Id = ---
 				cloned_tparams, cloned_tparams_heap = _stack_or_heap_alloc(ct.Type_Id, new_tp_stack[:], len(orig_tps), c.heap_alloc)
 				if len(cloned_tparams) == len(orig_tps) {
 					for tp, i in orig_tps {
@@ -6891,9 +6902,9 @@ _is_valid_polymorphic_this_type_pos :: proc(
 // `T extends U | string, U extends T`) without false-positiving on F-bounded polymorphism (`T extends Comparable<T>`).
 @(private = "file", require_results)
 _has_circular_type_param_constraint :: proc(c: ^Checker, start_tp: ct.Type_Id) -> bool {
-	visited: [16]ct.Type_Id = ---
-	v_len := 0
-	return _has_circular_tp_constraint_rec(c, start_tp, start_tp, &visited, &v_len)
+	visited: _Type_Visit_Set = ---
+	visited.len = 0
+	return _has_circular_tp_constraint_rec(c, start_tp, start_tp, &visited, 0)
 }
 
 @(private = "file", require_results)
@@ -6901,14 +6912,17 @@ _has_circular_tp_constraint_rec :: proc(
 	c: ^Checker,
 	start_tp: ct.Type_Id,
 	cur: ct.Type_Id,
-	visited: ^[16]ct.Type_Id,
-	v_len: ^int,
+	visited: ^_Type_Visit_Set,
+	depth: int,
 ) -> bool {
+	if depth >= 32 {
+		return false
+	}
 	con := get_type_param_constraint(c, cur)
 	if con == ct.TYPE_NONE || con == ct.TYPE_ERROR {
 		return false
 	}
-	return _constraint_reaches_tp(c, start_tp, con, visited, v_len)
+	return _constraint_reaches_tp(c, start_tp, con, visited, depth + 1)
 }
 
 @(private = "file", require_results)
@@ -6916,29 +6930,32 @@ _constraint_reaches_tp :: proc(
 	c: ^Checker,
 	start_tp: ct.Type_Id,
 	con: ct.Type_Id,
-	visited: ^[16]ct.Type_Id,
-	v_len: ^int,
+	visited: ^_Type_Visit_Set,
+	depth: int = 0,
 ) -> bool {
 	if con == start_tp {
 		return true
 	}
-	#partial switch ct.store_kind(&c.store, con) {
-	case .Type_Parameter:
-		for k in 0 ..< v_len^ {
-			if visited[k] == con {
-				return false
-			}
-		}
-		if v_len^ >= len(visited) {
+	if depth >= 32 {
+		return false
+	}
+	k := ct.store_kind(&c.store, con)
+	#partial switch k {
+	case .Type_Parameter, .Union, .Intersection, .Indexed_Access:
+		if _type_visit_contains(visited, con) || visited.len >= 64 {
 			return false
 		}
-		visited[v_len^] = con
-		v_len^ += 1
-		return _has_circular_tp_constraint_rec(c, start_tp, con, visited, v_len)
+		_ = _type_visit_enter(visited, con)
+	case:
+		return false
+	}
+	#partial switch k {
+	case .Type_Parameter:
+		return _has_circular_tp_constraint_rec(c, start_tp, con, visited, depth + 1)
 	case .Union:
 		if u := ct.store_union(&c.store, con); u != nil {
 			for m in u.types {
-				if _constraint_reaches_tp(c, start_tp, m, visited, v_len) {
+				if _constraint_reaches_tp(c, start_tp, m, visited, depth + 1) {
 					return true
 				}
 			}
@@ -6946,15 +6963,15 @@ _constraint_reaches_tp :: proc(
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, con); inter != nil {
 			for m in inter.types {
-				if _constraint_reaches_tp(c, start_tp, m, visited, v_len) {
+				if _constraint_reaches_tp(c, start_tp, m, visited, depth + 1) {
 					return true
 				}
 			}
 		}
 	case .Indexed_Access:
 		if ia := ct.store_indexed_access(&c.store, con); ia != nil {
-			if _constraint_reaches_tp(c, start_tp, ia.object_type, visited, v_len) ||
-				_constraint_reaches_tp(c, start_tp, ia.index_type, visited, v_len) {
+			if _constraint_reaches_tp(c, start_tp, ia.object_type, visited, depth + 1) ||
+				_constraint_reaches_tp(c, start_tp, ia.index_type, visited, depth + 1) {
 				return true
 			}
 		}

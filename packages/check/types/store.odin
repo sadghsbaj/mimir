@@ -51,10 +51,11 @@ CANONICAL_NAN_BITS :: u64(0x7FF8_0000_0000_0000)
 @(private = "file")
 MAX_INTERSECTION_DISTRIBUTION :: 1024
 
-// TypeScript TS2590 / TS2799 caps on union, tuple, and intersection constituents.
+// TypeScript TS2590 / TS2799 caps on union, tuple, intersection, and template placeholder constituents.
 MAX_UNION_CONSTITUENTS :: 100_000
 MAX_TUPLE_ELEMENTS :: 10_000
 MAX_INTERSECTION_CONSTITUENTS :: 10_000
+MAX_TEMPLATE_LITERAL_PLACEHOLDERS :: 512
 
 // Flat 8-byte open-addressed interning bucket (zero Type_Info).
 // id == TYPE_NONE (0) indicates an empty slot.
@@ -2461,6 +2462,10 @@ make_template_literal_type :: proc(
 	texts: []string,
 	types: []Type_Id,
 ) -> (Type_Id, mem.Allocator_Error) {
+	if len(types) > MAX_TEMPLATE_LITERAL_PLACEHOLDERS {
+		s.union_complexity_exceeded = true
+		return TYPE_ERROR, nil
+	}
 	h := _hash_template_literal(texts, types)
 	if len(s.template_lit_intern.buckets) > 0 {
 		buckets := raw_data(s.template_lit_intern.buckets)

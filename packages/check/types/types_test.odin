@@ -1382,4 +1382,35 @@ test_fc1_tuple_cap_intersection_cap_unique_sym_dedup_and_boolean_unit_reduction 
 		testing.expect_value(t, err4, nil)
 		testing.expect(t, i_u_overlap != TYPE_NEVER, "{ global: boolean | \"a\" } & { global: string } must NOT reduce to never")
 	}
+
+	// 5. RT-1: MAX_TEMPLATE_LITERAL_PLACEHOLDERS (512) cap.
+	{
+		texts_ok := make([]string, MAX_TEMPLATE_LITERAL_PLACEHOLDERS + 1, context.allocator)
+		types_ok := make([]Type_Id, MAX_TEMPLATE_LITERAL_PLACEHOLDERS, context.allocator)
+		defer {
+			delete(texts_ok, context.allocator)
+			delete(types_ok, context.allocator)
+		}
+		for i in 0 ..< MAX_TEMPLATE_LITERAL_PLACEHOLDERS {
+			types_ok[i] = TYPE_NUMBER if (i & 1) == 0 else TYPE_BIGINT
+		}
+		ok_tpl, ok_err := make_template_literal_type(&s, texts_ok, types_ok)
+		testing.expect_value(t, ok_err, nil)
+		testing.expect(t, ok_tpl != TYPE_ERROR && !s.union_complexity_exceeded, "512 placeholders must succeed")
+
+		texts_bad := make([]string, MAX_TEMPLATE_LITERAL_PLACEHOLDERS + 2, context.allocator)
+		types_bad := make([]Type_Id, MAX_TEMPLATE_LITERAL_PLACEHOLDERS + 1, context.allocator)
+		defer {
+			delete(texts_bad, context.allocator)
+			delete(types_bad, context.allocator)
+		}
+		for i in 0 ..< MAX_TEMPLATE_LITERAL_PLACEHOLDERS + 1 {
+			types_bad[i] = TYPE_NUMBER if (i & 1) == 0 else TYPE_BIGINT
+		}
+		bad_tpl, bad_err := make_template_literal_type(&s, texts_bad, types_bad)
+		testing.expect_value(t, bad_err, nil)
+		testing.expect_value(t, bad_tpl, TYPE_ERROR)
+		testing.expect(t, s.union_complexity_exceeded, "exceeding MAX_TEMPLATE_LITERAL_PLACEHOLDERS must set union_complexity_exceeded")
+		s.union_complexity_exceeded = false
+	}
 }

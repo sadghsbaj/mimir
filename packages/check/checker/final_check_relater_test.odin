@@ -2,6 +2,7 @@
 package checker
 
 import "core:testing"
+import "mimir:diag"
 import program "mimir_check:program"
 import tsconfig "mimir_check:tsconfig"
 import ct "mimir_check:types"
@@ -1033,5 +1034,99 @@ test_bha_prelude_and_relater_structural_fixes :: proc(t: ^testing.T) {
 		`)
 		defer check_memory_result_destroy(&res)
 		_fc2_expect_err(t, &res, "bha_readonly_array_rejected_for_mutable_rest_tuple")
+	}
+}
+
+@(test)
+test_rt1_alias_variance_soundness_and_no_singleton_poisoning :: proc(t: ^testing.T) {
+	has_assign_err :: proc(res: ^Check_Memory_Result) -> bool {
+		for d in res.diags.items {
+			if d.code == diag.DIAG_T_TYPE_NOT_ASSIGNABLE {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Conditional alias `Branch<T>` returning interned tuples MUST reject `Branch<1>` -> `Branch<boolean>`.
+	{
+		res := _fc2_check(`
+			type Branch<T> = T extends number ? [string] : [number];
+			declare const a: Branch<1>;
+			declare let b: Branch<boolean>;
+			b = a;
+			void b;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, has_assign_err(&res), "Branch<1> -> Branch<boolean> must fail with TS2322")
+	}
+
+	// 2. Conditional alias `Flip<T>` flipping variance MUST reject `Flip<1>` -> `Flip<number>`.
+	{
+		res := _fc2_check(`
+			type Flip<T> = T extends number ? { f: (x: T) => void } : { f: T };
+			declare const f1: Flip<1>;
+			declare let fn: Flip<number>;
+			fn = f1;
+			void fn;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, has_assign_err(&res), "Flip<1> -> Flip<number> must fail with TS2322")
+	}
+
+	// 3. Cross-file singleton poisoning immunity: `[string]` -> `[number]` MUST fail after `Branch<1>` & `Branch<boolean>`.
+	{
+		files := [2]program.Memory_File{
+			{
+				path = "/app/a.ts",
+				content = `
+					export type Branch<T> = T extends number ? [string] : [number];
+					export declare const a: Branch<1>;
+					export declare const b: Branch<boolean>;
+				`,
+			},
+			{
+				path = "/app/b.ts",
+				content = `
+					import { a, b } from "./a";
+					void a; void b;
+					const x: [string] = ["hi"];
+					const y: [number] = x;
+					void y;
+				`,
+			},
+		}
+		roots := [2]string{"/app/a.ts", "/app/b.ts"}
+		res := check_memory_files(files[:], roots[:], _fc2_strict_cfg(), context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, has_assign_err(&res), "cross-file [string] -> [number] must fail with TS2322")
+	}
+
+	// 4. `.Unreliable` `.Independent` distributive conditional MUST NOT skip structural check.
+	{
+		res := _fc2_check(`
+			type EvilDist<T> = T extends unknown ? { a: number } : { a: string };
+			declare const x: EvilDist<string>;
+			declare let y: EvilDist<never>;
+			y = x;
+			void y;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, has_assign_err(&res), "EvilDist<string> -> EvilDist<never> must fail with TS2322")
+	}
+
+	// 5. Hoisted `new_tp_stack` in `instantiate_signature` (exercised with cloned constrained method type params).
+	{
+		res := _fc2_check(`
+			interface Box<T> {
+				pick<U extends T>(x: U): U;
+			}
+			declare const bn: Box<number>;
+			const ok: number = bn.pick(42);
+			const bad: string = bn.pick(42);
+			void ok; void bad;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, has_assign_err(&res), "cloned constrained signature type param must preserve return type and reject bad assign")
 	}
 }

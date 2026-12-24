@@ -1,8 +1,10 @@
 #+vet explicit-allocators
 package checker
 
+import "core:fmt"
 import "core:log"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 import "core:time"
 import "mimir:diag"
@@ -1003,4 +1005,118 @@ test_bha_algebra_homomorphic_infer_and_mapped_fixes :: proc(t: ^testing.T) {
 		defer check_memory_result_destroy(&res)
 		_fc3_expect_ok(t, &res, "bha_distributive_cond_mapped_indexed_access")
 	}
+}
+
+// =============================================================================
+// RT-1 Red-Team Regression Tests: OOM, Exponential DAG Hang, O(N^2) Mapped Keys
+// =============================================================================
+
+@(test)
+test_rt1_template_placeholder_doubling_oom_guard :: proc(t: ^testing.T) {
+	// 26-line `${number}${bigint}` doubling attack (S0..S25 = 2^26 placeholders without cap).
+	start := time.now()
+	res := _fc3_check(`
+		type S0 = ` + "`${number}${bigint}`" + `;
+		type S1 = ` + "`${S0}${S0}`" + `;
+		type S2 = ` + "`${S1}${S1}`" + `;
+		type S3 = ` + "`${S2}${S2}`" + `;
+		type S4 = ` + "`${S3}${S3}`" + `;
+		type S5 = ` + "`${S4}${S4}`" + `;
+		type S6 = ` + "`${S5}${S5}`" + `;
+		type S7 = ` + "`${S6}${S6}`" + `;
+		type S8 = ` + "`${S7}${S7}`" + `;
+		type S9 = ` + "`${S8}${S8}`" + `;
+		type S10 = ` + "`${S9}${S9}`" + `;
+		type S11 = ` + "`${S10}${S10}`" + `;
+		type S12 = ` + "`${S11}${S11}`" + `;
+		type S13 = ` + "`${S12}${S12}`" + `;
+		type S14 = ` + "`${S13}${S13}`" + `;
+		type S15 = ` + "`${S14}${S14}`" + `;
+		type S16 = ` + "`${S15}${S15}`" + `;
+		type S17 = ` + "`${S16}${S16}`" + `;
+		type S18 = ` + "`${S17}${S17}`" + `;
+		type S19 = ` + "`${S18}${S18}`" + `;
+		type S20 = ` + "`${S19}${S19}`" + `;
+		type S21 = ` + "`${S20}${S20}`" + `;
+		type S22 = ` + "`${S21}${S21}`" + `;
+		type S23 = ` + "`${S22}${S22}`" + `;
+		type S24 = ` + "`${S23}${S23}`" + `;
+		type S25 = ` + "`${S24}${S24}`" + `;
+		declare const x: S25;
+		void x;
+	`)
+	defer check_memory_result_destroy(&res)
+	elapsed_ms := time.duration_milliseconds(time.since(start))
+	_fc3_expect_code(t, &res, diag.DIAG_T_TYPE_COMPLEXITY_LIMIT, "rt1_template_placeholder_doubling")
+	testing.expectf(t, elapsed_ms < 500.0, "template placeholder doubling took %.2f ms (expected < 500 ms)", elapsed_ms)
+	testing.expect(t, checker_estimated_bytes(res.checker) < uint(16 * mem.Megabyte), "template placeholder doubling must stay < 16 MiB")
+}
+
+@(test)
+test_rt1_constraint_reaches_tp_dag_hang_guard :: proc(t: ^testing.T) {
+	// 35-level diamond DAG in indexed-access constraint (2^35 paths without memoization).
+	sb, _ := strings.builder_make(0, 2048, context.allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "type I0<T> = T[T];\n")
+	for i in 1 ..= 35 {
+		fmt.sbprintf(&sb, "type I%d<T> = I%d<T>[I%d<T>];\n", i, i - 1, i - 1)
+	}
+	strings.write_string(&sb, "function f<T, U extends I35<T>>(u: U) { return u; }\nvoid f;\n")
+
+	start := time.now()
+	res := _fc3_check(strings.to_string(sb))
+	defer check_memory_result_destroy(&res)
+	elapsed_ms := time.duration_milliseconds(time.since(start))
+	testing.expectf(t, elapsed_ms < 500.0, "I35<T> constraint DAG took %.2f ms (expected < 500 ms)", elapsed_ms)
+}
+
+@(test)
+test_rt1_large_mapped_key_union_linear_time :: proc(t: ^testing.T) {
+	// Large mapped key union exercising:
+	// 1. plain string literal keys (O(N) pre-scan skip + O(1) push),
+	// 2. number + string literal overlapping keys (O(N) hash-map merge for n > 32),
+	// 3. `as NameType` key remapping with > 32 keys (O(1) remapped_prop_idx lookup).
+	N :: 2048
+	sb, _ := strings.builder_make(0, 65536, context.allocator)
+	defer strings.builder_destroy(&sb)
+
+	strings.write_string(&sb, "type StrKeys = ")
+	for i in 0 ..< N {
+		if i > 0 {
+			strings.write_string(&sb, " | ")
+		}
+		fmt.sbprintf(&sb, "\"k%d\"", i)
+	}
+	strings.write_string(&sb, ";\n")
+
+	strings.write_string(&sb, "type NumKeys = ")
+	for i in 0 ..< 512 {
+		if i > 0 {
+			strings.write_string(&sb, " | ")
+		}
+		fmt.sbprintf(&sb, "%d", i)
+	}
+	strings.write_string(&sb, " | \"0\" | \"1\";\n")
+
+	strings.write_string(&sb, `
+		type PlainMapped = { [K in StrKeys]: number };
+		type OverlapMapped = { [K in NumKeys]: K extends number ? number : string };
+		type Remapped = { [K in StrKeys as ` + "`p_${K}`" + `]: number };
+		declare const a: PlainMapped;
+		declare const b: OverlapMapped;
+		declare const c: Remapped;
+		const v1: number = a.k0;
+		const v2: number = a.k2047;
+		const v3: number | string = b["0"];
+		const v4: number = c.p_k0;
+		const v5: number = c.p_k2047;
+		void v1; void v2; void v3; void v4; void v5;
+	`)
+
+	start := time.now()
+	res := _fc3_check(strings.to_string(sb))
+	defer check_memory_result_destroy(&res)
+	elapsed_ms := time.duration_milliseconds(time.since(start))
+	_fc3_expect_ok(t, &res, "rt1_large_mapped_key_union")
+	testing.expectf(t, elapsed_ms < 2000.0, "large mapped key union took %.2f ms (expected < 2000 ms)", elapsed_ms)
 }
