@@ -1333,7 +1333,22 @@ _relate_type_level_deferred :: proc(
 				return r
 			}
 			if base_with_this := get_type_with_this_argument(c, base_ia, source); base_with_this != base_ia {
-				return _relate_types(c, base_with_this, target, kind, false)
+				if r := _relate_types(c, base_with_this, target, kind, false); r != .False {
+					return r
+				}
+			}
+			// Distributive mapped indexed access fallback (`Funcs[K] <: Funcs[keyof ArgMap]`):
+			// when `source` is `{ [P in ConcreteK]: F<P> }[K]`, also check `Funcs[base_constraint(K)]`!
+			if sia := ct.store_indexed_access(&c.store, source); sia != nil && ct.store_kind(&c.store, sia.object_type) == .Mapped {
+				s_obj := sia.object_type
+				s_idx := sia.index_type
+				base_idx := get_base_constraint_type(c, s_idx)
+				if base_idx != ct.TYPE_NONE && base_idx != s_idx && base_idx != ct.TYPE_UNKNOWN {
+					expanded := eval_indexed_access_type(c, s_obj, base_idx)
+					if expanded != source && expanded != base_ia && expanded != ct.TYPE_NONE && expanded != ct.TYPE_ERROR {
+						return _relate_types(c, expanded, target, kind, false)
+					}
+				}
 			}
 			return .False
 		}
@@ -1343,11 +1358,34 @@ _relate_type_level_deferred :: proc(
 		// property in Assignable/Comparable (NEVER in Subtype/Strict_Subtype, so narrowing `typeof x === "function"`
 		// on `Inner["_input"]` keeps `Inner["_input"] & Function` instead of replacing with bare `Function`!).
 		if kind == .Assignable || kind == .Comparable {
-			if prop_t, ok := get_concrete_key_property_of_indexed_access(c, target); ok && prop_t != target {
-				return _relate_types(c, source, prop_t, kind, check_excess)
+			// Do NOT simplify a generic intersection indexed access `(S & State<T>)["a"]`
+			// on the target/writing side when a non-trivial intersection contains a type parameter
+			// `S` (since `S` may narrow `"a"` on instantiation, e.g. `Pick<S & State<T>, "a">`).
+			skip_target_ia_unwrap := false
+			if tia := ct.store_indexed_access(&c.store, target); tia != nil && ct.store_kind(&c.store, tia.object_type) == .Intersection {
+				if inter := ct.store_intersection(&c.store, tia.object_type); inter != nil && len(inter.types) > 1 {
+					has_unconstrained_tp := false
+					non_empty := 0
+					for m in inter.types {
+						if m != ct.TYPE_EMPTY_OBJECT {
+							non_empty += 1
+						}
+						if ct.store_kind(&c.store, m) == .Type_Parameter && get_type_param_constraint(c, m) == ct.TYPE_NONE {
+							has_unconstrained_tp = true
+						}
+					}
+					if has_unconstrained_tp && non_empty >= 2 {
+						skip_target_ia_unwrap = true
+					}
+				}
 			}
-			if prop_t, ok := _unwrap_concrete_key_ia_fallback(c, target, 0); ok && prop_t != target {
-				return _relate_types(c, source, prop_t, kind, check_excess)
+			if !skip_target_ia_unwrap {
+				if prop_t, ok := get_concrete_key_property_of_indexed_access(c, target); ok && prop_t != target {
+					return _relate_types(c, source, prop_t, kind, check_excess)
+				}
+				if prop_t, ok := _unwrap_concrete_key_ia_fallback(c, target, 0); ok && prop_t != target {
+					return _relate_types(c, source, prop_t, kind, check_excess)
+				}
 			}
 			// Any type is assignable to `Obj[any]` when `Obj`'s base constraint is not a generic
 			// object type (matching `tsgo` `relater.go:3500` + `checker.go:25005-25025`), while still

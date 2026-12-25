@@ -1202,7 +1202,24 @@ _instantiate_type_body :: proc(
 		if cached, hit := _steady_pair_map_get(&c.generic_mapped_memo, u32(type_id), u32(mapper_id)); hit {
 			return cached, false
 		}
-		md := _ensure_mapped_template_populated(c, type_id)
+		md := ct.store_mapped(&c.store, type_id)
+		if md != nil && md.template_type == ct.TYPE_NONE {
+			skip_populate := false
+			if c.resolving_type_alias_depth > 0 {
+				orig_id := md.origin if md.origin != ct.TYPE_NONE else type_id
+				if omd := ct.store_mapped(&c.store, orig_id); omd != nil && omd.decl != binder.NODE_REF_NONE {
+					if mf := binder.get_file(c.pb, omd.decl.file); mf != nil && int(omd.decl.node) < len(mf.nodes) {
+						if mn, is_mn := mf.nodes[omd.decl.node].(^ast.Ts_Mapped_Type); is_mn && mn != nil &&
+							_type_node_refs_resolving_alias(c, omd.decl.file, mn.type_annotation) {
+							skip_populate = true
+						}
+					}
+				}
+			}
+			if !skip_populate {
+				md = _ensure_mapped_template_populated(c, type_id)
+			}
+		}
 		if md == nil {
 			return type_id, false
 		}

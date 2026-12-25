@@ -1232,15 +1232,20 @@ _relate_tuples_body :: proc(
 		if len(st.elem_types) != len(tt.elem_types) {
 			return .False
 		}
-		s_elems := st.elem_types
-		t_elems := tt.elem_types
-		s_flags := st.elem_flags
-		t_flags := tt.elem_flags
-		for i in 0 ..< len(s_elems) {
-			if s_flags[i] != t_flags[i] {
+		n_elems := len(st.elem_types)
+		for i in 0 ..< n_elems {
+			st_now := ct.store_tuple(&c.store, source)
+			tt_now := ct.store_tuple(&c.store, target)
+			if st_now.elem_flags[i] != tt_now.elem_flags[i] {
 				return .False
 			}
-			if _relate_types(c, s_elems[i], t_elems[i], .Identity, false) == .False {
+			se := st_now.elem_types[i]
+			te := tt_now.elem_types[i]
+			if (.Optional in st_now.elem_flags[i]) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+				se, _ = ct.make_union2(&c.store, se, ct.TYPE_UNDEFINED)
+				te, _ = ct.make_union2(&c.store, te, ct.TYPE_UNDEFINED)
+			}
+			if _relate_types(c, se, te, .Identity, false) == .False {
 				return .False
 			}
 		}

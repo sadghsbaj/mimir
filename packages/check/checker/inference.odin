@@ -1568,12 +1568,19 @@ infer_call_type_arguments :: proc(
 	for tp, i in tparams {
 		tpd := ct.store_type_param(&c.store, tp)
 		is_const := tpd != nil && tpd.is_const
+		pref_lit := is_const || _type_param_prefers_literal(c, tp)
+		if !pref_lit {
+			if con := get_type_param_constraint(c, tp); con != ct.TYPE_NONE &&
+				_type_contains_lit_preferring_tparam(c, con, tparams, 0) {
+				pref_lit = true
+			}
+		}
 		infos[i] = Inference_Info{
 			type_param     = tp,
 			priority       = INFERENCE_PRIORITY_MAX,
 			top_level      = true,
 			is_const_param = is_const,
-			prefer_literal = is_const || _type_param_prefers_literal(c, tp),
+			prefer_literal = pref_lit,
 			implied_arity  = -1,
 		}
 	}
@@ -1784,10 +1791,10 @@ infer_call_type_arguments :: proc(
 						at = pass1_ctx
 					}
 				}
-				// Instantiate a passed generic function (e.g. `list`, `box`, `zip` in
-				// `const f: <A>(x: A) => A[] = wrap(list)` or `compose(list, box)`) against the partial
-				// Pass-0/Pass-1 contextual parameter type so chained higher-order generics preserve `<A>`!
-				if has_concrete_return_ctx {
+				// Instantiate a passed generic function (e.g. `xs.map(identity)`, `compose(list, box)`,
+				// `const f: <A>(x: A) => A[] = wrap(list)`) against the partial Pass-0/Pass-1 contextual
+				// parameter type so higher-order generic callbacks infer their type parameters cleanly!
+				if ct.store_kind(&c.store, at) == .Object && ct.store_kind(&c.store, pt) == .Object {
 					if inst_at, ok := _try_instantiate_generic_fn_arg_with_partial_ctx(c, at, pt, tparams, infos, sig); ok {
 						at = inst_at
 					}
@@ -2171,6 +2178,19 @@ _infer_non_sensitive_subexprs :: proc(
 	if depth >= 6 || expr == nil || target == ct.TYPE_NONE || _is_no_infer_type(c, target) {
 		return
 	}
+	if ct.store_kind(&c.store, target) == .Intersection {
+		if inter := ct.store_intersection(&c.store, target); inter != nil && len(inter.types) > 0 {
+			m_stack: [8]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				_infer_non_sensitive_subexprs(c, file_id, infos, expr, m, depth + 1)
+			}
+			return
+		}
+	}
 	inner := ast.expr_without_parens(expr)
 	if inner == nil {
 		return
@@ -2186,7 +2206,7 @@ _infer_non_sensitive_subexprs :: proc(
 		// inside `{ get: () => 0, set: (v) => ... }`) and reverse-infer `T` so Pass 2 contextualizes
 		// sibling callbacks like `set(v)` with the inferred property types!
 		if ct.store_kind(&c.store, target) == .Mapped {
-			if md := ct.store_mapped(&c.store, target); md != nil {
+			if md := _ensure_mapped_template_populated(c, target); md != nil && md.template_type != ct.TYPE_NONE {
 				data := md^
 				con := data.constraint_type
 				if data.mapper != ct.MAPPER_ID_NONE && ct.store_kind(&c.store, con) != .Index {
@@ -2195,6 +2215,9 @@ _infer_non_sensitive_subexprs :: proc(
 				if ct.store_kind(&c.store, con) == .Index {
 					if idx := ct.store_index_type(&c.store, con); idx != nil {
 						t_param := idx.target
+						if data.mapper != ct.MAPPER_ID_NONE {
+							t_param = instantiate_type(c, t_param, data.mapper)
+						}
 						if t_info := _find_inference_info(infos, t_param); t_info != nil && !t_info.is_fixed {
 							save_const := c.in_const_context
 							tmpl_ctx := ct.TYPE_NONE
@@ -2338,6 +2361,96 @@ _infer_non_sensitive_subexprs :: proc(
 	case ^ast.Array_Expr:
 		if e == nil {
 			return
+		}
+		// Intra-expression Pass 1 for homomorphic mapped types over tuple-like targets
+		// (e.g. `Results<T> & Errors<E>` where `T extends { 0: unknown }` receives `[{ data: "foo", onSuccess: d => ..., error: 404, onError: e => ... }]`).
+		if ct.store_kind(&c.store, target) == .Mapped {
+			if md := _ensure_mapped_template_populated(c, target); md != nil && md.template_type != ct.TYPE_NONE {
+				data := md^
+				con := data.constraint_type
+				if data.mapper != ct.MAPPER_ID_NONE && ct.store_kind(&c.store, con) != .Index {
+					con = instantiate_type(c, con, data.mapper)
+				}
+				if ct.store_kind(&c.store, con) == .Index {
+					if idx := ct.store_index_type(&c.store, con); idx != nil {
+						t_param := idx.target
+						if data.mapper != ct.MAPPER_ID_NONE {
+							t_param = instantiate_type(c, t_param, data.mapper)
+						}
+						if t_info := _find_inference_info(infos, t_param); t_info != nil && !t_info.is_fixed && len(e.elements) > 0 {
+							el_stack: [16]ct.Type_Id = ---
+							fl_stack: [16]ct.Tuple_Elem_Flags = ---
+							el_types, el_heap := _stack_or_heap_alloc(ct.Type_Id, el_stack[:], len(e.elements), c.heap_alloc)
+							el_flags, fl_heap := _stack_or_heap_alloc(ct.Tuple_Elem_Flags, fl_stack[:], len(e.elements), c.heap_alloc)
+							defer {
+								if el_heap {
+									delete(el_types, c.heap_alloc)
+								}
+								if fl_heap {
+									delete(el_flags, c.heap_alloc)
+								}
+							}
+							if len(el_types) == len(e.elements) && len(el_flags) == len(e.elements) {
+								save_const := c.in_const_context
+								tmpl_ctx := ct.TYPE_NONE
+								if t_info.is_const_param {
+									c.in_const_context = true
+									tmpl_ctx = instantiate_type(c, data.template_type, data.mapper)
+								}
+								all_elems_ok := true
+								for raw_el, i in e.elements {
+									sub, is_sub := ast.array_elem_as_expr(raw_el)
+									if !is_sub || sub == nil {
+										all_elems_ok = false
+										break
+									}
+									if !_is_context_sensitive_expr(sub) {
+										raw_v := check_expr(c, file_id, sub, tmpl_ctx)
+										el_types[i] = ct.get_regular_type(&c.store, raw_v) if c.in_const_context else widen_fresh_type(c, raw_v)
+									} else if sub_obj, is_sub_obj := ast.expr_without_parens(sub).(^ast.Object_Expr); is_sub_obj && sub_obj != nil {
+										if p_obj, p_ok := _build_non_sensitive_object_type(c, file_id, sub_obj, 1, tmpl_ctx); p_ok {
+											el_types[i] = p_obj
+										} else {
+											all_elems_ok = false
+											break
+										}
+									} else {
+										all_elems_ok = false
+										break
+									}
+									el_flags[i] = {.Required}
+								}
+								c.in_const_context = save_const
+								if all_elems_ok {
+									partial_tup := eval_tuple_type(c, el_types, el_flags, nil, false)
+									if rev, rev_ok := _reverse_infer_homomorphic_mapped(c, partial_tup, data, t_param); rev_ok {
+										state: Inference_State = ---
+										state.infos = infos
+										state.priority = u16(Inference_Priority.Homomorphic_Mapped_Type)
+										state.inference_priority = INFERENCE_PRIORITY_MAX
+										state.contravariant = false
+										state.bivariant = false
+										state.top_level = false
+										state.reject_self_ref = false
+										state.hit_circular = false
+										state.hit_depth_limit = false
+										state.expanding_flags = 0
+										state.depth = 0
+										state.walk_steps = 0
+										state.stack_len = 0
+										state.visit_count = 0
+										state.visit_mask = INFER_VISIT_INLINE_MASK
+										state.visit_keys_heap = nil
+										state.visit_prios_heap = nil
+										_record_candidate(c, &state, t_info, rev)
+										return
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 		is_tup := ct.store_kind(&c.store, target) == .Tuple
 		arr_el, _, is_arr := get_array_element_type(c, target)
@@ -3063,6 +3176,12 @@ _p2_arg_params_mention_tp :: proc(
 	}
 	ctx_sig := _get_contextual_fn_sig_for_pass2(c, pt)
 	if ctx_sig == nil {
+		// Conditional/indexed/mapped contextual parameter types (e.g. `Handler<S, P>`, `R[P]`)
+		// cannot expose their call signature until their controlling type params are fixed!
+		pk := ct.store_kind(&c.store, pt)
+		if pk == .Conditional || pk == .Indexed_Access || pk == .Mapped {
+			return _type_mentions_target_tp(c, pt, tp, 0)
+		}
 		return false
 	}
 	for &p, i in params.items {
@@ -3076,6 +3195,15 @@ _p2_arg_params_mention_tp :: proc(
 	if params.rest != nil && params.rest.type_annotation == nil {
 		if cp_t, ok := _sig_param_type_at(c, ctx_sig, len(params.items)); ok && _type_mentions_target_tp(c, cp_t, tp, 0) {
 			return true
+		}
+	}
+	// Context-sensitive expression-bodied arrow (`() => a => a.foo`, `() => [{ apply: c => {} }]`):
+	// its return expression needs `ctx_sig.return_type` instantiated with fixed `tp`!
+	if arrow, is_arrow := inner.(^ast.Arrow_Function_Expr); is_arrow && arrow != nil {
+		if body_expr, is_expr := arrow.body.(ast.Expr); is_expr && _is_context_sensitive_expr(body_expr) {
+			if ctx_sig.return_type != ct.TYPE_NONE && _type_mentions_target_tp(c, ctx_sig.return_type, tp, 0) {
+				return true
+			}
 		}
 	}
 	return false

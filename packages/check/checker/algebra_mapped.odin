@@ -252,11 +252,13 @@ _find_concrete_key_in_constraint :: proc(
 			delete(members, c.heap_alloc)
 		}
 		matched := ct.TYPE_NONE
+		all_concrete := true
 		for k in members {
 			kf := ct.store_flags(&c.store, k)
 			if (kf & ct.Type_Flags{.String_Literal, .Number_Literal, .String, .Number, .ES_Symbol, .Unique_ES_Symbol, .Template_Literal}) == {} &&
 				_mapped_key_index_signature_kind(c, k) == ct.TYPE_NONE {
-				return ct.TYPE_NONE, false, false
+				all_concrete = false
+				continue
 			}
 			if matched == ct.TYPE_NONE {
 				if lit := ct.store_literal(&c.store, k); lit != nil {
@@ -271,7 +273,7 @@ _find_concrete_key_in_constraint :: proc(
 				}
 			}
 		}
-		return matched, matched != ct.TYPE_NONE, true
+		return matched, matched != ct.TYPE_NONE, all_concrete
 	}
 
 	kf := ct.store_flags(&c.store, con)
@@ -594,6 +596,10 @@ get_property_of_mapped_type :: proc(
 
 		val_t := instantiate_type(c, data.template_type, key_mapper)
 		pflags := orig_prop.flags & {.Optional, .Readonly}
+		if c.opts.exact_optional_property_types && (.Optional in orig_prop.flags) &&
+			_is_homomorphic_direct_indexed_template(c, data, hs) {
+			val_t = orig_prop.type_id
+		}
 		switch data.readonly_mod {
 		case .None:
 		case .Add:
@@ -607,7 +613,7 @@ get_property_of_mapped_type :: proc(
 			pflags += {.Optional}
 		case .Remove:
 			pflags -= {.Optional}
-			if val_t != ct.TYPE_NONE {
+			if !c.opts.exact_optional_property_types && val_t != ct.TYPE_NONE {
 				val_t = _strip_undefined(c, val_t)
 			}
 		}
@@ -638,8 +644,9 @@ get_property_of_mapped_type :: proc(
 		// `Pick<T, Exclude<keyof T, 'a'>>`, `Pick<T | U, keyof (T | U)>` (`keyof T & keyof U`),
 		// `Record<Exclude<keyof T, 'b'> | 'c', string>`:
 		// substitute `keyof T` with `keyof (base_constraint(T))` to discover guaranteed keys!
-		if (ct.store_flags(&c.store, constraint) & ct.TYPE_FLAGS_INSTANTIABLE) != {} ||
-			ct.store_kind(&c.store, constraint) == .Intersection {
+		if ct.store_kind(&c.store, constraint) != .Union &&
+			((ct.store_flags(&c.store, constraint) & ct.TYPE_FLAGS_INSTANTIABLE) != {} ||
+				ct.store_kind(&c.store, constraint) == .Intersection) {
 			base_con := _resolve_mapped_constraint_known_keys(c, constraint, 0)
 			if base_con != ct.TYPE_NONE && base_con != constraint {
 				if matched_k, in_con, _ := _find_concrete_key_in_constraint(c, base_con, key_atom); in_con {
@@ -692,13 +699,27 @@ get_property_of_mapped_type :: proc(
 			}
 			val_t := instantiate_type(c, data.template_type, km)
 			pflags := ct.Prop_Flags{}
-			if data.readonly_mod == .Add {
-				pflags += {.Readonly}
+			if hom_s, has_hs := _steady_type_map_get(&c.mapped_homomorphic_src, mapped_id); has_hs && hom_s != ct.TYPE_NONE {
+				if orig, orig_ok := get_property_of_type(c, hom_s, key_atom); orig_ok {
+					pflags = orig.flags & {.Optional, .Readonly}
+				}
 			}
-			if data.optional_mod == .Add {
+			switch data.readonly_mod {
+			case .None:
+			case .Add:
+				pflags += {.Readonly}
+			case .Remove:
+				pflags -= {.Readonly}
+			}
+			switch data.optional_mod {
+			case .None:
+			case .Add:
 				pflags += {.Optional}
-			} else if data.optional_mod == .Remove && val_t != ct.TYPE_NONE {
-				val_t = _strip_undefined(c, val_t)
+			case .Remove:
+				pflags -= {.Optional}
+				if !c.opts.exact_optional_property_types && val_t != ct.TYPE_NONE {
+					val_t = _strip_undefined(c, val_t)
+				}
 			}
 			return ct.Prop_Info{
 				name    = key_atom,
@@ -730,7 +751,7 @@ get_property_of_mapped_type :: proc(
 	if homomorphic_src != ct.TYPE_NONE {
 		if orig, orig_ok := get_property_of_type(c, homomorphic_src, key_atom); orig_ok {
 			pflags = orig.flags & {.Optional, .Readonly}
-			if c.opts.exact_optional_property_types && (.Optional in orig.flags) && data.optional_mod != .Remove &&
+			if c.opts.exact_optional_property_types && (.Optional in orig.flags) &&
 				_is_homomorphic_direct_indexed_template(c, data, homomorphic_src) {
 				val_t = orig.type_id
 			}
@@ -749,7 +770,7 @@ get_property_of_mapped_type :: proc(
 		pflags += {.Optional}
 	case .Remove:
 		pflags -= {.Optional}
-		if val_t != ct.TYPE_NONE {
+		if !c.opts.exact_optional_property_types && val_t != ct.TYPE_NONE {
 			val_t = _strip_undefined(c, val_t)
 		}
 	}
@@ -1464,7 +1485,7 @@ eval_mapped_type :: proc(
 			if homomorphic_src != ct.TYPE_NONE && orig_prop_atom != str.ATOM_NONE {
 				if orig, found := get_property_of_type(c, homomorphic_src, orig_prop_atom); found {
 					pflags = orig.flags & {.Optional, .Readonly}
-					if c.opts.exact_optional_property_types && (.Optional in orig.flags) && data.optional_mod != .Remove &&
+					if c.opts.exact_optional_property_types && (.Optional in orig.flags) &&
 						_is_homomorphic_direct_indexed_template(c, data, homomorphic_src) {
 						prop_val = orig.type_id
 					}
@@ -1483,7 +1504,7 @@ eval_mapped_type :: proc(
 				pflags += {.Optional}
 			case .Remove:
 				pflags -= {.Optional}
-				if prop_val != ct.TYPE_NONE {
+				if !c.opts.exact_optional_property_types && prop_val != ct.TYPE_NONE {
 					prop_val = _strip_undefined(c, prop_val)
 				}
 			}
@@ -1549,6 +1570,9 @@ eval_mapped_type :: proc(
 			md_now.resolved_object = ct.TYPE_NONE
 		} else {
 			md_now.resolved_object = obj_id
+			if data.name_type == ct.TYPE_NONE {
+				_steady_type_map_put(&c.mapped_homomorphic_src, obj_id, mapped_id)
+			}
 		}
 	}
 	return obj_id

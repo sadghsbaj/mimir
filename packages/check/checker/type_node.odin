@@ -1283,6 +1283,16 @@ _resolve_type_param_list_buf :: proc(
 			}
 		}
 	}
+	if c.resolving_type_alias_depth > 0 && _tp_decl_refs_resolving_alias(c, file_id, decl) {
+		_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+			type_id   = ct.TYPE_NONE,
+			file_id   = file_id,
+			node      = decl.id,
+			kind      = .Object_Type_Param_Bounds,
+			this_type = c.cur_this_type,
+		})
+		return out, on_heap
+	}
 	// Second pass: resolve constraints & defaults, tracking newly resolved bounds to validate once.
 	con_stack: [8]bool
 	def_stack: [8]bool
@@ -1648,7 +1658,8 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int)
 			base_c := _get_base_constraint_type_depth(c, sub.base_type, depth + 1)
 			if !sub.is_no_infer && sub.constraint != ct.TYPE_NONE && sub.constraint != ct.TYPE_UNKNOWN && sub.constraint != id {
 				con_c := _get_base_constraint_type_depth(c, sub.constraint, depth + 1)
-				if base_c == ct.TYPE_NONE || base_c == ct.TYPE_UNKNOWN || base_c == sub.base_type {
+				if base_c == ct.TYPE_NONE || base_c == ct.TYPE_UNKNOWN ||
+					(base_c == sub.base_type && ct.store_kind(&c.store, sub.base_type) == .Type_Parameter) {
 					return con_c
 				}
 				if con_c == ct.TYPE_NONE || con_c == ct.TYPE_UNKNOWN {
@@ -1741,7 +1752,7 @@ _get_base_constraint_type_depth :: proc(c: ^Checker, id: ct.Type_Id, depth: int)
 					}
 				}
 				if changed {
-					if res, err := ct.make_intersection(&c.store, members); err == nil && res != ct.TYPE_NONE {
+					if res := make_reduced_intersection(c, members); res != ct.TYPE_NONE {
 						return res
 					}
 				}

@@ -1149,6 +1149,105 @@ _relate_types :: proc(
 			}
 		}
 
+		// Fast O(N) Type_Id membership check for large target unions (avoids O(N^2) structural
+		// comparisons when checking discriminated conditional unions like `WithName<T> <: BigUnion`).
+		if len(u_types) >= 16 && kind != .Identity {
+			for m in u_types {
+				if m == source {
+					return .True
+				}
+			}
+			if sk_pre == .Conditional && (kind == .Assignable || kind == .Subtype) {
+				// O(N) branch-direct membership check (avoids allocating intersections for
+				// discriminated large-union conditionals like `M_i extends Record<K, V> ? M_i : never`).
+				if cd := ct.store_conditional(&c.store, source); cd != nil && len(cd.infer_params) == 0 {
+					t_br := get_conditional_true_type(c, source)
+					f_br := get_conditional_false_type(c, source)
+					if ct.store_kind(&c.store, t_br) == .Substitution {
+						if sub := ct.store_substitution(&c.store, t_br); sub != nil {
+							t_br = sub.base_type
+						}
+					}
+					if ct.store_kind(&c.store, f_br) == .Substitution {
+						if sub := ct.store_substitution(&c.store, f_br); sub != nil {
+							f_br = sub.base_type
+						}
+					}
+					t_in := t_br == ct.TYPE_NEVER
+					if !t_in && t_br != ct.TYPE_NONE {
+						for m in u_types {
+							if m == t_br {
+								t_in = true
+								break
+							}
+						}
+					}
+					if t_in {
+						f_in := f_br == ct.TYPE_NEVER
+						if !f_in && f_br != ct.TYPE_NONE {
+							for m in u_types {
+								if m == f_br {
+									f_in = true
+									break
+								}
+							}
+						}
+						if f_in {
+							return .True
+						}
+					}
+				}
+				if base_s := get_conditional_base_constraint(c, source); base_s != ct.TYPE_NONE && base_s != source {
+					if base_s == ct.TYPE_NEVER {
+						return .True
+					}
+					if ct.store_kind(&c.store, base_s) == .Substitution {
+						if sub := ct.store_substitution(&c.store, base_s); sub != nil {
+							base_s = sub.base_type
+						}
+					}
+					bk := ct.store_kind(&c.store, base_s)
+					if bk == .Intersection {
+						if bi := ct.store_intersection(&c.store, base_s); bi != nil {
+							for im in bi.types {
+								for m in u_types {
+									if m == im {
+										return .True
+									}
+								}
+							}
+						}
+					} else if bk == .Union {
+						if bu := ct.store_union(&c.store, base_s); bu != nil && len(bu.types) > 0 && len(bu.types) <= 8 {
+							all_in := true
+							for bm in bu.types {
+								found_bm := false
+								for m in u_types {
+									if m == bm {
+										found_bm = true
+										break
+									}
+								}
+								if !found_bm {
+									all_in = false
+									break
+								}
+							}
+							if all_in {
+								return .True
+							}
+						}
+					} else {
+						for m in u_types {
+							if m == base_s {
+								return .True
+							}
+						}
+					}
+				}
+			}
+		}
+
 		// Try each constituent without per-member excess check (union-level check already ran above).
 		saved_mismatch := c.relater.mismatch
 		loop_maybe_start := len(c.relater.maybe_keys)
@@ -1215,6 +1314,19 @@ _relate_types :: proc(
 					resize(&c.relater.maybe_keys, disc_maybe_start)
 				}
 				c.relater.had_unreliable_cutoff = disc_unreliable_start
+			}
+		}
+		// Finite unit-union generic-key splitting for correlated mapped-indexed functions
+		// (e.g. `(x: ArgMap[K]) => void` <: `((x: number) => void) | ((x: string) => void)` where
+		// `K extends "a" | "b"`): sound iff `source[K := base_con]` AND every `source[K := U_i]` relate to `target`.
+		if (kind == .Assignable || kind == .Subtype) && sk_pre == .Object && len(u_types) >= 2 &&
+			could_contain_type_variables(c, source) {
+			if _relate_indexed_fn_to_union_by_finite_key(c, source, target, kind) {
+				c.relater.mismatch = saved_mismatch
+				if can_cache_compound && _can_cache_relation(c, hits_before) {
+					_ = ct.relation_cache_put(_cache_for_kind(c, kind), source, target, u8(ct.Relation_Result.Succeeded), compound_state)
+				}
+				return .True
 			}
 		}
 		// If `source` is a deferred/constrained/intersection type (Conditional, Mapped, Indexed_Access,
@@ -2389,4 +2501,113 @@ _relate_to_discriminated_union :: proc(
 	}
 
 	return overall
+}
+
+@(private = "file", require_results)
+_find_indexed_access_key_tp :: proc(c: ^Checker, t: ct.Type_Id, depth: int) -> ct.Type_Id {
+	if depth >= 6 || t < ct.TYPE_FIRST_DYNAMIC {
+		return ct.TYPE_NONE
+	}
+	#partial switch ct.store_kind(&c.store, t) {
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, t); ia != nil {
+			if ct.store_kind(&c.store, ia.index_type) == .Type_Parameter {
+				return ia.index_type
+			}
+			if k := _find_indexed_access_key_tp(c, ia.object_type, depth + 1); k != ct.TYPE_NONE {
+				return k
+			}
+			return _find_indexed_access_key_tp(c, ia.index_type, depth + 1)
+		}
+	case .Union:
+		if u := ct.store_union(&c.store, t); u != nil {
+			for m in u.types {
+				if k := _find_indexed_access_key_tp(c, m, depth + 1); k != ct.TYPE_NONE {
+					return k
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, t); inter != nil {
+			for m in inter.types {
+				if k := _find_indexed_access_key_tp(c, m, depth + 1); k != ct.TYPE_NONE {
+					return k
+				}
+			}
+		}
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_relate_indexed_fn_to_union_by_finite_key :: proc(
+	c: ^Checker,
+	source, target: ct.Type_Id,
+	kind: Relation_Kind,
+) -> bool {
+	if c.eval_depth >= MAX_EVAL_DEPTH {
+		return false
+	}
+	ensure_object_members_resolved(c, source)
+	sobj := ct.store_object(&c.store, source)
+	if sobj == nil || len(ct.object_props(&c.store, sobj)) > 0 {
+		return false
+	}
+	calls := ct.object_call_sigs(&c.store, sobj)
+	if len(calls) != 1 {
+		return false
+	}
+	sig := ct.store_signature(&c.store, calls[0])
+	if sig == nil || len(sig.type_params) > 0 || len(sig.params) == 0 {
+		return false
+	}
+	key_tp := ct.TYPE_NONE
+	for p in sig.params {
+		if k := _find_indexed_access_key_tp(c, p.type_id, 0); k != ct.TYPE_NONE {
+			if key_tp == ct.TYPE_NONE {
+				key_tp = k
+			} else if key_tp != k {
+				return false
+			}
+		}
+	}
+	if key_tp == ct.TYPE_NONE {
+		return false
+	}
+	base_con := get_base_constraint_type(c, key_tp)
+	if base_con == ct.TYPE_NONE || ct.store_kind(&c.store, base_con) != .Union {
+		return false
+	}
+	bu := ct.store_union(&c.store, base_con)
+	if bu == nil || len(bu.types) < 2 || len(bu.types) > 8 {
+		return false
+	}
+	u_stack: [8]ct.Type_Id = ---
+	u_copy := u_stack[:len(bu.types)]
+	copy(u_copy, bu.types)
+	for um in u_copy {
+		if (ct.store_flags(&c.store, um) & ct.TYPE_FLAGS_UNIT) == {} {
+			return false
+		}
+	}
+	// Soundness gate: check full union `K := base_con` AND every singleton `K := U_i`.
+	full_m, fm_err := ct.make_simple_mapper(&c.store, key_tp, base_con)
+	if fm_err != nil {
+		return false
+	}
+	inst_full := instantiate_type(c, source, full_m)
+	if inst_full == source || inst_full == ct.TYPE_NONE || _relate_types(c, inst_full, target, kind, false) == .False {
+		return false
+	}
+	for um in u_copy {
+		sm, sm_err := ct.make_simple_mapper(&c.store, key_tp, um)
+		if sm_err != nil {
+			return false
+		}
+		inst_u := instantiate_type(c, source, sm)
+		if inst_u == source || inst_u == ct.TYPE_NONE || _relate_types(c, inst_u, target, kind, false) == .False {
+			return false
+		}
+	}
+	return true
 }

@@ -233,6 +233,14 @@ _eval_conditional_loop :: proc(
 			if _should_abort_instantiation(c, hits_before) {
 				return ct.TYPE_ERROR
 			}
+			// `any extends any ? T : F` and `any extends unknown ? T : F` always evaluate
+			// strictly to `T` (never `T | F`, matching `tsgo`).
+			if len(cur_data.infer_params) == 0 {
+				inst_ext := instantiate_type(c, cur_data.extends_type, cur_mapper)
+				if inst_ext == ct.TYPE_ANY || inst_ext == ct.TYPE_UNKNOWN {
+					return t_res
+				}
+			}
 			f_res := _resolve_conditional_branch(c, cur_data, cur_mapper, false)
 			u, _ := ct.make_union2(&c.store, t_res, f_res)
 			return u
@@ -729,7 +737,9 @@ _eval_conditional_loop :: proc(
 	// Tail-recursion cap reached (`TAIL_RECURSION_CAP = 1000`): emit clean diagnostic!
 	err_file := cur_data.decl.file if cur_data.decl.file != binder.FILE_ID_NONE else c.cur_file
 	err_span := sp.SPAN_EMPTY
-	if cur_data.decl != binder.NODE_REF_NONE {
+	if err_file != c.cur_file && _should_suppress_diags_for_file(c, err_file) {
+		err_file = c.cur_file
+	} else if cur_data.decl != binder.NODE_REF_NONE {
 		if f := binder.get_file(c.pb, cur_data.decl.file); f != nil && int(cur_data.decl.node) < len(f.nodes) {
 			err_span = ast.node_span(f.nodes[cur_data.decl.node])
 		}
@@ -2581,7 +2591,8 @@ _resolve_branch_base_constraint :: proc(
 			base_c := _resolve_branch_base_constraint(c, sub.base_type, act, depth + 1)
 			if !sub.is_no_infer && sub.constraint != ct.TYPE_NONE && sub.constraint != ct.TYPE_UNKNOWN && sub.constraint != id {
 				con_c := _resolve_branch_base_constraint(c, sub.constraint, act, depth + 1)
-				if base_c == ct.TYPE_NONE || base_c == ct.TYPE_UNKNOWN || base_c == sub.base_type {
+				if base_c == ct.TYPE_NONE || base_c == ct.TYPE_UNKNOWN ||
+					(base_c == sub.base_type && ct.store_kind(&c.store, sub.base_type) == .Type_Parameter) {
 					return con_c
 				}
 				if con_c == ct.TYPE_NONE || con_c == ct.TYPE_UNKNOWN {

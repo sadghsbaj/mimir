@@ -1601,7 +1601,11 @@ _resolve_non_generic_mapped_alias :: proc(
 	}
 
 	tmpl_t := ct.TYPE_ANY
-	if n.type_annotation != nil {
+	if n.type_annotation == nil {
+		if c.opts.no_implicit_any && c.diags != nil {
+			emit_diag(c, file_id, n.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_mapped_template", "type annotation", "any")
+		}
+	} else {
 		// Inside a homomorphic mapped type `{ [K in keyof T]: ... }` (without `as` remapping)
 		// where `T` is constrained to an array or tuple type, TypeScript narrows `K`'s implied
 		// constraint within the template to `keyof T & (number | `${number}`)`.
@@ -1713,7 +1717,11 @@ _type_from_mapped_type :: proc(
 	}
 
 	tmpl_t := ct.TYPE_ANY
-	if n.type_annotation != nil {
+	if n.type_annotation == nil {
+		if c.opts.no_implicit_any && c.diags != nil {
+			emit_diag(c, file_id, n.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_mapped_template", "type annotation", "any")
+		}
+	} else {
 		// Inside a homomorphic mapped type `{ [K in keyof T]: ... }` (without `as` remapping)
 		// where `T` is constrained to an array or tuple type, TypeScript narrows `K`'s implied
 		// constraint within the template to `keyof T & (number | `${number}`)`.
@@ -2390,6 +2398,166 @@ _type_node_refs_resolving_alias :: proc(
 	return false
 }
 
+// Detect TS4109 (`Type arguments for 'X' circularly reference themselves`):
+// inside a deferred generic interface/class reference `X<...>` whose own alias resolves to
+// `self_type`, any type argument that eagerly evaluates `self_type` via an indexed access
+// (`Mxs['p1']`), conditional check/extends (`X extends {} ? ... : ...`), or `keyof X`
+// circularly depends on `X`'s own unresolved type arguments.
+@(private = "file", require_results)
+_type_node_is_self_type :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	tn: ast.Ts_Type,
+	self_type: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if tn == nil || self_type == ct.TYPE_NONE || depth >= 16 {
+		return false
+	}
+	#partial switch n in tn {
+	case ^ast.Ts_Parenthesized_Type:
+		return n != nil && _type_node_is_self_type(c, file_id, n.type_annotation, self_type, depth + 1)
+	case ^ast.Ts_Type_Reference:
+		if n == nil {
+			return false
+		}
+		if sym_id, found := _resolve_type_name(c, file_id, n.id, ast.ts_type_ref_name(n)); found && sym_id != binder.SYMBOL_ID_NONE {
+			if resolved, r_ok := _resolve_alias(c, sym_id); r_ok {
+				sym_id = resolved
+			}
+			sym_id = binder.get_canonical_symbol(c.pb, sym_id)
+			if int(sym_id) < len(c.declared_types) && c.declared_types[sym_id] == self_type {
+				return true
+			}
+		}
+	case ^ast.Ts_Indexed_Access_Type:
+		return n != nil && _type_node_is_self_type(c, file_id, n.object_type, self_type, depth + 1)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_node_circularly_evals_self :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	tn: ast.Ts_Type,
+	self_type: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if tn == nil || self_type == ct.TYPE_NONE || depth >= 16 {
+		return false
+	}
+	#partial switch n in tn {
+	case ^ast.Ts_Parenthesized_Type:
+		return n != nil && _type_node_circularly_evals_self(c, file_id, n.type_annotation, self_type, depth + 1)
+	case ^ast.Ts_Indexed_Access_Type:
+		if n == nil {
+			return false
+		}
+		if _type_node_is_self_type(c, file_id, n.object_type, self_type, depth + 1) {
+			return true
+		}
+		return _type_node_circularly_evals_self(c, file_id, n.object_type, self_type, depth + 1) ||
+			_type_node_circularly_evals_self(c, file_id, n.index_type, self_type, depth + 1)
+	case ^ast.Ts_Conditional_Type:
+		if n == nil {
+			return false
+		}
+		if _type_node_is_self_type(c, file_id, n.check_type, self_type, depth + 1) ||
+			_type_node_is_self_type(c, file_id, n.extends_type, self_type, depth + 1) {
+			return true
+		}
+		return _type_node_circularly_evals_self(c, file_id, n.check_type, self_type, depth + 1) ||
+			_type_node_circularly_evals_self(c, file_id, n.extends_type, self_type, depth + 1) ||
+			_type_node_circularly_evals_self(c, file_id, n.true_type, self_type, depth + 1) ||
+			_type_node_circularly_evals_self(c, file_id, n.false_type, self_type, depth + 1)
+	case ^ast.Ts_Type_Operator:
+		if n == nil {
+			return false
+		}
+		if n.op == .Keyof && _type_node_is_self_type(c, file_id, n.type_annotation, self_type, depth + 1) {
+			return true
+		}
+		return _type_node_circularly_evals_self(c, file_id, n.type_annotation, self_type, depth + 1)
+	case ^ast.Ts_Union_Type:
+		if n != nil {
+			for m in n.types {
+				if _type_node_circularly_evals_self(c, file_id, m, self_type, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Intersection_Type:
+		if n != nil {
+			for m in n.types {
+				if _type_node_circularly_evals_self(c, file_id, m, self_type, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Ts_Type_Reference:
+		if n != nil && n.type_arguments != nil {
+			return _type_args_circularly_eval_self(c, file_id, n.type_arguments, self_type, depth + 1)
+		}
+	case ^ast.Ts_Array_Type:
+		return n != nil && _type_node_circularly_evals_self(c, file_id, n.element_type, self_type, depth + 1)
+	case ^ast.Ts_Tuple_Type:
+		if n != nil {
+			for el in n.element_types {
+				if _tuple_elem_circularly_evals_self(c, file_id, el, self_type, depth + 1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_tuple_elem_circularly_evals_self :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	el: ast.Ts_Tuple_Elem,
+	self_type: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if depth >= 16 {
+		return false
+	}
+	if v, is_opt := el.(^ast.Ts_Optional_Type); is_opt {
+		return v != nil && _type_node_circularly_evals_self(c, file_id, v.type_annotation, self_type, depth + 1)
+	}
+	if v, is_rest := el.(^ast.Ts_Rest_Type); is_rest {
+		return v != nil && _type_node_circularly_evals_self(c, file_id, v.type_annotation, self_type, depth + 1)
+	}
+	if v, is_named := el.(^ast.Ts_Named_Tuple_Member); is_named {
+		return v != nil && _tuple_elem_circularly_evals_self(c, file_id, v.element_type, self_type, depth + 1)
+	}
+	if tt, ok := ast.ts_tuple_elem_as_type(el); ok {
+		return _type_node_circularly_evals_self(c, file_id, tt, self_type, depth + 1)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_args_circularly_eval_self :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	ta: ^ast.Ts_Type_Parameter_Instantiation,
+	self_type: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if ta == nil {
+		return false
+	}
+	for p in ta.params {
+		if _type_node_circularly_evals_self(c, file_id, p, self_type, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "file")
 _populate_deferred_tuple_from_ast :: proc(
 	c: ^Checker,
@@ -2751,6 +2919,12 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 					if ref, ok := f.nodes[entry.node].(^ast.Ts_Type_Reference); ok && ref != nil {
 						obj := ct.store_object(&c.store, entry.type_id)
 						if obj != nil && obj.target != ct.TYPE_NONE {
+							if ref.type_arguments != nil &&
+								_type_args_circularly_eval_self(c, entry.file_id, ref.type_arguments, entry.type_id, 0) {
+								if !_should_suppress_diags_for_file(c, entry.file_id) {
+									emit_diag(c, entry.file_id, ref.span, diag.DIAG_T_CIRCULAR_TYPE, "circular_type_args", "", "")
+								}
+							}
 							target := obj.target
 							base_obj := ct.store_object(&c.store, target)
 							base_tparams := ct.object_type_params(&c.store, base_obj)

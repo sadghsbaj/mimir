@@ -732,6 +732,26 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 			}
 		}
 
+		// Generic index into a concrete-key mapped type `{ [P in ConcreteK]: E }[GenericX]`
+		// (TS PR #47109): substitute `P := GenericX` directly before materializing to `.Object`,
+		// preserving correlated template types like `Types[T][] | undefined` and `((p: P<T>) => void) | undefined`!
+		if _is_instantiable_type(c, idx_t) {
+			if md := _ensure_mapped_template_populated(c, obj_t); md != nil &&
+				md.name_type == ct.TYPE_NONE && md.template_type != ct.TYPE_NONE {
+				con := md.constraint_type
+				if ct.store_kind(&c.store, con) == .Index {
+					if idx_d := ct.store_index_type(&c.store, con); idx_d != nil && !could_contain_type_variables(c, idx_d.target) {
+						con = eval_keyof_type(c, idx_d.target)
+					}
+				}
+				if con != ct.TYPE_NONE && !_is_instantiable_type(c, con) && _index_assignable_to_mapped_constraint(c, idx_t, con) {
+					if sub := substitute_indexed_mapped_type(c, obj_t, idx_t, md.resolved_object); sub != ct.TYPE_NONE {
+						return sub
+					}
+				}
+			}
+		}
+
 		res := eval_mapped_type(c, obj_t)
 		if res != obj_t && res != ct.TYPE_NONE {
 			return eval_indexed_access_type(c, res, idx_t)
@@ -800,6 +820,21 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 		}
 	}
 
+	if ct.store_kind(&c.store, obj_t) == .Object && c.resolving_type_alias_depth > 0 {
+		if oh := ct.store_header(&c.store, obj_t); oh != nil && (.Members_Resolved not_in oh.object_flags) &&
+			(.Instantiated not_in oh.object_flags) {
+			if odata := ct.store_object(&c.store, obj_t); odata != nil && odata.decl != binder.NODE_REF_NONE {
+				if of := binder.get_file(c.pb, odata.decl.file); of != nil && int(odata.decl.node) < len(of.nodes) {
+					if tl, is_tl := of.nodes[odata.decl.node].(^ast.Ts_Type_Literal); is_tl && tl != nil &&
+						_type_node_refs_resolving_alias(c, odata.decl.file, tl) {
+						ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
+						return ia
+					}
+				}
+			}
+		}
+	}
+
 	// Distribute over union index types: `T[K1 | K2] => T[K1] | T[K2]`.
 	if ct.store_kind(&c.store, idx_t) == .Union {
 		u := ct.store_union(&c.store, idx_t)
@@ -864,6 +899,27 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 	// `BaseSchema<InferOutput<T>, ...>["~types"]`, `T[][number]`, `[T, U][0]`,
 	// `(Foo<T> & {})["prop"]`) resolve directly against their known structure!
 	obj_kind := ct.store_kind(&c.store, obj_t)
+	if obj_kind == .Object && _is_instantiable_type(c, idx_t) {
+		// Materialized concrete-key mapped object indexed by generic `idx_t` (TS PR #47109):
+		// recover the originating `.Mapped` template and substitute `P := idx_t`!
+		if orig_mapped, has_orig := _steady_type_map_get(&c.mapped_homomorphic_src, obj_t); has_orig &&
+			ct.store_kind(&c.store, orig_mapped) == .Mapped {
+			if md := _ensure_mapped_template_populated(c, orig_mapped); md != nil &&
+				md.name_type == ct.TYPE_NONE && md.template_type != ct.TYPE_NONE {
+				con := md.constraint_type
+				if ct.store_kind(&c.store, con) == .Index {
+					if idx_d := ct.store_index_type(&c.store, con); idx_d != nil && !could_contain_type_variables(c, idx_d.target) {
+						con = eval_keyof_type(c, idx_d.target)
+					}
+				}
+				if con != ct.TYPE_NONE && !_is_instantiable_type(c, con) && _index_assignable_to_mapped_constraint(c, idx_t, con) {
+					if sub := substitute_indexed_mapped_type(c, orig_mapped, idx_t, obj_t); sub != ct.TYPE_NONE {
+						return sub
+					}
+				}
+			}
+		}
+	}
 	if _is_instantiable_type(c, idx_t) ||
 		obj_kind == .Type_Parameter || obj_kind == .Substitution ||
 		obj_kind == .Index || obj_kind == .Indexed_Access ||
@@ -879,63 +935,16 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 		}
 	}
 
-	// Generic intersection `(T & { b: string })["k"]`:
-	// If concrete constituent(s) provide property `"k"` and NO instantiable constituent's
-	// constraint provides `"k"`, resolve directly to the concrete property type; otherwise
-	// keep deferred so later instantiation `T := { k: 42 }` preserves the narrowed type!
+	// Generic intersection `(S & State<T>)["a"]`:
+	// Keep deferred whenever any intersection member is instantiable (e.g. a type parameter `S`
+	// that could later narrow property `"a"` on instantiation), matching TS `getIndexedAccessType`:
+	// reading still extracts the concrete base constraint via `get_indexed_access_base_constraint`,
+	// while writing rejects assigning `T` to `(S & State<T>)["a"]`.
 	if obj_kind == .Intersection {
-		if prop_atom, is_concrete_key := _concrete_prop_atom_from_key(c, idx_t); is_concrete_key {
+		if _, is_concrete_key := _concrete_prop_atom_from_key(c, idx_t); is_concrete_key {
 			if inter := ct.store_intersection(&c.store, obj_t); inter != nil && len(inter.types) > 0 {
-				m_stack: [16]ct.Type_Id = ---
-				m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
-				if len(m_copy) == len(inter.types) {
-					defer if m_heap {
-						delete(m_copy, c.heap_alloc)
-					}
-					has_inst := false
-					for m in m_copy {
-						if _is_instantiable_type(c, m) {
-							has_inst = true
-							break
-						}
-					}
-					if has_inst {
-						inst_has_prop := false
-						c_stack: [16]ct.Type_Id = ---
-						c_props, c_heap := _stack_or_heap_alloc(ct.Type_Id, c_stack[:], len(m_copy), c.heap_alloc)
-						defer if c_heap {
-							delete(c_props, c.heap_alloc)
-						}
-						c_len := 0
-						all_opt := true
-						for m in m_copy {
-							if _is_instantiable_type(c, m) {
-								base_m := get_base_constraint_type(c, m)
-								if base_m != ct.TYPE_NONE && base_m != ct.TYPE_UNKNOWN && base_m != ct.TYPE_ANY {
-									if _, ok := get_property_of_type(c, base_m, prop_atom); ok {
-										inst_has_prop = true
-										break
-									}
-								}
-								continue
-							}
-							if p, ok := get_property_of_type(c, m, prop_atom); ok {
-								if .Optional not_in p.flags {
-									all_opt = false
-								}
-								if c_len < len(c_props) {
-									c_props[c_len] = p.type_id
-									c_len += 1
-								}
-							}
-						}
-						if !inst_has_prop && c_len > 0 {
-							res_t, _ := ct.make_intersection(&c.store, c_props[:c_len])
-							if all_opt && c.opts.strict_null_checks {
-								res_t, _ = ct.make_union2(&c.store, res_t, ct.TYPE_UNDEFINED)
-							}
-							return res_t
-						}
+				for m in inter.types {
+					if _is_instantiable_type(c, m) {
 						ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
 						return ia
 					}
@@ -1459,6 +1468,40 @@ _reduce_indexed_access_sub_constraint :: proc(c: ^Checker, id: ct.Type_Id, depth
 	return id
 }
 
+@(private = "file", require_results)
+_mapped_could_access_optional_prop :: proc(c: ^Checker, obj_id, index_type: ct.Type_Id) -> bool {
+	if obj_id == ct.TYPE_NONE || ct.store_kind(&c.store, obj_id) != .Object {
+		return false
+	}
+	ensure_object_members_resolved(c, obj_id)
+	obj := ct.store_object(&c.store, obj_id)
+	if obj == nil {
+		return false
+	}
+	idx_con := get_base_constraint_type(c, index_type)
+	if idx_con == ct.TYPE_NONE || idx_con == ct.TYPE_UNKNOWN {
+		return false
+	}
+	props := ct.object_props(&c.store, obj)
+	for i in 0 ..< len(props) {
+		p := ct.object_props(&c.store, ct.store_object(&c.store, obj_id))[i]
+		if .Optional not_in p.flags {
+			continue
+		}
+		kstr := atom_str(c, p.name)
+		key_t: ct.Type_Id
+		if sym_t, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
+			key_t = sym_t
+		} else {
+			key_t, _ = ct.make_string_literal(&c.store, p.name, kstr)
+		}
+		if is_type_assignable_to(c, key_t, idx_con) {
+			return true
+		}
+	}
+	return false
+}
+
 // Substitute index type `index_type` for the mapped type parameter `P` in `{ [P in K]: F<P> }`
 // (matches `tsgo`'s `substituteIndexedMappedType`), used when computing base constraints of
 // deferred `Indexed_Access` on deferred `Mapped` types!
@@ -1466,6 +1509,7 @@ _reduce_indexed_access_sub_constraint :: proc(c: ^Checker, id: ct.Type_Id, depth
 substitute_indexed_mapped_type :: proc(
 	c: ^Checker,
 	mapped_id, index_type: ct.Type_Id,
+	concrete_obj: ct.Type_Id = ct.TYPE_NONE,
 ) -> ct.Type_Id {
 	md := _ensure_mapped_template_populated(c, mapped_id)
 	if md == nil || md.name_type != ct.TYPE_NONE || md.template_type == ct.TYPE_NONE {
@@ -1486,10 +1530,23 @@ substitute_indexed_mapped_type :: proc(
 		sub_m, _ = ct.make_simple_mapper(&c.store, data.type_param, index_type)
 	}
 	val := instantiate_type(c, data.template_type, sub_m)
-	if data.optional_mod == .Add && c.opts.strict_null_checks {
+	is_opt := data.optional_mod == .Add
+	if !is_opt && data.optional_mod == .None && concrete_obj != ct.TYPE_NONE {
+		is_opt = _mapped_could_access_optional_prop(c, concrete_obj, index_type)
+	}
+	if is_opt && c.opts.strict_null_checks {
 		val, _ = ct.make_union2(&c.store, val, ct.TYPE_UNDEFINED)
-	} else if data.optional_mod == .Remove {
-		val = _strip_undefined(c, val)
+	} else if data.optional_mod == .Remove && !c.opts.exact_optional_property_types {
+		stripped := _strip_undefined(c, val)
+		if stripped == val && concrete_obj != ct.TYPE_NONE && ct.store_kind(&c.store, val) == .Indexed_Access {
+			// When `-?` strips optionality from a homomorphic template (`Required<Foo>[T]`)
+			// whose substituted value is still an indexed access (`Foo[T]`), index the
+			// materialized `Required<Foo>` object (`concrete_obj`) so `-?` is preserved.
+			ia_concrete, _ := ct.make_indexed_access_type(&c.store, concrete_obj, index_type)
+			val = ia_concrete
+		} else {
+			val = stripped
+		}
 	}
 	return val
 }

@@ -1974,10 +1974,20 @@ _infer_to_conditional_type :: proc(
 	if state.contravariant {
 		state.priority |= u16(Inference_Priority.Contravariant_Conditional)
 	}
+	has_both := t_true != ct.TYPE_NONE && t_true != ct.TYPE_NEVER && t_false != ct.TYPE_NONE && t_false != ct.TYPE_NEVER
+	true_is_naked := has_both && _find_inference_info(state.infos, t_true) != nil
+	false_is_naked := has_both && _find_inference_info(state.infos, t_false) != nil
 	if t_true != ct.TYPE_NONE {
+		if true_is_naked && !false_is_naked {
+			state.priority |= u16(Inference_Priority.Naked_Type_Variable)
+		}
 		_infer_from_types(c, state, source, t_true)
+		state.priority = save_p | (u16(Inference_Priority.Contravariant_Conditional) if state.contravariant else 0)
 	}
 	if t_false != ct.TYPE_NONE {
+		if false_is_naked && !true_is_naked {
+			state.priority |= u16(Inference_Priority.Naked_Type_Variable)
+		}
 		_infer_from_types(c, state, source, t_false)
 	}
 	state.priority = save_p

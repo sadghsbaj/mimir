@@ -131,7 +131,13 @@ _get_covariant_inference :: proc(
 		if preserve_lit {
 			normalized[i] = ct.get_regular_type(&c.store, cand)
 		} else if widen_lit {
-			normalized[i] = widen_fresh_type(c, cand)
+			// Under `strictNullChecks: false`, keep bare `null`/`undefined` unwidened during
+			// common-supertype selection so `[undefined, "def"]` resolves to `string` instead of `any`!
+			if !c.opts.strict_null_checks && (cand == ct.TYPE_NULL || cand == ct.TYPE_UNDEFINED) {
+				normalized[i] = cand
+			} else {
+				normalized[i] = widen_fresh_type(c, cand)
+			}
 		} else {
 			// Preserve non-widened literals / enum-literal candidates (e.g. `E.A` in `f<T>(x: T): NonNullable<T>`).
 			normalized[i] = cand
@@ -168,15 +174,33 @@ _get_covariant_inference :: proc(
 			// and un-widened fresh literal candidates (when `widen_lit == false`, i.e. top-level return
 			// type param), while widened primitive literals (`1`, `""` -> `number`, `string`) go to
 			// `_find_common_supertype` instead of forming an unsound `number | string` union!
-			is_fresh_obj_or_tup := orig_h != nil && (orig_h.kind == .Object || orig_h.kind == .Tuple) && (.Fresh_Literal in orig_h.object_flags)
-			if is_fresh_obj_or_tup || (.Fresh_Literal in ct.store_object_flags(&c.store, cand)) {
+			is_fresh_obj_or_tup := orig_h != nil &&
+				(((orig_h.kind == .Object || orig_h.kind == .Tuple) && (.Fresh_Literal in orig_h.object_flags)) ||
+					(!widen_lit && (.Fresh_Literal in orig_h.object_flags)))
+			if is_fresh_obj_or_tup {
 				_, _ = append(&fresh_lits, cand)
 			} else {
 				_, _ = append(&combined, cand)
 			}
 		}
 		if len(fresh_lits) > 0 {
-			lit_u, _ := ct.make_union(&c.store, fresh_lits[:])
+			lit_u := fresh_lits[0]
+			if len(fresh_lits) > 1 {
+				// If every fresh literal candidate is mutually subtype-equivalent to the leftmost
+				// candidate (e.g. `{ x: number[] }` and `{ x: any[] }` under `strictNullChecks: false`),
+				// keep the leftmost candidate instead of forming an unreduced union that widens to `any`.
+				all_mutual := true
+				for fi in 1 ..< len(fresh_lits) {
+					fc := fresh_lits[fi]
+					if fc != lit_u && !(is_type_assignable_to(c, lit_u, fc) && is_type_assignable_to(c, fc, lit_u)) {
+						all_mutual = false
+						break
+					}
+				}
+				if !all_mutual {
+					lit_u, _ = ct.make_union(&c.store, fresh_lits[:])
+				}
+			}
 			_, _ = append(&combined, lit_u)
 		}
 	} else {
@@ -234,6 +258,9 @@ _get_covariant_inference :: proc(
 		}
 	}
 	if len(primary) == 0 {
+		if !c.opts.strict_null_checks && widen_lit {
+			return ct.TYPE_ANY
+		}
 		u, _ := ct.make_union(&c.store, combined[:])
 		return u
 	}
@@ -1098,6 +1125,17 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id, a
 					}
 				}
 			}
+			// E.g. `Object.freeze<T extends { [idx: string]: U | ... }, U extends string | number | ...>(o: T)`
+			// or `test1<T extends { str: ("a" | "b")[] } & { [k: string]: any[] }>(arg: T)`:
+			// flow `con` so object literal values get contextual literal typing!
+			if inner_arg != nil {
+				if _, is_obj_lit := inner_arg.(^ast.Object_Expr); is_obj_lit {
+					if _type_contains_lit_preferring_tparam(c, con, tparams, 0) ||
+						_return_context_has_literal_or_tuple(c, con, 0) {
+						return con
+					}
+				}
+			}
 		}
 	}
 	has_lit_tp := false
@@ -1256,9 +1294,6 @@ _try_infer_from_same_alias_origin :: proc(
 		vf := variances[i]
 		is_unreliable := (.Unmeasurable in vf) || (.Unreliable in vf)
 		base_v := vf & VARIANCE_MASK_BASE
-		if !is_unreliable && base_v == {.Independent} {
-			continue
-		}
 		save_c := state.contravariant
 		save_b := state.bivariant
 		if !is_unreliable {
@@ -2017,9 +2052,6 @@ _infer_from_alias_arg_pairs :: proc(
 			is_unreliable := (.Unmeasurable in vf) || (.Unreliable in vf)
 			base_v := vf & VARIANCE_MASK_BASE
 			if !is_unreliable {
-				if base_v == {.Independent} {
-					continue
-				}
 				if base_v == {.Contravariant} {
 					contra = true
 				} else if base_v == {} {
@@ -2180,7 +2212,7 @@ _resolve_ident_decl_alias_args :: proc(
 	return _resolve_type_ref_alias_args_buf(c, decl_ref.file, ann, ct.MAPPER_ID_NONE)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _type_contains_lit_preferring_tparam :: proc(
 	c: ^Checker,
 	id: ct.Type_Id,
@@ -2249,6 +2281,11 @@ _type_contains_lit_preferring_tparam :: proc(
 				limit := min(len(props), 32)
 				for i in 0 ..< limit {
 					if _type_contains_lit_preferring_tparam(c, props[i].type_id, tparams, depth + 1) {
+						return true
+					}
+				}
+				for ii in ct.object_index_infos(&c.store, obj) {
+					if _type_contains_lit_preferring_tparam(c, ii.value_type, tparams, depth + 1) {
 						return true
 					}
 				}
@@ -2452,6 +2489,26 @@ _could_contain_type_vars_sig :: proc(
 			local_bv.len = 0
 		}
 		next_bv = &local_bv
+		// Check type-parameter constraints and defaults under `next_bound` so a generic signature
+		// whose own type-parameter bounds reference an outer free type variable (e.g.
+		// `<TConfig extends MachineConfig<ToProvidedActor<TActors>>>(config: TConfig) => void`)
+		// is recognized as containing type variables and properly instantiated!
+		for tp_id in sig.type_params {
+			if tp := ct.store_type_param(&c.store, tp_id); tp != nil {
+				con := tp.constraint
+				if con == ct.TYPE_NONE && tp.target != ct.TYPE_NONE {
+					con = get_type_param_constraint(c, tp_id)
+				}
+				if con != ct.TYPE_NONE &&
+					_could_contain_type_vars_walk(c, con, state, next_bv, next_bound, depth + 1) {
+					return true
+				}
+				if tp.default_type != ct.TYPE_NONE &&
+					_could_contain_type_vars_walk(c, tp.default_type, state, next_bv, next_bound, depth + 1) {
+					return true
+				}
+			}
+		}
 	}
 	if sig.return_type == ct.TYPE_NONE {
 		state.saw_unresolved = true
@@ -3390,6 +3447,23 @@ _try_instantiate_generic_fn_arg_with_partial_ctx :: proc(
 	if ct.store_kind(&c.store, arg_t) != .Object || ct.store_kind(&c.store, pt) != .Object {
 		return ct.TYPE_NONE, false
 	}
+	// Preserve lazy member materialization on unmaterialized generic references (e.g. 50-method
+	// `BigCallable<number>`): inspect the generic `target` first so non-generic callables bail in O(1)!
+	if ah := ct.store_header(&c.store, arg_t); ah != nil && (.Members_Resolved not_in ah.object_flags) &&
+		((.Reference in ah.object_flags) || (.Instantiated in ah.object_flags)) {
+		if raw_aobj := ct.store_object(&c.store, arg_t); raw_aobj != nil && raw_aobj.target != ct.TYPE_NONE {
+			ensure_object_members_resolved(c, raw_aobj.target)
+			if tobj := ct.store_object(&c.store, raw_aobj.target); tobj != nil {
+				tcalls := ct.object_call_sigs(&c.store, tobj)
+				if len(tcalls) != 1 {
+					return ct.TYPE_NONE, false
+				}
+				if tsig := ct.store_signature(&c.store, tcalls[0]); tsig == nil || len(tsig.type_params) == 0 {
+					return ct.TYPE_NONE, false
+				}
+			}
+		}
+	}
 	ensure_object_members_resolved(c, arg_t)
 	aobj := ct.store_object(&c.store, arg_t)
 	if aobj == nil {
@@ -3404,10 +3478,7 @@ _try_instantiate_generic_fn_arg_with_partial_ctx :: proc(
 		return ct.TYPE_NONE, false
 	}
 	pm := _build_partial_inference_mapper(c, tparams, infos, sig)
-	if pm == ct.MAPPER_ID_NONE {
-		return ct.TYPE_NONE, false
-	}
-	inst_pt := instantiate_type(c, pt, pm)
+	inst_pt := instantiate_type(c, pt, pm) if pm != ct.MAPPER_ID_NONE else pt
 	if inst_pt == ct.TYPE_NONE || ct.store_kind(&c.store, inst_pt) != .Object {
 		return ct.TYPE_NONE, false
 	}

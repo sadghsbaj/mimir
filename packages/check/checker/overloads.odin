@@ -171,15 +171,77 @@ resolve_call_overloads :: proc(
 	if c == nil || len(sigs) == 0 || c.oom || c.file_aborted || c.store.budget_exceeded {
 		return ct.TYPE_ERROR
 	}
-	first_sig := sigs[0]
+	// When a class declares constructor overload signatures alongside a constructor
+	// implementation body (`constructor(a); constructor(b); constructor(...args: any[]) {}`),
+	// TypeScript excludes the implementation signature from external overload resolution.
+	eff_sigs := sigs
+	ctor_filtered_stack: [8]ct.Sig_Id = ---
+	ctor_filtered_heap: []ct.Sig_Id = nil
+	defer if ctor_filtered_heap != nil {
+		delete(ctor_filtered_heap, c.heap_alloc)
+	}
+	if is_construct && len(sigs) > 1 && c.pb != nil {
+		has_bodyless_ctor := false
+		has_body_ctor := false
+		for sid in sigs {
+			s := ct.store_signature(&c.store, sid)
+			if s == nil || s.decl == binder.NODE_REF_NONE {
+				continue
+			}
+			f := binder.get_file(c.pb, s.decl.file)
+			if f == nil || int(s.decl.node) >= len(f.nodes) {
+				continue
+			}
+			if md, is_md := f.nodes[s.decl.node].(^ast.Method_Definition); is_md && md != nil && md.kind == .Constructor && md.value != nil {
+				if md.value.body == nil {
+					has_bodyless_ctor = true
+				} else {
+					has_body_ctor = true
+				}
+			}
+		}
+		if has_bodyless_ctor && has_body_ctor {
+			buf: []ct.Sig_Id
+			if len(sigs) <= len(ctor_filtered_stack) {
+				buf = ctor_filtered_stack[:len(sigs)]
+			} else {
+				if hb, herr := make([]ct.Sig_Id, len(sigs), c.heap_alloc); herr == nil {
+					ctor_filtered_heap = hb
+					buf = hb
+				}
+			}
+			if len(buf) == len(sigs) {
+				out_n := 0
+				for sid in sigs {
+					skip_impl := false
+					if s := ct.store_signature(&c.store, sid); s != nil && s.decl != binder.NODE_REF_NONE {
+						if f := binder.get_file(c.pb, s.decl.file); f != nil && int(s.decl.node) < len(f.nodes) {
+							if md, is_md := f.nodes[s.decl.node].(^ast.Method_Definition); is_md && md != nil && md.kind == .Constructor && md.value != nil && md.value.body != nil {
+								skip_impl = true
+							}
+						}
+					}
+					if !skip_impl {
+						buf[out_n] = sid
+						out_n += 1
+					}
+				}
+				if out_n > 0 {
+					eff_sigs = buf[:out_n]
+				}
+			}
+		}
+	}
+
+	first_sig := eff_sigs[0]
 	// Capture outer contextual return type BEFORE checking any call arguments!
 	call_ctx := c.contextual_type
-	if len(sigs) == 1 {
+	if len(eff_sigs) == 1 {
 		ret, _, _ := _check_signature_call(
 			c,
 			file_id,
 			call_span,
-			sigs[0],
+			eff_sigs[0],
 			ta_node,
 			args,
 			call_ctx,
@@ -196,7 +258,7 @@ resolve_call_overloads :: proc(
 	c.overload_probe_depth += 1
 	defer c.overload_probe_depth -= 1
 
-	ordered := reorder_overload_candidates(c, sigs, c.heap_alloc)
+	ordered := reorder_overload_candidates(c, eff_sigs, c.heap_alloc)
 	defer delete(ordered, c.heap_alloc)
 
 	phases := [2]Relation_Kind{.Subtype, .Assignable}
@@ -1281,6 +1343,35 @@ _get_mutable_array_or_tuple_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int 
 			return t
 		}
 	}
+	if ct.store_kind(&c.store, base) == .Union {
+		if u := ct.store_union(&c.store, base); u != nil && len(u.types) > 0 {
+			all_mutable := true
+			saw_any := false
+			for m in u.types {
+				if m == ct.TYPE_NEVER {
+					continue
+				}
+				saw_any = true
+				if _, is_ro, is_arr := get_array_element_type(c, m); is_arr {
+					if is_ro {
+						all_mutable = false
+						break
+					}
+					continue
+				}
+				if ct.store_kind(&c.store, m) == .Tuple {
+					if mt := ct.store_tuple(&c.store, m); mt != nil && !mt.is_readonly {
+						continue
+					}
+				}
+				all_mutable = false
+				break
+			}
+			if saw_any && all_mutable {
+				return t
+			}
+		}
+	}
 	elems := [1]ct.Type_Id{t}
 	flags := [1]ct.Tuple_Elem_Flags{{.Variadic}}
 	res, err := ct.make_tuple_type(&c.store, elems[:], flags[:], nil, false)
@@ -2051,6 +2142,11 @@ _is_context_sensitive_expr :: proc "contextless" (expr: ast.Expr) -> bool {
 				}
 			}
 			if e.params.rest != nil && e.params.rest.type_annotation == nil {
+				return true
+			}
+		}
+		if e != nil {
+			if body_expr, is_expr := e.body.(ast.Expr); is_expr && _is_context_sensitive_expr(body_expr) {
 				return true
 			}
 		}

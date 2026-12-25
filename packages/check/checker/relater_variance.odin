@@ -1809,10 +1809,9 @@ _relate_same_target_via_variance :: proc(
 			}
 			// Exact `tsgo` fast-fail (`relater.go:3303-3330`):
 			// Allow structural fallback ONLY if any differing parameter is Unmeasurable/Unreliable,
-			// or has a covariant `void` target argument, or (when reporting errors) is invariant so
-			// structural comparison can produce crisp property mismatch elaborations.
+			// or has a covariant `void` target argument / contravariant rest tuple / optional mapped
+			// target. Never let invariant structural fallback flip an authoritative `.False` into `.True`!
 			allows_structural := (.Unmeasurable in vf) || (.Unreliable in vf)
-			has_invariant := false
 			if !allows_structural {
 				for j in 0 ..< n {
 					if s_args[j] == t_args[j] {
@@ -1832,15 +1831,12 @@ _relate_same_target_via_variance :: proc(
 						allows_structural = true
 						break
 					}
-					if bvj == {.Covariant, .Contravariant} {
-						has_invariant = true
-					}
 				}
 			}
 			if !allows_structural && _target_uses_optional_mapped_type(c, target_type) {
 				allows_structural = true
 			}
-			if allows_structural || (c.relater.report_errors && has_invariant) {
+			if allows_structural {
 				return .Unknown, false
 			}
 			return .False, true

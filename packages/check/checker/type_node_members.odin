@@ -25,8 +25,18 @@ _validate_indexed_access_type :: proc(
 		return
 	}
 	if obj_t == ct.TYPE_ERROR || idx_t == ct.TYPE_ERROR ||
-		obj_t == ct.TYPE_ANY || idx_t == ct.TYPE_ANY ||
+		idx_t == ct.TYPE_ANY ||
 		obj_t == ct.TYPE_NEVER || idx_t == ct.TYPE_NEVER {
+		return
+	}
+	if obj_t == ct.TYPE_ANY {
+		// TS2538: Even when indexing `any[K]`, `K` must be a valid index type (`string | number | symbol`).
+		pk := [3]ct.Type_Id{ct.TYPE_STRING, ct.TYPE_NUMBER, ct.TYPE_ES_SYMBOL}
+		if prop_key_t, pk_err := ct.make_union(&c.store, pk[:]); pk_err == nil && prop_key_t != ct.TYPE_NONE {
+			if !is_type_assignable_to(c, idx_t, prop_key_t) {
+				emit_diag(c, file_id, idx_span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
+			}
+		}
 		return
 	}
 	okind := ct.store_kind(&c.store, obj_t)
@@ -62,9 +72,19 @@ _validate_indexed_access_type :: proc(
 	}
 	if okind == .Type_Parameter || okind == .Substitution {
 		// TS2536: In `T[K]` where `T` is a type parameter (or narrowed substitution),
-		// `K` must be assignable to `keyof T` unless `T`'s base constraint is `any`/`error`/`never`
+		// `K` must be assignable to `keyof T` unless `T`'s base constraint is `any`/`error`/`never`,
+		// `T`'s own AST constraint is still pending deferred resolution (e.g. `type Loop<T, U extends Loop<T, U>>`),
 		// or `T`'s constraint object is currently mid-member-resolution (`interface T3<T extends T3<T>> { x: T["x"] }`,
 		// `class C { fn: () => this["fn"] }`).
+		if okind == .Type_Parameter {
+			if tpd := ct.store_type_param(&c.store, obj_t); tpd != nil && tpd.constraint == ct.TYPE_NONE && _has_real_decl(tpd.decl) {
+				if df := binder.get_file(c.pb, tpd.decl.file); df != nil && int(tpd.decl.node) < len(df.nodes) {
+					if tp_ast, is_tp := df.nodes[tpd.decl.node].(^ast.Ts_Type_Parameter); is_tp && tp_ast != nil && tp_ast.constraint != nil {
+						return
+					}
+				}
+			}
+		}
 		base_con := get_base_constraint_type(c, obj_t)
 		if base_con == ct.TYPE_ANY || base_con == ct.TYPE_ERROR || base_con == ct.TYPE_NEVER {
 			return
