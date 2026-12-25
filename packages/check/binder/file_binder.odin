@@ -650,6 +650,17 @@ _declare_in_table :: proc(
 	}
 
 	// Legal declaration merge!
+	// TS2813 / TS2814: Functions can only merge with ambient classes (`declare class`), never non-ambient classes.
+	if !b.is_declaration_file && !b.in_ambient {
+		if (.Class in flags) && (.Function in existing.flags) && (.Ambient not_in flags) {
+			_emit_duplicate_ident(b, name, decl_node_id, existing)
+			return existing_id
+		}
+		if (.Function in flags) && (.Class in existing.flags) && (.Ambient not_in existing.flags) {
+			_emit_duplicate_ident(b, name, decl_node_id, existing)
+			return existing_id
+		}
+	}
 	if (.Class in flags || .Function in flags) && (.Ambient not_in flags) && (.Value_Module in existing.flags) {
 		_check_namespace_before_class_or_fn(b, existing)
 	}
@@ -1416,14 +1427,31 @@ _check_export_assignment_conflict :: #force_no_inline proc(b: ^File_Binder, stmt
 				has_ea = true
 			}
 		case ^ast.Export_Named_Declaration:
-			if s != nil && len(s.specifiers) > 0 {
+			if s != nil && s.export_kind != .Type && len(s.specifiers) > 0 {
 				has_other = true
 			}
 		case ^ast.Export_From_Declaration:
-			if s != nil && len(s.specifiers) > 0 {
+			if s != nil && s.export_kind != .Type && len(s.specifiers) > 0 {
 				has_other = true
 			}
-		case ^ast.Export_Declaration, ^ast.Export_Default_Declaration, ^ast.Export_All_Declaration:
+		case ^ast.Export_Declaration:
+			if s != nil {
+				#partial switch d in s.declaration {
+				case ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration:
+					// Type-only exports do not conflict with `export =`.
+				case ^ast.Ts_Module_Declaration:
+					if d != nil && _is_namespace_instantiated(d, b.nodes, b.parents) {
+						has_other = true
+					}
+				case ^ast.Ts_Import_Equals_Declaration:
+					if d != nil && d.import_kind != .Type && !b.in_ambient {
+						has_other = true
+					}
+				case:
+					has_other = true
+				}
+			}
+		case ^ast.Export_Default_Declaration, ^ast.Export_All_Declaration:
 			has_other = true
 		}
 	}
@@ -1939,10 +1967,20 @@ _register_default_export_sym :: proc(
 	span: sp.Span,
 	is_value_default: bool,
 ) {
-	_ = is_value_default
 	if prev_id, has_prev := symbol_table_pool_get(&b.pb.tables, exp_tbl, str.ATOM_DEFAULT); has_prev {
 		if prev_id != local_sym && !b.is_declaration_file {
-			_emit_binder_error(b, diag.DIAG_S_DUPLICATE_EXPORT, span, "multiple_default_exports", "default")
+			prev_sym := get_symbol(b.pb, prev_id)
+			cur_sym := get_symbol(b.pb, local_sym)
+			prev_is_value := prev_sym != nil && ((prev_sym.flags & (SYMBOL_VALUE_MASK | {.Export_Value, .Alias})) != {})
+			prev_is_type := prev_sym != nil && ((prev_sym.flags & SYMBOL_TYPE_MASK) != {})
+			cur_is_type := cur_sym != nil && ((cur_sym.flags & SYMBOL_TYPE_MASK) != {})
+			// A pure type default export (`export default interface Foo`) can coexist with a
+			// pure value default export (`export default function foo` / `export default expr`).
+			if (is_value_default && prev_is_value) || (cur_is_type && prev_is_type) {
+				_emit_binder_error(b, diag.DIAG_S_DUPLICATE_EXPORT, span, "multiple_default_exports", "default")
+			} else if is_value_default && !prev_is_value {
+				_ = symbol_table_pool_set(&b.pb.tables, exp_tbl, str.ATOM_DEFAULT, local_sym)
+			}
 		}
 		return
 	}

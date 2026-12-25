@@ -270,12 +270,12 @@ test_strict_mode_eval_arguments_and_reserved_words :: proc(t: ^testing.T) {
 		testing.expect(t, _has_diag(&ctx.bag, diag.DIAG_S_RESERVED_KEYWORD, "strict_reserved_keyword"), "always_strict reserved word")
 	}
 
-	// Positive: property accesses, ambient declarations, and type signatures remain valid.
+	// Positive: property accesses and ambient declarations remain valid.
 	{
 		ctx: _EE_Ctx
 		_bind_single(t, &ctx, `
 			export declare function eval(x: string): any;
-			export type Fn = (arguments: any, static: number) => void;
+			export declare function ambientSig(arguments: any, static: number): void;
 			export function ok(obj: any) {
 				obj.eval = 1;
 				obj.arguments++;

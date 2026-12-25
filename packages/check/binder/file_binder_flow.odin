@@ -614,6 +614,9 @@ _bind_with_stmt :: #force_no_inline proc(b: ^File_Binder, s: ^ast.With_Stmt, par
 	if s == nil {
 		return
 	}
+	if b.is_ts && !b.is_declaration_file && !b.in_ambient {
+		_emit_binder_error(b, diag.DIAG_S_STRICT_MODE_ASSIGN, s.span, "with_statement_disallowed")
+	}
 	save_scope := _push_scope(b, s.id)
 	_record_node(b, s.id, s, parent_id)
 	_bind_expr(b, s.object, s.id)

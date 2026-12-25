@@ -1405,9 +1405,8 @@ test_module_kind_es2015_es6_and_none :: proc(t: ^testing.T) {
 		testing.expect(t, ok2)
 		testing.expect_value(t, m2, Module_Kind.ES2015)
 
-		m3, ok3 := parse_module_kind("None")
-		testing.expect(t, ok3)
-		testing.expect_value(t, m3, Module_Kind.None)
+		_, ok3 := parse_module_kind("None")
+		testing.expect(t, !ok3)
 	}
 
 	a: arena.Arena
@@ -1428,16 +1427,15 @@ test_module_kind_es2015_es6_and_none :: proc(t: ^testing.T) {
 		testing.expect_value(t, res.config.options.module_resolution, Module_Resolution.Bundler)
 	}
 
+	// TS 6/7: `"module": "none"` is deprecated/removed (TS6046 -> tsconfig.invalid_module).
 	{
 		bag: diag.Diag_Bag
 		testing.expect_value(t, diag.bag_init(&bag, allocator = context.allocator), .None)
 		defer diag.bag_destroy(&bag)
 
 		res := parse_tsconfig_source(&a, "/p/tsconfig.json", `{ "compilerOptions": { "module": "none" } }`, &bag)
-		testing.expect(t, !res.has_errors)
-		testing.expect_value(t, len(bag.items), 0)
-		testing.expect_value(t, res.config.options.module, Module_Kind.None)
-		testing.expect_value(t, res.config.options.module_resolution, Module_Resolution.Node10)
+		testing.expect(t, res.has_errors)
+		testing.expect(t, len(bag.items) > 0 && bag.items[0].tag == "tsconfig.invalid_module")
 	}
 }
 

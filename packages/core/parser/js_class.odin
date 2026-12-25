@@ -913,6 +913,9 @@ _parse_ts_class_element :: #force_no_inline proc "contextless" (
 			_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, ast.expr_span(init), "initializer_in_abstract_or_ambient")
 		}
 	}
+	if intrinsics.unlikely(is_definite && type_ann == nil) {
+		_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, key_span, "definite_requires_type_annotation")
+	}
 	_ = asi(p)
 	span := end_span(p, elem_start)
 	if intrinsics.unlikely(has_any_error(p)) {
@@ -1157,6 +1160,9 @@ _parse_ts_class_element_slow :: #force_no_inline proc "contextless" (
 		if init != nil && (is_abstract || is_declare || ctx_has_ambient(p.ctx)) {
 			_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, ast.expr_span(init), "initializer_in_abstract_or_ambient")
 		}
+	}
+	if is_definite && type_ann == nil {
+		_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, key_span, "definite_requires_type_annotation")
 	}
 	_ = asi(p)
 	span := enclose_span(end_span(p, elem_start), key_span)

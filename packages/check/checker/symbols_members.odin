@@ -1011,7 +1011,17 @@ _check_merged_interface_property_conflicts :: proc(c: ^Checker, sym: ^binder.Che
 			}
 			if prev, exists := seen[key_atom]; exists {
 				if prev.type_id != ct.TYPE_ERROR && prop_t != ct.TYPE_ERROR {
-					if !is_type_identical_to(c, prev.type_id, prop_t) || prev.optional != s.optional {
+					is_symbol_ctor_compat := false
+					if sym.parent == binder.SYMBOL_ID_NONE && str.interner_str(&c.pb.interner, sym.name) == "SymbolConstructor" {
+						// TypeScript backwards-compat rule (typescript-go#1212): allow merging
+						// `readonly` `symbol` and `unique symbol` properties on global `SymbolConstructor`.
+						p_is_sym := (ct.store_flags(&c.store, prev.type_id) & ct.TYPE_FLAGS_ES_SYMBOL_LIKE) != {}
+						c_is_sym := (ct.store_flags(&c.store, prop_t) & ct.TYPE_FLAGS_ES_SYMBOL_LIKE) != {}
+						if s.readonly && p_is_sym && c_is_sym && prev.optional == s.optional {
+							is_symbol_ctor_compat = true
+						}
+					}
+					if !is_symbol_ctor_compat && (!is_type_identical_to(c, prev.type_id, prop_t) || prev.optional != s.optional) {
 						emit_diag(
 							c,
 							ref.file,

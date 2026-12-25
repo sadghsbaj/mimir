@@ -110,6 +110,9 @@ Option_Flag :: enum u8 {
 	No_Unused_Parameters                  = 44,
 	Allow_Unreachable_Code                = 45,
 	Allow_Arbitrary_Extensions            = 46,
+	Out_Dir                               = 47,
+	Declaration_Dir                       = 48,
+	Root_Dir                              = 49,
 }
 
 Option_Presence :: bit_set[Option_Flag; u64]
@@ -172,6 +175,9 @@ Compiler_Options :: struct {
 	types:                                   []string,
 	type_roots:                              []string,
 	base_url:                                string,
+	out_dir:                                 string,
+	declaration_dir:                         string,
+	root_dir:                                string,
 	paths:                                   []Path_Entry,
 	root_dirs:                               []string,
 	custom_conditions:                       []string,
@@ -438,6 +444,15 @@ merge_compiler_options :: proc "contextless" (dst: ^Compiler_Options, child: ^Co
 	if .Base_Url in p {
 		dst.base_url = child.base_url
 	}
+	if .Out_Dir in p {
+		dst.out_dir = child.out_dir
+	}
+	if .Declaration_Dir in p {
+		dst.declaration_dir = child.declaration_dir
+	}
+	if .Root_Dir in p {
+		dst.root_dir = child.root_dir
+	}
 	if .Paths in p {
 		dst.paths = child.paths
 	}
@@ -515,9 +530,6 @@ parse_module_kind :: proc "contextless" (s: string) -> (Module_Kind, bool) {
 	}
 	if ascii_eq_fold(s, "commonjs") {
 		return .CommonJS, true
-	}
-	if ascii_eq_fold(s, "none") {
-		return .None, true
 	}
 	return .ESNext, false
 }

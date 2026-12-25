@@ -149,6 +149,7 @@ Program_Binder_Options :: struct {
 	advise_huge_pages:       bool,
 	always_strict:           bool,
 	allow_synthetic_default: bool,
+	es_module_interop:       bool,
 }
 
 Program_Binder :: struct {
@@ -169,6 +170,7 @@ Program_Binder :: struct {
 	has_scratch_fb:          bool,
 	always_strict:           bool,
 	allow_synthetic_default: bool,
+	es_module_interop:       bool,
 	diags:                   ^diag.Diag_Bag,
 	linked:                  bool,
 	frozen:                  bool,
@@ -187,6 +189,7 @@ program_binder_init :: proc(
 	pb.diags = diags
 	pb.always_strict = opts.always_strict
 	pb.allow_synthetic_default = opts.allow_synthetic_default
+	pb.es_module_interop = opts.es_module_interop
 
 	reserve_size := opts.reserve_size if opts.reserve_size > 0 else 1 * mem.Megabyte
 	if a_err := arena.init(&pb.arena, arena.Arena_Options{
@@ -873,8 +876,100 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 		_propagate_type_only_aliases(pb)
 	}
 
+	// Pass 7: Materialize `Local_Export` aliases that merged onto an existing local namespace/type
+	// export (e.g. `export namespace X { interface I {} } function Y(); export { Y as X };`) so
+	// `X.I` retains the namespace's exports while `X` also carries `Y`'s value/type meaning.
+	if err := _materialize_merged_local_export_aliases(pb); err != nil {
+		return err
+	}
+
+	// Pass 8: Ensure built-in `globalThis` exists in `pb.globals` with `.Namespace_Module` so
+	// `import mod = globalThis;` resolves cleanly even under pre-ES2020 lib targets.
+	if err := _ensure_builtin_globalthis_symbol(pb); err != nil {
+		return err
+	}
+
 	pb.linked = true
 	return nil
+}
+
+@(private = "file", require_results)
+_materialize_merged_local_export_aliases :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
+	n := len(pb.symbols)
+	for i in 1 ..< n {
+		sym := &pb.symbols[i]
+		if sym.merged_into != SYMBOL_ID_NONE || (.Alias not_in sym.flags) {
+			continue
+		}
+		if (sym.flags & (SYMBOL_NAMESPACE_MASK | SYMBOL_TYPE_MASK)) == {} {
+			continue
+		}
+		info := symbol_alias_info(pb, sym)
+		if info == nil || info.kind != .Local_Export || info.is_type_only {
+			continue
+		}
+		state: _Resolve_State
+		target_id := _resolve_alias_step(pb, sym, &state)
+		if target_id == SYMBOL_ID_NONE || target_id == sym.id {
+			continue
+		}
+		target_canon := get_canonical_symbol(pb, target_id)
+		if target_canon == sym.id {
+			continue
+		}
+		target := get_symbol(pb, target_canon)
+		if target == nil || (.Alias in target.flags) {
+			continue
+		}
+		// Copy target's value/type flags & declarations onto `sym` and clear `.Alias`
+		// without mutating `target`, preserving both `sym.exports` and `target`'s meaning.
+		sym.flags -= {.Alias, .Type_Only_Alias}
+		sym.alias_idx = 0
+		sym.flags |= target.flags & (SYMBOL_VALUE_MASK | SYMBOL_TYPE_MASK | {.Ambient})
+		if sym.value_declaration == NODE_REF_NONE && target.value_declaration != NODE_REF_NONE {
+			sym.value_declaration = target.value_declaration
+		}
+		it := symbol_decl_iter(pb, target)
+		for ref in symbol_decl_next(&it) {
+			if err := _pb_symbol_add_decl(pb, sym.id, ref); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+_ensure_builtin_globalthis_symbol :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
+	if pb.globals == SYMBOL_TABLE_ID_NONE {
+		return nil
+	}
+	gt_atom, err := str.interner_intern_slice(&pb.interner, "globalThis")
+	if err != nil {
+		return err
+	}
+	if existing_id, exists := symbol_table_pool_get(&pb.tables, pb.globals, gt_atom); exists {
+		if existing := get_symbol(pb, get_canonical_symbol(pb, existing_id)); existing != nil && (.Ambient in existing.flags) {
+			existing.flags += {.Namespace_Module}
+			if existing.exports == SYMBOL_TABLE_ID_NONE {
+				existing.exports = pb.globals
+			}
+		}
+		return nil
+	}
+	sym_id, s_err := _pb_alloc_symbol(
+		pb,
+		gt_atom,
+		{.Namespace_Module, .Value_Module, .Ambient, .Transient},
+		SYMBOL_ID_NONE,
+		NODE_REF_NONE,
+		false,
+	)
+	if s_err != nil {
+		return s_err
+	}
+	pb.symbols[sym_id].exports = pb.globals
+	return symbol_table_pool_set(&pb.tables, pb.globals, gt_atom, sym_id)
 }
 
 @(private = "file")
@@ -1002,10 +1097,11 @@ _merge_module_augmentation :: proc(
 				// whose original symbol carries incompatible value flags (e.g. `export declare function Row()`
 				// vs augmented `const Row: () => void`), bind the value augmentation directly onto the
 				// augmented module's export slot instead of emitting a false cross-module duplicate error.
-				if was_type_only_alias && src_has_value {
+				if was_type_only_alias {
 					ex_sym := get_symbol(pb, existing_id)
 					src_sym := get_symbol(pb, src_sym_id)
-					if ex_sym != nil && src_sym != nil && !check_symbol_flags_can_merge(ex_sym.flags, src_sym.flags) {
+					src_is_type_alias := src_sym != nil && (.Type_Alias in src_sym.flags)
+					if (src_has_value || src_is_type_alias) && ex_sym != nil && src_sym != nil && !check_symbol_flags_can_merge(ex_sym.flags, src_sym.flags) {
 						target_exports := pb.symbols[target_mod_id].exports
 						if target_exports != SYMBOL_TABLE_ID_NONE {
 							if err := symbol_table_pool_set(&pb.tables, target_exports, entry.key, src_sym_id); err != nil {
@@ -1415,12 +1511,13 @@ MAX_PHYS_STAR_STEPS :: 2048
 
 @(private = "file")
 _Phys_Star_Cand :: struct {
-	raw_sym:      Symbol_Id,
-	resolved_sym: Symbol_Id,
-	from_file:    File_Id,
-	specifier:    string,
-	is_type_only: bool,
-	ambiguous:    bool,
+	raw_sym:       Symbol_Id,
+	resolved_sym:  Symbol_Id,
+	from_file:     File_Id,
+	specifier:     string,
+	conflict_span: sp.Span,
+	is_type_only:  bool,
+	ambiguous:     bool,
 }
 
 @(private = "file")
@@ -1438,6 +1535,7 @@ _Phys_Star_Collect_Ctx :: struct {
 	owner_exports: Symbol_Table_Id,
 	root_file:     File_Id,
 	root_spec:     string,
+	root_span:     sp.Span,
 	candidates:    ^map[str.Atom]_Phys_Star_Cand,
 	file_state:    []u8, // bit 0: done(value), bit 1: done(type-only), bit 2: on recursion stack
 	shadow_tbls:   [dynamic; 64]Symbol_Table_Id,
@@ -1530,6 +1628,7 @@ _expand_physical_star_exports :: proc(pb: ^Program_Binder) -> mem.Allocator_Erro
 				continue
 			}
 			ctx.root_spec = se.specifier
+			ctx.root_span = se.span
 			_collect_physical_star_target(pb, f.file_id, se.specifier, se.is_type_only, &ctx)
 		}
 
@@ -1651,6 +1750,7 @@ _record_physical_star_export_table :: proc(
 			}
 			if prev.resolved_sym != eff_resolved {
 				prev.ambiguous = true
+				prev.conflict_span = ctx.root_span
 				ctx.candidates^[entry.key] = prev
 			} else if prev.is_type_only && !eff_type_only {
 				// Diamond where one path is a value export and another is `export type *`:
@@ -2389,9 +2489,10 @@ _resolve_module_export_rec :: proc(
 
 	// 2. ES modules spec: `export *` never re-exports `default`.
 	// Under `allowSyntheticDefaultImports` / `esModuleInterop`, `default` falls back to
-	// `export =` (or the module namespace symbol for `.d.ts` files with named exports).
+	// `export =` (or the module namespace symbol for `.d.ts` files with named exports),
+	// EXCEPT for explicit ESM files (`.mts`, `.d.mts`, `.mjs`), which never synthesize `default`.
 	if export_name == str.ATOM_DEFAULT {
-		if pb.allow_synthetic_default || state.allow_synthetic_default {
+		if (pb.allow_synthetic_default || state.allow_synthetic_default) && !_is_explicit_esm_file_path(f.sf.path if f.sf != nil else "") {
 			if f.export_assignment != SYMBOL_ID_NONE {
 				return get_canonical_symbol(pb, f.export_assignment), false
 			}
@@ -2451,6 +2552,18 @@ _resolve_module_export_rec :: proc(
 	}
 
 	return found_raw, false
+}
+
+@(private = "file", require_results)
+_is_explicit_esm_file_path :: proc "contextless" (path: string) -> bool {
+	n := len(path)
+	if n >= 4 {
+		s := path[n - 4:]
+		if s == ".mts" || s == ".mjs" || s == ".MTS" || s == ".MJS" {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -2566,7 +2679,7 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 		// a CJS module with `export = Target` aliases `Target` directly (preserving both type & value
 		// meanings, e.g. `transformNestedGeneratorsWithTry.ts`). Under `esModuleInterop: true`, it
 		// resolves to the module namespace object (which exposes `.default` and copied properties).
-		return _lookup_external_module_symbol(pb, info.file, info.specifier, !pb.allow_synthetic_default)
+		return _lookup_external_module_symbol(pb, info.file, info.specifier, !pb.es_module_interop)
 
 	case .Namespace_Export:
 		return _lookup_external_module_symbol(pb, info.file, info.specifier, false)

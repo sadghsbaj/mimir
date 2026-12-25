@@ -612,12 +612,14 @@ _populate_class_instance_members :: proc(
 			}
 			single_sig := [1]ct.Sig_Id{sig_id}
 			_ = ct.object_freeze_members(&c.store, fn_obj, nil, single_sig[:], nil, nil, nil)
+			_, is_priv_method := el.key.(^ast.Private_Ident)
+			m_flags := pflags | {.Method, .Readonly} if is_priv_method else pflags | {.Method}
 			member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 				name    = key_atom,
 				type_id = fn_obj,
 				symbol  = _node_symbol(c, file_id, el.id),
 				decl    = binder.Node_Ref{file = file_id, node = el.id},
-				flags   = pflags | {.Method},
+				flags   = m_flags,
 			})
 		}
 	}
@@ -1436,12 +1438,14 @@ _populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol,
 				// resolve cleanly without `T3137 property_not_exist` (`recursiveFunctionTypes1.ts`)!
 				fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 				if f_err == nil {
+					_, is_priv_static_method := el.key.(^ast.Private_Ident)
+					sm_flags := pflags | {.Method, .Readonly} if is_priv_static_method else pflags | {.Method}
 					_set_or_add_ctor_prop(c, ctor_obj_id, ct.Prop_Info{
 						name    = key_atom,
 						type_id = fn_obj,
 						symbol  = _node_symbol(c, cls_file, el.id),
 						decl    = binder.Node_Ref{file = cls_file, node = el.id},
-						flags   = pflags | {.Method},
+						flags   = sm_flags,
 					})
 				}
 				sig_id := _build_signature_from_parts(
@@ -1577,10 +1581,11 @@ _populate_merged_namespace_exports :: proc(
 ) {
 	entries := binder.symbol_table_pool_entries(&c.pb.tables, tbl_id)
 	for e in entries {
-		if str.interner_str(&c.pb.interner, e.key) == "export=" {
+		ename := str.interner_str(&c.pb.interner, e.key)
+		if ename == "export=" {
 			continue
 		}
-		if _, exists := ct.object_find_prop(&c.store, ct.store_object(&c.store, obj_id), e.key); exists {
+		if existing, exists := ct.object_find_prop(&c.store, ct.store_object(&c.store, obj_id), e.key); exists && (.Inherited not_in existing.flags) {
 			continue
 		}
 		raw_id := binder.get_canonical_symbol(c.pb, e.sym)
@@ -1603,15 +1608,32 @@ _populate_merged_namespace_exports :: proc(
 		if esym == nil || (esym.flags & binder.SYMBOL_VALUE_MASK) == {} {
 			continue
 		}
+		// TS2300: A namespace merged with a class cannot export a value member named `prototype`.
+		if is_class && ename == "prototype" {
+			decl_ref := esym.value_declaration if esym.value_declaration != binder.NODE_REF_NONE else esym.first_decl
+			if decl_ref.file != binder.FILE_ID_NONE && !_should_suppress_diags_for_file(c, decl_ref.file) {
+				if df := binder.get_file(c.pb, decl_ref.file); df != nil && int(decl_ref.node) < len(df.nodes) {
+					emit_diag(c, decl_ref.file, ast.node_span(df.nodes[decl_ref.node]), diag.DIAG_T_DUPLICATE_IDENTIFIER, "duplicate_prototype_on_clodule", found = "prototype")
+				}
+			}
+			continue
+		}
 		et := get_type_of_symbol(c, esym_id)
 		is_mutable_var := ((esym.flags & binder.SYMBOL_VARIABLE_MASK) != {}) && (.Const_Variable not_in esym.flags) && (.Readonly not_in esym.flags)
 		pflags: ct.Prop_Flags = {} if is_mutable_var else {.Readonly}
-		_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
+		decl_ref := esym.value_declaration if esym.value_declaration != binder.NODE_REF_NONE else esym.first_decl
+		prop := ct.Prop_Info{
 			name    = e.key,
 			type_id = et,
 			symbol  = esym_id,
+			decl    = decl_ref,
 			flags   = pflags,
-		})
+		}
+		if is_class {
+			_set_or_add_ctor_prop(c, obj_id, prop)
+		} else {
+			_ = ct.object_add_prop(&c.store, obj_id, prop)
+		}
 	}
 }
 

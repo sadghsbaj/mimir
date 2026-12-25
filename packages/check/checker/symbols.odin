@@ -1474,6 +1474,9 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 						} else if expr_t != ct.TYPE_ERROR && ct.store_kind(&c.store, expr_t) != .Literal {
 							emit_diag(c, ref.file, m.span, diag.DIAG_T_INVALID_ENUM, "const_enum_not_constant")
 						}
+					} else if ed.declare && !f.is_declaration_file && expr_t != ct.TYPE_ERROR && ct.store_kind(&c.store, expr_t) != .Literal {
+						// TS1066: In ambient enum declarations member initializer must be a constant expression.
+						emit_diag(c, ref.file, m.span, diag.DIAG_T_ENUM_MEMBER_INITIALIZER, "ambient_enum_non_constant")
 					} else if expr_t != ct.TYPE_ANY && expr_t != ct.TYPE_ERROR && expr_t != ct.TYPE_NEVER {
 						// TS18033: computed enum member values must be assignable to `number` (unless pure string literal).
 						ef := ct.store_flags(&c.store, expr_t)

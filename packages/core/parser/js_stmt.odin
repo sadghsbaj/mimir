@@ -357,11 +357,7 @@ _parse_const_statement :: #force_no_inline proc "contextless" (p: ^Parser, stmt_
 	bump_any(p) // consume `const`
 	if is_ts(p) && !escaped && at(p, .Enum) && !lexer.token_is_escaped(p.cur_tok) {
 		empty := modifiers_empty()
-		decl := parse_ts_enum_declaration(p, start, &empty, true)
-		if stmt_ctx_is_single_statement(stmt_ctx) {
-			_ = error_at(p, diag.DIAG_P_INVALID_DECL_CONTEXT, decl.span, "ts_declaration_in_single_stmt", hint = "wrap_in_block")
-		}
-		return decl
+		return parse_ts_enum_declaration(p, start, &empty, true)
 	}
 	if intrinsics.unlikely(stmt_ctx_is_single_statement(stmt_ctx)) {
 		_ = error_at(
@@ -510,11 +506,7 @@ _parse_ts_keyword_statement :: #force_no_inline proc "contextless" (p: ^Parser, 
 	case .Enum:
 		if !lexer.token_is_escaped(p.cur_tok) {
 			empty := modifiers_empty()
-			decl := parse_ts_enum_declaration(p, cur_start(p), &empty, false)
-			if stmt_ctx_is_single_statement(stmt_ctx) {
-				_ = error_at(p, diag.DIAG_P_INVALID_DECL_CONTEXT, decl.span, "ts_declaration_in_single_stmt", hint = "wrap_in_block")
-			}
-			return decl
+			return parse_ts_enum_declaration(p, cur_start(p), &empty, false)
 		}
 	case .Namespace, .Module:
 		if !lexer.token_is_escaped(p.cur_tok) {

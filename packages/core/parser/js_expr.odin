@@ -533,6 +533,35 @@ _parse_assignment_expression_slow :: #force_no_inline proc "contextless" (p: ^Pa
 	}
 	defer exit_depth(p)
 
+	// Parenthesized expression or arrow function starting at `(`.
+	// Handle at AssignmentExpression level so an Arrow_Function_Expr is never consumed as
+	// the callee/operand of a subsequent postfix/call/binary token (e.g. `() => {}\n() => {}`).
+	if at(p, .L_Paren) {
+		leading_pure := take_pure_comment(p)
+		arrow_pure := take_no_side_effects_comment(p)
+		expr := parse_cover_paren_or_arrow(p, arrow_pure)
+		if _, is_arrow := expr.(^ast.Arrow_Function_Expr); is_arrow {
+			return expr
+		}
+		lhs := expr
+		action := _LHS_ACTION_LUT[u8(cur_kind(p))]
+		if action != .Exit && (action <= .Template || is_ts(p)) {
+			lhs = parse_lhs_expression_rest(p, lhs, start, false, leading_pure)
+		}
+		lhs = parse_update_expression_postfix(p, lhs, start)
+		k := cur_kind(p)
+		prec := token_precedence(k)
+		if prec != .Lowest || (is_ts(p) && (k == .As || k == .Satisfies)) {
+			lhs_paren := _is_expr_parenthesized(lhs, start)
+			lhs = parse_binary_expression_rest(p, lhs, start, lhs_paren, .Lowest)
+		}
+		if !_AFTER_BINARY_LUT[u8(cur_kind(p))] {
+			return lhs
+		}
+		lhs_parenthesized := _is_expr_parenthesized(lhs, start)
+		return parse_assignment_after_binary(p, lhs, start, lhs_parenthesized)
+	}
+
 	// Async arrow or async(...) call disambiguation.
 	if intrinsics.unlikely(at(p, .Async)) && !lexer.token_is_escaped(p.cur_tok) {
 		if expr, handled := try_parse_async_arrow_or_call(p, start); handled {

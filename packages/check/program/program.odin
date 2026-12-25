@@ -1407,7 +1407,9 @@ _load_files_internal :: proc(
 
 	binder_opts := binder.Program_Binder_Options{
 		always_strict           = p.options.always_strict,
-		allow_synthetic_default = p.options.es_module_interop || p.options.allow_synthetic_default_imports,
+		allow_synthetic_default = p.options.es_module_interop || p.options.allow_synthetic_default_imports ||
+			(p.options.module == .CommonJS && .Es_Module_Interop not_in p.options.present && .Allow_Synthetic_Default_Imports not_in p.options.present),
+		es_module_interop       = p.options.es_module_interop || p.options.allow_synthetic_default_imports,
 	}
 	if use_huge_pages {
 		binder_opts.reserve_size = 32 * mem.Megabyte
@@ -1907,6 +1909,9 @@ _load_files_internal :: proc(
 
 			// 1. Scan leading triple-slash directives (`path`, `types`, `lib`, `no-default-lib`).
 			ts_scan := resolver.scan_triple_slash_directives(&p.arena, parsed_prog, sf_ptr.text)
+			if !pending_files[idx].is_declaration_file && !pending_files[idx].is_external_lib {
+				_check_invalid_triple_slash_directives(p, sid, sf_ptr.text, ts_scan.directives)
+			}
 		if ts_scan.no_default_lib {
 			saw_no_default_lib = true
 		}
@@ -1953,10 +1958,12 @@ _load_files_internal :: proc(
 				is_abs_or_win_drive := len(path_spec) > 0 && path_spec[0] == '/' ||
 					(len(path_spec) >= 3 && ((path_spec[0] >= 'A' && path_spec[0] <= 'Z') || (path_spec[0] >= 'a' && path_spec[0] <= 'z')) && path_spec[1] == ':' && path_spec[2] == '/')
 				// Handle Windows drive-prefixed paths hosted under a POSIX base_dir (e.g. `<base_dir>/C:/a/b/c.ts`).
+				// Check `user_path_to_idx[cand]` and `<base_dir>/<path_spec>` BEFORE CWD-relative `file_exists(cand)`
+				// so a Windows drive path like `C:/a/b/c.ts` never enqueues a duplicate copy alongside `<base_dir>/C:/a/b/c.ts`.
 				resolved_direct := ""
 				if is_abs_or_win_drive {
 					cand := _norm_owned(&p.arena, path_spec)
-					if _, exists := user_path_to_idx[cand]; exists || (resolve_fs.file_exists != nil && resolve_fs.file_exists(resolve_fs.user_data, cand)) {
+					if _, exists := user_path_to_idx[cand]; exists {
 						resolved_direct = cand
 					} else if len(base_dir) > 0 && path_spec[0] != '/' {
 						if joined, j_err := arena.alloc_concat(&p.arena, base_dir, "/", path_spec); j_err == nil {
@@ -1966,8 +1973,22 @@ _load_files_internal :: proc(
 							}
 						}
 					}
+					if len(resolved_direct) == 0 && resolve_fs.file_exists != nil && resolve_fs.file_exists(resolve_fs.user_data, cand) {
+						resolved_direct = cand
+					}
 				}
 				if len(resolved_direct) > 0 {
+					if resolved_direct == cur_path {
+						diag.bag_push(&p.diags, diag.Diagnostic{
+							span      = dir.value_span,
+							source_id = sid,
+							code      = diag.DIAG_T_CIRCULAR_BASE,
+							severity  = .Error,
+							tag       = "self_referencing_file",
+							found     = dir.value,
+						})
+						continue
+					}
 					_, _ = _enqueue_user_file(
 						&pending_files,
 						&user_path_to_idx,
@@ -1978,15 +1999,58 @@ _load_files_internal :: proc(
 					)
 					continue
 				}
-				if !is_abs_or_win_drive && !resolver.is_relative_specifier(path_spec) {
-					prefixed, p_cat_err := arena.alloc_concat(&p.arena, "./", path_spec)
-					if p_cat_err == nil {
-						path_spec = prefixed
+				if !is_abs_or_win_drive {
+					// Triple-slash `<reference path="..." />` targets an exact file path relative
+					// to the referencing file (e.g. `f.d.ts` next to `f.ts`) BEFORE module resolution.
+					cur_dir := _path_parent_dir(cur_path)
+					if len(cur_dir) > 0 {
+						if exact_raw, c_err := arena.alloc_concat(&p.arena, cur_dir, "/", path_spec); c_err == nil {
+							exact_norm := _norm_owned(&p.arena, exact_raw)
+							if _, in_idx := user_path_to_idx[exact_norm]; in_idx || (resolve_fs.file_exists != nil && resolve_fs.file_exists(resolve_fs.user_data, exact_norm)) {
+								if exact_norm == cur_path {
+									diag.bag_push(&p.diags, diag.Diagnostic{
+										span      = dir.value_span,
+										source_id = sid,
+										code      = diag.DIAG_T_CIRCULAR_BASE,
+										severity  = .Error,
+										tag       = "self_referencing_file",
+										found     = dir.value,
+									})
+									continue
+								}
+								_, _ = _enqueue_user_file(
+									&pending_files,
+									&user_path_to_idx,
+									exact_norm,
+									.Imported,
+									_is_in_node_modules(exact_norm),
+									allocator,
+								)
+								continue
+							}
+						}
+					}
+					if !resolver.is_relative_specifier(path_spec) {
+						prefixed, p_cat_err := arena.alloc_concat(&p.arena, "./", path_spec)
+						if p_cat_err == nil {
+							path_spec = prefixed
+						}
 					}
 				}
 				rm := resolver.resolve_module(&res, cur_path, path_spec, .Triple_Slash_Path)
 				if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
 					target_path := _norm_owned(&p.arena, rm.resolved_path)
+					if target_path == cur_path {
+						diag.bag_push(&p.diags, diag.Diagnostic{
+							span      = dir.value_span,
+							source_id = sid,
+							code      = diag.DIAG_T_CIRCULAR_BASE,
+							severity  = .Error,
+							tag       = "self_referencing_file",
+							found     = dir.value,
+						})
+						continue
+					}
 					_, _ = _enqueue_user_file(
 						&pending_files,
 						&user_path_to_idx,
@@ -2081,6 +2145,11 @@ _load_files_internal :: proc(
 						continue
 					}
 					ik := resolver.Import_Kind.Type_Import if req.is_type else .ESM_Import
+					// Under Node16/NodeNext, static imports in a CJS-format file compile to `require(...)`
+					// and follow CommonJS module resolution (allowing extensionless relative specifiers).
+					if !req.is_type && (p.options.module == .Node16 || p.options.module == .NodeNext) && !_compute_file_is_esm_format(&res, cur_path, p.options.module) {
+						ik = .CJS_Require
+					}
 					_, _ = append(&file_reqs, _File_Mod_Req{
 						specifier   = spec,
 						span        = req.span,
@@ -2149,6 +2218,34 @@ _load_files_internal :: proc(
 					})
 				}
 			} else if rm.kind != .Ambient_Module {
+				// Fallback: package self-reference whose `exports` target lies inside `outDir`/`declarationDir`
+				// maps back to the corresponding project source file (`nodeNextPackageSelfNameWithOutDirDeclDir*`).
+				if self_src, ok := _try_resolve_pkg_self_outdir_source(
+					&p.arena,
+					&p.options,
+					&resolve_fs,
+					&user_path_to_idx,
+					cur_path,
+					base_dir,
+					req.specifier,
+					allocator,
+				); ok {
+					target_idx, _ := _enqueue_user_file(
+						&pending_files,
+						&user_path_to_idx,
+						self_src,
+						.Imported,
+						_is_in_node_modules(self_src),
+						allocator,
+					)
+					if target_idx >= 0 {
+						_, _ = append(&pending_files[idx].edges, _Pending_Edge{
+							specifier       = req.specifier,
+							target_user_idx = target_idx,
+						})
+						continue
+					}
+				}
 				// Defer unresolved diagnostic until all files (and their ambient modules) are loaded.
 				_, _ = append(&pending_files[idx].unresolved, _Pending_Unresolved{
 					specifier = req.specifier,
@@ -2672,6 +2769,9 @@ _load_files_internal :: proc(
 	if p.options.target < .ES2016 && len(p.diags.items) > 0 {
 		_filter_pre_es2016_use_strict_param_diags(p)
 	}
+	if len(p.diags.items) > 0 {
+		_filter_ts_ignore_program_diags(p)
+	}
 
 	diag.bag_sort_and_dedup(&p.diags)
 	return p, !diag.bag_has_errors(&p.diags)
@@ -3036,12 +3136,621 @@ _post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
 				})
 			}
 		}
+
+		// 11. TS2308: Eagerly detect conflicting `export *` re-exports in non-declaration modules
+		//     (even when no downstream file explicitly imports the colliding member).
+		if len(f.star_exports) >= 2 && f.module_symbol != binder.SYMBOL_ID_NONE {
+			_check_eager_star_export_conflicts(p, f, src_id)
+		}
+
+		// 12. TS1269: Under `isolatedModules`, `export import X = Y` cannot reference a type-only
+		//     or uninstantiated namespace target.
+		if p.options.isolated_modules && (.Ts_Import_Equals_Declaration in meta.prog.present_kinds) {
+			_check_isolated_modules_export_import(p, f, meta.prog.body, src_id, allow_synth)
+		}
+
+		// 13. TS1287: Under `verbatimModuleSyntax`, top-level non-type-only ESM `export` value
+		//     declarations are disallowed in CommonJS-format files.
+		if p.options.verbatim_module_syntax && !meta.is_esm_format && f.is_external_module {
+			_check_verbatim_cjs_exports(p, meta.prog.body, src_id)
+		}
+
+		// 14. TS1192: Explicit ESM files (`.mts`, `.d.mts`, `.mjs`) using `export =` never synthesize
+		//     a `default` export even when `allowSyntheticDefaultImports` / `esModuleInterop` is enabled.
+		if .Import_Declaration in meta.prog.present_kinds {
+			_check_esm_export_assignment_default_imports(p, f, meta.prog.body, src_id)
+		}
 	}
 
 	// Recompute propagated `.Type_Only_Alias` flags when a merged local value unblocked an export chain.
 	if fixed_type_only_merge && pb.has_type_only_aliases {
 		_recompute_propagated_type_only_aliases(pb, allow_synth)
 	}
+}
+
+@(private = "file")
+_check_esm_export_assignment_default_imports :: proc(
+	p: ^Program,
+	f: ^binder.File_Bind_Result,
+	stmts: []ast.Stmt,
+	src_id: sp.Source_Id,
+) {
+	pb := &p.pb
+	for stmt in stmts {
+		imp, is_imp := stmt.(^ast.Import_Declaration)
+		if !is_imp || imp == nil || imp.source == nil || len(imp.source.value) == 0 || len(imp.specifiers) == 0 {
+			continue
+		}
+		spec := string(imp.source.value)
+		target_fid, has_edge := binder.program_binder_get_module_edge(pb, f.file_id, spec)
+		if !has_edge {
+			continue
+		}
+		tf := binder.get_file(pb, target_fid)
+		if tf == nil || tf.export_assignment == binder.SYMBOL_ID_NONE || tf.sf == nil {
+			continue
+		}
+		tpath := tf.sf.path
+		n := len(tpath)
+		is_explicit_esm := n >= 4 && (tpath[n - 4:] == ".mts" || tpath[n - 4:] == ".mjs" || tpath[n - 4:] == ".MTS" || tpath[n - 4:] == ".MJS")
+		if !is_explicit_esm {
+			continue
+		}
+		// Skip if target module also explicitly defines a `default` export.
+		if tf.module_symbol != binder.SYMBOL_ID_NONE {
+			if tmod := binder.get_symbol(pb, binder.get_canonical_symbol(pb, tf.module_symbol)); tmod != nil && tmod.exports != binder.SYMBOL_TABLE_ID_NONE {
+				if _, has_def := binder.symbol_table_pool_get(&pb.tables, tmod.exports, str.ATOM_DEFAULT); has_def {
+					continue
+				}
+			}
+		}
+		for sp_item in imp.specifiers {
+			if def, is_def := sp_item.(^ast.Import_Default_Specifier); is_def && def != nil {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = def.span,
+					source_id = src_id,
+					code      = diag.DIAG_T_MODULE_NO_EXPORT,
+					severity  = .Error,
+					tag       = "module_no_export",
+					expected  = spec,
+					found     = "default",
+				})
+			}
+		}
+	}
+}
+
+@(private = "file")
+_check_eager_star_export_conflicts :: proc(
+	p: ^Program,
+	f: ^binder.File_Bind_Result,
+	src_id: sp.Source_Id,
+) {
+	pb := &p.pb
+	mod_sym := binder.get_symbol(pb, binder.get_canonical_symbol(pb, f.module_symbol))
+	mod_exp := mod_sym.exports if mod_sym != nil else binder.SYMBOL_TABLE_ID_NONE
+	eq_atom, has_eq := str.interner_lookup(&pb.interner, "export=")
+
+	for se in f.star_exports {
+		if se.owner_sym != binder.SYMBOL_ID_NONE || len(se.specifier) == 0 {
+			continue
+		}
+		target_fid, has_edge := binder.program_binder_get_module_edge(pb, f.file_id, se.specifier)
+		if !has_edge {
+			continue
+		}
+		tf := binder.get_file(pb, target_fid)
+		if tf == nil || tf.module_symbol == binder.SYMBOL_ID_NONE {
+			continue
+		}
+		tmod := binder.get_symbol(pb, binder.get_canonical_symbol(pb, tf.module_symbol))
+		if tmod == nil || tmod.exports == binder.SYMBOL_TABLE_ID_NONE {
+			continue
+		}
+		for entry in binder.symbol_table_pool_entries(&pb.tables, tmod.exports) {
+			if entry.key == str.ATOM_DEFAULT || (has_eq && entry.key == eq_atom) {
+				continue
+			}
+			// Already materialized on owner module means unambiguous or directly shadowed.
+			if mod_exp != binder.SYMBOL_TABLE_ID_NONE {
+				if _, exists := binder.symbol_table_pool_get(&pb.tables, mod_exp, entry.key); exists {
+					continue
+				}
+			}
+			_, amb := binder.resolve_module_export(pb, f.file_id, entry.key, emit_diag = false)
+			if amb {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = se.span,
+					source_id = src_id,
+					code      = diag.DIAG_T_AMBIGUOUS_EXPORT_STAR,
+					severity  = .Error,
+					tag       = "ambiguous_export_star",
+					found     = str.interner_str(&pb.interner, entry.key),
+				})
+				return
+			}
+		}
+	}
+}
+
+@(private = "file")
+_check_isolated_modules_export_import :: proc(
+	p: ^Program,
+	f: ^binder.File_Bind_Result,
+	stmts: []ast.Stmt,
+	src_id: sp.Source_Id,
+	allow_synth: bool,
+) {
+	pb := &p.pb
+	for stmt in stmts {
+		ed, is_ed := stmt.(^ast.Export_Declaration)
+		if !is_ed || ed == nil {
+			continue
+		}
+		ie, is_ie := ed.declaration.(^ast.Ts_Import_Equals_Declaration)
+		if !is_ie || ie == nil || ie.import_kind == .Type {
+			continue
+		}
+		if _, is_ext := ie.module_reference.(^ast.Ts_External_Module_Reference); is_ext {
+			continue
+		}
+		if int(ie.id) >= len(f.node_symbol) {
+			continue
+		}
+		sym_id := binder.get_canonical_symbol(pb, f.node_symbol[ie.id])
+		if sym_id == binder.SYMBOL_ID_NONE {
+			continue
+		}
+		target_id, ok := binder.resolve_alias(pb, sym_id, allow_synth)
+		if !ok || target_id == binder.SYMBOL_ID_NONE {
+			continue
+		}
+		target := binder.get_symbol(pb, binder.get_canonical_symbol(pb, target_id))
+		if target != nil && (target.flags & binder.SYMBOL_VALUE_MASK) == {} {
+			diag.bag_push(&p.diags, diag.Diagnostic{
+				span      = ie.span,
+				source_id = src_id,
+				code      = diag.DIAG_T_VERBATIM_TYPE_IMPORT,
+				severity  = .Error,
+				tag       = "isolated_modules_export_import_type_only",
+				expected  = "value namespace",
+				found     = ie.name.name if ie.name != nil else "",
+			})
+		}
+	}
+}
+
+@(private = "file")
+_check_verbatim_cjs_exports :: proc(
+	p: ^Program,
+	stmts: []ast.Stmt,
+	src_id: sp.Source_Id,
+) {
+	for stmt in stmts {
+		#partial switch s in stmt {
+		case ^ast.Export_Declaration:
+			if s == nil {
+				continue
+			}
+			#partial switch d in s.declaration {
+			case ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration:
+				continue
+			case ^ast.Ts_Import_Equals_Declaration:
+				if d != nil && d.import_kind == .Type {
+					continue
+				}
+			case ^ast.Class_Node:
+				if d != nil && (.Declare in d.flags) {
+					continue
+				}
+			case ^ast.Function_Node:
+				if d != nil && (.Declare in d.flags) {
+					continue
+				}
+			case ^ast.Variable_Declaration:
+				if d != nil && d.declare {
+					continue
+				}
+			case ^ast.Ts_Enum_Declaration:
+				if d != nil && d.declare {
+					continue
+				}
+			case ^ast.Ts_Module_Declaration:
+				if d != nil && d.declare {
+					continue
+				}
+			}
+			diag.bag_push(&p.diags, diag.Diagnostic{
+				span      = s.span,
+				source_id = src_id,
+				code      = diag.DIAG_T_VERBATIM_TYPE_IMPORT,
+				severity  = .Error,
+				tag       = "verbatim_module_syntax_cjs_export",
+				expected  = "export = or ESM module",
+				found     = "export",
+			})
+		case ^ast.Export_Default_Declaration:
+			if s != nil {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = s.span,
+					source_id = src_id,
+					code      = diag.DIAG_T_VERBATIM_TYPE_IMPORT,
+					severity  = .Error,
+					tag       = "verbatim_module_syntax_cjs_export",
+					expected  = "export = or ESM module",
+					found     = "export default",
+				})
+			}
+		}
+	}
+}
+
+@(private = "file")
+_check_invalid_triple_slash_directives :: proc(
+	p: ^Program,
+	src_id: sp.Source_Id,
+	text: string,
+	valid_dirs: []resolver.Triple_Slash_Directive,
+) {
+	// Only inspect leading lines before the first non-comment, non-blank line.
+	n := len(text)
+	pos := 0
+	// Skip UTF-8 BOM.
+	if n >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF {
+		pos = 3
+	}
+	for pos < n {
+		line_start := pos
+		for pos < n && text[pos] != '\n' && text[pos] != '\r' {
+			pos += 1
+		}
+		line_end := pos
+		if pos < n && text[pos] == '\r' {
+			pos += 1
+		}
+		if pos < n && text[pos] == '\n' {
+			pos += 1
+		}
+
+		// Trim leading horizontal whitespace.
+		i := line_start
+		for i < line_end && (text[i] == ' ' || text[i] == '\t') {
+			i += 1
+		}
+		if i >= line_end {
+			continue
+		}
+		if i + 2 <= line_end && text[i] == '/' && text[i + 1] == '/' {
+			if i + 3 <= line_end && text[i + 2] == '/' {
+				j := i + 3
+				for j < line_end && (text[j] == ' ' || text[j] == '\t') {
+					j += 1
+				}
+				if j + 10 <= line_end && text[j] == '<' && strings.equal_fold(text[j + 1:j + 10], "reference") &&
+					(j + 10 == line_end || text[j + 10] == ' ' || text[j + 10] == '\t' || text[j + 10] == '/' || text[j + 10] == '>') {
+					matched := false
+					for d in valid_dirs {
+						if int(d.span.start) >= line_start && int(d.span.start) <= line_end {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						diag.bag_push(&p.diags, diag.Diagnostic{
+							span      = sp.from_bounds(u32(i), u32(line_end)),
+							source_id = src_id,
+							code      = diag.DIAG_T_INVALID_IMPORT_EXPORT,
+							severity  = .Error,
+							tag       = "invalid_reference_directive",
+							expected  = "/// <reference ... />",
+						})
+					}
+				}
+			}
+			continue
+		}
+		// Stop at first non-line-comment token (block comments may precede directives, skip single-line /* ... */).
+		if i + 2 <= line_end && text[i] == '/' && text[i + 1] == '*' {
+			for pos < n {
+				if pos + 1 < n && text[pos] == '*' && text[pos + 1] == '/' {
+					pos += 2
+					break
+				}
+				pos += 1
+			}
+			continue
+		}
+		break
+	}
+}
+
+@(private = "file")
+_filter_ts_ignore_program_diags :: proc(p: ^Program) {
+	if p == nil || len(p.diags.items) == 0 {
+		return
+	}
+	w := 0
+	for d in p.diags.items {
+		suppressed := false
+		if d.source_id != sp.SOURCE_ID_NONE {
+			for &meta in p.files {
+				if meta.sf != nil && meta.sf.id == d.source_id {
+					text := meta.sf.text
+					if len(text) > 0 && strings.contains(text, "@ts-ignore") {
+						local_off := int(d.span.start)
+						if local_off > len(text) {
+							local_off = len(text)
+						}
+						// Find start of diagnostic line.
+						cur_start := local_off
+						for cur_start > 0 && text[cur_start - 1] != '\n' {
+							cur_start -= 1
+						}
+						// Walk backwards over preceding blank/comment lines for `// @ts-ignore`.
+						scan := cur_start
+						for scan > 0 {
+							prev_end := scan - 1 // '\n'
+							if prev_end > 0 && text[prev_end - 1] == '\r' {
+								prev_end -= 1
+							}
+							prev_start := prev_end
+							for prev_start > 0 && text[prev_start - 1] != '\n' {
+								prev_start -= 1
+							}
+							line := strings.trim_space(text[prev_start:prev_end])
+							if len(line) == 0 {
+								scan = prev_start
+								continue
+							}
+							if strings.has_prefix(line, "//") {
+								comment_body := strings.trim_space(line[2:])
+								if strings.has_prefix(comment_body, "@ts-ignore") {
+									suppressed = true
+									break
+								}
+								scan = prev_start
+								continue
+							}
+							break
+						}
+					}
+					break
+				}
+			}
+		}
+		if suppressed {
+			#partial switch d.severity {
+			case .Error:
+				if p.diags.error_count > 0 {
+					p.diags.error_count -= 1
+				}
+			case .Warning:
+				if p.diags.warning_count > 0 {
+					p.diags.warning_count -= 1
+				}
+			}
+			continue
+		}
+		p.diags.items[w] = d
+		w += 1
+	}
+	resize(&p.diags.items, w)
+}
+
+@(private = "file", require_results)
+_try_resolve_pkg_self_outdir_source :: proc(
+	a: ^arena.Arena,
+	opts: ^tsconfig.Compiler_Options,
+	rfs: ^resolver.FS_Hooks,
+	user_path_to_idx: ^map[string]int,
+	cur_path: string,
+	base_dir: string,
+	specifier: string,
+	allocator: mem.Allocator,
+) -> (string, bool) {
+	if opts == nil || (len(opts.out_dir) == 0 && len(opts.declaration_dir) == 0) {
+		return "", false
+	}
+	if len(specifier) == 0 || specifier[0] == '/' || resolver.is_relative_specifier(specifier) {
+		return "", false
+	}
+	if rfs == nil || rfs.read_file == nil {
+		return "", false
+	}
+
+	// Walk up from `cur_path` to find the nearest enclosing `package.json`.
+	dir := _path_parent_dir(cur_path)
+	for depth := 0; depth < 32 && len(dir) > 0; depth += 1 {
+		pkg_json := strings.concatenate({dir, "/package.json"}, allocator)
+		if len(pkg_json) == 0 {
+			break
+		}
+		data, ok := rfs.read_file(rfs.user_data, pkg_json, a)
+		delete(pkg_json, allocator)
+		if ok && len(data) > 0 {
+			val, j_err := json.parse(transmute([]u8)data, .JSON, false, allocator)
+			if j_err != .None {
+				return "", false
+			}
+			defer json.destroy_value(val, allocator)
+			obj, is_obj := val.(json.Object)
+			if !is_obj {
+				return "", false
+			}
+			name_val, has_name := obj["name"]
+			if !has_name {
+				return "", false
+			}
+			pkg_name, is_name_str := name_val.(json.String)
+			if !is_name_str || len(pkg_name) == 0 {
+				return "", false
+			}
+			subpath := ""
+			if specifier == pkg_name {
+				subpath = "."
+			} else if strings.has_prefix(specifier, pkg_name) && len(specifier) > len(pkg_name) && specifier[len(pkg_name)] == '/' {
+				subpath = strings.concatenate({"./", specifier[len(pkg_name) + 1:]}, allocator)
+			} else {
+				return "", false
+			}
+			defer if subpath != "." && len(subpath) > 0 {
+				delete(subpath, allocator)
+			}
+			exp_val, has_exp := obj["exports"]
+			if !has_exp {
+				return "", false
+			}
+			target_rel, found_rel := _extract_pkg_export_target(exp_val, subpath)
+			if !found_rel || len(target_rel) == 0 {
+				return "", false
+			}
+			rel_clean := target_rel[2:] if strings.has_prefix(target_rel, "./") else target_rel
+			full_out_raw := strings.concatenate({dir, "/", rel_clean}, allocator)
+			full_out := _norm_owned(a, full_out_raw)
+			delete(full_out_raw, allocator)
+
+			// Strip `declaration_dir` or `out_dir` prefix (rebased against `base_dir` if relative)
+			// to recover the relative output path.
+			eff_decl_dir := opts.declaration_dir
+			if len(eff_decl_dir) > 0 && eff_decl_dir[0] != '/' && len(base_dir) > 0 {
+				raw_dd := strings.concatenate({base_dir, "/", eff_decl_dir}, allocator)
+				eff_decl_dir = _norm_owned(a, raw_dd)
+				delete(raw_dd, allocator)
+			}
+			eff_out_dir := opts.out_dir
+			if len(eff_out_dir) > 0 && eff_out_dir[0] != '/' && len(base_dir) > 0 {
+				raw_od := strings.concatenate({base_dir, "/", eff_out_dir}, allocator)
+				eff_out_dir = _norm_owned(a, raw_od)
+				delete(raw_od, allocator)
+			}
+			eff_root_dir := opts.root_dir
+			if len(eff_root_dir) > 0 && eff_root_dir[0] != '/' && len(base_dir) > 0 {
+				raw_rd := strings.concatenate({base_dir, "/", eff_root_dir}, allocator)
+				eff_root_dir = _norm_owned(a, raw_rd)
+				delete(raw_rd, allocator)
+			}
+			rel_inside := ""
+			if len(eff_decl_dir) > 0 && strings.has_prefix(full_out, eff_decl_dir) &&
+				len(full_out) > len(eff_decl_dir) && full_out[len(eff_decl_dir)] == '/' {
+				rel_inside = full_out[len(eff_decl_dir) + 1:]
+			} else if len(eff_out_dir) > 0 && strings.has_prefix(full_out, eff_out_dir) &&
+				len(full_out) > len(eff_out_dir) && full_out[len(eff_out_dir)] == '/' {
+				rel_inside = full_out[len(eff_out_dir) + 1:]
+			}
+			if len(rel_inside) == 0 {
+				return "", false
+			}
+			stem, exts := _emitted_path_to_source_candidates(rel_inside)
+			if len(stem) == 0 {
+				return "", false
+			}
+			roots := [3]string{eff_root_dir, dir, base_dir}
+			for rdir in roots {
+				if len(rdir) == 0 {
+					continue
+				}
+				for ext in exts {
+					if len(ext) == 0 {
+						continue
+					}
+					cand_raw := strings.concatenate({rdir, "/", stem, ext}, allocator)
+					cand := _norm_owned(a, cand_raw)
+					delete(cand_raw, allocator)
+					if _, in_idx := user_path_to_idx[cand]; in_idx || (rfs.file_exists != nil && rfs.file_exists(rfs.user_data, cand)) {
+						return cand, true
+					}
+				}
+			}
+			return "", false
+		}
+		parent := _path_parent_dir(dir)
+		if parent == dir || strings.has_suffix(parent, "/node_modules") {
+			break
+		}
+		dir = parent
+	}
+	return "", false
+}
+
+@(private = "file", require_results)
+_extract_pkg_export_target :: proc "contextless" (exp: json.Value, subpath: string) -> (string, bool) {
+	if s, is_s := exp.(json.String); is_s {
+		if subpath == "." {
+			return s, true
+		}
+		return "", false
+	}
+	obj, is_obj := exp.(json.Object)
+	if !is_obj {
+		return "", false
+	}
+	if entry, ok := obj[subpath]; ok {
+		return _extract_pkg_condition_target(entry, 0)
+	}
+	if subpath == "." {
+		return _extract_pkg_condition_target(exp, 0)
+	}
+	return "", false
+}
+
+@(private = "file", require_results)
+_extract_pkg_condition_target :: proc "contextless" (val: json.Value, depth: int) -> (string, bool) {
+	if depth > 8 {
+		return "", false
+	}
+	if s, is_s := val.(json.String); is_s {
+		return s, true
+	}
+	if obj, is_obj := val.(json.Object); is_obj {
+		conds := [5]string{"types", "import", "node", "default", "require"}
+		for cond in conds {
+			if sub, ok := obj[cond]; ok {
+				if res, found := _extract_pkg_condition_target(sub, depth + 1); found {
+					return res, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+@(private = "file", require_results)
+_emitted_path_to_source_candidates :: proc(rel: string) -> (stem: string, exts: [3]string) {
+	if strings.has_suffix(rel, ".d.mts") {
+		return rel[:len(rel) - 6], [3]string{".mts", ".d.mts", ""}
+	}
+	if strings.has_suffix(rel, ".d.cts") {
+		return rel[:len(rel) - 6], [3]string{".cts", ".d.cts", ""}
+	}
+	if strings.has_suffix(rel, ".d.ts") {
+		return rel[:len(rel) - 5], [3]string{".ts", ".tsx", ".d.ts"}
+	}
+	if strings.has_suffix(rel, ".mjs") {
+		return rel[:len(rel) - 4], [3]string{".mts", ".d.mts", ""}
+	}
+	if strings.has_suffix(rel, ".cjs") {
+		return rel[:len(rel) - 4], [3]string{".cts", ".d.cts", ""}
+	}
+	if strings.has_suffix(rel, ".jsx") {
+		return rel[:len(rel) - 4], [3]string{".tsx", ".ts", ""}
+	}
+	if strings.has_suffix(rel, ".js") {
+		return rel[:len(rel) - 3], [3]string{".ts", ".tsx", ".d.ts"}
+	}
+	return "", {}
+}
+
+@(private = "file", require_results)
+_path_parent_dir :: proc "contextless" (path: string) -> string {
+	for i := len(path) - 1; i >= 0; i -= 1 {
+		if path[i] == '/' {
+			if i == 0 {
+				return "/"
+			}
+			return path[:i]
+		}
+	}
+	return ""
 }
 
 @(private = "file")
@@ -4866,6 +5575,9 @@ _options_is_zero :: proc "contextless" (opts: ^tsconfig.Compiler_Options) -> boo
 		len(opts.types) == 0 &&
 		len(opts.type_roots) == 0 &&
 		len(opts.base_url) == 0 &&
+		len(opts.out_dir) == 0 &&
+		len(opts.declaration_dir) == 0 &&
+		len(opts.root_dir) == 0 &&
 		len(opts.paths) == 0 &&
 		len(opts.root_dirs) == 0 &&
 		len(opts.custom_conditions) == 0
@@ -4901,6 +5613,15 @@ _clone_compiler_options :: proc(a: ^arena.Arena, src: ^tsconfig.Compiler_Options
 	}
 	if len(src.base_url) > 0 {
 		dst.base_url, _ = arena.alloc_string(a, src.base_url)
+	}
+	if len(src.out_dir) > 0 {
+		dst.out_dir, _ = arena.alloc_string(a, src.out_dir)
+	}
+	if len(src.declaration_dir) > 0 {
+		dst.declaration_dir, _ = arena.alloc_string(a, src.declaration_dir)
+	}
+	if len(src.root_dir) > 0 {
+		dst.root_dir, _ = arena.alloc_string(a, src.root_dir)
 	}
 	dst.lib = _clone_string_slice(a, src.lib)
 	dst.types = _clone_string_slice(a, src.types)

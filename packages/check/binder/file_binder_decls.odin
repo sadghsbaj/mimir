@@ -1316,6 +1316,10 @@ _bind_module_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Module
 	}
 
 	// 3. Internal namespace: `namespace A { ... }` / `namespace A.B { ... }`
+	// TS1540: TypeScript 6/7 deprecates using the `module` keyword for identifier namespaces.
+	if decl.kind == .Module && !b.is_declaration_file {
+		_emit_binder_error(b, diag.DIAG_T_INVALID_NAMESPACE, decl.span, "module_keyword_deprecated", "module")
+	}
 	instantiated := _is_namespace_instantiated(decl, b.nodes[:], b.parents[:], 0, true)
 	flags := Check_Symbol_Flags{.Value_Module} if instantiated else Check_Symbol_Flags{.Namespace_Module}
 	excludes := SYMBOL_EXCLUDES_VALUE_MODULE if instantiated else SYMBOL_EXCLUDES_NAMESPACE_MODULE
@@ -2030,8 +2034,11 @@ _bind_export_default_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.E
 	case ast.Expr:
 		_bind_expr(b, d, decl.id)
 		if exp_tbl != SYMBOL_TABLE_ID_NONE {
-			if _, has_prev := symbol_table_pool_get(&b.pb.tables, exp_tbl, str.ATOM_DEFAULT); has_prev && !b.is_declaration_file {
-				_emit_binder_error(b, diag.DIAG_S_DUPLICATE_EXPORT, decl.span, "multiple_default_exports", "default")
+			if prev_id, has_prev := symbol_table_pool_get(&b.pb.tables, exp_tbl, str.ATOM_DEFAULT); has_prev && !b.is_declaration_file {
+				prev_sym := get_symbol(b.pb, prev_id)
+				if prev_sym == nil || ((prev_sym.flags & (SYMBOL_VALUE_MASK | {.Export_Value, .Alias})) != {}) {
+					_emit_binder_error(b, diag.DIAG_S_DUPLICATE_EXPORT, decl.span, "multiple_default_exports", "default")
+				}
 			}
 			unwrapped := ast.expr_without_parens(d)
 			if ir, is_ident := unwrapped.(^ast.Ident_Ref); is_ident && ir != nil {
@@ -2380,7 +2387,7 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 		}
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
 		_bind_this_param(b, s.this_param, s.id)
-		_bind_formal_params(b, s.params, s.id, s.id, false, false, false)
+		_bind_formal_params(b, s.params, s.id, s.id, false, !b.in_ambient, false)
 		_bind_type_annotation(b, s.return_type, s.id)
 		b.current_scope = save_scope
 
@@ -2392,7 +2399,7 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 		_record_node(b, s.id, s, parent_id)
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
 		_bind_this_param(b, s.this_param, s.id)
-		_bind_formal_params(b, s.params, s.id, s.id, false, false, false)
+		_bind_formal_params(b, s.params, s.id, s.id, false, !b.in_ambient, false)
 		_bind_type_annotation(b, s.return_type, s.id)
 		b.current_scope = save_scope
 
@@ -2403,7 +2410,7 @@ _bind_ts_signature :: proc(b: ^File_Binder, sig: ast.Ts_Signature, parent_id: sy
 		save_scope := _push_scope(b, s.id)
 		_record_node(b, s.id, s, parent_id)
 		_bind_type_param_decl(b, s.type_parameters, s.id, s.id)
-		_bind_formal_params(b, s.params, s.id, s.id, false, false, false)
+		_bind_formal_params(b, s.params, s.id, s.id, false, !b.in_ambient, false)
 		_bind_type_annotation(b, s.return_type, s.id)
 		b.current_scope = save_scope
 
@@ -2465,7 +2472,12 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 	case ^ast.Ts_Void_Keyword:
 		if t != nil { _record_node(b, t.id, t, parent_id) }
 	case ^ast.Jsdoc_Unknown_Type:
-		if t != nil { _record_node(b, t.id, t, parent_id) }
+		if t != nil {
+			_record_node(b, t.id, t, parent_id)
+			if b.is_ts && !b.is_declaration_file {
+				_emit_binder_error(b, diag.DIAG_T_JSDOC_TYPE_SYNTAX, t.span, "jsdoc_type_in_ts")
+			}
+		}
 
 	case ^ast.Ts_Array_Type:
 		if t != nil {
@@ -2490,7 +2502,7 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 			save_scope := _push_scope(b, t.id)
 			_record_node(b, t.id, t, parent_id)
 			_bind_type_param_decl(b, t.type_parameters, t.id, t.id)
-			_bind_formal_params(b, t.params, t.id, t.id, false, false, false)
+			_bind_formal_params(b, t.params, t.id, t.id, false, !b.in_ambient, false)
 			_bind_type_annotation(b, t.return_type, t.id)
 			b.current_scope = save_scope
 		}
@@ -2500,7 +2512,7 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 			_record_node(b, t.id, t, parent_id)
 			_bind_type_param_decl(b, t.type_parameters, t.id, t.id)
 			_bind_this_param(b, t.this_param, t.id)
-			_bind_formal_params(b, t.params, t.id, t.id, false, false, false)
+			_bind_formal_params(b, t.params, t.id, t.id, false, !b.in_ambient, false)
 			_bind_type_annotation(b, t.return_type, t.id)
 			b.current_scope = save_scope
 		}
@@ -2708,11 +2720,17 @@ _bind_ts_type :: proc(b: ^File_Binder, ty: ast.Ts_Type, parent_id: syntax.Node_I
 	case ^ast.Jsdoc_Nullable_Type:
 		if t != nil {
 			_record_node(b, t.id, t, parent_id)
+			if b.is_ts && !b.is_declaration_file {
+				_emit_binder_error(b, diag.DIAG_T_JSDOC_TYPE_SYNTAX, t.span, "jsdoc_type_in_ts")
+			}
 			_bind_ts_type(b, t.type_annotation, t.id)
 		}
 	case ^ast.Jsdoc_Non_Nullable_Type:
 		if t != nil {
 			_record_node(b, t.id, t, parent_id)
+			if b.is_ts && !b.is_declaration_file {
+				_emit_binder_error(b, diag.DIAG_T_JSDOC_TYPE_SYNTAX, t.span, "jsdoc_type_in_ts")
+			}
 			_bind_ts_type(b, t.type_annotation, t.id)
 		}
 	}

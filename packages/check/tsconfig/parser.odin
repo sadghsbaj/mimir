@@ -924,7 +924,7 @@ parse_compiler_options :: proc(
 				out.present += {.Module}
 			} else {
 				ctx.has_errors = true
-				emit_error(ctx.bag, sid, m.value.span, "tsconfig.invalid_module", "ESNext | ES2022 | ES2020 | ES2015 | Node16 | NodeNext | Preserve | CommonJS | None", s, "unsupported compilerOptions.module value")
+				emit_error(ctx.bag, sid, m.value.span, "tsconfig.invalid_module", "ESNext | ES2022 | ES2020 | ES2015 | Node16 | NodeNext | Preserve | CommonJS", s, "unsupported compilerOptions.module value")
 			}
 		}
 	}
@@ -1018,6 +1018,24 @@ parse_compiler_options :: proc(
 		if s, ok := expect_string(ctx, sid, &m.value, "baseUrl"); ok {
 			out.base_url = resolve_config_path_value(ctx, layer_dir, s)
 			out.present += {.Base_Url}
+		}
+	}
+	if m, has := json.object_get(obj, "outDir"); has {
+		if s, ok := expect_string(ctx, sid, &m.value, "outDir"); ok {
+			out.out_dir = resolve_config_path_value(ctx, layer_dir, s)
+			out.present += {.Out_Dir}
+		}
+	}
+	if m, has := json.object_get(obj, "declarationDir"); has {
+		if s, ok := expect_string(ctx, sid, &m.value, "declarationDir"); ok {
+			out.declaration_dir = resolve_config_path_value(ctx, layer_dir, s)
+			out.present += {.Declaration_Dir}
+		}
+	}
+	if m, has := json.object_get(obj, "rootDir"); has {
+		if s, ok := expect_string(ctx, sid, &m.value, "rootDir"); ok {
+			out.root_dir = resolve_config_path_value(ctx, layer_dir, s)
+			out.present += {.Root_Dir}
 		}
 	}
 	if m, has := json.object_get(obj, "paths"); has {

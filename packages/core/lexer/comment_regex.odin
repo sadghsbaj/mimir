@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:simd"
 import "core:unicode/utf8"
 import "mimir:diag"
+import "mimir:source"
 import "mimir:str"
 import "mimir:syntax"
 
@@ -773,7 +774,7 @@ _read_unicode_char :: proc "contextless" (l: ^Lexer) -> Token_Kind {
 		return _read_ident_unicode_loop(l, start, false)
 	}
 
-	if syntax.is_white_space(r) {
+	if syntax.is_white_space(r) || (r == 0x0085 && l.sf != nil && source.descriptor_is_ts(l.sf.desc)) {
 		l.pos += u32(w)
 		trivia_add_irregular_whitespace(&l.trivia, l.token_start + l.base_offset, l.pos + l.base_offset)
 		return .Skip
