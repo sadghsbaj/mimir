@@ -367,3 +367,273 @@ test_oss_final_omit_any_intersection_and_overload_compat :: proc(t: ^testing.T) 
 		testing.expect_value(t, _fp_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
 	}
 }
+
+// =============================================================================
+// 6. @types/node skipLibCheck:false Parity — 4 General TypeScript Semantics Fixes
+// =============================================================================
+
+@(test)
+test_node_types_polymorphic_this_tparam_and_deferred_conditional_constraint :: proc(t: ^testing.T) {
+	// Positive: `Type_Parameter` and deferred `Conditional` (`InstanceType<Request>`) satisfying
+	// generic constraints whose base class uses polymorphic `this` (`on(): this`), matching tsgo
+	// `relater.go:3709` (`getTypeWithThisArgument(constraint, source)` fallback).
+	{
+		res := _fp_check(`
+			declare class EventEmitter { on(ev: string): this; }
+			declare class IncomingMessage extends EventEmitter { url?: string; }
+			declare class OutgoingMessage<Request extends IncomingMessage = IncomingMessage> extends EventEmitter {
+				readonly req: Request;
+			}
+			declare class ServerResponse<Request extends IncomingMessage = IncomingMessage> extends OutgoingMessage<Request> {
+				statusCode: number;
+			}
+			export interface ServerOptions<
+				Request extends typeof IncomingMessage = typeof IncomingMessage,
+				Response extends typeof ServerResponse<InstanceType<Request>> = typeof ServerResponse,
+			> {
+				IncomingMessage?: Request;
+				ServerResponse?: Response;
+			}
+			declare class Stream extends EventEmitter { pipe(): void; }
+			declare class Readable extends Stream { readable: boolean; }
+			export interface StreamOptions<T extends Stream> { self?: T; }
+			export interface ReadableOptions<T extends Readable = Readable> extends StreamOptions<T> { enc?: string; }
+		`)
+		defer check_memory_result_destroy(&res)
+		_fp_expect_ok(t, &res, "polymorphic_this_tparam_and_instancetype_ok")
+	}
+
+	// Negative: incompatible constructor `InstanceType<Other>` must STILL emit T3144.
+	{
+		res := _fp_check(`
+			declare class EventEmitter { on(ev: string): this; }
+			declare class IncomingMessage extends EventEmitter { url?: string; }
+			declare class Unrelated { id: number; }
+			declare class ServerResponse<Request extends IncomingMessage = IncomingMessage> {
+				readonly req: Request;
+			}
+			export interface BadServerOptions<
+				Request extends typeof Unrelated = typeof Unrelated,
+				Response extends typeof ServerResponse<InstanceType<Request>> = typeof ServerResponse,
+			> {
+				req?: Request;
+				res?: Response;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect(t, _fp_count_code(&res, diag.DIAG_T_TYPE_ARG_CONSTRAINT) >= 1, "incompatible InstanceType<Unrelated> must emit T3144")
+	}
+}
+
+@(test)
+test_node_types_globalthis_import_equals_and_declare_global_heritage :: proc(t: ^testing.T) {
+	// Positive: `import x = globalThis.x` resolves global symbols cleanly, and `interface Console extends console.Console`
+	// inside `declare global` with `var console: Console` resolves `console` via namespace meaning (`import * as console`).
+	{
+		files := [2]program.Memory_File{
+			{
+				path = "/app/defs.d.ts",
+				content = `
+declare function globalAtob(data: string): string;
+declare module "mod:buffer" {
+	export import atob = globalThis.globalAtob;
+}
+declare module "mod:console" {
+	namespace console {
+		interface Console { log(msg: string): void; }
+	}
+	var console: console.Console;
+	export = console;
+}
+`,
+			},
+			{
+				path = "/app/main.d.ts",
+				content = `
+export {};
+import * as console from "mod:console";
+import { atob } from "mod:buffer";
+declare global {
+	interface Console extends console.Console {}
+	var console: Console;
+}
+export declare const decoded: ReturnType<typeof atob>;
+`,
+			},
+		}
+		roots := [2]string{"/app/defs.d.ts", "/app/main.d.ts"}
+		cfg := _fp_strict_cfg()
+		cfg.options.skip_lib_check = false
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		_fp_expect_ok(t, &res, "globalthis_import_equals_and_console_merge_ok")
+	}
+
+	// Negative: `import missing = globalThis.DoesNotExist` must still emit T3122.
+	{
+		res := _fp_check(`
+			import missing = globalThis.DefinitelyDoesNotExist;
+			void missing;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _fp_count_code(&res, diag.DIAG_T_CANNOT_FIND_NAMESPACE), 1)
+	}
+}
+
+@(test)
+test_node_types_namespace_type_only_export_class_merge_and_compose :: proc(t: ^testing.T) {
+	// Positive 1: `var process` + type-only `namespace process { export { ProcessEventMap }; }` merges without T3118.
+	// Positive 2: bottom-up class+merged-namespace constructor resolution (`Hash extends Stream.Transform`
+	//             checked before `class Stream; namespace Stream { class Duplex extends Stream; class Transform extends Duplex; }`)
+	//             produces zero false T3157 circular_type diagnostics.
+	// Positive 3: mutually recursive generic conditional alias constraints (`ComposeTransform` <-> `ComposeTransformSource`)
+	//             and contravariant `infer I` default constraint in `compose<S, T, D>` pass cleanly.
+	{
+		files := [2]program.Memory_File{
+			{
+				path = "/app/a_consumer.d.ts",
+				content = `
+import { Transform } from "mod:stream";
+export class Hash extends Transform { digest(): string; }
+`,
+			},
+			{
+				path = "/app/b_stream_and_process.d.ts",
+				content = `
+declare module "mod:process" {
+	interface ProcessEventMap { exit: [code: number]; }
+	global {
+		var myProcess: { pid: number };
+		namespace myProcess {
+			export { ProcessEventMap };
+		}
+	}
+}
+declare module "mod:stream" {
+	interface ReadableStream<R = any> { r: R; }
+	interface WritableStream<W = any> { w(x: W): void; }
+	interface TransformStream<I = any, O = any> {
+		readonly readable: ReadableStream<O>;
+		readonly writable: WritableStream<I>;
+	}
+	interface NodeReadable {
+		read(): string | Uint8Array;
+		[Symbol.asyncIterator](): AsyncIterableIterator<string | Uint8Array>;
+	}
+	interface NodeRW extends NodeReadable { write(x: any): void; }
+
+	class Stream { pipe(): void; }
+	namespace Stream {
+		export { Stream };
+	}
+	namespace Stream {
+		class Readable extends Stream { readable: boolean; }
+		class Writable extends Stream { writable: boolean; }
+		class Duplex extends Stream { constructor(opts?: { x?: Duplex }); }
+		interface Duplex extends Readable, Writable {}
+		class Transform extends Duplex { constructor(opts?: { y?: Transform }); }
+
+		type ComposeSource<O> = NodeReadable | ReadableStream<O> | Iterable<O> | AsyncIterable<O> | (() => AsyncIterable<O>);
+		type ComposeTransformStreams<I, O> = NodeRW | TransformStream<I, O>;
+		type ComposeTransformGenerator<I, O> = (source: AsyncIterable<I>) => AsyncIterable<O>;
+		type ComposeTransform<S extends ComposeTransformSource<any>, O> = S extends
+			ComposeSource<infer I> | ComposeTransformStreams<any, infer I> | ComposeTransformGenerator<any, infer I>
+			? ComposeTransformStreams<I, O> | ComposeTransformGenerator<I, O>
+			: never;
+		type ComposeTransformSource<O> = ComposeSource<O> | ComposeTransform<any, O>;
+		type ComposeDestination<S extends ComposeTransformSource<any>> = S extends ComposeTransformSource<infer I>
+			? ((source: AsyncIterable<I>) => void)
+			: never;
+
+		function compose<
+			S extends ComposeSource<any> | ComposeTransform<any, any>,
+			T extends ComposeTransform<S, any>,
+			D extends ComposeTransform<T, any> | ComposeDestination<T>,
+		>(source: S, transform: T, destination: D): Duplex;
+	}
+	export = Stream;
+}
+`,
+			},
+		}
+		roots := [2]string{"/app/a_consumer.d.ts", "/app/b_stream_and_process.d.ts"}
+		cfg := _fp_strict_cfg()
+		cfg.options.skip_lib_check = false
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		_fp_expect_ok(t, &res, "stream_namespace_merge_and_compose_ok")
+	}
+
+	// Negative 1: `var` merged with an instantiated namespace (exporting a value) MUST still emit T3118.
+	{
+		res := _fp_check(`
+			declare var valNs: number;
+			declare namespace valNs {
+				export const x: number;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _fp_count_code(&res, diag.DIAG_T_DUPLICATE_IDENTIFIER), 1)
+	}
+
+	// Negative 2: invalid concrete type arg to `ComposeTransform<number, any>` MUST still emit T3144.
+	{
+		res := _fp_check(`
+			type ComposeSource<O> = Iterable<O>;
+			type ComposeTransform<S extends ComposeTransformSource<any>, O> = S extends ComposeSource<infer I>
+				? (src: AsyncIterable<I>) => AsyncIterable<O>
+				: never;
+			type ComposeTransformSource<O> = ComposeSource<O> | ComposeTransform<any, O>;
+			export type Bad = ComposeTransform<number, any>;
+		`)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _fp_count_code(&res, diag.DIAG_T_TYPE_ARG_CONSTRAINT), 1)
+	}
+}
+
+@(test)
+test_node_types_builtin_iterator_return_intrinsic :: proc(t: ^testing.T) {
+	// Positive: 0-arg `type BuiltinIteratorReturn = intrinsic;` (from embedded `lib.es2015.iterable.d.ts`)
+	// resolves cleanly to `undefined` under strict mode with 0 T3143 errors.
+	{
+		files := [1]program.Memory_File{
+			{
+				path = "/app/main.ts",
+				content = `
+					export const ok: BuiltinIteratorReturn = undefined;
+					export interface CustomIter<T> extends Iterator<T, BuiltinIteratorReturn, unknown> {}
+				`,
+			},
+		}
+		roots := [1]string{"/app/main.ts"}
+		cfg := _fp_strict_cfg()
+		cfg.use_builtin_prelude = false
+		cfg.use_embedded_libs = true
+		cfg.options.skip_lib_check = false
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		_fp_expect_ok(t, &res, "builtin_iterator_return_intrinsic_ok")
+	}
+
+	// Negative: passing type arguments to `BuiltinIteratorReturn<string>` must emit T3143,
+	// and assigning a non-undefined value under strict mode must fail assignability.
+	{
+		files := [1]program.Memory_File{
+			{
+				path = "/app/main.ts",
+				content = `
+					export type BadArity = BuiltinIteratorReturn<string>;
+					export const badVal: BuiltinIteratorReturn = 123;
+				`,
+			},
+		}
+		roots := [1]string{"/app/main.ts"}
+		cfg := _fp_strict_cfg()
+		cfg.use_builtin_prelude = false
+		cfg.use_embedded_libs = true
+		res := check_memory_files(files[:], roots[:], cfg, context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _fp_count_code(&res, diag.DIAG_T_TYPE_ARG_COUNT), 1)
+		testing.expect_value(t, _fp_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
+	}
+}

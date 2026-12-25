@@ -4967,7 +4967,7 @@ get_conditional_false_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_
 // constraint from `base_check`, or `unknown`), preventing exponential $b^{10}$ unrolling
 // of recursive `infer` aliases (like `type-fest`'s `JoinHelper`) when checking constraints!
 @(private = "file", require_results)
-_get_conditional_inferred_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_Id {
+_get_conditional_inferred_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id, use_base_check_infer: bool = true) -> ct.Type_Id {
 	cd := ct.store_conditional(&c.store, cond_id)
 	if cd == nil {
 		return ct.TYPE_UNKNOWN
@@ -5021,7 +5021,7 @@ _get_conditional_inferred_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) ->
 			break
 		}
 	}
-	if has_narrowable_infer && len(implied_vals) == len(inf_params) {
+	if use_base_check_infer && has_narrowable_infer && len(implied_vals) == len(inf_params) {
 		base_check := get_base_constraint_type(c, inst_check)
 		if base_check != ct.TYPE_NONE && base_check != ct.TYPE_UNKNOWN && base_check != ct.TYPE_ANY && base_check != ct.TYPE_ERROR && base_check != inst_check {
 			pattern_mapper := data.mapper
@@ -5291,7 +5291,7 @@ _substitute_expr_in_type :: proc(
 // Default constraint (`inferred_true_branch | false_branch`) of a deferred conditional type,
 // preserving `Substitution(T, U)` so `T extends string ? T : never` relates to BOTH `T` and `string`!
 @(private = "package", require_results)
-get_conditional_default_constraint :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_Id {
+get_conditional_default_constraint :: proc(c: ^Checker, cond_id: ct.Type_Id, use_base_check_infer: bool = true) -> ct.Type_Id {
 	cd := ct.store_conditional(&c.store, cond_id)
 	if cd == nil {
 		return ct.TYPE_UNKNOWN
@@ -5302,7 +5302,7 @@ get_conditional_default_constraint :: proc(c: ^Checker, cond_id: ct.Type_Id) -> 
 	c.eval_depth += 1
 	defer c.eval_depth -= 1
 
-	t_res := _get_conditional_inferred_true_type(c, cond_id)
+	t_res := _get_conditional_inferred_true_type(c, cond_id, use_base_check_infer = use_base_check_infer)
 	f_res := get_conditional_false_type(c, cond_id)
 	if t_res == ct.TYPE_ANY || t_res == ct.TYPE_ERROR {
 		return f_res

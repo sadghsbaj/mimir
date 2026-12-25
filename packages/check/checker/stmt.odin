@@ -6822,6 +6822,31 @@ _resolve_import_equals_qualified :: proc(
 	if qn == nil {
 		return binder.SYMBOL_ID_NONE
 	}
+	// In TypeScript, `import x = globalThis.y` resolves `y` directly in the global scope
+	// when `globalThis` is not shadowed by a local namespace/module.
+	if lid, is_id := qn.left.(^ast.Ident_Ref); is_id && lid != nil && lid.name == "globalThis" {
+		shadow_sym := binder.SYMBOL_ID_NONE
+		if atom, has_atom := lookup_pb_atom(c, lid.name); has_atom {
+			shadow_sym = binder.resolve_name(c.pb, file_id, lid.id, atom, binder.SYMBOL_NAMESPACE_MASK | {.Alias})
+			if shadow_sym != binder.SYMBOL_ID_NONE && _is_global_this_symbol(c, shadow_sym) {
+				shadow_sym = binder.SYMBOL_ID_NONE
+			}
+		}
+		if shadow_sym == binder.SYMBOL_ID_NONE {
+			right_name := qn.right.name
+			if ratom, has_ratom := lookup_pb_atom(c, right_name); has_ratom {
+				if g_sym, found := binder.symbol_table_pool_get(&c.pb.tables, c.pb.globals, ratom); found {
+					canon := binder.get_canonical_symbol(c.pb, g_sym)
+					if fs := binder.get_symbol(c.pb, canon); fs != nil && !is_type_only_import && binder.symbol_is_type_only_alias(fs) {
+						emit_diag(c, file_id, qn.right.span, diag.DIAG_T_TYPE_ONLY_VALUE, "import_equals_type_only", "value symbol", right_name)
+					}
+					return canon
+				}
+			}
+			emit_diag(c, file_id, qn.right.span, diag.DIAG_T_CANNOT_FIND_NAMESPACE, "cannot_find_namespace", "exported member", right_name)
+			return binder.SYMBOL_ID_NONE
+		}
+	}
 	left_sym := binder.SYMBOL_ID_NONE
 	#partial switch l in qn.left {
 	case ^ast.Ident_Ref:

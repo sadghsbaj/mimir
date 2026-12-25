@@ -374,8 +374,9 @@ Checker :: struct {
 	atom_uppercase:      str.Atom,
 	atom_lowercase:      str.Atom,
 	atom_capitalize:     str.Atom,
-	atom_uncapitalize:   str.Atom,
-	atom_noinfer:        str.Atom,
+	atom_uncapitalize:            str.Atom,
+	atom_noinfer:                 str.Atom,
+	atom_builtin_iterator_return: str.Atom,
 	atom_default_export: str.Atom,
 	atom_this:           str.Atom,
 	atom_this_type:      str.Atom,
@@ -616,6 +617,7 @@ checker_init :: proc(
 	c.atom_capitalize = intern_str(c, "Capitalize")
 	c.atom_uncapitalize = intern_str(c, "Uncapitalize")
 	c.atom_noinfer = intern_str(c, "NoInfer")
+	c.atom_builtin_iterator_return = intern_str(c, "BuiltinIteratorReturn")
 	c.atom_default_export = str.ATOM_DEFAULT
 	c.atom_this = intern_str(c, "this")
 	c.atom_this_type = intern_str(c, "ThisType")

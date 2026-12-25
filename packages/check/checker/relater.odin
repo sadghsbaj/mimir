@@ -1698,6 +1698,14 @@ _relate_types :: proc(
 			is_root := _is_relater_root(&c.relater)
 			_, _ = append(&c.relater.active_deferred, tp_key)
 			res := _relate_types(c, constraint, target, kind, false, in_target_intersection = in_target_intersection)
+			if res == .False {
+				// Exact `tsgo` `relater.go:3709` fallback: when `constraint` uses polymorphic `this`
+				// (e.g. `Request extends IncomingMessage` checked against `IncomingMessage[this := Request]`),
+				// substitute `this := source` into `constraint` and retry!
+				if con_with_this := get_type_with_this_argument(c, constraint, source); con_with_this != constraint {
+					res = _relate_types(c, con_with_this, target, kind, false, in_target_intersection = in_target_intersection)
+				}
+			}
 			_ = pop(&c.relater.active_deferred)
 			if is_root {
 				clear(&c.relater.maybe_keys)
@@ -4871,10 +4879,27 @@ _relate_type_level_deferred :: proc(
 				resize(&c.relater.maybe_keys, saved_maybe)
 			}
 			c.relater.had_unreliable_cutoff = saved_unreliable
+			// Exact `tsgo` `relater.go:3709` polymorphic-`this` fallback for deferred conditional
+			// base constraints (e.g. `InstanceType<Request>` -> `IncomingMessage[this := InstanceType<Request>]`).
+			if base_with_this := get_type_with_this_argument(c, base_c, source); base_with_this != base_c {
+				if r := _relate_types(c, base_with_this, target, kind, false, in_target_intersection = in_target_intersection); r != .False {
+					return r
+				}
+				if len(c.relater.maybe_keys) > saved_maybe {
+					resize(&c.relater.maybe_keys, saved_maybe)
+				}
+				c.relater.had_unreliable_cutoff = saved_unreliable
+			}
 		}
-		// 5b. Default constraint preserving `Substitution(T, U)` — ONLY needed when target is
-		//     genuinely instantiable (e.g. `T`, `keyof T`, or a union with an instantiable constituent
-		//     like `T | number`), NOT concrete unions like `string | number` or `Foo | undefined`!
+		// 5b. Default constraint preserving `Substitution(T, U)` and exact `tsgo` unconstrained `infer`
+		//     bounds (`relater.go:3785`): run when target is instantiable (with `base_check` inference)
+		//     OR when the conditional has `infer` params against a concrete target (with unconstrained
+		//     `infer -> unknown` bounds, matching `tsgo`'s `getDefaultConstraintOfConditionalType` for
+		//     contravariant `infer` positions such as `@types/node` `stream.compose`).
+		cond_has_infer := false
+		if scd := ct.store_conditional(&c.store, source); scd != nil && len(scd.infer_params) > 0 {
+			cond_has_infer = true
+		}
 		t_flags := ct.store_flags(&c.store, target)
 		target_is_instantiable := (t_flags & ct.TYPE_FLAGS_INSTANTIABLE) != {}
 		if !target_is_instantiable && tk == .Union {
@@ -4887,8 +4912,8 @@ _relate_type_level_deferred :: proc(
 				}
 			}
 		}
-		if target_is_instantiable {
-			default_c := get_conditional_default_constraint(c, source)
+		if target_is_instantiable || cond_has_infer {
+			default_c := get_conditional_default_constraint(c, source, use_base_check_infer = target_is_instantiable)
 			if default_c != source && default_c != base_c && default_c != ct.TYPE_NONE && default_c != ct.TYPE_UNKNOWN {
 				return _relate_types(c, default_c, target, kind, false, in_target_intersection = in_target_intersection)
 			}
@@ -5033,7 +5058,13 @@ _relate_type_level_deferred :: proc(
 	if sk == .Indexed_Access {
 		base_ia := get_indexed_access_base_constraint(c, source)
 		if base_ia != source && base_ia != ct.TYPE_NONE && base_ia != ct.TYPE_UNKNOWN {
-			return _relate_types(c, base_ia, target, kind, false)
+			if r := _relate_types(c, base_ia, target, kind, false); r != .False {
+				return r
+			}
+			if base_with_this := get_type_with_this_argument(c, base_ia, source); base_with_this != base_ia {
+				return _relate_types(c, base_with_this, target, kind, false)
+			}
+			return .False
 		}
 	}
 	if tk == .Indexed_Access && kind != .Identity {

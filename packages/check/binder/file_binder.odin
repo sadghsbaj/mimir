@@ -816,7 +816,7 @@ _check_namespace_before_class_or_fn :: #force_no_inline proc(b: ^File_Binder, ex
 			continue
 		}
 		if md, is_md := b.nodes[prev_ref.node].(^ast.Ts_Module_Declaration); is_md && md != nil {
-			if !md.declare && _is_namespace_instantiated(md) {
+			if !md.declare && _is_namespace_instantiated(md, b.nodes[:], b.parents[:]) {
 				diag.bag_push(b.pb.diags, diag.Diagnostic{
 					span      = md.span,
 					source_id = src_id,
@@ -3004,7 +3004,7 @@ _bind_module_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Module
 	}
 
 	// 3. Internal namespace: `namespace A { ... }` / `namespace A.B { ... }`
-	instantiated := _is_namespace_instantiated(decl)
+	instantiated := _is_namespace_instantiated(decl, b.nodes[:], b.parents[:])
 	flags := Check_Symbol_Flags{.Value_Module} if instantiated else Check_Symbol_Flags{.Namespace_Module}
 	excludes := SYMBOL_EXCLUDES_VALUE_MODULE if instantiated else SYMBOL_EXCLUDES_NAMESPACE_MODULE
 	if decl.declare || b.in_ambient {
@@ -3105,20 +3105,25 @@ _bind_module_decl_body :: proc(b: ^File_Binder, body: ast.Ts_Module_Decl_Body, p
 	}
 }
 
-@(private = "package")
-_is_namespace_instantiated :: proc "contextless" (decl: ^ast.Ts_Module_Declaration) -> bool {
-	if decl == nil || decl.body == nil {
+@(private = "package", require_results)
+_is_namespace_instantiated :: proc "contextless" (
+	decl: ^ast.Ts_Module_Declaration,
+	nodes: []ast.Ast_Node = nil,
+	parents: []syntax.Node_Id = nil,
+	depth: int = 0,
+) -> bool {
+	if decl == nil || decl.body == nil || depth >= 16 {
 		return false
 	}
 	switch bd in decl.body {
 	case ^ast.Ts_Module_Declaration:
-		return _is_namespace_instantiated(bd)
+		return _is_namespace_instantiated(bd, nodes, parents, depth + 1)
 	case ^ast.Ts_Module_Block:
 		if bd == nil {
 			return false
 		}
 		for stmt in bd.body {
-			if _stmt_instantiates_namespace(stmt) {
+			if _stmt_instantiates_namespace(stmt, bd.body, decl.id, nodes, parents, depth + 1) {
 				return true
 			}
 		}
@@ -3126,25 +3131,226 @@ _is_namespace_instantiated :: proc "contextless" (decl: ^ast.Ts_Module_Declarati
 	return false
 }
 
-@(private = "file")
-_stmt_instantiates_namespace :: proc "contextless" (stmt: ast.Stmt) -> bool {
-	if stmt == nil {
+@(private = "file", require_results)
+_stmt_declares_name :: proc "contextless" (stmt: ast.Stmt, target_name: string) -> (matched_stmt: ast.Stmt, ok: bool) {
+	if stmt == nil || len(target_name) == 0 {
+		return nil, false
+	}
+	#partial switch s in stmt {
+	case ^ast.Export_Declaration:
+		if s != nil && s.declaration != nil {
+			return _stmt_declares_name(ast.decl_to_stmt(s.declaration), target_name)
+		}
+	case ^ast.Ts_Interface_Declaration:
+		if s != nil && s.name != nil && s.name.name == target_name {
+			return stmt, true
+		}
+	case ^ast.Ts_Type_Alias_Declaration:
+		if s != nil && s.name != nil && s.name.name == target_name {
+			return stmt, true
+		}
+	case ^ast.Ts_Enum_Declaration:
+		if s != nil && s.name != nil && s.name.name == target_name {
+			return stmt, true
+		}
+	case ^ast.Ts_Module_Declaration:
+		if s != nil {
+			switch nm in s.name {
+			case ^ast.Binding_Ident:
+				if nm != nil && nm.name == target_name {
+					return stmt, true
+				}
+			case ^ast.Ident_Name:
+				if nm != nil && nm.name == target_name {
+					return stmt, true
+				}
+			case ^ast.String_Literal:
+			}
+		}
+	case ^ast.Class_Node:
+		if s != nil && s.name != nil && s.name.name == target_name {
+			return stmt, true
+		}
+	case ^ast.Function_Node:
+		if s != nil && s.name != nil && s.name.name == target_name {
+			return stmt, true
+		}
+	case ^ast.Variable_Declaration:
+		if s != nil {
+			for &d in s.declarations {
+				if bi, is_bi := d.binding.(^ast.Binding_Ident); is_bi && bi != nil && bi.name == target_name {
+					return stmt, true
+				}
+			}
+		}
+	case ^ast.Ts_Import_Equals_Declaration:
+		if s != nil && s.name != nil && s.name.name == target_name {
+			return stmt, true
+		}
+	case ^ast.Import_Declaration:
+		if s != nil {
+			for sp_node in s.specifiers {
+				switch sp_n in sp_node {
+				case ^ast.Import_Specifier:
+					if sp_n != nil && sp_n.local != nil && sp_n.local.name == target_name {
+						return stmt, true
+					}
+				case ^ast.Import_Default_Specifier:
+					if sp_n != nil && sp_n.local != nil && sp_n.local.name == target_name {
+						return stmt, true
+					}
+				case ^ast.Import_Namespace_Specifier:
+					if sp_n != nil && sp_n.local != nil && sp_n.local.name == target_name {
+						return stmt, true
+					}
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// Match TypeScript's `getModuleInstanceStateForAliasTarget`: an `export { X }` inside a
+// namespace instantiates the namespace ONLY if `X` targets an instantiated declaration in
+// the current block or an enclosing block/module/program (pure type-only exports like
+// `namespace process { export { ProcessEventMap }; }` leave the namespace uninstantiated).
+@(private = "file", require_results)
+_export_specifier_instantiates_namespace :: proc "contextless" (
+	local_name: string,
+	block_stmts: []ast.Stmt,
+	scope_node_id: syntax.Node_Id,
+	nodes: []ast.Ast_Node,
+	parents: []syntax.Node_Id,
+	depth: int,
+) -> bool {
+	if len(local_name) == 0 || depth >= 16 {
+		return true
+	}
+	found_in_block := false
+	for st in block_stmts {
+		if matched, ok := _stmt_declares_name(st, local_name); ok {
+			found_in_block = true
+			if _, is_ie := matched.(^ast.Ts_Import_Equals_Declaration); is_ie {
+				return true
+			}
+			if _, is_imp := matched.(^ast.Import_Declaration); is_imp {
+				return true
+			}
+			if _stmt_instantiates_namespace(matched, block_stmts, scope_node_id, nodes, parents, depth + 1) {
+				return true
+			}
+		}
+	}
+	if found_in_block {
+		return false
+	}
+
+	if len(nodes) == 0 || len(parents) == 0 || scope_node_id == syntax.NODE_ID_NONE {
+		return true
+	}
+	cur := scope_node_id
+	for steps := 0; cur != syntax.NODE_ID_NONE && int(cur) < len(parents) && steps < 64; steps += 1 {
+		parent_id := parents[cur]
+		if parent_id == syntax.NODE_ID_NONE || parent_id == cur || int(parent_id) >= len(nodes) {
+			break
+		}
+		cur = parent_id
+		container_stmts: []ast.Stmt
+		#partial switch cn in nodes[cur] {
+		case ^ast.Ts_Module_Block:
+			if cn != nil {
+				container_stmts = cn.body
+			}
+		case ^ast.Block_Stmt:
+			if cn != nil {
+				container_stmts = cn.body
+			}
+		case ^ast.Program:
+			if cn != nil {
+				container_stmts = cn.body
+			}
+		}
+		if len(container_stmts) == 0 {
+			continue
+		}
+		found_here := false
+		for st in container_stmts {
+			if matched, ok := _stmt_declares_name(st, local_name); ok {
+				found_here = true
+				if _, is_ie := matched.(^ast.Ts_Import_Equals_Declaration); is_ie {
+					return true
+				}
+				if _, is_imp := matched.(^ast.Import_Declaration); is_imp {
+					return true
+				}
+				if _stmt_instantiates_namespace(matched, container_stmts, cur, nodes, parents, depth + 1) {
+					return true
+				}
+			}
+		}
+		if found_here {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_stmt_instantiates_namespace :: proc "contextless" (
+	stmt: ast.Stmt,
+	block_stmts: []ast.Stmt,
+	scope_node_id: syntax.Node_Id,
+	nodes: []ast.Ast_Node,
+	parents: []syntax.Node_Id,
+	depth: int,
+) -> bool {
+	if stmt == nil || depth >= 16 {
 		return false
 	}
 	#partial switch s in stmt {
-	case ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration, ^ast.Empty_Stmt:
+	case ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration, ^ast.Empty_Stmt, ^ast.Import_Declaration:
 		return false
 	case ^ast.Ts_Enum_Declaration:
 		return s != nil && !s.is_const
 	case ^ast.Ts_Module_Declaration:
-		return _is_namespace_instantiated(s)
+		return _is_namespace_instantiated(s, nodes, parents, depth + 1)
 	case ^ast.Export_Declaration:
 		if s == nil || s.export_kind == .Type {
 			return false
 		}
-		return _stmt_instantiates_namespace(ast.decl_to_stmt(s.declaration))
+		if ie, is_ie := s.declaration.(^ast.Ts_Import_Equals_Declaration); is_ie {
+			return ie != nil && ie.import_kind != .Type
+		}
+		return _stmt_instantiates_namespace(ast.decl_to_stmt(s.declaration), block_stmts, scope_node_id, nodes, parents, depth + 1)
+	case ^ast.Export_Named_Declaration:
+		if s == nil || s.export_kind == .Type {
+			return false
+		}
+		for sp_node in s.specifiers {
+			if sp_node == nil || sp_node.export_kind == .Type {
+				continue
+			}
+			local_name := ""
+			switch ln in sp_node.local {
+			case ^ast.Ident_Name:
+				if ln != nil {
+					local_name = ln.name
+				}
+			case ^ast.Ident_Ref:
+				if ln != nil {
+					local_name = ln.name
+				}
+			case ^ast.String_Literal:
+				return true
+			}
+			if _export_specifier_instantiates_namespace(local_name, block_stmts, scope_node_id, nodes, parents, depth + 1) {
+				return true
+			}
+		}
+		return false
 	case ^ast.Ts_Import_Equals_Declaration:
-		return s != nil && s.import_kind != .Type
+		// Non-exported `import x = A.B;` does not instantiate a namespace (TS `getModuleInstanceStateWorker`).
+		return false
 	}
 	return true
 }
@@ -6149,7 +6355,7 @@ _Decl_Space :: enum u8 {
 _Decl_Spaces :: bit_set[_Decl_Space; u8]
 
 @(private = "file", require_results)
-_decl_node_spaces :: proc "contextless" (node: ast.Ast_Node) -> _Decl_Spaces {
+_decl_node_spaces :: proc "contextless" (node: ast.Ast_Node, nodes: []ast.Ast_Node, parents: []syntax.Node_Id) -> _Decl_Spaces {
 	#partial switch n in node {
 	case ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration:
 		return {.Type}
@@ -6160,7 +6366,7 @@ _decl_node_spaces :: proc "contextless" (node: ast.Ast_Node) -> _Decl_Spaces {
 		if _, is_str := n.name.(^ast.String_Literal); is_str {
 			return {}
 		}
-		return {.Namespace, .Value} if _is_namespace_instantiated(n) else {.Namespace}
+		return {.Namespace, .Value} if _is_namespace_instantiated(n, nodes, parents) else {.Namespace}
 	case ^ast.Class_Node, ^ast.Ts_Enum_Declaration:
 		return {.Type, .Value}
 	case ^ast.Function_Node, ^ast.Variable_Declarator, ^ast.Binding_Ident:
@@ -6213,7 +6419,7 @@ _check_merged_export_declaration_spaces :: proc(b: ^File_Binder) {
 				continue
 			}
 			node := b.nodes[ref.node]
-			spaces := _decl_node_spaces(node)
+			spaces := _decl_node_spaces(node, b.nodes[:], b.parents[:])
 			if spaces == {} {
 				continue
 			}
@@ -6243,7 +6449,7 @@ _check_merged_export_declaration_spaces :: proc(b: ^File_Binder) {
 				if ref.file != b.file_id || int(ref.node) >= len(b.nodes) {
 					continue
 				}
-				spaces := _decl_node_spaces(b.nodes[ref.node])
+				spaces := _decl_node_spaces(b.nodes[ref.node], b.nodes[:], b.parents[:])
 				if spaces != {} {
 					exported_spaces |= spaces
 				}

@@ -3303,8 +3303,18 @@ _finish_static_member_lookup :: proc(
 	prop_atom := intern_str(c, e.property.name)
 	is_super_obj := _is_super_expr(e.object)
 	res_t := _lookup_property_access(c, file_id, e.property.span, effective_obj, prop_atom, e.property.name, false, e.id, is_super_obj)
-	if res_t != ct.TYPE_ERROR && _may_be_prop_used_before_init_receiver(c, e.object) {
-		_check_property_used_before_init(c, file_id, e.id, e.property.span, e.object, effective_obj, prop_atom, e.property.name)
+	if res_t != ct.TYPE_ERROR {
+		if _may_be_prop_used_before_init_receiver(c, e.object) {
+			_check_property_used_before_init(c, file_id, e.id, e.property.span, e.object, effective_obj, prop_atom, e.property.name)
+		}
+		// TS2449: namespace-qualified class used before its declaration (e.g. `class D extends a.C` where `C` is declared later).
+		if c.diags != nil && !_expr_is_declaration_file(c, file_id) {
+			if rh := ct.store_header(&c.store, res_t); rh != nil && rh.kind == .Object && (.Is_Constructor_Type in rh.object_flags) && rh.symbol != binder.SYMBOL_ID_NONE {
+				if csym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, rh.symbol)); csym != nil && (.Class in csym.flags) {
+					_check_class_member_tdz(c, file_id, e.id, e.property.span, e.property.name, csym)
+				}
+			}
+		}
 	}
 	if became_opt && chain_short == nil && c.opts.strict_null_checks {
 		res_t, _ = ct.make_union2(&c.store, res_t, ct.TYPE_UNDEFINED)
@@ -11046,6 +11056,43 @@ _check_ident_tdz :: proc(
 
 	tag := "class_used_before_declaration" if (.Class in sym.flags) else "var_used_before_declaration"
 	emit_diag(c, file_id, ref.span, diag.DIAG_T_DEFINITE_ASSIGNMENT, tag, "initialized declaration", ref.name)
+}
+
+// Fast-path TS2449 check for namespace-qualified class references (e.g. `class D extends a.C`)
+// where `C` is a non-ambient class declared later in the same synchronous execution container.
+@(private = "file")
+_check_class_member_tdz :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	node_id: syntax.Node_Id,
+	span: sp.Span,
+	name: string,
+	sym: ^binder.Check_Symbol,
+) {
+	decl_ref := binder.symbol_first_decl(sym)
+	if decl_ref.file != file_id || decl_ref.node == syntax.NODE_ID_NONE {
+		return
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(decl_ref.node) >= len(f.nodes) || int(node_id) >= len(f.parents) {
+		return
+	}
+	cls_dn, is_cls := f.nodes[decl_ref.node].(^ast.Class_Node)
+	if !is_cls || cls_dn == nil || (.Declare in cls_dn.flags) || span.start >= cls_dn.span.end {
+		return
+	}
+	if _immediate_exec_container(f, node_id) != _immediate_exec_container(f, decl_ref.node) {
+		return
+	}
+	if cls_dn.body != nil && span.start >= cls_dn.body.span.start && span.end <= cls_dn.body.span.end {
+		if !_node_in_class_computed_prop_name(c, file_id, node_id) {
+			return
+		}
+	}
+	if _node_in_type_position(f, node_id) {
+		return
+	}
+	emit_diag(c, file_id, span, diag.DIAG_T_DEFINITE_ASSIGNMENT, "class_used_before_declaration", "initialized declaration", name)
 }
 
 @(private = "file", require_results)

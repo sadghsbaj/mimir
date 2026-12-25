@@ -1880,7 +1880,7 @@ _check_cross_file_namespace_merge :: proc(pb: ^Program_Binder, target, source: ^
 			continue
 		}
 		if md, is_md := f.nodes[ref.node].(^ast.Ts_Module_Declaration); is_md && md != nil {
-			if !md.declare && _is_namespace_instantiated(md) {
+			if !md.declare && _is_namespace_instantiated(md, f.nodes, f.parents) {
 				src_id := f.sf.id if f.sf != nil else sp.SOURCE_ID_NONE
 				diag.bag_push(pb.diags, diag.Diagnostic{
 					span      = md.span,
@@ -2621,16 +2621,35 @@ _resolve_qualified_entity :: proc(
 	state.steps += 1
 
 	left_sym := SYMBOL_ID_NONE
+	is_global_this_root := false
 	switch l in qn.left {
 	case ^ast.Ident_Ref:
 		if l != nil {
 			if atom, ok := str.interner_lookup(&pb.interner, l.name); ok {
 				left_sym = resolve_name(pb, file_id, context_node, atom, SYMBOL_NAMESPACE_MASK | SYMBOL_VALUE_MASK | {.Alias})
 			}
+			if l.name == "globalThis" {
+				if left_sym == SYMBOL_ID_NONE {
+					is_global_this_root = true
+				} else if ls_chk := get_symbol(pb, get_canonical_symbol(pb, left_sym)); ls_chk != nil &&
+					ls_chk.parent == SYMBOL_ID_NONE && (.Ambient in ls_chk.flags) && ls_chk.exports == SYMBOL_TABLE_ID_NONE {
+					is_global_this_root = true
+				}
+			}
 		}
 	case ^ast.Ts_Qualified_Name:
 		left_sym = _resolve_qualified_entity(pb, file_id, context_node, l, state)
 	case ^ast.This_Expr:
+		return SYMBOL_ID_NONE
+	}
+	if is_global_this_root {
+		right_atom, ok := str.interner_lookup(&pb.interner, qn.right.name)
+		if !ok {
+			return SYMBOL_ID_NONE
+		}
+		if g_sym, found := symbol_table_pool_get(&pb.tables, pb.globals, right_atom); found {
+			return get_canonical_symbol(pb, g_sym)
+		}
 		return SYMBOL_ID_NONE
 	}
 	if left_sym == SYMBOL_ID_NONE {

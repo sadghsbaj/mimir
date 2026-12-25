@@ -2200,7 +2200,7 @@ _resolve_heritage_expr_as_type :: proc(
 	// Fast path: identifier or member chain referencing a named interface/class/type symbol.
 	// Value-only symbols (e.g. mixin parameter `Base: TBase` where `TBase extends Constructor`)
 	// fall through to value-expression evaluation below!
-	if base_sym := _resolve_heritage_symbol(c, file_id, context_node, expr); base_sym != binder.SYMBOL_ID_NONE {
+	if base_sym := _resolve_heritage_symbol(c, file_id, context_node, expr, is_class_extends); base_sym != binder.SYMBOL_ID_NONE {
 		if resolved, ok := _resolve_alias(c, base_sym); ok {
 			base_sym = resolved
 		}
@@ -2407,6 +2407,8 @@ _resolve_heritage_symbol :: proc(
 	file_id: binder.File_Id,
 	context_node: syntax.Node_Id,
 	expr: ast.Expr,
+	is_class_extends: bool,
+	is_qualifier: bool = false,
 ) -> binder.Symbol_Id {
 	#partial switch e in expr {
 	case ^ast.Ident_Ref:
@@ -2417,18 +2419,22 @@ _resolve_heritage_symbol :: proc(
 		if !ok {
 			return binder.SYMBOL_ID_NONE
 		}
+		meaning := binder.SYMBOL_TYPE_MASK | binder.SYMBOL_VALUE_MASK | binder.SYMBOL_NAMESPACE_MASK | {.Alias}
+		if !is_class_extends {
+			meaning = (binder.SYMBOL_NAMESPACE_MASK | {.Alias}) if is_qualifier else (binder.SYMBOL_TYPE_MASK | binder.SYMBOL_NAMESPACE_MASK | {.Alias})
+		}
 		return binder.resolve_name(
 			c.pb,
 			file_id,
 			context_node,
 			atom,
-			binder.SYMBOL_TYPE_MASK | binder.SYMBOL_VALUE_MASK | binder.SYMBOL_NAMESPACE_MASK | {.Alias},
+			meaning,
 		)
 	case ^ast.Static_Member_Expr:
 		if e == nil {
 			return binder.SYMBOL_ID_NONE
 		}
-		left_sym := _resolve_heritage_symbol(c, file_id, context_node, e.object)
+		left_sym := _resolve_heritage_symbol(c, file_id, context_node, e.object, is_class_extends, true)
 		if left_sym != binder.SYMBOL_ID_NONE {
 			if resolved, ok := _resolve_alias(c, left_sym); ok {
 				left_sym = resolved
@@ -3502,6 +3508,11 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 	if err != nil {
 		return ct.TYPE_ERROR
 	}
+	// Pre-cache constructor shell BEFORE resolving `super_class` so merged class+namespace
+	// hierarchies (`class Stream {}; namespace Stream { class Duplex extends Stream {}; }`
+	// checked bottom-up from `Duplex`) do not trigger false `T3157 circular_type` when
+	// `Stream`'s namespace exports reference `Duplex`!
+	c.symbol_types[sym.id] = ctor_obj_id
 	return _populate_class_constructor_type(c, sym, ctor_obj_id)
 }
 
@@ -4648,10 +4659,29 @@ _resolve_type_alias_body :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> ct.T
 		c.diags = nil
 	}
 	defer c.diags = save_diags
-	// Ensure type parameters are registered before resolving alias RHS.
+	// Register type parameter shells first and defer resolving their constraints/defaults until
+	// the alias body is cached (matching TypeScript's lazy `getConstraintOfTypeParameter`), so
+	// mutually recursive generic alias constraints (e.g. `ComposeTransform<S extends ComposeTransformSource<any>>`
+	// + `ComposeTransformSource<O> = ComposeSource<O> | ComposeTransform<any, O>`) do not trigger
+	// false `T3157 circular_type`!
 	if decl.type_parameters != nil {
-		tps := _resolve_type_param_list(c, file_id, decl.type_parameters)
-		delete(tps, c.heap_alloc)
+		if _tp_decl_refs_resolving_alias(c, file_id, decl.type_parameters) {
+			tp_stack: [8]ct.Type_Id = ---
+			tps, tp_heap := _register_type_param_shells_buf(c, file_id, decl.type_parameters, tp_stack[:])
+			if tp_heap {
+				delete(tps, c.heap_alloc)
+			}
+			_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+				type_id   = ct.TYPE_NONE,
+				file_id   = file_id,
+				node      = decl.type_parameters.id,
+				kind      = .Object_Type_Param_Bounds,
+				this_type = c.cur_this_type,
+			})
+		} else {
+			tps := _resolve_type_param_list(c, file_id, decl.type_parameters)
+			delete(tps, c.heap_alloc)
+		}
 	} else if decl.type_annotation != nil {
 		inner_ann := decl.type_annotation
 		for {
@@ -8619,7 +8649,7 @@ is_global_this_type :: #force_inline proc "contextless" (c: ^Checker, type_id: c
 	return type_id != ct.TYPE_NONE && type_id == c.global_this_type_id
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_global_this_symbol :: proc(c: ^Checker, sym_id: binder.Symbol_Id) -> bool {
 	if sym_id == binder.SYMBOL_ID_NONE {
 		return true
