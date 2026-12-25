@@ -492,3 +492,34 @@ test_bug_0011_disabled_without_flag :: proc(t: ^testing.T) {
 	defer check_memory_result_destroy(&res)
 	_b11_expect_ok(t, &res, "disabled_without_flag")
 }
+
+@(test)
+test_bug_0011_cfa_destr_assign_preserves_undefined :: proc(t: ^testing.T) {
+	cfg := _b11_cfg(true)
+	res := _b11_check(`
+		interface Touch { kind: string }
+		export function assignNarrow(hits: Touch[]): string {
+			let x: Touch | undefined;
+			[x] = hits;
+			return x.kind;
+		}
+	`, cfg)
+	defer check_memory_result_destroy(&res)
+	testing.expect_value(t, _b11_count_code(&res, diag.DIAG_T_POSSIBLY_NULLISH), 1)
+}
+
+@(test)
+test_self_ref_computed_binding_key_no_crash :: proc(t: ^testing.T) {
+	cfg := program.default_load_config()
+	cfg.options.strict = false
+	cfg.options.strict_null_checks = false
+	cfg.options.no_implicit_any = false
+	res := _b11_check(`
+		for (let {[a]: a} of [{}]) continue;
+		for (let {[a]: a} = {}; false; ) continue;
+		let {[b]: b} = {};
+	`, cfg)
+	defer check_memory_result_destroy(&res)
+	// Must terminate cleanly without stack overflow and emit TDZ / used-before-declaration errors.
+	testing.expect(t, len(res.diags.items) > 0)
+}

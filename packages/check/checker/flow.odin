@@ -2401,7 +2401,7 @@ _destr_array_elem_type :: proc(c: ^Checker, t: ct.Type_Id, idx: int) -> ct.Type_
 		}
 	}
 	if el, ok := get_iterable_element_type(c, t); ok {
-		return el
+		return _include_undefined_for_unchecked_index(c, el)
 	}
 	return ct.TYPE_NONE
 }
@@ -7920,7 +7920,21 @@ _get_destructured_binding_info :: proc(
 		if _, is_op := f.nodes[gp_id].(^ast.Object_Pattern); !is_op {
 			return {}, false
 		}
-		ka, kok := _property_key_atom(c, file_id, ast.binding_property_key(par), par.computed)
+		ka := str.ATOM_NONE
+		kok := false
+		if par.computed {
+			if c.flow_state.eval_depth >= 4 {
+				return {}, false
+			}
+			c.flow_state.eval_depth += 1
+			save_diags := c.diags
+			c.diags = nil
+			ka, kok = _property_key_atom(c, file_id, ast.binding_property_key(par), true)
+			c.diags = save_diags
+			c.flow_state.eval_depth -= 1
+		} else {
+			ka, kok = _property_key_atom(c, file_id, ast.binding_property_key(par), false)
+		}
 		if !kok {
 			return {}, false
 		}
