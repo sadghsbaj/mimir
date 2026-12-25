@@ -1462,7 +1462,7 @@ _drain_pending_heritage_merges :: proc(c: ^Checker, completed_base: ct.Type_Id) 
 	}
 }
 
-@(private = "file")
+@(private = "package")
 _drain_pending_constraint_checks :: proc(c: ^Checker) {
 	if c.diags == nil {
 		return
@@ -2790,9 +2790,10 @@ _Deferred_Class_Method :: struct {
 
 @(private = "file")
 _Deferred_Class_Inferences :: struct {
-	props:   [dynamic]_Deferred_Class_Prop,
-	getters: [dynamic]_Deferred_Class_Getter,
-	methods: [dynamic]_Deferred_Class_Method,
+	props:               [dynamic]_Deferred_Class_Prop,
+	getters:             [dynamic]_Deferred_Class_Getter,
+	methods:             [dynamic]_Deferred_Class_Method,
+	unannotated_setters: [dynamic]str.Atom,
 }
 
 @(private = "file")
@@ -2805,6 +2806,9 @@ _deferred_class_inferences_destroy :: proc(d: ^_Deferred_Class_Inferences) {
 	}
 	if d.methods.allocator.procedure != nil {
 		delete(d.methods)
+	}
+	if d.unannotated_setters.allocator.procedure != nil {
+		delete(d.unannotated_setters)
 	}
 }
 
@@ -2852,6 +2856,13 @@ _run_deferred_class_inferences :: proc(
 			prop.type_id = setter_t if setter_t != ct.TYPE_NONE else ret_t
 		}
 		c.diags = save_diags
+	}
+	for key_atom in d.unannotated_setters {
+		if prop, ok := ct.object_find_prop(&c.store, ct.store_object(&c.store, inst_id), key_atom); ok {
+			if (.Get_Accessor in prop.flags) && prop.write_type_id == ct.TYPE_ANY && prop.type_id != ct.TYPE_ANY && prop.type_id != ct.TYPE_NONE {
+				prop.write_type_id = prop.type_id
+			}
+		}
 	}
 	// Infer `[Symbol.iterator]`/`[Symbol.asyncIterator]`/`next` methods first so non-iterator
 	// methods referencing a `for-of` loop over `this` class see the finalized iterator type.
@@ -3253,15 +3264,26 @@ _populate_class_instance_members :: proc(
 
 			if el.kind == .Set {
 				write_t := ct.TYPE_ANY
+				has_param_ann := false
 				if el.value.params != nil && len(el.value.params.items) > 0 {
 					if pt := get_type_from_type_annotation(c, file_id, el.value.params.items[0].type_annotation); pt != ct.TYPE_NONE {
 						write_t = pt
+						has_param_ann = true
 					}
 				}
 				if existing, ok := member_builder_find_prop(c, mb_mark, key_atom); ok {
+					if !has_param_ann && (.Get_Accessor in existing.flags) && existing.type_id != ct.TYPE_ANY && existing.type_id != ct.TYPE_NONE {
+						write_t = existing.type_id
+					}
 					existing.write_type_id = write_t
 					existing.flags += {.Set_Accessor}
 					existing.flags -= {.Readonly}
+					if !has_param_ann {
+						if deferred.unannotated_setters.allocator.procedure == nil {
+							deferred.unannotated_setters, _ = make([dynamic]str.Atom, 0, 4, c.heap_alloc)
+						}
+						_, _ = append(&deferred.unannotated_setters, key_atom)
+					}
 				} else {
 					member_builder_add_prop(c, mb_mark, ct.Prop_Info{
 						name          = key_atom,
@@ -3271,6 +3293,12 @@ _populate_class_instance_members :: proc(
 						decl          = binder.Node_Ref{file = file_id, node = el.id},
 						flags         = pflags | {.Set_Accessor},
 					})
+					if !has_param_ann {
+						if deferred.unannotated_setters.allocator.procedure == nil {
+							deferred.unannotated_setters, _ = make([dynamic]str.Atom, 0, 4, c.heap_alloc)
+						}
+						_, _ = append(&deferred.unannotated_setters, key_atom)
+					}
 				}
 				continue
 			}
@@ -5300,23 +5328,33 @@ unwrap_awaited_type :: proc(c: ^Checker, type_id: ct.Type_Id, depth: int = 0) ->
 		res, _ := ct.make_union(&c.store, parts)
 		return res
 	}
-	if h.kind == .Object {
+	if h.kind == .Object || h.kind == .Intersection {
 		_ensure_globals_cached(c)
-		obj := ct.store_object(&c.store, type_id)
-		obj_targs := ct.object_type_args(&c.store, obj)
-		if obj != nil && (.Reference in h.object_flags) && len(obj_targs) == 1 {
-			if (c.global_promise_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_promise_sym) ||
-				(c.global_promise_like_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_promise_like_sym) {
-				return unwrap_awaited_type(c, obj_targs[0], depth + 1)
+		if h.kind == .Object {
+			obj := ct.store_object(&c.store, type_id)
+			obj_targs := ct.object_type_args(&c.store, obj)
+			if obj != nil && (.Reference in h.object_flags) && len(obj_targs) == 1 {
+				if (c.global_promise_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_promise_sym) ||
+					(c.global_promise_like_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_promise_like_sym) {
+					return unwrap_awaited_type(c, obj_targs[0], depth + 1)
+				}
 			}
 		}
-		// Structural thenable fallback: `{ then(onfulfilled: (value: V) => any): any }`.
+		// Structural thenable fallback: `{ then(onfulfilled: (value: V) => any): any }`
+		// (also covers `interface Sub<V> extends Promise<V>` and `Promise<V> & Extra`, where
+		// `then` and its callback parameter are lazy instantiated anonymous objects).
 		if prop, ok := get_property_of_type(c, type_id, c.atom_then); ok {
+			if ct.store_kind(&c.store, prop.type_id) == .Object {
+				ensure_object_members_resolved(c, prop.type_id)
+			}
 			if then_obj := ct.store_object(&c.store, prop.type_id); then_obj != nil {
 				then_calls := ct.object_call_sigs(&c.store, then_obj)
 				if len(then_calls) > 0 {
 					if sig := ct.store_signature(&c.store, then_calls[0]); sig != nil && len(sig.params) > 0 {
 						cb_t, _ := ct.get_non_nullable_type(&c.store, sig.params[0].type_id)
+						if ct.store_kind(&c.store, cb_t) == .Object {
+							ensure_object_members_resolved(c, cb_t)
+						}
 						if cb_obj := ct.store_object(&c.store, cb_t); cb_obj != nil {
 							cb_calls := ct.object_call_sigs(&c.store, cb_obj)
 							if len(cb_calls) > 0 {

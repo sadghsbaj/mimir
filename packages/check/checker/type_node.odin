@@ -3362,6 +3362,11 @@ _resolve_type_param_list_buf :: proc(
 		delete(just_resolved_def, c.heap_alloc)
 	}
 
+	// Defer type-argument constraint checks while resolving type-parameter bounds so self-referential
+	// constraints (e.g. `Fetcher extends ResourceFetcher<Source, Awaited<ReturnType<Fetcher>>>`)
+	// see `Fetcher`'s own populated constraint before verifying `ReturnType<Fetcher>`!
+	c.members_resolving_depth += 1
+
 	// Resolve constraints in topological order when 2+ params have constraints so forward
 	// references like `<T extends Record<K, number>, K extends string>` see `K`'s constraint
 	// before checking `Record<K, number>`!
@@ -3435,6 +3440,11 @@ _resolve_type_param_list_buf :: proc(
 		}
 	}
 
+	c.members_resolving_depth -= 1
+	if c.members_resolving_depth == 0 && c.resolving_type_alias_depth == 0 && len(c.pending_constraint_checks) > 0 {
+		_drain_pending_constraint_checks(c)
+	}
+
 	// Third pass: detect direct/indirect circular type-parameter constraints (`T extends T`, `T extends U, U extends T` -> TS2313)
 	// without false-positiving on valid F-bounded polymorphism (`T extends Comparable<T>`).
 	if c.diags != nil {
@@ -3478,7 +3488,12 @@ _get_or_make_type_param :: proc(
 	tp: ^ast.Ts_Type_Parameter,
 ) -> ct.Type_Id {
 	id, _ := _get_or_make_type_param_shell(c, file_id, tp)
+	c.members_resolving_depth += 1
 	just_con, just_def := _resolve_type_param_bounds(c, file_id, tp, id)
+	c.members_resolving_depth -= 1
+	if c.members_resolving_depth == 0 && c.resolving_type_alias_depth == 0 && len(c.pending_constraint_checks) > 0 {
+		_drain_pending_constraint_checks(c)
+	}
 	if just_con && c.diags != nil && tp.constraint != nil && _has_circular_type_param_constraint(c, id) {
 		tp_name := tp.name.name if tp.name != nil else ""
 		emit_diag(c, file_id, tp.span, diag.DIAG_T_CIRCULAR_TYPE, "circular_type_param_constraint", "", tp_name)

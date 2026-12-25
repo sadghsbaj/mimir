@@ -1119,6 +1119,7 @@ _check_function_declaration :: proc(
 	ctor_class_sym: binder.Symbol_Id = binder.SYMBOL_ID_NONE,
 	is_method: bool = false,
 	is_getter: bool = false,
+	contextual_setter_param: ct.Type_Id = ct.TYPE_NONE,
 ) {
 	if fn == nil {
 		return
@@ -1147,11 +1148,14 @@ _check_function_declaration :: proc(
 				_check_bodyless_sig_binding_pattern_renames(c, file_id, fn.params, fn.return_type)
 			}
 		}
-		for &p in fn.params.items {
+		for &p, p_idx in fn.params.items {
 			if fn.body == nil && p.initializer != nil {
 				emit_diag(c, file_id, p.span, diag.DIAG_T_INVALID_PARAM_PROPERTY, "param_initializer_without_body", "implementation body", "parameter initializer")
 			}
 			pt := get_type_from_type_annotation(c, file_id, p.type_annotation)
+			if pt == ct.TYPE_NONE && p_idx == 0 && contextual_setter_param != ct.TYPE_NONE {
+				pt = contextual_setter_param
+			}
 			if pt == ct.TYPE_NONE && jsdoc_param_count > 0 {
 				if pname, has_pn := _param_ident_name(p.pattern); has_pn {
 					for ji in 0 ..< jsdoc_param_count {
@@ -2920,7 +2924,20 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 			c.cur_this_type = ctor_t if (.Static in el.flags) else inst_this_t
 			ctor_cls := cls_sym if el.kind == .Constructor else binder.SYMBOL_ID_NONE
 			is_getter := el.kind == .Get && el.value.body != nil && (.Declare not_in cls.flags) && (.Abstract not_in el.flags) && !_is_declaration_file(c, file_id)
-			_check_function_declaration(c, file_id, el.value, ctor_cls, true, is_getter)
+			setter_ctx_param := ct.TYPE_NONE
+			if el.kind == .Set && el.value.params != nil && len(el.value.params.items) > 0 && el.value.params.items[0].type_annotation == nil {
+				if key_atom, key_ok := _property_key_atom(c, file_id, el.key, .Computed in el.flags); key_ok {
+					owner_t := ctor_t if (.Static in el.flags) else inst_t
+					if prop, has_prop := get_property_of_type(c, owner_t, key_atom); has_prop && (.Get_Accessor in prop.flags) {
+						if prop.write_type_id != ct.TYPE_NONE && prop.write_type_id != ct.TYPE_ANY {
+							setter_ctx_param = prop.write_type_id
+						} else if prop.type_id != ct.TYPE_NONE {
+							setter_ctx_param = prop.type_id
+						}
+					}
+				}
+			}
+			_check_function_declaration(c, file_id, el.value, ctor_cls, true, is_getter, setter_ctx_param)
 			if elem_idx > 0 && el.value.body != nil && (.Declare not_in cls.flags) &&
 				c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
 				if prev_md, is_prev_md := cls.body.body[elem_idx - 1].(^ast.Method_Definition); is_prev_md &&
