@@ -2755,3 +2755,123 @@ const { title } = Astro.props;
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNUSED_VARS), 4)
 	}
 }
+
+// Regression test for P1-0: `_run_type_aware_pass` must discover and include workspace/tsconfig
+// ambient `.d.ts` files (`src/env.d.ts`) into `program_load_files` without running lint rules on
+// `.d.ts` files themselves, so `declare namespace JSX` and `declare const` work identically to `mimir check`.
+@(test)
+test_p1_0_ambient_dts_discovered_in_type_aware_lint :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_root, mk_err := os.make_directory_temp("", "mimir-lint-dts-*", alloc)
+	testing.expect_value(t, mk_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	src_dir, sd_err := os.join_path({tmp_root, "src"}, alloc)
+	testing.expect_value(t, sd_err, nil)
+	defer delete(src_dir, alloc)
+	testing.expect_value(t, os.make_directory(src_dir), nil)
+
+	tsconfig_abs, ts_err := os.join_path({tmp_root, "tsconfig.json"}, alloc)
+	testing.expect_value(t, ts_err, nil)
+	defer delete(tsconfig_abs, alloc)
+
+	env_dts_abs, env_err := os.join_path({src_dir, "env.d.ts"}, alloc)
+	testing.expect_value(t, env_err, nil)
+	defer delete(env_dts_abs, alloc)
+
+	app_tsx_abs, app_err := os.join_path({src_dir, "App.tsx"}, alloc)
+	testing.expect_value(t, app_err, nil)
+	defer delete(app_tsx_abs, alloc)
+
+	tsconfig_src := `{
+  "compilerOptions": {
+    "strict": true,
+    "jsx": "preserve"
+  },
+  "include": ["src"]
+}
+`
+	env_dts_src := `declare namespace JSX {
+	interface Element {}
+	interface IntrinsicElements {
+		button: { onClick?: () => void };
+	}
+}
+declare const APP_COUNT: number;
+`
+	app_tsx_src := `export function App() {
+	const count = APP_COUNT ?? 0;
+	return <button onClick={async () => { await Promise.resolve(count); }} />;
+}
+`
+	testing.expect_value(t, os.write_entire_file(tsconfig_abs, transmute([]u8)tsconfig_src), nil)
+	testing.expect_value(t, os.write_entire_file(env_dts_abs, transmute([]u8)env_dts_src), nil)
+	testing.expect_value(t, os.write_entire_file(app_tsx_abs, transmute([]u8)app_tsx_src), nil)
+
+	file_opts := default_file_lint_options()
+	file_opts.parts = {.Type_Aware}
+	file_opts.rules = lint_core.default_rule_config()
+
+	targets := [2]Workspace_Target{
+		{
+			abs_path = env_dts_abs,
+			rel_path = "src/env.d.ts",
+			dialect  = .D_TS,
+			opts     = file_opts,
+		},
+		{
+			abs_path = app_tsx_abs,
+			rel_path = "src/App.tsx",
+			dialect  = .TSX,
+			opts     = file_opts,
+		},
+	}
+
+	// 1. With tsconfig.json: `src/env.d.ts` is discovered via tsconfig; both X15004 (`APP_COUNT ?? 0`)
+	//    and X15002 (`<button onClick={async () => ...}>`) fire on `App.tsx`, 0 diags on `env.d.ts`!
+	{
+		res := lint_workspace(
+			Workspace_Lint_Options{
+				targets       = targets[:],
+				project_root  = tmp_root,
+				tsconfig_path = tsconfig_abs,
+				base_rules    = file_opts.rules,
+				parts         = file_opts.parts,
+				threads       = 1,
+			},
+			alloc,
+		)
+		defer workspace_lint_result_destroy(&res)
+
+		testing.expect_value(t, res.io_errors, 0)
+		testing.expect_value(t, len(res.files[0].diags.items), 0)
+		testing.expect_value(t, _count_code(&res.files[1].diags, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+		testing.expect_value(t, _count_code(&res.files[1].diags, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 1)
+	}
+
+	// 2. Without tsconfig.json (workspace-walk fallback) AND targeting ONLY `src/App.tsx`:
+	//    `src/env.d.ts` is still discovered under `project_root`!
+	testing.expect_value(t, os.remove(tsconfig_abs), nil)
+	{
+		only_app := [1]Workspace_Target{targets[1]}
+		res := lint_workspace(
+			Workspace_Lint_Options{
+				targets      = only_app[:],
+				project_root = tmp_root,
+				base_rules   = file_opts.rules,
+				parts        = file_opts.parts,
+				threads      = 1,
+			},
+			alloc,
+		)
+		defer workspace_lint_result_destroy(&res)
+
+		testing.expect_value(t, res.io_errors, 0)
+		testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+		testing.expect_value(t, _count_code(&res.files[0].diags, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 1)
+	}
+}

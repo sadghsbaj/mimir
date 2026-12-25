@@ -117,6 +117,21 @@ test_cli_perf_help_and_flag_validation :: proc(t: ^testing.T) {
 		_expect_valid_rfc8259_jsonl(t, c.stdout)
 	}
 
+	// BUG-4B-2: `--threshold NaN` / `Inf` must be rejected with Usage_Or_Config in both `perf run` and `perf e2e`.
+	for bad_val in ([3]string{"NaN", "Inf", "-Inf"}) {
+		c1 := _perf_cli_run({"perf", "run", "--threshold", bad_val, "--json"}, tmp_dir, alloc)
+		defer _perf_cli_cap_destroy(&c1)
+		testing.expect_value(t, c1.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_rfc8259_jsonl(t, c1.stdout)
+		testing.expect(t, strings.contains(c1.stdout, "--threshold"))
+
+		c2 := _perf_cli_run({"perf", "e2e", "--threshold", bad_val, "--json"}, tmp_dir, alloc)
+		defer _perf_cli_cap_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Usage_Or_Config)
+		_expect_valid_rfc8259_jsonl(t, c2.stdout)
+		testing.expect(t, strings.contains(c2.stdout, "--threshold"))
+	}
+
 	// Compare against missing baseline returns Usage_Or_Config with X19207.
 	{
 		c := _perf_cli_run({"perf", "run", "--compare", "no-such-base", "--json"}, tmp_dir, alloc)

@@ -10,6 +10,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import "mimir:arena"
+import mimir_map "mimir_map:."
 import test_core "mimir_test:core"
 import cfg "../../config"
 import json "../../json"
@@ -582,6 +583,8 @@ _Effective_Mutate_Opts :: struct {
 	dry_run_only:       bool,
 	keep_sandbox:       bool,
 	config_path:        string,
+	mimir_config_path:  string,
+	map_synced:         bool,
 	runner_kind:        test_core.Runner_Kind,
 	runner_cmd:         []string,
 }
@@ -1036,6 +1039,29 @@ run_mutate :: proc(opts: Mutate_Options, alloc: mem.Allocator) -> Mutate_Result 
 	}
 
 	// 8. Incremental SQLite cache + Warm Multi-Worker PGID Pool.
+	// Auto-sync the workspace map index before computing `test_closure_hash` so transitive
+	// dependency edits invalidate cached mutants even if the user never ran `mimir map`.
+	if eff.use_cache && !eff.map_synced && len(runnable) > 0 {
+		rel_cache_dir := ""
+		if len(eff.cache_dir) > 0 {
+			prefix_len := len(norm_root)
+			if len(eff.cache_dir) > prefix_len + 1 &&
+			   strings.has_prefix(eff.cache_dir, norm_root) &&
+			   eff.cache_dir[prefix_len] == '/' {
+				rel_cache_dir = eff.cache_dir[prefix_len + 1:]
+			} else if eff.cache_dir[0] != '/' {
+				rel_cache_dir = eff.cache_dir
+			}
+		}
+		_, _ = mimir_map.sync_workspace(
+			mimir_map.Map_Options{
+				project_root = norm_root,
+				cache_dir    = rel_cache_dir,
+			},
+			alloc,
+		)
+	}
+
 	cache: Mutate_Cache
 	if eff.use_cache {
 		cache = mutate_cache_open(eff.cache_dir, norm_root, alloc)
@@ -1054,6 +1080,7 @@ run_mutate :: proc(opts: Mutate_Options, alloc: mem.Allocator) -> Mutate_Result 
 		eff.config_path,
 		eff.timeout_ms,
 		eff.timeout_factor,
+		eff.mimir_config_path,
 	)
 
 	if len(runnable) > 0 {
@@ -1694,6 +1721,8 @@ _resolve_effective_options :: proc(
 	eff.dry_run_only = opts.dry_run_only
 	eff.keep_sandbox = opts.keep_sandbox
 	eff.config_path = opts.config_path
+	eff.mimir_config_path = opts.mimir_config_path
+	eff.map_synced = opts.map_synced
 
 	if opts.has_test_cfg {
 		eff.runner_cmd = opts.test_cfg.runner_cmd

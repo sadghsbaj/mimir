@@ -1,6 +1,7 @@
 #+vet explicit-allocators
 package mimir_cli
 
+import "core:fmt"
 import "core:io"
 import "core:mem"
 import "core:strconv"
@@ -26,21 +27,24 @@ _cmd_refactor :: proc(
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
+	want_json := _refactor_args_want_json(args)
 	for arg in args {
 		if _refactor_str_has_nul(arg) {
-			_write_err_line(io_ctx.stderr, "error: argument must not contain NUL bytes")
+			_emit_refactor_error(io_ctx.stderr, want_json, "invalid_options", "argument must not contain NUL bytes")
 			return .Usage_Or_Config
 		}
 	}
 
 	if len(args) == 0 {
-		_write_err_line(io_ctx.stderr, "error: missing subcommand for 'refactor'; usage: mimir refactor <move|rename> [args] [flags]")
+		_emit_refactor_error(io_ctx.stderr, want_json, "usage_error", "missing subcommand for 'refactor'; usage: mimir refactor <move|rename> [args] [flags]")
 		return .Usage_Or_Config
 	}
 
 	if args[0] == "-h" || args[0] == "--help" {
 		if len(args) > 1 {
-			_write_err_line(io_ctx.stderr, "error: unexpected argument '", args[1], "' after '", args[0], "'")
+			msg := fmt.aprintf("unexpected argument '%s' after '%s'", args[1], args[0], allocator = allocator)
+			_emit_refactor_error(io_ctx.stderr, want_json, "usage_error", msg)
+			delete(msg, allocator)
 			return .Usage_Or_Config
 		}
 		_, err := write_command_help(io_ctx.stdout, "refactor")
@@ -54,7 +58,9 @@ _cmd_refactor :: proc(
 		return _cmd_refactor_rename(args[1:], io_ctx, allocator)
 	}
 
-	_write_err_line(io_ctx.stderr, "error: unknown subcommand '", args[0], "' for 'refactor'; run 'mimir help refactor'")
+	msg := fmt.aprintf("unknown subcommand '%s' for 'refactor'; run 'mimir help refactor'", args[0], allocator = allocator)
+	_emit_refactor_error(io_ctx.stderr, want_json, "usage_error", msg)
+	delete(msg, allocator)
 	return .Usage_Or_Config
 }
 
@@ -67,7 +73,7 @@ _cmd_refactor_move :: proc(
 ) -> Exit_Code {
 	dry_run := false
 	no_verify := false
-	json_mode := false
+	json_mode := _refactor_args_want_json(args)
 	explicit_cfg := ""
 	threads_override := 0
 	has_threads_override := false
@@ -103,7 +109,7 @@ _cmd_refactor_move :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty file path")
+					_emit_refactor_error(io_ctx.stderr, json_mode, "usage_error", "'--config' requires a non-empty file path")
 					return .Usage_Or_Config
 				}
 				explicit_cfg = val
@@ -111,12 +117,12 @@ _cmd_refactor_move :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--threads"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--threads' requires an integer in 0..256")
+					_emit_refactor_error(io_ctx.stderr, json_mode, "usage_error", "'--threads' requires an integer in 0..256")
 					return .Usage_Or_Config
 				}
 				n, n_ok := _parse_non_neg_int_refactor(val)
 				if !n_ok || n < 0 || n > config.MAX_THREADS {
-					_write_err_line(io_ctx.stderr, "error: '--threads' must be an integer in 0..256")
+					_emit_refactor_error(io_ctx.stderr, json_mode, "usage_error", "'--threads' must be an integer in 0..256")
 					return .Usage_Or_Config
 				}
 				threads_override = n
@@ -124,13 +130,17 @@ _cmd_refactor_move :: proc(
 				continue
 			}
 			if len(arg) > 0 && arg[0] == '-' {
-				_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'refactor move'; run 'mimir refactor move --help'")
+				msg := fmt.aprintf("unknown flag '%s' for 'refactor move'; run 'mimir refactor move --help'", arg, allocator = allocator)
+				_emit_refactor_error(io_ctx.stderr, json_mode, "usage_error", msg)
+				delete(msg, allocator)
 				return .Usage_Or_Config
 			}
 		}
 
 		if pos_count >= 2 {
-			_write_err_line(io_ctx.stderr, "error: unexpected positional argument '", arg, "'; usage: mimir refactor move <src> <dst> [flags]")
+			msg := fmt.aprintf("unexpected positional argument '%s'; usage: mimir refactor move <src> <dst> [flags]", arg, allocator = allocator)
+			_emit_refactor_error(io_ctx.stderr, json_mode, "usage_error", msg)
+			delete(msg, allocator)
 			return .Usage_Or_Config
 		}
 		pos[pos_count] = arg
@@ -138,14 +148,14 @@ _cmd_refactor_move :: proc(
 	}
 
 	if pos_count < 2 {
-		_write_err_line(io_ctx.stderr, "error: 'refactor move' requires <src> and <dst>; usage: mimir refactor move <src> <dst> [flags]")
+		_emit_refactor_error(io_ctx.stderr, json_mode, "usage_error", "'refactor move' requires <src> and <dst>; usage: mimir refactor move <src> <dst> [flags]")
 		return .Usage_Or_Config
 	}
 
 	// 1. Discover and strictly validate `mimir.toml` (works with `[workspace]` alone).
 	resolved_cfg, cfg_owned, cfg_res_ok := _resolve_path_from_dir(io_ctx.cwd, explicit_cfg, allocator)
 	if !cfg_res_ok {
-		_write_err_line(io_ctx.stderr, "error: failed to resolve config path")
+		_emit_refactor_error(io_ctx.stderr, json_mode, "io_error", "failed to resolve config path")
 		return .IO_Error
 	}
 	defer if cfg_owned {
@@ -158,11 +168,11 @@ _cmd_refactor_move :: proc(
 
 	switch cfg_status {
 	case .Not_Found:
-		_write_err_line(io_ctx.stderr, "error: mimir.toml not found; run 'mimir init' or pass '--config <path>'")
+		_emit_refactor_error(io_ctx.stderr, json_mode, "config_not_found", "mimir.toml not found; run 'mimir init' or pass '--config <path>'")
 		return .Usage_Or_Config
 	case .IO_Error:
-		_write_err_line(io_ctx.stderr, "error: failed to read configuration file")
-		if len(cfg.diags.items) > 0 {
+		_emit_refactor_error(io_ctx.stderr, json_mode, "io_error", "failed to read configuration file")
+		if !json_mode && len(cfg.diags.items) > 0 {
 			_ = diag.format_bag_compact(io_ctx.stderr, &cfg.diags, &cfg.sf)
 		}
 		return .IO_Error
@@ -195,7 +205,7 @@ _cmd_refactor_move :: proc(
 
 	if r_err != .None {
 		detail := res.error_detail if len(res.error_detail) > 0 else _refactor_err_fallback_msg(r_err)
-		_write_err_line(io_ctx.stderr, "error: ", detail)
+		_emit_refactor_error(io_ctx.stderr, json_mode, _refactor_err_code(r_err), detail)
 		return _refactor_err_to_exit_code(r_err)
 	}
 
@@ -368,6 +378,67 @@ _write_refactor_move_jsonl :: proc(w: io.Writer, res: ^refactor.Move_Result) -> 
 // =============================================================================
 // Helpers
 // =============================================================================
+
+@(private = "package", require_results)
+_refactor_args_want_json :: proc "contextless" (args: []string) -> bool {
+	for arg in args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--json" {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "package")
+_emit_refactor_error :: proc(w: io.Writer, json_mode: bool, code: string, message: string) {
+	if json_mode {
+		_ = _write_str(w, `{"type":"error","code":`)
+		_ = _write_json_string(w, code)
+		_ = _write_str(w, `,"message":`)
+		_ = _write_json_string(w, message)
+		_ = _write_str(w, "}\n")
+		return
+	}
+	_write_err_line(w, "error: ", message)
+}
+
+@(private = "file", require_results)
+_refactor_err_code :: proc "contextless" (err: refactor.Refactor_Error) -> string {
+	switch err {
+	case .None:
+		return "ok"
+	case .Invalid_Options:
+		return "invalid_options"
+	case .Path_Escape:
+		return "path_escape"
+	case .Source_Not_Found:
+		return "source_not_found"
+	case .Source_Not_Regular:
+		return "source_not_regular"
+	case .Same_Path:
+		return "same_path"
+	case .Dest_Exists:
+		return "dest_exists"
+	case .Dialect_Mismatch:
+		return "dialect_mismatch"
+	case .Edit_Overlap:
+		return "edit_overlap"
+	case .Edit_Out_Of_Bounds:
+		return "edit_out_of_bounds"
+	case .Verify_Failed:
+		return "verify_failed"
+	case .Map_Sync_Failed:
+		return "map_sync_failed"
+	case .IO_Error:
+		return "io_error"
+	case .OOM:
+		return "oom"
+	}
+	return "refactor_error"
+}
 
 @(private = "file", require_results)
 _refactor_err_to_exit_code :: proc "contextless" (err: refactor.Refactor_Error) -> Exit_Code {

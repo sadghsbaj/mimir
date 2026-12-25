@@ -293,3 +293,35 @@ export function failNeg(n: number): number {
 	testing.expect(t, strings.contains(o_reg, `"c":"X19104"`), "expected X19104 finding diagnostic")
 	testing.expect(t, !strings.contains(o_reg, `"f":""`), "diagnostics must populate non-empty 'f' file field")
 }
+
+@(test)
+test_w3_fuzz_cli_flags_override_jsdoc :: proc(t: ^testing.T) {
+	root, terr := os.make_directory_temp("", "mimir-cli-fuzz-w3-*", context.allocator)
+	testing.expect_value(t, terr, nil)
+	if terr != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	f_src := _fuzz_cli_write_file(t, root, "src/jsdoc_ov.ts", `
+/**
+ * @mimir-fuzz runs=5000 allowThrows=none
+ */
+export function alwaysErr(x: number): number {
+	throw new Error("boom_" + x);
+}
+`)
+	defer delete(f_src, context.allocator)
+
+	// Explicit CLI `--runs 6 --allow-throws all` MUST take precedence over JSDoc `@mimir-fuzz`!
+	code, out, err_out := _run_fuzz_cli(root, {"src/jsdoc_ov.ts#alwaysErr", "--runs", "6", "--allow-throws", "all", "--seed", "1", "--json"})
+	defer delete(out, context.allocator)
+	defer delete(err_out, context.allocator)
+	testing.expect_value(t, code, Exit_Code.Ok)
+	testing.expect_value(t, err_out, "")
+	_ = _fuzz_cli_expect_strict_jsonl(t, out)
+	testing.expect(t, strings.contains(out, `,"runs":6,`), "CLI --runs must override JSDoc runs=5000")
+}

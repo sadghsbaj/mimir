@@ -1029,11 +1029,11 @@ function testLiteralsAndTyped(obj: { a: number }) {
 	testing.expect_value(t, _count_code(&bag_both, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
 
 	// 2. When `no-constant-condition` is disabled (.Off), `ts/no-unnecessary-condition` fires on
-	//    `true`, `false`, `0`, `"hi"`, `null`, `undefined`, and `obj` (7 diagnostics; `!true` types as `boolean`).
+	//    `true`, `false`, `!true`, `0`, `"hi"`, `null`, `undefined`, and `obj` (8 diagnostics).
 	only_unnecessary := _only_rule(.Ts_No_Unnecessary_Condition)
 	bag_only := _lint_ts(src, &only_unnecessary, alloc)
 	defer diag.bag_destroy(&bag_only)
-	testing.expect_value(t, _count_code(&bag_only, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 7)
+	testing.expect_value(t, _count_code(&bag_only, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 8)
 }
 
 // =============================================================================
@@ -1932,8 +1932,9 @@ function testRealBad(b: boolean, obj: { a: number }) {
 `
 	tsbag_bad := _lint_ts(ts_bad, &rules, alloc)
 	defer diag.bag_destroy(&tsbag_bad)
-	// ca (1) + ca&&cb (2) + unmutated (3) + unmutated&&true (4) + air&&false (5) + air||true (6) + alwaysObj (7) + obj (8)
-	testing.expect_value(t, _count_code(&tsbag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 8)
+	// ca (1) + unmutated (2) + air&&false (3) + air||true (4) + alwaysObj (5) + obj (6)
+	// (no duplicate outer X15004 on `ca && cb` or `unmutated && true` when LHS already fired!).
+	testing.expect_value(t, _count_code(&tsbag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 6)
 }
 
 // Regression test for Bug #0006: optional object properties (`impact?: { time: number }`)
@@ -2740,4 +2741,877 @@ export function redundantFullyAnnotatedArrow(): (s: string) => string {
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 2)
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 2)
 	}
+}
+
+// =============================================================================
+// Audit Hardening Regression Suite (P0-1..4, P1-1..8, P2/P3 #14..20)
+// =============================================================================
+
+@(test)
+test_p0_1_x15008_contextual_call_new_await_tagged_template :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+
+	// 1. All 7 P0-1 repros + tagged template + generic class constructor: MUST emit 0 X15008!
+	clean_src := `
+function identity<T>(x: T): T { return x; }
+declare function create<T>(): T;
+declare function parse<T>(s: string): T;
+declare function fetchJson<T>(): Promise<T>;
+declare function sql<T>(strings: TemplateStringsArray): T;
+class Box<T> { constructor(public v?: T) {} }
+
+export async function contextualAssertions() {
+	const a = identity([]) as string[];
+	const b = create() as string;
+	const c = parse("x") as { id: number };
+	const d = new Set() as Set<string>;
+	const e = Promise.resolve([]) as Promise<string[]>;
+	const f = [1, 2].map(() => []) as string[][];
+	const g = (await fetchJson()) as { name: string };
+	const h = sql` + "`SELECT 1`" + ` as { id: number }[];
+	const i = new Box() as Box<string>;
+	return { a, b, c, d, e, f, g, h, i };
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 0)
+
+	// 2. Genuine redundant non-generic calls & explicit type-arg calls MUST STILL trigger X15008!
+	bad_src := `
+declare function getStr(): string;
+declare function fetchStr(): Promise<string>;
+function identity<T>(x: T): T { return x; }
+
+export async function redundantCalls(s: string) {
+	const a = getStr() as string;
+	const b = (await fetchStr()) as string;
+	const c = identity<string>(s) as string;
+	return [a, b, c];
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 3)
+}
+
+@(test)
+test_p0_2_x15008_definite_assignment_var_and_switch_dominance :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+
+	// 1. Conditional/loop/try `var` and cross-case `switch` `let`: assignment does NOT dominate use -> 0 X15008!
+	clean_src := `
+export function testVar(cond: boolean): number {
+	if (cond) {
+		var x: string;
+		x = "one";
+	}
+	return x!.length;
+}
+
+export function testVarInit(cond: boolean): number {
+	if (cond) {
+		var x: string = "one";
+	}
+	return x!.length;
+}
+
+export function testVarFor(n: number): number {
+	for (let i = 0; i < n; i++) {
+		var x: string;
+		x = "one";
+	}
+	return x!.length;
+}
+
+export function testVarWhile(cond: boolean): number {
+	while (cond) {
+		var x: string;
+		x = "one";
+		break;
+	}
+	return x!.length;
+}
+
+export function testVarTry(): number {
+	try {
+		var x: string;
+		x = "one";
+	} catch {}
+	return x!.length;
+}
+
+export function testSwitch(k: number): number {
+	switch (k) {
+		case 1:
+			let y: string;
+			y = "one";
+			return y.length;
+		case 2:
+			return y!.length;
+	}
+	return 0;
+}
+
+export function testSelfRhs(): string {
+	let z: string;
+	z = z!.trim();
+	return z;
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 0)
+
+	// 2. Genuine dominating assignments in same block/case MUST STILL trigger X15008!
+	bad_src := `
+export function testStraightLine(): number {
+	let z: string;
+	z = "ok";
+	return z!.length;
+}
+
+export function testSameIfBlock(cond: boolean): number {
+	if (cond) {
+		var x: string;
+		x = "one";
+		return x!.length;
+	}
+	return 0;
+}
+
+export function testSameSwitchCase(k: number): number {
+	switch (k) {
+		case 1:
+			let y: string;
+			y = "one";
+			return y!.length;
+	}
+	return 0;
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 3)
+}
+
+@(test)
+test_p0_3_x15003_asi_token_joining_autofix :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_Await_Thenable)
+
+	// 1. All ASI-hazardous leading tokens after unterminated statements must insert `;`!
+	asi_src := `
+async function asiHazards(n: number, fn: (x: unknown) => void) {
+	const a = 42
+	await (n + 1)
+	const b = fn
+	await (n + 1)
+	const c = fn
+	await [1, 2].length
+	const d = fn
+	await ` + "`hi`" + `
+	const e = 42
+	await /re/
+	const f = 42
+	await +1
+	const g = 42
+	await -1
+	const h = fn
+	await { x: 1 }
+	return [a, b, c, d, e, f, g, h]
+}
+`
+	bag := _lint_ts(asi_src, &rules, alloc)
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 8)
+
+	fixed, changed := _apply_fixes(asi_src, &bag, .Include_Suggestions, alloc)
+	defer if changed {
+		delete(fixed, alloc)
+	}
+	testing.expect(t, changed)
+	testing.expect(t, strings.contains(fixed, "const a = 42\n\t;(n + 1)"), "must guard `42\\n(n + 1)` with `;`")
+	testing.expect(t, strings.contains(fixed, "const b = fn\n\t;(n + 1)"), "must guard `fn\\n(n + 1)` with `;`")
+	testing.expect(t, strings.contains(fixed, "const c = fn\n\t;[1, 2].length"), "must guard `fn\\n[1, 2]` with `;`")
+	testing.expect(t, strings.contains(fixed, "const d = fn\n\t;`hi`"), "must guard tagged template ASI with `;`")
+	testing.expect(t, strings.contains(fixed, "const e = 42\n\t;/re/"), "must guard regex division ASI with `;`")
+	testing.expect(t, strings.contains(fixed, "const f = 42\n\t;+1"), "must guard unary `+` ASI with `;`")
+	testing.expect(t, strings.contains(fixed, "const g = 42\n\t;-1"), "must guard unary `-` ASI with `;`")
+	testing.expect(t, strings.contains(fixed, "const h = fn\n\t;({ x: 1 })"), "must guard object-wrap parens with `;(`")
+
+	// Fixed code must parse with 0 syntax errors and converge to 0 X15003 diagnostics!
+	_expect_ts_parses_cleanly(t, fixed, "P0-3 ASI-guarded await autofix", alloc)
+
+	re_bag := _lint_ts(fixed, &rules, alloc)
+	defer diag.bag_destroy(&re_bag)
+	testing.expect_value(t, _count_code(&re_bag, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 0)
+
+	// 2. Braceless `if (cond)\n  await (n + 1)` and semicolon-terminated `const a = 42;\nawait (n + 1)` MUST NOT insert `;`!
+	safe_src := `
+async function noExtraSemi(cond: boolean, n: number) {
+	const a = 42;
+	await (n + 1);
+	if (cond)
+		await (n + 1);
+	return a;
+}
+`
+	bag2 := _lint_ts(safe_src, &rules, alloc)
+	defer diag.bag_destroy(&bag2)
+	testing.expect_value(t, _count_code(&bag2, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 2)
+	fixed2, changed2 := _apply_fixes(safe_src, &bag2, .Include_Suggestions, alloc)
+	defer if changed2 {
+		delete(fixed2, alloc)
+	}
+	testing.expect(t, changed2)
+	testing.expect(t, !strings.contains(fixed2, ";("), "must not insert spurious `;` after `;` or braceless `if`")
+	testing.expect(t, strings.contains(fixed2, "if (cond)\n\t\t(n + 1);"))
+}
+
+@(test)
+test_p0_4_x15007_using_and_await_using_protection :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_Return_Await)
+
+	// 1. `return await` inside blocks/loops with active `using` / `await using` MUST NOT be flagged!
+	clean_src := `
+interface Res { [Symbol.dispose](): void; }
+interface AsyncRes { [Symbol.asyncDispose](): Promise<void>; }
+declare function getRes(): Res;
+declare function getAsyncRes(): AsyncRes;
+declare function useRes(r: Res | AsyncRes): Promise<number>;
+
+export async function withUsing(): Promise<number> {
+	using r = getRes();
+	return await useRes(r);
+}
+
+export async function withAwaitUsing(): Promise<number> {
+	await using r = getAsyncRes();
+	return await useRes(r);
+}
+
+export async function withNestedBlockUsing(cond: boolean): Promise<number> {
+	using r = getRes();
+	if (cond) {
+		return await useRes(r);
+	}
+	return await useRes(r);
+}
+
+export async function withForOfUsing(items: Res[]): Promise<number> {
+	for (using r of items) {
+		return await useRes(r);
+	}
+	return 0;
+}
+
+export async function withForOfAwaitUsing(items: AsyncRes[]): Promise<number> {
+	for (await using r of items) {
+		return await useRes(r);
+	}
+	return 0;
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_RETURN_AWAIT), 0)
+
+	// 2. Closed inner `using` block does NOT protect outer return, and bare `return promise` inside `using` IS flagged!
+	bad_src := `
+interface Res { [Symbol.dispose](): void; }
+declare function getRes(): Res;
+declare function useRes(r: Res): Promise<number>;
+declare function fetchVal(): Promise<number>;
+
+export async function closedInnerUsing(): Promise<number> {
+	{
+		using r = getRes();
+		void r;
+	}
+	return await fetchVal();
+}
+
+export async function bareReturnInUsing(): Promise<number> {
+	using r = getRes();
+	return useRes(r);
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_RETURN_AWAIT), 2)
+}
+
+@(test)
+test_p1_1_and_p1_2_switch_exhaustiveness_bool_and_neg_bigint :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_Switch_Exhaustiveness)
+
+	clean_src := `
+type Sign = -1n | 0n | 1n;
+
+export function dispatchTable(a: number, b: number): number {
+	switch (true) {
+		case a > 0: return 1;
+		case b > 0: return 2;
+	}
+	switch (false) {
+		case a > 0: return -1;
+	}
+	return 0;
+}
+
+export function exhaustiveBigInt(s: Sign): string {
+	switch (s) {
+		case -1n: return "neg";
+		case 0n: return "zero";
+		case 1n: return "pos";
+	}
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_SWITCH_EXHAUSTIVENESS), 0)
+
+	bad_src := `
+type Sign = -1n | 0n | 1n;
+
+export function missingBool(flag: boolean): number {
+	switch (flag) {
+		case true: return 1;
+	}
+	return 0;
+}
+
+export function missingNegBigInt(s: Sign): string {
+	switch (s) {
+		case 0n: return "zero";
+		case 1n: return "pos";
+	}
+	return "";
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_SWITCH_EXHAUSTIVENESS), 2)
+}
+
+@(test)
+test_p1_3_this_prop_closure_mutation_x15004_x15008 :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Condition)
+	rules.severities[.Ts_No_Unnecessary_Type_Assertion] = lint_core.ALL_RULES[.Ts_No_Unnecessary_Type_Assertion].default_severity
+
+	clean_src := `
+class Connection {
+	open = true;
+	val: string | null = "ok";
+
+	run(cb: (fn: () => void) => void): number {
+		this.open = true;
+		this.val = "hello";
+		cb(() => {
+			this.open = false;
+			this.val = null;
+		});
+		if (this.open) {
+			return this.val!.length;
+		}
+		return 0;
+	}
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 0)
+
+	// Control: always-truthy `this.alwaysObj` and unmutated `this.open = true; if (this.open)` MUST still flag!
+	bad_src := `
+class Plain {
+	open = true;
+	alwaysObj: { x: number } = { x: 1 };
+
+	check(): number {
+		this.open = true;
+		if (this.open) {
+			if (this.alwaysObj) {
+				return this.alwaysObj.x;
+			}
+		}
+		return 0;
+	}
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 2)
+}
+
+@(test)
+test_p1_4_and_p2_14_15_20_unnecessary_condition_hardening :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Condition)
+	rules.severities[.Ts_No_Misused_Promises] = lint_core.ALL_RULES[.Ts_No_Misused_Promises].default_severity
+
+	// 1. P1-4 (`!obj`, `!!obj`), #15 (`void 0`), #20 (`if (o1 && o2)` no dup, `if (f1 || f2)` no dup)
+	bad_src := `
+interface Item { id: number; }
+interface NonEmptyGeneric<T> { val: T; }
+
+export function testBad(
+	obj: Item,
+	o1: Item,
+	o2: Item,
+	f1: null,
+	f2: null,
+	n: number,
+	neg: NonEmptyGeneric<string>,
+) {
+	if (!obj) {}
+	if (!!obj) {}
+	if (n === void 0) {}
+	if (n !== void 0) {}
+	if (o1 && o2) {}
+	if (f1 || f2) {}
+	if (neg) {}
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	// !obj (1) + !!obj (2) + n === void 0 (3) + n !== void 0 (4) + o1 (5, no dup on o1&&o2) + f1 (6, no dup on f1||f2) + neg (7)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 7)
+
+	// 2. FP guards: EmptyGeneric<T> (#14), nullable `!maybeObj`, `maybeNum === void 0`, and `!promise` dedup with X15002!
+	clean_src := `
+interface Item { id: number; }
+interface EmptyGeneric<T> {}
+
+export function testClean(
+	eg: EmptyGeneric<string>,
+	maybeObj: Item | null,
+	maybeNum: number | undefined,
+	p: Promise<void>,
+) {
+	if (eg) {}
+	if (!maybeObj) {}
+	if (maybeNum === void 0) {}
+	if (!p) {}
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 1)
+}
+
+@(test)
+test_p1_5_and_p2_16_floating_promises_logical_and_for :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Floating_Promises)
+
+	bad_src := `
+declare function fetchData(): Promise<void>;
+declare function maybeFetch(): Promise<void> | null;
+
+export function testBad() {
+	maybeFetch() ?? void 0;
+	maybeFetch() || fetchData().catch(() => {});
+	maybeFetch() && fetchData().catch(() => {});
+	maybeFetch() && void 0;
+	for (fetchData(); false; ) {}
+	for (let i = 0; i < 1; fetchData()) {}
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 6)
+
+	clean_src := `
+declare function fetchData(): Promise<void>;
+
+export function testClean(cond: boolean, maybeP: Promise<void> | undefined) {
+	cond && fetchData().catch(() => {});
+	cond && void fetchData();
+	maybeP && maybeP.catch(() => {});
+	fetchData().catch(() => {}) || fetchData().catch(() => {});
+	for (void fetchData(); false; void fetchData()) {}
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_FLOATING_PROMISES), 0)
+}
+
+@(test)
+test_p1_6_p1_7_p2_17_misused_promises_expansion :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Misused_Promises)
+
+	// 1. P1-6 (`if (cond && fetchData())`, `if (cond || fetchData())`)
+	{
+		src := `
+declare function fetchData(): Promise<number>;
+export function f(cond: boolean) {
+	if (cond && fetchData()) {}
+	if (cond || fetchData()) {}
+}
+`
+		bag := _lint_ts(src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 2)
+	}
+
+	// 2. P1-7(a): Conditional_Expr, Logical_Expr, Computed_Member_Expr, Private_Field_Expr call args
+	{
+		src := `
+declare function runVoid(cb: () => void): void;
+class Holder {
+	#asyncFn = async () => {};
+	test(cond: boolean, optCb: (() => void) | undefined, map: Record<string, () => Promise<void>>) {
+		runVoid(cond ? async () => {} : () => {});
+		runVoid(optCb ?? (async () => {}));
+		runVoid(map["click"]);
+		runVoid(this.#asyncFn);
+	}
+}
+`
+		bag := _lint_ts(src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 4)
+	}
+
+	// 3. P1-7(b): Object_Expr properties & shorthand async methods in var-decl and call-arg
+	{
+		src := `
+interface VoidCbs {
+	onDone: () => void;
+	onSave(): void;
+}
+declare function registerCbs(cbs: VoidCbs): void;
+export function testObjs() {
+	const cbs: VoidCbs = {
+		onDone: async () => {},
+		async onSave() {},
+	};
+	registerCbs({
+		onDone: async () => {},
+		async onSave() {},
+	});
+	return cbs;
+}
+`
+		bag := _lint_ts(src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 4)
+	}
+
+	// 4. P1-7(c): Return_Stmt returning async function where enclosing function returns () => void
+	{
+		src := `
+export function makeVoidFn(): () => void {
+	return async () => {};
+}
+`
+		bag := _lint_ts(src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 1)
+	}
+
+	// 5. P1-7(d): class D implements VoidCbs { async onDone() {} }
+	{
+		src := `
+interface VoidCbs {
+	onDone: () => void;
+	onSave(): void;
+}
+export class ImplBad implements VoidCbs {
+	async onDone() {}
+	onSave = async () => {};
+}
+`
+		bag := _lint_ts(src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 2)
+	}
+
+	// 6. P1-7(e): `{ ...promise }` spread of Promise inside Object_Expr
+	{
+		src := `
+declare function fetchData(): Promise<{ a: number }>;
+export function testSpread() {
+	return { ...fetchData() };
+}
+`
+		bag := _lint_ts(src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 1)
+	}
+
+	// 2. FP guards: value-producing `cond && fetchData()`, Promise-allowing interfaces, non-Promise spreads!
+	clean_src := `
+declare function fetchData(): Promise<number>;
+interface AsyncCbs {
+	onDone: () => void | Promise<void>;
+	onSave(): Promise<void>;
+}
+declare function registerAsync(cbs: AsyncCbs): void;
+
+export function testClean(cond: boolean, obj: { a: number }) {
+	const p = cond && fetchData();
+	const cbs: AsyncCbs = {
+		onDone: async () => {},
+		async onSave() {},
+	};
+	registerAsync({
+		onDone: async () => {},
+		async onSave() {},
+	});
+	const ok = { ...obj };
+	return [p, cbs, ok];
+}
+
+export function makeAsyncFn(): () => Promise<void> {
+	return async () => {};
+}
+
+export class ImplGood implements AsyncCbs {
+	async onDone() {}
+	async onSave() {}
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 0)
+
+	// 3. #17: JSX class component (`construct_sigs` + instance `.props` / constructor param)
+	tsx_src := `
+declare namespace JSX {
+	interface Element {}
+	interface IntrinsicElements {}
+}
+declare class Component<P> {
+	props: P;
+	constructor(props: P);
+}
+class VoidClassBtn extends Component<{ onClick: () => void }> {}
+class AsyncClassBtn extends Component<{ onClick: () => void | Promise<void> }> {}
+
+export function render() {
+	const bad = <VoidClassBtn onClick={async () => {}} />;
+	const good = <AsyncClassBtn onClick={async () => {}} />;
+	return [bad, good];
+}
+`
+	tsx_bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&tsx_bag, {unlimited = true}, alloc), .None)
+	defer diag.bag_destroy(&tsx_bag)
+	lint_single_ts_source(tsx_src, "/comp.tsx", Type_Aware_Options{rules = &rules}, &tsx_bag, nil, alloc)
+	testing.expect_value(t, _count_code(&tsx_bag, lint_core.DIAG_X_LINT_TS_NO_MISUSED_PROMISES), 1)
+}
+
+@(test)
+test_p1_8_unchecked_index_later_assign_and_nested_destructuring :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Condition)
+
+	clean_src := `
+interface Item { name: string; }
+
+export function testUnchecked(
+	arr: Item[],
+	matrix: Item[][],
+	rec: { a: Record<string, Item> },
+	bag: { items: Item[] },
+): string {
+	let item: Item;
+	item = arr[0];
+	if (item) return item.name;
+
+	const [[cell]] = matrix;
+	if (cell) return cell.name;
+
+	const { a: { sub } } = rec;
+	if (sub) return sub.name;
+
+	const { items: [first] } = bag;
+	if (first) return first.name;
+
+	return "";
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+
+	// Control: guaranteed nested object property MUST still fire X15004!
+	bad_src := `
+interface Item { name: string; }
+export function testFixed(fixed: { a: { sub: Item } }): string {
+	const { a: { sub } } = fixed;
+	if (sub) return sub.name;
+	return "";
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+}
+
+@(test)
+test_p2_18_return_await_arrow_expr_and_non_thenable_dedup :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Expression-bodied async arrow `async () => await p()` triggers W[X15007] with Safe fix.
+	rules_ret := _only_rule(.Ts_Return_Await)
+	arrow_src := `
+declare function fetchVal(): Promise<number>;
+export const f = async () => await fetchVal();
+`
+	bag_arrow := _lint_ts(arrow_src, &rules_ret, alloc)
+	defer diag.bag_destroy(&bag_arrow)
+	testing.expect_value(t, _count_code(&bag_arrow, lint_core.DIAG_X_LINT_TS_RETURN_AWAIT), 1)
+	fixed, changed := _apply_fixes(arrow_src, &bag_arrow, .Safe_Only, alloc)
+	defer if changed {
+		delete(fixed, alloc)
+	}
+	testing.expect(t, changed)
+	testing.expect(t, strings.contains(fixed, "async () => fetchVal();"))
+
+	// 2. Non-thenable `return await 42` / `async () => await 42`: owned by E[X15003], NO duplicate W[X15007]!
+	both_rules := _only_rule(.Ts_Return_Await)
+	both_rules.severities[.Ts_Await_Thenable] = lint_core.ALL_RULES[.Ts_Await_Thenable].default_severity
+	non_then_src := `
+export async function f() {
+	return await 42;
+}
+export const g = async () => await 42;
+`
+	bag_both := _lint_ts(non_then_src, &both_rules, alloc)
+	defer diag.bag_destroy(&bag_both)
+	testing.expect_value(t, _count_code(&bag_both, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 2)
+	testing.expect_value(t, _count_code(&bag_both, lint_core.DIAG_X_LINT_TS_RETURN_AWAIT), 0)
+}
+
+@(test)
+test_p2_19_base_to_string_shadowed_arrays_tuples_optional_tostring :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Base_To_String)
+
+	// 1. Shadowed `String`, arrays of primitives/Dates, and valid callable non-optional `toString` -> 0 X15006!
+	clean_src := `
+interface PlainObj { a: number; }
+interface GoodStr1 { toString(): string; }
+interface GoodStr2 { toString: () => string; }
+
+export function testClean(
+	String: (x: PlainObj) => string,
+	o: PlainObj,
+	nums: number[],
+	tup: [string, number],
+	g1: GoodStr1,
+	g2: GoodStr2,
+) {
+	const a = String(o);
+	const b = ` + "`${nums} ${tup} ${g1} ${g2}`" + `;
+	return [a, b];
+}
+`
+	bag_clean := _lint_ts(clean_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_clean)
+	testing.expect_value(t, _count_code(&bag_clean, lint_core.DIAG_X_LINT_TS_NO_BASE_TO_STRING), 0)
+
+	// 2. Global `String(o)`, `Array<PlainObj>`, `[string, PlainObj]` tuple, optional/non-callable `toString` -> 6 X15006!
+	bad_src := `
+interface PlainObj { a: number; }
+interface OptToStr { toString?: () => string; }
+interface NonCallableToStr { toString: number; }
+interface NullableToStr { toString: (() => string) | undefined; }
+
+export function testBad(
+	o: PlainObj,
+	arr: PlainObj[],
+	tup: [string, PlainObj],
+	opt: OptToStr,
+	nc: NonCallableToStr,
+	nu: NullableToStr,
+) {
+	const s1 = String(o);
+	const s2 = ` + "`${arr}`" + `;
+	const s3 = ` + "`${tup}`" + `;
+	const s4 = ` + "`${opt}`" + `;
+	const s5 = ` + "`${nc}`" + `;
+	const s6 = ` + "`${nu}`" + `;
+	return [s1, s2, s3, s4, s5, s6];
+}
+`
+	bag_bad := _lint_ts(bad_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_NO_BASE_TO_STRING), 6)
+}
+
+@(test)
+test_rt1_await_member_mutation_class_this_scope_and_negated_logical_dedup :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := lint_core.default_rule_config()
+
+	// 1. Mutable object property re-checked after `await` must NOT FP (`tischtennis` partner.ts),
+	//    while a genuinely non-nullable property after `await` STILL flags X15004!
+	await_src := `
+interface Group { parent: Group | null; required: { x: number }; }
+async function load(): Promise<void> {}
+
+export async function loadPartner(parent: Group): Promise<number> {
+	if (!parent.parent) return 0;
+	await load();
+	if (!parent.parent) return 1;
+	if (!parent.required) return 2;
+	return 3;
+}
+`
+	bag_await := _lint_ts(await_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_await)
+	testing.expect_value(t, _count_code(&bag_await, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+
+	// 2. `this.<prop>` closure mutation in Class A must NOT silence Class UnrelatedB in the same file.
+	this_scope_src := `
+export class A {
+	flag = false;
+	setup(cb: (fn: () => void) => void) {
+		this.flag = false;
+		cb(() => { this.flag = true; });
+		if (this.flag) return 1;
+		return 0;
+	}
+}
+
+export class UnrelatedB {
+	status: string | null = null;
+	check(): number {
+		this.status = "ready";
+		if (this.status !== null) {
+			return this.status!.length;
+		}
+		return 0;
+	}
+}
+`
+	bag_this := _lint_ts(this_scope_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_this)
+	testing.expect_value(t, _count_code(&bag_this, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
+	testing.expect_value(t, _count_code(&bag_this, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 1)
+
+	// 3. `if (!(o1 && o2))` emits 1 deduplicated X15004 (not 2).
+	neg_log_src := `
+export function f(o1: { a: number }, o2: { b: number }): number {
+	if (!(o1 && o2)) return 1;
+	return 0;
+}
+`
+	bag_neg := _lint_ts(neg_log_src, &rules, alloc)
+	defer diag.bag_destroy(&bag_neg)
+	testing.expect_value(t, _count_code(&bag_neg, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
 }

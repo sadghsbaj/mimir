@@ -208,6 +208,29 @@ reorder_decide_and_update :: proc(
 	return true, now_ns + i64(eff_hold) * i64(time.Millisecond), false
 }
 
+// Compute the actual effective delay in ms for a held request after reorder shortening,
+// clamped to `[150, max(150, max_hold_ms)]` so exported passthrough mocks mirror real race timing
+// instead of blindly writing the full `opts.network_hold_ms` (e.g. 600ms).
+@(require_results)
+compute_effective_reorder_delay_ms :: proc "contextless" (
+	held_since_ns: i64,
+	release_at_ns: i64,
+	max_hold_ms: int,
+) -> int {
+	cap_ms := max(150, max_hold_ms if max_hold_ms > 0 else DEFAULT_NETWORK_HOLD_MS)
+	if release_at_ns <= held_since_ns {
+		return 150
+	}
+	actual_ms := int((release_at_ns - held_since_ns) / i64(time.Millisecond))
+	if actual_ms < 150 {
+		return 150
+	}
+	if actual_ms > cap_ms {
+		return cap_ms
+	}
+	return actual_ms
+}
+
 // Collect and remove all held requests whose deadline has elapsed.
 @(require_results)
 pop_due_held_requests :: proc(
@@ -289,11 +312,12 @@ net_fault_fetch_callback :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Even
 			for &h in ic.held {
 				if !h.logged_fault {
 					h.logged_fault = true
+					eff_delay := compute_effective_reorder_delay_ms(h.held_since_ns, h.release_at_ns, ic.hold_ms)
 					_, _ = append(&ic.faults_log, Chaos_Fault{
 						kind        = .Network_Delay,
 						url_pattern = clone_str(h.url, ic.allocator),
 						method      = clone_str(h.method, ic.allocator),
-						delay_ms    = ic.hold_ms,
+						delay_ms    = eff_delay,
 					})
 				}
 			}
@@ -381,11 +405,12 @@ net_fault_fetch_callback :: proc(client: ^cdp.Client, ev: ^cdp.Fetch_Paused_Even
 				for &h in ic.held {
 					if !h.logged_fault {
 						h.logged_fault = true
+						eff_delay := compute_effective_reorder_delay_ms(h.held_since_ns, h.release_at_ns, ic.hold_ms)
 						_, _ = append(&ic.faults_log, Chaos_Fault{
 							kind        = .Network_Delay,
 							url_pattern = clone_str(h.url, ic.allocator),
 							method      = clone_str(h.method, ic.allocator),
-							delay_ms    = ic.hold_ms,
+							delay_ms    = eff_delay,
 						})
 					}
 				}
@@ -566,6 +591,17 @@ net_fault_has_held_requests :: proc(ic: ^Net_Fault_Interceptor) -> bool {
 	sync.mutex_lock(&ic.mu)
 	defer sync.mutex_unlock(&ic.mu)
 	return len(ic.held) > 0
+}
+
+// Check whether the interceptor has injected at least one 503 or network reorder fault.
+@(require_results)
+net_fault_has_injected_faults :: proc(ic: ^Net_Fault_Interceptor) -> bool {
+	if ic == nil {
+		return false
+	}
+	sync.mutex_lock(&ic.mu)
+	defer sync.mutex_unlock(&ic.mu)
+	return ic.injected_503_count > 0 || ic.reordered_count > 0
 }
 
 // Check whether a network entry corresponds to a chaos-injected synthetic 503.

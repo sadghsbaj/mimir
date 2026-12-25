@@ -24,7 +24,7 @@ _check_floating_promises :: proc(ctx: ^_Lint_Ctx, stmt: ^ast.Expr_Stmt) {
 	_check_floating_expr(ctx, stmt.expression)
 }
 
-@(private = "file")
+@(private = "package")
 _check_floating_expr :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) {
 	expr := ast.expr_without_parens(raw_expr)
 	if expr == nil {
@@ -40,7 +40,7 @@ _check_floating_expr :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) {
 	}
 
 	// Syntactic FP guards: explicitly handled/discarded/stored Promises.
-	if _is_handled_promise_expr(expr) {
+	if _is_handled_promise_expr(ctx, expr) {
 		return
 	}
 
@@ -50,6 +50,13 @@ _check_floating_expr :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) {
 		return
 	}
 	if !contains_thenable(ta, ctx.chk, tid) {
+		// Special case: `maybeFetch() && void 0` has overall type `null | undefined` (no thenable!),
+		// yet the newly-created LHS Promise is silently discarded when truthy!
+		if log_e, is_log := expr.(^ast.Logical_Expr); is_log && log_e != nil && log_e.op == .And {
+			if !_is_pure_guard_expr(log_e.left) && !_is_handled_promise_expr(ctx, log_e.left) {
+				_check_floating_expr(ctx, log_e.left)
+			}
+		}
 		return
 	}
 
@@ -143,10 +150,21 @@ _needs_unary_parens :: proc "contextless" (raw_expr: ast.Expr) -> bool {
 	return false
 }
 
+// Return true iff `raw_expr` is a simple variable/property guard (e.g. `p && p.catch(err)`).
+@(private = "file", require_results)
+_is_pure_guard_expr :: proc "contextless" (raw_expr: ast.Expr) -> bool {
+	inner := ast.expr_without_parens(raw_expr)
+	#partial switch e in inner {
+	case ^ast.Ident_Ref, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
+		return e != nil
+	}
+	return false
+}
+
 // Return true iff `expr` syntactically awaits, discards (`void`), stores (assignment), or
 // attaches a rejection handler (`.catch(fn)` / `.then(onFulfilled, onRejected)`).
 @(private = "file", require_results)
-_is_handled_promise_expr :: proc "contextless" (raw_expr: ast.Expr) -> bool {
+_is_handled_promise_expr :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -> bool {
 	expr := ast.expr_without_parens(raw_expr)
 	if expr == nil {
 		return true
@@ -167,14 +185,27 @@ _is_handled_promise_expr :: proc "contextless" (raw_expr: ast.Expr) -> bool {
 		if e == nil {
 			return true
 		}
-		// `cond && void fetch()` / `cond && fetch().catch(fn)` is handled.
-		return _is_handled_promise_expr(e.right)
+		// Ensure a promise-like LHS is NOT silently returned/dropped unhandled:
+		// - For `||` and `??`: short-circuit returns `e.left` directly (`maybeFetch() ?? void 0`,
+		//   `maybeFetch() || fetchData().catch(...)` leave `maybeFetch()` unhandled!).
+		// - For `&&`: a non-guard call LHS (`maybeFetch() && fetchData().catch(...)`) discards the
+		//   LHS Promise when truthy, while `cond && fetchData().catch(...)` and `p && p.catch(...)`
+		//   remain clean!
+		if !_is_handled_promise_expr(ctx, e.left) {
+			if e.op == .Or || e.op == .Coalesce || !_is_pure_guard_expr(e.left) {
+				left_t := query_expr_type(ctx.chk, ctx.file_id, e.left)
+				if !is_any_or_unknown_or_error(&ctx.chk.store, left_t) && contains_thenable(&ctx.chk.store, ctx.chk, left_t) {
+					return false
+				}
+			}
+		}
+		return _is_handled_promise_expr(ctx, e.right)
 
 	case ^ast.Conditional_Expr:
 		if e == nil {
 			return true
 		}
-		return _is_handled_promise_expr(e.consequent) && _is_handled_promise_expr(e.alternate)
+		return _is_handled_promise_expr(ctx, e.consequent) && _is_handled_promise_expr(ctx, e.alternate)
 
 	case ^ast.Chain_Expr:
 		if e == nil {
@@ -256,9 +287,22 @@ _is_nullish_arg :: proc "contextless" (arg: ast.Argument) -> bool {
 // FP GUARD: Only flags when EVERY constituent is a thenable (`is_promise_like_all`), so
 // `Promise<T> | undefined` in `if (maybePromise)` is NOT flagged.
 @(private = "package")
-_check_misused_promise_cond :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr) {
-	if cond == nil {
+_check_misused_promise_cond :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, depth: int = 0) {
+	if cond == nil || depth >= 16 {
 		return
+	}
+	inner := ast.expr_without_parens(cond)
+	if inner == nil {
+		return
+	}
+	// In conditional (truthiness) positions, `a && b` and `a || b` also evaluate `b` for truthiness
+	// (e.g. `if (cond && fetchData())`, `if (cond || fetchData())`). `a` is already checked by the
+	// `Logical_Expr` visitor, while `b` is only checked when inside a conditional position.
+	if log_e, is_log := inner.(^ast.Logical_Expr); is_log && log_e != nil {
+		if log_e.op == .And || log_e.op == .Or {
+			_check_misused_promise_cond(ctx, log_e.right, depth + 1)
+			return
+		}
 	}
 	tid := query_expr_type(ctx.chk, ctx.file_id, cond)
 	ta := &ctx.chk.store
@@ -278,21 +322,22 @@ _check_misused_promise_cond :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr) {
 	)
 }
 
-// Part (b): Async / Promise-returning callback passed to a `(...) => void` parameter.
+// Part (b): Async / Promise-returning callback (or object literal containing void-expected
+// callbacks) passed to a `(...) => void` parameter.
 @(private = "package")
 _check_misused_promise_call_args :: proc(ctx: ^_Lint_Ctx, call: ^ast.Call_Expr) {
 	if call == nil || len(call.arguments) == 0 {
 		return
 	}
 
-	// Quick pre-scan: skip resolving callee signatures if no argument is async or a function.
+	// Quick pre-scan: skip resolving callee signatures if no argument is a candidate.
 	has_candidate := false
 	for arg in call.arguments {
 		e, ok := ast.argument_as_expr(arg)
 		if !ok {
 			continue
 		}
-		if _arg_might_return_promise(ctx, e) {
+		if _arg_might_return_promise(ctx, e) || _expr_might_contain_promise_callback_obj(ctx, e) {
 			has_candidate = true
 			break
 		}
@@ -324,6 +369,16 @@ _check_misused_promise_call_args :: proc(ctx: ^_Lint_Ctx, call: ^ast.Call_Expr) 
 		if !ok {
 			continue
 		}
+
+		// Object literal argument (`register({ onDone: async () => {}, async onSave() {} })`):
+		// check properties against EVERY matching overload's parameter type at index `i`.
+		if obj, is_obj := ast.expr_without_parens(e).(^ast.Object_Expr); is_obj && obj != nil {
+			if _object_might_contain_promise_callback(ctx, obj) {
+				_check_misused_promise_object_against_call_sigs(ctx, obj, sigs[:], arg_count, i, 0)
+			}
+			continue
+		}
+
 		if !_arg_returns_promise(ctx, e) {
 			continue
 		}
@@ -368,7 +423,10 @@ _check_misused_promise_call_args :: proc(ctx: ^_Lint_Ctx, call: ^ast.Call_Expr) 
 }
 
 @(private = "file", require_results)
-_arg_might_return_promise :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -> bool {
+_arg_might_return_promise :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr, depth: int = 0) -> bool {
+	if depth >= 8 {
+		return false
+	}
 	inner := ast.expr_without_parens(raw_expr)
 	if inner == nil {
 		return false
@@ -378,7 +436,11 @@ _arg_might_return_promise :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -> bool {
 		return e != nil
 	case ^ast.Function_Node:
 		return e != nil
-	case ^ast.Ident_Ref, ^ast.Static_Member_Expr, ^ast.Call_Expr:
+	case ^ast.Conditional_Expr:
+		return e != nil && (_arg_might_return_promise(ctx, e.consequent, depth + 1) || _arg_might_return_promise(ctx, e.alternate, depth + 1))
+	case ^ast.Logical_Expr:
+		return e != nil && (_arg_might_return_promise(ctx, e.left, depth + 1) || _arg_might_return_promise(ctx, e.right, depth + 1))
+	case ^ast.Ident_Ref, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr, ^ast.Call_Expr, ^ast.Chain_Expr:
 		t := query_expr_type(ctx.chk, ctx.file_id, raw_expr)
 		return function_returns_thenable(&ctx.chk.store, ctx.chk, t)
 	}
@@ -386,7 +448,10 @@ _arg_might_return_promise :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -> bool {
 }
 
 @(private = "file", require_results)
-_arg_returns_promise :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -> bool {
+_arg_returns_promise :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr, depth: int = 0) -> bool {
+	if depth >= 8 {
+		return false
+	}
 	inner := ast.expr_without_parens(raw_expr)
 	if inner == nil {
 		return false
@@ -400,66 +465,358 @@ _arg_returns_promise :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -> bool {
 		if e != nil && (.Async in e.flags) {
 			return true
 		}
+	case ^ast.Conditional_Expr:
+		if e != nil {
+			return _arg_returns_promise(ctx, e.consequent, depth + 1) || _arg_returns_promise(ctx, e.alternate, depth + 1)
+		}
+	case ^ast.Logical_Expr:
+		if e != nil {
+			if e.op == .And {
+				return _arg_returns_promise(ctx, e.right, depth + 1)
+			}
+			return _arg_returns_promise(ctx, e.left, depth + 1) || _arg_returns_promise(ctx, e.right, depth + 1)
+		}
 	}
 	t := query_expr_type(ctx.chk, ctx.file_id, raw_expr)
 	return function_returns_thenable(&ctx.chk.store, ctx.chk, t)
 }
 
-// Part (c): Promise-returning function assigned in variable declaration (`const h: () => void = async () => {}`).
-@(private = "package")
-_check_misused_promise_var_decl :: proc(ctx: ^_Lint_Ctx, decl: ^ast.Variable_Declaration) {
-	if decl == nil || decl.declare {
-		return
+@(private = "file", require_results)
+_fn_node_returns_promise :: proc(ctx: ^_Lint_Ctx, fn: ^ast.Function_Node) -> bool {
+	if fn == nil {
+		return false
+	}
+	if .Async in fn.flags {
+		return true
 	}
 	ta := &ctx.chk.store
-	for &vd in decl.declarations {
-		if vd.type_annotation == nil || vd.init == nil {
-			continue
-		}
-		if !_arg_might_return_promise(ctx, vd.init) {
-			continue
-		}
-		if !_arg_returns_promise(ctx, vd.init) {
-			continue
-		}
-		target_t := query_type_node(ctx.chk, ctx.file_id, vd.type_annotation)
-		if is_void_returning_callback_param(ta, ctx.chk, target_t) {
-			_emit_rule_diag(
-				ctx,
-				.Ts_No_Misused_Promises,
-				ast.expr_span(vd.init),
-				"void-returning function",
-				"Promise-returning function",
-				"avoid assigning a Promise-returning function where a void return is expected; handle rejections inside the function",
-			)
+	if fn.return_type != nil {
+		ret_t := query_type_node(ctx.chk, ctx.file_id, fn.return_type)
+		if !is_any_or_unknown_or_error(ta, ret_t) && contains_thenable(ta, ctx.chk, ret_t) {
+			return true
 		}
 	}
+	fn_t := query_expr_type(ctx.chk, ctx.file_id, fn)
+	return function_returns_thenable(ta, ctx.chk, fn_t)
 }
 
-// Part (d): Promise-returning function assigned via `=` (`handler = async () => {}`, `obj.onClick = async () => {}`).
-@(private = "package")
-_check_misused_promise_assign :: proc(ctx: ^_Lint_Ctx, assign: ^ast.Assignment_Expr) {
-	if assign == nil || assign.op != .Assign || assign.right == nil {
+@(private = "file", require_results)
+_prop_key_name_str :: proc "contextless" (key: ast.Property_Key, computed: bool) -> string {
+	if computed || key == nil {
+		return ""
+	}
+	#partial switch k in key {
+	case ^ast.Ident_Name:
+		if k != nil {
+			return k.name
+		}
+	case ^ast.String_Literal:
+		if k != nil && (.Has_Lone_Surrogate not_in k.flags) {
+			if s, ok := str.js_str_as_utf8(k.value); ok {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+@(private = "file", require_results)
+_expr_might_contain_promise_callback_obj :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr, depth: int = 0) -> bool {
+	if depth >= 4 {
+		return false
+	}
+	obj, is_obj := ast.expr_without_parens(raw_expr).(^ast.Object_Expr)
+	if !is_obj || obj == nil {
+		return false
+	}
+	return _object_might_contain_promise_callback(ctx, obj, depth + 1)
+}
+
+@(private = "file", require_results)
+_object_might_contain_promise_callback :: proc(ctx: ^_Lint_Ctx, obj: ^ast.Object_Expr, depth: int = 0) -> bool {
+	if obj == nil || depth >= 4 {
+		return false
+	}
+	for pk in obj.properties {
+		switch p in pk {
+		case ^ast.Object_Property:
+			if p != nil && p.value != nil {
+				if _arg_might_return_promise(ctx, p.value) || _expr_might_contain_promise_callback_obj(ctx, p.value, depth + 1) {
+					return true
+				}
+			}
+		case ^ast.Object_Method_Property:
+			if p != nil && p.kind == .Init && p.value != nil {
+				return true
+			}
+		case ^ast.Spread_Element:
+		}
+	}
+	return false
+}
+
+// Look up the expected property type for `prop_name` on `target_t`, conservatively respecting
+// union object types (returns `TYPE_NONE` if any union member has a conflicting non-void handler
+// or opaque index signature).
+@(private = "file", require_results)
+_lookup_void_callback_prop_type :: proc(
+	c: ^checker.Checker,
+	target_t: ct.Type_Id,
+	prop_name: string,
+	depth: int = 0,
+) -> (ct.Type_Id, bool) {
+	if c == nil || len(prop_name) == 0 || depth >= 6 {
+		return ct.TYPE_NONE, false
+	}
+	ta := &c.store
+	cur := unwrap_query_type(c, target_t)
+	if is_any_or_unknown_or_error(ta, cur) {
+		return ct.TYPE_NONE, false
+	}
+	h := ct.store_header(ta, cur)
+	if h == nil {
+		return ct.TYPE_NONE, false
+	}
+	if h.kind == .Union {
+		u := ct.store_union(ta, cur)
+		if u == nil || len(u.types) == 0 {
+			return ct.TYPE_NONE, false
+		}
+		found_t := ct.TYPE_NONE
+		found_any := false
+		for m in u.types {
+			if is_nullish(ta, m) {
+				continue
+			}
+			if is_any_or_unknown_or_error(ta, m) {
+				return ct.TYPE_NONE, false
+			}
+			mt := _lookup_jsx_prop_type(c, m, prop_name)
+			if mt == ct.TYPE_NONE {
+				continue
+			}
+			if !is_void_returning_callback_param(ta, c, mt) {
+				return ct.TYPE_NONE, false
+			}
+			found_t = mt
+			found_any = true
+		}
+		return found_t, found_any
+	}
+	pt := _lookup_jsx_prop_type(c, cur, prop_name)
+	if pt == ct.TYPE_NONE {
+		return ct.TYPE_NONE, false
+	}
+	return pt, true
+}
+
+@(private = "file")
+_check_misused_promise_against_target :: proc(
+	ctx: ^_Lint_Ctx,
+	expr: ast.Expr,
+	target_t: ct.Type_Id,
+	depth: int = 0,
+) {
+	if expr == nil || depth >= 6 {
 		return
 	}
-	if !_arg_might_return_promise(ctx, assign.right) {
-		return
-	}
-	if !_arg_returns_promise(ctx, assign.right) {
-		return
-	}
-	target_t := _resolve_assign_target_declared_type(ctx, assign.left)
 	ta := &ctx.chk.store
+	if is_any_or_unknown_or_error(ta, target_t) {
+		return
+	}
+	inner := ast.expr_without_parens(expr)
+	if inner == nil {
+		return
+	}
+	if obj, is_obj := inner.(^ast.Object_Expr); is_obj && obj != nil {
+		for pk in obj.properties {
+			switch p in pk {
+			case ^ast.Object_Property:
+				if p == nil || p.value == nil {
+					continue
+				}
+				prop_name := p.ident_key.name if p.key == nil else _prop_key_name_str(p.key, .Computed in p.flags)
+				if len(prop_name) == 0 {
+					continue
+				}
+				if prop_t, ok := _lookup_void_callback_prop_type(ctx.chk, target_t, prop_name); ok {
+					_check_misused_promise_against_target(ctx, p.value, prop_t, depth + 1)
+				}
+			case ^ast.Object_Method_Property:
+				if p == nil || p.kind != .Init || p.value == nil {
+					continue
+				}
+				prop_name := _prop_key_name_str(p.key, .Computed in p.flags)
+				if len(prop_name) == 0 {
+					continue
+				}
+				if !_fn_node_returns_promise(ctx, p.value) {
+					continue
+				}
+				if prop_t, ok := _lookup_void_callback_prop_type(ctx.chk, target_t, prop_name); ok {
+					if is_void_returning_callback_param(ta, ctx.chk, prop_t) {
+						_emit_rule_diag(
+							ctx,
+							.Ts_No_Misused_Promises,
+							p.span,
+							"void-returning method",
+							"Promise-returning method",
+							"avoid using a Promise-returning method where a void return is expected; handle rejections inside the method",
+						)
+					}
+				}
+			case ^ast.Spread_Element:
+			}
+		}
+		return
+	}
+
+	if !_arg_might_return_promise(ctx, expr) {
+		return
+	}
+	if !_arg_returns_promise(ctx, expr) {
+		return
+	}
 	if is_void_returning_callback_param(ta, ctx.chk, target_t) {
 		_emit_rule_diag(
 			ctx,
 			.Ts_No_Misused_Promises,
-			ast.expr_span(assign.right),
+			ast.expr_span(expr),
 			"void-returning function",
 			"Promise-returning function",
 			"avoid assigning a Promise-returning function where a void return is expected; handle rejections inside the function",
 		)
 	}
+}
+
+@(private = "file")
+_check_misused_promise_object_against_call_sigs :: proc(
+	ctx: ^_Lint_Ctx,
+	obj: ^ast.Object_Expr,
+	sigs: []ct.Sig_Id,
+	arg_count: int,
+	arg_idx: int,
+	depth: int,
+) {
+	if obj == nil || depth >= 4 {
+		return
+	}
+	ta := &ctx.chk.store
+	for pk in obj.properties {
+		switch p in pk {
+		case ^ast.Object_Property:
+			if p == nil || p.value == nil {
+				continue
+			}
+			prop_name := p.ident_key.name if p.key == nil else _prop_key_name_str(p.key, .Computed in p.flags)
+			if len(prop_name) == 0 {
+				continue
+			}
+			if !_arg_might_return_promise(ctx, p.value) || !_arg_returns_promise(ctx, p.value) {
+				continue
+			}
+			matched_any := false
+			all_expect_void := true
+			for sid in sigs {
+				sig := ct.store_signature(ta, sid)
+				if sig == nil || arg_count < int(sig.min_arg_count) || (!sig.has_rest && arg_count > len(sig.params)) {
+					continue
+				}
+				param_t, has_param := signature_param_type_at(ctx.chk, sig, arg_idx)
+				if !has_param {
+					continue
+				}
+				matched_any = true
+				prop_t, has_prop := _lookup_void_callback_prop_type(ctx.chk, param_t, prop_name)
+				if !has_prop || !is_void_returning_callback_param(ta, ctx.chk, prop_t) {
+					all_expect_void = false
+					break
+				}
+			}
+			if matched_any && all_expect_void {
+				_emit_rule_diag(
+					ctx,
+					.Ts_No_Misused_Promises,
+					ast.expr_span(p.value),
+					"void-returning callback",
+					"Promise-returning callback",
+					"avoid passing a Promise-returning function where a void return is expected; handle rejections inside the callback",
+				)
+			}
+
+		case ^ast.Object_Method_Property:
+			if p == nil || p.kind != .Init || p.value == nil {
+				continue
+			}
+			prop_name := _prop_key_name_str(p.key, .Computed in p.flags)
+			if len(prop_name) == 0 || !_fn_node_returns_promise(ctx, p.value) {
+				continue
+			}
+			matched_any := false
+			all_expect_void := true
+			for sid in sigs {
+				sig := ct.store_signature(ta, sid)
+				if sig == nil || arg_count < int(sig.min_arg_count) || (!sig.has_rest && arg_count > len(sig.params)) {
+					continue
+				}
+				param_t, has_param := signature_param_type_at(ctx.chk, sig, arg_idx)
+				if !has_param {
+					continue
+				}
+				matched_any = true
+				prop_t, has_prop := _lookup_void_callback_prop_type(ctx.chk, param_t, prop_name)
+				if !has_prop || !is_void_returning_callback_param(ta, ctx.chk, prop_t) {
+					all_expect_void = false
+					break
+				}
+			}
+			if matched_any && all_expect_void {
+				_emit_rule_diag(
+					ctx,
+					.Ts_No_Misused_Promises,
+					p.span,
+					"void-returning callback",
+					"Promise-returning callback",
+					"avoid passing a Promise-returning method where a void return is expected; handle rejections inside the method",
+				)
+			}
+
+		case ^ast.Spread_Element:
+		}
+	}
+}
+
+// Part (c): Promise-returning function or callback-object assigned in variable declaration
+// (`const h: () => void = async () => {}`, `const cbs: VoidCbs = { async onDone() {} }`).
+@(private = "package")
+_check_misused_promise_var_decl :: proc(ctx: ^_Lint_Ctx, decl: ^ast.Variable_Declaration) {
+	if decl == nil || decl.declare {
+		return
+	}
+	for &vd in decl.declarations {
+		if vd.type_annotation == nil || vd.init == nil {
+			continue
+		}
+		if !_arg_might_return_promise(ctx, vd.init) && !_expr_might_contain_promise_callback_obj(ctx, vd.init) {
+			continue
+		}
+		target_t := query_type_node(ctx.chk, ctx.file_id, vd.type_annotation)
+		_check_misused_promise_against_target(ctx, vd.init, target_t)
+	}
+}
+
+// Part (d): Promise-returning function or callback-object assigned via `=`
+// (`handler = async () => {}`, `obj.onClick = async () => {}`, `cbs = { onDone: async () => {} }`).
+@(private = "package")
+_check_misused_promise_assign :: proc(ctx: ^_Lint_Ctx, assign: ^ast.Assignment_Expr) {
+	if assign == nil || assign.op != .Assign || assign.right == nil {
+		return
+	}
+	if !_arg_might_return_promise(ctx, assign.right) && !_expr_might_contain_promise_callback_obj(ctx, assign.right) {
+		return
+	}
+	target_t := _resolve_assign_target_declared_type(ctx, assign.left)
+	_check_misused_promise_against_target(ctx, assign.right, target_t)
 }
 
 // Part (e): Class property initializer (`class C { onClick: () => void = async () => {}; }`).
@@ -468,22 +825,198 @@ _check_misused_promise_prop_def :: proc(ctx: ^_Lint_Ctx, prop: ^ast.Property_Def
 	if prop == nil || prop.type_annotation == nil || prop.value == nil {
 		return
 	}
-	if !_arg_might_return_promise(ctx, prop.value) {
-		return
-	}
-	if !_arg_returns_promise(ctx, prop.value) {
+	if !_arg_might_return_promise(ctx, prop.value) && !_expr_might_contain_promise_callback_obj(ctx, prop.value) {
 		return
 	}
 	target_t := query_type_node(ctx.chk, ctx.file_id, prop.type_annotation)
-	if is_void_returning_callback_param(&ctx.chk.store, ctx.chk, target_t) {
-		_emit_rule_diag(
-			ctx,
-			.Ts_No_Misused_Promises,
-			ast.expr_span(prop.value),
-			"void-returning function",
-			"Promise-returning function",
-			"avoid assigning a Promise-returning function where a void return is expected; handle rejections inside the function",
-		)
+	_check_misused_promise_against_target(ctx, prop.value, target_t)
+}
+
+// Part (g): `Return_Stmt` returning a Promise-returning function (or callback object) where
+// enclosing function declares a `() => void` (or `VoidCbs`) return type.
+@(private = "package")
+_check_misused_promise_return :: proc(ctx: ^_Lint_Ctx, ret: ^ast.Return_Stmt) {
+	if ret == nil || ret.argument == nil {
+		return
+	}
+	top, has_top := _fn_top(ctx)
+	if !has_top || top.return_type_node == nil {
+		return
+	}
+	if !_arg_might_return_promise(ctx, ret.argument) && !_expr_might_contain_promise_callback_obj(ctx, ret.argument) {
+		return
+	}
+	target_t := query_type_node(ctx.chk, ctx.file_id, top.return_type_node)
+	ta := &ctx.chk.store
+	if is_any_or_unknown_or_error(ta, target_t) {
+		return
+	}
+	// If the enclosing function is `async`, its return annotation is `Promise<Inner>`.
+	if top.is_async {
+		cur := unwrap_query_type(ctx.chk, target_t)
+		if h := ct.store_header(ta, cur); h != nil && h.kind == .Object && (.Reference in h.object_flags) {
+			if obj := ct.store_object(ta, cur); obj != nil && _is_promise_symbol(ctx.chk, h.symbol) {
+				if targs := ct.object_type_args(ta, obj); len(targs) == 1 {
+					target_t = targs[0]
+				}
+			}
+		}
+	}
+	_check_misused_promise_against_target(ctx, ret.argument, target_t)
+}
+
+// Part (h): `expr satisfies VoidCbs` / `(async () => {}) satisfies () => void`.
+@(private = "package")
+_check_misused_promise_satisfies :: proc(ctx: ^_Lint_Ctx, sat: ^ast.Ts_Satisfies_Expr) {
+	if sat == nil || sat.expression == nil || sat.type_annotation == nil {
+		return
+	}
+	if !_arg_might_return_promise(ctx, sat.expression) && !_expr_might_contain_promise_callback_obj(ctx, sat.expression) {
+		return
+	}
+	target_t := query_type_node(ctx.chk, ctx.file_id, sat.type_annotation)
+	_check_misused_promise_against_target(ctx, sat.expression, target_t)
+}
+
+// Part (i): `class D implements VoidCbs { async onDone() {} }` where interface expects `() => void`.
+@(private = "package")
+_check_misused_promise_class_implements :: proc(ctx: ^_Lint_Ctx, cls: ^ast.Class_Node) {
+	if cls == nil || cls.body == nil || len(cls.implements) == 0 || len(cls.body.body) == 0 {
+		return
+	}
+	// Quick pre-scan: skip resolving `implements` types if class has no candidate methods/props.
+	has_candidate := false
+	for elem in cls.body.body {
+		#partial switch m in elem {
+		case ^ast.Method_Definition:
+			if m != nil && m.kind == .Method && (.Static not_in m.flags) && m.value != nil && m.value.body != nil {
+				if _fn_node_returns_promise(ctx, m.value) {
+					has_candidate = true
+					break
+				}
+			}
+		case ^ast.Property_Definition:
+			if m != nil && (.Static not_in m.flags) && m.type_annotation == nil && m.value != nil {
+				if _arg_might_return_promise(ctx, m.value) || _expr_might_contain_promise_callback_obj(ctx, m.value) {
+					has_candidate = true
+					break
+				}
+			}
+		}
+		if has_candidate {
+			break
+		}
+	}
+	if !has_candidate {
+		return
+	}
+
+	ta := &ctx.chk.store
+	impl_types, it_err := make([dynamic]ct.Type_Id, 0, len(cls.implements), ctx.work_alloc)
+	if it_err != .None {
+		return
+	}
+	defer delete(impl_types)
+
+	for impl in cls.implements {
+		if impl == nil {
+			continue
+		}
+		tref := ast.Ts_Type_Reference{
+			span           = impl.span,
+			id             = impl.id,
+			type_arguments = impl.type_arguments,
+		}
+		#partial switch tn in impl.expression {
+		case ^ast.Ident_Ref:
+			if tn != nil {
+				tref.ident = tn^
+			}
+		case ^ast.Ts_Qualified_Name:
+			tref.qualified = tn
+		}
+		impl_t := query_type_node(ctx.chk, ctx.file_id, &tref)
+		if !is_any_or_unknown_or_error(ta, impl_t) {
+			_, _ = append(&impl_types, impl_t)
+		}
+	}
+	if len(impl_types) == 0 {
+		return
+	}
+
+	for elem in cls.body.body {
+		#partial switch m in elem {
+		case ^ast.Method_Definition:
+			if m == nil || m.kind != .Method || (.Static in m.flags) || m.value == nil || m.value.body == nil {
+				continue
+			}
+			method_name := _prop_key_name_str(m.key, .Computed in m.flags)
+			if len(method_name) == 0 || !_fn_node_returns_promise(ctx, m.value) {
+				continue
+			}
+			for impl_t in impl_types {
+				if prop_t, ok := _lookup_void_callback_prop_type(ctx.chk, impl_t, method_name); ok {
+					if is_void_returning_callback_param(ta, ctx.chk, prop_t) {
+						_emit_rule_diag(
+							ctx,
+							.Ts_No_Misused_Promises,
+							m.span,
+							"void-returning method",
+							"Promise-returning method",
+							"avoid implementing a void-returning interface method with a Promise-returning method; handle rejections inside the method",
+						)
+						break
+					}
+				}
+			}
+
+		case ^ast.Property_Definition:
+			if m == nil || (.Static in m.flags) || m.type_annotation != nil || m.value == nil {
+				continue
+			}
+			prop_name := _prop_key_name_str(m.key, .Computed in m.flags)
+			if len(prop_name) == 0 {
+				continue
+			}
+			if !_arg_might_return_promise(ctx, m.value) && !_expr_might_contain_promise_callback_obj(ctx, m.value) {
+				continue
+			}
+			for impl_t in impl_types {
+				if prop_t, ok := _lookup_void_callback_prop_type(ctx.chk, impl_t, prop_name); ok {
+					_check_misused_promise_against_target(ctx, m.value, prop_t)
+					break
+				}
+			}
+		}
+	}
+}
+
+// Part (j): `{ ...promise }` spread of a Promise/thenable inside an object literal.
+@(private = "package")
+_check_misused_promise_object_spreads :: proc(ctx: ^_Lint_Ctx, obj: ^ast.Object_Expr) {
+	if obj == nil || len(obj.properties) == 0 {
+		return
+	}
+	ta := &ctx.chk.store
+	for pk in obj.properties {
+		sp_el, is_spread := pk.(^ast.Spread_Element)
+		if !is_spread || sp_el == nil || sp_el.argument == nil {
+			continue
+		}
+		arg_t := query_expr_type(ctx.chk, ctx.file_id, sp_el.argument)
+		if is_any_or_unknown_or_error(ta, arg_t) {
+			continue
+		}
+		if contains_thenable(ta, ctx.chk, arg_t) {
+			_emit_rule_diag(
+				ctx,
+				.Ts_No_Misused_Promises,
+				sp_el.span,
+				"non-Promise object",
+				"Promise spread into object literal",
+				"await the Promise before spreading it into an object literal",
+			)
+		}
 	}
 }
 
@@ -650,13 +1183,30 @@ _resolve_jsx_element_props_type :: proc(ctx: ^_Lint_Ctx, elem: ^ast.Jsx_Element)
 	defer delete(sigs)
 
 	collect_callee_signatures(c, apparent, &sigs)
-	if len(sigs) == 0 {
-		return ct.TYPE_NONE
-	}
-	// If overloaded, only use a props type when every signature agrees on param 0 (single sig fast path).
 	if len(sigs) == 1 {
 		if sig := ct.store_signature(ta, sigs[0]); sig != nil && len(sig.params) >= 1 {
 			return sig.params[0].type_id
+		}
+	}
+	if len(sigs) == 0 {
+		// Class component (`class Btn extends Component<Props> {}` / `class Btn { constructor(props: Props) {} }`):
+		// inspect construct signatures (prefer instance `.props` property, falling back to ctor param 0).
+		collect_construct_signatures(c, apparent, &sigs)
+		if len(sigs) == 1 {
+			if sig := ct.store_signature(ta, sigs[0]); sig != nil {
+				if !is_any_or_unknown_or_error(ta, sig.return_type) {
+					if props_atom, ok := _lookup_atom(c, "props"); ok {
+						if prop, found := checker.get_property_of_type(c, sig.return_type, props_atom); found && prop.type_id != ct.TYPE_NONE {
+							if !is_any_or_unknown_or_error(ta, prop.type_id) {
+								return prop.type_id
+							}
+						}
+					}
+				}
+				if len(sig.params) >= 1 {
+					return sig.params[0].type_id
+				}
+			}
 		}
 	}
 	return ct.TYPE_NONE
@@ -850,8 +1400,10 @@ _check_await_thenable :: proc(ctx: ^_Lint_Ctx, wctx: ^ast.Walk_Ctx, aw: ^ast.Awa
 	// or `{...}` as an arrow body, wrap the inner expression in `(` ... `)` atomically.
 	if has_fix && _prefix_deletion_needs_parens(wctx, aw, aw.argument) {
 		if arg_span.start < aw.span.end {
+			need_asi := ctx.sf != nil && _prefix_deletion_needs_asi_semi(wctx, ctx.sf.text, aw, aw.span.start, '(')
+			open_repl := ";(" if need_asi else "("
 			edits := [2]diag.Fix_Edit{
-				{span = sp.from_bounds(aw.span.start, arg_span.start), replacement = "("},
+				{span = sp.from_bounds(aw.span.start, arg_span.start), replacement = open_repl},
 				{span = sp.empty_at(aw.span.end), replacement = ")"},
 			}
 			_emit_rule_diag_multi(
@@ -877,7 +1429,15 @@ _check_await_thenable :: proc(ctx: ^_Lint_Ctx, wctx: ^ast.Walk_Ctx, aw: ^ast.Awa
 		return
 	}
 
-	repl := _deletion_replacement(ctx.sf.text, aw.span.start, arg_span.start) if (has_fix && ctx.sf != nil) else ""
+	repl := ""
+	if has_fix && ctx.sf != nil {
+		if int(arg_span.start) < len(ctx.sf.text) &&
+			_prefix_deletion_needs_asi_semi(wctx, ctx.sf.text, aw, aw.span.start, ctx.sf.text[arg_span.start]) {
+			repl = ";"
+		} else {
+			repl = _deletion_replacement(ctx.sf.text, aw.span.start, arg_span.start)
+		}
+	}
 	fix_edit := diag.Fix_Edit{
 		span        = sp.from_bounds(aw.span.start, arg_span.start),
 		replacement = repl,
@@ -1121,8 +1681,162 @@ _then_param_is_callable :: proc(
 // Rule 7: ts/return-await (X15007)
 // =============================================================================
 
+@(private = "file", require_results)
+_is_using_decl :: proc "contextless" (decl: ^ast.Variable_Declaration) -> bool {
+	return decl != nil && (decl.kind == .Using || decl.kind == .Await_Using)
+}
+
+// Return true iff any enclosing lexical block/switch/for scope within the current function has an
+// active `using` or `await using` declaration preceding `ret` (which desugars to `try/finally`
+// disposal, so stripping `return await` would cause use-after-dispose!).
+@(private = "file", require_results)
+_has_active_using_in_fn :: proc "contextless" (wctx: ^ast.Walk_Ctx, ret: ^ast.Return_Stmt) -> bool {
+	if wctx == nil || ret == nil {
+		return false
+	}
+	ret_pos := ret.span.start
+	for depth in 0 ..< 64 {
+		anc, ok := ast.walk_ctx_ancestor(wctx, depth)
+		if !ok {
+			return false
+		}
+		#partial switch a in anc {
+		case ^ast.Function_Node, ^ast.Arrow_Function_Expr, ^ast.Program:
+			return false
+		case ^ast.Function_Body:
+			if a != nil {
+				for st in a.statements {
+					if vd, is_vd := st.(^ast.Variable_Declaration); is_vd && _is_using_decl(vd) {
+						if vd.span.start < ret_pos {
+							return true
+						}
+					}
+				}
+			}
+		case ^ast.Block_Stmt:
+			if a != nil {
+				for st in a.body {
+					if vd, is_vd := st.(^ast.Variable_Declaration); is_vd && _is_using_decl(vd) {
+						if vd.span.start < ret_pos {
+							return true
+						}
+					}
+				}
+			}
+		case ^ast.Switch_Case:
+			if a != nil {
+				for st in a.consequent {
+					if vd, is_vd := st.(^ast.Variable_Declaration); is_vd && _is_using_decl(vd) {
+						if vd.span.start < ret_pos {
+							return true
+						}
+					}
+				}
+			}
+		case ^ast.For_Of_Stmt:
+			if a != nil {
+				if vd, is_vd := a.left.(^ast.Variable_Declaration); is_vd && _is_using_decl(vd) {
+					return true
+				}
+			}
+		case ^ast.For_Stmt:
+			if a != nil {
+				if vd, is_vd := a.init.(^ast.Variable_Declaration); is_vd && _is_using_decl(vd) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_await_arg_is_known_non_thenable :: proc(ctx: ^_Lint_Ctx, aw: ^ast.Await_Expr) -> bool {
+	if aw == nil || aw.argument == nil {
+		return false
+	}
+	arg_t := query_expr_type(ctx.chk, ctx.file_id, aw.argument)
+	ta := &ctx.chk.store
+	if is_opaque_or_unresolved(ta, arg_t) || arg_t == ct.TYPE_NEVER || arg_t == ct.TYPE_SILENT_NEVER {
+		return false
+	}
+	return !contains_thenable(ta, ctx.chk, arg_t) && !_is_awaitable_thenable(ctx, ta, arg_t)
+}
+
+// Check expression-bodied async arrows (`async () => await p()`).
 @(private = "package")
-_check_return_await :: proc(ctx: ^_Lint_Ctx, ret: ^ast.Return_Stmt) {
+_check_return_await_arrow_expr :: proc(ctx: ^_Lint_Ctx, body_e: ast.Expr) {
+	if body_e == nil {
+		return
+	}
+	inner := ast.expr_without_parens(body_e)
+	aw, is_await := inner.(^ast.Await_Expr)
+	if !is_await || aw == nil || aw.argument == nil {
+		return
+	}
+	// Skip concrete non-thenables (owned by E[X15003] `ts/await-thenable`).
+	if _await_arg_is_known_non_thenable(ctx, aw) {
+		return
+	}
+
+	arg_span := ast.expr_span(aw.argument)
+	has_fix := sp.is_valid(aw.span) && sp.is_valid(arg_span) && aw.span.start < arg_span.start
+	if has_fix && ctx.sf != nil && _has_comment_in_range(ctx.sf.text, aw.span.start, arg_span.start) {
+		has_fix = false
+	}
+
+	// If `body_e` is directly `aw` (not already parenthesized) and `aw.argument` starts with `{...}`,
+	// removing `await ` would turn the expression body into a block body — wrap in `(` ... `)`.
+	_, body_is_direct_await := body_e.(^ast.Await_Expr)
+	if has_fix && body_is_direct_await && _expr_starts_with_object_literal(aw.argument) {
+		if arg_span.start < aw.span.end {
+			edits := [2]diag.Fix_Edit{
+				{span = sp.from_bounds(aw.span.start, arg_span.start), replacement = "("},
+				{span = sp.empty_at(aw.span.end), replacement = ")"},
+			}
+			_emit_rule_diag_multi(
+				ctx,
+				.Ts_Return_Await,
+				aw.span,
+				"return <expr> without redundant await",
+				"redundant 'return await' outside try block",
+				"remove redundant 'await' in async arrow expression body",
+				edits[:],
+				.Safe,
+			)
+		} else {
+			_emit_rule_diag(
+				ctx,
+				.Ts_Return_Await,
+				aw.span,
+				"return <expr> without redundant await",
+				"redundant 'return await' outside try block",
+				"remove redundant 'await' in async arrow expression body",
+			)
+		}
+		return
+	}
+
+	repl := _deletion_replacement(ctx.sf.text, aw.span.start, arg_span.start) if (has_fix && ctx.sf != nil) else ""
+	fix_edit := diag.Fix_Edit{
+		span        = sp.from_bounds(aw.span.start, arg_span.start),
+		replacement = repl,
+	}
+	_emit_rule_diag(
+		ctx,
+		.Ts_Return_Await,
+		aw.span,
+		"return <expr> without redundant await",
+		"redundant 'return await' outside try block",
+		"remove redundant 'await' in async arrow expression body",
+		has_fix = has_fix,
+		fix_edit = fix_edit,
+		fix_safety = .Safe,
+	)
+}
+
+@(private = "package")
+_check_return_await :: proc(ctx: ^_Lint_Ctx, wctx: ^ast.Walk_Ctx, ret: ^ast.Return_Stmt) {
 	if ret == nil || ret.argument == nil {
 		return
 	}
@@ -1130,15 +1844,19 @@ _check_return_await :: proc(ctx: ^_Lint_Ctx, ret: ^ast.Return_Stmt) {
 		return
 	}
 
-	in_try := _try_depth(ctx) > 0
+	in_try := _try_depth(ctx) > 0 || _has_active_using_in_fn(wctx, ret)
 	inner := ast.expr_without_parens(ret.argument)
 	if inner == nil {
 		return
 	}
 
 	if aw, is_await := inner.(^ast.Await_Expr); is_await && aw != nil {
-		// Inside try/catch/finally: `return await expr` is REQUIRED & VALID!
+		// Inside try/catch/finally or active `using` / `await using` scope: `return await expr` is REQUIRED & VALID!
 		if in_try {
+			return
+		}
+		// Skip concrete non-thenables (already owned by E[X15003] `ts/await-thenable`).
+		if _await_arg_is_known_non_thenable(ctx, aw) {
 			return
 		}
 		// Outside try: `return await expr` adds an unnecessary microtask tick.

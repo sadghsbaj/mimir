@@ -651,6 +651,30 @@ mock_hit_count :: proc(s: ^Session, url_pattern: string) -> int {
 	return total
 }
 
+// Check whether any delayed mock requests are still queued awaiting release.
+@(require_results)
+mock_has_pending_delayed :: proc(s: ^Session) -> bool {
+	if s == nil || s.mock_state == nil {
+		return false
+	}
+	sync.mutex_lock(&s.mock_state.mu)
+	defer sync.mutex_unlock(&s.mock_state.mu)
+	return len(s.mock_state.delayed_queue) > 0
+}
+
+// Bounded wait for pending `Mock_State.delayed_queue` entries to flush (returns true if any entry was waited on).
+mock_wait_delayed_flush :: proc(s: ^Session, max_wait_ms: int) -> bool {
+	if !mock_has_pending_delayed(s) {
+		return false
+	}
+	eff_ms := max_wait_ms if max_wait_ms > 0 else 1500
+	deadline := time.Tick{_nsec = time.tick_now()._nsec + i64(eff_ms) * i64(time.Millisecond)}
+	for mock_has_pending_delayed(s) && time.tick_now()._nsec < deadline._nsec {
+		time.sleep(15 * time.Millisecond)
+	}
+	return true
+}
+
 @(private)
 mock_state_destroy :: proc(s: ^Session) {
 	if s == nil || s.mock_state == nil {

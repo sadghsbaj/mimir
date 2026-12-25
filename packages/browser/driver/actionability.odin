@@ -63,7 +63,7 @@ is_transient_nav_race :: proc(msg: string) -> bool {
 }
 
 // Resolve an element's `backendNodeId` via `DOM.describeNode({objectId})`.
-@(private = "file")
+@(private)
 describe_object_backend_id :: proc(s: ^Session, target_session_id: string, object_id: string, allocator: mem.Allocator) -> i64 {
 	w: cdp.JSON_Writer
 	if cdp.jw_init(&w, 128, allocator) != .None {

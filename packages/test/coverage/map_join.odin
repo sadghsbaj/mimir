@@ -48,8 +48,8 @@ join_uncovered_exports :: proc(
 	defer _ = sqlite.finalize(&file_stmt)
 
 	// P0-6: `ns IN ('value', 'any')` includes `export class` (ns='any') while keeping
-	// `export type`/`export interface` (ns='type') excluded. Also includes `method` rows
-	// whose parent class symbol is exported/default!
+	// `export type`/`export interface` (ns='type') excluded. Also includes `method`, `get`,
+	// `set`, and `ctor` rows whose parent class symbol is exported/default!
 	sym_stmt, _, s_rc := sqlite.prepare(
 		&db,
 		"SELECT s.qualname, s.name, s.kind, s.start_line, s.end_line " +
@@ -58,8 +58,8 @@ join_uncovered_exports :: proc(
 		"WHERE s.file_id = ?1 " +
 		"AND s.ns IN ('value', 'any') " +
 		"AND (" +
-		"  (s.visibility IN ('exported', 'default') AND s.kind IN ('fn', 'method', 'class', 'component')) " +
-		"  OR (s.kind = 'method' AND p.visibility IN ('exported', 'default'))" +
+		"  (s.visibility IN ('exported', 'default') AND s.kind IN ('fn', 'method', 'get', 'set', 'ctor', 'class', 'component')) " +
+		"  OR (s.kind IN ('method', 'get', 'set', 'ctor') AND p.visibility IN ('exported', 'default'))" +
 		") " +
 		"ORDER BY s.start_line ASC, s.id ASC;",
 	)
@@ -130,7 +130,7 @@ join_uncovered_exports :: proc(
 			s_line := u32(s_line_i)
 			e_line := u32(e_line_i) if e_line_i >= s_line_i else s_line
 
-			if !_symbol_is_zero_hit(&fc, kind, short_name, s_line, e_line) {
+			if !_symbol_is_zero_hit(&fc, kind, short_name, qualname, s_line, e_line) {
 				continue
 			}
 
@@ -164,29 +164,56 @@ join_uncovered_exports :: proc(
 // =============================================================================
 
 @(private = "file", require_results)
-_uncovered_fn_matches_name :: proc "contextless" (uf_name: string, short_name: string) -> bool {
-	if len(short_name) == 0 || len(uf_name) == 0 {
+_uncovered_fn_matches_name :: proc "contextless" (
+	uf_name: string,
+	kind: string,
+	short_name: string,
+	qualname: string,
+) -> bool {
+	if len(uf_name) == 0 {
+		return false
+	}
+	if kind == "ctor" {
+		if uf_name == "constructor" || uf_name == "ctor" || (len(short_name) > 0 && uf_name == short_name) {
+			return true
+		}
+		// V8 often reports class constructors under the enclosing class name (prefix before '.').
+		for i := len(qualname) - 1; i >= 0; i -= 1 {
+			if qualname[i] == '.' {
+				if i > 0 && uf_name == qualname[:i] {
+					return true
+				}
+				break
+			}
+		}
+		return false
+	}
+	if len(short_name) == 0 {
 		return false
 	}
 	if uf_name == short_name {
 		return true
 	}
-	if len(uf_name) == len(short_name) + 4 &&
-	   (uf_name[:4] == "get " || uf_name[:4] == "set ") &&
-	   uf_name[4:] == short_name {
-		return true
+	if len(uf_name) == len(short_name) + 4 && uf_name[4:] == short_name {
+		if kind == "get" {
+			return uf_name[:4] == "get "
+		}
+		if kind == "set" {
+			return uf_name[:4] == "set "
+		}
+		return uf_name[:4] == "get " || uf_name[:4] == "set "
 	}
 	return false
 }
 
 // P1-10 + Path A (`@vitest/coverage-v8`) + P2-1 exact 0-hit export check:
-// - For non-class callable symbols (`fn`, `method`, `component`), check authoritative 0-hit
-//   function telemetry (`fc.uncovered_funcs`, from Istanbul `fnMap`/`f` or V8 functions) BEFORE
-//   `fc.covered_lines`: `@vitest/coverage-v8` (`v8-to-istanbul`) emits `s=1` on declaration
-//   header lines (covered by V8's enclosing module/class range) even when `f=0` and all body
-//   statements have 0 hits! Guard against nested callbacks by requiring exact symbol name match
-//   (with no covered body lines before `uf.line` if `uf.line > start_line`) or default/anonymous
-//   exact `start_line` match.
+// - For non-class callable symbols (`fn`, `method`, `get`, `set`, `ctor`, `component`), check
+//   authoritative 0-hit function telemetry (`fc.uncovered_funcs`, from Istanbul `fnMap`/`f` or
+//   V8 functions) BEFORE `fc.covered_lines`: `@vitest/coverage-v8` (`v8-to-istanbul`) emits
+//   `s=1` on declaration header lines (covered by V8's enclosing module/class range) even when
+//   `f=0` and all body statements have 0 hits! Guard against nested callbacks by requiring exact
+//   symbol name match (with no covered body lines before `uf.line` if `uf.line > start_line`) or
+//   default/anonymous exact `start_line` match.
 // - Otherwise, if ANY executable line inside `[start_line, end_line]` was covered (`fc.covered_lines`),
 //   return false (never falsely flags partially covered functions or classes with covered methods).
 // - Otherwise, return true ONLY if an `uncovered_funcs` entry matches OR at least one uncovered
@@ -197,6 +224,7 @@ _symbol_is_zero_hit :: proc "contextless" (
 	fc: ^File_Coverage,
 	kind: string,
 	short_name: string,
+	qualname: string,
 	start_line: u32,
 	end_line: u32,
 ) -> bool {
@@ -205,7 +233,7 @@ _symbol_is_zero_hit :: proc "contextless" (
 			if uf.line < start_line || uf.line > end_line {
 				continue
 			}
-			if _uncovered_fn_matches_name(uf.name, short_name) {
+			if _uncovered_fn_matches_name(uf.name, kind, short_name, qualname) {
 				if uf.line == start_line || !any_line_in_ranges(start_line + 1, uf.line - 1, fc.covered_lines) {
 					return true
 				}
@@ -224,7 +252,7 @@ _symbol_is_zero_hit :: proc "contextless" (
 	// 1. Exact match against a 0-hit function entry (exact name within span OR exact start line).
 	for uf in fc.uncovered_funcs {
 		if uf.line >= start_line && uf.line <= end_line {
-			if uf.line == start_line || _uncovered_fn_matches_name(uf.name, short_name) {
+			if uf.line == start_line || _uncovered_fn_matches_name(uf.name, kind, short_name, qualname) {
 				return true
 			}
 		}

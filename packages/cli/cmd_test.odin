@@ -380,6 +380,15 @@ _cmd_test_unit :: proc(
 		return .Usage_Or_Config
 	}
 
+	runner_kind := _map_config_runner_kind(eff_runner)
+	is_non_vitest := runner_kind == .Node || (runner_kind == .Custom && !_cmd_looks_like_vitest(cfg.test.runner_cmd))
+	if flag_bail && is_non_vitest {
+		_write_err_line(
+			io_ctx.stderr,
+			"warning: '--bail' is not supported with '--runner node' or non-Vitest custom runners; continuing without bail",
+		)
+	}
+
 	eff_timeout_ms := i64(cli_timeout_ms) if has_timeout else i64(cfg.test.timeout_ms)
 	if eff_timeout_ms <= 0 {
 		eff_timeout_ms = test_core.DEFAULT_TEST_TIMEOUT_MS
@@ -512,9 +521,6 @@ _cmd_test_unit :: proc(
 	defer if cd_owned {
 		delete(cache_dir, allocator)
 	}
-
-	runner_kind := _map_config_runner_kind(eff_runner)
-	is_non_vitest := runner_kind == .Node || (runner_kind == .Custom && !_cmd_looks_like_vitest(cfg.test.runner_cmd))
 
 	// Coverage setup (dual-path: Path A Vitest v8/istanbul vs Path B zero-dep mimir-v8).
 	cov_provider := test_core.Coverage_Provider_Kind.None
@@ -1382,9 +1388,10 @@ _read_bounded_clean_file :: proc(path: string, max_bytes: int, allocator: mem.Al
 
 @(private = "file")
 _Tap_Subtest_Frame :: struct {
-	indent:       int,
-	name:         string,
-	has_children: bool,
+	indent:        int,
+	name:          string,
+	has_children:  bool,
+	is_empty_plan: bool,
 }
 
 @(private = "file")
@@ -1479,6 +1486,8 @@ _parse_node_tap_report :: proc(
 	parsed_suites_total := 0
 	parsed_suites_passed := 0
 	parsed_suites_failed := 0
+	pending_empty_plan := false
+	empty_plan_passed := 0
 
 	i := 0
 	for i < len(lines) {
@@ -1492,6 +1501,15 @@ _parse_node_tap_report :: proc(
 
 		if strings.has_prefix(trimmed, "TAP version ") {
 			saw_tap = true
+			continue
+		}
+
+		// Node.js emits top-level `1..0` right before a synthetic file test point when a test file
+		// had 0 matching tests (e.g. under `--test-name-pattern`). Track it so empty-match files
+		// are not falsely counted as passed tests.
+		if indent == 0 && trimmed == "1..0" {
+			saw_tap = true
+			pending_empty_plan = true
 			continue
 		}
 
@@ -1561,10 +1579,15 @@ _parse_node_tap_report :: proc(
 			if len(stack) > 0 {
 				stack[len(stack) - 1].has_children = true
 			}
+			frame_empty_plan := indent == 0 && pending_empty_plan
+			if indent == 0 {
+				pending_empty_plan = false
+			}
 			_, _ = append(&stack, _Tap_Subtest_Frame{
-				indent       = indent,
-				name         = sub_name,
-				has_children = false,
+				indent        = indent,
+				name          = sub_name,
+				has_children  = false,
+				is_empty_plan = frame_empty_plan,
 			})
 			continue
 		}
@@ -1589,11 +1612,18 @@ _parse_node_tap_report :: proc(
 		// Pop matching/deeper subtest frames to determine whether this node had nested subtests
 		// and recover its enclosing suite path.
 		had_children := false
+		is_empty_plan_file := indent == 0 && pending_empty_plan
+		if indent == 0 {
+			pending_empty_plan = false
+		}
 		for len(stack) > 0 && stack[len(stack) - 1].indent >= indent {
 			popped := pop(&stack)
 			if popped.indent == indent {
 				if popped.has_children {
 					had_children = true
+				}
+				if popped.is_empty_plan {
+					is_empty_plan_file = true
 				}
 				if len(desc) == 0 && len(popped.name) > 0 {
 					desc = popped.name
@@ -1620,6 +1650,13 @@ _parse_node_tap_report :: proc(
 				}
 				clear(&pending_diag)
 			}
+			continue
+		}
+
+		// Ignore Node's synthetic passing file entry emitted after `1..0` (0 matched tests).
+		if is_empty_plan_file && is_ok && !is_skip && !is_todo && !had_children {
+			empty_plan_passed += 1
+			clear(&pending_diag)
 			continue
 		}
 
@@ -1651,11 +1688,11 @@ _parse_node_tap_report :: proc(
 
 	res.report_valid = true
 	if has_summary {
-		res.passed = sum_pass
+		res.passed = max(0, sum_pass - empty_plan_passed)
 		res.failed = sum_fail + sum_cancelled
 		res.skipped = sum_skipped
 		res.todo = sum_todo
-		res.total = sum_tests
+		res.total = max(0, sum_tests - empty_plan_passed)
 		if res.total == 0 && (res.passed + res.failed + res.skipped + res.todo) > 0 {
 			res.total = res.passed + res.failed + res.skipped + res.todo
 		}

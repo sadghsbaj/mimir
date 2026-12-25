@@ -9,6 +9,7 @@ import "core:math"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
@@ -821,6 +822,10 @@ load_persisted_corpus :: proc(
 		return out
 	}
 	defer os.file_info_slice_delete(infos, allocator)
+
+	slice.sort_by(infos, proc(a, b: os.File_Info) -> bool {
+		return a.name < b.name
+	})
 
 	loaded_bytes := i64(0)
 	for fi in infos {

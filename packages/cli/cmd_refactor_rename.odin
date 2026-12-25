@@ -48,15 +48,17 @@ _cmd_refactor_rename :: proc(
 	io_ctx: Run_IO,
 	allocator: mem.Allocator,
 ) -> Exit_Code {
+	want_json := _refactor_args_want_json(args)
+
 	// B2: Reject NUL bytes in any CLI argument upfront!
 	for arg in args {
 		if _str_has_nul(arg) {
-			_write_err_line(io_ctx.stderr, "error: argument contains invalid NUL byte")
+			_emit_refactor_error(io_ctx.stderr, want_json, "invalid_options", "argument contains invalid NUL byte")
 			return .Usage_Or_Config
 		}
 	}
 
-	parsed, help_req, parse_code := _parse_rename_cli_args(args, io_ctx)
+	parsed, help_req, parse_code := _parse_rename_cli_args(args, want_json, io_ctx, allocator)
 	if parse_code != .Ok {
 		return parse_code
 	}
@@ -70,7 +72,7 @@ _cmd_refactor_rename :: proc(
 	// 1. Discover & load `mimir.toml` (or explicit `--config`).
 	resolved_cfg, cfg_owned, cfg_res_ok := _resolve_path_from_dir(io_ctx.cwd, parsed.explicit_cfg, allocator)
 	if !cfg_res_ok {
-		_write_err_line(io_ctx.stderr, "error: failed to resolve config path")
+		_emit_refactor_error(io_ctx.stderr, parsed.json_mode, "io_error", "failed to resolve config path")
 		return .IO_Error
 	}
 	defer if cfg_owned {
@@ -83,11 +85,11 @@ _cmd_refactor_rename :: proc(
 
 	switch cfg_status {
 	case .Not_Found:
-		_write_err_line(io_ctx.stderr, "error: mimir.toml not found; run 'mimir init' or pass '--config <path>'")
+		_emit_refactor_error(io_ctx.stderr, parsed.json_mode, "config_not_found", "mimir.toml not found; run 'mimir init' or pass '--config <path>'")
 		return .Usage_Or_Config
 	case .IO_Error:
-		_write_err_line(io_ctx.stderr, "error: failed to read configuration file")
-		if len(cfg.diags.items) > 0 {
+		_emit_refactor_error(io_ctx.stderr, parsed.json_mode, "io_error", "failed to read configuration file")
+		if !parsed.json_mode && len(cfg.diags.items) > 0 {
 			_ = diag.format_bag_compact(io_ctx.stderr, &cfg.diags, &cfg.sf)
 		}
 		return .IO_Error
@@ -108,18 +110,24 @@ _cmd_refactor_rename :: proc(
 		allocator,
 	)
 	if !norm_ok {
-		_write_err_line(io_ctx.stderr, "error: failed to resolve target '", parsed.target, "'")
+		msg := fmt.aprintf("failed to resolve target '%s'", parsed.target, allocator = allocator)
+		_emit_refactor_error(io_ctx.stderr, parsed.json_mode, "io_error", msg)
+		delete(msg, allocator)
 		return .IO_Error
 	}
 	defer if norm_owned {
 		delete(norm_target, allocator)
 	}
 	if norm_status == .Escaped {
-		_write_err_line(io_ctx.stderr, "error: target path '", parsed.target, "' escapes project root")
+		msg := fmt.aprintf("target path '%s' escapes project root", parsed.target, allocator = allocator)
+		_emit_refactor_error(io_ctx.stderr, parsed.json_mode, "path_escape", msg)
+		delete(msg, allocator)
 		return .Usage_Or_Config
 	}
 	if norm_status == .Invalid_Root_File {
-		_write_err_line(io_ctx.stderr, "error: invalid target '", parsed.target, "': file part must refer to a file, not the project root")
+		msg := fmt.aprintf("invalid target '%s': file part must refer to a file, not the project root", parsed.target, allocator = allocator)
+		_emit_refactor_error(io_ctx.stderr, parsed.json_mode, "invalid_options", msg)
+		delete(msg, allocator)
 		return .Usage_Or_Config
 	}
 
@@ -136,7 +144,7 @@ _cmd_refactor_rename :: proc(
 	defer refactor.rename_result_destroy(&res)
 
 	if r_err != .None {
-		return _report_rename_error(r_err, &res, parsed.target, parsed.new_name, parsed.json_mode, io_ctx)
+		return _report_rename_error(r_err, &res, parsed.target, parsed.new_name, parsed.json_mode, io_ctx, allocator)
 	}
 
 	// 4. Emit compact or strict RFC 8259 JSONL output.
@@ -160,12 +168,15 @@ _cmd_refactor_rename :: proc(
 @(private = "file", require_results)
 _parse_rename_cli_args :: proc(
 	args: []string,
+	want_json: bool,
 	io_ctx: Run_IO,
+	allocator: mem.Allocator,
 ) -> (
 	out: _Rename_CLI_Args,
 	help_requested: bool,
 	code: Exit_Code,
 ) {
+	out.json_mode = want_json
 	end_of_flags := false
 	pos_count := 0
 
@@ -178,7 +189,9 @@ _parse_rename_cli_args :: proc(
 			}
 			if arg == "-h" || arg == "--help" {
 				if i + 1 < len(args) {
-					_write_err_line(io_ctx.stderr, "error: unexpected argument '", args[i + 1], "' after '", arg, "'")
+					msg := fmt.aprintf("unexpected argument '%s' after '%s'", args[i + 1], arg, allocator = allocator)
+					_emit_refactor_error(io_ctx.stderr, out.json_mode, "usage_error", msg)
+					delete(msg, allocator)
 					return {}, false, .Usage_Or_Config
 				}
 				return out, true, .Ok
@@ -197,7 +210,7 @@ _parse_rename_cli_args :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--config"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--config' requires a non-empty file path")
+					_emit_refactor_error(io_ctx.stderr, out.json_mode, "usage_error", "'--config' requires a non-empty file path")
 					return {}, false, .Usage_Or_Config
 				}
 				out.explicit_cfg = val
@@ -205,12 +218,14 @@ _parse_rename_cli_args :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--threads"); matched {
 				if !ok {
-					_write_err_line(io_ctx.stderr, "error: '--threads' requires an integer in 0..256")
+					_emit_refactor_error(io_ctx.stderr, out.json_mode, "usage_error", "'--threads' requires an integer in 0..256")
 					return {}, false, .Usage_Or_Config
 				}
 				parsed_n, p_ok := strconv.parse_int(val, 10)
 				if !p_ok || parsed_n < 0 || parsed_n > config.MAX_THREADS {
-					_write_err_line(io_ctx.stderr, "error: invalid '--threads' value '", val, "' (expected integer 0..256)")
+					msg := fmt.aprintf("invalid '--threads' value '%s' (expected integer 0..256)", val, allocator = allocator)
+					_emit_refactor_error(io_ctx.stderr, out.json_mode, "usage_error", msg)
+					delete(msg, allocator)
 					return {}, false, .Usage_Or_Config
 				}
 				out.threads_override = parsed_n
@@ -218,22 +233,25 @@ _parse_rename_cli_args :: proc(
 				continue
 			}
 
-			// B3: Strictly reject unknown flags (including typos like `--dryrun` / `--bogus`)!
+			// B3 + BUG-4A-9: Strictly reject unknown flags (including typos like `--dryrun` / `--bogus`)!
 			// Never accept leading `-` at `pos_count == 0` before `--`.
-			// At `pos_count == 1`, ONLY allow CSS `--custom-prop` newName without `--` when the target
-			// explicitly references a CSS custom property (`#--`) AND the argument does not look like a flag typo.
+			// At `pos_count == 1`, allow CSS `--custom-prop` `<newName>` for ANY target form
+			// (`file#--var`, `file:line[:col]`, or bare symbol) as long as it is NOT a known/typo CLI flag.
 			if len(arg) > 0 && arg[0] == '-' {
 				is_css_var_new_name := pos_count == 1 &&
-					strings.contains(out.target, "#--") &&
 					len(arg) >= 3 && arg[0] == '-' && arg[1] == '-' &&
 					!strings.has_prefix(arg, "--dry") &&
 					!strings.has_prefix(arg, "--no-") &&
 					!strings.has_prefix(arg, "--json") &&
 					!strings.has_prefix(arg, "--config") &&
 					!strings.has_prefix(arg, "--thread") &&
-					!strings.has_prefix(arg, "--help")
+					!strings.has_prefix(arg, "--help") &&
+					!strings.has_prefix(arg, "--include-heuristic") &&
+					!strings.has_prefix(arg, "--force")
 				if !is_css_var_new_name {
-					_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "'; run 'mimir refactor rename --help'")
+					msg := fmt.aprintf("unknown flag '%s'; run 'mimir refactor rename --help'", arg, allocator = allocator)
+					_emit_refactor_error(io_ctx.stderr, out.json_mode, "usage_error", msg)
+					delete(msg, allocator)
 					return {}, false, .Usage_Or_Config
 				}
 			}
@@ -246,13 +264,15 @@ _parse_rename_cli_args :: proc(
 			out.new_name = arg
 			pos_count = 2
 		} else {
-			_write_err_line(io_ctx.stderr, "error: unexpected positional argument '", arg, "'; usage: mimir refactor rename <target> <newName> [flags]")
+			msg := fmt.aprintf("unexpected positional argument '%s'; usage: mimir refactor rename <target> <newName> [flags]", arg, allocator = allocator)
+			_emit_refactor_error(io_ctx.stderr, out.json_mode, "usage_error", msg)
+			delete(msg, allocator)
 			return {}, false, .Usage_Or_Config
 		}
 	}
 
 	if pos_count < 2 {
-		_write_err_line(io_ctx.stderr, "error: 'mimir refactor rename' requires <target> and <newName>; run 'mimir refactor rename --help'")
+		_emit_refactor_error(io_ctx.stderr, out.json_mode, "usage_error", "'mimir refactor rename' requires <target> and <newName>; run 'mimir refactor rename --help'")
 		return {}, false, .Usage_Or_Config
 	}
 
@@ -396,19 +416,24 @@ _report_rename_error :: proc(
 	new_name: string,
 	json_mode: bool,
 	io_ctx: Run_IO,
+	allocator: mem.Allocator,
 ) -> Exit_Code {
 	#partial switch err {
 	case .Invalid_Options:
-		_write_err_line(io_ctx.stderr, "error: invalid rename options")
+		_emit_refactor_error(io_ctx.stderr, json_mode, "invalid_options", "invalid rename options")
 		return .Usage_Or_Config
 
 	case .Invalid_New_Name:
 		detail := res.error_detail if len(res.error_detail) > 0 else "invalid identifier"
-		_write_err_line(io_ctx.stderr, "error: invalid new name '", new_name, "': ", detail)
+		msg := fmt.aprintf("invalid new name '%s': %s", new_name, detail, allocator = allocator)
+		_emit_refactor_error(io_ctx.stderr, json_mode, "invalid_new_name", msg)
+		delete(msg, allocator)
 		return .Usage_Or_Config
 
 	case .Not_Found:
-		_write_err_line(io_ctx.stderr, "error: target '", raw_target, "' not found in workspace map")
+		msg := fmt.aprintf("target '%s' not found in workspace map", raw_target, allocator = allocator)
+		_emit_refactor_error(io_ctx.stderr, json_mode, "not_found", msg)
+		delete(msg, allocator)
 		return .Diag_Error
 
 	case .Ambiguous_Target:
@@ -431,7 +456,7 @@ _report_rename_error :: proc(
 
 	case .Unsupported_Kind:
 		detail := res.error_detail if len(res.error_detail) > 0 else "unsupported symbol kind"
-		_write_err_line(io_ctx.stderr, "error: ", detail)
+		_emit_refactor_error(io_ctx.stderr, json_mode, "unsupported_kind", detail)
 		return .Diag_Error
 
 	case .Scope_Collision:
@@ -449,14 +474,30 @@ _report_rename_error :: proc(
 		}
 		return .Diag_Error
 
-	case .Verification_Failed, .Edit_Conflict, .Index_Error:
-		detail := res.error_detail if len(res.error_detail) > 0 else "rename failed"
-		_write_err_line(io_ctx.stderr, "error: ", detail)
+	case .Verification_Failed:
+		detail := res.error_detail if len(res.error_detail) > 0 else "rename verification failed"
+		_emit_refactor_error(io_ctx.stderr, json_mode, "verification_failed", detail)
+		return .Diag_Error
+
+	case .Edit_Conflict:
+		detail := res.error_detail if len(res.error_detail) > 0 else "edit conflict during rename"
+		_emit_refactor_error(io_ctx.stderr, json_mode, "edit_conflict", detail)
+		return .Diag_Error
+
+	case .Index_Error:
+		detail := res.error_detail if len(res.error_detail) > 0 else "index error during rename"
+		_emit_refactor_error(io_ctx.stderr, json_mode, "index_error", detail)
 		return .Diag_Error
 
 	case .IO_Error, .Write_Error, .OOM:
 		detail := res.error_detail if len(res.error_detail) > 0 else "I/O error during rename"
-		_write_err_line(io_ctx.stderr, "error: ", detail)
+		code := "io_error"
+		if err == .Write_Error {
+			code = "write_error"
+		} else if err == .OOM {
+			code = "oom"
+		}
+		_emit_refactor_error(io_ctx.stderr, json_mode, code, detail)
 		return .IO_Error
 	}
 	return .Diag_Error

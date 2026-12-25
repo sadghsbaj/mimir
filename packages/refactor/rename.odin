@@ -196,6 +196,22 @@ run_rename :: proc(
 	_ = sqlite.close(&db)
 	db_open = false
 
+	// 9b. For class members, pre-detect `static` vs instance from the definition file so
+	//     cross-file importers (static calls, subclasses, typed instances) know exact static-ness.
+	is_class_member_target := (canonical.kind == "method" || canonical.kind == "get" || canonical.kind == "set" || canonical.kind == "prop") &&
+		canonical.parent_kind == "class"
+	if is_class_member_target {
+		for &task in tasks {
+			if task.is_def_file {
+				if def_bytes, r_err := os.read_entire_file(task.abs_path, alloc); r_err == nil {
+					canonical.is_static = _rename_detect_class_member_static(&scratch, &task, &canonical, string(def_bytes))
+					delete(def_bytes, alloc)
+				}
+				break
+			}
+		}
+	}
+
 	// 10. Plan AST-exact edits + scope collision checks + in-memory edit application + pre-write parse verification.
 	fmt_sess := _refactor_fmt_session_init(opts.cfg, alloc)
 	defer _refactor_fmt_session_destroy(&fmt_sess)
@@ -309,9 +325,9 @@ run_rename :: proc(
 	res.files = planned_files[:]
 	res.verified = !opts.no_verify
 
-	// For cross-file CSS `--custom-prop` renames across explicit `@import` edges, remove exact-rewritten
-	// occurrences from `skipped_heuristic` while keeping truly unrelated non-importing stylesheets!
-	if canonical.kind == "cssvar" && len(res.skipped_heuristic) > 0 && len(res.files) > 0 {
+	// Remove already-rewritten occurrences from `skipped_heuristic` across ALL symbol kinds
+	// (matching exact file + line + column so separate unedited heuristic refs on the same line stay intact!).
+	if len(res.skipped_heuristic) > 0 && len(res.files) > 0 {
 		res.skipped_heuristic = _rename_filter_rewritten_heuristics(&res.arena_mem, res.skipped_heuristic, res.files)
 	}
 
@@ -520,6 +536,7 @@ _rename_load_canonical_sym :: proc(
 			`SELECT s.id, COALESCE(s.canonical_symbol_id, 0), s.file_id, f.rel_path,
 			        s.name, s.qualname, s.kind, COALESCE(s.export_name, ''),
 			        COALESCE(s.parent_id, 0), COALESCE(p.name, ''), COALESCE(p.kind, ''),
+			        COALESCE(p.export_name, ''), COALESCE(p.is_default, 0),
 			        s.start_line, s.start_col, s.end_line, s.end_col,
 			        s.byte_start, s.byte_end, s.is_default
 			FROM symbols s
@@ -545,23 +562,25 @@ _rename_load_canonical_sym :: proc(
 		}
 
 		canonical = _Rename_Canonical_Sym{
-			id          = sqlite.column_int64(&stmt, 0),
-			file_id     = sqlite.column_int64(&stmt, 2),
-			rel_path    = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 3)),
-			name        = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 4)),
-			qualname    = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 5)),
-			kind        = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 6)),
-			export_name = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 7)),
-			parent_id   = sqlite.column_int64(&stmt, 8),
-			parent_name = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 9)),
-			parent_kind = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 10)),
-			start_line  = sqlite.column_int64(&stmt, 11),
-			start_col   = sqlite.column_int64(&stmt, 12),
-			end_line    = sqlite.column_int64(&stmt, 13),
-			end_col     = sqlite.column_int64(&stmt, 14),
-			byte_start  = u32(max(sqlite.column_int64(&stmt, 15), 0)),
-			byte_end    = u32(max(sqlite.column_int64(&stmt, 16), 0)),
-			is_default  = sqlite.column_int64(&stmt, 17) != 0,
+			id                 = sqlite.column_int64(&stmt, 0),
+			file_id            = sqlite.column_int64(&stmt, 2),
+			rel_path           = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 3)),
+			name               = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 4)),
+			qualname           = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 5)),
+			kind               = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 6)),
+			export_name        = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 7)),
+			parent_id          = sqlite.column_int64(&stmt, 8),
+			parent_name        = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 9)),
+			parent_kind        = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 10)),
+			parent_export_name = _rename_arena_clone(out_arena, sqlite.column_text(&stmt, 11)),
+			parent_is_default  = sqlite.column_int64(&stmt, 12) != 0,
+			start_line         = sqlite.column_int64(&stmt, 13),
+			start_col          = sqlite.column_int64(&stmt, 14),
+			end_line           = sqlite.column_int64(&stmt, 15),
+			end_col            = sqlite.column_int64(&stmt, 16),
+			byte_start         = u32(max(sqlite.column_int64(&stmt, 17), 0)),
+			byte_end           = u32(max(sqlite.column_int64(&stmt, 18), 0)),
+			is_default         = sqlite.column_int64(&stmt, 19) != 0,
 		}
 		_ = sqlite.finalize(&stmt)
 		return canonical, nil, .None
@@ -685,7 +704,8 @@ _rename_collect_affected_files :: proc(
 		return task_list[:], true
 	}
 
-	// 2. CSS custom property cross-file propagation across explicit transitive `@import` edges (`css_import`)!
+	// 2. CSS custom property cross-file propagation across explicit transitive `@import` (`css_import`)
+	//    AND JS/TS/Svelte/Astro ES `import "../styles/tokens.css"` (`import`) edges!
 	if canonical.kind == "cssvar" {
 		css_queue := make([dynamic]i64, 0, 16, salloc)
 		css_visited := make(map[i64]struct{}, 32, salloc)
@@ -694,7 +714,7 @@ _rename_collect_affected_files :: proc(
 
 		cstmt, _, crc := sqlite.prepare(
 			db,
-			`SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id = ? AND kind = 'css_import';`,
+			`SELECT DISTINCT src_file_id FROM edges WHERE dst_file_id = ? AND kind IN ('css_import', 'import', 'side_effect');`,
 		)
 		if crc != .OK {
 			return nil, false
@@ -758,10 +778,11 @@ _rename_collect_affected_files :: proc(
 	}
 
 	// 3. Transitive barrel re-export & import graph BFS!
-	// Only propagate named exports (default exports use arbitrary local importer names;
-	// class members & CSS vars do not use ES named import/re-export specifiers).
 	is_class_member := (canonical.kind == "method" || canonical.kind == "get" || canonical.kind == "set" || canonical.kind == "prop") &&
 		canonical.parent_kind == "class"
+	is_iface_member := (canonical.kind == "method" || canonical.kind == "get" || canonical.kind == "set" || canonical.kind == "prop") &&
+		canonical.parent_kind == "iface"
+	is_private_member := is_class_member && len(canonical.name) > 0 && canonical.name[0] == '#'
 
 	BFS_Item :: struct {
 		file_id:         i64,
@@ -779,7 +800,78 @@ _rename_collect_affected_files :: proc(
 			export_name     = canonical.parent_name,
 			is_container_ns = true,
 		})
-	} else if !is_class_member && canonical.kind != "cssvar" {
+	} else if ((is_class_member && !is_private_member) || is_iface_member) && len(canonical.parent_name) > 0 {
+		// BUG-4A-1 & BUG-4A-6: Propagate enclosing class / interface (and transitive subclasses,
+		// sub-interfaces, and implementing classes) through the import/re-export BFS!
+		_, _ = append(&queue, BFS_Item{
+			file_id         = canonical.file_id,
+			export_name     = canonical.parent_name,
+			is_container_ns = true,
+		})
+		if canonical.parent_is_default {
+			_, _ = append(&queue, BFS_Item{
+				file_id         = canonical.file_id,
+				export_name     = "default",
+				is_container_ns = true,
+			})
+		}
+		if canonical.parent_id > 0 {
+			sub_q := make([dynamic]i64, 0, 8, salloc)
+			sub_seen := make(map[i64]struct{}, 16, salloc)
+			_, _ = append(&sub_q, canonical.parent_id)
+			sub_seen[canonical.parent_id] = {}
+
+			sstmt, _, src := sqlite.prepare(
+				db,
+				`SELECT DISTINCT s.id, s.file_id, s.name, s.is_default
+				FROM refs r
+				JOIN symbols s ON s.id = r.src_symbol_id
+				WHERE r.dst_symbol_id = ?
+				  AND r.kind IN ('extends', 'implements')
+				  AND r.confidence = 'exact'
+				  AND s.kind IN ('class', 'iface');`,
+			)
+			if src == .OK {
+				defer _ = sqlite.finalize(&sstmt)
+				shead := 0
+				for shead < len(sub_q) && shead < 512 {
+					cur_pid := sub_q[shead]
+					shead += 1
+
+					_ = sqlite.reset(&sstmt)
+					_ = sqlite.clear_bindings(&sstmt)
+					_ = sqlite.bind_int64(&sstmt, 1, cur_pid)
+
+					for sqlite.step(&sstmt) == .ROW {
+						sub_id := sqlite.column_int64(&sstmt, 0)
+						sub_fid := sqlite.column_int64(&sstmt, 1)
+						sub_name := _rename_arena_clone(out_arena, sqlite.column_text(&sstmt, 2))
+						sub_def := sqlite.column_int64(&sstmt, 3) != 0
+						if _, already := sub_seen[sub_id]; already {
+							continue
+						}
+						sub_seen[sub_id] = {}
+						_, _ = append(&sub_q, sub_id)
+						_, _ = ensure_task(db, out_arena, abs_root, sub_fid, sub_fid == canonical.file_id, &task_idx_by_fid, &task_list)
+						if len(sub_name) > 0 {
+							_, _ = append(&queue, BFS_Item{
+								file_id         = sub_fid,
+								export_name     = sub_name,
+								is_container_ns = true,
+							})
+						}
+						if sub_def {
+							_, _ = append(&queue, BFS_Item{
+								file_id         = sub_fid,
+								export_name     = "default",
+								is_container_ns = true,
+							})
+						}
+					}
+				}
+			}
+		}
+	} else if !is_class_member && !is_iface_member && canonical.kind != "cssvar" {
 		// B7b: Check BOTH direct named export AND same-file `export { foo }` alias even when `is_default` is true
 		// (e.g. `export default function foo() {} export { foo };`)!
 		if len(canonical.export_name) > 0 && canonical.export_name == canonical.name && canonical.export_name != "default" {
@@ -809,7 +901,7 @@ _rename_collect_affected_files :: proc(
 			db,
 			`SELECT src_file_id, kind, specifier, imported_name, exported_name, line
 			FROM edges
-			WHERE dst_file_id = ? AND kind IN ('import', 'import_type', 'reexport_named', 'reexport_all');`,
+			WHERE dst_file_id = ? AND kind IN ('import', 'import_type', 'dynamic_import', 'reexport_named', 'reexport_all');`,
 		)
 		if erc != .OK {
 			return nil, false
@@ -840,7 +932,7 @@ _rename_collect_affected_files :: proc(
 				eline := u32(max(sqlite.column_int64(&estmt, 5), 1))
 
 				switch ekind {
-				case "import", "import_type":
+				case "import", "import_type", "dynamic_import":
 					if iname == cur.export_name || (!cur.is_container_ns && iname == "*") {
 						tidx, tok := ensure_task(db, out_arena, abs_root, src_fid, src_fid == canonical.file_id, &task_idx_by_fid, &task_list)
 						if tok {
@@ -850,6 +942,7 @@ _rename_collect_affected_files :: proc(
 								line            = eline,
 								is_namespace    = iname == "*",
 								is_container_ns = cur.is_container_ns,
+								is_dynamic      = ekind == "dynamic_import",
 							})
 						}
 					}
@@ -915,7 +1008,8 @@ _append_unique_import_site :: proc(list: ^[dynamic]_Rename_Import_Site, site: _R
 		if ex.specifier == site.specifier &&
 		   ex.imported_name == site.imported_name &&
 		   ex.is_namespace == site.is_namespace &&
-		   ex.is_container_ns == site.is_container_ns {
+		   ex.is_container_ns == site.is_container_ns &&
+		   ex.is_dynamic == site.is_dynamic {
 			return
 		}
 	}
@@ -1256,7 +1350,12 @@ _rename_filter_rewritten_heuristics :: proc(
 				continue
 			}
 			for ed in pf.edits {
-				if i64(ed.line) == h.line {
+				if i64(ed.line) != h.line {
+					continue
+				}
+				ed_col := i64(ed.col)
+				ed_end_col := ed_col + max(i64(len(ed.old_text)), 1)
+				if h.col == ed_col || (h.col >= ed_col && h.col < ed_end_col) {
 					rewritten = true
 					break
 				}

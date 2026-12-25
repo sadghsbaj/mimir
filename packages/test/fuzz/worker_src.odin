@@ -39,7 +39,12 @@ const BigIntCtor = BigInt;
 const DateCtor = Date;
 const Uint8ArrayCtor = Uint8Array;
 const JsonStringify = JSON.stringify;
+const PromiseCtor = Promise;
 const PromiseResolve = Promise.resolve.bind(Promise);
+const SetImmediate = globalThis.setImmediate;
+const SetTimeout = globalThis.setTimeout;
+const ClearTimeout = globalThis.clearTimeout;
+const GetActiveResourcesInfo = typeof process.getActiveResourcesInfo === "function" ? process.getActiveResourcesInfo.bind(process) : null;
 
 const MAGIC0 = 0x4d; // 'M'
 const MAGIC1 = 0x4d; // 'M'
@@ -375,6 +380,13 @@ const WATCHED_PROTOS = [
 	{ name: "Function.prototype", proto: Function.prototype },
 	{ name: "Map.prototype", proto: Map.prototype },
 	{ name: "Set.prototype", proto: Set.prototype },
+	{ name: "String.prototype", proto: String.prototype },
+	{ name: "Number.prototype", proto: Number.prototype },
+	{ name: "Boolean.prototype", proto: Boolean.prototype },
+	{ name: "Date.prototype", proto: Date.prototype },
+	{ name: "RegExp.prototype", proto: RegExp.prototype },
+	{ name: "Error.prototype", proto: Error.prototype },
+	{ name: "Promise.prototype", proto: Promise.prototype },
 ];
 
 function snapshotPrototypes() {
@@ -1097,6 +1109,109 @@ async function main() {
 	const allowPolicy = parseAllowThrows(cfg.allowThrows);
 	const hasRest = Boolean(cfg.hasRest);
 
+	const countActiveTimeouts = () => {
+		if (!GetActiveResourcesInfo) return 0;
+		try {
+			const res = GetActiveResourcesInfo();
+			let n = 0;
+			for (let k = 0; k < res.length; k++) {
+				if (res[k] === "Timeout") n++;
+			}
+			return n;
+		} catch {
+			return 0;
+		}
+	};
+
+	const baselineTimeouts = countActiveTimeouts();
+
+	// Flush pending floating Promise rejections (unhandledRejection) and async timer throws
+	// (setTimeout(..., 0) -> uncaughtException) with minimal overhead on clean sync batches:
+	// 1 setImmediate per batch (~20us), plus a 2ms timer flush ONLY if target scheduled timers.
+	const flushAsyncErrors = async () => {
+		await new PromiseCtor((r) => SetImmediate(r));
+		if (pendingAsyncErr === null && countActiveTimeouts() > baselineTimeouts) {
+			await new PromiseCtor((r) => SetTimeout(r, 2));
+			await new PromiseCtor((r) => SetImmediate(r));
+		}
+	};
+
+	const invokeItemRaw = async (p, start, end) => {
+		const args = decodeWireArgs(p, start, end);
+		let ret;
+		if (hasRest && args.length > 0 && ArrIsArray(args[args.length - 1])) {
+			const prefix = FnCall.call(ArrSlice, args, 0, args.length - 1);
+			const tail = args[args.length - 1];
+			ret = targetFn(...prefix, ...tail);
+		} else {
+			ret = targetFn(...args);
+		}
+		if (ret !== null && ret !== undefined && (typeof ret === "object" || typeof ret === "function") && typeof ret.then === "function") {
+			const keepAlive = SetTimeout(() => {}, 2147483647);
+			try {
+				await ret;
+			} finally {
+				ClearTimeout(keepAlive);
+			}
+		}
+	};
+
+	// When an unhandled async rejection or timer throw surfaces after a multi-item batch,
+	// binary-search [0..maxIdx] with per-slice async flushing to pinpoint the exact offending item.
+	const pinpointAsyncFailure = async (p, itemStarts, itemEnds, maxIdx, fallbackInfo, fallbackOracle) => {
+		if (maxIdx <= 0) {
+			return { idx: 0, info: fallbackInfo, oracle: fallbackOracle };
+		}
+		let lo = 0;
+		let hi = maxIdx;
+		let bestInfo = fallbackInfo;
+		let bestOracle = fallbackOracle;
+		while (lo < hi) {
+			const mid = (lo + hi) >> 1;
+			pendingAsyncErr = null;
+			for (let j = lo; j <= mid; j++) {
+				try {
+					await invokeItemRaw(p, itemStarts[j], itemEnds[j]);
+				} catch {
+					// ignore sync/awaited throws during async-error isolation
+				}
+			}
+			await flushAsyncErrors();
+			if (pendingAsyncErr !== null) {
+				const subErr = pendingAsyncErr;
+				const subOrc = pendingAsyncOracle;
+				pendingAsyncErr = null;
+				const subInfo = extractErrorInfo(subErr);
+				if (!isErrorAllowed(subInfo, allowPolicy)) {
+					bestInfo = subInfo;
+					bestOracle = subOrc;
+					hi = mid;
+					continue;
+				}
+			}
+			lo = mid + 1;
+		}
+		// Confirm single isolated item so exact error metadata matches 'lo'.
+		pendingAsyncErr = null;
+		try {
+			await invokeItemRaw(p, itemStarts[lo], itemEnds[lo]);
+		} catch {
+			// ignore
+		}
+		await flushAsyncErrors();
+		if (pendingAsyncErr !== null) {
+			const subErr = pendingAsyncErr;
+			const subOrc = pendingAsyncOracle;
+			pendingAsyncErr = null;
+			const subInfo = extractErrorInfo(subErr);
+			if (!isErrorAllowed(subInfo, allowPolicy)) {
+				bestInfo = subInfo;
+				bestOracle = subOrc;
+			}
+		}
+		return { idx: lo, info: bestInfo, oracle: bestOracle };
+	};
+
 	writeJsonFrame(MSG_INIT_OK, {
 		ok: true,
 		nodeVersion: process.version,
@@ -1131,7 +1246,10 @@ async function main() {
 		let executed = 0;
 		let errInfo = null;
 		let pollution = null;
-		let ranAsync = false;
+
+		const itemStarts = new Array(count);
+		const itemEnds = new Array(count);
+		let parsedCount = 0;
 
 		for (let i = 0; i < count; i++) {
 			if (off + 4 > p.length) break;
@@ -1142,17 +1260,23 @@ async function main() {
 			off = itemEnd;
 			if (itemEnd > p.length) break;
 
-			// If an unhandled async error from an earlier tick arrived between items, report it immediately!
+			itemStarts[i] = itemStart;
+			itemEnds[i] = itemEnd;
+			parsedCount = i + 1;
+
+			// If an unhandled async error from an earlier item arrived between ticks, pinpoint it!
 			if (pendingAsyncErr !== null) {
 				const prevErr = pendingAsyncErr;
 				const prevOrc = pendingAsyncOracle;
 				pendingAsyncErr = null;
 				const info = extractErrorInfo(prevErr);
 				if (!isErrorAllowed(info, allowPolicy)) {
+					const maxPrev = i > 0 ? i - 1 : 0;
+					const pin = await pinpointAsyncFailure(p, itemStarts, itemEnds, maxPrev, info, prevOrc);
 					crashed = true;
-					oracle = prevOrc;
-					errInfo = info;
-					executed = i > 0 ? i - 1 : 0;
+					oracle = pin.oracle;
+					errInfo = pin.info;
+					executed = pin.idx;
 					break;
 				}
 			}
@@ -1171,7 +1295,9 @@ async function main() {
 					ret = targetFn(...args);
 				}
 				if (ret !== null && ret !== undefined && (typeof ret === "object" || typeof ret === "function") && typeof ret.then === "function") {
-					ranAsync = true;
+					// Keep Node's event loop ref'd while awaiting ret so unsettled promises
+					// ('await new Promise(() => {})') stay alive until host watchdog fires X19105!
+					const keepAlive = SetTimeout(() => {}, 2147483647);
 					try {
 						await ret;
 					} catch (rejErr) {
@@ -1183,6 +1309,8 @@ async function main() {
 							errInfo = info;
 							executed = i;
 						}
+					} finally {
+						ClearTimeout(keepAlive);
 					}
 				}
 			} catch (syncErr) {
@@ -1224,10 +1352,11 @@ async function main() {
 				pendingAsyncErr = null;
 				const info = extractErrorInfo(curErr);
 				if (!isErrorAllowed(info, allowPolicy)) {
+					const pin = await pinpointAsyncFailure(p, itemStarts, itemEnds, i, info, curOrc);
 					crashed = true;
-					oracle = curOrc;
-					errInfo = info;
-					executed = i;
+					oracle = pin.oracle;
+					errInfo = pin.info;
+					executed = pin.idx;
 					break;
 				}
 			}
@@ -1235,22 +1364,22 @@ async function main() {
 			executed = i + 1;
 		}
 
-		// Flush microtask queue after batch so detached floating Promise rejections surface deterministically!
+		// Flush macrotask turn after batch so detached floating Promise rejections and
+		// async timer throws surface deterministically and pinpoint the exact offending input!
 		if (!crashed) {
-			await PromiseResolve();
-			if (ranAsync) {
-				await PromiseResolve();
-			}
+			await flushAsyncErrors();
 			if (pendingAsyncErr !== null) {
 				const lateErr = pendingAsyncErr;
 				const lateOrc = pendingAsyncOracle;
 				pendingAsyncErr = null;
 				const info = extractErrorInfo(lateErr);
 				if (!isErrorAllowed(info, allowPolicy)) {
+					const maxIdx = parsedCount > 0 ? parsedCount - 1 : 0;
+					const pin = await pinpointAsyncFailure(p, itemStarts, itemEnds, maxIdx, info, lateOrc);
 					crashed = true;
-					oracle = lateOrc;
-					errInfo = info;
-					executed = executed > 0 ? executed - 1 : 0;
+					oracle = pin.oracle;
+					errInfo = pin.info;
+					executed = pin.idx;
 				}
 			}
 		}
@@ -1270,10 +1399,12 @@ async function main() {
 				pendingAsyncErr = null;
 				const info = extractErrorInfo(lateErr);
 				if (!isErrorAllowed(info, allowPolicy)) {
+					const maxIdx = parsedCount > 0 ? parsedCount - 1 : 0;
+					const pin = await pinpointAsyncFailure(p, itemStarts, itemEnds, maxIdx, info, lateOrc);
 					crashed = true;
-					oracle = lateOrc;
-					errInfo = info;
-					executed = executed > 0 ? executed - 1 : 0;
+					oracle = pin.oracle;
+					errInfo = pin.info;
+					executed = pin.idx;
 				}
 			}
 		}

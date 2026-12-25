@@ -1,6 +1,12 @@
 #+vet explicit-allocators
 package browser_proc
 
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
@@ -87,5 +93,95 @@ test_rt3_spawn_registers_pgid_and_waitid_nowait_keeps_unreaped :: proc(t: ^testi
 		// Double terminate on already-reaped child must be a safe no-op.
 		time.sleep(1 * time.Millisecond)
 		terminate_child_pgid(&child, 50, alloc)
+	}
+}
+
+// Regression test for BUG-2B-6: `dev_server_start` auto-detect EOF path must NOT reap the leader
+// before `dev_server_stop` sweeps `-pgid`, so background grandchildren in the process group are killed!
+@(test)
+test_dev_server_autodetect_eof_sweeps_pgid_grandchildren :: proc(t: ^testing.T) {
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin {
+		alloc := context.allocator
+		tmp_dir, terr := os.make_directory_temp("", "mimir-devsrv-eof-*", alloc)
+		testing.expect_value(t, terr, nil)
+		if terr != nil {
+			return
+		}
+		defer {
+			_ = os.remove_all(tmp_dir)
+			delete(tmp_dir, alloc)
+		}
+
+		pid_file, jerr := os.join_path({tmp_dir, "grandchild.pid"}, alloc)
+		testing.expect_value(t, jerr, nil)
+		defer delete(pid_file, alloc)
+
+		// Leader spawns a long-lived grandchild in the same process group, closes stdout/stderr (EOF!),
+		// and exits immediately with status 1 before printing any URL.
+		cmd := fmt.aprintf("sleep 30 >/dev/null 2>&1 & echo $! > %q; exec 1>&- 2>&-; exit 1", pid_file, allocator = alloc)
+		defer delete(cmd, alloc)
+
+		ds, detail, derr := dev_server_start(
+			Dev_Server_Options{
+				start_command      = {"/bin/sh", "-c", cmd},
+				startup_timeout_ms = 3000,
+			},
+			alloc,
+		)
+		delete(detail, alloc)
+		if ds != nil {
+			dev_server_stop(ds)
+		}
+		testing.expect_value(t, derr, Proc_Error.Premature_Exit)
+
+		// Verify the grandchild PID was written and is now DEAD (swept by `-pgid`!).
+		raw, rerr := os.read_entire_file(pid_file, alloc)
+		testing.expect_value(t, rerr, nil)
+		if rerr == nil {
+			defer delete(raw, alloc)
+			gp_str := strings.trim_space(string(raw))
+			gp, pok := strconv.parse_int(gp_str, 10)
+			testing.expect(t, pok && gp > 1)
+			if pok && gp > 1 {
+				// On Linux inside containers without a reaping PID 1, a killed reparented
+				// grandchild becomes a dead zombie ('Z') for which `kill(pid, 0)` still succeeds.
+				// Check `/proc/<pid>/stat` so we assert the grandchild is truly dead/not-sleeping!
+				is_live_non_zombie :: proc(pid: i32, alloc: mem.Allocator) -> bool {
+					if !is_pid_alive(pid) {
+						return false
+					}
+					when ODIN_OS == .Linux {
+						stat_path := fmt.aprintf("/proc/%d/stat", pid, allocator = alloc)
+						defer delete(stat_path, alloc)
+						data, rerr := os.read_entire_file(stat_path, alloc)
+						if rerr != nil {
+							return false
+						}
+						defer delete(data, alloc)
+						s := string(data)
+						if rparen := strings.last_index_byte(s, ')'); rparen >= 0 && rparen + 2 < len(s) {
+							rest := strings.trim_left_space(s[rparen + 1:])
+							if len(rest) > 0 && (rest[0] == 'Z' || rest[0] == 'X') {
+								return false
+							}
+						}
+					}
+					return true
+				}
+
+				alive := true
+				for _ in 0 ..< 25 {
+					if !is_live_non_zombie(i32(gp), alloc) {
+						alive = false
+						break
+					}
+					time.sleep(20 * time.Millisecond)
+				}
+				if alive {
+					_ = posix.kill(posix.pid_t(gp), .SIGKILL)
+				}
+				testing.expectf(t, !alive, "grandchild pid %d survived dev_server_start EOF premature exit", gp)
+			}
+		}
 	}
 }

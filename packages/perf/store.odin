@@ -1053,8 +1053,12 @@ compare_against_baseline :: proc(
 		} else {
 			noise_count += 1
 			entries[i] = Compare_Entry{
-				target          = t_clone,
-				kind            = k_clone,
+				target = t_clone,
+				kind   = k_clone,
+				mwu    = MWU_Result{
+					curr_p50 = curr.p50_ns,
+					p_value  = 1.0,
+				},
 				curr_alloc_bop  = curr.alloc_bytes_per_op,
 				curr_gc_pct     = curr.gc_pct,
 				missing_in_base = true,

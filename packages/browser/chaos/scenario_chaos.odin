@@ -242,7 +242,22 @@ finalize_scenario_finding :: proc(
 	if hit.severity == "error" && len(repro_steps) > 0 {
 		want_sig := make_oracle_signature(hit.code, hit.detail)
 		vp := opts.viewport if len(opts.viewport) > 0 else sc.viewport
-		shrunk := shrink_scenario_repro_steps(br, repro_steps, base_url, vp, want_sig, opts, allocator)
+		eff_ignore_con := merge_patterns(opts.ignore_console_errors, sc.ignore_console_errors, allocator)
+		defer delete(eff_ignore_con, allocator)
+		eff_ignore_net := merge_patterns(opts.ignore_network_urls, sc.ignore_network_urls, allocator)
+		defer delete(eff_ignore_net, allocator)
+
+		shrunk := shrink_scenario_repro_steps(
+			br,
+			repro_steps,
+			base_url,
+			vp,
+			want_sig,
+			opts,
+			allocator,
+			sc.ignore_console_errors,
+			sc.ignore_network_urls,
+		)
 		defer recorded_steps_destroy(shrunk, allocator)
 		shrunk_count = len(shrunk)
 
@@ -260,8 +275,8 @@ finalize_scenario_finding :: proc(
 			shrunk_count,
 			shrunk,
 			allocator,
-			sc.ignore_console_errors,
-			sc.ignore_network_urls,
+			eff_ignore_con,
+			eff_ignore_net,
 			omit_base_url = opts.ephemeral_base_url,
 		)
 		defer delete(toml_src, allocator)
@@ -515,6 +530,8 @@ Net_Profile_State :: struct {
 	ic:             ^Net_Fault_Interceptor,
 	hooks:          ^runner.Step_Hooks,
 	is_503_mode:    bool,
+	hold_ms:        int,
+	stuck_busy_ms:  int,
 	recorded:       [dynamic]Recorded_Step,
 	hit:            Oracle_Hit,
 	has_hit:        bool,
@@ -544,10 +561,23 @@ net_profile_on_ready :: proc(s: ^driver.Session, sc: ^runner.Scenario, user_data
 @(private = "file")
 net_profile_on_teardown :: proc(s: ^driver.Session, sc: ^runner.Scenario, user_data: rawptr) {
 	st := (^Net_Profile_State)(user_data)
-	// Final oracle check before closing session (catches late async race/exception).
+	// Wait (bounded) until all held chaos network requests have been released by the timer thread,
+	// then give a short settle window + CDP roundtrip barrier before running the final oracle check!
 	if !st.has_hit {
-		time.sleep(100 * time.Millisecond)
-		if h, ok := oracle_check(&st.oc, {}, st.allocator); ok {
+		max_wait_ms := max(st.hold_ms, 500) + 300
+		deadline := time.Tick{_nsec = time.tick_now()._nsec + i64(max_wait_ms) * i64(time.Millisecond)}
+		for net_fault_has_held_requests(st.ic) && time.tick_now()._nsec < deadline._nsec {
+			time.sleep(20 * time.Millisecond)
+		}
+		time.sleep(150 * time.Millisecond)
+		if settle_v, serr := driver.eval_string(s, "'settle'", st.allocator, 1500); serr == .None {
+			delete(settle_v, st.allocator)
+		}
+		flags := Oracle_Check_Flags{
+			check_stuck_busy = net_fault_has_injected_faults(st.ic),
+			stuck_busy_ms    = st.stuck_busy_ms,
+		}
+		if h, ok := oracle_check(&st.oc, flags, st.allocator); ok {
 			if h.severity == "error" {
 				st.hit = h
 				st.has_hit = true
@@ -635,10 +665,12 @@ run_profile_network :: proc(
 			net_interceptor            = ic,
 			allocator                  = allocator,
 		},
-		ic           = ic,
-		is_503_mode  = is_503,
-		hit_step_idx = -1,
-		allocator    = allocator,
+		ic            = ic,
+		is_503_mode   = is_503,
+		hold_ms       = opts.network_hold_ms,
+		stuck_busy_ms = opts.stuck_busy_ms,
+		hit_step_idx  = -1,
+		allocator     = allocator,
 	}
 	state.recorded, _ = make([dynamic]Recorded_Step, 0, len(sc.steps) + 4, allocator)
 	defer {
@@ -690,16 +722,21 @@ run_profile_network :: proc(
 		}
 
 		// Build standard `.e2e.toml` repro with passthrough delayed mock (or 503 mock) prepended!
-		repro_steps, _ := make([dynamic]Recorded_Step, 0, len(faults) + len(state.recorded), allocator)
+		repro_steps, _ := make([dynamic]Recorded_Step, 0, len(faults) + len(state.recorded) + 1, allocator)
 		defer recorded_steps_destroy(repro_steps[:], allocator)
 
+		max_delay_ms := 0
 		for fl in faults {
 			if fl.kind == .Network_Delay && len(fl.url_pattern) > 0 {
+				eff_delay := fl.delay_ms if fl.delay_ms > 0 else opts.network_hold_ms
+				if eff_delay > max_delay_ms {
+					max_delay_ms = eff_delay
+				}
 				_, _ = append(&repro_steps, Recorded_Step{
 					action      = clone_str("mock", allocator),
 					url         = clone_str(fl.url_pattern, allocator),
 					method      = clone_str(fl.method, allocator),
-					delay_ms    = fl.delay_ms if fl.delay_ms > 0 else opts.network_hold_ms,
+					delay_ms    = eff_delay,
 					times       = 1,
 					passthrough = true,
 				})
@@ -719,6 +756,22 @@ run_profile_network :: proc(
 				continue
 			}
 			_, _ = append(&repro_steps, recorded_step_clone(rs, allocator))
+		}
+		if max_delay_ms > 0 {
+			want_wait := max_delay_ms + 150
+			need_wait := true
+			if len(repro_steps) > 0 {
+				last := repro_steps[len(repro_steps) - 1]
+				if last.action == "wait" && last.ms >= want_wait {
+					need_wait = false
+				}
+			}
+			if need_wait {
+				_, _ = append(&repro_steps, Recorded_Step{
+					action = clone_str("wait", allocator),
+					ms     = want_wait,
+				})
+			}
 		}
 
 		f := finalize_scenario_finding(br, sc, base_url, profile, seed, state.hit_step_idx, state.hit, repro_steps[:], faults, opts, allocator)

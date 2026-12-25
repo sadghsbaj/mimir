@@ -433,6 +433,34 @@ _build_shorthand_step_json :: proc(
 		}
 		cdp.jw_kv_string(&jw, "selector", rest[0])
 		cdp.jw_kv_string(&jw, "value", rest[1])
+	case "scroll":
+		parse_scroll_f64 :: proc(raw: string) -> (f64, bool) {
+			v, ok := strconv.parse_f64(raw)
+			if !ok || math.is_nan(v) || math.is_inf(v) {
+				return 0, false
+			}
+			return v, true
+		}
+		if len(rest) == 2 {
+			dx_v, dx_ok := parse_scroll_f64(rest[0])
+			dy_v, dy_ok := parse_scroll_f64(rest[1])
+			if !dx_ok || !dy_ok {
+				return "", fmt.aprintf("error: usage: mimir browser run scroll [selector] <dx> <dy>", allocator = allocator), false
+			}
+			cdp.jw_kv_float(&jw, "dx", dx_v)
+			cdp.jw_kv_float(&jw, "dy", dy_v)
+		} else if len(rest) == 3 {
+			dx_v, dx_ok := parse_scroll_f64(rest[1])
+			dy_v, dy_ok := parse_scroll_f64(rest[2])
+			if !dx_ok || !dy_ok {
+				return "", fmt.aprintf("error: usage: mimir browser run scroll [selector] <dx> <dy>", allocator = allocator), false
+			}
+			cdp.jw_kv_string(&jw, "selector", rest[0])
+			cdp.jw_kv_float(&jw, "dx", dx_v)
+			cdp.jw_kv_float(&jw, "dy", dy_v)
+		} else {
+			return "", fmt.aprintf("error: usage: mimir browser run scroll [selector] <dx> <dy>", allocator = allocator), false
+		}
 	case "wait":
 		if len(rest) != 1 {
 			return "", fmt.aprintf("error: usage: mimir browser run wait <ms|networkidle|selector>", allocator = allocator), false
@@ -732,6 +760,7 @@ _serialize_scenario_to_json :: proc(sc: ^runner.Scenario, allocator: mem.Allocat
 		if st.http_only { cdp.jw_kv_bool(&jw, "http_only", true) }
 		if st.secure { cdp.jw_kv_bool(&jw, "secure", true) }
 		if st.latest { cdp.jw_kv_bool(&jw, "latest", true) }
+		if st.passthrough { cdp.jw_kv_bool(&jw, "passthrough", true) }
 		if len(st.files) > 0 {
 			cdp.jw_key(&jw, "files")
 			cdp.jw_begin_array(&jw)

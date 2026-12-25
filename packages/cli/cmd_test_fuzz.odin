@@ -356,13 +356,9 @@ _cmd_test_fuzz :: proc(
 		}
 	}
 
-	// When `--time` / `--time-ms` is passed explicitly without `--runs`, default to time-boxed
-	// unlimited (`runs = 0`) instead of stopping early at `default_runs = 5000` (Study 3 P1 #2).
-	if has_time_ms && !has_runs {
-		cli_runs = 0
-		has_runs = true
-	}
-
+	// Note: when `--time` / `--time-ms` is passed without `--runs`, `engine.odin` defaults
+	// `eff_runs = 0` (time-boxed unlimited) unless JSDoc `@mimir-fuzz runs=...` specifies a cap,
+	// while explicit CLI `--runs` always takes precedence over both config and JSDoc.
 	opts := test_fuzz.Fuzz_Options{
 		cfg              = cfg.test.fuzz,
 		has_cfg          = true,

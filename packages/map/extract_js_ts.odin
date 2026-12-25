@@ -1097,6 +1097,51 @@ _extract_class_symbol :: proc(
 				_register_class_member(ctx, cls_idx, raw_mname, m_idx)
 			}
 
+			// Extract TS constructor parameter properties (`constructor(public id: number, readonly name = "")`)
+			// as class `prop` symbols so `Class.id` and `this.id` resolve cleanly in map & refactor.
+			if m.kind == .Constructor && m.value != nil && m.value.params != nil {
+				for &param in m.value.params.items {
+					is_param_prop := param.accessibility != .None || (.Readonly in param.flags) || (.Override in param.flags)
+					if !is_param_prop {
+						continue
+					}
+					pbi: ^ast.Binding_Ident
+					#partial switch pat in param.pattern {
+					case ^ast.Binding_Ident:
+						pbi = pat
+					case ^ast.Assignment_Pattern:
+						if pat != nil {
+							if lbi, ok := pat.left.(^ast.Binding_Ident); ok {
+								pbi = lbi
+							}
+						}
+					}
+					if pbi == nil || len(pbi.name) == 0 {
+						continue
+					}
+					pname := pbi.name
+					pqual := _make_qualname(ctx, pname)
+					psl, psc, pel, pec := _span_to_1based(ctx.st.sf, param.span)
+					psig := _extract_signature(ctx.st.scratch, ctx.st.sf, param.span, false)
+					p_idx := _emit_symbol(ctx.st, ctx.region, "prop", cls_chain, pname, pqual, Extracted_Symbol{
+						name       = pname,
+						qualname   = pqual,
+						kind       = .Property,
+						visibility = .Internal,
+						ns         = .Value,
+						parent_idx = cls_idx,
+						start_line = psl,
+						start_col  = psc,
+						end_line   = pel,
+						end_col    = pec,
+						byte_start = param.span.start,
+						byte_end   = param.span.end,
+						signature  = psig,
+					})
+					_register_class_member(ctx, cls_idx, pname, p_idx)
+				}
+			}
+
 			if m.value != nil && m.value.body != nil {
 				_push_enclosing(ctx, m_idx, mname)
 				ctx.func_depth += 1
@@ -1458,6 +1503,84 @@ _extract_interface_symbol :: proc(
 		idx = _emit_symbol(ctx.st, ctx.region, "iface", parent_chain, name, qual, sym)
 	}
 	_register_local_sym(ctx, iface.name, idx, true)
+	ctx.node_to_sym_idx[rawptr(iface)] = idx
+
+	// Extract non-computed interface property and method signatures as child symbols (`Iface.prop`).
+	if iface.body != nil && len(iface.body.body) > 0 {
+		_push_enclosing(ctx, idx, name)
+		iface_chain := _current_parent_chain(ctx)
+		for mem in iface.body.body {
+			#partial switch m in mem {
+			case ^ast.Ts_Property_Signature:
+				if m == nil || m.computed {
+					continue
+				}
+				pkey := ast.ts_property_signature_key(m)
+				pname := _property_key_name(ctx.st.scratch, pkey)
+				if len(pname) == 0 {
+					continue
+				}
+				pqual := _make_qualname(ctx, pname)
+				psl, psc, pel, pec := _span_to_1based(ctx.st.sf, m.span)
+				psig := _extract_signature(ctx.st.scratch, ctx.st.sf, m.span, false)
+				_ = _emit_symbol(ctx.st, ctx.region, "prop", iface_chain, pname, pqual, Extracted_Symbol{
+					name       = pname,
+					qualname   = pqual,
+					kind       = .Property,
+					visibility = .Internal,
+					ns         = .Type,
+					parent_idx = idx,
+					start_line = psl,
+					start_col  = psc,
+					end_line   = pel,
+					end_col    = pec,
+					byte_start = m.span.start,
+					byte_end   = m.span.end,
+					signature  = psig,
+				})
+			case ^ast.Ts_Method_Signature:
+				if m == nil || m.computed {
+					continue
+				}
+				mname := _property_key_name(ctx.st.scratch, m.key)
+				if len(mname) == 0 {
+					continue
+				}
+				mkind := Symbol_Kind.Method
+				ns_tag := "method"
+				switch m.kind {
+				case .Get:
+					mkind = .Getter
+					ns_tag = "get"
+				case .Set:
+					mkind = .Setter
+					ns_tag = "set"
+				case .Method:
+					mkind = .Method
+					ns_tag = "method"
+				}
+				mqual := _make_qualname(ctx, mname)
+				msl, msc, mel, mec := _span_to_1based(ctx.st.sf, m.span)
+				msig := _extract_signature(ctx.st.scratch, ctx.st.sf, m.span, false)
+				_ = _emit_symbol(ctx.st, ctx.region, ns_tag, iface_chain, mname, mqual, Extracted_Symbol{
+					name       = mname,
+					qualname   = mqual,
+					kind       = mkind,
+					visibility = .Internal,
+					ns         = .Type,
+					parent_idx = idx,
+					start_line = msl,
+					start_col  = msc,
+					end_line   = mel,
+					end_col    = mec,
+					byte_start = m.span.start,
+					byte_end   = m.span.end,
+					signature  = msig,
+				})
+			}
+		}
+		_pop_enclosing(ctx)
+	}
 }
 
 @(private = "file")
@@ -1965,6 +2088,20 @@ _walk_stmt_refs :: proc(ctx: ^_JS_Prog_Ctx, stmt: ast.Stmt) {
 		}
 	case ^ast.Ts_Interface_Declaration:
 		if s != nil {
+			iface_idx := INDEX_NONE
+			if idx, ok := ctx.node_to_sym_idx[rawptr(s)]; ok {
+				iface_idx = idx
+			} else if s.name != nil {
+				if idx2, ok2 := _lookup_binding_sym_idx(ctx, s.name); ok2 {
+					iface_idx = idx2
+				}
+			}
+			if iface_idx != INDEX_NONE {
+				_push_enclosing_only(ctx, iface_idx)
+			}
+			defer if iface_idx != INDEX_NONE {
+				_pop_enclosing_only(ctx)
+			}
 			_walk_ts_type_params_refs(ctx, s.type_parameters)
 			for h in s.extends {
 				if h != nil {

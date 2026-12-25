@@ -407,7 +407,7 @@ Baseline_Record :: struct {
 	gc_pct:             f64,
 	leak_slope:         f64,
 	leak_suspect:       bool,
-	samples:            []f64, // ns/op for node, ms for e2e
+	samples:            []f64, // ns/op for node, ns for e2e
 	hotspots_json:      string,
 	metrics_json:       string,
 }

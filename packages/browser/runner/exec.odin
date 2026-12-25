@@ -56,6 +56,7 @@ Run_Options :: struct {
 	base_url_override:             string,
 	browser_opts:                  bproc.Chrome_Options,
 	existing_browser:              ^driver.Browser,
+	existing_session:              ^driver.Session,
 	default_timeout_ms:            int,
 	navigation_timeout_ms:         int,
 	expect_timeout_ms:             int,
@@ -1186,7 +1187,7 @@ run_scenario :: proc(
 
 	br := opts.existing_browser
 	owns_browser := false
-	if br == nil {
+	if br == nil && opts.existing_session == nil {
 		launched, detail, berr := driver.browser_launch(opts.browser_opts, allocator)
 		if berr != .None {
 			// B-P1-10: Preserve browser_launch detail (including X9451 candidates!) on Run_Result.
@@ -1214,50 +1215,76 @@ run_scenario :: proc(
 	def_action_to := opts.default_timeout_ms if opts.default_timeout_ms > 0 else (sc.timeout_ms if sc.timeout_ms > 0 else 10_000)
 	def_nav_to := opts.navigation_timeout_ms if opts.navigation_timeout_ms > 0 else def_action_to
 	def_expect_to := opts.expect_timeout_ms if opts.expect_timeout_ms > 0 else def_action_to
-	vw, vh := 1280, 720
-	dpr := 1.0
-	mob := false
-	if len(sc.viewport) > 0 {
-		if pw, ph, pdpr, pmob, pok := driver.parse_viewport_preset(sc.viewport); pok {
-			vw = pw
-			vh = ph
-			dpr = pdpr
-			mob = pmob
+
+	sess := opts.existing_session
+	owns_session := false
+	if sess == nil {
+		vw, vh := 1280, 720
+		dpr := 1.0
+		mob := false
+		if len(sc.viewport) > 0 {
+			if pw, ph, pdpr, pmob, pok := driver.parse_viewport_preset(sc.viewport); pok {
+				vw = pw
+				vh = ph
+				dpr = pdpr
+				mob = pmob
+			}
+		}
+
+		created, serr := driver.session_create(
+			br.cdp,
+			driver.Session_Options{
+				viewport_width      = vw,
+				viewport_height     = vh,
+				device_scale_factor = dpr,
+				mobile              = mob,
+				default_timeout_ms  = def_action_to,
+				workspace_root      = opts.workspace_root,
+				cache_dir           = opts.cache_dir,
+				artifacts_dir       = run_dir,
+				color_scheme        = sc.color_scheme,
+				reduced_motion      = sc.reduced_motion,
+				testid_attr         = opts.testid_attr,
+			},
+			allocator,
+		)
+		if serr != .None {
+			return Run_Result{
+				scenario_name = clone_opt(sc.name, allocator),
+				run_id        = run_id,
+				run_dir       = run_dir,
+				passed        = false,
+				total_steps   = len(sc.steps),
+				failed_step   = -1,
+				duration_ms   = f64(time.tick_since(t0)) / f64(time.Millisecond),
+				error_code    = clone_opt(driver.driver_error_code(serr), allocator),
+				error_detail  = fmt.aprintf("failed to create browser session (%s)", driver.driver_error_code(serr), allocator = allocator),
+				allocator     = allocator,
+			}, .Browser_Failed
+		}
+		sess = created
+		owns_session = true
+	} else {
+		if len(sc.viewport) > 0 {
+			_ = driver.set_viewport_preset(sess, sc.viewport)
+		}
+		if len(sc.color_scheme) > 0 || len(sc.reduced_motion) > 0 {
+			_ = driver.set_media(sess, sc.color_scheme, sc.reduced_motion)
 		}
 	}
-
-	sess, serr := driver.session_create(
-		br.cdp,
-		driver.Session_Options{
-			viewport_width      = vw,
-			viewport_height     = vh,
-			device_scale_factor = dpr,
-			mobile              = mob,
-			default_timeout_ms  = def_action_to,
-			workspace_root      = opts.workspace_root,
-			cache_dir           = opts.cache_dir,
-			artifacts_dir       = run_dir,
-			color_scheme        = sc.color_scheme,
-			reduced_motion      = sc.reduced_motion,
-			testid_attr         = opts.testid_attr,
-		},
-		allocator,
-	)
-	if serr != .None {
-		return Run_Result{
-			scenario_name = clone_opt(sc.name, allocator),
-			run_id        = run_id,
-			run_dir       = run_dir,
-			passed        = false,
-			total_steps   = len(sc.steps),
-			failed_step   = -1,
-			duration_ms   = f64(time.tick_since(t0)) / f64(time.Millisecond),
-			error_code    = clone_opt(driver.driver_error_code(serr), allocator),
-			error_detail  = fmt.aprintf("failed to create browser session (%s)", driver.driver_error_code(serr), allocator = allocator),
-			allocator     = allocator,
-		}, .Browser_Failed
+	defer if owns_session {
+		driver.session_close(sess)
 	}
-	defer driver.session_close(sess)
+
+	tel_baseline: driver.Tab_Telemetry_Baseline
+	has_tel_baseline := false
+	if !owns_session {
+		tel_baseline = driver.capture_telemetry_baseline(sess, allocator)
+		has_tel_baseline = true
+	}
+	defer if has_tel_baseline {
+		driver.telemetry_baseline_destroy(&tel_baseline)
+	}
 
 	hooks := opts.step_hooks
 	if hooks != nil && hooks.on_session_ready != nil {
@@ -1268,6 +1295,26 @@ run_scenario :: proc(
 	}
 
 	base_url := opts.base_url_override if len(opts.base_url_override) > 0 else sc.base_url
+	derived_base_url := ""
+	defer delete(derived_base_url, allocator)
+	if len(base_url) == 0 && !owns_session {
+		if cur_u, uerr := driver.current_url(sess, allocator); uerr == .None {
+			if se := strings.index(cur_u, "://"); se > 0 {
+				scheme := cur_u[:se]
+				if scheme == "http" || scheme == "https" {
+					after := cur_u[se + 3:]
+					end_idx := strings.index_any(after, "/?#")
+					auth := after if end_idx < 0 else after[:end_idx]
+					if len(auth) > 0 {
+						origin := cur_u if end_idx < 0 else cur_u[:se + 3 + end_idx]
+						derived_base_url = clone_opt(origin, allocator)
+						base_url = derived_base_url
+					}
+				}
+			}
+			delete(cur_u, allocator)
+		}
+	}
 	step_results, sr_err := make([dynamic]Step_Result, 0, len(sc.steps), allocator)
 	if sr_err != .None {
 		delete(run_id, allocator)
@@ -1340,9 +1387,19 @@ run_scenario :: proc(
 		}
 	}
 
+	// Wait (bounded) for any pending delayed mocks (e.g. passthrough reorder mocks) to flush
+	// before collecting final console/exception/network telemetry!
+	if driver.mock_wait_delayed_flush(sess, 2000) {
+		time.sleep(150 * time.Millisecond)
+		if settle_v, serr := driver.eval_string(sess, "'settle'", allocator, 1500); serr == .None {
+			delete(settle_v, allocator)
+		}
+	}
+
 	// P1-4: Aggregate console, exception, and failed/4xx+ network telemetry across ALL tabs
 	// (including Tab 0, popups, and closed tabs archived before removal), applying ignore filters!
-	all_console, raw_exceptions, raw_net_errs := driver.collect_session_telemetry_since(sess, nil, allocator)
+	base_ptr := &tel_baseline if has_tel_baseline else nil
+	all_console, raw_exceptions, raw_net_errs := driver.collect_session_telemetry_since(sess, base_ptr, allocator)
 
 	exceptions: []cdp.Exception_Entry
 	if len(eff_ignore_console) > 0 && len(raw_exceptions) > 0 {

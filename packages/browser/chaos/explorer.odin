@@ -446,6 +446,34 @@ extract_path_and_hash :: proc(url: string) -> (pathname: string, hash_frag: stri
 	return rest, hash_frag
 }
 
+// Append an explorer action step to `recorded`; if it fell back to a transient `@eN` ref,
+// emit a preceding `snapshot` step (matching the explorer's interactive_only=true, max_bytes=8192
+// snapshot) so exported `.e2e.toml` repros never fail replay with `X9456` (Stale_Ref)!
+@(private)
+append_recorded_action_with_ref_guard :: proc(
+	recorded: ^[dynamic]Recorded_Step,
+	step: Recorded_Step,
+	allocator: mem.Allocator,
+) {
+	if strings.has_prefix(step.selector, "@e") {
+		need_snap := true
+		if len(recorded^) > 0 {
+			prev := recorded^[len(recorded^) - 1]
+			if prev.action == "snapshot" && prev.interactive_only && prev.max_bytes == 8192 {
+				need_snap = false
+			}
+		}
+		if need_snap {
+			_, _ = append(recorded, Recorded_Step{
+				action           = clone_str("snapshot", allocator),
+				interactive_only = true,
+				max_bytes        = 8192,
+			})
+		}
+	}
+	_, _ = append(recorded, step)
+}
+
 @(private = "file")
 Explorer_Ref_Item :: struct {
 	ref_id: string,
@@ -840,11 +868,11 @@ run_explorer_chaos :: proc(
 					}
 				}
 				if act_err == .None {
-					_, _ = append(&recorded, Recorded_Step{
+					append_recorded_action_with_ref_guard(&recorded, Recorded_Step{
 						action   = clone_str("fill", allocator),
 						selector = clone_str(used_sel, allocator),
 						value    = clone_str(val, allocator),
-					})
+					}, allocator)
 					check_ov = true
 					acted = true
 				}
@@ -866,11 +894,11 @@ run_explorer_chaos :: proc(
 						}
 					}
 					if act_err == .None {
-						_, _ = append(&recorded, Recorded_Step{
+						append_recorded_action_with_ref_guard(&recorded, Recorded_Step{
 							action   = clone_str("select", allocator),
 							selector = clone_str(used_sel, allocator),
 							value    = clone_str(cinfo.select_value, allocator),
-						})
+						}, allocator)
 						acted = true
 					}
 				}
@@ -891,10 +919,10 @@ run_explorer_chaos :: proc(
 					}
 				}
 				if act_err == .None {
-					_, _ = append(&recorded, Recorded_Step{
+					append_recorded_action_with_ref_guard(&recorded, Recorded_Step{
 						action   = clone_str("click", allocator),
 						selector = clone_str(used_sel, allocator),
-					})
+					}, allocator)
 					acted = true
 				}
 			case:
@@ -917,10 +945,10 @@ run_explorer_chaos :: proc(
 						}
 					}
 					if act_err == .None {
-						_, _ = append(&recorded, Recorded_Step{
+						append_recorded_action_with_ref_guard(&recorded, Recorded_Step{
 							action   = clone_str("dblclick", allocator),
 							selector = clone_str(used_sel, allocator),
-						})
+						}, allocator)
 						check_dup = true
 						acted = true
 					}
@@ -941,10 +969,10 @@ run_explorer_chaos :: proc(
 						}
 					}
 					if act_err == .None {
-						_, _ = append(&recorded, Recorded_Step{
+						append_recorded_action_with_ref_guard(&recorded, Recorded_Step{
 							action   = clone_str("click", allocator),
 							selector = clone_str(used_sel, allocator),
-						})
+						}, allocator)
 						acted = true
 					}
 				}
@@ -995,6 +1023,29 @@ run_explorer_chaos :: proc(
 		}
 	}
 
+	// Drain any held network-race requests before final teardown so late out-of-order crashes are caught!
+	if !has_finding && ic != nil && (net_fault_has_held_requests(ic) || net_fault_has_injected_faults(ic)) {
+		max_wait_ms := max(eff.network_hold_ms, 500) + 300
+		drain_deadline := time.Tick{_nsec = time.tick_now()._nsec + i64(max_wait_ms) * i64(time.Millisecond)}
+		for net_fault_has_held_requests(ic) && time.tick_now()._nsec < drain_deadline._nsec {
+			time.sleep(20 * time.Millisecond)
+		}
+		time.sleep(150 * time.Millisecond)
+		if settle_v, settle_err := driver.eval_string(sess, "'settle'", allocator, 1500); settle_err == .None {
+			delete(settle_v, allocator)
+		}
+		if h, ok := oracle_check(&oc, Oracle_Check_Flags{
+			check_stuck_busy = net_fault_has_injected_faults(ic),
+			stuck_busy_ms    = eff.stuck_busy_ms,
+		}, allocator); ok && h.severity == "error" {
+			found_hit = h
+			has_finding = true
+			hit_step = steps_executed
+		} else if ok {
+			oracle_hit_destroy(&h)
+		}
+	}
+
 	states_discovered := len(visited_states)
 	net_faults: []Chaos_Fault
 	if has_finding && ic != nil {
@@ -1026,15 +1077,20 @@ run_explorer_chaos :: proc(
 	}
 
 	// Prepend any injected network fault mocks (503 / passthrough delay) so repro & shrinker reproduce network crashes.
-	repro_input, _ := make([dynamic]Recorded_Step, 0, len(net_faults) + len(recorded), allocator)
+	repro_input, _ := make([dynamic]Recorded_Step, 0, len(net_faults) + len(recorded) + 1, allocator)
 	defer recorded_steps_destroy(repro_input[:], allocator)
+	max_delay_ms := 0
 	for fl in net_faults {
 		if fl.kind == .Network_Delay && len(fl.url_pattern) > 0 {
+			eff_delay := fl.delay_ms if fl.delay_ms > 0 else eff.network_hold_ms
+			if eff_delay > max_delay_ms {
+				max_delay_ms = eff_delay
+			}
 			_, _ = append(&repro_input, Recorded_Step{
 				action      = clone_str("mock", allocator),
 				url         = clone_str(fl.url_pattern, allocator),
 				method      = clone_str(fl.method, allocator),
-				delay_ms    = fl.delay_ms if fl.delay_ms > 0 else eff.network_hold_ms,
+				delay_ms    = eff_delay,
 				times       = 1,
 				passthrough = true,
 			})
@@ -1051,6 +1107,22 @@ run_explorer_chaos :: proc(
 	}
 	for rs in recorded {
 		_, _ = append(&repro_input, recorded_step_clone(rs, allocator))
+	}
+	if max_delay_ms > 0 {
+		want_wait := max_delay_ms + 150
+		need_wait := true
+		if len(repro_input) > 0 {
+			last := repro_input[len(repro_input) - 1]
+			if last.action == "wait" && last.ms >= want_wait {
+				need_wait = false
+			}
+		}
+		if need_wait {
+			_, _ = append(&repro_input, Recorded_Step{
+				action = clone_str("wait", allocator),
+				ms     = want_wait,
+			})
+		}
 	}
 
 	// Shrink recorded steps (pins step 0 + final step, ddmin middle) & export standard `.e2e.toml`!

@@ -1514,3 +1514,186 @@ test_cpu_profile_filters_mimir_cdp_helpers :: proc(t: ^testing.T) {
 		testing.expect_value(t, hsum.hotspots[0].function_name, "renderList")
 	}
 }
+
+@(test)
+test_node_perf_small_sync_target_not_inlined_out_of_cpu_profile :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, terr := os.make_directory_temp("", "mimir-perf-no-inline-*", alloc)
+	testing.expect_value(t, terr, nil)
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	mod_path, _ := os.join_path({tmp_dir, "fast.mjs"}, alloc)
+	defer delete(mod_path, alloc)
+	mod_src := `export function fastSum() {
+	let s = 0;
+	for (let i = 0; i < 2000; i++) s += i * 3;
+	return s;
+}
+`
+	testing.expect_value(t, os.write_entire_file(mod_path, transmute([]u8)mod_src), nil)
+
+	target := fmt.aprintf("%s#fastSum", mod_path, allocator = alloc)
+	defer delete(target, alloc)
+	targets := [1]string{target}
+
+	rep := run_node_perf(
+		Node_Run_Options{
+			project_root = tmp_dir,
+			cache_dir    = ".mimir/cache",
+			targets      = targets[:],
+			warmup_ms    = 100,
+			time_ms      = 120,
+			cpu_ms       = 250,
+			alloc_ms     = 50,
+			no_leak      = true,
+		},
+		alloc,
+	)
+	defer node_run_report_destroy(&rep)
+	testing.expect(t, rep.ok)
+	testing.expect_value(t, len(rep.results), 1)
+	if len(rep.results) == 1 {
+		r := &rep.results[0]
+		testing.expect(t, r.ok)
+		testing.expect(t, r.has_cpu)
+		testing.expectf(t, len(r.cpu.hotspots) > 0, "expected fastSum in CPU hotspots, got 0 hotspots")
+		if len(r.cpu.hotspots) > 0 {
+			top := r.cpu.hotspots[0]
+			testing.expect_value(t, top.function_name, "fastSum")
+			testing.expectf(t, top.total_pct >= 70.0, "expected fastSum top hotspot >= 70%%, got self=%.1f%% total=%.1f%%", top.self_pct, top.total_pct)
+		}
+	}
+}
+
+@(test)
+test_compare_missing_in_base_populates_curr_p50_and_p_value :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	base_recs := [1]Baseline_Record{
+		{
+			target  = "old.ts#fnA",
+			kind    = "node",
+			p50_ns  = 500.0,
+			samples = []f64{490, 500, 510, 495, 505, 500},
+		},
+	}
+	base := Baseline_Snapshot{
+		info    = Baseline_Info{name = "v1", mode = "node"},
+		records = base_recs[:],
+	}
+	curr_recs := [1]Baseline_Record{
+		{
+			target             = "new.ts#fnB",
+			kind               = "node",
+			p50_ns             = 1234.5,
+			alloc_bytes_per_op = 64.0,
+			gc_pct             = 1.2,
+			samples            = []f64{1200, 1230, 1234.5, 1240, 1250},
+		},
+	}
+
+	rep := compare_against_baseline(&base, curr_recs[:], 5.0, alloc)
+	defer compare_report_destroy(&rep)
+	testing.expect_value(t, len(rep.entries), 1)
+	if len(rep.entries) == 1 {
+		e := rep.entries[0]
+		testing.expect(t, e.missing_in_base)
+		testing.expect_value(t, e.mwu.curr_p50, 1234.5)
+		testing.expect_value(t, e.mwu.p_value, 1.0)
+	}
+
+	jsonl := format_compare_jsonl(&rep, alloc)
+	defer delete(jsonl, alloc)
+	testing.expect(t, strings.contains(jsonl, `"missing_in_base":true`))
+	testing.expect(t, strings.contains(jsonl, `"curr_p50_ns":1234.50`))
+	testing.expect(t, strings.contains(jsonl, `"p_value":1.0000`))
+}
+
+@(test)
+test_v8_profile_excludes_harness_owned_native_builtins_but_keeps_user_builtins :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// CPU profile:
+	// - node 2: harness `handleRunTarget` (worker_url)
+	//   - node 3: `hrtime` (`node:internal/process/per_thread`) -> node 4: `hrtimeBigInt` (native `""`)
+	//   - node 5: `userWork` (`file:///app/bench.js`) -> node 6: `JSON.parse` (native `""`)
+	// - node 7: `__mimir_cdp__.js` -> node 8: `querySelectorAll` (native `""`)
+	cpu_json := `{
+		"nodes": [
+			{"id": 1, "callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": [2, 7]},
+			{"id": 2, "callFrame": {"functionName": "handleRunTarget", "url": "file:///tmp/.mimir-perf-worker.mjs", "lineNumber": 400, "columnNumber": 2}, "children": [3, 5]},
+			{"id": 3, "callFrame": {"functionName": "hrtime", "url": "node:internal/process/per_thread", "lineNumber": 90, "columnNumber": 4}, "children": [4]},
+			{"id": 4, "callFrame": {"functionName": "hrtimeBigInt", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": []},
+			{"id": 5, "callFrame": {"functionName": "userWork", "url": "file:///app/bench.js", "lineNumber": 10, "columnNumber": 0}, "children": [6]},
+			{"id": 6, "callFrame": {"functionName": "JSON.parse", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": []},
+			{"id": 7, "callFrame": {"functionName": "cdpHelper", "url": "__mimir_cdp__.js", "lineNumber": 10, "columnNumber": 0}, "children": [8]},
+			{"id": 8, "callFrame": {"functionName": "querySelectorAll", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": []}
+		],
+		"startTime": 0,
+		"endTime": 10000,
+		"samples": [4, 4, 8, 6, 5],
+		"timeDeltas": [0, 2000, 2000, 2000, 2000]
+	}`
+
+	summary, ok := parse_cpu_profile_json(cpu_json, 10, "file:///tmp/.mimir-perf-worker.mjs", nil, alloc)
+	defer cpu_profile_summary_destroy(&summary)
+	testing.expect(t, ok)
+
+	has_user := false
+	has_json_parse := false
+	for h in summary.hotspots {
+		testing.expect(t, h.function_name != "hrtimeBigInt")
+		testing.expect(t, h.function_name != "hrtime")
+		testing.expect(t, h.function_name != "querySelectorAll")
+		testing.expect(t, h.function_name != "handleRunTarget")
+		if h.function_name == "userWork" { has_user = true }
+		if h.function_name == "JSON.parse" { has_json_parse = true }
+	}
+	testing.expect(t, has_user)
+	testing.expect(t, has_json_parse)
+	// Samples 0, 1, 2 (6000us / 10000us = 60%) belong to harness-owned native builtins -> program_pct.
+	testing.expectf(t, summary.program_pct >= 59.0 && summary.program_pct <= 61.0, "expected ~60%% program overhead, got %.2f%%", summary.program_pct)
+
+	// Heap profile: native allocations directly under harness excluded; native allocations under userWork kept.
+	heap_json := `{
+		"head": {
+			"callFrame": {"functionName": "(root)", "url": "", "lineNumber": -1, "columnNumber": -1},
+			"selfSize": 0,
+			"children": [
+				{
+					"callFrame": {"functionName": "handleRunTarget", "url": "file:///tmp/.mimir-perf-worker.mjs", "lineNumber": 400, "columnNumber": 2},
+					"selfSize": 0,
+					"children": [
+						{
+							"callFrame": {"functionName": "hrtime", "url": "node:internal/process/per_thread", "lineNumber": 90, "columnNumber": 4},
+							"selfSize": 0,
+							"children": [
+								{"callFrame": {"functionName": "BigInt", "url": "", "lineNumber": -1, "columnNumber": -1}, "selfSize": 65536, "children": []}
+							]
+						},
+						{
+							"callFrame": {"functionName": "userWork", "url": "file:///app/bench.js", "lineNumber": 10, "columnNumber": 0},
+							"selfSize": 16384,
+							"children": [
+								{"callFrame": {"functionName": "Array", "url": "", "lineNumber": -1, "columnNumber": -1}, "selfSize": 32768, "children": []}
+							]
+						}
+					]
+				}
+			]
+		}
+	}`
+	hsum, hok := parse_heap_profile_json(heap_json, 10.0, 1.0, 10, "file:///tmp/.mimir-perf-worker.mjs", nil, alloc)
+	defer heap_profile_summary_destroy(&hsum)
+	testing.expect(t, hok)
+	testing.expect_value(t, len(hsum.hotspots), 2)
+	for h in hsum.hotspots {
+		testing.expect(t, h.function_name != "BigInt")
+		testing.expect(t, h.function_name != "hrtime")
+	}
+	testing.expect_value(t, hsum.total_bytes, 49152.0)
+}

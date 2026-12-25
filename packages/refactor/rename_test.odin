@@ -1493,3 +1493,383 @@ test_rename_auto_formats_with_workspace_fmt_config :: proc(t: ^testing.T) {
 	testing.expect(t, fres.ok, "formatter must succeed on renamed output")
 	testing.expect_value(t, got, fres.output)
 }
+
+// =============================================================================
+// BUG-4A-1: Class Member Rename (Static, Subclass override/super/this, Typed Instances)
+// =============================================================================
+
+@(test)
+test_rename_class_member_static_subclass_and_typed_instances :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "cls-member-full")
+	defer _cleanup_temp_ws(root)
+
+	// Part 1: Static member across same-file, direct import, aliased import, and subclass.
+	_write_ws_file(
+		t,
+		root,
+		"src/math_util.ts",
+		"export class MathUtil {\n" +
+		"\tstatic square(n: number) { return n * n; }\n" +
+		"\tstatic quad(n: number) { return this.square(MathUtil.square(n)); }\n" +
+		"}\n" +
+		"export const sameFileStatic = MathUtil.square(4);\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/math_consumer.ts",
+		"import { MathUtil, MathUtil as M } from \"./math_util\";\n" +
+		"export class SubUtil extends MathUtil {\n" +
+		"\tstatic override square(n: number) { return super.square(n); }\n" +
+		"}\n" +
+		"export const a = MathUtil.square(2) + M.square(3) + SubUtil.square(5);\n",
+	)
+
+	res1, err1 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/math_util.ts#MathUtil.square",
+		new_name     = "pow2",
+	}, context.allocator)
+	defer rename_result_destroy(&res1)
+	testing.expect_value(t, err1, Rename_Error.None)
+	testing.expect_value(t, len(res1.skipped_heuristic), 0)
+
+	got_mu := _read_ws_file(t, root, "src/math_util.ts")
+	defer delete(got_mu, context.allocator)
+	testing.expect(t, strings.contains(got_mu, "static pow2(n: number)"))
+	testing.expect(t, strings.contains(got_mu, "this.pow2(MathUtil.pow2(n))"))
+	testing.expect(t, strings.contains(got_mu, "MathUtil.pow2(4)"))
+
+	got_mc := _read_ws_file(t, root, "src/math_consumer.ts")
+	defer delete(got_mc, context.allocator)
+	testing.expect(t, strings.contains(got_mc, "static override pow2(n: number) { return super.pow2(n); }"))
+	testing.expect(t, strings.contains(got_mc, "MathUtil.pow2(2) + M.pow2(3) + SubUtil.pow2(5)"))
+
+	// Part 2: Instance member with subclass override + super.m() + this.m() + typed instances + untyped heuristic kept!
+	_write_ws_file(
+		t,
+		root,
+		"src/base_calc.ts",
+		"export class BaseCalc {\n" +
+		"\tcompute(x: number): number { return x + 1; }\n" +
+		"\trun(x: number): number { return this.compute(x); }\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/derived_calc.ts",
+		"import { BaseCalc } from \"./base_calc\";\n" +
+		"export class DerivedCalc extends BaseCalc {\n" +
+		"\toverride compute(x: number): number { return super.compute(x) * 2; }\n" +
+		"\tdoubleRun(x: number): number { return this.compute(x); }\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/calc_app.ts",
+		"import { BaseCalc } from \"./base_calc\";\n" +
+		"import { DerivedCalc } from \"./derived_calc\";\n" +
+		"const b = new BaseCalc();\n" +
+		"const d = new DerivedCalc();\n" +
+		"export function useTyped(c: BaseCalc, untyped: any) {\n" +
+		"\treturn b.compute(1) + d.compute(2) + c.compute(3) + untyped.compute(4);\n" +
+		"}\n",
+	)
+
+	res2, err2 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/base_calc.ts#BaseCalc.compute",
+		new_name     = "calculate",
+	}, context.allocator)
+	defer rename_result_destroy(&res2)
+	testing.expect_value(t, err2, Rename_Error.None)
+
+	got_base := _read_ws_file(t, root, "src/base_calc.ts")
+	defer delete(got_base, context.allocator)
+	testing.expect(t, strings.contains(got_base, "calculate(x: number): number"))
+	testing.expect(t, strings.contains(got_base, "this.calculate(x)"))
+
+	got_der := _read_ws_file(t, root, "src/derived_calc.ts")
+	defer delete(got_der, context.allocator)
+	testing.expect(t, strings.contains(got_der, "override calculate(x: number): number { return super.calculate(x) * 2; }"))
+	testing.expect(t, strings.contains(got_der, "this.calculate(x)"))
+
+	got_app := _read_ws_file(t, root, "src/calc_app.ts")
+	defer delete(got_app, context.allocator)
+	testing.expect(t, strings.contains(got_app, "b.calculate(1) + d.calculate(2) + c.calculate(3) + untyped.compute(4)"))
+
+	// BUG-4A-5: Already-rewritten `b.compute`/`d.compute`/`c.compute` on line 6 MUST be filtered out,
+	// while the separate untyped `untyped.compute` on the EXACT SAME LINE 6 MUST remain in `skipped_heuristic`!
+	testing.expect_value(t, len(res2.skipped_heuristic), 1)
+	if len(res2.skipped_heuristic) == 1 {
+		testing.expect_value(t, res2.skipped_heuristic[0].rel_path, "src/calc_app.ts")
+		testing.expect_value(t, res2.skipped_heuristic[0].line, i64(6))
+	}
+}
+
+// =============================================================================
+// BUG-4A-2: TS Constructor Parameter Property (`constructor(public id: number)`)
+// =============================================================================
+
+@(test)
+test_rename_ts_constructor_parameter_property :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "ctor-param-prop")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"src/user.ts",
+		"export class User {\n" +
+		"\tconstructor(public id: number, private readonly label: string) {\n" +
+		"\t\tconsole.log(id, this.id, this.label);\n" +
+		"\t}\n" +
+		"\tgetId() { return this.id; }\n" +
+		"\tgetLabel() { return this.label; }\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/use_user.ts",
+		"import { User } from \"./user\";\n" +
+		"const u = new User(1, \"admin\");\n" +
+		"export const uid = u.id;\n",
+	)
+
+	// 1. Rename `public id` via `file:line:col` pointing at `id` on line 2 col 21!
+	res1, err1 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/user.ts:2:21",
+		new_name     = "userId",
+	}, context.allocator)
+	defer rename_result_destroy(&res1)
+	testing.expect_value(t, err1, Rename_Error.None)
+
+	got_u := _read_ws_file(t, root, "src/user.ts")
+	defer delete(got_u, context.allocator)
+	testing.expect(t, strings.contains(got_u, "constructor(public userId: number, private readonly label: string)"))
+	testing.expect(t, strings.contains(got_u, "console.log(userId, this.userId, this.label)"))
+	testing.expect(t, strings.contains(got_u, "return this.userId;"))
+
+	got_use := _read_ws_file(t, root, "src/use_user.ts")
+	defer delete(got_use, context.allocator)
+	testing.expect(t, strings.contains(got_use, "export const uid = u.userId;"))
+
+	// 2. Rename `private readonly label` via `#User.label` qualname!
+	res2, err2 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/user.ts#User.label",
+		new_name     = "displayName",
+	}, context.allocator)
+	defer rename_result_destroy(&res2)
+	testing.expect_value(t, err2, Rename_Error.None)
+
+	got_u2 := _read_ws_file(t, root, "src/user.ts")
+	defer delete(got_u2, context.allocator)
+	testing.expect(t, strings.contains(got_u2, "private readonly displayName: string"))
+	testing.expect(t, strings.contains(got_u2, "this.displayName"))
+}
+
+// =============================================================================
+// BUG-4A-3 & BUG-4A-4: `TSImportType` + Dynamic `await import(...)`
+// =============================================================================
+
+@(test)
+test_rename_ts_import_type_and_dynamic_await_import :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "imptype-dynimp")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(t, root, "src/types.ts", "export interface MyType { val: number; }\n")
+	_write_ws_file(
+		t,
+		root,
+		"src/use_type.ts",
+		"export type Alias = import(\"./types\").MyType;\n",
+	)
+
+	res1, err1 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/types.ts#MyType",
+		new_name     = "RenamedType",
+	}, context.allocator)
+	defer rename_result_destroy(&res1)
+	testing.expect_value(t, err1, Rename_Error.None)
+
+	got_ut := _read_ws_file(t, root, "src/use_type.ts")
+	defer delete(got_ut, context.allocator)
+	testing.expect_value(t, got_ut, "export type Alias = import(\"./types\").RenamedType;\n")
+
+	// Dynamic `await import("./math")` + `(await import("./math")).add` + destructured + `.then(...)`!
+	_write_ws_file(t, root, "src/math.ts", "export function add(a: number, b: number) { return a + b; }\n")
+	_write_ws_file(
+		t,
+		root,
+		"src/loader.ts",
+		"export async function load() {\n" +
+		"\tconst mod = await import(\"./math\");\n" +
+		"\tconst { add } = await import(\"./math\");\n" +
+		"\tconst x = mod.add(1, 2) + add(3, 4) + (await import(\"./math\")).add(5, 6);\n" +
+		"\tconst y = await import(\"./math\").then((m) => m.add(7, 8));\n" +
+		"\treturn x + y;\n" +
+		"}\n",
+	)
+
+	res2, err2 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/math.ts#add",
+		new_name     = "sumNumbers",
+	}, context.allocator)
+	defer rename_result_destroy(&res2)
+	testing.expect_value(t, err2, Rename_Error.None)
+
+	got_ld := _read_ws_file(t, root, "src/loader.ts")
+	defer delete(got_ld, context.allocator)
+	testing.expect(t, strings.contains(got_ld, "mod.sumNumbers(1, 2)"))
+	testing.expect(t, strings.contains(got_ld, "const { sumNumbers: add } = await import(\"./math\");"))
+	testing.expect(t, strings.contains(got_ld, "(await import(\"./math\")).sumNumbers(5, 6)"))
+	testing.expect(t, strings.contains(got_ld, "m.sumNumbers(7, 8)"))
+	testing.expect_value(t, len(res2.skipped_heuristic), 0)
+}
+
+// =============================================================================
+// BUG-4A-6: Interface Properties (`UserProfile.email`) by `#qualname` and `file:line:col`
+// =============================================================================
+
+@(test)
+test_rename_interface_property_qualname_and_loc :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "iface-prop")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(
+		t,
+		root,
+		"src/types.ts",
+		"export interface UserProfile {\n" +
+		"\temail: string;\n" +
+		"\trole: string;\n" +
+		"}\n" +
+		"export interface AdminProfile extends UserProfile {\n" +
+		"\tlevel: number;\n" +
+		"}\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/profile.ts",
+		"import type { UserProfile, AdminProfile } from \"./types\";\n" +
+		"export class Account implements UserProfile {\n" +
+		"\temail = \"a@b.c\";\n" +
+		"\trole = \"user\";\n" +
+		"\tgetEmail() { return this.email; }\n" +
+		"}\n" +
+		"export function makeProfile(email: string): UserProfile {\n" +
+		"\treturn { email, role: \"member\" };\n" +
+		"}\n" +
+		"export function readProfile(u: UserProfile, a: AdminProfile, raw: any) {\n" +
+		"\tconst lit: UserProfile = { email: \"x@y.z\", role: \"admin\" };\n" +
+		"\tconst { email } = u;\n" +
+		"\treturn u.email + a.email + lit.email + email + raw.email;\n" +
+		"}\n",
+	)
+
+	// 1. Rename `UserProfile.email` -> `contactEmail` via `#qualname`!
+	res1, err1 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/types.ts#UserProfile.email",
+		new_name     = "contactEmail",
+	}, context.allocator)
+	defer rename_result_destroy(&res1)
+	testing.expect_value(t, err1, Rename_Error.None)
+
+	got_t := _read_ws_file(t, root, "src/types.ts")
+	defer delete(got_t, context.allocator)
+	testing.expect(t, strings.contains(got_t, "contactEmail: string;"))
+
+	got_p := _read_ws_file(t, root, "src/profile.ts")
+	defer delete(got_p, context.allocator)
+	testing.expect(t, strings.contains(got_p, "contactEmail = \"a@b.c\";"))
+	testing.expect(t, strings.contains(got_p, "return this.contactEmail;"))
+	testing.expect(t, strings.contains(got_p, "return { contactEmail: email, role: \"member\" };"))
+	testing.expect(t, strings.contains(got_p, "const lit: UserProfile = { contactEmail: \"x@y.z\", role: \"admin\" };"))
+	testing.expect(t, strings.contains(got_p, "const { contactEmail: email } = u;"))
+	testing.expect(t, strings.contains(got_p, "u.contactEmail + a.contactEmail + lit.contactEmail + email + raw.email"))
+
+	// Only untyped `raw.email` should remain in `skipped_heuristic`!
+	testing.expect_value(t, len(res1.skipped_heuristic), 1)
+
+	// 2. Rename `UserProfile.role` -> `userRole` via `file:line:col` (line 3 col 2)!
+	res2, err2 := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/types.ts:3:2",
+		new_name     = "userRole",
+	}, context.allocator)
+	defer rename_result_destroy(&res2)
+	testing.expect_value(t, err2, Rename_Error.None)
+
+	got_t2 := _read_ws_file(t, root, "src/types.ts")
+	defer delete(got_t2, context.allocator)
+	testing.expect(t, strings.contains(got_t2, "userRole: string;"))
+
+	got_p2 := _read_ws_file(t, root, "src/profile.ts")
+	defer delete(got_p2, context.allocator)
+	testing.expect(t, strings.contains(got_p2, "userRole = \"user\";"))
+	testing.expect(t, strings.contains(got_p2, "userRole: \"member\""))
+}
+
+// =============================================================================
+// BUG-4A-7: CSS Custom Property Rename via JS/TS/Astro/Svelte ES `import`
+// =============================================================================
+
+@(test)
+test_rename_css_var_imported_via_es_import_in_astro_and_svelte :: proc(t: ^testing.T) {
+	root := _make_temp_ws(t, "css-es-import")
+	defer _cleanup_temp_ws(root)
+
+	_write_ws_file(t, root, "src/styles/tokens.css", ":root {\n\t--brand-primary: #3b82f6;\n}\n")
+	_write_ws_file(
+		t,
+		root,
+		"src/pages/Home.astro",
+		"---\nimport \"../styles/tokens.css\";\n---\n<h1 class=\"title\">Hi</h1>\n<style>\n.title { color: var(--brand-primary); }\n</style>\n",
+	)
+	_write_ws_file(
+		t,
+		root,
+		"src/App.svelte",
+		"<script lang=\"ts\">\nimport \"./styles/tokens.css\";\n</script>\n<p class=\"lead\">Hi</p>\n<style>\n.lead { color: var(--brand-primary); }\n</style>\n",
+	)
+	_write_ws_file(t, root, "src/unrelated.css", ".other { color: var(--brand-primary); }\n")
+
+	res, err := run_rename(Rename_Options{
+		project_root = root,
+		target       = "src/styles/tokens.css#--brand-primary",
+		new_name     = "--accent-main",
+	}, context.allocator)
+	defer rename_result_destroy(&res)
+	testing.expect_value(t, err, Rename_Error.None)
+
+	got_tok := _read_ws_file(t, root, "src/styles/tokens.css")
+	defer delete(got_tok, context.allocator)
+	testing.expect(t, strings.contains(got_tok, "--accent-main: #3b82f6;"))
+
+	got_astro := _read_ws_file(t, root, "src/pages/Home.astro")
+	defer delete(got_astro, context.allocator)
+	testing.expect(t, strings.contains(got_astro, "var(--accent-main)"))
+
+	got_sv := _read_ws_file(t, root, "src/App.svelte")
+	defer delete(got_sv, context.allocator)
+	testing.expect(t, strings.contains(got_sv, "var(--accent-main)"))
+
+	got_unrel := _read_ws_file(t, root, "src/unrelated.css")
+	defer delete(got_unrel, context.allocator)
+	testing.expect(t, strings.contains(got_unrel, "var(--brand-primary)"))
+
+	// Only `src/unrelated.css` should remain in `skipped_heuristic`!
+	testing.expect_value(t, len(res.skipped_heuristic), 1)
+	if len(res.skipped_heuristic) == 1 {
+		testing.expect_value(t, res.skipped_heuristic[0].rel_path, "src/unrelated.css")
+	}
+}

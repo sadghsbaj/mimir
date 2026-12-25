@@ -3,6 +3,7 @@ package lint_type_aware
 
 import "core:math"
 import "core:strings"
+import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
@@ -130,7 +131,7 @@ _eval_unnarrowed_member_type :: proc(
 	case ^ast.Computed_Member_Expr:
 		if e != nil {
 			_, opt_u, obj_changed := _eval_unnarrowed_member_type(ctx, e.object, depth + 1)
-			if obj_changed || _base_is_closure_mutated_prop_root(ctx, e.object) {
+			if obj_changed || _in_async_after_await(ctx) || _base_is_closure_mutated_prop_root(ctx, e.object) {
 				return ct.TYPE_UNKNOWN, opt_u || e.optional, true
 			}
 		}
@@ -138,7 +139,7 @@ _eval_unnarrowed_member_type :: proc(
 	case ^ast.Private_Field_Expr:
 		if e != nil {
 			_, opt_u, obj_changed := _eval_unnarrowed_member_type(ctx, e.object, depth + 1)
-			if obj_changed || _base_is_closure_mutated_prop_root(ctx, e.object) {
+			if obj_changed || _in_async_after_await(ctx) || _base_is_closure_mutated_prop_root(ctx, e.object) {
 				return ct.TYPE_UNKNOWN, opt_u || e.optional, true
 			}
 		}
@@ -161,6 +162,14 @@ _eval_unnarrowed_member_type :: proc(
 
 @(private = "file", require_results)
 _base_is_closure_mutated_prop_root :: proc(ctx: ^_Lint_Ctx, expr: ast.Expr) -> bool {
+	if len(ctx.closure_mutated_this_spans) > 0 && _expr_member_root_is_this(expr) {
+		expr_pos := ast.expr_span(expr).start
+		for this_sp in ctx.closure_mutated_this_spans {
+			if expr_pos >= this_sp.start && expr_pos <= this_sp.end {
+				return true
+			}
+		}
+	}
 	if len(ctx.closure_mutated_prop_roots) == 0 {
 		return false
 	}
@@ -185,7 +194,7 @@ _eval_unnarrowed_static_member :: proc(
 		return ct.TYPE_NONE, false, false
 	}
 	obj_t, opt_u, obj_changed := _eval_unnarrowed_member_type(ctx, e.object, depth + 1)
-	prop_mut := _base_is_closure_mutated_prop_root(ctx, e.object)
+	prop_mut := _in_async_after_await(ctx) || _base_is_closure_mutated_prop_root(ctx, e.object)
 	if !obj_changed && !prop_mut {
 		return unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, e)), false, false
 	}
@@ -421,8 +430,24 @@ _eval_cond_facts :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr, depth: int = 0) ->
 			return out
 		}
 
+	case ^ast.Unary_Expr:
+		if e != nil && e.op == .Logical_Not {
+			arg_f := _eval_cond_facts(ctx, e.argument, depth + 1)
+			if .Opaque in arg_f {
+				return {.Opaque}
+			}
+			out := _Cond_Facts{.Can_Be_Non_Nullish}
+			if .Can_Be_Falsy in arg_f {
+				out += {.Can_Be_Truthy}
+			}
+			if .Can_Be_Truthy in arg_f {
+				out += {.Can_Be_Falsy, .Can_Be_Falsy_Non_Nullish}
+			}
+			return out
+		}
+
 	case ^ast.Chain_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
-		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 || len(ctx.annotated_nullable_syms) > 0 {
+		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 || len(ctx.annotated_nullable_syms) > 0 || len(ctx.closure_mutated_this_spans) > 0 || _in_async_after_await(ctx) {
 			mt, opt_u, changed := _eval_unnarrowed_member_type(ctx, inner, depth + 1)
 			if changed {
 				facts := _facts_from_type(ta, ctx.chk, mt)
@@ -466,18 +491,22 @@ _check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_te
 		return
 	}
 
-	// FP GUARD: Avoid cascading duplicate diagnostics on `if (a && b)` / `a || b || c` when
-	// `left` itself already triggers `_check_unnecessary_cond_expr` inside the `Logical_Expr` visit.
-	if log_e, is_log := inner.(^ast.Logical_Expr); is_log && log_e != nil {
+	// FP GUARD: Avoid cascading duplicate diagnostics on `if (a && b)` / `if (a || b)`
+	// (and negated `if (!(a && b))`) when `left` itself is already always-truthy or always-falsy
+	// (already reported on `left` during the `Logical_Expr` visit).
+	dedup_e := inner
+	for _ in 0 ..< 16 {
+		if u, is_u := dedup_e.(^ast.Unary_Expr); is_u && u != nil && u.op == .Logical_Not {
+			dedup_e = ast.expr_without_parens(u.argument)
+			continue
+		}
+		break
+	}
+	if log_e, is_log := dedup_e.(^ast.Logical_Expr); is_log && log_e != nil {
 		if log_e.op == .And || log_e.op == .Or {
 			left_f := _eval_cond_facts(ctx, log_e.left)
-			if .Opaque not_in left_f {
-				if log_e.op == .And && (.Can_Be_Truthy not_in left_f) {
-					return
-				}
-				if log_e.op == .Or && (.Can_Be_Falsy not_in left_f) {
-					return
-				}
+			if .Opaque not_in left_f && ((.Can_Be_Truthy not_in left_f) || (.Can_Be_Falsy not_in left_f)) {
+				return
 			}
 		}
 	}
@@ -489,12 +518,22 @@ _check_unnecessary_cond_expr :: proc(ctx: ^_Lint_Ctx, cond: ast.Expr, is_loop_te
 		return
 	}
 
-	// Avoid duplicate noise on `if (promise)` when `ts/no-misused-promises` already reports it.
+	// Avoid duplicate noise on `if (promise)` / `if (!promise)` when `ts/no-misused-promises` already reports it.
 	if ctx.en_misused_promises {
 		ta := &ctx.chk.store
-		raw_cur := unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, cond))
-		if !is_opaque_or_unresolved(ta, raw_cur) && is_promise_like_all(ta, ctx.chk, raw_cur) {
-			return
+		check_e := inner
+		for _ in 0 ..< 16 {
+			if u, is_u := check_e.(^ast.Unary_Expr); is_u && u != nil && u.op == .Logical_Not {
+				check_e = ast.expr_without_parens(u.argument)
+				continue
+			}
+			break
+		}
+		if check_e != nil {
+			raw_cur := unwrap_query_type(ctx.chk, query_expr_type(ctx.chk, ctx.file_id, check_e))
+			if !is_opaque_or_unresolved(ta, raw_cur) && is_promise_like_all(ta, ctx.chk, raw_cur) {
+				return
+			}
 		}
 	}
 
@@ -624,6 +663,10 @@ _classify_nullish_literal :: proc "contextless" (raw_expr: ast.Expr) -> _Nullish
 		}
 	case ^ast.Ident_Ref:
 		if e != nil && e.name == "undefined" {
+			return .Undefined
+		}
+	case ^ast.Unary_Expr:
+		if e != nil && e.op == .Void {
 			return .Undefined
 		}
 	}
@@ -794,7 +837,7 @@ _resolve_nullish_cmp_operand_type :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -
 			}
 		}
 	case ^ast.Chain_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
-		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 || len(ctx.annotated_nullable_syms) > 0 {
+		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 || len(ctx.annotated_nullable_syms) > 0 || len(ctx.closure_mutated_this_spans) > 0 || _in_async_after_await(ctx) {
 			mt, opt_u, changed := _eval_unnarrowed_member_type(ctx, inner)
 			if changed {
 				if is_opaque_or_unresolved(ta, mt) {
@@ -1444,6 +1487,12 @@ _check_switch_exhaustiveness :: proc(ctx: ^_Lint_Ctx, sw: ^ast.Switch_Stmt) {
 	if is_opaque_or_unresolved(ta, disc_t) {
 		return
 	}
+	// FP GUARD: `switch (true)` / `switch (false)` is an idiomatic condition-dispatch table,
+	// not an incomplete union match.
+	disc_reg := ct.get_regular_type(ta, unwrap_query_type(ctx.chk, disc_t))
+	if disc_reg == ct.TYPE_TRUE || disc_reg == ct.TYPE_FALSE {
+		return
+	}
 
 	members, m_err := make([dynamic]ct.Type_Id, 0, 8, ctx.work_alloc)
 	if m_err != .None {
@@ -1520,14 +1569,37 @@ _check_switch_exhaustiveness :: proc(ctx: ^_Lint_Ctx, sw: ^ast.Switch_Stmt) {
 	)
 }
 
-// Resolve a `case <expr>:` literal type, including unary `-<number>` literals.
+// Resolve a `case <expr>:` literal type, including unary `-<number>` and `-<bigint>` literals.
 @(private = "file", require_results)
 _resolve_switch_case_type :: proc(ctx: ^_Lint_Ctx, test: ast.Expr) -> ct.Type_Id {
 	inner := ast.expr_without_parens(test)
 	if u, is_unary := inner.(^ast.Unary_Expr); is_unary && u != nil && u.op == .Unary_Negation {
-		if num, is_num := ast.expr_without_parens(u.argument).(^ast.Numeric_Literal); is_num && num != nil {
+		arg_inner := ast.expr_without_parens(u.argument)
+		if num, is_num := arg_inner.(^ast.Numeric_Literal); is_num && num != nil {
 			lit, _ := ct.make_number_literal(&ctx.chk.store, -num.value)
 			return lit
+		}
+		if bi, is_bi := arg_inner.(^ast.BigInt_Literal); is_bi && bi != nil {
+			raw := bi.value
+			if raw != "0" {
+				b, err := strings.builder_make(0, len(raw) + 1, arena.allocator(&ctx.chk.arena))
+				if err == nil {
+					strings.write_byte(&b, '-')
+					strings.write_string(&b, raw)
+					raw = strings.to_string(b)
+				}
+			}
+			atom, ok := _lookup_atom(ctx.chk, raw)
+			if !ok {
+				if local_a, i_err := str.interner_intern_slice(&ctx.chk.interner, raw); i_err == nil {
+					atom = str.Atom(ctx.chk.pb_atom_count + u32(local_a))
+					ok = true
+				}
+			}
+			if ok {
+				lit, _ := ct.make_bigint_literal(&ctx.chk.store, atom, raw)
+				return lit
+			}
 		}
 	}
 	return query_expr_type(ctx.chk, ctx.file_id, test)
@@ -1554,6 +1626,22 @@ _check_base_to_string_call :: proc(ctx: ^_Lint_Ctx, call: ^ast.Call_Expr) {
 	}
 	callee := ast.expr_without_parens(call.callee)
 	if id, is_id := callee.(^ast.Ident_Ref); is_id && id != nil && id.name == "String" {
+		// FP GUARD: Do not flag calls to a locally shadowed `String` parameter/variable/function.
+		if ctx.chk != nil && ctx.chk.pb != nil {
+			if atom, ok := _lookup_atom(ctx.chk, "String"); ok {
+				sym_id := binder.resolve_name(ctx.chk.pb, ctx.file_id, id.id, atom, binder.SYMBOL_VALUE_MASK)
+				if sym_id != binder.SYMBOL_ID_NONE {
+					canon := binder.get_canonical_symbol(ctx.chk.pb, sym_id)
+					if gsym, has_g := binder.symbol_table_pool_get(&ctx.chk.pb.tables, ctx.chk.pb.globals, atom); has_g {
+						if canon != binder.get_canonical_symbol(ctx.chk.pb, gsym) {
+							return
+						}
+					} else {
+						return
+					}
+				}
+			}
+		}
 		if len(call.arguments) >= 1 {
 			if arg_e, ok := ast.argument_as_expr(call.arguments[0]); ok {
 				_check_base_to_string_expr(ctx, arg_e)
@@ -1758,8 +1846,10 @@ _check_unnecessary_type_assertion :: proc(ctx: ^_Lint_Ctx, wctx: ^ast.Walk_Ctx, 
 	// or `{...}` as an arrow body, wrap the inner expression in `(` ... `)` atomically.
 	if has_fix && _prefix_deletion_needs_parens(wctx, e, e.expression) {
 		if inner_span.start < e.span.end {
+			need_asi := ctx.sf != nil && _prefix_deletion_needs_asi_semi(wctx, ctx.sf.text, e, e.span.start, '(')
+			open_repl := ";(" if need_asi else "("
 			edits := [2]diag.Fix_Edit{
-				{span = sp.from_bounds(e.span.start, inner_span.start), replacement = "("},
+				{span = sp.from_bounds(e.span.start, inner_span.start), replacement = open_repl},
 				{span = sp.empty_at(e.span.end), replacement = ")"},
 			}
 			_emit_rule_diag_multi(
@@ -1785,8 +1875,16 @@ _check_unnecessary_type_assertion :: proc(ctx: ^_Lint_Ctx, wctx: ^ast.Walk_Ctx, 
 		return
 	}
 
-	// Prevent token/operator pasting on `return<number>n` -> `return n`, `a-<number>-x` -> `a -x`, etc.
-	repl := _deletion_replacement(ctx.sf.text, e.span.start, inner_span.start) if (has_fix && ctx.sf != nil) else ""
+	// Prevent token/operator pasting and ASI token-joining on `<T>(n + 1)` after unterminated statements.
+	repl := ""
+	if has_fix && ctx.sf != nil {
+		if int(inner_span.start) < len(ctx.sf.text) &&
+			_prefix_deletion_needs_asi_semi(wctx, ctx.sf.text, e, e.span.start, ctx.sf.text[inner_span.start]) {
+			repl = ";"
+		} else {
+			repl = _deletion_replacement(ctx.sf.text, e.span.start, inner_span.start)
+		}
+	}
 	fix_edit := diag.Fix_Edit{
 		span        = sp.from_bounds(e.span.start, inner_span.start),
 		replacement = repl,
@@ -1843,7 +1941,7 @@ _is_redundant_assertion_types :: proc(
 	// (e.g. `[] as string[]`, `["a", 1] as [string, number]`, `((x) => x) as (s: string) => string`,
 	// `{ kind: "a" } as { kind: "a" | "b" }`), because the checker caches the contextually typed
 	// result on the inner expression, and removing `as T` changes its inferred type or breaks TS.
-	if _expr_is_contextually_typed_by_assertion(ta, expr, target_reg, 0) {
+	if _expr_is_contextually_typed_by_assertion(ctx, expr, target_reg, 0) {
 		return false
 	}
 
@@ -2061,7 +2159,7 @@ _resolve_assertion_expr_type :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -> ct.
 			return decl_t
 		}
 	case ^ast.Chain_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
-		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 || len(ctx.annotated_nullable_syms) > 0 {
+		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 || len(ctx.annotated_nullable_syms) > 0 || len(ctx.closure_mutated_this_spans) > 0 || _in_async_after_await(ctx) {
 			mt, opt_u, changed := _eval_unnarrowed_member_type(ctx, inner)
 			if changed {
 				if is_opaque_or_unresolved(ta, mt) {
@@ -2125,15 +2223,64 @@ _type_is_or_contains_tuple :: proc "contextless" (ta: ^ct.Type_Store, tid: ct.Ty
 }
 
 @(private = "file", require_results)
-_expr_is_contextually_typed_by_assertion :: proc "contextless" (
-	ta: ^ct.Type_Store,
+_callee_has_generic_sig :: proc(ctx: ^_Lint_Ctx, callee: ast.Expr, is_construct: bool) -> bool {
+	if ctx == nil || callee == nil {
+		return false
+	}
+	ta := &ctx.chk.store
+	callee_t := query_expr_type(ctx.chk, ctx.file_id, callee)
+	if is_any_or_unknown_or_error(ta, callee_t) {
+		return false
+	}
+	sigs, s_err := make([dynamic]ct.Sig_Id, 0, 4, ctx.work_alloc)
+	if s_err != .None {
+		return false
+	}
+	defer delete(sigs)
+
+	if is_construct {
+		collect_construct_signatures(ctx.chk, callee_t, &sigs)
+	} else {
+		collect_callee_signatures(ctx.chk, callee_t, &sigs)
+	}
+	for sid in sigs {
+		if sig := ct.store_signature(ta, sid); sig != nil && len(sig.type_params) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_call_args_have_contextual_expr :: proc(
+	ctx: ^_Lint_Ctx,
+	args: []ast.Argument,
+	target_reg: ct.Type_Id,
+	depth: int,
+) -> bool {
+	for arg in args {
+		arg_e, ok := ast.argument_as_expr(arg)
+		if !ok || arg_e == nil {
+			continue
+		}
+		if _expr_is_contextually_typed_by_assertion(ctx, arg_e, target_reg, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_is_contextually_typed_by_assertion :: proc(
+	ctx: ^_Lint_Ctx,
 	raw_expr: ast.Expr,
 	target_reg: ct.Type_Id,
 	depth: int,
 ) -> bool {
-	if raw_expr == nil || depth >= 8 {
+	if ctx == nil || raw_expr == nil || depth >= 8 {
 		return false
 	}
+	ta := &ctx.chk.store
 	inner := ast.expr_without_parens(raw_expr)
 	if inner == nil {
 		return false
@@ -2154,7 +2301,7 @@ _expr_is_contextually_typed_by_assertion :: proc "contextless" (
 		// Array literals with nested literals/objects/arrays/functions/spreads receive contextual element typing.
 		for elem in e.elements {
 			if el, is_expr := ast.array_elem_as_expr(elem); is_expr {
-				if _is_literal_expr(el) || _expr_is_contextually_typed_by_assertion(ta, el, target_reg, depth + 1) {
+				if _is_literal_expr(el) || _expr_is_contextually_typed_by_assertion(ctx, el, target_reg, depth + 1) {
 					return true
 				}
 			} else {
@@ -2183,14 +2330,83 @@ _expr_is_contextually_typed_by_assertion :: proc "contextless" (
 	case ^ast.Template_Literal:
 		return e != nil
 
+	case ^ast.Call_Expr:
+		if e == nil {
+			return false
+		}
+		// Generic call without explicit type args (`identity([]) as string[]`, `create() as string`,
+		// `parse("x") as { id: number }`, `Promise.resolve([]) as Promise<string[]>`,
+		// `[1, 2].map(() => []) as string[][]`) or call with contextually typed args receives
+		// contextual return-type inference from the outer `as T` / `<T>` assertion!
+		if e.type_arguments == nil {
+			if _callee_has_generic_sig(ctx, e.callee, is_construct = false) {
+				return true
+			}
+			if _call_args_have_contextual_expr(ctx, e.arguments, target_reg, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^ast.New_Expr:
+		if e == nil {
+			return false
+		}
+		// Generic constructor without explicit type args (`new Set() as Set<string>`) or
+		// contextually typed constructor args receives contextual type inference from `as T`.
+		if e.type_arguments == nil {
+			if _callee_has_generic_sig(ctx, e.callee, is_construct = true) {
+				return true
+			}
+			if _call_args_have_contextual_expr(ctx, e.arguments, target_reg, depth + 1) {
+				return true
+			}
+		}
+		return false
+
+	case ^ast.Tagged_Template_Expr:
+		if e == nil {
+			return false
+		}
+		if e.type_arguments == nil {
+			if _callee_has_generic_sig(ctx, e.tag, is_construct = false) {
+				return true
+			}
+			if e.quasi != nil {
+				for sub in e.quasi.expressions {
+					if _expr_is_contextually_typed_by_assertion(ctx, sub, target_reg, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+
+	case ^ast.Await_Expr:
+		if e == nil {
+			return false
+		}
+		// `(await fetchJson()) as { name: string }`: checker pushes `Promise<T>` contextual type
+		// into the awaited call expression!
+		return _expr_is_contextually_typed_by_assertion(ctx, e.argument, target_reg, depth + 1)
+
+	case ^ast.Chain_Expr:
+		if e == nil {
+			return false
+		}
+		if call, is_call := e.expression.(^ast.Call_Expr); is_call && call != nil {
+			return _expr_is_contextually_typed_by_assertion(ctx, call, target_reg, depth + 1)
+		}
+		return false
+
 	case ^ast.Conditional_Expr:
 		if e == nil {
 			return false
 		}
 		return _is_literal_expr(e.consequent) ||
 			_is_literal_expr(e.alternate) ||
-			_expr_is_contextually_typed_by_assertion(ta, e.consequent, target_reg, depth + 1) ||
-			_expr_is_contextually_typed_by_assertion(ta, e.alternate, target_reg, depth + 1)
+			_expr_is_contextually_typed_by_assertion(ctx, e.consequent, target_reg, depth + 1) ||
+			_expr_is_contextually_typed_by_assertion(ctx, e.alternate, target_reg, depth + 1)
 
 	case ^ast.Logical_Expr:
 		if e == nil {
@@ -2198,8 +2414,8 @@ _expr_is_contextually_typed_by_assertion :: proc "contextless" (
 		}
 		return _is_literal_expr(e.left) ||
 			_is_literal_expr(e.right) ||
-			_expr_is_contextually_typed_by_assertion(ta, e.left, target_reg, depth + 1) ||
-			_expr_is_contextually_typed_by_assertion(ta, e.right, target_reg, depth + 1)
+			_expr_is_contextually_typed_by_assertion(ctx, e.left, target_reg, depth + 1) ||
+			_expr_is_contextually_typed_by_assertion(ctx, e.right, target_reg, depth + 1)
 	}
 	return false
 }

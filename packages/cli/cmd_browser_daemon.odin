@@ -1222,6 +1222,27 @@ _handle_daemon_client :: proc(d: ^_Browser_Daemon, client_fd: posix.FD) {
 	}
 }
 
+// Derive `scheme://host[:port]` origin from an HTTP(S) URL; returns `""` for non-HTTP(S) URLs
+// (such as `about:blank`, `data:...`, or malformed URLs with empty authority).
+@(private = "package", require_results)
+_derive_origin_from_url :: proc(raw_url: string) -> string {
+	se := strings.index(raw_url, "://")
+	if se <= 0 {
+		return ""
+	}
+	scheme := raw_url[:se]
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	after := raw_url[se + 3:]
+	end_idx := strings.index_any(after, "/?#")
+	authority := after if end_idx < 0 else after[:end_idx]
+	if len(authority) == 0 {
+		return ""
+	}
+	return raw_url if end_idx < 0 else raw_url[:se + 3 + end_idx]
+}
+
 @(private = "file")
 _exec_daemon_steps_and_reply :: proc(
 	d: ^_Browser_Daemon,
@@ -1280,11 +1301,26 @@ _exec_daemon_steps_and_reply :: proc(
 	run_err_msg := ""
 	defer delete(run_err_msg, alloc)
 
+	eff_base_url := sc.base_url
+	derived_base_url := ""
+	defer delete(derived_base_url, alloc)
+
 	for &st in sc.steps {
+		if len(eff_base_url) == 0 && (st.kind == .Goto || st.kind == .Set_Cookie || st.kind == .Get_Cookies) {
+			if _daemon_check_browser_alive(d) {
+				if cur_u, uerr := driver.current_url(d.session, alloc); uerr == .None {
+					if orig := _derive_origin_from_url(cur_u); len(orig) > 0 {
+						derived_base_url, _ = strings.clone(orig, alloc)
+						eff_base_url = derived_base_url
+					}
+					delete(cur_u, alloc)
+				}
+			}
+		}
 		sr := _daemon_exec_single_step(
 			d,
 			&st,
-			sc.base_url,
+			eff_base_url,
 			def_to,
 			nav_to,
 			exp_to,
@@ -1299,6 +1335,14 @@ _exec_daemon_steps_and_reply :: proc(
 			passed = false
 			failed_step = st.index
 			break
+		}
+	}
+
+	// Drain any pending delayed passthrough mocks before collecting final delta telemetry.
+	if _daemon_check_browser_alive(d) && driver.mock_wait_delayed_flush(d.session, 2000) {
+		time.sleep(150 * time.Millisecond)
+		if settle_v, serr := driver.eval_string(d.session, "'settle'", alloc, 1500); serr == .None {
+			delete(settle_v, alloc)
 		}
 	}
 
@@ -1742,6 +1786,7 @@ _daemon_exec_single_step :: proc(
 				status       = st.status if st.status > 0 else 200,
 				delay_ms     = st.delay_ms,
 				times        = st.times,
+				passthrough  = st.passthrough,
 			},
 		)
 	case .Unmock:

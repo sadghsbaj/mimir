@@ -821,7 +821,7 @@ _cmd_browser_run :: proc(
 					"Execute steps on the live persistent browser session.\n" +
 					"shorthand actions:\n" +
 					"  goto <url> | reload | back | forward | viewport <preset|WxH>\n" +
-					"  click <sel> | dblclick <sel> | hover <sel> | drag <src> <dst|dx dy> | check <sel> | uncheck <sel>\n" +
+					"  click <sel> | dblclick <sel> | hover <sel> | drag <src> <dst|dx dy> | scroll [sel] <dx> <dy> | check <sel> | uncheck <sel>\n" +
 					"  fill <sel> <value> | type <sel> <text> | press <key> [sel] | select <sel> <val>\n" +
 					"  set_cookie <name> <val> [url] | clear_cookies | get_cookies\n" +
 					"  set_storage <local|session> <key> <val> | remove_storage <local|session> <key> | clear_storage [local|session|all]\n" +

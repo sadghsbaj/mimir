@@ -468,3 +468,144 @@ process.exit(0);
 	testing.expect(t, strings.contains(c.stdout, `"mutator":"bitwise"`), "emits bitwise mutant")
 	testing.expect(t, strings.contains(c.stdout, `"type":"mutate_summary","ok":true`), "summary ok:true")
 }
+
+// =============================================================================
+// BUG-3A-1 (P1) & BUG-3A-3 (P2): Transitive Dep Edit & mimir.toml Edit Invalidate
+// Mutation SQLite Cache Without Manual `mimir map`
+// =============================================================================
+
+@(test)
+test_w3_mutate_cache_invalidates_on_transitive_dep_and_mimir_toml :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	tmp_dir, tmp_err := os.make_directory_temp("", "mimir-cli-mutate-w3-cache-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	if tmp_err != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	// SUT `src/add.mjs`, transitive helper `src/helper.mjs`, and test `src/add.test.mjs`
+	// importing both `src/add.mjs` and `src/helper.mjs`. User NEVER manually runs `mimir map`!
+	_mutate_write_file(
+		t,
+		tmp_dir,
+		{"src", "add.mjs"},
+		"export function add(a, b) { return a + b; }\n",
+		alloc,
+	)
+	_mutate_write_file(
+		t,
+		tmp_dir,
+		{"src", "helper.mjs"},
+		"export const expectedSum = 5;\n",
+		alloc,
+	)
+	_mutate_write_file(
+		t,
+		tmp_dir,
+		{"src", "add.test.mjs"},
+		"import { add } from './add.mjs';\nimport { expectedSum } from './helper.mjs';\nexport const check = () => add(2, 3) === expectedSum;\n",
+		alloc,
+	)
+	_mutate_write_file(
+		t,
+		tmp_dir,
+		{"fake-runner.mjs"},
+		`import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const args = process.argv.slice(2);
+let outFile = '';
+let cfgFile = '';
+for (let i = 0; i < args.length; i++) {
+  if (args[i].startsWith('--outputFile=')) outFile = args[i].slice('--outputFile='.length);
+  else if (args[i] === '--config' && i + 1 < args.length) cfgFile = args[++i];
+}
+const runDir = path.dirname(cfgFile);
+const manifest = JSON.parse(fs.readFileSync(path.join(runDir, 'manifest.json'), 'utf8'));
+const mode = process.env.MIMIR_MUTATE_MODE || 'run';
+const activeId = Number(process.env.MIMIR_ACTIVE_MUTANT || '0');
+const hits = new Set();
+globalThis.__mm = (id) => {
+  if (mode === 'dry-run') { hits.add(id); return false; }
+  return id === activeId;
+};
+const mod = await import(pathToFileURL(manifest.files[0].schemataPath).href + '?m=' + activeId);
+const helper = await import(pathToFileURL(path.resolve('src/helper.mjs')).href + '?t=' + Date.now());
+const passed = mod.add(2, 3) === helper.expectedSum;
+if (mode === 'dry-run') {
+  const covDir = process.env.MIMIR_MUTATE_COV_DIR || path.join(runDir, 'cov');
+  fs.mkdirSync(covDir, { recursive: true });
+  fs.writeFileSync(path.join(covDir, 'cov-w3.ndjson'), JSON.stringify({ type: 'test', file: 'src/add.test.mjs', name: 'add', duration_ms: 2, ids: Array.from(hits) }) + '\n');
+}
+if (outFile) {
+  fs.writeFileSync(outFile, JSON.stringify({
+    success: passed,
+    numTotalTests: 1,
+    numPassedTests: passed ? 1 : 0,
+    numFailedTests: passed ? 0 : 1,
+    numPendingTests: 0,
+    numTodoTests: 0,
+    numTotalTestSuites: 1,
+    numPassedTestSuites: passed ? 1 : 0,
+    numFailedTestSuites: passed ? 0 : 1,
+    testResults: passed ? [] : [{ name: 'src/add.test.mjs', status: 'failed', assertionResults: [{ fullName: 'add', status: 'failed', failureMessages: ['mismatch'] }] }],
+  }));
+}
+process.exit(passed ? 0 : 1);
+`,
+		alloc,
+	)
+
+	toml_v1 :: "[workspace]\n" +
+		"include = [\"src/**\"]\n" +
+		"ignore = [\".git/**\", \"node_modules/**\", \".mimir/**\"]\n" +
+		"respect_gitignore = true\n" +
+		"threads = 1\n\n" +
+		"[test]\n" +
+		"runner = \"custom\"\n" +
+		"runner_cmd = [\"node\", \"fake-runner.mjs\"]\n\n" +
+		"[test.mutate]\n" +
+		"mutators = [\"arithmetic\"]\n" +
+		"type_check = false\n" +
+		"cache = true\n"
+	_mutate_write_file(t, tmp_dir, {"mimir.toml"}, toml_v1, alloc)
+
+	// Run 1: cold cache -> cache_hits == 0, syncs map DB automatically & populates SQLite cache!
+	c1 := _mutate_run_capture({"test", "mutate", "src/add.mjs", "--json"}, tmp_dir, alloc)
+	defer _mutate_capture_destroy(&c1)
+	testing.expectf(t, c1.code == .Ok, "Run 1 failed: code=%v stderr=%q stdout=%q", c1.code, c1.stderr, c1.stdout)
+	testing.expect(t, strings.contains(c1.stdout, `"cache_hits":0`), "cold run must have cache_hits=0")
+
+	// Run 2: no edits -> cache hit!
+	c2 := _mutate_run_capture({"test", "mutate", "src/add.mjs", "--json"}, tmp_dir, alloc)
+	defer _mutate_capture_destroy(&c2)
+	testing.expectf(t, c2.code == .Ok, "Run 2 failed: code=%v stderr=%q stdout=%q", c2.code, c2.stderr, c2.stdout)
+	testing.expect(t, !strings.contains(c2.stdout, `"cache_hits":0`), "second identical run must hit SQLite cache")
+
+	// Run 3 (BUG-3A-1): Edit transitive dependency `src/helper.mjs` (WITHOUT touching `src/add.mjs` or `src/add.test.mjs`
+	// and WITHOUT manually running `mimir map`) -> cache MUST invalidate (`cache_hits == 0`)!
+	_mutate_write_file(
+		t,
+		tmp_dir,
+		{"src", "helper.mjs"},
+		"// edited transitive dependency\nexport const expectedSum = 5;\n",
+		alloc,
+	)
+	c3 := _mutate_run_capture({"test", "mutate", "src/add.mjs", "--json"}, tmp_dir, alloc)
+	defer _mutate_capture_destroy(&c3)
+	testing.expectf(t, c3.code == .Ok, "Run 3 failed: code=%v stderr=%q stdout=%q", c3.code, c3.stderr, c3.stdout)
+	testing.expectf(t, strings.contains(c3.stdout, `"cache_hits":0`), "editing transitive dep must invalidate cache, got:\n%s", c3.stdout)
+
+	// Run 4: Edit `mimir.toml` (BUG-3A-3) -> cache MUST invalidate (`cache_hits == 0`)!
+	toml_v2 := toml_v1 + "# edited mimir.toml\n"
+	_mutate_write_file(t, tmp_dir, {"mimir.toml"}, toml_v2, alloc)
+	c4 := _mutate_run_capture({"test", "mutate", "src/add.mjs", "--json"}, tmp_dir, alloc)
+	defer _mutate_capture_destroy(&c4)
+	testing.expectf(t, c4.code == .Ok, "Run 4 failed: code=%v stderr=%q stdout=%q", c4.code, c4.stderr, c4.stdout)
+	testing.expectf(t, strings.contains(c4.stdout, `"cache_hits":0`), "editing mimir.toml must invalidate cache, got:\n%s", c4.stdout)
+}

@@ -813,6 +813,83 @@ document.getElementById('btn-second').addEventListener('click', () => {
 			resp = fixture_http_response("200 OK", "application/json", body, alloc)
 			delete(body, alloc)
 
+		case path == "/bug-race-fast":
+			html := `<!doctype html><html><body>
+<h1>Fast Race Crash</h1>
+<button id="fast-a">Load A</button>
+<button id="fast-b">Load B</button>
+<div id="fast-out">idle</div>
+<script>
+let activeView = null;
+document.getElementById('fast-a').addEventListener('click', () => {
+  activeView = 'A';
+  fetch('/api/race?q=A').then(r => r.json()).then(d => {
+    if (activeView !== d.q) {
+      throw new Error('stale out-of-order response crash: got ' + d.q + ' during ' + activeView);
+    }
+    document.getElementById('fast-out').textContent = d.q;
+  });
+});
+document.getElementById('fast-b').addEventListener('click', () => {
+  activeView = 'B';
+  fetch('/api/race?q=B').then(r => r.json()).then(d => {
+    document.getElementById('fast-out').textContent = d.q;
+  });
+});
+</script></body></html>`
+			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", html, alloc)
+
+		case path == "/bug-503-stuck-busy":
+			html := `<!doctype html><html><body>
+<h1>Stuck Spinner App</h1>
+<button id="load-busy">Fetch Data</button>
+<div id="spinner" aria-busy="false" style="width:80px;height:24px;">idle</div>
+<script>
+document.getElementById('load-busy').addEventListener('click', async () => {
+  const sp = document.getElementById('spinner');
+  sp.setAttribute('aria-busy', 'true');
+  sp.textContent = 'loading...';
+  const r = await fetch('/api/flaky503');
+  if (!r.ok) return; // Bug: forgets to clear aria-busy on 503!
+  sp.setAttribute('aria-busy', 'false');
+  sp.textContent = 'done';
+});
+</script></body></html>`
+			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", html, alloc)
+
+		case path == "/clean-503-busy":
+			html := `<!doctype html><html><body>
+<h1>Clean Spinner App</h1>
+<button id="load-busy">Fetch Data</button>
+<div id="spinner" aria-busy="false" style="width:80px;height:24px;">idle</div>
+<script>
+document.getElementById('load-busy').addEventListener('click', async () => {
+  const sp = document.getElementById('spinner');
+  sp.setAttribute('aria-busy', 'true');
+  sp.textContent = 'loading...';
+  try {
+    const r = await fetch('/api/flaky503');
+    sp.textContent = r.ok ? 'done' : 'retry';
+  } finally {
+    sp.setAttribute('aria-busy', 'false');
+  }
+});
+</script></body></html>`
+			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", html, alloc)
+
+		case path == "/bug-ignore-shrink":
+			html := `<!doctype html><html><body>
+<h1>Ignore Shrink</h1>
+<button id="noop-btn">Noop</button>
+<button id="crash-btn">Crash</button>
+<script>
+console.error('expected-noise-banner');
+document.getElementById('crash-btn').addEventListener('click', () => {
+  setTimeout(() => { throw new Error('real-crash-after-noise'); }, 10);
+});
+</script></body></html>`
+			resp = fixture_http_response("200 OK", "text/html; charset=utf-8", html, alloc)
+
 		case path == "/bug-xss":
 			html := `<!doctype html><html><body>
 <h1>Comment Box</h1>
@@ -2036,6 +2113,284 @@ ms = 150
 			}
 		}
 	}
+
+	// 18. BUG-2B-1 & BUG-2B-2: Fast-finishing `network-race` scenario (< 150ms after 2nd request)
+	//     MUST catch the out-of-order response crash in teardown, record shortened effective delay_ms
+	//     (not blindly full 600ms), AND reproduce cleanly on `--replay`!
+	{
+		fast_race_toml := `
+name = "fast-race-crash"
+[[steps]]
+action = "goto"
+url = "/bug-race-fast"
+[[steps]]
+action = "click"
+selector = "#fast-a"
+[[steps]]
+action = "click"
+selector = "#fast-b"
+`
+		sc, msg, perr := runner.parse_scenario_toml(fast_race_toml, alloc)
+		defer runner.scenario_destroy(&sc)
+		defer delete(msg, alloc)
+		testing.expect_value(t, perr, runner.Runner_Error.None)
+
+		cr := run_scenario_chaos(
+			&sc,
+			Chaos_Options{
+				profiles           = {.Network_Race},
+				network_hold_ms    = 600,
+				seed               = 0x7101,
+				has_seed           = true,
+				workspace_root     = tmp_dir,
+				repro_dir_override = tmp_dir,
+				base_url_override  = base_url,
+				existing_browser   = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&cr)
+		testing.expectf(t, !cr.passed && len(cr.findings) == 1, "expected network-race to catch fast out-of-order crash, got passed=%v findings=%d", cr.passed, len(cr.findings))
+		if len(cr.findings) == 1 {
+			testing.expect_value(t, cr.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
+			testing.expect(t, len(cr.findings[0].repro_path) > 0)
+			if len(cr.findings[0].repro_path) > 0 {
+				raw_repro, rerr := os.read_entire_file(cr.findings[0].repro_path, alloc)
+				testing.expect_value(t, rerr, nil)
+				if rerr == nil {
+					repro_str := string(raw_repro)
+					testing.expectf(t, strings.contains(repro_str, "passthrough = true"), "exported network-race repro must contain passthrough = true:\n%s", repro_str)
+					testing.expectf(t, !strings.contains(repro_str, "delay_ms = 600"), "exported network-race repro should record shortened reorder delay, not blind 600ms:\n%s", repro_str)
+					delete(raw_repro, alloc)
+				}
+
+				// Replay exported network-race repro -> MUST reproduce X9480!
+				rep, found := replay_repro(
+					cr.findings[0].repro_path,
+					Chaos_Options{
+						workspace_root     = tmp_dir,
+						repro_dir_override = tmp_dir,
+						existing_browser   = br,
+					},
+					tmp_dir,
+					alloc,
+				)
+				defer chaos_result_destroy(&rep)
+				testing.expect(t, found)
+				testing.expectf(t, !rep.passed && len(rep.findings) == 1, "expected exported network-race repro to reproduce on --replay")
+				if len(rep.findings) == 1 {
+					testing.expect_value(t, rep.findings[0].code, DIAG_X_CHAOS_EXCEPTION)
+				}
+			}
+		}
+	}
+
+	// 19. BUG-2B-7: Stuck loading spinner (`aria-busy="true"` never cleared after 503 + network idle)
+	//     MUST be caught with X9489 (and reproduce on --replay), while clean `finally` app has 0 FPs!
+	{
+		stuck_toml := `
+name = "stuck-busy-503"
+[[steps]]
+action = "goto"
+url = "/bug-503-stuck-busy"
+[[steps]]
+action = "click"
+selector = "#load-busy"
+`
+		sc_stuck, msg1, perr1 := runner.parse_scenario_toml(stuck_toml, alloc)
+		defer runner.scenario_destroy(&sc_stuck)
+		defer delete(msg1, alloc)
+		testing.expect_value(t, perr1, runner.Runner_Error.None)
+
+		cr_stuck := run_scenario_chaos(
+			&sc_stuck,
+			Chaos_Options{
+				profiles           = {.Network_503},
+				network_503_rate   = 1.0,
+				stuck_busy_ms      = 400,
+				seed               = 0x7102,
+				has_seed           = true,
+				workspace_root     = tmp_dir,
+				repro_dir_override = tmp_dir,
+				base_url_override  = base_url,
+				existing_browser   = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&cr_stuck)
+		testing.expectf(t, !cr_stuck.passed && len(cr_stuck.findings) == 1, "expected X9489 stuck-busy finding, got passed=%v findings=%d", cr_stuck.passed, len(cr_stuck.findings))
+		if len(cr_stuck.findings) == 1 {
+			testing.expect_value(t, cr_stuck.findings[0].code, DIAG_X_CHAOS_STUCK_BUSY)
+			if len(cr_stuck.findings[0].repro_path) > 0 {
+				rep_sb, found_sb := replay_repro(
+					cr_stuck.findings[0].repro_path,
+					Chaos_Options{
+						stuck_busy_ms      = 400,
+						workspace_root     = tmp_dir,
+						repro_dir_override = tmp_dir,
+						existing_browser   = br,
+					},
+					tmp_dir,
+					alloc,
+				)
+				defer chaos_result_destroy(&rep_sb)
+				testing.expect(t, found_sb)
+				testing.expectf(t, !rep_sb.passed && len(rep_sb.findings) == 1, "expected stuck-busy repro to reproduce on --replay")
+				if len(rep_sb.findings) == 1 {
+					testing.expect_value(t, rep_sb.findings[0].code, DIAG_X_CHAOS_STUCK_BUSY)
+				}
+			}
+		}
+
+		// Clean app that clears `aria-busy` in `finally` MUST produce 0 FPs!
+		clean_busy_toml := `
+name = "clean-busy-503"
+[[steps]]
+action = "goto"
+url = "/clean-503-busy"
+[[steps]]
+action = "click"
+selector = "#load-busy"
+`
+		sc_clean, msg2, perr2 := runner.parse_scenario_toml(clean_busy_toml, alloc)
+		defer runner.scenario_destroy(&sc_clean)
+		defer delete(msg2, alloc)
+		testing.expect_value(t, perr2, runner.Runner_Error.None)
+
+		cr_clean := run_scenario_chaos(
+			&sc_clean,
+			Chaos_Options{
+				profiles           = {.Network_503},
+				network_503_rate   = 1.0,
+				stuck_busy_ms      = 400,
+				seed               = 0x7103,
+				has_seed           = true,
+				workspace_root     = tmp_dir,
+				repro_dir_override = tmp_dir,
+				base_url_override  = base_url,
+				existing_browser   = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&cr_clean)
+		testing.expectf(t, cr_clean.passed && len(cr_clean.findings) == 0, "expected 0 FPs on clean finally spinner app, got %v", cr_clean.findings)
+	}
+
+	// 20. BUG-2B-4: Scenario-level `ignore_console_errors` MUST be forwarded during shrinking
+	//     so shrinking drops irrelevant steps and matches the REAL crash (not the ignored noise!).
+	{
+		ign_toml := `
+name = "ignore-during-shrink"
+ignore_console_errors = ["expected-noise-banner"]
+[[steps]]
+action = "goto"
+url = "/bug-ignore-shrink"
+[[steps]]
+action = "click"
+selector = "#noop-btn"
+[[steps]]
+action = "click"
+selector = "#crash-btn"
+[[steps]]
+action = "wait"
+ms = 120
+`
+		sc_ign, msg_ign, perr_ign := runner.parse_scenario_toml(ign_toml, alloc)
+		defer runner.scenario_destroy(&sc_ign)
+		defer delete(msg_ign, alloc)
+		testing.expect_value(t, perr_ign, runner.Runner_Error.None)
+
+		cr_ign := run_scenario_chaos(
+			&sc_ign,
+			Chaos_Options{
+				profiles           = {.Double_Click},
+				seed               = 0x7104,
+				has_seed           = true,
+				workspace_root     = tmp_dir,
+				repro_dir_override = tmp_dir,
+				base_url_override  = base_url,
+				existing_browser   = br,
+			},
+			alloc,
+		)
+		defer chaos_result_destroy(&cr_ign)
+		testing.expectf(t, !cr_ign.passed && len(cr_ign.findings) == 1, "expected real crash finding, got passed=%v findings=%d", cr_ign.passed, len(cr_ign.findings))
+		if len(cr_ign.findings) == 1 {
+			testing.expect(t, strings.contains(cr_ign.findings[0].detail, "real-crash-after-noise"))
+			// Shrinking MUST have dropped `#noop-btn` (original 4 steps -> shrunk <= 3 steps)!
+			testing.expectf(t, cr_ign.findings[0].shrunk_steps < cr_ign.findings[0].original_steps, "expected shrink to reduce steps (%d -> %d)", cr_ign.findings[0].original_steps, cr_ign.findings[0].shrunk_steps)
+			if len(cr_ign.findings[0].repro_path) > 0 {
+				raw_ign, rerr := os.read_entire_file(cr_ign.findings[0].repro_path, alloc)
+				testing.expect_value(t, rerr, nil)
+				if rerr == nil {
+					testing.expect(t, strings.contains(string(raw_ign), `ignore_console_errors = ["expected-noise-banner"]`))
+					delete(raw_ign, alloc)
+				}
+			}
+		}
+	}
+}
+
+@(test)
+test_w2_chaos_unit_regressions :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. BUG-2B-2: `compute_effective_reorder_delay_ms` computes shortened actual delay clamped to [150, max_hold].
+	t0 := i64(1_000_000_000)
+	testing.expect_value(t, compute_effective_reorder_delay_ms(t0, t0 + 185 * i64(time.Millisecond), 600), 185)
+	testing.expect_value(t, compute_effective_reorder_delay_ms(t0, t0 + 80 * i64(time.Millisecond), 600), 150)
+	testing.expect_value(t, compute_effective_reorder_delay_ms(t0, t0 + 900 * i64(time.Millisecond), 600), 600)
+
+	// 2. BUG-2B-8: `append_recorded_action_with_ref_guard` prepends `snapshot` before `@eN` fallback
+	//    (and skips for portable selectors or consecutive identical snapshots).
+	rec, _ := make([dynamic]Recorded_Step, 0, 8, alloc)
+	defer recorded_steps_destroy(rec[:], alloc)
+
+	append_recorded_action_with_ref_guard(&rec, Recorded_Step{
+		action   = clone_str("click", alloc),
+		selector = clone_str("#portable-btn", alloc),
+	}, alloc)
+	testing.expect_value(t, len(rec), 1)
+	testing.expect_value(t, rec[0].action, "click")
+
+	append_recorded_action_with_ref_guard(&rec, Recorded_Step{
+		action   = clone_str("click", alloc),
+		selector = clone_str("@e7", alloc),
+	}, alloc)
+	testing.expect_value(t, len(rec), 3)
+	testing.expect_value(t, rec[1].action, "snapshot")
+	testing.expect(t, rec[1].interactive_only)
+	testing.expect_value(t, rec[1].max_bytes, 8192)
+	testing.expect_value(t, rec[2].action, "click")
+	testing.expect_value(t, rec[2].selector, "@e7")
+
+	// Exported TOML with `@e7` + preceding `snapshot` parses cleanly!
+	toml_s := format_repro_toml("ref-guard", "http://127.0.0.1:4173", "1280x720", 1, "explore", DIAG_X_CHAOS_EXCEPTION, 3, 3, rec[:], alloc)
+	defer delete(toml_s, alloc)
+	sc, pmsg, perr := runner.parse_scenario_toml(toml_s, alloc)
+	defer runner.scenario_destroy(&sc)
+	defer delete(pmsg, alloc)
+	testing.expect_value(t, perr, runner.Runner_Error.None)
+	testing.expect_value(t, len(sc.steps), 3)
+	testing.expect_value(t, sc.steps[1].kind, runner.Step_Kind.Snapshot)
+	testing.expect_value(t, sc.steps[2].selector, "@e7")
+
+	// 3. BUG-2B-11: `shrink_trial_options` caps `default_timeout_ms` & `expect_timeout_ms` to 1500ms.
+	high := shrink_trial_options(Chaos_Options{
+		default_timeout_ms    = 10_000,
+		expect_timeout_ms     = 5_000,
+		navigation_timeout_ms = 15_000,
+	})
+	testing.expect_value(t, high.default_timeout_ms, 1500)
+	testing.expect_value(t, high.expect_timeout_ms, 1500)
+	testing.expect_value(t, high.navigation_timeout_ms, 15_000)
+
+	low := shrink_trial_options(Chaos_Options{
+		default_timeout_ms = 800,
+		expect_timeout_ms  = 600,
+	})
+	testing.expect_value(t, low.default_timeout_ms, 800)
+	testing.expect_value(t, low.expect_timeout_ms, 600)
 }
 
 @(test)

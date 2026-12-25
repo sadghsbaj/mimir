@@ -158,6 +158,8 @@ Mutate_Options :: struct {
 	json:               bool,
 	keep_sandbox:       bool,
 	config_path:        string,
+	mimir_config_path:  string,
+	map_synced:         bool,
 }
 
 // Returns canonical zero-allocation default `Mutate_Options`.

@@ -545,5 +545,23 @@ respect_gitignore = true
 		defer delete(a_b, alloc)
 		testing.expect_value(t, string(a_b), orig_a)
 	}
+
+	// 5. BUG-4A-10: `refactor move --json` emits strict RFC 8259 JSONL error objects on ALL error paths!
+	{
+		c1 := _ref_run_capture({"refactor", "move", "src/does_not_exist.ts", "src/dst.ts", "--json"}, proj, alloc)
+		defer _ref_capture_destroy(&c1)
+		testing.expect_value(t, c1.code, Exit_Code.Diag_Error)
+		testing.expect_value(t, c1.stdout, "")
+		testing.expect_value(t, _expect_valid_jsonl(t, c1.stderr), 1)
+		testing.expect(t, strings.contains(c1.stderr, `"type":"error"`))
+		testing.expect(t, strings.contains(c1.stderr, `"code":"source_not_found"`))
+
+		c2 := _ref_run_capture({"refactor", "move", "--bogus-flag", "a.ts", "b.ts", "--json"}, proj, alloc)
+		defer _ref_capture_destroy(&c2)
+		testing.expect_value(t, c2.code, Exit_Code.Usage_Or_Config)
+		testing.expect_value(t, c2.stdout, "")
+		testing.expect_value(t, _expect_valid_jsonl(t, c2.stderr), 1)
+		testing.expect(t, strings.contains(c2.stderr, `"code":"usage_error"`))
+	}
 }
 

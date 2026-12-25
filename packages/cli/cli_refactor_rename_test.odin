@@ -327,4 +327,42 @@ test_cli_refactor_rename_security_and_flag_hardening :: proc(t: ^testing.T) {
 	got_a := _rename_cli_read_file(t, root, "src/a.ts")
 	defer delete(got_a, context.allocator)
 	testing.expect_value(t, got_a, "export function bar() { return 1; }\n")
+
+	// 7. BUG-4A-9: `--css-var` as `<newName>` works with `file:line` target WITHOUT requiring `--`!
+	c8, o8, e8 := _run_rename_cli(root, {"src/tokens.css:1", "--brand-v2"})
+	defer delete(o8, context.allocator)
+	defer delete(e8, context.allocator)
+	testing.expect_value(t, c8, Exit_Code.Ok)
+	testing.expect_value(t, e8, "")
+	got_css2 := _rename_cli_read_file(t, root, "src/tokens.css")
+	defer delete(got_css2, context.allocator)
+	testing.expect_value(t, got_css2, ":root { --brand-v2: #111; }\n.x { color: var(--brand-v2); }\n")
+
+	// 8. BUG-4A-10: `--json` emits strict RFC 8259 JSONL error objects on ALL error paths (never raw `error: ...`)!
+	{
+		cj1, oj1, ej1 := _run_rename_cli(root, {"src/a.ts#nonexistent", "newSym", "--json"})
+		defer delete(oj1, context.allocator)
+		defer delete(ej1, context.allocator)
+		testing.expect_value(t, cj1, Exit_Code.Diag_Error)
+		testing.expect_value(t, oj1, "")
+		testing.expect_value(t, _expect_strict_rfc8259_jsonl(t, ej1), 1)
+		testing.expect(t, strings.contains(ej1, `"type":"error"`))
+		testing.expect(t, strings.contains(ej1, `"code":"not_found"`))
+
+		cj2, oj2, ej2 := _run_rename_cli(root, {"src/a.ts#bar", "return", "--json"})
+		defer delete(oj2, context.allocator)
+		defer delete(ej2, context.allocator)
+		testing.expect_value(t, cj2, Exit_Code.Usage_Or_Config)
+		testing.expect_value(t, oj2, "")
+		testing.expect_value(t, _expect_strict_rfc8259_jsonl(t, ej2), 1)
+		testing.expect(t, strings.contains(ej2, `"code":"invalid_new_name"`))
+
+		cj3, oj3, ej3 := _run_rename_cli(root, {"--bogus", "bar", "--json"})
+		defer delete(oj3, context.allocator)
+		defer delete(ej3, context.allocator)
+		testing.expect_value(t, cj3, Exit_Code.Usage_Or_Config)
+		testing.expect_value(t, oj3, "")
+		testing.expect_value(t, _expect_strict_rfc8259_jsonl(t, ej3), 1)
+		testing.expect(t, strings.contains(ej3, `"code":"usage_error"`))
+	}
 }

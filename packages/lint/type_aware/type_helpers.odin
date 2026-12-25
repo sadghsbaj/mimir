@@ -618,12 +618,14 @@ is_always_truthy :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.Type_I
 		if tid == ct.TYPE_EMPTY_OBJECT {
 			return false
 		}
-		// Empty interfaces / `{}` can hold falsy primitives in TS (`const x: {} = 0`).
+		// Empty interfaces / `{}` (including empty generic interfaces `interface Empty<T> {}`)
+		// can hold falsy primitives in TS (`const x: Empty<string> = 0`).
 		if c != nil {
 			checker.ensure_object_members_resolved(c, tid)
 		}
+		h = ct.store_header(ta, tid)
 		obj := ct.store_object(ta, tid)
-		if obj == nil {
+		if h == nil || obj == nil {
 			return false
 		}
 		// `Object` interface itself accepts primitives in TS.
@@ -634,13 +636,21 @@ is_always_truthy :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.Type_I
 			(.Is_Class_Instance in h.object_flags) ||
 			(.Object_Literal in h.object_flags) ||
 			(.Array_Literal in h.object_flags) ||
-			(.Reference in h.object_flags) ||
 			len(ct.object_props(ta, obj)) > 0 ||
 			len(ct.object_call_sigs(ta, obj)) > 0 ||
 			len(ct.object_construct_sigs(ta, obj)) > 0 ||
-			len(ct.object_index_infos(ta, obj)) > 0 ||
-			len(ct.object_base_types(ta, obj)) > 0 {
+			len(ct.object_index_infos(ta, obj)) > 0 {
 			return true
+		}
+		if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE && obj.target != tid {
+			if is_always_truthy(ta, c, obj.target, depth + 1) {
+				return true
+			}
+		}
+		for base in ct.object_base_types(ta, obj) {
+			if base != ct.TYPE_NONE && base != tid && is_always_truthy(ta, c, base, depth + 1) {
+				return true
+			}
 		}
 		return false
 
@@ -932,7 +942,21 @@ has_custom_to_string :: proc(
 		}
 		return true
 
-	case .Literal, .Unique_Symbol, .Tuple, .Template_Literal, .String_Mapping:
+	case .Literal, .Unique_Symbol, .Template_Literal, .String_Mapping:
+		return true
+
+	case .Tuple:
+		tup := ct.store_tuple(ta, cur)
+		if tup == nil {
+			return true
+		}
+		// `Tuple.prototype.toString()` delegates to `Array.prototype.join(",")`,
+		// stringifying each element; flag if ANY element lacks a custom `toString()`.
+		for elem in tup.elem_types {
+			if !has_custom_to_string(ta, c, elem, depth + 1) {
+				return false
+			}
+		}
 		return true
 
 	case .Union:
@@ -971,6 +995,11 @@ has_custom_to_string :: proc(
 		if c.global_object_sym != binder.SYMBOL_ID_NONE && h.symbol == c.global_object_sym {
 			return false
 		}
+		// `Array<T>` / `ReadonlyArray<T>` stringify element-by-element via `join(",")`:
+		// flag `Array<PlainObj>` while allowing `Array<number>`, `Array<Date>`, `Array<any>`.
+		if elem_t, _, is_arr := checker.get_array_element_type(c, cur); is_arr {
+			return has_custom_to_string(ta, c, elem_t, depth + 1)
+		}
 		if _symbol_has_builtin_to_string(c, h.symbol) {
 			return true
 		}
@@ -982,7 +1011,7 @@ has_custom_to_string :: proc(
 		if len(ct.object_call_sigs(ta, obj)) > 0 || len(ct.object_construct_sigs(ta, obj)) > 0 {
 			return true
 		}
-		// Generic type references (e.g., `Array<T>`, `CustomBox<T>`, `Map<K, V>`): check target.
+		// Generic type references (e.g., `CustomBox<T>`, `Map<K, V>`): check target.
 		if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE {
 			return has_custom_to_string(ta, c, obj.target, depth + 1)
 		}
@@ -997,9 +1026,10 @@ has_custom_to_string :: proc(
 		}
 
 		// Look up own/inherited `toString` directly on `obj` (NOT falling back to `Object`).
+		// Require a non-optional, callable `toString` method/property.
 		if to_str_atom, ok := _lookup_atom(c, "toString"); ok {
 			if prop, found := ct.object_find_prop(ta, obj, to_str_atom); found {
-				if !_prop_is_object_prototype(c, prop) {
+				if !_prop_is_object_prototype(c, prop) && _is_valid_custom_to_string_prop(ta, c, prop) {
 					return true
 				}
 			}
@@ -1021,6 +1051,63 @@ has_custom_to_string :: proc(
 	}
 
 	return true
+}
+
+@(private = "file", require_results)
+_is_valid_custom_to_string_prop :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, prop: ^ct.Prop_Info) -> bool {
+	if prop == nil || (.Optional in prop.flags) {
+		return false
+	}
+	return _type_is_callable_to_string(ta, c, prop.type_id, 0)
+}
+
+@(private = "file", require_results)
+_type_is_callable_to_string :: proc(ta: ^ct.Type_Store, c: ^checker.Checker, tid: ct.Type_Id, depth: int) -> bool {
+	if ta == nil || c == nil || depth >= 6 {
+		return false
+	}
+	cur := unwrap_query_type(c, tid)
+	if is_any_or_unknown_or_error(ta, cur) {
+		return true
+	}
+	h := ct.store_header(ta, cur)
+	if h == nil {
+		return false
+	}
+	#partial switch h.kind {
+	case .Union:
+		u := ct.store_union(ta, cur)
+		if u == nil || len(u.types) == 0 {
+			return false
+		}
+		for m in u.types {
+			if !_type_is_callable_to_string(ta, c, m, depth + 1) {
+				return false
+			}
+		}
+		return true
+	case .Intersection:
+		inter := ct.store_intersection(ta, cur)
+		if inter == nil || len(inter.types) == 0 {
+			return false
+		}
+		for m in inter.types {
+			if _type_is_callable_to_string(ta, c, m, depth + 1) {
+				return true
+			}
+		}
+		return false
+	case .Object:
+		if _symbol_name_str(c, h.symbol) == "Function" {
+			return true
+		}
+		checker.ensure_object_members_resolved(c, cur)
+		obj := ct.store_object(ta, cur)
+		if obj != nil && len(ct.object_call_sigs(ta, obj)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -1046,7 +1133,7 @@ _symbol_has_builtin_to_string :: proc "contextless" (c: ^checker.Checker, sym_id
 	case "String", "Number", "Boolean", "BigInt", "Symbol",
 		"Date", "RegExp", "URL", "URLSearchParams",
 		"Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError",
-		"Array", "ReadonlyArray", "Function", "CallableFunction", "NewableFunction",
+		"Function", "CallableFunction", "NewableFunction",
 		"Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
 		"Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array":
 		return true
@@ -1276,6 +1363,58 @@ collect_callee_signatures :: proc(
 	case .Type_Parameter:
 		if con := checker.get_type_param_constraint(c, cur); con != ct.TYPE_NONE && con != cur {
 			collect_callee_signatures(c, con, out, depth + 1)
+		}
+	}
+}
+
+// Collect construct signatures for `ctor_t` into `out` (stripping nullish).
+collect_construct_signatures :: proc(
+	c: ^checker.Checker,
+	ctor_t: ct.Type_Id,
+	out: ^[dynamic]ct.Sig_Id,
+	depth: int = 0,
+) {
+	if c == nil || ctor_t == ct.TYPE_NONE || depth >= 6 {
+		return
+	}
+	ta := &c.store
+	cur := unwrap_query_type(c, ctor_t)
+	h := ct.store_header(ta, cur)
+	if h == nil {
+		return
+	}
+	#partial switch h.kind {
+	case .Object:
+		checker.ensure_object_members_resolved(c, cur)
+		obj := ct.store_object(ta, cur)
+		if obj == nil {
+			return
+		}
+		for sid in ct.object_construct_sigs(ta, obj) {
+			_, _ = append(out, sid)
+		}
+	case .Union:
+		u := ct.store_union(ta, cur)
+		if u == nil {
+			return
+		}
+		for m in u.types {
+			if is_nullish(ta, m) {
+				continue
+			}
+			collect_construct_signatures(c, m, out, depth + 1)
+		}
+	case .Intersection:
+		inter := ct.store_intersection(ta, cur)
+		if inter == nil {
+			return
+		}
+		for m in inter.types {
+			collect_construct_signatures(c, m, out, depth + 1)
+		}
+	case .Type_Parameter:
+		if con := checker.get_type_param_constraint(c, cur); con != ct.TYPE_NONE && con != cur {
+			collect_construct_signatures(c, con, out, depth + 1)
 		}
 	}
 }

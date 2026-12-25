@@ -1774,6 +1774,9 @@ _run_type_aware_pass :: proc(
 		}
 	}
 
+	extra_ambient_owned: [dynamic]string
+	defer delete(extra_ambient_owned)
+
 	loaded_ts := false
 	if len(ts_path) > 0 && os.is_file(ts_path) {
 		if arena.init(&ts_arena, arena.Arena_Options{
@@ -1803,11 +1806,85 @@ _run_type_aware_pass :: proc(
 					}
 				}
 			}
+			// Discover project ambient `.d.ts`/`.d.mts`/`.d.cts` files included by tsconfig
+			// (matching `mimir check` so `declare namespace JSX`, `declare module`, and
+			// `declare global` stay visible without running lint rules on `.d.ts` files).
+			abs_ts_path, abs_ts_err := os.get_absolute_path(ts_path, alloc)
+			if abs_ts_err == nil {
+				load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
+					&ts_arena,
+					abs_ts_path,
+					{},
+					alloc,
+				)
+				delete(abs_ts_path, alloc)
+			} else {
+				load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_from_tsconfig(
+					&ts_arena,
+					ts_path,
+					{},
+					alloc,
+				)
+			}
 			loaded_ts = true
 		}
 	}
 	if !loaded_ts {
 		load_cfg.options = tsconfig.default_compiler_options()
+		// Workspace-walk fallback (no tsconfig.json): discover bounded project `.d.ts` files under
+		// `project_root` (skipping `node_modules`/build dirs) plus any `.d.ts` in `opts.targets`.
+		if len(opts.project_root) > 0 && os.is_directory(opts.project_root) {
+			if !ts_arena_inited && arena.init(&ts_arena, arena.Arena_Options{
+				mode         = .Growing_VM,
+				reserve_size = 256 * mem.Kilobyte,
+			}) == nil {
+				ts_arena_inited = true
+			}
+			if ts_arena_inited {
+				load_cfg.extra_ambient_paths = program.program_discover_ambient_dts_in_dir(
+					&ts_arena,
+					opts.project_root,
+					alloc,
+				)
+			}
+		}
+		// Include any explicit `.d.ts` targets not already discovered (e.g. when project_root == "").
+		for &t, idx in opts.targets {
+			if files[idx].has_io_error {
+				continue
+			}
+			if t.dialect != .D_TS && !program.is_declaration_file_path(t.abs_path) {
+				continue
+			}
+			already := false
+			for existing in load_cfg.extra_ambient_paths {
+				if existing == t.abs_path {
+					already = true
+					break
+				}
+			}
+			if !already {
+				if extra_ambient_owned.allocator.procedure == nil {
+					extra_ambient_owned = make([dynamic]string, 0, len(load_cfg.extra_ambient_paths) + 4, alloc)
+					for existing in load_cfg.extra_ambient_paths {
+						_, _ = append(&extra_ambient_owned, existing)
+					}
+				}
+				dup := false
+				for existing in extra_ambient_owned {
+					if existing == t.abs_path {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					_, _ = append(&extra_ambient_owned, t.abs_path)
+				}
+			}
+		}
+		if len(extra_ambient_owned) > 0 {
+			load_cfg.extra_ambient_paths = extra_ambient_owned[:]
+		}
 	}
 	if has_jsx && .Jsx not_in load_cfg.options.present {
 		load_cfg.options.jsx = .Preserve

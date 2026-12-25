@@ -570,6 +570,7 @@ handle_client_connection :: proc(srv: ^Server, client_fd: posix.FD) {
 				workspace_root   = srv.workspace_root,
 				cache_dir        = srv.cache_dir,
 				existing_browser = srv.browser,
+				existing_session = srv.session,
 			},
 			srv.allocator,
 		)

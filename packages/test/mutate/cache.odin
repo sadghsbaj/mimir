@@ -321,7 +321,8 @@ is_cacheable_status :: proc "contextless" (status: Mutant_Status) -> bool {
 
 // Computes a deterministic `env_hash` covering mutation schema version, runner identity,
 // Node executable fingerprint, installed Vitest package version, all 12 Vite/Vitest config
-// variants + explicit config_path, `tsconfig.json`, `package.json`, and timeout parameters.
+// variants + explicit config_path, `mimir.toml` (and explicit mimir_config_path),
+// `tsconfig.json`, `package.json`, and timeout parameters.
 @(require_results)
 compute_env_hash :: proc(
 	project_root: string,
@@ -330,6 +331,7 @@ compute_env_hash :: proc(
 	config_path: string = "",
 	timeout_ms: int = 0,
 	timeout_factor: int = 0,
+	mimir_config_path: string = "",
 ) -> u64 {
 	b: strings.Builder
 	strings.builder_init_len_cap(&b, 0, 1024, alloc)
@@ -363,10 +365,14 @@ compute_env_hash :: proc(
 	if len(config_path) > 0 {
 		hash_file_into(&b, "explicit_cfg", config_path, alloc)
 	}
+	if len(mimir_config_path) > 0 {
+		hash_file_into(&b, "mimir_cfg", mimir_config_path, alloc)
+	}
 
 	if len(project_root) > 0 {
-		// All 12 Vite/Vitest config variants + package.json + tsconfig.json.
-		config_files := [14]string{
+		// All 12 Vite/Vitest config variants + mimir.toml + package.json + tsconfig.json.
+		config_files := [15]string{
+			"mimir.toml",
 			"package.json",
 			"tsconfig.json",
 			"vitest.config.ts",

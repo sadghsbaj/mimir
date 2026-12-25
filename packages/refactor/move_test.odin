@@ -1194,3 +1194,47 @@ test_move_auto_formats_with_workspace_fmt_config :: proc(t: ^testing.T) {
 	}
 }
 
+// =============================================================================
+// BUG-4A-8: Astro `<link rel="stylesheet" href="...">` Rewrite on Move
+// =============================================================================
+
+@(test)
+test_move_rewrites_astro_link_stylesheet_href :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	proj, tmp_err := os.make_directory_temp("", "mimir-move-astro-link-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(proj)
+		delete(proj, alloc)
+	}
+
+	cfg := _make_workspace_cfg(t, proj, _BASIC_MIMIR_TOML)
+	defer config.config_destroy(&cfg)
+
+	_write_test_file(t, proj, {"src", "styles", "theme.css"}, ":root { --bg: #fff; }\n")
+	_write_test_file(
+		t,
+		proj,
+		{"src", "pages", "index.astro"},
+		"---\nconst title = 'Home';\n---\n<html>\n<head>\n\t<link rel=\"stylesheet\" href=\"../styles/theme.css\" />\n\t<link rel=\"alternate stylesheet\" href='../styles/theme.css' />\n</head>\n<body><h1>{title}</h1></body>\n</html>\n",
+	)
+
+	res, err := refactor_move(Move_Options{
+		project_root = proj,
+		cwd          = proj,
+		src          = "src/styles/theme.css",
+		dst          = "src/assets/css/theme.css",
+		cfg          = &cfg,
+		threads      = 1,
+	}, alloc)
+	defer move_result_destroy(&res)
+	testing.expect_value(t, err, Refactor_Error.None)
+	testing.expect(t, res.verified, "astro move must verify cleanly")
+	testing.expect_value(t, res.total_edits, 2)
+
+	got := _read_test_file(t, proj, {"src", "pages", "index.astro"})
+	defer delete(got, alloc)
+	testing.expect(t, strings.contains(got, `href="../assets/css/theme.css"`))
+	testing.expect(t, strings.contains(got, `href='../assets/css/theme.css'`))
+}
+

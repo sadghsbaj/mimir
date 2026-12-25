@@ -2521,3 +2521,188 @@ test_live_chrome_same_origin_iframe_input_and_spa_history :: proc(t: ^testing.T)
 	defer delete(u3, alloc)
 	testing.expect(t, strings.contains(u3, "view=canvas"))
 }
+
+// Regression test for BUG-2B-5: unquoted apostrophes inside `role=button[name=Don't]`
+// must NOT enter quote mode and cause Invalid_Locator.
+@(test)
+test_locator_unquoted_apostrophe_inside_brackets :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	loc1, err1 := parse_locator("role=button[name=Don't]", alloc)
+	testing.expect_value(t, err1, Driver_Error.None)
+	if err1 == .None {
+		defer locator_destroy(&loc1)
+		testing.expect_value(t, len(loc1.segments), 1)
+		testing.expect_value(t, loc1.segments[0].kind, Locator_Seg_Kind.Role)
+		testing.expect_value(t, loc1.segments[0].role, "button")
+		testing.expect_value(t, loc1.segments[0].name, "Don't")
+	}
+
+	loc2, err2 := parse_locator("role=button[name=O'Reilly] >> first", alloc)
+	testing.expect_value(t, err2, Driver_Error.None)
+	if err2 == .None {
+		defer locator_destroy(&loc2)
+		testing.expect_value(t, len(loc2.segments), 2)
+		testing.expect_value(t, loc2.segments[0].name, "O'Reilly")
+		testing.expect_value(t, loc2.segments[1].kind, Locator_Seg_Kind.First)
+	}
+
+	// Quoted strings after `=` / `^=` / `~=` must still enter quote mode and protect `>>`.
+	loc3, err3 := parse_locator(`a[title='foo >> bar'] >> first`, alloc)
+	testing.expect_value(t, err3, Driver_Error.None)
+	if err3 == .None {
+		defer locator_destroy(&loc3)
+		testing.expect_value(t, len(loc3.segments), 2)
+		testing.expect_value(t, loc3.segments[0].value, `a[title='foo >> bar']`)
+	}
+
+	loc4, err4 := parse_locator(`role=button[name="Don't >> save"]`, alloc)
+	testing.expect_value(t, err4, Driver_Error.None)
+	if err4 == .None {
+		defer locator_destroy(&loc4)
+		testing.expect_value(t, len(loc4.segments), 1)
+		testing.expect_value(t, loc4.segments[0].name, "Don't >> save")
+	}
+
+	// Unterminated quoted value immediately after `=` must still fail cleanly.
+	_, err_bad := parse_locator(`role=button[name="unterminated]`, alloc)
+	testing.expect_value(t, err_bad, Driver_Error.Invalid_Locator)
+}
+
+// Regression test for BUG-2A-1 & BUG-2A-3: `prune_and_format_ax_nodes` matches explicit
+// `scope_backend_node_id` cleanly (including ignored wrapper nodes) and falls back to AX role/name.
+@(test)
+test_snapshot_scope_backend_node_id_matching :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	root_kids := [?]string{"2", "4"}
+	nav_kids := [?]string{"3"}
+	main_kids := [?]string{"5"}
+	nodes := [?]AX_Node{
+		{node_id = "1", role = "RootWebArea", name = "App", backend_node_id = 10, child_ids = root_kids[:]},
+		{node_id = "2", role = "navigation", name = "Sidebar", backend_node_id = 20, child_ids = nav_kids[:]},
+		{node_id = "3", role = "link", name = "Home", backend_node_id = 21},
+		{node_id = "4", role = "generic", ignored = true, backend_node_id = 30, child_ids = main_kids[:]},
+		{node_id = "5", role = "button", name = "Save", backend_node_id = 31},
+	}
+
+	// 1. Scope by backend_node_id=30 (an ignored generic `<div id="main">`) emits its button child ONLY!
+	txt1, refs1, ok1 := prune_and_format_ax_nodes(nodes[:], Snapshot_Options{scope = "#main"}, alloc, 0, 30)
+	defer delete(txt1, alloc)
+	defer snapshot_refs_destroy(refs1, alloc)
+	testing.expect(t, ok1)
+	testing.expect(t, strings.contains(txt1, `button "Save" @e1`))
+	testing.expect(t, !strings.contains(txt1, `link "Home"`))
+	testing.expect_value(t, len(refs1), 1)
+	testing.expect_value(t, refs1[0].backend_node_id, i64(31))
+
+	// 2. Scope by unmatched backend_node_id returns scope_matched=false.
+	txt2, refs2, ok2 := prune_and_format_ax_nodes(nodes[:], Snapshot_Options{scope = "#missing"}, alloc, 0, 999)
+	defer delete(txt2, alloc)
+	defer snapshot_refs_destroy(refs2, alloc)
+	testing.expect(t, !ok2)
+	testing.expect_value(t, len(refs2), 0)
+
+	// 3. Fallback AX role match when scope_backend_node_id == 0 still matches `navigation`.
+	txt3, refs3, ok3 := prune_and_format_ax_nodes(nodes[:], Snapshot_Options{scope = "navigation"}, alloc, 0, 0)
+	defer delete(txt3, alloc)
+	defer snapshot_refs_destroy(refs3, alloc)
+	testing.expect(t, ok3)
+	testing.expect(t, strings.contains(txt3, `link "Home"`))
+	testing.expect(t, !strings.contains(txt3, `button "Save"`))
+}
+
+// Live Chrome regression test for BUG-2A-1 (failed `snapshot --scope` preserves valid `@eN` refs)
+// and BUG-2A-3 (`snapshot --scope` accepts CSS/Mimir selectors like `nav`, `#main`, `testid=sidebar`, `role=navigation`).
+@(test)
+test_live_chrome_snapshot_scope_selectors_and_ref_preservation :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	disc, derr := bproc.discover_browser({}, alloc)
+	defer bproc.discover_result_destroy(&disc)
+	if derr != .None {
+		return
+	}
+
+	br, detail, berr := browser_launch(
+		bproc.Chrome_Options{
+			browser_path       = disc.path,
+			sandbox            = .Auto,
+			startup_timeout_ms = 15_000,
+		},
+		alloc,
+	)
+	delete(detail, alloc)
+	testing.expect_value(t, berr, Driver_Error.None)
+	if berr != .None {
+		return
+	}
+	defer browser_close(br)
+
+	sess, serr := session_create(br.cdp, Session_Options{default_timeout_ms = 3_000}, alloc)
+	testing.expect_value(t, serr, Driver_Error.None)
+	if serr != .None {
+		return
+	}
+	defer session_close(sess)
+
+	html := `data:text/html,<!doctype html><html><body>` +
+		`<nav data-testid="sidebar" aria-label="Primary Nav"><a href="/home">Home Link</a></nav>` +
+		`<div id="main"><button id="act" onclick="this.textContent='Clicked'">Run Action</button></div>` +
+		`</body></html>`
+	testing.expect_value(t, goto(sess, html, .Load), Driver_Error.None)
+
+	// 1. Capture baseline snapshot & locate the button ref.
+	full_snap, ferr := snapshot(sess, {}, alloc)
+	defer delete(full_snap, alloc)
+	testing.expect_value(t, ferr, Driver_Error.None)
+	gen_before := sess.snapshot_gen
+	ref_count_before := len(sess.ref_table)
+	testing.expect(t, ref_count_before >= 2)
+
+	btn_ref := ""
+	for k, r in sess.ref_table {
+		if r.role == "button" && strings.contains(r.name, "Run Action") {
+			btn_ref, _ = strings.clone(k, alloc)
+			break
+		}
+	}
+	defer delete(btn_ref, alloc)
+	testing.expect(t, len(btn_ref) > 0)
+
+	// 2. BUG-2A-1: Failed `snapshot --scope` MUST NOT wipe `ref_table` or bump `snapshot_gen`!
+	bad_snap, bad_err := snapshot(sess, Snapshot_Options{scope = "#does-not-exist"}, alloc)
+	delete(bad_snap, alloc)
+	testing.expect_value(t, bad_err, Driver_Error.Element_Not_Found)
+	testing.expect_value(t, sess.snapshot_gen, gen_before)
+	testing.expect_value(t, len(sess.ref_table), ref_count_before)
+	// Existing `@eN` ref MUST still be clickable!
+	testing.expect_value(t, click(sess, btn_ref, 2000), Driver_Error.None)
+
+	// 3. BUG-2A-3: CSS, Mimir locators (`testid=`, `role=`), and AX role scopes MUST ALL work!
+	s_main, e_main := snapshot(sess, Snapshot_Options{scope = "#main"}, alloc)
+	defer delete(s_main, alloc)
+	testing.expect_value(t, e_main, Driver_Error.None)
+	testing.expect(t, strings.contains(s_main, `button "Clicked"`))
+	testing.expect(t, !strings.contains(s_main, `Home Link`))
+
+	s_nav, e_nav := snapshot(sess, Snapshot_Options{scope = "nav"}, alloc)
+	defer delete(s_nav, alloc)
+	testing.expect_value(t, e_nav, Driver_Error.None)
+	testing.expect(t, strings.contains(s_nav, `Home Link`))
+	testing.expect(t, !strings.contains(s_nav, `Clicked`))
+
+	s_tid, e_tid := snapshot(sess, Snapshot_Options{scope = "testid=sidebar"}, alloc)
+	defer delete(s_tid, alloc)
+	testing.expect_value(t, e_tid, Driver_Error.None)
+	testing.expect(t, strings.contains(s_tid, `Home Link`))
+
+	s_role, e_role := snapshot(sess, Snapshot_Options{scope = "role=navigation"}, alloc)
+	defer delete(s_role, alloc)
+	testing.expect_value(t, e_role, Driver_Error.None)
+	testing.expect(t, strings.contains(s_role, `Home Link`))
+
+	s_ax, e_ax := snapshot(sess, Snapshot_Options{scope = "navigation"}, alloc)
+	defer delete(s_ax, alloc)
+	testing.expect_value(t, e_ax, Driver_Error.None)
+	testing.expect(t, strings.contains(s_ax, `Home Link`))
+}

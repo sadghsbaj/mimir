@@ -9164,3 +9164,107 @@ export const loadPosts = () => getCollection("blog");
 		testing.expectf(t, c.code == .Ok, "checking .ts file inside Astro repo must inject ASTRO_PRELUDE_DTS, got:\n%s\n%s", c.stdout, c.stderr)
 	}
 }
+
+// =============================================================================
+// BUG-3A-4 (P3): Warn on `--bail` with `--runner node` / non-Vitest runner, AND
+// do NOT count Node TAP empty-match (`1..0`) files as passed tests!
+// =============================================================================
+
+@(test)
+test_w3_node_tap_empty_match_and_bail_warning :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Unit test `_parse_node_tap_report` on exact Node TAP v13 empty-match (`1..0`) output:
+	//    1a) 2 empty-match files -> total=0, passed=0 (NOT 2!)
+	{
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&a)
+
+		tap_two_empty := "TAP version 13\n" +
+			"1..0\n" +
+			"# Subtest: /tmp/a.test.mjs\n" +
+			"ok 1 - /tmp/a.test.mjs\n" +
+			"  ---\n" +
+			"  duration_ms: 80.1\n" +
+			"  type: 'test'\n" +
+			"  ...\n" +
+			"1..0\n" +
+			"# Subtest: /tmp/b.test.mjs\n" +
+			"ok 2 - /tmp/b.test.mjs\n" +
+			"  ---\n" +
+			"  duration_ms: 82.4\n" +
+			"  type: 'test'\n" +
+			"  ...\n" +
+			"1..2\n" +
+			"# tests 2\n" +
+			"# suites 0\n" +
+			"# pass 2\n" +
+			"# fail 0\n" +
+			"# cancelled 0\n" +
+			"# skipped 0\n" +
+			"# todo 0\n"
+		res: test_core.Test_Run_Result
+		_parse_node_tap_report(&a, tap_two_empty, "/tmp", &res, alloc)
+		testing.expect(t, res.report_valid)
+		testing.expect_value(t, res.total, 0)
+		testing.expect_value(t, res.passed, 0)
+		testing.expect_value(t, res.failed, 0)
+	}
+
+	//    1b) 1 real passing test + 1 empty-match file -> total=1, passed=1 (NOT 2!)
+	{
+		a: arena.Arena
+		testing.expect_value(t, arena.init(&a, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte}), nil)
+		defer arena.destroy(&a)
+
+		tap_mixed := "TAP version 13\n" +
+			"# Subtest: alpha\n" +
+			"ok 1 - alpha\n" +
+			"  ---\n" +
+			"  duration_ms: 0.8\n" +
+			"  type: 'test'\n" +
+			"  ...\n" +
+			"1..0\n" +
+			"# Subtest: /tmp/b.test.mjs\n" +
+			"ok 2 - /tmp/b.test.mjs\n" +
+			"  ---\n" +
+			"  duration_ms: 85.4\n" +
+			"  type: 'test'\n" +
+			"  ...\n" +
+			"1..2\n" +
+			"# tests 2\n" +
+			"# suites 0\n" +
+			"# pass 2\n" +
+			"# fail 0\n" +
+			"# cancelled 0\n" +
+			"# skipped 0\n" +
+			"# todo 0\n"
+		res: test_core.Test_Run_Result
+		_parse_node_tap_report(&a, tap_mixed, "/tmp", &res, alloc)
+		testing.expect(t, res.report_valid)
+		testing.expect_value(t, res.total, 1)
+		testing.expect_value(t, res.passed, 1)
+		testing.expect_value(t, res.failed, 0)
+	}
+
+	// 2. End-to-end CLI test: `mimir test --runner node --bail --filter NONEXISTENT` emits
+	//    warning on stderr for `--bail` AND reports passed=0, total=0 (not passed=1)!
+	tmp_dir, terr := os.make_directory_temp("", "mimir-cli-w3-node-bail-*", alloc)
+	testing.expect_value(t, terr, nil)
+	if terr != nil {
+		return
+	}
+	defer {
+		_ = os.remove_all(tmp_dir)
+		delete(tmp_dir, alloc)
+	}
+
+	_write_file(t, tmp_dir, {"sample.test.mjs"}, "import test from 'node:test';\ntest('alpha', () => {});\n", alloc)
+
+	c := _run_capture({"test", "--runner", "node", "--bail", "--filter", "NONEXISTENT_W3_FILTER", "--json", "sample.test.mjs"}, tmp_dir, alloc)
+	defer _capture_destroy(&c)
+	testing.expect_value(t, c.code, Exit_Code.Ok)
+	testing.expectf(t, strings.contains(c.stderr, "--bail"), "expected --bail warning on stderr, got: %q", c.stderr)
+	testing.expectf(t, strings.contains(c.stdout, `"passed":0`) && strings.contains(c.stdout, `"total":0`), "empty-match file must not count as passed test, got:\n%s", c.stdout)
+}

@@ -77,6 +77,42 @@ _is_excluded_url :: proc(url: string, exclude_url: string) -> bool {
 }
 
 @(private = "file", require_results)
+_is_native_or_node_url :: proc(url: string) -> bool {
+	return len(url) == 0 || strings.has_prefix(url, "node:")
+}
+
+// Returns true when `nodes[idx]` is a native/C++/Blink or `node:` internal frame whose
+// first non-internal ancestor is an excluded harness or profiler-overhead URL with no
+// intervening user frame. Such frames belong to harness overhead, not user hotspots.
+@(private = "file", require_results)
+_is_harness_owned_internal_node :: proc(nodes: []_CPU_Node, idx: int, exclude_url: string) -> bool {
+	if idx < 0 || idx >= len(nodes) {
+		return false
+	}
+	node := &nodes[idx]
+	if _is_special_v8_frame(node.function_name) || !_is_native_or_node_url(node.url) {
+		return false
+	}
+	cur := node.parent_idx
+	depth := 0
+	for cur >= 0 && cur < len(nodes) && depth < 1024 {
+		anc := &nodes[cur]
+		if _is_special_v8_frame(anc.function_name) {
+			return false
+		}
+		if _is_profiler_overhead_url(anc.url) || _is_excluded_url(anc.url, exclude_url) {
+			return true
+		}
+		if !_is_native_or_node_url(anc.url) {
+			return false
+		}
+		cur = anc.parent_idx
+		depth += 1
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _strip_file_url_prefix :: proc(url: string) -> string {
 	if strings.has_prefix(url, "file://") {
 		return url[len("file://"):]
@@ -372,12 +408,14 @@ parse_cpu_profile_object :: proc(
 			}
 			leaf := &nodes[leaf_idx]
 
-			// Categorize V8 special frames and node:inspector profiler overhead on leaf.
+			// Categorize V8 special frames and node:inspector / harness-owned native overhead on leaf.
 			if leaf.function_name == "(garbage collector)" {
 				gc_us += dt
 			} else if leaf.function_name == "(idle)" {
 				idle_us += dt
-			} else if leaf.function_name == "(program)" || _is_profiler_overhead_url(leaf.url) {
+			} else if leaf.function_name == "(program)" ||
+			          _is_profiler_overhead_url(leaf.url) ||
+			          _is_harness_owned_internal_node(nodes, leaf_idx, exclude_url) {
 				program_us += dt
 			} else if leaf.function_name != "(root)" && !_is_excluded_url(leaf.url, exclude_url) {
 				if existing, has_ex := accums[leaf.frame_key]; has_ex {
@@ -403,7 +441,8 @@ parse_cpu_profile_object :: proc(
 				node := &nodes[cur]
 				if !_is_special_v8_frame(node.function_name) &&
 				   !_is_profiler_overhead_url(node.url) &&
-				   !_is_excluded_url(node.url, exclude_url) {
+				   !_is_excluded_url(node.url, exclude_url) &&
+				   !_is_harness_owned_internal_node(nodes, cur, exclude_url) {
 					if _, already := seen_in_sample[node.frame_key]; !already {
 						seen_in_sample[node.frame_key] = {}
 						if existing, has_ex := accums[node.frame_key]; has_ex {
@@ -577,33 +616,48 @@ _walk_heap_node :: proc(
 	key_arena: ^arena.Arena,
 	accums: ^map[string]_Alloc_Accum,
 	total_bytes: ^f64,
+	under_harness: bool,
 	depth: int,
 ) {
 	if node_obj == nil || depth > 256 {
 		return
 	}
 
+	fn_name := "(anonymous)"
+	url := ""
+	line_1based := 0
+	col_0based := 0
+	if cf, has_cf := json.object_get_object(node_obj, "callFrame"); has_cf {
+		if s, sok := json.object_get_string(cf, "functionName"); sok && len(s) > 0 {
+			fn_name = s
+		}
+		if u, uok := json.object_get_string(cf, "url"); uok {
+			url = u
+		}
+		if ln, lok := json.object_get_int(cf, "lineNumber"); lok && ln >= 0 {
+			line_1based = int(ln) + 1
+		}
+		if cl, cok := json.object_get_int(cf, "columnNumber"); cok && cl >= 0 {
+			col_0based = int(cl)
+		}
+	}
+
+	is_special := _is_special_v8_frame(fn_name)
+	is_harness := _is_profiler_overhead_url(url) || _is_excluded_url(url, exclude_url)
+	is_native_or_node := _is_native_or_node_url(url)
+	is_harness_owned_native := !is_special && is_native_or_node && under_harness
+
+	child_under_harness := under_harness
+	if is_harness {
+		child_under_harness = true
+	} else if !is_special && !is_native_or_node {
+		// Intervening user frame clears harness ownership for its callees.
+		child_under_harness = false
+	}
+
 	self_size, has_sz := json.object_get_number(node_obj, "selfSize")
 	if has_sz && self_size > 0.0 {
-		fn_name := "(anonymous)"
-		url := ""
-		line_1based := 0
-		col_0based := 0
-		if cf, has_cf := json.object_get_object(node_obj, "callFrame"); has_cf {
-			if s, sok := json.object_get_string(cf, "functionName"); sok && len(s) > 0 {
-				fn_name = s
-			}
-			if u, uok := json.object_get_string(cf, "url"); uok {
-				url = u
-			}
-			if ln, lok := json.object_get_int(cf, "lineNumber"); lok && ln >= 0 {
-				line_1based = int(ln) + 1
-			}
-			if cl, cok := json.object_get_int(cf, "columnNumber"); cok && cl >= 0 {
-				col_0based = int(cl)
-			}
-		}
-		if !_is_special_v8_frame(fn_name) && !_is_profiler_overhead_url(url) && !_is_excluded_url(url, exclude_url) {
+		if !is_special && !is_harness && !is_harness_owned_native {
 			total_bytes^ += self_size
 			key := _make_frame_key(key_arena, fn_name, url, line_1based)
 			if existing, has_ex := accums[key]; has_ex {
@@ -624,7 +678,7 @@ _walk_heap_node :: proc(
 	if children, has_ch := json.object_get_array(node_obj, "children"); has_ch {
 		for &cv in children {
 			if cobj, cok := json.value_object(&cv); cok {
-				_walk_heap_node(cobj, exclude_url, key_arena, accums, total_bytes, depth + 1)
+				_walk_heap_node(cobj, exclude_url, key_arena, accums, total_bytes, child_under_harness, depth + 1)
 			}
 		}
 	}
@@ -670,7 +724,7 @@ parse_heap_profile_object :: proc(
 	defer delete(accums)
 
 	total_bytes := 0.0
-	_walk_heap_node(head_obj, exclude_url, &key_arena, &accums, &total_bytes, 0)
+	_walk_heap_node(head_obj, exclude_url, &key_arena, &accums, &total_bytes, false, 0)
 
 	ranked, rerr := make([dynamic]_Alloc_Accum, 0, len(accums), allocator)
 	if rerr != .None {

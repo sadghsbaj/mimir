@@ -920,6 +920,11 @@ test_chaos_telemetry_fnv1a_and_fetch_network_id :: proc(t: ^testing.T) {
 		child_frames     = make(map[string]Child_Frame_Session, 4, alloc),
 	}
 	defer {
+		for i := c.fetch_head; i < len(c.fetch_queue); i += 1 {
+			tmp := Async_Event{kind = .Fetch_Paused, fetch = c.fetch_queue[i]}
+			async_event_destroy(&tmp)
+		}
+		delete(c.fetch_queue)
 		for i in 0 ..< c.async_count {
 			idx := (c.async_head + i) % ASYNC_QUEUE_CAP
 			async_event_destroy(&c.async_ring[idx])
@@ -954,7 +959,7 @@ test_chaos_telemetry_fnv1a_and_fetch_network_id :: proc(t: ^testing.T) {
 	sid := "chaos-sid"
 	session_telemetry_register(&c, sid)
 
-	// 1. Fetch.requestPaused parses params.networkId cleanly!
+	// 1. Fetch.requestPaused parses params.networkId cleanly into dedicated growable fetch_queue!
 	emit_event(
 		&c,
 		sid,
@@ -962,8 +967,8 @@ test_chaos_telemetry_fnv1a_and_fetch_network_id :: proc(t: ^testing.T) {
 		`{"requestId":"fetch-1","networkId":"net-42","resourceType":"Fetch","request":{"url":"http://127.0.0.1/api/order","method":"POST"}}`,
 		&a,
 	)
-	testing.expect_value(t, c.async_count, 1)
-	testing.expect_value(t, c.async_ring[c.async_head].fetch.network_id, "net-42")
+	testing.expect_value(t, len(c.fetch_queue) - c.fetch_head, 1)
+	testing.expect_value(t, c.fetch_queue[c.fetch_head].network_id, "net-42")
 
 	// 2. With chaos_telemetry == false (default): zero post_data_hash / post_data_len / timestamp_ms!
 	emit_event(
@@ -1176,4 +1181,74 @@ test_cdp_daemon_map_caps_2048_eviction_zero_leaks :: proc(t: ^testing.T) {
 	_, has_cf_last := c.child_frames["cf-2099"]
 	testing.expect(t, !has_cf0, "oldest child_frame cf-0 must be evicted")
 	testing.expect(t, has_cf_last, "newest child_frame cf-2099 must be retained")
+}
+
+// Regression test for BUG-2B-9: `async_ring` overflow (e.g. screencast frame flood) or large bursts
+// of concurrent `Fetch.requestPaused` events MUST NEVER evict any `Fetch_Paused` event!
+@(test)
+test_fetch_paused_never_evicted_by_async_ring_overflow :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	c := Client{
+		allocator        = alloc,
+		fetch_queue      = make([dynamic]Fetch_Paused_Event, 0, 16, alloc),
+		sessions         = make(map[string]^Session_Telemetry, 4, alloc),
+		removed_sessions = make(map[string]struct{}, 4, alloc),
+		child_frames     = make(map[string]Child_Frame_Session, 4, alloc),
+	}
+	defer {
+		for i := c.fetch_head; i < len(c.fetch_queue); i += 1 {
+			tmp := Async_Event{kind = .Fetch_Paused, fetch = c.fetch_queue[i]}
+			async_event_destroy(&tmp)
+		}
+		delete(c.fetch_queue)
+		for i in 0 ..< c.async_count {
+			idx := (c.async_head + i) % ASYNC_QUEUE_CAP
+			async_event_destroy(&c.async_ring[idx])
+		}
+		delete(c.sessions)
+		delete(c.removed_sessions)
+		delete(c.child_frames)
+	}
+
+	FETCH_TOTAL :: ASYNC_QUEUE_CAP + 50
+	SCREEN_TOTAL :: ASYNC_QUEUE_CAP + 40
+
+	for i in 0 ..< FETCH_TOTAL {
+		rid := fmt.aprintf("req-%d", i, allocator = alloc)
+		sid, _ := strings.clone("sid-1", alloc)
+		url, _ := strings.clone("http://127.0.0.1/api", alloc)
+		mth, _ := strings.clone("GET", alloc)
+		rt, _ := strings.clone("Fetch", alloc)
+		enqueue_async_event(&c, Async_Event{
+			kind = .Fetch_Paused,
+			fetch = Fetch_Paused_Event{
+				session_id    = sid,
+				request_id    = rid,
+				url           = url,
+				method        = mth,
+				resource_type = rt,
+				allocator     = alloc,
+			},
+		})
+		if i < SCREEN_TOTAL {
+			s_sid, _ := strings.clone("sid-1", alloc)
+			s_b64, _ := strings.clone("AAAA", alloc)
+			enqueue_async_event(&c, Async_Event{
+				kind = .Screencast_Frame,
+				screencast = Screencast_Frame_Event{
+					session_id    = s_sid,
+					data_b64      = s_b64,
+					frame_session = i64(i),
+					allocator     = alloc,
+				},
+			})
+		}
+	}
+
+	// ALL Fetch_Paused events must survive in exact FIFO order without a single eviction!
+	testing.expect_value(t, len(c.fetch_queue) - c.fetch_head, FETCH_TOTAL)
+	testing.expect_value(t, c.fetch_queue[c.fetch_head].request_id, "req-0")
+	testing.expect_value(t, c.fetch_queue[len(c.fetch_queue) - 1].request_id, fmt.tprintf("req-%d", FETCH_TOTAL - 1))
+	// Non-fetch async_ring remains strictly bounded at ASYNC_QUEUE_CAP.
+	testing.expect(t, c.async_count <= ASYNC_QUEUE_CAP)
 }

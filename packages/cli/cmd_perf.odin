@@ -2,6 +2,7 @@
 package mimir_cli
 
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:strconv"
@@ -247,7 +248,7 @@ _cmd_perf_run :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--threshold"); matched {
 				v, pok := strconv.parse_f64(val)
-				if !ok || !pok || v < 0.0 || v > 1000.0 {
+				if !ok || !pok || math.is_nan(v) || math.is_inf(v, 0) || v < 0.0 || v > 1000.0 {
 					_emit_perf_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--threshold' must be 0..1000")
 					return .Usage_Or_Config
 				}
@@ -613,7 +614,7 @@ _cmd_perf_e2e :: proc(
 			}
 			if val, matched, ok := _parse_flag_value(args, &i, "--threshold"); matched {
 				v, pok := strconv.parse_f64(val)
-				if !ok || !pok || v < 0.0 || v > 1000.0 {
+				if !ok || !pok || math.is_nan(v) || math.is_inf(v, 0) || v < 0.0 || v > 1000.0 {
 					_emit_perf_error(io_ctx, json_mode, "USAGE_ERROR", "error: '--threshold' must be 0..1000")
 					return .Usage_Or_Config
 				}

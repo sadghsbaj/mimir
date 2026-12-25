@@ -1151,6 +1151,18 @@ resolve_repro_path :: proc(
 	return clone_str(matches[0], allocator), true
 }
 
+SHRINK_TRIAL_MAX_ACTION_TIMEOUT_MS :: 1500
+
+// Cap per-action & expect timeouts during ddmin candidate trials so invalid subsets fail fast
+// instead of burning 8-10s per broken candidate.
+@(require_results)
+shrink_trial_options :: proc(opts: Chaos_Options) -> Chaos_Options {
+	eff := effective_options(opts)
+	eff.default_timeout_ms = min(eff.default_timeout_ms, SHRINK_TRIAL_MAX_ACTION_TIMEOUT_MS)
+	eff.expect_timeout_ms = min(eff.expect_timeout_ms, SHRINK_TRIAL_MAX_ACTION_TIMEOUT_MS)
+	return eff
+}
+
 // Execute a recorded step list in a fresh isolated BrowserContext and evaluate all chaos oracles.
 // Used by both Stufe B shrinker and `--replay` verification!
 @(require_results)
@@ -1167,7 +1179,20 @@ run_recorded_steps_check :: proc(
 		return {}, false
 	}
 	eff := effective_options(opts)
-	toml_src := format_repro_toml("replay-probe", base_url, viewport, eff.seed, "replay", "", len(steps), len(steps), steps, allocator)
+	toml_src := format_repro_toml(
+		"replay-probe",
+		base_url,
+		viewport,
+		eff.seed,
+		"replay",
+		"",
+		len(steps),
+		len(steps),
+		steps,
+		allocator,
+		eff.ignore_console_errors,
+		eff.ignore_network_urls,
+	)
 	defer delete(toml_src, allocator)
 
 	sc, msg, perr := runner.parse_scenario_toml(toml_src, allocator)
@@ -1186,6 +1211,9 @@ Probe_Hook_State :: struct {
 	check_overflow_always: bool,
 	saw_dup_trigger:       bool,
 	saw_overflow_trigger:  bool,
+	saw_mock_step:         bool,
+	network_hold_ms:       int,
+	stuck_busy_ms:         int,
 	dup_since_seq:         u64,
 	hit:                   Oracle_Hit,
 	has_hit:               bool,
@@ -1203,6 +1231,34 @@ probe_on_session_ready :: proc(s: ^driver.Session, sc: ^runner.Scenario, user_da
 
 @(private = "file")
 probe_on_session_teardown :: proc(s: ^driver.Session, sc: ^runner.Scenario, user_data: rawptr) {
+	st := (^Probe_Hook_State)(user_data)
+	// Wait (bounded) for pending delayed passthrough mocks to flush + short settle window,
+	// then run a final oracle check so out-of-order response crashes & stuck spinners reproduce cleanly!
+	if !st.has_hit {
+		max_wait_ms := max(st.network_hold_ms, 500) + 300
+		waited_delayed := driver.mock_wait_delayed_flush(s, max_wait_ms)
+		if waited_delayed || st.saw_mock_step {
+			time.sleep(150 * time.Millisecond)
+			if settle_v, serr := driver.eval_string(s, "'settle'", st.allocator, 1500); serr == .None {
+				delete(settle_v, st.allocator)
+			}
+			flags := Oracle_Check_Flags{
+				check_overflow   = st.check_overflow_always || st.saw_overflow_trigger,
+				check_dup_post   = st.saw_dup_trigger,
+				dup_since_seq    = st.dup_since_seq,
+				check_stuck_busy = st.saw_mock_step,
+				stuck_busy_ms    = st.stuck_busy_ms,
+			}
+			if h, ok := oracle_check(&st.oc, flags, st.allocator); ok {
+				if h.severity == "error" {
+					st.hit = h
+					st.has_hit = true
+				} else {
+					oracle_hit_destroy(&h)
+				}
+			}
+		}
+	}
 	oracle_teardown_session(s)
 }
 
@@ -1222,6 +1278,9 @@ probe_before_step :: proc(
 	}
 	if step.kind == .Fill || step.kind == .Viewport {
 		st.saw_overflow_trigger = true
+	}
+	if step.kind == .Mock {
+		st.saw_mock_step = true
 	}
 	return .Continue
 }
@@ -1294,6 +1353,8 @@ run_scenario_oracle_probe :: proc(
 			allocator                  = allocator,
 		},
 		check_overflow_always = check_overflow_always,
+		network_hold_ms       = opts.network_hold_ms,
+		stuck_busy_ms         = opts.stuck_busy_ms,
 		allocator             = allocator,
 	}
 	defer oracle_context_destroy(&state.oc)
@@ -1391,13 +1452,14 @@ shrink_explorer_steps :: proc(
 		mid_indices[i] = i + 1
 	}
 
+	trial_opts := shrink_trial_options(opts)
 	ctx := Mid_Ctx{
 		br        = br,
 		all_steps = steps,
 		base_url  = base_url,
 		viewport  = viewport,
 		want_sig  = want_sig,
-		opts      = opts,
+		opts      = trial_opts,
 		allocator = allocator,
 	}
 
@@ -1409,7 +1471,7 @@ shrink_explorer_steps :: proc(
 		return out
 	}
 
-	shrunk_mid := ddmin_indices(mid_indices, opts.max_shrink_attempts, opts.shrink_timeout_ms, pred, &ctx, allocator)
+	shrunk_mid := ddmin_indices(mid_indices, trial_opts.max_shrink_attempts, trial_opts.shrink_timeout_ms, pred, &ctx, allocator)
 	defer delete(shrunk_mid, allocator)
 
 	out, _ := make([]Recorded_Step, len(shrunk_mid) + 2, allocator)
@@ -1431,6 +1493,8 @@ shrink_scenario_repro_steps :: proc(
 	want_sig: Oracle_Signature,
 	opts: Chaos_Options,
 	allocator: mem.Allocator,
+	ignore_console_errors: []string = nil,
+	ignore_network_urls: []string = nil,
 ) -> []Recorded_Step {
 	if len(steps) <= 2 || opts.no_shrink {
 		out, _ := make([]Recorded_Step, len(steps), allocator)
@@ -1440,9 +1504,17 @@ shrink_scenario_repro_steps :: proc(
 		return out
 	}
 
-	eff_attempts := opts.max_shrink_attempts
+	trial_opts := shrink_trial_options(opts)
+	merged_con := merge_patterns(trial_opts.ignore_console_errors, ignore_console_errors, allocator)
+	defer delete(merged_con, allocator)
+	merged_net := merge_patterns(trial_opts.ignore_network_urls, ignore_network_urls, allocator)
+	defer delete(merged_net, allocator)
+	trial_opts.ignore_console_errors = merged_con
+	trial_opts.ignore_network_urls = merged_net
+
+	eff_attempts := trial_opts.max_shrink_attempts
 	deadline := time.Tick{
-		_nsec = time.tick_now()._nsec + i64(opts.shrink_timeout_ms) * i64(time.Millisecond),
+		_nsec = time.tick_now()._nsec + i64(trial_opts.shrink_timeout_ms) * i64(time.Millisecond),
 	}
 	check_ov := want_sig.code == DIAG_X_CHAOS_OVERFLOW
 
@@ -1452,7 +1524,7 @@ shrink_scenario_repro_steps :: proc(
 	for cur_len > 2 && attempts < eff_attempts / 2 && time.tick_now()._nsec < deadline._nsec {
 		trial := steps[:cur_len - 1]
 		attempts += 1
-		h, ok := run_recorded_steps_check(br, trial, base_url, viewport, opts, check_ov, allocator)
+		h, ok := run_recorded_steps_check(br, trial, base_url, viewport, trial_opts, check_ov, allocator)
 		if ok {
 			got_sig := make_oracle_signature(h.code, h.detail)
 			matched := signature_matches(want_sig, got_sig)
@@ -1475,7 +1547,7 @@ shrink_scenario_repro_steps :: proc(
 	}
 
 	// Phase 2: ddmin intermediate steps while keeping step 0 and final step pinned.
-	rem_opts := opts
+	rem_opts := trial_opts
 	rem_opts.max_shrink_attempts = max(1, eff_attempts - attempts)
 	return shrink_explorer_steps(br, trimmed, base_url, viewport, want_sig, rem_opts, allocator)
 }

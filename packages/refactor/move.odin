@@ -2055,6 +2055,89 @@ _collect_astro_script_src_spec :: proc(
 	}
 }
 
+// B6: Extract static `<link rel="stylesheet" href="...">` attribute value span in Astro.
+@(private = "file")
+_collect_astro_link_href_spec :: proc(
+	sf: ^source.Source_File,
+	elem: ^astro.Element,
+	out: ^[dynamic]_Spec_Occurrence,
+) {
+	if elem == nil || elem.name_lower != "link" {
+		return
+	}
+	is_stylesheet := false
+	href_attr: ^astro.Attribute = nil
+	for item in elem.attrs {
+		attr, ok := item.(^astro.Attribute)
+		if !ok || attr == nil {
+			continue
+		}
+		is_static_val := attr.value_kind == .Quoted || attr.value_kind == .Unquoted
+		if !is_static_val {
+			continue
+		}
+		if attr.name_lower == "rel" {
+			val := attr.decoded_value if len(attr.decoded_value) > 0 else attr.raw_value
+			rem := val
+			for len(rem) > 0 {
+				i := 0
+				for i < len(rem) && (rem[i] == ' ' || rem[i] == '\t' || rem[i] == '\n' || rem[i] == '\r') {
+					i += 1
+				}
+				rem = rem[i:]
+				if len(rem) == 0 {
+					break
+				}
+				j := 0
+				for j < len(rem) && rem[j] != ' ' && rem[j] != '\t' && rem[j] != '\n' && rem[j] != '\r' {
+					j += 1
+				}
+				if strings.equal_fold(rem[:j], "stylesheet") {
+					is_stylesheet = true
+					break
+				}
+				rem = rem[j:]
+			}
+		} else if attr.name_lower == "href" && sp.is_valid(attr.value_span) {
+			href_attr = attr
+		}
+	}
+	if !is_stylesheet || href_attr == nil {
+		return
+	}
+	vs := int(href_attr.value_span.start)
+	ve := int(href_attr.value_span.end)
+	if vs < 0 || ve > len(sf.text) || ve <= vs {
+		return
+	}
+	in_s := u32(vs)
+	in_e := u32(ve)
+	qk := _Spec_Quote_Kind.Html_Attr_Unquoted
+	if ve - vs >= 2 && (sf.text[vs] == '"' || sf.text[vs] == '\'') && sf.text[ve - 1] == sf.text[vs] {
+		in_s = u32(vs + 1)
+		in_e = u32(ve - 1)
+		qk = .Html_Attr_Double if sf.text[vs] == '"' else .Html_Attr_Single
+	} else if href_attr.quote == '"' {
+		qk = .Html_Attr_Double
+	} else if href_attr.quote == '\'' {
+		qk = .Html_Attr_Single
+	}
+	spec_val := href_attr.decoded_value if len(href_attr.decoded_value) > 0 else string(sf.text[in_s:in_e])
+	if len(spec_val) == 0 {
+		return
+	}
+	lc := source.offset_to_line_col(sf, href_attr.value_span.start)
+	_, _ = append(out, _Spec_Occurrence{
+		spec        = spec_val,
+		inner_start = in_s,
+		inner_end   = in_e,
+		line        = lc.line + 1,
+		col         = lc.col_utf8 + 1,
+		quote_kind  = qk,
+		is_css      = true,
+	})
+}
+
 // B6: Walk Astro template expressions and nested `Host_Expr` subtrees for dynamic imports / `require`.
 @(private = "file")
 _collect_astro_template_specs :: proc(
@@ -2083,6 +2166,7 @@ _collect_astro_template_specs :: proc(
 		}
 	case ^astro.Element:
 		if n != nil {
+			_collect_astro_link_href_spec(sf, n, out)
 			_collect_astro_attr_specs(scratch, sf, n.attrs, out)
 			for child in n.children {
 				_collect_astro_template_specs(scratch, sf, child, out, depth + 1)

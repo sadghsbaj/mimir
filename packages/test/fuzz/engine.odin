@@ -18,22 +18,26 @@ DEFAULT_FUZZ_BATCH_SIZE :: 32
 
 @(private = "file")
 _Effective_Fuzz_Opts :: struct {
-	project_root:  string,
-	cache_dir:     string,
-	tsconfig_path: string,
-	lib_dir:       string,
-	node_binary:   string,
-	patterns:      []string,
-	allow_throws:  string,
-	time_ms:       int,
-	runs:          int,
-	timeout_ms:    int,
-	seed:          u64,
-	stub_assets:   bool,
-	no_shrink:     bool,
-	regression:    bool,
-	repro_path:    string,
-	loader:        config.Test_Fuzz_Loader,
+	project_root:     string,
+	cache_dir:        string,
+	tsconfig_path:    string,
+	lib_dir:          string,
+	node_binary:      string,
+	patterns:         []string,
+	allow_throws:     string,
+	has_allow_throws: bool,
+	time_ms:          int,
+	has_time_ms:      bool,
+	runs:             int,
+	has_runs:         bool,
+	timeout_ms:       int,
+	seed:             u64,
+	has_seed:         bool,
+	stub_assets:      bool,
+	no_shrink:        bool,
+	regression:       bool,
+	repro_path:       string,
+	loader:           config.Test_Fuzz_Loader,
 }
 
 @(private = "file", require_results)
@@ -55,20 +59,24 @@ _resolve_effective_opts :: proc(opts: Fuzz_Options, allocator: mem.Allocator) ->
 	}
 
 	eff := _Effective_Fuzz_Opts{
-		tsconfig_path = opts.tsconfig_path,
-		lib_dir       = opts.lib_dir,
-		node_binary   = opts.node_binary if len(opts.node_binary) > 0 else "node",
-		patterns      = base_cfg.patterns,
-		allow_throws  = opts.allow_throws if (opts.has_allow_throws || len(opts.allow_throws) > 0) else base_cfg.allow_throws,
-		time_ms       = opts.time_ms if (opts.has_time_ms || opts.time_ms > 0) else base_cfg.default_time_ms,
-		runs          = eff_runs,
-		timeout_ms    = opts.timeout_ms if (opts.has_timeout_ms || opts.timeout_ms > 0) else base_cfg.timeout_ms,
-		seed          = opts.seed if opts.has_seed else default_random_seed(),
-		stub_assets   = opts.stub_assets if opts.has_stub_assets else base_cfg.stub_assets,
-		no_shrink     = opts.no_shrink,
-		regression    = opts.regression,
-		repro_path    = opts.repro_path,
-		loader        = opts.loader if opts.has_loader else base_cfg.loader,
+		tsconfig_path    = opts.tsconfig_path,
+		lib_dir          = opts.lib_dir,
+		node_binary      = opts.node_binary if len(opts.node_binary) > 0 else "node",
+		patterns         = base_cfg.patterns,
+		allow_throws     = opts.allow_throws if (opts.has_allow_throws || len(opts.allow_throws) > 0) else base_cfg.allow_throws,
+		has_allow_throws = opts.has_allow_throws,
+		time_ms          = opts.time_ms if (opts.has_time_ms || opts.time_ms > 0) else base_cfg.default_time_ms,
+		has_time_ms      = opts.has_time_ms,
+		runs             = eff_runs,
+		has_runs         = opts.has_runs,
+		timeout_ms       = opts.timeout_ms if (opts.has_timeout_ms || opts.timeout_ms > 0) else base_cfg.timeout_ms,
+		seed             = opts.seed if opts.has_seed else default_random_seed(),
+		has_seed         = opts.has_seed,
+		stub_assets      = opts.stub_assets if opts.has_stub_assets else base_cfg.stub_assets,
+		no_shrink        = opts.no_shrink,
+		regression       = opts.regression,
+		repro_path       = opts.repro_path,
+		loader           = opts.loader if opts.has_loader else base_cfg.loader,
 	}
 
 	if eff.time_ms < config.MIN_TEST_FUZZ_TIME_MS {
@@ -401,7 +409,7 @@ _spawn_and_init_worker :: proc(
 		fmts[i] = _Worker_Init_Format{file = ff.file_path, format = ff.format}
 	}
 
-	allow_str := spec.allow_throws_override if len(spec.allow_throws_override) > 0 else eff.allow_throws
+	allow_str := eff.allow_throws if eff.has_allow_throws else (spec.allow_throws_override if len(spec.allow_throws_override) > 0 else eff.allow_throws)
 	init_obj := _Worker_Init_Payload{
 		project_root  = eff.project_root,
 		target_path   = spec.file_path,
@@ -446,8 +454,10 @@ _spawn_and_init_worker :: proc(
 		err_msg := string(reply_raw)
 		err_code := ""
 		parsed, perr := json.parse(reply_raw, allocator = allocator)
+		defer if perr == .None {
+			json.destroy_value(parsed, allocator)
+		}
 		if perr == .None {
-			defer json.destroy_value(parsed, allocator)
 			if obj, is_o := parsed.(json.Object); is_o {
 				if mv, ok := obj["message"]; ok {
 					if ms, is_s := mv.(json.String); is_s {
@@ -478,18 +488,32 @@ _spawn_and_init_worker :: proc(
 		return false
 	}
 
-	if spec.needs_runtime_schema && len(reply_raw) > 0 {
-		parsed, perr := json.parse(reply_raw, allocator = allocator)
-		if perr == .None {
-			defer json.destroy_value(parsed, allocator)
-			if obj, is_o := parsed.(json.Object); is_o {
-				if dp, has_dp := obj["dynamicParams"]; has_dp {
-					if schemas, sok := parse_json_param_schemas(&spec.arena, dp); sok {
-						spec.params = schemas
-						spec.needs_runtime_schema = false
+	if spec.needs_runtime_schema {
+		resolved_runtime := false
+		if len(reply_raw) > 0 {
+			parsed, perr := json.parse(reply_raw, allocator = allocator)
+			if perr == .None {
+				defer json.destroy_value(parsed, allocator)
+				if obj, is_o := parsed.(json.Object); is_o {
+					if dp, has_dp := obj["dynamicParams"]; has_dp {
+						if schemas, sok := parse_json_param_schemas(&spec.arena, dp); sok {
+							spec.params = schemas
+							spec.needs_runtime_schema = false
+							resolved_runtime = true
+						}
 					}
 				}
 			}
+		}
+		if !resolved_runtime {
+			worker_destroy(w)
+			push_fuzz_diag(
+				diags,
+				DIAG_X_FUZZ_UNSUPPORTED_SIG,
+				.Error,
+				"failed to resolve valid dynamic parameter schemas from Mode B fuzz descriptor",
+			)
+			return false
 		}
 	}
 
@@ -595,8 +619,8 @@ _fuzz_single_target :: proc(
 	t_start := time.tick_now()
 	rng := rng_seed(seed)
 
-	eff_time_ms := spec.time_ms_override if spec.time_ms_override > 0 else eff.time_ms
-	eff_runs := spec.runs_override if spec.has_runs_override else eff.runs
+	eff_time_ms := eff.time_ms if eff.has_time_ms else (spec.time_ms_override if spec.time_ms_override > 0 else eff.time_ms)
+	eff_runs := eff.runs if eff.has_runs else (spec.runs_override if spec.has_runs_override else eff.runs)
 	deadline := time.tick_add(t_start, time.Duration(eff_time_ms) * time.Millisecond)
 
 	target_key := target_cache_key(spec.target_id, allocator)
@@ -617,7 +641,12 @@ _fuzz_single_target :: proc(
 	}
 	defer worker_destroy(&w)
 
-	persisted := load_persisted_corpus(eff.cache_dir, target_key, allocator)
+	// Skip persisted corpus warm-start when `--seed` is explicitly set so repeated
+	// seeded runs are 100% deterministic and reproducible across cache states.
+	persisted: [dynamic][]u8
+	if !eff.has_seed {
+		persisted = load_persisted_corpus(eff.cache_dir, target_key, allocator)
+	}
 	defer {
 		for s in persisted {
 			delete(s, allocator)

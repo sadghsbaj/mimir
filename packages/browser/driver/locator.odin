@@ -104,8 +104,9 @@ unquote_string :: proc(raw: string, allocator: mem.Allocator) -> (string, bool) 
 	return cloned, err == .None
 }
 
-// B-P1-1: Only enter quote mode immediately after `=`/`==`/`~=` or inside `[...]`,
-// so unquoted apostrophes/quotes like `text=Don't save` or `label=User's Email` parse cleanly!
+// Only enter quote mode when `'` or `"` appears immediately after `=` (which covers `=`, `==`, `~=`,
+// `|=`, `^=`, `$=`, `*=`), ignoring optional whitespace — both outside and inside `[...]`.
+// This keeps unquoted apostrophes like `text=Don't save` and `role=button[name=Don't]` valid!
 @(private = "file")
 split_chain_segments :: proc(raw: string, allocator: mem.Allocator) -> ([]string, bool) {
 	out, merr := make([dynamic]string, 0, 4, allocator)
@@ -131,18 +132,11 @@ split_chain_segments :: proc(raw: string, allocator: mem.Allocator) -> ([]string
 			continue
 		}
 		if ch == '"' || ch == '\'' {
-			// Enter quote mode if inside `[...]` OR immediately following `=` (ignoring whitespace).
-			can_quote := bracket_depth > 0
-			if !can_quote {
-				k := i - 1
-				for k >= start && (raw[k] == ' ' || raw[k] == '\t') {
-					k -= 1
-				}
-				if k >= start && raw[k] == '=' {
-					can_quote = true
-				}
+			k := i - 1
+			for k >= start && (raw[k] == ' ' || raw[k] == '\t') {
+				k -= 1
 			}
-			if can_quote {
+			if k >= start && raw[k] == '=' {
 				in_quote = ch
 			}
 			i += 1

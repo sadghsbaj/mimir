@@ -915,6 +915,49 @@ test_live_browser_daemon_sota_shorthands :: proc(t: ^testing.T) {
 		defer _hb_capture_destroy(&c)
 		testing.expect_value(t, c.code, Exit_Code.Ok)
 	}
+
+	// 6. BUG-2A-2: Relative `goto /pop` and `--file <scenario.e2e.toml>` with relative `url = "/"`
+	//    MUST derive fallback origin from live daemon's active tab URL instead of failing with X9450!
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "goto", "/pop", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "relative goto /pop failed: code=%v stdout=%s stderr=%s", c.code, c.stdout, c.stderr)
+		testing.expect(t, strings.contains(c.stdout, "/pop"))
+	}
+	{
+		rel_toml := `name = "relative-daemon-file"
+[[steps]]
+action = "goto"
+url = "/"
+[[steps]]
+action = "expect"
+assert = "title"
+text = "CLI SOTA"
+`
+		sc_path, _ := os.join_path({tmp_dir, "rel.e2e.toml"}, alloc)
+		defer delete(sc_path, alloc)
+		testing.expect_value(t, os.write_entire_file(sc_path, rel_toml), nil)
+
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "--file", sc_path, "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "--file with relative url failed: code=%v stdout=%s stderr=%s", c.code, c.stdout, c.stderr)
+	}
+
+	// 7. BUG-2A-4: `scroll` shorthand executes cleanly on live daemon!
+	{
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "scroll", "0", "120", "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "scroll shorthand failed: code=%v stdout=%s stderr=%s", c.code, c.stdout, c.stderr)
+	}
+
+	// 8. BUG-2B-3: `mock` `passthrough = true` passes through to the real server instead of returning empty body!
+	{
+		steps := `[{"action":"mock","url":"*/pop","delay_ms":50,"times":1,"passthrough":true},{"action":"eval","expr":"fetch('/pop').then(r => r.text())"}]`
+		c := _hb_run_capture({"browser", "run", "--session", "sota1", "--steps", steps, "--json"}, tmp_dir, alloc)
+		defer _hb_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "passthrough mock failed: code=%v stdout=%s stderr=%s", c.code, c.stdout, c.stderr)
+		testing.expectf(t, strings.contains(c.stdout, "CLI Popup"), "expected real /pop body via passthrough=true, got: %s", c.stdout)
+	}
 }
 
 @(test)
@@ -2247,4 +2290,99 @@ test_cli_browser_drag_shorthand_and_port_conflict_hint :: proc(t: ^testing.T) {
 	defer _hb_capture_destroy(&c_ch_dup)
 	testing.expect_value(t, c_ch_dup.code, Exit_Code.Usage_Or_Config)
 	testing.expect(t, strings.contains(c_ch_dup.stdout, `"type":"chaos_error"`))
+}
+
+// Regression tests for BUG-2A-2 (origin derivation for relative daemon `goto` & `--file`),
+// BUG-2B-3 (`mock` `passthrough = true` serialization), and BUG-2A-4 (`scroll` shorthand).
+@(test)
+test_cli_browser_w2_regressions :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. BUG-2A-2: `_derive_origin_from_url` extracts `scheme://host[:port]` and rejects non-HTTP(S).
+	testing.expect_value(t, _derive_origin_from_url("http://127.0.0.1:4173/dashboard?tab=1#top"), "http://127.0.0.1:4173")
+	testing.expect_value(t, _derive_origin_from_url("https://app.example.com/a/b"), "https://app.example.com")
+	testing.expect_value(t, _derive_origin_from_url("http://localhost:3000"), "http://localhost:3000")
+	testing.expect_value(t, _derive_origin_from_url("about:blank"), "")
+	testing.expect_value(t, _derive_origin_from_url("data:text/html,<h1>Hi</h1>"), "")
+	testing.expect_value(t, _derive_origin_from_url("http:///no-host"), "")
+	testing.expect_value(t, _derive_origin_from_url(""), "")
+
+	// 2. BUG-2B-3: `_serialize_scenario_to_json` preserves `passthrough = true` on `mock` steps!
+	mock_toml := `
+name = "passthrough-mock-roundtrip"
+[[steps]]
+action = "mock"
+url = "*/api/search*"
+method = "GET"
+delay_ms = 180
+times = 1
+passthrough = true
+`
+	sc_m, mmsg, merr := runner.parse_scenario_toml(mock_toml, alloc)
+	testing.expect_value(t, merr, runner.Runner_Error.None)
+	delete(mmsg, alloc)
+	if merr == .None {
+		defer runner.scenario_destroy(&sc_m)
+		testing.expect_value(t, len(sc_m.steps), 1)
+		testing.expect(t, sc_m.steps[0].passthrough)
+
+		js, jok := _serialize_scenario_to_json(&sc_m, alloc)
+		testing.expect(t, jok)
+		defer delete(js, alloc)
+		testing.expectf(t, strings.contains(js, `"passthrough":true`), "serialized JSON dropped passthrough: %s", js)
+
+		sc_m2, mmsg2, merr2 := runner.parse_scenario_json(js, alloc)
+		delete(mmsg2, alloc)
+		testing.expect_value(t, merr2, runner.Runner_Error.None)
+		if merr2 == .None {
+			defer runner.scenario_destroy(&sc_m2)
+			testing.expect_value(t, len(sc_m2.steps), 1)
+			testing.expect(t, sc_m2.steps[0].passthrough)
+			testing.expect_value(t, sc_m2.steps[0].delay_ms, 180)
+		}
+	}
+
+	// 3. BUG-2A-4: `mimir browser run scroll` shorthand (viewport 2-arg + selector 3-arg + negative offsets).
+	good_scroll := [?][]string{
+		{"scroll", "0", "400"},
+		{"scroll", "0", "-200"},
+		{"scroll", "#list", "10", "250"},
+		{"scroll", "role=region", "-20", "-150"},
+	}
+	for pos in good_scroll {
+		built, emsg, ok := _build_shorthand_step_json(pos, alloc)
+		testing.expectf(t, ok, "scroll shorthand %v failed: %s", pos, emsg)
+		delete(emsg, alloc)
+		if ok {
+			sc, pmsg, perr := runner.parse_scenario_json(built, alloc)
+			testing.expectf(t, perr == .None, "parse failed for scroll %v (%s): %s", pos, built, pmsg)
+			delete(pmsg, alloc)
+			if perr == .None {
+				testing.expect_value(t, len(sc.steps), 1)
+				testing.expect_value(t, sc.steps[0].kind, runner.Step_Kind.Scroll)
+				if len(pos) == 3 {
+					testing.expect_value(t, sc.steps[0].selector, "")
+				} else {
+					testing.expect_value(t, sc.steps[0].selector, pos[1])
+				}
+				runner.scenario_destroy(&sc)
+			}
+			delete(built, alloc)
+		}
+	}
+
+	bad_scroll := [?][]string{
+		{"scroll"},
+		{"scroll", "100"},
+		{"scroll", "#list", "100"},
+		{"scroll", "notnum", "200"},
+		{"scroll", "#list", "10", "bad"},
+		{"scroll", "#list", "10", "20", "30"},
+	}
+	for bad in bad_scroll {
+		built, emsg, ok := _build_shorthand_step_json(bad, alloc)
+		testing.expectf(t, !ok, "expected failure for bad scroll %v, got %q", bad, built)
+		delete(built, alloc)
+		delete(emsg, alloc)
+	}
 }

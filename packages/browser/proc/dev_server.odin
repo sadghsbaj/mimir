@@ -1378,7 +1378,7 @@ dev_server_start :: proc(
 
 			n, eof, timed_out, rfail := poll_fd_read(ds.child.stderr_fd, tmp[:], wait_ms)
 			if rfail || eof {
-				if wait_timeout(&ds.child, 200) {
+				if wait_timeout_nowait(&ds.child, 200) {
 					snap := stderr_ring_snapshot(ds.stderr_ring, allocator)
 					dev_server_stop(ds)
 					snap = augment_dev_server_error_detail(snap, trimmed_url, opts.ready_path, is_static_unreused, is_port_template, allocator)

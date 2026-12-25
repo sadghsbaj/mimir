@@ -15,6 +15,7 @@ Oracle_Baseline :: struct {
 	had_content:   bool,
 	scroll_locked: bool,
 	overflow_x:    bool,
+	had_busy:      bool,
 }
 
 Oracle_Hit :: struct {
@@ -38,9 +39,11 @@ oracle_hit_destroy :: proc(h: ^Oracle_Hit) {
 }
 
 Oracle_Check_Flags :: struct {
-	check_overflow:  bool,
-	check_dup_post:  bool,
-	dup_since_seq:   u64,
+	check_overflow:   bool,
+	check_dup_post:   bool,
+	dup_since_seq:    u64,
+	check_stuck_busy: bool,
+	stuck_busy_ms:    int,
 }
 
 Oracle_Context :: struct {
@@ -197,6 +200,21 @@ JS_IS_STUCK_SCROLL_LOCK :: `(() => {
 	return '1';
 })()`
 
+// JS snippet that returns `"1"` if any visible `[aria-busy="true"]` element is currently rendered.
+@(private = "file")
+JS_HAS_VISIBLE_ARIA_BUSY :: `(() => {
+	if (document.readyState !== 'complete' || !document.body) return '0';
+	const els = document.querySelectorAll('[aria-busy="true"]');
+	for (let i = 0; i < els.length; i++) {
+		const el = els[i];
+		const cs = getComputedStyle(el);
+		if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0) continue;
+		const r = el.getBoundingClientRect();
+		if (r.width > 0 && r.height > 0) return '1';
+	}
+	return '0';
+})()`
+
 // Capture page baseline once after initial navigation so differential oracles have zero false positives.
 oracle_capture_baseline :: proc(oc: ^Oracle_Context, allocator: mem.Allocator) {
 	if oc == nil || oc.session == nil {
@@ -219,11 +237,17 @@ oracle_capture_baseline :: proc(oc: ^Oracle_Context, allocator: mem.Allocator) {
 	} else {
 		delete(ov_det, allocator)
 	}
+	had_busy := false
+	if v, err := driver.eval_string(oc.session, JS_HAS_VISIBLE_ARIA_BUSY, allocator, 2000); err == .None {
+		had_busy = (v == "1")
+		delete(v, allocator)
+	}
 	oc.baseline = Oracle_Baseline{
 		captured      = true,
 		had_content   = had_content,
 		scroll_locked = scroll_locked,
 		overflow_x    = overflow_x,
+		had_busy      = had_busy,
 	}
 }
 
@@ -467,6 +491,62 @@ oracle_check :: proc(
 			}, true
 		}
 		delete(ov_det, allocator)
+	}
+
+	// 7. Stuck loading indicator (`X9489`) — ONLY when requested (e.g. after network fault injection),
+	// baseline was NOT busy, no chaos/mock requests are held, AND a visible `[aria-busy="true"]`
+	// persists continuously beyond `stuck_busy_ms` after network idle! Zero-ms fast path on clean apps.
+	if flags.check_stuck_busy &&
+	   (!oc.baseline.captured || !oc.baseline.had_busy) &&
+	   !net_fault_has_held_requests(oc.net_interceptor) &&
+	   !driver.mock_has_pending_delayed(s) {
+		if v1, err1 := driver.eval_string(s, JS_HAS_VISIBLE_ARIA_BUSY, allocator, 2000); err1 == .None {
+			busy1 := (v1 == "1")
+			delete(v1, allocator)
+			if busy1 {
+				// First allow any legitimate in-flight network requests to settle (up to 1000ms).
+				_ = driver.wait_for_network_idle(s, 150, 1000)
+				if !net_fault_has_held_requests(oc.net_interceptor) &&
+				   !driver.mock_has_pending_delayed(s) &&
+				   cdp.session_is_network_idle(s.cdp, s.session_id, 100) {
+					thresh_ms := flags.stuck_busy_ms if flags.stuck_busy_ms > 0 else DEFAULT_STUCK_BUSY_MS
+					deadline := time.Tick{_nsec = time.tick_now()._nsec + i64(thresh_ms) * i64(time.Millisecond)}
+					stayed_busy := true
+					for {
+						if net_fault_has_held_requests(oc.net_interceptor) ||
+						   driver.mock_has_pending_delayed(s) ||
+						   !cdp.session_is_network_idle(s.cdp, s.session_id, 100) {
+							stayed_busy = false
+							break
+						}
+						v2, err2 := driver.eval_string(s, JS_HAS_VISIBLE_ARIA_BUSY, allocator, 2000)
+						if err2 != .None {
+							stayed_busy = false
+							break
+						}
+						still_busy := (v2 == "1")
+						delete(v2, allocator)
+						if !still_busy {
+							stayed_busy = false
+							break
+						}
+						if time.tick_now()._nsec >= deadline._nsec {
+							break
+						}
+						time.sleep(100 * time.Millisecond)
+					}
+					if stayed_busy {
+						return Oracle_Hit{
+							code      = clone_str(DIAG_X_CHAOS_STUCK_BUSY, allocator),
+							severity  = clone_str("error", allocator),
+							detail    = clone_str(`stuck loading indicator: visible [aria-busy="true"] did not clear after network idle`, allocator),
+							url       = clone_str(page_url, allocator),
+							allocator = allocator,
+						}, true
+					}
+				}
+			}
+		}
 	}
 
 	return {}, false

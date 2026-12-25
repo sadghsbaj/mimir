@@ -8,11 +8,13 @@ import "mimir:ast"
 import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
+import "mimir:str"
 import astro_check "mimir_check:astro"
 import binder "mimir_check:binder"
 import checker "mimir_check:checker"
 import program "mimir_check:program"
 import svelte_check "mimir_check:svelte"
+import ct "mimir_check:types"
 import lint_core "mimir_lint:core"
 
 // Configuration for the type-aware lint pass.
@@ -246,8 +248,11 @@ lint_single_ts_source :: proc(
 
 @(private = "package")
 _Fn_Frame :: struct {
-	is_async:  bool,
-	try_depth: int,
+	is_async:         bool,
+	has_seen_await:   bool,
+	try_depth:        int,
+	fn_span:          sp.Span,
+	return_type_node: ast.Ts_Type,
 }
 
 @(private = "package")
@@ -257,11 +262,11 @@ _Derived_Binding :: struct {
 }
 
 @(private = "package")
-_Uninit_Var_Info :: struct {
-	sym:                  binder.Symbol_Id,
-	decl_fn_id:           u32,
-	decl_cond_depth:      u32,
-	first_def_assign_pos: u32,
+_Def_Assign_Range :: struct {
+	sym:        binder.Symbol_Id,
+	fn_span:    sp.Span,
+	assign_end: u32,
+	scope_end:  u32,
 }
 
 @(private = "package")
@@ -284,16 +289,19 @@ _Lint_Ctx :: struct {
 
 	// Symbols mutated inside a nested closure/function (FP guard for CFA-narrowed `let` booleans),
 	// binding roots whose properties are mutated in closures (e.g. `state.open = false`),
+	// whether `this.<prop>` is mutated inside a nested closure/arrow,
 	// Svelte `$derived(expr)` bindings whose reactivity depends on closure-mutated state,
 	// bindings initialized from unchecked indexed/index-signature reads (when !noUncheckedIndexedAccess),
 	// bindings whose explicit type annotation widens the initializer to include null/undefined,
-	// and uninitialized `let`/`var` bindings (definite-assignment `!` FP guard for X15008).
+	// and uninitialized `let`/`var` bindings + their dominating assignment ranges (definite-assignment `!` FP guard for X15008).
 	closure_mutated_syms:       [dynamic]binder.Symbol_Id,
 	closure_mutated_prop_roots: [dynamic]binder.Symbol_Id,
+	closure_mutated_this_spans: [dynamic]sp.Span,
 	svelte_derived_bindings:    [dynamic]_Derived_Binding,
 	unchecked_index_syms:       [dynamic]binder.Symbol_Id,
 	annotated_nullable_syms:    [dynamic]binder.Symbol_Id,
-	uninit_var_syms:            [dynamic]_Uninit_Var_Info,
+	uninit_var_syms:            [dynamic]binder.Symbol_Id,
+	def_assign_ranges:          [dynamic]_Def_Assign_Range,
 
 	// Precomputed rule enablement flags for O(1) hot-path checks.
 	en_floating_promises:  bool,
@@ -398,6 +406,9 @@ _lint_single_file :: proc(
 	defer if cap(ctx.closure_mutated_prop_roots) > 0 {
 		delete(ctx.closure_mutated_prop_roots)
 	}
+	defer if cap(ctx.closure_mutated_this_spans) > 0 {
+		delete(ctx.closure_mutated_this_spans)
+	}
 	defer if cap(ctx.svelte_derived_bindings) > 0 {
 		delete(ctx.svelte_derived_bindings)
 	}
@@ -409,6 +420,9 @@ _lint_single_file :: proc(
 	}
 	defer if cap(ctx.uninit_var_syms) > 0 {
 		delete(ctx.uninit_var_syms)
+	}
+	defer if cap(ctx.def_assign_ranges) > 0 {
+		delete(ctx.def_assign_ranges)
 	}
 
 	if meta.user_data != nil {
@@ -480,6 +494,14 @@ _in_async_fn :: proc "contextless" (ctx: ^_Lint_Ctx) -> bool {
 }
 
 @(private = "package", require_results)
+_in_async_after_await :: proc "contextless" (ctx: ^_Lint_Ctx) -> bool {
+	if top, ok := _fn_top(ctx); ok {
+		return top.is_async && top.has_seen_await
+	}
+	return false
+}
+
+@(private = "package", require_results)
 _try_depth :: proc "contextless" (ctx: ^_Lint_Ctx) -> int {
 	if top, ok := _fn_top(ctx); ok {
 		return top.try_depth
@@ -545,18 +567,34 @@ _enter_node :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control
 		if n != nil && (.Declare in n.flags) {
 			return .Skip_Children
 		}
+		if n != nil && ctx.en_misused_promises {
+			_check_misused_promise_class_implements(ctx, n)
+		}
 
 	case ^ast.Function_Node:
 		if n == nil || (.Declare in n.flags) || n.body == nil {
 			return .Skip_Children
 		}
-		_fn_push(ctx, _Fn_Frame{is_async = .Async in n.flags})
+		_fn_push(ctx, _Fn_Frame{
+			is_async         = .Async in n.flags,
+			fn_span          = n.span,
+			return_type_node = n.return_type,
+		})
 
 	case ^ast.Arrow_Function_Expr:
 		if n == nil {
 			return .Skip_Children
 		}
-		_fn_push(ctx, _Fn_Frame{is_async = .Async in n.flags})
+		_fn_push(ctx, _Fn_Frame{
+			is_async         = .Async in n.flags,
+			fn_span          = n.span,
+			return_type_node = n.return_type,
+		})
+		if ctx.en_return_await && (.Async in n.flags) {
+			if body_e, is_expr := n.body.(ast.Expr); is_expr && body_e != nil {
+				_check_return_await_arrow_expr(ctx, body_e)
+			}
+		}
 
 	case ^ast.Block_Stmt:
 		if _is_try_protected_block(wctx, n) {
@@ -601,12 +639,24 @@ _enter_node :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control
 		}
 
 	case ^ast.For_Stmt:
-		if n != nil && n.test != nil {
-			if ctx.en_misused_promises {
-				_check_misused_promise_cond(ctx, n.test)
+		if n != nil {
+			if ctx.en_floating_promises {
+				if n.init != nil {
+					if init_e, is_expr := n.init.(ast.Expr); is_expr {
+						_check_floating_expr(ctx, init_e)
+					}
+				}
+				if n.update != nil {
+					_check_floating_expr(ctx, n.update)
+				}
 			}
-			if ctx.en_unnecessary_cond {
-				_check_unnecessary_cond_expr(ctx, n.test, true)
+			if n.test != nil {
+				if ctx.en_misused_promises {
+					_check_misused_promise_cond(ctx, n.test)
+				}
+				if ctx.en_unnecessary_cond {
+					_check_unnecessary_cond_expr(ctx, n.test, true)
+				}
 			}
 		}
 
@@ -676,9 +726,24 @@ _enter_node :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control
 			_check_await_thenable(ctx, wctx, n)
 		}
 
+	case ^ast.Object_Expr:
+		if n != nil && ctx.en_misused_promises {
+			_check_misused_promise_object_spreads(ctx, n)
+		}
+
+	case ^ast.Ts_Satisfies_Expr:
+		if n != nil && ctx.en_misused_promises {
+			_check_misused_promise_satisfies(ctx, n)
+		}
+
 	case ^ast.Return_Stmt:
-		if n != nil && ctx.en_return_await {
-			_check_return_await(ctx, n)
+		if n != nil {
+			if ctx.en_return_await {
+				_check_return_await(ctx, wctx, n)
+			}
+			if ctx.en_misused_promises {
+				_check_misused_promise_return(ctx, n)
+			}
 		}
 
 	case ^ast.Switch_Stmt:
@@ -755,6 +820,12 @@ _leave_node :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) {
 		if _is_try_protected_block(wctx, n) {
 			if top, ok := _fn_top(ctx); ok && top.try_depth > 0 {
 				top.try_depth -= 1
+			}
+		}
+	case ^ast.Await_Expr:
+		if n != nil {
+			if top, ok := _fn_top(ctx); ok && top.is_async {
+				top.has_seen_await = true
 			}
 		}
 	}
@@ -915,14 +986,19 @@ _Closure_Scan_Ctx :: struct {
 	alloc:                   mem.Allocator,
 	is_svelte:               bool,
 	fn_id_stack:             [dynamic; 64]u32,
+	fn_span_stack:           [dynamic; 64]sp.Span,
+	class_span_stack:        [dynamic; 16]sp.Span,
 	next_fn_id:              u32,
 	cond_depth:              u32,
+	arrow_depth:             int,
 	decl_fn_map:             map[binder.Symbol_Id]_Closure_Decl_Info,
 	pending_writes:          [dynamic]_Closure_Write,
+	closure_this_mut_spans:  ^[dynamic]sp.Span,
 	derived_bindings:        ^[dynamic]_Derived_Binding,
 	unchecked_index_syms:    ^[dynamic]binder.Symbol_Id,
 	annotated_nullable_syms: ^[dynamic]binder.Symbol_Id,
-	uninit_var_syms:         ^[dynamic]_Uninit_Var_Info,
+	uninit_var_syms:         ^[dynamic]binder.Symbol_Id,
+	def_assign_ranges:       ^[dynamic]_Def_Assign_Range,
 }
 
 @(private = "file")
@@ -966,16 +1042,19 @@ _collect_closure_mutated_syms :: proc(ctx: ^_Lint_Ctx, prog: ^ast.Program, wctx:
 		next_fn_id              = 1,
 		decl_fn_map             = decl_map,
 		pending_writes          = pending_writes,
+		closure_this_mut_spans  = &ctx.closure_mutated_this_spans,
 		derived_bindings        = &ctx.svelte_derived_bindings,
 		unchecked_index_syms    = &ctx.unchecked_index_syms,
 		annotated_nullable_syms = &ctx.annotated_nullable_syms,
 		uninit_var_syms         = &ctx.uninit_var_syms,
+		def_assign_ranges       = &ctx.def_assign_ranges,
 	}
 	defer {
 		decl_map = scan.decl_fn_map
 		pending_writes = scan.pending_writes
 	}
 	append(&scan.fn_id_stack, u32(0)) // top-level module scope = 0
+	append(&scan.fn_span_stack, sp.Span{})
 
 	wctx.user_data = &scan
 	visitor := ast.Visitor{
@@ -1005,6 +1084,87 @@ _closure_scan_cur_fn :: #force_inline proc "contextless" (s: ^_Closure_Scan_Ctx)
 		return 0
 	}
 	return s.fn_id_stack[len(s.fn_id_stack) - 1]
+}
+
+@(private = "file", require_results)
+_closure_scan_cur_fn_span :: #force_inline proc "contextless" (s: ^_Closure_Scan_Ctx) -> sp.Span {
+	if len(s.fn_span_stack) == 0 {
+		return {}
+	}
+	return s.fn_span_stack[len(s.fn_span_stack) - 1]
+}
+
+@(private = "file")
+_closure_scan_record_this_prop_mut :: proc(s: ^_Closure_Scan_Ctx, obj: ast.Expr) {
+	if s == nil || s.closure_this_mut_spans == nil {
+		return
+	}
+	if (s.arrow_depth > 0 || len(s.fn_id_stack) >= 3) && _member_root_is_this(obj) {
+		scope_sp: sp.Span
+		if len(s.class_span_stack) > 0 {
+			scope_sp = s.class_span_stack[len(s.class_span_stack) - 1]
+		} else if len(s.fn_span_stack) > 1 {
+			scope_sp = s.fn_span_stack[1]
+		} else {
+			scope_sp = sp.Span{start = 0, end = max(u32)}
+		}
+		if !sp.is_valid(scope_sp) {
+			scope_sp = sp.Span{start = 0, end = max(u32)}
+		}
+		for existing in s.closure_this_mut_spans^ {
+			if existing == scope_sp {
+				return
+			}
+		}
+		if s.closure_this_mut_spans.allocator.procedure == nil {
+			s.closure_this_mut_spans^ = make([dynamic]sp.Span, 0, 4, s.alloc)
+		}
+		_, _ = append(s.closure_this_mut_spans, scope_sp)
+	}
+}
+
+// Return true iff `raw_expr` is a member chain rooted at `this` (e.g. `this.open`, `this.state.val`).
+@(private = "file", require_results)
+_member_root_is_this :: proc "contextless" (raw_expr: ast.Expr, depth: int = 0) -> bool {
+	if raw_expr == nil || depth >= 16 {
+		return false
+	}
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return false
+	}
+	#partial switch e in inner {
+	case ^ast.This_Expr:
+		return e != nil
+	case ^ast.Static_Member_Expr:
+		return _member_root_is_this(e.object, depth + 1) if e != nil else false
+	case ^ast.Computed_Member_Expr:
+		return _member_root_is_this(e.object, depth + 1) if e != nil else false
+	case ^ast.Private_Field_Expr:
+		return _member_root_is_this(e.object, depth + 1) if e != nil else false
+	case ^ast.Ts_Non_Null_Expr:
+		return _member_root_is_this(e.expression, depth + 1) if e != nil else false
+	case ^ast.Ts_As_Expr:
+		return _member_root_is_this(e.expression, depth + 1) if e != nil else false
+	case ^ast.Ts_Satisfies_Expr:
+		return _member_root_is_this(e.expression, depth + 1) if e != nil else false
+	case ^ast.Ts_Type_Assertion:
+		return _member_root_is_this(e.expression, depth + 1) if e != nil else false
+	case ^ast.Chain_Expr:
+		if e != nil {
+			#partial switch ce in e.expression {
+			case ^ast.Static_Member_Expr:
+				return _member_root_is_this(ce.object, depth + 1) if ce != nil else false
+			case ^ast.Computed_Member_Expr:
+				return _member_root_is_this(ce.object, depth + 1) if ce != nil else false
+			case ^ast.Private_Field_Expr:
+				return _member_root_is_this(ce.object, depth + 1) if ce != nil else false
+			case ^ast.Ts_Non_Null_Expr:
+				return _member_root_is_this(ce.expression, depth + 1) if ce != nil else false
+			}
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -1138,18 +1298,24 @@ _closure_scan_record_expr_write :: proc(s: ^_Closure_Scan_Ctx, raw_expr: ast.Exp
 		if e != nil {
 			if root := _member_root_ident(e.object); root != nil {
 				_closure_scan_record_write(s, root, is_prop_mut = true)
+			} else {
+				_closure_scan_record_this_prop_mut(s, e.object)
 			}
 		}
 	case ^ast.Computed_Member_Expr:
 		if e != nil {
 			if root := _member_root_ident(e.object); root != nil {
 				_closure_scan_record_write(s, root, is_prop_mut = true)
+			} else {
+				_closure_scan_record_this_prop_mut(s, e.object)
 			}
 		}
 	case ^ast.Private_Field_Expr:
 		if e != nil {
 			if root := _member_root_ident(e.object); root != nil {
 				_closure_scan_record_write(s, root, is_prop_mut = true)
+			} else {
+				_closure_scan_record_this_prop_mut(s, e.object)
 			}
 		}
 	case ^ast.Ts_As_Expr:
@@ -1180,18 +1346,24 @@ _closure_scan_record_simple_target :: proc(s: ^_Closure_Scan_Ctx, target: ast.Si
 		if t != nil {
 			if root := _member_root_ident(t.object); root != nil {
 				_closure_scan_record_write(s, root, is_prop_mut = true)
+			} else {
+				_closure_scan_record_this_prop_mut(s, t.object)
 			}
 		}
 	case ^ast.Computed_Member_Expr:
 		if t != nil {
 			if root := _member_root_ident(t.object); root != nil {
 				_closure_scan_record_write(s, root, is_prop_mut = true)
+			} else {
+				_closure_scan_record_this_prop_mut(s, t.object)
 			}
 		}
 	case ^ast.Private_Field_Expr:
 		if t != nil {
 			if root := _member_root_ident(t.object); root != nil {
 				_closure_scan_record_write(s, root, is_prop_mut = true)
+			} else {
+				_closure_scan_record_this_prop_mut(s, t.object)
 			}
 		}
 	case ^ast.Ts_As_Expr:
@@ -1226,18 +1398,24 @@ _closure_scan_record_assign_target :: proc(s: ^_Closure_Scan_Ctx, target: ast.As
 		if t != nil {
 			if root := _member_root_ident(t.object); root != nil {
 				_closure_scan_record_write(s, root, is_prop_mut = true)
+			} else {
+				_closure_scan_record_this_prop_mut(s, t.object)
 			}
 		}
 	case ^ast.Computed_Member_Expr:
 		if t != nil {
 			if root := _member_root_ident(t.object); root != nil {
 				_closure_scan_record_write(s, root, is_prop_mut = true)
+			} else {
+				_closure_scan_record_this_prop_mut(s, t.object)
 			}
 		}
 	case ^ast.Private_Field_Expr:
 		if t != nil {
 			if root := _member_root_ident(t.object); root != nil {
 				_closure_scan_record_write(s, root, is_prop_mut = true)
+			} else {
+				_closure_scan_record_this_prop_mut(s, t.object)
 			}
 		}
 	case ^ast.Ts_As_Expr:
@@ -1347,6 +1525,13 @@ _closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk
 	#partial switch n in node {
 	case ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration:
 		return .Skip_Children
+	case ^ast.Class_Node:
+		if n == nil || (.Declare in n.flags) {
+			return .Skip_Children
+		}
+		if len(s.class_span_stack) < cap(s.class_span_stack) {
+			append(&s.class_span_stack, n.span)
+		}
 	case ^ast.Function_Node:
 		if n == nil || (.Declare in n.flags) || n.body == nil {
 			return .Skip_Children
@@ -1355,6 +1540,7 @@ _closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk
 			fid := s.next_fn_id
 			s.next_fn_id += 1
 			append(&s.fn_id_stack, fid)
+			append(&s.fn_span_stack, n.span)
 		}
 		if n.params != nil {
 			fid := _closure_scan_cur_fn(s)
@@ -1366,10 +1552,12 @@ _closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk
 		if n == nil {
 			return .Skip_Children
 		}
+		s.arrow_depth += 1
 		if len(s.fn_id_stack) < cap(s.fn_id_stack) {
 			fid := s.next_fn_id
 			s.next_fn_id += 1
 			append(&s.fn_id_stack, fid)
+			append(&s.fn_span_stack, n.span)
 		}
 		if n.params != nil {
 			fid := _closure_scan_cur_fn(s)
@@ -1387,6 +1575,7 @@ _closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk
 		if n != nil && !n.declare {
 			fid := _closure_scan_cur_fn(s)
 			is_const := n.kind == .Const
+			is_var := n.kind == .Var
 			is_for_loop_head := false
 			if parent, has_p := ast.walk_ctx_parent(wctx); has_p {
 				#partial switch p in parent {
@@ -1404,13 +1593,26 @@ _closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk
 					}
 				}
 			}
+			decl_scope_end, has_decl_scope := _closure_scan_stmt_scope_end(wctx, 0)
 			for &vd in n.declarations {
 				_closure_scan_record_pattern(s, vd.binding, fid, is_const)
 				if s.is_svelte {
 					_closure_scan_record_svelte_derived(s, &vd)
 				}
-				if vd.init == nil && !is_const && !is_for_loop_head {
-					_closure_scan_record_uninit_var(s, &vd, fid)
+				if !is_const && !is_for_loop_head {
+					if vd.init == nil {
+						_closure_scan_record_uninit_var(s, &vd)
+					} else if is_var && s.cond_depth > 0 {
+						// Hoisted `var` initialized inside a conditional/loop/try/switch block is
+						// NOT definitely assigned outside that block; mark it uninit and record
+						// its definite-assign dominance ONLY within the enclosing block/case.
+						_closure_scan_record_uninit_var(s, &vd)
+						if has_decl_scope {
+							if bi, is_bi := vd.binding.(^ast.Binding_Ident); is_bi && bi != nil {
+								_closure_scan_record_def_assign_binding(s, bi, vd.span.end, decl_scope_end)
+							}
+						}
+					}
 				}
 				_closure_scan_record_var_fp_guards(s, &vd)
 			}
@@ -1420,7 +1622,12 @@ _closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk
 			_closure_scan_record_assign_target(s, n.left)
 			if n.op == .Assign {
 				if id, is_id := n.left.(^ast.Ident_Ref); is_id && id != nil {
-					_closure_scan_mark_definite_assign(s, id, n.span.start)
+					if scope_end, is_dom := _closure_scan_assign_scope_end(wctx, n); is_dom {
+						_closure_scan_mark_definite_assign(s, id, n.span.end, scope_end)
+					}
+				}
+				if !s.chk.opts.no_unchecked_indexed_access && n.right != nil {
+					_closure_scan_record_assign_unchecked(s, n.left, n.right)
 				}
 			}
 		}
@@ -1432,6 +1639,8 @@ _closure_scan_enter :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk
 		if n != nil && n.op == .Delete {
 			if root := _member_root_ident(n.argument); root != nil {
 				_closure_scan_record_write(s, root, is_prop_mut = true)
+			} else {
+				_closure_scan_record_this_prop_mut(s, n.argument)
 			}
 		}
 	case ^ast.For_In_Stmt:
@@ -1459,13 +1668,28 @@ _closure_scan_leave :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) {
 		return
 	}
 	#partial switch n in node {
+	case ^ast.Class_Node:
+		if n != nil && (.Declare not_in n.flags) && len(s.class_span_stack) > 0 {
+			pop(&s.class_span_stack)
+		}
 	case ^ast.Function_Node:
 		if n != nil && (.Declare not_in n.flags) && n.body != nil && len(s.fn_id_stack) > 1 {
 			pop(&s.fn_id_stack)
+			if len(s.fn_span_stack) > 1 {
+				pop(&s.fn_span_stack)
+			}
 		}
 	case ^ast.Arrow_Function_Expr:
-		if n != nil && len(s.fn_id_stack) > 1 {
-			pop(&s.fn_id_stack)
+		if n != nil {
+			if s.arrow_depth > 0 {
+				s.arrow_depth -= 1
+			}
+			if len(s.fn_id_stack) > 1 {
+				pop(&s.fn_id_stack)
+			}
+			if len(s.fn_span_stack) > 1 {
+				pop(&s.fn_span_stack)
+			}
 		}
 	case ^ast.If_Stmt, ^ast.Switch_Stmt, ^ast.While_Stmt, ^ast.Do_While_Stmt, ^ast.For_Stmt, ^ast.For_In_Stmt, ^ast.For_Of_Stmt, ^ast.Try_Stmt, ^ast.Conditional_Expr, ^ast.Logical_Expr:
 		if s.cond_depth > 0 {
@@ -1474,8 +1698,61 @@ _closure_scan_leave :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) {
 	}
 }
 
+// Return the end byte offset of the enclosing statement-list scope (`Block_Stmt`, `Switch_Case`,
+// or `Program`) at ancestor depth `anc_depth` above the current node, or `ok = false` if the
+// statement is not a direct unconditional child of a statement list (e.g. body of braceless `if`).
+@(private = "file", require_results)
+_closure_scan_stmt_scope_end :: proc "contextless" (wctx: ^ast.Walk_Ctx, anc_depth: int) -> (u32, bool) {
+	anc, ok := ast.walk_ctx_ancestor(wctx, anc_depth)
+	if !ok {
+		return 0, false
+	}
+	#partial switch s in anc {
+	case ^ast.Block_Stmt:
+		if s != nil {
+			return s.span.end, true
+		}
+	case ^ast.Function_Body:
+		if s != nil {
+			return s.span.end, true
+		}
+	case ^ast.Switch_Case:
+		if s != nil {
+			return s.span.end, true
+		}
+	case ^ast.Program:
+		if s != nil {
+			return s.span.end, true
+		}
+	case ^ast.Static_Block:
+		if s != nil {
+			return s.span.end, true
+		}
+	case ^ast.Ts_Module_Block:
+		if s != nil {
+			return s.span.end, true
+		}
+	}
+	return 0, false
+}
+
+// Return the enclosing scope end offset iff `assign` is an unconditional top-level expression
+// statement (`x = expr;`) directly inside a `Block_Stmt`, `Switch_Case`, or `Program`.
+@(private = "file", require_results)
+_closure_scan_assign_scope_end :: proc "contextless" (wctx: ^ast.Walk_Ctx, assign: ^ast.Assignment_Expr) -> (u32, bool) {
+	p0, has_p0 := ast.walk_ctx_ancestor(wctx, 0)
+	if !has_p0 {
+		return 0, false
+	}
+	es, is_es := p0.(^ast.Expr_Stmt)
+	if !is_es || es == nil || ast.expr_rawptr(es.expression) != rawptr(assign) {
+		return 0, false
+	}
+	return _closure_scan_stmt_scope_end(wctx, 1)
+}
+
 @(private = "file")
-_closure_scan_record_uninit_var :: proc(s: ^_Closure_Scan_Ctx, vd: ^ast.Variable_Declarator, fn_id: u32) {
+_closure_scan_record_uninit_var :: proc(s: ^_Closure_Scan_Ctx, vd: ^ast.Variable_Declarator) {
 	if s.uninit_var_syms == nil || vd == nil {
 		return
 	}
@@ -1491,26 +1768,59 @@ _closure_scan_record_uninit_var :: proc(s: ^_Closure_Scan_Ctx, vd: ^ast.Variable
 	if sym_id == binder.SYMBOL_ID_NONE {
 		return
 	}
-	canon := binder.get_canonical_symbol(s.chk.pb, sym_id)
-	for existing in s.uninit_var_syms^ {
-		if existing.sym == canon {
-			return
-		}
+	_append_unique_sym(s.uninit_var_syms, binder.get_canonical_symbol(s.chk.pb, sym_id), s.alloc)
+}
+
+@(private = "file")
+_closure_scan_record_def_assign_sym :: proc(
+	s: ^_Closure_Scan_Ctx,
+	canon: binder.Symbol_Id,
+	assign_end: u32,
+	scope_end: u32,
+) {
+	if s.def_assign_ranges == nil || canon == binder.SYMBOL_ID_NONE || assign_end > scope_end {
+		return
 	}
-	if s.uninit_var_syms.allocator.procedure == nil {
-		s.uninit_var_syms^ = make([dynamic]_Uninit_Var_Info, 0, 8, s.alloc)
+	if s.def_assign_ranges.allocator.procedure == nil {
+		s.def_assign_ranges^ = make([dynamic]_Def_Assign_Range, 0, 8, s.alloc)
 	}
-	_, _ = append(s.uninit_var_syms, _Uninit_Var_Info{
-		sym                  = canon,
-		decl_fn_id           = fn_id,
-		decl_cond_depth      = s.cond_depth,
-		first_def_assign_pos = max(u32),
+	_, _ = append(s.def_assign_ranges, _Def_Assign_Range{
+		sym        = canon,
+		fn_span    = _closure_scan_cur_fn_span(s),
+		assign_end = assign_end,
+		scope_end  = scope_end,
 	})
 }
 
 @(private = "file")
-_closure_scan_mark_definite_assign :: proc(s: ^_Closure_Scan_Ctx, id: ^ast.Ident_Ref, assign_pos: u32) {
-	if s.uninit_var_syms == nil || len(s.uninit_var_syms^) == 0 || id == nil || len(id.name) == 0 {
+_closure_scan_record_def_assign_binding :: proc(
+	s: ^_Closure_Scan_Ctx,
+	bi: ^ast.Binding_Ident,
+	assign_end: u32,
+	scope_end: u32,
+) {
+	if bi == nil || len(bi.name) == 0 {
+		return
+	}
+	atom, ok_atom := _lookup_atom(s.chk, bi.name)
+	if !ok_atom {
+		return
+	}
+	sym_id := binder.resolve_name(s.chk.pb, s.file_id, bi.id, atom, binder.SYMBOL_VALUE_MASK)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	_closure_scan_record_def_assign_sym(s, binder.get_canonical_symbol(s.chk.pb, sym_id), assign_end, scope_end)
+}
+
+@(private = "file")
+_closure_scan_mark_definite_assign :: proc(
+	s: ^_Closure_Scan_Ctx,
+	id: ^ast.Ident_Ref,
+	assign_end: u32,
+	scope_end: u32,
+) {
+	if s.def_assign_ranges == nil || id == nil || len(id.name) == 0 {
 		return
 	}
 	atom, ok_atom := _lookup_atom(s.chk, id.name)
@@ -1521,16 +1831,7 @@ _closure_scan_mark_definite_assign :: proc(s: ^_Closure_Scan_Ctx, id: ^ast.Ident
 	if sym_id == binder.SYMBOL_ID_NONE {
 		return
 	}
-	canon := binder.get_canonical_symbol(s.chk.pb, sym_id)
-	cur_fn := _closure_scan_cur_fn(s)
-	for &info in s.uninit_var_syms^ {
-		if info.sym == canon && cur_fn == info.decl_fn_id && s.cond_depth <= info.decl_cond_depth {
-			if assign_pos < info.first_def_assign_pos {
-				info.first_def_assign_pos = assign_pos
-			}
-			return
-		}
-	}
+	_closure_scan_record_def_assign_sym(s, binder.get_canonical_symbol(s.chk.pb, sym_id), assign_end, scope_end)
 }
 
 @(private = "file")
@@ -1550,65 +1851,258 @@ _closure_scan_record_binding_ident_unchecked :: proc(s: ^_Closure_Scan_Ctx, bi: 
 }
 
 @(private = "file")
+_closure_scan_record_ident_ref_unchecked :: proc(s: ^_Closure_Scan_Ctx, id: ^ast.Ident_Ref) {
+	if id == nil || len(id.name) == 0 {
+		return
+	}
+	atom, ok_atom := _lookup_atom(s.chk, id.name)
+	if !ok_atom {
+		return
+	}
+	sym_id := binder.resolve_name(s.chk.pb, s.file_id, id.id, atom, binder.SYMBOL_VALUE_MASK)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	_append_unique_sym(s.unchecked_index_syms, binder.get_canonical_symbol(s.chk.pb, sym_id), s.alloc)
+}
+
+@(private = "file", require_results)
+_resolve_pattern_array_elem_type :: proc(c: ^checker.Checker, pat_t: ct.Type_Id, idx: int) -> ct.Type_Id {
+	if c == nil || idx < 0 {
+		return ct.TYPE_NONE
+	}
+	cur := unwrap_query_type(c, pat_t)
+	ta := &c.store
+	if is_opaque_or_unresolved(ta, cur) {
+		return ct.TYPE_NONE
+	}
+	h := ct.store_header(ta, cur)
+	if h == nil {
+		return ct.TYPE_NONE
+	}
+	if h.kind == .Tuple {
+		if tup := ct.store_tuple(ta, cur); tup != nil && idx < len(tup.elem_types) {
+			return tup.elem_types[idx]
+		}
+		return ct.TYPE_NONE
+	}
+	if elem_t, _, ok := checker.get_array_element_type(c, cur); ok {
+		return elem_t
+	}
+	if idx_t, ok := checker.get_index_value_of_type(c, cur, ct.TYPE_NUMBER); ok {
+		return idx_t
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_resolve_pattern_object_prop_type :: proc(c: ^checker.Checker, pat_t: ct.Type_Id, prop_name: string) -> ct.Type_Id {
+	if c == nil || len(prop_name) == 0 {
+		return ct.TYPE_NONE
+	}
+	cur := unwrap_query_type(c, pat_t)
+	if is_opaque_or_unresolved(&c.store, cur) {
+		return ct.TYPE_NONE
+	}
+	if atom, ok := _lookup_atom(c, prop_name); ok {
+		if prop, found := checker.get_property_of_type(c, cur, atom); found && prop.type_id != ct.TYPE_NONE {
+			return prop.type_id
+		}
+	}
+	if idx_t, ok := checker.get_index_value_of_type(c, cur, ct.TYPE_STRING); ok {
+		return idx_t
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_extract_prop_key_name :: proc "contextless" (key: ast.Property_Key, computed: bool) -> string {
+	if computed || key == nil {
+		return ""
+	}
+	#partial switch k in key {
+	case ^ast.Ident_Name:
+		if k != nil {
+			return k.name
+		}
+	case ^ast.String_Literal:
+		if k != nil && (.Has_Lone_Surrogate not_in k.flags) {
+			if s, ok := str.js_str_as_utf8(k.value); ok {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// Recursively record bindings extracted via unchecked array/index-signature destructuring
+// (e.g. `const [[cell]] = matrix`, `const { a: { sub } } = rec`, `const { items: [first] } = obj`).
+@(private = "file")
+_closure_scan_record_pattern_unchecked :: proc(
+	s: ^_Closure_Scan_Ctx,
+	pat: ast.Binding_Pattern,
+	pat_t: ct.Type_Id,
+	is_unchecked: bool,
+	depth: int = 0,
+) {
+	if pat == nil || depth >= 8 {
+		return
+	}
+	switch p in pat {
+	case ^ast.Binding_Ident:
+		if p != nil && is_unchecked {
+			_closure_scan_record_binding_ident_unchecked(s, p)
+		}
+	case ^ast.Assignment_Pattern:
+		// Explicit default (`const [first = fallback] = xs`): binding itself is defaulted,
+		// so only recurse into nested non-ident patterns (e.g. `const [[cell] = []] = matrix`).
+		if p != nil && p.left != nil {
+			if _, is_bi := p.left.(^ast.Binding_Ident); !is_bi {
+				_closure_scan_record_pattern_unchecked(s, p.left, pat_t, false, depth + 1)
+			}
+		}
+	case ^ast.Array_Pattern:
+		if p == nil {
+			return
+		}
+		cur_t := unwrap_query_type(s.chk, pat_t)
+		for elem, idx in p.elements {
+			bp, is_bp := elem.(ast.Binding_Pattern)
+			if !is_bp || bp == nil {
+				continue
+			}
+			elem_unchecked := is_unchecked || !_type_guarantees_index_present(s.chk, cur_t, true, idx, false, "")
+			elem_t := _resolve_pattern_array_elem_type(s.chk, cur_t, idx)
+			_closure_scan_record_pattern_unchecked(s, bp, elem_t, elem_unchecked, depth + 1)
+		}
+	case ^ast.Object_Pattern:
+		if p == nil {
+			return
+		}
+		cur_t := unwrap_query_type(s.chk, pat_t)
+		for &prop in p.properties {
+			if prop.value == nil {
+				continue
+			}
+			prop_name := prop.ident_key.name if prop.key == nil else _extract_prop_key_name(prop.key, prop.computed)
+			if len(prop_name) == 0 {
+				continue
+			}
+			prop_unchecked := is_unchecked || _type_static_prop_via_index_sig(s.chk, cur_t, prop_name, 0)
+			prop_t := _resolve_pattern_object_prop_type(s.chk, cur_t, prop_name)
+			_closure_scan_record_pattern_unchecked(s, prop.value, prop_t, prop_unchecked, depth + 1)
+		}
+	case ^ast.Invalid_Binding:
+	}
+}
+
+@(private = "file")
+_closure_scan_record_assign_target_unchecked :: proc(
+	s: ^_Closure_Scan_Ctx,
+	target: ast.Assign_Target,
+	rhs_t: ct.Type_Id,
+	is_unchecked: bool,
+	depth: int = 0,
+) {
+	if depth >= 8 {
+		return
+	}
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		if t != nil && is_unchecked {
+			_closure_scan_record_ident_ref_unchecked(s, t)
+		}
+	case ^ast.Array_Assign_Target:
+		if t == nil {
+			return
+		}
+		cur_t := unwrap_query_type(s.chk, rhs_t)
+		for elem, idx in t.elements {
+			elem_unchecked := is_unchecked || !_type_guarantees_index_present(s.chk, cur_t, true, idx, false, "")
+			elem_t := _resolve_pattern_array_elem_type(s.chk, cur_t, idx)
+			#partial switch el in elem {
+			case ^ast.Assign_Target_With_Default:
+				if el != nil {
+					if _, is_id := el.binding.(^ast.Ident_Ref); !is_id {
+						_closure_scan_record_assign_target_unchecked(s, el.binding, elem_t, false, depth + 1)
+					}
+				}
+			case ast.Assign_Target:
+				_closure_scan_record_assign_target_unchecked(s, el, elem_t, elem_unchecked, depth + 1)
+			}
+		}
+	case ^ast.Object_Assign_Target:
+		if t == nil {
+			return
+		}
+		cur_t := unwrap_query_type(s.chk, rhs_t)
+		for prop in t.properties {
+			switch pp in prop {
+			case ^ast.Assign_Target_Property_Ident:
+				if pp != nil && pp.binding != nil && pp.init == nil {
+					prop_name := pp.binding.name
+					if len(prop_name) > 0 && (is_unchecked || _type_static_prop_via_index_sig(s.chk, cur_t, prop_name, 0)) {
+						_closure_scan_record_ident_ref_unchecked(s, pp.binding)
+					}
+				}
+			case ^ast.Assign_Target_Property_Property:
+				if pp != nil {
+					prop_name := _extract_prop_key_name(pp.name, pp.computed)
+					if len(prop_name) == 0 {
+						continue
+					}
+					prop_unchecked := is_unchecked || _type_static_prop_via_index_sig(s.chk, cur_t, prop_name, 0)
+					prop_t := _resolve_pattern_object_prop_type(s.chk, cur_t, prop_name)
+					switch b in pp.binding {
+					case ^ast.Assign_Target_With_Default:
+						if b != nil {
+							if _, is_id := b.binding.(^ast.Ident_Ref); !is_id {
+								_closure_scan_record_assign_target_unchecked(s, b.binding, prop_t, false, depth + 1)
+							}
+						}
+					case ast.Assign_Target:
+						_closure_scan_record_assign_target_unchecked(s, b, prop_t, prop_unchecked, depth + 1)
+					}
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+_closure_scan_record_assign_unchecked :: proc(s: ^_Closure_Scan_Ctx, target: ast.Assign_Target, rhs: ast.Expr) {
+	if rhs == nil {
+		return
+	}
+	existing_unchecked: []binder.Symbol_Id = s.unchecked_index_syms^[:] if s.unchecked_index_syms != nil else nil
+	rhs_unchecked := _expr_is_unchecked_index_read(s.chk, s.file_id, rhs, existing_unchecked)
+	#partial switch t in target {
+	case ^ast.Ident_Ref:
+		if t != nil && rhs_unchecked {
+			_closure_scan_record_ident_ref_unchecked(s, t)
+		}
+	case ^ast.Array_Assign_Target, ^ast.Object_Assign_Target:
+		rhs_t := unwrap_query_type(s.chk, query_expr_type(s.chk, s.file_id, rhs))
+		_closure_scan_record_assign_target_unchecked(s, target, rhs_t, rhs_unchecked, 0)
+	}
+}
+
+@(private = "file")
 _closure_scan_record_var_fp_guards :: proc(s: ^_Closure_Scan_Ctx, vd: ^ast.Variable_Declarator) {
 	if vd == nil || vd.init == nil {
 		return
 	}
 	existing_unchecked: []binder.Symbol_Id = s.unchecked_index_syms^[:] if s.unchecked_index_syms != nil else nil
 
-	// Handle array & index-signature object destructuring (`const [first] = xs`, `const { foo } = rec`)
-	// when `noUncheckedIndexedAccess` is disabled so runtime-undefined slots do not trigger X15004/X15008 FPs.
+	// Handle array & index-signature object destructuring (including nested patterns like
+	// `const [[cell]] = matrix`, `const { a: { sub } } = rec`) when `noUncheckedIndexedAccess`
+	// is disabled so runtime-undefined slots do not trigger X15004/X15008 FPs.
 	if !s.chk.opts.no_unchecked_indexed_access {
 		#partial switch pat in vd.binding {
-		case ^ast.Array_Pattern:
-			if pat != nil && len(pat.elements) > 0 {
-				init_t := unwrap_query_type(s.chk, query_expr_type(s.chk, s.file_id, vd.init))
-				for elem, idx in pat.elements {
-					bp, is_bp := elem.(ast.Binding_Pattern)
-					if !is_bp || bp == nil {
-						continue
-					}
-					// Skip elements with an explicit default (`const [first = fallback] = xs`).
-					if _, has_def := bp.(^ast.Assignment_Pattern); has_def {
-						continue
-					}
-					if bi, is_bi := bp.(^ast.Binding_Ident); is_bi && bi != nil {
-						if !_type_guarantees_index_present(s.chk, init_t, true, idx, false, "") {
-							_closure_scan_record_binding_ident_unchecked(s, bi)
-						}
-					}
-				}
-			}
-			return
-
-		case ^ast.Object_Pattern:
-			if pat != nil && len(pat.properties) > 0 {
-				init_t := unwrap_query_type(s.chk, query_expr_type(s.chk, s.file_id, vd.init))
-				for &prop in pat.properties {
-					if prop.value == nil {
-						continue
-					}
-					// Skip properties with an explicit default (`const { foo = fallback } = rec`).
-					if _, has_def := prop.value.(^ast.Assignment_Pattern); has_def {
-						continue
-					}
-					bi, is_bi := prop.value.(^ast.Binding_Ident)
-					if !is_bi || bi == nil {
-						continue
-					}
-					prop_name := ""
-					if prop.key == nil {
-						prop_name = prop.ident_key.name
-					} else if !prop.computed {
-						if id_k, ok_id := prop.key.(^ast.Ident_Name); ok_id && id_k != nil {
-							prop_name = id_k.name
-						}
-					}
-					if len(prop_name) > 0 && _type_static_prop_via_index_sig(s.chk, init_t, prop_name, 0) {
-						_closure_scan_record_binding_ident_unchecked(s, bi)
-					}
-				}
-			}
+		case ^ast.Array_Pattern, ^ast.Object_Pattern:
+			init_unchecked := _expr_is_unchecked_index_read(s.chk, s.file_id, vd.init, existing_unchecked)
+			init_t := unwrap_query_type(s.chk, query_expr_type(s.chk, s.file_id, vd.init))
+			_closure_scan_record_pattern_unchecked(s, vd.binding, init_t, init_unchecked, 0)
 			return
 		}
 	}
@@ -1655,12 +2149,26 @@ _is_definitely_unassigned_at :: proc "contextless" (ctx: ^_Lint_Ctx, canon: bind
 	if ctx == nil || canon == binder.SYMBOL_ID_NONE || len(ctx.uninit_var_syms) == 0 {
 		return false
 	}
-	for info in ctx.uninit_var_syms {
-		if info.sym == canon {
-			return pos < info.first_def_assign_pos
+	is_uninit := false
+	for sym in ctx.uninit_var_syms {
+		if sym == canon {
+			is_uninit = true
+			break
 		}
 	}
-	return false
+	if !is_uninit {
+		return false
+	}
+	cur_fn_span: sp.Span
+	if top, ok := _fn_top(ctx); ok {
+		cur_fn_span = top.fn_span
+	}
+	for r in ctx.def_assign_ranges {
+		if r.sym == canon && r.fn_span == cur_fn_span && pos >= r.assign_end && pos <= r.scope_end {
+			return false
+		}
+	}
+	return true
 }
 
 @(private = "package", require_results)
@@ -1747,6 +2255,11 @@ _lookup_svelte_derived_expr :: proc "contextless" (ctx: ^_Lint_Ctx, canon: binde
 @(private = "package", require_results)
 _expr_member_root_ident :: proc "contextless" (raw_expr: ast.Expr) -> ^ast.Ident_Ref {
 	return _member_root_ident(raw_expr)
+}
+
+@(private = "package", require_results)
+_expr_member_root_is_this :: proc "contextless" (raw_expr: ast.Expr) -> bool {
+	return _member_root_is_this(raw_expr)
 }
 
 // =============================================================================
@@ -2007,6 +2520,316 @@ _prefix_deletion_needs_parens :: proc "contextless" (
 		}
 	}
 	return false
+}
+
+@(private = "package", require_results)
+_expr_starts_with_object_literal :: proc "contextless" (raw_expr: ast.Expr) -> bool {
+	cur := raw_expr
+	for _ in 0 ..< 64 {
+		if cur == nil {
+			return false
+		}
+		#partial switch e in cur {
+		case ^ast.Paren_Expr:
+			return false
+		case ^ast.Object_Expr:
+			return e != nil
+		case ^ast.Static_Member_Expr:
+			cur = e.object if e != nil else nil
+		case ^ast.Computed_Member_Expr:
+			cur = e.object if e != nil else nil
+		case ^ast.Private_Field_Expr:
+			cur = e.object if e != nil else nil
+		case ^ast.Call_Expr:
+			cur = e.callee if e != nil else nil
+		case ^ast.Tagged_Template_Expr:
+			cur = e.tag if e != nil else nil
+		case ^ast.Ts_Non_Null_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_As_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_Satisfies_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Ts_Instantiation_Expr:
+			cur = e.expression if e != nil else nil
+		case ^ast.Binary_Expr:
+			cur = e.left if e != nil else nil
+		case ^ast.Logical_Expr:
+			cur = e.left if e != nil else nil
+		case ^ast.Conditional_Expr:
+			cur = e.test if e != nil else nil
+		case ^ast.Sequence_Expr:
+			cur = e.expressions[0] if (e != nil && len(e.expressions) > 0) else nil
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_stmt_ends_with_non_expr_block :: proc "contextless" (stmt: ast.Stmt, depth: int = 0) -> bool {
+	if stmt == nil || depth >= 16 {
+		return false
+	}
+	#partial switch s in stmt {
+	case ^ast.Empty_Stmt,
+	     ^ast.Block_Stmt,
+	     ^ast.Function_Node,
+	     ^ast.Class_Node,
+	     ^ast.Switch_Stmt,
+	     ^ast.Try_Stmt,
+	     ^ast.Ts_Interface_Declaration,
+	     ^ast.Ts_Enum_Declaration,
+	     ^ast.Ts_Module_Declaration:
+		return s != nil
+	case ^ast.If_Stmt:
+		if s == nil {
+			return false
+		}
+		if s.alternate != nil {
+			return _stmt_ends_with_non_expr_block(s.alternate, depth + 1)
+		}
+		return _stmt_ends_with_non_expr_block(s.consequent, depth + 1)
+	case ^ast.While_Stmt:
+		return s != nil && _stmt_ends_with_non_expr_block(s.body, depth + 1)
+	case ^ast.For_Stmt:
+		return s != nil && _stmt_ends_with_non_expr_block(s.body, depth + 1)
+	case ^ast.For_In_Stmt:
+		return s != nil && _stmt_ends_with_non_expr_block(s.body, depth + 1)
+	case ^ast.For_Of_Stmt:
+		return s != nil && _stmt_ends_with_non_expr_block(s.body, depth + 1)
+	case ^ast.With_Stmt:
+		return s != nil && _stmt_ends_with_non_expr_block(s.body, depth + 1)
+	case ^ast.Labeled_Stmt:
+		return s != nil && _stmt_ends_with_non_expr_block(s.body, depth + 1)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_has_semicolon_between :: proc "contextless" (src: string, start, end: u32) -> bool {
+	if start >= end || int(end) > len(src) {
+		return false
+	}
+	i := int(start)
+	limit := int(end)
+	for i < limit {
+		b := src[i]
+		if b == ';' {
+			return true
+		}
+		if b == '/' && i + 1 < limit {
+			next := src[i + 1]
+			if next == '/' {
+				i += 2
+				for i < limit && src[i] != '\n' && src[i] != '\r' {
+					i += 1
+				}
+				continue
+			}
+			if next == '*' {
+				i += 2
+				for i + 1 < limit && !(src[i] == '*' && src[i + 1] == '/') {
+					i += 1
+				}
+				i += 2
+				continue
+			}
+		}
+		i += 1
+	}
+	return false
+}
+
+// Return true iff deleting a statement-start prefix (`await `, `<T>`) from `current_node` at
+// `prefix_start` would expose an ASI-continuing leading byte (`(`, `[`, `` ` ``, `/`, `+`, `-`)
+// immediately after an unterminated preceding sibling statement in a block/program/switch-case.
+@(private = "package", require_results)
+_prefix_deletion_needs_asi_semi :: proc "contextless" (
+	wctx: ^ast.Walk_Ctx,
+	src: string,
+	current_node: ast.Ast_Node,
+	prefix_start: u32,
+	exposed_first_byte: u8,
+) -> bool {
+	if wctx == nil {
+		return false
+	}
+	switch exposed_first_byte {
+	case '(', '[', '`', '/', '+', '-':
+	case:
+		return false
+	}
+
+	child_ptr := ast.node_rawptr(current_node)
+	expr_stmt_ptr: rawptr
+	expr_stmt_depth := -1
+	for depth in 0 ..< 64 {
+		anc, ok := ast.walk_ctx_ancestor(wctx, depth)
+		if !ok {
+			return false
+		}
+		#partial switch p in anc {
+		case ^ast.Expr_Stmt:
+			if p == nil || ast.expr_rawptr(p.expression) != child_ptr {
+				return false
+			}
+			expr_stmt_ptr = rawptr(p)
+			expr_stmt_depth = depth
+		case ^ast.Binary_Expr:
+			if p == nil || ast.expr_rawptr(p.left) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Logical_Expr:
+			if p == nil || ast.expr_rawptr(p.left) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Conditional_Expr:
+			if p == nil || ast.expr_rawptr(p.test) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Sequence_Expr:
+			if p == nil || len(p.expressions) == 0 || ast.expr_rawptr(p.expressions[0]) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Ts_As_Expr:
+			if p == nil || ast.expr_rawptr(p.expression) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Ts_Satisfies_Expr:
+			if p == nil || ast.expr_rawptr(p.expression) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Ts_Non_Null_Expr:
+			if p == nil || ast.expr_rawptr(p.expression) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Static_Member_Expr:
+			if p == nil || ast.expr_rawptr(p.object) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Computed_Member_Expr:
+			if p == nil || ast.expr_rawptr(p.object) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Private_Field_Expr:
+			if p == nil || ast.expr_rawptr(p.object) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Call_Expr:
+			if p == nil || ast.expr_rawptr(p.callee) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Tagged_Template_Expr:
+			if p == nil || ast.expr_rawptr(p.tag) != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case ^ast.Chain_Expr:
+			if p == nil {
+				return false
+			}
+			ce_ptr: rawptr
+			switch ce in p.expression {
+			case ^ast.Call_Expr:
+				ce_ptr = rawptr(ce)
+			case ^ast.Ts_Non_Null_Expr:
+				ce_ptr = rawptr(ce)
+			case ^ast.Computed_Member_Expr:
+				ce_ptr = rawptr(ce)
+			case ^ast.Static_Member_Expr:
+				ce_ptr = rawptr(ce)
+			case ^ast.Private_Field_Expr:
+				ce_ptr = rawptr(ce)
+			}
+			if ce_ptr != child_ptr {
+				return false
+			}
+			child_ptr = rawptr(p)
+		case:
+			return false
+		}
+		if expr_stmt_ptr != nil {
+			break
+		}
+	}
+	if expr_stmt_ptr == nil {
+		return false
+	}
+
+	parent, has_parent := ast.walk_ctx_ancestor(wctx, expr_stmt_depth + 1)
+	if !has_parent {
+		return false
+	}
+
+	stmts: []ast.Stmt
+	#partial switch p in parent {
+	case ^ast.Block_Stmt:
+		if p != nil {
+			stmts = p.body
+		}
+	case ^ast.Function_Body:
+		if p != nil {
+			stmts = p.statements
+		}
+	case ^ast.Program:
+		if p != nil {
+			stmts = p.body
+		}
+	case ^ast.Switch_Case:
+		if p != nil {
+			stmts = p.consequent
+		}
+	case ^ast.Static_Block:
+		if p != nil {
+			stmts = p.body
+		}
+	case ^ast.Ts_Module_Block:
+		if p != nil {
+			stmts = p.body
+		}
+	case:
+		return false
+	}
+
+	stmt_idx := -1
+	for st, idx in stmts {
+		if ast.stmt_rawptr(st) == expr_stmt_ptr {
+			stmt_idx = idx
+			break
+		}
+	}
+	if stmt_idx <= 0 {
+		return false
+	}
+
+	prev_stmt := stmts[stmt_idx - 1]
+	if _stmt_ends_with_non_expr_block(prev_stmt) {
+		return false
+	}
+	prev_span := ast.stmt_span(prev_stmt)
+	if !sp.is_valid(prev_span) {
+		return true
+	}
+	if prev_span.end > prev_span.start && int(prev_span.end) <= len(src) && src[prev_span.end - 1] == ';' {
+		return false
+	}
+	if _has_semicolon_between(src, prev_span.end, prefix_start) {
+		return false
+	}
+	return true
 }
 
 // Return true iff `[start, end)` in `src` contains a `//` or `/*` comment outside string/template

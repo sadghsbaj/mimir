@@ -8,6 +8,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "mimir:arena"
+import mimir_map "mimir_map:."
 import test_mutate "mimir_test:mutate"
 import config "../config"
 import workspace "../workspace"
@@ -317,7 +318,7 @@ _cmd_test_mutate :: proc(
 	}
 
 	start_dir := io_ctx.cwd if len(io_ctx.cwd) > 0 else "."
-	cfg, _, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
+	cfg, has_disk_cfg, cfg_code := _load_test_cli_config(explicit_cfg, start_dir, json_mode, io_ctx, allocator)
 	if cfg_code != .Ok {
 		return cfg_code
 	}
@@ -433,29 +434,46 @@ _cmd_test_mutate :: proc(
 		local_mc.workers = cli_workers
 	}
 
+	// Auto-sync the workspace map incrementally before mutation caching computes
+	// `test_closure_hash`, so transitive dependency edits invalidate stale cached
+	// mutants even when the user never manually ran `mimir map`.
+	eff_use_cache := flag_cache if (flag_cache || flag_no_cache) else local_mc.cache
+	map_synced := false
+	if eff_use_cache && !flag_dry_run {
+		map_opts := mimir_map.Map_Options{
+			project_root = cfg.project_root,
+			cfg          = &cfg if has_disk_cfg else nil,
+			threads      = cfg.workspace.threads,
+		}
+		_, _ = mimir_map.sync_workspace(map_opts, allocator)
+		map_synced = true
+	}
+
 	opts := test_mutate.Mutate_Options{
-		project_root   = cfg.project_root,
-		cache_dir      = cache_dir,
-		test_cfg       = cfg.test,
-		has_test_cfg   = true,
-		mutate_cfg     = local_mc,
-		has_mutate_cfg = true,
-		target_files   = target_rels[:],
-		include        = include_globs[:],
-		exclude        = exclude_globs[:],
-		changed_only   = flag_changed,
-		changed_files  = changed_rels[:],
-		budget         = cli_budget if has_budget else local_mc.budget,
-		mutators       = mutators_list[:],
-		workers        = cli_workers if has_workers else local_mc.workers,
-		timeout_ms     = cli_timeout_ms if has_timeout_ms else 0,
-		timeout_factor = cli_timeout_factor if has_timeout_factor else 0,
-		type_check     = flag_type_check,
-		has_type_check = flag_type_check || flag_no_type_check,
-		use_cache      = flag_cache,
-		has_use_cache  = flag_cache || flag_no_cache,
-		dry_run_only   = flag_dry_run,
-		json           = json_mode,
+		project_root      = cfg.project_root,
+		cache_dir         = cache_dir,
+		test_cfg          = cfg.test,
+		has_test_cfg      = true,
+		mutate_cfg        = local_mc,
+		has_mutate_cfg    = true,
+		target_files      = target_rels[:],
+		include           = include_globs[:],
+		exclude           = exclude_globs[:],
+		changed_only      = flag_changed,
+		changed_files     = changed_rels[:],
+		budget            = cli_budget if has_budget else local_mc.budget,
+		mutators          = mutators_list[:],
+		workers           = cli_workers if has_workers else local_mc.workers,
+		timeout_ms        = cli_timeout_ms if has_timeout_ms else 0,
+		timeout_factor    = cli_timeout_factor if has_timeout_factor else 0,
+		type_check        = flag_type_check,
+		has_type_check    = flag_type_check || flag_no_type_check,
+		use_cache         = flag_cache,
+		has_use_cache     = flag_cache || flag_no_cache,
+		dry_run_only      = flag_dry_run,
+		json              = json_mode,
+		mimir_config_path = cfg.config_path,
+		map_synced        = map_synced,
 	}
 
 	res := test_mutate.run_mutate(opts, allocator)

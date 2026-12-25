@@ -369,19 +369,34 @@ emit_ax_subtree :: proc(ctx: ^AX_Emit_Ctx, idx: int, depth: int, raw_depth: int,
 }
 
 // Pure AX tree pruner + compact formatter (cycle-safe, UTF-8 rune-safe, unit-tested without Chrome!).
+// When `scope_backend_node_id > 0`, matches the AX node with that exact `backendDOMNodeId`;
+// otherwise falls back to AX role / accessible name matching against `opts.scope`.
 @(require_results)
 prune_and_format_ax_nodes :: proc(
 	nodes: []AX_Node,
 	opts: Snapshot_Options,
 	allocator: mem.Allocator,
 	start_ref_num: int = 0,
+	scope_backend_node_id: i64 = 0,
 ) -> (text: string, refs: []Snapshot_Ref, scope_matched: bool) {
 	if len(nodes) == 0 {
-		return "", nil, len(opts.scope) == 0
+		return "", nil, len(opts.scope) == 0 && scope_backend_node_id <= 0
 	}
 
 	root_idx := 0
-	if len(opts.scope) > 0 {
+	if scope_backend_node_id > 0 {
+		found_scope := false
+		for i in 0 ..< len(nodes) {
+			if nodes[i].backend_node_id == scope_backend_node_id {
+				root_idx = i
+				found_scope = true
+				break
+			}
+		}
+		if !found_scope {
+			return "", nil, false
+		}
+	} else if len(opts.scope) > 0 {
 		found_scope := false
 		for i in 0 ..< len(nodes) {
 			r := normalize_ax_role(nodes[i].role)
@@ -459,8 +474,22 @@ snapshot_refs_destroy :: proc(refs: []Snapshot_Ref, allocator: mem.Allocator) {
 	delete(refs, allocator)
 }
 
+// Atomically replace `s.ref_table` and advance snapshot generation/nav_seq ONLY after a snapshot
+// succeeds. Takes ownership of every `Snapshot_Ref` string field in `staged` (allocated with `s.allocator`).
+@(private)
+commit_staged_snapshot_refs :: proc(s: ^Session, staged: []Snapshot_Ref, nav_seq: u64) {
+	clear_ref_table(s)
+	s.snapshot_gen += 1
+	s.snapshot_nav_seq = nav_seq
+	for r in staged {
+		key_c, _ := strings.clone(r.ref_id, s.allocator)
+		s.ref_table[key_c] = r
+	}
+}
+
 // Capture a compact A11y tree snapshot across the main frame and same-origin iframes.
-// Assigns deterministic `@e1..@eN` refs, updates `s.ref_table`, `s.snapshot_gen`, and `s.snapshot_nav_seq`.
+// Assigns deterministic `@e1..@eN` refs, and updates `s.ref_table`, `s.snapshot_gen`, and `s.snapshot_nav_seq`
+// atomically ONLY once snapshot capture and `--scope` matching succeed (preserving existing refs on failure).
 @(require_results)
 snapshot :: proc(
 	s: ^Session,
@@ -478,6 +507,30 @@ snapshot :: proc(
 		return "", .Alloc_Failed
 	}
 	defer arena.destroy(&a)
+
+	// 0. If `--scope` is specified, first try resolving it via Mimir's locator engine (CSS, testid=,
+	// role=, text=, @eN, etc.) to get its exact `backendNodeId`. If that doesn't uniquely resolve,
+	// clear the transient locator error and fall back to AX role / accessible name matching.
+	scope_backend_node_id: i64 = 0
+	scope_owner_sid := ""
+	defer delete(scope_owner_sid, alloc)
+	if len(opts.scope) > 0 {
+		rt, rerr := resolve_locator_target(s, opts.scope, alloc)
+		if rerr == .None {
+			bid := rt.backend_node_id
+			if bid <= 0 && len(rt.object_id) > 0 {
+				bid = describe_object_backend_id(s, rt.owner_session_id, rt.object_id, alloc)
+			}
+			if bid > 0 {
+				scope_backend_node_id = bid
+				scope_owner_sid, _ = strings.clone(rt.owner_session_id, alloc)
+			}
+			release_step_objects_on(s, rt.owner_session_id)
+			resolved_target_object_destroy(&rt)
+		} else {
+			clear_session_error(s)
+		}
+	}
 
 	// 1. Collect main frame + same-origin child frames via Page.getFrameTree.
 	frame_ids, ferr := make([dynamic]string, 0, 4, alloc)
@@ -506,9 +559,23 @@ snapshot :: proc(
 		_, _ = append(&frame_ids, empty_id)
 	}
 
-	clear_ref_table(s)
-	s.snapshot_gen += 1
-	s.snapshot_nav_seq = cdp.session_nav_seq(s.cdp, s.session_id)
+	// Stage new refs in a temporary buffer so failed captures or unmatched `--scope` NEVER wipe existing valid `@eN` refs!
+	main_nav_seq := cdp.session_nav_seq(s.cdp, s.session_id)
+	staged_refs, sref_err := make([dynamic]Snapshot_Ref, 0, 32, s.allocator)
+	if sref_err != .None {
+		return "", .Alloc_Failed
+	}
+	committed := false
+	defer if !committed {
+		for r in staged_refs {
+			delete(r.ref_id, s.allocator)
+			delete(r.role, s.allocator)
+			delete(r.name, s.allocator)
+			delete(r.frame_id, s.allocator)
+			delete(r.owner_session_id, s.allocator)
+		}
+		delete(staged_refs)
+	}
 
 	out_b := strings.builder_make(0, 2048, alloc)
 	defer strings.builder_destroy(&out_b)
@@ -517,79 +584,87 @@ snapshot :: proc(
 	any_scope_matched := len(opts.scope) == 0
 	max_bytes := opts.max_bytes if opts.max_bytes > 0 else 4096
 
-	for fid, fi in frame_ids {
-		if strings.builder_len(out_b) >= max_bytes {
-			break
-		}
-
-		pw: cdp.JSON_Writer
-		if cdp.jw_init(&pw, 128, alloc) != .None {
-			return "", .Alloc_Failed
-		}
-		cdp.jw_begin_object(&pw)
-		if len(fid) > 0 && fi > 0 {
-			cdp.jw_kv_string(&pw, "frameId", fid)
-		}
-		cdp.jw_end_object(&pw)
-
-		ax_res, ax_err := cdp.call(
-			s.cdp,
-			s.session_id,
-			"Accessibility.getFullAXTree",
-			cdp.jw_string(&pw),
-			call_timeout,
-			alloc,
-		)
-		cdp.jw_destroy(&pw)
-		if ax_err != .None || !ax_res.ok {
-			cdp.call_result_destroy(&ax_res)
-			if fi == 0 {
-				return "", .CDP_Failed
+	check_main_session := (scope_backend_node_id <= 0) || (scope_owner_sid == s.session_id)
+	if check_main_session {
+		for fid, fi in frame_ids {
+			if strings.builder_len(out_b) >= max_bytes {
+				break
 			}
-			continue
-		}
 
-		arena.reset(&a)
-		if ax_obj, ok := cdp.parse_result_object(&a, ax_res.raw_frame); ok {
-			if nodes_arr, nok := json.object_get_array(ax_obj, "nodes"); nok {
-				// Leave `frame_id` empty for main frame (`fi == 0`) so `len(ref.frame_id) > 0`
-				// unambiguously identifies child iframe elements (for DOM.getFrameOwner).
-				ax_fid := fid if fi > 0 else ""
-				ax_nodes := parse_ax_nodes_from_json(nodes_arr, ax_fid, &a)
-				sub_opts := opts
-				sub_opts.max_bytes = max_bytes - strings.builder_len(out_b)
-				part_txt, part_refs, matched := prune_and_format_ax_nodes(ax_nodes, sub_opts, alloc, ref_counter)
-				if matched {
-					any_scope_matched = true
-				}
-				if fi > 0 && len(part_txt) > 0 {
-					fmt.sbprintf(&out_b, "--- iframe %s ---\n", fid)
-				}
-				strings.write_string(&out_b, part_txt)
-				delete(part_txt, alloc)
+			pw: cdp.JSON_Writer
+			if cdp.jw_init(&pw, 128, alloc) != .None {
+				return "", .Alloc_Failed
+			}
+			cdp.jw_begin_object(&pw)
+			if len(fid) > 0 && fi > 0 {
+				cdp.jw_kv_string(&pw, "frameId", fid)
+			}
+			cdp.jw_end_object(&pw)
 
-				for r in part_refs {
-					ref_counter += 1
-					key_c, _ := strings.clone(r.ref_id, s.allocator)
-					rid_c, _ := strings.clone(r.ref_id, s.allocator)
-					role_c, _ := strings.clone(r.role, s.allocator)
-					name_c, _ := strings.clone(r.name, s.allocator)
-					fid_c, _ := strings.clone(r.frame_id, s.allocator)
-					osid_c, _ := strings.clone(s.session_id, s.allocator)
-					s.ref_table[key_c] = Snapshot_Ref{
-						ref_id           = rid_c,
-						backend_node_id  = r.backend_node_id,
-						role             = role_c,
-						name             = name_c,
-						frame_id         = fid_c,
-						owner_session_id = osid_c,
-						owner_nav_seq    = s.snapshot_nav_seq,
+			ax_res, ax_err := cdp.call(
+				s.cdp,
+				s.session_id,
+				"Accessibility.getFullAXTree",
+				cdp.jw_string(&pw),
+				call_timeout,
+				alloc,
+			)
+			cdp.jw_destroy(&pw)
+			if ax_err != .None || !ax_res.ok {
+				cdp.call_result_destroy(&ax_res)
+				if fi == 0 {
+					return "", .CDP_Failed
+				}
+				continue
+			}
+
+			arena.reset(&a)
+			if ax_obj, ok := cdp.parse_result_object(&a, ax_res.raw_frame); ok {
+				if nodes_arr, nok := json.object_get_array(ax_obj, "nodes"); nok {
+					// Leave `frame_id` empty for main frame (`fi == 0`) so `len(ref.frame_id) > 0`
+					// unambiguously identifies child iframe elements (for DOM.getFrameOwner).
+					ax_fid := fid if fi > 0 else ""
+					ax_nodes := parse_ax_nodes_from_json(nodes_arr, ax_fid, &a)
+					sub_opts := opts
+					sub_opts.max_bytes = max_bytes - strings.builder_len(out_b)
+					part_txt, part_refs, matched := prune_and_format_ax_nodes(
+						ax_nodes,
+						sub_opts,
+						alloc,
+						ref_counter,
+						scope_backend_node_id,
+					)
+					if matched {
+						any_scope_matched = true
 					}
+					if fi > 0 && len(part_txt) > 0 {
+						fmt.sbprintf(&out_b, "--- iframe %s ---\n", fid)
+					}
+					strings.write_string(&out_b, part_txt)
+					delete(part_txt, alloc)
+
+					for r in part_refs {
+						ref_counter += 1
+						rid_c, _ := strings.clone(r.ref_id, s.allocator)
+						role_c, _ := strings.clone(r.role, s.allocator)
+						name_c, _ := strings.clone(r.name, s.allocator)
+						fid_c, _ := strings.clone(r.frame_id, s.allocator)
+						osid_c, _ := strings.clone(s.session_id, s.allocator)
+						_, _ = append(&staged_refs, Snapshot_Ref{
+							ref_id           = rid_c,
+							backend_node_id  = r.backend_node_id,
+							role             = role_c,
+							name             = name_c,
+							frame_id         = fid_c,
+							owner_session_id = osid_c,
+							owner_nav_seq    = main_nav_seq,
+						})
+					}
+					snapshot_refs_destroy(part_refs, alloc)
 				}
-				snapshot_refs_destroy(part_refs, alloc)
 			}
+			cdp.call_result_destroy(&ax_res)
 		}
-		cdp.call_result_destroy(&ax_res)
 	}
 
 	// Traverse attached Cross-Origin OOPIF child sessions so interactive `@eN` elements inside
@@ -600,6 +675,9 @@ snapshot :: proc(
 	for cf in child_frames {
 		if strings.builder_len(out_b) >= max_bytes {
 			break
+		}
+		if scope_backend_node_id > 0 && scope_owner_sid != cf.session_id {
+			continue
 		}
 		ensure_child_dom_enabled(s, cf.session_id)
 		_ = cdp.send_fire_and_forget(s.cdp, cf.session_id, "Accessibility.enable", "{}")
@@ -624,7 +702,13 @@ snapshot :: proc(
 				ax_nodes := parse_ax_nodes_from_json(nodes_arr, cf.target_id, &a)
 				sub_opts := opts
 				sub_opts.max_bytes = max_bytes - strings.builder_len(out_b)
-				part_txt, part_refs, matched := prune_and_format_ax_nodes(ax_nodes, sub_opts, alloc, ref_counter)
+				part_txt, part_refs, matched := prune_and_format_ax_nodes(
+					ax_nodes,
+					sub_opts,
+					alloc,
+					ref_counter,
+					scope_backend_node_id,
+				)
 				if matched {
 					any_scope_matched = true
 				}
@@ -636,13 +720,12 @@ snapshot :: proc(
 
 				for r in part_refs {
 					ref_counter += 1
-					key_c, _ := strings.clone(r.ref_id, s.allocator)
 					rid_c, _ := strings.clone(r.ref_id, s.allocator)
 					role_c, _ := strings.clone(r.role, s.allocator)
 					name_c, _ := strings.clone(r.name, s.allocator)
 					fid_c, _ := strings.clone(cf.target_id, s.allocator)
 					osid_c, _ := strings.clone(cf.session_id, s.allocator)
-					s.ref_table[key_c] = Snapshot_Ref{
+					_, _ = append(&staged_refs, Snapshot_Ref{
 						ref_id           = rid_c,
 						backend_node_id  = r.backend_node_id,
 						role             = role_c,
@@ -650,7 +733,7 @@ snapshot :: proc(
 						frame_id         = fid_c,
 						owner_session_id = osid_c,
 						owner_nav_seq    = cf_nav_seq,
-					}
+					})
 				}
 				snapshot_refs_destroy(part_refs, alloc)
 			}
@@ -669,5 +752,9 @@ snapshot :: proc(
 	if cerr != .None {
 		return "", .Alloc_Failed
 	}
+
+	commit_staged_snapshot_refs(s, staged_refs[:], main_nav_seq)
+	delete(staged_refs)
+	committed = true
 	return result_str, .None
 }

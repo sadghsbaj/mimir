@@ -519,4 +519,17 @@ test_live_daemon_inspect_and_audit_rpc :: proc(t: ^testing.T) {
 	testing.expect_value(t, e3, Daemon_Error.None)
 	testing.expect(t, strings.contains(r3, `"ok":true`))
 	testing.expect(t, strings.contains(r3, `"p#d-low"`))
+
+	// 4. BUG-2B-10: `run_steps` executes directly on persistent `srv.session` (not a throwaway session!),
+	//    so DOM mutations & state persist into subsequent `snapshot` / `run_steps` calls!
+	run_payload := `[{"action":"eval","expr":"document.getElementById('d-low').textContent = 'PERSISTED_MARKER'; 'ok'"}]`
+	r4, e4 := daemon_send_request(srv.sock_path, srv.token, "run_steps", run_payload, 10_000, alloc)
+	defer delete(r4, alloc)
+	testing.expect_value(t, e4, Daemon_Error.None)
+	testing.expectf(t, strings.contains(r4, `"ok":true`), "run_steps failed: %s", r4)
+
+	r5, e5 := daemon_send_request(srv.sock_path, srv.token, "snapshot", "{}", 10_000, alloc)
+	defer delete(r5, alloc)
+	testing.expect_value(t, e5, Daemon_Error.None)
+	testing.expectf(t, strings.contains(r5, "PERSISTED_MARKER"), "expected persistent session DOM mutation in snapshot, got: %s", r5)
 }

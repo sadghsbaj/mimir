@@ -5,6 +5,7 @@ import "core:math"
 import "core:mem"
 import "core:strings"
 import "core:time"
+import "core:unicode/utf8"
 
 SHRINK_SPECULATIVE_BATCH :: 16
 SHRINK_MAX_ROUNDS        :: 256
@@ -245,7 +246,13 @@ _collect_value_shrinks :: proc(
 						_, _ = append(out, cand)
 					}
 				case .Literal_Number:
-					cand := Wire_Value{tag = .Int53, int_val = _safe_i64_from_f64(m.lit_num)}
+					iv := _safe_i64_from_f64(m.lit_num)
+					cand: Wire_Value
+					if f64(iv) == m.lit_num && math.abs(m.lit_num) <= SAFE_INT53_MAX_F64 {
+						cand = Wire_Value{tag = .Int53, int_val = iv}
+					} else {
+						cand = Wire_Value{tag = .Float64, float_val = m.lit_num}
+					}
 					if wire_value_complexity(cand) < cur_comp {
 						_, _ = append(out, cand)
 					}
@@ -309,15 +316,292 @@ _collect_value_shrinks :: proc(
 		_shrink_map(v, eff_schema, out, is_hang, depth, allocator)
 
 	case .Date:
-		if v.float_val != 0 {
-			_, _ = append(out, Wire_Value{tag = .Date, float_val = 0})
-		}
+		_shrink_date(v.float_val, out)
 
 	case .BigInt:
-		if v.str_val != "0" {
-			z, _ := strings.clone("0", allocator)
+		_shrink_bigint(v.str_val, out, allocator)
+	}
+}
+
+@(private = "file")
+_shrink_date :: proc(val: f64, out: ^[dynamic]Wire_Value) {
+	cands: [24]f64
+	n := 0
+	add_dt :: proc(arr: ^[24]f64, count: ^int, cur, cand: f64) {
+		if math.is_nan(cand) || math.is_inf(cand, 0) || cand == cur || count^ >= len(arr) {
+			return
+		}
+		for i in 0 ..< count^ {
+			if arr[i] == cand {
+				return
+			}
+		}
+		arr[count^] = cand
+		count^ += 1
+	}
+
+	if math.is_nan(val) || math.is_inf(val, 0) {
+		add_dt(&cands, &n, val, 0.0)
+		add_dt(&cands, &n, val, 1.0)
+		add_dt(&cands, &n, val, -1.0)
+		add_dt(&cands, &n, val, 1000.0)
+		add_dt(&cands, &n, val, 86_400_000.0)
+		for i in 0 ..< n {
+			_, _ = append(out, Wire_Value{tag = .Date, float_val = cands[i]})
+		}
+		return
+	}
+	if val == 0 {
+		return
+	}
+
+	abs_v := math.abs(val)
+	sign := -1.0 if val < 0 else 1.0
+
+	add_dt(&cands, &n, val, 0.0)
+	if val < 0 {
+		add_dt(&cands, &n, val, -val)
+	}
+	if math.trunc(val) != val {
+		add_dt(&cands, &n, val, math.trunc(val))
+	}
+
+	milestones := [5]f64{1.0, 1000.0, 86_400_000.0, 31_536_000_000.0, 1_000_000_000_000.0}
+	for m in milestones {
+		if m < abs_v {
+			add_dt(&cands, &n, val, sign * m)
+		}
+	}
+
+	if abs_v > 1.0 {
+		// Geometric delta bisection toward 0 (avoids linear -1 crawl near arbitrary thresholds).
+		divs := [8]f64{2.0, 4.0, 8.0, 16.0, 64.0, 256.0, 1024.0, 4096.0}
+		for d in divs {
+			delta := math.trunc(abs_v / d)
+			if delta >= 1.0 {
+				cand := math.trunc(val) - sign * delta
+				if math.abs(cand) < abs_v {
+					add_dt(&cands, &n, val, cand)
+				}
+			}
+		}
+		step := math.trunc(val) - sign
+		if math.abs(step) < abs_v {
+			add_dt(&cands, &n, val, step)
+		}
+	}
+
+	for i in 0 ..< n {
+		_, _ = append(out, Wire_Value{tag = .Date, float_val = cands[i]})
+	}
+}
+
+@(private = "file", require_results)
+_dec_strip_leading_zeros :: proc "contextless" (digits: string) -> string {
+	i := 0
+	for i + 1 < len(digits) && digits[i] == '0' {
+		i += 1
+	}
+	return digits[i:]
+}
+
+@(private = "file", require_results)
+_dec_div2 :: proc(digits: string, alloc: mem.Allocator) -> (string, bool) {
+	if len(digits) == 0 {
+		return "", false
+	}
+	buf, err := make([]u8, len(digits), alloc)
+	if err != .None {
+		return "", false
+	}
+	rem: u32 = 0
+	for i in 0 ..< len(digits) {
+		ch := digits[i]
+		if ch < '0' || ch > '9' {
+			delete(buf, alloc)
+			return "", false
+		}
+		cur := rem * 10 + u32(ch - '0')
+		buf[i] = u8('0' + cur / 2)
+		rem = cur % 2
+	}
+	trimmed := _dec_strip_leading_zeros(string(buf))
+	if len(trimmed) == len(buf) {
+		return string(buf), true
+	}
+	out, cerr := strings.clone(trimmed, alloc)
+	delete(buf, alloc)
+	return out, cerr == .None
+}
+
+@(private = "file", require_results)
+_dec_sub1 :: proc(digits: string, alloc: mem.Allocator) -> (string, bool) {
+	if len(digits) == 0 || (len(digits) == 1 && digits[0] == '0') {
+		return "", false
+	}
+	buf, err := make([]u8, len(digits), alloc)
+	if err != .None {
+		return "", false
+	}
+	borrow := true
+	for i := len(digits) - 1; i >= 0; i -= 1 {
+		ch := digits[i]
+		if ch < '0' || ch > '9' {
+			delete(buf, alloc)
+			return "", false
+		}
+		if borrow {
+			if ch == '0' {
+				buf[i] = '9'
+			} else {
+				buf[i] = ch - 1
+				borrow = false
+			}
+		} else {
+			buf[i] = ch
+		}
+	}
+	trimmed := _dec_strip_leading_zeros(string(buf))
+	if len(trimmed) == len(buf) {
+		return string(buf), true
+	}
+	out, cerr := strings.clone(trimmed, alloc)
+	delete(buf, alloc)
+	return out, cerr == .None
+}
+
+@(private = "file", require_results)
+_dec_add :: proc(a, b: string, alloc: mem.Allocator) -> (string, bool) {
+	max_l := max(len(a), len(b))
+	buf, err := make([]u8, max_l + 1, alloc)
+	if err != .None {
+		return "", false
+	}
+	ia := len(a) - 1
+	ib := len(b) - 1
+	iw := max_l
+	carry: u32 = 0
+	for ia >= 0 || ib >= 0 || carry > 0 {
+		da := u32(a[ia] - '0') if ia >= 0 else 0
+		db := u32(b[ib] - '0') if ib >= 0 else 0
+		s := da + db + carry
+		buf[iw] = u8('0' + s % 10)
+		carry = s / 10
+		ia -= 1
+		ib -= 1
+		iw -= 1
+	}
+	trimmed := _dec_strip_leading_zeros(string(buf[iw + 1:]))
+	out, cerr := strings.clone(trimmed, alloc)
+	delete(buf, alloc)
+	return out, cerr == .None
+}
+
+@(private = "file", require_results)
+_dec_lt :: proc "contextless" (a, b: string) -> bool {
+	if len(a) != len(b) {
+		return len(a) < len(b)
+	}
+	return a < b
+}
+
+@(private = "file")
+_shrink_bigint :: proc(raw: string, out: ^[dynamic]Wire_Value, allocator: mem.Allocator) {
+	if raw == "0" {
+		return
+	}
+
+	cands: [10]string
+	n := 0
+	add_bi :: proc(arr: ^[10]string, count: ^int, cur: string, neg: bool, mag: string, alloc: mem.Allocator) {
+		if count^ >= len(arr) || len(mag) == 0 {
+			return
+		}
+		clean_mag := _dec_strip_leading_zeros(mag)
+		s: string
+		err: mem.Allocator_Error
+		if neg && clean_mag != "0" {
+			s, err = strings.concatenate({"-", clean_mag}, alloc)
+		} else {
+			s, err = strings.clone(clean_mag, alloc)
+		}
+		if err != .None {
+			return
+		}
+		if s == cur {
+			delete(s, alloc)
+			return
+		}
+		for i in 0 ..< count^ {
+			if arr[i] == s {
+				delete(s, alloc)
+				return
+			}
+		}
+		arr[count^] = s
+		count^ += 1
+	}
+
+	neg := len(raw) > 0 && raw[0] == '-'
+	digits := raw[1:] if neg else raw
+	digits = _dec_strip_leading_zeros(digits)
+	if len(digits) == 0 || digits == "0" {
+		if z, zerr := strings.clone("0", allocator); zerr == .None {
 			_, _ = append(out, Wire_Value{tag = .BigInt, str_val = z})
 		}
+		return
+	}
+	for i in 0 ..< len(digits) {
+		if digits[i] < '0' || digits[i] > '9' {
+			if z, zerr := strings.clone("0", allocator); zerr == .None {
+				_, _ = append(out, Wire_Value{tag = .BigInt, str_val = z})
+			}
+			return
+		}
+	}
+
+	// 1. Canonical 0, sign flip (negative -> positive), and +/-1.
+	add_bi(&cands, &n, raw, false, "0", allocator)
+	if neg {
+		add_bi(&cands, &n, raw, false, digits, allocator)
+	}
+	if _dec_lt("1", digits) {
+		add_bi(&cands, &n, raw, neg, "1", allocator)
+	}
+
+	// 2. Logarithmic prefix step for very large BigInts (> 4 digits).
+	if len(digits) > 4 {
+		half_digits := digits[:len(digits) / 2]
+		if _dec_lt(half_digits, digits) {
+			add_bi(&cands, &n, raw, neg, half_digits, allocator)
+		}
+	}
+
+	// 3. Exact binary bisection (val/2 and val*3/4) plus off-by-1 step toward 0.
+	if half, hok := _dec_div2(digits, allocator); hok {
+		defer delete(half, allocator)
+		if _dec_lt(half, digits) {
+			add_bi(&cands, &n, raw, neg, half, allocator)
+		}
+		if quarter, qok := _dec_div2(half, allocator); qok {
+			defer delete(quarter, allocator)
+			if q3, q3ok := _dec_add(half, quarter, allocator); q3ok {
+				defer delete(q3, allocator)
+				if _dec_lt(q3, digits) {
+					add_bi(&cands, &n, raw, neg, q3, allocator)
+				}
+			}
+		}
+	}
+	if prev, pok := _dec_sub1(digits, allocator); pok {
+		defer delete(prev, allocator)
+		if _dec_lt(prev, digits) {
+			add_bi(&cands, &n, raw, neg, prev, allocator)
+		}
+	}
+
+	for i in 0 ..< n {
+		_, _ = append(out, Wire_Value{tag = .BigInt, str_val = cands[i]})
 	}
 }
 
@@ -366,9 +650,9 @@ _shrink_int :: proc(val: i64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value) {
 _shrink_float :: proc(val: f64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value) {
 	target := _clamp_f64(0.0, schema)
 
-	cands: [10]f64
+	cands: [28]f64
 	n := 0
-	add_f64 :: proc(arr: ^[10]f64, count: ^int, cur, cand: f64, s: ^Fuzz_Schema) {
+	add_f64 :: proc(arr: ^[28]f64, count: ^int, cur, cand: f64, s: ^Fuzz_Schema) {
 		cl := _clamp_f64(cand, s)
 		if math.is_nan(cl) || math.is_inf(cl, 0) || cl == cur || count^ >= len(arr) {
 			return
@@ -387,6 +671,11 @@ _shrink_float :: proc(val: f64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value)
 		add_f64(&cands, &n, val, 0.0, schema)
 		add_f64(&cands, &n, val, 1.0, schema)
 		add_f64(&cands, &n, val, -1.0, schema)
+		sign := -1.0 if math.is_inf(val, -1) else 1.0
+		inf_milestones := [8]f64{10.0, 100.0, 1e3, 1e6, 1e9, 1e15, 1e100, 1e308}
+		for m in inf_milestones {
+			add_f64(&cands, &n, val, sign * m, schema)
+		}
 		for i in 0 ..< n {
 			_, _ = append(out, Wire_Value{tag = .Float64, float_val = cands[i]})
 		}
@@ -398,6 +687,8 @@ _shrink_float :: proc(val: f64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value)
 
 	is_int := math.trunc(val) == val
 	dist := math.abs(val - target)
+	abs_v := math.abs(val)
+	sign := -1.0 if val < 0 else 1.0
 
 	// 1. Always test canonical integers clamped to [min, max] FIRST before bisecting!
 	//    Guarantees strict progress (never cycles): integers only move to strictly closer
@@ -419,30 +710,50 @@ _shrink_float :: proc(val: f64, schema: ^Fuzz_Schema, out: ^[dynamic]Wire_Value)
 		add_f64(&cands, &n, val, -val, schema)
 	}
 
-	// 2. Integer-preserving bisection toward target when |val - target| > 1.
+	// 2. Logarithmic order-of-magnitude & sqrt jumps so huge floats (e.g. 1e308) converge
+	//    to small numbers in a handful of rounds instead of exhausting 256 linear bisections!
+	if abs_v > 10.0 {
+		log_milestones := [9]f64{10.0, 100.0, 1e3, 1e6, 1e9, 1e12, 1e15, 1e30, 1e100}
+		for m in log_milestones {
+			cand := sign * m
+			if math.abs(cand - target) < dist {
+				add_f64(&cands, &n, val, cand, schema)
+			}
+		}
+		sq := math.trunc(sign * math.sqrt(abs_v))
+		if math.abs(sq - target) < dist {
+			add_f64(&cands, &n, val, sq, schema)
+		}
+	}
+
+	// 3. Integer-preserving geometric delta bisection toward target when |val - target| > 1
+	//    (overflow-safe, avoids linear -1 crawl near arbitrary thresholds!).
 	if dist > 1.0 {
-		mid_i := math.trunc((val + target) * 0.5)
-		if math.abs(mid_i - target) < dist {
-			add_f64(&cands, &n, val, mid_i, schema)
+		dir := 1.0 if val > target else -1.0
+		divs := [7]f64{2.0, 4.0, 8.0, 16.0, 64.0, 256.0, 1024.0}
+		for d in divs {
+			delta := math.trunc((val - target) / d)
+			if math.abs(delta) >= 1.0 {
+				cand := math.trunc(val) - delta
+				if math.abs(cand - target) < dist {
+					add_f64(&cands, &n, val, cand, schema)
+				}
+			}
 		}
-		q3_i := math.trunc((val * 3.0 + target) * 0.25)
-		if math.abs(q3_i - target) < dist {
-			add_f64(&cands, &n, val, q3_i, schema)
-		}
-		step_i := math.trunc(val) - 1.0 if val > target else math.trunc(val) + 1.0
+		step_i := math.trunc(val) - dir
 		if math.abs(step_i - target) < dist {
 			add_f64(&cands, &n, val, step_i, schema)
 		}
 	}
 
-	// 3. Fractional bisection ONLY for already non-integer floats with bounded precision (> 1e-6),
+	// 4. Fractional bisection ONLY for already non-integer floats with bounded precision (> 1e-6),
 	//    so canonical integers like -1 never degrade into -3.53e-74 over 256 steps!
 	if !is_int && dist > 1e-6 {
-		mid := (val + target) * 0.5
+		mid := val * 0.5 + target * 0.5
 		if math.abs(mid - val) > 1e-6 {
 			add_f64(&cands, &n, val, mid, schema)
 		}
-		q3 := (val * 3.0 + target) * 0.25
+		q3 := val * 0.75 + target * 0.25
 		if math.abs(q3 - val) > 1e-6 {
 			add_f64(&cands, &n, val, q3, schema)
 		}
@@ -463,15 +774,49 @@ _shrink_string :: proc(
 ) {
 	min_l, _ := _effective_str_bounds(schema)
 	n := len(s)
-	if n <= min_l {
+	if n == 0 {
+		return
+	}
+
+	// Collect UTF-8 rune byte-boundaries so shrinking NEVER slices or mutates mid-rune bytes!
+	offsets, oerr := make([dynamic]int, 0, min(n + 1, 256), allocator)
+	if oerr != .None {
+		return
+	}
+	defer delete(offsets)
+
+	for pos := 0; pos < n; {
+		_, _ = append(&offsets, pos)
+		_, width := utf8.decode_rune_in_string(s[pos:])
+		if width <= 0 {
+			width = 1
+		}
+		pos += width
+	}
+	_, _ = append(&offsets, n)
+	rc := len(offsets) - 1
+
+	replace_rune_with_a :: proc(s: string, rs, re: int, alloc: mem.Allocator) -> (string, bool) {
+		new_len := len(s) - (re - rs) + 1
+		buf, err := make([]u8, new_len, alloc)
+		if err != .None {
+			return "", false
+		}
+		copy(buf[:rs], s[:rs])
+		buf[rs] = 'a'
+		copy(buf[rs + 1:], s[re:])
+		return string(buf), true
+	}
+
+	if rc <= min_l {
 		if !is_hang {
-			for i in 0 ..< min(n, 8) {
-				if s[i] != 'a' && s[i] != '0' {
-					buf, err := make([]u8, n, allocator)
-					if err == .None {
-						copy(buf, s)
-						buf[i] = 'a'
-						_, _ = append(out, Wire_Value{tag = .String, str_val = string(buf)})
+			for r in 0 ..< min(rc, 8) {
+				rs := offsets[r]
+				re := offsets[r + 1]
+				rune_slice := s[rs:re]
+				if rune_slice != "a" && rune_slice != "0" {
+					if rep, ok := replace_rune_with_a(s, rs, re, allocator); ok {
+						_, _ = append(out, Wire_Value{tag = .String, str_val = rep})
 					}
 				}
 			}
@@ -484,24 +829,27 @@ _shrink_string :: proc(
 		_, _ = append(out, Wire_Value{tag = .String, str_val = ""})
 	}
 
-	// 2. ddmin chunk removal across granularities 2, 4, 8, 16 (covers 33..64-char ReDoS witnesses too!).
-	max_gran := 16 if (is_hang && n > 24) else 8
-	for gran := 2; gran <= max_gran && gran <= n; gran *= 2 {
-		chunk := n / gran
+	// 2. ddmin chunk removal across rune granularities 2, 4, 8, 16 (covers 33..64-char ReDoS witnesses too!).
+	max_gran := 16 if (is_hang && rc > 24) else 8
+	for gran := 2; gran <= max_gran && gran <= rc; gran *= 2 {
+		chunk := rc / gran
 		if chunk == 0 {
 			break
 		}
 		for c := 0; c < gran; c += 1 {
-			start := c * chunk
-			end := n if c == gran - 1 else start + chunk
-			rem_len := n - (end - start)
-			if rem_len < min_l || rem_len == n {
+			r_start := c * chunk
+			r_end := rc if c == gran - 1 else r_start + chunk
+			rem_runes := rc - (r_end - r_start)
+			if rem_runes < min_l || rem_runes == rc {
 				continue
 			}
-			buf, err := make([]u8, rem_len, allocator)
+			b_start := offsets[r_start]
+			b_end := offsets[r_end]
+			rem_bytes := n - (b_end - b_start)
+			buf, err := make([]u8, rem_bytes, allocator)
 			if err == .None {
-				copy(buf[:start], s[:start])
-				copy(buf[start:], s[end:])
+				copy(buf[:b_start], s[:b_start])
+				copy(buf[b_start:], s[b_end:])
 				_, _ = append(out, Wire_Value{tag = .String, str_val = string(buf)})
 			}
 			if len(out) >= 32 {
@@ -510,36 +858,39 @@ _shrink_string :: proc(
 		}
 	}
 
-	// 3. Single-character deletion (up to 64 chars for hangs so ReDoS pump hits exact threshold!).
+	// 3. Single-rune deletion (up to 64 runes for hangs so ReDoS pump hits exact threshold!).
 	single_limit := 64 if is_hang else 32
-	if n <= single_limit && n - 1 >= min_l {
-		if b1, e1 := strings.clone(s[1:], allocator); e1 == .None {
+	if rc <= single_limit && rc - 1 >= min_l {
+		if b1, e1 := strings.clone(s[offsets[1]:], allocator); e1 == .None {
 			_, _ = append(out, Wire_Value{tag = .String, str_val = b1})
 		}
-		if b2, e2 := strings.clone(s[:n - 1], allocator); e2 == .None {
+		if b2, e2 := strings.clone(s[:offsets[rc - 1]], allocator); e2 == .None {
 			_, _ = append(out, Wire_Value{tag = .String, str_val = b2})
 		}
 		if !is_hang {
-			for i := 1; i < n - 1 && len(out) < 40; i += 1 {
-				buf, err := make([]u8, n - 1, allocator)
+			for r := 1; r < rc - 1 && len(out) < 40; r += 1 {
+				b_start := offsets[r]
+				b_end := offsets[r + 1]
+				rem_bytes := n - (b_end - b_start)
+				buf, err := make([]u8, rem_bytes, allocator)
 				if err == .None {
-					copy(buf[:i], s[:i])
-					copy(buf[i:], s[i + 1:])
+					copy(buf[:b_start], s[:b_start])
+					copy(buf[b_start:], s[b_end:])
 					_, _ = append(out, Wire_Value{tag = .String, str_val = string(buf)})
 				}
 			}
 		}
 	}
 
-	// 4. Character simplification toward 'a'.
-	if !is_hang && n <= 24 {
-		for i := 0; i < n && len(out) < 46; i += 1 {
-			if s[i] != 'a' && s[i] != '0' {
-				buf, err := make([]u8, n, allocator)
-				if err == .None {
-					copy(buf, s)
-					buf[i] = 'a'
-					_, _ = append(out, Wire_Value{tag = .String, str_val = string(buf)})
+	// 4. Rune simplification toward 'a' (replaces entire multi-byte rune cleanly).
+	if !is_hang && rc <= 24 {
+		for r := 0; r < rc && len(out) < 46; r += 1 {
+			rs := offsets[r]
+			re := offsets[r + 1]
+			rune_slice := s[rs:re]
+			if rune_slice != "a" && rune_slice != "0" {
+				if rep, ok := replace_rune_with_a(s, rs, re, allocator); ok {
+					_, _ = append(out, Wire_Value{tag = .String, str_val = rep})
 				}
 			}
 		}

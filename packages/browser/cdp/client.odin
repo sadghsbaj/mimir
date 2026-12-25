@@ -60,12 +60,15 @@ Client :: struct {
 	fetch_handlers:      map[string]Fetch_Handler_Entry,
 	screencast_handlers: map[string]Screencast_Handler_Entry,
 
-	// Bounded O(1) circular ring for async events + dedicated priority ring for dialogs.
+	// Bounded O(1) circular ring for screencast/child-frame events, dedicated priority ring for dialogs,
+	// and a growable queue for Fetch.requestPaused so paused network requests are NEVER evicted!
 	async_mu:            sync.Mutex,
 	async_cond:          sync.Cond,
 	async_ring:          [ASYNC_QUEUE_CAP]Async_Event,
 	async_head:          int,
 	async_count:         int,
+	fetch_queue:         [dynamic]Fetch_Paused_Event,
+	fetch_head:          int,
 	dialog_ring:         [DIALOG_RING_CAP]Async_Event,
 	dialog_head:         int,
 	dialog_count:        int,
@@ -257,6 +260,20 @@ connect :: proc(
 		return nil, .Alloc_Failed
 	}
 
+	fetch_queue, fq_err := make([dynamic]Fetch_Paused_Event, 0, 32, allocator)
+	if fq_err != .None {
+		delete(child_frames)
+		delete(targets)
+		delete(sh)
+		delete(fh)
+		delete(removed)
+		delete(sessions)
+		delete(pending)
+		free(c, allocator)
+		bws.destroy(ws_client)
+		return nil, .Alloc_Failed
+	}
+
 	c.ws = ws_client
 	c.allocator = allocator
 	c.next_id = 1
@@ -267,6 +284,7 @@ connect :: proc(
 	c.child_frames = child_frames
 	c.fetch_handlers = fh
 	c.screencast_handlers = sh
+	c.fetch_queue = fetch_queue
 
 	c.async_thread = thread.create(async_dispatch_loop)
 	if c.async_thread == nil {
@@ -313,14 +331,30 @@ enqueue_async_event :: proc(c: ^Client, ev: Async_Event) {
 		return
 	}
 
+	if ev.kind == .Fetch_Paused {
+		// Fetch.requestPaused MUST NEVER be evicted (Chrome stalls the request forever until
+		// Fetch.continueRequest/fulfillRequest/failRequest is sent). Store in growable fetch_queue.
+		if c.fetch_head > 0 && c.fetch_head >= len(c.fetch_queue) {
+			clear(&c.fetch_queue)
+			c.fetch_head = 0
+		}
+		if _, aerr := append(&c.fetch_queue, ev.fetch); aerr != .None {
+			sync.mutex_unlock(&c.async_mu)
+			tmp := ev
+			async_event_destroy(&tmp)
+			return
+		}
+		sync.cond_signal(&c.async_cond)
+		sync.mutex_unlock(&c.async_mu)
+		return
+	}
+
 	if c.async_count == ASYNC_QUEUE_CAP {
-		// If incoming is a screencast frame, drop it cleanly when saturated (still ACK'd? Wait:
-		// better to evict an older queued Screencast_Frame so Chrome still gets ACKs on latest frame!).
+		// Evict an older queued Screencast_Frame when saturated so latest frame/other events stay fresh.
 		evicted := false
 		for i in 0 ..< c.async_count {
 			idx := (c.async_head + i) % ASYNC_QUEUE_CAP
 			if c.async_ring[idx].kind == .Screencast_Frame {
-				// Replace that older screencast slot in-place if incoming is also screencast.
 				if ev.kind == .Screencast_Frame {
 					async_event_destroy(&c.async_ring[idx])
 					c.async_ring[idx] = ev
@@ -328,7 +362,6 @@ enqueue_async_event :: proc(c: ^Client, ev: Async_Event) {
 					sync.mutex_unlock(&c.async_mu)
 					return
 				}
-				// Incoming is Fetch_Paused: evict oldest slot if it's screencast.
 				if i == 0 {
 					async_event_destroy(&c.async_ring[idx])
 					c.async_head = (c.async_head + 1) % ASYNC_QUEUE_CAP
@@ -339,7 +372,7 @@ enqueue_async_event :: proc(c: ^Client, ev: Async_Event) {
 			}
 		}
 		if !evicted {
-			// Drop oldest event to stay strictly bounded.
+			// Drop oldest non-fetch event to stay strictly bounded.
 			async_event_destroy(&c.async_ring[c.async_head])
 			c.async_head = (c.async_head + 1) % ASYNC_QUEUE_CAP
 			c.async_count -= 1
@@ -358,10 +391,10 @@ async_dispatch_loop :: proc(t: ^thread.Thread) {
 	c := (^Client)(t.data)
 	for {
 		sync.mutex_lock(&c.async_mu)
-		for c.dialog_count == 0 && c.async_count == 0 && !c.async_stop {
+		for c.dialog_count == 0 && c.fetch_head >= len(c.fetch_queue) && c.async_count == 0 && !c.async_stop {
 			sync.cond_wait(&c.async_cond, &c.async_mu)
 		}
-		if c.dialog_count == 0 && c.async_count == 0 && c.async_stop {
+		if c.dialog_count == 0 && c.fetch_head >= len(c.fetch_queue) && c.async_count == 0 && c.async_stop {
 			sync.mutex_unlock(&c.async_mu)
 			break
 		}
@@ -373,6 +406,23 @@ async_dispatch_loop :: proc(t: ^thread.Thread) {
 			c.dialog_ring[c.dialog_head] = {}
 			c.dialog_head = (c.dialog_head + 1) % DIALOG_RING_CAP
 			c.dialog_count -= 1
+		} else if c.fetch_head < len(c.fetch_queue) {
+			// Next priority: Fetch.requestPaused (never dropped, never starved by screencast bursts).
+			ev = Async_Event{
+				kind  = .Fetch_Paused,
+				fetch = c.fetch_queue[c.fetch_head],
+			}
+			c.fetch_queue[c.fetch_head] = {}
+			c.fetch_head += 1
+			if c.fetch_head == len(c.fetch_queue) {
+				clear(&c.fetch_queue)
+				c.fetch_head = 0
+			} else if c.fetch_head >= 64 && c.fetch_head * 2 >= len(c.fetch_queue) {
+				rem := len(c.fetch_queue) - c.fetch_head
+				copy(c.fetch_queue[:rem], c.fetch_queue[c.fetch_head:])
+				resize(&c.fetch_queue, rem)
+				c.fetch_head = 0
+			}
 		} else {
 			ev = c.async_ring[c.async_head]
 			c.async_ring[c.async_head] = {}
@@ -773,6 +823,12 @@ destroy :: proc(c: ^Client) {
 		async_event_destroy(&c.dialog_ring[idx])
 	}
 	c.dialog_count = 0
+	for i := c.fetch_head; i < len(c.fetch_queue); i += 1 {
+		tmp := Async_Event{kind = .Fetch_Paused, fetch = c.fetch_queue[i]}
+		async_event_destroy(&tmp)
+	}
+	delete(c.fetch_queue)
+	c.fetch_head = 0
 	for i in 0 ..< c.async_count {
 		idx := (c.async_head + i) % ASYNC_QUEUE_CAP
 		async_event_destroy(&c.async_ring[idx])

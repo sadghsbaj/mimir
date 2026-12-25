@@ -9,7 +9,7 @@ import "core:strings"
 import driver "mimir_browser:driver"
 import bproc "mimir_browser:proc"
 
-// Stable AI-agent-first diagnostic codes for UI chaos testing (X9480..=X9488).
+// Stable AI-agent-first diagnostic codes for UI chaos testing (X9480..=X9489).
 DIAG_X_CHAOS_EXCEPTION       :: "X9480"
 DIAG_X_CHAOS_SERVER_5XX      :: "X9481"
 DIAG_X_CHAOS_XSS             :: "X9482"
@@ -19,9 +19,11 @@ DIAG_X_CHAOS_SCROLL_LOCK     :: "X9485"
 DIAG_X_CHAOS_OVERFLOW        :: "X9486"
 DIAG_X_CHAOS_EXPECT_RACE     :: "X9487"
 DIAG_X_CHAOS_REPRO_NOT_FOUND :: "X9488"
+DIAG_X_CHAOS_STUCK_BUSY      :: "X9489"
 
 DEFAULT_NETWORK_HOLD_MS        :: 600
 DEFAULT_DUPLICATE_POST_WINDOW  :: 1000
+DEFAULT_STUCK_BUSY_MS          :: 1500
 DEFAULT_MAX_SHRINK_ATTEMPTS    :: 16
 DEFAULT_SHRINK_TIMEOUT_MS      :: 30_000
 DEFAULT_EXPLORER_MAX_STEPS     :: 40
@@ -553,6 +555,7 @@ Chaos_Options :: struct {
 	duplicate_post_window_ms:   int,
 	network_hold_ms:            int,
 	network_503_rate:           f64,
+	stuck_busy_ms:              int,
 	max_shrink_attempts:        int,
 	shrink_timeout_ms:          int,
 	no_shrink:                  bool,
@@ -639,6 +642,9 @@ effective_options :: proc(opts: Chaos_Options) -> Chaos_Options {
 	}
 	if eff.network_503_rate <= 0 {
 		eff.network_503_rate = DEFAULT_NETWORK_503_RATE
+	}
+	if eff.stuck_busy_ms <= 0 {
+		eff.stuck_busy_ms = DEFAULT_STUCK_BUSY_MS
 	}
 	if eff.max_shrink_attempts <= 0 {
 		eff.max_shrink_attempts = DEFAULT_MAX_SHRINK_ATTEMPTS

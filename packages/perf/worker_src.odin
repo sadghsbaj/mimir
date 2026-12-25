@@ -39,6 +39,36 @@ const sourceMapCache = new Map();
 let hooksRegistered = false;
 let stubAssetsEnabled = true;
 
+// Megamorphic dispatch helpers primed at startup so V8 TurboFan cannot inline small
+// synchronous benchmark targets into this harness during Phase B CPU/heap profiling
+// (while Phase A timing still calls invokeOnce() directly with zero dispatch overhead).
+const _profDummies = [
+	() => 1,
+	() => 2,
+	() => 3,
+	() => 4,
+	() => 5,
+	() => 6,
+];
+const _profBox = { fn: _profDummies[0] };
+function _profCall0(fn) {
+	return fn();
+}
+function _profCall1(fn, arg) {
+	return fn(arg);
+}
+function _profCallSpread(fn, args) {
+	return fn(...args);
+}
+for (let _p = 0; _p < 64; _p++) {
+	for (let _d = 0; _d < _profDummies.length; _d++) {
+		_profBox.fn = _profDummies[_d];
+		globalThis.__mimirBlackhole = _profCall0(_profBox.fn);
+		globalThis.__mimirBlackhole = _profCall1(_profBox.fn, _p);
+		globalThis.__mimirBlackhole = _profCallSpread(_profBox.fn, []);
+	}
+}
+
 function readExact(fd, len) {
 	const buf = Buffer.allocUnsafe(len);
 	let off = 0;
@@ -490,6 +520,18 @@ async function handleRunTarget(req) {
 		if (!noProfile) {
 			const session = new inspector.Session();
 			session.connect();
+			_profBox.fn = runFn;
+			const invokeForProfile = () => {
+				const fn = _profBox.fn;
+				if (hasSetup) {
+					return _profCall1(fn, ctx);
+				}
+				if (hasArgs) {
+					const callArgs = cloneArgs ? structuredClone(baseArgs) : baseArgs;
+					return _profCallSpread(fn, callArgs);
+				}
+				return _profCall0(fn);
+			};
 			try {
 				// B1: V8 CPU Profiler (100us sampling interval)
 				await sessionPost(session, "Profiler.enable");
@@ -500,10 +542,10 @@ async function handleRunTarget(req) {
 				let cpuCalls = 0;
 				while (cpuCalls < 10 || (process.hrtime.bigint() - cpuStart) < cpuBudgetNs) {
 					if (isAsync) {
-						globalThis.__mimirBlackhole = await invokeOnce();
+						globalThis.__mimirBlackhole = await invokeForProfile();
 					} else {
 						for (let i = 0; i < batchOps; i++) {
-							globalThis.__mimirBlackhole = invokeOnce();
+							globalThis.__mimirBlackhole = invokeForProfile();
 						}
 					}
 					cpuCalls += isAsync ? 1 : batchOps;
@@ -524,11 +566,11 @@ async function handleRunTarget(req) {
 				const allocStart = process.hrtime.bigint();
 				while (allocOps < 10 || (process.hrtime.bigint() - allocStart) < allocBudgetNs) {
 					if (isAsync) {
-						globalThis.__mimirBlackhole = await invokeOnce();
+						globalThis.__mimirBlackhole = await invokeForProfile();
 						allocOps += 1;
 					} else {
 						for (let i = 0; i < batchOps; i++) {
-							globalThis.__mimirBlackhole = invokeOnce();
+							globalThis.__mimirBlackhole = invokeForProfile();
 						}
 						allocOps += batchOps;
 					}
@@ -539,6 +581,7 @@ async function handleRunTarget(req) {
 				heapProfile = heapStop && heapStop.profile ? heapStop.profile : null;
 				await sessionPost(session, "HeapProfiler.disable");
 			} finally {
+				_profBox.fn = _profDummies[0];
 				session.disconnect();
 			}
 			memUsage = process.memoryUsage();
