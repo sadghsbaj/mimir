@@ -356,6 +356,61 @@ interface HTMLTrackElement extends HTMLElement {
 	label: string;
 	default: boolean;
 }
+interface HTMLAreaElement extends HTMLElement {
+	alt: string;
+	coords: string;
+	href: string;
+	shape: string;
+	target: string;
+	rel: string;
+}
+interface HTMLBaseElement extends HTMLElement {
+	href: string;
+	target: string;
+}
+interface HTMLBodyElement extends HTMLElement {}
+interface HTMLDataElement extends HTMLElement {
+	value: string;
+}
+interface HTMLEmbedElement extends HTMLElement {
+	src: string;
+	type: string;
+	width: string;
+	height: string;
+}
+interface HTMLHeadElement extends HTMLElement {}
+interface HTMLHtmlElement extends HTMLElement {}
+interface HTMLLinkElement extends HTMLElement {
+	href: string;
+	rel: string;
+	as: string;
+	media: string;
+	type: string;
+	disabled: boolean;
+}
+interface HTMLMapElement extends HTMLElement {
+	name: string;
+}
+interface HTMLMetaElement extends HTMLElement {
+	name: string;
+	content: string;
+	httpEquiv: string;
+	media: string;
+}
+interface HTMLObjectElement extends HTMLElement {
+	data: string;
+	type: string;
+	name: string;
+	width: string;
+	height: string;
+}
+interface HTMLParamElement extends HTMLElement {
+	name: string;
+	value: string;
+}
+interface HTMLSlotElement extends HTMLElement {
+	name: string;
+}
 interface MathMLElement extends Element {}
 
 // =============================================================================
@@ -911,6 +966,86 @@ declare interface __MimirSvelteTrackAttrs extends __MimirSvelteHTMLAttrs<HTMLTra
 	srclang?: string | null | undefined;
 }
 
+declare interface __MimirSvelteAreaAttrs extends __MimirSvelteHTMLAttrs<HTMLAreaElement> {
+	alt?: string | null | undefined;
+	coords?: string | null | undefined;
+	download?: any;
+	href?: string | null | undefined;
+	hreflang?: string | null | undefined;
+	media?: string | null | undefined;
+	ping?: string | null | undefined;
+	referrerpolicy?: string | null | undefined;
+	rel?: string | null | undefined;
+	shape?: string | null | undefined;
+	target?: string | null | undefined;
+}
+
+declare interface __MimirSvelteBaseAttrs extends __MimirSvelteHTMLAttrs<HTMLBaseElement> {
+	href?: string | null | undefined;
+	target?: string | null | undefined;
+}
+
+declare interface __MimirSvelteDataAttrs extends __MimirSvelteHTMLAttrs<HTMLDataElement> {
+	value?: string | string[] | number | null | undefined;
+}
+
+declare interface __MimirSvelteEmbedAttrs extends __MimirSvelteHTMLAttrs<HTMLEmbedElement> {
+	height?: number | string | null | undefined;
+	src?: string | null | undefined;
+	type?: string | null | undefined;
+	width?: number | string | null | undefined;
+}
+
+declare interface __MimirSvelteLinkAttrs extends __MimirSvelteHTMLAttrs<HTMLLinkElement> {
+	as?: string | null | undefined;
+	blocking?: string | null | undefined;
+	crossorigin?: "anonymous" | "use-credentials" | "" | null | undefined;
+	disabled?: boolean | null | undefined;
+	fetchpriority?: "high" | "low" | "auto" | null | undefined;
+	href?: string | null | undefined;
+	hreflang?: string | null | undefined;
+	imagesizes?: string | null | undefined;
+	imagesrcset?: string | null | undefined;
+	integrity?: string | null | undefined;
+	media?: string | null | undefined;
+	referrerpolicy?: string | null | undefined;
+	rel?: string | null | undefined;
+	sizes?: string | null | undefined;
+	type?: string | null | undefined;
+}
+
+declare interface __MimirSvelteMapAttrs extends __MimirSvelteHTMLAttrs<HTMLMapElement> {
+	name?: string | null | undefined;
+}
+
+declare interface __MimirSvelteMetaAttrs extends __MimirSvelteHTMLAttrs<HTMLMetaElement> {
+	charset?: string | null | undefined;
+	content?: string | null | undefined;
+	"http-equiv"?: string | null | undefined;
+	media?: string | null | undefined;
+	name?: string | null | undefined;
+	property?: string | null | undefined;
+}
+
+declare interface __MimirSvelteObjectAttrs extends __MimirSvelteHTMLAttrs<HTMLObjectElement> {
+	data?: string | null | undefined;
+	form?: string | null | undefined;
+	height?: number | string | null | undefined;
+	name?: string | null | undefined;
+	type?: string | null | undefined;
+	usemap?: string | null | undefined;
+	width?: number | string | null | undefined;
+}
+
+declare interface __MimirSvelteParamAttrs extends __MimirSvelteHTMLAttrs<HTMLParamElement> {
+	name?: string | null | undefined;
+	value?: string | string[] | number | null | undefined;
+}
+
+declare interface __MimirSvelteSlotAttrs extends __MimirSvelteHTMLAttrs<HTMLSlotElement> {
+	name?: string | null | undefined;
+}
+
 declare interface __MimirSvelteMathMLAttrs<T extends EventTarget = MathMLElement> extends __MimirSvelteHTMLAttrs<T> {
 	display?: "block" | "inline" | null | undefined;
 	displaystyle?: boolean | "true" | "false" | null | undefined;
@@ -1280,11 +1415,17 @@ declare interface __MimirSvelteBoundaryAttrs {
 declare interface __MimirSvelteElements {
 	a: __MimirSvelteAnchorAttrs;
 	abbr: __MimirSvelteHTMLAttrs<HTMLElement>;
+	address: __MimirSvelteHTMLAttrs<HTMLElement>;
+	area: __MimirSvelteAreaAttrs;
 	article: __MimirSvelteHTMLAttrs<HTMLElement>;
 	aside: __MimirSvelteHTMLAttrs<HTMLElement>;
 	audio: __MimirSvelteAudioAttrs;
 	b: __MimirSvelteHTMLAttrs<HTMLElement>;
+	base: __MimirSvelteBaseAttrs;
+	bdi: __MimirSvelteHTMLAttrs<HTMLElement>;
+	bdo: __MimirSvelteHTMLAttrs<HTMLElement>;
 	blockquote: __MimirSvelteHTMLAttrs<HTMLElement> & { cite?: string | null | undefined };
+	body: __MimirSvelteHTMLAttrs<HTMLBodyElement>;
 	br: __MimirSvelteHTMLAttrs<HTMLElement>;
 	button: __MimirSvelteButtonAttrs;
 	canvas: __MimirSvelteCanvasAttrs;
@@ -1293,15 +1434,18 @@ declare interface __MimirSvelteElements {
 	code: __MimirSvelteHTMLAttrs<HTMLElement>;
 	col: __MimirSvelteColAttrs;
 	colgroup: __MimirSvelteColAttrs;
+	data: __MimirSvelteDataAttrs;
 	datalist: __MimirSvelteHTMLAttrs<HTMLElement>;
 	dd: __MimirSvelteHTMLAttrs<HTMLElement>;
 	del: __MimirSvelteHTMLAttrs<HTMLElement> & { cite?: string | null | undefined; datetime?: string | null | undefined };
 	details: __MimirSvelteDetailsAttrs;
+	dfn: __MimirSvelteHTMLAttrs<HTMLElement>;
 	dialog: __MimirSvelteDialogAttrs;
 	div: __MimirSvelteHTMLAttrs<HTMLDivElement>;
 	dl: __MimirSvelteHTMLAttrs<HTMLElement>;
 	dt: __MimirSvelteHTMLAttrs<HTMLElement>;
 	em: __MimirSvelteHTMLAttrs<HTMLElement>;
+	embed: __MimirSvelteEmbedAttrs;
 	fieldset: __MimirSvelteFieldsetAttrs;
 	figcaption: __MimirSvelteHTMLAttrs<HTMLElement>;
 	figure: __MimirSvelteHTMLAttrs<HTMLElement>;
@@ -1313,8 +1457,11 @@ declare interface __MimirSvelteElements {
 	h4: __MimirSvelteHTMLAttrs<HTMLHeadingElement>;
 	h5: __MimirSvelteHTMLAttrs<HTMLHeadingElement>;
 	h6: __MimirSvelteHTMLAttrs<HTMLHeadingElement>;
+	head: __MimirSvelteHTMLAttrs<HTMLHeadElement>;
 	header: __MimirSvelteHTMLAttrs<HTMLElement>;
+	hgroup: __MimirSvelteHTMLAttrs<HTMLElement>;
 	hr: __MimirSvelteHTMLAttrs<HTMLElement>;
+	html: __MimirSvelteHTMLAttrs<HTMLHtmlElement>;
 	i: __MimirSvelteHTMLAttrs<HTMLElement>;
 	iframe: __MimirSvelteHTMLAttrs<HTMLIFrameElement> & {
 		allow?: string | null | undefined;
@@ -1335,24 +1482,36 @@ declare interface __MimirSvelteElements {
 	label: __MimirSvelteLabelAttrs;
 	legend: __MimirSvelteHTMLAttrs<HTMLElement>;
 	li: __MimirSvelteLiAttrs;
+	link: __MimirSvelteLinkAttrs;
 	main: __MimirSvelteHTMLAttrs<HTMLElement>;
+	map: __MimirSvelteMapAttrs;
 	mark: __MimirSvelteHTMLAttrs<HTMLElement>;
 	menu: __MimirSvelteHTMLAttrs<HTMLElement>;
+	meta: __MimirSvelteMetaAttrs;
 	meter: __MimirSvelteMeterAttrs;
 	nav: __MimirSvelteHTMLAttrs<HTMLElement>;
+	noscript: __MimirSvelteHTMLAttrs<HTMLElement>;
+	object: __MimirSvelteObjectAttrs;
 	ol: __MimirSvelteOlAttrs;
 	optgroup: __MimirSvelteOptgroupAttrs;
 	option: __MimirSvelteOptionAttrs;
 	output: __MimirSvelteOutputAttrs;
 	p: __MimirSvelteHTMLAttrs<HTMLParagraphElement>;
+	param: __MimirSvelteParamAttrs;
 	picture: __MimirSvelteHTMLAttrs<HTMLElement>;
 	pre: __MimirSvelteHTMLAttrs<HTMLElement>;
 	progress: __MimirSvelteProgressAttrs;
 	q: __MimirSvelteHTMLAttrs<HTMLElement> & { cite?: string | null | undefined };
+	rp: __MimirSvelteHTMLAttrs<HTMLElement>;
+	rt: __MimirSvelteHTMLAttrs<HTMLElement>;
+	ruby: __MimirSvelteHTMLAttrs<HTMLElement>;
 	s: __MimirSvelteHTMLAttrs<HTMLElement>;
 	samp: __MimirSvelteHTMLAttrs<HTMLElement>;
+	search: __MimirSvelteHTMLAttrs<HTMLElement>;
 	section: __MimirSvelteHTMLAttrs<HTMLElement>;
 	select: __MimirSvelteSelectAttrs;
+	selectedcontent: __MimirSvelteHTMLAttrs<HTMLElement>;
+	slot: __MimirSvelteSlotAttrs;
 	small: __MimirSvelteHTMLAttrs<HTMLElement>;
 	source: __MimirSvelteSourceAttrs;
 	span: __MimirSvelteHTMLAttrs<HTMLSpanElement>;
@@ -1478,14 +1637,19 @@ declare interface __MimirSvelteElements {
 
 declare interface __MimirSvelteElementInstance {
 	a: HTMLAnchorElement;
+	area: HTMLAreaElement;
 	audio: HTMLAudioElement;
+	base: HTMLBaseElement;
+	body: HTMLBodyElement;
 	button: HTMLButtonElement;
 	canvas: HTMLCanvasElement;
 	col: HTMLTableColElement;
 	colgroup: HTMLTableColElement;
+	data: HTMLDataElement;
 	details: HTMLDetailsElement;
 	dialog: HTMLDialogElement;
 	div: HTMLDivElement;
+	embed: HTMLEmbedElement;
 	fieldset: HTMLFieldSetElement;
 	form: HTMLFormElement;
 	h1: HTMLHeadingElement;
@@ -1494,19 +1658,27 @@ declare interface __MimirSvelteElementInstance {
 	h4: HTMLHeadingElement;
 	h5: HTMLHeadingElement;
 	h6: HTMLHeadingElement;
+	head: HTMLHeadElement;
+	html: HTMLHtmlElement;
 	iframe: HTMLIFrameElement;
 	img: HTMLImageElement;
 	input: HTMLInputElement;
 	label: HTMLLabelElement;
 	li: HTMLLIElement;
+	link: HTMLLinkElement;
+	map: HTMLMapElement;
+	meta: HTMLMetaElement;
 	meter: HTMLMeterElement;
+	object: HTMLObjectElement;
 	ol: HTMLOListElement;
 	optgroup: HTMLOptGroupElement;
 	option: HTMLOptionElement;
 	output: HTMLOutputElement;
 	p: HTMLParagraphElement;
+	param: HTMLParamElement;
 	progress: HTMLProgressElement;
 	select: HTMLSelectElement;
+	slot: HTMLSlotElement;
 	source: HTMLSourceElement;
 	span: HTMLSpanElement;
 	table: HTMLTableElement;

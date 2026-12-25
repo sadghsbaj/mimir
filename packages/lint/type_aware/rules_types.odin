@@ -81,7 +81,7 @@ _eval_unnarrowed_member_type :: proc(
 	#partial switch e in inner {
 	case ^ast.Ident_Ref:
 		canon := _resolve_ident_canon_sym(ctx, e)
-		if _is_closure_mutated_sym(ctx, canon) {
+		if _is_closure_mutated_sym(ctx, canon) || _is_annotated_nullable_sym(ctx, canon) {
 			decl_t := unwrap_query_type(ctx.chk, checker.get_type_of_symbol(ctx.chk, canon))
 			if decl_t == ct.TYPE_NONE || decl_t == ct.TYPE_ERROR {
 				return ct.TYPE_UNKNOWN, false, true
@@ -281,7 +281,7 @@ _eval_cond_facts :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr, depth: int = 0) ->
 	#partial switch e in inner {
 	case ^ast.Ident_Ref:
 		canon := _resolve_ident_canon_sym(ctx, e)
-		if _is_closure_mutated_sym(ctx, canon) {
+		if _is_closure_mutated_sym(ctx, canon) || _is_annotated_nullable_sym(ctx, canon) {
 			decl_t := unwrap_query_type(ctx.chk, checker.get_type_of_symbol(ctx.chk, canon))
 			if decl_t == ct.TYPE_NONE || decl_t == ct.TYPE_ERROR {
 				return {.Opaque}
@@ -422,7 +422,7 @@ _eval_cond_facts :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr, depth: int = 0) ->
 		}
 
 	case ^ast.Chain_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
-		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 {
+		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 || len(ctx.annotated_nullable_syms) > 0 {
 			mt, opt_u, changed := _eval_unnarrowed_member_type(ctx, inner, depth + 1)
 			if changed {
 				facts := _facts_from_type(ta, ctx.chk, mt)
@@ -794,7 +794,7 @@ _resolve_nullish_cmp_operand_type :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -
 			}
 		}
 	case ^ast.Chain_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
-		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 {
+		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 || len(ctx.annotated_nullable_syms) > 0 {
 			mt, opt_u, changed := _eval_unnarrowed_member_type(ctx, inner)
 			if changed {
 				if is_opaque_or_unresolved(ta, mt) {
@@ -895,7 +895,7 @@ _extract_const_index_key :: proc(
 // - Object/interface with a known required named property (`obj["point"]` on `{ point: Point }`).
 // Arrays (`T[]`), `Record<K, V>` index signatures, out-of-bounds/optional/rest tuple slots,
 // and dynamic indices return false (meaning the access is unchecked when `!noUncheckedIndexedAccess`).
-@(private = "file", require_results)
+@(private = "package", require_results)
 _type_guarantees_index_present :: proc(
 	c: ^checker.Checker,
 	tid: ct.Type_Id,
@@ -1006,7 +1006,7 @@ _static_member_is_index_sig_read :: proc(
 	return _type_static_prop_via_index_sig(c, obj_t, sm.property.name, 0)
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _type_static_prop_via_index_sig :: proc(
 	c: ^checker.Checker,
 	tid: ct.Type_Id,
@@ -1661,9 +1661,17 @@ _check_unnecessary_non_null :: proc(ctx: ^_Lint_Ctx, e: ^ast.Ts_Non_Null_Expr) {
 		_expr_is_unchecked_index_read(ctx.chk, ctx.file_id, e.expression, ctx.unchecked_index_syms[:]) {
 		return
 	}
-	inner_t := query_expr_type(ctx.chk, ctx.file_id, e.expression)
+	// FP GUARD: Definite assignment assertion on uninitialized `let`/`var` (e.g. assigned inside a
+	// callback or conditional branch); removing `!` triggers TS2454.
+	if id, is_id := ast.expr_without_parens(e.expression).(^ast.Ident_Ref); is_id && id != nil {
+		canon := _resolve_ident_canon_sym(ctx, id)
+		if _is_definitely_unassigned_at(ctx, canon, e.span.start) {
+			return
+		}
+	}
+	// Resolve un-narrowed type when operand is closure-mutated or explicitly annotated nullable.
+	cur := _resolve_nullish_cmp_operand_type(ctx, e.expression)
 	ta := &ctx.chk.store
-	cur := unwrap_query_type(ctx.chk, inner_t)
 
 	// FP GUARDS: never flag `any`, `unknown`, `error`, `never`, or unresolved/generic types.
 	if is_opaque_or_unresolved(ta, cur) || cur == ct.TYPE_NEVER || cur == ct.TYPE_SILENT_NEVER {
@@ -1814,7 +1822,7 @@ _is_redundant_assertion_types :: proc(
 		return false
 	}
 
-	expr_t := query_expr_type(ctx.chk, ctx.file_id, expr)
+	expr_t := _resolve_assertion_expr_type(ctx, expr)
 	if is_any_or_unknown_or_error(ta, expr_t) {
 		return false
 	}
@@ -1830,6 +1838,14 @@ _is_redundant_assertion_types :: proc(
 
 	expr_reg := ct.get_regular_type(ta, expr_t)
 	target_reg := ct.get_regular_type(ta, target_t)
+
+	// FP GUARD: NEVER flag expressions that receive contextual typing from `as T` / `<T>expr`
+	// (e.g. `[] as string[]`, `["a", 1] as [string, number]`, `((x) => x) as (s: string) => string`,
+	// `{ kind: "a" } as { kind: "a" | "b" }`), because the checker caches the contextually typed
+	// result on the inner expression, and removing `as T` changes its inferred type or breaks TS.
+	if _expr_is_contextually_typed_by_assertion(ta, expr, target_reg, 0) {
+		return false
+	}
 
 	// FP GUARD: Never treat types containing `any` or `error` (e.g., `any[] as Unresolved[]` -> `any[]` vs `error[]`)
 	// as redundant assertions.
@@ -2025,6 +2041,167 @@ _types_have_identical_surface :: proc(
 	}
 
 	return true
+}
+
+@(private = "file", require_results)
+_resolve_assertion_expr_type :: proc(ctx: ^_Lint_Ctx, raw_expr: ast.Expr) -> ct.Type_Id {
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return ct.TYPE_NONE
+	}
+	ta := &ctx.chk.store
+	#partial switch e in inner {
+	case ^ast.Ident_Ref:
+		canon := _resolve_ident_canon_sym(ctx, e)
+		if _is_closure_mutated_sym(ctx, canon) || _is_annotated_nullable_sym(ctx, canon) {
+			decl_t := unwrap_query_type(ctx.chk, checker.get_type_of_symbol(ctx.chk, canon))
+			if decl_t == ct.TYPE_NONE || decl_t == ct.TYPE_ERROR {
+				return ct.TYPE_UNKNOWN
+			}
+			return decl_t
+		}
+	case ^ast.Chain_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr, ^ast.Private_Field_Expr:
+		if len(ctx.closure_mutated_syms) > 0 || len(ctx.closure_mutated_prop_roots) > 0 || len(ctx.annotated_nullable_syms) > 0 {
+			mt, opt_u, changed := _eval_unnarrowed_member_type(ctx, inner)
+			if changed {
+				if is_opaque_or_unresolved(ta, mt) {
+					return ct.TYPE_UNKNOWN
+				}
+				if opt_u {
+					u, _ := ct.make_union2(ta, mt, ct.TYPE_UNDEFINED)
+					return u
+				}
+				return mt
+			}
+		}
+	}
+	return query_expr_type(ctx.chk, ctx.file_id, raw_expr)
+}
+
+@(private = "file", require_results)
+_fn_params_or_return_need_contextual_type :: proc "contextless" (
+	params: ^ast.Formal_Parameters,
+	return_type: ast.Ts_Type,
+) -> bool {
+	if return_type == nil {
+		return true
+	}
+	if params != nil {
+		for &p in params.items {
+			if p.type_annotation == nil {
+				return true
+			}
+		}
+		if params.rest != nil && params.rest.type_annotation == nil {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_is_or_contains_tuple :: proc "contextless" (ta: ^ct.Type_Store, tid: ct.Type_Id, depth: int = 0) -> bool {
+	if ta == nil || depth >= 6 {
+		return false
+	}
+	h := ct.store_header(ta, tid)
+	if h == nil {
+		return false
+	}
+	if h.kind == .Tuple {
+		return true
+	}
+	if h.kind == .Union {
+		u := ct.store_union(ta, tid)
+		if u != nil {
+			for m in u.types {
+				if _type_is_or_contains_tuple(ta, m, depth + 1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_is_contextually_typed_by_assertion :: proc "contextless" (
+	ta: ^ct.Type_Store,
+	raw_expr: ast.Expr,
+	target_reg: ct.Type_Id,
+	depth: int,
+) -> bool {
+	if raw_expr == nil || depth >= 8 {
+		return false
+	}
+	inner := ast.expr_without_parens(raw_expr)
+	if inner == nil {
+		return false
+	}
+	#partial switch e in inner {
+	case ^ast.Array_Expr:
+		if e == nil {
+			return false
+		}
+		// Empty array `[] as T[]` would infer `never[]` / implicit `any[]` without the assertion.
+		if len(e.elements) == 0 {
+			return true
+		}
+		// Tuple assertions `["a", 1] as [string, number]` change inferred `(string | number)[]` to tuple.
+		if _type_is_or_contains_tuple(ta, target_reg) {
+			return true
+		}
+		// Array literals with nested literals/objects/arrays/functions/spreads receive contextual element typing.
+		for elem in e.elements {
+			if el, is_expr := ast.array_elem_as_expr(elem); is_expr {
+				if _is_literal_expr(el) || _expr_is_contextually_typed_by_assertion(ta, el, target_reg, depth + 1) {
+					return true
+				}
+			} else {
+				// Elision or Spread_Element
+				return true
+			}
+		}
+		return false
+
+	case ^ast.Object_Expr:
+		// Object literals receive contextual typing for properties, literal discriminants, and method params.
+		return e != nil
+
+	case ^ast.Arrow_Function_Expr:
+		if e == nil {
+			return false
+		}
+		return _fn_params_or_return_need_contextual_type(e.params, e.return_type)
+
+	case ^ast.Function_Node:
+		if e == nil {
+			return false
+		}
+		return _fn_params_or_return_need_contextual_type(e.params, e.return_type)
+
+	case ^ast.Template_Literal:
+		return e != nil
+
+	case ^ast.Conditional_Expr:
+		if e == nil {
+			return false
+		}
+		return _is_literal_expr(e.consequent) ||
+			_is_literal_expr(e.alternate) ||
+			_expr_is_contextually_typed_by_assertion(ta, e.consequent, target_reg, depth + 1) ||
+			_expr_is_contextually_typed_by_assertion(ta, e.alternate, target_reg, depth + 1)
+
+	case ^ast.Logical_Expr:
+		if e == nil {
+			return false
+		}
+		return _is_literal_expr(e.left) ||
+			_is_literal_expr(e.right) ||
+			_expr_is_contextually_typed_by_assertion(ta, e.left, target_reg, depth + 1) ||
+			_expr_is_contextually_typed_by_assertion(ta, e.right, target_reg, depth + 1)
+	}
+	return false
 }
 
 @(private = "file", require_results)

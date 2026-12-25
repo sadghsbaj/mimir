@@ -321,6 +321,8 @@ declare namespace astroHTML {
 		}
 
 		export interface ButtonHTMLAttributes extends HTMLAttributes {
+			command?: string | null | undefined;
+			commandfor?: string | null | undefined;
 			disabled?: boolean | null | undefined;
 			form?: string | null | undefined;
 			formaction?: string | URL | null | undefined;
@@ -693,6 +695,23 @@ declare namespace astroHTML {
 			[key: string]: any;
 		}
 
+		export interface MathMLAttributes extends HTMLAttributes {
+			display?: "block" | "inline" | null | undefined;
+			displaystyle?: boolean | "true" | "false" | null | undefined;
+			mathbackground?: string | null | undefined;
+			mathcolor?: string | null | undefined;
+			mathsize?: string | null | undefined;
+			mathvariant?: string | null | undefined;
+			scriptlevel?: number | string | null | undefined;
+			linethickness?: number | string | null | undefined;
+			width?: number | string | null | undefined;
+			height?: number | string | null | undefined;
+			depth?: number | string | null | undefined;
+			encoding?: string | null | undefined;
+			href?: string | URL | null | undefined;
+			[key: string]: any;
+		}
+
 		export interface DefinedIntrinsicElements {
 			a: AnchorHTMLAttributes;
 			abbr: HTMLAttributes;
@@ -810,11 +829,39 @@ declare namespace astroHTML {
 			// SVG elements
 			svg: SVGAttributes;
 			animate: SVGAttributes;
+			animateMotion: SVGAttributes;
+			animateTransform: SVGAttributes;
 			circle: SVGAttributes;
 			clipPath: SVGAttributes;
 			defs: SVGAttributes;
 			desc: SVGAttributes;
+			discard: SVGAttributes;
 			ellipse: SVGAttributes;
+			feBlend: SVGAttributes;
+			feColorMatrix: SVGAttributes;
+			feComponentTransfer: SVGAttributes;
+			feComposite: SVGAttributes;
+			feConvolveMatrix: SVGAttributes;
+			feDiffuseLighting: SVGAttributes;
+			feDisplacementMap: SVGAttributes;
+			feDistantLight: SVGAttributes;
+			feDropShadow: SVGAttributes;
+			feFlood: SVGAttributes;
+			feFuncA: SVGAttributes;
+			feFuncB: SVGAttributes;
+			feFuncG: SVGAttributes;
+			feFuncR: SVGAttributes;
+			feGaussianBlur: SVGAttributes;
+			feImage: SVGAttributes;
+			feMerge: SVGAttributes;
+			feMergeNode: SVGAttributes;
+			feMorphology: SVGAttributes;
+			feOffset: SVGAttributes;
+			fePointLight: SVGAttributes;
+			feSpecularLighting: SVGAttributes;
+			feSpotLight: SVGAttributes;
+			feTile: SVGAttributes;
+			feTurbulence: SVGAttributes;
 			filter: SVGAttributes;
 			foreignObject: SVGAttributes;
 			g: SVGAttributes;
@@ -823,17 +870,54 @@ declare namespace astroHTML {
 			linearGradient: SVGAttributes;
 			marker: SVGAttributes;
 			mask: SVGAttributes;
+			metadata: SVGAttributes;
+			mpath: SVGAttributes;
 			path: SVGAttributes;
 			pattern: SVGAttributes;
 			polygon: SVGAttributes;
 			polyline: SVGAttributes;
 			radialGradient: SVGAttributes;
 			rect: SVGAttributes;
+			set: SVGAttributes;
 			stop: SVGAttributes;
+			switch: SVGAttributes;
 			symbol: SVGAttributes;
 			text: SVGAttributes;
+			textPath: SVGAttributes;
 			tspan: SVGAttributes;
 			use: SVGAttributes;
+			view: SVGAttributes;
+			// MathML elements
+			math: MathMLAttributes;
+			mrow: MathMLAttributes;
+			mi: MathMLAttributes;
+			mn: MathMLAttributes;
+			mo: MathMLAttributes;
+			mfrac: MathMLAttributes;
+			msup: MathMLAttributes;
+			msub: MathMLAttributes;
+			msubsup: MathMLAttributes;
+			msqrt: MathMLAttributes;
+			mroot: MathMLAttributes;
+			mtext: MathMLAttributes;
+			mtable: MathMLAttributes;
+			mtr: MathMLAttributes;
+			mtd: MathMLAttributes;
+			mspace: MathMLAttributes;
+			mstyle: MathMLAttributes;
+			mover: MathMLAttributes;
+			munder: MathMLAttributes;
+			munderover: MathMLAttributes;
+			semantics: MathMLAttributes;
+			annotation: MathMLAttributes;
+			"annotation-xml": MathMLAttributes;
+			mpadded: MathMLAttributes;
+			mphantom: MathMLAttributes;
+			ms: MathMLAttributes;
+			merror: MathMLAttributes;
+			mmultiscripts: MathMLAttributes;
+			mprescripts: MathMLAttributes;
+			none: MathMLAttributes;
 		}
 	}
 }

@@ -2596,3 +2596,148 @@ export function fromDeclaredProp(m: Mixed): boolean {
 		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 3)
 	}
 }
+
+// =============================================================================
+// Phase B Hardening: Destructuring Unchecked Index, Definite Assignment `!`,
+// Closure-Mutated `X15008`, Contextual `as` Assertions, & Annotated Nullable `X15004`
+// =============================================================================
+
+@(test)
+test_hardening_x15004_and_x15008_real_world_fp_guards :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Positive / clean cases: ALL patterns must produce 0 X15004 and 0 X15008 warnings
+	//    under default strictNullChecks (noUncheckedIndexedAccess = false).
+	{
+		rules := _only_rule(.Ts_No_Unnecessary_Condition)
+		rules.severities[.Ts_No_Unnecessary_Type_Assertion] = lint_core.ALL_RULES[.Ts_No_Unnecessary_Type_Assertion].default_severity
+
+		clean_src := `
+interface Item { name: string }
+declare function run(cb: (p: number[]) => void): void;
+declare function onReset(cb: () => void): void;
+declare function getItem(): Item;
+
+export function arrayDestructUnchecked(xs: Item[]): string {
+	const [first] = xs;
+	if (first) return first.name;
+	if (first !== undefined) return first.name;
+	return first?.name ?? "none";
+}
+
+export function arrayDestructNonNull(xs: Item[]): string {
+	const [first] = xs;
+	return first!.name;
+}
+
+export function recordDestructUnchecked(rec: Record<string, Item>): string {
+	const { foo } = rec;
+	if (foo) return foo.name;
+	if (foo !== undefined) return foo.name;
+	return foo?.name ?? "none";
+}
+
+export function uninitLetClosureAssign(): number[] {
+	let patches: number[];
+	run((p) => { patches = p; });
+	return patches!;
+}
+
+export function uninitLetConditionalAssign(cond: boolean): string {
+	let val: string;
+	if (cond) {
+		val = "ok";
+	}
+	return val!;
+}
+
+export function closureMutatedNonNullAndAs(init: Item): [string, number] {
+	let el: Item | null = init;
+	onReset(() => { el = null; });
+	let x: number | string = 1;
+	onReset(() => { x = "a"; });
+	return [el!.name, x as number];
+}
+
+export function contextualAsAssertions() {
+	const a = [] as string[];
+	a.push("x");
+	const tup = ["a", 1] as [string, number];
+	const fn = ((s) => s.toUpperCase()) as (s: string) => string;
+	const obj = { kind: "a" } as { kind: "a" | "b" };
+	return [a, tup, fn, obj];
+}
+
+export function annotatedNullableConditions(mode: number): number {
+	const req: Item | undefined = getItem();
+	if (mode === 1 && req) return req.name.length;
+	const a = req?.name.length ?? 0;
+	const b = (req ?? { name: "" }).name.length;
+	return a + b;
+}
+`
+		bag := _lint_ts(clean_src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 0)
+	}
+
+	// 2. X15008-only config (with X15004 disabled): pre-scan MUST still run so unchecked index reads
+	//    and definite-assignment `!` produce 0 FPs!
+	{
+		rules_only_assert := _only_rule(.Ts_No_Unnecessary_Type_Assertion)
+		src := `
+interface Item { name: string }
+declare function run(cb: (p: string) => void): void;
+
+export function f(xs: Item[]): [string, string, string] {
+	const first = xs[0];
+	const [second] = xs;
+	let out: string;
+	run((v) => { out = v; });
+	return [first!.name, second!.name, out!];
+}
+`
+		bag := _lint_ts(src, &rules_only_assert, alloc)
+		defer diag.bag_destroy(&bag)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 0)
+	}
+
+	// 3. Negative cases (true positives): genuinely redundant assertions & conditions MUST STILL fire!
+	{
+		rules := _only_rule(.Ts_No_Unnecessary_Condition)
+		rules.severities[.Ts_No_Unnecessary_Type_Assertion] = lint_core.ALL_RULES[.Ts_No_Unnecessary_Type_Assertion].default_severity
+
+		bad_src := `
+interface Item { name: string }
+const fallback: Item = { name: "fb" };
+
+export function fixedTupleDestruct(pair: [Item, Item]): string {
+	const [first] = pair;
+	if (first) return first.name;
+	return "";
+}
+
+export function destructWithDefault(xs: Item[]): string {
+	const [first = fallback] = xs;
+	if (first) return first.name;
+	return "";
+}
+
+export function uninitLetStraightLineAssign(): string {
+	let val: string;
+	val = "ok";
+	return val!;
+}
+
+export function redundantFullyAnnotatedArrow(): (s: string) => string {
+	return ((s: string): string => s.toUpperCase()) as (s: string) => string;
+}
+`
+		bag := _lint_ts(bad_src, &rules, alloc)
+		defer diag.bag_destroy(&bag)
+		// 2 X15004 (fixedTupleDestruct, destructWithDefault) + 2 X15008 (uninitLetStraightLineAssign, redundantFullyAnnotatedArrow)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 2)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_TYPE_ASSERTION), 2)
+	}
+}

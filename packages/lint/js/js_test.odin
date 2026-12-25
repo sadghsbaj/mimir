@@ -2827,3 +2827,30 @@ console.log(x);
 		testing.expect_value(t, bag_bad.items[1].found, "NotARealBrowserApi")
 	}
 }
+
+@(test)
+test_no_undef_modern_web_trusted_types_and_pip_globals :: proc(t: ^testing.T) {
+	cfg := _only_rule_cfg(.No_Undef)
+
+	web_src := `
+const cw = new CloseWatcher();
+const isHtml = (x: unknown) => x instanceof TrustedHTML || x instanceof TrustedScript || x instanceof TrustedScriptURL;
+const policy = trustedTypes.createPolicy("safe", { createHTML: (s: string) => s });
+const isPolicy = policy instanceof TrustedTypePolicy;
+const isFactory = trustedTypes instanceof TrustedTypePolicyFactory;
+const pip = documentPictureInPicture;
+const isPip = pip instanceof DocumentPictureInPicture;
+const isolated = originAgentCluster;
+const legacyAudio = webkitAudioContext;
+export { cw, isHtml, isPolicy, isFactory, isPip, isolated, legacyAudio, DocumentPictureInPictureEvent };
+`
+	bag := _run_lint(t, web_src, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_NO_UNDEF), 0)
+
+	// Negative: genuinely unknown identifier must still fail with X10001.
+	bad_src := "const nope = new UnknownFutureApi();\nconsole.log(nope);\n"
+	bag_bad := _run_lint(t, bad_src, source.descriptor_ts(.Module), {rules = &cfg})
+	defer diag.bag_destroy(&bag_bad)
+	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_NO_UNDEF), 1)
+}

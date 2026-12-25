@@ -2831,3 +2831,56 @@ const siteOrigin = "https://example.com";
 		testing.expect(t, saw_prop_err, "checkJs: true must report property_not_exist on window.__ASTRO_ORIGIN__")
 	}
 }
+
+@(test)
+test_astro_svg_filters_mathml_and_invoker_button_attrs :: proc(t: ^testing.T) {
+	ok_src := `---
+const label = "Open Dialog";
+---
+<button type="button" command="show-modal" commandfor="dlg">{label}</button>
+<svg viewBox="0 0 100 100">
+	<defs>
+		<filter id="glow">
+			<feGaussianBlur stdDeviation="4" result="blur" />
+			<feDropShadow dx="0" dy="2" stdDeviation="2" />
+			<feMerge>
+				<feMergeNode in="blur" />
+				<feMergeNode in="SourceGraphic" />
+			</feMerge>
+		</filter>
+	</defs>
+	<text><textPath href="#curve">Astro SVG</textPath></text>
+	<circle cx="50" cy="50" r="10">
+		<animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="2s" />
+	</circle>
+</svg>
+<math display="block">
+	<mfrac>
+		<mi>a</mi>
+		<mn>2</mn>
+	</mfrac>
+</math>
+`
+	{
+		files := [1]program.Memory_File{{path = "/svgmath/Ok.astro", content = ok_src}}
+		roots := [1]string{"/svgmath/Ok.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in astro svg/mathml test: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "Astro SVG filter primitives, textPath, MathML, and button command/commandfor must pass")
+	}
+
+	// Negative: invalid `button` `type` literal must still fail!
+	bad_src := `<button type="invalid" command="show-modal">Bad</button>`
+	{
+		files := [1]program.Memory_File{{path = "/svgmath/Bad.astro", content = bad_src}}
+		roots := [1]string{"/svgmath/Bad.astro"}
+		res := check_astro_memory(files[:], roots[:], default_astro_check_options(), context.allocator)
+		defer astro_check_result_destroy(&res)
+		testing.expect(t, !res.ok && res.has_errors, "invalid button type attribute must still fail")
+	}
+}

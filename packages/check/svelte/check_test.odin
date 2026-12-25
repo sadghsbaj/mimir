@@ -2887,3 +2887,57 @@ test_e2e_invalid_dom_bind_name_rejected_while_valid_and_component_binds_pass :: 
 		testing.expect(t, res.ok && !res.has_errors, "valid DOM bindings, custom component bind:, and custom element bind: must pass")
 	}
 }
+
+@(test)
+test_svelte_head_meta_link_and_standard_html5_elements :: proc(t: ^testing.T) {
+	ok_src := `<script lang="ts">
+	let query = $state("");
+	let linkEl = $state<HTMLLinkElement | null>(null);
+	let metaEl = $state<HTMLMetaElement | null>(null);
+</script>
+
+<svelte:head>
+	<title>Page</title>
+	<base href="https://example.com/" target="_blank" />
+	<meta bind:this={metaEl} charset="utf-8" />
+	<meta name="description" content="Svelte 5 meta test" />
+	<meta property="og:title" content="OG Title" />
+	<link bind:this={linkEl} rel="icon" href="/favicon.svg" type="image/svg+xml" />
+	<link rel="stylesheet" href="/app.css" media="screen" crossorigin="anonymous" />
+</svelte:head>
+
+<search>
+	<input type="search" bind:value={query} />
+</search>
+<address><data value="42">Forty-two</data></address>
+<map name="m"><area shape="rect" coords="0,0,10,10" href="/go" alt="Go" /></map>
+<object data="/doc.pdf" type="application/pdf" width="200" height="100"></object>
+<embed src="/clip.svg" type="image/svg+xml" width="100" height="50" />
+<ruby>漢<rt>かん</rt><rp>(</rp></ruby>
+`
+	{
+		files := [1]program.Memory_File{{path = "/head/Ok.svelte", content = ok_src}}
+		roots := [1]string{"/head/Ok.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in head/html5 test: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "<svelte:head> meta/link and standard HTML5 elements must typecheck cleanly")
+	}
+
+	// Negative: invalid attribute type on `<meta>` or `<link>` MUST fail!
+	bad_src := `<svelte:head>
+	<meta name={123} content="bad" />
+</svelte:head>
+`
+	{
+		files := [1]program.Memory_File{{path = "/head/Bad.svelte", content = bad_src}}
+		roots := [1]string{"/head/Bad.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && res.has_errors, "invalid numeric `name` on <meta> must fail typecheck")
+	}
+}

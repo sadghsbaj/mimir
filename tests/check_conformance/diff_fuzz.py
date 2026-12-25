@@ -68,7 +68,7 @@ DEFAULT_MIMIR_BIN = (
 DEFAULT_TSGO_BIN = Path("/home/colin/.cache/mimir-bench/bin/tsgo")
 
 TS_CODE_RE = re.compile(r"\bTS(\d{4,5})\b")
-MIMIR_DIAG_RE = re.compile(r"\bE\[([A-Z]\d{4,5})\]\s+([a-zA-Z0-9_./-]+)")
+MIMIR_DIAG_RE = re.compile(r"\b[EW]\[([A-Z]\d{4,5})\]\s+([a-zA-Z0-9_./-]+)")
 
 PRIMITIVES = ("string", "number", "boolean", "bigint", "symbol")
 SCALAR_VALUES: dict[str, tuple[str, ...]] = {
@@ -1574,6 +1574,860 @@ def _eval_case(
         )
 
 
+# ---------------------------------------------------------------------------
+# Lint, Type-Aware, Modern Globals, Svelte 5 & Astro 5 Audit Mode (--lint-audit)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LintAuditCase:
+    case_id: str
+    category: str
+    description: str
+    files: dict[str, str]
+    compiler_options: dict[str, Any] = field(
+        default_factory=lambda: {
+            "target": "es2022",
+            "module": "esnext",
+            "strict": True,
+            "skipLibCheck": True,
+            "noEmit": True,
+        }
+    )
+    svelte: bool = False
+    astro: bool = False
+    lint_rules_override: dict[str, str] = field(default_factory=dict)
+    expect_check_clean: bool = True
+    compare_tsgo: bool = True
+    forbid_rules: tuple[str, ...] = ()
+    require_rules: tuple[str, ...] = ()
+
+
+@dataclass
+class LintAuditResult:
+    case: LintAuditCase
+    status: str  # PASS, LINT_FP, LINT_FN, CHECK_ERR, TSGO_MISMATCH, CRASH, TIMEOUT
+    found_rules: list[str] = field(default_factory=list)
+    detail: str = ""
+    elapsed_ms: float = 0.0
+
+
+def build_lint_audit_cases() -> list[LintAuditCase]:
+    strict_base = {
+        "target": "es2022",
+        "module": "esnext",
+        "strict": True,
+        "skipLibCheck": True,
+        "noEmit": True,
+    }
+    strict_unchecked = {**strict_base, "noUncheckedIndexedAccess": True}
+
+    cases: list[LintAuditCase] = [
+        # 1. X15004: Closure-mutated, loop-mutated, infinite loops, annotated nullable (FP guards + TPs)
+        LintAuditCase(
+            case_id="x15004_closure_mutated_plain_ts",
+            category="x15004_closure",
+            description="Plain TS closure-mutated booleans, property roots, and nullable objects",
+            files={
+                "case.ts": (
+                    "interface Item { name: string }\n"
+                    "declare function onClick(cb: () => void): void;\n"
+                    "export function runFlags(other: boolean, ready: boolean): string {\n"
+                    "  let flag = true;\n"
+                    "  onClick(() => { flag = false; });\n"
+                    "  const state = { open: true };\n"
+                    "  onClick(() => { state.open = false; });\n"
+                    "  if (flag && other) return 'a';\n"
+                    "  if (!flag && other) return 'b';\n"
+                    "  if (flag || other) return 'c';\n"
+                    "  if (state.open && ready) return 'd';\n"
+                    "  return 'e';\n"
+                    "}\n"
+                    "export function runNullable(init: Item, mode: number): string {\n"
+                    "  let item: Item | null = init;\n"
+                    "  onClick(() => { item = null; });\n"
+                    "  if (mode === 1 && item) return item.name;\n"
+                    "  if (mode === 2 && item !== null) return item.name;\n"
+                    "  return item?.name ?? 'fallback';\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            forbid_rules=("X15004", "X15008"),
+        ),
+        LintAuditCase(
+            case_id="x15004_loops_and_infinite",
+            category="x15004_closure",
+            description="Loop-mutated flags, awaited loop condition, and intentional infinite loops",
+            files={
+                "case.ts": (
+                    "declare function done(): boolean;\n"
+                    "declare function step(): Promise<boolean>;\n"
+                    "export async function run(xs: number[], target: number): Promise<number> {\n"
+                    "  let running = true;\n"
+                    "  while (running) {\n"
+                    "    if (done()) running = false;\n"
+                    "  }\n"
+                    "  let active = true;\n"
+                    "  while (active) {\n"
+                    "    active = await step();\n"
+                    "  }\n"
+                    "  let found = false;\n"
+                    "  for (const x of xs) {\n"
+                    "    if (x === target) { found = true; break; }\n"
+                    "  }\n"
+                    "  while (true) { if (done()) break; }\n"
+                    "  for (;;) { if (done()) break; }\n"
+                    "  return found ? 1 : 0;\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            forbid_rules=("X15004", "X10003"),
+        ),
+        LintAuditCase(
+            case_id="x15004_annotated_nullable",
+            category="x15004_closure",
+            description="Explicitly annotated nullable variable initialized with non-nullish value",
+            files={
+                "case.ts": (
+                    "interface Req { id: number }\n"
+                    "declare function makeReq(): Req;\n"
+                    "export function run(mode: number): number {\n"
+                    "  const req: Req | undefined = makeReq();\n"
+                    "  if (mode === 1 && req) return req.id;\n"
+                    "  if (mode === 2 && req !== undefined) return req.id;\n"
+                    "  return (req?.id ?? 0) + (req ?? { id: 1 }).id;\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            forbid_rules=("X15004", "X15008"),
+        ),
+        LintAuditCase(
+            case_id="x15004_tp_always_truthy_and_coalesce",
+            category="x15004_closure",
+            description="TP: non-nullable object condition and never-nullish ?? must emit X15004",
+            files={
+                "case.ts": (
+                    "export function bad(obj: { a: number }, s: string): string {\n"
+                    "  if (obj) { return s ?? 'fallback'; }\n"
+                    "  return '';\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            require_rules=("X15004",),
+        ),
+        # 2. X15004: Optional properties, Record<string, T> / T[] indexing & destructuring (both flag modes)
+        LintAuditCase(
+            case_id="x15004_indexed_destruct_default",
+            category="x15004_indexed",
+            description="Optional props, array/record indexing & destructuring (noUncheckedIndexedAccess=false)",
+            files={
+                "case.ts": (
+                    "interface Node { name: string; opt?: { x: number } }\n"
+                    "export function run(obj: Node, arr: Node[], rec: Record<string, Node>, k: string): string {\n"
+                    "  const optVal = obj.opt?.x ?? 0;\n"
+                    "  const direct = arr[0];\n"
+                    "  const [first] = arr;\n"
+                    "  const fromRec = rec[k];\n"
+                    "  const { foo } = rec;\n"
+                    "  if (direct && first && fromRec && foo) {\n"
+                    "    return `${optVal}:${direct.name}:${first.name}:${fromRec.name}:${foo.name}`;\n"
+                    "  }\n"
+                    "  return arr[0]?.name ?? rec[k]?.name ?? first?.name ?? foo?.name ?? 'none';\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            forbid_rules=("X15004", "X15008"),
+        ),
+        LintAuditCase(
+            case_id="x15004_indexed_destruct_checked",
+            category="x15004_indexed",
+            description="Optional props, array/record indexing & destructuring (noUncheckedIndexedAccess=true)",
+            files={
+                "case.ts": (
+                    "interface Node { name: string; opt?: { x: number } }\n"
+                    "export function run(obj: Node, arr: Node[], rec: Record<string, Node>, k: string): string {\n"
+                    "  const optVal = obj.opt?.x ?? 0;\n"
+                    "  const direct = arr[0];\n"
+                    "  const [first] = arr;\n"
+                    "  const fromRec = rec[k];\n"
+                    "  const { foo } = rec;\n"
+                    "  if (direct && first && fromRec && foo) {\n"
+                    "    return `${optVal}:${direct.name}:${first.name}:${fromRec.name}:${foo.name}`;\n"
+                    "  }\n"
+                    "  return arr[0]?.name ?? rec[k]?.name ?? first?.name ?? foo?.name ?? 'none';\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_unchecked,
+            forbid_rules=("X15004", "X15008"),
+        ),
+        LintAuditCase(
+            case_id="x15004_tp_fixed_tuple_destruct",
+            category="x15004_indexed",
+            description="TP: fixed required tuple slot destructuring must still emit X15004",
+            files={
+                "case.ts": (
+                    "interface Node { name: string }\n"
+                    "export function bad(pair: [Node, Node]): string {\n"
+                    "  const [first] = pair;\n"
+                    "  if (first) return first.name;\n"
+                    "  return '';\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            require_rules=("X15004",),
+        ),
+        # 3. X15004: Stdlib/DOM nullable returns, narrowing, generics, type predicates, Boolean/!!/as const
+        LintAuditCase(
+            case_id="x15004_stdlib_dom_and_narrowing",
+            category="x15004_stdlib",
+            description="Map.get, Array.find/at, RegExp.exec, DOM querySelector/getElementById, narrowing & generics",
+            files={
+                "case.ts": (
+                    "type Msg = { kind: 'ok'; data: string } | { kind: 'err'; code: number };\n"
+                    "function isStr(v: unknown): v is string { return typeof v === 'string'; }\n"
+                    "const CONFIG = { enabled: true } as const;\n"
+                    "export function run<T, B extends boolean, U extends { id: number } | undefined>(\n"
+                    "  m: Map<string, number>,\n"
+                    "  arr: { id: number }[],\n"
+                    "  re: RegExp,\n"
+                    "  raw: string | number,\n"
+                    "  msg: Msg,\n"
+                    "  genT: T,\n"
+                    "  genB: B,\n"
+                    "  genU: U,\n"
+                    "  mode: number,\n"
+                    "): number {\n"
+                    "  const a = m.get('k');\n"
+                    "  const b = arr.find((x) => x.id === 1);\n"
+                    "  const c = arr.at(0);\n"
+                    "  const d = re.exec('abc');\n"
+                    "  const e = document.querySelector('.item');\n"
+                    "  const g = document.getElementById('root');\n"
+                    "  if (typeof raw === 'string' && isStr(raw)) return raw.length;\n"
+                    "  if (msg.kind === 'ok') return msg.data.length;\n"
+                    "  if (mode === 1 && Boolean(genT) && !!genB && CONFIG.enabled) return genU ? 1 : 2;\n"
+                    "  if (mode === 2 && genU) return 3;\n"
+                    "  if (a !== undefined && b && c && d && e && g) return a + b.id + c.id + d[0].length;\n"
+                    "  return genU !== undefined ? 4 : 0;\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            forbid_rules=("X15004", "X15008"),
+        ),
+        # 4. X15008: Definite assignment `!`, closure-mutated `!`/`as`, contextual `as`, destructuring `!`
+        LintAuditCase(
+            case_id="x15008_fp_guards_real_world",
+            category="x15008_assertions",
+            description="Definite-assignment !, closure-mutated !/as, contextual as, array destructuring !",
+            files={
+                "case.ts": (
+                    "interface Item { name: string }\n"
+                    "declare function runCb(cb: (xs: number[]) => void): void;\n"
+                    "declare function onReset(cb: () => void): void;\n"
+                    "export function safe(xs: Item[], init: Item, cond: boolean) {\n"
+                    "  let patches: number[];\n"
+                    "  runCb((p) => { patches = p; });\n"
+                    "  let condVal: string;\n"
+                    "  if (cond) { condVal = 'ok'; }\n"
+                    "  let el: Item | null = init;\n"
+                    "  onReset(() => { el = null; });\n"
+                    "  let x: number | string = 1;\n"
+                    "  onReset(() => { x = 'a'; });\n"
+                    "  const [first] = xs;\n"
+                    "  const arr = [] as string[];\n"
+                    "  arr.push('a');\n"
+                    "  const tup = ['a', 1] as [string, number];\n"
+                    "  const fn = ((s) => s.toUpperCase()) as (s: string) => string;\n"
+                    "  const obj = { kind: 'a' } as { kind: 'a' | 'b' };\n"
+                    "  const opts = {} as { readonly minLength?: number };\n"
+                    "  const frozen = { a: 1 } as const;\n"
+                    "  return [patches!, condVal!, el!.name, x as number, first!.name, arr, tup, fn, obj, opts.minLength, frozen];\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            forbid_rules=("X15008", "X15004"),
+        ),
+        LintAuditCase(
+            case_id="x15008_only_with_x15004_disabled",
+            category="x15008_assertions",
+            description="X15008 FP guards remain active even when ts/no-unnecessary-condition is off",
+            files={
+                "case.ts": (
+                    "interface Item { name: string }\n"
+                    "declare function runCb(cb: (s: string) => void): void;\n"
+                    "export function safe(xs: Item[]): [string, string, string] {\n"
+                    "  const a = xs[0];\n"
+                    "  const [b] = xs;\n"
+                    "  let out: string;\n"
+                    "  runCb((v) => { out = v; });\n"
+                    "  return [a!.name, b!.name, out!];\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            lint_rules_override={"ts/no-unnecessary-condition": "off"},
+            forbid_rules=("X15008",),
+        ),
+        LintAuditCase(
+            case_id="x15008_tp_redundant_assertions",
+            category="x15008_assertions",
+            description="TP: genuinely redundant !, as, and straight-line assigned let! must emit X15008",
+            files={
+                "case.ts": (
+                    "export function bad(s: string): [string, string] {\n"
+                    "  let v: string;\n"
+                    "  v = 'ok';\n"
+                    "  return [s as string, v!];\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            require_rules=("X15008",),
+        ),
+        # 5. X15001 / X15002 / X15003: Promises & Thenables
+        LintAuditCase(
+            case_id="promises_fp_guards",
+            category="promises",
+            description="Valid awaited/void/catch/then/finally promises, custom thenables, optional promise cond, async map",
+            files={
+                "case.ts": (
+                    "interface CustomThenable { then(onFulfilled: (v: number) => void): void }\n"
+                    "async function fetchVal(): Promise<number> { return 1; }\n"
+                    "export async function good<T>(\n"
+                    "  ct: CustomThenable,\n"
+                    "  maybeP: Promise<number> | undefined,\n"
+                    "  unionP: Promise<number> | number,\n"
+                    "  gen: T,\n"
+                    "  nums: number[],\n"
+                    "): Promise<number[]> {\n"
+                    "  void fetchVal();\n"
+                    "  fetchVal().catch(() => 0);\n"
+                    "  fetchVal().then((v) => v, () => 0);\n"
+                    "  fetchVal().catch(() => 0).finally(() => {});\n"
+                    "  await fetchVal();\n"
+                    "  await ct;\n"
+                    "  await unionP;\n"
+                    "  await gen;\n"
+                    "  if (maybeP) { await maybeP; }\n"
+                    "  return Promise.all(nums.map(async (n) => n + 1));\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            forbid_rules=("X15001", "X15002", "X15003", "X15004"),
+        ),
+        LintAuditCase(
+            case_id="promises_tp_floating_misused_await",
+            category="promises",
+            description="TP: floating promise (X15001), misused promise (X15002), await non-thenable (X15003)",
+            files={
+                "case.ts": (
+                    "async function fetchVal(): Promise<number> { return 1; }\n"
+                    "declare function runVoid(cb: () => void): void;\n"
+                    "export async function bad(): Promise<number> {\n"
+                    "  fetchVal();\n"
+                    "  const p = fetchVal();\n"
+                    "  if (p) { runVoid(async () => { await fetchVal(); }); }\n"
+                    "  return await 42;\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            expect_check_clean=False,  # TS2801 flags `if (p)` on Promise
+            compare_tsgo=False,
+            require_rules=("X15001", "X15002", "X15003"),
+        ),
+        # 6. X10001 (no-undef): Modern Browser / Web / Node / ES2025 Globals
+        LintAuditCase(
+            case_id="no_undef_modern_web_es2025_globals",
+            category="globals",
+            description="Modern Browser/Web/ES2025/Worker globals must never trigger X10001 no-undef",
+            files={
+                "case.ts": (
+                    "export function checkGlobals(x: unknown) {\n"
+                    "  return [\n"
+                    "    typeof AudioContext,\n"
+                    "    x instanceof AudioContext,\n"
+                    "    x instanceof OffscreenCanvas,\n"
+                    "    x instanceof WebGL2RenderingContext,\n"
+                    "    x instanceof GPUDevice,\n"
+                    "    x instanceof ResizeObserver,\n"
+                    "    x instanceof IntersectionObserver,\n"
+                    "    x instanceof MutationObserver,\n"
+                    "    x instanceof AbortSignal,\n"
+                    "    structuredClone({ a: 1 }),\n"
+                    "    x instanceof BroadcastChannel,\n"
+                    "    x instanceof CompressionStream,\n"
+                    "    x instanceof DecompressionStream,\n"
+                    "    x instanceof URLPattern,\n"
+                    "    x instanceof Navigation,\n"
+                    "    x instanceof Scheduler,\n"
+                    "    x instanceof FileSystemHandle,\n"
+                    "    x instanceof Worker,\n"
+                    "    x instanceof SharedWorker,\n"
+                    "    x instanceof ServiceWorker,\n"
+                    "    x instanceof Highlight,\n"
+                    "    x instanceof ViewTransition,\n"
+                    "    CSS,\n"
+                    "    Iterator,\n"
+                    "    DisposableStack,\n"
+                    "    AsyncDisposableStack,\n"
+                    "    Temporal,\n"
+                    "    CloseWatcher,\n"
+                    "    TrustedHTML,\n"
+                    "    trustedTypes,\n"
+                    "    originAgentCluster,\n"
+                    "  ];\n"
+                    "}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            compare_tsgo=False,
+            expect_check_clean=False,  # Temporal / CloseWatcher / TrustedHTML may vary by TS lib target
+            forbid_rules=("X10001",),
+        ),
+        LintAuditCase(
+            case_id="no_undef_tp_undeclared_ident",
+            category="globals",
+            description="TP: genuinely undeclared identifier must emit X10001 no-undef",
+            files={
+                "case.ts": "export const x = definitelyUndeclaredGlobal999();\n",
+            },
+            compiler_options=strict_base,
+            expect_check_clean=False,
+            compare_tsgo=False,
+            require_rules=("X10001",),
+        ),
+        # 7. Svelte 5 Stress Templates
+        LintAuditCase(
+            case_id="svelte5_runes_snippets_svg_mathml_head",
+            category="svelte5",
+            description="Svelte 5 $state/$state.raw/$derived/$derived.by/$effect/$props/$bindable/snippets/SVG/MathML/head",
+            files={
+                "Comp.svelte": (
+                    '<script lang="ts">\n'
+                    'import type { Snippet } from "svelte";\n'
+                    "interface Props {\n"
+                    "  title: string;\n"
+                    "  value?: string;\n"
+                    "  children?: Snippet;\n"
+                    "  row?: Snippet<[string, number]>;\n"
+                    "}\n"
+                    'let { title, value = $bindable(""), children, row }: Props = $props();\n'
+                    "let open = $state(true);\n"
+                    'let rawItems = $state.raw<{ id: string; label: string }[]>([{ id: "1", label: "One" }]);\n'
+                    "const count = $derived(rawItems.length);\n"
+                    "const summary = $derived.by(() => `${title}: ${count}`);\n"
+                    "const activeAndReady = $derived(open && count > 0);\n"
+                    "let inputEl = $state<HTMLInputElement | null>(null);\n"
+                    "$effect(() => {\n"
+                    "  if (inputEl && open) { inputEl.focus(); }\n"
+                    "});\n"
+                    "function toggle(): void { open = !open; }\n"
+                    "</script>\n"
+                    "<svelte:head>\n"
+                    "  <title>{summary}</title>\n"
+                    '  <meta name="description" content="Svelte 5 audit" />\n'
+                    '  <link rel="icon" href="/favicon.svg" />\n'
+                    "</svelte:head>\n"
+                    "<search>\n"
+                    "  <input bind:this={inputEl} bind:value />\n"
+                    '  <button type="button" onclick={toggle}>Toggle</button>\n'
+                    "</search>\n"
+                    "{#if activeAndReady}<p>{summary}</p>{/if}\n"
+                    "{#each rawItems as item, idx (item.id)}\n"
+                    "  {#if row}{@render row(item.label, idx)}{:else}<span>{item.label}</span>{/if}\n"
+                    "{/each}\n"
+                    "{@render children?.()}\n"
+                    '<svg viewBox="0 0 24 24" width="24" height="24">\n'
+                    '  <defs><filter id="b"><feGaussianBlur stdDeviation="2" /></filter></defs>\n'
+                    '  <path d="M0 0 L24 24" stroke="currentColor" stroke-width="2" stroke-linecap="round" />\n'
+                    "</svg>\n"
+                    '<math display="block"><mfrac><mi>a</mi><mi>b</mi></mfrac></math>\n'
+                ),
+            },
+            compiler_options=strict_base,
+            svelte=True,
+            compare_tsgo=False,
+            expect_check_clean=True,
+            forbid_rules=("X15004", "X15008", "X10001", "X14401", "X14402"),
+        ),
+        LintAuditCase(
+            case_id="svelte5_generics_await_bind_getset",
+            category="svelte5",
+            description="Svelte 5 generics=\"T\", {#await}, getter/setter bind:value, bind:checked",
+            files={
+                "List.svelte": (
+                    '<script lang="ts" generics="T extends { id: string; name: string }">\n'
+                    'import type { Snippet } from "svelte";\n'
+                    "interface Props { items: readonly T[]; loader: Promise<T[]>; renderItem: Snippet<[T]> }\n"
+                    "let { items, loader, renderItem }: Props = $props();\n"
+                    'let text = $state("hello");\n'
+                    "let checked = $state(false);\n"
+                    "</script>\n"
+                    '<input type="text" bind:value={() => text, (v) => { text = v; }} />\n'
+                    '<input type="checkbox" bind:checked />\n'
+                    "{#if checked}<p>{text}</p>{/if}\n"
+                    "{#each items as item (item.id)}{@render renderItem(item)}{/each}\n"
+                    "{#await loader}\n"
+                    "  <p>Loading</p>\n"
+                    "{:then loaded}\n"
+                    "  {#each loaded as entry (entry.id)}<span>{entry.name}</span>{/each}\n"
+                    "{:catch err}\n"
+                    "  <p>{String(err)}</p>\n"
+                    "{/await}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            svelte=True,
+            compare_tsgo=False,
+            expect_check_clean=True,
+            forbid_rules=("X15004", "X15008", "X10001"),
+        ),
+        LintAuditCase(
+            case_id="svelte5_tp_lint_rules",
+            category="svelte5",
+            description="TP: Svelte {#each} without key (X14401) and {@debug} (X14403) must fire",
+            files={
+                "Bad.svelte": (
+                    '<script lang="ts">\n'
+                    "const items = [1, 2, 3];\n"
+                    "</script>\n"
+                    "{@debug items}\n"
+                    "{#each items as item}<span>{item}</span>{/each}\n"
+                ),
+            },
+            compiler_options=strict_base,
+            svelte=True,
+            compare_tsgo=False,
+            expect_check_clean=True,
+            require_rules=("X14401", "X14403"),
+        ),
+        # 8. Astro 5 Stress Templates
+        LintAuditCase(
+            case_id="astro5_props_slots_svg_mathml_inline_script",
+            category="astro5",
+            description="Astro 5 frontmatter Props, slots, SVG filters/textPath, MathML, is:inline, define:vars",
+            files={
+                "Page.astro": (
+                    "---\n"
+                    'import { ClientRouter } from "astro:transitions";\n'
+                    'import { getCollection, render } from "astro:content";\n'
+                    'import { z } from "astro/zod";\n'
+                    "interface Props { title: string; theme?: string }\n"
+                    'const { title, theme = "dark" } = Astro.props;\n'
+                    'const posts = await getCollection("blog");\n'
+                    "const schema = z.object({ title: z.string() });\n"
+                    "void schema;\n"
+                    "const first = posts[0];\n"
+                    "const rendered = first ? await render(first) : null;\n"
+                    "const Content = rendered?.Content;\n"
+                    "---\n"
+                    '<html lang="en">\n'
+                    "  <head><title>{title}</title><ClientRouter /></head>\n"
+                    "  <body>\n"
+                    '    <slot name="header" />\n'
+                    "    <main>\n"
+                    "      <h1>{title}</h1>\n"
+                    "      {Content && <Content />}\n"
+                    "      <slot />\n"
+                    '      <button type="button" command="show-modal" commandfor="dlg">Open</button>\n'
+                    '      <svg viewBox="0 0 100 100">\n'
+                    '        <defs><filter id="g"><feGaussianBlur stdDeviation="4" /><feDropShadow dx="0" dy="2" /></filter></defs>\n'
+                    '        <text><textPath href="#c">Astro</textPath></text>\n'
+                    "      </svg>\n"
+                    '      <math display="block"><mfrac><mi>x</mi><mn>2</mn></mfrac></math>\n'
+                    "    </main>\n"
+                    '    <script is:inline>window.__ready = true;</script>\n'
+                    '    <script define:vars={{ theme }}>document.documentElement.dataset.theme = theme;</script>\n'
+                    '    <style define:vars={{ theme }}>h1 { content: var(--theme); }</style>\n'
+                    "  </body>\n"
+                    "</html>\n"
+                ),
+            },
+            compiler_options=strict_base,
+            astro=True,
+            compare_tsgo=False,
+            expect_check_clean=True,
+            forbid_rules=("X15004", "X15008", "X10001", "X14601", "X14604", "X14605", "X14606"),
+        ),
+        LintAuditCase(
+            case_id="astro5_client_islands_and_tp",
+            category="astro5",
+            description="Astro 5 client:* directives with serializable props (0 FP) and function prop TP (X14602)",
+            files={
+                "Counter.svelte": (
+                    '<script lang="ts">\n'
+                    "interface Props { count: number; label: string; onDone?: () => void }\n"
+                    "let { count, label, onDone }: Props = $props();\n"
+                    "</script>\n"
+                    '<button type="button" onclick={() => onDone?.()}>{label}: {count}</button>\n'
+                ),
+                "Ok.astro": (
+                    "---\n"
+                    'import Counter from "./Counter.svelte";\n'
+                    "const initial = 5;\n"
+                    'const label = "Clicks";\n'
+                    "---\n"
+                    "<Counter client:load count={initial} label={label} />\n"
+                    "<Counter client:visible count={initial} label={label} />\n"
+                    "<Counter client:idle count={initial} label={label} />\n"
+                    '<Counter client:media="(max-width: 600px)" count={initial} label={label} />\n'
+                ),
+            },
+            compiler_options=strict_base,
+            svelte=True,
+            astro=True,
+            compare_tsgo=False,
+            expect_check_clean=True,
+            forbid_rules=("X14602", "X15004", "X15008", "X10001"),
+        ),
+        LintAuditCase(
+            case_id="astro5_tp_non_serializable_client_prop",
+            category="astro5",
+            description="TP: function prop passed to client:load island must emit X14602",
+            files={
+                "Counter.svelte": (
+                    '<script lang="ts">\n'
+                    "let { onDone }: { onDone: () => void } = $props();\n"
+                    "</script>\n"
+                    '<button type="button" onclick={onDone}>Go</button>\n'
+                ),
+                "Bad.astro": (
+                    "---\n"
+                    'import Counter from "./Counter.svelte";\n'
+                    "const handler = (): void => {};\n"
+                    "---\n"
+                    "<Counter client:load onDone={handler} />\n"
+                ),
+            },
+            compiler_options=strict_base,
+            svelte=True,
+            astro=True,
+            compare_tsgo=False,
+            expect_check_clean=True,
+            require_rules=("X14602",),
+        ),
+    ]
+    return cases
+
+
+def _eval_lint_audit_case(
+    case: LintAuditCase,
+    mimir_bin: Path,
+    tsgo_bin: Path | None,
+    lib_dir: Path | None,
+    timeout_s: float,
+    tmp_root: str,
+) -> LintAuditResult:
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="lintaudit_", dir=tmp_root) as td:
+        base = Path(td)
+        for rel_name, content in case.files.items():
+            fp = base / rel_name
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+
+        tsconfig_path = base / "tsconfig.json"
+        ts_payload: dict[str, Any] = {"compilerOptions": case.compiler_options}
+        if case.svelte or case.astro:
+            ts_payload["include"] = ["**/*"]
+        else:
+            ts_payload["files"] = sorted(case.files.keys())
+        tsconfig_path.write_text(json.dumps(ts_payload), encoding="utf-8")
+
+        lib_line = f'lib_dir = "{lib_dir.as_posix()}"\n' if lib_dir is not None else ""
+        rules_section = ""
+        if case.lint_rules_override:
+            lines = ["\n[lint.rules]"]
+            for k, v in case.lint_rules_override.items():
+                lines.append(f'"{k}" = "{v}"')
+            rules_section = "\n".join(lines) + "\n"
+
+        mimir_toml = base / "mimir.toml"
+        mimir_toml.write_text(
+            "[workspace]\n"
+            'include = ["**/*"]\n'
+            'ignore = [".git/**", "node_modules/**", "tsconfig.json", "mimir.toml"]\n'
+            "respect_gitignore = false\n"
+            "threads = 1\n\n"
+            "[check]\n"
+            'tsconfig = "tsconfig.json"\n'
+            f"svelte = {'true' if case.svelte else 'false'}\n"
+            f"astro = {'true' if case.astro else 'false'}\n"
+            "jsx = true\n"
+            "skip_lib_check = true\n"
+            "warnings_as_errors = false\n"
+            + lib_line
+            + "\n[lint]\n"
+            "type_aware = true\n"
+            "typos = false\n"
+            "unused = false\n"
+            "entry_points = []\n"
+            "ignore_words = []\n"
+            "plugins = []\n"
+            "warnings_as_errors = false\n"
+            + rules_section,
+            encoding="utf-8",
+        )
+
+        # 1. Optional tsgo parity check on plain TS cases
+        if case.compare_tsgo and tsgo_bin is not None and case.expect_check_clean:
+            t_rc, t_out, t_to = _run_bounded(
+                [str(tsgo_bin), "--noEmit", "-p", str(tsconfig_path)],
+                cwd=base,
+                timeout_s=timeout_s,
+            )
+            if t_to:
+                return LintAuditResult(case=case, status="TIMEOUT", detail="tsgo timeout", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+            if t_rc != 0:
+                return LintAuditResult(case=case, status="TSGO_MISMATCH", detail=f"tsgo failed: {_first_line(t_out)}", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+
+        # 2. mimir check
+        if case.expect_check_clean:
+            c_rc, c_out, c_to = _run_bounded(
+                [str(mimir_bin), "check", "--config", str(mimir_toml), "--threads", "1"],
+                cwd=base,
+                timeout_s=timeout_s,
+            )
+            if c_to:
+                return LintAuditResult(case=case, status="TIMEOUT", detail="mimir check timeout", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+            if c_rc < 0 or c_rc >= 128:
+                return LintAuditResult(case=case, status="CRASH", detail=f"mimir check crash rc={c_rc}: {_first_line(c_out)}", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+            if c_rc != 0:
+                return LintAuditResult(case=case, status="CHECK_ERR", detail=_first_line(c_out, 240), elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+
+        # 3. mimir lint
+        l_rc, l_out, l_to = _run_bounded(
+            [str(mimir_bin), "lint", "--config", str(mimir_toml), "--threads", "1"],
+            cwd=base,
+            timeout_s=timeout_s,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if l_to:
+            return LintAuditResult(case=case, status="TIMEOUT", detail="mimir lint timeout", elapsed_ms=elapsed_ms)
+        if l_rc < 0 or l_rc >= 128:
+            return LintAuditResult(case=case, status="CRASH", detail=f"mimir lint crash rc={l_rc}: {_first_line(l_out)}", elapsed_ms=elapsed_ms)
+
+        found_codes = sorted(set(code for code, _name in MIMIR_DIAG_RE.findall(l_out)))
+        found_set = set(found_codes)
+
+        bad_fps = [code for code in case.forbid_rules if code in found_set]
+        if bad_fps:
+            matching_lines = [ln.strip() for ln in l_out.splitlines() if any(f"[{c}]" in ln for c in bad_fps)]
+            return LintAuditResult(
+                case=case,
+                status="LINT_FP",
+                found_rules=found_codes,
+                detail=f"forbidden rules fired {bad_fps}: " + " | ".join(matching_lines[:3]),
+                elapsed_ms=elapsed_ms,
+            )
+
+        missing_tps = [code for code in case.require_rules if code not in found_set]
+        if missing_tps:
+            return LintAuditResult(
+                case=case,
+                status="LINT_FN",
+                found_rules=found_codes,
+                detail=f"required rules missing {missing_tps} (found={found_codes})",
+                elapsed_ms=elapsed_ms,
+            )
+
+        return LintAuditResult(case=case, status="PASS", found_rules=found_codes, elapsed_ms=elapsed_ms)
+
+
+def run_lint_audit(
+    mimir_bin: Path,
+    tsgo_bin: Path | None,
+    lib_dir: Path | None,
+    workers: int,
+    timeout_s: float,
+    category_filter: set[str],
+    report_path: Path | None,
+) -> int:
+    all_cases = build_lint_audit_cases()
+    cases = [c for c in all_cases if not category_filter or c.category in category_filter]
+    if not cases:
+        print(f"error: no lint-audit cases match categories: {sorted(category_filter)}", file=sys.stderr)
+        return 2
+
+    tmp_root = "/dev/shm" if Path("/dev/shm").is_dir() else tempfile.gettempdir()
+    t0 = time.perf_counter()
+
+    results: list[LintAuditResult] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [
+            pool.submit(_eval_lint_audit_case, c, mimir_bin, tsgo_bin, lib_dir, timeout_s, tmp_root)
+            for c in cases
+        ]
+        for fut in futs:
+            results.append(fut.result())
+
+    elapsed = time.perf_counter() - t0
+    passed = [r for r in results if r.status == "PASS"]
+    failed = [r for r in results if r.status != "PASS"]
+    pct = (100.0 * len(passed) / len(results)) if results else 0.0
+
+    print(f"diff_fuzz --lint-audit | cases={len(results)} | workers={workers} | elapsed={elapsed:.2f}s")
+    print(f"TOTAL: {len(passed)}/{len(results)} ({pct:.2f}%) | FAILURES={len(failed)}")
+
+    cat_stats: dict[str, dict[str, int]] = collections.defaultdict(lambda: {"total": 0, "pass": 0, "fail": 0})
+    for r in results:
+        st = cat_stats[r.case.category]
+        st["total"] += 1
+        if r.status == "PASS":
+            st["pass"] += 1
+        else:
+            st["fail"] += 1
+
+    print("\nCategory Breakdown:")
+    print(f"{'Category':<24} {'Pass/Total':>10} {'Rate':>7}")
+    print("-" * 44)
+    for cat, st in sorted(cat_stats.items()):
+        rate = 100.0 * st["pass"] / st["total"] if st["total"] else 0.0
+        print(f"{cat:<24} {st['pass']:>4}/{st['total']:<5} {rate:>6.1f}%")
+
+    if failed:
+        print(f"\nFailures ({len(failed)}):")
+        for r in failed:
+            print(f"  [{r.status}] {r.case.case_id} ({r.case.category}): {r.detail}")
+    else:
+        print("\nZero lint FPs / Zero Svelte & Astro regressions!")
+
+    if report_path:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "mode": "lint-audit",
+            "cases": len(results),
+            "pass": len(passed),
+            "fail": len(failed),
+            "categories": dict(cat_stats),
+            "failures": [
+                {
+                    "case_id": r.case.case_id,
+                    "category": r.case.category,
+                    "status": r.status,
+                    "found_rules": r.found_rules,
+                    "detail": r.detail,
+                }
+                for r in failed
+            ],
+        }
+        report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"\nWrote JSON report: {report_path}")
+
+    return 0 if not failed else 1
+
+
 def _resolve_binary(path_arg: Path | None, default_path: Path, exe_name: str) -> Path:
     if path_arg is not None:
         return path_arg.expanduser().resolve()
@@ -1601,6 +2455,8 @@ def main() -> int:
         help="Force all strict flags (noUncheckedIndexedAccess + exactOptionalPropertyTypes + noImplicitOverride + noPropertyAccessFromIndexSignature) on every case",
     )
     ap.add_argument("--templates", default="", help="Comma-separated template names to run (default: all 14)")
+    ap.add_argument("--lint-audit", action="store_true", help="Run type-aware lint, globals, Svelte 5, and Astro 5 audit suite")
+    ap.add_argument("--lint-categories", default="", help="Comma-separated --lint-audit categories to run")
     ap.add_argument("--mmap-torture", action="store_true", help="Run mimir with GLIBC_TUNABLES=glibc.malloc.mmap_threshold=64")
     ap.add_argument("--top", type=int, default=15, help="Maximum deduplicated divergence clusters to print")
     ap.add_argument("--report", type=Path, default=None, help="Write full JSON report to path")
@@ -1611,14 +2467,27 @@ def main() -> int:
     if not mimir_bin.is_file():
         print(f"error: mimir binary not found: {mimir_bin}", file=sys.stderr)
         return 2
-    if not tsgo_bin.is_file():
-        print(f"error: tsgo binary not found: {tsgo_bin}", file=sys.stderr)
-        return 2
 
     lib_dir = None if args.no_lib_dir else (args.lib_dir if args.lib_dir.is_dir() else None)
     max_workers = max(1, min(12, os.cpu_count() or 4))
     workers = max(1, min(args.workers, max_workers))
     timeout_s = max(0.5, args.timeout)
+
+    if args.lint_audit:
+        cat_filter = {c.strip() for c in args.lint_categories.split(",") if c.strip()}
+        return run_lint_audit(
+            mimir_bin=mimir_bin,
+            tsgo_bin=tsgo_bin if tsgo_bin.is_file() else None,
+            lib_dir=lib_dir,
+            workers=workers,
+            timeout_s=timeout_s,
+            category_filter=cat_filter,
+            report_path=args.report,
+        )
+
+    if not tsgo_bin.is_file():
+        print(f"error: tsgo binary not found: {tsgo_bin}", file=sys.stderr)
+        return 2
 
     template_filter = {t.strip() for t in args.templates.split(",") if t.strip()}
     cases = generate_cases(args.cases, args.seed, args.strict_options, template_filter)
