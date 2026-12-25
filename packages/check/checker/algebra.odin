@@ -418,6 +418,10 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 						}
 					}
 				}
+				if t_live {
+					mapper := _get_or_create_ref_mapper(c, target, ref_target) if is_ref else anon_mapper
+					_collect_live_resolving_object_ast_keys(c, ref_target, mapper, &keys)
+				}
 				u, _ := ct.make_union(&c.store, keys[:])
 				return u
 			}
@@ -472,6 +476,9 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 				_, _ = append(&keys, idx_info.key_type)
 			}
 		}
+		if is_live_resolving {
+			_collect_live_resolving_object_ast_keys(c, target, ct.MAPPER_ID_NONE, &keys)
+		}
 		u, _ := ct.make_union(&c.store, keys[:])
 		return u
 	}
@@ -491,6 +498,110 @@ _eval_keyof_type_uncached :: proc(c: ^Checker, target: ct.Type_Id) -> ct.Type_Id
 
 	idx, _ := ct.make_index_type(&c.store, target)
 	return idx
+}
+
+// Collect syntactic property/method/index-signature keys from a `Ts_Type_Literal` or
+// `Ts_Interface_Declaration` that is currently `.Members_Resolving` without evaluating
+// any property value types. Prevents cyclic `keyof` constraints (e.g. Astro's
+// `InferEntrySchema<C extends keyof DataEntryMap>` inside `DataEntryMap`'s own body)
+// from observing an incomplete `never` key union.
+@(private = "file")
+_collect_live_resolving_object_ast_keys :: proc(
+	c: ^Checker,
+	target: ct.Type_Id,
+	mapper: ct.Mapper_Id,
+	keys: ^[dynamic]ct.Type_Id,
+) {
+	h := ct.store_header(&c.store, target)
+	obj := ct.store_object(&c.store, target)
+	if h == nil || obj == nil {
+		return
+	}
+	if _has_real_decl(obj.decl) {
+		if f := binder.get_file(c.pb, obj.decl.file); f != nil && int(obj.decl.node) < len(f.nodes) {
+			if tl, is_tl := f.nodes[obj.decl.node].(^ast.Ts_Type_Literal); is_tl && tl != nil {
+				_collect_ts_signature_ast_keys(c, obj.decl.file, tl.members, mapper, keys)
+				return
+			}
+		}
+	}
+	if h.symbol != binder.SYMBOL_ID_NONE && (.Interface in h.object_flags) {
+		if sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, h.symbol)); sym != nil {
+			it := binder.symbol_decl_iter(c.pb, sym)
+			for ref in binder.symbol_decl_next(&it) {
+				f := binder.get_file(c.pb, ref.file)
+				if f == nil || int(ref.node) >= len(f.nodes) {
+					continue
+				}
+				if iface, is_if := f.nodes[ref.node].(^ast.Ts_Interface_Declaration); is_if && iface != nil && iface.body != nil {
+					_collect_ts_signature_ast_keys(c, ref.file, iface.body.body, mapper, keys)
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+_collect_ts_signature_ast_keys :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	members: []ast.Ts_Signature,
+	mapper: ct.Mapper_Id,
+	keys: ^[dynamic]ct.Type_Id,
+) {
+	for mem_sig in members {
+		#partial switch s in mem_sig {
+		case ^ast.Ts_Property_Signature:
+			if s == nil {
+				continue
+			}
+			key_atom, key_ok, _ := _property_key_atom_or_type(c, file_id, ast.ts_property_signature_key(s), s.computed)
+			if !key_ok {
+				continue
+			}
+			kstr := atom_str(c, key_atom)
+			if sym_type, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
+				_, _ = append(keys, sym_type)
+			} else {
+				lit, _ := ct.make_string_literal(&c.store, key_atom, kstr)
+				_, _ = append(keys, lit)
+			}
+
+		case ^ast.Ts_Method_Signature:
+			if s == nil {
+				continue
+			}
+			key_atom, key_ok, _ := _property_key_atom_or_type(c, file_id, s.key, s.computed)
+			if !key_ok {
+				continue
+			}
+			kstr := atom_str(c, key_atom)
+			if sym_type, is_sym := _unique_symbol_type_from_key_str(kstr); is_sym {
+				_, _ = append(keys, sym_type)
+			} else {
+				lit, _ := ct.make_string_literal(&c.store, key_atom, kstr)
+				_, _ = append(keys, lit)
+			}
+
+		case ^ast.Ts_Index_Signature:
+			if s == nil || len(s.parameters) == 0 || s.parameters[0] == nil {
+				continue
+			}
+			kt := get_type_from_type_annotation(c, file_id, s.parameters[0].type_annotation)
+			if kt == ct.TYPE_NONE {
+				kt = ct.TYPE_STRING
+			}
+			if mapper != ct.MAPPER_ID_NONE && could_contain_type_variables(c, kt) {
+				kt = instantiate_type(c, kt, mapper)
+			}
+			if kt == ct.TYPE_STRING {
+				_, _ = append(keys, ct.TYPE_STRING)
+				_, _ = append(keys, ct.TYPE_NUMBER)
+			} else {
+				_, _ = append(keys, kt)
+			}
+		}
+	}
 }
 
 @(private = "file", require_results)

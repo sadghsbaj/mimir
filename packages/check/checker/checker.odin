@@ -68,14 +68,16 @@ Cond_Flow_Entry :: struct {
 }
 
 Deferred_Alias_Node_Kind :: enum u8 {
-	Type_Literal           = 0,
-	Function_Type          = 1,
-	Constructor_Type       = 2,
-	Array_Type             = 3,
-	Tuple_Type             = 4,
-	Type_Ref_Args          = 5,
-	Generic_Alias_Obj      = 6,
+	Type_Literal             = 0,
+	Function_Type            = 1,
+	Constructor_Type         = 2,
+	Array_Type               = 3,
+	Tuple_Type               = 4,
+	Type_Ref_Args            = 5,
+	Generic_Alias_Obj        = 6,
 	Object_Type_Param_Bounds = 7,
+	Instantiated_Tuple       = 8,
+	Instantiated_Ref         = 9,
 }
 
 Pending_Deferred_Type :: struct {
@@ -85,6 +87,8 @@ Pending_Deferred_Type :: struct {
 	kind:      Deferred_Alias_Node_Kind,
 	readonly:  bool,
 	this_type: ct.Type_Id,
+	src_type:  ct.Type_Id,
+	mapper:    ct.Mapper_Id,
 }
 
 Instantiating_Object_Entry :: struct {
@@ -318,6 +322,8 @@ Checker :: struct {
 	pending_heritage_merges:    [dynamic]Pending_Heritage_Merge,
 	pending_constraint_checks:  [dynamic]Pending_Constraint_Check,
 	pending_deferred_types:     [dynamic]Pending_Deferred_Type,
+	draining_deferred_batches:  [8][]Pending_Deferred_Type,
+	draining_deferred_depth:    int,
 	instantiating_objects:      [dynamic]Instantiating_Object_Entry,
 	active_alias_insts:         [dynamic]Active_Alias_Inst,
 

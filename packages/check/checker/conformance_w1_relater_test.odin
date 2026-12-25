@@ -182,12 +182,13 @@ test_w1_apparent_object_and_function_proto_fallback :: proc(t: ^testing.T) {
 
 @(test)
 test_w1_non_primitive_and_weak_type_exemption :: proc(t: ^testing.T) {
-	// Positive: `object` and `bigint` satisfy `{ t?: string }`; `Object` exempt from weak-type check.
+	// Positive: `object` satisfies `{ t?: string }`; `Object` is exempt from weak-type check.
+	// Note: under ES2020+ libs (where `interface BigInt` exists), `bigint` fails weak-type
+	// check against `{ t?: string }` with TS2559 just like `string`/`number`/`boolean`.
 	{
 		res := _w1_check(`
 			declare function test<A, B extends A>(): void;
 			test<{ t?: string }, object>();
-			test<{ t?: string }, bigint>();
 			const o1: Object = ({} as object);
 			const o2: Record<string, any> = ({} as object);
 			interface Beast { wings?: boolean; legs?: number; }
@@ -197,6 +198,14 @@ test_w1_non_primitive_and_weak_type_exemption :: proc(t: ^testing.T) {
 		`, _w1_strict_cfg())
 		defer check_memory_result_destroy(&res)
 		_w1_expect_ok(t, &res, "rc18_positive")
+	}
+	{
+		res := _w1_check(`
+			declare function test<A, B extends A>(): void;
+			test<{ t?: string }, bigint>();
+		`, _w1_strict_cfg())
+		defer check_memory_result_destroy(&res)
+		_w1_expect_code(t, &res, diag.DIAG_T_TYPE_ARG_CONSTRAINT, "rc18_bigint_weak_es2020")
 	}
 
 	// Negative: `object` cannot satisfy required properties or non-any index signatures.

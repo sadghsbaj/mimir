@@ -7731,12 +7731,10 @@ _could_contain_type_vars_walk :: proc(
 		return false
 	case .Tuple:
 		if tup := ct.store_tuple(&c.store, id); tup != nil {
-			if len(tup.elem_types) == 0 && len(c.pending_deferred_types) > 0 {
-				for p in c.pending_deferred_types {
-					if p.type_id == id {
-						state.saw_unresolved = true
-						return true
-					}
+			if len(tup.elem_types) == 0 && (len(c.pending_deferred_types) > 0 || c.draining_deferred_depth > 0) {
+				if _is_pending_deferred_type(c, id) {
+					state.saw_unresolved = true
+					return true
 				}
 			}
 			for el in tup.elem_types {

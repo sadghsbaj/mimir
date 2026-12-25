@@ -1272,24 +1272,38 @@ _relate_types :: proc(
 		}
 		// Intersection-level weak-type detection (decoupled from `check_excess`, active for
 		// Assignable/Subtype/Strict_Subtype matching `tsgo` `relater.go:2708-2713`): an intersection
-		// target is weak only if ALL constituents are weak (or empty) AND the source shares no
-		// property with ANY constituent.
-		if !in_target_intersection && kind != .Comparable && kind != .Identity && ct.store_kind(&c.store, source) == .Object {
-			ensure_object_members_resolved(c, source)
-			sobj := ct.store_object(&c.store, source)
-			if sobj != nil && _has_non_exempt_props_for_weak_check(c, source, sobj) && _is_weak_intersection(c, inter_types) {
-				// Re-fetch `sobj` because `_is_weak_intersection` resolves members and may grow `c.store.objects`.
-				sobj = ct.store_object(&c.store, source)
-				if sobj != nil && !_has_common_properties_with_any(c, source, inter_types) {
-					if c.relater.report_errors {
-						c.relater.mismatch = Mismatch_Info{
-							has_mismatch = true,
-							source       = source,
-							target       = target,
-							weak_type    = true,
-						}
+		// target is weak only if ALL constituents are weak (or empty) AND the source (or boxed
+		// apparent type for non-nullish primitives) shares no property with ANY constituent.
+		if !in_target_intersection && kind != .Comparable && kind != .Identity {
+			weak_src := ct.TYPE_NONE
+			if sk_pre == .Object {
+				weak_src = source
+			} else {
+				sf_w := ct.store_flags(&c.store, source)
+				if (sf_w & ct.TYPE_FLAGS_PRIMITIVE) != {} && (sf_w & (ct.TYPE_FLAGS_NULLABLE | ct.Type_Flags{.Void})) == {} {
+					apparent_w := get_apparent_type(c, source)
+					if apparent_w != source && apparent_w != ct.TYPE_NONE && ct.store_kind(&c.store, apparent_w) == .Object {
+						weak_src = apparent_w
 					}
-					return .False
+				}
+			}
+			if weak_src != ct.TYPE_NONE {
+				ensure_object_members_resolved(c, weak_src)
+				sobj := ct.store_object(&c.store, weak_src)
+				if sobj != nil && _has_non_exempt_props_for_weak_check(c, weak_src, sobj) && _is_weak_intersection(c, inter_types) {
+					// Re-fetch `sobj` because `_is_weak_intersection` resolves members and may grow `c.store.objects`.
+					sobj = ct.store_object(&c.store, weak_src)
+					if sobj != nil && !_has_common_properties_with_any(c, weak_src, inter_types) {
+						if c.relater.report_errors {
+							c.relater.mismatch = Mismatch_Info{
+								has_mismatch = true,
+								source       = source,
+								target       = target,
+								weak_type    = true,
+							}
+						}
+						return .False
+					}
 				}
 			}
 		}
@@ -2219,10 +2233,13 @@ _relate_objects :: proc(
 	}
 
 	// Weak-type detection (target has >=1 optional props, 0 required props, 0 call/construct/index sigs).
-	// Decoupled from `check_excess`: runs on Assignable, Subtype, and Strict_Subtype (matching `tsgo`
-	// `relater.go:2708-2713`), skipped ONLY when checking individual constituents of an intersection
-	// target (`in_target_intersection == true`), where intersection-level weak-type detection runs instead.
-	if !in_target_intersection && !source_is_primitive && kind != .Comparable && kind != .Identity && _is_weak_object_type(&c.store, tobj) {
+	// Decoupled from `check_excess`: runs on Assignable, Subtype, and Strict_Subtype — including for
+	// primitive sources via their apparent boxed interfaces (e.g. `'utf8'` must NOT match
+	// `{ encoding?: null }`, matching `tsgo` `relater.go:2708-2713`), while primitives without a
+	// boxed lib interface (falling back to `TYPE_EMPTY_OBJECT`) remain exempt via 0-prop check.
+	// Skipped ONLY when checking individual constituents of an intersection target
+	// (`in_target_intersection == true`), where intersection-level weak-type detection runs instead.
+	if !in_target_intersection && kind != .Comparable && kind != .Identity && _is_weak_object_type(&c.store, tobj) {
 		if _has_non_exempt_props_for_weak_check(c, source, sobj) &&
 			!_has_common_properties(&c.store, sobj, tobj) &&
 			(!is_global_this_type(c, source) || !_global_this_has_common_property(c, tobj)) {

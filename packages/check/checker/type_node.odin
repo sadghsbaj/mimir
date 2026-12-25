@@ -4758,7 +4758,43 @@ _instantiate_type_body :: proc(
 
 	case .Tuple:
 		tup := ct.store_tuple(&c.store, type_id)
-		if tup == nil || len(tup.elem_types) == 0 {
+		if tup == nil {
+			return type_id, false
+		}
+		if len(tup.elem_types) == 0 {
+			if len(c.pending_deferred_types) > 0 || c.draining_deferred_depth > 0 {
+				if pend, found := _find_pending_deferred_entry(c, type_id); found {
+					root_src := type_id
+					eff_mapper := mapper_id
+					if pend.kind == .Instantiated_Tuple && pend.src_type != ct.TYPE_NONE {
+						root_src = pend.src_type
+						eff_mapper = _compose_flat_mapper(c, pend.mapper, mapper_id)
+					} else {
+						eff_mapper = _compose_flat_mapper(c, ct.MAPPER_ID_NONE, mapper_id)
+					}
+					if eff_mapper == ct.MAPPER_ID_NONE {
+						return root_src, true
+					}
+					if src_tup := ct.store_tuple(&c.store, root_src); src_tup != nil && len(src_tup.elem_types) > 0 {
+						return instantiate_type(c, root_src, eff_mapper), true
+					}
+					if existing, ex_ok := _find_pending_instantiated_entry(c, .Instantiated_Tuple, root_src, eff_mapper); ex_ok {
+						return existing, true
+					}
+					shell, s_err := ct.make_deferred_tuple_shell(&c.store, tup.is_readonly)
+					if s_err != nil {
+						return ct.TYPE_ERROR, true
+					}
+					_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+						type_id  = shell,
+						kind     = .Instantiated_Tuple,
+						readonly = tup.is_readonly,
+						src_type = root_src,
+						mapper   = eff_mapper,
+					})
+					return shell, true
+				}
+			}
 			return type_id, false
 		}
 		// Coinductive cycle guard for recursive generic tuple aliases (e.g. `type Tree<T> = T | [Tree<T>, Tree<T>]`).
@@ -6394,6 +6430,44 @@ _instantiate_object_type :: proc(
 	if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE {
 		obj_type_args := ct.object_type_args(&c.store, obj)
 		if len(obj_type_args) > 0 {
+			if obj_type_args[0] == ct.TYPE_NONE && (len(c.pending_deferred_types) > 0 || c.draining_deferred_depth > 0) {
+				if pend, found := _find_pending_deferred_entry(c, type_id); found &&
+					(pend.kind == .Array_Type || pend.kind == .Type_Ref_Args || pend.kind == .Instantiated_Ref) {
+					root_src := type_id
+					eff_mapper := mapper_id
+					if pend.kind == .Instantiated_Ref && pend.src_type != ct.TYPE_NONE {
+						root_src = pend.src_type
+						eff_mapper = _compose_flat_mapper(c, pend.mapper, mapper_id)
+					} else {
+						eff_mapper = _compose_flat_mapper(c, ct.MAPPER_ID_NONE, mapper_id)
+					}
+					if eff_mapper == ct.MAPPER_ID_NONE {
+						return root_src, true
+					}
+					if src_obj := ct.store_object(&c.store, root_src); src_obj != nil {
+						src_args := ct.object_type_args(&c.store, src_obj)
+						if len(src_args) > 0 && src_args[0] != ct.TYPE_NONE {
+							return instantiate_type(c, root_src, eff_mapper), true
+						}
+					}
+					if existing, ex_ok := _find_pending_instantiated_entry(c, .Instantiated_Ref, root_src, eff_mapper); ex_ok {
+						return existing, true
+					}
+					target := obj.target
+					arity := len(obj_type_args)
+					shell, s_err := ct.make_deferred_type_reference(&c.store, target, arity)
+					if s_err != nil {
+						return ct.TYPE_ERROR, true
+					}
+					_, _ = append(&c.pending_deferred_types, Pending_Deferred_Type{
+						type_id  = shell,
+						kind     = .Instantiated_Ref,
+						src_type = root_src,
+						mapper   = eff_mapper,
+					})
+					return shell, true
+				}
+			}
 			target := obj.target
 			arity := len(obj_type_args)
 			for &entry in c.instantiating_objects {
@@ -8762,8 +8836,177 @@ _populate_deferred_tuple_from_ast :: proc(
 	_ = ct.populate_deferred_tuple_shell(&c.store, tup_id, elem_types, elem_flags, names_arg)
 }
 
+@(private = "package", require_results)
+_is_pending_deferred_type :: proc "contextless" (c: ^Checker, type_id: ct.Type_Id) -> bool {
+	for p in c.pending_deferred_types {
+		if p.type_id == type_id {
+			return true
+		}
+	}
+	for d in 0 ..< c.draining_deferred_depth {
+		for p in c.draining_deferred_batches[d] {
+			if p.type_id == type_id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_find_pending_deferred_entry :: proc "contextless" (c: ^Checker, type_id: ct.Type_Id) -> (Pending_Deferred_Type, bool) {
+	for p in c.pending_deferred_types {
+		if p.type_id == type_id {
+			return p, true
+		}
+	}
+	for d := c.draining_deferred_depth - 1; d >= 0; d -= 1 {
+		for p in c.draining_deferred_batches[d] {
+			if p.type_id == type_id {
+				return p, true
+			}
+		}
+	}
+	return {}, false
+}
+
+@(private = "file", require_results)
+_find_pending_instantiated_entry :: proc "contextless" (
+	c: ^Checker,
+	kind: Deferred_Alias_Node_Kind,
+	src_type: ct.Type_Id,
+	mapper: ct.Mapper_Id,
+) -> (ct.Type_Id, bool) {
+	for p in c.pending_deferred_types {
+		if p.kind == kind && p.src_type == src_type && p.mapper == mapper {
+			return p.type_id, true
+		}
+	}
+	for d := c.draining_deferred_depth - 1; d >= 0; d -= 1 {
+		for p in c.draining_deferred_batches[d] {
+			if p.kind == kind && p.src_type == src_type && p.mapper == mapper {
+				return p.type_id, true
+			}
+		}
+	}
+	return ct.TYPE_NONE, false
+}
+
+@(private = "file")
+_collect_mapper_source_params :: proc(
+	s: ^ct.Type_Store,
+	mapper_id: ct.Mapper_Id,
+	out: ^[dynamic]ct.Type_Id,
+	depth: int = 0,
+) {
+	if s == nil || mapper_id == ct.MAPPER_ID_NONE || depth >= 32 {
+		return
+	}
+	m := ct.store_mapper(s, mapper_id)
+	if m == nil {
+		return
+	}
+	switch m.kind {
+	case .Identity:
+		return
+	case .Simple:
+		tp := ct.Type_Id(m.a)
+		if tp == ct.TYPE_NONE {
+			return
+		}
+		for ex in out^ {
+			if ex == tp {
+				return
+			}
+		}
+		_, _ = append(out, tp)
+	case .Array:
+		srcs := ct.store_type_list(s, ct.Type_List_Id(m.a))
+		for tp in srcs {
+			if tp == ct.TYPE_NONE {
+				continue
+			}
+			exists := false
+			for ex in out^ {
+				if ex == tp {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				_, _ = append(out, tp)
+			}
+		}
+	case .Merged, .Composite:
+		_collect_mapper_source_params(s, ct.Mapper_Id(m.a), out, depth + 1)
+		_collect_mapper_source_params(s, ct.Mapper_Id(m.b), out, depth + 1)
+	}
+}
+
+// Compose `m1` followed by `m2` into a canonical sorted flat mapper, dropping identity entries
+// (`T -> T`) so cyclic deferred-tuple / deferred-ref instantiations hit fixed points in O(1).
+@(private = "file", require_results)
+_compose_flat_mapper :: proc(c: ^Checker, m1, m2: ct.Mapper_Id) -> ct.Mapper_Id {
+	if m1 == ct.MAPPER_ID_NONE && m2 == ct.MAPPER_ID_NONE {
+		return ct.MAPPER_ID_NONE
+	}
+	srcs, s_err := make([dynamic]ct.Type_Id, 0, 8, c.heap_alloc)
+	if s_err != nil {
+		combined, _ := ct.combine_mappers(&c.store, m1, m2)
+		return combined
+	}
+	defer delete(srcs)
+
+	_collect_mapper_source_params(&c.store, m1, &srcs)
+	_collect_mapper_source_params(&c.store, m2, &srcs)
+	if len(srcs) == 0 {
+		return ct.MAPPER_ID_NONE
+	}
+
+	// Insertion sort by Type_Id for canonical mapper interning.
+	for i in 1 ..< len(srcs) {
+		key := srcs[i]
+		j := i - 1
+		for j >= 0 && srcs[j] > key {
+			srcs[j + 1] = srcs[j]
+			j -= 1
+		}
+		srcs[j + 1] = key
+	}
+
+	dsts, d_err := make([]ct.Type_Id, len(srcs), c.heap_alloc)
+	if d_err != nil {
+		combined, _ := ct.combine_mappers(&c.store, m1, m2)
+		return combined
+	}
+	defer delete(dsts, c.heap_alloc)
+
+	kept := 0
+	for src in srcs {
+		mid := _apply_mapper_to_type_param(c, src, m1) if m1 != ct.MAPPER_ID_NONE else src
+		dst := instantiate_type(c, mid, m2) if m2 != ct.MAPPER_ID_NONE else mid
+		if dst != src {
+			srcs[kept] = src
+			dsts[kept] = dst
+			kept += 1
+		}
+	}
+	if kept == 0 {
+		return ct.MAPPER_ID_NONE
+	}
+	if kept == 1 {
+		res, _ := ct.make_simple_mapper(&c.store, srcs[0], dsts[0])
+		return res
+	}
+	res, _ := ct.make_array_mapper(&c.store, srcs[:kept], dsts[:kept])
+	return res
+}
+
 @(private = "package")
 _drain_pending_deferred_types :: proc(c: ^Checker) {
+	if c.draining_deferred_depth > 0 {
+		return
+	}
 	MAX_DRAIN_ROUNDS :: 1024
 	for round := 0; len(c.pending_deferred_types) > 0 && round < MAX_DRAIN_ROUNDS; round += 1 {
 		batch, err := make([]Pending_Deferred_Type, len(c.pending_deferred_types), c.heap_alloc)
@@ -8774,7 +9017,19 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 		copy(batch, c.pending_deferred_types[:])
 		clear(&c.pending_deferred_types)
 
+		pushed_batch := false
+		if c.draining_deferred_depth < len(c.draining_deferred_batches) {
+			c.draining_deferred_batches[c.draining_deferred_depth] = batch
+			c.draining_deferred_depth += 1
+			pushed_batch = true
+		}
+
+		has_inst_entries := false
 		for entry in batch {
+			if entry.kind == .Instantiated_Tuple || entry.kind == .Instantiated_Ref {
+				has_inst_entries = true
+				continue
+			}
 			save_this := c.cur_this_type
 			if entry.this_type != ct.TYPE_NONE {
 				c.cur_this_type = entry.this_type
@@ -8885,6 +9140,8 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 						}
 					}
 				}
+
+			case .Instantiated_Tuple, .Instantiated_Ref:
 			}
 
 			if eh := ct.store_header(&c.store, entry.type_id); eh != nil {
@@ -8895,6 +9152,109 @@ _drain_pending_deferred_types :: proc(c: ^Checker) {
 			c.cur_this_type = save_this
 		}
 
+		// Pass 2: populate deferred tuple/ref instantiations once their source shells are populated.
+		if has_inst_entries {
+			for entry in batch {
+				if entry.kind == .Instantiated_Tuple {
+					if dst_tup := ct.store_tuple(&c.store, entry.type_id); dst_tup != nil && len(dst_tup.elem_types) > 0 {
+						continue
+					}
+					src_tup := ct.store_tuple(&c.store, entry.src_type)
+					if src_tup == nil || len(src_tup.elem_types) == 0 {
+						_, _ = append(&c.pending_deferred_types, entry)
+						continue
+					}
+					elems_stack: [8]ct.Type_Id = ---
+					elems, elems_heap := _stack_or_heap_copy(src_tup.elem_types, elems_stack[:], c.heap_alloc)
+					flags_stack: [8]ct.Tuple_Elem_Flags = ---
+					flags, flags_heap := _stack_or_heap_copy(src_tup.elem_flags, flags_stack[:], c.heap_alloc)
+					names_stack: [8]str.Atom = ---
+					names, names_heap := _stack_or_heap_copy(src_tup.elem_names, names_stack[:], c.heap_alloc)
+
+					_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{
+						src    = entry.src_type,
+						mapper = entry.mapper,
+						dst    = entry.type_id,
+					})
+					c.unpopulated_inst_shells += 1
+					hits_before := c.instantiation_limit_hits
+					aborted := false
+					for et, i in elems {
+						if _should_abort_instantiation(c, hits_before) {
+							aborted = true
+							break
+						}
+						elems[i] = instantiate_type(c, et, entry.mapper)
+					}
+					_ = pop(&c.instantiating_objects)
+					c.unpopulated_inst_shells -= 1
+
+					if !aborted {
+						_ = ct.populate_deferred_tuple_shell(&c.store, entry.type_id, elems, flags, names)
+					}
+					if eh := ct.store_header(&c.store, entry.type_id); eh != nil {
+						eh.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+					}
+					if elems_heap {
+						delete(elems, c.heap_alloc)
+					}
+					if flags_heap {
+						delete(flags, c.heap_alloc)
+					}
+					if names_heap {
+						delete(names, c.heap_alloc)
+					}
+				} else if entry.kind == .Instantiated_Ref {
+					if dst_obj := ct.store_object(&c.store, entry.type_id); dst_obj != nil {
+						dst_args := ct.object_type_args(&c.store, dst_obj)
+						if len(dst_args) > 0 && dst_args[0] != ct.TYPE_NONE {
+							continue
+						}
+					}
+					src_obj := ct.store_object(&c.store, entry.src_type)
+					src_args := ct.object_type_args(&c.store, src_obj) if src_obj != nil else nil
+					if len(src_args) == 0 || src_args[0] == ct.TYPE_NONE {
+						_, _ = append(&c.pending_deferred_types, entry)
+						continue
+					}
+					args_stack: [8]ct.Type_Id = ---
+					args, args_heap := _stack_or_heap_copy(src_args, args_stack[:], c.heap_alloc)
+
+					_, _ = append(&c.instantiating_objects, Instantiating_Object_Entry{
+						src    = entry.src_type,
+						mapper = entry.mapper,
+						dst    = entry.type_id,
+					})
+					c.unpopulated_inst_shells += 1
+					hits_before := c.instantiation_limit_hits
+					aborted := false
+					for a, i in args {
+						if _should_abort_instantiation(c, hits_before) {
+							aborted = true
+							break
+						}
+						args[i] = instantiate_type(c, a, entry.mapper)
+					}
+					_ = pop(&c.instantiating_objects)
+					c.unpopulated_inst_shells -= 1
+
+					if !aborted {
+						_ = ct.object_set_type_args(&c.store, entry.type_id, args)
+					}
+					if eh := ct.store_header(&c.store, entry.type_id); eh != nil {
+						eh.object_flags -= {.Contains_Type_Variables_Computed, .Contains_Type_Variables}
+					}
+					if args_heap {
+						delete(args, c.heap_alloc)
+					}
+				}
+			}
+		}
+
+		if pushed_batch {
+			c.draining_deferred_depth -= 1
+			c.draining_deferred_batches[c.draining_deferred_depth] = nil
+		}
 		delete(batch, c.heap_alloc)
 	}
 	if len(c.pending_deferred_types) > 0 {
