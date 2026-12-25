@@ -564,19 +564,29 @@ _check_object_expr :: proc(
 			!_expr_in_type_assertion(c, file_id, e.id) &&
 			!_expr_in_overloaded_call_arg(c, file_id, e.id) {
 			cur_own := own_keys_slice(own_keys_stack[:], own_keys_len, &own_keys_heap)
-			if len(cur_own) > 0 && _target_allows_own_spread_excess_check(c, effective_ctx) &&
-				is_type_assignable_to(c, obj_id, effective_ctx) {
+			if len(cur_own) > 0 && _target_allows_own_spread_excess_check(c, effective_ctx) {
+				// Pre-check whether any own key is actually excess BEFORE calling `is_type_assignable_to`
+				// so normal property-type mismatches never pollute the relater cache (preserving mismatch paths).
+				has_excess_own := false
 				for ok_entry in cur_own {
 					if _get_contextual_property_type(c, effective_ctx, ok_entry.name) == ct.TYPE_NONE {
-						emit_diag(
-							c,
-							file_id,
-							ok_entry.span,
-							diag.DIAG_T_EXCESS_PROPERTY,
-							"excess_property",
-							type_string(c, effective_ctx),
-							prop_display_name(c, ok_entry.name),
-						)
+						has_excess_own = true
+						break
+					}
+				}
+				if has_excess_own && is_type_assignable_to(c, obj_id, effective_ctx) {
+					for ok_entry in cur_own {
+						if _get_contextual_property_type(c, effective_ctx, ok_entry.name) == ct.TYPE_NONE {
+							emit_diag(
+								c,
+								file_id,
+								ok_entry.span,
+								diag.DIAG_T_EXCESS_PROPERTY,
+								"excess_property",
+								type_string(c, effective_ctx),
+								prop_display_name(c, ok_entry.name),
+							)
+						}
 					}
 				}
 			}
