@@ -138,7 +138,7 @@ _validate_indexed_access_type :: proc(
 
 // Check if `name_type` of a key-remapped mapped type (`[P in C as N]`) only produces
 // `never` or types assignable to `P` (a key filter like `Cond ? P : never`).
-@(private = "file", require_results)
+@(private = "package", require_results)
 _mapped_name_type_is_subset_of_param :: proc(
 	c: ^Checker,
 	name_t: ct.Type_Id,
@@ -178,6 +178,14 @@ _mapped_name_type_is_subset_of_param :: proc(
 				}
 			}
 			return true
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, name_t); inter != nil && len(inter.types) > 0 {
+			for m in inter.types {
+				if _mapped_name_type_is_subset_of_param(c, m, param_t, depth + 1) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -1350,8 +1358,21 @@ _get_actual_type_variable :: proc "contextless" (c: ^Checker, id: ct.Type_Id) ->
 @(private = "package", require_results)
 _apply_cond_flow_substs :: proc(c: ^Checker, res: ct.Type_Id) -> ct.Type_Id {
 	rk := ct.store_kind(&c.store, res)
+	limit := min(c.cond_flow_active_len, len(c.cond_flow_substs))
 	if rk != .Type_Parameter && rk != .Substitution && rk != .Indexed_Access && rk != .Conditional && rk != .Index {
-		return res
+		if c.cond_flow_contravariant || !could_contain_type_variables(c, res) {
+			return res
+		}
+		has_other := false
+		for i in 0 ..< limit {
+			if c.cond_flow_substs[i].check_kind == .Other {
+				has_other = true
+				break
+			}
+		}
+		if !has_other {
+			return res
+		}
 	}
 	base_res := _get_actual_type_variable(c, res)
 	base_kind := ct.store_kind(&c.store, base_res)
@@ -1359,7 +1380,6 @@ _apply_cond_flow_substs :: proc(c: ^Checker, res: ct.Type_Id) -> ct.Type_Id {
 		return res
 	}
 
-	limit := min(c.cond_flow_active_len, len(c.cond_flow_substs))
 	combined_con := ct.TYPE_NONE
 	for i in 0 ..< limit {
 		entry := &c.cond_flow_substs[i]

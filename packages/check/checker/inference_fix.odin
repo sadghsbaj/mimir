@@ -18,12 +18,12 @@ _info_has_candidates :: #force_inline proc "contextless" (info: ^Inference_Info)
 }
 
 @(private = "package", require_results)
-_resolve_inference_info :: proc(
+_resolve_inference_info_with_fallback :: proc(
 	c: ^Checker,
 	info: ^Inference_Info,
 	sig: ^ct.Signature,
 	all_infos: []Inference_Info,
-) -> ct.Type_Id {
+) -> (inferred_t: ct.Type_Id, fallback_t: ct.Type_Id) {
 	cov_t := ct.TYPE_NONE
 	if len(info.candidates) > 0 {
 		cov_t = _get_covariant_inference(c, info, sig)
@@ -34,15 +34,19 @@ _resolve_inference_info :: proc(
 	}
 
 	if cov_t == ct.TYPE_NONE {
-		return contra_t
+		return contra_t, ct.TYPE_NONE
 	}
 	if contra_t == ct.TYPE_NONE {
-		return cov_t
+		return cov_t, ct.TYPE_NONE
 	}
 
-	// Both co- and contra-variant candidates exist (matching tsgo `getInferredType`):
-	// prefer covariant if it is not `never`/`any` and is assignable to at least one contra candidate.
+	// Both co- and contra-variant candidates exist (matching `tsgo` `inference.go:1338-1350`):
+	// prefer covariant ONLY if it is not `never`/`any`, is assignable to at least one contra candidate,
+	// ALL of this param's own covariant candidates are assignable to it (no conflicting candidates),
+	// AND every other type parameter constrained to this type parameter has all its candidates
+	// assignable to it! Otherwise prefer the contravariant inference (with covariant as fallback).
 	cov_f := ct.store_flags(&c.store, cov_t)
+	prefer_cov := false
 	if (cov_f & ct.Type_Flags{.Never, .Any}) == {} {
 		matches_contra := false
 		for cc in info.contra_candidates {
@@ -52,11 +56,40 @@ _resolve_inference_info :: proc(
 			}
 		}
 		if matches_contra {
-			_ = all_infos
-			return cov_t
+			all_compat := true
+			for &other in all_infos {
+				is_self := other.type_param == info.type_param
+				is_constrained_to_self := !is_self && get_type_param_constraint(c, other.type_param) == info.type_param
+				if is_self || is_constrained_to_self {
+					for cand in other.candidates {
+						if !is_type_assignable_to(c, ct.get_regular_type(&c.store, cand), cov_t) {
+							all_compat = false
+							break
+						}
+					}
+					if !all_compat {
+						break
+					}
+				}
+			}
+			prefer_cov = all_compat
 		}
 	}
-	return contra_t
+	if prefer_cov {
+		return cov_t, contra_t
+	}
+	return contra_t, cov_t
+}
+
+@(private = "package", require_results)
+_resolve_inference_info :: proc(
+	c: ^Checker,
+	info: ^Inference_Info,
+	sig: ^ct.Signature,
+	all_infos: []Inference_Info,
+) -> ct.Type_Id {
+	res, _ := _resolve_inference_info_with_fallback(c, info, sig, all_infos)
+	return res
 }
 
 @(private = "file", require_results)
@@ -130,7 +163,13 @@ _get_covariant_inference :: proc(
 		defer delete(fresh_lits)
 		for cand, i in normalized {
 			orig := info.candidates[i]
-			if .Fresh_Literal in ct.store_object_flags(&c.store, orig) {
+			orig_h := ct.store_header(&c.store, orig)
+			// Union fresh object/tuple literals (matching `tsgo` `unionObjectAndArrayLiteralCandidates`)
+			// and un-widened fresh literal candidates (when `widen_lit == false`, i.e. top-level return
+			// type param), while widened primitive literals (`1`, `""` -> `number`, `string`) go to
+			// `_find_common_supertype` instead of forming an unsound `number | string` union!
+			is_fresh_obj_or_tup := orig_h != nil && (orig_h.kind == .Object || orig_h.kind == .Tuple) && (.Fresh_Literal in orig_h.object_flags)
+			if is_fresh_obj_or_tup || (.Fresh_Literal in ct.store_object_flags(&c.store, cand)) {
 				_, _ = append(&fresh_lits, cand)
 			} else {
 				_, _ = append(&combined, cand)
@@ -150,8 +189,9 @@ _get_covariant_inference :: proc(
 		return combined[0]
 	}
 
-	// 3. Separate null/undefined (when strictNullChecks) so `[string, null]` -> `string | null`,
-	//    while unrelated primary types pick the leftmost common supertype instead of forming a union!
+	// 3. Separate null/undefined (when strictNullChecks) — including from nullable union candidates
+	//    like `undefined | D` paired with `B` (`inferenceOfNullableObjectTypesWithCommonBase.ts`) —
+	//    so `[undefined | D, B]` finds common supertype `B` and re-attaches `| undefined` -> `B | undefined`!
 	primary, p_err := make([dynamic]ct.Type_Id, 0, len(combined), c.heap_alloc)
 	if p_err != nil {
 		return combined[0]
@@ -164,6 +204,31 @@ _get_covariant_inference :: proc(
 			has_null = true
 		} else if cand == ct.TYPE_UNDEFINED {
 			has_undef = true
+		} else if c.opts.strict_null_checks && ct.store_kind(&c.store, cand) == .Union {
+			if u := ct.store_union(&c.store, cand); u != nil && len(u.types) > 1 {
+				cand_has_null := false
+				cand_has_undef := false
+				for m in u.types {
+					if m == ct.TYPE_NULL {
+						cand_has_null = true
+					} else if m == ct.TYPE_UNDEFINED {
+						cand_has_undef = true
+					}
+				}
+				if cand_has_null || cand_has_undef {
+					if cand_has_null {
+						has_null = true
+					}
+					if cand_has_undef {
+						has_undef = true
+					}
+					if nn, nn_err := ct.get_non_nullable_type(&c.store, cand); nn_err == nil && nn != ct.TYPE_NEVER && nn != ct.TYPE_NONE {
+						_, _ = append(&primary, nn)
+					}
+					continue
+				}
+			}
+			_, _ = append(&primary, cand)
 		} else {
 			_, _ = append(&primary, cand)
 		}
@@ -193,55 +258,82 @@ _get_covariant_inference :: proc(
 }
 
 @(private = "file", require_results)
+_literal_type_base_check :: proc(
+	c: ^Checker,
+	t: ct.Type_Id,
+	common_base: ^ct.Type_Id,
+	is_enum_base: ^bool,
+	depth: int,
+) -> bool {
+	if depth >= 4 || t == ct.TYPE_NEVER {
+		return true
+	}
+	h := ct.store_header(&c.store, t)
+	if h == nil {
+		return false
+	}
+	if h.kind == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		if len(members) != len(u.types) {
+			return false
+		}
+		for m in members {
+			if !_literal_type_base_check(c, m, common_base, is_enum_base, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	if .Enum_Literal in h.flags {
+		if h.symbol == binder.SYMBOL_ID_NONE {
+			return false
+		}
+		enum_base := _enum_member_parent_type(c, t)
+		if enum_base == ct.TYPE_NONE {
+			return false
+		}
+		if common_base^ == ct.TYPE_NONE {
+			common_base^ = enum_base
+			is_enum_base^ = true
+		} else if !is_enum_base^ || common_base^ != enum_base {
+			return false
+		}
+		return true
+	}
+	base := ct.TYPE_NONE
+	if .String_Literal in h.flags {
+		base = ct.TYPE_STRING
+	} else if .Number_Literal in h.flags {
+		base = ct.TYPE_NUMBER
+	} else if .Boolean_Literal in h.flags {
+		base = ct.TYPE_BOOLEAN
+	} else if .BigInt_Literal in h.flags {
+		base = ct.TYPE_BIGINT
+	} else {
+		return false
+	}
+	if common_base^ == ct.TYPE_NONE {
+		common_base^ = base
+	} else if is_enum_base^ || common_base^ != base {
+		return false
+	}
+	return true
+}
+
+@(private = "file", require_results)
 _literal_types_with_same_base_type :: proc(c: ^Checker, types: []ct.Type_Id) -> bool {
 	common_base := ct.TYPE_NONE
-	common_enum_sym := binder.SYMBOL_ID_NONE
 	is_enum_base := false
 	for t in types {
-		if t == ct.TYPE_NEVER {
-			continue
-		}
-		h := ct.store_header(&c.store, t)
-		if h == nil {
-			return false
-		}
-		if .Enum_Literal in h.flags {
-			// Enum members belong to the same base ONLY if they come from the SAME enum!
-			sym := h.symbol
-			if sym == binder.SYMBOL_ID_NONE {
-				return false
-			}
-			// Parent enum symbol is stored on the enum member's parent; use `enum_parent` if available,
-			// or treat different enum symbols conservatively via `get_base_type_of_literal_type`.
-			enum_base := _enum_member_parent_type(c, t)
-			if enum_base == ct.TYPE_NONE {
-				return false
-			}
-			if common_base == ct.TYPE_NONE {
-				common_base = enum_base
-				is_enum_base = true
-				common_enum_sym = sym
-			} else if !is_enum_base || common_base != enum_base {
-				return false
-			}
-			_ = common_enum_sym
-			continue
-		}
-		base := ct.TYPE_NONE
-		if .String_Literal in h.flags {
-			base = ct.TYPE_STRING
-		} else if .Number_Literal in h.flags {
-			base = ct.TYPE_NUMBER
-		} else if .Boolean_Literal in h.flags {
-			base = ct.TYPE_BOOLEAN
-		} else if .BigInt_Literal in h.flags {
-			base = ct.TYPE_BIGINT
-		} else {
-			return false
-		}
-		if common_base == ct.TYPE_NONE {
-			common_base = base
-		} else if is_enum_base || common_base != base {
+		if !_literal_type_base_check(c, t, &common_base, &is_enum_base, 0) {
 			return false
 		}
 	}
@@ -2860,12 +2952,41 @@ _erase_sig_to_base_constraints :: proc(c: ^Checker, sig_id: ct.Sig_Id) -> ct.Sig
 	if len(reps) != len(tps) {
 		return sig_id
 	}
+	any_mapper := ct.MAPPER_ID_NONE
 	for tp, i in tps {
 		con := get_type_param_constraint(c, tp)
 		if con != ct.TYPE_NONE && con != tp {
 			if i > 0 {
 				pm, _ := ct.make_array_mapper(&c.store, tps[:i], reps[:i])
 				con = instantiate_type(c, con, pm)
+			}
+			// Break F-bounded self-referential constraints (e.g. `<S extends Array<S>>(x: S) => T`
+			// in `genericFunctionParameters.ts`): replace any remaining occurrence of `tps` inside
+			// `con` with `any` so `Array<S>` erases cleanly to `Array<any>` without leaking `S`!
+			mentions_local := false
+			for local_tp in tps {
+				if _type_mentions_target_tp(c, con, local_tp, 0) {
+					mentions_local = true
+					break
+				}
+			}
+			if mentions_local {
+				if any_mapper == ct.MAPPER_ID_NONE {
+					anys_stack: [8]ct.Type_Id = ---
+					anys, a_heap := _stack_or_heap_alloc(ct.Type_Id, anys_stack[:], len(tps), c.heap_alloc)
+					if len(anys) == len(tps) {
+						for j in 0 ..< len(anys) {
+							anys[j] = ct.TYPE_ANY
+						}
+						any_mapper, _ = ct.make_array_mapper(&c.store, tps, anys)
+					}
+					if a_heap {
+						delete(anys, c.heap_alloc)
+					}
+				}
+				if any_mapper != ct.MAPPER_ID_NONE {
+					con = instantiate_type(c, con, any_mapper)
+				}
 			}
 			reps[i] = con
 		} else {

@@ -1303,7 +1303,8 @@ get_conditional_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id) -> ct.Type_I
 		}
 	} else if len(data.infer_params) == 0 && inst_ext != ct.TYPE_NONE && inst_ext != ct.TYPE_ERROR &&
 		inst_ext != ct.TYPE_UNKNOWN && inst_ext != ct.TYPE_ANY && inst_ext != inst_check &&
-		ct.store_kind(&c.store, data.check_type) != .Intrinsic &&
+		inst_check != ct.TYPE_ANY && inst_check != ct.TYPE_UNKNOWN && inst_check != ct.TYPE_NEVER &&
+		inst_check != ct.TYPE_ERROR && inst_check != ct.TYPE_VOID &&
 		(_is_instantiable_type(c, inst_check) || _is_instantiable_type(c, inst_ext)) {
 		expr_sub, _ = ct.make_substitution_type(&c.store, inst_check, inst_ext, false)
 		expr_sub_from = inst_check
@@ -1515,7 +1516,13 @@ _get_conditional_inferred_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id, us
 	}
 	if use_base_check_infer && has_narrowable_infer && len(implied_vals) == len(inf_params) {
 		base_check := get_base_constraint_type(c, inst_check)
-		if base_check != ct.TYPE_NONE && base_check != ct.TYPE_UNKNOWN && base_check != ct.TYPE_ANY && base_check != ct.TYPE_ERROR && base_check != inst_check {
+		match_src := base_check
+		if (match_src == ct.TYPE_NONE || match_src == ct.TYPE_UNKNOWN || match_src == inst_check) &&
+			ct.store_kind(&c.store, inst_check) == .Mapped {
+			match_src = inst_check
+		}
+		if match_src != ct.TYPE_NONE && match_src != ct.TYPE_UNKNOWN && match_src != ct.TYPE_ANY && match_src != ct.TYPE_ERROR &&
+			(match_src != inst_check || ct.store_kind(&c.store, inst_check) == .Mapped) {
 			pattern_mapper := data.mapper
 			if pattern_mapper != ct.MAPPER_ID_NONE {
 				id_inf_mapper, _ := ct.make_shadow_array_mapper(&c.store, inf_params, inf_params)
@@ -1543,9 +1550,9 @@ _get_conditional_inferred_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id, us
 				// independently would unsoundly bind `Underlying = base_check`.
 				matched := false
 				if !_ext_has_direct_bare_infer_in_intersection(c, inst_ext_pattern, inf_params) {
-					matched = _match_infer_pattern(c, base_check, inst_ext_pattern, inf_params, slots, 0, false)
+					matched = _match_infer_pattern(c, match_src, inst_ext_pattern, inf_params, slots, 0, false)
 					if !matched && ct.store_kind(&c.store, inst_ext_pattern) == .Tuple {
-						if arr_el, _, is_arr := get_array_element_type(c, base_check); is_arr {
+						if arr_el, _, is_arr := get_array_element_type(c, match_src); is_arr {
 							if tup := ct.store_tuple(&c.store, inst_ext_pattern); tup != nil {
 								e_stack: [8]ct.Type_Id = ---
 								f_stack: [8]ct.Tuple_Elem_Flags = ---
@@ -1562,7 +1569,7 @@ _get_conditional_inferred_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id, us
 								if len(t_elems) == len(tup.elem_types) && len(t_flags) == len(tup.elem_flags) {
 									for el, ei in t_elems {
 										ef := t_flags[ei]
-										cand := base_check if (.Variadic in ef) else arr_el
+										cand := match_src if (.Variadic in ef) else arr_el
 										if _match_infer_pattern(c, cand, el, inf_params, slots, 0, false) {
 											matched = true
 										}
@@ -1660,17 +1667,28 @@ _get_conditional_inferred_true_type :: proc(c: ^Checker, cond_id: ct.Type_Id, us
 
 // Replace occurrences of a non-Type_Parameter expression `from_t` inside `t` with `to_t`
 // (e.g. `Expr extends U ? Expr : never` -> `Substitution(Expr, U)`).
+// Matches `tsgo` `getConditionalFlowTypeOfType`: non-type-variable `from_t` (like `number`
+// or `"parameters"`) is ONLY substituted in covariant positions, whereas type variables
+// (`.Type_Parameter` / `.Indexed_Access`) are substituted regardless of variance!
 @(private = "file", require_results)
 _substitute_expr_in_type :: proc(
 	c: ^Checker,
 	t, from_t, to_t: ct.Type_Id,
 	depth: int,
+	covariant: bool = true,
 ) -> ct.Type_Id {
 	if depth >= 4 || t == ct.TYPE_NONE || from_t == ct.TYPE_NONE || to_t == ct.TYPE_NONE {
 		return t
 	}
 	if t == from_t {
-		return to_t
+		if covariant {
+			return to_t
+		}
+		fk := ct.store_kind(&c.store, from_t)
+		if fk == .Type_Parameter || fk == .Indexed_Access {
+			return to_t
+		}
+		return t
 	}
 	#partial switch ct.store_kind(&c.store, t) {
 	case .Union:
@@ -1683,7 +1701,7 @@ _substitute_expr_in_type :: proc(
 				}
 				changed := false
 				for m, i in m_copy {
-					sm := _substitute_expr_in_type(c, m, from_t, to_t, depth + 1)
+					sm := _substitute_expr_in_type(c, m, from_t, to_t, depth + 1, covariant)
 					if sm != m {
 						m_copy[i] = sm
 						changed = true
@@ -1705,7 +1723,7 @@ _substitute_expr_in_type :: proc(
 				}
 				changed := false
 				for m, i in m_copy {
-					sm := _substitute_expr_in_type(c, m, from_t, to_t, depth + 1)
+					sm := _substitute_expr_in_type(c, m, from_t, to_t, depth + 1, covariant)
 					if sm != m {
 						m_copy[i] = sm
 						changed = true
@@ -1719,15 +1737,15 @@ _substitute_expr_in_type :: proc(
 		}
 	case .Indexed_Access:
 		if ia := ct.store_indexed_access(&c.store, t); ia != nil {
-			so := _substitute_expr_in_type(c, ia.object_type, from_t, to_t, depth + 1)
-			si := _substitute_expr_in_type(c, ia.index_type, from_t, to_t, depth + 1)
+			so := _substitute_expr_in_type(c, ia.object_type, from_t, to_t, depth + 1, covariant)
+			si := _substitute_expr_in_type(c, ia.index_type, from_t, to_t, depth + 1, covariant)
 			if so != ia.object_type || si != ia.index_type {
 				return eval_indexed_access_type(c, so, si)
 			}
 		}
 	case .Index:
 		if idx := ct.store_index_type(&c.store, t); idx != nil {
-			st := _substitute_expr_in_type(c, idx.target, from_t, to_t, depth + 1)
+			st := _substitute_expr_in_type(c, idx.target, from_t, to_t, depth + 1, covariant)
 			if st != idx.target {
 				return eval_keyof_type(c, st)
 			}
@@ -1735,9 +1753,9 @@ _substitute_expr_in_type :: proc(
 	case .Mapped:
 		if md := ct.store_mapped(&c.store, t); md != nil && md.resolved_object == ct.TYPE_NONE {
 			data := md^
-			new_con := _substitute_expr_in_type(c, data.constraint_type, from_t, to_t, depth + 1)
-			new_tmpl := _substitute_expr_in_type(c, data.template_type, from_t, to_t, depth + 1) if data.template_type != ct.TYPE_NONE else ct.TYPE_NONE
-			new_name := _substitute_expr_in_type(c, data.name_type, from_t, to_t, depth + 1) if data.name_type != ct.TYPE_NONE else ct.TYPE_NONE
+			new_con := _substitute_expr_in_type(c, data.constraint_type, from_t, to_t, depth + 1, covariant)
+			new_tmpl := _substitute_expr_in_type(c, data.template_type, from_t, to_t, depth + 1, covariant) if data.template_type != ct.TYPE_NONE else ct.TYPE_NONE
+			new_name := _substitute_expr_in_type(c, data.name_type, from_t, to_t, depth + 1, covariant) if data.name_type != ct.TYPE_NONE else ct.TYPE_NONE
 			if new_con != data.constraint_type || new_tmpl != data.template_type || new_name != data.name_type {
 				new_md := data
 				new_md.constraint_type = new_con
@@ -1765,7 +1783,7 @@ _substitute_expr_in_type :: proc(
 				is_ro := tup.is_readonly
 				changed := false
 				for el, i in elems {
-					sel := _substitute_expr_in_type(c, el, from_t, to_t, depth + 1)
+					sel := _substitute_expr_in_type(c, el, from_t, to_t, depth + 1, covariant)
 					if sel != el {
 						elems[i] = sel
 						changed = true
@@ -1776,8 +1794,124 @@ _substitute_expr_in_type :: proc(
 				}
 			}
 		}
+	case .Object:
+		// Recurse into pure anonymous callable objects (`(cb: (n: number) => void) => void`)
+		// flipping `covariant` across parameter boundaries (`callOfConditionalTypeWithConcreteBranches.ts`).
+		oh := ct.store_header(&c.store, t)
+		if oh != nil && (.Anonymous in oh.object_flags) && (.Members_Resolved in oh.object_flags) {
+			if obj := ct.store_object(&c.store, t); obj != nil &&
+				len(ct.object_props(&c.store, obj)) == 0 &&
+				len(ct.object_construct_sigs(&c.store, obj)) == 0 &&
+				len(ct.object_index_infos(&c.store, obj)) == 0 {
+				orig_calls := ct.object_call_sigs(&c.store, obj)
+				if len(orig_calls) > 0 && len(orig_calls) <= 8 {
+					calls_stack: [8]ct.Sig_Id = ---
+					calls_copy := calls_stack[:len(orig_calls)]
+					copy(calls_copy, orig_calls)
+					orig_flags := oh.object_flags
+					orig_sym := oh.symbol
+					orig_name := obj.name
+					orig_decl := obj.decl
+					any_sig_changed := false
+					for sid, si in calls_copy {
+						sig_ptr := ct.store_signature(&c.store, sid)
+						if sig_ptr == nil {
+							continue
+						}
+						s := sig_ptr^
+						p_stack: [8]ct.Param_Info = ---
+						p_copy, p_heap := _stack_or_heap_copy(s.params, p_stack[:], c.heap_alloc)
+						sig_changed := false
+						if len(p_copy) == len(s.params) {
+							for &p in p_copy {
+								np := _substitute_expr_in_type(c, p.type_id, from_t, to_t, depth + 1, !covariant)
+								if np != p.type_id {
+									p.type_id = np
+									sig_changed = true
+								}
+							}
+						}
+						nret := _substitute_expr_in_type(c, s.return_type, from_t, to_t, depth + 1, covariant)
+						if nret != s.return_type {
+							sig_changed = true
+						}
+						if sig_changed {
+							nsid, _ := ct.store_add_signature(&c.store, ct.Signature{
+								type_params         = s.type_params,
+								params              = p_copy,
+								decl                = s.decl,
+								predicate           = s.predicate,
+								this_param          = s.this_param,
+								return_type         = nret,
+								min_arg_count       = s.min_arg_count,
+								has_rest            = s.has_rest,
+								is_abstract         = s.is_abstract,
+								is_method           = s.is_method,
+								literal_param_state = s.literal_param_state,
+							})
+							calls_copy[si] = nsid
+							any_sig_changed = true
+						}
+						if p_heap {
+							delete(p_copy, c.heap_alloc)
+						}
+					}
+					if any_sig_changed {
+						if new_obj, err := ct.make_object_type(&c.store, (orig_flags - {.Fresh_Literal}) | {.Members_Resolved, .Base_Types_Resolved}, orig_sym, orig_name); err == nil {
+							ct.store_object(&c.store, new_obj).decl = orig_decl
+							_ = ct.object_freeze_members(&c.store, new_obj, nil, calls_copy, nil, nil, nil)
+							return new_obj
+						}
+					}
+				}
+			}
+		}
 	}
 	return t
+}
+
+// Simplify trivial deferred conditional types matching `tsgo`'s `getSimplifiedConditionalType`:
+//   - `T extends U ? T : never` -> `T` (if `restrictive(T) <: restrictive(U)` or `T == any`) or `never` (if `T & U == never`)
+//   - `T extends U ? never : T` -> `never` (if `restrictive(T) <: restrictive(U)` and `T != any`) or `T` (if `T & U == never` or `T == any`)
+@(private = "package", require_results)
+get_simplified_conditional_type :: proc(c: ^Checker, cond_id: ct.Type_Id, depth: int = 0) -> ct.Type_Id {
+	if depth >= 8 || cond_id == ct.TYPE_NONE || ct.store_kind(&c.store, cond_id) != .Conditional {
+		return cond_id
+	}
+	cd := ct.store_conditional(&c.store, cond_id)
+	if cd == nil || len(cd.infer_params) > 0 {
+		return cond_id
+	}
+	data := cd^
+	inst_check := instantiate_type(c, data.check_type, data.mapper)
+	inst_ext := instantiate_type(c, data.extends_type, data.mapper)
+	if inst_check == ct.TYPE_ERROR || inst_ext == ct.TYPE_ERROR {
+		return cond_id
+	}
+	true_t := get_conditional_true_type(c, cond_id)
+	false_t := get_conditional_false_type(c, cond_id)
+	actual_check := _unwrap_algebra_wrapper(c, inst_check)
+
+	// `T extends U ? T : never` (e.g. `Extract<T, T>`, `Extract<keyof Params, keyof Params>`).
+	if false_t == ct.TYPE_NEVER && _unwrap_algebra_wrapper(c, true_t) == actual_check {
+		if inst_check == ct.TYPE_ANY || inst_ext == ct.TYPE_ANY || inst_ext == ct.TYPE_UNKNOWN || inst_check == inst_ext {
+			return get_simplified_conditional_type(c, true_t, depth + 1)
+		}
+		if inst_ext == ct.TYPE_NEVER {
+			return ct.TYPE_NEVER
+		}
+	}
+
+	// `T extends U ? never : T` (e.g. `Exclude<T, never>`, `Exclude<keyof Params, never>`).
+	if true_t == ct.TYPE_NEVER && _unwrap_algebra_wrapper(c, false_t) == actual_check {
+		if inst_check != ct.TYPE_ANY && (inst_ext == ct.TYPE_ANY || inst_ext == ct.TYPE_UNKNOWN || inst_check == inst_ext) {
+			return ct.TYPE_NEVER
+		}
+		if inst_check == ct.TYPE_ANY || inst_ext == ct.TYPE_NEVER {
+			return get_simplified_conditional_type(c, false_t, depth + 1)
+		}
+	}
+	return cond_id
 }
 
 // Default constraint (`inferred_true_branch | false_branch`) of a deferred conditional type,

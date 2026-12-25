@@ -1342,9 +1342,8 @@ _resolve_type_param_list_buf :: proc(
 						continue
 					}
 					if !_type_node_refs_unresolved_tparam(tp.constraint, decl.params, resolved_con, i, 0) {
-						c_res, d_res := _resolve_type_param_bounds(c, file_id, &tp, out[i])
+						c_res, _ := _resolve_type_param_bounds(c, file_id, &tp, out[i], true, false)
 						just_resolved_con[i] = c_res
-						just_resolved_def[i] = d_res
 						resolved_con[i] = true
 						progressed = true
 					}
@@ -1354,21 +1353,31 @@ _resolve_type_param_list_buf :: proc(
 				}
 			}
 			for &tp, i in decl.params {
-				if out[i] == ct.TYPE_ERROR {
+				if out[i] == ct.TYPE_ERROR || resolved_con[i] {
 					continue
 				}
-				if !resolved_con[i] || tp.default_type != nil {
-					c_res, d_res := _resolve_type_param_bounds(c, file_id, &tp, out[i])
-					just_resolved_con[i] = just_resolved_con[i] || c_res
-					just_resolved_def[i] = just_resolved_def[i] || d_res
+				c_res, _ := _resolve_type_param_bounds(c, file_id, &tp, out[i], true, false)
+				just_resolved_con[i] = just_resolved_con[i] || c_res
+			}
+			for &tp, i in decl.params {
+				if out[i] == ct.TYPE_ERROR || tp.default_type == nil {
+					continue
 				}
+				_, d_res := _resolve_type_param_bounds(c, file_id, &tp, out[i], false, true)
+				just_resolved_def[i] = just_resolved_def[i] || d_res
 			}
 		} else {
 			for &tp, i in decl.params {
 				if out[i] == ct.TYPE_ERROR {
 					continue
 				}
-				just_resolved_con[i], just_resolved_def[i] = _resolve_type_param_bounds(c, file_id, &tp, out[i])
+				just_resolved_con[i], _ = _resolve_type_param_bounds(c, file_id, &tp, out[i], true, false)
+			}
+			for &tp, i in decl.params {
+				if out[i] == ct.TYPE_ERROR || tp.default_type == nil {
+					continue
+				}
+				_, just_resolved_def[i] = _resolve_type_param_bounds(c, file_id, &tp, out[i], false, true)
 			}
 		}
 	} else {
@@ -1545,6 +1554,8 @@ _resolve_type_param_bounds :: proc(
 	file_id: binder.File_Id,
 	tp: ^ast.Ts_Type_Parameter,
 	tp_id: ct.Type_Id,
+	resolve_con: bool = true,
+	resolve_def: bool = true,
 ) -> (just_resolved_con: bool, just_resolved_def: bool) {
 	data := ct.store_type_param(&c.store, tp_id)
 	if data == nil {
@@ -1560,14 +1571,21 @@ _resolve_type_param_bounds :: proc(
 		c.cond_flow_active_len = saved_cond_flow_len
 		c.cond_flow_contravariant = saved_cond_flow_contra
 	}
-	if tp.constraint != nil && data.constraint == ct.TYPE_NONE {
+	if resolve_con && tp.constraint != nil && data.constraint == ct.TYPE_NONE {
+		// Guard against self-referential constraints (e.g. `U extends Loop<T, U>`,
+		// `T extends { x: Map<T["x"]> }`) so re-entrant resolution breaks cleanly
+		// without hitting `MAX_EVAL_DEPTH` or emitting false `T3142 invalid_index_access`.
+		data.constraint = ct.TYPE_ANY
 		con := get_type_from_type_node(c, file_id, tp.constraint)
 		if d := ct.store_type_param(&c.store, tp_id); d != nil {
 			d.constraint = con
 			just_resolved_con = true
 		}
 	}
-	if tp.default_type != nil && ct.store_type_param(&c.store, tp_id).default_type == ct.TYPE_NONE {
+	if resolve_def && tp.default_type != nil && ct.store_type_param(&c.store, tp_id).default_type == ct.TYPE_NONE {
+		if d_pre := ct.store_type_param(&c.store, tp_id); d_pre != nil {
+			d_pre.default_type = ct.TYPE_ANY
+		}
 		def := get_type_from_type_node(c, file_id, tp.default_type)
 		if d := ct.store_type_param(&c.store, tp_id); d != nil {
 			d.default_type = def

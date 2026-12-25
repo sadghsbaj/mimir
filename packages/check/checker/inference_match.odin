@@ -617,6 +617,27 @@ _infer_from_types :: proc(
 				}
 			}
 		}
+		// Primitives (e.g. `"z"` with apparent `String[number]: string`) must NEVER infer
+		// against `Array<T>` / `ReadonlyArray<T>` (`nestedTypeVariableInfersLiteral.ts`)!
+		if (sh.flags & ct.TYPE_FLAGS_PRIMITIVE) != {} {
+			return
+		}
+	}
+
+	// 11a. Higher-order Indexed_Access vs Indexed_Access (`A[B]` vs `T[K]` -> infer `A -> T`, `B -> K`).
+	if t_kind == .Indexed_Access && s_kind == .Indexed_Access {
+		sia := ct.store_indexed_access(&c.store, source)
+		tia := ct.store_indexed_access(&c.store, target)
+		if sia != nil && tia != nil {
+			s_obj, s_idx := sia.object_type, sia.index_type
+			t_obj, t_idx := tia.object_type, tia.index_type
+			save_top := state.top_level
+			state.top_level = false
+			_infer_from_types(c, state, s_obj, t_obj)
+			_infer_from_types(c, state, s_idx, t_idx)
+			state.top_level = save_top
+			return
+		}
 	}
 
 	// 11b. Array<S> / Tuple / Array-constrained Type_Parameter vs Iterable<T>.
@@ -1026,6 +1047,46 @@ _infer_to_mapped_type_with_constraint :: proc(
 					_record_candidate(c, state, info, rev)
 					state.priority = save_p
 					state.top_level = save_top
+				}
+				// Also infer any OTHER unfixed outer type parameters appearing in the mapped
+				// template (e.g. `A` in `Funcs<A, B> = { [K in keyof B]: { fn: (a: A, b: B) => void; thing: B[K] } }`)
+				// while temporarily holding `t_param` fixed so we don't perturb its homomorphic inference!
+				if len(state.infos) > 1 && ct.store_kind(&c.store, source) == .Object && data.template_type != ct.TYPE_NONE {
+					tmpl := instantiate_type(c, data.template_type, data.mapper)
+					has_other_unfixed := false
+					for &other in state.infos {
+						if other.type_param != t_param && !other.is_fixed {
+							has_other_unfixed = true
+							break
+						}
+					}
+					if has_other_unfixed && tmpl != ct.TYPE_NONE {
+						ensure_object_members_resolved(c, source)
+						if sobj := ct.store_object(&c.store, source); sobj != nil {
+							s_props := ct.object_props(&c.store, sobj)
+							if len(s_props) > 0 {
+								p_stack: [16]ct.Type_Id = ---
+								p_types, p_heap := _stack_or_heap_alloc(ct.Type_Id, p_stack[:], len(s_props), c.heap_alloc)
+								defer if p_heap {
+									delete(p_types, c.heap_alloc)
+								}
+								if len(p_types) == len(s_props) {
+									for sp, pi in s_props {
+										p_types[pi] = sp.type_id
+									}
+									save_fixed := info.is_fixed
+									save_top := state.top_level
+									info.is_fixed = true
+									state.top_level = false
+									for pt_val in p_types {
+										_infer_from_types(c, state, pt_val, tmpl)
+									}
+									info.is_fixed = save_fixed
+									state.top_level = save_top
+								}
+							}
+						}
+					}
 				}
 				return
 			}
@@ -2934,8 +2995,31 @@ instantiate_generic_sig_for_target :: proc(
 		info.inferred_type = resolved
 	}
 
-	if check_constraints && !_verify_inferred_constraints(c, s_tps, inferred) {
-		return src_sig_id, false
+	if check_constraints {
+		// Clamp any inferred type argument that violates its instantiated constraint to that
+		// constraint (matching `tsgo`'s `getTypeFromInference` in `instantiateSignatureInContextOf`):
+		// - `<T extends string>() => T` vs `() => unknown`: clamps `T` to `string` -> `() => string <: () => unknown` (OK!)
+		// - `<T, S extends T>(x: T, y: S) => void` vs `<T2, S2>(x: T2, y: S2) => void`: clamps `S` to `T2`
+		//   -> `(x: T2, y: T2) => void` vs `(x: T2, y: S2) => void` -> FAILS (`assignmentStricterConstraints.ts`)!
+		if !_verify_inferred_constraints(c, s_tps, inferred) {
+			if clamp_m, cm_err := ct.make_array_mapper(&c.store, s_tps, inferred); cm_err == nil && clamp_m != ct.MAPPER_ID_NONE {
+				for tp, i in s_tps {
+					con := get_type_param_constraint(c, tp)
+					if con == ct.TYPE_NONE || inferred[i] == ct.TYPE_ANY || inferred[i] == ct.TYPE_ERROR {
+						continue
+					}
+					inst_con := instantiate_type(c, con, clamp_m)
+					if inst_con != ct.TYPE_NONE && inst_con != ct.TYPE_ERROR && !is_type_assignable_to(c, inferred[i], inst_con) {
+						inferred[i] = inst_con
+						infos[i].inferred_type = inst_con
+						clamp_m, _ = ct.make_array_mapper(&c.store, s_tps, inferred)
+					}
+				}
+			}
+			if !_verify_inferred_constraints(c, s_tps, inferred) {
+				return src_sig_id, false
+			}
+		}
 	}
 
 	mapper, m_err := ct.make_array_mapper(&c.store, s_tps, inferred)

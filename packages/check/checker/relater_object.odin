@@ -701,7 +701,14 @@ _relate_object_members :: proc(
 			sobj_now := ct.store_object(&c.store, s_owner)
 			s_obj_flags := ct.store_object_flags(&c.store, source)
 			has_sigs := len(ct.object_call_sigs(&c.store, sobj_now)) > 0 || len(ct.object_construct_sigs(&c.store, sobj_now)) > 0
-			is_implicit_indexable := !source_is_primitive && (((!has_sigs) && ((.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags))) || t_idx.value_type == ct.TYPE_ANY)
+			// Match `tsgo` `relater.go:4615-4620`: `valueType == any` grants implicit indexability
+			// ONLY when target has a string index signature (`Record<string, any>`), NEVER for
+			// numeric-only `ArrayLike<any>` (`functionAssignabilityWithArrayLike01.ts`).
+			target_has_str_idx := t_idx.key_type == ct.TYPE_STRING
+			if !target_has_str_idx && t_idx.value_type == ct.TYPE_ANY {
+				_, target_has_str_idx = _find_index_value_type(&c.store, ct.store_object(&c.store, t_owner), ct.TYPE_STRING)
+			}
+			is_implicit_indexable := !source_is_primitive && (((!has_sigs) && ((.Anonymous in s_obj_flags) || (.Object_Literal in s_obj_flags))) || (t_idx.value_type == ct.TYPE_ANY && target_has_str_idx && kind != .Strict_Subtype))
 			if !has_matching_src_idx && !is_implicit_indexable {
 				return .False
 			}
@@ -742,8 +749,18 @@ _relate_object_members :: proc(
 					}
 				}
 				prop_val_t := sp_info.type_id
+				// Match `tsgo` `relater.go:4681-4689` (`membersRelatedToIndexInfo`):
+				// for an optional property against a non-`number` index signature (without `exactOptionalPropertyTypes`),
+				// strip `undefined` unless the declared property type itself is `undefined`!
 				if (.Optional in sp_info.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
-					prop_val_t, _ = ct.make_union2(&c.store, prop_val_t, ct.TYPE_UNDEFINED)
+					if t_idx.key_type == ct.TYPE_NUMBER {
+						prop_val_t, _ = ct.make_union2(&c.store, prop_val_t, ct.TYPE_UNDEFINED)
+					} else if prop_val_t != ct.TYPE_UNDEFINED {
+						stripped := _strip_undefined(c, prop_val_t)
+						if stripped != ct.TYPE_NEVER {
+							prop_val_t = stripped
+						}
+					}
 				}
 				r := _relate_types(c, prop_val_t, t_idx.value_type, kind, check_excess)
 				if r == .False {
@@ -2096,9 +2113,9 @@ _find_excess_property :: proc(
 	}
 	is_jsx_attrs := .Jsx_Attributes in ct.store_object_flags(&c.store, source)
 	t_idxs := ct.object_index_infos(&c.store, tobj)
-	// Empty object target `{}` accepts anything EXCEPT fresh JSX attributes (matches TS/tsgo).
-	if !is_jsx_attrs && len(ct.object_props(&c.store, tobj)) == 0 && len(ct.object_call_sigs(&c.store, tobj)) == 0 &&
-		len(ct.object_construct_sigs(&c.store, tobj)) == 0 && len(t_idxs) == 0 {
+	// Empty object target `{}` (or global `Object`) accepts anything EXCEPT fresh JSX attributes (matches TS/tsgo).
+	if !is_jsx_attrs && ((len(ct.object_props(&c.store, tobj)) == 0 && len(ct.object_call_sigs(&c.store, tobj)) == 0 &&
+		len(ct.object_construct_sigs(&c.store, tobj)) == 0 && len(t_idxs) == 0) || _is_global_object_type(c, target)) {
 		return str.ATOM_NONE, false
 	}
 	has_num_idx := false
@@ -2178,8 +2195,8 @@ _target_member_allows_any_prop :: proc(
 			if _, has_str := _find_index_value_type(&c.store, tobj, ct.TYPE_STRING); has_str {
 				return true
 			}
-			if !is_jsx_attrs && len(ct.object_props(&c.store, tobj)) == 0 && len(ct.object_call_sigs(&c.store, tobj)) == 0 &&
-				len(ct.object_construct_sigs(&c.store, tobj)) == 0 && len(ct.object_index_infos(&c.store, tobj)) == 0 {
+			if !is_jsx_attrs && ((len(ct.object_props(&c.store, tobj)) == 0 && len(ct.object_call_sigs(&c.store, tobj)) == 0 &&
+				len(ct.object_construct_sigs(&c.store, tobj)) == 0 && len(ct.object_index_infos(&c.store, tobj)) == 0) || _is_global_object_type(c, tm)) {
 				return true
 			}
 		}
@@ -2284,6 +2301,15 @@ _target_member_has_prop :: proc(
 					return true
 				}
 			}
+		}
+	case .Conditional:
+		t_br := get_conditional_true_type(c, tm)
+		if t_br != ct.TYPE_NONE && t_br != tm && _target_member_has_prop(c, t_br, prop_name, depth + 1) {
+			return true
+		}
+		f_br := get_conditional_false_type(c, tm)
+		if f_br != ct.TYPE_NONE && f_br != tm && _target_member_has_prop(c, f_br, prop_name, depth + 1) {
+			return true
 		}
 	case .Intersection:
 		if inter := ct.store_intersection(&c.store, tm); inter != nil {

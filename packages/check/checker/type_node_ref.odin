@@ -260,7 +260,7 @@ _resolve_and_check_type_args_buf :: proc(
 			// `Foo`'s concrete constraint and NEVER emits T3144 — even when the same `infer U`
 			// appears multiple times across unions in a conditional `extends` clause!
 			if ta_node != nil && i < len(ta_node.params) {
-				if infer_n, is_infer := ta_node.params[i].(^ast.Ts_Infer_Type); is_infer {
+				if infer_n, is_infer := _unwrap_paren_type_ast_tn(ta_node.params[i]).(^ast.Ts_Infer_Type); is_infer {
 					has_explicit_con := infer_n != nil && infer_n.type_parameter != nil && infer_n.type_parameter.constraint != nil
 					if !has_explicit_con {
 						infer_tp_check := ct.store_type_param(&c.store, args[i])

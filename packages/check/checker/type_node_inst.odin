@@ -1320,6 +1320,9 @@ _instantiate_type_body :: proc(
 				homomorphic_src = instantiate_type(c, s1, mapper_id)
 			}
 			new_con = instantiate_type(c, data.constraint_type, mapper_id)
+			if ct.store_kind(&c.store, new_con) == .Conditional {
+				new_con = get_simplified_conditional_type(c, new_con)
+			}
 		}
 
 		if !used_flattened {
@@ -3488,7 +3491,10 @@ instantiate_signature :: proc(
 		new_tparams = nil
 		changed = true
 	} else if !erase_type_params && len(s.type_params) > 0 {
-		// Fast-skip copying `s.type_params` when no type parameter has a constraint, default, or target!
+		// Clone `s.type_params` whenever a bound type parameter's constraint/default changes under
+		// `mapper_id` OR when `mapper_id`'s targets mention a bound type parameter in `s.type_params`
+		// (capture-avoiding substitution, e.g. `Cons<U>.map<U>` where outer `{ T -> U }` would
+		// otherwise be captured by `map`'s own `<U>`!).
 		has_tp_con_or_target := false
 		for tp in s.type_params {
 			if tpd := ct.store_type_param(&c.store, tp); tpd != nil &&
@@ -3497,20 +3503,24 @@ instantiate_signature :: proc(
 				break
 			}
 		}
-		if has_tp_con_or_target {
+		cap_visited: _Type_Visit_Set
+		mapper_captures_tp := _mapper_targets_mention_any_tp(c, mapper_id, s.type_params, 0, &cap_visited)
+		if has_tp_con_or_target || mapper_captures_tp {
 			orig_tps_for_sig, orig_tp_heap = _stack_or_heap_copy(s.type_params, orig_tp_stack[:], c.heap_alloc)
 			orig_tps := orig_tps_for_sig
-			tp_needs_clone := false
-			for tp in orig_tps {
-				con := get_type_param_constraint(c, tp)
-				if con != ct.TYPE_NONE && instantiate_type(c, con, mapper_id) != con {
-					tp_needs_clone = true
-					break
-				}
-				if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.default_type != ct.TYPE_NONE &&
-					instantiate_type(c, tpd.default_type, mapper_id) != tpd.default_type {
-					tp_needs_clone = true
-					break
+			tp_needs_clone := mapper_captures_tp
+			if !tp_needs_clone {
+				for tp in orig_tps {
+					con := get_type_param_constraint(c, tp)
+					if con != ct.TYPE_NONE && instantiate_type(c, con, mapper_id) != con {
+						tp_needs_clone = true
+						break
+					}
+					if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.default_type != ct.TYPE_NONE &&
+						instantiate_type(c, tpd.default_type, mapper_id) != tpd.default_type {
+						tp_needs_clone = true
+						break
+					}
 				}
 			}
 			if tp_needs_clone {

@@ -1837,6 +1837,9 @@ _relate_same_target_via_variance :: proc(
 					}
 				}
 			}
+			if !allows_structural && _target_uses_optional_mapped_type(c, target_type) {
+				allows_structural = true
+			}
 			if allows_structural || (c.relater.report_errors && has_invariant) {
 				return .Unknown, false
 			}
@@ -1846,6 +1849,60 @@ _relate_same_target_via_variance :: proc(
 	}
 
 	return result, true
+}
+
+// Match `tsgo` `VarianceFlagsUnreliable` for `Partial<T>` / optional mapped wrappers:
+// `Partial<A>` and `Partial<B>` can be mutually assignable even when `A` and `B` are unrelated
+// (`nongenericPartialInstantiationsRelatedInBothDirections.ts`), so fall back structurally on failure.
+@(private = "file", require_results)
+_type_is_optional_mapped :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if t == ct.TYPE_NONE || ct.store_kind(&c.store, t) != .Mapped {
+		return false
+	}
+	md := ct.store_mapped(&c.store, t)
+	return md != nil && md.optional_mod == .Add
+}
+
+@(private = "file", require_results)
+_target_uses_optional_mapped_type :: proc(c: ^Checker, target_type: ct.Type_Id) -> bool {
+	if target_type == ct.TYPE_NONE || ct.store_kind(&c.store, target_type) != .Object {
+		return false
+	}
+	ensure_object_members_resolved(c, target_type)
+	obj := ct.store_object(&c.store, target_type)
+	if obj == nil {
+		return false
+	}
+	for p in ct.object_props(&c.store, obj) {
+		if _type_is_optional_mapped(c, p.type_id) {
+			return true
+		}
+	}
+	for sid in ct.object_call_sigs(&c.store, obj) {
+		if sig := ct.store_signature(&c.store, sid); sig != nil {
+			if _type_is_optional_mapped(c, sig.return_type) {
+				return true
+			}
+			for pm in sig.params {
+				if _type_is_optional_mapped(c, pm.type_id) {
+					return true
+				}
+			}
+		}
+	}
+	for sid in ct.object_construct_sigs(&c.store, obj) {
+		if sig := ct.store_signature(&c.store, sid); sig != nil {
+			if _type_is_optional_mapped(c, sig.return_type) {
+				return true
+			}
+			for pm in sig.params {
+				if _type_is_optional_mapped(c, pm.type_id) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 @(private = "package", require_results)

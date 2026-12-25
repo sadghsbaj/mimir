@@ -1869,19 +1869,31 @@ infer_call_type_arguments :: proc(
 		for &info in infos {
 			if _info_has_candidates(&info) {
 				is_ret_prio := info.priority >= u16(Inference_Priority.Return_Type)
-				used_in_p2 := false
+				first_param_user := -1
 				for j in 0 ..< p2_count {
 					if is_ret_prio && !_expr_is_fn_like(p2_args[j].expr) {
 						continue
 					}
 					if _p2_arg_params_mention_tp(c, p2_args[j].expr, p2_args[j].pt, info.type_param) {
-						used_in_p2 = true
+						first_param_user = j
 						break
 					}
 				}
-				if used_in_p2 {
-					info.is_fixed = true
-					info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
+				if first_param_user >= 0 {
+					// If an earlier Pass 2 callback (e.g. `pf1: (u2: U) => T` before `pf2: (t2: T) => U`)
+					// can still contribute a return-type candidate to `info.type_param` before `first_param_user`
+					// needs it, defer fixing `info` until after that earlier callback runs!
+					earlier_contributor := false
+					for k in 0 ..< first_param_user {
+						if _type_mentions_target_tp(c, p2_args[k].pt, info.type_param, 0) {
+							earlier_contributor = true
+							break
+						}
+					}
+					if !earlier_contributor {
+						info.is_fixed = true
+						info.inferred_type = _resolve_inference_info(c, &info, sig, infos)
+					}
 				}
 			}
 		}
@@ -2013,10 +2025,23 @@ infer_call_type_arguments :: proc(
 		return nil, false
 	}
 
+	fb_stack: [8]ct.Type_Id = ---
+	fallbacks, fb_heap := _stack_or_heap_alloc(ct.Type_Id, fb_stack[:], n_tp, c.heap_alloc)
+	defer if fb_heap {
+		delete(fallbacks, c.heap_alloc)
+	}
+	for i in 0 ..< len(fallbacks) {
+		fallbacks[i] = ct.TYPE_NONE
+	}
+
 	for &info, i in infos {
 		resolved := info.inferred_type
 		if resolved == ct.TYPE_NONE && _info_has_candidates(&info) {
-			resolved = _resolve_inference_info(c, &info, sig, infos)
+			fb: ct.Type_Id
+			resolved, fb = _resolve_inference_info_with_fallback(c, &info, sig, infos)
+			if i < len(fallbacks) {
+				fallbacks[i] = fb
+			}
 		}
 
 		if resolved == ct.TYPE_NONE {
@@ -2058,10 +2083,9 @@ infer_call_type_arguments :: proc(
 	}
 
 	// Clamp any inferred type parameter (except `any`/`error`/`never`) that fails its
-	// instantiated constraint to the instantiated constraint unconditionally (matching `tsgo`
-	// `getInferredType` at `inference.go:1375-1399`), BEFORE caching in `infer_memo`.
-	// Subsequent argument checking in `_check_signature_call` verifies arguments against
-	// the clamped instantiated signature and cleanly rejects incompatible overloads.
+	// instantiated constraint to the fallback (if valid) or instantiated constraint
+	// (matching `tsgo` `getInferredType` at `inference.go:1375-1399`), WITHOUT excess
+	// property checks on inferred fresh object-literal unions (`typeArgInference2.ts`).
 	{
 		clamp_mapper := ct.MAPPER_ID_NONE
 		for tp, i in tparams {
@@ -2084,9 +2108,16 @@ infer_call_type_arguments :: proc(
 				}
 			}
 			reg_inf := ct.get_regular_type(&c.store, inf_t)
-			if !is_type_assignable_to(c, reg_inf, inst_con) {
-				inferred[i] = inst_con
-				infos[i].inferred_type = inst_con
+			if _relate_types(c, reg_inf, inst_con, .Assignable, false) == .False {
+				clamped := inst_con
+				if i < len(fallbacks) && fallbacks[i] != ct.TYPE_NONE {
+					reg_fb := ct.get_regular_type(&c.store, fallbacks[i])
+					if _relate_types(c, reg_fb, inst_con, .Assignable, false) != .False {
+						clamped = fallbacks[i]
+					}
+				}
+				inferred[i] = clamped
+				infos[i].inferred_type = clamped
 				clamp_mapper = ct.MAPPER_ID_NONE
 			}
 		}
@@ -2678,6 +2709,12 @@ _infer_variadic_rest_args :: proc(
 							_, _ = append(&flags, tup.elem_flags[ti])
 						}
 					}
+				} else if _is_instantiable_type(c, st) {
+					_, _ = append(&elems, st)
+					_, _ = append(&flags, ct.Tuple_Elem_Flags{.Variadic})
+				} else if iter_el, is_iter := get_iterable_element_type(c, st); is_iter {
+					_, _ = append(&elems, iter_el)
+					_, _ = append(&flags, ct.Tuple_Elem_Flags{.Rest})
 				} else {
 					_, _ = append(&elems, st)
 					_, _ = append(&flags, ct.Tuple_Elem_Flags{.Rest})

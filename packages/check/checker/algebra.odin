@@ -1539,12 +1539,97 @@ get_indexed_access_base_constraint :: proc(c: ^Checker, ia_id: ct.Type_Id, depth
 		}
 	}
 	if ct.store_kind(&c.store, ia_obj) == .Mapped {
-		if md := ct.store_mapped(&c.store, ia_obj); md != nil && md.name_type == ct.TYPE_NONE {
+		if md := _ensure_mapped_template_populated(c, ia_obj); md != nil && md.template_type != ct.TYPE_NONE {
 			// `md.constraint_type` is already in `md.mapper`'s target space — do NOT double-instantiate!
 			con := md.constraint_type
-			if _index_assignable_to_mapped_constraint(c, ia_idx, con) {
-				if sub := substitute_indexed_mapped_type(c, ia_obj, ia_idx); sub != ct.TYPE_NONE && sub != ia_id {
-					return _reduce_indexed_access_sub_constraint(c, sub, depth + 1, act)
+			if md.name_type == ct.TYPE_NONE {
+				if _index_assignable_to_mapped_constraint(c, ia_idx, con) {
+					if sub := substitute_indexed_mapped_type(c, ia_obj, ia_idx); sub != ct.TYPE_NONE && sub != ia_id {
+						return _reduce_indexed_access_sub_constraint(c, sub, depth + 1, act)
+					}
+				}
+			} else if con != ct.TYPE_NONE {
+				// Key-remapped mapped type `{ [K in C as N]: Template }[I]`:
+				// every property value in the mapped type is an instantiation of `Template` for some `K in C`.
+				// When `I` is `keyof M` (or assignable to `keyof M`), substituting `K -> C` gives a sound
+				// upper bound (`Values<{ [K in keyof T as K & string]: { src: K; logic: T[K] } }>`).
+				idx_matches_mapped := false
+				if idx_t := ct.store_index_type(&c.store, ia_idx); idx_t != nil && idx_t.target == ia_obj {
+					idx_matches_mapped = true
+				} else if _index_assignable_to_mapped_constraint(c, ia_idx, eval_keyof_type(c, ia_obj)) {
+					idx_matches_mapped = true
+				}
+				if idx_matches_mapped {
+					data := md^
+					sub_key := con
+					if _mapped_name_type_is_subset_of_param(c, data.name_type, data.type_param, 0) {
+						remapped_con := get_index_of_remapped_mapped_constraint(c, ia_obj)
+						if remapped_con != ct.TYPE_NONE && remapped_con != ct.TYPE_ERROR && remapped_con != ct.TYPE_NEVER {
+							sub_key = remapped_con
+						}
+					}
+					sub_m: ct.Mapper_Id
+					if data.mapper != ct.MAPPER_ID_NONE {
+						sub_m, _ = ct.make_shadow_simple_mapper(&c.store, data.type_param, sub_key)
+						sub_m, _ = ct.merge_mappers(&c.store, sub_m, data.mapper)
+					} else {
+						sub_m, _ = ct.make_simple_mapper(&c.store, data.type_param, sub_key)
+					}
+					val := instantiate_type(c, data.template_type, sub_m)
+					if data.optional_mod == .Add && c.opts.strict_null_checks {
+						val, _ = ct.make_union2(&c.store, val, ct.TYPE_UNDEFINED)
+					} else if data.optional_mod == .Remove {
+						val = _strip_undefined(c, val)
+					}
+					if val != ct.TYPE_NONE && val != ia_id {
+						return _reduce_indexed_access_sub_constraint(c, val, depth + 1, act)
+					}
+				}
+			}
+		}
+	}
+
+	// Distribute `(A & B)[K]` base constraint over intersection members (`A[K] & B[K]`) when
+	// there are 2+ non-`{}` members (skipping `NonNullable<X>` = `X & {}`, whose base constraint
+	// strips `null | undefined` via `get_base_constraint_type(c, ia_obj)` below!).
+	if ct.store_kind(&c.store, ia_obj) == .Intersection {
+		if inter := ct.store_intersection(&c.store, ia_obj); inter != nil && len(inter.types) > 1 {
+			non_empty_count := 0
+			for m in inter.types {
+				if m != ct.TYPE_EMPTY_OBJECT {
+					non_empty_count += 1
+				}
+			}
+			if non_empty_count >= 2 {
+				m_stack: [16]ct.Type_Id = ---
+				m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+				if len(m_copy) == len(inter.types) {
+					defer if m_heap {
+						delete(m_copy, c.heap_alloc)
+					}
+					p_stack: [16]ct.Type_Id = ---
+					parts, p_heap := _stack_or_heap_alloc(ct.Type_Id, p_stack[:], len(m_copy), c.heap_alloc)
+					defer if p_heap {
+						delete(parts, c.heap_alloc)
+					}
+					parts_len := 0
+					for m in m_copy {
+						if m == ct.TYPE_EMPTY_OBJECT {
+							continue
+						}
+						if sub_ia := eval_indexed_access_type(c, m, ia_idx); sub_ia != ct.TYPE_NONE && sub_ia != ct.TYPE_ERROR && sub_ia != ct.TYPE_UNKNOWN && sub_ia != ia_id {
+							sub_base := get_indexed_access_base_constraint(c, sub_ia, depth + 1, act) if ct.store_kind(&c.store, sub_ia) == .Indexed_Access else sub_ia
+							if sub_base != ct.TYPE_NONE && sub_base != ct.TYPE_ERROR && sub_base != ct.TYPE_UNKNOWN && parts_len < len(parts) {
+								parts[parts_len] = sub_base
+								parts_len += 1
+							}
+						}
+					}
+					if parts_len > 0 {
+						if res, err := ct.make_intersection(&c.store, parts[:parts_len]); err == nil && res != ct.TYPE_NONE && res != ia_id {
+							return res
+						}
+					}
 				}
 			}
 		}

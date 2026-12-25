@@ -711,6 +711,27 @@ _match_infer_pattern :: proc(
 		return _match_infer_object(c, source, target, infer_params, slots, depth + 1, contravariant, hit_instantiable)
 	}
 
+	// 8. Deferred Mapped pattern matching (e.g. `{ [K in keyof T]: string extends K ? never : K }`
+	//    against `{ [_ in keyof T]: infer U }` -> infers `U` from the mapped value template!).
+	if th.kind == .Mapped && sh.kind == .Mapped {
+		smd := _ensure_mapped_template_populated(c, source)
+		tmd := _ensure_mapped_template_populated(c, target)
+		if smd != nil && tmd != nil &&
+			smd.name_type == ct.TYPE_NONE && tmd.name_type == ct.TYPE_NONE &&
+			smd.constraint_type != ct.TYPE_NONE && tmd.constraint_type != ct.TYPE_NONE &&
+			smd.template_type != ct.TYPE_NONE && tmd.template_type != ct.TYPE_NONE {
+			s_con := smd.constraint_type
+			t_con := tmd.constraint_type
+			if s_con == t_con || is_type_assignable_to(c, s_con, t_con) {
+				s_val := substitute_indexed_mapped_type(c, source, s_con)
+				t_val := instantiate_type(c, tmd.template_type, tmd.mapper) if tmd.mapper != ct.MAPPER_ID_NONE else tmd.template_type
+				if s_val != ct.TYPE_NONE && t_val != ct.TYPE_NONE {
+					return _match_infer_pattern(c, s_val, t_val, infer_params, slots, depth + 1, contravariant, hit_instantiable)
+				}
+			}
+		}
+	}
+
 	return true
 }
 

@@ -1713,6 +1713,16 @@ _check_spread_arg :: proc(
 		return false, true
 	}
 
+	// Direct variadic rest-parameter match (`usePrivateType<T>(...args: T)` called with `...args`
+	// where `spread_type` is directly assignable to the raw rest type parameter `T` without unpacking!).
+	if sig.has_rest && len(sig.params) > 0 && param_idx^ == len(sig.params) - 1 {
+		raw_rest_t := sig.params[len(sig.params) - 1].type_id
+		if ct.store_kind(&c.store, raw_rest_t) == .Type_Parameter &&
+			is_type_assignable_to(c, spread_type, raw_rest_t) {
+			return true, true
+		}
+	}
+
 	spread_el := ct.TYPE_NONE
 	is_iterable := false
 	if arr_el, _, is_arr := get_array_element_type(c, spread_type); is_arr {

@@ -1994,10 +1994,6 @@ _extract_unit_discriminant_values :: proc(
 		if !push_unit(out, &count, ct.TYPE_TRUE) || !push_unit(out, &count, ct.TYPE_FALSE) {
 			return 0, false
 		}
-	} else if _is_discriminant_unit_type(&c.store, t) {
-		if !push_unit(out, &count, ct.get_regular_type(&c.store, t)) {
-			return 0, false
-		}
 	} else if ct.store_kind(&c.store, t) == .Union {
 		u := ct.store_union(&c.store, t)
 		if u == nil || len(u.types) == 0 || len(u.types) > DISCRIMINATED_COMBINATION_CAP {
@@ -2013,8 +2009,18 @@ _extract_unit_discriminant_values :: proc(
 					return 0, false
 				}
 			} else {
-				return 0, false
+				if !push_unit(out, &count, m) {
+					return 0, false
+				}
 			}
+		}
+	} else if _is_discriminant_unit_type(&c.store, t) {
+		if !push_unit(out, &count, ct.get_regular_type(&c.store, t)) {
+			return 0, false
+		}
+	} else if is_opt && c.opts.strict_null_checks {
+		if !push_unit(out, &count, t) {
+			return 0, false
 		}
 	} else {
 		return 0, false
@@ -2211,7 +2217,7 @@ _relate_to_discriminated_union :: proc(
 			has_cand := false
 			for p in props {
 				if p.type_id == ct.TYPE_BOOLEAN || ct.store_kind(&c.store, p.type_id) == .Union ||
-					((.Optional in p.flags) && _is_discriminant_unit_type(&c.store, p.type_id)) {
+					((.Optional in p.flags) && c.opts.strict_null_checks) {
 					has_cand = true
 					break
 				}
