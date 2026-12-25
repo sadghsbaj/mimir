@@ -2605,14 +2605,7 @@ _apply_mapper_lookup :: proc(
 }
 
 @(private = "package", require_results)
-_is_local_class_object :: proc(c: ^Checker, h: ^ct.Type_Header) -> bool {
-	if h == nil || (.Class not_in h.object_flags) {
-		return false
-	}
-	if (.Anonymous in h.object_flags) || h.symbol == binder.SYMBOL_ID_NONE {
-		return true
-	}
-	sym := binder.get_symbol(c.pb, h.symbol)
+_is_local_class_symbol :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> bool {
 	if sym == nil || sym.name == str.ATOM_NONE {
 		return true
 	}
@@ -2638,6 +2631,17 @@ _is_local_class_object :: proc(c: ^Checker, h: ^ct.Type_Header) -> bool {
 		}
 	}
 	return false
+}
+
+@(private = "package", require_results)
+_is_local_class_object :: proc(c: ^Checker, h: ^ct.Type_Header) -> bool {
+	if h == nil || (.Class not_in h.object_flags) {
+		return false
+	}
+	if (.Anonymous in h.object_flags) || h.symbol == binder.SYMBOL_ID_NONE {
+		return true
+	}
+	return _is_local_class_symbol(c, binder.get_symbol(c.pb, h.symbol))
 }
 
 @(private = "file", require_results)

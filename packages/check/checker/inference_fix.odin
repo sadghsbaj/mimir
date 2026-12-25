@@ -2677,6 +2677,15 @@ _could_contain_type_vars_walk :: proc(
 				return len(ct.object_type_params(&c.store, obj)) > 0 || obj.outer_type_param_count > 0 || obj.mapper != ct.MAPPER_ID_NONE
 			}
 		}
+		// Non-local class constructor types (`typeof MyClass`) carry `h.symbol` with `.Class`
+		// and never capture free outer type variables (static/construct signatures bind their own).
+		if h.symbol != binder.SYMBOL_ID_NONE && (.Anonymous in h.object_flags) && (.Instantiated not_in h.object_flags) {
+			if csym := binder.get_symbol(c.pb, h.symbol); csym != nil && (.Class in csym.flags) {
+				if !_is_local_class_symbol(c, csym) {
+					return obj.outer_type_param_count > 0 || obj.mapper != ct.MAPPER_ID_NONE
+				}
+			}
+		}
 		if .Members_Resolved not_in h.object_flags {
 			state.saw_unresolved = true
 			return true

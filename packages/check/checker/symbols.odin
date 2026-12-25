@@ -1933,7 +1933,7 @@ _copy_type_props_onto_namespace :: proc(c: ^Checker, dst_obj: ct.Type_Id, src_t:
 	}
 }
 
-@(private = "file")
+@(private = "package")
 _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: binder.Symbol_Table_Id, is_es_module: bool = false) {
 	entries := binder.symbol_table_pool_entries(&c.pb.tables, tbl_id)
 	// Pass 1 (internal namespaces): Pre-register nested namespace shells on `obj_id` BEFORE
@@ -1950,7 +1950,9 @@ _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: b
 				continue
 			}
 			if int(esym_id) < len(c.symbol_types) && c.symbol_types[esym_id] == ct.TYPE_NONE {
-				if sub_obj, s_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}, esym_id, esym.name); s_err == nil {
+				// Leave `.Members_Resolved` unset so forward references (`typeof constants.DONT_CONTEXTIFY`)
+				// materialize `sub_obj` on demand via `ensure_object_members_resolved`!
+				if sub_obj, s_err := ct.make_object_type(&c.store, {.Anonymous, .Base_Types_Resolved}, esym_id, esym.name); s_err == nil {
 					c.symbol_types[esym_id] = sub_obj
 					_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
 						name    = e.key,
@@ -1987,10 +1989,7 @@ _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: b
 		// If Pass 1 pre-registered a nested namespace shell on `obj_id`, populate its exports now.
 		if !is_es_module && (.Value_Module in esym.flags) && (.Class not_in esym.flags) && (.Function not_in esym.flags) && (esym.flags & binder.SYMBOL_ENUM_MASK) == {} {
 			if existing, has_ex := ct.object_find_prop(&c.store, ct.store_object(&c.store, obj_id), e.key); has_ex && existing.symbol == esym_id && esym.exports != binder.SYMBOL_TABLE_ID_NONE {
-				sub_id := existing.type_id
-				if sub_obj := ct.store_object(&c.store, sub_id); sub_obj != nil && len(ct.object_props(&c.store, sub_obj)) == 0 {
-					_populate_exports_into_object(c, sub_id, esym.exports, false)
-				}
+				ensure_object_members_resolved(c, existing.type_id)
 				continue
 			}
 		}

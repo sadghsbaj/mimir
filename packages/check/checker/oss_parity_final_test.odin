@@ -637,3 +637,75 @@ test_node_types_builtin_iterator_return_intrinsic :: proc(t: ^testing.T) {
 		testing.expect_value(t, _fp_count_code(&res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE), 1)
 	}
 }
+
+@(test)
+test_node_types_ctor_default_and_forward_nested_namespace :: proc(t: ^testing.T) {
+	// Positive:
+	//  1. Non-local class constructor with self-referential static member + mapped generic static constraint
+	//     (`typeof EventEmitter` / `typeof IncomingMessage`) MUST NOT trigger `T3156` / `T3144` when used
+	//     as `Request extends typeof IncomingMessage = typeof IncomingMessage`.
+	//  2. Forward reference to a nested ambient namespace member (`typeof constants.DONT_CONTEXTIFY`)
+	//     declared later inside `declare module` MUST resolve on demand without `T3137 exp="{}"`.
+	{
+		files := [2]program.Memory_File{
+			{
+				path = "/app/vm.d.ts",
+				content = `
+					declare module "my-vm" {
+						interface Context { [k: string]: unknown }
+						function createContext(ctx?: Context | typeof constants.DONT_CONTEXTIFY): Context;
+						namespace constants {
+							const DONT_CONTEXTIFY: number;
+						}
+					}
+				`,
+			},
+			{
+				path = "/app/main.ts",
+				content = `
+					import { createContext, constants } from "my-vm";
+					type EventMap<T> = { [K in keyof T]: unknown[] };
+					declare class EventEmitter {
+						static readonly EventEmitter: typeof EventEmitter;
+						static on<E extends EventMap<E>>(emitter: EventEmitter, map?: E): void;
+						on(event: string): this;
+					}
+					declare class IncomingMessage extends EventEmitter {
+						url?: string;
+					}
+					export interface ServerOptions<
+						Request extends typeof IncomingMessage = typeof IncomingMessage,
+					> {
+						IncomingMessage?: Request;
+					}
+					export const ctx = createContext(constants.DONT_CONTEXTIFY);
+				`,
+			},
+		}
+		roots := [2]string{"/app/vm.d.ts", "/app/main.ts"}
+		res := check_memory_files(files[:], roots[:], _fp_strict_cfg(), context.allocator)
+		defer check_memory_result_destroy(&res)
+		_fp_expect_ok(t, &res, "node_ctor_default_and_forward_nested_ns_ok")
+	}
+
+	// Negative: non-existent member on forward nested namespace MUST still emit T3137.
+	{
+		files := [1]program.Memory_File{
+			{
+				path = "/app/vm_bad.d.ts",
+				content = `
+					declare module "my-vm-bad" {
+						function run(x?: typeof constants.MISSING_CONST): void;
+						namespace constants {
+							const DONT_CONTEXTIFY: number;
+						}
+					}
+				`,
+			},
+		}
+		roots := [1]string{"/app/vm_bad.d.ts"}
+		res := check_memory_files(files[:], roots[:], _fp_strict_cfg(), context.allocator)
+		defer check_memory_result_destroy(&res)
+		testing.expect_value(t, _fp_count_code(&res, diag.DIAG_T_PROPERTY_NOT_EXIST), 1)
+	}
+}

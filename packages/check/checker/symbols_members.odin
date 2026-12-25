@@ -426,6 +426,14 @@ _resolve_object_members_body :: proc(c: ^Checker, type_id: ct.Type_Id) {
 		return
 	}
 
+	// Case 0b: Deferred nested namespace shell created in `_populate_exports_into_object` Pass 1.
+	if (.Anonymous in h.object_flags) && (.Reference not_in h.object_flags) && (.Instantiated not_in h.object_flags) && h.symbol != binder.SYMBOL_ID_NONE {
+		if sym := binder.get_symbol(c.pb, h.symbol); sym != nil && (.Value_Module in sym.flags) && sym.exports != binder.SYMBOL_TABLE_ID_NONE {
+			_populate_exports_into_object(c, type_id, sym.exports, false)
+			return
+		}
+	}
+
 	// Case 1: Generic Type_Reference (`Box<number>`, `Array<string>`, `Promise<User>`).
 	if (.Reference in h.object_flags) && obj.target != ct.TYPE_NONE {
 		target := obj.target

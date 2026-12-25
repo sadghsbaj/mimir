@@ -1476,7 +1476,7 @@ _check_type_param_default_constraint :: proc(
 	}
 	con := data.constraint
 	def := data.default_type
-	if con == ct.TYPE_NONE || def == ct.TYPE_NONE || con == ct.TYPE_ERROR || def == ct.TYPE_ERROR {
+	if con == ct.TYPE_NONE || def == ct.TYPE_NONE || con == ct.TYPE_ERROR || def == ct.TYPE_ERROR || con == def {
 		return
 	}
 	check_con := con
