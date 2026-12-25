@@ -2,6 +2,7 @@
 package mimir_cli
 
 import "core:io"
+import report "../report"
 
 // Write compact top-level CLI help to `w` (zero heap allocations).
 @(require_results)
@@ -62,7 +63,7 @@ write_command_help :: proc(w: io.Writer, cmd_name: string) -> (found: bool, err:
 	return false, .None
 }
 
-// Write `mimir <version> (<os>/<arch>)\n` to `w` (zero heap allocations).
+// Write `mimir <version> (<os>/<arch>[, <sha>, <build_time>[, dirty]])\n` to `w` (zero heap allocations).
 @(require_results)
 write_version :: proc(w: io.Writer) -> io.Error {
 	_write_str(w, "mimir ") or_return
@@ -71,7 +72,41 @@ write_version :: proc(w: io.Writer) -> io.Error {
 	_write_str(w, _os_name()) or_return
 	_write_str(w, "/") or_return
 	_write_str(w, _arch_name()) or_return
+	if len(report.MIMIR_GIT_SHA) > 0 || len(report.MIMIR_BUILD_TIME) > 0 {
+		if len(report.MIMIR_GIT_SHA) > 0 {
+			_write_str(w, ", ") or_return
+			_write_str(w, report.MIMIR_GIT_SHA) or_return
+		}
+		if len(report.MIMIR_BUILD_TIME) > 0 {
+			_write_str(w, ", ") or_return
+			_write_str(w, report.MIMIR_BUILD_TIME) or_return
+		}
+		if report.MIMIR_GIT_DIRTY == "true" {
+			_write_str(w, ", dirty") or_return
+		}
+	}
 	_write_str(w, ")\n") or_return
+	return .None
+}
+
+// Write strict RFC 8259 minified JSONL version/build metadata to `w` (zero heap allocations).
+@(require_results)
+write_version_json :: proc(w: io.Writer) -> io.Error {
+	_write_str(w, `{"version":`) or_return
+	_write_json_string(w, MIMIR_VERSION) or_return
+	_write_str(w, `,"git_sha":`) or_return
+	_write_json_string(w, report.MIMIR_GIT_SHA) or_return
+	_write_str(w, `,"commit_time":`) or_return
+	_write_json_string(w, report.MIMIR_COMMIT_TIME) or_return
+	_write_str(w, `,"build_time":`) or_return
+	_write_json_string(w, report.MIMIR_BUILD_TIME) or_return
+	_write_str(w, `,"dirty":`) or_return
+	_write_str(w, "true" if report.MIMIR_GIT_DIRTY == "true" else "false") or_return
+	_write_str(w, `,"os":`) or_return
+	_write_json_string(w, _os_name()) or_return
+	_write_str(w, `,"arch":`) or_return
+	_write_json_string(w, _arch_name()) or_return
+	_write_str(w, "}\n") or_return
 	return .None
 }
 
@@ -79,10 +114,15 @@ write_version :: proc(w: io.Writer) -> io.Error {
 
 @(private = "package", require_results)
 _cmd_version :: proc(args: []string, io_ctx: Run_IO) -> Exit_Code {
+	json_mode := false
 	for arg in args {
 		if arg == "-h" || arg == "--help" {
 			_, err := write_command_help(io_ctx.stdout, "version")
 			return .IO_Error if err != .None else .Ok
+		}
+		if arg == "--json" {
+			json_mode = true
+			continue
 		}
 		if len(arg) > 0 && arg[0] == '-' {
 			_write_err_line(io_ctx.stderr, "error: unknown flag '", arg, "' for 'version'")
@@ -90,6 +130,12 @@ _cmd_version :: proc(args: []string, io_ctx: Run_IO) -> Exit_Code {
 			_write_err_line(io_ctx.stderr, "error: unexpected argument '", arg, "' for 'version'")
 		}
 		return .Usage_Or_Config
+	}
+	if json_mode {
+		if write_version_json(io_ctx.stdout) != .None {
+			return .IO_Error
+		}
+		return .Ok
 	}
 	if write_version(io_ctx.stdout) != .None {
 		return .IO_Error

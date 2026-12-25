@@ -6,9 +6,10 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:unicode/utf8"
+import report "../report"
 
 // Semantic version of the Mimir CLI and engine.
-MIMIR_VERSION :: "0.1.0"
+MIMIR_VERSION :: report.MIMIR_VERSION
 
 // Deterministic process exit codes for Mimir CLI commands.
 Exit_Code :: enum int {
@@ -38,6 +39,7 @@ Command_Id :: enum u8 {
 	Test,
 	Browser,
 	Perf,
+	Report,
 	Config,
 	Validate,
 	Init,
@@ -58,7 +60,7 @@ Command_Meta :: struct {
 
 // Single source of truth for registered CLI commands (read-only, zero mutable globals).
 @(rodata)
-REGISTERED_COMMANDS := [16]Command_Meta{
+REGISTERED_COMMANDS := [17]Command_Meta{
 	{
 		id      = .Check,
 		name    = "check",
@@ -232,6 +234,27 @@ REGISTERED_COMMANDS := [16]Command_Meta{
 			"  -h, --help             Show help (also 'mimir perf <subcommand> --help')\n",
 	},
 	{
+		id      = .Report,
+		name    = "report",
+		summary = "Create, push, sync, triage, resolve, and verify Mimir bug reports",
+		usage   = "mimir report <config|new|list|push|sync|inbox|show|resolve|verify|reopen|delete> [args] [flags]",
+		details = "subcommands:\n" +
+			"  config [--backend github|local] [--repo <owner/name>] [--local-dir <path>] [--label <name>] [--show] [--json]\n" +
+			"  new --title <text> [--cmd <cmd>] [--code <code>] [--repro <cmd>] [--expected <text>] [--observed <text>] [--workaround <text>] [--body-file <path>] [--push] [--allow-secrets] [--config <path>] [--json]\n" +
+			"  list [--status all|actionable|draft|open|fixed|verified|reopened] [--limit <N>] [--config <path>] [--json]\n" +
+			"  push [id_or_file] [--dry-run] [--allow-secrets] [--config <path>] [--json]\n" +
+			"  sync [--config <path>] [--json]\n" +
+			"  inbox [--status actionable|open|fixed|reopened|verified|all] [--project <name>] [--limit <N>] [--json]\n" +
+			"  show <id> [--config <path>] [--json]\n" +
+			"  resolve <id> [--commit <sha>] [--commit-time <utc>] --note <text> [--config <path>] [--json]\n" +
+			"  verify <id> [--run-repro] [--timeout-ms <N>] [--keep-local] [--note <text>] [--config <path>] [--json]\n" +
+			"  reopen <id> --note <text> [--config <path>] [--json]\n" +
+			"  delete <id> [--config <path>] [--json]\n" +
+			"flags:\n" +
+			"  --json       Output strict RFC 8259 minified JSONL\n" +
+			"  -h, --help   Show help (also 'mimir report <subcommand> --help')\n",
+	},
+	{
 		id      = .Config,
 		name    = "config",
 		summary = "Inspect, diff, and safely sync mimir.toml with canonical template",
@@ -289,9 +312,10 @@ REGISTERED_COMMANDS := [16]Command_Meta{
 	{
 		id      = .Version,
 		name    = "version",
-		summary = "Print version and target platform",
-		usage   = "mimir version",
+		summary = "Print version, build metadata, and target platform",
+		usage   = "mimir version [--json]",
 		details = "flags:\n" +
+			"  --json      Output version and build metadata as strict RFC 8259 JSONL\n" +
 			"  -h, --help  Show help\n",
 	},
 	{
@@ -460,6 +484,8 @@ _dispatch_command :: proc(
 		return _cmd_browser(args, io_ctx, allocator)
 	case .Perf:
 		return _cmd_perf(args, io_ctx, allocator)
+	case .Report:
+		return _cmd_report(args, io_ctx, allocator)
 	case .Config:
 		return _cmd_config(args, io_ctx, allocator)
 	case .Validate:

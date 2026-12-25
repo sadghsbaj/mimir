@@ -159,6 +159,33 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(c.stderr), 0)
 	}
 
+	// version --json -> strict RFC 8259 minified JSONL
+	{
+		c := _run_capture({"version", "--json"}, ".", alloc)
+		defer _capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Ok)
+		testing.expect_value(t, len(c.stderr), 0)
+		testing.expect(t, strings.has_suffix(c.stdout, "\n"), "version --json must end with newline")
+
+		pa: arena.Arena
+		testing.expect_value(t, arena.init(&pa, arena.Arena_Options{mode = .Growing_VM, reserve_size = 64 * mem.Kilobyte, commit_size = 16 * mem.Kilobyte}), nil)
+		defer arena.destroy(&pa)
+		parsed := json.parse_string(&pa, strings.trim_space(c.stdout))
+		testing.expect(t, !parsed.has_errors && parsed.doc != nil && parsed.doc.has_root, "version --json must be valid JSON")
+		obj, ok := json.value_object(&parsed.doc.root)
+		testing.expect(t, ok && obj != nil, "version --json root must be object")
+		ver_s, ver_ok := json.object_get_string(obj, "version")
+		testing.expect(t, ver_ok && ver_s == "0.1.0", "version field must be 0.1.0")
+		_, sha_ok := json.object_get_string(obj, "git_sha")
+		_, ct_ok := json.object_get_string(obj, "commit_time")
+		_, bt_ok := json.object_get_string(obj, "build_time")
+		_, dirty_ok := json.object_get_bool(obj, "dirty")
+		os_s, os_ok := json.object_get_string(obj, "os")
+		arch_s, arch_ok := json.object_get_string(obj, "arch")
+		testing.expect(t, sha_ok && ct_ok && bt_ok && dirty_ok && os_ok && arch_ok, "version --json must contain all build metadata fields")
+		testing.expect(t, len(os_s) > 0 && len(arch_s) > 0, "os and arch must be non-empty")
+	}
+
 	// help / -h / --help
 	for flag in ([?]string{"help", "-h", "--help"}) {
 		c := _run_capture({flag}, ".", alloc)
@@ -169,6 +196,7 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(c.stdout, "lint"))
 		testing.expect(t, strings.contains(c.stdout, "verify"))
 		testing.expect(t, strings.contains(c.stdout, "map"))
+		testing.expect(t, strings.contains(c.stdout, "report"))
 		testing.expect(t, strings.contains(c.stdout, "validate"))
 		testing.expect(t, strings.contains(c.stdout, "init"))
 		testing.expect(t, strings.contains(c.stdout, "schema"))
@@ -178,7 +206,7 @@ test_version_help_and_unknown_args :: proc(t: ^testing.T) {
 	}
 
 	// Per-command help
-	for cmd in ([?]string{"check", "fmt", "lint", "verify", "map", "validate", "init", "schema", "skill", "version"}) {
+	for cmd in ([?]string{"check", "fmt", "lint", "verify", "map", "report", "validate", "init", "schema", "skill", "version"}) {
 		c1 := _run_capture({"help", cmd}, ".", alloc)
 		defer _capture_destroy(&c1)
 		testing.expect_value(t, c1.code, Exit_Code.Ok)
@@ -997,7 +1025,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 11 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (12 files: 12 written, 0 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
 		)
 
@@ -1023,6 +1051,8 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(browser_md_path, alloc)
 		perf_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "perf.md"}, alloc)
 		defer delete(perf_md_path, alloc)
+		report_md_path, _ := os.join_path({proj, ".agents", "skills", "mimir", "references", "report.md"}, alloc)
+		defer delete(report_md_path, alloc)
 		manifest_path, _ := os.join_path({proj, ".agents", "skills", "mimir", ".mimir-skill-manifest"}, alloc)
 		defer delete(manifest_path, alloc)
 
@@ -1081,13 +1111,18 @@ test_skill_command :: proc(t: ^testing.T) {
 		defer delete(perf_bytes, alloc)
 		testing.expect_value(t, string(perf_bytes), EMBEDDED_SKILL_FILES[10].content)
 
+		report_bytes, r4i := os.read_entire_file(report_md_path, alloc)
+		testing.expect_value(t, r4i, nil)
+		defer delete(report_bytes, alloc)
+		testing.expect_value(t, string(report_bytes), EMBEDDED_SKILL_FILES[11].content)
+
 		mf_bytes, r5 := os.read_entire_file(manifest_path, alloc)
 		testing.expect_value(t, r5, nil)
 		defer delete(mf_bytes, alloc)
 		testing.expect_value(
 			t,
 			string(mf_bytes),
-			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/perf.md\n",
+			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/perf.md\nreferences/report.md\n",
 		)
 
 		// Verify embedded `odin-modern` skill files and manifest were provisioned identically.
@@ -1134,7 +1169,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 0 written, 11 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (12 files: 0 written, 12 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 	}
@@ -1151,7 +1186,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		t,
 		proj,
 		{".agents", "skills", "mimir", ".mimir-skill-manifest"},
-		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/perf.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
+		"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/perf.md\nreferences/report.md\nreferences/old.md\n../other-skill/SKILL.md\nreferences/../custom-notes.md\n/etc/passwd\n",
 		alloc,
 	)
 
@@ -1163,7 +1198,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 0 written, 11 unchanged, 1 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (12 files: 0 written, 12 unchanged, 1 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 
@@ -1197,11 +1232,11 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			string(mf_bytes),
-			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/perf.md\n",
+			"SKILL.md\nreferences/config.md\nreferences/check.md\nreferences/fmt.md\nreferences/lint.md\nreferences/plugins.md\nreferences/map.md\nreferences/refactor.md\nreferences/test.md\nreferences/browser.md\nreferences/perf.md\nreferences/report.md\n",
 		)
 	}
 
-	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 10 unchanged, 0 removed).
+	// 4. Outdated/modified SKILL.md is updated back to embedded content (1 written, 11 unchanged, 0 removed).
 	_write_file(t, proj, {".agents", "skills", "mimir", "SKILL.md"}, "# outdated old skill\n", alloc)
 	{
 		c := _run_capture({"skill", "sync"}, proj, alloc)
@@ -1210,7 +1245,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 1 written, 10 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (12 files: 1 written, 11 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .agents/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 
@@ -1231,7 +1266,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (11 files: 11 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .claude/skills/mimir (12 files: 12 written, 0 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .claude/skills/odin-modern (3 files: 3 written, 0 unchanged, 0 removed)\n",
 		)
 
@@ -1270,7 +1305,7 @@ test_skill_command :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .claude/skills/mimir (11 files: 0 written, 11 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .claude/skills/mimir (12 files: 0 written, 12 unchanged, 0 removed)\n" +
 				"ok: synced odin-modern skill -> .claude/skills/odin-modern (3 files: 0 written, 3 unchanged, 0 removed)\n",
 		)
 	}
@@ -1351,7 +1386,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 11 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (12 files: 12 written, 0 unchanged, 0 removed)\n" +
 				"ok: kept existing user Odin skill -> .agents/skills/odin\n",
 		)
 
@@ -1381,7 +1416,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 11 written, 0 unchanged, 0 removed)\n" +
+			"ok: synced mimir skill -> .agents/skills/mimir (12 files: 12 written, 0 unchanged, 0 removed)\n" +
 				"ok: kept existing user Odin skill -> .agents/skills/odin-modern\n",
 		)
 
@@ -1409,7 +1444,7 @@ test_skill_odin_modern_preservation_and_no_odin_flag :: proc(t: ^testing.T) {
 		testing.expect_value(
 			t,
 			c.stdout,
-			"ok: synced mimir skill -> .agents/skills/mimir (11 files: 11 written, 0 unchanged, 0 removed)\n",
+			"ok: synced mimir skill -> .agents/skills/mimir (12 files: 12 written, 0 unchanged, 0 removed)\n",
 		)
 
 		m_path, _ := os.join_path({proj_no_odin, ".agents", "skills", "mimir", "SKILL.md"}, alloc)
