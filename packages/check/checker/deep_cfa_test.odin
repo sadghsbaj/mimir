@@ -858,7 +858,7 @@ test_real_world_lib_dom_and_es2015_integration :: proc(t: ^testing.T) {
 					}
 				}
 
-				async function mountWidget(rootId: string): Promise<string[]> {
+				export async function mountWidget(rootId: string): Promise<string[]> {
 					const el = document.getElementById(rootId);
 					if (!el) {
 						return [];
