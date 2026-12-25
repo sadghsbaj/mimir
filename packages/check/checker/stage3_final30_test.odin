@@ -468,3 +468,51 @@ test_s3_intersection_alias_origin_propagation :: proc(t: ^testing.T) {
 		_s3_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
 	}
 }
+
+@(test)
+test_s3_polymorphic_this_preserved_on_resolved_ref_intersection :: proc(t: ^testing.T) {
+	PREFIX :: `
+		interface MockInstance<T extends (...args: any[]) => any> {
+			mockReturnValueOnce(val: ReturnType<T>): this;
+			mockReturnValue(val: ReturnType<T>): this;
+		}
+		type Mock<T extends (...args: any[]) => any = (...args: any[]) => any> = MockInstance<T> & {
+			(...args: Parameters<T>): ReturnType<T>;
+		};
+		declare function makeMock<T extends (...args: any[]) => any>(): Mock<T>;
+	`
+
+	// Positive: even after `MockInstance<T>` is materialized, chaining polymorphic-`this` methods
+	// through `Mock<T>` MUST preserve the full callable intersection `Mock<T>`.
+	{
+		res := _s3_check(
+			PREFIX + `
+			const fn1 = makeMock<(k: string) => string | null>();
+			// Force MockInstance<T> member materialization first via structural check:
+			const inst: MockInstance<(k: string) => string | null> = fn1;
+			void inst;
+			const chained = fn1.mockReturnValueOnce("a").mockReturnValue(null);
+			const callable: (k: string) => string | null = chained;
+			void callable;
+		`,
+			_s3_strict_cfg(),
+		)
+		defer check_memory_result_destroy(&res)
+		_s3_expect_ok(t, &res, "polymorphic this on resolved ref intersection")
+	}
+
+	// Negative: return value type mismatch MUST still be rejected.
+	{
+		res := _s3_check(
+			PREFIX + `
+			const fn1 = makeMock<(k: string) => string | null>();
+			const chained = fn1.mockReturnValueOnce("a").mockReturnValue(null);
+			const wrong: (k: string) => number = chained;
+			void wrong;
+		`,
+			_s3_strict_cfg(),
+		)
+		defer check_memory_result_destroy(&res)
+		_s3_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+}

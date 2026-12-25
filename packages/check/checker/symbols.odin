@@ -5793,6 +5793,13 @@ _get_property_of_type_with_receiver :: proc(
 
 	switch kind {
 	case .Object:
+		// Re-bind polymorphic `this` on already-materialized generic `Type_Reference`s when accessed
+		// through a wider/intersection receiver (e.g. `Mock<T> = MockInstance<T> & { (...args): any }`).
+		if (.Reference in obj_flags) && (.Members_Resolved in obj_flags) && receiver_t != type_id {
+			if p, ok := _get_instantiated_property_of_ref_with_receiver(c, type_id, prop_name, receiver_t); ok {
+				return p, true
+			}
+		}
 		// Lazy on-demand property lookup for generic `Type_Reference`s without materializing all members!
 		if (.Reference in obj_flags) && (.Members_Resolved not_in obj_flags) {
 			if p, ok := _get_instantiated_property_of_ref_with_receiver(c, type_id, prop_name, receiver_t); ok {
