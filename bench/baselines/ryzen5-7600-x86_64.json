@@ -3,7 +3,7 @@
   "host_id": "ryzen5-7600-x86_64",
   "status": "ok",
   "reason": "",
-  "timestamp_utc": "2026-12-20T15:40:02Z",
+  "timestamp_utc": "2026-12-25T18:17:20Z",
   "host": {
     "host_id": "ryzen5-7600-x86_64",
     "hostname": "fedora",
@@ -14,16 +14,16 @@
     "logical_cores": 12,
     "ram_gib": 30.5,
     "toolchains": {
-      "python": "3.14.10",
+      "python": "3.15.3",
       "odin": "/usr/bin/odin version dev-2026-12",
       "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
       "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
-      "go": "go version go1.26.11-X:nodwarf5 linux/amd64",
-      "node": "v22.22.2"
+      "go": "go version go1.27.5-X:nodwarf5 linux/amd64",
+      "node": "v22.23.4"
     },
-    "git_sha": "29d05256064b",
+    "git_sha": "7313e1fee30f",
     "git_dirty": true,
-    "git_branch": ""
+    "git_branch": "main"
   },
   "fixture_manifest_sha": "7b427d77ef9db70fe3be5b26e0ba09c6e2248dab8e441b95a14b15af252383c1",
   "suites_requested": [
@@ -39,7 +39,9 @@
     "yaml",
     "xml",
     "md",
-    "toml"
+    "toml",
+    "fmt",
+    "lint"
   ],
   "results": [
     {
@@ -56,23 +58,23 @@
         "bytes": 512677,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.106,
-        "min_ms": 1.091,
-        "max_ms": 1.259,
-        "mb_s": 463.542,
-        "peak_rss_mib": 12.55,
+        "median_ms": 1.078,
+        "min_ms": 1.056,
+        "max_ms": 1.101,
+        "mb_s": 475.582,
+        "peak_rss_mib": 16.34,
         "arena_mib": 4.31,
         "diags": 0,
         "sink": 547,
         "trial_ms": [
-          1.106,
-          1.111,
-          1.103
+          1.078,
+          1.06,
+          1.078
         ],
         "trial_rss_mib": [
-          12.59,
-          12.55,
-          12.32
+          16.6,
+          16.24,
+          16.34
         ]
       },
       "other": {
@@ -83,27 +85,27 @@
         "bytes": 512677,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.27,
-        "min_ms": 1.255,
-        "max_ms": 1.629,
-        "mb_s": 403.683,
-        "peak_rss_mib": 9.87,
+        "median_ms": 1.257,
+        "min_ms": 1.253,
+        "max_ms": 1.319,
+        "mb_s": 407.858,
+        "peak_rss_mib": 24.05,
         "arena_mib": 4.53,
         "diags": 0,
         "sink": 547,
         "trial_ms": [
-          1.275,
-          1.27,
+          1.256,
+          1.265,
           1.257
         ],
         "trial_rss_mib": [
-          9.91,
-          9.87,
-          9.86
+          23.97,
+          24.05,
+          24.11
         ]
       },
-      "speedup": 1.148,
-      "rss_ratio": 0.786,
+      "speedup": 1.166,
+      "rss_ratio": 1.472,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -123,23 +125,23 @@
         "bytes": 512173,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 2.554,
-        "min_ms": 2.511,
-        "max_ms": 2.682,
-        "mb_s": 200.538,
-        "peak_rss_mib": 18.47,
+        "median_ms": 2.451,
+        "min_ms": 2.413,
+        "max_ms": 2.6,
+        "mb_s": 208.965,
+        "peak_rss_mib": 22.42,
         "arena_mib": 10.47,
         "diags": 0,
         "sink": 2665,
         "trial_ms": [
-          2.57,
-          2.554,
-          2.535
+          2.424,
+          2.451,
+          2.46
         ],
         "trial_rss_mib": [
-          18.47,
-          18.58,
-          18.47
+          22.24,
+          22.42,
+          22.45
         ]
       },
       "other": {
@@ -150,27 +152,27 @@
         "bytes": 512173,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 2.77,
-        "min_ms": 2.748,
-        "max_ms": 3.292,
-        "mb_s": 184.9,
-        "peak_rss_mib": 16.27,
+        "median_ms": 2.751,
+        "min_ms": 2.739,
+        "max_ms": 2.841,
+        "mb_s": 186.177,
+        "peak_rss_mib": 30.46,
         "arena_mib": 11.09,
         "diags": 0,
         "sink": 2665,
         "trial_ms": [
-          2.768,
-          2.851,
-          2.77
+          2.751,
+          2.807,
+          2.746
         ],
         "trial_rss_mib": [
-          16.27,
-          16.25,
-          16.27
+          30.46,
+          30.32,
+          30.49
         ]
       },
-      "speedup": 1.085,
-      "rss_ratio": 0.881,
+      "speedup": 1.122,
+      "rss_ratio": 1.359,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -190,23 +192,23 @@
         "bytes": 513056,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.063,
-        "min_ms": 1.054,
-        "max_ms": 1.542,
-        "mb_s": 482.649,
-        "peak_rss_mib": 13.21,
+        "median_ms": 1.026,
+        "min_ms": 1.018,
+        "max_ms": 1.299,
+        "mb_s": 500.055,
+        "peak_rss_mib": 16.88,
         "arena_mib": 5.01,
         "diags": 0,
         "sink": 2342,
         "trial_ms": [
-          1.06,
-          1.069,
-          1.063
+          1.026,
+          1.026,
+          1.044
         ],
         "trial_rss_mib": [
-          13.2,
-          13.21,
-          13.3
+          16.88,
+          16.84,
+          16.96
         ]
       },
       "other": {
@@ -218,26 +220,26 @@
         "rounds": 15,
         "trials": 3,
         "median_ms": 1.446,
-        "min_ms": 1.43,
-        "max_ms": 1.596,
+        "min_ms": 1.437,
+        "max_ms": 1.475,
         "mb_s": 354.811,
-        "peak_rss_mib": 11.03,
+        "peak_rss_mib": 25.19,
         "arena_mib": 5.9,
         "diags": 0,
         "sink": 2342,
         "trial_ms": [
-          1.445,
-          1.448,
-          1.446
+          1.446,
+          1.442,
+          1.449
         ],
         "trial_rss_mib": [
-          10.89,
-          11.03,
-          11.09
+          25.19,
+          25.26,
+          25.07
         ]
       },
-      "speedup": 1.36,
-      "rss_ratio": 0.835,
+      "speedup": 1.409,
+      "rss_ratio": 1.492,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -257,23 +259,23 @@
         "bytes": 512768,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.113,
-        "min_ms": 1.085,
-        "max_ms": 1.212,
-        "mb_s": 460.708,
-        "peak_rss_mib": 12.38,
+        "median_ms": 1.095,
+        "min_ms": 1.077,
+        "max_ms": 1.42,
+        "mb_s": 468.281,
+        "peak_rss_mib": 16.64,
         "arena_mib": 4.48,
         "diags": 0,
         "sink": 1000,
         "trial_ms": [
-          1.105,
-          1.117,
-          1.113
+          1.095,
+          1.095,
+          1.087
         ],
         "trial_rss_mib": [
-          12.6,
-          12.38,
-          12.26
+          16.36,
+          16.64,
+          16.77
         ]
       },
       "other": {
@@ -284,27 +286,27 @@
         "bytes": 512768,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.413,
-        "min_ms": 1.402,
-        "max_ms": 1.65,
-        "mb_s": 362.893,
-        "peak_rss_mib": 11.06,
+        "median_ms": 1.406,
+        "min_ms": 1.392,
+        "max_ms": 1.43,
+        "mb_s": 364.7,
+        "peak_rss_mib": 25.44,
         "arena_mib": 5.6,
         "diags": 0,
         "sink": 1000,
         "trial_ms": [
-          1.413,
-          1.429,
-          1.408
+          1.397,
+          1.411,
+          1.406
         ],
         "trial_rss_mib": [
-          11.07,
-          10.99,
-          11.06
+          25.29,
+          25.44,
+          25.62
         ]
       },
-      "speedup": 1.27,
-      "rss_ratio": 0.893,
+      "speedup": 1.284,
+      "rss_ratio": 1.529,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -324,23 +326,23 @@
         "bytes": 512811,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.127,
-        "min_ms": 1.11,
-        "max_ms": 1.271,
-        "mb_s": 455.023,
-        "peak_rss_mib": 12.16,
+        "median_ms": 1.103,
+        "min_ms": 1.072,
+        "max_ms": 1.135,
+        "mb_s": 464.924,
+        "peak_rss_mib": 15.78,
         "arena_mib": 4.12,
         "diags": 0,
         "sink": 582,
         "trial_ms": [
-          1.127,
-          1.134,
-          1.119
+          1.109,
+          1.075,
+          1.103
         ],
         "trial_rss_mib": [
-          12.16,
-          11.97,
-          12.32
+          15.96,
+          15.78,
+          15.62
         ]
       },
       "other": {
@@ -351,27 +353,27 @@
         "bytes": 512811,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.321,
-        "min_ms": 1.306,
-        "max_ms": 1.598,
-        "mb_s": 388.199,
-        "peak_rss_mib": 10.85,
+        "median_ms": 1.318,
+        "min_ms": 1.307,
+        "max_ms": 1.614,
+        "mb_s": 389.083,
+        "peak_rss_mib": 24.64,
         "arena_mib": 5.48,
         "diags": 0,
         "sink": 582,
         "trial_ms": [
-          1.32,
-          1.321,
-          1.322
+          1.323,
+          1.318,
+          1.311
         ],
         "trial_rss_mib": [
-          10.9,
-          10.77,
-          10.85
+          24.71,
+          24.64,
+          24.58
         ]
       },
-      "speedup": 1.172,
-      "rss_ratio": 0.892,
+      "speedup": 1.195,
+      "rss_ratio": 1.561,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -391,23 +393,23 @@
         "bytes": 2098496,
         "rounds": 6,
         "trials": 3,
-        "median_ms": 5.051,
-        "min_ms": 4.885,
-        "max_ms": 6.309,
-        "mb_s": 415.461,
-        "peak_rss_mib": 30.79,
+        "median_ms": 4.871,
+        "min_ms": 4.714,
+        "max_ms": 5.376,
+        "mb_s": 430.814,
+        "peak_rss_mib": 33.62,
         "arena_mib": 21.1,
         "diags": 0,
         "sink": 9524,
         "trial_ms": [
-          5.579,
-          4.943,
-          5.051
+          4.871,
+          4.884,
+          4.796
         ],
         "trial_rss_mib": [
-          30.79,
-          30.87,
-          30.75
+          33.59,
+          33.62,
+          33.85
         ]
       },
       "other": {
@@ -418,27 +420,27 @@
         "bytes": 2098496,
         "rounds": 6,
         "trials": 3,
-        "median_ms": 5.999,
-        "min_ms": 5.875,
-        "max_ms": 13.185,
-        "mb_s": 349.808,
-        "peak_rss_mib": 29.82,
+        "median_ms": 5.968,
+        "min_ms": 5.901,
+        "max_ms": 11.955,
+        "mb_s": 351.625,
+        "peak_rss_mib": 43.64,
         "arena_mib": 23.9,
         "diags": 0,
         "sink": 9524,
         "trial_ms": [
-          5.999,
-          6.255,
-          5.904
+          5.936,
+          5.968,
+          6.08
         ],
         "trial_rss_mib": [
-          29.83,
-          29.71,
-          29.82
+          43.53,
+          43.78,
+          43.64
         ]
       },
-      "speedup": 1.188,
-      "rss_ratio": 0.968,
+      "speedup": 1.225,
+      "rss_ratio": 1.298,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -458,23 +460,23 @@
         "bytes": 512677,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 2.029,
-        "min_ms": 2.005,
-        "max_ms": 2.258,
-        "mb_s": 252.675,
-        "peak_rss_mib": 13.93,
-        "arena_mib": 6.2,
+        "median_ms": 1.902,
+        "min_ms": 1.87,
+        "max_ms": 1.969,
+        "mb_s": 269.546,
+        "peak_rss_mib": 18.05,
+        "arena_mib": 6.21,
         "diags": 0,
         "sink": 13107,
         "trial_ms": [
-          2.029,
-          2.022,
-          2.035
+          1.888,
+          1.902,
+          1.927
         ],
         "trial_rss_mib": [
-          14.0,
-          13.93,
-          13.9
+          17.88,
+          18.21,
+          18.05
         ]
       },
       "other": {
@@ -485,27 +487,27 @@
         "bytes": 512677,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 2.576,
-        "min_ms": 2.548,
-        "max_ms": 2.664,
-        "mb_s": 199.021,
-        "peak_rss_mib": 12.15,
+        "median_ms": 2.539,
+        "min_ms": 2.522,
+        "max_ms": 2.844,
+        "mb_s": 201.921,
+        "peak_rss_mib": 26.8,
         "arena_mib": 4.53,
         "diags": 0,
         "sink": 13107,
         "trial_ms": [
-          2.569,
-          2.576,
-          2.58
+          2.538,
+          2.539,
+          2.555
         ],
         "trial_rss_mib": [
-          12.2,
-          12.15,
-          12.13
+          26.8,
+          26.53,
+          26.8
         ]
       },
-      "speedup": 1.27,
-      "rss_ratio": 0.872,
+      "speedup": 1.335,
+      "rss_ratio": 1.485,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -525,23 +527,23 @@
         "bytes": 512173,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 5.007,
-        "min_ms": 4.968,
-        "max_ms": 5.531,
-        "mb_s": 102.291,
-        "peak_rss_mib": 21.91,
-        "arena_mib": 14.55,
+        "median_ms": 4.589,
+        "min_ms": 4.546,
+        "max_ms": 6.002,
+        "mb_s": 111.609,
+        "peak_rss_mib": 25.82,
+        "arena_mib": 14.58,
         "diags": 0,
         "sink": 33303,
         "trial_ms": [
-          5.016,
-          5.003,
-          5.007
+          4.625,
+          4.589,
+          4.572
         ],
         "trial_rss_mib": [
-          21.75,
-          21.91,
-          21.96
+          25.93,
+          25.73,
+          25.82
         ]
       },
       "other": {
@@ -552,27 +554,27 @@
         "bytes": 512173,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 5.848,
-        "min_ms": 5.749,
-        "max_ms": 7.138,
-        "mb_s": 87.581,
-        "peak_rss_mib": 21.51,
+        "median_ms": 5.791,
+        "min_ms": 5.731,
+        "max_ms": 5.964,
+        "mb_s": 88.443,
+        "peak_rss_mib": 36.27,
         "arena_mib": 11.09,
         "diags": 0,
         "sink": 33303,
         "trial_ms": [
-          5.848,
-          5.868,
-          5.823
+          5.773,
+          5.799,
+          5.791
         ],
         "trial_rss_mib": [
-          21.51,
-          21.51,
-          21.52
+          36.27,
+          36.2,
+          36.38
         ]
       },
-      "speedup": 1.168,
-      "rss_ratio": 0.982,
+      "speedup": 1.262,
+      "rss_ratio": 1.405,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -592,23 +594,23 @@
         "bytes": 513056,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 1.831,
-        "min_ms": 1.803,
-        "max_ms": 1.897,
-        "mb_s": 280.205,
-        "peak_rss_mib": 14.43,
+        "median_ms": 1.662,
+        "min_ms": 1.643,
+        "max_ms": 1.693,
+        "mb_s": 308.698,
+        "peak_rss_mib": 18.49,
         "arena_mib": 6.87,
         "diags": 0,
         "sink": 11376,
         "trial_ms": [
-          1.809,
-          1.831,
-          1.836
+          1.67,
+          1.657,
+          1.662
         ],
         "trial_rss_mib": [
-          14.43,
-          14.4,
-          14.53
+          18.49,
+          18.29,
+          18.67
         ]
       },
       "other": {
@@ -619,27 +621,27 @@
         "bytes": 513056,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 2.636,
+        "median_ms": 2.627,
         "min_ms": 2.606,
-        "max_ms": 2.882,
-        "mb_s": 194.634,
-        "peak_rss_mib": 12.84,
+        "max_ms": 3.049,
+        "mb_s": 195.301,
+        "peak_rss_mib": 27.2,
         "arena_mib": 5.9,
         "diags": 0,
         "sink": 11376,
         "trial_ms": [
-          2.636,
-          2.652,
-          2.621
+          2.627,
+          2.625,
+          2.631
         ],
         "trial_rss_mib": [
-          12.91,
-          12.77,
-          12.84
+          27.15,
+          27.2,
+          27.4
         ]
       },
-      "speedup": 1.44,
-      "rss_ratio": 0.89,
+      "speedup": 1.581,
+      "rss_ratio": 1.471,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -659,23 +661,23 @@
         "bytes": 512768,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 1.726,
-        "min_ms": 1.695,
-        "max_ms": 1.925,
-        "mb_s": 297.085,
-        "peak_rss_mib": 13.45,
+        "median_ms": 1.638,
+        "min_ms": 1.618,
+        "max_ms": 1.878,
+        "mb_s": 313.045,
+        "peak_rss_mib": 17.68,
         "arena_mib": 5.7,
         "diags": 0,
         "sink": 10486,
         "trial_ms": [
-          1.728,
-          1.701,
-          1.726
+          1.638,
+          1.631,
+          1.64
         ],
         "trial_rss_mib": [
-          13.35,
-          13.45,
-          13.53
+          17.68,
+          17.73,
+          17.54
         ]
       },
       "other": {
@@ -686,27 +688,27 @@
         "bytes": 512768,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 2.564,
-        "min_ms": 2.538,
-        "max_ms": 2.945,
-        "mb_s": 199.988,
-        "peak_rss_mib": 12.81,
+        "median_ms": 2.543,
+        "min_ms": 2.532,
+        "max_ms": 2.821,
+        "mb_s": 201.639,
+        "peak_rss_mib": 27.39,
         "arena_mib": 5.6,
         "diags": 0,
         "sink": 10486,
         "trial_ms": [
-          2.564,
-          2.57,
-          2.56
+          2.539,
+          2.545,
+          2.543
         ],
         "trial_rss_mib": [
-          12.8,
-          12.87,
-          12.81
+          27.39,
+          27.3,
+          27.43
         ]
       },
-      "speedup": 1.486,
-      "rss_ratio": 0.952,
+      "speedup": 1.553,
+      "rss_ratio": 1.549,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -726,23 +728,23 @@
         "bytes": 512811,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 1.67,
-        "min_ms": 1.649,
-        "max_ms": 2.13,
-        "mb_s": 307.072,
-        "peak_rss_mib": 13.02,
+        "median_ms": 1.587,
+        "min_ms": 1.569,
+        "max_ms": 1.807,
+        "mb_s": 323.132,
+        "peak_rss_mib": 17.16,
         "arena_mib": 5.05,
         "diags": 0,
         "sink": 8718,
         "trial_ms": [
-          1.67,
-          1.66,
-          1.71
+          1.602,
+          1.587,
+          1.584
         ],
         "trial_rss_mib": [
-          13.03,
-          13.02,
-          12.99
+          17.13,
+          17.16,
+          17.22
         ]
       },
       "other": {
@@ -753,27 +755,27 @@
         "bytes": 512811,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 2.307,
-        "min_ms": 2.278,
-        "max_ms": 2.486,
-        "mb_s": 222.285,
-        "peak_rss_mib": 12.16,
+        "median_ms": 2.295,
+        "min_ms": 2.265,
+        "max_ms": 2.605,
+        "mb_s": 223.447,
+        "peak_rss_mib": 26.27,
         "arena_mib": 5.48,
         "diags": 0,
         "sink": 8718,
         "trial_ms": [
-          2.296,
-          2.307,
-          2.338
+          2.277,
+          2.295,
+          2.301
         ],
         "trial_rss_mib": [
-          12.16,
-          12.28,
-          12.15
+          26.34,
+          26.27,
+          26.27
         ]
       },
-      "speedup": 1.381,
-      "rss_ratio": 0.934,
+      "speedup": 1.446,
+      "rss_ratio": 1.531,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -793,23 +795,23 @@
         "bytes": 2098496,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 9.863,
-        "min_ms": 9.054,
-        "max_ms": 12.182,
-        "mb_s": 212.764,
-        "peak_rss_mib": 35.69,
-        "arena_mib": 28.58,
+        "median_ms": 8.278,
+        "min_ms": 8.116,
+        "max_ms": 9.609,
+        "mb_s": 253.503,
+        "peak_rss_mib": 39.11,
+        "arena_mib": 28.61,
         "diags": 0,
         "sink": 46260,
         "trial_ms": [
-          9.994,
-          9.445,
-          9.863
+          8.289,
+          8.278,
+          8.264
         ],
         "trial_rss_mib": [
-          35.69,
-          35.69,
-          35.79
+          38.91,
+          39.17,
+          39.11
         ]
       },
       "other": {
@@ -820,27 +822,27 @@
         "bytes": 2098496,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 12.921,
-        "min_ms": 12.154,
-        "max_ms": 25.478,
-        "mb_s": 162.41,
-        "peak_rss_mib": 36.46,
+        "median_ms": 12.358,
+        "min_ms": 12.066,
+        "max_ms": 21.533,
+        "mb_s": 169.809,
+        "peak_rss_mib": 51.11,
         "arena_mib": 23.9,
         "diags": 0,
         "sink": 46260,
         "trial_ms": [
-          13.438,
-          12.294,
-          12.921
+          12.358,
+          12.961,
+          12.347
         ],
         "trial_rss_mib": [
-          36.45,
-          36.46,
-          36.47
+          51.11,
+          51.21,
+          50.79
         ]
       },
-      "speedup": 1.31,
-      "rss_ratio": 1.022,
+      "speedup": 1.493,
+      "rss_ratio": 1.307,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -860,23 +862,23 @@
         "bytes": 512677,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 3.063,
-        "min_ms": 3.038,
-        "max_ms": 3.365,
-        "mb_s": 167.377,
-        "peak_rss_mib": 18.68,
-        "arena_mib": 11.17,
+        "median_ms": 2.778,
+        "min_ms": 2.731,
+        "max_ms": 3.093,
+        "mb_s": 184.549,
+        "peak_rss_mib": 23.04,
+        "arena_mib": 11.18,
         "diags": 0,
         "sink": 13107,
         "trial_ms": [
-          3.079,
-          3.063,
-          3.055
+          2.776,
+          2.787,
+          2.778
         ],
         "trial_rss_mib": [
-          18.9,
-          18.68,
-          18.57
+          23.05,
+          22.75,
+          23.04
         ]
       },
       "other": {
@@ -887,27 +889,27 @@
         "bytes": 512677,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 3.273,
-        "min_ms": 3.236,
-        "max_ms": 3.737,
-        "mb_s": 156.638,
-        "peak_rss_mib": 19.34,
+        "median_ms": 3.258,
+        "min_ms": 3.214,
+        "max_ms": 5.489,
+        "mb_s": 157.359,
+        "peak_rss_mib": 34.2,
         "arena_mib": 4.53,
         "diags": 0,
         "sink": 13107,
         "trial_ms": [
-          3.322,
-          3.273,
-          3.272
+          3.258,
+          3.248,
+          3.259
         ],
         "trial_rss_mib": [
-          19.48,
-          19.28,
-          19.34
+          34.1,
+          34.2,
+          34.52
         ]
       },
-      "speedup": 1.069,
-      "rss_ratio": 1.035,
+      "speedup": 1.173,
+      "rss_ratio": 1.484,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -927,23 +929,23 @@
         "bytes": 513056,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 2.865,
-        "min_ms": 2.83,
-        "max_ms": 3.105,
-        "mb_s": 179.077,
-        "peak_rss_mib": 20.06,
+        "median_ms": 2.483,
+        "min_ms": 2.442,
+        "max_ms": 2.779,
+        "mb_s": 206.627,
+        "peak_rss_mib": 23.99,
         "arena_mib": 12.56,
         "diags": 0,
         "sink": 11376,
         "trial_ms": [
-          2.891,
-          2.865,
-          2.843
+          2.495,
+          2.466,
+          2.483
         ],
         "trial_rss_mib": [
-          20.08,
-          20.06,
-          19.73
+          24.16,
+          23.99,
+          23.83
         ]
       },
       "other": {
@@ -954,27 +956,27 @@
         "bytes": 513056,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 3.173,
-        "min_ms": 3.148,
-        "max_ms": 3.256,
-        "mb_s": 161.694,
-        "peak_rss_mib": 18.24,
+        "median_ms": 3.164,
+        "min_ms": 3.14,
+        "max_ms": 3.257,
+        "mb_s": 162.154,
+        "peak_rss_mib": 32.7,
         "arena_mib": 5.9,
         "diags": 0,
         "sink": 11376,
         "trial_ms": [
-          3.168,
-          3.173,
-          3.179
+          3.16,
+          3.164,
+          3.166
         ],
         "trial_rss_mib": [
-          18.2,
-          18.24,
-          18.25
+          32.85,
+          32.7,
+          32.7
         ]
       },
-      "speedup": 1.108,
-      "rss_ratio": 0.909,
+      "speedup": 1.274,
+      "rss_ratio": 1.363,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -994,23 +996,23 @@
         "bytes": 512768,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 2.444,
-        "min_ms": 2.421,
-        "max_ms": 2.92,
-        "mb_s": 209.807,
-        "peak_rss_mib": 16.76,
+        "median_ms": 2.205,
+        "min_ms": 2.181,
+        "max_ms": 2.419,
+        "mb_s": 232.548,
+        "peak_rss_mib": 20.79,
         "arena_mib": 9.15,
         "diags": 0,
         "sink": 10486,
         "trial_ms": [
-          2.682,
-          2.444,
-          2.437
+          2.205,
+          2.209,
+          2.193
         ],
         "trial_rss_mib": [
-          16.76,
-          16.64,
-          16.95
+          20.79,
+          20.86,
+          20.67
         ]
       },
       "other": {
@@ -1021,27 +1023,27 @@
         "bytes": 512768,
         "rounds": 12,
         "trials": 3,
-        "median_ms": 2.985,
-        "min_ms": 2.966,
-        "max_ms": 3.053,
-        "mb_s": 171.782,
-        "peak_rss_mib": 18.49,
+        "median_ms": 2.945,
+        "min_ms": 2.922,
+        "max_ms": 3.159,
+        "mb_s": 174.115,
+        "peak_rss_mib": 32.95,
         "arena_mib": 5.6,
         "diags": 0,
         "sink": 10486,
         "trial_ms": [
-          2.985,
-          2.991,
-          2.982
+          3.141,
+          2.945,
+          2.94
         ],
         "trial_rss_mib": [
-          18.49,
-          18.46,
-          18.49
+          32.84,
+          32.95,
+          33.14
         ]
       },
-      "speedup": 1.221,
-      "rss_ratio": 1.103,
+      "speedup": 1.336,
+      "rss_ratio": 1.585,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -1061,23 +1063,23 @@
         "bytes": 2098496,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 16.119,
-        "min_ms": 15.767,
-        "max_ms": 17.622,
-        "mb_s": 130.188,
-        "peak_rss_mib": 57.78,
-        "arena_mib": 51.74,
+        "median_ms": 14.783,
+        "min_ms": 14.21,
+        "max_ms": 15.961,
+        "mb_s": 141.953,
+        "peak_rss_mib": 61.16,
+        "arena_mib": 51.77,
         "diags": 0,
         "sink": 46260,
         "trial_ms": [
-          16.119,
-          16.666,
-          15.792
+          14.311,
+          15.143,
+          14.783
         ],
         "trial_rss_mib": [
-          57.78,
-          57.96,
-          57.73
+          61.23,
+          61.04,
+          61.16
         ]
       },
       "other": {
@@ -1088,27 +1090,27 @@
         "bytes": 2098496,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 17.717,
-        "min_ms": 16.857,
-        "max_ms": 34.608,
-        "mb_s": 118.445,
-        "peak_rss_mib": 58.56,
+        "median_ms": 17.568,
+        "min_ms": 16.726,
+        "max_ms": 34.986,
+        "mb_s": 119.45,
+        "peak_rss_mib": 72.83,
         "arena_mib": 23.9,
         "diags": 0,
         "sink": 46260,
         "trial_ms": [
-          18.186,
-          17.717,
-          17.624
+          17.927,
+          17.568,
+          17.369
         ],
         "trial_rss_mib": [
-          58.56,
-          58.6,
-          58.54
+          72.83,
+          72.54,
+          72.86
         ]
       },
-      "speedup": 1.099,
-      "rss_ratio": 1.013,
+      "speedup": 1.188,
+      "rss_ratio": 1.191,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -1128,23 +1130,23 @@
         "bytes": 1271288,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 1.108,
-        "min_ms": 1.091,
+        "median_ms": 1.064,
+        "min_ms": 1.033,
         "max_ms": 1.244,
-        "mb_s": 1147.372,
-        "peak_rss_mib": 9.93,
+        "mb_s": 1194.82,
+        "peak_rss_mib": 14.12,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 25000,
         "trial_ms": [
-          1.108,
-          1.119,
-          1.096
+          1.064,
+          1.052,
+          1.08
         ],
         "trial_rss_mib": [
-          10.12,
-          9.93,
-          9.79
+          14.12,
+          14.23,
+          14.12
         ]
       },
       "other": {
@@ -1155,27 +1157,27 @@
         "bytes": 1271288,
         "rounds": 5,
         "trials": 3,
-        "median_ms": 1.245,
-        "min_ms": 1.202,
-        "max_ms": 1.533,
-        "mb_s": 1021.115,
-        "peak_rss_mib": 7.07,
+        "median_ms": 1.26,
+        "min_ms": 1.224,
+        "max_ms": 1.562,
+        "mb_s": 1008.959,
+        "peak_rss_mib": 21.59,
         "arena_mib": 0.08,
         "diags": 0,
         "sink": 25000,
         "trial_ms": [
-          1.232,
-          1.397,
-          1.245
+          1.26,
+          1.257,
+          1.268
         ],
         "trial_rss_mib": [
-          7.1,
-          7.06,
-          7.07
+          21.68,
+          21.59,
+          21.57
         ]
       },
-      "speedup": 1.124,
-      "rss_ratio": 0.712,
+      "speedup": 1.184,
+      "rss_ratio": 1.529,
       "fairness_note": "Mimir validates RegExps; Oxc ParseOptions::default() skips RegExp validation (favors Oxc).",
       "expected_diags": 0,
       "verify_sink": true,
@@ -1195,27 +1197,27 @@
         "bytes": 279726,
         "rounds": 1,
         "trials": 5,
-        "median_ms": 9.0519,
-        "min_ms": 7.6432,
-        "max_ms": 11.3817,
-        "mb_s": 30.902,
-        "peak_rss_mib": 26.63,
-        "arena_mib": 3.21,
+        "median_ms": 9.3263,
+        "min_ms": 8.9871,
+        "max_ms": 9.7771,
+        "mb_s": 29.993,
+        "peak_rss_mib": 26.54,
+        "arena_mib": 3.22,
         "diags": 0,
         "sink": 100,
         "trial_ms": [
-          8.6576,
-          11.3817,
-          11.2892,
-          9.0519,
-          7.6432
+          9.7771,
+          9.3263,
+          9.2003,
+          9.5864,
+          8.9871
         ],
         "trial_rss_mib": [
-          25.32,
-          26.84,
-          26.1,
-          27.47,
-          26.63
+          25.19,
+          26.71,
+          26.54,
+          26.77,
+          25.09
         ]
       },
       "other": {
@@ -1226,31 +1228,31 @@
         "bytes": 279954,
         "rounds": 1,
         "trials": 5,
-        "median_ms": 27.3328,
-        "min_ms": 26.5275,
-        "max_ms": 39.693,
-        "mb_s": 10.242,
-        "peak_rss_mib": 46.73,
+        "median_ms": 26.8338,
+        "min_ms": 24.6286,
+        "max_ms": 29.6574,
+        "mb_s": 10.433,
+        "peak_rss_mib": 46.387,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 0,
         "trial_ms": [
-          27.3328,
-          26.9604,
-          39.693,
-          26.5275,
-          27.9213
+          24.6286,
+          26.2079,
+          29.6574,
+          26.8338,
+          27.2478
         ],
         "trial_rss_mib": [
-          46.73,
-          47.77,
-          45.832,
-          46.938,
-          46.406
+          46.262,
+          46.316,
+          46.512,
+          46.387,
+          46.621
         ]
       },
-      "speedup": 3.02,
-      "rss_ratio": 1.755,
+      "speedup": 2.877,
+      "rss_ratio": 1.748,
       "fairness_note": "Both run cold-CLI with strict ES2022 + skipLibCheck + noEmit; Mimir reads TS src/lib from disk while tsgo embeds libs (favors tsgo).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1270,27 +1272,27 @@
         "bytes": 1407726,
         "rounds": 1,
         "trials": 5,
-        "median_ms": 21.6642,
-        "min_ms": 21.4266,
-        "max_ms": 24.6804,
-        "mb_s": 64.979,
-        "peak_rss_mib": 69.27,
+        "median_ms": 26.3379,
+        "min_ms": 25.699,
+        "max_ms": 28.6259,
+        "mb_s": 53.449,
+        "peak_rss_mib": 60.6,
         "arena_mib": 16.11,
         "diags": 0,
         "sink": 500,
         "trial_ms": [
-          22.5851,
-          21.4468,
-          24.6804,
-          21.4266,
-          21.6642
+          25.699,
+          26.3379,
+          25.983,
+          28.6259,
+          26.8035
         ],
         "trial_rss_mib": [
-          68.55,
-          69.27,
-          68.14,
-          72.53,
-          71.82
+          60.6,
+          60.61,
+          61.99,
+          60.36,
+          59.24
         ]
       },
       "other": {
@@ -1301,31 +1303,31 @@
         "bytes": 1407954,
         "rounds": 1,
         "trials": 5,
-        "median_ms": 89.5624,
-        "min_ms": 86.1044,
-        "max_ms": 100.3636,
-        "mb_s": 15.72,
-        "peak_rss_mib": 117.715,
+        "median_ms": 88.05,
+        "min_ms": 85.8204,
+        "max_ms": 92.1956,
+        "mb_s": 15.99,
+        "peak_rss_mib": 117.32,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 0,
         "trial_ms": [
-          88.2116,
-          95.1797,
-          86.1044,
-          100.3636,
-          89.5624
+          88.2475,
+          86.3451,
+          88.05,
+          85.8204,
+          92.1956
         ],
         "trial_rss_mib": [
-          117.715,
-          117.184,
-          115.746,
-          119.344,
-          118.188
+          116.332,
+          117.32,
+          119.074,
+          115.766,
+          117.375
         ]
       },
-      "speedup": 4.134,
-      "rss_ratio": 1.699,
+      "speedup": 3.343,
+      "rss_ratio": 1.936,
       "fairness_note": "Both run cold-CLI with strict ES2022 + skipLibCheck + noEmit; Mimir reads TS src/lib from disk while tsgo embeds libs (favors tsgo).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1345,23 +1347,23 @@
         "bytes": 512096,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 2.228,
-        "min_ms": 2.219,
-        "max_ms": 2.76,
-        "mb_s": 229.846,
-        "peak_rss_mib": 12.43,
+        "median_ms": 2.031,
+        "min_ms": 2.012,
+        "max_ms": 2.084,
+        "mb_s": 252.14,
+        "peak_rss_mib": 16.67,
         "arena_mib": 4.32,
         "diags": 0,
         "sink": 32456,
         "trial_ms": [
-          2.284,
-          2.224,
-          2.228
+          2.031,
+          2.052,
+          2.018
         ],
         "trial_rss_mib": [
-          12.43,
-          12.4,
-          12.57
+          16.63,
+          16.67,
+          16.73
         ]
       },
       "other": {
@@ -1372,27 +1374,27 @@
         "bytes": 512096,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 72.7602,
-        "min_ms": 62.4826,
-        "max_ms": 123.7672,
-        "mb_s": 7.038,
-        "peak_rss_mib": 379.2,
+        "median_ms": 72.8045,
+        "min_ms": 63.3172,
+        "max_ms": 122.388,
+        "mb_s": 7.034,
+        "peak_rss_mib": 379.03,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 8,
         "trial_ms": [
-          75.1038,
-          72.7602,
-          72.6756
+          71.7557,
+          72.8045,
+          74.3838
         ],
         "trial_rss_mib": [
-          408.27,
-          378.32,
-          379.2
+          380.01,
+          379.03,
+          378.71
         ]
       },
-      "speedup": 32.657,
-      "rss_ratio": 30.507,
+      "speedup": 35.847,
+      "rss_ratio": 22.737,
       "fairness_note": "Mimir parses full Svelte 5 + embedded TS/CSS; svelte/compiler runs in V8 with warmup.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1412,23 +1414,23 @@
         "bytes": 512323,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 2.497,
-        "min_ms": 2.467,
-        "max_ms": 3.706,
-        "mb_s": 205.175,
-        "peak_rss_mib": 12.87,
+        "median_ms": 2.244,
+        "min_ms": 2.204,
+        "max_ms": 2.333,
+        "mb_s": 228.308,
+        "peak_rss_mib": 17.02,
         "arena_mib": 4.79,
         "diags": 0,
         "sink": 40544,
         "trial_ms": [
-          2.515,
-          2.497,
-          2.493
+          2.244,
+          2.251,
+          2.209
         ],
         "trial_rss_mib": [
-          12.85,
-          12.87,
-          12.92
+          16.55,
+          17.02,
+          17.24
         ]
       },
       "other": {
@@ -1439,27 +1441,27 @@
         "bytes": 512323,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 79.3943,
-        "min_ms": 70.6132,
-        "max_ms": 140.7392,
-        "mb_s": 6.453,
-        "peak_rss_mib": 448.37,
+        "median_ms": 79.7334,
+        "min_ms": 67.9508,
+        "max_ms": 136.9166,
+        "mb_s": 6.425,
+        "peak_rss_mib": 418.92,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 5,
         "trial_ms": [
-          80.9009,
-          79.3943,
-          78.7212
+          79.7334,
+          81.3567,
+          77.3464
         ],
         "trial_rss_mib": [
-          447.24,
-          457.57,
-          448.37
+          418.92,
+          431.24,
+          406.24
         ]
       },
-      "speedup": 31.796,
-      "rss_ratio": 34.838,
+      "speedup": 35.532,
+      "rss_ratio": 24.613,
       "fairness_note": "Mimir parses full Svelte 5 + embedded TS/CSS; svelte/compiler runs in V8 with warmup.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1479,23 +1481,23 @@
         "bytes": 98417,
         "rounds": 1,
         "trials": 3,
-        "median_ms": 18.7275,
-        "min_ms": 18.6152,
-        "max_ms": 19.7595,
-        "mb_s": 5.255,
-        "peak_rss_mib": 57.37,
-        "arena_mib": 4.04,
+        "median_ms": 16.0967,
+        "min_ms": 15.589,
+        "max_ms": 16.621,
+        "mb_s": 6.114,
+        "peak_rss_mib": 39.31,
+        "arena_mib": 4.39,
         "diags": 0,
         "sink": 50,
         "trial_ms": [
-          18.6152,
-          18.7275,
-          19.7595
+          16.621,
+          16.0967,
+          15.589
         ],
         "trial_rss_mib": [
-          57.2,
-          60.43,
-          57.37
+          39.02,
+          40.5,
+          39.31
         ]
       },
       "other": {
@@ -1506,27 +1508,27 @@
         "bytes": 98417,
         "rounds": 1,
         "trials": 3,
-        "median_ms": 1605.5763,
-        "min_ms": 1582.9421,
-        "max_ms": 1608.8397,
-        "mb_s": 0.061,
-        "peak_rss_mib": 339.95,
+        "median_ms": 1578.8983,
+        "min_ms": 1563.5891,
+        "max_ms": 1580.0824,
+        "mb_s": 0.062,
+        "peak_rss_mib": 322.81,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 129,
         "trial_ms": [
-          1582.9421,
-          1605.5763,
-          1608.8397
+          1580.0824,
+          1578.8983,
+          1563.5891
         ],
         "trial_rss_mib": [
-          342.0,
-          339.79,
-          339.95
+          323.39,
+          322.81,
+          322.75
         ]
       },
-      "speedup": 85.734,
-      "rss_ratio": 5.926,
+      "speedup": 98.088,
+      "rss_ratio": 8.212,
       "fairness_note": "Both run cold-CLI typechecking 50 strict Svelte 5 + TS files with 0 diagnostics.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1546,23 +1548,23 @@
         "bytes": 512565,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 1.553,
-        "min_ms": 1.524,
-        "max_ms": 1.595,
-        "mb_s": 330.048,
-        "peak_rss_mib": 13.25,
+        "median_ms": 1.484,
+        "min_ms": 1.46,
+        "max_ms": 1.823,
+        "mb_s": 345.394,
+        "peak_rss_mib": 17.16,
         "arena_mib": 5.2,
         "diags": 0,
         "sink": 28093,
         "trial_ms": [
-          1.553,
-          1.578,
-          1.531
+          1.484,
+          1.469,
+          1.582
         ],
         "trial_rss_mib": [
-          13.25,
-          13.3,
-          13.18
+          17.16,
+          17.13,
+          17.25
         ]
       },
       "other": {
@@ -1573,27 +1575,27 @@
         "bytes": 512565,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 4.4979,
-        "min_ms": 4.4778,
-        "max_ms": 4.7518,
-        "mb_s": 113.957,
-        "peak_rss_mib": 11.33,
+        "median_ms": 4.4858,
+        "min_ms": 4.4605,
+        "max_ms": 5.1895,
+        "mb_s": 114.264,
+        "peak_rss_mib": 11.62,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 18,
         "trial_ms": [
-          4.4871,
-          4.5116,
-          4.4979
+          4.5526,
+          4.4727,
+          4.4858
         ],
         "trial_rss_mib": [
-          11.46,
-          11.18,
-          11.33
+          11.62,
+          11.66,
+          11.55
         ]
       },
-      "speedup": 2.896,
-      "rss_ratio": 0.855,
+      "speedup": 3.023,
+      "rss_ratio": 0.677,
       "fairness_note": "Mimir parses frontmatter TS + embedded JS/CSS; astro-compiler-rs skips CSS parsing (favors astro-compiler-rs).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1613,23 +1615,23 @@
         "bytes": 512122,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 1.483,
-        "min_ms": 1.476,
-        "max_ms": 1.791,
-        "mb_s": 345.328,
-        "peak_rss_mib": 13.48,
+        "median_ms": 1.425,
+        "min_ms": 1.413,
+        "max_ms": 1.702,
+        "mb_s": 359.384,
+        "peak_rss_mib": 17.86,
         "arena_mib": 5.56,
         "diags": 0,
         "sink": 21036,
         "trial_ms": [
-          1.483,
-          1.483,
-          1.521
+          1.505,
+          1.425,
+          1.42
         ],
         "trial_rss_mib": [
-          13.48,
-          13.63,
-          13.44
+          17.74,
+          17.86,
+          17.88
         ]
       },
       "other": {
@@ -1640,27 +1642,27 @@
         "bytes": 512122,
         "rounds": 10,
         "trials": 3,
-        "median_ms": 2.05,
-        "min_ms": 2.0124,
-        "max_ms": 3.1877,
-        "mb_s": 249.816,
-        "peak_rss_mib": 13.12,
+        "median_ms": 2.0294,
+        "min_ms": 2.0095,
+        "max_ms": 3.1203,
+        "mb_s": 252.351,
+        "peak_rss_mib": 13.39,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 9,
         "trial_ms": [
-          2.05,
-          2.0562,
-          2.0418
+          2.0236,
+          2.0945,
+          2.0294
         ],
         "trial_rss_mib": [
-          13.12,
-          13.12,
-          13.14
+          13.39,
+          13.45,
+          13.39
         ]
       },
-      "speedup": 1.382,
-      "rss_ratio": 0.973,
+      "speedup": 1.424,
+      "rss_ratio": 0.75,
       "fairness_note": "Mimir parses frontmatter TS + embedded JS/CSS; astro-compiler-rs skips CSS parsing (favors astro-compiler-rs).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1680,23 +1682,23 @@
         "bytes": 86522,
         "rounds": 1,
         "trials": 3,
-        "median_ms": 15.1735,
-        "min_ms": 15.1206,
-        "max_ms": 16.3576,
-        "mb_s": 5.702,
-        "peak_rss_mib": 44.78,
-        "arena_mib": 3.92,
+        "median_ms": 15.1298,
+        "min_ms": 14.3674,
+        "max_ms": 15.31,
+        "mb_s": 5.719,
+        "peak_rss_mib": 39.16,
+        "arena_mib": 4.09,
         "diags": 0,
         "sink": 50,
         "trial_ms": [
-          15.1206,
-          15.1735,
-          16.3576
+          15.31,
+          15.1298,
+          14.3674
         ],
         "trial_rss_mib": [
-          44.59,
-          44.78,
-          46.29
+          39.23,
+          39.15,
+          39.16
         ]
       },
       "other": {
@@ -1707,27 +1709,27 @@
         "bytes": 86522,
         "rounds": 1,
         "trials": 3,
-        "median_ms": 1038.4438,
-        "min_ms": 1021.8387,
-        "max_ms": 1053.9835,
-        "mb_s": 0.083,
-        "peak_rss_mib": 303.7,
+        "median_ms": 1009.3814,
+        "min_ms": 998.818,
+        "max_ms": 1034.5223,
+        "mb_s": 0.086,
+        "peak_rss_mib": 304.92,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 50,
         "trial_ms": [
-          1021.8387,
-          1053.9835,
-          1038.4438
+          1034.5223,
+          1009.3814,
+          998.818
         ],
         "trial_rss_mib": [
-          304.24,
-          264.16,
-          303.7
+          304.03,
+          304.92,
+          306.57
         ]
       },
-      "speedup": 68.438,
-      "rss_ratio": 6.782,
+      "speedup": 66.715,
+      "rss_ratio": 7.787,
       "fairness_note": "Both run cold-CLI typechecking 50 strict Astro + TS files with 0 diagnostics.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1747,23 +1749,23 @@
         "bytes": 409990,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 0.786,
-        "min_ms": 0.767,
-        "max_ms": 0.878,
-        "mb_s": 521.616,
-        "peak_rss_mib": 6.5,
+        "median_ms": 0.782,
+        "min_ms": 0.761,
+        "max_ms": 0.91,
+        "mb_s": 524.284,
+        "peak_rss_mib": 8.29,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 86100,
         "trial_ms": [
-          0.789,
-          0.785,
-          0.786
+          0.794,
+          0.782,
+          0.769
         ],
         "trial_rss_mib": [
-          6.5,
-          6.61,
-          6.27
+          8.21,
+          8.29,
+          8.75
         ]
       },
       "other": {
@@ -1774,27 +1776,27 @@
         "bytes": 409990,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 1.837,
-        "min_ms": 1.802,
-        "max_ms": 2.296,
-        "mb_s": 223.185,
-        "peak_rss_mib": 4.37,
+        "median_ms": 1.884,
+        "min_ms": 1.827,
+        "max_ms": 1.929,
+        "mb_s": 217.617,
+        "peak_rss_mib": 18.88,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 128239,
         "trial_ms": [
-          1.83,
-          1.837,
-          1.87
+          1.847,
+          1.884,
+          1.903
         ],
         "trial_rss_mib": [
-          4.37,
-          4.45,
-          4.35
+          18.88,
+          18.53,
+          18.92
         ]
       },
-      "speedup": 2.337,
-      "rss_ratio": 0.672,
+      "speedup": 2.409,
+      "rss_ratio": 2.277,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1814,23 +1816,23 @@
         "bytes": 409701,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 1.068,
-        "min_ms": 1.037,
-        "max_ms": 1.598,
-        "mb_s": 383.615,
-        "peak_rss_mib": 6.47,
+        "median_ms": 1.098,
+        "min_ms": 1.078,
+        "max_ms": 1.529,
+        "mb_s": 373.134,
+        "peak_rss_mib": 8.51,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 127690,
         "trial_ms": [
-          1.073,
-          1.068,
-          1.066
+          1.097,
+          1.102,
+          1.098
         ],
         "trial_rss_mib": [
-          6.39,
-          6.47,
-          6.69
+          8.57,
+          8.51,
+          8.04
         ]
       },
       "other": {
@@ -1841,27 +1843,27 @@
         "bytes": 409701,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 2.048,
-        "min_ms": 2.014,
-        "max_ms": 2.939,
-        "mb_s": 200.049,
-        "peak_rss_mib": 4.37,
+        "median_ms": 2.073,
+        "min_ms": 2.001,
+        "max_ms": 2.367,
+        "mb_s": 197.637,
+        "peak_rss_mib": 18.65,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 141703,
         "trial_ms": [
-          2.1,
-          2.037,
-          2.048
+          2.073,
+          2.018,
+          2.097
         ],
         "trial_rss_mib": [
-          4.37,
-          4.35,
-          4.41
+          18.72,
+          18.48,
+          18.65
         ]
       },
-      "speedup": 1.918,
-      "rss_ratio": 0.675,
+      "speedup": 1.888,
+      "rss_ratio": 2.192,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1881,23 +1883,23 @@
         "bytes": 409990,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.81,
-        "min_ms": 1.793,
-        "max_ms": 2.457,
-        "mb_s": 226.514,
-        "peak_rss_mib": 9.44,
+        "median_ms": 1.807,
+        "min_ms": 1.792,
+        "max_ms": 2.147,
+        "mb_s": 226.89,
+        "peak_rss_mib": 12.53,
         "arena_mib": 2.72,
         "diags": 0,
         "sink": 613,
         "trial_ms": [
-          1.81,
-          1.894,
-          1.805
+          1.856,
+          1.802,
+          1.807
         ],
         "trial_rss_mib": [
-          9.44,
-          9.44,
-          9.88
+          12.98,
+          12.53,
+          11.79
         ]
       },
       "other": {
@@ -1908,27 +1910,27 @@
         "bytes": 409990,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 7.487,
-        "min_ms": 7.329,
-        "max_ms": 12.757,
-        "mb_s": 54.76,
-        "peak_rss_mib": 14.48,
+        "median_ms": 9.715,
+        "min_ms": 9.633,
+        "max_ms": 10.741,
+        "mb_s": 42.202,
+        "peak_rss_mib": 29.22,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 613,
         "trial_ms": [
-          7.487,
-          7.654,
-          7.402
+          9.715,
+          9.899,
+          9.696
         ],
         "trial_rss_mib": [
-          14.46,
-          14.63,
-          14.48
+          29.36,
+          29.22,
+          29.21
         ]
       },
-      "speedup": 4.136,
-      "rss_ratio": 1.534,
+      "speedup": 5.376,
+      "rss_ratio": 2.332,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -1948,23 +1950,23 @@
         "bytes": 409701,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 2.688,
-        "min_ms": 2.659,
-        "max_ms": 2.934,
-        "mb_s": 152.419,
-        "peak_rss_mib": 11.24,
+        "median_ms": 2.793,
+        "min_ms": 2.734,
+        "max_ms": 3.093,
+        "mb_s": 146.689,
+        "peak_rss_mib": 13.25,
         "arena_mib": 4.06,
         "diags": 0,
         "sink": 4672,
         "trial_ms": [
-          2.682,
-          2.688,
-          2.701
+          2.799,
+          2.793,
+          2.757
         ],
         "trial_rss_mib": [
-          11.17,
-          11.24,
-          11.32
+          13.24,
+          13.25,
+          13.36
         ]
       },
       "other": {
@@ -1975,27 +1977,27 @@
         "bytes": 409701,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 12.663,
-        "min_ms": 12.548,
-        "max_ms": 14.219,
-        "mb_s": 32.354,
-        "peak_rss_mib": 17.96,
+        "median_ms": 12.639,
+        "min_ms": 12.486,
+        "max_ms": 12.937,
+        "mb_s": 32.416,
+        "peak_rss_mib": 33.14,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 4672,
         "trial_ms": [
-          12.657,
-          12.73,
-          12.663
+          12.656,
+          12.639,
+          12.541
         ],
         "trial_rss_mib": [
-          17.93,
-          17.96,
-          18.11
+          33.12,
+          33.14,
+          33.2
         ]
       },
-      "speedup": 4.711,
-      "rss_ratio": 1.598,
+      "speedup": 4.525,
+      "rss_ratio": 2.501,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2015,23 +2017,23 @@
         "bytes": 409615,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 2.319,
-        "min_ms": 2.286,
-        "max_ms": 2.927,
-        "mb_s": 176.634,
-        "peak_rss_mib": 11.08,
+        "median_ms": 2.251,
+        "min_ms": 2.225,
+        "max_ms": 2.423,
+        "mb_s": 181.97,
+        "peak_rss_mib": 13.05,
         "arena_mib": 4.15,
         "diags": 0,
         "sink": 11016,
         "trial_ms": [
-          2.319,
-          2.319,
-          2.304
+          2.385,
+          2.243,
+          2.251
         ],
         "trial_rss_mib": [
-          11.43,
-          11.08,
-          11.0
+          13.74,
+          13.05,
+          12.99
         ]
       },
       "other": {
@@ -2042,27 +2044,27 @@
         "bytes": 409615,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 14.543,
-        "min_ms": 14.201,
-        "max_ms": 16.063,
-        "mb_s": 28.166,
-        "peak_rss_mib": 24.09,
+        "median_ms": 14.521,
+        "min_ms": 14.299,
+        "max_ms": 14.881,
+        "mb_s": 28.208,
+        "peak_rss_mib": 38.67,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 11016,
         "trial_ms": [
-          14.61,
-          14.31,
-          14.543
+          14.447,
+          14.521,
+          14.576
         ],
         "trial_rss_mib": [
-          24.01,
-          24.09,
-          24.14
+          38.67,
+          38.71,
+          38.62
         ]
       },
-      "speedup": 6.271,
-      "rss_ratio": 2.174,
+      "speedup": 6.451,
+      "rss_ratio": 2.963,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2082,23 +2084,23 @@
         "bytes": 409904,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 2.186,
-        "min_ms": 2.171,
-        "max_ms": 2.599,
-        "mb_s": 187.513,
-        "peak_rss_mib": 10.86,
+        "median_ms": 2.098,
+        "min_ms": 2.086,
+        "max_ms": 2.134,
+        "mb_s": 195.378,
+        "peak_rss_mib": 13.48,
         "arena_mib": 3.86,
         "diags": 0,
         "sink": 2184,
         "trial_ms": [
-          2.183,
-          2.186,
-          2.19
+          2.099,
+          2.098,
+          2.098
         ],
         "trial_rss_mib": [
-          10.98,
-          10.86,
-          10.69
+          13.48,
+          13.23,
+          14.07
         ]
       },
       "other": {
@@ -2109,27 +2111,27 @@
         "bytes": 409904,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 7.305,
-        "min_ms": 7.244,
-        "max_ms": 7.466,
-        "mb_s": 56.113,
-        "peak_rss_mib": 11.36,
+        "median_ms": 7.424,
+        "min_ms": 7.338,
+        "max_ms": 7.642,
+        "mb_s": 55.213,
+        "peak_rss_mib": 26.34,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 2184,
         "trial_ms": [
-          7.327,
-          7.278,
-          7.305
+          7.424,
+          7.526,
+          7.371
         ],
         "trial_rss_mib": [
-          11.55,
-          11.3,
-          11.36
+          26.34,
+          25.95,
+          26.43
         ]
       },
-      "speedup": 3.342,
-      "rss_ratio": 1.046,
+      "speedup": 3.539,
+      "rss_ratio": 1.954,
       "fairness_note": "Lex cases compare raw CSS tokenizers (cssparser); parse cases compare full modern CSS AST parsing (lightningcss).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2149,23 +2151,23 @@
         "bytes": 512169,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 0.973,
-        "min_ms": 0.931,
-        "max_ms": 1.219,
-        "mb_s": 526.381,
-        "peak_rss_mib": 10.63,
-        "arena_mib": 3.85,
+        "median_ms": 0.893,
+        "min_ms": 0.886,
+        "max_ms": 1.315,
+        "mb_s": 573.538,
+        "peak_rss_mib": 12.57,
+        "arena_mib": 3.91,
         "diags": 0,
         "sink": 35259,
         "trial_ms": [
-          0.984,
-          0.973,
-          0.947
+          0.916,
+          0.891,
+          0.893
         ],
         "trial_rss_mib": [
-          10.43,
-          10.63,
-          11.0
+          12.7,
+          12.32,
+          12.57
         ]
       },
       "other": {
@@ -2176,27 +2178,27 @@
         "bytes": 512169,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 8.18,
-        "min_ms": 8.074,
-        "max_ms": 8.674,
-        "mb_s": 62.612,
-        "peak_rss_mib": 12.54,
+        "median_ms": 7.931,
+        "min_ms": 7.881,
+        "max_ms": 8.766,
+        "mb_s": 64.578,
+        "peak_rss_mib": 27.24,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 35255,
         "trial_ms": [
-          8.131,
-          8.22,
-          8.18
+          7.899,
+          7.937,
+          7.931
         ],
         "trial_rss_mib": [
-          12.54,
-          12.54,
-          12.54
+          27.23,
+          27.32,
+          27.24
         ]
       },
-      "speedup": 8.407,
-      "rss_ratio": 1.18,
+      "speedup": 8.881,
+      "rss_ratio": 2.167,
       "fairness_note": "Both implement WHATWG HTML5 tokenization and tree construction.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2216,23 +2218,23 @@
         "bytes": 512039,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.839,
-        "min_ms": 1.82,
-        "max_ms": 2.108,
-        "mb_s": 278.433,
-        "peak_rss_mib": 8.25,
-        "arena_mib": 1.38,
+        "median_ms": 1.859,
+        "min_ms": 1.83,
+        "max_ms": 1.875,
+        "mb_s": 275.438,
+        "peak_rss_mib": 10.51,
+        "arena_mib": 1.44,
         "diags": 0,
         "sink": 6227,
         "trial_ms": [
-          1.907,
-          1.839,
-          1.827
+          1.833,
+          1.867,
+          1.859
         ],
         "trial_rss_mib": [
-          8.54,
-          8.13,
-          8.25
+          10.27,
+          10.51,
+          11.15
         ]
       },
       "other": {
@@ -2243,27 +2245,27 @@
         "bytes": 512039,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 17.419,
-        "min_ms": 17.3,
-        "max_ms": 18.448,
-        "mb_s": 29.395,
-        "peak_rss_mib": 7.23,
+        "median_ms": 17.012,
+        "min_ms": 16.778,
+        "max_ms": 17.361,
+        "mb_s": 30.099,
+        "peak_rss_mib": 22.02,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 6223,
         "trial_ms": [
-          17.395,
-          17.419,
-          17.504
+          16.819,
+          17.012,
+          17.131
         ],
         "trial_rss_mib": [
-          7.43,
-          7.23,
-          7.19
+          22.02,
+          21.65,
+          22.41
         ]
       },
-      "speedup": 9.472,
-      "rss_ratio": 0.876,
+      "speedup": 9.151,
+      "rss_ratio": 2.095,
       "fairness_note": "Both implement WHATWG HTML5 tokenization and tree construction.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2283,23 +2285,23 @@
         "bytes": 512137,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.451,
-        "min_ms": 1.43,
-        "max_ms": 1.518,
-        "mb_s": 352.955,
-        "peak_rss_mib": 12.79,
-        "arena_mib": 5.83,
+        "median_ms": 1.36,
+        "min_ms": 1.319,
+        "max_ms": 1.627,
+        "mb_s": 376.571,
+        "peak_rss_mib": 14.58,
+        "arena_mib": 5.89,
         "diags": 0,
         "sink": 49076,
         "trial_ms": [
-          1.451,
-          1.444,
-          1.461
+          1.36,
+          1.346,
+          1.386
         ],
         "trial_rss_mib": [
-          12.68,
-          12.79,
-          12.96
+          14.58,
+          14.71,
+          14.37
         ]
       },
       "other": {
@@ -2310,27 +2312,27 @@
         "bytes": 512137,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 10.892,
-        "min_ms": 10.728,
-        "max_ms": 12.341,
-        "mb_s": 47.02,
-        "peak_rss_mib": 14.95,
+        "median_ms": 10.408,
+        "min_ms": 10.33,
+        "max_ms": 10.602,
+        "mb_s": 49.206,
+        "peak_rss_mib": 29.76,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 49072,
         "trial_ms": [
-          11.298,
-          10.892,
-          10.822
+          10.478,
+          10.408,
+          10.388
         ],
         "trial_rss_mib": [
-          14.96,
-          14.95,
-          14.84
+          29.29,
+          29.76,
+          29.79
         ]
       },
-      "speedup": 7.507,
-      "rss_ratio": 1.169,
+      "speedup": 7.653,
+      "rss_ratio": 2.041,
       "fairness_note": "Both implement WHATWG HTML5 tokenization and tree construction.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2350,23 +2352,23 @@
         "bytes": 488471,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 0.394,
-        "min_ms": 0.382,
-        "max_ms": 0.437,
-        "mb_s": 1239.774,
-        "peak_rss_mib": 7.93,
-        "arena_mib": 1.13,
+        "median_ms": 0.4,
+        "min_ms": 0.386,
+        "max_ms": 0.508,
+        "mb_s": 1221.178,
+        "peak_rss_mib": 10.15,
+        "arena_mib": 1.15,
         "diags": 0,
         "sink": 21184,
         "trial_ms": [
+          0.4,
           0.394,
-          0.396,
-          0.39
+          0.4
         ],
         "trial_rss_mib": [
-          7.48,
-          7.93,
-          7.96
+          10.6,
+          10.15,
+          10.12
         ]
       },
       "other": {
@@ -2377,27 +2379,27 @@
         "bytes": 488471,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.889,
-        "min_ms": 1.856,
-        "max_ms": 2.654,
-        "mb_s": 258.587,
-        "peak_rss_mib": 7.06,
+        "median_ms": 2.316,
+        "min_ms": 2.298,
+        "max_ms": 2.708,
+        "mb_s": 210.911,
+        "peak_rss_mib": 22.52,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 21184,
         "trial_ms": [
-          1.889,
-          1.875,
-          1.962
+          2.316,
+          2.307,
+          2.317
         ],
         "trial_rss_mib": [
-          7.05,
-          7.06,
-          7.09
+          22.52,
+          22.5,
+          22.77
         ]
       },
-      "speedup": 4.794,
-      "rss_ratio": 0.89,
+      "speedup": 5.79,
+      "rss_ratio": 2.219,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2417,23 +2419,23 @@
         "bytes": 488471,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 0.394,
-        "min_ms": 0.382,
-        "max_ms": 0.437,
-        "mb_s": 1239.774,
-        "peak_rss_mib": 7.93,
-        "arena_mib": 1.13,
+        "median_ms": 0.4,
+        "min_ms": 0.386,
+        "max_ms": 0.508,
+        "mb_s": 1221.178,
+        "peak_rss_mib": 10.15,
+        "arena_mib": 1.15,
         "diags": 0,
         "sink": 21184,
         "trial_ms": [
+          0.4,
           0.394,
-          0.396,
-          0.39
+          0.4
         ],
         "trial_rss_mib": [
-          7.48,
-          7.93,
-          7.96
+          10.6,
+          10.15,
+          10.12
         ]
       },
       "other": {
@@ -2444,27 +2446,27 @@
         "bytes": 488471,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 0.614,
-        "min_ms": 0.604,
-        "max_ms": 0.684,
-        "mb_s": 795.555,
-        "peak_rss_mib": 8.14,
+        "median_ms": 0.609,
+        "min_ms": 0.599,
+        "max_ms": 0.629,
+        "mb_s": 802.087,
+        "peak_rss_mib": 22.12,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 21184,
         "trial_ms": [
-          0.614,
-          0.619,
-          0.612
+          0.605,
+          0.613,
+          0.609
         ],
         "trial_rss_mib": [
-          8.14,
-          8.28,
-          8.14
+          22.12,
+          22.09,
+          22.25
         ]
       },
-      "speedup": 1.558,
-      "rss_ratio": 1.026,
+      "speedup": 1.522,
+      "rss_ratio": 2.179,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2484,23 +2486,23 @@
         "bytes": 295776,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 0.471,
-        "min_ms": 0.459,
-        "max_ms": 0.679,
-        "mb_s": 627.975,
-        "peak_rss_mib": 8.03,
-        "arena_mib": 1.25,
+        "median_ms": 0.47,
+        "min_ms": 0.462,
+        "max_ms": 0.591,
+        "mb_s": 629.311,
+        "peak_rss_mib": 9.84,
+        "arena_mib": 1.28,
         "diags": 0,
         "sink": 31307,
         "trial_ms": [
-          0.471,
-          0.464,
-          0.483
+          0.49,
+          0.466,
+          0.47
         ],
         "trial_rss_mib": [
-          7.3,
-          8.03,
-          8.06
+          10.04,
+          9.62,
+          9.84
         ]
       },
       "other": {
@@ -2511,27 +2513,27 @@
         "bytes": 295776,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.932,
-        "min_ms": 1.9,
-        "max_ms": 2.763,
-        "mb_s": 153.093,
-        "peak_rss_mib": 8.22,
+        "median_ms": 2.457,
+        "min_ms": 2.443,
+        "max_ms": 2.613,
+        "mb_s": 120.381,
+        "peak_rss_mib": 23.63,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 31307,
         "trial_ms": [
-          1.932,
-          1.93,
-          2.017
+          2.45,
+          2.457,
+          2.469
         ],
         "trial_rss_mib": [
-          8.16,
-          8.22,
-          8.23
+          23.63,
+          23.74,
+          23.56
         ]
       },
-      "speedup": 4.102,
-      "rss_ratio": 1.024,
+      "speedup": 5.228,
+      "rss_ratio": 2.401,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2551,23 +2553,23 @@
         "bytes": 295776,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 0.471,
-        "min_ms": 0.459,
-        "max_ms": 0.679,
-        "mb_s": 627.975,
-        "peak_rss_mib": 8.03,
-        "arena_mib": 1.25,
+        "median_ms": 0.47,
+        "min_ms": 0.462,
+        "max_ms": 0.591,
+        "mb_s": 629.311,
+        "peak_rss_mib": 9.84,
+        "arena_mib": 1.28,
         "diags": 0,
         "sink": 31307,
         "trial_ms": [
-          0.471,
-          0.464,
-          0.483
+          0.49,
+          0.466,
+          0.47
         ],
         "trial_rss_mib": [
-          7.3,
-          8.03,
-          8.06
+          10.04,
+          9.62,
+          9.84
         ]
       },
       "other": {
@@ -2578,27 +2580,27 @@
         "bytes": 295776,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 0.953,
-        "min_ms": 0.918,
-        "max_ms": 1.173,
-        "mb_s": 310.363,
-        "peak_rss_mib": 8.3,
+        "median_ms": 0.856,
+        "min_ms": 0.848,
+        "max_ms": 0.893,
+        "mb_s": 345.533,
+        "peak_rss_mib": 22.64,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 31307,
         "trial_ms": [
-          0.966,
-          0.927,
-          0.953
+          0.856,
+          0.862,
+          0.855
         ],
         "trial_rss_mib": [
-          8.3,
-          8.29,
-          8.36
+          22.64,
+          22.29,
+          22.82
         ]
       },
-      "speedup": 2.023,
-      "rss_ratio": 1.034,
+      "speedup": 1.821,
+      "rss_ratio": 2.301,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2618,23 +2620,23 @@
         "bytes": 478479,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 0.523,
-        "min_ms": 0.506,
-        "max_ms": 0.824,
-        "mb_s": 914.874,
-        "peak_rss_mib": 8.85,
-        "arena_mib": 2.0,
+        "median_ms": 0.512,
+        "min_ms": 0.502,
+        "max_ms": 0.597,
+        "mb_s": 934.529,
+        "peak_rss_mib": 10.87,
+        "arena_mib": 2.08,
         "diags": 0,
         "sink": 31504,
         "trial_ms": [
-          0.523,
-          0.52,
-          0.528
+          0.512,
+          0.522,
+          0.509
         ],
         "trial_rss_mib": [
-          8.85,
-          8.95,
-          8.43
+          10.62,
+          11.16,
+          10.87
         ]
       },
       "other": {
@@ -2645,27 +2647,27 @@
         "bytes": 478479,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 4.126,
-        "min_ms": 4.063,
-        "max_ms": 4.621,
-        "mb_s": 115.967,
-        "peak_rss_mib": 11.41,
+        "median_ms": 2.514,
+        "min_ms": 2.279,
+        "max_ms": 3.994,
+        "mb_s": 190.326,
+        "peak_rss_mib": 25.47,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 31504,
         "trial_ms": [
-          4.073,
-          4.248,
-          4.126
+          2.488,
+          2.523,
+          2.514
         ],
         "trial_rss_mib": [
-          11.38,
-          11.41,
-          11.66
+          25.47,
+          25.68,
+          25.25
         ]
       },
-      "speedup": 7.889,
-      "rss_ratio": 1.289,
+      "speedup": 4.91,
+      "rss_ratio": 2.343,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2685,23 +2687,23 @@
         "bytes": 478479,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 0.523,
-        "min_ms": 0.506,
-        "max_ms": 0.824,
-        "mb_s": 914.874,
-        "peak_rss_mib": 8.85,
-        "arena_mib": 2.0,
+        "median_ms": 0.512,
+        "min_ms": 0.502,
+        "max_ms": 0.597,
+        "mb_s": 934.529,
+        "peak_rss_mib": 10.87,
+        "arena_mib": 2.08,
         "diags": 0,
         "sink": 31504,
         "trial_ms": [
-          0.523,
-          0.52,
-          0.528
+          0.512,
+          0.522,
+          0.509
         ],
         "trial_rss_mib": [
-          8.85,
-          8.95,
-          8.43
+          10.62,
+          11.16,
+          10.87
         ]
       },
       "other": {
@@ -2712,27 +2714,27 @@
         "bytes": 478479,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.096,
-        "min_ms": 0.975,
-        "max_ms": 1.366,
-        "mb_s": 436.568,
-        "peak_rss_mib": 9.89,
+        "median_ms": 1.03,
+        "min_ms": 1.011,
+        "max_ms": 1.3,
+        "mb_s": 464.543,
+        "peak_rss_mib": 24.04,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 31504,
         "trial_ms": [
-          1.101,
-          1.095,
-          1.096
+          1.035,
+          1.016,
+          1.03
         ],
         "trial_rss_mib": [
-          9.95,
-          9.89,
-          9.82
+          23.93,
+          24.38,
+          24.04
         ]
       },
-      "speedup": 2.096,
-      "rss_ratio": 1.118,
+      "speedup": 2.012,
+      "rss_ratio": 2.212,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2752,23 +2754,23 @@
         "bytes": 409386,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 0.226,
-        "min_ms": 0.225,
-        "max_ms": 0.29,
-        "mb_s": 1811.442,
-        "peak_rss_mib": 7.02,
-        "arena_mib": 0.78,
+        "median_ms": 0.237,
+        "min_ms": 0.227,
+        "max_ms": 0.342,
+        "mb_s": 1727.367,
+        "peak_rss_mib": 9.22,
+        "arena_mib": 0.81,
         "diags": 0,
         "sink": 10518,
         "trial_ms": [
-          0.226,
-          0.228,
-          0.226
+          0.23,
+          0.239,
+          0.237
         ],
         "trial_rss_mib": [
-          7.15,
-          6.88,
-          7.02
+          9.22,
+          9.79,
+          9.08
         ]
       },
       "other": {
@@ -2779,27 +2781,27 @@
         "bytes": 409386,
         "rounds": 25,
         "trials": 3,
-        "median_ms": 1.291,
-        "min_ms": 1.157,
-        "max_ms": 2.064,
-        "mb_s": 317.108,
-        "peak_rss_mib": 7.22,
+        "median_ms": 1.141,
+        "min_ms": 1.122,
+        "max_ms": 1.534,
+        "mb_s": 358.796,
+        "peak_rss_mib": 21.34,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 22324,
         "trial_ms": [
-          1.326,
-          1.291,
-          1.216
+          1.136,
+          1.202,
+          1.141
         ],
         "trial_rss_mib": [
-          7.22,
-          7.21,
-          7.27
+          21.34,
+          20.91,
+          21.62
         ]
       },
-      "speedup": 5.712,
-      "rss_ratio": 1.028,
+      "speedup": 4.814,
+      "rss_ratio": 2.315,
       "fairness_note": "Mimir builds a full span-preserving AST; serde_json/simd_json build Values without spans (favors serde_json/simd_json).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2819,23 +2821,23 @@
         "bytes": 409709,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.797,
-        "min_ms": 1.743,
-        "max_ms": 1.988,
-        "mb_s": 227.996,
-        "peak_rss_mib": 8.87,
+        "median_ms": 1.805,
+        "min_ms": 1.776,
+        "max_ms": 2.228,
+        "mb_s": 226.986,
+        "peak_rss_mib": 11.87,
         "arena_mib": 1.58,
         "diags": 0,
         "sink": 33322,
         "trial_ms": [
-          1.86,
-          1.767,
-          1.797
+          1.8,
+          1.805,
+          1.874
         ],
         "trial_rss_mib": [
-          9.29,
-          8.84,
-          8.87
+          12.07,
+          11.74,
+          11.87
         ]
       },
       "other": {
@@ -2846,27 +2848,27 @@
         "bytes": 409709,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 6.918,
-        "min_ms": 6.711,
-        "max_ms": 7.387,
-        "mb_s": 59.224,
-        "peak_rss_mib": 10.35,
+        "median_ms": 6.537,
+        "min_ms": 6.477,
+        "max_ms": 6.625,
+        "mb_s": 62.675,
+        "peak_rss_mib": 25.07,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 1,
         "trial_ms": [
-          6.918,
-          6.951,
-          6.744
+          6.501,
+          6.537,
+          6.563
         ],
         "trial_rss_mib": [
-          10.35,
-          10.47,
-          10.28
+          25.21,
+          25.07,
+          24.96
         ]
       },
-      "speedup": 3.85,
-      "rss_ratio": 1.167,
+      "speedup": 3.622,
+      "rss_ratio": 2.112,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2886,23 +2888,23 @@
         "bytes": 409709,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.797,
-        "min_ms": 1.743,
-        "max_ms": 1.988,
-        "mb_s": 227.996,
-        "peak_rss_mib": 8.87,
+        "median_ms": 1.805,
+        "min_ms": 1.776,
+        "max_ms": 2.228,
+        "mb_s": 226.986,
+        "peak_rss_mib": 11.87,
         "arena_mib": 1.58,
         "diags": 0,
         "sink": 33322,
         "trial_ms": [
-          1.86,
-          1.767,
-          1.797
+          1.8,
+          1.805,
+          1.874
         ],
         "trial_rss_mib": [
-          9.29,
-          8.84,
-          8.87
+          12.07,
+          11.74,
+          11.87
         ]
       },
       "other": {
@@ -2913,27 +2915,27 @@
         "bytes": 409709,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.639,
-        "min_ms": 5.566,
-        "max_ms": 8.111,
-        "mb_s": 72.656,
-        "peak_rss_mib": 16.76,
+        "median_ms": 5.436,
+        "min_ms": 5.379,
+        "max_ms": 6.063,
+        "mb_s": 75.37,
+        "peak_rss_mib": 24.68,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 1,
         "trial_ms": [
-          6.119,
-          5.639,
-          5.629
+          5.437,
+          5.436,
+          5.426
         ],
         "trial_rss_mib": [
-          16.89,
-          16.75,
-          16.76
+          24.59,
+          24.84,
+          24.68
         ]
       },
-      "speedup": 3.138,
-      "rss_ratio": 1.89,
+      "speedup": 3.012,
+      "rss_ratio": 2.079,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -2953,23 +2955,23 @@
         "bytes": 410370,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 2.036,
-        "min_ms": 2.008,
-        "max_ms": 2.113,
-        "mb_s": 201.557,
-        "peak_rss_mib": 8.93,
+        "median_ms": 2.057,
+        "min_ms": 2.046,
+        "max_ms": 2.477,
+        "mb_s": 199.499,
+        "peak_rss_mib": 11.94,
         "arena_mib": 1.81,
         "diags": 0,
         "sink": 40670,
         "trial_ms": [
-          2.025,
-          2.036,
-          2.036
+          2.057,
+          2.092,
+          2.053
         ],
         "trial_rss_mib": [
-          8.93,
-          8.91,
-          9.01
+          12.38,
+          11.9,
+          11.94
         ]
       },
       "other": {
@@ -2980,27 +2982,27 @@
         "bytes": 410370,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 7.953,
-        "min_ms": 7.864,
-        "max_ms": 8.19,
-        "mb_s": 51.599,
-        "peak_rss_mib": 12.12,
+        "median_ms": 10.585,
+        "min_ms": 10.446,
+        "max_ms": 10.771,
+        "mb_s": 38.769,
+        "peak_rss_mib": 26.24,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 490,
         "trial_ms": [
-          7.888,
-          8.004,
-          7.953
+          10.629,
+          10.585,
+          10.486
         ],
         "trial_rss_mib": [
-          12.12,
-          12.12,
-          12.14
+          26.11,
+          26.38,
+          26.24
         ]
       },
-      "speedup": 3.906,
-      "rss_ratio": 1.357,
+      "speedup": 5.146,
+      "rss_ratio": 2.198,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3020,23 +3022,23 @@
         "bytes": 410370,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 2.036,
-        "min_ms": 2.008,
-        "max_ms": 2.113,
-        "mb_s": 201.557,
-        "peak_rss_mib": 8.93,
+        "median_ms": 2.057,
+        "min_ms": 2.046,
+        "max_ms": 2.477,
+        "mb_s": 199.499,
+        "peak_rss_mib": 11.94,
         "arena_mib": 1.81,
         "diags": 0,
         "sink": 40670,
         "trial_ms": [
-          2.025,
-          2.036,
-          2.036
+          2.057,
+          2.092,
+          2.053
         ],
         "trial_rss_mib": [
-          8.93,
-          8.91,
-          9.01
+          12.38,
+          11.9,
+          11.94
         ]
       },
       "other": {
@@ -3047,94 +3049,94 @@
         "bytes": 410370,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 6.842,
-        "min_ms": 6.729,
-        "max_ms": 7.868,
-        "mb_s": 59.978,
-        "peak_rss_mib": 4.34,
+        "median_ms": 6.327,
+        "min_ms": 6.251,
+        "max_ms": 6.556,
+        "mb_s": 64.86,
+        "peak_rss_mib": 18.32,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 490,
         "trial_ms": [
-          6.792,
-          6.842,
-          6.9
-        ],
-        "trial_rss_mib": [
-          4.34,
-          4.36,
-          4.27
-        ]
-      },
-      "speedup": 3.361,
-      "rss_ratio": 0.486,
-      "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
-      "expected_diags": 0,
-      "verify_sink": false,
-      "fairness_warnings": []
-    },
-    {
-      "suite": "yaml",
-      "case": "parse_openapi_400k",
-      "competitor": "saphyr",
-      "mode": "inproc",
-      "bytes": 409901,
-      "mimir": {
-        "tool": "mimir",
-        "competitor": "mimir",
-        "status": "ok",
-        "reason": "",
-        "bytes": 409901,
-        "rounds": 15,
-        "trials": 3,
-        "median_ms": 1.591,
-        "min_ms": 1.578,
-        "max_ms": 1.677,
-        "mb_s": 257.637,
-        "peak_rss_mib": 8.82,
-        "arena_mib": 1.62,
-        "diags": 0,
-        "sink": 30928,
-        "trial_ms": [
-          1.591,
-          1.587,
-          1.662
-        ],
-        "trial_rss_mib": [
-          8.65,
-          8.91,
-          8.82
-        ]
-      },
-      "other": {
-        "tool": "saphyr",
-        "competitor": "saphyr",
-        "status": "ok",
-        "reason": "",
-        "bytes": 409901,
-        "rounds": 15,
-        "trials": 3,
-        "median_ms": 6.374,
-        "min_ms": 6.313,
-        "max_ms": 6.667,
-        "mb_s": 64.308,
-        "peak_rss_mib": 10.46,
-        "arena_mib": 0.0,
-        "diags": 0,
-        "sink": 1,
-        "trial_ms": [
-          6.38,
-          6.374,
+          6.291,
+          6.342,
           6.327
         ],
         "trial_rss_mib": [
-          10.58,
-          10.31,
-          10.46
+          18.12,
+          18.36,
+          18.32
         ]
       },
-      "speedup": 4.006,
-      "rss_ratio": 1.186,
+      "speedup": 3.076,
+      "rss_ratio": 1.534,
+      "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "yaml",
+      "case": "parse_openapi_400k",
+      "competitor": "saphyr",
+      "mode": "inproc",
+      "bytes": 409901,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 409901,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 1.601,
+        "min_ms": 1.567,
+        "max_ms": 1.971,
+        "mb_s": 256.028,
+        "peak_rss_mib": 11.7,
+        "arena_mib": 1.62,
+        "diags": 0,
+        "sink": 30928,
+        "trial_ms": [
+          1.715,
+          1.601,
+          1.578
+        ],
+        "trial_rss_mib": [
+          11.68,
+          11.7,
+          11.8
+        ]
+      },
+      "other": {
+        "tool": "saphyr",
+        "competitor": "saphyr",
+        "status": "ok",
+        "reason": "",
+        "bytes": 409901,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 6.156,
+        "min_ms": 6.084,
+        "max_ms": 6.324,
+        "mb_s": 66.586,
+        "peak_rss_mib": 25.0,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          6.22,
+          6.116,
+          6.156
+        ],
+        "trial_rss_mib": [
+          25.17,
+          24.94,
+          25.0
+        ]
+      },
+      "speedup": 3.845,
+      "rss_ratio": 2.137,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3154,23 +3156,23 @@
         "bytes": 409901,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.591,
-        "min_ms": 1.578,
-        "max_ms": 1.677,
-        "mb_s": 257.637,
-        "peak_rss_mib": 8.82,
+        "median_ms": 1.601,
+        "min_ms": 1.567,
+        "max_ms": 1.971,
+        "mb_s": 256.028,
+        "peak_rss_mib": 11.7,
         "arena_mib": 1.62,
         "diags": 0,
         "sink": 30928,
         "trial_ms": [
-          1.591,
-          1.587,
-          1.662
+          1.715,
+          1.601,
+          1.578
         ],
         "trial_rss_mib": [
-          8.65,
-          8.91,
-          8.82
+          11.68,
+          11.7,
+          11.8
         ]
       },
       "other": {
@@ -3181,27 +3183,27 @@
         "bytes": 409901,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 5.24,
-        "min_ms": 5.116,
-        "max_ms": 5.694,
-        "mb_s": 78.225,
-        "peak_rss_mib": 10.69,
+        "median_ms": 4.951,
+        "min_ms": 4.919,
+        "max_ms": 5.053,
+        "mb_s": 82.792,
+        "peak_rss_mib": 24.41,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 1,
         "trial_ms": [
-          5.24,
-          5.259,
-          5.174
+          4.96,
+          4.945,
+          4.951
         ],
         "trial_rss_mib": [
-          10.62,
-          10.76,
-          10.69
+          24.37,
+          24.44,
+          24.41
         ]
       },
-      "speedup": 3.294,
-      "rss_ratio": 1.212,
+      "speedup": 3.092,
+      "rss_ratio": 2.086,
       "fairness_note": "Mimir and saphyr produce full YAML 1.2 trees with spans; libyaml is a C event-stream parser (favors libyaml).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3221,23 +3223,23 @@
         "bytes": 409706,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 0.611,
-        "min_ms": 0.603,
-        "max_ms": 0.647,
-        "mb_s": 670.55,
-        "peak_rss_mib": 11.38,
+        "median_ms": 0.58,
+        "min_ms": 0.573,
+        "max_ms": 0.795,
+        "mb_s": 706.39,
+        "peak_rss_mib": 13.63,
         "arena_mib": 4.12,
         "diags": 0,
         "sink": 6494,
         "trial_ms": [
-          0.611,
-          0.607,
-          0.611
+          0.597,
+          0.58,
+          0.58
         ],
         "trial_rss_mib": [
-          11.38,
-          11.39,
-          11.1
+          13.63,
+          13.62,
+          13.74
         ]
       },
       "other": {
@@ -3248,27 +3250,27 @@
         "bytes": 409706,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 1.153,
-        "min_ms": 1.139,
-        "max_ms": 2.163,
-        "mb_s": 355.339,
-        "peak_rss_mib": 7.48,
+        "median_ms": 1.136,
+        "min_ms": 1.125,
+        "max_ms": 2.62,
+        "mb_s": 360.657,
+        "peak_rss_mib": 21.72,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 6494,
         "trial_ms": [
-          1.15,
-          1.165,
-          1.153
+          1.136,
+          1.136,
+          1.13
         ],
         "trial_rss_mib": [
-          7.48,
-          7.48,
-          7.67
+          21.72,
+          21.77,
+          21.57
         ]
       },
-      "speedup": 1.887,
-      "rss_ratio": 0.657,
+      "speedup": 1.959,
+      "rss_ratio": 1.594,
       "fairness_note": "Both build read-only XML DOM trees with zero-copy slices and namespace/entity validation.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3288,23 +3290,23 @@
         "bytes": 409602,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 0.441,
-        "min_ms": 0.436,
-        "max_ms": 0.579,
-        "mb_s": 928.803,
-        "peak_rss_mib": 10.29,
+        "median_ms": 0.372,
+        "min_ms": 0.368,
+        "max_ms": 0.471,
+        "mb_s": 1101.081,
+        "peak_rss_mib": 12.52,
         "arena_mib": 3.17,
         "diags": 0,
         "sink": 10243,
         "trial_ms": [
-          0.441,
-          0.441,
-          0.451
+          0.38,
+          0.37,
+          0.372
         ],
         "trial_rss_mib": [
-          10.29,
-          9.98,
-          10.34
+          12.52,
+          12.52,
+          12.39
         ]
       },
       "other": {
@@ -3315,27 +3317,27 @@
         "bytes": 409602,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 1.671,
-        "min_ms": 1.656,
-        "max_ms": 1.888,
-        "mb_s": 245.124,
-        "peak_rss_mib": 7.81,
+        "median_ms": 1.67,
+        "min_ms": 1.659,
+        "max_ms": 1.883,
+        "mb_s": 245.271,
+        "peak_rss_mib": 21.67,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 10243,
         "trial_ms": [
-          1.673,
           1.667,
-          1.671
+          1.67,
+          1.67
         ],
         "trial_rss_mib": [
-          7.81,
-          7.97,
-          7.66
+          22.06,
+          21.67,
+          21.58
         ]
       },
-      "speedup": 3.789,
-      "rss_ratio": 0.759,
+      "speedup": 4.489,
+      "rss_ratio": 1.731,
       "fairness_note": "Both build read-only XML DOM trees with zero-copy slices and namespace/entity validation.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3355,23 +3357,23 @@
         "bytes": 409651,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 0.392,
-        "min_ms": 0.382,
-        "max_ms": 0.591,
-        "mb_s": 1045.028,
-        "peak_rss_mib": 9.43,
+        "median_ms": 0.335,
+        "min_ms": 0.329,
+        "max_ms": 0.428,
+        "mb_s": 1222.839,
+        "peak_rss_mib": 12.11,
         "arena_mib": 2.35,
         "diags": 0,
         "sink": 6880,
         "trial_ms": [
-          0.392,
-          0.39,
-          0.401
+          0.334,
+          0.335,
+          0.337
         ],
         "trial_rss_mib": [
-          9.25,
-          9.43,
-          9.62
+          12.18,
+          11.59,
+          12.11
         ]
       },
       "other": {
@@ -3382,27 +3384,27 @@
         "bytes": 409651,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 1.722,
-        "min_ms": 1.699,
-        "max_ms": 1.759,
-        "mb_s": 237.893,
-        "peak_rss_mib": 7.19,
+        "median_ms": 1.63,
+        "min_ms": 1.597,
+        "max_ms": 2.162,
+        "mb_s": 251.32,
+        "peak_rss_mib": 20.77,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 6880,
         "trial_ms": [
-          1.723,
-          1.717,
-          1.722
+          1.625,
+          1.63,
+          1.735
         ],
         "trial_rss_mib": [
-          7.02,
-          7.19,
-          7.29
+          20.76,
+          21.16,
+          20.77
         ]
       },
-      "speedup": 4.393,
-      "rss_ratio": 0.762,
+      "speedup": 4.866,
+      "rss_ratio": 1.715,
       "fairness_note": "Both build read-only XML DOM trees with zero-copy slices and namespace/entity validation.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3422,23 +3424,23 @@
         "bytes": 409779,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 0.251,
-        "min_ms": 0.245,
-        "max_ms": 0.341,
-        "mb_s": 1632.586,
-        "peak_rss_mib": 8.93,
-        "arena_mib": 1.74,
+        "median_ms": 0.218,
+        "min_ms": 0.216,
+        "max_ms": 0.332,
+        "mb_s": 1879.72,
+        "peak_rss_mib": 10.95,
+        "arena_mib": 1.73,
         "diags": 0,
         "sink": 3934,
         "trial_ms": [
-          0.283,
-          0.251,
-          0.247
+          0.218,
+          0.217,
+          0.222
         ],
         "trial_rss_mib": [
-          8.79,
-          9.07,
-          8.93
+          10.76,
+          10.95,
+          10.98
         ]
       },
       "other": {
@@ -3449,27 +3451,27 @@
         "bytes": 409779,
         "rounds": 20,
         "trials": 3,
-        "median_ms": 0.992,
-        "min_ms": 0.986,
-        "max_ms": 1.024,
-        "mb_s": 413.084,
-        "peak_rss_mib": 5.48,
+        "median_ms": 1.052,
+        "min_ms": 1.04,
+        "max_ms": 1.086,
+        "mb_s": 389.524,
+        "peak_rss_mib": 19.42,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 3934,
         "trial_ms": [
-          0.989,
-          0.992,
-          0.992
+          1.06,
+          1.043,
+          1.052
         ],
         "trial_rss_mib": [
-          5.48,
-          5.48,
-          5.47
+          19.42,
+          19.36,
+          19.61
         ]
       },
-      "speedup": 3.952,
-      "rss_ratio": 0.614,
+      "speedup": 4.826,
+      "rss_ratio": 1.774,
       "fairness_note": "Both build read-only XML DOM trees with zero-copy slices and namespace/entity validation.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3489,23 +3491,23 @@
         "bytes": 512294,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.355,
-        "min_ms": 1.332,
-        "max_ms": 1.421,
-        "mb_s": 378.077,
-        "peak_rss_mib": 14.5,
-        "arena_mib": 7.23,
+        "median_ms": 1.398,
+        "min_ms": 1.323,
+        "max_ms": 1.43,
+        "mb_s": 366.448,
+        "peak_rss_mib": 17.5,
+        "arena_mib": 7.02,
         "diags": 0,
         "sink": 3922,
         "trial_ms": [
-          1.355,
-          1.339,
-          1.39
+          1.398,
+          1.414,
+          1.329
         ],
         "trial_rss_mib": [
-          14.65,
-          14.05,
-          14.5
+          17.45,
+          17.5,
+          17.53
         ]
       },
       "other": {
@@ -3516,27 +3518,27 @@
         "bytes": 512294,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.995,
-        "min_ms": 1.977,
-        "max_ms": 2.332,
-        "mb_s": 256.789,
-        "peak_rss_mib": 8.49,
+        "median_ms": 1.972,
+        "min_ms": 1.966,
+        "max_ms": 2.173,
+        "mb_s": 259.784,
+        "peak_rss_mib": 23.34,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 77624,
         "trial_ms": [
-          1.982,
-          2.018,
-          1.995
+          2.05,
+          1.971,
+          1.972
         ],
         "trial_rss_mib": [
-          8.38,
-          8.5,
-          8.49
+          23.27,
+          23.54,
+          23.34
         ]
       },
-      "speedup": 1.472,
-      "rss_ratio": 0.586,
+      "speedup": 1.411,
+      "rss_ratio": 1.334,
       "fairness_note": "Both enable GFM extensions; Mimir builds a full AST while pulldown-cmark streams events (favors pulldown_cmark on parse).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3556,23 +3558,23 @@
         "bytes": 512249,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.001,
-        "min_ms": 0.994,
-        "max_ms": 1.222,
-        "mb_s": 511.737,
-        "peak_rss_mib": 12.32,
-        "arena_mib": 5.23,
+        "median_ms": 0.874,
+        "min_ms": 0.865,
+        "max_ms": 0.898,
+        "mb_s": 586.097,
+        "peak_rss_mib": 15.21,
+        "arena_mib": 4.81,
         "diags": 0,
         "sink": 2645,
         "trial_ms": [
-          0.999,
-          1.001,
-          1.015
+          0.874,
+          0.873,
+          0.874
         ],
         "trial_rss_mib": [
-          12.32,
-          12.46,
-          12.25
+          15.12,
+          15.28,
+          15.21
         ]
       },
       "other": {
@@ -3583,27 +3585,27 @@
         "bytes": 512249,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.475,
-        "min_ms": 1.463,
-        "max_ms": 1.643,
-        "mb_s": 347.287,
-        "peak_rss_mib": 7.57,
+        "median_ms": 1.441,
+        "min_ms": 1.422,
+        "max_ms": 1.776,
+        "mb_s": 355.482,
+        "peak_rss_mib": 21.86,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 33053,
         "trial_ms": [
-          1.473,
-          1.475,
-          1.483
+          1.441,
+          1.43,
+          1.446
         ],
         "trial_rss_mib": [
-          7.57,
-          7.52,
-          7.59
+          21.6,
+          21.86,
+          21.88
         ]
       },
-      "speedup": 1.474,
-      "rss_ratio": 0.614,
+      "speedup": 1.649,
+      "rss_ratio": 1.437,
       "fairness_note": "Both enable GFM extensions; Mimir builds a full AST while pulldown-cmark streams events (favors pulldown_cmark on parse).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3623,23 +3625,23 @@
         "bytes": 512294,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 2.008,
-        "min_ms": 1.977,
-        "max_ms": 2.168,
-        "mb_s": 255.126,
-        "peak_rss_mib": 15.82,
-        "arena_mib": 8.31,
+        "median_ms": 1.679,
+        "min_ms": 1.645,
+        "max_ms": 2.018,
+        "mb_s": 305.119,
+        "peak_rss_mib": 19.09,
+        "arena_mib": 9.58,
         "diags": 0,
         "sink": 1007823,
         "trial_ms": [
-          2.01,
-          2.008,
-          1.986
+          1.729,
+          1.679,
+          1.662
         ],
         "trial_rss_mib": [
-          15.78,
-          15.89,
-          15.82
+          19.09,
+          19.07,
+          19.24
         ]
       },
       "other": {
@@ -3650,27 +3652,27 @@
         "bytes": 512294,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 2.004,
-        "min_ms": 1.982,
-        "max_ms": 2.023,
-        "mb_s": 255.636,
-        "peak_rss_mib": 9.5,
+        "median_ms": 2.012,
+        "min_ms": 1.998,
+        "max_ms": 2.042,
+        "mb_s": 254.619,
+        "peak_rss_mib": 24.88,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 990575,
         "trial_ms": [
-          2.016,
-          2.004,
-          1.996
+          2.009,
+          2.012,
+          2.013
         ],
         "trial_rss_mib": [
-          9.46,
-          9.61,
-          9.5
+          25.07,
+          24.48,
+          24.88
         ]
       },
-      "speedup": 0.998,
-      "rss_ratio": 0.601,
+      "speedup": 1.198,
+      "rss_ratio": 1.303,
       "fairness_note": "Both enable GFM extensions; Mimir builds a full AST while pulldown-cmark streams events (favors pulldown_cmark on parse).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3690,23 +3692,23 @@
         "bytes": 512249,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.36,
-        "min_ms": 1.349,
-        "max_ms": 1.439,
-        "mb_s": 376.654,
-        "peak_rss_mib": 13.71,
-        "arena_mib": 6.3,
+        "median_ms": 1.103,
+        "min_ms": 1.087,
+        "max_ms": 1.442,
+        "mb_s": 464.414,
+        "peak_rss_mib": 15.91,
+        "arena_mib": 5.66,
         "diags": 0,
         "sink": 634993,
         "trial_ms": [
-          1.36,
-          1.423,
-          1.355
+          1.103,
+          1.122,
+          1.094
         ],
         "trial_rss_mib": [
-          13.51,
-          13.88,
-          13.71
+          15.91,
+          15.74,
+          16.18
         ]
       },
       "other": {
@@ -3717,27 +3719,27 @@
         "bytes": 512249,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.588,
-        "min_ms": 1.573,
-        "max_ms": 1.607,
-        "mb_s": 322.575,
-        "peak_rss_mib": 8.33,
+        "median_ms": 1.542,
+        "min_ms": 1.533,
+        "max_ms": 1.816,
+        "mb_s": 332.198,
+        "peak_rss_mib": 22.6,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 634993,
         "trial_ms": [
-          1.578,
-          1.588,
-          1.59
+          1.541,
+          1.542,
+          1.553
         ],
         "trial_rss_mib": [
-          8.34,
-          8.33,
-          8.25
+          22.6,
+          22.54,
+          22.77
         ]
       },
-      "speedup": 1.168,
-      "rss_ratio": 0.608,
+      "speedup": 1.398,
+      "rss_ratio": 1.42,
       "fairness_note": "Both enable GFM extensions; Mimir builds a full AST while pulldown-cmark streams events (favors pulldown_cmark on parse).",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3757,23 +3759,23 @@
         "bytes": 409625,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.171,
-        "min_ms": 1.15,
-        "max_ms": 1.405,
-        "mb_s": 349.808,
-        "peak_rss_mib": 9.28,
-        "arena_mib": 2.22,
+        "median_ms": 1.033,
+        "min_ms": 1.028,
+        "max_ms": 1.469,
+        "mb_s": 396.539,
+        "peak_rss_mib": 11.53,
+        "arena_mib": 2.25,
         "diags": 0,
         "sink": 16394,
         "trial_ms": [
-          1.156,
-          1.171,
-          1.187
+          1.045,
+          1.033,
+          1.033
         ],
         "trial_rss_mib": [
-          9.28,
-          9.03,
-          9.42
+          11.18,
+          11.74,
+          11.53
         ]
       },
       "other": {
@@ -3784,27 +3786,27 @@
         "bytes": 409625,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 4.793,
-        "min_ms": 4.681,
-        "max_ms": 5.329,
-        "mb_s": 85.463,
-        "peak_rss_mib": 19.14,
+        "median_ms": 4.826,
+        "min_ms": 4.794,
+        "max_ms": 4.864,
+        "mb_s": 84.879,
+        "peak_rss_mib": 30.93,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 1,
         "trial_ms": [
-          4.808,
-          4.793,
-          4.736
+          4.826,
+          4.825,
+          4.834
         ],
         "trial_rss_mib": [
-          19.02,
-          19.17,
-          19.14
+          31.25,
+          30.93,
+          30.92
         ]
       },
-      "speedup": 4.093,
-      "rss_ratio": 2.062,
+      "speedup": 4.672,
+      "rss_ratio": 2.683,
       "fairness_note": "Mimir builds a span-preserving TOML 1.0 AST; Rust toml crate deserializes into toml::Table.",
       "expected_diags": 0,
       "verify_sink": false,
@@ -3824,23 +3826,23 @@
         "bytes": 409700,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 1.192,
-        "min_ms": 1.167,
-        "max_ms": 1.396,
-        "mb_s": 343.708,
-        "peak_rss_mib": 9.0,
-        "arena_mib": 2.12,
+        "median_ms": 1.054,
+        "min_ms": 1.042,
+        "max_ms": 1.083,
+        "mb_s": 388.71,
+        "peak_rss_mib": 11.55,
+        "arena_mib": 2.14,
         "diags": 0,
         "sink": 18645,
         "trial_ms": [
-          1.175,
-          1.192,
-          1.249
+          1.054,
+          1.047,
+          1.071
         ],
         "trial_rss_mib": [
-          8.64,
-          9.0,
-          9.18
+          11.79,
+          11.34,
+          11.55
         ]
       },
       "other": {
@@ -3851,29 +3853,1838 @@
         "bytes": 409700,
         "rounds": 15,
         "trials": 3,
-        "median_ms": 4.809,
-        "min_ms": 4.76,
-        "max_ms": 5.458,
-        "mb_s": 85.194,
-        "peak_rss_mib": 15.05,
+        "median_ms": 4.773,
+        "min_ms": 4.681,
+        "max_ms": 5.24,
+        "mb_s": 85.837,
+        "peak_rss_mib": 29.04,
         "arena_mib": 0.0,
         "diags": 0,
         "sink": 6,
         "trial_ms": [
-          4.809,
-          4.795,
-          4.853
+          4.781,
+          4.773,
+          4.701
         ],
         "trial_rss_mib": [
-          15.05,
-          15.0,
-          15.16
+          28.86,
+          29.18,
+          29.04
         ]
       },
-      "speedup": 4.034,
-      "rss_ratio": 1.672,
+      "speedup": 4.528,
+      "rss_ratio": 2.514,
       "fairness_note": "Mimir builds a span-preserving TOML 1.0 AST; Rust toml crate deserializes into toml::Table.",
       "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_js_500k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 512677,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512677,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 5.53,
+        "min_ms": 5.478,
+        "max_ms": 6.288,
+        "mb_s": 92.708,
+        "peak_rss_mib": 29.16,
+        "arena_mib": 0.49,
+        "diags": 0,
+        "sink": 517255,
+        "trial_ms": [
+          5.703,
+          5.53,
+          5.492
+        ],
+        "trial_rss_mib": [
+          29.14,
+          29.22,
+          29.16
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512677,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 42.663,
+        "min_ms": 42.249,
+        "max_ms": 43.745,
+        "mb_s": 12.017,
+        "peak_rss_mib": 38.22,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 518955,
+        "trial_ms": [
+          43.019,
+          42.599,
+          42.663
+        ],
+        "trial_rss_mib": [
+          38.1,
+          38.23,
+          38.22
+        ]
+      },
+      "speedup": 7.715,
+      "rss_ratio": 1.311,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_js_500k",
+      "competitor": "oxfmt",
+      "mode": "inproc",
+      "bytes": 512677,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512677,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 5.53,
+        "min_ms": 5.478,
+        "max_ms": 6.288,
+        "mb_s": 92.708,
+        "peak_rss_mib": 29.16,
+        "arena_mib": 0.49,
+        "diags": 0,
+        "sink": 517255,
+        "trial_ms": [
+          5.703,
+          5.53,
+          5.492
+        ],
+        "trial_rss_mib": [
+          29.14,
+          29.22,
+          29.16
+        ]
+      },
+      "other": {
+        "tool": "oxfmt",
+        "competitor": "oxfmt",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512677,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 8.932,
+        "min_ms": 8.874,
+        "max_ms": 9.078,
+        "mb_s": 57.398,
+        "peak_rss_mib": 36.44,
+        "arena_mib": 15.82,
+        "diags": 0,
+        "sink": 518955,
+        "trial_ms": [
+          8.932,
+          8.93,
+          8.952
+        ],
+        "trial_rss_mib": [
+          36.44,
+          36.84,
+          36.37
+        ]
+      },
+      "speedup": 1.615,
+      "rss_ratio": 1.25,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_ts_500k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 513056,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 513056,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.243,
+        "min_ms": 3.23,
+        "max_ms": 3.651,
+        "mb_s": 158.204,
+        "peak_rss_mib": 28.98,
+        "arena_mib": 0.49,
+        "diags": 0,
+        "sink": 511720,
+        "trial_ms": [
+          3.235,
+          3.275,
+          3.243
+        ],
+        "trial_rss_mib": [
+          28.98,
+          28.95,
+          29.15
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 513056,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 39.335,
+        "min_ms": 38.954,
+        "max_ms": 39.614,
+        "mb_s": 13.043,
+        "peak_rss_mib": 36.8,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 513055,
+        "trial_ms": [
+          39.507,
+          39.114,
+          39.335
+        ],
+        "trial_rss_mib": [
+          36.8,
+          36.8,
+          37.06
+        ]
+      },
+      "speedup": 12.129,
+      "rss_ratio": 1.27,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_ts_500k",
+      "competitor": "oxfmt",
+      "mode": "inproc",
+      "bytes": 513056,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 513056,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.243,
+        "min_ms": 3.23,
+        "max_ms": 3.651,
+        "mb_s": 158.204,
+        "peak_rss_mib": 28.98,
+        "arena_mib": 0.49,
+        "diags": 0,
+        "sink": 511720,
+        "trial_ms": [
+          3.235,
+          3.275,
+          3.243
+        ],
+        "trial_rss_mib": [
+          28.98,
+          28.95,
+          29.15
+        ]
+      },
+      "other": {
+        "tool": "oxfmt",
+        "competitor": "oxfmt",
+        "status": "ok",
+        "reason": "",
+        "bytes": 513056,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 7.822,
+        "min_ms": 7.769,
+        "max_ms": 8.49,
+        "mb_s": 65.591,
+        "peak_rss_mib": 37.89,
+        "arena_mib": 17.22,
+        "diags": 0,
+        "sink": 513055,
+        "trial_ms": [
+          7.836,
+          7.817,
+          7.822
+        ],
+        "trial_rss_mib": [
+          37.73,
+          38.17,
+          37.89
+        ]
+      },
+      "speedup": 2.412,
+      "rss_ratio": 1.307,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_tsx_500k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 512768,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512768,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.54,
+        "min_ms": 3.503,
+        "max_ms": 3.658,
+        "mb_s": 144.85,
+        "peak_rss_mib": 37.41,
+        "arena_mib": 0.49,
+        "diags": 0,
+        "sink": 513779,
+        "trial_ms": [
+          3.54,
+          3.615,
+          3.538
+        ],
+        "trial_rss_mib": [
+          37.49,
+          37.41,
+          37.27
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512768,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 52.015,
+        "min_ms": 51.609,
+        "max_ms": 53.22,
+        "mb_s": 9.858,
+        "peak_rss_mib": 39.8,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 519268,
+        "trial_ms": [
+          52.055,
+          51.722,
+          52.015
+        ],
+        "trial_rss_mib": [
+          39.84,
+          39.36,
+          39.8
+        ]
+      },
+      "speedup": 14.694,
+      "rss_ratio": 1.064,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_tsx_500k",
+      "competitor": "oxfmt",
+      "mode": "inproc",
+      "bytes": 512768,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512768,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.54,
+        "min_ms": 3.503,
+        "max_ms": 3.658,
+        "mb_s": 144.85,
+        "peak_rss_mib": 37.41,
+        "arena_mib": 0.49,
+        "diags": 0,
+        "sink": 513779,
+        "trial_ms": [
+          3.54,
+          3.615,
+          3.538
+        ],
+        "trial_rss_mib": [
+          37.49,
+          37.41,
+          37.27
+        ]
+      },
+      "other": {
+        "tool": "oxfmt",
+        "competitor": "oxfmt",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512768,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 9.825,
+        "min_ms": 9.543,
+        "max_ms": 9.946,
+        "mb_s": 52.19,
+        "peak_rss_mib": 36.29,
+        "arena_mib": 13.88,
+        "diags": 0,
+        "sink": 519268,
+        "trial_ms": [
+          9.593,
+          9.831,
+          9.825
+        ],
+        "trial_rss_mib": [
+          36.4,
+          36.29,
+          36.14
+        ]
+      },
+      "speedup": 2.775,
+      "rss_ratio": 0.97,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_jsx_500k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 512811,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512811,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.483,
+        "min_ms": 3.42,
+        "max_ms": 3.787,
+        "mb_s": 147.233,
+        "peak_rss_mib": 36.98,
+        "arena_mib": 0.48,
+        "diags": 0,
+        "sink": 498285,
+        "trial_ms": [
+          3.515,
+          3.483,
+          3.467
+        ],
+        "trial_rss_mib": [
+          36.98,
+          37.07,
+          36.92
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512811,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 51.793,
+        "min_ms": 51.252,
+        "max_ms": 52.347,
+        "mb_s": 9.901,
+        "peak_rss_mib": 44.21,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 512810,
+        "trial_ms": [
+          52.067,
+          51.793,
+          51.617
+        ],
+        "trial_rss_mib": [
+          44.03,
+          44.3,
+          44.21
+        ]
+      },
+      "speedup": 14.87,
+      "rss_ratio": 1.196,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_jsx_500k",
+      "competitor": "oxfmt",
+      "mode": "inproc",
+      "bytes": 512811,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512811,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.483,
+        "min_ms": 3.42,
+        "max_ms": 3.787,
+        "mb_s": 147.233,
+        "peak_rss_mib": 36.98,
+        "arena_mib": 0.48,
+        "diags": 0,
+        "sink": 498285,
+        "trial_ms": [
+          3.515,
+          3.483,
+          3.467
+        ],
+        "trial_rss_mib": [
+          36.98,
+          37.07,
+          36.92
+        ]
+      },
+      "other": {
+        "tool": "oxfmt",
+        "competitor": "oxfmt",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512811,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 10.518,
+        "min_ms": 10.489,
+        "max_ms": 10.749,
+        "mb_s": 48.756,
+        "peak_rss_mib": 34.24,
+        "arena_mib": 14.76,
+        "diags": 0,
+        "sink": 512810,
+        "trial_ms": [
+          10.518,
+          10.508,
+          10.658
+        ],
+        "trial_rss_mib": [
+          34.38,
+          34.24,
+          34.02
+        ]
+      },
+      "speedup": 3.02,
+      "rss_ratio": 0.926,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_css_400k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 409990,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 409990,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.302,
+        "min_ms": 3.286,
+        "max_ms": 3.34,
+        "mb_s": 124.164,
+        "peak_rss_mib": 26.14,
+        "arena_mib": 0.39,
+        "diags": 0,
+        "sink": 410009,
+        "trial_ms": [
+          3.316,
+          3.302,
+          3.299
+        ],
+        "trial_rss_mib": [
+          26.28,
+          26.14,
+          26.0
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 409990,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 31.061,
+        "min_ms": 30.91,
+        "max_ms": 34.042,
+        "mb_s": 13.2,
+        "peak_rss_mib": 37.05,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 410009,
+        "trial_ms": [
+          31.061,
+          30.999,
+          31.193
+        ],
+        "trial_rss_mib": [
+          36.65,
+          37.27,
+          37.05
+        ]
+      },
+      "speedup": 9.407,
+      "rss_ratio": 1.417,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_css_400k",
+      "competitor": "lightningcss",
+      "mode": "inproc",
+      "bytes": 409990,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 409990,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.302,
+        "min_ms": 3.286,
+        "max_ms": 3.34,
+        "mb_s": 124.164,
+        "peak_rss_mib": 26.14,
+        "arena_mib": 0.39,
+        "diags": 0,
+        "sink": 410009,
+        "trial_ms": [
+          3.316,
+          3.302,
+          3.299
+        ],
+        "trial_rss_mib": [
+          26.28,
+          26.14,
+          26.0
+        ]
+      },
+      "other": {
+        "tool": "lightningcss",
+        "competitor": "lightningcss",
+        "status": "ok",
+        "reason": "",
+        "bytes": 409990,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 8.25,
+        "min_ms": 8.178,
+        "max_ms": 8.898,
+        "mb_s": 49.696,
+        "peak_rss_mib": 30.78,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 398407,
+        "trial_ms": [
+          8.223,
+          8.25,
+          8.385
+        ],
+        "trial_rss_mib": [
+          30.78,
+          31.2,
+          30.54
+        ]
+      },
+      "speedup": 2.498,
+      "rss_ratio": 1.178,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_json_400k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 488471,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 488471,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 0.675,
+        "min_ms": 0.666,
+        "max_ms": 0.7,
+        "mb_s": 723.661,
+        "peak_rss_mib": 10.95,
+        "arena_mib": 0.39,
+        "diags": 0,
+        "sink": 412223,
+        "trial_ms": [
+          0.68,
+          0.675,
+          0.672
+        ],
+        "trial_rss_mib": [
+          10.81,
+          10.95,
+          11.12
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 488471,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 12.575,
+        "min_ms": 11.934,
+        "max_ms": 13.683,
+        "mb_s": 38.845,
+        "peak_rss_mib": 26.85,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 443287,
+        "trial_ms": [
+          13.039,
+          12.575,
+          12.017
+        ],
+        "trial_rss_mib": [
+          27.0,
+          26.69,
+          26.85
+        ]
+      },
+      "speedup": 18.63,
+      "rss_ratio": 2.452,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_json_400k",
+      "competitor": "serde_json",
+      "mode": "inproc",
+      "bytes": 488471,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 488471,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 0.675,
+        "min_ms": 0.666,
+        "max_ms": 0.7,
+        "mb_s": 723.661,
+        "peak_rss_mib": 10.95,
+        "arena_mib": 0.39,
+        "diags": 0,
+        "sink": 412223,
+        "trial_ms": [
+          0.68,
+          0.675,
+          0.672
+        ],
+        "trial_rss_mib": [
+          10.81,
+          10.95,
+          11.12
+        ]
+      },
+      "other": {
+        "tool": "serde_json",
+        "competitor": "serde_json",
+        "status": "ok",
+        "reason": "",
+        "bytes": 488471,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 2.969,
+        "min_ms": 2.946,
+        "max_ms": 3.167,
+        "mb_s": 164.524,
+        "peak_rss_mib": 24.07,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 488470,
+        "trial_ms": [
+          2.971,
+          2.969,
+          2.952
+        ],
+        "trial_rss_mib": [
+          24.07,
+          24.07,
+          23.79
+        ]
+      },
+      "speedup": 4.399,
+      "rss_ratio": 2.198,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_html_500k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 512169,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512169,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 4.419,
+        "min_ms": 4.323,
+        "max_ms": 4.894,
+        "mb_s": 115.902,
+        "peak_rss_mib": 41.12,
+        "arena_mib": 0.55,
+        "diags": 0,
+        "sink": 576341,
+        "trial_ms": [
+          4.39,
+          4.419,
+          4.496
+        ],
+        "trial_rss_mib": [
+          40.76,
+          41.12,
+          41.14
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512169,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 37.338,
+        "min_ms": 36.953,
+        "max_ms": 41.684,
+        "mb_s": 13.717,
+        "peak_rss_mib": 36.41,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 576231,
+        "trial_ms": [
+          37.338,
+          37.625,
+          37.107
+        ],
+        "trial_rss_mib": [
+          36.59,
+          36.41,
+          36.13
+        ]
+      },
+      "speedup": 8.449,
+      "rss_ratio": 0.885,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_html_500k",
+      "competitor": "markup_fmt",
+      "mode": "inproc",
+      "bytes": 512169,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512169,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 4.419,
+        "min_ms": 4.323,
+        "max_ms": 4.894,
+        "mb_s": 115.902,
+        "peak_rss_mib": 41.12,
+        "arena_mib": 0.55,
+        "diags": 0,
+        "sink": 576341,
+        "trial_ms": [
+          4.39,
+          4.419,
+          4.496
+        ],
+        "trial_rss_mib": [
+          40.76,
+          41.12,
+          41.14
+        ]
+      },
+      "other": {
+        "tool": "markup_fmt",
+        "competitor": "markup_fmt",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512169,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 12.811,
+        "min_ms": 12.468,
+        "max_ms": 13.408,
+        "mb_s": 39.979,
+        "peak_rss_mib": 49.3,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 577302,
+        "trial_ms": [
+          12.811,
+          12.642,
+          12.86
+        ],
+        "trial_rss_mib": [
+          49.54,
+          49.17,
+          49.3
+        ]
+      },
+      "speedup": 2.899,
+      "rss_ratio": 1.199,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_md_500k",
+      "competitor": "dprint-md",
+      "mode": "inproc",
+      "bytes": 512294,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512294,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.116,
+        "min_ms": 3.094,
+        "max_ms": 3.231,
+        "mb_s": 164.408,
+        "peak_rss_mib": 21.04,
+        "arena_mib": 0.56,
+        "diags": 0,
+        "sink": 582853,
+        "trial_ms": [
+          3.197,
+          3.116,
+          3.113
+        ],
+        "trial_rss_mib": [
+          21.04,
+          20.96,
+          21.34
+        ]
+      },
+      "other": {
+        "tool": "dprint-md",
+        "competitor": "dprint-md",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512294,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 7.766,
+        "min_ms": 7.698,
+        "max_ms": 8.854,
+        "mb_s": 65.966,
+        "peak_rss_mib": 40.22,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 582853,
+        "trial_ms": [
+          7.767,
+          7.766,
+          7.734
+        ],
+        "trial_rss_mib": [
+          40.22,
+          40.29,
+          40.22
+        ]
+      },
+      "speedup": 2.492,
+      "rss_ratio": 1.912,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "fmt",
+      "case": "fmt_toml_400k",
+      "competitor": "toml",
+      "mode": "inproc",
+      "bytes": 409625,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 409625,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 1.857,
+        "min_ms": 1.825,
+        "max_ms": 1.995,
+        "mb_s": 220.584,
+        "peak_rss_mib": 15.93,
+        "arena_mib": 0.39,
+        "diags": 0,
+        "sink": 409614,
+        "trial_ms": [
+          1.857,
+          1.857,
+          1.986
+        ],
+        "trial_rss_mib": [
+          15.93,
+          15.9,
+          16.12
+        ]
+      },
+      "other": {
+        "tool": "toml",
+        "competitor": "toml",
+        "status": "ok",
+        "reason": "",
+        "bytes": 409625,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 5.388,
+        "min_ms": 5.347,
+        "max_ms": 5.546,
+        "mb_s": 76.025,
+        "peak_rss_mib": 31.94,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 544775,
+        "trial_ms": [
+          5.445,
+          5.381,
+          5.388
+        ],
+        "trial_rss_mib": [
+          31.97,
+          31.94,
+          31.85
+        ]
+      },
+      "speedup": 2.901,
+      "rss_ratio": 2.005,
+      "fairness_note": "Same line_width=100, indent=2 spaces, double quotes, semicolons=always, trailing_commas=all, html_whitespace=css. JS/TS/JSX/TSX, CSS, JSON, HTML compare full Wadler-Lindig formatters (Mimir vs Biome, oxfmt, markup_fmt); Markdown compares Mimir vs dprint-md. Mimir also formats embedded <style>/<script> in HTML and fenced ```ts blocks in Markdown while Biome HTML, markup_fmt, and dprint-md pass embedded blocks through raw (favors competitors); lightningcss/serde_json/toml pretty-print without Wadler-Lindig wrapping (favors competitors).",
+      "expected_diags": 0,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_js_500k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 512677,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512677,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 2.731,
+        "min_ms": 2.692,
+        "max_ms": 3.066,
+        "mb_s": 187.725,
+        "peak_rss_mib": 17.79,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          2.75,
+          2.711,
+          2.731
+        ],
+        "trial_rss_mib": [
+          17.92,
+          17.79,
+          17.67
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512677,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 102.657,
+        "min_ms": 101.388,
+        "max_ms": 104.808,
+        "mb_s": 4.994,
+        "peak_rss_mib": 44.04,
+        "arena_mib": 0.0,
+        "diags": 273,
+        "sink": 274,
+        "trial_ms": [
+          102.595,
+          102.946,
+          102.657
+        ],
+        "trial_rss_mib": [
+          44.04,
+          44.53,
+          44.02
+        ]
+      },
+      "speedup": 37.59,
+      "rss_ratio": 2.476,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_js_500k",
+      "competitor": "oxlint",
+      "mode": "inproc",
+      "bytes": 512677,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512677,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 2.731,
+        "min_ms": 2.692,
+        "max_ms": 3.066,
+        "mb_s": 187.725,
+        "peak_rss_mib": 17.79,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          2.75,
+          2.711,
+          2.731
+        ],
+        "trial_rss_mib": [
+          17.92,
+          17.79,
+          17.67
+        ]
+      },
+      "other": {
+        "tool": "oxlint",
+        "competitor": "oxlint",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512677,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 5.246,
+        "min_ms": 4.849,
+        "max_ms": 7.25,
+        "mb_s": 97.727,
+        "peak_rss_mib": 40.37,
+        "arena_mib": 5.02,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          5.192,
+          5.246,
+          5.252
+        ],
+        "trial_rss_mib": [
+          40.29,
+          40.49,
+          40.37
+        ]
+      },
+      "speedup": 1.921,
+      "rss_ratio": 2.269,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_ts_500k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 513056,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 513056,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 2.169,
+        "min_ms": 2.157,
+        "max_ms": 2.204,
+        "mb_s": 236.54,
+        "peak_rss_mib": 17.84,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          2.18,
+          2.169,
+          2.169
+        ],
+        "trial_rss_mib": [
+          17.89,
+          17.76,
+          17.84
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 513056,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 131.267,
+        "min_ms": 130.064,
+        "max_ms": 133.104,
+        "mb_s": 3.908,
+        "peak_rss_mib": 41.88,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          131.026,
+          131.511,
+          131.267
+        ],
+        "trial_rss_mib": [
+          41.85,
+          41.95,
+          41.88
+        ]
+      },
+      "speedup": 60.52,
+      "rss_ratio": 2.348,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_ts_500k",
+      "competitor": "oxlint",
+      "mode": "inproc",
+      "bytes": 513056,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 513056,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 2.169,
+        "min_ms": 2.157,
+        "max_ms": 2.204,
+        "mb_s": 236.54,
+        "peak_rss_mib": 17.84,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          2.18,
+          2.169,
+          2.169
+        ],
+        "trial_rss_mib": [
+          17.89,
+          17.76,
+          17.84
+        ]
+      },
+      "other": {
+        "tool": "oxlint",
+        "competitor": "oxlint",
+        "status": "ok",
+        "reason": "",
+        "bytes": 513056,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 4.392,
+        "min_ms": 4.362,
+        "max_ms": 4.598,
+        "mb_s": 116.816,
+        "peak_rss_mib": 39.08,
+        "arena_mib": 6.39,
+        "diags": 334,
+        "sink": 335,
+        "trial_ms": [
+          4.397,
+          4.392,
+          4.389
+        ],
+        "trial_rss_mib": [
+          39.2,
+          39.08,
+          39.01
+        ]
+      },
+      "speedup": 2.025,
+      "rss_ratio": 2.191,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_tsx_500k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 512768,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512768,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 2.259,
+        "min_ms": 2.236,
+        "max_ms": 2.31,
+        "mb_s": 226.989,
+        "peak_rss_mib": 17.71,
+        "arena_mib": 0.18,
+        "diags": 499,
+        "sink": 500,
+        "trial_ms": [
+          2.259,
+          2.245,
+          2.272
+        ],
+        "trial_rss_mib": [
+          17.71,
+          17.71,
+          17.81
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512768,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 143.683,
+        "min_ms": 141.703,
+        "max_ms": 153.423,
+        "mb_s": 3.569,
+        "peak_rss_mib": 42.59,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          143.683,
+          144.423,
+          143.401
+        ],
+        "trial_rss_mib": [
+          42.59,
+          42.6,
+          42.57
+        ]
+      },
+      "speedup": 63.605,
+      "rss_ratio": 2.405,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_tsx_500k",
+      "competitor": "oxlint",
+      "mode": "inproc",
+      "bytes": 512768,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512768,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 2.259,
+        "min_ms": 2.236,
+        "max_ms": 2.31,
+        "mb_s": 226.989,
+        "peak_rss_mib": 17.71,
+        "arena_mib": 0.18,
+        "diags": 499,
+        "sink": 500,
+        "trial_ms": [
+          2.259,
+          2.245,
+          2.272
+        ],
+        "trial_rss_mib": [
+          17.71,
+          17.71,
+          17.81
+        ]
+      },
+      "other": {
+        "tool": "oxlint",
+        "competitor": "oxlint",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512768,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.877,
+        "min_ms": 3.838,
+        "max_ms": 4.088,
+        "mb_s": 132.259,
+        "peak_rss_mib": 38.98,
+        "arena_mib": 6.09,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          3.886,
+          3.862,
+          3.877
+        ],
+        "trial_rss_mib": [
+          39.03,
+          38.98,
+          38.66
+        ]
+      },
+      "speedup": 1.716,
+      "rss_ratio": 2.201,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_jsx_500k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 512811,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512811,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 2.091,
+        "min_ms": 2.075,
+        "max_ms": 2.158,
+        "mb_s": 245.247,
+        "peak_rss_mib": 17.05,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          2.08,
+          2.133,
+          2.091
+        ],
+        "trial_rss_mib": [
+          17.22,
+          17.04,
+          17.05
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512811,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 117.364,
+        "min_ms": 116.883,
+        "max_ms": 121.18,
+        "mb_s": 4.369,
+        "peak_rss_mib": 41.0,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          120.016,
+          117.364,
+          117.336
+        ],
+        "trial_rss_mib": [
+          41.0,
+          40.78,
+          41.02
+        ]
+      },
+      "speedup": 56.128,
+      "rss_ratio": 2.405,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_jsx_500k",
+      "competitor": "oxlint",
+      "mode": "inproc",
+      "bytes": 512811,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512811,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 2.091,
+        "min_ms": 2.075,
+        "max_ms": 2.158,
+        "mb_s": 245.247,
+        "peak_rss_mib": 17.05,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          2.08,
+          2.133,
+          2.091
+        ],
+        "trial_rss_mib": [
+          17.22,
+          17.04,
+          17.05
+        ]
+      },
+      "other": {
+        "tool": "oxlint",
+        "competitor": "oxlint",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512811,
+        "rounds": 10,
+        "trials": 3,
+        "median_ms": 3.626,
+        "min_ms": 3.596,
+        "max_ms": 3.898,
+        "mb_s": 141.426,
+        "peak_rss_mib": 38.37,
+        "arena_mib": 5.97,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          3.613,
+          3.855,
+          3.626
+        ],
+        "trial_rss_mib": [
+          38.37,
+          37.93,
+          38.43
+        ]
+      },
+      "speedup": 1.734,
+      "rss_ratio": 2.25,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_css_400k",
+      "competitor": "biome",
+      "mode": "inproc",
+      "bytes": 409990,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 409990,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 2.109,
+        "min_ms": 2.102,
+        "max_ms": 2.14,
+        "mb_s": 194.4,
+        "peak_rss_mib": 12.32,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          2.114,
+          2.106,
+          2.109
+        ],
+        "trial_rss_mib": [
+          12.32,
+          12.89,
+          12.07
+        ]
+      },
+      "other": {
+        "tool": "biome",
+        "competitor": "biome",
+        "status": "ok",
+        "reason": "",
+        "bytes": 409990,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 40.502,
+        "min_ms": 40.2,
+        "max_ms": 41.544,
+        "mb_s": 10.123,
+        "peak_rss_mib": 35.63,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          40.502,
+          40.565,
+          40.486
+        ],
+        "trial_rss_mib": [
+          35.55,
+          35.86,
+          35.63
+        ]
+      },
+      "speedup": 19.204,
+      "rss_ratio": 2.892,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_typos_ts_500k",
+      "competitor": "typos",
+      "mode": "inproc",
+      "bytes": 513056,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 513056,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 1.732,
+        "min_ms": 1.722,
+        "max_ms": 1.773,
+        "mb_s": 296.222,
+        "peak_rss_mib": 9.14,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          1.755,
+          1.726,
+          1.732
+        ],
+        "trial_rss_mib": [
+          8.96,
+          9.21,
+          9.14
+        ]
+      },
+      "other": {
+        "tool": "typos",
+        "competitor": "typos",
+        "status": "ok",
+        "reason": "",
+        "bytes": 513056,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 8.841,
+        "min_ms": 8.756,
+        "max_ms": 8.926,
+        "mb_s": 58.031,
+        "peak_rss_mib": 18.59,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          8.817,
+          8.841,
+          8.845
+        ],
+        "trial_rss_mib": [
+          18.59,
+          18.45,
+          18.75
+        ]
+      },
+      "speedup": 5.105,
+      "rss_ratio": 2.034,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
+      "verify_sink": false,
+      "fairness_warnings": []
+    },
+    {
+      "suite": "lint",
+      "case": "lint_typos_md_500k",
+      "competitor": "typos",
+      "mode": "inproc",
+      "bytes": 512294,
+      "mimir": {
+        "tool": "mimir",
+        "competitor": "mimir",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512294,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 0.995,
+        "min_ms": 0.984,
+        "max_ms": 1.015,
+        "mb_s": 514.868,
+        "peak_rss_mib": 9.12,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          0.995,
+          0.991,
+          0.997
+        ],
+        "trial_rss_mib": [
+          8.77,
+          9.18,
+          9.12
+        ]
+      },
+      "other": {
+        "tool": "typos",
+        "competitor": "typos",
+        "status": "ok",
+        "reason": "",
+        "bytes": 512294,
+        "rounds": 15,
+        "trials": 3,
+        "median_ms": 6.908,
+        "min_ms": 6.884,
+        "max_ms": 7.004,
+        "mb_s": 74.16,
+        "peak_rss_mib": 19.0,
+        "arena_mib": 0.0,
+        "diags": 0,
+        "sink": 1,
+        "trial_ms": [
+          6.908,
+          6.906,
+          6.914
+        ],
+        "trial_rss_mib": [
+          18.89,
+          19.17,
+          19.0
+        ]
+      },
+      "speedup": 6.943,
+      "rss_ratio": 2.083,
+      "fairness_note": "JS/TS/JSX/TSX: Mimir runs all 38 built-in rules (lint_js.lint_source) + inline suppression check (lint_core.apply_suppressions) with reusable scratch_arena; Biome runs recommended lint rules (biome_js_analyze); oxlint runs default correctness rules (oxc_linter ConfigStoreBuilder::default()). CSS: Mimir runs lint_web.lint_css_source + inline suppressions vs Biome recommended CSS lint rules (biome_css_analyze). Typos: Mimir runs dialect-aware lint_typos.lint_typos vs Rust typos + typos-dict.",
+      "expected_diags": null,
       "verify_sink": false,
       "fairness_warnings": []
     }
