@@ -838,69 +838,96 @@ _parse_ts_class_element :: #force_no_inline proc "contextless" (
 	bool,
 ) {
 	tok := p.cur_tok
-	// Hot path: plain unescaped `.Ident` without decorators/modifiers
-	// (cannot be `@`, any modifier, `static {}`, `[index]`, `*`, `get`, `set`, `#priv`, or `"constructor"`).
-	if intrinsics.likely(tok.kind == .Ident && !lexer.token_is_escaped(tok)) {
-		elem_start := tok.start
-		key_span := lexer.token_span(tok)
-		key_name := lexer.token_raw_unchecked(&p.lex, tok)
-		bump_any(p)
-		key := alloc_ident_name(p, key_span, {}, key_name)
-
-		flags: ast.Class_Member_Flags
-		is_optional := eat(p, .Question)
-		is_definite := false
-		if is_optional {
-			flags += {.Optional}
-		} else if at(p, .Bang) && !lexer.token_is_on_new_line(p.cur_tok) {
-			is_definite = true
-			flags += {.Definite}
-			bump_any(p)
-		}
-
-		if at(p, .L_Paren) || at(p, .L_Angle) {
-			if intrinsics.unlikely(is_definite) {
-				_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, key_span, "definite_on_method")
+	elem_start := tok.start
+	accessibility := ast.Ts_Accessibility.None
+	if tok.kind != .Ident {
+		// Fast path for single accessibility modifier (`public`/`private`/`protected`) + unescaped same-line `.Ident`.
+		if (tok.kind == .Private || tok.kind == .Public || tok.kind == .Protected) &&
+		   intrinsics.likely(!lexer.token_is_escaped(tok)) {
+			cp := lex_checkpoint(p)
+			next := lex_next_token(p)
+			if next.kind == .Ident && !lexer.token_is_escaped(next) && !lexer.token_is_on_new_line(next) {
+				#partial switch tok.kind {
+				case .Private:
+					accessibility = .Private
+				case .Public:
+					accessibility = .Public
+				case .Protected:
+					accessibility = .Protected
+				}
+				advance_to(p, next)
+				tok = next
+			} else {
+				lex_rewind(p, cp)
+				return _parse_ts_class_element_slow(p, class_is_abstract, has_constructor)
 			}
-			fn := parse_method(p, false, false, false, false, false, false, true)
-			span := end_span(p, elem_start)
-			if intrinsics.unlikely(has_any_error(p)) {
-				span = enclose_span(enclose_span(span, key_span), fn.span)
-			}
-			return alloc_node(p, ast.Method_Definition{
-				span  = span,
-				kind  = .Method,
-				flags = flags,
-				key   = key,
-				value = fn,
-			}, .Method_Definition), true
+		} else {
+			return _parse_ts_class_element_slow(p, class_is_abstract, has_constructor)
 		}
-
-		type_ann := parse_ts_type_annotation(p)
-		init: ast.Expr
-		if at(p, .Eq) {
-			init = _parse_class_field_initializer(p)
-			if intrinsics.unlikely(init != nil && ctx_has_ambient(p.ctx)) {
-				_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, ast.expr_span(init), "initializer_in_abstract_or_ambient")
-			}
-		}
-		_ = asi(p)
-		span := end_span(p, elem_start)
-		if intrinsics.unlikely(has_any_error(p)) {
-			span = enclose_span(span, key_span)
-			if type_ann != nil { span = enclose_span(span, ast.ts_type_span(type_ann)) }
-			if init != nil { span = enclose_span(span, ast.expr_span(init)) }
-		}
-		return alloc_node(p, ast.Property_Definition{
-			span            = span,
-			flags           = flags,
-			key             = key,
-			type_annotation = type_ann,
-			value           = init,
-		}, .Property_Definition), true
+	} else if intrinsics.unlikely(lexer.token_is_escaped(tok)) {
+		return _parse_ts_class_element_slow(p, class_is_abstract, has_constructor)
 	}
 
-	return _parse_ts_class_element_slow(p, class_is_abstract, has_constructor)
+	// Hot path: plain unescaped `.Ident` (with optional single accessibility modifier)
+	// (cannot be `@`, other modifiers, `static {}`, `[index]`, `*`, `get`, `set`, `#priv`, or `"constructor"`).
+	key_span := lexer.token_span(tok)
+	key_name := lexer.token_raw_unchecked(&p.lex, tok)
+	bump_any(p)
+	key := alloc_ident_name(p, key_span, {}, key_name)
+
+	flags: ast.Class_Member_Flags
+	is_optional := eat(p, .Question)
+	is_definite := false
+	if is_optional {
+		flags += {.Optional}
+	} else if at(p, .Bang) && !lexer.token_is_on_new_line(p.cur_tok) {
+		is_definite = true
+		flags += {.Definite}
+		bump_any(p)
+	}
+
+	if at(p, .L_Paren) || at(p, .L_Angle) {
+		if intrinsics.unlikely(is_definite) {
+			_ = error_at(p, diag.DIAG_T_INVALID_OPTIONAL_OR_DEFINITE, key_span, "definite_on_method")
+		}
+		fn := parse_method(p, false, false, false, false, false, false, true)
+		span := end_span(p, elem_start)
+		if intrinsics.unlikely(has_any_error(p)) {
+			span = enclose_span(enclose_span(span, key_span), fn.span)
+		}
+		return alloc_node(p, ast.Method_Definition{
+			span          = span,
+			kind          = .Method,
+			accessibility = accessibility,
+			flags         = flags,
+			key           = key,
+			value         = fn,
+		}, .Method_Definition), true
+	}
+
+	type_ann := parse_ts_type_annotation(p)
+	init: ast.Expr
+	if at(p, .Eq) {
+		init = _parse_class_field_initializer(p)
+		if intrinsics.unlikely(init != nil && ctx_has_ambient(p.ctx)) {
+			_ = error_at(p, diag.DIAG_T_INVALID_AMBIENT_CONTEXT, ast.expr_span(init), "initializer_in_abstract_or_ambient")
+		}
+	}
+	_ = asi(p)
+	span := end_span(p, elem_start)
+	if intrinsics.unlikely(has_any_error(p)) {
+		span = enclose_span(span, key_span)
+		if type_ann != nil { span = enclose_span(span, ast.ts_type_span(type_ann)) }
+		if init != nil { span = enclose_span(span, ast.expr_span(init)) }
+	}
+	return alloc_node(p, ast.Property_Definition{
+		span            = span,
+		flags           = flags,
+		accessibility   = accessibility,
+		key             = key,
+		type_annotation = type_ann,
+		value           = init,
+	}, .Property_Definition), true
 }
 
 @(private = "file", require_results)

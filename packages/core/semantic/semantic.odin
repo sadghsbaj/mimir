@@ -82,7 +82,7 @@ analyze :: proc(
 		buf      = scratch_buf[:],
 		fallback = alloc,
 	}
-	b: Semantic_Builder
+	b: Semantic_Builder = ---
 	if !_builder_init(&b, prog, bag, opts, alloc, _stack_scratch_allocator(&scratch_state)) {
 		_builder_cleanup_scratch(&b)
 		if bag != nil {

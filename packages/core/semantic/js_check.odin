@@ -113,6 +113,88 @@ _Class_Elem_Key :: struct {
 	is_static:  bool,
 }
 
+@(private = "file")
+_emit_dup_class_elem_error :: #force_no_inline proc(
+	b: ^Semantic_Builder,
+	elem: Class_Element_Record,
+	prev: Class_Element_Record,
+	is_ts: bool,
+) {
+	is_dup := true
+	if ((.Getter in elem.flags) || (.Setter in elem.flags)) &&
+	   ((.Getter in prev.flags) || (.Setter in prev.flags)) {
+		is_dup = (elem.flags == prev.flags) || (elem.is_static != prev.is_static)
+	}
+	if !elem.is_private {
+		is_dup = is_dup && (elem.is_static == prev.is_static)
+	}
+
+	if is_dup {
+		name_str := scoping_atom_str(&b.sem.scoping, elem.name)
+		if elem.is_private && elem.is_static != prev.is_static && is_ts {
+			_emit_error(
+				b,
+				diag.DIAG_T_STATIC_INSTANCE_PRIVATE,
+				elem.span,
+				"static_and_instance_private",
+				found = name_str,
+				prev_span = prev.span,
+			)
+		} else {
+			_emit_error(
+				b,
+				diag.DIAG_S_REDECLARATION,
+				elem.span,
+				"duplicate_class_element",
+				found = name_str,
+				prev_span = prev.span,
+			)
+		}
+	}
+}
+
+@(private = "file")
+_check_duplicate_class_elements_large :: #force_no_inline proc(
+	b: ^Semantic_Builder,
+	elems: []Class_Element_Record,
+	is_ts: bool,
+) {
+	if b.has_seen_class_elems {
+		if len(b.seen_class_elems) > 0 {
+			clear(&b.seen_class_elems)
+		}
+	} else {
+		b.seen_class_elems = make(map[_Class_Elem_Key][2]u32, max(len(elems), 16), b.allocator)
+		b.has_seen_class_elems = true
+	}
+
+	for elem, idx in elems {
+		if !elem.is_private && !is_ts {
+			continue
+		}
+		key := _Class_Elem_Key{
+			name       = elem.name,
+			is_private = elem.is_private,
+			is_static  = false if elem.is_private else elem.is_static,
+		}
+		slot_idx := 1 if (.Setter in elem.flags) else 0
+		_, val_ptr, just_inserted, _ := map_entry(&b.seen_class_elems, key)
+		if val_ptr == nil {
+			continue
+		}
+		if just_inserted {
+			val_ptr^ = {max(u32), max(u32)}
+			val_ptr[slot_idx] = u32(idx)
+			continue
+		}
+		prev_idx := val_ptr[slot_idx] if val_ptr[slot_idx] != max(u32) else val_ptr[1 - slot_idx]
+		val_ptr[slot_idx] = u32(idx)
+		if prev_idx != max(u32) {
+			_emit_dup_class_elem_error(b, elem, elems[prev_idx], is_ts)
+		}
+	}
+}
+
 _check_duplicate_class_elements :: proc(b: ^Semantic_Builder) {
 	if !b.build_class_table {
 		return
@@ -121,77 +203,66 @@ _check_duplicate_class_elements :: proc(b: ^Semantic_Builder) {
 	class_count := int(class_table_count(tbl))
 	is_ts := b.sem.is_ts
 
+	_Small_Class_Entry :: struct {
+		key:   _Class_Elem_Key,
+		slots: [2]u32,
+	}
+
 	for cid_idx in 0 ..< class_count {
 		elems := class_table_elements(tbl, syntax.Class_Id(cid_idx))
 		if len(elems) < 2 {
 			continue
 		}
 
-		if b.has_seen_class_elems {
-			clear(&b.seen_class_elems)
+		if len(elems) > 12 {
+			if !is_ts {
+				has_priv := false
+				for elem in elems {
+					if elem.is_private {
+						has_priv = true
+						break
+					}
+				}
+				if !has_priv {
+					continue
+				}
+			}
+			_check_duplicate_class_elements_large(b, elems, is_ts)
+			continue
 		}
 
+		// Zero-allocation linear fast path for typical classes (<= 12 elements).
+		small: [12]_Small_Class_Entry = ---
+		small_len := 0
 		for elem, idx in elems {
 			if !elem.is_private && !is_ts {
 				continue
 			}
-			if !b.has_seen_class_elems {
-				b.seen_class_elems = make(map[_Class_Elem_Key][2]u32, max(len(elems), 16), b.allocator)
-				b.has_seen_class_elems = true
-			}
-
-			// Private names share a single namespace across static and instance members;
-			// public TS elements partition static vs instance cleanly.
 			key := _Class_Elem_Key{
 				name       = elem.name,
 				is_private = elem.is_private,
 				is_static  = false if elem.is_private else elem.is_static,
 			}
-			slots, exists := b.seen_class_elems[key]
-			if !exists {
-				slots = {max(u32), max(u32)}
-			}
-
 			slot_idx := 1 if (.Setter in elem.flags) else 0
-			prev_idx := slots[slot_idx] if slots[slot_idx] != max(u32) else slots[1 - slot_idx]
-			slots[slot_idx] = u32(idx)
-			b.seen_class_elems[key] = slots
-
-			if prev_idx == max(u32) {
+			found_idx := -1
+			for j in 0 ..< small_len {
+				#no_bounds_check if small[j].key == key {
+					found_idx = j
+					break
+				}
+			}
+			if found_idx < 0 {
+				s := [2]u32{max(u32), max(u32)}
+				s[slot_idx] = u32(idx)
+				#no_bounds_check small[small_len] = _Small_Class_Entry{key = key, slots = s}
+				small_len += 1
 				continue
 			}
-			prev := elems[prev_idx]
-
-			is_dup := true
-			if ((.Getter in elem.flags) || (.Setter in elem.flags)) &&
-			   ((.Getter in prev.flags) || (.Setter in prev.flags)) {
-				is_dup = (elem.flags == prev.flags) || (elem.is_static != prev.is_static)
-			}
-			if !elem.is_private {
-				is_dup = is_dup && (elem.is_static == prev.is_static)
-			}
-
-			if is_dup {
-				name_str := scoping_atom_str(&b.sem.scoping, elem.name)
-				if elem.is_private && elem.is_static != prev.is_static && is_ts {
-					_emit_error(
-						b,
-						diag.DIAG_T_STATIC_INSTANCE_PRIVATE,
-						elem.span,
-						"static_and_instance_private",
-						found = name_str,
-						prev_span = prev.span,
-					)
-				} else {
-					_emit_error(
-						b,
-						diag.DIAG_S_REDECLARATION,
-						elem.span,
-						"duplicate_class_element",
-						found = name_str,
-						prev_span = prev.span,
-					)
-				}
+			#no_bounds_check entry := &small[found_idx]
+			prev_idx := entry.slots[slot_idx] if entry.slots[slot_idx] != max(u32) else entry.slots[1 - slot_idx]
+			entry.slots[slot_idx] = u32(idx)
+			if prev_idx != max(u32) {
+				_emit_dup_class_elem_error(b, elem, elems[prev_idx], is_ts)
 			}
 		}
 	}
@@ -436,7 +507,9 @@ _check_ident_ref_fast :: #force_inline proc(b: ^Semantic_Builder, ident: ^ast.Id
 }
 
 @(cold)
-_check_ident_ref_special :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref, atom: str.Atom) {
+_check_ident_ref_special :: #force_no_inline proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref, atom: str.Atom) {
+	ancestry_push(&b.ancestry, Ancestor_Frame{node = ident, node_id = ident.id, scope_id = b.current_scope_id})
+	defer ancestry_pop(&b.ancestry)
 	_check_identifier_atom(b, atom, ident.name, ident.span)
 	if atom == str.ATOM_EVAL || atom == str.ATOM_ARGUMENTS {
 		_check_identifier_reference(b, ident)
@@ -455,12 +528,21 @@ _check_binding_ident_fast :: #force_inline proc(b: ^Semantic_Builder, ident: ^as
 		_check_binding_ident_special(b, ident, atom)
 		return
 	}
+	_check_binding_ident_fallback(b, ident)
+}
+
+@(cold)
+_check_binding_ident_fallback :: #force_no_inline proc(b: ^Semantic_Builder, ident: ^ast.Binding_Ident) {
+	ancestry_push(&b.ancestry, Ancestor_Frame{node = ident, node_id = ident.id, scope_id = b.current_scope_id})
+	defer ancestry_pop(&b.ancestry)
 	_check_identifier(b, ident.name, ident.span)
 	_check_binding_identifier(b, ident)
 }
 
 @(cold)
-_check_binding_ident_special :: proc(b: ^Semantic_Builder, ident: ^ast.Binding_Ident, atom: str.Atom) {
+_check_binding_ident_special :: #force_no_inline proc(b: ^Semantic_Builder, ident: ^ast.Binding_Ident, atom: str.Atom) {
+	ancestry_push(&b.ancestry, Ancestor_Frame{node = ident, node_id = ident.id, scope_id = b.current_scope_id})
+	defer ancestry_pop(&b.ancestry)
 	_check_identifier_atom(b, atom, ident.name, ident.span)
 	if atom == str.ATOM_EVAL || atom == str.ATOM_ARGUMENTS || atom == str.ATOM_LET {
 		_check_binding_identifier(b, ident)

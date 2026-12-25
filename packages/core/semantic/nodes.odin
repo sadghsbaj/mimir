@@ -146,7 +146,11 @@ ast_nodes_push_kind :: #force_inline proc "contextless" (
 		#no_bounds_check n.id_to_index[node_id] = u32(idx)
 	}
 	if kind != .Invalid {
-		n.present_kinds += {kind}
+		// Direct 64-bit word bit-set avoids Odin/LLVM's 32B stack temporary + 8B->16B STLF stall.
+		#assert(size_of(ast.Ast_Kind_Set) == size_of([4]u64))
+		k := u32(kind)
+		words := (^[4]u64)(&n.present_kinds)
+		#no_bounds_check words[k >> 6] |= u64(1) << (k & 63)
 	}
 }
 

@@ -278,15 +278,12 @@ visit_export_declaration :: #force_no_inline proc "contextless" (
 	if p.opts.skip_module_record || decl == nil {
 		return
 	}
-	context = runtime.default_context()
-
-	_ensure_export_entries_cap(b, p)
 
 	#partial switch d in decl.declaration {
 	case ^ast.Variable_Declaration:
 		if d != nil && len(d.declarations) == 1 {
 			if bi, ok := d.declarations[0].binding.(^ast.Binding_Ident); ok && bi != nil {
-				_push_local_export_entry(b, decl.span, d.span, bi, decl.export_kind == .Type || d.declare)
+				_push_local_export_entry_fast(b, p, decl.span, d.span, bi, decl.export_kind == .Type || d.declare)
 				return
 			}
 		}
@@ -294,7 +291,7 @@ visit_export_declaration :: #force_no_inline proc "contextless" (
 		if d != nil {
 			if d.name != nil {
 				is_t := decl.export_kind == .Type || .Declare in d.flags || d.kind == .TS_Declare_Function
-				_push_local_export_entry(b, decl.span, d.span, d.name, is_t)
+				_push_local_export_entry_fast(b, p, decl.span, d.span, d.name, is_t)
 			}
 			return
 		}
@@ -302,40 +299,51 @@ visit_export_declaration :: #force_no_inline proc "contextless" (
 		if d != nil {
 			if d.name != nil {
 				is_t := decl.export_kind == .Type || .Declare in d.flags
-				_push_local_export_entry(b, decl.span, d.span, d.name, is_t)
+				_push_local_export_entry_fast(b, p, decl.span, d.span, d.name, is_t)
 			}
 			return
 		}
 	case ^ast.Ts_Type_Alias_Declaration:
 		if d != nil {
 			if d.name != nil {
-				_push_local_export_entry(b, decl.span, d.span, d.name, true)
+				_push_local_export_entry_fast(b, p, decl.span, d.span, d.name, true)
 			}
 			return
 		}
 	case ^ast.Ts_Interface_Declaration:
 		if d != nil {
 			if d.name != nil {
-				_push_local_export_entry(b, decl.span, d.span, d.name, true)
+				_push_local_export_entry_fast(b, p, decl.span, d.span, d.name, true)
 			}
 			return
 		}
 	case ^ast.Ts_Enum_Declaration:
 		if d != nil {
 			if d.name != nil {
-				_push_local_export_entry(b, decl.span, d.span, d.name, decl.export_kind == .Type || d.declare)
+				_push_local_export_entry_fast(b, p, decl.span, d.span, d.name, decl.export_kind == .Type || d.declare)
 			}
 			return
 		}
 	case ^ast.Ts_Module_Declaration:
 		if d != nil {
 			if bi, ok := d.name.(^ast.Binding_Ident); ok && bi != nil {
-				_push_local_export_entry(b, decl.span, d.span, bi, decl.export_kind == .Type || d.declare)
+				_push_local_export_entry_fast(b, p, decl.span, d.span, bi, decl.export_kind == .Type || d.declare)
 				return
 			}
 		}
 	}
 
+	_visit_export_declaration_complex(b, p, decl)
+}
+
+@(private = "file", cold)
+_visit_export_declaration_complex :: #force_no_inline proc "contextless" (
+	b: ^Module_Record_Builder,
+	p: ^Parser,
+	decl: ^ast.Export_Declaration,
+) {
+	context = runtime.default_context()
+	_ensure_export_entries_cap(b, p)
 	cb_ctx := _Export_Decl_Cb_Ctx{
 		builder        = b,
 		statement_span = decl.span,
@@ -586,6 +594,52 @@ _ensure_export_entries_cap :: #force_inline proc(b: ^Module_Record_Builder, p: ^
 		init_cap := clamp(len(p.lex.bytes) / 256, 8, 2048) if is_ts(p) else clamp(len(p.lex.bytes) / 512, 8, 512)
 		_ = non_zero_reserve(&b.export_entries, init_cap)
 	}
+}
+
+@(private = "file", cold)
+_grow_export_entries :: #force_no_inline proc "contextless" (b: ^Module_Record_Builder, p: ^Parser) -> bool {
+	context = runtime.default_context()
+	new_cap: int
+	if cap(b.export_entries) == 0 {
+		new_cap = clamp(len(p.lex.bytes) / 256, 8, 2048) if is_ts(p) else clamp(len(p.lex.bytes) / 512, 8, 512)
+	} else {
+		new_cap = max(cap(b.export_entries) * 2, 16)
+	}
+	return non_zero_reserve(&b.export_entries, new_cap) == nil
+}
+
+@(private = "file")
+_push_local_export_entry_fast :: #force_inline proc "contextless" (
+	b: ^Module_Record_Builder,
+	p: ^Parser,
+	statement_span: sp.Span,
+	decl_span: sp.Span,
+	ident: ^ast.Binding_Ident,
+	is_type: bool,
+) {
+	raw := (^runtime.Raw_Dynamic_Array)(&b.export_entries)
+	n := raw.len
+	if intrinsics.unlikely(n >= raw.cap) {
+		if !_grow_export_entries(b, p) {
+			return
+		}
+	}
+	ns := syntax.Name_Span{
+		name = str.JS_String(ident.name),
+		span = ident.span,
+	}
+	#no_bounds_check (([^]syntax.Export_Entry)(raw.data))[n] = syntax.Export_Entry{
+		statement_span = statement_span,
+		span           = decl_span,
+		import_kind    = .Null,
+		export_kind    = .Name,
+		export_name    = ns,
+		local_kind     = .Name,
+		local_name     = ns,
+		has_module_req = false,
+		is_type        = is_type,
+	}
+	raw.len = n + 1
 }
 
 @(private = "file")

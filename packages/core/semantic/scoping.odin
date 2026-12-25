@@ -86,6 +86,7 @@ Scope_Binding_Map :: struct {
 	keys:      []u64,
 	vals:      []syntax.Symbol_Id,
 	count:     u32,
+	max_load:  u32,
 	mask:      u32,
 	shift:     u32,
 	allocator: mem.Allocator,
@@ -163,6 +164,7 @@ _scope_binding_map_alloc_table :: proc(
 	mem.set(raw_data(keys), 0xFF, cap_val * size_of(u64))
 	m.keys = keys
 	m.vals = vals
+	m.max_load = u32((u64(cap_val) * 7) / 10)
 	m.mask = u32(cap_val - 1)
 	m.shift = 64 - bits
 	return nil
@@ -216,6 +218,7 @@ _scope_binding_map_grow :: #force_no_inline proc "contextless" (m: ^Scope_Bindin
 	delete(m.vals, m.allocator)
 	m.keys = new_keys
 	m.vals = new_vals
+	m.max_load = u32((u64(new_cap) * 7) / 10)
 	m.mask = new_mask
 	m.shift = new_shift
 	return nil
@@ -256,7 +259,7 @@ scope_binding_map_put :: #force_inline proc "contextless" (
 	inserted: bool,
 	err: mem.Allocator_Error,
 ) {
-	if intrinsics.unlikely(len(m.keys) == 0 || (u64(m.count) + 1) * 10 > u64(len(m.keys)) * 7) {
+	if intrinsics.unlikely(m.count >= m.max_load) {
 		if grow_err := _scope_binding_map_grow(m); grow_err != nil {
 			return false, grow_err
 		}
@@ -290,7 +293,7 @@ scope_binding_map_put_if_absent :: #force_inline proc "contextless" (
 	inserted: bool,
 	err: mem.Allocator_Error,
 ) {
-	if intrinsics.unlikely(len(m.keys) == 0 || (u64(m.count) + 1) * 10 > u64(len(m.keys)) * 7) {
+	if intrinsics.unlikely(m.count >= m.max_load) {
 		if grow_err := _scope_binding_map_grow(m); grow_err != nil {
 			return false, grow_err
 		}
@@ -428,12 +431,7 @@ scoping_init_with_capacity :: proc(
 	}
 
 	s.redeclarations.allocator = allocator
-	redecl_meta, redecl_meta_err := make(map[syntax.Symbol_Id]_Redecl_Meta, 0, allocator)
-	if redecl_meta_err != nil {
-		scoping_destroy(s)
-		return redecl_meta_err
-	}
-	s.redecl_meta = redecl_meta
+	s.redecl_meta.allocator = allocator
 
 	s.references.allocator = allocator
 	if ref_cap > 0 {
@@ -448,26 +446,9 @@ scoping_init_with_capacity :: proc(
 		return bindings_err
 	}
 
-	unresolved, unresolved_err := make(map[str.Atom][dynamic]syntax.Reference_Id, 0, allocator)
-	if unresolved_err != nil {
-		scoping_destroy(s)
-		return unresolved_err
-	}
-	s.root_unresolved_refs = unresolved
-
-	no_se, no_se_err := make(map[syntax.Symbol_Id]struct{}, 0, allocator)
-	if no_se_err != nil {
-		scoping_destroy(s)
-		return no_se_err
-	}
-	s.no_side_effects_symbols = no_se
-
-	catch_vars, catch_err := make(map[syntax.Symbol_Id]syntax.Symbol_Id, 0, allocator)
-	if catch_err != nil {
-		scoping_destroy(s)
-		return catch_err
-	}
-	s.catch_var_bindings = catch_vars
+	s.root_unresolved_refs.allocator = allocator
+	s.no_side_effects_symbols.allocator = allocator
+	s.catch_var_bindings.allocator = allocator
 
 	return nil
 }
@@ -583,6 +564,69 @@ _scoping_dec_binding_count :: #force_inline proc "contextless" (s: ^Scoping, sco
 		if cnt > 0 && cnt < max(u16) {
 			s.scopes.binding_count[scope_id] = cnt - 1
 		}
+	}
+}
+
+// Single-probe fresh binding fast path: probes `s.bindings` once; if absent, allocates the
+// symbol and inserts directly into the discovered empty slot; if present, returns `(existing, true)`
+// without allocating a symbol.
+@(private, require_results)
+scoping_declare_fresh_binding :: #force_inline proc "contextless" (
+	s: ^Scoping,
+	scope_id: syntax.Scope_Id,
+	name: str.Atom,
+	span: sp.Span,
+	decl_node_id: syntax.Node_Id,
+	flags: syntax.Symbol_Flags,
+) -> (
+	sym_id: syntax.Symbol_Id,
+	existed: bool,
+) {
+	m := &s.bindings
+	if intrinsics.unlikely(m.count >= m.max_load) {
+		if _scope_binding_map_grow(m) != nil {
+			return scoping_add_binding(s, scope_id, name, span, decl_node_id, flags), false
+		}
+	}
+
+	key := _pack_scope_atom(scope_id, name)
+	mask := m.mask
+	keys := raw_data(m.keys)
+	slot := _scope_binding_hash(key, m.shift)
+	for {
+		k := keys[slot]
+		if intrinsics.likely(k == SCOPE_BINDING_EMPTY_KEY) {
+			footer := runtime.raw_soa_footer(&s.symbols)
+			idx := footer.len
+			if intrinsics.unlikely(idx >= footer.cap) {
+				if !_scoping_grow_symbols(s) {
+					return syntax.SYMBOL_ID_NONE, false
+				}
+			}
+			new_id := syntax.Symbol_Id(idx)
+			#no_bounds_check {
+				s.symbols[idx] = Symbol_Entry{
+					span                = span,
+					name                = name,
+					scope_id            = scope_id,
+					declaration_node_id = decl_node_id,
+					flags               = flags,
+					redecl_head         = syntax.REDECLARATION_ID_NONE,
+					ref_start           = 0,
+					ref_len             = 0,
+				}
+			}
+			footer.len = idx + 1
+			keys[slot] = key
+			raw_data(m.vals)[slot] = new_id
+			m.count += 1
+			_scoping_inc_binding_count(s, scope_id)
+			return new_id, false
+		}
+		if k == key {
+			return raw_data(m.vals)[slot], true
+		}
+		slot = (slot + 1) & mask
 	}
 }
 
@@ -822,7 +866,6 @@ scoping_finalize_resolved_refs :: proc(s: ^Scoping) {
 		return
 	}
 
-	mem.zero_slice(s.symbols.ref_start[:sym_count])
 	mem.zero_slice(s.symbols.ref_len[:sym_count])
 
 	total_resolved: u32 = 0

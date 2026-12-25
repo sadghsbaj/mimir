@@ -56,34 +56,10 @@ class_table_init :: proc(
 ) -> mem.Allocator_Error {
 	tbl^ = {}
 	tbl.allocator = allocator
-
-	classes, c_err := make([dynamic]Class_Entry, 0, 0, allocator)
-	if c_err != nil {
-		class_table_destroy(tbl)
-		return c_err
-	}
-	tbl.classes = classes
-
-	elements, e_err := make([dynamic]Class_Element_Record, 0, 0, allocator)
-	if e_err != nil {
-		class_table_destroy(tbl)
-		return e_err
-	}
-	tbl.elements = elements
-
-	private_refs, p_err := make([dynamic]Private_Ident_Ref, 0, 0, allocator)
-	if p_err != nil {
-		class_table_destroy(tbl)
-		return p_err
-	}
-	tbl.private_refs = private_refs
-
-	class_stack, s_err := make([dynamic]syntax.Class_Id, 0, 0, allocator)
-	if s_err != nil {
-		class_table_destroy(tbl)
-		return s_err
-	}
-	tbl.class_stack = class_stack
+	tbl.classes.allocator = allocator
+	tbl.elements.allocator = allocator
+	tbl.private_refs.allocator = allocator
+	tbl.class_stack.allocator = allocator
 
 	return nil
 }
@@ -186,6 +162,16 @@ class_table_add_element :: proc(
 		return elem_local_id
 	}
 
+	return _class_table_relocate_and_add_element(tbl, entry, rec, elem_local_id)
+}
+
+@(private = "file", cold, require_results)
+_class_table_relocate_and_add_element :: #force_no_inline proc(
+	tbl: ^Class_Table,
+	entry: ^Class_Entry,
+	rec: Class_Element_Record,
+	elem_local_id: syntax.Class_Element_Id,
+) -> syntax.Class_Element_Id {
 	// Interleaved nested class: relocate with geometric 2x capacity so repeated interleaving is O(1) amortized.
 	old_start := int(entry.elem_start)
 	old_len := int(entry.elem_len)
@@ -242,6 +228,15 @@ class_table_add_private_ref :: proc(
 		return
 	}
 
+	_class_table_relocate_and_add_private_ref(tbl, entry, ref)
+}
+
+@(private = "file", cold)
+_class_table_relocate_and_add_private_ref :: #force_no_inline proc(
+	tbl: ^Class_Table,
+	entry: ^Class_Entry,
+	ref: Private_Ident_Ref,
+) {
 	old_start := int(entry.priv_ref_start)
 	old_len := int(entry.priv_ref_len)
 	new_cap := max(old_len * 2, 8)

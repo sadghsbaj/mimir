@@ -1370,3 +1370,27 @@ test_semantic_deep_left_recursive_and_dos_hardening :: proc(t: ^testing.T) {
 		testing.expect_value(t, class_table_elements(&tbl, outer)[1999].name, str.Atom(2_000))
 	}
 }
+
+@(test)
+test_ast_nodes_present_kinds_bit_packing :: proc(t: ^testing.T) {
+	for k in ast.Ast_Kind {
+		nodes: Ast_Nodes
+		testing.expect_value(t, ast_nodes_init(&nodes, 4, context.allocator), nil)
+		defer ast_nodes_destroy(&nodes)
+
+		ast_nodes_push_kind(&nodes, nil, k, syntax.Node_Id(0), syntax.NODE_ID_NONE, syntax.SCOPE_ID_NONE, cfg.BLOCK_ID_NONE, {})
+
+		expected: ast.Ast_Kind_Set
+		if k != .Invalid {
+			expected += {k}
+		}
+		testing.expectf(
+			t,
+			nodes.present_kinds == expected,
+			"Ast_Nodes.present_kinds bit mismatch for Ast_Kind.%v: got %v, want %v",
+			k,
+			nodes.present_kinds,
+			expected,
+		)
+	}
+}

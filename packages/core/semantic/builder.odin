@@ -31,6 +31,12 @@ Module_Instance_State :: enum u8 {
 @(private = "file")
 SEMANTIC_MAX_VISIT_DEPTH :: u32(1024)
 
+// Switch left-spine chains (member/call/binary/logical/paren) from direct recursion to
+// heap-spillable iterative traversal once visit_depth reaches this threshold, keeping
+// normal real-world code on the zero-overhead recursive fast path while bounding OS stack.
+@(private = "file")
+SEMANTIC_ITER_CHAIN_DEPTH :: u32(64)
+
 Semantic_Builder :: struct {
 	sem:                       Semantic,
 	bag:                       ^diag.Diag_Bag,
@@ -175,17 +181,22 @@ _builder_init :: proc(
 	allocator: mem.Allocator,
 	scratch_allocator: mem.Allocator,
 ) -> bool {
-	b^ = {}
+	// Initialize every field except `b.ancestry.inline_frames` (1,536 B), which is guarded by `inline_len = 0`.
+	// All cleanup-touched containers are zeroed before any early `return false`.
+	b.sem = Semantic{
+		source_desc = prog.source_desc,
+		source_id   = prog.source_id,
+		is_module   = .Is_Module in prog.flags,
+		is_ts       = source.descriptor_is_ts(prog.source_desc),
+		is_dts      = source.descriptor_is_dts(prog.source_desc),
+		allocator   = allocator,
+	}
 	b.bag = bag
 	b.opts = opts
 	b.allocator = allocator
-	b.current_scope_id = syntax.SCOPE_ID_NONE
-	b.catch_body_scope_id = syntax.SCOPE_ID_NONE
-	b.formal_parameter_excludes = TS_EXCLUDES_FUNCTION_SCOPED_VARIABLE
 
-	is_module := .Is_Module in prog.flags
-	is_ts := source.descriptor_is_ts(prog.source_desc)
-	is_dts := source.descriptor_is_dts(prog.source_desc)
+	is_module := b.sem.is_module
+	is_ts := b.sem.is_ts
 	is_jsx := source.descriptor_is_jsx(prog.source_desc)
 
 	b.is_script = !is_module && !source.descriptor_is_commonjs(prog.source_desc)
@@ -195,27 +206,41 @@ _builder_init :: proc(
 	b.track_leaves = opts.build_nodes || opts.build_cfg
 	b.build_class_table = !opts.skip_class_table || b.check_syntax
 	b.eval_enums = opts.eval_enums
+	b.had_errors = false
 
-	b.sem = Semantic{
-		source_desc = prog.source_desc,
-		source_id   = prog.source_id,
-		is_module   = is_module,
-		is_ts       = is_ts,
-		is_dts      = is_dts,
-		allocator   = allocator,
-	}
+	b.current_scope_id = syntax.SCOPE_ID_NONE
+	b.current_reference_flags = {}
+	b.formal_parameter_excludes = TS_EXCLUDES_FUNCTION_SCOPED_VARIABLE
+	b.ambient_depth = 0
+	b.visit_depth = 0
+	b.catch_body_scope_id = syntax.SCOPE_ID_NONE
+	b.atom_arguments = str.ATOM_ARGUMENTS
+	b.max_special_atom = str.ATOM_NONE
+	b.strict_reserved_mask = 0
+	b.checked_ident_mask = 0
+
+	ancestry_init(&b.ancestry, scratch_allocator)
+	b.unresolved_refs = {}
+	b.unresolved_refs.allocator = allocator
+	b.hoisting_vars = {}
+	b.hoisting_vars.allocator = allocator
+	b.module_instance_cache = {}
+	b.module_instance_cache.allocator = allocator
+	b.seen_class_elems = {}
+	b.has_seen_class_elems = false
+	b.labels = {}
+	b.cfg_builder = {}
 
 	nc := int(prog.node_count)
 	scope_cap := max(nc / 16, 16)
 	sym_cap := max(nc / 8, 16) if is_ts else max(nc / 10, 16)
 	ref_cap := max(nc / 5, 32) if is_ts else max((nc * 9) / 40, 32)
-	interner_buckets := u32(max(nc / 8, 64))
+	interner_buckets := u32(max(nc / 8, 128))
 
 	if err := scoping_init_with_capacity(&b.sem.scoping, scope_cap, sym_cap, ref_cap, interner_buckets, allocator); err != nil {
 		b.had_errors = true
 		return false
 	}
-	b.atom_arguments = str.ATOM_ARGUMENTS
 
 	// Seed strict-mode reserved words right after well-known atoms (Atom 1..21) so all
 	// checked identifier words fit in Atom(1..27) and can be tested in a single integer compare + bitmask.
@@ -285,21 +310,7 @@ _builder_init :: proc(
 		b.sem.has_enum_data = true
 	}
 
-	ancestry_init(&b.ancestry, scratch_allocator)
-	b.unresolved_refs.allocator = allocator
 	_ = non_zero_reserve(&b.unresolved_refs, ref_cap)
-	hoist_map, hoist_err := make(map[u64]syntax.Symbol_Id, 0, allocator)
-	if hoist_err != nil {
-		b.had_errors = true
-		return false
-	}
-	b.hoisting_vars = hoist_map
-	mod_map, mod_err := make(map[rawptr]Module_Instance_State, 0, allocator)
-	if mod_err != nil {
-		b.had_errors = true
-		return false
-	}
-	b.module_instance_cache = mod_map
 	if err := label_builder_init(&b.labels, scratch_allocator); err != nil {
 		b.had_errors = true
 		return false
@@ -415,12 +426,13 @@ _enter_node_tracked :: #force_no_inline proc "contextless" (
 	node: ast.Ast_Node,
 	node_id: syntax.Node_Id,
 ) {
-	if b.build_nodes {
+	has_cfg := b.build_cfg
+	if intrinsics.likely(b.build_nodes) {
 		parent_id := ancestry_current_node_id(&b.ancestry)
-		cfg_block := b.cfg_builder.current_block if b.build_cfg else cfg.BLOCK_ID_NONE
+		cfg_block := b.cfg_builder.current_block if has_cfg else cfg.BLOCK_ID_NONE
 		ast_nodes_push(&b.sem.nodes, node, node_id, parent_id, b.current_scope_id, cfg_block, {})
 	}
-	if b.build_cfg {
+	if has_cfg {
 		cfg.record_ast_node(&b.cfg_builder, node_id)
 	}
 }
@@ -523,11 +535,67 @@ _declare_symbol_on_scope :: proc(
 		return syntax.SYMBOL_ID_NONE
 	}
 
+	if intrinsics.likely(
+		len(b.hoisting_vars) == 0 &&
+		(syntax.scope_id_is_none(b.catch_body_scope_id) || b.catch_body_scope_id != scope_id) &&
+		!syntax.scope_id_is_none(scope_id) &&
+		atom != str.ATOM_NONE,
+	) {
+		decl_node_id := ancestry_current_node_id(&b.ancestry)
+		sym_id, existed := scoping_declare_fresh_binding(
+			&b.sem.scoping,
+			scope_id,
+			atom,
+			span,
+			decl_node_id,
+			includes,
+		)
+		if intrinsics.likely(!existed) {
+			return sym_id
+		}
+		return _declare_symbol_on_scope_slow(
+			b,
+			span,
+			name,
+			scope_id,
+			atom,
+			sym_id,
+			true,
+			includes,
+			excludes,
+		)
+	}
+
+	existing_sym, scope_has_binding := scoping_find_binding(&b.sem.scoping, scope_id, atom)
+	return _declare_symbol_on_scope_slow(
+		b,
+		span,
+		name,
+		scope_id,
+		atom,
+		existing_sym,
+		scope_has_binding,
+		includes,
+		excludes,
+	)
+}
+
+@(private = "file", cold, require_results)
+_declare_symbol_on_scope_slow :: #force_no_inline proc(
+	b: ^Semantic_Builder,
+	span: sp.Span,
+	name: string,
+	scope_id: syntax.Scope_Id,
+	atom: str.Atom,
+	existing_sym: syntax.Symbol_Id,
+	scope_has_binding: bool,
+	includes: syntax.Symbol_Flags,
+	excludes: syntax.Symbol_Flags,
+) -> syntax.Symbol_Id {
 	is_catch_body := !syntax.scope_id_is_none(b.catch_body_scope_id) && b.catch_body_scope_id == scope_id
 	had_err_before := b.had_errors
 	bag_len_before := len(b.bag.items) if b.bag != nil else 0
 
-	existing_sym, scope_has_binding := scoping_find_binding(&b.sem.scoping, scope_id, atom)
 	redeclared_sym, has_redecl := _check_redeclaration_with_binding(
 		b,
 		scope_id,
@@ -670,6 +738,19 @@ _take_reference_flags :: #force_inline proc "contextless" (b: ^Semantic_Builder)
 	return flags
 }
 
+@(private = "file", cold)
+_push_unresolved_ref_grow :: #force_no_inline proc(b: ^Semantic_Builder, entry: Pending_Unresolved) {
+	new_cap := max(2 * cap(b.unresolved_refs) + 8, 32)
+	if non_zero_reserve(&b.unresolved_refs, new_cap) != nil {
+		b.had_errors = true
+		return
+	}
+	raw := (^runtime.Raw_Dynamic_Array)(&b.unresolved_refs)
+	n := raw.len
+	#no_bounds_check (([^]Pending_Unresolved)(raw.data))[n] = entry
+	raw.len = n + 1
+}
+
 @(require_results)
 _reference_identifier :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) -> str.Atom {
 	if ident == nil {
@@ -687,14 +768,19 @@ _reference_identifier :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) -> st
 	if err != nil {
 		return str.ATOM_NONE
 	}
-	_, _ = append(
-		&b.unresolved_refs,
-		Pending_Unresolved{
-			name            = atom,
-			ref_id          = ref_id,
-			lookup_scope_id = b.current_scope_id,
-		},
-	)
+	entry := Pending_Unresolved{
+		name            = atom,
+		ref_id          = ref_id,
+		lookup_scope_id = b.current_scope_id,
+	}
+	raw := (^runtime.Raw_Dynamic_Array)(&b.unresolved_refs)
+	n := raw.len
+	if intrinsics.likely(n < raw.cap) {
+		#no_bounds_check (([^]Pending_Unresolved)(raw.data))[n] = entry
+		raw.len = n + 1
+	} else {
+		_push_unresolved_ref_grow(b, entry)
+	}
 	return atom
 }
 
@@ -3384,7 +3470,7 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		_visit_template_literal(b, e)
 	case ^ast.Tagged_Template_Expr:
 		if e != nil {
-			if _expr_is_postfix_chain(e.tag) {
+			if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH && _expr_is_postfix_chain(e.tag)) {
 				_visit_postfix_chain_iter(b, e)
 			} else {
 				_enter_node(b, e, e.id)
@@ -3445,14 +3531,16 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		}
 	case ^ast.Binary_Expr:
 		if e != nil {
-			if _, left_is_bin := e.left.(^ast.Binary_Expr); left_is_bin {
-				_visit_binary_expr_iter(b, e)
-			} else {
-				_enter_node(b, e, e.id)
-				_visit_expr(b, e.left)
-				_visit_expr(b, e.right)
-				_leave_node_no_check(b)
+			if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH) {
+				if _, left_is_bin := e.left.(^ast.Binary_Expr); left_is_bin {
+					_visit_binary_expr_iter(b, e)
+					break
+				}
 			}
+			_enter_node(b, e, e.id)
+			_visit_expr(b, e.left)
+			_visit_expr(b, e.right)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Private_In_Expr:
 		if e != nil {
@@ -3507,13 +3595,15 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		}
 	case ^ast.Paren_Expr:
 		if e != nil {
-			if _, inner_is_paren := e.expression.(^ast.Paren_Expr); inner_is_paren {
-				_visit_paren_expr_iter(b, e)
-			} else {
-				_enter_node(b, e, e.id)
-				_visit_expr(b, e.expression)
-				_leave_node_no_check(b)
+			if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH) {
+				if _, inner_is_paren := e.expression.(^ast.Paren_Expr); inner_is_paren {
+					_visit_paren_expr_iter(b, e)
+					break
+				}
 			}
+			_enter_node(b, e, e.id)
+			_visit_expr(b, e.expression)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Yield_Expr:
 		if e != nil {
@@ -3544,7 +3634,7 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		}
 	case ^ast.Ts_As_Expr:
 		if e != nil {
-			if _expr_is_postfix_chain(e.expression) {
+			if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH && _expr_is_postfix_chain(e.expression)) {
 				_visit_postfix_chain_iter(b, e)
 			} else {
 				_enter_node(b, e, e.id)
@@ -3555,7 +3645,7 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		}
 	case ^ast.Ts_Satisfies_Expr:
 		if e != nil {
-			if _expr_is_postfix_chain(e.expression) {
+			if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH && _expr_is_postfix_chain(e.expression)) {
 				_visit_postfix_chain_iter(b, e)
 			} else {
 				_enter_node(b, e, e.id)
@@ -3576,7 +3666,7 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		}
 	case ^ast.Ts_Non_Null_Expr:
 		if e != nil {
-			if _expr_is_postfix_chain(e.expression) {
+			if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH && _expr_is_postfix_chain(e.expression)) {
 				_visit_postfix_chain_iter(b, e)
 			} else {
 				_enter_node(b, e, e.id)
@@ -3586,7 +3676,7 @@ _visit_expr :: proc(b: ^Semantic_Builder, expr: ast.Expr) {
 		}
 	case ^ast.Ts_Instantiation_Expr:
 		if e != nil {
-			if _expr_is_postfix_chain(e.expression) {
+			if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH && _expr_is_postfix_chain(e.expression)) {
 				_visit_postfix_chain_iter(b, e)
 			} else {
 				_enter_node(b, e, e.id)
@@ -3789,10 +3879,14 @@ _visit_jsx_expression_container_expr :: proc(b: ^Semantic_Builder, expr: ast.Exp
 }
 
 // Iterative left-spine traversal for deep `a + b + c...` Binary_Expr chains (prevents stack overflow).
-_visit_binary_expr_iter :: proc(b: ^Semantic_Builder, root: ^ast.Binary_Expr) {
-	inline_chain: [dynamic; 16]^ast.Binary_Expr
+@(cold)
+_visit_binary_expr_iter :: #force_no_inline proc(b: ^Semantic_Builder, root: ^ast.Binary_Expr) {
+	inline_chain: [16]^ast.Binary_Expr = ---
+	inline_len := 0
 	spill_chain: [dynamic]^ast.Binary_Expr
-	defer delete(spill_chain)
+	defer if len(spill_chain) > 0 {
+		delete(spill_chain)
+	}
 
 	cur: ast.Expr = root
 	for {
@@ -3802,20 +3896,38 @@ _visit_binary_expr_iter :: proc(b: ^Semantic_Builder, root: ^ast.Binary_Expr) {
 		}
 		_enter_node(b, bin, bin.id)
 		if len(spill_chain) == 0 {
-			if append(&inline_chain, bin) == 0 {
-				spill_chain = make([dynamic]^ast.Binary_Expr, 0, 64, b.allocator)
-				_, _ = append(&spill_chain, ..inline_chain[:])
-				_, _ = append(&spill_chain, bin)
+			if inline_len < len(inline_chain) {
+				#no_bounds_check inline_chain[inline_len] = bin
+				inline_len += 1
+			} else {
+				sc, err := make([dynamic]^ast.Binary_Expr, 0, 64, b.allocator)
+				if err == nil {
+					_, _ = append(&sc, ..inline_chain[:inline_len])
+					_, _ = append(&sc, bin)
+					spill_chain = sc
+				} else {
+					_leave_node_no_check(b)
+					b.had_errors = true
+					cur = nil
+					break
+				}
 			}
 		} else {
-			_, _ = append(&spill_chain, bin)
+			if _, err := append(&spill_chain, bin); err != nil {
+				_leave_node_no_check(b)
+				b.had_errors = true
+				cur = nil
+				break
+			}
 		}
 		cur = bin.left
 	}
 
-	_visit_expr(b, cur)
+	if cur != nil {
+		_visit_expr(b, cur)
+	}
 
-	chain := spill_chain[:] if len(spill_chain) > 0 else inline_chain[:]
+	chain := spill_chain[:] if len(spill_chain) > 0 else inline_chain[:inline_len]
 	for i := len(chain) - 1; i >= 0; i -= 1 {
 		bin := chain[i]
 		_visit_expr(b, bin.right)
@@ -3824,7 +3936,8 @@ _visit_binary_expr_iter :: proc(b: ^Semantic_Builder, root: ^ast.Binary_Expr) {
 }
 
 // Iterative unwrap for deeply nested `((((x))))` Paren_Expr chains.
-_visit_paren_expr_iter :: proc(b: ^Semantic_Builder, root: ^ast.Paren_Expr) {
+@(cold)
+_visit_paren_expr_iter :: #force_no_inline proc(b: ^Semantic_Builder, root: ^ast.Paren_Expr) {
 	depth := 0
 	cur: ast.Expr = root
 	for {
@@ -3902,7 +4015,7 @@ _visit_call_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Call_Expr) {
 	if expr == nil {
 		return
 	}
-	if _expr_is_postfix_chain(expr.callee) {
+	if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH && _expr_is_postfix_chain(expr.callee)) {
 		_visit_postfix_chain_iter(b, expr)
 		return
 	}
@@ -4038,7 +4151,7 @@ _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 	switch m in mem_expr {
 	case ^ast.Computed_Member_Expr:
 		if m != nil {
-			if _expr_is_postfix_chain(m.object) {
+			if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH && _expr_is_postfix_chain(m.object)) {
 				_visit_postfix_chain_iter(b, m)
 				return
 			}
@@ -4055,7 +4168,7 @@ _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 		}
 	case ^ast.Static_Member_Expr:
 		if m != nil {
-			if _expr_is_postfix_chain(m.object) {
+			if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH && _expr_is_postfix_chain(m.object)) {
 				_visit_postfix_chain_iter(b, m)
 				return
 			}
@@ -4071,7 +4184,7 @@ _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 		}
 	case ^ast.Private_Field_Expr:
 		if m != nil {
-			if _expr_is_postfix_chain(m.object) {
+			if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH && _expr_is_postfix_chain(m.object)) {
 				_visit_postfix_chain_iter(b, m)
 				return
 			}
@@ -4094,9 +4207,12 @@ _visit_member_expr :: proc(b: ^Semantic_Builder, mem_expr: ast.Member_Expr) {
 // (`a.b.c...`, `f()()()...`, `a.b().c()...`, `x!!!!...`, `x as A as B...`) in O(1) call-stack depth.
 @(cold)
 _visit_postfix_chain_iter :: #force_no_inline proc(b: ^Semantic_Builder, root: ast.Expr) {
-	inline_chain: [dynamic; 16]ast.Expr
+	inline_chain: [16]ast.Expr = ---
+	inline_len := 0
 	spill_chain: [dynamic]ast.Expr
-	defer delete(spill_chain)
+	defer if len(spill_chain) > 0 {
+		delete(spill_chain)
+	}
 
 	cur := root
 	spine: for {
@@ -4184,12 +4300,14 @@ _visit_postfix_chain_iter :: #force_no_inline proc(b: ^Semantic_Builder, root: a
 
 		pushed := false
 		if len(spill_chain) == 0 {
-			if append(&inline_chain, cur) > 0 {
+			if inline_len < len(inline_chain) {
+				#no_bounds_check inline_chain[inline_len] = cur
+				inline_len += 1
 				pushed = true
 			} else {
 				sc, make_err := make([dynamic]ast.Expr, 0, 64, b.allocator)
 				if make_err == nil {
-					if _, e1 := append(&sc, ..inline_chain[:]); e1 == nil {
+					if _, e1 := append(&sc, ..inline_chain[:inline_len]); e1 == nil {
 						if _, e2 := append(&sc, cur); e2 == nil {
 							spill_chain = sc
 							pushed = true
@@ -4219,7 +4337,7 @@ _visit_postfix_chain_iter :: #force_no_inline proc(b: ^Semantic_Builder, root: a
 		_visit_expr(b, cur)
 	}
 
-	chain := spill_chain[:] if len(spill_chain) > 0 else inline_chain[:]
+	chain := spill_chain[:] if len(spill_chain) > 0 else inline_chain[:inline_len]
 	for i := len(chain) - 1; i >= 0; i -= 1 {
 		#partial switch e in chain[i] {
 		case ^ast.Computed_Member_Expr:
@@ -4271,9 +4389,11 @@ _visit_logical_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Logical_Expr) {
 	if expr == nil {
 		return
 	}
-	if _, left_is_log := expr.left.(^ast.Logical_Expr); left_is_log {
-		_visit_logical_expr_iter(b, expr)
-		return
+	if intrinsics.unlikely(b.visit_depth >= SEMANTIC_ITER_CHAIN_DEPTH) {
+		if _, left_is_log := expr.left.(^ast.Logical_Expr); left_is_log {
+			_visit_logical_expr_iter(b, expr)
+			return
+		}
 	}
 
 	_enter_node(b, expr, expr.id)
@@ -4321,16 +4441,20 @@ _visit_logical_expr :: proc(b: ^Semantic_Builder, expr: ^ast.Logical_Expr) {
 }
 
 // Iterative left-spine traversal for deep `a && b && c...` / `a || b || c...` chains (works in all modes).
-_visit_logical_expr_iter :: proc(b: ^Semantic_Builder, root: ^ast.Logical_Expr) {
+@(cold)
+_visit_logical_expr_iter :: #force_no_inline proc(b: ^Semantic_Builder, root: ^ast.Logical_Expr) {
 	Logical_Frame :: struct {
 		expr:        ^ast.Logical_Expr,
 		saved_flags: syntax.Reference_Flags,
 		before_log:  cfg.Block_Id,
 		cond_bb:     cfg.Block_Id,
 	}
-	inline_chain: [dynamic; 16]Logical_Frame
+	inline_chain: [16]Logical_Frame = ---
+	inline_len := 0
 	spill_chain: [dynamic]Logical_Frame
-	defer delete(spill_chain)
+	defer if len(spill_chain) > 0 {
+		delete(spill_chain)
+	}
 
 	cur: ast.Expr = root
 	for {
@@ -4360,20 +4484,38 @@ _visit_logical_expr_iter :: proc(b: ^Semantic_Builder, root: ^ast.Logical_Expr) 
 			cond_bb     = cond_bb,
 		}
 		if len(spill_chain) == 0 {
-			if append(&inline_chain, frame) == 0 {
-				spill_chain = make([dynamic]Logical_Frame, 0, 64, b.allocator)
-				_, _ = append(&spill_chain, ..inline_chain[:])
-				_, _ = append(&spill_chain, frame)
+			if inline_len < len(inline_chain) {
+				#no_bounds_check inline_chain[inline_len] = frame
+				inline_len += 1
+			} else {
+				sc, err := make([dynamic]Logical_Frame, 0, 64, b.allocator)
+				if err == nil {
+					_, _ = append(&sc, ..inline_chain[:inline_len])
+					_, _ = append(&sc, frame)
+					spill_chain = sc
+				} else {
+					_leave_node_no_check(b)
+					b.had_errors = true
+					cur = nil
+					break
+				}
 			}
 		} else {
-			_, _ = append(&spill_chain, frame)
+			if _, err := append(&spill_chain, frame); err != nil {
+				_leave_node_no_check(b)
+				b.had_errors = true
+				cur = nil
+				break
+			}
 		}
 		cur = log_e.left
 	}
 
-	_visit_expr(b, cur)
+	if cur != nil {
+		_visit_expr(b, cur)
+	}
 
-	chain := spill_chain[:] if len(spill_chain) > 0 else inline_chain[:]
+	chain := spill_chain[:] if len(spill_chain) > 0 else inline_chain[:inline_len]
 	for i := len(chain) - 1; i >= 0; i -= 1 {
 		f := chain[i]
 		left_node_id := syntax.NODE_ID_NONE
@@ -4750,29 +4892,26 @@ _visit_binding_ident :: proc(b: ^Semantic_Builder, ident: ^ast.Binding_Ident) {
 	if ident == nil {
 		return
 	}
-	_enter_node(b, ident, ident.id)
+	_visit_leaf_node(b, ident, ident.id)
 	if b.check_syntax {
 		_check_binding_ident_fast(b, ident)
 	}
-	_leave_node_no_check(b)
 }
 
 _visit_ident_ref :: proc(b: ^Semantic_Builder, ident: ^ast.Ident_Ref) {
 	if ident == nil {
 		return
 	}
-	_enter_node(b, ident, ident.id)
+	_visit_leaf_node(b, ident, ident.id)
 	atom := _reference_identifier(b, ident)
 	if b.check_syntax {
 		_check_ident_ref_fast(b, ident, atom)
 	}
-	_leave_node_no_check(b)
 }
 
 _visit_ident_name :: #force_inline proc(b: ^Semantic_Builder, ident: ^ast.Ident_Name) {
 	if ident != nil && b.track_leaves {
-		_enter_node(b, ident, ident.id)
-		_leave_node_no_check(b)
+		_visit_leaf_node(b, ident, ident.id)
 	}
 }
 
@@ -4951,7 +5090,7 @@ _visit_ts_type_alias_declaration :: proc(b: ^Semantic_Builder, decl: ^ast.Ts_Typ
 	_visit_ts_type(b, decl.type_annotation)
 	_leave_scope(b)
 
-	_leave_node(b, decl)
+	_leave_node_no_check(b)
 	_leave_ambient(b, decl.declare)
 }
 
@@ -4983,11 +5122,11 @@ _visit_ts_interface_declaration :: proc(b: ^Semantic_Builder, decl: ^ast.Ts_Inte
 		for sig in decl.body.body {
 			_visit_ts_signature(b, sig)
 		}
-		_leave_node(b, decl.body)
+		_leave_node_no_check(b)
 	}
 	_leave_scope(b)
 
-	_leave_node(b, decl)
+	_leave_node_no_check(b)
 	_leave_ambient(b, decl.declare)
 }
 
@@ -5002,7 +5141,7 @@ _visit_ts_interface_heritage :: proc(b: ^Semantic_Builder, h: ^ast.Ts_Interface_
 	if h.type_arguments != nil {
 		_visit_ts_type_param_inst(b, h.type_arguments)
 	}
-	_leave_node(b, h)
+	_leave_node_no_check(b)
 }
 
 _visit_ts_class_implements :: proc(b: ^Semantic_Builder, impl: ^ast.Ts_Class_Implements) {
@@ -5016,7 +5155,7 @@ _visit_ts_class_implements :: proc(b: ^Semantic_Builder, impl: ^ast.Ts_Class_Imp
 	if impl.type_arguments != nil {
 		_visit_ts_type_param_inst(b, impl.type_arguments)
 	}
-	_leave_node(b, impl)
+	_leave_node_no_check(b)
 }
 
 _visit_ts_module_declaration :: proc(b: ^Semantic_Builder, decl: ^ast.Ts_Module_Declaration) {
@@ -5141,7 +5280,7 @@ _visit_ts_signature :: proc(b: ^Semantic_Builder, sig: ast.Ts_Signature) {
 			if s.type_annotation != nil {
 				_visit_ts_type_annotation(b, s.type_annotation)
 			}
-			_leave_node(b, s)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Call_Signature_Declaration:
 		if s != nil {
@@ -5160,7 +5299,7 @@ _visit_ts_signature :: proc(b: ^Semantic_Builder, sig: ast.Ts_Signature) {
 				_visit_ts_type_annotation(b, s.return_type)
 			}
 			_leave_scope(b)
-			_leave_node(b, s)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Construct_Signature_Declaration:
 		if s != nil {
@@ -5176,7 +5315,7 @@ _visit_ts_signature :: proc(b: ^Semantic_Builder, sig: ast.Ts_Signature) {
 				_visit_ts_type_annotation(b, s.return_type)
 			}
 			_leave_scope(b)
-			_leave_node(b, s)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Method_Signature:
 		if s != nil {
@@ -5200,7 +5339,7 @@ _visit_ts_signature :: proc(b: ^Semantic_Builder, sig: ast.Ts_Signature) {
 				_visit_ts_type_annotation(b, s.return_type)
 			}
 			_leave_scope(b)
-			_leave_node(b, s)
+			_leave_node_no_check(b)
 		}
 	}
 }
@@ -5216,13 +5355,13 @@ _visit_ts_index_signature :: proc(b: ^Semantic_Builder, sig: ^ast.Ts_Index_Signa
 			if p.type_annotation != nil {
 				_visit_ts_type_annotation(b, p.type_annotation)
 			}
-			_leave_node(b, p)
+			_leave_node_no_check(b)
 		}
 	}
 	if sig.type_annotation != nil {
 		_visit_ts_type_annotation(b, sig.type_annotation)
 	}
-	_leave_node(b, sig)
+	_leave_node_no_check(b)
 }
 
 _visit_ts_this_param :: proc(b: ^Semantic_Builder, tp: ^ast.Ts_This_Parameter) {
@@ -5233,7 +5372,7 @@ _visit_ts_this_param :: proc(b: ^Semantic_Builder, tp: ^ast.Ts_This_Parameter) {
 	if tp.type_annotation != nil {
 		_visit_ts_type_annotation(b, tp.type_annotation)
 	}
-	_leave_node(b, tp)
+	_leave_node_no_check(b)
 }
 
 _visit_ts_type_annotation :: #force_inline proc(b: ^Semantic_Builder, ann: ast.Ts_Type) {
@@ -5429,7 +5568,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 			_visit_ts_type(b, t.true_type)
 			_leave_scope(b)
 			_visit_ts_type(b, t.false_type)
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Constructor_Type:
 		if t != nil {
@@ -5445,7 +5584,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 				_visit_ts_type_annotation(b, t.return_type)
 			}
 			_leave_scope(b)
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Function_Type:
 		if t != nil {
@@ -5464,7 +5603,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 				_visit_ts_type_annotation(b, t.return_type)
 			}
 			_leave_scope(b)
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Import_Type:
 		_visit_ts_import_type(b, t)
@@ -5473,7 +5612,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 			_enter_node(b, t, t.id)
 			_visit_ts_type(b, t.object_type)
 			_visit_ts_type(b, t.index_type)
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Infer_Type:
 		if t != nil {
@@ -5487,7 +5626,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 			for sub in t.types {
 				_visit_ts_type(b, sub)
 			}
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Literal_Type:
 		if t != nil {
@@ -5495,30 +5634,32 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 			switch lit in t.literal {
 			case ^ast.Boolean_Literal:
 				if lit != nil {
-					_enter_node(b, lit, lit.id)
-					_leave_node(b, lit)
+					_visit_leaf_node(b, lit, lit.id)
 				}
 			case ^ast.Numeric_Literal:
 				if lit != nil {
-					_enter_node(b, lit, lit.id)
-					_leave_node(b, lit)
+					_visit_leaf_node(b, lit, lit.id)
+					if b.check_syntax {
+						_check_number_literal(b, lit)
+					}
 				}
 			case ^ast.BigInt_Literal:
 				if lit != nil {
-					_enter_node(b, lit, lit.id)
-					_leave_node(b, lit)
+					_visit_leaf_node(b, lit, lit.id)
 				}
 			case ^ast.String_Literal:
 				if lit != nil {
-					_enter_node(b, lit, lit.id)
-					_leave_node(b, lit)
+					_visit_leaf_node(b, lit, lit.id)
+					if b.check_syntax {
+						_check_string_literal(b, lit)
+					}
 				}
 			case ^ast.Template_Literal:
 				_visit_template_literal(b, lit)
 			case ^ast.Unary_Expr:
 				_visit_expr(b, lit)
 			}
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Mapped_Type:
 		if t != nil {
@@ -5534,32 +5675,33 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 				_visit_ts_type(b, t.type_annotation)
 			}
 			_leave_scope(b)
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Named_Tuple_Member:
 		if t != nil {
 			_enter_node(b, t, t.id)
 			_visit_ident_name(b, t.label)
 			_visit_ts_tuple_elem(b, t.element_type)
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Parenthesized_Type:
 		if t != nil {
 			_enter_node(b, t, t.id)
 			_visit_ts_type(b, t.type_annotation)
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Template_Literal_Type:
 		if t != nil {
 			_enter_node(b, t, t.id)
-			for &q in t.quasis {
-				_enter_node(b, &q, q.id)
-				_leave_node(b, &q)
+			if b.track_leaves {
+				for &q in t.quasis {
+					_visit_leaf_node(b, &q, q.id)
+				}
 			}
 			for sub in t.types {
 				_visit_ts_type(b, sub)
 			}
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Tuple_Type:
 		if t != nil {
@@ -5567,7 +5709,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 			for el in t.element_types {
 				_visit_ts_tuple_elem(b, el)
 			}
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Type_Literal:
 		if t != nil {
@@ -5575,13 +5717,13 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 			for m in t.members {
 				_visit_ts_signature(b, m)
 			}
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Type_Operator:
 		if t != nil {
 			_enter_node(b, t, t.id)
 			_visit_ts_type(b, t.type_annotation)
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Type_Predicate:
 		if t != nil {
@@ -5591,8 +5733,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 				_visit_ident_name(b, pn)
 			case ^ast.Ts_This_Type:
 				if pn != nil {
-					_enter_node(b, pn, pn.id)
-					_leave_node(b, pn)
+					_visit_leaf_node(b, pn, pn.id)
 				}
 			}
 			if t.type_annotation != nil {
@@ -5611,8 +5752,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 				_visit_ts_qualified_name(b, en)
 			case ^ast.This_Expr:
 				if en != nil {
-					_enter_node(b, en, en.id)
-					_leave_node(b, en)
+					_visit_leaf_node(b, en, en.id)
 				}
 			case ^ast.Ts_Import_Type:
 				b.current_reference_flags = {}
@@ -5622,7 +5762,7 @@ _visit_ts_type :: proc(b: ^Semantic_Builder, ty: ast.Ts_Type) {
 			if t.type_arguments != nil {
 				_visit_ts_type_param_inst(b, t.type_arguments)
 			}
-			_leave_node(b, t)
+			_leave_node_no_check(b)
 		}
 	case ^ast.Ts_Type_Reference:
 		if t != nil {
@@ -5675,7 +5815,7 @@ _visit_ts_tuple_elem :: proc(b: ^Semantic_Builder, el: ast.Ts_Tuple_Elem) {
 		if opt != nil {
 			_enter_node(b, opt, opt.id)
 			_visit_ts_type(b, opt.type_annotation)
-			_leave_node(b, opt)
+			_leave_node_no_check(b)
 		}
 		return
 	}
@@ -5683,7 +5823,7 @@ _visit_ts_tuple_elem :: proc(b: ^Semantic_Builder, el: ast.Ts_Tuple_Elem) {
 		if rest != nil {
 			_enter_node(b, rest, rest.id)
 			_visit_ts_type(b, rest.type_annotation)
-			_leave_node(b, rest)
+			_leave_node_no_check(b)
 		}
 		return
 	}
