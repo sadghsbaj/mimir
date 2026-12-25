@@ -1601,12 +1601,71 @@ _narrow_by_instanceof :: proc(
 		if cur_t == ct.TYPE_NEVER {
 			return ct.TYPE_NEVER
 		}
+	} else {
+		// In the false branch of `x instanceof Array`, `ReadonlyArray<T>` and tuples are also
+		// runtime `Array` instances and must be eliminated alongside mutable `Array<T>`.
+		if _, _, inst_is_arr := get_array_element_type(c, inst_t); inst_is_arr {
+			cur_t = _remove_arrays_for_instanceof_false(c, cur_t)
+			if cur_t == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+		}
 	}
 	res := _get_narrowed_type(c, cur_t, inst_t, assume_true, true)
 	if assume_true && res == ct.TYPE_NEVER && cur_t != ct.TYPE_NEVER {
 		w.hard_never = true
 	}
 	return res
+}
+
+@(private = "file", require_results)
+_remove_arrays_for_instanceof_false :: proc(c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
+	if _, _, is_arr := get_array_element_type(c, t); is_arr || ct.store_kind(&c.store, t) == .Tuple {
+		return ct.TYPE_NEVER
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil {
+			return ct.TYPE_NEVER
+		}
+		has_arr := false
+		for m in u.types {
+			if _, _, is_arr := get_array_element_type(c, m); is_arr || ct.store_kind(&c.store, m) == .Tuple {
+				has_arr = true
+				break
+			}
+		}
+		if !has_arr {
+			return t
+		}
+		snap_stack: [16]ct.Type_Id = ---
+		snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
+		}
+		out_stack: [16]ct.Type_Id = ---
+		out, out_heap := _stack_or_heap_alloc(ct.Type_Id, out_stack[:], len(snap), c.heap_alloc)
+		defer if out_heap {
+			delete(out, c.heap_alloc)
+		}
+		n := 0
+		for m in snap {
+			if _, _, is_arr := get_array_element_type(c, m); is_arr || ct.store_kind(&c.store, m) == .Tuple {
+				continue
+			}
+			out[n] = m
+			n += 1
+		}
+		if n == 0 {
+			return ct.TYPE_NEVER
+		}
+		if n == 1 {
+			return out[0]
+		}
+		res, _ := ct.make_union(&c.store, out[:n])
+		return res
+	}
+	return t
 }
 
 @(private = "file", require_results)

@@ -49,6 +49,9 @@ _check_object_expr :: proc(
 	defer _fresh_reg_diff_destroy(&fresh_diffs)
 
 	effective_ctx := narrow_contextual_object_type(c, file_id, e, contextual)
+	if ct.store_kind(&c.store, effective_ctx) == .Union {
+		effective_ctx = _refine_contextual_object_union(c, file_id, e, effective_ctx)
+	}
 
 	// Apply `ThisType<U>` contextual marker (e.g. `Methods & ThisType<State>`) to `c.cur_this_type`.
 	// Compute `obj_method_this` lazily ONLY if the object literal actually contains a method,
@@ -109,12 +112,26 @@ _check_object_expr :: proc(
 			}
 			key_atom, key_ok := _object_lit_property_key_atom(c, file_id, ast.object_property_key(pk), .Computed in pk.flags)
 			dyn_key_t := ct.TYPE_NONE
+			sym_key_t := ct.TYPE_NONE
 			if !key_ok && (.Computed in pk.flags) {
 				if key_expr, is_kexpr := ast.property_key_as_expr(ast.object_property_key(pk)); is_kexpr && key_expr != nil {
 					kt := _get_cached_node_type(c, file_id, ast.expr_id(key_expr))
 					if kt != ct.TYPE_NONE && ct.store_kind(&c.store, kt) == .Unique_Symbol {
 						key_atom = _unique_symbol_key_atom(c, kt)
 						key_ok = key_atom != str.ATOM_NONE
+						sym_key_t = kt
+					} else if kt != ct.TYPE_NONE && ct.store_literal(&c.store, kt) != nil {
+						lit := ct.store_literal(&c.store, kt)
+						if lit.kind == .String {
+							key_atom = lit.str_atom
+							key_ok = key_atom != str.ATOM_NONE
+						} else if lit.kind == .Number {
+							key_atom = intern_str(c, lit.raw_text)
+							key_ok = key_atom != str.ATOM_NONE
+						} else {
+							_check_computed_property_key_type(c, file_id, ast.expr_span(key_expr), kt)
+							dyn_key_t = kt
+						}
 					} else if kt != ct.TYPE_NONE {
 						_check_computed_property_key_type(c, file_id, ast.expr_span(key_expr), kt)
 						dyn_key_t = kt
@@ -124,6 +141,9 @@ _check_object_expr :: proc(
 			prop_ctx := _get_contextual_property_type(c, effective_ctx, key_atom) if key_ok else (
 				_get_contextual_computed_index_type(c, effective_ctx, dyn_key_t) if dyn_key_t != ct.TYPE_NONE else ct.TYPE_NONE
 			)
+			if prop_ctx == ct.TYPE_NONE && sym_key_t != ct.TYPE_NONE {
+				prop_ctx = _get_contextual_computed_index_type(c, effective_ctx, sym_key_t)
+			}
 			// Do not leak a constraint's element type (e.g. `$ZodCheck<never>[]` from naked `T` or
 			// `T["_zod"]["def"]`) onto an empty `[]` literal inside an object literal!
 			if prop_ctx != ct.TYPE_NONE && !c.in_const_context && effective_ctx != ct.TYPE_NONE {
@@ -185,6 +205,19 @@ _check_object_expr :: proc(
 			if raw_h := ct.store_header(&c.store, raw_val_t); raw_h != nil &&
 				raw_h.kind == .Object && (.Fresh_Literal in raw_h.object_flags) {
 				fresh_val_t = raw_val_t
+				// Deep excess property check for nested fresh object literals inside intersections/unions
+				// where outer relation may not re-check deep freshness. Pre-check for an actual excess
+				// property before calling `is_type_assignable_to` so we never pollute relater cache on
+				// normal property-type mismatches (preserving full nested mismatch paths!).
+				if prop_ctx != ct.TYPE_NONE && !c.in_const_context && c.diags != nil {
+					if _, is_obj_expr := ast.expr_without_parens(pk.value).(^ast.Object_Expr); is_obj_expr {
+						if _fresh_obj_has_excess_prop_for_ctx(c, raw_val_t, prop_ctx) &&
+							!is_type_assignable_to(c, raw_val_t, prop_ctx) &&
+							is_type_assignable_to(c, ct.get_regular_type(&c.store, raw_val_t), prop_ctx) {
+							_ = check_type_assignable_to(c, raw_val_t, prop_ctx, file_id, ast.expr_span(pk.value), diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+						}
+					}
+				}
 			}
 			pf: ct.Prop_Flags
 			if c.in_const_context {
@@ -207,12 +240,26 @@ _check_object_expr :: proc(
 			}
 			key_atom, key_ok := _object_lit_property_key_atom(c, file_id, pk.key, .Computed in pk.flags)
 			dyn_key_t := ct.TYPE_NONE
+			sym_key_t := ct.TYPE_NONE
 			if !key_ok && (.Computed in pk.flags) {
 				if key_expr, is_kexpr := ast.property_key_as_expr(pk.key); is_kexpr && key_expr != nil {
 					kt := _get_cached_node_type(c, file_id, ast.expr_id(key_expr))
 					if kt != ct.TYPE_NONE && ct.store_kind(&c.store, kt) == .Unique_Symbol {
 						key_atom = _unique_symbol_key_atom(c, kt)
 						key_ok = key_atom != str.ATOM_NONE
+						sym_key_t = kt
+					} else if kt != ct.TYPE_NONE && ct.store_literal(&c.store, kt) != nil {
+						lit := ct.store_literal(&c.store, kt)
+						if lit.kind == .String {
+							key_atom = lit.str_atom
+							key_ok = key_atom != str.ATOM_NONE
+						} else if lit.kind == .Number {
+							key_atom = intern_str(c, lit.raw_text)
+							key_ok = key_atom != str.ATOM_NONE
+						} else {
+							_check_computed_property_key_type(c, file_id, ast.expr_span(key_expr), kt)
+							dyn_key_t = kt
+						}
 					} else if kt != ct.TYPE_NONE {
 						_check_computed_property_key_type(c, file_id, ast.expr_span(key_expr), kt)
 						dyn_key_t = kt
@@ -222,6 +269,9 @@ _check_object_expr :: proc(
 			prop_ctx := _get_contextual_property_type(c, effective_ctx, key_atom) if key_ok else (
 				_get_contextual_computed_index_type(c, effective_ctx, dyn_key_t) if dyn_key_t != ct.TYPE_NONE else ct.TYPE_NONE
 			)
+			if prop_ctx == ct.TYPE_NONE && sym_key_t != ct.TYPE_NONE {
+				prop_ctx = _get_contextual_computed_index_type(c, effective_ctx, sym_key_t)
+			}
 
 			// Object literal methods/getters/setters bind `this` to `obj_method_this`.
 			if obj_method_this == ct.TYPE_NONE {
@@ -506,6 +556,31 @@ _check_object_expr :: proc(
 	if has_spread {
 		ct.store_header(&c.store, obj_id).object_flags += {.Contains_Spread}
 		ct.store_header(&c.store, obj_id).object_flags -= {.Fresh_Literal}
+		// TS2353: Explicitly written own literal properties in an object literal with spread
+		// (`{ a: 1, ...x, z: 3 }`) still undergo excess-property checking against the contextual target,
+		// EXCEPT inside type assertions (`{ ...ctx, k: v } as T`) or when `obj_id` doesn't even match
+		// the target structurally (e.g. speculative 1st overload `KyselyConfig` in an overloaded call!).
+		if !c.in_const_context && c.diags != nil && effective_ctx != ct.TYPE_NONE && !has_any_spread &&
+			!_expr_in_type_assertion(c, file_id, e.id) &&
+			!_expr_in_overloaded_call_arg(c, file_id, e.id) {
+			cur_own := own_keys_slice(own_keys_stack[:], own_keys_len, &own_keys_heap)
+			if len(cur_own) > 0 && _target_allows_own_spread_excess_check(c, effective_ctx) &&
+				is_type_assignable_to(c, obj_id, effective_ctx) {
+				for ok_entry in cur_own {
+					if _get_contextual_property_type(c, effective_ctx, ok_entry.name) == ct.TYPE_NONE {
+						emit_diag(
+							c,
+							file_id,
+							ok_entry.span,
+							diag.DIAG_T_EXCESS_PROPERTY,
+							"excess_property",
+							type_string(c, effective_ctx),
+							prop_display_name(c, ok_entry.name),
+						)
+					}
+				}
+			}
+		}
 	}
 	ct.store_object(&c.store, obj_id).regular_type = reg_id
 	if len(generic_spreads) > 0 {
@@ -1294,7 +1369,10 @@ _check_array_expr :: proc(
 	for raw_el, i in e.elements {
 		elem_ctx := ctx_arr_elem
 		if has_ctx_tuple {
-			if tup_el_ctx := _extract_contextual_tuple_elem(c, contextual, ctx_tuple, elem_count, i); tup_el_ctx != ct.TYPE_NONE {
+			cur_tup_idx := stack_elem_len if use_stack_elems else len(elem_types_dyn)
+			remaining_after := elem_count - i - 1
+			eff_total := cur_tup_idx + 1 + remaining_after
+			if tup_el_ctx := _extract_contextual_tuple_elem(c, contextual, ctx_tuple, eff_total, cur_tup_idx); tup_el_ctx != ct.TYPE_NONE {
 				elem_ctx = tup_el_ctx
 			}
 		}
@@ -1392,12 +1470,10 @@ _check_array_expr :: proc(
 				if raw_h := ct.store_header(&c.store, raw_et); raw_h != nil &&
 					raw_h.kind == .Object && (.Fresh_Literal in raw_h.object_flags) {
 					et = raw_et
-					// For numeric-index-only contextual objects (`{ [n: number]: { a; b } }`),
-					// check excess properties directly on the fresh object-literal element
-					// (`arrayLiterals.ts` TS2353) since index-signature relation skips `check_excess`.
+					// Check excess properties directly on fresh object-literal elements against `elem_ctx`
+					// (BCT or Array<T> relation can otherwise drop freshness before checking elements!).
 					if !want_tuple && c.diags != nil {
-						if _, _, ctx_is_arr := get_array_element_type(c, contextual); !ctx_is_arr &&
-							ct.store_kind(&c.store, contextual) == .Object {
+						if _, is_obj_el := ast.expr_without_parens(el).(^ast.Object_Expr); is_obj_el {
 							if !is_type_assignable_to(c, raw_et, elem_ctx) &&
 								is_type_assignable_to(c, ct.get_regular_type(&c.store, raw_et), elem_ctx) {
 								_ = check_type_assignable_to(c, raw_et, elem_ctx, file_id, ast.expr_span(el), diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
@@ -1666,7 +1742,14 @@ _get_contextual_property_type :: proc(c: ^Checker, ctx: ct.Type_Id, prop: str.At
 		if p, ok := get_property_of_type(c, ctx, prop); ok {
 			return p.type_id
 		}
-		if _expr_is_numeric_prop_name(atom_str(c, prop)) {
+		prop_name := atom_str(c, prop)
+		if _is_unique_symbol_key_str(prop_name) {
+			if idx_v, ok := get_index_value_of_type(c, ctx, ct.TYPE_ES_SYMBOL); ok {
+				return idx_v
+			}
+			return ct.TYPE_NONE
+		}
+		if _expr_is_numeric_prop_name(prop_name) {
 			if idx_v, ok := get_index_value_of_type(c, ctx, ct.TYPE_NUMBER); ok {
 				return idx_v
 			}
@@ -2656,5 +2739,330 @@ _can_subtype_reduce_union_pair :: proc(c: ^Checker, sub, sup: ct.Type_Id) -> boo
 		return false
 	}
 	return is_type_subtype_of(c, sub, sup)
+}
+
+// Refine a contextual union type for an object literal using:
+// 1. Template literal values (`d: `${"s"}``, `href: `2${undefined}332132``)
+// 2. Explicit `undefined` property values (`disc: undefined` eliminates required non-nullable `disc: true`)
+// 3. Missing required unit/discriminant properties (`{ cb: n => ... }` eliminates `{ disc: true; cb: ... }`)
+@(private = "file", require_results)
+_refine_contextual_object_union :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.Object_Expr,
+	ctx_union: ct.Type_Id,
+) -> ct.Type_Id {
+	if e == nil || ctx_union == ct.TYPE_NONE || ct.store_kind(&c.store, ctx_union) != .Union {
+		return ctx_union
+	}
+	u := ct.store_union(&c.store, ctx_union)
+	if u == nil || len(u.types) < 2 {
+		return ctx_union
+	}
+	u_stack: [16]ct.Type_Id = ---
+	members, u_heap := _stack_or_heap_copy(u.types, u_stack[:], c.heap_alloc)
+	defer if u_heap {
+		delete(members, c.heap_alloc)
+	}
+	keep_stack: [16]bool = ---
+	keep, k_heap := _stack_or_heap_alloc(bool, keep_stack[:], len(members), c.heap_alloc)
+	defer if k_heap {
+		delete(keep, c.heap_alloc)
+	}
+	for i in 0 ..< len(keep) {
+		keep[i] = true
+	}
+
+	has_spread := false
+	present_keys_stack: [16]str.Atom = ---
+	present_keys_len := 0
+	present_keys_heap: [dynamic]str.Atom
+	defer if present_keys_heap.allocator.procedure != nil {
+		delete(present_keys_heap)
+	}
+	add_present := proc(k: str.Atom, stack: []str.Atom, slen: ^int, heap: ^[dynamic]str.Atom, alloc: mem.Allocator) {
+		if k == str.ATOM_NONE {
+			return
+		}
+		if heap.allocator.procedure != nil {
+			_, _ = append(heap, k)
+			return
+		}
+		if slen^ < len(stack) {
+			stack[slen^] = k
+			slen^ += 1
+		} else {
+			heap^, _ = make([dynamic]str.Atom, 0, len(stack) * 2, alloc)
+			for prev in stack {
+				_, _ = append(heap, prev)
+			}
+			_, _ = append(heap, k)
+		}
+	}
+
+	narrowed := false
+	for pk in e.properties {
+		if _, is_sp := pk.(^ast.Spread_Element); is_sp {
+			has_spread = true
+			continue
+		}
+		if op, is_op := pk.(^ast.Object_Property); is_op && op != nil {
+			key_atom, key_ok := _object_lit_property_key_atom(c, file_id, ast.object_property_key(op), .Computed in op.flags)
+			if !key_ok {
+				continue
+			}
+			add_present(key_atom, present_keys_stack[:], &present_keys_len, &present_keys_heap, c.heap_alloc)
+			val_unw := ast.expr_without_parens(op.value)
+			if tl, is_tl := val_unw.(^ast.Template_Literal); is_tl && tl != nil {
+				// Evaluate template literal speculatively in const context without diagnostics
+				// so evaluatable templates like `${"s"}` yield literal `"s"` for union discrimination.
+				save_diags := c.diags
+				save_const := c.in_const_context
+				c.diags = nil
+				c.in_const_context = true
+				tl_t := check_expr(c, file_id, op.value)
+				c.in_const_context = save_const
+				c.diags = save_diags
+				if tl_t != ct.TYPE_NONE && tl_t != ct.TYPE_ANY && tl_t != ct.TYPE_ERROR {
+					lit_check_t := tl_t
+					for m, mi in members {
+						if !keep[mi] {
+							continue
+						}
+						mf := ct.store_flags(&c.store, m)
+						if (mf & (ct.TYPE_FLAGS_NULLABLE | ct.TYPE_FLAGS_PRIMITIVE)) != {} {
+							keep[mi] = false
+							narrowed = true
+							continue
+						}
+						if mp, has_mp := get_property_of_type(c, m, key_atom); has_mp {
+							mp_t := mp.type_id
+							if (.Optional in mp.flags) && c.opts.strict_null_checks {
+								mp_t, _ = ct.make_union2(&c.store, mp_t, ct.TYPE_UNDEFINED)
+							}
+							if !is_type_assignable_to(c, lit_check_t, mp_t) {
+								keep[mi] = false
+								narrowed = true
+							}
+						}
+					}
+				}
+			} else if ir, is_ir := val_unw.(^ast.Ident_Ref); is_ir && ir != nil && ir.name == "undefined" && c.opts.strict_null_checks {
+				for m, mi in members {
+					if !keep[mi] {
+						continue
+					}
+					if mp, has_mp := get_property_of_type(c, m, key_atom); has_mp {
+						if (.Optional not_in mp.flags) && !is_type_assignable_to(c, ct.TYPE_UNDEFINED, mp.type_id) {
+							keep[mi] = false
+							narrowed = true
+						}
+					}
+				}
+			}
+		} else if om, is_om := pk.(^ast.Object_Method_Property); is_om && om != nil {
+			if key_atom, key_ok := _object_lit_property_key_atom(c, file_id, om.key, .Computed in om.flags); key_ok {
+				add_present(key_atom, present_keys_stack[:], &present_keys_len, &present_keys_heap, c.heap_alloc)
+			}
+		}
+	}
+
+	// Missing required discriminant properties: if `!has_spread`, eliminate union members that require
+	// a unit/discriminant property absent from this object literal (e.g. `f({ cb: n => ... })` against
+	// `{ disc: true; cb: (s: string) => void } | { disc?: false; cb: (n: number) => void }`).
+	if !has_spread {
+		present := present_keys_heap[:] if present_keys_heap.allocator.procedure != nil else present_keys_stack[:present_keys_len]
+		for m, mi in members {
+			if !keep[mi] || ct.store_kind(&c.store, m) != .Object {
+				continue
+			}
+			ensure_object_members_resolved(c, m)
+			mobj := ct.store_object(&c.store, m)
+			if mobj == nil {
+				continue
+			}
+			for mp in ct.object_props(&c.store, mobj) {
+				if .Optional in mp.flags {
+					continue
+				}
+				mpf := ct.store_flags(&c.store, mp.type_id)
+				if (mpf & (ct.TYPE_FLAGS_UNIT | ct.Type_Flags{.Boolean})) == {} {
+					continue
+				}
+				found := false
+				for pk_atom in present {
+					if pk_atom == mp.name {
+						found = true
+						break
+					}
+				}
+				if !found {
+					keep[mi] = false
+					narrowed = true
+					break
+				}
+			}
+		}
+	}
+
+	if !narrowed {
+		return ctx_union
+	}
+	kept_stack: [16]ct.Type_Id = ---
+	kept, kept_heap := _stack_or_heap_alloc(ct.Type_Id, kept_stack[:], len(members), c.heap_alloc)
+	defer if kept_heap {
+		delete(kept, c.heap_alloc)
+	}
+	kn := 0
+	for m, mi in members {
+		if keep[mi] {
+			kept[kn] = m
+			kn += 1
+		}
+	}
+	if kn == 0 || kn == len(members) {
+		return ctx_union
+	}
+	if kn == 1 {
+		return kept[0]
+	}
+	res, _ := ct.make_union(&c.store, kept[:kn])
+	return res
+}
+
+@(private = "file", require_results)
+_target_allows_own_spread_excess_check :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 4 || t == ct.TYPE_NONE || t == ct.TYPE_ANY || t == ct.TYPE_UNKNOWN || t == ct.TYPE_ERROR {
+		return false
+	}
+	tk := ct.store_kind(&c.store, t)
+	if tk == .Object {
+		ensure_object_members_resolved(c, t)
+		obj := ct.store_object(&c.store, t)
+		if obj == nil {
+			return false
+		}
+		if len(ct.object_index_infos(&c.store, obj)) > 0 {
+			return false
+		}
+		return len(ct.object_props(&c.store, obj)) > 0
+	}
+	if tk == .Intersection {
+		if inter := ct.store_intersection(&c.store, t); inter != nil {
+			any_concrete := false
+			for m in inter.types {
+				if ct.store_kind(&c.store, m) == .Object {
+					ensure_object_members_resolved(c, m)
+					if mo := ct.store_object(&c.store, m); mo != nil {
+						if len(ct.object_index_infos(&c.store, mo)) > 0 {
+							return false
+						}
+						if len(ct.object_props(&c.store, mo)) > 0 {
+							any_concrete = true
+						}
+					}
+				} else if !_target_allows_own_spread_excess_check(c, m, depth + 1) {
+					return false
+				}
+			}
+			return any_concrete
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_in_type_assertion :: proc(c: ^Checker, file_id: binder.File_Id, node_id: syntax.Node_Id) -> bool {
+	if c == nil || c.pb == nil || node_id == syntax.NODE_ID_NONE {
+		return false
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(node_id) >= len(f.parents) {
+		return false
+	}
+	cur := f.parents[node_id]
+	for _ in 0 ..< 8 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return false
+		}
+		#partial switch _ in f.nodes[cur] {
+		case ^ast.Paren_Expr:
+			if int(cur) >= len(f.parents) {
+				return false
+			}
+			cur = f.parents[cur]
+		case ^ast.Ts_As_Expr, ^ast.Ts_Type_Assertion:
+			return true
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_expr_in_overloaded_call_arg :: proc(c: ^Checker, file_id: binder.File_Id, node_id: syntax.Node_Id) -> bool {
+	if c == nil || c.pb == nil || node_id == syntax.NODE_ID_NONE {
+		return false
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(node_id) >= len(f.parents) {
+		return false
+	}
+	cur := f.parents[node_id]
+	for _ in 0 ..< 8 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return false
+		}
+		#partial switch n in f.nodes[cur] {
+		case ^ast.Paren_Expr:
+			if int(cur) >= len(f.parents) {
+				return false
+			}
+			cur = f.parents[cur]
+		case ^ast.Call_Expr:
+			if n != nil && n.callee != nil {
+				ct_t := _get_cached_node_type(c, file_id, ast.expr_id(n.callee))
+				if ct_t != ct.TYPE_NONE && ct_t != ct.TYPE_ANY && ct_t != ct.TYPE_ERROR {
+					sbuf: _Sig_Buf
+					defer _sig_buf_destroy(&sbuf)
+					_collect_signatures_buf(c, ct_t, false, &sbuf)
+					return len(_sig_buf_slice(&sbuf)) > 1
+				}
+			}
+			return false
+		case ^ast.New_Expr:
+			if n != nil && n.callee != nil {
+				ct_t := _get_cached_node_type(c, file_id, ast.expr_id(n.callee))
+				if ct_t != ct.TYPE_NONE && ct_t != ct.TYPE_ANY && ct_t != ct.TYPE_ERROR {
+					sbuf: _Sig_Buf
+					defer _sig_buf_destroy(&sbuf)
+					_collect_signatures_buf(c, ct_t, true, &sbuf)
+					return len(_sig_buf_slice(&sbuf)) > 1
+				}
+			}
+			return false
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_fresh_obj_has_excess_prop_for_ctx :: proc(c: ^Checker, fresh_obj_t: ct.Type_Id, ctx_t: ct.Type_Id) -> bool {
+	if fresh_obj_t == ct.TYPE_NONE || ctx_t == ct.TYPE_NONE || ctx_t == ct.TYPE_ANY || ctx_t == ct.TYPE_UNKNOWN {
+		return false
+	}
+	obj := ct.store_object(&c.store, fresh_obj_t)
+	if obj == nil {
+		return false
+	}
+	for p in ct.object_props(&c.store, obj) {
+		if _get_contextual_property_type(c, ctx_t, p.name) == ct.TYPE_NONE {
+			return true
+		}
+	}
+	return false
 }
 

@@ -108,6 +108,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 	case ^ast.If_Stmt:
 		if s != nil {
 			_check_truthiness_expr(c, file_id, s.test)
+			_check_uncalled_fn_in_condition(c, file_id, s.test, s.consequent, nil)
 			check_stmt(c, file_id, s.consequent)
 			check_stmt(c, file_id, s.alternate)
 		}
@@ -207,7 +208,7 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 							)
 						}
 					}
-					_bind_pattern_types(c, file_id, s.handler.param.pattern, catch_t, false, false)
+					_bind_pattern_types(c, file_id, s.handler.param.pattern, catch_t, false, true)
 				}
 				if s.handler.body != nil {
 					_check_stmt_list(c, file_id, s.handler.body.body)
@@ -596,7 +597,33 @@ _check_variable_declaration :: proc(
 						}
 					}
 				}
+				// Mark unannotated generic-call-initialized variable as resolving during initializer checking
+				// so self-referencing generic call initializers (`const res1 = fn1(() => res1)`) report TS7022 under `noImplicitAny`.
+				circ_sym := binder.SYMBOL_ID_NONE
+				prev_circ_resolving := false
+				if ann_t == ct.TYPE_NONE && c.opts.no_implicit_any && !has_pre_sym && !is_js && !vd.declare && !_is_declaration_file(c, file_id) {
+					if bi, is_bi := decl.binding.(^ast.Binding_Ident); is_bi && bi != nil {
+						if call_init, is_call_init := ast.expr_without_parens(decl.init).(^ast.Call_Expr); is_call_init && call_init != nil &&
+							_call_init_callee_is_generic(c, file_id, call_init) {
+							raw_csym := _node_symbol(c, file_id, decl.id)
+							if raw_csym == binder.SYMBOL_ID_NONE {
+								raw_csym = _node_symbol(c, file_id, bi.id)
+							}
+							if raw_csym != binder.SYMBOL_ID_NONE {
+								cs := binder.get_canonical_symbol(c.pb, raw_csym)
+								if int(cs) < len(c.resolving_value) {
+									circ_sym = cs
+									prev_circ_resolving = c.resolving_value[cs]
+									c.resolving_value[cs] = true
+								}
+							}
+						}
+					}
+				}
 				init_t := check_expr(c, file_id, decl.init, ctx_t)
+				if circ_sym != binder.SYMBOL_ID_NONE {
+					c.resolving_value[circ_sym] = prev_circ_resolving
+				}
 				if has_pre_sym {
 					c.symbol_types[pre_sym] = prev_sym_t
 				}
@@ -625,6 +652,28 @@ _check_variable_declaration :: proc(
 					var_t = widen_fresh_type(c, init_t)
 					if !c.opts.strict_null_checks {
 						var_t = _widen_non_strict_nullish_containers(c, var_t)
+						// TS7005 under `!strictNullChecks && noImplicitAny`: unannotated `var x = null`,
+						// `var x1 = undefined`, `var a = []`, `var a = [null, undefined]` widen to `any` / `any[]`.
+						if c.opts.no_implicit_any && !is_js && !vd.declare && !_is_declaration_file(c, file_id) && c.diags != nil {
+							if bi, is_bi := decl.binding.(^ast.Binding_Ident); is_bi && bi != nil {
+								widened_implicit_any := (init_t == ct.TYPE_NULL || init_t == ct.TYPE_UNDEFINED)
+								if !widened_implicit_any && _is_nullish_or_empty_array_literal_init(decl.init) {
+									if arr_el, _, is_arr := get_array_element_type(c, var_t); is_arr && arr_el == ct.TYPE_ANY {
+										widened_implicit_any = true
+									}
+								}
+								if widened_implicit_any {
+									ev_sym := _node_symbol(c, file_id, decl.id)
+									if ev_sym == binder.SYMBOL_ID_NONE {
+										ev_sym = _node_symbol(c, file_id, bi.id)
+									}
+									is_evolved := ev_sym != binder.SYMBOL_ID_NONE && _is_symbol_mutated_in_file(c, file_id, binder.get_canonical_symbol(c.pb, ev_sym))
+									if !is_evolved {
+										emit_diag(c, file_id, bi.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_var", "type annotation", type_string(c, var_t))
+									}
+								}
+							}
+						}
 					} else if init_t == ct.TYPE_UNDEFINED || init_t == ct.TYPE_NULL {
 						// Evolving `any` local (`let x = undefined; x = ...;`): allow subsequent
 						// assignments of any type while CFA tracks the evolved type at read sites.
@@ -664,13 +713,177 @@ _check_variable_declaration :: proc(
 		} else {
 			init_is_fresh_lit := false
 			if decl.init != nil {
-				#partial switch _ in ast.expr_without_parens(decl.init) {
-				case ^ast.Object_Expr, ^ast.Array_Expr:
+				unw_init := ast.expr_without_parens(decl.init)
+				#partial switch oe in unw_init {
+				case ^ast.Object_Expr:
+					init_is_fresh_lit = true
+					// TS2353: Destructuring a fresh object literal (`var { x } = { x: 1, y: 2 }`)
+					// rejects excess explicitly-written own properties when the pattern is non-empty and has no rest.
+					if decl.type_annotation == nil && c.diags != nil && oe != nil {
+						if op, is_op := decl.binding.(^ast.Object_Pattern); is_op && op != nil && len(op.properties) > 0 && op.rest == nil {
+							_check_destructuring_object_literal_excess(c, file_id, op, oe)
+						}
+					}
+				case ^ast.Array_Expr:
 					init_is_fresh_lit = true
 				}
 			}
-			_bind_pattern_types(c, file_id, decl.binding, var_t, is_const, true, vd.kind == .Var, init_is_fresh_lit, decl.type_annotation != nil)
+			src_flow_target: Flow_Target
+			src_flow_id := binder.FLOW_ID_NONE
+			if decl.init != nil && !init_is_fresh_lit {
+				src_flow_target = _extract_flow_target(c, file_id, decl.init)
+				if src_flow_target.valid {
+					if f_bind := binder.get_file(c.pb, file_id); f_bind != nil {
+						init_nid := ast.expr_id(decl.init)
+						if init_nid != syntax.NODE_ID_NONE && int(init_nid) < len(f_bind.node_flow) {
+							src_flow_id = f_bind.node_flow[init_nid]
+						}
+					}
+				}
+			}
+			_bind_pattern_types(c, file_id, decl.binding, var_t, is_const, true, vd.kind == .Var, init_is_fresh_lit, decl.type_annotation != nil, src_flow_target, src_flow_id)
 			_cache_node_type(c, file_id, decl.id, var_t)
+		}
+	}
+}
+
+@(private = "package", require_results)
+_call_init_callee_is_generic :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	call: ^ast.Call_Expr,
+) -> bool {
+	if call == nil || call.callee == nil || call.type_arguments != nil {
+		return false
+	}
+	save_diags := c.diags
+	c.diags = nil
+	c.flow_state.eval_depth += 1
+	callee_t := check_expr(c, file_id, call.callee)
+	c.flow_state.eval_depth -= 1
+	c.diags = save_diags
+	if callee_t == ct.TYPE_NONE || callee_t == ct.TYPE_ANY || callee_t == ct.TYPE_ERROR {
+		return false
+	}
+	sbuf: _Sig_Buf
+	defer _sig_buf_destroy(&sbuf)
+	_collect_signatures_buf(c, callee_t, false, &sbuf)
+	for sid in _sig_buf_slice(&sbuf) {
+		if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_nullish_or_empty_array_literal_init :: proc "contextless" (init: ast.Expr) -> bool {
+	if init == nil {
+		return false
+	}
+	arr, is_arr := ast.expr_without_parens(init).(^ast.Array_Expr)
+	if !is_arr || arr == nil {
+		return false
+	}
+	if len(arr.elements) == 0 {
+		return true
+	}
+	for raw in arr.elements {
+		el, ok := ast.array_elem_as_expr(raw)
+		if !ok || el == nil {
+			return false
+		}
+		unw := ast.expr_without_parens(el)
+		if _, is_null := unw.(^ast.Null_Literal); is_null {
+			continue
+		}
+		if ir, is_ir := unw.(^ast.Ident_Ref); is_ir && ir != nil && ir.name == "undefined" {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+_check_destructuring_object_literal_excess :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	pat: ^ast.Object_Pattern,
+	obj: ^ast.Object_Expr,
+) {
+	if pat == nil || obj == nil || len(pat.properties) == 0 || pat.rest != nil {
+		return
+	}
+	pat_keys_stack: [16]str.Atom = ---
+	pat_keys_len := 0
+	pat_keys_heap: [dynamic]str.Atom
+	defer if pat_keys_heap.allocator.procedure != nil {
+		delete(pat_keys_heap)
+	}
+	for &bp in pat.properties {
+		ka, ok := _property_key_atom(c, file_id, ast.binding_property_key(&bp), bp.computed)
+		if !ok {
+			// Dynamic computed key in destructuring pattern — cannot reject excess properties.
+			return
+		}
+		if pat_keys_heap.allocator.procedure != nil {
+			_, _ = append(&pat_keys_heap, ka)
+		} else if pat_keys_len < len(pat_keys_stack) {
+			pat_keys_stack[pat_keys_len] = ka
+			pat_keys_len += 1
+		} else {
+			pat_keys_heap, _ = make([dynamic]str.Atom, 0, len(pat_keys_stack) * 2, c.heap_alloc)
+			for prev in pat_keys_stack {
+				_, _ = append(&pat_keys_heap, prev)
+			}
+			_, _ = append(&pat_keys_heap, ka)
+		}
+	}
+	pat_keys := pat_keys_heap[:] if pat_keys_heap.allocator.procedure != nil else pat_keys_stack[:pat_keys_len]
+
+	for prop_kind in obj.properties {
+		#partial switch pk in prop_kind {
+		case ^ast.Object_Property:
+			if pk == nil {
+				continue
+			}
+			ka, ok := _property_key_atom(c, file_id, ast.object_property_key(pk), .Computed in pk.flags)
+			if !ok {
+				if .Computed in pk.flags {
+					// Computed key `[k]` in fresh object literal is not a known destructured property (TS2353).
+					emit_diag(c, file_id, pk.span, diag.DIAG_T_EXCESS_PROPERTY, "excess_property", "destructuring pattern", "[computed]")
+				}
+				continue
+			}
+			found := false
+			for pka in pat_keys {
+				if pka == ka {
+					found = true
+					break
+				}
+			}
+			if !found {
+				emit_diag(c, file_id, pk.span, diag.DIAG_T_EXCESS_PROPERTY, "excess_property", "destructuring pattern", prop_display_name(c, ka))
+			}
+		case ^ast.Object_Method_Property:
+			if pk == nil {
+				continue
+			}
+			ka, ok := _property_key_atom(c, file_id, pk.key, .Computed in pk.flags)
+			if !ok {
+				continue
+			}
+			found := false
+			for pka in pat_keys {
+				if pka == ka {
+					found = true
+					break
+				}
+			}
+			if !found {
+				emit_diag(c, file_id, pk.span, diag.DIAG_T_EXCESS_PROPERTY, "excess_property", "destructuring pattern", prop_display_name(c, ka))
+			}
 		}
 	}
 }
@@ -686,6 +899,8 @@ _bind_pattern_types :: proc(
 	is_var_decl: bool = false,
 	allow_default_missing: bool = false,
 	has_type_ann: bool = false,
+	src_flow_target: Flow_Target = {},
+	src_flow_id: binder.Flow_Id = binder.FLOW_ID_NONE,
 ) {
 	if pat == nil {
 		return
@@ -744,6 +959,7 @@ _bind_pattern_types :: proc(
 		for &prop in p.properties {
 			key_atom, key_ok := _property_key_atom(c, file_id, ast.binding_property_key(&prop), prop.computed)
 			prop_t := ct.TYPE_ANY
+			child_flow_target: Flow_Target
 			if key_ok {
 				_, _ = append(&omitted_keys, key_atom)
 				if eff_src == ct.TYPE_ANY || eff_src == ct.TYPE_ERROR {
@@ -772,6 +988,21 @@ _bind_pattern_types :: proc(
 					}
 					prop_t = ct.TYPE_ERROR
 				}
+				// Inherit control-flow narrowing on destructured object properties (`if (o.bar && o.nested.b) { const { bar, nested: { b } } = o; }`).
+				if src_flow_target.valid && src_flow_id != binder.FLOW_ID_NONE && int(src_flow_target.prop_len) < MAX_FLOW_PROP_CHAIN {
+					child_flow_target = src_flow_target
+					child_flow_target.prop_chain[child_flow_target.prop_len] = key_atom
+					child_flow_target.prop_syms[child_flow_target.prop_len] = binder.SYMBOL_ID_NONE
+					child_flow_target.prop_len += 1
+					if prop_t != ct.TYPE_ANY && prop_t != ct.TYPE_ERROR && prop_t != ct.TYPE_NONE {
+						if f_bind := binder.get_file(c.pb, file_id); f_bind != nil {
+							narrowed := _run_flow_walk(c, file_id, f_bind, src_flow_id, child_flow_target, prop_t)
+							if narrowed != ct.TYPE_NONE && narrowed != ct.TYPE_ERROR && narrowed != ct.TYPE_SILENT_NEVER {
+								prop_t = narrowed
+							}
+						}
+					}
+				}
 			} else if prop.computed {
 				if key_expr, is_kexpr := ast.property_key_as_expr(ast.binding_property_key(&prop)); is_kexpr && key_expr != nil {
 					kt := _get_cached_node_type(c, file_id, ast.expr_id(key_expr))
@@ -783,7 +1014,7 @@ _bind_pattern_types :: proc(
 					}
 				}
 			}
-			_bind_pattern_types(c, file_id, prop.value, prop_t, is_const, report_errors, is_var_decl, false, has_type_ann)
+			_bind_pattern_types(c, file_id, prop.value, prop_t, is_const, report_errors, is_var_decl, false, has_type_ann, child_flow_target, src_flow_id)
 		}
 
 		if p.rest != nil {

@@ -684,7 +684,7 @@ _extract_flow_target :: proc(
 	#partial switch _ in expr {
 	case ^ast.Ident_Ref, ^ast.This_Expr, ^ast.Super_Expr, ^ast.Import_Meta, ^ast.New_Target,
 	     ^ast.Assignment_Expr, ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr,
-	     ^ast.Private_Field_Expr, ^ast.Paren_Expr, ^ast.Ts_Non_Null_Expr, ^ast.Chain_Expr:
+	     ^ast.Private_Field_Expr, ^ast.Paren_Expr, ^ast.Ts_Non_Null_Expr, ^ast.Chain_Expr, ^ast.Sequence_Expr:
 	case:
 		return {}
 	}
@@ -732,6 +732,11 @@ _extract_flow_target_uncached :: proc(
 	#partial switch e in expr {
 	case ^ast.Paren_Expr:
 		return _extract_flow_target(c, file_id, e.expression) if e != nil else {}
+	case ^ast.Sequence_Expr:
+		if e != nil && len(e.expressions) > 0 {
+			return _extract_flow_target(c, file_id, e.expressions[len(e.expressions) - 1])
+		}
+		return {}
 	case ^ast.Ts_Non_Null_Expr:
 		return _extract_flow_target(c, file_id, e.expression) if e != nil else {}
 	case ^ast.Chain_Expr:
@@ -824,6 +829,32 @@ _extract_flow_target_uncached :: proc(
 			base.prop_syms[base.prop_len] = binder.SYMBOL_ID_NONE
 			base.prop_len += 1
 			return base
+		}
+		// Constant enum member or readonly const object property key (`m[E.A]` where `enum E { A, B }`).
+		if sm, is_sm := ast.expr_without_parens(e.expression).(^ast.Static_Member_Expr); is_sm && sm != nil && !sm.optional {
+			if obj_ir, is_ir := ast.expr_without_parens(sm.object).(^ast.Ident_Ref); is_ir && obj_ir != nil {
+				if o_atom, in_pb := lookup_pb_atom(c, obj_ir.name); in_pb {
+					o_sym := binder.resolve_name(c.pb, file_id, obj_ir.id, o_atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+					if o_sym != binder.SYMBOL_ID_NONE {
+						canon_o := binder.get_canonical_symbol(c.pb, o_sym)
+						if osym := binder.get_symbol(c.pb, canon_o); osym != nil {
+							is_enum := (.Regular_Enum in osym.flags) || (.Const_Enum in osym.flags)
+							is_const_obj := .Const_Variable in osym.flags
+							if (is_enum || is_const_obj) && (int(canon_o) >= len(c.resolving_value) || !c.resolving_value[canon_o]) {
+								obj_t := get_type_of_symbol(c, canon_o)
+								if prop, has_p := get_property_of_type(c, obj_t, intern_str(c, sm.property.name)); has_p && (is_enum || (.Readonly in prop.flags)) {
+									if ld := ct.store_literal(&c.store, prop.type_id); ld != nil && (ld.kind == .String || ld.kind == .Number) {
+										base.prop_chain[base.prop_len] = ld.str_atom if ld.kind == .String else intern_str(c, ld.raw_text)
+										base.prop_syms[base.prop_len] = binder.SYMBOL_ID_NONE
+										base.prop_len += 1
+										return base
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 		// TS 5.5 control-flow narrowing for constant indexed accesses `obj[k]` (including chained
 		// accesses like `oldChild[DOM_STASH][2]` where `DOM_STASH` is a local or imported `const`).

@@ -78,10 +78,16 @@ _try_check_iife_call :: proc(
 	if (contextual == ct.TYPE_NONE || return_type != nil) && _all_formal_params_annotated(formal_params) {
 		return ct.TYPE_NONE, false
 	}
+	has_spread_arg := false
 	for arg in e.arguments {
 		if _, is_spread := arg.(^ast.Spread_Element); is_spread {
-			return ct.TYPE_NONE, false
+			has_spread_arg = true
+			break
 		}
+	}
+	// If there is a spread argument and the IIFE has NO rest parameter and no unannotated params, let normal call handle it.
+	if has_spread_arg && formal_params.rest == nil && _all_formal_params_annotated(formal_params) {
+		return ct.TYPE_NONE, false
 	}
 
 	n_args := len(e.arguments)
@@ -90,31 +96,85 @@ _try_check_iife_call :: proc(
 	defer if arg_heap {
 		delete(arg_types, c.heap_alloc)
 	}
-	ctx_param_stack: [8]ct.Param_Info = ---
-	ctx_params, ctx_heap := _stack_or_heap_alloc(ct.Param_Info, ctx_param_stack[:], n_args, c.heap_alloc)
-	defer if ctx_heap {
-		delete(ctx_params, c.heap_alloc)
-	}
+	ctx_params_dyn, _ := make([dynamic]ct.Param_Info, 0, n_args + 2, c.heap_alloc)
+	defer delete(ctx_params_dyn)
 
+	has_ctx_rest := false
 	for arg, i in e.arguments {
+		if sp_el, is_sp := arg.(^ast.Spread_Element); is_sp && sp_el != nil {
+			st := check_expr(c, file_id, sp_el.argument)
+			arg_types[i] = st
+			elem_t := ct.TYPE_ANY
+			if arr_el, _, is_arr := get_array_element_type(c, st); is_arr {
+				elem_t = arr_el
+			} else if ct.store_kind(&c.store, st) == .Tuple {
+				if tup := ct.store_tuple(&c.store, st); tup != nil && !has_ctx_rest {
+					all_fixed := true
+					for tf in tup.elem_flags {
+						if (.Rest in tf) || (.Variadic in tf) {
+							all_fixed = false
+							break
+						}
+					}
+					if all_fixed {
+						for te in tup.elem_types {
+							_, _ = append(&ctx_params_dyn, ct.Param_Info{type_id = widen_fresh_type(c, te)})
+						}
+						continue
+					}
+				}
+				elem_t = _tuple_element_union(c, st)
+			} else if iter_el, is_iter := get_iterable_element_type(c, st); is_iter {
+				elem_t = iter_el
+			} else if sym_el, sym_ok := _get_symbol_iterator_element_type(c, st, false); sym_ok {
+				elem_t = sym_el
+			} else if st != ct.TYPE_ANY && st != ct.TYPE_ERROR {
+				emit_diag(c, file_id, sp_el.span, diag.DIAG_T_NOT_ITERABLE, "spread_not_iterable", "Iterable", type_string(c, st))
+			}
+			if has_ctx_rest && len(ctx_params_dyn) > 0 {
+				last := &ctx_params_dyn[len(ctx_params_dyn) - 1]
+				if cur_el, _, is_arr := get_array_element_type(c, last.type_id); is_arr {
+					u, _ := ct.make_union2(&c.store, cur_el, elem_t)
+					last.type_id = make_array_type(c, u, false)
+				}
+			} else {
+				has_ctx_rest = true
+				_, _ = append(&ctx_params_dyn, ct.Param_Info{
+					type_id = make_array_type(c, elem_t, false),
+					is_rest = true,
+				})
+			}
+			continue
+		}
 		arg_expr, is_expr := ast.argument_as_expr(arg)
 		if !is_expr || arg_expr == nil {
 			arg_types[i] = ct.TYPE_ANY
-			ctx_params[i] = ct.Param_Info{type_id = ct.TYPE_ANY}
+			if !has_ctx_rest {
+				_, _ = append(&ctx_params_dyn, ct.Param_Info{type_id = ct.TYPE_ANY})
+			}
 			continue
 		}
 		ann_t := ct.TYPE_NONE
-		if i < len(formal_params.items) && formal_params.items[i].type_annotation != nil {
+		if !has_ctx_rest && i < len(formal_params.items) && formal_params.items[i].type_annotation != nil {
 			ann_t = get_type_from_type_annotation(c, file_id, formal_params.items[i].type_annotation)
 		}
 		at := check_expr(c, file_id, arg_expr, ann_t)
 		arg_types[i] = at
 		ctx_pt := ann_t if ann_t != ct.TYPE_NONE else widen_fresh_type(c, at)
-		ctx_params[i] = ct.Param_Info{type_id = ctx_pt}
+		if has_ctx_rest && len(ctx_params_dyn) > 0 {
+			last := &ctx_params_dyn[len(ctx_params_dyn) - 1]
+			if cur_el, _, is_arr := get_array_element_type(c, last.type_id); is_arr {
+				u, _ := ct.make_union2(&c.store, cur_el, ctx_pt)
+				last.type_id = make_array_type(c, u, false)
+			}
+		} else {
+			_, _ = append(&ctx_params_dyn, ct.Param_Info{type_id = ctx_pt})
+		}
 	}
 
 	ctx_sig_id, _ := ct.store_add_signature(&c.store, ct.Signature{
-		params      = ctx_params,
+		params      = ctx_params_dyn[:],
+		has_rest    = has_ctx_rest,
 		return_type = contextual,
 	})
 
@@ -160,22 +220,24 @@ _try_check_iife_call :: proc(
 	eff_min_args: u32 = 0
 	if formal_params != nil {
 		for &p, i in formal_params.items {
-			is_opt := (.Optional in p.flags) || (p.initializer != nil) || (p.type_annotation == nil && i >= n_args)
+			is_opt := (.Optional in p.flags) || (p.initializer != nil) || (p.type_annotation == nil && (i >= n_args || has_spread_arg))
 			if !is_opt {
 				eff_min_args = u32(i + 1)
 			}
 		}
 	}
-	if u32(n_args) < eff_min_args {
+	if !has_spread_arg && u32(n_args) < eff_min_args {
 		emit_diag(c, file_id, e.span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
-	} else if !sig.has_rest && n_args > len(sig.params) {
+	} else if !sig.has_rest && !has_spread_arg && n_args > len(sig.params) {
 		excess_span := ast.argument_span(e.arguments[len(sig.params)]) if len(sig.params) < len(e.arguments) else e.span
 		emit_diag(c, file_id, excess_span, diag.DIAG_T_ARG_COUNT_MISMATCH, "arg_count_mismatch")
 	}
-	for arg, i in e.arguments {
-		if arg_expr, is_expr := ast.argument_as_expr(arg); is_expr && arg_expr != nil {
-			if pt, ok := _sig_param_type_at(c, &sig, i); ok {
-				_ = check_type_assignable_to(c, arg_types[i], pt, file_id, ast.expr_span(arg_expr), diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+	if !has_spread_arg {
+		for arg, i in e.arguments {
+			if arg_expr, is_expr := ast.argument_as_expr(arg); is_expr && arg_expr != nil {
+				if pt, ok := _sig_param_type_at(c, &sig, i); ok {
+					_ = check_type_assignable_to(c, arg_types[i], pt, file_id, ast.expr_span(arg_expr), diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+				}
 			}
 		}
 	}
@@ -305,6 +367,9 @@ _check_call_expr :: proc(
 	_check_assertion_call_explicit_type(c, file_id, e, sigs)
 
 	ret_t := _resolve_call_against_signatures(c, file_id, e.span, sigs, e.type_arguments, e.arguments, false, receiver_t, this_ok)
+	if len(sigs) == 1 && c.diags != nil && e.type_arguments == nil {
+		_check_callback_generic_rest_arity(c, file_id, sigs[0], e.arguments)
+	}
 	if ret_t == ct.TYPE_ES_SYMBOL && _is_symbol_constructor_call(e) {
 		ret_t = _maybe_synthesize_unique_symbol_call(c, file_id, e)
 	}
@@ -312,6 +377,76 @@ _check_call_expr :: proc(
 		ret_t, _ = ct.make_union2(&c.store, ret_t, ct.TYPE_UNDEFINED)
 	}
 	return ret_t
+}
+
+// Reject callback arguments requiring more fixed parameters than a target callback signature
+// with an uninstantiated generic rest tuple (`cb: (x: number, ...args: T) => void` where `T extends any[]`).
+@(private = "file")
+_check_callback_generic_rest_arity :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	call_sig_id: ct.Sig_Id,
+	args: []ast.Argument,
+) {
+	call_sig := ct.store_signature(&c.store, call_sig_id)
+	if call_sig == nil || len(call_sig.type_params) > 0 {
+		return
+	}
+	for arg, i in args {
+		arg_expr, is_expr := ast.argument_as_expr(arg)
+		if !is_expr || arg_expr == nil {
+			continue
+		}
+		unw := ast.expr_without_parens(arg_expr)
+		fn_params: ^ast.Formal_Parameters = nil
+		#partial switch fn in unw {
+		case ^ast.Arrow_Function_Expr:
+			if fn != nil {
+				fn_params = fn.params
+			}
+		case ^ast.Function_Node:
+			if fn != nil {
+				fn_params = fn.params
+			}
+		}
+		if fn_params == nil || len(fn_params.items) == 0 {
+			continue
+		}
+		pt, has_pt := _sig_param_type_at(c, call_sig, i)
+		if !has_pt || pt == ct.TYPE_NONE || pt == ct.TYPE_ANY || pt == ct.TYPE_ERROR {
+			continue
+		}
+		cb_buf: _Sig_Buf
+		defer _sig_buf_destroy(&cb_buf)
+		_collect_signatures_buf(c, pt, false, &cb_buf)
+		cb_sigs := _sig_buf_slice(&cb_buf)
+		if len(cb_sigs) != 1 {
+			continue
+		}
+		cb_sig := ct.store_signature(&c.store, cb_sigs[0])
+		if cb_sig == nil || !cb_sig.has_rest || len(cb_sig.params) == 0 {
+			continue
+		}
+		rest_t := cb_sig.params[len(cb_sig.params) - 1].type_id
+		if ct.store_kind(&c.store, rest_t) != .Type_Parameter {
+			continue
+		}
+		cb_guaranteed := len(cb_sig.params) - 1
+		if base := get_base_constraint_type(c, rest_t); base != ct.TYPE_NONE && ct.store_kind(&c.store, base) == .Tuple {
+			if tup := ct.store_tuple(&c.store, base); tup != nil {
+				cb_guaranteed += int(tup.min_length)
+			}
+		}
+		req_fixed := 0
+		for &p, pi in fn_params.items {
+			if (.Optional not_in p.flags) && p.initializer == nil {
+				req_fixed = pi + 1
+			}
+		}
+		if req_fixed > cb_guaranteed {
+			emit_diag(c, file_id, ast.expr_span(arg_expr), diag.DIAG_T_ARG_NOT_ASSIGNABLE, "arg_not_assignable", type_string(c, pt), "function with too many required parameters")
+		}
+	}
 }
 
 @(private = "file", require_results)
@@ -1992,8 +2127,15 @@ _get_symbol_iterator_element_type :: proc(
 	if len(sigs) == 0 {
 		return ct.TYPE_NONE, false
 	}
-	sig := ct.store_signature(&c.store, sigs[0])
-	if sig == nil || sig.return_type == ct.TYPE_NONE {
+	sig: ^ct.Signature = nil
+	for sid in sigs {
+		cand := ct.store_signature(&c.store, sid)
+		if cand != nil && cand.min_arg_count == 0 && cand.return_type != ct.TYPE_NONE {
+			sig = cand
+			break
+		}
+	}
+	if sig == nil {
 		return ct.TYPE_NONE, false
 	}
 	ret_t := sig.return_type

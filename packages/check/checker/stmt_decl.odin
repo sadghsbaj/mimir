@@ -6,6 +6,7 @@ import "core:strings"
 import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
+import "mimir:str"
 import "mimir:syntax"
 import binder "mimir_check:binder"
 import ct "mimir_check:types"
@@ -90,7 +91,14 @@ _check_function_declaration :: proc(
 				sym_pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
 			} else if p.initializer != nil && c.opts.strict_null_checks && param_init_t != ct.TYPE_NONE &&
 				!_type_includes_undefined(c, param_init_t) {
-				sym_pt = _strip_undefined_from_type(c, sym_pt)
+				// If an explicitly annotated parameter (`x: string | undefined = "a"`) is reassigned
+				// inside the body (`x = undefined`), preserve `undefined` in its declared symbol type
+				// while CFA narrows its entry flow type to `string`.
+				keep_declared_undef := p.type_annotation != nil && sym_id != binder.SYMBOL_ID_NONE &&
+					_is_symbol_mutated_in_file(c, file_id, binder.get_canonical_symbol(c.pb, sym_id))
+				if !keep_declared_undef {
+					sym_pt = _strip_undefined_from_type(c, sym_pt)
+				}
 			}
 			if sym_id != binder.SYMBOL_ID_NONE && int(sym_id) < len(c.symbol_types) {
 				c.symbol_types[sym_id] = sym_pt
@@ -172,6 +180,9 @@ _check_function_declaration :: proc(
 		_check_function_overloads_compat(c, file_id, fn)
 	}
 	is_gen := .Generator in fn.flags
+	if !is_method && fn.name != nil && fn.body != nil && !is_ambient_fn {
+		_attach_computed_expando_props_to_fn_decl(c, file_id, fn)
+	}
 	if explicit_ret == ct.TYPE_NONE && is_gen {
 		returns, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
 		defer delete(returns)
@@ -299,7 +310,8 @@ _check_return_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.Return_
 			_, _ = append(c.cur_inferred_returns, ct.TYPE_UNDEFINED)
 			return
 		}
-		if expected != ct.TYPE_NONE && !_return_allows_void(c, expected) {
+		if expected != ct.TYPE_NONE && !_return_allows_void(c, expected) &&
+			(c.opts.strict_null_checks || c.opts.no_implicit_returns || !is_type_assignable_to(c, ct.TYPE_UNDEFINED, expected)) {
 			emit_assign_error(c, file_id, s.span, diag.DIAG_T_TYPE_NOT_ASSIGNABLE, ct.TYPE_UNDEFINED, expected, "return_type_mismatch")
 		}
 		return
@@ -2426,20 +2438,95 @@ _is_expando_candidate_fn :: proc(c: ^Checker, init_expr: ast.Expr, ann_t: ct.Typ
 	return true
 }
 
-@(private = "package")
-_collect_expando_fn_props :: proc(
+@(private = "file", require_results)
+_extract_expando_key_atom :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,
-	vd: ^ast.Variable_Declaration,
+	lhs_expr: ast.Assign_Target,
+	var_name: string,
+) -> (str.Atom, bool) {
+	#partial switch lhs in lhs_expr {
+	case ^ast.Static_Member_Expr:
+		if lhs != nil && !lhs.optional {
+			if ir, ok := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); ok && ir != nil && ir.name == var_name && len(lhs.property.name) > 0 {
+				return intern_str(c, lhs.property.name), true
+			}
+		}
+	case ^ast.Computed_Member_Expr:
+		if lhs != nil && !lhs.optional {
+			if ir, ok := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); ok && ir != nil && ir.name == var_name {
+				unw_key := ast.expr_without_parens(lhs.expression)
+				#partial switch ke in unw_key {
+				case ^ast.String_Literal:
+					if ke != nil {
+						return intern_str(c, string(ke.value)), true
+					}
+				case ^ast.Numeric_Literal:
+					if ke != nil {
+						lt, _ := ct.make_number_literal(&c.store, ke.value)
+						if ld := ct.store_literal(&c.store, lt); ld != nil {
+							return intern_str(c, ld.raw_text), true
+						}
+					}
+				case ^ast.Template_Literal:
+					if ke != nil && len(ke.expressions) == 0 && len(ke.quasis) == 1 {
+						return intern_str(c, string(ke.quasis[0].cooked)), true
+					}
+				case ^ast.Ident_Ref:
+					if ke != nil {
+						save_diags := c.diags
+						c.diags = nil
+						c.flow_state.eval_depth += 1
+						kt := check_expr(c, file_id, lhs.expression)
+						c.flow_state.eval_depth -= 1
+						c.diags = save_diags
+						if kt != ct.TYPE_NONE && kt != ct.TYPE_ANY && kt != ct.TYPE_ERROR {
+							if ct.store_kind(&c.store, kt) == .Unique_Symbol {
+								if sa := _unique_symbol_key_atom(c, kt); sa != str.ATOM_NONE {
+									return sa, true
+								}
+							} else if ld := ct.store_literal(&c.store, kt); ld != nil {
+								if ld.kind == .String {
+									return ld.str_atom, true
+								}
+								if ld.kind == .Number {
+									return intern_str(c, ld.raw_text), true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return str.ATOM_NONE, false
+}
+
+@(private = "file")
+_collect_expando_props_after_node :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	decl_node_id: syntax.Node_Id,
 	var_name: string,
 	ann_t: ct.Type_Id,
 	expando_props: ^[dynamic; 16]ct.Prop_Info,
 ) {
 	f := binder.get_file(c.pb, file_id)
-	if f == nil || vd.id == syntax.NODE_ID_NONE || int(vd.id) >= len(f.parents) {
+	if f == nil || decl_node_id == syntax.NODE_ID_NONE || int(decl_node_id) >= len(f.parents) {
 		return
 	}
-	par_id := f.parents[vd.id]
+	stmt_node_id := decl_node_id
+	par_id := f.parents[stmt_node_id]
+	if par_id != syntax.NODE_ID_NONE && int(par_id) < len(f.nodes) {
+		if _, is_exp := f.nodes[par_id].(^ast.Export_Declaration); is_exp {
+			stmt_node_id = par_id
+			if int(stmt_node_id) < len(f.parents) {
+				par_id = f.parents[stmt_node_id]
+			} else {
+				return
+			}
+		}
+	}
 	if par_id == syntax.NODE_ID_NONE || int(par_id) >= len(f.nodes) {
 		return
 	}
@@ -2467,7 +2554,7 @@ _collect_expando_fn_props :: proc(
 	}
 	my_idx := -1
 	for st, idx in sib_stmts {
-		if ast.stmt_id(st) == vd.id {
+		if ast.stmt_id(st) == stmt_node_id {
 			my_idx = idx
 			break
 		}
@@ -2489,30 +2576,10 @@ _collect_expando_fn_props :: proc(
 		if !is_ae || ae == nil || ae.op != .Assign {
 			continue
 		}
-		prop_name := ""
-		obj_ir: ^ast.Ident_Ref
-		#partial switch lhs in ae.left {
-		case ^ast.Static_Member_Expr:
-			if lhs != nil && !lhs.optional {
-				if ir, ok := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); ok {
-					obj_ir = ir
-					prop_name = lhs.property.name
-				}
-			}
-		case ^ast.Computed_Member_Expr:
-			if lhs != nil && !lhs.optional {
-				if ir, ok := ast.expr_without_parens(lhs.object).(^ast.Ident_Ref); ok {
-					if sl, is_sl := ast.expr_without_parens(lhs.expression).(^ast.String_Literal); is_sl && sl != nil {
-						obj_ir = ir
-						prop_name = string(sl.value)
-					}
-				}
-			}
-		}
-		if obj_ir == nil || obj_ir.name != var_name || len(prop_name) == 0 {
+		prop_atom, key_ok := _extract_expando_key_atom(c, file_id, ae.left, var_name)
+		if !key_ok || prop_atom == str.ATOM_NONE {
 			continue
 		}
-		prop_atom := intern_str(c, prop_name)
 		prop_ctx := ct.TYPE_NONE
 		if ann_t != ct.TYPE_NONE {
 			if ap, found := get_property_of_type(c, ann_t, prop_atom); found {
@@ -2543,6 +2610,62 @@ _collect_expando_fn_props :: proc(
 			})
 		}
 	}
+}
+
+@(private = "file")
+_attach_computed_expando_props_to_fn_decl :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	fn: ^ast.Function_Node,
+) {
+	if fn == nil || fn.name == nil {
+		return
+	}
+	sym_id := _node_symbol(c, file_id, fn.id)
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return
+	}
+	canon_sym := binder.get_canonical_symbol(c.pb, sym_id)
+	if canon_sym == binder.SYMBOL_ID_NONE || int(canon_sym) >= len(c.symbol_types) {
+		return
+	}
+	expando_props: [dynamic; 16]ct.Prop_Info
+	_collect_expando_props_after_node(c, file_id, fn.id, fn.name.name, ct.TYPE_NONE, &expando_props)
+	if len(expando_props) == 0 {
+		return
+	}
+	cur_t := get_type_of_symbol(c, canon_sym)
+	if cur_t == ct.TYPE_NONE || cur_t == ct.TYPE_ERROR || cur_t == ct.TYPE_ANY {
+		return
+	}
+	// Only rebuild if at least one collected expando prop is not yet present on `cur_t`.
+	needs_merge := false
+	for ep in expando_props {
+		if _, found := get_property_of_type(c, cur_t, ep.name); !found {
+			needs_merge = true
+			break
+		}
+	}
+	if !needs_merge {
+		return
+	}
+	merged_t := _combine_callable_with_expando_props(c, cur_t, expando_props[:])
+	c.symbol_types[canon_sym] = merged_t
+}
+
+@(private = "package")
+_collect_expando_fn_props :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	vd: ^ast.Variable_Declaration,
+	var_name: string,
+	ann_t: ct.Type_Id,
+	expando_props: ^[dynamic; 16]ct.Prop_Info,
+) {
+	if vd == nil {
+		return
+	}
+	_collect_expando_props_after_node(c, file_id, vd.id, var_name, ann_t, expando_props)
 }
 
 @(private = "package", require_results)

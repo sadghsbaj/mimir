@@ -538,7 +538,13 @@ _check_expr_inner :: proc(
 		}
 		if e != nil && e.argument != nil {
 			if e.delegate {
-				arg_t := check_expr(c, file_id, e.argument)
+				del_ctx := ct.TYPE_NONE
+				if c.in_generator && c.cur_return_type != ct.TYPE_NONE &&
+					yield_expected != ct.TYPE_NONE && yield_expected != c.cur_return_type {
+					del_ret := contextual if contextual != ct.TYPE_NONE else ct.TYPE_ANY
+					del_ctx = make_generator_type(c, yield_expected, del_ret, next_t, c.in_async)
+				}
+				arg_t := check_expr(c, file_id, e.argument, del_ctx)
 				if arg_t == ct.TYPE_ANY || arg_t == ct.TYPE_ERROR {
 					return arg_t
 				}
@@ -778,7 +784,7 @@ _check_ident_ref :: proc(
 			}
 		}
 	}
-	if !is_local_export_alias && c.diags != nil && eff_sym != nil && (eff_sym.flags & {.Block_Scoped_Variable, .Class}) != {} && !c.flow_state.in_typeof && binder.symbol_has_decls(eff_sym) && binder.symbol_first_decl(eff_sym).file == file_id {
+	if !is_local_export_alias && c.diags != nil && eff_sym != nil && (eff_sym.flags & {.Block_Scoped_Variable, .Class, .Regular_Enum, .Const_Enum}) != {} && !c.flow_state.in_typeof && binder.symbol_has_decls(eff_sym) && binder.symbol_first_decl(eff_sym).file == file_id {
 		_check_ident_tdz(c, file_id, ref, eff_sym)
 	}
 
@@ -806,6 +812,27 @@ _check_ident_ref :: proc(
 				ref.name,
 				"'const' enums can only be used in property or index access expressions",
 			)
+		}
+	}
+
+	// TS7022: Unannotated call-initialized variable referenced directly or indirectly in its own initializer under `noImplicitAny`.
+	if c.opts.no_implicit_any && c.diags != nil && !c.flow_state.in_typeof && !_expr_is_declaration_file(c, file_id) {
+		canon_ref := binder.get_canonical_symbol(c.pb, sym_id)
+		if int(canon_ref) < len(c.resolving_value) && c.resolving_value[canon_ref] {
+			if csym := binder.get_symbol(c.pb, canon_ref); csym != nil && (csym.flags & binder.SYMBOL_VARIABLE_MASK) != {} {
+				f_cur := binder.get_file(c.pb, file_id)
+				if f_cur == nil || !_node_in_type_position(f_cur, ref.id) {
+					dref := csym.value_declaration
+					if df := binder.get_file(c.pb, dref.file); df != nil && dref.node != syntax.NODE_ID_NONE && int(dref.node) < len(df.nodes) {
+						if vd_node, is_vd := df.nodes[dref.node].(^ast.Variable_Declarator); is_vd && vd_node != nil && vd_node.type_annotation == nil && vd_node.init != nil {
+							if call_init, is_call_init := ast.expr_without_parens(vd_node.init).(^ast.Call_Expr); is_call_init &&
+								_call_init_callee_is_generic(c, dref.file, call_init) {
+								emit_diag(c, file_id, ref.span, diag.DIAG_T_IMPLICIT_ANY, "circular_var_initializer_implicit_any", "type annotation", ref.name)
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -1136,6 +1163,16 @@ _check_unary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Unary_Ex
 				type_string(c, arg_t),
 				"operator '+' cannot be applied to type 'bigint'",
 			)
+		}
+		if _, is_num_lit := ast.expr_without_parens(e.argument).(^ast.Numeric_Literal); is_num_lit {
+			if lit := ct.store_literal(&c.store, arg_t); lit != nil && lit.kind == .Number {
+				pos, _ := ct.make_number_literal(&c.store, lit.num_val)
+				if c.in_const_context {
+					return pos
+				}
+				fresh, _ := ct.make_fresh_literal(&c.store, pos)
+				return fresh
+			}
 		}
 		return ct.TYPE_NUMBER
 	case .Unary_Negation:
@@ -1613,6 +1650,9 @@ _check_logical_expr :: proc(
 	if e.op == .And || e.op == .Or {
 		_check_expr_truthiness(c, file_id, e.left, lt)
 	}
+	if e.op == .And && c.opts.strict_null_checks && c.diags != nil && !_logical_and_has_enclosing_cond_parent(c, file_id, e.id) {
+		_check_uncalled_fn_in_condition(c, file_id, e, nil, nil, false)
+	}
 	rhs_ctx := contextual
 	if (e.op == .Or || e.op == .Coalesce) && _expr_can_receive_logical_context(e.right) {
 		use_lhs_ctx := rhs_ctx == ct.TYPE_NONE
@@ -1697,6 +1737,7 @@ _check_conditional_expr :: proc(
 	}
 	test_t := check_expr(c, file_id, e.test)
 	_check_expr_truthiness(c, file_id, e.test, test_t)
+	_check_uncalled_fn_in_condition(c, file_id, e.test, nil, e.consequent)
 	t1 := check_expr(c, file_id, e.consequent, contextual)
 	t2 := check_expr(c, file_id, e.alternate, contextual)
 	if t1 != t2 && t1 != ct.TYPE_NEVER && t2 != ct.TYPE_NEVER && t1 != ct.TYPE_ANY && t2 != ct.TYPE_ANY && t1 != ct.TYPE_ERROR && t2 != ct.TYPE_ERROR {
@@ -1739,8 +1780,12 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 	}
 	is_logical_assign := syntax.assignment_op_is_logical(e.op)
 	assign_obj_t := ct.TYPE_NONE
-	lhs_t := _check_assign_target(c, file_id, e.left, is_write_only || is_logical_assign, &assign_obj_t)
-	rhs_ctx := lhs_t if (e.op == .Assign || is_logical_assign) else ct.TYPE_NONE
+	lhs_write_t := ct.TYPE_NONE
+	lhs_t := _check_assign_target(c, file_id, e.left, is_write_only || is_logical_assign, &assign_obj_t, &lhs_write_t)
+	if lhs_write_t == ct.TYPE_NONE {
+		lhs_write_t = lhs_t
+	}
+	rhs_ctx := lhs_write_t if (e.op == .Assign || is_logical_assign) else ct.TYPE_NONE
 	rhs_t: ct.Type_Id
 	if fn_rhs, is_fn_rhs := ast.expr_without_parens(e.right).(^ast.Function_Node);
 		is_fn_rhs && fn_rhs != nil && (e.op == .Assign || is_logical_assign) && assign_obj_t != ct.TYPE_NONE {
@@ -1754,17 +1799,22 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 	}
 
 	if e.op == .Assign {
-		_ = check_type_assignable_to(c, rhs_t, lhs_t, file_id, e.span)
+		if !is_type_assignable_to(c, rhs_t, lhs_write_t) &&
+			_try_widen_literal_on_compound_like_assign(c, file_id, e.left, e.right, lhs_write_t, rhs_t) {
+			return rhs_t
+		}
+		_ = check_type_assignable_to(c, rhs_t, lhs_write_t, file_id, e.span)
 		return rhs_t
 	}
 
 	// Compound assignment operators (`+=`, `-=`, etc.).
 	if e.op == .Addition {
 		if _is_all_string_like(c, lhs_t) {
+			_ = check_type_assignable_to(c, ct.TYPE_STRING, lhs_write_t, file_id, e.span)
 			return ct.TYPE_STRING
 		}
 		if _is_all_string_like(c, rhs_t) {
-			_ = check_type_assignable_to(c, ct.TYPE_STRING, lhs_t, file_id, e.span)
+			_ = check_type_assignable_to(c, ct.TYPE_STRING, lhs_write_t, file_id, e.span)
 			return ct.TYPE_STRING
 		}
 		if (ct.store_flags(&c.store, lhs_t) & ct.Type_Flags{.Any, .Error_Flag}) != {} ||
@@ -1772,9 +1822,15 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 			return lhs_t
 		}
 		if _is_all_number_like(c, lhs_t) && _is_all_number_like(c, rhs_t) {
+			if lhs_write_t != lhs_t {
+				_ = check_type_assignable_to(c, ct.TYPE_NUMBER, lhs_write_t, file_id, e.span)
+			}
 			return ct.TYPE_NUMBER
 		}
 		if _is_all_bigint_like(c, lhs_t) && _is_all_bigint_like(c, rhs_t) {
+			if lhs_write_t != lhs_t {
+				_ = check_type_assignable_to(c, ct.TYPE_BIGINT, lhs_write_t, file_id, e.span)
+			}
 			return ct.TYPE_BIGINT
 		}
 		emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "invalid_compound_add", type_string(c, lhs_t), type_string(c, rhs_t))
@@ -1838,14 +1894,14 @@ _check_assignment_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Ass
 }
 
 @(private = "package", require_results)
-_check_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target: ast.Assign_Target, is_write_only: bool, out_obj_t: ^ct.Type_Id = nil) -> ct.Type_Id {
+_check_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target: ast.Assign_Target, is_write_only: bool, out_obj_t: ^ct.Type_Id = nil, out_write_t: ^ct.Type_Id = nil) -> ct.Type_Id {
 	switch t in target {
 	case ^ast.Invalid_Expr:
 		return ct.TYPE_ERROR
 	case ^ast.Ident_Ref:
 		return _check_assign_ident_ref(c, file_id, t, is_write_only)
 	case ^ast.Static_Member_Expr:
-		return _check_assign_static_member(c, file_id, t, is_write_only, out_obj_t)
+		return _check_assign_static_member(c, file_id, t, is_write_only, out_obj_t, out_write_t)
 	case ^ast.Computed_Member_Expr:
 		return _check_assign_computed_member(c, file_id, t, out_obj_t)
 	case ^ast.Private_Field_Expr:
@@ -2486,12 +2542,23 @@ _check_ident_tdz :: proc(
 		// Class heritage `extends C` and computed property names `[C.x]` are evaluated before
 		// class initialization finishes, while body methods/static blocks/fields are deferred.
 		decl_span = dn.span
+	case ^ast.Ts_Enum_Declaration:
+		// TS2450: Block-scoped `enum` and `const enum` cannot be referenced before their declaration.
+		if dn == nil || ref.span.start >= dn.span.start || dn.declare {
+			return
+		}
+		decl_span = dn.span
 	case:
 		return
 	}
 
 	// Single integer fast-path reject (FALSE for 99.9% of identifier lookups!).
 	if ref.span.start >= decl_span.end {
+		return
+	}
+	// A `switch (x) { case 1: let x; }` discriminant evaluates in the outer scope before entering
+	// the switch block, so `let x` inside a `case` clause is NOT a TDZ violation for `switch (x)`.
+	if _is_switch_discriminant_vs_case_decl(f, ref.id, decl_ref.node) {
 		return
 	}
 
@@ -2516,7 +2583,12 @@ _check_ident_tdz :: proc(
 		return
 	}
 
-	tag := "class_used_before_declaration" if (.Class in sym.flags) else "var_used_before_declaration"
+	tag := "var_used_before_declaration"
+	if .Class in sym.flags {
+		tag = "class_used_before_declaration"
+	} else if (.Regular_Enum in sym.flags) || (.Const_Enum in sym.flags) {
+		tag = "enum_used_before_declaration"
+	}
 	emit_diag(c, file_id, ref.span, diag.DIAG_T_DEFINITE_ASSIGNMENT, tag, "initialized declaration", ref.name)
 }
 
@@ -2589,6 +2661,50 @@ _immediate_exec_container :: proc "contextless" (f: ^binder.File_Bind_Result, no
 }
 
 @(private = "file", require_results)
+_is_switch_discriminant_vs_case_decl :: proc "contextless" (
+	f: ^binder.File_Bind_Result,
+	ref_id: syntax.Node_Id,
+	decl_id: syntax.Node_Id,
+) -> bool {
+	if f == nil || ref_id == syntax.NODE_ID_NONE || decl_id == syntax.NODE_ID_NONE {
+		return false
+	}
+	cur := ref_id
+	for _ in 0 ..< 32 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.parents) {
+			return false
+		}
+		pid := f.parents[cur]
+		if pid == syntax.NODE_ID_NONE || int(pid) >= len(f.nodes) {
+			return false
+		}
+		if sw, is_sw := f.nodes[pid].(^ast.Switch_Stmt); is_sw && sw != nil && sw.discriminant != nil {
+			if ast.expr_id(sw.discriminant) == cur {
+				// Confirm `decl_id` is inside this same `Switch_Stmt` (in a `case` clause).
+				dcur := decl_id
+				for _ in 0 ..< 32 {
+					if dcur == syntax.NODE_ID_NONE || int(dcur) >= len(f.parents) {
+						return false
+					}
+					dp := f.parents[dcur]
+					if dp == pid {
+						return true
+					}
+					dcur = dp
+				}
+				return false
+			}
+		}
+		#partial switch _ in f.nodes[pid] {
+		case ^ast.Function_Node, ^ast.Arrow_Function_Expr, ^ast.Block_Stmt, ^ast.Program:
+			return false
+		}
+		cur = pid
+	}
+	return false
+}
+
+@(private = "file", require_results)
 _node_in_type_position :: proc "contextless" (f: ^binder.File_Bind_Result, node_id: syntax.Node_Id) -> bool {
 	if f == nil || node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.parents) {
 		return false
@@ -2598,9 +2714,22 @@ _node_in_type_position :: proc "contextless" (f: ^binder.File_Bind_Result, node_
 		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
 			return false
 		}
-		#partial switch _ in f.nodes[cur] {
-		case ^ast.Ts_Type_Query, ^ast.Ts_Type_Reference, ^ast.Ts_Type_Literal, ^ast.Ts_Type_Alias_Declaration:
+		#partial switch n in f.nodes[cur] {
+		case ^ast.Ts_Type_Query,
+		     ^ast.Ts_Type_Reference,
+		     ^ast.Ts_Type_Literal,
+		     ^ast.Ts_Type_Alias_Declaration,
+		     ^ast.Ts_Interface_Declaration,
+		     ^ast.Ts_Property_Signature,
+		     ^ast.Ts_Method_Signature,
+		     ^ast.Ts_Call_Signature_Declaration,
+		     ^ast.Ts_Construct_Signature_Declaration,
+		     ^ast.Ts_Index_Signature:
 			return true
+		case ^ast.Class_Node:
+			if n != nil && (.Declare in n.flags) {
+				return true
+			}
 		case ^ast.Program, ^ast.Function_Body, ^ast.Block_Stmt:
 			return false
 		}
@@ -3403,5 +3532,669 @@ _this_in_top_level_arrow :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.T
 		cur = f.parents[cur]
 	}
 	return saw_arrow
+}
+
+// =============================================================================
+// TS2774: Uncalled Function in Truthiness Condition (`if (obj.fn)` without `obj.fn()`)
+// =============================================================================
+
+@(private = "file", require_results)
+_logical_and_has_enclosing_cond_parent :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	node_id: syntax.Node_Id,
+) -> bool {
+	if c == nil || c.pb == nil || node_id == syntax.NODE_ID_NONE {
+		return false
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(node_id) >= len(f.parents) {
+		return false
+	}
+	cur := node_id
+	for _ in 0 ..< 32 {
+		if int(cur) >= len(f.parents) {
+			return false
+		}
+		pid := f.parents[cur]
+		if pid == syntax.NODE_ID_NONE || int(pid) >= len(f.nodes) {
+			return false
+		}
+		#partial switch pn in f.nodes[pid] {
+		case ^ast.Paren_Expr:
+			cur = pid
+		case ^ast.Logical_Expr:
+			if pn != nil && pn.op == .And && ast.expr_id(pn.left) == cur {
+				return true
+			}
+			// Inside `||` or `??` or RHS of `&&`: continue up to check if enclosed by `if`/`?:` test.
+			cur = pid
+		case ^ast.If_Stmt:
+			return pn != nil && ast.expr_id(pn.test) == cur
+		case ^ast.Conditional_Expr:
+			return pn != nil && ast.expr_id(pn.test) == cur
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_type_is_known_truthy_callable :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 4 || t == ct.TYPE_NONE || t == ct.TYPE_ANY || t == ct.TYPE_UNKNOWN || t == ct.TYPE_NEVER || t == ct.TYPE_SILENT_NEVER || t == ct.TYPE_ERROR {
+		return false
+	}
+	if ct.is_nullable_type(&c.store, t) || ct.is_falsy_type(&c.store, t) {
+		return false
+	}
+	tk := ct.store_kind(&c.store, t)
+	if tk == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return false
+		}
+		for m in u.types {
+			if !_type_is_known_truthy_callable(c, m, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	if tk == .Type_Parameter {
+		return false
+	}
+	call_buf: _Sig_Buf
+	defer _sig_buf_destroy(&call_buf)
+	_collect_signatures_buf(c, t, false, &call_buf)
+	if len(_sig_buf_slice(&call_buf)) == 0 {
+		return false
+	}
+	ctor_buf: _Sig_Buf
+	defer _sig_buf_destroy(&ctor_buf)
+	_collect_signatures_buf(c, t, true, &ctor_buf)
+	if len(_sig_buf_slice(&ctor_buf)) > 0 {
+		return false
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_expr_matches_tested_callable :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	cand: ast.Expr,
+	target: ast.Expr,
+	target_root_sym: binder.Symbol_Id,
+) -> bool {
+	if cand == nil || target == nil {
+		return false
+	}
+	ca := ast.expr_without_parens(cand)
+	ta := ast.expr_without_parens(target)
+	#partial switch tn in ta {
+	case ^ast.Ident_Ref:
+		cn, ok := ca.(^ast.Ident_Ref)
+		if !ok || cn == nil || tn == nil || cn.name != tn.name {
+			return false
+		}
+		if target_root_sym != binder.SYMBOL_ID_NONE {
+			if atom, in_pb := lookup_pb_atom(c, cn.name); in_pb {
+				csym := binder.resolve_name(c.pb, file_id, cn.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+				return csym != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, csym) == target_root_sym
+			}
+			return false
+		}
+		return true
+	case ^ast.This_Expr:
+		_, ok := ca.(^ast.This_Expr)
+		return ok
+	case ^ast.Static_Member_Expr:
+		cn, ok := ca.(^ast.Static_Member_Expr)
+		if !ok || cn == nil || tn == nil || cn.property.name != tn.property.name {
+			return false
+		}
+		return _expr_matches_tested_callable(c, file_id, cn.object, tn.object, target_root_sym)
+	case ^ast.Private_Field_Expr:
+		cn, ok := ca.(^ast.Private_Field_Expr)
+		if !ok || cn == nil || tn == nil || cn.field == nil || tn.field == nil || cn.field.name != tn.field.name {
+			return false
+		}
+		return _expr_matches_tested_callable(c, file_id, cn.object, tn.object, target_root_sym)
+	case ^ast.Call_Expr:
+		cn, ok := ca.(^ast.Call_Expr)
+		if !ok || cn == nil || tn == nil || len(cn.arguments) != len(tn.arguments) {
+			return false
+		}
+		return _expr_matches_tested_callable(c, file_id, cn.callee, tn.callee, target_root_sym)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_resolve_callable_expr_root_sym :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+) -> binder.Symbol_Id {
+	cur := ast.expr_without_parens(expr)
+	for _ in 0 ..< 16 {
+		if cur == nil {
+			return binder.SYMBOL_ID_NONE
+		}
+		#partial switch n in cur {
+		case ^ast.Ident_Ref:
+			if n == nil {
+				return binder.SYMBOL_ID_NONE
+			}
+			if atom, in_pb := lookup_pb_atom(c, n.name); in_pb {
+				sid := binder.resolve_name(c.pb, file_id, n.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+				if sid != binder.SYMBOL_ID_NONE {
+					return binder.get_canonical_symbol(c.pb, sid)
+				}
+			}
+			return binder.SYMBOL_ID_NONE
+		case ^ast.Static_Member_Expr:
+			cur = ast.expr_without_parens(n.object)
+		case ^ast.Private_Field_Expr:
+			cur = ast.expr_without_parens(n.object)
+		case ^ast.Call_Expr:
+			cur = ast.expr_without_parens(n.callee)
+		case:
+			return binder.SYMBOL_ID_NONE
+		}
+	}
+	return binder.SYMBOL_ID_NONE
+}
+
+@(private = "file", require_results)
+_expr_contains_callable_ref :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	node: ast.Expr,
+	target: ast.Expr,
+	target_root_sym: binder.Symbol_Id,
+	depth: int = 0,
+) -> bool {
+	if node == nil || depth >= 64 {
+		return false
+	}
+	if _expr_matches_tested_callable(c, file_id, node, target, target_root_sym) {
+		return true
+	}
+	#partial switch e in node {
+	case ^ast.Paren_Expr:
+		return e != nil && _expr_contains_callable_ref(c, file_id, e.expression, target, target_root_sym, depth + 1)
+	case ^ast.Ts_As_Expr:
+		return e != nil && _expr_contains_callable_ref(c, file_id, e.expression, target, target_root_sym, depth + 1)
+	case ^ast.Ts_Type_Assertion:
+		return e != nil && _expr_contains_callable_ref(c, file_id, e.expression, target, target_root_sym, depth + 1)
+	case ^ast.Ts_Satisfies_Expr:
+		return e != nil && _expr_contains_callable_ref(c, file_id, e.expression, target, target_root_sym, depth + 1)
+	case ^ast.Ts_Non_Null_Expr:
+		return e != nil && _expr_contains_callable_ref(c, file_id, e.expression, target, target_root_sym, depth + 1)
+	case ^ast.Chain_Expr:
+		if e != nil {
+			switch ce in e.expression {
+			case ^ast.Call_Expr:
+				return _expr_contains_callable_ref(c, file_id, ce, target, target_root_sym, depth + 1)
+			case ^ast.Static_Member_Expr:
+				return _expr_contains_callable_ref(c, file_id, ce, target, target_root_sym, depth + 1)
+			case ^ast.Computed_Member_Expr:
+				return _expr_contains_callable_ref(c, file_id, ce, target, target_root_sym, depth + 1)
+			case ^ast.Private_Field_Expr:
+				return _expr_contains_callable_ref(c, file_id, ce, target, target_root_sym, depth + 1)
+			case ^ast.Ts_Non_Null_Expr:
+				return _expr_contains_callable_ref(c, file_id, ce, target, target_root_sym, depth + 1)
+			}
+		}
+	case ^ast.Static_Member_Expr:
+		return e != nil && _expr_contains_callable_ref(c, file_id, e.object, target, target_root_sym, depth + 1)
+	case ^ast.Private_Field_Expr:
+		return e != nil && _expr_contains_callable_ref(c, file_id, e.object, target, target_root_sym, depth + 1)
+	case ^ast.Computed_Member_Expr:
+		return e != nil && (_expr_contains_callable_ref(c, file_id, e.object, target, target_root_sym, depth + 1) ||
+			_expr_contains_callable_ref(c, file_id, e.expression, target, target_root_sym, depth + 1))
+	case ^ast.Call_Expr:
+		if e == nil {
+			return false
+		}
+		if _expr_contains_callable_ref(c, file_id, e.callee, target, target_root_sym, depth + 1) {
+			return true
+		}
+		for arg in e.arguments {
+			if ae, ok := ast.argument_as_expr(arg); ok {
+				if _expr_contains_callable_ref(c, file_id, ae, target, target_root_sym, depth + 1) {
+					return true
+				}
+			} else if sp_el, is_sp := arg.(^ast.Spread_Element); is_sp && sp_el != nil {
+				if _expr_contains_callable_ref(c, file_id, sp_el.argument, target, target_root_sym, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.New_Expr:
+		if e == nil {
+			return false
+		}
+		if _expr_contains_callable_ref(c, file_id, e.callee, target, target_root_sym, depth + 1) {
+			return true
+		}
+		for arg in e.arguments {
+			if ae, ok := ast.argument_as_expr(arg); ok && _expr_contains_callable_ref(c, file_id, ae, target, target_root_sym, depth + 1) {
+				return true
+			}
+		}
+	case ^ast.Unary_Expr:
+		return e != nil && _expr_contains_callable_ref(c, file_id, e.argument, target, target_root_sym, depth + 1)
+	case ^ast.Await_Expr:
+		return e != nil && _expr_contains_callable_ref(c, file_id, e.argument, target, target_root_sym, depth + 1)
+	case ^ast.Binary_Expr:
+		return e != nil && (_expr_contains_callable_ref(c, file_id, e.left, target, target_root_sym, depth + 1) ||
+			_expr_contains_callable_ref(c, file_id, e.right, target, target_root_sym, depth + 1))
+	case ^ast.Logical_Expr:
+		return e != nil && (_expr_contains_callable_ref(c, file_id, e.left, target, target_root_sym, depth + 1) ||
+			_expr_contains_callable_ref(c, file_id, e.right, target, target_root_sym, depth + 1))
+	case ^ast.Conditional_Expr:
+		return e != nil && (_expr_contains_callable_ref(c, file_id, e.test, target, target_root_sym, depth + 1) ||
+			_expr_contains_callable_ref(c, file_id, e.consequent, target, target_root_sym, depth + 1) ||
+			_expr_contains_callable_ref(c, file_id, e.alternate, target, target_root_sym, depth + 1))
+	case ^ast.Assignment_Expr:
+		return e != nil && _expr_contains_callable_ref(c, file_id, e.right, target, target_root_sym, depth + 1)
+	case ^ast.Sequence_Expr:
+		if e != nil {
+			for sub in e.expressions {
+				if _expr_contains_callable_ref(c, file_id, sub, target, target_root_sym, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Array_Expr:
+		if e != nil {
+			for raw in e.elements {
+				if el, ok := ast.array_elem_as_expr(raw); ok && _expr_contains_callable_ref(c, file_id, el, target, target_root_sym, depth + 1) {
+					return true
+				} else if sp_el, is_sp := raw.(^ast.Spread_Element); is_sp && sp_el != nil &&
+					_expr_contains_callable_ref(c, file_id, sp_el.argument, target, target_root_sym, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Object_Expr:
+		if e != nil {
+			for p in e.properties {
+				#partial switch pk in p {
+				case ^ast.Object_Property:
+					if pk != nil && _expr_contains_callable_ref(c, file_id, pk.value, target, target_root_sym, depth + 1) {
+						return true
+					}
+				case ^ast.Object_Method_Property:
+					if pk != nil && pk.value != nil && pk.value.body != nil {
+						for st in pk.value.body.statements {
+							if _stmt_contains_callable_ref(c, file_id, st, target, target_root_sym, depth + 1) {
+								return true
+							}
+						}
+					}
+				case ^ast.Spread_Element:
+					if pk != nil && _expr_contains_callable_ref(c, file_id, pk.argument, target, target_root_sym, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+	case ^ast.Arrow_Function_Expr:
+		if e != nil {
+			switch b in e.body {
+			case ^ast.Function_Body:
+				if b != nil {
+					for st in b.statements {
+						if _stmt_contains_callable_ref(c, file_id, st, target, target_root_sym, depth + 1) {
+							return true
+						}
+					}
+				}
+			case ast.Expr:
+				return _expr_contains_callable_ref(c, file_id, b, target, target_root_sym, depth + 1)
+			}
+		}
+	case ^ast.Function_Node:
+		if e != nil && e.body != nil {
+			for st in e.body.statements {
+				if _stmt_contains_callable_ref(c, file_id, st, target, target_root_sym, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Template_Literal:
+		if e != nil {
+			for sub in e.expressions {
+				if _expr_contains_callable_ref(c, file_id, sub, target, target_root_sym, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Tagged_Template_Expr:
+		if e != nil {
+			if _expr_contains_callable_ref(c, file_id, e.tag, target, target_root_sym, depth + 1) {
+				return true
+			}
+			if e.quasi != nil {
+				for sub in e.quasi.expressions {
+					if _expr_contains_callable_ref(c, file_id, sub, target, target_root_sym, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_stmt_contains_callable_ref :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	stmt: ast.Stmt,
+	target: ast.Expr,
+	target_root_sym: binder.Symbol_Id,
+	depth: int = 0,
+) -> bool {
+	if stmt == nil || depth >= 64 {
+		return false
+	}
+	#partial switch s in stmt {
+	case ^ast.Block_Stmt:
+		if s != nil {
+			for sub in s.body {
+				if _stmt_contains_callable_ref(c, file_id, sub, target, target_root_sym, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.Expr_Stmt:
+		return s != nil && _expr_contains_callable_ref(c, file_id, s.expression, target, target_root_sym, depth + 1)
+	case ^ast.Return_Stmt:
+		return s != nil && _expr_contains_callable_ref(c, file_id, s.argument, target, target_root_sym, depth + 1)
+	case ^ast.Throw_Stmt:
+		return s != nil && _expr_contains_callable_ref(c, file_id, s.argument, target, target_root_sym, depth + 1)
+	case ^ast.Variable_Declaration:
+		if s != nil {
+			for &d in s.declarations {
+				if _expr_contains_callable_ref(c, file_id, d.init, target, target_root_sym, depth + 1) {
+					return true
+				}
+			}
+		}
+	case ^ast.If_Stmt:
+		return s != nil && (_expr_contains_callable_ref(c, file_id, s.test, target, target_root_sym, depth + 1) ||
+			_stmt_contains_callable_ref(c, file_id, s.consequent, target, target_root_sym, depth + 1) ||
+			_stmt_contains_callable_ref(c, file_id, s.alternate, target, target_root_sym, depth + 1))
+	case ^ast.While_Stmt:
+		return s != nil && (_expr_contains_callable_ref(c, file_id, s.test, target, target_root_sym, depth + 1) ||
+			_stmt_contains_callable_ref(c, file_id, s.body, target, target_root_sym, depth + 1))
+	case ^ast.Do_While_Stmt:
+		return s != nil && (_stmt_contains_callable_ref(c, file_id, s.body, target, target_root_sym, depth + 1) ||
+			_expr_contains_callable_ref(c, file_id, s.test, target, target_root_sym, depth + 1))
+	case ^ast.For_Stmt:
+		if s != nil {
+			if _expr_contains_callable_ref(c, file_id, s.test, target, target_root_sym, depth + 1) ||
+				_expr_contains_callable_ref(c, file_id, s.update, target, target_root_sym, depth + 1) ||
+				_stmt_contains_callable_ref(c, file_id, s.body, target, target_root_sym, depth + 1) {
+				return true
+			}
+		}
+	case ^ast.For_In_Stmt:
+		return s != nil && (_expr_contains_callable_ref(c, file_id, s.right, target, target_root_sym, depth + 1) ||
+			_stmt_contains_callable_ref(c, file_id, s.body, target, target_root_sym, depth + 1))
+	case ^ast.For_Of_Stmt:
+		return s != nil && (_expr_contains_callable_ref(c, file_id, s.right, target, target_root_sym, depth + 1) ||
+			_stmt_contains_callable_ref(c, file_id, s.body, target, target_root_sym, depth + 1))
+	case ^ast.Try_Stmt:
+		if s != nil {
+			if s.block != nil && _stmt_contains_callable_ref(c, file_id, s.block, target, target_root_sym, depth + 1) {
+				return true
+			}
+			if s.handler != nil && s.handler.body != nil && _stmt_contains_callable_ref(c, file_id, s.handler.body, target, target_root_sym, depth + 1) {
+				return true
+			}
+			if s.finalizer != nil && _stmt_contains_callable_ref(c, file_id, s.finalizer, target, target_root_sym, depth + 1) {
+				return true
+			}
+		}
+	case ^ast.Switch_Stmt:
+		if s != nil {
+			if _expr_contains_callable_ref(c, file_id, s.discriminant, target, target_root_sym, depth + 1) {
+				return true
+			}
+			for cs in s.cases {
+				if cs != nil {
+					for sub in cs.consequent {
+						if _stmt_contains_callable_ref(c, file_id, sub, target, target_root_sym, depth + 1) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	case ^ast.Labeled_Stmt:
+		return s != nil && _stmt_contains_callable_ref(c, file_id, s.body, target, target_root_sym, depth + 1)
+	case ^ast.Function_Node:
+		if s != nil && s.body != nil {
+			for sub in s.body.statements {
+				if _stmt_contains_callable_ref(c, file_id, sub, target, target_root_sym, depth + 1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// TS2774: Condition always truthy because non-nullable callable expression wasn't called.
+@(private = "package")
+_check_uncalled_fn_in_condition :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	cond: ast.Expr,
+	stmt_body: ast.Stmt,
+	expr_body: ast.Expr,
+	is_cond_root: bool = true,
+	extra_expr1: ast.Expr = nil,
+	extra_expr2: ast.Expr = nil,
+) {
+	if c == nil || c.diags == nil || !c.opts.strict_null_checks || cond == nil {
+		return
+	}
+	inner := ast.expr_without_parens(cond)
+	if inner == nil {
+		return
+	}
+	if le, is_log := inner.(^ast.Logical_Expr); is_log && le != nil {
+		if le.op == .And {
+			_check_uncalled_fn_in_condition(c, file_id, le.left, stmt_body, expr_body, true, le.right, extra_expr1)
+			if is_cond_root {
+				_check_uncalled_fn_in_condition(c, file_id, le.right, stmt_body, expr_body, true, extra_expr1, extra_expr2)
+			}
+			return
+		}
+		if is_cond_root && (le.op == .Or || le.op == .Coalesce) {
+			_check_uncalled_fn_in_condition(c, file_id, le.left, stmt_body, expr_body, true, extra_expr1, extra_expr2)
+			_check_uncalled_fn_in_condition(c, file_id, le.right, stmt_body, expr_body, true, extra_expr1, extra_expr2)
+			return
+		}
+		return
+	}
+	// Only inspect identifiers and member accesses (`fn`, `obj.fn`, `this.#fn`).
+	#partial switch m in inner {
+	case ^ast.Ident_Ref:
+	case ^ast.Static_Member_Expr:
+		if m != nil && _member_base_has_type_assertion(m.object) {
+			return
+		}
+	case ^ast.Private_Field_Expr:
+		if m != nil && _member_base_has_type_assertion(m.object) {
+			return
+		}
+	case:
+		return
+	}
+	t := _get_cached_node_type(c, file_id, ast.expr_id(inner))
+	if t == ct.TYPE_NONE {
+		t = _get_cached_node_type(c, file_id, ast.expr_id(cond))
+	}
+	if !_type_is_known_truthy_callable(c, t) {
+		return
+	}
+	root_sym := _resolve_callable_expr_root_sym(c, file_id, inner)
+	if (stmt_body != nil && _stmt_contains_callable_ref(c, file_id, stmt_body, inner, root_sym)) ||
+		(expr_body != nil && _expr_contains_callable_ref(c, file_id, expr_body, inner, root_sym)) ||
+		(extra_expr1 != nil && _expr_contains_callable_ref(c, file_id, extra_expr1, inner, root_sym)) ||
+		(extra_expr2 != nil && _expr_contains_callable_ref(c, file_id, extra_expr2, inner, root_sym)) {
+		return
+	}
+	emit_diag(c, file_id, ast.expr_span(inner), diag.DIAG_T_INVALID_OPERATOR, "always_truthy_function", "called function or boolean condition", type_string(c, t))
+}
+
+@(private = "file", require_results)
+_member_base_has_type_assertion :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := ast.expr_without_parens(expr)
+	for _ in 0 ..< 16 {
+		if cur == nil {
+			return false
+		}
+		#partial switch n in cur {
+		case ^ast.Ts_As_Expr, ^ast.Ts_Type_Assertion:
+			return true
+		case ^ast.Static_Member_Expr:
+			cur = ast.expr_without_parens(n.object)
+		case ^ast.Private_Field_Expr:
+			cur = ast.expr_without_parens(n.object)
+		case ^ast.Computed_Member_Expr:
+			cur = ast.expr_without_parens(n.object)
+		case:
+			return false
+		}
+	}
+	return false
+}
+
+// TS PR #13865: When an unannotated mutable variable (`let x = literalConst`) is assigned a
+// compound-like binary expression referencing itself (`x = x + "bar"`, `t1 = t1 - 42`), widen
+// its literal type to the corresponding primitive type (`""` -> `string`, `0` -> `number`).
+@(private = "file", require_results)
+_try_widen_literal_on_compound_like_assign :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	lhs: ast.Assign_Target,
+	rhs: ast.Expr,
+	lhs_t: ct.Type_Id,
+	rhs_t: ct.Type_Id,
+) -> bool {
+	ir, is_ir := lhs.(^ast.Ident_Ref)
+	if !is_ir || ir == nil || rhs == nil {
+		return false
+	}
+	bin, is_bin := ast.expr_without_parens(rhs).(^ast.Binary_Expr)
+	if !is_bin || bin == nil {
+		return false
+	}
+	atom, in_pb := lookup_pb_atom(c, ir.name)
+	if !in_pb {
+		return false
+	}
+	sid := binder.resolve_name(c.pb, file_id, ir.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+	if sid == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	canon := binder.get_canonical_symbol(c.pb, sid)
+	sym := binder.get_symbol(c.pb, canon)
+	if sym == nil || (.Const_Variable in sym.flags) || (sym.flags & binder.SYMBOL_VARIABLE_MASK) == {} {
+		return false
+	}
+	if sym.value_declaration.file != file_id || sym.value_declaration.node == syntax.NODE_ID_NONE {
+		return false
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(sym.value_declaration.node) >= len(f.nodes) {
+		return false
+	}
+	vd, is_vd := f.nodes[sym.value_declaration.node].(^ast.Variable_Declarator)
+	if !is_vd || vd == nil || vd.type_annotation != nil {
+		return false
+	}
+	// Verify `bin.left` or `bin.right` references this exact variable (`x = x + ...` or `x = ... + x`).
+	refs_self := false
+	for side in ([2]ast.Expr{bin.left, bin.right}) {
+		if sir, ok := ast.expr_without_parens(side).(^ast.Ident_Ref); ok && sir != nil && sir.name == ir.name {
+			if s_sid := binder.resolve_name(c.pb, file_id, sir.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias}); s_sid != binder.SYMBOL_ID_NONE &&
+				binder.get_canonical_symbol(c.pb, s_sid) == canon {
+				refs_self = true
+				break
+			}
+		}
+	}
+	if !refs_self {
+		return false
+	}
+	// Widen literal/union-of-literal type to its base primitive(s).
+	widened := _widen_non_fresh_literals_to_primitives(c, lhs_t)
+	if widened == lhs_t || !is_type_assignable_to(c, rhs_t, widened) {
+		return false
+	}
+	if int(canon) < len(c.symbol_types) {
+		c.symbol_types[canon] = widened
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_widen_single_literal_to_primitive :: proc "contextless" (c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
+	if lit := ct.store_literal(&c.store, t); lit != nil {
+		switch lit.kind {
+		case .String:
+			return ct.TYPE_STRING
+		case .Number:
+			return ct.TYPE_NUMBER
+		case .Boolean:
+			return ct.TYPE_BOOLEAN
+		case .BigInt:
+			return ct.TYPE_BIGINT
+		}
+	}
+	return t
+}
+
+@(private = "file", require_results)
+_widen_non_fresh_literals_to_primitives :: proc(c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
+	k := ct.store_kind(&c.store, t)
+	if k == .Literal {
+		return _widen_single_literal_to_primitive(c, t)
+	}
+	if k == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return t
+		}
+		changed := false
+		parts_stack: [16]ct.Type_Id = ---
+		parts, heap := _stack_or_heap_alloc(ct.Type_Id, parts_stack[:], len(u.types), c.heap_alloc)
+		defer if heap {
+			delete(parts, c.heap_alloc)
+		}
+		for m, i in u.types {
+			wm := _widen_single_literal_to_primitive(c, m) if ct.store_kind(&c.store, m) == .Literal else m
+			if wm != m {
+				changed = true
+			}
+			parts[i] = wm
+		}
+		if !changed {
+			return t
+		}
+		res, _ := ct.make_union(&c.store, parts)
+		return res
+	}
+	return t
 }
 

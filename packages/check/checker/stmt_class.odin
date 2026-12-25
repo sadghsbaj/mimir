@@ -2,6 +2,7 @@
 // Class declarations, heritage, implements/override checks, derived constructors, and overloads.
 package checker
 
+import "core:mem"
 import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
@@ -125,7 +126,9 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 		iface_t := _resolve_implements_clause(c, file_id, impl)
 		if iface_t != ct.TYPE_NONE && iface_t != ct.TYPE_ERROR {
 			check_iface_t := _instantiate_interface_this_for_implements(c, iface_t, inst_this_t)
-			_ = check_type_assignable_to(c, inst_t, check_iface_t, file_id, impl.span, diag.DIAG_T_CLASS_IMPLEMENTS)
+			if check_type_assignable_to(c, inst_t, check_iface_t, file_id, impl.span, diag.DIAG_T_CLASS_IMPLEMENTS) {
+				_check_implements_member_visibility(c, file_id, inst_t, check_iface_t, impl.span)
+			}
 		}
 	}
 
@@ -228,6 +231,9 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 				if ann_t != ct.TYPE_NONE {
 					_ = check_type_assignable_to(c, val_t, ann_t, file_id, el.span)
 				}
+				if (.Static not_in el.flags) && c.opts.target < .ES2022 && c.diags != nil && !cls_is_ambient && (.Declare not_in el.flags) && !_is_declaration_file(c, file_id) {
+					_check_field_init_ctor_shadowing(c, file_id, cls, el.value)
+				}
 				c.in_class_field_init = false
 			}
 			c.cur_this_type = inst_this_t
@@ -247,6 +253,9 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 				val_t := check_expr(c, file_id, el.value, ann_t)
 				if ann_t != ct.TYPE_NONE {
 					_ = check_type_assignable_to(c, val_t, ann_t, file_id, el.span)
+				}
+				if (.Static not_in el.flags) && c.opts.target < .ES2022 && c.diags != nil && !cls_is_ambient && (.Declare not_in el.flags) && !_is_declaration_file(c, file_id) {
+					_check_field_init_ctor_shadowing(c, file_id, cls, el.value)
 				}
 				c.in_class_field_init = false
 			}
@@ -1818,4 +1827,407 @@ _check_es_class_decorators :: proc(
 			emit_diag(c, file_id, dec.span, diag.DIAG_T_ARG_COUNT_MISMATCH, "decorator_arg_count", "at most 2 parameters", "3+ required parameters")
 		}
 	}
+}
+
+// TS2420: Validate member visibility when a class `implements` an interface or class type.
+// A `private` or `protected` class member cannot implement a `public` interface member,
+// a `private` member cannot implement a `protected` member, and distinct `private` declarations do not match.
+@(private = "file")
+_check_implements_member_visibility :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	inst_t: ct.Type_Id,
+	target_t: ct.Type_Id,
+	err_span: sp.Span,
+	depth: int = 0,
+) {
+	if depth >= 6 || target_t == ct.TYPE_NONE || target_t == ct.TYPE_ANY || target_t == ct.TYPE_ERROR {
+		return
+	}
+	tk := ct.store_kind(&c.store, target_t)
+	if tk == .Intersection {
+		if inter := ct.store_intersection(&c.store, target_t); inter != nil {
+			m_stack: [8]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				_check_implements_member_visibility(c, file_id, inst_t, m, err_span, depth + 1)
+			}
+		}
+		return
+	}
+	if tk != .Object {
+		return
+	}
+	ensure_object_members_resolved(c, target_t)
+	ensure_object_members_resolved(c, inst_t)
+	tobj := ct.store_object(&c.store, target_t)
+	if tobj == nil {
+		return
+	}
+	tprops := ct.object_props(&c.store, tobj)
+	if len(tprops) == 0 {
+		return
+	}
+	props_stack: [16]ct.Prop_Info = ---
+	props_copy, props_heap := _stack_or_heap_copy(tprops, props_stack[:], c.heap_alloc)
+	defer if props_heap {
+		delete(props_copy, c.heap_alloc)
+	}
+	for tp in props_copy {
+		cp, has_cp := get_property_of_type(c, inst_t, tp.name)
+		if !has_cp {
+			continue
+		}
+		tp_priv := .Private in tp.flags
+		tp_prot := .Protected in tp.flags
+		cp_priv := .Private in cp.flags
+		cp_prot := .Protected in cp.flags
+		if !tp_priv && !tp_prot {
+			// Target member is public: implementing member MUST be public (not private/protected).
+			if cp_priv || cp_prot {
+				emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "incompatible_implements_visibility", "public member", atom_str(c, tp.name))
+				return
+			}
+		} else if tp_prot && cp_priv {
+			emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "incompatible_implements_visibility", "protected or public member", atom_str(c, tp.name))
+			return
+		} else if tp_priv && (!cp_priv || cp.decl != tp.decl) {
+			emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "incompatible_implements_visibility", "matching private member", atom_str(c, tp.name))
+			return
+		}
+	}
+}
+
+// TS2301: Initializer of instance member variable cannot reference identifier declared in the constructor.
+@(private = "file")
+_check_field_init_ctor_shadowing :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	cls: ^ast.Class_Node,
+	init_expr: ast.Expr,
+) {
+	if cls == nil || cls.body == nil || init_expr == nil {
+		return
+	}
+	ctor_fn: ^ast.Function_Node = nil
+	for elem in cls.body.body {
+		if md, is_md := elem.(^ast.Method_Definition); is_md && md != nil && md.kind == .Constructor && md.value != nil && md.value.body != nil {
+			ctor_fn = md.value
+			break
+		}
+	}
+	if ctor_fn == nil {
+		return
+	}
+	names_stack: [16]string = ---
+	names_len := 0
+	names_heap: [dynamic]string
+	defer if names_heap.allocator.procedure != nil {
+		delete(names_heap)
+	}
+	add_name := proc(name: string, stack: []string, slen: ^int, heap: ^[dynamic]string, alloc: mem.Allocator) {
+		if len(name) == 0 {
+			return
+		}
+		if heap.allocator.procedure != nil {
+			for n in heap^ {
+				if n == name {
+					return
+				}
+			}
+			_, _ = append(heap, name)
+			return
+		}
+		for n in stack[:slen^] {
+			if n == name {
+				return
+			}
+		}
+		if slen^ < len(stack) {
+			stack[slen^] = name
+			slen^ += 1
+		} else {
+			heap^, _ = make([dynamic]string, 0, len(stack) * 2, alloc)
+			for n in stack {
+				_, _ = append(heap, n)
+			}
+			_, _ = append(heap, name)
+		}
+	}
+	collect_pat := proc(pat: ast.Binding_Pattern, stack: []string, slen: ^int, heap: ^[dynamic]string, alloc: mem.Allocator, add: proc(string, []string, ^int, ^[dynamic]string, mem.Allocator)) {
+		if pat == nil {
+			return
+		}
+		if bi, ok := pat.(^ast.Binding_Ident); ok && bi != nil {
+			add(bi.name, stack, slen, heap, alloc)
+		} else if ap, ok2 := pat.(^ast.Assignment_Pattern); ok2 && ap != nil {
+			if bi2, ok3 := ap.left.(^ast.Binding_Ident); ok3 && bi2 != nil {
+				add(bi2.name, stack, slen, heap, alloc)
+			}
+		}
+	}
+	if ctor_fn.params != nil {
+		for &p in ctor_fn.params.items {
+			collect_pat(p.pattern, names_stack[:], &names_len, &names_heap, c.heap_alloc, add_name)
+		}
+		if ctor_fn.params.rest != nil && ctor_fn.params.rest.rest != nil {
+			collect_pat(ctor_fn.params.rest.rest.argument, names_stack[:], &names_len, &names_heap, c.heap_alloc, add_name)
+		}
+	}
+	if ctor_fn.body != nil {
+		for st in ctor_fn.body.statements {
+			#partial switch s in st {
+			case ^ast.Variable_Declaration:
+				if s != nil {
+					for &d in s.declarations {
+						collect_pat(d.binding, names_stack[:], &names_len, &names_heap, c.heap_alloc, add_name)
+					}
+				}
+			case ^ast.Function_Node:
+				if s != nil && s.name != nil {
+					add_name(s.name.name, names_stack[:], &names_len, &names_heap, c.heap_alloc)
+				}
+			}
+		}
+	}
+	ctor_names := names_heap[:] if names_heap.allocator.procedure != nil else names_stack[:names_len]
+	if len(ctor_names) == 0 {
+		return
+	}
+	_walk_expr_for_ctor_shadowing(c, file_id, cls.span, init_expr, ctor_names, 0)
+}
+
+@(private = "file")
+_walk_expr_for_ctor_shadowing :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	cls_span: sp.Span,
+	expr: ast.Expr,
+	ctor_names: []string,
+	depth: int,
+) {
+	if expr == nil || depth >= 48 {
+		return
+	}
+	#partial switch e in expr {
+	case ^ast.Ident_Ref:
+		if e == nil {
+			return
+		}
+		matched := false
+		for cn in ctor_names {
+			if e.name == cn {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return
+		}
+		if atom, in_pb := lookup_pb_atom(c, e.name); in_pb {
+			sid := binder.resolve_name(c.pb, file_id, e.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+			if sid != binder.SYMBOL_ID_NONE {
+				canon := binder.get_canonical_symbol(c.pb, sid)
+				if sym := binder.get_symbol(c.pb, canon); sym != nil {
+					// If `e` resolves to a declaration INSIDE this class (e.g. local `var field = this.field;`
+					// inside an arrow initializer), it is NOT referencing an outer variable shadowed by ctor!
+					decl := binder.symbol_first_decl(sym)
+					if decl.file == file_id && decl.node != syntax.NODE_ID_NONE {
+						if f := binder.get_file(c.pb, file_id); f != nil && int(decl.node) < len(f.nodes) {
+							if dspan, ok := _node_span_for_ctor_shadow(f.nodes[decl.node]); ok {
+								if dspan.start >= cls_span.start && dspan.end <= cls_span.end {
+									return
+								}
+							}
+						}
+					}
+					emit_diag(c, file_id, e.span, diag.DIAG_T_DEFINITE_ASSIGNMENT, "initializer_references_ctor_param", "non-shadowed identifier", e.name)
+				}
+			}
+		}
+	case ^ast.Paren_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.expression, ctor_names, depth + 1)
+		}
+	case ^ast.Ts_As_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.expression, ctor_names, depth + 1)
+		}
+	case ^ast.Ts_Type_Assertion:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.expression, ctor_names, depth + 1)
+		}
+	case ^ast.Ts_Satisfies_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.expression, ctor_names, depth + 1)
+		}
+	case ^ast.Ts_Non_Null_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.expression, ctor_names, depth + 1)
+		}
+	case ^ast.Static_Member_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.object, ctor_names, depth + 1)
+		}
+	case ^ast.Private_Field_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.object, ctor_names, depth + 1)
+		}
+	case ^ast.Computed_Member_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.object, ctor_names, depth + 1)
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.expression, ctor_names, depth + 1)
+		}
+	case ^ast.Call_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.callee, ctor_names, depth + 1)
+			for arg in e.arguments {
+				if ae, ok := ast.argument_as_expr(arg); ok {
+					_walk_expr_for_ctor_shadowing(c, file_id, cls_span, ae, ctor_names, depth + 1)
+				} else if sp_el, is_sp := arg.(^ast.Spread_Element); is_sp && sp_el != nil {
+					_walk_expr_for_ctor_shadowing(c, file_id, cls_span, sp_el.argument, ctor_names, depth + 1)
+				}
+			}
+		}
+	case ^ast.New_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.callee, ctor_names, depth + 1)
+			for arg in e.arguments {
+				if ae, ok := ast.argument_as_expr(arg); ok {
+					_walk_expr_for_ctor_shadowing(c, file_id, cls_span, ae, ctor_names, depth + 1)
+				}
+			}
+		}
+	case ^ast.Unary_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.argument, ctor_names, depth + 1)
+		}
+	case ^ast.Binary_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.left, ctor_names, depth + 1)
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.right, ctor_names, depth + 1)
+		}
+	case ^ast.Logical_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.left, ctor_names, depth + 1)
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.right, ctor_names, depth + 1)
+		}
+	case ^ast.Conditional_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.test, ctor_names, depth + 1)
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.consequent, ctor_names, depth + 1)
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.alternate, ctor_names, depth + 1)
+		}
+	case ^ast.Assignment_Expr:
+		if e != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, e.right, ctor_names, depth + 1)
+		}
+	case ^ast.Array_Expr:
+		if e != nil {
+			for raw in e.elements {
+				if el, ok := ast.array_elem_as_expr(raw); ok {
+					_walk_expr_for_ctor_shadowing(c, file_id, cls_span, el, ctor_names, depth + 1)
+				}
+			}
+		}
+	case ^ast.Object_Expr:
+		if e != nil {
+			for p in e.properties {
+				if op, ok := p.(^ast.Object_Property); ok && op != nil {
+					_walk_expr_for_ctor_shadowing(c, file_id, cls_span, op.value, ctor_names, depth + 1)
+				}
+			}
+		}
+	case ^ast.Arrow_Function_Expr:
+		if e != nil {
+			switch b in e.body {
+			case ^ast.Function_Body:
+				if b != nil {
+					for st in b.statements {
+						_walk_stmt_for_ctor_shadowing(c, file_id, cls_span, st, ctor_names, depth + 1)
+					}
+				}
+			case ast.Expr:
+				_walk_expr_for_ctor_shadowing(c, file_id, cls_span, b, ctor_names, depth + 1)
+			}
+		}
+	case ^ast.Function_Node:
+		if e != nil && e.body != nil {
+			for st in e.body.statements {
+				_walk_stmt_for_ctor_shadowing(c, file_id, cls_span, st, ctor_names, depth + 1)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_walk_stmt_for_ctor_shadowing :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	cls_span: sp.Span,
+	stmt: ast.Stmt,
+	ctor_names: []string,
+	depth: int,
+) {
+	if stmt == nil || depth >= 48 {
+		return
+	}
+	#partial switch s in stmt {
+	case ^ast.Block_Stmt:
+		if s != nil {
+			for sub in s.body {
+				_walk_stmt_for_ctor_shadowing(c, file_id, cls_span, sub, ctor_names, depth + 1)
+			}
+		}
+	case ^ast.Expr_Stmt:
+		if s != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, s.expression, ctor_names, depth + 1)
+		}
+	case ^ast.Return_Stmt:
+		if s != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, s.argument, ctor_names, depth + 1)
+		}
+	case ^ast.Variable_Declaration:
+		if s != nil {
+			for &d in s.declarations {
+				_walk_expr_for_ctor_shadowing(c, file_id, cls_span, d.init, ctor_names, depth + 1)
+			}
+		}
+	case ^ast.If_Stmt:
+		if s != nil {
+			_walk_expr_for_ctor_shadowing(c, file_id, cls_span, s.test, ctor_names, depth + 1)
+			_walk_stmt_for_ctor_shadowing(c, file_id, cls_span, s.consequent, ctor_names, depth + 1)
+			_walk_stmt_for_ctor_shadowing(c, file_id, cls_span, s.alternate, ctor_names, depth + 1)
+		}
+	}
+}
+
+@(private = "file", require_results)
+_node_span_for_ctor_shadow :: proc "contextless" (node: ast.Ast_Node) -> (sp.Span, bool) {
+	#partial switch n in node {
+	case ^ast.Variable_Declarator:
+		if n != nil {
+			return n.span, true
+		}
+	case ^ast.Binding_Ident:
+		if n != nil {
+			return n.span, true
+		}
+	case ^ast.Formal_Parameter:
+		if n != nil {
+			return n.span, true
+		}
+	case ^ast.Function_Node:
+		if n != nil {
+			return n.span, true
+		}
+	case ^ast.Class_Node:
+		if n != nil {
+			return n.span, true
+		}
+	}
+	return {}, false
 }

@@ -691,14 +691,19 @@ _lookup_element_access_inner :: proc(
 		}
 		prop_atom := lit.str_atom if lit.kind == .String else intern_str(c, lit.raw_text)
 		if prop, ok := get_property_of_type(c, obj_t, prop_atom); ok {
-			if report_errors {
-				_check_member_accessibility(c, file_id, span, obj_t, prop, lit.raw_text, access_node)
-			}
 			pt := prop.type_id
 			if (.Optional in prop.flags) && c.opts.strict_null_checks {
 				pt, _ = ct.make_union2(&c.store, pt, ct.TYPE_UNDEFINED)
 			}
 			return pt, true
+		}
+		// TS2339: Accessing a non-existent member on a `const enum` via string/number literal
+		// always errors even when `noImplicitAny` is disabled.
+		if _is_const_enum_object_type(c, obj_t) {
+			if report_errors {
+				emit_diag(c, file_id, span, diag.DIAG_T_PROPERTY_NOT_EXIST, "property_not_exist", type_string(c, obj_t), lit.raw_text)
+			}
+			return ct.TYPE_ERROR, false
 		}
 	}
 
@@ -841,10 +846,12 @@ _lookup_element_access_inner :: proc(
 		return ia_res, true
 	}
 
-	// 6b. Fresh object literal indexed by `string` or `number` (`({ _: '/', '-': '+' })[m]`):
+	// 6b. Fresh object literal indexed by non-literal `string` or `number` (`({ _: '/', '-': '+' })[m]`):
 	// matches `tsgo` (`checker.go:27255-27266`) — yields union of property values `| undefined`!
+	// Never apply to specific literal keys like `'z'` (which must report TS2339!).
 	if obj_h := ct.store_header(&c.store, obj_t); obj_h != nil && obj_h.kind == .Object &&
-		(.Fresh_Literal in obj_h.object_flags) && (.Object_Literal in obj_h.object_flags) {
+		(.Fresh_Literal in obj_h.object_flags) && (.Object_Literal in obj_h.object_flags) &&
+		(idx_t == ct.TYPE_STRING || idx_t == ct.TYPE_NUMBER) {
 		idx_f := ct.store_flags(&c.store, idx_t)
 		if (idx_f & (ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE)) != {} {
 			if obj := ct.store_object(&c.store, obj_t); obj != nil {
@@ -1027,9 +1034,57 @@ _check_member_accessibility :: proc(
 	prop: ct.Prop_Info,
 	prop_str: string,
 	access_node: syntax.Node_Id = syntax.NODE_ID_NONE,
+	is_read: bool = true,
+	is_write: bool = false,
 ) {
 	if (.Private not_in prop.flags) && (.Protected not_in prop.flags) {
 		return
+	}
+	// Asymmetric getter/setter accessibility (TS 4.3+): when a property has both getter and setter,
+	// determine effective visibility from the specific accessor(s) actually invoked (independent of
+	// declaration order!).
+	eff_flags := prop.flags
+	if (.Get_Accessor in prop.flags) && (.Set_Accessor in prop.flags) && prop.symbol != binder.SYMBOL_ID_NONE {
+		if ps := binder.get_symbol(c.pb, prop.symbol); ps != nil {
+			get_vis: ast.Ts_Accessibility = .None
+			set_vis: ast.Ts_Accessibility = .None
+			has_get := false
+			has_set := false
+			dit := binder.symbol_decl_iter(c.pb, ps)
+			for dref in binder.symbol_decl_next(&dit) {
+				if df := binder.get_file(c.pb, dref.file); df != nil && int(dref.node) < len(df.nodes) {
+					if md, is_md := df.nodes[dref.node].(^ast.Method_Definition); is_md && md != nil {
+						if md.kind == .Get {
+							get_vis = md.accessibility
+							has_get = true
+						} else if md.kind == .Set {
+							set_vis = md.accessibility
+							has_set = true
+						}
+					}
+				}
+			}
+			if has_get && has_set {
+				eff_flags -= {.Private, .Protected}
+				if is_read {
+					if get_vis == .Private {
+						eff_flags += {.Private}
+					} else if get_vis == .Protected {
+						eff_flags += {.Protected}
+					}
+				}
+				if is_write {
+					if set_vis == .Private {
+						eff_flags += {.Private}
+					} else if set_vis == .Protected && (.Private not_in eff_flags) {
+						eff_flags += {.Protected}
+					}
+				}
+				if (.Private not_in eff_flags) && (.Protected not_in eff_flags) {
+					return
+				}
+			}
+		}
 	}
 	decl_class := binder.SYMBOL_ID_NONE
 	if prop.symbol != binder.SYMBOL_ID_NONE {
@@ -1046,7 +1101,7 @@ _check_member_accessibility :: proc(
 		return
 	}
 
-	if .Private in prop.flags {
+	if .Private in eff_flags {
 		// ES `#private` identifiers are lexically scoped to the innermost enclosing class declaring `#name` (TS18014).
 		if len(prop_str) > 1 && prop_str[0] == '#' && access_node != syntax.NODE_ID_NONE {
 			lex_cls := _innermost_enclosing_class_declaring_private(c, file_id, access_node, prop_str[1:])
@@ -1068,7 +1123,7 @@ _check_member_accessibility :: proc(
 		emit_diag(c, file_id, span, diag.DIAG_T_ACCESSIBILITY, "private_member_access", "accessible member", prop_str)
 		return
 	}
-	if .Protected in prop.flags {
+	if .Protected in eff_flags {
 		if access_node != syntax.NODE_ID_NONE {
 			if _node_has_enclosing_class(c, file_id, access_node, decl_class, true) {
 				return
@@ -1140,8 +1195,51 @@ _can_assign_readonly_in_constructor :: proc(c: ^Checker, obj_expr: ast.Expr, pro
 	return true
 }
 
+@(private = "file", require_results)
+_get_union_prop_write_type :: proc(c: ^Checker, union_t: ct.Type_Id, prop_atom: str.Atom) -> (ct.Type_Id, bool) {
+	if ct.store_kind(&c.store, union_t) != .Union {
+		return ct.TYPE_NONE, false
+	}
+	u := ct.store_union(&c.store, union_t)
+	if u == nil || len(u.types) < 2 {
+		return ct.TYPE_NONE, false
+	}
+	u_stack: [16]ct.Type_Id = ---
+	members, u_heap := _stack_or_heap_copy(u.types, u_stack[:], c.heap_alloc)
+	defer if u_heap {
+		delete(members, c.heap_alloc)
+	}
+	writes_stack: [16]ct.Type_Id = ---
+	writes, w_heap := _stack_or_heap_alloc(ct.Type_Id, writes_stack[:], len(members), c.heap_alloc)
+	defer if w_heap {
+		delete(writes, c.heap_alloc)
+	}
+	any_divergent := false
+	wn := 0
+	for m in members {
+		mp, ok := get_property_of_type(c, m, prop_atom)
+		if !ok {
+			return ct.TYPE_NONE, false
+		}
+		wt := mp.write_type_id if mp.write_type_id != ct.TYPE_NONE else mp.type_id
+		if mp.write_type_id != ct.TYPE_NONE && mp.write_type_id != mp.type_id {
+			any_divergent = true
+		}
+		if (.Optional in mp.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+			wt, _ = ct.make_union2(&c.store, wt, ct.TYPE_UNDEFINED)
+		}
+		writes[wn] = wt
+		wn += 1
+	}
+	if !any_divergent || wn == 0 {
+		return ct.TYPE_NONE, false
+	}
+	inter_t, _ := ct.make_intersection(&c.store, writes[:wn])
+	return inter_t, true
+}
+
 @(private = "package", require_results)
-_check_assign_static_member :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Static_Member_Expr, is_write_only: bool, out_obj_t: ^ct.Type_Id = nil) -> ct.Type_Id {
+_check_assign_static_member :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Static_Member_Expr, is_write_only: bool, out_obj_t: ^ct.Type_Id = nil, out_write_t: ^ct.Type_Id = nil) -> ct.Type_Id {
 	if e == nil {
 		return ct.TYPE_ERROR
 	}
@@ -1158,15 +1256,24 @@ _check_assign_static_member :: proc(c: ^Checker, file_id: binder.File_Id, e: ^as
 	}
 	prop_atom := intern_str(c, e.property.name)
 	if prop, ok := get_property_of_type(c, effective_obj, prop_atom); ok {
-		_check_member_accessibility(c, file_id, e.property.span, effective_obj, prop, e.property.name, e.id)
+		_check_member_accessibility(c, file_id, e.property.span, effective_obj, prop, e.property.name, e.id, !is_write_only, true)
 		if _may_be_prop_used_before_init_receiver(c, e.object) {
 			_check_property_used_before_init(c, file_id, e.id, e.property.span, e.object, effective_obj, prop_atom, e.property.name, is_write_only)
 		}
 		if (.Readonly in prop.flags) && !_can_assign_readonly_in_constructor(c, e.object, prop) {
 			emit_diag(c, file_id, e.property.span, diag.DIAG_T_READONLY_ASSIGN, "readonly_property_assign", "writable property", e.property.name)
 		}
-		if prop.write_type_id != ct.TYPE_NONE && is_write_only {
-			return prop.write_type_id
+		eff_write_t := prop.write_type_id
+		if ct.store_kind(&c.store, effective_obj) == .Union {
+			if uwt, has_uwt := _get_union_prop_write_type(c, effective_obj, prop_atom); has_uwt {
+				eff_write_t = uwt
+			}
+		}
+		if out_write_t != nil && eff_write_t != ct.TYPE_NONE {
+			out_write_t^ = eff_write_t
+		}
+		if eff_write_t != ct.TYPE_NONE && is_write_only {
+			return eff_write_t
 		}
 		pt := prop.type_id
 		if (.Optional in prop.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
@@ -1669,8 +1776,15 @@ _check_destructuring_assign_target :: proc(
 		}
 		iter_elem := ct.TYPE_ANY
 		is_iter := false
-		if eff_rhs == ct.TYPE_ANY || eff_rhs == ct.TYPE_ERROR || eff_rhs == ct.TYPE_NEVER || eff_rhs == ct.TYPE_SILENT_NEVER {
+		if eff_rhs == ct.TYPE_ANY || eff_rhs == ct.TYPE_ERROR {
 			iter_elem = eff_rhs
+			is_iter = true
+		} else if rhs_t == ct.TYPE_NEVER || rhs_t == ct.TYPE_SILENT_NEVER {
+			// TS2488: `never` is not iterable in array destructuring assignment.
+			is_iter = false
+		} else if eff_rhs == ct.TYPE_NEVER || eff_rhs == ct.TYPE_SILENT_NEVER {
+			// Already reported `destructure_nullish` for pure `null`/`undefined`.
+			iter_elem = ct.TYPE_ERROR
 			is_iter = true
 		} else if el, ok := get_iterable_element_type(c, eff_rhs); ok {
 			iter_elem = el
