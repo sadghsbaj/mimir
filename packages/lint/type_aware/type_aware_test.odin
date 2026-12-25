@@ -2514,3 +2514,85 @@ export async function runBad(n: number, fake: FakeThenable): Promise<void> {
 	defer diag.bag_destroy(&bag_bad)
 	testing.expect_value(t, _count_code(&bag_bad, lint_core.DIAG_X_LINT_TS_AWAIT_THENABLE), 2)
 }
+
+@(test)
+test_bug_0011_no_unchecked_indexed_access_destructuring_x15004 :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.Ts_No_Unnecessary_Condition)
+
+	// 1. Positive (Bug #0011 repro): destructuring array / index-signature elements under
+	// `noUncheckedIndexedAccess: true` includes `| undefined`, so `strike?.kind` and `foo?.kind`
+	// MUST produce 0 X15004 warnings!
+	{
+		ok_src := `
+interface Touch { kind: string }
+export function first(hits: Touch[]): boolean {
+	const [strike] = hits;
+	return strike?.kind === "paddle";
+}
+export function fromRec(rec: Record<string, Touch>): boolean {
+	const { foo } = rec;
+	return foo?.kind === "paddle";
+}
+export function fromParam([strike]: Touch[]): boolean {
+	return strike?.kind === "paddle";
+}
+`
+		files := [1]program.Memory_File{{path = "/bug0011_ok.ts", content = ok_src}}
+		roots := [1]string{"/bug0011_ok.ts"}
+		cfg := program.default_load_config()
+		cfg.emit_unresolved_module_diags = false
+		cfg.options.strict_null_checks = true
+		cfg.options.no_unchecked_indexed_access = true
+		cfg.options.present += {.Strict_Null_Checks, .No_Unchecked_Indexed_Access}
+		prog, _ := program.program_load_memory(files[:], roots[:], cfg, alloc)
+		testing.expect(t, prog != nil)
+		defer program.program_destroy(prog)
+
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{unlimited = true}, alloc)
+		defer diag.bag_destroy(&bag)
+		lint_checked_program(prog, Type_Aware_Options{rules = &rules}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 0)
+	}
+
+	// 2. Negative: destructured default initializer, fixed required tuple element, and declared required
+	// object property are guaranteed non-nullish even under `noUncheckedIndexedAccess: true`,
+	// so optional chaining on them MUST still emit X15004!
+	{
+		bad_src := `
+interface Touch { kind: string }
+interface Mixed { foo: Touch; [k: string]: Touch }
+const fallback: Touch = { kind: "fb" };
+
+export function withDefault(hits: Touch[]): boolean {
+	const [strike = fallback] = hits;
+	return strike?.kind === "paddle";
+}
+export function fromFixedTuple(pair: [Touch, Touch]): boolean {
+	const [first] = pair;
+	return first?.kind === "paddle";
+}
+export function fromDeclaredProp(m: Mixed): boolean {
+	const { foo } = m;
+	return foo?.kind === "paddle";
+}
+`
+		files := [1]program.Memory_File{{path = "/bug0011_bad.ts", content = bad_src}}
+		roots := [1]string{"/bug0011_bad.ts"}
+		cfg := program.default_load_config()
+		cfg.emit_unresolved_module_diags = false
+		cfg.options.strict_null_checks = true
+		cfg.options.no_unchecked_indexed_access = true
+		cfg.options.present += {.Strict_Null_Checks, .No_Unchecked_Indexed_Access}
+		prog, _ := program.program_load_memory(files[:], roots[:], cfg, alloc)
+		testing.expect(t, prog != nil)
+		defer program.program_destroy(prog)
+
+		bag: diag.Diag_Bag
+		_ = diag.bag_init(&bag, diag.Bag_Options{unlimited = true}, alloc)
+		defer diag.bag_destroy(&bag)
+		lint_checked_program(prog, Type_Aware_Options{rules = &rules}, &bag, nil, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 3)
+	}
+}

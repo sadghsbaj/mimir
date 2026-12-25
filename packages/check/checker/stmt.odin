@@ -758,8 +758,9 @@ _bind_pattern_types :: proc(
 					}
 				} else if _is_numeric_prop_name(atom_str(c, key_atom)) && _has_index_value_of_type(c, eff_src, ct.TYPE_NUMBER, &prop_t) {
 					// Matched numeric index signature (e.g. `interface F { [idx: number]: boolean }; var { 1: c0 } = foo()`).
+					prop_t = _include_undefined_for_unchecked_index(c, prop_t)
 				} else if idx_v, has_idx := get_index_value_of_type(c, eff_src, ct.TYPE_STRING); has_idx {
-					prop_t = idx_v
+					prop_t = _include_undefined_for_unchecked_index(c, idx_v)
 				} else if _, has_default := prop.value.(^ast.Assignment_Pattern); has_default && (allow_default_missing || _object_allows_default_missing_prop(c, eff_src)) {
 					// Destructuring a fresh/empty object literal with a default initializer (`const { a = 1 } = {}` or `{ a, b = a } = { a: 1 }`).
 					prop_t = ct.TYPE_UNDEFINED
@@ -770,6 +771,16 @@ _bind_pattern_types :: proc(
 						emit_diag(c, file_id, prop.span, diag.DIAG_T_PROPERTY_NOT_EXIST, "property_not_exist", type_string(c, eff_src), atom_str(c, key_atom))
 					}
 					prop_t = ct.TYPE_ERROR
+				}
+			} else if prop.computed {
+				if key_expr, is_kexpr := ast.property_key_as_expr(ast.binding_property_key(&prop)); is_kexpr && key_expr != nil {
+					kt := _get_cached_node_type(c, file_id, ast.expr_id(key_expr))
+					if kt == ct.TYPE_NONE {
+						kt = check_expr(c, file_id, key_expr)
+					}
+					if idx_v, has_idx := get_index_value_of_type(c, eff_src, kt); has_idx {
+						prop_t = _include_undefined_for_unchecked_index(c, idx_v)
+					}
 				}
 			}
 			_bind_pattern_types(c, file_id, prop.value, prop_t, is_const, report_errors, is_var_decl, false, has_type_ann)
@@ -796,18 +807,9 @@ _bind_pattern_types :: proc(
 			iter_elem = ct.TYPE_ERROR
 		}
 
-		is_tup := ct.store_kind(&c.store, eff_src) == .Tuple
-		is_union_with_tuple := false
-		if ct.store_kind(&c.store, eff_src) == .Union {
-			if u := ct.store_union(&c.store, eff_src); u != nil {
-				for m in u.types {
-					if ct.store_kind(&c.store, m) == .Tuple {
-						is_union_with_tuple = true
-						break
-					}
-				}
-			}
-		}
+		tup_src := _unwrap_destructure_tuple_source(c, eff_src)
+		is_tup := ct.store_kind(&c.store, tup_src) == .Tuple
+		is_union_with_tuple := _type_is_union_with_tuple(c, tup_src)
 		for raw_el, idx in p.elements {
 			switch el in raw_el {
 			case ^ast.Elision:
@@ -815,7 +817,7 @@ _bind_pattern_types :: proc(
 			case ast.Binding_Pattern:
 				el_t := iter_elem
 				if is_tup {
-					if cur_tup := ct.store_tuple(&c.store, eff_src); cur_tup != nil {
+					if cur_tup := ct.store_tuple(&c.store, tup_src); cur_tup != nil {
 						if te, _, ok := _tuple_elem_type_at_index(c, cur_tup, idx); ok {
 							el_t = te
 						} else {
@@ -827,7 +829,7 @@ _bind_pattern_types :: proc(
 						}
 					}
 				} else if is_union_with_tuple {
-					union_el, all_oob := _union_tuple_elem_type_at_index(c, eff_src, idx)
+					union_el, all_oob := _union_tuple_elem_type_at_index(c, tup_src, idx)
 					if all_oob {
 						_, has_def := el.(^ast.Assignment_Pattern)
 						if report_errors && !(has_def && allow_default_missing) {
@@ -837,6 +839,8 @@ _bind_pattern_types :: proc(
 					} else {
 						el_t = union_el
 					}
+				} else {
+					el_t = _include_undefined_for_unchecked_index(c, iter_elem)
 				}
 				_bind_pattern_types(c, file_id, el, el_t, is_const, report_errors, is_var_decl, false, has_type_ann)
 			}
@@ -849,7 +853,47 @@ _bind_pattern_types :: proc(
 	}
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
+_include_undefined_for_unchecked_index :: proc(c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
+	if !c.opts.no_unchecked_indexed_access || !c.opts.strict_null_checks {
+		return t
+	}
+	if t == ct.TYPE_ANY || t == ct.TYPE_ERROR || t == ct.TYPE_NONE {
+		return t
+	}
+	res, _ := ct.make_union2(&c.store, t, ct.TYPE_UNDEFINED)
+	return res
+}
+
+@(private = "package", require_results)
+_type_is_union_with_tuple :: proc(c: ^Checker, t: ct.Type_Id) -> bool {
+	if ct.store_kind(&c.store, t) != .Union {
+		return false
+	}
+	if u := ct.store_union(&c.store, t); u != nil {
+		for m in u.types {
+			if ct.store_kind(&c.store, m) == .Tuple {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "package", require_results)
+_unwrap_destructure_tuple_source :: proc(c: ^Checker, eff_src: ct.Type_Id) -> ct.Type_Id {
+	k := ct.store_kind(&c.store, eff_src)
+	if k == .Type_Parameter || k == .Substitution {
+		if base := get_base_constraint_type(c, eff_src); base != ct.TYPE_NONE && base != eff_src {
+			if ct.store_kind(&c.store, base) == .Tuple || _type_is_union_with_tuple(c, base) {
+				return base
+			}
+		}
+	}
+	return eff_src
+}
+
+@(private = "package", require_results)
 _union_tuple_elem_type_at_index :: proc(
 	c: ^Checker,
 	union_t: ct.Type_Id,
@@ -889,7 +933,7 @@ _union_tuple_elem_type_at_index :: proc(
 			}
 		} else if el, ok := get_iterable_element_type(c, m); ok {
 			if parts_len < len(parts) {
-				parts[parts_len] = el
+				parts[parts_len] = _include_undefined_for_unchecked_index(c, el)
 				parts_len += 1
 			}
 			any_matched = true
@@ -3999,11 +4043,13 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 				emit_diag(c, file_id, t.span, diag.DIAG_T_NOT_ITERABLE, "destructure_not_iterable", "Iterable", type_string(c, eff_src))
 				iter_elem = ct.TYPE_ERROR
 			}
-			is_tup := ct.store_kind(&c.store, eff_src) == .Tuple
+			tup_src := _unwrap_destructure_tuple_source(c, eff_src)
+			is_tup := ct.store_kind(&c.store, tup_src) == .Tuple
+			is_union_with_tuple := _type_is_union_with_tuple(c, tup_src)
 			for raw_el, idx in t.elements {
 				el_t := iter_elem
 				if is_tup {
-					if cur_tup := ct.store_tuple(&c.store, eff_src); cur_tup != nil {
+					if cur_tup := ct.store_tuple(&c.store, tup_src); cur_tup != nil {
 						if te, _, ok := _tuple_elem_type_at_index(c, cur_tup, idx); ok {
 							el_t = te
 						} else {
@@ -4011,6 +4057,16 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 							el_t = ct.TYPE_UNDEFINED
 						}
 					}
+				} else if is_union_with_tuple {
+					union_el, all_oob := _union_tuple_elem_type_at_index(c, tup_src, idx)
+					if all_oob {
+						emit_diag(c, file_id, t.span, diag.DIAG_T_INVALID_INDEX, "tuple_destructure_oob", type_string(c, eff_src), "")
+						el_t = ct.TYPE_UNDEFINED
+					} else {
+						el_t = union_el
+					}
+				} else {
+					el_t = _include_undefined_for_unchecked_index(c, iter_elem)
 				}
 				switch el in raw_el {
 				case ^ast.Elision:
@@ -4077,6 +4133,16 @@ _check_assign_target_stmt :: proc(c: ^Checker, file_id: binder.File_Id, target: 
 					if key_ok {
 						_, _ = append(&omitted_keys, key_atom)
 						prop_t = _lookup_object_destr_prop(c, file_id, eff_src, key_atom, p.span, has_def)
+					} else if p.computed {
+						if key_expr, is_kexpr := ast.property_key_as_expr(p.name); is_kexpr && key_expr != nil {
+							kt := _get_cached_node_type(c, file_id, ast.expr_id(key_expr))
+							if kt == ct.TYPE_NONE {
+								kt = check_expr(c, file_id, key_expr)
+							}
+							if idx_v, has_idx := get_index_value_of_type(c, eff_src, kt); has_idx {
+								prop_t = _include_undefined_for_unchecked_index(c, idx_v)
+							}
+						}
 					}
 					switch b in p.binding {
 					case ^ast.Assign_Target_With_Default:
@@ -5071,10 +5137,10 @@ _lookup_object_destr_prop :: proc(
 	}
 	num_v := ct.TYPE_NONE
 	if _is_numeric_prop_name(atom_str(c, key_atom)) && _has_index_value_of_type(c, eff_src, ct.TYPE_NUMBER, &num_v) {
-		return num_v
+		return _include_undefined_for_unchecked_index(c, num_v)
 	}
 	if idx_v, has_idx := get_index_value_of_type(c, eff_src, ct.TYPE_STRING); has_idx {
-		return idx_v
+		return _include_undefined_for_unchecked_index(c, idx_v)
 	}
 	if has_default && _object_allows_default_missing_prop(c, eff_src) {
 		return ct.TYPE_UNDEFINED

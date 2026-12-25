@@ -11619,7 +11619,9 @@ _check_destructuring_assign_target :: proc(
 			_check_iterator_next_assignable(c, file_id, t.span, eff_rhs, ct.TYPE_UNDEFINED, false)
 		}
 
-		is_tup := ct.store_kind(&c.store, eff_rhs) == .Tuple
+		tup_src := _unwrap_destructure_tuple_source(c, eff_rhs)
+		is_tup := ct.store_kind(&c.store, tup_src) == .Tuple
+		is_union_with_tuple := _type_is_union_with_tuple(c, tup_src)
 		for raw_el, idx in t.elements {
 			switch el in raw_el {
 			case ^ast.Elision:
@@ -11630,7 +11632,7 @@ _check_destructuring_assign_target :: proc(
 				}
 				el_t := iter_elem
 				if is_tup {
-					if cur_tup := ct.store_tuple(&c.store, eff_rhs); cur_tup != nil {
+					if cur_tup := ct.store_tuple(&c.store, tup_src); cur_tup != nil {
 						if te, _, ok := _tuple_elem_type_at_index(c, cur_tup, idx); ok {
 							el_t = te
 						} else {
@@ -11638,6 +11640,16 @@ _check_destructuring_assign_target :: proc(
 							el_t = ct.TYPE_UNDEFINED
 						}
 					}
+				} else if is_union_with_tuple {
+					union_el, all_oob := _union_tuple_elem_type_at_index(c, tup_src, idx)
+					if all_oob {
+						emit_diag(c, file_id, el.span, diag.DIAG_T_INVALID_INDEX, "tuple_destructure_oob", type_string(c, eff_rhs), "")
+						el_t = ct.TYPE_UNDEFINED
+					} else {
+						el_t = union_el
+					}
+				} else {
+					el_t = _include_undefined_for_unchecked_index(c, iter_elem)
 				}
 				def_t := check_expr(c, file_id, el.init)
 				eff_el := _combine_destructure_default(c, el_t, def_t)
@@ -11645,7 +11657,7 @@ _check_destructuring_assign_target :: proc(
 			case ast.Assign_Target:
 				el_t := iter_elem
 				if is_tup {
-					if cur_tup := ct.store_tuple(&c.store, eff_rhs); cur_tup != nil {
+					if cur_tup := ct.store_tuple(&c.store, tup_src); cur_tup != nil {
 						if te, _, ok := _tuple_elem_type_at_index(c, cur_tup, idx); ok {
 							el_t = te
 						} else {
@@ -11653,6 +11665,16 @@ _check_destructuring_assign_target :: proc(
 							el_t = ct.TYPE_UNDEFINED
 						}
 					}
+				} else if is_union_with_tuple {
+					union_el, all_oob := _union_tuple_elem_type_at_index(c, tup_src, idx)
+					if all_oob {
+						emit_diag(c, file_id, ast.assign_target_span(el), diag.DIAG_T_INVALID_INDEX, "tuple_destructure_oob", type_string(c, eff_rhs), "")
+						el_t = ct.TYPE_UNDEFINED
+					} else {
+						el_t = union_el
+					}
+				} else {
+					el_t = _include_undefined_for_unchecked_index(c, iter_elem)
 				}
 				_check_destructuring_assign_target(c, file_id, el, el_t)
 			}
@@ -11788,13 +11810,13 @@ _lookup_destructure_obj_prop :: proc(
 		}
 		return pt
 	}
-	if idx_v, has_idx := get_index_value_of_type(c, eff_rhs, ct.TYPE_STRING); has_idx {
-		return idx_v
-	}
 	if _is_numeric_prop_name(key_str) {
 		if idx_v, has_idx := get_index_value_of_type(c, eff_rhs, ct.TYPE_NUMBER); has_idx {
-			return idx_v
+			return _include_undefined_for_unchecked_index(c, idx_v)
 		}
+	}
+	if idx_v, has_idx := get_index_value_of_type(c, eff_rhs, ct.TYPE_STRING); has_idx {
+		return _include_undefined_for_unchecked_index(c, idx_v)
 	}
 	if has_default {
 		if h := ct.store_header(&c.store, eff_rhs); h != nil && h.kind == .Object && (.Object_Literal in h.object_flags) {
