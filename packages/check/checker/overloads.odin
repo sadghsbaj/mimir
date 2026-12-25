@@ -382,7 +382,7 @@ _resolve_failed_overload_fallback :: proc(
 					inst_sid = instantiate_signature(c, fallback_sid, mapper, true)
 				}
 			} else {
-				inferred, inf_ok := infer_call_type_arguments(c, file_id, fallback_sid, tparams, &fsig, args, call_ctx, false, synth_first_arg_type, this_arg_type)
+				inferred, inf_ok := infer_call_type_arguments(c, file_id, fallback_sid, tparams, &fsig, args, call_ctx, false, synth_first_arg_type, this_arg_type, call_span)
 				defer delete(inferred, c.heap_alloc)
 				if inf_ok && len(inferred) == len(tparams) {
 					mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
@@ -536,6 +536,7 @@ _check_signature_call :: proc(
 	}
 
 	// 2. Explicit or inferred generic type arguments.
+	inst_targs_mapper := ct.MAPPER_ID_NONE
 	if len(sig.type_params) > 0 {
 		tp_stack: [8]ct.Type_Id = ---
 		tparams, tp_heap := _stack_or_heap_copy(sig.type_params, tp_stack[:], c.heap_alloc)
@@ -558,6 +559,7 @@ _check_signature_call :: proc(
 				}
 			} else {
 				mapper, _ := ct.make_array_mapper(&c.store, tparams, targs)
+				inst_targs_mapper = mapper
 				sig_id = instantiate_signature(c, sig_id_in, mapper, true)
 				if inst_sig := ct.store_signature(&c.store, sig_id); inst_sig != nil {
 					sig = inst_sig^
@@ -567,7 +569,7 @@ _check_signature_call :: proc(
 			}
 		} else {
 			touched_args = true
-			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, false, synth_first_arg_type, this_arg_type)
+			inferred, inf_ok := infer_call_type_arguments(c, file_id, sig_id_in, tparams, &sig, args, call_ctx, false, synth_first_arg_type, this_arg_type, call_span)
 			defer delete(inferred, c.heap_alloc)
 			if !inf_ok {
 				if !report {
@@ -575,6 +577,7 @@ _check_signature_call :: proc(
 				}
 			} else {
 				mapper, _ := ct.make_array_mapper(&c.store, tparams, inferred)
+				inst_targs_mapper = mapper
 				sig_id = instantiate_signature(c, sig_id_in, mapper, true)
 				if inst_sig := ct.store_signature(&c.store, sig_id); inst_sig != nil {
 					sig = inst_sig^
@@ -688,6 +691,7 @@ _check_signature_call :: proc(
 				}
 				if !_is_context_sensitive_expr(a) {
 					touched_args = true
+					pushed_ctx_alias := _try_push_ctx_alias_for_inst_param(c, file_id, a, &orig_sig, inst_targs_mapper, param_idx)
 					arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx) && _is_valid_const_assertion_arg(a)
 					save_const := c.in_const_context
 					if arg_const {
@@ -695,6 +699,9 @@ _check_signature_call :: proc(
 					}
 					at := check_expr(c, file_id, a, param_t)
 					c.in_const_context = save_const
+					if pushed_ctx_alias {
+						_ctx_alias_pop()
+					}
 					if has_param && !_arg_matches_param(c, at, param_t, rel_kind) {
 						return sig.return_type, false, true
 					}
@@ -771,6 +778,7 @@ _check_signature_call :: proc(
 				param_idx += 1
 				continue
 			}
+			pushed_ctx_alias := _try_push_ctx_alias_for_inst_param(c, file_id, a, &orig_sig, inst_targs_mapper, param_idx)
 			arg_const := _sig_arg_is_const_context(c, &orig_sig, param_idx) && _is_valid_const_assertion_arg(a)
 			save_const := c.in_const_context
 			if arg_const {
@@ -778,6 +786,9 @@ _check_signature_call :: proc(
 			}
 			at := check_expr(c, file_id, a, param_t)
 			c.in_const_context = save_const
+			if pushed_ctx_alias {
+				_ctx_alias_pop()
+			}
 			if has_param {
 				if report {
 					if !_check_arg_assignable_with_elaboration(c, file_id, a, at, param_t) {
@@ -857,6 +868,10 @@ _check_signature_call :: proc(
 				}
 			}
 		}
+	}
+
+	if all_ok {
+		_record_call_return_alias_origin(c, file_id, call_span, ret_t, &orig_sig, inst_targs_mapper)
 	}
 
 	return ret_t, all_ok, touched_args

@@ -971,9 +971,11 @@ _eval_indexed_access_uncached :: proc(c: ^Checker, obj_t, idx_t: ct.Type_Id) -> 
 					}
 				} else if lit.kind == .String {
 					if lit.str_atom == c.atom_length {
-						if !has_variadic {
+						if !has_variadic || (.Rest in tup.combined_flags) {
 							return _tuple_length_type(c, obj_t)
 						}
+						ia, _ := ct.make_indexed_access_type(&c.store, obj_t, idx_t)
+						return ia
 					}
 					if parsed, ok := strconv.parse_int(lit.raw_text); ok && parsed >= 0 {
 						if el, _, el_ok := _tuple_elem_type_at_variadic(c, obj_t, parsed); el_ok {
@@ -2097,6 +2099,10 @@ get_property_of_mapped_type :: proc(
 	if homomorphic_src != ct.TYPE_NONE {
 		if orig, orig_ok := get_property_of_type(c, homomorphic_src, key_atom); orig_ok {
 			pflags = orig.flags & {.Optional, .Readonly}
+			if c.opts.exact_optional_property_types && (.Optional in orig.flags) && data.optional_mod != .Remove &&
+				_is_homomorphic_direct_indexed_template(c, data, homomorphic_src) {
+				val_t = orig.type_id
+			}
 		}
 	}
 	switch data.readonly_mod {
@@ -2126,6 +2132,31 @@ get_property_of_mapped_type :: proc(
 		_lazy_mapped_put(&c.lazy_mapped_props, mapped_id, key_atom, res, .Found)
 	}
 	return res, true, true, true
+}
+
+@(private = "file", require_results)
+_is_homomorphic_direct_indexed_template :: proc(
+	c: ^Checker,
+	data: ct.Mapped_Data,
+	homomorphic_src: ct.Type_Id,
+) -> bool {
+	if data.template_type == ct.TYPE_NONE || homomorphic_src == ct.TYPE_NONE {
+		return false
+	}
+	if ct.store_kind(&c.store, data.template_type) != .Indexed_Access {
+		return false
+	}
+	ia := ct.store_indexed_access(&c.store, data.template_type)
+	if ia == nil || ia.index_type != data.type_param {
+		return false
+	}
+	if ia.object_type == homomorphic_src {
+		return true
+	}
+	if data.mapper != ct.MAPPER_ID_NONE {
+		return instantiate_type(c, ia.object_type, data.mapper) == homomorphic_src
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -2798,12 +2829,16 @@ eval_mapped_type :: proc(
 				continue
 			}
 			pflags: ct.Prop_Flags
+			prop_val := val_t
 			if homomorphic_src != ct.TYPE_NONE && orig_prop_atom != str.ATOM_NONE {
 				if orig, found := get_property_of_type(c, homomorphic_src, orig_prop_atom); found {
 					pflags = orig.flags & {.Optional, .Readonly}
+					if c.opts.exact_optional_property_types && (.Optional in orig.flags) && data.optional_mod != .Remove &&
+						_is_homomorphic_direct_indexed_template(c, data, homomorphic_src) {
+						prop_val = orig.type_id
+					}
 				}
 			}
-			prop_val := val_t
 			switch data.readonly_mod {
 			case .None:
 			case .Add:
@@ -3888,7 +3923,8 @@ _eval_conditional_loop :: proc(
 							// to prematurely constant-fold a generic conditional to `true`!).
 							rest_check := _get_restrictive_instantiation(c, inst_check, 0)
 							if rest_check != ct.TYPE_ANY && !_type_contains_any(c, rest_check, 0) &&
-								_is_assignable_in_conditional(c, rest_check, inst_ext) {
+								_is_assignable_in_conditional(c, rest_check, inst_ext) &&
+								!(ct.store_kind(&c.store, rest_check) == .Conditional && is_type_assignable_to(c, rest_check, ct.TYPE_NEVER)) {
 								branch_is_true = true
 								decided = true
 							}
@@ -3920,7 +3956,8 @@ _eval_conditional_loop :: proc(
 						} else {
 							rest_check := _get_restrictive_instantiation(c, inst_check, 0)
 							if rest_check != ct.TYPE_ANY && !_type_contains_any(c, rest_check, 0) &&
-								_is_assignable_in_conditional(c, rest_check, inst_ext) {
+								_is_assignable_in_conditional(c, rest_check, inst_ext) &&
+								!(ct.store_kind(&c.store, rest_check) == .Conditional && is_type_assignable_to(c, rest_check, ct.TYPE_NEVER)) {
 								branch_is_true = true
 								decided = true
 							}
@@ -6283,6 +6320,11 @@ get_indexed_access_base_constraint :: proc(c: ^Checker, ia_id: ct.Type_Id, depth
 	// 1. Direct `Indexed_Access` on a deferred `.Mapped` type (`{ [P in K]: F<P> }[I]`):
 	//    substitute `P -> I` in `F<P>` (matching `tsgo`'s `substituteIndexedMappedType`)
 	//    and recursively reduce nested templates (`.Template_Literal`, `.Intersection`, `.Conditional`, etc.)!
+	if ct.store_kind(&c.store, ia_obj) == .Tuple {
+		if lit := ct.store_literal(&c.store, ia_idx); lit != nil && lit.kind == .String && lit.str_atom == c.atom_length {
+			return ct.TYPE_NUMBER
+		}
+	}
 	if ct.store_kind(&c.store, ia_obj) == .Mapped {
 		if md := ct.store_mapped(&c.store, ia_obj); md != nil && md.name_type == ct.TYPE_NONE {
 			// `md.constraint_type` is already in `md.mapper`'s target space — do NOT double-instantiate!
@@ -6296,6 +6338,11 @@ get_indexed_access_base_constraint :: proc(c: ^Checker, ia_id: ct.Type_Id, depth
 	}
 
 	base_obj := get_base_constraint_type(c, ia_obj)
+	if ct.store_kind(&c.store, base_obj) == .Tuple {
+		if lit := ct.store_literal(&c.store, ia_idx); lit != nil && lit.kind == .String && lit.str_atom == c.atom_length {
+			return ct.TYPE_NUMBER
+		}
+	}
 	if ct.store_kind(&c.store, base_obj) == .Indexed_Access && base_obj == ia_obj {
 		base_obj = get_indexed_access_base_constraint(c, ia_obj, depth + 1, act)
 	}

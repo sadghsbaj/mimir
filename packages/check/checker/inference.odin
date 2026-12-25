@@ -7,6 +7,7 @@ import "core:unicode/utf8"
 import "mimir:arena"
 import "mimir:ast"
 import "mimir:diag"
+import sp "mimir:span"
 import "mimir:str"
 import "mimir:syntax"
 import binder "mimir_check:binder"
@@ -1408,6 +1409,7 @@ infer_call_type_arguments :: proc(
 	strict_constraints: bool,
 	synth_first_arg_type: ct.Type_Id = ct.TYPE_NONE,
 	this_arg_type: ct.Type_Id = ct.TYPE_NONE,
+	call_span: sp.Span = {},
 ) -> ([]ct.Type_Id, bool) {
 	n_tp := len(tparams)
 	if n_tp == 0 {
@@ -1420,7 +1422,8 @@ infer_call_type_arguments :: proc(
 	// Detect whether this call is eligible for O(1) `infer_memo` fast path:
 	// no context-sensitive args, no spread args, no synthetic tagged-template arg, no explicit `this` param
 	// (memo key does not include receiver type), and no strict_constraints probe mismatch.
-	can_memo := sig_id != ct.SIG_ID_NONE && !has_synth_first && sig.this_param == ct.TYPE_NONE
+	ctx_alias_entry, has_ctx_alias := _ctx_alias_find(c, file_id, call_span)
+	can_memo := sig_id != ct.SIG_ID_NONE && !has_synth_first && sig.this_param == ct.TYPE_NONE && !has_ctx_alias
 	has_any_const_param := false
 	for tp in tparams {
 		if tpd := ct.store_type_param(&c.store, tp); tpd != nil && tpd.is_const {
@@ -1435,7 +1438,7 @@ infer_call_type_arguments :: proc(
 	return_ctx_checked := false
 	return_ctx_wants_literals := false
 	if can_memo {
-		for arg in args {
+		for arg, idx in args {
 			if _, is_spread := arg.(^ast.Spread_Element); is_spread {
 				can_memo = false
 			} else if a, is_expr := ast.argument_as_expr(arg); is_expr {
@@ -1445,9 +1448,10 @@ infer_call_type_arguments :: proc(
 					// Bypass memo pre-pass so Pass 0 contextual return type flows into 0-param
 					// callbacks like `const f: () => "a" | "b" = identity(() => "a")` without widening!
 					can_memo = false
-				} else if has_concrete_return_ctx && _expr_is_unparameterized_call_or_new(a) {
-					// Bypass memo pre-pass so Pass 0 contextual return type flows into nested
-					// unparameterized generic calls like `andFilter<Row>(notFilter(fieldFilter("id", "u1")))`!
+				} else if (has_concrete_return_ctx || _sig_param_ast_is_generic_type_ref(c, sig, idx)) && _expr_is_unparameterized_call_or_new(a) {
+					// Bypass memo pre-pass so Pass 0 contextual return type / generic type-alias parameter context
+					// flows into nested unparameterized generic calls like `andFilter<Row>(notFilter(fieldFilter("id", "u1")))`
+					// or `create<State>()(persist(...))`!
 					can_memo = false
 				} else if has_concrete_return_ctx && (_expr_is_compound_literal(a) || _expr_is_call_with_contextual_arg(a)) {
 					if _expr_is_empty_compound_literal(a) {
@@ -1582,7 +1586,11 @@ infer_call_type_arguments :: proc(
 	// =========================================================================
 	// Pass 0: Return-Type Contextual Inference (lowest priority: .Return_Type)
 	// =========================================================================
-	if contextual_return_type != ct.TYPE_NONE &&
+	matched_ctx_alias := false
+	if has_ctx_alias {
+		matched_ctx_alias = _try_infer_pass0_from_ctx_alias(c, infos, sig, &ctx_alias_entry, &any_infer_tainted)
+	}
+	if !matched_ctx_alias && contextual_return_type != ct.TYPE_NONE &&
 		contextual_return_type != ct.TYPE_ERROR &&
 		contextual_return_type != ct.TYPE_ANY &&
 		contextual_return_type != ct.TYPE_UNKNOWN &&
@@ -1757,12 +1765,19 @@ infer_call_type_arguments :: proc(
 							}
 						}
 					}
+					pushed_ctx_alias := false
+					if _expr_is_unparameterized_call_or_new(a) {
+						pushed_ctx_alias = _try_push_ctx_alias_for_param(c, file_id, ast.expr_span(a), sig, param_idx - 1, tparams, infos)
+					}
 					save_const := c.in_const_context
 					if in_const && _is_valid_const_assertion_arg(a) {
 						c.in_const_context = true
 					}
 					at = check_expr(c, file_id, a, pass1_ctx)
 					c.in_const_context = save_const
+					if pushed_ctx_alias {
+						_ctx_alias_pop()
+					}
 					// An empty object literal `{}` checked under a compatible Pass 0 return context
 					// (e.g. `const m: Record<string, number> = xs.reduce((acc, x) => ..., {})`)
 					// preserves the contextual type instead of clobbering Pass 0 with `{}`!
@@ -1778,7 +1793,9 @@ infer_call_type_arguments :: proc(
 						at = inst_at
 					}
 				}
-				_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, false, false, &any_infer_tainted)
+				if !_try_infer_pass1_arg_from_alias_origin(c, file_id, a, at, sig, param_idx - 1, infos, &any_infer_tainted) {
+					_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, false, false, &any_infer_tainted)
+				}
 			} else {
 				// Intra-expression Pass 1: infer from non-context-sensitive properties/elements
 				// inside a context-sensitive object or array literal (e.g. `{ state: { count: 0 }, getter: s => s.count }`)!
@@ -1795,9 +1812,10 @@ infer_call_type_arguments :: proc(
 	// `g1(1)` / `f(E.A)` stay unfixed & preserve literals, whereas `g8(1, x => x + 1)`
 	// sets `is_fixed = true` BEFORE resolving so `T` widens `1` -> `number`!).
 	_Pass2_Arg :: struct {
-		expr: ast.Expr,
-		pt:   ct.Type_Id,
-		done: bool,
+		expr:      ast.Expr,
+		pt:        ct.Type_Id,
+		param_idx: int,
+		done:      bool,
 	}
 	p2_stack: [8]_Pass2_Arg
 	p2_args, p2_heap := _stack_or_heap_alloc(_Pass2_Arg, p2_stack[:], len(args), c.heap_alloc)
@@ -1831,26 +1849,33 @@ infer_call_type_arguments :: proc(
 		if !is_expr {
 			continue
 		}
-		pt, has_p := _sig_param_type_at(c, sig, param_idx)
+		cur_param_idx := param_idx
+		pt, has_p := _sig_param_type_at(c, sig, cur_param_idx)
 		param_idx += 1
 		if expr == nil || !has_p || !_is_context_sensitive_expr(expr) {
 			continue
 		}
 		if p2_count < len(p2_args) {
-			p2_args[p2_count] = _Pass2_Arg{expr = expr, pt = pt}
+			p2_args[p2_count] = _Pass2_Arg{expr = expr, pt = pt, param_idx = cur_param_idx}
 			p2_count += 1
 		}
 	}
 
-	// Fix Pass-1 parameters that are referenced by a Pass-2 argument's contextual parameter type!
+	// Fix Pass-0/Pass-1 parameters that are referenced by a Pass-2 argument's contextual parameter type!
 	// Set `is_fixed = true` BEFORE `_resolve_inference_info` (matching `tsgo` `mapper.go:320-322`)
-	// so fixed top-level literals widen (e.g. `g8(1, x => x + 1)` widens `T` from `1` to `number`).
+	// so fixed top-level literals widen (e.g. `g8(1, x => x + 1)` widens `T` from `1` to `number`)
+	// and Pass-0 return-context types used to contextually type callback inputs (e.g. `(set) => ...`)
+	// are locked before checking the callback body.
 	if p2_count > 0 {
 		for &info in infos {
-			if _info_has_candidates(&info) && info.priority < u16(Inference_Priority.Return_Type) {
+			if _info_has_candidates(&info) {
+				is_ret_prio := info.priority >= u16(Inference_Priority.Return_Type)
 				used_in_p2 := false
 				for j in 0 ..< p2_count {
-					if _type_mentions_target_tp(c, p2_args[j].pt, info.type_param, 0) {
+					if is_ret_prio && !_expr_is_fn_like(p2_args[j].expr) {
+						continue
+					}
+					if _p2_arg_params_mention_tp(c, p2_args[j].expr, p2_args[j].pt, info.type_param) {
 						used_in_p2 = true
 						break
 					}
@@ -1878,6 +1903,10 @@ infer_call_type_arguments :: proc(
 
 		_invalidate_expr_node_cache(c, file_id, expr)
 
+		pushed_ctx_alias := false
+		if _expr_is_unparameterized_call_or_new(expr) {
+			pushed_ctx_alias = _try_push_ctx_alias_for_param(c, file_id, ast.expr_span(expr), sig, p2_args[0].param_idx, tparams, infos)
+		}
 		in_const := _param_references_const_param(c, pt, infos, 0) && _is_valid_const_assertion_arg(expr)
 		save_const := c.in_const_context
 		if in_const {
@@ -1885,9 +1914,14 @@ infer_call_type_arguments :: proc(
 		}
 		at := check_expr(c, file_id, expr, ctx_pt)
 		c.in_const_context = save_const
+		if pushed_ctx_alias {
+			_ctx_alias_pop()
+		}
 
 		if !_is_no_infer_type(c, pt) {
-			_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
+			if !_try_infer_pass1_arg_from_alias_origin(c, file_id, expr, at, sig, p2_args[0].param_idx, infos, &any_infer_tainted) {
+				_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
+			}
 		}
 	} else if p2_count > 1 {
 		for phase in 0 ..< 2 {
@@ -1925,6 +1959,10 @@ infer_call_type_arguments :: proc(
 				// Invalidate stale cached node types inside the context-sensitive argument before checking.
 				_invalidate_expr_node_cache(c, file_id, expr)
 
+				pushed_ctx_alias := false
+				if _expr_is_unparameterized_call_or_new(expr) {
+					pushed_ctx_alias = _try_push_ctx_alias_for_param(c, file_id, ast.expr_span(expr), sig, p2_args[i].param_idx, tparams, infos)
+				}
 				in_const := _param_references_const_param(c, pt, infos, 0) && _is_valid_const_assertion_arg(expr)
 				save_const := c.in_const_context
 				if in_const {
@@ -1932,9 +1970,14 @@ infer_call_type_arguments :: proc(
 				}
 				at := check_expr(c, file_id, expr, ctx_pt)
 				c.in_const_context = save_const
+				if pushed_ctx_alias {
+					_ctx_alias_pop()
+				}
 
 				if !_is_no_infer_type(c, pt) {
-					_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
+					if !_try_infer_pass1_arg_from_alias_origin(c, file_id, expr, at, sig, p2_args[i].param_idx, infos, &any_infer_tainted) {
+						_infer_types_entry(c, infos, at, pt, u16(Inference_Priority.Direct), false, true)
+					}
 				}
 
 				// Only fix newly inferred parameters that are actually referenced in a remaining
@@ -2762,6 +2805,26 @@ _get_contextual_fn_sig_for_pass2 :: proc(c: ^Checker, ctx_pt: ct.Type_Id) -> ^ct
 				return ct.store_signature(&c.store, cs[0])
 			}
 		}
+	} else if k == .Intersection {
+		if inter := ct.store_intersection(&c.store, ctx_pt); inter != nil {
+			found_sig: ^ct.Signature = nil
+			for m in inter.types {
+				if ct.store_kind(&c.store, m) != .Object {
+					continue
+				}
+				ensure_object_members_resolved(c, m)
+				if obj := ct.store_object(&c.store, m); obj != nil {
+					cs := ct.object_call_sigs(&c.store, obj)
+					if len(cs) == 1 {
+						if found_sig != nil {
+							return nil
+						}
+						found_sig = ct.store_signature(&c.store, cs[0])
+					}
+				}
+			}
+			return found_sig
+		}
 	} else if k == .Union {
 		if u := ct.store_union(&c.store, ctx_pt); u != nil {
 			found_sig: ^ct.Signature = nil
@@ -2900,6 +2963,7 @@ _fix_unfixed_infos_referenced_by_fn_params :: proc(
 	if ctx_sig == nil {
 		return false
 	}
+	is_inter_ctx := ct.store_kind(&c.store, ctx_pt) == .Intersection
 	fixed_any := false
 	for &p, i in params.items {
 		if p.type_annotation != nil {
@@ -2909,7 +2973,8 @@ _fix_unfixed_infos_referenced_by_fn_params :: proc(
 			for &info, idx in infos {
 				if !info.is_fixed &&
 					_type_mentions_target_tp(c, cp_t, info.type_param, 0) &&
-					!_fn_expr_has_annotated_param_for_tp(c, params, ctx_sig, info.type_param) {
+					!_fn_expr_has_annotated_param_for_tp(c, params, ctx_sig, info.type_param) &&
+					(!is_inter_ctx || _info_has_candidates(&info) || !_type_mentions_target_tp(c, ctx_sig.return_type, info.type_param, 0)) {
 					_fix_single_info_for_pass2(c, &info, idx, tparams, infos, sig)
 					fixed_any = true
 				}
@@ -2921,7 +2986,8 @@ _fix_unfixed_infos_referenced_by_fn_params :: proc(
 			for &info, idx in infos {
 				if !info.is_fixed &&
 					_type_mentions_target_tp(c, cp_t, info.type_param, 0) &&
-					!_fn_expr_has_annotated_param_for_tp(c, params, ctx_sig, info.type_param) {
+					!_fn_expr_has_annotated_param_for_tp(c, params, ctx_sig, info.type_param) &&
+					(!is_inter_ctx || _info_has_candidates(&info) || !_type_mentions_target_tp(c, ctx_sig.return_type, info.type_param, 0)) {
 					_fix_single_info_for_pass2(c, &info, idx, tparams, infos, sig)
 					fixed_any = true
 				}
@@ -6048,6 +6114,17 @@ _infer_from_signature :: proc(
 		}
 	}
 
+	// Infer type predicate & return type BEFORE parameters so complex contravariant parameter
+	// conditionals (e.g. `Get<Mutate<StoreApi<T>, Mps>, 'setState', never>`) cannot exhaust
+	// `walk_steps` / depth budget and starve covariant return-type inference (`() => U`)!
+	if t.predicate.kind != .None && s.predicate.kind != .None &&
+		s.predicate.kind == t.predicate.kind &&
+		t.predicate.type_id != ct.TYPE_NONE && s.predicate.type_id != ct.TYPE_NONE {
+		_infer_from_types(c, state, s.predicate.type_id, t.predicate.type_id)
+	} else {
+		_infer_from_types(c, state, s.return_type, t.return_type)
+	}
+
 	// Parameters are contravariant under `strictFunctionTypes` (bivariant for methods)!
 	// Once `bivariant` is set on a method signature, it persists for nested signatures (`tsgo` `inferFromSignature`).
 	save_c := state.contravariant
@@ -6121,15 +6198,6 @@ _infer_from_signature :: proc(
 
 	state.contravariant = save_c
 	state.bivariant = save_b
-
-	// Type predicate & return type are covariant (matching tsgo `applyToReturnTypes`)!
-	if t.predicate.kind != .None && s.predicate.kind != .None &&
-		s.predicate.kind == t.predicate.kind &&
-		t.predicate.type_id != ct.TYPE_NONE && s.predicate.type_id != ct.TYPE_NONE {
-		_infer_from_types(c, state, s.predicate.type_id, t.predicate.type_id)
-		return
-	}
-	_infer_from_types(c, state, s.return_type, t.return_type)
 }
 
 @(private = "file", require_results)
@@ -6235,8 +6303,9 @@ _get_covariant_inference :: proc(
 		return ct.TYPE_NONE
 	}
 	preserve_lit := info.is_const_param || info.prefer_literal
-	widen_lit := !preserve_lit && info.top_level &&
-		(info.is_fixed || sig == nil || !_is_type_param_top_level_in_return(c, sig, info.type_param))
+	keep_fresh := info.top_level && !info.is_fixed && sig != nil &&
+		_is_type_param_top_level_in_return(c, sig, info.type_param)
+	widen_lit := !preserve_lit && !keep_fresh
 
 	if n == 1 {
 		cand := info.candidates[0]
@@ -7314,40 +7383,942 @@ _try_infer_from_same_alias_origin :: proc(
 	if len(variances) < n {
 		return false
 	}
+
+	skipped_unknown := false
+	inferred_any := false
 	for i in 0 ..< n {
 		if i < 64 && (needed_mask & (u64(1) << uint(i))) == 0 {
 			continue
 		}
-		vf := variances[i]
-		if (.Unmeasurable in vf) || (.Unreliable in vf) {
-			return false
-		}
 		if s_args[i] == ct.TYPE_UNKNOWN {
-			return false
+			skipped_unknown = true
+			continue
+		}
+		vf := variances[i]
+		is_unreliable := (.Unmeasurable in vf) || (.Unreliable in vf)
+		base_v := vf & VARIANCE_MASK_BASE
+		if !is_unreliable && base_v == {.Independent} {
+			continue
+		}
+		save_c := state.contravariant
+		save_b := state.bivariant
+		if !is_unreliable {
+			if base_v == {.Contravariant} {
+				state.contravariant = !state.contravariant
+			} else if base_v == {} {
+				state.bivariant = true
+			}
+		}
+		_infer_from_types(c, state, s_args[i], t_args[i])
+		state.contravariant = save_c
+		state.bivariant = save_b
+		inferred_any = true
+	}
+	return inferred_any
+}
+
+// =============================================================================
+// Generic Type-Alias Origin Propagation (Supports Intersection/Union/Tuple Aliases)
+// =============================================================================
+//
+// `variance.odin`'s global `alias_origins` intentionally skips `.Intersection`/`.Union`/`.Tuple`
+// structurally interned singletons to avoid cross-file aliasing. For call-site top-down Pass 0
+// contextual return inference and bottom-up Pass 1 argument inference on generic type aliases
+// (e.g. `StateCreator<T, Mis, Mos, U> = ((...) => U) & { $$storeMutators?: Mos }`), we resolve
+// alias type arguments directly from the signature/declaration AST using zero-allocation
+// thread-local call-scoped stacks/rings keyed by `(file_id, span)`.
+
+@(private = "file")
+_ALIAS_ORIGIN_MAX_ARGS :: 8
+@(private = "file")
+_CTX_ALIAS_STACK_CAP :: 32
+@(private = "file")
+_RET_ALIAS_RING_CAP :: 32
+
+@(private = "package")
+_Call_Alias_Entry :: struct {
+	checker:   ^Checker,
+	file_id:   binder.File_Id,
+	span:      sp.Span,
+	ret_type:  ct.Type_Id,
+	alias_sym: binder.Symbol_Id,
+	args:      [_ALIAS_ORIGIN_MAX_ARGS]ct.Type_Id,
+	arg_count: u8,
+}
+
+@(thread_local)
+_ctx_alias_stack: [_CTX_ALIAS_STACK_CAP]_Call_Alias_Entry
+@(thread_local)
+_ctx_alias_depth: int
+
+@(thread_local)
+_ret_alias_ring: [_RET_ALIAS_RING_CAP]_Call_Alias_Entry
+@(thread_local)
+_ret_alias_ring_next: int
+
+@(private = "package", require_results)
+_ctx_alias_find :: proc "contextless" (c: ^Checker, file_id: binder.File_Id, span: sp.Span) -> (_Call_Alias_Entry, bool) {
+	if _ctx_alias_depth <= 0 || span.end == 0 {
+		return {}, false
+	}
+	for i := _ctx_alias_depth - 1; i >= 0; i -= 1 {
+		e := _ctx_alias_stack[i]
+		if e.checker == c && e.file_id == file_id && e.span == span {
+			return e, true
 		}
 	}
+	return {}, false
+}
+
+@(private = "package")
+_ctx_alias_pop :: proc "contextless" () {
+	if _ctx_alias_depth > 0 {
+		_ctx_alias_depth -= 1
+	}
+}
+
+@(private = "package", require_results)
+_ret_alias_find :: proc "contextless" (c: ^Checker, file_id: binder.File_Id, span: sp.Span, ret_type: ct.Type_Id) -> (_Call_Alias_Entry, bool) {
+	if span.end == 0 || ret_type == ct.TYPE_NONE {
+		return {}, false
+	}
+	for i in 0 ..< _RET_ALIAS_RING_CAP {
+		idx := (_ret_alias_ring_next - 1 - i + _RET_ALIAS_RING_CAP * 2) % _RET_ALIAS_RING_CAP
+		e := _ret_alias_ring[idx]
+		if e.alias_sym == binder.SYMBOL_ID_NONE {
+			break
+		}
+		if e.checker == c && e.file_id == file_id && e.span == span && e.ret_type == ret_type {
+			return e, true
+		}
+	}
+	return {}, false
+}
+
+@(private = "package")
+_record_call_return_alias_origin :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	call_span: sp.Span,
+	ret_type: ct.Type_Id,
+	orig_sig: ^ct.Signature,
+	inst_mapper: ct.Mapper_Id,
+) {
+	if c == nil || c.pb == nil || orig_sig == nil || orig_sig.decl == binder.NODE_REF_NONE ||
+		call_span.end == 0 || ret_type < ct.TYPE_FIRST_DYNAMIC {
+		return
+	}
+	_, decl_ret, decl_file := _sig_decl_param_and_ret_ast(c, orig_sig.decl)
+	if decl_ret == nil || !_ast_is_generic_type_ref(decl_ret) {
+		return
+	}
+	eff_mapper := _build_sig_decl_mapper(c, orig_sig, inst_mapper)
+	asym, args, n, ok := _resolve_type_ref_alias_args_buf(c, decl_file, decl_ret, eff_mapper)
+	if !ok || n == 0 {
+		return
+	}
+	_ret_alias_ring[_ret_alias_ring_next] = _Call_Alias_Entry{
+		checker   = c,
+		file_id   = file_id,
+		span      = call_span,
+		ret_type  = ret_type,
+		alias_sym = asym,
+		args      = args,
+		arg_count = u8(n),
+	}
+	_ret_alias_ring_next = (_ret_alias_ring_next + 1) % _RET_ALIAS_RING_CAP
+}
+
+@(private = "file", require_results)
+_sig_decl_param_and_ret_ast :: proc(
+	c: ^Checker,
+	decl: binder.Node_Ref,
+) -> (decl_params: ^ast.Formal_Parameters, decl_ret: ast.Ts_Type, decl_file: binder.File_Id) {
+	if c == nil || c.pb == nil || decl == binder.NODE_REF_NONE {
+		return nil, nil, binder.FILE_ID_NONE
+	}
+	decl_file = decl.file
+	f := binder.get_file(c.pb, decl_file)
+	if f == nil || int(decl.node) >= len(f.nodes) {
+		return nil, nil, binder.FILE_ID_NONE
+	}
+	#partial switch n in f.nodes[decl.node] {
+	case ^ast.Ts_Call_Signature_Declaration:
+		if n != nil {
+			return n.params, n.return_type, decl_file
+		}
+	case ^ast.Ts_Function_Type:
+		if n != nil {
+			return n.params, n.return_type, decl_file
+		}
+	case ^ast.Ts_Method_Signature:
+		if n != nil {
+			return n.params, n.return_type, decl_file
+		}
+	case ^ast.Function_Node:
+		if n != nil {
+			return n.params, n.return_type, decl_file
+		}
+	}
+	return nil, nil, binder.FILE_ID_NONE
+}
+
+@(private = "file", require_results)
+_sig_decl_type_params_ast :: proc(
+	c: ^Checker,
+	decl: binder.Node_Ref,
+) -> (tp_list: ^ast.Ts_Type_Parameter_Declaration, decl_file: binder.File_Id) {
+	if c == nil || c.pb == nil || decl == binder.NODE_REF_NONE {
+		return nil, binder.FILE_ID_NONE
+	}
+	decl_file = decl.file
+	f := binder.get_file(c.pb, decl_file)
+	if f == nil || int(decl.node) >= len(f.nodes) {
+		return nil, binder.FILE_ID_NONE
+	}
+	#partial switch n in f.nodes[decl.node] {
+	case ^ast.Ts_Call_Signature_Declaration:
+		if n != nil {
+			return n.type_parameters, decl_file
+		}
+	case ^ast.Ts_Function_Type:
+		if n != nil {
+			return n.type_parameters, decl_file
+		}
+	case ^ast.Ts_Method_Signature:
+		if n != nil {
+			return n.type_parameters, decl_file
+		}
+	case ^ast.Function_Node:
+		if n != nil {
+			return n.type_parameters, decl_file
+		}
+	}
+	return nil, binder.FILE_ID_NONE
+}
+
+@(private = "file", require_results)
+_recover_enclosing_alias_mapper :: proc(
+	c: ^Checker,
+	sig: ^ct.Signature,
+	sm_local: ct.Mapper_Id,
+) -> ct.Mapper_Id {
+	if c == nil || c.pb == nil || sig == nil || sig.decl == binder.NODE_REF_NONE {
+		return ct.MAPPER_ID_NONE
+	}
+	f := binder.get_file(c.pb, sig.decl.file)
+	if f == nil || int(sig.decl.node) >= len(f.parents) {
+		return ct.MAPPER_ID_NONE
+	}
+	ta_decl: ^ast.Ts_Type_Alias_Declaration = nil
+	cur := f.parents[sig.decl.node]
+	for step := 0; cur != syntax.NODE_ID_NONE && int(cur) < len(f.nodes) && step < 8; step += 1 {
+		if ta, is_ta := f.nodes[cur].(^ast.Ts_Type_Alias_Declaration); is_ta && ta != nil {
+			ta_decl = ta
+			break
+		}
+		if int(cur) >= len(f.parents) {
+			break
+		}
+		cur = f.parents[cur]
+	}
+	if ta_decl == nil || ta_decl.type_parameters == nil || len(ta_decl.type_parameters.params) == 0 {
+		return ct.MAPPER_ID_NONE
+	}
+
+	saved_diags := c.diags
+	c.diags = nil
+	defer c.diags = saved_diags
+
+	tp_stack: [8]ct.Type_Id = ---
+	outer_tps, tp_heap := _resolve_type_param_list_buf(c, sig.decl.file, ta_decl.type_parameters, tp_stack[:])
+	if len(outer_tps) == 0 {
+		if tp_heap {
+			delete(outer_tps, c.heap_alloc)
+		}
+		return ct.MAPPER_ID_NONE
+	}
+	defer if tp_heap {
+		delete(outer_tps, c.heap_alloc)
+	}
+
+	infos_stack: [8]Inference_Info
+	infos: []Inference_Info
+	infos_heap := false
+	if len(outer_tps) <= len(infos_stack) {
+		infos = infos_stack[:len(outer_tps)]
+	} else if buf, err := make([]Inference_Info, len(outer_tps), c.heap_alloc); err == nil {
+		infos = buf
+		infos_heap = true
+	} else {
+		return ct.MAPPER_ID_NONE
+	}
+	defer {
+		for &info in infos {
+			if info.candidates.allocator.procedure != nil {
+				delete(info.candidates)
+			}
+			if info.contra_candidates.allocator.procedure != nil {
+				delete(info.contra_candidates)
+			}
+		}
+		if infos_heap {
+			delete(infos, c.heap_alloc)
+		}
+	}
+	for tp, i in outer_tps {
+		infos[i] = Inference_Info{
+			type_param = tp,
+			priority   = INFERENCE_PRIORITY_MAX,
+			top_level  = true,
+		}
+	}
+
+	if decl_tp_ast, decl_file := _sig_decl_type_params_ast(c, sig.decl); decl_tp_ast != nil {
+		n_local := min(len(sig.type_params), len(decl_tp_ast.params))
+		for i in 0 ..< n_local {
+			tpd := ct.store_type_param(&c.store, sig.type_params[i])
+			if tpd == nil {
+				continue
+			}
+			ast_tp := decl_tp_ast.params[i]
+			if ast_tp.default_type != nil && tpd.default_type != ct.TYPE_NONE {
+				raw_def := get_type_from_type_node(c, decl_file, ast_tp.default_type)
+				if sm_local != ct.MAPPER_ID_NONE {
+					raw_def = instantiate_type(c, raw_def, sm_local)
+				}
+				_infer_types_entry(c, infos, tpd.default_type, raw_def, u16(Inference_Priority.Direct), false)
+			}
+			if ast_tp.constraint != nil && tpd.constraint != ct.TYPE_NONE {
+				raw_con := get_type_from_type_node(c, decl_file, ast_tp.constraint)
+				if sm_local != ct.MAPPER_ID_NONE {
+					raw_con = instantiate_type(c, raw_con, sm_local)
+				}
+				_infer_types_entry(c, infos, tpd.constraint, raw_con, u16(Inference_Priority.Direct), false)
+			}
+		}
+	}
+	decl_params, decl_ret, decl_file := _sig_decl_param_and_ret_ast(c, sig.decl)
+	if decl_ret != nil && sig.return_type != ct.TYPE_NONE {
+		raw_ret := get_type_from_type_node(c, decl_file, decl_ret)
+		if sm_local != ct.MAPPER_ID_NONE {
+			raw_ret = instantiate_type(c, raw_ret, sm_local)
+		}
+		_infer_types_entry(c, infos, sig.return_type, raw_ret, u16(Inference_Priority.Direct), false)
+	}
+	if decl_params != nil {
+		n_p := min(len(sig.params), len(decl_params.items))
+		for i in 0 ..< n_p {
+			if decl_params.items[i].type_annotation != nil && sig.params[i].type_id != ct.TYPE_NONE {
+				raw_pt := get_type_from_type_node(c, decl_file, decl_params.items[i].type_annotation)
+				if sm_local != ct.MAPPER_ID_NONE {
+					raw_pt = instantiate_type(c, raw_pt, sm_local)
+				}
+				_infer_types_entry(c, infos, sig.params[i].type_id, raw_pt, u16(Inference_Priority.Direct), false)
+			}
+		}
+	}
+
+	vals_stack: [8]ct.Type_Id = ---
+	vals, v_heap := _stack_or_heap_alloc(ct.Type_Id, vals_stack[:], len(outer_tps), c.heap_alloc)
+	if len(vals) != len(outer_tps) {
+		return ct.MAPPER_ID_NONE
+	}
+	defer if v_heap {
+		delete(vals, c.heap_alloc)
+	}
+	any_found := false
+	for &info, i in infos {
+		if _info_has_candidates(&info) {
+			vals[i] = _resolve_inference_info(c, &info, nil, infos)
+			any_found = true
+		} else {
+			vals[i] = outer_tps[i]
+		}
+	}
+	if !any_found {
+		return ct.MAPPER_ID_NONE
+	}
+	m, _ := ct.make_array_mapper(&c.store, outer_tps, vals)
+	return m
+}
+
+@(private = "file", require_results)
+_build_sig_decl_mapper :: proc(
+	c: ^Checker,
+	sig: ^ct.Signature,
+	extra_mapper: ct.Mapper_Id = ct.MAPPER_ID_NONE,
+) -> ct.Mapper_Id {
+	sm_local := ct.MAPPER_ID_NONE
+	if len(sig.type_params) > 0 {
+		orig_tps: []ct.Type_Id
+		orig_tp_stack: [8]ct.Type_Id = ---
+		orig_tp_heap := false
+		defer if orig_tp_heap {
+			delete(orig_tps, c.heap_alloc)
+		}
+		if sig.target != ct.SIG_ID_NONE {
+			orig_sig := ct.store_signature(&c.store, sig.target)
+			for step := 0; orig_sig != nil && orig_sig.target != ct.SIG_ID_NONE && step < 8; step += 1 {
+				orig_sig = ct.store_signature(&c.store, orig_sig.target)
+			}
+			if orig_sig != nil && len(orig_sig.type_params) == len(sig.type_params) {
+				orig_tps = orig_sig.type_params
+			}
+		}
+		if len(orig_tps) == 0 {
+			if tp_ast, decl_file := _sig_decl_type_params_ast(c, sig.decl); tp_ast != nil && len(tp_ast.params) == len(sig.type_params) {
+				saved_diags := c.diags
+				c.diags = nil
+				orig_tps, orig_tp_heap = _resolve_type_param_list_buf(c, decl_file, tp_ast, orig_tp_stack[:])
+				c.diags = saved_diags
+			}
+		}
+		if len(orig_tps) == len(sig.type_params) {
+			any_diff := false
+			for i in 0 ..< len(sig.type_params) {
+				if orig_tps[i] != sig.type_params[i] {
+					any_diff = true
+					break
+				}
+			}
+			if any_diff {
+				sm_local, _ = ct.make_shadow_array_mapper(&c.store, orig_tps, sig.type_params)
+			}
+		}
+	}
+
+	eff := extra_mapper
+	if sm_local != ct.MAPPER_ID_NONE {
+		if eff != ct.MAPPER_ID_NONE {
+			eff, _ = ct.combine_mappers(&c.store, sm_local, eff)
+		} else {
+			eff = sm_local
+		}
+	}
+	outer_m := sig.mapper
+	if outer_m == ct.MAPPER_ID_NONE && extra_mapper != ct.MAPPER_ID_NONE {
+		outer_m = _recover_enclosing_alias_mapper(c, sig, sm_local)
+	}
+	if outer_m != ct.MAPPER_ID_NONE {
+		if eff != ct.MAPPER_ID_NONE {
+			eff, _ = ct.merge_mappers(&c.store, eff, outer_m)
+		} else {
+			eff = outer_m
+		}
+	}
+	return eff
+}
+
+@(private = "file", require_results)
+_sig_param_ast_is_generic_type_ref :: proc(
+	c: ^Checker,
+	sig: ^ct.Signature,
+	param_idx: int,
+) -> bool {
+	if sig == nil || param_idx < 0 || sig.decl == binder.NODE_REF_NONE {
+		return false
+	}
+	decl_params, _, _ := _sig_decl_param_and_ret_ast(c, sig.decl)
+	if decl_params == nil || param_idx >= len(decl_params.items) {
+		return false
+	}
+	ann := decl_params.items[param_idx].type_annotation
+	return ann != nil && _ast_is_generic_type_ref(ann)
+}
+
+@(private = "file", require_results)
+_ast_is_generic_type_ref :: proc "contextless" (tn: ast.Ts_Type) -> bool {
+	cur := tn
+	for cur != nil {
+		if p, is_p := cur.(^ast.Ts_Parenthesized_Type); is_p && p != nil {
+			cur = p.type_annotation
+			continue
+		}
+		break
+	}
+	ref, is_ref := cur.(^ast.Ts_Type_Reference)
+	return is_ref && ref != nil && ref.type_arguments != nil && len(ref.type_arguments.params) > 0
+}
+
+@(private = "file", require_results)
+_resolve_type_ref_alias_args_buf :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	type_ast: ast.Ts_Type,
+	mapper: ct.Mapper_Id,
+) -> (alias_sym: binder.Symbol_Id, out_args: [_ALIAS_ORIGIN_MAX_ARGS]ct.Type_Id, out_n: int, ok: bool) {
+	cur := type_ast
+	for cur != nil {
+		if p, is_p := cur.(^ast.Ts_Parenthesized_Type); is_p && p != nil {
+			cur = p.type_annotation
+			continue
+		}
+		break
+	}
+	ref, is_ref := cur.(^ast.Ts_Type_Reference)
+	if !is_ref || ref == nil || ref.type_arguments == nil || len(ref.type_arguments.params) == 0 {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+
+	sym_id := binder.SYMBOL_ID_NONE
+	if ref.qualified != nil {
+		resolved, rok := _resolve_type_name(c, file_id, ref.id, ref.qualified)
+		if !rok {
+			return binder.SYMBOL_ID_NONE, {}, 0, false
+		}
+		sym_id = resolved
+	} else {
+		atom, aok := lookup_pb_atom(c, ref.ident.name)
+		if !aok {
+			return binder.SYMBOL_ID_NONE, {}, 0, false
+		}
+		sym_id = binder.resolve_name(
+			c.pb,
+			file_id,
+			ref.id,
+			atom,
+			binder.SYMBOL_TYPE_MASK | binder.SYMBOL_NAMESPACE_MASK | {.Alias},
+		)
+	}
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	sym_id = binder.get_canonical_symbol(c.pb, sym_id)
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym != nil && (.Alias in sym.flags) && (sym.flags & binder.SYMBOL_TYPE_MASK) == {} {
+		if target_sym, tok := _resolve_alias(c, sym_id); tok {
+			sym_id = binder.get_canonical_symbol(c.pb, target_sym)
+			sym = binder.get_symbol(c.pb, sym_id)
+		}
+	}
+	if sym == nil || (.Type_Alias not_in sym.flags) {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+
+	decl_node, decl_file := _find_type_alias_decl(c, sym)
+	if decl_node == nil || decl_node.type_parameters == nil || len(decl_node.type_parameters.params) == 0 {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	if len(decl_node.type_parameters.params) > _ALIAS_ORIGIN_MAX_ARGS {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+
+	saved_diags := c.diags
+	c.diags = nil
+	defer c.diags = saved_diags
+
+	tp_stack: [_ALIAS_ORIGIN_MAX_ARGS]ct.Type_Id = ---
+	tparams, tp_heap := _resolve_type_param_list_buf(c, decl_file, decl_node.type_parameters, tp_stack[:])
+	if len(tparams) == 0 || len(tparams) > _ALIAS_ORIGIN_MAX_ARGS {
+		if tp_heap {
+			delete(tparams, c.heap_alloc)
+		}
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	defer if tp_heap {
+		delete(tparams, c.heap_alloc)
+	}
+
+	args_stack: [_ALIAS_ORIGIN_MAX_ARGS]ct.Type_Id = ---
+	args, args_heap, args_ok := _resolve_and_check_type_args_buf(c, file_id, ref.span, tparams, ref.type_arguments, args_stack[:], false)
+	defer if args_heap {
+		delete(args, c.heap_alloc)
+	}
+	if !args_ok || len(args) == 0 || len(args) > _ALIAS_ORIGIN_MAX_ARGS {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	for a, i in args {
+		out_args[i] = instantiate_type(c, a, mapper) if mapper != ct.MAPPER_ID_NONE else a
+	}
+	return sym.id, out_args, len(args), true
+}
+
+@(private = "file", require_results)
+_try_push_ctx_alias_for_param :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	arg_span: sp.Span,
+	sig: ^ct.Signature,
+	param_idx: int,
+	tparams: []ct.Type_Id,
+	infos: []Inference_Info,
+) -> bool {
+	if _ctx_alias_depth >= _CTX_ALIAS_STACK_CAP || arg_span.end == 0 || sig == nil || param_idx < 0 {
+		return false
+	}
+	decl_params, _, decl_file := _sig_decl_param_and_ret_ast(c, sig.decl)
+	if decl_params == nil || param_idx >= len(decl_params.items) {
+		return false
+	}
+	ann := decl_params.items[param_idx].type_annotation
+	if ann == nil || !_ast_is_generic_type_ref(ann) {
+		return false
+	}
+
+	// Build mapper mapping Pass 0/1 inferred params to their current resolution, and uninferred
+	// outer call type parameters to `unknown` so they never leak into the inner call!
+	pa_stack: [8]ct.Type_Id = ---
+	partial_args, pa_heap := _stack_or_heap_alloc(ct.Type_Id, pa_stack[:], len(tparams), c.heap_alloc)
+	if len(partial_args) != len(tparams) {
+		return false
+	}
+	defer if pa_heap {
+		delete(partial_args, c.heap_alloc)
+	}
+	for _, i in tparams {
+		if infos[i].inferred_type != ct.TYPE_NONE {
+			partial_args[i] = infos[i].inferred_type
+		} else if _info_has_candidates(&infos[i]) {
+			partial_args[i] = _resolve_inference_info(c, &infos[i], sig, infos)
+		} else {
+			partial_args[i] = ct.TYPE_UNKNOWN
+		}
+	}
+	extra_m, _ := ct.make_array_mapper(&c.store, tparams, partial_args)
+	eff_mapper := _build_sig_decl_mapper(c, sig, extra_m)
+	asym, args, n, ok := _resolve_type_ref_alias_args_buf(c, decl_file, ann, eff_mapper)
+	if !ok || n == 0 {
+		return false
+	}
+	has_concrete := false
+	for i in 0 ..< n {
+		if args[i] != ct.TYPE_NONE && args[i] != ct.TYPE_UNKNOWN && args[i] != ct.TYPE_ERROR && args[i] != ct.TYPE_ANY {
+			if _type_contains_unmapped_decl_tparam(c, args[i], sig.decl) {
+				args[i] = ct.TYPE_UNKNOWN
+			} else {
+				has_concrete = true
+			}
+		}
+	}
+	if !has_concrete {
+		return false
+	}
+	_ctx_alias_stack[_ctx_alias_depth] = _Call_Alias_Entry{
+		checker   = c,
+		file_id   = file_id,
+		span      = arg_span,
+		alias_sym = asym,
+		args      = args,
+		arg_count = u8(n),
+	}
+	_ctx_alias_depth += 1
+	return true
+}
+
+@(private = "package", require_results)
+_try_push_ctx_alias_for_inst_param :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	arg_expr: ast.Expr,
+	orig_sig: ^ct.Signature,
+	inst_mapper: ct.Mapper_Id,
+	param_idx: int,
+) -> bool {
+	if _ctx_alias_depth >= _CTX_ALIAS_STACK_CAP || arg_expr == nil || orig_sig == nil || param_idx < 0 ||
+		!_expr_is_unparameterized_call_or_new(arg_expr) {
+		return false
+	}
+	arg_span := ast.expr_span(arg_expr)
+	if arg_span.end == 0 {
+		return false
+	}
+	decl_params, _, decl_file := _sig_decl_param_and_ret_ast(c, orig_sig.decl)
+	if decl_params == nil || param_idx >= len(decl_params.items) {
+		return false
+	}
+	ann := decl_params.items[param_idx].type_annotation
+	if ann == nil || !_ast_is_generic_type_ref(ann) {
+		return false
+	}
+	eff_mapper := _build_sig_decl_mapper(c, orig_sig, inst_mapper)
+	asym, args, n, ok := _resolve_type_ref_alias_args_buf(c, decl_file, ann, eff_mapper)
+	if !ok || n == 0 {
+		return false
+	}
+	has_concrete := false
+	for i in 0 ..< n {
+		if args[i] != ct.TYPE_NONE && args[i] != ct.TYPE_UNKNOWN && args[i] != ct.TYPE_ERROR && args[i] != ct.TYPE_ANY {
+			if _type_contains_unmapped_decl_tparam(c, args[i], orig_sig.decl) {
+				args[i] = ct.TYPE_UNKNOWN
+			} else {
+				has_concrete = true
+			}
+		}
+	}
+	if !has_concrete {
+		return false
+	}
+	_ctx_alias_stack[_ctx_alias_depth] = _Call_Alias_Entry{
+		checker   = c,
+		file_id   = file_id,
+		span      = arg_span,
+		alias_sym = asym,
+		args      = args,
+		arg_count = u8(n),
+	}
+	_ctx_alias_depth += 1
+	return true
+}
+
+@(private = "file", require_results)
+_type_contains_unmapped_decl_tparam :: proc(
+	c: ^Checker,
+	id: ct.Type_Id,
+	decl: binder.Node_Ref,
+) -> bool {
+	if !could_contain_type_variables(c, id) || decl == binder.NODE_REF_NONE {
+		return false
+	}
+	if tp_ast, decl_file := _sig_decl_type_params_ast(c, decl); tp_ast != nil && len(tp_ast.params) > 0 {
+		saved_diags := c.diags
+		c.diags = nil
+		tp_stack: [8]ct.Type_Id = ---
+		tps, tp_heap := _resolve_type_param_list_buf(c, decl_file, tp_ast, tp_stack[:])
+		c.diags = saved_diags
+		defer if tp_heap {
+			delete(tps, c.heap_alloc)
+		}
+		for tp in tps {
+			if _type_mentions_target_tp(c, id, tp, 0) {
+				return true
+			}
+		}
+	}
+	f := binder.get_file(c.pb, decl.file)
+	if f != nil && int(decl.node) < len(f.parents) {
+		cur := f.parents[decl.node]
+		for step := 0; cur != syntax.NODE_ID_NONE && int(cur) < len(f.nodes) && step < 8; step += 1 {
+			if ta, is_ta := f.nodes[cur].(^ast.Ts_Type_Alias_Declaration); is_ta && ta != nil && ta.type_parameters != nil {
+				saved_diags := c.diags
+				c.diags = nil
+				tp_stack: [8]ct.Type_Id = ---
+				tps, tp_heap := _resolve_type_param_list_buf(c, decl.file, ta.type_parameters, tp_stack[:])
+				c.diags = saved_diags
+				defer if tp_heap {
+					delete(tps, c.heap_alloc)
+				}
+				for tp in tps {
+					if _type_mentions_target_tp(c, id, tp, 0) {
+						return true
+					}
+				}
+				break
+			}
+			if int(cur) >= len(f.parents) {
+				break
+			}
+			cur = f.parents[cur]
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_infer_from_alias_arg_pairs :: proc(
+	c: ^Checker,
+	infos: []Inference_Info,
+	alias_sym: binder.Symbol_Id,
+	s_args: []ct.Type_Id,
+	t_args: []ct.Type_Id,
+	priority: u16,
+	any_tainted: ^bool,
+) -> (inferred_any: bool, skipped_unknown: bool) {
+	n := min(len(s_args), len(t_args))
+	if n == 0 {
+		return false, false
+	}
+	needed_mask: u64 = 0
+	for i in 0 ..< n {
+		if could_contain_type_variables(c, t_args[i]) {
+			if i < 64 {
+				needed_mask |= (u64(1) << uint(i))
+			} else {
+				needed_mask = ~u64(0)
+			}
+		}
+	}
+	if needed_mask == 0 {
+		return false, false
+	}
+	variances, _ := _get_alias_type_param_variances_ex(c, alias_sym, needed_mask)
 
 	for i in 0 ..< n {
 		if i < 64 && (needed_mask & (u64(1) << uint(i))) == 0 {
 			continue
 		}
-		vf := variances[i]
-		base_v := vf & VARIANCE_MASK_BASE
-		if base_v == {.Independent} {
+		if s_args[i] == ct.TYPE_UNKNOWN || s_args[i] == ct.TYPE_NONE {
+			skipped_unknown = true
 			continue
 		}
-		save_c := state.contravariant
-		save_b := state.bivariant
-		if base_v == {.Contravariant} {
-			state.contravariant = !state.contravariant
-		} else if base_v == {} {
-			state.bivariant = true
+		contra := false
+		biv := false
+		if i < len(variances) {
+			vf := variances[i]
+			is_unreliable := (.Unmeasurable in vf) || (.Unreliable in vf)
+			base_v := vf & VARIANCE_MASK_BASE
+			if !is_unreliable {
+				if base_v == {.Independent} {
+					continue
+				}
+				if base_v == {.Contravariant} {
+					contra = true
+				} else if base_v == {} {
+					biv = true
+				}
+			}
 		}
-		_infer_from_types(c, state, s_args[i], t_args[i])
-		state.contravariant = save_c
-		state.bivariant = save_b
+		_infer_types_entry(c, infos, s_args[i], t_args[i], priority, contra, false, biv, any_tainted)
+		inferred_any = true
 	}
-	return true
+	return inferred_any, skipped_unknown
+}
+
+@(private = "file", require_results)
+_try_infer_pass0_from_ctx_alias :: proc(
+	c: ^Checker,
+	infos: []Inference_Info,
+	sig: ^ct.Signature,
+	entry: ^_Call_Alias_Entry,
+	any_tainted: ^bool,
+) -> bool {
+	if sig == nil || entry == nil || entry.alias_sym == binder.SYMBOL_ID_NONE {
+		return false
+	}
+	_, decl_ret, decl_file := _sig_decl_param_and_ret_ast(c, sig.decl)
+	if decl_ret == nil || !_ast_is_generic_type_ref(decl_ret) {
+		return false
+	}
+	eff_mapper := _build_sig_decl_mapper(c, sig)
+	ret_sym, ret_args, ret_n, ok := _resolve_type_ref_alias_args_buf(c, decl_file, decl_ret, eff_mapper)
+	if !ok || ret_sym != entry.alias_sym || ret_n != int(entry.arg_count) {
+		return false
+	}
+	inferred_any, _ := _infer_from_alias_arg_pairs(
+		c,
+		infos,
+		ret_sym,
+		entry.args[:entry.arg_count],
+		ret_args[:ret_n],
+		u16(Inference_Priority.Return_Type),
+		any_tainted,
+	)
+	return inferred_any
+}
+
+@(private = "file", require_results)
+_try_infer_pass1_arg_from_alias_origin :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	arg_expr: ast.Expr,
+	arg_type: ct.Type_Id,
+	sig: ^ct.Signature,
+	param_idx: int,
+	infos: []Inference_Info,
+	any_tainted: ^bool,
+) -> bool {
+	if sig == nil || param_idx < 0 || arg_expr == nil || arg_type < ct.TYPE_FIRST_DYNAMIC {
+		return false
+	}
+	decl_params, _, decl_file := _sig_decl_param_and_ret_ast(c, sig.decl)
+	if decl_params == nil || param_idx >= len(decl_params.items) {
+		return false
+	}
+	p_ann := decl_params.items[param_idx].type_annotation
+	if p_ann == nil || !_ast_is_generic_type_ref(p_ann) {
+		return false
+	}
+	eff_mapper := _build_sig_decl_mapper(c, sig)
+	p_sym, p_args, p_n, p_ok := _resolve_type_ref_alias_args_buf(c, decl_file, p_ann, eff_mapper)
+	if !p_ok || p_n == 0 {
+		return false
+	}
+
+	// Source alias args from (1) recent Call_Expr return ring, (2) Ident_Ref declaration annotation,
+	// or (3) global `alias_origins` for non-intersection aliases.
+	s_sym := binder.SYMBOL_ID_NONE
+	s_args: [_ALIAS_ORIGIN_MAX_ARGS]ct.Type_Id
+	s_n := 0
+	if ret_e, found := _ret_alias_find(c, file_id, ast.expr_span(arg_expr), arg_type); found {
+		s_sym = ret_e.alias_sym
+		s_args = ret_e.args
+		s_n = int(ret_e.arg_count)
+	} else if ident, is_id := ast.expr_without_parens(arg_expr).(^ast.Ident_Ref); is_id && ident != nil {
+		if id_sym, id_args, id_n, id_ok := _resolve_ident_decl_alias_args(c, file_id, ident); id_ok {
+			s_sym = id_sym
+			s_args = id_args
+			s_n = id_n
+		}
+	} else if ga_sym, ga_args, ga_ok := _alias_origin_get(&c.variance_cache, arg_type); ga_ok && len(ga_args) > 0 && len(ga_args) <= _ALIAS_ORIGIN_MAX_ARGS {
+		s_sym = ga_sym
+		for a, i in ga_args {
+			s_args[i] = a
+		}
+		s_n = len(ga_args)
+	}
+	if s_sym != p_sym || s_n != p_n {
+		return false
+	}
+	inferred_any, _ := _infer_from_alias_arg_pairs(
+		c,
+		infos,
+		p_sym,
+		s_args[:s_n],
+		p_args[:p_n],
+		u16(Inference_Priority.Direct),
+		any_tainted,
+	)
+	return inferred_any
+}
+
+@(private = "file", require_results)
+_resolve_ident_decl_alias_args :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	ident: ^ast.Ident_Ref,
+) -> (alias_sym: binder.Symbol_Id, out_args: [_ALIAS_ORIGIN_MAX_ARGS]ct.Type_Id, out_n: int, ok: bool) {
+	if c == nil || c.pb == nil || ident == nil {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	atom, aok := lookup_pb_atom(c, ident.name)
+	if !aok {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	sym_id := binder.resolve_name(c.pb, file_id, ident.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+	if sym_id == binder.SYMBOL_ID_NONE {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	sym_id = binder.get_canonical_symbol(c.pb, sym_id)
+	sym := binder.get_symbol(c.pb, sym_id)
+	if sym == nil {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	decl_ref := sym.value_declaration
+	if decl_ref == binder.NODE_REF_NONE {
+		decl_ref = binder.symbol_first_decl(sym)
+	}
+	if decl_ref == binder.NODE_REF_NONE {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	df := binder.get_file(c.pb, decl_ref.file)
+	if df == nil || int(decl_ref.node) >= len(df.nodes) {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	ann: ast.Ts_Type = nil
+	#partial switch n in df.nodes[decl_ref.node] {
+	case ^ast.Variable_Declarator:
+		if n != nil {
+			ann = n.type_annotation
+		}
+	case ^ast.Formal_Parameter:
+		if n != nil {
+			ann = n.type_annotation
+		}
+	}
+	if ann == nil || !_ast_is_generic_type_ref(ann) {
+		return binder.SYMBOL_ID_NONE, {}, 0, false
+	}
+	return _resolve_type_ref_alias_args_buf(c, decl_ref.file, ann, ct.MAPPER_ID_NONE)
 }
 
 @(private = "file", require_results)
