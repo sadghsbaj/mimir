@@ -60,9 +60,17 @@ _check_object_index_signature_compat :: proc(
 		if ii.key_type != ct.TYPE_STRING && ii.key_type != ct.TYPE_NUMBER && ii.key_type != ct.TYPE_ES_SYMBOL {
 			continue
 		}
+		is_ctor_obj := .Is_Constructor_Type in ct.store_object_flags(&c.store, type_id)
 		for j in 0 ..< prop_count {
 			p := ct.object_props(&c.store, ct.store_object(&c.store, type_id))[j]
-			if p.decl.file != file_id && p.decl.file != binder.FILE_ID_NONE {
+			if is_ctor_obj && atom_str(c, p.name) == "prototype" {
+				continue
+			}
+			if p.decl.file != file_id && p.decl.file != binder.FILE_ID_NONE && _should_suppress_diags_for_file(c, p.decl.file) {
+				continue
+			}
+			if (ii.decl.file != file_id && ii.decl.file != binder.FILE_ID_NONE) &&
+				(p.decl.file != file_id && p.decl.file != binder.FILE_ID_NONE) {
 				continue
 			}
 			pname := atom_str(c, p.name)
@@ -88,7 +96,7 @@ _check_object_index_signature_compat :: proc(
 			if (.Optional in p.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
 				prop_t, _ = ct.make_union2(&c.store, prop_t, ct.TYPE_UNDEFINED)
 			}
-			err_span := _decl_span_or_fallback(c, p.decl, file_id, fallback_span)
+			err_span := _decl_span_or_fallback(c, p.decl, file_id, _decl_span_or_fallback(c, ii.decl, file_id, fallback_span))
 			_ = check_type_assignable_to(c, prop_t, ii.value_type, file_id, err_span, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
 		}
 	}
@@ -139,7 +147,21 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 			base_t = ibases[0]
 			_check_extends_member_compat(c, file_id, inst_t, cls.span, true)
 			_check_static_extends_compat(c, file_id, ctor_t, base_t, cls.span)
+			// TS2675: Cannot extend a class whose constructor is marked as private.
+			if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) && cls.super_class != nil {
+				_check_extends_private_constructor(c, file_id, cls, base_t, cls_sym)
+			}
 		}
+	}
+	// TS2315: Non-generic base class given type arguments (`class B extends A<number>`).
+	if cls.super_class != nil && cls.super_type_arguments != nil && len(cls.super_type_arguments.params) > 0 &&
+		c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
+		_check_extends_non_generic_type_args(c, file_id, cls, base_t)
+	}
+	// TS2562: Base class expressions cannot reference class type parameters (`class Gen<T> extends base<T>() {}`).
+	if cls.super_class != nil && cls.type_parameters != nil && len(cls.type_parameters.params) > 0 &&
+		c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
+		_check_base_expr_class_tparams(c, file_id, cls)
 	}
 
 	if !is_abstract_class && base_t != ct.TYPE_NONE {
@@ -198,6 +220,11 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 
 	cls_is_ambient := (.Declare in cls.flags) || _is_declaration_file(c, file_id) || _node_in_ambient_module(c, file_id, cls.id)
 
+	// TS2808: A get accessor must be at least as accessible as its corresponding setter.
+	if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
+		_check_class_accessor_accessibility_pairs(c, file_id, cls.body.body)
+	}
+
 	for elem, elem_idx in cls.body.body {
 		c.instantiation_count = 0
 		c.complexity_limit_emitted = false
@@ -220,6 +247,9 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 			}
 			if (.Abstract in el.flags) && !is_abstract_class {
 				emit_diag(c, file_id, el.span, diag.DIAG_T_ABSTRACT_IN_CONCRETE, "abstract_member_in_concrete_class")
+			}
+			if (.Definite in el.flags) && el.type_annotation == nil && !cls_is_ambient && (.Declare not_in el.flags) {
+				emit_diag(c, file_id, el.span, diag.DIAG_T_DEFINITE_ASSIGNMENT, "definite_assignment_needs_type_annotation", "type annotation", "!")
 			}
 			_check_override_flag(c, file_id, el.span, el.key, .Computed in el.flags, .Override in el.flags, .Static in el.flags, base_t, cls_is_ambient || (.Declare in el.flags), .Abstract in el.flags)
 
@@ -244,6 +274,20 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 			}
 			if (.Abstract in el.flags) && !is_abstract_class {
 				emit_diag(c, file_id, el.span, diag.DIAG_T_ABSTRACT_IN_CONCRETE, "abstract_member_in_concrete_class")
+			}
+			if (.Definite in el.flags) && el.type_annotation == nil && !cls_is_ambient && (.Declare not_in el.flags) {
+				emit_diag(c, file_id, el.span, diag.DIAG_T_DEFINITE_ASSIGNMENT, "definite_assignment_needs_type_annotation", "type annotation", "!")
+			}
+			if c.opts.no_implicit_any && !cls_is_ambient && (.Declare not_in el.flags) && el.type_annotation == nil && el.value == nil && !_is_js_file_id(c, file_id) {
+				// TS7008: Unannotated `accessor` member implicitly has `any` type unless inferred from constructor or static block.
+				if key_atom, key_ok := _property_key_atom(c, file_id, el.key, .Computed in el.flags); key_ok {
+					owner_t := ctor_t if (.Static in el.flags) else inst_t
+					if prop, has_prop := get_property_of_type(c, owner_t, key_atom); has_prop && prop.type_id == ct.TYPE_ANY {
+						if !_class_auto_accessor_assigned_in_init_block(c, file_id, cls.body.body, key_atom, .Static in el.flags) {
+							emit_diag(c, file_id, el.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_member", "type annotation", atom_str(c, key_atom))
+						}
+					}
+				}
 			}
 			_check_override_flag(c, file_id, el.span, el.key, .Computed in el.flags, .Override in el.flags, .Static in el.flags, base_t, cls_is_ambient || (.Declare in el.flags), .Abstract in el.flags)
 			c.cur_this_type = ctor_t if (.Static in el.flags) else inst_this_t
@@ -311,7 +355,11 @@ check_class_node :: proc(c: ^Checker, file_id: binder.File_Id, cls: ^ast.Class_N
 					}
 				}
 			}
-			_check_function_declaration(c, file_id, el.value, ctor_cls, true, is_getter, setter_ctx_param)
+			is_ambient_priv_method := cls_is_ambient && el.accessibility == .Private && el.value.body == nil
+			_check_function_declaration(c, file_id, el.value, ctor_cls, true, is_getter, setter_ctx_param, is_ambient_priv_method)
+			if el.kind == .Set && el.value.body != nil {
+				_check_setter_no_return_value(c, file_id, el.value.body.statements)
+			}
 			if elem_idx > 0 && el.value.body != nil && (.Declare not_in cls.flags) &&
 				c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
 				if prev_md, is_prev_md := cls.body.body[elem_idx - 1].(^ast.Method_Definition); is_prev_md &&
@@ -501,12 +549,16 @@ _check_extends_member_compat :: proc(
 				der_is_acc := _prop_is_accessor(c, dp)
 				base_is_method := .Method in bp.flags
 				der_is_method := .Method in dp.flags
-				if base_is_acc && !der_is_acc && !der_is_method && (.Abstract not_in dp.flags) {
+				if base_is_acc && !der_is_acc && !der_is_method && (.Abstract not_in dp.flags) && (.Abstract not_in bp.flags) {
 					emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "property_overrides_accessor", "accessor", pname)
 					continue
 				}
 				if !base_is_acc && !base_is_method && der_is_acc && (.Abstract not_in bp.flags) {
 					emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "accessor_overrides_property", "property", pname)
+					continue
+				}
+				if !base_is_acc && !base_is_method && der_is_method && (.Abstract not_in bp.flags) && (.Abstract not_in dp.flags) {
+					emit_diag(c, file_id, err_span, diag.DIAG_T_CLASS_IMPLEMENTS, "method_overrides_property", "property", pname)
 					continue
 				}
 				if base_is_method && der_is_acc {
@@ -1594,9 +1646,11 @@ _check_interface_multi_base_conflicts :: proc(
 				}
 				p2_shape_ptr, found2 := ct.object_find_prop(&c.store, owner2, p1_shape.name)
 				if !found2 || p2_shape_ptr == nil {
-					continue
-				}
-				if p1_shape.decl == p2_shape_ptr.decl && p1_shape.type_id == p2_shape_ptr.type_id &&
+					// Check lazy/mapped bases of base j (e.g. `interface B extends Partial<X>`)!
+					if len(ct.object_base_types(&c.store, owner2)) == 0 {
+						continue
+					}
+				} else if p1_shape.decl == p2_shape_ptr.decl && p1_shape.type_id == p2_shape_ptr.type_id &&
 					!could_contain_type_variables(c, p1_shape.type_id) {
 					continue
 				}
@@ -1612,30 +1666,125 @@ _check_interface_multi_base_conflicts :: proc(
 				if !ok1 || !ok2 {
 					continue
 				}
-				if p1.decl == p2.decl && p1.type_id == p2.type_id {
-					continue
-				}
-				// Distinct private/protected declarations conflict across bases.
-				if ((.Private in p1.flags) || (.Private in p2.flags)) && p1.decl != p2.decl {
-					emit_diag(c, file_id, fallback_span, diag.DIAG_T_CLASS_IMPLEMENTS, "interface_base_conflict", "compatible base member", atom_str(c, p1.name))
+				if _check_interface_base_prop_pair_conflict(c, file_id, fallback_span, p1, p2) {
 					return
 				}
-				t1 := p1.type_id
-				if (.Optional in p1.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
-					t1, _ = ct.make_union2(&c.store, t1, ct.TYPE_UNDEFINED)
-				}
-				t2 := p2.type_id
-				if (.Optional in p2.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
-					t2, _ = ct.make_union2(&c.store, t2, ct.TYPE_UNDEFINED)
-				}
-				if !is_type_identical_to(c, t1, t2) &&
-					!(is_type_assignable_to(c, t1, t2) && is_type_assignable_to(c, t2, t1)) {
-					emit_assign_error(c, file_id, fallback_span, diag.DIAG_T_CLASS_IMPLEMENTS, t1, t2, "interface_base_conflict")
-					return
+			}
+
+			// Also check base j's own properties against base i when base i has unresolved/mapped bases
+			// (e.g. `interface A extends Partial<X>` vs `interface B { port?: number | undefined }`).
+			owner1_cur := ct.store_object(&c.store, shapes[i].owner_t)
+			owner2_cur := ct.store_object(&c.store, shapes[j].owner_t)
+			if owner1_cur != nil && owner2_cur != nil && len(ct.object_base_types(&c.store, owner1_cur)) > 0 {
+				p2_slice := ct.object_props(&c.store, owner2_cur)
+				if len(p2_slice) > 0 {
+					p2_stack: [32]ct.Prop_Info = ---
+					p2_snap, p2_heap := _stack_or_heap_copy(p2_slice, p2_stack[:], c.heap_alloc)
+					defer if p2_heap {
+						delete(p2_snap, c.heap_alloc)
+					}
+					for p2_shape in p2_snap {
+						if dp_ptr, has_own := ct.object_find_prop(&c.store, dobj, p2_shape.name); has_own && dp_ptr != nil && (.Inherited not_in dp_ptr.flags) {
+							continue
+						}
+						if _, already_in_1 := ct.object_find_prop(&c.store, owner1_cur, p2_shape.name); already_in_1 {
+							continue
+						}
+						if shapes[i].this_bound == ct.TYPE_NONE {
+							shapes[i].this_bound = _instantiate_interface_this_for_implements(c, shapes[i].base_t, derived_this_t)
+						}
+						if shapes[j].this_bound == ct.TYPE_NONE {
+							shapes[j].this_bound = _instantiate_interface_this_for_implements(c, shapes[j].base_t, derived_this_t)
+						}
+						p1, ok1 := _lookup_base_prop_lazy(c, shapes[i].this_bound, p2_shape.name)
+						p2, ok2 := _lookup_base_prop_lazy(c, shapes[j].this_bound, p2_shape.name)
+						if !ok1 || !ok2 {
+							continue
+						}
+						if _check_interface_base_prop_pair_conflict(c, file_id, fallback_span, p1, p2) {
+							return
+						}
+					}
 				}
 			}
 		}
 	}
+}
+
+@(private = "file", require_results)
+_check_interface_base_prop_pair_conflict :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	fallback_span: sp.Span,
+	p1, p2: ct.Prop_Info,
+) -> bool {
+	if p1.decl == p2.decl && p1.type_id == p2.type_id {
+		return false
+	}
+	// Distinct private declarations conflict across bases.
+	if ((.Private in p1.flags) || (.Private in p2.flags)) && p1.decl != p2.decl {
+		emit_diag(c, file_id, fallback_span, diag.DIAG_T_CLASS_IMPLEMENTS, "interface_base_conflict", "compatible base member", atom_str(c, p1.name))
+		return true
+	}
+	// TS2320: Required vs optional property mismatch across extended bases (even under `strictNullChecks: false`).
+	if (.Optional in p1.flags) != (.Optional in p2.flags) {
+		emit_diag(c, file_id, fallback_span, diag.DIAG_T_CLASS_IMPLEMENTS, "interface_base_conflict", "matching optionality", atom_str(c, p1.name))
+		return true
+	}
+	t1 := p1.type_id
+	if (.Optional in p1.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+		t1, _ = ct.make_union2(&c.store, t1, ct.TYPE_UNDEFINED)
+	}
+	t2 := p2.type_id
+	if (.Optional in p2.flags) && c.opts.strict_null_checks && !c.opts.exact_optional_property_types {
+		t2, _ = ct.make_union2(&c.store, t2, ct.TYPE_UNDEFINED)
+	}
+	if !is_type_identical_to(c, t1, t2) {
+		if _sigs_have_generic_vs_nongeneric_conflict(c, t1, t2) ||
+			!(is_type_assignable_to(c, t1, t2) && is_type_assignable_to(c, t2, t1)) {
+			emit_assign_error(c, file_id, fallback_span, diag.DIAG_T_CLASS_IMPLEMENTS, t1, t2, "interface_base_conflict")
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_sigs_have_generic_vs_nongeneric_conflict :: proc(c: ^Checker, t1, t2: ct.Type_Id) -> bool {
+	if ct.store_kind(&c.store, t1) != .Object || ct.store_kind(&c.store, t2) != .Object {
+		return false
+	}
+	o1 := ct.store_object(&c.store, t1)
+	o2 := ct.store_object(&c.store, t2)
+	if o1 == nil || o2 == nil {
+		return false
+	}
+	s1 := ct.object_call_sigs(&c.store, o1)
+	s2 := ct.object_call_sigs(&c.store, o2)
+	if len(s1) == 0 || len(s2) == 0 {
+		return false
+	}
+	g1, ng1 := false, false
+	for sid in s1 {
+		if sig := ct.store_signature(&c.store, sid); sig != nil {
+			if len(sig.type_params) > 0 {
+				g1 = true
+			} else {
+				ng1 = true
+			}
+		}
+	}
+	g2, ng2 := false, false
+	for sid in s2 {
+		if sig := ct.store_signature(&c.store, sid); sig != nil {
+			if len(sig.type_params) > 0 {
+				g2 = true
+			} else {
+				ng2 = true
+			}
+		}
+	}
+	return (g1 && !ng1 && ng2 && !g2) || (g2 && !ng2 && ng1 && !g1)
 }
 
 @(private = "file", require_results)
@@ -2230,4 +2379,424 @@ _node_span_for_ctor_shadow :: proc "contextless" (node: ast.Ast_Node) -> (sp.Spa
 		}
 	}
 	return {}, false
+}
+
+// TS2675: Cannot extend a class whose constructor is marked as `private`.
+@(private = "file")
+_check_extends_private_constructor :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	cls: ^ast.Class_Node,
+	base_t: ct.Type_Id,
+	cls_sym: binder.Symbol_Id,
+) {
+	bh := ct.store_header(&c.store, base_t)
+	if bh == nil || bh.kind != .Object || bh.symbol == binder.SYMBOL_ID_NONE {
+		return
+	}
+	base_canon := binder.get_canonical_symbol(c.pb, bh.symbol)
+	if base_canon == binder.SYMBOL_ID_NONE {
+		return
+	}
+	if cls_sym != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, cls_sym) == base_canon {
+		return
+	}
+	// Walk base class (and its ancestors) to see if its constructor is `private`.
+	cur_cls := base_canon
+	for _ in 0 ..< 16 {
+		bsym := binder.get_symbol(c.pb, cur_cls)
+		if bsym == nil || (.Class not_in bsym.flags) {
+			return
+		}
+		dref := bsym.value_declaration
+		if df := binder.get_file(c.pb, dref.file); df != nil && dref.node != syntax.NODE_ID_NONE && int(dref.node) < len(df.nodes) {
+			if bcls, ok := df.nodes[dref.node].(^ast.Class_Node); ok && bcls != nil && bcls.body != nil {
+				found_ctor := false
+				all_private := true
+				for elem in bcls.body.body {
+					if md, is_md := elem.(^ast.Method_Definition); is_md && md != nil && md.kind == .Constructor {
+						found_ctor = true
+						if md.accessibility != .Private {
+							all_private = false
+							break
+						}
+					}
+				}
+				if found_ctor {
+					if all_private && !_node_has_enclosing_class(c, file_id, cls.id, cur_cls, false) {
+						emit_diag(c, file_id, ast.expr_span(cls.super_class), diag.DIAG_T_ACCESSIBILITY, "cannot_extend_private_constructor", "non-private constructor", atom_str(c, bsym.name))
+					}
+					return
+				}
+			}
+		}
+		// Move to superclass if no explicit constructor on `cur_cls`.
+		inst_t := get_declared_type_of_symbol(c, cur_cls)
+		if inst_t == ct.TYPE_NONE || ct.store_kind(&c.store, inst_t) != .Object {
+			return
+		}
+		ensure_object_members_resolved(c, inst_t)
+		bobj := ct.store_object(&c.store, inst_t)
+		if bobj == nil {
+			return
+		}
+		nbases := ct.object_base_types(&c.store, bobj)
+		if len(nbases) == 0 {
+			return
+		}
+		nh := ct.store_header(&c.store, nbases[0])
+		if nh == nil || nh.symbol == binder.SYMBOL_ID_NONE {
+			return
+		}
+		next_canon := binder.get_canonical_symbol(c.pb, nh.symbol)
+		if next_canon == cur_cls {
+			return
+		}
+		cur_cls = next_canon
+	}
+}
+
+// TS2315: Non-generic base class given type arguments (`class B extends A<number>`).
+@(private = "file")
+_check_extends_non_generic_type_args :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	cls: ^ast.Class_Node,
+	base_t: ct.Type_Id,
+) {
+	if base_t == ct.TYPE_NONE || base_t == ct.TYPE_ERROR {
+		return
+	}
+	bh := ct.store_header(&c.store, base_t)
+	if bh == nil || bh.kind != .Object || bh.symbol == binder.SYMBOL_ID_NONE {
+		return
+	}
+	// If `base_t` is a generic Reference, it IS generic!
+	if .Reference in bh.object_flags {
+		return
+	}
+	// Check if `cls.super_class` itself has any generic construct signature (e.g. `var x: { new<T>(s: any): Q }`).
+	super_t := check_expr(c, file_id, cls.super_class)
+	if super_t != ct.TYPE_NONE && super_t != ct.TYPE_ANY && super_t != ct.TYPE_ERROR {
+		sbuf: _Sig_Buf
+		_collect_signatures_buf(c, super_t, true, &sbuf)
+		has_gen_ctor := false
+		for sid in _sig_buf_slice(&sbuf) {
+			if sig := ct.store_signature(&c.store, sid); sig != nil && len(sig.type_params) > 0 {
+				has_gen_ctor = true
+				break
+			}
+		}
+		_sig_buf_destroy(&sbuf)
+		if has_gen_ctor {
+			return
+		}
+	}
+	bsym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, bh.symbol))
+	if bsym == nil || (.Class not_in bsym.flags) {
+		return
+	}
+	dref := bsym.value_declaration
+	if df := binder.get_file(c.pb, dref.file); df != nil && dref.node != syntax.NODE_ID_NONE && int(dref.node) < len(df.nodes) {
+		if bcls, ok := df.nodes[dref.node].(^ast.Class_Node); ok && bcls != nil {
+			if bcls.type_parameters == nil || len(bcls.type_parameters.params) == 0 {
+				emit_diag(c, file_id, ast.expr_span(cls.super_class), diag.DIAG_T_TYPE_ARG_COUNT, "type_not_generic", "0 type arguments", atom_str(c, bsym.name))
+			}
+		}
+	}
+}
+
+// TS2562: Base class expressions cannot reference class type parameters (`class Gen<T> extends base<T>() {}`).
+@(private = "file")
+_check_base_expr_class_tparams :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	cls: ^ast.Class_Node,
+) {
+	if cls == nil || cls.super_class == nil || cls.type_parameters == nil {
+		return
+	}
+	// Simple entity names (`class D<T> extends Base`) cannot contain type arguments in `super_class` itself.
+	if _is_entity_name_expr(cls.super_class) {
+		return
+	}
+	tp_names: [16]string
+	tp_n := 0
+	for &tp in cls.type_parameters.params {
+		if tp.name != nil && tp_n < len(tp_names) {
+			tp_names[tp_n] = tp.name.name
+			tp_n += 1
+		}
+	}
+	if tp_n == 0 {
+		return
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil {
+		return
+	}
+	super_id := ast.expr_id(cls.super_class)
+	if super_id == syntax.NODE_ID_NONE {
+		return
+	}
+	for node, idx in f.nodes {
+		nid := syntax.Node_Id(idx)
+		if tr, is_tr := node.(^ast.Ts_Type_Reference); is_tr && tr != nil {
+			if !_node_is_descendant_of(f, nid, super_id) {
+				continue
+			}
+			if tr.qualified == nil && len(tr.ident.name) > 0 {
+				for ti in 0 ..< tp_n {
+					if tr.ident.name == tp_names[ti] {
+						emit_diag(c, file_id, tr.span, diag.DIAG_T_INVALID_TYPE_PARAM, "base_expr_class_tparam", "no class type parameter", tr.ident.name)
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_is_entity_name_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := ast.expr_without_parens(expr)
+	for {
+		#partial switch e in cur {
+		case ^ast.Ident_Ref:
+			return e != nil
+		case ^ast.Static_Member_Expr:
+			if e == nil || e.optional {
+				return false
+			}
+			cur = ast.expr_without_parens(e.object)
+		case:
+			return false
+		}
+	}
+}
+
+// TS2808: A get accessor must be at least as accessible as the setter.
+@(private = "file")
+_check_class_accessor_accessibility_pairs :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	body: []ast.Class_Element,
+) {
+	_acc_rank :: proc "contextless" (a: ast.Ts_Accessibility) -> int {
+		switch a {
+		case .None, .Public:
+			return 0
+		case .Protected:
+			return 1
+		case .Private:
+			return 2
+		}
+		return 0
+	}
+	for elem, i in body {
+		md, is_md := elem.(^ast.Method_Definition)
+		if !is_md || md == nil || md.kind != .Get {
+			continue
+		}
+		k1, ok1 := _property_key_atom(c, file_id, md.key, .Computed in md.flags)
+		if !ok1 {
+			continue
+		}
+		is_stat := .Static in md.flags
+		g_rank := _acc_rank(md.accessibility)
+		if g_rank == 0 {
+			continue
+		}
+		for other, j in body {
+			if j == i {
+				continue
+			}
+			omd, is_omd := other.(^ast.Method_Definition)
+			if !is_omd || omd == nil || omd.kind != .Set || (.Static in omd.flags) != is_stat {
+				continue
+			}
+			k2, ok2 := _property_key_atom(c, file_id, omd.key, .Computed in omd.flags)
+			if !ok2 || k2 != k1 {
+				continue
+			}
+			if g_rank > _acc_rank(omd.accessibility) {
+				emit_diag(c, file_id, md.span, diag.DIAG_T_ACCESSIBILITY, "getter_less_accessible_than_setter", "compatible accessor visibility", atom_str(c, k1))
+			}
+			break
+		}
+	}
+}
+
+@(private = "file", require_results)
+_class_auto_accessor_assigned_in_init_block :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	body: []ast.Class_Element,
+	key_atom: str.Atom,
+	is_static: bool,
+) -> bool {
+	for elem in body {
+		if is_static {
+			if sb, is_sb := elem.(^ast.Static_Block); is_sb && sb != nil {
+				if _stmts_assign_this_prop_any_path(c, file_id, sb.body, key_atom) {
+					return true
+				}
+			}
+		} else {
+			if md, is_md := elem.(^ast.Method_Definition); is_md && md != nil && md.kind == .Constructor && md.value != nil && md.value.body != nil {
+				if _stmts_assign_this_prop_any_path(c, file_id, md.value.body.statements, key_atom) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_stmts_assign_this_prop_any_path :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	stmts: []ast.Stmt,
+	key_atom: str.Atom,
+	depth: int = 0,
+) -> bool {
+	if depth >= 16 {
+		return false
+	}
+	for st in stmts {
+		if st == nil {
+			continue
+		}
+		#partial switch s in st {
+		case ^ast.Expr_Stmt:
+			if s != nil {
+				if ae, is_ae := ast.expr_without_parens(s.expression).(^ast.Assignment_Expr); is_ae && ae != nil && ae.op == .Assign {
+					if sm, is_sm := ae.left.(^ast.Static_Member_Expr); is_sm && sm != nil && _is_this_expr(sm.object) && intern_str(c, sm.property.name) == key_atom {
+						return true
+					}
+					if cm, is_cm := ae.left.(^ast.Computed_Member_Expr); is_cm && cm != nil && _is_this_expr(cm.object) {
+						kt := check_expr(c, file_id, cm.expression)
+						if ct.store_kind(&c.store, kt) == .Unique_Symbol {
+							if _unique_symbol_key_atom(c, kt) == key_atom {
+								return true
+							}
+						} else if lit := ct.store_literal(&c.store, kt); lit != nil {
+							if (lit.kind == .String && lit.str_atom == key_atom) ||
+								(lit.kind == .Number && len(lit.raw_text) > 0 && intern_str(c, lit.raw_text) == key_atom) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		case ^ast.Block_Stmt:
+			if s != nil && _stmts_assign_this_prop_any_path(c, file_id, s.body, key_atom, depth + 1) {
+				return true
+			}
+		case ^ast.If_Stmt:
+			if s != nil {
+				if s.consequent != nil && _stmts_assign_this_prop_any_path(c, file_id, []ast.Stmt{s.consequent}, key_atom, depth + 1) {
+					return true
+				}
+				if s.alternate != nil && _stmts_assign_this_prop_any_path(c, file_id, []ast.Stmt{s.alternate}, key_atom, depth + 1) {
+					return true
+				}
+			}
+		case ^ast.Try_Stmt:
+			if s != nil {
+				if s.block != nil && _stmts_assign_this_prop_any_path(c, file_id, s.block.body, key_atom, depth + 1) {
+					return true
+				}
+				if s.handler != nil && s.handler.body != nil && _stmts_assign_this_prop_any_path(c, file_id, s.handler.body.body, key_atom, depth + 1) {
+					return true
+				}
+				if s.finalizer != nil && _stmts_assign_this_prop_any_path(c, file_id, s.finalizer.body, key_atom, depth + 1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// TS2408: Setters cannot return a value (`return expr;`; bare `return;` is allowed).
+@(private = "package")
+_check_setter_no_return_value :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	stmts: []ast.Stmt,
+	depth: int = 0,
+) {
+	if c == nil || c.diags == nil || depth >= 32 {
+		return
+	}
+	for st in stmts {
+		if st == nil {
+			continue
+		}
+		#partial switch s in st {
+		case ^ast.Return_Stmt:
+			if s != nil && s.argument != nil {
+				emit_diag(c, file_id, s.span, diag.DIAG_T_TYPE_NOT_ASSIGNABLE, "setter_return_value", "no return value", "return expression")
+			}
+		case ^ast.Block_Stmt:
+			if s != nil {
+				_check_setter_no_return_value(c, file_id, s.body, depth + 1)
+			}
+		case ^ast.If_Stmt:
+			if s != nil {
+				if s.consequent != nil {
+					_check_setter_no_return_value(c, file_id, []ast.Stmt{s.consequent}, depth + 1)
+				}
+				if s.alternate != nil {
+					_check_setter_no_return_value(c, file_id, []ast.Stmt{s.alternate}, depth + 1)
+				}
+			}
+		case ^ast.While_Stmt:
+			if s != nil && s.body != nil {
+				_check_setter_no_return_value(c, file_id, []ast.Stmt{s.body}, depth + 1)
+			}
+		case ^ast.Do_While_Stmt:
+			if s != nil && s.body != nil {
+				_check_setter_no_return_value(c, file_id, []ast.Stmt{s.body}, depth + 1)
+			}
+		case ^ast.For_Stmt:
+			if s != nil && s.body != nil {
+				_check_setter_no_return_value(c, file_id, []ast.Stmt{s.body}, depth + 1)
+			}
+		case ^ast.For_In_Stmt:
+			if s != nil && s.body != nil {
+				_check_setter_no_return_value(c, file_id, []ast.Stmt{s.body}, depth + 1)
+			}
+		case ^ast.For_Of_Stmt:
+			if s != nil && s.body != nil {
+				_check_setter_no_return_value(c, file_id, []ast.Stmt{s.body}, depth + 1)
+			}
+		case ^ast.Switch_Stmt:
+			if s != nil {
+				for cs in s.cases {
+					if cs != nil {
+						_check_setter_no_return_value(c, file_id, cs.consequent, depth + 1)
+					}
+				}
+			}
+		case ^ast.Try_Stmt:
+			if s != nil {
+				if s.block != nil {
+					_check_setter_no_return_value(c, file_id, s.block.body, depth + 1)
+				}
+				if s.handler != nil && s.handler.body != nil {
+					_check_setter_no_return_value(c, file_id, s.handler.body.body, depth + 1)
+				}
+				if s.finalizer != nil {
+					_check_setter_no_return_value(c, file_id, s.finalizer.body, depth + 1)
+				}
+			}
+		case ^ast.Labeled_Stmt:
+			if s != nil && s.body != nil {
+				_check_setter_no_return_value(c, file_id, []ast.Stmt{s.body}, depth + 1)
+			}
+		}
+	}
 }

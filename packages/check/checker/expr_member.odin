@@ -84,6 +84,11 @@ _check_static_member :: proc(
 	}
 	obj_t := _check_chain_child(c, file_id, e.object, chain_short) if in_chain else check_expr(c, file_id, e.object)
 	is_opt := e.optional || (in_chain && chain_short == nil && _expr_is_optional_chain(e.object))
+	if !is_opt && !c.opts.strict_null_checks && (obj_t == ct.TYPE_UNDEFINED || obj_t == ct.TYPE_NULL) &&
+		_is_syntactic_null_or_undefined(c, file_id, e.object) {
+		emit_diag(c, file_id, ast.expr_span(e.object), diag.DIAG_T_POSSIBLY_NULLISH, "possibly_nullish", "non-nullish", type_string(c, obj_t))
+		return ct.TYPE_ERROR
+	}
 
 	effective_obj, became_opt := _unwrap_nullish_for_access(c, file_id, ast.expr_span(e.object), obj_t, is_opt)
 	if became_opt && chain_short != nil {
@@ -114,6 +119,14 @@ _finish_static_member_lookup :: proc(
 	if res_t != ct.TYPE_ERROR {
 		if _may_be_prop_used_before_init_receiver(c, e.object) {
 			_check_property_used_before_init(c, file_id, e.id, e.property.span, e.object, effective_obj, prop_atom, e.property.name)
+		}
+		// TS2715: Abstract property in class cannot be accessed in the constructor or class field initializer.
+		if c.diags != nil && (c.in_constructor_of_class != binder.SYMBOL_ID_NONE || c.in_class_field_init) &&
+			_is_this_expr(e.object) && !is_super_obj {
+			if prop, ok := get_property_of_type(c, effective_obj, prop_atom); ok &&
+				(.Abstract in prop.flags) && (.Method not_in prop.flags) {
+				emit_diag(c, file_id, e.property.span, diag.DIAG_T_ABSTRACT_IN_CONCRETE, "abstract_property_in_constructor", "concrete property", e.property.name)
+			}
 		}
 		// TS2449: namespace-qualified class used before its declaration (e.g. `class D extends a.C` where `C` is declared later).
 		if c.diags != nil && !_expr_is_declaration_file(c, file_id) {
@@ -207,6 +220,11 @@ _check_computed_member :: proc(
 		idx_t = check_expr(c, file_id, e.expression)
 	}
 	is_opt := e.optional || (in_chain && chain_short == nil && _expr_is_optional_chain(e.object))
+	if !is_opt && !c.opts.strict_null_checks && (obj_t == ct.TYPE_UNDEFINED || obj_t == ct.TYPE_NULL) &&
+		_is_syntactic_null_or_undefined(c, file_id, e.object) {
+		emit_diag(c, file_id, ast.expr_span(e.object), diag.DIAG_T_POSSIBLY_NULLISH, "possibly_nullish", "non-nullish", type_string(c, obj_t))
+		return ct.TYPE_ERROR
+	}
 
 	effective_obj, became_opt := _unwrap_nullish_for_access(c, file_id, ast.expr_span(e.object), obj_t, is_opt)
 	if became_opt && chain_short != nil {
@@ -238,8 +256,31 @@ _check_computed_member :: proc(
 }
 
 @(private = "file", require_results)
-_strip_nullish_and_void :: proc(c: ^Checker, id: ct.Type_Id) -> (ct.Type_Id, bool) {
+_is_empty_non_nullish_object :: proc(c: ^Checker, id: ct.Type_Id) -> bool {
+	if id == ct.TYPE_EMPTY_OBJECT {
+		return true
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil || h.kind != .Object || (.Anonymous not_in h.object_flags) {
+		return false
+	}
+	obj := ct.store_object(&c.store, id)
+	if obj == nil {
+		return false
+	}
+	return len(ct.object_props(&c.store, obj)) == 0 &&
+		len(ct.object_call_sigs(&c.store, obj)) == 0 &&
+		len(ct.object_construct_sigs(&c.store, obj)) == 0 &&
+		len(ct.object_index_infos(&c.store, obj)) == 0 &&
+		len(ct.object_base_types(&c.store, obj)) == 0
+}
+
+@(private = "file", require_results)
+_strip_nullish_and_void :: proc(c: ^Checker, id: ct.Type_Id, depth: int = 0) -> (ct.Type_Id, bool) {
 	STRIP_MASK :: ct.TYPE_FLAGS_NULLABLE | ct.Type_Flags{.Void}
+	if depth >= 8 {
+		return id, false
+	}
 	h := ct.store_header(&c.store, id)
 	if h == nil {
 		return id, false
@@ -247,33 +288,97 @@ _strip_nullish_and_void :: proc(c: ^Checker, id: ct.Type_Id) -> (ct.Type_Id, boo
 	if (h.flags & STRIP_MASK) != {} {
 		return ct.TYPE_NEVER, true
 	}
+	if h.kind == .Type_Parameter {
+		con := get_base_constraint_type(c, id)
+		if con == ct.TYPE_NONE || con == ct.TYPE_UNKNOWN {
+			nn, _ := ct.make_intersection2(&c.store, id, ct.TYPE_EMPTY_OBJECT)
+			return nn, true
+		}
+		if con != id {
+			if stripped_con, ch := _strip_nullish_and_void(c, con, depth + 1); ch {
+				if stripped_con == ct.TYPE_NEVER {
+					return ct.TYPE_NEVER, true
+				}
+				nn, _ := ct.make_intersection2(&c.store, id, ct.TYPE_EMPTY_OBJECT)
+				return nn, true
+			}
+		}
+		return id, false
+	}
+	if h.kind == .Substitution {
+		if sub := ct.store_substitution(&c.store, id); sub != nil && !sub.is_no_infer {
+			if sub.constraint != ct.TYPE_NONE && sub.constraint != id {
+				if stripped_con, ch := _strip_nullish_and_void(c, sub.constraint, depth + 1); ch {
+					if stripped_con == ct.TYPE_NEVER {
+						return ct.TYPE_NEVER, true
+					}
+					nn, _ := ct.make_substitution_type(&c.store, sub.base_type, stripped_con, false)
+					return nn, true
+				}
+			}
+		}
+		return id, false
+	}
+	if h.kind == .Conditional {
+		true_t := get_conditional_true_type(c, id)
+		false_t := get_conditional_false_type(c, id)
+		st, ch_t := _strip_nullish_and_void(c, true_t, depth + 1)
+		sf, ch_f := _strip_nullish_and_void(c, false_t, depth + 1)
+		if ch_t || ch_f {
+			if st == ct.TYPE_NEVER && sf == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER, true
+			}
+			if st == ct.TYPE_NEVER {
+				return sf, true
+			}
+			if sf == ct.TYPE_NEVER {
+				return st, true
+			}
+			if st == sf {
+				return st, true
+			}
+			u, _ := ct.make_union2(&c.store, st, sf)
+			return u, true
+		}
+		return id, false
+	}
 	if h.kind == .Union {
 		u := ct.store_union(&c.store, id)
 		if u == nil || len(u.types) == 0 {
 			return id, false
 		}
-		has_strip := false
-		for m in u.types {
-			if (ct.store_flags(&c.store, m) & STRIP_MASK) != {} {
-				has_strip = true
-				break
-			}
-		}
-		if !has_strip {
-			return id, false
+		snap_stack: [16]ct.Type_Id = ---
+		snap, snap_heap := _stack_or_heap_copy(u.types, snap_stack[:], c.heap_alloc)
+		defer if snap_heap {
+			delete(snap, c.heap_alloc)
 		}
 		rem_stack: [16]ct.Type_Id = ---
-		rem_buf, rem_heap := _stack_or_heap_alloc(ct.Type_Id, rem_stack[:], len(u.types), c.heap_alloc)
+		rem_buf, rem_heap := _stack_or_heap_alloc(ct.Type_Id, rem_stack[:], len(snap), c.heap_alloc)
 		defer if rem_heap {
 			delete(rem_buf, c.heap_alloc)
 		}
+		any_changed := false
 		rem_len := 0
-		for m in u.types {
+		for m in snap {
 			if (ct.store_flags(&c.store, m) & STRIP_MASK) != {} {
+				any_changed = true
+				continue
+			}
+			sm, ch := _strip_nullish_and_void(c, m, depth + 1)
+			if ch {
+				any_changed = true
+				if sm == ct.TYPE_NEVER {
+					continue
+				}
+				rem_buf[rem_len] = sm
+				rem_len += 1
 				continue
 			}
 			rem_buf[rem_len] = m
 			rem_len += 1
+		}
+		if !any_changed {
+			return id, false
 		}
 		if rem_len == 0 {
 			return ct.TYPE_NEVER, true
@@ -380,8 +485,9 @@ _lookup_property_access :: proc(
 	// Fallback for deferred Indexed_Access (`N[A]` where `N extends { [K in A]: readonly Op[] }`),
 	// Index (`keyof T` -> `string | number | symbol`),
 	// narrowed Substitution (`T` narrowed from `ReadonlyArray<Op> | undefined` to `ReadonlyArray<Op>`),
+	// NonNullable intersections (`T & {}`, `T["params"] & {}`),
 	// and Conditional types whose base constraint resolves to a concrete object/array type.
-	if obj_k := ct.store_kind(&c.store, obj_t); obj_k == .Indexed_Access || obj_k == .Index || obj_k == .Conditional || obj_k == .Substitution {
+	if obj_k := ct.store_kind(&c.store, obj_t); obj_k == .Indexed_Access || obj_k == .Index || obj_k == .Conditional || obj_k == .Substitution || obj_k == .Intersection {
 		if resolved := _resolve_deferred_property_base(c, obj_t); resolved != ct.TYPE_NONE && resolved != obj_t {
 			if obj_k == .Indexed_Access && (resolved == ct.TYPE_ANY || resolved == ct.TYPE_ERROR) {
 				return resolved
@@ -525,6 +631,53 @@ _resolve_deferred_property_base :: proc(c: ^Checker, obj_t: ct.Type_Id, depth: i
 		if base != ct.TYPE_NONE && base != obj_t {
 			return base
 		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, obj_t); inter != nil && len(inter.types) >= 2 {
+			has_empty_obj := false
+			for m in inter.types {
+				if _is_empty_non_nullish_object(c, m) {
+					has_empty_obj = true
+					break
+				}
+			}
+			if has_empty_obj {
+				m_stack: [16]ct.Type_Id = ---
+				m_copy, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+				defer if m_heap {
+					delete(m_copy, c.heap_alloc)
+				}
+				r_stack: [16]ct.Type_Id = ---
+				r_buf, r_heap := _stack_or_heap_alloc(ct.Type_Id, r_stack[:], len(m_copy), c.heap_alloc)
+				defer if r_heap {
+					delete(r_buf, c.heap_alloc)
+				}
+				r_len := 0
+				for m in m_copy {
+					if _is_empty_non_nullish_object(c, m) {
+						continue
+					}
+					base_m := _resolve_deferred_property_base(c, m, depth + 1)
+					if base_m == ct.TYPE_NONE {
+						base_m = get_base_constraint_type(c, m)
+					}
+					if base_m == ct.TYPE_NONE {
+						base_m = m
+					}
+					nn_m, _ := ct.get_non_nullable_type(&c.store, base_m)
+					if nn_m != ct.TYPE_NONE && nn_m != ct.TYPE_NEVER && r_len < len(r_buf) {
+						r_buf[r_len] = nn_m
+						r_len += 1
+					}
+				}
+				if r_len == 1 {
+					return r_buf[0]
+				}
+				if r_len > 1 {
+					res, _ := ct.make_intersection(&c.store, r_buf[:r_len])
+					return res
+				}
+			}
+		}
 	}
 	return ct.TYPE_NONE
 }
@@ -616,6 +769,13 @@ _lookup_element_access_inner :: proc(
 	// Indexing any type by `never` cleanly yields `never` without emitting `invalid_index_access`.
 	if idx_t == ct.TYPE_NEVER || idx_t == ct.TYPE_SILENT_NEVER {
 		return ct.TYPE_NEVER, true
+	}
+	// TS2538: `undefined` and `null` cannot be used as index types (even under `strictNullChecks: false`).
+	if idx_t == ct.TYPE_UNDEFINED || idx_t == ct.TYPE_NULL {
+		if report_errors {
+			emit_diag(c, file_id, span, diag.DIAG_T_INVALID_INDEX, "invalid_index_access", type_string(c, obj_t), type_string(c, idx_t))
+		}
+		return ct.TYPE_ERROR, false
 	}
 
 	// 0. Union object (`middleware[i]` where `middleware: A[] | B[]`, `([A] | [A, B])[1]`, or
@@ -1234,8 +1394,8 @@ _get_union_prop_write_type :: proc(c: ^Checker, union_t: ct.Type_Id, prop_atom: 
 	if !any_divergent || wn == 0 {
 		return ct.TYPE_NONE, false
 	}
-	inter_t, _ := ct.make_intersection(&c.store, writes[:wn])
-	return inter_t, true
+	union_w, _ := ct.make_union(&c.store, writes[:wn])
+	return union_w, true
 }
 
 @(private = "package", require_results)
@@ -1295,7 +1455,14 @@ _check_assign_static_member :: proc(c: ^Checker, file_id: binder.File_Id, e: ^as
 }
 
 @(private = "package", require_results)
-_check_assign_computed_member :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Computed_Member_Expr, out_obj_t: ^ct.Type_Id = nil) -> ct.Type_Id {
+_check_assign_computed_member :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	e: ^ast.Computed_Member_Expr,
+	is_write_only: bool = false,
+	out_obj_t: ^ct.Type_Id = nil,
+	out_write_t: ^ct.Type_Id = nil,
+) -> ct.Type_Id {
 	if e == nil {
 		return ct.TYPE_ERROR
 	}
@@ -1308,13 +1475,47 @@ _check_assign_computed_member :: proc(c: ^Checker, file_id: binder.File_Id, e: ^
 	if effective_obj == ct.TYPE_ANY || effective_obj == ct.TYPE_ERROR {
 		return effective_obj
 	}
+	ro_emitted := false
 	// Reject writes to `readonly T[]` or `readonly [...]`.
 	if _, is_ro, is_arr := get_array_element_type(c, effective_obj); is_arr && is_ro {
 		emit_diag(c, file_id, e.span, diag.DIAG_T_READONLY_ASSIGN, "readonly_array_assign", "mutable array", type_string(c, effective_obj))
+		ro_emitted = true
 	} else if tup := ct.store_tuple(&c.store, effective_obj); tup != nil && tup.is_readonly {
 		emit_diag(c, file_id, e.span, diag.DIAG_T_READONLY_ASSIGN, "readonly_tuple_assign", "mutable tuple", type_string(c, effective_obj))
+		ro_emitted = true
 	} else if _is_index_readonly(c, effective_obj, idx_t) {
 		emit_diag(c, file_id, e.span, diag.DIAG_T_READONLY_ASSIGN, "readonly_index_assign", "writable index", type_string(c, effective_obj))
+		ro_emitted = true
+	}
+	// Resolve divergent setter `write_type_id` when indexing with a known literal or unique-symbol property key.
+	known_atom := str.ATOM_NONE
+	if ct.store_kind(&c.store, idx_t) == .Unique_Symbol {
+		known_atom = _unique_symbol_key_atom(c, idx_t)
+	} else if lit := ct.store_literal(&c.store, idx_t); lit != nil {
+		if lit.kind == .String {
+			known_atom = lit.str_atom
+		} else if lit.kind == .Number && len(lit.raw_text) > 0 {
+			known_atom = intern_str(c, lit.raw_text)
+		}
+	}
+	if known_atom != str.ATOM_NONE {
+		if prop, ok := get_property_of_type(c, effective_obj, known_atom); ok {
+			if !ro_emitted && (.Readonly in prop.flags) && !_can_assign_readonly_in_constructor(c, e.object, prop) {
+				emit_diag(c, file_id, e.span, diag.DIAG_T_READONLY_ASSIGN, "readonly_property_assign", "writable property", atom_str(c, known_atom))
+			}
+			eff_write_t := prop.write_type_id
+			if ct.store_kind(&c.store, effective_obj) == .Union {
+				if uwt, has_uwt := _get_union_prop_write_type(c, effective_obj, known_atom); has_uwt {
+					eff_write_t = uwt
+				}
+			}
+			if out_write_t != nil && eff_write_t != ct.TYPE_NONE {
+				out_write_t^ = eff_write_t
+			}
+			if eff_write_t != ct.TYPE_NONE && is_write_only {
+				return eff_write_t
+			}
+		}
 	}
 	return _lookup_element_access(c, file_id, e.span, effective_obj, idx_t, e.expression, e.id)
 }
@@ -1362,7 +1563,7 @@ _check_assign_private_field :: proc(c: ^Checker, file_id: binder.File_Id, e: ^as
 	return ct.TYPE_ERROR
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _is_index_readonly :: proc(c: ^Checker, obj_t, key_t: ct.Type_Id, depth: int = 0) -> bool {
 	if obj_t == ct.TYPE_NONE || key_t == ct.TYPE_NONE || depth >= 8 {
 		return false
@@ -1870,10 +2071,11 @@ _check_destructuring_assign_target :: proc(
 		if t == nil {
 			return
 		}
-		if c.opts.strict_null_checks && ct.is_nullable_type(&c.store, rhs_t) {
+		eff_rhs, _ := ct.get_non_nullable_type(&c.store, rhs_t)
+		is_rest_only_nullable_union := len(t.properties) == 0 && t.rest != nil && eff_rhs != ct.TYPE_NEVER
+		if c.opts.strict_null_checks && ct.is_nullable_type(&c.store, rhs_t) && !is_rest_only_nullable_union {
 			emit_diag(c, file_id, t.span, diag.DIAG_T_POSSIBLY_NULLISH, "destructure_nullish", "non-nullish object", type_string(c, rhs_t))
 		}
-		eff_rhs, _ := ct.get_non_nullable_type(&c.store, rhs_t)
 		if !c.opts.strict_null_checks && eff_rhs == ct.TYPE_NEVER && rhs_t != ct.TYPE_NEVER {
 			eff_rhs = rhs_t
 		}

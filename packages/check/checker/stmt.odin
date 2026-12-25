@@ -56,6 +56,8 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 
 	case ^ast.With_Stmt:
 		if s != nil {
+			// TS2410 / TS1101: The 'with' statement is not supported in TypeScript.
+			emit_diag(c, file_id, s.span, diag.DIAG_T_INVALID_OPERATOR, "with_statement_not_supported", "non-with statement", "with")
 			_ = check_expr(c, file_id, s.object)
 			check_stmt(c, file_id, s.body)
 		}
@@ -109,6 +111,10 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 		if s != nil {
 			_check_truthiness_expr(c, file_id, s.test)
 			_check_uncalled_fn_in_condition(c, file_id, s.test, s.consequent, nil)
+			if _, is_empty := s.consequent.(^ast.Empty_Stmt); is_empty {
+				// TS1313: The body of an 'if' statement cannot be the empty statement.
+				emit_diag(c, file_id, ast.stmt_span(s.consequent), diag.DIAG_T_INVALID_OPERATOR, "empty_if_body", "non-empty statement", ";")
+			}
 			check_stmt(c, file_id, s.consequent)
 			check_stmt(c, file_id, s.alternate)
 		}
@@ -127,14 +133,23 @@ check_stmt :: proc(c: ^Checker, file_id: binder.File_Id, stmt: ast.Stmt) {
 
 	case ^ast.For_Stmt:
 		if s != nil {
+			init_term := false
 			switch init in s.init {
 			case ^ast.Variable_Declaration:
 				_check_variable_declaration(c, file_id, init)
 			case ast.Expr:
-				_ = check_expr(c, file_id, init)
+				init_t := check_expr(c, file_id, init)
+				if !c.opts.allow_unreachable_code && (init_t == ct.TYPE_NEVER || _expr_terminates_control_flow(c, file_id, init)) {
+					init_term = true
+				}
 			}
 			if s.test != nil {
+				if init_term {
+					emit_diag(c, file_id, ast.expr_span(s.test), diag.DIAG_T_UNREACHABLE_CODE, "unreachable_code")
+				}
 				_check_truthiness_expr(c, file_id, s.test)
+			} else if init_term && s.body != nil && !_stmt_allowed_when_unreachable(s.body) {
+				emit_diag(c, file_id, ast.stmt_span(s.body), diag.DIAG_T_UNREACHABLE_CODE, "unreachable_code")
 			}
 			if s.update != nil {
 				_ = check_expr(c, file_id, s.update)
@@ -417,6 +432,19 @@ _get_syntactic_truthy_semantics :: proc(c: ^Checker, file_id: binder.File_Id, ex
 			b := u8(_get_syntactic_truthy_semantics(c, file_id, e.alternate))
 			return _Syntactic_Truthy_Semantics(a | b)
 		}
+	case ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr:
+		// TS2845: Direct reference to a single literal enum member in a condition (`if (Nums.Zero)` / `Nums.One ? ...`).
+		et := _get_cached_node_type(c, file_id, ast.expr_id(cur))
+		if et != ct.TYPE_NONE && (.Enum_Literal in ct.store_flags(&c.store, et)) {
+			if lit := ct.store_literal(&c.store, et); lit != nil {
+				if lit.kind == .Number {
+					return .Never if lit.num_val == 0 else .Always
+				}
+				if lit.kind == .String {
+					return .Never if len(lit.raw_text) == 0 else .Always
+				}
+			}
+		}
 	case ^ast.Ident_Ref:
 		if e != nil && e.name == "undefined" {
 			if atom, ok := lookup_pb_atom(c, "undefined"); ok {
@@ -532,6 +560,10 @@ _check_variable_declaration :: proc(
 	for &decl in vd.declarations {
 		c.instantiation_count = 0
 		c.complexity_limit_emitted = false
+		if decl.definite && decl.type_annotation == nil && !vd.declare && !_is_declaration_file(c, file_id) {
+			// TS1264: Declarations with definite assignment assertions must also have type annotations.
+			emit_diag(c, file_id, decl.span, diag.DIAG_T_DEFINITE_ASSIGNMENT, "definite_assignment_needs_type_annotation", "type annotation", "!")
+		}
 		ann_t := get_type_from_type_annotation(c, file_id, decl.type_annotation)
 		if ann_t == ct.TYPE_NONE && jsdoc_vd_type != ct.TYPE_NONE {
 			ann_t = jsdoc_vd_type
@@ -557,6 +589,12 @@ _check_variable_declaration :: proc(
 			if ann_t == ct.TYPE_NONE && !c.in_const_context && _is_empty_array_literal(decl.init) {
 				if _, is_bi := decl.binding.(^ast.Binding_Ident); is_bi {
 					var_t = make_evolving_array_type(c)
+					_cache_node_type(c, file_id, ast.expr_id(decl.init), var_t)
+				} else if _, is_ap := decl.binding.(^ast.Array_Pattern); is_ap {
+					// In TypeScript, destructuring `[]` with an array pattern (`let [a] = []`) treats `[]`
+					// as a 0-length tuple `[]` so missing elements without defaults report TS2493.
+					empty_tup, _ := ct.make_tuple_type(&c.store, nil, nil, nil, false)
+					var_t = empty_tup
 					_cache_node_type(c, file_id, ast.expr_id(decl.init), var_t)
 				} else {
 					init_t := check_expr(c, file_id, decl.init, ann_t)
@@ -948,10 +986,11 @@ _bind_pattern_types :: proc(
 		if p == nil {
 			return
 		}
-		if report_errors && c.opts.strict_null_checks && (ct.is_nullable_type(&c.store, src_type) || _type_contains_void(c, src_type)) {
+		eff_src, _ := ct.get_non_nullable_type(&c.store, src_type)
+		is_rest_only_nullable_union := len(p.properties) == 0 && p.rest != nil && eff_src != ct.TYPE_NEVER
+		if report_errors && c.opts.strict_null_checks && (ct.is_nullable_type(&c.store, src_type) || _type_contains_void(c, src_type)) && !is_rest_only_nullable_union {
 			emit_diag(c, file_id, p.span, diag.DIAG_T_POSSIBLY_NULLISH, "destructure_nullish", "non-nullish object", type_string(c, src_type))
 		}
-		eff_src, _ := ct.get_non_nullable_type(&c.store, src_type)
 
 		omitted_keys, _ := make([dynamic]str.Atom, 0, len(p.properties), c.heap_alloc)
 		defer delete(omitted_keys)
@@ -1011,6 +1050,15 @@ _bind_pattern_types :: proc(
 					}
 					if idx_v, has_idx := get_index_value_of_type(c, eff_src, kt); has_idx {
 						prop_t = _include_undefined_for_unchecked_index(c, idx_v)
+					} else if arr_el, _, is_arr := get_array_element_type(c, eff_src); is_arr && (ct.store_flags(&c.store, kt) & ct.TYPE_FLAGS_NUMBER_LIKE) != {} {
+						prop_t = _include_undefined_for_unchecked_index(c, arr_el)
+					} else if report_errors && eff_src != ct.TYPE_ANY && eff_src != ct.TYPE_ERROR && kt != ct.TYPE_ANY && kt != ct.TYPE_ERROR {
+						kf := ct.store_flags(&c.store, kt)
+						if (kf & (ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_ES_SYMBOL_LIKE)) != {} &&
+							ct.store_kind(&c.store, kt) != .Union && ct.store_kind(&c.store, kt) != .Type_Parameter && ct.store_kind(&c.store, kt) != .Index {
+							emit_diag(c, file_id, prop.span, diag.DIAG_T_INVALID_INDEX, "no_matching_index_signature", type_string(c, eff_src), type_string(c, kt))
+							prop_t = ct.TYPE_ERROR
+						}
 					}
 				}
 			}
@@ -1018,6 +1066,9 @@ _bind_pattern_types :: proc(
 		}
 
 		if p.rest != nil {
+			if report_errors && !_is_valid_object_rest_source(c, src_type) {
+				emit_diag(c, file_id, p.rest.span, diag.DIAG_T_SPREAD_TYPE, "invalid_rest_type", "object type", type_string(c, src_type))
+			}
 			rest_t := _build_object_rest_type(c, eff_src, omitted_keys[:])
 			_bind_pattern_types(c, file_id, p.rest.argument, rest_t, is_const, report_errors, is_var_decl, false, has_type_ann)
 		}
@@ -1082,6 +1133,54 @@ _bind_pattern_types :: proc(
 			_bind_pattern_types(c, file_id, p.rest.argument, rest_t, is_const, report_errors, is_var_decl, false, has_type_ann)
 		}
 	}
+}
+
+// TS2700: Rest types may only be created from object types.
+@(private = "package", require_results)
+_is_valid_object_rest_source :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 8 || t == ct.TYPE_NONE || t == ct.TYPE_ANY || t == ct.TYPE_ERROR || t == ct.TYPE_NEVER || t == ct.TYPE_SILENT_NEVER {
+		return true
+	}
+	h := ct.store_header(&c.store, t)
+	if h == nil {
+		return true
+	}
+	if h.kind == .Union {
+		u := ct.store_union(&c.store, t)
+		if u == nil || len(u.types) == 0 {
+			return true
+		}
+		has_non_nullish := false
+		for m in u.types {
+			mf := ct.store_flags(&c.store, m)
+			if (mf & ct.TYPE_FLAGS_NULLABLE) != {} {
+				continue
+			}
+			has_non_nullish = true
+			if !_is_valid_object_rest_source(c, m, depth + 1) {
+				return false
+			}
+		}
+		return has_non_nullish
+	}
+	if h.kind == .Intersection {
+		inter := ct.store_intersection(&c.store, t)
+		if inter == nil || len(inter.types) == 0 {
+			return true
+		}
+		for m in inter.types {
+			if !_is_valid_object_rest_source(c, m, depth + 1) {
+				return false
+			}
+		}
+		return true
+	}
+	if h.kind == .Object || h.kind == .Tuple || (.Non_Primitive in h.flags) ||
+		h.kind == .Type_Parameter || h.kind == .Indexed_Access || h.kind == .Index || h.kind == .Conditional || h.kind == .Mapped {
+		return true
+	}
+	// Primitives, `null`, `undefined`, `void`, `unknown` are not valid object rest sources.
+	return false
 }
 
 @(private = "package", require_results)
@@ -1373,7 +1472,13 @@ _build_object_rest_type :: proc(c: ^Checker, src_type: ct.Type_Id, omitted: []st
 		if skip || (.Private in p.flags) || (.Protected in p.flags) {
 			continue
 		}
-		member_builder_push_prop_unique(c, p)
+		// TS #23734: Object rest `{ ...rest }` creates mutable own data properties (removes `readonly` and accessors).
+		rp := p
+		if (.Get_Accessor in rp.flags) || (.Set_Accessor in rp.flags) {
+			rp.write_type_id = ct.TYPE_NONE
+		}
+		rp.flags -= {.Readonly, .Get_Accessor, .Set_Accessor}
+		member_builder_push_prop_unique(c, rp)
 	}
 	for ii in idx_snap {
 		member_builder_add_index_info(c, mb_mark, ii, true)
@@ -1575,6 +1680,10 @@ _check_for_in_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.For_In_
 	case ^ast.Variable_Declaration:
 		if l != nil {
 			for &d in l.declarations {
+				if d.type_annotation != nil {
+					// TS2404: The left-hand side of a 'for...in' statement cannot use a type annotation.
+					emit_diag(c, file_id, d.span, diag.DIAG_T_INVALID_OPERATOR, "for_in_type_annotation", "unannotated variable", "type annotation")
+				}
 				#partial switch b in d.binding {
 				case ^ast.Object_Pattern, ^ast.Array_Pattern:
 					emit_diag(c, file_id, d.span, diag.DIAG_T_INVALID_OPERATOR, "for_in_destructuring", "identifier", "destructuring pattern")
@@ -1660,6 +1769,10 @@ _check_for_of_stmt :: proc(c: ^Checker, file_id: binder.File_Id, s: ^ast.For_Of_
 	case ^ast.Variable_Declaration:
 		if l != nil {
 			for &d in l.declarations {
+				if d.type_annotation != nil {
+					// TS2483: The left-hand side of a 'for...of' statement cannot use a type annotation.
+					emit_diag(c, file_id, d.span, diag.DIAG_T_INVALID_OPERATOR, "for_of_type_annotation", "unannotated variable", "type annotation")
+				}
 				if bi, is_bi := d.binding.(^ast.Binding_Ident); is_bi && bi != nil {
 					sym_id := _node_symbol(c, file_id, d.id)
 					if sym_id == binder.SYMBOL_ID_NONE {
@@ -3006,8 +3119,15 @@ _get_structural_iterator_element_type :: proc(
 	if len(sigs) == 0 {
 		return ct.TYPE_NONE, false
 	}
-	sig := ct.store_signature(&c.store, sigs[0])
-	if sig == nil || sig.return_type == ct.TYPE_NONE {
+	sig: ^ct.Signature = nil
+	for sid in sigs {
+		cand := ct.store_signature(&c.store, sid)
+		if cand != nil && cand.min_arg_count == 0 && cand.return_type != ct.TYPE_NONE {
+			sig = cand
+			break
+		}
+	}
+	if sig == nil {
 		return ct.TYPE_NONE, false
 	}
 	ret_t := sig.return_type

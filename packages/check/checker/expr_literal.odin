@@ -385,6 +385,9 @@ _check_object_expr :: proc(
 					_cache_node_type(c, file_id, p0.id, set_t)
 				}
 				_check_function_body(c, file_id, pk.value, ct.TYPE_VOID)
+				if pk.value.body != nil {
+					_check_setter_no_return_value(c, file_id, pk.value.body.statements)
+				}
 				c.cur_this_type = save_meth_this
 				if key_ok {
 					if c.diags != nil {
@@ -631,6 +634,10 @@ _resolve_obj_literal_method_this :: proc(
 			}
 		}
 	}
+	// Under `noImplicitThis: false`, uncontextually typed object literal methods/accessors type `this` as `any`.
+	if !c.opts.no_implicit_this {
+		return ct.TYPE_ANY
+	}
 	// For uncontextually typed object literals without spreads or dynamic computed keys,
 	// synthesize a self `this` type with all statically-known keys so `this.nonExistent` emits TS2339!
 	if e != nil && len(e.properties) > 0 {
@@ -806,10 +813,11 @@ _merge_single_spread_prop :: proc(
 	np_in: ct.Prop_Info,
 ) {
 	np := np_in
-	// Spreading copies enumerable data values (getters become writable data properties).
+	// Spreading creates mutable own data properties (getters become data properties, readonly is removed).
 	if (.Get_Accessor in np.flags) || (.Set_Accessor in np.flags) {
-		np.flags -= {.Get_Accessor, .Set_Accessor, .Readonly}
+		np.write_type_id = ct.TYPE_NONE
 	}
+	np.flags -= {.Get_Accessor, .Set_Accessor, .Readonly}
 	if c.in_const_context {
 		np.flags += {.Readonly}
 	}
@@ -1618,6 +1626,27 @@ _get_non_null_assert_type :: proc(c: ^Checker, inner_t: ct.Type_Id) -> ct.Type_I
 			inter, _ := ct.make_intersection2(&c.store, nn, ct.TYPE_EMPTY_OBJECT)
 			return inter
 		}
+		if k == .Union {
+			if u := ct.store_union(&c.store, nn); u != nil && len(u.types) > 0 {
+				u_stack: [16]ct.Type_Id = ---
+				u_copy, u_heap := _stack_or_heap_copy(u.types, u_stack[:], c.heap_alloc)
+				defer if u_heap {
+					delete(u_copy, c.heap_alloc)
+				}
+				changed := false
+				for m, i in u_copy {
+					nm := _get_non_null_assert_type(c, m)
+					if nm != m {
+						u_copy[i] = nm
+						changed = true
+					}
+				}
+				if changed {
+					res, _ := ct.make_union(&c.store, u_copy)
+					return res
+				}
+			}
+		}
 	}
 	return nn
 }
@@ -1648,6 +1677,13 @@ _get_contextual_property_type :: proc(c: ^Checker, ctx: ct.Type_Id, prop: str.At
 	}
 	switch h.kind {
 	case .Intrinsic, .Literal, .Unique_Symbol, .Template_Literal, .String_Mapping, .Index:
+		// Non-nullish primitives expose boxed prototype properties (e.g. `string` exposes `normalize`),
+		// which participate in union contextual property resolution (TS7006 on conflicting overloads).
+		if (h.flags & (ct.TYPE_FLAGS_STRING_LIKE | ct.TYPE_FLAGS_NUMBER_LIKE | ct.TYPE_FLAGS_BOOLEAN_LIKE | ct.TYPE_FLAGS_BIGINT_LIKE | ct.TYPE_FLAGS_ES_SYMBOL_LIKE)) != {} {
+			if p, ok := get_property_of_type(c, ctx, prop); ok {
+				return p.type_id
+			}
+		}
 		return ct.TYPE_NONE
 	case .Indexed_Access, .Conditional, .Substitution, .Type_Parameter:
 		if resolved := _resolve_deferred_property_base(c, ctx); resolved != ct.TYPE_NONE && resolved != ctx {
@@ -1730,7 +1766,7 @@ _get_contextual_property_type :: proc(c: ^Checker, ctx: ct.Type_Id, prop: str.At
 		found_len := 0
 		for m in u_copy {
 			mf := ct.store_flags(&c.store, m)
-			if (mf & (ct.TYPE_FLAGS_NULLABLE | ct.TYPE_FLAGS_PRIMITIVE)) != {} {
+			if (mf & ct.TYPE_FLAGS_NULLABLE) != {} {
 				continue
 			}
 			if pt := _get_contextual_property_type(c, m, prop, depth + 1); pt != ct.TYPE_NONE {
@@ -2173,16 +2209,41 @@ _extract_contextual_array_elem :: proc(c: ^Checker, ctx: ct.Type_Id, depth: int 
 						}
 					}
 				}
-			} else if arr_n == 0 {
+			} else {
 				if idx_v, has_idx := get_index_value_of_type(c, m, ct.TYPE_NUMBER); has_idx {
 					if idx_n < len(idx_elems) {
 						idx_elems[idx_n] = idx_v
+						idx_n += 1
+					}
+				} else if str_idx_v, has_str_idx := get_index_value_of_type(c, m, ct.TYPE_STRING); has_str_idx {
+					// Include callable string-index values (e.g. `Record<string, (arg: string) => void> | Array<(arg: number) => void>`)
+					// so conflicting contextual callback signatures emit TS7006 cleanly.
+					if idx_n < len(idx_elems) && str_idx_v != ct.TYPE_ANY && str_idx_v != ct.TYPE_UNKNOWN {
+						idx_elems[idx_n] = str_idx_v
 						idx_n += 1
 					}
 				}
 			}
 		}
 		if arr_n > 0 {
+			if idx_n > 0 {
+				comb_stack: [32]ct.Type_Id = ---
+				comb_n := 0
+				for k in 0 ..< arr_n {
+					if comb_n < len(comb_stack) {
+						comb_stack[comb_n] = arr_elems[k]
+						comb_n += 1
+					}
+				}
+				for k in 0 ..< idx_n {
+					if comb_n < len(comb_stack) {
+						comb_stack[comb_n] = idx_elems[k]
+						comb_n += 1
+					}
+				}
+				res, _ := ct.make_union(&c.store, comb_stack[:comb_n])
+				return res
+			}
 			if arr_n == 1 {
 				return arr_elems[0]
 			}
@@ -2296,6 +2357,30 @@ _check_spread_overwrites_own_props :: proc(
 		}
 		return
 	}
+	if sk == .Union {
+		u := ct.store_union(&c.store, spread_t)
+		if u == nil || len(u.types) == 0 {
+			return
+		}
+		u_stack: [16]ct.Type_Id = ---
+		u_copy, u_heap := _stack_or_heap_copy(u.types, u_stack[:], c.heap_alloc)
+		defer if u_heap {
+			delete(u_copy, c.heap_alloc)
+		}
+		for item in own_keys {
+			all_req := true
+			for m in u_copy {
+				if !_type_unconditionally_has_own_prop(c, m, item.name, depth + 1) {
+					all_req = false
+					break
+				}
+			}
+			if all_req {
+				emit_diag(c, file_id, item.span, diag.DIAG_T_DUPLICATE_IDENTIFIER, "spread_overwrites_property", "non-overwritten property", atom_str(c, item.name))
+			}
+		}
+		return
+	}
 	if sk == .Intersection {
 		if inter := ct.store_intersection(&c.store, spread_t); inter != nil {
 			for m in inter.types {
@@ -2303,6 +2388,50 @@ _check_spread_overwrites_own_props :: proc(
 			}
 		}
 	}
+}
+
+@(private = "file", require_results)
+_type_unconditionally_has_own_prop :: proc(c: ^Checker, t: ct.Type_Id, name: str.Atom, depth: int) -> bool {
+	if depth >= 6 || t == ct.TYPE_NONE {
+		return false
+	}
+	k := ct.store_kind(&c.store, t)
+	if k == .Object {
+		ensure_object_members_resolved(c, t)
+		obj := ct.store_object(&c.store, t)
+		if obj == nil {
+			return false
+		}
+		p, found := ct.object_find_prop(&c.store, obj, name)
+		if !found || (.Optional in p.flags) || (.Private in p.flags) || (.Protected in p.flags) {
+			return false
+		}
+		if (.Is_Class_Instance in ct.store_object_flags(&c.store, t)) && (.Method in p.flags) {
+			return false
+		}
+		return true
+	}
+	if k == .Intersection {
+		if inter := ct.store_intersection(&c.store, t); inter != nil {
+			for m in inter.types {
+				if _type_unconditionally_has_own_prop(c, m, name, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if k == .Union {
+		if u := ct.store_union(&c.store, t); u != nil && len(u.types) > 0 {
+			for m in u.types {
+				if !_type_unconditionally_has_own_prop(c, m, name, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file")

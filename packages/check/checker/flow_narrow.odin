@@ -704,7 +704,9 @@ _narrow_single_by_type_facts_and_implied :: proc(
 		return ct.TYPE_NEVER
 	}
 	// If constituent is already a subtype of `implied_t` (e.g. `"hello" <: string`, `{ a: 1 } <: object`, `() => void <: Function`).
-	if is_type_related_to(c, m, implied_t, .Strict_Subtype) {
+	// Note: `{}` is a SUPERTYPE of `object` (since `{}` allows primitives), so `typeof x === "object"` on `{}` must narrow to `object`!
+	if !(implied_t == ct.TYPE_NON_PRIMITIVE_OBJECT && _is_empty_anonymous_object(c, m)) &&
+		is_type_related_to(c, m, implied_t, .Strict_Subtype) {
 		if _has_type_facts(c, m, facts) {
 			return m
 		}
@@ -1080,6 +1082,25 @@ _narrow_by_discriminant_equality :: proc(
 		return t
 	}
 	tk := ct.store_kind(&c.store, t)
+	if tk == .Type_Parameter || tk == .Substitution {
+		base_tp := t
+		if tk == .Substitution {
+			if sub := ct.store_substitution(&c.store, t); sub != nil {
+				base_tp = sub.base_type
+			}
+		}
+		if con := get_base_constraint_type(c, t); con != ct.TYPE_NONE && con != t && ct.store_kind(&c.store, con) == .Union {
+			narrowed_con := _narrow_by_discriminant_equality(c, con, props, op, val_t, assume_true, allow_single_never)
+			if narrowed_con == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+			if narrowed_con != con {
+				sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_con, false)
+				return sub_t
+			}
+		}
+		return t
+	}
 	if tk != .Union {
 		if allow_single_never && (tk == .Object || tk == .Intersection || tk == .Tuple) {
 			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
@@ -1134,6 +1155,25 @@ _narrow_by_discriminant_facts :: proc(
 		return t
 	}
 	tk := ct.store_kind(&c.store, t)
+	if tk == .Type_Parameter || tk == .Substitution {
+		base_tp := t
+		if tk == .Substitution {
+			if sub := ct.store_substitution(&c.store, t); sub != nil {
+				base_tp = sub.base_type
+			}
+		}
+		if con := get_base_constraint_type(c, t); con != ct.TYPE_NONE && con != t && ct.store_kind(&c.store, con) == .Union {
+			narrowed_con := _narrow_by_discriminant_facts(c, con, props, facts, allow_single_never)
+			if narrowed_con == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+			if narrowed_con != con {
+				sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_con, false)
+				return sub_t
+			}
+		}
+		return t
+	}
 	if tk != .Union {
 		if allow_single_never && (tk == .Object || tk == .Intersection || tk == .Tuple) {
 			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
@@ -1188,6 +1228,25 @@ _narrow_by_discriminant_typeof :: proc(
 		return t
 	}
 	tk := ct.store_kind(&c.store, t)
+	if tk == .Type_Parameter || tk == .Substitution {
+		base_tp := t
+		if tk == .Substitution {
+			if sub := ct.store_substitution(&c.store, t); sub != nil {
+				base_tp = sub.base_type
+			}
+		}
+		if con := get_base_constraint_type(c, t); con != ct.TYPE_NONE && con != t && ct.store_kind(&c.store, con) == .Union {
+			narrowed_con := _narrow_by_discriminant_typeof(c, con, props, type_name, assume_true, allow_single_never)
+			if narrowed_con == ct.TYPE_NEVER {
+				return ct.TYPE_NEVER
+			}
+			if narrowed_con != con {
+				sub_t, _ := ct.make_substitution_type(&c.store, base_tp, narrowed_con, false)
+				return sub_t
+			}
+		}
+		return t
+	}
 	if tk != .Union {
 		if allow_single_never && (tk == .Object || tk == .Intersection || tk == .Tuple) {
 			if prop_t, found := _lookup_prop_chain_on_type(c, t, props); found {
@@ -2198,13 +2257,18 @@ _get_narrowed_type :: proc(
 			delete(kept_buf, c.heap_alloc)
 		}
 		kept_len := 0
+		cand_is_empty_obj := _is_empty_anonymous_object(c, candidate)
 		for m in snap {
-			if _is_type_derived_or_subtype(c, m, candidate, check_derived) {
+			m_sub_cand := _is_type_derived_or_subtype(c, m, candidate, check_derived)
+			cand_sub_m := _is_type_derived_or_subtype(c, candidate, m, check_derived)
+			// Favor the asserted predicate type when narrowing an empty `{}` to a non-empty weak/index type
+			// (e.g. `{} | undefined` narrowed by `is Partial<User>` or `is Record<string, unknown>`).
+			if m_sub_cand && !(cand_sub_m && !cand_is_empty_obj && _is_empty_anonymous_object(c, m)) {
 				if kept_len < len(kept_buf) {
 					kept_buf[kept_len] = m
 					kept_len += 1
 				}
-			} else if _is_type_derived_or_subtype(c, candidate, m, check_derived) {
+			} else if cand_sub_m {
 				if kept_len < len(kept_buf) {
 					kept_buf[kept_len] = candidate
 					kept_len += 1
@@ -2216,10 +2280,12 @@ _get_narrowed_type :: proc(
 			return res
 		}
 	} else {
-		if _is_type_derived_or_subtype(c, t, candidate, check_derived) {
+		t_sub_cand := _is_type_derived_or_subtype(c, t, candidate, check_derived)
+		cand_sub_t := _is_type_derived_or_subtype(c, candidate, t, check_derived)
+		if t_sub_cand && !(cand_sub_t && !_is_empty_anonymous_object(c, candidate) && _is_empty_anonymous_object(c, t)) {
 			return t
 		}
-		if _is_type_derived_or_subtype(c, candidate, t, check_derived) {
+		if cand_sub_t {
 			return candidate
 		}
 	}
@@ -2551,6 +2617,18 @@ _narrow_by_switch_typeof :: proc(
 	}
 	parts_len := 0
 
+	// Subtract earlier switch cases (`0 ..< clause_start`) so duplicate or shadowed cases narrow to `never`!
+	rem_t := t
+	for j in 0 ..< clause_start {
+		prev_cs := sw.cases[j]
+		if prev_cs == nil || prev_cs.test == nil {
+			continue
+		}
+		if prev_str, ok := _extract_string_literal_text(prev_cs.test); ok {
+			rem_t = _narrow_type_by_typeof_name(c, rem_t, prev_str, false)
+		}
+	}
+
 	for i in clause_start ..< clause_end {
 		cs := sw.cases[i]
 		if cs == nil {
@@ -2561,7 +2639,7 @@ _narrow_by_switch_typeof :: proc(
 			continue
 		}
 		if lit_str, ok := _extract_string_literal_text(cs.test); ok {
-			nt := _narrow_type_by_typeof_name(c, t, lit_str, true)
+			nt := _narrow_type_by_typeof_name(c, rem_t, lit_str, true)
 			if nt != ct.TYPE_NEVER && parts_len < len(parts_buf) {
 				parts_buf[parts_len] = nt
 				parts_len += 1

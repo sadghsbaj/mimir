@@ -24,6 +24,7 @@ _check_function_declaration :: proc(
 	is_method: bool = false,
 	is_getter: bool = false,
 	contextual_setter_param: ct.Type_Id = ct.TYPE_NONE,
+	skip_implicit_any: bool = false,
 ) {
 	if fn == nil {
 		return
@@ -44,6 +45,12 @@ _check_function_declaration :: proc(
 	}
 
 	if fn.params != nil {
+		save_param_this := c.cur_this_type
+		if fn.this_param != nil && fn.this_param.type_annotation != nil {
+			c.cur_this_type = get_type_from_type_annotation(c, file_id, fn.this_param.type_annotation)
+		}
+		defer c.cur_this_type = save_param_this
+
 		if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
 			_check_formal_params_order(c, file_id, fn.params)
 			if fn.body != nil {
@@ -55,6 +62,13 @@ _check_function_declaration :: proc(
 		for &p, p_idx in fn.params.items {
 			if fn.body == nil && p.initializer != nil {
 				emit_diag(c, file_id, p.span, diag.DIAG_T_INVALID_PARAM_PROPERTY, "param_initializer_without_body", "implementation body", "parameter initializer")
+			}
+			// TS2463: A binding pattern parameter cannot be optional in an implementation signature.
+			if fn.body != nil && (.Optional in p.flags) && p.initializer == nil && c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
+				#partial switch _ in p.pattern {
+				case ^ast.Object_Pattern, ^ast.Array_Pattern:
+					emit_diag(c, file_id, p.span, diag.DIAG_T_INVALID_PARAM_PROPERTY, "optional_binding_pattern_param", "non-optional binding pattern", "optional binding pattern")
+				}
 			}
 			pt := get_type_from_type_annotation(c, file_id, p.type_annotation)
 			if pt == ct.TYPE_NONE && p_idx == 0 && contextual_setter_param != ct.TYPE_NONE {
@@ -76,7 +90,7 @@ _check_function_declaration :: proc(
 					param_init_t = check_expr(c, file_id, p.initializer)
 					pt = widen_fresh_type(c, param_init_t)
 				} else {
-					if fn.body != nil && c.opts.no_implicit_any {
+					if !skip_implicit_any && c.opts.no_implicit_any && !_is_declaration_file(c, file_id) && !_is_js_file_id(c, file_id) {
 						emit_diag(c, file_id, p.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_param", "type annotation", "any")
 					}
 					pt = ct.TYPE_ANY
@@ -117,7 +131,12 @@ _check_function_declaration :: proc(
 		if fn.params.rest != nil {
 			rt := get_type_from_type_annotation(c, file_id, fn.params.rest.type_annotation)
 			if rt == ct.TYPE_NONE {
+				if !skip_implicit_any && c.opts.no_implicit_any && !_is_declaration_file(c, file_id) && !_is_js_file_id(c, file_id) {
+					emit_diag(c, file_id, fn.params.rest.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_rest_param", "type annotation", "any[]")
+				}
 				rt = make_array_type(c, ct.TYPE_ANY, false)
+			} else if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) && !_is_valid_rest_param_type(c, rt) {
+				emit_diag(c, file_id, fn.params.rest.span, diag.DIAG_T_TYPE_NOT_ASSIGNABLE, "rest_param_not_array", "array type", type_string(c, rt))
 			}
 			rsym := _node_symbol(c, file_id, fn.params.rest.id)
 			if rsym != binder.SYMBOL_ID_NONE && int(rsym) < len(c.symbol_types) {
@@ -196,7 +215,73 @@ _check_function_declaration :: proc(
 		_patch_inferred_generator_symbol_return(c, file_id, fn, gen_t, is_method)
 		return
 	}
+	if explicit_ret == ct.TYPE_NONE && !is_gen && !is_ambient_fn && !c.opts.strict_null_checks && c.opts.no_implicit_any && !_is_js_file_id(c, file_id) && c.diags != nil && ctor_class_sym == binder.SYMBOL_ID_NONE {
+		returns, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
+		defer delete(returns)
+		_check_function_body(c, file_id, fn, explicit_ret, ctor_class_sym, is_method, &returns, is_getter)
+		if len(returns) > 0 {
+			u, _ := ct.make_union(&c.store, returns[:])
+			if u == ct.TYPE_NULL || u == ct.TYPE_UNDEFINED || _tuple_has_nullish_widening(c, u) {
+				err_span := fn.name.span if fn.name != nil else fn.span
+				emit_diag(c, file_id, err_span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_return", "type annotation", "")
+			}
+		}
+		return
+	}
 	_check_function_body(c, file_id, fn, explicit_ret, ctor_class_sym, is_method, nil, is_getter)
+}
+
+// TS2370: A rest parameter must be of an array or tuple type (or type parameter constrained to one).
+@(private = "file", require_results)
+_is_valid_rest_param_type :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 8 || t == ct.TYPE_NONE || t == ct.TYPE_ANY || t == ct.TYPE_ERROR || t == ct.TYPE_NEVER {
+		return true
+	}
+	h := ct.store_header(&c.store, t)
+	if h == nil {
+		return true
+	}
+	#partial switch h.kind {
+	case .Tuple:
+		return true
+	case .Object:
+		if _, _, is_arr := get_array_element_type(c, t); is_arr {
+			return true
+		}
+		// Check if object/interface extends Array or ReadonlyArray (e.g. `interface MyArr extends Array<string> {}`).
+		if obj := ct.store_object(&c.store, t); obj != nil {
+			for bt in ct.object_base_types(&c.store, obj) {
+				if _is_valid_rest_param_type(c, bt, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case .Union:
+		if u := ct.store_union(&c.store, t); u != nil {
+			for m in u.types {
+				if !_is_valid_rest_param_type(c, m, depth + 1) {
+					return false
+				}
+			}
+			return true
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, t); inter != nil {
+			for m in inter.types {
+				if _is_valid_rest_param_type(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+		return false
+	case .Type_Parameter, .Substitution, .Indexed_Access, .Conditional, .Mapped:
+		if base := get_base_constraint_type(c, t); base != ct.TYPE_NONE && base != t && base != ct.TYPE_UNKNOWN {
+			return _is_valid_rest_param_type(c, base, depth + 1)
+		}
+		return false
+	}
+	return false
 }
 
 @(private = "file")
@@ -2849,6 +2934,21 @@ _strip_undefined_for_default :: proc(c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
 	if t == ct.TYPE_UNDEFINED {
 		return ct.TYPE_NEVER
 	}
+	if c.opts.strict_null_checks {
+		k := ct.store_kind(&c.store, t)
+		if k == .Indexed_Access || k == .Type_Parameter || k == .Conditional || k == .Substitution {
+			base := _resolve_deferred_property_base(c, t)
+			if base == ct.TYPE_NONE || base == t {
+				base = get_base_constraint_type(c, t)
+			}
+			if base != ct.TYPE_NONE && base != t {
+				if stripped := _strip_undefined_for_default(c, base); stripped != base {
+					inter, _ := ct.make_intersection2(&c.store, t, ct.TYPE_EMPTY_OBJECT)
+					return inter
+				}
+			}
+		}
+	}
 	if ct.store_kind(&c.store, t) != .Union {
 		return t
 	}
@@ -2871,11 +2971,19 @@ _strip_undefined_for_default :: proc(c: ^Checker, t: ct.Type_Id) -> ct.Type_Id {
 	defer if kept_heap {
 		delete(kept, c.heap_alloc)
 	}
+	u_stack: [16]ct.Type_Id = ---
+	u_copy, u_heap := _stack_or_heap_copy(u.types, u_stack[:], c.heap_alloc)
+	defer if u_heap {
+		delete(u_copy, c.heap_alloc)
+	}
 	n := 0
-	for m in u.types {
+	for m in u_copy {
 		if m != ct.TYPE_UNDEFINED && n < len(kept) {
-			kept[n] = m
-			n += 1
+			sm := _strip_undefined_for_default(c, m)
+			if sm != ct.TYPE_NEVER {
+				kept[n] = sm
+				n += 1
+			}
 		}
 	}
 	if n == 0 {

@@ -663,6 +663,11 @@ _build_and_check_fn_like :: proc(
 	if this_param != nil && this_param.type_annotation != nil {
 		this_t = get_type_from_type_annotation(c, file_id, this_param.type_annotation)
 	}
+	save_param_this := c.cur_this_type
+	if this_t != ct.TYPE_NONE {
+		c.cur_this_type = this_t
+	}
+	defer c.cur_this_type = save_param_this
 
 	total_params := 0
 	if formal_params != nil {
@@ -823,6 +828,10 @@ _build_and_check_fn_like :: proc(
 			}
 			actual_ret = explicit_ret
 		} else {
+			if expected_ret == ct.TYPE_NONE && ctx_ret == ct.TYPE_NONE && !c.opts.strict_null_checks && c.opts.no_implicit_any && !_is_js_file_id(c, file_id) && c.diags != nil &&
+				(expr_t == ct.TYPE_NULL || expr_t == ct.TYPE_UNDEFINED || _tuple_has_nullish_widening(c, expr_t)) {
+				emit_diag(c, file_id, ast.expr_span(body_expr), diag.DIAG_T_IMPLICIT_ANY, "implicit_any_return", "type annotation", "")
+			}
 			if !_context_prefers_literal(c, body_ctx) {
 				expr_t = widen_fresh_type(c, expr_t)
 			}
@@ -860,9 +869,7 @@ _build_and_check_fn_like :: proc(
 			c.cur_this_type = this_t
 		}
 
-		for st in body_block.statements {
-			check_stmt(c, file_id, st)
-		}
+		_check_stmt_list(c, file_id, body_block.statements)
 
 		c.cur_return_type = save_ret
 		c.cur_inferred_returns = save_inf
@@ -877,8 +884,12 @@ _build_and_check_fn_like :: proc(
 		} else {
 			raw := ct.TYPE_VOID
 			if len(returns) > 0 {
+				if c.opts.strict_null_checks && !is_gen && !stmt_list_terminates_with_flow(c, file_id, body_block.statements) {
+					_, _ = append(&returns, ct.TYPE_UNDEFINED)
+				}
 				u, _ := ct.make_union(&c.store, returns[:])
-				if expected_ret == ct.TYPE_NONE && !c.opts.strict_null_checks && c.opts.no_implicit_any && !_is_js_file_id(c, file_id) && c.diags != nil && _tuple_has_nullish_widening(c, u) {
+				if expected_ret == ct.TYPE_NONE && ctx_ret == ct.TYPE_NONE && !c.opts.strict_null_checks && c.opts.no_implicit_any && !_is_js_file_id(c, file_id) && c.diags != nil &&
+					(u == ct.TYPE_NULL || u == ct.TYPE_UNDEFINED || _tuple_has_nullish_widening(c, u)) {
 					emit_diag(c, file_id, body_block.span, diag.DIAG_T_IMPLICIT_ANY, "implicit_any_return", "type annotation", "")
 				}
 				body_ctx := expected_ret
@@ -1082,6 +1093,18 @@ _check_type_assertion :: proc(
 		c.in_const_context = true
 		res := check_expr(c, file_id, expr, contextual)
 		c.in_const_context = save_const
+		if c.diags != nil && res != ct.TYPE_ERROR && (.Enum_Literal not_in ct.store_flags(&c.store, res)) {
+			#partial switch mem in ast.expr_without_parens(expr) {
+			case ^ast.Static_Member_Expr:
+				if mem != nil && !_expr_is_enum_object_ref(c, file_id, mem.object) {
+					emit_diag(c, file_id, span, diag.DIAG_T_INVALID_ASSERTION, "invalid_const_assertion", "literal or enum member", type_string(c, res))
+				}
+			case ^ast.Computed_Member_Expr:
+				if mem != nil && !_expr_is_enum_object_ref(c, file_id, mem.object) {
+					emit_diag(c, file_id, span, diag.DIAG_T_INVALID_ASSERTION, "invalid_const_assertion", "literal or enum member", type_string(c, res))
+				}
+			}
+		}
 		return ct.get_regular_type(&c.store, res)
 	}
 
@@ -1360,6 +1383,39 @@ _is_assertion_comparable :: proc(c: ^Checker, expr_t, target_t: ct.Type_Id) -> b
 	return false
 }
 
+@(private = "file", require_results)
+_expr_is_enum_object_ref :: proc(c: ^Checker, file_id: binder.File_Id, expr: ast.Expr) -> bool {
+	if expr == nil {
+		return false
+	}
+	obj_t := _get_cached_node_type(c, file_id, ast.expr_id(expr))
+	if obj_t != ct.TYPE_NONE {
+		if h := ct.store_header(&c.store, obj_t); h != nil {
+			if (.Enum_Literal in h.flags) || (.Enum in h.flags) {
+				return true
+			}
+			if h.symbol != binder.SYMBOL_ID_NONE {
+				if sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, h.symbol)); sym != nil {
+					if (sym.flags & {.Regular_Enum, .Const_Enum}) != {} {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if ref, is_ref := ast.expr_without_parens(expr).(^ast.Ident_Ref); is_ref && ref != nil {
+		if atom, ok := lookup_pb_atom(c, ref.name); ok {
+			sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+			if sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id)); sym != nil {
+				if (sym.flags & {.Regular_Enum, .Const_Enum}) != {} {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 @(private = "package", require_results)
 _check_instantiation_expr :: proc(
 	c: ^Checker,
@@ -1370,12 +1426,33 @@ _check_instantiation_expr :: proc(
 	if base_t == ct.TYPE_ANY || base_t == ct.TYPE_ERROR {
 		return base_t
 	}
+	// Preserve nullish constituents across instantiation expressions (`a<b>?.()` where `a: A | undefined`).
+	had_null := false
+	had_undef := false
+	inst_base := base_t
+	if ct.is_nullable_type(&c.store, base_t) {
+		if ct.store_kind(&c.store, base_t) == .Union {
+			if u := ct.store_union(&c.store, base_t); u != nil {
+				for m in u.types {
+					if m == ct.TYPE_NULL {
+						had_null = true
+					} else if m == ct.TYPE_UNDEFINED {
+						had_undef = true
+					}
+				}
+			}
+		}
+		nn, _ := ct.get_non_nullable_type(&c.store, base_t)
+		if nn != ct.TYPE_NEVER && nn != ct.TYPE_NONE {
+			inst_base = nn
+		}
+	}
 	sbuf: _Sig_Buf
 	defer _sig_buf_destroy(&sbuf)
-	_collect_signatures_buf(c, base_t, false, &sbuf)
+	_collect_signatures_buf(c, inst_base, false, &sbuf)
 	is_ctor := false
 	if len(_sig_buf_slice(&sbuf)) == 0 {
-		_collect_signatures_buf(c, base_t, true, &sbuf)
+		_collect_signatures_buf(c, inst_base, true, &sbuf)
 		is_ctor = true
 	}
 	sigs := _sig_buf_slice(&sbuf)
@@ -1414,7 +1491,14 @@ _check_instantiation_expr :: proc(
 	} else {
 		_ = ct.object_freeze_members(&c.store, obj_id, nil, sigs_arr[:])
 	}
-	return obj_id
+	res_t: ct.Type_Id = obj_id
+	if had_null {
+		res_t, _ = ct.make_union2(&c.store, res_t, ct.TYPE_NULL)
+	}
+	if had_undef {
+		res_t, _ = ct.make_union2(&c.store, res_t, ct.TYPE_UNDEFINED)
+	}
+	return res_t
 }
 
 // Construct `AsyncGenerator<Y, R, N>` (fallback `AsyncIterable<Y>`) or

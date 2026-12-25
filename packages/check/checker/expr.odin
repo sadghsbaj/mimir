@@ -363,6 +363,9 @@ _check_expr_inner :: proc(
 			_check_this_invalid_location(c, file_id, e)
 		}
 		if c.cur_this_type != ct.TYPE_NONE {
+			if param_this := _enclosing_param_init_explicit_this(c, file_id, e); param_this != ct.TYPE_NONE {
+				return param_this
+			}
 			return get_flow_type_of_this(c, file_id, e, c.cur_this_type)
 		}
 		if e != nil && c.opts.no_implicit_this && (c.in_non_arrow_fn || _this_in_standalone_non_arrow_fn(c, file_id, e)) {
@@ -377,11 +380,15 @@ _check_expr_inner :: proc(
 				"'this' implicitly has type 'any' because it does not have a type annotation",
 			)
 		}
-		// Script top-level arrow capturing `this` (e.g. `var f = () => { this.name = x }`) has type `typeof globalThis`.
+		// Top-level `this` (and top-level arrow `this`):
+		// in an ES module, top-level `this` is `undefined`; in a script, `typeof globalThis`.
 		if e != nil && !c.in_non_arrow_fn && !_this_in_standalone_non_arrow_fn(c, file_id, e) && _this_in_top_level_arrow(c, file_id, e) {
 			f := binder.get_file(c.pb, file_id)
 			if f == nil || !f.is_external_module {
 				return get_global_this_type(c)
+			}
+			if !_is_cjs_module_file(c, file_id) {
+				return ct.TYPE_UNDEFINED
 			}
 		}
 		return ct.TYPE_ANY
@@ -500,11 +507,15 @@ _check_expr_inner :: proc(
 		}
 		last := ct.TYPE_UNDEFINED
 		is_indirect := len(e.expressions) == 2 && _is_indirect_call_sequence(c, file_id, e)
+		is_void_seq := false
+		if u0, is_u0 := ast.expr_without_parens(e.expressions[0]).(^ast.Unary_Expr); is_u0 && u0 != nil && u0.op == .Void {
+			is_void_seq = true
+		}
 		explicit_allow_unreachable := (.Allow_Unreachable_Code in c.opts.present) && c.opts.allow_unreachable_code
 		for sub, i in e.expressions {
 			ctx_t := contextual if i == len(e.expressions) - 1 else ct.TYPE_NONE
 			last = check_expr(c, file_id, sub, ctx_t)
-			if i < len(e.expressions) - 1 && !explicit_allow_unreachable && !(is_indirect && i == 0) {
+			if i < len(e.expressions) - 1 && !explicit_allow_unreachable && !is_void_seq && !(is_indirect && i == 0) {
 				if _is_side_effect_free(sub) {
 					emit_diag(c, file_id, ast.expr_span(sub), diag.DIAG_T_INVALID_OPERATOR, "comma_left_unused", "expression with side effects", "unused expression")
 				}
@@ -579,6 +590,8 @@ _check_expr_inner :: proc(
 				check_t := unwrap_awaited_type(c, arg_t) if c.in_async else arg_t
 				_ = check_type_assignable_to(c, check_t, yield_expected, file_id, ast.expr_span(e.argument))
 			}
+		} else if e != nil && yield_expected != ct.TYPE_NONE && yield_expected != ct.TYPE_ANY && yield_expected != ct.TYPE_ERROR && yield_expected != c.cur_return_type {
+			_ = check_type_assignable_to(c, ct.TYPE_UNDEFINED, yield_expected, file_id, e.span)
 		}
 		has_concrete_ctx := contextual != ct.TYPE_NONE && contextual != ct.TYPE_ANY && ct.store_kind(&c.store, contextual) != .Type_Parameter
 		if e != nil && !e.delegate && c.opts.no_implicit_any && c.in_generator &&
@@ -738,6 +751,9 @@ _check_ident_ref :: proc(
 
 	sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
 	if sym_id == binder.SYMBOL_ID_NONE {
+		if args_t, ok := _resolve_implicit_arguments_type(c, file_id, ref); ok {
+			return args_t
+		}
 		// Check if it exists as a type-only symbol!
 		type_sym := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_TYPE_MASK | {.Alias})
 		if type_sym != binder.SYMBOL_ID_NONE {
@@ -746,9 +762,6 @@ _check_ident_ref :: proc(
 		}
 		if ref.name == "globalThis" {
 			return get_global_this_type(c)
-		}
-		if args_t, ok := _resolve_implicit_arguments_type(c, file_id, ref); ok {
-			return args_t
 		}
 		emit_diag(c, file_id, ref.span, diag.DIAG_T_CANNOT_FIND_NAME, "cannot_find_name", "value", ref.name)
 		return ct.TYPE_ERROR
@@ -821,7 +834,7 @@ _check_ident_ref :: proc(
 		if int(canon_ref) < len(c.resolving_value) && c.resolving_value[canon_ref] {
 			if csym := binder.get_symbol(c.pb, canon_ref); csym != nil && (csym.flags & binder.SYMBOL_VARIABLE_MASK) != {} {
 				f_cur := binder.get_file(c.pb, file_id)
-				if f_cur == nil || !_node_in_type_position(f_cur, ref.id) {
+				if f_cur == nil || (!_node_in_type_position(f_cur, ref.id) && !_node_in_object_literal_getter(f_cur, ref.id)) {
 					dref := csym.value_declaration
 					if df := binder.get_file(c.pb, dref.file); df != nil && dref.node != syntax.NODE_ID_NONE && int(dref.node) < len(df.nodes) {
 						if vd_node, is_vd := df.nodes[dref.node].(^ast.Variable_Declarator); is_vd && vd_node != nil && vd_node.type_annotation == nil && vd_node.init != nil {
@@ -935,7 +948,10 @@ _check_template_literal :: proc(
 	preserve_template := c.in_const_context || is_index_context || _is_template_literal_contextual_type(c, contextual, 0)
 	if !preserve_template {
 		for sub in e.expressions {
-			_ = check_expr(c, file_id, sub)
+			st := check_expr(c, file_id, sub)
+			if _is_symbol_like_for_string_coercion(c, st) {
+				emit_diag(c, file_id, ast.expr_span(sub), diag.DIAG_T_INVALID_OPERATOR, "symbol_to_string_coercion", "stringable value", type_string(c, st))
+			}
 		}
 		return ct.TYPE_STRING
 	}
@@ -951,6 +967,9 @@ _check_template_literal :: proc(
 	}
 	for sub, i in e.expressions {
 		t := check_expr(c, file_id, sub)
+		if _is_symbol_like_for_string_coercion(c, t) {
+			emit_diag(c, file_id, ast.expr_span(sub), diag.DIAG_T_INVALID_OPERATOR, "symbol_to_string_coercion", "stringable value", type_string(c, t))
+		}
 		expr_types[i] = _normalize_template_slot_type(c, t)
 	}
 
@@ -1278,9 +1297,15 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 			return ct.TYPE_NUMBER
 		}
 		if (lf & ct.TYPE_FLAGS_STRING_LIKE) != {} || (rf & ct.TYPE_FLAGS_STRING_LIKE) != {} {
+			if _is_symbol_like_for_string_coercion(c, lt) || _is_symbol_like_for_string_coercion(c, rt) {
+				emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "symbol_to_string_coercion", "stringable value", "symbol")
+			}
 			return ct.TYPE_STRING
 		}
 		if either_any_err {
+			if _is_symbol_like_for_string_coercion(c, lt) || _is_symbol_like_for_string_coercion(c, rt) {
+				emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "symbol_to_string_coercion", "non-symbol", "symbol")
+			}
 			return ct.TYPE_ANY
 		}
 		l_num := _is_all_number_like(c, lt)
@@ -1298,6 +1323,9 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 		if (_contains_string_like(c, lt) || _contains_string_like(c, rt)) &&
 			!((_contains_bigint_like(c, lt) || _contains_bigint_like(c, rt)) &&
 			  (_contains_number_like(c, lt) || _contains_number_like(c, rt))) {
+			if _is_symbol_like_for_string_coercion(c, lt) || _is_symbol_like_for_string_coercion(c, rt) {
+				emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "symbol_to_string_coercion", "stringable value", "symbol")
+			}
 			return ct.TYPE_STRING
 		}
 		emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "invalid_plus_operands", type_string(c, lt), type_string(c, rt))
@@ -1317,6 +1345,9 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 			if !l_num || !r_num {
 				if e.op == .Shift_Right_Zero_Fill {
 					emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "unsigned_shift_bigint", "number", "bigint")
+				}
+				if e.op == .Exponential && c.opts.target < .ES2016 {
+					emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "bigint_exponentiation_target", "ES2016+", "bigint **")
 				}
 				return ct.TYPE_BIGINT
 			}
@@ -1372,23 +1403,34 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 		return ct.TYPE_BOOLEAN
 
 	case .Equality, .Inequality, .Strict_Equality, .Strict_Inequality:
+		// TS2845: Comparing with global `NaN` always returns `false` (for `==`/`===`) or `true` (for `!=`/`!==`).
+		if c.diags != nil && (_is_global_nan_ref(c, file_id, e.left) || _is_global_nan_ref(c, file_id, e.right)) {
+			emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "equality_with_nan", "Number.isNaN()", "NaN comparison")
+			return ct.TYPE_BOOLEAN
+		}
 		if !either_any_err {
 			// In TypeScript (`isTypeEqualityComparableTo`), comparing ANY type with `null` or
 			// `undefined` using `==`/`!=`/`===`/`!==` is always allowed and never emits TS2367.
 			comparing_nullish := (lf & ct.TYPE_FLAGS_NULLABLE) != {} || (rf & ct.TYPE_FLAGS_NULLABLE) != {}
-			if !comparing_nullish &&
-				!is_type_comparable_to(c, lt, rt) && !is_type_comparable_to(c, rt, lt) &&
-				!is_type_assignable_to(c, lt, rt) && !is_type_assignable_to(c, rt, lt) {
-				emit_diag(
-					c,
-					file_id,
-					e.span,
-					diag.DIAG_T_INVALID_OPERATOR,
-					"uncomparable_equality",
-					type_string(c, lt),
-					type_string(c, rt),
-					"no overlap between compared types",
-				)
+			if !comparing_nullish {
+				// TS2839: Comparing a fresh object or array literal by reference always returns false/true.
+				if c.diags != nil && (_is_fresh_obj_or_arr_lit(e.left) || _is_fresh_obj_or_arr_lit(e.right)) {
+					emit_diag(c, file_id, e.span, diag.DIAG_T_INVALID_OPERATOR, "object_literal_equality", "value comparison", "reference equality on literal")
+					return ct.TYPE_BOOLEAN
+				}
+				if !is_type_comparable_to(c, lt, rt) && !is_type_comparable_to(c, rt, lt) &&
+					!is_type_assignable_to(c, lt, rt) && !is_type_assignable_to(c, rt, lt) {
+					emit_diag(
+						c,
+						file_id,
+						e.span,
+						diag.DIAG_T_INVALID_OPERATOR,
+						"uncomparable_equality",
+						type_string(c, lt),
+						type_string(c, rt),
+						"no overlap between compared types",
+					)
+				}
 			}
 		}
 		return ct.TYPE_BOOLEAN
@@ -1412,7 +1454,10 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 					eff_rt = nn
 				}
 			}
-			if eff_rt != ct.TYPE_ANY && eff_rt != ct.TYPE_ERROR && eff_rt != ct.TYPE_NEVER &&
+			if eff_rt == ct.TYPE_EMPTY_OBJECT && _get_equality_declared_type(c, file_id, e.right, eff_rt) == ct.TYPE_UNKNOWN {
+				// TS2638: `{}` narrowed from `unknown` may represent a primitive value.
+				emit_diag(c, file_id, ast.expr_span(e.right), diag.DIAG_T_INVALID_OPERATOR, "invalid_in_rhs", "object", "{}")
+			} else if eff_rt != ct.TYPE_ANY && eff_rt != ct.TYPE_ERROR && eff_rt != ct.TYPE_NEVER &&
 				!is_type_assignable_to(c, eff_rt, ct.TYPE_NON_PRIMITIVE_OBJECT) {
 				emit_diag(c, file_id, ast.expr_span(e.right), diag.DIAG_T_INVALID_OPERATOR, "invalid_in_rhs", "object", type_string(c, eff_rt))
 			}
@@ -1420,6 +1465,11 @@ _check_binary_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.Binary_
 		return ct.TYPE_BOOLEAN
 
 	case .Instanceof:
+		if _, is_inst := ast.expr_without_parens(e.right).(^ast.Ts_Instantiation_Expr); is_inst {
+			// TS2848: The right-hand side of an `instanceof` expression must not be an instantiation expression.
+			emit_diag(c, file_id, ast.expr_span(e.right), diag.DIAG_T_INVALID_OPERATOR, "instanceof_instantiation_expr", "constructor", "instantiation expression")
+			return ct.TYPE_BOOLEAN
+		}
 		if !either_any_err {
 			if lt != ct.TYPE_ANY && lt != ct.TYPE_ERROR && lt != ct.TYPE_NEVER && _is_all_primitive_for_instanceof(c, lt) {
 				emit_diag(c, file_id, ast.expr_span(e.left), diag.DIAG_T_INVALID_OPERATOR, "invalid_instanceof_lhs", "any | object | type parameter", type_string(c, lt))
@@ -1903,7 +1953,7 @@ _check_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target: ast.A
 	case ^ast.Static_Member_Expr:
 		return _check_assign_static_member(c, file_id, t, is_write_only, out_obj_t, out_write_t)
 	case ^ast.Computed_Member_Expr:
-		return _check_assign_computed_member(c, file_id, t, out_obj_t)
+		return _check_assign_computed_member(c, file_id, t, is_write_only, out_obj_t, out_write_t)
 	case ^ast.Private_Field_Expr:
 		return _check_assign_private_field(c, file_id, t, is_write_only)
 	case ^ast.Ts_As_Expr:
@@ -1911,6 +1961,9 @@ _check_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target: ast.A
 	case ^ast.Ts_Satisfies_Expr:
 		return check_expr(c, file_id, t)
 	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			_check_non_null_assign_const_readonly(c, file_id, t.expression)
+		}
 		return check_expr(c, file_id, t)
 	case ^ast.Ts_Type_Assertion:
 		return check_expr(c, file_id, t)
@@ -1930,7 +1983,7 @@ _check_simple_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target
 	case ^ast.Static_Member_Expr:
 		return _check_assign_static_member(c, file_id, t, false)
 	case ^ast.Computed_Member_Expr:
-		return _check_assign_computed_member(c, file_id, t)
+		return _check_assign_computed_member(c, file_id, t, false)
 	case ^ast.Private_Field_Expr:
 		return _check_assign_private_field(c, file_id, t, false)
 	case ^ast.Ts_As_Expr:
@@ -1938,11 +1991,38 @@ _check_simple_assign_target :: proc(c: ^Checker, file_id: binder.File_Id, target
 	case ^ast.Ts_Satisfies_Expr:
 		return check_expr(c, file_id, t)
 	case ^ast.Ts_Non_Null_Expr:
+		if t != nil {
+			_check_non_null_assign_const_readonly(c, file_id, t.expression)
+		}
 		return check_expr(c, file_id, t)
 	case ^ast.Ts_Type_Assertion:
 		return check_expr(c, file_id, t)
 	}
 	return ct.TYPE_ERROR
+}
+
+@(private = "file")
+_check_non_null_assign_const_readonly :: proc(c: ^Checker, file_id: binder.File_Id, expr: ast.Expr) {
+	cur := ast.expr_without_parens(expr)
+	for {
+		if nn, is_nn := cur.(^ast.Ts_Non_Null_Expr); is_nn && nn != nil {
+			cur = ast.expr_without_parens(nn.expression)
+			continue
+		}
+		break
+	}
+	if ref, is_ref := cur.(^ast.Ident_Ref); is_ref && ref != nil {
+		if atom, ok := lookup_pb_atom(c, ref.name); ok {
+			sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+			if sym := binder.get_symbol(c.pb, sym_id); sym != nil {
+				if .Const_Variable in sym.flags {
+					emit_diag(c, file_id, ref.span, diag.DIAG_T_READONLY_ASSIGN, "assign_to_const", "mutable variable", ref.name)
+				} else if (.Function in sym.flags) && (sym.flags & {.Function_Scoped_Variable, .Block_Scoped_Variable, .Class, .Property}) == {} {
+					emit_diag(c, file_id, ref.span, diag.DIAG_T_READONLY_ASSIGN, "assign_to_function", "mutable variable", ref.name)
+				}
+			}
+		}
+	}
 }
 
 @(private = "package", require_results)
@@ -1956,6 +2036,8 @@ _check_assign_ident_ref :: proc(c: ^Checker, file_id: binder.File_Id, ref: ^ast.
 		if sym := binder.get_symbol(c.pb, sym_id); sym != nil {
 			if .Const_Variable in sym.flags {
 				emit_diag(c, file_id, ref.span, diag.DIAG_T_READONLY_ASSIGN, "assign_to_const", "mutable variable", ref.name)
+			} else if (.Function in sym.flags) && (sym.flags & {.Function_Scoped_Variable, .Block_Scoped_Variable, .Class, .Property}) == {} {
+				emit_diag(c, file_id, ref.span, diag.DIAG_T_READONLY_ASSIGN, "assign_to_function", "mutable variable", ref.name)
 			} else if (.Value_Module in sym.flags) && (sym.flags & {.Function_Scoped_Variable, .Block_Scoped_Variable, .Function, .Class, .Regular_Enum}) == {} {
 				emit_diag(c, file_id, ref.span, diag.DIAG_T_READONLY_ASSIGN, "assign_to_namespace", "mutable variable", ref.name)
 			}
@@ -2049,7 +2131,7 @@ _check_delete_operand :: proc(
 		return
 
 	case ^ast.Static_Member_Expr:
-		if op == nil || !c.opts.strict_null_checks {
+		if op == nil {
 			return
 		}
 		obj_t := _get_cached_node_type(c, file_id, ast.expr_id(op.object))
@@ -2062,7 +2144,11 @@ _check_delete_operand :: proc(
 		}
 		prop_atom := intern_str(c, op.property.name)
 		if prop, found := get_property_of_type(c, eff_obj, prop_atom); found {
-			if .Optional not_in prop.flags {
+			if .Readonly in prop.flags {
+				emit_diag(c, file_id, e.span, diag.DIAG_T_READONLY_ASSIGN, "delete_readonly_property", "writable property", op.property.name)
+				return
+			}
+			if c.opts.strict_null_checks && (.Optional not_in prop.flags) {
 				emit_diag(
 					c,
 					file_id,
@@ -2077,7 +2163,7 @@ _check_delete_operand :: proc(
 		}
 
 	case ^ast.Computed_Member_Expr:
-		if op == nil || !c.opts.strict_null_checks {
+		if op == nil {
 			return
 		}
 		obj_t := _get_cached_node_type(c, file_id, ast.expr_id(op.object))
@@ -2089,11 +2175,19 @@ _check_delete_operand :: proc(
 		if (ct.store_flags(&c.store, eff_obj) & ct.Type_Flags{.Any, .Unknown, .Error_Flag, .Never}) != {} {
 			return
 		}
+		if _is_index_readonly(c, eff_obj, idx_t) {
+			emit_diag(c, file_id, e.span, diag.DIAG_T_READONLY_ASSIGN, "delete_readonly_index", "writable index", type_string(c, eff_obj))
+			return
+		}
 		if lit_ptr := ct.store_literal(&c.store, idx_t); lit_ptr != nil && lit_ptr.kind == .String {
 			lit_atom := lit_ptr.str_atom
 			lit_raw := lit_ptr.raw_text
 			if prop, found := get_property_of_type(c, eff_obj, lit_atom); found {
-				if .Optional not_in prop.flags {
+				if .Readonly in prop.flags {
+					emit_diag(c, file_id, e.span, diag.DIAG_T_READONLY_ASSIGN, "delete_readonly_property", "writable property", lit_raw)
+					return
+				}
+				if c.opts.strict_null_checks && (.Optional not_in prop.flags) {
 					emit_diag(
 						c,
 						file_id,
@@ -2985,6 +3079,110 @@ _get_syntactic_truthy_semantics :: proc(c: ^Checker, file_id: binder.File_Id, ex
 		}
 	}
 	return .Sometimes
+}
+
+@(private = "file", require_results)
+_node_in_object_literal_getter :: proc "contextless" (f: ^binder.File_Bind_Result, node_id: syntax.Node_Id) -> bool {
+	if f == nil || node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.parents) {
+		return false
+	}
+	cur := f.parents[node_id]
+	for _ in 0 ..< 64 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return false
+		}
+		if mp, is_mp := f.nodes[cur].(^ast.Object_Method_Property); is_mp && mp != nil && mp.kind == .Get {
+			return true
+		}
+		if int(cur) >= len(f.parents) {
+			return false
+		}
+		cur = f.parents[cur]
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_enclosing_param_init_explicit_this :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.This_Expr) -> ct.Type_Id {
+	if c == nil || c.pb == nil || e == nil || file_id == binder.FILE_ID_NONE {
+		return ct.TYPE_NONE
+	}
+	f := binder.get_file(c.pb, file_id)
+	if f == nil || int(e.id) >= len(f.parents) {
+		return ct.TYPE_NONE
+	}
+	in_param := false
+	cur := f.parents[e.id]
+	for _ in 0 ..< 64 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return ct.TYPE_NONE
+		}
+		#partial switch n in f.nodes[cur] {
+		case ^ast.Formal_Parameter:
+			in_param = true
+		case ^ast.Function_Node:
+			if in_param && n != nil && n.this_param != nil && n.this_param.type_annotation != nil {
+				return get_type_from_type_annotation(c, file_id, n.this_param.type_annotation)
+			}
+			return ct.TYPE_NONE
+		case ^ast.Arrow_Function_Expr, ^ast.Class_Node, ^ast.Program:
+			return ct.TYPE_NONE
+		}
+		if int(cur) >= len(f.parents) {
+			return ct.TYPE_NONE
+		}
+		cur = f.parents[cur]
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_is_symbol_like_for_string_coercion :: proc(c: ^Checker, t: ct.Type_Id, depth: int = 0) -> bool {
+	if depth >= 6 || t == ct.TYPE_NONE || t == ct.TYPE_ANY || t == ct.TYPE_ERROR || t == ct.TYPE_NEVER {
+		return false
+	}
+	f := ct.store_flags(&c.store, t)
+	if (f & ct.TYPE_FLAGS_ES_SYMBOL_LIKE) != {} {
+		return true
+	}
+	if ct.store_kind(&c.store, t) == .Union {
+		if u := ct.store_union(&c.store, t); u != nil {
+			for m in u.types {
+				if _is_symbol_like_for_string_coercion(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_is_global_nan_ref :: proc(c: ^Checker, file_id: binder.File_Id, expr: ast.Expr) -> bool {
+	ref, is_ref := ast.expr_without_parens(expr).(^ast.Ident_Ref)
+	if !is_ref || ref == nil || ref.name != "NaN" {
+		return false
+	}
+	if atom, ok := lookup_pb_atom(c, "NaN"); ok {
+		sym_id := binder.resolve_name(c.pb, file_id, ref.id, atom, binder.SYMBOL_VALUE_MASK | {.Alias})
+		if sym_id == binder.SYMBOL_ID_NONE {
+			return true
+		}
+		canon := binder.get_canonical_symbol(c.pb, sym_id)
+		if sym := binder.get_symbol(c.pb, canon); sym != nil {
+			return (.Ambient in sym.flags) && sym.parent == binder.SYMBOL_ID_NONE
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
+_is_fresh_obj_or_arr_lit :: proc "contextless" (expr: ast.Expr) -> bool {
+	#partial switch e in ast.expr_without_parens(expr) {
+	case ^ast.Object_Expr, ^ast.Array_Expr:
+		return e != nil
+	}
+	return false
 }
 
 // TS1345 / TS2872 / TS2873: Validate boolean condition truthiness (void, always-truthy, always-falsy).

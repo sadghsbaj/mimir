@@ -165,24 +165,27 @@ Flow_State :: struct {
 	reduce_labels:      [dynamic]u32, // indices into File_Bind_Result.reduce_labels
 	bool_memo:          [dynamic]Flow_Bool_Entry,
 	mutated_by_file:    []File_Mutated_Symbols, // lazily allocated in c.arena
-	eval_depth:         int,
-	in_typeof:          bool,
-	disabled:           bool,
+	eval_depth:          int,
+	eval_hit_incomplete: bool,
+	in_typeof:           bool,
+	disabled:            bool,
 }
 
 // Per-walk immutable context threaded down recursive CFG traversal.
 @(private = "package")
 _Flow_Walk :: struct {
-	c:             ^Checker,
-	file_id:       binder.File_Id,
-	f:             ^binder.File_Bind_Result,
-	target:        Flow_Target,
-	declared_type: ct.Type_Id,
-	initial_type:  ct.Type_Id,
-	target_h1:     u64,
-	target_h2:     u64,
-	cur_flow:      binder.Flow_Id,
-	shared_start:  int,
+	c:                    ^Checker,
+	file_id:              binder.File_Id,
+	f:                    ^binder.File_Bind_Result,
+	target:               Flow_Target,
+	declared_type:        ct.Type_Id,
+	initial_type:         ct.Type_Id,
+	target_h1:            u64,
+	target_h2:            u64,
+	cur_flow:             binder.Flow_Id,
+	class_field_boundary: syntax.Node_Id,
+	has_field_boundary:   bool,
+	shared_start:         int,
 	depth:         int,
 	total_steps:     int,
 	alias_depth:     u8,
@@ -685,14 +688,93 @@ get_flow_type_of_reference :: proc(
 		}
 	}
 
+	// Class property / auto-accessor initializers are isolated control-flow containers in TypeScript:
+	// references inside `class C { p = DEFAULT; }` must NOT inherit outer narrowing (e.g. `const DEFAULT: AB = "A"`),
+	// while narrowing within the initializer expression itself (`p = typeof x === "string" ? x.toUpperCase() : ""`) still applies.
+	field_boundary := _enclosing_class_field_init_node(f, node_id)
+
 	target := Flow_Target{
 		base_sym = canon_sym,
 		valid    = true,
+	}
+	if field_boundary != syntax.NODE_ID_NONE {
+		return _run_flow_walk_bounded(c, file_id, f, flow_id, target, effective_declared, param_init_t if (param_init_t != declared_t && effective_declared == declared_t) else effective_declared, field_boundary)
 	}
 	if param_init_t != declared_t && effective_declared == declared_t {
 		return _run_flow_walk_with_initial(c, file_id, f, flow_id, target, declared_t, param_init_t)
 	}
 	return _run_flow_walk(c, file_id, f, flow_id, target, effective_declared)
+}
+
+@(private = "file", require_results)
+_enclosing_class_field_init_node :: proc "contextless" (f: ^binder.File_Bind_Result, node_id: syntax.Node_Id) -> syntax.Node_Id {
+	if f == nil || node_id == syntax.NODE_ID_NONE || int(node_id) >= len(f.parents) {
+		return syntax.NODE_ID_NONE
+	}
+	cur := f.parents[node_id]
+	for _ in 0 ..< 64 {
+		if cur == syntax.NODE_ID_NONE || int(cur) >= len(f.nodes) {
+			return syntax.NODE_ID_NONE
+		}
+		#partial switch n in f.nodes[cur] {
+		case ^ast.Property_Definition:
+			if n != nil && n.value != nil {
+				return cur
+			}
+			return syntax.NODE_ID_NONE
+		case ^ast.Accessor_Property:
+			if n != nil && n.value != nil {
+				return cur
+			}
+			return syntax.NODE_ID_NONE
+		case ^ast.Function_Node, ^ast.Arrow_Function_Expr, ^ast.Static_Block, ^ast.Program:
+			return syntax.NODE_ID_NONE
+		}
+		if int(cur) >= len(f.parents) {
+			return syntax.NODE_ID_NONE
+		}
+		cur = f.parents[cur]
+	}
+	return syntax.NODE_ID_NONE
+}
+
+@(private = "file", require_results)
+_run_flow_walk_bounded :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	f: ^binder.File_Bind_Result,
+	flow_id: binder.Flow_Id,
+	target: Flow_Target,
+	declared_t: ct.Type_Id,
+	initial_t: ct.Type_Id,
+	field_boundary: syntax.Node_Id,
+) -> ct.Type_Id {
+	fs := &c.flow_state
+	shared_start := len(fs.shared_flows)
+	defer _flow_shared_truncate(fs, shared_start)
+
+	h1, h2 := _flow_walk_base_hash(file_id, target, declared_t, initial_t, false)
+	w := _Flow_Walk{
+		c                    = c,
+		file_id              = file_id,
+		f                    = f,
+		target               = target,
+		declared_type        = declared_t,
+		initial_type         = initial_t,
+		target_h1            = h1,
+		target_h2            = h2,
+		class_field_boundary = field_boundary,
+		has_field_boundary   = true,
+		shared_start         = shared_start,
+	}
+	res := _get_type_at_flow_node(&w, flow_id)
+	if w.bailed || res.type_id == ct.TYPE_NONE {
+		return declared_t
+	}
+	if res.type_id == ct.TYPE_SILENT_NEVER {
+		return ct.TYPE_NEVER if w.hard_never else declared_t
+	}
+	return res.type_id
 }
 
 // Compute the control-flow-narrowed type of a `this` expression.
@@ -1312,7 +1394,7 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 	// Stores remain strictly untainted-only (`fs.eval_depth == 0`, `len(fs.active_loops) == 0`,
 	// `len(fs.reduce_labels) == 0`, `len(c.resolution_stack) == 0`).
 	can_read_memo := !memo.disabled && len(fs.active_loops) == 0 && len(fs.reduce_labels) == 0 &&
-		len(c.resolution_stack) == 0
+		len(c.resolution_stack) == 0 && !w.has_field_boundary
 	can_store_memo := can_read_memo && fs.eval_depth == 0
 
 	steps := 0
@@ -1338,6 +1420,14 @@ _get_type_at_flow_node :: proc(w: ^_Flow_Walk, start_flow: binder.Flow_Id) -> Fl
 		fn := f.flow_nodes[flow_id]
 		flags := fn.flags
 		is_checkpoint := (.Shared in flags) || (.Branch_Label in flags) || (.Loop_Label in flags)
+
+		// Stop walking past the enclosing class property initializer boundary!
+		if w.has_field_boundary && fn.node != syntax.NODE_ID_NONE &&
+			fn.node != w.class_field_boundary && !_node_is_descendant_of(f, fn.node, w.class_field_boundary) {
+			_flow_memo_taint(memo, 0)
+			_ = _flow_memo_end(memo, frame)
+			return Flow_Result{type_id = w.initial_type}
+		}
 
 		// 1. Cross-walk persistent `flowmemo` lookup at checkpoint nodes.
 		if is_checkpoint && can_read_memo {
@@ -1983,6 +2073,7 @@ _get_type_at_loop_label :: proc(
 		entry := fs.active_loops[i]
 		if entry.flow_id == flow_id && _flow_target_eq(entry.target, w.target) {
 			_flow_memo_taint(memo, entry.serial)
+			fs.eval_hit_incomplete = true
 			return Flow_Result{type_id = entry.type_id, incomplete = true}
 		}
 	}
@@ -2722,7 +2813,7 @@ _expr_assigns_this_prop :: proc(
 				if _flow_target_is_this(ft) && ft.prop_len == 1 && ft.prop_syms[0] == binder.SYMBOL_ID_NONE && ft.prop_chain[0] == prop_atom {
 					return true
 				}
-				if cm, is_cm := ast.expr_without_parens(left_expr).(^ast.Computed_Member_Expr); is_cm && cm != nil && _flow_target_is_this(ft) {
+				if cm, is_cm := ast.expr_without_parens(left_expr).(^ast.Computed_Member_Expr); is_cm && cm != nil && _is_this_expr(cm.object) {
 					kt := _eval_flow_expr_type(c, file_id, cm.expression)
 					if ct.store_kind(&c.store, kt) == .Unique_Symbol {
 						if _unique_symbol_key_atom(c, kt) == prop_atom {
@@ -2810,7 +2901,7 @@ _switch_terminates_with_flow :: proc(
 	return true
 }
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _expr_terminates_control_flow :: proc(
 	c: ^Checker,
 	file_id: binder.File_Id,

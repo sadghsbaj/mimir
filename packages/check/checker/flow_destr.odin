@@ -140,8 +140,15 @@ _get_type_at_flow_assignment :: proc(
 							return Flow_Result{type_id = rhs_t}, true
 						}
 						if _type_can_be_assignment_narrowed(c, w.declared_type) {
+							save_inc := c.flow_state.eval_hit_incomplete
+							c.flow_state.eval_hit_incomplete = false
 							rhs_t := _eval_flow_expr_type(c, w.file_id, par.right)
-							return Flow_Result{type_id = _get_assignment_reduced_type(c, w.declared_type, rhs_t)}, true
+							was_inc := c.flow_state.eval_hit_incomplete
+							c.flow_state.eval_hit_incomplete = save_inc || was_inc
+							if was_inc && (rhs_t == ct.TYPE_ERROR || rhs_t == ct.TYPE_NEVER || rhs_t == ct.TYPE_SILENT_NEVER) {
+								return Flow_Result{type_id = ct.TYPE_SILENT_NEVER, incomplete = true}, true
+							}
+							return Flow_Result{type_id = _get_assignment_reduced_type(c, w.declared_type, rhs_t), incomplete = was_inc}, true
 						}
 						return Flow_Result{type_id = w.declared_type}, true
 					}
@@ -536,7 +543,7 @@ _get_assignment_reduced_type :: proc(
 	if declared_t == assigned_t || assigned_t == ct.TYPE_NONE || assigned_t == ct.TYPE_ERROR {
 		return declared_t
 	}
-	if assigned_t == ct.TYPE_NEVER {
+	if assigned_t == ct.TYPE_NEVER || assigned_t == ct.TYPE_SILENT_NEVER {
 		return ct.TYPE_NEVER
 	}
 	if assigned_t == ct.TYPE_ANY {

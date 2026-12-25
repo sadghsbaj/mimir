@@ -613,15 +613,43 @@ _check_new_expr :: proc(c: ^Checker, file_id: binder.File_Id, e: ^ast.New_Expr) 
 		return ct.TYPE_ERROR
 	}
 
-	// Reject `new AbstractClass()`.
-	all_abstract := true
-	for sid in sigs {
-		if sig := ct.store_signature(&c.store, sid); sig != nil && !sig.is_abstract {
-			all_abstract = false
-			break
+	// Reject `new AbstractClass()` (including unions containing any abstract class constructor, TS2511).
+	is_abstract_new := false
+	if ct.store_kind(&c.store, effective_callee) == .Union {
+		if u := ct.store_union(&c.store, effective_callee); u != nil {
+			for m in u.types {
+				mbuf: _Sig_Buf
+				_collect_signatures_buf(c, m, true, &mbuf)
+				msigs := _sig_buf_slice(&mbuf)
+				if len(msigs) > 0 {
+					m_all_abs := true
+					for msid in msigs {
+						if msig := ct.store_signature(&c.store, msid); msig != nil && !msig.is_abstract {
+							m_all_abs = false
+							break
+						}
+					}
+					if m_all_abs {
+						is_abstract_new = true
+					}
+				}
+				_sig_buf_destroy(&mbuf)
+				if is_abstract_new {
+					break
+				}
+			}
 		}
+	} else {
+		all_abstract := true
+		for sid in sigs {
+			if sig := ct.store_signature(&c.store, sid); sig != nil && !sig.is_abstract {
+				all_abstract = false
+				break
+			}
+		}
+		is_abstract_new = all_abstract
 	}
-	if all_abstract {
+	if is_abstract_new {
 		emit_diag(c, file_id, e.span, diag.DIAG_T_ABSTRACT_CLASS_NEW, "abstract_class_new", "concrete class", type_string(c, effective_callee))
 	}
 
@@ -2256,8 +2284,23 @@ _check_constructor_accessibility :: proc(
 
 	for sid in sigs {
 		sig := ct.store_signature(&c.store, sid)
-		if sig == nil || sig.decl == binder.NODE_REF_NONE {
+		if sig == nil {
 			return
+		}
+		if sig.decl == binder.NODE_REF_NONE {
+			// Synthesized default constructor on a derived class inherits its base class constructor's accessibility!
+			if target_class == binder.SYMBOL_ID_NONE {
+				return
+			}
+			inh_acc, inh_decl_cls := _find_inherited_constructor_accessibility(c, target_class)
+			if inh_acc == .None {
+				return
+			}
+			if restricted_acc == .None {
+				restricted_acc = inh_acc
+				decl_class = inh_decl_cls
+			}
+			continue
 		}
 		df := binder.get_file(c.pb, sig.decl.file)
 		if df == nil || int(sig.decl.node) >= len(df.nodes) {
@@ -2323,13 +2366,15 @@ _check_constructor_accessibility :: proc(
 		return
 	}
 
-	// TS2674: Protected constructor is only constructable within the class declaration itself
-	// (or within a subclass constructing that subclass itself, e.g. `new Sub()` inside `Sub`).
+	// TS2674: Protected constructor is constructable within `target_class` or any subclass derived from `target_class`.
 	allowed_class := target_class if target_class != binder.SYMBOL_ID_NONE else decl_class
-	if c.cur_class_sym != binder.SYMBOL_ID_NONE && binder.get_canonical_symbol(c.pb, c.cur_class_sym) == allowed_class {
-		return
+	if c.cur_class_sym != binder.SYMBOL_ID_NONE {
+		cur_canon := binder.get_canonical_symbol(c.pb, c.cur_class_sym)
+		if cur_canon == allowed_class || _is_class_derived_from(c, cur_canon, allowed_class) {
+			return
+		}
 	}
-	if _node_has_enclosing_class(c, file_id, new_node, allowed_class, false) {
+	if _node_has_enclosing_class(c, file_id, new_node, allowed_class, true) {
 		return
 	}
 	emit_diag(
@@ -2342,6 +2387,64 @@ _check_constructor_accessibility :: proc(
 		type_string(c, callee_t),
 		"constructor of class is protected and only accessible within the class declaration",
 	)
+}
+
+@(private = "file", require_results)
+_find_inherited_constructor_accessibility :: proc(
+	c: ^Checker,
+	cls_sym: binder.Symbol_Id,
+	depth: int = 0,
+) -> (ast.Ts_Accessibility, binder.Symbol_Id) {
+	if depth >= 16 || cls_sym == binder.SYMBOL_ID_NONE {
+		return .None, binder.SYMBOL_ID_NONE
+	}
+	canon := binder.get_canonical_symbol(c.pb, cls_sym)
+	inst_t := get_declared_type_of_symbol(c, canon)
+	if inst_t == ct.TYPE_NONE || inst_t == ct.TYPE_ERROR || ct.store_kind(&c.store, inst_t) != .Object {
+		return .None, binder.SYMBOL_ID_NONE
+	}
+	ensure_object_members_resolved(c, inst_t)
+	obj := ct.store_object(&c.store, inst_t)
+	if obj == nil {
+		return .None, binder.SYMBOL_ID_NONE
+	}
+	bases := ct.object_base_types(&c.store, obj)
+	for bt in bases {
+		bh := ct.store_header(&c.store, bt)
+		if bh == nil || bh.kind != .Object || bh.symbol == binder.SYMBOL_ID_NONE {
+			continue
+		}
+		base_canon := binder.get_canonical_symbol(c.pb, bh.symbol)
+		base_sym := binder.get_symbol(c.pb, base_canon)
+		if base_sym == nil || (.Class not_in base_sym.flags) {
+			continue
+		}
+		dref := base_sym.value_declaration
+		if df := binder.get_file(c.pb, dref.file); df != nil && dref.node != syntax.NODE_ID_NONE && int(dref.node) < len(df.nodes) {
+			if bcls, ok := df.nodes[dref.node].(^ast.Class_Node); ok && bcls != nil && bcls.body != nil {
+				found_ctor := false
+				acc := ast.Ts_Accessibility.None
+				for elem in bcls.body.body {
+					if md, is_md := elem.(^ast.Method_Definition); is_md && md != nil && md.kind == .Constructor {
+						found_ctor = true
+						if md.accessibility != .Private && md.accessibility != .Protected {
+							return .None, binder.SYMBOL_ID_NONE
+						}
+						if acc == .None {
+							acc = md.accessibility
+						}
+					}
+				}
+				if found_ctor {
+					return acc, base_canon
+				}
+			}
+		}
+		if inh_acc, inh_cls := _find_inherited_constructor_accessibility(c, base_canon, depth + 1); inh_acc != .None {
+			return inh_acc, inh_cls
+		}
+	}
+	return .None, binder.SYMBOL_ID_NONE
 }
 
 // =============================================================================
