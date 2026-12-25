@@ -1543,40 +1543,56 @@ _load_files_internal :: proc(
 		}
 	}
 
-	// Enqueue explicit `compilerOptions.types` entries.
-	if tsconfig.has_explicit_types(&p.options) && len(p.options.types) > 0 {
-		types_anchor := _join_norm_arena(&p.arena, base_dir, "__tsconfig_types__.ts")
-		for tname in p.options.types {
-			if len(tname) == 0 {
-				continue
-			}
-			rm := resolver.resolve_type_reference_directive(&res, tname, types_anchor)
-			if !resolver.resolved_is_found(rm) && strings.index_byte(tname, '/') >= 0 {
-				rm = resolver.resolve_module(&res, types_anchor, tname, .Type_Import)
-			}
-			if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
-				target_path := _norm_owned(&p.arena, rm.resolved_path)
-				_, _ = _enqueue_user_file(
-					&pending_files,
-					&user_path_to_idx,
-					target_path,
-					.Type_Def,
-					rm.is_external_library || _is_in_node_modules(target_path),
-					allocator,
-				)
-			} else if cfg.emit_unresolved_module_diags {
-				diag.bag_push(&p.diags, diag.Diagnostic{
-					span      = sp.SPAN_EMPTY,
-					source_id = sp.SOURCE_ID_NONE,
-					code      = diag.DIAG_T_CANNOT_FIND_TYPE_DEF,
-					severity  = .Error,
-					tag       = "program.cannot_find_type_def",
-					expected  = "type definition",
-					found     = tname,
-					hint      = "cannot find type definition file for compilerOptions.types entry",
-				})
+	// Enqueue explicit `compilerOptions.types` entries, or auto-discover visible `@types/*`
+	// packages from `typeRoots` / ancestor `node_modules/@types` when `types` is omitted.
+	if tsconfig.has_explicit_types(&p.options) {
+		if len(p.options.types) > 0 {
+			types_anchor := _join_norm_arena(&p.arena, base_dir, "__tsconfig_types__.ts")
+			for tname in p.options.types {
+				if len(tname) == 0 {
+					continue
+				}
+				rm := resolver.resolve_type_reference_directive(&res, tname, types_anchor)
+				if !resolver.resolved_is_found(rm) && strings.index_byte(tname, '/') >= 0 {
+					rm = resolver.resolve_module(&res, types_anchor, tname, .Type_Import)
+				}
+				if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+					target_path := _norm_owned(&p.arena, rm.resolved_path)
+					_, _ = _enqueue_user_file(
+						&pending_files,
+						&user_path_to_idx,
+						target_path,
+						.Type_Def,
+						rm.is_external_library || _is_in_node_modules(target_path),
+						allocator,
+					)
+				} else if cfg.emit_unresolved_module_diags {
+					diag.bag_push(&p.diags, diag.Diagnostic{
+						span      = sp.SPAN_EMPTY,
+						source_id = sp.SOURCE_ID_NONE,
+						code      = diag.DIAG_T_CANNOT_FIND_TYPE_DEF,
+						severity  = .Error,
+						tag       = "program.cannot_find_type_def",
+						expected  = "type definition",
+						found     = tname,
+						hint      = "cannot find type definition file for compilerOptions.types entry",
+					})
+				}
 			}
 		}
+	} else {
+		_enqueue_auto_discovered_types(
+			p,
+			&res,
+			fs,
+			using_os_fs,
+			base_dir,
+			resolve_opts.type_roots,
+			.Type_Roots in p.options.present,
+			&pending_files,
+			&user_path_to_idx,
+			allocator,
+		)
 	}
 
 	next_source_id := u32(sp.SOURCE_ID_FIRST)
@@ -2092,7 +2108,12 @@ _load_files_internal :: proc(
 		// 3. Wire physical module augmentations (`declare module "./target" { ... }`) and enqueue
 		//    physical module targets referenced inside ambient `declare module "..." { export * from "..."; }` blocks.
 		if .Ts_Module_Declaration in parsed_prog.present_kinds {
-			is_ext_mod := pending_files[idx].has_module_record && pending_files[idx].module_record.has_module_syntax
+			is_ext_mod := _program_is_external_module(
+				parsed_prog,
+				sf_ptr.desc,
+				pending_files[idx].has_module_record,
+				&pending_files[idx].module_record,
+			)
 			for stmt in parsed_prog.body {
 				md, is_md := stmt.(^ast.Ts_Module_Declaration)
 				if !is_md || md == nil {
@@ -3584,6 +3605,341 @@ _walk_tsconfig_dir_portable_inner :: proc(
 // =============================================================================
 // Internal Utility Helpers
 // =============================================================================
+
+@(private = "file")
+MAX_AUTO_TYPE_PACKAGES :: 256
+
+@(private = "file")
+MAX_TYPE_ROOT_ANCESTORS :: 32
+
+@(private = "file", require_results)
+_program_is_external_module :: proc "contextless" (
+	prog: ^ast.Program,
+	desc: source.Source_Descriptor,
+	has_mr: bool,
+	mr: ^syntax.Module_Record,
+) -> bool {
+	if desc.module_kind == .Module {
+		return true
+	}
+	if desc.module_kind == .Script {
+		return false
+	}
+	if prog != nil && (.Has_Top_Level_Await in prog.flags) {
+		return true
+	}
+	if has_mr && mr != nil && mr.has_module_syntax {
+		return true
+	}
+	if prog == nil {
+		return false
+	}
+	for stmt in prog.body {
+		#partial switch s in stmt {
+		case ^ast.Import_Declaration,
+		     ^ast.Export_Declaration,
+		     ^ast.Export_Named_Declaration,
+		     ^ast.Export_From_Declaration,
+		     ^ast.Export_Default_Declaration,
+		     ^ast.Export_All_Declaration,
+		     ^ast.Ts_Export_Assignment:
+			if s != nil {
+				return true
+			}
+		case ^ast.Ts_Import_Equals_Declaration:
+			if s != nil {
+				if _, is_ext := s.module_reference.(^ast.Ts_External_Module_Reference); is_ext {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_join_path_stack :: proc "contextless" (buf: []u8, base, rel: string) -> (string, bool) {
+	if len(base) == 0 || base == "." {
+		if len(rel) > len(buf) {
+			return "", false
+		}
+		copy(buf[:len(rel)], rel)
+		return string(buf[:len(rel)]), true
+	}
+	has_sep := base[len(base) - 1] == '/'
+	needed := len(base) + len(rel) + (0 if has_sep else 1)
+	if needed > len(buf) {
+		return "", false
+	}
+	copy(buf[:len(base)], base)
+	w := len(base)
+	if !has_sep {
+		buf[w] = '/'
+		w += 1
+	}
+	copy(buf[w:w + len(rel)], rel)
+	return string(buf[:w + len(rel)]), true
+}
+
+@(private = "file", require_results)
+_auto_types_dir_exists :: proc(fs: resolver.FS_Hooks, using_os_fs: bool, dir: string) -> bool {
+	if len(dir) == 0 {
+		return false
+	}
+	if using_os_fs {
+		return os.is_directory(dir)
+	}
+	if fs.dir_exists != nil {
+		return fs.dir_exists(fs.user_data, dir)
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_auto_types_has_git_marker :: proc(fs: resolver.FS_Hooks, using_os_fs: bool, dir: string) -> bool {
+	if len(dir) == 0 {
+		return false
+	}
+	buf: [1024]u8 = ---
+	git_path, ok := _join_path_stack(buf[:], dir, ".git")
+	if !ok {
+		return false
+	}
+	if using_os_fs {
+		return os.exists(git_path)
+	}
+	if fs.dir_exists != nil && fs.dir_exists(fs.user_data, git_path) {
+		return true
+	}
+	if fs.file_exists != nil && fs.file_exists(fs.user_data, git_path) {
+		return true
+	}
+	return false
+}
+
+// Auto-discover visible `@types/*` (or explicit `typeRoots/*`) packages when `compilerOptions.types`
+// is omitted, matching TypeScript's automatic type acquisition while bounding ancestor walks at
+// repository `.git` boundaries and capping total auto-discovered packages for OOM safety.
+@(private = "file")
+_enqueue_auto_discovered_types :: proc(
+	p: ^Program,
+	res: ^resolver.Resolver,
+	fs: resolver.FS_Hooks,
+	using_os_fs: bool,
+	base_dir: string,
+	explicit_type_roots: []string,
+	has_explicit_type_roots: bool,
+	pending_files: ^[dynamic]_Pending_User_File,
+	user_path_to_idx: ^map[string]int,
+	allocator: mem.Allocator,
+) {
+	is_mem_vfs := !using_os_fs && fs.read_file == _mem_vfs_read_file
+	if !using_os_fs && !is_mem_vfs {
+		return
+	}
+
+	roots, r_err := make([dynamic]string, 0, 4, allocator)
+	if r_err != .None {
+		return
+	}
+	defer delete(roots)
+
+	if has_explicit_type_roots {
+		for tr in explicit_type_roots {
+			if len(tr) == 0 {
+				continue
+			}
+			if _auto_types_dir_exists(fs, using_os_fs, tr) {
+				_, _ = append(&roots, tr)
+			}
+		}
+	} else {
+		cur_dir := base_dir
+		for _ in 0 ..< MAX_TYPE_ROOT_ANCESTORS {
+			if len(cur_dir) == 0 {
+				break
+			}
+			cand_buf: [1024]u8 = ---
+			if cand, ok := _join_path_stack(cand_buf[:], cur_dir, "node_modules/@types"); ok {
+				if _auto_types_dir_exists(fs, using_os_fs, cand) {
+					if owned, a_err := arena.alloc_string(&p.arena, cand); a_err == nil {
+						_, _ = append(&roots, owned)
+					}
+				}
+			}
+			if _auto_types_has_git_marker(fs, using_os_fs, cur_dir) {
+				break
+			}
+			if cur_dir == "." || cur_dir == "/" {
+				break
+			}
+			parent := resolver.dirname(cur_dir)
+			if parent == cur_dir || len(parent) == 0 {
+				break
+			}
+			cur_dir = parent
+		}
+	}
+
+	if len(roots) == 0 {
+		return
+	}
+
+	types_anchor := _join_norm_arena(&p.arena, base_dir, "__tsconfig_types__.ts")
+	seen_pkgs, sp_err := make(map[string]struct{}, 32, allocator)
+	if sp_err != .None {
+		return
+	}
+	defer delete(seen_pkgs)
+
+	total_enqueued := 0
+	for tr_dir in roots {
+		if total_enqueued >= MAX_AUTO_TYPE_PACKAGES {
+			break
+		}
+		_discover_and_enqueue_type_root(
+			p,
+			res,
+			fs,
+			using_os_fs,
+			tr_dir,
+			types_anchor,
+			has_explicit_type_roots,
+			&seen_pkgs,
+			&total_enqueued,
+			pending_files,
+			user_path_to_idx,
+			allocator,
+		)
+	}
+}
+
+@(private = "file")
+_discover_and_enqueue_type_root :: proc(
+	p: ^Program,
+	res: ^resolver.Resolver,
+	fs: resolver.FS_Hooks,
+	using_os_fs: bool,
+	tr_dir: string,
+	types_anchor: string,
+	has_explicit_type_roots: bool,
+	seen_pkgs: ^map[string]struct{},
+	total_enqueued: ^int,
+	pending_files: ^[dynamic]_Pending_User_File,
+	user_path_to_idx: ^map[string]int,
+	allocator: mem.Allocator,
+) {
+	pkg_names, pn_err := make([dynamic]string, 0, 16, allocator)
+	if pn_err != .None {
+		return
+	}
+	defer delete(pkg_names)
+
+	os_entries: []os.File_Info
+	defer if len(os_entries) > 0 {
+		os.file_info_slice_delete(os_entries, allocator)
+	}
+
+	if using_os_fs {
+		entries, err := os.read_all_directory_by_path(tr_dir, allocator)
+		if err != nil || len(entries) == 0 {
+			if len(entries) > 0 {
+				os.file_info_slice_delete(entries, allocator)
+			}
+			return
+		}
+		os_entries = entries
+		child_buf: [1024]u8 = ---
+		for fi in os_entries {
+			name := fi.name
+			if len(name) == 0 || name[0] == '.' {
+				continue
+			}
+			is_pkg_dir := fi.type == .Directory
+			if !is_pkg_dir && fi.type == .Symlink {
+				if child_path, ok := _join_path_stack(child_buf[:], tr_dir, name); ok {
+					is_pkg_dir = os.is_directory(child_path)
+				}
+			}
+			if is_pkg_dir {
+				_, _ = append(&pkg_names, name)
+			}
+		}
+	} else {
+		vfs := (^_Mem_Vfs)(fs.user_data)
+		if vfs == nil {
+			return
+		}
+		prefix_len := len(tr_dir)
+		has_trailing := prefix_len > 0 && tr_dir[prefix_len - 1] == '/'
+		for dpath in vfs.dirs {
+			if len(dpath) <= prefix_len {
+				continue
+			}
+			if dpath[:prefix_len] != tr_dir {
+				continue
+			}
+			rest := dpath[prefix_len:]
+			if !has_trailing {
+				if len(rest) == 0 || rest[0] != '/' {
+					continue
+				}
+				rest = rest[1:]
+			}
+			if len(rest) == 0 || rest[0] == '.' || strings.index_byte(rest, '/') >= 0 {
+				continue
+			}
+			_, _ = append(&pkg_names, rest)
+		}
+	}
+
+	if len(pkg_names) == 0 {
+		return
+	}
+	if len(pkg_names) > 1 {
+		slice.sort(pkg_names[:])
+	}
+
+	at_buf: [512]u8 = ---
+	for pkg_name in pkg_names {
+		if total_enqueued^ >= MAX_AUTO_TYPE_PACKAGES {
+			break
+		}
+		if _, seen := seen_pkgs^[pkg_name]; seen {
+			continue
+		}
+		owned_name, own_err := arena.alloc_string(&p.arena, pkg_name)
+		if own_err != nil {
+			continue
+		}
+		seen_pkgs^[owned_name] = {}
+
+		rm: resolver.Resolved_Module
+		if has_explicit_type_roots {
+			rm = resolver.resolve_type_reference_directive(res, owned_name, types_anchor)
+		} else {
+			if at_spec, ok := _join_path_stack(at_buf[:], "@types", owned_name); ok {
+				rm = resolver.resolve_module(res, types_anchor, at_spec, .Type_Import)
+			}
+			if !resolver.resolved_is_found(rm) {
+				rm = resolver.resolve_type_reference_directive(res, owned_name, types_anchor)
+			}
+		}
+
+		if resolver.resolved_is_found(rm) && rm.kind != .Ambient_Module {
+			target_path := _norm_owned(&p.arena, rm.resolved_path)
+			_, _ = _enqueue_user_file(
+				pending_files,
+				user_path_to_idx,
+				target_path,
+				.Type_Def,
+				rm.is_external_library || _is_in_node_modules(target_path),
+				allocator,
+			)
+			total_enqueued^ += 1
+		}
+	}
+}
 
 @(private = "file", require_results)
 _enqueue_user_file :: proc(

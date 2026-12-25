@@ -2854,3 +2854,243 @@ export function App() {
 	_, has_ie_sym := binder.symbol_table_pool_get(&p.pb.tables, jsx_sym.exports, ie_atom)
 	testing.expect(t, has_ie_sym, "resolved JSX namespace from react/jsx-runtime must expose IntrinsicElements")
 }
+
+@(test)
+test_program_auto_discover_at_types_and_type_roots :: proc(t: ^testing.T) {
+	// 1. Omitted `compilerOptions.types` auto-discovers visible `@types/*` in `node_modules/@types`
+	//    and ancestor workspace `node_modules/@types` (stopping at `.git` repo boundary).
+	{
+		files := [?]Memory_File{
+			{
+				path = "/outer/node_modules/@types/leaked/index.d.ts",
+				content = "declare const SHOULD_NOT_LEAK: number;\n",
+			},
+			{
+				path = "/outer/repo/.git/HEAD",
+				content = "ref: refs/heads/main\n",
+			},
+			{
+				path = "/outer/repo/node_modules/@types/node/package.json",
+				content = `{"name":"@types/node","types":"index.d.ts"}`,
+			},
+			{
+				path = "/outer/repo/node_modules/@types/node/index.d.ts",
+				content = "declare interface NodeAutoUrl { href: string; }\ndeclare var NodeAutoUrl: { new (url: string): NodeAutoUrl };\ndeclare var nodeAutoConsole: { error(...data: any[]): void };\n",
+			},
+			{
+				path = "/outer/repo/packages/app/node_modules/@types/local-env/index.d.ts",
+				content = "declare const LOCAL_ENV_FLAG: boolean;\n",
+			},
+			{
+				path = "/outer/repo/packages/app/src/index.ts",
+				content = "export const u = new NodeAutoUrl('https://example.com');\nexport const f = LOCAL_ENV_FLAG;\n",
+			},
+		}
+
+		cfg := default_load_config()
+		cfg.base_dir = "/outer/repo/packages/app"
+
+		p, ok := program_load_memory(files[:], []string{"/outer/repo/packages/app/src/index.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok, "auto-discovered @types/* should load cleanly")
+
+		_, has_node := program_file_by_path(p, "/outer/repo/node_modules/@types/node/index.d.ts")
+		_, has_local := program_file_by_path(p, "/outer/repo/packages/app/node_modules/@types/local-env/index.d.ts")
+		_, has_leaked := program_file_by_path(p, "/outer/node_modules/@types/leaked/index.d.ts")
+		testing.expect(t, has_node, "monorepo root @types/node inside .git boundary must be auto-discovered")
+		testing.expect(t, has_local, "package-local @types/local-env must be auto-discovered")
+		testing.expect(t, !has_leaked, "@types outside .git repo boundary must NOT leak")
+
+		_, has_url := lookup_global(p, "NodeAutoUrl")
+		_, has_console := lookup_global(p, "nodeAutoConsole")
+		_, has_flag := lookup_global(p, "LOCAL_ENV_FLAG")
+		_, has_leaked_sym := lookup_global(p, "SHOULD_NOT_LEAK")
+		testing.expect(t, has_url && has_console && has_flag)
+		testing.expect(t, !has_leaked_sym)
+	}
+
+	// 2. Explicit `compilerOptions.types: []` disables automatic `@types/*` discovery.
+	{
+		files := [?]Memory_File{
+			{
+				path = "/emptytypes/node_modules/@types/node/index.d.ts",
+				content = "declare const NODE_ONLY_GLOBAL: string;\n",
+			},
+			{
+				path = "/emptytypes/src/index.ts",
+				content = "export const x = 1;\n",
+			},
+		}
+
+		cfg := default_load_config()
+		cfg.base_dir = "/emptytypes"
+		cfg.options.types = nil
+		cfg.options.present += {.Types}
+
+		p, ok := program_load_memory(files[:], []string{"/emptytypes/src/index.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok)
+
+		_, has_node := program_file_by_path(p, "/emptytypes/node_modules/@types/node/index.d.ts")
+		_, has_sym := lookup_global(p, "NODE_ONLY_GLOBAL")
+		testing.expect(t, !has_node, "explicit types: [] must suppress @types/* auto-discovery")
+		testing.expect(t, !has_sym)
+	}
+
+	// 3. Explicit `compilerOptions.typeRoots` discovers ONLY packages under configured typeRoots.
+	{
+		files := [?]Memory_File{
+			{
+				path = "/trproj/node_modules/@types/ignored/index.d.ts",
+				content = "declare const IGNORED_DEFAULT_TYPE: number;\n",
+			},
+			{
+				path = "/trproj/typings/custom-global/index.d.ts",
+				content = "declare const CUSTOM_ROOT_GLOBAL: string;\n",
+			},
+			{
+				path = "/trproj/src/index.ts",
+				content = "export const s = CUSTOM_ROOT_GLOBAL;\n",
+			},
+		}
+
+		cfg := default_load_config()
+		cfg.base_dir = "/trproj"
+		tr := [1]string{"./typings"}
+		cfg.options.type_roots = tr[:]
+		cfg.options.present += {.Type_Roots}
+
+		p, ok := program_load_memory(files[:], []string{"/trproj/src/index.ts"}, cfg, context.allocator)
+		defer program_destroy(p)
+		testing.expect(t, p != nil && ok)
+
+		_, has_custom := program_file_by_path(p, "/trproj/typings/custom-global/index.d.ts")
+		_, has_ignored := program_file_by_path(p, "/trproj/node_modules/@types/ignored/index.d.ts")
+		testing.expect(t, has_custom, "custom typeRoots package must be auto-discovered")
+		testing.expect(t, !has_ignored, "default node_modules/@types must be ignored when typeRoots is explicitly set")
+		_, has_sym := lookup_global(p, "CUSTOM_ROOT_GLOBAL")
+		_, has_ign_sym := lookup_global(p, "IGNORED_DEFAULT_TYPE")
+		testing.expect(t, has_sym && !has_ign_sym)
+	}
+}
+
+@(test)
+test_program_multi_file_relative_and_paths_module_augmentation_merge :: proc(t: ^testing.T) {
+	// Models Zustand's multi-file `StoreMutators` augmentation across relative (`'../vanilla'`),
+	// tsconfig `paths` (`'mylib/vanilla'`), computed string-literal keys, and `.d.mts` modules.
+	files := [?]Memory_File{
+		{
+			path = "/zproj/src/vanilla.ts",
+			content = `
+export interface StoreMutators<S, A> {}
+export type StoreMutatorIdentifier = keyof StoreMutators<unknown, unknown>;
+`,
+		},
+		{
+			path = "/zproj/src/middleware/devtools.ts",
+			content = `
+import type { StoreMutatorIdentifier } from '../vanilla.ts';
+export type DevtoolsId = StoreMutatorIdentifier;
+declare module '../vanilla' {
+	interface StoreMutators<S, A> {
+		'zustand/devtools': { devtools: true; s: S; a: A };
+	}
+}
+`,
+		},
+		{
+			path = "/zproj/src/middleware/immer.ts",
+			content = `
+import type { StoreMutatorIdentifier } from '../vanilla.ts';
+export type ImmerId = StoreMutatorIdentifier;
+declare module '../vanilla' {
+	interface StoreMutators<S, A> {
+		['zustand/immer']: { immer: true; s: S; a: A };
+	}
+}
+`,
+		},
+		{
+			path = "/zproj/src/middleware/persist.ts",
+			content = `
+import type { StoreMutatorIdentifier } from '../vanilla.ts';
+export type PersistId = StoreMutatorIdentifier;
+declare module '../vanilla' {
+	interface StoreMutators<S, A> {
+		'zustand/persist': { persist: true; s: S; a: A };
+	}
+}
+`,
+		},
+		{
+			path = "/zproj/src/middleware/extra.d.mts",
+			content = `
+declare module '../vanilla' {
+	interface StoreMutators<S, A> {
+		'zustand/extra': { extra: true; s: S; a: A };
+	}
+}
+`,
+		},
+		{
+			path = "/zproj/tests/custom.test.ts",
+			content = `
+import type { StoreMutators } from 'mylib/vanilla';
+export type M = StoreMutators<object, unknown>;
+declare module 'mylib/vanilla' {
+	interface StoreMutators<S, A> {
+		'org/example': { custom: true; s: S; a: A };
+	}
+}
+`,
+		},
+	}
+
+	cfg := default_load_config()
+	cfg.base_dir = "/zproj"
+	cfg.options.module_resolution = .Bundler
+	cfg.options.allow_importing_ts_extensions = true
+	cfg.options.present += {.Module_Resolution, .Allow_Importing_Ts_Extensions, .Paths}
+	targets := [1]string{"./src/*.ts"}
+	paths := [1]tsconfig.Path_Entry{{pattern = "mylib/*", targets = targets[:]}}
+	cfg.options.paths = paths[:]
+
+	roots := [?]string{
+		"/zproj/src/vanilla.ts",
+		"/zproj/src/middleware/devtools.ts",
+		"/zproj/src/middleware/immer.ts",
+		"/zproj/src/middleware/persist.ts",
+		"/zproj/src/middleware/extra.d.mts",
+		"/zproj/tests/custom.test.ts",
+	}
+
+	p, ok := program_load_memory(files[:], roots[:], cfg, context.allocator)
+	defer program_destroy(p)
+	testing.expect(t, p != nil && ok, "multi-file StoreMutators augmentations must load and link cleanly")
+
+	vanilla_meta, has_vanilla := program_file_by_path(p, "/zproj/src/vanilla.ts")
+	testing.expect(t, has_vanilla && vanilla_meta != nil)
+
+	sm_atom, has_sm := str.interner_lookup(&p.pb.interner, "StoreMutators")
+	testing.expect(t, has_sm)
+	sm_exp, sm_amb := binder.resolve_module_export(&p.pb, vanilla_meta.file_id, sm_atom, emit_diag = false)
+	testing.expect(t, !sm_amb && sm_exp != binder.SYMBOL_ID_NONE)
+	sm_sym := binder.get_symbol(&p.pb, binder.get_canonical_symbol(&p.pb, sm_exp))
+	testing.expect(t, sm_sym != nil)
+	testing.expect_value(t, binder.symbol_decl_count(&p.pb, sm_sym), 6)
+	testing.expect(t, sm_sym.members != binder.SYMBOL_TABLE_ID_NONE)
+
+	expected_keys := [5]string{
+		"zustand/devtools",
+		"zustand/immer",
+		"zustand/persist",
+		"zustand/extra",
+		"org/example",
+	}
+	for k in expected_keys {
+		k_atom, ok_k := str.interner_lookup(&p.pb.interner, k)
+		testing.expect(t, ok_k, "expected interned augmented member key")
+		_, found_member := binder.symbol_table_pool_get(&p.pb.tables, sm_sym.members, k_atom)
+		testing.expect(t, found_member, "augmented StoreMutators member must be merged onto vanilla.ts symbol")
+	}
+}
