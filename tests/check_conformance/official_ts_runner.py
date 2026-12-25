@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""On-demand official Microsoft TypeScript conformance differential runner.
+"""On-demand official Microsoft TypeScript conformance & compiler differential runner.
 
 Compares `mimir check` directly against live `tsgo` across Microsoft's official
-`references/typescript/tests/cases/conformance/` suite (4,500-5,900 tests).
-Intended for on-demand Fedora validation & structural gap analysis (never run
-inside `odin test`).
+`references/typescript/tests/cases/conformance/` (4,810 core cases) and
+`references/typescript/tests/cases/compiler/` (~6,500 compiler cases).
+Intended for on-demand validation & structural gap analysis (never run inside
+`odin test`).
 
 Features:
 - Faithful TS harness directive parsing (`// @filename:`, `@target:`, `@strict:`,
@@ -12,13 +13,16 @@ Features:
   `@noUncheckedIndexedAccess:`, `@jsx:`, `@lib:`, `@module:`, etc.).
 - Identical `tsconfig.json` and official TS bundled `.d.ts` libs for both `tsgo`
   and `mimir` (apples-to-apples stdlib).
-- Cached `tsgo` oracle in `/tmp/mimir-official-tsgo-oracle-v1.json` keyed by
-  `(rel_path, file_sha256, tsgo_version, normalized_tsconfig)` so re-runs take
-  only ~10-20s across 12 cores in `/dev/shm`.
+- Separate cached `tsgo` oracles in `/tmp/mimir-official-tsgo-oracle-v1.json`
+  (conformance) and `/tmp/mimir-official-tsgo-compiler-oracle-v1.json` (compiler)
+  keyed by `(suite/rel_path, file_sha256, tsgo_version, normalized_tsconfig)` so
+  `--profile core` stays untouched and re-runs take only ~10-20s in `/dev/shm`.
+- Profiles: `core` (default conformance gate), `compiler` (`cases/compiler/`),
+  `all` (`conformance` + `compiler`), and `conformance-all` (unfiltered conformance).
+- Fast iteration filters: `--filter`, `--category`, `--sample N --seed S`, `--limit N`.
+- Strict per-process timeouts with process-group cleanup and bounded workers.
 - Optional `--mmap-torture` (`GLIBC_TUNABLES=glibc.malloc.mmap_threshold=64`)
   for continuous UAF / memory-safety stress testing.
-- Rich structural breakdown: pass rate overall & per category, FP vs FN counts,
-  Top-25 `tsgo` `TSxxxx` FN clusters, Top-25 Mimir FP clusters, and CRASH/TIMEOUT.
 """
 
 from __future__ import annotations
@@ -29,8 +33,9 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import random
 import re
-import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,15 +45,59 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CONFORMANCE_DIR = REPO_ROOT / "references" / "typescript" / "tests" / "cases" / "conformance"
-DEFAULT_LIB_DIR = REPO_ROOT / "references" / "typescript-go" / "internal" / "bundled" / "libs"
-DEFAULT_MIMIR_BIN = REPO_ROOT / "bin" / "mimir"
+
+
+def _resolve_ref_root() -> Path:
+    """Find the repository root containing `references/` (worktree-aware)."""
+    if (REPO_ROOT / "references").is_dir():
+        return REPO_ROOT
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            common = Path(r.stdout.strip())
+            if not common.is_absolute():
+                common = (REPO_ROOT / common).resolve()
+            main_root = common.parent
+            if (main_root / "references").is_dir():
+                return main_root
+    except Exception:
+        pass
+    return REPO_ROOT
+
+
+def _resolve_default_compiler_dir(ref_root: Path) -> Path:
+    candidates = [
+        ref_root / "references" / "typescript" / "tests" / "cases" / "compiler",
+        ref_root / "references" / "typescript-go" / "testdata" / "tests" / "cases" / "compiler",
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return candidates[0]
+
+
+REF_ROOT = _resolve_ref_root()
+DEFAULT_CONFORMANCE_DIR = REF_ROOT / "references" / "typescript" / "tests" / "cases" / "conformance"
+DEFAULT_COMPILER_DIR = _resolve_default_compiler_dir(REF_ROOT)
+DEFAULT_LIB_DIR = REF_ROOT / "references" / "typescript-go" / "internal" / "bundled" / "libs"
+DEFAULT_MIMIR_BIN = (
+    REPO_ROOT / "bin" / "mimir"
+    if (REPO_ROOT / "bin" / "mimir").is_file()
+    else REF_ROOT / "bin" / "mimir"
+)
 DEFAULT_TSGO_BIN = Path("/home/colin/.cache/mimir-bench/bin/tsgo")
 DEFAULT_ORACLE_CACHE = Path("/tmp/mimir-official-tsgo-oracle-v1.json")
+DEFAULT_COMPILER_ORACLE_CACHE = Path("/tmp/mimir-official-tsgo-compiler-oracle-v1.json")
 
 DIRECTIVE_RE = re.compile(r"^\s*//\s*@([a-zA-Z0-9_]+)\s*:\s*(.*?)\s*$")
 TS_CODE_RE = re.compile(r"\bTS(\d{4,5})\b")
 MIMIR_DIAG_RE = re.compile(r"\bE\[([A-Z]\d{4,5})\]\s+([a-zA-Z0-9_./-]+)")
+COMPILER_TOPIC_RE = re.compile(r"^([a-z]+|[A-Z][a-z]+|[A-Z]+(?=[A-Z][a-z]|$|\d|_|-))")
 
 # Directories that test JS codegen, `.d.ts` emit, JS/JSDoc salsa, or legacy stage-2 decorators
 # rather than modern TypeScript type-checking.
@@ -124,6 +173,8 @@ class ParsedOfficialCase:
     files: dict[str, str]
     compiler_options: dict[str, Any]
     skip_reason: str = ""
+    suite: str = "conformance"
+    raw_rel_path: str = ""
 
 
 @dataclass
@@ -172,21 +223,48 @@ def _sanitize_rel_filename(name: str) -> str | None:
     return s
 
 
-def parse_official_test(root: Path, path: Path, profile: str) -> ParsedOfficialCase:
-    rel = path.relative_to(root).as_posix()
-    parts = rel.split("/")
-    category = parts[0] if len(parts) > 1 else "_root"
+def _compiler_category(rel: str) -> str:
+    stem = Path(rel).stem
+    m = COMPILER_TOPIC_RE.match(stem)
+    if not m:
+        return "_misc"
+    tok = m.group(1).lower()
+    return tok if len(tok) >= 2 else "_misc"
+
+
+def parse_official_test(
+    root: Path,
+    path: Path,
+    profile: str,
+    suite: str = "conformance",
+    prefix_suite: bool = False,
+) -> ParsedOfficialCase:
+    raw_rel = path.relative_to(root).as_posix()
+    parts = raw_rel.split("/")
+    if suite == "compiler":
+        base_category = _compiler_category(raw_rel)
+    else:
+        base_category = parts[0] if len(parts) > 1 else "_root"
+
+    rel = f"{suite}/{raw_rel}" if prefix_suite else raw_rel
+    category = f"{suite}/{base_category}" if prefix_suite else base_category
 
     raw_bytes = path.read_bytes()
     sha = hashlib.sha256(raw_bytes).hexdigest()[:16]
 
-    if profile == "core" and category in CORE_SKIP_TOP_DIRS:
-        return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason=f"dir:{category}")
+    apply_core_filter = profile in ("core", "compiler", "all")
+
+    if suite == "conformance" and apply_core_filter and base_category in CORE_SKIP_TOP_DIRS:
+        return ParsedOfficialCase(
+            rel, category, sha, {}, {}, skip_reason=f"dir:{base_category}", suite=suite, raw_rel_path=raw_rel
+        )
 
     try:
         text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError:
-        return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason="non_utf8")
+        return ParsedOfficialCase(
+            rel, category, sha, {}, {}, skip_reason="non_utf8", suite=suite, raw_rel_path=raw_rel
+        )
 
     lines = text.splitlines(keepends=True)
     directives: dict[str, str] = {}
@@ -217,28 +295,38 @@ def parse_official_test(root: Path, path: Path, profile: str) -> ParsedOfficialC
     else:
         file_chunks.append((path.name, cur_lines))
 
-    if profile == "core":
+    if apply_core_filter:
         for bad in UNSUPPORTED_DIRECTIVES:
             if bad in directives:
                 bval = _parse_bool(directives[bad])
                 # Skip only if enabled or non-boolean directive
                 if bval is None or bval is True:
-                    return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason=f"dir:@{bad}")
+                    return ParsedOfficialCase(
+                        rel, category, sha, {}, {}, skip_reason=f"dir:@{bad}", suite=suite, raw_rel_path=raw_rel
+                    )
 
     files: dict[str, str] = {}
     for fname, flines in file_chunks:
         clean = _sanitize_rel_filename(fname)
         if clean is None:
-            return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason="abs_or_parent_filename")
-        # Skip tests with virtual node_modules / package.json harness tricks in core profile
-        if profile == "core" and (clean.startswith("node_modules/") or "/node_modules/" in clean):
-            return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason="virtual_node_modules")
-        if profile == "core" and clean.endswith((".js", ".jsx", ".mjs", ".cjs")):
-            return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason="js_file")
+            return ParsedOfficialCase(
+                rel, category, sha, {}, {}, skip_reason="abs_or_parent_filename", suite=suite, raw_rel_path=raw_rel
+            )
+        # Skip tests with virtual node_modules / package.json harness tricks in core/compiler/all profiles
+        if apply_core_filter and (clean.startswith("node_modules/") or "/node_modules/" in clean):
+            return ParsedOfficialCase(
+                rel, category, sha, {}, {}, skip_reason="virtual_node_modules", suite=suite, raw_rel_path=raw_rel
+            )
+        if apply_core_filter and clean.endswith((".js", ".jsx", ".mjs", ".cjs")):
+            return ParsedOfficialCase(
+                rel, category, sha, {}, {}, skip_reason="js_file", suite=suite, raw_rel_path=raw_rel
+            )
         files[clean] = "".join(flines)
 
     if not files or not any(k.endswith((".ts", ".tsx", ".mts", ".cts")) for k in files):
-        return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason="no_ts_files")
+        return ParsedOfficialCase(
+            rel, category, sha, {}, {}, skip_reason="no_ts_files", suite=suite, raw_rel_path=raw_rel
+        )
 
     opts: dict[str, Any] = {
         "target": "es2022",
@@ -252,28 +340,36 @@ def parse_official_test(root: Path, path: Path, profile: str) -> ParsedOfficialC
         if t_raw in SUPPORTED_TARGETS:
             opts["target"] = SUPPORTED_TARGETS[t_raw]
         else:
-            return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason=f"target:{t_raw}")
+            return ParsedOfficialCase(
+                rel, category, sha, {}, {}, skip_reason=f"target:{t_raw}", suite=suite, raw_rel_path=raw_rel
+            )
 
     if "module" in directives:
         m_raw = _pick_option_value(directives["module"]).lower()
         if m_raw in SUPPORTED_MODULES:
             opts["module"] = SUPPORTED_MODULES[m_raw]
         else:
-            return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason=f"module:{m_raw}")
+            return ParsedOfficialCase(
+                rel, category, sha, {}, {}, skip_reason=f"module:{m_raw}", suite=suite, raw_rel_path=raw_rel
+            )
 
     if "moduleresolution" in directives:
         mr = _pick_option_value(directives["moduleresolution"]).lower()
         if mr in ("bundler", "node16", "nodenext", "node", "node10"):
             opts["moduleResolution"] = "node10" if mr == "node" else mr
         else:
-            return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason=f"modres:{mr}")
+            return ParsedOfficialCase(
+                rel, category, sha, {}, {}, skip_reason=f"modres:{mr}", suite=suite, raw_rel_path=raw_rel
+            )
 
     if "jsx" in directives:
         j_raw = _pick_option_value(directives["jsx"]).lower()
         if j_raw in SUPPORTED_JSX:
             opts["jsx"] = SUPPORTED_JSX[j_raw]
         else:
-            return ParsedOfficialCase(rel, category, sha, {}, {}, skip_reason=f"jsx:{j_raw}")
+            return ParsedOfficialCase(
+                rel, category, sha, {}, {}, skip_reason=f"jsx:{j_raw}", suite=suite, raw_rel_path=raw_rel
+            )
     elif any(k.endswith(".tsx") for k in files):
         opts["jsx"] = "preserve"
 
@@ -323,7 +419,7 @@ def parse_official_test(root: Path, path: Path, profile: str) -> ParsedOfficialC
     if "jsxfragmentfactory" in directives:
         opts["jsxFragmentFactory"] = _pick_option_value(directives["jsxfragmentfactory"])
 
-    return ParsedOfficialCase(rel, category, sha, files, opts)
+    return ParsedOfficialCase(rel, category, sha, files, opts, suite=suite, raw_rel_path=raw_rel)
 
 
 def _first_line(text: str, max_len: int = 160) -> str:
@@ -371,6 +467,39 @@ def _write_case_workspace(base: Path, case: ParsedOfficialCase, lib_dir: Path | 
     return tsconfig_path, mimir_toml
 
 
+def _run_bounded(
+    cmd: list[str],
+    cwd: Path,
+    timeout_s: float,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, bool]:
+    """Run a child command in its own process group with a strict timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+        return proc.returncode, (stdout or "") + "\n" + (stderr or ""), False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            proc.kill()
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        return -999, "", True
+
+
 def _run_one_case(
     case: ParsedOfficialCase,
     mimir_bin: Path,
@@ -390,28 +519,24 @@ def _run_one_case(
         new_oracle_entry: dict[str, Any] | None = None
 
         if oracle_out is None:
-            try:
-                r = subprocess.run(
-                    [str(tsgo_bin), "--noEmit", "-p", str(tsconfig_path)],
-                    cwd=base,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_s,
-                )
-                combined = (r.stdout or "") + "\n" + (r.stderr or "")
+            rc, combined, timed_out = _run_bounded(
+                [str(tsgo_bin), "--noEmit", "-p", str(tsconfig_path)],
+                cwd=base,
+                timeout_s=timeout_s,
+            )
+            if timed_out:
+                oracle_out = {"err": False, "codes": ["TIMEOUT"], "snippet": "tsgo timeout", "opt_err": True}
+            else:
                 codes = sorted(set(f"TS{m}" for m in TS_CODE_RE.findall(combined)))
                 # Option-level errors (TS5xxx) indicate an unsupported tsgo option combination, not a type-checker test.
                 has_opt_err = any(c.startswith("TS5") for c in codes)
                 oracle_out = {
-                    "err": r.returncode != 0,
+                    "err": rc != 0,
                     "codes": codes,
                     "snippet": _first_line(combined),
                     "opt_err": has_opt_err,
                 }
-                new_oracle_entry = oracle_out
-            except subprocess.TimeoutExpired:
-                oracle_out = {"err": False, "codes": ["TIMEOUT"], "snippet": "tsgo timeout", "opt_err": True}
-                new_oracle_entry = oracle_out
+            new_oracle_entry = oracle_out
 
         if oracle_out.get("opt_err"):
             return (
@@ -433,16 +558,13 @@ def _run_one_case(
         if mmap_torture:
             env["GLIBC_TUNABLES"] = "glibc.malloc.mmap_threshold=64"
 
-        try:
-            mr = subprocess.run(
-                [str(mimir_bin), "check", "--config", str(mimir_toml), "--threads", "1"],
-                cwd=base,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                env=env,
-            )
-        except subprocess.TimeoutExpired:
+        m_rc, m_out, m_timed_out = _run_bounded(
+            [str(mimir_bin), "check", "--config", str(mimir_toml), "--threads", "1"],
+            cwd=base,
+            timeout_s=timeout_s,
+            env=env,
+        )
+        if m_timed_out:
             return (
                 EvalResult(
                     rel_path=case.rel_path,
@@ -460,8 +582,7 @@ def _run_one_case(
             )
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        m_out = (mr.stdout or "") + "\n" + (mr.stderr or "")
-        if mr.returncode < 0 or mr.returncode >= 128:
+        if m_rc < 0 or m_rc >= 128:
             return (
                 EvalResult(
                     rel_path=case.rel_path,
@@ -469,16 +590,16 @@ def _run_one_case(
                     status="CRASH",
                     tsgo_err=bool(oracle_out["err"]),
                     mimir_err=True,
-                    mimir_rc=mr.returncode,
+                    mimir_rc=m_rc,
                     tsgo_codes=list(oracle_out.get("codes", [])),
-                    mimir_snippet=f"rc={mr.returncode} {_first_line(m_out)}",
+                    mimir_snippet=f"rc={m_rc} {_first_line(m_out)}",
                     elapsed_ms=elapsed_ms,
                 ),
                 new_oracle_entry,
             )
 
         m_codes = sorted(set(f"{c}:{name}" for c, name in MIMIR_DIAG_RE.findall(m_out)))
-        m_err = mr.returncode != 0
+        m_err = m_rc != 0
         t_err = bool(oracle_out["err"])
 
         if m_err == t_err:
@@ -495,7 +616,7 @@ def _run_one_case(
                 status=status,
                 tsgo_err=t_err,
                 mimir_err=m_err,
-                mimir_rc=mr.returncode,
+                mimir_rc=m_rc,
                 tsgo_codes=list(oracle_out.get("codes", [])),
                 mimir_codes=m_codes,
                 tsgo_snippet=str(oracle_out.get("snippet", "")),
@@ -506,28 +627,86 @@ def _run_one_case(
         )
 
 
+def _load_oracle_cache(path: Path, tsgo_ver: str) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and loaded.get("_tsgo_version") == tsgo_ver:
+            entries = loaded.get("entries", {})
+            if isinstance(entries, dict):
+                return entries
+    except Exception:
+        pass
+    return {}
+
+
+def _save_oracle_cache(path: Path, tsgo_ver: str, entries: dict[str, dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_cache = path.with_suffix(".tmp")
+    tmp_cache.write_text(
+        json.dumps({"_tsgo_version": tsgo_ver, "entries": entries}),
+        encoding="utf-8",
+    )
+    tmp_cache.replace(path)
+
+
+def _cache_key(c: ParsedOfficialCase) -> str:
+    opts_hash = hashlib.sha256(json.dumps(c.compiler_options, sort_keys=True).encode()).hexdigest()[:12]
+    # Keep conformance keys 100% identical to the existing core oracle cache format.
+    key_rel = c.raw_rel_path or c.rel_path
+    if c.suite == "compiler":
+        return f"compiler/{key_rel}|{c.sha256}|{opts_hash}"
+    return f"{key_rel}|{c.sha256}|{opts_hash}"
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Official Microsoft TS conformance differential runner for mimir check")
+    ap = argparse.ArgumentParser(description="Official Microsoft TS conformance & compiler differential runner for mimir check")
     ap.add_argument("--mimir", type=Path, default=DEFAULT_MIMIR_BIN)
     ap.add_argument("--tsgo", type=Path, default=DEFAULT_TSGO_BIN)
     ap.add_argument("--conformance-dir", type=Path, default=DEFAULT_CONFORMANCE_DIR)
+    ap.add_argument("--compiler-dir", type=Path, default=DEFAULT_COMPILER_DIR)
     ap.add_argument("--lib-dir", type=Path, default=DEFAULT_LIB_DIR)
     ap.add_argument("--no-lib-dir", action="store_true", help="Use built-in prelude instead of bundled TS libs")
-    ap.add_argument("--profile", choices=("core", "all"), default="core")
-    ap.add_argument("--category", default="", help="Filter by top-level category prefix (comma-separated)")
-    ap.add_argument("--limit", type=int, default=0, help="Limit number of evaluated cases (0 = all)")
+    ap.add_argument(
+        "--profile",
+        choices=("core", "compiler", "all", "conformance-all"),
+        default="core",
+        help="core=conformance gate (default), compiler=cases/compiler/, all=conformance+compiler",
+    )
+    ap.add_argument("--category", default="", help="Filter by category prefix (comma-separated)")
+    ap.add_argument("--filter", default="", help="Filter cases by relative path substring (comma-separated, case-insensitive)")
+    ap.add_argument("--sample", type=int, default=0, help="Deterministically sample N matching cases using --seed (0 = all)")
+    ap.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed for --sample")
+    ap.add_argument("--limit", type=int, default=0, help="Limit number of evaluated cases after filtering/sampling (0 = all)")
     ap.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 4))
-    ap.add_argument("--timeout", type=float, default=8.0)
-    ap.add_argument("--oracle-cache", type=Path, default=DEFAULT_ORACLE_CACHE)
+    ap.add_argument("--timeout", type=float, default=5.0, help="Strict per-invocation timeout in seconds")
+    ap.add_argument(
+        "--oracle-cache",
+        type=Path,
+        default=None,
+        help="Override oracle cache file path (default: separate caches for core vs compiler)",
+    )
     ap.add_argument("--no-oracle-cache", action="store_true")
     ap.add_argument("--mmap-torture", action="store_true", help="Run mimir with GLIBC_TUNABLES=glibc.malloc.mmap_threshold=64")
     ap.add_argument("--report", type=Path, default=None, help="Write full JSON report to path")
     ap.add_argument("--top", type=int, default=20, help="Top N clusters to print")
     args = ap.parse_args()
 
-    if not args.conformance_dir.is_dir():
+    max_workers = max(1, min(16, (os.cpu_count() or 4)))
+    workers = max(1, min(args.workers, max_workers))
+    timeout_s = max(0.5, args.timeout)
+
+    need_conformance = args.profile in ("core", "all", "conformance-all")
+    need_compiler = args.profile in ("compiler", "all")
+
+    if need_conformance and not args.conformance_dir.is_dir():
         print(f"error: official conformance dir not found: {args.conformance_dir}", file=sys.stderr)
         print("hint: git -C references/typescript sparse-checkout add /tests/cases/conformance", file=sys.stderr)
+        return 2
+    if need_compiler and not args.compiler_dir.is_dir():
+        print(f"error: official compiler dir not found: {args.compiler_dir}", file=sys.stderr)
+        print("hint: git -C references/typescript sparse-checkout add /tests/cases/compiler", file=sys.stderr)
         return 2
     if not args.mimir.is_file():
         print(f"error: mimir binary not found: {args.mimir}", file=sys.stderr)
@@ -536,55 +715,78 @@ def main() -> int:
         print(f"error: tsgo binary not found: {args.tsgo}", file=sys.stderr)
         return 2
 
-    tsgo_ver = subprocess.run([str(args.tsgo), "--version"], capture_output=True, text=True).stdout.strip()
+    tsgo_ver = subprocess.run([str(args.tsgo), "--version"], capture_output=True, text=True, timeout=5.0).stdout.strip()
     lib_dir = None if args.no_lib_dir else (args.lib_dir if args.lib_dir.is_dir() else None)
 
-    raw_paths = sorted(
-        p for p in args.conformance_dir.rglob("*")
-        if p.is_file() and p.suffix in (".ts", ".tsx")
-    )
+    suites_to_scan: list[tuple[str, Path]] = []
+    if need_conformance:
+        suites_to_scan.append(("conformance", args.conformance_dir))
+    if need_compiler:
+        suites_to_scan.append(("compiler", args.compiler_dir))
+    prefix_suite = args.profile == "all"
 
     cat_filters = [c.strip().lower() for c in args.category.split(",") if c.strip()]
+    path_filters = [f.strip().lower() for f in args.filter.split(",") if f.strip()]
     cases: list[ParsedOfficialCase] = []
     skip_reasons: collections.Counter[str] = collections.Counter()
 
-    for p in raw_paths:
-        c = parse_official_test(args.conformance_dir, p, args.profile)
-        if cat_filters and not any(c.category.lower().startswith(cf) for cf in cat_filters):
-            continue
-        if c.skip_reason:
-            skip_reasons[c.skip_reason] += 1
-            continue
-        cases.append(c)
+    for suite_name, suite_root in suites_to_scan:
+        raw_paths = sorted(
+            p for p in suite_root.rglob("*")
+            if p.is_file() and p.suffix in (".ts", ".tsx")
+        )
+        for p in raw_paths:
+            c = parse_official_test(suite_root, p, args.profile, suite=suite_name, prefix_suite=prefix_suite)
+            if cat_filters and not any(c.category.lower().startswith(cf) for cf in cat_filters):
+                continue
+            if path_filters and not any(pf in c.rel_path.lower() for pf in path_filters):
+                continue
+            if c.skip_reason:
+                skip_reasons[c.skip_reason] += 1
+                continue
+            cases.append(c)
+
+    total_discovered = len(cases)
+    if args.sample > 0 and args.sample < len(cases):
+        rng = random.Random(args.seed)
+        sampled_indices = sorted(rng.sample(range(len(cases)), args.sample))
+        cases = [cases[i] for i in sampled_indices]
 
     if args.limit > 0:
         cases = cases[: args.limit]
 
-    oracle_cache: dict[str, dict[str, Any]] = {}
-    if not args.no_oracle_cache and args.oracle_cache.is_file():
-        try:
-            loaded = json.loads(args.oracle_cache.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and loaded.get("_tsgo_version") == tsgo_ver:
-                oracle_cache = loaded.get("entries", {})
-        except Exception:
-            oracle_cache = {}
+    # Separate caches for conformance vs compiler unless overridden with --oracle-cache.
+    cache_paths: dict[str, Path] = {}
+    caches: dict[str, dict[str, dict[str, Any]]] = {}
+    dirty_suites: set[str] = set()
+
+    if not args.no_oracle_cache:
+        if args.oracle_cache is not None:
+            shared = _load_oracle_cache(args.oracle_cache, tsgo_ver)
+            for s in ("conformance", "compiler"):
+                cache_paths[s] = args.oracle_cache
+                caches[s] = shared
+        else:
+            if need_conformance:
+                cache_paths["conformance"] = DEFAULT_ORACLE_CACHE
+                caches["conformance"] = _load_oracle_cache(DEFAULT_ORACLE_CACHE, tsgo_ver)
+            if need_compiler:
+                cache_paths["compiler"] = DEFAULT_COMPILER_ORACLE_CACHE
+                caches["compiler"] = _load_oracle_cache(DEFAULT_COMPILER_ORACLE_CACHE, tsgo_ver)
 
     tmp_root = "/dev/shm" if Path("/dev/shm").is_dir() else tempfile.gettempdir()
     t_start = time.perf_counter()
 
     results: list[EvalResult] = []
-    cache_dirty = False
 
-    def _cache_key(c: ParsedOfficialCase) -> str:
-        opts_hash = hashlib.sha256(json.dumps(c.compiler_options, sort_keys=True).encode()).hexdigest()[:12]
-        return f"{c.rel_path}|{c.sha256}|{opts_hash}"
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futs = []
         for c in cases:
             ck = _cache_key(c)
+            cached = caches.get(c.suite, {}).get(ck) if not args.no_oracle_cache else None
             futs.append(
                 (
+                    c.suite,
                     ck,
                     pool.submit(
                         _run_one_case,
@@ -592,28 +794,27 @@ def main() -> int:
                         args.mimir,
                         args.tsgo,
                         lib_dir,
-                        oracle_cache.get(ck),
-                        args.timeout,
+                        cached,
+                        timeout_s,
                         args.mmap_torture,
                         tmp_root,
                     ),
                 )
             )
-        for ck, fut in futs:
+        for suite_name, ck, fut in futs:
             res, new_entry = fut.result()
             results.append(res)
-            if new_entry is not None:
-                oracle_cache[ck] = new_entry
-                cache_dirty = True
+            if new_entry is not None and not args.no_oracle_cache:
+                caches[suite_name][ck] = new_entry
+                dirty_suites.add(suite_name)
 
-    if cache_dirty and not args.no_oracle_cache:
-        args.oracle_cache.parent.mkdir(parents=True, exist_ok=True)
-        tmp_cache = args.oracle_cache.with_suffix(".tmp")
-        tmp_cache.write_text(
-            json.dumps({"_tsgo_version": tsgo_ver, "entries": oracle_cache}),
-            encoding="utf-8",
-        )
-        tmp_cache.replace(args.oracle_cache)
+    if dirty_suites and not args.no_oracle_cache:
+        written_paths: set[Path] = set()
+        for suite_name in dirty_suites:
+            cp = cache_paths[suite_name]
+            if cp not in written_paths:
+                _save_oracle_cache(cp, tsgo_ver, caches[suite_name])
+                written_paths.add(cp)
 
     elapsed = time.perf_counter() - t_start
 
@@ -629,8 +830,9 @@ def main() -> int:
     total = len(evaluated)
     pct = (100.0 * len(passed) / total) if total else 0.0
 
+    sample_tag = f" | sample={args.sample} (seed={args.seed}, pool={total_discovered})" if args.sample > 0 else ""
     print(
-        f"official_ts_conformance | profile={args.profile} | workers={args.workers} | "
+        f"official_ts_conformance | profile={args.profile}{sample_tag} | workers={workers} | "
         f"elapsed={elapsed:.2f}s | mmap_torture={args.mmap_torture}"
     )
     print(
@@ -648,18 +850,33 @@ def main() -> int:
         st["total"] += 1
         st[r.status.lower()] += 1
 
-    print("\nCategory Breakdown (sorted by failures):")
-    print(f"{'Category':<24} {'Pass/Total':>12} {'Rate':>7} {'FP':>5} {'FN':>5} {'CRASH':>6} {'TO':>4}")
-    print("-" * 68)
-    for cat, st in sorted(
+    sorted_cats = sorted(
         cat_stats.items(),
         key=lambda kv: (kv[1]["total"] - kv[1]["pass"], kv[1]["total"]),
         reverse=True,
-    ):
+    )
+    max_cat_rows = 30 if args.profile in ("compiler", "all") else len(sorted_cats)
+    print("\nCategory Breakdown (sorted by failures):")
+    print(f"{'Category':<28} {'Pass/Total':>12} {'Rate':>7} {'FP':>5} {'FN':>5} {'CRASH':>6} {'TO':>4}")
+    print("-" * 72)
+    for cat, st in sorted_cats[:max_cat_rows]:
         rate = 100.0 * st["pass"] / st["total"] if st["total"] else 0.0
         print(
-            f"{cat:<24} {st['pass']:>5}/{st['total']:<6} {rate:>6.1f}% "
+            f"{cat:<28} {st['pass']:>5}/{st['total']:<6} {rate:>6.1f}% "
             f"{st['fp']:>5} {st['fn']:>5} {st['crash']:>6} {st['timeout']:>4}"
+        )
+    if len(sorted_cats) > max_cat_rows:
+        rem = sorted_cats[max_cat_rows:]
+        rem_tot = sum(st["total"] for _, st in rem)
+        rem_pass = sum(st["pass"] for _, st in rem)
+        rem_fp = sum(st["fp"] for _, st in rem)
+        rem_fn = sum(st["fn"] for _, st in rem)
+        rem_cr = sum(st["crash"] for _, st in rem)
+        rem_to = sum(st["timeout"] for _, st in rem)
+        rem_rate = 100.0 * rem_pass / rem_tot if rem_tot else 0.0
+        print(
+            f"{f'... ({len(rem)} more buckets)':<28} {rem_pass:>5}/{rem_tot:<6} {rem_rate:>6.1f}% "
+            f"{rem_fp:>5} {rem_fn:>5} {rem_cr:>6} {rem_to:>4}"
         )
 
     # Top FN clusters by tsgo TSxxxx code
