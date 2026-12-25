@@ -77,6 +77,7 @@ Inference_State :: struct {
 	depth:              int,
 	walk_steps:         int,
 	stack_len:          int,
+	candidate_hits:     u32,
 	// Open-addressed visited table (packed key -> Inference_Priority), inline for small
 	// inferences and spilling to `c.heap_alloc` on growth (0 heap allocs in common case).
 	visit_count:        u32,
@@ -2557,12 +2558,39 @@ _materialize_contextual_target_for_expr :: proc(
 
 @(private = "file", require_results)
 _is_variadic_rest_param :: proc(c: ^Checker, rest_type: ct.Type_Id, tparams: []ct.Type_Id) -> bool {
-	if ct.store_kind(&c.store, rest_type) == .Tuple {
+	if rest_type == ct.TYPE_NONE {
+		return false
+	}
+	k := ct.store_kind(&c.store, rest_type)
+	if k == .Tuple {
 		return true
 	}
 	for tp in tparams {
 		if rest_type == tp {
 			return true
+		}
+	}
+	// Non-array rest parameters whose type is a union of tuples (e.g. `[] | [Value]`)
+	// or a conditional producing tuple/array branches (e.g. `undefined extends Value ? [] | [Value] : [Value]`)
+	// must collect call arguments into a tuple and infer against the rest type directly!
+	if k == .Union {
+		if u := ct.store_union(&c.store, rest_type); u != nil {
+			for m in u.types {
+				if ct.store_kind(&c.store, m) == .Tuple {
+					return true
+				}
+				for tp in tparams {
+					if m == tp {
+						return true
+					}
+				}
+			}
+		}
+	} else if k == .Conditional {
+		if _, _, is_arr := get_array_element_type(c, rest_type); !is_arr {
+			if _type_mentions_any_param(c, rest_type, tparams, 0) {
+				return true
+			}
 		}
 	}
 	return false
@@ -3307,6 +3335,7 @@ _record_candidate :: proc(
 		}
 		return
 	}
+	state.candidate_hits += 1
 	p := state.priority
 	state.inference_priority = min(state.inference_priority, p)
 	if p > info.priority {
@@ -3472,6 +3501,16 @@ _infer_from_types :: proc(
 		state.hit_circular = true
 		state.inference_priority = u16(Inference_Priority.Circular)
 		return
+	}
+
+	// 1b. Same generic type-alias origin (`StateCreator<unknown, [], ..., U>` vs `StateCreator<T, [], Mos, T>`):
+	//     infer directly from matching alias type arguments respecting alias parameter variance
+	//     (matching `tsgo` `inferFromTypes` for matching `aliasSymbol`)!
+	if source >= ct.TYPE_FIRST_DYNAMIC && target >= ct.TYPE_FIRST_DYNAMIC &&
+		c.variance_cache.alias_origins.count > 0 && len(c.variance_cache.stack) == 0 {
+		if _try_infer_from_same_alias_origin(c, state, source, target) {
+			return
+		}
 	}
 
 	// 2. Target is Union (`T | Promise<T>`, `T | undefined`, etc.).
@@ -3773,10 +3812,26 @@ _infer_to_union :: proc(
 		return
 	}
 
-	// First infer against non-naked structured targets (e.g. `Promise<T>` in `T | Promise<T>`).
-	// When `rem_sources` comes from a single union source (`MyPromise<A> | MyPromise<B>`),
-	// collapse candidates gathered across its union constituents into a single union candidate
-	// per inference parameter so `getCommonSupertype` treats the union source as one candidate.
+	// First infer against non-naked structured targets (e.g. `Promise<T>` in `T | Promise<T>`,
+	// `() => T` in `T | (() => T)`), tracking which source constituents actually matched a
+	// non-naked target. Matching `tsgo` (`inferFromMatchingTypes`), source constituents that
+	// matched NO non-naked target (e.g. `number` and `undefined` in `number | (() => number) | undefined`
+	// against `T | (() => T)`) MUST be inferred against naked `T` at the CURRENT priority (NOT
+	// demoted to `.Naked_Type_Variable`), while sources that DID match a non-naked target only
+	// fall back to naked `T` at `.Naked_Type_Variable` priority when nothing was unmatched!
+	matched_stack: [64]bool
+	matched_flags: []bool
+	matched_heap := false
+	if len(rem_sources) <= len(matched_stack) {
+		matched_flags = matched_stack[:len(rem_sources)]
+	} else if mf, m_err := make([]bool, len(rem_sources), c.heap_alloc); m_err == nil {
+		matched_flags = mf
+		matched_heap = true
+	}
+	defer if matched_heap {
+		delete(matched_flags, c.heap_alloc)
+	}
+
 	naked_count := 0
 	for t in rem_targets {
 		if state.hit_depth_limit {
@@ -3804,11 +3859,15 @@ _infer_to_union :: proc(
 				prev_lens[i] = len(state.infos[i].candidates)
 				prev_prios[i] = state.infos[i].priority
 			}
-			for s in rem_sources {
+			for s, si in rem_sources {
 				if state.hit_depth_limit {
 					break
 				}
+				hits_before := state.candidate_hits
 				_infer_from_types(c, state, s, t)
+				if si < len(matched_flags) && state.candidate_hits > hits_before {
+					matched_flags[si] = true
+				}
 			}
 			for i in 0 ..< n_infos {
 				start := 0 if state.infos[i].priority < prev_prios[i] else prev_lens[i]
@@ -3819,32 +3878,68 @@ _infer_to_union :: proc(
 				}
 			}
 		} else {
-			for s in rem_sources {
+			for s, si in rem_sources {
 				if state.hit_depth_limit {
 					break
 				}
+				hits_before := state.candidate_hits
 				_infer_from_types(c, state, s, t)
+				if si < len(matched_flags) && state.candidate_hits > hits_before {
+					matched_flags[si] = true
+				}
 			}
 		}
 	}
 
-	// Then infer against naked type variables at lower `.Naked_Type_Variable` priority when
-	// non-naked targets also existed, or at current priority if only naked variables remain!
-	// Match tsgo (`source = c.getUnionType(sources)`): re-combine `rem_sources` into a single
-	// union candidate so `f1<T>(x: T | string)` with `number | string | boolean` infers
-	// `number | boolean` as ONE candidate rather than competing `[number, boolean]`.
+	// Then infer against naked type variables:
+	// - Any unmatched source constituents infer at current priority so they are never dropped
+	//   by candidates inferred from sibling structured targets (e.g. `MaybeGetter<T>`).
+	// - When all sources matched structured targets, infer them against naked variables at lower
+	//   `.Naked_Type_Variable` priority as a fallback.
 	if naked_count > 0 {
-		rem_src_union := rem_sources[0]
-		if len(rem_sources) > 1 {
-			rem_src_union, _ = ct.make_union(&c.store, rem_sources)
+		unmatched_stack: [64]ct.Type_Id = ---
+		unmatched_buf, um_heap := _stack_or_heap_alloc(ct.Type_Id, unmatched_stack[:], len(rem_sources), c.heap_alloc)
+		defer if um_heap {
+			delete(unmatched_buf, c.heap_alloc)
 		}
+		unmatched_n := 0
+		if naked_count < len(rem_targets) && len(matched_flags) == len(rem_sources) {
+			for s, si in rem_sources {
+				if !matched_flags[si] {
+					unmatched_buf[unmatched_n] = s
+					unmatched_n += 1
+				}
+			}
+		}
+
 		save_p := state.priority
-		if naked_count < len(rem_targets) {
+		naked_src := ct.TYPE_NONE
+		if naked_count == len(rem_targets) {
+			naked_src = rem_sources[0]
+			if len(rem_sources) > 1 {
+				naked_src, _ = ct.make_union(&c.store, rem_sources)
+			}
+		} else if unmatched_n > 0 {
+			naked_src = unmatched_buf[0]
+			if unmatched_n > 1 {
+				naked_src, _ = ct.make_union(&c.store, unmatched_buf[:unmatched_n])
+			}
+			// Do not let a fallback `unknown` from a union target (e.g. `partial: unknown` vs
+			// `T | Partial<T> | ((state: T) => ...)`) override concrete `Direct` candidates from
+			// sibling positions (e.g. `() => { count: number }` vs `() => T`)!
+			if naked_src == ct.TYPE_UNKNOWN {
+				state.priority |= u16(Inference_Priority.Naked_Type_Variable)
+			}
+		} else {
+			naked_src = rem_sources[0]
+			if len(rem_sources) > 1 {
+				naked_src, _ = ct.make_union(&c.store, rem_sources)
+			}
 			state.priority |= u16(Inference_Priority.Naked_Type_Variable)
 		}
 		for t in rem_targets {
 			if _find_inference_info(state.infos, t) != nil {
-				_infer_from_types(c, state, rem_src_union, t)
+				_infer_from_types(c, state, naked_src, t)
 			}
 		}
 		state.priority = save_p
@@ -4145,10 +4240,11 @@ _reverse_infer_homomorphic_mapped :: proc(
 				if s_idx := ct.store_index_type(&c.store, sdata.constraint_type); s_idx != nil {
 					if ct.store_kind(&c.store, sdata.template_type) == .Indexed_Access {
 						if sia := ct.store_indexed_access(&c.store, sdata.template_type); sia != nil &&
-							sia.object_type == s_idx.target &&
 							sia.index_type == sdata.type_param {
 							s_target := instantiate_type(c, s_idx.target, sdata.mapper) if sdata.mapper != ct.MAPPER_ID_NONE else s_idx.target
-							if s_target != ct.TYPE_NONE && s_target != ct.TYPE_ERROR {
+							s_obj := instantiate_type(c, sia.object_type, sdata.mapper) if sdata.mapper != ct.MAPPER_ID_NONE else sia.object_type
+							if (sia.object_type == s_idx.target || s_obj == s_target) &&
+								s_target != ct.TYPE_NONE && s_target != ct.TYPE_ERROR {
 								return s_target, true
 							}
 						}
@@ -6735,6 +6831,70 @@ _type_mentions_target_tp :: proc(c: ^Checker, id, target_tp: ct.Type_Id, depth: 
 			return _type_mentions_target_tp(c, sub.base_type, target_tp, depth + 1) ||
 				_type_mentions_target_tp(c, sub.constraint, target_tp, depth + 1)
 		}
+	case .Index:
+		if idx := ct.store_index_type(&c.store, id); idx != nil {
+			return _type_mentions_target_tp(c, idx.target, target_tp, depth + 1)
+		}
+	case .Indexed_Access:
+		if ia := ct.store_indexed_access(&c.store, id); ia != nil {
+			return _type_mentions_target_tp(c, ia.object_type, target_tp, depth + 1) ||
+				_type_mentions_target_tp(c, ia.index_type, target_tp, depth + 1)
+		}
+	case .Mapped:
+		if md := ct.store_mapped(&c.store, id); md != nil {
+			if md.resolved_object != ct.TYPE_NONE && md.resolved_object != id {
+				return _type_mentions_target_tp(c, md.resolved_object, target_tp, depth + 1)
+			}
+			if _type_mentions_target_tp(c, md.constraint_type, target_tp, depth + 1) ||
+				_type_mentions_target_tp(c, md.name_type, target_tp, depth + 1) ||
+				_type_mentions_target_tp(c, md.template_type, target_tp, depth + 1) {
+				return true
+			}
+			if md.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, md.mapper, target_tp, depth + 1) {
+				return true
+			}
+		}
+	case .Conditional:
+		if cd := ct.store_conditional(&c.store, id); cd != nil {
+			if _type_mentions_target_tp(c, cd.check_type, target_tp, depth + 1) ||
+				_type_mentions_target_tp(c, cd.extends_type, target_tp, depth + 1) ||
+				_type_mentions_target_tp(c, cd.true_type, target_tp, depth + 1) ||
+				_type_mentions_target_tp(c, cd.false_type, target_tp, depth + 1) {
+				return true
+			}
+			if cd.mapper != ct.MAPPER_ID_NONE && _mapper_targets_mention_tp(c, cd.mapper, target_tp, depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_mapper_targets_mention_tp :: proc(c: ^Checker, mapper_id: ct.Mapper_Id, target_tp: ct.Type_Id, depth: int) -> bool {
+	if depth >= 6 || mapper_id == ct.MAPPER_ID_NONE || target_tp == ct.TYPE_NONE {
+		return false
+	}
+	m := ct.store_mapper(&c.store, mapper_id)
+	if m == nil {
+		return false
+	}
+	switch m.kind {
+	case .Identity:
+		return false
+	case .Simple:
+		return _type_mentions_target_tp(c, ct.Type_Id(m.b), target_tp, depth + 1)
+	case .Array:
+		targets := ct.store_type_list(&c.store, ct.Type_List_Id(m.b))
+		for t in targets {
+			if _type_mentions_target_tp(c, t, target_tp, depth + 1) {
+				return true
+			}
+		}
+		return false
+	case .Merged, .Composite:
+		return _mapper_targets_mention_tp(c, ct.Mapper_Id(m.a), target_tp, depth + 1) ||
+			_mapper_targets_mention_tp(c, ct.Mapper_Id(m.b), target_tp, depth + 1)
 	}
 	return false
 }
@@ -7025,7 +7185,9 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id, a
 		}
 	}
 	if has_lit_tp && _type_contains_lit_preferring_tparam(c, pt, tparams, 0) {
-		return pt
+		if !_is_call_expr_with_non_lit_tparam_ctx(c, inner_arg, pt, tparams) {
+			return pt
+		}
 	}
 	if k == .Object && _callable_has_literal_preferring_return(c, pt, tparams) {
 		return pt
@@ -7075,6 +7237,117 @@ _pass1_arg_context :: proc(c: ^Checker, pt: ct.Type_Id, tparams: []ct.Type_Id, a
 		}
 	}
 	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
+_is_call_expr_with_non_lit_tparam_ctx :: proc(
+	c: ^Checker,
+	inner_arg: ast.Expr,
+	pt: ct.Type_Id,
+	tparams: []ct.Type_Id,
+) -> bool {
+	if inner_arg == nil {
+		return false
+	}
+	#partial switch _ in inner_arg {
+	case ^ast.Call_Expr, ^ast.New_Expr:
+	case:
+		return false
+	}
+	// Never flow an outer parameter type containing an unconstrained/non-literal-preferring
+	// formal type parameter (e.g. `StateCreator<T, [], Mos>`) into a nested call argument in Pass 1:
+	// the inner call's Pass 0 would capture the outer formal `T` and permanently cache it!
+	for tp in tparams {
+		if !_type_param_prefers_literal(c, tp) && _type_mentions_target_tp(c, pt, tp, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_try_infer_from_same_alias_origin :: proc(
+	c: ^Checker,
+	state: ^Inference_State,
+	source, target: ct.Type_Id,
+) -> bool {
+	s_asym, s_aargs, s_aok := _alias_origin_get(&c.variance_cache, source)
+	if !s_aok || len(s_aargs) == 0 {
+		return false
+	}
+	t_asym, t_aargs, t_aok := _alias_origin_get(&c.variance_cache, target)
+	if !t_aok || s_asym != t_asym || len(s_aargs) != len(t_aargs) {
+		return false
+	}
+	n := len(s_aargs)
+	s_stack: [8]ct.Type_Id = ---
+	t_stack: [8]ct.Type_Id = ---
+	s_args, s_heap := _stack_or_heap_copy(s_aargs, s_stack[:], c.heap_alloc)
+	t_args, t_heap := _stack_or_heap_copy(t_aargs, t_stack[:], c.heap_alloc)
+	defer {
+		if s_heap {
+			delete(s_args, c.heap_alloc)
+		}
+		if t_heap {
+			delete(t_args, c.heap_alloc)
+		}
+	}
+	if len(s_args) != n || len(t_args) != n {
+		return false
+	}
+
+	needed_mask: u64 = 0
+	for i in 0 ..< n {
+		if could_contain_type_variables(c, t_args[i]) {
+			if i < 64 {
+				needed_mask |= (u64(1) << uint(i))
+			} else {
+				needed_mask = ~u64(0)
+			}
+		}
+	}
+	if needed_mask == 0 {
+		return false
+	}
+
+	variances, _ := _get_alias_type_param_variances_ex(c, t_asym, needed_mask)
+	if len(variances) < n {
+		return false
+	}
+	for i in 0 ..< n {
+		if i < 64 && (needed_mask & (u64(1) << uint(i))) == 0 {
+			continue
+		}
+		vf := variances[i]
+		if (.Unmeasurable in vf) || (.Unreliable in vf) {
+			return false
+		}
+		if s_args[i] == ct.TYPE_UNKNOWN {
+			return false
+		}
+	}
+
+	for i in 0 ..< n {
+		if i < 64 && (needed_mask & (u64(1) << uint(i))) == 0 {
+			continue
+		}
+		vf := variances[i]
+		base_v := vf & VARIANCE_MASK_BASE
+		if base_v == {.Independent} {
+			continue
+		}
+		save_c := state.contravariant
+		save_b := state.bivariant
+		if base_v == {.Contravariant} {
+			state.contravariant = !state.contravariant
+		} else if base_v == {} {
+			state.bivariant = true
+		}
+		_infer_from_types(c, state, s_args[i], t_args[i])
+		state.contravariant = save_c
+		state.bivariant = save_b
+	}
+	return true
 }
 
 @(private = "file", require_results)

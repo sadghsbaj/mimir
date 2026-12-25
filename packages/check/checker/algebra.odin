@@ -11,6 +11,7 @@ import "mimir:ast"
 import "mimir:diag"
 import sp "mimir:span"
 import "mimir:str"
+import "mimir:syntax"
 import binder "mimir_check:binder"
 import ct "mimir_check:types"
 
@@ -3771,9 +3772,12 @@ _eval_conditional_loop :: proc(
 							branch_is_true = false
 							decided = true
 						} else {
-							// Restrictive check: detects definitely-true early (never widen `inst_ext` type params!).
+							// Restrictive check: detects definitely-true early (never widen `inst_ext` type params,
+							// and never allow an `any`-bearing constraint like `Record<string, any>[K] == any`
+							// to prematurely constant-fold a generic conditional to `true`!).
 							rest_check := _get_restrictive_instantiation(c, inst_check, 0)
-							if is_type_assignable_to(c, rest_check, inst_ext) {
+							if rest_check != ct.TYPE_ANY && !_type_contains_any(c, rest_check, 0) &&
+								_is_assignable_in_conditional(c, rest_check, inst_ext) {
 								branch_is_true = true
 								decided = true
 							}
@@ -3781,8 +3785,10 @@ _eval_conditional_loop :: proc(
 					}
 				}
 			} else if cur_data.is_distributive && len(cur_data.infer_params) == 0 && _is_non_distributable_container(c, inst_check) {
-				// Zero-allocation O(1) checks for structural containers (`.Object` / non-variadic `.Tuple`)
-				// in distributive conditionals (e.g. `Awaited`'s `T extends null | undefined`, `NonNullable<Box<T>>`).
+				// Sound early resolution for non-distributable structural containers (`.Object`,
+				// non-variadic `.Tuple`, or intersection thereof) in distributive conditionals
+				// (e.g. `Awaited`'s `T extends null | undefined`, `NonNullable<Box<T>>`, and
+				// Zustand's `TakeTwo<[partial: S | ..., replace?: false]>` checking `{ length: 0 }`).
 				inst_ext := instantiate_type(c, cur_data.extends_type, cur_mapper)
 				if inst_ext != ct.TYPE_ERROR {
 					ext_flags := ct.store_flags(&c.store, inst_ext)
@@ -3792,6 +3798,22 @@ _eval_conditional_loop :: proc(
 					} else if _is_strictly_non_object_type(c, inst_ext) {
 						branch_is_true = false
 						decided = true
+					} else if ct.store_kind(&c.store, inst_check) == .Tuple {
+						// Non-variadic tuples have statically fixed length even when element types contain
+						// free type parameters (e.g. `TakeTwo<[partial: S | ..., replace?: false]>` vs `{ length: 0 }`).
+						perm_check := _get_permissive_instantiation(c, inst_check, 0)
+						perm_ext := _get_permissive_instantiation(c, inst_ext, 0)
+						if !_is_assignable_in_conditional(c, perm_check, perm_ext) {
+							branch_is_true = false
+							decided = true
+						} else {
+							rest_check := _get_restrictive_instantiation(c, inst_check, 0)
+							if rest_check != ct.TYPE_ANY && !_type_contains_any(c, rest_check, 0) &&
+								_is_assignable_in_conditional(c, rest_check, inst_ext) {
+								branch_is_true = true
+								decided = true
+							}
+						}
 					}
 				}
 			} else if len(cur_data.infer_params) > 0 && _is_non_distributable_container(c, inst_check) {
@@ -3862,7 +3884,7 @@ _eval_conditional_loop :: proc(
 							}
 							if constraints_ok {
 								concrete_ext := instantiate_type(c, inst_ext_pattern, inf_mapper)
-								if is_type_assignable_to(c, inst_check, concrete_ext) {
+								if _is_assignable_in_conditional(c, inst_check, concrete_ext) {
 									branch_is_true = true
 									branch_mapper = merged_m
 									decided = true
@@ -3985,7 +4007,7 @@ _eval_conditional_loop :: proc(
 				if constraints_ok {
 					// Verify final assignability with inferred types substituted!
 					concrete_ext := instantiate_type(c, inst_ext_pattern, inf_mapper)
-					if is_type_assignable_to(c, inst_check, concrete_ext) {
+					if _is_assignable_in_conditional(c, inst_check, concrete_ext) {
 						branch_is_true = true
 						branch_mapper = merged_m
 					}
@@ -4014,7 +4036,7 @@ _eval_conditional_loop :: proc(
 				deferred_id, _ := ct.make_conditional_type(&c.store, deferred_data)
 				return deferred_id
 			}
-			branch_is_true = is_type_assignable_to(c, inst_check, inst_ext)
+			branch_is_true = _is_assignable_in_conditional(c, inst_check, inst_ext)
 		}
 
 		// Try tail-recursion step on the chosen branch AST!
@@ -4044,10 +4066,15 @@ _eval_conditional_loop :: proc(
 				if branch_mapper != ct.MAPPER_ID_NONE {
 					c.diags = nil
 				}
+				saved_tail_this := c.cur_this_type
+				if decl_this := _find_enclosing_decl_this_type(c, cur_data.decl); decl_this != ct.TYPE_NONE {
+					c.cur_this_type = decl_this
+				}
 				next_check := get_type_from_type_node(c, branch_file, next_cond_ast.check_type)
 				next_inf, _ := make([dynamic]ct.Type_Id, 0, 4, c.heap_alloc)
 				_collect_infer_params_from_ast(c, branch_file, next_cond_ast.extends_type, &next_inf)
 				next_ext := get_type_from_type_node(c, branch_file, next_cond_ast.extends_type)
+				c.cur_this_type = saved_tail_this
 				c.diags = saved_diags
 				next_dist := ct.store_kind(&c.store, _unwrap_algebra_wrapper(c, next_check)) == .Type_Parameter &&
 					_is_naked_type_param_ast(next_cond_ast.check_type)
@@ -4348,6 +4375,44 @@ _try_distribute_conditional_by_ref_arg :: proc(
 }
 
 @(private = "file", require_results)
+_find_enclosing_decl_this_type :: proc(c: ^Checker, decl: binder.Node_Ref) -> ct.Type_Id {
+	if c == nil || c.pb == nil || decl.file == binder.FILE_ID_NONE || decl.node == syntax.NODE_ID_NONE {
+		return ct.TYPE_NONE
+	}
+	f := binder.get_file(c.pb, decl.file)
+	if f == nil || int(decl.node) >= len(f.parents) || int(decl.node) >= len(f.nodes) {
+		return ct.TYPE_NONE
+	}
+	cur := f.parents[decl.node]
+	for steps := 0; cur != syntax.NODE_ID_NONE && int(cur) < len(f.nodes) && steps < 128; steps += 1 {
+		#partial switch _ in f.nodes[cur] {
+		case ^ast.Ts_Interface_Declaration, ^ast.Class_Node:
+			if int(cur) < len(f.node_symbol) {
+				sym := f.node_symbol[cur]
+				if sym != binder.SYMBOL_ID_NONE {
+					canon := binder.get_canonical_symbol(c.pb, sym)
+					decl_t := c.declared_types[canon] if int(canon) < len(c.declared_types) else ct.TYPE_NONE
+					if decl_t == ct.TYPE_NONE {
+						decl_t = get_declared_type_of_symbol(c, canon)
+					}
+					if obj := ct.store_object(&c.store, decl_t); obj != nil && obj.this_type != ct.TYPE_NONE {
+						return obj.this_type
+					}
+				}
+			}
+			return ct.TYPE_NONE
+		case ^ast.Ts_Type_Alias_Declaration, ^ast.Program:
+			return ct.TYPE_NONE
+		}
+		if int(cur) >= len(f.parents) {
+			break
+		}
+		cur = f.parents[cur]
+	}
+	return ct.TYPE_NONE
+}
+
+@(private = "file", require_results)
 _resolve_conditional_branch :: proc(
 	c: ^Checker,
 	data: ct.Conditional_Data,
@@ -4379,7 +4444,12 @@ _resolve_conditional_branch :: proc(
 	saved_cond_flow_contra := c.cond_flow_contravariant
 	c.cond_flow_active_len = 0
 	c.cond_flow_contravariant = false
+	saved_this := c.cur_this_type
+	if decl_this := _find_enclosing_decl_this_type(c, data.decl); decl_this != ct.TYPE_NONE {
+		c.cur_this_type = decl_this
+	}
 	defer {
+		c.cur_this_type = saved_this
 		c.cond_flow_active_len = saved_cond_flow_len
 		c.cond_flow_contravariant = saved_cond_flow_contra
 	}
@@ -5281,6 +5351,70 @@ _is_strictly_non_object_type :: proc "contextless" (c: ^Checker, id: ct.Type_Id)
 }
 
 @(private = "file", require_results)
+_is_assignable_in_conditional :: proc(c: ^Checker, source, target: ct.Type_Id) -> bool {
+	if is_type_assignable_to(c, source, target) {
+		return true
+	}
+	// Tuple -> structural Object (e.g. `[any, any] extends { length: 2 }`,
+	// `[A, B?] extends { length: 1 | 2 }`, `[string, number] extends { 0: string; length: 2 }`):
+	// `relater` widens Tuple -> Array<ElemUnion> (losing literal `length` and fixed numeric keys).
+	// Verify directly against the tuple's exact properties when `target` is a non-Array structural object.
+	s_u := _unwrap_algebra_wrapper(c, source)
+	t_u := _unwrap_algebra_wrapper(c, target)
+	if ct.store_kind(&c.store, s_u) != .Tuple || ct.store_kind(&c.store, t_u) != .Object {
+		return false
+	}
+	if _, _, t_is_arr := get_array_element_type(c, t_u); t_is_arr {
+		return false
+	}
+	ensure_object_members_resolved(c, t_u)
+	tobj := ct.store_object(&c.store, t_u)
+	if tobj == nil {
+		return false
+	}
+	if len(ct.object_call_sigs(&c.store, tobj)) > 0 || len(ct.object_construct_sigs(&c.store, tobj)) > 0 {
+		return false
+	}
+	t_prop_count := len(ct.object_props(&c.store, tobj))
+	t_idx_count := len(ct.object_index_infos(&c.store, tobj))
+	if t_prop_count == 0 && t_idx_count == 0 {
+		return false
+	}
+	for i in 0 ..< t_prop_count {
+		tp := ct.object_props(&c.store, ct.store_object(&c.store, t_u))[i]
+		sp, found := get_property_of_type(c, s_u, tp.name)
+		if !found {
+			if .Optional in tp.flags {
+				continue
+			}
+			return false
+		}
+		if (.Optional in sp.flags) && (.Optional not_in tp.flags) && c.opts.strict_null_checks {
+			return false
+		}
+		sp_t := sp.type_id
+		if (.Optional in sp.flags) && c.opts.strict_null_checks {
+			sp_t, _ = ct.make_union2(&c.store, sp_t, ct.TYPE_UNDEFINED)
+		}
+		tp_t := tp.type_id
+		if (.Optional in tp.flags) && c.opts.strict_null_checks {
+			tp_t, _ = ct.make_union2(&c.store, tp_t, ct.TYPE_UNDEFINED)
+		}
+		if !is_type_assignable_to(c, sp_t, tp_t) {
+			return false
+		}
+	}
+	for i in 0 ..< t_idx_count {
+		t_idx := ct.object_index_infos(&c.store, ct.store_object(&c.store, t_u))[i]
+		s_val, has_idx := get_index_value_of_type(c, s_u, t_idx.key_type)
+		if !has_idx || !is_type_assignable_to(c, s_val, t_idx.value_type) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file", require_results)
 _is_non_distributable_container :: proc "contextless" (c: ^Checker, id: ct.Type_Id) -> bool {
 	k := ct.store_kind(&c.store, id)
 	if k == .Object {
@@ -5292,6 +5426,32 @@ _is_non_distributable_container :: proc "contextless" (c: ^Checker, id: ct.Type_
 				if .Variadic in ef {
 					return false
 				}
+			}
+			return true
+		}
+	}
+	if k == .Intersection {
+		if inter := ct.store_intersection(&c.store, id); inter != nil && len(inter.types) > 0 {
+			for m in inter.types {
+				mk := ct.store_kind(&c.store, m)
+				if mk == .Object {
+					continue
+				}
+				if mk == .Tuple {
+					if tup := ct.store_tuple(&c.store, m); tup != nil {
+						has_var := false
+						for ef in tup.elem_flags {
+							if .Variadic in ef {
+								has_var = true
+								break
+							}
+						}
+						if !has_var {
+							continue
+						}
+					}
+				}
+				return false
 			}
 			return true
 		}
@@ -6803,9 +6963,81 @@ _get_permissive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -
 	return id
 }
 
-// Restrictive instantiation for deferred conditionals: replaces unconstrained or constrained
-// Type_Parameters with their base constraints (or `unknown` if unconstrained), allowing early
-// detection of definitely-true non-distributive branches (e.g. `[T] extends [unknown]`, `T[] extends readonly unknown[]`).
+@(private = "file", require_results)
+_type_contains_any :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> bool {
+	if depth >= 8 || id == ct.TYPE_NONE {
+		return false
+	}
+	h := ct.store_header(&c.store, id)
+	if h == nil {
+		return false
+	}
+	if .Any in h.flags {
+		return true
+	}
+	#partial switch h.kind {
+	case .Union:
+		if u := ct.store_union(&c.store, id); u != nil {
+			for m in u.types {
+				if _type_contains_any(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, id); inter != nil {
+			for m in inter.types {
+				if _type_contains_any(c, m, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Tuple:
+		if tup := ct.store_tuple(&c.store, id); tup != nil {
+			for el in tup.elem_types {
+				if _type_contains_any(c, el, depth + 1) {
+					return true
+				}
+			}
+		}
+	case .Mapped:
+		if md := ct.store_mapped(&c.store, id); md != nil {
+			if md.resolved_object != ct.TYPE_NONE {
+				return _type_contains_any(c, md.resolved_object, depth + 1)
+			}
+			if _type_contains_any(c, md.template_type, depth + 1) {
+				return true
+			}
+		}
+	case .Object:
+		if obj := ct.store_object(&c.store, id); obj != nil {
+			for a in ct.object_type_args(&c.store, obj) {
+				if _type_contains_any(c, a, depth + 1) {
+					return true
+				}
+			}
+			if .Members_Resolved in h.object_flags {
+				for ii in ct.object_index_infos(&c.store, obj) {
+					if _type_contains_any(c, ii.value_type, depth + 1) {
+						return true
+					}
+				}
+				for p in ct.object_props(&c.store, obj) {
+					if _type_contains_any(c, p.type_id, depth + 1) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Restrictive instantiation for deferred conditionals: replaces unconstrained or any-constrained
+// Type_Parameters (and instantiable algebra nodes like `T[k]`) with `unknown`, while substituting
+// concrete non-`any` constraints, allowing sound early detection of definitely-true non-distributive
+// branches (e.g. `[T] extends [unknown]`, `T[] extends readonly unknown[]`) without prematurely
+// folding `T[k] extends X` when `T extends Record<string, any>`!
 @(private = "file", require_results)
 _get_restrictive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) -> ct.Type_Id {
 	if depth >= 16 || id == ct.TYPE_NONE {
@@ -6824,11 +7056,18 @@ _get_restrictive_instantiation :: proc(c: ^Checker, id: ct.Type_Id, depth: int) 
 	case .Type_Parameter:
 		con := get_type_param_constraint(c, id)
 		if con != ct.TYPE_NONE && con != id {
-			// Avoid collapsing `T extends { x: any }` prematurely: if constraint contains `any`, keep `id`!
-			if (ct.store_flags(&c.store, con) & ct.Type_Flags{.Any}) != {} {
-				return id
+			// Avoid collapsing `T extends { x: any }` / `T extends Record<string, any>` prematurely:
+			// if constraint contains `any`, substitute `unknown` so assignability never sees `any`!
+			if _type_contains_any(c, con, 0) {
+				return ct.TYPE_UNKNOWN
 			}
 			return con
+		}
+		return id
+	case .Indexed_Access:
+		if base_con := get_base_constraint_type(c, id); base_con != ct.TYPE_NONE &&
+			(base_con == ct.TYPE_ANY || _type_contains_any(c, base_con, 0)) {
+			return ct.TYPE_UNKNOWN
 		}
 		return id
 	case .Tuple:
@@ -8058,11 +8297,25 @@ _match_infer_object :: proc(
 		if len(s_sigs) == 0 {
 			return false
 		}
-		// Per TS spec, conditional signature inference uses the LAST overload signature of source!
-		s_sig_id := s_sigs[len(s_sigs) - 1]
-		t_sig_id := ct.object_call_sigs(&c.store, ct.store_object(&c.store, target))[0]
-		if !_match_infer_signature(c, s_sig_id, t_sig_id, infer_params, slots, depth + 1, contravariant, hit_instantiable) {
+		// Match target call signatures against source's trailing overload signatures pairwise
+		// (matching TS `inferFromSignatures`: 1 target sig matches the LAST source overload;
+		// N target sigs match the last N source overloads in order, e.g. Zustand `StoreDevtools`).
+		t_sigs_raw := ct.object_call_sigs(&c.store, ct.store_object(&c.store, target))
+		t_sigs_stack: [8]ct.Sig_Id = ---
+		t_sigs, t_sigs_heap := _stack_or_heap_copy(t_sigs_raw, t_sigs_stack[:], c.heap_alloc)
+		defer if t_sigs_heap {
+			delete(t_sigs, c.heap_alloc)
+		}
+		if len(t_sigs) != len(t_sigs_raw) {
 			return false
+		}
+		s_count := len(s_sigs)
+		t_count := len(t_sigs)
+		for ti in 0 ..< t_count {
+			si := (s_count - t_count + ti) if s_count >= t_count else (0 if ti < t_count - s_count else ti - (t_count - s_count))
+			if !_match_infer_signature(c, s_sigs[si], t_sigs[ti], infer_params, slots, depth + 1, contravariant, hit_instantiable) {
+				return false
+			}
 		}
 	}
 
@@ -8087,10 +8340,22 @@ _match_infer_object :: proc(
 		if len(s_sigs) == 0 {
 			return false
 		}
-		s_sig_id := s_sigs[len(s_sigs) - 1]
-		t_sig_id := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target))[0]
-		if !_match_infer_signature(c, s_sig_id, t_sig_id, infer_params, slots, depth + 1, contravariant, hit_instantiable) {
+		t_sigs_raw := ct.object_construct_sigs(&c.store, ct.store_object(&c.store, target))
+		t_sigs_stack: [8]ct.Sig_Id = ---
+		t_sigs, t_sigs_heap := _stack_or_heap_copy(t_sigs_raw, t_sigs_stack[:], c.heap_alloc)
+		defer if t_sigs_heap {
+			delete(t_sigs, c.heap_alloc)
+		}
+		if len(t_sigs) != len(t_sigs_raw) {
 			return false
+		}
+		s_count := len(s_sigs)
+		t_count := len(t_sigs)
+		for ti in 0 ..< t_count {
+			si := (s_count - t_count + ti) if s_count >= t_count else (0 if ti < t_count - s_count else ti - (t_count - s_count))
+			if !_match_infer_signature(c, s_sigs[si], t_sigs[ti], infer_params, slots, depth + 1, contravariant, hit_instantiable) {
+				return false
+			}
 		}
 	}
 
@@ -8251,6 +8516,21 @@ _match_infer_signature :: proc(
 		}
 	}
 
+	// Match type predicate (`(arg: any) => arg is infer R` / `asserts arg is infer R`).
+	if t.predicate.kind != .None {
+		if s.predicate.kind != t.predicate.kind {
+			return false
+		}
+		if t.predicate.type_id != ct.TYPE_NONE {
+			if s.predicate.type_id == ct.TYPE_NONE {
+				return false
+			}
+			if !_match_infer_pattern(c, s.predicate.type_id, t.predicate.type_id, infer_params, slots, depth + 1, contravariant, hit_instantiable) {
+				return false
+			}
+		}
+	}
+
 	// Match return type (`infer R`, covariant position).
 	if !_match_infer_pattern(c, s.return_type, t.return_type, infer_params, slots, depth + 1, contravariant, hit_instantiable) {
 		return false
@@ -8259,20 +8539,78 @@ _match_infer_signature :: proc(
 	return true
 }
 
-// Convert signature parameters starting at `start_idx` into a Tuple type (for `Parameters<F>` / `ConstructorParameters<C>`).
+// Convert signature parameters starting at `start_idx` into a Tuple type (for `Parameters<F>` / `ConstructorParameters<C>`
+// and partial prefix matching like `T extends (c: HTMLElement, ...args: infer P) => infer R`).
 @(private = "file", require_results)
 _build_params_tuple :: proc(c: ^Checker, sig: ^ct.Signature, start_idx: int) -> ct.Type_Id {
-	if start_idx >= len(sig.params) {
+	// If `start_idx` falls at or inside a trailing rest parameter (e.g. `(...args: [HTMLElement, Matcher, Opts?]) => T`
+	// with `start_idx == 1`, or `(...args: string[]) => void` with `start_idx == 1`), slice into that rest parameter!
+	if sig.has_rest && len(sig.params) > 0 && start_idx >= len(sig.params) - 1 {
+		rest_offset := start_idx - (len(sig.params) - 1)
+		rest_t := sig.params[len(sig.params) - 1].type_id
+		rest_u := _unwrap_algebra_wrapper(c, rest_t)
+		if rest_u == ct.TYPE_ANY {
+			return make_array_type(c, ct.TYPE_ANY, false)
+		}
+		if rest_offset == 0 {
+			return rest_t
+		}
+		if ct.store_kind(&c.store, rest_u) == .Tuple {
+			if tup := ct.store_tuple(&c.store, rest_u); tup != nil {
+				n := len(tup.elem_types)
+				slice_start := n
+				for i in 0 ..< n {
+					ef := tup.elem_flags[i] if i < len(tup.elem_flags) else ct.Tuple_Elem_Flags{.Required}
+					if (.Rest in ef) || (.Variadic in ef) {
+						slice_start = i
+						break
+					}
+					if i == rest_offset {
+						slice_start = i
+						break
+					}
+				}
+				if slice_start >= n {
+					empty, _ := ct.make_tuple_type(&c.store, nil, nil, nil, tup.is_readonly)
+					return empty
+				}
+				rem_n := n - slice_start
+				e_stack: [8]ct.Type_Id = ---
+				f_stack: [8]ct.Tuple_Elem_Flags = ---
+				n_stack: [8]str.Atom = ---
+				re, re_heap := _stack_or_heap_copy(tup.elem_types[slice_start:], e_stack[:], c.heap_alloc)
+				rf, rf_heap := _stack_or_heap_copy(tup.elem_flags[slice_start:], f_stack[:], c.heap_alloc)
+				rn: []str.Atom
+				rn_heap := false
+				if len(tup.elem_names) >= n {
+					rn, rn_heap = _stack_or_heap_copy(tup.elem_names[slice_start:n], n_stack[:], c.heap_alloc)
+				}
+				is_ro := tup.is_readonly
+				defer {
+					if re_heap {
+						delete(re, c.heap_alloc)
+					}
+					if rf_heap {
+						delete(rf, c.heap_alloc)
+					}
+					if rn_heap {
+						delete(rn, c.heap_alloc)
+					}
+				}
+				if len(re) == rem_n && len(rf) == rem_n {
+					return eval_tuple_type(c, re, rf, rn, is_ro)
+				}
+			}
+		}
+		if _, _, is_arr := get_array_element_type(c, rest_u); is_arr {
+			return rest_u
+		}
 		empty, _ := ct.make_tuple_type(&c.store, nil, nil, nil, false)
 		return empty
 	}
-	// If remaining is a single rest parameter, preserve its exact array/tuple type directly
-	// (normalizing bare `...args: any` to `any[]` so `Parameters<(...args: any) => any>` is `any[]`).
-	if start_idx == len(sig.params) - 1 && sig.params[start_idx].is_rest {
-		if sig.params[start_idx].type_id == ct.TYPE_ANY {
-			return make_array_type(c, ct.TYPE_ANY, false)
-		}
-		return sig.params[start_idx].type_id
+	if start_idx >= len(sig.params) {
+		empty, _ := ct.make_tuple_type(&c.store, nil, nil, nil, false)
+		return empty
 	}
 
 	rem := sig.params[start_idx:]
