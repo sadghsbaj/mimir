@@ -109,6 +109,8 @@ File_Binder :: struct {
 	// Active scope & container state.
 	var_container:      syntax.Node_Id,
 	block_container:    syntax.Node_Id,
+	fn_param_container: syntax.Node_Id,
+	fn_body_container:  syntax.Node_Id,
 	container_sym:      Symbol_Id,
 	class_sym:          Symbol_Id,
 	cur_class_body_id:  syntax.Node_Id,
@@ -234,6 +236,8 @@ bind_file :: proc(
 		scopes              = pb.scratch_scopes,
 		var_container       = program.id,
 		block_container     = program.id,
+		fn_param_container  = syntax.NODE_ID_NONE,
+		fn_body_container   = syntax.NODE_ID_NONE,
 		cur_class_body_id   = syntax.NODE_ID_NONE,
 		in_ambient          = is_dts,
 		conditional_node    = syntax.NODE_ID_NONE,
@@ -290,7 +294,7 @@ bind_file :: proc(
 
 	_bind_stmt_list(&b, program.body, program.id)
 	if is_ext && b.module_symbol != SYMBOL_ID_NONE {
-		_check_merged_export_declaration_spaces(&b)
+		_check_container_merged_export_spaces(&b, program.id, b.module_symbol)
 	}
 
 	flow_nodes: []Flow_Node
@@ -676,7 +680,36 @@ _declare_in_scope :: proc(
 ) -> Symbol_Id {
 	if is_exported && b.container_sym != SYMBOL_ID_NONE {
 		// Check for conflict with non-exported local of same name in same container.
-		local_tbl := _ensure_locals(b, container_node_id)
+		// Check for collision/merge with enclosing function parameter scope when binding inside a Function_Body.
+	if b.fn_param_container != syntax.NODE_ID_NONE && container_node_id == b.fn_body_container {
+		if int(b.fn_param_container) < len(b.node_locals) {
+			if param_tbl := b.node_locals[b.fn_param_container]; param_tbl != SYMBOL_TABLE_ID_NONE {
+				if param_id, has_param := symbol_table_pool_get(&b.pb.tables, param_tbl, name); has_param {
+					if param_sym := get_symbol(b.pb, param_id); param_sym != nil {
+						param_excludes := check_symbol_flags_excludes(param_sym.flags)
+						if (param_sym.flags & excludes) != {} || (flags & param_excludes) != {} {
+							_emit_duplicate_ident(b, name, decl_node_id, param_sym)
+							return param_id
+						}
+						if .Function_Scoped_Variable in flags && .Function_Scoped_Variable in param_sym.flags {
+							if decl_node_id != syntax.NODE_ID_NONE {
+								decl_ref := Node_Ref{file = b.file_id, node = decl_node_id}
+								if app_err := _pb_symbol_add_decl(b.pb, param_id, decl_ref); app_err != nil {
+									b.oom = true
+								}
+								if is_value_decl && (param_sym.value_declaration == NODE_REF_NONE || prefer_overwrite_value_decl) {
+									param_sym.value_declaration = decl_ref
+								}
+							}
+							return param_id
+						}
+					}
+				}
+			}
+		}
+	}
+
+	local_tbl := _ensure_locals(b, container_node_id)
 		if local_id, has_local := symbol_table_pool_get(&b.pb.tables, local_tbl, name); has_local {
 			if local_sym := get_symbol(b.pb, local_id); local_sym != nil {
 				if (local_sym.flags & excludes) != {} || (flags & check_symbol_flags_excludes(local_sym.flags)) != {} {
@@ -706,6 +739,35 @@ _declare_in_scope :: proc(
 					if ((exp_sym.flags & excludes) != {} || (flags & check_symbol_flags_excludes(exp_sym.flags)) != {}) &&
 						_symbol_has_decl_in_container(b, exp_sym, container_node_id) {
 						_emit_duplicate_ident(b, name, decl_node_id, exp_sym)
+					}
+				}
+			}
+		}
+	}
+
+	// Check for collision/merge with enclosing function parameter scope when binding inside a Function_Body.
+	if b.fn_param_container != syntax.NODE_ID_NONE && container_node_id == b.fn_body_container {
+		if int(b.fn_param_container) < len(b.node_locals) {
+			if param_tbl := b.node_locals[b.fn_param_container]; param_tbl != SYMBOL_TABLE_ID_NONE {
+				if param_id, has_param := symbol_table_pool_get(&b.pb.tables, param_tbl, name); has_param {
+					if param_sym := get_symbol(b.pb, param_id); param_sym != nil {
+						param_excludes := check_symbol_flags_excludes(param_sym.flags)
+						if (param_sym.flags & excludes) != {} || (flags & param_excludes) != {} {
+							_emit_duplicate_ident(b, name, decl_node_id, param_sym)
+							return param_id
+						}
+						if .Function_Scoped_Variable in flags && .Function_Scoped_Variable in param_sym.flags {
+							if decl_node_id != syntax.NODE_ID_NONE {
+								decl_ref := Node_Ref{file = b.file_id, node = decl_node_id}
+								if app_err := _pb_symbol_add_decl(b.pb, param_id, decl_ref); app_err != nil {
+									b.oom = true
+								}
+								if is_value_decl && (param_sym.value_declaration == NODE_REF_NONE || prefer_overwrite_value_decl) {
+									param_sym.value_declaration = decl_ref
+								}
+							}
+							return param_id
+						}
 					}
 				}
 			}
@@ -838,7 +900,7 @@ _detect_external_module :: proc "contextless" (prog: ^ast.Program, desc: source.
 	if desc.module_kind == .Script {
 		return false
 	}
-	if .Has_Top_Level_Await in prog.flags {
+	if .Has_Top_Level_Await in prog.flags || .Import_Meta in prog.present_kinds {
 		return true
 	}
 	for stmt in prog.body {
@@ -928,6 +990,34 @@ _is_ts_module_block_node :: proc "contextless" (node: ast.Ast_Node) -> bool {
 	return ok
 }
 
+// Return true iff `node_id` in `b.file_id` has `container_node_id` as its direct enclosing
+// `Program` / `Ts_Module_Declaration` container.
+@(private = "file", require_results)
+_decl_in_container_node :: proc "contextless" (
+	b: ^File_Binder,
+	node_id: syntax.Node_Id,
+	container_node_id: syntax.Node_Id,
+) -> bool {
+	if node_id == syntax.NODE_ID_NONE || container_node_id == syntax.NODE_ID_NONE || int(node_id) >= len(b.parents) {
+		return false
+	}
+	cur := b.parents[node_id]
+	walk: for steps := 0; steps < 64 && cur != syntax.NODE_ID_NONE && int(cur) < len(b.nodes); steps += 1 {
+		if cur == container_node_id {
+			return true
+		}
+		#partial switch _ in b.nodes[cur] {
+		case ^ast.Ts_Module_Declaration, ^ast.Program, ^ast.Class_Node, ^ast.Function_Node, ^ast.Arrow_Function_Expr:
+			break walk
+		}
+		if int(cur) >= len(b.parents) {
+			break
+		}
+		cur = b.parents[cur]
+	}
+	return false
+}
+
 // Return true iff `sym` has at least one declaration in `b.file_id` whose enclosing
 // `Program` / `Ts_Module_Declaration` container equals `container_node_id`.
 @(private = "file", require_results)
@@ -941,22 +1031,8 @@ _symbol_has_decl_in_container :: proc "contextless" (
 	}
 	it := symbol_decl_iter(b.pb, sym)
 	for ref in symbol_decl_next(&it) {
-		if ref.file != b.file_id || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(b.parents) {
-			continue
-		}
-		cur := b.parents[ref.node]
-		for steps := 0; steps < 64 && cur != syntax.NODE_ID_NONE && int(cur) < len(b.nodes); steps += 1 {
-			if cur == container_node_id {
-				return true
-			}
-			#partial switch _ in b.nodes[cur] {
-			case ^ast.Ts_Module_Declaration, ^ast.Program, ^ast.Class_Node, ^ast.Function_Node, ^ast.Arrow_Function_Expr:
-				break
-			}
-			if int(cur) >= len(b.parents) {
-				break
-			}
-			cur = b.parents[cur]
+		if ref.file == b.file_id && _decl_in_container_node(b, ref.node, container_node_id) {
+			return true
 		}
 	}
 	return false
@@ -1906,18 +1982,18 @@ _decl_node_spaces :: proc "contextless" (node: ast.Ast_Node, nodes: []ast.Ast_No
 
 // Check TS2652 (merged declaration cannot include `export default`) and TS2395
 // (individual declarations in a merged declaration must be all exported or all local)
-// for top-level symbols in an external module.
-@(private = "file")
-_check_merged_export_declaration_spaces :: proc(b: ^File_Binder) {
-	if b.program == nil || int(b.program.id) >= len(b.node_locals) {
+// for a module or namespace container.
+@(private = "package")
+_check_container_merged_export_spaces :: proc(b: ^File_Binder, container_node_id: syntax.Node_Id, container_sym_id: Symbol_Id) {
+	if container_node_id == syntax.NODE_ID_NONE || int(container_node_id) >= len(b.node_locals) {
 		return
 	}
-	locals_tbl := b.node_locals[b.program.id]
+	locals_tbl := b.node_locals[container_node_id]
 	if locals_tbl == SYMBOL_TABLE_ID_NONE {
 		return
 	}
-	mod_sym := get_symbol(b.pb, b.module_symbol)
-	exp_tbl := mod_sym.exports if mod_sym != nil else SYMBOL_TABLE_ID_NONE
+	cont_sym := get_symbol(b.pb, container_sym_id)
+	exp_tbl := cont_sym.exports if cont_sym != nil else SYMBOL_TABLE_ID_NONE
 
 	entries := symbol_table_pool_entries(&b.pb.tables, locals_tbl)
 	for entry in entries {
@@ -1973,9 +2049,16 @@ _check_merged_export_declaration_spaces :: proc(b: ^File_Binder) {
 		}
 
 		if exp_sym != nil {
+			is_ns_container := b.program != nil && container_node_id != b.program.id
 			it_exp := symbol_decl_iter(b.pb, exp_sym)
 			for ref in symbol_decl_next(&it_exp) {
 				if ref.file != b.file_id || int(ref.node) >= len(b.nodes) {
+					continue
+				}
+				// In TypeScript, a local declaration in a second `namespace M` block may shadow
+				// an exported declaration from an earlier `namespace M` block (`moduleVariables.ts`);
+				// TS2395 only applies to declarations within the same namespace block.
+				if is_ns_container && !_decl_in_container_node(b, ref.node, container_node_id) {
 					continue
 				}
 				spaces := _decl_node_spaces(b.nodes[ref.node], b.nodes[:], b.parents[:])

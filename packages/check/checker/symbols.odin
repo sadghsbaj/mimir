@@ -17,25 +17,47 @@ import ct "mimir_check:types"
 // =============================================================================
 
 // Compute (and cache) the value-side type of `sym_id` (variables, functions,
-// Resolve an alias symbol respecting `esModuleInterop` / `allowSyntheticDefaultImports`.
+// Resolve an alias symbol respecting `esModuleInterop` / `allowSyntheticDefaultImports`
+// and Node16/NodeNext ESM->CJS default import semantics.
 @(private = "package", require_results)
 _resolve_alias :: proc(c: ^Checker, sym_id: binder.Symbol_Id) -> (binder.Symbol_Id, bool) {
 	allow_synth := c.opts.es_module_interop || c.opts.allow_synthetic_default_imports
+	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id))
+	ainfo := binder.symbol_alias_info(c.pb, sym) if (sym != nil && .Alias in sym.flags) else nil
+
+	// Under Node16/NodeNext, an ESM file default-importing a CJS file (`import d from './a.cjs'`)
+	// ALWAYS receives the CJS `module.exports` object (i.e. `export =` if present, else the whole
+	// CJS module namespace object — even if the CJS file also has `export default ...`).
+	if ainfo != nil && ainfo.kind == .Default_Import && len(ainfo.specifier) > 0 &&
+		(c.opts.module == .Node16 || c.opts.module == .NodeNext) && !_is_cjs_module_file(c, ainfo.file) {
+		if target_file, has_edge := binder.program_binder_get_module_edge(c.pb, ainfo.file, ainfo.specifier); has_edge {
+			if tf := binder.get_file(c.pb, target_file); tf != nil && tf.module_symbol != binder.SYMBOL_ID_NONE && _is_cjs_module_file(c, target_file) {
+				if tf.export_assignment != binder.SYMBOL_ID_NONE {
+					if eq_res, eq_ok := binder.resolve_alias(c.pb, tf.export_assignment, allow_synth); eq_ok {
+						return eq_res, true
+					}
+					return binder.get_canonical_symbol(c.pb, tf.export_assignment), true
+				}
+				return binder.get_canonical_symbol(c.pb, tf.module_symbol), true
+			}
+		}
+	}
+
 	if resolved, ok := binder.resolve_alias(c.pb, sym_id, allow_synth); ok {
 		return resolved, true
 	}
 	if !allow_synth {
 		return binder.SYMBOL_ID_NONE, false
 	}
-	// Under `allowSyntheticDefaultImports` / `esModuleInterop`, a default import targeting
-	// a named-only ambient module (e.g. `declare module "node:assert/strict"`) or a `.d.ts`/CJS
-	// module synthesizes the module namespace symbol as its default export (matching `tsgo`).
-	sym := binder.get_symbol(c.pb, binder.get_canonical_symbol(c.pb, sym_id))
-	if sym == nil || .Alias not_in sym.flags {
+	// Under `allowSyntheticDefaultImports` / `esModuleInterop`, a default import (including
+	// `import { default as Foo }` and `export { default } from "..."`) targeting a named-only
+	// ambient module or a `.d.ts`/CJS module synthesizes the module namespace symbol as its default export.
+	if ainfo == nil || len(ainfo.specifier) == 0 {
 		return binder.SYMBOL_ID_NONE, false
 	}
-	ainfo := binder.symbol_alias_info(c.pb, sym)
-	if ainfo == nil || ainfo.kind != .Default_Import || len(ainfo.specifier) == 0 {
+	is_default_lookup := ainfo.kind == .Default_Import ||
+		((ainfo.kind == .Named_Import || ainfo.kind == .Re_Export) && ainfo.export_name == str.ATOM_DEFAULT)
+	if !is_default_lookup {
 		return binder.SYMBOL_ID_NONE, false
 	}
 	if target_file, has_edge := binder.program_binder_get_module_edge(c.pb, ainfo.file, ainfo.specifier); has_edge {
@@ -115,6 +137,15 @@ get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_
 		if _alias_targets_shorthand_ambient_module(c, sym) {
 			c.symbol_types[sym_id] = ct.TYPE_ANY
 			return ct.TYPE_ANY
+		}
+		// Fallback for qualified entity-name `export default obj.prop` / `export = obj.prop`
+		// where `obj` is a runtime variable rather than a namespace/class/enum symbol.
+		if ak := binder.symbol_alias_kind(c.pb, sym); ak == .Default_Export_Ident || ak == .Export_Assignment {
+			t := _resolve_export_value_symbol_type(c, sym)
+			if _can_cache_symbol_result(c, hits_before, t) {
+				c.symbol_types[sym_id] = t
+			}
+			return t
 		}
 		return ct.TYPE_ERROR
 	}
@@ -602,6 +633,9 @@ _resolve_function_init_variable_type :: proc(
 				}
 			}
 		}
+		if sym_ptr := binder.get_symbol(c.pb, sym_id); sym_ptr != nil {
+			_populate_function_expando_props(c, sym_ptr, obj_id)
+		}
 		return obj_id, true
 
 	case ^ast.Function_Node:
@@ -627,6 +661,9 @@ _resolve_function_init_variable_type :: proc(
 		_ = ct.object_freeze_members(&c.store, obj_id, nil, single_sig[:], nil, nil, nil)
 		c.symbol_types[sym_id] = obj_id
 		_finish_function_node_signature_inference(c, file_id, fn, sig_id)
+		if sym_ptr := binder.get_symbol(c.pb, sym_id); sym_ptr != nil {
+			_populate_function_expando_props(c, sym_ptr, obj_id)
+		}
 		return obj_id, true
 	}
 	return ct.TYPE_NONE, false
@@ -638,8 +675,18 @@ _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 	if err != nil {
 		return ct.TYPE_ERROR
 	}
-	mb_mark := member_builder_push(c)
-	defer member_builder_pop(c, mb_mark)
+	// Pre-cache callable shell BEFORE building parameter/return type annotations so
+	// self-referential function signatures (`function f(): typeof f`, `function f(n: typeof f): string`,
+	// `function maker(): typeof maker.Bar`, `function fn() { return fn.n; }`) resolve cleanly
+	// without false `T3157 circular_type`!
+	c.symbol_types[sym.id] = obj_id
+
+	// Pre-populate ONLY class/namespace/enum exports from a merged namespace BEFORE building
+	// signatures (`function maker(): typeof maker.Bar`), deferring variable exports (which may
+	// call `point(0, 0)` as in `mergedDeclarations1.ts`) until call signatures are attached!
+	if sym.exports != binder.SYMBOL_TABLE_ID_NONE {
+		_populate_non_var_namespace_exports(c, obj_id, sym.exports)
+	}
 
 	has_overloads := false
 	ov_it := binder.symbol_decl_iter(c.pb, sym)
@@ -693,6 +740,28 @@ _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 		if has_overloads && fn.body != nil {
 			continue
 		}
+
+		// Attach a placeholder callable signature (with type parameter shells already registered)
+		// onto `obj_id` BEFORE evaluating parameter/return annotations and default initializers so
+		// self-referential generic instantiations (`declare function foo<T>(t: T): typeof foo<T>`)
+		// and mutually recursive default initializers (`function foo(a = bar()) {}`) see `obj_id`
+		// as callable/generic instead of `{}`!
+		shell_tps_stack: [8]ct.Type_Id = ---
+		shell_tps: []ct.Type_Id
+		shell_tps_heap := false
+		if fn.type_parameters != nil {
+			shell_tps, shell_tps_heap = _register_type_param_shells_buf(c, ref.file, fn.type_parameters, shell_tps_stack[:])
+		}
+		shell_sig, _ := ct.store_add_signature(&c.store, ct.Signature{
+			type_params = shell_tps,
+			return_type = ct.TYPE_ANY,
+		})
+		if shell_tps_heap {
+			delete(shell_tps, c.heap_alloc)
+		}
+		_ = ct.object_add_call_sig(&c.store, obj_id, shell_sig)
+		sig_slot := len(ct.object_call_sigs(&c.store, ct.store_object(&c.store, obj_id))) - 1
+
 		sig_id := _build_signature_from_parts(
 			c,
 			ref.file,
@@ -708,7 +777,9 @@ _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 		if c.diags != nil && !_should_suppress_diags_for_file(c, ref.file) && !_is_js_file_id(c, ref.file) {
 			_check_fn_explicit_return_rules(c, ref.file, fn, sig_id)
 		}
-		member_builder_add_call_sig(c, mb_mark, sig_id)
+		if sigs_slice := ct.object_call_sigs(&c.store, ct.store_object(&c.store, obj_id)); sig_slot >= 0 && sig_slot < len(sigs_slice) {
+			sigs_slice[sig_slot] = sig_id
+		}
 		if fn.body != nil && (fn.return_type == nil || _is_js_file_id(c, ref.file)) {
 			if pending_len < len(pending_buf) {
 				pending_buf[pending_len] = _Pending_Fn_Sig{file_id = ref.file, fn = fn, sig_id = sig_id}
@@ -719,25 +790,47 @@ _build_function_symbol_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 		}
 	}
 
-	member_builder_freeze(c, obj_id, mb_mark)
-	// Cache callable shell BEFORE inferring unannotated bodies so direct recursive functions
-	// (`function fact(n: number) { return n <= 1 ? 1 : n * fact(n - 1); }`) never emit T3157!
-	c.symbol_types[sym.id] = obj_id
+	// Now that all call signatures are attached onto `obj_id`, populate full merged namespace
+	// exports (including `export var origin = point(0, 0)`), BEFORE inferring unannotated bodies
+	// (so `function fn() { return fn.n; }` sees `fn.n`).
+	if sym.exports != binder.SYMBOL_TABLE_ID_NONE {
+		_populate_exports_into_object(c, obj_id, sym.exports)
+	}
 
 	for i in 0 ..< pending_len {
 		pb_item := pending_buf[i]
 		_finish_function_node_signature_inference(c, pb_item.file_id, pb_item.fn, pb_item.sig_id)
 	}
 
-	// If function is also merged with a namespace, include its exports as static properties!
-	if sym.exports != binder.SYMBOL_TABLE_ID_NONE {
-		_populate_exports_into_object(c, obj_id, sym.exports)
-	}
-
 	// Scan sibling expando property assignments (`function f() {}; f.marked = true;`) and attach
 	// them onto `obj_id` so `f.marked` and `new.target.marked` resolve cleanly.
 	_populate_function_expando_props(c, sym, obj_id)
 	return obj_id
+}
+
+@(private = "file")
+_populate_non_var_namespace_exports :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: binder.Symbol_Table_Id) {
+	entries := binder.symbol_table_pool_entries(&c.pb.tables, tbl_id)
+	for e in entries {
+		if str.interner_str(&c.pb.interner, e.key) == "export=" {
+			continue
+		}
+		esym_id := binder.get_canonical_symbol(c.pb, e.sym)
+		esym := binder.get_symbol(c.pb, esym_id)
+		if esym == nil || (esym.flags & {.Class, .Value_Module, .Regular_Enum, .Const_Enum}) == {} {
+			continue
+		}
+		if _, exists := ct.object_find_prop(&c.store, ct.store_object(&c.store, obj_id), e.key); exists {
+			continue
+		}
+		et := get_type_of_symbol(c, esym_id)
+		_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
+			name    = e.key,
+			type_id = et,
+			symbol  = esym_id,
+			flags   = {.Readonly},
+		})
+	}
 }
 
 @(private = "file")
@@ -756,11 +849,18 @@ _populate_function_expando_props :: proc(
 		if f == nil || int(ref.node) >= len(f.nodes) || _is_declaration_file(c, ref.file) {
 			continue
 		}
-		fn, ok := f.nodes[ref.node].(^ast.Function_Node)
-		if !ok || fn == nil || fn.body == nil {
-			continue
+		cur_id := syntax.NODE_ID_NONE
+		#partial switch d in f.nodes[ref.node] {
+		case ^ast.Function_Node:
+			if d != nil && d.body != nil {
+				cur_id = d.id
+			}
+		case ^ast.Variable_Declarator:
+			if d != nil && d.init != nil && int(d.id) < len(f.parents) {
+				// Step up from Variable_Declarator -> Variable_Declaration.
+				cur_id = f.parents[d.id]
+			}
 		}
-		cur_id := fn.id
 		if cur_id == syntax.NODE_ID_NONE || int(cur_id) >= len(f.parents) {
 			continue
 		}
@@ -1348,7 +1448,7 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 					member_t = ct.TYPE_NUMBER
 				}
 			} else {
-				if num_v, is_num := _eval_const_enum_num(c, m.initializer, &eval_nums); is_num {
+				if num_v, is_num := _eval_const_enum_num(c, ref.file, sym, m.initializer, &eval_nums); is_num {
 					if is_const_enum && (math.is_nan(num_v) || math.is_inf(num_v, 0)) {
 						emit_diag(c, ref.file, m.span, diag.DIAG_T_INVALID_ENUM, "const_enum_non_finite")
 					}
@@ -1358,7 +1458,7 @@ _populate_enum_members :: proc(c: ^Checker, sym: ^binder.Check_Symbol, obj_id: c
 					next_num = num_v + 1
 					has_next_num = true
 					has_numeric_member = true
-				} else if str_v, is_str := _eval_const_enum_str(c, m.initializer, &eval_strs); is_str {
+				} else if str_v, is_str := _eval_const_enum_str(c, ref.file, sym, m.initializer, &eval_strs); is_str {
 					s_atom := intern_str(c, str_v)
 					base_lit, _ := ct.make_string_literal(&c.store, s_atom, str_v)
 					member_t, _ = ct.make_enum_literal(&c.store, m_sym, base_lit, sym.id)
@@ -1449,7 +1549,106 @@ _enum_member_name_atom :: proc(c: ^Checker, name: ast.Ts_Enum_Member_Name) -> st
 }
 
 @(private = "file", require_results)
-_eval_const_enum_str :: proc(c: ^Checker, expr: ast.Expr, env: ^map[str.Atom]string) -> (string, bool) {
+_resolve_enum_entity_expr :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+) -> binder.Symbol_Id {
+	inner := ast.expr_without_parens(expr)
+	#partial switch e in inner {
+	case ^ast.Ident_Ref:
+		if e == nil {
+			return binder.SYMBOL_ID_NONE
+		}
+		atom, ok := lookup_pb_atom(c, e.name)
+		if !ok {
+			return binder.SYMBOL_ID_NONE
+		}
+		sym_id := binder.resolve_name(c.pb, file_id, e.id, atom, binder.SYMBOL_NAMESPACE_MASK | binder.SYMBOL_VALUE_MASK | {.Alias})
+		if sym_id == binder.SYMBOL_ID_NONE {
+			return binder.SYMBOL_ID_NONE
+		}
+		if res, rok := _resolve_alias(c, sym_id); rok {
+			sym_id = res
+		}
+		return binder.get_canonical_symbol(c.pb, sym_id)
+	case ^ast.Static_Member_Expr:
+		if e == nil || e.optional {
+			return binder.SYMBOL_ID_NONE
+		}
+		left_id := _resolve_enum_entity_expr(c, file_id, e.object)
+		if left_id == binder.SYMBOL_ID_NONE {
+			return binder.SYMBOL_ID_NONE
+		}
+		lsym := binder.get_symbol(c.pb, left_id)
+		if lsym == nil || lsym.exports == binder.SYMBOL_TABLE_ID_NONE {
+			return binder.SYMBOL_ID_NONE
+		}
+		ratom, ok := lookup_pb_atom(c, e.property.name)
+		if !ok {
+			return binder.SYMBOL_ID_NONE
+		}
+		mid, found := binder.symbol_table_pool_get(&c.pb.tables, lsym.exports, ratom)
+		if !found {
+			return binder.SYMBOL_ID_NONE
+		}
+		if res, rok := _resolve_alias(c, mid); rok {
+			mid = res
+		}
+		return binder.get_canonical_symbol(c.pb, mid)
+	}
+	return binder.SYMBOL_ID_NONE
+}
+
+@(private = "file", require_results)
+_extract_const_member_access :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	expr: ast.Expr,
+) -> (target_sym: binder.Symbol_Id, prop_atom: str.Atom, ok: bool) {
+	inner := ast.expr_without_parens(expr)
+	#partial switch e in inner {
+	case ^ast.Static_Member_Expr:
+		if e != nil && !e.optional {
+			if tsym := _resolve_enum_entity_expr(c, file_id, e.object); tsym != binder.SYMBOL_ID_NONE {
+				return tsym, intern_str(c, e.property.name), true
+			}
+		}
+	case ^ast.Computed_Member_Expr:
+		if e != nil && !e.optional {
+			key_str := ""
+			has_key := false
+			key_expr := ast.expr_without_parens(e.expression)
+			#partial switch ke in key_expr {
+			case ^ast.String_Literal:
+				if ke != nil {
+					key_str = string(ke.value)
+					has_key = true
+				}
+			case ^ast.Template_Literal:
+				if ke != nil && len(ke.expressions) == 0 && len(ke.quasis) == 1 {
+					key_str = string(ke.quasis[0].cooked)
+					has_key = true
+				}
+			}
+			if has_key {
+				if tsym := _resolve_enum_entity_expr(c, file_id, e.object); tsym != binder.SYMBOL_ID_NONE {
+					return tsym, intern_str(c, key_str), true
+				}
+			}
+		}
+	}
+	return binder.SYMBOL_ID_NONE, str.ATOM_NONE, false
+}
+
+@(private = "file", require_results)
+_eval_const_enum_str :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	enum_sym: ^binder.Check_Symbol,
+	expr: ast.Expr,
+	env: ^map[str.Atom]string,
+) -> (string, bool) {
 	inner := ast.expr_without_parens(expr)
 	#partial switch e in inner {
 	case ^ast.String_Literal:
@@ -1467,10 +1666,27 @@ _eval_const_enum_str :: proc(c: ^Checker, expr: ast.Expr, env: ^map[str.Atom]str
 				return v, true
 			}
 		}
+	case ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr:
+		if target_sym, prop_atom, ok := _extract_const_member_access(c, file_id, inner); ok {
+			if enum_sym != nil && target_sym == enum_sym.id {
+				if env != nil {
+					if v, found := env^[prop_atom]; found {
+						return v, true
+					}
+				}
+			} else if tsym := binder.get_symbol(c.pb, target_sym); tsym != nil && (tsym.flags & binder.SYMBOL_ENUM_MASK) != {} {
+				val_t := get_type_of_symbol(c, target_sym)
+				if prop, p_ok := get_property_of_type(c, val_t, prop_atom); p_ok {
+					if lit := ct.store_literal(&c.store, prop.type_id); lit != nil && lit.kind == .String {
+						return lit.raw_text, true
+					}
+				}
+			}
+		}
 	case ^ast.Binary_Expr:
 		if e != nil && e.op == .Addition {
-			lv, lok := _eval_const_enum_str(c, e.left, env)
-			rv, rok := _eval_const_enum_str(c, e.right, env)
+			lv, lok := _eval_const_enum_str(c, file_id, enum_sym, e.left, env)
+			rv, rok := _eval_const_enum_str(c, file_id, enum_sym, e.right, env)
 			if lok && rok {
 				joined, jerr := strings.concatenate({lv, rv}, c.heap_alloc)
 				if jerr == nil {
@@ -1516,7 +1732,13 @@ _is_global_symbol :: proc(c: ^Checker, sym_id: binder.Symbol_Id) -> bool {
 }
 
 @(private = "file", require_results)
-_eval_const_enum_num :: proc(c: ^Checker, expr: ast.Expr, env: ^map[str.Atom]f64) -> (f64, bool) {
+_eval_const_enum_num :: proc(
+	c: ^Checker,
+	file_id: binder.File_Id,
+	enum_sym: ^binder.Check_Symbol,
+	expr: ast.Expr,
+	env: ^map[str.Atom]f64,
+) -> (f64, bool) {
 	inner := ast.expr_without_parens(expr)
 	#partial switch e in inner {
 	case ^ast.Numeric_Literal:
@@ -1530,9 +1752,26 @@ _eval_const_enum_num :: proc(c: ^Checker, expr: ast.Expr, env: ^map[str.Atom]f64
 				return v, true
 			}
 		}
+	case ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr:
+		if target_sym, prop_atom, ok := _extract_const_member_access(c, file_id, inner); ok {
+			if enum_sym != nil && target_sym == enum_sym.id {
+				if env != nil {
+					if v, found := env^[prop_atom]; found {
+						return v, true
+					}
+				}
+			} else if tsym := binder.get_symbol(c.pb, target_sym); tsym != nil && (tsym.flags & binder.SYMBOL_ENUM_MASK) != {} {
+				val_t := get_type_of_symbol(c, target_sym)
+				if prop, p_ok := get_property_of_type(c, val_t, prop_atom); p_ok {
+					if lit := ct.store_literal(&c.store, prop.type_id); lit != nil && lit.kind == .Number {
+						return lit.num_val, true
+					}
+				}
+			}
+		}
 	case ^ast.Unary_Expr:
 		if e != nil {
-			v, ok := _eval_const_enum_num(c, e.argument, env)
+			v, ok := _eval_const_enum_num(c, file_id, enum_sym, e.argument, env)
 			if !ok {
 				return 0, false
 			}
@@ -1547,8 +1786,8 @@ _eval_const_enum_num :: proc(c: ^Checker, expr: ast.Expr, env: ^map[str.Atom]f64
 		}
 	case ^ast.Binary_Expr:
 		if e != nil {
-			lv, lok := _eval_const_enum_num(c, e.left, env)
-			rv, rok := _eval_const_enum_num(c, e.right, env)
+			lv, lok := _eval_const_enum_num(c, file_id, enum_sym, e.left, env)
+			rv, rok := _eval_const_enum_num(c, file_id, enum_sym, e.right, env)
 			if !lok || !rok {
 				return 0, false
 			}
@@ -1603,10 +1842,12 @@ _build_namespace_value_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 	c.symbol_types[sym.id] = obj_id
 
 	is_es_module := false
+	mod_file_id := binder.FILE_ID_NONE
 	if binder.symbol_has_decls(sym) {
 		ref := binder.symbol_first_decl(sym)
 		if f := binder.get_file(c.pb, ref.file); f != nil && f.module_symbol == sym.id {
 			is_es_module = true
+			mod_file_id = ref.file
 		}
 	}
 
@@ -1622,15 +1863,108 @@ _build_namespace_value_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 		visited_files: [dynamic; 32]binder.File_Id
 		_populate_star_exports_into_object(c, obj_id, ref.file, &visited_files)
 	}
+
+	// Under Node16/NodeNext, importing a CJS file via `import * as ns from './a.cjs'`
+	// exposes `ns.default` pointing to the CJS module exports object itself (even if the CJS
+	// file also has an `export default` property, `ns.default.a` accesses the CJS exports!).
+	if is_es_module && mod_file_id != binder.FILE_ID_NONE &&
+		(c.opts.module == .Node16 || c.opts.module == .NodeNext) && _is_cjs_module_file(c, mod_file_id) {
+		has_eq := false
+		if f := binder.get_file(c.pb, mod_file_id); f != nil && f.export_assignment != binder.SYMBOL_ID_NONE {
+			has_eq = true
+		}
+		if !has_eq {
+			if existing_def, has_def := ct.object_find_prop(&c.store, ct.store_object(&c.store, obj_id), str.ATOM_DEFAULT); has_def {
+				existing_def.type_id = obj_id
+			} else {
+				_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
+					name    = str.ATOM_DEFAULT,
+					type_id = obj_id,
+					flags   = {.Readonly},
+				})
+			}
+		}
+	}
 	return obj_id
+}
+
+@(private = "file")
+_copy_type_props_onto_namespace :: proc(c: ^Checker, dst_obj: ct.Type_Id, src_t: ct.Type_Id, depth: int = 0) {
+	if src_t == ct.TYPE_NONE || src_t == ct.TYPE_ANY || src_t == ct.TYPE_ERROR || depth >= 4 {
+		return
+	}
+	h := ct.store_header(&c.store, src_t)
+	if h == nil {
+		return
+	}
+	#partial switch h.kind {
+	case .Object:
+		ensure_object_members_resolved(c, src_t)
+		sobj := ct.store_object(&c.store, src_t)
+		if sobj == nil {
+			return
+		}
+		p_stack: [16]ct.Prop_Info = ---
+		props, p_heap := _stack_or_heap_copy(ct.object_props(&c.store, sobj), p_stack[:], c.heap_alloc)
+		defer if p_heap {
+			delete(props, c.heap_alloc)
+		}
+		for p in props {
+			if _, exists := ct.object_find_prop(&c.store, ct.store_object(&c.store, dst_obj), p.name); !exists {
+				np := p
+				np.flags += {.Readonly}
+				_ = ct.object_add_prop(&c.store, dst_obj, np)
+			}
+		}
+	case .Intersection:
+		if inter := ct.store_intersection(&c.store, src_t); inter != nil && len(inter.types) > 0 {
+			m_stack: [8]ct.Type_Id = ---
+			members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+			defer if m_heap {
+				delete(members, c.heap_alloc)
+			}
+			for m in members {
+				_copy_type_props_onto_namespace(c, dst_obj, m, depth + 1)
+			}
+		}
+	}
 }
 
 @(private = "file")
 _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: binder.Symbol_Table_Id, is_es_module: bool = false) {
 	entries := binder.symbol_table_pool_entries(&c.pb.tables, tbl_id)
+	// Pass 1 (internal namespaces): Pre-register nested namespace shells on `obj_id` BEFORE
+	// evaluating sibling/nested initializers so `namespace X.Y.base.Z { export var f = X.Y.base.f; }`
+	// sees `X.Y.base` already attached on `X` (`declarationEmitNameConflicts2.ts`)!
+	if !is_es_module {
+		for e in entries {
+			if str.interner_str(&c.pb.interner, e.key) == "export=" {
+				continue
+			}
+			esym_id := binder.get_canonical_symbol(c.pb, e.sym)
+			esym := binder.get_symbol(c.pb, esym_id)
+			if esym == nil || (.Value_Module not_in esym.flags) || (.Class in esym.flags) || (.Function in esym.flags) || (esym.flags & binder.SYMBOL_ENUM_MASK) != {} {
+				continue
+			}
+			if int(esym_id) < len(c.symbol_types) && c.symbol_types[esym_id] == ct.TYPE_NONE {
+				if sub_obj, s_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved}, esym_id, esym.name); s_err == nil {
+					c.symbol_types[esym_id] = sub_obj
+					_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
+						name    = e.key,
+						type_id = sub_obj,
+						symbol  = esym_id,
+						flags   = {.Readonly},
+					})
+				}
+			}
+		}
+	}
+
+	eq_sym_id := binder.SYMBOL_ID_NONE
 	for e in entries {
-		// Never expose synthetic CJS `"export="` symbol as a namespace property on `import * as X`.
+		// Record CJS `"export="` symbol separately so we never expose literal `"export="` as a property.
 		if str.interner_str(&c.pb.interner, e.key) == "export=" {
+			eq_sym_id = binder.get_canonical_symbol(c.pb, e.sym)
 			continue
 		}
 		esym_id := binder.get_canonical_symbol(c.pb, e.sym)
@@ -1647,6 +1981,16 @@ _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: b
 		if (esym.flags & binder.SYMBOL_VALUE_MASK) == {} {
 			continue
 		}
+		// If Pass 1 pre-registered a nested namespace shell on `obj_id`, populate its exports now.
+		if !is_es_module && (.Value_Module in esym.flags) && (.Class not_in esym.flags) && (.Function not_in esym.flags) && (esym.flags & binder.SYMBOL_ENUM_MASK) == {} {
+			if existing, has_ex := ct.object_find_prop(&c.store, ct.store_object(&c.store, obj_id), e.key); has_ex && existing.symbol == esym_id && esym.exports != binder.SYMBOL_TABLE_ID_NONE {
+				sub_id := existing.type_id
+				if sub_obj := ct.store_object(&c.store, sub_id); sub_obj != nil && len(ct.object_props(&c.store, sub_obj)) == 0 {
+					_populate_exports_into_object(c, sub_id, esym.exports, false)
+				}
+				continue
+			}
+		}
 		et := get_type_of_symbol(c, esym_id)
 		// ES module namespace objects are always readonly; inside TS `namespace` declarations,
 		// `export var` / `export let` members are writable while `export const` / `readonly` stay readonly.
@@ -1658,6 +2002,25 @@ _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: b
 			symbol  = esym_id,
 			flags   = pflags,
 		})
+	}
+
+	// For modules using `export = X` (both physical files and ambient modules):
+	// 1. Expose properties of `X`'s type onto the module namespace object (`esModuleIntersectionCrash.ts`).
+	// 2. Under `esModuleInterop` / `allowSyntheticDefaultImports`, synthesize a `default` property
+	//    holding `X`'s type (`esModuleInteropImportNamespace.ts`, `esModuleInteropImportCall.ts`).
+	if eq_sym_id != binder.SYMBOL_ID_NONE {
+		eq_t := get_type_of_symbol(c, eq_sym_id)
+		_copy_type_props_onto_namespace(c, obj_id, eq_t)
+		if c.opts.es_module_interop || c.opts.allow_synthetic_default_imports {
+			if _, has_def := ct.object_find_prop(&c.store, ct.store_object(&c.store, obj_id), str.ATOM_DEFAULT); !has_def {
+				_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
+					name    = str.ATOM_DEFAULT,
+					type_id = eq_t,
+					symbol  = eq_sym_id,
+					flags   = {.Readonly},
+				})
+			}
+		}
 	}
 }
 
@@ -1973,15 +2336,21 @@ _check_enum_member_init_expr :: proc(
 		if prev, found := member_builder_find_prop(c, mb_mark, m_atom); found {
 			return prev.type_id
 		}
-		// 2. Check forward/merged member in `enum_sym.exports`.
+		// 2. Check forward/merged member in `enum_sym.exports` (only actual Enum_Members, NOT merged namespace exports!).
 		if enum_sym != nil && enum_sym.exports != binder.SYMBOL_TABLE_ID_NONE {
 			if pb_atom, ok := lookup_pb_atom(c, e.name); ok {
 				if ms, found := binder.symbol_table_pool_get(&c.pb.tables, enum_sym.exports, pb_atom); found {
 					canon := binder.get_canonical_symbol(c.pb, ms)
-					if int(canon) < len(c.symbol_types) && c.symbol_types[canon] != ct.TYPE_NONE {
-						return c.symbol_types[canon]
+					if m_sym := binder.get_symbol(c.pb, canon); m_sym != nil && (.Enum_Member in m_sym.flags) {
+						if int(canon) < len(c.symbol_types) && c.symbol_types[canon] != ct.TYPE_NONE {
+							return c.symbol_types[canon]
+						}
+						// TS2565 / TS2651: self-reference or forward reference to an uninitialized enum member.
+						if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
+							emit_diag(c, file_id, e.span, diag.DIAG_T_DEFINITE_ASSIGNMENT, "enum_member_used_before_init", "initialized enum member", e.name)
+						}
+						return ct.TYPE_NUMBER
 					}
-					return ct.TYPE_NUMBER
 				}
 			}
 		}
@@ -1993,6 +2362,31 @@ _check_enum_member_init_expr :: proc(
 				}
 			}
 			return ct.TYPE_NUMBER
+		}
+		return check_expr(c, file_id, expr)
+
+	case ^ast.Static_Member_Expr, ^ast.Computed_Member_Expr:
+		if target_sym, prop_atom, ok := _extract_const_member_access(c, file_id, inner); ok && enum_sym != nil && target_sym == enum_sym.id {
+			if prev, found := member_builder_find_prop(c, mb_mark, prop_atom); found {
+				return prev.type_id
+			}
+			if enum_sym.exports != binder.SYMBOL_TABLE_ID_NONE {
+				if pb_atom, p_ok := lookup_pb_atom(c, atom_str(c, prop_atom)); p_ok {
+					if ms, found := binder.symbol_table_pool_get(&c.pb.tables, enum_sym.exports, pb_atom); found {
+						canon := binder.get_canonical_symbol(c.pb, ms)
+						if m_sym := binder.get_symbol(c.pb, canon); m_sym != nil && (.Enum_Member in m_sym.flags) {
+							if int(canon) < len(c.symbol_types) && c.symbol_types[canon] != ct.TYPE_NONE {
+								return c.symbol_types[canon]
+							}
+							// TS2565 / TS2651: self-reference or forward reference to an uninitialized enum member.
+							if c.diags != nil && !_should_suppress_diags_for_file(c, file_id) {
+								emit_diag(c, file_id, ast.expr_span(expr), diag.DIAG_T_DEFINITE_ASSIGNMENT, "enum_member_used_before_init", "initialized enum member", atom_str(c, prop_atom))
+							}
+							return ct.TYPE_NUMBER
+						}
+					}
+				}
+			}
 		}
 		return check_expr(c, file_id, expr)
 

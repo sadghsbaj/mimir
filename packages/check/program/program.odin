@@ -1406,7 +1406,8 @@ _load_files_internal :: proc(
 	}
 
 	binder_opts := binder.Program_Binder_Options{
-		always_strict = p.options.always_strict,
+		always_strict           = p.options.always_strict,
+		allow_synthetic_default = p.options.es_module_interop || p.options.allow_synthetic_default_imports,
 	}
 	if use_huge_pages {
 		binder_opts.reserve_size = 32 * mem.Megabyte
@@ -1942,7 +1943,42 @@ _load_files_internal :: proc(
 					continue
 				}
 				path_spec := dir.value
-				if !resolver.is_relative_specifier(path_spec) {
+				// Normalize Windows backslashes (`/// <reference path="C:\a\b\c.ts" />`).
+				if strings.contains_rune(path_spec, '\\') {
+					norm_spec, _ := strings.replace_all(path_spec, "\\", "/", arena.allocator(&p.arena))
+					if len(norm_spec) > 0 {
+						path_spec = norm_spec
+					}
+				}
+				is_abs_or_win_drive := len(path_spec) > 0 && path_spec[0] == '/' ||
+					(len(path_spec) >= 3 && ((path_spec[0] >= 'A' && path_spec[0] <= 'Z') || (path_spec[0] >= 'a' && path_spec[0] <= 'z')) && path_spec[1] == ':' && path_spec[2] == '/')
+				// Handle Windows drive-prefixed paths hosted under a POSIX base_dir (e.g. `<base_dir>/C:/a/b/c.ts`).
+				resolved_direct := ""
+				if is_abs_or_win_drive {
+					cand := _norm_owned(&p.arena, path_spec)
+					if _, exists := user_path_to_idx[cand]; exists || (resolve_fs.file_exists != nil && resolve_fs.file_exists(resolve_fs.user_data, cand)) {
+						resolved_direct = cand
+					} else if len(base_dir) > 0 && path_spec[0] != '/' {
+						if joined, j_err := arena.alloc_concat(&p.arena, base_dir, "/", path_spec); j_err == nil {
+							jc := _norm_owned(&p.arena, joined)
+							if _, j_exists := user_path_to_idx[jc]; j_exists || (resolve_fs.file_exists != nil && resolve_fs.file_exists(resolve_fs.user_data, jc)) {
+								resolved_direct = jc
+							}
+						}
+					}
+				}
+				if len(resolved_direct) > 0 {
+					_, _ = _enqueue_user_file(
+						&pending_files,
+						&user_path_to_idx,
+						resolved_direct,
+						.Imported,
+						_is_in_node_modules(resolved_direct),
+						allocator,
+					)
+					continue
+				}
+				if !is_abs_or_win_drive && !resolver.is_relative_specifier(path_spec) {
 					prefixed, p_cat_err := arena.alloc_concat(&p.arena, "./", path_spec)
 					if p_cat_err == nil {
 						path_spec = prefixed
@@ -2000,18 +2036,36 @@ _load_files_internal :: proc(
 			mr := &pending_files[idx].module_record
 
 			for ie in mr.ts_import_equals {
-				if ie.is_external_module && len(ie.module_request) > 0 {
+				if ie.is_external_module {
 					ik := resolver.Import_Kind.Type_Import if ie.is_type else .CJS_Require
-					_, _ = append(&file_reqs, _File_Mod_Req{
-						specifier   = string(ie.module_request),
-						span        = ie.module_request_span,
-						import_kind = ik,
-					})
+					if len(ie.module_request) == 0 {
+						_, _ = append(&pending_files[idx].unresolved, _Pending_Unresolved{
+							specifier = "",
+							span      = ie.module_request_span,
+							source_id = sid,
+							kind      = ik,
+						})
+					} else {
+						_, _ = append(&file_reqs, _File_Mod_Req{
+							specifier   = string(ie.module_request),
+							span        = ie.module_request_span,
+							import_kind = ik,
+						})
+					}
 				}
 			}
 
 			for spec, list in mr.requested_modules {
 				if len(spec) == 0 {
+					for req in list {
+						ik := resolver.Import_Kind.Type_Import if req.is_type else .ESM_Import
+						_, _ = append(&pending_files[idx].unresolved, _Pending_Unresolved{
+							specifier = "",
+							span      = req.span,
+							source_id = sid,
+							kind      = ik,
+						})
+					}
 					continue
 				}
 				for req in list {
@@ -2727,20 +2781,19 @@ _post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
 			}
 		}
 
-		// 4. TS2440: Import declaration conflicts with merged local declaration, plus
+		// 4. TS2440: Import declaration conflicts with merged local (or own exported) declaration, plus
 		//    type-only import + local value merge fixup (`typeOnlyMerge1.ts`).
 		if f.is_external_module && int(f.program.id) < len(f.node_locals) {
 			locals_tbl := f.node_locals[f.program.id]
+			mod_canon_id := binder.get_canonical_symbol(pb, f.module_symbol)
+			mod_sym_ptr := binder.get_symbol(pb, mod_canon_id)
+			mod_exp_tbl := mod_sym_ptr.exports if mod_sym_ptr != nil else binder.SYMBOL_TABLE_ID_NONE
 			if locals_tbl != binder.SYMBOL_TABLE_ID_NONE {
 				entries := binder.symbol_table_pool_entries(&pb.tables, locals_tbl)
 				for entry in entries {
 					sym_id := binder.get_canonical_symbol(pb, entry.sym)
 					sym := binder.get_symbol(pb, sym_id)
 					if sym == nil || (.Alias not_in sym.flags) {
-						continue
-					}
-					local_meanings := sym.flags & (binder.SYMBOL_VALUE_MASK | binder.SYMBOL_TYPE_MASK | binder.SYMBOL_NAMESPACE_MASK)
-					if local_meanings == {} {
 						continue
 					}
 					info := binder.symbol_alias_info(pb, sym)
@@ -2750,6 +2803,24 @@ _post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
 					is_import_alias := info.kind == .Named_Import || info.kind == .Default_Import ||
 						info.kind == .Namespace_Import || info.kind == .Require_Import || info.kind == .Entity_Import_Equals
 					if !is_import_alias {
+						continue
+					}
+					local_meanings := sym.flags & (binder.SYMBOL_VALUE_MASK | binder.SYMBOL_TYPE_MASK | binder.SYMBOL_NAMESPACE_MASK)
+					exp_local_meanings := binder.Check_Symbol_Flags{}
+					if mod_exp_tbl != binder.SYMBOL_TABLE_ID_NONE && entry.key != str.ATOM_DEFAULT {
+						if exp_id, has_exp := binder.symbol_table_pool_get(&pb.tables, mod_exp_tbl, entry.key); has_exp {
+							exp_canon := binder.get_canonical_symbol(pb, exp_id)
+							if exp_canon != sym_id {
+								if esym := binder.get_symbol(pb, exp_canon); esym != nil &&
+									binder.get_canonical_symbol(pb, esym.parent) == mod_canon_id &&
+									(.Alias not_in esym.flags) {
+									exp_local_meanings = esym.flags & (binder.SYMBOL_VALUE_MASK | binder.SYMBOL_TYPE_MASK | binder.SYMBOL_NAMESPACE_MASK)
+								}
+							}
+						}
+					}
+					combined_local := local_meanings | exp_local_meanings
+					if combined_local == {} {
 						continue
 					}
 					target_id, ok := binder.resolve_alias(pb, sym_id, allow_synth)
@@ -2762,13 +2833,13 @@ _post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
 					}
 
 					excluded := binder.Check_Symbol_Flags{}
-					if (sym.flags & binder.SYMBOL_VALUE_MASK) != {} {
+					if (combined_local & binder.SYMBOL_VALUE_MASK) != {} {
 						excluded |= binder.SYMBOL_VALUE_MASK
 					}
-					if (sym.flags & binder.SYMBOL_TYPE_MASK) != {} {
+					if (combined_local & binder.SYMBOL_TYPE_MASK) != {} {
 						excluded |= binder.SYMBOL_TYPE_MASK
 					}
-					if (sym.flags & binder.SYMBOL_NAMESPACE_MASK) != {} {
+					if (combined_local & binder.SYMBOL_NAMESPACE_MASK) != {} {
 						excluded |= binder.SYMBOL_NAMESPACE_MASK
 					}
 					target_flags := target.flags
@@ -2796,8 +2867,8 @@ _post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
 					// merged with local `const A = 0; export { A };`). Materialize the imported pure-type
 					// meaning onto the local symbol and clear `.Alias`/`.Type_Only_Alias` so downstream
 					// `export { A }` / `import { A }` resolves to the local runtime value without T3119 FP!
-					if (sym.flags & binder.SYMBOL_VALUE_MASK) != {} &&
-						(sym.flags & binder.SYMBOL_TYPE_MASK) == {} &&
+					if (local_meanings & binder.SYMBOL_VALUE_MASK) != {} &&
+						(local_meanings & binder.SYMBOL_TYPE_MASK) == {} &&
 						(binder.symbol_is_type_only_alias(sym) || (target.flags & binder.SYMBOL_VALUE_MASK) == {}) {
 						sym.flags -= {.Alias, .Type_Only_Alias}
 						sym.alias_idx = 0
@@ -2838,11 +2909,407 @@ _post_link_validate_and_fixup :: proc(p: ^Program, has_lib_dir: bool) {
 				}
 			}
 		}
+
+		// 5. TS2661: `export { X }` can only export declarations local to the enclosing module
+		//    (not globals or outer-scope declarations from outside an ambient module).
+		if .Export_Named_Declaration in meta.prog.present_kinds {
+			_validate_local_export_specifiers(p, f, meta.prog.body, meta.prog.id, f.module_symbol, src_id, false)
+			for stmt in meta.prog.body {
+				md, is_md := stmt.(^ast.Ts_Module_Declaration)
+				if !is_md || md == nil || md.body == nil {
+					continue
+				}
+				if _, is_str := md.name.(^ast.String_Literal); !is_str {
+					continue
+				}
+				if mb, is_mb := md.body.(^ast.Ts_Module_Block); is_mb && mb != nil {
+					mod_sym := f.node_symbol[md.id] if int(md.id) < len(f.node_symbol) else binder.SYMBOL_ID_NONE
+					_validate_local_export_specifiers(p, f, mb.body, md.id, mod_sym, src_id, true)
+				}
+			}
+		}
+
+		// 6. TS2666 / TS2667: Disallowed imports and export declarations inside applied module augmentations.
+		if len(f.ambient_modules) > 0 {
+			for entry in f.ambient_modules {
+				if !entry.is_augmentation || entry.node_id == syntax.NODE_ID_NONE || int(entry.node_id) >= len(f.nodes) {
+					continue
+				}
+				aug_sym := binder.get_symbol(pb, entry.symbol_id)
+				if aug_sym == nil || aug_sym.merged_into == binder.SYMBOL_ID_NONE {
+					continue
+				}
+				md, is_md := f.nodes[entry.node_id].(^ast.Ts_Module_Declaration)
+				if !is_md || md == nil {
+					continue
+				}
+				if mb, is_mb := md.body.(^ast.Ts_Module_Block); is_mb && mb != nil {
+					_validate_module_augmentation_stmts(p, mb.body, src_id)
+				}
+			}
+		}
+
+		// 7. TS2384: Function overload signatures within the same file must all be ambient or non-ambient.
+		if .Function_Node in meta.prog.present_kinds {
+			_validate_function_overload_ambient_agreement(p, f, src_id)
+		}
+
+		// 8. TS2397: Top-level declarations in a global script file cannot conflict with
+		//    built-in global identifiers `globalThis` or `undefined`.
+		// 9. TS1280: Non-ambient instantiated namespaces are not allowed in global script files
+		//    when `isolatedModules` is enabled.
+		if !f.is_external_module && int(f.program.id) < len(f.node_locals) {
+			if p.options.isolated_modules && (.Ts_Module_Declaration in meta.prog.present_kinds) {
+				for stmt in meta.prog.body {
+					md, is_md := stmt.(^ast.Ts_Module_Declaration)
+					if !is_md || md == nil || md.declare || md.kind == .Global {
+						continue
+					}
+					if _, is_str := md.name.(^ast.String_Literal); is_str {
+						continue
+					}
+					if binder.namespace_decl_is_instantiated(md, f.nodes, f.parents) {
+						diag.bag_push(&p.diags, diag.Diagnostic{
+							span      = md.span,
+							source_id = src_id,
+							code      = diag.DIAG_T_INVALID_NAMESPACE_CONTEXT,
+							severity  = .Error,
+							tag       = "namespace_in_script_isolated_modules",
+						})
+					}
+				}
+			}
+			if locals_tbl := f.node_locals[f.program.id]; locals_tbl != binder.SYMBOL_TABLE_ID_NONE {
+				if gt_atom, ok := str.interner_lookup(&pb.interner, "globalThis"); ok {
+					if sym_id, has_gt := binder.symbol_table_pool_get(&pb.tables, locals_tbl, gt_atom); has_gt {
+						if gsym := binder.get_symbol(pb, binder.get_canonical_symbol(pb, sym_id)); gsym != nil {
+							err_span := sp.SPAN_EMPTY
+							if binder.symbol_has_decls(gsym) && gsym.first_decl.file == meta.file_id && int(gsym.first_decl.node) < len(f.nodes) {
+								err_span = ast.node_span(f.nodes[gsym.first_decl.node])
+							}
+							diag.bag_push(&p.diags, diag.Diagnostic{
+								span      = err_span,
+								source_id = src_id,
+								code      = diag.DIAG_T_DUPLICATE_IDENTIFIER,
+								severity  = .Error,
+								tag       = "global_identifier_conflict",
+								found     = "globalThis",
+							})
+						}
+					}
+				}
+				if u_atom, ok := str.interner_lookup(&pb.interner, "undefined"); ok {
+					if sym_id, has_u := binder.symbol_table_pool_get(&pb.tables, locals_tbl, u_atom); has_u {
+						if usym := binder.get_symbol(pb, binder.get_canonical_symbol(pb, sym_id)); usym != nil && (usym.flags & binder.SYMBOL_VALUE_MASK) != {} {
+							err_span := sp.SPAN_EMPTY
+							if binder.symbol_has_decls(usym) && usym.first_decl.file == meta.file_id && int(usym.first_decl.node) < len(f.nodes) {
+								err_span = ast.node_span(f.nodes[usym.first_decl.node])
+							}
+							diag.bag_push(&p.diags, diag.Diagnostic{
+								span      = err_span,
+								source_id = src_id,
+								code      = diag.DIAG_T_DUPLICATE_IDENTIFIER,
+								severity  = .Error,
+								tag       = "global_identifier_conflict",
+								found     = "undefined",
+							})
+						}
+					}
+				}
+			}
+		}
+
+		// 10. TS2303: Circular definition of import alias (`import self = require("./self"); export = self;`).
+		if f.export_assignment != binder.SYMBOL_ID_NONE {
+			if binder.resolve_alias_is_circular(pb, f.export_assignment, allow_synth) {
+				err_span := sp.SPAN_EMPTY
+				if eq_sym := binder.get_symbol(pb, binder.get_canonical_symbol(pb, f.export_assignment)); eq_sym != nil && binder.symbol_has_decls(eq_sym) && eq_sym.first_decl.file == meta.file_id && int(eq_sym.first_decl.node) < len(f.nodes) {
+					err_span = ast.node_span(f.nodes[eq_sym.first_decl.node])
+				}
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = err_span,
+					source_id = src_id,
+					code      = diag.DIAG_T_CIRCULAR_TYPE,
+					severity  = .Error,
+					tag       = "circular_import_alias",
+					found     = "export=",
+				})
+			}
+		}
 	}
 
 	// Recompute propagated `.Type_Only_Alias` flags when a merged local value unblocked an export chain.
 	if fixed_type_only_merge && pb.has_type_only_aliases {
 		_recompute_propagated_type_only_aliases(pb, allow_synth)
+	}
+}
+
+@(private = "file")
+_validate_local_export_specifiers :: proc(
+	p: ^Program,
+	f: ^binder.File_Bind_Result,
+	stmts: []ast.Stmt,
+	container_node_id: syntax.Node_Id,
+	container_sym_id: binder.Symbol_Id,
+	src_id: sp.Source_Id,
+	in_ambient_module: bool,
+) {
+	pb := &p.pb
+	locals_tbl := f.node_locals[container_node_id] if (container_node_id != syntax.NODE_ID_NONE && int(container_node_id) < len(f.node_locals)) else binder.SYMBOL_TABLE_ID_NONE
+	cont_canon := binder.get_canonical_symbol(pb, container_sym_id)
+	cont_sym := binder.get_symbol(pb, cont_canon)
+	exp_tbl := cont_sym.exports if cont_sym != nil else binder.SYMBOL_TABLE_ID_NONE
+
+	for stmt in stmts {
+		en, is_en := stmt.(^ast.Export_Named_Declaration)
+		if !is_en || en == nil {
+			continue
+		}
+		for sp_item in en.specifiers {
+			if sp_item == nil {
+				continue
+			}
+			local_name := ""
+			err_span := sp_item.span
+			switch ln in sp_item.local {
+			case ^ast.Ident_Name:
+				if ln != nil {
+					local_name = ln.name
+					err_span = ln.span
+				}
+			case ^ast.Ident_Ref:
+				if ln != nil {
+					local_name = ln.name
+					err_span = ln.span
+				}
+			case ^ast.String_Literal:
+				continue
+			}
+			if len(local_name) == 0 {
+				continue
+			}
+			sp_sym_id := binder.get_canonical_symbol(pb, f.node_symbol[sp_item.id]) if int(sp_item.id) < len(f.node_symbol) else binder.SYMBOL_ID_NONE
+			atom, has_atom := str.interner_lookup(&pb.interner, local_name)
+			if !has_atom {
+				continue
+			}
+			found_local := false
+			if locals_tbl != binder.SYMBOL_TABLE_ID_NONE {
+				if sym_id, ok := binder.symbol_table_pool_get(&pb.tables, locals_tbl, atom); ok {
+					if binder.get_canonical_symbol(pb, sym_id) != sp_sym_id {
+						found_local = true
+					}
+				}
+			}
+			if !found_local && exp_tbl != binder.SYMBOL_TABLE_ID_NONE {
+				if sym_id, ok := binder.symbol_table_pool_get(&pb.tables, exp_tbl, atom); ok {
+					canon := binder.get_canonical_symbol(pb, sym_id)
+					if canon != sp_sym_id {
+						if fs := binder.get_symbol(pb, canon); fs != nil {
+							if !in_ambient_module || binder.get_canonical_symbol(pb, fs.parent) == cont_canon {
+								// Exclude self-referencing Local_Export aliases that point to nothing local.
+								if (.Alias not_in fs.flags) || binder.symbol_alias_kind(pb, fs) != .Local_Export {
+									if binder.get_canonical_symbol(pb, fs.parent) == cont_canon {
+										found_local = true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if found_local {
+				continue
+			}
+
+			// Not found in the enclosing module's local scope: check if it resolves to a global or outer declaration.
+			is_non_local := local_name == "undefined" || local_name == "globalThis" || _pb_has_global_symbol(pb, local_name)
+			if !is_non_local && in_ambient_module && f.program != nil && int(f.program.id) < len(f.node_locals) {
+				if prog_locals := f.node_locals[f.program.id]; prog_locals != binder.SYMBOL_TABLE_ID_NONE {
+					if _, ok := binder.symbol_table_pool_get(&pb.tables, prog_locals, atom); ok {
+						is_non_local = true
+					}
+				}
+			}
+			if is_non_local {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = err_span,
+					source_id = src_id,
+					code      = diag.DIAG_T_INVALID_IMPORT_EXPORT,
+					severity  = .Error,
+					tag       = "export_non_local_declaration",
+					expected  = "local declaration",
+					found     = local_name,
+				})
+			}
+		}
+	}
+}
+
+@(private = "file")
+_validate_module_augmentation_stmts :: proc(p: ^Program, stmts: []ast.Stmt, src_id: sp.Source_Id) {
+	for stmt in stmts {
+		#partial switch s in stmt {
+		case ^ast.Import_Declaration:
+			if s != nil {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = s.span,
+					source_id = src_id,
+					code      = diag.DIAG_T_INVALID_NAMESPACE_CONTEXT,
+					severity  = .Error,
+					tag       = "import_not_permitted_in_augmentation",
+				})
+			}
+		case ^ast.Ts_Import_Equals_Declaration:
+			if s != nil {
+				if _, is_ext := s.module_reference.(^ast.Ts_External_Module_Reference); is_ext {
+					diag.bag_push(&p.diags, diag.Diagnostic{
+						span      = s.span,
+						source_id = src_id,
+						code      = diag.DIAG_T_INVALID_NAMESPACE_CONTEXT,
+						severity  = .Error,
+						tag       = "import_not_permitted_in_augmentation",
+					})
+				}
+			}
+		case ^ast.Ts_Export_Assignment:
+			if s != nil {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = s.span,
+					source_id = src_id,
+					code      = diag.DIAG_T_INVALID_NAMESPACE_CONTEXT,
+					severity  = .Error,
+					tag       = "export_not_permitted_in_augmentation",
+				})
+			}
+		case ^ast.Export_Named_Declaration:
+			if s != nil {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = s.span,
+					source_id = src_id,
+					code      = diag.DIAG_T_INVALID_NAMESPACE_CONTEXT,
+					severity  = .Error,
+					tag       = "export_not_permitted_in_augmentation",
+				})
+			}
+		case ^ast.Export_From_Declaration:
+			if s != nil {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = s.span,
+					source_id = src_id,
+					code      = diag.DIAG_T_INVALID_NAMESPACE_CONTEXT,
+					severity  = .Error,
+					tag       = "export_not_permitted_in_augmentation",
+				})
+			}
+		case ^ast.Export_All_Declaration:
+			if s != nil {
+				diag.bag_push(&p.diags, diag.Diagnostic{
+					span      = s.span,
+					source_id = src_id,
+					code      = diag.DIAG_T_INVALID_NAMESPACE_CONTEXT,
+					severity  = .Error,
+					tag       = "export_not_permitted_in_augmentation",
+				})
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+_fn_node_is_ambient_in_file :: proc "contextless" (f: ^binder.File_Bind_Result, fn: ^ast.Function_Node) -> bool {
+	if f == nil || fn == nil {
+		return false
+	}
+	if f.is_declaration_file || (.Declare in fn.flags) {
+		return true
+	}
+	cur := fn.id
+	for steps := 0; steps < 64 && cur != syntax.NODE_ID_NONE && int(cur) < len(f.parents); steps += 1 {
+		par := f.parents[cur]
+		if par == syntax.NODE_ID_NONE || int(par) >= len(f.nodes) {
+			break
+		}
+		if md, is_md := f.nodes[par].(^ast.Ts_Module_Declaration); is_md && md != nil {
+			if md.declare || md.kind == .Global {
+				return true
+			}
+			if _, is_str := md.name.(^ast.String_Literal); is_str {
+				return true
+			}
+		}
+		cur = par
+	}
+	return false
+}
+
+@(private = "file")
+_validate_function_overload_ambient_agreement :: proc(
+	p: ^Program,
+	f: ^binder.File_Bind_Result,
+	src_id: sp.Source_Id,
+) {
+	pb := &p.pb
+	checked_syms: [dynamic; 16]binder.Symbol_Id
+	for nid_idx in 0 ..< len(f.nodes) {
+		fn, is_fn := f.nodes[nid_idx].(^ast.Function_Node)
+		if !is_fn || fn == nil || fn.kind != .Declaration {
+			continue
+		}
+		raw_sym := f.node_symbol[nid_idx] if nid_idx < len(f.node_symbol) else binder.SYMBOL_ID_NONE
+		if raw_sym == binder.SYMBOL_ID_NONE {
+			continue
+		}
+		sym_id := binder.get_canonical_symbol(pb, raw_sym)
+		sym := binder.get_symbol(pb, sym_id)
+		if sym == nil || (.Function not_in sym.flags) || !binder.symbol_has_multiple_decls(sym) {
+			continue
+		}
+		already := false
+		for cs in checked_syms {
+			if cs == sym_id {
+				already = true
+				break
+			}
+		}
+		if already {
+			continue
+		}
+		if len(checked_syms) < cap(checked_syms) {
+			append(&checked_syms, sym_id)
+		}
+
+		has_ambient := false
+		has_non_ambient := false
+		mismatch_span := sp.SPAN_EMPTY
+		it := binder.symbol_decl_iter(pb, sym)
+		for ref in binder.symbol_decl_next(&it) {
+			if ref.file != f.file_id || ref.node == syntax.NODE_ID_NONE || int(ref.node) >= len(f.nodes) {
+				continue
+			}
+			dfn, ok := f.nodes[ref.node].(^ast.Function_Node)
+			if !ok || dfn == nil {
+				continue
+			}
+			if _fn_node_is_ambient_in_file(f, dfn) {
+				has_ambient = true
+			} else {
+				has_non_ambient = true
+				if mismatch_span == sp.SPAN_EMPTY {
+					mismatch_span = dfn.name.span if dfn.name != nil else dfn.span
+				}
+			}
+		}
+		if has_ambient && has_non_ambient {
+			diag.bag_push(&p.diags, diag.Diagnostic{
+				span      = mismatch_span,
+				source_id = src_id,
+				code      = diag.DIAG_T_OVERLOAD_INCOMPATIBLE,
+				severity  = .Error,
+				tag       = "overload_ambient_mismatch",
+				found     = str.interner_str(&pb.interner, sym.name),
+			})
+		}
 	}
 }
 
@@ -3625,7 +4092,7 @@ _program_is_external_module :: proc "contextless" (
 	if desc.module_kind == .Script {
 		return false
 	}
-	if prog != nil && (.Has_Top_Level_Await in prog.flags) {
+	if prog != nil && ((.Has_Top_Level_Await in prog.flags) || (.Import_Meta in prog.present_kinds)) {
 		return true
 	}
 	if has_mr && mr != nil && mr.has_module_syntax {

@@ -747,6 +747,12 @@ _build_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 			return ct.TYPE_ERROR
 		}
 		c.symbol_types[sym.id] = ctor_obj_id
+		// If class is merged with a namespace (`class Service extends ServiceBase<typeof Service.Base> {}
+		// namespace Service { export const Base = ... }`), expose namespace exports on the deferred shell
+		// immediately so heritage type arguments referencing `typeof Service.Base` resolve cleanly!
+		if (sym.flags & binder.SYMBOL_MODULE_MASK) != {} && sym.exports != binder.SYMBOL_TABLE_ID_NONE {
+			_populate_merged_namespace_exports(c, ctor_obj_id, sym.exports, true)
+		}
 		return ctor_obj_id
 	}
 
@@ -1092,6 +1098,53 @@ _populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol,
 		member_builder_add_construct_sig(c, mb_mark, def_sig)
 	}
 
+	// Merged `declare function Foo(...); declare class Foo { ... }` (`classFunctionMerging.ts`):
+	// attach all merged function call signatures onto the class constructor type.
+	if .Function in sym.flags {
+		has_fn_overloads := false
+		ov_it := binder.symbol_decl_iter(c.pb, sym)
+		for ref in binder.symbol_decl_next(&ov_it) {
+			f := binder.get_file(c.pb, ref.file)
+			if f == nil || int(ref.node) >= len(f.nodes) {
+				continue
+			}
+			if fn, ok := f.nodes[ref.node].(^ast.Function_Node); ok && fn != nil && fn.body == nil {
+				has_fn_overloads = true
+				break
+			}
+		}
+		fn_it := binder.symbol_decl_iter(c.pb, sym)
+		for ref in binder.symbol_decl_next(&fn_it) {
+			f := binder.get_file(c.pb, ref.file)
+			if f == nil || int(ref.node) >= len(f.nodes) {
+				continue
+			}
+			fn, ok := f.nodes[ref.node].(^ast.Function_Node)
+			if !ok || fn == nil {
+				continue
+			}
+			if has_fn_overloads && fn.body != nil {
+				continue
+			}
+			csig_id := _build_signature_from_parts(
+				c,
+				ref.file,
+				fn.id,
+				fn.type_parameters,
+				fn.this_param,
+				fn.params,
+				fn.return_type,
+				false,
+				false,
+				fn.body == nil,
+			)
+			if fn.body != nil && (fn.return_type == nil || _is_js_file_id(c, ref.file)) {
+				_finish_function_node_signature_inference(c, ref.file, fn, csig_id)
+			}
+			member_builder_add_call_sig(c, mb_mark, csig_id)
+		}
+	}
+
 	member_builder_freeze(c, ctor_obj_id, mb_mark)
 	member_builder_pop(c, mb_mark)
 
@@ -1378,6 +1431,19 @@ _populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol,
 					continue
 				}
 
+				// Pre-register the static method's callable shell on `ctor_obj_id` BEFORE building
+				// its signature so self-referential parameter/return annotations (`static g(t: typeof C.g)`)
+				// resolve cleanly without `T3137 property_not_exist` (`recursiveFunctionTypes1.ts`)!
+				fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
+				if f_err == nil {
+					_set_or_add_ctor_prop(c, ctor_obj_id, ct.Prop_Info{
+						name    = key_atom,
+						type_id = fn_obj,
+						symbol  = _node_symbol(c, cls_file, el.id),
+						decl    = binder.Node_Ref{file = cls_file, node = el.id},
+						flags   = pflags | {.Method},
+					})
+				}
 				sig_id := _build_signature_from_parts(
 					c,
 					cls_file,
@@ -1402,17 +1468,8 @@ _populate_class_constructor_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol,
 				} else if len(cls_tparams) > 0 && _sig_refs_any_type_param(c, sig_id, cls_tparams, 0) {
 					emit_diag(c, cls_file, el.span, diag.DIAG_T_INVALID_TYPE_PARAM, "static_member_class_tparam")
 				}
-				fn_obj, f_err := ct.make_object_type(&c.store, {.Anonymous, .Members_Resolved, .Base_Types_Resolved})
 				if f_err == nil {
-					single_sig := [1]ct.Sig_Id{sig_id}
-					_ = ct.object_freeze_members(&c.store, fn_obj, nil, single_sig[:], nil, nil, nil)
-					_set_or_add_ctor_prop(c, ctor_obj_id, ct.Prop_Info{
-						name    = key_atom,
-						type_id = fn_obj,
-						symbol  = _node_symbol(c, cls_file, el.id),
-						decl    = binder.Node_Ref{file = cls_file, node = el.id},
-						flags   = pflags | {.Method},
-					})
+					_ = ct.object_add_call_sig(&c.store, fn_obj, sig_id)
 				}
 			}
 		}

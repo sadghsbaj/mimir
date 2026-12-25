@@ -310,6 +310,8 @@ _bind_function_expr :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Function_
 _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure: bool) {
 	save_var := b.var_container
 	save_block := b.block_container
+	save_fn_param := b.fn_param_container
+	save_fn_body := b.fn_body_container
 	save_cont_sym := b.container_sym
 	save_exp_ctx := b.in_export_context
 	save_ambient := b.in_ambient
@@ -326,6 +328,8 @@ _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure
 
 	b.var_container = fn.id
 	b.block_container = fn.id
+	b.fn_param_container = syntax.NODE_ID_NONE
+	b.fn_body_container = syntax.NODE_ID_NONE
 	b.container_sym = SYMBOL_ID_NONE
 	b.in_export_context = false
 	if .Declare in fn.flags {
@@ -358,11 +362,19 @@ _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure
 	_bind_type_annotation(b, fn.return_type, fn.id)
 
 	if fn.body != nil {
+		// ECMA-262 / TS: Function body has a nested scope under parameter/return-type scope so
+		// parameter initializers and return type annotations cannot resolve body declarations.
+		save_body_scope := _push_scope(b, fn.body.id)
 		_record_node(b, fn.body.id, fn.body, fn.id)
+		b.var_container = fn.body.id
+		b.block_container = fn.body.id
+		b.fn_param_container = fn.id
+		b.fn_body_container = fn.body.id
 		for d in fn.body.directives {
 			_bind_directive(b, d, fn.body.id)
 		}
 		_bind_stmt_list(b, fn.body.statements, fn.body.id)
+		b.current_scope = save_body_scope
 	}
 
 	if !b.is_declaration_file {
@@ -377,6 +389,8 @@ _bind_function_inner :: proc(b: ^File_Binder, fn: ^ast.Function_Node, is_closure
 	}
 	b.var_container = save_var
 	b.block_container = save_block
+	b.fn_param_container = save_fn_param
+	b.fn_body_container = save_fn_body
 	b.container_sym = save_cont_sym
 	b.in_export_context = save_exp_ctx
 	b.in_ambient = save_ambient
@@ -396,6 +410,8 @@ _bind_arrow_function :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Arrow_Fu
 
 	save_var := b.var_container
 	save_block := b.block_container
+	save_fn_param := b.fn_param_container
+	save_fn_body := b.fn_body_container
 	save_cont_sym := b.container_sym
 	save_exp_ctx := b.in_export_context
 	save_strict := b.in_strict
@@ -411,6 +427,8 @@ _bind_arrow_function :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Arrow_Fu
 
 	b.var_container = fn.id
 	b.block_container = fn.id
+	b.fn_param_container = syntax.NODE_ID_NONE
+	b.fn_body_container = syntax.NODE_ID_NONE
 	b.container_sym = SYMBOL_ID_NONE
 	b.in_export_context = false
 	if body_blk, is_blk := fn.body.(^ast.Function_Body); is_blk && body_blk != nil && _directives_have_use_strict(body_blk.directives) {
@@ -438,11 +456,17 @@ _bind_arrow_function :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Arrow_Fu
 	switch body in fn.body {
 	case ^ast.Function_Body:
 		if body != nil {
+			save_body_scope := _push_scope(b, body.id)
 			_record_node(b, body.id, body, fn.id)
+			b.var_container = body.id
+			b.block_container = body.id
+			b.fn_param_container = fn.id
+			b.fn_body_container = body.id
 			for d in body.directives {
 				_bind_directive(b, d, body.id)
 			}
 			_bind_stmt_list(b, body.statements, body.id)
+			b.current_scope = save_body_scope
 		}
 	case ast.Expr:
 		_bind_expr(b, body, fn.id)
@@ -460,6 +484,8 @@ _bind_arrow_function :: #force_no_inline proc(b: ^File_Binder, fn: ^ast.Arrow_Fu
 	}
 	b.var_container = save_var
 	b.block_container = save_block
+	b.fn_param_container = save_fn_param
+	b.fn_body_container = save_fn_body
 	b.container_sym = save_cont_sym
 	b.in_export_context = save_exp_ctx
 	b.in_strict = save_strict
@@ -1108,6 +1134,35 @@ _bind_interface_decl :: proc(b: ^File_Binder, decl: ^ast.Ts_Interface_Declaratio
 	}
 }
 
+@(private = "file", require_results)
+_is_relative_or_rooted_ambient_module_spec :: proc "contextless" (spec: string) -> bool {
+	if len(spec) == 0 {
+		return false
+	}
+	// Rooted POSIX/Windows paths (`/foo`, `\foo`).
+	if spec[0] == '/' || spec[0] == '\\' {
+		return true
+	}
+	// Relative paths (`./`, `.\`, `../`, `..\`, `.`, `..`).
+	if spec[0] == '.' {
+		if len(spec) == 1 {
+			return true
+		}
+		if spec[1] == '/' || spec[1] == '\\' {
+			return true
+		}
+		if spec[1] == '.' && (len(spec) == 2 || spec[2] == '/' || spec[2] == '\\') {
+			return true
+		}
+	}
+	// Windows drive-rooted paths (`C:/foo`, `b:/block`, `C:\foo`), while allowing URI schemes like `b:block` or `node:fs`.
+	if len(spec) >= 3 && ((spec[0] >= 'A' && spec[0] <= 'Z') || (spec[0] >= 'a' && spec[0] <= 'z')) &&
+		spec[1] == ':' && (spec[2] == '/' || spec[2] == '\\') {
+		return true
+	}
+	return false
+}
+
 @(private = "package")
 _bind_module_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Module_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
@@ -1125,6 +1180,35 @@ _bind_module_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Module
 	if decl.kind == .Global {
 		if explicitly_exported && !b.is_declaration_file {
 			_emit_binder_error(b, diag.DIAG_T_INVALID_NAMESPACE_CONTEXT, decl.span, "export_ambient_module")
+		}
+		// TS2670: Global augmentations outside ambient context require `declare`.
+		if !b.in_ambient && !decl.declare {
+			_emit_binder_error(b, diag.DIAG_T_INVALID_NAMESPACE_CONTEXT, decl.span, "global_augmentation_requires_declare")
+		}
+		// TS2669: `declare global` can only be directly nested in an external module or ambient external module.
+		{
+			eff_parent := parent_id
+			if eff_parent != syntax.NODE_ID_NONE && int(eff_parent) < len(b.nodes) {
+				if _, is_exp := b.nodes[eff_parent].(^ast.Export_Declaration); is_exp && int(eff_parent) < len(b.parents) {
+					eff_parent = b.parents[eff_parent]
+				}
+			}
+			valid_global_ctx := eff_parent == b.program.id && b.is_external_module
+			if !valid_global_ctx && eff_parent != syntax.NODE_ID_NONE && int(eff_parent) < len(b.nodes) {
+				if _, is_mb := b.nodes[eff_parent].(^ast.Ts_Module_Block); is_mb && int(eff_parent) < len(b.parents) {
+					mod_id := b.parents[eff_parent]
+					if mod_id != syntax.NODE_ID_NONE && int(mod_id) < len(b.nodes) {
+						if pmod, is_mod := b.nodes[mod_id].(^ast.Ts_Module_Declaration); is_mod && pmod != nil {
+							if _, is_str := pmod.name.(^ast.String_Literal); is_str {
+								valid_global_ctx = true
+							}
+						}
+					}
+				}
+			}
+			if !valid_global_ctx {
+				_emit_binder_error(b, diag.DIAG_T_INVALID_NAMESPACE_CONTEXT, decl.span, "global_augmentation_invalid_context")
+			}
 		}
 		if n, ok := decl.name.(^ast.Ident_Name); ok && n != nil {
 			_record_node(b, n.id, n, decl.id)
@@ -1177,6 +1261,10 @@ _bind_module_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Module
 			_bind_with_clause(b, decl.attributes, decl.id)
 		}
 		spec := string(lit.value)
+		// TS2436: Ambient module declaration at top-level of a script cannot specify a relative/rooted module name.
+		if !b.is_external_module && parent_id == b.program.id && _is_relative_or_rooted_ambient_module_spec(spec) {
+			_emit_binder_error(b, diag.DIAG_T_INVALID_NAMESPACE_CONTEXT, lit.span, "ambient_module_relative_name", spec)
+		}
 		spec_atom := _intern_copy(b, spec)
 		mod_flags := Check_Symbol_Flags{.Value_Module, .Ambient}
 		if decl.body == nil {
@@ -1228,7 +1316,7 @@ _bind_module_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Module
 	}
 
 	// 3. Internal namespace: `namespace A { ... }` / `namespace A.B { ... }`
-	instantiated := _is_namespace_instantiated(decl, b.nodes[:], b.parents[:])
+	instantiated := _is_namespace_instantiated(decl, b.nodes[:], b.parents[:], 0, true)
 	flags := Check_Symbol_Flags{.Value_Module} if instantiated else Check_Symbol_Flags{.Namespace_Module}
 	excludes := SYMBOL_EXCLUDES_VALUE_MODULE if instantiated else SYMBOL_EXCLUDES_NAMESPACE_MODULE
 	if decl.declare || b.in_ambient {
@@ -1290,6 +1378,9 @@ _bind_module_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_Module
 		}
 		b.in_export_context = b.in_ambient && !has_exp_decl
 		_bind_module_decl_body(b, decl.body, decl.id)
+		if !b.is_declaration_file && !b.in_ambient && ns_sym != SYMBOL_ID_NONE {
+			_check_container_merged_export_spaces(b, decl.id, ns_sym)
+		}
 	}
 
 	b.var_container = save_var
@@ -1335,19 +1426,20 @@ _is_namespace_instantiated :: proc "contextless" (
 	nodes: []ast.Ast_Node = nil,
 	parents: []syntax.Node_Id = nil,
 	depth: int = 0,
+	include_const_enum: bool = false,
 ) -> bool {
 	if decl == nil || decl.body == nil || depth >= 16 {
 		return false
 	}
 	switch bd in decl.body {
 	case ^ast.Ts_Module_Declaration:
-		return _is_namespace_instantiated(bd, nodes, parents, depth + 1)
+		return _is_namespace_instantiated(bd, nodes, parents, depth + 1, include_const_enum)
 	case ^ast.Ts_Module_Block:
 		if bd == nil {
 			return false
 		}
 		for stmt in bd.body {
-			if _stmt_instantiates_namespace(stmt, bd.body, decl.id, nodes, parents, depth + 1) {
+			if _stmt_instantiates_namespace(stmt, bd.body, decl.id, nodes, parents, depth + 1, include_const_enum) {
 				return true
 			}
 		}
@@ -1527,6 +1619,7 @@ _stmt_instantiates_namespace :: proc "contextless" (
 	nodes: []ast.Ast_Node,
 	parents: []syntax.Node_Id,
 	depth: int,
+	include_const_enum: bool = false,
 ) -> bool {
 	if stmt == nil || depth >= 16 {
 		return false
@@ -1535,9 +1628,9 @@ _stmt_instantiates_namespace :: proc "contextless" (
 	case ^ast.Ts_Interface_Declaration, ^ast.Ts_Type_Alias_Declaration, ^ast.Empty_Stmt, ^ast.Import_Declaration:
 		return false
 	case ^ast.Ts_Enum_Declaration:
-		return s != nil && !s.is_const
+		return s != nil && (include_const_enum || !s.is_const)
 	case ^ast.Ts_Module_Declaration:
-		return _is_namespace_instantiated(s, nodes, parents, depth + 1)
+		return _is_namespace_instantiated(s, nodes, parents, depth + 1, include_const_enum)
 	case ^ast.Export_Declaration:
 		if s == nil || s.export_kind == .Type {
 			return false
@@ -1545,7 +1638,7 @@ _stmt_instantiates_namespace :: proc "contextless" (
 		if ie, is_ie := s.declaration.(^ast.Ts_Import_Equals_Declaration); is_ie {
 			return ie != nil && ie.import_kind != .Type
 		}
-		return _stmt_instantiates_namespace(ast.decl_to_stmt(s.declaration), block_stmts, scope_node_id, nodes, parents, depth + 1)
+		return _stmt_instantiates_namespace(ast.decl_to_stmt(s.declaration), block_stmts, scope_node_id, nodes, parents, depth + 1, include_const_enum)
 	case ^ast.Export_Named_Declaration:
 		if s == nil || s.export_kind == .Type {
 			return false
@@ -1738,12 +1831,40 @@ _bind_export_decl :: proc(b: ^File_Binder, decl: ^ast.Export_Declaration, parent
 	b.export_next_type = false
 }
 
+@(private = "file", require_results)
+_enclosing_internal_namespace :: proc "contextless" (b: ^File_Binder, parent_id: syntax.Node_Id) -> (in_ns: bool, is_ambient_ns: bool) {
+	if parent_id == syntax.NODE_ID_NONE || int(parent_id) >= len(b.nodes) {
+		return false, false
+	}
+	if _, is_mb := b.nodes[parent_id].(^ast.Ts_Module_Block); !is_mb {
+		return false, false
+	}
+	if int(parent_id) >= len(b.parents) {
+		return false, false
+	}
+	mod_id := b.parents[parent_id]
+	if mod_id == syntax.NODE_ID_NONE || int(mod_id) >= len(b.nodes) {
+		return false, false
+	}
+	md, is_md := b.nodes[mod_id].(^ast.Ts_Module_Declaration)
+	if !is_md || md == nil || md.kind == .Global {
+		return false, false
+	}
+	if _, is_str := md.name.(^ast.String_Literal); is_str {
+		return false, false
+	}
+	return true, b.in_ambient || md.declare
+}
+
 @(private = "package")
 _bind_export_named_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Export_Named_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
 	_record_node(b, decl.id, decl, parent_id)
+	if in_ns, is_amb_ns := _enclosing_internal_namespace(b, parent_id); in_ns && !is_amb_ns {
+		_emit_binder_error(b, diag.DIAG_T_INVALID_IMPORT_EXPORT, decl.span, "export_decl_in_namespace")
+	}
 	decl_type_only := decl.export_kind == .Type
 	exp_tbl := _ensure_exports(b, b.container_sym) if b.container_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
 
@@ -1779,6 +1900,9 @@ _bind_export_from_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expo
 		return
 	}
 	_record_node(b, decl.id, decl, parent_id)
+	if in_ns, _ := _enclosing_internal_namespace(b, parent_id); in_ns {
+		_emit_binder_error(b, diag.DIAG_T_INVALID_IMPORT_EXPORT, decl.span, "export_decl_in_namespace")
+	}
 	spec := ""
 	if decl.source != nil {
 		_record_node(b, decl.source.id, decl.source, decl.id)
@@ -1816,12 +1940,34 @@ _bind_export_from_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expo
 	}
 }
 
+@(private = "file", require_results)
+_is_entity_name_expr :: proc "contextless" (expr: ast.Expr) -> bool {
+	cur := ast.expr_without_parens(expr)
+	for steps := 0; steps < 32; steps += 1 {
+		#partial switch e in cur {
+		case ^ast.Ident_Ref:
+			return e != nil
+		case ^ast.Static_Member_Expr:
+			if e == nil || e.optional {
+				return false
+			}
+			cur = ast.expr_without_parens(e.object)
+		case:
+			return false
+		}
+	}
+	return false
+}
+
 @(private = "package")
 _bind_export_default_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Export_Default_Declaration, parent_id: syntax.Node_Id) {
 	if decl == nil {
 		return
 	}
 	_record_node(b, decl.id, decl, parent_id)
+	if in_ns, _ := _enclosing_internal_namespace(b, parent_id); in_ns {
+		_emit_binder_error(b, diag.DIAG_T_INVALID_IMPORT_EXPORT, decl.span, "export_decl_in_namespace")
+	}
 	exp_tbl := _ensure_exports(b, b.container_sym) if b.container_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
 
 	switch d in decl.declaration {
@@ -1899,6 +2045,17 @@ _bind_export_default_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.E
 					b.oom = true
 				}
 				_set_node_symbol(b, decl.id, sym_id)
+			} else if _is_entity_name_expr(unwrapped) {
+				sym_id := _declare_in_table(b, exp_tbl, b.container_sym, str.ATOM_DEFAULT, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id)
+				if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+					file        = b.file_id,
+					specifier   = "",
+					export_name = str.ATOM_NONE,
+					kind        = .Default_Export_Ident,
+				}); err != nil {
+					b.oom = true
+				}
+				_set_node_symbol(b, decl.id, sym_id)
 			} else {
 				sym_id := _declare_in_table(b, exp_tbl, b.container_sym, str.ATOM_DEFAULT, {.Export_Value}, {.Export_Value}, decl.id)
 				_set_node_symbol(b, decl.id, sym_id)
@@ -1913,6 +2070,9 @@ _bind_export_all_decl :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Expor
 		return
 	}
 	_record_node(b, decl.id, decl, parent_id)
+	if in_ns, _ := _enclosing_internal_namespace(b, parent_id); in_ns {
+		_emit_binder_error(b, diag.DIAG_T_INVALID_IMPORT_EXPORT, decl.span, "export_decl_in_namespace")
+	}
 	spec := ""
 	if decl.source != nil {
 		_record_node(b, decl.source.id, decl.source, decl.id)
@@ -1980,7 +2140,14 @@ _bind_export_assignment :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_
 	exp_tbl := _ensure_exports(b, b.container_sym) if b.container_sym != SYMBOL_ID_NONE else SYMBOL_TABLE_ID_NONE
 	unwrapped := ast.expr_without_parens(decl.expression)
 	sym_id: Symbol_Id
-	if ir, is_ident := unwrapped.(^ast.Ident_Ref); is_ident && ir != nil {
+	if cls, is_cls := unwrapped.(^ast.Class_Node); is_cls && cls != nil && int(cls.id) < len(b.node_symbol) && b.node_symbol[cls.id] != SYMBOL_ID_NONE {
+		// `export = class { ... }`: bind the export= slot directly to the class symbol so
+		// `import C = require(...)` has both constructor value and instance type meanings.
+		sym_id = b.node_symbol[cls.id]
+		if exp_tbl != SYMBOL_TABLE_ID_NONE {
+			_ = symbol_table_pool_set(&b.pb.tables, exp_tbl, exp_eq_atom, sym_id)
+		}
+	} else if ir, is_ident := unwrapped.(^ast.Ident_Ref); is_ident && ir != nil {
 		if exp_tbl != SYMBOL_TABLE_ID_NONE {
 			sym_id = _declare_in_table(b, exp_tbl, b.container_sym, exp_eq_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id)
 		} else {
@@ -1990,6 +2157,20 @@ _bind_export_assignment :: #force_no_inline proc(b: ^File_Binder, decl: ^ast.Ts_
 			file        = b.file_id,
 			specifier   = "",
 			export_name = _intern_copy(b, ir.name),
+			kind        = .Export_Assignment,
+		}); err != nil {
+			b.oom = true
+		}
+	} else if _is_entity_name_expr(unwrapped) {
+		if exp_tbl != SYMBOL_TABLE_ID_NONE {
+			sym_id = _declare_in_table(b, exp_tbl, b.container_sym, exp_eq_atom, {.Alias}, SYMBOL_EXCLUDES_ALIAS, decl.id)
+		} else {
+			sym_id = _new_symbol(b, exp_eq_atom, {.Alias}, b.container_sym, Node_Ref{file = b.file_id, node = decl.id})
+		}
+		if err := _pb_symbol_set_alias(b.pb, sym_id, Alias_Info{
+			file        = b.file_id,
+			specifier   = "",
+			export_name = str.ATOM_NONE,
 			kind        = .Export_Assignment,
 		}); err != nil {
 			b.oom = true

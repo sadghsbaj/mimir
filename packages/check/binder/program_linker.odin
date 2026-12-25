@@ -144,33 +144,35 @@ _edge_map_get :: proc "contextless" (m: ^Module_Edge_Map, from_file: File_Id, sp
 // =============================================================================
 
 Program_Binder_Options :: struct {
-	reserve_size:      uint,
-	commit_size:       uint,
-	advise_huge_pages: bool,
-	always_strict:     bool,
+	reserve_size:            uint,
+	commit_size:             uint,
+	advise_huge_pages:       bool,
+	always_strict:           bool,
+	allow_synthetic_default: bool,
 }
 
 Program_Binder :: struct {
-	arena:           arena.Arena,
-	heap_alloc:      mem.Allocator,
-	interner:        str.Interner,
-	tables:          Symbol_Table_Pool,
-	symbols:         [dynamic]Check_Symbol,    // index 0 = SYMBOL_ID_NONE sentinel
-	extra_decls:     [dynamic]Extra_Decl_Node, // index 0 = empty/end sentinel (heap_alloc)
-	alias_infos:     [dynamic]Alias_Info,      // index 0 = not-an-alias sentinel (heap_alloc)
-	files:           [dynamic]File_Bind_Result,
-	globals:         Symbol_Table_Id,
-	umd_globals:     Symbol_Table_Id, // lazily allocated for `export as namespace Foo`
-	ambient_modules: Symbol_Table_Id, // interned specifier str.Atom -> Symbol_Id
-	module_edges:    Module_Edge_Map,
-	scratch_fb:      Flow_Builder,
-	scratch_scopes:  [dynamic]Lexical_Scope,
-	has_scratch_fb:  bool,
-	always_strict:         bool,
-	diags:                 ^diag.Diag_Bag,
-	linked:                bool,
-	frozen:                bool,
-	has_type_only_aliases: bool,
+	arena:                   arena.Arena,
+	heap_alloc:              mem.Allocator,
+	interner:                str.Interner,
+	tables:                  Symbol_Table_Pool,
+	symbols:                 [dynamic]Check_Symbol,    // index 0 = SYMBOL_ID_NONE sentinel
+	extra_decls:             [dynamic]Extra_Decl_Node, // index 0 = empty/end sentinel (heap_alloc)
+	alias_infos:             [dynamic]Alias_Info,      // index 0 = not-an-alias sentinel (heap_alloc)
+	files:                   [dynamic]File_Bind_Result,
+	globals:                 Symbol_Table_Id,
+	umd_globals:             Symbol_Table_Id, // lazily allocated for `export as namespace Foo`
+	ambient_modules:         Symbol_Table_Id, // interned specifier str.Atom -> Symbol_Id
+	module_edges:            Module_Edge_Map,
+	scratch_fb:              Flow_Builder,
+	scratch_scopes:          [dynamic]Lexical_Scope,
+	has_scratch_fb:          bool,
+	always_strict:           bool,
+	allow_synthetic_default: bool,
+	diags:                   ^diag.Diag_Bag,
+	linked:                  bool,
+	frozen:                  bool,
+	has_type_only_aliases:   bool,
 }
 
 @(require_results)
@@ -184,6 +186,7 @@ program_binder_init :: proc(
 	pb.heap_alloc = allocator
 	pb.diags = diags
 	pb.always_strict = opts.always_strict
+	pb.allow_synthetic_default = opts.allow_synthetic_default
 
 	reserve_size := opts.reserve_size if opts.reserve_size > 0 else 1 * mem.Megabyte
 	if a_err := arena.init(&pb.arena, arena.Arena_Options{
@@ -825,15 +828,21 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 					continue
 				}
 			}
-			// Fallback: merge into existing ambient module (following re-export aliases) or register new ambient module.
+			// Fallback: merge into existing ambient module (following re-export aliases).
+			// In non-declaration external modules (`.ts`), an unresolved `declare module "spec"`
+			// is an invalid augmentation (TS2664) and must NOT register a new ambient module.
+			// In `.d.ts` files (e.g. `env.d.ts` with `export {}; declare module "virtual:*"`),
+			// allow registering new ambient/wildcard modules for real-world bundler compatibility.
 			if existing_amb := get_ambient_module(pb, entry.specifier); existing_amb != SYMBOL_ID_NONE {
 				if err := _merge_module_augmentation(pb, FILE_ID_NONE, existing_amb, entry.symbol_id); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := _register_ambient_module(pb, entry.specifier, entry.symbol_id); err != nil {
-				return err
+			if f.is_declaration_file {
+				if err := _register_ambient_module(pb, entry.specifier, entry.symbol_id); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -927,6 +936,24 @@ _merge_module_augmentation :: proc(
 		}
 
 		eq_atom, has_eq := str.interner_lookup(&pb.interner, "export=")
+		// Resolve `export = <Namespace>` target once so new augmented members merge directly
+		// into the exported namespace/function+namespace/class+namespace (`augmentExportEquals3/4.ts`).
+		eq_target_id := SYMBOL_ID_NONE
+		if target_file_id != FILE_ID_NONE {
+			if tf := get_file(pb, target_file_id); tf != nil && tf.export_assignment != SYMBOL_ID_NONE {
+				rstate: _Resolve_State
+				eq_target_id = _resolve_export_assignment_target(pb, tf.export_assignment, &rstate)
+			}
+		} else if has_eq {
+			target_exports := pb.symbols[target_mod_id].exports
+			if target_exports != SYMBOL_TABLE_ID_NONE {
+				if eq_sym, has_eq_sym := symbol_table_pool_get(&pb.tables, target_exports, eq_atom); has_eq_sym {
+					rstate: _Resolve_State
+					eq_target_id = _resolve_export_assignment_target(pb, eq_sym, &rstate)
+				}
+			}
+		}
+
 		aug_count := len(symbol_table_pool_entries(&pb.tables, aug_exports))
 		for idx in 0 ..< aug_count {
 			// Re-fetch entry on each iteration in case `pb.tables` grows during merge.
@@ -948,15 +975,10 @@ _merge_module_augmentation :: proc(
 				if target_exports != SYMBOL_TABLE_ID_NONE {
 					if direct, ok := symbol_table_pool_get(&pb.tables, target_exports, entry.key); ok {
 						existing_id = get_canonical_symbol(pb, direct)
-					} else if has_eq && entry.key != str.ATOM_DEFAULT && entry.key != eq_atom {
-						if eq_sym, has_eq_sym := symbol_table_pool_get(&pb.tables, target_exports, eq_atom); has_eq_sym {
-							rstate: _Resolve_State
-							if eq_target_id := _resolve_export_assignment_target(pb, eq_sym, &rstate); eq_target_id != SYMBOL_ID_NONE {
-								if eq_target := get_symbol(pb, eq_target_id); eq_target != nil && eq_target.exports != SYMBOL_TABLE_ID_NONE {
-									if exp_id, found := symbol_table_pool_get(&pb.tables, eq_target.exports, entry.key); found {
-										existing_id = get_canonical_symbol(pb, exp_id)
-									}
-								}
+					} else if eq_target_id != SYMBOL_ID_NONE && entry.key != str.ATOM_DEFAULT && (!has_eq || entry.key != eq_atom) {
+						if eq_target := get_symbol(pb, eq_target_id); eq_target != nil && eq_target.exports != SYMBOL_TABLE_ID_NONE {
+							if exp_id, found := symbol_table_pool_get(&pb.tables, eq_target.exports, entry.key); found {
+								existing_id = get_canonical_symbol(pb, exp_id)
 							}
 						}
 					}
@@ -964,22 +986,64 @@ _merge_module_augmentation :: proc(
 			}
 
 			if existing_id != SYMBOL_ID_NONE {
+				raw_existing := get_symbol(pb, existing_id)
+				was_type_only_alias := raw_existing != nil && symbol_is_type_only_alias(raw_existing)
+				src_has_value := false
+				if src_sym := get_symbol(pb, src_sym_id); src_sym != nil && (src_sym.flags & SYMBOL_VALUE_MASK) != {} {
+					src_has_value = true
+				}
 				// Follow re-export / local-export alias chains (e.g. `export { a4 as Assertion } from './chunk'`)
 				// so the augmentation merges directly into the canonical original declaration symbol.
 				astate: _Resolve_State
 				if resolved, ok := _resolve_alias_rec(pb, existing_id, &astate); ok && resolved != SYMBOL_ID_NONE {
 					existing_id = get_canonical_symbol(pb, resolved)
 				}
+				// If a value augmentation targets a `export type { X }` re-export slot (`mergeSymbolRexportFunction.ts`)
+				// whose original symbol carries incompatible value flags (e.g. `export declare function Row()`
+				// vs augmented `const Row: () => void`), bind the value augmentation directly onto the
+				// augmented module's export slot instead of emitting a false cross-module duplicate error.
+				if was_type_only_alias && src_has_value {
+					ex_sym := get_symbol(pb, existing_id)
+					src_sym := get_symbol(pb, src_sym_id)
+					if ex_sym != nil && src_sym != nil && !check_symbol_flags_can_merge(ex_sym.flags, src_sym.flags) {
+						target_exports := pb.symbols[target_mod_id].exports
+						if target_exports != SYMBOL_TABLE_ID_NONE {
+							if err := symbol_table_pool_set(&pb.tables, target_exports, entry.key, src_sym_id); err != nil {
+								return err
+							}
+						}
+						continue
+					}
+				}
 				if err := _merge_symbols(pb, existing_id, src_sym_id); err != nil {
 					return err
 				}
+				if was_type_only_alias && src_has_value {
+					target_exports := pb.symbols[target_mod_id].exports
+					if target_exports != SYMBOL_TABLE_ID_NONE {
+						_ = symbol_table_pool_set(&pb.tables, target_exports, entry.key, existing_id)
+					}
+				}
 			} else {
-				target_exports := pb.symbols[target_mod_id].exports
-				if err := symbol_table_pool_set(&pb.tables, target_exports, entry.key, src_sym_id); err != nil {
+				// If the target module uses `export = <Namespace>`, add new augmented exports onto
+				// the `export =` target namespace (Pass 5c will also expose them on `target_mod`).
+				dst_owner := target_mod_id
+				if eq_target_id != SYMBOL_ID_NONE && entry.key != str.ATOM_DEFAULT && (!has_eq || entry.key != eq_atom) {
+					dst_owner = eq_target_id
+				}
+				if pb.symbols[dst_owner].exports == SYMBOL_TABLE_ID_NONE {
+					tbl, t_err := symbol_table_pool_alloc(&pb.tables)
+					if t_err != nil {
+						return t_err
+					}
+					pb.symbols[dst_owner].exports = tbl
+				}
+				dst_exports := pb.symbols[dst_owner].exports
+				if err := symbol_table_pool_set(&pb.tables, dst_exports, entry.key, src_sym_id); err != nil {
 					return err
 				}
 				if sym := get_symbol(pb, src_sym_id); sym != nil && sym.parent == SYMBOL_ID_NONE {
-					sym.parent = target_mod_id
+					sym.parent = dst_owner
 				}
 			}
 		}
@@ -2091,6 +2155,20 @@ resolve_name :: proc "contextless" (
 	hash_mul := u32(name) * FIB_HASH_32
 
 	f := get_file(pb, file_id)
+	// Detect whether `node_id` is a qualified (`C.type`) vs unqualified (`B`) type reference.
+	is_qualified_type_ref := false
+	is_unqualified_type_ref := false
+	if f != nil && node_id != syntax.NODE_ID_NONE && int(node_id) < len(f.nodes) &&
+		meaning == (SYMBOL_TYPE_MASK | SYMBOL_NAMESPACE_MASK | {.Alias}) {
+		if tref, is_tref := f.nodes[node_id].(^ast.Ts_Type_Reference); is_tref && tref != nil {
+			if tref.qualified != nil {
+				is_qualified_type_ref = true
+			} else {
+				is_unqualified_type_ref = true
+			}
+		}
+	}
+
 	if f != nil && node_id != syntax.NODE_ID_NONE && int(node_id) < len(f.node_scope) {
 		scopes_ptr := raw_data(f.scopes)
 		scopes_len := len(f.scopes)
@@ -2099,46 +2177,83 @@ resolve_name :: proc "contextless" (
 			sc := scopes_ptr[sc_idx]
 
 			// 1. Check lexical locals of this scope.
+			local_fallback := SYMBOL_ID_NONE
 			if sc.locals != SYMBOL_TABLE_ID_NONE {
 				if sym_id, ok := _resolve_table_get(tables_ptr, tables_len, sc.locals, name, hash_mul); ok {
 					if matched := _resolve_match_symbol(syms_ptr, syms_len, sym_id, meaning); matched != SYMBOL_ID_NONE {
-						return matched
+						msym := &syms_ptr[matched]
+						if is_qualified_type_ref && (msym.flags & (SYMBOL_NAMESPACE_MASK | {.Alias})) == {} {
+							// Qualified type name `C.type` cannot resolve its left container to a pure
+							// class/interface/type-alias/type-parameter (e.g. `class C { prop: C.type }`
+							// with outer `namespace C`). Continue walking enclosing scopes!
+						} else if is_unqualified_type_ref && sc.exports_sym != SYMBOL_ID_NONE &&
+							(msym.flags & (SYMBOL_TYPE_MASK | {.Alias})) == {} {
+							// Unqualified type name `B` inside `namespace A { export interface B {} namespace B {} }`:
+							// check `cont.exports` in this same scope first for a type symbol before falling back.
+							local_fallback = matched
+						} else {
+							return matched
+						}
 					}
 				}
 			}
 
 			// 2. Check container exports on modules & namespaces (including merged namespace exports).
 			if sc.exports_sym != SYMBOL_ID_NONE {
-				if cont := _resolve_canonical_ptr(syms_ptr, syms_len, sc.exports_sym); cont != nil && cont.exports != SYMBOL_TABLE_ID_NONE {
-					if sym_id, ok := _resolve_table_get(tables_ptr, tables_len, cont.exports, name, hash_mul); ok {
-						// Do not leak star-exported or `export = <Namespace>` materialized symbols
-						// into a module's own lexical scope (`export *` / `export =` only export externally).
-						is_foreign_star_export := false
-						if intrinsics.unlikely(
-							(sc.exports_sym == f.module_symbol && (len(f.star_exports) > 0 || f.export_assignment != SYMBOL_ID_NONE)) ||
-							(len(f.ambient_modules) > 0 && sc.exports_sym != f.module_symbol),
-						) {
-							if sym_ptr := _resolve_canonical_ptr(syms_ptr, syms_len, sym_id); sym_ptr != nil {
-								p := sym_ptr.parent
-								if p != SYMBOL_ID_NONE && int(p) < syms_len && syms_ptr[p].merged_into != SYMBOL_ID_NONE {
-									p = _canonicalize_symbol_slow(syms_ptr, syms_len, p)
-								}
-								if sc.exports_sym == f.module_symbol {
-									if p != cont.id {
+				// `default` is an export slot name on external/ambient modules, never a local lexical identifier (TS2304).
+				is_default_on_module := name == str.ATOM_DEFAULT &&
+					(sc.exports_sym == f.module_symbol || len(f.ambient_modules) > 0)
+				if !is_default_on_module {
+					if cont := _resolve_canonical_ptr(syms_ptr, syms_len, sc.exports_sym); cont != nil && cont.exports != SYMBOL_TABLE_ID_NONE {
+						if sym_id, ok := _resolve_table_get(tables_ptr, tables_len, cont.exports, name, hash_mul); ok {
+							// Do not leak star-exported or `export = <Namespace>` materialized symbols
+							// into a module's own lexical scope (`export *` / `export =` only export externally).
+							// Inside a module augmentation (`sc.exports_sym != cont.id`), allow resolving
+							// augmented/re-exported symbols of the target module (`moduleAugmentationDoesInterfaceMergeOfReexport.ts`).
+							is_foreign_star_export := false
+							if intrinsics.unlikely(
+								(sc.exports_sym == f.module_symbol && (len(f.star_exports) > 0 || f.export_assignment != SYMBOL_ID_NONE)) ||
+								(len(f.ambient_modules) > 0 && sc.exports_sym != f.module_symbol),
+							) {
+								if sym_ptr := _resolve_canonical_ptr(syms_ptr, syms_len, sym_id); sym_ptr != nil {
+									p := sym_ptr.parent
+									if p != SYMBOL_ID_NONE && int(p) < syms_len && syms_ptr[p].merged_into != SYMBOL_ID_NONE {
+										p = _canonicalize_symbol_slow(syms_ptr, syms_len, p)
+									}
+									if sc.exports_sym == f.module_symbol {
+										if p != cont.id {
+											is_foreign_star_export = true
+										}
+									} else if sc.exports_sym == cont.id && p != SYMBOL_ID_NONE && p != cont.id {
 										is_foreign_star_export = true
 									}
-								} else if p != SYMBOL_ID_NONE && p != cont.id {
-									is_foreign_star_export = true
 								}
 							}
-						}
-						if !is_foreign_star_export {
-							if matched := _resolve_match_symbol(syms_ptr, syms_len, sym_id, meaning); matched != SYMBOL_ID_NONE {
-								return matched
+							if !is_foreign_star_export {
+								// Inside a merged namespace (`class C { static x } namespace C {}` or
+								// `enum E { a } namespace E {}`), class static members and enum members
+								// are NOT visible as unqualified lexical identifiers (TS2304).
+								sym_ptr := _resolve_canonical_ptr(syms_ptr, syms_len, sym_id)
+								if sym_ptr != nil {
+									eff_flags := sym_ptr.flags
+									if (.Static in eff_flags) || (.Enum_Member in eff_flags) {
+										eff_flags -= {.Property, .Method, .Get_Accessor, .Set_Accessor, .Enum_Member}
+									}
+									if (eff_flags & meaning) != {} ||
+										((.Alias in eff_flags) && _symbol_matches_meaning(sym_ptr, meaning)) {
+										if !(is_qualified_type_ref && (eff_flags & (SYMBOL_NAMESPACE_MASK | {.Alias})) == {}) {
+											return sym_ptr.id
+										}
+									}
+								}
 							}
 						}
 					}
 				}
+			}
+
+			if local_fallback != SYMBOL_ID_NONE {
+				return local_fallback
 			}
 
 			sc_idx = sc.parent
@@ -2175,6 +2290,34 @@ _Resolve_State :: struct {
 	steps:                   int,
 	allow_synthetic_default: bool,
 	crossed_type_only:       bool,
+	hit_cycle:               bool,
+}
+
+// Return true iff resolving `sym_id` as an alias encounters a direct or indirect alias cycle (TS2303).
+@(require_results)
+resolve_alias_is_circular :: proc(
+	pb: ^Program_Binder,
+	sym_id: Symbol_Id,
+	allow_synthetic_default: bool = false,
+) -> bool {
+	if pb == nil || sym_id == SYMBOL_ID_NONE {
+		return false
+	}
+	state := _Resolve_State{
+		allow_synthetic_default = allow_synthetic_default,
+	}
+	_, _ = _resolve_alias_rec(pb, sym_id, &state)
+	return state.hit_cycle
+}
+
+// Exported helper for program-level isolatedModules checks (excluding const-enum-only namespaces).
+@(require_results)
+namespace_decl_is_instantiated :: proc "contextless" (
+	decl: ^ast.Ts_Module_Declaration,
+	nodes: []ast.Ast_Node = nil,
+	parents: []syntax.Node_Id = nil,
+) -> bool {
+	return _is_namespace_instantiated(decl, nodes, parents, 0, false)
 }
 
 // Resolve an exported symbol from `module_file_id` by name, including recursive `export *`
@@ -2245,7 +2388,17 @@ _resolve_module_export_rec :: proc(
 	}
 
 	// 2. ES modules spec: `export *` never re-exports `default`.
+	// Under `allowSyntheticDefaultImports` / `esModuleInterop`, `default` falls back to
+	// `export =` (or the module namespace symbol for `.d.ts` files with named exports).
 	if export_name == str.ATOM_DEFAULT {
+		if pb.allow_synthetic_default || state.allow_synthetic_default {
+			if f.export_assignment != SYMBOL_ID_NONE {
+				return get_canonical_symbol(pb, f.export_assignment), false
+			}
+			if f.is_declaration_file && f.module_symbol != SYMBOL_ID_NONE {
+				return get_canonical_symbol(pb, f.module_symbol), false
+			}
+		}
 		return SYMBOL_ID_NONE, false
 	}
 
@@ -2373,6 +2526,7 @@ _resolve_alias_rec :: proc(
 
 		for v in state.visited_syms {
 			if v == cur {
+				state.hit_cycle = true
 				return SYMBOL_ID_NONE, false
 			}
 		}
@@ -2401,25 +2555,160 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 		return sym.id
 
 	case .Named_Import, .Re_Export:
-		return _lookup_external_export(pb, info.file, info.specifier, info.export_name, state, false)
+		allow_def := info.export_name == str.ATOM_DEFAULT && (pb.allow_synthetic_default || state.allow_synthetic_default)
+		return _lookup_external_export(pb, info.file, info.specifier, info.export_name, state, allow_def)
 
 	case .Default_Import:
-		return _lookup_external_export(pb, info.file, info.specifier, info.export_name, state, state.allow_synthetic_default)
+		return _lookup_external_export(pb, info.file, info.specifier, info.export_name, state, pb.allow_synthetic_default || state.allow_synthetic_default)
 
-	case .Namespace_Import, .Namespace_Export:
+	case .Namespace_Import:
+		// Under classic TypeScript (`esModuleInterop: false`), `import * as X from "mod"` targeting
+		// a CJS module with `export = Target` aliases `Target` directly (preserving both type & value
+		// meanings, e.g. `transformNestedGeneratorsWithTry.ts`). Under `esModuleInterop: true`, it
+		// resolves to the module namespace object (which exposes `.default` and copied properties).
+		return _lookup_external_module_symbol(pb, info.file, info.specifier, !pb.allow_synthetic_default)
+
+	case .Namespace_Export:
 		return _lookup_external_module_symbol(pb, info.file, info.specifier, false)
 
 	case .Require_Import:
 		return _lookup_external_module_symbol(pb, info.file, info.specifier, true)
 
-	case .Local_Export, .Default_Export_Ident, .Export_Assignment:
+	case .Local_Export:
 		f := get_file(pb, info.file)
 		if f == nil || f.program == nil {
 			return SYMBOL_ID_NONE
 		}
+		// TS2661: `export { X }` inside an external module or ambient external module (`declare module "m"`)
+		// can ONLY reference a declaration local to that module. Inside an internal `declare namespace NS`,
+		// however, `export { X }` CAN reference outer-scope declarations (`namespacesWithTypeAliasOnlyExportsMerge.ts`).
+		if sym.parent != SYMBOL_ID_NONE && sym.parent != f.module_symbol {
+			pmod := get_symbol(pb, get_canonical_symbol(pb, sym.parent))
+			is_ambient_external_mod := false
+			if pmod != nil && symbol_has_decls(pmod) && pmod.first_decl.file == info.file && int(pmod.first_decl.node) < len(f.nodes) {
+				if md, is_md := f.nodes[pmod.first_decl.node].(^ast.Ts_Module_Declaration); is_md && md != nil {
+					if _, is_str := md.name.(^ast.String_Literal); is_str {
+						is_ambient_external_mod = true
+					}
+				}
+			}
+			if pmod != nil {
+				if symbol_has_decls(pmod) && pmod.first_decl.file == info.file && int(pmod.first_decl.node) < len(f.node_locals) {
+					if locals := f.node_locals[pmod.first_decl.node]; locals != SYMBOL_TABLE_ID_NONE {
+						if found, ok := symbol_table_pool_get(&pb.tables, locals, info.export_name); ok {
+							canon := get_canonical_symbol(pb, found)
+							if canon != sym.id {
+								return canon
+							}
+						}
+					}
+				}
+				if pmod.exports != SYMBOL_TABLE_ID_NONE {
+					if found, ok := symbol_table_pool_get(&pb.tables, pmod.exports, info.export_name); ok {
+						canon := get_canonical_symbol(pb, found)
+						if canon != sym.id {
+							return canon
+						}
+					}
+				}
+			}
+			if is_ambient_external_mod {
+				return SYMBOL_ID_NONE
+			}
+			// Internal `declare namespace`: fall through to enclosing scopes & globals.
+			if symbol_has_decls(sym) {
+				cur_node := sym.first_decl.node
+				for steps := 0; steps < 64 && cur_node != syntax.NODE_ID_NONE && int(cur_node) < len(f.parents); steps += 1 {
+					parent_node := f.parents[cur_node]
+					if parent_node == syntax.NODE_ID_NONE || int(parent_node) >= len(f.node_locals) {
+						break
+					}
+					if locals := f.node_locals[parent_node]; locals != SYMBOL_TABLE_ID_NONE {
+						if found, ok := symbol_table_pool_get(&pb.tables, locals, info.export_name); ok {
+							canon := get_canonical_symbol(pb, found)
+							if canon != sym.id {
+								return canon
+							}
+						}
+					}
+					cur_node = parent_node
+				}
+			}
+			if f.module_symbol != SYMBOL_ID_NONE {
+				if mod := get_symbol(pb, get_canonical_symbol(pb, f.module_symbol)); mod != nil && mod.exports != SYMBOL_TABLE_ID_NONE {
+					if found, ok := symbol_table_pool_get(&pb.tables, mod.exports, info.export_name); ok {
+						canon := get_canonical_symbol(pb, found)
+						if canon != sym.id {
+							return canon
+						}
+					}
+				}
+			}
+			if found, ok := symbol_table_pool_get(&pb.tables, pb.globals, info.export_name); ok {
+				canon := get_canonical_symbol(pb, found)
+				if canon != sym.id {
+					return canon
+				}
+			}
+			return SYMBOL_ID_NONE
+		}
+		if locals := f.node_locals[f.program.id]; locals != SYMBOL_TABLE_ID_NONE {
+			if found, ok := symbol_table_pool_get(&pb.tables, locals, info.export_name); ok {
+				canon := get_canonical_symbol(pb, found)
+				if canon != sym.id {
+					return canon
+				}
+			}
+		}
+		if f.module_symbol != SYMBOL_ID_NONE {
+			if mod := get_symbol(pb, get_canonical_symbol(pb, f.module_symbol)); mod != nil && mod.exports != SYMBOL_TABLE_ID_NONE {
+				if found, ok := symbol_table_pool_get(&pb.tables, mod.exports, info.export_name); ok {
+					canon := get_canonical_symbol(pb, found)
+					if canon != sym.id {
+						if fs := get_symbol(pb, canon); fs != nil && get_canonical_symbol(pb, fs.parent) == mod.id {
+							return canon
+						}
+					}
+				}
+			}
+		}
+		return SYMBOL_ID_NONE
+
+	case .Default_Export_Ident, .Export_Assignment:
+		f := get_file(pb, info.file)
+		if f == nil || f.program == nil {
+			return SYMBOL_ID_NONE
+		}
+		// Qualified entity-name `export default A.B` / `export = foo.bar.X` (`export_name == ATOM_NONE`).
+		if info.export_name == str.ATOM_NONE && symbol_has_decls(sym) {
+			decl_ref := sym.first_decl
+			if decl_ref.node != syntax.NODE_ID_NONE && int(decl_ref.node) < len(f.nodes) {
+				target_expr: ast.Expr
+				#partial switch d in f.nodes[decl_ref.node] {
+				case ^ast.Export_Default_Declaration:
+					if d != nil {
+						if ex, ok := d.declaration.(ast.Expr); ok {
+							target_expr = ex
+						}
+					}
+				case ^ast.Ts_Export_Assignment:
+					if d != nil {
+						target_expr = d.expression
+					}
+				}
+				if target_expr != nil {
+					res := _resolve_entity_member_expr(pb, decl_ref.file, decl_ref.node, target_expr, state)
+					if res != SYMBOL_ID_NONE && res != sym.id {
+						return res
+					}
+				}
+			}
+			return SYMBOL_ID_NONE
+		}
 		// Walk enclosing `node_locals` scopes first (covers both ambient modules
-		// `declare module "x" { ... export default/export {}/export = foo; }` and top-level Program locals),
+		// `declare module "x" { ... export default/export = foo; }` and top-level Program locals),
 		// then parent ambient module exports when inside a nested module block.
+		local_cand := SYMBOL_ID_NONE
 		if symbol_has_decls(sym) {
 			cur_node := sym.first_decl.node
 			for steps := 0; steps < 64 && cur_node != syntax.NODE_ID_NONE && int(cur_node) < len(f.parents); steps += 1 {
@@ -2431,12 +2720,31 @@ _resolve_alias_step :: proc(pb: ^Program_Binder, sym: ^Check_Symbol, state: ^_Re
 					if found, ok := symbol_table_pool_get(&pb.tables, locals, info.export_name); ok {
 						canon := get_canonical_symbol(pb, found)
 						if canon != sym.id {
-							return canon
+							local_cand = canon
+							break
 						}
 					}
 				}
 				cur_node = parent_node
 			}
+		}
+		if local_cand != SYMBOL_ID_NONE {
+			// If `local_cand` is type-only (e.g. non-exported `interface MyFunction`) and
+			// `module_symbol.exports` ALSO has an own value export `export const MyFunction`,
+			// prefer the value export (`importElisionExportNonExportAndDefault.ts`)!
+			if lsym := get_symbol(pb, local_cand); lsym != nil && (lsym.flags & SYMBOL_VALUE_MASK) == {} && f.module_symbol != SYMBOL_ID_NONE {
+				if mod := get_symbol(pb, get_canonical_symbol(pb, f.module_symbol)); mod != nil && mod.exports != SYMBOL_TABLE_ID_NONE {
+					if exp_id, has_exp := symbol_table_pool_get(&pb.tables, mod.exports, info.export_name); has_exp {
+						exp_canon := get_canonical_symbol(pb, exp_id)
+						if exp_canon != sym.id && exp_canon != local_cand {
+							if esym := get_symbol(pb, exp_canon); esym != nil && get_canonical_symbol(pb, esym.parent) == mod.id && (esym.flags & SYMBOL_VALUE_MASK) != {} {
+								return exp_canon
+							}
+						}
+					}
+				}
+			}
+			return local_cand
 		}
 		if sym.parent != SYMBOL_ID_NONE && sym.parent != f.module_symbol {
 			if pmod := get_symbol(pb, get_canonical_symbol(pb, sym.parent)); pmod != nil && pmod.exports != SYMBOL_TABLE_ID_NONE {
@@ -2672,6 +2980,83 @@ _resolve_qualified_entity :: proc(
 		return SYMBOL_ID_NONE
 	}
 	return get_canonical_symbol(pb, member_id)
+}
+
+@(private = "file", require_results)
+_resolve_entity_member_expr :: proc(
+	pb: ^Program_Binder,
+	file_id: File_Id,
+	context_node: syntax.Node_Id,
+	expr: ast.Expr,
+	state: ^_Resolve_State,
+) -> Symbol_Id {
+	if expr == nil || state.depth >= MAX_LINK_RESOLVE_DEPTH || state.steps >= MAX_LINK_RESOLVE_STEPS {
+		return SYMBOL_ID_NONE
+	}
+	state.depth += 1
+	defer state.depth -= 1
+	state.steps += 1
+
+	inner := ast.expr_without_parens(expr)
+	#partial switch e in inner {
+	case ^ast.Ident_Ref:
+		if e == nil {
+			return SYMBOL_ID_NONE
+		}
+		atom, ok := str.interner_lookup(&pb.interner, e.name)
+		if !ok {
+			return SYMBOL_ID_NONE
+		}
+		return resolve_name(pb, file_id, context_node, atom, SYMBOL_NAMESPACE_MASK | SYMBOL_VALUE_MASK | SYMBOL_TYPE_MASK | {.Alias})
+	case ^ast.Static_Member_Expr:
+		if e == nil || e.optional {
+			return SYMBOL_ID_NONE
+		}
+		obj := ast.expr_without_parens(e.object)
+		if ir, is_ir := obj.(^ast.Ident_Ref); is_ir && ir != nil && ir.name == "globalThis" {
+			left_chk := SYMBOL_ID_NONE
+			if gt_atom, ok := str.interner_lookup(&pb.interner, "globalThis"); ok {
+				left_chk = resolve_name(pb, file_id, context_node, gt_atom, SYMBOL_NAMESPACE_MASK | SYMBOL_VALUE_MASK | {.Alias})
+			}
+			is_gt_global := left_chk == SYMBOL_ID_NONE
+			if !is_gt_global {
+				if ls := get_symbol(pb, get_canonical_symbol(pb, left_chk)); ls != nil &&
+					ls.parent == SYMBOL_ID_NONE && (.Ambient in ls.flags) && ls.exports == SYMBOL_TABLE_ID_NONE {
+					is_gt_global = true
+				}
+			}
+			if is_gt_global {
+				if right_atom, ok := str.interner_lookup(&pb.interner, e.property.name); ok {
+					if g_sym, found := symbol_table_pool_get(&pb.tables, pb.globals, right_atom); found {
+						return get_canonical_symbol(pb, g_sym)
+					}
+				}
+				return SYMBOL_ID_NONE
+			}
+		}
+		left_sym := _resolve_entity_member_expr(pb, file_id, context_node, obj, state)
+		if left_sym == SYMBOL_ID_NONE {
+			return SYMBOL_ID_NONE
+		}
+		if resolved, ok := _resolve_alias_rec(pb, left_sym, state); ok {
+			left_sym = resolved
+		}
+		left_sym = get_canonical_symbol(pb, left_sym)
+		ls := get_symbol(pb, left_sym)
+		if ls == nil || ls.exports == SYMBOL_TABLE_ID_NONE {
+			return SYMBOL_ID_NONE
+		}
+		right_atom, ok := str.interner_lookup(&pb.interner, e.property.name)
+		if !ok {
+			return SYMBOL_ID_NONE
+		}
+		member_id, found := symbol_table_pool_get(&pb.tables, ls.exports, right_atom)
+		if !found {
+			return SYMBOL_ID_NONE
+		}
+		return get_canonical_symbol(pb, member_id)
+	}
+	return SYMBOL_ID_NONE
 }
 
 @(private = "file")
