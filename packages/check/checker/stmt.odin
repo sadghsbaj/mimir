@@ -2374,6 +2374,12 @@ _verify_module_has_export :: proc(
 		if export_name == "default" && (c.opts.module == .Node16 || c.opts.module == .NodeNext) && !_file_is_esm_format(c, target_file) {
 			return binder.SYMBOL_ID_NONE
 		}
+		if export_name != "default" {
+			prop_atom := atom if has_atom else intern_str(c, export_name)
+			if _, eq_ok := _resolve_module_export_equals_property(c, target_file, binder.SYMBOL_ID_NONE, prop_atom); eq_ok {
+				return binder.SYMBOL_ID_NONE
+			}
+		}
 		emit_diag(c, file_id, span, diag.DIAG_T_MODULE_NO_EXPORT, "module_no_export", spec, export_name)
 		return binder.SYMBOL_ID_NONE
 	}
@@ -2384,6 +2390,12 @@ _verify_module_has_export :: proc(
 			if mod.exports != binder.SYMBOL_TABLE_ID_NONE && has_atom {
 				if sym, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, atom); found {
 					return sym
+				}
+			}
+			if export_name != "default" {
+				prop_atom := atom if has_atom else intern_str(c, export_name)
+				if _, eq_ok := _resolve_module_export_equals_property(c, binder.FILE_ID_NONE, canon_mod, prop_atom); eq_ok {
+					return binder.SYMBOL_ID_NONE
 				}
 			}
 			// Shorthand ambient module (`declare module "jquery";` with body == nil):

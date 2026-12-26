@@ -1182,7 +1182,7 @@ _infer_to_mapped_type_with_constraint :: proc(
 			_infer_from_types(c, state, ct.TYPE_ANY, tmpl)
 			return
 		}
-		if s_val, has_idx := get_index_value_of_type(c, source, con); has_idx {
+		if s_val, has_idx := _infer_index_value_of_source(c, source, con); has_idx {
 			_infer_from_types(c, state, s_val, tmpl)
 			return
 		}
@@ -2679,7 +2679,7 @@ _infer_to_object :: proc(
 		}
 		if source == ct.TYPE_ANY {
 			_infer_from_types(c, state, ct.TYPE_ANY, t_idx.value_type)
-		} else if s_val, has_idx := get_index_value_of_type(c, source, t_idx.key_type); has_idx {
+		} else if s_val, has_idx := _infer_index_value_of_source(c, source, t_idx.key_type); has_idx {
 			_infer_from_types(c, state, s_val, t_idx.value_type)
 		} else if t_idx.key_type == ct.TYPE_STRING {
 			// Named interfaces (e.g. `ArrayLike<T>`) have NO implicit string index signature in TS;
@@ -2689,6 +2689,143 @@ _infer_to_object :: proc(
 			}
 		}
 	}
+}
+
+// Look up the index value type of `source` for `key_type` during generic inference,
+// including numeric index signatures of `.Tuple` types (e.g. `as const` tuples against
+// `ArrayLike<T>` / `{ [n: number]: T }` / `Record<number, T>`), tuple-constrained
+// `Type_Parameter`s (preserving `T[number]`), and intersections/unions containing tuples.
+@(private = "file", require_results)
+_infer_index_value_of_source :: proc(
+	c: ^Checker,
+	source, key_type: ct.Type_Id,
+) -> (ct.Type_Id, bool) {
+	if s_val, has_idx := get_index_value_of_type(c, source, key_type); has_idx {
+		return s_val, true
+	}
+	if key_type != ct.TYPE_NUMBER {
+		return ct.TYPE_NONE, false
+	}
+	return _infer_tuple_number_index_value(c, source, 0)
+}
+
+@(private = "file", require_results)
+_infer_tuple_number_index_value :: proc(
+	c: ^Checker,
+	source: ct.Type_Id,
+	depth: int,
+) -> (ct.Type_Id, bool) {
+	if depth >= 8 || source == ct.TYPE_NONE {
+		return ct.TYPE_NONE, false
+	}
+	h := ct.store_header(&c.store, source)
+	if h == nil {
+		return ct.TYPE_NONE, false
+	}
+	#partial switch h.kind {
+	case .Tuple:
+		return _tuple_element_union(c, source), true
+	case .Type_Parameter:
+		if s_con := get_base_constraint_type(c, source); s_con != ct.TYPE_NONE && s_con != source {
+			if _is_tuple_constraint(c, s_con) {
+				elem_ia, _ := ct.make_indexed_access_type(&c.store, source, ct.TYPE_NUMBER)
+				return elem_ia, true
+			}
+			if vt, ok := _infer_tuple_number_index_value(c, s_con, depth + 1); ok {
+				return vt, true
+			}
+		}
+	case .Substitution:
+		if sub := ct.store_substitution(&c.store, source); sub != nil && sub.base_type != source {
+			return _infer_tuple_number_index_value(c, sub.base_type, depth + 1)
+		}
+	case .Conditional:
+		if bc := get_conditional_base_constraint(c, source); bc != ct.TYPE_NONE && bc != source {
+			return _infer_tuple_number_index_value(c, bc, depth + 1)
+		}
+	case .Intersection:
+		inter := ct.store_intersection(&c.store, source)
+		if inter == nil || len(inter.types) == 0 {
+			return ct.TYPE_NONE, false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(inter.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		if len(members) != len(inter.types) {
+			c.oom = true
+			return ct.TYPE_NONE, false
+		}
+		v_stack: [16]ct.Type_Id = ---
+		vals, v_heap := _stack_or_heap_alloc(ct.Type_Id, v_stack[:], len(members), c.heap_alloc)
+		defer if v_heap {
+			delete(vals, c.heap_alloc)
+		}
+		if len(vals) != len(members) {
+			c.oom = true
+			return ct.TYPE_NONE, false
+		}
+		val_len := 0
+		for m in members {
+			if vt, ok := _infer_tuple_number_index_value(c, m, depth + 1); ok {
+				vals[val_len] = vt
+				val_len += 1
+			}
+		}
+		if val_len == 0 {
+			return ct.TYPE_NONE, false
+		}
+		if val_len == 1 {
+			return vals[0], true
+		}
+		res, _ := ct.make_intersection(&c.store, vals[:val_len])
+		return res, true
+	case .Union:
+		u := ct.store_union(&c.store, source)
+		if u == nil || len(u.types) == 0 {
+			return ct.TYPE_NONE, false
+		}
+		m_stack: [16]ct.Type_Id = ---
+		members, m_heap := _stack_or_heap_copy(u.types, m_stack[:], c.heap_alloc)
+		defer if m_heap {
+			delete(members, c.heap_alloc)
+		}
+		if len(members) != len(u.types) {
+			c.oom = true
+			return ct.TYPE_NONE, false
+		}
+		v_stack: [16]ct.Type_Id = ---
+		vals, v_heap := _stack_or_heap_alloc(ct.Type_Id, v_stack[:], len(members), c.heap_alloc)
+		defer if v_heap {
+			delete(vals, c.heap_alloc)
+		}
+		if len(vals) != len(members) {
+			c.oom = true
+			return ct.TYPE_NONE, false
+		}
+		val_len := 0
+		for m in members {
+			if m == ct.TYPE_NEVER {
+				continue
+			}
+			if vt, ok := get_index_value_of_type(c, m, ct.TYPE_NUMBER); ok {
+				vals[val_len] = vt
+				val_len += 1
+			} else if vt2, ok2 := _infer_tuple_number_index_value(c, m, depth + 1); ok2 {
+				vals[val_len] = vt2
+				val_len += 1
+			} else {
+				return ct.TYPE_NONE, false
+			}
+		}
+		if val_len == 0 {
+			return ct.TYPE_NONE, false
+		}
+		res, _ := ct.make_union(&c.store, vals[:val_len])
+		return res, true
+	}
+	return ct.TYPE_NONE, false
 }
 
 @(private = "file", require_results)

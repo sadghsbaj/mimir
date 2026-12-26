@@ -138,6 +138,20 @@ get_type_of_symbol :: proc(c: ^Checker, sym_id_in: binder.Symbol_Id) -> ct.Type_
 			c.symbol_types[sym_id] = ct.TYPE_ANY
 			return ct.TYPE_ANY
 		}
+		// Fallback for named imports / re-exports targeting value-typed `export =` modules
+		// (e.g. `import { join, extname } from "node:path"` where `const path: path.PlatformPath; export = path;`,
+		// or `export = Class` static members / `export * from` such modules).
+		if !c.resolving_value[sym_id] {
+			c.resolving_value[sym_id] = true
+			eq_prop, eq_ok := _resolve_alias_export_equals_property(c, sym)
+			c.resolving_value[sym_id] = false
+			if eq_ok {
+				if _can_cache_symbol_result(c, hits_before, eq_prop.type_id) {
+					c.symbol_types[sym_id] = eq_prop.type_id
+				}
+				return eq_prop.type_id
+			}
+		}
 		// Fallback for qualified entity-name `export default obj.prop` / `export = obj.prop`
 		// where `obj` is a runtime variable rather than a namespace/class/enum symbol.
 		if ak := binder.symbol_alias_kind(c.pb, sym); ak == .Default_Export_Ident || ak == .Export_Assignment {
@@ -340,7 +354,7 @@ _compute_value_type_of_symbol :: proc(c: ^Checker, sym: ^binder.Check_Symbol) ->
 	}
 	if .Property in flags || .Method in flags || (flags & binder.SYMBOL_ACCESSOR_MASK) != {} {
 		if sym.parent != binder.SYMBOL_ID_NONE {
-			parent_t := get_declared_type_of_symbol(c, sym.parent)
+			parent_t := get_type_of_symbol(c, sym.parent) if (.Static in flags) else get_declared_type_of_symbol(c, sym.parent)
 			if prop, ok := get_property_of_type(c, parent_t, sym.name); ok {
 				return prop.type_id
 			}
@@ -1867,6 +1881,10 @@ _build_namespace_value_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 		_populate_star_exports_into_object(c, obj_id, ref.file, &visited_files)
 	}
 
+	// Also propagate value-typed `export =` properties re-exported through `export * from "..."`
+	// (e.g. `export * from "node:path"` -> `import * as p from "./reexport"; p.join(...)`).
+	_populate_star_export_equals_into_namespace(c, obj_id, sym, is_es_module, mod_file_id)
+
 	// Under Node16/NodeNext, importing a CJS file via `import * as ns from './a.cjs'`
 	// exposes `ns.default` pointing to the CJS module exports object itself (even if the CJS
 	// file also has an `export default` property, `ns.default.a` accesses the CJS exports!).
@@ -1892,7 +1910,7 @@ _build_namespace_value_type :: proc(c: ^Checker, sym: ^binder.Check_Symbol) -> c
 }
 
 @(private = "file")
-_copy_type_props_onto_namespace :: proc(c: ^Checker, dst_obj: ct.Type_Id, src_t: ct.Type_Id, depth: int = 0) {
+_copy_type_props_onto_namespace :: proc(c: ^Checker, dst_obj: ct.Type_Id, src_t: ct.Type_Id, depth: int = 0, skip_default: bool = false) {
 	if src_t == ct.TYPE_NONE || src_t == ct.TYPE_ANY || src_t == ct.TYPE_ERROR || depth >= 4 {
 		return
 	}
@@ -1913,6 +1931,9 @@ _copy_type_props_onto_namespace :: proc(c: ^Checker, dst_obj: ct.Type_Id, src_t:
 			delete(props, c.heap_alloc)
 		}
 		for p in props {
+			if skip_default && p.name == str.ATOM_DEFAULT {
+				continue
+			}
 			if _, exists := ct.object_find_prop(&c.store, ct.store_object(&c.store, dst_obj), p.name); !exists {
 				np := p
 				np.flags += {.Readonly}
@@ -1927,7 +1948,447 @@ _copy_type_props_onto_namespace :: proc(c: ^Checker, dst_obj: ct.Type_Id, src_t:
 				delete(members, c.heap_alloc)
 			}
 			for m in members {
-				_copy_type_props_onto_namespace(c, dst_obj, m, depth + 1)
+				_copy_type_props_onto_namespace(c, dst_obj, m, depth + 1, skip_default)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_Export_Eq_Prop_State :: struct {
+	visited_files: [dynamic; 32]binder.File_Id,
+	visited_syms:  [dynamic; 32]binder.Symbol_Id,
+	depth:         int,
+}
+
+@(private = "file", require_results)
+_lookup_export_equals_value_prop :: proc(
+	c: ^Checker,
+	eq_t: ct.Type_Id,
+	export_name: str.Atom,
+) -> (ct.Prop_Info, bool) {
+	if eq_t == ct.TYPE_NONE || eq_t == ct.TYPE_ERROR || eq_t == ct.TYPE_NEVER ||
+		eq_t == ct.TYPE_VOID || eq_t == ct.TYPE_UNDEFINED || eq_t == ct.TYPE_NULL {
+		return {}, false
+	}
+	if eq_t == ct.TYPE_ANY {
+		return ct.Prop_Info{name = export_name, type_id = ct.TYPE_ANY}, true
+	}
+	h := ct.store_header(&c.store, eq_t)
+	if h == nil {
+		return {}, false
+	}
+	#partial switch h.kind {
+	case .Object, .Intersection, .Union, .Mapped, .Conditional, .Indexed_Access, .Substitution, .Type_Parameter:
+		return get_property_of_type(c, eq_t, export_name)
+	}
+	return {}, false
+}
+
+// Resolve a named value export from a module whose value is defined by `export = expr`
+// (e.g. `const path: path.PlatformPath; export = path;` or `class C { static f(): void } export = C;`),
+// traversing `export * from "..."` chains with cycle protection.
+@(private = "package", require_results)
+_resolve_module_export_equals_property :: proc(
+	c: ^Checker,
+	target_file: binder.File_Id,
+	amb_mod: binder.Symbol_Id,
+	export_name: str.Atom,
+) -> (ct.Prop_Info, bool) {
+	state: _Export_Eq_Prop_State
+	return _resolve_module_export_equals_property_rec(c, target_file, amb_mod, export_name, &state)
+}
+
+@(private = "file", require_results)
+_resolve_module_export_equals_property_rec :: proc(
+	c: ^Checker,
+	target_file: binder.File_Id,
+	amb_mod: binder.Symbol_Id,
+	export_name: str.Atom,
+	state: ^_Export_Eq_Prop_State,
+) -> (ct.Prop_Info, bool) {
+	if state.depth >= 16 || export_name == str.ATOM_NONE || export_name == str.ATOM_DEFAULT {
+		return {}, false
+	}
+	state.depth += 1
+	defer state.depth -= 1
+
+	if target_file != binder.FILE_ID_NONE {
+		for v in state.visited_files {
+			if v == target_file {
+				return {}, false
+			}
+		}
+		if len(state.visited_files) >= cap(state.visited_files) {
+			return {}, false
+		}
+		append(&state.visited_files, target_file)
+		defer _ = pop(&state.visited_files)
+
+		tf := binder.get_file(c.pb, target_file)
+		if tf == nil {
+			return {}, false
+		}
+		if tf.export_assignment != binder.SYMBOL_ID_NONE {
+			eq_t := get_type_of_symbol(c, tf.export_assignment)
+			if prop, ok := _lookup_export_equals_value_prop(c, eq_t, export_name); ok {
+				return prop, true
+			}
+		}
+		for se in tf.star_exports {
+			if se.owner_sym != binder.SYMBOL_ID_NONE || len(se.specifier) == 0 {
+				continue
+			}
+			if sub_fid, has_edge := binder.program_binder_get_module_edge(c.pb, target_file, se.specifier); has_edge {
+				if sf := binder.get_file(c.pb, sub_fid); sf != nil && (sf.module_symbol != binder.SYMBOL_ID_NONE || sf.export_assignment != binder.SYMBOL_ID_NONE) {
+					if prop, ok := _resolve_module_export_equals_property_rec(c, sub_fid, binder.SYMBOL_ID_NONE, export_name, state); ok {
+						return prop, true
+					}
+					continue
+				}
+			}
+			if sub_amb := binder.get_ambient_module(c.pb, se.specifier); sub_amb != binder.SYMBOL_ID_NONE {
+				if prop, ok := _resolve_module_export_equals_property_rec(c, binder.FILE_ID_NONE, sub_amb, export_name, state); ok {
+					return prop, true
+				}
+			}
+		}
+		return {}, false
+	}
+
+	if amb_mod != binder.SYMBOL_ID_NONE {
+		canon_mod := binder.get_canonical_symbol(c.pb, amb_mod)
+		for v in state.visited_syms {
+			if v == canon_mod {
+				return {}, false
+			}
+		}
+		if len(state.visited_syms) >= cap(state.visited_syms) {
+			return {}, false
+		}
+		append(&state.visited_syms, canon_mod)
+		defer _ = pop(&state.visited_syms)
+
+		mod := binder.get_symbol(c.pb, canon_mod)
+		if mod == nil {
+			return {}, false
+		}
+		if mod.exports != binder.SYMBOL_TABLE_ID_NONE {
+			if eq_atom, eq_ok := lookup_pb_atom(c, "export="); eq_ok {
+				if eq_sym, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, eq_atom); found {
+					eq_t := get_type_of_symbol(c, eq_sym)
+					if prop, ok := _lookup_export_equals_value_prop(c, eq_t, export_name); ok {
+						return prop, true
+					}
+				}
+			}
+		}
+		last_file := binder.FILE_ID_NONE
+		it := binder.symbol_decl_iter(c.pb, mod)
+		for ref in binder.symbol_decl_next(&it) {
+			if ref.file == last_file {
+				continue
+			}
+			last_file = ref.file
+			df := binder.get_file(c.pb, ref.file)
+			if df == nil || len(df.star_exports) == 0 {
+				continue
+			}
+			for se in df.star_exports {
+				if se.owner_sym == binder.SYMBOL_ID_NONE || len(se.specifier) == 0 {
+					continue
+				}
+				if binder.get_canonical_symbol(c.pb, se.owner_sym) != canon_mod {
+					continue
+				}
+				if sub_fid, has_edge := binder.program_binder_get_module_edge(c.pb, ref.file, se.specifier); has_edge {
+					if sf := binder.get_file(c.pb, sub_fid); sf != nil && (sf.module_symbol != binder.SYMBOL_ID_NONE || sf.export_assignment != binder.SYMBOL_ID_NONE) {
+						if prop, ok := _resolve_module_export_equals_property_rec(c, sub_fid, binder.SYMBOL_ID_NONE, export_name, state); ok {
+							return prop, true
+						}
+						continue
+					}
+				}
+				if sub_amb := binder.get_ambient_module(c.pb, se.specifier); sub_amb != binder.SYMBOL_ID_NONE {
+					if prop, ok := _resolve_module_export_equals_property_rec(c, binder.FILE_ID_NONE, sub_amb, export_name, state); ok {
+						return prop, true
+					}
+				}
+			}
+		}
+	}
+	return {}, false
+}
+
+// Resolve a named import / re-export / local-export alias chain targeting a value-typed `export =` property.
+@(private = "package", require_results)
+_resolve_alias_export_equals_property :: proc(
+	c: ^Checker,
+	sym_in: ^binder.Check_Symbol,
+) -> (ct.Prop_Info, bool) {
+	if c == nil || sym_in == nil || (.Alias not_in sym_in.flags) {
+		return {}, false
+	}
+	visited: [dynamic; 16]binder.Symbol_Id
+	cur := sym_in
+	for _ in 0 ..< 16 {
+		if cur == nil || (.Alias not_in cur.flags) {
+			return {}, false
+		}
+		for v in visited {
+			if v == cur.id {
+				return {}, false
+			}
+		}
+		if len(visited) >= cap(visited) {
+			return {}, false
+		}
+		append(&visited, cur.id)
+
+		ainfo := binder.symbol_alias_info(c.pb, cur)
+		if ainfo == nil {
+			return {}, false
+		}
+		#partial switch ainfo.kind {
+		case .Local_Export:
+			f := binder.get_file(c.pb, ainfo.file)
+			if f == nil || f.program == nil || ainfo.export_name == str.ATOM_NONE {
+				return {}, false
+			}
+			if locals := f.node_locals[f.program.id]; locals != binder.SYMBOL_TABLE_ID_NONE {
+				if local_sym, ok := binder.symbol_table_pool_get(&c.pb.tables, locals, ainfo.export_name); ok {
+					next_id := binder.get_canonical_symbol(c.pb, local_sym)
+					if next_id != cur.id {
+						cur = binder.get_symbol(c.pb, next_id)
+						continue
+					}
+				}
+			}
+			return {}, false
+
+		case .Named_Import, .Re_Export:
+			if len(ainfo.specifier) == 0 || ainfo.export_name == str.ATOM_NONE || ainfo.export_name == str.ATOM_DEFAULT {
+				return {}, false
+			}
+			target_file, has_edge := binder.program_binder_get_module_edge(c.pb, ainfo.file, ainfo.specifier)
+			if has_edge {
+				if tf := binder.get_file(c.pb, target_file); tf == nil || (tf.module_symbol == binder.SYMBOL_ID_NONE && tf.export_assignment == binder.SYMBOL_ID_NONE) {
+					has_edge = false
+				}
+			}
+			if has_edge {
+				if exp_sym, amb := binder.resolve_module_export(c.pb, target_file, ainfo.export_name, emit_diag = false); !amb && exp_sym != binder.SYMBOL_ID_NONE {
+					next_id := binder.get_canonical_symbol(c.pb, exp_sym)
+					if next_id != cur.id {
+						if next_sym := binder.get_symbol(c.pb, next_id); next_sym != nil && (.Alias in next_sym.flags) {
+							cur = next_sym
+							continue
+						}
+					}
+					return {}, false
+				}
+				return _resolve_module_export_equals_property(c, target_file, binder.SYMBOL_ID_NONE, ainfo.export_name)
+			}
+			amb_mod := binder.get_ambient_module(c.pb, ainfo.specifier)
+			if amb_mod == binder.SYMBOL_ID_NONE && c.prog != nil {
+				if _, matched_sym, ok := program.program_match_ambient_module(c.prog, ainfo.specifier); ok {
+					amb_mod = matched_sym
+				}
+			}
+			if amb_mod != binder.SYMBOL_ID_NONE {
+				canon_amb := binder.get_canonical_symbol(c.pb, amb_mod)
+				if mod := binder.get_symbol(c.pb, canon_amb); mod != nil && mod.exports != binder.SYMBOL_TABLE_ID_NONE {
+					if exp_sym, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, ainfo.export_name); found {
+						next_id := binder.get_canonical_symbol(c.pb, exp_sym)
+						if next_id != cur.id {
+							if next_sym := binder.get_symbol(c.pb, next_id); next_sym != nil && (.Alias in next_sym.flags) {
+								cur = next_sym
+								continue
+							}
+						}
+						return {}, false
+					}
+				}
+				return _resolve_module_export_equals_property(c, binder.FILE_ID_NONE, canon_amb, ainfo.export_name)
+			}
+			return {}, false
+
+		case:
+			return {}, false
+		}
+	}
+	return {}, false
+}
+
+@(private = "file")
+_populate_star_export_equals_into_namespace :: proc(
+	c: ^Checker,
+	dst_obj: ct.Type_Id,
+	sym: ^binder.Check_Symbol,
+	is_es_module: bool,
+	mod_file_id: binder.File_Id,
+) {
+	state: _Export_Eq_Prop_State
+	if is_es_module {
+		if mod_file_id == binder.FILE_ID_NONE {
+			return
+		}
+		f := binder.get_file(c.pb, mod_file_id)
+		if f == nil || len(f.star_exports) == 0 {
+			return
+		}
+		append(&state.visited_files, mod_file_id)
+		for se in f.star_exports {
+			if se.owner_sym != binder.SYMBOL_ID_NONE || se.is_type_only || len(se.specifier) == 0 {
+				continue
+			}
+			if sub_fid, has_edge := binder.program_binder_get_module_edge(c.pb, mod_file_id, se.specifier); has_edge {
+				if sf := binder.get_file(c.pb, sub_fid); sf != nil && (sf.module_symbol != binder.SYMBOL_ID_NONE || sf.export_assignment != binder.SYMBOL_ID_NONE) {
+					_copy_star_export_equals_rec(c, dst_obj, sub_fid, binder.SYMBOL_ID_NONE, &state)
+					continue
+				}
+			}
+			if sub_amb := binder.get_ambient_module(c.pb, se.specifier); sub_amb != binder.SYMBOL_ID_NONE {
+				_copy_star_export_equals_rec(c, dst_obj, binder.FILE_ID_NONE, sub_amb, &state)
+			}
+		}
+		return
+	}
+	if sym == nil || (.Ambient not_in sym.flags) {
+		return
+	}
+	canon_mod := binder.get_canonical_symbol(c.pb, sym.id)
+	append(&state.visited_syms, canon_mod)
+	last_file := binder.FILE_ID_NONE
+	it := binder.symbol_decl_iter(c.pb, sym)
+	for ref in binder.symbol_decl_next(&it) {
+		if ref.file == last_file {
+			continue
+		}
+		last_file = ref.file
+		df := binder.get_file(c.pb, ref.file)
+		if df == nil || len(df.star_exports) == 0 {
+			continue
+		}
+		for se in df.star_exports {
+			if se.owner_sym == binder.SYMBOL_ID_NONE || se.is_type_only || len(se.specifier) == 0 {
+				continue
+			}
+			if binder.get_canonical_symbol(c.pb, se.owner_sym) != canon_mod {
+				continue
+			}
+			if sub_fid, has_edge := binder.program_binder_get_module_edge(c.pb, ref.file, se.specifier); has_edge {
+				if sf := binder.get_file(c.pb, sub_fid); sf != nil && (sf.module_symbol != binder.SYMBOL_ID_NONE || sf.export_assignment != binder.SYMBOL_ID_NONE) {
+					_copy_star_export_equals_rec(c, dst_obj, sub_fid, binder.SYMBOL_ID_NONE, &state)
+					continue
+				}
+			}
+			if sub_amb := binder.get_ambient_module(c.pb, se.specifier); sub_amb != binder.SYMBOL_ID_NONE {
+				_copy_star_export_equals_rec(c, dst_obj, binder.FILE_ID_NONE, sub_amb, &state)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_copy_star_export_equals_rec :: proc(
+	c: ^Checker,
+	dst_obj: ct.Type_Id,
+	target_file: binder.File_Id,
+	amb_mod: binder.Symbol_Id,
+	state: ^_Export_Eq_Prop_State,
+) {
+	if state.depth >= 16 {
+		return
+	}
+	state.depth += 1
+	defer state.depth -= 1
+
+	if target_file != binder.FILE_ID_NONE {
+		for v in state.visited_files {
+			if v == target_file {
+				return
+			}
+		}
+		if len(state.visited_files) >= cap(state.visited_files) {
+			return
+		}
+		append(&state.visited_files, target_file)
+		tf := binder.get_file(c.pb, target_file)
+		if tf == nil {
+			return
+		}
+		if tf.export_assignment != binder.SYMBOL_ID_NONE {
+			eq_t := get_type_of_symbol(c, tf.export_assignment)
+			_copy_type_props_onto_namespace(c, dst_obj, eq_t, 0, true)
+		}
+		for se in tf.star_exports {
+			if se.owner_sym != binder.SYMBOL_ID_NONE || se.is_type_only || len(se.specifier) == 0 {
+				continue
+			}
+			if sub_fid, has_edge := binder.program_binder_get_module_edge(c.pb, target_file, se.specifier); has_edge {
+				if sf := binder.get_file(c.pb, sub_fid); sf != nil && (sf.module_symbol != binder.SYMBOL_ID_NONE || sf.export_assignment != binder.SYMBOL_ID_NONE) {
+					_copy_star_export_equals_rec(c, dst_obj, sub_fid, binder.SYMBOL_ID_NONE, state)
+					continue
+				}
+			}
+			if sub_amb := binder.get_ambient_module(c.pb, se.specifier); sub_amb != binder.SYMBOL_ID_NONE {
+				_copy_star_export_equals_rec(c, dst_obj, binder.FILE_ID_NONE, sub_amb, state)
+			}
+		}
+		return
+	}
+
+	if amb_mod != binder.SYMBOL_ID_NONE {
+		canon_mod := binder.get_canonical_symbol(c.pb, amb_mod)
+		for v in state.visited_syms {
+			if v == canon_mod {
+				return
+			}
+		}
+		if len(state.visited_syms) >= cap(state.visited_syms) {
+			return
+		}
+		append(&state.visited_syms, canon_mod)
+		mod := binder.get_symbol(c.pb, canon_mod)
+		if mod == nil {
+			return
+		}
+		if mod.exports != binder.SYMBOL_TABLE_ID_NONE {
+			if eq_atom, eq_ok := lookup_pb_atom(c, "export="); eq_ok {
+				if eq_sym, found := binder.symbol_table_pool_get(&c.pb.tables, mod.exports, eq_atom); found {
+					eq_t := get_type_of_symbol(c, eq_sym)
+					_copy_type_props_onto_namespace(c, dst_obj, eq_t, 0, true)
+				}
+			}
+		}
+		last_file := binder.FILE_ID_NONE
+		it := binder.symbol_decl_iter(c.pb, mod)
+		for ref in binder.symbol_decl_next(&it) {
+			if ref.file == last_file {
+				continue
+			}
+			last_file = ref.file
+			df := binder.get_file(c.pb, ref.file)
+			if df == nil || len(df.star_exports) == 0 {
+				continue
+			}
+			for se in df.star_exports {
+				if se.owner_sym == binder.SYMBOL_ID_NONE || se.is_type_only || len(se.specifier) == 0 {
+					continue
+				}
+				if binder.get_canonical_symbol(c.pb, se.owner_sym) != canon_mod {
+					continue
+				}
+				if sub_fid, has_edge := binder.program_binder_get_module_edge(c.pb, ref.file, se.specifier); has_edge {
+					if sf := binder.get_file(c.pb, sub_fid); sf != nil && (sf.module_symbol != binder.SYMBOL_ID_NONE || sf.export_assignment != binder.SYMBOL_ID_NONE) {
+						_copy_star_export_equals_rec(c, dst_obj, sub_fid, binder.SYMBOL_ID_NONE, state)
+						continue
+					}
+				}
+				if sub_amb := binder.get_ambient_module(c.pb, se.specifier); sub_amb != binder.SYMBOL_ID_NONE {
+					_copy_star_export_equals_rec(c, dst_obj, binder.FILE_ID_NONE, sub_amb, state)
+				}
 			}
 		}
 	}
@@ -1978,6 +2439,16 @@ _populate_exports_into_object :: proc(c: ^Checker, obj_id: ct.Type_Id, tbl_id: b
 		}
 		if resolved, ok := _resolve_alias(c, esym_id); ok {
 			esym_id = resolved
+		} else if raw_sym := binder.get_symbol(c.pb, esym_id); raw_sym != nil && (.Alias in raw_sym.flags) {
+			if eq_prop, eq_ok := _resolve_alias_export_equals_property(c, raw_sym); eq_ok {
+				_ = ct.object_add_prop(&c.store, obj_id, ct.Prop_Info{
+					name    = e.key,
+					type_id = eq_prop.type_id,
+					symbol  = esym_id,
+					flags   = {.Readonly},
+				})
+				continue
+			}
 		}
 		esym := binder.get_symbol(c.pb, esym_id)
 		if esym == nil {

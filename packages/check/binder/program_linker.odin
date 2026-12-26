@@ -802,14 +802,21 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 		}
 	}
 
-	// Pass 4a: Materialize `export * from "..."` inside ambient `declare module "..."` blocks
+	// Pass 4a: Materialize `export = <Namespace>` / `export = <Fn/Class & Namespace>` members
+	// BEFORE star-export expansion so `export * from "events"` / `export * from "path"` sees
+	// the exported namespace/static members immediately (O(1) no-op if no `export =` exists).
+	if err := _expand_export_assignment_exports(pb); err != nil {
+		return err
+	}
+
+	// Pass 4b: Materialize `export * from "..."` inside ambient `declare module "..."` blocks
 	// before module augmentations so augmentations targeting re-exported ambient symbols merge
 	// into the original declaration symbol.
 	if err := _expand_ambient_star_exports(pb); err != nil {
 		return err
 	}
 
-	// Pass 4b: Module augmentations (`declare module "spec" {}` inside external modules).
+	// Pass 4c: Module augmentations (`declare module "spec" {}` inside external modules).
 	// Follows direct exports, `export *` / `export type *` chains, `export = <Namespace>`, and
 	// re-export aliases (`export { a4 as Assertion } from './chunk'`) to merge into the original
 	// declaration symbol (e.g. vitest `Assertion`, Astro `AstroGlobalExtensions`, React `CSSProperties`).
@@ -850,8 +857,11 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 		}
 	}
 
-	// Pass 5a: Re-run ambient star expansion only if augmentations may have added new ambient exports.
+	// Pass 5a: Re-run export-assignment and ambient star expansion only if augmentations may have added new exports.
 	if has_augmentations {
+		if err := _expand_export_assignment_exports(pb); err != nil {
+			return err
+		}
 		if err := _expand_ambient_star_exports(pb); err != nil {
 			return err
 		}
@@ -862,10 +872,8 @@ program_binder_link :: proc(pb: ^Program_Binder) -> mem.Allocator_Error {
 		return err
 	}
 
-	// Pass 5c: Materialize `export = <Namespace>` / `export = <Fn & Namespace>` members into
-	// module export tables (for both physical files like `@types/react/index.d.ts` and ambient
-	// modules like `node:assert`, `node:test`) so ESM named imports, namespace imports, and
-	// re-exports (`export { Fragment, JSX } from "./"`) resolve cleanly.
+	// Pass 5c: Re-run `export =` expansion after Pass 5b so `import m = require("./star-mod"); export = m;`
+	// picks up any star exports materialized in Pass 5b.
 	if err := _expand_export_assignment_exports(pb); err != nil {
 		return err
 	}

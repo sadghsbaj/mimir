@@ -1816,3 +1816,115 @@ test_mixed_number_bigint_arithmetic_and_callback_contextual_typing :: proc(t: ^t
 		_inf_expect_ok(t, &res)
 	}
 }
+
+@(test)
+test_infer_tuple_against_arraylike_and_numeric_index :: proc(t: ^testing.T) {
+	// Positive: `as const` tuples, mutable tuples, optional/rest/variadic tuples, empty `[] as const`,
+	// `Array.from`, `ArrayLike<T>`, `{ readonly [n: number]: T }`, and `Record<number, T>`.
+	{
+		res := _inf_check(`
+			declare function ensure<T>(arr: ArrayLike<T>): T[];
+			declare function readNumIdx<T>(arr: { readonly [n: number]: T }): T;
+			declare function readNumRecord<T>(arr: Record<number, T>): T;
+
+			const tupleRows = [["volume", "Master"], ["ui", "UI"]] as const;
+			const ensuredTuples = ensure(tupleRows);
+			for (const [key, label] of ensuredTuples) {
+				const k: "volume" | "ui" = key;
+				const l: "Master" | "UI" = label;
+				void k;
+				void l;
+			}
+			const fromTuples: (readonly ["volume", "Master"] | readonly ["ui", "UI"])[] = Array.from(tupleRows);
+			void fromTuples;
+
+			const objRows = [{ key: "volume", label: "Master" }, { key: "ui", label: "UI" }] as const;
+			const ensuredObjs = ensure(objRows);
+			for (const row of ensuredObjs) {
+				const k: "volume" | "ui" = row.key;
+				const l: "Master" | "UI" = row.label;
+				void k;
+				void l;
+			}
+
+			// Non-const tuple
+			const pair: [string, number] = ["a", 1];
+			const ensuredPair: (string | number)[] = ensure(pair);
+			void ensuredPair;
+
+			// Rest & optional tuples
+			declare const restTup: readonly [string, ...number[]];
+			const ensuredRest: (string | number)[] = ensure(restTup);
+			void ensuredRest;
+
+			declare const optTup: [string, number?];
+			const ensuredOpt: (string | number | undefined)[] = ensure(optTup);
+			void ensuredOpt;
+
+			// Empty [] as const infers never[]
+			const emptyRows = [] as const;
+			const ensuredEmpty: never[] = ensure(emptyRows);
+			void ensuredEmpty;
+
+			// Direct numeric index signature and Record<number, T>
+			const directElem: "a" | "b" = readNumIdx(["a", "b"] as const);
+			const recElem: "x" | "y" = readNumRecord(["x", "y"] as const);
+			void directElem;
+			void recElem;
+
+			// Tuple-constrained generic type parameter preserves A[number]
+			function fromGenericTuple<A extends readonly [string, number]>(a: A): A[number][] {
+				return ensure(a);
+			}
+			const genRes: (string | number)[] = fromGenericTuple(["ok", 42] as const);
+			void genRes;
+
+			// Intersection containing a tuple
+			declare const tagged: (readonly ["a", "b"]) & { tag: true };
+			const taggedElem: ("a" | "b")[] = ensure(tagged);
+			void taggedElem;
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_ok(t, &res)
+	}
+
+	// Negative 1: inferred element union is precise (rejects wrong type assignment, proving it is not `any`).
+	{
+		res := _inf_check(`
+			declare function ensure<T>(arr: ArrayLike<T>): T[];
+			const objRows = [{ key: "volume", label: "Master" }, { key: "ui", label: "UI" }] as const;
+			const ensured = ensure(objRows);
+			for (const row of ensured) {
+				const bad: number = row.key;
+				void bad;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_TYPE_NOT_ASSIGNABLE)
+	}
+
+	// Negative 2: wrong property on inferred `as const` object tuple element MUST fail with `DIAG_T_PROPERTY_NOT_EXIST`.
+	{
+		res := _inf_check(`
+			declare function ensure<T>(arr: ArrayLike<T>): T[];
+			const objRows = [{ key: "volume", label: "Master" }, { key: "ui", label: "UI" }] as const;
+			const ensured = ensure(objRows);
+			for (const row of ensured) {
+				void row.missing;
+			}
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_PROPERTY_NOT_EXIST)
+	}
+
+	// Negative 3: tuples MUST NOT falsely satisfy a string index signature `{ [k: string]: T }`.
+	{
+		res := _inf_check(`
+			declare function readStrIdx<T>(rec: { readonly [k: string]: T }): T;
+			const rows = ["a", "b"] as const;
+			readStrIdx(rows);
+		`)
+		defer check_memory_result_destroy(&res)
+		_inf_expect_code(t, &res, diag.DIAG_T_ARG_NOT_ASSIGNABLE)
+	}
+}

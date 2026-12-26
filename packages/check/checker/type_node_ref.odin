@@ -60,6 +60,13 @@ _type_from_type_reference :: proc(
 		emit_diag(c, file_id, ref.span, diag.DIAG_T_VALUE_ONLY_TYPE, "value_used_as_type", "type", name_str)
 		return ct.TYPE_ERROR
 	}
+	if (.Alias in sym.flags) && (sym.flags & binder.SYMBOL_TYPE_MASK) == {} {
+		if _, eq_ok := _resolve_alias_export_equals_property(c, sym); eq_ok {
+			name_str := ref.ident.name if ref.qualified == nil else (ref.qualified.right.name if ref.qualified.right != nil else "")
+			emit_diag(c, file_id, ref.span, diag.DIAG_T_VALUE_ONLY_TYPE, "value_used_as_type", "type", name_str)
+			return ct.TYPE_ERROR
+		}
+	}
 
 	// Intercept intrinsic type aliases (`Uppercase`, `Lowercase`, `Capitalize`, `Uncapitalize`, `NoInfer`).
 	if .Type_Alias in sym.flags && _is_intrinsic_type_alias(c, sym) {
@@ -2124,6 +2131,11 @@ _resolve_import_type_typeof_value :: proc(
 	case ^ast.Ident_Name:
 		sym := _resolve_import_type_qualifier(c, target_file, amb_mod, q)
 		if sym == binder.SYMBOL_ID_NONE {
+			if v != nil {
+				if eq_prop, eq_ok := _resolve_module_export_equals_property(c, target_file, amb_mod, intern_str(c, v.name)); eq_ok {
+					return eq_prop.type_id, true
+				}
+			}
 			return ct.TYPE_ERROR, false
 		}
 		if resolved, ok := _resolve_alias(c, sym); ok {

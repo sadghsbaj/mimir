@@ -2941,3 +2941,131 @@ test_svelte_head_meta_link_and_standard_html5_elements :: proc(t: ^testing.T) {
 		testing.expect(t, !res.ok && res.has_errors, "invalid numeric `name` on <meta> must fail typecheck")
 	}
 }
+
+@(test)
+test_e2e_each_as_const_tuples_and_objects :: proc(t: ^testing.T) {
+	// Bug Report #7 repro 1: `as const` tuple of tuples with array destructuring in `{#each}`
+	tuple_src := `<script lang="ts">
+	const rows = [["volume", "Master"], ["ui", "UI"]] as const;
+	function takeKey(k: "volume" | "ui"): string { return k; }
+	function takeLabel(l: "Master" | "UI"): string { return l; }
+</script>
+{#each rows as [key, label] (key)}
+	<span>{takeKey(key)}: {takeLabel(label)}</span>
+{/each}
+`
+	{
+		files := [1]program.Memory_File{{path = "/r7/Tuple.svelte", content = tuple_src}}
+		roots := [1]string{"/r7/Tuple.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in Tuple.svelte: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "Tuple.svelte as-const nested tuple #each must pass cleanly")
+	}
+
+	// Bug Report #7 repro 2: `as const` tuple of objects in `{#each}`
+	rows_src := `<script lang="ts">
+	const rows = [{ key: "volume", label: "Master" }, { key: "ui", label: "UI" }] as const;
+	function takeKey(k: "volume" | "ui"): string { return k; }
+	function takeLabel(l: "Master" | "UI"): string { return l; }
+</script>
+{#each rows as row (row.key)}
+	<span>{takeKey(row.key)}: {takeLabel(row.label)}</span>
+{/each}
+`
+	{
+		files := [1]program.Memory_File{{path = "/r7/Rows.svelte", content = rows_src}}
+		roots := [1]string{"/r7/Rows.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in Rows.svelte: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "Rows.svelte as-const object tuple #each must pass cleanly")
+	}
+
+	// Edge cases: empty `[] as const`, non-const tuple, and rest/optional tuple
+	edge_src := `<script lang="ts">
+	const empty = [] as const;
+	const pair: [string, number] = ["a", 1];
+	const restTup: readonly [string, ...number[]] = ["a", 1, 2];
+	function takeUnion(v: string | number): string { return String(v); }
+</script>
+{#each empty as item}
+	<span>{item}</span>
+{/each}
+{#each pair as val}
+	<span>{takeUnion(val)}</span>
+{/each}
+{#each restTup as val}
+	<span>{takeUnion(val)}</span>
+{/each}
+`
+	{
+		files := [1]program.Memory_File{{path = "/r7/Edges.svelte", content = edge_src}}
+		roots := [1]string{"/r7/Edges.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		if !res.ok {
+			for d in res.diags.items {
+				testing.expect(t, false, fmt.tprintf("unexpected diag in Edges.svelte: code=%v tag=%s exp=%q found=%q", d.code, d.tag, d.expected, d.found))
+			}
+		}
+		testing.expect(t, res.ok && !res.has_errors, "empty as-const, mutable tuple, and rest tuple #each must pass cleanly")
+	}
+
+	// Negative 1: wrong property access on `as const` row object MUST fail with `DIAG_T_PROPERTY_NOT_EXIST`!
+	bad_prop_src := `<script lang="ts">
+	const rows = [{ key: "volume", label: "Master" }, { key: "ui", label: "UI" }] as const;
+</script>
+{#each rows as row (row.key)}
+	<span>{row.nonexistent}</span>
+{/each}
+`
+	{
+		files := [1]program.Memory_File{{path = "/r7/BadProp.svelte", content = bad_prop_src}}
+		roots := [1]string{"/r7/BadProp.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_diag_code(&res.diags, diag.DIAG_T_PROPERTY_NOT_EXIST), "row.nonexistent on as-const tuple #each must emit DIAG_T_PROPERTY_NOT_EXIST")
+	}
+
+	// Negative 2: wrong type usage of destructured `as const` tuple binding MUST fail!
+	bad_tuple_type_src := `<script lang="ts">
+	const rows = [["volume", "Master"], ["ui", "UI"]] as const;
+	function needNum(n: number): number { return n; }
+</script>
+{#each rows as [key, label] (key)}
+	<span>{needNum(label)}</span>
+{/each}
+`
+	{
+		files := [1]program.Memory_File{{path = "/r7/BadTupleType.svelte", content = bad_tuple_type_src}}
+		roots := [1]string{"/r7/BadTupleType.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_diag_code(&res.diags, diag.DIAG_T_ARG_NOT_ASSIGNABLE), "passing destructured string literal label to number param must fail")
+	}
+
+	// Negative 3: non-iterable `{#each notIterable as x}` MUST still error!
+	bad_iter_src := `<script lang="ts">
+	const notIterable = 42;
+</script>
+{#each notIterable as x}
+	<span>{x}</span>
+{/each}
+`
+	{
+		files := [1]program.Memory_File{{path = "/r7/NotIterable.svelte", content = bad_iter_src}}
+		roots := [1]string{"/r7/NotIterable.svelte"}
+		res := check_svelte_memory(files[:], roots[:], default_svelte_check_options(), context.allocator)
+		defer svelte_check_result_destroy(&res)
+		testing.expect(t, !res.ok && _has_any_ts_error(&res.diags), "non-iterable #each must still emit a TS error")
+	}
+}
