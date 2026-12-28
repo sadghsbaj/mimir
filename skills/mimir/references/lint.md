@@ -15,7 +15,7 @@ mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] 
   - `--no-typos`: disable `typos/no-misspelling` for this run (overrides `lint.typos`).
   - `--no-unused`: disable project-wide `unused/*` (Knip) analysis for this run (overrides `lint.unused`).
   - `--no-arch`: disable project-wide `arch/*` cycle and boundary guardrails for this run.
-  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 99 built-in rules to `stdout` and exit `0`.
+  - `--list-rules`: print compact `code | rule | domain | default | fix | summary` table of all 113 built-in rules to `stdout` and exit `0`.
   - `--config <path>`: explicit `mimir.toml` path (skips upward discovery).
   - `--threads <N>`: override `workspace.threads` (`0..=256`, `0 = auto`).
   - `--json`: emit strict RFC 8259 minified JSONL diagnostics on `stdout` (identical schema to `mimir check --json`; empty `stdout` on 0 diagnostics).
@@ -30,9 +30,9 @@ mimir lint [paths...] [--fix] [--fix-unsafe] [--only <parts>] [--no-type-aware] 
 
 ## 2. Strict-by-Default Philosophy (Zero Presets)
 
-- **All 99 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
+- **All 113 built-in rules are active by default** at their canonical severity (`error` or `warn`). There is **no** `preset`, `extends`, or `recommended` key.
 - Adjust or disable rules explicitly under `[lint.rules]` or per-glob under `[[overrides]]` `[overrides.lint.rules]` using `"off"`, `"warn"`, or `"error"`.
-- **Supported rule keys:** exact rule name (`"no-explicit-any"`), `"*"`, domain globs (`"security/*"`, `"ts/*"`, `"html/*"`, `"css/*"`, `"svelte/*"`, `"astro/*"`, `"perf/*"`, `"complexity/*"`, `"unused/*"`, `"arch/*"`, `"typos/*"`, `"lint/*"`, `"plugin/*"`), or `"plugin/<name>"`. Unknown keys fail with `lint/unknown-rule` and a closest-match suggestion (Levenshtein distance `<= 2`).
+- **Supported rule keys:** exact rule name (`"no-explicit-any"`), `"*"`, domain globs (`"security/*"`, `"ts/*"`, `"html/*"`, `"css/*"`, `"svelte/*"`, `"astro/*"`, `"react/*"`, `"perf/*"`, `"complexity/*"`, `"unused/*"`, `"arch/*"`, `"typos/*"`, `"lint/*"`, `"plugin/*"`), or `"plugin/<name>"`. Unknown keys fail with `lint/unknown-rule` and a closest-match suggestion (Levenshtein distance `<= 2`).
 - **Complexity Thresholds (`[lint.complexity]` / `[overrides.lint.complexity]`):** Included explicitly with defaults in `templates/mimir.toml` (optional in validator). Tunes `cognitive_warn` (`1..1000`, def `15`), `cognitive_error` (`1..1000`, def `25`), `nesting_warn` (`1..100`, def `4`), and `nesting_error` (`1..100`, def `6`).
   - **2-tier severity contract:** When a complexity rule has **no** explicit override in `[lint.rules]`, crossing `*_error` auto-escalates to `error` while `>= *_warn` emits `warn`. When explicitly overridden in `[lint.rules]` (or `[overrides.lint.rules]`), `"off"` disables it, `"warn"` pins it to `warn` at `>= *_warn` (never auto-escalates), and `"error"` promotes `>= *_warn` directly to `error`.
 - **AI Anti-Laziness Rule (`complexity/*`):** Always resolve `complexity/max-cognitive` and `complexity/max-nesting` **first** by refactoring (early returns / guard clauses, flattening nested branches, extracting cohesive helpers). Only add `// mimir-lint-disable-next-line complexity/max-cognitive -- <reason>` for genuine state machines, parsers, or protocol dispatchers where splitting harms readability — and ALWAYS state an explicit `-- <reason>`. Never blindly silence complexity rules.
@@ -64,7 +64,7 @@ typos = false
 
 | Formats | Active Rules & Subsystems |
 |---|---|
-| **JS / TS / JSX / TSX** (`.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`) | 48 built-in JS/TS rules (correctness, security, suspicious, perf, complexity) + 8 type-aware `ts/*` rules + `unused/*` (Knip) + `arch/*` (cycles/boundaries) + `typos/no-misspelling` + plugins. |
+| **JS / TS / JSX / TSX** (`.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`) | 48 built-in JS/TS rules (correctness, security, suspicious, perf, complexity) + 14 modern React 19 `react/*` rules (13 AST + 1 type-aware, zero-overhead gated on non-React files) + 8 type-aware `ts/*` rules + `unused/*` (Knip) + `arch/*` (cycles/boundaries) + `typos/no-misspelling` + plugins. |
 | **Svelte 5 & Astro** (`.svelte`, `.svelte.ts`/`.svelte.js`, `.astro`) | Embedded `<script>` / frontmatter JS/TS + type-aware `ts/*` + embedded `<style>` CSS + Web/Svelte/Astro rules + `unused/*` + `arch/*` + `typos/no-misspelling` + plugins. |
 | **HTML5 & CSS** (`.html`, `.htm`, `.css`) | Web HTML/CSS rules + markup `security/*` rules (`no-unsafe-href`, `no-target-blank`) + CSS `@import` in `unused/*` & `arch/*` + `typos/no-misspelling` + plugins. |
 | **JSON / JSONC / TOML / YAML / XML / Markdown** (`.json`, `.jsonc`, `.toml`, `.yaml`, `.yml`, `.xml`, `.md`, `.markdown`) | Syntax & duplicate-key validation + `typos/no-misspelling` + `security/no-hardcoded-secret` + plugins (no style bloat). |
@@ -76,7 +76,7 @@ typos = false
 - **Typos (`typos/no-misspelling`):** Case-preserving misspelling checks on identifiers, string literals, comments, and markup text. Whitelist project/domain terms in `[lint].ignore_words`.
 - **Plugins (`plugin/*`):** Native compiled Odin shared libraries under `.mimir/plugins/*.odin`; see [Native Odin Plugins Reference](./plugins.md).
 
-## 4. Complete Built-In Rule Catalog (99 Rules)
+## 4. Complete Built-In Rule Catalog (113 Rules)
 
 ### JS/TS Correctness (`X10001..X10018`)
 
@@ -188,6 +188,25 @@ typos = false
 | `X14607` | `astro/no-set-html-directive` | `error` | `none` | Disallow `set:html` directive in Astro templates to prevent XSS. |
 | `X14608` | `astro/no-conflict-set-directives` | `error` | `none` | Disallow conflicting `set:html` and `set:text` directives or children on tags using `set:*`. |
 
+### React 19 (`X14801..X14814`)
+
+| Code | Rule | Default | Fix | Summary |
+|---|---|---|---|---|
+| `X14801` | `react/rules-of-hooks` | `error` | `none` | Enforce Rules of Hooks (top-level in components/hooks/`renderHook`; React 19 `use()` allowed in conditionals/loops, disallowed in `try`/`catch`). |
+| `X14802` | `react/jsx-key` | `error` | `none` | Require unique `key` props on JSX elements in iterators, arrays, and sibling lists. |
+| `X14803` | `react/jsx-no-duplicate-props` | `error` | `none` | Disallow duplicate prop names on the same JSX element. |
+| `X14804` | `react/no-nested-component-definitions` | `error` | `none` | Disallow defining React components inside other components or custom hooks. |
+| `X14805` | `react/no-danger-with-children` | `error` | `none` | Disallow combining `dangerouslySetInnerHTML` with children on a JSX element. |
+| `X14806` | `react/void-dom-elements-no-children` | `error` | `none` | Disallow children or `dangerouslySetInnerHTML` on HTML void elements. |
+| `X14807` | `react/no-set-state-in-render` | `error` | `none` | Disallow unconditional `setState` or `dispatch` calls directly during render. |
+| `X14808` | `react/exhaustive-deps` | `warn` | `none` | Enforce complete and valid dependency arrays in React effect, memo, and callback hooks. |
+| `X14809` | `react/no-set-state-in-effect` | `warn` | `none` | Disallow synchronous `setState` or `dispatch` calls directly in `useEffect` bodies. |
+| `X14810` | `react/no-refs-during-render` | `warn` | `none` | Disallow reading or writing `ref.current` synchronously during render (allows lazy init). |
+| `X14811` | `react/no-leaked-conditional-rendering` | `warn` | `suggestion` | Disallow potentially falsy numeric/string/NaN left operands in JSX `&&` expressions (type-aware). |
+| `X14812` | `react/no-array-index-key` | `warn` | `none` | Disallow using bare array iterator index parameters as JSX `key` props. |
+| `X14813` | `react/no-unstable-default-props` | `warn` | `none` | Disallow unstable object, array, function, or class defaults in component prop destructuring. |
+| `X14814` | `react/no-children-prop` | `warn` | `none` | Disallow passing `children` as a JSX prop instead of nesting JSX children. |
+
 ### Type-Aware TypeScript (`X15001..X15008`)
 
 | Code | Rule | Default | Fix | Summary |
@@ -244,7 +263,8 @@ void initLegacy();
 <!-- mimir-lint-disable-file html/require-img-alt -- generated email template -->
 ```
 
-- **Allowed patterns:** exact rule name (`no-undef`), `*`, domain globs (`security/*`, `ts/*`, `html/*`, `css/*`, `svelte/*`, `astro/*`, `perf/*`, `complexity/*`, `unused/*`, `arch/*`, `typos/*`, `lint/*`, `plugin/*`), or `plugin/<name>`.
+- **Allowed patterns:** exact rule name (`no-undef`), `*`, domain globs (`security/*`, `ts/*`, `html/*`, `css/*`, `svelte/*`, `astro/*`, `react/*`, `perf/*`, `complexity/*`, `unused/*`, `arch/*`, `typos/*`, `lint/*`, `plugin/*`), or `plugin/<name>`.
+- **JSX comments:** In `.jsx`/`.tsx` markup, use `{/* mimir-lint-disable-next-line react/... -- reason */}` (safe auto-fix deletes the full `{/* ... */}` container when unused).
 - **Scope boundary:** Suppressions apply **only** to lint diagnostics (`X10001..X18999`). They **never** suppress lexer (`L*`), parser (`P*`), semantic (`S*`), typechecker (`T*`), framework host (`H*`), formatter (`F*`), markup (`M*`), or CSS (`C*`) diagnostics.
 - **Self-checking directives:**
   - Unrecognized rule names emit `X12998` (`lint/unknown-suppression`) with a `.Suggestion` fix when a valid rule name is within edit distance `<= 2`.

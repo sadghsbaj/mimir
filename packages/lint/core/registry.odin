@@ -7,7 +7,7 @@ import "mimir:diag"
 import "mimir:source"
 import sp "mimir:span"
 
-// Canonical read-only metadata table for all 99 built-in rules.
+// Canonical read-only metadata table for all 113 built-in rules.
 @(rodata)
 ALL_RULES := [Rule_Id]Rule_Meta {
 	// JS/TS Correctness (10001..=10018): all Error.
@@ -824,6 +824,148 @@ ALL_RULES := [Rule_Id]Rule_Meta {
 		summary          = "disallow conflicting set:html and set:text directives or children on tags using set:*",
 	},
 
+	// React (14801..=14814).
+	.React_Rules_Of_Hooks = {
+		id               = .React_Rules_Of_Hooks,
+		name             = "react/rules-of-hooks",
+		code             = u16(DIAG_X_LINT_REACT_RULES_OF_HOOKS),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "enforce Rules of Hooks (top-level in components/hooks; React 19 use() disallowed in try/catch)",
+	},
+	.React_Jsx_Key = {
+		id               = .React_Jsx_Key,
+		name             = "react/jsx-key",
+		code             = u16(DIAG_X_LINT_REACT_JSX_KEY),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "require unique key props on JSX elements in iterators, arrays, and sibling lists",
+	},
+	.React_Jsx_No_Duplicate_Props = {
+		id               = .React_Jsx_No_Duplicate_Props,
+		name             = "react/jsx-no-duplicate-props",
+		code             = u16(DIAG_X_LINT_REACT_JSX_NO_DUPLICATE_PROPS),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow duplicate prop names on the same JSX element",
+	},
+	.React_No_Nested_Component_Definitions = {
+		id               = .React_No_Nested_Component_Definitions,
+		name             = "react/no-nested-component-definitions",
+		code             = u16(DIAG_X_LINT_REACT_NO_NESTED_COMPONENT_DEFINITIONS),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow defining React components inside other components or custom hooks",
+	},
+	.React_No_Danger_With_Children = {
+		id               = .React_No_Danger_With_Children,
+		name             = "react/no-danger-with-children",
+		code             = u16(DIAG_X_LINT_REACT_NO_DANGER_WITH_CHILDREN),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow combining dangerouslySetInnerHTML with children on a JSX element",
+	},
+	.React_Void_Dom_Elements_No_Children = {
+		id               = .React_Void_Dom_Elements_No_Children,
+		name             = "react/void-dom-elements-no-children",
+		code             = u16(DIAG_X_LINT_REACT_VOID_DOM_ELEMENTS_NO_CHILDREN),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow children or dangerouslySetInnerHTML on HTML void elements",
+	},
+	.React_No_Set_State_In_Render = {
+		id               = .React_No_Set_State_In_Render,
+		name             = "react/no-set-state-in-render",
+		code             = u16(DIAG_X_LINT_REACT_NO_SET_STATE_IN_RENDER),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Error,
+		fixable          = .None,
+		summary          = "disallow unconditional setState or dispatch calls directly during render",
+	},
+	.React_Exhaustive_Deps = {
+		id               = .React_Exhaustive_Deps,
+		name             = "react/exhaustive-deps",
+		code             = u16(DIAG_X_LINT_REACT_EXHAUSTIVE_DEPS),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "enforce complete and valid dependency arrays in React effect, memo, and callback hooks",
+	},
+	.React_No_Set_State_In_Effect = {
+		id               = .React_No_Set_State_In_Effect,
+		name             = "react/no-set-state-in-effect",
+		code             = u16(DIAG_X_LINT_REACT_NO_SET_STATE_IN_EFFECT),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow synchronous setState or dispatch calls directly in useEffect bodies",
+	},
+	.React_No_Refs_During_Render = {
+		id               = .React_No_Refs_During_Render,
+		name             = "react/no-refs-during-render",
+		code             = u16(DIAG_X_LINT_REACT_NO_REFS_DURING_RENDER),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow reading or writing ref.current synchronously during render (allows lazy init)",
+	},
+	.React_No_Leaked_Conditional_Rendering = {
+		id               = .React_No_Leaked_Conditional_Rendering,
+		name             = "react/no-leaked-conditional-rendering",
+		code             = u16(DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING),
+		domain           = .Type_Aware,
+		category         = .Type_Aware,
+		default_severity = .Warning,
+		fixable          = .Suggestion,
+		summary          = "disallow potentially falsy numeric/string/NaN left operands in JSX && expressions",
+	},
+	.React_No_Array_Index_Key = {
+		id               = .React_No_Array_Index_Key,
+		name             = "react/no-array-index-key",
+		code             = u16(DIAG_X_LINT_REACT_NO_ARRAY_INDEX_KEY),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow using bare array iterator index parameters as JSX key props",
+	},
+	.React_No_Unstable_Default_Props = {
+		id               = .React_No_Unstable_Default_Props,
+		name             = "react/no-unstable-default-props",
+		code             = u16(DIAG_X_LINT_REACT_NO_UNSTABLE_DEFAULT_PROPS),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow unstable object, array, function, or class defaults in component prop destructuring",
+	},
+	.React_No_Children_Prop = {
+		id               = .React_No_Children_Prop,
+		name             = "react/no-children-prop",
+		code             = u16(DIAG_X_LINT_REACT_NO_CHILDREN_PROP),
+		domain           = .Web,
+		category         = .Web,
+		default_severity = .Warning,
+		fixable          = .None,
+		summary          = "disallow passing children as a JSX prop instead of nesting JSX children",
+	},
+
 	// Type-Aware (15001..=15008).
 	.Ts_No_Floating_Promises = {
 		id               = .Ts_No_Floating_Promises,
@@ -1085,6 +1227,7 @@ is_valid_rule_pattern :: proc "contextless" (pattern: string) -> bool {
 	     "css/*",
 	     "svelte/*",
 	     "astro/*",
+	     "react/*",
 	     "perf/*",
 	     "complexity/*",
 	     "unused/*",
@@ -1171,6 +1314,8 @@ pattern_required_parts :: proc "contextless" (pattern: string) -> Lint_Domain_Ma
 	switch pattern {
 	case "ts/*":
 		return {.Type_Aware}
+	case "react/*":
+		return {.Rules, .Type_Aware}
 	case "typos/*":
 		return {.Typos}
 	case "unused/*":

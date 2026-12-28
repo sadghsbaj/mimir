@@ -3269,3 +3269,167 @@ export async function renderDesktop() {
 		testing.expect(t, !strings.contains(string(disk_p2), "await port"), "expected fixed Group 2 file flushed to disk")
 	}
 }
+
+// =============================================================================
+// Modern React 19 Lint Rules E2E Integration Tests (X14801..X14814)
+// =============================================================================
+
+@(test)
+test_react_lint_e2e_tsx_jsx_ts_hooks_suppressions_and_overrides :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	scratch: arena.Arena
+	testing.expect_value(t, arena.init(&scratch, {mode = .Growing_VM}), nil)
+	defer arena.destroy(&scratch)
+
+	// 1. TSX component: fires hooks, jsx-key, duplicate-props, danger, void-dom, children-prop, unstable-defaults,
+	//    and verifies `{/* mimir-lint-disable-next-line react/... */}` suppresses cleanly without X12999!
+	{
+		opts := default_file_lint_options()
+		opts.parts = {.Rules}
+		tsx_src :=
+			"import { useState } from \"react\";\n" +
+			"export function App({ items = [] }: { items?: string[] }): unknown {\n" +
+			"  const [count, setCount] = useState(0);\n" +
+			"  if (count > 0) {\n" +
+			"    useState(1);\n" +
+			"  }\n" +
+			"  return (\n" +
+			"    <div>\n" +
+			"      {/* mimir-lint-disable-next-line react/jsx-no-duplicate-props -- intentional test */}\n" +
+			"      <span id=\"a\" id=\"b\" />\n" +
+			"      {items.map((x) => <li>{x}</li>)}\n" +
+			"      <img src=\"x.png\">bad</img>\n" +
+			"      <button onClick={() => setCount(count + 1)}>{count}</button>\n" +
+			"    </div>\n" +
+			"  );\n" +
+			"}\n"
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		se := lint_file_source(tsx_src, "src/App.tsx", .TSX, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_RULES_OF_HOOKS), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_JSX_KEY), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_VOID_DOM_ELEMENTS_NO_CHILDREN), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_NO_UNSTABLE_DEFAULT_PROPS), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_JSX_NO_DUPLICATE_PROPS), 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_UNUSED_SUPPRESSION), 0)
+	}
+
+	// 2. JSX component (plain JS + JSX): catches react/no-children-prop & react/no-array-index-key.
+	{
+		opts := default_file_lint_options()
+		opts.parts = {.Rules}
+		jsx_src :=
+			"export function List({ items }) {\n" +
+			"  return (\n" +
+			"    <div>\n" +
+			"      <div children=\"bad\" />\n" +
+			"      {items.map((item, i) => <span key={i}>{item}</span>)}\n" +
+			"    </div>\n" +
+			"  );\n" +
+			"}\n"
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		se := lint_file_source(jsx_src, "src/List.jsx", .JSX, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_NO_CHILDREN_PROP), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_NO_ARRAY_INDEX_KEY), 1)
+	}
+
+	// 3. Pure `.ts` custom hook file runs React hook rules (`exhaustive-deps`, `no-set-state-in-effect`).
+	{
+		opts := default_file_lint_options()
+		opts.parts = {.Rules}
+		hook_ts :=
+			"import { useState, useEffect } from \"react\";\n" +
+			"export function useSyncValue(input: number): number {\n" +
+			"  const [val, setVal] = useState(0);\n" +
+			"  useEffect(() => {\n" +
+			"    setVal(input);\n" +
+			"  }, []);\n" +
+			"  return val;\n" +
+			"}\n"
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		se := lint_file_source(hook_ts, "src/useSyncValue.ts", .TS, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_EXHAUSTIVE_DEPS), 1)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_NO_SET_STATE_IN_EFFECT), 1)
+	}
+
+	// 4. Non-React `.ts` file (Express `app.use()` + VueUse composable) produces ZERO React diagnostics.
+	{
+		opts := default_file_lint_options()
+		opts.parts = {.Rules}
+		non_react_ts :=
+			"import { useStorage } from \"@vueuse/core\";\n" +
+			"export function setup(app: { use: (fn: () => void) => void }): unknown {\n" +
+			"  app.use(() => {});\n" +
+			"  return useStorage(\"k\", 1);\n" +
+			"}\n"
+
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+
+		se := lint_file_source(non_react_ts, "src/server.ts", .TS, opts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, se, 0)
+		for &d in bag.items {
+			code := u16(d.code)
+			testing.expect(t, code < 14801 || code > 14814, "non-React .ts must emit zero React diagnostics")
+		}
+	}
+
+	// 5. `"react/*"` config override turns off all React rules cleanly.
+	{
+		raw_cfg := `[workspace]
+include = ["src/**"]
+ignore = [".git/**"]
+respect_gitignore = true
+threads = 1
+
+[lint]
+type_aware = false
+typos = false
+unused = false
+entry_points = []
+ignore_words = []
+plugins = []
+warnings_as_errors = false
+
+[lint.rules]
+"react/*" = "off"
+`
+		cfg, st := config.parse_and_validate_bytes("mimir.toml", transmute([]u8)raw_cfg, alloc)
+		defer config.config_destroy(&cfg)
+		testing.expect_value(t, st, config.Load_Status.Ok)
+
+		val_bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&val_bag, {}, alloc), .None)
+		defer diag.bag_destroy(&val_bag)
+		testing.expect(t, validate_config_rules(&cfg, &val_bag))
+		testing.expect_value(t, len(val_bag.items), 0)
+
+		base_rules := base_rule_config_from_config(&cfg)
+		testing.expect_value(t, lint_core.rule_severity(&base_rules, .React_Rules_Of_Hooks), lint_core.Rule_Severity.Off)
+		testing.expect_value(t, lint_core.rule_severity(&base_rules, .React_No_Leaked_Conditional_Rendering), lint_core.Rule_Severity.Off)
+		testing.expect_value(t, lint_core.rule_severity(&base_rules, .React_No_Children_Prop), lint_core.Rule_Severity.Off)
+
+		fopts := resolve_file_options(&cfg, &base_rules, "src/App.tsx", {.Rules})
+		bad_tsx := "export function App({ items }: { items: string[] }): unknown { return <div>{items.map((x) => <li>{x}</li>)}</div>; }\n"
+		bag: diag.Diag_Bag
+		testing.expect_value(t, diag.bag_init(&bag, {}, alloc), .None)
+		defer diag.bag_destroy(&bag)
+		_ = lint_file_source(bad_tsx, "src/App.tsx", .TSX, fopts, nil, &bag, &scratch, alloc)
+		testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_JSX_KEY), 0)
+	}
+}

@@ -3615,3 +3615,296 @@ export function f(o1: { a: number }, o2: { b: number }): number {
 	defer diag.bag_destroy(&bag_neg)
 	testing.expect_value(t, _count_code(&bag_neg, lint_core.DIAG_X_LINT_TS_NO_UNNECESSARY_CONDITION), 1)
 }
+
+// =============================================================================
+// Rule 11: react/no-leaked-conditional-rendering (X14811)
+// =============================================================================
+
+@(private = "file", require_results)
+_lint_tsx :: proc(
+	src: string,
+	rules: ^lint_core.Rule_Config,
+	alloc: mem.Allocator,
+	scratch: ^arena.Arena = nil,
+) -> diag.Diag_Bag {
+	bag: diag.Diag_Bag
+	_ = diag.bag_init(&bag, diag.Bag_Options{unlimited = true}, alloc)
+	lint_single_ts_source(src, "/test.tsx", Type_Aware_Options{rules = rules}, &bag, scratch, alloc)
+	return bag
+}
+
+@(test)
+test_react_no_leaked_conditional_rendering_positives_and_fixes :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.React_No_Leaked_Conditional_Rendering)
+
+	// 1. Classic `{items.length && <List />}` + `.Suggestion` autofix verification.
+	len_src := `
+declare function List(): any;
+export function App({ items }: { items: string[] }) {
+	return <div>{items.length && <List />}</div>;
+}
+`
+	len_bag := _lint_tsx(len_src, &rules, alloc)
+	defer diag.bag_destroy(&len_bag)
+	testing.expect_value(t, _count_code(&len_bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 1)
+	if len(len_bag.items) == 1 {
+		d := &len_bag.items[0]
+		testing.expect_value(t, d.severity, diag.Severity.Warning)
+		testing.expect_value(t, d.tag, "react/no-leaked-conditional-rendering")
+		safety, has_fix := diag.diag_fix_safety(d)
+		testing.expect(t, has_fix)
+		testing.expect_value(t, safety, diag.Fix_Safety.Suggestion)
+	}
+	// Must NOT apply under `.Safe_Only`, MUST apply under `.Include_Suggestions`.
+	_, safe_changed := _apply_fixes(len_src, &len_bag, .Safe_Only, alloc)
+	testing.expect(t, !safe_changed)
+	fixed_len, len_changed := _apply_fixes(len_src, &len_bag, .Include_Suggestions, alloc)
+	defer if len_changed {
+		delete(fixed_len, alloc)
+	}
+	testing.expect(t, len_changed)
+	testing.expect(t, strings.contains(fixed_len, "<div>{Boolean(items.length) && <List />}</div>"))
+
+	// 2. Numeric & bigint variants: number, number | undefined, number | null, bigint, number | string.
+	variants_src := `
+declare function Badge(): any;
+export function Variants(
+	count: number,
+	maybeCount: number | undefined,
+	nullCount: number | null,
+	big: bigint,
+	numOrStr: number | string,
+) {
+	return (
+		<div>
+			{count && <Badge />}
+			{maybeCount && <Badge />}
+			{nullCount && <Badge />}
+			{big && <Badge />}
+			{numOrStr && <Badge />}
+		</div>
+	);
+}
+`
+	var_bag := _lint_tsx(variants_src, &rules, alloc)
+	defer diag.bag_destroy(&var_bag)
+	testing.expect_value(t, _count_code(&var_bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 5)
+
+	// 3. Chained `&&` (`flag && items.length && <List />`, `count && items.length && <List />`),
+	//    parenthesized LHS, JSX fragment, right-nested `&&`, ternary branch `&&`, fallback `|| &&`, nested JSX.
+	chained_src := `
+declare function List(): any;
+declare function Badge(): any;
+export function Chained(flag: boolean, count: number, items: string[], fallback: string) {
+	const a = <div>{flag && items.length && <List />}</div>;
+	const b = <div>{count && items.length && <List />}</div>;
+	const c = <>{count && <span />}</>;
+	const d = <div>{(count) && <Badge />}</div>;
+	const e = <div>{(count + 1) && <Badge />}</div>;
+	const f = <div>{flag && (items.length && <List />)}</div>;
+	const g = <div>{flag ? (count && <Badge />) : null}</div>;
+	const h = <div>{fallback || (count && <Badge />)}</div>;
+	const i = <div>{flag && <section>{count && <Badge />}</section>}</div>;
+	return [a, b, c, d, e, f, g, h, i];
+}
+`
+	chain_bag := _lint_tsx(chained_src, &rules, alloc)
+	defer diag.bag_destroy(&chain_bag)
+	// a:1 (items.length), b:2 (count, items.length), c:1, d:1, e:1, f:1, g:1, h:1, i:1 => 10 total.
+	testing.expect_value(t, _count_code(&chain_bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 10)
+	fixed_chain, chain_changed := _apply_fixes(chained_src, &chain_bag, .Include_Suggestions, alloc)
+	defer if chain_changed {
+		delete(fixed_chain, alloc)
+	}
+	testing.expect(t, chain_changed)
+	testing.expect(t, strings.contains(fixed_chain, "{flag && Boolean(items.length) && <List />}"))
+	testing.expect(t, strings.contains(fixed_chain, "{Boolean(count) && Boolean(items.length) && <List />}"))
+	testing.expect(t, strings.contains(fixed_chain, "<>{Boolean(count) && <span />}</>"))
+	testing.expect(t, strings.contains(fixed_chain, "{Boolean(count) && <Badge />}"))
+	testing.expect(t, strings.contains(fixed_chain, "{Boolean(count + 1) && <Badge />}"))
+}
+
+@(test)
+test_react_no_leaked_conditional_rendering_zero_false_positives :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.React_No_Leaked_Conditional_Rendering)
+
+	safe_tsx := `
+interface User { name: string; }
+declare function List(): any;
+declare function Badge(): any;
+declare function Modal(): any;
+declare function Alert(props: { children?: any }): any;
+declare function Profile(props: { user: User }): any;
+declare function View(): any;
+declare function Icon(): any;
+declare function Comp(props: { icon?: any }): any;
+
+export function SafeCases(
+	items: string[],
+	count: number,
+	ready: boolean,
+	isOpen: boolean,
+	maybeBool: boolean | undefined,
+	nullBool: boolean | null,
+	errorMsg: string | null,
+	optStr: string | undefined,
+	user: User | undefined,
+	obj: object,
+	fn: () => void,
+	sym: symbol,
+	anyVal: any,
+	unknownVal: unknown,
+	nonZero: 1 | 2,
+	narrowable: 0 | 1 | 2,
+) {
+	const narrowed = narrowable !== 0 ? <div>{narrowable && <Badge />}</div> : null;
+	return (
+		<div>
+			{items.length > 0 && <List />}
+			{Boolean(count) && <Badge />}
+			{!!count && <Badge />}
+			{isOpen && <Modal />}
+			{maybeBool && <Modal />}
+			{nullBool && <Modal />}
+			{true && <Modal />}
+			{false && <Modal />}
+			{errorMsg && <Alert>{errorMsg}</Alert>}
+			{optStr && <Alert>{optStr}</Alert>}
+			{"" && <Alert />}
+			{user && <Profile user={user} />}
+			{items && <List />}
+			{obj && <View />}
+			{fn && <View />}
+			{sym && <View />}
+			{anyVal && <View />}
+			{unknownVal && <View />}
+			{null && <View />}
+			{undefined && <View />}
+			<button disabled={count && ready} />
+			<Comp icon={count && <Icon />} />
+			{count ? <Badge /> : null}
+			{1 && <Badge />}
+			{-1 && <Badge />}
+			{1n && <Badge />}
+			{nonZero && <Badge />}
+			{count}
+			{narrowed}
+		</div>
+	);
+}
+`
+	safe_bag := _lint_tsx(safe_tsx, &rules, alloc)
+	defer diag.bag_destroy(&safe_bag)
+	testing.expect_value(t, _count_code(&safe_bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 0)
+
+	// Non-JSX `.ts` files must emit 0 warnings and incur zero JSX walk overhead.
+	plain_ts := `
+export function nonJsx(count: number, doSomething: () => void) {
+	return count && doSomething();
+}
+`
+	ts_bag := _lint_ts(plain_ts, &rules, alloc)
+	defer diag.bag_destroy(&ts_bag)
+	testing.expect_value(t, _count_code(&ts_bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 0)
+}
+
+@(test)
+test_react_no_leaked_conditional_rendering_advanced_types_and_multifile :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	rules := _only_rule(.React_No_Leaked_Conditional_Rendering)
+
+	// 1. Zero literals (0, -0, NaN, 0n), type alias, branded numeric intersection,
+	//    constrained generics, and numeric enums (with 0 vs without 0).
+	adv_src := `
+declare function Badge(): any;
+type Count = number;
+type BrandedNum = number & { readonly __brand: "UserId" };
+type BrandedStr = string & { readonly __brand: "Email" };
+enum ZeroEnum { Idle = 0, Active = 1 }
+enum NonZeroEnum { Ok = 200, Created = 201 }
+
+export function LiteralsAndTypes(
+	aliasCount: Count,
+	brandedNum: BrandedNum,
+	brandedStr: BrandedStr,
+	zeroEnum: ZeroEnum,
+	nonZeroEnum: NonZeroEnum,
+) {
+	return (
+		<div>
+			{0 && <Badge />}
+			{-0 && <Badge />}
+			{NaN && <Badge />}
+			{0n && <Badge />}
+			{aliasCount && <Badge />}
+			{brandedNum && <Badge />}
+			{zeroEnum && <Badge />}
+			{brandedStr && <Badge />}
+			{nonZeroEnum && <Badge />}
+		</div>
+	);
+}
+
+export function GenericNum<T extends number>(v: T) {
+	return <div>{v && <Badge />}</div>;
+}
+
+export function GenericUnconstrained<T>(v: T) {
+	return <div>{v && <Badge />}</div>;
+}
+
+export function GenericStr<T extends string>(v: T) {
+	return <div>{v && <Badge />}</div>;
+}
+`
+	adv_bag := _lint_tsx(adv_src, &rules, alloc)
+	defer diag.bag_destroy(&adv_bag)
+	// 0, -0, NaN, 0n, aliasCount, brandedNum, zeroEnum, GenericNum<T extends number> => 8 warnings.
+	// brandedStr, nonZeroEnum, GenericUnconstrained, GenericStr => 0 warnings.
+	testing.expect_value(t, _count_code(&adv_bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 8)
+
+	// 2. Multi-file program (non-JSX `.ts` exporting `count` + `.tsx` consuming it) with scratch_arena.
+	files := [2]program.Memory_File{
+		{
+			path    = "/src/state.ts",
+			content = "export const count: number = 0;\nexport const label: string = 'ok';\nexport const nonJsx = count && label;\n",
+		},
+		{
+			path    = "/src/App.tsx",
+			content = "import { count, label } from './state';\ndeclare function Badge(): any;\nexport function App() {\n\treturn <div>{count && <Badge />}{label && <Badge />}</div>;\n}\n",
+		},
+	}
+	roots := [2]string{"/src/state.ts", "/src/App.tsx"}
+	cfg := program.default_load_config()
+	cfg.emit_unresolved_module_diags = false
+
+	prog, _ := program.program_load_memory(files[:], roots[:], cfg, alloc)
+	testing.expect(t, prog != nil)
+	if prog == nil {
+		return
+	}
+	defer program.program_destroy(prog)
+
+	scratch: arena.Arena
+	arena_err := arena.init(&scratch, arena.Arena_Options{
+		mode         = .Growing_VM,
+		reserve_size = 1 * mem.Megabyte,
+	})
+	testing.expect(t, arena_err == nil)
+	defer arena.destroy(&scratch)
+
+	bag: diag.Diag_Bag
+	testing.expect_value(t, diag.bag_init(&bag, {unlimited = true}, alloc), .None)
+	defer diag.bag_destroy(&bag)
+
+	lint_checked_program(prog, Type_Aware_Options{rules = &rules}, &bag, &scratch, alloc)
+	testing.expect_value(t, _count_code(&bag, lint_core.DIAG_X_LINT_REACT_NO_LEAKED_CONDITIONAL_RENDERING), 1)
+	fixed_app, app_changed := _apply_fixes(files[1].content, &bag, .Include_Suggestions, alloc)
+	defer if app_changed {
+		delete(fixed_app, alloc)
+	}
+	testing.expect(t, app_changed)
+	testing.expect(t, strings.contains(fixed_app, "{Boolean(count) && <Badge />}"))
+}

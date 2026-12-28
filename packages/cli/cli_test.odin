@@ -2298,7 +2298,7 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 		delete(tmp_root, alloc)
 	}
 
-	// Works in an empty directory WITHOUT mimir.toml and prints all 99 built-in rules.
+	// Works in an empty directory WITHOUT mimir.toml and prints all 113 built-in rules.
 	c := _run_capture({"lint", "--list-rules"}, tmp_root, alloc)
 	defer _capture_destroy(&c)
 	testing.expect_value(t, c.code, Exit_Code.Ok)
@@ -2318,16 +2318,21 @@ test_lint_list_rules_standalone :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(c.stdout, "X14606 | astro/no-deprecated-entry-render"))
 	testing.expect(t, strings.contains(c.stdout, "X14607 | astro/no-set-html-directive"))
 	testing.expect(t, strings.contains(c.stdout, "X14608 | astro/no-conflict-set-directives"))
+	testing.expect(t, strings.contains(c.stdout, "X14801 | react/rules-of-hooks"))
+	testing.expect(t, strings.contains(c.stdout, "X14802 | react/jsx-key"))
+	testing.expect(t, strings.contains(c.stdout, "X14808 | react/exhaustive-deps"))
+	testing.expect(t, strings.contains(c.stdout, "X14811 | react/no-leaked-conditional-rendering"))
+	testing.expect(t, strings.contains(c.stdout, "X14814 | react/no-children-prop"))
 	testing.expect(t, strings.contains(c.stdout, "X15001 | ts/no-floating-promises"))
 	testing.expect(t, strings.contains(c.stdout, "X16001 | typos/no-misspelling"))
 	testing.expect(t, strings.contains(c.stdout, "X17008 | unused/unresolved-imports"))
 	testing.expect(t, strings.contains(c.stdout, "X17501 | arch/no-cycles"))
 	testing.expect(t, strings.contains(c.stdout, "X17502 | arch/no-boundary-violation"))
 
-	// 1 header line + 99 rule lines = 100 lines total.
+	// 1 header line + 113 rule lines = 114 lines total.
 	lines := strings.split(strings.trim_right(c.stdout, "\n"), "\n", alloc)
 	defer delete(lines, alloc)
-	testing.expect_value(t, len(lines), 100)
+	testing.expect_value(t, len(lines), 114)
 }
 
 @(test)

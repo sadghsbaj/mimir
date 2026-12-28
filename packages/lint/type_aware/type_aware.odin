@@ -44,7 +44,8 @@ lint_checked_program :: proc(
 	if !_any_ts_rule_enabled(opts.rules) {
 		return
 	}
-	if !_has_eligible_files(prog) {
+	any_non_react := _any_non_react_ts_rule_enabled(opts.rules)
+	if !_has_eligible_files(prog, any_non_react) {
 		return
 	}
 	if bag.allocator.procedure == nil && cap(bag.items) == 0 {
@@ -97,6 +98,9 @@ lint_checked_program :: proc(
 	files_in_chk := 0
 	for meta in prog.files {
 		if !_is_eligible_user_file(meta) {
+			continue
+		}
+		if !any_non_react && !_file_has_jsx(meta) {
 			continue
 		}
 
@@ -190,8 +194,12 @@ lint_checked_program_with_checker :: proc(
 		ast.walk_ctx_destroy(&wctx)
 	}
 
+	any_non_react := _any_non_react_ts_rule_enabled(opts.rules)
 	for meta in prog.files {
 		if !_is_eligible_user_file(meta) {
+			continue
+		}
+		if !any_non_react && !_file_has_jsx(meta) {
 			continue
 		}
 		_lint_single_file(prog, chk, meta, opts.rules, &local_bag, &wctx, work_alloc)
@@ -313,10 +321,18 @@ _Lint_Ctx :: struct {
 	en_return_await:       bool,
 	en_unnecessary_assert: bool,
 	en_no_constant_cond:   bool,
+	en_react_leaked_cond:  bool,
 }
 
+// Return true iff any type-aware rule (`ts/*` or `react/no-leaked-conditional-rendering`) is enabled.
 @(private = "package", require_results)
 _any_ts_rule_enabled :: proc "contextless" (rules: ^lint_core.Rule_Config) -> bool {
+	return _any_non_react_ts_rule_enabled(rules) ||
+		lint_core.rule_enabled(rules, .React_No_Leaked_Conditional_Rendering)
+}
+
+@(private = "file", require_results)
+_any_non_react_ts_rule_enabled :: proc "contextless" (rules: ^lint_core.Rule_Config) -> bool {
 	return lint_core.rule_enabled(rules, .Ts_No_Floating_Promises) ||
 		lint_core.rule_enabled(rules, .Ts_No_Misused_Promises) ||
 		lint_core.rule_enabled(rules, .Ts_Await_Thenable) ||
@@ -328,9 +344,18 @@ _any_ts_rule_enabled :: proc "contextless" (rules: ^lint_core.Rule_Config) -> bo
 }
 
 @(private = "file", require_results)
-_has_eligible_files :: proc(prog: ^program.Program) -> bool {
+_file_has_jsx :: #force_inline proc "contextless" (meta: program.Program_File_Meta) -> bool {
+	return meta.prog != nil &&
+		((.Jsx_Element in meta.prog.present_kinds) || (.Jsx_Fragment in meta.prog.present_kinds))
+}
+
+@(private = "file", require_results)
+_has_eligible_files :: proc(prog: ^program.Program, include_non_jsx: bool) -> bool {
 	for meta in prog.files {
-		if _is_eligible_user_file(meta) {
+		if !_is_eligible_user_file(meta) {
+			continue
+		}
+		if include_non_jsx || _file_has_jsx(meta) {
 			return true
 		}
 	}
@@ -396,6 +421,18 @@ _lint_single_file :: proc(
 		en_return_await       = lint_core.rule_enabled(rules, .Ts_Return_Await),
 		en_unnecessary_assert = lint_core.rule_enabled(rules, .Ts_No_Unnecessary_Type_Assertion),
 		en_no_constant_cond   = lint_core.rule_enabled(rules, .No_Constant_Condition),
+		en_react_leaked_cond  = lint_core.rule_enabled(rules, .React_No_Leaked_Conditional_Rendering) && _file_has_jsx(meta),
+	}
+	if !(ctx.en_floating_promises ||
+		ctx.en_misused_promises ||
+		ctx.en_await_thenable ||
+		ctx.en_unnecessary_cond ||
+		ctx.en_switch_exhaustive ||
+		ctx.en_base_to_string ||
+		ctx.en_return_await ||
+		ctx.en_unnecessary_assert ||
+		ctx.en_react_leaked_cond) {
+		return
 	}
 	defer if ctx.has_overflow {
 		delete(ctx.fn_overflow)
@@ -559,8 +596,18 @@ _enter_node :: proc(wctx: ^ast.Walk_Ctx, node: ast.Ast_Node) -> ast.Walk_Control
 		}
 
 	case ^ast.Jsx_Element:
-		if n != nil && ctx.en_misused_promises {
-			_check_misused_promise_jsx_element(ctx, n)
+		if n != nil {
+			if ctx.en_misused_promises {
+				_check_misused_promise_jsx_element(ctx, n)
+			}
+			if ctx.en_react_leaked_cond {
+				_check_react_leaked_cond_children(ctx, n.children)
+			}
+		}
+
+	case ^ast.Jsx_Fragment:
+		if n != nil && ctx.en_react_leaked_cond {
+			_check_react_leaked_cond_children(ctx, n.children)
 		}
 
 	case ^ast.Class_Node:

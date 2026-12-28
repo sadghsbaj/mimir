@@ -3,8 +3,8 @@ name: mimir
 description: >-
   High-signal reference for operating the Mimir CLI (`mimir`), `mimir.toml`,
   Mimir's TypeScript/JavaScript/JSX/TSX/Svelte/Astro typechecker, Mimir's
-  19-dialect code formatter, Mimir's strict-by-default linter (99 built-in rules,
-  complexity guardrails, type-aware `ts/*`, Knip `unused/*`, `arch/*` cycles/boundaries,
+  19-dialect code formatter, Mimir's strict-by-default linter (113 built-in rules,
+  modern React 19 `react/*`, complexity guardrails, type-aware `ts/*`, Knip `unused/*`, `arch/*` cycles/boundaries,
   `typos`), native Odin lint plugins (`.mimir/plugins/*.odin`), Mimir's auto-synced
   SQLite codebase map (`mimir map`, `mimir map hotspots`), Mimir's AST-exact atomic
   refactoring (`mimir refactor`), Mimir's unified testing, UI chaos & native Chrome-CDP
@@ -45,7 +45,7 @@ description: >-
 | `mimir check [paths...] [--config <path>] [--threads <N>] [--json]` | Type-check JS/TS/JSX/TSX/Svelte/Astro (`--threads`: `0..=256`, `0 = auto`; use `--` before paths starting with `-`). |
 | `mimir fmt [paths...] [--check\|--write\|--diff] [--stdin <file>] [--config <path>] [--threads <N>] [--json]` | Format 19 dialects (JS/TS/JSX/TSX/Svelte/Astro/CSS/HTML/JSON/JSONC/TOML/YAML/XML/MD) with recursive embedded formatting and explicit CSS/import sorting. |
 | `mimir fmt order <diff\|sync> [flags]` | Inspect missing CSS properties (`diff [--json]`) or upgrade/merge/reset managed `.mimir/fmt/*.toml` templates (`sync [--dry-run] [--merge] [--reset] [--yes]`). |
-| `mimir lint [paths...] [--fix\|--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--no-arch] [--list-rules] [--config <path>] [--threads <N>] [--json]` | Strict-by-default multi-language linter (99 built-in rules incl. `complexity/*`, type-aware `ts/*`, Knip `unused/*`, `arch/*`, `typos`, native Odin plugins). |
+| `mimir lint [paths...] [--fix\|--fix-unsafe] [--only <parts>] [--no-type-aware] [--no-typos] [--no-unused] [--no-arch] [--list-rules] [--config <path>] [--threads <N>] [--json]` | Strict-by-default multi-language linter (113 built-in rules incl. `react/*`, `complexity/*`, type-aware `ts/*`, Knip `unused/*`, `arch/*`, `typos`, native Odin plugins). |
 | `mimir verify [paths...] [--fix\|--fix-unsafe] [--changed] [--base <ref>] [--no-fmt] [--no-check] [--no-lint] [--config <path>] [--threads <N>] [--json]` | Unified `fmt` + `check` + `lint` pipeline with deduplicated diagnostics, ordered `--fix` (`lint --fix` -> `fmt --write` -> re-verify), and `--changed` git + `mimir map` blast-radius scoping (auto-escalates on config/manifest changes). |
 | `mimir map [path\|outline\|show\|hotspots\|find\|refs\|callers\|impact\|sql\|status\|rebuild] [args] [flags]` | Auto-synced SQLite codebase map (schema v2): architecture overview, file outlines, symbol code slices (`show --with-types --budget` + complexity header), risk-ranked `hotspots`, ranked FTS5 symbol search, exact/heuristic refs, call graphs, blast-radius impact, and sandboxed read-only SQL. |
 | `mimir refactor <move\|rename> [args] [--dry-run] [--no-verify] [--config <path>] [--threads <N>] [--json]` | AST-exact atomic multi-file refactoring across JS/TS/JSX/TSX/Svelte/Astro/CSS: `move <src> <dst>` rewrites outgoing/incoming imports, barrels, NodeNext extensions, CSS `@import`s, and `tsconfig.paths`; `rename <target> <newName>` renames symbols across files/barrels/shorthands with 3-way scope-collision guards and explicit `skipped_heuristic` reporting. |
@@ -114,7 +114,7 @@ mimir lint                            # Strict-by-default lint across workspace
 mimir lint --fix                      # Apply .Safe fixes (multi-pass, cycle/syntax guarded)
 mimir lint --fix-unsafe src/          # Apply .Safe + .Suggestion fixes on src/
 mimir lint --only rules,type-aware    # Run subset of subsystems (rules|type-aware|typos|unused|arch|plugins)
-mimir lint --list-rules               # Print compact table of all 99 built-in rules
+mimir lint --list-rules               # Print compact table of all 113 built-in rules
 mimir lint --json                     # Machine-readable RFC 8259 JSONL on stdout
 ```
 - **AI Anti-Laziness Rule (`complexity/*`):** Always fix `complexity/max-cognitive` (`X13501`) and `complexity/max-nesting` (`X13502`) FIRST via early returns, guard clauses, and cohesive helper extraction. Only use `// mimir-lint-disable-next-line complexity/max-cognitive -- <reason>` for genuine state machines, parsers, or dispatchers — always with an explicit `-- <reason>`.
@@ -210,7 +210,7 @@ mimir skill sync --dir .claude/skills # Syncs into custom skills directory
 - [Refactoring Reference](./references/refactor.md): `mimir refactor move` safety guarantees, AST-exact multi-host import/CSS/`tsconfig.paths` rewriting, pre-write syntax verification, atomic rollback, caveat warnings, compact/JSONL output, and exit codes.
 - [Typechecker & Diagnostics Reference](./references/check.md): `mimir check` target-resolution modes, TS stdlib lookup order, Svelte/Astro/JSX multi-host checking & overrides, exact compact and JSONL diagnostic formats, code domain prefixes.
 - [Formatter Reference](./references/fmt.md): `mimir fmt` modes/flags (`--write`, `--check`, `--diff`, `--stdin`), all 19 dialects, recursive embedded formatting, HTML whitespace modes, `mimir-fmt-ignore`, syntax-error safety, `F6001..F6006` diagnostics.
-- [Linter Reference](./references/lint.md): `mimir lint` flags/exit codes, strict-by-default zero-preset model, format coverage matrix, all 99 built-in rules (`X10001..X17502`, `X12998..X12999`, `complexity/*`), `[lint.complexity]` 2-tier thresholds, AI anti-laziness rule, Knip/arch/typos/type-aware contracts, and inline suppression syntax.
+- [Linter Reference](./references/lint.md): `mimir lint` flags/exit codes, strict-by-default zero-preset model, format coverage matrix, all 113 built-in rules (`X10001..X17502`, `X12998..X12999`, `react/*`, `complexity/*`), `[lint.complexity]` 2-tier thresholds, AI anti-laziness rule, Knip/arch/typos/type-aware contracts, and inline suppression syntax.
 - [Testing Platform Reference](./references/test.md): `mimir test` unit runner, `--changed` blast-radius scoping & escalation, dual-path informative `--coverage` (`v8`/`istanbul`/`mimir-v8` + map export joins), `mimir test mutate`, `mimir test fuzz`, UI chaos testing (`mimir test e2e --chaos`, `mimir test chaos`, `X9480..X9488`), exit codes, and `X9401..X9405` / `X9420..X9426` / `X19100..X19109` diagnostics.
 - [Browser & E2E Reference](./references/browser.md): `mimir test e2e` & `mimir browser` native Chrome-CDP engine (`inspect`, `audit`, `snapshot --diff`, dynamic dev-server ports), daemon security, locator grammar, all 39 step kinds (incl. `mock.passthrough`), all 20 `expect` assertions (incl. `style` & `no_overflow`), `.e2e.toml` scenarios, screenshots/video, and `X9450..X9479` diagnostics.
 - [Performance & Leak Profiling Reference](./references/perf.md): `mimir perf run` (Node.js >= 22 3-phase timing/V8 CPU+heap/GC OLS leak check), `mimir perf e2e` (Web Vitals, layout thrashing, JS CPU, DOM/EventListener/heap leak loop), Mann-Whitney U SQLite baselines (`perf.v1.sqlite`), and `X19200..X19249` diagnostics.

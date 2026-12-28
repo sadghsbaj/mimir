@@ -29,6 +29,7 @@ import lint_arch "mimir_lint:arch"
 import lint_core "mimir_lint:core"
 import lint_js "mimir_lint:js"
 import lint_plugin "mimir_lint:plugin"
+import lint_react "mimir_lint:react"
 import lint_type_aware "mimir_lint:type_aware"
 import lint_typos "mimir_lint:typos"
 import lint_unused "mimir_lint:unused"
@@ -175,7 +176,7 @@ _LINT_AUTO_MAX_WORKERS :: 8
 @(private = "file")
 _LINT_FALLBACK_CORES :: 4
 
-// Return strict default File_Lint_Options (all 99 built-in rules at default severity, all parts active).
+// Return strict default File_Lint_Options (all 113 built-in rules at default severity, all parts active).
 @(require_results)
 default_file_lint_options :: proc "contextless" () -> File_Lint_Options {
 	return File_Lint_Options{
@@ -639,16 +640,51 @@ _lint_file_source_with_arena :: proc(
 		syntax_errors = int(work_bag.error_count)
 
 		if run_rules && parse_res.program != nil {
+			is_ts := dialect == .TS || dialect == .TSX
+			is_jsx := dialect == .JSX || dialect == .TSX
+			is_svelte_mod := _is_svelte_module_path(file_path)
+
 			js_opts := lint_js.JS_Lint_Options{
 				rules      = &rules_local,
 				complexity = js_complexity,
-				is_ts      = dialect == .TS || dialect == .TSX,
-				is_jsx     = dialect == .JSX || dialect == .TSX,
+				is_ts      = is_ts,
+				is_jsx     = is_jsx,
 			}
-			if _is_svelte_module_path(file_path) {
+			if is_svelte_mod {
 				js_opts.extra_globals = SVELTE_EXTRA_GLOBALS[:]
 			}
-			lint_js.lint_program(parse_res.program, nil, src, &sf, js_opts, &work_bag, work_arena, alloc)
+
+			run_react := !is_svelte_mod && lint_react.classify_program(parse_res.program, is_jsx, &rules_local) != {}
+			need_sem :=
+				lint_js.needs_semantic(&rules_local, false) ||
+				(run_react && lint_react.needs_semantic(parse_res.program, is_jsx, &rules_local))
+
+			shared_sem: semantic.Semantic
+			shared_sem_ptr: ^semantic.Semantic
+			if need_sem {
+				sem_res := semantic.analyze(
+					work_arena,
+					parse_res.program,
+					nil,
+					{
+						skip_syntax_checks = true,
+						skip_class_table   = true,
+					},
+				)
+				shared_sem = sem_res.semantic
+				shared_sem_ptr = &shared_sem
+			}
+
+			lint_js.lint_program(parse_res.program, shared_sem_ptr, src, &sf, js_opts, &work_bag, work_arena, alloc)
+
+			if run_react {
+				react_opts := lint_react.React_Lint_Options{
+					rules  = &rules_local,
+					is_ts  = is_ts,
+					is_jsx = is_jsx,
+				}
+				lint_react.lint_program(parse_res.program, shared_sem_ptr, src, &sf, react_opts, &work_bag, work_arena, alloc)
+			}
 		}
 
 		if run_plugins && len(parse_res.tokens) > 0 {
@@ -2761,8 +2797,9 @@ _run_graph_passes :: proc(
 // Internal Helpers
 // =============================================================================
 
+// All type-aware lint rules (`ts/*` + type-aware `react/*` rules) executed in Step B.
 @(private = "file", rodata)
-_TS_RULE_IDS := [8]lint_core.Rule_Id{
+_TS_RULE_IDS := [9]lint_core.Rule_Id{
 	.Ts_No_Floating_Promises,
 	.Ts_No_Misused_Promises,
 	.Ts_Await_Thenable,
@@ -2771,6 +2808,7 @@ _TS_RULE_IDS := [8]lint_core.Rule_Id{
 	.Ts_No_Base_To_String,
 	.Ts_Return_Await,
 	.Ts_No_Unnecessary_Type_Assertion,
+	.React_No_Leaked_Conditional_Rendering,
 }
 
 @(private = "file")

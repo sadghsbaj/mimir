@@ -52,7 +52,7 @@ test_registry_invariants_and_roundtrips :: proc(t: ^testing.T) {
 		testing.expect(t, is_valid_rule_pattern(meta.name), "exact rule name must be valid pattern")
 	}
 
-	testing.expect_value(t, count, 99)
+	testing.expect_value(t, count, 113)
 
 	// Negative lookups & boundary checks.
 	_, bad_name := find_rule_by_name("no-such-rule")
@@ -129,6 +129,23 @@ test_default_severities_and_config_helpers :: proc(t: ^testing.T) {
 	testing.expect_value(t, ALL_RULES[.Astro_No_Set_Html_Directive].fixable, Fix_Capability.None)
 	testing.expect_value(t, rule_severity(&cfg, .Astro_No_Conflict_Set_Directives), Rule_Severity.Error)
 	testing.expect_value(t, ALL_RULES[.Astro_No_Conflict_Set_Directives].fixable, Fix_Capability.None)
+	testing.expect_value(t, rule_severity(&cfg, .React_Rules_Of_Hooks), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .React_Jsx_Key), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .React_Jsx_No_Duplicate_Props), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .React_No_Nested_Component_Definitions), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .React_No_Danger_With_Children), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .React_Void_Dom_Elements_No_Children), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .React_No_Set_State_In_Render), Rule_Severity.Error)
+	testing.expect_value(t, rule_severity(&cfg, .React_Exhaustive_Deps), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .React_No_Set_State_In_Effect), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .React_No_Refs_During_Render), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .React_No_Leaked_Conditional_Rendering), Rule_Severity.Warning)
+	testing.expect_value(t, ALL_RULES[.React_No_Leaked_Conditional_Rendering].domain, Rule_Domain.Type_Aware)
+	testing.expect_value(t, ALL_RULES[.React_No_Leaked_Conditional_Rendering].category, Rule_Category.Type_Aware)
+	testing.expect_value(t, ALL_RULES[.React_No_Leaked_Conditional_Rendering].fixable, Fix_Capability.Suggestion)
+	testing.expect_value(t, rule_severity(&cfg, .React_No_Array_Index_Key), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .React_No_Unstable_Default_Props), Rule_Severity.Warning)
+	testing.expect_value(t, rule_severity(&cfg, .React_No_Children_Prop), Rule_Severity.Warning)
 	testing.expect_value(t, rule_severity(&cfg, .Ts_No_Floating_Promises), Rule_Severity.Error)
 	testing.expect_value(t, rule_severity(&cfg, .Ts_Return_Await), Rule_Severity.Warning)
 	testing.expect_value(t, rule_severity(&cfg, .Typos_No_Misspelling), Rule_Severity.Warning)
@@ -176,6 +193,8 @@ test_patterns_levenshtein_and_overrides :: proc(t: ^testing.T) {
 	testing.expect(t, is_valid_rule_pattern("css/*"))
 	testing.expect(t, is_valid_rule_pattern("svelte/*"))
 	testing.expect(t, is_valid_rule_pattern("astro/*"))
+	testing.expect(t, is_valid_rule_pattern("react/*"))
+	testing.expect_value(t, pattern_required_parts("react/*"), Lint_Domain_Mask{.Rules, .Type_Aware})
 	testing.expect(t, is_valid_rule_pattern("perf/*"))
 	testing.expect(t, is_valid_rule_pattern("unused/*"))
 	testing.expect(t, is_valid_rule_pattern("typos/*"))
@@ -264,15 +283,29 @@ test_write_rule_list :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(out, "X14606 | astro/no-deprecated-entry-render | web | warn | none |"))
 	testing.expect(t, strings.contains(out, "X14607 | astro/no-set-html-directive | web | error | none |"))
 	testing.expect(t, strings.contains(out, "X14608 | astro/no-conflict-set-directives | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14801 | react/rules-of-hooks | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14802 | react/jsx-key | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14803 | react/jsx-no-duplicate-props | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14804 | react/no-nested-component-definitions | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14805 | react/no-danger-with-children | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14806 | react/void-dom-elements-no-children | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14807 | react/no-set-state-in-render | web | error | none |"))
+	testing.expect(t, strings.contains(out, "X14808 | react/exhaustive-deps | web | warn | none |"))
+	testing.expect(t, strings.contains(out, "X14809 | react/no-set-state-in-effect | web | warn | none |"))
+	testing.expect(t, strings.contains(out, "X14810 | react/no-refs-during-render | web | warn | none |"))
+	testing.expect(t, strings.contains(out, "X14811 | react/no-leaked-conditional-rendering | type-aware | warn | suggestion |"))
+	testing.expect(t, strings.contains(out, "X14812 | react/no-array-index-key | web | warn | none |"))
+	testing.expect(t, strings.contains(out, "X14813 | react/no-unstable-default-props | web | warn | none |"))
+	testing.expect(t, strings.contains(out, "X14814 | react/no-children-prop | web | warn | none |"))
 	testing.expect(t, strings.contains(out, "X17008 | unused/unresolved-imports | unused | error | none |"))
 	testing.expect(t, strings.contains(out, "X13501 | complexity/max-cognitive | js | warn | none |"))
 	testing.expect(t, strings.contains(out, "X13502 | complexity/max-nesting | js | warn | none |"))
 	testing.expect(t, strings.contains(out, "X17501 | arch/no-cycles | arch | error | none |"))
 	testing.expect(t, strings.contains(out, "X17502 | arch/no-boundary-violation | arch | error | none |"))
 
-	// Header + 99 rule lines = 100 lines.
+	// Header + 113 rule lines = 114 lines.
 	lines := strings.count(out, "\n")
-	testing.expect_value(t, lines, 100)
+	testing.expect_value(t, lines, 114)
 }
 
 // ============================================================================
