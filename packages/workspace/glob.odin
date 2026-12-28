@@ -183,6 +183,62 @@ glob_set_can_prune_dir :: proc "contextless" (gs: ^Glob_Set, rel_dir: string) ->
 	return false
 }
 
+// Returns true iff at least one pattern in `gs` could match a descendant file inside `rel_dir`,
+// enabling sound early directory pruning for `[workspace].include` globs.
+// Soundness invariant: NEVER returns false if any descendant path under `rel_dir` could match `gs`.
+@(require_results)
+glob_set_can_enter_dir :: proc "contextless" (gs: ^Glob_Set, rel_dir: string) -> bool {
+	if gs == nil || len(gs.entries) == 0 || len(rel_dir) == 0 {
+		return true
+	}
+	if _, _, has_first_dir := _next_segment(rel_dir, 0); !has_first_dir {
+		return true
+	}
+	for e in gs.entries {
+		if _compiled_glob_can_enter_dir(e, rel_dir) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_seg_contains_dstar :: proc "contextless" (seg: string) -> bool {
+	for i := 0; i + 1 < len(seg); i += 1 {
+		if seg[i] == '*' && seg[i + 1] == '*' {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", require_results)
+_compiled_glob_can_enter_dir :: proc "contextless" (e: _Compiled_Glob, rel_dir: string) -> bool {
+	pat_pos := 0
+	dir_pos := 0
+
+	for {
+		dir_seg, dir_next, has_dir := _next_segment(rel_dir, dir_pos)
+		pat_seg, pat_next, has_pat := _next_segment(e.pattern, pat_pos)
+
+		if !has_dir {
+			return has_pat || e.dir_only
+		}
+		if !has_pat {
+			return e.dir_only
+		}
+		if pat_seg == "**" || _seg_contains_dstar(pat_seg) {
+			return true
+		}
+		if !_match_segment(pat_seg, dir_seg) {
+			return false
+		}
+
+		dir_pos = dir_next
+		pat_pos = pat_next
+	}
+}
+
 // =============================================================================
 // Package-Private Non-Backtracking Matching Primitives (shared with gitignore)
 // =============================================================================
@@ -365,7 +421,7 @@ _path_basename_slash :: proc "contextless" (path: string) -> string {
 // Internal Helpers: Validation, Character Classes, Brace Expansion & Compilation
 // =============================================================================
 
-@(private = "file", require_results)
+@(private = "package", require_results)
 _next_segment :: proc "contextless" (s: string, pos: int) -> (seg: string, next_pos: int, ok: bool) {
 	n := len(s)
 	i := pos

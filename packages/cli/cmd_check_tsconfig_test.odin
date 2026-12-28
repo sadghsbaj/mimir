@@ -332,3 +332,313 @@ clearInterval(timer);
 		testing.expectf(t, c.code == .Ok, "scoped check of vite.config.ts must match tsconfig.node.json, got stdout=%q stderr=%q", c.stdout, c.stderr)
 	}
 }
+
+@(private = "file")
+REACT_JSX_RUNTIME_STUB_DTS :: `export namespace JSX {
+	export interface Element {
+		__reactElement: true;
+	}
+	export interface IntrinsicElements {
+		div: { title?: string; children?: any };
+		span: { label: string };
+	}
+}
+`
+
+// Polyglot repo (NO root `package.json`, NO root `tsconfig.json`) with a nested React TSX
+// frontend under `apps/desktop/frontend/` using `jsx: "react-jsx"` and `@/*` path aliases.
+// Both `mimir check` (workspace-walk) and `mimir check apps/desktop/frontend/src/App.tsx`
+// MUST auto-discover `apps/desktop/frontend/tsconfig.json` when `[check].tsconfig = ""`.
+@(test)
+test_cli_check_polyglot_react_tsx_frontend :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-poly-tsx-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	_ts_write_file(t, tmp_root, {"mimir.toml"}, `[workspace]
+include = ["apps/desktop/frontend/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = ""
+svelte = false
+astro = false
+jsx = true
+skip_lib_check = true
+warnings_as_errors = false
+`, alloc)
+
+	_ts_write_file(t, tmp_root, {"apps", "desktop", "frontend", "tsconfig.json"}, `{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": ["src"]
+}
+`, alloc)
+
+	_ts_write_file(t, tmp_root, {"apps", "desktop", "frontend", "node_modules", "react", "jsx-runtime.d.ts"}, REACT_JSX_RUNTIME_STUB_DTS, alloc)
+
+	_ts_write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "utils", "greet.ts"}, `export function formatGreeting(name: string): string {
+  return "Hello " + name;
+}
+`, alloc)
+
+	_ts_write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "App.tsx"}, `import { formatGreeting } from "@/utils/greet";
+
+export function App() {
+  return (
+    <div title={formatGreeting("Mimir")}>
+      <span label="ready" />
+    </div>
+  );
+}
+`, alloc)
+
+	// 1. Workspace-wide check passes cleanly with `jsx: "react-jsx"` and `@/*` path mapping.
+	{
+		c := _ts_run_capture({"check"}, tmp_root, alloc)
+		defer _ts_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "polyglot workspace check must pass, got stdout=%q stderr=%q", c.stdout, c.stderr)
+	}
+
+	// 2. Scoped positional check passes cleanly.
+	{
+		c := _ts_run_capture({"check", "apps/desktop/frontend/src/App.tsx"}, tmp_root, alloc)
+		defer _ts_capture_destroy(&c)
+		testing.expectf(t, c.code == .Ok, "polyglot scoped check must pass, got stdout=%q stderr=%q", c.stdout, c.stderr)
+	}
+
+	// 3. Negative check proving `react-jsx` JSX intrinsic prop type checking is genuinely active.
+	_ts_write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "Bad.tsx"}, `export function Bad() {
+  return <span label={123} />;
+}
+`, alloc)
+	{
+		c := _ts_run_capture({"check", "apps/desktop/frontend/src/Bad.tsx"}, tmp_root, alloc)
+		defer _ts_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Diag_Error)
+		testing.expectf(t, strings.contains(c.stdout, "Bad.tsx:2:") && strings.contains(c.stdout, "T3131"), "expected JSX prop type mismatch T3131, got:\n%s", c.stdout)
+	}
+}
+
+// Actionable UX hint when `mimir.toml` has `[check].tsconfig = "tsconfig.json"` at a polyglot
+// root where no root `tsconfig.json` exists, but a sub-package `tsconfig.json` does exist.
+@(test)
+test_cli_check_polyglot_missing_root_tsconfig_actionable_hint :: proc(t: ^testing.T) {
+	alloc := context.allocator
+	tmp_root, tmp_err := os.make_directory_temp("", "mimir-cli-poly-hint-*", alloc)
+	testing.expect_value(t, tmp_err, nil)
+	defer {
+		_ = os.remove_all(tmp_root)
+		delete(tmp_root, alloc)
+	}
+
+	_ts_write_file(t, tmp_root, {"mimir.toml"}, `[workspace]
+include = ["apps/desktop/frontend/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = false
+astro = false
+jsx = true
+skip_lib_check = true
+warnings_as_errors = false
+`, alloc)
+
+	_ts_write_file(t, tmp_root, {"apps", "desktop", "frontend", "tsconfig.json"}, `{
+  "compilerOptions": { "target": "ES2022", "jsx": "react-jsx", "strict": true },
+  "include": ["src"]
+}
+`, alloc)
+	_ts_write_file(t, tmp_root, {"apps", "desktop", "frontend", "src", "App.tsx"}, `export const x = 1;`, alloc)
+
+	expected_hint := `hint: found sub-package tsconfig (e.g. apps/desktop/frontend/tsconfig.json); set [check].tsconfig = "" for automatic per-package tsconfig discovery`
+
+	// 1. Workspace mode (`mimir check`) emits error + actionable sub-package hint.
+	{
+		c := _ts_run_capture({"check"}, tmp_root, alloc)
+		defer _ts_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expectf(t, strings.contains(c.stderr, "error: tsconfig not found:"), "expected tsconfig not found error, got stderr=%q", c.stderr)
+		testing.expectf(t, strings.contains(c.stderr, expected_hint), "expected actionable sub-package hint in workspace mode, got stderr=%q", c.stderr)
+	}
+
+	// 2. Scoped positional mode (`mimir check apps/desktop/frontend/src/App.tsx`) also emits the hint.
+	{
+		c := _ts_run_capture({"check", "apps/desktop/frontend/src/App.tsx"}, tmp_root, alloc)
+		defer _ts_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expectf(t, strings.contains(c.stderr, "error: tsconfig not found:"), "expected tsconfig not found error, got stderr=%q", c.stderr)
+		testing.expectf(t, strings.contains(c.stderr, expected_hint), "expected actionable sub-package hint in scoped mode, got stderr=%q", c.stderr)
+	}
+
+	// 3. Negative case: when NO sub-package tsconfig exists, do NOT emit the sub-package hint.
+	plain_root, plain_err := os.make_directory_temp("", "mimir-cli-poly-nohint-*", alloc)
+	testing.expect_value(t, plain_err, nil)
+	defer {
+		_ = os.remove_all(plain_root)
+		delete(plain_root, alloc)
+	}
+	_ts_write_file(t, plain_root, {"mimir.toml"}, `[workspace]
+include = ["src/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = "tsconfig.json"
+svelte = false
+astro = false
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+`, alloc)
+	_ts_write_file(t, plain_root, {"src", "plain.ts"}, `export const a = 1;`, alloc)
+	{
+		c := _ts_run_capture({"check"}, plain_root, alloc)
+		defer _ts_capture_destroy(&c)
+		testing.expect_value(t, c.code, Exit_Code.Usage_Or_Config)
+		testing.expectf(t, strings.contains(c.stderr, "error: tsconfig not found:"), "expected tsconfig not found error, got stderr=%q", c.stderr)
+		testing.expectf(t, !strings.contains(c.stderr, "found sub-package tsconfig"), "must NOT emit sub-package hint when none exist, got stderr=%q", c.stderr)
+	}
+}
+
+// Gap A + Gap B regression:
+// - Gap A: polyglot Astro frontend (`apps/docs/package.json` depends on `"astro"`, NO root
+//   `package.json`) loads the Astro prelude in single-group check paths.
+// - Gap B: per-group `node_modules/typescript/lib` under `apps/subpkg/` is probed before
+//   root/embedded libs when `[check].lib_dir == ""`.
+@(test)
+test_cli_check_polyglot_astro_prelude_and_per_group_lib_dir :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// Gap A: Polyglot Astro frontend without root package.json (single-group workspace & scoped).
+	{
+		astro_root, tmp_err := os.make_directory_temp("", "mimir-cli-poly-astro-*", alloc)
+		testing.expect_value(t, tmp_err, nil)
+		defer {
+			_ = os.remove_all(astro_root)
+			delete(astro_root, alloc)
+		}
+
+		_ts_write_file(t, astro_root, {"mimir.toml"}, `[workspace]
+include = ["apps/docs/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = ""
+svelte = false
+astro = true
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+`, alloc)
+		_ts_write_file(t, astro_root, {"apps", "docs", "package.json"}, `{
+  "name": "docs",
+  "dependencies": { "astro": "^5.0.0" }
+}
+`, alloc)
+		_ts_write_file(t, astro_root, {"apps", "docs", "tsconfig.json"}, `{
+  "compilerOptions": { "target": "ES2022", "strict": true, "noEmit": true },
+  "include": ["src"]
+}
+`, alloc)
+		_ts_write_file(t, astro_root, {"apps", "docs", "src", "env-helper.ts"}, `export const isSsr: boolean = import.meta.env.SSR;
+export const locals: App.Locals = {};
+`, alloc)
+
+		c_ws := _ts_run_capture({"check"}, astro_root, alloc)
+		defer _ts_capture_destroy(&c_ws)
+		testing.expectf(t, c_ws.code == .Ok, "polyglot Astro workspace check must load Astro prelude via load_cfg.base_dir, got stdout=%q stderr=%q", c_ws.stdout, c_ws.stderr)
+
+		c_sc := _ts_run_capture({"check", "apps/docs/src/env-helper.ts"}, astro_root, alloc)
+		defer _ts_capture_destroy(&c_sc)
+		testing.expectf(t, c_sc.code == .Ok, "polyglot Astro scoped check must load Astro prelude via load_cfg.base_dir, got stdout=%q stderr=%q", c_sc.stdout, c_sc.stderr)
+	}
+
+	// Gap B: Per-group `node_modules/typescript/lib` detected under sub-package directory.
+	{
+		lib_root, tmp_err := os.make_directory_temp("", "mimir-cli-poly-libdir-*", alloc)
+		testing.expect_value(t, tmp_err, nil)
+		defer {
+			_ = os.remove_all(lib_root)
+			delete(lib_root, alloc)
+		}
+
+		_ts_write_file(t, lib_root, {"mimir.toml"}, `[workspace]
+include = ["apps/**"]
+ignore = [".git/**", "node_modules/**", "dist/**"]
+respect_gitignore = true
+threads = 1
+
+[check]
+tsconfig = ""
+svelte = false
+astro = false
+jsx = false
+skip_lib_check = true
+warnings_as_errors = false
+`, alloc)
+
+		_ts_write_file(t, lib_root, {"apps", "subpkg", "tsconfig.json"}, `{
+  "compilerOptions": { "target": "ES5", "lib": ["ES5"], "strict": true, "noEmit": true },
+  "include": ["src"]
+}
+`, alloc)
+		_ts_write_file(t, lib_root, {"apps", "subpkg", "node_modules", "typescript", "lib", "lib.es5.d.ts"}, `interface Object {}
+interface Function {}
+interface String {}
+interface Boolean {}
+interface Number {}
+interface RegExp {}
+interface IArguments {}
+interface Array<T> { length: number; }
+declare const __MIMIR_SUBPKG_LIB_MARKER__: string;
+`, alloc)
+		_ts_write_file(t, lib_root, {"apps", "subpkg", "src", "index.ts"}, `export const marker: string = __MIMIR_SUBPKG_LIB_MARKER__;
+`, alloc)
+
+		// 1. Single-group workspace & scoped check use apps/subpkg/node_modules/typescript/lib.
+		c_ws := _ts_run_capture({"check"}, lib_root, alloc)
+		defer _ts_capture_destroy(&c_ws)
+		testing.expectf(t, c_ws.code == .Ok, "single-group workspace check must probe subpkg node_modules/typescript/lib, got stdout=%q stderr=%q", c_ws.stdout, c_ws.stderr)
+
+		c_sc := _ts_run_capture({"check", "apps/subpkg/src/index.ts"}, lib_root, alloc)
+		defer _ts_capture_destroy(&c_sc)
+		testing.expectf(t, c_sc.code == .Ok, "single-group scoped check must probe subpkg node_modules/typescript/lib, got stdout=%q stderr=%q", c_sc.stdout, c_sc.stderr)
+
+		// 2. Multi-group check: add a second package with NO node_modules (uses embedded libs!)
+		//    and verify BOTH packages pass with isolated Lib_Caches.
+		_ts_write_file(t, lib_root, {"apps", "other", "tsconfig.json"}, `{
+  "compilerOptions": { "target": "ES2022", "lib": ["ES2022"], "strict": true, "noEmit": true },
+  "include": ["src"]
+}
+`, alloc)
+		_ts_write_file(t, lib_root, {"apps", "other", "src", "other.ts"}, `export const m = new Map<string, number>();
+`, alloc)
+
+		c_multi := _ts_run_capture({"check"}, lib_root, alloc)
+		defer _ts_capture_destroy(&c_multi)
+		testing.expectf(t, c_multi.code == .Ok, "multi-group check must isolate subpkg lib_dir and embedded libs, got stdout=%q stderr=%q", c_multi.stdout, c_multi.stderr)
+	}
+}

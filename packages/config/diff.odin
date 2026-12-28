@@ -1132,6 +1132,8 @@ _schema_default_toml :: proc "contextless" (section: string, key: string) -> (va
 			return `"http://127.0.0.1:5173"`, true
 		case "start_command":
 			return "[]", true
+		case "cwd":
+			return `""`, true
 		case "ready_path":
 			return `"/"`, true
 		case "ready_contains":

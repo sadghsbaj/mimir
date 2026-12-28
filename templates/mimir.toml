@@ -79,6 +79,7 @@ dir = "tests/e2e"
 pattern = ["**/*.e2e.toml"]
 url = "http://127.0.0.1:5173"
 start_command = []
+cwd = ""
 ready_path = "/"
 ready_contains = ""
 ready_url_pattern = ""

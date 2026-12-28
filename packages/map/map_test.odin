@@ -4592,6 +4592,101 @@ test_cold_build_chunked_batches_cross_batch_resolution :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_polyglot_ancestor_package_discovery_aliases_and_manifests :: proc(t: ^testing.T) {
+	root := _make_temp_project(t, "mimir-map-poly-anc-*")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	// Polyglot repo: no root package.json; frontend lives under `apps/desktop/frontend/`,
+	// while `[workspace].include` only walks `apps/desktop/frontend/src/**`.
+	_write_project_file(t, root, "mimir.toml", `[workspace]
+include = ["apps/desktop/frontend/src/**"]
+ignore = ["node_modules/**"]
+respect_gitignore = false
+threads = 0
+`)
+	_write_project_file(t, root, "apps/desktop/frontend/package.json", `{
+  "name": "desktop-frontend",
+  "private": true
+}
+`)
+	_write_project_file(t, root, "apps/desktop/frontend/tsconfig.json", `{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  }
+}
+`)
+	_write_project_file(t, root, "apps/desktop/frontend/src/utils.ts", `export function formatTitle(name: string): string {
+	return name.toUpperCase();
+}
+`)
+	_write_project_file(t, root, "apps/desktop/frontend/src/main.ts", `import { formatTitle } from "@/utils";
+
+export function renderHeader(name: string): string {
+	return formatTitle(name);
+}
+`)
+	// Nested standalone subproject with its own `mimir.toml` MUST NOT be registered as a package/manifest.
+	_write_project_file(t, root, "apps/nested/mimir.toml", "[workspace]\n")
+	_write_project_file(t, root, "apps/nested/package.json", `{"name":"nested-sub"}`)
+	_write_project_file(t, root, "apps/nested/src/x.ts", "export const x = 1;\n")
+
+	opts := Map_Options{
+		project_root      = root,
+		include           = {"apps/desktop/frontend/src/**"},
+		ignore            = {"node_modules/**"},
+		respect_gitignore = false,
+	}
+
+	res, err := sync_workspace(opts, context.allocator)
+	testing.expect_value(t, err, Map_Error.None)
+	testing.expect_value(t, res.total_files, i64(2))
+	testing.expect_value(t, res.caveats.unresolved_edges, i64(0))
+
+	// Verify `@/utils` alias resolved to `apps/desktop/frontend/src/utils.ts` and manifests tracked both files!
+	db := _open_test_db_ro(t, root)
+	defer _ = sqlite.close(&db)
+
+	abs_man, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM manifests WHERE rel_path LIKE '/%';")
+	testing.expect_value(t, abs_man, i64(0))
+
+	fe_pj, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM manifests WHERE rel_path = 'apps/desktop/frontend/package.json';")
+	testing.expect_value(t, fe_pj, i64(1))
+
+	fe_tc, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM manifests WHERE rel_path = 'apps/desktop/frontend/tsconfig.json';")
+	testing.expect_value(t, fe_tc, i64(1))
+
+	nested_pj, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM manifests WHERE rel_path = 'apps/nested/package.json';")
+	testing.expect_value(t, nested_pj, i64(0))
+
+	resolved_edges, _ := _query_single_i64(t, &db, "SELECT COUNT(*) FROM edges WHERE dst_file_id IS NOT NULL;")
+	testing.expect_value(t, resolved_edges, i64(1))
+
+	// Confirm callers query sees `renderHeader` -> `formatTitle` across the `@/utils` alias!
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	defer strings.builder_destroy(&b)
+	cerr := run_callers(strings.to_writer(&b), opts, Callers_Options{
+		target    = "formatTitle",
+		direction = .In,
+		depth     = 1,
+		format    = .Compact,
+	}, context.allocator)
+	testing.expect_value(t, cerr, Map_Error.None)
+	testing.expectf(
+		t,
+		strings.contains(strings.to_string(b), "renderHeader"),
+		"expected renderHeader to resolve formatTitle via @/utils alias, got:\n%s",
+		strings.to_string(b),
+	)
+}
+
 // Keep `io` referenced cleanly.
 @(private = "file")
 _unused_io_check :: proc(w: io.Writer) {

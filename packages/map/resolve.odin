@@ -361,6 +361,42 @@ _discover_workspace_env :: proc(
 		}
 	}
 
+	// Polyglot ancestor package discovery: when `[workspace].include` scopes walking to a nested
+	// subdirectory (e.g. `apps/desktop/frontend/src/**`), enclosing `package.json` and
+	// `tsconfig.json`/`jsconfig.json` files do not appear in `walk_entries`. Walk upward from
+	// unique parent directories (bounded by `root_dir`, skipping nested `mimir.toml` dirs) so
+	// path aliases and manifest invalidation work seamlessly.
+	if len(ws_globs) == 0 {
+		probed_ancestor_dirs := make(map[string]struct{}, 32, scratch_alloc)
+		for ent in walk_entries {
+			rel_d := _rel_parent_dir(ent.rel_path)
+			for len(rel_d) > 0 {
+				if rel_d in probed_ancestor_dirs {
+					break
+				}
+				probed_ancestor_dirs[rel_d] = {}
+
+				if _ancestor_has_nested_mimir_toml(scratch, root_dir, rel_d) {
+					break
+				}
+
+				if abs_probe, cerr := arena.alloc_concat(scratch, root_dir, "/", rel_d); cerr == nil && (abs_probe not_in seen_pkg_dirs) {
+					has_pkg := _file_exists_non_dir(scratch, abs_probe, "package.json")
+					has_tc := _file_exists_non_dir(scratch, abs_probe, "tsconfig.json") || _file_exists_non_dir(scratch, abs_probe, "jsconfig.json")
+					if has_pkg || has_tc {
+						if owned_abs, aerr := arena.alloc_concat(out_arena, root_dir, "/", rel_d); aerr == nil {
+							seen_pkg_dirs[owned_abs] = {}
+							child_pkg := _load_pkg_info(out_arena, scratch, root_dir, owned_abs, _clone_arena_str(out_arena, rel_d), false, &manifests_dyn, &seen_manifests, heap_alloc)
+							_, _ = append(&pkgs_dyn, child_pkg)
+						}
+					}
+				}
+
+				rel_d = _rel_parent_dir(rel_d)
+			}
+		}
+	}
+
 	if len(manifests_dyn) > 1 {
 		slice.sort_by(manifests_dyn[:], proc(a, b: Manifest_Record) -> bool {
 			return a.rel_path < b.rel_path
@@ -391,6 +427,42 @@ _discover_workspace_env :: proc(
 	}
 
 	return env
+}
+
+@(private = "file", require_results)
+_rel_parent_dir :: proc "contextless" (rel_path: string) -> string {
+	for i := len(rel_path) - 1; i >= 0; i -= 1 {
+		if rel_path[i] == '/' {
+			return rel_path[:i]
+		}
+	}
+	return ""
+}
+
+@(private = "file", require_results)
+_file_exists_non_dir :: proc(scratch: ^arena.Arena, abs_dir: string, filename: string) -> bool {
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+	cand, err := arena.alloc_concat(scratch, abs_dir, "/", filename)
+	if err != nil {
+		return false
+	}
+	return os.exists(cand) && !os.is_directory(cand)
+}
+
+@(private = "file", require_results)
+_ancestor_has_nested_mimir_toml :: proc(scratch: ^arena.Arena, root_dir: string, rel_dir: string) -> bool {
+	tmp := arena.temp_begin(scratch)
+	defer arena.temp_end(tmp)
+	cur := rel_dir
+	for len(cur) > 0 {
+		cand, err := arena.alloc_concat(scratch, root_dir, "/", cur, "/mimir.toml")
+		if err == nil && os.exists(cand) && !os.is_directory(cand) {
+			return true
+		}
+		cur = _rel_parent_dir(cur)
+	}
+	return false
 }
 
 @(private = "file")

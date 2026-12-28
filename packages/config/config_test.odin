@@ -128,6 +128,7 @@ test_template_mimir_toml_valid :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, cfg.test.e2e.url, def_test.e2e.url)
 	testing.expect_value(t, len(cfg.test.e2e.start_command), len(def_test.e2e.start_command))
+	testing.expect_value(t, cfg.test.e2e.cwd, def_test.e2e.cwd)
 	testing.expect_value(t, cfg.test.e2e.ready_path, def_test.e2e.ready_path)
 	testing.expect_value(t, cfg.test.e2e.ready_contains, def_test.e2e.ready_contains)
 	testing.expect_value(t, cfg.test.e2e.ready_url_pattern, def_test.e2e.ready_url_pattern)
@@ -6296,5 +6297,71 @@ chrome_args = [
 		testing.expect_value(t, len(m_keep.validated_cfg.test.e2e.chrome_args), 2)
 		testing.expect_value(t, m_keep.validated_cfg.test.e2e.chrome_args[0], "--use-gl=angle")
 		testing.expect_value(t, m_keep.validated_cfg.test.e2e.chrome_args[1], "--use-angle=swiftshader")
+	}
+}
+
+@(test)
+test_e2e_cwd_validation_and_defaults :: proc(t: ^testing.T) {
+	alloc := context.allocator
+
+	// 1. Default is "" (workspace root).
+	def := default_test_e2e_config()
+	testing.expect_value(t, def.cwd, "")
+
+	// 2. Omitting cwd keeps default "".
+	{
+		src := VALID_WORKSPACE_ONLY + "[test.e2e]\nstart_command = [\"pnpm\", \"dev\"]\n"
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expect_value(t, st, Load_Status.Ok)
+		testing.expect(t, cfg.valid)
+		testing.expect_value(t, cfg.test.e2e.cwd, "")
+	}
+
+	// 3. Valid empty and relative paths.
+	for valid_cwd in ([]string{"", "apps/desktop/frontend", "./apps/web", "frontend"}) {
+		src, _ := strings.concatenate({
+			VALID_WORKSPACE_ONLY,
+			"[test.e2e]\nstart_command = [\"pnpm\", \"dev\"]\ncwd = \"",
+			valid_cwd,
+			"\"\n",
+		}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(t, st == .Ok && cfg.valid, "expected valid cwd %q", valid_cwd)
+		testing.expect_value(t, cfg.test.e2e.cwd, valid_cwd)
+	}
+
+	// 4. Invalid values rejected: non-string, absolute, drive-qualified, `..` traversal, NUL byte.
+	Bad_Case :: struct {
+		name: string,
+		toml: string,
+		code: diag.Diag_Code,
+	}
+	bad_cases := []Bad_Case{
+		{"non_string", "[test.e2e]\ncwd = 123\n", DIAG_X_CFG_TYPE_MISMATCH},
+		{"abs_posix", "[test.e2e]\ncwd = \"/etc\"\n", DIAG_X_CFG_INVALID_PATH},
+		{"abs_win", "[test.e2e]\ncwd = \"\\\\etc\"\n", DIAG_X_CFG_INVALID_PATH},
+		{"drive_qualified", "[test.e2e]\ncwd = \"C:/apps/web\"\n", DIAG_X_CFG_INVALID_PATH},
+		{"dotdot_root", "[test.e2e]\ncwd = \"..\"\n", DIAG_X_CFG_INVALID_PATH},
+		{"dotdot_nested", "[test.e2e]\ncwd = \"apps/../secret\"\n", DIAG_X_CFG_INVALID_PATH},
+		{"dotdot_backslash", "[test.e2e]\ncwd = \"apps\\\\..\\\\secret\"\n", DIAG_X_CFG_INVALID_PATH},
+		{"nul_byte", "[test.e2e]\ncwd = \"apps/\\u0000web\"\n", DIAG_X_CFG_INVALID_PATH},
+	}
+	for tc in bad_cases {
+		src, _ := strings.concatenate({VALID_WORKSPACE_ONLY, tc.toml}, alloc)
+		defer delete(src, alloc)
+		cfg, st := parse_and_validate_bytes("mimir.toml", transmute([]u8)src, alloc)
+		defer config_destroy(&cfg)
+		testing.expectf(
+			t,
+			st == .Invalid && len(cfg.diags.items) >= 1 && cfg.diags.items[0].code == tc.code,
+			"cwd case '%s': expected %v, got status=%v diags=%d",
+			tc.name,
+			tc.code,
+			st,
+			len(cfg.diags.items),
+		)
 	}
 }

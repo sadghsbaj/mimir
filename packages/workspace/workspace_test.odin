@@ -1328,3 +1328,232 @@ test_walk_workspace_symlink_dag_bomb_max_entries_and_git_skip :: proc(t: ^testin
 	testing.expect_value(t, len(res_cap.entries), 5)
 	testing.expect(t, res_cap.skipped_entry_limit > 0, "expected skipped_entry_limit > 0 when max_entries is exceeded")
 }
+
+// =============================================================================
+// Sound Include-Glob Directory Pruning Tests
+// =============================================================================
+
+@(test)
+test_glob_set_can_enter_dir_soundness :: proc(t: ^testing.T) {
+	// Empty Glob_Set always allows entering any directory.
+	empty_gs, empty_ok := glob_set_init(nil, context.allocator)
+	testing.expect(t, empty_ok)
+	defer glob_set_destroy(&empty_gs)
+	testing.expect(t, glob_set_can_enter_dir(&empty_gs, "anything"))
+	testing.expect(t, glob_set_can_enter_dir(&empty_gs, ""))
+
+	// Single polyglot frontend prefix `apps/desktop/frontend/**` (+ leading `./` normalization).
+	{
+		gs, ok := glob_set_init({"./apps/desktop/frontend/**"}, context.allocator)
+		testing.expect(t, ok)
+		defer glob_set_destroy(&gs)
+
+		testing.expect(t, glob_set_can_enter_dir(&gs, ""))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "."))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "./apps"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/desktop"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/desktop/frontend"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/desktop/frontend/src"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/desktop/frontend/src/nested/deep"))
+
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "crates"))
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "crates/core"))
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "apps/android"))
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "apps/desktop/src-tauri"))
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "apps/desktop/frontend-other"))
+	}
+
+	// Leading `**` matches at any depth.
+	{
+		gs, ok := glob_set_init({"**/*.ts"}, context.allocator)
+		testing.expect(t, ok)
+		defer glob_set_destroy(&gs)
+
+		testing.expect(t, glob_set_can_enter_dir(&gs, "crates"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/android/src"))
+	}
+
+	// Wildcard intermediate segment `apps/*/src/**`.
+	{
+		gs, ok := glob_set_init({"apps/*/src/**"}, context.allocator)
+		testing.expect(t, ok)
+		defer glob_set_destroy(&gs)
+
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/desktop"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/desktop/src"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/desktop/src/lib"))
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "crates"))
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "apps/desktop/src-tauri"))
+	}
+
+	// Bare root-only pattern `*.ts` only matches root files, never subdirectories.
+	{
+		gs, ok := glob_set_init({"*.ts"}, context.allocator)
+		testing.expect(t, ok)
+		defer glob_set_destroy(&gs)
+
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "src"))
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "weird.ts"))
+	}
+
+	// Trailing-slash directory pattern `apps/desktop/frontend/` matches all descendants.
+	{
+		gs, ok := glob_set_init({"apps/desktop/frontend/"}, context.allocator)
+		testing.expect(t, ok)
+		defer glob_set_destroy(&gs)
+
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/desktop"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/desktop/frontend"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/desktop/frontend/src"))
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "crates"))
+	}
+
+	// Brace-expanded include patterns.
+	{
+		gs, ok := glob_set_init({"{apps/web,packages/ui}/src/**"}, context.allocator)
+		testing.expect(t, ok)
+		defer glob_set_destroy(&gs)
+
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/web"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "apps/web/src"))
+		testing.expect(t, glob_set_can_enter_dir(&gs, "packages/ui/src/btn"))
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "apps/mobile"))
+		testing.expect(t, !glob_set_can_enter_dir(&gs, "packages/cli"))
+	}
+}
+
+@(test)
+test_walk_workspace_include_pruning_skips_siblings_and_preserves_matches :: proc(t: ^testing.T) {
+	root := _make_temp_workspace(t, "mimir-ws-inc-prune-")
+	defer {
+		_ = os.remove_all(root)
+		delete(root, context.allocator)
+	}
+
+	_write_temp_file(t, root, "root.ts", "export const r = 1;\n")
+	_write_temp_file(t, root, "src/index.ts", "export const s = 1;\n")
+	_write_temp_file(t, root, "apps/desktop/frontend/package.json", `{"name":"fe"}`)
+	_write_temp_file(t, root, "apps/desktop/frontend/src/main.ts", "export const m = 1;\n")
+	_write_temp_file(t, root, "apps/desktop/frontend/src/nested/util.ts", "export const u = 1;\n")
+	_write_temp_file(t, root, "apps/desktop/src-tauri/src/main.rs", "fn main() {}\n")
+	_write_temp_file(t, root, "apps/admin/src/app.ts", "export const a = 1;\n")
+	_write_temp_file(t, root, "apps/android/MainActivity.kt", "class MainActivity\n")
+	_write_temp_file(t, root, "crates/core/src/lib.rs", "pub fn x() {}\n")
+
+	// 1. Place unreadable (chmod 000) + symlink-cycle sentinels inside `crates/` and `apps/android/`.
+	//    If `walk_workspace` ever opens/enters either dir with `include = ["apps/desktop/frontend/**"]`,
+	//    either permissions or symlink-cycle counters will reveal it.
+	when ODIN_OS == .Linux || ODIN_OS == .Darwin {
+		crates_dir, c_err := os.join_path({root, "crates"}, context.allocator)
+		testing.expect_value(t, c_err, nil)
+		defer delete(crates_dir, context.allocator)
+
+		android_dir, a_err := os.join_path({root, "apps", "android"}, context.allocator)
+		testing.expect_value(t, a_err, nil)
+		defer delete(android_dir, context.allocator)
+
+		tauri_dir, t_err := os.join_path({root, "apps", "desktop", "src-tauri"}, context.allocator)
+		testing.expect_value(t, t_err, nil)
+		defer delete(tauri_dir, context.allocator)
+
+		crates_loop, cl_err := os.join_path({crates_dir, "cycle"}, context.allocator)
+		testing.expect_value(t, cl_err, nil)
+		defer delete(crates_loop, context.allocator)
+		testing.expect_value(t, os.symlink(crates_dir, crates_loop), nil)
+
+		android_loop, al_err := os.join_path({android_dir, "cycle"}, context.allocator)
+		testing.expect_value(t, al_err, nil)
+		defer delete(android_loop, context.allocator)
+		testing.expect_value(t, os.symlink(android_dir, android_loop), nil)
+
+		testing.expect_value(t, os.change_mode(crates_dir, os.perm(0o000)), nil)
+		defer _ = os.change_mode(crates_dir, os.perm(0o755))
+
+		testing.expect_value(t, os.change_mode(android_dir, os.perm(0o000)), nil)
+		defer _ = os.change_mode(android_dir, os.perm(0o755))
+
+		testing.expect_value(t, os.change_mode(tauri_dir, os.perm(0o000)), nil)
+		defer _ = os.change_mode(tauri_dir, os.perm(0o755))
+
+		res_fe, err_fe := walk_workspace(Walk_Options{
+			root_dir          = root,
+			include           = {"apps/desktop/frontend/**"},
+			respect_gitignore = false,
+			follow_symlinks   = true,
+		}, context.allocator)
+		testing.expect_value(t, err_fe, Walk_Error.None)
+		defer walk_result_destroy(&res_fe)
+		testing.expect_value(t, res_fe.skipped_symlink_cycles, u32(0))
+		testing.expect_value(t, len(res_fe.entries), 3)
+		if len(res_fe.entries) == 3 {
+			testing.expect_value(t, res_fe.entries[0].rel_path, "apps/desktop/frontend/package.json")
+			testing.expect_value(t, res_fe.entries[1].rel_path, "apps/desktop/frontend/src/main.ts")
+			testing.expect_value(t, res_fe.entries[2].rel_path, "apps/desktop/frontend/src/nested/util.ts")
+		}
+
+		// Restore permissions before testing broad patterns below.
+		_ = os.change_mode(crates_dir, os.perm(0o755))
+		_ = os.change_mode(android_dir, os.perm(0o755))
+		_ = os.change_mode(tauri_dir, os.perm(0o755))
+		_ = os.remove(crates_loop)
+		_ = os.remove(android_loop)
+	}
+
+	// 2. Verify all standard include patterns match identically to unpruned glob_match filtering.
+	Pattern_Case :: struct {
+		include:  []string,
+		expected: []string,
+	}
+	cases := []Pattern_Case{
+		{
+			include = {"**/*.ts"},
+			expected = {
+				"apps/admin/src/app.ts",
+				"apps/desktop/frontend/src/main.ts",
+				"apps/desktop/frontend/src/nested/util.ts",
+				"root.ts",
+				"src/index.ts",
+			},
+		},
+		{
+			include  = {"src/**"},
+			expected = {"src/index.ts"},
+		},
+		{
+			include  = {"apps/*/src/**"},
+			expected = {"apps/admin/src/app.ts"},
+		},
+		{
+			include = {"apps/desktop/frontend/src/**"},
+			expected = {
+				"apps/desktop/frontend/src/main.ts",
+				"apps/desktop/frontend/src/nested/util.ts",
+			},
+		},
+		{
+			include  = {"*.ts"},
+			expected = {"root.ts"},
+		},
+	}
+
+	for c in cases {
+		res, werr := walk_workspace(Walk_Options{
+			root_dir          = root,
+			include           = c.include,
+			respect_gitignore = false,
+		}, context.allocator)
+		testing.expect_value(t, werr, Walk_Error.None)
+		defer walk_result_destroy(&res)
+
+		testing.expect_value(t, len(res.entries), len(c.expected))
+		if len(res.entries) == len(c.expected) {
+			for exp, i in c.expected {
+				testing.expect_value(t, res.entries[i].rel_path, exp)
+			}
+		}
+	}
+}

@@ -419,6 +419,9 @@ _should_prune_dir :: proc "contextless" (ctx: ^_Walk_Context, rel_dir: string) -
 			return true
 		}
 	}
+	if ctx.has_include && !glob_set_can_enter_dir(&ctx.include_set, rel_dir) {
+		return true
+	}
 	if glob_set_can_prune_dir(&ctx.ignore_set, rel_dir) {
 		return true
 	}

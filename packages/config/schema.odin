@@ -629,7 +629,7 @@ TEST_E2E_CHAOS_FIELDS := [7]Field_Spec{
 }
 
 @(private = "file")
-TEST_E2E_FIELDS := [27]Field_Spec{
+TEST_E2E_FIELDS := [28]Field_Spec{
 	{
 		name      = "dir",
 		kind      = .String,
@@ -648,13 +648,19 @@ TEST_E2E_FIELDS := [27]Field_Spec{
 		kind      = .String,
 		required  = false,
 		non_empty = true,
-		desc      = `URL|"auto"|...:{port} (def "http://127.0.0.1:5173")`,
+		desc      = `URL|"auto" (def "http://127.0.0.1:5173")`,
 	},
 	{
 		name     = "start_command",
 		kind     = .String_Array,
 		required = false,
 		desc     = "server argv (def [])",
+	},
+	{
+		name     = "cwd",
+		kind     = .String,
+		required = false,
+		desc     = `server cwd rel to root (def "")`,
 	},
 	{
 		name      = "ready_path",
@@ -667,13 +673,13 @@ TEST_E2E_FIELDS := [27]Field_Spec{
 		name     = "ready_contains",
 		kind     = .String,
 		required = false,
-		desc     = `ready body substr (def "")`,
+		desc     = `ready substr (def "")`,
 	},
 	{
 		name     = "ready_url_pattern",
 		kind     = .String,
 		required = false,
-		desc     = `server URL regex (def "")`,
+		desc     = `URL regex (def "")`,
 	},
 	{
 		name      = "ready_timeout_ms",
@@ -688,7 +694,7 @@ TEST_E2E_FIELDS := [27]Field_Spec{
 		name     = "reuse_existing_server",
 		kind     = .Bool,
 		required = false,
-		desc     = "reuse server (def false)",
+		desc     = "reuse (def false)",
 	},
 	{
 		name     = "browser",
@@ -769,31 +775,31 @@ TEST_E2E_FIELDS := [27]Field_Spec{
 		name     = "fail_on_console_error",
 		kind     = .Bool,
 		required = false,
-		desc     = "fail console.error (def true)",
+		desc     = "fail console (def true)",
 	},
 	{
 		name     = "fail_on_network_error",
 		kind     = .Bool,
 		required = false,
-		desc     = "fail 4xx/5xx HTTP (def false)",
+		desc     = "fail HTTP (def false)",
 	},
 	{
 		name     = "ignore_console_errors",
 		kind     = .String_Array,
 		required = false,
-		desc     = "ignored console pats (def [])",
+		desc     = "ignore console (def [])",
 	},
 	{
 		name     = "ignore_network_urls",
 		kind     = .String_Array,
 		required = false,
-		desc     = "ignored network pats (def [])",
+		desc     = "ignore network (def [])",
 	},
 	{
 		name     = "screenshot_on_failure",
 		kind     = .Bool,
 		required = false,
-		desc     = "fail screenshot (def true)",
+		desc     = "screenshot (def true)",
 	},
 	{
 		name      = "max_runs",
@@ -811,7 +817,7 @@ TEST_E2E_FIELDS := [27]Field_Spec{
 		has_range = true,
 		min_val   = MIN_TEST_E2E_IDLE_TIMEOUT_S,
 		max_val   = MAX_TEST_E2E_IDLE_TIMEOUT_S,
-		desc      = "idle timeout s (def 900)",
+		desc      = "idle s (def 900)",
 	},
 	{
 		name        = "chaos",

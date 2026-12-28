@@ -148,11 +148,12 @@ TEST_FUZZ_KEYS := [7]string{
 
 @(private = "file")
 @(rodata)
-TEST_E2E_KEYS := [27]string{
+TEST_E2E_KEYS := [28]string{
 	"dir",
 	"pattern",
 	"url",
 	"start_command",
+	"cwd",
 	"ready_path",
 	"ready_contains",
 	"ready_url_pattern",
@@ -1381,6 +1382,11 @@ _validate_test_e2e :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				cfg.test.e2e.start_command = cmd
 			}
 
+		case "cwd":
+			if cwd, ok := _expect_e2e_cwd(cfg, &entry.value); ok {
+				cfg.test.e2e.cwd = cwd
+			}
+
 		case "ready_path":
 			if rp, ok := _expect_e2e_ready_path(cfg, &entry.value); ok {
 				cfg.test.e2e.ready_path = rp
@@ -1582,7 +1588,7 @@ _validate_test_e2e :: proc(cfg: ^Config, tbl: ^toml.Table) {
 				DIAG_X_CFG_UNKNOWN_KEY,
 				entry.key_span,
 				"config.unknown_key",
-				"dir | pattern | url | start_command | ready_path | ready_contains | ready_url_pattern | ready_timeout_ms | reuse_existing_server | browser | chrome_args | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | ignore_console_errors | ignore_network_urls | screenshot_on_failure | max_runs | idle_timeout_s | chaos",
+				"dir | pattern | url | start_command | cwd | ready_path | ready_contains | ready_url_pattern | ready_timeout_ms | reuse_existing_server | browser | chrome_args | headless | no_sandbox | viewport | testid_attr | action_timeout_ms | expect_timeout_ms | navigation_timeout_ms | launch_timeout_ms | fail_on_console_error | fail_on_network_error | ignore_console_errors | ignore_network_urls | screenshot_on_failure | max_runs | idle_timeout_s | chaos",
 				entry.key,
 				TEST_E2E_KEYS[:],
 			)
@@ -3530,6 +3536,101 @@ _expect_e2e_dir :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
 					"project-relative directory path",
 					raw,
 					"test.e2e.dir must not contain '..' traversal segment",
+				)
+				return "", false
+			}
+		}
+	}
+
+	return raw, true
+}
+
+@(private = "file", require_results)
+_expect_e2e_cwd :: proc(cfg: ^Config, val: ^toml.Value) -> (string, bool) {
+	if val.kind != .String {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_TYPE_MISMATCH,
+			val.span,
+			"config.type_mismatch",
+			`string (relative directory path or "")`,
+			_toml_kind_name(val.kind),
+			`test.e2e.cwd must be a project-relative directory path or "" for workspace root`,
+		)
+		return "", false
+	}
+
+	raw := val.str_val
+	n := len(raw)
+	if n == 0 {
+		return "", true
+	}
+	for i in 0 ..< n {
+		c := raw[i]
+		if c == 0 {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_INVALID_PATH,
+				val.span,
+				"config.invalid_path",
+				`project-relative directory path or ""`,
+				raw,
+				"NUL byte in test.e2e.cwd",
+			)
+			return "", false
+		}
+		if c < 0x20 || c == 0x7F {
+			_emit_error(
+				cfg,
+				DIAG_X_CFG_INVALID_PATH,
+				val.span,
+				"config.invalid_path",
+				`project-relative directory path or ""`,
+				raw,
+				"control character in test.e2e.cwd",
+			)
+			return "", false
+		}
+	}
+	if raw[0] == '/' || raw[0] == '\\' {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_PATH,
+			val.span,
+			"config.invalid_path",
+			`project-relative directory path or ""`,
+			raw,
+			"test.e2e.cwd must be relative, not absolute",
+		)
+		return "", false
+	}
+	if n >= 2 && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':' {
+		_emit_error(
+			cfg,
+			DIAG_X_CFG_INVALID_PATH,
+			val.span,
+			"config.invalid_path",
+			`project-relative directory path or ""`,
+			raw,
+			"test.e2e.cwd must be relative, not drive-qualified",
+		)
+		return "", false
+	}
+
+	seg_start := 0
+	for i := 0; i <= n; i += 1 {
+		if i == n || raw[i] == '/' || raw[i] == '\\' {
+			seg := raw[seg_start:i]
+			seg_start = i + 1
+			if seg == ".." {
+				_emit_error(
+					cfg,
+					DIAG_X_CFG_INVALID_PATH,
+					val.span,
+					"config.invalid_path",
+					`project-relative directory path or ""`,
+					raw,
+					"test.e2e.cwd must not contain '..' traversal segment",
 				)
 				return "", false
 			}

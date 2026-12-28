@@ -351,8 +351,8 @@ _run_check_with_config :: proc(
 			arena.destroy(&ts_arena)
 		}
 
-		disc_cache: _Tsconfig_Discovery_Cache
-		defer _tsconfig_discovery_cache_destroy(&disc_cache)
+		disc_cache: tsconfig.Tsconfig_Discovery_Cache
+		defer tsconfig.tsconfig_discovery_cache_destroy(&disc_cache)
 
 		ws_ambient_files, wa_err := make([dynamic]string, 0, 8, allocator)
 		if wa_err != .None {
@@ -378,6 +378,7 @@ _run_check_with_config :: proc(
 			}
 			if !os.is_file(ts_path) {
 				_write_err_line(io_ctx.stderr, "error: tsconfig not found: '", ts_path, "'")
+				_maybe_emit_subpackage_tsconfig_hint(io_ctx.stderr, cfg, root_files[:], extra_exts_buf[:extra_exts_len], allocator)
 				return .Usage_Or_Config
 			}
 			abs_ts_path, abs_err := os.get_absolute_path(ts_path, allocator)
@@ -415,13 +416,13 @@ _run_check_with_config :: proc(
 		} else {
 			// Auto-discover owning ancestor `tsconfig.json` per target file within `project_root`
 			// (supporting monorepos with no root `tsconfig.json` and per-package `apps/*/tsconfig.json`).
-			if _tsconfig_discovery_cache_init(&disc_cache, norm_root, extra_exts_buf[:extra_exts_len], allocator) {
-				groups, grp_ok := _partition_files_by_tsconfig(&disc_cache, root_files[:], allocator)
+			if tsconfig.tsconfig_discovery_cache_init(&disc_cache, cfg.project_root, allocator, extra_exts_buf[:extra_exts_len]) {
+				groups, grp_ok := tsconfig.partition_files_by_tsconfig_cached(&disc_cache, root_files[:], allocator)
 				if grp_ok {
-					defer _tsconfig_file_groups_destroy(&groups)
+					defer tsconfig.tsconfig_file_groups_destroy(groups, allocator)
 					if len(groups) > 1 {
 						return _run_multi_group_check(
-							groups[:],
+							groups,
 							&disc_cache,
 							true,
 							cfg,
@@ -436,7 +437,7 @@ _run_check_with_config :: proc(
 						)
 					}
 					if len(groups) == 1 && len(groups[0].tsconfig_path) > 0 {
-						if ts_cfg := _get_loaded_tsconfig(&disc_cache, groups[0].tsconfig_path); ts_cfg != nil {
+						if ts_cfg := tsconfig.tsconfig_discovery_cache_get(&disc_cache, groups[0].tsconfig_path); ts_cfg != nil {
 							load_cfg.options = ts_cfg.options
 							if len(ts_cfg.config_dir) > 0 {
 								load_cfg.base_dir = ts_cfg.config_dir
@@ -493,13 +494,26 @@ _run_check_with_config :: proc(
 		load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
 		load_cfg.options.present += {.Skip_Lib_Check}
 
-		if cfg.check.astro && astro_check.workspace_uses_astro(cfg.project_root, root_files[:], allocator) {
-			ambient_buf[ambient_len] = program.Memory_File{
-				path    = astro_check.ASTRO_PRELUDE_PATH,
-				content = astro_check.ASTRO_PRELUDE_DTS,
+		group_lib_dir, group_lib_owned := _resolve_group_lib_dir(cfg, load_cfg.base_dir, norm_root, load_cfg.lib_dir, allocator)
+		defer if group_lib_owned {
+			delete(group_lib_dir, allocator)
+		}
+		load_cfg.lib_dir = group_lib_dir
+
+		if cfg.check.astro {
+			astro_root := load_cfg.base_dir if len(load_cfg.base_dir) > 0 else cfg.project_root
+			uses_astro := astro_check.workspace_uses_astro(astro_root, root_files[:], allocator)
+			if !uses_astro && len(cfg.project_root) > 0 && cfg.project_root != astro_root {
+				uses_astro = astro_check.workspace_uses_astro(cfg.project_root, root_files[:], allocator)
 			}
-			ambient_len += 1
-			load_cfg.extra_ambient_sources = ambient_buf[:ambient_len]
+			if uses_astro {
+				ambient_buf[ambient_len] = program.Memory_File{
+					path    = astro_check.ASTRO_PRELUDE_PATH,
+					content = astro_check.ASTRO_PRELUDE_DTS,
+				}
+				ambient_len += 1
+				load_cfg.extra_ambient_sources = ambient_buf[:ambient_len]
+			}
 		}
 
 		prog, _ = program.program_load_files(root_files[:], load_cfg, allocator)
@@ -515,6 +529,7 @@ _run_check_with_config :: proc(
 
 		if !os.is_file(ts_path) {
 			_write_err_line(io_ctx.stderr, "error: tsconfig not found: '", ts_path, "'")
+			_maybe_emit_subpackage_tsconfig_hint(io_ctx.stderr, cfg, nil, extra_exts_buf[:extra_exts_len], allocator)
 			return .Usage_Or_Config
 		}
 
@@ -575,9 +590,14 @@ _run_check_with_config :: proc(
 			// Fast single-project path (including a solution tsconfig with a single concrete reference).
 			single_cfg := load_cfg
 			single_cfg.base_dir = ""
+			sub_dir := _dir_of_path(project_configs[0])
+			single_lib_dir, single_lib_owned := _resolve_group_lib_dir(cfg, sub_dir, norm_root, single_cfg.lib_dir, allocator)
+			defer if single_lib_owned {
+				delete(single_lib_dir, allocator)
+			}
+			single_cfg.lib_dir = single_lib_dir
 			single_ambient_buf: [4]program.Memory_File
 			if cfg.check.astro && !_has_astro_prelude(single_cfg.extra_ambient_sources) {
-				sub_dir := _dir_of_path(project_configs[0])
 				if len(sub_dir) > 0 && astro_check.workspace_uses_astro(sub_dir, nil, allocator) {
 					n_amb := copy(single_ambient_buf[:], single_cfg.extra_ambient_sources)
 					if n_amb < len(single_ambient_buf) {
@@ -647,17 +667,17 @@ _run_check_with_config :: proc(
 			return _emit_zero_files_ok(io_ctx.stdout, json_mode)
 		}
 
-		disc_cache: _Tsconfig_Discovery_Cache
-		defer _tsconfig_discovery_cache_destroy(&disc_cache)
+		disc_cache: tsconfig.Tsconfig_Discovery_Cache
+		defer tsconfig.tsconfig_discovery_cache_destroy(&disc_cache)
 
 		loaded_tsconfig_opts := false
-		if _tsconfig_discovery_cache_init(&disc_cache, norm_root, extra_exts_buf[:extra_exts_len], allocator) {
-			groups, grp_ok := _partition_files_by_tsconfig(&disc_cache, root_files[:], allocator)
+		if tsconfig.tsconfig_discovery_cache_init(&disc_cache, cfg.project_root, allocator, extra_exts_buf[:extra_exts_len]) {
+			groups, grp_ok := tsconfig.partition_files_by_tsconfig_cached(&disc_cache, root_files[:], allocator)
 			if grp_ok {
-				defer _tsconfig_file_groups_destroy(&groups)
+				defer tsconfig.tsconfig_file_groups_destroy(groups, allocator)
 				if len(groups) > 1 {
 					return _run_multi_group_check(
-						groups[:],
+						groups,
 						&disc_cache,
 						false,
 						cfg,
@@ -672,7 +692,7 @@ _run_check_with_config :: proc(
 					)
 				}
 				if len(groups) == 1 && len(groups[0].tsconfig_path) > 0 {
-					if ts_cfg := _get_loaded_tsconfig(&disc_cache, groups[0].tsconfig_path); ts_cfg != nil {
+					if ts_cfg := tsconfig.tsconfig_discovery_cache_get(&disc_cache, groups[0].tsconfig_path); ts_cfg != nil {
 						load_cfg.options = ts_cfg.options
 						if len(ts_cfg.config_dir) > 0 {
 							load_cfg.base_dir = ts_cfg.config_dir
@@ -699,13 +719,26 @@ _run_check_with_config :: proc(
 		load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
 		load_cfg.options.present += {.Skip_Lib_Check}
 
-		if cfg.check.astro && astro_check.workspace_uses_astro(cfg.project_root, root_files[:], allocator) {
-			ambient_buf[ambient_len] = program.Memory_File{
-				path    = astro_check.ASTRO_PRELUDE_PATH,
-				content = astro_check.ASTRO_PRELUDE_DTS,
+		group_lib_dir, group_lib_owned := _resolve_group_lib_dir(cfg, load_cfg.base_dir, norm_root, load_cfg.lib_dir, allocator)
+		defer if group_lib_owned {
+			delete(group_lib_dir, allocator)
+		}
+		load_cfg.lib_dir = group_lib_dir
+
+		if cfg.check.astro {
+			astro_root := load_cfg.base_dir if len(load_cfg.base_dir) > 0 else cfg.project_root
+			uses_astro := astro_check.workspace_uses_astro(astro_root, root_files[:], allocator)
+			if !uses_astro && len(cfg.project_root) > 0 && cfg.project_root != astro_root {
+				uses_astro = astro_check.workspace_uses_astro(cfg.project_root, root_files[:], allocator)
 			}
-			ambient_len += 1
-			load_cfg.extra_ambient_sources = ambient_buf[:ambient_len]
+			if uses_astro {
+				ambient_buf[ambient_len] = program.Memory_File{
+					path    = astro_check.ASTRO_PRELUDE_PATH,
+					content = astro_check.ASTRO_PRELUDE_DTS,
+				}
+				ambient_len += 1
+				load_cfg.extra_ambient_sources = ambient_buf[:ambient_len]
+			}
 		}
 
 		prog, _ = program.program_load_files(root_files[:], load_cfg, allocator)
@@ -1315,12 +1348,172 @@ _check_loaded_subprogram :: proc(
 }
 
 @(private = "file", require_results)
+_resolve_group_lib_dir :: proc(
+	cfg: ^config.Config,
+	group_dir: string,
+	norm_root: string,
+	root_lib_dir: string,
+	allocator: mem.Allocator,
+) -> (
+	lib_dir: string,
+	owned: bool,
+) {
+	if len(cfg.check.lib_dir) == 0 && len(group_dir) > 0 && group_dir != norm_root && group_dir != cfg.project_root {
+		if nm_lib, ok := libs.detect_node_modules_lib_dir(group_dir, allocator); ok {
+			return nm_lib, true
+		}
+	}
+	return root_lib_dir, false
+}
+
+@(private = "file")
+_Lib_Cache_Pool :: struct {
+	caches:      map[string]^libs.Lib_Cache,
+	allocator:   mem.Allocator,
+	initialized: bool,
+}
+
+@(private = "file", require_results)
+_lib_cache_pool_init :: proc(pool: ^_Lib_Cache_Pool, allocator: mem.Allocator) -> bool {
+	m, err := make(map[string]^libs.Lib_Cache, 4, allocator)
+	if err != .None {
+		return false
+	}
+	pool.caches = m
+	pool.allocator = allocator
+	pool.initialized = true
+	return true
+}
+
+@(private = "file")
+_lib_cache_pool_destroy :: proc(pool: ^_Lib_Cache_Pool) {
+	if pool == nil || !pool.initialized {
+		return
+	}
+	for k, c in pool.caches {
+		if c != nil {
+			libs.cache_destroy(c)
+			free(c, pool.allocator)
+		}
+		if len(k) > 0 {
+			delete(k, pool.allocator)
+		}
+	}
+	delete(pool.caches)
+	pool^ = {}
+}
+
+@(private = "file", require_results)
+_lib_cache_pool_get :: proc(
+	pool: ^_Lib_Cache_Pool,
+	lib_dir: string,
+	use_embedded_libs: bool,
+	use_builtin_prelude: bool,
+) -> ^libs.Lib_Cache {
+	if pool == nil || !pool.initialized {
+		return nil
+	}
+	if len(lib_dir) == 0 && !use_embedded_libs && !use_builtin_prelude {
+		return nil
+	}
+	if existing, ok := pool.caches[lib_dir]; ok {
+		return existing
+	}
+	c, n_err := new(libs.Lib_Cache, pool.allocator)
+	if n_err != .None || c == nil {
+		return nil
+	}
+	if libs.cache_init(c, libs.Lib_Cache_Options{
+		lib_dir           = lib_dir,
+		use_embedded_libs = use_embedded_libs,
+	}, pool.allocator) != nil {
+		free(c, pool.allocator)
+		return nil
+	}
+	key := ""
+	if len(lib_dir) > 0 {
+		cloned, c_err := strings.clone(lib_dir, pool.allocator)
+		if c_err != .None {
+			libs.cache_destroy(c)
+			free(c, pool.allocator)
+			return nil
+		}
+		key = cloned
+	}
+	pool.caches[key] = c
+	return c
+}
+
+@(private = "file")
+_maybe_emit_subpackage_tsconfig_hint :: proc(
+	stderr: io.Writer,
+	cfg: ^config.Config,
+	known_files: []string,
+	extra_exts: []string,
+	allocator: mem.Allocator,
+) {
+	if cfg.check.tsconfig != "tsconfig.json" {
+		return
+	}
+	if len(known_files) > 0 {
+		if sample, found := tsconfig.find_any_subpackage_tsconfig(cfg.project_root, known_files, allocator, extra_exts); found {
+			defer delete(sample, allocator)
+			_write_err_line(
+				stderr,
+				"hint: found sub-package tsconfig (e.g. ",
+				sample,
+				"); set [check].tsconfig = \"\" for automatic per-package tsconfig discovery",
+			)
+		}
+		return
+	}
+
+	cache_rel := cfg.workspace.cache_dir if len(cfg.workspace.cache_dir) > 0 else config.DEFAULT_WORKSPACE_CACHE_DIR
+	skip_dirs := [1]string{cache_rel}
+	wres, werr := workspace.walk_workspace(workspace.Walk_Options{
+		root_dir          = cfg.project_root,
+		include           = cfg.workspace.include,
+		ignore            = cfg.workspace.ignore,
+		skip_rel_dirs     = skip_dirs[:],
+		respect_gitignore = cfg.workspace.respect_gitignore,
+	}, allocator)
+	if werr != .None {
+		return
+	}
+	defer workspace.walk_result_destroy(&wres)
+
+	walk_files, wf_err := make([dynamic]string, 0, len(wres.entries), allocator)
+	if wf_err != .None {
+		return
+	}
+	defer delete(walk_files)
+
+	for entry in wres.entries {
+		if _, a_err := append(&walk_files, entry.abs_path); a_err != .None {
+			return
+		}
+	}
+	if len(walk_files) == 0 {
+		return
+	}
+	if sample, found := tsconfig.find_any_subpackage_tsconfig(cfg.project_root, walk_files[:], allocator, extra_exts); found {
+		defer delete(sample, allocator)
+		_write_err_line(
+			stderr,
+			"hint: found sub-package tsconfig (e.g. ",
+			sample,
+			"); set [check].tsconfig = \"\" for automatic per-package tsconfig discovery",
+		)
+	}
+}
+
+@(private = "file", require_results)
 _check_one_referenced_project :: proc(
 	st: ^_Multi_Project_State,
 	sub_ts_path: string,
 	cfg: ^config.Config,
 	base_load_cfg: program.Load_Config,
-	shared_lib_cache: ^libs.Lib_Cache,
+	lib_pool: ^_Lib_Cache_Pool,
 	pool_opts: checker.Check_Pool_Options,
 	allocator: mem.Allocator,
 ) -> bool {
@@ -1328,12 +1521,19 @@ _check_one_referenced_project :: proc(
 	sub_load_cfg.base_dir = ""
 	sub_load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
 	sub_load_cfg.options.present = {.Skip_Lib_Check}
-	if shared_lib_cache != nil {
-		sub_load_cfg.lib_cache = shared_lib_cache
+
+	sub_dir := _dir_of_path(sub_ts_path)
+	sub_lib_dir, sub_lib_owned := _resolve_group_lib_dir(cfg, sub_dir, st.norm_root, base_load_cfg.lib_dir, allocator)
+	defer if sub_lib_owned {
+		delete(sub_lib_dir, allocator)
 	}
+	sub_load_cfg.lib_dir = sub_lib_dir
+	if cache_ptr := _lib_cache_pool_get(lib_pool, sub_lib_dir, sub_load_cfg.use_embedded_libs, sub_load_cfg.use_builtin_prelude); cache_ptr != nil {
+		sub_load_cfg.lib_cache = cache_ptr
+	}
+
 	sub_ambient_buf: [4]program.Memory_File
 	if cfg.check.astro && !_has_astro_prelude(sub_load_cfg.extra_ambient_sources) {
-		sub_dir := _dir_of_path(sub_ts_path)
 		if len(sub_dir) > 0 && astro_check.workspace_uses_astro(sub_dir, nil, allocator) {
 			n_amb := copy(sub_ambient_buf[:], sub_load_cfg.extra_ambient_sources)
 			if n_amb < len(sub_ambient_buf) {
@@ -1395,272 +1595,23 @@ _finalize_multi_project_output :: proc(
 	return .Diag_Error if st.final_diags.error_count > 0 else .Ok
 }
 
-@(private = "file")
-_Tsconfig_Discovery_Cache :: struct {
-	ts_arena:    arena.Arena,
-	dir_probed:  map[string][]string,
-	loaded_cfgs: map[string]^tsconfig.Tsconfig,
-	norm_root:   string,
-	extra_exts:  []string,
-	allocator:   mem.Allocator,
-	initialized: bool,
-}
-
-@(private = "file")
-_Tsconfig_File_Group :: struct {
-	tsconfig_path: string,
-	files:         [dynamic]string,
-}
-
-@(private = "file", require_results)
-_tsconfig_discovery_cache_init :: proc(
-	cache: ^_Tsconfig_Discovery_Cache,
-	norm_root: string,
-	extra_exts: []string,
-	allocator: mem.Allocator,
-) -> bool {
-	if arena.init(&cache.ts_arena, arena.Arena_Options{
-		mode         = .Growing_VM,
-		reserve_size = 256 * mem.Kilobyte,
-	}) != nil {
-		return false
-	}
-	dp, dp_err := make(map[string][]string, 16, allocator)
-	if dp_err != .None {
-		arena.destroy(&cache.ts_arena)
-		return false
-	}
-	lc, lc_err := make(map[string]^tsconfig.Tsconfig, 8, allocator)
-	if lc_err != .None {
-		delete(dp)
-		arena.destroy(&cache.ts_arena)
-		return false
-	}
-	cache.dir_probed = dp
-	cache.loaded_cfgs = lc
-	cache.norm_root = norm_root
-	cache.extra_exts = extra_exts
-	cache.allocator = allocator
-	cache.initialized = true
-	return true
-}
-
-@(private = "file")
-_tsconfig_discovery_cache_destroy :: proc(cache: ^_Tsconfig_Discovery_Cache) {
-	if cache == nil || !cache.initialized {
-		return
-	}
-	delete(cache.loaded_cfgs)
-	delete(cache.dir_probed)
-	arena.destroy(&cache.ts_arena)
-	cache^ = {}
-}
-
-@(private = "file")
-_tsconfig_file_groups_destroy :: proc(groups: ^[dynamic]_Tsconfig_File_Group) {
-	if groups == nil {
-		return
-	}
-	for &g in groups {
-		delete(g.files)
-	}
-	delete(groups^)
-}
-
-@(private = "file", require_results)
-_path_within_root :: proc "contextless" (dir: string, norm_root: string) -> bool {
-	if len(dir) == 0 {
-		return false
-	}
-	if len(norm_root) == 0 || norm_root == "/" {
-		return true
-	}
-	if dir == norm_root {
-		return true
-	}
-	return len(dir) > len(norm_root) && dir[:len(norm_root)] == norm_root && dir[len(norm_root)] == '/'
-}
-
-@(private = "file", require_results)
-_probe_dir_tsconfigs :: proc(cache: ^_Tsconfig_Discovery_Cache, dir: string) -> []string {
-	if existing, ok := cache.dir_probed[dir]; ok {
-		return existing
-	}
-	dir_key, dk_err := arena.alloc_string(&cache.ts_arena, dir)
-	if dk_err != nil {
-		return nil
-	}
-	cand_ts: string
-	if dir == "/" {
-		cand_ts = "/tsconfig.json"
-	} else {
-		c, c_err := arena.alloc_concat(&cache.ts_arena, dir_key, "/tsconfig.json")
-		if c_err != nil {
-			cache.dir_probed[dir_key] = nil
-			return nil
-		}
-		cand_ts = c
-	}
-	if !os.is_file(cand_ts) {
-		cache.dir_probed[dir_key] = nil
-		return nil
-	}
-	proj_cfgs, _ := tsconfig.collect_project_tsconfigs(&cache.ts_arena, cand_ts, nil, {}, cache.allocator)
-	cache.dir_probed[dir_key] = proj_cfgs
-	return proj_cfgs
-}
-
-@(private = "file", require_results)
-_get_loaded_tsconfig :: proc(cache: ^_Tsconfig_Discovery_Cache, ts_path: string) -> ^tsconfig.Tsconfig {
-	if len(ts_path) == 0 {
-		return nil
-	}
-	if existing, ok := cache.loaded_cfgs[ts_path]; ok {
-		return existing
-	}
-	key, k_err := arena.alloc_string(&cache.ts_arena, ts_path)
-	if k_err != nil {
-		return nil
-	}
-	ts_res := tsconfig.load_tsconfig(&cache.ts_arena, key)
-	if len(ts_res.config.config_dir) == 0 {
-		cache.loaded_cfgs[key] = nil
-		return nil
-	}
-	cfg_ptr, c_err := arena.alloc_clone(&cache.ts_arena, ts_res.config)
-	if c_err != nil || cfg_ptr == nil {
-		cache.loaded_cfgs[key] = nil
-		return nil
-	}
-	cache.loaded_cfgs[key] = cfg_ptr
-	return cfg_ptr
-}
-
-@(private = "file", require_results)
-_is_file_excluded_by_tsconfig :: proc "contextless" (ts_cfg: ^tsconfig.Tsconfig, rel_to_cfg: string) -> bool {
-	if ts_cfg == nil || len(rel_to_cfg) == 0 {
-		return false
-	}
-	if ts_cfg.has_exclude {
-		for ex in ts_cfg.exclude {
-			if tsconfig.glob_match_with_base(ts_cfg.config_dir, ex, rel_to_cfg) {
-				return true
-			}
-		}
-		return false
-	}
-	return tsconfig.is_default_excluded(rel_to_cfg)
-}
-
-@(private = "file", require_results)
-_find_owning_tsconfig :: proc(cache: ^_Tsconfig_Discovery_Cache, abs_file: string) -> string {
-	norm_file, norm_owned := _normalize_dir_slashes(abs_file, cache.allocator)
-	defer if norm_owned {
-		delete(norm_file, cache.allocator)
-	}
-
-	dir := _dir_of_path(norm_file)
-	fallback_ts := ""
-	for _path_within_root(dir, cache.norm_root) {
-		proj_cfgs := _probe_dir_tsconfigs(cache, dir)
-		for proj_ts in proj_cfgs {
-			ts_cfg := _get_loaded_tsconfig(cache, proj_ts)
-			if ts_cfg == nil {
-				continue
-			}
-			rel_to_cfg := _rel_or_orig_path(ts_cfg.config_dir, norm_file)
-			if tsconfig.tsconfig_matches_file_with_extensions(ts_cfg, rel_to_cfg, cache.extra_exts) {
-				return proj_ts
-			}
-		}
-		if len(fallback_ts) == 0 && len(proj_cfgs) == 1 {
-			cand := proj_cfgs[0]
-			if _dir_of_path(cand) == dir && strings.has_suffix(cand, "/tsconfig.json") {
-				if ts_cfg := _get_loaded_tsconfig(cache, cand); ts_cfg != nil {
-					rel_to_cfg := _rel_or_orig_path(ts_cfg.config_dir, norm_file)
-					if !_is_file_excluded_by_tsconfig(ts_cfg, rel_to_cfg) {
-						fallback_ts = cand
-					}
-				}
-			}
-		}
-		parent := _dir_of_path(dir)
-		if len(parent) == 0 || parent == dir {
-			break
-		}
-		dir = parent
-	}
-	return fallback_ts
-}
-
-@(private = "file", require_results)
-_partition_files_by_tsconfig :: proc(
-	cache: ^_Tsconfig_Discovery_Cache,
-	files: []string,
-	allocator: mem.Allocator,
-) -> (
-	groups: [dynamic]_Tsconfig_File_Group,
-	ok: bool,
-) {
-	out, o_err := make([dynamic]_Tsconfig_File_Group, 0, 4, allocator)
-	if o_err != .None {
-		return {}, false
-	}
-	ts_to_idx, m_err := make(map[string]int, 8, allocator)
-	if m_err != .None {
-		delete(out)
-		return {}, false
-	}
-	defer delete(ts_to_idx)
-
-	for f in files {
-		owner := _find_owning_tsconfig(cache, f)
-		gidx, found := ts_to_idx[owner]
-		if !found {
-			g_files, gf_err := make([dynamic]string, 0, 8, allocator)
-			if gf_err != .None {
-				_tsconfig_file_groups_destroy(&out)
-				return {}, false
-			}
-			gidx = len(out)
-			if _, a_err := append(&out, _Tsconfig_File_Group{
-				tsconfig_path = owner,
-				files         = g_files,
-			}); a_err != .None {
-				delete(g_files)
-				_tsconfig_file_groups_destroy(&out)
-				return {}, false
-			}
-			ts_to_idx[owner] = gidx
-		}
-		if _, f_err := append(&out[gidx].files, f); f_err != .None {
-			_tsconfig_file_groups_destroy(&out)
-			return {}, false
-		}
-	}
-	return out, true
-}
-
 @(private = "file", require_results)
 _check_one_file_group :: proc(
 	st: ^_Multi_Project_State,
-	group: ^_Tsconfig_File_Group,
-	disc_cache: ^_Tsconfig_Discovery_Cache,
+	group: ^tsconfig.Tsconfig_File_Group,
+	disc_cache: ^tsconfig.Tsconfig_Discovery_Cache,
 	scoped_mode: bool,
 	cfg: ^config.Config,
 	base_load_cfg: program.Load_Config,
-	shared_lib_cache: ^libs.Lib_Cache,
+	lib_pool: ^_Lib_Cache_Pool,
 	pool_opts: checker.Check_Pool_Options,
 	allocator: mem.Allocator,
 ) -> bool {
 	group_load_cfg := base_load_cfg
-	if shared_lib_cache != nil {
-		group_load_cfg.lib_cache = shared_lib_cache
-	}
 
 	group_dir := cfg.project_root
 	if len(group.tsconfig_path) > 0 {
-		ts_cfg := _get_loaded_tsconfig(disc_cache, group.tsconfig_path)
+		ts_cfg := tsconfig.tsconfig_discovery_cache_get(disc_cache, group.tsconfig_path)
 		if ts_cfg == nil {
 			return false
 		}
@@ -1684,6 +1635,15 @@ _check_one_file_group :: proc(
 	}
 	group_load_cfg.options.skip_lib_check = cfg.check.skip_lib_check
 	group_load_cfg.options.present += {.Skip_Lib_Check}
+
+	group_lib_dir, group_lib_owned := _resolve_group_lib_dir(cfg, group_dir, st.norm_root, base_load_cfg.lib_dir, allocator)
+	defer if group_lib_owned {
+		delete(group_lib_dir, allocator)
+	}
+	group_load_cfg.lib_dir = group_lib_dir
+	if cache_ptr := _lib_cache_pool_get(lib_pool, group_lib_dir, group_load_cfg.use_embedded_libs, group_load_cfg.use_builtin_prelude); cache_ptr != nil {
+		group_load_cfg.lib_cache = cache_ptr
+	}
 
 	group_ambient_buf: [4]program.Memory_File
 	if cfg.check.astro && !_has_astro_prelude(group_load_cfg.extra_ambient_sources) {
@@ -1714,8 +1674,8 @@ _check_one_file_group :: proc(
 
 @(private = "file", require_results)
 _run_multi_group_check :: proc(
-	groups: []_Tsconfig_File_Group,
-	disc_cache: ^_Tsconfig_Discovery_Cache,
+	groups: []tsconfig.Tsconfig_File_Group,
+	disc_cache: ^tsconfig.Tsconfig_Discovery_Cache,
 	scoped_mode: bool,
 	cfg: ^config.Config,
 	base_load_cfg: program.Load_Config,
@@ -1773,20 +1733,14 @@ _run_multi_group_check :: proc(
 	st.seen_checked_files = sc
 	defer delete(st.seen_checked_files)
 
-	// Share one Lib_Cache across all workspace tsconfig groups to avoid re-parsing lib.*.d.ts.
-	shared_lib_cache: libs.Lib_Cache
-	shared_cache_ptr: ^libs.Lib_Cache = nil
-	if len(groups) > 1 && (len(base_load_cfg.lib_dir) > 0 || base_load_cfg.use_embedded_libs || base_load_cfg.use_builtin_prelude) {
-		if libs.cache_init(&shared_lib_cache, libs.Lib_Cache_Options{
-			lib_dir           = base_load_cfg.lib_dir,
-			use_embedded_libs = base_load_cfg.use_embedded_libs,
-		}, allocator) == nil {
-			shared_cache_ptr = &shared_lib_cache
-		}
+	// Share per-lib_dir Lib_Cache instances across groups to avoid re-parsing lib.*.d.ts
+	// while keeping distinct per-package node_modules lib dirs isolated.
+	lib_pool: _Lib_Cache_Pool
+	lib_pool_ptr: ^_Lib_Cache_Pool = nil
+	if len(groups) > 1 && _lib_cache_pool_init(&lib_pool, allocator) {
+		lib_pool_ptr = &lib_pool
 	}
-	defer if shared_cache_ptr != nil {
-		libs.cache_destroy(shared_cache_ptr)
-	}
+	defer _lib_cache_pool_destroy(lib_pool_ptr)
 
 	pool_opts := checker.DEFAULT_CHECK_POOL_OPTIONS
 	pool_opts.worker_count = effective_threads
@@ -1795,7 +1749,7 @@ _run_multi_group_check :: proc(
 		if len(group.files) == 0 {
 			continue
 		}
-		if !_check_one_file_group(&st, &group, disc_cache, scoped_mode, cfg, base_load_cfg, shared_cache_ptr, pool_opts, allocator) {
+		if !_check_one_file_group(&st, &group, disc_cache, scoped_mode, cfg, base_load_cfg, lib_pool_ptr, pool_opts, allocator) {
 			_write_err_line(io_ctx.stderr, "error: failed to load program")
 			return .IO_Error
 		}
@@ -1893,26 +1847,19 @@ _run_multi_project_check :: proc(
 		}
 	}
 
-	// Share one Lib_Cache across all referenced projects to avoid re-parsing lib.*.d.ts.
-	shared_lib_cache: libs.Lib_Cache
-	shared_cache_ptr: ^libs.Lib_Cache = nil
-	if len(project_configs) > 1 && (len(base_load_cfg.lib_dir) > 0 || base_load_cfg.use_embedded_libs || base_load_cfg.use_builtin_prelude) {
-		if libs.cache_init(&shared_lib_cache, libs.Lib_Cache_Options{
-			lib_dir           = base_load_cfg.lib_dir,
-			use_embedded_libs = base_load_cfg.use_embedded_libs,
-		}, allocator) == nil {
-			shared_cache_ptr = &shared_lib_cache
-		}
+	// Share per-lib_dir Lib_Cache instances across referenced projects to avoid re-parsing lib.*.d.ts.
+	lib_pool: _Lib_Cache_Pool
+	lib_pool_ptr: ^_Lib_Cache_Pool = nil
+	if len(project_configs) > 1 && _lib_cache_pool_init(&lib_pool, allocator) {
+		lib_pool_ptr = &lib_pool
 	}
-	defer if shared_cache_ptr != nil {
-		libs.cache_destroy(shared_cache_ptr)
-	}
+	defer _lib_cache_pool_destroy(lib_pool_ptr)
 
 	pool_opts := checker.DEFAULT_CHECK_POOL_OPTIONS
 	pool_opts.worker_count = effective_threads
 
 	for sub_ts_path in project_configs {
-		if !_check_one_referenced_project(&st, sub_ts_path, cfg, base_load_cfg, shared_cache_ptr, pool_opts, allocator) {
+		if !_check_one_referenced_project(&st, sub_ts_path, cfg, base_load_cfg, lib_pool_ptr, pool_opts, allocator) {
 			_write_err_line(io_ctx.stderr, "error: failed to load referenced tsconfig project: '", sub_ts_path, "'")
 			return .IO_Error
 		}
